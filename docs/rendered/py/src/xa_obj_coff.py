@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 47 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 48 fns, 0 structs | 2 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -6,6 +6,8 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+class AlienError(RuntimeError): pass
+def raise_err(message): raise AlienError(message)
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
@@ -498,11 +500,11 @@ def xa_obj_coff_reloc_tbl_sz(nrels):
     else:
         return al_wrap(((al_wrap((nrels + 1)) if (nrels >= 65535) else nrels) * 10))
 
-# Emit a complete PE/COFF AMD64 .obj byte list from an x86-64 ObjBundle and optional DWARF 4 section list `dsecs`.
-# Keeps `.text`, `.rdata`, `.data`, `.bss`, `.xdata`, and `.pdata` section bytes identical whether `dsecs` is nil or not.
+# Emit a complete PE/COFF AMD64 .obj byte list from an already-pruned x86-64 ObjBundle and optional DWARF 4 section
+# list `dsecs`. Keeps `.text`, `.rdata`, `.data`, `.bss`, `.xdata`, and `.pdata` section bytes identical whether
+# `dsecs` is nil or not.
 # local
-def xa_obj_coff_emit_with_dsecs(bundle0, dsecs):
-    bundle = xa_obj_prune_bss_bundle(bundle0)
+def xa_obj_coff_emit_with_dsecs(bundle, dsecs):
     text_payload = xa_obj_b_text(bundle)
     text_sz = xa_obj_coff_payload_len(text_payload)
     data_payload = xa_obj_b_data(bundle)
@@ -653,7 +655,7 @@ def xa_obj_coff_emit_with_dsecs(bundle0, dsecs):
 
 # Emit a complete PE/COFF AMD64 .obj byte list from an x86-64 ObjBundle (with optional 16th unwind field).
 def xa_obj_coff_emit(bundle0):
-    return xa_obj_coff_emit_with_dsecs(bundle0, None)
+    return xa_obj_coff_emit_with_dsecs(xa_obj_prune_bss_bundle(bundle0), None)
 
 # Win64-safe `xa_qs_chk` / `xa_qs_slow` / `xa_qs_fix` routines (forward IR): pure user-space x86-64 with
 # `lock cmpxchg` + `pause` spinwait, zero `gs:` TLS accesses, zero Linux syscalls, preserving RFLAGS and every
@@ -781,9 +783,10 @@ def xa_obj_coff_dw_target_sym(k):
     else:
         raise RuntimeError(("xa-obj-coff-emit-dbg: unknown DWARF reloc target: " + str(k)))
 
-# Convert DWARF relocs `(off ty tgt addend)` into `(coff-rels . patch-map)` using ADDR64 (1) and SECREL (11).
+# Convert DWARF relocs `(off ty tgt addend)` into `(coff-rels . patch-map)` using ADDR64 (1) and SECREL (11),
+# failing closed if a relocation type is unknown or its patched bytes fall outside `[0, sec-sz]`.
 # local
-def xa_obj_coff_proc_dw_rels(rels, patch_m, acc):
+def xa_obj_coff_proc_dw_rels(rels, sec_sz, patch_m, acc):
     if (rels is None):
         return cons(reverse(acc), patch_m)
     else:
@@ -792,13 +795,23 @@ def xa_obj_coff_proc_dw_rels(rels, patch_m, acc):
         ty = nth(1, r)
         sidx = xa_obj_coff_dw_target_sym(nth(2, r))
         add = nth(3, r)
+        w = (8 if al_num_eq(ty, 1) else (4 if al_num_eq(ty, 10) else raise_err(("xa-obj-coff-emit-dbg: unsupported DWARF reloc type: " + str(ty)))))
+        _bchk = (
+            True
+            if (numberp(off) and (off >= 0) and (off <= al_wrap((sec_sz - w))))
+            else raise_err(("xa-obj-coff-emit-dbg: DWARF reloc offset out of bounds: " + str(off)))
+        )
         rtype = (1 if al_num_eq(ty, 1) else 11)
         pm1 = (
             xa_obj_coff_patch_u64(patch_m, off, add)
             if al_num_eq(ty, 1)
             else xa_obj_coff_patch_u32(patch_m, off, add)
         )
-        return xa_obj_coff_proc_dw_rels(tail(rels), pm1, cons([off, sidx, rtype], acc))
+        return xa_obj_coff_proc_dw_rels(tail(rels), sec_sz, pm1, cons([off, sidx, rtype], acc))
+
+# Public entry point for validating and lowering DWARF relocations `(off ty tgt addend)` against section size `sec-sz`.
+def xa_obj_coff_dw_rels_check(rels, sec_sz):
+    return xa_obj_coff_proc_dw_rels(rels, sec_sz, {}, None)
 
 # Build all 7 DWARF 4 section records for Win64 COFF from assembled `.text`/`.data`, ObjBundle symbols and `-g` spec.
 # Returns a list of 7 records `(name payload patch-map relocs align-chars)` for `.debug_abbrev`..`.debug_loc`.
@@ -836,6 +849,7 @@ def xa_obj_coff_build_dwarf(text_s, data_s, locals, globals, dbg, funs, ftypes):
     l1 = xa_dwo_line(ufs, al_at(disp, 1), None, 0)
     l1b = xa_dwo_bytes(l1)
     l2 = xa_dwo_line(rfs, append(al_at(disp, 3), ["<alien-runtime>"]), None, al_len(l1b))
+    line_s = (l1b + xa_dwo_bytes(l2))
     rg1 = xa_dw_ranges(xa_dwo_rel_runs(ufs), None)
     rg_s = (rg1 + xa_dw_ranges(xa_dwo_rel_runs(rfs), None))
     i1 = xa_dwo_cu_info_pm(
@@ -857,23 +871,26 @@ def xa_obj_coff_build_dwarf(text_s, data_s, locals, globals, dbg, funs, ftypes):
         al_len(i1b),
         None
     )
+    info_s = (i1b + xa_dwo_bytes(i2))
     a1 = xa_dwo_aranges(xa_dw_runs(ufs, 0, None, None), 0, 0)
     a1b = xa_dwo_bytes(a1)
     a2 = xa_dwo_aranges(xa_dw_runs(rfs, 0, None, None), al_len(i1b), al_len(a1b))
+    ar_s = (a1b + xa_dwo_bytes(a2))
     fr = xa_dwc_debug_frame(text_s, 0, xa_dw_cfi_funcs(fs, 0, None), None)
-    ir = xa_obj_coff_proc_dw_rels(append(tail(i1), tail(i2)), {}, None)
-    lr = xa_obj_coff_proc_dw_rels(append(tail(l1), tail(l2)), {}, None)
-    ar = xa_obj_coff_proc_dw_rels(append(tail(a1), tail(a2)), {}, None)
-    frr = xa_obj_coff_proc_dw_rels(xa_dwo_frame_rel(al_at(fr, 3), None), {}, None)
+    fr_s = al_at(fr, 0)
+    ir = xa_obj_coff_proc_dw_rels(append(tail(i1), tail(i2)), al_len(info_s), {}, None)
+    lr = xa_obj_coff_proc_dw_rels(append(tail(l1), tail(l2)), al_len(line_s), {}, None)
+    ar = xa_obj_coff_proc_dw_rels(append(tail(a1), tail(a2)), al_len(ar_s), {}, None)
+    frr = xa_obj_coff_proc_dw_rels(xa_dwo_frame_rel(al_at(fr, 3), None), al_len(fr_s), {}, None)
     c1 = 1108344896
     c8 = 1111490624
     return [
         [".debug_abbrev", xa_dw_abbrev(), {}, None, c1],
-        [".debug_info", (i1b + xa_dwo_bytes(i2)), tail(ir), head(ir), c1],
-        [".debug_line", (l1b + xa_dwo_bytes(l2)), tail(lr), head(lr), c1],
+        [".debug_info", info_s, tail(ir), head(ir), c1],
+        [".debug_line", line_s, tail(lr), head(lr), c1],
         [".debug_ranges", rg_s, {}, None, c1],
-        [".debug_aranges", (a1b + xa_dwo_bytes(a2)), tail(ar), head(ar), c1],
-        [".debug_frame", al_at(fr, 0), tail(frr), head(frr), c8],
+        [".debug_aranges", ar_s, tail(ar), head(ar), c1],
+        [".debug_frame", fr_s, tail(frr), head(frr), c8],
         [".debug_loc", loc_s, {}, None, c1]
     ]
 
@@ -889,6 +906,11 @@ def xa_obj_coff_push_dw_syms(dsecs, secn, str_rev, str_off, acc, names_rev):
         sz = al_len(nth(1, ds))
         nr = xa_list_len(nth(3, ds))
         shname = (nm if (al_len(nm) <= 8) else ("/" + str(str_off)))
+        _nchk = (
+            True
+            if (al_len(shname) <= 8)
+            else raise_err(("xa-obj-coff-emit-dbg: COFF /offset section name exceeds 8 bytes: " + shname))
+        )
         sr = xa_obj_coff_push_sym(nm, 0, secn, 0, 3, 1, str_rev, str_off, acc)
         sa = xa_obj_coff_push_aux_sec(sz, nr, secn, nth(0, sr))
         return xa_obj_coff_push_dw_syms(tail(dsecs), al_wrap((secn + 1)), nth(1, sr), nth(2, sr), sa, cons(shname, names_rev))

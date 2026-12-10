@@ -341,11 +341,13 @@
                        (if (null rt-hm) nil
                          (equal (pipe/routechoice-peer-addr rt-hm) (prof/os-net-ipv4-bytes 93 184 216 34))))
                   "os-net-host-loop-resolve resolves certified host-map literal without resolver" ok))
-         ;; Seed DNS LRU cache for cached.alienos.example and verify cache-hit resolution installs DEP-RESOLVER.
-         (tkt (pipe/make-dnssourceticket 1 1 0 1))
-         (p-c (pipe/net-dns-cache-put (hloop/hostloopstate-pipe (hloop/hostresolveout-state res-hm))
-                                      5 1 1 0 1 "cached.alienos.example" 1
-                                      (list (prof/os-net-ipv4-bytes 93 184 216 34)) 60 tkt))
+         ;; Seed DNS LRU cache for cached.alienos.example using real host elapsed monotonic ms.
+         (hnow (th/os-net-tls-now-ms))
+         (tkt (pipe/make-dnssourceticket (pipe/DNS-SRC-DOH) 1 0 1 1
+                                         (pipe/os-net-dns-capped-expiry-ms hnow 60) 0 0 0))
+         (p-c (pipe/net-dns-cache-put-at (hloop/hostloopstate-pipe (hloop/hostresolveout-state res-hm))
+                                         hnow 5 1 1 0 1 "cached.alienos.example" 1
+                                         (list (prof/os-net-ipv4-bytes 93 184 216 34)) 60 tkt))
          (res-c (hloop/os-net-host-loop-resolve (hloop/os-net-host-loop-with-pipe hst1 p-c)
                                                 oid "https://cached.alienos.example/x"))
          (ok (chk (and (hloop/hostresolveout-ok res-c)
@@ -800,7 +802,7 @@
          (oid-dr (cs/nethandleentry-op-id (get (cs/netbrokerstate-handles st-dr) h-dr)))
          (pu-dr (res/ok-val (url/os-net-url-parse "https://a.example/r")))
          (rt-dr (pipe/make-routechoice 0 1 (prof/os-net-ipv4-bytes 93 184 216 34) "" (prof/os-net-ipv4-bytes 93 184 216 34) 3))
-         (tkt-dr (pipe/make-dnssourceticket 1 1 0 1))
+         (tkt-dr (pipe/make-dnssourceticket (pipe/DNS-SRC-DOH) 1 0 1 1 301000 0 0 0))
          (s4-dr (pipe/net-s4-commit (pipe/net-pipe-with-broker p0 st-dr) oid-dr rt-dr tkt-dr pu-dr h-dr hg-dr nil))
          (cid-dr (pipe/piperesult-conn-id s4-dr))
          (s5-dr (pipe/net-s5-hdial-claim (pipe/piperesult-pipe s4-dr) cid-dr))

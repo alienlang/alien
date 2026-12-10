@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 194 fns, 0 structs | 21 effectful]
+// [Alien pure view (go) | 198 fns, 0 structs | 21 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -381,13 +381,20 @@ func xaObjRtRootsFor(cmod any, libP any, hasFfiP any, bcloFlbls any) any {
 	return xaAppendFast(xaObjInitRtRoots(cmod), xaObjRtExtraRoots(libP, hasFfiP, bcloFlbls))
 }
 
+// Option-taking `xa-obj-rt-roots-for` accepting exact scanned IR `rt_*` refs, `f64-p` (`t` on x86-64, `nil` on AArch64),
+// and `qs-p` (when static pair quotes unpack lazily in `.bss` instead of calling `rt_b_cons` at startup).
+// local
+func xaObjRtRootsForOptsQs(cmod any, libP any, hasFfiP any, exactFfiP any, f64P any, qsP any, irRefs any, bcloFlbls any) any {
+	return xaAppendFast(
+		xaObjInitRtRootsQs(cmod, f64P, qsP),
+		xaAppendFast(irRefs, xaObjRtExtraRootsOpts(libP, hasFfiP, exactFfiP, bcloFlbls)),
+	)
+}
+
 // Option-taking `xa-obj-rt-roots-for` accepting exact scanned IR `rt_*` refs and `f64-p` (`t` on x86-64, `nil` on AArch64).
 // local
 func xaObjRtRootsForOpts(cmod any, libP any, hasFfiP any, exactFfiP any, f64P any, irRefs any, bcloFlbls any) any {
-	return xaAppendFast(
-		xaObjInitRtRootsFor(cmod, f64P),
-		xaAppendFast(irRefs, xaObjRtExtraRootsOpts(libP, hasFfiP, exactFfiP, bcloFlbls)),
-	)
+	return xaObjRtRootsForOptsQs(cmod, libP, hasFfiP, exactFfiP, f64P, nil, irRefs, bcloFlbls)
 }
 
 // Build the set of legitimate external symbols of a relocatable object: every libc/libSystem symbol the runtime
@@ -509,6 +516,48 @@ func xaObjA64LabelSet(forms any, m any) any {
 			alTail(forms),
 			func() any { if (pairp(f) && alEq(alHead(f), alSym("lbl"))) { return alPut(m, nth(1, f), true) }; return m }(),
 		)
+	}
+}
+
+// Drop `"rt_b_cons"` from a quote root list: static-quote DAGs unpack cons cells in `.bss` via `xa_qs_fix` instead.
+// local
+func xaObjDropConsRoot(rs any, acc any) any {
+	if (rs == nil) {
+		return reverse(acc)
+	} else if alEqual(alHead(rs), "rt_b_cons") {
+		return xaObjDropConsRoot(alTail(rs), acc)
+	} else {
+		return xaObjDropConsRoot(alTail(rs), alCons(alHead(rs), acc))
+	}
+}
+
+// Partition `(qid . datum)` quotes into `(eager . static)` for lazy static-quote DAG root scanning.
+// local
+func xaObjSplitQsQuos(quos any, eager any, static any) any {
+	if (quos == nil) {
+		return alCons(eager, static)
+	} else {
+		ent := alHead(quos)
+		if alTruthy(xaQsStaticP(alTail(ent))) {
+			return xaObjSplitQsQuos(alTail(quos), eager, alCons(ent, static))
+		} else {
+			return xaObjSplitQsQuos(alTail(quos), alCons(ent, eager), static)
+		}
+	}
+}
+
+// Runtime roots `xa_init_program` needs beyond the user module when `qs-p` offloads static pair quotes to the `.bss`
+// DAG: eager quotes keep all roots while static quotes keep only atom initializers (f64, BigInt, symbol).
+// local
+func xaObjInitRtRootsQs(cmod any, f64P any, qsP any) any {
+	if (!alTruthy(qsP)) {
+		return xaObjInitRtRootsFor(cmod, f64P)
+	} else {
+		r0 := func() any { if (xaCmodXcmbigord(cmod) == nil) { return nil }; return []any{"rt_cstr_to_num"} }()
+		sp := xaObjSplitQsQuos(xaCmodXcmquos(cmod), nil, nil)
+		r1 := xaAirRtScanQuosRoots(alHead(sp), f64P, r0)
+		sr := xaObjDropConsRoot(xaAirRtScanQuosRoots(alTail(sp), f64P, nil), nil)
+		return xaAppendFast(sr, r1)
 	}
 }
 
@@ -2105,7 +2154,16 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 		}
 	}()
 	ebRoots := func() any { if (alTruthy(libP) && alTruthy(xaFfiTgtHasEbHostP(tgtDesc))) { return xaFfiEbRtRoots() }; return nil }()
-	extraRoots := xaAppendFast(ebRoots, xaObjRtRootsForOpts(cmod2, libP, hasFfi, exactP, true, irRefs, bcloFlbls))
+	qsP := alAnd(
+		(!(tgtDesc == nil)),
+		func() any {
+			return alAnd(xaTgtCoffP(tgtDesc), func() any { return (!alTruthy(xaCmodSandboxP(cmod2))) })
+		},
+	)
+	extraRoots := xaAppendFast(
+		ebRoots,
+		xaObjRtRootsForOptsQs(cmod2, libP, hasFfi, exactP, true, qsP, irRefs, bcloFlbls),
+	)
 	uRefs0 := func() any { if alTruthy(usesJitP) { return nil }; return xaAirRtShakeScanModFns(xaAirModFuncs(lmod), nil) }()
 	ffiFl := func() any { if alTruthy(usesJitP) { return alCons(true, true) }; return xaObjFfiTyFlags(exps, exts, cbs) }()
 	objAlts := func() any { if alTruthy(usesJitP) { return nil }; return xaAirRtCompactObjAltsExt(uRefs0, extraRoots, libP, hasFfi, alHead(ffiFl), alTail(ffiFl), cmod2) }()

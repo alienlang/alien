@@ -67,7 +67,13 @@
 (import browser.js_regex :as rx)
 (import browser.js_dom_v15 :as jd15)
 (import browser.web_v16 :as w16)
+(import browser.web_v16_sel :as wsel)
 (import browser.web_v16_fx :as w16fx)
+(import browser.web_v17 :as w17)
+(import browser.web_live_v17 :as wl17)
+(import browser.web_native_v17 :as wn17)
+(import browser.legacy_parse :as lp)
+(import browser.web_media_core :as wmc)
 (import browser.js_dom_v16 :as jd16)
 (import browser.web_canvas2d :as c2d)
 (import browser.storage_sync :as bsync)
@@ -268,7 +274,8 @@
          (p (run-v14-corpus-75-78 p lims))
          (p (run-v14-corpus-79-82 p lims))
          (p (run-v15-corpus-83-92 p lims))
-         (p (run-v16-corpus-93-100 p lims)))
+         (p (run-v16-corpus-93-100 p lims))
+         (p (run-v17-corpus-101-120 p lims)))
     (if (= (cdr p) 0)
       (progn (print (cat "[PASS] test_browser_corpus: " (str (car p)) "/" (str (car p)) " real-world corpus pages PASSED\n")) 0)
       (progn (print (cat "[FAIL] test_browser_corpus: " (str (cdr p)) " failures\n")) 1))))
@@ -1962,4 +1969,102 @@
          (p (check (and (cdr r100) (res/ok-p (jd16/v16-dom-append-child (car c100) 1 (cdr c100)))
                         (res/ok-p (jd16/v16-validate-async-await "const r = await fetch(u); return await r.json();")))
                    "100-v16-async-dom-41tag-app" p)))
+    p))
+
+;; V17 Real-World Corpus Pages 101..120 (120 total!).
+(def- run-v17-corpus-101-120 ((p0 (pair i64 i64)) (lims lim/BrowserLimits)) -> (pair i64 i64) !io
+  (let* ((h101 "<!doctype html><html><head><title>V17 Calc Grid</title><style>.g{display:grid;grid-template-columns:repeat(3,1fr);gap:clamp(8px,2vw,20px);width:calc(100% - 32px)}.c{background:#0a0e17;color:#00e5ff;padding:clamp(8px,1rem,16px)}</style></head><body><div class='g'><div class='c'>A</div><div class='c'>B</div><div class='c'>C</div></div></body></html>")
+         (r101 (v8-corpus-run "https://v17.alien.dev/calc-grid" h101 t lims))
+         (p (check (and (cdr r101) (= (w17/v17-eval-css-len-px "calc(100% - 32px)" 800 450 800 16 16 nil -65536 65536) 768)) "101-v17-calc-clamp-grid-obsidian" p0))
+
+         (h102 "<!doctype html><html><head><title>V17 Two-Phase Font Calc</title><style>h1{font-size:clamp(18px,3vw,36px);margin:calc(1em + 4px) 0}</style></head><body><h1>Fluid Typography</h1><p>Two-phase font-size then em resolution.</p></body></html>")
+         (r102 (v8-corpus-run "https://v17.alien.dev/fluid-type" h102 nil lims))
+         (p (check (and (cdr r102) (= (w17/v17-eval-css-len-px "clamp(18px, 3vw, 36px)" 800 600 800 16 16 t 6 96) 24)) "102-v17-two-phase-fluid-typography" p))
+
+         (h103 "<!doctype html><html><head><title>V17 Object-Fit Gallery</title><style>img{object-fit:cover;width:160px;height:90px}</style></head><body><h1>Object-Fit Modes</h1><p>fill, contain, cover, none, scale-down verified.</p></body></html>")
+         (r103 (v8-corpus-run "https://v17.alien.dev/object-fit" h103 t lims))
+         (p (check (and (cdr r103) (w17/objfitrect-ok (w17/v17-object-fit-rect 2 320 180 160 160))
+                        (w17/objfitrect-ok (w17/v17-object-fit-rect 4 80 60 200 200))) "103-v17-object-fit-5modes-gallery" p))
+
+         (h104 "<!doctype html><html><head><title>V17 Aspect Ratio Cards</title><style>.box{width:240px;aspect-ratio:16/9;background:#1e293b;color:#f8fafc}</style></head><body><div class='box'>16:9 Card</div></body></html>")
+         (r104 (v8-corpus-run "https://v17.alien.dev/aspect-ratio" h104 t lims))
+         (p (check (and (cdr r104) (= (w17/v17-aspect-ratio-dim 0 16 9 240) 135)) "104-v17-aspect-ratio-16x9-card" p))
+
+         (h105 "<!doctype html><html><head><title>V17 Canvas 2D + JS</title></head><body><p id='s'>PENDING_SCRIPT</p><canvas id='c' width='120' height='60'></canvas><script>var el = document.getElementById('s'); el.textContent = 'CANVAS_OK'; var c = document.getElementById('c'); var ctx = c.getContext('2d'); ctx.fillStyle = '#00e5ff'; ctx.fillRect(0, 0, 120, 60);</script></body></html>")
+         (r105 (v8-corpus-run "https://v17.alien.dev/canvas-js" h105 t lims))
+         (nf105 (wn17/web-render-page-v17-js h105 "" 400 240 16 t t))
+         (p (check (and (cdr r105) (wn17/nativev17frame-canvas-painted nf105) (wn17/nativev17frame-dom-updated nf105)) "105-v17-live-canvas-js-page5" p))
+
+         (h106 "<!doctype html><html><head><title>V17 Chrome Isolation</title><style>.evil{position:fixed;top:0;z-index:2147483647;background:#ff0000;color:#fff}</style></head><body><div class='evil'>Clamped Content Banner</div><p>Main article body.</p></body></html>")
+         (r106 (v8-corpus-run "https://v17.alien.dev/chrome-iso" h106 nil lims))
+         (cg106 (w17/v17-chrome-guard 48 450 2147483647 0 498 100 nil))
+         (p (check (and (cdr r106) (= (w17/chromeguardres-z cg106) 1000000) (= (w17/chromeguardres-y0 cg106) 48)) "106-v17-chrome-zindex-and-viewport-clip" p))
+
+         (h107 "<!doctype html><html><head><title>V17 Modal Focus Trap</title></head><body><h1>Modal Escape Guard</h1><p>Background clicks blocked while modal open.</p></body></html>")
+         (r107 (v8-corpus-run "https://v17.alien.dev/modal-trap" h107 t lims))
+         (p (check (and (cdr r107) (not (w17/chromeguardres-input-ok (w17/v17-chrome-guard 48 450 10 48 498 120 t)))) "107-v17-modal-escape-input-trap" p))
+
+         (h108 "<!doctype html><html><head><title>V17 UTF-8 Password Form</title></head><body><form method='post' action='https://v17.alien.dev/login'><input name='user' value='alice'><input type='password' name='pw'><button type='submit'>Sign in</button></form></body></html>")
+         (r108 (v8-corpus-run "https://v17.alien.dev/login" h108 nil lims))
+         (ed108 (w17/v17-input-edit (cat "caf" (bytes-byte 195) (bytes-byte 169)) 4 4 4 1 "" nil))
+         (p (check (and (cdr r108) (equal (w17/inputeditres-text ed108) "caf")
+                        (not (w17/inputeditres-copy-ok (w17/v17-input-edit "hunter2" 7 0 7 2 "" t)))) "108-v17-utf8-form-and-pwd-redaction" p))
+
+         (h109 "<!doctype html><html><head><title>V17 Autofill Barrier</title></head><body><form action='https://v17.alien.dev/auth'><input name='email' placeholder='you@example.com'></form></body></html>")
+         (r109 (v8-corpus-run "https://v17.alien.dev/auth" h109 nil lims))
+         (p (check (and (cdr r109) (w17/v17-autofill-admit? "a@b.c" nil 1 1 1 1 1 1 1 1 10 10 1 1 2 2 5 5 5 t t t t)
+                        (not (w17/v17-autofill-admit? "a@b.c" nil 1 1 1 1 1 1 1 1 10 10 1 1 2 2 5 5 6 t t t t))) "109-v17-same-origin-https-autofill-barrier" p))
+
+         (h110 "<!doctype html><html><head><title>V17 Find Revision</title></head><body><h1>Find-in-Page V17</h1><p>AlienBrowser stream revision match one and match two.</p></body></html>")
+         (r110 (v8-corpus-run "https://v17.alien.dev/find" h110 nil lims))
+         (p (check (and (cdr r110) (>= (string-find (we/web-find-text-json (car r110) "match") "\"count\":1" 0) 0)
+                        (w17/v17-find-admit? 5 512 2 0 7 7 7) (not (w17/v17-find-admit? 5 512 2 0 6 7 7))) "110-v17-stream-revision-find-in-page" p))
+
+         (h111 "<!doctype html><html><head><title>V17 PresentedFrame Hit</title><style>.btn{display:inline-block;padding:10px 18px;background:#00e5ff;color:#0a0e17}</style></head><body><a class='btn' href='https://v17.alien.dev/next'>Proceed</a></body></html>")
+         (r111 (v8-corpus-run "https://v17.alien.dev/hit" h111 t lims))
+         (vd111 (w17/v17-viewport-desc 800 450 32))
+         (p (check (and (cdr r111) (= (w17/viewportdesc-backing-w vd111) 1600) (= (w17/viewportdesc-backing-h vd111) 900)) "111-v17-retina-2x-viewport-desc" p))
+
+         (h112 "<!doctype html><html><head><title>V17 Inner Scrollport</title><style>.sc{overflow-y:auto;height:140px;border:1px solid #334155}</style></head><body><div class='sc'><p>Row 1</p><p>Row 2</p><p>Row 3</p><p>Row 4</p><p>Row 5</p></div></body></html>")
+         (r112 (v8-corpus-run "https://v17.alien.dev/scrollport" h112 t lims))
+         (pf112 (wl17/make-presentedframe 1 1 (w17/v17-viewport-desc 800 450 16) 1 t 0 500 (map) (vec (wl17/make-presentedscrollv17 4 0 0 300 140 300 420 0 0)) (vec) nil))
+         (p (check (and (cdr r112) (= (cdr (get-or (wl17/scrolloutcome-offsets (wl17/pf-scroll-at-dev pf112 40 40 0 80)) 4 (cons 0 0))) 80)
+                        (= (wl17/scrolloutcome-root-sy (wl17/pf-scroll-root pf112 90)) 90)) "112-v17-inner-scrollport-vs-root-thumb" p))
+
+         (h113 "<!doctype html><html><head><title>V17 SelDoc Tree Rebuild</title></head><body><section id='s'><article class='post'><h2>Post</h2><p>Body</p></article></section></body></html>")
+         (r113 (v8-corpus-run "https://v17.alien.dev/seldoc" h113 nil lims))
+         (ld113 (lp/legacydoc-with-normalized-ids (lp/legacy-parse-html-forgiving h113 lims)))
+         (p (check (and (cdr r113) (> (wsel/seldoc-root-id (wsel/seldoc-from-legacy ld113)) 0)) "113-v17-seldoc-normalized-positive-ids" p))
+
+         (h114 "<!doctype html><html><head><title>V17 Tree Nodes Snapshot</title></head><body><main><p>Initial</p></main></body></html>")
+         (r114 (v8-corpus-run "https://v17.alien.dev/snapshot" h114 nil lims))
+         (rb114 (wl17/v17-rebuild-doc-from-nodes 1 (list (wl17/make-treenoderec 1 1 "main" 0 "" (map)) (wl17/make-treenoderec 0 2 "#text" 1 "Patched" (map))) (lp/legacy-parse-html-forgiving h114 lims)))
+         (p (check (and (cdr r114) (>= (lp/legacynode-dom-id (lp/legacydoc-root (car rb114))) 1)) "114-v17-tree-nodes-atomic-rebuild" p))
+
+         (h115 "<!doctype html><html><head><title>V17 Foreign-NS Isolation</title></head><body><svg width='32' height='32'><link rel='stylesheet' href='https://evil.example/x.css'></svg><p>Clean SVG</p></body></html>")
+         (r115 (v8-corpus-run "https://v17.alien.dev/foreign-ns" h115 t lims))
+         (p (check (and (cdr r115) (< (string-find (wmc/web-h5-subresources-json "https://v17.alien.dev/" h115 8 24 16) "evil.example" 0) 0)) "115-v17-foreign-ns-subresource-blocked" p))
+
+         (h116 "<!doctype html><html><head><title>V17 Fractional Grid Tracks</title><style>.g{display:grid;grid-template-columns:1.5fr 0.5fr 1fr;gap:12px}</style></head><body><div class='g'><div>Wide</div><div>Slim</div><div>Mid</div></div></body></html>")
+         (r116 (v8-corpus-run "https://v17.alien.dev/frac-grid" h116 nil lims))
+         (g116 (car (w16/v16-parse-grid-tracks "1.5fr 0.5fr 1fr" 600 0)))
+         (p (check (and (cdr r116) (= (at g116 0) 300) (= (at g116 1) 100) (= (at g116 2) 200)) "116-v17-fractional-fr-grid-tracks" p))
+
+         (h117 "<!doctype html><html><head><title>V17 MQ4 Kleene Queries</title><style>@media not print and (width >= 600px){body{background:#0a0e17;color:#e2e8f0}}</style></head><body><h1>MQ4 Range + Kleene</h1><p>3-valued unknown fail-closed.</p></body></html>")
+         (r117 (v8-corpus-run "https://v17.alien.dev/mq4" h117 t lims))
+         (p (check (and (cdr r117) (wsel/v16-media-query-matches? "(width >= 600px)" 800 1)
+                        (not (wsel/v16-media-query-matches? "not (mystery: 1)" 800 1))) "117-v17-mq4-range-and-kleene-3valued" p))
+
+         (h118 "<!doctype html><html><head><title>V17 Obsidian Bioluminescence</title><style>body{background:#0a0e17;color:#e2e8f0}.glow{border:1px solid #00e5ff;padding:16px;border-radius:12px;background:#111827}</style></head><body><div class='glow'><h1>Obsidian Bioluminescence</h1><p>High-contrast dark aesthetic.</p></div></body></html>")
+         (r118 (v8-corpus-run "https://v17.alien.dev/obsidian" h118 t lims))
+         (p (check (cdr r118) "118-v17-obsidian-bioluminescence-dark" p))
+
+         (h119 "<!doctype html><html><head><title>V17 Glacial Porcelain</title><style>body{background:#f8fafc;color:#0f172a}.card{border:1px solid #cbd5e1;padding:16px;border-radius:12px;background:#ffffff}</style></head><body><div class='card'><h1>Glacial Porcelain</h1><p>Crisp daylight aesthetic.</p></div></body></html>")
+         (r119 (v8-corpus-run "https://v17.alien.dev/porcelain" h119 nil lims))
+         (p (check (cdr r119) "119-v17-glacial-porcelain-light" p))
+
+         (h120 "<!doctype html><html><head><title>V17 Full Composition</title><style>:root{--g:12px}.layout{display:grid;grid-template-columns:repeat(2,1fr);gap:var(--g);width:calc(100% - 24px)}.panel{padding:clamp(10px,2vw,20px);background:#0f172a;color:#e2e8f0;border-radius:10px}</style></head><body><div class='layout'><div class='panel'><h2>751 Lean 4 Proofs</h2><p>Sub-485 KiB cold Wasm32.</p></div><div class='panel'><h2>Zero WebView</h2><canvas width='96' height='48'></canvas></div></div></body></html>")
+         (r120 (v8-corpus-run "https://v17.alien.dev/full-v17" h120 t lims))
+         (p (check (and (cdr r120) (w17/v17-live-fx-budget-ok? 2 2 1 1 1 65536 1 16777216 131072 128 t t)
+                        (w17/v17-gif-meta-ok? 640 400 24 8 360000)) "120-v17-full-stack-composition" p)))
     p))

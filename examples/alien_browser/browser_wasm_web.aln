@@ -3,7 +3,7 @@
 ;;; canvas text select/copy, URL audit, subresource registration, and AOSN1+AOSD1 Shield, while keeping heavy media
 ;;; codecs (PNG/JPEG/GIF/WebP/BMP/SVG/PDF/FLAC/WAV/Zstd), BM25 Omnibox, Reader Mode, AML Studio, WAL, and live OS
 ;;; status strictly out of the cold bundle (lazy-loaded via `examples/alien_browser/browser_wasm_media.aln`).
-;;; Build: build/alien --target wasm32-web -O2 --wasm-strip --wasm-compact --lib-dir lib \
+;;; Build: build/alien --target wasm32-web -O1 --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call --lib-dir lib \
 ;;;          --file examples/alien_browser/browser_wasm_web.aln --out-obj alien_browser_web.wasm
 
 (import result :as res)
@@ -17,7 +17,12 @@
 (import browser.web_engine_core :as we)
 (import browser.web_media_core :as wm)
 (import browser.web_style :as ws)
-(import browser.web_v16 :as w16)
+(import browser.web_paint_v11 :as wp)
+(import browser.web_v12 :as w12)
+(import browser.web_v16_fx :as w16fx)
+(import browser.web_v16_sel :as w16)
+(import browser.web_v17 :as w17)
+(import browser.web_live_v17 :as wl17)
 
 ;; Quote string as JSON using zero-dep wm/web-json-escape (removes 22 KB lib/json from cold Wasm).
 (def- qstr ((s str)) -> str
@@ -58,7 +63,7 @@
 (def browser-web-status-json ((out-buf any) (out-cap i64)) -> i64 !ffi
   (if (fx< out-cap 0)
     -1
-    (write-out "{\"ok\":true,\"version\":\"16.0\",\"domains\":20,\"objects\":47,\"objects_v2\":60,\"caps_v2\":218,\"pool_slots\":12,\"lean4_theorems\":683,\"security_assertions\":1185,\"wasm_tier\":\"3-tier-lazy\",\"anet5\":true,\"anet_v2_manifest\":true,\"bm25_omnibox\":true,\"alienfs_opfs\":true,\"reader_ai_lazy\":true,\"audio_rt_pcm\":true,\"admc_v2\":true,\"css_v16\":true,\"canvas2d_cap\":true,\"wal_format\":\"ADML-v1\",\"wasm_profile\":\"lean-web\",\"aosn1_backend\":3,\"aosd1_confined\":true}"
+    (write-out "{\"ok\":true,\"version\":\"17.0\",\"domains\":20,\"objects\":47,\"objects_v2\":60,\"caps_v2\":218,\"pool_slots\":12,\"lean4_theorems\":751,\"security_assertions\":1335,\"wasm_tier\":\"3-tier-lazy\",\"anet5\":true,\"anet_v2_manifest\":true,\"bm25_omnibox\":true,\"alienfs_opfs\":true,\"reader_ai_lazy\":true,\"audio_rt_pcm\":true,\"admc_v2\":true,\"css_v16\":true,\"css_v17\":true,\"presented_frame\":true,\"canvas2d_cap\":true,\"wal_format\":\"ADML-v1\",\"wasm_profile\":\"lean-web\",\"aosn1_backend\":3,\"aosd1_confined\":true}"
                out-buf out-cap)))
 
 (export-c "browser_audit_url_json" browser-audit-url-json
@@ -91,17 +96,43 @@
 ;; lazily grown paint GlyphAtlas (`a*`, warmed on first use at the exact physical sizes a page draws) and a fixed
 ;; layout-metrics atlas (`m*`, so layout never depends on paint history), the cached WebPage (so scroll/hover/click
 ;; never re-parse), the page theme, the page generation `gen`, the back buffer and the V9 per-page cache `sub`.
-(struct BwState
+;; Durable V17 top-level realm fence outside BwSub.form-vals (survives sub-cleared/sub-new-html/sub-empty).
+(struct BwRealmFence (nav-seq i64) (inc i64) (watermark i64) (closed bool))
+
+;; Ephemeral tuple-bound password entry stored outside BwSub.form-vals (never serialized/persisted; revalidated at submit).
+(struct BwPwdEntry (val str) (doc-gen i64) (ctl-id str) (ctl-kind str) (form-id str) (action-hash i64) (method str) (direct-https bool))
+
+(struct BwFonts
   (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas)) (m0 (? ga/GlyphAtlas))
   (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas)) (m1 (? ga/GlyphAtlas))
-  (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas)) (m2 (? ga/GlyphAtlas))
+  (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas)) (m2 (? ga/GlyphAtlas)))
+
+(struct BwState
+  (fonts BwFonts)
   (page (? we/WebPage))
   (dark bool)
   (loads i64)
   (gen i64)
   (fb BwFrame)
   (sub BwSub)
-  (parse-gen i64))
+  (parse-gen i64)
+  (fence BwRealmFence)
+  (canvases (map i64 pt/BitmapAsset))
+  (pwd-ephem (map str BwPwdEntry))
+  (font-gen i64)
+  (content-rev i64)
+  (next-fid i64)
+  (pframe wl17/PresentedFrame))
+
+(def- bwstate-f0 ((st BwState)) -> (? ttf/TtfFont) (bwfonts-f0 (bwstate-fonts st)))
+(def- bwstate-a0 ((st BwState)) -> (? ga/GlyphAtlas) (bwfonts-a0 (bwstate-fonts st)))
+(def- bwstate-m0 ((st BwState)) -> (? ga/GlyphAtlas) (bwfonts-m0 (bwstate-fonts st)))
+(def- bwstate-f1 ((st BwState)) -> (? ttf/TtfFont) (bwfonts-f1 (bwstate-fonts st)))
+(def- bwstate-a1 ((st BwState)) -> (? ga/GlyphAtlas) (bwfonts-a1 (bwstate-fonts st)))
+(def- bwstate-m1 ((st BwState)) -> (? ga/GlyphAtlas) (bwfonts-m1 (bwstate-fonts st)))
+(def- bwstate-f2 ((st BwState)) -> (? ttf/TtfFont) (bwfonts-f2 (bwstate-fonts st)))
+(def- bwstate-a2 ((st BwState)) -> (? ga/GlyphAtlas) (bwfonts-a2 (bwstate-fonts st)))
+(def- bwstate-m2 ((st BwState)) -> (? ga/GlyphAtlas) (bwfonts-m2 (bwstate-fonts st)))
 
 ;; Empty V9 cache for page `url` (no HTML, CSS, images or form state).
 (def- sub-empty ((url str)) -> BwSub
@@ -145,46 +176,95 @@
   (make-bwsub (bwsub-url sb) (bwsub-raw-html sb) "" 0 0 (map) (map) 0 0 (map) ""
     (or (bwsub-dirty sb) (sub-has-content? sb))))
 
-;; Empty state used before the first font load or page render.
 (def- bw-empty () -> BwState
-  (make-bwstate nil nil nil nil nil nil nil nil nil nil t 0 0 (make-bwframe 0 0 0 0 0 0 -1) (sub-empty "") 0))
+  (make-bwstate (make-bwfonts nil nil nil nil nil nil nil nil nil) nil t 0 0 (make-bwframe 0 0 0 0 0 0 -1) (sub-empty "") 0
+    (make-bwrealmfence 0 0 0 nil) (map) (map) 0 0 0 (wl17/empty-presented-frame)))
 
-;; Current GC-rooted state, initialized lazily (never allocated inside `with-arena`).
 (def- bw-state () -> BwState !ffi
-  (let ((st (ffi-state-get)))
-    (if (null st) (bw-empty) st)))
+  (let ((st (ffi-state-get))) (if (null st) (bw-empty) st)))
 
-;; Copy of `st` with a new cached page (or none), theme flag, bumped load counter and a fresh page generation.
+(def- bw-upd ((st BwState) (ft BwFonts) (pg (? we/WebPage)) (dk bool) (ld i64) (gn i64) (fb BwFrame)
+              (sb BwSub) (pgn i64) (fc BwRealmFence) (cvs (map i64 pt/BitmapAsset))
+              (pw (map str BwPwdEntry)) (fgn i64) (crev i64) (nfid i64) (pf wl17/PresentedFrame)) -> BwState
+  (make-bwstate ft pg dk ld gn fb sb pgn fc cvs pw fgn crev nfid pf))
+
+;; Update cached page: ALWAYS invalidates stale PresentedFrame (`complete = nil`) and increments content-rev when page changes.
+;; For same-document updates (`bump = 0`), retains saved inner scroll-offsets on the invalidated frame so keystrokes don't reset scroll.
 (def- bw-with-page ((st BwState) (pg (? we/WebPage)) (dark bool) (bump i64)) -> BwState
-  (make-bwstate (bwstate-f0 st) (bwstate-a0 st) (bwstate-m0 st) (bwstate-f1 st) (bwstate-a1 st) (bwstate-m1 st)
-    (bwstate-f2 st) (bwstate-a2 st) (bwstate-m2 st) pg dark (fx+ (bwstate-loads st) bump) (fx+ (bwstate-gen st) 1)
-    (bwstate-fb st) (bwstate-sub st) (bwstate-parse-gen st)))
+  (let* ((pf0 (bwstate-pframe st))
+         (pf-inv (if (fx> bump 0)
+                   (wl17/empty-presented-frame)
+                   (wl17/make-presentedframe 0 0 (w17/make-viewportdesc nil 0 0 0 0 0) 0 nil
+                     (wl17/presentedframe-root-sy pf0) (wl17/presentedframe-max-root-sy pf0)
+                     (wl17/presentedframe-scroll-offsets pf0) (vec) (vec) nil))))
+    (bw-upd st (bwstate-fonts st) pg dark (fx+ (bwstate-loads st) bump) (fx+ (bwstate-gen st) 1)
+      (bwstate-fb st) (bwstate-sub st) (bwstate-parse-gen st) (bwstate-fence st) (bwstate-canvases st)
+      (if (fx> bump 0) (map) (bwstate-pwd-ephem st)) (bwstate-font-gen st) (fx+ (bwstate-content-rev st) 1)
+      (bwstate-next-fid st) pf-inv)))
 
-;; Copy of `st` with V9 cache `sb` (the page generation is unchanged; `dirty` drives the next rebuild).
 (def- bw-with-sub ((st BwState) (sb BwSub)) -> BwState
-  (make-bwstate (bwstate-f0 st) (bwstate-a0 st) (bwstate-m0 st) (bwstate-f1 st) (bwstate-a1 st) (bwstate-m1 st)
-    (bwstate-f2 st) (bwstate-a2 st) (bwstate-m2 st) (bwstate-page st) (bwstate-dark st) (bwstate-loads st)
-    (bwstate-gen st) (bwstate-fb st) sb (bwstate-parse-gen st)))
+  (bw-upd st (bwstate-fonts st) (bwstate-page st) (bwstate-dark st) (bwstate-loads st) (bwstate-gen st)
+    (bwstate-fb st) sb (bwstate-parse-gen st) (bwstate-fence st) (bwstate-canvases st)
+    (bwstate-pwd-ephem st) (bwstate-font-gen st) (bwstate-content-rev st) (bwstate-next-fid st) (bwstate-pframe st)))
 
-;; Copy of `st` with its monotonic HTML parse generation incremented by 1 (invalidates all earlier control handles).
 (def- bw-bump-parse-gen ((st BwState)) -> BwState
-  (make-bwstate (bwstate-f0 st) (bwstate-a0 st) (bwstate-m0 st) (bwstate-f1 st) (bwstate-a1 st) (bwstate-m1 st)
-    (bwstate-f2 st) (bwstate-a2 st) (bwstate-m2 st) (bwstate-page st) (bwstate-dark st) (bwstate-loads st)
-    (bwstate-gen st) (bwstate-fb st) (bwstate-sub st) (fx+ (bwstate-parse-gen st) 1)))
+  (bw-upd st (bwstate-fonts st) (bwstate-page st) (bwstate-dark st) (bwstate-loads st) (bwstate-gen st)
+    (bwstate-fb st) (bwstate-sub st) (fx+ (bwstate-parse-gen st) 1) (bwstate-fence st) (bwstate-canvases st)
+    (map) (bwstate-font-gen st) (fx+ (bwstate-content-rev st) 1) (bwstate-next-fid st) (wl17/empty-presented-frame)))
 
-;; Copy of `st` with paint atlases `(a0, a1, a2)` and back buffer `fb`.
 (def- bw-with-paint ((st BwState) (a0 (? ga/GlyphAtlas)) (a1 (? ga/GlyphAtlas)) (a2 (? ga/GlyphAtlas)) (fb BwFrame)) -> BwState
-  (make-bwstate (bwstate-f0 st) a0 (bwstate-m0 st) (bwstate-f1 st) a1 (bwstate-m1 st)
-    (bwstate-f2 st) a2 (bwstate-m2 st) (bwstate-page st) (bwstate-dark st) (bwstate-loads st) (bwstate-gen st) fb
-    (bwstate-sub st) (bwstate-parse-gen st)))
+  (let ((ft (bwstate-fonts st)))
+    (bw-upd st (make-bwfonts (bwfonts-f0 ft) a0 (bwfonts-m0 ft) (bwfonts-f1 ft) a1 (bwfonts-m1 ft) (bwfonts-f2 ft) a2 (bwfonts-m2 ft))
+      (bwstate-page st) (bwstate-dark st) (bwstate-loads st) (bwstate-gen st) fb
+      (bwstate-sub st) (bwstate-parse-gen st) (bwstate-fence st) (bwstate-canvases st)
+      (bwstate-pwd-ephem st) (bwstate-font-gen st) (bwstate-content-rev st) (bwstate-next-fid st) (bwstate-pframe st))))
 
-;; Copy of `st` with font slot `slot` replaced by `(font, paint atlas, metrics atlas)`.
+(def- bw-with-pframe ((st BwState) (fb BwFrame) (nfid i64) (pf wl17/PresentedFrame)) -> BwState
+  (bw-upd st (bwstate-fonts st) (bwstate-page st) (bwstate-dark st) (bwstate-loads st) (bwstate-gen st) fb
+    (bwstate-sub st) (bwstate-parse-gen st) (bwstate-fence st) (bwstate-canvases st)
+    (bwstate-pwd-ephem st) (bwstate-font-gen st) (bwstate-content-rev st) nfid pf))
+
+(def- bw-with-pwd-sub ((st BwState) (sb BwSub) (pw (map str BwPwdEntry))) -> BwState
+  (bw-upd st (bwstate-fonts st) (bwstate-page st) (bwstate-dark st) (bwstate-loads st) (bwstate-gen st)
+    (bwstate-fb st) sb (bwstate-parse-gen st) (bwstate-fence st) (bwstate-canvases st)
+    pw (bwstate-font-gen st) (bwstate-content-rev st) (bwstate-next-fid st) (bwstate-pframe st)))
+
 (def- bw-with-font ((st BwState) (slot i64) (font ttf/TtfFont) (atlas ga/GlyphAtlas) (mets ga/GlyphAtlas)) -> BwState
-  (make-bwstate (if (fx= slot 0) font (bwstate-f0 st)) (if (fx= slot 0) atlas (bwstate-a0 st)) (if (fx= slot 0) mets (bwstate-m0 st))
-    (if (fx= slot 1) font (bwstate-f1 st)) (if (fx= slot 1) atlas (bwstate-a1 st)) (if (fx= slot 1) mets (bwstate-m1 st))
-    (if (fx= slot 2) font (bwstate-f2 st)) (if (fx= slot 2) atlas (bwstate-a2 st)) (if (fx= slot 2) mets (bwstate-m2 st))
-    (bwstate-page st) (bwstate-dark st) (bwstate-loads st) (fx+ (bwstate-gen st) 1) (bwstate-fb st) (bwstate-sub st)
-    (bwstate-parse-gen st)))
+  (let* ((ft (bwstate-fonts st)) (sb (bwstate-sub st))
+         (sb1 (if (fx> (len (bwsub-raw-html sb)) 0) (sub-with-html sb (bwsub-raw-html sb) t) sb))
+         (ft1 (make-bwfonts (if (fx= slot 0) font (bwfonts-f0 ft)) (if (fx= slot 0) atlas (bwfonts-a0 ft)) (if (fx= slot 0) mets (bwfonts-m0 ft))
+                            (if (fx= slot 1) font (bwfonts-f1 ft)) (if (fx= slot 1) atlas (bwfonts-a1 ft)) (if (fx= slot 1) mets (bwfonts-m1 ft))
+                            (if (fx= slot 2) font (bwfonts-f2 ft)) (if (fx= slot 2) atlas (bwfonts-a2 ft)) (if (fx= slot 2) mets (bwfonts-m2 ft)))))
+    (bw-upd st ft1 nil (bwstate-dark st) (bwstate-loads st) (fx+ (bwstate-gen st) 1) (bwstate-fb st) sb1
+      (bwstate-parse-gen st) (bwstate-fence st) (bwstate-canvases st) (bwstate-pwd-ephem st)
+      (fx+ (bwstate-font-gen st) 1) (bwstate-content-rev st) (bwstate-next-fid st) (wl17/empty-presented-frame))))
+
+(def- bw-with-fence ((st BwState) (fc BwRealmFence) (cvs (map i64 pt/BitmapAsset))) -> BwState
+  (bw-upd st (bwstate-fonts st) (bwstate-page st) (bwstate-dark st) (bwstate-loads st) (bwstate-gen st)
+    (bwstate-fb st) (bwstate-sub st) (bwstate-parse-gen st) fc cvs (map) (bwstate-font-gen st)
+    (bwstate-content-rev st) (bwstate-next-fid st) (wl17/empty-presented-frame)))
+
+(def- bw-with-canvases ((st BwState) (cvs (map i64 pt/BitmapAsset)) (sb BwSub)) -> BwState
+  (bw-upd st (bwstate-fonts st) (bwstate-page st) (bwstate-dark st) (bwstate-loads st) (bwstate-gen st)
+    (bwstate-fb st) sb (bwstate-parse-gen st) (bwstate-fence st) cvs (bwstate-pwd-ephem st)
+    (bwstate-font-gen st) (bwstate-content-rev st) (bwstate-next-fid st) (bwstate-pframe st)))
+
+;; Checked decimal parser for positive i31 wire IDs in exact `[1, 2147483647]` (§12.2.5; rejects 0/neg/overflow).
+(def- parse-i31-pos-go ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    (if (and (fx>= acc 1) (fx<= acc 2147483647)) acc 0)
+    (let ((b (byte s i)))
+      (if (or (fx< b 48) (fx> b 57))
+        0
+        (let ((d (fx- b 48)))
+          (if (or (fx> acc 214748364) (and (fx= acc 214748364) (fx> d 7)))
+            0
+            (parse-i31-pos-go s (fx+ i 1) n (fx+ (fx* acc 10) d))))))))
+
+(def- parse-i31-pos ((s str)) -> i64
+  (if (or (fx= (len s) 0) (fx> (len s) 10)) 0 (parse-i31-pos-go s 0 (len s) 0)))
+(def- parse-i31-nn ((s str)) -> i64
+  (if (equal s "0") 0 (let ((v (parse-i31-pos s))) (if (fx> v 0) v -1))))
 
 ;; Number of loaded TrueType font slots (0..3).
 (def- bw-fonts-loaded ((st BwState)) -> i64
@@ -201,20 +281,16 @@
 (def- clampi ((v i64) (lo i64) (hi i64)) -> i64
   (cond ((fx< v lo) lo) ((fx> v hi) hi) (t v)))
 
-;; Effective DPR in Q4 (x16): clamped to [0.5x, 3x] and lowered so the physical frame fits 2560x1600.
-;; The host mirrors this formula to size its <canvas> (see `physDims` in web/browser_demo.mjs).
+;; Effective DPR in Q4 (x16) and physical frame dimensions delegated strictly to canonical `w17/v17-viewport-desc`.
 (def- eff-dpr-q4 ((vw i64) (vh i64) (dpr-q4 i64)) -> i64
-  (let* ((d0 (clampi dpr-q4 16 48))
-         (dw (fx/ (fx* 2560 16) (clampi vw 1 4096)))
-         (dh (fx/ (fx* 1600 16) (clampi vh 1 4096)))
-         (d1 (if (fx< dw d0) dw d0))
-         (d2 (if (fx< dh d1) dh d1)))
-    (if (fx< d2 8) 8 d2)))
+  (let ((vd (w17/v17-viewport-desc vw vh dpr-q4)))
+    (if (w17/viewportdesc-ok vd) (w17/viewportdesc-eff-dpr-q4 vd) 0)))
 
-;; Physical frame dimensions `(w . h)` for CSS viewport `(vw, vh)` at Q4 DPR `dq`, clamped to 2560x1600.
 (def- phys-dims ((vw i64) (vh i64) (dq i64)) -> (pair i64 i64)
-  (cons (clampi (fx/ (fx* (clampi vw 1 4096) dq) 16) 1 2560)
-        (clampi (fx/ (fx* (clampi vh 1 4096) dq) 16) 1 1600)))
+  (let ((vd (w17/v17-viewport-desc vw vh dq)))
+    (if (w17/viewportdesc-ok vd)
+      (cons (w17/viewportdesc-backing-w vd) (w17/viewportdesc-backing-h vd))
+      (cons 0 0))))
 
 ;; Decode hex nibble ASCII code (0..15).
 (def- hex-nib ((b i64)) -> i64 (if (fx<= b 57) (fx- b 48) (fx- b 87)))
@@ -388,46 +464,121 @@
 (def- commit-fb ((st BwState) (fb BwFrame)) -> BwState !ffi
   (ffi-state-set (bw-with-paint st (bwstate-a0 st) (bwstate-a1 st) (bwstate-a2 st) fb)))
 
-;; Paint the cached page at `(scroll-y, dq)` into the host buffer: glyphs warmed for the visible boxes first, the
-;; cached back-buffer frame shifted for a scroll, then only the stale rows painted strip by strip, and the result
-;; mirrored into the back buffer. Zero frame-sized GC allocations; `-1 - needed` resize protocol.
+;; Find containing PaintClip (if any) for box index `bi`, computing intersected viewport clip rect + scroll-uid.
+(def- box-clip-info ((cs (vec w12/PaintClip)) (ci i64) (cn i64) (bi i64) (sy i64)
+                     (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64) (suid i64)) -> (tuple i64 i64 i64 i64 i64)
+  (if (fx>= ci cn)
+    (vec cx0 cy0 cx1 cy1 suid)
+    (let ((c (at cs ci)))
+      (if (and (fx>= bi (w12/paintclip-b0 c)) (fx< bi (w12/paintclip-b1 c)))
+        (let* ((nx0 (let ((x (w12/paintclip-x c))) (if (fx> x cx0) x cx0)))
+               (ny0 (let ((y (fx- (w12/paintclip-y c) sy))) (if (fx> y cy0) y cy0)))
+               (nx1 (let ((x (fx+ (w12/paintclip-x c) (w12/paintclip-w c)))) (if (fx< x cx1) x cx1)))
+               (ny1 (let ((y (fx- (fx+ (w12/paintclip-y c) (w12/paintclip-h c)) sy))) (if (fx< y cy1) y cy1)))
+               (nsu (if (fx>= (w12/paintclip-overflow c) 2) (fx+ ci 1) suid)))
+          (box-clip-info cs (fx+ ci 1) cn bi sy nx0 ny0 nx1 ny1 nsu))
+        (box-clip-info cs (fx+ ci 1) cn bi sy cx0 cy0 cx1 cy1 suid)))))
+
+;; Adjust vertical viewport position `by` for any enclosing `position: fixed` layer on `pg`.
+(def- fixed-box-vy ((fxs (vec wp/PaintFixed)) (fi i64) (fn i64) (bi i64) (orig-y i64) (sy i64)) -> i64
+  (if (fx>= fi fn)
+    (fx- orig-y sy)
+    (let ((fx (at fxs fi)))
+      (if (and (fx>= bi (wp/paintfixed-b0 fx)) (fx< bi (wp/paintfixed-b1 fx)))
+        (fx+ (wp/paintfixed-top-px fx) (fx- orig-y (wp/paintfixed-orig-y fx)))
+        (fixed-box-vy fxs (fx+ fi 1) fn bi orig-y sy)))))
+
+;; Build PresentedBoxV17 snapshot honoring overflow PaintClip rects, scroll-uid ownership, and fixed-layer positions.
+(def- build-pboxes-go ((bs (vec we/WebBox)) (cs (vec w12/PaintClip)) (fxs (vec wp/PaintFixed))
+                       (i i64) (n i64) (sy i64) (vw i64) (vh i64)
+                       (acc (list wl17/PresentedBoxV17)) (cnt i64)) -> (vec wl17/PresentedBoxV17)
+  (if (or (fx>= i n) (fx>= cnt 4096))
+    (apply vec (reverse acc))
+    (let* ((b (at bs i))
+           (bx (we/webbox-x b)) (by (fixed-box-vy fxs 0 (len fxs) i (we/webbox-y b) sy)) (bw (we/webbox-w b)) (bh (we/webbox-h b))
+           (ci (box-clip-info cs 0 (len cs) i sy 0 0 vw vh 0))
+           (cx0 (at ci 0)) (cy0 (at ci 1)) (cx1 (at ci 2)) (cy1 (at ci 3)) (suid (at ci 4))
+           (vis (and (fx> bw 0) (fx> bh 0) (fx< cx0 cx1) (fx< cy0 cy1)
+                     (fx< bx cx1) (fx> (fx+ bx bw) cx0) (fx< by cy1) (fx> (fx+ by bh) cy0))))
+      (if (not vis)
+        (build-pboxes-go bs cs fxs (fx+ i 1) n sy vw vh acc cnt)
+        (let* ((k (we/webbox-kind b)) (href (we/webbox-href b)) (did (we/webbox-dom-id b))
+               (inter (or (fx> (len href) 0) (fx> (len did) 0) (fx= k 3) (fx= k 4)))
+               (m (w16fx/make-mat2d 65536 0 0 65536 (fx* bx 65536) (fx* by 65536)))
+               (pb (wl17/make-presentedboxv17 (we/webbox-id b) (we/webbox-id b) bx by bw bh href did did suid m
+                                              cx0 cy0 cx1 cy1 nil inter)))
+          (build-pboxes-go bs cs fxs (fx+ i 1) n sy vw vh (cons pb acc) (fx+ cnt 1)))))))
+
+;; Build PresentedScrollV17 snapshot from laid-out PaintClip inner scroll containers (`overflow: auto|scroll`, <= 64).
+(def- build-pscrolls-go ((cs (vec w12/PaintClip)) (i i64) (n i64) (sy i64)
+                         (offs (map i64 (pair i64 i64))) (acc (list wl17/PresentedScrollV17)) (cnt i64))
+    -> (vec wl17/PresentedScrollV17)
+  (if (or (fx>= i n) (fx>= cnt 64))
+    (apply vec (reverse acc))
+    (let* ((c (at cs i)) (ov (w12/paintclip-overflow c))
+           (ch (w12/paintclip-h c)) (cth (w12/paintclip-content-h c)))
+      (if (or (fx< ov 2) (fx<= cth ch))
+        (build-pscrolls-go cs (fx+ i 1) n sy offs acc cnt)
+        (let* ((uid (fx+ i 1))
+               (cur (get-or offs uid (cons 0 0)))
+               (ps (wl17/make-presentedscrollv17 uid (w12/paintclip-x c) (fx- (w12/paintclip-y c) sy)
+                                                 (w12/paintclip-w c) ch (w12/paintclip-w c) cth (car cur) (cdr cur))))
+          (build-pscrolls-go cs (fx+ i 1) n sy offs (cons ps acc) (fx+ cnt 1)))))))
+
+;; Paint cached page at `(scroll-y, vd)` and atomically publish authoritative `PresentedFrame` ONLY after paint succeeds!
+(def- paint-page-out-ext ((st0 BwState) (pg we/WebPage) (vw i64) (vh i64) (dpr-q4 i64) (scroll-y i64)
+                          (scroll-offs (map i64 (pair i64 i64))) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (let ((vd (w17/v17-viewport-desc vw vh dpr-q4)))
+    (if (not (w17/viewportdesc-ok vd))
+      -1
+      (let* ((dq (w17/viewportdesc-eff-dpr-q4 vd))
+             (pw (w17/viewportdesc-backing-w vd))
+             (ph (w17/viewportdesc-backing-h vd))
+             (need (fx* (fx* pw ph) 4))
+             (sy (clampi scroll-y 0 1073741824))
+             (u (row-unit dq)))
+        (if (or (ffi-ptr-null? out-buf) (fx< out-cap need))
+          (fx- -1 need)
+          (let* ((fb0 (bwstate-fb st0))
+                 (fb (ensure-fb fb0 need))
+                 (st1 (if (eq fb fb0) st0 (commit-fb st0 fb)))
+                 (_ (if (and (not (eq fb fb0)) (fx> (bwframe-ptr fb0) 0) (not (fx= (bwframe-ptr fb) (bwframe-ptr fb0))))
+                      (ffi-free-buf (bwframe-ptr fb0) (bwframe-cap fb0))
+                      nil))
+                 (has-ov (or (fx> (len (we/webpage-stickies pg)) 0) (fx> (len (we/webpage-fixeds pg)) 0)))
+                 (plan (if has-ov (vec 0 ph 0 0 0) (blit-plan fb (bwstate-gen st1) pw ph dq sy u)))
+                 (r0 (at plan 0))
+                 (r1 (at plan 1))
+                 (s0 (fx+ sy (fx/ (fx* r0 16) dq)))
+                 (s1 (fx+ (fx+ sy (fx/ (fx* r1 16) dq)) 1))
+                 (st2 (commit-fb (warm-visible st1 pg s0 s1 dq) (make-bwframe (bwframe-ptr fb) (bwframe-cap fb) 0 0 0 0 -1))))
+            (if (fx> (at plan 4) 0)
+              (ffi-copy-at out-buf (fx* (fx* (at plan 3) pw) 4) (bwframe-ptr fb) (fx* (fx* (at plan 2) pw) 4)
+                (fx* (fx* (at plan 4) pw) 4))
+              0)
+            (if (fx< (if (fx< r0 r1) (paint-strips st2 (visible-page pg s0 s1) pw dq sy r0 r1 (strip-rows pw u) out-buf) 0) 0)
+              (progn (ffi-state-set (bw-with-pframe st2 (bwstate-fb st2) (bwstate-next-fid st2) (wl17/empty-presented-frame))) -1)
+              (let* ((fb1 (if (and (fx> (bwframe-ptr fb) 0) (fx>= (bwframe-cap fb) need))
+                            (progn (if (fx< r0 r1) (ffi-copy-at (bwframe-ptr fb) 0 out-buf 0 need) 0)
+                                   (make-bwframe (bwframe-ptr fb) (bwframe-cap fb) pw ph dq sy (bwstate-gen st2)))
+                            (make-bwframe (bwframe-ptr fb) (bwframe-cap fb) pw ph dq sy (bwstate-gen st2))))
+                     (fid1 (fx+ (bwstate-next-fid st2) 1))
+                     (max-ry (let ((m (fx- (we/webpage-content-h pg) vh))) (if (fx> m 0) m 0)))
+                     (bs (we/webpage-boxes pg))
+                     (cs (we/webpage-clips pg))
+                     (fxs (we/webpage-fixeds pg))
+                     (pboxes (build-pboxes-go bs cs fxs 0 (len bs) sy vw vh nil 0))
+                     (pscrolls (build-pscrolls-go cs 0 (len cs) sy scroll-offs nil 0))
+                     ;; Fail closed to non-interactive if capture had to truncate > 4096 boxes or > 64 scrollers!
+                     (comp? (and (fx<= (len bs) 4096) (fx<= (len cs) 64)))
+                     (pf1 (wl17/make-presentedframe fid1 (bwstate-content-rev st2) vd
+                            (if (bwstate-dark st2) 1 0) comp? sy max-ry scroll-offs pscrolls pboxes nil)))
+                (ffi-state-set (bw-with-pframe st2 fb1 fid1 pf1))
+                need))))))))
+
 (def- paint-page-out ((st0 BwState) (pg we/WebPage) (vw i64) (vh i64) (dpr-q4 i64) (scroll-y i64)
                       (out-buf any) (out-cap i64)) -> i64 !ffi
-  (let* ((dq (eff-dpr-q4 vw vh dpr-q4))
-         (wh (phys-dims vw vh dq))
-         (pw (car wh))
-         (ph (cdr wh))
-         (need (fx* (fx* pw ph) 4))
-         (sy (clampi scroll-y 0 1073741824))
-         (u (row-unit dq)))
-    (if (or (ffi-ptr-null? out-buf) (fx< out-cap need))
-      (fx- -1 need)
-      (let* ((fb0 (bwstate-fb st0))
-             (fb (ensure-fb fb0 need))
-             (st1 (if (eq fb fb0) st0 (commit-fb st0 fb)))
-             (_ (if (and (not (eq fb fb0)) (fx> (bwframe-ptr fb0) 0) (not (fx= (bwframe-ptr fb) (bwframe-ptr fb0))))
-                  (ffi-free-buf (bwframe-ptr fb0) (bwframe-cap fb0))
-                  nil))
-             (has-ov (or (fx> (len (we/webpage-stickies pg)) 0) (fx> (len (we/webpage-fixeds pg)) 0)))
-             (plan (if has-ov (vec 0 ph 0 0 0) (blit-plan fb (bwstate-gen st1) pw ph dq sy u)))
-             (r0 (at plan 0))
-             (r1 (at plan 1))
-             (s0 (fx+ sy (fx/ (fx* r0 16) dq)))
-             (s1 (fx+ (fx+ sy (fx/ (fx* r1 16) dq)) 1))
-             (st2 (commit-fb (warm-visible st1 pg s0 s1 dq) (make-bwframe (bwframe-ptr fb) (bwframe-cap fb) 0 0 0 0 -1))))
-        (if (fx> (at plan 4) 0)
-          (ffi-copy-at out-buf (fx* (fx* (at plan 3) pw) 4) (bwframe-ptr fb) (fx* (fx* (at plan 2) pw) 4)
-            (fx* (fx* (at plan 4) pw) 4))
-          0)
-        (if (fx< (if (fx< r0 r1) (paint-strips st2 (visible-page pg s0 s1) pw dq sy r0 r1 (strip-rows pw u) out-buf) 0) 0)
-          -1
-          (progn
-            (if (and (fx> (bwframe-ptr fb) 0) (fx>= (bwframe-cap fb) need))
-              (progn
-                (if (fx< r0 r1) (ffi-copy-at (bwframe-ptr fb) 0 out-buf 0 need) 0)
-                (commit-fb st2 (make-bwframe (bwframe-ptr fb) (bwframe-cap fb) pw ph dq sy (bwstate-gen st2))))
-              st2)
-            need))))))
+  (paint-page-out-ext st0 pg vw vh dpr-q4 scroll-y (wl17/presentedframe-scroll-offsets (bwstate-pframe st0)) out-buf out-cap))
 
 ;; Scratch reservation that sizes the young generation for one typical page build (the nursery grows once to 8 MiB).
 (def- nursery-reserve () -> i64 7864320)
@@ -464,25 +615,26 @@
 ;; An empty HTML payload for the cached URL re-renders the cached raw HTML with the current V9 subresources.
 (def browser-render-web-rgba ((url-ptr any) (url-len i64) (html-ptr any) (html-len i64) (vw i64) (vh i64)
                               (dpr-q4 i64) (scroll-y i64) (dark i64) (out-buf any) (out-cap i64)) -> i64 !ffi
-  (cond
-    ((or (fx< url-len 1) (fx> url-len 8192) (ffi-ptr-null? url-ptr)
-         (fx< html-len 0) (fx> html-len (max-doc-bytes)) (fx< out-cap 0)
-         (fx< vw 1) (fx< vh 1)) -1)
-    ((and (fx> html-len 0) (ffi-ptr-null? html-ptr)) -1)
-    (t
-     (let* ((dk (not (fx= dark 0)))
-            (st (bw-state))
-            (url (ffi-read-str url-ptr url-len))
-            (sb0 (bwstate-sub st))
-            (reuse (and (fx= html-len 0) (equal (bwsub-url sb0) url) (fx> (len (bwsub-raw-html sb0)) 0)))
-            (sb1 (sub-for-render sb0 url reuse))
-            (st-gen (if reuse st (bw-bump-parse-gen st)))
-            (st0 (ffi-state-set (bw-with-sub (bw-with-page st-gen nil dk 0) sb1)))
-            (_q (quiesce-nursery))
-            (html (cond (reuse (bwsub-raw-html sb1)) ((fx= html-len 0) "") (t (ffi-read-str html-ptr html-len))))
-            (pg (load-page st0 sb1 url html vw vh dk))
-            (st1 (ffi-state-set (bw-with-sub (bw-with-page st0 pg dk 1) (sub-with-html sb1 html nil)))))
-       (paint-page-out st1 pg vw vh dpr-q4 scroll-y out-buf out-cap)))))
+  (let ((vd (w17/v17-viewport-desc vw vh dpr-q4)))
+    (cond
+      ((or (fx< url-len 1) (fx> url-len 8192) (ffi-ptr-null? url-ptr)
+           (fx< html-len 0) (fx> html-len (max-doc-bytes)) (fx< out-cap 0)
+           (not (w17/viewportdesc-ok vd))) -1)
+      ((and (fx> html-len 0) (ffi-ptr-null? html-ptr)) -1)
+      (t
+       (let* ((dk (not (fx= dark 0)))
+              (st (bw-state))
+              (url (ffi-read-str url-ptr url-len))
+              (sb0 (bwstate-sub st))
+              (reuse (and (fx= html-len 0) (equal (bwsub-url sb0) url) (fx> (len (bwsub-raw-html sb0)) 0)))
+              (sb1 (sub-for-render sb0 url reuse))
+              (st-gen (if reuse st (bw-bump-parse-gen st)))
+              (st0 (ffi-state-set (bw-with-sub (bw-with-page st-gen nil dk 0) sb1)))
+              (_q (quiesce-nursery))
+              (html (cond (reuse (bwsub-raw-html sb1)) ((fx= html-len 0) "") (t (ffi-read-str html-ptr html-len))))
+              (pg (load-page st0 sb1 url html vw vh dk))
+              (st1 (ffi-state-set (bw-with-sub (bw-with-page st0 pg dk 1) (sub-with-html sb1 html nil)))))
+         (paint-page-out-ext st1 pg vw vh dpr-q4 scroll-y (if reuse (wl17/presentedframe-scroll-offsets (bwstate-pframe st)) (map)) out-buf out-cap))))))
 
 ;; Re-lay out `pg` at CSS viewport `(vw, vh)` with the layout-metrics atlases, preserving any applied JS state overlay.
 (def- relayout-page ((st BwState) (pg we/WebPage) (vw i64) (vh i64)) -> we/WebPage
@@ -526,15 +678,14 @@
   (let ((pg (bwstate-page st)))
     (if (null pg) nil (page-for-viewport st (we/webpage-vw pg) (we/webpage-vh pg)))))
 
-;; Repaint the cached WebPage at a new scroll offset without re-parsing HTML/CSS/JS. Returns -1 when no page.
+;; Repaint the cached WebPage at a new scroll offset using unified `v17-viewport-desc`. Returns -1 when invalid/no page.
 (def browser-web-scroll-rgba ((scroll-y i64) (vw0 i64) (vh0 i64) (dpr-q4 i64) (out-buf any) (out-cap i64)) -> i64 !ffi
-  (if (or (fx< out-cap 0) (fx< vw0 1) (fx< vh0 1))
-    -1
-    (let* ((vw (clampi vw0 1 4096))
-           (vh (clampi vh0 1 4096))
-           (st (bw-state))
-           (pg (page-for-viewport st vw vh)))
-      (if (null pg) -1 (paint-page-out (bw-state) pg vw vh dpr-q4 scroll-y out-buf out-cap)))))
+  (let ((vd (w17/v17-viewport-desc vw0 vh0 dpr-q4)))
+    (if (or (fx< out-cap 0) (not (w17/viewportdesc-ok vd)))
+      -1
+      (let* ((st (bw-state))
+             (pg (page-for-viewport st vw0 vh0)))
+        (if (null pg) -1 (paint-page-out (bw-state) pg vw0 vh0 dpr-q4 scroll-y out-buf out-cap))))))
 
 ;; Index of the topmost form control of `cs[0, i]` containing page point `(x, y)`, or -1.
 (def- hit-ctl-rev ((cs (vec we/WebControl)) (i i64) (x i64) (y i64)) -> i64
@@ -667,25 +818,34 @@
         (write-out (cat "{\"ok\":false,\"fonts_loaded\":" nf ",\"loads\":" (str (bwstate-loads st)) "}")
                    out-buf out-cap)
         (with-arena
-          (write-out (cat "{\"ok\":true,\"title\":" (qstr (we/webpage-title pg))
-                          ",\"url\":" (qstr (we/webpage-url pg))
-                          ",\"content_h\":" (str (we/webpage-content-h pg))
-                          ",\"boxes\":" (str (len (we/webpage-boxes pg)))
-                          ",\"scripts_ran\":" (str (we/webpage-scripts-ran pg))
-                          ",\"scripts_skipped\":" (str (we/webpage-scripts-skipped pg))
-                          ",\"ignored_tags\":" (str (we/webpage-ignored-tags pg))
-                          ",\"console_logs\":" (logs-json (we/webpage-console-logs pg) t "[")
-                          ",\"fonts_loaded\":" nf
-                          ",\"loads\":" (str (bwstate-loads st))
-                          ",\"parse_gen\":" (str (we/webpage-parse-gen pg))
-                          ",\"imgCount\":" (str (we/web-page-img-count pg))
-                          ",\"controlCount\":" (str (we/web-page-control-count pg))
-                          ",\"cssCount\":" (str (bwsub-css-count (bwstate-sub st)))
-                          ",\"imgsLoaded\":" (str (bwsub-img-count (bwstate-sub st)))
-                          ",\"devtools\":{\"security\":{\"tier\":\"lean-web\",\"sandboxed\":true,\"wasm_imports\":0},\"hit_targets\":"
-                          (str (count-hit-boxes (we/webpage-boxes pg) 0 (len (we/webpage-boxes pg)) 0))
-                          ",\"source_bytes\":" (str (len (we/webpage-raw-html pg))) "}}")
-                     out-buf out-cap))))))
+          (let* ((pf (bwstate-pframe st))
+                 (vp (wl17/presentedframe-vp pf))
+                 (pfid (wl17/presentedframe-frame-id pf)))
+            (write-out (cat "{\"ok\":true,\"title\":" (qstr (we/webpage-title pg))
+                            ",\"url\":" (qstr (we/webpage-url pg))
+                            ",\"content_h\":" (str (we/webpage-content-h pg))
+                            ",\"boxes\":" (str (len (we/webpage-boxes pg)))
+                            ",\"scripts_ran\":" (str (we/webpage-scripts-ran pg))
+                            ",\"scripts_skipped\":" (str (we/webpage-scripts-skipped pg))
+                            ",\"ignored_tags\":" (str (we/webpage-ignored-tags pg))
+                            ",\"console_logs\":" (logs-json (we/webpage-console-logs pg) t "[")
+                            ",\"fonts_loaded\":" nf
+                            ",\"loads\":" (str (bwstate-loads st))
+                            ",\"frame_id\":" (str (if (fx> pfid 0) pfid (bwstate-gen st)))
+                            ",\"frame_complete\":" (if (wl17/presentedframe-complete pf) "true" "false")
+                            ",\"content_rev\":" (str (bwstate-content-rev st))
+                            ",\"backing_w\":" (str (w17/viewportdesc-backing-w vp))
+                            ",\"backing_h\":" (str (w17/viewportdesc-backing-h vp))
+                            ",\"eff_dpr_q4\":" (str (w17/viewportdesc-eff-dpr-q4 vp))
+                            ",\"parse_gen\":" (str (we/webpage-parse-gen pg))
+                            ",\"imgCount\":" (str (we/web-page-img-count pg))
+                            ",\"controlCount\":" (str (we/web-page-control-count pg))
+                            ",\"cssCount\":" (str (bwsub-css-count (bwstate-sub st)))
+                            ",\"imgsLoaded\":" (str (bwsub-img-count (bwstate-sub st)))
+                            ",\"devtools\":{\"security\":{\"tier\":\"lean-web\",\"sandboxed\":true,\"wasm_imports\":0},\"hit_targets\":"
+                            (str (count-hit-boxes (we/webpage-boxes pg) 0 (len (we/webpage-boxes pg)) 0))
+                            ",\"source_bytes\":" (str (len (we/webpage-raw-html pg))) "}}")
+                       out-buf out-cap)))))))
 
 (export-c "browser_load_font" browser-load-font
   ((slot i64) (ptr c-ptr) (n i64)) -> i64)
@@ -759,6 +919,10 @@
 ;; Store a pre-decoded RGBA bitmap (from lazy `alien_browser_media.wasm`) directly into the page image cache.
 ;; Enforces strict dimension bounds (`1..4096`), exact `rgba-len == w * h * 4` (<= 16 MiB), `vs/sec-img-dim-clamp`,
 ;; and Lean `vs/sec-subresource-img-ok` before reading RGBA bytes or allocating the pixel buffer.
+(def- sub-set-imgs ((sb BwSub) (im (map str pt/BitmapAsset)) (cnt i64) (px i64)) -> BwSub
+  (make-bwsub (bwsub-url sb) (bwsub-raw-html sb) (bwsub-ext-css sb) (bwsub-css-count sb)
+    (bwsub-css-bytes sb) (bwsub-css-urls sb) im cnt px (bwsub-form-vals sb) (bwsub-focus-ctl sb) t))
+
 (def browser-web-put-image-rgba ((url-ptr any) (url-len i64) (w i64) (h i64) (rgba-ptr any) (rgba-len i64)) -> i64 !ffi
   (cond
     ((or (fx< url-len 1) (fx> url-len 8192) (ffi-ptr-null? url-ptr)
@@ -768,35 +932,19 @@
          (not (fx= rgba-len (fxshl (fx* w h) 2)))
          (not (fx= (vs/sec-img-dim-clamp w h 4096) 1))) -1)
     (t
-     (let* ((st (bw-state))
-            (sb (bwstate-sub st))
-            (url (ffi-read-str url-ptr url-len))
-            (new-px (fx* w h))
+     (let* ((st (bw-state)) (sb (bwstate-sub st)) (url (ffi-read-str url-ptr url-len)) (new-px (fx* w h))
             (replacing (has (bwsub-imgs sb) url))
-            (old-px (if replacing
-                      (let ((old-bm (get (bwsub-imgs sb) url)))
-                        (fx* (pt/bitmapasset-w old-bm) (pt/bitmapasset-h old-bm)))
-                      0))
-            (base-px (if replacing
-                       (let ((d (fx- (bwsub-img-px sb) old-px))) (if (fx< d 0) 0 d))
-                       (bwsub-img-px sb)))
-            (cnt0 (if replacing
-                    (let ((c (fx- (bwsub-img-count sb) 1))) (if (fx< c 0) 0 c))
-                    (bwsub-img-count sb))))
+            (old-px (if replacing (let ((b0 (get (bwsub-imgs sb) url))) (fx* (pt/bitmapasset-w b0) (pt/bitmapasset-h b0))) 0))
+            (base-px (if replacing (let ((d (fx- (bwsub-img-px sb) old-px))) (if (fx< d 0) 0 d)) (bwsub-img-px sb)))
+            (cnt0 (if replacing (let ((c (fx- (bwsub-img-count sb) 1))) (if (fx< c 0) 0 c)) (bwsub-img-count sb))))
        (if (not (fx= (vs/sec-subresource-img-ok (clampi cnt0 -1 1000000) (clampi base-px -1 100000000) new-px) 1))
          -1
-         (let* ((raw (ffi-read-str rgba-ptr rgba-len))
-                ((buf !u8-vec) (u8-vec-copy-str (pt/buf-make w h) 0 raw))
+         (let* (((buf !u8-vec) (u8-vec-copy-str (pt/buf-make w h) 0 (ffi-read-str rgba-ptr rgba-len)))
                 (bm (pt/make-bitmapasset 0 "web" 1 w h buf)))
-           (if replacing
-             (let ((sb1 (make-bwsub (bwsub-url sb) (bwsub-raw-html sb) (bwsub-ext-css sb) (bwsub-css-count sb)
-                          (bwsub-css-bytes sb) (bwsub-css-urls sb) (put (bwsub-imgs sb) url bm)
-                          (bwsub-img-count sb) (fx+ base-px new-px) (bwsub-form-vals sb) (bwsub-focus-ctl sb) t)))
-               (ffi-state-set (bw-with-sub st sb1))
-               0)
-             (progn
-               (ffi-state-set (bw-with-sub st (sub-with-img sb url bm new-px)))
-               0))))))))
+           (ffi-state-set (bw-with-sub st (sub-set-imgs sb (put (bwsub-imgs sb) url bm)
+                                            (if replacing (bwsub-img-count sb) (fx+ (bwsub-img-count sb) 1))
+                                            (fx+ base-px new-px))))
+           0))))))
 
 ;; Return inline `data:image/*` img srcs and `<svg>...</svg>` payloads from the current raw HTML as JSON
 ;; so the shell can lazily decode them in `alien_browser_media.wasm` and inject pixels via `browser_web_put_image_rgba`.
@@ -808,17 +956,23 @@
         (write-out "[]" out-ptr out-cap)
         (write-out (wm/web-h5-inline-media-json raw 32) out-ptr out-cap)))))
 
-;; V12 bounded live Find-in-Page over the active WebPage returning `{ok, query, count, truncated, matches:[...]}`.
+;; V12/V17 bounded live Find-in-Page (`#79`: query <= 128 B, password-excluded, tagged with content_rev & frame_id).
 (def browser-web-find-v12-json ((q-ptr any) (q-len i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
   (cond
-    ((or (fx< q-len 0) (fx> q-len 256) (fx< out-cap 0) (and (fx> q-len 0) (ffi-ptr-null? q-ptr))) -1)
+    ((or (fx< q-len 0) (fx> q-len 128) (fx< out-cap 0) (and (fx> q-len 0) (ffi-ptr-null? q-ptr))) -1)
     (t
-     (let ((pg (cur-page (bw-state))))
+     (let* ((st (bw-state)) (pg (bwstate-page st)) (pf (bwstate-pframe st)))
        (if (null pg)
-         (write-out "{\"ok\":true,\"query\":\"\",\"count\":0,\"truncated\":false,\"matches\":[]}" out-ptr out-cap)
+         (write-out "{\"ok\":true,\"query\":\"\",\"count\":0,\"truncated\":false,\"matches\":[],\"content_rev\":0,\"frame_id\":0}" out-ptr out-cap)
          (with-arena
-           (let ((q (if (fx= q-len 0) "" (ffi-read-str q-ptr q-len))))
-             (write-out (we/web-find-in-page-v12-json pg q) out-ptr out-cap))))))))
+           (let* ((q (if (fx= q-len 0) "" (ffi-read-str q-ptr q-len)))
+                  (base (we/web-find-in-page-v12-json pg q))
+                  (bn (len base))
+                  (tagged (if (and (fx> bn 1) (fx= (byte base (fx- bn 1)) 125))
+                            (cat (sub base 0 (fx- bn 1)) ",\"content_rev\":" (str (bwstate-content-rev st))
+                                 ",\"frame_id\":" (str (wl17/presentedframe-frame-id pf)) "}")
+                            base)))
+             (write-out tagged out-ptr out-cap))))))))
 
 ;; Audited external stylesheet, image and audio URLs of the current page (`wm/web-h5-subresources-json`,
 ;; http/https public hosts only) as `{"stylesheets":[...],"images":[...],"audios":[...]}`.
@@ -899,27 +1053,50 @@
       (cat "{\"ok\":true,\"action\":\"navigate\",\"url\":" (qstr url) "}")
       "{\"ok\":false,\"action\":\"blocked\",\"error\":\"form action blocked by URL policy\"}")))
 
-;; Commit live value `val` (ignored for buttons) and focus `id` for control `c` of `pg` to the V9 cache only when
-;; the JSON response fits `out-buf`/`out-cap`, so a resize retry never mutates state twice.
+;; Fast deterministic string hash for action-URL tuple binding inside BwPwdEntry.
+(def- hash-str-go ((s str) (i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n) h (hash-str-go s (fx+ i 1) n (fxand (fx+ (fx* h 131) (byte s i)) 2147483647))))
+
+;; Repeat '*' up to 64 bytes for visual password masking inside BwSub (zero plaintext password bytes ever in BwSub!).
+(def- mask-stars-go ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (mask-stars-go (fx- n 1) (strbuf-push-byte! sb 42))))
+
+;; Commit live value `val` (ignored for buttons) and focus `id` for control `c` of `pg`.
+;; Password values are validated via `w17/v17-input-edit` and stored EXCLUSIVELY in tuple-bound `BwState.pwd-ephem`
+;; (NEVER placing plaintext password bytes into `BwSub.form-vals`!).
 (def- apply-input-out ((pg we/WebPage) (c we/WebControl) (id str) (val str) (submit i64)
                        (out-buf any) (out-cap i64)) -> i64 !ffi
   (let* ((st (bw-state))
          (sb (bwstate-sub st))
-         (btn? (or (equal (we/webcontrol-kind c) "submit") (equal (we/webcontrol-kind c) "button")))
-         (fvs (if btn? (bwsub-form-vals sb) (put (bwsub-form-vals sb) (ctl-key c) val)))
-         (js (if (fx= submit 0) "{\"ok\":true,\"action\":\"update\"}" (submit-json pg c fvs))))
-    (if (and (not (ffi-ptr-null? out-buf)) (fx>= out-cap (len js)))
-      (ffi-state-set (bw-with-sub st (sub-with-form sb fvs id)))
-      nil)
-    (write-out js out-buf out-cap)))
+         (kind (we/webcontrol-kind c))
+         (btn? (or (equal kind "submit") (equal kind "button")))
+         (pwd? (equal kind "password"))
+         (ed-ok (or btn? (w17/inputeditres-ok (w17/v17-input-edit "" 0 0 0 0 val pwd?)))))
+    (if (not ed-ok)
+      (write-out "{\"ok\":false,\"action\":\"blocked\",\"error\":\"invalid UTF-8 or over-cap input\"}" out-buf out-cap)
+      (let* ((ck (ctl-key c))
+             (fvs (cond (btn? (bwsub-form-vals sb))
+                        (pwd? (put (bwsub-form-vals sb) ck (mask-stars-go (let ((m (w17/v17-utf8-char-len val))) (if (fx> m 64) 64 m)) (strbuf-new 16))))
+                        (t (put (bwsub-form-vals sb) ck val))))
+             (pws (if pwd?
+                    (let* ((act (we/webcontrol-form-action c))
+                           (ah (hash-str-go act 0 (len act) 5381))
+                           (dhttps (fx= (url-scheme-code (we/webpage-url pg)) (vs/SCHEME-HTTPS)))
+                           (ent (make-bwpwdentry val (we/webpage-parse-gen pg) id kind (str (we/webcontrol-form-id c)) ah "POST" dhttps)))
+                      (put (bwstate-pwd-ephem st) ck ent))
+                    (bwstate-pwd-ephem st)))
+             (js (if (fx= submit 0) "{\"ok\":true,\"action\":\"update\"}" (submit-json pg c fvs))))
+        (if (and (not (ffi-ptr-null? out-buf)) (fx>= out-cap (len js)))
+          (ffi-state-set (bw-with-pwd-sub st (sub-with-form sb fvs id) pws))
+          nil)
+        (write-out js out-buf out-cap)))))
 
-;; Set the live value of control `ctl` (ignored for buttons), focus it, and mark the page for a rebuild. With
-;; `submit != 0` also resolve the form action into a safe GET URL: `{"ok":true,"action":"navigate","url":...}`,
-;; else `{"ok":true,"action":"update"}`; unknown controls and blocked actions return `ok:false`.
+;; Set the live value of control `ctl` (ignored for buttons), focus it, and mark the page for a rebuild.
+;; Aligned to 8,192 B UTF-8 cap (`#78 sec-form-input-iso-v17-ok`).
 (def browser-web-set-input-json ((ctl-ptr any) (ctl-len i64) (val-ptr any) (val-len i64) (submit i64)
                                  (out-buf any) (out-cap i64)) -> i64 !ffi
   (cond
-    ((or (fx< ctl-len 1) (fx> ctl-len 1024) (ffi-ptr-null? ctl-ptr) (fx< val-len 0) (fx> val-len 65536)
+    ((or (fx< ctl-len 1) (fx> ctl-len 1024) (ffi-ptr-null? ctl-ptr) (fx< val-len 0) (fx> val-len 8192)
          (and (fx> val-len 0) (ffi-ptr-null? val-ptr)) (fx< out-cap 0)) -1)
     (t
      (let ((pg (cur-page (bw-state))))
@@ -931,17 +1108,9 @@
              (write-out "{\"ok\":false,\"error\":\"unknown control\"}" out-buf out-cap)
              (apply-input-out pg c id (if (fx= val-len 0) "" (ffi-read-str val-ptr val-len)) submit out-buf out-cap))))))))
 
-;; Case-insensitive find-in-page over the active WebPage's text boxes (`we/web-find-text-json`, <= 64 matches in
-;; page CSS px coordinates) -> `{"ok":true,"count":N,"matches":[{x,y,w,h,snippet}]}`.
+;; Legacy Find-in-Page entrypoint delegated directly to canonical `browser-web-find-v12-json` (§12.2.1).
 (def browser-web-find-json ((q-ptr any) (q-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
-  (cond
-    ((or (fx< q-len 0) (fx> q-len 256) (fx< out-cap 0) (and (fx> q-len 0) (ffi-ptr-null? q-ptr))) -1)
-    (t
-     (let ((pg (cur-page (bw-state))))
-       (if (null pg)
-         (write-out "{\"ok\":false,\"count\":0,\"matches\":[]}" out-buf out-cap)
-         (with-arena
-           (write-out (we/web-find-text-json pg (if (fx= q-len 0) "" (ffi-read-str q-ptr q-len))) out-buf out-cap)))))))
+  (browser-web-find-v12-json q-ptr q-len out-buf out-cap))
 
 (export-c "browser_web_clear_subresources" browser-web-clear-subresources
   () -> i64)
@@ -1017,16 +1186,14 @@
       (let* ((bs (we/webpage-boxes pg)) (bi (hit-box-rev bs (fx- (len bs) 1) x-px y-px)))
         (if (fx< bi 0)
           (hover-info-fmt "default" "" "" "" "none")
-          (let* ((b (at bs bi)) (href (we/webbox-href b)) (did (we/webbox-dom-id b)) (k (we/webbox-kind b)))
-            (cond
-              ((fx> (len href) 0) (hover-info-fmt "pointer" href (we/webbox-text b) "" "link"))
-              ((and (fx> (len did) 0) (has (we/webpage-js-state pg) (cat "c:" did)))
-               (hover-info-fmt "pointer" "" (we/webbox-text b) did "js"))
-              ((fx= k 3) (hover-info-fmt "pointer" "" (we/webbox-text b) did "button"))
-              ((fx= k 4) (hover-info-fmt "text" "" "" did "input"))
-              ((or (fx= k 1) (fx= k 2)) (hover-info-fmt "text" "" "" "" "text"))
-              ((fx= k 7) (hover-info-fmt "default" "" "" "" "image"))
-              (t (hover-info-fmt "default" "" "" "" "box")))))))))
+          (let* ((b (at bs bi)) (href (we/webbox-href b)) (did (we/webbox-dom-id b)) (k (we/webbox-kind b))
+                 (has-href (fx> (len href) 0))
+                 (is-js (and (not has-href) (fx> (len did) 0) (has (we/webpage-js-state pg) (cat "c:" did))))
+                 (cur (cond ((or has-href is-js (fx= k 3)) "pointer") ((or (fx= k 4) (fx= k 1) (fx= k 2)) "text") (t "default")))
+                 (kd (cond (has-href "link") (is-js "js") ((fx= k 3) "button") ((fx= k 4) "input")
+                           ((or (fx= k 1) (fx= k 2)) "text") ((fx= k 7) "image") (t "box"))))
+            (hover-info-fmt cur (if has-href href "") (if (or has-href is-js (fx= k 3)) (we/webbox-text b) "")
+                            (if (or is-js (fx= k 3) (fx= k 4)) did "") kd)))))))
 
 ;; True when box b overlaps any kind="password" WebControl (blocks password copy).
 (def- overlaps-pwd? ((cs (vec we/WebControl)) (i i64) (n i64) (bx i64) (by i64) (bw i64) (bh i64)) -> bool
@@ -1209,6 +1376,10 @@
     (t (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (fx+ 224 (fxshr cp 12)))
          (fx+ 128 (fxand (fxshr cp 6) 63))) (fx+ 128 (fxand cp 63))))))
 
+(def- jesc-byte ((e i64)) -> i64
+  (cond ((or (fx= e 34) (fx= e 92) (fx= e 47)) e)
+        ((fx= e 110) 10) ((fx= e 114) 13) ((fx= e 116) 9) ((fx= e 98) 8) ((fx= e 102) 12) (t -1)))
+
 (def- jread-str-go ((s str) (i i64) (n i64) (sb !strbuf)) -> (pair str i64)
   (if (fx>= i n) (cons "" -1)
     (let ((b (byte s i)))
@@ -1216,14 +1387,9 @@
         ((fx= b 34) (cons (strbuf-to-str sb) (fx+ i 1)))
         ((fx= b 92)
          (if (fx>= (fx+ i 1) n) (cons "" -1)
-           (let ((e (byte s (fx+ i 1))))
+           (let* ((e (byte s (fx+ i 1))) (ec (jesc-byte e)))
              (cond
-               ((or (fx= e 34) (fx= e 92) (fx= e 47)) (jread-str-go s (fx+ i 2) n (strbuf-push-byte! sb e)))
-               ((fx= e 110) (jread-str-go s (fx+ i 2) n (strbuf-push-byte! sb 10)))
-               ((fx= e 114) (jread-str-go s (fx+ i 2) n (strbuf-push-byte! sb 13)))
-               ((fx= e 116) (jread-str-go s (fx+ i 2) n (strbuf-push-byte! sb 9)))
-               ((fx= e 98) (jread-str-go s (fx+ i 2) n (strbuf-push-byte! sb 8)))
-               ((fx= e 102) (jread-str-go s (fx+ i 2) n (strbuf-push-byte! sb 12)))
+               ((fx>= ec 0) (jread-str-go s (fx+ i 2) n (strbuf-push-byte! sb ec)))
                ((and (fx= e 117) (fx<= (fx+ i 6) n))
                 (let ((h0 (jhex-dig (byte s (fx+ i 2)))) (h1 (jhex-dig (byte s (fx+ i 3))))
                       (h2 (jhex-dig (byte s (fx+ i 4)))) (h3 (jhex-dig (byte s (fx+ i 5)))))
@@ -1330,45 +1496,36 @@
     (let ((p (let ((f (string-find s "|" i))) (if (fx< f 0) n f))))
       (if (fx= idx want) (parse-dec-v13 s i p 0) (parse-pipe-i64 s (fx+ idx 1) want (fx+ p 1) n)))))
 
+(def- (purge-nul-go v) ((ks (list str)) (m (map str v)) (out (map str v))) -> (map str v)
+  (if (null ks) out
+    (let ((k (car ks)))
+      (purge-nul-go (cdr ks) m (if (and (fx> (len k) 0) (fx= (byte k 0) 0)) out (put out k (get m k)))))))
 (def- purge-nul-prefix-go ((ks (list str)) (m (map str pt/BitmapAsset)) (out (map str pt/BitmapAsset))) -> (map str pt/BitmapAsset)
-  (if (null ks) out
-    (let ((k (car ks)))
-      (if (and (fx> (len k) 0) (fx= (byte k 0) 0))
-        (purge-nul-prefix-go (cdr ks) m out)
-        (purge-nul-prefix-go (cdr ks) m (put out k (get m k)))))))
-
+  (purge-nul-go ks m out))
 (def- purge-nul-str-go ((ks (list str)) (m (map str str)) (out (map str str))) -> (map str str)
-  (if (null ks) out
-    (let ((k (car ks)))
-      (if (and (fx> (len k) 0) (fx= (byte k 0) 0))
-        (purge-nul-str-go (cdr ks) m out)
-        (purge-nul-str-go (cdr ks) m (put out k (get m k)))))))
+  (purge-nul-go ks m out))
 
 (struct CanvasDesc (uid i64) (gen i64) (cturn i64) (w i64) (h i64))
 
-(def- jparse-cdesc-obj ((s str) (i0 i64) (n i64) (uid i64) (gen i64) (cturn i64) (w i64) (h i64)) -> (pair CanvasDesc i64)
-  (let ((i (jskip-ws s i0 n)))
+(def- jparse-cdesc-obj ((s str) (i0 i64) (n i64) (uid i64) (gen i64) (ct i64) (w i64) (h i64)) -> (pair CanvasDesc i64)
+  (let ((i (jskip-ws s i0 n)) (bad (make-canvasdesc -1 0 0 0 0)))
     (cond
-      ((fx>= i n) (cons (make-canvasdesc -1 0 0 0 0) -1))
-      ((fx= (byte s i) 125) (cons (make-canvasdesc uid gen cturn w h) (fx+ i 1)))
+      ((fx>= i n) (cons bad -1))
+      ((fx= (byte s i) 125)
+       (if (and (fx>= uid 0) (fx> gen 0) (fx>= ct 0) (fx>= w 1) (fx<= w 1024) (fx>= h 1) (fx<= h 1024) (fx<= (fx* w h) 262144))
+         (cons (make-canvasdesc uid gen ct w h) (fx+ i 1))
+         (cons bad -1)))
       (t
-       (let* ((kp (jread-str s i n)) (k (car kp)))
-         (if (fx< (cdr kp) 0) (cons (make-canvasdesc -1 0 0 0 0) -1)
-           (let ((c0 (jskip-ws s (cdr kp) n)))
-             (if (or (fx>= c0 n) (not (fx= (byte s c0) 58))) (cons (make-canvasdesc -1 0 0 0 0) -1)
-               (let* ((v0 (jskip-ws s (fx+ c0 1) n))
-                      (ve (jskip-prim s v0 n))
-                      (iv (parse-dec-v13 s v0 ve 0))
-                      (nx (jskip-ws s ve n))
-                      (u1 (if (equal k "uid") iv uid))
-                      (g1 (if (equal k "gen") iv gen))
-                      (t1 (if (equal k "content_turn_id") iv cturn))
-                      (w1 (if (equal k "w") iv w))
-                      (h1 (if (equal k "h") iv h)))
-                 (cond
-                   ((and (fx< nx n) (fx= (byte s nx) 44)) (jparse-cdesc-obj s (fx+ nx 1) n u1 g1 t1 w1 h1))
-                   ((and (fx< nx n) (fx= (byte s nx) 125)) (cons (make-canvasdesc u1 g1 t1 w1 h1) (fx+ nx 1)))
-                   (t (cons (make-canvasdesc -1 0 0 0 0) -1))))))))))))
+       (let* ((kp (jread-str s i n)) (k (car kp)) (c0 (if (fx< (cdr kp) 0) -1 (jskip-ws s (cdr kp) n))))
+         (if (or (fx< c0 0) (fx>= c0 n) (not (fx= (byte s c0) 58))) (cons bad -1)
+           (let* ((v0 (jskip-ws s (fx+ c0 1) n)) (ve (jskip-prim s v0 n)) (sv (sub s v0 ve))
+                  (nx (jskip-ws s ve n)) (iv (parse-i31-nn sv))
+                  (uid1 (if (equal k "uid") iv uid)) (gen1 (if (equal k "gen") iv gen))
+                  (ct1 (if (equal k "content_turn_id") iv ct)) (w1 (if (equal k "w") iv w)) (h1 (if (equal k "h") iv h)))
+             (cond
+               ((and (fx< nx n) (fx= (byte s nx) 44)) (jparse-cdesc-obj s (fx+ nx 1) n uid1 gen1 ct1 w1 h1))
+               ((and (fx< nx n) (fx= (byte s nx) 125)) (jparse-cdesc-obj s nx n uid1 gen1 ct1 w1 h1))
+               (t (cons bad -1))))))))))
 
 (def- jparse-canv-list-go ((s str) (i0 i64) (n i64) (acc (list CanvasDesc))) -> (pair (list CanvasDesc) i64)
   (let ((i (jskip-ws s i0 n)))
@@ -1396,29 +1553,40 @@
                 (v16 bool) (ns i64) (inc i64) (tn i64) (cv (list CanvasDesc))) -> JsStateEnv
   (make-jsstateenv t st lg ck dp rn v16 ns inc tn cv))
 
+(def- env-set-int ((e JsStateEnv) (field i64) (v i64)) -> JsStateEnv
+  (make-jsstateenv t (jsstateenv-st e) (jsstateenv-logs e) (jsstateenv-ckeys e) (jsstateenv-dp e)
+    (if (fx= field 0) v (jsstateenv-ran e))
+    (if (fx> field 0) t (jsstateenv-has-v16 e))
+    (if (fx= field 1) v (jsstateenv-nav-seq e))
+    (if (fx= field 2) v (jsstateenv-inc e))
+    (if (fx= field 3) v (jsstateenv-st-turn e))
+    (jsstateenv-canvases e)))
+
 (def- jparse-env-kv ((s str) (k str) (v0 i64) (n i64) (e JsStateEnv)) -> (pair JsStateEnv i64)
-  (let ((st (jsstateenv-st e)) (lg (jsstateenv-logs e)) (ck (jsstateenv-ckeys e)) (dp (jsstateenv-dp e))
-        (rn (jsstateenv-ran e)) (v16 (jsstateenv-has-v16 e)) (ns (jsstateenv-nav-seq e))
-        (inc (jsstateenv-inc e)) (tn (jsstateenv-st-turn e)) (cv (jsstateenv-canvases e)))
+  (let ((b0 (if (fx< v0 n) (byte s v0) 0)))
     (cond
-      ((and (equal k "state") (fx< v0 n) (fx= (byte s v0) 123))
-       (let ((mp (jparse-str-map-go s (fx+ v0 1) n (map)))) (cons (env-with e (car mp) lg ck dp rn v16 ns inc tn cv) (cdr mp))))
-      ((and (equal k "logs") (fx< v0 n) (fx= (byte s v0) 91))
-       (let ((lp (jparse-str-list-go s (fx+ v0 1) n nil))) (cons (env-with e st (car lp) ck dp rn v16 ns inc tn cv) (cdr lp))))
-      ((and (equal k "click_keys") (fx< v0 n) (fx= (byte s v0) 91))
-       (let ((lp (jparse-str-list-go s (fx+ v0 1) n nil))) (cons (env-with e st lg (car lp) dp rn v16 ns inc tn cv) (cdr lp))))
+      ((and (equal k "state") (fx= b0 123))
+       (let ((mp (jparse-str-map-go s (fx+ v0 1) n (map))))
+         (cons (env-with e (car mp) (jsstateenv-logs e) (jsstateenv-ckeys e) (jsstateenv-dp e) (jsstateenv-ran e)
+                 (jsstateenv-has-v16 e) (jsstateenv-nav-seq e) (jsstateenv-inc e) (jsstateenv-st-turn e) (jsstateenv-canvases e)) (cdr mp))))
+      ((and (or (equal k "logs") (equal k "click_keys")) (fx= b0 91))
+       (let ((lp (jparse-str-list-go s (fx+ v0 1) n nil)))
+         (cons (env-with e (jsstateenv-st e) (if (equal k "logs") (car lp) (jsstateenv-logs e))
+                 (if (equal k "click_keys") (car lp) (jsstateenv-ckeys e)) (jsstateenv-dp e) (jsstateenv-ran e)
+                 (jsstateenv-has-v16 e) (jsstateenv-nav-seq e) (jsstateenv-inc e) (jsstateenv-st-turn e) (jsstateenv-canvases e)) (cdr lp))))
       ((equal k "default_prevented")
-       (let ((ve (jskip-prim s v0 n))) (cons (env-with e st lg ck (equal (sub s v0 ve) "true") rn v16 ns inc tn cv) ve)))
-      ((equal k "scripts_ran")
-       (let ((ve (jskip-prim s v0 n))) (cons (env-with e st lg ck dp (clampi (parse-dec-v13 s v0 ve 0) 0 100000) v16 ns inc tn cv) ve)))
-      ((equal k "nav_seq")
-       (let ((ve (jskip-prim s v0 n))) (cons (env-with e st lg ck dp rn t (parse-dec-v13 s v0 ve 0) inc tn cv) ve)))
-      ((equal k "realm_incarnation")
-       (let ((ve (jskip-prim s v0 n))) (cons (env-with e st lg ck dp rn t ns (parse-dec-v13 s v0 ve 0) tn cv) ve)))
-      ((equal k "state_turn_id")
-       (let ((ve (jskip-prim s v0 n))) (cons (env-with e st lg ck dp rn t ns inc (parse-dec-v13 s v0 ve 0) cv) ve)))
-      ((and (equal k "canvases") (fx< v0 n) (fx= (byte s v0) 91))
-       (let ((cp (jparse-canv-list-go s (fx+ v0 1) n nil))) (cons (env-with e st lg ck dp rn t ns inc tn (car cp)) (cdr cp))))
+       (let ((ve (jskip-prim s v0 n)))
+         (cons (env-with e (jsstateenv-st e) (jsstateenv-logs e) (jsstateenv-ckeys e) (equal (sub s v0 ve) "true") (jsstateenv-ran e)
+                 (jsstateenv-has-v16 e) (jsstateenv-nav-seq e) (jsstateenv-inc e) (jsstateenv-st-turn e) (jsstateenv-canvases e)) ve)))
+      ((or (equal k "scripts_ran") (equal k "nav_seq") (equal k "realm_incarnation") (equal k "state_turn_id"))
+       (let* ((ve (jskip-prim s v0 n)) (sv (sub s v0 ve))
+              (fi (cond ((equal k "scripts_ran") 0) ((equal k "nav_seq") 1) ((equal k "realm_incarnation") 2) (t 3)))
+              (iv (cond ((fx= fi 0) (clampi (parse-i31-nn sv) 0 100000)) ((fx= fi 1) (parse-i31-nn sv)) (t (parse-i31-pos sv)))))
+         (cons (env-set-int e fi iv) ve)))
+      ((and (equal k "canvases") (fx= b0 91))
+       (let ((cp (jparse-canv-list-go s (fx+ v0 1) n nil)))
+         (cons (env-with e (jsstateenv-st e) (jsstateenv-logs e) (jsstateenv-ckeys e) (jsstateenv-dp e) (jsstateenv-ran e)
+                 t (jsstateenv-nav-seq e) (jsstateenv-inc e) (jsstateenv-st-turn e) (car cp)) (cdr cp))))
       (t (cons e (jskip-val s v0 n 0))))))
 
 (def- jparse-env-go ((s str) (i0 i64) (n i64) (env JsStateEnv)) -> JsStateEnv
@@ -1493,19 +1661,22 @@
          (if (not (jsstateenv-ok env))
            (write-out "{\"ok\":false,\"error\":\"invalid js state json\"}" out-buf out-cap)
            (let* ((sb0 (bwstate-sub st)) (fv0 (bwsub-form-vals sb0)) (im0 (bwsub-imgs sb0))
+                  (fc0 (bwstate-fence st))
                   (v16? (jsstateenv-has-v16 env))
-                  (has-hdr? (has fv0 (v16-reg-hdr-key)))
+                  (has-fc? (or (fx> (bwrealmfence-inc fc0) 0) (bwrealmfence-closed fc0)))
+                  (has-hdr? (or has-fc? (has fv0 (v16-reg-hdr-key))))
                   (hdr0 (get-or fv0 (v16-reg-hdr-key) "0|0|0"))
-                  (c-nav (parse-pipe-i64 hdr0 0 0 0 (len hdr0)))
-                  (c-inc (parse-pipe-i64 hdr0 0 1 0 (len hdr0)))
-                  (c-turn (parse-pipe-i64 hdr0 0 2 0 (len hdr0)))
+                  (c-nav (if has-fc? (bwrealmfence-nav-seq fc0) (parse-pipe-i64 hdr0 0 0 0 (len hdr0))))
+                  (c-inc (if has-fc? (bwrealmfence-inc fc0) (parse-pipe-i64 hdr0 0 1 0 (len hdr0))))
+                  (c-turn (if has-fc? (bwrealmfence-watermark fc0) (parse-pipe-i64 hdr0 0 2 0 (len hdr0))))
                   (n-nav (jsstateenv-nav-seq env)) (n-inc (jsstateenv-inc env)) (n-turn (jsstateenv-st-turn env))
                   (bad-bounds? (and v16?
-                                    (or (fx< n-nav 0) (fx> n-nav 4503599627370496)
-                                        (fx<= n-inc 0) (fx> n-inc 4503599627370496)
-                                        (fx< n-turn 0) (fx> n-turn 4503599627370496))))
-                  ;; Once a V16 fence/header exists, unversioned V15 payloads are rejected and ONLY the fence may advance (nav, inc)!
-                  (stale? (or (and has-hdr? (not v16?))
+                                    (or (fx< n-nav 0) (fx> n-nav 2147483647)
+                                        (fx<= n-inc 0) (fx> n-inc 2147483646)
+                                        (fx<= n-turn 0) (fx> n-turn 2147483647))))
+                  ;; Once a fence/header exists, closed ingress OR unversioned payloads OR stale (nav, inc, turn) fail closed!
+                  (stale? (or (bwrealmfence-closed fc0)
+                              (and has-hdr? (not v16?))
                               bad-bounds?
                               (and v16? has-hdr?
                                    (or (not (fx= n-nav c-nav))
@@ -1541,7 +1712,9 @@
                                 ",\"default_prevented\":" (if dp? "true" "false")
                                 ",\"missing_canvases\":" miss-json "}")))
                  (if (and (not (ffi-ptr-null? out-buf)) (fx>= out-cap (len out)))
-                   (ffi-state-set (bw-with-sub (bw-with-page st pg1 (bwstate-dark st) 0) sb))
+                   (let* ((st-p (bw-with-sub (bw-with-page st pg1 (bwstate-dark st) 0) sb))
+                          (st-f (if v16? (bw-with-fence st-p (make-bwrealmfence n-nav n-inc n-turn nil) (bwstate-canvases st-p)) st-p)))
+                     (ffi-state-set st-f))
                    nil)
                  (write-out out out-buf out-cap))))))))))
 
@@ -1562,13 +1735,29 @@
                    (bwstate-m1 st) (bwstate-f2 st) (bwstate-m2 st) (lim/browser-default-limits)))
               (pg1 (at r 0)) (fv1 (at r 1)) (fid (at r 2)) (val0 (at r 3)) (chg (at r 4))
               (cs1 (we/webpage-controls pg1))
-              (val (if (ctl-is-password? cs1 0 (len cs1) fid) "" val0))
+              (is-pwd (ctl-is-password? cs1 0 (len cs1) fid))
+              (val (if is-pwd "" val0))
+              (c-hit (if is-pwd (find-ctl pg1 fid) nil))
+              ;; Never store plaintext password bytes into BwSub.form-vals on keyboard edits (fail closed to old form-vals if c-hit is nil!).
+              (fv2 (cond
+                     ((and is-pwd (not (null c-hit)))
+                      (put fv1 (ctl-key c-hit) (mask-stars-go (let ((m (w17/v17-utf8-char-len val0))) (if (fx> m 64) 64 m)) (strbuf-new 16))))
+                     (is-pwd (bwsub-form-vals sb))
+                     (t fv1)))
+              (pws1 (if (and is-pwd (not (null c-hit)))
+                      (let* ((act (we/webcontrol-form-action c-hit))
+                             (ah (hash-str-go act 0 (len act) 5381))
+                             (dhttps (fx= (url-scheme-code (we/webpage-url pg1)) (vs/SCHEME-HTTPS))))
+                        (put (bwstate-pwd-ephem st) (ctl-key c-hit)
+                             (make-bwpwdentry val0 (we/webpage-parse-gen pg1) fid "password" (str (we/webcontrol-form-id c-hit)) ah "POST" dhttps)))
+                      (bwstate-pwd-ephem st)))
               (out (cat "{\"ok\":true,\"focused_id\":" (qstr fid)
                         ",\"value\":" (qstr val)
                         ",\"changed\":" (if chg "true" "false") "}")))
          (if (and chg (not (ffi-ptr-null? out-buf)) (fx>= out-cap (len out)))
-           (ffi-state-set (bw-with-sub (bw-with-page st pg1 (bwstate-dark st) 0)
-                                       (sub-with-html (sub-with-form sb fv1 fid) (bwsub-raw-html sb) nil)))
+           (ffi-state-set (bw-with-pwd-sub (bw-with-page st pg1 (bwstate-dark st) 0)
+                                           (sub-with-html (sub-with-form sb fv2 fid) (bwsub-raw-html sb) nil)
+                                           pws1))
            nil)
          (write-out out out-buf out-cap))))))
 
@@ -1585,98 +1774,216 @@
 ;; V16 Dedicated Canvas Compositor Slot, Explicit Realm Reset Fence & Bounded Scroll-At Routing
 ;; ---------------------------------------------------------------------------
 
-;; Explicit V16 renderer reset fence: advances `(nav_seq, last_inc := new_inc, last_turn := 0)` and
-;; atomically purges ALL expected canvas descriptors and uploaded canvas bitmaps. Returns 1 on accept, 0 on stale.
+;; Explicit V17 durable renderer reset fence (top-level BwRealmFence outside BwSub.form-vals, `[1, 2147483646]` live):
+;; advances `(nav_seq, inc := new_inc, watermark := 0, closed := nil)` and purges ALL canvas bitmaps & descriptors.
 (def browser-web-fence-realm-incarnation ((nav-seq i64) (new-inc i64)) -> i64 !ffi
-  (if (or (fx< nav-seq 0) (fx> nav-seq 4503599627370496) (fx<= new-inc 0) (fx> new-inc 4503599627370496))
+  (if (or (fx< nav-seq 0) (fx> nav-seq 2147483647) (fx<= new-inc 0) (fx> new-inc 2147483646))
     0
-    (let* ((st (bw-state)) (sb (bwstate-sub st))
-           (fv (bwsub-form-vals sb)) (hdr (get-or fv (v16-reg-hdr-key) "0|0|0"))
-           (cur-nav (parse-pipe-i64 hdr 0 0 0 (len hdr)))
-           (cur-inc (parse-pipe-i64 hdr 0 1 0 (len hdr))))
+    (let* ((st (bw-state)) (fc (bwstate-fence st))
+           (cur-nav (bwrealmfence-nav-seq fc)) (cur-inc (bwrealmfence-inc fc)))
       (if (or (fx< nav-seq cur-nav) (and (fx= nav-seq cur-nav) (fx<= new-inc cur-inc)))
         0
-        (let* ((fv1 (put (purge-nul-str-go (map-keys fv) fv (map)) (v16-reg-hdr-key)
+        (let* ((sb (bwstate-sub st)) (fv (bwsub-form-vals sb))
+               (fv1 (put (purge-nul-str-go (map-keys fv) fv (map)) (v16-reg-hdr-key)
                       (cat (str nav-seq) "|" (str new-inc) "|0")))
                (im1 (purge-nul-prefix-go (map-keys (bwsub-imgs sb)) (bwsub-imgs sb) (map)))
                (sb1 (make-bwsub (bwsub-url sb) (bwsub-raw-html sb) (bwsub-ext-css sb) (bwsub-css-count sb)
                       (bwsub-css-bytes sb) (bwsub-css-urls sb) im1 (bwsub-img-count sb) (bwsub-img-px sb)
-                      fv1 (bwsub-focus-ctl sb) t)))
-          (ffi-state-set (bw-with-sub st sb1))
+                      fv1 (bwsub-focus-ctl sb) t))
+               (st1 (bw-with-sub (bw-with-fence st (make-bwrealmfence nav-seq new-inc 0 nil) (map)) sb1)))
+          (ffi-state-set st1)
           1)))))
 
-;; Dedicated non-URL V16 canvas RGBA compositor upload enforcing EXACT 6-field match against expected canvas state
-;; (`nav_seq`, `realm_incarnation`, `content_turn_id`, `canvas_gen`, `w`, `h`). Returns 1 on accept, 0 on stale/mismatch, -1 on invalid args.
+;; Explicit V17 closed-ingress barrier: closes ALL ingress for `(nav_seq, inc)` immediately (even at epoch 2147483646!),
+;; ignores stale `nav_seq < cur-nav`, rejects sentinel `inc > 2147483646`, and purges ALL canvas/NUL entries from BwSub & BwCanvases.
+(def browser-web-close-realm-ingress ((nav-seq i64) (inc i64)) -> i64 !ffi
+  (if (or (fx< nav-seq 0) (fx> nav-seq 2147483647) (fx<= inc 0) (fx> inc 2147483646))
+    0
+    (let* ((st (bw-state)) (fc (bwstate-fence st))
+           (cur-nav (bwrealmfence-nav-seq fc)) (cur-inc (bwrealmfence-inc fc)))
+      (if (or (fx< nav-seq cur-nav) (and (fx= nav-seq cur-nav) (fx< inc cur-inc)))
+        0
+        (let* ((sb (bwstate-sub st)) (fv (bwsub-form-vals sb))
+               (fv1 (purge-nul-str-go (map-keys fv) fv (map)))
+               (im1 (purge-nul-prefix-go (map-keys (bwsub-imgs sb)) (bwsub-imgs sb) (map)))
+               (sb1 (make-bwsub (bwsub-url sb) (bwsub-raw-html sb) (bwsub-ext-css sb) (bwsub-css-count sb)
+                      (bwsub-css-bytes sb) (bwsub-css-urls sb) im1 (bwsub-img-count sb) (bwsub-img-px sb)
+                      fv1 (bwsub-focus-ctl sb) t))
+               (n-nav nav-seq)
+               (n-inc (if (fx> nav-seq cur-nav) inc (if (fx> inc cur-inc) inc cur-inc)))
+               (st1 (bw-with-sub (bw-with-fence st (make-bwrealmfence n-nav n-inc 2147483647 t) (map)) sb1)))
+          (ffi-state-set st1)
+          1)))))
+
+;; Dedicated non-URL V17 canvas RGBA compositor upload (9-arg ABI matching 6-field tuple + durable BwRealmFence/BwCanvases).
 (def browser-web-put-canvas-rgba ((nav-seq i64) (inc i64) (cturn i64) (uid i64) (cgen i64)
                                   (w i64) (h i64) (rgba-ptr any) (rgba-len i64)) -> i64 !ffi
   (cond
-    ((or (fx< nav-seq 0) (fx<= inc 0) (fx< cturn 0) (fx< uid 0) (fx<= cgen 0)
+    ((or (fx< nav-seq 0) (fx<= inc 0) (fx> inc 2147483646) (fx< cturn 0) (fx< uid 0) (fx<= cgen 0)
          (fx< w 1) (fx> w 1024) (fx< h 1) (fx> h 1024) (fx> (fx* w h) 262144)
          (ffi-ptr-null? rgba-ptr) (not (fx= rgba-len (fxshl (fx* w h) 2)))) -1)
     (t
-     (let* ((st (bw-state)) (sb (bwstate-sub st)) (fv (bwsub-form-vals sb))
+     (let* ((st (bw-state)) (fc (bwstate-fence st))
+            (sb (bwstate-sub st)) (fv (bwsub-form-vals sb))
             (hdr (get-or fv (v16-reg-hdr-key) "0|0|0"))
-            (cur-nav (parse-pipe-i64 hdr 0 0 0 (len hdr)))
-            (cur-inc (parse-pipe-i64 hdr 0 1 0 (len hdr)))
+            (cur-nav (if (fx> (bwrealmfence-inc fc) 0) (bwrealmfence-nav-seq fc) (parse-pipe-i64 hdr 0 0 0 (len hdr))))
+            (cur-inc (if (fx> (bwrealmfence-inc fc) 0) (bwrealmfence-inc fc) (parse-pipe-i64 hdr 0 1 0 (len hdr))))
             (mk (v16-canvas-meta-key uid))
             (mstr (get-or fv mk "")))
-       (if (or (not (fx= nav-seq cur-nav)) (not (fx= inc cur-inc)) (fx= (len mstr) 0))
-         0
-         (let ((e-inc (parse-pipe-i64 mstr 0 0 0 (len mstr)))
-               (e-ct (parse-pipe-i64 mstr 0 1 0 (len mstr)))
-               (e-gen (parse-pipe-i64 mstr 0 2 0 (len mstr)))
-               (e-w (parse-pipe-i64 mstr 0 3 0 (len mstr)))
-               (e-h (parse-pipe-i64 mstr 0 4 0 (len mstr))))
-           (if (not (and (fx= inc e-inc) (fx= cturn e-ct) (fx= cgen e-gen) (fx= w e-w) (fx= h e-h)))
-             0
-             (let* ((raw (ffi-read-str rgba-ptr rgba-len))
-                    ((buf !u8-vec) (u8-vec-copy-str (pt/buf-make w h) 0 raw))
-                    (bm (pt/make-bitmapasset uid "canvas" cgen w h buf))
-                    (im1 (put (bwsub-imgs sb) (v16-canvas-bmp-key uid) bm))
-                    (sb1 (make-bwsub (bwsub-url sb) (bwsub-raw-html sb) (bwsub-ext-css sb) (bwsub-css-count sb)
-                           (bwsub-css-bytes sb) (bwsub-css-urls sb) im1 (bwsub-img-count sb) (bwsub-img-px sb)
-                           fv (bwsub-focus-ctl sb) t)))
-               (ffi-state-set (bw-with-sub st sb1))
-               1))))))))
+       (let ((want (cat (str inc) "|" (str cturn) "|" (str cgen) "|" (str w) "|" (str h))))
+         (if (or (bwrealmfence-closed fc) (not (fx= nav-seq cur-nav)) (not (fx= inc cur-inc)) (not (equal mstr want)))
+           0
+           (let* (((buf !u8-vec) (u8-vec-copy-str (pt/buf-make w h) 0 (ffi-read-str rgba-ptr rgba-len)))
+                  (bm (pt/make-bitmapasset uid "canvas" cgen w h buf))
+                  (sb1 (sub-set-imgs sb (put (bwsub-imgs sb) (v16-canvas-bmp-key uid) bm) (bwsub-img-count sb) (bwsub-img-px sb))))
+             (ffi-state-set (bw-with-canvases st (put (bwstate-canvases st) uid bm) sb1))
+             1)))))))
 
-;; V16 bounded scroll-at routing ABI (`expected_frame_id` + preflight `<= 4096` & `dev_w*dev_h <= 8847360`
-;; + zero-mutation resize retry `-1 - needed` + mismatch refuses input delta while clamping bounds).
+;; Shared V17 frame-bound checked scroll execution routed strictly through authoritative `PresentedFrame`
+;; (`root-only? = t` routes via `pf-scroll-root` bypassing inner scrollers; `nil` routes via `pf-scroll-at-dev`).
+(def- scroll-v17-exec ((exp-fid i64) (ix i64) (iy i64) (dx-css i64) (dy-css i64) (w-css i64) (h-css i64)
+                       (vd w17/ViewportDesc) (dark-flags i64) (out-buf any) (out-cap i64) (root-only? bool)) -> i64 !ffi
+  (let* ((dev-w (w17/viewportdesc-backing-w vd)) (dev-h (w17/viewportdesc-backing-h vd))
+         (dq (w17/viewportdesc-eff-dpr-q4 vd)) (needed (fxshl (fx* dev-w dev-h) 2)))
+    (if (or (ffi-ptr-null? out-buf) (fx< out-cap needed))
+      (fx- -1 needed)
+      (let* ((st (bw-state)) (pg (bwstate-page st)) (pf (bwstate-pframe st)) (pvp (wl17/presentedframe-vp pf))
+             (dark? (not (fx= (fxand dark-flags 1) 0)))
+             (match-ok (and (not (null pg)) (wl17/pf-interactive? pf)
+                            (fx= exp-fid (wl17/presentedframe-frame-id pf))
+                            (fx= (w17/viewportdesc-w-css pvp) w-css) (fx= (w17/viewportdesc-h-css pvp) h-css)
+                            (fx= (w17/viewportdesc-eff-dpr-q4 pvp) dq)
+                            (equal (bwstate-dark st) dark?)))
+             (cur-sy (wl17/presentedframe-root-sy pf))
+             (cur-offs (wl17/presentedframe-scroll-offsets pf)))
+        (if (null pg)
+          -1
+          (if (not match-ok)
+            (let ((pg2 (page-for-viewport st w-css h-css)))
+              (if (null pg2) -1 (paint-page-out-ext (bw-state) pg2 w-css h-css dq cur-sy cur-offs out-buf out-cap)))
+            (let* ((so (if root-only?
+                         (wl17/pf-scroll-root pf dy-css)
+                         (wl17/pf-scroll-at-dev pf ix iy dx-css dy-css)))
+                   (sy1 (if (wl17/scrolloutcome-ok so) (wl17/scrolloutcome-root-sy so) cur-sy))
+                   (offs1 (if (wl17/scrolloutcome-ok so) (wl17/scrolloutcome-offsets so) cur-offs)))
+              (paint-page-out-ext st pg w-css h-css dq sy1 offs1 out-buf out-cap))))))))
+
+;; V17 frame-bound device-pixel scroll-at routing ABI using authoritative `PresentedFrame` + `v17-viewport-desc` (§12.2.1/§12.2.3).
+(def browser-web-scroll-at-dev-rgba ((exp-fid i64) (ix i64) (iy i64) (dx-css i64) (dy-css i64)
+                                     (w-css i64) (h-css i64) (req-dpr-q4 i64) (dark-flags i64)
+                                     (out-buf any) (out-cap i64)) -> i64 !ffi
+  (let ((vd (w17/v17-viewport-desc w-css h-css req-dpr-q4)))
+    (if (or (not (w17/viewportdesc-ok vd)) (not (w17/v17-dev-px-in-viewport? vd ix iy))
+            (fx< dx-css -65536) (fx> dx-css 65536) (fx< dy-css -65536) (fx> dy-css 65536)
+            (fx< dark-flags 0) (fx> dark-flags 3) (fx< out-cap 0))
+      -1
+      (scroll-v17-exec exp-fid ix iy dx-css dy-css w-css h-css vd dark-flags out-buf out-cap nil))))
+
+;; Legacy integer-CSS scroll-at ABI delegating cleanly through unified `v17-viewport-desc` -> `scroll-at-dev`.
 (def browser-web-scroll-at-rgba ((exp-fid i64) (x-css i64) (y-css i64) (dx-css i64) (dy-css i64)
                                  (w-css i64) (h-css i64) (dpr-q4 i64) (dark-flags i64)
                                  (out-buf any) (out-cap i64)) -> i64 !ffi
+  (let ((vd (w17/v17-viewport-desc w-css h-css dpr-q4)))
+    (if (or (not (w17/viewportdesc-ok vd)) (fx< x-css 0) (fx>= x-css w-css) (fx< y-css 0) (fx>= y-css h-css))
+      -1
+      (let ((dq (w17/viewportdesc-eff-dpr-q4 vd)))
+        (browser-web-scroll-at-dev-rgba exp-fid (fx/ (fx* x-css dq) 16) (fx/ (fx* y-css dq) 16)
+                                        dx-css dy-css w-css h-css dpr-q4 dark-flags out-buf out-cap)))))
+
+;; Dedicated V17 frame-bound root-only scrollbar thumb scroll ABI (never routes to inner scrollports, §12.2.3).
+(def browser-web-scroll-root-rgba ((exp-fid i64) (dy-css i64) (w-css i64) (h-css i64)
+                                   (req-dpr-q4 i64) (dark-flags i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (let ((vd (w17/v17-viewport-desc w-css h-css req-dpr-q4)))
+    (if (or (not (w17/viewportdesc-ok vd)) (fx< dy-css -65536) (fx> dy-css 65536)
+            (fx< dark-flags 0) (fx> dark-flags 3) (fx< out-cap 0))
+      -1
+      (scroll-v17-exec exp-fid 0 0 0 dy-css w-css h-css vd dark-flags out-buf out-cap t))))
+
+;; Validate authoritative `PresentedFrame` freshness, completeness & exact 2D device-pixel viewport membership.
+;; Returns 0 on OK, -1 on stale/incomplete frame, -2 on out-of-viewport/trailing partial device pixel.
+(def- dev-px-check ((pf wl17/PresentedFrame) (exp-fid i64) (ix i64) (iy i64)) -> i64
   (cond
-    ((or (fx< w-css 1) (fx> w-css 4096) (fx< h-css 1) (fx> h-css 4096)
-         (fx< x-css 0) (fx>= x-css w-css) (fx< y-css 0) (fx>= y-css h-css)
-         (fx< dx-css -65536) (fx> dx-css 65536) (fx< dy-css -65536) (fx> dy-css 65536)
-         (fx< dpr-q4 16) (fx> dpr-q4 48) (fx< dark-flags 0) (fx> dark-flags 3) (fx< out-cap 0)) -1)
-    (t
-     (let* ((dev-w (fx/ (fx* w-css dpr-q4) 16))
-            (dev-h (fx/ (fx* h-css dpr-q4) 16)))
-       (if (or (fx<= dev-w 0) (fx<= dev-h 0) (fx> (fx* dev-w dev-h) 8847360))
-         -1
-         (let ((needed (fxshl (fx* dev-w dev-h) 2)))
-           (if (or (ffi-ptr-null? out-buf) (fx< out-cap needed))
-             (fx- -1 needed)
-             (let* ((st (bw-state)) (pg (cur-page st)) (fb (bwstate-fb st))
-                    (dark? (not (fx= (fxand dark-flags 1) 0)))
-                    (cur-fid (bwstate-gen st))
-                    (match-ok (and (not (null pg))
-                                   (fx= exp-fid cur-fid)
-                                   (fx= (we/webpage-vw pg) w-css)
-                                   (fx= (we/webpage-vh pg) h-css)
-                                   (fx= (bwframe-dq fb) dpr-q4)
-                                   (equal (bwstate-dark st) dark?)))
-                    (cur-sy (if (fx>= (bwframe-scroll fb) 0) (bwframe-scroll fb) 0))
-                    (max-sy (if (null pg) 0 (let ((m (fx- (we/webpage-content-h pg) h-css))) (if (fx> m 0) m 0))))
-                    (sy1 (if match-ok
-                           (let* ((nsy (clampi (fx+ cur-sy dy-css) 0 max-sy))
-                                  (uy (fx- nsy cur-sy)))
-                             (if (w16/v16-norm2-128-le? 0 (fx* uy 65536) (fx* dx-css 65536) (fx* dy-css 65536)) nsy cur-sy))
-                           (clampi cur-sy 0 max-sy))))
-               (browser-web-scroll-rgba sy1 w-css h-css dpr-q4 out-buf out-cap)))))))))
+    ((or (not (wl17/pf-interactive? pf)) (not (fx= exp-fid (wl17/presentedframe-frame-id pf)))) -1)
+    ((not (w17/v17-dev-px-in-viewport? (wl17/presentedframe-vp pf) ix iy)) -2)
+    (t 0)))
+
+(def- dev-err-json ((code i64) (sel? bool)) -> str
+  (cat "{\"ok\":false,\"" (if (fx= code -1) "stale" "oob") "\":true" (if sel? ",\"text\":\"\",\"rects\":[]" "") "}"))
+
+;; Frame-bound device-pixel click routed strictly through authoritative `PresentedFrame` (`wl17/pf-hit-dev-box` at Q16 precision).
+;; Never calls `cur-page` to relayout dirty DOM ahead of presentation!
+(def browser-web-click-dev-json ((exp-fid i64) (ix i64) (iy i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (fx< out-cap 0)
+    -1
+    (let* ((st (bw-state)) (pf (bwstate-pframe st)) (pg (bwstate-page st))
+           (ec (dev-px-check pf exp-fid ix iy)))
+      (cond
+        ((fx< ec 0) (write-out (dev-err-json ec nil) out-buf out-cap))
+        ((null pg) (write-out "{\"ok\":false,\"error\":\"no page loaded\"}" out-buf out-cap))
+        (t
+         (let ((hb (wl17/pf-hit-dev-box pf ix iy)))
+           (if (null hb)
+             (write-out (cat "{\"ok\":true,\"nav_url\":\"\",\"hit_id\":\"\",\"changed\":false,\"needs_js\":false,\"title\":"
+                             (qstr (we/webpage-title pg)) ",\"content_h\":" (str (we/webpage-content-h pg))
+                             ",\"kind\":\"none\",\"info\":{}}") out-buf out-cap)
+             (let* ((vp (wl17/presentedframe-vp pf)) (dq (w17/viewportdesc-eff-dpr-q4 vp))
+                    (cx (fx/ (fx* (fx+ (fx* ix 2) 1) 8) dq)) (cy (fx/ (fx* (fx+ (fx* iy 2) 1) 8) dq))
+                    (sy (wl17/presentedframe-root-sy pf))
+                    (fvs-click (click-fvs-prepare pg cx cy sy (bwsub-form-vals (bwstate-sub st))))
+                    (r (click-page st pg cx cy sy fvs-click))
+                    (pg1 (at r 0)) (changed (at r 3))
+                    (kind (click-kind pg cx (fx+ cy sy) (at r 1) changed))
+                    (info-pg (if (and changed (or (equal kind "summary") (equal kind "select"))) pg1 pg))
+                    (js (cat "{\"ok\":true,\"nav_url\":" (qstr (at r 1))
+                             ",\"hit_id\":" (qstr (at r 2))
+                             ",\"changed\":" (if changed "true" "false")
+                             ",\"needs_js\":" (if (at r 4) "true" "false")
+                             ",\"title\":" (qstr (we/webpage-title pg1))
+                             ",\"content_h\":" (str (we/webpage-content-h pg1))
+                             ",\"kind\":" (qstr kind)
+                             ",\"info\":" (we/web-click-info-json-vp info-pg cx cy sy) "}")))
+               (if (and changed (not (ffi-ptr-null? out-buf)) (fx>= out-cap (len js)))
+                 (ffi-state-set (bw-with-sub (bw-with-page st pg1 (bwstate-dark st) 0)
+                                             (reconcile-click-sub (bwstate-sub st) pg1 kind (at r 2))))
+                 nil)
+               (write-out js out-buf out-cap)))))))))
+
+;; Frame-bound device-pixel hover routed strictly through authoritative `PresentedFrame` (`wl17/pf-hit-dev-box` at Q16 precision).
+(def browser-web-hover-dev-json ((exp-fid i64) (ix i64) (iy i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (fx< out-cap 0)
+    -1
+    (let* ((st (bw-state)) (pf (bwstate-pframe st)) (ec (dev-px-check pf exp-fid ix iy)))
+      (if (fx< ec 0)
+        (write-out (dev-err-json ec nil) out-buf out-cap)
+        (let ((hb (wl17/pf-hit-dev-box pf ix iy)))
+          (if (null hb)
+            (write-out "{\"ok\":true,\"href\":\"\",\"interactive\":false}" out-buf out-cap)
+            (write-out (cat "{\"ok\":true,\"href\":" (qstr (wl17/presentedboxv17-href hb))
+                            ",\"interactive\":" (if (wl17/presentedboxv17-interactive hb) "true" "false") "}")
+                       out-buf out-cap)))))))
+
+;; Frame-bound device-pixel text selection routed strictly through authoritative `PresentedFrame`.
+(def browser-web-select-text-dev-json ((exp-fid i64) (ix0 i64) (iy0 i64) (ix1 i64) (iy1 i64)
+                                       (out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (fx< out-cap 0)
+    -1
+    (let* ((st (bw-state)) (pf (bwstate-pframe st))
+           (ec0 (dev-px-check pf exp-fid ix0 iy0))
+           (ec1 (dev-px-check pf exp-fid ix1 iy1))
+           (ec (cond ((fx< ec0 0) ec0) ((fx< ec1 0) ec1) (t 0))))
+      (if (fx< ec 0)
+        (write-out (dev-err-json ec t) out-buf out-cap)
+        (let* ((vp (wl17/presentedframe-vp pf)) (dq (w17/viewportdesc-eff-dpr-q4 vp))
+               (sy (wl17/presentedframe-root-sy pf))
+               (x0 (fx/ (fx* (fx+ (fx* ix0 2) 1) 8) dq)) (y0 (fx+ sy (fx/ (fx* (fx+ (fx* iy0 2) 1) 8) dq)))
+               (x1 (fx/ (fx* (fx+ (fx* ix1 2) 1) 8) dq)) (y1 (fx+ sy (fx/ (fx* (fx+ (fx* iy1 2) 1) 8) dq))))
+          (browser-web-select-text-json x0 y0 x1 y1 out-buf out-cap))))))
 
 (export-c "browser_web_fence_realm_incarnation" browser-web-fence-realm-incarnation
   ((nav-seq i64) (new-inc i64)) -> i64)
+
+(export-c "browser_web_close_realm_ingress" browser-web-close-realm-ingress
+  ((nav-seq i64) (inc i64)) -> i64)
 
 (export-c "browser_web_put_canvas_rgba" browser-web-put-canvas-rgba
   ((nav-seq i64) (inc i64) (cturn i64) (uid i64) (cgen i64) (w i64) (h i64) (rgba-ptr c-ptr) (rgba-len i64)) -> i64)
@@ -1684,3 +1991,20 @@
 (export-c "browser_web_scroll_at_rgba" browser-web-scroll-at-rgba
   ((exp-fid i64) (x-css i64) (y-css i64) (dx-css i64) (dy-css i64)
    (w-css i64) (h-css i64) (dpr-q4 i64) (dark-flags i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_web_scroll_at_dev_rgba" browser-web-scroll-at-dev-rgba
+  ((exp-fid i64) (ix i64) (iy i64) (dx-css i64) (dy-css i64)
+   (w-css i64) (h-css i64) (req-dpr-q4 i64) (dark-flags i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_web_scroll_root_rgba" browser-web-scroll-root-rgba
+  ((exp-fid i64) (dy-css i64) (w-css i64) (h-css i64) (req-dpr-q4 i64) (dark-flags i64)
+   (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_web_click_dev_json" browser-web-click-dev-json
+  ((exp-fid i64) (ix i64) (iy i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_web_hover_dev_json" browser-web-hover-dev-json
+  ((exp-fid i64) (ix i64) (iy i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_web_select_text_dev_json" browser-web-select-text-dev-json
+  ((exp-fid i64) (ix0 i64) (iy0 i64) (ix1 i64) (iy1 i64) (out-buf c-ptr) (out-cap i64)) -> i64)

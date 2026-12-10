@@ -16,6 +16,7 @@
 (import ml.runtime :as rt)
 (import ml.cuda_graph :as cg)
 (import ml.cuda_cublaslt :as lt)
+(import ml.cuda_streams :as cs)
 (import ml.cuda_xform_ops :as xf)
 (import ml.gemma4_nvfp4_serve :as g4)
 
@@ -165,6 +166,9 @@
     (assert! (sj/jget-bool par "greedy_token_match" nil) "greedy_token_match != true")
     (assert! (f64> (jnum (get-or par "logit_head256_cosine" 0.0)) 0.99) "head256 cosine < 0.99")
     (assert! (f64> (jnum (get-or par "logit_stride1024_cosine" 0.0)) 0.99) "stride1024 cosine < 0.99")
+    (assert! (sj/jget-bool par "prefill_m96_greedy_token_match" nil) "prefill_m96_greedy_token_match != true")
+    (assert! (f64> (jnum (get-or par "prefill_m96_logit_head256_cosine" 0.0)) 0.99) "prefill_m96 head256 cosine < 0.99")
+    (assert! (f64> (jnum (get-or par "prefill_m96_logit_stride1024_cosine" 0.0)) 0.99) "prefill_m96 stride1024 cosine < 0.99")
     (assert! (fx= (sj/jget-int par "vocab_size" 0) 262144) "vocab_size != 262144")
     (check-cells-loop! res (list "g4_31b_decode_b1_ctx1024" "g4_31b_decode_b8_ctx1024"
                                  "g4_31b_decode_b32_ctx256" "g4_31b_prefill_s512"))
@@ -519,6 +523,35 @@
       (rt/rt-epoch-pop sess nil)
       nil)))
 
+;; Builds a deterministic length-n prompt token list for M>64 prefill tests.
+(def- mk-prompt-m ((n i64) (vocab i64) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (mk-prompt-m n vocab (fx+ i 1) (cons (fxmod (fx+ 3 (fx* 7 i)) vocab) acc))))
+
+;; Verifies M=80 (>64 ping-pong async dequant) prefill parity + L4 caller stream restoration.
+(def- check-prefill-m80-stream! ((sess rt/RtSession) (md g4/G4Model) (v i64)) -> nil (!io !fs !fs-ro !net !try)
+  (let* ((user-s (ok! "create user stream" (cs/stream-create! sess 0)))
+         (_s0 (ok! "set user stream" (cs/stream-set! sess user-s)))
+         (e1 (ok! "eng m80a" (g4/g4-engine-new! sess md 1 128 nil nil)))
+         (e2 (ok! "eng m80b" (g4/g4-engine-new! sess md 1 128 nil t)))
+         (p80 (mk-prompt-m 80 v 0 nil))
+         (t1 (ok! "pf80 a" (g4/g4-prefill! sess e1 (list p80))))
+         (cur-s (ok! "stream-get post pf80" (cs/stream-get! sess)))
+         (t2 (ok! "pf80 b" (g4/g4-prefill! sess e2 (list p80))))
+         (l1 (ok! "dl l1" (g4/g4-download-logits! sess e1)))
+         (l2 (ok! "dl l2" (g4/g4-download-logits! sess e2)))
+         (d1 (ok! "dec80 a" (g4/g4-decode-eager! sess e1)))
+         (d2 (ok! "dec80 b" (g4/g4-decode-step! sess e2)))
+         (diff (max-abs-diff l1 l2 0 v 0.0)))
+    (assert! (fx= cur-s user-s) (cat "L4 stream not restored: expected " (str user-s) " got " (str cur-s)))
+    (assert! (equal t1 t2) "M=80 prefill token mismatch")
+    (assert! (equal d1 d2) "M=80 post-prefill decode token mismatch")
+    (assert! (f64= diff 0.0) (cat "M=80 prefill logits diff=" (str diff)))
+    (g4/g4-engine-free! sess e1)
+    (g4/g4-engine-free! sess e2)
+    (ok! "restore default stream" (cs/stream-set! sess 0))
+    (ok! "free user stream" (cs/stream-free! sess user-s))
+    nil))
+
 ;; Runs live CUDA NVFP4 GEMV/GEMM + 2-layer mini Gemma-4 Graph==eager parity + active_handles==0.
 (def- test-live-gpu! ((rt-bin str)) -> nil (!io !fs !fs-ro !net !exec !try)
   (let ((sess (ok! "start cuda" (rt/rt-start rt-bin "cuda"))))
@@ -558,6 +591,7 @@
       (assert! (f64= diff 0.0) (cat "mini graph vs eager diff=" (str diff)))
       (g4/g4-engine-free! sess eg)
       (g4/g4-engine-free! sess ee)
+      (check-prefill-m80-stream! sess md (g4/g4config-vocab c))
       (rt/rt-epoch-pop sess nil)
       (let* ((im (ok! "rt-info" (rt/rt-info sess)))
              (ah (int (get-or im "active_handles" "-1")))

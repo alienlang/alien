@@ -943,22 +943,31 @@
     ((fx= (fxand (fxshr mask r) 1) 1) (xcb-clobber (xcb-set st (fx+ base r) (xct-top)) mask base (fx+ r 1)))
     (t (xcb-clobber st mask base (fx+ r 1)))))
 
+;; True when a runtime helper takes a 7th argument spilled to x86-64 TCB extra-arg slot gs:[512].
+(def xcb-rt-extra-arg-p ((name str)) -> bool
+  (let ((kind (xct-rt-kind name)))
+    (or (equal kind "argon2-fill") (equal kind "sslot-seal-into") (equal kind "sslot-open-into"))))
+
 ;; Apply an audited runtime helper call: (values c st-after-or-nil). Unaudited helpers always fail closed at
 ;; Level B (no blind whitelist), whatever the apparent register taint.
 (def xcb-rt-call ((c xai-cfg-map) st (name str) (idx i64))
-  (let ((where (xcb-where c idx))
-        (args (xcb-arg-avs st))
-        (site (cat (get c "fn") "@" (str idx))))
-    (bind (c2 r handled) (xct-rt-apply (xcb-rt-self-check c st name idx) name args site where)
-      (cond
-        ((not handled) (values (xct-viol c2 (cat where ": call to unaudited runtime helper " name " (fail closed)")) nil))
-        ((null r) (values c2 nil))
-        (t
-         (bind (gset gclr xset xclr) (xav-call-clobber-masks name (get c "rt") (map))
-           (let ((st2 (xcb-clobber (xcb-clobber (xcb-drop-tc-words st) gset 0 0) xset 16 0)))
-             (bind (c3 st3) (xcb-rt-unk-write c2 st2 name args where)
-               (bind (c4 st4 r4) (xcb-rt-consume c3 st3 name args r site where)
-                 (values c4 (xcb-set-flags (xcb-set st4 0 r4) t nil)))))))))))
+  (let* ((where (xcb-where c idx))
+         (c0 (xcb-rt-self-check c st name idx))
+         (base-args (xcb-arg-avs st))
+         (site (cat (get c "fn") "@" (str idx))))
+    (bind (c1 args) (if (xcb-rt-extra-arg-p name)
+                      (bind (ce a6) (xcb-tc-path-load c0 st 512 where) (values ce (append base-args (list a6))))
+                      (values c0 base-args))
+      (bind (c2 r handled) (xct-rt-apply c1 name args site where)
+        (cond
+          ((not handled) (values (xct-viol c2 (cat where ": call to unaudited runtime helper " name " (fail closed)")) nil))
+          ((null r) (values c2 nil))
+          (t
+           (bind (gset gclr xset xclr) (xav-call-clobber-masks name (get c "rt") (map))
+             (let ((st2 (xcb-clobber (xcb-clobber (xcb-drop-tc-words st) gset 0 0) xset 16 0)))
+               (bind (c3 st3) (xcb-rt-unk-write c2 st2 name args where)
+                 (bind (c4 st4 r4) (xcb-rt-consume c3 st3 name args r site where)
+                   (values c4 (xcb-set-flags (xcb-set st4 0 r4) t nil))))))))))))
 
 ;; x86-64 runtime helpers read the TCB address back from the self-pointer word gs:[0] for every indexed thread-context
 ;; access (GC root scans included), so a helper called after a store that may have overwritten that word ("tcself"
@@ -977,7 +986,8 @@
       ((equal kind "vset") (xct-arg args 2))
       ((equal kind "sbpush") (xct-arg args 1))
       ((and (xav-str-starts-with-p name "rt_fbip_")
-            (or (equal kind "vntt") (equal kind "vpqmul") (equal kind "vecc") (equal kind "sbstr")))
+            (or (equal kind "vntt") (equal kind "vpqmul") (equal kind "vecc") (equal kind "sbstr")
+                (equal kind "argon2-fill") (equal kind "sslot-seal-into") (equal kind "sslot-open-into")))
        (xct-sec))
       (t nil))))
 

@@ -43,11 +43,33 @@
     (ceremony-id i64) (rp-id str) (rp-challenge str)
     (client-data-chrome-built bool) (uv-required bool) (max-redirects i64))
 
-  ;; Redacted agent-visible output (ZERO secret bytes; submitted-sha256 is sink-side audit proof only).
+  ;; Redacted agent-visible output (ZERO secret bytes; receipt-hex is non-secret TCB HMAC over IDs only).
   (struct VaultBrowserBlindOut
     (status str)
     (remaining-uses i64)
     (submitted-sha256 str))
+
+  ;; Verify full immutable browser form/ceremony snapshot parity between Phase-1 ctx and Phase-3 live-ctx.
+  (def- ctx-snapshot-equal-p ((a VaultBrowserCtx) (b VaultBrowserCtx)) -> bool
+    (and (fx= (vaultbrowserctx-sink-ep a) (vaultbrowserctx-sink-ep b))
+         (fx= (vaultbrowserctx-tab-gen a) (vaultbrowserctx-tab-gen b))
+         (fx= (vaultbrowserctx-nav-token a) (vaultbrowserctx-nav-token b))
+         (fx= (vaultbrowserctx-doc-gen a) (vaultbrowserctx-doc-gen b))
+         (fx= (vaultbrowserctx-form-id a) (vaultbrowserctx-form-id b))
+         (fx= (vaultbrowserctx-ctl-id a) (vaultbrowserctx-ctl-id b))
+         (fx= (vaultbrowserctx-ctl-kind a) (vaultbrowserctx-ctl-kind b))
+         (equal (vaultbrowserctx-origin-str a) (vaultbrowserctx-origin-str b))
+         (equal (vaultbrowserctx-top-site a) (vaultbrowserctx-top-site b))
+         (equal (vaultbrowserctx-action-origin a) (vaultbrowserctx-action-origin b))
+         (equal (vaultbrowserctx-action-path a) (vaultbrowserctx-action-path b))
+         (equal (vaultbrowserctx-method-is-post a) (vaultbrowserctx-method-is-post b))
+         (equal (vaultbrowserctx-top-level-frame a) (vaultbrowserctx-top-level-frame b))
+         (equal (vaultbrowserctx-doc-direct-https a) (vaultbrowserctx-doc-direct-https b))
+         (equal (vaultbrowserctx-target-visible a) (vaultbrowserctx-target-visible b))
+         (equal (vaultbrowserctx-tab-drained a) (vaultbrowserctx-tab-drained b))
+         (fx= (vaultbrowserctx-ceremony-id a) (vaultbrowserctx-ceremony-id b))
+         (equal (vaultbrowserctx-rp-id a) (vaultbrowserctx-rp-id b))
+         (fx= (vaultbrowserctx-max-redirects b) 0)))
 
   ;; Derive canonical sink_epoch hash-id for live browser state comparison.
   (def- ctx-sink-id ((c VaultBrowserCtx)) -> i64
@@ -135,19 +157,32 @@
          (let* ((k1 (car kp)) (pt (cdr kp))
                 (b1 (vb/make-vaultbroker k1 (vb/vaultbroker-backend b) (vb/vaultbroker-session b)
                                          (vb/vaultbroker-store-busy b) (vb/vaultbroker-last-wipe-acked b))))
-           ;; Phase 2: Decrypt & stage in dom = 18 (zero kernel locks held!)
+           ;; Phase 2: Decrypt & stage in dom = 18 (zero kernel locks held!); cancel token on any failure!
            (match (vb/vlt-b-phase2-stage
                     b1 pt t-lo-ms t-hi-ms (vaultbrowserctx-rp-id ctx)
                     (vaultbrowserctx-origin-str ctx) (vaultbrowserctx-rp-challenge ctx)
                     (vl/vaultauthlease-cred-id l) (vaultbrowserctx-uv-required ctx) rng)
-             ((res/Err e) (res/Err (cons b1 (abi/make-vaultcommittederr "ERR_STATE" e nil))))
+             ((res/Err be-err)
+              (let* ((b-fail (car be-err))
+                     (k-can (vl/vlt-k-cancel-pub (vb/vaultbroker-kernel b-fail)
+                                                 (vl/vaultpublishtoken-pub-id pt) now-ms))
+                     (b-can (vb/make-vaultbroker k-can (vb/vaultbroker-backend b-fail)
+                                                 (vb/vaultbroker-session b-fail)
+                                                 (vb/vaultbroker-store-busy b-fail)
+                                                 (vb/vaultbroker-last-wipe-acked b-fail))))
+                (res/Err (cons b-can (abi/make-vaultcommittederr "ERR_STATE" (cdr be-err) nil)))))
              ((res/Ok bs)
               (let* ((b2 (mid-b-fn (car bs)))
                      (staged (cdr bs))
+                     (snap-ok (ctx-snapshot-equal-p ctx live-ctx))
                      (live-tstep (if (fx= mode (ui/VLT-AUTH-TOTP))
-                                   (fx/ now-ms (fx* (abi/vaultplainentry-totp-period ent) 1000)) 0))
-                     (live-bgen (let ((g (vl/vlt-k-dom-gen (vb/vaultbroker-kernel b2) (ui/VLT-DOM-BROWSER))))
-                                  (if (fx> g 0) g 1)))
+                                   (if (vs/vlt-totp-interval-ok-p t-lo-ms t-hi-ms (abi/vaultplainentry-totp-period ent))
+                                     (fx/ now-ms (fx* (abi/vaultplainentry-totp-period ent) 1000))
+                                     -1)
+                                   0))
+                     ;; Raw live browser domain generation (never fabricate gen=1 if dom=5 is dead!)
+                     (live-bgen (vl/vlt-k-dom-gen (vb/vaultbroker-kernel b2) (ui/VLT-DOM-BROWSER)))
+                     (live-sep (if snap-ok (ctx-sink-id live-ctx) 0))
                      (live-pver (let ((s2 (vb/vaultbroker-session b2)))
                                   (if (null s2) 0
                                     (match (vs/vlt-store-open-entry s2 (abi/vaultwirerecord-entry-id rec))
@@ -155,9 +190,9 @@
                                       ((res/Ok r2) (abi/vaultwirerecord-policy-ver (car r2))))))))
                 ;; Phase 3: Root 17 final bounded publication cut!
                 (match (vl/vlt-k-phase3-publish-commit
-                         (vb/vaultbroker-kernel b2) (vl/vaultpublishtoken-pub-id pt) staged
+                         (vb/vaultbroker-kernel b2) (vl/vaultpublishtoken-pub-id pt) caller-dom staged
                          now-ms (abi/vaultwirerecord-entry-id rec) live-pver
-                         (ui/VLT-DOM-BROWSER) live-bgen (ctx-sink-id live-ctx) live-tstep mode)
+                         (ui/VLT-DOM-BROWSER) live-bgen live-sep live-tstep mode)
                   ((res/Err ke)
                    (res/Err (cons (vb/make-vaultbroker (car ke) (vb/vaultbroker-backend b2)
                                                        (vb/vaultbroker-session b2)
@@ -165,13 +200,19 @@
                                                        (vb/vaultbroker-last-wipe-acked b2)) (cdr ke))))
                   ((res/Ok kb)
                    (let* ((k3 (car kb))
-                          (injected-bytes (cdr kb))
+                          (_injected-bytes (cdr kb))
                           (l-after (vl/vlt-k-find-lease k3 (vl/vaultauthlease-lease-id l)))
                           (rem (if (null l-after) 0
                                  (fx- (vl/vaultauthlease-max-uses l-after)
                                       (vl/vaultauthlease-used-count l-after))))
-                          ;; Atomic simulated submit consumes injected-bytes inside chrome sink; agent gets status only!
-                          (out (make-vaultbrowserblindout "INJECTED_BLIND" rem (cr/sha256 injected-bytes))))
+                          ;; V-BLIND: opaque non-secret receipt ONLY (NEVER hash secret bytes into agent output!)
+                          (rcpt-tag (cr/hmac-sha256 "AOSVLT-BLIND-BROWSER-RCPT-V1"
+                                                    (cat (str (vl/vaultkernel-boot-id k3)) "|"
+                                                         (str (vl/vaultpublishtoken-pub-id pt)) "|"
+                                                         (str (vl/vaultauthlease-lease-id l)) "|"
+                                                         (str (abi/vaultwirerecord-entry-id rec)) "|"
+                                                         (str now-ms) "|INJECTED_BLIND")))
+                          (out (make-vaultbrowserblindout "INJECTED_BLIND" rem rcpt-tag)))
                      (res/Ok (cons (vb/make-vaultbroker k3 (vb/vaultbroker-backend b2)
                                                         (vb/vaultbroker-session b2)
                                                         (vb/vaultbroker-store-busy b2)

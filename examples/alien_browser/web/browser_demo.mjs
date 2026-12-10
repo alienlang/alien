@@ -14,7 +14,43 @@ const MAX_WAV_BYTES = 8 * 1024 * 1024;
 const MAX_AML_BYTES = 2 * 1024 * 1024;
 const AML_MAX_SCROLL = 2400;
 const LIVE_DEBOUNCE_MS = 80;
-const ASSET_VER = "16.0";
+const ASSET_VER = "17.0";
+
+// Pure V17 device-pixel inverse mapping with ancestor-clipped viewport bounds (§12.2.1).
+export function localDevPointFromRect(clientX, clientY, rect, backingW, backingH, zoom = 1) {
+  const rw = Math.max(1, Number(rect && rect.width) || 1);
+  const rh = Math.max(1, Number(rect && rect.height) || 1);
+  const bw = Math.max(1, backingW | 0);
+  const bh = Math.max(1, backingH | 0);
+  const rx = (clientX - (Number(rect && rect.left) || 0));
+  const ry = (clientY - (Number(rect && rect.top) || 0));
+  const inside = rx >= 0 && rx < rw && ry >= 0 && ry < rh;
+  const ix = Math.max(0, Math.min(bw - 1, Math.floor((rx * bw) / rw)));
+  const iy = Math.max(0, Math.min(bh - 1, Math.floor((ry * bh) / rh)));
+  const z = Number(zoom) > 0 ? Number(zoom) : 1;
+  return { ix, iy, x: Math.floor(rx / z), y: Math.floor(ry / z), inside };
+}
+
+// Pure V17 same-origin HTTPS form-submit / autofill barrier (§12.4.2 / Contract #78).
+export function v17SameOriginHttpsBarrier(docUrl, actionUrl, tupleMatch = true) {
+  if (!tupleMatch) return false;
+  try {
+    const du = new URL(docUrl);
+    const au = new URL(actionUrl || docUrl, du);
+    return du.protocol === "https:" && au.protocol === "https:" && du.origin === au.origin;
+  } catch {
+    return false;
+  }
+}
+
+// Pure V17 one-shot click token admission gate (§12.2.4).
+export function v17CheckClickToken(token, nowMs, curNavSeq, curInc) {
+  if (!token || token.consumed) return false;
+  if (Number(nowMs) > Number(token.deadlineMs)) return false;
+  if (token.navSeq !== curNavSeq || token.inc !== curInc) return false;
+  token.consumed = true;
+  return true;
+}
 const WAL_STORAGE_KEY = "alien_browser_adml_wal_v1";
 const WAL_SALT = "ABRWAL11";
 const ZOOM_MIN = 0.75;
@@ -53,21 +89,24 @@ const PROXIES = [
 
 const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
 
-// Mirror of eff-dpr-q4 in browser_wasm.aln: DPR in Q4 (x16) clamped to [0.5x, 3x] and lowered so the
-// physical frame fits 2560x1600 (CSS viewports are clamped to <= 4096 on both sides).
+// Mirror of w17/v17-viewport-desc in browser_wasm_web.aln: largest dq in [8, clamp(dprQ4, 8, 64)]
+// satisfying ceil(vw*dq/16) <= 2560 and ceil(vh*dq/16) <= 1600.
 function effDprQ4(vw, vh, dprQ4) {
-  const d0 = clamp(dprQ4, 16, 48);
-  const dw = Math.floor(40960 / clamp(vw, 1, 4096));
-  const dh = Math.floor(25600 / clamp(vh, 1, 4096));
-  return Math.max(8, Math.min(d0, dw, dh));
+  const w = clamp(vw | 0, 1, 5120);
+  const h = clamp(vh | 0, 1, 3200);
+  let dq = clamp(dprQ4 | 0, 8, 64);
+  while (dq >= 8 && (Math.ceil((w * dq) / 16) > 2560 || Math.ceil((h * dq) / 16) > 1600)) dq--;
+  return Math.max(8, dq);
 }
 
-// Mirror of phys-dims in browser_wasm.aln.
+// Mirror of w17/v17-viewport-desc backing dims (ceiling division matching Wasm).
 function physDims(vw, vh, dprQ4) {
-  const dq = effDprQ4(vw, vh, dprQ4);
+  const w = clamp(vw | 0, 1, 5120);
+  const h = clamp(vh | 0, 1, 3200);
+  const dq = effDprQ4(w, h, dprQ4);
   return {
-    w: clamp(Math.floor((clamp(vw, 1, 4096) * dq) / 16), 1, 2560),
-    h: clamp(Math.floor((clamp(vh, 1, 4096) * dq) / 16), 1, 1600),
+    w: clamp(Math.ceil((w * dq) / 16), 1, 2560),
+    h: clamp(Math.ceil((h * dq) / 16), 1, 1600),
   };
 }
 
@@ -245,7 +284,7 @@ main { max-width: 780px; margin: 0 auto; padding: 28px 24px 56px; }
 .search input { width: 320px; }
 .search select { width: 150px; }
 .search button { background: ${c.btn}; color: #ffffff; border: 1px solid ${c.btnBdr}; border-radius: 10px; padding: 10px 20px; font-size: 15px; font-weight: bold; }
-.stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin: 0 0 24px; }
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin: 0 0 24px; }
 .stat { padding: 12px 14px; background: ${c.card}; border: 1px solid ${c.border}; border-radius: 10px; }
 .stat b { display: block; font-family: monospace; font-size: 18px; color: ${c.fg}; margin-bottom: 2px; }
 .stat span { display: block; font-size: 12px; color: ${c.muted}; }
@@ -271,7 +310,7 @@ footer { color: ${c.muted}; font-size: 13px; margin-top: 28px; text-align: cente
 <div class="hero">
 <div class="kicker">(( )) ALIEN BROWSER</div>
 <h1>Native speed, verified by math.</h1>
-<p class="lead">Memory-safe HTML5, CSS4, and JS engine compiled to sub-512 KiB zero-import WebAssembly.</p>
+<p class="lead">Memory-safe HTML5, CSS4, and JS engine compiled to sub-475 KiB zero-import WebAssembly.</p>
 <form class="search" action="https://lite.duckduckgo.com/lite/">
 <input name="q" id="home-q" placeholder="Search the web or enter any URL">
 <select name="kl" id="home-preset">
@@ -283,9 +322,9 @@ footer { color: ${c.muted}; font-size: 13px; margin-top: 28px; text-align: cente
 </form>
 </div>
 <div class="stats">
-<div class="stat" style="border-left: 3px solid ${c.cTeal}"><b>507 KiB</b><span>Cold Wasm32</span></div>
+<div class="stat" style="border-left: 3px solid ${c.cTeal}"><b>472 KiB</b><span>Cold Wasm32</span></div>
 <div class="stat" style="border-left: 3px solid ${c.cGreen}"><b>0 Imports</b><span>Zero-Cap Sandbox</span></div>
-<div class="stat" style="border-left: 3px solid ${c.cCyan}"><b>683 Proofs</b><span>Lean 4 Verified</span></div>
+<div class="stat" style="border-left: 3px solid ${c.cCyan}"><b>751 Proofs</b><span>Lean 4 Verified</span></div>
 <div class="stat" style="border-left: 3px solid ${c.cAmber}"><b>3.3x Faster</b><span>Cold TTFR</span></div>
 </div>
 <h2>Interactive Demos</h2>
@@ -313,12 +352,12 @@ ${link("https://httpbin.org/html", "httpbin.org/html", "Direct CORS HTML5 page")
 </div>
 <details>
 <summary>Engine Architecture &amp; Live Controls</summary>
-<p>Capability-isolated microkernel tabs with <code>683</code> public Lean 4.36.0 proofs, <code>1,185</code> security checks, <code>12M</code> fuzz trials, crash-atomic AlienFS OPFS A/B persistence, and 3-tier lazy WebAssembly (cold boot loads only <code>alien_browser_web.wasm</code> with zero JS or media codecs).</p>
+<p>Capability-isolated microkernel tabs with <code>751</code> public Lean 4.36.0 proofs, <code>1,335</code> security checks, <code>15.0M</code> fuzz trials, <code>120</code> corpus pages, crash-atomic AlienFS OPFS A/B persistence, and 3-tier lazy WebAssembly (cold boot loads only <code>alien_browser_web.wasm</code> with zero JS or media codecs).</p>
 <div class="lab-stage">
 <div class="lab-badge">Verified</div>
 <p><b>Pure CSS Controls</b> (no scripts loaded)</p>
 <p>Cold Diet: <progress value="98" max="100"></progress> &nbsp; Shield: <meter value="99" min="0" max="100" low="30" high="70" optimum="98"></meter></p>
-<textarea id="v13-notes" name="notes">AlienBrowser script-free start page (507 KiB cold Wasm32, 0 KB JS/Media Wasm loaded).</textarea>
+<textarea id="v13-notes" name="notes">AlienBrowser V17 script-free start page (472 KiB cold Wasm32, 0 KB JS/Media Wasm loaded).</textarea>
 </div>
 </details>
 <footer>Type any address above, drag-and-drop a <code>.pdf</code>, or open <code>&lt;/&gt;</code> to edit live.</footer>
@@ -1545,7 +1584,7 @@ async function boot() {
     `./fonts/mono.ttf?v=${ASSET_VER}`,
   ];
   const getBuf = (u) => fetch(u).then((r) => (r.ok ? r.arrayBuffer() : null)).catch(() => null);
-  const earlyBoot = (typeof window !== "undefined" && window.__alienV16Boot) || null;
+  const earlyBoot = (typeof window !== "undefined" && (window.__alienV17Boot || window.__alienV16Boot)) || null;
   let wasmProfile = "lean-web";
   let wasmModule = null;
   let initialInst = null;
@@ -1769,7 +1808,10 @@ async function boot() {
           upgraded = true;
         }
       }
-      if (upgraded && typeof window !== "undefined") window.__alienV16FidelityTs = performance.now();
+      if (upgraded && S.doc) repaint();
+      if (upgraded && typeof window !== "undefined") {
+        window.__alienV17FidelityTs = window.__alienV16FidelityTs = performance.now();
+      }
     }).catch(() => {});
   }, 0);
   let recycling = null;
@@ -1926,10 +1968,11 @@ async function boot() {
     ctx.restore();
   }
 
-  // Translucent highlight rectangles over find-in-page matches (page CSS px mapped to physical canvas pixels).
+  // Translucent highlight rectangles over find-in-page matches (page-absolute coords; suppressed if contentRev changed!).
   function drawFindOverlay() {
     const f = S.find;
     if (!f.open || !f.matches.length || !S.doc || (S.doc.kind !== "html" && S.doc.kind !== "pdf")) return;
+    if (f.contentRev !== undefined && S.presentedContentRev !== undefined && f.contentRev !== S.presentedContentRev) return;
     const kx = S.phys.w / S.cssW;
     const ky = S.phys.h / S.cssH;
     ctx.save();
@@ -2043,6 +2086,9 @@ async function boot() {
       const meta = W.callJson("browser_web_meta_json", []);
       if (meta && meta.ok) {
         S.contentH = Math.max(S.cssH, meta.content_h | 0);
+        S.presentedFrameId = meta.frame_id | 0;
+        S.presentedContentRev = meta.content_rev | 0;
+        S.frameInteractive = meta.frame_complete !== false;
         d.title = meta.title || d.title;
         d.meta = meta;
       }
@@ -2103,14 +2149,31 @@ async function boot() {
     finishFrame(r, need, t0);
   }
 
+  // Refresh authoritative PresentedFrame identity & revision from Wasm after every HTML/PDF paint.
+  function syncPresentedMeta() {
+    if (!S.doc || (S.doc.kind !== "html" && S.doc.kind !== "pdf") || !W || !W.e.browser_web_meta_json) return;
+    const m = W.callJson("browser_web_meta_json", []);
+    if (m && m.ok) {
+      S.presentedFrameId = m.frame_id | 0;
+      S.presentedContentRev = m.content_rev | 0;
+      S.frameInteractive = m.frame_complete !== false;
+    } else {
+      S.frameInteractive = false;
+    }
+  }
+
   function finishFrame(r, need, t0) {
     const ms = performance.now() - t0;
     if (r && r.n === need) {
+      syncPresentedMeta();
       blit(r.srcWasm || W);
       noteFrame(ms);
-    } else if (r && r.error) {
-      bootMsg.hidden = false;
-      bootMsg.textContent = `Render error: ${r.error}`;
+    } else {
+      S.frameInteractive = false;
+      if (r && r.error) {
+        bootMsg.hidden = false;
+        bootMsg.textContent = `Render error: ${r.error}`;
+      }
     }
     document.title = S.doc && S.doc.title ? `${S.doc.title} - AlienBrowser` : "AlienBrowser";
     updateTabLabel();
@@ -2253,6 +2316,7 @@ async function boot() {
     const ctl = new AbortController();
     S.nav = ctl;
     const seq = ++S.navSeq;
+    S.hostRealmEpoch = (S.hostRealmEpoch || 0) + 1;
     const prev = snapshot();
     let pushed = false;
     const commit = (doc) => {
@@ -2437,7 +2501,15 @@ async function boot() {
 
   function localPoint(ev) {
     const r = canvas.getBoundingClientRect();
-    return { x: Math.floor((ev.clientX - r.left) / S.zoom), y: Math.floor((ev.clientY - r.top) / S.zoom) };
+    const sr = scroller ? scroller.getBoundingClientRect() : r;
+    const vp = canvas.parentElement && canvas.parentElement.parentElement ? canvas.parentElement.parentElement.getBoundingClientRect() : sr;
+    const visL = Math.max(r.left, sr.left, vp.left);
+    const visT = Math.max(r.top, sr.top, vp.top);
+    const visR = Math.min(r.right, sr.right, vp.right);
+    const visB = Math.min(r.bottom, sr.bottom, vp.bottom);
+    const pt = localDevPointFromRect(ev.clientX, ev.clientY, r, canvas.width || S.cssW, canvas.height || S.cssH, S.zoom);
+    if (ev.clientX < visL || ev.clientX >= visR || ev.clientY < visT || ev.clientY >= visB) pt.inside = false;
+    return pt;
   }
 
   function followLink(navUrl, inNewTab = false) {
@@ -2460,17 +2532,24 @@ async function boot() {
     if (repaintNow) redrawOverlay();
   }
 
-  async function click(x, y, inNewTab = false) {
+  async function click(x, y, inNewTab = false, devPt = null) {
     const d = S.doc;
     if (!d) return;
+    if (devPt && !devPt.inside) return;
     if (d.kind === "html" || d.kind === "pdf") {
-      const r = W.callJson("browser_web_click_json", [x, y, S.scrollY], false);
+      if (S.frameInteractive === false) return;
+      const r = (devPt && S.presentedFrameId > 0 && W.e.browser_web_click_dev_json)
+        ? W.callJson("browser_web_click_dev_json", [S.presentedFrameId, devPt.ix, devPt.iy], false)
+        : W.callJson("browser_web_click_json", [x, y, S.scrollY], false);
       if (!r || !r.ok) return;
       if (r.needs_js && r.hit_id && wasmProfile === "lean-web") {
-        const gen = d.loadGen || 0;
+        const navSeq0 = S.navSeq | 0;
+        const inc0 = S.hostRealmEpoch || 1;
+        const tok = { deadlineMs: performance.now() + 100, navSeq: navSeq0, inc: inc0, consumed: false };
         const applied = await runLazyJsForDoc(d, r.hit_id, "click");
-        if (S.doc !== d || (d.loadGen || 0) !== gen) return;
-        if (applied && applied.default_prevented) return;
+        if (S.doc !== d || (S.navSeq | 0) !== navSeq0 || (S.hostRealmEpoch || 1) !== inc0) return;
+        if (!applied || applied.ok === false || applied.default_prevented) return;
+        if (!v17CheckClickToken(tok, performance.now(), S.navSeq | 0, S.hostRealmEpoch || 1)) return;
         if (r.nav_url && followLink(r.nav_url, inNewTab)) return;
       } else {
         if (followLink(r.nav_url, inNewTab)) return;
@@ -2578,13 +2657,13 @@ async function boot() {
     }
     clearSelection(true);
     const p = localPoint(ev);
-    click(p.x, p.y, ev.ctrlKey || ev.metaKey);
+    if (p.inside) click(p.x, p.y, ev.ctrlKey || ev.metaKey, p);
   });
   canvas.addEventListener("auxclick", (ev) => {
     if (ev.button !== 1) return;
     ev.preventDefault();
     const p = localPoint(ev);
-    click(p.x, p.y, true);
+    if (p.inside) click(p.x, p.y, true, p);
   });
 
   canvas.addEventListener("pointermove", (ev) => {
@@ -2706,11 +2785,12 @@ async function boot() {
     // Keys typed into the floating form field must reach it, not scroll the page.
     if (ev.target === fieldInput || ev.target === fieldArea) return;
     if ((ev.key === "Enter" || ev.key === " ") && focusedNonTextCtl && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
-      const c = focusedNonTextCtl;
-      const cx = (c.x | 0) + Math.max(4, Math.floor((c.w | 0) / 2));
-      const cy = (c.y | 0) + Math.max(4, Math.floor((c.h | 0) / 2)) - S.scrollY;
       ev.preventDefault();
-      click(cx, cy);
+      // Preserve KEYBOARD gesture kind: route strictly through Wasm browser_web_key_json (never synthetic pointer click!).
+      if (W.e.browser_web_key_json && S.doc && S.doc.kind === "html") {
+        const kr = W.withStrings([ev.key], (k) => W.callJson("browser_web_key_json", [...k, ev.shiftKey ? 1n : 0n]));
+        if (kr && kr.ok && kr.changed) repaint();
+      }
       return;
     }
     if (ev.key === "Tab" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
@@ -4236,10 +4316,14 @@ async function boot() {
     repaint();
   }
 
-  // Submit the form owning control `ctl`; Wasm builds and verifies the GET URL (javascript: and SSRF are blocked).
-  function submitForm(ctl, value) {
+  // Submit the form owning control `ctl`; enforces V17 same-origin HTTPS barrier on credential-bearing submissions.
+  function submitForm(ctl, value, isPwdSubmit = false) {
     const r = setInput(ctl, value, true);
     if (r && r.ok && r.action === "navigate" && r.url) {
+      if (isPwdSubmit && S.doc && !v17SameOriginHttpsBarrier(S.doc.url, r.url, true)) {
+        showSubPill("Blocked insecure or cross-origin credential submit", 1800);
+        return false;
+      }
       closeField(false);
       navigate(r.url);
       return true;
@@ -4319,6 +4403,7 @@ async function boot() {
     el.hidden = false;
     el.value = kind === "password" ? "" : (info.value || "");
     el.placeholder = info.placeholder || "";
+    S.pwdShadow = kind === "password" ? { value: "", ctl: info.ctl, action: info.form_action || "", docUrl: S.doc ? S.doc.url : "" } : null;
     S.field = { ctl: info.ctl, kind, info, el };
     fieldPill.hidden = false;
     positionField();
@@ -4355,8 +4440,17 @@ async function boot() {
     if (!f) return;
     S.field = null;
     clearTimeout(S.fieldTimer);
-    const val = f.el.value;
-    if (!commit || f.kind === "password") f.el.value = "";
+    let val = f.el.value;
+    if (f.kind === "password") {
+      const sh = S.pwdShadow;
+      const ok = !!(sh && sh.ctl === f.ctl && sh.docUrl === (S.doc ? S.doc.url : ""));
+      val = ok ? sh.value : "";
+      S.pwdShadow = null;
+      f.el.value = "";
+      if (commit && !ok) commit = false;
+    } else if (!commit) {
+      f.el.value = "";
+    }
     fieldPill.hidden = true;
     if (commit) {
       if (f.kind !== "password") S.formVals[f.ctl] = val;
@@ -4365,14 +4459,27 @@ async function boot() {
     }
   }
 
-  function onFieldInput() {
+  function onFieldInput(ev) {
     const f = S.field;
     if (!f) return;
-    if (f.kind !== "password") S.formVals[f.ctl] = f.el.value;
+    if (f.kind === "password") {
+      const sh = S.pwdShadow;
+      const ok = !!(sh && sh.ctl === f.ctl && sh.docUrl === (S.doc ? S.doc.url : "") &&
+        ev && ev.isTrusted === true &&
+        (ev.inputType === "insertText" || ev.inputType === "deleteContentBackward" || ev.inputType === "deleteContentForward"));
+      if (!ok) {
+        f.el.value = sh ? sh.value : "";
+        return;
+      }
+      sh.value = f.el.value;
+    } else {
+      S.formVals[f.ctl] = f.el.value;
+    }
     clearTimeout(S.fieldTimer);
     S.fieldTimer = setTimeout(() => {
       if (S.field !== f) return;
-      setInput(f.ctl, f.el.value, false);
+      const v = f.kind === "password" ? (S.pwdShadow ? S.pwdShadow.value : "") : f.el.value;
+      setInput(f.ctl, v, false);
       repaint();
     }, INPUT_PAINT_MS);
   }
@@ -4386,10 +4493,18 @@ async function boot() {
       if (focusNextControl(ev.shiftKey ? -1 : 1)) ev.preventDefault();
     } else if (submit) {
       ev.preventDefault();
-      const val = f.el.value;
-      if (f.kind !== "password") S.formVals[f.ctl] = val;
-      else f.el.value = "";
-      if (!submitForm(f.ctl, val)) repaint();
+      let val = f.el.value;
+      if (f.kind === "password") {
+        const sh = S.pwdShadow;
+        const ok = !!(sh && sh.ctl === f.ctl && sh.docUrl === (S.doc ? S.doc.url : ""));
+        val = ok ? sh.value : "";
+        S.pwdShadow = null;
+        f.el.value = "";
+        if (!ok) { closeField(false); return; }
+      } else {
+        S.formVals[f.ctl] = val;
+      }
+      if (!submitForm(f.ctl, val, f.kind === "password")) repaint();
     } else if (ev.key === "Escape") {
       ev.preventDefault();
       closeField(true);
@@ -4425,13 +4540,15 @@ async function boot() {
     const d = S.doc;
     if (q && d && (d.kind === "html" || d.kind === "pdf")) {
       const fn = W.e.browser_web_find_v12_json ? "browser_web_find_v12_json" : "browser_web_find_json";
-      const r = W.withStrings([capBytes(TE.encode(q), 256)], (s) => W.callJson(fn, s));
+      const r = W.withStrings([capBytes(TE.encode(q), 128)], (s) => W.callJson(fn, s));
       f.matches = r && r.ok && Array.isArray(r.matches) ? r.matches : [];
       f.truncated = !!(r && r.truncated);
+      f.contentRev = r && typeof r.content_rev === "number" ? r.content_rev : S.presentedContentRev;
+      f.frameId = r && typeof r.frame_id === "number" ? r.frame_id : S.presentedFrameId;
     } else if (q && d && d.kind === "aml") {
       const TW = W.e.browser_find_in_page_json ? W : mediaWasm;
       const src = capBytes(TE.encode(d.src), MAX_AML_BYTES);
-      const r = (TW && TW.e.browser_find_in_page_json) ? TW.withStrings([src, capBytes(TE.encode(q), 256)], (s, qq) => TW.callJson("browser_find_in_page_json", [...s, ...qq])) : null;
+      const r = (TW && TW.e.browser_find_in_page_json) ? TW.withStrings([src, capBytes(TE.encode(q), 128)], (s, qq) => TW.callJson("browser_find_in_page_json", [...s, ...qq])) : null;
       f.amlCount = r && r.ok ? r.match_count | 0 : 0;
     }
     if (f.idx >= f.matches.length) f.idx = 0;
@@ -4442,6 +4559,10 @@ async function boot() {
 
   function gotoMatch(i) {
     const f = S.find;
+    if (f.q && f.contentRev !== undefined && S.presentedContentRev !== undefined && f.contentRev !== S.presentedContentRev) {
+      runFind(true);
+      return;
+    }
     const n = f.matches.length;
     if (!n) return;
     f.idx = ((i % n) + n) % n;
@@ -4563,7 +4684,7 @@ async function boot() {
       S.webStatus = W.callJson("browser_web_status_json", []);
     }
     return S.webStatus || {
-      ok: true, version: "14.0", lean4_theorems: 543, security_assertions: 934, anet5: true, anet_v2_manifest: true,
+      ok: true, version: "17.0", lean4_theorems: 751, security_assertions: 1335, anet5: true, anet_v2_manifest: true,
       bm25_omnibox: true, alienfs_opfs: true, reader_ai_lazy: true,
       wal_format: "ADML-v1", wasm_profile: wasmProfile,
       aosn1_backend: 3, aosd1_confined: true,
@@ -4577,8 +4698,8 @@ async function boot() {
       `AlienBrowser v${os.version ?? "14.0"}`,
       os.anet_v2_manifest !== false ? "ANET-v2 (60 obj) + AOSN1 #3" : "ANET-5 + AOSN1 #3",
       os.aosd1_confined !== false ? "AOSD1 Tab SUB Confined" : "AOSD1 Unconfined",
-      `${os.lean4_theorems ?? 543} Lean 4 Proofs`,
-      `${os.security_assertions ?? 934} Security Assertions`,
+      `${os.lean4_theorems ?? 751} Lean 4 Proofs`,
+      `${os.security_assertions ?? 1335} Security Assertions`,
       os.alienfs_opfs !== false ? "AlienFS OPFS A/B CRC32C" : "ADML-v1 WAL",
       os.reader_ai_lazy !== false ? "Reader AI (Opt-In Lazy)" : "Reader Mode",
       os.wasm_tier === "3-tier-lazy" ? `Sub-900 KiB Wasm32 (JS:${jsWasm ? "on" : "idle"} Media:${mediaWasm ? "on" : "idle"})` : "Full Wasm32",

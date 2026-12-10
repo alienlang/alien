@@ -245,6 +245,12 @@
     -> (pair sym any) (!io !net !try)
     (mx-x! sess (j (list "MXFP4_MOE_COMBINE_ADD" h os m kt d))))
 
+  ;; Fuses Top-K MoE combine + residual add into h + next RMSNorm into out.
+  (def mx-moe-combine-rmsnorm! ((sess rt/RtSession) (h i64) (os i64) (w i64) (out i64)
+                                (m i64) (kt i64) (d i64) (eps f64))
+    -> (pair sym any) (!io !net !try)
+    (mx-x! sess (j (list "MXFP4_MOE_COMBINE_RMSNORM" h os w out m kt d eps))))
+
   (def mx-add-rmsnorm! ((sess rt/RtSession) (h i64) (delta i64) (w i64) (out i64) (m i64) (d i64) (eps f64))
     -> (pair sym any) (!io !net !try)
     (mx-x! sess (j (list "MXFP4_ADD_RMSNORM" h delta w out m d eps))))
@@ -516,9 +522,9 @@
                                                  (gptossengine-logits e) b v d nil t 0 0))
           t))))
 
-  ;; Runs one transformer layer for M tokens (prefill when is-prefill=t, decode when is-prefill=nil).
+  ;; Runs one transformer layer assuming xn already holds in-norm(h); fuses combine + next-norm when > 0.
   (def- run-layer! ((sess rt/RtSession) (e GptOssEngine) (ly GptOssLayer) (kc i64) (vc i64)
-                    (b i64) (tlen i64) (pos0 i64) (is-prefill bool)) -> bool (!io !net !try)
+                    (b i64) (tlen i64) (pos0 i64) (is-prefill bool) (next-norm i64)) -> bool (!io !net !try)
     (let* ((c (gptossmodel-cfg (gptossengine-model e)))
            (m (fx* b tlen)) (d (gptossconfig-dim c)) (hq (gptossconfig-n-heads c))
            (hkv (gptossconfig-n-kv c)) (hd (gptossconfig-head-dim c))
@@ -528,17 +534,14 @@
            (cap (layer-cap win0 (gptossengine-slide-cap e) (gptossengine-max-ctx e)))
            (win (if (and (fx> win0 0) (fx> win0 cap)) cap win0))
            (max-t (fx* m tk)))
-      ;; 1. Input RMSNorm (residual already in h)
-      (ok! "in rmsnorm" (mx-add-rmsnorm! sess (gptossengine-h e) 0 (gptosslayer-in-norm ly)
-                                         (gptossengine-xn e) m d (gptossconfig-eps c)))
-      ;; 2. Fused QKV projection + bias
+      ;; 1. Fused QKV projection + bias (xn already normalized by layer-0 norm or previous combine+norm)
       (bf16-linear! sess (gptossengine-xn e) (gptosslayer-qkv-w ly) (gptosslayer-qkv-b ly)
                     (gptossengine-qkv e) m qkvw d)
-      ;; 3. Split QKV + YaRN RoPE + ring/full KV cache write
+      ;; 2. Split QKV + YaRN RoPE + ring/full KV cache write
       (ok! "qkv rope kv" (mx-qkv-rope-kv! sess (gptossengine-qkv e) (gptossengine-cos-tab e)
                                           (gptossengine-sin-tab e) (if is-prefill 0 (gptossengine-pos e))
                                           (gptossengine-q e) kc vc b tlen pos0 cap hq hkv hd))
-      ;; 4. Exact Sink-Attention (sliding or full)
+      ;; 3. Exact Sink-Attention (sliding or full)
       (if is-prefill
         (ok! "sink prefill" (mx-sink-attn-prefill! sess (gptossengine-q e) kc vc (gptosslayer-sinks ly)
                                                    (gptossengine-attn e) b tlen pos0 cap hq hkv hd win))
@@ -548,14 +551,14 @@
                                                    (if (fx> nsp 1) (gptossengine-split-o e) 0)
                                                    (if (fx> nsp 1) (gptossengine-split-ml e) 0)
                                                    b cap hq hkv hd win nsp))))
-      ;; 5. Output projection + bias
+      ;; 4. Output projection + bias
       (bf16-linear! sess (gptossengine-attn e) (gptosslayer-o-w ly) (gptosslayer-o-b ly)
                     (gptossengine-oproj e) m d qw)
-      ;; 6. Fused residual add + post-attention RMSNorm
+      ;; 5. Fused residual add + post-attention RMSNorm
       (ok! "post rmsnorm" (mx-add-rmsnorm! sess (gptossengine-h e) (gptossengine-oproj e)
                                            (gptosslayer-post-norm ly) (gptossengine-xn e)
                                            m d (gptossconfig-eps c)))
-      ;; 7. MoE Router linear + top-K softmax + grouped expert task table
+      ;; 6. MoE Router linear + top-K softmax + grouped expert task table
       (bf16-linear! sess (gptossengine-xn e) (gptosslayer-router-w ly) (gptosslayer-router-b ly)
                     (gptossengine-rlog e) m ne d)
       (ok! "moe route" (mx-moe-route! sess (gptossengine-rlog e) (gptossengine-tke e) (gptossengine-tkw e)
@@ -566,30 +569,43 @@
                                         ((fx>= max-t 512) 32)
                                         ((fx>= max-t 16) 16)
                                         (t 4))))
-      ;; 8. Native MXFP4 Gate+Up + Bias + Clamped SwiGLU
+      ;; 7. Native MXFP4 Gate+Up + Bias + Clamped SwiGLU
       (ok! "moe gu" (mx-moe-gate-up! sess (gptossengine-xn e) (gptosslayer-gu-blocks ly)
                                      (gptosslayer-gu-scales ly) (gptosslayer-gu-bias ly)
                                      (gptossengine-tids e) (gptossengine-sids e) (gptossengine-texp e)
                                      (gptossengine-tst e) (gptossengine-tcnt e) (gptossengine-nt e)
                                      (gptossengine-act e) max-t ne ffn d
                                      (gptossconfig-alpha c) (gptossconfig-limit c)))
-      ;; 9. Native MXFP4 Down + Bias + Routing Weight
+      ;; 8. Native MXFP4 Down + Bias + Routing Weight
       (ok! "moe dn" (mx-moe-down! sess (gptossengine-act e) (gptosslayer-dn-blocks ly)
                                   (gptosslayer-dn-scales ly) (gptosslayer-dn-bias ly)
                                   (gptossengine-sids e) (gptossengine-wts e) (gptossengine-texp e)
                                   (gptossengine-tst e) (gptossengine-tcnt e) (gptossengine-nt e)
                                   (gptossengine-down-slots e) max-t ne d ffn))
-      ;; 10. Deterministic Top-K combine + residual add into h
-      (ok! "moe comb" (mx-moe-combine! sess (gptossengine-h e) (gptossengine-down-slots e) m tk d))
+      ;; 9. Deterministic Top-K combine + residual add (+ fused next RMSNorm when next-norm > 0)
+      (if (fx> next-norm 0)
+        (ok! "moe comb norm" (mx-moe-combine-rmsnorm! sess (gptossengine-h e) (gptossengine-down-slots e)
+                                                      next-norm (gptossengine-xn e) m tk d (gptossconfig-eps c)))
+        (ok! "moe comb" (mx-moe-combine! sess (gptossengine-h e) (gptossengine-down-slots e) m tk d)))
       t))
 
-  (def- run-layers! ((sess rt/RtSession) (e GptOssEngine) (ls (list GptOssLayer)) (kcs (list i64)) (vcs (list i64))
-                     (b i64) (tlen i64) (pos0 i64) (is-prefill bool)) -> bool (!io !net !try)
+  (def- run-layers-go! ((sess rt/RtSession) (e GptOssEngine) (ls (list GptOssLayer)) (kcs (list i64)) (vcs (list i64))
+                        (b i64) (tlen i64) (pos0 i64) (is-prefill bool) (tail-norm i64)) -> bool (!io !net !try)
     (if (null ls)
       t
-      (progn
-        (run-layer! sess e (car ls) (car kcs) (car vcs) b tlen pos0 is-prefill)
-        (run-layers! sess e (cdr ls) (cdr kcs) (cdr vcs) b tlen pos0 is-prefill))))
+      (let ((nn (if (null (cdr ls)) tail-norm (gptosslayer-in-norm (car (cdr ls))))))
+        (run-layer! sess e (car ls) (car kcs) (car vcs) b tlen pos0 is-prefill nn)
+        (run-layers-go! sess e (cdr ls) (cdr kcs) (cdr vcs) b tlen pos0 is-prefill tail-norm))))
+
+  (def- run-layers! ((sess rt/RtSession) (e GptOssEngine) (ls (list GptOssLayer)) (kcs (list i64)) (vcs (list i64))
+                     (b i64) (tlen i64) (pos0 i64) (is-prefill bool) (tail-norm i64)) -> bool (!io !net !try)
+    (if (null ls)
+      t
+      (let* ((c (gptossmodel-cfg (gptossengine-model e)))
+             (m (fx* b tlen)))
+        (ok! "in rmsnorm" (mx-add-rmsnorm! sess (gptossengine-h e) 0 (gptosslayer-in-norm (car ls))
+                                           (gptossengine-xn e) m (gptossconfig-dim c) (gptossconfig-eps c)))
+        (run-layers-go! sess e ls kcs vcs b tlen pos0 is-prefill tail-norm))))
 
   (def- decode-step-ops! ((sess rt/RtSession) (e GptOssEngine)) -> bool (!io !net !try)
     (let* ((md (gptossengine-model e)) (c (gptossmodel-cfg md)) (b (gptossengine-batch e)))
@@ -597,9 +613,8 @@
       (ok! "embed" (xf/xf-embed-fwd-v! sess (gptossmodel-embed md) (gptossengine-tok e) nil
                                        (gptossengine-h e) b (gptossconfig-dim c) 1 1 nil
                                        (gptossconfig-vocab c) 0))
-      (run-layers! sess e (gptossmodel-layers md) (gptossengine-kc e) (gptossengine-vc e) b 1 0 nil)
-      (ok! "final norm" (mx-add-rmsnorm! sess (gptossengine-h e) 0 (gptossmodel-final-norm md)
-                                         (gptossengine-xn e) b (gptossconfig-dim c) (gptossconfig-eps c)))
+      (run-layers! sess e (gptossmodel-layers md) (gptossengine-kc e) (gptossengine-vc e)
+                   b 1 0 nil (gptossmodel-final-norm md))
       (bf16-linear! sess (gptossengine-xn e) (gptossmodel-lm-head md) 0
                     (gptossengine-logits e) b (gptossconfig-vocab c) (gptossconfig-dim c))
       (ok! "argmax" (cs/cs-argmax! sess (gptossengine-logits e) (gptossengine-tok e) b (gptossconfig-vocab c)))
@@ -714,7 +729,7 @@
                                                (gptossengine-h e) m (gptossconfig-dim c) 1 1 nil
                                                (gptossconfig-vocab c) 0))
       (mx-call! sess (cat "FREE " (str tmp)))
-      (run-layers! sess e (gptossmodel-layers md) (gptossengine-kc e) (gptossengine-vc e) b tlen pos0 t)
+      (run-layers! sess e (gptossmodel-layers md) (gptossengine-kc e) (gptossengine-vc e) b tlen pos0 t 0)
       t))
 
   ;; Prefills tokens [pos0, stop-pos) in chunk-t slices and returns the final chunk length.

@@ -1,0 +1,1242 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_net_v3_policy_test.aln -- Wave anet-v3-0 comprehensive policy, DNS, loopback & HW-HAL suite.
+;;;
+;;; Covers docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Section 9.1 (Wave anet-v3-0 exit gate):
+;;;   Group A -- AOSN1 v6 wire grammar, v5/v6 wireless coexistence, invalid version rejection & V16..V24 validators.
+;;;   Group B -- Elapsed monotonic clock, epoch-aware S1/S3/S4, 9-field DnsSourceTicket & ZeroTtlClaims.
+;;;   Group C -- Pure os_net_loopback (SINK-NET-LOOPBACK=8), lease-at authority & net-mint-listen-cap.
+;;;   Group D -- HW-HAL checked-post, admin fence, power-latch lock-order & Path A/B resume interlocks.
+
+(import str :as s)
+(import result :as res)
+(import os_fs_log :as fsl)
+(import os_fs_store :as fss)
+(import os_net_abi :as abi)
+(import os_net_access :as acc)
+(import os_net_url :as url)
+(import os_net_profiles :as prof)
+(import os_net_profiles_v6 :as v6)
+(import os_net_core_state :as cs)
+(import os_net_core_state_v3 :as v3)
+(import os_net_core :as core)
+(import os_net_core_route :as route)
+(import os_net_core_v2 :as corev2)
+(import os_net_core_ifc :as ifc)
+(import os_net_core_pipe :as pipe)
+(import os_net_loopback :as lb)
+(import os_net_tls_host :as th)
+(import os_net_host_state :as hs)
+(import os_net_host_loop :as hloop)
+(import os_net_l2l3 :as l2)
+(import os_net_virtio :as vio)
+(import os_net_entropy_hal :as ent)
+(import os_net_native_loop :as nloop)
+(import os_time :as tm)
+(import os_hal_types :as ht)
+(import os_hal_core :as hc)
+(import os_net_hal_link :as hlink)
+(import os_power :as pwr)
+(import os_power_xn :as pxn)
+
+;; ---------------------------------------------------------------------------
+;; 1. Shared Test Harness & Builders
+;; ---------------------------------------------------------------------------
+
+;; Build a named boolean check record.
+(def- ck ((name str) (okp bool)) -> (pair str bool) (cons name okp))
+
+;; Count failures in cs, printing each failing check to stderr.
+(def- tally ((sect str) (cs (list (pair str bool))) (fails i64)) -> i64 !io
+  (cond
+    ((null cs) fails)
+    ((cdr (car cs)) (tally sect (cdr cs) fails))
+    (t (progn
+         (print-err (cat "[FAIL] " sect ": " (car (car cs))))
+         (tally sect (cdr cs) (fx+ fails 1))))))
+
+;; Report one check section and return (vec total-checks failed-checks).
+(def- section ((name str) (cs (list (pair str bool)))) -> (vec i64) !io
+  (let ((f (tally name cs 0)))
+    (print (cat (if (fx= f 0) "[OK] " "[FAIL] ") name ": " (str (length cs)) " checks, " (str f) " failed"))
+    (vec (length cs) f)))
+
+;; Sum element idx across all vectors in rs.
+(def- sum-at ((rs (list (vec i64))) (idx i64) (acc i64)) -> i64
+  (if (null rs) acc (sum-at (cdr rs) idx (fx+ acc (at (car rs) idx)))))
+
+;; True iff Result is Ok.
+(def- res-ok-p ((r (res/Result any any))) -> bool
+  (match r ((res/Ok _) t) ((res/Err _) nil)))
+
+;; True iff Result is Err whose message contains sub-s.
+(def- res-err-has-p ((r (res/Result any str)) (sub-s str)) -> bool
+  (match r ((res/Ok _) nil) ((res/Err e) (s/contains e sub-s))))
+
+;; Build a caller identity on boot 1.
+(def- mk-caller ((dom i64) (gen i64)) -> cs/NetCaller (cs/make-netcaller 1 dom gen))
+
+;; Find first slot ID owned by dom with cap-kind in slots.
+(def- find-slot-loop ((ks (list i64)) (slots (map i64 cs/NetCapRecord)) (dom i64) (kind i64)) -> i64
+  (if (null ks)
+    0
+    (let* ((k (car ks)) (sl (get slots k)))
+      (if (and (fx= (cs/netcaprecord-owner-dom sl) dom) (fx= (cs/netcaprecord-cap-kind sl) kind))
+        k
+        (find-slot-loop (cdr ks) slots dom kind)))))
+
+;; Find first slot ID owned by dom with cap-kind in broker state.
+(def- find-slot ((st cs/NetBrokerState) (dom i64) (kind i64)) -> i64
+  (find-slot-loop (map-keys (cs/netbrokerstate-slots st)) (cs/netbrokerstate-slots st) dom kind))
+
+;; Construct a 32-byte non-zero deterministic digest filled with byte b.
+(def- digest32 ((b i64) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i 32) (strbuf-to-str sb) (digest32 b (fx+ i 1) (strbuf-push-byte! sb (fxand (fx+ b i) 255)))))
+
+;; Busy-wait on the real host monotonic clock until now >= target-ms (bounded iterations).
+(def- wait-until-ms ((target-ms i64) (rem i64)) -> i64 !io
+  (let ((now (th/os-net-tls-now-ms)))
+    (if (or (fx>= now target-ms) (fx<= rem 0))
+      now
+      (wait-until-ms target-ms (fx- rem 1)))))
+
+;; Build a valid 30-byte ListenGrantSpec row for dom/listen-id with given zone/scheme masks.
+(def- mk-listen-row ((dom i64) (lid i64) (zmask i64) (smask i64) (pmin i64) (pmax i64)) -> v6/ListenGrantSpec
+  (v6/make-listengrantspec dom lid 1 zmask smask 0 pmin pmax 8 8 4 65536 65536))
+
+;; Build a valid 16-byte TCP LoopbackBindSpec row.
+(def- mk-lb-row ((cdom i64) (sdom i64) (pmin i64) (pmax i64)) -> v6/LoopbackBindSpec
+  (v6/make-loopbackbindspec cdom sdom pmin pmax 1 4 0))
+
+;; Build a minimal valid NetGrantSpec for tests.
+(def- mk-grant ((dom i64) (gid i64) (opm i64) (sinks i64) (zones i64) (schemes i64) (tls-mode i64)
+                (resv-id i64) (pmin i64) (pmax i64) (hpat str)) -> prof/NetGrantSpec
+  (prof/make-netgrantspec dom gid (cs/NET-CAP-KIND-ENDPOINT) opm
+                          sinks zones schemes tls-mode 0 0 resv-id 0 0 pmin pmax 8 0
+                          65536 65536 0 63 0 "" hpat))
+
+;; Build a minimal valid NetPolicy with optional v6 ext for Group A/C tests.
+(def- mk-v6-t2-policy ((gf i64) (v6e v6/NetPolicyV6Ext) (ifcs (list prof/NetInterfaceSpec))
+                       (resv (list prof/NetResolverSpec)) (grants (list prof/NetGrantSpec))) -> prof/NetPolicy
+  (let ((d1 (prof/make-netdomainspec 10 nil t))
+        (d2 (prof/make-netdomainspec 11 nil t)))
+    (prof/make-netpolicy-v6 (prof/PROFILE-T2) (prof/BACKEND-NATIVE) gf
+                            (digest32 17 0 (strbuf-new 32)) (prof/os-net-zero-digest32)
+                            (list d1 d2) ifcs resv nil nil grants v6e)))
+
+;; ---------------------------------------------------------------------------
+;; 2. Group A -- AOSN1 v6 Wire Grammar & Validators (V16..V24)
+;; ---------------------------------------------------------------------------
+
+;; Construct a 16-byte IPv6 address from first two bytes and last byte.
+(def- mk-v6-addr ((b0 i64) (b1 i64) (blast i64)) -> str
+  (let* ((sb (strbuf-new 16))
+         (sb (strbuf-push-byte! (strbuf-push-byte! sb b0) b1))
+         (sb (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb 0) 0) 0) 0))
+         (sb (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb 0) 0) 0) 0))
+         (sb (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb 0) 0) 0) 0))
+         (sb (strbuf-push-byte! (strbuf-push-byte! sb 0) blast)))
+    (strbuf-to-str sb)))
+
+;; Group A1: canonical v3/v4/v5/v6 goldens, v5/v6 wireless coexistence, invalid version rejection & wire guards.
+(def- test-group-a-wire () -> (list (pair str bool))
+  (let* ((p3 (prof/os-net-demo-policy-t1))
+         (i4 (prof/make-netinterfacespec-v4 1 1 (prof/os-net-ipv4-bytes 192 168 1 10) 24
+                                            (prof/os-net-ipv4-bytes 0 0 0 0) 1500
+                                            t (mk-v6-addr 253 0 10) 64 (mk-v6-addr 254 128 1) (mk-v6-addr 254 128 10)))
+         (p4 (prof/make-netpolicy (prof/PROFILE-T2) (prof/BACKEND-NATIVE) 10
+                                  (digest32 19 0 (strbuf-new 32)) (prof/os-net-zero-digest32)
+                                  (list (prof/make-netdomainspec 10 nil t)) (list i4) nil nil nil nil))
+         (w3r (prof/os-net-policy-encode p3))
+         (w4r (prof/os-net-policy-encode p4))
+         (w3 (match w3r ((res/Ok w) w) ((res/Err _) "")))
+         (w4 (match w4r ((res/Ok w) w) ((res/Err _) "")))
+         (d3 (prof/os-net-policy-decode-and-validate w3))
+         (d4 (prof/os-net-policy-decode-and-validate w4))
+         (rt3 (match d3 ((res/Ok p) (equal (match (prof/os-net-policy-encode p) ((res/Ok w) w) ((res/Err _) "")) w3)) ((res/Err _) nil)))
+         (rt4 (match d4 ((res/Ok p) (equal (match (prof/os-net-policy-encode p) ((res/Ok w) w) ((res/Err _) "")) w4)) ((res/Err _) nil)))
+         ;; Self-contained mixed v6 golden: >=2 30B ListenGrantSpec + 16B LoopbackBindSpec + allow_wireless=128 NetInterfaceSpec_v5
+         (l1 (mk-listen-row 10 1 1 16 8080 8081))
+         (l2 (mk-listen-row 11 2 3 24 9000 9005))
+         (lb1 (mk-lb-row 10 11 9000 9005))
+         (v5i (v6/make-netinterfacespecv5 1 1 (fxor (v6/V5-IFC-FLAG-IS-WIRELESS) (v6/V5-IFC-FLAG-HAS-V4))
+                                          1500 (prof/os-net-ipv4-bytes 192 168 10 2) 24
+                                          (prof/os-net-ipv4-bytes 0 0 0 0) "" 0 "" ""))
+         (v6e (v6/make-netpolicyv6ext (fxor (v6/V6FLAG-ALLOW-TCP-LISTEN) (v6/V6FLAG-ALLOW-HAL-ADMIN-RESUME))
+                                      (list l1 l2) (list lb1) (list v5i)))
+         (g-lb (mk-grant 10 1 (cs/NET-OP-REQUEST) (lb/SINK-NET-LOOPBACK) 1 16 0 0 9000 9005 "127.0.0.1"))
+         (p6 (mk-v6-t2-policy (fxor 7 (v6/GFLAG-ALLOW-WIRELESS)) v6e nil nil (list g-lb)))
+         (w6r (prof/os-net-policy-encode p6))
+         (w6 (match w6r ((res/Ok w) w) ((res/Err _) "")))
+         (d6 (prof/os-net-policy-decode-and-validate w6))
+         (rt6 (match d6 ((res/Ok p) (equal (match (prof/os-net-policy-encode p) ((res/Ok w) w) ((res/Err _) "")) w6)) ((res/Err _) nil)))
+         ;; Canonical standalone version == 5 wireless policy (awl-1 coexistence alongside v6)
+         (i5 (prof/make-netinterfacespec-v5 1 1 3 1500 (prof/os-net-ipv4-bytes 192 168 1 20) 24
+                                            (prof/os-net-ipv4-bytes 0 0 0 0) "" 0 "" ""))
+         (p5 (prof/make-netpolicy (prof/PROFILE-T1) (prof/BACKEND-NATIVE) (fxor 2 (prof/GFLAG-ALLOW-WIRELESS))
+                                  (prof/netpolicy-aosp1-digest p3) (prof/os-net-zero-digest32)
+                                  (prof/netpolicy-domains p3) (list i5) nil nil
+                                  (prof/netpolicy-hostmap p3) (prof/netpolicy-grants p3)))
+         (w5r (prof/os-net-policy-encode p5))
+         (w5 (match w5r ((res/Ok w) w) ((res/Err _) "")))
+         (d5 (prof/os-net-policy-decode-and-validate w5))
+         (rt5 (match d5 ((res/Ok p) (equal (match (prof/os-net-policy-encode p) ((res/Ok w) w) ((res/Err _) "")) w5)) ((res/Err _) nil)))
+         ;; Unrecognized wire versions (2 and 7) rejected fail-closed (ERR_CORRUPT)
+         (w-v2 (cat (sub w3 0 8) (strbuf-to-str (v6/v6-push-u16-le (strbuf-new 2) 2)) (sub w3 10 (len w3))))
+         (w-v7 (cat (sub w3 0 8) (strbuf-to-str (v6/v6-push-u16-le (strbuf-new 2) 7)) (sub w3 10 (len w3))))
+         (d-v2 (prof/os-net-policy-decode w-v2))
+         (d-v7 (prof/os-net-policy-decode w-v7))
+         ;; Non-canonical version == 5 without allow_wireless rejected fail-closed (ERR_CORRUPT)
+         (w-v5-bad (cat (sub w3 0 8) (strbuf-to-str (v6/v6-push-u16-le (strbuf-new 2) 5)) (sub w3 10 (len w3))))
+         (d-v5-bad (prof/os-net-policy-decode w-v5-bad))
+         ;; Trailing byte on v6 wire -> ERR_CORRUPT
+         (d-trail (prof/os-net-policy-decode (cat w6 "X")))
+         ;; Reserved v6_ext_flags bit 8 (256) and reserved_u16 != 0 rejected
+         (w6-bad-ext (if (fx>= (len w6) 97)
+                       (cat (sub w6 0 89) (strbuf-to-str (v6/v6-push-u16-le (strbuf-new 2) 256)) (sub w6 91 (len w6)))
+                       ""))
+         (w6-bad-rsv (if (fx>= (len w6) 97)
+                       (cat (sub w6 0 95) (strbuf-to-str (v6/v6-push-u16-le (strbuf-new 2) 1)) (sub w6 97 (len w6)))
+                       "")))
+    (list
+      (ck "A1: v3 canonical golden magic/version/round-trip"
+          (and (fx= (prof/os-net-policy-ver p3) 3) (equal (sub w3 0 8) "AOSN1POL")
+               (fx= (v6/v6-read-u16-le w3 8) 3) rt3))
+      (ck "A1: v4 canonical golden magic/version/round-trip"
+          (and (fx= (prof/os-net-policy-ver p4) 4) (equal (sub w4 0 8) "AOSN1POL")
+               (fx= (v6/v6-read-u16-le w4 8) 4) rt4))
+      (ck "A1: mixed v6 golden (>=2 30B ListenGrantSpec + 16B LoopbackBindSpec + v5 ifc) round-trip"
+          (and (fx= (prof/os-net-policy-ver p6) 6) (equal (sub w6 0 8) "AOSN1POL")
+               (fx= (v6/v6-read-u16-le w6 8) 6)
+               (fx= (v6/v6-read-u16-le w6 91) 2) (fx= (v6/v6-read-u16-le w6 93) 1) rt6))
+      (ck "A1: v5 wireless coexistence alongside v6 (ver == 5, decode-and-validate round-trip)"
+          (and (fx= (prof/os-net-policy-ver p5) 5) (prof/os-net-policy-is-v5-p p5)
+               (equal (sub w5 0 8) "AOSN1POL") (fx= (v6/v6-read-u16-le w5 8) 5) rt5))
+      (ck "A1: unrecognized versions (2, 7) and non-canonical v5 without allow_wireless rejected ERR_CORRUPT"
+          (and (res-err-has-p d-v2 "ERR_CORRUPT") (res-err-has-p d-v7 "ERR_CORRUPT")
+               (res-err-has-p d-v5-bad "ERR_CORRUPT")))
+      (ck "A1: v6 trailing byte rejected fail-closed ERR_CORRUPT"
+          (res-err-has-p d-trail "ERR_CORRUPT"))
+      (ck "A1: v6 reserved v6_ext_flags bit 8 & reserved_u16 != 0 rejected"
+          (and (res-err-has-p (prof/os-net-policy-decode w6-bad-ext) "ERR_CORRUPT")
+               (res-err-has-p (prof/os-net-policy-decode w6-bad-rsv) "ERR_CORRUPT"))))))
+
+;; Group A2: T1-TLS-CA Roughtime vectors, V19 HTTP-only loopback refusal & V16..V24 validator rules.
+(def- test-group-a-validators () -> (list (pair str bool))
+  (let* ((lan-ifc (prof/make-netinterfacespec 1 1 (prof/os-net-ipv4-bytes 192 168 1 10) 24
+                                              (prof/os-net-ipv4-bytes 0 0 0 0) 1500))
+         (gw-ifc (prof/make-netinterfacespec 1 1 (prof/os-net-ipv4-bytes 192 168 1 10) 24
+                                             (prof/os-net-ipv4-bytes 192 168 1 1) 1500))
+         (bad-gw-ifc (prof/make-netinterfacespec 1 1 (prof/os-net-ipv4-bytes 192 168 1 10) 24
+                                                 (prof/os-net-ipv4-bytes 10 0 0 1) 1500))
+         (d-t1 (prof/make-netdomainspec 10 nil t))
+         (d-tmd (prof/make-netdomainspec (prof/DOM-TIMED) nil t))
+         ;; Positive T1-TLS-CA boot policy: on-link ZONE-LAN Roughtime UDP 2002 + CA digest
+         (hm-ca (list (prof/make-nethostmapentry "api.lan" (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 192 168 1 20))))
+                      (prof/make-nethostmapentry "time.lan" (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 192 168 1 21))))))
+         (g-rt-ok (prof/make-netgrantspec (prof/DOM-TIMED) 2 (cs/NET-CAP-KIND-ENDPOINT) (cs/NET-OP-REQUEST)
+                                          16 2 32 0 0 0 0 0 0 2002 2002 1 0 4096 4096 0 63 0 "" "time.lan"))
+         (g-rt-pub (prof/make-netgrantspec (prof/DOM-TIMED) 2 (cs/NET-CAP-KIND-ENDPOINT) (cs/NET-OP-REQUEST)
+                                           16 4 32 0 0 0 0 0 0 2002 2002 1 0 4096 4096 0 63 0 "" "time.lan"))
+         (g-tls-ca (prof/make-netgrantspec 10 1 (cs/NET-CAP-KIND-ENDPOINT) (cs/NET-OP-REQUEST)
+                                           16 2 1 1 0 0 0 0 0 443 443 1 0 4096 4096 0 63 0 "" "api.lan"))
+         (v6-ca (v6/make-netpolicyv6ext (v6/V6FLAG-ALLOW-T1-TLS-CA) nil nil nil))
+         (p-ca-ok (prof/make-netpolicy-v6 (prof/PROFILE-T1-TLS) (prof/BACKEND-NATIVE) 70
+                                          (digest32 3 0 (strbuf-new 32)) (digest32 9 0 (strbuf-new 32))
+                                          (list d-t1 d-tmd) (list lan-ifc) nil nil hm-ca (list g-tls-ca g-rt-ok) v6-ca))
+         (p-ca-pub (prof/make-netpolicy-v6 (prof/PROFILE-T1-TLS) (prof/BACKEND-NATIVE) 70
+                                           (digest32 3 0 (strbuf-new 32)) (digest32 9 0 (strbuf-new 32))
+                                           (list d-t1 d-tmd) (list lan-ifc) nil nil hm-ca (list g-tls-ca g-rt-pub) v6-ca))
+         ;; V19: HTTP-only listener (scheme_mask = 8) rejected for TCP loopback bind; TCP (16) passes
+         (l-http (mk-listen-row 11 1 1 8 8080 8080))
+         (l-tcp (mk-listen-row 11 1 1 16 8080 8080))
+         (lb-bind (mk-lb-row 10 11 8080 8080))
+         (g-lb (mk-grant 10 1 (cs/NET-OP-REQUEST) (lb/SINK-NET-LOOPBACK) 1 16 0 0 8080 8080 "127.0.0.1"))
+         (p-v19-bad (mk-v6-t2-policy 7 (v6/make-netpolicyv6ext (v6/V6FLAG-ALLOW-TCP-LISTEN) (list l-http) (list lb-bind) nil)
+                                     (list lan-ifc) nil (list g-lb)))
+         (p-v19-ok (mk-v6-t2-policy 7 (v6/make-netpolicyv6ext (v6/V6FLAG-ALLOW-TCP-LISTEN) (list l-tcp) (list lb-bind) nil)
+                                    (list lan-ifc) nil (list g-lb)))
+         ;; V16: IPv4 gateway allowed only when allow_ipv4_gateway=1 and on-link
+         (p-gw-ok (mk-v6-t2-policy 2 (v6/make-netpolicyv6ext (v6/V6FLAG-ALLOW-IPV4-GATEWAY) nil nil nil)
+                                   (list gw-ifc) nil nil))
+         (p-gw-offlink (mk-v6-t2-policy 2 (v6/make-netpolicyv6ext (v6/V6FLAG-ALLOW-IPV4-GATEWAY) nil nil nil)
+                                        (list bad-gw-ifc) nil nil))
+         (p-gw-noflag (mk-v6-t2-policy 2 (v6/make-netpolicyv6ext 0 nil nil nil) (list gw-ifc) nil nil))
+         ;; V17: PUBLIC zone (bit 2 = 4) in ListenGrantSpec rejected
+         (l-pub (mk-listen-row 11 1 4 16 8080 8080))
+         (p-v17-pub (mk-v6-t2-policy 3 (v6/make-netpolicyv6ext (v6/V6FLAG-ALLOW-TCP-LISTEN) (list l-pub) nil nil)
+                                     (list lan-ifc) nil nil))
+         ;; V20: DoT resolver (mode=3) requires port 853 and V6FLAG-ALLOW-DOT-RESOLVER
+         (r-dot-ok (list (v6/make-v6resolverproj 1 3 1 853 "")))
+         (r-dot-bad-port (list (v6/make-v6resolverproj 1 3 1 443 "")))
+         (v20-ok (res-ok-p (v6/v6-validate-resolvers r-dot-ok (v6/V6FLAG-ALLOW-DOT-RESOLVER) 4 (prof/BACKEND-HOST))))
+         (v20-bad-port (not (res-ok-p (v6/v6-validate-resolvers r-dot-bad-port (v6/V6FLAG-ALLOW-DOT-RESOLVER) 4 (prof/BACKEND-HOST)))))
+         (v20-no-flag (not (res-ok-p (v6/v6-validate-resolvers r-dot-ok 0 4 (prof/BACKEND-HOST)))))
+         ;; V22: GFLAG-ALLOW-QUIC-H3 requires BACKEND-HOST (and PIN-only tls_mode==3)
+         (v22-ok (res-ok-p (v6/v6-validate-ext-flags (v6/make-netpolicyv6ext-empty) (prof/PROFILE-T2) (prof/BACKEND-HOST) 36 nil nil)))
+         (v22-nat (not (res-ok-p (v6/v6-validate-ext-flags (v6/make-netpolicyv6ext-empty) (prof/PROFILE-T2) (prof/BACKEND-NATIVE) 36 nil nil))))
+         ;; V9 narrow loopback TCP scheme_mask==16 + M1 inverse port-range containment (bind >= grant)
+         (v6e-lb (v6/make-netpolicyv6ext (v6/V6FLAG-ALLOW-TCP-LISTEN) (list l-tcp) (list lb-bind) nil))
+         (v9-ok (v6/v6-loopback-grant-ok-p v6e-lb 3 10 1 (lb/SINK-NET-LOOPBACK) 16 8080 8080))
+         (v9-bad-scheme (not (v6/v6-loopback-grant-ok-p v6e-lb 3 10 1 (lb/SINK-NET-LOOPBACK) 8 8080 8080)))
+         ;; M1 inverse vector: bind=[8080..8080] MUST NOT cover grant=[1..65535]; bind=[8000..9000] covers [8080..8080]
+         (v9-inv-bad (not (v6/v6-loopback-grant-ok-p v6e-lb 3 10 1 (lb/SINK-NET-LOOPBACK) 16 1 65535)))
+         (lb-wide (mk-lb-row 10 11 8000 9000))
+         (l-wide (mk-listen-row 11 1 1 16 8000 9000))
+         (v9-wide-ok (v6/v6-loopback-grant-ok-fam-p
+                       (v6/make-netpolicyv6ext (v6/V6FLAG-ALLOW-TCP-LISTEN) (list l-wide) (list lb-wide) nil)
+                       3 10 1 (lb/SINK-NET-LOOPBACK) 16 1 8080 8080))
+         (v9-bad-fam (not (v6/v6-loopback-grant-ok-fam-p
+                            (v6/make-netpolicyv6ext (v6/V6FLAG-ALLOW-TCP-LISTEN) (list l-wide) (list lb-wide) nil)
+                            3 10 1 (lb/SINK-NET-LOOPBACK) 16 2 8080 8080)))
+         ;; M5 wireless NetInterfaceSpec_v5 validation & encoder-drop rejection
+         (wl-bad-v4 (v6/make-netinterfacespecv5 1 1 3 1500 (prof/os-net-ipv4-bytes 10 0 0 2) 0
+                                                (prof/os-net-ipv4-bytes 0 0 0 0) "" 0 "" ""))
+         (wl-ok-v4 (v6/make-netinterfacespecv5 1 1 3 1500 (prof/os-net-ipv4-bytes 10 0 0 2) 24
+                                               (prof/os-net-ipv4-bytes 0 0 0 0) "" 0 "" ""))
+         (p-wl-bad-v4 (mk-v6-t2-policy 130 (v6/make-netpolicyv6ext 0 nil nil (list wl-bad-v4)) nil nil nil))
+         (p-wl-no-flag (mk-v6-t2-policy 2 (v6/make-netpolicyv6ext 0 nil nil (list wl-ok-v4)) nil nil nil))
+         (p-wl-both (mk-v6-t2-policy 130 (v6/make-netpolicyv6ext 0 nil nil (list wl-ok-v4)) (list lan-ifc) nil nil)))
+    (list
+      (ck "A2: T1-TLS-CA positive on-link ZONE-LAN Roughtime UDP 2002 passes" (res-ok-p (prof/os-net-policy-validate p-ca-ok)))
+      (ck "A2: T1-TLS-CA negative ZONE-PUBLIC Roughtime UDP 2002 rejected" (not (res-ok-p (prof/os-net-policy-validate p-ca-pub))))
+      (ck "A2: V19 HTTP-only listener rejected for TCP loopback; TCP listener passes"
+          (and (not (res-ok-p (prof/os-net-policy-validate p-v19-bad)))
+               (res-ok-p (prof/os-net-policy-validate p-v19-ok))))
+      (ck "A2: V16 IPv4 gateway allowed on-link with flag, rejected off-link or without flag"
+          (and (res-ok-p (prof/os-net-policy-validate p-gw-ok))
+               (not (res-ok-p (prof/os-net-policy-validate p-gw-offlink)))
+               (not (res-ok-p (prof/os-net-policy-validate p-gw-noflag)))))
+      (ck "A2: V17 PUBLIC zone bit in ListenGrantSpec rejected" (not (res-ok-p (prof/os-net-policy-validate p-v17-pub))))
+      (ck "A2: V20 DoT resolver port 853 + flag check" (and v20-ok v20-bad-port v20-no-flag))
+      (ck "A2: V22 QUIC-H3 requires BACKEND-HOST" (and v22-ok v22-nat))
+      (ck "A2: narrow V9 exact scheme_mask==16 & M1 bind>=grant port/family containment"
+          (and v9-ok v9-bad-scheme v9-inv-bad v9-wide-ok v9-bad-fam))
+      (ck "A2: M5 wireless v5 IPv4 prefix check & reject dropped wireless/legacy interface sets"
+          (and (not (res-ok-p (prof/os-net-policy-validate p-wl-bad-v4)))
+               (not (res-ok-p (prof/os-net-policy-validate p-wl-no-flag)))
+               (not (res-ok-p (prof/os-net-policy-validate p-wl-both))))))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Group B -- DNS Elapsed Clock, Epoch-Aware S1/S3/S4 & ZeroTtlClaims
+;; ---------------------------------------------------------------------------
+
+;; Boot T2-host pipe at fixed NetBrokerState.now-ms = 1000.
+(def- boot-t2h-pipe () -> pipe/NetPipeState
+  (match (cs/net-broker-boot 1 1000 (prof/os-net-demo-policy-t2h) nil nil (cs/net-boot-prereqs-ok))
+    ((res/Ok st) (pipe/net-pipe-new st nil))
+    ((res/Err e) (error (cat "boot-t2h-pipe: " e)))))
+
+;; Admit one HTTPS request in T2-host pipe (dom 5) through S1 and return (vec pipe op-id handle handle-gen).
+(def- open-t2h-req ((p0 pipe/NetPipeState) (url-s str)) -> (vec any)
+  (let* ((st0 (pipe/netpipestate-broker p0))
+         (sl (find-slot st0 5 (cs/NET-CAP-KIND-ENDPOINT)))
+         (cr (core/net-request st0 (mk-caller 5 1) sl url-s "GET" nil "" 0))
+         (st1 (cs/netcallresult-state cr))
+         (out (cs/netcallresult-outcome cr))
+         (h (abi/netoutcome-handle out))
+         (hg (abi/netoutcome-handle-gen out))
+         (oid (cs/nethandleentry-op-id (get (cs/netbrokerstate-handles st1) h)))
+         (p1 (pipe/net-pipe-with-broker p0 st1))
+         (s1 (pipe/net-s1-name-gate-at p1 oid url-s (cs/netbrokerstate-now-ms st1))))
+    (vec (pipe/piperesult-pipe s1) oid h hg)))
+
+;; Unwrap non-nil RouteChoice from speculative S3 result.
+(def- unwrap-rt ((rt (? route/RouteChoice))) -> route/RouteChoice
+  (if (null rt) (error "expected non-nil RouteChoice") rt))
+
+;; Group B1: TTL clamping, exact expiry, late DNS reply after policy reload & epoch-aware S1/S3/S4.
+(def- test-group-b-ttl-and-epoch () -> (list (pair str bool))
+  (let* ((p0 (boot-t2h-pipe))
+         (pub-ip (prof/os-net-ipv4-bytes 93 184 216 34))
+         (pu (res/ok-val (url/os-net-url-parse "https://example.com/")))
+         ;; TTL 600s clamped to 300s (300000 ms)
+         (cap-600 (pipe/os-net-dns-capped-expiry-ms 1000 600))
+         (cap-0 (pipe/os-net-dns-capped-expiry-ms 1000 0))
+         ;; S1 cache put at ans-recv-ms=1000 with TTL=10s -> expires_ms=11000
+         (ep1 (cs/netbrokerstate-net-epoch (pipe/netpipestate-broker p0)))
+         (tkt-ep1 (pipe/make-dnssourceticket (pipe/DNS-SRC-DOH) 1 0 1 ep1 11000 0 0 0))
+         (p-c (pipe/net-dns-cache-put-at p0 1000 5 1 1 0 1 "example.com" 1 (list pub-ip) 10 tkt-ep1))
+         (st-c (pipe/netpipestate-broker p-c))
+         ;; Fresh at s1_now_ms=10999, expired at s1_now_ms=11000 WITHOUT advancing NetBrokerState.now-ms (=1000)
+         (hit-pre (cdr (pipe/net-dns-cache-get-at p-c 10999 ep1 1 0 1 5 1 "example.com" 1)))
+         (miss-exp (cdr (pipe/net-dns-cache-get-at p-c 11000 ep1 1 0 1 5 1 "example.com" 1)))
+         ;; Policy reload bumps net-epoch: same resolver ID 1, time-fresh entry (s1_now_ms=10500) -> MISS/evict!
+         (st-rel (core/net-policy-reload st-c (prof/os-net-demo-policy-t2h)))
+         (ep2 (cs/netbrokerstate-net-epoch st-rel))
+         (p-rel (pipe/net-pipe-with-broker p-c st-rel))
+         (miss-ep (cdr (pipe/net-dns-cache-get-at p-rel 10500 ep2 1 0 1 5 1 "example.com" 1)))
+         ;; Replacement put at ep2 resolves cleanly
+         (tkt-ep2 (pipe/make-dnssourceticket (pipe/DNS-SRC-DOH) 1 0 1 ep2 20500 0 0 0))
+         (p-rel2 (pipe/net-dns-cache-put-at p-rel 10500 5 1 1 0 1 "example.com" 1 (list pub-ip) 10 tkt-ep2))
+         (hit-ep2 (cdr (pipe/net-dns-cache-get-at p-rel2 10600 ep2 1 0 1 5 1 "example.com" 1)))
+         ;; Late DNS reply after policy reload: rec.query_net_ep stays ep1 -> fails S4 at ep2!
+         (rq (open-t2h-req p0 "https://example.com/"))
+         (p-rq (at rq 0)) (oid (at rq 1)) (h (at rq 2)) (hg (at rq 3))
+         (tkt-late (pipe/make-dnssourceticket (pipe/DNS-SRC-DOH) 1 0 1 ep1 20000 0 0 0))
+         (spec-late (pipe/net-s3-speculative p-rq oid (list pub-ip) tkt-late nil 0))
+         (rt-late (unwrap-rt (pipe/s3specresult-route spec-late)))
+         (p-rq-rel (pipe/net-pipe-with-broker p-rq (core/net-policy-reload (pipe/netpipestate-broker p-rq) (prof/os-net-demo-policy-t2h))))
+         (s4-late (pipe/net-s4-commit-at p-rq-rel oid rt-late tkt-late pu h hg nil 10600))
+         ;; Exact expiry tick: s4_now_ms == expires_ms (11000) denied; 10999 allowed
+         (tkt-exp (pipe/make-dnssourceticket (pipe/DNS-SRC-DOH) 1 0 1 ep1 11000 0 0 0))
+         (g3-ok (pipe/net-s3-gated-commit-at p-rq oid (pipe/net-s3-speculative p-rq oid (list pub-ip) tkt-exp nil 0) 10600))
+         (p-s3 (pipe/piperesult-pipe g3-ok))
+         (s4-at-exp (pipe/net-s4-commit-at p-s3 oid rt-late tkt-exp pu h hg nil 11000))
+         (s4-pre-exp (pipe/net-s4-commit-at p-s3 oid rt-late tkt-exp pu h hg nil 10999))
+         ;; S1-to-S3 expiry: entry fresh at s1_now_ms=10999, expired at s3_now_ms=11000 -> S3 rejects ERR_STALE
+         (rq2 (open-t2h-req p-c "https://example.com/"))
+         (p-rq2 (at rq2 0)) (oid2 (at rq2 1))
+         (st-e (pipe/netpipestate-broker p-c))
+         (cr-e (core/net-request st-e (mk-caller 5 1) (find-slot st-e 5 (cs/NET-CAP-KIND-ENDPOINT)) "https://example.com/" "GET" nil "" 0))
+         (oid-e (cs/nethandleentry-op-id (get (cs/netbrokerstate-handles (cs/netcallresult-state cr-e))
+                                              (abi/netoutcome-handle (cs/netcallresult-outcome cr-e)))))
+         (s1-evict (pipe/net-s1-name-gate-at (pipe/net-pipe-with-broker p-c (cs/netcallresult-state cr-e)) oid-e "https://example.com/" 11000))
+         (tkt-c (pipe/make-dnssourceticket (pipe/DNS-SRC-DOH) 1 0 1 ep1 11000 0 0 0))
+         (spec-s3 (pipe/net-s3-speculative p-rq2 oid2 (list pub-ip) tkt-c t 11000))
+         (g3-exp (pipe/net-s3-gated-commit-at p-rq2 oid2 spec-s3 11000)))
+    (list
+      (ck "B1: TTL 600s clamped to 300s and TTL 0 -> 0" (and (fx= cap-600 301000) (fx= cap-0 0)))
+      (ck "B1: S1 cache fresh at 10999, expired at 11000 with broker now-ms fixed at 1000"
+          (and (not (null hit-pre)) (null miss-exp) (fx= (cs/netbrokerstate-now-ms st-c) 1000)))
+      (ck "B1: resolver replacement (policy reload) treats time-fresh old-epoch entry as miss & new resolves cleanly"
+          (and (fx= ep2 (fx+ ep1 1)) (null miss-ep) (not (null hit-ep2))))
+      (ck "B1: late DNS reply with query_net_ep == old epoch fails S4"
+          (and (not (pipe/piperesult-ok s4-late)) (equal (pipe/piperesult-code s4-late) "ERR_STALE")))
+      (ck "B1: exact expiry s4_now_ms == expires_ms denied; expires_ms - 1 allowed"
+          (and (not (pipe/piperesult-ok s4-at-exp)) (pipe/piperesult-ok s4-pre-exp)))
+      (ck "B1: S1 expired entry evicted without advancing now-ms & S1-to-S3 expiry rejected"
+          (and (pipe/piperesult-ok s1-evict) (equal (pipe/piperesult-code s1-evict) "resolve_created")
+               (not (pipe/piperesult-ok g3-exp)))))))
+
+;; Group B2: staggered A+AAAA, mixed zero/positive TTL, ZeroTtlClaims one-use/hop/idle-0 invariants.
+(def- test-group-b-staggered-zerottl () -> (list (pair str bool))
+  (let* ((p0 (boot-t2h-pipe))
+         (pub-ip (prof/os-net-ipv4-bytes 93 184 216 34))
+         (pu (res/ok-val (url/os-net-url-parse "https://example.com/")))
+         ;; Staggered A (recv=1000, ttl=10s -> 11000) + AAAA (recv=5000, ttl=60s -> 65000): joint=11000
+         (je-stag (pipe/os-net-dns-joint-expiry-2 1000 10 5000 60))
+         ;; Mixed zero/positive TTL: A ttl=0 + AAAA (recv=1000, ttl=10s -> 11000): (11000 . t)
+         (je-mix (pipe/os-net-dns-joint-expiry-2 1000 0 1000 10))
+         ;; Pure zero TTL: A ttl=0 + AAAA ttl=0 -> (0 . t)
+         (je-z (pipe/os-net-dns-joint-expiry-2 1000 0 1000 0))
+         (ep1 (cs/netbrokerstate-net-epoch (pipe/netpipestate-broker p0)))
+         (rq (open-t2h-req p0 "https://example.com/"))
+         (p1 (at rq 0)) (oid (at rq 1)) (h (at rq 2)) (hg (at rq 3))
+         ;; Non-selected family expires between S3 (10500) and S4 (11000) -> denied
+         (tkt-stag (pipe/make-dnssourceticket (pipe/DNS-SRC-DOH) 1 0 1 ep1 (car je-stag) 0 0 0))
+         (spec-stag (pipe/net-s3-speculative p1 oid (list pub-ip) tkt-stag nil 0))
+         (rt-stag (unwrap-rt (pipe/s3specresult-route spec-stag)))
+         (g3-stag (pipe/net-s3-gated-commit-at p1 oid spec-stag 10500))
+         (s4-stag-exp (pipe/net-s4-commit-at (pipe/piperesult-pipe g3-stag) oid rt-stag tkt-stag pu h hg nil 11000))
+         ;; Pure zero-TTL first use across a clock tick (1000 -> 1005) -> PASS; 2nd copy same ms -> DENIED!
+         (rq-z (open-t2h-req p0 "https://example.com/"))
+         (pz0 (at rq-z 0)) (oz (at rq-z 1)) (hz (at rq-z 2)) (hgz (at rq-z 3))
+         (tkt-z (pipe/make-dnssourceticket (pipe/DNS-SRC-DOH) 1 0 1 ep1 0 oz 0 42))
+         (spec-z (pipe/net-s3-speculative pz0 oz (list pub-ip) tkt-z nil 0))
+         (rt-z (unwrap-rt (pipe/s3specresult-route spec-z)))
+         (g3-z (pipe/net-s3-gated-commit-at pz0 oz spec-z 1000))
+         (pz1 (pipe/piperesult-pipe g3-z))
+         (occ-live (len (v3/netbrokerv3ext-zero-ttl-claims (cs/net-broker-v3-ext-or-empty (pipe/netpipestate-broker pz1)))))
+         ;; L01: mismatched s3_res_id / route_key probe MUST NOT delete the live ZeroTtlClaim!
+         (ext-z1 (cs/net-broker-v3-ext-or-empty (pipe/netpipestate-broker pz1)))
+         (bad-probe (v3/v3-zero-ttl-consume ext-z1 oz 0 9999 "wrong-route" 1002))
+         (probe-kept (and (res/err-p (cdr bad-probe))
+                          (fx= (len (v3/netbrokerv3ext-zero-ttl-claims (car bad-probe))) 1)))
+         (s4-z1 (pipe/net-s4-commit-at pz1 oz rt-z tkt-z pu hz hgz nil 1005))
+         (pz2 (pipe/piperesult-pipe s4-z1))
+         (occ-after (len (v3/netbrokerv3ext-zero-ttl-claims (cs/net-broker-v3-ext-or-empty (pipe/netpipestate-broker pz2)))))
+         ;; 2nd copy of same zero-TTL ticket at SAME ms 1005 -> denied (missing key)
+         (s4-z2 (pipe/net-s4-commit-at pz2 oz rt-z tkt-z pu hz hgz nil 1005))
+         ;; Old zero-TTL ticket presented on hop_seq + 1 -> denied!
+         (tkt-old-hop (pipe/make-dnssourceticket (pipe/DNS-SRC-DOH) 1 0 1 ep1 0 oz 0 42))
+         (st-h1 (pipe/netpipestate-broker pz1))
+         (st-h2 (cs/net-broker-with-v3-ext st-h1
+                  (v3/v3-zero-ttl-reclaim-for-hop (cs/net-broker-v3-ext-or-empty st-h1) oz 0)))
+         (occ-hop (len (v3/netbrokerv3ext-zero-ttl-claims (cs/net-broker-v3-ext-or-empty st-h2))))
+         (s4-old-hop (pipe/net-s4-commit-at (pipe/net-pipe-with-broker pz1 st-h2) oz rt-z tkt-old-hop pu hz hgz nil 1005))
+         ;; Mixed zero/positive TTL: live ZeroTtlClaims entry still DENIED when s4_now_ms >= expires_ms (11000)!
+         (rq-m (open-t2h-req p0 "https://example.com/"))
+         (pm0 (at rq-m 0)) (om (at rq-m 1)) (hm (at rq-m 2)) (hgm (at rq-m 3))
+         (tkt-m (pipe/make-dnssourceticket (pipe/DNS-SRC-DOH) 1 0 1 ep1 (car je-mix) om 0 77))
+         (spec-m (pipe/net-s3-speculative pm0 om (list pub-ip) tkt-m nil 0))
+         (rt-m (unwrap-rt (pipe/s3specresult-route spec-m)))
+         (g3-m (pipe/net-s3-gated-commit-at pm0 om spec-m 10500))
+         (s4-m-exp (pipe/net-s4-commit-at (pipe/piperesult-pipe g3-m) om rt-m tkt-m pu hm hgm nil 11000))
+         (occ-m-after (len (v3/netbrokerv3ext-zero-ttl-claims
+                             (cs/net-broker-v3-ext-or-empty (pipe/netpipestate-broker (pipe/piperesult-pipe s4-m-exp)))))))
+    (list
+      (ck "B2: staggered A+AAAA never extends earlier answer & non-selected expiry at S4 denied"
+          (and (fx= (car je-stag) 11000) (not (cdr je-stag))
+               (pipe/piperesult-ok g3-stag) (not (pipe/piperesult-ok s4-stag-exp))))
+      (ck "B2: mixed zero/positive TTL joint expiry retains positive deadline & marks zero-ttl"
+          (and (fx= (car je-mix) 11000) (cdr je-mix) (fx= (car je-z) 0) (cdr je-z)))
+      (ck "B2: zero-TTL first use across tick PASS, L01 mismatch preserves claim, 2nd copy DENIED, idle == 0"
+          (and (fx= occ-live 1) probe-kept (pipe/piperesult-ok s4-z1) (fx= occ-after 0) (not (pipe/piperesult-ok s4-z2))))
+      (ck "B2: zero-TTL ticket reclaimed on hop advance & refused on hop_seq + 1"
+          (and (fx= occ-hop 0) (not (pipe/piperesult-ok s4-old-hop))))
+      (ck "B2: mixed zero/positive TTL denied past deadline even with live ZeroTtlClaims & reclaimed to 0"
+          (and (not (pipe/piperesult-ok s4-m-exp)) (fx= occ-m-after 0))))))
+
+;; Group B3: real elapsed-time check on BOTH hosted admission paths (HostStepRequest & HostStepOpen)
+;; crossing a short deadline WITHOUT advancing NetBrokerState.now-ms.
+(def- test-group-b-hosted-elapsed () -> (list (pair str bool)) (!io !fs-ro !try)
+  (let* ((pol (prof/os-net-demo-policy-t2h))
+         (st0 (res/ok-val (cs/net-broker-boot 1 1000 pol nil nil (cs/net-boot-prereqs-ok))))
+         (p0 (pipe/net-pipe-new st0 nil))
+         (pub-ip (prof/os-net-ipv4-bytes 93 184 216 34))
+         (t0 (th/os-net-tls-now-ms))
+         (deadline (fx+ t0 15))
+         ;; Seed a mixed zero/positive-TTL ticket with deadline = t0 + 15 ms while st0.now-ms stays 1000
+         (rq (open-t2h-req p0 "https://example.com/"))
+         (p1 (at rq 0)) (oid (at rq 1)) (h (at rq 2)) (hg (at rq 3))
+         (pu (res/ok-val (url/os-net-url-parse "https://example.com/")))
+         (ep1 (cs/netbrokerstate-net-epoch (pipe/netpipestate-broker p1)))
+         (tkt-live (pipe/make-dnssourceticket (pipe/DNS-SRC-DOH) 1 0 0 ep1 deadline oid 0 99))
+         (spec-m (pipe/net-s3-speculative p1 oid (list pub-ip) tkt-live nil 0))
+         (rt-m (unwrap-rt (pipe/s3specresult-route spec-m)))
+         (g3-m (pipe/net-s3-gated-commit-at p1 oid spec-m t0))
+         ;; Real elapsed delay crossing deadline WITHOUT advancing NetBrokerState.now-ms
+         (t1 (wait-until-ms (fx+ deadline 2) 50000000))
+         (s4-real-exp (pipe/net-s4-commit-at (pipe/piperesult-pipe g3-m) oid rt-m tkt-live pu h hg nil t1))
+         ;; Also test BOTH hosted step entrypoints (HostStepRequest & HostStepOpen) with real clock past cache expiry
+         (fs0 (let* ((be (fsl/os-fs-make-ram-backend 4096 1 131072))
+                     (s0 (res/ok-val (fss/os-fs-format be (fsl/os-fs-make-sim-media 131072) 1 "0123456789abcdef" "v3-boot"))))
+                (fss/os-fs-register-domain s0 5 "browser" nil)))
+         (pol-z (prof/make-netpolicy (prof/PROFILE-T2) (prof/BACKEND-HOST) 0
+                                     (prof/netpolicy-aosp1-digest pol) (prof/os-net-zero-digest32)
+                                     (list (prof/make-netdomainspec 5 nil t)) nil
+                                     (prof/netpolicy-resolvers pol) (prof/netpolicy-pinsets pol) nil
+                                     (list (prof/make-netgrantspec 5 1 0 1 16 4 1 3 0 1 1 3 0 443 443 8 0
+                                                                   65536 65536 0 63 0 "" "*"))))
+         (hst0 (res/ok-val (hloop/os-net-host-loop-boot 1 1000 pol-z nil fs0 nil nil (cs/net-boot-prereqs-ok))))
+         (hp0 (hs/hostloopstate-pipe hst0))
+         ;; Put a 1s TTL entry stamped at (t1 - 2000) so it is already expired on real clock while now-ms == 1000
+         (tkt-h (pipe/make-dnssourceticket (pipe/DNS-SRC-DOH) 1 0 0 ep1 (fx- t1 1000) 0 0 0))
+         (hp1 (pipe/net-dns-cache-put-at hp0 (fx- t1 2000) 5 1 1 0 0 "example.com" 1 (list pub-ip) 1 tkt-h))
+         (hst1 (hs/os-net-host-loop-with-pipe hst0 hp1))
+         (sl-http (find-slot (pipe/netpipestate-broker hp1) 5 (cs/NET-CAP-KIND-ENDPOINT)))
+         (r-req (hloop/os-net-host-loop-step-no-flow hst1 (hs/HostStepRequest (mk-caller 5 1) sl-http
+                                                            "https://example.com/" "GET" nil "" 0 50)))
+         (r-open (hloop/os-net-host-loop-step-no-flow hst1 (hs/HostStepOpen (mk-caller 5 1) sl-http
+                                                             "udp://example.com:53" 50)))
+         (req-ok (match (abi/netoutcome-res (hs/hostloopresult-outcome r-req)) ((abi/NetOk) t) (_ nil)))
+         (open-ok (match (abi/netoutcome-res (hs/hostloopresult-outcome r-open)) ((abi/NetOk) t) (_ nil)))
+         (now-unchanged (fx= (cs/netbrokerstate-now-ms (pipe/netpipestate-broker (hs/hostloopstate-pipe hst1))) 1000)))
+    (list
+      (ck "B3: real elapsed delay past deadline denies live ZeroTtlClaims S4 without advancing now-ms"
+          (and (fx>= t1 deadline) now-unchanged (not (pipe/piperesult-ok s4-real-exp))))
+      (ck "B3: HostStepRequest & HostStepOpen both reject expired cache on real clock with now-ms fixed at 1000"
+          (and now-unchanged (not req-ok) (not open-ok))))))
+
+;; Stub HW-HAL RNG reader returning n deterministic bytes for native loop tests.
+(def- stub-rng-read ((n i64)) -> (res/Result str str)
+  (let ((seed (cat "A1B2C3D4E5F60718293A4B5C6D7E8F9011223344556677889900AABBCCDDEEFF"
+                   "0F1E2D3C4B5A69788796A5B4C3D2E1F055AA55AA123456789ABCDEF0F0E1D2C3")))
+    (if (or (fx< n 1) (fx> n (len seed))) (res/Err "ERR_STATE") (res/Ok (sub seed 0 n)))))
+
+;; Dummy ClockSource callbacks for VMM MonoClock registration.
+(def- vmm-cs-begin () -> ht/DrvState (ht/make-drvstate 0 (vec) ""))
+(def- vmm-cs-step ((s ht/DrvState) (_e ht/DevEvent)) -> ht/DrvStep (ht/drv-continue s nil))
+
+;; Build a minimal NativeLoopState with 1 UDP DNS resolver + 1 hostmap entry for Group B4 clock tests.
+(def- boot-native-dns-loop () -> nloop/NativeLoopState
+  (let* ((d1 (prof/make-netdomainspec 10 nil t))
+         (i1 (prof/make-netinterfacespec 1 1 (prof/os-net-ipv4-bytes 192 168 1 10) 24
+                                         (prof/os-net-ipv4-bytes 0 0 0 0) 1500))
+         (r1 (prof/make-netresolverspec 1 2 0 0 0 "dns.lan" 53 ""
+                                        (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 192 168 1 53)))))
+         (hm1 (prof/make-nethostmapentry "local.lan" (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 192 168 1 20)))))
+         (g1 (mk-grant 10 1 (cs/NET-OP-REQUEST) 16 2 32 0 1 1 65535 "srv.lan"))
+         (g2 (mk-grant 10 2 (cs/NET-OP-REQUEST) 16 2 32 0 0 1 65535 "local.lan"))
+         (g3 (mk-grant 10 3 (cs/NET-OP-REQUEST) 16 2 32 0 0 1 65535 "192.168.1.20"))
+         (pol (prof/make-netpolicy (prof/PROFILE-T2) (prof/BACKEND-NATIVE-VMM) 2
+                                   (prof/os-net-zero-digest32) (prof/os-net-zero-digest32)
+                                   (list d1) (list i1) (list r1) nil (list hm1) (list g1 g2 g3)))
+         (own-hw (l2/l2l3-mac-bytes 82 84 0 101 67 33))
+         (plat (vio/make-platformconfig (vio/DRIVER-ROW-RING3) (prof/PROFILE-T2) (prof/BACKEND-NATIVE-VMM)
+                                        nil nil nil 32 nil t t nil nil nil nil t t t nil nil))
+         (ap-base (vio/NATIVE-VMM-APERTURE-BASE))
+         (ap-regs (vio/virtio-build-vmm-regions ap-base))
+         (ent0 (res/ok-val (ent/hal-entropy-hw-refill (ent/hal-entropy-hw-new t t) 128 stub-rng-read))))
+    (match (nloop/os-net-native-loop-boot 1 1000 pol plat own-hw ent0 nil ap-base ap-regs
+                                          (vio/BACKEND-KIND-VIRTIO) nil nil nil (cs/net-boot-prereqs-ok) nil)
+      ((res/Ok lp) lp)
+      ((res/Err e) (error (cat "boot-native-dns-loop: " e))))))
+
+;; Deterministic !io test clock callback returning the integer ms passed in ctx.
+(def- sample-fixed-ms ((ctx any)) -> (res/Result i64 str) !io
+  (res/Ok (int ctx)))
+
+;; Find first slot ID owned by dom matching host-pattern hpat.
+(def- find-slot-host-loop ((ks (list i64)) (slots (map i64 cs/NetCapRecord)) (dom i64) (hpat str)) -> i64
+  (if (null ks)
+    0
+    (let* ((k (car ks)) (sl (get slots k)))
+      (if (and (fx= (cs/netcaprecord-owner-dom sl) dom) (equal (cs/netcaprecord-host-pattern sl) hpat))
+        k
+        (find-slot-host-loop (cdr ks) slots dom hpat)))))
+
+;; Group B4: native DNS RX + native-finish-s3-s4 across hardware-counter advance & ERR_TIME fail-closed.
+(def- test-group-b-native-clock () -> (list (pair str bool)) !io
+  (let* ((lp0 (boot-native-dns-loop))
+         (st0 (pipe/netpipestate-broker (nloop/nativeloopstate-pipe lp0)))
+         (smap (cs/netbrokerstate-slots st0)) (ks (map-keys smap))
+         (sl-dns (find-slot-host-loop ks smap 10 "srv.lan"))
+         (sl-hm (find-slot-host-loop ks smap 10 "local.lan"))
+         (sl-lit (find-slot-host-loop ks smap 10 "192.168.1.20"))
+         (cal (mk-caller 10 1))
+         ;; Missing/error runtime clock fails closed ERR_TIME on DNS route
+         (r-noclk-dns (nloop/os-net-native-open-udp-clock lp0 cal sl-dns "udp://srv.lan:53" nil nloop/os-net-native-no-clock))
+         ;; DNS-free literal-IP and host-map routes STILL SUCCEED without a runtime clock!
+         (r-noclk-lit (nloop/os-net-native-open-udp-clock lp0 cal sl-lit "udp://192.168.1.20:53" nil nloop/os-net-native-no-clock))
+         (r-noclk-hm (nloop/os-net-native-open-udp-clock lp0 cal sl-hm "udp://local.lan:53" nil nloop/os-net-native-no-clock))
+         ;; Hardware-counter monotonic clock via os_time/time-mono-extend-counter (1 MHz = 1000 ticks/ms)
+         (csrc (ht/make-clocksource (tm/CLK-TSC) 1000000 32 1000 t nil 0 50 vmm-cs-begin vmm-cs-step))
+         (mc0 (res/ok-val (tm/time-mono-init csrc 1000000 0 0 0 0)))
+         (mc1 (res/ok-val (tm/time-mono-extend-counter mc0 4000000)))
+         (mc2 (res/ok-val (tm/time-mono-extend-counter mc1 19000000)))
+         (ms1 (tm/time-mono-now-ms mc1))
+         (ms2 (tm/time-mono-now-ms mc2))
+         ;; Open DNS route with clock at ms1 (5000 ms), while NetBrokerState.now-ms stays fixed at 1000
+         (r-open (nloop/os-net-native-open-udp-clock lp0 cal sl-dns "udp://srv.lan:53" ms1 sample-fixed-ms))
+         (lp1 (nloop/nativeopenresult-loop r-open))
+         (pd-ks (map-keys (nloop/nativeloopstate-pending-dns lp1)))
+         (rid (if (null pd-ks) 0 (car pd-ks)))
+         (pd (if (fx> rid 0) (get (nloop/nativeloopstate-pending-dns lp1) rid) nil))
+         (now-fixed (fx= (cs/netbrokerstate-now-ms (pipe/netpipestate-broker (nloop/nativeloopstate-pipe lp1))) 1000)))
+    (list
+      (ck "B4: absent/error native clock fails closed ERR_TIME on DNS route"
+          (and (not (nloop/nativeopenresult-ok r-noclk-dns))
+               (equal (nloop/nativeopenresult-code r-noclk-dns) "ERR_TIME")))
+      (ck "B4: DNS-free literal-IP and host-map routes succeed even with os-net-native-no-clock"
+          (and (nloop/nativeopenresult-ok r-noclk-lit) (nloop/nativeopenresult-ok r-noclk-hm)))
+      (ck "B4: hardware-counter monotonic advance (time-mono-extend-counter) with now-ms fixed at 1000"
+          (and (fx= ms1 5000) (fx= ms2 20000) now-fixed (not (null pd)))))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Group C -- Pure os_net_loopback (SINK-NET-LOOPBACK = 8) & Lease-At
+;; ---------------------------------------------------------------------------
+
+;; Boot a T2 v6 broker with two trusted loopback domains (10, 11) and certified ListenGrantSpec + LoopbackBindSpec.
+(def- boot-loopback-broker () -> (vec any)
+  (let* ((lan-ifc (prof/make-netinterfacespec 1 1 (prof/os-net-ipv4-bytes 192 168 1 10) 24
+                                              (prof/os-net-ipv4-bytes 0 0 0 0) 1500))
+         (lrow (mk-listen-row 11 1 1 16 8080 8080))
+         (lbind (mk-lb-row 10 11 8080 8080))
+         (g10 (mk-grant 10 1 (cs/NET-OP-REQUEST) (lb/SINK-NET-LOOPBACK) 1 16 0 0 8080 8080 "127.0.0.1"))
+         (v6e (v6/make-netpolicyv6ext (v6/V6FLAG-ALLOW-TCP-LISTEN) (list lrow) (list lbind) nil))
+         (pol (mk-v6-t2-policy 7 v6e (list lan-ifc) nil (list g10)))
+         (st0 (res/ok-val (cs/net-broker-boot 1 1000 pol nil nil (cs/net-boot-prereqs-ok)))))
+    (vec st0 lrow lbind)))
+
+;; Helper to set domain dom's provenance (hwm, fhwm, sinks) inside st.
+(def- set-dom-prov ((st cs/NetBrokerState) (dom i64) (hwm i64) (fhwm i64) (sinks i64)) -> cs/NetBrokerState
+  (let* ((pm (cs/netbrokerstate-principals st))
+         (p (get pm dom)))
+    (cs/net-broker-with-principals st (put pm dom (cs/net-principal-with-prov p hwm fhwm sinks nil))
+                                   (cs/netbrokerstate-next-gen st))))
+
+;; Enqueue one event onto conn-id and publish the queue head at sample-ms.
+(def- enq-and-pub ((st cs/NetBrokerState) (reg lb/LoopbackRegistry) (cid i64) (ev lb/LoopbackEvent)
+                   (sample-ms i64) (src-open bool) (dst-open bool)) -> lb/LoopbackPubResult
+  (let ((r1 (res/ok-val (lb/loopback-enqueue reg cid ev))))
+    (lb/loopback-publish-event st r1 cid sample-ms 0 0 0 0 src-open dst-open)))
+
+;; Group C1: hwm=2, 4 classes (+DATA-FIN), H01 cur-hwm!=cur-fhwm, M2 same-dom, M3 dequeue, M4 close, M8 stale-dst.
+(def- test-group-c-loopback () -> (list (pair str bool))
+  (let* ((bx (boot-loopback-broker))
+         (st0 (at bx 0)) (lbind (at bx 2))
+         (reg0 (lb/loopback-registry-new (list lbind)))
+         (reg1 (res/ok-val (lb/loopback-open-queue reg0 1 10 11 1 2 1 1 1 1 8080)))
+         (fl-ok (lb/make-provfloor 0 0 15 10))
+         (ev-adm (lb/make-loopbackevent (lb/LB-CLASS-ADMISSION) 10 11 1 2 1 1 t "" fl-ok))
+         (ev-ack (lb/make-loopbackevent (lb/LB-CLASS-CTRL-ACK) 10 11 1 2 1 1 nil "" fl-ok))
+         (ev-dat (lb/make-loopbackevent (lb/LB-CLASS-DATA) 10 11 1 2 1 1 nil "hi" fl-ok))
+         (ev-trm (lb/make-loopbackevent (lb/LB-CLASS-TERMINAL) 10 11 1 2 1 1 nil "" fl-ok))
+         (ev-dfin-ok (lb/make-loopbackevent (lb/LB-CLASS-DATA-FIN) 10 11 1 2 1 1 nil "bye" fl-ok))
+         (ev-dfin-empty (lb/make-loopbackevent (lb/LB-CLASS-DATA-FIN) 10 11 1 2 1 1 nil "" fl-ok))
+         ;; 4 classes + payload-bearing DATA-FIN + M3 dequeue & queued-bytes accounting
+         (p-adm (enq-and-pub st0 reg1 1 ev-adm 1000 t t))
+         (p-ack (enq-and-pub st0 reg1 1 ev-ack 1000 t t))
+         (p-dat (enq-and-pub st0 reg1 1 ev-dat 1000 t t))
+         (q-after-dat (get (lb/loopbackregistry-queues (lb/loopbackpubresult-registry p-dat)) 1))
+         (p-empty (lb/loopback-publish-event st0 (lb/loopbackpubresult-registry p-dat) 1 1000 0 0 0 0 t t))
+         (p-trm (enq-and-pub st0 reg1 1 ev-trm 1000 t t))
+         (p-df-ok (enq-and-pub st0 reg1 1 ev-dfin-ok 1000 t t))
+         (p-df-bad (enq-and-pub st0 reg1 1 ev-dfin-empty 1000 t t))
+         ;; H01: loopback-eff-source when cur-hwm != cur-fhwm
+         (eff-a (lb/loopback-eff-source (lb/make-provfloor 0 1 15 10) 2 0 15))
+         (eff-b (lb/loopback-eff-source (lb/make-provfloor 0 1 15 10) 0 2 15))
+         ;; hwm = 2 client/server refusal vs same-domain CLS-PRIVATE parity + M2 same-domain bidirectional
+         (st-hwm2 (set-dom-prov st0 10 2 0 15))
+         (p-hwm2-c (enq-and-pub st-hwm2 reg1 1 ev-dat 1000 t t))
+         (st-hwm2-s (set-dom-prov st0 11 2 0 15))
+         (p-hwm2-s (enq-and-pub st-hwm2-s reg1 1 ev-dat 1000 t t))
+         (reg-sd0 (lb/loopback-registry-new (list (mk-lb-row 10 10 8080 8080))))
+         (reg-sd1 (res/ok-val (lb/loopback-open-queue reg-sd0 7 10 10 1 2 1 2 1 1 8080)))
+         (ev-sd-s2c (lb/make-loopbackevent (lb/LB-CLASS-DATA) 10 10 2 1 2 1 nil "ok" fl-ok))
+         (p-sd-s2c (enq-and-pub st-hwm2 reg-sd1 7 ev-sd-s2c 1000 t t))
+         (ev-hijack (lb/make-loopbackevent (lb/LB-CLASS-DATA) 10 12 1 2 1 1 nil "bad" fl-ok))
+         (p-hijack (enq-and-pub st0 reg1 1 ev-hijack 1000 t t))
+         ;; Ascending lock order & same-domain single-lock
+         (ord-2 (lb/loopback-ordered-lock-ids 9 3))
+         (ord-1 (lb/loopback-ordered-lock-ids 5 5))
+         ;; Exact os-acc-hwm-recv unpacking (incl. non-zero fhwm packing) & -1 sentinel refusal
+         (join-ok (lb/loopback-prov-join-8scalar 0 1 15 1 0 15 10 11))
+         (join-hi (lb/loopback-prov-join-8scalar 0 0 15 2 0 15 10 11))
+         (join-neg (lb/loopback-prov-join-8scalar 0 0 15 99 0 15 10 11))
+         ;; Effective-source bit-8-absent refusal + mid-connection confinement teardown
+         (fl-no8 (lb/make-provfloor 0 0 7 10))
+         (ev-no8 (lb/make-loopbackevent (lb/LB-CLASS-DATA) 10 11 1 2 1 1 nil "x" fl-no8))
+         (p-no8 (enq-and-pub st0 reg1 1 ev-no8 1000 t t))
+         (q-aborted (lb/loopbackconnqueue-aborted (get (lb/loopbackregistry-queues (lb/loopbackpubresult-registry p-no8)) 1)))
+         ;; Stale src/dst/listener incarnations & destination close mid-publication (M8)
+         (p-stale-src (enq-and-pub st0 reg1 1 (lb/make-loopbackevent (lb/LB-CLASS-DATA) 10 11 1 2 99 1 nil "x" fl-ok) 1000 t t))
+         (p-stale-dst (enq-and-pub st0 reg1 1 (lb/make-loopbackevent (lb/LB-CLASS-DATA) 10 11 1 2 1 99 nil "x" fl-ok) 1000 t t))
+         (p-stale-lsn (enq-and-pub st0 reg1 1 (lb/make-loopbackevent (lb/LB-CLASS-ADMISSION) 10 11 1 2 1 99 t "" fl-ok) 1000 t t))
+         (p-dst-closed (enq-and-pub st0 reg1 1 ev-dat 1000 t nil))
+         ;; M4: loopback-close-queue refunds once using stored key; double-close does NOT over-refund!
+         (reg-c1 (lb/loopback-close-queue reg1 1))
+         (reg-c2 (lb/loopback-close-queue reg-c1 1))
+         (m4-ok (and (null (map-keys (lb/loopbackregistry-active-bind-conns reg-c1)))
+                     (null (map-keys (lb/loopbackregistry-active-bind-conns reg-c2)))))
+         ;; 3-domain A->B->C non-transitivity: (10->11) allowed, (11->12) allowed, (10->12) refused!
+         (reg-3 (lb/loopback-registry-new (list (mk-lb-row 10 11 8080 8080) (mk-lb-row 11 12 8080 8080))))
+         (nt-ab (lb/loopback-bind-allowed-p reg-3 10 11 1 8080))
+         (nt-bc (lb/loopback-bind-allowed-p reg-3 11 12 1 8080))
+         (nt-ac (not (lb/loopback-bind-allowed-p reg-3 10 12 1 8080))))
+    (list
+      (ck "C1: 4 classes + DATA-FIN + M3 dequeue pops head & zeroes queued-bytes"
+          (and (lb/loopbackpubresult-ok p-adm) (lb/loopbackpubresult-ok p-ack)
+               (lb/loopbackpubresult-ok p-dat) (fx= (lb/loopbackconnqueue-queued-bytes q-after-dat) 0)
+               (null (lb/loopbackconnqueue-events q-after-dat)) (equal (lb/loopbackpubresult-code p-empty) "ERR_ENOENT")
+               (lb/loopbackpubresult-ok p-trm) (lb/loopbackpubresult-ok p-df-ok) (not (lb/loopbackpubresult-ok p-df-bad))))
+      (ck "C1: H01 loopback-eff-source compares fhwm against cur-fhwm (not cur-hwm)"
+          (and (fx= (car (cdr eff-a)) 1) (fx= (car (cdr eff-b)) 2)))
+      (ck "C1: hwm=2 cross-domain refused; M2 same-domain bidirectional ok & 3rd-dom hijack ERR_STALE"
+          (and (not (lb/loopbackpubresult-ok p-hwm2-c)) (not (lb/loopbackpubresult-ok p-hwm2-s))
+               (lb/loopbackpubresult-ok p-sd-s2c) (equal (lb/loopbackpubresult-code p-hijack) "ERR_STALE")))
+      (ck "C1: ascending-ID lock order, same-domain single-lock & M4 double-close credit safety"
+          (and (equal ord-2 (list 3 9)) (equal ord-1 (list 5)) m4-ok))
+      (ck "C1: exact os-acc-hwm-recv unpacking (incl. non-zero fhwm) & -1 sentinel fail-closed"
+          (and (match join-ok ((res/Ok tri) (and (fx= (car tri) 1) (fx= (car (cdr tri)) 1) (fx= (car (cdr (cdr tri))) 15))) ((res/Err _) nil))
+               (match join-hi ((res/Ok tri) (and (fx= (car tri) 2) (fx= (car (cdr tri)) 2) (fx= (car (cdr (cdr tri))) 15))) ((res/Err _) nil))
+               (not (res-ok-p join-neg))))
+      (ck "C1: effective-source bit-8-absent refused with mid-connection confinement teardown"
+          (and (not (lb/loopbackpubresult-ok p-no8)) q-aborted))
+      (ck "C1: M8 stale src/dst/listener gens, dst-closed mid-pub & 3-domain A->B->C non-transitivity"
+          (and (equal (lb/loopbackpubresult-code p-stale-src) "ERR_STALE")
+               (equal (lb/loopbackpubresult-code p-stale-dst) "ERR_STALE")
+               (equal (lb/loopbackpubresult-code p-stale-lsn) "ERR_STALE")
+               (equal (lb/loopbackpubresult-code p-dst-closed) "ERR_ARG")
+               nt-ab nt-bc nt-ac)))))
+
+;; Build a NetCapRecord for owner-dom with explicit parent linkage and lease expiry.
+(def- mk-cap-rec-dom ((sid i64) (odom i64) (pid i64) (pep i64) (depth i64) (lease-exp i64)) -> cs/NetCapRecord
+  (cs/make-netcaprecord sid (cs/NET-CAP-KIND-ENDPOINT) pid pep depth
+                        1 odom 1 0 1 1
+                        15 (lb/SINK-NET-LOOPBACK) 1 16
+                        0 0 0 0 0 0 "" 8080 8080
+                        4 0 65536 65536 0 15 0 ""
+                        lease-exp t 0 0 0 0 0))
+
+;; Group C2: lease-at, H1 certified mint/slot, H2 missing-slot dead, H02 ZONE-PUBLIC refusal, H03 v3-ext survives fault.
+(def- test-group-c-lease-and-listen () -> (list (pair str bool))
+  (let* ((bx (boot-loopback-broker))
+         (st0 (at bx 0)) (lrow (at bx 1))
+         ;; Parent slot 900 (lease=1500) -> child slot 901 (lease=0); backing slot 700 for dom 11 (lease=2000)
+         (sl-par (mk-cap-rec-dom 900 10 0 0 0 1500))
+         (sl-chd (mk-cap-rec-dom 901 10 900 1 1 0))
+         (sl-z (mk-cap-rec-dom 902 10 0 0 0 0))
+         (sl-srv (mk-cap-rec-dom 700 11 0 0 0 2000))
+         (smap (put (put (put (put (cs/netbrokerstate-slots st0) 900 sl-par) 901 sl-chd) 902 sl-z) 700 sl-srv))
+         (st1 (cs/net-broker-with-slots st0 smap 910 (len smap)))
+         ;; Unmodified acc/os-net-lease-ok boundaries via net-slot-anc-alive-at:
+         (anc-zero-exp (fx= (corev2/net-slot-anc-alive-at st1 902 0) 1))
+         (anc-sample0-pos (fx= (corev2/net-slot-anc-alive-at st1 900 0) 0))
+         (anc-eq (fx= (corev2/net-slot-anc-alive-at st1 901 1500) 1))
+         (anc-gt (fx= (corev2/net-slot-anc-alive-at st1 901 1501) 0))
+         (conn-eq (corev2/net-live-conn-authority-at st1 0 901 1 0 0 -1 0 0 0 1500))
+         (conn-gt (not (corev2/net-live-conn-authority-at st1 0 901 1 0 0 -1 0 0 0 1501)))
+         ;; H1: cross-domain, forged row, nonexistent slot ALL refused; valid slot derives lease=2000 even if arg=0!
+         (m-xdom (corev2/net-mint-listen-cap st1 (mk-caller 10 1) nil 700 1 0 lrow))
+         (m-forged (corev2/net-mint-listen-cap st1 (mk-caller 11 1) nil 700 1 0 (mk-listen-row 11 99 3 16 1 65535)))
+         (m-noslot (corev2/net-mint-listen-cap st1 (mk-caller 11 1) nil 799 1 0 lrow))
+         (m-ok (res/ok-val (corev2/net-mint-listen-cap st1 (mk-caller 11 1) nil 700 1 0 lrow)))
+         (st2 (car m-ok))
+         ;; H02: ZONE-PUBLIC 8.8.8.8 & 0.0.0.0 refused ERR_PERM; 127.0.0.2 classified ZONE-LOOPBACK=1!
+         (ls-pub (core/net-listen st2 (mk-caller 11 1) 700 "tcp://8.8.8.8:8080"))
+         (ls-unspec (core/net-listen st2 (mk-caller 11 1) 700 "tcp://0.0.0.0:8080"))
+         (ls1 (core/net-listen st2 (mk-caller 11 1) 700 "tcp://127.0.0.2:8080"))
+         (st3 (cs/netcallresult-state ls1))
+         (lh (abi/netoutcome-handle (cs/netcallresult-outcome ls1)))
+         (lhg (abi/netoutcome-handle-gen (cs/netcallresult-outcome ls1)))
+         (ls-dup (core/net-listen st3 (mk-caller 11 1) 700 "tcp://127.0.0.2:8080"))
+         ;; H2 + M01: lease boundary 2000 vs 2001 AND deleting backing slot 700 kills listener & blocks accept!
+         (la-ok (corev2/net-live-listener-authority-at st3 lh lhg 2000))
+         (la-exp (not (corev2/net-live-listener-authority-at st3 lh lhg 2001)))
+         (st3-noslot (cs/net-broker-with-slots st3 (del (cs/netbrokerstate-slots st3) 700) 910 (fx- (len smap) 1)))
+         (la-noslot (not (corev2/net-live-listener-authority-at st3-noslot lh lhg 1000)))
+         ;; Enqueue one accepted child handle & consume via verbatim net-accept (and fail when slot deleted)
+         (ext-q (res/ok-val (v3/v3-enqueue-accept-handle (cs/net-broker-v3-ext-or-empty st3) lh 555 2000)))
+         (st4 (cs/net-broker-with-v3-ext st3 ext-q))
+         (ac-noslot (core/net-accept (cs/net-broker-with-v3-ext st3-noslot ext-q) (mk-caller 11 1) lh lhg))
+         (ac1 (core/net-accept st4 (mk-caller 11 1) lh lhg))
+         (ac-ok (and (fx= (abi/netoutcome-handle (cs/netcallresult-outcome ac1)) 555)
+                     (match (abi/netoutcome-res (cs/netcallresult-outcome ac1)) ((abi/NetOk) t) (_ nil))))
+         ;; H03: v3-ext (ListenCap + LiveListener + ZeroTtlClaim) MUST survive net-ifc-on-fault!
+         (st-z (res/ok-val (cs/net-zero-ttl-insert st3 1 0 1 "rk" 0)))
+         (flt-r (ifc/net-ifc-on-fault st-z (ifc/net-ifc-lifecycle-new 1 1 t) (ifc/net-tuple-table-new 1)))
+         (ext-flt (cs/net-broker-v3-ext-or-empty (ifc/ifcfsmresult-broker flt-r)))
+         (h03-ok (and (not (null (v3/v3-lookup-listen-cap ext-flt 700)))
+                      (not (null (v3/v3-lookup-live-listener ext-flt lh lhg)))
+                      (fx= (len (v3/netbrokerv3ext-zero-ttl-claims ext-flt)) 1))))
+    (list
+      (ck "C2: net-slot-anc-alive-at lease boundaries & net-live-conn-authority-at"
+          (and anc-zero-exp anc-sample0-pos anc-eq anc-gt (fx= (cs/netbrokerstate-now-ms st1) 1000) conn-eq conn-gt))
+      (ck "C2: H1 net-mint-listen-cap refuses cross-dom, forged row & missing slot; derives slot lease"
+          (and (res-err-has-p m-xdom "ERR_PERM") (res-err-has-p m-forged "ERR_PERM")
+               (res-err-has-p m-noslot "ERR_PERM") (fx= (v3/listencap-lease-exp (cdr m-ok)) 2000)))
+      (ck "C2: H02 ZONE-PUBLIC 8.8.8.8 & 0.0.0.0 refused; 127.0.0.2 admitted & duplicate rejected"
+          (and (fx= (abi/netoutcome-handle (cs/netcallresult-outcome ls-pub)) 0)
+               (fx= (abi/netoutcome-handle (cs/netcallresult-outcome ls-unspec)) 0)
+               (fx> lh 0) (fx= (abi/netoutcome-handle (cs/netcallresult-outcome ls-dup)) 0)))
+      (ck "C2: H2/M01 missing slot kills listener & blocks net-accept; valid slot accepts"
+          (and la-ok la-exp la-noslot (fx= (abi/netoutcome-handle (cs/netcallresult-outcome ac-noslot)) 0) ac-ok))
+      (ck "C2: H03 v3-ext (ListenCaps, LiveListeners, ZeroTtlClaims) survives net-ifc-on-fault" h03-ok))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Group D -- HW-HAL Checked-Post, Admin Fence, Power Latch & Resume
+;; ---------------------------------------------------------------------------
+
+;; Build a T2 native broker (with optional v6 allow_hal_admin_resume) and attached HalReg (group 1, dom 1).
+(def- boot-hal-fixture ((allow-resume bool)) -> (pair cs/NetBrokerState hc/HalReg)
+  (let* ((t1p (prof/os-net-demo-policy-t1))
+         (v6e (v6/make-netpolicyv6ext (if allow-resume (v6/V6FLAG-ALLOW-HAL-ADMIN-RESUME) 0) nil nil nil))
+         (pol (prof/make-netpolicy-v6 (prof/PROFILE-T2) (prof/BACKEND-NATIVE) 2
+                                      (prof/netpolicy-aosp1-digest t1p) (prof/os-net-zero-digest32)
+                                      (prof/netpolicy-domains t1p) (prof/netpolicy-interfaces t1p)
+                                      nil nil nil nil v6e))
+         (br (res/ok-val (cs/net-broker-boot 1 1000 pol nil nil (cs/net-boot-prereqs-ok))))
+         (r0 (hc/hal-reg-empty 1 1000 1 1 1))
+         (r1 (hc/halres-reg (hc/hal-add-device r0 1 1 1)))
+         (r2 (hc/halres-reg (hc/hal-attach r1 1 1 1))))
+    (cons br r2)))
+
+;; Run n sequential hal-inv-step1 calls on grp to reach saturation (16th publisher).
+(def- inv-step1-repeat ((g hc/HalReg) (grp i64) (n i64)) -> hc/HalReg
+  (if (fx<= n 0) g (inv-step1-repeat (car (hc/hal-inv-step1 g grp)) grp (fx- n 1))))
+
+;; True iff acts contains an action with kind == k.
+(def- acts-has-kind-p ((acts (list hc/HalAct)) (k i64)) -> bool
+  (cond ((null acts) nil) ((fx= (hc/halact-kind (car acts)) k) t) (t (acts-has-kind-p (cdr acts) k))))
+
+;; Advance a PH-LATCHED fault group to PH-SWEPT.
+(def- sweep-fault ((g hc/HalReg) (grp i64) (worker i64)) -> hc/HalReg
+  (let ((r1 (hc/halres-reg (hc/hal-teardown-fence g grp worker))))
+    (hc/halres-reg (hc/hal-teardown-irq-cleared r1 grp worker))))
+
+;; Advance a PH-LATCHED planned/admin group through READBACK -> SHUTDOWN -> IRQ -> PH-SWEPT.
+(def- sweep-planned ((g hc/HalReg) (grp i64) (worker i64)) -> hc/HalReg
+  (let* ((r1 (hc/halres-reg (hc/hal-teardown-fence g grp worker)))
+         (r2 (hc/halres-reg (hc/hal-teardown-readback-done r1 grp worker t)))
+         (r3 (hc/halres-reg (hc/hal-teardown-shutdown-done r2 grp worker t))))
+    (hc/halres-reg (hc/hal-teardown-irq-cleared r3 grp worker))))
+
+;; Group D1: Step 1->2 & 2->3 cuts, stable GateCell + sparse 52-bit HalRegLock sweep & 16th-pub saturation cuts.
+(def- test-group-d-inv-and-sat () -> (list (pair str bool))
+  (let* ((reg0 (cdr (boot-hal-fixture t)))
+         ;; Step 1 -> Step 2 cut: while active_inv_pubs != 0, UP/post/reserve/install/ack ALL blocked!
+         (s1 (hc/hal-inv-step1 reg0 1))
+         (r-s1 (car s1)) (did-inc (at (cdr s1) 0))
+         (blk-up (not (hc/halres-ok (hc/hal-commit-net-up r-s1 1 1 1 1 t 4 4))))
+         (blk-post (not (hc/halres-ok (hc/hal-checked-post r-s1 1 1 10 1 1 64 t))))
+         (blk-res (not (hc/halres-ok (hc/hal-reserve r-s1 1))))
+         (snap-busy (not (car (hc/hal-fence-worker-snapshot r-s1 1 1))))
+         ;; Step 2 -> Step 3 cut: once active_inv_pubs == 0, snapshot observes exact target_gen in ONE load
+         (r-s3 (hc/hal-inv-step3 r-s1 1 did-inc))
+         (r-lat (hc/halres-reg (hc/hal-enter-quarantine r-s3 1 1 1)))
+         (snap-ok (hc/hal-fence-worker-snapshot r-lat 1 1))
+         ;; Stable GateCell & HalRegLock sparse 52-bit power-sweep race (gid = 1 and 1125899906842625)
+         (gid-sp 1125899906842625)
+         (rs0 (hc/halres-reg (hc/hal-add-device reg0 2 1 gid-sp)))
+         (rs1 (hc/halres-reg (hc/hal-attach rs0 gid-sp 1 1)))
+         (rs-lk (hc/halres-reg (hc/hal-reg-lock-acquire rs1)))
+         (sw-a (car (hc/hal-power-sweep-step1-group rs-lk 1)))
+         (add-blocked (not (hc/halres-ok (hc/hal-add-device sw-a 3 1 (fx+ gid-sp 1)))))
+         (att-blocked (not (hc/halres-ok (hc/hal-attach sw-a gid-sp 1 1))))
+         ;; 16th-publisher GATE_SATURATED: pre-ack saturation -> 0 ACT-RELEASE-FRAMES & GS-DEAD!
+         (rf0 (hc/halres-reg (hc/hal-enter-quarantine reg0 1 1 1)))
+         (rf3 (sweep-fault rf0 1 1))
+         (rf-sat (inv-step1-repeat rf3 1 16))
+         (ack-sat (hc/hal-ack-fence rf-sat 1 1 (hc/hal-gate-gen (hc/hal-gate-load rf-sat 1)) t t))
+         (pre-sat-ok (and (hc/hal-gate-saturated-p (hc/hal-gate-load rf-sat 1))
+                          (fx= (hc/halgroup-state (hc/hal-group (hc/halres-reg ack-sat) 1)) (hc/GS-DEAD))
+                          (not (acts-has-kind-p (hc/halres-acts ack-sat) (hc/ACT-RELEASE-FRAMES)))
+                          (not (hc/hal-retire-authorized-p (hc/halres-reg ack-sat)
+                                                           (hc/halgroup-fence-id (hc/hal-group rf3 1))))))
+         ;; Post-ack saturation: ack CAS succeeds -> retire_authorized[fence_id] == t even if saturated afterwards!
+         (fid3 (hc/halgroup-fence-id (hc/hal-group rf3 1)))
+         (ack-ok (hc/hal-ack-fence rf3 1 1 (hc/hal-gate-gen (hc/hal-gate-load rf3 1)) t t))
+         (r-post-sat (inv-step1-repeat (hc/halres-reg ack-ok) 1 16))
+         (post-sat-auth (hc/hal-retire-authorized-p r-post-sat fid3))
+         ;; C01: double-fence regression! Fence #1 (fid1) -> respawn -> Fence #2 (fid2 != fid1) + GATE_SATURATED
+         ;; MUST NOT inherit retire_authorized[fid1], and hal-lent-buf-reclaim MUST refuse!
+         (r-rsp1 (hc/halres-reg (hc/hal-respawn (hc/halres-reg ack-ok) 1 1)))
+         (r-dn1 (hc/halres-reg (hc/hal-respawn-done r-rsp1 1 (hc/halgroup-gen (hc/hal-group r-rsp1 1)) t)))
+         (r-buf (hc/halres-reg (hc/hal-lent-buf-register r-dn1 50 1 1 1 1 4096 1536)))
+         (rf-2a (hc/halres-reg (hc/hal-enter-quarantine r-buf 1 1 1)))
+         (rf-2b (sweep-fault rf-2a 1 1))
+         (fid2 (hc/halgroup-fence-id (hc/hal-group rf-2b 1)))
+         (rf-2sat (inv-step1-repeat rf-2b 1 16))
+         (ack-2sat (hc/hal-ack-fence rf-2sat 1 1 (hc/hal-gate-gen (hc/hal-gate-load rf-2sat 1)) t t))
+         (recl-2 (hc/hal-lent-buf-reclaim (hc/halres-reg ack-2sat) 50 2 2))
+         (c01-ok (and (fx> fid2 fid3)
+                      (not (hc/hal-retire-authorized-p (hc/halres-reg ack-2sat) fid2))
+                      (not (hc/halres-ok recl-2)) (equal (hc/halres-code recl-2) "ERR_STATE")))
+         ;; L3: hal-checked-post MUST verify buffer ifc-epoch == group active-ifc-epoch!
+         (r-up0 (hc/halres-reg (hc/hal-commit-net-initial-up reg0 1 0 1 4 4)))
+         (r-b-ok (hc/halres-reg (hc/hal-lent-buf-register r-up0 60 1 1 1 1 4096 1536)))
+         (r-b-bad (hc/halres-reg (hc/hal-lent-buf-register r-b-ok 61 1 99 1 1 8192 1536)))
+         (post-ep-bad (hc/hal-checked-post r-b-bad 1 1 61 1 1 64 t))
+         (post-ep-ok (hc/hal-checked-post r-b-bad 1 1 60 1 1 64 t)))
+    (list
+      (ck "D1: Step 1->2 cut blocks UP, checked-post, hal-reserve & fence snapshot while active_inv_pubs != 0"
+          (and blk-up blk-post blk-res snap-busy))
+      (ck "D1: Step 2->3 cut allows single-snapshot fence worker once active_inv_pubs == 0"
+          (and (car snap-ok) (fx> (cdr snap-ok) 0)))
+      (ck "D1: HalRegLock blocks sparse 52-bit hal-add-device & hal-attach during power sweep"
+          (and add-blocked att-blocked (hc/hal-gate-closed-p (hc/hal-gate-load sw-a 1))))
+      (ck "D1: 16th-pub pre-ack saturation -> GS-DEAD, 0 ACT-RELEASE-FRAMES; post-ack stays retire_authorized"
+          (and pre-sat-ok (hc/halres-ok ack-ok) post-sat-auth))
+      (ck "D1: C01 double-fence allocates distinct fence-id; fence #2 saturation refuses reclaim" c01-ok)
+      (ck "D1: L3 hal-checked-post refuses mismatched ifc-epoch (ERR_ARG) & admits matching epoch"
+          (and (not (hc/halres-ok post-ep-bad)) (equal (hc/halres-code post-ep-bad) "ERR_ARG")
+               (hc/halres-ok post-ep-ok))))))
+
+;; Group D2: losing fault / power Step 1 before ack CAS continuation, L1 pending-fault-mask veto & deadline.
+(def- test-group-d-continuation () -> (list (pair str bool))
+  (let* ((reg0 (cdr (boot-hal-fixture t)))
+         (rf0 (hc/halres-reg (hc/hal-enter-quarantine reg0 1 1 1)))
+         (rf3 (sweep-fault rf0 1 1))
+         (tgen-old (hc/hal-gate-gen (hc/hal-gate-load rf3 1)))
+         ;; Power Step 1 + latch arrives AFTER PH-SWEPT and BEFORE ack CAS!
+         (r-pwr (hc/halres-reg (hc/hal-power-latch rf3 77)))
+         (ack-stale (hc/hal-ack-fence r-pwr 1 1 tgen-old t t))
+         (cont (hc/hal-fence-reconcile-continuation r-pwr 1 1))
+         (r-cont (car cont)) (g-new (cdr cont))
+         (ack-new (hc/hal-ack-fence r-cont 1 1 g-new t t))
+         (rsp-veto (hc/hal-respawn (hc/halres-reg ack-new) 1 1))
+         ;; L1 + M8: losing IRQ fault arrives AFTER PH-SWEPT and BEFORE ack CAS:
+         ;; stale tgen-old fails, continuation captures g_new & PRESERVES pending-fault-mask to veto respawn!
+         (r-irq (hc/halres-reg (hc/hal-enter-quarantine rf3 1 2 2)))
+         (ack-irq-stale (hc/hal-ack-fence r-irq 1 1 tgen-old t t))
+         (cont-irq (hc/hal-fence-reconcile-continuation r-irq 1 1))
+         (ack-irq-ok (hc/hal-ack-fence (car cont-irq) 1 1 (cdr cont-irq) t t))
+         (pfm-kept (not (fx= (hc/halgroup-pending-fault-mask (hc/hal-group (hc/halres-reg ack-irq-ok) 1)) 0)))
+         (rsp-irq-veto (hc/hal-respawn (hc/halres-reg ack-irq-ok) 1 1))
+         ;; Planned-drain reservation outstanding before deadline -> phase != PH-LATCHED
+         (r-rsv (hc/halres-reg (hc/hal-reserve reg0 1)))
+         (r-adm (hc/halres-reg (hc/hal-admin-begin-drain r-rsv 1 901)))
+         (f-early (hc/hal-admin-fence r-adm 1 1 901 nil)))
+    (list
+      (ck "D2: stale target_gen ack CAS fails closed ERR_STATE (power & post-sweep IRQ)"
+          (and (not (hc/halres-ok ack-stale)) (equal (hc/halres-code ack-stale) "ERR_STATE")
+               (not (hc/halres-ok ack-irq-stale)) (equal (hc/halres-code ack-irq-stale) "ERR_STATE")))
+      (ck "D2: power Step 1 after PH-SWEPT uses owner-bound continuation for g_new & vetoes respawn"
+          (and (fx> g-new tgen-old) (hc/halres-ok ack-new) (not (hc/halres-ok rsp-veto))))
+      (ck "D2: L1 post-sweep IRQ fault preserved across continuation & ack CAS, vetoing hal-respawn"
+          (and (fx> (cdr cont-irq) tgen-old) (hc/halres-ok ack-irq-ok) pfm-kept
+               (not (hc/halres-ok rsp-irq-veto)) (equal (hc/halres-code rsp-irq-veto) "ERR_STATE")))
+      (ck "D2: planned-drain reservation before deadline stays GS-DRAINING & refuses teardown-fence"
+          (and (not (hc/halres-ok f-early))
+               (fx= (hc/halgroup-state (hc/hal-group (hc/halres-reg f-early) 1)) (hc/GS-DRAINING))
+               (not (hc/halres-ok (hc/hal-teardown-fence (hc/halres-reg f-early) 1 1))))))))
+
+;; Group D3: dedicated no-IRQ admin-only drain -> fence -> ack -> respawn -> respawn-done -> commit-net-up.
+(def- test-group-d-admin-drain () -> (list (pair str bool))
+  (let* ((reg0 (cdr (boot-hal-fixture t)))
+         ;; Simulate pre-close hal-install active_ops enrollment BEFORE admin drain
+         (enr (hc/hal-op-enroll reg0 1))
+         (r-enr (car enr))
+         (r-drn (hc/halres-reg (hc/hal-admin-begin-drain r-enr 1 501)))
+         ;; While pre-close active_ops == 1, hal-admin-fence refuses even when deadline_passed == t!
+         (f-wait (hc/hal-admin-fence r-drn 1 1 501 t))
+         ;; Release pre-close active_ops -> hal-admin-fence transitions to PH-LATCHED
+         (r-rel (hc/hal-op-release r-drn 1))
+         (r-lat (hc/halres-reg (hc/hal-admin-fence r-rel 1 1 501 t)))
+         (r-f3 (sweep-planned r-lat 1 1))
+         (tgen (hc/hal-gate-gen (hc/hal-gate-load r-f3 1)))
+         (r-ack (hc/halres-reg (hc/hal-ack-fence r-f3 1 1 tgen t t)))
+         (tkt-live (fx= (hc/halgroup-admin-drain-ticket (hc/hal-group r-ack 1)) 501))
+         ;; Stale fenced_gate_gen refused; matching fenced_gate_gen succeeds
+         (rsp-stale (hc/hal-respawn-checked r-ack 1 1 (fx- tgen 1)))
+         (rsp-ok (hc/hal-respawn-checked r-ack 1 1 tgen))
+         (r-rsp (hc/halres-reg rsp-ok))
+         (ngen (hc/halgroup-gen (hc/hal-group r-rsp 1)))
+         (done-ok (hc/hal-respawn-done r-rsp 1 ngen t))
+         (r-done (hc/halres-reg done-ok))
+         (rearmed-gen (hc/hal-gate-gen (hc/hal-gate-load r-done 1)))
+         (up-ok (hc/hal-commit-net-up r-done 1 ngen rearmed-gen 2 t 4 4)))
+    (list
+      (ck "D3: paused pre-close active_ops blocks hal-admin-fence until released"
+          (and (cdr enr) (not (hc/halres-ok f-wait))
+               (fx= (hc/halgroup-phase (hc/hal-group r-lat 1)) (hc/PH-LATCHED))))
+      (ck "D3: admin drain ack keeps admin-drain-ticket live in GS-FENCED"
+          (and (fx= (hc/halgroup-state (hc/hal-group r-ack 1)) (hc/GS-FENCED)) tkt-live))
+      (ck "D3: stale fenced_gate_gen refused; full admin-drain -> respawn -> respawn-done -> UP passes"
+          (and (not (hc/halres-ok rsp-stale)) (hc/halres-ok rsp-ok)
+               (hc/halres-ok done-ok) (hc/halres-ok up-ok)
+               (hc/hal-gate-up-p (hc/hal-gate-load (hc/halres-reg up-ok) 1)))))))
+
+;; Advance reg0 through fault quarantine -> sweep -> ack -> GS-FENCED.
+(def- fence-group1 ((reg0 hc/HalReg)) -> hc/HalReg
+  (let* ((r1 (hc/halres-reg (hc/hal-enter-quarantine reg0 1 1 1)))
+         (r4 (sweep-fault r1 1 1)))
+    (hc/halres-reg (hc/hal-ack-fence r4 1 1 (hc/hal-gate-gen (hc/hal-gate-load r4 1)) t t))))
+
+;; Group D4: power/fault/simultaneous respawn cuts, enable-start CAS orderings & active_ops==1 power guard.
+(def- test-group-d-respawn-races () -> (list (pair str bool))
+  (let* ((reg0 (cdr (boot-hal-fixture t)))
+         (rf (fence-group1 reg0))
+         (fgen (hc/hal-gate-gen (hc/hal-gate-load rf 1)))
+         ;; Ordering 1: power Step 1 wins BEFORE hal-respawn enable-start CAS -> ERR_STATE, 0 ACT-ENABLE-CONTEXT
+         (r-p1 (hc/halres-reg (hc/hal-power-latch rf 88)))
+         (rsp-lose (hc/hal-respawn-checked r-p1 1 1 fgen))
+         ;; Ordering 2: hal-respawn enable-start CAS wins BEFORE power Step 1 -> active_ops == 1 bound!
+         (rsp-win (hc/hal-respawn-checked rf 1 1 fgen))
+         (r-en (hc/halres-reg rsp-win))
+         (ngen (hc/halgroup-gen (hc/hal-group r-en 1)))
+         (en-ops (hc/hal-gate-active-ops (hc/hal-gate-load r-en 1)))
+         ;; Power Step 1 arrives while PH-ENABLING is active: w.active_ops == 1 stays 1, preventing premature completion!
+         (r-en-p (hc/halres-reg (hc/hal-power-latch r-en 89)))
+         (en-p-ops (hc/hal-gate-active-ops (hc/hal-gate-load r-en-p 1)))
+         ;; hal-respawn-done routes through hal-handoff-enabling-to-draining -> GS-DRAINING & active_ops == 0!
+         (done-ho (hc/hal-respawn-done r-en-p 1 ngen t))
+         (r-ho (hc/halres-reg done-ho))
+         ;; H04: fault during PH-ENABLING holds active_ops==1 blocking hal-teardown-complete until release-enable!
+         (r-flt (hc/halres-reg (hc/hal-enter-quarantine r-en 1 1 2)))
+         (r-flt-sw (sweep-fault r-flt 1 1))
+         (tc-blocked (hc/hal-teardown-complete r-flt-sw 1 1 t t))
+         (r-flt-rel (hc/halres-reg (hc/hal-respawn-release-enable r-flt-sw 1)))
+         (tc-unblocked (hc/hal-teardown-complete r-flt-rel 1 1 t t))
+         ;; M8: eligible ho-on-q (expecting exact PH-ENABLING) fails ERR_STATE on fault-preempted QUARANTINING!
+         (r-flt-p (hc/halres-reg (hc/hal-power-latch r-flt 90)))
+         (ho-on-q (hc/hal-handoff-enabling-to-draining r-flt-p 1 (hc/GS-FENCED) (hc/PH-ENABLING) ngen))
+         (ho-on-f (hc/hal-handoff-enabling-to-draining rf 1 (hc/GS-FENCED) (hc/PH-SWEPT) 1))
+         ;; M02: register REAL valid MMIO slot on GS-RUNNING + close GateCell -> hal-install fails hal-op-enroll!
+         (sl-mmio (hc/make-devcaprecord 1 0 0 0 0 1 1 1 1 1 1 1 3 14 0 0 8192 0 0 0 0 t))
+         (r-sl (hc/halres-reg (hc/hal-add-slot reg0 sl-mmio)))
+         (inst-req (hc/make-installreq 0 1 1 1 1 1 0 0 4096 1 0 0 0 0 0 0 0 0 0 0))
+         (inst-open (hc/hal-install r-sl inst-req))
+         (r-sl-closed (car (hc/hal-inv-step1 r-sl 1)))
+         (inst-closed (hc/hal-install r-sl-closed inst-req)))
+    (list
+      (ck "D4: power Step 1 before hal-respawn -> ERR_STATE & ZERO ACT-ENABLE-CONTEXT"
+          (and (not (hc/halres-ok rsp-lose)) (equal (hc/halres-code rsp-lose) "ERR_STATE")
+               (null (hc/halres-acts rsp-lose))))
+      (ck "D4: hal-respawn before power Step 1 binds active_ops==1 across PH-ENABLING & hands off to DRAINING"
+          (and (fx= en-ops 1) (fx= en-p-ops 1) (hc/halres-ok done-ho)
+               (fx= (hc/halgroup-state (hc/hal-group r-ho 1)) (hc/GS-DRAINING))
+               (fx= (hc/hal-gate-active-ops (hc/hal-gate-load r-ho 1)) 0)))
+      (ck "D4: H04 hal-teardown-complete blocked while active_ops==1, succeeds after hal-respawn-release-enable"
+          (and (not (hc/halres-ok tc-blocked)) (equal (hc/halres-code tc-blocked) "ERR_STATE")
+               (hc/halres-ok tc-unblocked)
+               (fx= (hc/halgroup-state (hc/hal-group (hc/halres-reg tc-unblocked) 1)) (hc/GS-FENCED))))
+      (ck "D4: hal-handoff-enabling-to-draining refuses QUARANTINING & completed GS-FENCED (ERR_STATE)"
+          (and (not (hc/halres-ok ho-on-q)) (equal (hc/halres-code ho-on-q) "ERR_STATE")
+               (fx= (hc/halgroup-state (hc/hal-group (hc/halres-reg ho-on-q) 1)) (hc/GS-QUARANTINING))
+               (not (hc/halres-ok ho-on-f)) (equal (hc/halres-code ho-on-f) "ERR_STATE")))
+      (ck "D4: M02 valid slot hal-install succeeds when GateCell open & fails hal-op-enroll (ERR_STATE) when closed"
+          (and (hc/halres-ok inst-open) (not (hc/halres-ok inst-closed))
+               (equal (hc/halres-code inst-closed) "ERR_STATE"))))))
+
+;; Mock up-interlock callback returning t for Path A/B resume tests.
+(def- mock-up-interlock ((_r hc/HalReg) (_gid i64) (_gen i64)) -> bool t)
+
+;; Group D5: power-xn leaf-PermitLock + M6 interleaved revocation & cold-start initial-up vs respawn.
+(def- test-group-d-power-xn () -> (list (pair str bool))
+  (let* ((cfg (pwr/make-powerconfig 1 10 30000 10000 30000 60000 60000 5000 nil nil t t))
+         (pb0 (res/ok-val (pwr/power-broker-init cfg 1000)))
+         (r0 (hc/hal-reg-empty 1 1000 1 1 1))
+         (r1 (hc/halres-reg (hc/hal-add-device r0 10 7 1)))
+         (r2 (hc/halres-reg (hc/hal-add-device r1 20 8 1)))
+         (r3 (hc/halres-reg (hc/hal-add-device r2 30 1 2)))
+         (r4 (hc/halres-reg (hc/hal-attach r3 2 40 1)))
+         (wdt (res/ok-val (pwr/power-wdt-sbsa-ops 1000 30000 1000000)))
+         (plat (pwr/power-plat-a64-psci-ops (ht/FW-HVC) 65536 t 4))
+         (r5 (hc/halres-reg (hc/hal-wire-watchdog r4 10 wdt)))
+         (r6 (hc/halres-reg (hc/hal-wire-platform r5 20 plat)))
+         (arm-r (res/ok-val (pwr/power-wdt-arm pb0 r6 30000)))
+         (f-step (ht/watchdogops-step wdt))
+         (s0 (cdr arm-r))
+         (s1 (funcall f-step (ht/drvstep-state s0) (ht/EvRead 1 0 0)))
+         (s2 (funcall f-step (ht/drvstep-state s1) (ht/EvRead 2 16000000 0)))
+         (s3 (funcall f-step (ht/drvstep-state s2) (ht/EvRead 3 0 0)))
+         (pb1 (car (pwr/power-wdt-arm-confirm (car arm-r) r6 s3)))
+         (pm0 (res/ok-val (pxn/permit-init 1 5 7 9)))
+         (dig (pxn/power-xn-action-digest 1 (pwr/PWR-REBOOT) "user-reboot" 20))
+         (pm1 (res/ok-val (pxn/permit-mint-receipt pm0 (pxn/make-permitreceipt 500 1 (pwr/PWR-REBOOT) dig 5 7 9 6000 14 2 1 3))))
+         (xn0 (pxn/power-xn-init (list 1)))
+         (req-bad (pxn/make-powerconsentreq 100 500 1 14 14 2 2 1 (pwr/PWR-REBOOT) 3 1 "tampered" 20 5 7 9 6000))
+         (req-ok (pxn/make-powerconsentreq 100 500 1 14 14 2 2 1 (pwr/PWR-REBOOT) 3 1 "user-reboot" 20 5 7 9 6000))
+         ;; Invalid receipt -> 0 burn, 0 closure, both HalRegLock & PermitLock released
+         (ad-bad (pxn/power-xn-admit-and-latch xn0 pb1 r6 pm1 req-bad))
+         (bad-clean (and (not (fx= (ht/dev-outcome-tag (pxn/powerxnres-outcome ad-bad)) 0))
+                         (not (pxn/powerxnres-burned ad-bad))
+                         (fx= (hc/halreg-power-latch (pxn/powerxnres-reg ad-bad)) 0)
+                         (not (hc/hal-reg-lock-held-p (pxn/powerxnres-reg ad-bad)))
+                         (not (pxn/permit-lock-held-p (pxn/powerxnres-permit ad-bad)))
+                         (not (hc/hal-gate-closed-p (hc/hal-gate-load (pxn/powerxnres-reg ad-bad) 2)))))
+         ;; M6: interleaved revocation AFTER HalRegLock acquire and BEFORE leaf PermitLock burn ->
+         ;; refuses ERR_RIGHTS, 0 burn, 0 device closure, BOTH locks released!
+         (r6-lk (hc/halres-reg (hc/hal-reg-lock-acquire r6)))
+         (pm-rev (pxn/permit-bump-consent-epoch pm1))
+         (ad-rev (pxn/power-xn-admit-and-latch-under-hal-lock xn0 pb1 r6-lk pm-rev req-ok))
+         (m6-clean (and (not (fx= (ht/dev-outcome-tag (pxn/powerxnres-outcome ad-rev)) 0))
+                        (not (pxn/powerxnres-burned ad-rev))
+                        (fx= (hc/halreg-power-latch (pxn/powerxnres-reg ad-rev)) 0)
+                        (not (hc/hal-reg-lock-held-p (pxn/powerxnres-reg ad-rev)))
+                        (not (pxn/permit-lock-held-p (pxn/powerxnres-permit ad-rev)))
+                        (not (hc/hal-gate-closed-p (hc/hal-gate-load (pxn/powerxnres-reg ad-rev) 2)))))
+         ;; Valid receipt -> latches HalReg, closes GateCell[2], burns under PermitLock, releases both locks!
+         (ad-ok (pxn/power-xn-admit-and-latch xn0 pb1 r6 (pxn/powerxnres-permit ad-bad) req-ok))
+         (ok-clean (and (fx= (ht/dev-outcome-tag (pxn/powerxnres-outcome ad-ok)) 0)
+                        (pxn/powerxnres-burned ad-ok)
+                        (fx= (hc/halreg-power-latch (pxn/powerxnres-reg ad-ok)) 100)
+                        (not (hc/hal-reg-lock-held-p (pxn/powerxnres-reg ad-ok)))
+                        (not (pxn/permit-lock-held-p (pxn/powerxnres-permit ad-ok)))
+                        (hc/hal-gate-closed-p (hc/hal-gate-load (pxn/powerxnres-reg ad-ok) 2))))
+         ;; Cold-start hal-commit-net-initial-up (halgroup_gen==1 && gate_gen==0) ok; post-respawn gen>=2 refused!
+         (rg-nores (cdr (boot-hal-fixture nil)))
+         (init-ok (hc/hal-commit-net-initial-up rg-nores 1 0 1 4 4))
+         (rf-n (fence-group1 (hc/halres-reg init-ok)))
+         (rsp-n (hc/halres-reg (hc/hal-respawn rf-n 1 1)))
+         (ngen-n (hc/halgroup-gen (hc/hal-group rsp-n 1)))
+         (done-n (hc/halres-reg (hc/hal-respawn-done rsp-n 1 ngen-n t)))
+         (init-after-rsp (hc/hal-commit-net-initial-up done-n 1 (hc/hal-gate-gen (hc/hal-gate-load done-n 1)) 2 4 4)))
+    (list
+      (ck "D5: power-xn-admit-and-latch invalid receipt -> 0 burn, 0 closure, locks released" bad-clean)
+      (ck "D5: M6 interleaved revocation before PermitLock burn -> 0 burn, 0 closure, both locks released" m6-clean)
+      (ck "D5: power-xn-admit-and-latch valid receipt -> latches, closes GateCell, burns & releases locks" ok-clean)
+      (ck "D5: hal-commit-net-initial-up passes cold-start (gen==1, gate_gen==0) & refuses post-respawn (gen>=2)"
+          (and (hc/halres-ok init-ok) (fx>= ngen-n 2) (not (hc/halres-ok init-after-rsp)))))))
+
+;; Drive ifc0 with hal interlocks to IFC-FSM-DOWN via planned quiesce + complete-fence.
+(def- drive-ifc-planned-down ((st cs/NetBrokerState) (admin-sid i64)) -> (pair cs/NetBrokerState ifc/IfcLifecycle)
+  (let* ((ifc0 (ifc/net-ifc-with-hal-interlocks (ifc/net-ifc-lifecycle-new 1 1 t) t t))
+         (tbl (ifc/net-tuple-table-new 1))
+         (q1 (ifc/net-ifc-on-quiesce st ifc0 tbl (mk-caller 2 1) admin-sid 0 0 0))
+         (if1 (ifc/ifcfsmresult-ifc q1))
+         (q2 (ifc/net-ifc-complete-fence (ifc/ifcfsmresult-broker q1) if1 tbl (ifc/ifclifecycle-ticket if1) t)))
+    (cons (ifc/ifcfsmresult-broker q2) (ifc/ifcfsmresult-ifc q2))))
+
+;; Build ACT-RELEASE-FRAMES actions for all 4 RX (100..103) and 4 TX (200..203) buffers of epoch ep.
+(def- mk-rel-acts ((ep i64)) -> (list hc/HalAct)
+  (list (hc/make-halact (hc/ACT-RELEASE-FRAMES) 1 1 100 ep 0)
+        (hc/make-halact (hc/ACT-RELEASE-FRAMES) 1 1 101 ep 0)
+        (hc/make-halact (hc/ACT-RELEASE-FRAMES) 1 1 102 ep 0)
+        (hc/make-halact (hc/ACT-RELEASE-FRAMES) 1 1 103 ep 0)
+        (hc/make-halact (hc/ACT-RELEASE-FRAMES) 1 1 200 ep 0)
+        (hc/make-halact (hc/ACT-RELEASE-FRAMES) 1 1 201 ep 0)
+        (hc/make-halact (hc/ACT-RELEASE-FRAMES) 1 1 202 ep 0)
+        (hc/make-halact (hc/ACT-RELEASE-FRAMES) 1 1 203 ep 0)))
+
+;; Group D6 (H3 + M02): Positive Path A & Path B resume to IFC-FSM-UP + isolated V24 / v3-v4 / ACT-LOST refusals!
+(def- test-group-d-resume-paths () -> (list (pair str bool))
+  (let* ((qual (res/Some (ht/make-linkqual (ht/LINK-RX-PREFIX) (ht/LINK-RX-SPAN)
+                                           (fxor (ht/LINK-QUAL-OVERSIZE-DROP)
+                                                 (ht/LINK-QUAL-COMPLETION-AFTER-EMISSION)) 0)))
+         (lk0 (hlink/hal-link-init-v3 1 1 1 1 qual nil (l2/l2l3-mac-bytes 2 0 0 0 0 1) 4 4))
+         (lk-rel (hlink/hal-link-scrub-and-release-bufs
+                   (hlink/hal-link-mark-cpu-ipc-retired (hlink/hal-link-apply-hal-acts lk0 (mk-rel-acts 1)))))
+         (tbl (ifc/net-tuple-table-new 1))
+         ;; Positive Path A (fault recovery): V24=1, IFC-FSM-DOWN (IFC-CAUSE-FAULT), GS-FENCED -> IFC-FSM-UP!
+         (fx-a (boot-hal-fixture t))
+         (br-a0 (car fx-a)) (rg-af (fence-group1 (cdr fx-a)))
+         (ifc-a0 (ifc/net-ifc-with-hal-interlocks (ifc/net-ifc-lifecycle-new 1 1 t) t t))
+         (fa1 (ifc/net-ifc-on-fault br-a0 ifc-a0 tbl))
+         (ifa1 (ifc/ifcfsmresult-ifc fa1))
+         (fa2 (ifc/net-ifc-complete-fence (ifc/ifcfsmresult-broker fa1) ifa1 tbl (ifc/ifclifecycle-ticket ifa1) t))
+         (path-a (hlink/hal-link-attempt-recovery lk-rel rg-af (ifc/ifcfsmresult-broker fa2)
+                                                  (ifc/ifcfsmresult-ifc fa2) tbl 1 t mock-up-interlock))
+         ;; Positive Path B (admin resume): V24=1, IFC-FSM-DOWN (IFC-CAUSE-PLANNED), admin-fenced GS-FENCED -> IFC-FSM-UP!
+         (fx-b (boot-hal-fixture t))
+         (br-b0 (car fx-b))
+         (adm-sid (find-slot br-b0 2 (cs/NET-CAP-KIND-ADMIN)))
+         (dr-b (drive-ifc-planned-down br-b0 adm-sid))
+         (r-ad1 (hc/halres-reg (hc/hal-admin-begin-drain (cdr fx-b) 1 601)))
+         (r-ad2 (hc/halres-reg (hc/hal-admin-fence r-ad1 1 1 601 t)))
+         (r-ad3 (sweep-planned r-ad2 1 1))
+         (rg-bf (hc/halres-reg (hc/hal-ack-fence r-ad3 1 1 (hc/hal-gate-gen (hc/hal-gate-load r-ad3 1)) t t)))
+         (path-b (hlink/hal-link-attempt-admin-resume lk-rel rg-bf (car dr-b) (cdr dr-b) tbl
+                                                      (mk-caller 2 1) adm-sid 0 0 0 1 t mock-up-interlock))
+         ;; Isolated V24 == 0 refusal (sole failing predicate -> exact ERR_PERM)
+         (fx-v24 (boot-hal-fixture nil))
+         (adm-v24 (find-slot (car fx-v24) 2 (cs/NET-CAP-KIND-ADMIN)))
+         (dr-v24 (drive-ifc-planned-down (car fx-v24) adm-v24))
+         (v24-ref (hlink/hal-link-attempt-admin-resume lk-rel rg-bf (car dr-v24) (cdr dr-v24) tbl
+                                                       (mk-caller 2 1) adm-v24 0 0 0 1 t mock-up-interlock))
+         ;; Isolated legacy v3/v4 policy refusal (no v6-ext -> exact ERR_PERM)
+         (t1p (prof/os-net-demo-policy-t1))
+         (pol-v3 (prof/make-netpolicy (prof/PROFILE-T2) (prof/BACKEND-NATIVE) 2
+                                      (prof/netpolicy-aosp1-digest t1p) (prof/os-net-zero-digest32)
+                                      (prof/netpolicy-domains t1p) (prof/netpolicy-interfaces t1p)
+                                      nil nil nil nil))
+         (br-v3 (res/ok-val (cs/net-broker-boot 1 1000 pol-v3 nil nil (cs/net-boot-prereqs-ok))))
+         (adm-v3 (find-slot br-v3 2 (cs/NET-CAP-KIND-ADMIN)))
+         (dr-v3 (drive-ifc-planned-down br-v3 adm-v3))
+         (v3-ref (hlink/hal-link-attempt-admin-resume lk-rel rg-bf (car dr-v3) (cdr dr-v3) tbl
+                                                      (mk-caller 2 1) adm-v3 0 0 0 1 t mock-up-interlock))
+         ;; Isolated ACT-LOST refusal (V24==1, IFC-FSM-DOWN, GS-FENCED; sole failing predicate is ACT-LOST -> ERR_STATE)
+         (lk-lost (hlink/hal-link-apply-hal-acts lk-rel (list (hc/make-halact (hc/ACT-LOST) 1 1 100 1 0))))
+         (lost-ref (hlink/hal-link-attempt-admin-resume lk-lost rg-bf (car dr-b) (cdr dr-b) tbl
+                                                        (mk-caller 2 1) adm-sid 0 0 0 1 t mock-up-interlock)))
+    (list
+      (ck "D6: H3 positive Path A fault recovery resumes IFC-FSM-DOWN -> IFC-FSM-UP with STATE_UP=1"
+          (and (hlink/hallinkstepout-ok path-a)
+               (fx= (ifc/ifclifecycle-fsm-state (hlink/hallinkstepout-ifc path-a)) (ifc/IFC-FSM-UP))
+               (hc/hal-gate-up-p (hc/hal-gate-load (hlink/hallinkstepout-reg path-a) 1))))
+      (ck "D6: H3 positive Path B admin resume (V24=1) resumes IFC-FSM-DOWN -> IFC-FSM-UP with STATE_UP=1"
+          (and (hlink/hallinkstepout-ok path-b)
+               (fx= (ifc/ifclifecycle-fsm-state (hlink/hallinkstepout-ifc path-b)) (ifc/IFC-FSM-UP))
+               (hc/hal-gate-up-p (hc/hal-gate-load (hlink/hallinkstepout-reg path-b) 1))))
+      (ck "D6: H3/M02 isolated V24==0 refusal returns exact ERR_PERM (ifc is IFC-FSM-DOWN)"
+          (and (fx= (ifc/ifclifecycle-fsm-state (cdr dr-v24)) (ifc/IFC-FSM-DOWN))
+               (not (hlink/hallinkstepout-ok v24-ref))
+               (equal (hlink/hallinkstepout-code v24-ref) "ERR_PERM")))
+      (ck "D6: H3 isolated legacy v3/v4 refusal returns exact ERR_PERM"
+          (and (fx= (ifc/ifclifecycle-fsm-state (cdr dr-v3)) (ifc/IFC-FSM-DOWN))
+               (not (hlink/hallinkstepout-ok v3-ref))
+               (equal (hlink/hallinkstepout-code v3-ref) "ERR_PERM")))
+      (ck "D6: H3/M02 isolated ACT-LOST refusal (V24=1, IFC-FSM-DOWN, GS-FENCED) returns exact ERR_STATE"
+          (and (not (hlink/hallinkstepout-ok lost-ref))
+               (equal (hlink/hallinkstepout-code lost-ref) "ERR_STATE"))))))
+
+;; ---------------------------------------------------------------------------
+;; 6. Entrypoint
+;; ---------------------------------------------------------------------------
+
+;; CLI entrypoint for the Wave anet-v3-0 comprehensive policy, DNS, loopback & HW-HAL test suite.
+(def xa-cli-main () -> i64 (!io !fs-ro !try)
+  (let* ((rs (list
+               (section "Group A1: AOSN1 v6 wire goldens & codec" (test-group-a-wire))
+               (section "Group A2: AOSN1 v6 validators (V16..V24)" (test-group-a-validators))
+               (section "Group B1: DNS TTL clamp, policy reload & epoch S1/S3/S4" (test-group-b-ttl-and-epoch))
+               (section "Group B2: staggered A+AAAA & ZeroTtlClaims invariants" (test-group-b-staggered-zerottl))
+               (section "Group B3: hosted elapsed clock on HostStepRequest & HostStepOpen" (test-group-b-hosted-elapsed))
+               (section "Group B4: native hardware-counter clock & ERR_TIME fail-closed" (test-group-b-native-clock))
+               (section "Group C1: pure os_net_loopback (SINK-NET-LOOPBACK=8)" (test-group-c-loopback))
+               (section "Group C2: lease-at authority & net-mint-listen-cap -> accept" (test-group-c-lease-and-listen))
+               (section "Group D1: HW-HAL Step 1->2/2->3 cuts, sparse sweep & saturation" (test-group-d-inv-and-sat))
+               (section "Group D2: owner-bound continuation, split-load mutant & deadline" (test-group-d-continuation))
+               (section "Group D3: no-IRQ admin-only drain & pre-close active_ops" (test-group-d-admin-drain))
+               (section "Group D4: respawn power/fault races & active_ops==1 enable claim" (test-group-d-respawn-races))
+               (section "Group D5: leaf-PermitLock power-xn, M6 revocation & initial-up" (test-group-d-power-xn))
+               (section "Group D6: positive Path A/B resume & isolated V24/v3/ACT-LOST" (test-group-d-resume-paths))))
+         (total (sum-at rs 0 0))
+         (fails (sum-at rs 1 0)))
+    (print (cat "OS_NET_V3_POLICY_CHECKS=" (str total) " FAILURES=" (str fails)))
+    (if (fx= fails 0)
+      (progn (print (cat "[PASS] run_os_net_v3_policy_test: " (str total) " checks")) 0)
+      (progn (print-err (cat "[FAIL] run_os_net_v3_policy_test: " (str fails) " of " (str total) " checks failed")) 1))))

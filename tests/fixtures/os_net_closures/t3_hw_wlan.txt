@@ -26,6 +26,7 @@ os_net_core
 os_net_core_ifc
 os_net_core_route
 os_net_core_state
+os_net_core_state_v3
 os_net_core_t1
 os_net_core_v2
 os_net_entropy_hal
@@ -34,6 +35,7 @@ os_net_l2l3
 os_net_native_core
 os_net_profiles
 os_net_profiles_v5
+os_net_profiles_v6
 os_net_url
 os_net_wl_abi
 os_net_wl_access

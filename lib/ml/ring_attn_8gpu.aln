@@ -283,7 +283,8 @@
              (ev-dc1 (if need-bwd (must (cs/event-create-flags! sess 2) "ev_dc1") 0))
              (norm0 (if need-bwd (alloc! sess "f32" (fx* 2 q-rows) "norm0") 0))
              (norm1 (if need-bwd (alloc! sess "f32" (fx* 2 q-rows) "norm1") 0))
-             (delta (if need-bwd (alloc! sess "f32" q-rows "delta") 0))
+             (delta0 (if need-bwd (alloc! sess "f32" q-rows "delta0") 0))
+             (delta1 (if need-bwd (alloc! sess "f32" q-rows "delta1") 0))
              (dq0 (if need-bwd (alloc! sess "f32" nq "dq0") 0))
              (dq1 (if need-bwd (alloc! sess "f32" nq "dq1") 0))
              (dq-blk (if need-bwd (alloc! sess "f32" nq "dq_blk") 0))
@@ -311,7 +312,7 @@
                       "k0b" k0b "k1b" k1b "v0b" v0b "v1b" v1b
                       "ev-c0" ev-c0 "ev-c1" ev-c1 "ev-f0" ev-f0 "ev-f1" ev-f1
                       "ev-d0" ev-d0 "ev-d1" ev-d1 "ev-dc0" ev-dc0 "ev-dc1" ev-dc1
-                      "norm0" norm0 "norm1" norm1 "delta" delta
+                      "norm0" norm0 "norm1" norm1 "delta0" delta0 "delta1" delta1
                       "dq0" dq0 "dq1" dq1 "dq-blk" dq-blk "dk-blk" dk-blk "dv-blk" dv-blk
                       "tdk0" tdk0 "tdv0" tdv0
                       "dk0a" dk0a "dk1a" dk1a "dv0a" dv0a "dv1a" dv1a
@@ -564,19 +565,36 @@
       (list (rg rs "dk0a") (rg rs "dk1a") (rg rs "dv0a") (rg rs "dv1a"))
       (list (rg rs "dk0b") (rg rs "dk1b") (rg rs "dv0b") (rg rs "dv1b"))))
 
-  ;; Launches one block FA2 backward writing directly into (dq-dst, dk-dst, dv-dst).
+  ;; Launches one block FA2 backward writing directly into (dq-dst, dk-dst, dv-dst) and populating delta-h.
   (def- bwd-kernel! ((rs RingAttnState) (qh i64) (kh i64) (vh i64) (oh i64) (doh i64) (normh i64)
-                     (dq-dst i64) (dk-dst i64) (dv-dst i64) (causal bool)) -> any (!io !net !try)
+                     (deltah i64) (dq-dst i64) (dk-dst i64) (dv-dst i64) (causal bool)) -> any (!io !net !try)
     (let* ((sess (ringattnstate-sess rs)) (cfg (ringattnstate-cfg rs)) (c (rg rs "c")))
       (if (rg rs "train-fa")
-        (must (fa/flash-attn-train-bwd! sess qh kh vh oh doh normh (rg rs "delta")
+        (must (fa/flash-attn-train-bwd! sess qh kh vh oh doh normh deltah
                                         dq-dst dk-dst dv-dst
                                         (ringattncfg-b cfg) (ringattncfg-hq cfg) (ringattncfg-hkv cfg)
                                         c c (ringattncfg-d cfg) (ringattncfg-scale cfg) causal) "ring fa train bwd")
-        (must (fa/flash-attn-bwd! sess qh kh vh oh doh normh (rg rs "delta")
+        (must (fa/flash-attn-bwd! sess qh kh vh oh doh normh deltah
                                   dq-dst dk-dst dv-dst
                                   (ringattncfg-b cfg) (ringattncfg-hq cfg) (ringattncfg-hkv cfg)
                                   c c (ringattncfg-d cfg) (ringattncfg-scale cfg) causal) "ring fa bwd"))))
+
+  ;; Launches one block FA2 backward accumulating into dq-dst (fuses delta reuse + in-place dQ atomicAdd in train-fa).
+  (def- bwd-accum-dq! ((rs RingAttnState) (qh i64) (kh i64) (vh i64) (oh i64) (doh i64) (normh i64)
+                       (deltah i64) (dq-dst i64) (dk-dst i64) (dv-dst i64) (causal bool)) -> any (!io !net !try)
+    (let* ((sess (ringattnstate-sess rs)) (cfg (ringattnstate-cfg rs)) (c (rg rs "c")))
+      (if (rg rs "train-fa")
+        (must (fa/flash-attn-train-bwd-accum! sess qh kh vh oh doh normh deltah
+                                              dq-dst dk-dst dv-dst
+                                              (ringattncfg-b cfg) (ringattncfg-hq cfg) (ringattncfg-hkv cfg)
+                                              c c (ringattncfg-d cfg) (ringattncfg-scale cfg) causal)
+              "ring fa train bwd accum")
+        (let ((dq-blk (rg rs "dq-blk")))
+          (must (fa/flash-attn-bwd! sess qh kh vh oh doh normh deltah
+                                    dq-blk dk-dst dv-dst
+                                    (ringattncfg-b cfg) (ringattncfg-hq cfg) (ringattncfg-hkv cfg)
+                                    c c (ringattncfg-d cfg) (ringattncfg-scale cfg) causal) "ring fa bwd")
+          (must (scale8-add-inplace! sess dq-dst dq-blk (rg rs "nq")) "acc dq")))))
 
   ;; Runs step 0 (j == r) backward blocks: writes dk0a/dv0a directly, overlaps dk0/dv0 P2P with block 2.
   (def- bwd-step0! ((rs RingAttnState) (q0 i64) (q1 i64) (do0 i64) (do1 i64) (kv (list i64)))
@@ -587,12 +605,13 @@
            (k0 (nth 0 kv)) (k1 (nth 1 kv)) (v0 (nth 2 kv)) (v1 (nth 3 kv))
            (o0 (rg rs "o0-out")) (o1 (rg rs "o1-out"))
            (n0 (rg rs "norm0")) (n1 (rg rs "norm1"))
+           (d0 (rg rs "delta0")) (d1 (rg rs "delta1"))
            (dq0 (rg rs "dq0")) (dq1 (rg rs "dq1"))
-           (dq-blk (rg rs "dq-blk")) (dk-blk (rg rs "dk-blk")) (dv-blk (rg rs "dv-blk"))
+           (dk-blk (rg rs "dk-blk")) (dv-blk (rg rs "dv-blk"))
            (dk0a (rg rs "dk0a")) (dk1a (rg rs "dk1a")) (dv0a (rg rs "dv0a")) (dv1a (rg rs "dv1a"))
-           (nq (rg rs "nq")) (nkv (rg rs "nkv")))
-      (bwd-kernel! rs q0 k0 v0 o0 do0 n0 dq0 dk0a dv0a t)
-      (bwd-kernel! rs q1 k0 v0 o1 do1 n1 dq1 dk-blk dv-blk nil)
+           (nkv (rg rs "nkv")))
+      (bwd-kernel! rs q0 k0 v0 o0 do0 n0 d0 dq0 dk0a dv0a t)
+      (bwd-kernel! rs q1 k0 v0 o1 do1 n1 d1 dq1 dk-blk dv-blk nil)
       (must (scale8-add-inplace! sess dk0a dk-blk nkv) "s0 acc dk0")
       (must (scale8-add-inplace! sess dv0a dv-blk nkv) "s0 acc dv0")
       (if (fx> w 1)
@@ -602,8 +621,7 @@
                                            (list (cons dk0a (rg rs "dk0b")) (cons dv0a (rg rs "dv0b"))))
                 "s0 dk0 async"))
         nil)
-      (bwd-kernel! rs q1 k1 v1 o1 do1 n1 dq-blk dk1a dv1a t)
-      (must (scale8-add-inplace! sess dq1 dq-blk nq) "s0 acc dq1")
+      (bwd-accum-dq! rs q1 k1 v1 o1 do1 n1 d1 dq1 dk1a dv1a t)
       (must (cs/event-record! sess (rg rs "ev-f0") 0) "s0 rec kv free")
       (if (fx> w 1)
         (progn
@@ -622,26 +640,23 @@
           (dk0 (nth 0 dkv)) (dk1 (nth 1 dkv)) (dv0 (nth 2 dkv)) (dv1 (nth 3 dkv))
           (o0 (rg rs "o0-out")) (o1 (rg rs "o1-out"))
           (n0 (rg rs "norm0")) (n1 (rg rs "norm1"))
+          (d0 (rg rs "delta0")) (d1 (rg rs "delta1"))
           (dq0 (rg rs "dq0")) (dq1 (rg rs "dq1"))
-          (dq-blk (rg rs "dq-blk")) (dk-blk (rg rs "dk-blk")) (dv-blk (rg rs "dv-blk"))
+          (dk-blk (rg rs "dk-blk")) (dv-blk (rg rs "dv-blk"))
           (tdk0 (rg rs "tdk0")) (tdv0 (rg rs "tdv0"))
-          (nq (rg rs "nq")) (nkv (rg rs "nkv")))
+          (nkv (rg rs "nkv")))
       (if (fx< j r)
         (progn
-          (bwd-kernel! rs q0 k0 v0 o0 do0 n0 dq-blk tdk0 tdv0 nil)
-          (must (scale8-add-inplace! sess dq0 dq-blk nq) "acc dq0")
-          (bwd-kernel! rs q1 k0 v0 o1 do1 n1 dq-blk dk-blk dv-blk nil)
-          (must (scale8-add-inplace! sess dq1 dq-blk nq) "acc dq1")
+          (bwd-accum-dq! rs q0 k0 v0 o0 do0 n0 d0 dq0 tdk0 tdv0 nil)
+          (bwd-accum-dq! rs q1 k0 v0 o1 do1 n1 d1 dq1 dk-blk dv-blk nil)
           (must (scale8-add-inplace! sess tdk0 dk-blk nkv) "acc tdk0")
           (must (scale8-add-inplace! sess tdv0 dv-blk nkv) "acc tdv0")
           (if (fx> wait-dkv-eid 0) (must (cs/stream-wait-event! sess 0 wait-dkv-eid) "wait dkv") nil)
           (must (scale8-add-inplace! sess dk0 tdk0 nkv) "acc dk0")
           (must (scale8-add-inplace! sess dv0 tdv0 nkv) "acc dv0"))
         (progn
-          (bwd-kernel! rs q1 k0 v0 o1 do1 n1 dq-blk tdk0 tdv0 nil)
-          (must (scale8-add-inplace! sess dq1 dq-blk nq) "acc dq1")
-          (bwd-kernel! rs q1 k1 v1 o1 do1 n1 dq-blk dk-blk dv-blk nil)
-          (must (scale8-add-inplace! sess dq1 dq-blk nq) "acc dq1")
+          (bwd-accum-dq! rs q1 k0 v0 o1 do1 n1 d1 dq1 tdk0 tdv0 nil)
+          (bwd-accum-dq! rs q1 k1 v1 o1 do1 n1 d1 dq1 dk-blk dv-blk nil)
           (if (fx> wait-dkv-eid 0) (must (cs/stream-wait-event! sess 0 wait-dkv-eid) "wait dkv") nil)
           (must (scale8-add-inplace! sess dk0 tdk0 nkv) "acc dk0")
           (must (scale8-add-inplace! sess dv0 tdv0 nkv) "acc dv0")
@@ -698,17 +713,17 @@
     (let ((sess (ringattnstate-sess rs))
           (o0 (rg rs "o0-out")) (o1 (rg rs "o1-out"))
           (n0 (rg rs "norm0")) (n1 (rg rs "norm1"))
+          (d0 (rg rs "delta0")) (d1 (rg rs "delta1"))
           (dq0 (rg rs "dq0")) (dq1 (rg rs "dq1"))
-          (dq-blk (rg rs "dq-blk")) (dk-blk (rg rs "dk-blk")) (dv-blk (rg rs "dv-blk"))
+          (dk-blk (rg rs "dk-blk")) (dv-blk (rg rs "dv-blk"))
           (ldk0 (rg rs "loc-dk0")) (ldv0 (rg rs "loc-dv0"))
           (ldk1 (rg rs "loc-dk1")) (ldv1 (rg rs "loc-dv1"))
-          (nq (rg rs "nq")) (nkv (rg rs "nkv")))
-      (bwd-kernel! rs q0 k0 v0 o0 do0 n0 dq0 ldk0 ldv0 t)
-      (bwd-kernel! rs q1 k0 v0 o1 do1 n1 dq1 dk-blk dv-blk nil)
+          (nkv (rg rs "nkv")))
+      (bwd-kernel! rs q0 k0 v0 o0 do0 n0 d0 dq0 ldk0 ldv0 t)
+      (bwd-kernel! rs q1 k0 v0 o1 do1 n1 d1 dq1 dk-blk dv-blk nil)
       (must (scale8-add-inplace! sess ldk0 dk-blk nkv) "shm s0 acc ldk0")
       (must (scale8-add-inplace! sess ldv0 dv-blk nkv) "shm s0 acc ldv0")
-      (bwd-kernel! rs q1 k1 v1 o1 do1 n1 dq-blk ldk1 ldv1 t)
-      (must (scale8-add-inplace! sess dq1 dq-blk nq) "shm s0 acc dq1")))
+      (bwd-accum-dq! rs q1 k1 v1 o1 do1 n1 d1 dq1 ldk1 ldv1 t)))
 
   ;; Direct Host-SHM backward loop for steps [step, world) overlapping KV H2D, FA2 bwd, and dKV D2H.
   (def- shm-bwd-loop! ((rs RingAttnState) (q0 i64) (q1 i64) (do0 i64) (do1 i64) (step i64))
@@ -730,9 +745,10 @@
                (ev-dc-cur (if (fx= cur 0) (rg rs "ev-dc0") (rg rs "ev-dc1")))
                (o0 (rg rs "o0-out")) (o1 (rg rs "o1-out"))
                (n0 (rg rs "norm0")) (n1 (rg rs "norm1"))
+               (d0 (rg rs "delta0")) (d1 (rg rs "delta1"))
                (dq0 (rg rs "dq0")) (dq1 (rg rs "dq1"))
-               (dq-blk (rg rs "dq-blk")) (dk-blk (rg rs "dk-blk")) (dv-blk (rg rs "dv-blk"))
-               (nq (rg rs "nq")) (nkv (rg rs "nkv")))
+               (dk-blk (rg rs "dk-blk")) (dv-blk (rg rs "dv-blk"))
+               (nkv (rg rs "nkv")))
           (must (cs/stream-wait-event! sess 0 ev-c-cur) "shm bwd wait kv")
           (if (fx> step 2) (must (cs/stream-wait-event! sess 0 ev-dc-cur) "shm bwd wait dkv free") nil)
           (if (fx< (fx+ step 1) w)
@@ -741,17 +757,13 @@
             nil)
           (if (fx< j r)
             (progn
-              (bwd-kernel! rs q0 k0 v0 o0 do0 n0 dq-blk dk0 dv0 nil)
-              (must (scale8-add-inplace! sess dq0 dq-blk nq) "shm acc dq0")
-              (bwd-kernel! rs q1 k0 v0 o1 do1 n1 dq-blk dk-blk dv-blk nil)
-              (must (scale8-add-inplace! sess dq1 dq-blk nq) "shm acc dq1")
+              (bwd-accum-dq! rs q0 k0 v0 o0 do0 n0 d0 dq0 dk0 dv0 nil)
+              (bwd-accum-dq! rs q1 k0 v0 o1 do1 n1 d1 dq1 dk-blk dv-blk nil)
               (must (scale8-add-inplace! sess dk0 dk-blk nkv) "shm acc dk0")
               (must (scale8-add-inplace! sess dv0 dv-blk nkv) "shm acc dv0"))
             (progn
-              (bwd-kernel! rs q1 k0 v0 o1 do1 n1 dq-blk dk0 dv0 nil)
-              (must (scale8-add-inplace! sess dq1 dq-blk nq) "shm acc dq1")
-              (bwd-kernel! rs q1 k1 v1 o1 do1 n1 dq-blk dk1 dv1 nil)
-              (must (scale8-add-inplace! sess dq1 dq-blk nq) "shm acc dq1")))
+              (bwd-accum-dq! rs q1 k0 v0 o1 do1 n1 d1 dq1 dk0 dv0 nil)
+              (bwd-accum-dq! rs q1 k1 v1 o1 do1 n1 d1 dq1 dk1 dv1 nil)))
           (must (cs/event-record! sess ev-f-cur 0) "shm bwd rec kv free")
           (must (cs/event-record! sess ev-d-cur 0) "shm bwd rec dkv rdy")
           (shm-cp-dkv-put! sess pg j step ev-d-cur ev-dc-cur

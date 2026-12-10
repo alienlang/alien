@@ -1386,7 +1386,7 @@ verify-alienfs: build/alien-compiler build/alien build/alien-lean build/alien-ru
 # 100% #print axioms, mutation tests, scalar parity, AOSW1 negative manifests, T0/T1/T1-Enc 0 B modularity).
 # FAILS, exit 1, if lean is missing.
 # AlienKey Vault Lean 4 files (bench/verify/vault/*; zero edits in bench/verify/os/).
-VAULT_LEAN_FILES := bench/verify/vault/OsVaultExtracted.lean bench/verify/vault/OsVaultLockDag.lean bench/verify/vault/AlienOsVaultCert.lean bench/verify/vault/OsVaultSafety.lean bench/verify/vault/OsVaultObligations.lean
+VAULT_LEAN_FILES := bench/verify/vault/OsVaultExtracted.lean bench/verify/vault/OsVaultLockDag.lean bench/verify/vault/AlienOsVaultCert.lean bench/verify/vault/OsVaultSafety.lean bench/verify/vault/OsVaultObligations.lean bench/verify/vault/OsVaultSmExtracted.lean bench/verify/vault/OsVaultStateSafety.lean
 
 # Run AlienKey Vault tests (Lean-free fast path: witnesses, ABI/policy codecs, 44 mutants, 0 B modularity).
 test-os-vault: build/alien-compiler build/alien build/alien-lean build/alien-run
@@ -1394,6 +1394,7 @@ test-os-vault: build/alien-compiler build/alien build/alien-lean build/alien-run
 	build/alien-run --lib-dir lib tests/run_os_vault_access_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_vault_store_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_vault_broker_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_vault_integrations_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_vault_modularity_test.aln; \
 	build/alien-run --lib-dir lib bench/alien_os/alienvault_bench.aln --check
 
@@ -1407,6 +1408,7 @@ verify-alienvault: build/alien-compiler build/alien build/alien-lean build/alien
 	build/alien-run --lib-dir lib tests/run_os_vault_access_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/run_os_vault_store_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_vault_broker_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_vault_integrations_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_vault_modularity_test.aln; \
 	build/alien-run --lib-dir lib bench/alien_os/alienvault_bench.aln --check
 
@@ -1555,6 +1557,7 @@ verify-aliennet: build/alien-compiler build/alien build/alien-lean build/alien-r
 	build/alien-run --lib-dir lib tests/run_aliennet_pipe_test.aln; \
 	build/alien-run --lib-dir lib tests/run_aliennet_flow_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_proto_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_net_v3_policy_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_modularity_test.aln; \
 	build/alien-run --lib-dir lib tests/run_aliennet_integration_test.aln; \
 	build/alien-run --lib-dir lib tests/run_aliennet_mock_test.aln; \
@@ -1572,12 +1575,14 @@ test-aliennet: build/alien-compiler build/alien build/alien-run build/alien-ir-v
 	build/alien-run --lib-dir lib tests/run_os_net_access_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_wl_access_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_wpa3_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_net_ble_test.aln; \
 	build/alien-run --lib-dir lib tests/run_aliennet_l2l3_test.aln; \
 	build/alien-run --lib-dir lib tests/run_aliennet_dns_test.aln; \
 	build/alien-run --lib-dir lib tests/run_aliennet_test.aln; \
 	build/alien-run --lib-dir lib tests/run_aliennet_pipe_test.aln; \
 	build/alien-run --lib-dir lib tests/run_aliennet_flow_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_proto_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_net_v3_policy_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_modularity_test.aln; \
 	build/alien-run --lib-dir lib tests/run_aliennet_integration_test.aln; \
 	build/alien-run --lib-dir lib tests/run_aliennet_mock_test.aln; \

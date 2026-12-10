@@ -1,13 +1,17 @@
-// examples/alien_os/desktop/web/desktop_vault_bridge.mjs -- Lazy-loaded AlienKey Vault Bridge
+// examples/alien_os/desktop/web/desktop_vault_bridge.mjs -- Lazy-loaded Stateful AlienKey Vault Bridge
 // (`dom = 18 vaultd` Worker + `dom = 19 alien-key` Sovereign Violet UI + TCB Blind Consent Modal).
 //
-// Security invariants (docs/ALIEN-OS-VAULT-DESIGN.md Sections 1.2, 4, 5.2, 7, 9):
-//   - Strict lazy loading: ZERO fetch of vaultd.wasm on cold desktop boot.
+// Security invariants (docs/ALIEN-OS-VAULT-DESIGN.md Sections 1.2, 4, 5.2, 7, 9; hardened post-red-team):
+//   - Strict lazy loading: ZERO fetch of vaultd.wasm on cold desktop boot; single-flight ensureLoaded().
 //   - SHA-256 verification of ./vaultd.wasm against desktop_manifest.json BEFORE WebAssembly.compile.
+//   - Transfers cloned Uint8Array wasmBytes to Web Worker (WebKit/Mobile Safari safe; avoids DataCloneError).
 //   - Enforces 0 Wasm imports (section 2 == 0) inside dedicated worker_kind="vault_broker" Worker.
-//   - Exclusive mount-to-close Web Lock `alienkey-vault-owner` + digest-bound A/B persistence.
-//   - Immediate 50 ms WIPE_AND_ACK -> Worker.terminate() on desktop Lock/SAK fence.
-//   - 400 ms anti-clickjacking arming timer on Sovereign Violet TCB Blind Agent Delegation overlay.
+//   - ZERO master passphrase cached on main thread: unlocked vmk_slot + leases + receipts stay INSIDE vaultd.wasm!
+//   - Fail-closed Web Lock `alienkey-vault-owner` + fail-closed CSPRNG (`ERR_RNG`) + real slot0/slot1/anchor
+//     SHA-256-verified persistence reloaded after acquiring owner lock.
+//   - Single-in-flight serialized worker queue, epoch+unlockGen fences across every await, immediate 50 ms
+//     WIPE_AND_ACK -> Worker.terminate() on every lock/watchdog/quarantine/framedRo/trap/destroy fence.
+//   - Monotonic performance.now() 400 ms anti-clickjacking arming timer + ev.isTrusted UI checks + reveal auto-clear.
 //   - Zero innerHTML/outerHTML/insertAdjacentHTML/eval/Function (strict CSP compliant).
 
 import { sha256HexBrowser } from './desktop_media_bridge.mjs';
@@ -16,17 +20,36 @@ const TE = new TextEncoder();
 const TD = new TextDecoder();
 const HEX64_RE = /^[0-9a-f]{64}$/;
 const DEMO_PASS = 'AlienKey-Demo-2026!';
-const STORAGE_KEY = 'alienkey.vault.ab.v1';
+const STORAGE_KEY_SLOT0 = 'alienkey.vault.slot0.v2';
+const STORAGE_KEY_SLOT1 = 'alienkey.vault.slot1.v2';
+const STORAGE_KEY_ANCHOR = 'alienkey.vault.anchor.v2';
 const ARM_DELAY_MS = 400;
 
-function randomSeedHex() {
-  const b = new Uint8Array(32);
-  if (globalThis.crypto && typeof globalThis.crypto.getRandomValues === 'function') {
-    globalThis.crypto.getRandomValues(b);
-  } else {
-    for (let i = 0; i < 32; i++) b[i] = (Date.now() + i * 37) & 255;
+function monoNowMs() {
+  if (globalThis.performance && typeof globalThis.performance.now === 'function') {
+    return globalThis.performance.now();
   }
+  return Date.now();
+}
+
+function randomHex(nBytes = 32) {
+  if (!globalThis.crypto || typeof globalThis.crypto.getRandomValues !== 'function') {
+    throw new Error('ERR_RNG: Web Crypto CSPRNG unavailable (fail closed)');
+  }
+  const b = new Uint8Array(nBytes);
+  globalThis.crypto.getRandomValues(b);
   return Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+}
+
+function hexToBytes(hex) {
+  if (typeof hex !== 'string' || hex.length === 0 || (hex.length & 1) !== 0) return null;
+  const out = new Uint8Array(hex.length >> 1);
+  for (let i = 0; i < out.length; i++) {
+    const v = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    if (Number.isNaN(v)) return null;
+    out[i] = v;
+  }
+  return out;
 }
 
 function el(tag, cls, text) {
@@ -41,78 +64,119 @@ function createInProcVaultExec(wasmModule) {
   const inst = new WebAssembly.Instance(wasmModule, {});
   const e = inst.exports;
   if (typeof e.alien_lib_init === 'function') e.alien_lib_init();
+  let lastNow = 0;
+  let dead = false;
+  const nextNow = () => { const n = Math.floor(Date.now()); lastNow = n > lastNow ? n : (lastNow + 1); return BigInt(lastNow); };
+  const zeroFree = (p, len) => {
+    try { if (len > 0 && p > 0) new Uint8Array(e.memory.buffer, p, len).fill(0); } catch (_) {}
+    try { if (p > 0) e.alien_wasm_free(p); } catch (_) {}
+  };
   const allocStr = (s) => {
     const bytes = TE.encode(s);
-    const p = Number(e.alien_wasm_alloc(bytes.length || 1));
+    const allocLen = bytes.length || 1;
+    const p = Number(e.alien_wasm_alloc(allocLen));
+    if (p <= 0) throw new Error('ERR_NOMEM: vaultd alloc failed');
     if (bytes.length > 0) new Uint8Array(e.memory.buffer, p, bytes.length).set(bytes);
-    return { p, len: bytes.length };
+    return { p, len: bytes.length, allocLen };
   };
   const callJson = (fn, cap0 = 65536) => {
     let cap = cap0;
     for (let t = 0; t < 6; t++) {
       const p = Number(e.alien_wasm_alloc(cap));
-      const r = Number(fn(p, cap));
-      if (r >= 0) {
-        const out = TD.decode(new Uint8Array(e.memory.buffer, p, r).slice());
-        e.alien_wasm_free(p);
-        return JSON.parse(out);
+      if (p <= 0) throw new Error('ERR_NOMEM: vaultd out alloc failed');
+      let r = -1;
+      let out = null;
+      try {
+        r = Number(fn(p, cap));
+        if (r >= 0) out = JSON.parse(TD.decode(new Uint8Array(e.memory.buffer, p, r).slice()));
+      } finally {
+        zeroFree(p, cap);
       }
-      e.alien_wasm_free(p);
+      if (out !== null) return out;
       if (r < -1) { cap = -r + 128; continue; }
       throw new Error(`ERR_STATE: vaultd wasm rc=${r}`);
     }
     throw new Error('ERR_SIZE: vaultd buffer exceeded');
   };
+  const withA = (ss, fn) => {
+    const hs = [];
+    try { for (const s of ss) hs.push(allocStr(s)); return fn(hs); } finally {
+      for (const h of hs) zeroFree(h.p, h.allocLen);
+    }
+  };
   const run = (msg) => {
     if (msg.op === 'WIPE_AND_ACK') {
       const ack = typeof e.vlt_wasm_wipe_ack === 'function' ? Number(e.vlt_wasm_wipe_ack()) === 1 : true;
       try { if (typeof e.alien_wasm_reset === 'function') e.alien_wasm_reset(); } catch (_) {}
+      dead = true;
       return { ok: true, op: 'WIPE_AND_ACK', acked: ack };
     }
+    if (dead) return { ok: false, error: 'ERR_STATE: vaultd wiped' };
     const prod = BigInt(msg.prodKdf ? 1 : 0);
-    const withA = (ss, fn) => {
-      const hs = ss.map(allocStr);
-      try { return fn(hs); } finally { for (const h of hs) e.alien_wasm_free(h.p); }
-    };
-    if (msg.op === 'INIT_DEMO') {
-      return withA([msg.pass, msg.seedHex], ([ap, as]) =>
-        callJson((op, oc) => e.vlt_wasm_init_demo(ap.p, BigInt(ap.len), as.p, BigInt(as.len), prod, op, BigInt(oc))));
+    const now = nextNow();
+    try {
+      if (msg.op === 'INIT_DEMO') {
+        return withA([msg.pass, msg.seedHex], ([ap, as]) =>
+          callJson((op, oc) => e.vlt_wasm_init_demo(ap.p, BigInt(ap.len), as.p, BigInt(as.len), prod, op, BigInt(oc))));
+      }
+      if (msg.op === 'UNLOCK_LIST') {
+        return withA([msg.vaultHex, msg.expectedAnchorSha256 || '', msg.pass, msg.seedHex], ([ah, aa, ap, as]) =>
+          callJson((op, oc) => e.vlt_wasm_unlock_list(
+            ah.p, BigInt(ah.len), aa.p, BigInt(aa.len), ap.p, BigInt(ap.len), as.p, BigInt(as.len), prod, op, BigInt(oc))));
+      }
+      if (msg.op === 'ISSUE_REVEAL_RECEIPT') {
+        return callJson((op, oc) => e.vlt_wasm_issue_reveal_receipt(BigInt(msg.entryId || 0), now, op, BigInt(oc)), 4096);
+      }
+      if (msg.op === 'REVEAL_OR_TOTP') {
+        const cdom = Number.isInteger(msg.callerDom) ? msg.callerDom : 0;
+        const rid = Number.isInteger(msg.receiptId) ? msg.receiptId : 0;
+        return callJson((op, oc) => e.vlt_wasm_reveal_or_totp(BigInt(cdom), BigInt(msg.entryId || 0), BigInt(rid), now, op, BigInt(oc)), 16384);
+      }
+      if (msg.op === 'MINT_LEASE') {
+        const adom = Number.isInteger(msg.agentDom) ? msg.agentDom : 0;
+        return callJson((op, oc) => e.vlt_wasm_mint_lease(
+          BigInt(adom), BigInt(msg.entryId || 0), BigInt(msg.authMode || 0), BigInt(msg.scopeTier || 1), now, op, BigInt(oc)), 4096);
+      }
+      if (msg.op === 'REVOKE_LEASE') {
+        return callJson((op, oc) => e.vlt_wasm_revoke_lease(BigInt(msg.leaseId || 0), op, BigInt(oc)), 4096);
+      }
+      if (msg.op === 'BLIND_EXEC') {
+        const adom = Number.isInteger(msg.agentDom) ? msg.agentDom : 0;
+        const tf = msg.topFrame === 1 ? 1 : 0;
+        return withA([msg.chalHex || '', msg.seedHex], ([ac, as]) =>
+          callJson((op, oc) => e.vlt_wasm_blind_exec(
+            BigInt(msg.leaseId || 0), BigInt(adom), BigInt(msg.entryId || 0), BigInt(msg.authMode || 0),
+            BigInt(tf), ac.p, BigInt(ac.len), as.p, BigInt(as.len), now, op, BigInt(oc))));
+      }
+      return { ok: false, error: `ERR_NOSYS: ${msg.op}` };
+    } catch (err) {
+      try { e.vlt_wasm_wipe_ack(); } catch (_) {}
+      try { if (typeof e.alien_wasm_reset === 'function') e.alien_wasm_reset(); } catch (_) {}
+      dead = true;
+      return { ok: false, error: `ERR_TRAP: ${String(err && err.message ? err.message : err)}` };
     }
-    if (msg.op === 'UNLOCK_LIST') {
-      return withA([msg.vaultHex, msg.pass, msg.seedHex], ([ah, ap, as]) =>
-        callJson((op, oc) => e.vlt_wasm_unlock_list(ah.p, BigInt(ah.len), ap.p, BigInt(ap.len), as.p, BigInt(as.len), prod, op, BigInt(oc))));
-    }
-    if (msg.op === 'REVEAL_OR_TOTP') {
-      return withA([msg.vaultHex, msg.pass, msg.seedHex], ([ah, ap, as]) =>
-        callJson((op, oc) => e.vlt_wasm_reveal_or_totp(
-          ah.p, BigInt(ah.len), ap.p, BigInt(ap.len), as.p, BigInt(as.len), prod,
-          BigInt(msg.callerDom || 19), BigInt(msg.entryId || 0), BigInt(msg.nowMs || Date.now()), op, BigInt(oc))));
-    }
-    if (msg.op === 'BLIND_EXEC') {
-      return withA([msg.vaultHex, msg.pass, msg.seedHex], ([ah, ap, as]) =>
-        callJson((op, oc) => e.vlt_wasm_blind_exec(
-          ah.p, BigInt(ah.len), ap.p, BigInt(ap.len), as.p, BigInt(as.len), prod,
-          BigInt(msg.agentDom || 13), BigInt(msg.entryId || 0), BigInt(msg.authMode || 1),
-          BigInt(msg.topFrame ?? 1), BigInt(msg.nowMs || Date.now()), op, BigInt(oc))));
-    }
-    return { ok: false, error: `ERR_NOSYS: ${msg.op}` };
   };
-  return { run, terminate: () => {} };
+  return { run, terminate: () => { dead = true; } };
 }
 
 export class AlienVaultBridge {
   constructor(opts = {}) {
     this.manifest = opts.manifest || null;
     this.fetchFn = typeof opts.fetchFn === 'function' ? opts.fetchFn : ((u) => globalThis.fetch(u));
+    this.testHarness = Boolean(opts.testHarness);
     this.bootId = Number(opts.bootId || 1);
     this.workerInc = 0;
     this.authEpoch = 1;
     this.lockEpoch = 1;
+    this.unlockAttemptGen = 0;
     this.reqSeq = 1;
     this.fetchCount = 0;
     this.loaded = false;
+    this._loadingPromise = null;
+    this._opQueue = Promise.resolve();
     this.verifiedCid = '';
     this.wasmBytesLen = 0;
+    this.wasmBytes = null;
     this.wasmModule = null;
     this.worker = null;
     this.port = null;
@@ -121,28 +185,51 @@ export class AlienVaultBridge {
     this.ownerLockRelease = null;
     this.ownerLockHeld = false;
 
-    // Live UI/Vault state (secrets never leave vaultd.wasm except receipted reveal).
+    // Live UI/Vault state (ZERO master passphrase or secret keys ever stored on main thread!).
     this.locked = true;
     this.wipeAcked = true;
-    this.activeTab = 'ALL'; // ALL | OS | APP | SITE | LEASES
+    this.activeTab = 'ALL';
     this.prodKdf = false;
     this.vaultHex = '';
     this.anchorSha256 = '';
     this.vaultGen = 0;
-    this.sessionPass = '';
+    this.activeSlot = 0;
+    this.storeUncertain = false;
     this.entries = [];
     this.selectedId = 0;
     this.revealedMap = new Map();
+    this._revealTimers = new Map();
     this.leases = [];
-    this.nextLeaseId = 1;
     this.audit = [];
     this.consentModal = null;
     this.lastStatus = 'Vault sealed - SecretSlots wiped';
     this.onChange = null;
-    this._loadPersistedAB();
   }
 
   setManifest(m) { if (m && typeof m === 'object') this.manifest = m; }
+
+  setAuthEpoch(ep) {
+    const n = Number(ep);
+    if (Number.isFinite(n) && n > 0 && n !== this.authEpoch) {
+      this.authEpoch = n;
+      if (!this.locked) this.onLockFence();
+    }
+  }
+
+  // Frozen redacted snapshot for non-test-harness diagnostics (never leaks internals or secrets).
+  getRedactedSnapshot() {
+    return Object.freeze({
+      locked: this.locked,
+      wipeAcked: this.wipeAcked,
+      loaded: this.loaded,
+      fetchCount: this.fetchCount,
+      verifiedCid: this.verifiedCid,
+      vaultGen: this.vaultGen,
+      entryCount: this.entries.length,
+      activeLeases: this.leases.filter((l) => l.active).length,
+      lastStatus: this.lastStatus,
+    });
+  }
 
   _emitChange() { if (typeof this.onChange === 'function') this.onChange(); }
 
@@ -152,45 +239,96 @@ export class AlienVaultBridge {
     if (this.audit.length > 32) this.audit.length = 32;
   }
 
-  _loadPersistedAB() {
+  _clearRevealTimers() {
+    for (const [, t] of this._revealTimers) clearTimeout(t);
+    this._revealTimers.clear();
+  }
+
+  clearReveals() {
+    this._clearRevealTimers();
+    if (this.revealedMap.size > 0) {
+      this.revealedMap.clear();
+      this._emitChange();
+    }
+  }
+
+  // Load real A/B slots + anchor and verify sha256(activeSlotBytes) === anchorSha256!
+  async _loadVerifiedAB() {
     try {
-      const raw = globalThis.localStorage?.getItem(STORAGE_KEY);
-      if (!raw) return;
-      const obj = JSON.parse(raw);
-      if (obj && typeof obj.vaultHex === 'string' && HEX64_RE.test(obj.anchorSha256 || '')) {
-        this.vaultHex = obj.vaultHex;
-        this.anchorSha256 = obj.anchorSha256;
-        this.vaultGen = Number(obj.vaultGen || 1);
-        this.prodKdf = Boolean(obj.prodKdf);
+      const rawAnc = globalThis.localStorage?.getItem(STORAGE_KEY_ANCHOR);
+      if (!rawAnc) return { ok: true, empty: true };
+      const anc = JSON.parse(rawAnc);
+      if (!anc || !HEX64_RE.test(anc.anchorSha256 || '') || !(anc.slot === 0 || anc.slot === 1)) {
+        return { ok: false, error: 'ERR_CORRUPT: malformed persisted A/B anchor' };
       }
-    } catch (_) {}
+      const key = anc.slot === 0 ? STORAGE_KEY_SLOT0 : STORAGE_KEY_SLOT1;
+      const hex = globalThis.localStorage?.getItem(key) || '';
+      const bytes = hexToBytes(hex);
+      if (!bytes) return { ok: false, error: 'ERR_CORRUPT: missing active A/B slot bytes' };
+      const gotSha = await sha256HexBrowser(bytes);
+      if (gotSha !== anc.anchorSha256) {
+        return { ok: false, error: 'ERR_CORRUPT: active A/B slot SHA-256 mismatch against anchor' };
+      }
+      if (Number(anc.vaultGen || 0) < this.vaultGen) {
+        return { ok: false, error: 'ERR_ROLLBACK: persisted vault_gen regressed' };
+      }
+      this.activeSlot = anc.slot;
+      this.vaultGen = Number(anc.vaultGen || 1);
+      this.anchorSha256 = anc.anchorSha256;
+      this.vaultHex = hex;
+      this.prodKdf = Boolean(anc.prodKdf);
+      return { ok: true, empty: false };
+    } catch (err) {
+      return { ok: false, error: `ERR_IO: A/B load failed (${String(err?.message || err)})` };
+    }
   }
 
-  _persistAB() {
+  // Write inactive slot FIRST, then commit anchor; fail closed STORE-UNCERTAIN on storage error!
+  _persistAB(newHex, newAnchorSha, newGen) {
+    const nextSlot = 1 - (this.activeSlot & 1);
+    const slotKey = nextSlot === 0 ? STORAGE_KEY_SLOT0 : STORAGE_KEY_SLOT1;
     try {
-      globalThis.localStorage?.setItem(STORAGE_KEY, JSON.stringify({
-        slot: this.vaultGen & 1,
-        vaultGen: this.vaultGen,
-        anchorSha256: this.anchorSha256,
-        vaultHex: this.vaultHex,
-        prodKdf: this.prodKdf,
-      }));
-    } catch (_) {}
+      if (globalThis.localStorage) {
+        globalThis.localStorage.setItem(slotKey, newHex);
+        globalThis.localStorage.setItem(STORAGE_KEY_ANCHOR, JSON.stringify({
+          slot: nextSlot,
+          vaultGen: newGen,
+          anchorSha256: newAnchorSha,
+          prodKdf: this.prodKdf,
+        }));
+      }
+      this.activeSlot = nextSlot;
+      this.vaultHex = newHex;
+      this.anchorSha256 = newAnchorSha;
+      this.vaultGen = newGen;
+      return { ok: true };
+    } catch (err) {
+      this.storeUncertain = true;
+      return { ok: false, error: `ERR_STATE: STORE-UNCERTAIN (A/B persist failed: ${String(err?.message || err)})` };
+    }
   }
 
+  // Fail-closed exclusive Web Lock (NEVER silently succeeds on rejection!).
   async _acquireOwnerWebLock() {
     if (this.ownerLockHeld) return true;
-    if (!globalThis.navigator?.locks?.request) {
-      this.ownerLockHeld = true;
-      return true;
+    const hasLocks = Boolean(globalThis.navigator && globalThis.navigator.locks &&
+      typeof globalThis.navigator.locks.request === 'function');
+    if (!hasLocks) {
+      // Allow strictly in Node.js E2E (no window); fail closed in browser if Web Locks missing/blocked.
+      if (typeof window === 'undefined') { this.ownerLockHeld = true; return true; }
+      return false;
     }
     return new Promise((resolve) => {
-      globalThis.navigator.locks.request('alienkey-vault-owner', { ifAvailable: true }, (lock) => {
-        if (!lock) { resolve(false); return; }
-        this.ownerLockHeld = true;
-        resolve(true);
-        return new Promise((rel) => { this.ownerLockRelease = rel; });
-      }).catch(() => { this.ownerLockHeld = true; resolve(true); });
+      try {
+        globalThis.navigator.locks.request('alienkey-vault-owner', { ifAvailable: true }, (lock) => {
+          if (!lock) { resolve(false); return; }
+          this.ownerLockHeld = true;
+          resolve(true);
+          return new Promise((rel) => { this.ownerLockRelease = rel; });
+        }).catch(() => { resolve(false); });
+      } catch (_) {
+        resolve(false);
+      }
     });
   }
 
@@ -203,75 +341,122 @@ export class AlienVaultBridge {
     }
   }
 
-  async ensureLoaded() {
-    if (this.loaded && (this.port || this.inProc)) return { ok: true, cid: this.verifiedCid, bytes: this.wasmBytesLen };
-    const spec = this.manifest?.vaultd;
-    if (!spec || spec.file !== 'vaultd.wasm' || !HEX64_RE.test(spec.cid || '')) {
-      throw new Error('ERR_CORRUPT: desktop_manifest.json missing valid vaultd SHA-256 pin');
-    }
-    const lockOk = await this._acquireOwnerWebLock();
-    if (!lockOk) throw new Error('ERR_BUSY: another tab holds alienkey-vault-owner lock');
-    try {
-      if (!this.wasmModule) {
-        this.fetchCount++;
-        const resp = await this.fetchFn('./vaultd.wasm');
-        if (!resp || !resp.ok) throw new Error(`ERR_IO: vaultd.wasm fetch failed (${resp?.status || 0})`);
-        const buf = new Uint8Array(await resp.arrayBuffer());
-        const gotCid = await sha256HexBrowser(buf);
-        if (gotCid !== spec.cid) {
-          throw new Error(`ERR_CORRUPT: vaultd.wasm SHA-256 mismatch (${gotCid.slice(0, 12)} != ${spec.cid.slice(0, 12)})`);
-        }
-        const mod = await WebAssembly.compile(buf);
-        const imps = WebAssembly.Module.imports(mod);
-        if (imps.length !== 0) {
-          throw new Error(`ERR_POLICY: vaultd.wasm must have 0 imports (got ${imps.length})`);
-        }
-        this.wasmModule = mod;
-        this.verifiedCid = gotCid;
-        this.wasmBytesLen = buf.byteLength;
-      }
-      this.workerInc++;
-      if (typeof globalThis.Worker === 'function' && typeof globalThis.MessageChannel === 'function') {
-        await this._spawnWorker();
-      } else {
-        this.inProc = createInProcVaultExec(this.wasmModule);
-      }
-      this.loaded = true;
+  _enqueue(fn) {
+    const next = this._opQueue.then(fn, fn);
+    this._opQueue = next.catch(() => {});
+    return next;
+  }
+
+  async ensureLoaded(expectedLockEpoch = this.lockEpoch) {
+    if (this.loaded && (this.port || this.inProc)) {
+      if (this.lockEpoch !== expectedLockEpoch) throw new Error('ERR_REVOKED: lock fence fired');
       return { ok: true, cid: this.verifiedCid, bytes: this.wasmBytesLen };
-    } catch (err) {
-      this._releaseOwnerWebLock();
-      throw err;
+    }
+    if (this._loadingPromise) {
+      await this._loadingPromise;
+      if (this.lockEpoch !== expectedLockEpoch || !this.loaded) throw new Error('ERR_REVOKED: lock fence fired during load');
+      return { ok: true, cid: this.verifiedCid, bytes: this.wasmBytesLen };
+    }
+    this._loadingPromise = (async () => {
+      const spec = this.manifest?.vaultd;
+      if (!spec || spec.file !== 'vaultd.wasm' || !HEX64_RE.test(spec.cid || '')) {
+        throw new Error('ERR_CORRUPT: desktop_manifest.json missing valid vaultd SHA-256 pin');
+      }
+      const lockOk = await this._acquireOwnerWebLock();
+      if (!lockOk) throw new Error('ERR_BUSY: unable to acquire exclusive alienkey-vault-owner Web Lock');
+      try {
+        if (this.lockEpoch !== expectedLockEpoch) throw new Error('ERR_REVOKED: lock fence fired before fetch');
+        if (!this.wasmBytes) {
+          this.fetchCount++;
+          const resp = await this.fetchFn('./vaultd.wasm');
+          if (!resp || !resp.ok) throw new Error(`ERR_IO: vaultd.wasm fetch failed (${resp?.status || 0})`);
+          const buf = new Uint8Array(await resp.arrayBuffer());
+          const gotCid = await sha256HexBrowser(buf);
+          if (gotCid !== spec.cid) {
+            throw new Error(`ERR_CORRUPT: vaultd.wasm SHA-256 mismatch (${gotCid.slice(0, 12)} != ${spec.cid.slice(0, 12)})`);
+          }
+          const mod = await WebAssembly.compile(buf);
+          const imps = WebAssembly.Module.imports(mod);
+          if (imps.length !== 0) {
+            throw new Error(`ERR_POLICY: vaultd.wasm must have 0 imports (got ${imps.length})`);
+          }
+          this.wasmBytes = buf;
+          this.wasmModule = mod;
+          this.verifiedCid = gotCid;
+          this.wasmBytesLen = buf.byteLength;
+        }
+        if (this.lockEpoch !== expectedLockEpoch) throw new Error('ERR_REVOKED: lock fence fired during compile');
+        this.workerInc++;
+        if (typeof globalThis.Worker === 'function' && typeof globalThis.MessageChannel === 'function') {
+          await this._spawnWorker(expectedLockEpoch);
+        } else {
+          this.inProc = createInProcVaultExec(this.wasmModule);
+        }
+        if (this.lockEpoch !== expectedLockEpoch) {
+          this._terminateWorkerNow();
+          throw new Error('ERR_REVOKED: lock fence fired during worker init');
+        }
+        this.loaded = true;
+      } catch (err) {
+        this._terminateWorkerNow();
+        this._releaseOwnerWebLock();
+        throw err;
+      }
+    })();
+    try {
+      await this._loadingPromise;
+      return { ok: true, cid: this.verifiedCid, bytes: this.wasmBytesLen };
+    } finally {
+      this._loadingPromise = null;
     }
   }
 
-  async _spawnWorker() {
+  _terminateWorkerNow() {
+    if (this.worker) { try { this.worker.terminate(); } catch (_) {} }
+    if (this.inProc) { try { this.inProc.terminate(); } catch (_) {} }
+    this.worker = null;
+    this.port = null;
+    this.inProc = null;
+    this.loaded = false;
+  }
+
+  async _spawnWorker(expectedLockEpoch) {
     const ch = new MessageChannel();
     const w = new Worker('./desktop_vault_worker.mjs', { type: 'module', name: 'vault_broker' });
     this.worker = w;
     this.port = ch.port1;
-    await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('ERR_TIMEOUT: vault_broker worker init timed out')), 4000);
-      this.port.onmessage = (ev) => {
-        const d = ev.data;
-        if (d && d.type === 'INIT_OK') {
-          clearTimeout(timer);
-          this.port.onmessage = (pev) => this._onWorkerReply(pev.data);
-          resolve();
-        } else if (d && d.type === 'INIT_ERR') {
-          clearTimeout(timer);
-          reject(new Error(d.error || 'ERR_STATE: vault_broker init failed'));
-        }
-      };
-      w.postMessage({
-        type: 'INIT_VAULT_WORKER',
-        port: ch.port2,
-        wasmModule: this.wasmModule,
-        bootId: this.bootId,
-        workerInc: this.workerInc,
-        authEpoch: this.authEpoch,
-        lockEpoch: this.lockEpoch,
-      }, [ch.port2]);
-    });
+    try {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('ERR_TIMEOUT: vault_broker worker init timed out')), 4000);
+        w.onerror = (ev) => { clearTimeout(timer); reject(new Error(`ERR_STATE: worker error (${ev?.message || 'load'})`)); };
+        this.port.onmessage = (ev) => {
+          const d = ev.data;
+          if (d && d.type === 'INIT_OK') {
+            clearTimeout(timer);
+            this.port.onmessage = (pev) => this._onWorkerReply(pev.data);
+            resolve();
+          } else if (d && d.type === 'INIT_ERR') {
+            clearTimeout(timer);
+            reject(new Error(d.error || 'ERR_STATE: vault_broker init failed'));
+          }
+        };
+        // Transfer a fresh Uint8Array copy so WebKit/Mobile Safari never fails structured-cloning WebAssembly.Module!
+        const copyBytes = this.wasmBytes.slice();
+        w.postMessage({
+          type: 'INIT_VAULT_WORKER',
+          port: ch.port2,
+          wasmBytes: copyBytes,
+          bootId: this.bootId,
+          workerInc: this.workerInc,
+          authEpoch: this.authEpoch,
+          lockEpoch: expectedLockEpoch,
+        }, [ch.port2, copyBytes.buffer]);
+      });
+    } catch (err) {
+      try { w.terminate(); } catch (_) {}
+      if (this.worker === w) { this.worker = null; this.port = null; }
+      throw err;
+    }
   }
 
   _onWorkerReply(msg) {
@@ -286,16 +471,27 @@ export class AlienVaultBridge {
     p.resolve(msg);
   }
 
-  async _callWorker(op, fields = {}) {
-    await this.ensureLoaded();
+  async _callWorker(op, fields = {}, capturedLockEpoch = this.lockEpoch, capturedAuthEpoch = this.authEpoch) {
+    try {
+      await this.ensureLoaded(capturedLockEpoch);
+    } catch (err) {
+      return { ok: false, error: String(err?.message || err) };
+    }
+    if (this.lockEpoch !== capturedLockEpoch || this.authEpoch !== capturedAuthEpoch) {
+      return { ok: false, error: 'ERR_REVOKED: epoch changed before worker dispatch' };
+    }
+    let seedHex = '';
+    if (op === 'INIT_DEMO' || op === 'UNLOCK_LIST' || op === 'BLIND_EXEC') {
+      try { seedHex = randomHex(32); } catch (err) { return { ok: false, error: String(err?.message || err) }; }
+    }
     const reqId = this.reqSeq++;
     const payload = {
       reqId, op,
       bootId: this.bootId,
       workerInc: this.workerInc,
-      authEpoch: this.authEpoch,
-      lockEpoch: this.lockEpoch,
-      seedHex: randomSeedHex(),
+      authEpoch: capturedAuthEpoch,
+      lockEpoch: capturedLockEpoch,
+      seedHex,
       prodKdf: this.prodKdf,
       ...fields,
     };
@@ -306,61 +502,113 @@ export class AlienVaultBridge {
         resolve({ ok: false, error: 'ERR_TIMEOUT: vault_broker request timed out' });
       }, 15000);
       this.pending.set(reqId, { resolve: (r) => { clearTimeout(timer); resolve(r); } });
-      this.port.postMessage(payload);
+      try {
+        this.port.postMessage(payload);
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(reqId);
+        resolve({ ok: false, error: `ERR_IO: worker postMessage failed (${String(err?.message || err)})` });
+      }
     });
   }
 
   async unlockVault(passphrase, opts = {}) {
-    const pass = String(passphrase || '');
-    if (!pass) return { ok: false, error: 'ERR_ARG: passphrase required' };
-    if (typeof opts.prodKdf === 'boolean') this.prodKdf = opts.prodKdf;
-    let res;
-    if (!this.vaultHex || opts.freshDemo) {
-      res = await this._callWorker('INIT_DEMO', { pass, prodKdf: this.prodKdf });
-      if (res.ok) {
-        this.vaultHex = res.vault_hex;
-        this.anchorSha256 = res.anchor_sha256;
-        this.vaultGen = Number(res.vault_gen || 1);
-        this._persistAB();
+    return this._enqueue(async () => {
+      const pass = String(passphrase || '');
+      if (!pass) return { ok: false, error: 'ERR_ARG: passphrase required' };
+      if (this.storeUncertain) return { ok: false, error: 'ERR_STATE: STORE-UNCERTAIN (reconciliation required)' };
+      const ep = this.lockEpoch;
+      const aep = this.authEpoch;
+      const ugen = ++this.unlockAttemptGen;
+      if (typeof opts.prodKdf === 'boolean') this.prodKdf = opts.prodKdf;
+
+      // Acquire exclusive owner lock BEFORE reloading persisted A/B storage!
+      try { await this.ensureLoaded(ep); } catch (err) {
+        this.lastStatus = String(err?.message || err);
+        this._pushAudit('DENIED', this.lastStatus);
+        this._emitChange();
+        return { ok: false, error: this.lastStatus };
       }
-    } else {
-      res = await this._callWorker('UNLOCK_LIST', { vaultHex: this.vaultHex, pass, prodKdf: this.prodKdf });
-    }
-    if (!res.ok) {
-      this._pushAudit('DENIED', `Unlock failed: ${res.error}`);
-      this.lastStatus = res.error;
+      if (!opts.freshDemo && !this.vaultHex) {
+        const loaded = await this._loadVerifiedAB();
+        if (!loaded.ok) {
+          this.lastStatus = loaded.error;
+          this._pushAudit('DENIED', loaded.error);
+          this._emitChange();
+          return { ok: false, error: loaded.error };
+        }
+      }
+      if (this.lockEpoch !== ep || this.authEpoch !== aep || this.unlockAttemptGen !== ugen) {
+        return { ok: false, error: 'ERR_REVOKED: unlock cancelled by concurrent lock fence' };
+      }
+      let res;
+      if (!this.vaultHex || opts.freshDemo) {
+        res = await this._callWorker('INIT_DEMO', { pass, prodKdf: this.prodKdf }, ep, aep);
+        if (res.ok && this.lockEpoch === ep && this.authEpoch === aep && this.unlockAttemptGen === ugen) {
+          const per = this._persistAB(res.vault_hex, res.anchor_sha256, Number(res.vault_gen || 1));
+          if (!per.ok) return per;
+        }
+      } else {
+        res = await this._callWorker('UNLOCK_LIST', {
+          vaultHex: this.vaultHex, expectedAnchorSha256: this.anchorSha256, pass, prodKdf: this.prodKdf,
+        }, ep, aep);
+      }
+      if (this.lockEpoch !== ep || this.authEpoch !== aep || this.unlockAttemptGen !== ugen) {
+        this._pushAudit('DENIED', 'Late unlock discarded by Root 18 lock fence');
+        this._emitChange();
+        return { ok: false, error: 'ERR_REVOKED: late unlock rejected after lock fence' };
+      }
+      if (!res.ok) {
+        this._pushAudit('DENIED', `Unlock failed: ${res.error}`);
+        this.lastStatus = res.error;
+        this._emitChange();
+        return res;
+      }
+      // NOTE: pass is NEVER stored on this.sessionPass! Live vmk_slot stays strictly inside vaultd.wasm!
+      this.locked = false;
+      this.wipeAcked = true;
+      this.entries = Array.isArray(res.entries) ? res.entries : [];
+      this.selectedId = this.entries[0]?.id || 0;
+      this.clearReveals();
+      this.leases = [];
+      this.lastStatus = `Unlocked (AOSVLT1 gen=${res.vault_gen}, ${this.entries.length} entries; VMK sealed in vaultd.wasm)`;
+      this._pushAudit('UNLOCKED', `Vault unlocked (${this.prodKdf ? 'Argon2id 19.5 MiB prod' : 'demo KDF'}; 0 main-thread secrets)`);
       this._emitChange();
-      return res;
-    }
-    this.locked = false;
-    this.wipeAcked = true;
-    this.sessionPass = pass;
-    this.entries = Array.isArray(res.entries) ? res.entries : [];
-    this.selectedId = this.entries[0]?.id || 0;
-    this.revealedMap.clear();
-    this.lastStatus = `Unlocked (AOSVLT1 gen=${res.vault_gen}, ${this.entries.length} entries)`;
-    this._pushAudit('UNLOCKED', `Vault unlocked (${this.prodKdf ? 'Argon2id 19.5 MiB prod' : 'fast demo KDF'})`);
-    this._emitChange();
-    return { ok: true, entries: this.entries, vaultGen: this.vaultGen, anchorSha256: this.anchorSha256 };
+      return { ok: true, entries: this.entries, vaultGen: this.vaultGen, anchorSha256: this.anchorSha256 };
+    });
   }
 
-  async revealOrTotp(entryId, callerDom = 19) {
-    if (this.locked) return { ok: false, error: 'ERR_STATE: vault locked' };
-    const r = await this._callWorker('REVEAL_OR_TOTP', {
-      vaultHex: this.vaultHex,
-      pass: this.sessionPass,
-      callerDom,
-      entryId,
-      nowMs: Date.now(),
+  async revealOrTotp(entryId, callerDom = 19, opts = {}) {
+    return this._enqueue(async () => {
+      if (this.locked) return { ok: false, error: 'ERR_STATE: vault locked' };
+      const ep = this.lockEpoch;
+      const aep = this.authEpoch;
+      let receiptId = Number.isInteger(opts.receiptId) ? opts.receiptId : 0;
+      if (receiptId === 0 && !opts.skipReceipt) {
+        const rc = await this._callWorker('ISSUE_REVEAL_RECEIPT', { entryId }, ep, aep);
+        if (!rc.ok) return rc;
+        receiptId = rc.receipt_id;
+      }
+      const r = await this._callWorker('REVEAL_OR_TOTP', { callerDom, entryId, receiptId }, ep, aep);
+      if (this.lockEpoch !== ep || this.authEpoch !== aep) {
+        return { ok: false, error: 'ERR_REVOKED: reveal cancelled by lock fence' };
+      }
+      if (r.ok && callerDom === 19) {
+        this.revealedMap.set(entryId, { value: r.value, remSec: r.totp_rem_sec, kind: r.kind });
+        const ttlMs = Math.max(1000, Math.min(30, Number(r.totp_rem_sec || 30)) * 1000);
+        if (this._revealTimers.has(entryId)) clearTimeout(this._revealTimers.get(entryId));
+        this._revealTimers.set(entryId, setTimeout(() => {
+          this._revealTimers.delete(entryId);
+          this.revealedMap.delete(entryId);
+          this._emitChange();
+        }, ttlMs));
+        this._pushAudit('REVEALED', `Single-use receipt #${receiptId} burned -> entry #${entryId} (auto-clears <= 30s)`);
+      } else {
+        this._pushAudit('DENIED', `Reveal blocked (dom=${callerDom}, entry #${entryId}): ${r.error}`);
+      }
+      this._emitChange();
+      return r;
     });
-    if (r.ok && callerDom === 19) {
-      this.revealedMap.set(entryId, { value: r.value, remSec: r.totp_rem_sec, kind: r.kind });
-      this._pushAudit('REVEALED', `TCB-confirmed reveal entry #${entryId} -> dom=19`);
-    } else {
-      this._pushAudit('DENIED', `Reveal blocked (dom=${callerDom}, entry #${entryId}): ${r.error}`);
-    }
-    this._emitChange();
-    return r;
   }
 
   openBlindConsent(entryId) {
@@ -380,7 +628,7 @@ export class AlienVaultBridge {
       agentName: 'alien-ai (dom=13)',
       mode,
       passkeyOnlyOnce: mode === 2,
-      openedAt: Date.now(),
+      openedMonoMs: monoNowMs(),
       armed: false,
     };
     this._emitChange();
@@ -390,10 +638,11 @@ export class AlienVaultBridge {
   async decideBlindConsent(decision, scopeTier = 1, opts = {}) {
     const m = this.consentModal;
     if (!m) return { ok: false, error: 'ERR_STATE: no pending consent modal' };
-    const elapsed = opts.forceElapsedMs !== undefined ? opts.forceElapsedMs : (Date.now() - m.openedAt);
+    const useForced = this.testHarness && opts.forceElapsedMs !== undefined;
+    const elapsed = useForced ? Number(opts.forceElapsedMs) : (monoNowMs() - m.openedMonoMs);
     if (decision === 1 && elapsed < ARM_DELAY_MS) {
-      this._pushAudit('DENIED', `Pre-400ms click blocked (${elapsed}ms < 400ms anti-clickjacking)`);
-      this.lastStatus = `Blocked: wait 400 ms arming delay (${elapsed} ms)`;
+      this._pushAudit('DENIED', `Pre-400ms click blocked (${Math.round(elapsed)}ms < 400ms anti-clickjacking)`);
+      this.lastStatus = `Blocked: wait 400 ms arming delay (${Math.round(elapsed)} ms)`;
       this._emitChange();
       return { ok: false, error: 'ERR_ARMING: 400 ms anti-clickjacking delay active' };
     }
@@ -404,10 +653,19 @@ export class AlienVaultBridge {
       this._emitChange();
       return { ok: false, error: 'ERR_DENIED: user denied blind delegation' };
     }
-    const maxUses = (m.passkeyOnlyOnce || scopeTier === 1) ? 1 : 3;
-    const ttlMs = (m.passkeyOnlyOnce || scopeTier === 1) ? 300000 : 900000;
+    const ep = this.lockEpoch;
+    const aep = this.authEpoch;
+    const mintRes = await this._enqueue(() => this._callWorker('MINT_LEASE', {
+      agentDom: m.agentDom, entryId: m.entry.id, authMode: m.mode, scopeTier,
+    }, ep, aep));
+    if (!mintRes.ok || this.lockEpoch !== ep || this.authEpoch !== aep) {
+      this.lastStatus = mintRes.error || 'ERR_REVOKED: mint cancelled by lock fence';
+      this._pushAudit('DENIED', this.lastStatus);
+      this._emitChange();
+      return { ok: false, error: this.lastStatus };
+    }
     const lease = {
-      id: this.nextLeaseId++,
+      id: Number(mintRes.lease_id),
       agentDom: m.agentDom,
       agentName: m.agentName,
       entryId: m.entry.id,
@@ -415,67 +673,111 @@ export class AlienVaultBridge {
       target: m.entry.target + (m.entry.path || ''),
       mode: m.mode,
       used: 0,
-      maxUses,
-      expiresAt: Date.now() + ttlMs,
+      maxUses: Number(mintRes.max_uses),
+      expiresAt: Number(mintRes.exp_ms),
       active: true,
     };
     this.leases.unshift(lease);
-    this._pushAudit('MINTED', `Lease #${lease.id}: ${lease.agentName} -> ${lease.target} (${maxUses} use, BLIND ONLY)`);
-    // Immediately run 1 blind auth dispatch proving zero plaintext leaves vaultd.wasm!
+    this._pushAudit('MINTED', `Wasm Lease #${lease.id}: ${lease.agentName} -> ${lease.target} (${lease.maxUses}x, BLIND ONLY)`);
     const execRes = await this.executeBlindLease(lease.id, { topFrame: 1 });
     this._emitChange();
     return { ok: execRes.ok, lease, exec: execRes };
   }
 
   async executeBlindLease(leaseId, opts = {}) {
-    const l = this.leases.find((x) => x.id === leaseId);
-    if (this.locked || !l || !l.active || l.used >= l.maxUses || Date.now() > l.expiresAt) {
-      this._pushAudit('DENIED', `Lease #${leaseId} inactive, revoked or expired`);
-      this._emitChange();
-      return { ok: false, error: 'ERR_REVOKED: lease inactive or expired' };
-    }
-    const r = await this._callWorker('BLIND_EXEC', {
-      vaultHex: this.vaultHex,
-      pass: this.sessionPass,
-      agentDom: l.agentDom,
-      entryId: l.entryId,
-      authMode: l.mode,
-      topFrame: opts.topFrame ?? 1,
-      nowMs: Date.now(),
-    });
-    if (r.ok) {
-      l.used++;
-      if (l.used >= l.maxUses) l.active = false;
-      if (r.vault_hex && r.anchor_sha256) {
-        this.vaultHex = r.vault_hex;
-        this.anchorSha256 = r.anchor_sha256;
-        this.vaultGen++;
-        this._persistAB();
+    return this._enqueue(async () => {
+      const l = this.leases.find((x) => x.id === leaseId);
+      if (this.locked || this.storeUncertain || !l || !l.active || l.used >= l.maxUses) {
+        this._pushAudit('DENIED', `Lease #${leaseId} inactive, revoked or exhausted`);
+        this._emitChange();
+        return { ok: false, error: 'ERR_REVOKED: lease inactive or expired' };
       }
-      this.lastStatus = `INJECTED_BLIND (${r.mode}) proof=${String(r.proof_sha256 || '').slice(0, 12)}.. (0 secret bytes to agent)`;
-      this._pushAudit('PUBLISHED BLIND', `Lease #${l.id} ${r.mode} -> ${l.target} (0 secrets leaked)`);
-    } else {
-      this.lastStatus = r.error;
-      this._pushAudit('DENIED', `Lease #${l.id} blocked: ${r.error}`);
-    }
-    this._emitChange();
-    return r;
+      // Synchronous burn-before-decrypt reservation on UI mirror before awaiting Wasm!
+      const ep = this.lockEpoch;
+      const aep = this.authEpoch;
+      let chalHex = '';
+      if (l.mode === 2) {
+        try { chalHex = typeof opts.chalHex === 'string' && opts.chalHex.length >= 32 ? opts.chalHex : randomHex(32); }
+        catch (err) { return { ok: false, error: String(err?.message || err) }; }
+      }
+      const r = await this._callWorker('BLIND_EXEC', {
+        leaseId: l.id,
+        agentDom: l.agentDom,
+        entryId: l.entryId,
+        authMode: l.mode,
+        topFrame: opts.topFrame ?? 1,
+        chalHex,
+      }, ep, aep);
+      if (this.lockEpoch !== ep || this.authEpoch !== aep) {
+        return { ok: false, error: 'ERR_REVOKED: blind execution cancelled by lock fence' };
+      }
+      if (r.ok) {
+        l.used++;
+        if (l.used >= l.maxUses) l.active = false;
+        if (r.vault_hex && r.anchor_sha256) {
+          const per = this._persistAB(r.vault_hex, r.anchor_sha256, this.vaultGen + 1);
+          if (!per.ok) {
+            this.lastStatus = per.error;
+            this._pushAudit('DENIED', per.error);
+            this._emitChange();
+            return per;
+          }
+        }
+        this.lastStatus = `INJECTED_BLIND (${r.mode}) rcpt=${String(r.receipt_hmac || '').slice(0, 12)}.. (0 secret bytes to agent)`;
+        this._pushAudit('PUBLISHED BLIND', `Lease #${l.id} ${r.mode} -> ${l.target} (0 secrets leaked)`);
+      } else {
+        this.lastStatus = r.error;
+        this._pushAudit('DENIED', `Lease #${l.id} blocked: ${r.error}`);
+      }
+      this._emitChange();
+      return r;
+    });
   }
 
-  revokeLease(leaseId) {
+  async revokeLease(leaseId) {
     for (const l of this.leases) {
       if (leaseId === 0 || l.id === leaseId) l.active = false;
     }
-    this._pushAudit('REVOKED', leaseId === 0 ? 'KILL ALL LEASES executed' : `Lease #${leaseId} revoked`);
+    if (!this.locked && this.loaded) {
+      await this._enqueue(() => this._callWorker('REVOKE_LEASE', { leaseId }, this.lockEpoch, this.authEpoch));
+    }
+    this._pushAudit('REVOKED', leaseId === 0 ? 'KILL ALL LEASES executed inside vaultd.wasm' : `Lease #${leaseId} revoked inside vaultd.wasm`);
     this.lastStatus = leaseId === 0 ? 'All active leases revoked' : `Lease #${leaseId} revoked`;
     this._emitChange();
   }
 
+  // Interactive Vault Attack Lab probes driving REAL compiled vaultd.wasm!
+  async runVaultProbe(probeId) {
+    if (this.locked) return { ok: false, blocked: false, error: 'Unlock AlienKey first' };
+    const ep = this.lockEpoch;
+    const aep = this.authEpoch;
+    let r;
+    if (probeId === 'agent-reveal') {
+      r = await this.revealOrTotp(3, 13);
+    } else if (probeId === 'os-delegate') {
+      r = this.openBlindConsent(1);
+    } else if (probeId === 'forged-receipt') {
+      r = await this._enqueue(() => this._callWorker('REVEAL_OR_TOTP', { callerDom: 19, entryId: 3, receiptId: 999999 }, ep, aep));
+    } else if (probeId === 'unleased-blind') {
+      r = await this._enqueue(() => this._callWorker('BLIND_EXEC', { leaseId: 999999, agentDom: 13, entryId: 3, authMode: 1, topFrame: 1 }, ep, aep));
+    } else if (probeId === 'path2-wasm') {
+      r = await this._enqueue(() => this._callWorker('BLIND_EXEC', { leaseId: 1, agentDom: 13, entryId: 5, authMode: 4, topFrame: 1 }, ep, aep));
+    } else {
+      return { ok: false, blocked: false, error: 'Unknown probe' };
+    }
+    const blocked = Boolean(r && r.ok === false);
+    this._pushAudit(blocked ? 'BLOCKED' : 'ALERT', `Probe ${probeId}: ${r?.error || 'unexpected allow'}`);
+    this.lastStatus = `Probe ${probeId} -> ${blocked ? 'BLOCKED: ' : 'FAILED: '}${r?.error || ''}`;
+    this._emitChange();
+    return { ok: true, blocked, error: r?.error || '' };
+  }
+
   async onLockFence() {
     this.lockEpoch++;
+    this.unlockAttemptGen++;
     this.locked = true;
-    this.sessionPass = '';
     this.entries = [];
+    this._clearRevealTimers();
     this.revealedMap.clear();
     this.consentModal = null;
     for (const l of this.leases) l.active = false;
@@ -484,29 +786,34 @@ export class AlienVaultBridge {
 
     let acked = false;
     if (this.inProc) {
-      const r = this.inProc.run({ op: 'WIPE_AND_ACK', lockEpoch: this.lockEpoch });
+      const r = this.inProc.run({
+        op: 'WIPE_AND_ACK', bootId: this.bootId, workerInc: this.workerInc, lockEpoch: this.lockEpoch,
+      });
       acked = Boolean(r && r.acked);
-      this.inProc.terminate();
-      this.inProc = null;
-      this.loaded = false;
+      this._terminateWorkerNow();
     } else if (this.worker && this.port) {
+      const wRef = this.worker;
+      const pRef = this.port;
       acked = await new Promise((resolve) => {
         const reqId = this.reqSeq++;
-        const timer = setTimeout(() => {
-          this.pending.delete(reqId);
-          try { this.worker.terminate(); } catch (_) {}
-          this.worker = null; this.port = null; this.loaded = false;
-          resolve(false);
-        }, 50);
+        const settle = (ok) => {
+          try { wRef.terminate(); } catch (_) {}
+          if (this.worker === wRef) { this.worker = null; this.port = null; this.loaded = false; }
+          resolve(ok);
+        };
+        const timer = setTimeout(() => { this.pending.delete(reqId); settle(false); }, 50);
         this.pending.set(reqId, {
-          resolve: (r) => {
-            clearTimeout(timer);
-            try { this.worker.terminate(); } catch (_) {}
-            this.worker = null; this.port = null; this.loaded = false;
-            resolve(Boolean(r && r.acked));
-          },
+          resolve: (r) => { clearTimeout(timer); settle(Boolean(r && r.acked)); },
         });
-        try { this.port.postMessage({ reqId, op: 'WIPE_AND_ACK', lockEpoch: this.lockEpoch }); } catch (_) { clearTimeout(timer); resolve(false); }
+        try {
+          pRef.postMessage({
+            reqId, op: 'WIPE_AND_ACK', bootId: this.bootId, workerInc: this.workerInc, lockEpoch: this.lockEpoch,
+          });
+        } catch (_) {
+          clearTimeout(timer);
+          this.pending.delete(reqId);
+          settle(false);
+        }
       });
     } else {
       acked = true;
@@ -522,7 +829,19 @@ export class AlienVaultBridge {
 
 export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
   let armTimer = null;
+  const clearArmTimer = () => { if (armTimer) { clearTimeout(armTimer); armTimer = null; } };
+  const trustedClick = (btn, fn) => {
+    btn.addEventListener('click', (ev) => {
+      if (ev && ev.isTrusted === false && !vault.testHarness) {
+        if (shim?.input) shim.input.droppedUntrusted++;
+        return;
+      }
+      fn(ev);
+    });
+  };
+
   const render = () => {
+    clearArmTimer();
     while (container.firstChild) container.removeChild(container.firstChild);
     const hdr = el('div', 'ak-hdr');
     const brand = el('div', 'ak-brand');
@@ -537,19 +856,23 @@ export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
     if (!vault.locked) {
       const bLock = el('button', 'ak-btn ak-btn-danger', 'Lock');
       bLock.type = 'button'; bLock.id = 'ak-btn-lock';
-      bLock.addEventListener('click', () => { vault.onLockFence(); });
+      trustedClick(bLock, () => { vault.onLockFence(); });
       hdrBtns.appendChild(bLock);
     }
     const bClose = el('button', 'ak-btn ak-btn-ghost', 'Close');
     bClose.type = 'button';
-    bClose.addEventListener('click', () => { container.hidden = true; if (opts.onClose) opts.onClose(); });
+    trustedClick(bClose, () => {
+      clearArmTimer();
+      vault.clearReveals();
+      container.hidden = true;
+      if (opts.onClose) opts.onClose();
+    });
     hdrBtns.appendChild(bClose);
     hdr.appendChild(hdrBtns);
     container.appendChild(hdr);
 
-    // Explicit synthetic-only notice (Section 1.2)
     container.appendChild(el('div', 'ak-notice',
-      'Shared-origin T3-Wasm demo: synthetic credentials only (0-import vaultd.wasm Worker).'));
+      'Shared-origin T3-Wasm demo: synthetic credentials only (stateful 0-import vaultd.wasm Worker).'));
 
     if (vault.locked) {
       const card = el('div', 'ak-card');
@@ -562,9 +885,17 @@ export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
       const row = el('div', 'ak-btn-row');
       const bUnl = el('button', 'ak-btn ak-btn-violet', 'Unlock via TCB');
       bUnl.type = 'button'; bUnl.id = 'ak-btn-unlock';
-      bUnl.addEventListener('click', async () => {
+      trustedClick(bUnl, async () => {
         bUnl.disabled = true; bUnl.textContent = 'Unlocking...';
-        await vault.unlockVault(inp.value, { freshDemo: !vault.vaultHex });
+        const passVal = inp.value;
+        inp.value = '';
+        try {
+          await vault.unlockVault(passVal, { freshDemo: !vault.vaultHex });
+        } catch (err) {
+          vault.lastStatus = String(err?.message || err);
+        } finally {
+          render();
+        }
       });
       row.appendChild(bUnl);
       card.appendChild(row);
@@ -572,13 +903,12 @@ export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
       return;
     }
 
-    // Navigation Tabs (All / OS / Apps / Sites / Agents)
     const tabs = el('div', 'ak-tabs');
     const liveLeases = vault.leases.filter((l) => l.active).length;
     for (const [key, lbl] of [['ALL', 'All'], ['OS', 'OS'], ['APP', 'Apps'], ['SITE', 'Sites'], ['LEASES', `Agents (${liveLeases})`]]) {
       const tb = el('button', vault.activeTab === key ? 'ak-tab ak-tab-active' : 'ak-tab', lbl);
       tb.type = 'button'; tb.dataset.akTab = key;
-      tb.addEventListener('click', () => { vault.activeTab = key; render(); });
+      trustedClick(tb, () => { vault.clearReveals(); vault.activeTab = key; render(); });
       tabs.appendChild(tb);
     }
     container.appendChild(tabs);
@@ -587,7 +917,7 @@ export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
       const sec = el('div', 'ak-list');
       const bKill = el('button', 'ak-btn ak-btn-danger ak-full', 'KILL ALL ACTIVE LEASES');
       bKill.type = 'button'; bKill.id = 'ak-btn-kill-all';
-      bKill.addEventListener('click', () => vault.revokeLease(0));
+      trustedClick(bKill, () => vault.revokeLease(0));
       sec.appendChild(bKill);
       for (const l of vault.leases.slice(0, 6)) {
         const lc = el('div', 'ak-entry');
@@ -596,29 +926,30 @@ export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
         if (l.active) {
           const br = el('div', 'ak-btn-row');
           const bRun = el('button', 'ak-btn ak-btn-teal', 'Run Blind Auth');
-          bRun.type = 'button'; bRun.addEventListener('click', () => vault.executeBlindLease(l.id));
+          bRun.type = 'button'; trustedClick(bRun, () => vault.executeBlindLease(l.id));
           const bRev = el('button', 'ak-btn ak-btn-danger', 'Revoke');
-          bRev.type = 'button'; bRev.addEventListener('click', () => vault.revokeLease(l.id));
+          bRev.type = 'button'; trustedClick(bRev, () => vault.revokeLease(l.id));
           br.appendChild(bRun); br.appendChild(bRev); lc.appendChild(br);
         }
         sec.appendChild(lc);
       }
-      // Adversarial probes
       const pr = el('div', 'ak-card');
-      pr.appendChild(el('div', 'ak-card-title', 'Adversarial Vault Probes (Lean Roots 8/9/12)'));
+      pr.appendChild(el('div', 'ak-card-title', 'AlienKey Live Attack Lab (Real vaultd.wasm Roots 8/9/12/17)'));
       const prow = el('div', 'ak-btn-row');
-      const p1 = el('button', 'ak-btn ak-btn-ghost', 'Probe: Agent Reveal');
-      p1.type = 'button'; p1.addEventListener('click', () => vault.revealOrTotp(3, 13));
-      const p2 = el('button', 'ak-btn ak-btn-ghost', 'Probe: OS Delegate');
-      p2.type = 'button'; p2.addEventListener('click', () => vault.openBlindConsent(1));
-      const p3 = el('button', 'ak-btn ak-btn-ghost', 'Probe: Path-2 Wasm');
-      p3.type = 'button'; p3.addEventListener('click', () => vault._callWorker('BLIND_EXEC', {
-        vaultHex: vault.vaultHex, pass: vault.sessionPass, agentDom: 13, entryId: 5, authMode: 4, topFrame: 1, nowMs: Date.now(),
-      }).then((r) => { vault._pushAudit('DENIED', r.error); vault.lastStatus = r.error; render(); }));
-      prow.appendChild(p1); prow.appendChild(p2); prow.appendChild(p3);
+      for (const [pid, plbl] of [
+        ['agent-reveal', 'Probe: Agent Reveal'],
+        ['os-delegate', 'Probe: OS Delegate'],
+        ['forged-receipt', 'Probe: Forged Receipt'],
+        ['unleased-blind', 'Probe: Unleased Blind'],
+        ['path2-wasm', 'Probe: Path-2 Wasm'],
+      ]) {
+        const pb = el('button', 'ak-btn ak-btn-ghost', plbl);
+        pb.type = 'button'; pb.dataset.akProbe = pid;
+        trustedClick(pb, () => vault.runVaultProbe(pid));
+        prow.appendChild(pb);
+      }
       pr.appendChild(prow);
       sec.appendChild(pr);
-      // Live audit log
       const au = el('div', 'ak-audit');
       au.appendChild(el('div', 'ak-card-title', 'LIVE BLIND AUTH AUDIT LOG (TCB)'));
       for (const ev of vault.audit.slice(0, 8)) {
@@ -644,15 +975,16 @@ export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
         const rev = vault.revealedMap.get(e.id);
         card.appendChild(el('div', 'ak-secret', rev ? `${rev.value}${rev.kind === 10 ? ` (${rev.remSec}s)` : ''}` : e.mask));
         const acts = el('div', 'ak-btn-row');
-        if (e.kind !== 3 && e.kind !== 9) {
+        // Hide Reveal button for ALL non-revealable OS kinds (1..4) and Passkeys (9)!
+        if (e.kind > 4 && e.kind !== 9) {
           const bRev = el('button', 'ak-btn ak-btn-ghost', e.kind === 10 ? 'TOTP Code' : 'TCB Reveal');
-          bRev.type = 'button'; bRev.addEventListener('click', () => vault.revealOrTotp(e.id, 19));
+          bRev.type = 'button'; trustedClick(bRev, () => vault.revealOrTotp(e.id, 19));
           acts.appendChild(bRev);
         }
         if (e.delegable) {
           const bDel = el('button', 'ak-btn ak-btn-violet', 'Delegate Blind Auth');
           bDel.type = 'button'; bDel.dataset.akDelegate = String(e.id);
-          bDel.addEventListener('click', () => vault.openBlindConsent(e.id));
+          trustedClick(bDel, () => vault.openBlindConsent(e.id));
           acts.appendChild(bDel);
         }
         card.appendChild(acts);
@@ -661,17 +993,16 @@ export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
       container.appendChild(list);
     }
 
-    // Status footer
     container.appendChild(el('div', 'ak-status', vault.lastStatus));
 
-    // Screen D: Sovereign Violet TCB Blind Delegation Consent Overlay (400 ms arming!)
     if (vault.consentModal) {
       const m = vault.consentModal;
-      const elapsed = Date.now() - m.openedAt;
+      const elapsed = monoNowMs() - m.openedMonoMs;
       const armed = m.armed || elapsed >= ARM_DELAY_MS;
       m.armed = armed;
-      if (!armed && !armTimer) {
-        armTimer = setTimeout(() => { armTimer = null; if (vault.consentModal) { vault.consentModal.armed = true; render(); } }, Math.max(20, ARM_DELAY_MS - elapsed + 10));
+      if (!armed) {
+        armTimer = setTimeout(() => { armTimer = null; if (vault.consentModal === m) { m.armed = true; render(); } },
+          Math.max(20, Math.ceil(ARM_DELAY_MS - elapsed + 10)));
       }
       const ov = el('div', 'ak-consent-overlay');
       const box = el('div', 'ak-consent-box');
@@ -683,17 +1014,17 @@ export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
       const brow = el('div', 'ak-btn-row');
       const bOnce = el('button', armed ? 'ak-btn ak-btn-teal' : 'ak-btn ak-btn-unarmed', 'Allow Once');
       bOnce.type = 'button'; bOnce.id = 'ak-consent-once'; bOnce.disabled = !armed;
-      bOnce.addEventListener('click', () => vault.decideBlindConsent(1, 1));
+      trustedClick(bOnce, () => vault.decideBlindConsent(1, 1));
       brow.appendChild(bOnce);
       if (!m.passkeyOnlyOnce) {
         const b15 = el('button', armed ? 'ak-btn ak-btn-violet' : 'ak-btn ak-btn-unarmed', 'Allow 15m (3x)');
         b15.type = 'button'; b15.id = 'ak-consent-15m'; b15.disabled = !armed;
-        b15.addEventListener('click', () => vault.decideBlindConsent(1, 2));
+        trustedClick(b15, () => vault.decideBlindConsent(1, 2));
         brow.appendChild(b15);
       }
       const bDeny = el('button', 'ak-btn ak-btn-ghost', 'Deny');
       bDeny.type = 'button'; bDeny.id = 'ak-consent-deny';
-      bDeny.addEventListener('click', () => vault.decideBlindConsent(2, 1));
+      trustedClick(bDeny, () => vault.decideBlindConsent(2, 1));
       brow.appendChild(bDeny);
       box.appendChild(brow);
       ov.appendChild(box);

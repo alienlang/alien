@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 47 fns, 0 structs | 2 effectful]
+// [Alien pure view (cpp) | 48 fns, 0 structs | 2 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1062,11 +1062,11 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   }
 }
 
-/// Emit a complete PE/COFF AMD64 .obj byte list from an x86-64 ObjBundle and optional DWARF 4 section list `dsecs`.
-/// Keeps `.text`, `.rdata`, `.data`, `.bss`, `.xdata`, and `.pdata` section bytes identical whether `dsecs` is nil or not.
+/// Emit a complete PE/COFF AMD64 .obj byte list from an already-pruned x86-64 ObjBundle and optional DWARF 4 section
+/// list `dsecs`. Keeps `.text`, `.rdata`, `.data`, `.bss`, `.xdata`, and `.pdata` section bytes identical whether
+/// `dsecs` is nil or not.
 // local
-[[nodiscard]] AlVal xa_obj_coff_emit_with_dsecs(auto bundle0, auto dsecs) {
-  const auto bundle = xa_obj_prune_bss_bundle(bundle0);
+[[nodiscard]] AlVal xa_obj_coff_emit_with_dsecs(auto bundle, auto dsecs) {
   const auto text_payload = xa_obj_b_text(bundle);
   const auto text_sz = xa_obj_coff_payload_len(text_payload);
   const auto data_payload = xa_obj_b_data(bundle);
@@ -1322,7 +1322,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 
 /// Emit a complete PE/COFF AMD64 .obj byte list from an x86-64 ObjBundle (with optional 16th unwind field).
 [[nodiscard]] AlVal xa_obj_coff_emit(auto bundle0) {
-  return xa_obj_coff_emit_with_dsecs(bundle0, nullptr);
+  return xa_obj_coff_emit_with_dsecs(xa_obj_prune_bss_bundle(bundle0), nullptr);
 }
 
 /// Win64-safe `xa_qs_chk` / `xa_qs_slow` / `xa_qs_fix` routines (forward IR): pure user-space x86-64 with
@@ -1477,9 +1477,10 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   }
 }
 
-/// Convert DWARF relocs `(off ty tgt addend)` into `(coff-rels . patch-map)` using ADDR64 (1) and SECREL (11).
+/// Convert DWARF relocs `(off ty tgt addend)` into `(coff-rels . patch-map)` using ADDR64 (1) and SECREL (11),
+/// failing closed if a relocation type is unknown or its patched bytes fall outside `[0, sec-sz]`.
 // local
-[[nodiscard]] AlVal xa_obj_coff_proc_dw_rels(auto rels, auto patch_m, auto acc) {
+[[nodiscard]] AlVal xa_obj_coff_proc_dw_rels(auto rels, auto sec_sz, auto patch_m, auto acc) {
   if (al_is_null(rels)) {
     return al_cons(al_reverse(acc), patch_m);
   } else {
@@ -1488,10 +1489,36 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     const auto ty = al_nth(int64_t{1}, r);
     const auto sidx = xa_obj_coff_dw_target_sym(al_nth(int64_t{2}, r));
     const auto add = al_nth(int64_t{3}, r);
+    const auto w = [&]() -> AlVal {
+      if (ty == int64_t{1}) {
+        return int64_t{8};
+      } else if (ty == int64_t{10}) {
+        return int64_t{4};
+      } else {
+        throw std::runtime_error(al_str(al_cat("xa-obj-coff-emit-dbg: unsupported DWARF reloc type: ", al_str(ty))));
+      }
+    }();
+    [[maybe_unused]] const auto _bchk = [&]() -> AlVal {
+      if (al_is_int(off) && (off >= int64_t{0}) && (off <= al_fx_sub(sec_sz, w))) {
+        return true;
+      } else {
+        throw std::runtime_error(al_str(al_cat("xa-obj-coff-emit-dbg: DWARF reloc offset out of bounds: ", al_str(off))));
+      }
+    }();
     const auto rtype = ((ty == int64_t{1}) ? int64_t{1} : int64_t{11});
     const auto pm1 = al_if((ty == int64_t{1}), [&]() { return xa_obj_coff_patch_u64(patch_m, off, add); }, [&]() { return xa_obj_coff_patch_u32(patch_m, off, add); });
-    return xa_obj_coff_proc_dw_rels(al_tail(rels), pm1, al_cons(al_list(off, sidx, rtype), acc));
+    return xa_obj_coff_proc_dw_rels(
+      al_tail(rels),
+      sec_sz,
+      pm1,
+      al_cons(al_list(off, sidx, rtype), acc)
+    );
   }
+}
+
+/// Public entry point for validating and lowering DWARF relocations `(off ty tgt addend)` against section size `sec-sz`.
+[[nodiscard]] AlVal xa_obj_coff_dw_rels_check(auto rels, auto sec_sz) {
+  return xa_obj_coff_proc_dw_rels(rels, sec_sz, AlMap{}, nullptr);
 }
 
 /// Build all 7 DWARF 4 section records for Win64 COFF from assembled `.text`/`.data`, ObjBundle symbols and `-g` spec.
@@ -1547,6 +1574,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     nullptr,
     al_len(l1b)
   );
+  const auto line_s = al_cat(l1b, xa_dwo_bytes(l2));
   const auto rg1 = xa_dw_ranges(xa_dwo_rel_runs(ufs), nullptr);
   const auto rg_s = al_cat(rg1, xa_dw_ranges(xa_dwo_rel_runs(rfs), nullptr));
   const auto i1 = xa_dwo_cu_info_pm(
@@ -1568,28 +1596,51 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     al_len(i1b),
     nullptr
   );
+  const auto info_s = al_cat(i1b, xa_dwo_bytes(i2));
   const auto a1 = xa_dwo_aranges(xa_dw_runs(ufs, int64_t{0}, nullptr, nullptr), int64_t{0}, int64_t{0});
   const auto a1b = xa_dwo_bytes(a1);
   const auto a2 = xa_dwo_aranges(xa_dw_runs(rfs, int64_t{0}, nullptr, nullptr), al_len(i1b), al_len(a1b));
+  const auto ar_s = al_cat(a1b, xa_dwo_bytes(a2));
   const auto fr = xa_dwc_debug_frame(
     text_s,
     int64_t{0},
     xa_dw_cfi_funcs(fs, int64_t{0}, nullptr),
     nullptr
   );
-  const auto ir = xa_obj_coff_proc_dw_rels(al_append(al_tail(i1), al_tail(i2)), AlMap{}, nullptr);
-  const auto lr = xa_obj_coff_proc_dw_rels(al_append(al_tail(l1), al_tail(l2)), AlMap{}, nullptr);
-  const auto ar = xa_obj_coff_proc_dw_rels(al_append(al_tail(a1), al_tail(a2)), AlMap{}, nullptr);
-  const auto frr = xa_obj_coff_proc_dw_rels(xa_dwo_frame_rel(al_at_c<3>(fr), nullptr), AlMap{}, nullptr);
+  const auto fr_s = al_at_c<0>(fr);
+  const auto ir = xa_obj_coff_proc_dw_rels(
+    al_append(al_tail(i1), al_tail(i2)),
+    al_len(info_s),
+    AlMap{},
+    nullptr
+  );
+  const auto lr = xa_obj_coff_proc_dw_rels(
+    al_append(al_tail(l1), al_tail(l2)),
+    al_len(line_s),
+    AlMap{},
+    nullptr
+  );
+  const auto ar = xa_obj_coff_proc_dw_rels(
+    al_append(al_tail(a1), al_tail(a2)),
+    al_len(ar_s),
+    AlMap{},
+    nullptr
+  );
+  const auto frr = xa_obj_coff_proc_dw_rels(
+    xa_dwo_frame_rel(al_at_c<3>(fr), nullptr),
+    al_len(fr_s),
+    AlMap{},
+    nullptr
+  );
   const auto c1 = int64_t{1108344896};
   const auto c8 = int64_t{1111490624};
   return al_list(
     al_list(".debug_abbrev", xa_dw_abbrev(), AlMap{}, nullptr, c1),
-    al_list(".debug_info", al_cat(i1b, xa_dwo_bytes(i2)), al_tail(ir), al_head(ir), c1),
-    al_list(".debug_line", al_cat(l1b, xa_dwo_bytes(l2)), al_tail(lr), al_head(lr), c1),
+    al_list(".debug_info", info_s, al_tail(ir), al_head(ir), c1),
+    al_list(".debug_line", line_s, al_tail(lr), al_head(lr), c1),
     al_list(".debug_ranges", rg_s, AlMap{}, nullptr, c1),
-    al_list(".debug_aranges", al_cat(a1b, xa_dwo_bytes(a2)), al_tail(ar), al_head(ar), c1),
-    al_list(".debug_frame", al_at_c<0>(fr), al_tail(frr), al_head(frr), c8),
+    al_list(".debug_aranges", ar_s, al_tail(ar), al_head(ar), c1),
+    al_list(".debug_frame", fr_s, al_tail(frr), al_head(frr), c8),
     al_list(".debug_loc", loc_s, AlMap{}, nullptr, c1)
   );
 }
@@ -1606,6 +1657,13 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     const auto sz = al_len(al_nth(int64_t{1}, ds));
     const auto nr = xa_list_len(al_nth(int64_t{3}, ds));
     const auto shname = al_if((al_len(nm) <= int64_t{8}), [&]() { return nm; }, [&]() { return al_cat("/", al_str(str_off)); });
+    [[maybe_unused]] const auto _nchk = [&]() -> AlVal {
+      if (al_len(shname) <= int64_t{8}) {
+        return true;
+      } else {
+        throw std::runtime_error(al_str(al_cat("xa-obj-coff-emit-dbg: COFF /offset section name exceeds 8 bytes: ", shname)));
+      }
+    }();
     const auto sr = xa_obj_coff_push_sym(
       nm,
       int64_t{0},

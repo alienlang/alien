@@ -146,7 +146,7 @@
       (assert! (eq (car bad) 'err) "empty config JSON rejected"))
     (print "[PASS] T1 config & hybrid layer layout")))
 
-;; Builds CPU reference for NVFP4 dequant over [N, K] where every value is exact in BF16.
+;; Builds CPU reference for NVFP4 dequant over [N, K] checking tight half-ULP BF16 accuracy.
 (def- check-dequant-loop ((got f32-vec) (w u8-vec) (s1 u8-vec) (s2 f64)
                           (r i64) (c i64) (n i64) (k i64) (max-err f64)) -> f64
   (cond
@@ -159,10 +159,42 @@
             (ref (f64* (f64* (cpu-e2m1 nib) sc) s2))
             (g (f32-vec-ref got (fx+ (fx* r k) c)))
             (err (f64-abs (f64- g ref)))
-            (tol (f64+ 0.000001 (f64* 0.005 (f64-abs ref))))
+            ;; Single BF16 round-to-nearest-even error is <= 2^-8 = 0.00390625 * |ref| (+ fp32 eps).
+            ;; Double-rounding via bf16(e4m3 * s2) violates this bound on non-power-of-two s2.
+            (tol (f64+ 0.000001 (f64* 0.00391 (f64-abs ref))))
             (rel-over (if (f64> err tol) err 0.0)))
        (check-dequant-loop got w s1 s2 r (fx+ c 1) n k
                            (if (f64> rel-over max-err) rel-over max-err))))))
+
+;; Verifies single-rounding FP32 scale multiply on a non-power-of-two s2 (e2m1=3.0, e4m3=1.0, s2=1.0048828125).
+(def- test-nvfp4-dequant-nonpow2! ((sess rt/RtSession)) -> nil (!io !fs !fs-ro !net !try)
+  (let* ((_ep (rt/rt-epoch-push sess))
+         (n 16)
+         (k 256)
+         ((w0 !u8-vec) (u8-vec-make (fx* n (fx/ k 2)) 0))
+         (w1 (fill-u8-pattern w0 0 (fx* n (fx/ k 2)) 17 3))
+         ;; Element (0,0) = low nibble 5 (e2m1=3.0), element (0,1) = high nibble 3 (e2m1=1.5).
+         (w-uv (u8-vec-set w1 0 53))
+         ((s0 !u8-vec) (u8-vec-make (fx* n (fx/ k 16)) 0))
+         (s1a (fill-e4m3-pattern s0 0 (fx* n (fx/ k 16))))
+         ;; Block (0,0) scale byte 56 = E4M3FN 1.0 (exp=7, mant=0).
+         (s1-uv (u8-vec-set s1a 0 56))
+         ;; Non-power-of-two s2 = 1 + 5/1024 = 1.0048828125:
+         ;; bf16(3.0 * fp32(1.0 * s2)) = 3.015625, whereas bf16(3.0 * bf16(s2)) = 3.03125.
+         (s2-val 1.0048828125)
+         (wh (up-u8! sess w-uv))
+         (s1h (up-u8! sess s1-uv))
+         (s2h (up-f32-scalar! sess s2-val))
+         (oh (ok! "alloc deq np2" (cg/cg-alloc! sess "bf16" (fx* n k)))))
+    (ok! "deq np2" (g4/nvfp4-dequant-bf16! sess wh s1h s2h oh n k))
+    (let* ((got (dl-bf16-as-f32! sess oh))
+           (v0 (f32-vec-ref got 0))
+           (bad (check-dequant-loop got w-uv s1-uv s2-val 0 0 n k 0.0)))
+      (assert! (f64= v0 3.015625)
+               (cat "NVFP4 non-pow2 s2 double-rounding regression: got " (str v0) " expected 3.015625"))
+      (assert! (f64= bad 0.0) (cat "NVFP4 non-pow2 dequant mismatch excess=" (str bad)))
+      (rt/rt-epoch-pop sess nil)
+      (print "[PASS] T2b NVFP4_DEQUANT_BF16 single-rounding FP32 scale multiply on non-pow2 s2"))))
 
 ;; T2: Bit-exact NVFP4_DEQUANT_BF16 across all 16 E2M1 codes & all 127 positive FP8-E4M3 scales.
 (def- test-nvfp4-dequant! ((sess rt/RtSession)) -> nil (!io !fs !fs-ro !net !try)
@@ -183,7 +215,8 @@
            (bad (check-dequant-loop got w-uv s1-uv s2-val 0 0 n k 0.0)))
       (assert! (f64= bad 0.0) (cat "NVFP4 dequant mismatch excess=" (str bad)))
       (rt/rt-epoch-pop sess nil)
-      (print "[PASS] T2 NVFP4_DEQUANT_BF16 bit-exact across all E2M1 + E4M3FN scales"))))
+      (print "[PASS] T2 NVFP4_DEQUANT_BF16 bit-exact across all E2M1 + E4M3FN scales")))
+  (test-nvfp4-dequant-nonpow2! sess))
 
 ;; Runs one NVFP4 matmul parity check at batch M (with residual=0 and residual!=0).
 (def- check-nvfp4-matmul-m! ((sess rt/RtSession) (m i64) (n i64) (k i64)) -> nil (!io !fs !fs-ro !net !try)

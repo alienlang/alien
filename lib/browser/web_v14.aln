@@ -21,6 +21,8 @@
           v14-radio-group-update v14-toggle-key?)
 
   (import browser.verify_sec :as vs)
+  (import browser.web_v17 :as w17)
+  (import browser.css_core :as css)
 
   ;; --- V14 Verified Hard Caps ---
   (def V14-MAX-VAR-DEPTH () -> i64 8)
@@ -80,44 +82,15 @@
     (let* ((n (len s)) (a (trim-l s 0 n)) (b (trim-r s a n)))
       (if (fx>= a b) "" (sub s a b))))
 
-  ;; Parse decimal integer prefix into f64.
-  (def- dec-int ((s str) (i i64) (n i64) (acc f64)) -> (pair f64 i64)
-    (if (fx>= i n)
-      (cons acc i)
-      (let ((b (byte s i)))
-        (if (and (fx>= b 48) (fx<= b 57))
-          (dec-int s (fx+ i 1) n (f64+ (f64* acc 10.0) (f64 (fx- b 48))))
-          (cons acc i)))))
-
-  ;; Parse fractional decimal digits after '.'.
-  (def- dec-frac ((s str) (i i64) (n i64) (sc f64) (acc f64)) -> (pair f64 i64)
-    (if (fx>= i n)
-      (cons acc i)
-      (let ((b (byte s i)))
-        (if (and (fx>= b 48) (fx<= b 57))
-          (dec-frac s (fx+ i 1) n (f64* sc 0.1) (f64+ acc (f64* (f64 (fx- b 48)) sc)))
-          (cons acc i)))))
-
-  ;; Parse signed decimal f64 matching the ENTIRE trimmed string (no trailing junk, rejects NaN/Inf/overflow > 1e100).
+  ;; Parse simple decimal number into `(ok . f64)` via canonical integer `css/css-milli` (Diet Wave 7).
   (def v14-parse-f64-simple ((raw str)) -> (pair bool f64)
     (let* ((s (trim-s raw)) (n (len s)))
-      (if (or (fx= n 0) (fx> n 64))
+      (if (or (fx= n 0) (fx> n 32))
         (cons nil 0.0)
-        (let* ((b0 (byte s 0))
-               (neg (fx= b0 45))
-               (i0 (if (or neg (fx= b0 43)) 1 0))
-               (ip (dec-int s i0 n 0.0))
-               (j0 (cdr ip))
-               (fp (if (and (fx< j0 n) (fx= (byte s j0) 46)) (dec-frac s (fx+ j0 1) n 0.1 0.0) (cons 0.0 j0)))
-               (j1 (cdr fp))
-               (has-d (or (fx> j0 i0) (and (fx< j0 n) (fx= (byte s j0) 46) (fx> j1 (fx+ j0 1))))))
-          (if (or (not has-d) (not (fx= j1 n)))
-            (cons nil 0.0)
-            (let* ((v0 (f64+ (car ip) (car fp)))
-                   (v (if neg (f64- 0.0 v0) v0)))
-              (if (or (not (f64= v v)) (f64> v0 1.0e100))
-                (cons nil 0.0)
-                (cons t v))))))))
+        (let ((b0 (byte s 0)))
+          (if (or (fx= b0 45) (fx= b0 43) (fx= b0 46) (and (fx>= b0 48) (fx<= b0 57)))
+            (cons t (f64/ (f64 (css/css-milli s)) 1000.0))
+            (cons nil 0.0))))))
 
   ;; --- Bounded Cascading `var(--name, fallback)` with cycle-depth <= 8 and <= 512 B cap ---
 
@@ -144,334 +117,88 @@
     (let ((m (len lit)))
       (and (fx<= (fx+ i m) n) (equal (bytes-ascii-downcase (sub s i (fx+ i m))) lit))))
 
-  ;; True when `s[i..n)` contains no ASCII whitespace or control bytes.
-  (def- no-ws-bytes? ((s str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((fx<= (byte s i) 32) nil)
-      (t (no-ws-bytes? s (fx+ i 1) n))))
-
-  ;; Resolve `var(--name, fallback)` recursively with cycle map, depth <= 8, <= 512 B cap, and global
-  ;; remaining expansion budget `rem-exp <= 64` (prevents exponential expansion DoS on empty sibling vars).
-  (def- var-res-go ((s str) (i i64) (n i64) (vars (map str str)) (seen (map str bool))
-                    (depth i64) (rem-exp i64) (sb !strbuf)) -> (pair (? str) i64)
-    (cond
-      ((or (fx< rem-exp 0) (not (v14-var-calc-guard? depth 0 0 (strbuf-len sb)))) (cons nil 0))
-      ((fx>= i n) (cons (strbuf-to-str sb) rem-exp))
-      ((starts-ci? s i n "var(")
-       (if (fx<= rem-exp 0)
-         (cons nil 0)
-         (let ((cl (match-paren s (fx+ i 4) n 0))
-               (r1 (fx- rem-exp 1)))
-           (if (fx< cl 0)
-             (cons nil 0)
-             (let* ((cm (find-comma-top s (fx+ i 4) cl 0))
-                    (has-fb (fx>= cm 0))
-                    (nm (trim-s (sub s (fx+ i 4) (if has-fb cm cl))))
-                    (fb (if has-fb (trim-s (sub s (fx+ cm 1) cl)) ""))
-                    (valid-nm? (and (fx>= (len nm) 3) (fx= (byte nm 0) 45) (fx= (byte nm 1) 45)
-                                    (fx> (byte nm 2) 32)
-                                    (or (fx= (len nm) 3) (no-ws-bytes? nm 3 (len nm))))))
-               (cond
-                 ((not valid-nm?) (cons nil 0))
-                 ((or (has seen nm) (not (has vars nm)))
-                  (if (not has-fb)
-                    (cons nil 0)
-                    (let* ((rf (var-res-go fb 0 (len fb) vars seen (fx+ depth 1) r1 (strbuf-new 32)))
-                           (fv (car rf)) (r2 (cdr rf)))
-                      (if (or (null fv) (not (v14-var-calc-guard? depth 0 0 (fx+ (strbuf-len sb) (len fv)))))
-                        (cons nil 0)
-                        (var-res-go s (fx+ cl 1) n vars seen depth r2 (strbuf-push-str! sb fv))))))
-                 (t
-                  (let* ((raw-v (get vars nm))
-                         (seen1 (put seen nm t))
-                         (rv (var-res-go raw-v 0 (len raw-v) vars seen1 (fx+ depth 1) r1 (strbuf-new 32)))
-                         (vv0 (car rv))
-                         (r2 (cdr rv))
-                         (rf2
-                           (cond
-                             ((not (null vv0)) (cons vv0 r2))
-                             (has-fb
-                              (var-res-go fb 0 (len fb) vars seen (fx+ depth 1) r2 (strbuf-new 32)))
-                             (t (cons nil 0))))
-                         (vv (car rf2))
-                         (r3 (cdr rf2)))
-                    (if (or (null vv) (not (v14-var-calc-guard? depth 0 0 (fx+ (strbuf-len sb) (len vv)))))
-                      (cons nil 0)
-                      (var-res-go s (fx+ cl 1) n vars seen depth r3 (strbuf-push-str! sb vv)))))))))))
-      (t
-       (if (not (v14-var-calc-guard? depth 0 0 (fx+ (strbuf-len sb) 1)))
-         (cons nil 0)
-         (var-res-go s (fx+ i 1) n vars seen depth rem-exp (strbuf-push-byte! sb (byte s i)))))))
-
-  ;; Resolve nested CSS `var(--name, fallback)` against `vars`, failing closed to `""` on cycle/budget/overflow.
+  ;; Consolidated onto canonical browser.css_core/css-resolve-var (strict `--ident` check, fail-closed `""` on invalid var()).
   (def v14-resolve-var-bounded ((val str) (vars (map str str))) -> str
-    (if (fx< (bytes-find-byte val 0 40) 0)
-      (if (fx<= (len val) (V14-MAX-VAR-BYTES)) val "")
-      (let* ((r (var-res-go val 0 (len val) vars (map) 0 64 (strbuf-new (imin (fx+ (len val) 16) 512))))
-             (rv (car r)))
-        (if (null rv) "" rv))))
-
-  ;; --- Bounded CSS Math Evaluator: `calc()`, `min()`, `max()`, `clamp()` + `vw`/`vh`/`vmin`/`vmax` ---
-
-  (def- unit-end ((s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n)
-      i
-      (let ((b (byte s i)))
-        (if (or (fx= b 37) (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)))
-          (unit-end s (fx+ i 1) n)
-          i))))
-
-  (def- unit-to-px ((v f64) (u str) (base-px i64) (pct-ref i64) (root-px i64) (vw i64) (vh i64)) -> (pair bool f64)
     (cond
-      ((or (equal u "") (equal u "px")) (cons t v))
-      ((equal u "%") (cons t (f64/ (f64* v (f64 pct-ref)) 100.0)))
-      ((equal u "em") (cons t (f64* v (f64 base-px))))
-      ((equal u "rem") (cons t (f64* v (f64 root-px))))
-      ((equal u "vw") (cons t (f64/ (f64* v (f64 vw)) 100.0)))
-      ((equal u "vh") (cons t (f64/ (f64* v (f64 vh)) 100.0)))
-      ((equal u "vmin") (cons t (f64/ (f64* v (f64 (imin vw vh))) 100.0)))
-      ((equal u "vmax") (cons t (f64/ (f64* v (f64 (imax vw vh))) 100.0)))
-      ((equal u "pt") (cons t (f64* v 1.3333333333333333)))
-      ((equal u "ch") (cons t (f64* v (f64* (f64 base-px) 0.5))))
-      (t (cons nil 0.0))))
+      ((or (fx= (len val) 0) (fx> (len val) 512)) "")
+      ((fx< (bytes-find-byte val 0 40) 0) val)
+      (t
+       (let* ((p (string-find (bytes-ascii-downcase val) "var(" 0))
+              (a (if (fx>= p 0) (trim-l val (fx+ p 4) (len val)) -1))
+              (bad-var (and (fx>= a 0)
+                            (or (fx> (fx+ a 3) (len val))
+                                (not (equal (sub val a (fx+ a 2)) "--"))
+                                (let* ((cm (bytes-find-byte val (fx+ a 2) 44))
+                                       (cl (bytes-find-byte val (fx+ a 2) 41))
+                                       (en (if (and (fx>= cm 0) (or (fx< cl 0) (fx< cm cl))) cm cl))
+                                       (nm (if (fx> en (fx+ a 2)) (trim-s (sub val (fx+ a 2) en)) "")))
+                                  (or (fx< en 0) (fx= (len nm) 0) (fx>= (bytes-find-byte nm 0 32) 0) (fx>= (bytes-find-byte nm 0 9) 0)))))))
+         (if bad-var ""
+           (let ((r (css/css-resolve-var val vars)))
+             (if (or (fx> (len r) 512) (fx>= (string-find (bytes-ascii-downcase r) "var(" 0) 0)) "" r)))))))
 
-  ;; Split comma-separated argument list inside fn(...) at paren depth 0, capped at 16 args.
+  ;; --- Bounded CSS Math Evaluator (consolidated onto canonical browser.web_v17 `#74`) ---
   (def- split-args-go ((s str) (i i64) (end i64) (start i64) (d i64) (acc (list str)) (cnt i64)) -> (list str)
     (cond
-      ((fx> cnt 16) nil)
-      ((fx>= i end) (reverse (cons (trim-s (sub s start end)) acc)))
-      (t
-       (let ((b (byte s i)))
-         (cond
-           ((fx= b 40) (split-args-go s (fx+ i 1) end start (fx+ d 1) acc cnt))
-           ((fx= b 41) (split-args-go s (fx+ i 1) end start (if (fx> d 0) (fx- d 1) 0) acc cnt))
-           ((and (fx= b 44) (fx= d 0))
-            (split-args-go s (fx+ i 1) end (fx+ i 1) 0 (cons (trim-s (sub s start i)) acc) (fx+ cnt 1)))
-           (t (split-args-go s (fx+ i 1) end start d acc cnt)))))))
+      ((or (fx>= i end) (fx>= cnt 16)) (reverse (cons (trim-s (sub s start end)) acc)))
+      ((fx= (byte s i) 40) (split-args-go s (fx+ i 1) end start (fx+ d 1) acc cnt))
+      ((fx= (byte s i) 41) (split-args-go s (fx+ i 1) end start (imax 0 (fx- d 1)) acc cnt))
+      ((and (fx= d 0) (fx= (byte s i) 44))
+       (split-args-go s (fx+ i 1) end (fx+ i 1) 0 (cons (trim-s (sub s start i)) acc) (fx+ cnt 1)))
+      (t (split-args-go s (fx+ i 1) end start d acc cnt))))
 
-  ;; Recursive-descent math expression parser returning (val . (next-pos . toks-used)); next-pos < 0 on error.
-  (def- math-eval-fn-args ((fn-kind i64) (args (list str)) (base-px i64) (pct-ref i64) (root-px i64)
-                           (vw i64) (vh i64) (depth i64) (toks i64) (acc (list f64))) -> (pair (? f64) i64)
-    (if (null args)
-      (let ((vs (reverse acc)))
-        (cond
-          ((null vs) (cons nil toks))
-          ((fx= fn-kind 1) (cons (fold-min (cdr vs) (car vs)) toks))
-          ((fx= fn-kind 2) (cons (fold-max (cdr vs) (car vs)) toks))
-          ((and (fx= fn-kind 3) (fx= (len vs) 3))
-           (let* ((lo (car vs)) (mid (car (cdr vs))) (hi (car (cdr (cdr vs))))
-                  (c1 (if (f64< mid hi) mid hi))
-                  (c2 (if (f64> c1 lo) c1 lo)))
-             (cons c2 toks)))
-          (t (cons nil toks))))
-      (let* ((a (car args))
-             (r (math-add a 0 (len a) base-px pct-ref root-px vw vh (fx+ depth 1) (fx+ toks 1)))
-             (nxt (car (cdr r)))
-             (tk1 (cdr (cdr r))))
-        (if (or (fx< nxt 0) (not (fx= (trim-l a nxt (len a)) (len a))))
-          (cons nil tk1)
-          (math-eval-fn-args fn-kind (cdr args) base-px pct-ref root-px vw vh depth tk1 (cons (car r) acc))))))
-
-  (def- fold-min ((xs (list f64)) (m f64)) -> f64
-    (if (null xs) m (fold-min (cdr xs) (if (f64< (car xs) m) (car xs) m))))
-
-  (def- fold-max ((xs (list f64)) (m f64)) -> f64
-    (if (null xs) m (fold-max (cdr xs) (if (f64> (car xs) m) (car xs) m))))
-
-  ;; Parse math atom: parenthesized expr, unary +/-, calc(...), min(...), max(...), clamp(...), or num+unit.
-  (def- math-atom ((s str) (i0 i64) (n i64) (base-px i64) (pct-ref i64) (root-px i64)
-                   (vw i64) (vh i64) (depth i64) (toks i64)) -> (pair f64 (pair i64 i64))
-    (let ((i (trim-l s i0 n)) (tk1 (fx+ toks 1)))
-      (cond
-        ((or (fx>= i n) (not (v14-var-calc-guard? 0 depth tk1 n))) (cons 0.0 (cons -1 tk1)))
-        ((fx= (byte s i) 40)
-         (let* ((r (math-add s (fx+ i 1) n base-px pct-ref root-px vw vh (fx+ depth 1) tk1))
-                (p1 (car (cdr r))) (tk2 (cdr (cdr r)))
-                (j (if (fx< p1 0) -1 (trim-l s p1 n))))
-           (if (or (fx< j 0) (fx>= j n) (not (fx= (byte s j) 41)))
-             (cons 0.0 (cons -1 tk2))
-             (cons (car r) (cons (fx+ j 1) tk2)))))
-        ((fx= (byte s i) 45)
-         (let ((r (math-atom s (fx+ i 1) n base-px pct-ref root-px vw vh (fx+ depth 1) tk1)))
-           (if (fx< (car (cdr r)) 0) r (cons (f64- 0.0 (car r)) (cdr r)))))
-        ((fx= (byte s i) 43)
-         (math-atom s (fx+ i 1) n base-px pct-ref root-px vw vh (fx+ depth 1) tk1))
-        ((starts-ci? s i n "calc(")
-         (math-atom s (fx+ i 4) n base-px pct-ref root-px vw vh (fx+ depth 1) tk1))
-        ((or (starts-ci? s i n "min(") (starts-ci? s i n "max(") (starts-ci? s i n "clamp("))
-         (let* ((fk (cond ((starts-ci? s i n "min(") 1) ((starts-ci? s i n "max(") 2) (t 3)))
-                (open-p (fx+ i (if (fx= fk 3) 5 3)))
-                (cl (match-paren s (fx+ open-p 1) n 0)))
-           (if (fx< cl 0)
-             (cons 0.0 (cons -1 tk1))
-             (let* ((args (split-args-go s (fx+ open-p 1) cl (fx+ open-p 1) 0 nil 1))
-                    (ev (if (null args) (cons nil tk1)
-                          (math-eval-fn-args fk args base-px pct-ref root-px vw vh depth tk1 nil)))
-                    (ev-v (car ev)))
-               (if (null ev-v)
-                 (cons 0.0 (cons -1 (cdr ev)))
-                 (cons ev-v (cons (fx+ cl 1) (cdr ev))))))))
-        (t
-         (let* ((ip (dec-int s i n 0.0)) (j0 (cdr ip))
-                (fp (if (and (fx< j0 n) (fx= (byte s j0) 46)) (dec-frac s (fx+ j0 1) n 0.1 0.0) (cons 0.0 j0)))
-                (j1 (cdr fp))
-                (has-d (or (fx> j0 i) (and (fx< j0 n) (fx= (byte s j0) 46) (fx> j1 (fx+ j0 1))))))
-           (if (not has-d)
-             (cons 0.0 (cons -1 tk1))
-             (let* ((ue (unit-end s j1 n))
-                    (u (bytes-ascii-downcase (sub s j1 ue)))
-                    (cv (unit-to-px (f64+ (car ip) (car fp)) u base-px pct-ref root-px vw vh)))
-               (if (not (car cv))
-                 (cons 0.0 (cons -1 tk1))
-                 (cons (cdr cv) (cons ue tk1))))))))))
-
-  (def- math-mul-tail ((s str) (lhs f64) (i0 i64) (n i64) (base-px i64) (pct-ref i64) (root-px i64)
-                       (vw i64) (vh i64) (depth i64) (toks i64)) -> (pair f64 (pair i64 i64))
-    (let ((i (trim-l s i0 n)))
-      (if (or (fx>= i n) (not (v14-var-calc-guard? 0 depth toks n)))
-        (cons lhs (cons i toks))
-        (let ((b (byte s i)))
-          (if (or (fx= b 42) (fx= b 47))
-            (let* ((rhs (math-atom s (fx+ i 1) n base-px pct-ref root-px vw vh depth (fx+ toks 1)))
-                   (p1 (car (cdr rhs))) (tk1 (cdr (cdr rhs))))
-              (if (fx< p1 0)
-                (cons 0.0 (cons -1 tk1))
-                (let* ((rv (car rhs)) (ab (if (f64< rv 0.0) (f64- 0.0 rv) rv)))
-                  (if (and (fx= b 47) (f64< ab 0.000001))
-                    (cons 0.0 (cons -1 tk1))
-                    (let ((nv (if (fx= b 42) (f64* lhs rv) (f64/ lhs rv))))
-                      (math-mul-tail s nv p1 n base-px pct-ref root-px vw vh depth tk1))))))
-            (cons lhs (cons i toks)))))))
-
-  (def- math-mul ((s str) (i i64) (n i64) (base-px i64) (pct-ref i64) (root-px i64)
-                  (vw i64) (vh i64) (depth i64) (toks i64)) -> (pair f64 (pair i64 i64))
-    (let ((lhs (math-atom s i n base-px pct-ref root-px vw vh depth toks)))
-      (if (fx< (car (cdr lhs)) 0) lhs
-        (math-mul-tail s (car lhs) (car (cdr lhs)) n base-px pct-ref root-px vw vh depth (cdr (cdr lhs))))))
-
-  (def- math-add-tail ((s str) (lhs f64) (i0 i64) (n i64) (base-px i64) (pct-ref i64) (root-px i64)
-                       (vw i64) (vh i64) (depth i64) (toks i64)) -> (pair f64 (pair i64 i64))
-    (let ((i (trim-l s i0 n)))
-      (if (or (fx>= i n) (not (v14-var-calc-guard? 0 depth toks n)))
-        (cons lhs (cons i toks))
-        (let ((b (byte s i)))
-          (if (or (fx= b 43) (fx= b 45))
-            (let* ((rhs (math-mul s (fx+ i 1) n base-px pct-ref root-px vw vh depth (fx+ toks 1)))
-                   (p1 (car (cdr rhs))) (tk1 (cdr (cdr rhs))))
-              (if (fx< p1 0)
-                (cons 0.0 (cons -1 tk1))
-                (let ((nv (if (fx= b 43) (f64+ lhs (car rhs)) (f64- lhs (car rhs)))))
-                  (math-add-tail s nv p1 n base-px pct-ref root-px vw vh depth tk1))))
-            (cons lhs (cons i toks)))))))
-
-  (def- math-add ((s str) (i i64) (n i64) (base-px i64) (pct-ref i64) (root-px i64)
-                  (vw i64) (vh i64) (depth i64) (toks i64)) -> (pair f64 (pair i64 i64))
-    (let ((lhs (math-mul s i n base-px pct-ref root-px vw vh depth toks)))
-      (if (fx< (car (cdr lhs)) 0) lhs
-        (math-add-tail s (car lhs) (car (cdr lhs)) n base-px pct-ref root-px vw vh depth (cdr (cdr lhs))))))
-
-  ;; Evaluate CSS math function (`calc(...)`, `min(...)`, `max(...)`, `clamp(...)`) to integer CSS px,
-  ;; or `dflt` on syntax/budget/div-by-zero error (fail-closed, clamped to [-1000000, 1000000]).
   (def v14-eval-math-px ((raw str) (base-px i64) (pct-ref i64) (root-px i64) (vw i64) (vh i64) (dflt i64)) -> i64
-    (let* ((s (trim-s raw))
-           (n (len s)))
-      (cond
-        ((or (fx= n 0) (not (v14-var-calc-guard? 0 0 0 n))) dflt)
-        ((not (or (starts-ci? s 0 n "calc(") (starts-ci? s 0 n "min(")
-                  (starts-ci? s 0 n "max(") (starts-ci? s 0 n "clamp(")))
-         dflt)
-        (t
-         (let* ((r (math-add s 0 n base-px pct-ref root-px vw vh 0 0))
-                (p1 (car (cdr r))) (v (car r)))
-           (if (or (fx< p1 0) (not (fx= (trim-l s p1 n) n)) (not (f64= v v)))
-             dflt
-             (let ((cv (cond ((f64< v -1000000.0) -1000000) ((f64> v 1000000.0) 1000000) (t (f64->int v)))))
-               (clampi cv -1000000 1000000))))))))
+    (let ((x (w17/v17-eval-css-len-px raw vw vh pct-ref base-px root-px nil -65536 65536)))
+      (if (fx= x (w17/CSS-MATH-NONE)) dflt x)))
 
-  ;; --- Bounded CSS `transform` (`translate`, `translateX`, `translateY`, `scale`, `scaleX`, `scaleY`) ---
-
-  ;; Parse a single translation token into `(is-pct? . value)` (px in [-4096, 4096] or % in [-400, 400]).
+  ;; --- Bounded CSS `transform` (Diet Wave 7 compact integer css/css-milli + web_v17 parser) ---
   (def- parse-trans-tok ((tok str)) -> (pair bool i64)
-    (let* ((s (trim-s tok)) (n (len s)))
-      (if (fx= n 0)
-        (cons nil 0)
-        (let* ((is-pct (and (fx> n 1) (fx= (byte s (fx- n 1)) 37)))
-               (is-px (and (fx> n 2) (equal (bytes-ascii-downcase (sub s (fx- n 2) n)) "px")))
-               (num-s (cond (is-pct (sub s 0 (fx- n 1))) (is-px (sub s 0 (fx- n 2))) (t s)))
-               (pr (v14-parse-f64-simple num-s)))
-          (if (not (car pr))
-            (cons nil 0)
-            (let* ((fv (cdr pr))
-                   (lim (if is-pct 400.0 4096.0))
-                   (iv (cond ((f64< fv (f64- 0.0 lim)) (f64->int (f64- 0.0 lim)))
-                             ((f64> fv lim) (f64->int lim))
-                             (t (f64->int fv)))))
-              (cons is-pct (if is-pct (clampi iv -400 400) (clampi iv -4096 4096)))))))))
+    (let* ((s (trim-s tok)) (n (len s)) (pct? (and (fx> n 1) (fx= (byte s (fx- n 1)) 37))))
+      (if pct?
+        (let ((v (w17/v17-eval-css-len-px s 100 100 100 16 16 nil -400 400)))
+          (cons t (if (fx= v (w17/CSS-MATH-NONE)) 0 v)))
+        (let ((v (w17/v17-eval-css-len-px s 100 100 100 16 16 nil -4096 4096)))
+          (cons nil (if (fx= v (w17/CSS-MATH-NONE)) 0 v))))))
 
-  ;; Parse a single scale factor (e.g. `1.15` or `115%`) into clamped integer percent [25, 400].
   (def- parse-scale-pct ((tok str)) -> i64
-    (let* ((s (trim-s tok)) (n (len s)))
-      (if (fx= n 0)
-        100
-        (let* ((is-pct (and (fx> n 1) (fx= (byte s (fx- n 1)) 37)))
-               (pr (v14-parse-f64-simple (if is-pct (sub s 0 (fx- n 1)) s))))
-          (if (not (car pr))
-            100
-            (let* ((fv (if is-pct (cdr pr) (f64* (cdr pr) 100.0)))
-                   (iv (cond ((f64< fv 25.0) 25) ((f64> fv 400.0) 400) (t (f64->int fv)))))
-              (clampi iv 25 400)))))))
+    (let* ((s (trim-s tok)) (n (len s)) (m (css/css-milli s)))
+      (if (or (fx= n 0) (fx<= m 0)) 100
+        (clampi (if (fx= (byte s (fx- n 1)) 37) (fx/ m 1000) (fx/ m 10)) 25 400))))
 
-  ;; Scan transform function list in s[i, n) accumulating pixel + percent translations and scale (capped at 16 ops).
   (def- parse-trans-go ((s str) (i i64) (n i64) (tx i64) (ty i64) (txp i64) (typ i64) (sx i64) (sy i64) (ops i64)) -> Transform2D
     (let ((j (trim-l s i n)))
       (if (or (fx>= j n) (fx>= ops 16))
         (let ((ctx (clampi tx -4096 4096)) (cty (clampi ty -4096 4096))
               (csx (clampi sx 25 400)) (csy (clampi sy 25 400)))
-          (if (and (v14-transform-sticky-guard? ctx cty csx 0)
-                   (v14-transform-sticky-guard? ctx cty csy 0))
+          (if (and (v14-transform-sticky-guard? ctx cty csx 0) (v14-transform-sticky-guard? ctx cty csy 0))
             (make-transform2d ctx cty csx csy (clampi txp -400 400) (clampi typ -400 400))
             (v14-identity-transform)))
-        (let ((op (bytes-find-byte s j 40)))
-          (if (fx< op 0)
+        (let* ((op (bytes-find-byte s j 40)) (cl (if (fx< op 0) -1 (match-paren s (fx+ op 1) n 0))))
+          (if (fx< cl 0)
             (parse-trans-go s n n tx ty txp typ sx sy ops)
-            (let ((cl (match-paren s (fx+ op 1) n 0)))
-              (if (fx< cl 0)
-                (parse-trans-go s n n tx ty txp typ sx sy ops)
-                (let* ((fn-nm (bytes-ascii-downcase (trim-s (sub s j op))))
-                       (args (split-args-go s (fx+ op 1) cl (fx+ op 1) 0 nil 1))
-                       (a0 (if (null args) "" (car args)))
-                       (a1 (if (or (null args) (null (cdr args))) "" (car (cdr args)))))
-                  (cond
-                    ((equal fn-nm "translate")
-                     (let* ((dx (parse-trans-tok a0))
-                            (dy (if (fx> (len a1) 0) (parse-trans-tok a1) (cons nil 0)))
-                            (tx1 (if (car dx) tx (clampi (fx+ tx (cdr dx)) -4096 4096)))
-                            (txp1 (if (car dx) (clampi (fx+ txp (cdr dx)) -400 400) txp))
-                            (ty1 (if (car dy) ty (clampi (fx+ ty (cdr dy)) -4096 4096)))
-                            (typ1 (if (car dy) (clampi (fx+ typ (cdr dy)) -400 400) typ)))
-                       (parse-trans-go s (fx+ cl 1) n tx1 ty1 txp1 typ1 sx sy (fx+ ops 1))))
-                    ((equal fn-nm "translatex")
-                     (let ((dx (parse-trans-tok a0)))
-                       (parse-trans-go s (fx+ cl 1) n (if (car dx) tx (clampi (fx+ tx (cdr dx)) -4096 4096)) ty
-                                       (if (car dx) (clampi (fx+ txp (cdr dx)) -400 400) txp) typ sx sy (fx+ ops 1))))
-                    ((equal fn-nm "translatey")
-                     (let ((dy (parse-trans-tok a0)))
-                       (parse-trans-go s (fx+ cl 1) n tx (if (car dy) ty (clampi (fx+ ty (cdr dy)) -4096 4096))
-                                       txp (if (car dy) (clampi (fx+ typ (cdr dy)) -400 400) typ) sx sy (fx+ ops 1))))
-                    ((equal fn-nm "scale")
-                     (let* ((nsx (parse-scale-pct a0))
-                            (nsy (if (fx> (len a1) 0) (parse-scale-pct a1) nsx)))
-                       (parse-trans-go s (fx+ cl 1) n tx ty txp typ
-                                       (clampi (fx/ (fx* sx nsx) 100) 25 400)
-                                       (clampi (fx/ (fx* sy nsy) 100) 25 400) (fx+ ops 1))))
-                    ((equal fn-nm "scalex")
-                     (parse-trans-go s (fx+ cl 1) n tx ty txp typ
-                                     (clampi (fx/ (fx* sx (parse-scale-pct a0)) 100) 25 400) sy (fx+ ops 1)))
-                    ((equal fn-nm "scaley")
-                     (parse-trans-go s (fx+ cl 1) n tx ty txp typ sx
-                                     (clampi (fx/ (fx* sy (parse-scale-pct a0)) 100) 25 400) (fx+ ops 1)))
-                    (t (parse-trans-go s (fx+ cl 1) n tx ty txp typ sx sy (fx+ ops 1))))))))))))
+            (let* ((fnm (bytes-ascii-downcase (trim-s (sub s j op))))
+                   (args (split-args-go s (fx+ op 1) cl (fx+ op 1) 0 nil 1))
+                   (a0 (if (null args) "" (car args)))
+                   (a1 (if (or (null args) (null (cdr args))) "" (car (cdr args))))
+                   (is-tx (or (equal fnm "translate") (equal fnm "translatex")))
+                   (is-ty (or (equal fnm "translate") (equal fnm "translatey")))
+                   (is-sx (or (equal fnm "scale") (equal fnm "scalex")))
+                   (is-sy (or (equal fnm "scale") (equal fnm "scaley")))
+                   (dx (if is-tx (parse-trans-tok a0) (cons nil 0)))
+                   (dy (cond ((equal fnm "translatey") (parse-trans-tok a0))
+                             ((and (equal fnm "translate") (fx> (len a1) 0)) (parse-trans-tok a1))
+                             (t (cons nil 0))))
+                   (tx1 (if (or (not is-tx) (car dx)) tx (clampi (fx+ tx (cdr dx)) -4096 4096)))
+                   (txp1 (if (and is-tx (car dx)) (clampi (fx+ txp (cdr dx)) -400 400) txp))
+                   (ty1 (if (or (not is-ty) (car dy)) ty (clampi (fx+ ty (cdr dy)) -4096 4096)))
+                   (typ1 (if (and is-ty (car dy)) (clampi (fx+ typ (cdr dy)) -400 400) typ))
+                   (nsx (if is-sx (parse-scale-pct a0) 100))
+                   (nsy (cond ((equal fnm "scaley") (parse-scale-pct a0))
+                              ((equal fnm "scale") (if (fx> (len a1) 0) (parse-scale-pct a1) nsx))
+                              (t 100))))
+              (parse-trans-go s (fx+ cl 1) n tx1 ty1 txp1 typ1
+                              (clampi (fx/ (fx* sx nsx) 100) 25 400)
+                              (clampi (fx/ (fx* sy nsy) 100) 25 400) (fx+ ops 1))))))))
 
   ;; Parse CSS `transform` value into a verified bounded Transform2D (preserving % translations for box-relative resolution).
   (def v14-parse-transform ((raw str) (ref-w i64) (ref-h i64)) -> Transform2D
@@ -588,44 +315,36 @@
   ;; --- HTML5 Form Controls V14: `<progress>`, `<meter>`, radio groups, keyboard toggle ---
 
   ;; Compute `<progress value max>` percentage 0..100, or -1 for indeterminate (NaN/Inf-proof).
+  ;; Compute `<progress>` fill percent [0, 100] (-1 = indeterminate) via bounded integer css/css-milli.
   (def v14-progress-pct ((val-s str) (max-s str)) -> i64
-    (let ((vp (v14-parse-f64-simple val-s)))
-      (if (not (car vp))
-        -1
-        (let* ((mp (v14-parse-f64-simple max-s))
-               (mx (if (and (car mp) (f64> (cdr mp) 0.0)) (cdr mp) 1.0))
-               (v0 (cdr vp))
-               (v (cond ((f64< v0 0.0) 0.0) ((f64> v0 mx) mx) (t v0)))
-               (ratio (f64/ v mx))
-               (scaled (if (not (f64= ratio ratio)) 0.0 (f64+ (f64* ratio 100.0) 0.5)))
-               (cl (cond ((f64< scaled 0.0) 0.0) ((f64> scaled 100.0) 100.0) (t scaled))))
-          (clampi (f64->int cl) 0 100)))))
+    (let* ((vs0 (trim-s val-s)) (vn (len vs0)) (ms0 (trim-s max-s)) (mn (len ms0)))
+      (if (or (fx= vn 0) (fx> vn 24) (fx> mn 24)) -1
+        (let* ((vm (css/css-milli vs0))
+               (mm (if (fx= mn 0) 1000 (let ((x (css/css-milli ms0))) (if (fx> x 0) x 1000)))))
+          (clampi (fx/ (fx* (imax 0 vm) 100) mm) 0 100)))))
 
-  ;; Compute `<meter value min max low high optimum>` -> `(pair pct fill-rgba)` (NaN/Inf-proof, overflow-safe).
+  ;; Compute `<meter>` `(pct . color-rgba)` via bounded integer css/css-milli (emerald/amber/rose).
   (def v14-meter-info ((val-s str) (min-s str) (max-s str) (low-s str) (high-s str) (opt-s str)) -> (pair i64 i64)
-    (let* ((mnp (v14-parse-f64-simple min-s)) (mn (if (car mnp) (cdr mnp) 0.0))
-           (mxp (v14-parse-f64-simple max-s)) (mx0 (if (car mxp) (cdr mxp) 1.0))
-           (mx (if (f64> mx0 mn) mx0 (f64+ mn 1.0)))
-           (span (f64- mx mn))
-           (vp (v14-parse-f64-simple val-s))
-           (v0 (if (car vp) (cdr vp) mn))
-           (v (cond ((f64< v0 mn) mn) ((f64> v0 mx) mx) (t v0)))
-           (ratio (if (or (not (f64= span span)) (not (f64> span 0.0))) 0.0 (f64/ (f64- v mn) span)))
-           (scaled (if (not (f64= ratio ratio)) 0.0 (f64+ (f64* ratio 100.0) 0.5)))
-           (cl (cond ((f64< scaled 0.0) 0.0) ((f64> scaled 100.0) 100.0) (t scaled)))
-           (pct (clampi (f64->int cl) 0 100))
-           (lp (v14-parse-f64-simple low-s)) (hp (v14-parse-f64-simple high-s)) (op (v14-parse-f64-simple opt-s))
-           (lo (if (car lp) (cdr lp) mn)) (hi (if (car hp) (cdr hp) mx))
-           (opt (if (car op) (cdr op) (f64+ mn (f64* span 0.5))))
-           ;; Region classification per HTML5 meter spec: 0=optimal (emerald), 1=suboptimal (amber), 2=critical (rose).
-           (v-reg (cond ((and (car lp) (f64< v lo)) 0) ((and (car hp) (f64> v hi)) 2) (t 1)))
-           (o-reg (cond ((and (car lp) (f64< opt lo)) 0) ((and (car hp) (f64> opt hi)) 2) (t 1)))
-           (dist (let ((d (fx- v-reg o-reg))) (if (fx< d 0) (fx- 0 d) d)))
-           (col (cond ((fx= dist 0) 280592895) ((fx= dist 1) 4120775679) (t 4014228735))))
-      (cons pct col)))
+    (let* ((v0 (trim-s val-s)) (mn0 (trim-s min-s)) (mx0s (trim-s max-s))
+           (lo0 (trim-s low-s)) (hi0 (trim-s high-s)) (op0 (trim-s opt-s)))
+      (if (or (fx> (len v0) 24) (fx> (len mn0) 24) (fx> (len mx0s) 24))
+        (cons 0 280592895)
+        (let* ((mn (if (fx= (len mn0) 0) 0 (css/css-milli mn0)))
+               (mx0 (if (fx= (len mx0s) 0) 1000 (css/css-milli mx0s)))
+               (mx (if (fx> mx0 mn) mx0 (fx+ mn 1000)))
+               (v (clampi (css/css-milli v0) mn mx))
+               (pct (clampi (fx/ (fx* (fx- v mn) 100) (fx- mx mn)) 0 100))
+               (has-lo (and (fx> (len lo0) 0) (fx<= (len lo0) 24))) (lo (if has-lo (clampi (css/css-milli lo0) mn mx) mn))
+               (has-hi (and (fx> (len hi0) 0) (fx<= (len hi0) 24))) (hi (if has-hi (clampi (css/css-milli hi0) lo mx) mx))
+               (has-op (and (fx> (len op0) 0) (fx<= (len op0) 24))) (op (if has-op (clampi (css/css-milli op0) mn mx) (fx/ (fx+ mn mx) 2)))
+               (in-lo (and has-lo (fx< v lo))) (in-hi (and has-hi (fx> v hi)))
+               (op-lo (and has-lo (fx< op lo))) (op-hi (and has-hi (fx> op hi)))
+               (col (cond
+                      ((or (and op-lo in-hi) (and op-hi in-lo)) 4014228735)
+                      ((or (and (not op-lo) (not op-hi) (or in-lo in-hi)) (and op-lo (not in-lo)) (and op-hi (not in-hi))) 4119918079)
+                      (t 280592895))))
+          (cons pct col)))))
 
-  ;; Update `form-vals` when selecting a `<input type="radio">`: sets target-id to `"1"` and clears
-  ;; sibling radios (`(id . name)` pairs) sharing the same non-empty `group-name` to `"0"`.
   (def- radio-clear-go ((fvals (map str str)) (siblings (list (pair str str)))
                        (target-id str) (group-name str)) -> (map str str)
     (if (null siblings)

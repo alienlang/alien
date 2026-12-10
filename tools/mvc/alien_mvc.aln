@@ -671,7 +671,7 @@
     "ffi-write-i32" "ffi-write-i64" "ffi-write-i64-dec" "ffi-write-i64-vec" "ffi-write-leb128" "ffi-write-u8" "ffi-write-zigzag"
     "ffi-write-zigzag-array" "ffi-write-zigzag-from" "fixnump" "force" "format-program" "format-sexp" "funcall"
     "functionp" "futurep" "fx-" "fxand" "fxmod" "fxmulhi" "fxor" "fxshl" "fxshr" "fxxor" "get" "has" "hmac-sha256"
-    "i32-vec-add" "i32-vec-dot" "i32-vec-filter-range" "i32-vec-filter-sel" "i32-vec-from-list" "i32-vec-hist"
+    "i32-vec-add" "i32-vec-argon2-fill-block" "i32-vec-dot" "i32-vec-filter-range" "i32-vec-filter-sel" "i32-vec-from-list" "i32-vec-hist"
     "i32-vec-len" "i32-vec-make" "i32-vec-mask-range" "i32-vec-pack-cond" "i32-vec-ref" "i32-vec-set" "i32-vec-sum"
     "i32-vecp" "i64-clz" "i64-ctz" "i64-popcnt" "i64-vec-count-distinct-sel" "i64-vec-ecc" "i64-vec-from-list" "i64-vec-hash-sum" "i64-vec-len" "i64-vec-make" "i64-vec-ntt" "i64-vec-pqmul"
     "i64-vec-radix-part8" "i64-vec-ref" "i64-vec-set" "i64-vec-sum" "i64-vecp" "int" "integerp" "len" "length"

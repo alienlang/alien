@@ -617,7 +617,8 @@
     (let* ((c (fxengine-cfg e)) (dm (fxconfig-dim c)) (nt (fxconfig-ntxt c)) (ni (fxengine-nimg e))
            (S (fxengine-seq e)) (mlp (fxconfig-mlp c)) (wc (fx+ dm mlp)) (p (cat "s" (str i) ".")) (w (wmap e))
            (ns (fxconfig-single c)) (N (fxengine-buf e "N")) (cb (fxengine-buf e "CAT")) (d3 (fx* 3 dm))
-           (last (fx= i (fx- ns 1))) (r0 (if last nt 0)) (rows (if last ni S)) (par (dual-stream-p e)))
+           (last (fx= i (fx- ns 1))) (r0 (if last nt 0)) (rows (if last ni S))
+           (par (and (dual-stream-p e) (fx<= S 2048))))
       ;; The last block's text rows only feed attention keys/values: its MLP and proj_out run on image rows.
       (if par (call! sess (list "FX_STREAM_FORK")) nil)
       (lin! sess e (cat p "qkv") "bias" (po N 0) dm (po (fxengine-buf e "QKV") 0) d3 S d3 dm)
