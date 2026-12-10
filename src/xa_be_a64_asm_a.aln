@@ -1331,7 +1331,8 @@
                    (dlo (if dfwd d0 d1))
                    (sq (if (fx= (mod slo 8) 0) (/ slo 8) 999))
                    (dq (if (fx= (mod dlo 8) 0) (/ dlo 8) 999)))
-              (if (and (fx>= sq -64) (fx<= sq 63) (fx>= dq -64) (fx<= dq 63))
+              (if (and (fx>= sq -64) (fx<= sq 63) (fx>= dq -64) (fx<= dq 63)
+                       (or (not (fx= (nth 3 m1) 28)) (fx>= dlo 232)))
                 (let* ((lr0 (if sfwd 16 17)) (lr1 (if sfwd 17 16))
                        (sr0 (if dfwd 16 17)) (sr1 (if dfwd 17 16)))
                   (cons tail (list (list 'ldp-off lr0 lr1 (nth 3 m0) sq)
@@ -1502,7 +1503,7 @@
            (xa-be-a64-peep-fpinit-find (cdr xs) off (fx- fuel 1) wm1 (cons ins pref-rev))))
         (t nil)))))
 
-;; Fold straight-line dead nil-init `stp-off` halves (`x16` at `[x29, off]`, `off != -8`) directly with a subsequent
+;; Fold straight-line dead nil-init `stp-off` halves (`x16` at `[x29, off]`, `off < -8`) directly with a subsequent
 ;; `stur-x`/`str-x rv, [x29, off]`, eliminating redundant prologue argument-spill stores before the first branch/call.
 (def- xa-be-a64-peep-fold-dead-fp-init (xs acc)
   (if (null xs)
@@ -1524,12 +1525,12 @@
                 (q (nth 4 ins))
                 (o1 (fx* q 8))
                 (o2 (fx+ o1 8))
-                (h1 (if (and (fx= rt1 16) (not (fx= o1 -8)))
+                (h1 (if (and (fx= rt1 16) (fx< o1 -8))
                       (xa-be-a64-peep-fpinit-find r1 o1 16 (map) nil)
                       nil))
                 (rt1n (if (null h1) rt1 (car h1)))
                 (r1a (if (null h1) r1 (cdr h1)))
-                (h2 (if (and (fx= rt2 16) (not (fx= o2 -8)))
+                (h2 (if (and (fx= rt2 16) (fx< o2 -8))
                       (xa-be-a64-peep-fpinit-find r1a o2 16 (map) nil)
                       nil))
                 (rt2n (if (null h2) rt2 (car h2)))
