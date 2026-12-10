@@ -1614,7 +1614,7 @@ fun xaAcrClParkIoSwitchForm(): Any? {
         ),
         listOf("store", "i64", listOf("i64->ptr", "w"), 88L, "next"),
         listOf("store", "i64", listOf("i64->ptr", "w"), 96L, listOf("-", "w", 64L)),
-        listOf("store", "i64", listOf("i64->ptr", "w"), 120L, listOf("+", "streak", 1L)),
+        listOf("store-rel", "i64", listOf("i64->ptr", "w"), 120L, listOf("+", "streak", 1L)),
         listOf("set!", "handed", 1L),
         listOf(
             "call-void",
@@ -1654,19 +1654,40 @@ fun xaAcrClParkIoSwitchForm(): Any? {
 }
 
 // Build the direct actor -> actor I/O handoff + empty-queue inline non-blocking epoll shard poll for rt_acr_park_wait_io.
-// Checks w+8 FIRST; if local queues (w+8, w+80, Split Chase-Lev) are all empty, runs ONE inline non-blocking shard
-// poll (skipping the redundant poll in rt_acr_worker_entry via stc+128080 if empty) to eliminate actor -> sched_tc ->
-// actor double wrgsbase without adding syscalls or delaying newly accepted actors in w+80.
+// Allows up to 63 consecutive direct handoffs when the worker has no active actor timers (15 when timers exist).
+// When local queues (w+8, w+80, Split Chase-Lev) are all empty, polls the own shard with take_first=1 so the first
+// woken actor switches directly without a push/pop round-trip on w+8 or a peer-wake fence on single-event batches.
 fun xaAcrClParkIoHandoffForm(): Any? {
     return listOf(
-        "let",
-        listOf(listOf("stc", "i64", listOf("load", "i64", listOf("i64->ptr", "w"), 48L))),
+        "let*",
+        listOf(
+            listOf("stc", "i64", listOf("load", "i64", listOf("i64->ptr", "w"), 48L)),
+            listOf("th0", "i64", listOf("load-acq", "i64", listOf("i64->ptr", "w"), 24L)),
+            listOf(
+                "slim",
+                "i64",
+                listOf(
+                    "if",
+                    listOf(
+                        "or",
+                        listOf("!=", listOf("load", "i64", listOf("i64->ptr", listOf("+", "stc", 126472L)), 0L), 0L),
+                        listOf(
+                            "and",
+                            listOf("!=", "th0", 0L),
+                            listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", "th0"), 0L), 0L)
+                        )
+                    ),
+                    15L,
+                    63L
+                )
+            )
+        ),
         listOf(
             "if",
             listOf(
                 "and",
                 listOf("==", listOf("load", "i64", listOf("i64->ptr", "w"), 184L), 0L),
-                listOf("<", "streak", 15L),
+                listOf("<", "streak", "slim"),
                 listOf("==", listOf("load", "i64", listOf("i64->ptr", "act"), 144L), 0L)
             ),
             listOf(
@@ -1692,16 +1713,74 @@ fun xaAcrClParkIoHandoffForm(): Any? {
                             ),
                             listOf(
                                 "progn",
-                                listOf("call-void", "rt_acr_reactor_poll_shard", "w", 0L, 0L, 0L, 0L),
+                                listOf("store", "i64", listOf("i64->ptr", "oa_p"), 0L, 0L),
+                                listOf("call-void", "rt_acr_reactor_poll_shard", "w", 0L, 0L, 1L, "oa_p"),
                                 listOf(
-                                    "if",
-                                    listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", "act"), 216L), 0L),
-                                    listOf("continue")
-                                ),
-                                listOf(
-                                    "if",
-                                    listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", "w"), 8L), 0L),
-                                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "stc", 128080L)), 0L, 1L)
+                                    "let",
+                                    listOf(listOf("next", "i64", listOf("load", "i64", listOf("i64->ptr", "oa_p"), 0L))),
+                                    listOf(
+                                        "if",
+                                        listOf("!=", "next", 0L),
+                                        listOf(
+                                            "if",
+                                            listOf(
+                                                "and",
+                                                listOf("!=", "next", "act"),
+                                                listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", "act"), 216L), 0L),
+                                                listOf("!=", listOf("load", "i64", listOf("i64->ptr", "next"), 24L), 0L),
+                                                listOf("!=", listOf("load", "i64", listOf("i64->ptr", "next"), 32L), 0L)
+                                            ),
+                                            listOf(
+                                                "progn",
+                                                listOf(
+                                                    "if",
+                                                    listOf("!=", listOf("xchg", "i64", listOf("i64->ptr", "w"), 0L, 1L), 0L),
+                                                    listOf("call-void", "rt_spin_lock", "w")
+                                                ),
+                                                listOf(
+                                                    "if",
+                                                    listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", "act"), 216L), 0L),
+                                                    listOf(
+                                                        "progn",
+                                                        listOf("store", "i64", listOf("i64->ptr", "next"), 16L, 0L),
+                                                        listOf("call-void", "rt_acr_runq_push_locked", "w", "next"),
+                                                        listOf("store-rel", "i64", listOf("i64->ptr", "w"), 0L, 0L),
+                                                        listOf("continue")
+                                                    )
+                                                ),
+                                                xaAcrClParkIoSwitchForm()
+                                            ),
+                                            listOf(
+                                                "progn",
+                                                listOf(
+                                                    "if",
+                                                    listOf("!=", listOf("xchg", "i64", listOf("i64->ptr", "w"), 0L, 1L), 0L),
+                                                    listOf("call-void", "rt_spin_lock", "w")
+                                                ),
+                                                listOf("store", "i64", listOf("i64->ptr", "next"), 16L, 0L),
+                                                listOf("call-void", "rt_acr_runq_push_locked", "w", "next"),
+                                                listOf("store-rel", "i64", listOf("i64->ptr", "w"), 0L, 0L),
+                                                listOf(
+                                                    "if",
+                                                    listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", "act"), 216L), 0L),
+                                                    listOf("continue")
+                                                )
+                                            )
+                                        ),
+                                        listOf(
+                                            "progn",
+                                            listOf(
+                                                "if",
+                                                listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", "act"), 216L), 0L),
+                                                listOf("continue")
+                                            ),
+                                            listOf(
+                                                "if",
+                                                listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", "w"), 8L), 0L),
+                                                listOf("store", "i64", listOf("i64->ptr", listOf("+", "stc", 128080L)), 0L, 1L)
+                                            )
+                                        )
+                                    )
                                 )
                             )
                         )
@@ -1709,7 +1788,11 @@ fun xaAcrClParkIoHandoffForm(): Any? {
                 ),
                 listOf(
                     "if",
-                    listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", "w"), 8L), 0L),
+                    listOf(
+                        "and",
+                        listOf("==", "handed", 0L),
+                        listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", "w"), 8L), 0L)
+                    ),
                     listOf(
                         "progn",
                         listOf(

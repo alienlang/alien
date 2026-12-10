@@ -3709,6 +3709,7 @@ xa_acr_rt_core_io_wake_batch() ->
                 [
                     [warr, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_workers_ptr"]], 0]],
                     [wid, i64, [load, i64, ['i64->ptr', w], 72]],
+                    [self_act, i64, [load, i64, ['i64->ptr', ['+', ['tc-load', base], 122888]], 0]],
                     [first_act, i64, 0],
                     [pushed_w, i64, 0],
                     [cur, i64, wlist],
@@ -3724,35 +3725,40 @@ xa_acr_rt_core_io_wake_batch() ->
                         [[nxt, i64, [load, i64, ['i64->ptr', cur], 0]], [act, i64, [load, i64, ['i64->ptr', cur], 40]]],
                         [
                             'if',
+                            ['and', ['!=', act, 0], ['==', act, self_act]],
+                            [progn, ['store-rel', i64, ['i64->ptr', act], 216, 1], ['store-rel', i64, ['i64->ptr', cur], 56, 1]],
                             [
-                                'and',
-                                ['!=', act, 0],
-                                ['==', ['load-acq', i64, ['i64->ptr', act], 8], wid],
-                                ['==', [load, i64, ['i64->ptr', act], 16], 5]
-                            ],
-                            [
-                                'let',
-                                [[take, i64, ['if', ['and', ['==', first_act, 0], ['!=', take_first, 0]], 1, 0]]],
-                                ['store-rel', i64, ['i64->ptr', cur], 56, 1],
-                                [store, i64, ['i64->ptr', act], 128, 1],
-                                [store, i64, ['i64->ptr', act], 16, take],
+                                'if',
                                 [
-                                    'if',
-                                    ['!=', take, 0],
-                                    ['set!', first_act, act],
-                                    [progn, ['call-void', "rt_acr_runq_push_locked", w, act], ['set!', pushed_w, 1]]
-                                ]
-                            ],
-                            [
-                                progn,
-                                [store, i64, ['i64->ptr', cur], 0, 0],
-                                [
-                                    'if',
-                                    ['==', rest_tail, 0],
-                                    ['set!', rest_head, cur],
-                                    [store, i64, ['i64->ptr', rest_tail], 0, cur]
+                                    'and',
+                                    ['!=', act, 0],
+                                    ['==', ['load-acq', i64, ['i64->ptr', act], 8], wid],
+                                    ['==', [load, i64, ['i64->ptr', act], 16], 5]
                                 ],
-                                ['set!', rest_tail, cur]
+                                [
+                                    'let',
+                                    [[take, i64, ['if', ['and', ['==', first_act, 0], ['!=', take_first, 0]], 1, 0]]],
+                                    ['store-rel', i64, ['i64->ptr', cur], 56, 1],
+                                    [store, i64, ['i64->ptr', act], 128, 1],
+                                    [store, i64, ['i64->ptr', act], 16, take],
+                                    [
+                                        'if',
+                                        ['!=', take, 0],
+                                        ['set!', first_act, act],
+                                        [progn, ['call-void', "rt_acr_runq_push_locked", w, act], ['set!', pushed_w, 1]]
+                                    ]
+                                ],
+                                [
+                                    progn,
+                                    [store, i64, ['i64->ptr', cur], 0, 0],
+                                    [
+                                        'if',
+                                        ['==', rest_tail, 0],
+                                        ['set!', rest_head, cur],
+                                        [store, i64, ['i64->ptr', rest_tail], 0, cur]
+                                    ],
+                                    ['set!', rest_tail, cur]
+                                ]
                             ]
                         ],
                         ['set!', cur, nxt]

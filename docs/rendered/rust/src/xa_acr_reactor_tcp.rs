@@ -17,11 +17,6 @@ fn xa_acr_reactor_tcp_pinned_routines() -> Val {
             vec![sym("val")],
             vec![
                 sym("if"),
-                vec![sym("or"), vec![sym("<"), sym("th"), 4096], vec![sym("u>="), sym("th"), 1152921504606846976]],
-                vec![sym("ret"), vec![None]]
-            ],
-            vec![
-                sym("if"),
                 vec![
                     sym("=="),
                     vec![
@@ -74,14 +69,18 @@ fn xa_acr_reactor_tcp_pinned_routines() -> Val {
                         vec![
                             sym("if"),
                             vec![
-                                sym("=="),
+                                sym("and"),
+                                vec![sym("!="), sym("checked_dtok"), 0],
                                 vec![
-                                    sym("load-acq"),
-                                    sym("i64"),
-                                    vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tcp_fd_pins"]],
+                                    sym("=="),
+                                    vec![
+                                        sym("load-acq"),
+                                        sym("i64"),
+                                        vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tcp_fd_pins"]],
+                                        0
+                                    ],
                                     0
-                                ],
-                                0
+                                ]
                             ],
                             vec![
                                 sym("tailcall"),
@@ -105,15 +104,8 @@ fn xa_acr_reactor_tcp_pinned_routines() -> Val {
                                         0
                                     ]
                                 ],
-                                vec![
-                                    sym("ps"),
-                                    sym("i64"),
-                                    vec![
-                                        sym("+"),
-                                        sym("pins"),
-                                        vec![sym("shl"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("cw")], 72], 6]
-                                    ]
-                                ]
+                                vec![sym("wid_p"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("cw")], 72]],
+                                vec![sym("ps"), sym("i64"), vec![sym("+"), sym("pins"), vec![sym("shl"), sym("wid_p"), 6]]]
                             ],
                             vec![sym("store-rel"), sym("i64"), vec![sym("i64->ptr"), sym("ps")], 0, sym("th")],
                             vec![
@@ -130,7 +122,7 @@ fn xa_acr_reactor_tcp_pinned_routines() -> Val {
                                     vec![
                                         sym("or"),
                                         vec![sym("=="), vec![sym("and"), sym("st"), 131071], 0],
-                                        vec![sym("!="), vec![sym("and"), sym("st"), 393216], 262144],
+                                        vec![sym("!="), vec![sym("and"), sym("st"), 131072], 0],
                                         vec![
                                             sym("!="),
                                             vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("tslot")], 0],
@@ -141,6 +133,44 @@ fn xa_acr_reactor_tcp_pinned_routines() -> Val {
                                         sym("progn"),
                                         vec![sym("store-rel"), sym("i64"), vec![sym("i64->ptr"), sym("ps")], 0, 0],
                                         vec![sym("ret"), vec![None]]
+                                    ]
+                                ],
+                                vec![
+                                    sym("if"),
+                                    vec![
+                                        sym("or"),
+                                        vec![sym("=="), vec![sym("and"), sym("st"), 262144], 0],
+                                        vec![
+                                            sym("!="),
+                                            vec![sym("and"), vec![sym("shr"), sym("st"), 55], 127],
+                                            vec![sym("+"), sym("wid_p"), 1]
+                                        ]
+                                    ],
+                                    vec![
+                                        sym("progn"),
+                                        vec![sym("store-rel"), sym("i64"), vec![sym("i64->ptr"), sym("ps")], 0, 0],
+                                        vec![
+                                            sym("let"),
+                                            vec![vec![sym("rem_ms"), sym("i64"), sym("tmo_ms")]],
+                                            vec![
+                                                sym("if"),
+                                                vec![sym(">"), sym("deadline"), 0],
+                                                vec![
+                                                    sym("let"),
+                                                    vec![vec![sym("left"), sym("i64"), vec![sym("-"), sym("deadline"), vec![sym("call"), "rt_acr_now_ns"]]]],
+                                                    vec![sym("if"), vec![sym("<="), sym("left"), 0], vec![sym("ret"), vec![None]]],
+                                                    vec![sym("set!"), sym("rem_ms"), vec![sym("sdiv"), vec![sym("+"), sym("left"), 999999], 1000000]]
+                                                ]
+                                            ],
+                                            vec![
+                                                sym("tailcall"),
+                                                "rt_acr_tcp_read_core",
+                                                vec![sym("fix-word"), vec![sym("shl"), sym("th"), 3]],
+                                                vec![sym("fix-word"), vec![sym("shl"), sym("max_b"), 3]],
+                                                vec![sym("fix-word"), vec![sym("shl"), sym("rem_ms"), 3]],
+                                                0
+                                            ]
+                                        ]
                                     ]
                                 ],
                                 vec![
@@ -182,12 +212,7 @@ fn xa_acr_reactor_tcp_pinned_routines() -> Val {
                                                 vec![
                                                     sym("dtok"),
                                                     sym("i64"),
-                                                    vec![
-                                                        sym("if"),
-                                                        vec![sym("=="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("tslot")], 24], 1],
-                                                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("tslot")], 16],
-                                                        0
-                                                    ]
+                                                    vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("tslot")], 16]
                                                 ]
                                             ],
                                             vec![sym("set!"), sym("checked_dtok"), 1],
@@ -222,7 +247,6 @@ fn xa_acr_reactor_tcp_pinned_routines() -> Val {
                                                     sym("i64"),
                                                     vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tcp_rbufs"]], 0]
                                                 ],
-                                                vec![sym("wid"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("cw")], 72]],
                                                 vec![
                                                     sym("buf"),
                                                     sym("i64"),
@@ -232,7 +256,7 @@ fn xa_acr_reactor_tcp_pinned_routines() -> Val {
                                                         vec![
                                                             sym("+"),
                                                             sym("rb_pages"),
-                                                            vec![sym("shl"), vec![sym("+"), sym("wid"), vec![sym("shl"), sym("wid"), 1]], 16]
+                                                            vec![sym("shl"), vec![sym("+"), sym("wid_p"), vec![sym("shl"), sym("wid_p"), 1]], 16]
                                                         ],
                                                         vec![sym("call"), "rt_acr_tcp_rbuf"]
                                                     ]
@@ -269,8 +293,7 @@ fn xa_acr_reactor_tcp_pinned_routines() -> Val {
                                                             vec![sym(">"), sym("rc"), 0],
                                                             vec![sym("<"), sym("rc"), sym("max_b")],
                                                             vec![sym("!="), sym("epp"), 0],
-                                                            vec![sym("<"), sym("e0"), 2147483648],
-                                                            vec![sym("=="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("tslot")], 24], 1]
+                                                            vec![sym("<"), sym("e0"), 2147483648]
                                                         ],
                                                         vec![
                                                             sym("store"),
@@ -381,14 +404,33 @@ fn xa_acr_reactor_tcp_pinned_routines() -> Val {
                                                     sym("wr"),
                                                     sym("i64"),
                                                     vec![
-                                                        sym("call"),
-                                                        "rt_acr_reactor_wait_park",
-                                                        sym("fd"),
-                                                        1,
-                                                        sym("pdl"),
-                                                        vec![sym("+"), sym("th"), 1],
-                                                        0,
-                                                        vec![sym("or"), 1, vec![sym("shl"), sym("wtok"), 1]]
+                                                        sym("if"),
+                                                        vec![
+                                                            sym("and"),
+                                                            vec![sym("!="), sym("relp"), 0],
+                                                            vec![sym(">="), sym("tmo_ms"), 50],
+                                                            vec![sym("u<"), sym("fd"), 65536]
+                                                        ],
+                                                        vec![
+                                                            sym("call"),
+                                                            "rt_acr_reactor_wait_park_fast",
+                                                            sym("fd"),
+                                                            sym("th"),
+                                                            sym("tslot"),
+                                                            sym("relp"),
+                                                            sym("cw"),
+                                                            sym("wtok")
+                                                        ],
+                                                        vec![
+                                                            sym("call"),
+                                                            "rt_acr_reactor_wait_park",
+                                                            sym("fd"),
+                                                            1,
+                                                            sym("pdl"),
+                                                            vec![sym("+"), sym("th"), 1],
+                                                            0,
+                                                            vec![sym("or"), 1, vec![sym("shl"), sym("wtok"), 1]]
+                                                        ]
                                                     ]
                                                 ]
                                             ],
@@ -609,6 +651,16 @@ fn xa_acr_reactor_tcp_read_core_routines() -> Val {
                                     sym("tbl_p"),
                                     sym("i64"),
                                     vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tcp_fd_tbl"]], 0]
+                                ],
+                                vec![
+                                    sym("cw_p"),
+                                    sym("i64"),
+                                    vec![
+                                        sym("load"),
+                                        sym("i64"),
+                                        vec![sym("i64->ptr"), vec![sym("+"), vec![sym("tc-load"), sym("base")], 122896]],
+                                        0
+                                    ]
                                 ]
                             ],
                             vec![
@@ -617,10 +669,14 @@ fn xa_acr_reactor_tcp_read_core_routines() -> Val {
                                     sym("and"),
                                     vec![sym("!="), sym("pins"), 0],
                                     vec![sym("!="), sym("tbl_p"), 0],
+                                    vec![sym("!="), sym("cw_p"), 0]
+                                ],
+                                vec![
+                                    sym("let"),
                                     vec![
-                                        sym("!="),
                                         vec![
-                                            sym("and"),
+                                            sym("st0"),
+                                            sym("i64"),
                                             vec![
                                                 sym("load-acq"),
                                                 sym("i64"),
@@ -629,13 +685,23 @@ fn xa_acr_reactor_tcp_read_core_routines() -> Val {
                                                     vec![sym("+"), sym("tbl_p"), vec![sym("shl"), vec![sym("and"), sym("th"), 4095], 6]]
                                                 ],
                                                 8
-                                            ],
-                                            262144
+                                            ]
+                                        ]
+                                    ],
+                                    vec![
+                                        sym("if"),
+                                        vec![
+                                            sym("and"),
+                                            vec![sym("!="), vec![sym("and"), sym("st0"), 262144], 0],
+                                            vec![
+                                                sym("=="),
+                                                vec![sym("and"), vec![sym("shr"), sym("st0"), 55], 127],
+                                                vec![sym("+"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("cw_p")], 72], 1]
+                                            ]
                                         ],
-                                        0
+                                        vec![sym("tailcall"), "rt_acr_tcp_read_pinned", sym("th"), sym("max_b"), sym("tmo_ms"), sym("pins")]
                                     ]
-                                ],
-                                vec![sym("tailcall"), "rt_acr_tcp_read_pinned", sym("th"), sym("max_b"), sym("tmo_ms"), sym("pins")]
+                                ]
                             ]
                         ]
                     ],

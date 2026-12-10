@@ -67,11 +67,7 @@ private func xaAcrRtSchedInitTc() -> Any? {
                     ["guard_off", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_guard_bytes"]], 0]],
                     ["nid", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "rt_node_id"]], 0]]
                 ],
-                [
-                    "if",
-                    ["!=", ["load", "i64", ["i64->ptr", ["+", "tc", 63392]], 0], 0],
-                    ["store", "i64", ["i64->ptr", ["+", "tc", 63392]], 0, 0]
-                ],
+                ["store", "i64", ["i64->ptr", ["+", "tc", 63392]], 0, 0],
                 ["store", "i64", "tp", 0, "tc"],
                 [
                     "store",
@@ -1133,7 +1129,7 @@ private func xaAcrRtSchedHandoff() -> Any? {
                             ],
                             ["store", "i64", ["i64->ptr", "w"], 88, "next"],
                             ["store", "i64", ["i64->ptr", "w"], 96, "act"],
-                            ["store", "i64", ["i64->ptr", "w"], 120, ["+", "streak", 1]],
+                            ["store-rel", "i64", ["i64->ptr", "w"], 120, ["+", "streak", 1]],
                             [
                                 "call-void",
                                 "rt_acr_ctx_switch",
@@ -2110,7 +2106,7 @@ private func xaAcrRtSchedWorkerSelect() -> Any? {
                         "and",
                         ["!=", "act", 0],
                         ["==", "sim", 0],
-                        ["or", ["==", ["and", "tk", 7], 0], [">=", "streak", 8]],
+                        ["or", ["==", ["and", "tk", 7], 0], [">=", "streak", 32]],
                         ["!=", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_wshards"]], 0], 0]
                     ],
                     [
@@ -3270,72 +3266,76 @@ private func xaAcrRtSchedIoAndSim() -> Any? {
             nil,
             ["attrs", "noguard"],
             [
-                "while",
+                "let",
+                [["oa_p", "i64", ["ptr->i64", ["alloca", 8]]]],
                 [
-                    "==",
+                    "while",
                     [
-                        "if",
-                        ["==", ["load-acq", "i64", ["i64->ptr", "act"], 216], 0],
-                        0,
-                        ["xchg", "i64", ["i64->ptr", "act"], 216, 0]
-                    ],
-                    0
-                ],
-                [
-                    "if",
-                    ["<", ["load", "i64", ["i64->ptr", "act"], 8], 0],
-                    [
-                        "progn",
-                        ["call-void", "rt_acr_sim_release"],
-                        ["sys-void", "futex", ["+", "act", 216], 128, 0, 0, 0, 0]
-                    ],
-                    [
-                        "let*",
-                        [
-                            ["tc", "i64", ["tc-load", "base"]],
-                            ["w", "i64", ["load", "i64", ["i64->ptr", ["+", "tc", 122896]], 0]],
-                            ["streak", "i64", ["load", "i64", ["i64->ptr", "w"], 120]],
-                            ["handed", "i64", 0]
-                        ],
-                        xaAcrClParkIoHandoffForm(),
+                        "==",
                         [
                             "if",
-                            ["==", "handed", 0],
+                            ["==", ["load-acq", "i64", ["i64->ptr", "act"], 216], 0],
+                            0,
+                            ["xchg", "i64", ["i64->ptr", "act"], 216, 0]
+                        ],
+                        0
+                    ],
+                    [
+                        "if",
+                        ["<", ["load", "i64", ["i64->ptr", "act"], 8], 0],
+                        [
+                            "progn",
+                            ["call-void", "rt_acr_sim_release"],
+                            ["sys-void", "futex", ["+", "act", 216], 128, 0, 0, 0, 0]
+                        ],
+                        [
+                            "let*",
                             [
-                                "let",
-                                [
-                                    ["sched_rsp", "i64", ["load", "i64", ["i64->ptr", "w"], 40]],
-                                    ["sched_tc", "i64", ["load", "i64", ["i64->ptr", "w"], 48]]
-                                ],
-                                ["store", "i64", ["i64->ptr", ["+", "tc", 122928]], 0, 5],
-                                ["call-void", "rt_acr_ctx_switch", ["+", "act", 24], "sched_rsp", "sched_tc"],
+                                ["tc", "i64", ["tc-load", "base"]],
+                                ["w", "i64", ["load", "i64", ["i64->ptr", ["+", "tc", 122896]], 0]],
+                                ["streak", "i64", ["load", "i64", ["i64->ptr", "w"], 120]],
+                                ["handed", "i64", 0]
+                            ],
+                            xaAcrClParkIoHandoffForm(),
+                            [
+                                "if",
+                                ["==", "handed", 0],
                                 [
                                     "let",
-                                    [["w2", "i64", ["load", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 122896]], 0]]],
                                     [
-                                        "if",
-                                        ["!=", "w2", 0],
+                                        ["sched_rsp", "i64", ["load", "i64", ["i64->ptr", "w"], 40]],
+                                        ["sched_tc", "i64", ["load", "i64", ["i64->ptr", "w"], 48]]
+                                    ],
+                                    ["store", "i64", ["i64->ptr", ["+", "tc", 122928]], 0, 5],
+                                    ["call-void", "rt_acr_ctx_switch", ["+", "act", 24], "sched_rsp", "sched_tc"],
+                                    [
+                                        "let",
+                                        [["w2", "i64", ["load", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 122896]], 0]]],
                                         [
-                                            "let",
-                                            [["prev", "i64", ["load", "i64", ["i64->ptr", "w2"], 96]]],
+                                            "if",
+                                            ["!=", "w2", 0],
                                             [
-                                                "if",
-                                                ["!=", "prev", 0],
+                                                "let",
+                                                [["prev", "i64", ["load", "i64", ["i64->ptr", "w2"], 96]]],
                                                 [
-                                                    "progn",
-                                                    ["store", "i64", ["i64->ptr", "w2"], 96, 0],
-                                                    ["store-rel", "i64", ["i64->ptr", "prev"], 64, 0]
+                                                    "if",
+                                                    ["!=", "prev", 0],
+                                                    [
+                                                        "progn",
+                                                        ["store", "i64", ["i64->ptr", "w2"], 96, 0],
+                                                        ["store-rel", "i64", ["i64->ptr", "prev"], 64, 0]
+                                                    ]
                                                 ]
                                             ]
                                         ]
                                     ]
                                 ]
+                            ],
+                            [
+                                "if",
+                                ["!=", ["load", "i64", ["i64->ptr", "act"], 128], 0],
+                                ["progn", ["store", "i64", ["i64->ptr", "act"], 128, 0], ["break"]]
                             ]
-                        ],
-                        [
-                            "if",
-                            ["!=", ["load", "i64", ["i64->ptr", "act"], 128], 0],
-                            ["progn", ["store", "i64", ["i64->ptr", "act"], 128, 0], ["break"]]
                         ]
                     ]
                 ]
