@@ -35,11 +35,13 @@
   (def- wasm-ct-eq ((a sl/SealKey) (b sl/SealKey)) -> bool
     (sl/ct-bytes-eq (funcall (sl/sealkey-box a)) (funcall (sl/sealkey-box b))))
 
-  ;; Logical wipe marker for immutable wasm32 closure handles (SealKeyRing clears references on wipe).
+  ;; Logical wipe marker for immutable Wasm32 closure handles.
+  ;; Wasm32 strings are immutable, so bytes cannot be overwritten in-place; callers must use SealKeyRing
+  ;; linearly and replace their reference with the wiped ring returned by seal-keyring-wipe! (dropping closures).
   (def- wasm-wipe! ((k sl/SealKey)) -> bool
     (fx> (sl/sealkey-id k) 0))
 
-  ;; True iff the wasm32 key handle is live.
+  ;; True iff the Wasm32 closure key handle is non-empty (liveness after wipe is tracked on SealKeyRing.wiped).
   (def- wasm-live-p ((k sl/SealKey)) -> bool
     (fx> (sl/sealkey-id k) 0))
 
