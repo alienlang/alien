@@ -132256,7 +132256,7 @@ gG U2 ^ !gG0 xA8w
          (cand-map (xa-air-opt-h-inline-build-cands-loop funcs data-kinds rets-map (map))))
     (if (fx= (map-len cand-map) 0)
       funcs
-      (let* ((devirt-fns (xa-air-opt-h-tc-devirt-fns-loop funcs funcs cand-map nil nil))
+      (let* ((devirt-fns (xa-air-opt-par-tc-devirt-fns funcs funcs cand-map))
              (cand-map2 (if (eq devirt-fns funcs) cand-map
                           (xa-air-opt-h-inline-update-cands funcs devirt-fns data-kinds rets-map cand-map)))
              (fix-m1 (if (xa-air-opt-h-mv-cands-p (map-keys cand-map2) cand-map2)
@@ -132267,7 +132267,7 @@ gG U2 ^ !gG0 xA8w
           pass1
           (let* ((cand-p1 (xa-air-opt-h-inline-update-cands devirt-fns pass1 data-kinds rets-map cand-map2))
                  (devirt2 (if (fx= (map-len cand-p1) 0) pass1
-                            (xa-air-opt-h-tc-devirt-fns-loop pass1 pass1 cand-p1 nil nil)))
+                            (xa-air-opt-par-tc-devirt-fns pass1 pass1 cand-p1)))
                  (cand-map3 (if (eq devirt2 pass1) cand-p1
                               (xa-air-opt-h-inline-update-cands pass1 devirt2 data-kinds rets-map cand-p1)))
                  (fix-m2 (if (xa-air-opt-h-mv-cands-p (map-keys cand-map3) cand-map3)
@@ -132431,7 +132431,7 @@ gG U2 ^ !gG0 xA8w
 (def xa-air-opt-h-known-clo-local (funcs)
   (let ((targets (xa-air-opt-h-known-clo-targets funcs (map))))
     (if (fx= (map-len targets) 0) funcs
-      (xa-air-opt-h-known-clo-fns funcs targets nil))))
+      (xa-air-opt-par-known-clo-fns funcs targets))))
 
 ;; Specialize known scalar calls, local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion.
 ;; This is the x86-64 `-O2` M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls.
@@ -132583,15 +132583,13 @@ gG U2 ^ !gG0 xA8w
     (xa-air-err "xa-air-opt-h-mod: expected air-mod record")
     (let* ((kinds (xa-air-opt-h-inline-build-data-kinds (xa-air-mod-data hmod) (map)))
            (literals (get kinds 'literal-vecs))
+           (dk (xa-air-h2l-build-data-kinds (xa-air-mod-data hmod) (map)))
            (hmod1 (if no-inline-p hmod (xa-air-opt-h-inline-mod hmod)))
-           (fns1 (xa-air-opt-h-fns-loop (xa-air-mod-funcs hmod1) literals
-                   (xa-air-h2l-build-data-kinds (xa-air-mod-data hmod1) (map)) nil))
+           (fns1 (xa-air-opt-par-h-fns (xa-air-mod-funcs hmod1) literals dk))
            (hmod2 (if no-inline-p hmod1
                     (xa-air-opt-h-inline-mod
                       (xa-air-mk-mod (xa-air-mod-name hmod1) (xa-air-mod-data hmod1) fns1 (xa-air-mod-attrs hmod1)))))
-           (fns2 (if no-inline-p fns1
-                   (xa-air-opt-h-fns-loop (xa-air-mod-funcs hmod2) literals
-                     (xa-air-h2l-build-data-kinds (xa-air-mod-data hmod2) (map)) nil)))
+           (fns2 (if no-inline-p fns1 (xa-air-opt-par-h-fns (xa-air-mod-funcs hmod2) literals dk)))
            (priv-p (xa-air-v-has-attr-p (xa-air-mod-attrs hmod2) "privileged"))
            (fns (xa-air-l-fix-effects-opts fns2 priv-p)))
       (xa-air-ok (xa-air-mk-mod (xa-air-mod-name hmod2) (xa-air-mod-data hmod2) fns (xa-air-mod-attrs hmod2))))))
@@ -134867,7 +134865,7 @@ gG U2 ^ !gG0 xA8w
 ;; Module entry of closure devirtualization, run before the AIR-H inliner: escape-free local closures of `-O2` functions
 ;; become direct inlined calls of their lambdas (captures passed as values), and their allocations disappear.
 (def xa-air-sroa-clo-fns (fns dk)
-  (xa-air-sroa-clo-fns-loop fns fns (xa-air-sroa-fn-map fns (map)) (if (null dk) (map) dk) nil nil))
+  (xa-air-opt-par-sroa-clo-fns fns dk))
 
 ;; Repeats SROA rounds (bounded by `fuel`) so a record that only escaped into another record's fields (`Point` inside
 ;; `Rect`) is replaced once its container is gone. Guard tails become extensible once this invocation versions a
@@ -135979,16 +135977,18 @@ gG U2 ^ !gG0 xA8w
 
 ;; Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total).
 (def xa-air-ipa-spec-hof (funcs data-kinds)
-  (let* ((fm (xa-air-sroa-fn-map funcs (map)))
-         (st (list fm (map) (map) (map) 0 0 nil))
-         (p1 (xa-air-ipa-spec-hof-loop funcs funcs st nil nil))
-         (r1 (car p1))
-         (st1 (cdr p1)))
-    (if (eq r1 funcs)
-      funcs
-      (let* ((fm2 (xa-air-sroa-fn-map r1 (map)))
-             (st2 (list fm2 (nth 1 st1) (nth 2 st1) (nth 3 st1) (nth 4 st1) (nth 5 st1) nil)))
-        (car (xa-air-ipa-spec-hof-loop r1 r1 st2 nil nil))))))
+  (if (not (xa-air-opt-par-any-loop-opt-p funcs))
+    funcs
+    (let* ((fm (xa-air-sroa-fn-map funcs (map)))
+           (st (list fm (map) (map) (map) 0 0 nil))
+           (p1 (xa-air-ipa-spec-hof-loop funcs funcs st nil nil))
+           (r1 (car p1))
+           (st1 (cdr p1)))
+      (if (eq r1 funcs)
+        funcs
+        (let* ((fm2 (xa-air-sroa-fn-map r1 (map)))
+               (st2 (list fm2 (nth 1 st1) (nth 2 st1) (nth 3 st1) (nth 4 st1) (nth 5 st1) nil)))
+          (car (xa-air-ipa-spec-hof-loop r1 r1 st2 nil nil)))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Shared AIR-H inliner fast paths (xa-air-opt-h-inline-local-fns)
@@ -136024,9 +136024,10 @@ gG U2 ^ !gG0 xA8w
   (if (fx>= i n)
     nil
     (let* ((ins (vec-ref insts i))
-           (args (xa-air-inst-args ins)))
-      (if (and (equal (str (xa-air-inst-op ins)) "call") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
-               (let ((cn (str (xa-air-v-op-arg1 (car args))))) (and (has cand-map cn) (not (equal cn self)))))
+           (cn (if (equal (str (xa-air-inst-op ins)) "call")
+                 (xa-air-v-callee-name (xa-air-inst-args ins))
+                 nil)))
+      (if (and (stringp cn) (has cand-map cn) (not (equal cn self)))
         t
         (xa-air-opt-h-inline-insts-site-p insts (fx+ i 1) n cand-map self)))))
 
@@ -136736,6 +136737,276 @@ gG U2 ^ !gG0 xA8w
                     (fx<= (vec-len (xa-air-blk-insts blk)) 8) (not (null term)) (equal (str (xa-air-term-op term)) "br")
                     (not (null (xa-air-opt-l-sbpos-pred-sb-mix ps b blocks out-m blkidx info nil nil))))))
       (xa-air-opt-l-sbpos-split-cands (cdr rpo) blocks preds in-m out-m blkidx info (if ok (cons b acc) acc)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Deterministic LPT Parallel AIR-O2 Pipeline
+;;; ---------------------------------------------------------------------------
+
+;; Fast check whether any function carries `loop-opt` (avoids building whole-module maps on `-O1` modules).
+(def xa-air-opt-par-any-loop-opt-p (fns)
+  (cond
+    ((null fns) nil)
+    ((xa-air-ipa-loop-opt-p (car fns)) t)
+    (t (xa-air-opt-par-any-loop-opt-p (cdr fns)))))
+
+;; Merge two `(idx . val)` lists sorted strictly ascending by fixnum `car`.
+(def- xa-air-opt-par-merge-idx2 (a b acc)
+  (cond
+    ((null a) (xa-rev-prepend acc b))
+    ((null b) (xa-rev-prepend acc a))
+    ((fx<= (car (car a)) (car (car b)))
+     (xa-air-opt-par-merge-idx2 (cdr a) b (cons (car a) acc)))
+    (t (xa-air-opt-par-merge-idx2 a (cdr b) (cons (car b) acc)))))
+
+;; Pairwise merge pass for bottom-up `idx`-ascending merge sort and k-way merge.
+(def- xa-air-opt-par-pass-idx (runs acc)
+  (cond
+    ((null runs) (reverse acc))
+    ((null (cdr runs)) (reverse (cons (car runs) acc)))
+    (t (xa-air-opt-par-pass-idx (cdr (cdr runs))
+         (cons (xa-air-opt-par-merge-idx2 (car runs) (car (cdr runs)) nil) acc)))))
+
+;; Reduce `idx`-ascending lists into one `idx`-ascending list in O(n log k).
+(def xa-air-opt-par-merge-runs-idx (runs)
+  (cond
+    ((null runs) nil)
+    ((null (cdr runs)) (car runs))
+    (t (xa-air-opt-par-merge-runs-idx (xa-air-opt-par-pass-idx runs nil)))))
+
+;; Split list into singleton runs for bottom-up `idx`-ascending merge sort.
+(def- xa-air-opt-par-singletons (xs acc)
+  (if (null xs)
+    (reverse acc)
+    (xa-air-opt-par-singletons (cdr xs) (cons (list (car xs)) acc))))
+
+;; Stable deterministic sort of `(idx . payload)` pairs ascending by `idx`.
+(def- xa-air-opt-par-isort-asc (xs)
+  (if (or (null xs) (null (cdr xs)))
+    xs
+    (xa-air-opt-par-merge-runs-idx (xa-air-opt-par-singletons xs nil))))
+
+;; Sort each LPT bucket of `(idx . item)` pairs ascending by `idx` for O(n log k) ordered merge.
+(def- xa-air-opt-par-sort-buckets (buckets acc)
+  (if (null buckets)
+    (reverse acc)
+    (xa-air-opt-par-sort-buckets (cdr buckets) (cons (xa-air-opt-par-isort-asc (car buckets)) acc))))
+
+;; Partition `(weight . (idx . item))` into up to `nchunks` heaviest-first LPT buckets via `xa-air-lpt-partition`,
+;; with each bucket internally sorted ascending by `idx` for O(n log k) order restoration.
+(def xa-air-opt-par-lpt-buckets (witems (nchunks i64))
+  (xa-air-opt-par-sort-buckets (xa-air-lpt-partition witems nchunks) nil))
+
+;; Collect `(chg . idx-sorted-pairs)` results from `pmap-vec` vector `res-vec` and return `(any-chg . runs)`.
+(def- xa-air-opt-par-collect-res (res-vec (i i64) (n i64) chg runs)
+  (if (fx>= i n)
+    (cons chg (reverse runs))
+    (let* ((r (vec-ref res-vec i))
+           (ps (cdr r)))
+      (xa-air-opt-par-collect-res res-vec (fx+ i 1) n (or chg (car r))
+        (if (null ps) runs (cons ps runs))))))
+
+;; Merge `pmap-vec` results `res-vec` of `(chg . idx-sorted-pairs)` into `(any-chg . all-sorted-pairs)`.
+(def xa-air-opt-par-merge-res (res-vec)
+  (let ((c (xa-air-opt-par-collect-res res-vec 0 (vec-len res-vec) nil nil)))
+    (cons (car c) (xa-air-opt-par-merge-runs-idx (cdr c)))))
+
+;; Strip `(idx . fn)` indices from a full `0..n-1` sorted list to recover module function order.
+(def xa-air-opt-par-strip-idx (pairs acc)
+  (if (null pairs)
+    (reverse acc)
+    (xa-air-opt-par-strip-idx (cdr pairs) (cons (cdr (car pairs)) acc))))
+
+;; Tag every function in `fns` as `(weight . (idx . fn))` using `xa-air-hfn-weight` and return `(witems count total-weight)`.
+(def xa-air-opt-par-tag-all (fns (idx i64) acc (tw i64))
+  (if (null fns)
+    (list (reverse acc) idx tw)
+    (let* ((fn (car fns))
+           (w (xa-air-hfn-weight fn)))
+      (xa-air-opt-par-tag-all (cdr fns) (fx+ idx 1) (cons (cons w (cons idx fn)) acc) (fx+ tw w)))))
+
+;; Pack buckets with shared payload `sh` into a vector of `(bucket . sh)` tasks for `pmap-vec`.
+(def xa-air-opt-par-mk-tasks (buckets sh acc)
+  (if (null buckets)
+    (xa-air-list-to-vec (reverse acc))
+    (xa-air-opt-par-mk-tasks (cdr buckets) sh (cons (cons (car buckets) sh) acc))))
+
+;; Worker inner loop running `xa-air-opt-h-fn-dk-lit` on one LPT bucket of `(idx . fn)` pairs.
+(def- xa-air-opt-par-h-loop (items dk literals acc chg)
+  (if (null items)
+    (cons chg (reverse acc))
+    (let* ((it (car items))
+           (fn (cdr it))
+           (nfn (xa-air-opt-h-fn-dk-lit fn dk literals)))
+      (xa-air-opt-par-h-loop (cdr items) dk literals (cons (cons (car it) nfn) acc) (or chg (not (eq nfn fn)))))))
+
+;; `pmap-vec` worker for per-function AIR-H optimization.
+(def xa-air-opt-par-h-worker (task)
+  (let ((sh (cdr task)))
+    (xa-air-opt-par-h-loop (car task) (car sh) (cdr sh) nil nil)))
+
+;; Deterministic LPT parallel AIR-H function optimization with configurable threshold (`min-n`, `min-w`).
+(def xa-air-opt-par-h-fns-opts (fns literals dk (min-n i64) (min-w i64))
+  (if (null fns)
+    nil
+    (let* ((tg (xa-air-opt-par-tag-all fns 0 nil 0))
+           (n (nth 1 tg))
+           (tw (nth 2 tg)))
+      (if (or (fx< n min-n) (fx< tw min-w))
+        (xa-air-opt-h-fns-loop fns literals dk nil)
+        (let* ((buckets (xa-air-opt-par-lpt-buckets (nth 0 tg) (xa-air-choose-nchunks n nil)))
+               (tasks (xa-air-opt-par-mk-tasks buckets (cons dk literals) nil))
+               (m (xa-air-opt-par-merge-res (pmap-vec xa-air-opt-par-h-worker tasks))))
+          (if (car m) (xa-air-opt-par-strip-idx (cdr m) nil) fns))))))
+
+;; Deterministic LPT parallel AIR-H per-function pass (sequential below 24 functions or 200 inst weight).
+(def xa-air-opt-par-h-fns (fns literals dk)
+  (xa-air-opt-par-h-fns-opts fns literals dk 24 200))
+
+;; Worker inner loop running `xa-air-opt-l-fn` on one LPT bucket of `(idx . fn)` pairs.
+(def- xa-air-opt-par-l-loop (items acc chg)
+  (if (null items)
+    (cons chg (reverse acc))
+    (let* ((it (car items))
+           (fn (cdr it))
+           (nfn (xa-air-opt-l-fn fn)))
+      (xa-air-opt-par-l-loop (cdr items) (cons (cons (car it) nfn) acc) (or chg (not (eq nfn fn)))))))
+
+;; `pmap-vec` worker for per-function AIR-L optimization (zero shared IPC payload).
+(def xa-air-opt-par-l-worker (bucket)
+  (xa-air-opt-par-l-loop bucket nil nil))
+
+;; Deterministic LPT parallel AIR-L function optimization with configurable threshold (`min-n`, `min-w`).
+(def xa-air-opt-par-l-fns-opts (fns (min-n i64) (min-w i64))
+  (if (null fns)
+    nil
+    (let* ((tg (xa-air-opt-par-tag-all fns 0 nil 0))
+           (n (nth 1 tg))
+           (tw (nth 2 tg)))
+      (if (or (fx< n min-n) (fx< tw min-w))
+        (xa-air-opt-l-fns-loop fns nil)
+        (let* ((buckets (xa-air-opt-par-lpt-buckets (nth 0 tg) (xa-air-choose-nchunks n nil)))
+               (m (xa-air-opt-par-merge-res (pmap-vec xa-air-opt-par-l-worker (xa-air-list-to-vec buckets)))))
+          (if (car m) (xa-air-opt-par-strip-idx (cdr m) nil) fns))))))
+
+;; Deterministic LPT parallel AIR-L per-function pass (sequential below 24 functions or 200 inst weight).
+(def xa-air-opt-par-l-fns (fns)
+  (xa-air-opt-par-l-fns-opts fns 24 200))
+
+;; Zero-alloc check whether `blocks[b..nb-1]` has any `tailcall`/`tailcall.u` into `cand-map` (excluding `self`).
+(def- xa-air-opt-par-has-tc-site-p (blocks (b i64) (nb i64) cand-map self)
+  (if (fx>= b nb)
+    nil
+    (let* ((term (xa-air-blk-term (vec-ref blocks b)))
+           (cn (if (and (not (null term))
+                        (let ((op (str (xa-air-term-op term))))
+                          (or (equal op "tailcall") (equal op "tailcall.u"))))
+                 (xa-air-v-callee-name (xa-air-term-args term))
+                 nil)))
+      (if (and (stringp cn) (not (equal cn self)) (has cand-map cn))
+        t
+        (xa-air-opt-par-has-tc-site-p blocks (fx+ b 1) nb cand-map self)))))
+
+;; Tailcall devirtualization across `fns` skipping functions with no eligible tailcall (zero alloc on misses).
+(def- xa-air-opt-par-tcd-fast-loop (fns orig cand-map acc chg)
+  (if (null fns)
+    (if chg (reverse acc) orig)
+    (let* ((fn (car fns))
+           (blks (xa-air-fn-blocks fn))
+           (nfn (if (xa-air-opt-par-has-tc-site-p blks 0 (vec-len blks) cand-map (xa-air-fn-name fn))
+                  (xa-air-opt-h-tc-devirt-fn fn cand-map)
+                  fn)))
+      (xa-air-opt-par-tcd-fast-loop (cdr fns) orig cand-map (cons nfn acc) (or chg (not (eq nfn fn)))))))
+
+;; Fast sparse tailcall-devirt driver preserving list identity when unchanged.
+(def xa-air-opt-par-tc-devirt-fns (fns orig cand-map)
+  (xa-air-opt-par-tcd-fast-loop fns orig cand-map nil nil))
+
+;; Zero-alloc check whether `insts[i..n-1]` has any `call.clo` or `rt_b_funcall` site.
+(def- xa-air-opt-par-has-kclo-insts-p (insts (i i64) (n i64))
+  (if (fx>= i n)
+    nil
+    (let* ((ins (vec-ref insts i))
+           (op (xa-air-inst-op ins)))
+      (if (or (equal op "call.clo")
+              (and (equal op "call.rt") (equal (xa-air-v-callee-name (xa-air-inst-args ins)) "rt_b_funcall")))
+        t
+        (xa-air-opt-par-has-kclo-insts-p insts (fx+ i 1) n)))))
+
+;; Zero-alloc check whether `blocks[b..nb-1]` has any known-closure or guarded scalar-tail site.
+(def- xa-air-opt-par-has-kclo-blks-p (blocks (b i64) (nb i64))
+  (if (fx>= b nb)
+    nil
+    (let* ((blk (vec-ref blocks b))
+           (insts (xa-air-blk-insts blk))
+           (term (xa-air-blk-term blk))
+           (top (if (null term) "" (xa-air-term-op term))))
+      (if (or (equal top "tailcall.clo")
+              (and (or (equal top "tailcall") (equal top "tailcall.u"))
+                   (equal (xa-air-term-attrs term) '(("ret-guard" "any"))))
+              (xa-air-opt-par-has-kclo-insts-p insts 0 (vec-len insts)))
+        t
+        (xa-air-opt-par-has-kclo-blks-p blocks (fx+ b 1) nb)))))
+
+;; Known-closure specialization across `funcs` skipping functions with no closure or guarded-tail site.
+(def- xa-air-opt-par-kclo-fast-loop (funcs orig targets acc chg)
+  (if (null funcs)
+    (if chg (reverse acc) orig)
+    (let* ((fn (car funcs))
+           (blks (xa-air-fn-blocks fn))
+           (nfn (if (xa-air-opt-par-has-kclo-blks-p blks 0 (vec-len blks))
+                  (xa-air-opt-h-known-clo-fn fn targets)
+                  fn)))
+      (xa-air-opt-par-kclo-fast-loop (cdr funcs) orig targets (cons nfn acc) (or chg (not (eq nfn fn)))))))
+
+;; Fast sparse known-closure driver preserving list identity when unchanged.
+(def xa-air-opt-par-known-clo-fns (funcs targets)
+  (xa-air-opt-par-kclo-fast-loop funcs funcs targets nil nil))
+
+;; Fast-skip check whether any function has both `loop-opt` and at least one `h.clo.new` instruction.
+(def- xa-air-opt-par-any-sroa-clo-p (fns)
+  (cond
+    ((null fns) nil)
+    ((let ((fn (car fns)))
+       (and (xa-air-ipa-loop-opt-p fn)
+            (xa-air-ipa-blks-clo-new-p (xa-air-fn-blocks fn) 0 (vec-len (xa-air-fn-blocks fn)))))
+     t)
+    (t (xa-air-opt-par-any-sroa-clo-p (cdr fns)))))
+
+;; Closure-devirtualization module driver that skips building `fn-map` when no `loop-opt` function allocates a closure.
+(def xa-air-opt-par-sroa-clo-fns (fns dk)
+  (if (not (xa-air-opt-par-any-sroa-clo-p fns))
+    fns
+    (xa-air-sroa-clo-fns-loop fns fns (xa-air-sroa-fn-map fns (map)) (if (null dk) (map) dk) nil nil)))
+
+;; Determinism self-check entry: compare sequential vs forced-parallel AIR-H, fused H->L, and AIR-L passes.
+(def xa-air-opt-par-det-check-str (src)
+  (let ((pr (xa-air-parse-str src)))
+    (if (xa-air-err-p pr)
+      (cat "ERR:parse:" (str (cdr pr)))
+      (let* ((hmod (cdr pr))
+             (mname (xa-air-mod-name hmod))
+             (mdata (xa-air-mod-data hmod))
+             (mattrs (xa-air-mod-attrs hmod))
+             (dk (xa-air-h2l-build-data-kinds mdata (map)))
+             (kinds (xa-air-opt-h-inline-build-data-kinds mdata (map)))
+             (lits (get kinds 'literal-vecs))
+             (hfns (xa-air-mod-funcs hmod))
+             (hs-s (xa-air-print-mod (xa-air-mk-mod mname mdata (xa-air-opt-h-fns-loop hfns lits dk nil) mattrs)))
+             (hp (xa-air-opt-par-h-fns-opts hfns lits dk 2 1))
+             (hp-s (xa-air-print-mod (xa-air-mk-mod mname mdata hp mattrs)))
+             (hls-s (xa-air-print-mod (xa-air-mk-mod mname mdata (xa-air-opt-hl-fns-opts hfns dk mdata 999999 999999) mattrs)))
+             (hlp-s (xa-air-print-mod (xa-air-mk-mod mname mdata (xa-air-opt-hl-fns-opts hfns dk mdata 2 1) mattrs)))
+             (hlr (xa-air-h2l-mod (xa-air-mk-mod mname mdata hp mattrs))))
+        (cond
+          ((not (equal hs-s hp-s)) "ERR:airh-mismatch")
+          ((not (equal hls-s hlp-s)) "ERR:hl-mismatch")
+          ((xa-air-err-p hlr) (cat "ERR:h2l:" (str (cdr hlr))))
+          (t
+           (let* ((lmod (cdr hlr))
+                  (lfns (xa-air-mod-funcs lmod))
+                  (ls-s (xa-air-print-mod (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod) (xa-air-opt-l-fns-loop lfns nil) (xa-air-mod-attrs lmod))))
+                  (lp-s (xa-air-print-mod (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod) (xa-air-opt-par-l-fns-opts lfns 2 1) (xa-air-mod-attrs lmod)))))
+             (if (equal ls-s lp-s) "OK" "ERR:airl-mismatch"))))))))
 
 
 ;;; xa_air_opt_ipa_ret.aln -- -O2 return-value SROA and constant-tag dispatch threading
@@ -163288,7 +163559,7 @@ gG U2 ^ !gG0 xA8w
   (if (not (and (pairp lmod) (eq (car lmod) 'air-mod)))
     (xa-air-err "xa-air-opt-l-mod: expected air-mod record")
     (let* ((fns0 (xa-air-opt-kd-mod-pass (xa-air-mod-funcs lmod) (xa-air-mod-data lmod)))
-           (fns1 (xa-air-opt-l-fns-loop fns0 nil))
+           (fns1 (xa-air-opt-par-l-fns fns0))
            (priv-p (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "privileged"))
            (fns (xa-air-l-fix-effects-opts fns1 priv-p)))
       (xa-air-ok (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod) fns (xa-air-mod-attrs lmod))))))
@@ -344095,6 +344366,13 @@ gG U2 ^ !gG0 xA8w
       (list 'lbl "xfn___xa_sort_keys") (list 'b "xfn:xa-std-sort-keys")
       (list 'lbl "xfn___xa_f64_parse") (list 'b "xfn:xa-std-f64-parse"))))
 
+;; Compile AArch64 XAO functions sequentially for verified builds or below 32 functions, else via 8-way `pmap-vec`.
+(def- xa-air-xao-a64-compile-par (funcs mod-data fn-lbl-map data-map cmod check-p)
+  (if (or check-p (fx< (xa-list-len funcs) 32))
+    (xa-be-a64-compile-mod-loop-opts funcs fn-lbl-map data-map cmod nil check-p nil)
+    (let ((cmodp (if (null mod-data) cmod (xa-air-preintern-data-loop mod-data cmod))))
+      (xa-be-a64-compile-mod-par funcs fn-lbl-map data-map cmodp nil check-p))))
+
 ;; Compile one AArch64 incremental module through AIR lowering and AArch64 codegen into `XAO1` or `XAO7`.
 (def xa-compile-xao-a64-core-fmt (forms0 objid extalist forcehooks ifitems xao7-p xme-p) (!jit !io !try)
   (let* ((ifm (xa-xif-pick-item-metas ifitems nil))
@@ -344104,8 +344382,10 @@ gG U2 ^ !gG0 xA8w
          (_pchk (xa-check-pure-syntax mforms))
          (no-tc (xa-cli-no-typecheck-p))
          (strict-tc (if (equal objid "std_") nil (xa-cli-strict-types-p)))
+         (o2 (xa-cli-o2-p))
          (mod0a (xa-cmod-new))
-         (mod0b (if (or no-tc strict-tc) (xa-cmod-upd mod0a :o2 (list nil nil nil (xa-cflags-with-tc nil no-tc strict-tc))) mod0a))
+         (cflags (if (or no-tc strict-tc) (xa-cflags-with-tc nil no-tc strict-tc) nil))
+         (mod0b (if (or o2 no-tc strict-tc) (xa-cmod-upd mod0a :o2 (list o2 nil nil cflags)) mod0a))
          (mod0 (xa-be-a64-cmod-with-lse (xa-xao-cmod-fp-contract (xa-cmod-upd mod0b :objpfx objid)) (xa-be-a64-cli-lse-p)))
          (mod0e (xa-xao-seed-externs extalist mod0))
          (mod1a (xa-xif-scan-unit mforms objid (xa-tgx-ext-items ifitems) ifm privmap mod0e))
@@ -344118,7 +344398,9 @@ gG U2 ^ !gG0 xA8w
                   mod1s0
                   (xa-check-fn-caps-mod mod1s0 nil)))
          (mod1f (xa-infer-fixparams mod1s))
-         (mod1ty (xa-xao-eta-wrap-effpoly-mod (xa-infer-types-mod mod1f)))
+         (mres0 (if o2 (xa-o2-mres-build (xa-cmod-xcmfunord mod1f) (xa-cmod-xcmfuns mod1f) nil) nil))
+         (mod1ty0 (if o2 (xa-air-prep-cmod-canon-tail mod1f mres0 t) (xa-infer-types-mod mod1f)))
+         (mod1ty (xa-xao-eta-wrap-effpoly-mod mod1ty0))
          (local-set (xa-build-name-set (xa-cmod-xcmfunord mod1ty) nil))
          (extalist1 (xa-xao-gen-ref-externs gen-refs local-set extalist))
          (alias-metas (xa-append-fast ifm (xa-ta-own-metas mforms ifm)))
@@ -344140,13 +344422,13 @@ gG U2 ^ !gG0 xA8w
          (lam-dacc (xa-air-emit-lam-clos-loop lfuncs fn-lbl-map top-fn (xa-cmod-xcmfuns mod1ty) (xa-cmod-xcmdata mod1ty)))
          (cmod0b (xa-be-a64-cmod-set-data mod1ty lam-dacc))
          (f-sp (xa-air-split-top-fn lfuncs top-fn (xa-cmod-xcmfuns cmod0b) nil nil))
-         (u-res (xa-be-a64-compile-mod-loop-opts (car f-sp) fn-lbl-map data-map cmod0b nil verify-ir nil))
+         (u-res (xa-air-xao-a64-compile-par (car f-sp) mod-data fn-lbl-map data-map cmod0b verify-ir))
          (u-pl (if (xa-air-err-p u-res) (error (cdr u-res)) (cdr u-res)))
          (u-irs (nth 0 u-pl))
          (cmod0c1 (xa-be-a64-cmod-reset-code (nth 1 u-pl)))
          (t-res (if (null (cdr f-sp))
                   (xa-air-ok (list nil cmod0c1))
-                  (xa-be-a64-compile-mod-loop-opts (cdr f-sp) fn-lbl-map data-map cmod0c1 nil verify-ir nil)))
+                  (xa-air-xao-a64-compile-par (cdr f-sp) mod-data fn-lbl-map data-map cmod0c1 verify-ir)))
          (t-pl (if (xa-air-err-p t-res) (error (cdr t-res)) (cdr t-res)))
          (t-irs (nth 0 t-pl))
          (cmod0c (xa-be-a64-cmod-reset-code (nth 1 t-pl)))
@@ -352148,10 +352430,21 @@ gG U2 ^ !gG0 xA8w
                 kd-ctx))
             acc))))
 
-;; Parallel worker running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt over one contiguous slice.
+;; Worker inner loop running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt on one LPT bucket.
+(def- xa-air-opt-hl-par-loop (items dk kd-ctx acc)
+  (if (null items)
+    (cons t (reverse acc))
+    (let* ((it (car items))
+           (nfn (xa-air-opt-l-fn
+                  (xa-air-opt-kd-apply-one
+                    (xa-air-h2l-fn-with-data (xa-air-opt-h-fn-dk (cdr it) dk) dk)
+                    kd-ctx))))
+      (xa-air-opt-hl-par-loop (cdr items) dk kd-ctx (cons (cons (car it) nfn) acc)))))
+
+;; Parallel worker running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt over one LPT bucket.
 (def xa-air-opt-hl-par-chunk (task)
   (let ((sh (cdr task)))
-    (xa-air-opt-hl-fns-loop (car task) (car sh) (cdr sh) nil)))
+    (xa-air-opt-hl-par-loop (car task) (car sh) (cdr sh) nil)))
 
 ;; Build contiguous order-preserving chunks of functions paired with shared payload `shared` for `pmap-vec`.
 (def xa-air-opt-hl-split-loop (fns k nworkers q r shared acc)
@@ -352168,20 +352461,26 @@ gG U2 ^ !gG0 xA8w
     (reverse acc-rev)
     (xa-air-opt-hl-merge-loop res-vec (fx+ idx 1) n (xa-rev-prepend (at res-vec idx) acc-rev))))
 
-;; Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using 8-way `pmap-vec` for >=24 functions; the
-;; module-wide W13-C certifier and closed-world `mod-local` seed scan run first, before any split.
-(def xa-air-opt-hl-fns (fns0 data-kinds0 mod-data)
+;; Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions with configurable LPT parallel thresholds.
+(def xa-air-opt-hl-fns-opts (fns0 data-kinds0 mod-data (min-n i64) (min-w i64))
   (let* ((wcr (xa-air-wproof-certify-fns-opt fns0 data-kinds0))
          (fns (car wcr))
          (data-kinds (cdr wcr))
          (kd-ctx (xa-air-opt-kd-collect-seeds fns mod-data))
-         (n (xa-list-len fns)))
-    (if (fx>= n 24)
-      (let* ((nw 8)
-             (tasks (xa-air-opt-hl-split-loop fns 0 nw (fx/ n nw) (fxmod n nw) (cons data-kinds kd-ctx) nil))
-             (res-vec (pmap-vec xa-air-opt-hl-par-chunk tasks)))
-        (xa-air-opt-hl-merge-loop res-vec 0 (vec-len res-vec) nil))
-      (xa-air-opt-hl-fns-loop fns data-kinds kd-ctx nil))))
+         (tg (xa-air-opt-par-tag-all fns 0 nil 0))
+         (n (nth 1 tg))
+         (tw (nth 2 tg)))
+    (if (or (fx< n min-n) (fx< tw min-w))
+      (xa-air-opt-hl-fns-loop fns data-kinds kd-ctx nil)
+      (let* ((buckets (xa-air-opt-par-lpt-buckets (nth 0 tg) (xa-air-choose-nchunks n nil)))
+             (tasks (xa-air-opt-par-mk-tasks buckets (cons data-kinds kd-ctx) nil))
+             (m (xa-air-opt-par-merge-res (pmap-vec xa-air-opt-hl-par-chunk tasks))))
+        (xa-air-opt-par-strip-idx (cdr m) nil)))))
+
+;; Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using LPT `pmap-vec` for >= 24 functions and >= 200 inst weight;
+;; the module-wide W13-C certifier and closed-world `mod-local` seed scan run first, before any split.
+(def xa-air-opt-hl-fns (fns0 data-kinds0 mod-data)
+  (xa-air-opt-hl-fns-opts fns0 data-kinds0 mod-data 24 200))
 
 ;; Run AIR-H optimization, H-to-L lowering, and AIR-L optimization (skipping opt passes when `fast-p` is set).
 ;; The optimizing path fuses the per-function passes and runs the interprocedural effect fixpoint once on the
@@ -359197,17 +359496,25 @@ gG U2 ^ !gG0 xA8w
         (list (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (nth 0 r) (nth 5 r) (nth 6 ctx) (nth 6 r)
               (and (fx< (fx+ i 1) n) (xa-air-v-has-attr-p (xa-air-blk-attrs (at blocks (fx+ i 1))) "cold")))))))
 
+;; Rewrite one caller with a small per-function expansion budget (`thin` names thin callees) and jump merging,
+;; skipping callers with zero matching `call` sites before allocating block-name maps.
+(def xa-air-m4b-inline-air-one (fn candidates thin)
+  (let* ((blocks (xa-air-fn-blocks fn))
+         (nb (len blocks)))
+    (if (or (fx<= nb 0) (not (xa-air-opt-h-inline-has-site-p blocks 0 nb candidates (xa-air-fn-name fn))))
+      fn
+      (let ((nf (xa-air-m4b-inline-blocks blocks 0 nb fn candidates
+                  (list (xa-air-fn-valtbl fn) 0 (xa-air-opt-h-inline-seed-bnames blocks 0 nb (map)) 0 nil 0 thin 0
+                        (xa-air-v-has-attr-p (xa-air-blk-attrs (at blocks 0)) "cold")))))
+        (if (eq nf fn) fn (xa-air-m4b-merge-jumps nf))))))
+
 ;; Rewrite callers with a small per-function expansion budget (`thin` names the thin callees), retaining original
 ;; exported definitions.
 (def xa-air-m4b-inline-air-fns (fns candidates thin acc)
-  (if (null fns) (reverse acc)
-    (let* ((fn (car fns))
-           (blocks (xa-air-fn-blocks fn))
-           (nb (len blocks))
-           (nf (xa-air-m4b-inline-blocks blocks 0 nb fn candidates
-                 (list (xa-air-fn-valtbl fn) 0 (xa-air-opt-h-inline-seed-bnames blocks 0 nb (map)) 0 nil 0 thin 0
-                       (and (fx> nb 0) (xa-air-v-has-attr-p (xa-air-blk-attrs (at blocks 0)) "cold"))))))
-      (xa-air-m4b-inline-air-fns (cdr fns) candidates thin (cons (if (eq nf fn) fn (xa-air-m4b-merge-jumps nf)) acc)))))
+  (if (null fns)
+    (reverse acc)
+    (xa-air-m4b-inline-air-fns (cdr fns) candidates thin
+      (cons (xa-air-m4b-inline-air-one (car fns) candidates thin) acc))))
 
 ;; Count each terminator edge into a block (`blk-ref`, also inside `sw-arm`) in `cnt`.
 (def- xa-air-m4b-mj-count (ops cnt)
@@ -359519,11 +359826,11 @@ gG U2 ^ !gG0 xA8w
     (unified-jit-p 7)
     (t 8)))
 
-;; Lower a list of scanned definitions to AIR-H, using LPT-balanced parallel chunks only when `>= 160` defs justify CFG marshaling.
+;; Lower a list of scanned definitions to AIR-H, using LPT-balanced parallel chunks from 64 defs on.
 (def xa-air-m4b-lower-defs-par (defs sigs top-fn pure-clo)
   (let ((n (xa-list-len defs)))
-    (if (fx>= n 160)
-      (let* ((k 16)
+    (if (fx>= n 64)
+      (let* ((k (if (fx>= n 160) 16 8))
              (chunks (xa-air-lpt-partition (xa-air-weight-defs-loop defs nil) k))
              (tasks (xa-air-mk-lower-tasks chunks 0 sigs top-fn pure-clo nil)))
         (xa-air-merge-lower-chunks (pmap-vec xa-air-par-lower-chunk tasks) 0 nil nil))
@@ -360662,7 +360969,7 @@ gG U2 ^ !gG0 xA8w
          (final-cmod (nth 0 pk))
          (final-fns (nth 1 pk))
          (data (nth 2 pk)))
-    (if (fx>= (xa-list-len final-fns) 128)
+    (if (fx>= (xa-list-len final-fns) 64)
       (xa-air-m4b-finish-hmod-par final-cmod top-fn nil final-fns data chk)
       (let ((_c (xa-air-run-deferred-chk chk)))
         (xa-air-m4b-finish-hmod final-cmod top-fn nil nil t
@@ -362555,6 +362862,50 @@ gG U2 ^ !gG0 xA8w
 (def xa-obj-prep-lmod (forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash) (!io !try !jit)
   (xa-obj-prep-lmod-fpc forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash nil))
 
+;; Collect `xa-air-par-lower-chunk` results into `(funcs . data)`, propagating the first worker error in LPT bucket order if any.
+(def- xa-obj-collect-lower-res (res-vec (i i64) (n i64) facc-rev dacc-rev)
+  (if (fx>= i n)
+    (xa-air-ok (cons (reverse facc-rev) (reverse dacc-rev)))
+    (let ((cr (vec-ref res-vec i)))
+      (if (xa-air-err-p cr)
+        cr
+        (let ((pl (cdr cr)))
+          (xa-obj-collect-lower-res res-vec (fx+ i 1) n
+            (xa-rev-prepend (car pl) facc-rev)
+            (xa-rev-prepend (cdr pl) dacc-rev)))))))
+
+;; Lower `cmod` to AIR-H using deterministic LPT `pmap-vec` when `>= 64` defs and no FFI callbacks.
+(def- xa-obj-lower-cmod-par (cmod top-fn)
+  (if (fx< (xa-list-len (xa-cmod-xcmfunord cmod)) 64)
+    (xa-air-l-lower-mod-cmod-opts cmod top-fn (list "module" t nil))
+    (let* ((cb-map (xa-ffi-collect-callback-map cmod))
+           (has-cb (and (not (null cb-map)) (fx> (map-len cb-map) 0))))
+      (if has-cb
+        (xa-air-l-lower-mod-cmod-opts cmod top-fn (list "module" t nil))
+        (let* ((tfn (cond
+                      ((null top-fn) "xa_main")
+                      ((and (stringp top-fn) (fx> (len top-fn) 0)) top-fn)
+                      (t (let ((ts (xa-air-ident-str top-fn))) (if (stringp ts) ts "xa_main")))))
+               (sr (xa-air-l-scan-cmod cmod tfn nil)))
+          (if (xa-air-err-p sr)
+            sr
+            (let* ((sigs (nth 0 (cdr sr)))
+                   (defs (nth 1 (cdr sr)))
+                   (n (xa-list-len defs))
+                   (pure-clo (xa-air-l-cmod-pure-clo-p cmod t))
+                   (has-ext (xa-air-l-has-extern-c-sigs-p sigs))
+                   (mr (if (fx< n 64)
+                         (xa-air-par-lower-chunk (list 0 defs sigs tfn pure-clo))
+                         (let* ((chunks (xa-air-lpt-partition (xa-air-weight-defs-loop defs nil) (xa-air-choose-nchunks n nil)))
+                                (tasks (xa-air-mk-lower-tasks chunks 0 sigs tfn pure-clo nil)))
+                           (xa-obj-collect-lower-res (pmap-vec xa-air-par-lower-chunk tasks) 0 (vec-len tasks) nil nil)))))
+              (if (xa-air-err-p mr)
+                mr
+                (let* ((fns0 (car (cdr mr)))
+                       (fns (xa-air-l-tag-mod-locals (xa-air-l-fix-effects-opts fns0 has-ext) cmod tfn cb-map))
+                       (mattrs (if has-ext (list "target-independent" "privileged") (list "target-independent"))))
+                  (xa-air-ok (xa-air-mk-mod "module" (cdr (cdr mr)) fns mattrs)))))))))))
+
 ;; `xa-obj-prep-lmod` with explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for `--` CLI fallback).
 (def xa-obj-prep-lmod-fpc (forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash fp-contract) (!io !try !jit)
   (let* ((mt-opts (xa-mt-opts-mk-cli td t lib-p pfx minos sdk (xa-be-a64-cli-lse-p)))
@@ -362566,12 +362917,12 @@ gG U2 ^ !gG0 xA8w
          (exps (if (pairp ffi) (cdr ffi) nil))
          (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
-         (lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "module" t nil)))
+         (lr (xa-obj-lower-cmod-par cmod0 top-fn))
          (hmod0 (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)))
          (hmod (if (xa-obj-wasm-no-simd-p td) (xa-obj-no-loop-vec-mod hmod0) hmod0))
          (mod-data (xa-air-mod-data hmod))
          (data-map (xa-air-build-data-map-loop mod-data (map)))
-         (lmod0 (xa-air-opt-compile-hmod-opts nil hmod nil))
+         (lmod0 (xa-air-opt-compile-hmod nil hmod))
          (lmod (if (xa-tgt-wasm-p td) (xa-obj-wasm-unspec-print-mod lmod0) lmod0))
          (lfuncs (xa-air-mod-funcs lmod))
          (fn-lbl-map (xa-air-reg-lifted-lams-loop lfuncs fn-lbl-map0 0))

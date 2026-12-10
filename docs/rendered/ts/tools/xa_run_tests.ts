@@ -3038,6 +3038,7 @@ function xrtWave1CoreJobs(repo: unknown, needCd: unknown, wd: unknown, selfExe: 
       xrtAlnScript(repo, "tests/compiler/bytes_find_html_special_test.aln", null),
       envS
     ]),
+    xrtMkJob(sym("temp-cmd"), "p3-par-o2-a64-xao", "", [repo, needCd, "p3t4", xrtAlnScript(repo, "tests/compiler/p3_par_o2_a64_xao_test.aln", null), envS]),
     xrtMkJob(sym("temp-cmd"), "o2-licm-loopsroa-soundness", "", [
       repo,
       needCd,

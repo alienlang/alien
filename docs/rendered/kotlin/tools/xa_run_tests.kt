@@ -3674,6 +3674,18 @@ private fun xrtWave1CoreJobs(repo: Any?, needCd: Any?, wd: Any?, selfExe: Any?, 
         ),
         xrtMkJob(
             "temp-cmd",
+            "p3-par-o2-a64-xao",
+            "",
+            listOf(
+                repo,
+                needCd,
+                "p3t4",
+                xrtAlnScript(repo, "tests/compiler/p3_par_o2_a64_xao_test.aln", null),
+                envS
+            )
+        ),
+        xrtMkJob(
+            "temp-cmd",
             "o2-licm-loopsroa-soundness",
             "",
             listOf(
