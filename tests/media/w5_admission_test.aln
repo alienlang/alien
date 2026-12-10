@@ -291,13 +291,16 @@
                  ((res/Ok plan)
                   (let* ((wb (mp/pipeplan-working-bytes plan))
                          (wk (mp/pipeplan-work plan))
-                         ;; Independent Addendum 6.4 formula check for 1x4 RGBA media_par B=4 Brightness:
+                         ;; Independent W6 reconciled formula check for 1x4 RGBA media_par B=4 Brightness:
+                         ;; B_shared = B_filt_luts(1) = 320; B_band_work = B_filt_row(1, 4) = 2*128 + 128 + 320 = 704
                          ;; B_band_out = cap_align(4) = 128; B_band_meta = cap_align(32)+224*4 = 128+896 = 1024
-                         ;; B_final = cap_align(16)+1024 = 1152; B_pipe_par = 4*(2*128 + 4194304) + 1024 + 1152 = 16780416
-                         ;; W_pipe = 16 + 8*4 + 16*1 + 16 + 3*4 + (64*4 + 16) + (64*4 + 32) = 652
-                         (ind-wb (fx+ (fx* 4 (fx+ (fx* 2 (ind-cap-align 4)) 4194304))
-                                      (fx+ (fx+ (ind-cap-align 32) (fx* 224 4)) (fx+ (ind-cap-align 16) 1024))))
-                         (ind-wk (fx+ 16 (fx+ 32 (fx+ 16 (fx+ 16 (fx+ 12 (fx+ (fx+ 256 16) (fx+ 256 32))))))))
+                         ;; B_final = cap_align(16)+1024 = 1152
+                         ;; B_pipe_par = 320 + 4*(704 + 2*128 + 4194304) + 1024 + 1152 = 16783552
+                         ;; W_pipe = 16 + 8*4 + 16*1 + 256*1 + 16 + 3*4 + (64*4 + 16) + (64*4 + 32) = 908
+                         (ind-wb (fx+ 320
+                                   (fx+ (fx* 4 (fx+ 704 (fx+ (fx* 2 (ind-cap-align 4)) 4194304)))
+                                        (fx+ (fx+ (ind-cap-align 32) (fx* 224 4)) (fx+ (ind-cap-align 16) 1024)))))
+                         (ind-wk (fx+ 16 (fx+ 32 (fx+ 16 (fx+ 256 (fx+ 16 (fx+ 12 (fx+ (fx+ 256 16) (fx+ 256 32)))))))))
                          (pl-ok (mf/pipeline-limits wb wk))
                          (pl-wb1 (mf/pipeline-limits (fx- wb 1) wk))
                          (pl-wk1 (mf/pipeline-limits wb (fx- wk 1))))
@@ -523,11 +526,110 @@
                              "h3-thumbnail-genuine-combined-memory" e4))))))))))))
     e5))
 
+;; Wraps two u8-vecs into a typed (vec u8-vec) for frame-make.
+(def- u8v2 ((a u8-vec) (b u8-vec)) -> (vec u8-vec) (vec a b))
+
+;; Builds a list of n identical FilterBrightness stages for W6 admission testing.
+(def- make-n-bright ((n i64) (acc (list mfilt/FilterStage))) -> (list mfilt/FilterStage)
+  (if (fx<= n 0) acc (make-n-bright (fx- n 1) (cons (mfilt/FilterBrightness 1) acc))))
+
+;; Tests exact W6 reconciled bound-1 / bound admission for YUV, Filter, LUT, Resize, and Pipeline.
+(def- test-w6-admission-bounds ((errs (list str))) -> (list str)
+  (let* ((fl (mf/frame-default-limits))
+         (pl-big (mf/pipeline-default-limits))
+         ;; 1) YUV: 4x4 nv12 -> yuv-to-rgba (B_yuv_lut=320, B_yuv_row(4)=960, W_yuv_setup=256)
+         (e0
+          (match (mf/frame-make 4 4 'nv12 (u8v2 (u8-vec-make 16 100) (u8-vec-make 8 128))
+                                (vec (mf/plane-make 0 0 4 1 4 4 1) (mf/plane-make 1 0 4 2 2 2 2)) fl)
+            ((res/Err _) (chk nil "w6-yuv-src" errs))
+            ((res/Ok f4)
+             (let* ((wb-y (fx+ (ind-cap-align 64) (fx+ 1024 (fx+ 320 960))))
+                    (wk-y (fx+ 272 (fx* 16 16)))
+                    (wb-p (fx+ 128 (fx+ 320 960))))
+               (chk (and (res/ok-p (myuv/yuv-to-rgba f4 (myuv/YuvLibyuvBt601) fl (mf/pipeline-limits wb-y wk-y)))
+                         (res/err-p (myuv/yuv-to-rgba f4 (myuv/YuvLibyuvBt601) fl (mf/pipeline-limits (fx- wb-y 1) wk-y)))
+                         (res/err-p (myuv/yuv-to-rgba f4 (myuv/YuvLibyuvBt601) fl (mf/pipeline-limits wb-y (fx- wk-y 1))))
+                         (res/ok-p (myuv/yuv-to-rgba-plan f4 (myuv/YuvLibyuvBt601) 64 0 16 (mf/pipeline-limits wb-p wk-y)))
+                         (res/err-p (myuv/yuv-to-rgba-plan f4 (myuv/YuvLibyuvBt601) 64 0 16 (mf/pipeline-limits (fx- wb-p 1) wk-y)))
+                         (res/err-p (myuv/yuv-to-rgba-plan f4 (myuv/YuvLibyuvBt601) 64 0 16 (mf/pipeline-limits wb-p (fx- wk-y 1)))))
+                    "w6-yuv-exact-bounds" errs)))))
+         ;; 2) Filter: 100 brightness stages on 1x1 rgba8 (B_filt_luts=32000, W_filt_luts=25600, B_filt_row=704)
+         ;;    and FilterColorMatrix on 1x1 rgba8 (B_filt_row=704)
+         (e1
+          (match (mf/frame-make-packed 1 1 'rgba8 (u8-vec-make 4 80) fl)
+            ((res/Err _) (chk nil "w6-filt-src" e0))
+            ((res/Ok f1)
+             (let* ((st100 (make-n-bright 100 nil))
+                    (wb-100 (fx+ 32000 (fx+ 704 (fx+ (ind-cap-align 4) 1024))))
+                    (wk-100 (fx+ 16 (fx+ 1600 (fx+ 25600 300))))
+                    (mat-st (list (mfilt/color-matrix-stage 256 0 0 0 0 256 0 0 0 0 256 0)))
+                    (wb-mat (fx+ 704 (fx+ (ind-cap-align 4) 1024)))
+                    (wk-mat (fx+ 16 (fx+ 16 18))))
+               (chk (and (res/ok-p (mfilt/filter-frame f1 st100 fl (mf/pipeline-limits wb-100 wk-100)))
+                         (res/err-p (mfilt/filter-frame f1 st100 fl (mf/pipeline-limits (fx- wb-100 1) wk-100)))
+                         (res/err-p (mfilt/filter-frame f1 st100 fl (mf/pipeline-limits wb-100 (fx- wk-100 1))))
+                         (res/ok-p (mfilt/filter-frame f1 mat-st fl (mf/pipeline-limits wb-mat wk-mat)))
+                         (res/err-p (mfilt/filter-frame f1 mat-st fl (mf/pipeline-limits (fx- wb-mat 1) wk-mat))))
+                    "w6-filter-100bright-and-matrix-bounds" e0)))))
+         ;; 3) LUT: lut-apply-frame on 1x1 rgba8 with N=2 (B_lut_axis=1088, W_lut_axis=256)
+         (e2
+          (match (mlut/lut-identity 2)
+            ((res/Err _) (chk nil "w6-lut2-mk" e1))
+            ((res/Ok lut2)
+             (match (mf/frame-make-packed 1 1 'rgba8 (u8-vec-make 4 90) fl)
+               ((res/Err _) (chk nil "w6-lut-src" e1))
+               ((res/Ok f1)
+                (let* ((wb-l (fx+ (ind-cap-align 96) (fx+ 1088 (fx+ (ind-cap-align 4) 1024))))
+                       (wk-l (fx+ 272 32)))
+                  (chk (and (res/ok-p (mlut/lut-apply-frame f1 lut2 fl (mf/pipeline-limits wb-l wk-l)))
+                            (res/err-p (mlut/lut-apply-frame f1 lut2 fl (mf/pipeline-limits (fx- wb-l 1) wk-l)))
+                            (res/err-p (mlut/lut-apply-frame f1 lut2 fl (mf/pipeline-limits wb-l (fx- wk-l 1)))))
+                       "w6-lut-apply-frame-bounds" e1)))))))
+         ;; 4) Resize: resize-frame 4x4 -> 2x2 rgba8 (B_resize_desc=320 included in b-band-h)
+         (e3
+          (match (mf/frame-make-packed 4 4 'rgba8 (u8-vec-make 64 70) fl)
+            ((res/Err _) (chk nil "w6-rsz-src" e2))
+            ((res/Ok f4)
+             (match (mres/resize-admit 4 4 2 2 4 (mres/ResizeBilinear) 1 nil fl pl-big 100000000)
+               ((res/Err _) (chk nil "w6-rsz-admit" e2))
+               ((res/Ok bud)
+                (let* ((wb-r (mres/resizebudget-working-bytes bud))
+                       (wk-r (mres/resizebudget-work bud))
+                       (bh-exp (fx+ (ind-cap-align (fx* 4 (fx* 4 (fx* 2 4)))) 320)))
+                  (chk (and (fx= (mres/resizebudget-b-band-h bud) bh-exp)
+                            (res/ok-p (mres/resize-frame f4 2 2 (mres/ResizeBilinear) fl (mf/pipeline-limits wb-r wk-r)))
+                            (res/err-p (mres/resize-frame f4 2 2 (mres/ResizeBilinear) fl (mf/pipeline-limits (fx- wb-r 1) wk-r))))
+                       "w6-resize-desc-bounds" e2)))))))
+         ;; 5) Pipeline: combined YUV + LUT + Filter + Resize exact bound-1 / bound
+         (e4
+          (match (mlut/lut-identity 2)
+            ((res/Err _) (chk nil "w6-pipe-lut" e3))
+            ((res/Ok lut2)
+             (match (mf/frame-make 4 4 'nv21 (u8v2 (u8-vec-make 16 120) (u8-vec-make 8 128))
+                                   (vec (mf/plane-make 0 0 4 1 4 4 1) (mf/plane-make 1 0 4 2 2 2 2)) fl)
+               ((res/Err _) (chk nil "w6-pipe-src" e3))
+               ((res/Ok fnv)
+                (let ((sp (mp/pipe-spec (mp/OrderGradeThenResize) (myuv/YuvLibyuvBt601)
+                                        (res/Some lut2)
+                                        (list (mfilt/FilterContrast 280))
+                                        (mp/DoResize 2 2 (mres/ResizeArea)))))
+                  (match (mp/pipeline-admit fnv sp 1 nil fl pl-big)
+                    ((res/Err msg) (chk nil (cat "w6-pipe-admit:" msg) e3))
+                    ((res/Ok plan)
+                     (let ((wb (mp/pipeplan-working-bytes plan))
+                           (wk (mp/pipeplan-work plan)))
+                       (chk (and (res/ok-p (mp/pipeline-run fnv sp fl (mf/pipeline-limits wb wk)))
+                                 (res/err-p (mp/pipeline-run fnv sp fl (mf/pipeline-limits (fx- wb 1) wk)))
+                                 (res/err-p (mp/pipeline-run fnv sp fl (mf/pipeline-limits wb (fx- wk 1)))))
+                            "w6-pipeline-combined-bounds" e3)))))))))))
+    e4))
+
 ;; Main entry point returning MEDIA_W5_ADMISSION_OK on success or FAIL list on failure.
 (def main () -> str (!io)
   (let* ((e0 (test-png-admission nil))
          (e1 (test-pipeline-admission e0))
-         (errs (test-h1-and-h3 e1)))
+         (e2 (test-h1-and-h3 e1))
+         (errs (test-w6-admission-bounds e2)))
     (if (null errs)
       "MEDIA_W5_ADMISSION_OK"
       (cat "FAIL: " (string-join (reverse errs) ", ")))))
