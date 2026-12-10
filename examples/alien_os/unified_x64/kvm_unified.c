@@ -22,6 +22,7 @@
 #include <poll.h>
 #include <sched.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <sys/file.h>
 #include <sys/mman.h>
@@ -91,10 +92,21 @@ typedef struct {
     char why[256];
 } Vm;
 typedef struct {
+    int head, n;
+    uint64_t addr[4];
+    uint32_t len[4];
+    uint16_t fl[4];
+    uint32_t type;
+    uint64_t sector, total, req_gen;
+    uint8_t *buf;
+    uint8_t stack_buf[32768];
+} BlkReq;
+typedef struct {
     Vdev dev;
-    int fd, kick;
+    int fd, kick, has_handoff;
     uint64_t sectors;
     pthread_cond_t cond;
+    BlkReq handoff;
 } Blk;
 typedef struct {
     Vdev dev;
@@ -554,19 +566,17 @@ static int com1_io(uint16_t port, int out, uint8_t *data, uint32_t size, uint32_
 }
 
 /* ---- Block device: private host staging buffers + unlocked disk I/O + VIRTIO_BLK_T_FLUSH ---- */
-typedef struct {
-    int head, n;
-    uint64_t addr[4];
-    uint32_t len[4];
-    uint16_t fl[4];
-    uint32_t type;
-    uint64_t sector, total, req_gen;
-    uint8_t *buf;
-    uint8_t stack_buf[4096];
-} BlkReq;
+static void blk_reset(Vdev *v) {
+    Blk *b = (Blk *)v;
+    if (b->has_handoff) {
+        if (b->handoff.buf && b->handoff.buf != b->handoff.stack_buf) free(b->handoff.buf);
+        b->handoff.buf = NULL;
+        b->has_handoff = 0;
+    }
+}
 
 static int blk_pop_req_locked(Blk *b, Vq *q, int head, BlkReq *r) {
-    memset(r, 0, sizeof *r);
+    memset(r, 0, offsetof(BlkReq, stack_buf));
     r->head = head;
     uint16_t next;
     int n = 0;
@@ -606,17 +616,154 @@ static int blk_pop_req_locked(Blk *b, Vq *q, int head, BlkReq *r) {
     return 0;
 }
 
+static int blk_inline_enabled(void) {
+    return opt.blk_delay_ms == 0 && opt.inject_blk_stall_ms == 0 && !opt.inject_stale_blk_worker;
+}
+
+/* Executes one popped VirtIO-Blk request; enters and returns with blk.dev.lock held. */
+static void blk_exec_one_locked(BlkReq *req) {
+    ++blk.dev.active_workers;
+    pthread_mutex_unlock(&blk.dev.lock);
+
+    if (opt.blk_delay_ms > 0) usleep((useconds_t)opt.blk_delay_ms * 1000);
+    if (opt.capstone && req->sector >= 8208ull && opt.inject_blk_stall_ms > 0 && !atomic_exchange(&stall_injected, 1))
+        usleep((useconds_t)opt.inject_blk_stall_ms * 1000);
+    if (opt.capstone && req->sector >= 8208ull && opt.inject_stale_blk_worker && !atomic_exchange(&stale_worker_injected, 1)) {
+        uint64_t t0 = now_ns();
+        while (!atomic_load(&vm.stop) && now_ns() - t0 < 500000000ull) {
+            pthread_mutex_lock(&blk.dev.lock);
+            int changed = blk.dev.reset_gen != req->req_gen;
+            pthread_mutex_unlock(&blk.dev.lock);
+            if (changed) break;
+            usleep(1000);
+        }
+    }
+
+    int skip_io = 0;
+    if (req->type == 1 || req->type == VIRTIO_BLK_T_FLUSH) {
+        pthread_mutex_lock(&blk.dev.lock);
+        if (req->req_gen != blk.dev.reset_gen || blk.dev.quarantined) skip_io = 1;
+        pthread_mutex_unlock(&blk.dev.lock);
+    }
+
+    uint8_t st = 0;
+    if (skip_io) {
+        st = 1;
+    } else if (req->type == 0 || req->type == 1) {
+        uint64_t off = req->sector * 512ull;
+        if (req->sector > blk.sectors || req->total > blk.sectors * 512ull - off) st = 1;
+        else if ((req->type == 0 ? pread(blk.fd, req->buf, (size_t)req->total, (off_t)off)
+                                 : pwrite(blk.fd, req->buf, (size_t)req->total, (off_t)off)) !=
+                 (ssize_t)req->total)
+            st = 1;
+    } else if (req->type == VIRTIO_BLK_T_FLUSH) {
+        if (fdatasync(blk.fd) != 0) st = 1;
+    } else {
+        st = 2;
+    }
+
+    pthread_mutex_lock(&blk.dev.lock);
+    --blk.dev.active_workers;
+    if (blk.dev.active_workers == 0) pthread_cond_broadcast(&blk.dev.drain_cond);
+
+    if (req->req_gen == blk.dev.reset_gen && !blk.dev.quarantined && vd_live(&blk.dev, 0)) {
+        int ok = 1;
+        if (req->type == 0 && st == 0) {
+            uint64_t pos = 0;
+            for (int k = 1; k < req->n - 1; ++k) {
+                uint8_t *dst = vd_gpa(&blk.dev, req->addr[k], req->len[k]);
+                if (!dst) { ok = 0; break; }
+                memcpy(dst, req->buf + pos, req->len[k]);
+                pos += req->len[k];
+            }
+        }
+        uint8_t *status = ok ? vd_gpa(&blk.dev, req->addr[req->n - 1], 1) : NULL;
+        if (ok && status) {
+            *status = st;
+            uint32_t ul = (uint32_t)((req->type == 0 ? req->total : 0) + 1);
+            vd_push_used(&blk.dev, &blk.dev.q[0], (uint32_t)req->head, ul);
+            ++blk.dev.requests;
+            blk.dev.bytes += req->total;
+            vd_interrupt(&blk.dev);
+        } else {
+            vd_fault(&blk.dev, "block completion out of DMA aperture");
+        }
+    }
+    if (req->buf && req->buf != req->stack_buf) free(req->buf);
+}
+
+/* True when the next queued block request is a small (<= 32 KiB) non-flush READ/WRITE safe to run inline
+ * without blocking a vCPU in fdatasync or huge host I/O, and no async worker or handoff is pending. */
+static int blk_peek_inline_ok(Blk *b, const Vq *q) {
+    if (!blk_inline_enabled() || b->dev.active_workers != 0 || b->has_handoff || !vd_live(&b->dev, 0)) return 0;
+    const uint8_t *avail = b->dev.ram + q->avail;
+    uint16_t idx = __atomic_load_n((const uint16_t *)(avail + 2), __ATOMIC_ACQUIRE);
+    if (idx == q->last_avail || (uint16_t)(idx - q->last_avail) > q->num) return 0;
+    uint16_t head;
+    memcpy(&head, avail + 4 + 2ull * (q->last_avail % q->num), 2);
+    if (head >= q->num) return 0;
+    uint64_t addr;
+    uint32_t dlen[4];
+    uint16_t fl, next;
+    if (vd_desc(&b->dev, q, head, &addr, &dlen[0], &fl, &next) != 0 || dlen[0] < 16 || (fl & VD_DESC_WRITE) ||
+        !(fl & VD_DESC_NEXT))
+        return 0;
+    uint8_t *hdr = vd_gpa(&b->dev, addr, 16);
+    if (!hdr) return 0;
+    uint32_t type;
+    memcpy(&type, hdr, 4);
+    if (type != 0 && type != 1) return 0;
+    int n = 1;
+    for (uint32_t i = next;; i = next) {
+        if (n == 4 || vd_desc(&b->dev, q, i, &addr, &dlen[n], &fl, &next) != 0) return 0;
+        ++n;
+        if (!(fl & VD_DESC_NEXT)) break;
+    }
+    if (n < 3) return 0;
+    uint64_t total = 0;
+    for (int k = 1; k < n - 1; ++k) total += dlen[k];
+    return total <= sizeof b->handoff.stack_buf;
+}
+
 static void blk_notify(Vdev *v, unsigned q) {
     (void)q;
     Blk *b = (Blk *)v;
-    b->kick = 1;
-    pthread_cond_signal(&b->cond);
+    while (blk_peek_inline_ok(b, &b->dev.q[0])) {
+        int head = vd_pop(&b->dev, &b->dev.q[0]);
+        if (head < 0) break;
+        BlkReq req;
+        if (blk_pop_req_locked(b, &b->dev.q[0], head, &req) != 0) {
+            vd_fault(&b->dev, "malformed block request");
+            return;
+        }
+        /* Re-check after pop against guest TOCTOU mutation of header type or descriptor length. */
+        if ((req.type != 0 && req.type != 1) || req.total > sizeof req.stack_buf) {
+            memcpy(&b->handoff, &req, offsetof(BlkReq, stack_buf));
+            if (req.buf == req.stack_buf) {
+                memcpy(b->handoff.stack_buf, req.stack_buf, (size_t)req.total);
+                b->handoff.buf = b->handoff.stack_buf;
+            }
+            b->has_handoff = 1;
+            b->kick = 1;
+            pthread_cond_signal(&b->cond);
+            break;
+        }
+        blk_exec_one_locked(&req);
+    }
+    if (vd_live(&b->dev, 0)) {
+        const uint8_t *avail = b->dev.ram + b->dev.q[0].avail;
+        uint16_t idx = __atomic_load_n((const uint16_t *)(avail + 2), __ATOMIC_ACQUIRE);
+        if (idx != b->dev.q[0].last_avail) {
+            b->kick = 1;
+            pthread_cond_signal(&b->cond);
+        }
+    }
 }
 static void *blk_thread(void *arg) {
     (void)arg;
     pthread_mutex_lock(&blk.dev.lock);
     while (!atomic_load(&vm.stop)) {
-        if (!blk.kick) {
+        if (!blk.kick && !blk.has_handoff) {
             struct timespec ts;
             clock_gettime(CLOCK_REALTIME, &ts);
             ts.tv_nsec += 50000000;
@@ -625,82 +772,36 @@ static void *blk_thread(void *arg) {
             continue;
         }
         blk.kick = 0;
-        int head;
-        while (vd_live(&blk.dev, 0) && (head = vd_pop(&blk.dev, &blk.dev.q[0])) >= 0) {
+        while (!atomic_load(&vm.stop)) {
+            while (blk.dev.active_workers > 0 && !atomic_load(&vm.stop))
+                pthread_cond_wait(&blk.dev.drain_cond, &blk.dev.lock);
+            if (atomic_load(&vm.stop)) break;
             BlkReq req;
+            if (blk.has_handoff) {
+                memcpy(&req, &blk.handoff, offsetof(BlkReq, stack_buf));
+                if (blk.handoff.buf == blk.handoff.stack_buf) {
+                    memcpy(req.stack_buf, blk.handoff.stack_buf, (size_t)req.total);
+                    req.buf = req.stack_buf;
+                }
+                blk.handoff.buf = NULL;
+                blk.has_handoff = 0;
+                blk_exec_one_locked(&req);
+                continue;
+            }
+            if (!vd_live(&blk.dev, 0)) break;
+            int head = vd_pop(&blk.dev, &blk.dev.q[0]);
+            if (head < 0) break;
             if (blk_pop_req_locked(&blk, &blk.dev.q[0], head, &req) != 0) {
                 vd_fault(&blk.dev, "malformed block request");
                 break;
             }
-            ++blk.dev.active_workers;
-            pthread_mutex_unlock(&blk.dev.lock);
-
-            if (opt.blk_delay_ms > 0) usleep((useconds_t)opt.blk_delay_ms * 1000);
-            if (opt.capstone && req.sector >= 8208ull && opt.inject_blk_stall_ms > 0 && !atomic_exchange(&stall_injected, 1))
-                usleep((useconds_t)opt.inject_blk_stall_ms * 1000);
-            if (opt.capstone && req.sector >= 8208ull && opt.inject_stale_blk_worker && !atomic_exchange(&stale_worker_injected, 1)) {
-                uint64_t t0 = now_ns();
-                while (!atomic_load(&vm.stop) && now_ns() - t0 < 500000000ull) {
-                    pthread_mutex_lock(&blk.dev.lock);
-                    int changed = blk.dev.reset_gen != req.req_gen;
-                    pthread_mutex_unlock(&blk.dev.lock);
-                    if (changed) break;
-                    usleep(1000);
-                }
-            }
-
-            int skip_io = 0;
-            if (req.type == 1 || req.type == VIRTIO_BLK_T_FLUSH) {
-                pthread_mutex_lock(&blk.dev.lock);
-                if (req.req_gen != blk.dev.reset_gen || blk.dev.quarantined) skip_io = 1;
-                pthread_mutex_unlock(&blk.dev.lock);
-            }
-
-            uint8_t st = 0;
-            if (skip_io) {
-                st = 1;
-            } else if (req.type == 0 || req.type == 1) {
-                uint64_t off = req.sector * 512ull;
-                if (req.sector > blk.sectors || req.total > blk.sectors * 512ull - off) st = 1;
-                else if ((req.type == 0 ? pread(blk.fd, req.buf, (size_t)req.total, (off_t)off)
-                                        : pwrite(blk.fd, req.buf, (size_t)req.total, (off_t)off)) !=
-                         (ssize_t)req.total)
-                    st = 1;
-            } else if (req.type == VIRTIO_BLK_T_FLUSH) {
-                if (fdatasync(blk.fd) != 0) st = 1;
-            } else {
-                st = 2;
-            }
-
-            pthread_mutex_lock(&blk.dev.lock);
-            --blk.dev.active_workers;
-            if (blk.dev.active_workers == 0) pthread_cond_broadcast(&blk.dev.drain_cond);
-
-            if (req.req_gen == blk.dev.reset_gen && !blk.dev.quarantined && vd_live(&blk.dev, 0)) {
-                int ok = 1;
-                if (req.type == 0 && st == 0) {
-                    uint64_t pos = 0;
-                    for (int k = 1; k < req.n - 1; ++k) {
-                        uint8_t *dst = vd_gpa(&blk.dev, req.addr[k], req.len[k]);
-                        if (!dst) { ok = 0; break; }
-                        memcpy(dst, req.buf + pos, req.len[k]);
-                        pos += req.len[k];
-                    }
-                }
-                uint8_t *status = ok ? vd_gpa(&blk.dev, req.addr[req.n - 1], 1) : NULL;
-                if (ok && status) {
-                    *status = st;
-                    uint32_t ul = (uint32_t)((req.type == 0 ? req.total : 0) + 1);
-                    vd_push_used(&blk.dev, &blk.dev.q[0], (uint32_t)req.head, ul);
-                    ++blk.dev.requests;
-                    blk.dev.bytes += req.total;
-                    vd_interrupt(&blk.dev);
-                } else {
-                    vd_fault(&blk.dev, "block completion out of DMA aperture");
-                }
-            }
-            if (req.buf && req.buf != req.stack_buf) free(req.buf);
+            blk_exec_one_locked(&req);
         }
+    }
+    if (blk.has_handoff) {
+        if (blk.handoff.buf && blk.handoff.buf != blk.handoff.stack_buf) free(blk.handoff.buf);
+        blk.handoff.buf = NULL;
+        blk.has_handoff = 0;
     }
     pthread_mutex_unlock(&blk.dev.lock);
     return NULL;
@@ -1603,30 +1704,36 @@ static void *vcpu_main(void *arg) {
     return NULL;
 }
 static struct kvm_cpuid2 *cached_cpuid = NULL;
-static int set_cpuid(int vcpu, int id) {
-    if (!cached_cpuid) {
-        uint32_t nent = 256;
-        for (int attempt = 0; attempt < 4; ++attempt, nent *= 2) {
-            struct kvm_cpuid2 *c = calloc(1, sizeof *c + nent * sizeof(struct kvm_cpuid_entry2));
-            if (!c) return -1;
-            c->nent = nent;
-            if (ioctl(vm.kvm, KVM_GET_SUPPORTED_CPUID, c) == 0) {
-                for (uint32_t k = 0; k < c->nent; ++k) {
-                    struct kvm_cpuid_entry2 *e = &c->entries[k];
-                    if (e->function == 7 && e->index == 0) {
-                        if (opt.mask_smap) e->ebx &= ~(1u << 20); /* CPUID.7.0:EBX.SMAP */
-                        if (opt.mask_umip) e->ecx &= ~(1u << 2);  /* CPUID.7.0:ECX.UMIP */
-                    }
+static int fetch_supported_cpuid(void) {
+    if (cached_cpuid) return 0;
+    uint32_t nent = 128;
+    for (int attempt = 0; attempt < 5; ++attempt, nent *= 2) {
+        struct kvm_cpuid2 *c = calloc(1, sizeof *c + nent * sizeof(struct kvm_cpuid_entry2));
+        if (!c) return -1;
+        c->nent = nent;
+        if (ioctl(vm.kvm, KVM_GET_SUPPORTED_CPUID, c) == 0) {
+            for (uint32_t k = 0; k < c->nent; ++k) {
+                struct kvm_cpuid_entry2 *e = &c->entries[k];
+                if (e->function == 7 && e->index == 0) {
+                    if (opt.mask_smap) e->ebx &= ~(1u << 20); /* CPUID.7.0:EBX.SMAP */
+                    if (opt.mask_umip) e->ecx &= ~(1u << 2);  /* CPUID.7.0:ECX.UMIP */
                 }
-                cached_cpuid = c;
-                break;
             }
-            int err = errno;
-            free(c);
-            if (err != E2BIG) return -1;
+            cached_cpuid = c;
+            return 0;
         }
-        if (!cached_cpuid) return -1;
+        int err = errno;
+        free(c);
+        if (err != E2BIG) {
+            errno = err;
+            return -1;
+        }
     }
+    errno = E2BIG;
+    return -1;
+}
+static int set_cpuid(int vcpu, int id) {
+    if (!cached_cpuid && fetch_supported_cpuid() != 0) return -1;
     for (uint32_t k = 0; k < cached_cpuid->nent; ++k) {
         struct kvm_cpuid_entry2 *e = &cached_cpuid->entries[k];
         if (e->function == 1) e->ebx = (e->ebx & 0x00ffffffu) | ((uint32_t)id << 24);
@@ -1661,6 +1768,43 @@ static int bsp_regs(uint64_t entry) {
     r.rflags = 2;
     return ioctl(vm.vcpu[0], KVM_SET_REGS, &r);
 }
+typedef struct {
+    int rc;
+    int err;
+} VmPrepRes;
+
+/* Overlaps guest RAM allocation (2 MiB THP-aligned), kernel SHA-256, ELF copy, and KVM_GET_SUPPORTED_CPUID
+ * with KVM_CREATE_VM / IRQCHIP / vCPU creation; joined before main touches vm.ram, kimg_sha256, or cached_cpuid. */
+static void *vm_prep_thread(void *arg) {
+    VmPrepRes *res = (VmPrepRes *)arg;
+    res->rc = 0;
+    res->err = 0;
+    size_t align = 2u << 20;
+    uint8_t *raw = mmap(NULL, G_RAM_SIZE + align, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (raw == MAP_FAILED) {
+        res->rc = -1;
+        res->err = errno;
+        return NULL;
+    }
+    uintptr_t base = ((uintptr_t)raw + align - 1) & ~(uintptr_t)(align - 1);
+    size_t head = base - (uintptr_t)raw;
+    if (head) munmap(raw, head);
+    size_t tail = align - head;
+    if (tail) munmap((uint8_t *)(base + G_RAM_SIZE), tail);
+    vm.ram = (uint8_t *)base;
+#ifdef MADV_HUGEPAGE
+    (void)madvise(vm.ram, G_RAM_SIZE, MADV_HUGEPAGE);
+#endif
+    if (opt.capstone) sha256_buf(kimg.img, (size_t)kimg.size, kimg_sha256);
+    elf_copy(&kimg, vm.ram); /* validated by elf_prepare before the KVM device opened */
+    if (fetch_supported_cpuid() != 0) {
+        res->rc = -2;
+        res->err = errno;
+    }
+    return NULL;
+}
+
 static int vm_create(void) {
     vm.kvm = open(opt.kvm_dev, O_RDWR | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
     if (vm.kvm < 0) {
@@ -1688,27 +1832,57 @@ static int vm_create(void) {
     }
     if (api != 12 || ioctl(vm.kvm, KVM_CHECK_EXTENSION, KVM_CAP_IRQCHIP) <= 0)
         return fprintf(stderr, "kvm_unified: KVM API 12 with KVM_CAP_IRQCHIP required\n"), 1;
-    vm.vm = ioctl(vm.kvm, KVM_CREATE_VM, 0);
-    if (vm.vm < 0 || ioctl(vm.vm, KVM_SET_TSS_ADDR, 0xfffbd000ul) != 0) return perror("KVM_CREATE_VM"), 1;
-    vm.ram = mmap(NULL, G_RAM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (vm.ram == MAP_FAILED) return perror("mmap guest RAM"), 1;
-    struct kvm_userspace_memory_region region = {0, 0, 0, G_RAM_SIZE, (uint64_t)(uintptr_t)vm.ram};
-    if (ioctl(vm.vm, KVM_SET_USER_MEMORY_REGION, &region) != 0) return perror("KVM_SET_USER_MEMORY_REGION"), 1;
-    if (ioctl(vm.vm, KVM_CREATE_IRQCHIP, 0) != 0) return perror("KVM_CREATE_IRQCHIP"), 1;
     uint64_t entry = kimg.entry;
     kimg_size = kimg.size;
-    sha256_buf(kimg.img, (size_t)kimg.size, kimg_sha256);
-    elf_copy(&kimg, vm.ram); /* validated by elf_prepare before the KVM device opened */
+    VmPrepRes prep = {0, 0};
+    pthread_t pt;
+    int prep_async = pthread_create(&pt, NULL, vm_prep_thread, &prep) == 0;
+    vm.vm = ioctl(vm.kvm, KVM_CREATE_VM, 0);
+    if (vm.vm < 0 || ioctl(vm.vm, KVM_SET_TSS_ADDR, 0xfffbd000ul) != 0) {
+        int e = errno;
+        if (prep_async) pthread_join(pt, NULL);
+        errno = e;
+        return perror("KVM_CREATE_VM"), 1;
+    }
+    if (ioctl(vm.vm, KVM_CREATE_IRQCHIP, 0) != 0) {
+        int e = errno;
+        if (prep_async) pthread_join(pt, NULL);
+        errno = e;
+        return perror("KVM_CREATE_IRQCHIP"), 1;
+    }
     int msz = ioctl(vm.kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
-    if (msz < (int)sizeof(struct kvm_run)) return fprintf(stderr, "kvm_unified: bad vCPU mapping size\n"), 1;
+    if (msz < (int)sizeof(struct kvm_run)) {
+        if (prep_async) pthread_join(pt, NULL);
+        return fprintf(stderr, "kvm_unified: bad vCPU mapping size\n"), 1;
+    }
     vm.run_size = (size_t)msz;
     vm.ncpu = opt.cpus;
     for (int i = 0; i < vm.ncpu; ++i) {
         vm.vcpu[i] = ioctl(vm.vm, KVM_CREATE_VCPU, i);
-        if (vm.vcpu[i] < 0) return perror("KVM_CREATE_VCPU"), 1;
+        if (vm.vcpu[i] < 0) {
+            int e = errno;
+            if (prep_async) pthread_join(pt, NULL);
+            errno = e;
+            return perror("KVM_CREATE_VCPU"), 1;
+        }
         vm.run[i] = mmap(NULL, vm.run_size, PROT_READ | PROT_WRITE, MAP_SHARED, vm.vcpu[i], 0);
-        if (vm.run[i] == MAP_FAILED || set_cpuid(vm.vcpu[i], i) != 0) return perror("vcpu setup"), 1;
+        if (vm.run[i] == MAP_FAILED) {
+            int e = errno;
+            if (prep_async) pthread_join(pt, NULL);
+            errno = e;
+            return perror("vcpu setup"), 1;
+        }
     }
+    if (prep_async) pthread_join(pt, NULL);
+    else vm_prep_thread(&prep);
+    if (prep.rc != 0) {
+        errno = prep.err;
+        return perror(prep.rc == -1 ? "mmap guest RAM" : "KVM_GET_SUPPORTED_CPUID"), 1;
+    }
+    struct kvm_userspace_memory_region region = {0, 0, 0, G_RAM_SIZE, (uint64_t)(uintptr_t)vm.ram};
+    if (ioctl(vm.vm, KVM_SET_USER_MEMORY_REGION, &region) != 0) return perror("KVM_SET_USER_MEMORY_REGION"), 1;
+    for (int i = 0; i < vm.ncpu; ++i)
+        if (set_cpuid(vm.vcpu[i], i) != 0) return perror("vcpu setup"), 1;
     long khz = ioctl(vm.vcpu[0], KVM_GET_TSC_KHZ, 0);
     if (khz <= 0) return fprintf(stderr, "kvm_unified: KVM_GET_TSC_KHZ failed\n"), 1;
     vm.tsc_khz = (uint64_t)khz;
@@ -1964,6 +2138,7 @@ static int devices_create(int sv[2]) {
                    VD_FEATURES | VIRTIO_BLK_F_FLUSH);
         memcpy(blk.dev.config, &blk.sectors, 8);
         blk.dev.notify = blk_notify;
+        blk.dev.reset = blk_reset;
         pthread_cond_init(&blk.cond, NULL);
     }
     if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, sv) != 0) return perror("socketpair"), -1;
@@ -2060,6 +2235,7 @@ int main(int argc, char **argv) {
     if (bt) {
         pthread_mutex_lock(&blk.dev.lock);
         pthread_cond_signal(&blk.cond);
+        pthread_cond_broadcast(&blk.dev.drain_cond);
         pthread_mutex_unlock(&blk.dev.lock);
         pthread_join(bt, NULL);
     }
