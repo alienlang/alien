@@ -1436,7 +1436,8 @@ verify-aliennet: build/alien-compiler build/alien build/alien-lean build/alien-r
 	build/alien-run --lib-dir lib tests/run_aliennet_flow_exec_test.aln; \
 	build/alien-run --lib-dir lib tests/run_aliennet_fuzz_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_tcp_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_hal_link_test.aln
+	build/alien-run --lib-dir lib tests/run_os_net_hal_link_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_net_browser_tab_test.aln
 
 # Run the AlienNet runtime checks only (no Lean): kernel roots, URL grammar, AOSN1, ABI, L2/L3/UDP, DNS, NetBroker core, pipeline, FLOW, HTTP/1.1, host TLS/TCP, T2 host-loop, modularity, native integration, hosted FLOW execution, deterministic mutation fuzzing, native TCP, and HW-HAL link/Roughtime.
 test-aliennet: build/alien-compiler build/alien build/alien-run
@@ -1455,6 +1456,7 @@ test-aliennet: build/alien-compiler build/alien build/alien-run
 	build/alien-run --lib-dir lib tests/run_aliennet_fuzz_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_tcp_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_hal_link_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_net_browser_tab_test.aln; \
 	build/alien-run --lib-dir lib bench/alien_os/aliennet_bench.aln --check
 
 # Run the HW-HAL core API suites (docs/ALIEN-OS-HW-HAL-DESIGN.md Sections 3 and 11): the strict pure build of
