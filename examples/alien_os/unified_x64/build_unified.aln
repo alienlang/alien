@@ -1,6 +1,7 @@
 #!/usr/bin/env alien-run
 ;; Builds the AlienOS unified kernel into WORKDIR: the verified unprivileged Alien-S leaf blob (60 leaves,
-;; x86-64 + AArch64 --strict-unpriv MIR dumps), the privileged D4a x86-64-only ISA leaf blob (6 leaves,
+;; x86-64 + AArch64 --strict-unpriv MIR dumps), the Ring-3 AlienFS storage leaf group (24 leaves co-emitted into
+;; .text.alien_fs of cap_files.elf, x86-64 + AArch64 dumps), the privileged D4a x86-64-only ISA leaf blob (6 leaves,
 ;; matching the freestanding x86-64 guest; no unified-isa.a64.airdump is emitted; dual MIR gate: non-strict
 ;; PASS + --strict-unpriv REJECT), the Ring-3 test ELFs, the kernel image, the kvm_unified VMM, the Linux
 ;; syscall baseline and the VirtIO-Blk disk image with its disk.map manifest.
@@ -34,6 +35,10 @@
         "unified-isa.elf.map" "unified-isa.S" "unified-isa.x64.airdump" "unified-isa.o"
         "capstone-leaves.elf" "capstone-leaves.elf.map" "capstone-leaves.S"
         "capstone-leaves.x64.airdump" "capstone-leaves.a64.airdump" "capstone-leaves.o"
+        "capstone-fs-leaves.elf" "capstone-fs-leaves.elf.b2" "capstone-fs-leaves.elf.map" "capstone-fs-leaves.S"
+        "capstone-fs-leaves.x64.airdump" "capstone-fs-leaves.a64.airdump" "capstone-fs-leaves.o" "capstone_fs_leaves.h"
+        "capstone-fs-leaves.a64.elf" "capstone-fs-leaves.a64.elf.b2" "capstone-fs-leaves.a64.elf.map"
+        "capstone-fs-leaves.a64.S"
         "capstone_policy_tables.h" "user_start.o" "user_fpu.o"
         "u_bench.o" "u_fpu.o" "u_spawner.o" "u_child.o" "u_irqio.o" "u_mover.o" "u_rogue.o" "bench.elf" "fpu.elf"
         "spawner.elf" "child.elf" "irqio.elf" "mover.elf" "rogue.elf"
@@ -57,7 +62,8 @@
       (rm-stale work (cdr names) (and ok removed)))))
 
 ;; Compiles the emitter and emits both the unprivileged leaf blob (x64 + A64 dumps), the D4a ISA leaf blob,
-;; and the Capstone Wave 1+2 leaf blob (x64 + A64 dumps).
+;; the Capstone Wave 1+2 leaf blob (x64 + A64 dumps) and the AlienFS storage leaf group (x64 + A64 images, dumps,
+;; sized wrappers and the generated C prototypes).
 (def- build-leaves ((work str)) -> bool (!fs-ro !fs !io !exec)
   (let* ((emit-src (cat work "/emitter.aln"))
          (exe (cat work "/emitter"))
@@ -71,7 +77,8 @@
                                  (read-file (src "kernel_emit.aln")) "\n"
                                  (read-file (src "capstone_net_leaves.aln")) "\n"
                                  (read-file (src "capstone_v21_leaves.aln")) "\n"
-                                 (read-file (src "capstone_leaves.aln")) "\n")))))
+                                 (read-file (src "capstone_leaves.aln")) "\n"
+                                 (read-file (src "capstone_fs_leaves.aln")) "\n")))))
     (and (run-ok (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
                        "--aln-file-arg" emit-src "--out-elf" exe)
                  600)
@@ -82,7 +89,13 @@
                                                (cat work "/unified-isa.x64.airdump")))
          (emit-call exe "xa-capstone-emit" (list (cat work "/capstone-leaves.elf") (cat work "/capstone-leaves.S")
                                                  (cat work "/capstone-leaves.x64.airdump")))
-         (emit-call exe "xa-capstone-emit-a64-dump" (list (cat work "/capstone-leaves.a64.airdump"))))))
+         (emit-call exe "xa-capstone-emit-a64-dump" (list (cat work "/capstone-leaves.a64.airdump")))
+         (emit-call exe "xa-afs-emit" (list (cat work "/capstone-fs-leaves.elf") (cat work "/capstone-fs-leaves.S")
+                                            (cat work "/capstone-fs-leaves.x64.airdump")
+                                            (cat work "/capstone_fs_leaves.h")))
+         (emit-call exe "xa-afs-emit-a64" (list (cat work "/capstone-fs-leaves.a64.elf")
+                                                (cat work "/capstone-fs-leaves.a64.S")
+                                                (cat work "/capstone-fs-leaves.a64.airdump"))))))
 
 ;; Expected leaf counts for the unprivileged module, privileged D4a x86-64 ISA module, and Capstone Wave 1-3 module.
 (def- want-leaf-fns () -> i64 60)
@@ -108,6 +121,13 @@
         "os_net_dial_allowed_core" "os_net_tx_chunk_ok" "os_net_rx_chunk_ok"
         "capstone_export_tx_ok" "capstone_export_admit"
         "cap_ks_op_admit" "cap_aosk_fresh_admit" "cap_hybrid_sig_count" "cap_classical_sig_count"))
+
+;; Exact ordered 24 AlienFS storage exports emitted by xa-afs-mod-src in capstone_fs_leaves.aln.
+(def- expected-fs-exports () -> (list str)
+  (list "sha256_init_k0" "sha256_init_k1" "sha256_init" "sha256_compress" "sha256_update" "sha256_final"
+        "cap_sha256" "cap_aosb1_leaf" "cap_crc32c" "afs_frame_seal" "afs_frame_check" "afs_blob_check"
+        "afs_pad_split" "afs_pad_plan" "afs_wrap_need" "afs_idx_lower" "afs_idx_insert" "afs_idx_delete"
+        "afs_quota_check" "afs_label_ok" "afs_name_ok" "afs_meta_check" "afs_visible" "afs_mutate_ok"))
 
 ;; Checks a fixed proper-list length without trusting arbitrary parsed S-expressions.
 (def- list-size-p ((value any) (n i64)) -> bool
@@ -334,6 +354,202 @@
            (let ((vx (verify-dump verifier xp t nw "Capstone x86-64")))
              (if (fx> (len vx) 0) vx (verify-dump verifier ap t nw "Capstone AArch64")))))))))
 
+;; Parses `name offset size` lines of a storage leaf map: offsets strictly increasing, ranges disjoint and inside
+;; the blob, names in the exact expected order; returns the (name off size) entries or nil.
+(def- parse-fs-map ((lines (list str)) (names (list str)) (size i64) (end i64) (acc (list (list any)))) -> (list (list any))
+  (cond
+    ((and (null lines) (null names)) (reverse acc))
+    ((or (null lines) (null names)) nil)
+    (t
+     (let* ((parts (s/split-ws (car lines)))
+            (three (fx= (length parts) 3))
+            (off (if three (s/parse-uint (nth 1 parts)) nil))
+            (sz (if three (s/parse-uint (nth 2 parts)) nil)))
+       (if (and three off sz (equal (car parts) (car names)) (fx>= off end) (fx> sz 0) (fx<= (fx+ off sz) size))
+         (parse-fs-map (cdr lines) (cdr names) size (fx+ off sz) (cons (list (car parts) off sz) acc))
+         nil)))))
+
+;; Canonical sized-symbol wrapper text for a storage leaf blob (`ty` is `@function` or `%function`, `pb` the
+;; `@progbits`/`%progbits` spelling).
+(def- canonical-fs-wrapper ((elf str) (off i64) (size i64) (ents (list (list any))) (ty str) (pb str)) -> str
+  (cat ".section .text.alien_fs,\"ax\"," pb "\n.balign 16\ncapstone_fs_leaves:\n"
+       ".incbin \"" elf "\"," (str off) "," (str size) "\n"
+       ".section .note.GNU-stack,\"\"," pb "\n" (fs-stanzas ents ty "")))
+
+;; `.globl`/`.type`/`.set`/`.size` stanzas for each map entry.
+(def- fs-stanzas ((ents (list (list any))) (ty str) (acc str)) -> str
+  (if (null ents) acc
+    (let ((e (car ents)))
+      (fs-stanzas (cdr ents) ty
+        (cat acc ".globl " (nth 0 e) "\n.type " (nth 0 e) ", " ty "\n.set " (nth 0 e) ", capstone_fs_leaves+"
+             (str (nth 1 e)) "\n.size " (nth 0 e) ", " (str (nth 2 e)) "\n")))))
+
+;; Map/wrapper parity for one storage leaf image: the .incbin span lies inside the ELF, the map names the exact
+;; exports with disjoint sized ranges, and the wrapper is byte-identical to its canonical text.
+(def- fs-parity ((work str) (stem str) (a64 bool)) -> str !fs-ro
+  (let* ((w-path (cat work "/" stem ".S"))
+         (e-path (cat work "/" stem ".elf"))
+         (wrapper (if (sh/file-p w-path) (read-file w-path) ""))
+         (fields (wrapper-fields (s/split-lines wrapper) ".incbin " nil))
+         (parts (if (fx= (length fields) 1) (s/split-char (car fields) ",") nil))
+         (off (if (fx= (length parts) 3) (s/parse-uint (nth 1 parts)) nil))
+         (size (if (fx= (length parts) 3) (s/parse-uint (nth 2 parts)) nil))
+         (fsz (if (sh/file-p e-path) (sh/file-size e-path) 0))
+         (m-path (cat e-path ".map"))
+         (ents (if (and off size (sh/file-p m-path))
+                 (parse-fs-map (s/split-lines (read-file m-path)) (expected-fs-exports) size 0 nil)
+                 nil)))
+    (cond
+      ((or (null off) (null size) (fx> (fx+ off size) fsz)) (cat "fs wrapper: bad .incbin span in " w-path))
+      ((null ents) (cat "fs leaf map: " m-path " is missing, malformed or not the 24 exports"))
+      ((not (equal wrapper (canonical-fs-wrapper (cat stem ".elf") off size ents (if a64 "%function" "@function")
+                                                 (if a64 "%progbits" "@progbits"))))
+       (cat "fs wrapper: " w-path " is not canonical for its leaf map"))
+      (t ""))))
+
+;; AlienFS storage MIR gate: 24/24 x86-64 == AArch64 == expected exports, sized wrapper parity on both images, and
+;; anchored --strict-unpriv verify-dump on both dumps.
+(def- fs-mir-gate ((work str) (verifier str)) -> str (!fs-ro !exec)
+  (let* ((xp (cat work "/capstone-fs-leaves.x64.airdump"))
+         (ap (cat work "/capstone-fs-leaves.a64.airdump"))
+         (xs (dump-names xp t))
+         (as (dump-names ap nil))
+         (want (s/sort-strings (expected-fs-exports))))
+    (cond
+      ((or (null xs) (null as)) "missing or malformed AlienFS x86-64 or AArch64 MIR dump")
+      ((not (and (equal xs want) (equal as want))) "AlienFS x86-64 and AArch64 dumps do not hold the 24 storage leaves")
+      (t
+       (let ((p1 (fs-parity work "capstone-fs-leaves" nil)))
+         (if (fx> (len p1) 0) p1
+           (let ((p2 (fs-parity work "capstone-fs-leaves.a64" t)))
+             (if (fx> (len p2) 0) p2
+               (let ((vx (verify-dump verifier xp t 24 "AlienFS x86-64")))
+                 (if (fx> (len vx) 0) vx (verify-dump verifier ap t 24 "AlienFS AArch64")))))))))))
+
+;; ELF64 program headers of `raw` as #(type flags offset vaddr filesz memsz) vectors.
+(def- elf-phdrs ((raw str) (off i64) (n i64) (acc (list (vec i64)))) -> (list (vec i64))
+  (if (or (fx<= n 0) (fx> (fx+ off 56) (len raw))) (reverse acc)
+    (elf-phdrs raw (fx+ off 56) (fx- n 1)
+               (cons (vec (rd-le raw off 4) (rd-le raw (fx+ off 4) 4) (rd-le raw (fx+ off 8) 8) (rd-le raw (fx+ off 16) 8)
+                          (rd-le raw (fx+ off 32) 8) (rd-le raw (fx+ off 40) 8))
+                     acc))))
+
+;; ELF64 section headers of `raw` as #(type offset size link entsize) vectors.
+(def- elf-shdrs ((raw str) (off i64) (n i64) (acc (list (vec i64)))) -> (list (vec i64))
+  (if (or (fx<= n 0) (fx> (fx+ off 64) (len raw))) (reverse acc)
+    (elf-shdrs raw (fx+ off 64) (fx- n 1)
+               (cons (vec (rd-le raw (fx+ off 4) 4) (rd-le raw (fx+ off 24) 8) (rd-le raw (fx+ off 32) 8)
+                          (rd-le raw (fx+ off 40) 4) (rd-le raw (fx+ off 56) 8))
+                     acc))))
+
+;; First violation among the load segments: W+X, dynamic/interpreter/TLS segments, or the 64-page budget; "" when none.
+(def- elf-load-audit ((ph (list (vec i64))) (pages i64)) -> str
+  (if (null ph)
+    (if (fx> pages 64) (cat "cap_files.elf PT_LOAD pages " (str pages) " > 64") "")
+    (let* ((h (car ph))
+           (ty (at h 0))
+           (fl (at h 1))
+           (lo (fx* (fxshr (at h 3) 12) 4096))
+           (hi (fx* (fxshr (fx+ (fx+ (at h 3) (at h 5)) 4095) 12) 4096)))
+      (cond
+        ((or (fx= ty 2) (fx= ty 3) (fx= ty 7)) (cat "cap_files.elf has a dynamic, interpreter or TLS segment (type "
+                                                       (str ty) ")"))
+        ((and (fx= ty 1) (fx= (fxand fl 3) 3)) "cap_files.elf has a W+X PT_LOAD segment")
+        ((fx= ty 1) (elf-load-audit (cdr ph) (fx+ pages (fxshr (fx- hi lo) 12))))
+        (t (elf-load-audit (cdr ph) pages))))))
+
+;; True when any section is a relocation, dynamic or dynamic-symbol table.
+(def- elf-has-reloc-p ((sh (list (vec i64)))) -> bool
+  (and (not (null sh))
+       (or (fx= (at (car sh) 0) 4) (fx= (at (car sh) 0) 9) (fx= (at (car sh) 0) 6) (fx= (at (car sh) 0) 11)
+           (elf-has-reloc-p (cdr sh)))))
+
+;; The SHT_SYMTAB section header, or the all-zero header when absent.
+(def- elf-symtab ((sh (list (vec i64)))) -> (vec i64)
+  (cond ((null sh) (vec 0 0 0 0 0)) ((fx= (at (car sh) 0) 2) (car sh)) (t (elf-symtab (cdr sh)))))
+
+;; NUL-terminated name at `off` of a string table.
+(def- elf-cstr ((raw str) (off i64) (end i64)) -> str
+  (let ((z (string-find raw (bytes-byte 0) off)))
+    (if (or (fx< z 0) (fx> z end)) "" (sub raw off z))))
+
+;; #(value size info) of the symbol named `nm` in the symbol table, or #(-1 0 0) when absent.
+(def- elf-sym ((raw str) (st (vec i64)) (strh (vec i64)) (i i64) (nm str)) -> (vec i64)
+  (let ((off (fx+ (at st 1) (fx* i 24)))
+        (stro (at strh 1)))
+    (cond
+      ((or (fx= (at st 2) 0) (fx> (fx+ off 24) (fx+ (at st 1) (at st 2))) (fx> (fx+ off 24) (len raw))) (vec -1 0 0))
+      ((equal (elf-cstr raw (fx+ stro (rd-le raw off 4)) (fx+ stro (at strh 2))) nm)
+       (vec (rd-le raw (fx+ off 8) 8) (rd-le raw (fx+ off 16) 8) (byte raw (fx+ off 4))))
+      (t (elf-sym raw st strh (fx+ i 1) nm)))))
+
+;; File offset of `va` inside an executable, non-writable PT_LOAD covering [va, va + n), or -1.
+(def- elf-rx-off ((ph (list (vec i64))) (va i64) (n i64)) -> i64
+  (cond
+    ((null ph) -1)
+    ((let ((h (car ph)))
+       (and (fx= (at h 0) 1) (fx= (fxand (at h 1) 3) 1) (fx>= va (at h 3)) (fx<= (fx+ va n) (fx+ (at h 3) (at h 4)))))
+     (fx+ (at (car ph) 2) (fx- va (at (car ph) 3))))
+    (t (elf-rx-off (cdr ph) va n))))
+
+;; First mismatch between the linked sized function symbols and the leaf map/encoded bytes; "" when all match.
+(def- elf-leaf-syms ((raw str) (ph (list (vec i64))) (st (vec i64)) (strh (vec i64)) (base i64) (blob str)
+                     (boff i64) (ents (list (list any)))) -> str
+  (if (null ents) ""
+    (let* ((e (car ents))
+           (sym (elf-sym raw st strh 1 (nth 0 e)))
+           (fo (if (fx< (at sym 0) 0) -1 (elf-rx-off ph (at sym 0) (nth 2 e)))))
+      (cond
+        ((fx< (at sym 0) 0) (cat "cap_files.elf lacks the storage leaf symbol " (nth 0 e)))
+        ((or (not (fx= (at sym 0) (fx+ base (nth 1 e)))) (not (fx= (at sym 1) (nth 2 e))) (not (fx= (fxand (at sym 2) 15) 2)))
+         (cat "cap_files.elf symbol " (nth 0 e) " is not the sized function of the leaf map"))
+        ((or (fx< fo 0) (not (equal (sub raw fo (fx+ fo (nth 2 e)))
+                                    (sub blob (fx+ boff (nth 1 e)) (fx+ boff (fx+ (nth 1 e) (nth 2 e)))))))
+         (cat "cap_files.elf bytes of " (nth 0 e) " differ from the verified encoding or are not in RX"))
+        (t (elf-leaf-syms raw ph st strh base blob boff (cdr ents)))))))
+
+;; Final linked cap_files.elf audit: static ET_EXEC x86-64 <= 256 KiB, no dynamic/TLS/interpreter segment, no W+X
+;; and <= 64 rounded PT_LOAD pages, no relocation or dynamic sections, and every storage leaf present as a sized
+;; function symbol at its map offset whose linked RX bytes equal the verified x86-64 encoding.
+(def- fs-linked-audit ((work str)) -> str !fs-ro
+  (let* ((e-path (cat work "/cap_files.elf"))
+         (raw (if (sh/file-p e-path) (read-file e-path) ""))
+         (w (if (sh/file-p (cat work "/capstone-fs-leaves.S")) (read-file (cat work "/capstone-fs-leaves.S")) ""))
+         (parts (let ((f (wrapper-fields (s/split-lines w) ".incbin " nil)))
+                  (if (fx= (length f) 1) (s/split-char (car f) ",") nil)))
+         (boff (if (fx= (length parts) 3) (s/parse-uint (nth 1 parts)) nil))
+         (bsz (if (fx= (length parts) 3) (s/parse-uint (nth 2 parts)) nil))
+         (blob (if (sh/file-p (cat work "/capstone-fs-leaves.elf")) (read-file (cat work "/capstone-fs-leaves.elf")) ""))
+         (m-path (cat work "/capstone-fs-leaves.elf.map"))
+         (ents (if (and bsz (sh/file-p m-path)) (parse-fs-map (s/split-lines (read-file m-path)) (expected-fs-exports) bsz 0 nil) nil)))
+    (cond
+      ((or (fx< (len raw) 64) (not (equal (sub raw 0 4) (cat (bytes-byte 127) "ELF"))) (not (fx= (byte raw 4) 2))
+           (not (fx= (rd-le raw 16 2) 2)) (not (fx= (rd-le raw 18 2) 62)))
+       "cap_files.elf is missing or not a static x86-64 ELF64 executable")
+      ((fx> (len raw) 262144) (cat "cap_files.elf is " (str (len raw)) " B > 256 KiB"))
+      ((or (null ents) (null boff) (fx> (fx+ boff bsz) (len blob))) "storage leaf map, wrapper or blob unavailable")
+      (t
+       (let* ((ph (elf-phdrs raw (rd-le raw 32 8) (rd-le raw 56 2) nil))
+              (sh (elf-shdrs raw (rd-le raw 40 8) (rd-le raw 60 2) nil))
+              (la (elf-load-audit ph 0))
+              (st (elf-symtab sh))
+              (strh (if (and (fx= (at st 0) 2) (fx< (at st 3) (length sh))) (nth (at st 3) sh) (vec 0 0 0 0 0)))
+              (grp (elf-sym raw st strh 1 "capstone_fs_leaves")))
+         (cond
+           ((fx> (len la) 0) la)
+           ((elf-has-reloc-p sh) "cap_files.elf carries relocation or dynamic sections")
+           ((fx< (at grp 0) 0) "cap_files.elf lacks a symbol table or the capstone_fs_leaves group symbol")
+           ((let ((fo (elf-rx-off ph (at grp 0) bsz)))
+              (or (fx< fo 0) (not (equal (sub raw fo (fx+ fo bsz)) (sub blob boff (fx+ boff bsz))))))
+            "cap_files.elf .text.alien_fs group bytes differ from the verified encoding or are not in RX")
+           (t (elf-leaf-syms raw ph st strh (at grp 0) blob boff ents))))))))
+
+;; True when any AlienFS storage leaf artifact exists in WORKDIR.
+(def- has-fs-artifacts ((work str)) -> bool !fs-ro
+  (or (not (null (sys-lstat (cat work "/capstone-fs-leaves.x64.airdump"))))
+      (not (null (sys-lstat (cat work "/capstone-fs-leaves.a64.airdump"))))
+      (not (null (sys-lstat (cat work "/capstone-fs-leaves.S"))))))
+
 ;; True when any Capstone leaf artifact exists in WORKDIR (so --check-mir verifies Capstone on full workdirs
 ;; while legacy 9-file --check-mir fixtures in run_os_unified_test.aln continue to check the 9 legacy files).
 (def- has-capstone-artifacts ((work str)) -> bool !fs-ro
@@ -365,11 +581,15 @@
                (let ((va (verify-dump verifier a-path t (want-leaf-fns) "AArch64")))
                  (if (fx> (len va) 0) va (isa-gate work verifier)))))))))))
 
-;; Prints the gate verdict; checks legacy (60/60 + 6/6) and Capstone (48/48 when required or present).
+;; Prints the gate verdict; checks legacy (60/60 + 6/6), Capstone (60/60) and AlienFS (24/24) when required or present.
 (def- report-gate ((work str) (verifier str) (require-cap bool)) -> bool (!fs-ro !exec !io)
   (let* ((do-cap (or require-cap (has-capstone-artifacts work)))
+         (do-fs (or require-cap (has-fs-artifacts work)))
+         (do-link (and do-fs (sh/file-p (cat work "/cap_files.elf"))))
          (why-leg (mir-gate work verifier))
-         (why (if (and (fx= (len why-leg) 0) do-cap) (capstone-mir-gate work verifier) why-leg))
+         (why-cap (if (and (fx= (len why-leg) 0) do-cap) (capstone-mir-gate work verifier) why-leg))
+         (why-fs (if (and (fx= (len why-cap) 0) do-fs) (fs-mir-gate work verifier) why-cap))
+         (why (if (and (fx= (len why-fs) 0) do-link) (fs-linked-audit work) why-fs))
          (nl (str (want-leaf-fns)))
          (ni (str (want-isa-fns)))
          (ne (str (fx+ (want-leaf-fns) (want-isa-fns))))
@@ -378,6 +598,8 @@
       (progn (print (cat "MIR-GATE PASS x64=" nl "/" nl " a64=" nl "/" nl " isa=" ni "/" ni " exports=" ne "/" ne
                          " parity=ok"))
              (if do-cap (print (cat "CAPSTONE-GATE PASS capstone=" nc "/" nc " parity=ok")))
+             (if do-fs (print "CAPSTONE-FS-GATE PASS fs=24/24 x64+a64 strict-unpriv parity=ok"))
+             (if do-link (print "CAPSTONE-FS-LINK PASS cap_files.elf rx-bytes=24/24 sized=24/24 no-wx pages<=64 file<=256KiB"))
              t)
       (progn (print-err (cat "FAIL: MIR gate: " why)) nil))))
 
@@ -407,16 +629,26 @@
                    120)
            (build-user work cc ld (cdr names) (fx+ k 1))))))
 
-;; Compiles and links the Capstone Wave 1+2 Ring-3 service ELFs.
+;; Compiles and links the Capstone Ring-3 service ELFs; only cap_files.elf gets the generated policy view, the
+;; generated storage-leaf prototypes and the verified .text.alien_fs leaf object.
 (def- build-cap-users ((work str) (cc str) (ld str) (names (list str))) -> bool (!fs-ro !io !exec)
   (if (null names) t
     (let* ((name (car names))
-           (obj (cat work "/u_cap_" name ".o")))
+           (files (equal name "files"))
+           (obj (cat work "/u_cap_" name ".o"))
+           (v21-obj (cat work "/u_cap_files_v21.o")))
       (and (run-ok (append (list cc) (base-flags)
+                           (if files (list "-I" work) nil)
                            (list "-c" (src (cat "user_cap_" name ".c")) "-o" obj))
                    120)
-           (run-ok (list ld "-m" "elf_x86_64" "--build-id=none" "-z" "max-page-size=0x1000" "-T" (src "user.ld")
-                         "-o" (cat work "/cap_" name ".elf") (cat work "/user_start.o") obj)
+           (if files
+             (run-ok (append (list cc) (base-flags)
+                             (list "-c" (src "user_cap_files_v21.c") "-o" v21-obj))
+                     120)
+             t)
+           (run-ok (append (list ld "-m" "elf_x86_64" "--build-id=none" "-z" "max-page-size=0x1000" "-T" (src "user.ld")
+                                 "-o" (cat work "/cap_" name ".elf") (cat work "/user_start.o") obj)
+                           (if files (list v21-obj (cat work "/capstone-fs-leaves.o")) nil))
                    120)
            (build-cap-users work cc ld (cdr names))))))
 
@@ -434,15 +666,13 @@
 (def- unit-objs ((work str) (units (list str))) -> (list str)
   (if (null units) nil (cons (cat work "/k_" (car units) ".o") (unit-objs work (cdr units)))))
 
-;; Kernel C units, assembly entry, embedded bench image and verified Alien-S leaf blobs, linked by kernel.ld.
+;; Kernel C units (with the policy header generated before the Ring-3 services), assembly entry, embedded bench image
+;; and verified Alien-S leaf blobs, linked by kernel.ld.
 ;; Produces clean release unified.elf (zero Wave-1 test hooks) AND unified_test.elf (-DCAPSTONE_W1_TESTS).
 (def- build-kernel ((work str) (cc str) (as str) (ld str)) -> bool (!fs-ro !io !exec)
   (let ((base-units (list "kernel" "kdomain" "kshell"))
         (rel-units (list "kernel" "kdomain" "kdev" "kshell" "kcapstone" "knetbroker" "ktpm" "kkeystore")))
-    (and (run-ok (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
-                       "--emit-policy-header" (cat work "/capstone_policy_tables.h"))
-                 120)
-         (build-units work cc rel-units)
+    (and (build-units work cc rel-units)
          (run-ok (append (list cc) (kernel-flags)
                          (list "-DCAPSTONE_W1_TESTS" "-I" work "-c" (src "kdev.c")
                                "-o" (cat work "/k_kdev_test.o")))
@@ -617,7 +847,16 @@
             (run-ok (list cc "-m64" "-c" (src "user_start.S") "-o" (cat work "/user_start.o")) 120)
             (run-ok (list cc "-m64" "-c" (src "user_fpu.S") "-o" (cat work "/user_fpu.o")) 120)
             (build-user work cc ld (user-kinds) 0)
+            (run-ok (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+                          "--emit-policy-header" (cat work "/capstone_policy_tables.h"))
+                    120)
+            (run-ok (list as "--64" "-I" work "-o" (cat work "/capstone-fs-leaves.o") (cat work "/capstone-fs-leaves.S"))
+                    120)
             (build-cap-users work cc ld (list "init" "blk" "files" "probe" "display" "alienpic" "nic" "alienai"))
+            (let ((why (fs-linked-audit work)))
+              (if (fx= (len why) 0)
+                (progn (print "CAPSTONE-FS-LINK PASS cap_files.elf rx-bytes=24/24 sized=24/24 no-wx pages<=64 file<=256KiB") t)
+                (progn (print-err (cat "FAIL: linked storage leaf audit: " why)) nil)))
             (build-kernel work cc as ld)
             (build-host work cc)
             (build-disk work))
