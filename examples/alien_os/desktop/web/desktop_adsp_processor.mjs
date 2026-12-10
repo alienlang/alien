@@ -45,41 +45,52 @@ export function instantiateDesktopAdspWasm(wasmBytes, sampleRate) {
   if (!ex || !ex.memory || typeof ex.process !== 'function' || typeof ex.init !== 'function') {
     throw new Error('adsp_wasm_missing_exports');
   }
-  if (ex.abi_version() !== ADSP_ABI_VERSION) {
-    throw new Error(`adsp_abi_mismatch: ${ex.abi_version()}`);
-  }
-  if (ex.channels_in() !== ADSP_CHANS_IN || ex.channels_out() !== ADSP_CHANS_OUT) {
-    throw new Error(`adsp_channels_mismatch: ${ex.channels_in()}->${ex.channels_out()}`);
-  }
-  if (ex.max_frames() < ADSP_QUANTUM) {
-    throw new Error(`adsp_max_frames_too_small: ${ex.max_frames()}`);
-  }
-  const initRc = ex.init(rate);
-  if (initRc !== 0) {
-    throw new Error(`adsp_init_failed: rate=${rate} rc=${initRc}`);
-  }
-  if (typeof ex.param_set === 'function') {
-    const rateIdx = rate === 44100 ? 1.0 : 0.0;
-    const prc = ex.param_set(0, rateIdx);
-    if (prc !== 0) {
-      throw new Error(`adsp_param_set_failed: rate=${rate} rc=${prc}`);
+  try {
+    if (ex.abi_version() !== ADSP_ABI_VERSION) {
+      throw new Error(`adsp_abi_mismatch: ${ex.abi_version()}`);
     }
-  }
-  const buf = ex.memory.buffer;
-  const inOff = ex.io_in_offset(0);
-  if (inOff < 0 || (inOff & 3) !== 0 || inOff + ADSP_QUANTUM * 4 > buf.byteLength) {
-    throw new Error(`adsp_bad_io_in_offset: ${inOff}`);
-  }
-  const inView = new Float32Array(buf, inOff, ADSP_QUANTUM);
-  const outViews = new Array(ADSP_CHANS_OUT);
-  for (let ch = 0; ch < ADSP_CHANS_OUT; ch++) {
-    const off = ex.io_out_offset(ch);
-    if (off < 0 || (off & 3) !== 0 || off + ADSP_QUANTUM * 4 > buf.byteLength) {
-      throw new Error(`adsp_bad_io_out_offset: ch=${ch} off=${off}`);
+    if (ex.channels_in() !== ADSP_CHANS_IN || ex.channels_out() !== ADSP_CHANS_OUT) {
+      throw new Error(`adsp_channels_mismatch: ${ex.channels_in()}->${ex.channels_out()}`);
     }
-    outViews[ch] = new Float32Array(buf, off, ADSP_QUANTUM);
+    if (ex.max_frames() < ADSP_QUANTUM) {
+      throw new Error(`adsp_max_frames_too_small: ${ex.max_frames()}`);
+    }
+    const initRc = ex.init(rate);
+    if (initRc !== 0) {
+      throw new Error(`adsp_init_failed: rate=${rate} rc=${initRc}`);
+    }
+    if (typeof ex.param_set === 'function') {
+      const rateIdx = rate === 44100 ? 1.0 : 0.0;
+      const prc = ex.param_set(0, rateIdx);
+      if (prc !== 0) {
+        throw new Error(`adsp_param_set_failed: rate=${rate} rc=${prc}`);
+      }
+    }
+    const buf = ex.memory.buffer;
+    const inOff = ex.io_in_offset(0);
+    if (inOff < 0 || (inOff & 3) !== 0 || inOff + ADSP_QUANTUM * 4 > buf.byteLength) {
+      throw new Error(`adsp_bad_io_in_offset: ${inOff}`);
+    }
+    const inView = new Float32Array(buf, inOff, ADSP_QUANTUM);
+    const outViews = new Array(ADSP_CHANS_OUT);
+    for (let ch = 0; ch < ADSP_CHANS_OUT; ch++) {
+      const off = ex.io_out_offset(ch);
+      if (off < 0 || (off & 3) !== 0 || off + ADSP_QUANTUM * 4 > buf.byteLength) {
+        throw new Error(`adsp_bad_io_out_offset: ch=${ch} off=${off}`);
+      }
+      outViews[ch] = new Float32Array(buf, off, ADSP_QUANTUM);
+    }
+    return { ex, inView, outViews, sampleRate: rate };
+  } catch (err) {
+    try {
+      if (ex.memory && ex.memory.buffer) {
+        new Uint8Array(ex.memory.buffer).fill(0);
+      }
+    } catch (_scrubErr) {
+      // Ignore detached linear memory during failed instantiation teardown.
+    }
+    throw err;
   }
-  return { ex, inView, outViews, sampleRate: rate };
 }
 
 export class DesktopAdspMeterController {
@@ -195,7 +206,10 @@ export class DesktopAdspMeterController {
   }
 
   processQuantum(inputCh0, outputChannels, frameIndex, postFn) {
-    if (this.retired || this.failed) return false;
+    if (this.retired || this.failed) {
+      zeroOutputs(outputChannels);
+      return false;
+    }
     if (!this.wasm) {
       zeroOutputs(outputChannels);
       return true;
@@ -343,12 +357,22 @@ if (typeof AudioWorkletProcessor !== 'undefined' && typeof registerProcessor ===
       }
       this.port.onmessage = (ev) => {
         const m = ev.data;
-        if (m && m.type === 'init_wasm' && m.wasmBytes) {
+        if (m && m.type === 'init_wasm') {
           if (this.ctrl.retired || this.ctrl.failed) {
             this._post({
               type: 'dsp_error',
               epoch: this.ctrl.epoch,
               detail: 'init_wasm_rejected_terminal',
+            });
+            return;
+          }
+          if (!m.wasmBytes) {
+            this.ctrl.failed = true;
+            this.ctrl.scrubState();
+            this._post({
+              type: 'dsp_error',
+              epoch: this.ctrl.epoch,
+              detail: 'init_wasm_missing_bytes',
             });
             return;
           }
