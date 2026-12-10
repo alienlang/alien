@@ -3,7 +3,9 @@
  *     reset/copyLogits/tokenBytes, misaligned & non-direct ByteBuffer refusal, jdouble sNaN FP-env
  *     preservation, stale handle ABA, and bit-exact E2E parity with native ampk_* calls. Given a Whisper and a
  *     Silero VAD package as well, it also drives nativeAudioEncode / nativeVadStep / nativeVadReset through
- *     their null, short, misaligned, non-direct, wrong-kind and NaN paths and checks parity with ampk_*.
+ *     their null, short, misaligned, non-direct, wrong-kind and NaN paths and checks parity with ampk_*. Given a vision
+ *     package too, it drives nativeImageEmbed end to end (null, non-direct, misaligned, short-image, short-dst,
+ *     bad-stride and wrong-kind paths) and checks bit-exact parity with ampk_image_embed.
  *   - `-DAMPK_JNI_IMG_PROBE`: links a recording ampk_image_embed test double (no real model needed)
  *     proving ampk_jni.c forwards the exact direct-ByteBuffer capacity as `len` (rejecting short
  *     buffers while succeeding and copying valid embeddings into caller's direct dst buffer). */
@@ -297,12 +299,72 @@ static int check_jni_vad(JNIEnv *env, jlong hv, const char *vpath, uint32_t *out
     return 1;
 }
 
+/* vision_harness.c's det_rgb: pixel bytes are the top byte of s = s * 1664525 + 1013904223; padding 0xEE. */
+static void det_rgb(uint8_t *dst, uint32_t w, uint32_t h, uint32_t stride, uint32_t seed) {
+    uint32_t st = seed;
+    for (uint32_t y = 0u; y < h; y++) {
+        for (uint32_t x = 0u; x < stride; x++) {
+            if (x < 3u * w) {
+                st = st * 1664525u + 1013904223u;
+                dst[y * stride + x] = (uint8_t)(st >> 24);
+            } else {
+                dst[y * stride + x] = 0xEEu;
+            }
+        }
+    }
+}
+
+/* Vision through JNI (image A: 97 x 61, stride 296, seed 1): argument and buffer errors, UNSUPPORTED on the VAD
+ * handle, then a full embedding bit-exact with direct ampk_image_embed. */
+static int check_jni_vision(JNIEnv *env, const char *vpath, jlong hv) {
+    static uint8_t rgb[296u * 61u + 8u];
+    static float dst[1025];
+    det_rgb(rgb, 97u, 61u, 296u, 1u);
+    const jlong ext = 296 * 60 + 291;
+    jlong hi = open_jni(env, vpath);
+    if (hi <= 0) { fprintf(stderr, "[FAIL] jni vision openPath failed\n"); return 0; }
+    uint8_t *draw = (uint8_t *)(void *)dst;
+    mock_buf ok = {rgb, ext, 1}, shortb = {rgb, ext - 1, 1}, nond = {rgb, ext, 0};
+    mock_buf dok = {dst, (jlong)sizeof(float) * 1024, 1}, dmis = {draw + 1, 1024, 1}, dnond = {dst, 4096, 0};
+    int errs_ok =
+        Java_com_alienlang_ampk_Ampk_nativeImageEmbed(env, NULL, hi, NULL, 97, 61, 296, &dok) == -AMPK_ERR_ARG &&
+        Java_com_alienlang_ampk_Ampk_nativeImageEmbed(env, NULL, hi, &ok, 97, 61, 296, NULL) == -AMPK_ERR_ARG &&
+        Java_com_alienlang_ampk_Ampk_nativeImageEmbed(env, NULL, hi, &nond, 97, 61, 296, &dok) == -AMPK_ERR_ARG &&
+        Java_com_alienlang_ampk_Ampk_nativeImageEmbed(env, NULL, hi, &ok, 97, 61, 296, &dnond) == -AMPK_ERR_ARG &&
+        Java_com_alienlang_ampk_Ampk_nativeImageEmbed(env, NULL, hi, &ok, 97, 61, 296, &dmis) == -AMPK_ERR_ARG &&
+        Java_com_alienlang_ampk_Ampk_nativeImageEmbed(env, NULL, hi, &shortb, 97, 61, 296, &dok) == -AMPK_ERR_ARG &&
+        Java_com_alienlang_ampk_Ampk_nativeImageEmbed(env, NULL, hi, &ok, 97, 61, 290, &dok) == -AMPK_ERR_ARG &&
+        Java_com_alienlang_ampk_Ampk_nativeImageEmbed(env, NULL, hi, &ok, 0, 61, 296, &dok) == -AMPK_ERR_ARG &&
+        Java_com_alienlang_ampk_Ampk_nativeImageEmbed(env, NULL, hv, &ok, 97, 61, 296, &dok) == -AMPK_ERR_UNSUPPORTED;
+    jint dim = errs_ok ? Java_com_alienlang_ampk_Ampk_nativeImageEmbed(env, NULL, hi, &ok, 97, 61, 296, &dok) : -1;
+    mock_buf dshort = {dst, (jlong)(dim > 0 ? dim - 1 : 0) * 4, 1};
+    int short_ok = dim > 0 && Java_com_alienlang_ampk_Ampk_nativeImageEmbed(env, NULL, hi, &ok, 97, 61, 296, &dshort) == -AMPK_ERR_ARG;
+    Java_com_alienlang_ampk_Ampk_nativeClose(env, NULL, hi);
+    if (!errs_ok || dim <= 0 || dim > 1024 || !short_ok) {
+        fprintf(stderr, "[FAIL] jni imageEmbed error paths or embedding failed (dim=%d)\n", (int)dim);
+        return 0;
+    }
+    ampk_model *cm = NULL;
+    const float *emb = NULL;
+    int32_t cd = 0;
+    ampk_err err = {0, NULL};
+    if (open_native(vpath, &cm) != AMPK_OK) return 0;
+    int rc = ampk_image_embed(cm, rgb, (size_t)ext, 97, 61, 296, &emb, &cd, &err);
+    int same = rc == AMPK_OK && cd == (int32_t)dim && memcmp(emb, dst, (size_t)cd * 4u) == 0;
+    ampk_close(cm);
+    if (!same) { fprintf(stderr, "[FAIL] jni imageEmbed != direct ampk_image_embed\n"); return 0; }
+    printf("[PASS] ampk_jni vision: imageEmbed null/non-direct/misaligned/short-image/short-dst/bad-stride/VAD paths + parity (dim=%d fnv=%016llx)\n",
+           (int)dim, (unsigned long long)hash_f32(dst, (int)dim));
+    return 1;
+}
+
 /* Speech JNI entry: opens both packages through JNI, runs the Whisper and VAD checks, and closes them. */
-static int check_speech_jni(JNIEnv *env, const char *wpath, const char *vpath) {
+static int check_speech_jni(JNIEnv *env, const char *wpath, const char *vpath, const char *ipath) {
     jlong hw = open_jni(env, wpath), hv = open_jni(env, vpath);
     uint64_t wh = 0u;
     uint32_t last = 0u;
-    int ok = hw > 0 && hv > 0 && check_jni_whisper(env, hw, hv, wpath, &wh) && check_jni_vad(env, hv, vpath, &last);
+    int ok = hw > 0 && hv > 0 && check_jni_whisper(env, hw, hv, wpath, &wh) && check_jni_vad(env, hv, vpath, &last) &&
+             (!ipath || check_jni_vision(env, ipath, hv));
     if (hw > 0) Java_com_alienlang_ampk_Ampk_nativeClose(env, NULL, hw);
     if (hv > 0) Java_com_alienlang_ampk_Ampk_nativeClose(env, NULL, hv);
     if (!ok) return 0;
@@ -323,8 +385,8 @@ static uint64_t hash_f32(const float *p, int n) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2 && argc != 4) {
-        fprintf(stderr, "usage: ampk_jni_test <model.ampk> [whisper.ampk vad.ampk]\n");
+    if (argc != 2 && argc != 4 && argc != 5) {
+        fprintf(stderr, "usage: ampk_jni_test <model.ampk> [whisper.ampk vad.ampk [vision.ampk]]\n");
         return 2;
     }
     const char *path = argv[1];
@@ -452,7 +514,7 @@ int main(int argc, char **argv) {
     }
     printf("[PASS] ampk_jni: copyLogits/align/sNaN-clean/ABA (%lld!=%lld), hash=%016llx dec=%d,%d bit-exact with C\n",
            (long long)h1, (long long)h2, (unsigned long long)jni_h, (int)d0, (int)d1);
-    if (argc == 4 && !check_speech_jni(env, argv[2], argv[3])) return 1;
+    if (argc >= 4 && !check_speech_jni(env, argv[2], argv[3], argc == 5 ? argv[4] : NULL)) return 1;
     return 0;
 }
 #endif
