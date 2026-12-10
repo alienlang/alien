@@ -80,6 +80,8 @@ public enum AlienDBError: Error, Equatable, Sendable, CustomStringConvertible {
     case sealedProfileRequired
     case authFailed
     case wrongKey
+    case busy
+    case unmapFailed
     case integerOutOfRange(Int64)
     case invalidBridgeStoreId(String)
     case notOpen
@@ -132,6 +134,10 @@ public enum AlienDBError: Error, Equatable, Sendable, CustomStringConvertible {
             return .authFailed
         case Int32(ADM_ERR_WRONG_KEY):
             return .wrongKey
+        case Int32(ADM_ERR_BUSY):
+            return .busy
+        case Int32(ADM_ERR_UNMAP_FAILED):
+            return .unmapFailed
         default:
             return .unknownStatus(code)
         }
@@ -184,6 +190,10 @@ public enum AlienDBError: Error, Equatable, Sendable, CustomStringConvertible {
             return "AlienDBError.authFailed: ADME v1 AEAD authentication failed"
         case .wrongKey:
             return "AlienDBError.wrongKey: invalid or wrong ADME v1 encryption key"
+        case .busy:
+            return "AlienDBError.busy: operation busy or checkpoint cancelled"
+        case .unmapFailed:
+            return "AlienDBError.unmapFailed: memory-mapped segment unmap failed"
         case let .integerOutOfRange(val):
             return "AlienDBError.integerOutOfRange: \(val) outside signed 61-bit range"
         case let .invalidBridgeStoreId(id):
