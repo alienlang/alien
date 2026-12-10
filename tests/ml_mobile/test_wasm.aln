@@ -155,10 +155,15 @@
       (count-mem-grow (cdr ls)
                       (fx+ acc (if (and (s/contains ln "\tmemory.grow") (not (s/starts-with (s/trim ln) "#"))) 1 0))))))
 
-;; Verify each shipping wasm module contains EXACTLY ONE memory.grow instruction (Sections 7.5 & 7.9).
-(def- check-single-mem-grow ((od (? str)) (ws str) (wr str) (ww str)) -> i64 (!io !exec)
+;; Verify each shipping wasm module contains EXACTLY ONE memory.grow instruction (Sections 7.5 & 7.9), through
+;; llvm-objdump when present and otherwise the built-in decoder of mlm_test_common.
+(def- check-single-mem-grow ((od (? str)) (ws str) (wr str) (ww str)) -> i64 (!io !fs-ro !exec)
   (if (null od)
-    (tc/skip "wasm single memory.grow audit: llvm-objdump not found (set LLVM_OBJDUMP)")
+    (let ((c1 (tc/wasm-mem-grow-count (read-file ws))) (c2 (tc/wasm-mem-grow-count (read-file wr))) (c3 (tc/wasm-mem-grow-count (read-file ww))))
+      (if (and (fx= c1 1) (fx= c2 1) (fx= c3 1))
+        (progn (print "[PASS] wasm single memory.grow audit (built-in decoder, no llvm-objdump): SIMD128=1, Relaxed-SIMD=1, WASI=1") 0)
+        (progn (print-err (cat "[FAIL] wasm single memory.grow audit (built-in decoder): simd=" (cat (str c1) (cat " relaxed=" (cat (str c2) (cat " wasi=" (str c3)))))))
+               1)))
     (let* ((d1 (sh/exec-cmd (list od "-d" ws) ""))
            (d2 (sh/exec-cmd (list od "-d" wr) ""))
            (d3 (sh/exec-cmd (list od "-d" ww) ""))

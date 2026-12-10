@@ -280,6 +280,7 @@ int ampk_exec_logit_rules(ampk_model *m, uint32_t total_len);
 int ampk_exec_cross_attn(const ampk_model *m, const uint32_t *v, uint32_t layer, float scale, uint32_t n);
 int ampk_exec_audio_encode(ampk_model *m);
 int ampk_exec_vad_step(ampk_model *m);
+/* Full-mode F32 attention shared by the speech and vision executors (ampk_ops_full_attn.c, no weak fallback). */
 int ampk_full_attn(const ampk_model *m, uint32_t v_q, const float *q_fixed, uint32_t v_k, uint32_t v_v,
                    uint32_t v_out, uint32_t rows, float scale);
 

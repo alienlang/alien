@@ -9,6 +9,7 @@
   'use strict';
   const PAGE = 65536, PREFIX = 1152, STAGE_MAX = 8 * 1024 * 1024, GIB = 1024 * 1024 * 1024;
   const ERR_ARG = 1, ERR_FORMAT = 2, ERR_MEMORY = 3, ERR_UNSUP = 4;
+  const IMAGE_MAX_EDGE = 4096, IMAGE_MAX_STRIDE = 1048576;
   const SIMD_PROBE = new Uint8Array([
     0x00,0x61,0x73,0x6d,0x01,0x00,0x00,0x00,0x01,0x07,0x01,0x60,0x02,0x7b,0x7b,0x01,
     0x7b,0x03,0x02,0x01,0x00,0x0a,0x0b,0x01,0x09,0x00,0x20,0x00,0x20,0x01,0xfd,0x9c,0x01,0x0b,
@@ -360,27 +361,40 @@
       if (rc !== 0) throw makeErr(rc, this._errMsg());
     }
 
-    /* Embeds an RGB8 image (rows `stride` bytes apart) through the image-ingress buffer (Section 7.2): rows are
-     * repacked tightly, the span is checked against the buffer, and the embedding is returned as a copy.
-     * Text-only and speech-only modules, and non-vision models, report AMPK_ERR_UNSUPPORTED. */
+    /* Embeds an RGB8 image (rows `stride` bytes apart) through the image-ingress buffer (Section 7.2), checking in
+     * ampk_image_embed's order: no open model is AMPK_ERR_ARG; a module without the vision exports, a non-vision
+     * model or a model without an ingress buffer is AMPK_ERR_UNSUPPORTED; then `rgb` must be a Uint8Array or
+     * Uint8ClampedArray, width and height safe integers in 1 .. max_input (the open's effective edge limit),
+     * stride a safe integer in 3 * width .. 2^20, and `rgb` at least (height - 1) * stride + 3 * width bytes long.
+     * Every check runs on the caller's original values before any byte reaches the ingress buffer. Rows are
+     * repacked tightly and the embedding is returned as a copy. */
     imageEmbed(rgb, width, height, stride) {
+      if (!this._m) throw makeErr(ERR_ARG, 'no open model');
       const fn = this.e.ampk_image_embed, ingFn = this.e.ampk_wasm_image_ingress;
       if (typeof fn !== 'function' || typeof ingFn !== 'function') {
         throw makeErr(ERR_UNSUP, 'wasm module lacks vision export ampk_image_embed');
       }
-      const u = rgb instanceof Uint8Array ? rgb : new Uint8Array(rgb);
-      const w = width | 0, h = height | 0, st = stride === undefined ? 3 * w : (stride | 0);
-      if (w < 1 || h < 1 || st < 3 * w || u.length < (h - 1) * st + 3 * w) {
-        throw makeErr(ERR_ARG, 'invalid image size, stride or short buffer');
-      }
       const cp = this._ctl + 264, op = this._ctl + 256, dp = this._ctl + 260, ep = this._ctl + 64;
-      const ing = ingFn(cp);
-      const cap = this._dv().getUint32(cp, true);
+      const ing = ingFn(cp) >>> 0;
+      const cap = ing ? this._dv().getUint32(cp, true) >>> 0 : 0;
       if (!ing || cap === 0) throw makeErr(ERR_UNSUP, 'model has no image-ingress buffer');
-      const tight = 3 * w * h;
-      if (tight > cap) throw makeErr(ERR_ARG, 'image exceeds the ingress buffer (max_input)');
+      if (!(rgb instanceof Uint8Array || rgb instanceof Uint8ClampedArray)) {
+        throw makeErr(ERR_ARG, 'rgb must be a Uint8Array or Uint8ClampedArray');
+      }
+      // The ingress buffer holds 3 * max_input^2 bytes, so max_input is its exact integer root.
+      let maxEdge = Math.floor(Math.sqrt(cap / 3));
+      while (maxEdge > 0 && 3 * maxEdge * maxEdge > cap) maxEdge--;
+      while (3 * (maxEdge + 1) * (maxEdge + 1) <= cap) maxEdge++;
+      if (maxEdge > IMAGE_MAX_EDGE) maxEdge = IMAGE_MAX_EDGE;
+      const st = stride === undefined ? 3 * width : stride;
+      if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || !Number.isSafeInteger(st) ||
+          width < 1 || height < 1 || width > maxEdge || height > maxEdge ||
+          st < 3 * width || st > IMAGE_MAX_STRIDE || rgb.length < (height - 1) * st + 3 * width) {
+        throw makeErr(ERR_ARG, 'invalid image size, stride or short buffer (max_input ' + maxEdge + ')');
+      }
+      const w = width, h = height, tight = 3 * w * h;
       const mem = this._u8();
-      for (let y = 0; y < h; y++) mem.set(u.subarray(y * st, y * st + 3 * w), ing + y * 3 * w);
+      for (let y = 0; y < h; y++) mem.set(rgb.subarray(y * st, y * st + 3 * w), ing + y * 3 * w);
       const rc = fn(this._m, ing, tight, w, h, 3 * w, op, dp, ep);
       if (rc !== 0) throw makeErr(rc, this._errMsg());
       const dv = this._dv();
