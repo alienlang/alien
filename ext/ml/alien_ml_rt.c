@@ -28,6 +28,7 @@
 #include "rt_qgemm_fp8.h"
 #include "rt_cuda_streams.h"
 #include "rt_cuda_fsdp_overlap.h"
+#include "rt_dist_shm_dma.h"
 #include "rt_hybrid_tbe.h"
 #include "rt_cuda_skinny_gemm.h"
 #include "rt_cuda_xform_ops.h"
@@ -1076,6 +1077,7 @@ static void rt_cleanup_all_ex(RtState *st, int srv_fd, int cli_fd, bool release_
     rt_ep8t_shutdown(st);
     rt_etbe_shutdown(st);
     rt_nccl_opt_shutdown(st);
+    if (release_globals) rt_dma_cleanup_all(st);
     if (release_globals) rt_os_cleanup_all(st);
     rt_cuda_mxfp4_shutdown(st);
     rt_jba_shutdown(st);
@@ -3856,6 +3858,7 @@ static int rt_try_ext_dispatch(RtState *st, const char *verb, char **toks, int n
     if (dr == 0) dr = rt_nccl_opt_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_dist_graph_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_os_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
+    if (dr == 0) dr = rt_hr_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_xform_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_sampling_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_optim_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
@@ -3878,6 +3881,7 @@ static int rt_try_ext_dispatch(RtState *st, const char *verb, char **toks, int n
     }
     if (dr == 0) dr = rt_cuda_ext_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_streams_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
+    if (dr == 0) dr = rt_dma_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_fsdp_overlap_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_recsys_v2_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) {

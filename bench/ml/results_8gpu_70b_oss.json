@@ -3,13 +3,16 @@
     "benchmark": "8x A100-40GB TP8 BF16 Llama-3 70B Inference",
     "gpu": "NVIDIA A100-40GB",
     "gpu_count": 8,
-    "nccl_version": "2.28.9",
+    "nccl_version": "2.32.7",
+    "alien_nccl_version": "2.32.7",
+    "pytorch_nccl_version": "2.32.7",
+    "pytorch_nccl_compile_version": "2.27.3",
     "nccl_shm_disable": 0,
     "alien_ml_dist_oneshot_bytes": 1048576,
-    "alien_ml_dist_hostred_bytes": 8388608,
+    "alien_ml_dist_hostred_bytes": 1048576,
     "script_sha256": {
-      "bench_8gpu_70b_oss.aln": "3023452b183e92d24060ddf09bd1ae5efc3d7a52cd18a09681b331800e5bb96c",
-      "bench_8gpu_70b_oss.py": "7b01ec6b0d9ed139f4100a83bc40878fb851376c443ee9964da979ecb18b3a08"
+      "bench_8gpu_70b_oss.aln": "71df32fe953ee301bdb3d31ea4e1ea81b197dfc56a88f1907b6008d9837a3102",
+      "bench_8gpu_70b_oss.py": "d4b3c8b4370ac51b3c987071aafb059fa03d960719bd4b9512fc21d54c9615fd"
     },
     "protocol": {
       "steps": 10,
@@ -20,114 +23,114 @@
   "results": {
     "decode_bf16_B1_S512": {
       "alien_ml": {
-        "ms_per_step": 19.6058,
-        "tokens_per_second": 51.01,
+        "ms_per_step": 19.5668,
+        "tokens_per_second": 51.11,
         "reps_ms": [
-          20.4406,
-          19.6058,
-          19.5886
+          20.3206,
+          19.5668,
+          19.5561
         ]
       },
       "pytorch": {
-        "ms_per_step": 30.0516,
-        "tokens_per_second": 33.28,
+        "ms_per_step": 31.579,
+        "tokens_per_second": 31.67,
         "reps_ms": [
-          30.9846,
-          29.9688,
-          30.0516
+          32.0359,
+          31.5014,
+          31.579
         ]
       },
-      "speedup_vs_pt": 1.53
+      "speedup_vs_pt": 1.61
     },
     "decode_bf16_B8_S512": {
       "alien_ml": {
-        "ms_per_step": 29.9742,
-        "tokens_per_second": 266.9,
+        "ms_per_step": 30.0186,
+        "tokens_per_second": 266.5,
         "reps_ms": [
-          29.9742,
-          29.9728,
-          29.9924
+          30.0219,
+          30.0186,
+          29.9953
         ]
       },
       "pytorch": {
-        "ms_per_step": 41.4267,
-        "tokens_per_second": 193.11,
+        "ms_per_step": 43.5448,
+        "tokens_per_second": 183.72,
         "reps_ms": [
-          41.4267,
-          41.4272,
-          41.3882
+          43.5643,
+          43.5448,
+          43.5389
         ]
       },
-      "speedup_vs_pt": 1.38
+      "speedup_vs_pt": 1.45
     },
     "decode_bf16_B32_S512": {
       "alien_ml": {
-        "ms_per_step": 64.0356,
-        "tokens_per_second": 499.72,
+        "ms_per_step": 63.9911,
+        "tokens_per_second": 500.07,
         "reps_ms": [
-          64.0548,
-          64.0356,
-          64.0263
+          63.9911,
+          63.9852,
+          64.0658
         ]
       },
       "pytorch": {
-        "ms_per_step": 86.9303,
-        "tokens_per_second": 368.11,
+        "ms_per_step": 90.2831,
+        "tokens_per_second": 354.44,
         "reps_ms": [
-          86.9303,
-          86.9345,
-          86.8881
+          90.2698,
+          90.2952,
+          90.2831
         ]
       },
-      "speedup_vs_pt": 1.36
+      "speedup_vs_pt": 1.41
     },
     "prefill_bf16_S128": {
       "alien_ml": {
-        "ttft_ms": 171.0745,
-        "tokens_per_second": 748.21,
+        "ttft_ms": 123.5654,
+        "tokens_per_second": 1035.89,
         "reps_ms": [
-          171.0745,
-          168.8433,
-          171.4217
+          121.607,
+          123.5654,
+          125.2625
         ]
       },
       "pytorch": {
-        "ttft_ms": 167.4424,
-        "tokens_per_second": 764.44,
+        "ttft_ms": 174.3222,
+        "tokens_per_second": 734.27,
         "reps_ms": [
-          167.4424,
-          167.3843,
-          167.9832
+          174.643,
+          174.3222,
+          174.2529
         ]
       },
-      "speedup_vs_pt": 0.98
+      "speedup_vs_pt": 1.41
     },
     "prefill_bf16_S512": {
       "alien_ml": {
-        "ttft_ms": 597.1867,
-        "tokens_per_second": 857.35,
+        "ttft_ms": 385.5571,
+        "tokens_per_second": 1327.95,
         "reps_ms": [
-          596.6153,
-          603.8398,
-          597.1867
+          385.4882,
+          385.5571,
+          387.5961
         ]
       },
       "pytorch": {
-        "ttft_ms": 579.122,
-        "tokens_per_second": 884.1,
+        "ttft_ms": 595.7723,
+        "tokens_per_second": 859.39,
         "reps_ms": [
-          579.122,
-          579.4323,
-          578.818
+          596.2106,
+          595.6825,
+          595.7723
         ]
       },
-      "speedup_vs_pt": 0.97
+      "speedup_vs_pt": 1.55
     }
   },
   "summary": {
-    "alien_ml_wins": 3,
-    "pytorch_wins": 2,
+    "alien_ml_wins": 5,
+    "pytorch_wins": 0,
     "total_cells": 5,
-    "avg_speedup_vs_pt": 1.24
+    "avg_speedup_vs_pt": 1.49
   }
 }

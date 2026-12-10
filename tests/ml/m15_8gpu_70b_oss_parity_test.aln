@@ -554,6 +554,60 @@
 ;; Worker & Coordinator
 ;; ---------------------------------------------------------------------------
 
+;; Tests upgraded AVX-512 NUMA-striped DIST_HOSTRED at 2 MiB BF16 (sum=36.0, mean=4.5).
+(def- test-hostred-allreduce! ((sess rt/RtSession) (pg i64) (rank i64))
+  -> bool (!io !fs !net !try)
+  (if (fx= rank 0)
+    (print-err "  Test DIST_HOSTRED AVX-512 AllReduce (2MiB BF16 sum & mean)...")
+    nil)
+  (must "hr-en" (rt/rt-rpc sess "DIST_HOSTRED 0 1048576"))
+  (let* ((numel 1048576)
+         (val (f64 (fx+ rank 1)))
+         (s1 (must "hr-s1" (rt/rt-fill sess "bf16" numel val)))
+         (s2 (must "hr-s2" (rt/rt-fill sess "bf16" numel val)))
+         (hf (must "hr-f32" (cg/cg-alloc! sess "f32" 64))))
+    (must "hr-sum" (rt/rt-dist-allreduce-into sess pg 450 "sum" s1 s1))
+    (must "hr-mean" (rt/rt-dist-allreduce-into sess pg 451 "mean" s2 s2))
+    (must "hr-sy" (rt/rt-sync sess))
+    (must "hr-c1" (xf/xf-cast! sess s1 hf 64))
+    (must "hr-sy1" (rt/rt-sync sess))
+    (check-graph-ar-elems! (must "hr-d1" (rt/rt-download-f32 sess hf)) 0 32 36.0)
+    (must "hr-c2" (xf/xf-cast! sess s2 hf 64))
+    (must "hr-sy2" (rt/rt-sync sess))
+    (check-graph-ar-elems! (must "hr-d2" (rt/rt-download-f32 sess hf)) 0 32 4.5)
+    (must "hr-off" (rt/rt-rpc sess "DIST_HOSTRED 0 0"))
+    (rt/rt-free sess s1) (rt/rt-free sess s2) (rt/rt-free sess hf)
+    (if (fx= rank 0) (print-err "  DIST_HOSTRED sum & mean parity OK") nil)
+    t))
+
+;; Verifies M6: post-READY rank-0 DIST_HOSTRED 0 0 mismatch fails immediately with ERR_DIST_SCHEDULE_MISMATCH.
+(def- test-hostred-mismatch! ((sess rt/RtSession) (rank i64) (w i64) (port i64)) -> bool
+  (!io !fs !net !try)
+  (if (fx= rank 0)
+    (print-err "  Test DIST_HOSTRED M6 immediate schedule-mismatch (pg=1)...") nil)
+  (let* ((_di (must "dist1" (rt/rt-dist-init sess 1 rank w "nccl"
+                "127.0.0.1" (fx+ port 5) "m15_hr_mm" 15000)))
+         (_h1 (must "hr1" (rt/rt-rpc sess "DIST_HOSTRED 1 1048576")))
+         (buf (must "hbuf" (rt/rt-fill sess "bf16" 1048576 1.0)))
+         ;; Step 1: establish RT_HR_READY channel on pg=1 across all 8 ranks
+         (_ar0 (must "hr-ready" (rt/rt-dist-allreduce-into sess 1 701 "sum" buf buf)))
+         (_sy0 (must "hr-sy" (rt/rt-sync sess)))
+         ;; Step 2: rank 0 disables DIST_HOSTRED while ranks 1..7 keep it enabled
+         (_off (if (fx= rank 0) (must "hr-off" (rt/rt-rpc sess "DIST_HOSTRED 1 0")) ""))
+         (t0 (sys-time-ns))
+         (res (rt/rt-dist-allreduce-into sess 1 702 "sum" buf buf))
+         (dt-ms (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0))
+         (err-s (if (eq (car res) 'err) (str (cdr res)) "")))
+    (rt/rt-free sess buf)
+    (rt/rt-dist-destroy sess 1)
+    (check! "M6 mismatch returned err" (eq (car res) 'err))
+    (check! (cat "M6 ERR_DIST_SCHEDULE_MISMATCH (got: " err-s ")")
+            (s/contains err-s "ERR_DIST_SCHEDULE_MISMATCH"))
+    (check! (cat "M6 fail-fast < 3000ms (got " (str dt-ms) "ms)") (f64< dt-ms 3000.0))
+    (if (fx= rank 0)
+      (print-err (cat "  M6 DIST_HOSTRED mismatch fail-fast OK (" (str dt-ms) " ms)")) nil)
+    t))
+
 ;; Worker main: runs all tests on one GPU rank.
 (def- worker-main! ((rt-bin str) (rank i64) (w i64) (port i64))
   -> i64 (!io !fs !fs-ro !net !exec !try)
@@ -576,9 +630,11 @@
     (test-allreduce! sess 0 rank)
     (test-cosine-parity! sess 0 rank)
     (test-graph-allreduce! sess 0 rank)
+    (test-hostred-allreduce! sess 0 rank)
     (if (fx= rank 0) (test-json!) nil)
+    (must "dist-free" (rt/rt-dist-destroy sess 0))
+    (test-hostred-mismatch! sess rank w port)
     (let ((ah (active-handles! sess)))
-      (must "dist-free" (rt/rt-dist-destroy sess 0))
       (rt/rt-stop sess)
       (check! "active_handles == 0" (fx= ah 0))
       (if (fx= rank 0)
@@ -590,7 +646,8 @@
                       (r i64) (acc (list i64))) -> (list i64) (!exec)
   (if (fx>= r w) (reverse acc)
     (spawn-workers! self rt-bin w port (fx+ r 1)
-      (cons (proc-spawn (list self "--call" "xa-cli-main" "--"
+      (cons (proc-spawn (list "/usr/bin/env" "NCCL_SHM_DISABLE=0"
+                              self "--call" "xa-cli-main" "--"
                               "--role" "worker" "--rt" rt-bin
                               "--rank" (str r) "--world" (str w)
                               "--port" port)) acc))))
