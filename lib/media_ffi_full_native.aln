@@ -375,8 +375,8 @@
                    (y-bytes (* src-h y-stride))
                    (uv-bytes (+ (* (- uv-h 1) uv-stride) uv-row))
                    (need-nv21 (+ y-bytes uv-bytes)))
-              (if (or (> need-nv21 268435456) (< nv21-len need-nv21))
-                (set-err err-ptr ecap -1 "amm: NV21 buffer shorter than required plane span")
+              (if (or (> need-nv21 268435456) (not (= nv21-len need-nv21)))
+                (set-err err-ptr ecap -1 "amm: NV21 buffer length does not match required plane span")
                 (camera-grade-run nv21-ptr (to-fx y-bytes) (to-fx uv-bytes)
                                   sw sh ys uvs uv-w uv-h dw dh
                                   (to-fx preset-id) (to-fx frame-seed)
