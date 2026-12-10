@@ -63,7 +63,7 @@
                    (prod-nosys (match prod-r
                                  ((res/Err code) (equal code "ERR_NOSYS"))
                                  ((res/Ok _) nil)))
-                   (bufs (t1tls/t1-tls-static-bufs-new))
+                   (bufs (t1tls/t1-tls-touch-backing-pages (t1tls/t1-tls-static-bufs-new)))
                    (env-ok (t1tls/t1-tls-envelope-valid-p bufs))
                    (slot-id (find-dom-slot-loop (map-keys (cs/netbrokerstate-slots br))
                                                 (cs/netbrokerstate-slots br) 9
@@ -94,7 +94,8 @@
                                        " env=" (str env-ok)
                                        " ok=" (str (t1tls/t1tlsreqout-ok ok-sub))
                                        " code=" (t1tls/t1tlsreqout-code ok-sub)
-                                       " redir=" (t1tls/t1tlsreqout-code redir-sub)))
+                                       " redir=" (t1tls/t1tlsreqout-code redir-sub)
+                                       " smaps=" (str smaps-b)))
                        nil)))))))))))))
 
 ;; CLI entry point for the T1-TLS profile root.

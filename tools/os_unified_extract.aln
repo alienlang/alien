@@ -1144,6 +1144,30 @@
     (cdr (cdr (car forms)))
     forms))
 
+;; Finds a `(def <name> ...)` form in a flat list of Typed Alien-S forms, or nil if absent.
+(def- find-leaf-def-form (forms (name str))
+  (cond
+    ((null forms) nil)
+    ((and (pairp (car forms)) (sym-is-p (car (car forms)) "def")
+          (pairp (cdr (car forms))) (sym-is-p (nth 1 (car forms)) name))
+     (car forms))
+    (t (find-leaf-def-form (cdr forms) name))))
+
+;; Fail-closed AST parity check confirming every F1..F6 leaf in lib/os_net_freestanding.aln is
+;; token-for-token identical to the corresponding leaf in capstone_net_leaves.aln.
+(def- check-os-net-leaf-ast-parity (fs-forms cap-net-forms (names (list str))) -> bool
+  (if (null names)
+    t
+    (let* ((nm (car names))
+           (f1 (find-leaf-def-form fs-forms nm))
+           (f2 (find-leaf-def-form cap-net-forms nm)))
+      (cond
+        ((null f1) (fail (cat "leaf " nm " missing from lib/os_net_freestanding.aln")))
+        ((null f2) (fail (cat "leaf " nm " missing from capstone_net_leaves.aln")))
+        ((not (equal (format-sexp f1) (format-sexp f2)))
+         (fail (cat "AST parity drift between lib/os_net_freestanding.aln and capstone_net_leaves.aln in leaf " nm)))
+        (t (check-os-net-leaf-ast-parity fs-forms cap-net-forms (cdr names)))))))
+
 ;; Pure core: translates lib/os_net_freestanding.aln (F1..F6) into Init-only Lean 4 text.
 (def extract-os-net-freestanding-lean ((fs-src str)) -> str
   (let* ((raw-forms (unwrap-module-forms (parse-lisp fs-src)))
@@ -1162,14 +1186,25 @@
            (string-join (at w 2) "\n")
            "\nend OsNetFreestandingExtract\n"))))
 
-;; Handle --os-net-freestanding extraction, stdout print, or 0-drift --check.
+;; Handle --os-net-freestanding extraction, stdout print, or 0-drift --check (including capstone AST parity).
 (def- run-os-net-freestanding-cli (args) -> i64 (!io !fs !try)
   (let* ((src-path (flag-val args "--src" (default-os-net-fs-src)))
+         (cn-path (flag-val args "--capstone-net-src" (default-capstone-net-src)))
          (out-path (flag-val args "--out" (default-os-net-fs-out)))
          (src (sh/read-file-or src-path ""))
-         (res (if (equal src "")
-                (vec 'err (cat "cannot read " src-path))
-                (xa-try (lambda () (extract-os-net-freestanding-lean src))))))
+         (cn-src (sh/read-file-or cn-path ""))
+         (res (cond
+                ((equal src "") (vec 'err (cat "cannot read " src-path)))
+                ((equal cn-src "") (vec 'err (cat "cannot read " cn-path)))
+                (t (xa-try (lambda ()
+                             (let ((fs-forms (collect-sections-typed
+                                               (unwrap-module-forms (parse-lisp src))
+                                               (os-net-fs-section-defs)))
+                                   (cn-forms (collect-sections (parse-lisp cn-src)
+                                                               (capstone-net-section-defs))))
+                               (check-os-net-leaf-ast-parity fs-forms cn-forms
+                                                             (os-net-fs-required-leaves))
+                               (extract-os-net-freestanding-lean src))))))))
     (cond
       ((not (eq (at res 0) 'ok))
        (progn (print-err (cat "[FAIL] os_unified_extract --os-net-freestanding: " (str (at res 1)))) 1))
@@ -1206,6 +1241,7 @@
          (a64-path (flag-val args "--a64-platform-src" (default-a64-platform-src)))
          (s1-path (flag-val args "--s1-src" (default-s1-src)))
          (sn-path (flag-val args "--smp-src" (default-smp-src)))
+         (fs-path (flag-val args "--os-net-fs-src" (default-os-net-fs-src)))
          (out-path (flag-val args "--out" (default-out-path)))
          (k-src (sh/read-file-or k-path ""))
          (g-src (sh/read-file-or g-path ""))
@@ -1215,6 +1251,7 @@
          (a64-src (sh/read-file-or a64-path ""))
          (s1-src (sh/read-file-or s1-path ""))
          (sn-src (sh/read-file-or sn-path ""))
+         (fs-src (sh/read-file-or fs-path ""))
          (res (cond
                 ((equal k-src "") (vec 'err (cat "cannot read " k-path)))
                 ((equal g-src "") (vec 'err (cat "cannot read " g-path)))
@@ -1224,7 +1261,16 @@
                 ((equal a64-src "") (vec 'err (cat "cannot read " a64-path)))
                 ((equal s1-src "") (vec 'err (cat "cannot read " s1-path)))
                 ((equal sn-src "") (vec 'err (cat "cannot read " sn-path)))
-                (t (xa-try (lambda () (extract-unified-lean k-src g-src s1-src sn-src c-src cn-src cv21-src a64-src)))))))
+                ((equal fs-src "") (vec 'err (cat "cannot read " fs-path)))
+                (t (xa-try (lambda ()
+                             (let ((fs-forms (collect-sections-typed
+                                               (unwrap-module-forms (parse-lisp fs-src))
+                                               (os-net-fs-section-defs)))
+                                   (cn-forms (collect-sections (parse-lisp cn-src)
+                                                               (capstone-net-section-defs))))
+                               (check-os-net-leaf-ast-parity fs-forms cn-forms
+                                                             (os-net-fs-required-leaves))
+                               (extract-unified-lean k-src g-src s1-src sn-src c-src cn-src cv21-src a64-src))))))))
     (cond
       ((not (eq (at res 0) 'ok)) (progn (print-err (cat "[FAIL] os_unified_extract: " (str (at res 1)))) 1))
       ((not (null (member "--stdout" args))) (progn (print (at res 1)) 0))
