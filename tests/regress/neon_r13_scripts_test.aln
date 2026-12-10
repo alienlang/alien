@@ -2389,6 +2389,195 @@
                (cat (nth 1 r-fail) (nth 2 r-fail)))))
     t))
 
+
+;; Verify [TOOL-COUNT] checks explicit native/self-hosted tool counts across core docs against Makefile `tools:`.
+(def test-sync-tool-count-doc ((root str) (work str)) -> bool (!io !fs !exec !try)
+  (let* ((repo (cat work "/tool-count-repo"))
+         (runner (cat root "/build/alien-run"))
+         (script (cat root "/tools/scripts/sync-doc-links.aln"))
+         (_mk (r13-exec (list "mkdir" "-p" (cat repo "/docs"))))
+         (_m (write-file (cat repo "/Makefile")
+               "  tools : build/alien build/alien-fmt build/alienware build/alien-tmp.o \\\n  build/alien-lean build/alien-pkg | build\n"))
+         (_dr (write-file (cat repo "/docs/README.md")
+                "# Docs
+
+- [Intro](language-intro.md)
+"))
+         (_rm-bad (write-file (cat repo "/README.md")
+                    "# Repo
+
+- 3 self-hosted native tools.
+```sh
+make all # build compiler + all 3 native tools
+```
+"))
+         (_in-bad (write-file (cat repo "/docs/language-intro.md")
+                    "# Intro
+
+- **Self-Hosted (`0 libc`, 3 Native Tools)**: 5 tools in general, v2.3 native tools.
+"))
+         (r-bad (r13-exec (list runner script "--root" repo "--check")))
+         (_0 (r13-assert (and (fx= (nth 0 r-bad) 1)
+                              (r13-contains (nth 2 r-bad) "[TOOL-COUNT] README.md:3: stale native tool count '3' (Makefile tools: has 4)")
+                              (r13-contains (nth 2 r-bad) "[TOOL-COUNT] README.md:5: stale native tool count '3' (Makefile tools: has 4)")
+                              (r13-contains (nth 2 r-bad) "[TOOL-COUNT] docs/language-intro.md:3: stale native tool count '3' (Makefile tools: has 4)")
+                              (not (r13-contains (nth 2 r-bad) "'5'"))
+                              (not (r13-contains (nth 2 r-bad) "v2.3")))
+               "sync-doc-links catches stale native tool counts against Makefile tools: without false positives"
+               (cat (nth 1 r-bad) (nth 2 r-bad))))
+         (_rm-ok (write-file (cat repo "/README.md")
+                   "# Repo
+
+- 4 self-hosted native tools.
+```sh
+make all # build compiler + all 4 native tools
+```
+<!-- 3 native tools -->
+"))
+         (_in-ok (write-file (cat repo "/docs/language-intro.md")
+                   "# Intro
+
+- **Self-Hosted (`0 libc`, 4 Native Tools)**: 5 tools in general, v2.3 native tools.
+"))
+         (r-ok (r13-exec (list runner script "--root" repo "--check")))
+         (_1 (r13-assert (fx= (nth 0 r-ok) 0)
+               "sync-doc-links passes when native tool counts match Makefile tools:"
+               (cat (nth 1 r-ok) (nth 2 r-ok))))
+         (_m-empty (write-file (cat repo "/Makefile") "tools: build/alien-compiler | build
+"))
+         (r-fail (r13-exec (list runner script "--root" repo "--check")))
+         (_2 (r13-assert (and (fx= (nth 0 r-fail) 1)
+                              (r13-contains (nth 2 r-fail) "[TOOL-COUNT] Makefile: failed to count"))
+               "sync-doc-links fails closed when Makefile tools: lists zero native tools"
+               (cat (nth 1 r-fail) (nth 2 r-fail)))))
+    t))
+
+;; Verify [LEAN-INVENTORY] catches stale pillar public theorem counts inside README-ICON-TABLE rows.
+(def test-sync-readme-icon-lean ((root str) (work str)) -> bool (!io !fs !exec !try)
+  (let* ((repo (cat work "/readme-icon-lean-repo"))
+         (runner (cat root "/build/alien-run"))
+         (script (cat root "/tools/scripts/sync-doc-links.aln"))
+         (_mk (r13-exec (list "mkdir" "-p"
+                          (cat repo "/docs")
+                          (cat repo "/bench/verify/os")
+                          (cat repo "/bench/verify/dw")
+                          (cat repo "/lib/touch"))))
+         (_os (write-file (cat repo "/bench/verify/os/OsMod.lean")
+                "theorem t1 : True := trivial
+theorem t2 : True := trivial
+"))
+         (_dw (write-file (cat repo "/bench/verify/dw/DwMod.lean")
+                "theorem d1 : True := trivial
+"))
+         (_tc (write-file (cat repo "/lib/touch/verify_touch_theorems.lean")
+                "theorem tc1 : True := trivial
+"))
+         (_dr (write-file (cat repo "/docs/README.md")
+                "# Docs
+
+- [Verification](verification-and-security.md)
+"))
+         (_vs (write-file (cat repo "/docs/verification-and-security.md")
+                (cat "# Verification
+
+### Complete Lean 4 Verification Inventory
+
+"
+                     "Across `bench/verify/**/*.lean`, **2** Lean 4 proof files prove **3 public / 3 total deduplicated theorems**:
+
+"
+                     "- **AlienOS:**
+  - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/)
+  - **Files:** 1
+  - **Public Theorems:** 2
+  - **Total Theorems:** 2
+"
+                     "- **AlienDW:**
+  - **Directory / Files:** [`bench/verify/dw/`](../bench/verify/dw/)
+  - **Files:** 1
+  - **Public Theorems:** 1
+  - **Total Theorems:** 1
+"
+                     "- **Total:**
+  - **Files:** **2**
+  - **Public Theorems:** **3**
+  - **Total Theorems:** **3**
+
+"
+                     "**Library-local Lean 4 proofs:**
+"
+                     "- **[`lib/touch/`](../lib/touch/):** `verify_touch_theorems.lean` (**1 public / 1 total**)
+")))
+         (_rm-bad (write-file (cat repo "/README.md")
+                    (cat "# Repo
+
+<!-- README-ICON-TABLE:START -->
+<table>
+"
+                         "<tr><td><a href=\"#3-mobile-alientouch\">Touch</a><br><strong>9</strong> public Lean proofs.</td></tr>
+"
+                         "<tr><td><a href=\"#7-data-warehouse-aliendw\">DW</a><br><strong>7</strong> public Lean proofs.</td></tr>
+"
+                         "<tr><td><a href=\"#8-operating-system-alienos\">OS</a><br><strong>1</strong> public Lean proofs.</td></tr>
+"
+                         "</table>
+<!-- README-ICON-TABLE:END -->
+
+"
+                         "## 3. Mobile (AlienTouch)
+
+- `lib/touch/`
+
+## 7. Data Warehouse (AlienDW)
+
+## 8. Operating System (AlienOS)
+")))
+         (r-bad (r13-exec (list runner script "--root" repo "--check")))
+         (_0 (r13-assert (and (fx= (nth 0 r-bad) 1)
+                              (r13-contains (nth 2 r-bad) "[LEAN-INVENTORY] README.md:5: stale README-ICON-TABLE touch public theorem count '9' (live has 1)")
+                              (r13-contains (nth 2 r-bad) "[LEAN-INVENTORY] README.md:6: stale README-ICON-TABLE dw public theorem count '7' (live has 1)")
+                              (r13-contains (nth 2 r-bad) "[LEAN-INVENTORY] README.md:7: stale README-ICON-TABLE os public theorem count '1' (live has 2)"))
+               "sync-doc-links catches stale README-ICON-TABLE pillar Lean proof counts"
+               (cat (nth 1 r-bad) (nth 2 r-bad))))
+         (_rm-ok (write-file (cat repo "/README.md")
+                   (cat "# Repo
+
+<!-- README-ICON-TABLE:START -->
+<table>
+"
+                        "<tr><td><a href=\"#3-mobile-alientouch\">Touch</a><br><strong>1</strong> public Lean proofs.</td></tr>
+"
+                        "<tr><td><a href=\"#7-data-warehouse-aliendw\">DW</a><br><strong>1</strong> public Lean proofs.</td></tr>
+"
+                        "<tr><td><a href=\"#8-operating-system-alienos\">OS</a><br><strong>2</strong> public Lean proofs.</td></tr>
+"
+                        "</table>
+<!-- README-ICON-TABLE:END -->
+
+"
+                        "## 3. Mobile (AlienTouch)
+
+- `lib/touch/`
+
+## 7. Data Warehouse (AlienDW)
+
+## 8. Operating System (AlienOS)
+")))
+         (r-ok (r13-exec (list runner script "--root" repo "--check")))
+         (_1 (r13-assert (fx= (nth 0 r-ok) 0)
+               "sync-doc-links passes when README-ICON-TABLE pillar Lean counts match live files"
+               (cat (nth 1 r-ok) (nth 2 r-ok))))
+         (_rm-zero (write-file (cat repo "/README.md")
+                     (cat "# Repo\n\n<!-- README-ICON-TABLE:START -->\n<table>\n"
+                          "<tr><td><a href=\"#4-games-aliengames\">Games</a><br><strong>7</strong> public Lean proofs.</td></tr>\n"
+                          "</table>\n<!-- README-ICON-TABLE:END -->\n\n## 4. Games (AlienGames)\n\n- `lib/touch/`\n")))
+         (r-zero (r13-exec (list runner script "--root" repo "--check")))
+         (_2 (r13-assert (and (fx= (nth 0 r-zero) 1)
+                              (r13-contains (nth 2 r-zero) "[LEAN-INVENTORY] README.md:5: stale README-ICON-TABLE game public theorem count '7' (live has 0)"))
+               "sync-doc-links fails closed when README-ICON-TABLE claims proofs for an empty/missing pillar bucket"
+               (cat (nth 1 r-zero) (nth 2 r-zero)))))
+    t))
+
 ;; Run all R13 script, setup-deps, and ML-runner regression checks inside a private scratch dir and return marker.
 (def main () -> str (!io !fs !exec !try)
   (let* ((root (sys-getcwd))
@@ -2418,6 +2607,8 @@
                  (test-sync-bench-output-count root work)
                  (test-sync-bench-output-audio-rt root work)
                  (test-sync-browser-bench-sync root work)
+                 (test-sync-tool-count-doc root work)
+                 (test-sync-readme-icon-lean root work)
                  (test-readme-icon-table root work)
                  (test-readme-icon-table-hardening root work)
                  (test-sync-no-table-policy root work)

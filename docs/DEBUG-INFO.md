@@ -121,8 +121,9 @@ optional `src` field, and only under `-g`:
    definitions (labels `_c<k>_xfn_lam_<idx>`) are named and lined like the others (`<owner>.lambda<idx>`).
 
 `gdb next` then steps through `if`, `let`, call and argument lines on both x86-64 and AArch64, and
-`perf report --sort srcline` splits a hot function by line ([section 9](#9-tool-results)). Relocatable objects carry
-function-level lines ([section 10](#10-scope-limits--next-steps)).
+`perf report --sort srcline` splits a hot function by line ([section 9](#9-tool-results)). Relocatable ELF and Apple
+Silicon Mach-O 64 objects carry statement-level lines, parameters, locals, and inlined frames as well; Windows x64
+COFF objects carry function-level lines and formal parameters ([section 10](#10-scope-limits--next-steps)).
 
 ## 3. Design: Post-Layout Debug Info
 
@@ -336,8 +337,9 @@ for `clang`/`ld64`/`dsymutil`/`lldb`; temporary-object `--link-exe`, `--link-sha
 and link with `clang` so the `.o` remains on disk for `dsymutil`/`lldb`). Similarly, Windows x64 COFF `--link-exe` and
 `--link-shared` reject `-g` with a clear diagnostic instead of silently stripping discardable `.debug_*` sections
 (compile with `--out-obj <path.obj> -g` and link with `lld-link /debug:dwarf`, or use `--link-staticlib <path.lib> -g`).
-Objects carry function-level lines and no parameters on ELF/Mach-O (Windows COFF also emits formal parameters via
-`.debug_loc`): statement rows are static-ELF features ([section 10](#10-scope-limits--next-steps)).
+Relocatable ELF and Apple Silicon Mach-O 64 objects carry statement-level lines, formal parameters, local variables,
+and nested inlined subroutines; Windows x64 COFF objects carry function-level lines and formal parameters via
+`.debug_loc` ([section 10](#10-scope-limits--next-steps)).
 
 ## 7. Paths & Reproducible Builds (`--debug-prefix-map`)
 
