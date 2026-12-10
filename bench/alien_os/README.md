@@ -206,3 +206,22 @@ The charted run shared a loaded 192-CPU x86-64 host, so treat small differences 
 - **Section 6.2 targets summary:**
   - **Met:** **5 of 5 S2 data-plane leaves beating C11 `-O3`** (`0.77x`, `0.96x`, `0.92x`, `0.97x`, `0.90x`); `T1-Enc` Wasm gz (`+344 KiB <= 384 KiB`); O(1) `os-fs-snapshot-create` scaling (`5.75 us` @ 10 objs vs `5.78 us` @ 100 objs Native, `48.54 us` vs `45.42 us` Wasm32); Native `op1`, `op2`, `op3`, `op4`, `op5`, `op6`, `op7`, `op9`; Wasm32 `op1`, `op2`, `op3`, `op4`, `op5`.
   - **Open:** hosted `T0` (`+31 KiB` gz vs `<= 12 KiB`) and `T1` (`+260 KiB` vs `<= 128 KiB`) footprint deltas (targeted next in `afs-diet`), `os-fs-query-by-tag` vs SQLite3 `:memory:` (`27.67 us` vs `2.56 us`), and sub-phase profiling of `op7_inline_put_1k` vs SQLite3.
+
+## AlienKey Credential Vault & Blind Agent Auth (`alienvault_bench.aln`)
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="alienvault_bench_dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="alienvault_bench_light.svg">
+    <img src="alienvault_bench_light.svg" alt="AlienKey Credential Vault and Blind Agent Auth Benchmarks (p50)" width="390">
+  </picture>
+</p>
+
+Paired interleaved ABBA x86-64 medians ([`alienvault_results.json`](alienvault_results.json)) comparing compiled Alien `-O2` against matched C11 `-O3 -march=native` + OpenSSL 3.5.9 twins ([`alienvault_c_ref.c`](alienvault_c_ref.c)) and zero-import Wasm32 (`vaultd.wasm` on Node v24):
+
+- **256 B Entry Seal/Open + Immediate `SecretSlot` Wipe (RFC 8452 `AES-256-GCM-SIV`):** Alien `-O2` (`GcmSiv256SlotKey`) **2.54 us** p50 vs OpenSSL 3.5.9 `AES-256-GCM-SIV` + `HKDF-SHA256` + `OPENSSL_cleanse` `13.00 us` (**5.11x faster**; separate OpenSSL 3.5.9 `AES-256-GCM` reference row: `5.10 us`, **2.01x faster**).
+- **Two-Phase Blind Auth Cut (`Phase 1 Root 12 + Phase 2 Stage + Phase 3 Root 17 + RAM Audit`):** Alien `-O2` **0.45 us** p50 vs C11 `-O3` + OpenSSL `SHA256` `1.02 us` (**2.28x faster**).
+- **18 Extracted Decision Roots (`lib/os_vault_access.aln`):** Alien `-O2` **30.10 ns/root** p50 (target `<= 40 ns`) vs `noinline` C11 `-O3` `0.92 ns/root`.
+- **Argon2id Master Unlock (`19,456 KiB, t=2, p=1`):** Pure-Alien `-O2` `309.88 ms` p50 vs OpenSSL 3.5.9 AVX2 `ARGON2ID` `66.41 ms` p50; Wasm32 Node v24 (`vaultd.wasm`, `0` imports, `328` peak pages = `20.5 MiB`): `1,238.95 ms`.
+- **Deployable Footprint:** `vaultd.wasm` **359,486 B raw / 165,490 B gz9** (`161.6 KiB <= 170 KiB`, `0` Wasm imports, `max_pages = 1024`), `0 B` delta on headless/Stage-1 profiles (`T0`, `T1`, `T1-Enc`, `T1-TLS`, `T1-UDP`, `Stage 1`) and cold standalone `AlienBrowser`.
+- **Reproduce & Check:** `./build/alien-run --lib-dir lib bench/alien_os/alienvault_bench.aln` (or `--check`; see [`docs/ALIEN-OS-VAULT-DESIGN.md`](../../docs/ALIEN-OS-VAULT-DESIGN.md)).

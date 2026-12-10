@@ -1,0 +1,64 @@
+{
+  "alien_native_x64": {
+    "argon2id_19mib_ms": {
+      "p50": 309.875,
+      "p95": 327.746,
+      "p99": 327.746
+    },
+    "blind_cut_us": {
+      "p50": 0.447,
+      "p95": 0.573,
+      "p99": 0.573
+    },
+    "entry_siv_256b_us": {
+      "p50": 2.542,
+      "p95": 3.256,
+      "p99": 3.256
+    },
+    "roots18_ns": {
+      "p50": 30.104,
+      "p95": 37.228,
+      "p99": 37.228
+    }
+  },
+  "alien_wasm32_node24": {
+    "argon2_unlock_ms": 1238.95,
+    "imports": 0,
+    "peak_pages": 328
+  },
+  "c11_o3_openssl35": {
+    "argon2id_19mib_ms": {
+      "p50": 66.406,
+      "p95": 82.898,
+      "p99": 82.898
+    },
+    "blind_cut_us": {
+      "p50": 1.017,
+      "p95": 1.247,
+      "p99": 1.247
+    },
+    "entry_gcm_256b_ref_us": {
+      "p50": 5.103,
+      "p95": 6.034,
+      "p99": 6.034
+    },
+    "entry_siv_256b_us": {
+      "p50": 12.999,
+      "p95": 13.959,
+      "p99": 13.959
+    },
+    "roots18_ns": {
+      "p50": 0.924,
+      "p95": 1.071,
+      "p99": 1.071
+    }
+  },
+  "footprint": {
+    "headless_stage1_browser_cold_delta_bytes": 0,
+    "vaultd_wasm_gz9_bytes": 165490,
+    "vaultd_wasm_imports": 0,
+    "vaultd_wasm_raw_bytes": 359486
+  },
+  "methodology": "Paired ABBA x86-64 medians, warmup + anti-folding sink; C11 -O3 -march=native + OpenSSL 3.5.9 AES-256-GCM-SIV & ARGON2ID",
+  "schema": "alien-os-vault-bench-v1"
+}
