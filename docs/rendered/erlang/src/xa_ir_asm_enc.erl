@@ -3702,7 +3702,8 @@ xa_rt_bss_buffer_p(Lbl) ->
         (Lbl =:= "rt_uring_tab") orelse
         (Lbl =:= "rt_pal_futex_table") orelse
         (Lbl =:= "rt_lib_init_errbuf") orelse
-        (Lbl =:= "rt_lib_pool_thr")).
+        (Lbl =:= "rt_lib_pool_thr") orelse
+        (Lbl =:= "xa_qs_cells")).
 
 %% Recognize an optional alignment before the next object in either target's data IR.
 % local
@@ -3778,10 +3779,11 @@ xa_stream_finish_elf_parts(Sst, Rtdata, Udata, Bsssize, NoteDesc) ->
     Dataoff = xa_page_align(Codeend),
     Datavaddr = (Vbase + Dataoff),
     RtSplit = xa_rt_bss_split(Rtdata, 0, 49),
+    USplit = xa_rt_bss_split(Udata, 0, 49),
     Prd = xa_pass1_data(al_car(RtSplit), 0, Datavaddr, Tbl1),
     Rtnorm = al_car(Prd),
     Rtdsz = al_car(al_cdr(Prd)),
-    Pud = xa_pass1_data(Udata, Rtdsz, Datavaddr, al_cdr(al_cdr(Prd))),
+    Pud = xa_pass1_data(al_car(USplit), Rtdsz, Datavaddr, al_cdr(al_cdr(Prd))),
     Unorm = al_car(Pud),
     Datasz = al_car(al_cdr(Pud)),
     Tbl2 = al_cdr(al_cdr(Pud)),
@@ -3792,13 +3794,22 @@ xa_stream_finish_elf_parts(Sst, Rtdata, Udata, Bsssize, NoteDesc) ->
         true -> Bssend;
         false -> al_wrap((Bssend + xa_align16_pad(Bssend)))
     end,
-    Tbl3 = xa_rt_bss_bind_labels(
+    UBssSize = al_car(al_cdr(USplit)),
+    UBssBase = begin
+        E = al_wrap((RtBssBase + RtBssSize)),
+        case (UBssSize =:= 0) of
+            true -> E;
+            false -> al_wrap((E + xa_align16_pad(E)))
+        end
+    end,
+    Tbl3a = xa_rt_bss_bind_labels(
         al_cdr(al_cdr(RtSplit)),
         al_wrap((Datavaddr + RtBssBase)),
         xa_lbl_put("xa_bss_base", al_wrap((Datavaddr + Bssbase)), Tbl2)
     ),
+    Tbl3 = xa_rt_bss_bind_labels(al_cdr(al_cdr(USplit)), al_wrap((Datavaddr + UBssBase)), Tbl3a),
     Entry = xa_lookup_label("_start", Tbl3),
-    Dmemsz = al_wrap((RtBssBase + RtBssSize)),
+    Dmemsz = al_wrap((UBssBase + UBssSize)),
     Padlen = (Dataoff - Codeend),
     R5a = xa_pass2_raw_loop(Rtnorm, 0, Datavaddr, Tbl3, nil),
     R5 = xa_pass2_raw_loop(Unorm, Rtdsz, Datavaddr, Tbl3, R5a),

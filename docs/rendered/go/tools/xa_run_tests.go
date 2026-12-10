@@ -3528,6 +3528,18 @@ func xrtWave1CoreJobs(repo any, needCd any, wd any, selfExe any, scriptPath any,
 		),
 		xrtMkJob(
 			alSym("temp-cmd"),
+			"p2b-compile-speed-quote",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"p2bcsq",
+				xrtAlnScript(repo, "tests/compiler/p2b_compile_speed_quote_test.aln", nil),
+				envS,
+			},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
 			"w13b-layout-sites",
 			"",
 			[]any{
