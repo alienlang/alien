@@ -755,7 +755,8 @@ static void multimodal_and_spec_guard_cases(RtState *st) {
     RtFlxState fx;
     memset(&fx, 0, sizeof(fx));
     fx.mod = (CUmodule)(uintptr_t)0x1;
-    fx.attn_fn = (CUfunction)(uintptr_t)0x5678;
+    fx.attn_fn_bm128 = (CUfunction)(uintptr_t)0x5678;
+    fx.attn_fn_bm64 = (CUfunction)(uintptr_t)0x5679;
     fx.fn[RT_FLX_SOFTMAX] = (CUfunction)(uintptr_t)0x9abc;
     st->cu.flux = &fx;
     struct RtCublasLt dummy_lt;
