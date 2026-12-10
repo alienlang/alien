@@ -50,7 +50,7 @@
   (def- b64-alphabet () -> str
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
 
-  ;; Base64 of s[i..n) with = padding.
+  ;; Base64 of s[i..n) with = padding, emitting 4 encoded octets per u32 store.
   (def- b64-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (let ((a (b64-alphabet))
           (r (fx- n i)))
@@ -58,22 +58,21 @@
         ((fx>= r 3)
          (let ((w (fxor (fxor (fxshl (byte s i) 16) (fxshl (byte s (fx+ i 1)) 8)) (byte s (fx+ i 2)))))
            (b64-loop s (fx+ i 3) n
-                     (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (byte a (fxshr w 18)))
-                                                                              (byte a (fxand (fxshr w 12) 63)))
-                                                           (byte a (fxand (fxshr w 6) 63)))
-                                        (byte a (fxand w 63))))))
+                     (strbuf-push-u32! sb
+                       (fxor (fxor (byte a (fxshr w 18)) (fxshl (byte a (fxand (fxshr w 12) 63)) 8))
+                             (fxor (fxshl (byte a (fxand (fxshr w 6) 63)) 16) (fxshl (byte a (fxand w 63)) 24)))))))
         ((fx= r 2)
          (let ((w (fxor (fxshl (byte s i) 16) (fxshl (byte s (fx+ i 1)) 8))))
-           (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (byte a (fxshr w 18)))
-                                                                                   (byte a (fxand (fxshr w 12) 63)))
-                                                                (byte a (fxand (fxshr w 6) 63)))
-                                             61))))
+           (strbuf-to-str
+             (strbuf-push-u32! sb
+               (fxor (fxor (byte a (fxshr w 18)) (fxshl (byte a (fxand (fxshr w 12) 63)) 8))
+                     (fxor (fxshl (byte a (fxand (fxshr w 6) 63)) 16) (fxshl 61 24)))))))
         ((fx= r 1)
          (let ((w (fxshl (byte s i) 16)))
-           (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (byte a (fxshr w 18)))
-                                                                                   (byte a (fxand (fxshr w 12) 63)))
-                                                                61)
-                                             61))))
+           (strbuf-to-str
+             (strbuf-push-u32! sb
+               (fxor (fxor (byte a (fxshr w 18)) (fxshl (byte a (fxand (fxshr w 12) 63)) 8))
+                     (fxor (fxshl 61 16) (fxshl 61 24)))))))
         (t (strbuf-to-str sb)))))
 
   ;; Base64 encoding of s.
@@ -120,11 +119,15 @@
        (clean-headers (cdr hs)))
       (t nil)))
 
-  ;; Header lines "Name: value\r\n" for pairs.
-  (def- header-lines ((hs (list (pair str str))) (acc (list str))) -> str
+  ;; Appends "Name: value\r\n" for every pair directly into sb.
+  (def- push-header-lines ((hs (list (pair str str))) (sb !strbuf)) -> !strbuf
     (if (null hs)
-      (string-join (reverse acc) "")
-      (header-lines (cdr hs) (cons (cat (car (car hs)) ": " (cdr (car hs)) "\r\n") acc))))
+      sb
+      (let* ((p (car hs))
+             ((s1 !strbuf) (strbuf-push-str! sb (car p)))
+             ((s2 !strbuf) (strbuf-push-u16! s1 8250))
+             ((s3 !strbuf) (strbuf-push-str! s2 (cdr p))))
+        (push-header-lines (cdr hs) (strbuf-push-u16! s3 2573)))))
 
   ;; The client opening handshake request for host, path, a 16-octet Base64 key and extra headers (for example
   ;; Origin or Sec-WebSocket-Protocol); fails unless host and path are printable-ASCII (VCHAR) tokens, the path
@@ -135,22 +138,37 @@
       ((or (not (clean-token path)) (not (fx= (byte path 0) 47))) (res/Err "websocket: invalid request path"))
       ((not (clean-token host)) (res/Err "websocket: invalid host"))
       ((not (clean-headers extra)) (res/Err "websocket: invalid extra header"))
-      (t (res/Ok (cat "GET " path " HTTP/1.1\r\nHost: " host "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                      "Sec-WebSocket-Key: " key "\r\nSec-WebSocket-Version: 13\r\n" (header-lines extra nil) "\r\n")))))
+      (t (let* (((s0 !strbuf) (strbuf-new (fx+ 160 (fx+ (len host) (len path)))))
+                ((s1 !strbuf) (strbuf-push-str! s0 "GET "))
+                ((s2 !strbuf) (strbuf-push-str! s1 path))
+                ((s3 !strbuf) (strbuf-push-str! s2 " HTTP/1.1\r\nHost: "))
+                ((s4 !strbuf) (strbuf-push-str! s3 host))
+                ((s5 !strbuf) (strbuf-push-str! s4 "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: "))
+                ((s6 !strbuf) (strbuf-push-str! s5 key))
+                ((s7 !strbuf) (strbuf-push-str! s6 "\r\nSec-WebSocket-Version: 13\r\n"))
+                ((s8 !strbuf) (push-header-lines extra s7)))
+           (res/Ok (strbuf-to-str (strbuf-push-u16! s8 2573)))))))
 
-  ;; Values of every header named name (ASCII case-insensitive), in order.
-  (def- header-all ((hs (list (pair str str))) (name str) (acc (list str))) -> (list str)
+  ;; Lowercases an ASCII uppercase byte A..Z.
+  (def- lower-byte ((b i64)) -> i64
+    (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+
+  ;; Zero-allocation case-insensitive comparison of s[lo..lo+n) against already-lowercase target[0..n).
+  (def- ascii-ci-loop ((s str) (lo i64) (target str) (j i64) (n i64)) -> bool
     (cond
-      ((null hs) (reverse acc))
-      ((equal (string-downcase (car (car hs))) name) (header-all (cdr hs) name (cons (cdr (car hs)) acc)))
-      (t (header-all (cdr hs) name acc))))
+      ((fx>= j n) t)
+      ((fx= (lower-byte (byte s (fx+ lo j))) (byte target j)) (ascii-ci-loop s lo target (fx+ j 1) n))
+      (t nil)))
 
-  ;; Trims leading and trailing SP/HTAB.
-  (def- trim-ows ((s str)) -> str
-    (let* ((n (len s))
-           (i (trim-left s 0 n))
-           (j (trim-right s i n)))
-      (sub s i j)))
+  ;; True when s[lo..hi) equals already-lowercase target ASCII case-insensitively.
+  (def- ascii-ci-span? ((s str) (lo i64) (hi i64) (target str)) -> bool
+    (let ((n (len target)))
+      (and (fx= (fx- hi lo) n) (ascii-ci-loop s lo target 0 n))))
+
+  ;; True when s equals already-lowercase target ASCII case-insensitively.
+  (def- ascii-ci-eq? ((s str) (target str)) -> bool
+    (let ((n (len target)))
+      (and (fx= (len s) n) (or (equal s target) (ascii-ci-loop s 0 target 0 n)))))
 
   ;; First index at or after i that is not SP/HTAB.
   (def- trim-left ((s str) (i i64) (n i64)) -> i64
@@ -160,64 +178,96 @@
   (def- trim-right ((s str) (lo i64) (j i64)) -> i64
     (if (and (fx> j lo) (or (fx= (byte s (fx- j 1)) 32) (fx= (byte s (fx- j 1)) 9))) (trim-right s lo (fx- j 1)) j))
 
-  ;; True when any comma-separated element of any value equals token (case-insensitive).
-  (def- has-token ((vs (list str)) (token str)) -> bool
-    (cond
-      ((null vs) nil)
-      ((token-in (string-downcase (car vs)) token 0) t)
-      (t (has-token (cdr vs) token))))
+  ;; Trims leading and trailing SP/HTAB, avoiding allocation when already trimmed.
+  (def- trim-ows ((s str)) -> str
+    (let* ((n (len s))
+           (i (trim-left s 0 n))
+           (j (trim-right s i n)))
+      (if (and (fx= i 0) (fx= j n)) s (sub s i j))))
 
-  ;; True when the comma-separated list s contains token starting the scan at i.
-  (def- token-in ((s str) (token str) (i i64)) -> bool
-    (if (fx> i (len s))
+  ;; True when the comma-separated list s[i..n) contains lowercase token without allocating substrings.
+  (def- token-in ((s str) (token str) (i i64) (n i64)) -> bool
+    (if (fx> i n)
       nil
-      (let* ((c (string-find s "," i))
-             (e (if (fx< c 0) (len s) c)))
+      (let* ((c (bytes-find-byte-in s i n 44))
+             (e (if (fx< c 0) n c))
+             (lo (trim-left s i e))
+             (hi (trim-right s lo e)))
         (cond
-          ((equal (trim-ows (sub s i e)) token) t)
+          ((ascii-ci-span? s lo hi token) t)
           ((fx< c 0) nil)
-          (t (token-in s token (fx+ c 1)))))))
+          (t (token-in s token (fx+ c 1) n))))))
+
+  ;; True when any header named lowercase name carries comma-separated lowercase token.
+  (def- has-header-token ((hs (list (pair str str))) (name str) (token str)) -> bool
+    (cond
+      ((null hs) nil)
+      ((and (ascii-ci-eq? (car (car hs)) name) (token-in (cdr (car hs)) token 0 (len (cdr (car hs))))) t)
+      (t (has-header-token (cdr hs) name token))))
+
+  ;; True when any header named lowercase name is present.
+  (def- has-header-named ((hs (list (pair str str))) (name str)) -> bool
+    (cond
+      ((null hs) nil)
+      ((ascii-ci-eq? (car (car hs)) name) t)
+      (t (has-header-named (cdr hs) name))))
+
+  ;; Scans headers for a single occurrence of lowercase name; found is nil (0 seen) or first value, returns nil if 0 or >1.
+  (def- header-one-loop ((hs (list (pair str str))) (name str) (found (? str))) -> (? str)
+    (cond
+      ((null hs) (if (null found) nil (trim-ows found)))
+      ((ascii-ci-eq? (car (car hs)) name)
+       (if (null found) (header-one-loop (cdr hs) name (cdr (car hs))) nil))
+      (t (header-one-loop (cdr hs) name found))))
 
   ;; The single value of a header that must appear exactly once, or nil.
   (def- header-one ((hs (list (pair str str))) (name str)) -> (? str)
-    (let ((vs (header-all hs name nil)))
-      (if (and (pairp vs) (null (cdr vs))) (trim-ows (car vs)) nil)))
+    (header-one-loop hs name nil))
 
   ;; Server-side validation of a parsed opening request (method, HTTP version, headers): GET over HTTP/1.1, one non-empty Host,
   ;; Upgrade: websocket, Connection: Upgrade, a valid Sec-WebSocket-Key and Sec-WebSocket-Version 13. Returns the
   ;; Sec-WebSocket-Accept value.
   (def ws-check-request ((method str) (version str) (hs (list (pair str str)))) -> (res/Result str str)
-    (let ((key (header-one hs "sec-websocket-key"))
-          (ver (header-one hs "sec-websocket-version"))
-          (host (header-one hs "host")))
-      (cond
-        ((not (equal method "GET")) (res/Err "websocket: handshake method must be GET"))
-        ((not (equal version "HTTP/1.1")) (res/Err "websocket: handshake requires HTTP/1.1"))
-        ((or (null host) (equal host "")) (res/Err "websocket: missing, empty or repeated Host"))
-        ((not (has-token (header-all hs "upgrade" nil) "websocket")) (res/Err "websocket: missing Upgrade: websocket"))
-        ((not (has-token (header-all hs "connection" nil) "upgrade")) (res/Err "websocket: missing Connection: Upgrade"))
-        ((or (null ver) (not (equal ver "13"))) (res/Err "websocket: Sec-WebSocket-Version must be 13"))
-        ((or (null key) (not (ws-key-valid key))) (res/Err "websocket: invalid Sec-WebSocket-Key"))
-        (t (res/Ok (ws-accept-key key))))))
+    (cond
+      ((not (equal method "GET")) (res/Err "websocket: handshake method must be GET"))
+      ((not (equal version "HTTP/1.1")) (res/Err "websocket: handshake requires HTTP/1.1"))
+      (t
+       (let ((host (header-one hs "host")))
+         (cond
+           ((or (null host) (equal host "")) (res/Err "websocket: missing, empty or repeated Host"))
+           ((not (has-header-token hs "upgrade" "websocket")) (res/Err "websocket: missing Upgrade: websocket"))
+           ((not (has-header-token hs "connection" "upgrade")) (res/Err "websocket: missing Connection: Upgrade"))
+           (t (let ((ver (header-one hs "sec-websocket-version")))
+                (if (or (null ver) (not (equal ver "13")))
+                  (res/Err "websocket: Sec-WebSocket-Version must be 13")
+                  (let ((key (header-one hs "sec-websocket-key")))
+                    (if (or (null key) (not (ws-key-valid key)))
+                      (res/Err "websocket: invalid Sec-WebSocket-Key")
+                      (res/Ok (ws-accept-key key))))))))))))
 
   ;; The 101 Switching Protocols response for an accept value and extra headers (malformed headers/accept fail).
   (def ws-handshake-response ((accept str) (extra (list (pair str str)))) -> (res/Result str str)
     (if (or (not (clean-token accept)) (not (clean-headers extra)))
       (res/Err "websocket: invalid response header")
-      (res/Ok (cat "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "
-                   accept "\r\n" (header-lines extra nil) "\r\n"))))
+      (let* (((s0 !strbuf) (strbuf-new (fx+ 112 (len accept))))
+             ((s1 !strbuf) (strbuf-push-str! s0 "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "))
+             ((s2 !strbuf) (strbuf-push-str! s1 accept))
+             ((s3 !strbuf) (strbuf-push-u16! s2 2573))
+             ((s4 !strbuf) (push-header-lines extra s3)))
+        (res/Ok (strbuf-to-str (strbuf-push-u16! s4 2573))))))
 
   ;; Client-side validation of a parsed response: status 101, Upgrade and Connection tokens, the exact accept value
   ;; for our key, and no Sec-WebSocket-Extensions (none were offered).
   (def ws-check-response ((status i64) (hs (list (pair str str))) (key str)) -> (res/Result bool str)
-    (let ((acc (header-one hs "sec-websocket-accept")))
-      (cond
-        ((not (fx= status 101)) (res/Err (cat "websocket: handshake status " (str status) " is not 101")))
-        ((not (has-token (header-all hs "upgrade" nil) "websocket")) (res/Err "websocket: missing Upgrade: websocket"))
-        ((not (has-token (header-all hs "connection" nil) "upgrade")) (res/Err "websocket: missing Connection: Upgrade"))
-        ((or (null acc) (not (equal acc (ws-accept-key key)))) (res/Err "websocket: Sec-WebSocket-Accept mismatch"))
-        ((pairp (header-all hs "sec-websocket-extensions" nil)) (res/Err "websocket: unexpected Sec-WebSocket-Extensions"))
-        (t (res/Ok t)))))
+    (cond
+      ((not (fx= status 101)) (res/Err (cat "websocket: handshake status " (str status) " is not 101")))
+      ((not (has-header-token hs "upgrade" "websocket")) (res/Err "websocket: missing Upgrade: websocket"))
+      ((not (has-header-token hs "connection" "upgrade")) (res/Err "websocket: missing Connection: Upgrade"))
+      (t (let ((acc (header-one hs "sec-websocket-accept")))
+           (cond
+             ((or (null acc) (not (equal acc (ws-accept-key key)))) (res/Err "websocket: Sec-WebSocket-Accept mismatch"))
+             ((has-header-named hs "sec-websocket-extensions") (res/Err "websocket: unexpected Sec-WebSocket-Extensions"))
+             (t (res/Ok t)))))))
 
   ;; Server: parses a raw opening request with http1 and returns (response-bytes . consumed-octets), or
   ;; (res/Err "websocket: incomplete") until the whole head has arrived.
@@ -338,30 +388,46 @@
            (r (if (fx= p 0) k (fxand (fxor (fxshr k sh) (fxshl k (fx- 32 sh))) 4294967295))))
       (fxand (fxor r (fxshl r 32)) 72057594037927935)))
 
-  ;; Masks the tail: 7-octet words while they fit, then single octets; key phase follows the payload offset.
-  (def- mask-tail ((s str) (base i64) (i i64) (n i64) (k i64) (sb !strbuf)) -> !strbuf
+  ;; Masks the tail s[p..end) starting at key phase ph (0..3): 7-octet words, 4-octet word, then single octets.
+  (def- mask-tail ((s str) (p i64) (end i64) (ph i64) (k i64) (sb !strbuf)) -> !strbuf
     (cond
-      ((fx<= (fx+ i 7) n)
-       (mask-tail s base (fx+ i 7) n k (strbuf-push-u56! sb (fxxor (bytes-u56-at s (fx+ base i)) (mask-word k (fxand i 3))))))
-      ((fx< i n)
-       (mask-tail s base (fx+ i 1) n k
-                  (strbuf-push-byte! sb (fxxor (byte s (fx+ base i)) (fxand (fxshr k (fxshl (fxand i 3) 3)) 255)))))
+      ((fx<= (fx+ p 7) end)
+       (mask-tail s (fx+ p 7) end (fxand (fx+ ph 3) 3) k
+                  (strbuf-push-u56! sb (fxxor (bytes-u56-at s p) (mask-word k ph)))))
+      ((fx<= (fx+ p 4) end)
+       (mask-tail s (fx+ p 4) end ph k
+                  (strbuf-push-u32! sb (fxxor (bytes-u32-at s p) (fxand (mask-word k ph) 4294967295)))))
+      ((fx< p end)
+       (mask-tail s (fx+ p 1) end (fxand (fx+ ph 1) 3) k
+                  (strbuf-push-byte! sb (fxxor (byte s p) (fxand (fxshr k (fxshl ph 3)) 255)))))
       (t sb)))
 
-  ;; SWAR body: 28 octets (four 7-octet words, phases 0, 3, 2, 1) per step.
-  (def- mask-28 ((s str) (base i64) (i i64) (n i64) (m0 i64) (m3 i64) (m2 i64) (m1 i64) (k i64) (sb !strbuf)) -> !strbuf
-    (if (fx> (fx+ i 28) n)
-      (mask-tail s base i n k sb)
-      (let* ((p (fx+ base i))
+  ;; SWAR body: 28 octets (four 7-octet words, phases 0,3,2,1) per step with 5 register args (compact Wasm32 & zero spills).
+  (def- mask-28 ((s str) (p i64) (lim i64) (m0 i64) (sb !strbuf)) -> !strbuf
+    (if (fx> p lim)
+      (mask-tail s p (fx+ lim 28) 0 (fxand m0 4294967295) sb)
+      (let* ((t0 (fxshr m0 24))
+             (m3 (fxor t0 (fxshl (fxand t0 16777215) 32)))
+             (m2 (fxor (fxshr m0 16) (fxshl (fxand t0 65535) 40)))
+             (m1 (fxor (fxshr m0 8) (fxshl (fxand t0 255) 48)))
              ((s1 !strbuf) (strbuf-push-u56! sb (fxxor (bytes-u56-at s p) m0)))
              ((s2 !strbuf) (strbuf-push-u56! s1 (fxxor (bytes-u56-at s (fx+ p 7)) m3)))
              ((s3 !strbuf) (strbuf-push-u56! s2 (fxxor (bytes-u56-at s (fx+ p 14)) m2))))
-        (mask-28 s base (fx+ i 28) n m0 m3 m2 m1 k (strbuf-push-u56! s3 (fxxor (bytes-u56-at s (fx+ p 21)) m1))))))
+        (mask-28 s (fx+ p 28) lim m0 (strbuf-push-u56! s3 (fxxor (bytes-u56-at s (fx+ p 21)) m1))))))
+
+  ;; Appends s[base..base+n) XORed with 32-bit little-endian key k into sb.
+  (def- push-masked ((sb !strbuf) (s str) (base i64) (n i64) (k i64)) -> !strbuf
+    (cond
+      ((fx= n 0) sb)
+      ((fx= k 0) (strbuf-push-slice! sb s base (fx+ base n)))
+      (t (mask-28 s base (fx- (fx+ base n) 28) (mask-word k 0) sb))))
 
   ;; XORs s[base..base+n) with the 4-octet key (as a little-endian word k), key phase 0 at base.
   (def- mask-run ((s str) (base i64) (n i64) (k i64)) -> str
-    (strbuf-to-str (mask-28 s base 0 n (mask-word k 0) (mask-word k 3) (mask-word k 2) (mask-word k 1) k
-                            (strbuf-new (fx+ n 8)))))
+    (cond
+      ((fx= n 0) "")
+      ((fx= k 0) (if (and (fx= base 0) (fx= n (len s))) s (sub s base (fx+ base n))))
+      (t (strbuf-to-str (mask-28 s base (fx- (fx+ base n) 28) (mask-word k 0) (strbuf-new (fx+ n 8)))))))
 
   ;; Masks (or unmasks) s[start..start+n) with a 4-octet key; out-of-range spans or keys yield "".
   (def ws-mask-span ((s str) (start i64) (n i64) (key str)) -> str
@@ -376,13 +442,26 @@
   ;; Appends the first two header octets and the extended length (7-bit, 16-bit or 64-bit form) of an n-octet
   ;; payload; mb is the mask bit (0 or 128).
   (def- push-header ((sb !strbuf) (fin bool) (rsv i64) (op i64) (n i64) (mb i64)) -> !strbuf
-    (let (((s1 !strbuf) (strbuf-push-byte! sb (fxor (fxor (if fin 128 0) (fxshl (fxand rsv 7) 4)) (fxand op 15)))))
+    (let ((b0 (fxor (fxor (if fin 128 0) (fxshl (fxand rsv 7) 4)) (fxand op 15))))
       (cond
-        ((fx< n 126) (strbuf-push-byte! s1 (fxor mb n)))
-        ((fx< n 65536) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! s1 (fxor mb 126)) (fxshr n 8)) (fxand n 255)))
-        (t (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-byte! s1 (fxor mb 127)) 0)
+        ((fx< n 126) (strbuf-push-u16! sb (fxor b0 (fxshl (fxor mb n) 8))))
+        ((fx< n 65536)
+         (strbuf-push-u32! sb (fxor (fxor b0 (fxshl (fxor mb 126) 8))
+                                    (fxor (fxshl (fxshr n 8) 16) (fxshl (fxand n 255) 24)))))
+        (t (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u16! sb (fxor b0 (fxshl (fxor mb 127) 8))) 0)
                              (fxor (fxor (fxshl (fxand n 255) 24) (fxshl (fxand (fxshr n 8) 255) 16))
                                    (fxor (fxshl (fxand (fxshr n 16) 255) 8) (fxand (fxshr n 24) 255))))))))
+
+  ;; Appends one complete frame carrying s[start..end) directly into sb.
+  (def- push-frame-span ((sb !strbuf) (fin bool) (rsv i64) (op i64) (s str) (start i64) (end i64) (key str)) -> !strbuf
+    (let ((n (fx- end start)))
+      (if (fx= (len key) 4)
+        (let* ((k (bytes-u32-at key 0))
+               ((s1 !strbuf) (push-header sb fin rsv op n 128))
+               ((s2 !strbuf) (strbuf-push-u32! s1 k)))
+          (push-masked s2 s start n k))
+        (let (((s1 !strbuf) (push-header sb fin rsv op n 0)))
+          (if (fx= n 0) s1 (strbuf-push-slice! s1 s start end))))))
 
   ;; Encodes one frame carrying s[start..end) without copying the span first; key is "" for an unmasked frame or 4
   ;; octets to mask it while copying. The length always uses the minimal form; an out-of-range span yields "".
@@ -390,11 +469,7 @@
     (if (or (fx< start 0) (fx< end start) (fx> end (len s)))
       ""
       (let ((n (fx- end start)))
-        (if (fx= (len key) 4)
-          (let ((k (bytes-u32-at key 0)))
-            (strbuf-to-str (mask-28 s start 0 n (mask-word k 0) (mask-word k 3) (mask-word k 2) (mask-word k 1) k
-                                    (strbuf-push-str! (push-header (strbuf-new (fx+ n 22)) fin rsv op n 128) key))))
-          (strbuf-to-str (strbuf-push-slice! (push-header (strbuf-new (fx+ n 14)) fin rsv op n 0) s start end))))))
+        (strbuf-to-str (push-frame-span (strbuf-new (fx+ n (if (fx= (len key) 4) 22 14))) fin rsv op s start end key)))))
 
   ;; Encodes one frame; key is "" for an unmasked frame or 4 octets to mask it. The length always uses the minimal
   ;; form.
@@ -487,22 +562,66 @@
       ((7) (if (and (fx>= b 128) (fx<= b 143)) 2 8))
       (else 8)))
 
-  ;; Runs the validator over s[i..n), skipping ASCII runs with the SIMD non-ASCII scan.
+  ;; Ground-state UTF-8 loop over s[i..n): skips ASCII runs with SIMD bytes-find-non-ascii and decodes complete
+  ;; 2/3/4-byte sequences inline, delegating only partial sequences at fragment boundaries to utf8-run.
+  (def- utf8-run0 ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      0
+      (let ((b0 (byte s i)))
+        (cond
+          ((fx< b0 128)
+           (let ((j (bytes-find-non-ascii s i)))
+             (if (fx>= j n) 0 (utf8-run0 s j n))))
+          ((fx< b0 194) 8)
+          ((fx< b0 224)
+           (if (fx<= (fx+ i 2) n)
+             (if (fx= (fxand (byte s (fx+ i 1)) 192) 128) (utf8-run0 s (fx+ i 2) n) 8)
+             1))
+          ((fx< b0 240)
+           (if (fx<= (fx+ i 3) n)
+             (let ((b1 (byte s (fx+ i 1)))
+                   (b2 (byte s (fx+ i 2))))
+               (if (and (fx= (fxand b2 192) 128)
+                        (cond
+                          ((fx= b0 224) (and (fx>= b1 160) (fx<= b1 191)))
+                          ((fx= b0 237) (and (fx>= b1 128) (fx<= b1 159)))
+                          (t (fx= (fxand b1 192) 128))))
+                 (utf8-run0 s (fx+ i 3) n)
+                 8))
+             (utf8-run (utf8-lead b0) s (fx+ i 1) n)))
+          ((fx<= b0 244)
+           (if (fx<= (fx+ i 4) n)
+             (let ((b1 (byte s (fx+ i 1)))
+                   (b2 (byte s (fx+ i 2)))
+                   (b3 (byte s (fx+ i 3))))
+               (if (and (fx= (fxand b2 192) 128) (fx= (fxand b3 192) 128)
+                        (cond
+                          ((fx= b0 240) (and (fx>= b1 144) (fx<= b1 191)))
+                          ((fx= b0 244) (and (fx>= b1 128) (fx<= b1 143)))
+                          (t (fx= (fxand b1 192) 128))))
+                 (utf8-run0 s (fx+ i 4) n)
+                 8))
+             (utf8-run (utf8-lead b0) s (fx+ i 1) n)))
+          (t 8)))))
+
+  ;; Runs the validator over s[i..n), handing ground state straight to utf8-run0.
   (def- utf8-run ((st i64) (s str) (i i64) (n i64)) -> i64
     (cond
       ((or (fx>= i n) (fx= st 8)) st)
-      ((fx= st 0)
-       (let ((j (bytes-find-non-ascii s i)))
-         (if (fx>= j n) 0 (utf8-run (utf8-lead (byte s j)) s (fx+ j 1) n))))
+      ((fx= st 0) (utf8-run0 s i n))
       (t (utf8-run (utf8-next st (byte s i)) s (fx+ i 1) n))))
 
   ;; Continues UTF-8 validation from state st over all of s; 0 means complete, 1..7 a sequence still open, 8 invalid.
   (def ws-utf8-step ((st i64) (s str)) -> i64
-    (utf8-run (if (or (fx< st 0) (fx> st 8)) 8 st) s 0 (len s)))
+    (let ((n (len s)))
+      (cond
+        ((fx= st 0) (utf8-run0 s 0 n))
+        ((or (fx< st 0) (fx> st 8)) 8)
+        (t (utf8-run st s 0 n)))))
 
   ;; True when s is complete, well-formed UTF-8 (no overlongs, surrogates or values above U+10FFFF).
   (def ws-utf8-valid ((s str)) -> bool
-    (fx= (ws-utf8-step 0 s) 0))
+    (fx= (utf8-run0 s 0 (len s)) 0))
 
   ;; True for a close code that may appear on the wire: 1000-1003, 1007-1014 and 3000-4999.
   (def ws-close-code-valid ((c i64)) -> bool
@@ -516,7 +635,9 @@
       ((not (ws-close-code-valid code)) (res/Err (cat "websocket: close code " (str code) " cannot be sent")))
       ((not (ws-utf8-valid reason)) (res/Err "websocket: close reason is not valid UTF-8"))
       ((fx> (fx+ 2 (len reason)) 125) (res/Err "websocket: close reason longer than 123 octets"))
-      (t (res/Ok (cat (bytes-byte (fxshr code 8)) (bytes-byte (fxand code 255)) reason)))))
+      (t (let (((s1 !strbuf) (strbuf-push-u16! (strbuf-new (fx+ 2 (len reason)))
+                                               (fxor (fxshr code 8) (fxshl (fxand code 255) 8)))))
+           (res/Ok (strbuf-to-str (if (fx= (len reason) 0) s1 (strbuf-push-str! s1 reason))))))))
 
   ;; Parses a received CLOSE payload into (values code reason error-code): code 1005 for an empty payload,
   ;; error-code 1002 for a one-octet payload or an invalid code, 1007 for a reason that is not UTF-8, else 0.
@@ -609,7 +730,8 @@
   ;; Fails the connection: CLOSE with code (unless already sent), WsError, state closed.
   (def- fail ((c WsConn) (code i64) (msg str) (ev (list WsEvent)) (out (list str))) -> (values WsConn (list WsEvent) (list str))
     (if (fx= (wsconn-state c) 0)
-      (bind ((c2 WsConn) (wire str)) (out-frame c t 8 (cat (bytes-byte (fxshr code 8)) (bytes-byte (fxand code 255))))
+      (bind ((c2 WsConn) (wire str))
+            (out-frame c t 8 (strbuf-to-str (strbuf-push-u16! (strbuf-new 2) (fxor (fxshr code 8) (fxshl (fxand code 255) 8)))))
         (values (wsconn-with-buf (wsconn-with-state c2 2) (in-empty)) (cons (WsError code msg) ev) (cons wire out)))
       (values (wsconn-with-buf (wsconn-with-state c 2) (in-empty)) (cons (WsError code msg) ev) out)))
 
@@ -722,7 +844,9 @@
                  nil ""))
         (t (let ((held (if (null (wsin-parts in)) (wsin-head in) (bytes-concat (cons (wsin-head in) (reverse (wsin-parts in)))))))
              (bind ((c2 WsConn) (ev (list WsEvent)) (out (list str))) (feed-pieces (wsconn-with-buf c (in-empty)) held data 0 nil nil 0)
-               (values c2 (reverse ev) (bytes-concat (reverse out)))))))))
+               (values c2
+                       (if (or (null ev) (null (cdr ev))) ev (reverse ev))
+                       (cond ((null out) "") ((null (cdr out)) (car out)) (t (bytes-concat (reverse out)))))))))))
 
   ;; Sends one complete message or control frame with opcode op; text must be valid UTF-8, control payloads at most
   ;; 125 octets, and nothing but CLOSE handling may follow our CLOSE.
@@ -758,12 +882,27 @@
         ((res/Err e) (res/Err e))
         ((res/Ok p) (bind ((c2 WsConn) (wire str)) (out-frame c t 8 p) (res/Ok (cons (wsconn-with-state c2 1) wire)))))))
 
-  ;; Frames for the remaining chunks: continuation frames, FIN on the last.
-  (def- frag-loop ((c WsConn) (op i64) (chunks (list str)) (acc (list str))) -> (values WsConn str)
+  ;; Incrementally validates UTF-8 across fragment chunks without concatenating them.
+  (def- utf8-chunks-valid ((st i64) (chunks (list str))) -> bool
+    (cond
+      ((fx= st 8) nil)
+      ((null chunks) (fx= st 0))
+      (t (utf8-chunks-valid (ws-utf8-step st (car chunks)) (cdr chunks)))))
+
+  ;; Upper bound on total framed bytes for chunks (each frame header <= 14 bytes, +8 slack for SWAR, capped at 64 MiB).
+  (def- frag-cap ((chunks (list str)) (acc i64)) -> i64
+    (cond
+      ((fx>= acc 67108864) 67108864)
+      ((null chunks) (let ((n (fx+ acc 8))) (if (fx> n 67108864) 67108864 n)))
+      (t (frag-cap (cdr chunks) (fx+ acc (fx+ (len (car chunks)) 14))))))
+
+  ;; Streams frames for chunks directly into one builder: continuation frames, FIN on the last.
+  (def- frag-loop ((c WsConn) (op i64) (chunks (list str)) (sb !strbuf)) -> (values WsConn str)
     (if (null chunks)
-      (values c (bytes-concat (reverse acc)))
-      (bind ((c2 WsConn) (wire str)) (out-frame c (null (cdr chunks)) op (car chunks))
-        (frag-loop c2 0 (cdr chunks) (cons wire acc)))))
+      (values c (strbuf-to-str sb))
+      (bind ((c2 WsConn) (key str)) (next-key c)
+        (let ((ch (car chunks)))
+          (frag-loop c2 0 (cdr chunks) (push-frame-span sb (null (cdr chunks)) 0 op ch 0 (len ch) key))))))
 
   ;; Sends one text or binary message split into the given non-empty list of fragments.
   (def ws-send-fragments ((c WsConn) (op i64) (chunks (list str))) -> (res/Result (pair WsConn str) str)
@@ -771,5 +910,5 @@
       ((not (fx= (wsconn-state c) 0)) (res/Err "websocket: connection is closing or closed"))
       ((not (or (fx= op 1) (fx= op 2))) (res/Err "websocket: fragments carry text or binary messages"))
       ((null chunks) (res/Err "websocket: no fragments"))
-      ((and (fx= op 1) (not (ws-utf8-valid (bytes-concat chunks)))) (res/Err "websocket: text is not valid UTF-8"))
-      (t (bind ((c2 WsConn) (wire str)) (frag-loop c op chunks nil) (res/Ok (cons c2 wire)))))))
+      ((and (fx= op 1) (not (utf8-chunks-valid 0 chunks))) (res/Err "websocket: text is not valid UTF-8"))
+      (t (bind ((c2 WsConn) (wire str)) (frag-loop c op chunks (strbuf-new (frag-cap chunks 0))) (res/Ok (cons c2 wire)))))))
