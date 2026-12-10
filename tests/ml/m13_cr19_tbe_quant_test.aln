@@ -23,6 +23,11 @@
 (def- raises-p ((thunk (fn () any))) -> bool !try
   (eq (at (xa-try thunk) 0) 'err))
 
+;; True when thunk raises an error whose message contains pat.
+(def- raises-with-p ((thunk (fn () any)) (pat str)) -> bool !try
+  (let ((r (xa-try thunk)))
+    (and (eq (at r 0) 'err) (s/contains (format-sexp (at r 1)) pat))))
+
 ;; Returns first index of needle in hay, or (len hay) when absent.
 (def- idx-or-end ((hay str) (needle str)) -> i64
   (let ((i (string-find hay needle 0))) (if (fx< i 0) (len hay) i)))
@@ -130,6 +135,20 @@
   (check "bad qp-mode raises" (raises-p (lambda () (q/tbe-quant-fwd-name-for 8 'f32 'sum nil 'bf16))))
   (check "bad arch raises" (raises-p (lambda () (q/tbe-quant-fwd-ptx-for "sm_70" 8 'f32 'sum nil))))
   (check "bad pack raises" (raises-p (lambda () (q/tbe-quant-int8-pack-f32 (f32-vec-make 4 0.0) 2 4))))
+  (check "cfg fx* wrap 2^30*2^30" (not (q/tbe-quant-cfg-ok-p (q/make-tbequantcfg 4 'f32 'sum nil 1073741824 1073741824 16 0 16))))
+  (check "cfg fx* wrap 2^30*2^31" (not (q/tbe-quant-cfg-ok-p (q/make-tbequantcfg 8 'f32 'sum nil 1073741824 2147483648 16 0 16))))
+  (check "cfg boundary 2^31-1 ok" (q/tbe-quant-cfg-ok-p (q/make-tbequantcfg 4 'f32 'sum nil 2147483647 1 16 0 16)))
+  (check "grid fx* wrap raises" (raises-p (lambda () (q/tbe-quant-grid 4 1073741824 1073741824))))
+  (check "grid >i32max raises" (raises-p (lambda () (q/tbe-quant-grid 8 1073741824 2147483648))))
+  (check "pack int8 fx* wrap raises" (raises-p (lambda () (q/tbe-quant-int8-pack-f32 (f32-vec-make 4 0.0) 1073741824 1073741824))))
+  (check "cfg fast-path 46341^2 > i32max" (not (q/tbe-quant-cfg-ok-p (q/make-tbequantcfg 4 'f32 'sum nil 46341 46341 16 0 16))))
+  (check "cfg fast-path 65535^2 > i32max" (not (q/tbe-quant-cfg-ok-p (q/make-tbequantcfg 8 'f32 'sum nil 65535 65535 16 0 16))))
+  (check "cfg 26x65536 ok" (q/tbe-quant-cfg-ok-p (q/make-tbequantcfg 8 'f32 'sum nil 26 65536 16 0 16)))
+  (check "grid 65536x65536 raises" (raises-p (lambda () (q/tbe-quant-grid 8 65536 65536))))
+  (check "grid 32768x65535 ok" (fx= (car (q/tbe-quant-grid 8 32768 65535)) 67107840))
+  (check "pack int8 wrap fails in guard" (raises-with-p (lambda () (q/tbe-quant-int8-pack-f32 (f32-vec-make 4 0.0) 1073741824 1073741824)) "invalid nrows/dim/len"))
+  (check "pack int4 wrap fails in guard" (raises-with-p (lambda () (q/tbe-quant-int4-pack-f32 (f32-vec-make 4 0.0) 2 576460752303423488)) "invalid nrows/dim/len"))
+  (check "pack int4 fx* wrap raises" (raises-p (lambda () (q/tbe-quant-int4-pack-f32 (f32-vec-make 4 0.0) 1073741824 1073741824))))
   (let* ((nan-v (f64/ 0.0 0.0))
          (pinf (f64/ 1.0 0.0))
          (ninf (f64/ -1.0 0.0))
@@ -167,10 +186,35 @@
   (print "[OK] cr19_tbe_quant_contracts (predicates, NaN/Inf fail-closed, 4096x128 linear pack, 72-kernel catalog)")
   t)
 
-;; Structural PTX audit for one kernel: 0 bra.uni, D<=65536 trap before ld/st.global, mul.wide.u32.
+;; Evaluates the emitted L_FAST_K2 loop exit condition with exact 32-bit unsigned arithmetic.
+(def- eval-k2-hdr ((hdr str) (k i64) (en i64)) -> bool
+  (let* ((u32m 4294967295)
+         (k1 (cond
+               ((s/contains hdr "sub.u32 %k1, %en, %k;") (fxand (fx- en k) u32m))
+               ((s/contains hdr "add.u32 %k1, %k, 1;") (fxand (fx+ k 1) u32m))
+               (t (error (cat "eval-k2-hdr: unrecognized L_FAST_K2 header: " hdr))))))
+    (cond
+      ((s/contains hdr "setp.lt.u32 %p_done, %k1, 2;") (fx< k1 2))
+      ((s/contains hdr "setp.ge.u32 %p_done, %k1, %en;") (fx>= k1 en))
+      (t (error (cat "eval-k2-hdr: unrecognized L_FAST_K2 compare: " hdr))))))
+
+;; Simulates L_FAST_K2 pair iterations from k to en, returning -1 on OOB/wraparound or final k.
+(def- sim-k2-loop ((hdr str) (k i64) (en i64) (nnz i64) (lim i64)) -> i64
+  (cond
+    ((fx<= lim 0) -1)
+    ((eval-k2-hdr hdr k en) k)
+    ((or (fx>= k nnz) (fx>= (fx+ k 1) nnz)) -1)
+    (t (sim-k2-loop hdr (fxand (fx+ k 2) 4294967295) en nnz (fx- lim 1)))))
+
+;; Structural and semantic PTX audit for one kernel: 0 bra.uni, D<=65536 trap, mul.wide.u32, wrap-free L_FAST_K2.
 (def- audit-ptx ((name str) (ptx str)) -> bool
-  (let ((ti (string-find ptx "trap;" 0))
-        (di (string-find ptx "setp.gt.u32 %p_bad, %D, 65536; @%p_bad trap;" 0)))
+  (let* ((ti (string-find ptx "trap;" 0))
+         (di (string-find ptx "setp.gt.u32 %p_bad, %D, 65536; @%p_bad trap;" 0))
+         (k0 (string-find ptx "L_FAST_K2:" 0))
+         (k1 (string-find ptx "@%p_done bra L_FAST_K;" k0))
+         (_ok (check (cat name ": has L_FAST_K2 header") (and (fx> k0 0) (fx> k1 k0))))
+         (hdr (sub ptx k0 k1))
+         (u32m 4294967295))
     (check (cat name ": 0 bra.uni") (not (s/contains ptx "bra.uni")))
     (check (cat name ": has trap") (fx> ti 0))
     (check (cat name ": has D<=65536 trap") (fx> di 0))
@@ -178,6 +222,10 @@
     (check (cat name ": trap before ld.global") (fx< ti (idx-or-end ptx "ld.global")))
     (check (cat name ": trap before st.global") (fx< ti (idx-or-end ptx "st.global")))
     (check (cat name ": has mul.wide.u32") (s/contains ptx "mul.wide.u32"))
+    (check (cat name ": L_FAST_K2 empty at u32max no wrap") (fx= (sim-k2-loop hdr u32m u32m u32m 8) u32m))
+    (check (cat name ": L_FAST_K2 len2 at u32max no wrap") (fx= (sim-k2-loop hdr (fx- u32m 2) u32m u32m 8) u32m))
+    (check (cat name ": L_FAST_K2 len3 at u32max exact") (fx= (sim-k2-loop hdr (fx- u32m 3) u32m u32m 8) (fx- u32m 1)))
+    (check (cat name ": L_FAST_K2 normal len5 exact") (fx= (sim-k2-loop hdr 10 15 20 8) 14))
     t))
 
 ;; Compiles one PTX file with ptxas -v on arch and verifies 0 stack, 0 spills, 0 warnings.
