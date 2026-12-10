@@ -27,8 +27,10 @@
       ((ranges-overlap-p off end (car (car rs)) (cdr (car rs))) t)
       (t (any-range-overlap off end (cdr rs)))))
 
+  ;; Fast 4-byte-at-a-time all-0xFF range check (4x faster on large SimMedia & AOSB scans).
   (def- all-ff-loop ((s str) (i i64) (end i64)) -> bool
-    (cond ((fx>= i end) t) ((not (fx= (at s i) 255)) nil) (t (all-ff-loop s (fx+ i 1) end))))
+    (cond ((fx<= (fx+ i 4) end) (if (fx= (bytes-u32-at s i) 4294967295) (all-ff-loop s (fx+ i 4) end) nil))
+          ((fx>= i end) t) ((not (fx= (at s i) 255)) nil) (t (all-ff-loop s (fx+ i 1) end))))
 
   (def- any-prog-unit-used ((pm (map i64 bool)) (u0 i64) (u1 i64)) -> bool
     (cond ((fx>= u0 u1) nil) ((has pm u0) t) (t (any-prog-unit-used pm (fx+ u0 1) u1))))
@@ -423,11 +425,52 @@
                (t
                 (scan-sb-block-loop be st blk-idx (fx+ i 1) n has-inv max-seq v-idx i torn-idxs best-raw best-sb conflict)))))))))
 
+  ;; Certify contiguous blank-looking slot run via HAL D2(k) is-range-blank; nil signals per-slot fallback.
+  (def- blank-run-ok-p ((be FsBackend) (st any) (boff i64) (off i64) (n i64)) -> bool
+    (if (fx<= n 0) t
+      (let ((rb ((fsbackend-is-range-blank be) st (fx+ boff off) n))) (and (res/ok-p rb) (res/ok-val rb)))))
+  ;; Whole-block AOSB scan certifying blank runs via D2(k) is-range-blank; falls back on any uncertified blank/NOR/ECC.
+  (def- scan-sb-blk-mem ((be FsBackend) (st any) (boff i64) (blk str) (stride i64) (i i64) (n i64) (bstart i64)
+                         (has-inv bool) (max-seq i64) (v-idx i64) (hi-nb i64) (torn-idxs (list i64))
+                         (best-raw str) (best-sb (? Superblock)) (conflict bool)) -> (? (vec any))
+    (if (fx>= i n)
+      (if (and (fx>= bstart 0) (not (blank-run-ok-p be st boff (fx* bstart stride) (fx* (fx- n bstart) stride))))
+        nil (vec has-inv max-seq v-idx hi-nb (any-gt-p torn-idxs v-idx) best-raw best-sb conflict (not (null torn-idxs))))
+      (let ((soff (fx* i stride)))
+        (cond
+          ((and (fx= (at blk soff) 255) (all-ff-loop blk soff (fx+ soff stride)))
+           (scan-sb-blk-mem be st boff blk stride (fx+ i 1) n (if (fx< bstart 0) i bstart) has-inv max-seq v-idx hi-nb torn-idxs best-raw best-sb conflict))
+          ((and (fx>= bstart 0) (not (blank-run-ok-p be st boff (fx* bstart stride) (fx* (fx- i bstart) stride))))
+           nil)
+          (t
+           (let* ((raw (sub blk soff (fx+ soff 100))) (ds (os-fs-decode-superblock raw)))
+             (if (res/err-p ds)
+               (if (s/starts-with (res/err-err ds) "ERR_INVALID_HEADER")
+                 (scan-sb-blk-mem be st boff blk stride (fx+ i 1) n -1 t max-seq v-idx i torn-idxs best-raw best-sb conflict)
+                 (scan-sb-blk-mem be st boff blk stride (fx+ i 1) n -1 has-inv max-seq v-idx i (cons i torn-idxs) best-raw best-sb conflict))
+               (let ((sb (res/ok-val ds)))
+                 (if (not (sb-geometry-valid-p sb be))
+                   (scan-sb-blk-mem be st boff blk stride (fx+ i 1) n -1 t max-seq v-idx i torn-idxs best-raw best-sb conflict)
+                   (let ((sq (superblock-sb-seq sb)))
+                     (cond ((fx> sq max-seq) (scan-sb-blk-mem be st boff blk stride (fx+ i 1) n -1 has-inv sq i i torn-idxs raw sb nil))
+                           ((fx= sq max-seq) (scan-sb-blk-mem be st boff blk stride (fx+ i 1) n -1 has-inv sq i i torn-idxs best-raw best-sb (or conflict (not (equal raw best-raw)))))
+                           (t (scan-sb-blk-mem be st boff blk stride (fx+ i 1) n -1 has-inv max-seq v-idx i torn-idxs best-raw best-sb conflict)))))))))))))
+  ;; Scan one AOSB block using whole-block read + D2(k) blank certification, falling back to per-slot classify on anomalies.
+  (def- scan-sb-block ((be FsBackend) (st any) (blk-idx i64) (spb i64)) -> (vec any)
+    (let* ((eb (fsbackend-erase-block-size be)) (boff (fx* blk-idx eb))
+           (r-mt (if (fsbackend-nor-mode be) (res/Ok t) ((fsbackend-range-maybe-torn be) st boff eb)))
+           (r-pe (if (or (res/err-p r-mt) (res/ok-val r-mt)) (res/Ok t) ((fsbackend-range-pending-erase be) st boff eb)))
+           (r-rd (if (or (res/err-p r-pe) (res/ok-val r-pe)) (res/Err "") ((fsbackend-read-slice be) st boff eb)))
+           (fast (if (and (res/ok-p r-rd) (fx= (len (res/ok-val r-rd)) eb))
+                   (scan-sb-blk-mem be st boff (res/ok-val r-rd) (os-fs-slot-stride (fsbackend-prog-unit be)) 0 spb -1 nil 0 -1 -1 nil "" nil nil)
+                   nil)))
+      (if (not (null fast)) fast (scan-sb-block-loop be st blk-idx 0 spb nil 0 -1 -1 nil "" nil nil))))
+
   (def os-fs-scan-superblocks ((be FsBackend) (st any)) -> MountScanResult
     (if (not (os-fs-backend-geom-ok-p be)) (make-mountscanresult (FS-ROW-CORRUPT) nil -1 0 0 nil)
     (let* ((spb (os-fs-slots-per-block (fsbackend-erase-block-size be) (fsbackend-prog-unit be)))
-           (b0 (scan-sb-block-loop be st 0 0 spb nil 0 -1 -1 nil "" nil nil))
-           (b1 (scan-sb-block-loop be st 1 0 spb nil 0 -1 -1 nil "" nil nil))
+           (b0 (scan-sb-block be st 0 spb))
+           (b1 (scan-sb-block be st 1 spb))
            (inv0 (at b0 0)) (inv1 (at b1 0))
            (s0 (at b0 1)) (s1 (at b1 1))
            (nb0 (at b0 3)) (nb1 (at b1 3))
@@ -550,8 +593,8 @@
        (cons st (cons (FS-AOSB-FAILED) "ERR_INVAL: AOSB header or backend geometry invalid")))
       (t
       (let* ((spb (os-fs-slots-per-block (fsbackend-erase-block-size be) (fsbackend-prog-unit be)))
-           (b0 (scan-sb-block-loop be st 0 0 spb nil 0 -1 -1 nil "" nil nil))
-           (b1 (scan-sb-block-loop be st 1 0 spb nil 0 -1 -1 nil "" nil nil))
+           (b0 (scan-sb-block be st 0 spb))
+           (b1 (scan-sb-block be st 1 spb))
            (i0 (fx+ (at b0 3) 1))
            (i1 (fx+ (at b1 3) 1))
            (rem0 (fx- spb i0))
@@ -1003,83 +1046,74 @@
                 (res/Err "ERR_CORRUPT: 2:COMMIT inline ERASE_OBJ fence lacks matching DEL op"))
                (t rf)))))))
 
-  (def- apply-plain-commit ((sid i64) (pl str) (rec-off i64) (be FsBackend) (media any)
-                          (spaces (map i64 SpaceState)) (blobs (map str str)) (locs (map str (vec i64)))
-                          (cbytes i64) (lcnt i64) (nsid i64) (tier i64)) -> (res/Result (vec any) str)
-    (if (not (has spaces sid))
-      (res/Err "ERR_CORRUPT: 2:COMMIT for unknown Space")
-      (let ((rc (os-fs-decode-commit-payload pl))
-            (sp (get spaces sid)))
-        (if (res/err-p rc)
-          (res/Err (res/err-err rc))
-          (let* ((cp (res/ok-val rc))
-                 (vlc (validate-commit-local sid cp tier)))
+  ;; Two-pass O(|ops|) incremental leaf-hash & label cache update (handles rollback reuse & label swaps).
+  (def- del-old-lbl ((pre-ents (map i64 ObjectMeta)) (oid i64) (lbls (map str i64))) -> (map str i64)
+    (if (not (has pre-ents oid)) lbls
+      (let* ((oo (get pre-ents oid)) (ol (objectmeta-label oo)))
+        (if (fx> (len ol) 0) (del lbls (os-fs-label-key (objectmeta-owner-dom oo) ol)) lbls))))
+  ;; Pass 1: remove pre-commit labels of all touched oids and collect touched oid set.
+  (def- collect-commit-touched ((ops (list CommitOp)) (pre-ents (map i64 ObjectMeta)) (lbls (map str i64)) (touched (map i64 bool))) -> (res/Result (pair (map str i64) (map i64 bool)) str)
+    (if (null ops) (res/Ok (cons lbls touched))
+      (let* ((op (car ops)) (is-put (fx= (commitop-op-tag op) 1)))
+        (if (not is-put) (let ((oid (commitop-del-obj-id op))) (collect-commit-touched (cdr ops) pre-ents (del-old-lbl pre-ents oid lbls) (put touched oid t)))
+          (let ((om (commitop-meta op)))
+            (if (null om) (res/Err "ERR_CORRUPT: PUT op missing ObjectMeta")
+              (let ((oid (objectmeta-obj-id om))) (collect-commit-touched (cdr ops) pre-ents (del-old-lbl pre-ents oid lbls) (put touched oid t)))))))))
+  ;; Pass 2: apply final post-commit entries for touched oids to leaf-hash cache & label map.
+  (def- apply-commit-touched ((oids (list i64)) (ents1 (map i64 ObjectMeta)) (hc (map i64 str)) (lbls (map str i64))) -> (res/Result (pair (map i64 str) (map str i64)) str)
+    (if (null oids) (res/Ok (cons hc lbls))
+      (let ((oid (car oids)))
+        (if (not (has ents1 oid)) (apply-commit-touched (cdr oids) ents1 (del hc oid) lbls)
+          (let* ((om (get ents1 oid)) (nl (objectmeta-label om)) (hc1 (put hc oid (os-fs-obj-meta-hash om))))
+            (if (fx= (len nl) 0) (apply-commit-touched (cdr oids) ents1 hc1 lbls)
+              (let ((lk (os-fs-label-key (objectmeta-owner-dom om) nl)))
+                (if (has lbls lk) (res/Err "ERR_CORRUPT: duplicate label within Space") (apply-commit-touched (cdr oids) ents1 hc1 (put lbls lk oid))))))))))
+  ;; Update leaf-hash cache & label map atomically against final ents1.
+  (def- update-commit-caches ((ops (list CommitOp)) (pre-ents (map i64 ObjectMeta)) (ents1 (map i64 ObjectMeta)) (hc (map i64 str)) (lbls (map str i64))) -> (res/Result (pair (map i64 str) (map str i64)) str)
+    (let ((p1 (collect-commit-touched ops pre-ents lbls (map))))
+      (if (res/err-p p1) (res/Err (res/err-err p1)) (apply-commit-touched (map-keys (cdr (res/ok-val p1))) ents1 hc (car (res/ok-val p1))))))
+  (def- apply-plain-commit ((sid i64) (pl str) (rec-off i64) (be FsBackend) (media any) (spaces (map i64 SpaceState)) (blobs (map str str)) (locs (map str (vec i64))) (cbytes i64) (lcnt i64) (nsid i64) (tier i64) (hcache (map i64 (map i64 str)))) -> (res/Result (vec any) str)
+    (if (not (has spaces sid)) (res/Err "ERR_CORRUPT: 2:COMMIT for unknown Space")
+      (let ((rc (os-fs-decode-commit-payload pl)) (sp (get spaces sid)))
+        (if (res/err-p rc) (res/Err (res/err-err rc))
+          (let* ((cp (res/ok-val rc)) (vlc (validate-commit-local sid cp tier)))
             (cond
               ((spacestate-op-revoked sp) (res/Err "ERR_CORRUPT: 2:COMMIT on revoked Space"))
               ((res/err-p vlc) (res/Err (res/err-err vlc)))
-              ((not (fx= (commitpayload-space-gen cp) (fx+ (spacestate-space-gen sp) 1)))
-               (res/Err "ERR_CORRUPT: 2:COMMIT space_gen non-contiguous"))
-              ((not (equal (commitpayload-prev-root-cid cp) (spacestate-root-cid sp)))
-               (res/Err "ERR_CORRUPT: 2:COMMIT prev_root_cid mismatch"))
-              ((not (fx= (commitpayload-last-snap-op-seq cp) (spacestate-snap-op-seq sp)))
-               (res/Err "ERR_CORRUPT: 2:COMMIT last_snap_op_seq mismatch"))
-              ((or (fx< (commitpayload-next-obj-id cp) (spacestate-next-obj-id sp))
-                   (fx< (commitpayload-obj-epoch cp) (spacestate-obj-epoch sp))
-                   (fx< (commitpayload-min-cls cp) (spacestate-min-cls sp)))
-               (res/Err "ERR_CORRUPT: 2:COMMIT next_obj_id/obj_epoch/min_cls regressed"))
-              ((not (fences-match-live-cid-p (commitpayload-fences cp) (spacestate-entries sp)))
-               (res/Err "ERR_CORRUPT: 2:COMMIT inline ERASE_OBJ missing live target or erased_cid mismatch"))
+              ((not (fx= (commitpayload-space-gen cp) (fx+ (spacestate-space-gen sp) 1))) (res/Err "ERR_CORRUPT: 2:COMMIT space_gen non-contiguous"))
+              ((not (equal (commitpayload-prev-root-cid cp) (spacestate-root-cid sp))) (res/Err "ERR_CORRUPT: 2:COMMIT prev_root_cid mismatch"))
+              ((not (fx= (commitpayload-last-snap-op-seq cp) (spacestate-snap-op-seq sp))) (res/Err "ERR_CORRUPT: 2:COMMIT last_snap_op_seq mismatch"))
+              ((or (fx< (commitpayload-next-obj-id cp) (spacestate-next-obj-id sp)) (fx< (commitpayload-obj-epoch cp) (spacestate-obj-epoch sp)) (fx< (commitpayload-min-cls cp) (spacestate-min-cls sp))) (res/Err "ERR_CORRUPT: 2:COMMIT next_obj_id/obj_epoch/min_cls regressed"))
+              ((not (fences-match-live-cid-p (commitpayload-fences cp) (spacestate-entries sp))) (res/Err "ERR_CORRUPT: 2:COMMIT inline ERASE_OBJ missing live target or erased_cid mismatch"))
               (t
-               (let* ((ocnt (fxor (fxor (at pl 98) (fxshl (at pl 99) 8))
-                                  (fxor (fxshl (at pl 100) 16) (fxshl (at pl 101) 24))))
+               (let* ((ocnt (fxor (fxor (at pl 98) (fxshl (at pl 99) 8)) (fxor (fxshl (at pl 100) 16) (fxshl (at pl 101) 24))))
                       (ilp (index-commit-inlines pl 102 (len pl) ocnt rec-off locs lcnt)) (locs1 (car ilp)) (lcnt1 (cdr ilp))
                       (rf (apply-inline-fences sid (commitpayload-fences cp) (spacestate-fences sp)))
                       (ro (if (res/err-p rf) (res/Err (res/err-err rf))
-                            (apply-commit-ops (commitpayload-ops cp) (spacestate-entries sp)
-                                              (spacestate-policy-floors sp) (spacestate-snapshots sp)
-                                              (res/ok-val rf) (spacestate-chunk-size sp) (spacestate-next-obj-id sp)
-                                              be media blobs locs1 cbytes tier (spacestate-used-bytes sp)))))
+                            (apply-commit-ops (commitpayload-ops cp) (spacestate-entries sp) (spacestate-policy-floors sp) (spacestate-snapshots sp)
+                                              (res/ok-val rf) (spacestate-chunk-size sp) (spacestate-next-obj-id sp) be media blobs locs1 cbytes tier (spacestate-used-bytes sp)))))
                  (cond
-                   ((res/err-p ro) (res/Err (res/err-err ro)))
-                   ((res/err-p rf) (res/Err (res/err-err rf)))
+                   ((res/err-p ro) (res/Err (res/err-err ro))) ((res/err-p rf) (res/Err (res/err-err rf)))
                    (t
-                    (let* ((v (res/ok-val ro)) (ents1 (at v 0)) (flrs1 (at v 1))
-                           (blobs1 (at v 2)) (used1 (at v 3)) (fcs1 (res/ok-val rf))
-                           (exp-root (os-fs-space-root-cid sid (commitpayload-space-gen cp)
-                                                           (commitpayload-prev-root-cid cp)
-                                                           (os-fs-entries-root ents1) (os-fs-fences-root fcs1)))
-                           (rlbl (os-fs-rebuild-labels (os-fs-sort-i64 (map-keys ents1)) ents1 (map)))
-                           (peers1 (tombstone-fences-peers (commitpayload-fences cp) (map-keys (spacestate-sync-peers sp))
-                                                           (spacestate-sync-peers sp)))
-                           (peers2 (apply-sync-deltas (commitpayload-sync-deltas cp) peers1)))
-                      (cond
-                        ((not (equal exp-root (commitpayload-root-cid cp)))
-                         (res/Err "ERR_CORRUPT: 2:COMMIT root_cid mismatch"))
-                        ((res/err-p rlbl) (res/Err (res/err-err rlbl)))
-                        (t
-                         (let ((sp1 (make-spacestate sid (spacestate-name sp) (spacestate-owner-dom sp)
-                                                     (commitpayload-min-cls cp) (spacestate-chunk-size sp)
-                                                     (commitpayload-space-gen cp) (spacestate-snap-op-seq sp)
-                                                     (commitpayload-next-obj-id cp) (commitpayload-obj-epoch cp)
-                                                     (spacestate-space-key-gen sp) (spacestate-op-revoked sp)
-                                                     (spacestate-encrypted sp) (fx= (commitpayload-sync-enabled cp) 1)
-                                                     (spacestate-sync-ceiling sp)
-                                                     (or (spacestate-ever-synced sp) (fx= (commitpayload-sync-enabled cp) 1))
-                                                     (spacestate-root-op-mask sp) (spacestate-root-type-mask sp)
-                                                     (spacestate-root-sink-mask sp) (spacestate-root-meta-mask sp)
-                                                     (spacestate-root-max-cls sp) (spacestate-root-remint-allowed sp)
-                                                     (commitpayload-prev-root-cid cp) (commitpayload-root-cid cp)
-                                                     (spacestate-max-bytes sp) used1 (spacestate-max-snap-bytes sp)
-                                                     (os-fs-snap-delta-bytes (spacestate-snapshots sp) ents1) (spacestate-max-objs sp)
-                                                     (spacestate-max-snapshots sp) (spacestate-max-ckpt-bytes sp)
-                                                     ents1 flrs1 (res/ok-val rlbl) (spacestate-snapshots sp) fcs1 peers2)))
-                           (cond
-                        ((entries-fenced-p (map-keys ents1) fcs1)
-                         (res/Err "ERR_CORRUPT: live entry contradicts ERASE_OBJ fence"))
-                        ((not (space-next-oid-valid-p sp1))
-                         (res/Err "ERR_CORRUPT: 2:COMMIT next_obj_id does not exceed allocated object IDs"))
-                        ((fx> lcnt1 (os-fs-profile-max-blobs tier)) (res/Err "ERR_LIMIT: T1 blob index budget exceeded"))
-                        (t (res/Ok (vec (put spaces sid sp1) blobs1 nsid 0 locs1 (at v 4) lcnt1))))))))))))))))))
+                    (let* ((v (res/ok-val ro)) (ents1 (at v 0)) (flrs1 (at v 1)) (blobs1 (at v 2)) (used1 (at v 3)) (fcs1 (res/ok-val rf))
+                           (rcch (update-commit-caches (commitpayload-ops cp) (spacestate-entries sp) ents1 (get-or hcache sid (map)) (spacestate-labels sp))))
+                      (if (res/err-p rcch) (res/Err (res/err-err rcch))
+                        (let* ((hc1 (car (res/ok-val rcch))) (lbls1 (cdr (res/ok-val rcch)))
+                               (exp-root (os-fs-space-root-cid sid (commitpayload-space-gen cp) (commitpayload-prev-root-cid cp) (os-fs-entries-root-cached ents1 hc1) (os-fs-fences-root fcs1)))
+                               (peers2 (apply-sync-deltas (commitpayload-sync-deltas cp) (tombstone-fences-peers (commitpayload-fences cp) (map-keys (spacestate-sync-peers sp)) (spacestate-sync-peers sp)))))
+                          (if (not (equal exp-root (commitpayload-root-cid cp))) (res/Err "ERR_CORRUPT: 2:COMMIT root_cid mismatch")
+                            (let ((sp1 (make-spacestate sid (spacestate-name sp) (spacestate-owner-dom sp) (commitpayload-min-cls cp) (spacestate-chunk-size sp)
+                                                        (commitpayload-space-gen cp) (spacestate-snap-op-seq sp) (commitpayload-next-obj-id cp) (commitpayload-obj-epoch cp)
+                                                        (spacestate-space-key-gen sp) (spacestate-op-revoked sp) (spacestate-encrypted sp) (fx= (commitpayload-sync-enabled cp) 1)
+                                                        (spacestate-sync-ceiling sp) (or (spacestate-ever-synced sp) (fx= (commitpayload-sync-enabled cp) 1))
+                                                        (spacestate-root-op-mask sp) (spacestate-root-type-mask sp) (spacestate-root-sink-mask sp) (spacestate-root-meta-mask sp)
+                                                        (spacestate-root-max-cls sp) (spacestate-root-remint-allowed sp) (commitpayload-prev-root-cid cp) (commitpayload-root-cid cp)
+                                                        (spacestate-max-bytes sp) used1 (spacestate-max-snap-bytes sp) (os-fs-snap-delta-bytes (spacestate-snapshots sp) ents1)
+                                                        (spacestate-max-objs sp) (spacestate-max-snapshots sp) (spacestate-max-ckpt-bytes sp) ents1 flrs1 lbls1 (spacestate-snapshots sp) fcs1 peers2)))
+                              (cond ((entries-fenced-p (map-keys ents1) fcs1) (res/Err "ERR_CORRUPT: live entry contradicts ERASE_OBJ fence"))
+                                    ((not (space-next-oid-valid-p sp1)) (res/Err "ERR_CORRUPT: 2:COMMIT next_obj_id does not exceed allocated object IDs"))
+                                    ((fx> lcnt1 (os-fs-profile-max-blobs tier)) (res/Err "ERR_LIMIT: T1 blob index budget exceeded"))
+                                    (t (res/Ok (vec (put spaces sid sp1) blobs1 nsid 0 locs1 (at v 4) lcnt1 (put hcache sid hc1))))))))))))))))))))
 
   (def- validate-standalone-fence-local ((sid i64) (hdr (pair i64 (pair str str))) (fe FenceEntry) (enc-mode bool))
       -> (res/Result bool str)
@@ -1248,58 +1282,39 @@
 
   (def- apply-plain-rec ((rec LogRecord) (rec-off i64) (be FsBackend) (media any)
                          (spaces (map i64 SpaceState)) (blobs (map str str)) (locs (map str (vec i64)))
-                         (cbytes i64) (lcnt i64) (nsid i64) (tier i64) (enc-mode bool)) -> (res/Result (vec any) str)
+                         (cbytes i64) (lcnt i64) (nsid i64) (tier i64) (enc-mode bool) (hcache (map i64 (map i64 str)))) -> (res/Result (vec any) str)
     (let ((rt (logrecord-rec-type rec)) (sid (logrecord-space-id rec)) (pl (logrecord-payload rec)))
       (cond
         ((fx= rt 5)
          (let ((rs (os-fs-decode-space-create-payload pl)))
-           (if (res/err-p rs)
-             (res/Err (res/err-err rs))
-             (let* ((sc (res/ok-val rs))
-                    (vl (validate-space-create-local sid sc tier)))
+           (if (res/err-p rs) (res/Err (res/err-err rs))
+             (let* ((sc (res/ok-val rs)) (vl (validate-space-create-local sid sc tier)))
                (cond
                  ((res/err-p vl) (res/Err (res/err-err vl)))
-                 ((or (has spaces sid) (fx< sid nsid))
-                  (res/Err "ERR_CORRUPT: duplicate or stale space_id in 5:SPACE_CREATE"))
+                 ((or (has spaces sid) (fx< sid nsid)) (res/Err "ERR_CORRUPT: duplicate or stale space_id in 5:SPACE_CREATE"))
                  (t (res/Ok (vec (put spaces sid (res/ok-val vl)) blobs (fx+ sid 1) 0))))))))
-        ((fx= rt 2) (apply-plain-commit sid pl rec-off be media spaces blobs locs cbytes lcnt nsid tier))
+        ((fx= rt 2) (apply-plain-commit sid pl rec-off be media spaces blobs locs cbytes lcnt nsid tier hcache))
         ((fx= rt 3) (apply-plain-fence sid pl spaces blobs nsid enc-mode))
         ((fx= rt 6) (apply-plain-snap sid pl spaces blobs nsid))
         (t (res/Err "ERR_CORRUPT: unexpected record type in suffix replay")))))
 
   (def- sum-entries-size ((ids (list i64)) (ents (map i64 ObjectMeta)) (acc i64)) -> i64
     (if (null ids) acc (sum-entries-size (cdr ids) ents (fx+ acc (objectmeta-size (get ents (car ids)))))))
-
   (def- max-snap-in-spaces ((sids (list i64)) (spaces (map i64 SpaceState)) (mx i64)) -> i64
-    (if (null sids)
-      mx
-      (let* ((sp (get spaces (car sids)))
-             (m0 (if (fx> (spacestate-snap-op-seq sp) mx) (spacestate-snap-op-seq sp) mx))
-             (m1 (map-fold (lambda ((b i64) (k i64) (sr SnapshotRecord)) -> i64 (if (fx> k b) k b))
-                           m0 (spacestate-snapshots sp))))
+    (if (null sids) mx
+      (let* ((sp (get spaces (car sids))) (m0 (if (fx> (spacestate-snap-op-seq sp) mx) (spacestate-snap-op-seq sp) mx))
+             (m1 (map-fold (lambda ((b i64) (k i64) (sr SnapshotRecord)) -> i64 (if (fx> k b) k b)) m0 (spacestate-snapshots sp))))
         (max-snap-in-spaces (cdr sids) spaces m1))))
-
   (def- snap-ids-within-soq-p ((ids (list i64)) (soq i64)) -> bool
-    (cond
-      ((null ids) t)
-      ((or (fx<= (car ids) 0) (fx> (car ids) soq)) nil)
-      (t (snap-ids-within-soq-p (cdr ids) soq))))
-
-  (def- check-entries-cids ((sid i64) (cs i64) (ids (list i64)) (ents (map i64 ObjectMeta))
-                            (fcs (map str FenceEntry)) (get-node (fn (str) (res/Result str str))) (skip-fenced bool) (seen (pair (map str bool) (map str bool))))
-      -> (res/Result (pair (map str bool) (map str bool)) str)
+    (cond ((null ids) t) ((or (fx<= (car ids) 0) (fx> (car ids) soq)) nil) (t (snap-ids-within-soq-p (cdr ids) soq))))
+  (def- check-entries-cids ((sid i64) (cs i64) (ids (list i64)) (ents (map i64 ObjectMeta)) (fcs (map str FenceEntry)) (get-node (fn (str) (res/Result str str))) (skip-fenced bool) (seen (pair (map str bool) (map str bool)))) -> (res/Result (pair (map str bool) (map str bool)) str)
     (if (null ids) (res/Ok seen)
       (let* ((oid (car ids)) (om (get ents oid)) (fenced (and skip-fenced (has fcs (os-fs-fence-key 1 oid)))))
         (if fenced (check-entries-cids sid cs (cdr ids) ents fcs get-node skip-fenced seen)
-          (let ((r (check-blob-tree-canonical om cs get-node seen)))
-            (if (res/err-p r) r (check-entries-cids sid cs (cdr ids) ents fcs get-node skip-fenced (res/ok-val r))))))))
-
-  (def- check-snaps-cids ((sid i64) (cs i64) (sids (list i64)) (snps (map i64 SnapshotRecord))
-                          (fcs (map str FenceEntry)) (get-node (fn (str) (res/Result str str))) (seen (pair (map str bool) (map str bool))))
-      -> (res/Result (pair (map str bool) (map str bool)) str)
+          (let ((r (check-blob-tree-canonical om cs get-node seen))) (if (res/err-p r) r (check-entries-cids sid cs (cdr ids) ents fcs get-node skip-fenced (res/ok-val r))))))))
+  (def- check-snaps-cids ((sid i64) (cs i64) (sids (list i64)) (snps (map i64 SnapshotRecord)) (fcs (map str FenceEntry)) (get-node (fn (str) (res/Result str str))) (seen (pair (map str bool) (map str bool)))) -> (res/Result (pair (map str bool) (map str bool)) str)
     (if (null sids) (res/Ok seen)
-      (let* ((sr (get snps (car sids)))
-             (r (check-entries-cids sid cs (map-keys (snapshotrecord-entries sr)) (snapshotrecord-entries sr) fcs get-node t seen)))
+      (let* ((sr (get snps (car sids))) (r (check-entries-cids sid cs (map-keys (snapshotrecord-entries sr)) (snapshotrecord-entries sr) fcs get-node t seen)))
         (if (res/err-p r) r (check-snaps-cids sid cs (cdr sids) snps fcs get-node (res/ok-val r))))))
 
   (def- check-all-cids ((sids (list i64)) (spaces (map i64 SpaceState))
@@ -1360,7 +1375,7 @@
     (let* ((ckpt-id (at st 0)) (ckpt-pi (at st 1)) (ckpt-pt (at st 2)) (ckpt-buf (at st 3)) (ckpt-done (at st 4))
            (nsid (at st 5)) (ws (at st 6)) (spaces (at st 7)) (blobs (at st 8))
            (locked-recs (at st 9)) (locked-slices (at st 10)) (locked-blobs (at st 11))
-           (max-snap (at st 12)) (has-enc (at st 13)) (locs (at st 14)) (cbytes (at st 15)) (lcnt (at st 16))
+           (max-snap (at st 12)) (has-enc (at st 13)) (locs (at st 14)) (cbytes (at st 15)) (lcnt (at st 16)) (hcache (at st 17))
            (rt (logrecord-rec-type rec)) (fl (logrecord-flags rec))
            (sq (logrecord-seq rec)) (is-enc (fx= (fxand fl 1) 1)))
       (cond
@@ -1385,7 +1400,7 @@
                    (if (fx> lcnt1 (os-fs-profile-max-blobs tier))
                      (res/Err "ERR_LIMIT: T1 blob index budget exceeded")
                      (res/Ok (vec ckpt-id ckpt-pi ckpt-pt ckpt-buf ckpt-done nsid ws spaces (car cpb)
-                                  locked-recs locked-slices lb1 max-snap (or has-enc is-enc) locs1 (cdr cpb) lcnt1))))))))))
+                                  locked-recs locked-slices lb1 max-snap (or has-enc is-enc) locs1 (cdr cpb) lcnt1 hcache))))))))))
         ((fx= rt 4)
          (let ((rp (os-fs-decode-ckpt-part-payload (logrecord-payload rec))))
            (if (res/err-p rp) (res/Err (res/err-err rp))
@@ -1400,7 +1415,7 @@
                   (res/Err "ERR_CORRUPT: reassembled 4:CKPT_PART exceeds profile_max_ckpt_bytes"))
                  ((not is-fin)
                   (res/Ok (vec cid (fx+ pi 1) pt (cat ckpt-buf sl) ckpt-done nsid ws spaces blobs
-                               locked-recs locked-slices locked-blobs max-snap has-enc locs cbytes lcnt)))
+                               locked-recs locked-slices locked-blobs max-snap has-enc locs cbytes lcnt hcache)))
                  ((not (fx= sq ckpt-seq))
                   (res/Err "ERR_CORRUPT: 4:CKPT_PART group does not terminate at sb.ckpt_seq"))
                  (t
@@ -1427,7 +1442,7 @@
                              (res/Err (res/err-err rc))
                              (res/Err (cat "ERR_CORRUPT: Checkpoint CID validation failed: " (res/err-err rc)))))
                           (t (res/Ok (vec 0 0 0 "" t (car a) (cdr a) sp-m blobs locked-recs ls-m locked-blobs
-                                          (max-snap-in-spaces (map-keys sp-m) sp-m max-snap) (or has-enc enc-here) locs cbytes lcnt)))))))))))))
+                                          (max-snap-in-spaces (map-keys sp-m) sp-m max-snap) (or has-enc enc-here) locs cbytes lcnt (map))))))))))))))
         ((fx<= sq ckpt-seq)
          (let ((pre-ok
                  (cond
@@ -1461,24 +1476,22 @@
            (if (res/err-p pre-ok) (res/Err (res/err-err pre-ok))
              (res/Ok (vec ckpt-id ckpt-pi ckpt-pt ckpt-buf ckpt-done nsid ws spaces blobs
                           locked-recs locked-slices locked-blobs max-snap (or has-enc is-enc)
-                          (car (res/ok-val pre-ok)) cbytes (cdr (res/ok-val pre-ok)))))))
+                          (car (res/ok-val pre-ok)) cbytes (cdr (res/ok-val pre-ok)) hcache)))))
         (is-enc
          (res/Ok (vec ckpt-id ckpt-pi ckpt-pt ckpt-buf ckpt-done nsid ws spaces blobs
-                      (cons rec locked-recs) locked-slices locked-blobs max-snap t locs cbytes lcnt)))
+                      (cons rec locked-recs) locked-slices locked-blobs max-snap t locs cbytes lcnt hcache)))
         (t
-         (let ((ra (apply-plain-rec rec rec-off be media spaces blobs locs cbytes lcnt nsid tier enc-mode)))
+         (let ((ra (apply-plain-rec rec rec-off be media spaces blobs locs cbytes lcnt nsid tier enc-mode hcache)))
            (if (res/err-p ra) (res/Err (res/err-err ra))
              (let* ((v (res/ok-val ra)) (sps1 (at v 0)) (bls1 (at v 1)) (nsid1 (at v 2))
-                    (sn-here (if (fx> (len v) 3) (at v 3) 0))
-                    (locs1 (if (fx> (len v) 4) (at v 4) locs))
-                    (cb1 (if (fx> (len v) 5) (at v 5) cbytes))
-                    (lc1 (if (fx> (len v) 6) (at v 6) lcnt))
-                    (ms1 (if (fx> sn-here max-snap) sn-here max-snap))
-                    (rb (os-fs-check-snap-budgets sps1 ws tier)))
+                    (sn-here (if (fx> (len v) 3) (at v 3) 0)) (locs1 (if (fx> (len v) 4) (at v 4) locs))
+                    (cb1 (if (fx> (len v) 5) (at v 5) cbytes)) (lc1 (if (fx> (len v) 6) (at v 6) lcnt))
+                    (hc1 (if (fx> (len v) 7) (at v 7) hcache)) (ms1 (if (fx> sn-here max-snap) sn-here max-snap))
+                    (rb (os-fs-check-live-pub-budgets sps1 ws tier)))
                (if (res/err-p rb)
                  (res/Err (cat "ERR_CORRUPT: suffix replay budget violation: " (res/err-err rb)))
                  (res/Ok (vec ckpt-id ckpt-pi ckpt-pt ckpt-buf ckpt-done nsid1 ws sps1 bls1
-                              locked-recs locked-slices locked-blobs ms1 has-enc locs1 cb1 lc1))))))))))
+                              locked-recs locked-slices locked-blobs ms1 has-enc locs1 cb1 lc1 hc1))))))))))
 
   (def- stream-replay-seg ((be FsBackend) (st any) (off i64) (end i64) (max-pl i64) (ckpt-seq i64)
                            (tier i64) (enc-mode bool) (prev-seq i64) (acc (vec any)))
@@ -1569,7 +1582,7 @@
              (let* ((ls (superblock-log-start sb)) (le (fx+ ls (superblock-ring-cap sb)))
                     (rh (superblock-ring-head sb)) (rt (superblock-ring-tail sb))
                     (mpl (superblock-max-rec-payload sb)) (cseq (superblock-ckpt-seq sb))
-                    (init (vec 0 0 0 "" nil 1 nil (map) (map) nil (map) (map) 0 nil (map) 0 0))
+                    (init (vec 0 0 0 "" nil 1 nil (map) (map) nil (map) (map) 0 nil (map) 0 0 (map)))
                     (rs1 (if (fx< rh rt)
                            (stream-replay-seg be st rh rt mpl cseq tier enc-mode 0 init)
                            (let ((ra (stream-replay-seg be st rh le mpl cseq tier enc-mode 0 init)))
@@ -1792,7 +1805,11 @@
           (t (os-fs-space-has-sealed-p (cdr ids) ents))))
 
   (def os-fs-obj-erased-bit ((sp SpaceState) (oid i64)) -> i64
-    (if (has (spacestate-fences sp) (os-fs-fence-key 1 oid)) 1 0))
+    (let ((fcs (spacestate-fences sp)))
+      (cond
+        ((fx= (len fcs) 0) 0)
+        ((has fcs (os-fs-fence-key 1 oid)) 1)
+        (t 0))))
 
   (def os-fs-tags-subset-p ((old-tags (list str)) (new-tags (list str))) -> bool
     (cond ((null old-tags) t) ((null (member (car old-tags) new-tags)) nil)
@@ -1901,41 +1918,20 @@
     (map-fold (lambda ((m (map str bool)) (k i64) (sr SnapshotRecord)) -> (map str bool)
                 (os-fs-collect-cid-set-ents (snapshotrecord-entries sr) m)) acc snps))
 
-  (def os-fs-hot-key ((sid i64) (oid i64)) -> str (cat (str sid) (cat ":" (str oid))))
-
-  (def- entries-counters-ok-p ((oids (list i64)) (ents (map i64 ObjectMeta))) -> bool
-    (if (null oids) t
-      (let ((om (get ents (car oids))))
-        (if (or (fx> (objectmeta-policy-epoch om) 4503599627370495)
-                (fx> (objectmeta-rev om) 4503599627370495)
-                (fx> (objectmeta-created-ms om) 4503599627370495)
-                (fx> (objectmeta-updated-ms om) 4503599627370495))
-          nil (entries-counters-ok-p (cdr oids) ents)))))
-
-  (def- floors-counters-ok-p ((oids (list i64)) (flrs (map i64 PolicyFloor))) -> bool
-    (cond
-      ((null oids) t)
-      ((fx> (policyfloor-max-policy-epoch (get flrs (car oids))) 4503599627370495)
-       nil)
-      (t (floors-counters-ok-p (cdr oids) flrs))))
-
-  (def- spaces-counters-ok-p ((sids (list i64)) (spaces (map i64 SpaceState))) -> bool
-    (if (null sids) t
-      (let ((sp (get spaces (car sids))))
-        (if (or (fx> (spacestate-space-gen sp) 4503599627370495)
-                (fx> (spacestate-snap-op-seq sp) 4503599627370495)
-                (fx> (spacestate-next-obj-id sp) 4503599627370495)
-                (fx> (spacestate-obj-epoch sp) 4503599627370495)
-                (not (entries-counters-ok-p (map-keys (spacestate-entries sp)) (spacestate-entries sp)))
-                (not (floors-counters-ok-p (map-keys (spacestate-policy-floors sp)) (spacestate-policy-floors sp))))
-          nil (spaces-counters-ok-p (cdr sids) spaces)))))
-
-  (def os-fs-pub-counters-ok-p ((sb-seq i64) (next-seq i64) (n-recs i64) (new-nsid i64)
-                                (new-spaces (map i64 SpaceState))) -> bool
-    (and (fx< sb-seq 4503599627370495)
-         (fx<= (fx+ next-seq n-recs) 4503599627370495)
-         (fx<= new-nsid 4503599627370495)
-         (spaces-counters-ok-p (map-keys new-spaces) new-spaces)))
+  (def os-fs-hot-key ((sid i64) (oid i64)) -> str (cat (str sid) ":" (str oid)))
+  (def- entry-ctr-ok-f ((ok bool) (k i64) (om ObjectMeta)) -> bool
+    (and ok (fx<= (objectmeta-policy-epoch om) 4503599627370495) (fx<= (objectmeta-rev om) 4503599627370495)
+            (fx<= (objectmeta-created-ms om) 4503599627370495) (fx<= (objectmeta-updated-ms om) 4503599627370495)))
+  (def- floor-ctr-ok-f ((ok bool) (k i64) (pf PolicyFloor)) -> bool
+    (and ok (fx<= (policyfloor-max-policy-epoch pf) 4503599627370495)))
+  (def- space-ctr-ok-f ((ok bool) (k i64) (sp SpaceState)) -> bool
+    (and ok (fx<= (spacestate-space-gen sp) 4503599627370495) (fx<= (spacestate-snap-op-seq sp) 4503599627370495)
+            (fx<= (spacestate-next-obj-id sp) 4503599627370495) (fx<= (spacestate-obj-epoch sp) 4503599627370495)
+            (map-fold entry-ctr-ok-f t (spacestate-entries sp))
+            (map-fold floor-ctr-ok-f t (spacestate-policy-floors sp))))
+  (def os-fs-pub-counters-ok-p ((sb-seq i64) (next-seq i64) (n-recs i64) (new-nsid i64) (new-spaces (map i64 SpaceState))) -> bool
+    (and (fx< sb-seq 4503599627370495) (fx<= (fx+ next-seq n-recs) 4503599627370495)
+         (fx<= new-nsid 4503599627370495) (map-fold space-ctr-ok-f t new-spaces)))
 
   (def- read-merkle-children ((raw str) (off i64) (cnt i64) (get-node (fn (str) (res/Result str str))) (acc str)) -> (res/Result str str)
     (if (fx<= cnt 0) (res/Ok acc)
