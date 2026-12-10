@@ -178,6 +178,72 @@ function xaAirRtW1sHofRoutinesPart01() {
       ],
       sym("->"),
       [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("if"),
+        [sym("u>"), sym("nenv"), 67108859n],
+        [
+          sym("tailcall"),
+          "rt_w1s_alloc_clo_slow",
+          sym("fn_ptr"),
+          sym("arity"),
+          sym("nenv"),
+          sym("self_val")
+        ]
+      ],
+      [
+        sym("let*"),
+        [
+          [sym("totb"), sym("i64"), [sym("+"), 40n, [sym("shl"), sym("nenv"), 3n]]],
+          [sym("p"), sym("i64"), [sym("hp-get")]],
+          [sym("nxt"), sym("i64"), [sym("+"), sym("p"), sym("totb")]]
+        ],
+        [
+          sym("if"),
+          [sym("or"), [sym("u<"), sym("nxt"), sym("p")], [sym("u>"), sym("nxt"), [sym("hl-get")]]],
+          [
+            sym("tailcall"),
+            "rt_w1s_alloc_clo_slow",
+            sym("fn_ptr"),
+            sym("arity"),
+            sym("nenv"),
+            sym("self_val")
+          ]
+        ],
+        [sym("hp-set"), sym("nxt")],
+        [
+          sym("let"),
+          [[sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("p")]]],
+          [sym("store"), sym("i64"), sym("pp"), 0n, [sym("or"), [sym("shl"), sym("totb"), 8n], 32n]],
+          [sym("store"), sym("i64"), sym("pp"), 8n, sym("fn_ptr")],
+          [sym("store"), sym("i64"), sym("pp"), 16n, sym("arity")],
+          [sym("store"), sym("i64"), sym("pp"), 24n, sym("nenv")],
+          [sym("store"), sym("val"), sym("pp"), 32n, sym("self_val")],
+          [
+            sym("let"),
+            [[sym("i"), sym("i64"), 0n]],
+            [
+              sym("while"),
+              [sym("<"), sym("i"), sym("nenv")],
+              [sym("storex"), sym("val"), sym("pp"), sym("i"), 8n, 40n, [null]],
+              [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]
+            ]
+          ],
+          [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 4n]]]
+        ]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_w1s_alloc_clo_slow",
+      [
+        [sym("fn_ptr"), sym("i64")],
+        [sym("arity"), sym("i64")],
+        [sym("nenv"), sym("i64")],
+        [sym("self_val"), sym("val")]
+      ],
+      sym("->"),
+      [sym("val")],
       [
         sym("if"),
         [sym("or"), [sym("<"), sym("nenv"), 0n], [sym(">"), sym("nenv"), 67108864n]],
@@ -1050,11 +1116,40 @@ function xaAirRtW1sHofRoutinesPart03() {
           [sym("acc"), sym("val"), sym("acc_in")],
           [sym("sb"), sym("i64"), [sym("tc-load"), sym("sandbox")]]
         ],
-        [sym("if"), [sym("=="), sym("sb"), 2n], [sym("call-void"), "rt_sandbox_tick"]],
         [
-          sym("while"),
+          sym("if"),
+          [sym("=="), sym("sb"), 2n],
+          [
+            sym("progn"),
+            [sym("call-void"), "rt_sandbox_tick"],
+            [
+              sym("while"),
+              [sym("=="), [sym("and"), [sym("val->i64"), sym("cur")], 7n], 1n],
+              [sym("call-void"), "rt_sandbox_tick"],
+              [
+                sym("let"),
+                [
+                  [
+                    sym("hd"),
+                    sym("val"),
+                    [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("cur")], 1n]], 8n]
+                  ],
+                  [
+                    sym("tl"),
+                    sym("val"),
+                    [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("cur")], 1n]], 16n]
+                  ]
+                ],
+                [sym("set!"), sym("acc"), [sym("call"), "rt_b_cons", sym("hd"), sym("acc")]],
+                [sym("set!"), sym("cur"), sym("tl")]
+              ]
+            ],
+            [sym("ret"), sym("acc")]
+          ]
+        ],
+        [
+          sym("if"),
           [sym("=="), [sym("and"), [sym("val->i64"), sym("cur")], 7n], 1n],
-          [sym("if"), [sym("=="), sym("sb"), 2n], [sym("call-void"), "rt_sandbox_tick"]],
           [
             sym("let"),
             [
@@ -1070,7 +1165,7 @@ function xaAirRtW1sHofRoutinesPart03() {
               ]
             ],
             [sym("set!"), sym("acc"), [sym("call"), "rt_b_cons", sym("hd"), sym("acc")]],
-            [sym("set!"), sym("cur"), sym("tl")]
+            [sym("tailcall"), "rt_w1s_rev_copy", sym("tl"), sym("acc")]
           ]
         ],
         [sym("ret"), sym("acc")]
@@ -1180,12 +1275,12 @@ function xaAirRtW1sHofRoutinesPart04() {
               [sym("ns"), sym("i64"), [sym("tc-load"), sym("nursery-start")]],
               [sym("ne"), sym("i64"), [sym("tc-load"), sym("nursery-end")]],
               [sym("ab"), sym("i64"), [sym("tc-load"), sym("arena-base")]],
-              [sym("lo"), sym("i64"), [sym("if"), [sym("u<="), sym("ab"), sym("ns")], sym("ns"), sym("ab")]],
+              [sym("lo"), sym("i64"), [sym("select"), [sym("u<="), sym("ab"), sym("ns")], sym("ns"), sym("ab")]],
               [sym("lo1"), sym("i64"), [sym("+"), sym("lo"), 1n]],
               [
                 sym("span"),
                 sym("i64"),
-                [sym("if"), [sym("u>="), sym("lo"), sym("ne")], 0n, [sym("-"), sym("ne"), sym("lo")]]
+                [sym("select"), [sym("u>="), sym("lo"), sym("ne")], 0n, [sym("-"), sym("ne"), sym("lo")]]
               ]
             ],
             [

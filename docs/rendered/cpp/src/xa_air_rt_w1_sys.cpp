@@ -419,6 +419,97 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
       ),
       al_sym("->"),
       sexp(al_sym("val")),
+      sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(
+        al_sym("if"),
+        sexp(al_sym("u>"), al_sym("nenv"), int64_t{67108859}),
+        sexp(
+          al_sym("tailcall"),
+          "rt_w1s_alloc_clo_slow",
+          al_sym("fn_ptr"),
+          al_sym("arity"),
+          al_sym("nenv"),
+          al_sym("self_val")
+        )
+      ),
+      sexp(
+        al_sym("let*"),
+        sexp(
+          sexp(
+            al_sym("totb"),
+            al_sym("i64"),
+            sexp(al_sym("+"), int64_t{40}, sexp(al_sym("shl"), al_sym("nenv"), int64_t{3}))
+          ),
+          sexp(al_sym("p"), al_sym("i64"), sexp(al_sym("hp-get"))),
+          sexp(al_sym("nxt"), al_sym("i64"), sexp(al_sym("+"), al_sym("p"), al_sym("totb")))
+        ),
+        sexp(
+          al_sym("if"),
+          sexp(
+            al_sym("or"),
+            sexp(al_sym("u<"), al_sym("nxt"), al_sym("p")),
+            sexp(al_sym("u>"), al_sym("nxt"), sexp(al_sym("hl-get")))
+          ),
+          sexp(
+            al_sym("tailcall"),
+            "rt_w1s_alloc_clo_slow",
+            al_sym("fn_ptr"),
+            al_sym("arity"),
+            al_sym("nenv"),
+            al_sym("self_val")
+          )
+        ),
+        sexp(al_sym("hp-set"), al_sym("nxt")),
+        sexp(
+          al_sym("let"),
+          sexp(sexp(al_sym("pp"), al_sym("ptr"), sexp(al_sym("i64->ptr"), al_sym("p")))),
+          sexp(
+            al_sym("store"),
+            al_sym("i64"),
+            al_sym("pp"),
+            int64_t{0},
+            sexp(al_sym("or"), sexp(al_sym("shl"), al_sym("totb"), int64_t{8}), int64_t{32})
+          ),
+          sexp(al_sym("store"), al_sym("i64"), al_sym("pp"), int64_t{8}, al_sym("fn_ptr")),
+          sexp(al_sym("store"), al_sym("i64"), al_sym("pp"), int64_t{16}, al_sym("arity")),
+          sexp(al_sym("store"), al_sym("i64"), al_sym("pp"), int64_t{24}, al_sym("nenv")),
+          sexp(al_sym("store"), al_sym("val"), al_sym("pp"), int64_t{32}, al_sym("self_val")),
+          sexp(
+            al_sym("let"),
+            sexp(sexp(al_sym("i"), al_sym("i64"), int64_t{0})),
+            sexp(
+              al_sym("while"),
+              sexp(al_sym("<"), al_sym("i"), al_sym("nenv")),
+              sexp(
+                al_sym("storex"),
+                al_sym("val"),
+                al_sym("pp"),
+                al_sym("i"),
+                int64_t{8},
+                int64_t{40},
+                sexp(nullptr)
+              ),
+              sexp(al_sym("set!"), al_sym("i"), sexp(al_sym("+"), al_sym("i"), int64_t{1}))
+            )
+          ),
+          sexp(
+            al_sym("ret"),
+            sexp(al_sym("i64->val"), sexp(al_sym("or"), al_sym("p"), int64_t{4}))
+          )
+        )
+      )
+    ),
+    sexp(
+      al_sym("routine"),
+      "rt_w1s_alloc_clo_slow",
+      sexp(
+        sexp(al_sym("fn_ptr"), al_sym("i64")),
+        sexp(al_sym("arity"), al_sym("i64")),
+        sexp(al_sym("nenv"), al_sym("i64")),
+        sexp(al_sym("self_val"), al_sym("val"))
+      ),
+      al_sym("->"),
+      sexp(al_sym("val")),
       sexp(
         al_sym("if"),
         sexp(
@@ -1799,19 +1890,64 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
         sexp(
           al_sym("if"),
           sexp(al_sym("=="), al_sym("sb"), int64_t{2}),
-          sexp(al_sym("call-void"), "rt_sandbox_tick")
+          sexp(
+            al_sym("progn"),
+            sexp(al_sym("call-void"), "rt_sandbox_tick"),
+            sexp(
+              al_sym("while"),
+              sexp(
+                al_sym("=="),
+                sexp(al_sym("and"), sexp(al_sym("val->i64"), al_sym("cur")), int64_t{7}),
+                int64_t{1}
+              ),
+              sexp(al_sym("call-void"), "rt_sandbox_tick"),
+              sexp(
+                al_sym("let"),
+                sexp(
+                  sexp(
+                    al_sym("hd"),
+                    al_sym("val"),
+                    sexp(
+                      al_sym("load"),
+                      al_sym("val"),
+                      sexp(
+                        al_sym("i64->ptr"),
+                        sexp(al_sym("-"), sexp(al_sym("val->i64"), al_sym("cur")), int64_t{1})
+                      ),
+                      int64_t{8}
+                    )
+                  ),
+                  sexp(
+                    al_sym("tl"),
+                    al_sym("val"),
+                    sexp(
+                      al_sym("load"),
+                      al_sym("val"),
+                      sexp(
+                        al_sym("i64->ptr"),
+                        sexp(al_sym("-"), sexp(al_sym("val->i64"), al_sym("cur")), int64_t{1})
+                      ),
+                      int64_t{16}
+                    )
+                  )
+                ),
+                sexp(
+                  al_sym("set!"),
+                  al_sym("acc"),
+                  sexp(al_sym("call"), "rt_b_cons", al_sym("hd"), al_sym("acc"))
+                ),
+                sexp(al_sym("set!"), al_sym("cur"), al_sym("tl"))
+              )
+            ),
+            sexp(al_sym("ret"), al_sym("acc"))
+          )
         ),
         sexp(
-          al_sym("while"),
+          al_sym("if"),
           sexp(
             al_sym("=="),
             sexp(al_sym("and"), sexp(al_sym("val->i64"), al_sym("cur")), int64_t{7}),
             int64_t{1}
-          ),
-          sexp(
-            al_sym("if"),
-            sexp(al_sym("=="), al_sym("sb"), int64_t{2}),
-            sexp(al_sym("call-void"), "rt_sandbox_tick")
           ),
           sexp(
             al_sym("let"),
@@ -1848,7 +1984,7 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
               al_sym("acc"),
               sexp(al_sym("call"), "rt_b_cons", al_sym("hd"), al_sym("acc"))
             ),
-            sexp(al_sym("set!"), al_sym("cur"), al_sym("tl"))
+            sexp(al_sym("tailcall"), "rt_w1s_rev_copy", al_sym("tl"), al_sym("acc"))
           )
         ),
         sexp(al_sym("ret"), al_sym("acc"))
@@ -1990,7 +2126,7 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
                 al_sym("lo"),
                 al_sym("i64"),
                 sexp(
-                  al_sym("if"),
+                  al_sym("select"),
                   sexp(al_sym("u<="), al_sym("ab"), al_sym("ns")),
                   al_sym("ns"),
                   al_sym("ab")
@@ -2001,7 +2137,7 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
                 al_sym("span"),
                 al_sym("i64"),
                 sexp(
-                  al_sym("if"),
+                  al_sym("select"),
                   sexp(al_sym("u>="), al_sym("lo"), al_sym("ne")),
                   int64_t{0},
                   sexp(al_sym("-"), al_sym("ne"), al_sym("lo"))
