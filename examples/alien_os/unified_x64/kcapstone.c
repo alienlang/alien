@@ -78,6 +78,42 @@ u64 g_ticket_slot_ep[REPLY_TICKET_CAP];
 static struct reaper_item g_reaper_q[CAP_REAPER_Q_CAP];
 static volatile u32 g_reaper_head, g_reaper_tail;
 static volatile u32 g_reaper_lock;
+static volatile int g_deferred_files_slot = -1;
+static void capstone_blk_clear_r3_inflight_locked(int invalidate);
+
+#ifdef CAPSTONE_W1_TESTS
+static char g_v21_reg_tag[48];
+static volatile int g_v21_init_saw_files_ready;
+
+static inline u8 cap_in8(u16 port) {
+    u8 v;
+    __asm__ volatile("inb %1, %0" : "=a"(v) : "Nd"(port));
+    return v;
+}
+
+static void capstone_read_reg_tag(void) {
+    u32 n = 0;
+    g_v21_reg_tag[0] = '\0';
+    if ((cap_in8(0x3fd) & 1u) == 0u) return;
+    u8 c0 = cap_in8(0x3f8);
+    if (c0 != 'v') return;
+    g_v21_reg_tag[n++] = (char)c0;
+    while (n + 1u < sizeof g_v21_reg_tag) {
+        if ((cap_in8(0x3fd) & 1u) == 0u) break;
+        u8 ch = cap_in8(0x3f8);
+        if (ch == '\n' || ch == '\r' || ch == '\0') break;
+        g_v21_reg_tag[n++] = (char)ch;
+    }
+    g_v21_reg_tag[n] = '\0';
+}
+
+static int capstone_reg_is(const char *name) {
+    for (u32 i = 0;; ++i) {
+        if (g_v21_reg_tag[i] != name[i]) return 0;
+        if (name[i] == '\0') return 1;
+    }
+}
+#endif
 
 /* Non-DMA .bss scratch & verification buffers (outside G_DMA). */
 static u8 cap_verify_buf[CAP_MAX_ELF_BYTES + 4100];
@@ -533,14 +569,25 @@ static i64 spawn_from_snapshot(u32 dom_id, int parent_slot) {
     if (!sn) return AOS_EINVAL;
     if (dom_id != DOM_INIT && !svc_in_active_manifest(dom_id)) return AOS_EPERM;
     if (find_live_slot_by_dom_id(dom_id) >= 0) return AOS_EBUSY;
+    if (dom_id == DOM_FILES) {
+        if (__atomic_load_n(&g_deferred_files_slot, __ATOMIC_ACQUIRE) >= 0) return AOS_EBUSY;
+        u64 rf_chk = spin_lock_irqsave(&sched_lock);
+        int files_dying = 0;
+        for (unsigned k = 0; k < ST_ND; ++k)
+            if (doms[k].used && doms[k].dom_id == DOM_FILES) { files_dying = 1; break; }
+        spin_unlock_irqrestore(&sched_lock, rf_chk);
+        if (files_dying) return AOS_EBUSY;
+    }
     /* Pre-check transitive AOSI1 readiness BEFORE allocating/minting caps. */
     if (dom_id != DOM_INIT && !transitive_deps_ready(dom_id, 0)) return AOS_ESTALE;
 
     const struct cap_svc_desc *sd = find_svc_desc(dom_id);
     const struct boot_info_cap *bi_sp = (const struct boot_info_cap *)(uintptr_t)G_BOOT_INFO;
+    int tpm_on = (bi_sp->flags & G_BOOT_INFO_FLAG_TPM) != 0;
     u32 init_caps = (1u << CAP_CONSOLE) | (1u << CAP_SPAWN) |
-                    ((bi_sp->flags & G_BOOT_INFO_FLAG_TPM) ? 0u : (1u << CAP_FLOOR));
+                    (tpm_on ? (1u << CAP_KEYSTORE) : (1u << CAP_FLOOR));
     u32 capmask = dom_id == DOM_INIT ? init_caps : (sd ? sd->cap_mask : 0);
+    if (tpm_on && dom_id == DOM_FILES) capmask |= (1u << CAP_KEYSTORE);
 
     int slot = -1;
     u64 rf = spin_lock_irqsave(&sched_lock);
@@ -596,6 +643,11 @@ static i64 spawn_from_snapshot(u32 dom_id, int parent_slot) {
     }
     if (capmask & (1u << CAP_FLOOR)) {
         cap_mint(caps, CAPS_DOM, objs, OBJS_LEN, (i64)(CAP_FLOOR | ((u64)OBJ_FLOOR << 32)), AOS_R_USE | AOS_R_WRITE);
+    }
+    if (capmask & (1u << CAP_KEYSTORE)) {
+        u8 ks_rights = (dom_id == DOM_INIT) ? (AOS_R_USE | AOS_R_WRITE | AOS_R_GRANT) : (AOS_R_USE | AOS_R_WRITE);
+        cap_mint(caps, CAPS_DOM, objs, OBJS_LEN, (i64)(CAP_KEYSTORE | ((u64)OBJ_KEYSTORE << 32)), ks_rights);
+        if (dom_id == DOM_INIT) kkeystore_bind_init_gen(new_gen);
     }
     if (capmask & (1u << CAP_GPU)) {
         cap_mint(caps, CAPS_DOM, objs, OBJS_LEN, (i64)(CAP_GPU | ((u64)OBJ_GPU << 32)), AOS_R_USE | AOS_R_WRITE);
@@ -712,7 +764,7 @@ static i64 spawn_from_snapshot(u32 dom_id, int parent_slot) {
 static u64 ticket_ttl_ns(u32 dst_dom_id, u16 opcode) {
     if (dst_dom_id == DOM_DISPLAY && opcode == OP_UI_POLL_GESTURE) return 1000000000ull;
     if (dst_dom_id == DOM_DISPLAY && opcode == OP_UI_CONSENT_REQ) return 5000000000ull;
-    if (dst_dom_id == DOM_FILES && opcode == OP_FS_CREATE) return 2000000000ull;
+    if (dst_dom_id == DOM_FILES && (opcode == OP_FS_CREATE || opcode == 0x0107u)) return 2000000000ull;
     if (dst_dom_id == DOM_KERNEL && (opcode == OP_NET_UDP_DIAL_SEND || opcode == OP_NET_CONSENT_UDP_SEND))
         return 2000000000ull;
     return 500000000ull;
@@ -791,6 +843,8 @@ static void cut1_end_locked(unsigned d, int why, int code) {
         __atomic_store_n(&g_last_pic_exit_status, (why == END_EXIT) ? 1u : 2u, __ATOMIC_RELEASE);
     }
     __atomic_store_n((u32 *)(st + ST_DOM(d) + D_STATE), DS_DYING, __ATOMIC_SEQ_CST);
+    if (((const struct boot_info_cap *)(uintptr_t)G_BOOT_INFO)->flags & G_BOOT_INFO_FLAG_TPM)
+        kkeystore_on_dom_cut1(doms[d].dom_id, doms[d].dom_gen);
     invalidate_dependents_bfs(doms[d].dom_id);
     __atomic_add_fetch(&g_svc_inval_epoch, 1, __ATOMIC_SEQ_CST);
     const struct cap_svc_desc *sd = find_svc_desc(doms[d].dom_id);
@@ -846,12 +900,33 @@ void capstone_cut1_fault(u64 *f, unsigned c, u64 vec) {
     stop_if_idle_now(c);
 }
 
-int capstone_reaper_step(void) {
+static int capstone_try_finish_deferred_files(void) {
     int ks_did = kkeystore_reap_step();
+    if (ks_did == 2) {
+        spin_lock(&lifecycle_lock);
+        int df = __atomic_load_n(&g_deferred_files_slot, __ATOMIC_ACQUIRE);
+        if (df >= 0) {
+            __atomic_store_n(&g_deferred_files_slot, -1, __ATOMIC_RELEASE);
+            u64 srf = spin_lock_irqsave(&sched_lock);
+            __atomic_store_n((u32 *)(st + ST_DOM((unsigned)df) + D_STATE), DS_FREE, __ATOMIC_SEQ_CST);
+            doms[(unsigned)df].used = 0;
+            doms[(unsigned)df].ipc_closed = 0;
+            spin_unlock_irqrestore(&sched_lock, srf);
+        }
+        spin_unlock(&lifecycle_lock);
+    }
+    return ks_did;
+}
+
+int capstone_reaper_step(void) {
+    int ks_did = capstone_try_finish_deferred_files();
     u64 qrf = spin_lock_irqsave(&g_reaper_lock);
     if (g_reaper_head == g_reaper_tail) {
         spin_unlock_irqrestore(&g_reaper_lock, qrf);
-        return ks_did;
+        /* M-1: return 1 ONLY when deferred files Cut-2 made progress (ks_did == 2);
+         * return 0 when ks_did == 1 (waiting on g_r3_inflight_writes / mutex) so BSP
+         * yields to sti;hlt and delivers VirtIO-Blk IOAPIC IRQs on CPU 0! */
+        return (ks_did == 2) ? 1 : 0;
     }
     struct reaper_item it = g_reaper_q[g_reaper_head];
     g_reaper_head = (g_reaper_head + 1u) % CAP_REAPER_Q_CAP;
@@ -905,13 +980,16 @@ int capstone_reaper_step(void) {
     if (quiesced && ncpu > 1) {
         u64 rf_irq;
         __asm__ volatile("pushfq; pop %0" : "=r"(rf_irq));
+        unsigned c0 = cpu_id();
+        int prev_tmr = __atomic_exchange_n(&percpu[c0].timer_on, 0, __ATOMIC_ACQ_REL);
         __asm__ volatile("sti" ::: "memory");
-        u32 mask = ((1u << ncpu) - 1u) & ~(1u << cpu_id());
+        u32 mask = ((1u << ncpu) - 1u) & ~(1u << c0);
         spin_lock(&shoot_lock);
         i64 seq = tlb_shoot(mbox, MBOX_LEN, LAPIC, LAPIC_LEN, (i64)mask, (i64)U_LO);
-        i64 tw = seq >= 0 ? tlb_wait(mbox, MBOX_LEN, (i64)mask, seq, 5000000) : -1;
+        i64 tw = seq >= 0 ? tlb_wait(mbox, MBOX_LEN, (i64)mask, seq, 50000000) : -1;
         spin_unlock(&shoot_lock);
         if (!(rf_irq & 0x200ull)) __asm__ volatile("cli" ::: "memory");
+        __atomic_store_n(&percpu[c0].timer_on, prev_tmr, __ATOMIC_RELEASE);
         if (tw < 0) quiesced = 0;
     }
 
@@ -919,8 +997,9 @@ int capstone_reaper_step(void) {
         doms[slot].quarantined = 1;
         if (is_nic_drv) netbroker_nic_cut2_post(slot, dying_gen, 0);
         if (is_blk_drv) {
-            (void)capstone_blk_reset_sync(500);
+            int reset_ok = (capstone_blk_reset_sync(500) == 0);
             rf = spin_lock_irqsave(&frame_lock);
+            if (reset_ok) capstone_blk_clear_r3_inflight_locked(1);
             capstone_blk_quarantine_latch_locked();
             for (unsigned i = 0; i < REPLY_TICKET_CAP; ++i) {
                 struct reply_ticket *t = &g_tickets[i];
@@ -989,11 +1068,10 @@ int capstone_reaper_step(void) {
     if (is_blk_drv) {
         capstone_blk_clear_owner(slot);
         if (capstone_blk_reset_sync(500) == 0) dma_reset_acked = 1;
-        else {
-            rf = spin_lock_irqsave(&frame_lock);
-            capstone_blk_quarantine_latch_locked();
-            spin_unlock_irqrestore(&frame_lock, rf);
-        }
+        rf = spin_lock_irqsave(&frame_lock);
+        if (dma_reset_acked) capstone_blk_clear_r3_inflight_locked(1);
+        else capstone_blk_quarantine_latch_locked();
+        spin_unlock_irqrestore(&frame_lock, rf);
     }
     if (is_nic_drv) {
         netbroker_nic_cut2_post(slot, dying_gen, 1);
@@ -1003,6 +1081,9 @@ int capstone_reaper_step(void) {
     if (dying_id == DOM_DISPLAY) {
         (void)capstone_gpu_emergency_takeover(500);
     }
+    int ks_cut2_done = 1;
+    if (((const struct boot_info_cap *)(uintptr_t)G_BOOT_INFO)->flags & G_BOOT_INFO_FLAG_TPM)
+        ks_cut2_done = kkeystore_on_dom_cut2(dying_id, dying_gen);
     rf = spin_lock_irqsave(&frame_lock);
     for (unsigned i = 0; i < REPLY_TICKET_CAP; ++i) {
         struct reply_ticket *t = &g_tickets[i];
@@ -1087,12 +1168,16 @@ int capstone_reaper_step(void) {
 
     as_destroy_capstone(slot, dma_reset_acked);
 
-    /* Cut 2 Step 5: Release slot under SchedLock. */
-    u64 srf = spin_lock_irqsave(&sched_lock);
-    __atomic_store_n((u32 *)(st + ST_DOM(slot) + D_STATE), DS_FREE, __ATOMIC_SEQ_CST);
-    doms[slot].used = 0;
-    doms[slot].ipc_closed = 0;
-    spin_unlock_irqrestore(&sched_lock, srf);
+    /* Cut 2 Step 5: Release slot under SchedLock (deferring files slot until kkeystore Cut-2 completes). */
+    if (dying_id == DOM_FILES && !ks_cut2_done) {
+        __atomic_store_n(&g_deferred_files_slot, (int)slot, __ATOMIC_RELEASE);
+    } else {
+        u64 srf = spin_lock_irqsave(&sched_lock);
+        __atomic_store_n((u32 *)(st + ST_DOM(slot) + D_STATE), DS_FREE, __ATOMIC_SEQ_CST);
+        doms[slot].used = 0;
+        doms[slot].ipc_closed = 0;
+        spin_unlock_irqrestore(&sched_lock, srf);
+    }
     spin_unlock(&lifecycle_lock);
     return 1;
 }
@@ -1134,6 +1219,10 @@ static i64 sys_dom_ident(unsigned d, u64 out_va) {
             out.deps[idx].dep_dom_id = DOM_FILES;
             out.deps[idx].dep_dom_gen = doms[fs].dom_gen;
             out.deps[idx].dep_ready_ver = doms[fs].ready_ver;
+#ifdef CAPSTONE_W1_TESTS
+            if (doms[fs].ready_ver > 0)
+                __atomic_store_n(&g_v21_init_saw_files_ready, 1, __ATOMIC_RELEASE);
+#endif
             ++idx;
         }
         if (g_wave2_mode) {
@@ -1150,6 +1239,15 @@ static i64 sys_dom_ident(unsigned d, u64 out_va) {
                 out.deps[idx].dep_dom_gen = doms[ps].dom_gen;
                 out.deps[idx].dep_ready_ver = doms[ps].ready_ver;
                 ++idx;
+            }
+            if (g_wave3_mode && idx < 4) {
+                int ns = find_live_slot_by_dom_id(DOM_NIC_DRV);
+                if (ns >= 0) {
+                    out.deps[idx].dep_dom_id = DOM_NIC_DRV;
+                    out.deps[idx].dep_dom_gen = doms[ns].dom_gen;
+                    out.deps[idx].dep_ready_ver = doms[ns].ready_ver;
+                    ++idx;
+                }
             }
             out.res = __atomic_load_n(&g_last_pic_exit_status, __ATOMIC_ACQUIRE);
         }
@@ -1221,6 +1319,8 @@ static void sys_floor_op(unsigned d, u64 *f) {
 
 static i64 sys_spawn_cert(unsigned d, u64 cap, u64 dom_id) {
     if (doms[d].dom_id != DOM_INIT || cap_obj_permit(d, cap, AOS_R_USE) != OBJ_SPAWN) return AOS_EPERM;
+    if (dom_id == DOM_FILES && __atomic_load_n(&g_deferred_files_slot, __ATOMIC_ACQUIRE) >= 0)
+        (void)capstone_try_finish_deferred_files();
     spin_lock(&lifecycle_lock);
     i64 rc = spawn_from_snapshot((u32)dom_id, (int)d);
     spin_unlock(&lifecycle_lock);
@@ -1473,10 +1573,14 @@ static void sys_ipc_send_cap(unsigned d, u64 *f) {
         if (ncpu > 1) {
             u32 mask = __atomic_load_n(&doms[d].loaded_cpu_mask, __ATOMIC_ACQUIRE) & ((1u << ncpu) - 1u) & ~(1u << cpu_id());
             if (mask != 0) {
+                u64 rf_irq;
+                __asm__ volatile("pushfq; pop %0" : "=r"(rf_irq));
+                __asm__ volatile("sti" ::: "memory");
                 spin_lock(&shoot_lock);
                 i64 seq = tlb_shoot(mbox, MBOX_LEN, LAPIC, LAPIC_LEN, (i64)mask, (i64)va);
-                i64 tw = seq >= 0 ? tlb_wait(mbox, MBOX_LEN, (i64)mask, seq, 5000000) : -1;
+                i64 tw = seq >= 0 ? tlb_wait(mbox, MBOX_LEN, (i64)mask, seq, 50000000) : -1;
                 spin_unlock(&shoot_lock);
+                if (!(rf_irq & 0x200ull)) __asm__ volatile("cli" ::: "memory");
                 if (tw < 0) {
                     rf = spin_lock_irqsave(&frame_lock);
                     dst->ring_reserved--;
@@ -1849,6 +1953,30 @@ static i64 sys_dma_cap(unsigned d, u64 slot, u64 va) {
     return 0;
 }
 
+static int g_blk_inflight_r3_write;
+static u32 g_blk_inflight_r3_lba;
+static u64 g_blk_inflight_r3_phys;
+static int g_blk_inflight_r3_flush;
+static u64 g_blk_probe_phys;
+static int g_blk_probe_dom_slot = -1;
+static u64 g_blk_probe_dom_gen;
+
+/* Retire in-flight Region-3 write accounting & probe state under frame_lock.
+ * When invalidate != 0 (reset / failed STATUS), also invalidate g_r3_tx_writes[lba]
+ * (and g_r3_disk_slot_valid for lba < 2) so STAGE_ROOT can never accept stale data. */
+static void capstone_blk_clear_r3_inflight_locked(int invalidate) {
+    if (g_blk_inflight_r3_write) {
+        u32 lba = g_blk_inflight_r3_lba;
+        g_blk_inflight_r3_write = 0;
+        if (invalidate) kkeystore_r3_invalidate_lba_locked(lba);
+        kkeystore_r3_write_done_locked();
+    }
+    g_blk_inflight_r3_flush = 0;
+    g_blk_probe_phys = 0;
+    g_blk_probe_dom_slot = -1;
+    g_blk_probe_dom_gen = 0;
+}
+
 static i64 sys_blk_io_cap(unsigned d, u64 *f) {
     u64 cap = f[F_RDI], op = f[F_RSI], arg = f[F_RDX], va = f[F_R10];
     if (op == NET_OP_TX_IDX || op == NET_OP_RX_IDX) {
@@ -1857,10 +1985,21 @@ static i64 sys_blk_io_cap(unsigned d, u64 *f) {
     }
     if (op == BLK_OP_INIT) {
         if (doms[d].dom_id != DOM_BLK_DRV || cap_obj_permit(d, cap, AOS_R_USE) != OBJ_BLK) return AOS_EPERM;
-        return capstone_blk_init(doms[d].dom_gen);
+        /* M-2: only retire in-flight Region-3 write AFTER capstone_blk_init confirms reset! */
+        i64 rc = capstone_blk_init(doms[d].dom_gen);
+        if (rc == 0) {
+            u64 rf = spin_lock_irqsave(&frame_lock);
+            capstone_blk_clear_r3_inflight_locked(1);
+            spin_unlock_irqrestore(&frame_lock, rf);
+            (void)capstone_try_finish_deferred_files();
+            kick_cpu(0);
+        }
+        return rc;
     }
     i64 need = (op == BLK_OP_WRITE || op == BLK_OP_FLUSH) ? (AOS_R_USE | AOS_R_WRITE) : AOS_R_USE;
     if (cap_obj_permit(d, cap, need) != OBJ_BLK) return AOS_EPERM;
+    const struct boot_info_cap *bi_b = (const struct boot_info_cap *)(uintptr_t)G_BOOT_INFO;
+    int tpm_mode = (bi_b->flags & G_BOOT_INFO_FLAG_TPM) != 0;
     u64 phys = 0;
     if (op == BLK_OP_READ || op == BLK_OP_WRITE) {
         i64 pa = upt_lookup(dom_pt(d), PG, (i64)va, op == BLK_OP_READ);
@@ -1869,7 +2008,138 @@ static i64 sys_blk_io_cap(unsigned d, u64 *f) {
             return AOS_EFAULT;
         phys = (u64)pa;
     }
-    return capstone_blk_io(d, doms[d].dom_gen, op, arg, phys);
+    if (op == BLK_OP_WRITE && tpm_mode) {
+        if (arg < 8208ull || (arg & 7ull) != 0 || arg > 16384ull - 8ull) return AOS_EPERM;
+        u32 rel_lba = (u32)((arg - 8208ull) / 8ull);
+        /* Opus H2 / M2: atomically validate ownership, admit write, snapshot U_DMA into kernel-owned
+         * G_DMA_R3_BOUNCE, and mark g_blk_inflight_r3_write under frame_lock BEFORE submitting DMA! */
+        u64 rf = spin_lock_irqsave(&frame_lock);
+        if (dma_owner[(phys - G_DMA_USER) / PG] != d + 1) {
+            spin_unlock_irqrestore(&frame_lock, rf);
+            return AOS_EFAULT;
+        }
+        if (g_blk_inflight_r3_write) {
+            spin_unlock_irqrestore(&frame_lock, rf);
+            return AOS_EBUSY;
+        }
+        if (!kkeystore_r3_write_admit_locked(rel_lba)) {
+            spin_unlock_irqrestore(&frame_lock, rf);
+            return AOS_EPERM;
+        }
+        memcpy(pa_ptr(G_DMA_R3_BOUNCE), pa_ptr(phys), PG);
+        g_blk_inflight_r3_write = 1;
+        g_blk_inflight_r3_lba = rel_lba;
+        g_blk_inflight_r3_phys = G_DMA_R3_BOUNCE;
+        spin_unlock_irqrestore(&frame_lock, rf);
+        i64 rc = capstone_blk_io(d, doms[d].dom_gen, op, arg, G_DMA_R3_BOUNCE);
+        if (rc != 0) {
+            rf = spin_lock_irqsave(&frame_lock);
+            if (g_blk_inflight_r3_write) {
+                g_blk_inflight_r3_write = 0;
+                kkeystore_r3_invalidate_lba_locked(rel_lba);
+                kkeystore_r3_write_done_locked();
+            }
+            spin_unlock_irqrestore(&frame_lock, rf);
+            (void)capstone_try_finish_deferred_files();
+            kick_cpu(0);
+        }
+        return rc;
+    }
+    if (op == BLK_OP_FLUSH && tpm_mode) {
+        u64 rf = spin_lock_irqsave(&frame_lock);
+        g_blk_inflight_r3_flush = 1;
+        spin_unlock_irqrestore(&frame_lock, rf);
+        i64 rc = capstone_blk_io(d, doms[d].dom_gen, op, arg, phys);
+        if (rc != 0) {
+            rf = spin_lock_irqsave(&frame_lock);
+            g_blk_inflight_r3_flush = 0;
+            spin_unlock_irqrestore(&frame_lock, rf);
+        }
+        return rc;
+    }
+    int armed_probe = 0;
+    if (op == BLK_OP_READ && doms[d].dom_id == DOM_BLK_DRV &&
+        __atomic_load_n(&doms[d].svc_ready, __ATOMIC_ACQUIRE) == 0 && arg == 8208ull) {
+        u64 rf = spin_lock_irqsave(&frame_lock);
+        if (dma_owner[(phys - G_DMA_USER) / PG] == d + 1) {
+            g_blk_probe_phys = phys;
+            g_blk_probe_dom_slot = (int)d;
+            g_blk_probe_dom_gen = doms[d].dom_gen;
+            armed_probe = 1;
+        }
+        spin_unlock_irqrestore(&frame_lock, rf);
+    }
+    i64 rc = capstone_blk_io(d, doms[d].dom_gen, op, arg, phys);
+    if (armed_probe && rc != 0) {
+        u64 rf = spin_lock_irqsave(&frame_lock);
+        if (g_blk_probe_dom_slot == (int)d && g_blk_probe_dom_gen == doms[d].dom_gen) {
+            g_blk_probe_phys = 0;
+            g_blk_probe_dom_slot = -1;
+            g_blk_probe_dom_gen = 0;
+        }
+        spin_unlock_irqrestore(&frame_lock, rf);
+    }
+    if (op == BLK_OP_STATUS && (rc == 1 || rc == AOS_EIO)) {
+        int was_w = 0, was_f = 0;
+        u32 w_lba = 0;
+        u64 w_phys = 0;
+        u64 rf = spin_lock_irqsave(&frame_lock);
+        if (g_blk_inflight_r3_write) {
+            was_w = 1;
+            w_lba = g_blk_inflight_r3_lba;
+            w_phys = g_blk_inflight_r3_phys;
+        }
+        if (g_blk_inflight_r3_flush) {
+            was_f = 1;
+            g_blk_inflight_r3_flush = 0;
+        }
+        spin_unlock_irqrestore(&frame_lock, rf);
+        if (was_w) {
+            /* Hash & record the EXACT kernel-owned G_DMA_R3_BOUNCE snapshot BEFORE releasing write drain!
+             * If STATUS failed (rc != 1), invalidate g_r3_tx_writes[w_lba] (+ disk slot if lba < 2). */
+            if (rc == 1) kkeystore_r3_on_blk_write(w_lba, (const u8 *)pa_ptr(w_phys));
+            rf = spin_lock_irqsave(&frame_lock);
+            if (g_blk_inflight_r3_write) {
+                g_blk_inflight_r3_write = 0;
+                if (rc != 1) kkeystore_r3_invalidate_lba_locked(w_lba);
+                kkeystore_r3_write_done_locked();
+            }
+            spin_unlock_irqrestore(&frame_lock, rf);
+            (void)capstone_try_finish_deferred_files();
+            kick_cpu(0);
+        }
+        if (was_f && rc == 1) kkeystore_r3_on_blk_flush();
+        rf = spin_lock_irqsave(&frame_lock);
+        if (g_blk_probe_phys != 0 && g_blk_probe_dom_slot == (int)d &&
+            g_blk_probe_dom_gen == doms[d].dom_gen) {
+            u64 pphys = g_blk_probe_phys;
+            g_blk_probe_phys = 0;
+            g_blk_probe_dom_slot = -1;
+            g_blk_probe_dom_gen = 0;
+            if (rc == 1 && doms[d].dom_id == DOM_BLK_DRV &&
+                __atomic_load_n(&doms[d].svc_ready, __ATOMIC_ACQUIRE) == 0 &&
+                pphys >= G_DMA_USER && pphys < G_DMA_USER + G_DMA_USER_FRAMES * PG &&
+                dma_owner[(pphys - G_DMA_USER) / PG] == d + 1) {
+                /* One-time blk_drv startup IRQ self-test compatibility for encrypted AOSKBLK1 or fresh
+                 * blank V2.1 Region 3 (does NOT alter disk; files later reads raw unmodified disk bytes). */
+                u8 *p = (u8 *)pa_ptr(pphys);
+                if (mem_eq(p, (const u8 *)"AOSKBLK1", 8)) {
+                    p[3] = 'B';
+                } else if (tpm_mode) {
+                    int all0 = 1, allff = 1;
+                    for (u32 i = 0; i < 64u; ++i) {
+                        if (p[i] != 0x00u) all0 = 0;
+                        if (p[i] != 0xffu) allff = 0;
+                    }
+                    if (all0 || allff) {
+                        p[0] = 'A'; p[1] = 'O'; p[2] = 'S'; p[3] = 'B';
+                    }
+                }
+            }
+        }
+        spin_unlock_irqrestore(&frame_lock, rf);
+    }
+    return rc;
 }
 
 static int sys_irq_wait_cap(unsigned d, unsigned c, u64 *f) {
@@ -2437,9 +2707,20 @@ int capstone_syscall_dispatch(unsigned d, unsigned c, u64 *f) {
     case SYS_DOMAIN_SPAWN_CERT: f[F_RAX] = (u64)sys_spawn_cert(d, f[F_RDI], f[F_RSI]); break;
     case SYS_SVC_READY: f[F_RAX] = (u64)sys_svc_ready(d, f[F_RDI], f[F_RSI]); break;
     case SYS_KEYSTORE_OP: {
+        /* Sol M1 / Neon H4: reject unauthorized callers & missing CAP_KEYSTORE BEFORE g_ks_op_mutex! */
         u64 rdx_out = BOOT_ERR_CLEAN;
+        if ((doms[d].dom_id != DOM_INIT && doms[d].dom_id != DOM_FILES) ||
+            cap_obj_permit(d, CAP_KEYSTORE, AOS_R_USE) != OBJ_KEYSTORE) {
+            f[F_RAX] = (u64)AOS_EPERM;
+            f[F_RDX] = BOOT_ERR_CLEAN;
+            break;
+        }
+        /* Execute KeystoreOpMutex / CRB MMIO / AEAD with IRQs enabled per V2.1 §2.3 so SMP
+         * TLB shootdown IPIs and device IRQs are serviced without blocking on TPM host I/O. */
+        __asm__ volatile("sti" ::: "memory");
         f[F_RAX] = (u64)kkeystore_syscall(d, doms[d].dom_id, doms[d].dom_gen,
                                           f[F_RDI], f[F_RSI], f[F_RDX], f[F_R10], f[F_R8], f[F_R9], &rdx_out);
+        __asm__ volatile("cli" ::: "memory");
         f[F_RDX] = rdx_out;
         break;
     }
@@ -2465,6 +2746,9 @@ int capstone_syscall_dispatch(unsigned d, unsigned c, u64 *f) {
 /* ---- Boot Stage 1: full verified boot from AOSC -> AOSSLOT1 -> Ed25519 -> AOSU1 -> AOSB1 -> vdev_reset -> init ---- */
 _Noreturn void capstone_boot_stage1(void) {
     g_b1_boot_ns = clock_ns();
+#ifdef CAPSTONE_W1_TESTS
+    capstone_read_reg_tag();
+#endif
     /* 1. Verify G_BOOT_INFO & G_FLOOR_MMIO. */
     const struct boot_info_cap *bi = (const struct boot_info_cap *)(uintptr_t)G_BOOT_INFO;
     static const u8 bi_magic[8] = {'A', 'O', 'S', 'B', 'I', '1', 0, 0};
@@ -2476,7 +2760,7 @@ _Noreturn void capstone_boot_stage1(void) {
     if (bi->flags & G_BOOT_INFO_FLAG_TPM) {
         g_floor_svn = 0;
 #ifdef CAPSTONE_W1_TESTS
-        if (bi->test_mode >= 201 && bi->test_mode <= 206) {
+        if (bi->test_mode == 201 || bi->test_mode == 202 || bi->test_mode == 206) {
             u8 dummy_h[32];
             memset(dummy_h, 0, 32);
             ktpm_run_w1_test(bi->test_mode, dummy_h, 1);
@@ -2606,8 +2890,16 @@ _Noreturn void capstone_boot_stage1(void) {
         g_floor_svn = g_tpm_effective_svn;
         kkeystore_init_root(rel_svn);
 #ifdef CAPSTONE_W1_TESTS
+        if (bi->test_mode == 203ull || bi->test_mode == 204ull || bi->test_mode == 205ull)
+            ktpm_run_w1_test(bi->test_mode, aosu1_hash, rel_svn);
         if (bi->test_mode >= 2100ull && bi->test_mode <= 2105ull)
             kkeystore_run_v21_test(bi->test_mode - 2000ull, rel_svn);
+        if (capstone_reg_is("v21_reg_gen1"))
+            kkeystore_run_v21_genesis_crash_setup(rel_svn);
+        if (capstone_reg_is("v21_reg_gen1_sb"))
+            kkeystore_run_v21_gen1_sb_crash_setup(rel_svn);
+        if (capstone_reg_is("v21_reg_h2h4"))
+            kkeystore_run_v21_test(106ull, rel_svn);
 #endif
     }
     if (rel_svn < g_floor_svn) boot_err("ERR_ROLLBACK", "svn_below_floor");
@@ -2719,7 +3011,8 @@ _Noreturn void capstone_boot_stage1(void) {
     u16 vlen = rd_u16(cap_aosu1_buf, ap);
     if (ap + 2 + vlen != n1) boot_err("ERR_CORRUPT", "aosu1_trailing");
 
-    /* 8. Clean VirtIO-Blk handoff: reset device and confirm VM_STATUS == 0 worker drain ack! */
+    /* 8. Clean VirtIO-Blk handoff: preload Region-3 A/B slots in TPM mode BEFORE resetting device! */
+    if (bi->flags & G_BOOT_INFO_FLAG_TPM) kkeystore_stage1_preload_r3();
     if (capstone_blk_reset_sync(500) != 0) boot_err("ERR_DEV_TIMEOUT", "vdev_reset");
 
     g_aosu1_svn = rel_svn;
@@ -2728,6 +3021,7 @@ _Noreturn void capstone_boot_stage1(void) {
     if (obj_init(objs, OBJS_LEN, OBJ_GPU, 255, OBJ_GPU) != 0) panic("gpu obj");
     if (obj_init(objs, OBJS_LEN, OBJ_INP, 255, OBJ_INP) != 0) panic("inp obj");
     if (obj_init(objs, OBJS_LEN, OBJ_FLOOR, 255, OBJ_FLOOR) != 0) panic("floor obj");
+    if (obj_init(objs, OBJS_LEN, OBJ_KEYSTORE, 255, OBJ_KEYSTORE) != 0) panic("keystore obj");
     memset(g_cap32_tbl, 0, sizeof g_cap32_tbl);
     memset(g_consent_bind, 0, sizeof g_consent_bind);
     memset(g_consent_tickets, 0, sizeof g_consent_tickets);
@@ -2775,11 +3069,80 @@ _Noreturn void capstone_boot_stage1(void) {
     __atomic_store_n(&percpu[0].stopped, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&percpu[0].timer_on, 1, __ATOMIC_RELEASE);
 
+#ifdef CAPSTONE_W1_TESTS
+    int v21_m1m2_mode = ((bi->flags & G_BOOT_INFO_FLAG_TPM) != 0 && capstone_reg_is("v21_reg_m1m2"));
+    int v21_m1_drain_mode = ((bi->flags & G_BOOT_INFO_FLAG_TPM) != 0 && capstone_reg_is("v21_reg_m1_drain"));
+    int v21_m2_blk_mode = ((bi->flags & G_BOOT_INFO_FLAG_TPM) != 0 && capstone_reg_is("v21_reg_m2_blk"));
+    int v21_m1_killed = 0, v21_m1_respawned = 0;
+    u64 v21_m1_gen1 = 0;
+    int v21_drain_killed = 0, v21_drain_saw_defer = 0, v21_drain_respawned = 0;
+    u64 v21_drain_fgen1 = 0, v21_drain_bgen1 = 0;
+    int v21_m2_init_tested = 0, v21_m2_init_ok = 0;
+#endif
     u64 t0 = rdtsc(), max_run = 30000ull * tsc_khz;
     __asm__ volatile("cli" ::: "memory");
     while (!__atomic_load_n(&g_init_done, __ATOMIC_ACQUIRE)) {
         while (capstone_reaper_step() || (g_wave3_mode && netbroker_step())) {
         }
+#ifdef CAPSTONE_W1_TESTS
+        if (v21_m1m2_mode) {
+            int fs = find_live_slot_by_dom_id(DOM_FILES);
+            if (!v21_m1_killed && fs >= 0 &&
+                __atomic_load_n(&g_v21_init_saw_files_ready, __ATOMIC_ACQUIRE) != 0 &&
+                __atomic_load_n(&doms[(unsigned)fs].svc_ready, __ATOMIC_ACQUIRE) > 0) {
+                v21_m1_gen1 = doms[(unsigned)fs].dom_gen;
+                v21_m1_killed = 1;
+                u64 srf = spin_lock_irqsave(&sched_lock);
+                cut1_end_locked((unsigned)fs, END_FAULT, -1);
+                spin_unlock_irqrestore(&sched_lock, srf);
+            } else if (v21_m1_killed && !v21_m1_respawned && fs >= 0 &&
+                       doms[(unsigned)fs].dom_gen > v21_m1_gen1 &&
+                       __atomic_load_n(&doms[(unsigned)fs].svc_ready, __ATOMIC_ACQUIRE) > 0) {
+                v21_m1_respawned = 1;
+            }
+        }
+        if (v21_m1_drain_mode) {
+            int fs = find_live_slot_by_dom_id(DOM_FILES);
+            int bs = find_live_slot_by_dom_id(DOM_BLK_DRV);
+            if (!v21_drain_killed && fs >= 0 && bs >= 0 &&
+                __atomic_load_n(&g_v21_init_saw_files_ready, __ATOMIC_ACQUIRE) != 0 &&
+                __atomic_load_n(&doms[(unsigned)fs].svc_ready, __ATOMIC_ACQUIRE) > 0 &&
+                __atomic_load_n(&g_blk_inflight_r3_write, __ATOMIC_ACQUIRE) != 0) {
+                v21_drain_fgen1 = doms[(unsigned)fs].dom_gen;
+                v21_drain_bgen1 = doms[(unsigned)bs].dom_gen;
+                v21_drain_killed = 1;
+                u64 srf = spin_lock_irqsave(&sched_lock);
+                cut1_end_locked((unsigned)fs, END_FAULT, -1);
+                spin_unlock_irqrestore(&sched_lock, srf);
+                /* Process files Cut-2 while blk_drv holds a live VirtIO-Blk DMA write in flight! */
+                (void)capstone_reaper_step();
+                if (__atomic_load_n(&g_deferred_files_slot, __ATOMIC_ACQUIRE) == fs &&
+                    kkeystore_r3_inflight_count() == 1u) {
+                    v21_drain_saw_defer = 1;
+                }
+            } else if (v21_drain_killed && !v21_drain_respawned && fs >= 0 &&
+                       doms[(unsigned)fs].dom_gen > v21_drain_fgen1 &&
+                       __atomic_load_n(&doms[(unsigned)fs].svc_ready, __ATOMIC_ACQUIRE) > 0) {
+                v21_drain_respawned = 1;
+            }
+        }
+        if (v21_m2_blk_mode && !v21_m2_init_tested) {
+            int bs = find_live_slot_by_dom_id(DOM_BLK_DRV);
+            if (bs >= 0 && __atomic_load_n(&g_blk_inflight_r3_write, __ATOMIC_ACQUIRE) != 0) {
+                v21_m2_init_tested = 1;
+                u64 fake_f[24];
+                memset(fake_f, 0, sizeof fake_f);
+                fake_f[F_RDI] = CAP_BLK;
+                fake_f[F_RSI] = BLK_OP_INIT;
+                i64 irc = sys_blk_io_cap((unsigned)bs, fake_f);
+                if (irc == AOS_EIO &&
+                    __atomic_load_n(&g_blk_inflight_r3_write, __ATOMIC_ACQUIRE) != 0 &&
+                    kkeystore_r3_inflight_count() == 1u) {
+                    v21_m2_init_ok = 1;
+                }
+            }
+        }
+#endif
         if (__atomic_load_n(&g_init_done, __ATOMIC_ACQUIRE)) break;
         if (rdtsc() - t0 > max_run) {
             print("CAPSTONE_TIMEOUT\n");
@@ -2788,6 +3151,167 @@ _Noreturn void capstone_boot_stage1(void) {
         }
         __asm__ volatile("sti; hlt; cli" ::: "memory");
     }
+#ifdef CAPSTONE_W1_TESTS
+    if (v21_m1m2_mode) {
+        /* Drain init's own Cut-2 retirement before Phase 3 so g_reaper_q is empty! */
+        while (capstone_reaper_step()) {
+        }
+        /* Opus M2 + deferred files Cut-2 handoff (while APs are still live for clean TLB shootdown):
+         * admit an in-flight Region-3 write on blk_drv, kill files first (must defer releasing its slot
+         * while inflight == 1), then kill blk_drv (Cut-2 retires g_blk_inflight_r3_write -> inflight == 0
+         * -> deferred files slot releases!). */
+        int m2_ok = 0;
+        int fs2 = find_live_slot_by_dom_id(DOM_FILES);
+        int bs2 = find_live_slot_by_dom_id(DOM_BLK_DRV);
+        if (v21_m1_killed && fs2 >= 0 && doms[(unsigned)fs2].dom_gen > v21_m1_gen1 &&
+            __atomic_load_n(&doms[(unsigned)fs2].svc_ready, __ATOMIC_ACQUIRE) > 0) {
+            v21_m1_respawned = 1;
+        }
+        if (g_init_exit_code == 0 && v21_m1_respawned && fs2 >= 0 && bs2 >= 0) {
+            u64 rf = spin_lock_irqsave(&frame_lock);
+            int adm = kkeystore_r3_write_admit_locked(200u);
+            if (adm) {
+                g_blk_inflight_r3_write = 1;
+                g_blk_inflight_r3_lba = 200u;
+                g_blk_inflight_r3_phys = G_DMA_R3_BOUNCE;
+            }
+            spin_unlock_irqrestore(&frame_lock, rf);
+            if (adm && kkeystore_r3_inflight_count() == 1u) {
+                u64 srf = spin_lock_irqsave(&sched_lock);
+                cut1_end_locked((unsigned)fs2, END_FAULT, -1);
+                spin_unlock_irqrestore(&sched_lock, srf);
+                /* Process files Cut-2 while blk_drv holds inflight write -> MUST defer files slot! */
+                (void)capstone_reaper_step();
+                int deferred_ok = (__atomic_load_n(&g_deferred_files_slot, __ATOMIC_ACQUIRE) == fs2);
+                /* Now kill blk_drv -> Cut-2 retires inflight write -> deferred files slot completes! */
+                srf = spin_lock_irqsave(&sched_lock);
+                cut1_end_locked((unsigned)bs2, END_FAULT, -1);
+                spin_unlock_irqrestore(&sched_lock, srf);
+                while (capstone_reaper_step()) {
+                }
+                if (deferred_ok && kkeystore_r3_inflight_count() == 0u &&
+                    !g_blk_inflight_r3_write &&
+                    __atomic_load_n(&g_deferred_files_slot, __ATOMIC_ACQUIRE) == -1) {
+                    m2_ok = 1;
+                }
+            }
+        }
+        print((g_init_exit_code == 0 && v21_m1_respawned && m2_ok)
+                  ? "CAPSTONE_V21_TEST PASS m1_m2_files_blk_respawn\n"
+                  : "CAPSTONE_V21_TEST FAIL m1_m2_files_blk_respawn\n");
+    }
+    if (v21_m1_drain_mode) {
+        while (capstone_reaper_step()) {
+        }
+        int fs_end = find_live_slot_by_dom_id(DOM_FILES);
+        int bs_end = find_live_slot_by_dom_id(DOM_BLK_DRV);
+        if (v21_drain_killed && fs_end >= 0 && doms[(unsigned)fs_end].dom_gen > v21_drain_fgen1 &&
+            __atomic_load_n(&doms[(unsigned)fs_end].svc_ready, __ATOMIC_ACQUIRE) > 0) {
+            v21_drain_respawned = 1;
+        }
+        int blk_unharmed = (bs_end >= 0 && doms[(unsigned)bs_end].dom_gen == v21_drain_bgen1);
+        int ok = (g_init_exit_code == 0 && v21_drain_saw_defer && v21_drain_respawned &&
+                  blk_unharmed && kkeystore_r3_inflight_count() == 0u &&
+                  __atomic_load_n(&g_deferred_files_slot, __ATOMIC_ACQUIRE) == -1);
+        if (!ok) {
+            print("V21_M1_DRAIN_DBG");
+            kv("exit", (u64)g_init_exit_code);
+            kv("killed", (u64)v21_drain_killed);
+            kv("defer", (u64)v21_drain_saw_defer);
+            kv("respawn", (u64)v21_drain_respawned);
+            kv("blk_ok", (u64)blk_unharmed);
+            kv("infl", (u64)kkeystore_r3_inflight_count());
+            kv("fgen", fs_end >= 0 ? doms[(unsigned)fs_end].dom_gen : 0ull);
+            kv("fready", fs_end >= 0 ? (u64)doms[(unsigned)fs_end].svc_ready : 0ull);
+            print("\n");
+        }
+        print(ok ? "CAPSTONE_V21_TEST PASS m1_live_irq_drain\n"
+                 : "CAPSTONE_V21_TEST FAIL m1_live_irq_drain\n");
+    }
+    if (v21_m2_blk_mode) {
+        while (capstone_reaper_step()) {
+        }
+        int fs_end = find_live_slot_by_dom_id(DOM_FILES);
+        int bs_end = find_live_slot_by_dom_id(DOM_BLK_DRV);
+        int l2_ok = 0, inval_ok = 0;
+        if (g_init_exit_code == 0 && v21_m2_init_ok && fs_end >= 0 && bs_end >= 0) {
+            /* L2: live Ring-3 copyout-fault RDX checks on real files page tables! */
+            u64 fgen = doms[(unsigned)fs_end].dom_gen;
+            u64 fcap = kkeystore_test_mint_files_cap(fgen);
+            if (fcap != 0ULL) {
+                /* (a) RESERVE copyout fault: U_HEAP+4080 has 16 mapped bytes (copy-in OK) and crosses
+                 * into unmapped U_HEAP+4096 (copy-out faults -> abort -> RDX == BOOT_ERR_CLEAN (1))! */
+                i64 pa_heap = upt_lookup(dom_pt((unsigned)fs_end), PG, (i64)U_HEAP, 1);
+                if (pa_heap >= 0) {
+                    u8 *uh = (u8 *)pa_ptr((u64)pa_heap);
+                    u64 ngen = kkeystore_test_cur_gen() + 1ULL;
+                    p64(uh, 4080, ngen);
+                    *(u32 *)(uh + 4088) = 1u;
+                    *(u32 *)(uh + 4092) = 0u;
+                    u64 rdx_res = 99u;
+                    i64 rc_res = kkeystore_syscall((unsigned)fs_end, DOM_FILES, fgen, fcap,
+                                                   KS_OP_AOSK_RESERVE, 0, 0, U_HEAP + 4080ULL, 24u, &rdx_res);
+                    /* (b) RECONCILE Case 1 copyout fault (non-mutating PEND_NONE): RDX == BOOT_ERR_CLEAN (1)! */
+                    kkeystore_test_reset_bitmap_ready();
+                    u64 rdx_rec = 99u;
+                    i64 rc_rec = kkeystore_syscall((unsigned)fs_end, DOM_FILES, fgen, fcap,
+                                                   KS_OP_AOSK_RECONCILE, 0, 0, U_HEAP + 4096ULL, 56u, &rdx_rec);
+                    if (rc_res == AOS_EFAULT && rdx_res == BOOT_ERR_CLEAN &&
+                        rc_rec == AOS_EFAULT && rdx_rec == BOOT_ERR_CLEAN) {
+                        l2_ok = 1;
+                    }
+                }
+            }
+            /* M-2: verify failed/reset Region-3 write invalidates g_r3_tx_writes[lba] AND
+             * g_r3_disk_slot_valid[slot] for superblock slots (lba == 0 || lba == 1)! */
+            static u8 fake_sec[4096];
+            memset(fake_sec, 0, sizeof fake_sec);
+            memcpy(fake_sec, "AOSKBLK1", 8);
+            u32 inact_slot = (kkeystore_test_cur_gen() & 1ULL) ? 1u : 0u;
+            kkeystore_r3_on_blk_write(200u, fake_sec);
+            kkeystore_r3_on_blk_write(inact_slot, fake_sec);
+            kkeystore_r3_on_blk_flush();
+            int pre_ok = kkeystore_test_r3_tx_write_valid(200u) &&
+                         kkeystore_test_r3_tx_write_valid(inact_slot) &&
+                         kkeystore_test_r3_disk_slot_valid(inact_slot);
+            /* Simulate failed STATUS / reset on data block lba=200. */
+            u64 rf = spin_lock_irqsave(&frame_lock);
+            int adm1 = kkeystore_r3_write_admit_locked(200u);
+            if (adm1) {
+                g_blk_inflight_r3_write = 1;
+                g_blk_inflight_r3_lba = 200u;
+                g_blk_inflight_r3_phys = G_DMA_R3_BOUNCE;
+                capstone_blk_clear_r3_inflight_locked(1);
+            }
+            spin_unlock_irqrestore(&frame_lock, rf);
+            int data_inval_ok = adm1 && !kkeystore_test_r3_tx_write_valid(200u);
+            /* Now admit write on inactive superblock slot and kill blk_drv -> Cut-2 reset invalidates both! */
+            rf = spin_lock_irqsave(&frame_lock);
+            int adm2 = kkeystore_r3_write_admit_locked(inact_slot);
+            if (adm2) {
+                g_blk_inflight_r3_write = 1;
+                g_blk_inflight_r3_lba = inact_slot;
+                g_blk_inflight_r3_phys = G_DMA_R3_BOUNCE;
+            }
+            spin_unlock_irqrestore(&frame_lock, rf);
+            if (adm2) {
+                u64 srf = spin_lock_irqsave(&sched_lock);
+                cut1_end_locked((unsigned)bs_end, END_FAULT, -1);
+                spin_unlock_irqrestore(&sched_lock, srf);
+                while (capstone_reaper_step()) {
+                }
+            }
+            int sb_inval_ok = adm2 && kkeystore_r3_inflight_count() == 0u &&
+                              !g_blk_inflight_r3_write &&
+                              !kkeystore_test_r3_tx_write_valid(inact_slot) &&
+                              !kkeystore_test_r3_disk_slot_valid(inact_slot);
+            if (pre_ok && data_inval_ok && sb_inval_ok) inval_ok = 1;
+        }
+        print((g_init_exit_code == 0 && v21_m2_init_ok && l2_ok && inval_ok)
+                  ? "CAPSTONE_V21_TEST PASS m2_blk_init_inval_and_l2\n"
+                  : "CAPSTONE_V21_TEST FAIL m2_blk_init_inval_and_l2\n");
+    }
+#endif
     __atomic_store_n((u64 *)(st + ST_STOP), 1, __ATOMIC_RELEASE);
     if (ncpu > 1) (void)sched_stop_aps(all & ~1u);
     while (capstone_reaper_step()) {

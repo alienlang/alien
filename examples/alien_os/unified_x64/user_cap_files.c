@@ -51,6 +51,19 @@ static u8 g_blk_buf[4096], g_blk_rb[4096], g_log_stage[8192];
 static u32 g_cache_blk = 0xffffffffu;
 static u8 g_cache_buf[4096];
 
+/* V2.1 TPM / AOSKBLK1 encrypted Region-3 CoW state (active iff CAP_KEYSTORE is present). */
+#define KS_BUF_VA (U_HEAP + 16384ull)
+static int g_tpm_mode = 0;
+static u64 g_files_ks_cap = 0;
+static u64 g_aosk_cur_gen = 0;
+static u32 g_aosk_next_bseq = 1u;
+static u32 g_aosk_obj_bseq[MAX_OBJS];
+static u32 g_aosk_obj_lba[MAX_OBJS];
+static u64 g_aosk_obj_bgen[MAX_OBJS];
+static u32 g_aosk_obj_wctr[MAX_OBJS];
+static u8  g_aosk_obj_tag[MAX_OBJS][16];
+static int g_v1_saw_aosk = 0;
+
 /* ---- Freestanding Castagnoli CRC32C (streaming + one-shot) ---- */
 static u32 fs_crc32c_step(u32 crc, const u8 *buf, size_t len) {
     for (size_t i = 0; i < len; ++i) {
@@ -240,6 +253,11 @@ static int blk_twophase_write_verify(u32 rel_blk, const u8 data[4096], int need_
 /* ---- Mount Region-3 AlienFS: scan dual-mirror AOSB (blocks 0 & 1) and replay full AOSLOG1 ---- */
 static int scan_aosb_block(u32 blk_idx, u64 *best_seq, u32 *next_slot, u8 best_raw[100]) {
     if (!blk_read_4k(blk_idx, g_blk_buf)) return 0;
+    /* V2.1 §1.2 downgrade protection: V1 files MUST refuse encrypted AOSKBLK1 Region 3 (ERR_CORRUPT). */
+    if (u_memeq(g_blk_buf, "AOSKBLK1", 8)) {
+        g_v1_saw_aosk = 1;
+        return 0;
+    }
     u32 ns = 0;
     for (u32 s = 0; s < 8; ++s) {
         const u8 *p = g_blk_buf + s * 512u;
@@ -797,6 +815,495 @@ static struct fs_obj *find_obj(u64 sid, const u8 *path, u16 plen) {
     return 0;
 }
 
+/* ---- V2.1 Encrypted Region-3 AOSKBLK1 CoW Engine (live 4-step KeystoreCap protocol) ---- */
+static i64 files_ks_call(u64 op, u64 va, u64 len, u64 *outc) {
+    i64 rc = AOS_EAGAIN;
+    for (u32 tries = 0; tries < 256u; ++tries) {
+        rc = cap_sys_keystore(g_files_ks_cap, op, va, len, outc);
+        if (rc != AOS_EAGAIN) return rc;
+        (void)sys0(SYS_YIELD);
+    }
+    return rc;
+}
+
+static int aosk_blk_is_blank(const u8 blk[4096]) {
+    int all0 = 1, allff = 1;
+    for (u32 i = 0; i < 4096u; ++i) {
+        if (blk[i] != 0x00u) all0 = 0;
+        if (blk[i] != 0xffu) allff = 0;
+    }
+    return all0 || allff;
+}
+
+static int aosk_blk_has_plaintext_sig(const u8 blk[4096]) {
+    if (u_memeq(blk, "AOSKBLK1", 8)) return 0;
+    for (u32 off = 0; off < 4096u; off += 512u) {
+        if (u_memeq(blk + off, "AOSB", 4) || u_memeq(blk + off, "AOSL", 4)) return 1;
+    }
+    return 0;
+}
+
+static int aosk_bseq_in_use(u32 bseq) {
+    for (u32 i = 0; i < MAX_OBJS; ++i) {
+        if (g_objs[i].used && g_aosk_obj_bseq[i] == bseq) return 1;
+    }
+    return 0;
+}
+
+static u32 aosk_alloc_bseq(void) {
+    u32 start = (g_aosk_next_bseq >= 1u && g_aosk_next_bseq <= 254u) ? g_aosk_next_bseq : 1u;
+    for (u32 step = 0; step < 254u; ++step) {
+        u32 cand = 1u + ((start - 1u + step) % 254u);
+        if (!aosk_bseq_in_use(cand)) return cand;
+    }
+    return 0u;
+}
+
+static int aosk_lba_in_use(u32 lba) {
+    for (u32 i = 0; i < MAX_OBJS; ++i) {
+        if (g_objs[i].used && g_aosk_obj_lba[i] == lba) return 1;
+    }
+    return 0;
+}
+
+static u32 aosk_alloc_cow_lba(u32 avoid_lba) {
+    for (u32 lba = 3u; lba < 240u; ++lba) {
+        if (lba != avoid_lba && !aosk_lba_in_use(lba)) return lba;
+    }
+    return 0u;
+}
+
+static u32 aosk_alloc_mirror_lba(u32 avoid_lba) {
+    for (u32 lba = 240u; lba < 256u; ++lba) {
+        if (lba != avoid_lba && !aosk_lba_in_use(lba)) return lba;
+    }
+    return 0u;
+}
+
+static void aosk_abort_tx(u64 tx_token, u64 next_gen) {
+    u8 *kb = (u8 *)(uintptr_t)KS_BUF_VA;
+    u_p64(kb, 0, tx_token);
+    u_p64(kb, 8, next_gen);
+    u64 outc = 0;
+    (void)files_ks_call(KS_OP_AOSK_ABORT, KS_BUF_VA, 16, &outc);
+}
+
+static u16 aosk_persist_object(struct fs_obj *dst_slot, const struct fs_obj *cand) {
+    u32 slot_idx = (u32)(dst_slot - g_objs);
+    if (slot_idx >= MAX_OBJS) return CAP_ERR_LIMIT;
+    u32 bseq = aosk_alloc_bseq();
+    if (bseq == 0u) return CAP_ERR_LIMIT;
+    u64 next_gen = g_aosk_cur_gen + 1ull;
+    u32 data_lba = aosk_alloc_cow_lba(0u);
+    u32 mirror_lba = aosk_alloc_mirror_lba(data_lba);
+    if (data_lba < 3u || mirror_lba < 3u) return CAP_ERR_LIMIT;
+    u32 sb_slot = (next_gen & 1ull) ? 0u : 1u;
+    u8 *kb = (u8 *)(uintptr_t)KS_BUF_VA;
+    u64 outc = 0;
+
+    /* Step 1: KS_OP_AOSK_RESERVE(next_gen, block_count = 2) */
+    u_memset(kb, 0, 24);
+    u_p64(kb, 0, next_gen);
+    u_p32(kb, 8, 2u);
+    u_p32(kb, 12, 0u);
+    if (files_ks_call(KS_OP_AOSK_RESERVE, KS_BUF_VA, 24, &outc) != 0 || outc != BOOT_OK) {
+        g_store_halted = 1;
+        return CAP_ERR_DEV_FAULT;
+    }
+    u64 tx_tok = u_g64(kb, 0);
+
+    /* Step 2a: Encode AOSKOBJ1 plaintext -> KS_OP_AOSK_SEAL_BLOCK -> blk_write_4k(data_lba). */
+    u32 obj_plen = 88u + (u32)cand->label_len + (u32)cand->data_len;
+    if (obj_plen > 4032u) {
+        aosk_abort_tx(tx_tok, next_gen);
+        return CAP_ERR_SIZE;
+    }
+    u_memset(kb, 0, 4096);
+    u_p64(kb, 0, tx_tok);
+    u_p32(kb, 8, bseq);
+    u_p16(kb, 12, 0u); /* flags = 0 (data block) */
+    u_p16(kb, 14, 0u);
+    u_p32(kb, 16, obj_plen);
+    u_p32(kb, 20, 0u);
+    u8 *pt = kb + 24;
+    u_memcpy(pt, "AOSKOBJ1", 8);
+    u_p64(pt, 8, cand->space_id);
+    u_p64(pt, 16, cand->obj_id);
+    u_p64(pt, 24, cand->obj_ver);
+    u_p64(pt, 32, cand->size);
+    u_p32(pt, 40, cand->conf_cls);
+    u_p32(pt, 44, cand->allowed_sinks);
+    u_p32(pt, 48, cand->obj_meta_epoch);
+    u_p16(pt, 52, cand->label_len);
+    u_p16(pt, 54, cand->data_len);
+    u_memcpy(pt + 56, cand->cid, 32);
+    u_memcpy(pt + 88, cand->label, cand->label_len);
+    if (cand->data_len > 0) u_memcpy(pt + 88 + cand->label_len, cand->data, cand->data_len);
+    if (files_ks_call(KS_OP_AOSK_SEAL_BLOCK, KS_BUF_VA, 4096, &outc) != 0 || outc != BOOT_OK) {
+        aosk_abort_tx(tx_tok, next_gen);
+        g_store_halted = 1;
+        return CAP_ERR_DEV_FAULT;
+    }
+    u32 data_wctr = u_g32(kb, 0x24);
+    u8 data_tag[16];
+    u_memcpy(data_tag, kb + 0x30, 16u);
+    if (!blk_write_4k(data_lba, kb)) {
+        aosk_abort_tx(tx_tok, next_gen);
+        g_store_halted = 1;
+        return CAP_ERR_DEV_FAULT;
+    }
+
+    /* Step 2b: Build candidate AOSKSB01 superblock (40-byte manifest entries binding bseq, lba,
+     * bgen, wctr, and tag[16]) -> KS_OP_AOSK_SEAL_BLOCK -> blk_write_4k(sb_slot) + blk_flush. */
+    u64 cand_sp_gen[4], cand_sp_next[4];
+    u8 cand_sp_root[4][32];
+    for (u32 s = 0; s < 4u; ++s) {
+        cand_sp_gen[s] = g_sp_gen[s];
+        cand_sp_next[s] = g_sp_next_oid[s];
+        u_memcpy(cand_sp_root[s], g_sp_root[s], 32);
+    }
+    u64 sid = cand->space_id;
+    cand_sp_gen[sid] = g_sp_gen[sid] + 1ull;
+    if (cand->obj_id + 1ull > cand_sp_next[sid]) cand_sp_next[sid] = cand->obj_id + 1ull;
+    if (sid == 3ull) {
+        u8 ents_cid[32], ec[32];
+        sp3_entries_root_with(cand, ents_cid);
+        empty_trie_cid(ec);
+        space_root_cid(3ull, cand_sp_gen[3], g_sp_root[3], ents_cid, ec, cand_sp_root[3]);
+    } else {
+        u8 ec[32];
+        empty_trie_cid(ec);
+        space_root_cid(sid, cand_sp_gen[sid], g_sp_root[sid], cand->cid, ec, cand_sp_root[sid]);
+    }
+
+    u_memset(kb, 0, 4096);
+    u_p64(kb, 0, tx_tok);
+    u_p32(kb, 8, 0u);  /* bseq = 0 (superblock) */
+    u_p16(kb, 12, 1u); /* flags = 1 (superblock) */
+    u_p16(kb, 14, 0u);
+    u_p32(kb, 16, 1192u); /* 232 B header + 24 x 40 B manifest entries */
+    u_p32(kb, 20, 0u);
+    u8 *sb = kb + 24;
+    u_memcpy(sb, "AOSKSB01", 8);
+    u_p64(sb, 8, next_gen);
+    u_p64(sb, 16, g_sb_seq + 1ull);
+    u_p64(sb, 24, g_durable_seq + 2ull);
+    u_p32(sb, 32, mirror_lba);
+    u32 n_live = 0u;
+    for (u32 s = 0; s < 4u; ++s) {
+        u_p64(sb, 40u + s * 8u, cand_sp_gen[s]);
+        u_p64(sb, 72u + s * 8u, cand_sp_next[s]);
+        u_memcpy(sb + 104u + s * 32u, cand_sp_root[s], 32);
+    }
+    for (u32 i = 0; i < MAX_OBJS; ++i) {
+        if (i == slot_idx) {
+            u32 off = 232u + n_live * 40u;
+            u_p32(sb, off + 0u, bseq);
+            u_p32(sb, off + 4u, data_lba);
+            u_p64(sb, off + 8u, next_gen);
+            u_p32(sb, off + 16u, data_wctr);
+            u_p32(sb, off + 20u, 0u);
+            u_memcpy(sb + off + 24u, data_tag, 16u);
+            n_live++;
+        } else if (g_objs[i].used) {
+            u32 off = 232u + n_live * 40u;
+            u_p32(sb, off + 0u, g_aosk_obj_bseq[i]);
+            u_p32(sb, off + 4u, g_aosk_obj_lba[i]);
+            u_p64(sb, off + 8u, g_aosk_obj_bgen[i]);
+            u_p32(sb, off + 16u, g_aosk_obj_wctr[i]);
+            u_p32(sb, off + 20u, 0u);
+            u_memcpy(sb + off + 24u, g_aosk_obj_tag[i], 16u);
+            n_live++;
+        }
+    }
+    u_p32(sb, 36, n_live);
+    if (files_ks_call(KS_OP_AOSK_SEAL_BLOCK, KS_BUF_VA, 4096, &outc) != 0 || outc != BOOT_OK) {
+        aosk_abort_tx(tx_tok, next_gen);
+        g_store_halted = 1;
+        return CAP_ERR_DEV_FAULT;
+    }
+    u8 sb_root[32];
+    fs_sha256(kb, 4096, sb_root);
+    if (!blk_write_4k(sb_slot, kb) || !blk_flush()) {
+        aosk_abort_tx(tx_tok, next_gen);
+        g_store_halted = 1;
+        return CAP_ERR_DEV_FAULT;
+    }
+
+    /* Step 3: KS_OP_AOSK_STAGE_ROOT(tx_tok, next_gen, sb_root, mirror_lba) */
+    u_memset(kb, 0, 56);
+    u_p64(kb, 0, tx_tok);
+    u_p64(kb, 8, next_gen);
+    u_memcpy(kb + 16, sb_root, 32);
+    u_p32(kb, 48, mirror_lba);
+    u_p32(kb, 52, 0u);
+    if (files_ks_call(KS_OP_AOSK_STAGE_ROOT, KS_BUF_VA, 56, &outc) != 0 || outc != BOOT_OK) {
+        aosk_abort_tx(tx_tok, next_gen);
+        g_store_halted = 1;
+        return CAP_ERR_DEV_FAULT;
+    }
+
+    /* Step 4: KS_OP_AOSK_COMMIT(tx_tok, next_gen) */
+    u_memset(kb, 0, 16);
+    u_p64(kb, 0, tx_tok);
+    u_p64(kb, 8, next_gen);
+    if (files_ks_call(KS_OP_AOSK_COMMIT, KS_BUF_VA, 16, &outc) != 0 || outc != BOOT_OK) {
+        g_store_halted = 1;
+        return CAP_ERR_DEV_FAULT;
+    }
+
+    /* Atomic in-memory commit ONLY AFTER TPM_H_FRESH advances! */
+    g_aosk_cur_gen = next_gen;
+    g_sb_seq++;
+    g_durable_seq += 2ull;
+    g_aosk_next_bseq = (bseq >= 254u) ? 1u : (bseq + 1u);
+    for (u32 s = 0; s < 4u; ++s) {
+        g_sp_gen[s] = cand_sp_gen[s];
+        g_sp_next_oid[s] = cand_sp_next[s];
+        u_memcpy(g_sp_root[s], cand_sp_root[s], 32);
+    }
+    *dst_slot = *cand;
+    g_aosk_obj_bseq[slot_idx] = bseq;
+    g_aosk_obj_lba[slot_idx] = data_lba;
+    g_aosk_obj_bgen[slot_idx] = next_gen;
+    g_aosk_obj_wctr[slot_idx] = data_wctr;
+    u_memcpy(g_aosk_obj_tag[slot_idx], data_tag, 16u);
+    if (sid == 3ull) g_sp3_obj_count++;
+    return CAP_ERR_OK;
+}
+
+static void build_sunset_ppm_data(u8 *out, u16 *out_len) {
+    static const char hdr[] = "P6\n24 18\n255\n";
+    u32 p = 13u;
+    u_memcpy(out, hdr, 13u);
+    for (u32 y = 0; y < 18u; ++y) {
+        for (u32 x = 0; x < 24u; ++x) {
+            out[p++] = (u8)(255u - y * 6u);
+            out[p++] = (u8)(90u + x * 5u);
+            out[p++] = (u8)(40u + y * 8u);
+        }
+    }
+    *out_len = (u16)p; /* 1309 bytes */
+}
+
+static struct fs_obj *alloc_free_obj_slot(void) {
+    for (u32 i = 0; i < MAX_OBJS; ++i)
+        if (!g_objs[i].used) return &g_objs[i];
+    return 0;
+}
+
+static int aosk_ensure_seed_objects(void) {
+    if (!find_obj(1ull, (const u8 *)"etc/os-release", 14u)) {
+        struct fs_obj *sl = alloc_free_obj_slot();
+        if (!sl) return -CAP_ERR_LIMIT;
+        static struct fs_obj s1_obj;
+        u_memset(&s1_obj, 0, sizeof s1_obj);
+        s1_obj.used = 1;
+        s1_obj.space_id = 1ull;
+        s1_obj.obj_id = g_sp_next_oid[1];
+        s1_obj.obj_ver = 1ull;
+        s1_obj.obj_meta_epoch = 1u;
+        s1_obj.conf_cls = 1u;
+        s1_obj.allowed_sinks = 31u;
+        s1_obj.label_len = 14u;
+        u_memcpy(s1_obj.label, "etc/os-release", 14u);
+        s1_obj.data_len = 20u;
+        s1_obj.size = 20ull;
+        u_memcpy(s1_obj.data, "AlienOS Capstone V2\n", 20u);
+        aosb1_leaf_cid(s1_obj.data, s1_obj.data_len, s1_obj.cid);
+        u16 rc1 = aosk_persist_object(sl, &s1_obj);
+        if (rc1 != CAP_ERR_OK) return -(int)rc1;
+    }
+    if (!find_obj(2ull, (const u8 *)"sunset.ppm", 10u)) {
+        struct fs_obj *sl = alloc_free_obj_slot();
+        if (!sl) return -CAP_ERR_LIMIT;
+        static struct fs_obj s2_obj;
+        u_memset(&s2_obj, 0, sizeof s2_obj);
+        s2_obj.used = 1;
+        s2_obj.space_id = 2ull;
+        s2_obj.obj_id = g_sp_next_oid[2];
+        s2_obj.obj_ver = 1ull;
+        s2_obj.obj_meta_epoch = 1u;
+        s2_obj.conf_cls = 1u;
+        s2_obj.allowed_sinks = 31u;
+        s2_obj.label_len = 10u;
+        u_memcpy(s2_obj.label, "sunset.ppm", 10u);
+        build_sunset_ppm_data(s2_obj.data, &s2_obj.data_len);
+        s2_obj.size = s2_obj.data_len;
+        aosb1_leaf_cid(s2_obj.data, s2_obj.data_len, s2_obj.cid);
+        u16 rc2 = aosk_persist_object(sl, &s2_obj);
+        if (rc2 != CAP_ERR_OK) return -(int)rc2;
+    }
+    return 1;
+}
+
+static int mount_region3_aosk(void) {
+    /* 1. V2.1 §1.2 downgrade check: scan ALL 8 x 512B slots of blocks 0..2 for plaintext AOSB / AOSL. */
+    static u8 blk0[4096], blk1[4096], blk2[4096];
+    if (!blk_read_4k(0u, blk0) || !blk_read_4k(1u, blk1) || !blk_read_4k(2u, blk2)) return 0;
+    if (aosk_blk_has_plaintext_sig(blk0) || aosk_blk_has_plaintext_sig(blk1) ||
+        aosk_blk_has_plaintext_sig(blk2)) {
+        return 0;
+    }
+
+    /* 2. Reset in-memory Spaces 1..3 state to genesis. */
+    u_memset(g_objs, 0, sizeof g_objs);
+    u_memset(g_aosk_obj_bseq, 0, sizeof g_aosk_obj_bseq);
+    u_memset(g_aosk_obj_lba, 0, sizeof g_aosk_obj_lba);
+    u_memset(g_aosk_obj_bgen, 0, sizeof g_aosk_obj_bgen);
+    u_memset(g_aosk_obj_wctr, 0, sizeof g_aosk_obj_wctr);
+    u_memset(g_aosk_obj_tag, 0, sizeof g_aosk_obj_tag);
+    u8 ec[32], z32[32], gen1_empty[32];
+    empty_trie_cid(ec);
+    u_memset(z32, 0, 32);
+    fs_sha256((const u8 *)"AOSK-GEN1-EMPTY-V1", 18u, gen1_empty);
+    for (u64 sid = 1; sid <= 3; ++sid) {
+        space_root_cid(sid, 0ull, z32, ec, ec, g_sp_root[sid]);
+        g_sp_gen[sid] = 0;
+        g_sp_next_oid[sid] = 1;
+    }
+    g_sp3_obj_count = 0;
+    g_aosk_next_bseq = 1u;
+
+    /* 3. Reconcile Region-3 anchor via KS_OP_AOSK_RECONCILE. */
+    u8 *kb = (u8 *)(uintptr_t)KS_BUF_VA;
+    u64 outc = 0;
+    u_memset(kb, 0, 56);
+    if (files_ks_call(KS_OP_AOSK_RECONCILE, KS_BUF_VA, 56, &outc) != 0 ||
+        (outc != BOOT_OK && outc != BOOT_COMMITTED_REPAIR)) {
+        return 0;
+    }
+    u64 cur_gen = u_g64(kb, 0);
+    u8 cur_root[32];
+    u_memcpy(cur_root, kb + 16, 32u);
+    u8 genesis_done = kb[52];
+
+    if (genesis_done == 0u) {
+        /* Fresh V2.1 volume: verify Region 3 slots 0 & 1 are full 4096B blank, run GENESIS,
+         * and idempotently seed encrypted Space 1 + Space 2 via live 4-step CoW! */
+        if (!aosk_blk_is_blank(blk0) || !aosk_blk_is_blank(blk1)) return 0;
+        u_memset(kb, 0, 48);
+        if (files_ks_call(KS_OP_AOSK_GENESIS, KS_BUF_VA, 48, &outc) != 0 ||
+            outc != BOOT_OK || u_g64(kb, 0) != 1ull) {
+            return 0;
+        }
+        g_aosk_cur_gen = 1ull;
+        g_sb_seq = 1ull;
+        g_durable_seq = 0ull;
+        return aosk_ensure_seed_objects();
+    }
+
+    if (cur_gen == 1ull && u_memeq(cur_root, gen1_empty, 32u)) {
+        /* Recovered canonical gen-1 empty root (after crash right after GENESIS OR after
+         * gen-2 superblock write before STAGE_ROOT): genuine V1 plaintext AOSB/AOSL blocks
+         * were already rejected above; stale uncommitted AOSKBLK1 sectors are safe to overwrite. */
+        g_aosk_cur_gen = 1ull;
+        g_sb_seq = 1ull;
+        g_durable_seq = 0ull;
+        return aosk_ensure_seed_objects();
+    }
+
+    /* Post-genesis cold reboot / respawn replay: verify SHA-256(sb_raw) == cur_root BEFORE unseal! */
+    u32 sb_slot = (cur_gen & 1ull) ? 0u : 1u;
+    const u8 *sb_raw = (sb_slot == 0u) ? blk0 : blk1;
+    if (!u_memeq(sb_raw, "AOSKBLK1", 8)) return 0;
+    u8 sb_got_root[32];
+    fs_sha256(sb_raw, 4096, sb_got_root);
+    if (!u_memeq(sb_got_root, cur_root, 32u)) return 0;
+    u_memcpy(kb, sb_raw, 4096);
+    if (files_ks_call(KS_OP_AOSK_UNSEAL_BLOCK, KS_BUF_VA, 4096, &outc) != 0 ||
+        outc != BOOT_OK) {
+        return 0;
+    }
+    u64 fgen = u_g64(kb, 0);
+    u32 bseq = u_g32(kb, 16);
+    u32 plen = u_g32(kb, 24);
+    const u8 *sb = kb + 32;
+    if (fgen != cur_gen || bseq != 0u || plen < 1192u || !u_memeq(sb, "AOSKSB01", 8) ||
+        u_g64(sb, 8) != cur_gen) {
+        return 0;
+    }
+    g_aosk_cur_gen = cur_gen;
+    g_sb_seq = u_g64(sb, 16);
+    g_durable_seq = u_g64(sb, 24);
+    u32 n_live = u_g32(sb, 36);
+    if (n_live > MAX_OBJS) return 0;
+    for (u32 s = 0; s < 4u; ++s) {
+        g_sp_gen[s] = u_g64(sb, 40u + s * 8u);
+        g_sp_next_oid[s] = u_g64(sb, 72u + s * 8u);
+        u_memcpy(g_sp_root[s], sb + 104u + s * 32u, 32);
+    }
+    u32 dir_bseq[MAX_OBJS], dir_lba[MAX_OBJS], dir_wctr[MAX_OBJS];
+    u64 dir_bgen[MAX_OBJS];
+    u8 dir_tag[MAX_OBJS][16];
+    u32 max_bseq = 0u;
+    for (u32 i = 0; i < n_live; ++i) {
+        u32 off = 232u + i * 40u;
+        dir_bseq[i] = u_g32(sb, off + 0u);
+        dir_lba[i] = u_g32(sb, off + 4u);
+        dir_bgen[i] = u_g64(sb, off + 8u);
+        dir_wctr[i] = u_g32(sb, off + 16u);
+        u32 rsv = u_g32(sb, off + 20u);
+        u_memcpy(dir_tag[i], sb + off + 24u, 16u);
+        if (rsv != 0u || dir_bseq[i] < 1u || dir_bseq[i] >= 256u ||
+            dir_lba[i] < 3u || dir_lba[i] >= 256u)
+            return 0;
+        if (dir_bseq[i] > max_bseq) max_bseq = dir_bseq[i];
+    }
+    g_aosk_next_bseq = (max_bseq >= 254u) ? 1u : (max_bseq + 1u);
+
+    /* Read & unseal every live encrypted AOSKOBJ1 data block from Region 3. */
+    for (u32 i = 0; i < n_live; ++i) {
+        if (!blk_read_4k(dir_lba[i], g_blk_buf) || !u_memeq(g_blk_buf, "AOSKBLK1", 8)) return 0;
+        if (!u_memeq(g_blk_buf + 0x30, dir_tag[i], 16u)) return 0;
+        u_memcpy(kb, g_blk_buf, 4096);
+        if (files_ks_call(KS_OP_AOSK_UNSEAL_BLOCK, KS_BUF_VA, 4096, &outc) != 0 ||
+            outc != BOOT_OK) {
+            return 0;
+        }
+        u64 ob_bgen = u_g64(kb, 8);
+        u32 ob_bseq = u_g32(kb, 16);
+        u32 ob_wctr = u_g32(kb, 20);
+        u32 ob_plen = u_g32(kb, 24);
+        const u8 *pt = kb + 32;
+        if (ob_bseq != dir_bseq[i] || ob_bgen != dir_bgen[i] || ob_wctr != dir_wctr[i] ||
+            ob_plen < 88u || !u_memeq(pt, "AOSKOBJ1", 8))
+            return 0;
+        u16 llen = u_g16(pt, 52);
+        u16 dlen = u_g16(pt, 54);
+        if (llen == 0 || llen > 63u || dlen > 1536u || 88u + (u32)llen + (u32)dlen != ob_plen) return 0;
+        u64 o_sid = u_g64(pt, 8);
+        u64 o_sz = u_g64(pt, 32);
+        if (o_sid < 1ull || o_sid > 3ull || o_sz != (u64)dlen) return 0;
+        struct fs_obj *o = &g_objs[i];
+        u_memset(o, 0, sizeof *o);
+        o->used = 1;
+        o->space_id = o_sid;
+        o->obj_id = u_g64(pt, 16);
+        o->obj_ver = u_g64(pt, 24);
+        o->size = o_sz;
+        o->conf_cls = u_g32(pt, 40);
+        o->allowed_sinks = u_g32(pt, 44);
+        o->obj_meta_epoch = u_g32(pt, 48);
+        o->label_len = llen;
+        o->data_len = dlen;
+        u_memcpy(o->cid, pt + 56, 32);
+        u_memcpy(o->label, pt + 88, llen);
+        if (dlen > 0) u_memcpy(o->data, pt + 88 + llen, dlen);
+        u8 got_cid[32];
+        aosb1_leaf_cid(o->data, o->data_len, got_cid);
+        if (!u_memeq(got_cid, o->cid, 32)) return 0;
+        g_aosk_obj_bseq[i] = dir_bseq[i];
+        g_aosk_obj_lba[i] = dir_lba[i];
+        g_aosk_obj_bgen[i] = dir_bgen[i];
+        g_aosk_obj_wctr[i] = dir_wctr[i];
+        u_memcpy(g_aosk_obj_tag[i], dir_tag[i], 16u);
+        if (o->space_id == 3ull) g_sp3_obj_count++;
+    }
+    /* Idempotently ensure seed objects exist even if a prior boot crashed mid-seeding! */
+    return aosk_ensure_seed_objects();
+}
+
 static void send_env_reply(u64 rtok, u16 op, u16 err, u64 outcome, u64 op_id, u16 plen, const u8 *pl) {
     u64 rep_va = U_HEAP + 12288ull;
     if (sys2(SYS_MEM_ALLOC_PAGES, rep_va, 1) != 1) return;
@@ -826,7 +1333,40 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
     struct dom_ident_out *id = (struct dom_ident_out *)(uintptr_t)U_HEAP;
     if (sys1(SYS_DOM_IDENT, U_HEAP) != 0) return 2;
 
-    if (!mount_region3()) return 3;
+    g_tpm_mode = (sys1(SYS_CAP_INSPECT, CAP_KEYSTORE) >= 0);
+    if (g_tpm_mode) {
+        if (sys2(SYS_MEM_ALLOC_PAGES, KS_BUF_VA, 1) != 1) return 1;
+        /* Receive reusable REGION3-scoped KeystoreCap minted by init (dom = 2). */
+        for (;;) {
+            u64 rdx = 0, pva = 0, sgen = 0, rtok = 0;
+            i64 msg = cap_sys_recv(1, &rdx, &pva, &sgen, &rtok);
+            if (msg < 0) continue;
+            u16 op = (u16)(msg & 0xffffu);
+            u16 plen = (u16)((msg >> 32) & 0xffffu);
+            u32 src_dom = (u32)(rdx >> 32);
+            if (!pva) {
+                send_env_reply(rtok, op, CAP_ERR_ARG, OUTCOME_CLEAN_NONE, 0, 0, 0);
+                continue;
+            }
+            const struct cap_ipc_env *env = (const struct cap_ipc_env *)(uintptr_t)pva;
+            const u8 *pl = (const u8 *)(uintptr_t)(pva + 72);
+            u64 op_id = env->arg3;
+            if (src_dom != DOM_INIT || op != OP_FS_ATTACH_KEYSTORE || plen != 8u ||
+                env->magic != CAP_IPC_MAGIC_LE || env->version != 1) {
+                (void)sys2(SYS_MEM_UNMAP, pva, 1);
+                send_env_reply(rtok, op, CAP_ERR_PERM, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
+            g_files_ks_cap = u_g64(pl, 0);
+            (void)sys2(SYS_MEM_UNMAP, pva, 1);
+            send_env_reply(rtok, op, CAP_ERR_OK, OUTCOME_COMMITTED, op_id, 0, 0);
+            break;
+        }
+        int mr = mount_region3_aosk();
+        if (mr != 1) return (mr < 0) ? (i64)(-mr) : (i64)CAP_ERR_CORRUPT;
+    } else {
+        if (!mount_region3()) return g_v1_saw_aosk ? CAP_ERR_CORRUPT : 3;
+    }
     for (u64 s = 1; s <= 3; ++s) {
         i64 rr = sys3(SYS_CAP32_OP, CAP32_OP_SPACE_MUT_RECOVER, s, 0);
         if (rr < 0 && rr != AOS_EINVAL) return 5;
@@ -836,7 +1376,7 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
     u_memset(obs, 0, sizeof *obs);
     obs->dep_count = id->dep_count;
     for (u32 i = 0; i < id->dep_count && i < 4; ++i) obs->deps[i] = id->deps[i];
-    if (sys2(SYS_SVC_READY, U_HEAP + 512, g_sb_seq) <= 0) return 4;
+    if (sys2(SYS_SVC_READY, U_HEAP + 512, g_tpm_mode ? g_aosk_cur_gen : g_sb_seq) <= 0) return 4;
 
     for (;;) {
         u64 rdx = 0, pva = 0, sgen = 0, rtok = 0;
@@ -917,7 +1457,7 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
                 send_env_reply(rtok, op, CAP_ERR_DEV_FAULT, OUTCOME_CLEAN_NONE, op_id, 0, 0);
                 continue;
             }
-            u16 perr = persist_sp3_create(slot, &cand);
+            u16 perr = g_tpm_mode ? aosk_persist_object(slot, &cand) : persist_sp3_create(slot, &cand);
             (void)sys3(SYS_CAP32_OP, CAP32_OP_SPACE_MUT_END, 3ull, 0ull);
             if (perr != CAP_ERR_OK) {
                 u64 outc = (perr == CAP_ERR_LIMIT) ? OUTCOME_CLEAN_NONE : OUTCOME_ISSUED_INDETERMINATE;
