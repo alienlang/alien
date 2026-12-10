@@ -2,40 +2,40 @@
   <rect width="386" height="430" rx="12" fill="#0d1117" stroke="#30363d"/>
   <rect x="10" y="10" width="366" height="410" rx="8" fill="#161b22"/>
   <text x="20" y="36" fill="#f0f6fc" font-size="16.5" font-weight="700">AlienOS Desktop Shell (p50)</text>
-  <text x="20" y="56" fill="#8b949e" font-size="13">1280x800 compose &amp; strip - kernel 471 KiB gz</text>
+  <text x="20" y="56" fill="#8b949e" font-size="13">1280x800 compose &amp; strip - kernel 480 KiB gz</text>
   <text x="20" y="86" fill="#f0f6fc" font-size="14.5" font-weight="600">Native: 10% Damage Blit (1280x800)</text>
-  <text x="20" y="106" fill="#58a6ff" font-size="14.5" font-weight="600">Alien: 30.97 us</text>
-  <text x="366" y="106" text-anchor="end" fill="#8b949e" font-size="14.5">C11 -O3: 16.99 us</text>
+  <text x="20" y="106" fill="#58a6ff" font-size="14.5" font-weight="600">Alien: 14.83 us</text>
+  <text x="366" y="106" text-anchor="end" fill="#8b949e" font-size="14.5">C11 -O3: 29.23 us</text>
   <rect x="20" y="112" width="346" height="9" rx="4" fill="#21262d"/>
-  <rect x="20" y="112" width="346" height="9" rx="4" fill="#58a6ff"/>
+  <rect x="20" y="112" width="175" height="9" rx="4" fill="#58a6ff"/>
   <rect x="20" y="125" width="346" height="9" rx="4" fill="#21262d"/>
-  <rect x="20" y="125" width="189" height="9" rx="4" fill="#6e7681"/>
+  <rect x="20" y="125" width="346" height="9" rx="4" fill="#6e7681"/>
   <text x="20" y="152" fill="#f0f6fc" font-size="14.5" font-weight="600">Native: 100% Full Frame Compose</text>
-  <text x="20" y="172" fill="#58a6ff" font-size="14.5" font-weight="600">Alien: 247.94 us</text>
-  <text x="366" y="172" text-anchor="end" fill="#8b949e" font-size="14.5">C11 -O3: 235.03 us</text>
+  <text x="20" y="172" fill="#58a6ff" font-size="14.5" font-weight="600">Alien: 222.40 us</text>
+  <text x="366" y="172" text-anchor="end" fill="#8b949e" font-size="14.5">C11 -O3: 188.59 us</text>
   <rect x="20" y="178" width="346" height="9" rx="4" fill="#21262d"/>
   <rect x="20" y="178" width="346" height="9" rx="4" fill="#58a6ff"/>
   <rect x="20" y="191" width="346" height="9" rx="4" fill="#21262d"/>
-  <rect x="20" y="191" width="327" height="9" rx="4" fill="#6e7681"/>
+  <rect x="20" y="191" width="293" height="9" rx="4" fill="#6e7681"/>
   <text x="20" y="218" fill="#f0f6fc" font-size="14.5" font-weight="600">Native: TCB Strip + Self-Check</text>
-  <text x="20" y="238" fill="#58a6ff" font-size="14.5" font-weight="600">Alien: 13.03 us</text>
-  <text x="366" y="238" text-anchor="end" fill="#8b949e" font-size="14.5">C11 -O3: 5.68 us</text>
+  <text x="20" y="238" fill="#58a6ff" font-size="14.5" font-weight="600">Alien: 13.66 us</text>
+  <text x="366" y="238" text-anchor="end" fill="#8b949e" font-size="14.5">C11 -O3: 3.85 us</text>
   <rect x="20" y="244" width="346" height="9" rx="4" fill="#21262d"/>
   <rect x="20" y="244" width="346" height="9" rx="4" fill="#58a6ff"/>
   <rect x="20" y="257" width="346" height="9" rx="4" fill="#21262d"/>
-  <rect x="20" y="257" width="150" height="9" rx="4" fill="#6e7681"/>
+  <rect x="20" y="257" width="97" height="9" rx="4" fill="#6e7681"/>
   <text x="20" y="284" fill="#f0f6fc" font-size="14.5" font-weight="600">Wasm32: 10% Damage Blit (Node v24)</text>
-  <text x="20" y="304" fill="#58a6ff" font-size="14.5" font-weight="600">Alien: 23.12 us</text>
-  <text x="366" y="304" text-anchor="end" fill="#8b949e" font-size="14.5">V8 JS: 60.97 us</text>
+  <text x="20" y="304" fill="#58a6ff" font-size="14.5" font-weight="600">Alien: 22.69 us</text>
+  <text x="366" y="304" text-anchor="end" fill="#8b949e" font-size="14.5">V8 JS: 24.70 us</text>
   <rect x="20" y="310" width="346" height="9" rx="4" fill="#21262d"/>
-  <rect x="20" y="310" width="131" height="9" rx="4" fill="#58a6ff"/>
+  <rect x="20" y="310" width="317" height="9" rx="4" fill="#58a6ff"/>
   <rect x="20" y="323" width="346" height="9" rx="4" fill="#21262d"/>
   <rect x="20" y="323" width="346" height="9" rx="4" fill="#6e7681"/>
   <text x="20" y="350" fill="#f0f6fc" font-size="14.5" font-weight="600">Wasm32: 100% Full Frame Compose</text>
-  <text x="20" y="370" fill="#58a6ff" font-size="14.5" font-weight="600">Alien: 283.93 us</text>
-  <text x="366" y="370" text-anchor="end" fill="#8b949e" font-size="14.5">V8 JS: 285.70 us</text>
+  <text x="20" y="370" fill="#58a6ff" font-size="14.5" font-weight="600">Alien: 315.67 us</text>
+  <text x="366" y="370" text-anchor="end" fill="#8b949e" font-size="14.5">V8 JS: 224.16 us</text>
   <rect x="20" y="376" width="346" height="9" rx="4" fill="#21262d"/>
-  <rect x="20" y="376" width="343" height="9" rx="4" fill="#58a6ff"/>
+  <rect x="20" y="376" width="346" height="9" rx="4" fill="#58a6ff"/>
   <rect x="20" y="389" width="346" height="9" rx="4" fill="#21262d"/>
-  <rect x="20" y="389" width="346" height="9" rx="4" fill="#6e7681"/>
+  <rect x="20" y="389" width="245" height="9" rx="4" fill="#6e7681"/>
 </svg>

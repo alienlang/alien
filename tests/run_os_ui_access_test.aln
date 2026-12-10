@@ -260,6 +260,150 @@
                   "Root 13 rejects decision 3 without closing the record" ok)))
     ok))
 
+;; Clean naive reference specification for Root 6 (os-ui-commit-allowed-core) used for differential equivalence.
+(def- ref-commit-allowed-core ((a (list i64))) -> bool
+  (let* ((cap-active (at a 0)) (tgt-dead (at a 1)) (anc-alive (at a 2))
+         (cap-boot (at a 3)) (live-boot (at a 4)) (cap-owner (at a 5)) (caller-dom (at a 6))
+         (cap-gen (at a 7)) (caller-gen (at a 8)) (cap-tgt-ep (at a 9)) (live-tgt-ep (at a 10))
+         (cap-slot-ep (at a 11)) (live-slot-ep (at a 12))
+         (cap-kind (at a 13)) (rights (at a 14)) (kind (at a 15)) (layer (at a 16)) (holder (at a 17))
+         (frame-seq (at a 18)) (last-seq (at a 19)) (frame-bytes (at a 20)) (max-frame-bytes (at a 21))
+         (cap-sinks (at a 22)) (dom-hwm (at a 23)) (dom-fhwm (at a 24)) (dom-sinks-ceil (at a 25))
+         (quarantined (at a 26)) (now-ms (at a 27)) (lease-exp (at a 28))
+         (m 4503599627370495))
+    (and (fx= quarantined 0)
+         (fx= cap-active 1) (fx= tgt-dead 0) (fx= anc-alive 1) (fx= cap-kind 1)
+         (fx= (fxand cap-sinks 2) 2) (fx>= cap-sinks 0) (fx<= cap-sinks 63)
+         (fx= (fxand dom-sinks-ceil 2) 2) (fx>= dom-sinks-ceil 0) (fx<= dom-sinks-ceil 63)
+         (fx= (fxand rights 1) 1) (fx>= rights 0) (fx<= rights 15)
+         (fx>= dom-hwm 0) (fx<= dom-hwm 4) (fx>= dom-fhwm 0) (fx<= dom-fhwm 4)
+         (fx= cap-boot live-boot) (fx>= cap-boot 1) (fx<= cap-boot m)
+         (fx= cap-owner caller-dom) (fx>= cap-owner 1) (fx<= cap-owner m)
+         (fx= cap-gen caller-gen) (fx>= cap-gen 1) (fx<= cap-gen m)
+         (fx= cap-tgt-ep live-tgt-ep) (fx>= cap-tgt-ep 1) (fx<= cap-tgt-ep m)
+         (fx= cap-slot-ep live-slot-ep) (fx>= cap-slot-ep 1) (fx<= cap-slot-ep m)
+         (fx>= last-seq 0) (fx> frame-seq last-seq) (fx<= frame-seq m)
+         (fx>= frame-bytes 1) (fx<= frame-bytes max-frame-bytes) (fx<= max-frame-bytes 33177600)
+         (if (fx= lease-exp 0)
+           (and (fx>= now-ms 0) (fx<= now-ms m))
+           (and (fx>= now-ms 1) (fx<= now-ms lease-exp) (fx<= lease-exp m)))
+         (or (and (fx= kind 0) (fx= layer 1) (fx= holder 3))
+             (and (fx= kind 1) (fx= layer 1) (or (fx= holder 3) (fx= holder 4)))
+             (and (fx= kind 3) (fx= layer 1) (fx= holder 2))
+             (and (fx= kind 4) (fx= layer 3) (fx= holder 0))
+             (and (fx= kind 5) (or (fx= layer 0) (fx= layer 2)) (fx= holder 0))))))
+
+;; Boundary values covering every bitmask, domain edge, and 61-bit fixnum extreme for Root 6 equivalence.
+(def- root6-boundary-vals () -> (list i64)
+  (list -1152921504606846976 -1 0 1 2 3 4 5 15 16 63 64 33177600 33177601 67108863 67108864
+        4503599627370495 4503599627370496 1152921504606846975))
+
+;; Assert optimized Root 6 and naive reference agree on vector a.
+(def- root6-eq-chk ((a (list i64)) (label str) (ok bool)) -> bool !io
+  (let* ((got (fx= (call-root 6 a) 1))
+         (want (ref-commit-allowed-core a)))
+    (chk (equal got want) (cat "Root 6 equivalence (" label "): got=" (str got) " want=" (str want)) ok)))
+
+;; Sweep one argument idx across all values in vs.
+(def- root6-sweep-arg ((base (list i64)) (idx i64) (vs (list i64)) (ok bool)) -> bool !io
+  (if (null vs)
+    ok
+    (root6-sweep-arg base idx (cdr vs)
+                     (root6-eq-chk (list-set base idx (car vs))
+                                   (cat "arg " (str idx) "=" (str (car vs))) ok))))
+
+;; Sweep all 29 arguments of base across every boundary value.
+(def- root6-sweep-all ((base (list i64)) (i i64) (vs (list i64)) (ok bool)) -> bool !io
+  (if (fx>= i 29)
+    ok
+    (root6-sweep-all base (fx+ i 1) vs (root6-sweep-arg base i vs ok))))
+
+;; Sweep matched pair (i, j) together across all boundary values (testing equal out-of-range ids/bounds).
+(def- root6-sweep-pair ((base (list i64)) (i i64) (j i64) (vs (list i64)) (ok bool)) -> bool !io
+  (if (null vs)
+    ok
+    (let ((v (car vs)))
+      (root6-sweep-pair base i j (cdr vs)
+                        (root6-eq-chk (list-set (list-set base i v) j v)
+                                      (cat "pair (" (str i) "," (str j) ")=" (str v)) ok)))))
+
+;; Sweep every (kind, layer, holder) triple in [-1..6] x [-1..5] x [-1..5].
+(def- root6-sweep-klh ((base (list i64)) (k i64) (l i64) (h i64) (ok bool)) -> bool !io
+  (cond
+    ((fx> k 6) ok)
+    ((fx> l 5) (root6-sweep-klh base (fx+ k 1) -1 -1 ok))
+    ((fx> h 5) (root6-sweep-klh base k (fx+ l 1) -1 ok))
+    (t (let ((a (list-set (list-set (list-set base 15 k) 16 l) 17 h)))
+         (root6-sweep-klh base k l (fx+ h 1)
+                          (root6-eq-chk a (cat "klh=(" (str k) "," (str l) "," (str h) ")") ok))))))
+
+;; Sweep (now-ms, lease-exp) pairs across key lease boundaries.
+(def- root6-sweep-leases ((base (list i64)) (ns (list i64)) (ls (list i64)) (all-ls (list i64)) (ok bool)) -> bool !io
+  (cond
+    ((null ns) ok)
+    ((null ls) (root6-sweep-leases base (cdr ns) all-ls all-ls ok))
+    (t (let ((a (list-set (list-set base 27 (car ns)) 28 (car ls))))
+         (root6-sweep-leases base ns (cdr ls) all-ls
+                             (root6-eq-chk a (cat "lease=(" (str (car ns)) "," (str (car ls)) ")") ok))))))
+
+;; Safe 30-bit LCG step (never overflows 61-bit fixnum).
+(def- r6-lcg ((st i64)) -> i64
+  (fxand (fx+ (fx* st 1103515245) 12345) 1073741823))
+
+;; Pick a deterministic value from boundary list or small integers using PRNG state st.
+(def- r6-pick-val ((st i64) (bvals (list i64))) -> i64
+  (if (fx= (fxand st 1) 0)
+    (at bvals (fxmod (fxshr st 1) (len bvals)))
+    (fx- (fxmod (fxshr st 1) 70) 2)))
+
+;; Build a 29-element fully randomized vector from bvals and small integers.
+(def- r6-rand-vec ((i i64) (st i64) (bvals (list i64)) (acc (list i64))) -> (list i64)
+  (if (fx>= i 29)
+    acc
+    (let ((st1 (r6-lcg st)))
+      (r6-rand-vec (fx+ i 1) st1 bvals (cons (r6-pick-val st1 bvals) acc)))))
+
+;; Perturb k random positions of base using PRNG state st.
+(def- r6-perturb ((base (list i64)) (k i64) (st i64) (bvals (list i64))) -> (list i64)
+  (if (fx<= k 0)
+    base
+    (let* ((st1 (r6-lcg st))
+           (st2 (r6-lcg st1))
+           (idx (fxmod st1 29))
+           (val (r6-pick-val st2 bvals)))
+      (r6-perturb (list-set base idx val) (fx- k 1) st2 bvals))))
+
+;; Run n deterministic pseudo-random Root 6 equivalence checks (half near-accepting, half full-random).
+(def- root6-rand-loop ((i i64) (n i64) (st i64) (b0 (list i64)) (b1 (list i64)) (bvals (list i64)) (ok bool)) -> bool !io
+  (if (fx>= i n)
+    ok
+    (let* ((st1 (r6-lcg st))
+           (base (if (fx= (fxand i 1) 0) b0 b1))
+           (vec-a (if (fx< i (fx/ n 2))
+                    (r6-perturb base (fx+ 1 (fxmod st1 3)) st1 bvals)
+                    (r6-rand-vec 0 st1 bvals nil))))
+      (root6-rand-loop (fx+ i 1) n (r6-lcg st1) b0 b1 bvals
+                       (root6-eq-chk vec-a (cat "prng #" (str i)) ok)))))
+
+;; 1e. Differential boundary & randomized equivalence test for Root 6 (over-rejection AND under-rejection).
+(def- test-root6-equivalence () -> bool !io
+  (let* ((bvals (root6-boundary-vals))
+         (base0 (list 1 0 1 7 7 6 6 2 2 3 3 1 1 1 1 0 1 3 5 4 4096000 4096000 2 1 0 27 0 1000 0))
+         (base1 (list 1 0 1 7 7 6 6 2 2 3 3 1 1 1 15 5 2 0 10 9 1 33177600 63 4 4 63 0 500 1000))
+         (lvals (list -1 0 1 500 999 1000 1001 4503599627370495 4503599627370496))
+         (ok (root6-sweep-all base0 0 bvals t))
+         (ok (root6-sweep-all base1 0 bvals ok))
+         (ok (root6-sweep-pair base0 3 4 bvals ok))
+         (ok (root6-sweep-pair base0 5 6 bvals ok))
+         (ok (root6-sweep-pair base0 7 8 bvals ok))
+         (ok (root6-sweep-pair base0 9 10 bvals ok))
+         (ok (root6-sweep-pair base0 11 12 bvals ok))
+         (ok (root6-sweep-pair base0 20 21 bvals ok))
+         (ok (root6-sweep-klh base0 -1 -1 -1 ok))
+         (ok (root6-sweep-leases base0 lvals lvals lvals ok))
+         (ok (root6-rand-loop 0 200 424242 base0 base1 bvals ok)))
+    ok))
+
 ;; 2. The AOSD1 golden vector, the skeleton vectors and the Appendix B.2 negative vectors.
 (def- test-profiles () -> bool !io
   (let* ((p (prof/os-ui-prof-demo-params))
@@ -973,11 +1117,12 @@
          (ok4 (test-profiles))
          (ok5 (test-cert-fresh root))
          (ok6 (test-root-matrix))
+         (ok6b (test-root6-equivalence))
          (ok7 (test-alienfs-pin root))
          (ok8 (test-cert-pin root))
          (ok9 (test-registry))
          (lg (test-lean-gate root req-lean)))
-    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 (fx>= lg 0))
+    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok6b ok7 ok8 ok9 (fx>= lg 0))
       (progn
         (print (if (fx= lg 1)
                  "[PASS] run_os_ui_access_test: 34 witnesses, boundaries, AOSD1 golden vector & Lean 4.36.0 gate OK"
