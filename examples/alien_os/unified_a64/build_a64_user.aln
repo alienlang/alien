@@ -1,10 +1,15 @@
 #!/usr/bin/env alien-run
 ;; examples/alien_os/unified_a64/build_a64_user.aln -- Compiles, links, and audits the 4 freestanding
 ;; EM_AARCH64 EL0 Capstone services (cap_init_a64.elf, cap_blk_a64.elf, cap_files_a64.elf,
-;; cap_nic_a64.elf) using clang + pure-Alien a64_elf_linker.aln (zero ld.lld / libc required).
+;; cap_nic_a64.elf) using clang + pure-Alien a64_elf_linker.aln (zero ld.lld / libc required),
+;; plus live qemu-aarch64 execution of EL0 policy/IFC/AOSKBLK1 + real ML-DSA-65 C-PQ1 unit checks.
 
 (import sh :as sh)
 (import str :as s)
+(import crypto :as crypto)
+(import crypto_mldsa :as mldsa)
+(import os_boot_codec :as bc)
+(import result :as res)
 
 ;; Reads a 16-bit little-endian unsigned integer from bytes b at offset off.
 (def- rd-u16 ((b str) (off i64)) -> i64
@@ -18,6 +23,27 @@
 ;; Reads a 64-bit little-endian signed integer from bytes b at offset off.
 (def- rd-i64 ((b str) (off i64)) -> i64
   (fxor (rd-u32 b off) (fxshl (rd-u32 b (fx+ off 4)) 32)))
+
+;; Formats byte v as a C hex literal (e.g. 0x0a).
+(def- hex-byte ((v i64)) -> str
+  (cat "0x"
+       (sub "0123456789abcdef" (fxshr v 4) (fx+ (fxshr v 4) 1))
+       (sub "0123456789abcdef" (fxand v 15) (fx+ (fxand v 15) 1))))
+
+;; Formats bytes b as a comma-separated C uint8_t array initializer body.
+(def- fmt-c-bytes ((b str) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let ((sep (cond
+                 ((fx= i 0) "  ")
+                 ((fx= (fxmod i 12) 0) ",\n  ")
+                 (t ", "))))
+      (fmt-c-bytes b (fx+ i 1) n (cons (cat sep (hex-byte (byte b i))) acc)))))
+
+;; Formats one static const uint8_t C array declaration from byte string b.
+(def- c-u8-array ((name str) (b str)) -> str
+  (cat "static const uint8_t " name "[" (str (len b)) "] = {\n"
+       (fmt-c-bytes b 0 (len b) nil) "\n};\n"))
 
 ;; Returns true iff 32-bit AArch64 instruction w is FP/SIMD/SVE (ARMv8 C4.1) or MRS/MSR FPCR/FPSR.
 (def- a64-insn-fp-p ((w i64)) -> bool
@@ -150,62 +176,182 @@
              (cand (if (or (null home) (equal home "")) "" (cat home "/.local/bin/qemu-aarch64"))))
         (if (and (not (equal cand "")) (sh/exists-p cand)) (list cand) nil)))))
 
-;; Compiles, links, audits, and runs the live qemu-aarch64 EL0 services unit test binary.
-(def- run-el0-unit-test ((clang str) (out-dir str)) -> i64 (!fs-ro !fs !io !exec)
-  (let* ((u-dir (cat out-dir "/el0_unit"))
-         (_ (sh/mkdir-p u-dir))
-         (srcs (list "user_a64_unit_test.c" "user_a64_init.c" "user_a64_blk.c"
-                     "user_a64_files.c" "user_a64_nic.c"))
-         (rc-cc (compile-unit-objs clang u-dir srcs)))
-    (if (not (fx= rc-cc 0))
-      rc-cc
-      (let* ((u-elf (cat u-dir "/user_a64_unit_test.elf"))
-             (r-ld (sh/exec-timeout 60 nil
-                     (list "./build/alien-run" "--lib-dir" "lib"
-                           "examples/alien_os/unified_a64/a64_elf_linker.aln"
-                           "--mode" "el0" "-o" u-elf
-                           (cat u-dir "/user_a64_unit_test.c.o")
-                           (cat u-dir "/user_a64_init.c.o")
-                           (cat u-dir "/user_a64_blk.c.o")
-                           (cat u-dir "/user_a64_files.c.o")
-                           (cat u-dir "/user_a64_nic.c.o")) "")))
-        (if (not (fx= (at r-ld 0) 0))
-          (progn (print-err (cat "FAIL link user_a64_unit_test.elf:\n" (at r-ld 2))) 1)
-          (let ((rc-a (audit-el0-elf u-elf "user_a64_unit_test.elf")))
-            (if (not (fx= rc-a 0))
-              rc-a
-              (let ((q (find-qemu-user)))
-                (if (null q)
-                  (progn (print "[SKIP] qemu-aarch64 EL0 services unit test: qemu-aarch64 not found") 0)
-                  (let* ((_ (sh/exec-timeout 15 nil (list "chmod" "+x" u-elf) ""))
-                         (rr (sh/exec-timeout 60 nil (list (car q) u-elf) "")))
-                    (if (fx= (at rr 0) 0)
-                      (progn (print (s/trim (at rr 1))) 0)
-                      (progn (print-err (cat "FAIL qemu-aarch64 user_a64_unit_test rc="
-                                             (str (at rr 0)) "\n" (at rr 1) (at rr 2))) 1))))))))))))
+;; Ensures pq-dir contains crypto-owner's AArch64 mldsa65-leaf.a64.S and cap_mldsa65_verify.h.
+(def- ensure-pq-a64-dir ((out-dir str) (pq-dir str)) -> str (!fs-ro !fs !io !exec)
+  (let ((dir (if (equal pq-dir "") (cat out-dir "/pq_a64") pq-dir)))
+    (if (and (sh/exists-p (cat dir "/mldsa65-leaf.a64.S"))
+             (sh/exists-p (cat dir "/cap_mldsa65_verify.h")))
+      dir
+      (let ((r (sh/exec-timeout 300 nil
+                 (list "./build/alien-run" "--lib-dir" "lib"
+                       "tools/crypto/emit_mldsa65_leaf.aln"
+                       "--out-dir" dir "--arch" "a64") "")))
+        (if (fx= (at r 0) 0)
+          (progn (print (s/trim (at r 1))) dir)
+          (progn (print-err (cat "FAIL emit_mldsa65_leaf.aln --arch a64:\n" (at r 1) (at r 2))) ""))))))
 
-;; Compiles each source in srcs with -DA64_USER_UNIT_TEST into u-dir.
-(def- compile-unit-objs ((clang str) (u-dir str) (srcs (list str))) -> i64 (!fs-ro !fs !io !exec)
+;; Ensures a real packed CAPSTONE-A64-V1 disk image exists (using supplied disk or packing from EL0 ELFs).
+(def- ensure-a64-disk ((out-dir str) (u-dir str) (disk-path str)) -> str (!fs-ro !fs !io !exec)
+  (if (and (not (equal disk-path "")) (sh/exists-p disk-path))
+    disk-path
+    (let* ((img (cat u-dir "/standalone_a64.img"))
+           (i-elf (cat out-dir "/cap_init_a64.elf"))
+           (b-elf (cat out-dir "/cap_blk_a64.elf"))
+           (f-elf (cat out-dir "/cap_files_a64.elf"))
+           (n-elf (cat out-dir "/cap_nic_a64.elf"))
+           (r (sh/exec-timeout 120 nil
+                (list "./build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+                      "--arch" "aarch64" "--pack-disk" img
+                      "--kernel" i-elf "--init" i-elf "--blk" b-elf
+                      "--files" f-elf "--nic" n-elf "--svn" "2") "")))
+      (if (fx= (at r 0) 0)
+        img
+        (progn (print-err (cat "FAIL pack standalone CAPSTONE-A64-V1 disk:\n" (at r 1) (at r 2))) "")))))
+
+;; Extracts real AOSU1_wire + SigBlock from a packed CAPSTONE-A64-V1 disk, derives the deterministic
+;; release ML-DSA-65 public key, signs a wrong-context ("AOSTS2") NEG-13 vector, and writes pq_a64_fixture.h.
+(def- emit-pq-fixture-header ((disk-path str) (out-h str)) -> i64 (!fs-ro !fs !io)
+  (let* ((disk (read-file disk-path))
+         (slot-off 8192))
+    (if (or (fx< (len disk) (fx+ slot-off 4096))
+            (not (equal (sub disk slot-off (fx+ slot-off 8)) "AOSSLOT1")))
+      (progn (print-err (cat "FAIL emit-pq-fixture-header: invalid AOSSLOT1 in " disk-path)) 1)
+      (let* ((n1 (rd-u32 disk (fx+ slot-off 8)))
+             (u1-off (fx+ slot-off 12))
+             (aosu1-wire (sub disk u1-off (fx+ u1-off n1)))
+             (n2 (rd-u32 disk (fx+ u1-off n1)))
+             (sb-off (fx+ u1-off (fx+ n1 4)))
+             (sigblk (sub disk sb-off (fx+ sb-off n2)))
+             (u1-hash (sha256 aosu1-wire))
+             (aosc-dig (sub disk 32 64))
+             (ed-seed (sha256 "CAPSTONE-KVM-V1-ED25519-RELEASE"))
+             (ml-xi (sha256 "CAPSTONE-KVM-V1-MLDSA65-RELEASE"))
+             (r-ed (crypto/ed25519-public-key ed-seed))
+             (r-ml (mldsa/mldsa-keygen 65 ml-xi))
+             (stmt (cat "AOSTS1" (bytes-byte 0) (bytes-byte 2) u1-hash))
+             (r-wctx (mldsa/mldsa-sign-deterministic 65 ml-xi stmt "AOSTS2")))
+        (cond
+          ((not (equal u1-hash aosc-dig))
+           (progn (print-err "FAIL emit-pq-fixture-header: sha256(AOSU1_wire) != AOSC.release_a") 1))
+          ((or (res/err-p r-ed) (res/err-p r-ml) (res/err-p r-wctx))
+           (progn (print-err "FAIL emit-pq-fixture-header: deterministic ML-DSA-65 keygen/sign failed") 1))
+          (t
+           (let* ((ed-pk (res/ok-val r-ed))
+                  (ml-pk (mldsa/keypair-pk (res/ok-val r-ml)))
+                  (kid (bc/bpk-key-id ed-pk ml-pk))
+                  (sig-wctx (res/ok-val r-wctx)))
+             (if (or (fx< n2 3406) (not (equal (sub sigblk 1 33) kid)))
+               (progn (print-err "FAIL emit-pq-fixture-header: SigBlock key_id != deterministic release key_id") 1)
+               (let ((hdr (cat "/* Auto-generated from real packed CAPSTONE-A64-V1 disk + deterministic release ML-DSA-65 key. */\n"
+                               "#ifndef PQ_A64_FIXTURE_H\n#define PQ_A64_FIXTURE_H\n#include <stdint.h>\n"
+                               "#define PQ_FIX_AOSU1_LEN " (str (len aosu1-wire)) "U\n"
+                               "#define PQ_FIX_SIGBLOCK_LEN " (str (len sigblk)) "U\n"
+                               (c-u8-array "PQ_FIX_ML_PK" ml-pk)
+                               (c-u8-array "PQ_FIX_KEY_ID" kid)
+                               (c-u8-array "PQ_FIX_AOSU1_HASH" u1-hash)
+                               (c-u8-array "PQ_FIX_AOSU1_WIRE" aosu1-wire)
+                               (c-u8-array "PQ_FIX_SIGBLOCK" sigblk)
+                               (c-u8-array "PQ_FIX_SIG_WRONG_CTX" sig-wctx)
+                               "#endif\n")))
+                 (write-file out-h hdr)
+                 0)))))))))
+
+;; Compiles each source in srcs with -DA64_USER_UNIT_TEST and extra flags into u-dir.
+(def- compile-unit-objs ((clang str) (u-dir str) (srcs (list str)) (extra (list str))) -> i64 (!fs-ro !fs !io !exec)
   (if (null srcs) 0
     (let* ((f (car srcs))
            (rc (compile-a64-obj clang (cat "examples/alien_os/unified_a64/" f)
-                                (cat u-dir "/" f ".o") (list "-DA64_USER_UNIT_TEST"))))
-      (if (not (fx= rc 0)) rc (compile-unit-objs clang u-dir (cdr srcs))))))
+                                (cat u-dir "/" f ".o")
+                                (cons "-DA64_USER_UNIT_TEST" extra))))
+      (if (not (fx= rc 0)) rc (compile-unit-objs clang u-dir (cdr srcs) extra)))))
 
-;; CLI entrypoint: build_a64_user.aln --build <out_dir> [--unit-test]
+;; Compiles, links (with mldsa65-leaf.a64.S), audits, and runs the live qemu-aarch64 EL0 + C-PQ1 unit binary.
+(def- run-el0-unit-test ((clang str) (out-dir str) (pq-dir-arg str) (disk-arg str)) -> i64 (!fs-ro !fs !io !exec)
+  (let* ((u-dir (cat out-dir "/el0_unit"))
+         (_ (sh/mkdir-p u-dir))
+         (pq-dir (ensure-pq-a64-dir out-dir pq-dir-arg))
+         (disk (if (equal pq-dir "") "" (ensure-a64-disk out-dir u-dir disk-arg)))
+         (fix-h (cat u-dir "/pq_a64_fixture.h"))
+         (rc-fix (if (equal disk "") 1 (emit-pq-fixture-header disk fix-h)))
+         (pq-o (cat u-dir "/mldsa65-leaf.a64.o"))
+         (r-pq (if (fx= rc-fix 0)
+                 (sh/exec-timeout 60 nil
+                   (list clang "--target=aarch64-none-elf" "-mgeneral-regs-only"
+                         "-I" pq-dir "-c" (cat pq-dir "/mldsa65-leaf.a64.S") "-o" pq-o) "")
+                 (vec 1 "" "pq fixture emit failed"))))
+    (if (not (fx= (at r-pq 0) 0))
+      (progn (print-err (cat "FAIL assemble mldsa65-leaf.a64.S:\n" (at r-pq 2))) 1)
+      (let* ((srcs (list "user_a64_unit_test.c" "user_a64_init.c" "user_a64_blk.c"
+                         "user_a64_files.c" "user_a64_nic.c"))
+             (rc-cc (compile-unit-objs clang u-dir srcs (list "-I" u-dir "-I" pq-dir))))
+        (if (not (fx= rc-cc 0))
+          rc-cc
+          (let* ((u-elf (cat u-dir "/user_a64_unit_test.elf"))
+                 (r-ld (sh/exec-timeout 60 nil
+                         (list "./build/alien-run" "--lib-dir" "lib"
+                               "examples/alien_os/unified_a64/a64_elf_linker.aln"
+                               "--mode" "el0" "-o" u-elf
+                               (cat u-dir "/user_a64_unit_test.c.o")
+                               (cat u-dir "/user_a64_init.c.o")
+                               (cat u-dir "/user_a64_blk.c.o")
+                               (cat u-dir "/user_a64_files.c.o")
+                               (cat u-dir "/user_a64_nic.c.o")
+                               pq-o) "")))
+            (if (not (fx= (at r-ld 0) 0))
+              (progn (print-err (cat "FAIL link user_a64_unit_test.elf:\n" (at r-ld 2))) 1)
+              (let ((rc-a (audit-el0-elf u-elf "user_a64_unit_test.elf")))
+                (if (not (fx= rc-a 0))
+                  rc-a
+                  (let ((q (find-qemu-user)))
+                    (if (null q)
+                      (progn (print "[SKIP] qemu-aarch64 EL0 + C-PQ1 unit test: qemu-aarch64 not found") 0)
+                      (let* ((_ (sh/exec-timeout 15 nil (list "chmod" "+x" u-elf) ""))
+                             (rr (sh/exec-timeout 60 nil (list (car q) u-elf) "")))
+                        (if (fx= (at rr 0) 0)
+                          (progn (print (s/trim (at rr 1))) 0)
+                          (progn (print-err (cat "FAIL qemu-aarch64 user_a64_unit_test rc="
+                                                 (str (at rr 0)) "\n" (at rr 1) (at rr 2))) 1))))))))))))))
+
+;; Parses CLI flags into (out-dir do-unit unit-only pq-dir disk-path err).
+(def- parse-cli ((args (list str)) (out-dir str) (do-unit bool) (unit-only bool)
+                 (pq-dir str) (disk str)) -> (list any)
+  (cond
+    ((null args)
+     (if (equal out-dir "") (list "" nil nil "" "" "missing required --build <out_dir>")
+       (list out-dir do-unit unit-only pq-dir disk "")))
+    ((and (equal (car args) "--build") (pairp (cdr args)))
+     (parse-cli (cddr args) (cadr args) do-unit unit-only pq-dir disk))
+    ((equal (car args) "--unit-test")
+     (parse-cli (cdr args) out-dir t unit-only pq-dir disk))
+    ((equal (car args) "--unit-only")
+     (parse-cli (cdr args) out-dir t t pq-dir disk))
+    ((and (equal (car args) "--pq-dir") (pairp (cdr args)))
+     (parse-cli (cddr args) out-dir do-unit unit-only (cadr args) disk))
+    ((and (equal (car args) "--disk") (pairp (cdr args)))
+     (parse-cli (cddr args) out-dir do-unit unit-only pq-dir (cadr args)))
+    (t (list "" nil nil "" "" (cat "unknown argument: " (car args))))))
+
+;; CLI entrypoint: build_a64_user.aln --build <out_dir> [--unit-test | --unit-only] [--pq-dir <dir>] [--disk <img>]
 (def xa-cli-main () -> i64 (!fs-ro !fs !io !exec)
   (let* ((raw (cdr (sys-argv)))
          (args (if (and (not (null raw)) (equal (car raw) "--")) (cdr raw) raw))
+         (parsed (parse-cli args "" nil nil "" ""))
+         (out-dir (nth 0 parsed))
+         (do-unit (nth 1 parsed))
+         (unit-only (nth 2 parsed))
+         (pq-dir (nth 3 parsed))
+         (disk (nth 4 parsed))
+         (perr (nth 5 parsed))
          (clang (sh/which "clang")))
     (cond
-      ((or (fx< (len args) 2) (not (equal (nth 0 args) "--build")))
-       (progn (print-err "Usage: build_a64_user.aln --build <out_dir> [--unit-test]") 2))
+      ((not (equal perr ""))
+       (progn (print-err (cat "Usage: build_a64_user.aln --build <out_dir> [--unit-test|--unit-only] [--pq-dir <dir>] [--disk <img>]\n" perr)) 2))
       ((null clang)
        (progn (print-err "FAIL build_a64_user: clang not found") 1))
+      (unit-only
+       (run-el0-unit-test clang out-dir pq-dir disk))
       (t
-       (let* ((out-dir (nth 1 args))
-              (do-unit (and (fx>= (len args) 3) (equal (nth 2 args) "--unit-test")))
-              (_ (sh/mkdir-p out-dir))
+       (let* ((_ (sh/mkdir-p out-dir))
               (start-o (cat out-dir "/user_a64_start.S.o"))
               (rc-s (compile-a64-obj clang "examples/alien_os/unified_a64/user_a64_start.S" start-o nil)))
          (if (not (fx= rc-s 0))
@@ -213,4 +359,4 @@
            (let ((rc-b (build-el0-services clang out-dir (list "init" "blk" "files" "nic") start-o)))
              (if (or (not (fx= rc-b 0)) (not do-unit))
                rc-b
-               (run-el0-unit-test clang out-dir)))))))))
+               (run-el0-unit-test clang out-dir pq-dir disk)))))))))

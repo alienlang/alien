@@ -148,6 +148,13 @@
 #define AOS_ENOMEM           (-12LL)
 #define AOS_ENOSYS           (-38LL)
 #define AOS_ESTALE           (-116LL)
+#define AOS_EPQ_SIG          (-122LL)
+
+/* C-PQ1 FIPS 204 ML-DSA-65 Stage-1 verification constants (Section 2.5) */
+#define A64_MLDSA65_PK_BYTES       1952ULL
+#define A64_MLDSA65_SIG_BYTES      3309ULL
+#define A64_MLDSA65_SCRATCH_MIN    16384ULL
+#define A64_MLDSA65_SCRATCH_BYTES  65536ULL
 
 #define ST_ND                16U
 #define A64_MAX_CPUS         4U
@@ -320,6 +327,10 @@ extern int64_t cap_aosb1_node(const uint8_t *children, uint64_t clen,
                               uint8_t *out, uint64_t out_len,
                               uint8_t *scratch, uint64_t scratch_len);
 extern int64_t cap_ba_release_admit(const uint8_t *args, uint64_t args_len);
+extern int64_t cap_hybrid_sig_count(const uint8_t *args, uint64_t args_len);
+extern int64_t cap_mldsa65_verify(const uint8_t *pk, uint64_t pk_len,
+                                  const uint8_t *msg_and_sig, uint64_t total_len,
+                                  uint8_t *scratch, uint64_t scratch_len);
 extern int64_t elf_hdr_check_a64(const uint8_t *img, uint64_t img_len);
 extern int64_t a64_pte_encode(int64_t phys, int64_t flags);
 extern int64_t a64_pte_tombstone(void);
@@ -411,6 +422,9 @@ int  a64_cap_permit(const a64_dom_t *caller, uint64_t cap_handle, uint32_t req_o
 int  a64_floor_mirror_verify(const a64_floor_mirror_t *m);
 int  a64_floor_read_dual(a64_floor_state_t *out);
 int64_t a64_floor_advance_commit(uint64_t *outcome_out);
+int64_t a64_stage1_verify_hybrid_pq(const uint8_t aosu1_hash[32],
+                                    const uint8_t *sig_buf, uint64_t sig_buf_len,
+                                    uint64_t *out_n_valid);
 int  a64_capstone_stage1_verify(void);
 int64_t a64_spawn_certified_domain(uint32_t dom_id);
 int  a64_domain_reap_cut2(uint32_t slot);
@@ -433,6 +447,7 @@ extern uint64_t g_next_dom_gen;
 extern uint64_t g_boot_flags;
 extern uint32_t g_kernel_snapshot_valid;
 extern uint32_t g_stage1_dma_quarantined;
+extern uint8_t a64_pq_scratch[A64_MLDSA65_SCRATCH_BYTES];
 extern a64_el1_fault_info_t g_el1_fatal_fault;
 
 #endif /* ALIEN_OS_UNIFIED_A64_H */
