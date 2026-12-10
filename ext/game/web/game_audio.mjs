@@ -30,9 +30,10 @@ export class AlienAudioRtEngine {
     this.wasmModule = null;
     this.workletNode = null;
     this.workletReady = false;
+    this._workletInitPromise = null;
     this.workletUrl = opts.workletUrl || new URL('./game_audio_worklet.mjs', import.meta.url).href;
     this.sampleRate = 48000;
-    this.muted = false;
+    this._muted = false;
     this.enabled = false;
     this.musicEnabled = false;
     this.lastMutatorGen = 0;
@@ -81,37 +82,63 @@ export class AlienAudioRtEngine {
     };
   }
 
-  async _initWorklet() {
-    if (!this.ctx || !this.ctx.audioWorklet || !this.wasmModule || this.workletNode) return false;
-    try {
-      await this.ctx.audioWorklet.addModule(this.workletUrl);
-      const node = new AudioWorkletNode(this.ctx, 'alien-audio-rt', {
-        numberOfInputs: 0,
-        numberOfOutputs: 1,
-        outputChannelCount: [2],
-      });
-      node.port.onmessage = (ev) => {
-        if (ev.data && ev.data.type === 'ready') {
-          this.workletReady = true;
-          node.port.postMessage({ type: 'music', enabled: this.musicEnabled });
-          if (this.lastMutatorGen > 0) node.port.postMessage({ type: 'mut_gen', gen: this.lastMutatorGen });
-        }
-      };
-      node.connect(this.ctx.destination);
-      node.port.postMessage({ type: 'init', module: this.wasmModule });
-      this.workletNode = node;
-      return true;
-    } catch (_) {
-      this.workletNode = null;
-      this.workletReady = false;
-      return false;
+  _initWorklet() {
+    if (!this.ctx || !this.ctx.audioWorklet || !this.wasmModule) return Promise.resolve(false);
+    if (this.workletNode) return Promise.resolve(true);
+    if (this._workletInitPromise) return this._workletInitPromise;
+    const WorkletCtor = typeof AudioWorkletNode === 'function' ? AudioWorkletNode : globalThis.AudioWorkletNode;
+    if (typeof WorkletCtor !== 'function') return Promise.resolve(false);
+    this._workletInitPromise = (async () => {
+      try {
+        await this.ctx.audioWorklet.addModule(this.workletUrl);
+        if (this.workletNode) return true;
+        const node = new WorkletCtor(this.ctx, 'alien-audio-rt', {
+          numberOfInputs: 0,
+          numberOfOutputs: 1,
+          outputChannelCount: [2],
+        });
+        node.port.onmessage = (ev) => {
+          if (ev.data && ev.data.type === 'ready') {
+            this.workletReady = true;
+            node.port.postMessage({ type: 'gain', value: this.muted ? 0 : 0.42 });
+            node.port.postMessage({ type: 'music', enabled: !this.muted && this.musicEnabled });
+            if (this.lastMutatorGen > 0) node.port.postMessage({ type: 'mut_gen', gen: this.lastMutatorGen });
+          }
+        };
+        node.connect(this.ctx.destination);
+        node.port.postMessage({ type: 'init', module: this.wasmModule });
+        this.workletNode = node;
+        return true;
+      } catch (_) {
+        this.workletNode = null;
+        this.workletReady = false;
+        return false;
+      } finally {
+        this._workletInitPromise = null;
+      }
+    })();
+    return this._workletInitPromise;
+  }
+
+  // Every page toggles `audio.muted` directly, so the property itself keeps the worklet's gain and music in sync
+  // (the 'ready' handler posts gain 0 while muted; without this a later unmute would leave the worklet silent).
+  get muted() { return this._muted; }
+  set muted(on) { this.setMuted(on); }
+
+  setMuted(on) {
+    this._muted = !!on;
+    if (this.workletNode) {
+      try {
+        this.workletNode.port.postMessage({ type: 'gain', value: this.muted ? 0 : 0.42 });
+        this.workletNode.port.postMessage({ type: 'music', enabled: !this.muted && this.musicEnabled });
+      } catch (_) {}
     }
   }
 
   setMusicEnabled(on) {
     this.musicEnabled = !!on;
     if (this.workletNode) {
-      try { this.workletNode.port.postMessage({ type: 'music', enabled: this.musicEnabled }); } catch (_) {}
+      try { this.workletNode.port.postMessage({ type: 'music', enabled: !this.muted && this.musicEnabled }); } catch (_) {}
     }
   }
 
