@@ -1232,6 +1232,7 @@
     (print "  -O2, --O2                 Release optimization tier (leaf loops, peel inline, escape, FBIP, O2 peephole)")
     (print "  -g, --debug-info          Add DWARF debug info, unwind tables and symbols (x86-64/AArch64 Linux, Apple Mach-O, wasm32); docs/DEBUG-INFO.md")
     (print "  --debug-prefix-map O=N    With -g, write source paths under O as under N (repeatable; O may be relative)")
+    (print "  --diag-format=FMT         Diagnostic format: rich (source snippets + carets, default) or plain (also ALIEN_DIAG_PLAIN=1)")
     (print "  --profile                 Compile instrumented ELF64 and pass --profile on run")
     (print "  --profile-json            Compile instrumented ELF64 and pass --profile-json on run")
     (print "  --trace <fn>              Trace function calls (or \"*\") during compiled execution")
@@ -1338,6 +1339,18 @@
   (if (or (equal val "fast") (equal val "off"))
     (xac-parse-args-loop rest (put opts "fp-contract" val))
     (cons nil (cat "invalid --fp-contract value: " val " (expected fast or off)"))))
+
+;; Validate and store `--diag-format=rich|plain` into opts.
+(def xac-set-diag-format ((val str) (rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)
+  (if (or (equal val "rich") (equal val "plain"))
+    (xac-parse-args-loop rest (put opts "diag-format" val))
+    (cons nil (cat "invalid --diag-format value: " val " (expected rich or plain)"))))
+
+;; Consume and validate `--diag-format <rich|plain>`.
+(def xac-take-diag-format ((rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)
+  (if (null rest)
+    (cons nil "missing value for --diag-format")
+    (xac-set-diag-format (car rest) (cdr rest) opts)))
 
 ;; Validate and store a --runtime value ("stock" or "acr") into opts.
 (def xac-set-runtime ((val str) (rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)
@@ -1804,6 +1817,8 @@
         ((equal a "--runtime") (xac-take-runtime rest opts))
         ((xac-starts-with-p a "--runtime=") (xac-set-runtime (sub a 10 (len a)) rest opts))
         ((xac-starts-with-p a "--fp-contract=") (xac-set-fp-contract (sub a 14 (len a)) rest opts))
+        ((equal a "--diag-format") (xac-take-diag-format rest opts))
+        ((xac-starts-with-p a "--diag-format=") (xac-set-diag-format (sub a 14 (len a)) rest opts))
         ((equal a "--acr-workers") (xac-take-acr-workers rest opts))
         ((xac-starts-with-p a "--acr-workers=") (xac-set-acr-workers (sub a 14 (len a)) rest opts))
         ((equal a "--target") (xac-take-target rest opts))

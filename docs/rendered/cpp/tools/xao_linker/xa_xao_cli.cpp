@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 57 fns, 0 structs | 36 effectful]
+// [Alien pure view (cpp) | 58 fns, 0 structs | 36 effectful]
 // effects: sys-exec=21
 
 #include <any>
@@ -584,7 +584,7 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
         if (al_truthy(ntgt)) {
           return xal_parse_cli(al_tail(rem), al_put(opts, int64_t{8}, ntgt));
         } else {
-          return std::make_tuple(nullptr, al_cat("Invalid --target (expected x86_64-linux, aarch64-linux, or aarch64-apple-darwin): ", al_head(rem)));
+          return std::make_tuple(nullptr, al_cat("Invalid --target (expected x86_64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, or x86_64-pc-windows-msvc): ", al_head(rem)));
         }
       }
     } else if (al_equal(flag, "--workers")) {
@@ -765,13 +765,25 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
   }
 }
 
-/// Print pretty-printed JSON build statistics (honest Mach-O fields for Darwin, ELF/XAO fields for Linux).
+/// True when `tgt` uses the archive/object-cache build summary schema (Darwin, iOS, iOS-Sim, Win64).
+// local
+[[nodiscard]] bool xal_ext_summary_target_p(std::string tgt) {
+  return (al_equal(tgt, "aarch64-apple-darwin") ||
+    al_equal(tgt, "aarch64-apple-ios") ||
+    al_equal(tgt, "aarch64-apple-ios-sim") ||
+    al_equal(tgt, "x86_64-pc-windows-msvc"));
+}
+
+/// Print pretty-printed JSON build statistics (object/archive fields for Apple/Win64, ELF/XAO fields for Linux).
 // effects: !io
 [[nodiscard]] AlVal xal_print_build_json(std::vector<AlVal> st) {
-  if (al_equal(al_vec_get_or(st, int64_t{25}, ""), "aarch64-apple-darwin")) {
+  const auto tgt = al_vec_get_or(st, int64_t{25}, "");
+  if (xal_ext_summary_target_p(tgt)) {
     return al_print(al_bytes_concat(al_list(
       "{\n",
-      "  \"target\": \"aarch64-apple-darwin\",\n",
+      "  \"target\": ",
+      xal_json_str(tgt),
+      ",\n",
       "  \"out_path\": ",
       xal_json_str(al_at_c<0>(st)),
       ",\n",
@@ -905,7 +917,7 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
 /// Print a concise single-line human-readable build summary with size, cache hits, and stage timings.
 // effects: !io
 [[nodiscard]] AlVal xal_print_build_text(std::vector<AlVal> st) {
-  if (al_equal(al_vec_get_or(st, int64_t{25}, ""), "aarch64-apple-darwin")) {
+  if (xal_ext_summary_target_p(al_vec_get_or(st, int64_t{25}, ""))) {
     return al_print(al_bytes_concat(al_list(
       "Built ",
       al_at_c<0>(st),

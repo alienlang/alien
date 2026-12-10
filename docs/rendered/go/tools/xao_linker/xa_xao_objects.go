@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 244 fns, 0 structs | 37 effectful]
+// [Alien pure view (go) | 245 fns, 0 structs | 37 effectful]
 // effects: sys-exec=6, spawn=1
 package alien
 
@@ -4268,17 +4268,30 @@ func xalMachoEnsureObj(topoIdxs []int64, fvec []any, orderedHashes XalStrList, s
 	}
 }
 
-// Validate Darwin `.darwin-link.json` sidecar path against symlinks, directories, cache aliasing, and input aliasing.
+// Human-readable label for a link-plan sidecar path based on its target suffix.
+// local
+func xalPlanLabel(planP string) string {
+	if (stringFind(planP, ".win64-link.json", 0) >= 0) {
+		return "Win64 link plan"
+	} else if (stringFind(planP, ".ios-link.json", 0) >= 0) {
+		return "iOS link plan"
+	} else {
+		return "Darwin link plan"
+	}
+}
+
+// Validate link-plan sidecar path against symlinks, directories, cache aliasing, and input aliasing.
 // local
 // !caps: (!fs-ro !exec !try)
 func xalMachoPlanSafeErr(planP string, cacheDir string, keyPath any, stagingDir any, compilerLabel string, manifestPath string, userPaths XalStrList) any {
+	lbl := xalPlanLabel(planP)
 	if alTruthy(xalLstatSymlinkP(planP)) {
-		return alCat("Refusing symlinked Darwin link plan output: ", planP)
+		return alCat("Refusing symlinked ", lbl, " output: ", planP)
 	} else if alTruthy(func() any {
 		st := xalLstatOrErr(planP)
 		return alAnd(pairp(st), func() any { return nth(3, st) })
 	}()) {
-		return alCat("Darwin link plan output is a directory: ", planP)
+		return alCat(lbl, " output is a directory: ", planP)
 	} else {
 		calias, cerr := xalOutputCacheAlias(planP, cacheDir, keyPath, nil, stagingDir)
 		if alTruthy(cerr) {
@@ -4290,7 +4303,7 @@ func xalMachoPlanSafeErr(planP string, cacheDir string, keyPath any, stagingDir 
 			if alTruthy(ierr) {
 				return ierr
 			} else if alTruthy(ialias) {
-				return alCat("Darwin link plan output aliases a build input: ", ialias)
+				return alCat(lbl, " output aliases a build input: ", ialias)
 			} else {
 				return nil
 			}
@@ -4298,11 +4311,12 @@ func xalMachoPlanSafeErr(planP string, cacheDir string, keyPath any, stagingDir 
 	}
 }
 
-// Publish Mach-O archive `out-path` and sidecar `plan-p` (each by rename) from a private mode-0700 staging directory, or
+// Publish archive `out-path` and sidecar `plan-p` (each by rename) from a private mode-0700 staging directory, or
 // from temp names inside the preflight-verified private output directory ('priv, zero forks, like xal-publish-elf-with-stage).
 // local
 // !caps: (!io !fs !exec !try)
 func xalMachoPublishPair(outPath string, arBytes string, planP string, planJson string, stageInfo any) any {
+	lbl := xalPlanLabel(planP)
 	haveStage := alAnd(stageInfo, func() any { return alEq(alAt(stageInfo, 0), alSym("stage")) })
 	priv := alAnd(stageInfo, func() any { return alEq(alAt(stageInfo, 0), alSym("priv")) })
 	stRes := func() any {
@@ -4344,13 +4358,13 @@ func xalMachoPublishPair(outPath string, arBytes string, planP string, planJson 
 		}()
 		err := func() any {
 			if (!(alEq(alAt(wAr, 0), alSym("ok")) && alTruthy(alAt(wAr, 1)))) {
-				return alCat("Cannot write Mach-O archive: ", outPath)
+				return alCat("Cannot write archive: ", outPath)
 			} else if (!(alEq(alAt(wPl, 0), alSym("ok")) && alTruthy(alAt(wPl, 1)))) {
-				return alCat("Cannot write Darwin link plan: ", planP)
+				return alCat("Cannot write ", lbl, ": ", planP)
 			} else if (!(alTruthy(sysRename(arTmp, arDst)))) {
-				return alCat("Cannot publish Mach-O archive: ", outPath)
+				return alCat("Cannot publish archive: ", outPath)
 			} else if (!(alTruthy(sysRename(plTmp, plDst)))) {
-				return alCat("Cannot publish Darwin link plan: ", planP)
+				return alCat("Cannot publish ", lbl, ": ", planP)
 			} else {
 				return nil
 			}

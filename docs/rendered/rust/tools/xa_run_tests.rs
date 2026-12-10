@@ -3155,6 +3155,13 @@ fn xrt_wave1_core_jobs(repo: Val, need_cd: Val, wd: Val, self_exe: Val, script_p
             xrt_aln_script(repo, "tests/compiler/p4_modcache_macho_test.aln", None),
             env_s
         ]),
+        xrt_mk_job(sym("temp-cmd"), "p5-diag-macro-link", "", vec![
+            repo,
+            need_cd,
+            "p5t4",
+            xrt_aln_script(repo, "tests/compiler/p5_diag_macro_link_test.aln", None),
+            env_s
+        ]),
         xrt_mk_job(sym("temp-cmd"), "o2-licm-loopsroa-soundness", "", vec![
             repo,
             need_cd,
