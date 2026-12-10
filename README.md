@@ -61,7 +61,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#4-games-aliengames">4. Games (AlienGames)</a></strong> (<a href="docs/ALIEN-GAMES-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/games/">Live Arcade</a> · <a href="docs/assets/alien-games-showcase.gif">Live GIF</a>)<br>
       • A pure, deterministic 2D &amp; 3D Wasm32 &amp; mobile game SDK with sub-frame live coding.<br>
-      • <strong>1.12x</strong> Go Wasm on 6.5k entities, <strong>20.5x</strong> smaller Wasm than Go, <strong>2.14 ms</strong> live edits, <strong>40</strong> public Lean proofs.
+      • <strong>1.08x</strong> JS &amp; <strong>1.61x</strong> Go Wasm on 6.5k entities, <strong>22.4x</strong> smaller Wasm than Go, <strong>2.82 ms</strong> live edits, <strong>50</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -310,7 +310,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
   - **2.79x** faster GPT-2 decode on CPU
 - **Pure models to PTX, Metal & Vulkan + machine-checked safety:**
   - Pure `nn`, higher-order `autograd`, `.safetensors`, LoRA/QLoRA, DDP/FSDP/TP, Metal/Vulkan, and **1,380** direct zero-spill PTX kernels
-  - **352** Lean 4 GPU/ML proofs (**209** extracted + **143** hand-modeled, **0 `sorry`**; [Verification](docs/ML-GUIDE.md#m8-full-stack-verifiability-and-turnkey-proof-certificates))
+  - **352** Lean 4 GPU/ML proofs (**209** extracted + **143** hand-modeled, **0 `sorry`**; [Verification](docs/ML-GUIDE.md#full-stack-verifiability-and-turnkey-proof-certificates))
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-a100-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-a100-1-light.svg"><img src="docs/assets/bench/ml-a100-1-light.svg" alt="Alien-ML A100-80GB: Decode B=1 (ms/tok)" width="390"></picture>
@@ -366,7 +366,7 @@ def loss_and_grads(params, x, target):
 ```
 
 **Deep links:** [60-Second Quickstart](docs/ML-GUIDE.md#60-second-quickstart) · [PyTorch Developers](docs/ML-GUIDE.md#track-1-for-pytorch-developers) · [GPU Kernel Hackers](docs/ML-GUIDE.md#track-2-for-gpu-kernel-hackers) ·
-[Distributed Training](docs/ML-GUIDE.md#track-3-for-distributed-systems-engineers) · [Verification & Caught Bugs](docs/ML-GUIDE.md#m8-full-stack-verifiability-and-turnkey-proof-certificates) ·
+[Distributed Training](docs/ML-GUIDE.md#track-3-for-distributed-systems-engineers) · [Verification & Caught Bugs](docs/ML-GUIDE.md#full-stack-verifiability-and-turnkey-proof-certificates) ·
 [Quantized Inference](docs/ML-GUIDE.md#measured-cpu-benchmarks-amd-epyc-genoa-avx-512f) · [CPU ANN](docs/ML-ANN.md)
 
 ---
@@ -1137,8 +1137,8 @@ make check        # Full gate: test + examples + formal proof verification
 - **[AlienWeb User Guide](docs/ALIEN-WEB-GUIDE.md):** Native HTTP/1.1, TLS 1.3 + HTTP/2, `ALNR` v1 RPC, `SafeHtml`, WebSockets/SSE, `wasm32` RPC, and live CDC.
 - **[AlienMVC User Guide](docs/ALIEN-MVC-GUIDE.md):** Compile-time MVC (`lib/mvc/`, 58 modules) across Web, AlienTouch, Desktop, and AlienOS (143 Lean proofs).
 - **[AlienTouch Guide](docs/TOUCH.md):** Native iOS UIKit, Android View, and Web/PWA UI (`lib/touch/`), `AMBC v1` hot reload, AOT, and [`AlienPic`](examples/alienpic/README.md).
-- **[AlienAudio DSP Guide](docs/AUDIO-DSP.md):** Zero-alloc real-time audio DSP (`lib/audio_rt/`), freestanding C11, direct AArch64 NEON, Wasm32 SIMD128, WebRTC-parity voice stack (**7.05x** faster than WebRTC 1.3 AEC3), `217` Lean proofs, [Live DSP Studio](https://alienlang.github.io/alien/audio/), and [Showcase GIF](docs/assets/alien-audio-dsp-showcase.gif).
-- **[AlienGames User Guide](docs/ALIEN-GAMES-GUIDE.md):** Deterministic 2D & 3D Wasm32 & iOS/Android game SDK (`lib/game/`), zero-import `44.4 KiB` gz9 live compiler (`2.14 ms` p50 hot-reload), `20.5x` smaller Wasm than Go, `40` public Lean proofs, and [Live 7-Game Showcase](https://alienlang.github.io/alien/games/).
+- **[AlienAudio DSP Guide](docs/AUDIO-DSP.md):** Zero-alloc real-time audio DSP (`lib/audio_rt/`), freestanding C11, direct AArch64 NEON, Wasm32 SIMD128, WebRTC-parity voice stack (**7.05x** faster than WebRTC 1.3 AEC3), `217` Lean proofs, [DSP Studio source](examples/audio_rt/studio/), and [Showcase GIF](docs/assets/alien-audio-dsp-showcase.gif).
+- **[AlienGames User Guide](docs/ALIEN-GAMES-GUIDE.md):** Deterministic 2D & 3D Wasm32 & iOS/Android game SDK (`lib/game/`), zero-import `42.9 KiB` gz9 live compiler (`2.82 ms` p50 hot-reload), `22.4x` smaller Wasm than Go, `50` public Lean proofs, and [Live 7-Game Showcase](https://alienlang.github.io/alien/games/).
 - **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md):** Capability-isolated AML & Legacy browser (`lib/browser/`, 77 modules; [Design](docs/ALIEN-BROWSER-DESIGN.md)), CSS 2D Grid/scroll/transforms/filters, Async JS-DOM + `CAP_CANVAS` 2D, OPFS persistence, ADMC v2 3-table Merkle sync, Pike VM RegExp, `507 KiB` cold Wasm32, and 683 Lean proofs.
 - **[Alien-ML User Guide](docs/ML-GUIDE.md):** Pure `nn`/`autograd`, direct PTX 7.x & `deftile` GPU kernels, DDP/FSDP/TP training, quantized serving, and 352 proofs.
 - **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md):** AlienQL lakehouse (`lib/dw/`), `io_uring` Parquet, `AlienDW-Lite` Wasm, GPU kernels, and Lean proofs.
