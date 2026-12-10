@@ -18,6 +18,7 @@ os_net_core_t1
 os_net_core_v2
 os_net_dns
 os_net_entropy_hal
+os_net_ipv6
 os_net_l2l3
 os_net_native_core
 os_net_native_loop

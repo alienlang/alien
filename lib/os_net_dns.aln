@@ -1,6 +1,7 @@
 ;;; lib/os_net_dns.aln -- Pure AlienNet DNS resolver query builder, response validator and classifier.
 ;;;
-;;; Pure (--caps none --strict-types), importing only dns, os_net_abi, os_net_access, and result.
+;;; Pure (--caps none --strict-types), importing only dns, os_net_abi, os_net_access,
+;;; os_net_core_state, os_net_core_route, and result.
 ;;; Specification: docs/ALIEN-OS-NETWORKING-DESIGN.md sections 2.3, 5.3, 5.4, 11 and Appendix A.3.
 
 (module os_net_dns
@@ -639,32 +640,38 @@
            (match aaaa-out
              ((DnsAnsPositive _fn _as _t _ct _h) (res/Err (abi/net-err-proto)))
              (_ (res/Err "ERR_ENOENT"))))
-          ((DnsAnsNoData _fn4)
+          ((DnsAnsNoData fn4)
            (match aaaa-out
              ((DnsAnsPositive fn6 as6 t6 ct6 h6)
-              (let ((uz (check-union-uniform-loop as6 is-native ks ifcs -1 cap-zones cap-sinks untrusted lo-dev)))
-                (if (fx<= uz 0)
-                  (res/Err "ERR_RIGHTS")
-                  (res/Ok (make-dnsdualvalidated fn6 as6 uz t6 ct6 h6)))))
+              (if (not (equal fn4 fn6))
+                (res/Err (abi/net-err-proto))
+                (let ((uz (check-union-uniform-loop as6 is-native ks ifcs -1 cap-zones cap-sinks untrusted lo-dev)))
+                  (if (fx<= uz 0)
+                    (res/Err "ERR_RIGHTS")
+                    (res/Ok (make-dnsdualvalidated fn6 as6 uz t6 ct6 h6))))))
              (_ (res/Err "ERR_ENOENT"))))
           ((DnsAnsPositive fn4 as4 t4 ct4 h4)
            (match aaaa-out
              ((DnsAnsNxDomain) (res/Err (abi/net-err-proto)))
-             ((DnsAnsNoData _fn6)
-              (let ((uz (check-union-uniform-loop as4 is-native ks ifcs -1 cap-zones cap-sinks untrusted lo-dev)))
-                (if (fx<= uz 0)
-                  (res/Err "ERR_RIGHTS")
-                  (res/Ok (make-dnsdualvalidated fn4 as4 uz t4 ct4 h4)))))
-             ((DnsAnsPositive _fn6 as6 t6 _ct6 h6)
-              (let* ((combined (append as4 as6))
-                     (eff-ttl (if (fx< t4 t6) t4 t6))
-                     (max-hops (if (fx> h4 h6) h4 h6))
-                     (uz (check-union-uniform-loop combined is-native ks ifcs -1
-                                                   cap-zones cap-sinks untrusted lo-dev)))
-                (if (fx<= uz 0)
-                  (res/Err "ERR_RIGHTS")
-                  (res/Ok (make-dnsdualvalidated fn4 combined uz eff-ttl
-                                                 (os-net-dns-cache-ttl eff-ttl) max-hops)))))))))))
+             ((DnsAnsNoData fn6)
+              (if (not (equal fn4 fn6))
+                (res/Err (abi/net-err-proto))
+                (let ((uz (check-union-uniform-loop as4 is-native ks ifcs -1 cap-zones cap-sinks untrusted lo-dev)))
+                  (if (fx<= uz 0)
+                    (res/Err "ERR_RIGHTS")
+                    (res/Ok (make-dnsdualvalidated fn4 as4 uz t4 ct4 h4))))))
+             ((DnsAnsPositive fn6 as6 t6 _ct6 h6)
+              (if (not (equal fn4 fn6))
+                (res/Err (abi/net-err-proto))
+                (let* ((combined (append as4 as6))
+                       (eff-ttl (if (fx< t4 t6) t4 t6))
+                       (max-hops (if (fx> h4 h6) h4 h6))
+                       (uz (check-union-uniform-loop combined is-native ks ifcs -1
+                                                     cap-zones cap-sinks untrusted lo-dev)))
+                  (if (fx<= uz 0)
+                    (res/Err "ERR_RIGHTS")
+                    (res/Ok (make-dnsdualvalidated fn4 combined uz eff-ttl
+                                                   (os-net-dns-cache-ttl eff-ttl) max-hops))))))))))))
 
   ;; Validate and enforce the joint A + AAAA DoH union verdict (host backend, v2 Section 4.2).
   (def os-net-dns-resolve-dual-doh ((wire-a str) (wire-aaaa str) (qname str)
@@ -710,4 +717,4 @@
       ((not (fx= resolver-family 6)) nil)
       ((and (not is-native) is-doh) nil)
       (is-native (any-ifc-v6-p (map-keys ifcs) ifcs))
-      (t t))))
+      (t nil))))
