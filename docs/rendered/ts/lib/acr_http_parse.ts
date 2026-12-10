@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 128 fns, 4 structs | 37 effectful]
+// [Alien pure view (ts) | 134 fns, 4 structs | 37 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 type AlRecord<T> = ReadonlyMap<symbol, T[keyof T]>;
@@ -71,7 +71,7 @@ import * as tls from "./acr_tls";
 import * as acr_http_tls_buf from "./acr_http_tls_buf";
 
 export namespace acr_http_parse {
-  // export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, repeat-http-request, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked, dlsrc, dlfd, dltls, dlres, make-dlres, dlres-tag, dlres-data, dlres-rest, dlres-src, dl-left-ms, read-header-range-dl, read-exact-loop-dl, read-line-crlf-dl, read-chunked-loop-dl, read-chunked-trailers-dl, read-until-eof-dl
+  // export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, repeat-http-request, deltamemo, http-intern-method, http-no-ctl-p, http-trim-left, http-trim-right, http-common-prefix-len, try-delta-step, make-prev-req, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked, dlsrc, dlfd, dltls, dlres, make-dlres, dlres-tag, dlres-data, dlres-rest, dlres-src, dl-left-ms, read-header-range-dl, read-exact-loop-dl, read-line-crlf-dl, read-chunked-loop-dl, read-chunked-trailers-dl, read-until-eof-dl
 
   /** Parsed HTTP/1.1 header map: lowercase field names mapped to a string or (for repeated Set-Cookie) a list. */
   export type HttpHeaders = ReadonlyMap<string, string | readonly string[]>;
@@ -252,6 +252,54 @@ export namespace acr_http_parse {
       return null;
     } else {
       return noCtlLoop(s, al_wrap((i + 1n)), n);
+    }
+  }
+
+  /** Fast OWS left trim: skips the common single SP followed by a non-OWS byte without entering the loop. */
+  // local
+  function fastTrimLeft(s: string, lo: bigint, hi: bigint): bigint {
+    const lo1 = (((lo < hi) && (al_at(s, lo) === 32n)) ? al_wrap((lo + 1n)) : lo);
+    if (((lo1 < hi) && (al_at(s, lo1) <= 32n))) {
+      return trimLeftIdx(s, lo1, hi);
+    } else {
+      return lo1;
+    }
+  }
+
+  /** Fast OWS right trim: checks the last byte before entering the loop. */
+  // local
+  function fastTrimRight(s: string, lo: bigint, hi: bigint): bigint {
+    if (((hi > lo) && (al_at(s, al_wrap((hi - 1n))) <= 32n))) {
+      return trimRightIdx(s, lo, hi);
+    } else {
+      return hi;
+    }
+  }
+
+  /**
+   * Fast zero-loop RFC 9112 field-value CTL check over s[lo..hi): 1-2 SWAR 7-byte visible-ASCII tests cover
+   * lengths 0..14 inline (falling back to no-ctl-loop for HTAB, obs-text, CTLs, or longer values).
+   */
+  // local
+  function fastNoCtlP(s: string, lo: bigint, hi: bigint): boolean {
+    const vlen = al_wrap((hi - lo));
+    if ((vlen <= 0n)) {
+      return true;
+    } else if ((vlen <= 7n)) {
+      if (((hi >= 7n) && al_truthy(visibleAsciiWordP(bytesU56At(s, al_wrap((hi - 7n))))))) {
+        return true;
+      } else {
+        return noCtlLoop(s, lo, hi);
+      }
+    } else if ((vlen <= 14n)) {
+      if ((al_truthy(visibleAsciiWordP(bytesU56At(s, lo))) &&
+        al_truthy(visibleAsciiWordP(bytesU56At(s, al_wrap((hi - 7n))))))) {
+        return true;
+      } else {
+        return noCtlLoop(s, lo, hi);
+      }
+    } else {
+      return noCtlLoop(s, lo, hi);
     }
   }
 
@@ -621,7 +669,27 @@ export namespace acr_http_parse {
       }
       case 6n:
       {
-        return ciNameMatch(raw, lo, "accept");
+        const b = (al_at(raw, lo) | 32n);
+        if ((b === 97n)) {
+          return ciNameMatch(raw, lo, "accept");
+        } else if ((b === 99n)) {
+          return ciNameMatch(raw, lo, "cookie");
+        } else if ((b === 111n)) {
+          return ciNameMatch(raw, lo, "origin");
+        } else {
+          return null;
+        }
+      }
+      case 7n:
+      {
+        const b = (al_at(raw, lo) | 32n);
+        if ((b === 114n)) {
+          return ciNameMatch(raw, lo, "referer");
+        } else if ((b === 117n)) {
+          return ciNameMatch(raw, lo, "upgrade");
+        } else {
+          return null;
+        }
       }
       case 10n:
       {
@@ -638,7 +706,25 @@ export namespace acr_http_parse {
       }
       case 12n:
       {
-        return ciNameMatch(raw, lo, "content-type");
+        const b = (al_at(raw, lo) | 32n);
+        if ((b === 99n)) {
+          return ciNameMatch(raw, lo, "content-type");
+        } else if ((b === 120n)) {
+          return ciNameMatch(raw, lo, "x-request-id");
+        } else {
+          return null;
+        }
+      }
+      case 13n:
+      {
+        const b = (al_at(raw, lo) | 32n);
+        if ((b === 97n)) {
+          return ciNameMatch(raw, lo, "authorization");
+        } else if ((b === 99n)) {
+          return ciNameMatch(raw, lo, "cache-control");
+        } else {
+          return null;
+        }
       }
       case 14n:
       {
@@ -646,7 +732,14 @@ export namespace acr_http_parse {
       }
       case 15n:
       {
-        return ciNameMatch(raw, lo, "accept-encoding");
+        const b = (al_at(raw, lo) | 32n);
+        if ((b === 97n)) {
+          return ciNameMatch(raw, lo, "accept-encoding");
+        } else if ((b === 120n)) {
+          return ciNameMatch(raw, lo, "x-forwarded-for");
+        } else {
+          return null;
+        }
       }
       case 17n:
       {
@@ -853,12 +946,16 @@ export namespace acr_http_parse {
       } else {
         const colon = bytesFindByte(raw, pos, 58n);
         const k = (((colon > pos) && (colon < eol)) ? parseHeaderName(raw, pos, colon) : null);
-        if (((k === null) || (!(al_truthy(noCtlLoop(raw, al_wrap((colon + 1n)), eol)))))) {
+        if (((k === null) || (!(al_truthy(fastNoCtlP(raw, al_wrap((colon + 1n)), eol)))))) {
           return null;
         } else {
-          const vlo = trimLeftIdx(raw, al_wrap((colon + 1n)), eol);
-          const vhi = trimRightIdx(raw, vlo, eol);
-          const v = ((vlo < vhi) ? al_sub(raw, vlo, vhi) : "");
+          const vlo = fastTrimLeft(raw, al_wrap((colon + 1n)), eol);
+          const vhi = fastTrimRight(raw, vlo, eol);
+          const v = ((vlo >= vhi) ? "" : ((al_equal(k, "connection") &&
+            (al_wrap((vhi - vlo)) === 10n) &&
+            al_truthy(stringEqAt(raw, vlo, "keep-alive"))) ? "keep-alive" : ((al_equal(k, "connection") &&
+            (al_wrap((vhi - vlo)) === 5n) &&
+            al_truthy(stringEqAt(raw, vlo, "close"))) ? "close" : al_sub(raw, vlo, vhi))));
           if (((acc.get(k) ?? null) === null)) {
             return parseHeadersLoop(raw, nextPos, n, mapPut(acc, k, v), dups, rejectDupHost);
           } else if ((al_truthy(rejectDupHost) && al_equal(k, "host"))) {
@@ -889,6 +986,43 @@ export namespace acr_http_parse {
     } else {
       return al_sub(raw, lo, hi);
     }
+  }
+
+  /** Returns the canonical static string for common HTTP methods so router dispatch matches by pointer identity. */
+  export function httpInternMethod(m: string): string {
+    if (al_equal(m, "GET")) {
+      return "GET";
+    } else if (al_equal(m, "POST")) {
+      return "POST";
+    } else if (al_equal(m, "HEAD")) {
+      return "HEAD";
+    } else if (al_equal(m, "PUT")) {
+      return "PUT";
+    } else if (al_equal(m, "DELETE")) {
+      return "DELETE";
+    } else {
+      return m;
+    }
+  }
+
+  /** Exported exact RFC 9112 CTL check over s[lo..hi) (cold fallback when inline SWAR check sees non-visible bytes). */
+  export function httpNoCtlP(s: string, lo: bigint, hi: bigint): boolean {
+    return noCtlLoop(s, lo, hi);
+  }
+
+  /** Exported OWS left trim over s[lo..hi) (cold fallback for multi-space or HTAB values). */
+  export function httpTrimLeft(s: string, lo: bigint, hi: bigint): bigint {
+    return trimLeftIdx(s, lo, hi);
+  }
+
+  /** Exported OWS right trim over s[lo..hi) (cold fallback for trailing OWS values). */
+  export function httpTrimRight(s: string, lo: bigint, hi: bigint): bigint {
+    return trimRightIdx(s, lo, hi);
+  }
+
+  /** Exported common prefix length over a[i..n) and b[i..n) (cold fallback when last byte of varied value matches). */
+  export function httpCommonPrefixLen(a: string, b: string, i: bigint, n: bigint): bigint {
+    return commonPrefixLen(a, b, i, n);
   }
 
   /** Returns a canonical static HTTP version string when raw[lo..hi) matches HTTP/1.1 or HTTP/1.0. */
@@ -957,12 +1091,12 @@ export namespace acr_http_parse {
 
   /**
    * The fixed-width HTTP version places the second space without scanning the target twice.
-   * GET/HEAD prove their method token by matching the literal; other methods still need validation.
+   * Common methods prove their token by matching the literal; other methods still need validation.
    * old-path and old-query are the previous request's target parts ("" when none), reused when repeated.
    */
   // local
   function parseRequestLineRange(raw: string, start: bigint, n: bigint, oldPath: string, oldQuery: string): ReqLine {
-    const known = (al_truthy(stringEqAt(raw, start, "GET ")) ? "GET" : (al_truthy(stringEqAt(raw, start, "HEAD ")) ? "HEAD" : null));
+    const known = (al_truthy(stringEqAt(raw, start, "GET ")) ? "GET" : (al_truthy(stringEqAt(raw, start, "POST ")) ? "POST" : (al_truthy(stringEqAt(raw, start, "HEAD ")) ? "HEAD" : (al_truthy(stringEqAt(raw, start, "PUT ")) ? "PUT" : null))));
     const sp1 = ((known === null) ? bytesFindByte(raw, start, 32n) : al_wrap((start + al_len(known))));
     const tlo = al_wrap((sp1 + 1n));
     const sp2 = al_wrap((n - 9n));
@@ -982,7 +1116,22 @@ export namespace acr_http_parse {
           ((known === null) ? internMethod(raw, start, sp1) : known),
           reuseRange(raw, tlo, qidx, oldPath),
           ((qidx === sp2) ? "" : reuseRange(raw, al_wrap((qidx + 1n)), sp2, oldQuery)),
-          internVersion(raw, al_wrap((sp2 + 1n)), n)
+          (() => {
+            switch (al_at(raw, al_wrap((n - 1n)))) {
+              case 49n:
+              {
+                return "HTTP/1.1";
+              }
+              case 48n:
+              {
+                return "HTTP/1.0";
+              }
+              default:
+              {
+                return al_sub(raw, al_wrap((sp2 + 1n)), n);
+              }
+            }
+          })()
         ];
       }
     }
@@ -2385,6 +2534,9 @@ export namespace acr_http_parse {
     }
   }
 
+  /** Cached framing #(pre suf pre-len suf-len key) around one varying non-framing field value on a keep-alive connection. */
+  export type DeltaMemo = [string, string, bigint, bigint, string];
+
   /** Length of the common prefix of a and b, scanning from i up to n (at most both lengths), 7 bytes at a time. */
   // local
   function commonPrefixLen(a: string, b: string, i: bigint, n: bigint): bigint {
@@ -2480,86 +2632,13 @@ export namespace acr_http_parse {
   }
 
   /**
-   * The delta result for chunk whose field k (value bytes from vlo up to nel, all validated) is the only change to
-   * the request of rr, the previous result, with hdrs its header map and memo the bytes around the value (see
-   * TcpReq). The request is read out of rr rather than passed in, so this per-request step runs no record check of
-   * a request the parser itself built.
+   * Attempts a single non-framing field delta from w to chunk, returning (values status next-req next-hdrs next-memo).
+   * status 2 = delta matched and memoized, 0 = fall back to full strict parse.
    */
-  // local
-  function deltaResult(chunk: string, rr: TcpReq, hdrs: HttpHeaders, k: string, vlo0: bigint, nel: bigint, memo: [string, string]): TcpReq | null {
-    const req = al_at(rr, 2n);
-    const vlo = trimLeftIdx(chunk, vlo0, nel);
-    const vhi = trimRightIdx(chunk, vlo, nel);
-    if ((req === null)) {
-      return null;
-    } else {
-      return [
-        sym("ok"),
-        k,
-        mapPut(req, sym(":headers"), mapPut(hdrs, k, ((vlo < vhi) ? al_sub(chunk, vlo, vhi) : ""))),
-        chunk,
-        al_len(chunk),
-        true,
-        memo
-      ];
-    }
-  }
-
-  /**
-   * The delta result replacing the value of field k (its line in w spans colon..eol, and ends at nel in chunk) in
-   * the request of rr, or nil when k is a framing field or does not occur exactly once in w.
-   */
-  // local
-  function deltaFieldResult(chunk: string, w: string, rr: TcpReq, k: string, colon: bigint, eol: bigint, nel: bigint): TcpReq | null {
-    const req = al_at(rr, 2n);
-    const hdrs = (((req === null) || al_truthy(framingFieldP(k))) ? null : (req.get(sym(":headers")) ?? null));
-    const ovlo = trimLeftIdx(w, al_wrap((colon + 1n)), eol);
-    if (((req === null) ||
-      (hdrs === null) ||
-      (singleFieldValue(hdrs, k, w, ovlo, trimRightIdx(w, ovlo, eol)) === null))) {
-      return null;
-    } else {
-      return deltaResult(chunk, rr, hdrs, k, al_wrap((colon + 1n)), nel, cons(al_sub(chunk, 0n, al_wrap((colon + 1n))), al_sub(chunk, nel, al_len(chunk))));
-    }
-  }
-
-  /**
-   * The result for chunk when it repeats memo, the bytes of head w around the value of the field the delta of rr
-   * changed (see TcpReq), whose name, single occurrence and non-framing role that delta established: rr itself
-   * when the value bytes repeat too, else a delta result for the new, validated value. nil when memo does not hold.
-   */
-  // local
-  function memoDeltaRequest(chunk: string, w: string, rr: TcpReq, memo: [string, string]): TcpReq | null {
-    const cn = al_len(chunk);
-    const pre = memo[0];
-    const vlo = al_len(pre);
-    const nel = al_wrap((cn - al_len(memo[1])));
-    const req = al_at(rr, 2n);
-    if ((!((!(req === null)) &&
-      (cn <= 256n) &&
-      (vlo <= nel) &&
-      al_truthy(stringEqAt(chunk, nel, memo[1])) &&
-      al_truthy(stringEqAt(chunk, 0n, pre))))) {
-      return null;
-    } else if (((cn === al_len(w)) && (commonPrefixLen(chunk, w, vlo, nel) === nel))) {
-      return rr;
-    } else if (al_truthy(noCtlLoop(chunk, vlo, nel))) {
-      return deltaResult(chunk, rr, (req.get(sym(":headers")) ?? null), al_at(rr, 1n), vlo, nel, memo);
-    } else {
-      return null;
-    }
-  }
-
-  /**
-   * The result for chunk when it differs from head w, the previous reusable GET/HEAD head of result rr, only inside
-   * the value of one field line from byte p on (the common prefix). The name, colon and line ends stay put, the
-   * field occurs once and is no framing field, and the new value passes the checks of parse-headers-loop, so the
-   * request equals a full parse of chunk: only that field's value is replaced. Returns nil for any other chunk.
-   */
-  // local
-  function deltaTcpRequest(chunk: string, w: string, rr: TcpReq, p: bigint): TcpReq | null {
+  export function tryDeltaStep<V>(chunk: string, w: string, req: ReadonlyMap<string, V>, hdrs: HttpHeaders, lastKey: string): [bigint, ReadonlyMap<string, V>, HttpHeaders, DeltaMemo | null] {
     const cn = al_len(chunk);
     const wn = al_len(w);
+    const p = commonPrefixLen(chunk, w, 0n, ((cn < wn) ? cn : wn));
     const s = commonSuffixLen(w, wn, chunk, cn, 0n, al_wrap((((cn < wn) ? cn : wn) - p)));
     const rlEnd = stringFind(w, "\r\n", 0n);
     const pos = fieldLineStart(w, al_wrap((rlEnd + 2n)), p);
@@ -2571,41 +2650,60 @@ export namespace acr_http_parse {
       (colon > pos) &&
       (colon < p) &&
       (al_wrap((wn - s)) <= eol) &&
-      al_truthy(noCtlLoop(chunk, al_wrap((colon + 1n)), nel))))) {
-      return null;
+      al_truthy(fastNoCtlP(chunk, al_wrap((colon + 1n)), nel))))) {
+      return [0n, req, hdrs, null];
     } else {
-      const k = deltaFieldName(chunk, pos, colon, al_at(rr, 1n));
-      if ((k === null)) {
-        return null;
+      const k = deltaFieldName(chunk, pos, colon, lastKey);
+      if (((k === null) || al_truthy(framingFieldP(k)))) {
+        return [0n, req, hdrs, null];
       } else {
-        return deltaFieldResult(chunk, w, rr, k, colon, eol, nel);
+        const ovlo = fastTrimLeft(w, al_wrap((colon + 1n)), eol);
+        if ((singleFieldValue(hdrs, k, w, ovlo, fastTrimRight(w, ovlo, eol)) === null)) {
+          return [0n, req, hdrs, null];
+        } else {
+          const vlo0 = al_wrap((colon + 1n));
+          const hasSp = (al_bool((vlo0 < nel)) && al_bool((al_at(chunk, vlo0) === 32n)));
+          const preEnd = (al_truthy(hasSp) ? al_wrap((vlo0 + 1n)) : vlo0);
+          const vlo = fastTrimLeft(chunk, preEnd, nel);
+          const vhi = fastTrimRight(chunk, vlo, nel);
+          const val = ((vlo < vhi) ? al_sub(chunk, vlo, vhi) : "");
+          const nhdrs = mapPut(hdrs, k, val);
+          const nreq = mapPut(req, sym(":headers"), ((0n === 1n) ? (req.get(sym(":headers")) ?? null) : nhdrs));
+          const pre = al_sub(chunk, 0n, preEnd);
+          const suf = al_sub(chunk, nel, cn);
+          const nmemo = [pre, suf, preEnd, al_wrap((cn - nel)), k];
+          return [2n, nreq, nhdrs, nmemo];
+        }
       }
     }
   }
 
   /**
-   * The result for chunk, the next read on a keep-alive connection whose previous result rr is a reusable GET/HEAD
-   * parse of head w: rr itself when chunk repeats w byte for byte, a delta result (delta-tcp-request) when chunk
-   * changes only one field value of w, else nil for the full parse. Every read size the caller uses is at most
-   * max-header-bytes + 4, so a chunk ending in the head delimiter fits the header limit. A non-reusable rr (slot 5
-   * false) is nil, so a caller that skips that check still falls back to the full parse.
+   * Exported legacy compatibility wrapper over try-delta-step: reuses rr on exact repeat or derives a TcpReq
+   * for a single non-framing field-value delta, returning nil for any other head.
    */
   export function repeatHttpRequest(chunk: string, w: string, rr: TcpReq): TcpReq | null {
-    if ((!(al_truthy(al_at(rr, 5n))))) {
+    const req = al_at(rr, 2n);
+    if (((!(al_truthy(al_at(rr, 5n)))) || (req === null))) {
       return null;
+    } else if (((al_len(chunk) === al_len(w)) && al_truthy(stringEqAt(chunk, 0n, w)))) {
+      return rr;
     } else {
-      const memo = al_at(rr, 6n);
-      const mr = ((memo === null) ? null : memoDeltaRequest(chunk, w, rr, memo));
-      if ((!(mr === null))) {
-        return mr;
-      } else if (al_equal(chunk, w)) {
-        return rr;
+      const hdrs = (req.get(sym(":headers")) ?? null);
+      const [st, _r, nhdrs, nmemo]: [bigint, ReadonlyMap<string, HttpHeaders>, HttpHeaders, DeltaMemo | null] = tryDeltaStep(chunk, w, new Map<any, any>([[sym(":headers"), hdrs]]), hdrs, al_at(rr, 1n));
+      if ((st === 2n)) {
+        const m = ((nmemo === null) ? null : cons(al_at(nmemo, 0n), al_at(nmemo, 1n)));
+        const k = ((nmemo === null) ? "" : al_at(nmemo, 4n));
+        return [sym("ok"), k, mapPut(req, sym(":headers"), nhdrs), chunk, al_len(chunk), true, m];
       } else {
-        const cn = al_len(chunk);
-        const wn = al_len(w);
-        return deltaTcpRequest(chunk, w, rr, commonPrefixLen(chunk, w, 0n, ((cn < wn) ? cn : wn)));
+        return null;
       }
     }
+  }
+
+  /** Wraps an existing request record as a prev TcpReq template for fallback to read-http-request-from. */
+  export function makePrevReq(req: HttpParseReq, wire: string): TcpReq {
+    return [sym("ok"), "", req, wire, al_len(wire), true, null];
   }
 
   /** A placeholder previous result for a connection's first request: no template request. */

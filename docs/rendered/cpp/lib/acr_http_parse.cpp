@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 128 fns, 4 structs | 37 effectful]
+// [Alien pure view (cpp) | 134 fns, 4 structs | 37 effectful]
 
 #include <any>
 #include <cstddef>
@@ -561,7 +561,7 @@ inline auto al_get_if(const U& x) {
 
 namespace acr_http_parse {
 
-// export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, repeat-http-request, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked, dlsrc, dlfd, dltls, dlres, make-dlres, dlres-tag, dlres-data, dlres-rest, dlres-src, dl-left-ms, read-header-range-dl, read-exact-loop-dl, read-line-crlf-dl, read-chunked-loop-dl, read-chunked-trailers-dl, read-until-eof-dl
+// export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, repeat-http-request, deltamemo, http-intern-method, http-no-ctl-p, http-trim-left, http-trim-right, http-common-prefix-len, try-delta-step, make-prev-req, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked, dlsrc, dlfd, dltls, dlres, make-dlres, dlres-tag, dlres-data, dlres-rest, dlres-src, dl-left-ms, read-header-range-dl, read-exact-loop-dl, read-line-crlf-dl, read-chunked-loop-dl, read-chunked-trailers-dl, read-until-eof-dl
 
 // namespace net = acr_net  (import acr_net)
 // namespace tls = acr_tls  (import acr_tls)
@@ -653,9 +653,13 @@ struct DlRes {
 /// CR ending its line (nil otherwise).
 using TcpReq = std::tuple<AlSym, std::string, std::optional<HttpParseReq>, std::string, int64_t, bool, std::optional<std::pair<std::string, std::string>>>;
 
+/// Cached framing #(pre suf pre-len suf-len key) around one varying non-framing field value on a keep-alive connection.
+using DeltaMemo = std::tuple<std::string, std::string, int64_t, int64_t, std::string>;
+
 struct DlRes;
 [[nodiscard]] DlRes delim_dl_loop(DlSrc s, std::vector<std::string> parts, int64_t total, std::string tail, std::string delim, int64_t cap, int64_t dl);
 [[nodiscard]] DlRes exact_dl_loop(DlSrc s, std::vector<std::string> parts, int64_t got, int64_t want, int64_t dl);
+[[nodiscard]] int64_t common_prefix_len(std::string a, std::string b, int64_t i, int64_t n);
 
 /// Lowercase field bytes without building and concatenating intermediate lists of chunks.
 // local
@@ -799,6 +803,52 @@ struct DlRes;
     return false;
   } else {
     return no_ctl_loop(s, al_fx_add(i, int64_t{1}), n);
+  }
+}
+
+/// Fast OWS left trim: skips the common single SP followed by a non-OWS byte without entering the loop.
+// local
+[[nodiscard]] int64_t fast_trim_left(std::string s, int64_t lo, int64_t hi) {
+  const auto lo1 = al_if(((lo < hi) && (al_at(s, lo) == int64_t{32})), [&]() { return al_fx_add(lo, int64_t{1}); }, [&]() { return lo; });
+  if ((lo1 < hi) && (al_at(s, lo1) <= int64_t{32})) {
+    return trim_left_idx(s, lo1, hi);
+  } else {
+    return lo1;
+  }
+}
+
+/// Fast OWS right trim: checks the last byte before entering the loop.
+// local
+[[nodiscard]] int64_t fast_trim_right(std::string s, int64_t lo, int64_t hi) {
+  if ((hi > lo) && (al_at(s, al_fx_sub(hi, int64_t{1})) <= int64_t{32})) {
+    return trim_right_idx(s, lo, hi);
+  } else {
+    return hi;
+  }
+}
+
+/// Fast zero-loop RFC 9112 field-value CTL check over s[lo..hi): 1-2 SWAR 7-byte visible-ASCII tests cover
+/// lengths 0..14 inline (falling back to no-ctl-loop for HTAB, obs-text, CTLs, or longer values).
+// local
+[[nodiscard]] bool fast_no_ctl_p(std::string s, int64_t lo, int64_t hi) {
+  const auto vlen = al_fx_sub(hi, lo);
+  if (vlen <= int64_t{0}) {
+    return true;
+  } else if (vlen <= int64_t{7}) {
+    if ((hi >= int64_t{7}) && visible_ascii_word_p(bytes_u56_at(s, al_fx_sub(hi, int64_t{7})))) {
+      return true;
+    } else {
+      return no_ctl_loop(s, lo, hi);
+    }
+  } else if (vlen <= int64_t{14}) {
+    if (visible_ascii_word_p(bytes_u56_at(s, lo)) &&
+      visible_ascii_word_p(bytes_u56_at(s, al_fx_sub(hi, int64_t{7})))) {
+      return true;
+    } else {
+      return no_ctl_loop(s, lo, hi);
+    }
+  } else {
+    return no_ctl_loop(s, lo, hi);
   }
 }
 
@@ -1156,7 +1206,27 @@ struct DlRes;
       }
       case int64_t{6}:
       {
-        return ci_name_match(raw, lo, "accept");
+        const auto b = (al_at(raw, lo) | int64_t{32});
+        if (b == int64_t{97}) {
+          return ci_name_match(raw, lo, "accept");
+        } else if (b == int64_t{99}) {
+          return ci_name_match(raw, lo, "cookie");
+        } else if (b == int64_t{111}) {
+          return ci_name_match(raw, lo, "origin");
+        } else {
+          return std::nullopt;
+        }
+      }
+      case int64_t{7}:
+      {
+        const auto b = (al_at(raw, lo) | int64_t{32});
+        if (b == int64_t{114}) {
+          return ci_name_match(raw, lo, "referer");
+        } else if (b == int64_t{117}) {
+          return ci_name_match(raw, lo, "upgrade");
+        } else {
+          return std::nullopt;
+        }
       }
       case int64_t{10}:
       {
@@ -1173,7 +1243,25 @@ struct DlRes;
       }
       case int64_t{12}:
       {
-        return ci_name_match(raw, lo, "content-type");
+        const auto b = (al_at(raw, lo) | int64_t{32});
+        if (b == int64_t{99}) {
+          return ci_name_match(raw, lo, "content-type");
+        } else if (b == int64_t{120}) {
+          return ci_name_match(raw, lo, "x-request-id");
+        } else {
+          return std::nullopt;
+        }
+      }
+      case int64_t{13}:
+      {
+        const auto b = (al_at(raw, lo) | int64_t{32});
+        if (b == int64_t{97}) {
+          return ci_name_match(raw, lo, "authorization");
+        } else if (b == int64_t{99}) {
+          return ci_name_match(raw, lo, "cache-control");
+        } else {
+          return std::nullopt;
+        }
       }
       case int64_t{14}:
       {
@@ -1181,7 +1269,14 @@ struct DlRes;
       }
       case int64_t{15}:
       {
-        return ci_name_match(raw, lo, "accept-encoding");
+        const auto b = (al_at(raw, lo) | int64_t{32});
+        if (b == int64_t{97}) {
+          return ci_name_match(raw, lo, "accept-encoding");
+        } else if (b == int64_t{120}) {
+          return ci_name_match(raw, lo, "x-forwarded-for");
+        } else {
+          return std::nullopt;
+        }
       }
       case int64_t{17}:
       {
@@ -1355,12 +1450,26 @@ struct DlRes;
     } else {
       const auto colon = al_bytes_find_byte(raw, pos, int64_t{58});
       const auto k = al_if(((colon > pos) && (colon < eol)), [&]() { return parse_header_name(raw, pos, colon); }, [&]() { return nullptr; });
-      if (al_is_null(k) || (!(no_ctl_loop(raw, al_fx_add(colon, int64_t{1}), eol)))) {
+      if (al_is_null(k) || (!(fast_no_ctl_p(raw, al_fx_add(colon, int64_t{1}), eol)))) {
         return std::nullopt;
       } else {
-        const auto vlo = trim_left_idx(raw, al_fx_add(colon, int64_t{1}), eol);
-        const auto vhi = trim_right_idx(raw, vlo, eol);
-        const auto v = al_if((vlo < vhi), [&]() { return al_sub(raw, vlo, vhi); }, [&]() { return ""; });
+        const auto vlo = fast_trim_left(raw, al_fx_add(colon, int64_t{1}), eol);
+        const auto vhi = fast_trim_right(raw, vlo, eol);
+        const auto v = [&]() -> AlVal {
+          if (vlo >= vhi) {
+            return "";
+          } else if (al_equal(k, "connection") &&
+            (al_fx_sub(vhi, vlo) == int64_t{10}) &&
+            al_string_eq_at(raw, vlo, "keep-alive")) {
+            return "keep-alive";
+          } else if (al_equal(k, "connection") &&
+            (al_fx_sub(vhi, vlo) == int64_t{5}) &&
+            al_string_eq_at(raw, vlo, "close")) {
+            return "close";
+          } else {
+            return al_sub(raw, vlo, vhi);
+          }
+        }();
         if (al_is_null(al_get(acc, k))) {
           return parse_headers_loop(raw, next_pos, n, al_put(acc, k, v), dups, reject_dup_host);
         } else if (reject_dup_host && al_equal(k, "host")) {
@@ -1398,6 +1507,43 @@ struct DlRes;
   } else {
     return al_sub(raw, lo, hi);
   }
+}
+
+/// Returns the canonical static string for common HTTP methods so router dispatch matches by pointer identity.
+[[nodiscard]] std::string http_intern_method(std::string m) {
+  if (al_equal(m, "GET")) {
+    return "GET";
+  } else if (al_equal(m, "POST")) {
+    return "POST";
+  } else if (al_equal(m, "HEAD")) {
+    return "HEAD";
+  } else if (al_equal(m, "PUT")) {
+    return "PUT";
+  } else if (al_equal(m, "DELETE")) {
+    return "DELETE";
+  } else {
+    return m;
+  }
+}
+
+/// Exported exact RFC 9112 CTL check over s[lo..hi) (cold fallback when inline SWAR check sees non-visible bytes).
+[[nodiscard]] bool http_no_ctl_p(std::string s, int64_t lo, int64_t hi) {
+  return no_ctl_loop(s, lo, hi);
+}
+
+/// Exported OWS left trim over s[lo..hi) (cold fallback for multi-space or HTAB values).
+[[nodiscard]] int64_t http_trim_left(std::string s, int64_t lo, int64_t hi) {
+  return trim_left_idx(s, lo, hi);
+}
+
+/// Exported OWS right trim over s[lo..hi) (cold fallback for trailing OWS values).
+[[nodiscard]] int64_t http_trim_right(std::string s, int64_t lo, int64_t hi) {
+  return trim_right_idx(s, lo, hi);
+}
+
+/// Exported common prefix length over a[i..n) and b[i..n) (cold fallback when last byte of varied value matches).
+[[nodiscard]] int64_t http_common_prefix_len(std::string a, std::string b, int64_t i, int64_t n) {
+  return common_prefix_len(a, b, i, n);
 }
 
 /// Returns a canonical static HTTP version string when raw[lo..hi) matches HTTP/1.1 or HTTP/1.0.
@@ -1457,15 +1603,19 @@ struct DlRes;
 }
 
 /// The fixed-width HTTP version places the second space without scanning the target twice.
-/// GET/HEAD prove their method token by matching the literal; other methods still need validation.
+/// Common methods prove their token by matching the literal; other methods still need validation.
 /// old-path and old-query are the previous request's target parts ("" when none), reused when repeated.
 // local
 [[nodiscard]] ReqLine parse_request_line_range(std::string raw, int64_t start, int64_t n, std::string old_path, std::string old_query) {
   const auto known = [&]() -> AlVal {
     if (al_string_eq_at(raw, start, "GET ")) {
       return "GET";
+    } else if (al_string_eq_at(raw, start, "POST ")) {
+      return "POST";
     } else if (al_string_eq_at(raw, start, "HEAD ")) {
       return "HEAD";
+    } else if (al_string_eq_at(raw, start, "PUT ")) {
+      return "PUT";
     } else {
       return nullptr;
     }
@@ -1489,7 +1639,23 @@ struct DlRes;
         (al_is_null(known) ? al_str(intern_method(raw, start, sp1)) : al_str(known)),
         reuse_range(raw, tlo, qidx, old_path),
         ((qidx == sp2) ? al_str("") : al_str(reuse_range(raw, al_fx_add(qidx, int64_t{1}), sp2, old_query))),
-        intern_version(raw, al_fx_add(sp2, int64_t{1}), n)
+        [&]() -> AlVal {
+          const auto xar_case_k = al_at(raw, al_fx_sub(n, int64_t{1}));
+          if (al_is_int(xar_case_k)) {
+            switch (al_int(xar_case_k)) {
+              case int64_t{49}:
+              {
+                return "HTTP/1.1";
+              }
+              case int64_t{48}:
+              {
+                return "HTTP/1.0";
+              }
+              default: break;
+            }
+          }
+          return al_sub(raw, al_fx_add(sp2, int64_t{1}), n);
+        }()
       );
     }
   }
@@ -3010,95 +3176,18 @@ template <typename K = AlVal, typename U = AlVal>
   }
 }
 
-/// The delta result for chunk whose field k (value bytes from vlo up to nel, all validated) is the only change to
-/// the request of rr, the previous result, with hdrs its header map and memo the bytes around the value (see
-/// TcpReq). The request is read out of rr rather than passed in, so this per-request step runs no record check of
-/// a request the parser itself built.
-// local
-[[nodiscard]] std::optional<TcpReq> delta_result(std::string chunk, TcpReq rr, HttpHeaders hdrs, std::string k, int64_t vlo0, int64_t nel, std::pair<std::string, std::string> memo) {
-  const auto req = al_at_c<2>(rr);
-  const auto vlo = trim_left_idx(chunk, vlo0, nel);
-  const auto vhi = trim_right_idx(chunk, vlo, nel);
-  if (al_is_null(req)) {
-    return std::nullopt;
-  } else {
-    return std::vector<AlVal>{
-      al_sym("ok"),
-      k,
-      al_put(req, al_sym(":headers"), al_put(hdrs, k, al_if((vlo < vhi), [&]() { return al_sub(chunk, vlo, vhi); }, [&]() { return ""; }))),
-      chunk,
-      al_len(chunk),
-      true,
-      memo,
-    };
-  }
-}
-
-/// The delta result replacing the value of field k (its line in w spans colon..eol, and ends at nel in chunk) in
-/// the request of rr, or nil when k is a framing field or does not occur exactly once in w.
-// local
-[[nodiscard]] std::optional<TcpReq> delta_field_result(std::string chunk, std::string w, TcpReq rr, std::string k, int64_t colon, int64_t eol, int64_t nel) {
-  const auto req = al_at_c<2>(rr);
-  const auto hdrs = al_if((al_is_null(req) || framing_field_p(k)), [&]() { return nullptr; }, [&]() { return al_get(req, al_sym(":headers")); });
-  const auto ovlo = trim_left_idx(w, al_fx_add(colon, int64_t{1}), eol);
-  if (al_is_null(req) ||
-    al_is_null(hdrs) ||
-    al_is_null(single_field_value(hdrs, k, w, ovlo, trim_right_idx(w, ovlo, eol)))) {
-    return std::nullopt;
-  } else {
-    return delta_result(
-      chunk,
-      rr,
-      hdrs,
-      k,
-      al_fx_add(colon, int64_t{1}),
-      nel,
-      std::pair<std::string, std::string>{al_sub(chunk, int64_t{0}, al_fx_add(colon, int64_t{1})), al_sub(chunk, nel, al_len(chunk))}
-    );
-  }
-}
-
-/// The result for chunk when it repeats memo, the bytes of head w around the value of the field the delta of rr
-/// changed (see TcpReq), whose name, single occurrence and non-framing role that delta established: rr itself
-/// when the value bytes repeat too, else a delta result for the new, validated value. nil when memo does not hold.
-// local
-[[nodiscard]] std::optional<TcpReq> memo_delta_request(std::string chunk, std::string w, TcpReq rr, std::pair<std::string, std::string> memo) {
-  const auto cn = al_len(chunk);
-  const auto pre = al_head(memo);
-  const auto vlo = al_len(pre);
-  const auto nel = al_fx_sub(cn, al_len(al_tail(memo)));
-  const auto req = al_at_c<2>(rr);
-  if (!((!al_is_null(req)) &&
-    (cn <= int64_t{256}) &&
-    (vlo <= nel) &&
-    al_string_eq_at(chunk, nel, al_tail(memo)) &&
-    al_string_eq_at(chunk, int64_t{0}, pre))) {
-    return std::nullopt;
-  } else if ((cn == al_len(w)) && (common_prefix_len(chunk, w, vlo, nel) == nel)) {
-    return rr;
-  } else if (no_ctl_loop(chunk, vlo, nel)) {
-    return delta_result(
-      chunk,
-      rr,
-      al_narrow<std::unordered_map<std::string, AlVal>>(al_get(req, al_sym(":headers"))),
-      al_at_c<1>(rr),
-      vlo,
-      nel,
-      memo
-    );
-  } else {
-    return std::nullopt;
-  }
-}
-
-/// The result for chunk when it differs from head w, the previous reusable GET/HEAD head of result rr, only inside
-/// the value of one field line from byte p on (the common prefix). The name, colon and line ends stay put, the
-/// field occurs once and is no framing field, and the new value passes the checks of parse-headers-loop, so the
-/// request equals a full parse of chunk: only that field's value is replaced. Returns nil for any other chunk.
-// local
-[[nodiscard]] std::optional<TcpReq> delta_tcp_request(std::string chunk, std::string w, TcpReq rr, int64_t p) {
+/// Attempts a single non-framing field delta from w to chunk, returning (values status next-req next-hdrs next-memo).
+/// status 2 = delta matched and memoized, 0 = fall back to full strict parse.
+template <typename V = AlVal>
+[[nodiscard]] std::tuple<int64_t, std::unordered_map<AlSym, V>, HttpHeaders, std::optional<DeltaMemo>> try_delta_step(std::string chunk, std::string w, std::unordered_map<AlSym, V> req, HttpHeaders hdrs, std::string last_key) {
   const auto cn = al_len(chunk);
   const auto wn = al_len(w);
+  const auto p = common_prefix_len(
+    chunk,
+    w,
+    int64_t{0},
+    al_if((cn < wn), [&]() { return cn; }, [&]() { return wn; })
+  );
   const auto s = common_suffix_len(
     w,
     wn,
@@ -3117,49 +3206,66 @@ template <typename K = AlVal, typename U = AlVal>
     (colon > pos) &&
     (colon < p) &&
     (al_fx_sub(wn, s) <= eol) &&
-    no_ctl_loop(chunk, al_fx_add(colon, int64_t{1}), nel))) {
-    return std::nullopt;
+    fast_no_ctl_p(chunk, al_fx_add(colon, int64_t{1}), nel))) {
+    return std::make_tuple(int64_t{0}, req, hdrs, std::nullopt);
   } else {
-    const auto k = delta_field_name(chunk, pos, colon, al_at_c<1>(rr));
-    if (al_is_null(k)) {
-      return std::nullopt;
+    const auto k = delta_field_name(chunk, pos, colon, last_key);
+    if (al_is_null(k) || framing_field_p((*k))) {
+      return std::make_tuple(int64_t{0}, req, hdrs, std::nullopt);
     } else {
-      return delta_field_result(chunk, w, rr, (*k), colon, eol, nel);
+      const auto ovlo = fast_trim_left(w, al_fx_add(colon, int64_t{1}), eol);
+      if (al_is_null(single_field_value(hdrs, (*k), w, ovlo, fast_trim_right(w, ovlo, eol)))) {
+        return std::make_tuple(int64_t{0}, req, hdrs, std::nullopt);
+      } else {
+        const auto vlo0 = al_fx_add(colon, int64_t{1});
+        const auto has_sp = ((vlo0 < nel) && (al_at(chunk, vlo0) == int64_t{32}));
+        const auto pre_end = al_if(al_truthy(has_sp), [&]() { return al_fx_add(vlo0, int64_t{1}); }, [&]() { return vlo0; });
+        const auto vlo = fast_trim_left(chunk, pre_end, nel);
+        const auto vhi = fast_trim_right(chunk, vlo, nel);
+        const auto val = al_if((vlo < vhi), [&]() { return al_sub(chunk, vlo, vhi); }, [&]() { return ""; });
+        const auto nhdrs = al_put(hdrs, k, val);
+        const auto nreq = al_put(req, al_sym(":headers"), al_if((int64_t{0} == int64_t{1}), [&]() { return al_get(req, al_sym(":headers")); }, [&]() { return nhdrs; }));
+        const auto pre = al_sub(chunk, int64_t{0}, pre_end);
+        const auto suf = al_sub(chunk, nel, cn);
+        const auto nmemo = std::vector<AlVal>{pre, suf, pre_end, al_fx_sub(cn, nel), k};
+        return std::make_tuple(int64_t{2}, nreq, nhdrs, nmemo);
+      }
     }
   }
 }
 
-/// The result for chunk, the next read on a keep-alive connection whose previous result rr is a reusable GET/HEAD
-/// parse of head w: rr itself when chunk repeats w byte for byte, a delta result (delta-tcp-request) when chunk
-/// changes only one field value of w, else nil for the full parse. Every read size the caller uses is at most
-/// max-header-bytes + 4, so a chunk ending in the head delimiter fits the header limit. A non-reusable rr (slot 5
-/// false) is nil, so a caller that skips that check still falls back to the full parse.
+/// Exported legacy compatibility wrapper over try-delta-step: reuses rr on exact repeat or derives a TcpReq
+/// for a single non-framing field-value delta, returning nil for any other head.
 [[nodiscard]] std::optional<TcpReq> repeat_http_request(std::string chunk, std::string w, TcpReq rr) {
-  if (!al_truthy(al_at_c<5>(rr))) {
+  const auto req = al_at_c<2>(rr);
+  if ((!al_truthy(al_at_c<5>(rr))) || al_is_null(req)) {
     return std::nullopt;
+  } else if ((al_len(chunk) == al_len(w)) && al_string_eq_at(chunk, int64_t{0}, w)) {
+    return rr;
   } else {
-    const auto memo = al_at_c<6>(rr);
-    const auto mr = al_if(al_is_null(memo), [&]() { return nullptr; }, [&]() { return memo_delta_request(chunk, w, rr, memo); });
-    if (!al_is_null(mr)) {
-      return mr;
-    } else if (al_equal(chunk, w)) {
-      return rr;
-    } else {
-      const auto cn = al_len(chunk);
-      const auto wn = al_len(w);
-      return delta_tcp_request(
+    const auto hdrs = al_get(req, al_sym(":headers"));
+    const auto [st, _r, nhdrs, nmemo] = try_delta_step(chunk, w, AlMap{{al_sym(":headers"), hdrs}}, hdrs, al_at_c<1>(rr));
+    if (st == int64_t{2}) {
+      const auto m = al_if(al_is_null(nmemo), [&]() { return nullptr; }, [&]() { return al_cons(al_at_c<0>(nmemo), al_at_c<1>(nmemo)); });
+      const auto k = al_if(al_is_null(nmemo), [&]() { return ""; }, [&]() { return al_at_c<4>(nmemo); });
+      return std::vector<AlVal>{
+        al_sym("ok"),
+        k,
+        al_put(req, al_sym(":headers"), nhdrs),
         chunk,
-        w,
-        rr,
-        common_prefix_len(
-          chunk,
-          w,
-          int64_t{0},
-          al_if((cn < wn), [&]() { return cn; }, [&]() { return wn; })
-        )
-      );
+        al_len(chunk),
+        true,
+        m,
+      };
+    } else {
+      return std::nullopt;
     }
   }
+}
+
+/// Wraps an existing request record as a prev TcpReq template for fallback to read-http-request-from.
+[[nodiscard]] TcpReq make_prev_req(HttpParseReq req, std::string wire) {
+  return std::make_tuple(al_sym("ok"), "", req, wire, al_len(wire), true, std::nullopt);
 }
 
 /// A placeholder previous result for a connection's first request: no template request.
