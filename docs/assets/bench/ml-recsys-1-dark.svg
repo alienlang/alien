@@ -31,11 +31,11 @@
   <rect x="16.0" y="226.0" width="294.8" height="7.5" rx="3.5" fill="#2dd4bf"/>
   <rect x="16.0" y="235.5" width="354.0" height="7.5" rx="3.5" fill="#fbbf24"/>
   <text x="16.0" y="263.0" font-size="14.5" font-weight="700" fill="#f0f6fc">Sparse MoE E8 K2</text>
-  <text x="370.0" y="263.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">239.8</tspan> vs <tspan font-weight="600" fill="#fbbf24">246.0 us</tspan></text>
+  <text x="370.0" y="263.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">210.7</tspan> vs <tspan font-weight="600" fill="#fbbf24">251.4 us</tspan></text>
   <rect x="16.0" y="269.5" width="354.0" height="7.5" rx="3.5" fill="#21262d"/>
   <rect x="16.0" y="279.0" width="354.0" height="7.5" rx="3.5" fill="#21262d"/>
-  <rect x="16.0" y="269.5" width="224.0" height="7.5" rx="3.5" fill="#2dd4bf"/>
-  <rect x="16.0" y="279.0" width="229.8" height="7.5" rx="3.5" fill="#fbbf24"/>
+  <rect x="16.0" y="269.5" width="196.8" height="7.5" rx="3.5" fill="#2dd4bf"/>
+  <rect x="16.0" y="279.0" width="234.9" height="7.5" rx="3.5" fill="#fbbf24"/>
   <text x="16.0" y="306.5" font-size="14.5" font-weight="700" fill="#f0f6fc">DLRM B=256 INT8</text>
   <text x="370.0" y="306.5" text-anchor="end" font-size="14.0" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">125.3</tspan> vs <tspan font-weight="600" fill="#fbbf24">108.8 us</tspan></text>
   <rect x="16.0" y="313.0" width="354.0" height="7.5" rx="3.5" fill="#21262d"/>
@@ -43,6 +43,6 @@
   <rect x="16.0" y="313.0" width="117.0" height="7.5" rx="3.5" fill="#2dd4bf"/>
   <rect x="16.0" y="322.5" width="101.6" height="7.5" rx="3.5" fill="#fbbf24"/>
   <rect x="16.0" y="352.0" width="354.0" height="48.0" rx="6" fill="#0f3d3b" stroke="#14b8a6" stroke-width="0.9"/>
-  <text x="193.0" y="371.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">0.87x-1.42x vs best PyTorch (2W / 1T / 3L)</text>
+  <text x="193.0" y="371.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">0.87x-1.42x vs best PyTorch (3W / 3L)</text>
   <text x="193.0" y="389.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">Live PyTorch parity PASS (43/43)</text>
 </svg>
