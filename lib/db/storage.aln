@@ -955,8 +955,7 @@
                    (let ((_ (fd-munmap handle)))
                      (res/Err (dbt/DbErrIo (cat "mmap read failed: " path ": " msg)))))))))))))
 
-  ;; Batch writer using io_uring (or pwrite64 fallback): writes multiple WAL frames in one batch call.
-  ;; Returns DiskTxnOut so any fenced DiskDb handle is preserved on uncertain write failure.
+  ;; Batch writer using io_uring (or pwrite64 fallback): enforces hard WAL ceiling before writing and fences on short/failed writes.
   (def disk-db-exec-batch-uring ((ddb DiskDb) (frames (list str))) -> (DiskTxnOut i64) (!fs !try)
     (cond
       ((diskdb-fenced-p ddb)
@@ -964,10 +963,13 @@
       ((null frames) (DiskTxnOk ddb 0))
       (t
        (let* ((do-sync (match (diskdb-mode ddb) (DurableTier2Sync 1) (_ 0)))
-              (wal-fd (diskdb-wal-fd ddb)))
-         (if (< wal-fd 0)
-           (DiskTxnErr ddb (dbt/DbErrIo "no open WAL fd for uring batch"))
-           (disk-db-exec-batch-uring-loop ddb frames wal-fd do-sync (diskdb-wal-bytes ddb) 0))))))
+              (wal-fd (diskdb-wal-fd ddb))
+              (tot (chunks-len frames 0)))
+         (cond
+           ((< wal-fd 0) (DiskTxnErr ddb (dbt/DbErrIo "no open WAL fd for uring batch")))
+           ((fx> (fx+ (diskdb-wal-bytes ddb) tot) (wal/WAL-HARD-CEILING))
+            (DiskTxnErr ddb (dbt/DbErrRange "WAL size exceeds hard ceiling; checkpoint required")))
+           (t (disk-db-exec-batch-uring-loop ddb frames wal-fd do-sync (diskdb-wal-bytes ddb) 0)))))))
 
   ;; Build sequential offsets for batch write starting at base-off.
   (def- disk-db-build-offsets ((bufs (vec str)) (n i64) (i i64) (off i64) (acc (list i64)))
@@ -976,7 +978,7 @@
       (reverse acc)
       (disk-db-build-offsets bufs n (fx+ i 1) (fx+ off (len (vec-ref bufs i))) (cons off acc))))
 
-  ;; Chunked uring batch loop: writes frames in chunks of <= 1024, updating wal-bytes and fencing on error.
+  ;; Chunked uring batch loop: writes frames in chunks of <= 1024, updating wal-bytes and fencing on error or short write.
   (def- disk-db-exec-batch-uring-loop ((ddb DiskDb) (frames (list str)) (wal-fd i64) (do-sync i64)
                                        (cur-off i64) (written i64))
       -> (DiskTxnOut i64) (!fs !try)
@@ -984,6 +986,7 @@
       (DiskTxnOk (ddb-with ddb (diskdb-engine ddb) (diskdb-epoch ddb) cur-off (diskdb-wal-fd ddb)) written)
       (let* ((chunk (take-up-to-acc frames 1024 nil))
              (rest (drop-up-to frames 1024))
+             (want (chunks-len chunk 0))
              (bufs (apply vec chunk))
              (n (vec-len bufs))
              (offsets (disk-db-build-offsets bufs n 0 cur-off nil))
@@ -993,10 +996,14 @@
            (DiskTxnErr (ddb-with ddb (fence-engine (diskdb-engine ddb)) (diskdb-epoch ddb) cur-off (diskdb-wal-fd ddb))
                        (dbt/DbErrUncertainWrite (cat "uring batch write failed: " msg))))
           ((res/Ok rc)
-           (if (< rc 0)
-             (DiskTxnErr (ddb-with ddb (fence-engine (diskdb-engine ddb)) (diskdb-epoch ddb) cur-off (diskdb-wal-fd ddb))
-                         (dbt/DbErrUncertainWrite (cat "uring batch write failed: errno=" (str (fx* rc -1)))))
-             (disk-db-exec-batch-uring-loop ddb rest wal-fd do-sync (fx+ cur-off rc) (fx+ written rc))))))))
+           (cond
+             ((< rc 0)
+              (DiskTxnErr (ddb-with ddb (fence-engine (diskdb-engine ddb)) (diskdb-epoch ddb) cur-off (diskdb-wal-fd ddb))
+                          (dbt/DbErrUncertainWrite (cat "uring batch write failed: errno=" (str (fx* rc -1))))))
+             ((not (fx= rc want))
+              (DiskTxnErr (ddb-with ddb (fence-engine (diskdb-engine ddb)) (diskdb-epoch ddb) cur-off (diskdb-wal-fd ddb))
+                          (dbt/DbErrUncertainWrite (cat "uring batch short write: rc=" (str rc) " expected=" (str want)))))
+             (t (disk-db-exec-batch-uring-loop ddb rest wal-fd do-sync (fx+ cur-off rc) (fx+ written rc)))))))))
 
   ;; Tail-recursive take up to n elements from a list.
   (def- take-up-to-acc ((xs (list str)) (n i64) (acc (list str))) -> (list str)

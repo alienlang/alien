@@ -10,7 +10,7 @@
 (def xal-t21-dyn-desugar (forms pre roots)
   (if (not (xat21-has-dyn-p (list forms)))
     (cons t forms)
-    (let ((xf (xal-expand-thread-forms forms)))
+    (xal-let-ok ((xf (xal-expand-thread-forms forms)))
       (xat21-dyn-desugar xf pre (xal-t18b-compute-reach xf roots)))))
 
 ;; True for a `(dyn spec)` type form.

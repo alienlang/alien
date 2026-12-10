@@ -338,6 +338,10 @@
     (xae-assert-err-msg "t18-thread-bad-when-match"
       "(->> 1 (when-match _ 2))"
       "Invalid ->> step:"
+      (xae-make-env))
+    (xae-assert-err-msg "t18-thread-bad-nil-head"
+      "(->> 1 (nil 2))"
+      "Invalid ->> step:"
       (xae-make-env))))
 
 ;; Suite 20 part 6: exact Section 6 diagnostics for record patterns, type patterns, and reserved variants.
