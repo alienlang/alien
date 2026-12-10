@@ -6,7 +6,7 @@
 ;;; vs alienfs_c_ref.c: exact parity, negative/tamper probes, --strict-unpriv MIR on x86-64 and AArch64),
 ;;; JSON artifact (bench/alien_os/alienfs_results.json), and responsive mobile-readable 390px
 ;;; Light/Dark SVGs (bench/alien_os/alienfs_bench_{light,dark}.svg).
-;;; Usage: alienfs_bench.aln [--render-only | --check | --native-worker]
+;;; Usage: alienfs_bench.aln [--render-only | --check [--freestanding] | --freestanding | --native-worker]
 
 (import result :as res)
 (import sh :as sh)
@@ -18,6 +18,7 @@
 (import os_fs_store)
 (import os_fs_core)
 (import alienfs_s2_leaves :as s2)
+(import alienfs_footprint_report :as fp-report)
 
 ;; Build a deterministic 16-byte store UUID.
 (def- make-uuid16 () -> str
@@ -784,11 +785,18 @@
         ((not (mapp lv)) (print-err "[FAIL] s2_vs_c11_o3.leaves missing") nil)
         (t (s2-leaves-ok-p lv (s2-leaf-specs)))))))
 
-;; Validate full `alienfs_results.json` schema, latency invariants, targets, footprint, wear, and skip status.
-(def- check-results-schema ((res-m (map str any))) -> bool !io
+;; Allow the historical pair of placeholders only when structured records are not requested.
+(def- valid-bare-footprint ((fp (map str any)) (strict bool)) -> bool
+  (let ((x (get-or fp "x86_64_none" nil)) (a (get-or fp "aarch64_none" nil)))
+    (and (equal (get-or fp "cortex_m33" nil) "skipped")
+         (or (and (not strict) (equal x "skipped") (equal a "skipped"))
+             (and (fp-report/target-valid-p x "x86_64-none") (fp-report/target-valid-p a "aarch64-none"))))))
+
+;; Validate latency, footprint, wear and target invariants before rendering or publishing.
+(def- check-results-schema ((res-m (map str any)) (strict bool)) -> bool !io
   (let* ((sch-ok (equal (get-or res-m "schema" "") "alienfs-bench-v1"))
          (cm33 (get-or res-m "embedded_cortex_m33" (map)))
-         (cm33-ok (and (mapp cm33) (equal (get-or cm33 "status" "") "skipped")))
+         (cm33-ok (equal cm33 (map "status" "skipped" "reason" "Cortex-M33 hardware unavailable on hosted x86-64 runner")))
          (nat (get-or res-m "native_x86_64_o2" (map)))
          (wasm (get-or res-m "wasm32_node" (map)))
          (fp (get-or res-m "footprint" (map)))
@@ -806,22 +814,23 @@
                        (json/json-true-p (get-or wear "log_flush_write_amp_includes_aosb" nil)))))
     (cond
       ((not sch-ok) (print-err "[FAIL] schema must equal alienfs-bench-v1") nil)
-      ((not cm33-ok) (print-err "[FAIL] embedded_cortex_m33.status must equal skipped") nil)
+      ((not cm33-ok) (print-err "[FAIL] invalid Cortex-M33 skip record") nil)
       ((or (not (mapp nat)) (not (mapp (get-or nat "ops" nil)))) (print-err "[FAIL] missing native_x86_64_o2.ops") nil)
       ((or (not (mapp wasm)) (not (mapp (get-or wasm "ops" nil)))) (print-err "[FAIL] missing wasm32_node.ops") nil)
       ((not (check-all-ops "native_x86_64_o2" (get nat "ops") (required-op-keys))) nil)
       ((not (check-all-ops "wasm32_node" (get wasm "ops") (required-op-keys))) nil)
       ((not (and (mapp fp) (check-fp-tier fp "t0") (check-fp-tier fp "t1") (check-fp-tier fp "t1_enc"))) nil)
+      ((not (valid-bare-footprint fp strict)) (print-err "[FAIL] invalid or missing freestanding footprint records") nil)
       ((not t3-ok) (print-err "[FAIL] footprint.t3_wasm missing or invalid") nil)
       ((not wear-ok) (print-err "[FAIL] durability_wear failed exact 100-commit/AOSB schema check") nil)
       ((not (s2-section-ok-p (get-or res-m "s2_vs_c11_o3" nil))) nil)
       (t t))))
 
 ;; Verify JSON schema/targets/invariants plus well-formed XML, responsive dimensions, and byte-exact SVGs.
-(def- run-check () -> i64 (!io !fs !fs-ro !exec !try)
+(def- run-check ((strict bool)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((raw (read-file "bench/alien_os/alienfs_results.json"))
          (res-m (parse-json-or-die raw "bench/alien_os/alienfs_results.json")))
-    (if (not (check-results-schema res-m))
+    (if (not (check-results-schema res-m strict))
       1
       (let* ((want-l (render-svg nil res-m))
              (want-d (render-svg t res-m))
@@ -1502,10 +1511,29 @@
                   " ns | S2/C11=" (fmt2 (num-f64 (get m "s2_over_c11_p50"))) "x"))
       (print-s2-summary lv (cdr specs)))))
 
-;; Run the full live suite (Native -O2 ELF, Wasm32 Node v24, embedded + T3-Wasm footprint JSON, SVGs).
-(def- run-master () -> i64 (!io !fs !fs-ro !exec !try)
+;; Keep publishable prior evidence when a hosted refresh or missing tool would erase it.
+(def- retain-target ((fresh (map str any)) (prior (map str any)) (key str) (target str)) -> (map str any)
+  (let ((old (get-or prior key nil)) (now (get fresh key)))
+    (cond
+      ((equal now "skipped") (if (fp-report/target-valid-p old target) (put fresh key old) fresh))
+      (t (put fresh key (fp-report/keep-measurement old now target))))))
+
+;; Parse the selected embedded report and retain previous qualified measurements before publication.
+(def- embedded-footprint ((strict bool)) -> (map str any) (!fs-ro !exec)
+  (let* ((args (list "./build/alien-run" "--lib-dir" "lib" "examples/alien_os/embedded/build_embedded.aln" "--json"))
+         (r (sh/exec-cmd (if strict (append args (list "--freestanding")) args) ""))
+         (fresh (if (fx= (at r 0) 0) (parse-json-or-die (at r 1) "build_embedded footprint JSON")
+                  (error (cat "build_embedded --json failed: " (at r 1) (at r 2)))))
+         (path "bench/alien_os/alienfs_results.json")
+         (prior (if (sh/file-p path) (get (parse-json-or-die (read-file path) path) "footprint") (map))))
+    (if (not (valid-bare-footprint fresh strict)) (error "invalid live freestanding footprint records")
+      (retain-target (retain-target fresh prior "x86_64_none" "x86_64-none") prior "aarch64_none" "aarch64-none"))))
+
+;; Refresh hosted results and optionally require structured freestanding records in the new capture.
+(def- run-master ((strict bool)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((node-bin (let ((nb (sh/which "node")))
                      (if (null nb) (error "alienfs_bench: node not found on PATH") nb)))
+         (fp0 (embedded-footprint strict))
          (ext
            (sh/with-temp-dir "alienfs_bench_"
              (lambda ((tdir str)) -> (map str any)
@@ -1523,17 +1551,10 @@
                       (_ (if (fx= (at wc 0) 0) t (error (cat "wasm32 build failed: " (at wc 1) (at wc 2)))))
                       (wr (sh/exec-cmd (list node-bin "bench/alien_os/alienfs_bench_wasm.mjs" wbin) ""))
                       (_ (if (fx= (at wr 0) 0) t (error (cat "wasm32 node run failed: " (at wr 1) (at wr 2)))))
-                      (fr (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib"
-                                             "examples/alien_os/embedded/build_embedded.aln" "--json") ""))
-                      (_ (if (fx= (at fr 0) 0) t (error (cat "build_embedded --json failed: " (at fr 1) (at fr 2)))))
                       (t3m (measure-t3-wasm node-bin tdir)))
-                 (map "nat_json" (s/trim (at nr 1))
-                      "wasm_json" (s/trim (at wr 1))
-                      "fp_json" (s/trim (at fr 1))
-                      "t3_wasm" t3m)))))
+                 (map "nat_json" (s/trim (at nr 1)) "wasm_json" (s/trim (at wr 1)) "t3_wasm" t3m)))))
          (nat-wrap (parse-json-or-die (get ext "nat_json") "native worker JSON"))
          (wasm-m (parse-json-or-die (get ext "wasm_json") "wasm32 node JSON"))
-         (fp0 (parse-json-or-die (get ext "fp_json") "build_embedded footprint JSON"))
          (fp1 (annotate-fp-tier (annotate-fp-tier (annotate-fp-tier fp0 "t0" 12288 16384) "t1" 131072 98304)
                                 "t1_enc" 393216 393216))
          (fp-m (put fp1 "t3_wasm" (get ext "t3_wasm")))
@@ -1548,6 +1569,7 @@
                      "s2_vs_c11_o3" s2-m))
          (n-ops (get (get res-m "native_x86_64_o2") "ops"))
          (w-ops (get wasm-m "ops")))
+    (if (not (check-results-schema res-m strict)) (error "refusing to write invalid benchmark results") t)
     (write-file "bench/alien_os/alienfs_results.json" (cat (json/stringify res-m) "\n"))
     (write-file "bench/alien_os/alienfs_bench_light.svg" (render-svg nil res-m))
     (write-file "bench/alien_os/alienfs_bench_dark.svg" (render-svg t res-m))
@@ -1573,10 +1595,12 @@
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((args (cdr (sys-argv))))
     (cond
-      ((null args) (run-master))
+      ((null args) (run-master nil))
+      ((equal args (list "--freestanding")) (run-master t))
       ((equal args (list "--native-worker")) (run-native-worker))
       ((equal args (list "--render-only")) (run-render-only))
-      ((equal args (list "--check")) (run-check))
+      ((equal args (list "--check")) (run-check nil))
+      ((equal args (list "--check" "--freestanding")) (run-check t))
       (t
-       (print-err "usage: alienfs_bench.aln [--render-only | --check | --native-worker]")
+       (print-err "usage: alienfs_bench.aln [--render-only | --check [--freestanding] | --freestanding | --native-worker]")
        2))))
