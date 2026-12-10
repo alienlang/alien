@@ -568,10 +568,10 @@
                                 (build-canonical-codes dl 40))))
       (cons bw5 gc)))
 
-  ;; Accumulates 5-alphabet token frequencies into a single 1344-entry histogram.
-  (def hist-tokens-single! ((tok-a i32-vec) (tok-b i32-vec) (i i64) (ntok i64) (h !i32-vec)) -> i32-vec
+  ;; Inner loop for hist-tokens-single! keeping alpha==0 count in register a0 (zero mem ops for opaque alpha).
+  (def- hist-s1-loop! ((tok-a i32-vec) (tok-b i32-vec) (i i64) (ntok i64) (h !i32-vec) (a0 i64)) -> i32-vec
     (if (fx>= i ntok)
-      h
+      (if (fx= a0 0) h (i32-vec-set h 1048 (fx+ (i32-vec-ref h 1048) a0)))
       (let ((tb (i32-vec-ref tok-b i)))
         (cond
           ((fx= tb 0)
@@ -579,25 +579,43 @@
                   (g (fxand (fxshr px 8) 255))
                   (r (fx+ 536 (fxand (fxshr px 16) 255)))
                   (b (fx+ 792 (fxand px 255)))
-                  (a (fx+ 1048 (fxand (fxshr px 24) 255)))
+                  (av (fxand (fxshr px 24) 255))
                   ((h1 !i32-vec) (i32-vec-set h g (fx+ (i32-vec-ref h g) 1)))
                   ((h2 !i32-vec) (i32-vec-set h1 r (fx+ (i32-vec-ref h1 r) 1)))
                   ((h3 !i32-vec) (i32-vec-set h2 b (fx+ (i32-vec-ref h2 b) 1))))
-             (hist-tokens-single! tok-a tok-b (fx+ i 1) ntok (i32-vec-set h3 a (fx+ (i32-vec-ref h3 a) 1)))))
+             (if (fx= av 0)
+               (hist-s1-loop! tok-a tok-b (fx+ i 1) ntok h3 (fx+ a0 1))
+               (let ((a (fx+ 1048 av)))
+                 (hist-s1-loop! tok-a tok-b (fx+ i 1) ntok (i32-vec-set h3 a (fx+ (i32-vec-ref h3 a) 1)) a0)))))
           ((fx< tb 0)
            (let ((gs (fx+ 280 (fx- -1 tb))))
-             (hist-tokens-single! tok-a tok-b (fx+ i 1) ntok (i32-vec-set h gs (fx+ (i32-vec-ref h gs) 1)))))
+             (hist-s1-loop! tok-a tok-b (fx+ i 1) ntok (i32-vec-set h gs (fx+ (i32-vec-ref h gs) 1)) a0)))
           (t
            (let* ((ls (fx+ 256 (prefix-sym tb)))
                   (ds (fx+ 1304 (prefix-sym (i32-vec-ref tok-a i))))
                   ((h1 !i32-vec) (i32-vec-set h ls (fx+ (i32-vec-ref h ls) 1))))
-             (hist-tokens-single! tok-a tok-b (fx+ i 1) ntok (i32-vec-set h1 ds (fx+ (i32-vec-ref h1 ds) 1)))))))))
+             (hist-s1-loop! tok-a tok-b (fx+ i 1) ntok (i32-vec-set h1 ds (fx+ (i32-vec-ref h1 ds) 1)) a0)))))))
+
+  ;; Accumulates 5-alphabet token frequencies into a single 1344-entry histogram.
+  (def hist-tokens-single! ((tok-a i32-vec) (tok-b i32-vec) (i i64) (ntok i64) (h !i32-vec)) -> i32-vec
+    (hist-s1-loop! tok-a tok-b i ntok h 0))
+
+  ;; True iff all 256 alpha code entries have 0 bit length (constant-alpha image: skip alpha lookup in emitter).
+  (def- zero-len-tab? ((tab i32-vec) (i i64)) -> bool
+    (cond
+      ((fx>= i 256) t)
+      ((not (fx= (fxand (i32-vec-ref tab i) 15) 0)) nil)
+      (t (zero-len-tab? tab (fx+ i 1)))))
 
   ;; Tight self-tail-recursive single-group token emitter streaming directly into !strbuf.
   (def emit-tokens-single-sb ((out !strbuf) (wr i64) (cap i64) (bb i64) (nb i64)
                               (tok-a i32-vec) (tok-b i32-vec) (ntok i64) (gc GroupCodes) (i i64)) -> str
-    (emit-tok-s1 out wr cap bb nb tok-a tok-b ntok
-                 (groupcodes-g gc) (groupcodes-r gc) (groupcodes-b gc) (groupcodes-a gc) (groupcodes-d gc) i))
+    (let ((at0 (groupcodes-a gc)))
+      (if (zero-len-tab? at0 0)
+        (emit-tok-s1-noa out wr cap bb nb tok-a tok-b ntok
+                         (groupcodes-g gc) (groupcodes-r gc) (groupcodes-b gc) at0 (groupcodes-d gc) i)
+        (emit-tok-s1 out wr cap bb nb tok-a tok-b ntok
+                     (groupcodes-g gc) (groupcodes-r gc) (groupcodes-b gc) at0 (groupcodes-d gc) i))))
 
   ;; Stage-2 bounded bit-buffer emitter for single-group tokens: appends (v3, k3 <= 15) and (v4, k4 <= 18),
   ;; flushing 32 bits after each field so peak buffered bits <= 31 + 18 = 49 < 60 (never overflows 61-bit fixnum).
@@ -652,6 +670,78 @@
                              (fxshr w2 32) (fx- n2 32) v3 k3 v4 k4 tok-a tok-b ntok gt rt bt at0 dt i))
             (emit-s1-pair2 out wr cap w2 n2 v3 k3 v4 k4 tok-a tok-b ntok gt rt bt at0 dt i))))))
 
+  ;; Specialized single-group emitter for constant-alpha (0-bit alpha tree: skips alpha table lookup completely).
+  (def- emit-tok-s1-noa ((out !strbuf) (wr i64) (cap i64) (bb i64) (nb i64)
+                         (tok-a i32-vec) (tok-b i32-vec) (ntok i64)
+                         (gt i32-vec) (rt i32-vec) (bt i32-vec) (at0 i32-vec) (dt i32-vec) (i i64)) -> str
+    (if (fx>= i ntok)
+      (finish-bits-sb out wr cap bb nb)
+      (let ((tb (i32-vec-ref tok-b i)))
+        (cond
+          ((fx= tb 0)
+           (let* ((px (i32-vec-ref tok-a i))
+                  (ge (i32-vec-ref gt (fxand (fxshr px 8) 255)))
+                  (re (i32-vec-ref rt (fxand (fxshr px 16) 255)))
+                  (be (i32-vec-ref bt (fxand px 255)))
+                  (gl (fxand ge 15))
+                  (rl (fxand re 15))
+                  (bl (fxand be 15))
+                  (tot (fx+ (fx+ gl rl) bl)))
+             (if (or (fx> (fx+ wr 16) cap) (fx> (fx+ nb tot) 60))
+               (emit-s1-pair1 out wr cap bb nb
+                              (fxshr ge 4) gl (fxshr re 4) rl
+                              (fxshr be 4) bl 0 0
+                              tok-a tok-b ntok gt rt bt at0 dt i)
+               (let* ((grb (fxor (fxshr ge 4) (fxor (fxshl (fxshr re 4) gl) (fxshl (fxshr be 4) (fx+ gl rl)))))
+                      (w1 (fxor bb (fxshl grb nb)))
+                      (n1 (fx+ nb tot)))
+                 (if (fx>= n1 32)
+                   (emit-tok-s1-noa (strbuf-push-u32! out (fxand w1 4294967295)) (fx+ wr 4) cap
+                                    (fxshr w1 32) (fx- n1 32) tok-a tok-b ntok gt rt bt at0 dt (fx+ i 1))
+                   (emit-tok-s1-noa out wr cap w1 n1 tok-a tok-b ntok gt rt bt at0 dt (fx+ i 1)))))))
+          ((fx< tb 0)
+           (let* ((ge (i32-vec-ref gt (fx+ 280 (fx- -1 tb))))
+                  (w1 (fxor bb (fxshl (fxshr ge 4) nb))) (n1 (fx+ nb (fxand ge 15))))
+             (if (fx>= n1 32)
+               (if (fx> (fx+ wr 4) cap)
+                 ""
+                 (emit-tok-s1-noa (strbuf-push-u32! out (fxand w1 4294967295)) (fx+ wr 4) cap
+                                  (fxshr w1 32) (fx- n1 32) tok-a tok-b ntok gt rt bt at0 dt (fx+ i 1)))
+               (emit-tok-s1-noa out wr cap w1 n1 tok-a tok-b ntok gt rt bt at0 dt (fx+ i 1)))))
+          (t
+           (if (fx> (fx+ wr 16) cap)
+             ""
+             (let* ((lp (prefix-encode tb))
+                    (ge (i32-vec-ref gt (fx+ 256 (fxshr lp 24))))
+                    (gl (fxand ge 15))
+                    (leb (fxand (fxshr lp 19) 31))
+                    (lev (fxand lp 524287))
+                    (w1 (fxor bb (fxshl (fxor (fxshr ge 4) (fxshl lev gl)) nb)))
+                    (n1 (fx+ nb (fx+ gl leb)))
+                    (f1 (fx>= n1 32))
+                    ((o1 !strbuf) (if f1 (strbuf-push-u32! out (fxand w1 4294967295)) out))
+                    (wr1 (if f1 (fx+ wr 4) wr))
+                    (b1 (if f1 (fxshr w1 32) w1))
+                    (m1 (if f1 (fx- n1 32) n1))
+                    (dp (prefix-encode (i32-vec-ref tok-a i)))
+                    (de (i32-vec-ref dt (fxshr dp 24)))
+                    (dl (fxand de 15))
+                    (deb (fxand (fxshr dp 19) 31))
+                    (dev (fxand dp 524287))
+                    (w2 (fxor b1 (fxshl (fxshr de 4) m1)))
+                    (n2 (fx+ m1 dl))
+                    (f2 (fx>= n2 32))
+                    ((o2 !strbuf) (if f2 (strbuf-push-u32! o1 (fxand w2 4294967295)) o1))
+                    (wr2 (if f2 (fx+ wr1 4) wr1))
+                    (b2 (if f2 (fxshr w2 32) w2))
+                    (m2 (if f2 (fx- n2 32) n2))
+                    (w3 (fxor b2 (fxshl dev m2)))
+                    (n3 (fx+ m2 deb)))
+               (if (fx>= n3 32)
+                 (emit-tok-s1-noa (strbuf-push-u32! o2 (fxand w3 4294967295)) (fx+ wr2 4) cap
+                                  (fxshr w3 32) (fx- n3 32) tok-a tok-b ntok gt rt bt at0 dt (fx+ i 1))
+                 (emit-tok-s1-noa o2 wr2 cap w3 n3 tok-a tok-b ntok gt rt bt at0 dt (fx+ i 1))))))))))
+
   ;; Inner loop of emit-tokens-single-sb with all five canonical code tables pre-unpacked and inlined fast-path flushing.
   (def- emit-tok-s1 ((out !strbuf) (wr i64) (cap i64) (bb i64) (nb i64)
                      (tok-a i32-vec) (tok-b i32-vec) (ntok i64)
@@ -665,43 +755,27 @@
                   (ge (i32-vec-ref gt (fxand (fxshr px 8) 255)))
                   (re (i32-vec-ref rt (fxand (fxshr px 16) 255)))
                   (be (i32-vec-ref bt (fxand px 255)))
-                  (ae (i32-vec-ref at0 (fxand (fxshr px 24) 255))))
-             (if (fx> (fx+ wr 16) cap)
+                  (ae (i32-vec-ref at0 (fxand (fxshr px 24) 255)))
+                  (gl (fxand ge 15))
+                  (rl (fxand re 15))
+                  (bl (fxand be 15))
+                  (al (fxand ae 15))
+                  (tot (fx+ (fx+ gl rl) (fx+ bl al))))
+             (if (or (fx> (fx+ wr 16) cap) (fx> (fx+ nb tot) 60))
                (emit-s1-pair1 out wr cap bb nb
-                              (fxshr ge 4) (fxand ge 15) (fxshr re 4) (fxand re 15)
-                              (fxshr be 4) (fxand be 15) (fxshr ae 4) (fxand ae 15)
+                              (fxshr ge 4) gl (fxshr re 4) rl
+                              (fxshr be 4) bl (fxshr ae 4) al
                               tok-a tok-b ntok gt rt bt at0 dt i)
-               (let* ((w1 (fxor bb (fxshl (fxshr ge 4) nb)))
-                      (n1 (fx+ nb (fxand ge 15)))
-                      (f1 (fx>= n1 32))
-                      ((o1 !strbuf) (if f1 (strbuf-push-u32! out (fxand w1 4294967295)) out))
-                      (wr1 (if f1 (fx+ wr 4) wr))
-                      (b1 (if f1 (fxshr w1 32) w1))
-                      (m1 (if f1 (fx- n1 32) n1))
-                      (w2 (fxor b1 (fxshl (fxshr re 4) m1)))
-                      (n2 (fx+ m1 (fxand re 15)))
-                      (f2 (fx>= n2 32))
-                      ((o2 !strbuf) (if f2 (strbuf-push-u32! o1 (fxand w2 4294967295)) o1))
-                      (wr2 (if f2 (fx+ wr1 4) wr1))
-                      (b2 (if f2 (fxshr w2 32) w2))
-                      (m2 (if f2 (fx- n2 32) n2))
-                      (w3 (fxor b2 (fxshl (fxshr be 4) m2)))
-                      (n3 (fx+ m2 (fxand be 15)))
-                      (f3 (fx>= n3 32))
-                      ((o3 !strbuf) (if f3 (strbuf-push-u32! o2 (fxand w3 4294967295)) o2))
-                      (wr3 (if f3 (fx+ wr2 4) wr2))
-                      (b3 (if f3 (fxshr w3 32) w3))
-                      (m3 (if f3 (fx- n3 32) n3)))
-                 (if (fx= ae 0)
-                   (emit-tok-s1 o3 wr3 cap b3 m3 tok-a tok-b ntok gt rt bt at0 dt (fx+ i 1))
-                   (let* ((w4 (fxor b3 (fxshl (fxshr ae 4) m3)))
-                          (n4 (fx+ m3 (fxand ae 15)))
-                          (f4 (fx>= n4 32))
-                          ((o4 !strbuf) (if f4 (strbuf-push-u32! o3 (fxand w4 4294967295)) o3))
-                          (wr4 (if f4 (fx+ wr3 4) wr3))
-                          (b4 (if f4 (fxshr w4 32) w4))
-                          (m4 (if f4 (fx- n4 32) n4)))
-                     (emit-tok-s1 o4 wr4 cap b4 m4 tok-a tok-b ntok gt rt bt at0 dt (fx+ i 1))))))))
+               (let* ((grl (fx+ gl rl))
+                      (grbl (fx+ grl bl))
+                      (grb (fxor (fxshr ge 4) (fxor (fxshl (fxshr re 4) gl) (fxshl (fxshr be 4) grl))))
+                      (all (if (fx= al 0) grb (fxor grb (fxshl (fxshr ae 4) grbl))))
+                      (w1 (fxor bb (fxshl all nb)))
+                      (n1 (fx+ nb tot)))
+                 (if (fx>= n1 32)
+                   (emit-tok-s1 (strbuf-push-u32! out (fxand w1 4294967295)) (fx+ wr 4) cap
+                                (fxshr w1 32) (fx- n1 32) tok-a tok-b ntok gt rt bt at0 dt (fx+ i 1))
+                   (emit-tok-s1 out wr cap w1 n1 tok-a tok-b ntok gt rt bt at0 dt (fx+ i 1)))))))
           ((fx< tb 0)
            (let* ((ge (i32-vec-ref gt (fx+ 280 (fx- -1 tb))))
                   (w1 (fxor bb (fxshl (fxshr ge 4) nb))) (n1 (fx+ nb (fxand ge 15))))
