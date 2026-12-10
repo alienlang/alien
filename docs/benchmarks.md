@@ -863,7 +863,7 @@ Overall across `43` cells (`3.0%` tie rule): **18 Alien wins, 8 ties, 17 PyTorch
 
 In addition to the core language, concurrency, and CPU ML charts above, `update-bench-docs.aln` renders four linear-scale stack charts directly from checked-in benchmark JSONs:
 
-- **Alien-ML on NVIDIA A100-80GB & 4xA100-40GB** ([single-GPU JSON](../bench/ml/results_a100_infer.json), [multi-GPU JSON](../bench/ml/results_a100_multigpu.json), [ML Guide](ML-GUIDE.md#nvidia-a100-gpu-stack-1369-0-spill-ptx-kernels)):
+- **Alien-ML on NVIDIA A100-80GB & 4xA100-40GB** ([single-GPU JSON](../bench/ml/results_a100_infer.json), [multi-GPU JSON](../bench/ml/results_a100_multigpu.json), [ML Guide](ML-GUIDE.md#nvidia-a100-gpu-stack-1380-0-spill-ptx-kernels)):
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-a100-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-a100-1-light.svg"><img src="assets/bench/ml-a100-1-light.svg" alt="Alien-ML vs PyTorch A100-80GB: Decode B=1 (ms/tok)" width="390"></picture>
@@ -1444,7 +1444,7 @@ Measured across 5 interleaved rounds on a 192-vCPU AMD EPYC Genoa host (200-card
   - **AlienBrowser (`-O2`):** **1 us** layout / **10 us** E2E (**100,000 live DOM+pixel updates/sec**)
 - **6 Stripped Zero-Import Wasm32 Profiles & Native Mobile AOT:**
   - **Wasm32 Sizes (`gzip -9`, `0` imports each):** **1.29 MiB** (**`507.2 KiB`** gz9, `-74.3%` cold gz / `-74.8%` raw vs Full, 0 cold JS/media/persist/AI fetches) Lean Web (+**1.39 MiB** / `531.4 KiB` gz9 Lazy JS + **3.33 MiB** / `1,281.7 KiB` gz9 Lazy Media & Tools) / **5.11 MiB** (`1.93 MiB` gz9, 53 exports) Full / **836.9 KiB** (`315.5 KiB` gz9) Slim / **439.5 KiB** (`172.4 KiB` gz9, `11.4x` gz / `11.9x` raw smaller than Full) Core
-  - **Native Mobile AOT (`--release --aot-only --a11y-strict`, `lint-a11y = 0`):** Direct iOS `arm64` Mach-O **35,922 B** (`14,290 B` gz9, **-22.7%** smaller than `46,464 B` Apple Clang `-O2`), Android `AArch64` ELF64 **41,704 B** (`14,619 B` gz9), Wasm32 AOT **17,405 B** (`6,814 B` gz9), `app.c` **178,286 B** (`17,689 B` gz9); portable bytecode `app.ambc` (`--release --a11y-strict`) **11,675 B** (`5,753 B` gz9)
+  - **Native Mobile AOT (`--release --aot-only --a11y-strict`, `lint-a11y = 0`):** Direct iOS `arm64` Mach-O **37,454 B** (`14,390 B` gz9, **-19.4%** raw / **-21.9%** gz9 smaller than `46,464 B` / `18,417 B` gz9 Apple Clang `-O2`), Android `AArch64` ELF64 **43,320 B** (`14,913 B` gz9), Wasm32 AOT **16,714 B** (`7,168 B` gz9), `app.c` **179,571 B** (`17,750 B` gz9); portable bytecode `app.ambc` (`--release --a11y-strict`) **11,659 B** (`5,740 B` gz9)
   - **Runtime:** `0` Wasm imports (`53` Full exports; `51 KiB` gz SIL OFL 1.1 TTFs; `8.5 ms` cold 3-TTF boot; iOS 17.2 iPhone 15 Pro Simulator Mobile Safari `?v=16.0`: `42 ms` cold / `3 ms` warm boot, `19 ms` lazy JS boot, `27 ms` render, 0 cold JS & 0 cold media fetches; `0.00 MB` soak drift, `54.00 MB` peak)
 
 
