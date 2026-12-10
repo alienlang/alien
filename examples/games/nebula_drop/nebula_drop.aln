@@ -1,0 +1,802 @@
+;;; examples/games/nebula_drop/nebula_drop.aln -- Game #2: Nebula Drop.
+;;;
+;;; Pure (--caps none --strict-types) Alien-inspired Suika-style orbital gravity-well merger:
+;;; 10 expressive Alien tiers (Spore -> Jelly -> Ice Comet -> Mini-Zorp -> Blue Ramen ->
+;;; Twin Moon -> Ringed Titan -> Europa Giant -> Alien Core -> Cosmic Supernova),
+;;; 48 deterministic 2D physics orbs (game.collide), harmonic audio_rt cues (game.sfx),
+;;; 6 Alien worlds (game.worlds), 16 live-tunable AGOV v1 params, AGDL v1 rendering,
+;;; and self-verified AGST v1 snapshot/restore.
+
+(module nebula_drop
+  (import result :as r)
+  (import game.core_step :as gstep)
+  (import game.core :as gcore)
+  (import game.draw :as gdraw)
+  (import game.collide :as gcol)
+  (import game.worlds :as gworld)
+  (import game.sfx :as gsfx)
+  (export NdState nd-game-id nd-fixed-dt-us nd-body-desc nd-param-contract nd-schema-hash
+          nd-init nd-step nd-render nd-telemetry nd-snapshot nd-restore
+          nd-state-tick nd-state-score nd-state-world nd-state-best-tier nd-state-combo
+          nd-state-game-over nd-state-active-orbs nd-state-commit-seq nd-state-mutator-gen
+          nd-state-dropper-x nd-state-cur-tier nd-state-next-tier)
+
+  (def nd-game-id () -> str "nebula_drop")
+  (def nd-fixed-dt-us () -> i64 (gstep/ag-fixed-dt-default))
+  (def nd-body-desc () -> str
+    "nd_body_v1:seed,rng,best_tier,combo,game_over,cur_tier,next_tier,prev_touch,dropper_x,combo_t,danger_t,drop_cd,flash_t,orbs48x(act,tier,age,x,y,vx,vy)")
+
+  ;; Virtual viewport 360 x 640 (matching AlienGames mobile portrait aspect & Saucer Breaker host scaling)
+  (def- WELL_L () -> f64 20.0)
+  (def- WELL_R () -> f64 340.0)
+  (def- WELL_T () -> f64 134.0)
+  (def- WELL_B () -> f64 600.0)
+  (def- DROP_Y () -> f64 90.0)
+
+  ;; Precomputed canonical AGST1 SHA-256 schema hash (verified by tests/game/test_nebula_drop.aln).
+  (def nd-schema-hash () -> str
+    (let* (((sb !strbuf) (strbuf-new 32))
+           ((sb !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb
+             3774627449) 2670476397) 1034924850) 4033111906))
+           ((sb !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb
+             2405762294) 2263744890) 2894512329) 2313445124)))
+      (strbuf-to-str sb)))
+
+  (def- u32->i32 ((v i64)) -> i64
+    (let ((u (fxand v 4294967295)))
+      (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+  (def- u32-at ((v i32-vec) (i i64)) -> i64
+    (fxand (i32-vec-ref v i) 4294967295))
+
+  (def- push-cslot ((sb !strbuf) (lo f64) (hi f64) (dv f64)) -> !strbuf
+    (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! sb lo) hi) dv))
+
+  (def- push-f64-zeros ((sb !strbuf) (k i64)) -> !strbuf
+    (if (fx<= k 0) sb (push-f64-zeros (strbuf-push-f64! sb 0.0) (fx- k 1))))
+
+  ;; Canonical 1,544-byte parameter contract (16 live-tunable params + 48 zero slots).
+  (def nd-param-contract () -> str
+    (let* (((s0 !strbuf) (strbuf-new 1544))
+           ((s1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s0 1129334593) 1))
+           ;; 0:gravity 1:restitution 2:damping 3:merge_pop
+           ((s2 !strbuf) (push-cslot (push-cslot (push-cslot (push-cslot s1
+                           120.0 1600.0 740.0) 0.05 0.92 0.34) 0.90 0.999 0.992) 0.0 420.0 145.0))
+           ;; 4:orbital_wind 5:drop_cd 6:danger_limit 7:score_mult
+           ((s3 !strbuf) (push-cslot (push-cslot (push-cslot (push-cslot s2
+                           -420.0 420.0 0.0) 0.12 1.20 0.36) 1.0 10.0 3.0) 0.5 5.0 1.0))
+           ;; 8:dropper_speed 9:wall_rest 10:orb_scale 11:world_bias
+           ((s4 !strbuf) (push-cslot (push-cslot (push-cslot (push-cslot s3
+                           140.0 580.0 300.0) 0.10 0.95 0.40) 0.70 1.15 1.0) 0.0 5.0 0.0))
+           ;; 12:swirl 13:combo_window 14:glow_pulse 15:reserve
+           ((s5 !strbuf) (push-cslot (push-cslot (push-cslot (push-cslot s4
+                           0.0 360.0 0.0) 0.4 5.0 2.2) 0.0 3.0 1.0) 0.0 100.0 0.0))
+           ((s6 !strbuf) (push-f64-zeros s5 144)))
+      (strbuf-to-str s6)))
+
+  ;; 10 expressive Alien tier radii (px in 360x640 virtual space)
+  (def- tier-radius ((tier i64)) -> f64
+    (cond
+      ((fx<= tier 0) 13.0)
+      ((fx= tier 1) 17.5)
+      ((fx= tier 2) 22.5)
+      ((fx= tier 3) 28.0)
+      ((fx= tier 4) 34.5)
+      ((fx= tier 5) 42.0)
+      ((fx= tier 6) 50.0)
+      ((fx= tier 7) 58.5)
+      ((fx= tier 8) 67.5)
+      (t 77.0)))
+
+  (def- tier-color ((tier i64)) -> i64
+    (cond
+      ((fx<= tier 0) 973048063)  ;; #39FF88FF Spore
+      ((fx= tier 1) 15794175)    ;; #00F0FFFF Jelly
+      ((fx= tier 2) 2095120383)  ;; #7CE0FFFF Ice Comet
+      ((fx= tier 3) 1543458815)  ;; #5BFF4FFF Mini-Zorp
+      ((fx= tier 4) 765263871)   ;; #2D9CFFFF Blue Ramen
+      ((fx= tier 5) 3380998143)  ;; #C985FFFF Twin Moon
+      ((fx= tier 6) 4290263295)  ;; #FFB838FF Ringed Titan
+      ((fx= tier 7) 4284781311)  ;; #FF6492FF Europa Giant
+      ((fx= tier 8) 4281247487)  ;; #FF2EA6FF Alien Core
+      (t 4294108927)))           ;; #FFF2A6FF Cosmic Supernova
+
+  (def- tier-accent ((tier i64)) -> i64
+    (cond
+      ((fx<= tier 0) 3113582591)
+      ((fx= tier 1) 2952790015)
+      ((fx= tier 2) 3959422975)
+      ((fx= tier 3) 402653183)
+      ((fx= tier 4) 2449473535)
+      ((fx= tier 5) 4057989119)
+      ((fx= tier 6) 4294108927)
+      ((fx= tier 7) 4291321855)
+      ((fx= tier 8) 15794175)
+      (t 4294967295)))
+
+  (def- tier-score ((tier i64)) -> i64
+    (cond
+      ((fx<= tier 0) 10)
+      ((fx= tier 1) 25)
+      ((fx= tier 2) 55)
+      ((fx= tier 3) 110)
+      ((fx= tier 4) 220)
+      ((fx= tier 5) 450)
+      ((fx= tier 6) 900)
+      ((fx= tier 7) 1800)
+      ((fx= tier 8) 3600)
+      (t 7500)))
+
+  ;; Flat packed NdState:
+  ;;   sc[22] i32-vec:
+  ;;     0=tick 1=score 2=world 3=seed 4=rng 5=best_tier 6=combo 7=game_over
+  ;;     8=cur_tier 9=next_tier 10=prev_touch 11=vw 12=vh 13=accum_us 14=catchup_rem
+  ;;     15=pending_edges 16=commit_seq 17=mutator_gen 18=has_agov 19=sfx_cnt 20=hap_cnt 21=reserved
+  ;;   fb[365] f64-vec:
+  ;;     [0..5):    dropper_x, combo_t, danger_t, drop_cd, flash_t
+  ;;     [5..197):  orbs 48 x 4 (x, y, vx, vy)
+  ;;     [197..317): particles 24 x 5 (life, x, y, vx, vy)
+  ;;     [317..349): sfx 8 x 4 (cue, pitch, gain, pan)
+  ;;     [349..365): hap 4 x 4 (pattern, dur_ms, intensity, 0)
+  ;;   oi[144] i32-vec: orbs 48 x 3 (act, tier, age)
+  ;;   pcols[24] i32-vec: particle colors
+  ;;   params[64] f64-vec
+  (struct NdState (sc i32-vec) (fb f64-vec) (oi i32-vec) (pcols i32-vec) (params f64-vec))
+
+  (def nd-state-tick ((st NdState)) -> i64 (u32-at (ndstate-sc st) 0))
+  (def nd-state-score ((st NdState)) -> i64 (i32-vec-ref (ndstate-sc st) 1))
+  (def nd-state-world ((st NdState)) -> i64 (i32-vec-ref (ndstate-sc st) 2))
+  (def nd-state-best-tier ((st NdState)) -> i64 (i32-vec-ref (ndstate-sc st) 5))
+  (def nd-state-combo ((st NdState)) -> i64 (i32-vec-ref (ndstate-sc st) 6))
+  (def nd-state-game-over ((st NdState)) -> i64 (i32-vec-ref (ndstate-sc st) 7))
+  (def nd-state-cur-tier ((st NdState)) -> i64 (i32-vec-ref (ndstate-sc st) 8))
+  (def nd-state-next-tier ((st NdState)) -> i64 (i32-vec-ref (ndstate-sc st) 9))
+  (def nd-state-commit-seq ((st NdState)) -> i64 (u32-at (ndstate-sc st) 16))
+  (def nd-state-mutator-gen ((st NdState)) -> i64 (u32-at (ndstate-sc st) 17))
+  (def nd-state-dropper-x ((st NdState)) -> f64 (f64-vec-ref (ndstate-fb st) 0))
+
+  (def- count-orbs ((oi i32-vec) (i i64) (acc i64)) -> i64
+    (if (fx>= i 48) acc
+      (count-orbs oi (fx+ i 1) (if (fx> (i32-vec-ref oi (fx* i 3)) 0) (fx+ acc 1) acc))))
+
+  (def nd-state-active-orbs ((st NdState)) -> i64 (count-orbs (ndstate-oi st) 0 0))
+
+  (def- roll-tier ((rng i64)) -> (pair i64 i64)
+    (let* ((r1 (gcore/ag-rng-next rng))
+           (v (fxmod r1 100))
+           (t0 (cond ((fx< v 34) 0) ((fx< v 64) 1) ((fx< v 84) 2) ((fx< v 95) 3) (t 4))))
+      (cons t0 r1)))
+
+  (def- copy-i32 ((src i32-vec) (dst i32-vec) (i i64) (n i64)) -> i32-vec
+    (if (fx>= i n) dst (copy-i32 src (i32-vec-set dst i (i32-vec-ref src i)) (fx+ i 1) n)))
+
+  (def- copy-f64 ((src f64-vec) (dst f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) dst (copy-f64 src (f64-vec-set dst i (f64-vec-ref src i)) (fx+ i 1) n)))
+
+  (def- clone-state ((st NdState)) -> NdState
+    (make-ndstate
+      (copy-i32 (ndstate-sc st) (i32-vec-make 22 0) 0 22)
+      (copy-f64 (ndstate-fb st) (f64-vec-make 365 0.0) 0 365)
+      (copy-i32 (ndstate-oi st) (i32-vec-make 144 0) 0 144)
+      (copy-i32 (ndstate-pcols st) (i32-vec-make 24 0) 0 24)
+      (copy-f64 (ndstate-params st) (f64-vec-make 64 0.0) 0 64)))
+
+  (def nd-init ((seed i64) (vw i64) (vh i64)) -> NdState
+    (let* ((s0 (fxand seed 4294967295))
+           (r0 (if (fx= s0 0) 2463534242 s0))
+           (p1 (roll-tier r0))
+           (p2 (roll-tier (cdr p1)))
+           (sc0 (i32-vec-make 22 0))
+           (sc1 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set sc0
+                  3 (u32->i32 s0)) 4 (u32->i32 (cdr p2))) 8 (car p1)) 9 (car p2))
+                  11 (if (fx< vw 64) 360 vw)) 12 (if (fx< vh 64) 640 vh)))
+           (fb0 (f64-vec-set (f64-vec-make 365 0.0) 0 180.0))
+           (params (gcore/ag-param-contract-defaults (nd-param-contract))))
+      (make-ndstate sc1 fb0 (i32-vec-make 144 0) (i32-vec-make 24 0) params)))
+
+  (def- add-sfx ((st NdState) (cue i64) (pit f64) (gain f64) (pan f64)) -> NdState
+    (let* ((sc (ndstate-sc st)) (cnt (i32-vec-ref sc 19)))
+      (if (fx>= cnt 8) st
+        (let* ((b (fx+ 317 (fx* cnt 4)))
+               (fb (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (ndstate-fb st)
+                     b (gcore/ag-i64->f64 cue)) (fx+ b 1) (gcore/ag-f64-clamp pit 0.5 2.0))
+                     (fx+ b 2) (gcore/ag-f64-clamp gain 0.05 1.0)) (fx+ b 3) (gcore/ag-f64-clamp pan -1.0 1.0))))
+          (make-ndstate (i32-vec-set sc 19 (fx+ cnt 1)) fb (ndstate-oi st) (ndstate-pcols st) (ndstate-params st))))))
+
+  (def- add-hap ((st NdState) (pat i64) (ms i64) (inten f64)) -> NdState
+    (let* ((sc (ndstate-sc st)) (cnt (i32-vec-ref sc 20)))
+      (if (fx>= cnt 4) st
+        (let* ((b (fx+ 349 (fx* cnt 4)))
+               (fb (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (ndstate-fb st)
+                     b (gcore/ag-i64->f64 pat)) (fx+ b 1) (gcore/ag-i64->f64 ms))
+                     (fx+ b 2) (gcore/ag-f64-clamp inten 0.1 1.0)) (fx+ b 3) 0.0)))
+          (make-ndstate (i32-vec-set sc 20 (fx+ cnt 1)) fb (ndstate-oi st) (ndstate-pcols st) (ndstate-params st))))))
+
+  (def- find-free-part ((fb f64-vec) (i i64)) -> i64
+    (cond ((fx>= i 24) -1)
+          ((not (f64> (f64-vec-ref fb (fx+ 197 (fx* i 5))) 0.0)) i)
+          (t (find-free-part fb (fx+ i 1)))))
+
+  ;; Cosmetic particle burst uses deterministic hash of (tick, slot, cnt) -- never mutates gameplay RNG sc[4],
+  ;; guaranteeing bit-exact snapshot/restore replay parity regardless of particle slot saturation.
+  (def- spawn-burst ((st NdState) (cx f64) (cy f64) (rgba i64) (cnt i64)) -> NdState
+    (if (fx<= cnt 0) st
+      (let ((slot (find-free-part (ndstate-fb st) 0)))
+        (if (fx< slot 0) st
+          (let* ((h0 (fxor (u32-at (ndstate-sc st) 0) (fx+ (fx* slot 2654435761) (fx* cnt 40503))))
+                 (r1 (gcore/ag-rng-next (if (fx= h0 0) 1 h0)))
+                 (vx (f64- (f64* (gcore/ag-rng-f64 r1) 300.0) 150.0))
+                 (r2 (gcore/ag-rng-next r1))
+                 (vy (f64- (f64* (gcore/ag-rng-f64 r2) 280.0) 190.0))
+                 (b (fx+ 197 (fx* slot 5)))
+                 (fb1 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (ndstate-fb st)
+                        b 0.50) (fx+ b 1) cx) (fx+ b 2) cy) (fx+ b 3) vx) (fx+ b 4) vy))
+                 (pc1 (i32-vec-set (ndstate-pcols st) slot (u32->i32 rgba))))
+            (spawn-burst (make-ndstate (ndstate-sc st) fb1 (ndstate-oi st) pc1 (ndstate-params st)) cx cy rgba (fx- cnt 1)))))))
+
+  (def- find-free-orb ((oi i32-vec) (i i64)) -> i64
+    (cond ((fx>= i 48) -1)
+          ((fx= (i32-vec-ref oi (fx* i 3)) 0) i)
+          (t (find-free-orb oi (fx+ i 1)))))
+
+  (def- spawn-orb ((st NdState) (tier i64) (x f64) (y f64) (vx f64) (vy f64)) -> NdState
+    (let ((slot (find-free-orb (ndstate-oi st) 0)))
+      (if (fx< slot 0) st
+        (let* ((t0 (if (fx< tier 0) 0 (if (fx> tier 9) 9 tier)))
+               (r (f64* (tier-radius t0) (f64-vec-ref (ndstate-params st) 10)))
+               (cx (gcore/ag-f64-clamp x (f64+ (WELL_L) r) (f64- (WELL_R) r)))
+               (cy (gcore/ag-f64-clamp y 52.0 (f64- (WELL_B) r)))
+               (ob (fx* slot 3))
+               (fb0 (fx+ 5 (fx* slot 4)))
+               (oi1 (i32-vec-set (i32-vec-set (i32-vec-set (ndstate-oi st) ob 1) (fx+ ob 1) t0) (fx+ ob 2) 0))
+               (fb1 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (ndstate-fb st)
+                      fb0 (gcore/ag-clean-f64 cx)) (fx+ fb0 1) (gcore/ag-clean-f64 cy))
+                      (fx+ fb0 2) (gcore/ag-clean-f64 (gcore/ag-f64-clamp vx -800.0 800.0)))
+                      (fx+ fb0 3) (gcore/ag-clean-f64 (gcore/ag-f64-clamp vy -800.0 800.0))))
+               (sc0 (ndstate-sc st))
+               (bt (i32-vec-ref sc0 5))
+               (sc1 (if (fx> t0 bt) (i32-vec-set sc0 5 t0) sc0)))
+          (make-ndstate sc1 fb1 oi1 (ndstate-pcols st) (ndstate-params st))))))
+
+  (def- apply-spawns ((st NdState) (sps (list gcore/AgSpawn))) -> NdState
+    (if (null sps) st
+      (let* ((sp (car sps)) (k (gcore/agspawn-kind sp)))
+        (if (and (fx>= k 1) (fx<= k 10))
+          (apply-spawns (spawn-orb st (fx- k 1) (gcore/agspawn-x sp) (gcore/agspawn-y sp)
+                                   (gcore/agspawn-vx sp) (gcore/agspawn-vy sp)) (cdr sps))
+          (apply-spawns st (cdr sps))))))
+
+  (def- apply-fxs ((st NdState) (fxs (list gcore/AgFx))) -> NdState
+    (if (null fxs) st
+      (let ((fx (car fxs)))
+        (apply-fxs (spawn-burst st (gcore/agfx-x fx) (gcore/agfx-y fx) (gcore/agfx-rgba fx) 2) (cdr fxs)))))
+
+  (def- step-parts ((fb f64-vec) (i i64) (dt f64)) -> f64-vec
+    (if (fx>= i 24) fb
+      (let* ((b (fx+ 197 (fx* i 5))) (lf (f64-vec-ref fb b)))
+        (if (not (f64> lf 0.0))
+          (step-parts fb (fx+ i 1) dt)
+          (let* ((nlf (f64- lf dt))
+                 (nx (f64+ (f64-vec-ref fb (fx+ b 1)) (f64* (f64-vec-ref fb (fx+ b 3)) dt)))
+                 (ny (f64+ (f64-vec-ref fb (fx+ b 2)) (f64* (f64-vec-ref fb (fx+ b 4)) dt)))
+                 (nvy (f64+ (f64-vec-ref fb (fx+ b 4)) (f64* 260.0 dt))))
+            (step-parts (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set fb
+                          b (if (f64< nlf 0.0) 0.0 nlf)) (fx+ b 1) nx) (fx+ b 2) ny) (fx+ b 4) nvy)
+                        (fx+ i 1) dt))))))
+
+  (def- integrate-orbs ((st NdState) (dt f64) (i i64)) -> NdState
+    (if (fx>= i 48) st
+      (let* ((oi (ndstate-oi st)) (ob (fx* i 3)))
+        (if (fx= (i32-vec-ref oi ob) 0)
+          (integrate-orbs st dt (fx+ i 1))
+          (let* ((pv (ndstate-params st))
+                 (grav (f64-vec-ref pv 0)) (damp (f64-vec-ref pv 2))
+                 (wind (f64-vec-ref pv 4)) (wrest (f64-vec-ref pv 9))
+                 (scale (f64-vec-ref pv 10)) (swirl (f64-vec-ref pv 12))
+                 (tier (i32-vec-ref oi (fx+ ob 1)))
+                 (r (f64* (tier-radius tier) scale))
+                 (fb (ndstate-fb st)) (b (fx+ 5 (fx* i 4)))
+                 (x0 (f64-vec-ref fb b)) (y0 (f64-vec-ref fb (fx+ b 1)))
+                 (sx (if (f64= swirl 0.0) 0.0 (f64* swirl (gcore/ag-safe-div (f64- 380.0 y0) 260.0))))
+                 (sy (if (f64= swirl 0.0) 0.0 (f64* swirl (gcore/ag-safe-div (f64- x0 180.0) 260.0))))
+                 (vx1 (f64* (f64+ (f64-vec-ref fb (fx+ b 2)) (f64* (f64+ wind sx) dt)) damp))
+                 (vy1 (f64* (f64+ (f64-vec-ref fb (fx+ b 3)) (f64* (f64+ grav sy) dt)) damp))
+                 (x1 (f64+ x0 (f64* vx1 dt)))
+                 (y1 (f64+ y0 (f64* vy1 dt)))
+                 (minx (f64+ (WELL_L) r)) (maxx (f64- (WELL_R) r)) (maxy (f64- (WELL_B) r))
+                 (fx (gcore/ag-f64-clamp x1 minx maxx))
+                 (fvx (if (or (f64< x1 minx) (f64> x1 maxx)) (f64* (f64- 0.0 vx1) wrest) vx1))
+                 (fy (if (f64> y1 maxy) maxy y1))
+                 (fvy (if (f64> y1 maxy)
+                        (let ((bv (f64* (f64- 0.0 vy1) wrest))) (if (f64> (f64- 0.0 bv) 16.0) bv 0.0))
+                        vy1))
+                 (age0 (i32-vec-ref oi (fx+ ob 2)))
+                 (oi1 (i32-vec-set oi (fx+ ob 2) (if (fx< age0 1000) (fx+ age0 1) 1000)))
+                 (fb1 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set fb
+                        b (gcore/ag-clean-f64 fx)) (fx+ b 1) (gcore/ag-clean-f64 fy))
+                        (fx+ b 2) (gcore/ag-clean-f64 fvx)) (fx+ b 3) (gcore/ag-clean-f64 fvy))))
+            (integrate-orbs (make-ndstate (ndstate-sc st) fb1 oi1 (ndstate-pcols st) pv) dt (fx+ i 1)))))))
+
+  (def- resolve-pair ((st NdState) (i i64) (j i64) (allow-merge bool)) -> NdState
+    (let* ((oi (ndstate-oi st)) (obi (fx* i 3)) (obj (fx* j 3)))
+      (if (or (fx= (i32-vec-ref oi obi) 0) (fx= (i32-vec-ref oi obj) 0))
+        st
+        (let* ((pv (ndstate-params st)) (scale (f64-vec-ref pv 10))
+               (ti (i32-vec-ref oi (fx+ obi 1))) (tj (i32-vec-ref oi (fx+ obj 1)))
+               (ri (f64* (tier-radius ti) scale)) (rj (f64* (tier-radius tj) scale))
+               (fb (ndstate-fb st)) (bi (fx+ 5 (fx* i 4))) (bj (fx+ 5 (fx* j 4)))
+               (xi (f64-vec-ref fb bi)) (yi (f64-vec-ref fb (fx+ bi 1)))
+               (xj (f64-vec-ref fb bj)) (yj (f64-vec-ref fb (fx+ bj 1))))
+          (if (not (gcol/circle-circle-hit? xi yi ri xj yj rj))
+            st
+            (if (and allow-merge (fx= ti tj))
+              ;; SAME-TIER ALIEN MERGE!
+              (let* ((mx (f64* 0.5 (f64+ xi xj)))
+                     (my (f64* 0.5 (f64+ yi yj)))
+                     (mvx (f64* 0.45 (f64+ (f64-vec-ref fb (fx+ bi 2)) (f64-vec-ref fb (fx+ bj 2)))))
+                     (pop (f64- 0.0 (f64-vec-ref pv 3)))
+                     (sc0 (ndstate-sc st))
+                     (c0 (fx+ (i32-vec-ref sc0 6) 1))
+                     (cmult (if (fx> c0 8) 8 c0))
+                     (smult (f64-vec-ref pv 7))
+                     (oi1 (i32-vec-set oi obj 0)))
+                (if (fx>= ti 9)
+                  ;; Twin Cosmic Supernova Annihilation!
+                  (let* ((oi2 (i32-vec-set oi1 obi 0))
+                         (pts (f64->int (f64* (gcore/ag-i64->f64 (fx* 5000 cmult)) smult)))
+                         (sc1 (i32-vec-set (i32-vec-set (i32-vec-set sc0 1 (fx+ (i32-vec-ref sc0 1) pts)) 5 9) 6 c0))
+                         (fb1 (f64-vec-set (f64-vec-set fb 1 (f64-vec-ref pv 13)) 4 0.40))
+                         (st1 (make-ndstate sc1 fb1 oi2 (ndstate-pcols st) pv)))
+                    (add-hap (add-sfx (spawn-burst st1 mx my 4294108927 10) (gsfx/SFX_WORLD_CLEAR) 1.2 0.70 0.0) 0 32 0.90))
+                  ;; Upgrade i to ti + 1
+                  (let* ((nt (fx+ ti 1))
+                         (nr (f64* (tier-radius nt) scale))
+                         (cx (gcore/ag-f64-clamp mx (f64+ (WELL_L) nr) (f64- (WELL_R) nr)))
+                         (cy (gcore/ag-f64-clamp my (f64+ 70.0 nr) (f64- (WELL_B) nr)))
+                         (pts (f64->int (f64* (gcore/ag-i64->f64 (fx* (tier-score nt) cmult)) smult)))
+                         (bt (i32-vec-ref sc0 5))
+                         (sc1 (i32-vec-set (i32-vec-set (i32-vec-set sc0
+                                1 (fx+ (i32-vec-ref sc0 1) pts))
+                                5 (if (fx> nt bt) nt bt)) 6 c0))
+                         (oi2 (i32-vec-set (i32-vec-set oi1 (fx+ obi 1) nt) (fx+ obi 2) 20))
+                         (fb1 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set fb
+                                1 (f64-vec-ref pv 13)) 4 0.14)
+                                bi (gcore/ag-clean-f64 cx)) (fx+ bi 1) (gcore/ag-clean-f64 cy))
+                                (fx+ bi 2) (gcore/ag-clean-f64 mvx)) (fx+ bi 3) (gcore/ag-clean-f64 pop)))
+                         (st1 (make-ndstate sc1 fb1 oi2 (ndstate-pcols st) pv))
+                         (pit (f64+ 1.0 (f64* 0.05 (gcore/ag-i64->f64 (if (fx> c0 6) 6 c0))))))
+                    (add-hap (add-sfx (spawn-burst st1 cx cy (tier-color nt) 6)
+                                      (gsfx/sfx-merge-cue nt) pit 0.55 (gcore/ag-safe-div (f64- cx 180.0) 180.0))
+                             0 14 0.45))))
+              ;; Elastic circle-circle separation + impulse
+              (let* ((dx (f64- xj xi)) (dy (f64- yj yi))
+                     (dist (gcore/ag-safe-sqrt (f64+ (f64* dx dx) (f64* dy dy))))
+                     (nx (if (f64> dist 1.0e-5) (gcore/ag-safe-div dx dist) 0.0))
+                     (ny (if (f64> dist 1.0e-5) (gcore/ag-safe-div dy dist) -1.0))
+                     (ov (f64- (f64+ ri rj) dist))
+                     (mi (f64* ri ri)) (mj (f64* rj rj))
+                     (inv (gcore/ag-safe-div 1.0 (f64+ mi mj)))
+                     (wi (f64* mj inv)) (wj (f64* mi inv))
+                     (sep (f64* ov 0.85))
+                     (nxi (gcore/ag-f64-clamp (f64- xi (f64* nx (f64* sep wi))) (f64+ (WELL_L) ri) (f64- (WELL_R) ri)))
+                     (nyi (gcore/ag-f64-clamp (f64- yi (f64* ny (f64* sep wi))) 52.0 (f64- (WELL_B) ri)))
+                     (nxj (gcore/ag-f64-clamp (f64+ xj (f64* nx (f64* sep wj))) (f64+ (WELL_L) rj) (f64- (WELL_R) rj)))
+                     (nyj (gcore/ag-f64-clamp (f64+ yj (f64* ny (f64* sep wj))) 52.0 (f64- (WELL_B) rj)))
+                     (vxi (f64-vec-ref fb (fx+ bi 2))) (vyi (f64-vec-ref fb (fx+ bi 3)))
+                     (vxj (f64-vec-ref fb (fx+ bj 2))) (vyj (f64-vec-ref fb (fx+ bj 3)))
+                     (vn (f64+ (f64* (f64- vxj vxi) nx) (f64* (f64- vyj vyi) ny)))
+                     (imp (if (f64< vn 0.0) (f64* (f64- 0.0 (f64+ 1.0 (f64-vec-ref pv 1))) vn) 0.0))
+                     (fb1 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+                            (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set fb
+                              bi (gcore/ag-clean-f64 nxi)) (fx+ bi 1) (gcore/ag-clean-f64 nyi))
+                              (fx+ bi 2) (gcore/ag-clean-f64 (f64- vxi (f64* nx (f64* imp wi)))))
+                              (fx+ bi 3) (gcore/ag-clean-f64 (f64- vyi (f64* ny (f64* imp wi)))))
+                            bj (gcore/ag-clean-f64 nxj)) (fx+ bj 1) (gcore/ag-clean-f64 nyj))
+                            (fx+ bj 2) (gcore/ag-clean-f64 (f64+ vxj (f64* nx (f64* imp wj)))))
+                            (fx+ bj 3) (gcore/ag-clean-f64 (f64+ vyj (f64* ny (f64* imp wj)))))))
+                (make-ndstate (ndstate-sc st) fb1 oi (ndstate-pcols st) pv))))))))
+
+  (def- solve-inner ((st NdState) (i i64) (j i64) (m bool)) -> NdState
+    (if (fx>= j 48) st (solve-inner (resolve-pair st i j m) i (fx+ j 1) m)))
+
+  (def- solve-outer ((st NdState) (i i64) (m bool)) -> NdState
+    (if (fx>= i 47) st
+      (let ((s1 (if (fx= (i32-vec-ref (ndstate-oi st) (fx* i 3)) 0) st (solve-inner st i (fx+ i 1) m))))
+        (solve-outer s1 (fx+ i 1) m))))
+
+  (def- solve-iters ((st NdState) (k i64)) -> NdState
+    (if (fx<= k 0) st (solve-iters (solve-outer st 0 (fx= k 4)) (fx- k 1))))
+
+  (def- any-over-line? ((st NdState) (i i64)) -> bool
+    (if (fx>= i 48) nil
+      (let* ((oi (ndstate-oi st)) (ob (fx* i 3)))
+        (if (and (fx> (i32-vec-ref oi ob) 0) (fx> (i32-vec-ref oi (fx+ ob 2)) 48))
+          (let* ((r (f64* (tier-radius (i32-vec-ref oi (fx+ ob 1))) (f64-vec-ref (ndstate-params st) 10)))
+                 (top (f64- (f64-vec-ref (ndstate-fb st) (fx+ 5 (fx+ (fx* i 4) 1))) r)))
+            (if (f64< top (WELL_T)) t (any-over-line? st (fx+ i 1))))
+          (any-over-line? st (fx+ i 1))))))
+
+  (def- pointer-target-x ((in gcore/AgInput)) -> f64
+    (let ((vw (gcore/ag-i64->f64 (gcore/aginput-vw in))) (ts (gcore/aginput-touches in)))
+      (if (not (null ts))
+        (let ((t0 (car ts)))
+          (if (fx<= (gcore/agtouch-phase t0) 2)
+            (gcore/ag-f64-clamp (f64* (gcore/ag-safe-div (gcore/agtouch-x t0) vw) 360.0) 0.0 360.0) -1.0))
+        (if (not (fx= (fxand (gcore/aginput-ptr-flags in) 1) 0))
+          (gcore/ag-f64-clamp (f64* (gcore/ag-safe-div (gcore/aginput-ptr-x in) vw) 360.0) 0.0 360.0) -1.0))))
+
+  (def- touch-down? ((in gcore/AgInput)) -> bool
+    (let ((ts (gcore/aginput-touches in)))
+      (if (not (null ts))
+        (fx<= (gcore/agtouch-phase (car ts)) 1)
+        (not (fx= (fxand (gcore/aginput-ptr-flags in) 1) 0)))))
+
+  (def- touch-released? ((in gcore/AgInput)) -> bool
+    (let ((ts (gcore/aginput-touches in)))
+      (if (not (null ts))
+        (let ((t0 (car ts)))
+          (or (fx= (gcore/agtouch-phase t0) 2) (gcore/agtouch-coalesced t0)))
+        (not (fx= (fxand (gcore/aginput-ptr-flags in) 2) 0)))))
+
+  (def- step-one-tick ((st0 NdState) (in gcore/AgInput) (ov-opt (r/Option gcore/AgOverride)) (keep-sfx bool)) -> NdState
+    (let* ((dt 0.016667)
+           (st (clone-state st0))
+           (sc0 (ndstate-sc st))
+           (params (match ov-opt ((r/None) (ndstate-params st))
+                     ((r/Some ov) (if (gcore/agoverride-has-params ov) (gcore/agoverride-params ov) (ndstate-params st)))))
+           (mgen (match ov-opt ((r/None) (i32-vec-ref sc0 17)) ((r/Some ov) (u32->i32 (gcore/agoverride-gen ov)))))
+           (has-agov (match ov-opt ((r/None) (i32-vec-ref sc0 18)) ((r/Some ov) (if (gcore/agoverride-has-params ov) 1 (i32-vec-ref sc0 18)))))
+           (kdown (gcore/aginput-keys-down in))
+           (kpress (fxor (i32-vec-ref sc0 15) (gcore/aginput-keys-pressed in)))
+           (wid0 (i32-vec-ref sc0 2))
+           (wid1 (cond
+                   ((not (fx= (fxand kpress 64) 0)) (gworld/world-clamp-id (fx- wid0 1)))
+                   ((not (fx= (fxand kpress 128) 0)) (gworld/world-clamp-id (fx+ wid0 1)))
+                   (t wid0)))
+           (sc1 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set sc0
+                  0 (u32->i32 (fx+ (u32-at sc0 0) 1)))
+                  2 wid1) 11 (gcore/aginput-vw in)) 12 (gcore/aginput-vh in))
+                  15 0) 17 mgen) 18 has-agov)
+                  19 (if keep-sfx (i32-vec-ref sc0 19) 0))
+                  20 (if keep-sfx (i32-vec-ref sc0 20) 0)))
+           (st-b (make-ndstate sc1 (ndstate-fb st) (ndstate-oi st) (ndstate-pcols st) params))
+           (act (or (not (fx= (fxand kpress 16) 0)) (not (fx= (fxand kpress 8) 0)) (touch-released? in))))
+      (if (or (not (fx= (fxand kpress 256) 0)) (and (fx> (i32-vec-ref sc1 7) 0) act))
+        (let* ((ns (nd-init (fx+ (u32-at sc1 3) (u32-at sc1 0)) (i32-vec-ref sc1 11) (i32-vec-ref sc1 12)))
+               (nsc (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (ndstate-sc ns)
+                      0 (i32-vec-ref sc1 0)) 2 wid1) 17 mgen) 18 has-agov)))
+          (make-ndstate nsc (ndstate-fb ns) (ndstate-oi ns) (ndstate-pcols ns) params))
+        (if (fx> (i32-vec-ref sc1 7) 0)
+          (make-ndstate sc1 (step-parts (ndstate-fb st-b) 0 dt) (ndstate-oi st-b) (ndstate-pcols st-b) params)
+          (let* ((fb0 (step-parts (ndstate-fb st-b) 0 dt))
+                 (scale (f64-vec-ref params 10))
+                 (cur-r (f64* (tier-radius (i32-vec-ref sc1 8)) scale))
+                 (minx (f64+ (WELL_L) (f64+ cur-r 2.0)))
+                 (maxx (f64- (WELL_R) (f64+ cur-r 2.0)))
+                 (dir (f64+ (if (not (fx= (fxand kdown 1) 0)) -1.0 0.0) (if (not (fx= (fxand kdown 2) 0)) 1.0 0.0)))
+                 (ptx (pointer-target-x in))
+                 (dx0 (f64-vec-ref fb0 0))
+                 (dx1 (if (not (f64< ptx 0.0))
+                        (gcore/ag-f64-clamp ptx minx maxx)
+                        (gcore/ag-f64-clamp (f64+ dx0 (f64* (f64* dir (f64-vec-ref params 8)) dt)) minx maxx)))
+                 (tdown (if (touch-down? in) 1 0))
+                 (rel-drop (or act (and (fx> (i32-vec-ref sc1 10) 0) (fx= tdown 0))))
+                 (cd0 (gcore/ag-f64-max 0.0 (f64- (f64-vec-ref fb0 3) dt)))
+                 (ct0 (gcore/ag-f64-max 0.0 (f64- (f64-vec-ref fb0 1) dt)))
+                 (fl0 (gcore/ag-f64-max 0.0 (f64- (f64-vec-ref fb0 4) dt)))
+                 (sc2 (i32-vec-set (i32-vec-set sc1 6 (if (not (f64> ct0 0.0)) 0 (i32-vec-ref sc1 6))) 10 tdown))
+                 (fb1 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set fb0 0 dx1) 1 ct0) 3 cd0) 4 fl0))
+                 (st-p (make-ndstate sc2 fb1 (ndstate-oi st-b) (ndstate-pcols st-b) params))
+                 (st-ov (match ov-opt ((r/None) st-p)
+                          ((r/Some ov) (apply-fxs (apply-spawns st-p (gcore/agoverride-spawns ov)) (gcore/agoverride-fx ov)))))
+                 (st-dr (if (and rel-drop (not (f64> cd0 0.0)) (fx>= (find-free-orb (ndstate-oi st-ov) 0) 0))
+                          (let* ((s-sp (spawn-orb st-ov (i32-vec-ref (ndstate-sc st-ov) 8) dx1 (DROP_Y) 0.0 30.0))
+                                 (rl (roll-tier (u32-at (ndstate-sc s-sp) 4)))
+                                 (sc3 (i32-vec-set (i32-vec-set (i32-vec-set (ndstate-sc s-sp)
+                                        4 (u32->i32 (cdr rl)))
+                                        8 (i32-vec-ref (ndstate-sc s-sp) 9))
+                                        9 (car rl)))
+                                 (fb2 (f64-vec-set (ndstate-fb s-sp) 3 (f64-vec-ref params 5))))
+                            (add-sfx (make-ndstate sc3 fb2 (ndstate-oi s-sp) (ndstate-pcols s-sp) params)
+                                     (gsfx/SFX_ORB_DROP) 1.0 0.35 (gcore/ag-safe-div (f64- dx1 180.0) 180.0)))
+                          st-ov))
+                 (st-i (integrate-orbs st-dr dt 0))
+                 (st-s (solve-iters st-i 4))
+                 (dng (any-over-line? st-s 0))
+                 (dt0 (if dng (f64+ (f64-vec-ref (ndstate-fb st-s) 2) dt)
+                              (gcore/ag-f64-max 0.0 (f64- (f64-vec-ref (ndstate-fb st-s) 2) (f64* dt 2.0)))))
+                 (is-go (if (not (f64< dt0 (f64-vec-ref params 6))) 1 0))
+                 (st-f (make-ndstate (i32-vec-set (ndstate-sc st-s) 7 is-go)
+                                     (f64-vec-set (ndstate-fb st-s) 2 dt0)
+                                     (ndstate-oi st-s) (ndstate-pcols st-s) params)))
+            (if (fx> is-go 0)
+              (add-hap (add-sfx st-f (gsfx/SFX_GAME_OVER) 0.85 0.65 0.0) 0 40 0.85)
+              st-f))))))
+
+  (def- with-sched ((st NdState) (naccum i64) (ncrem i64) (nedges i64) (ncseq i64) (clr-sfx bool)) -> NdState
+    (let* ((sc0 (ndstate-sc st))
+           (sc1 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set sc0
+                  13 naccum) 14 ncrem) 15 nedges) 16 (u32->i32 ncseq)))
+           (sc2 (if clr-sfx (i32-vec-set (i32-vec-set sc1 19 0) 20 0) sc1)))
+      (make-ndstate sc2 (ndstate-fb st) (ndstate-oi st) (ndstate-pcols st) (ndstate-params st))))
+
+  (def- step-multi-loop ((st NdState) (in gcore/AgInput) (ov-opt (r/Option gcore/AgOverride)) (rem i64) (first bool)) -> NdState
+    (if (fx<= rem 0) st
+      (let* ((st1 (step-one-tick st in (if first ov-opt (r/None)) (not first)))
+             (in1 (gcore/ag-agin-continuation in)))
+        (step-multi-loop st1 in1 (r/None) (fx- rem 1) nil))))
+
+  (def- step-with-parsed ((st NdState) (in gcore/AgInput) (ov-opt (r/Option gcore/AgOverride)) (dt-us i64)) -> (pair i64 NdState)
+    (let* ((sc (ndstate-sc st)) (crem (i32-vec-ref sc 14))
+           (single (if (gcore/aginput-single-tick in) 1 0))
+           (fdt (nd-fixed-dt-us)) (msub (gstep/ag-max-substeps)))
+      (if (fx> crem 0)
+        (let ((rc (gstep/ag-step-return-code crem single dt-us 1)))
+          (if (fx< rc 0) (cons rc st)
+            (cons rc (with-sched (step-one-tick st (gcore/ag-agin-continuation in) ov-opt (gcore/aginput-keep-sfx in))
+                                 (i32-vec-ref sc 13) (fx- crem 1) 0 (fxand (fx+ (u32-at sc 16) 1) 4294967295) nil))))
+        (if (not (gstep/ag-valid-dt? dt-us)) (cons (gcore/ag-err-bad-input) st)
+          (let* ((steps (gstep/ag-step-count (i32-vec-ref sc 13) dt-us fdt msub))
+                 (naccum (gstep/ag-next-accum (i32-vec-ref sc 13) dt-us fdt msub))
+                 (rc (gstep/ag-step-return-code 0 single dt-us steps)))
+            (cond
+              ((fx< rc 0) (cons rc st))
+              ((fx= steps 0)
+               (cons 0 (with-sched st naccum 0 (gstep/ag-latch-edges (i32-vec-ref sc 15) (gcore/aginput-keys-pressed in)) (u32-at sc 16) t)))
+              ((fx= single 1)
+               (cons rc (with-sched (step-one-tick st in ov-opt nil) naccum (fx- steps 1) 0 (fxand (fx+ (u32-at sc 16) 1) 4294967295) nil)))
+              (t
+               (cons rc (with-sched (step-multi-loop st in ov-opt steps t) naccum 0 0 (fxand (fx+ (u32-at sc 16) 1) 4294967295) nil)))))))))
+
+  (def nd-step ((st NdState) (in-buf str) (ovr-buf str) (dt-us i64)) -> (pair i64 NdState)
+    (match (gcore/ag-parse-agin in-buf)
+      ((r/None) (cons (gcore/ag-err-bad-input) st))
+      ((r/Some in)
+       (if (fx> (len ovr-buf) 0)
+         (match (gcore/ag-parse-agov ovr-buf (nd-param-contract) nil)
+           ((r/None) (cons (gcore/ag-err-bad-input) st))
+           ((r/Some ov) (step-with-parsed st in (r/Some ov) dt-us)))
+         (step-with-parsed st in (r/None) dt-us)))))
+
+  ;; AGDL v1 rendering
+  (def- draw-alien-orb ((db gdraw/AgDrawBuf) (cx f64) (cy f64) (r f64) (tier i64) (pulse f64)) -> gdraw/AgDrawBuf
+    (let* ((col (tier-color tier))
+           (acc (tier-accent tier))
+           (d1 (gdraw/agdl-circle db 0 cx cy (f64+ r (f64* 2.5 pulse)) (fxor (fxand col 4294967040) 70) 0))
+           (d2 (gdraw/agdl-circle d1 0 cx cy r col (fxor (fxand acc 4294967040) 190)))
+           (d3 (gdraw/agdl-circle d2 0 (f64- cx (f64* r 0.28)) (f64- cy (f64* r 0.28)) (f64* r 0.28)
+                                  (fxor (fxand acc 4294967040) 155) 0)))
+      (cond
+        ((or (fx= tier 3) (fx= tier 8))
+         (let* ((eo (f64* r 0.30)) (er (f64* r 0.16))
+                (d4 (gdraw/agdl-circle d3 0 (f64- cx eo) (f64- cy (f64* r 0.08)) er 134875647 0))
+                (d5 (gdraw/agdl-circle d4 0 (f64+ cx eo) (f64- cy (f64* r 0.08)) er 134875647 0)))
+           (gdraw/agdl-circle d5 0 cx (f64+ cy (f64* r 0.28)) (f64* r 0.12) acc 0)))
+        ((or (fx= tier 6) (fx= tier 9))
+         (let ((d4 (gdraw/agdl-ring-glow d3 0 cx cy (f64* r 1.05) (f64* r 1.24) acc (fxor (fxand acc 4294967040) 30))))
+           (if (fx= tier 9) (gdraw/agdl-ring-glow d4 0 cx cy (f64* r 0.52) (f64* r 0.72) 4294967295 4294967120) d4)))
+        ((or (fx= tier 4) (fx= tier 5))
+         (gdraw/agdl-ring-glow d3 0 cx cy (f64* r 0.56) (f64* r 0.74) acc (fxor (fxand acc 4294967040) 40)))
+        (t d3))))
+
+  (def- draw-orbs ((st NdState) (db gdraw/AgDrawBuf) (i i64) (pulse f64)) -> gdraw/AgDrawBuf
+    (if (fx>= i 48) db
+      (let* ((oi (ndstate-oi st)) (ob (fx* i 3)))
+        (if (fx= (i32-vec-ref oi ob) 0)
+          (draw-orbs st db (fx+ i 1) pulse)
+          (let* ((tier (i32-vec-ref oi (fx+ ob 1)))
+                 (r (f64* (tier-radius tier) (f64-vec-ref (ndstate-params st) 10)))
+                 (fb (ndstate-fb st)) (b (fx+ 5 (fx* i 4))))
+            (draw-orbs st (draw-alien-orb db (f64-vec-ref fb b) (f64-vec-ref fb (fx+ b 1)) r tier pulse)
+                       (fx+ i 1) pulse))))))
+
+  (def- draw-parts ((st NdState) (db gdraw/AgDrawBuf) (i i64)) -> gdraw/AgDrawBuf
+    (if (fx>= i 24) db
+      (let* ((fb (ndstate-fb st)) (b (fx+ 197 (fx* i 5))) (lf (f64-vec-ref fb b)))
+        (if (not (f64> lf 0.0))
+          (draw-parts st db (fx+ i 1))
+          (draw-parts st (gdraw/agdl-circle db 0 (f64-vec-ref fb (fx+ b 1)) (f64-vec-ref fb (fx+ b 2))
+                                            (gcore/ag-f64-max 1.5 (f64* lf 8.0)) (u32-at (ndstate-pcols st) i) 0)
+                      (fx+ i 1))))))
+
+  (def- draw-tier-strip ((db gdraw/AgDrawBuf) (i i64) (best i64)) -> gdraw/AgDrawBuf
+    (if (fx>= i 10) db
+      (let* ((cx (f64+ 36.0 (f64* (gcore/ag-i64->f64 i) 32.0)))
+             (r (if (fx<= i best) 9.5 6.0))
+             (col (if (fx<= i best) (tier-color i) 1145324799)))
+        (draw-tier-strip (gdraw/agdl-circle db 0 cx 620.0 r col 0) (fx+ i 1) best))))
+
+  (def- emit-sfx ((st NdState) (db gdraw/AgDrawBuf) (i i64) (n i64)) -> gdraw/AgDrawBuf
+    (if (fx>= i n) db
+      (let* ((fb (ndstate-fb st)) (b (fx+ 317 (fx* i 4))))
+        (emit-sfx st (gdraw/agdl-sfx-trigger db (f64->int (f64-vec-ref fb b)) 0
+                                             (f64-vec-ref fb (fx+ b 1)) (f64-vec-ref fb (fx+ b 2)) (f64-vec-ref fb (fx+ b 3)))
+                  (fx+ i 1) n))))
+
+  (def- emit-hap ((st NdState) (db gdraw/AgDrawBuf) (i i64) (n i64)) -> gdraw/AgDrawBuf
+    (if (fx>= i n) db
+      (let* ((fb (ndstate-fb st)) (b (fx+ 349 (fx* i 4))))
+        (emit-hap st (gdraw/agdl-haptic-pulse db (f64->int (f64-vec-ref fb b))
+                                             (f64->int (f64-vec-ref fb (fx+ b 1))) (f64-vec-ref fb (fx+ b 2)))
+                  (fx+ i 1) n))))
+
+  (def nd-render ((st NdState)) -> str
+    (let* ((sc (ndstate-sc st))
+           (fb (ndstate-fb st))
+           (wid (i32-vec-ref sc 2))
+           (tick (u32-at sc 0))
+           (aq (gstep/ag-alpha-q16 (i32-vec-ref sc 13) (nd-fixed-dt-us)))
+           (bg (gworld/world-bg-top wid))
+           (acc (gworld/world-accent wid))
+           (glow (gworld/world-glow wid))
+           (pulse (f64* (f64-vec-ref (ndstate-params st) 14)
+                        (f64+ 0.7 (f64* 0.3 (gcore/ag-sin (f64* (gcore/ag-i64->f64 tick) 0.08))))))
+           (d0 (gdraw/agdl-begin 360 640 aq tick (u32-at sc 16) (u32-at sc 17) 16384))
+           (d1 (gdraw/agdl-clear d0 bg))
+           (d2 (gdraw/agdl-starfield d1 wid 60 (gworld/world-star-seed wid) (f64* (gcore/ag-i64->f64 tick) 0.08) 0.45 4294967200))
+           ;; Cosmic gravity well
+           (d3 (gdraw/agdl-rect d2 0 160 (WELL_L) (WELL_T) (f64- (WELL_R) (WELL_L)) (f64- (WELL_B) (WELL_T)) 218636648 acc))
+           (d4 (gdraw/agdl-line d3 0 (WELL_L) (WELL_T) (WELL_L) (WELL_B) 3.0 acc))
+           (d5 (gdraw/agdl-line d4 0 (WELL_R) (WELL_T) (WELL_R) (WELL_B) 3.0 acc))
+           (d6 (gdraw/agdl-line d5 0 (WELL_L) (WELL_B) (WELL_R) (WELL_B) 4.0 glow))
+           (dcol (if (f64> (f64-vec-ref fb 2) 0.1) 4281147391 (fxor (fxand glow 4294967040) 150)))
+           (d7 (gdraw/agdl-line d6 0 (WELL_L) (WELL_T) (WELL_R) (WELL_T) 2.0 dcol))
+           ;; Dropper saucer + guide line + held orb
+           (dx (f64-vec-ref fb 0))
+           (cur-r (f64* (tier-radius (i32-vec-ref sc 8)) (f64-vec-ref (ndstate-params st) 10)))
+           (d8 (gdraw/agdl-line d7 0 dx (DROP_Y) dx (WELL_B) 1.5 (fxor (fxand acc 4294967040) 90)))
+           (d9 (gdraw/agdl-rect d8 0 96 (f64- dx 26.0) 60.0 52.0 12.0 acc glow))
+           (d10 (gdraw/agdl-circle d9 0 dx 60.0 11.0 glow 4294967295))
+           (d11 (if (not (f64> (f64-vec-ref fb 3) 0.05))
+                  (draw-alien-orb d10 dx (DROP_Y) cur-r (i32-vec-ref sc 8) pulse)
+                  d10))
+           ;; Next orb preview
+           (d12 (gdraw/agdl-rect d11 0 160 290.0 10.0 56.0 52.0 319951340 acc))
+           (d13 (gdraw/agdl-text d12 0 302.0 14.0 9.0 3435973887 "NEXT"))
+           (d14 (draw-alien-orb d13 318.0 42.0 (gcore/ag-f64-min 15.0 (f64* (tier-radius (i32-vec-ref sc 9)) 0.5))
+                                (i32-vec-ref sc 9) 0.5))
+           ;; Score & world HUD
+           (d15 (gdraw/agdl-text d14 0 18.0 14.0 20.0 4294967295 (str (i32-vec-ref sc 1))))
+           (d16 (gdraw/agdl-text d15 0 18.0 38.0 11.0 acc (cat "NEBULA DROP  " (gworld/world-name wid))))
+           (d17 (if (fx> (i32-vec-ref sc 6) 1)
+                  (gdraw/agdl-text d16 0 18.0 54.0 12.0 4290263295 (cat "COMBO x" (str (i32-vec-ref sc 6))))
+                  d16))
+           (d18 (draw-orbs st d17 0 pulse))
+           (d19 (draw-parts st d18 0))
+           (d20 (draw-tier-strip d19 0 (i32-vec-ref sc 5)))
+           (d21 (if (fx> (i32-vec-ref sc 7) 0)
+                  (let* ((g1 (gdraw/agdl-rect d20 0 256 38.0 260.0 284.0 126.0 168432345 4281147391))
+                         (g2 (gdraw/agdl-text g1 0 82.0 284.0 22.0 4281147391 "WELL OVERFLOW"))
+                         (g3 (gdraw/agdl-text g2 0 96.0 320.0 14.0 4294967295 (cat "SCORE: " (str (i32-vec-ref sc 1))))))
+                    (gdraw/agdl-text g3 0 76.0 350.0 12.0 acc "TAP OR SPACE TO REDROP"))
+                  d20))
+           (d22 (emit-sfx st d21 0 (i32-vec-ref sc 19)))
+           (d23 (emit-hap st d22 0 (i32-vec-ref sc 20))))
+      (gdraw/agdl-finish d23)))
+
+  (def- push-zero-f64s ((sb !strbuf) (k i64)) -> str
+    (if (fx<= k 0) (strbuf-to-str sb) (push-zero-f64s (strbuf-push-f64! sb 0.0) (fx- k 1))))
+
+  (def nd-telemetry ((st NdState)) -> str
+    (let* ((sc (ndstate-sc st)) (fb (ndstate-fb st))
+           ((sb !strbuf) (strbuf-new 512))
+           ((sb !strbuf) (strbuf-push-f64! sb (gcore/ag-i64->f64 (u32-at sc 0))))
+           ((sb !strbuf) (strbuf-push-f64! sb (gcore/ag-i64->f64 (i32-vec-ref sc 1))))
+           ((sb !strbuf) (strbuf-push-f64! sb (gcore/ag-i64->f64 (i32-vec-ref sc 5))))
+           ((sb !strbuf) (strbuf-push-f64! sb (gcore/ag-i64->f64 (i32-vec-ref sc 6))))
+           ((sb !strbuf) (strbuf-push-f64! sb (gcore/ag-i64->f64 (nd-state-active-orbs st))))
+           ((sb !strbuf) (strbuf-push-f64! sb (f64-vec-ref fb 0)))
+           ((sb !strbuf) (strbuf-push-f64! sb (f64-vec-ref fb 2)))
+           ((sb !strbuf) (strbuf-push-f64! sb (gcore/ag-i64->f64 (i32-vec-ref sc 2))))
+           ((sb !strbuf) (strbuf-push-f64! sb (gcore/ag-i64->f64 (i32-vec-ref sc 8))))
+           ((sb !strbuf) (strbuf-push-f64! sb (gcore/ag-i64->f64 (i32-vec-ref sc 9))))
+           ((sb !strbuf) (strbuf-push-f64! sb (gcore/ag-i64->f64 (i32-vec-ref sc 7))))
+           ((sb !strbuf) (strbuf-push-f64! sb (f64-vec-ref fb 3))))
+      (push-zero-f64s sb 52)))
+
+  ;; AGST v1 snapshot & fail-closed restore
+  ;; Body: 10 u32 scalars (40 B) + 5 f64 scalars (40 B) + 48 orbs * (3 u32 + 4 f64 = 44 B) = 2192 B.
+  (def- pack-orbs ((sb !strbuf) (oi i32-vec) (fb f64-vec) (i i64)) -> !strbuf
+    (if (fx>= i 48) sb
+      (let* ((ob (fx* i 3)) (b (fx+ 5 (fx* i 4)))
+             ((sb !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb
+                             (i32-vec-ref oi ob)) (i32-vec-ref oi (fx+ ob 1))) (i32-vec-ref oi (fx+ ob 2))))
+             ((sb !strbuf) (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! sb
+                             (f64-vec-ref fb b)) (f64-vec-ref fb (fx+ b 1)))
+                             (f64-vec-ref fb (fx+ b 2))) (f64-vec-ref fb (fx+ b 3)))))
+        (pack-orbs sb oi fb (fx+ i 1)))))
+
+  (def nd-snapshot ((st NdState)) -> str
+    (let* ((sc (ndstate-sc st)) (fb (ndstate-fb st))
+           ((sb !strbuf) (strbuf-new 2192))
+           ((sb !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb
+                           (u32-at sc 3)) (u32-at sc 4)) (i32-vec-ref sc 5)) (i32-vec-ref sc 6)))
+           ((sb !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb
+                           (i32-vec-ref sc 7)) (i32-vec-ref sc 8)) (i32-vec-ref sc 9)) (i32-vec-ref sc 10)))
+           ((sb !strbuf) (strbuf-push-u32! (strbuf-push-u32! sb (i32-vec-ref sc 11)) (i32-vec-ref sc 12)))
+           ((sb !strbuf) (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! sb
+                           (f64-vec-ref fb 0)) (f64-vec-ref fb 1)) (f64-vec-ref fb 2))
+                           (f64-vec-ref fb 3)) (f64-vec-ref fb 4)))
+           ((sb !strbuf) (pack-orbs sb (ndstate-oi st) fb 0))
+           (body (strbuf-to-str sb))
+           (has-agov (not (fx= (i32-vec-ref sc 18) 0)))
+           (agov (if has-agov (gcore/ag-encode-agov-params-only (u32-at sc 17) (ndstate-params st)) ""))
+           (snap (gcore/ag-encode-agst (nd-schema-hash) (u32-at sc 0) (i32-vec-ref sc 1) (i32-vec-ref sc 2)
+                                       (i32-vec-ref sc 15) (i32-vec-ref sc 13) (i32-vec-ref sc 14)
+                                       (nd-fixed-dt-us) (u32-at sc 16) agov body)))
+      (match (nd-restore snap)
+        ((r/Ok _) snap)
+        ((r/Err _) ""))))
+
+  (def- unpack-orbs ((b str) (oi i32-vec) (fb f64-vec) (i i64)) -> (r/Result (pair i32-vec f64-vec) i64)
+    (if (fx>= i 48) (r/Ok (cons oi fb))
+      (let* ((o (fx+ 80 (fx* i 44)))
+             (act (bytes-u32-at b o)) (tier (bytes-u32-at b (fx+ o 4))) (age (bytes-u32-at b (fx+ o 8)))
+             (x (bytes-f64-at b (fx+ o 12))) (y (bytes-f64-at b (fx+ o 20)))
+             (vx (bytes-f64-at b (fx+ o 28))) (vy (bytes-f64-at b (fx+ o 36))))
+        (if (or (fx> act 1) (fx> tier 9) (fx> age 1000)
+                (not (gcore/ag-f64-canonical? x)) (not (gcore/ag-f64-canonical? y))
+                (not (gcore/ag-f64-canonical? vx)) (not (gcore/ag-f64-canonical? vy))
+                (f64< x 0.0) (f64> x 360.0) (f64< y 0.0) (f64> y 640.0)
+                (f64< vx -1000.0) (f64> vx 1000.0) (f64< vy -1000.0) (f64> vy 1000.0))
+          (r/Err (gcore/ag-err-bad-input))
+          (let* ((ob (fx* i 3)) (f (fx+ 5 (fx* i 4)))
+                 (oi1 (i32-vec-set (i32-vec-set (i32-vec-set oi ob act) (fx+ ob 1) tier) (fx+ ob 2) age))
+                 (fb1 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set fb f x) (fx+ f 1) y) (fx+ f 2) vx) (fx+ f 3) vy)))
+            (unpack-orbs b oi1 fb1 (fx+ i 1)))))))
+
+  (def nd-restore ((raw str)) -> (r/Result NdState i64)
+    (let* ((contract (nd-param-contract))
+           (vrc (gcore/ag-verify-agst-envelope raw (nd-schema-hash) (nd-fixed-dt-us) contract)))
+      (if (fx< vrc 0)
+        (r/Err vrc)
+        (match (gcore/ag-decode-agst-header raw)
+          ((r/None) (r/Err (gcore/ag-err-bad-input)))
+          ((r/Some h)
+           (let ((body (gcore/ag-agst-body raw)))
+             (if (not (fx= (len body) 2192))
+               (r/Err (gcore/ag-err-corrupt))
+               (let* ((has-agov (fx= (fxand (gcore/agsnapshotheader-flags h) 1) 1))
+                      (ov-opt (if has-agov (gcore/ag-parse-agov (gcore/ag-agst-extract-params-agov raw) contract t) (r/None)))
+                      (params (match ov-opt ((r/Some ov) (gcore/agoverride-params ov)) ((r/None) (gcore/ag-param-contract-defaults contract))))
+                      (mgen (match ov-opt ((r/Some ov) (gcore/agoverride-gen ov)) ((r/None) 0)))
+                      (seed (bytes-u32-at body 0)) (rng (bytes-u32-at body 4))
+                      (bt (bytes-u32-at body 8)) (combo (bytes-u32-at body 12))
+                      (go (bytes-u32-at body 16)) (ct (bytes-u32-at body 20))
+                      (nt (bytes-u32-at body 24)) (ptd (bytes-u32-at body 28))
+                      (vw (bytes-u32-at body 32)) (vh (bytes-u32-at body 36))
+                      (dx (bytes-f64-at body 40)) (ctim (bytes-f64-at body 48))
+                      (dtim (bytes-f64-at body 56)) (dcd (bytes-f64-at body 64))
+                      (flt (bytes-f64-at body 72)))
+                 (if (or (fx> bt 9) (fx> go 1) (fx> ct 9) (fx> nt 9) (fx> ptd 1)
+                         (fx< vw 64) (fx> vw 8192) (fx< vh 64) (fx> vh 8192)
+                         (not (gcore/ag-f64-canonical? dx)) (f64< dx 0.0) (f64> dx 360.0)
+                         (not (gcore/ag-f64-canonical? ctim)) (f64< ctim 0.0) (f64> ctim 60.0)
+                         (not (gcore/ag-f64-canonical? dtim)) (f64< dtim 0.0) (f64> dtim 60.0)
+                         (not (gcore/ag-f64-canonical? dcd)) (f64< dcd 0.0) (f64> dcd 10.0)
+                         (not (gcore/ag-f64-canonical? flt)) (f64< flt 0.0) (f64> flt 10.0))
+                   (r/Err (gcore/ag-err-bad-input))
+                   (let* ((fb0 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 365 0.0)
+                                 0 dx) 1 ctim) 2 dtim) 3 dcd) 4 flt)))
+                     (match (unpack-orbs body (i32-vec-make 144 0) fb0 0)
+                       ((r/Err rc) (r/Err rc))
+                       ((r/Ok pair)
+                        (let* ((sc0 (i32-vec-make 22 0))
+                               (sc1 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set sc0
+                                      0 (u32->i32 (gcore/agsnapshotheader-tick h)))
+                                      1 (gcore/agsnapshotheader-score h))
+                                      2 (gcore/agsnapshotheader-world-id h))
+                                      3 (u32->i32 seed)) 4 (u32->i32 rng)))
+                               (sc2 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set sc1
+                                      5 bt) 6 combo) 7 go) 8 ct) 9 nt))
+                               (sc3 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set sc2
+                                      10 ptd) 11 vw) 12 vh)
+                                      13 (gcore/agsnapshotheader-accum-us h))
+                                      14 (gcore/agsnapshotheader-catchup-rem h)))
+                               (sc4 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set sc3
+                                      15 (gcore/agsnapshotheader-pending-edges h))
+                                      16 (u32->i32 (gcore/agsnapshotheader-commit-seq h)))
+                                      17 (u32->i32 mgen))
+                                      18 (if has-agov 1 0))))
+                          (r/Ok (make-ndstate sc4 (cdr pair) (car pair) (i32-vec-make 24 0) params)))))))))))))))
+)
