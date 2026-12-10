@@ -1946,6 +1946,8 @@
         nil "main" "M13_CR14_OPTIM_GUARD_FUSED_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr14_dlrm_fused_test" "tests/ml/m13_cr14_dlrm_fused_test.aln"
         nil "main" "M13_CR14_DLRM_FUSED_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "cuda_small_batch_recsys_test" "tests/ml/cuda_small_batch_recsys_test.aln"
+        nil "main" "CUDA_SMALL_BATCH_RECSYS_TEST_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr14_dcn_tc_gemm_test" "tests/ml/m13_cr14_dcn_tc_gemm_test.aln"
         nil "main" "M13_CR14_DCN_TC_GEMM_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr15_dcn_tc_dyn_test" "tests/ml/m13_cr15_dcn_tc_dyn_test.aln"

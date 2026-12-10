@@ -1,0 +1,706 @@
+;;; tests/ml/cuda_small_batch_recsys_test.aln -- Structural + live CUDA tests for
+;;; ml.cuda_dlrm_small_mlp and ml.cuda_hstu_small_fused pure-PTX kernels.
+;;;
+;;; Gate 1 (GPU-free):
+;;;   * --caps none, 0 !dyn, 0 bra.uni, sm_80 header, 719 trap + setp.gt.u32 upper-bound guards.
+;;;   * Host *-args-ok-p validators and fail-closed launch-line formatters.
+;;;   * ptxas -v across sm_80/86/90/100 (0 stack, 0 spill, 0 warnings; [SKIP] without ptxas).
+;;; Gate 2 (live CUDA; [SKIP] when CUDA unavailable unless ALIEN_ML_REQUIRE_CUDA=1):
+;;;   * 2a: All 6 kernels on aligned + odd/non-tile-multiple shapes & scalar fallbacks (<= 1e-5 vs FP64).
+;;;   * 2b: Explicit +4B (+1B for u8 TBE) misaligned base-pointer scalar fallback parity (<= 1e-5).
+;;;   * 2c: Live CUDA-Graph A/B/A bit-exact replay check.
+;;;   * 2d: Live fail-closed 719 trap probes (undersized len, bad dim/D!=64, bad blockDim) in isolated daemons.
+
+(import str :as strx)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.math_pure :as mp)
+(import ml.cuda_dlrm_small_mlp :as sbm)
+(import ml.cuda_hstu_small_fused :as hsf)
+
+;; Fails with a diagnostic message if ok is false.
+(def- assert! ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "cuda_small_batch_recsys_test FAIL: " msg))))
+
+;; Unwraps (ok . v) or raises with the error payload.
+(def- must-ok ((label str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "cuda_small_batch_recsys_test " label ": " (format-sexp r)))))
+
+;; Returns t when thunk raises an error.
+(def- fails-p ((thunk (fn () any))) -> bool !try
+  (eq (at (xa-try thunk) 0) 'err))
+
+;; Deterministic LCG step.
+(def- lcg ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Fills v[i..n) with deterministic f32 values in (-scale, scale).
+(def- fill-f32! ((v !f32-vec) (i i64) (n i64) (seed i64) (scale f64)) -> !f32-vec
+  (if (fx>= i n) v
+    (let* ((nx (lcg seed))
+           (u (f64- (f64* 2.0 (f64/ (f64 nx) 2147483647.0)) 1.0))
+           ((v1 !f32-vec) (put v i (f64* scale u))))
+      (fill-f32! v1 (fx+ i 1) n nx scale))))
+
+;; Generates n deterministic f32 values in (-scale, scale).
+(def- gen-f32 ((n i64) (seed i64) (scale f64)) -> f32-vec
+  (fill-f32! (f32-vec-make n 0.0) 0 n (lcg (fx+ seed 17)) scale))
+
+;; Prepends 1 canary float (7.0) to v for +4B misaligned-base testing.
+(def- prepend-f32 ((v f32-vec)) -> f32-vec
+  (prepend-f32-loop (f32-vec-make (fx+ (len v) 1) 7.0) v 0 (len v)))
+
+;; Copies v[i..n) into dst[i+1..n+1).
+(def- prepend-f32-loop ((dst !f32-vec) (src f32-vec) (i i64) (n i64)) -> !f32-vec
+  (if (fx>= i n) dst
+    (let (((d1 !f32-vec) (put dst (fx+ i 1) (at src i))))
+      (prepend-f32-loop d1 src (fx+ i 1) n))))
+
+;; Maximum absolute error between f32-vec got and f64-vec ref over [0, n).
+(def- max-abs-err ((got f32-vec) (ref f64-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc
+    (let* ((d (f64- (at got i) (at ref i)))
+           (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+      (max-abs-err got ref (fx+ i 1) n (if (f64> ad acc) ad acc)))))
+
+;; Maximum absolute difference between two f32-vecs over [0, n).
+(def- max-abs-f32 ((a f32-vec) (b f32-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc
+    (let* ((d (f64- (at a i) (at b i)))
+           (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+      (max-abs-f32 a b (fx+ i 1) n (if (f64> ad acc) ad acc)))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: Pure structural, --caps none, host validators, and ptxas -v
+;; ---------------------------------------------------------------------------
+
+;; Strips ; comments from source lines.
+(def- strip-comments ((lines (list str)) (acc (list str))) -> str
+  (if (null lines) (string-join (reverse acc) "\n")
+    (let* ((ln (car lines))
+           (i (string-find ln ";" 0))
+           (clean (if (fx< i 0) ln (sub ln 0 i))))
+      (strip-comments (cdr lines) (cons clean acc)))))
+
+;; Verifies both pure PTX modules compile under --caps none with 0 !dyn and 0 bra.uni.
+(def- gate1-caps! () -> bool (!io !fs-ro !exec !try)
+  (let* ((alien (if (sh/exec-p "build/alien") "build/alien" "alien"))
+         (c1 (strip-comments (strx/split-lines (read-file "lib/ml/cuda_dlrm_small_mlp.aln")) nil))
+         (c2 (strip-comments (strx/split-lines (read-file "lib/ml/cuda_hstu_small_fused.aln")) nil))
+         (_d1 (assert! (fx< (string-find c1 "!dyn" 0) 0) "0 !dyn in cuda_dlrm_small_mlp"))
+         (_d2 (assert! (fx< (string-find c2 "!dyn" 0) 0) "0 !dyn in cuda_hstu_small_fused"))
+         (r1 (sh/exec-cmd (list alien "--file" "lib/ml/cuda_dlrm_small_mlp.aln" "--lib-dir" "lib" "--caps" "none" "--check-only") ""))
+         (r2 (sh/exec-cmd (list alien "--file" "lib/ml/cuda_hstu_small_fused.aln" "--lib-dir" "lib" "--caps" "none" "--check-only") "")))
+    (assert! (fx= (at r1 0) 0) (cat "cuda_dlrm_small_mlp --caps none failed: " (at r1 2)))
+    (assert! (fx= (at r2 0) 0) (cat "cuda_hstu_small_fused --caps none failed: " (at r2 2)))
+    (print "[PASS] Gate 1a: --caps none & 0 !dyn verified")
+    t))
+
+;; Verifies PTX structural invariants: sm_80 header, entry name, 719 trap, upper-bound guard, and zero bra.uni.
+(def- check-ptx! ((name str) (ptx str)) -> bool
+  (assert! (fx>= (string-find ptx ".target sm_80" 0) 0) (cat name ": missing sm_80 target"))
+  (assert! (fx>= (string-find ptx (cat ".visible .entry " name "(") 0) 0) (cat name ": missing entry"))
+  (assert! (fx>= (string-find ptx "trap;" 0) 0) (cat name ": missing 719 launch trap"))
+  (assert! (fx>= (string-find ptx "setp.gt.u32" 0) 0) (cat name ": missing upper-bound setp.gt.u32 trap"))
+  (assert! (fx< (string-find ptx "bra.uni" 0) 0) (cat name ": forbidden bra.uni found"))
+  t)
+
+;; Checks every spec in the DLRM small-batch kernel list.
+(def- check-dlrm-specs! ((xs (list sbm/SbKSpec))) -> bool
+  (if (null xs) t
+    (let ((sp (car xs)))
+      (check-ptx! (sbm/sbkspec-name sp) (sbm/sbkspec-ptx sp))
+      (assert! (fx= (sbm/sbkspec-threads sp) 128) (cat (sbm/sbkspec-name sp) ": expected 128 threads"))
+      (check-dlrm-specs! (cdr xs)))))
+
+;; Checks every spec in the HSTU small-batch kernel list.
+(def- check-hstu-specs! ((xs (list hsf/HstuKSpec))) -> bool
+  (if (null xs) t
+    (let ((sp (car xs)))
+      (check-ptx! (hsf/hstukspec-name sp) (hsf/hstukspec-ptx sp))
+      (assert! (fx= (hsf/hstukspec-threads sp) 128) (cat (hsf/hstukspec-name sp) ": expected 128 threads"))
+      (check-hstu-specs! (cdr xs)))))
+
+;; Verifies host *-args-ok-p validators and fail-closed launch-line formatters.
+(def- check-launch-lines! () -> bool (!try)
+  (assert! (fx= (sbm/sb-cdiv 13 8) 2) "sb-cdiv 13/8")
+  (assert! (fx= (sbm/sb-cdiv 512 8) 64) "sb-cdiv 512/8")
+  (assert! (fx= (hsf/hstu-cdiv 365 4) 92) "hstu-cdiv 365/4")
+  (assert! (sbm/sb-gemm-args-ok-p 32 512 13) "gemm args ok")
+  (assert! (not (sbm/sb-gemm-args-ok-p 0 512 13)) "gemm M=0 rejected")
+  (assert! (not (sbm/sb-gemm-args-ok-p 2097121 8 8)) "gemm M>max rejected")
+  (assert! (not (sbm/sb-gemm-args-ok-p 8 1073741821 8)) "gemm N>max rejected")
+  (assert! (not (sbm/sb-gemm-args-ok-p 8 8 1073741821)) "gemm K>max rejected")
+  (assert! (sbm/sb-sig-args-ok-p 32 256) "sig args ok")
+  (assert! (not (sbm/sb-sig-args-ok-p 32 1073741821)) "sig K>max rejected")
+  (assert! (sbm/sb-tbe-u8-args-ok-p 256 26 520000 64) "tbe args ok")
+  (assert! (not (sbm/sb-tbe-u8-args-ok-p 256 26 520000 32)) "tbe D!=64 rejected")
+  (assert! (not (sbm/sb-tbe-u8-args-ok-p 256 65536 100 64)) "tbe T>65535 rejected")
+  (assert! (hsf/hstu-pack4w-args-ok-p 128 128) "pack4w args ok")
+  (assert! (not (hsf/hstu-pack4w-args-ok-p 65536 128)) "pack4w R>65535 rejected")
+  (assert! (hsf/hstu-split4-args-ok-p 365 128) "split4 args ok")
+  (assert! (not (hsf/hstu-split4-args-ok-p 262141 128)) "split4 L>262140 rejected")
+  (assert! (not (hsf/hstu-split4-args-ok-p 16 268435456)) "split4 C>max rejected")
+  (assert! (fails-p (lambda () (sbm/sb-gemm-launch-line 1 2 "p:0" "h:1" "h:2" "r:0" 0 8 8))) "gemm launch fail-closed")
+  (assert! (fails-p (lambda () (sbm/sb-tbe-u8-launch-line 1 "h:1" "h:2" "h:3" "p:1" "p:2" "r:0" 8 2 16 32))) "tbe launch D!=64 fail-closed")
+  (assert! (fails-p (lambda () (hsf/hstu-pack4w-launch-line 1 "h:1" "h:2" "h:3" "h:4" "r:0" 65536 4))) "pack4w launch fail-closed")
+  (assert! (fails-p (lambda () (hsf/hstu-split4-launch-line 1 "r:1" "r:2" "r:3" "r:4" "r:5" 262141 4))) "split4 launch fail-closed")
+  (let ((l-bn8 (sbm/sb-gemm-launch-line 11 12 "p:0" "h:1" "h:2" "r:0" 32 512 13))
+        (l-bn4 (sbm/sb-gemm-launch-line 11 12 "r:1" "h:3" "h:4" "r:2" 32 64 256))
+        (l-b4x (sbm/sb-gemm-bn4-launch-line 12 "r:1" "h:3" "h:4" "r:2" 32 64 256))
+        (l-sig (sbm/sb-sig-launch-line 13 "r:5" "h:6" "h:7" "r:8" 32 256))
+        (l-tbe (sbm/sb-tbe-u8-launch-line 14 "h:1" "h:2" "h:3" "p:1" "p:2" "r:0" 256 26 520000 64))
+        (l-pk4 (hsf/hstu-pack4w-launch-line 15 "h:1" "h:2" "h:3" "h:4" "r:0" 128 128))
+        (l-sp4 (hsf/hstu-split4-launch-line 16 "r:1" "r:2" "r:3" "r:4" "r:5" 365 128)))
+    (assert! (strx/starts-with l-bn8 "KERNEL_LAUNCH 11 64 1 1 128 1 1 0 7 ") "bn8 header")
+    (assert! (strx/starts-with l-bn4 "KERNEL_LAUNCH 12 16 1 1 128 1 1 0 7 ") "bn4 header")
+    (assert! (equal l-bn4 l-b4x) "bn4 explicit parity")
+    (assert! (strx/starts-with l-sig "KERNEL_LAUNCH 13 8 1 1 128 1 1 0 6 ") "sig header")
+    (assert! (strx/starts-with l-tbe "KERNEL_LAUNCH 14 32 26 1 128 1 1 0 10 ") "tbe header")
+    (assert! (strx/starts-with l-pk4 "KERNEL_LAUNCH 15 128 1 1 128 1 1 0 7 ") "pack4 header")
+    (assert! (strx/starts-with l-sp4 "KERNEL_LAUNCH 16 1 92 1 128 1 1 0 7 ") "split4 header")
+    t))
+
+;; Runs ptxas -v on one PTX module for one SM arch, asserting 0 stack / 0 spill / 0 warnings.
+(def- ptxas-one! ((ptxas str) (dir str) (arch str) (nm str) (ptx str)) -> bool (!io !fs !exec !try)
+  (let* ((pf (sh/path-join dir (cat nm ".ptx")))
+         (cf (sh/path-join dir (cat nm "_" arch ".cubin")))
+         (_w (write-file pf ptx))
+         (r (sh/exec-cmd (list ptxas (cat "-arch=" arch) "-v" pf "-o" cf) ""))
+         (code (at r 0))
+         (err (at r 2)))
+    (if (and (not (fx= code 0))
+             (or (strx/contains err "is not defined for option 'gpu-name'")
+                 (strx/contains err "Unknown value")))
+      (progn (print (cat "[SKIP] ptxas " arch " unsupported")) t)
+      (progn
+        (assert! (fx= code 0) (cat "ptxas " arch " " nm " failed: " err))
+        (assert! (not (strx/contains err "warning")) (cat "ptxas " arch " " nm " warnings: " err))
+        (assert! (strx/contains err "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads")
+                 (cat "ptxas " arch " " nm " stack/spill: " err))
+        t))))
+
+;; Runs ptxas -v across all 6 kernels for one arch.
+(def- ptxas-arch! ((ptxas str) (dir str) (arch str) (pairs (list (pair str str)))) -> bool (!io !fs !exec !try)
+  (if (null pairs) t
+    (progn
+      (ptxas-one! ptxas dir arch (car (car pairs)) (cdr (car pairs)))
+      (ptxas-arch! ptxas dir arch (cdr pairs)))))
+
+;; Verifies ptxas -v across sm_80/86/90/100 for all 6 kernels.
+(def- gate1-ptxas! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((p0 (sh/which "ptxas"))
+         (ptxas (cond ((not (null p0)) p0)
+                      ((sh/exec-p "/usr/local/cuda-12.8/bin/ptxas") "/usr/local/cuda-12.8/bin/ptxas")
+                      (t ""))))
+    (if (equal ptxas "")
+      (print "[SKIP] Gate 1b: ptxas not found")
+      (let ((pairs (list (cons (sbm/sb-gemm32-name) (sbm/sb-gemm32-ptx))
+                         (cons (sbm/sb-gemm16-name) (sbm/sb-gemm16-ptx))
+                         (cons (sbm/sb-sig-name) (sbm/sb-sig-ptx))
+                         (cons (sbm/sb-tbe-u8-name) (sbm/sb-tbe-u8-ptx))
+                         (cons (hsf/hstu-pack4w-name) (hsf/hstu-pack4w-ptx))
+                         (cons (hsf/hstu-split4-name) (hsf/hstu-split4-ptx)))))
+        (ptxas-arch! ptxas dir "sm_80" pairs)
+        (ptxas-arch! ptxas dir "sm_86" pairs)
+        (ptxas-arch! ptxas dir "sm_90" pairs)
+        (ptxas-arch! ptxas dir "sm_100" pairs)
+        (print "[PASS] Gate 1b: ptxas -v clean (0 stack/0 spill/0 warnings) across sm_80/86/90/100")))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; FP64 CPU references for all 6 kernels
+;; ---------------------------------------------------------------------------
+
+;; FP64 reference for GEMM+Bias+ReLU: Y[m, n] = max(0, sum_k X[m, k] * W[k, n] + B[n]).
+(def- ref-gemm-br ((x f32-vec) (w f32-vec) (b f32-vec) (m i64) (n i64) (k i64)) -> f64-vec
+  (ref-gemm-row (f64-vec-make (fx* m n) 0.0) x w b 0 m n k))
+
+;; Row loop for ref-gemm-br.
+(def- ref-gemm-row ((out !f64-vec) (x f32-vec) (w f32-vec) (b f32-vec) (r i64) (m i64) (n i64) (k i64)) -> !f64-vec
+  (if (fx>= r m) out
+    (let (((o1 !f64-vec) (ref-gemm-col out x w b r 0 n k)))
+      (ref-gemm-row o1 x w b (fx+ r 1) m n k))))
+
+;; Column loop for ref-gemm-br.
+(def- ref-gemm-col ((out !f64-vec) (x f32-vec) (w f32-vec) (b f32-vec) (r i64) (c i64) (n i64) (k i64)) -> !f64-vec
+  (if (fx>= c n) out
+    (let* ((dot (ref-gemm-dot x w (fx* r k) c n 0 k 0.0))
+           (v (f64+ dot (at b c)))
+           (rv (if (f64> v 0.0) v 0.0))
+           ((o1 !f64-vec) (put out (fx+ (fx* r n) c) rv)))
+      (ref-gemm-col o1 x w b r (fx+ c 1) n k))))
+
+;; Inner K dot product for ref-gemm-br.
+(def- ref-gemm-dot ((x f32-vec) (w f32-vec) (xbase i64) (c i64) (n i64) (i i64) (k i64) (acc f64)) -> f64
+  (if (fx>= i k) acc
+    (ref-gemm-dot x w xbase c n (fx+ i 1) k
+                  (f64+ acc (f64* (at x (fx+ xbase i)) (at w (fx+ (fx* i n) c)))))))
+
+;; FP64 reference for sigmoid(X @ W + b[0]).
+(def- ref-sig ((x f32-vec) (w f32-vec) (b0 f64) (m i64) (k i64)) -> f64-vec
+  (ref-sig-row (f64-vec-make m 0.0) x w b0 0 m k))
+
+;; Row loop for ref-sig.
+(def- ref-sig-row ((out !f64-vec) (x f32-vec) (w f32-vec) (b0 f64) (r i64) (m i64) (k i64)) -> !f64-vec
+  (if (fx>= r m) out
+    (let* ((dot (ref-gemm-dot x w (fx* r k) 0 1 0 k 0.0))
+           (s (f64/ 1.0 (f64+ 1.0 (mp/exp (f64- 0.0 (f64+ dot b0))))))
+           ((o1 !f64-vec) (put out r s)))
+      (ref-sig-row o1 x w b0 (fx+ r 1) m k))))
+
+;; FP64 reference for 4-way horizontal weight pack [R, C] x 4 -> [R, 4*C].
+(def- ref-pack4w ((w0 f32-vec) (w1 f32-vec) (w2 f32-vec) (w3 f32-vec) (r i64) (c i64)) -> f64-vec
+  (ref-pack4w-loop (f64-vec-make (fx* (fx* r c) 4) 0.0) w0 w1 w2 w3 0 (fx* r c) c))
+
+;; Element loop for ref-pack4w.
+(def- ref-pack4w-loop ((out !f64-vec) (w0 f32-vec) (w1 f32-vec) (w2 f32-vec) (w3 f32-vec)
+                       (i i64) (tot i64) (c i64)) -> !f64-vec
+  (if (fx>= i tot) out
+    (let* ((row (fx/ i c))
+           (col (fxmod i c))
+           (base (fx+ (fx* row (fx* 4 c)) col))
+           ((o1 !f64-vec) (put out base (at w0 i)))
+           ((o2 !f64-vec) (put o1 (fx+ base c) (at w1 i)))
+           ((o3 !f64-vec) (put o2 (fx+ base (fx* 2 c)) (at w2 i)))
+           ((o4 !f64-vec) (put o3 (fx+ base (fx* 3 c)) (at w3 i))))
+      (ref-pack4w-loop o4 w0 w1 w2 w3 (fx+ i 1) tot c))))
+
+;; FP64 reference for 1 of 4 splits of [L, 4*C] into [L, C] at chunk qidx (0..3).
+(def- ref-split4-chunk ((src f32-vec) (l i64) (c i64) (qidx i64)) -> f64-vec
+  (ref-split4-loop (f64-vec-make (fx* l c) 0.0) src 0 (fx* l c) c qidx))
+
+;; Element loop for ref-split4-chunk.
+(def- ref-split4-loop ((out !f64-vec) (src f32-vec) (i i64) (tot i64) (c i64) (qidx i64)) -> !f64-vec
+  (if (fx>= i tot) out
+    (let* ((row (fx/ i c))
+           (col (fxmod i c))
+           (sidx (fx+ (fx+ (fx* row (fx* 4 c)) (fx* qidx c)) col))
+           ((o1 !f64-vec) (put out i (at src sidx))))
+      (ref-split4-loop o1 src (fx+ i 1) tot c qidx))))
+
+;; FP64 reference for D=64 INT8 TBE SUM pooling: out[b, t, d].
+(def- ref-tbe-u8 ((q u8-vec) (qp f32-vec) (ro i64-vec) (idx i64-vec) (bo i64-vec)
+                  (b i64) (nt i64) (tot-r i64)) -> f64-vec
+  (ref-tbe-bt (f64-vec-make (fx* (fx* b nt) 64) 0.0) q qp ro idx bo 0 b nt tot-r))
+
+;; (b, t) bag loop for ref-tbe-u8.
+(def- ref-tbe-bt ((out !f64-vec) (q u8-vec) (qp f32-vec) (ro i64-vec) (idx i64-vec) (bo i64-vec)
+                  (k i64) (b i64) (nt i64) (tot-r i64)) -> !f64-vec
+  (if (fx>= k (fx* b nt)) out
+    (let* ((ti (fx/ k b))
+           (bi (fxmod k b))
+           (b0 (at bo k))
+           (b1 (at bo (fx+ k 1)))
+           (r0 (at ro ti))
+           (r1 (at ro (fx+ ti 1)))
+           (obase (fx* (fx+ (fx* bi nt) ti) 64))
+           ((o1 !f64-vec) (ref-tbe-bag out q qp idx b0 b1 r0 r1 tot-r obase)))
+      (ref-tbe-bt o1 q qp ro idx bo (fx+ k 1) b nt tot-r))))
+
+;; Accumulates indices [pos..b1) for one bag into out[obase..obase+64).
+(def- ref-tbe-bag ((out !f64-vec) (q u8-vec) (qp f32-vec) (idx i64-vec) (pos i64) (b1 i64)
+                   (r0 i64) (r1 i64) (tot-r i64) (obase i64)) -> !f64-vec
+  (if (fx>= pos b1) out
+    (let ((li (at idx pos)))
+      (if (or (fx< li 0) (fx>= li (fx- r1 r0)))
+        (ref-tbe-bag out q qp idx (fx+ pos 1) b1 r0 r1 tot-r obase)
+        (let* ((gr (fx+ r0 li))
+               (sc (at qp (fx* gr 2)))
+               (bi (at qp (fx+ (fx* gr 2) 1)))
+               ((o1 !f64-vec) (ref-tbe-row out q gr sc bi obase 0)))
+          (ref-tbe-bag o1 q qp idx (fx+ pos 1) b1 r0 r1 tot-r obase))))))
+
+;; Adds dequantized row gr (64 elements) into out[obase..obase+64).
+(def- ref-tbe-row ((out !f64-vec) (q u8-vec) (gr i64) (sc f64) (bi f64) (obase i64) (j i64)) -> !f64-vec
+  (if (fx>= j 64) out
+    (let* ((qv (f64 (at q (fx+ (fx* gr 64) j))))
+           (dv (f64+ (f64* qv sc) bi))
+           ((o1 !f64-vec) (put out (fx+ obase j) (f64+ (at out (fx+ obase j)) dv))))
+      (ref-tbe-row o1 q gr sc bi obase (fx+ j 1)))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2: Live CUDA daemon helpers & parity / misaligned / A-B-A / 719 tests
+;; ---------------------------------------------------------------------------
+
+;; Loads raw PTX into the runtime daemon via rt-kernel-load-ptx.
+(def- load-ptx! ((sess rt/RtSession) (name str) (ptx str) (bx i64)) -> i64 (!io !fs !net !try)
+  (must-ok (cat "KERNEL_LOAD " name) (rt/rt-kernel-load-ptx sess name ptx bx)))
+
+;; Frees a list of device handles.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (progn (rt/rt-free sess (car hs)) (free-all! sess (cdr hs)))))
+
+;; Queries active_handles from the daemon INFO map.
+(def- live-handles ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (let* ((info (must-ok "INFO" (rt/rt-info sess)))
+         (v (strx/parse-int-strict (get-or info "active_handles" "-1"))))
+    (if (null v) -1 v)))
+
+;; Uploads a u8-vec buffer to the daemon and returns its handle.
+(def- upload-u8! ((sess rt/RtSession) (v u8-vec)) -> i64 (!io !fs !net !try)
+  (must-ok "UPLOAD u8" (rt/rt-upload-bytes sess 'u8 (len v) v)))
+
+;; Injects a byte shift on %rd0 in PTX right after loading p_x / p_in / p_q for misaligned-base testing.
+(def- shift-ptx-rd0 ((ptx str) (needle str) (shift-bytes i64)) -> str
+  (let ((i (string-find ptx needle 0)))
+    (if (fx< i 0) (error (cat "shift-ptx-rd0: needle not found: " needle))
+      (let ((e (fx+ i (len needle))))
+        (cat (sub ptx 0 e) "\n  add.u64 %rd0, %rd0, " (str shift-bytes) "; sub.u64 %rd1, %rd1, 1;" (sub ptx e (len ptx)))))))
+
+;; Tests one GEMM+Bias+ReLU kernel (BN=4 or BN=8) against FP64 reference, optionally with +4B X shift.
+(def- test-gemm-one! ((sess rt/RtSession) (label str) (kid i64) (bn i64) (m i64) (n i64) (k i64) (shift4 bool)) -> bool (!io !fs !net !try)
+  (let* ((xv (gen-f32 (fx* m k) (fx+ (fx* m 13) k) 0.5))
+         (wv (gen-f32 (fx* k n) (fx+ (fx* k 7) n) 0.5))
+         (bv (gen-f32 n (fx+ n 31) 0.25))
+         (ref (ref-gemm-br xv wv bv m n k))
+         (hx (must-ok "up x" (rt/rt-upload-f32 sess (if shift4 (prepend-f32 xv) xv))))
+         (hw (must-ok "up w" (rt/rt-upload-f32 sess wv)))
+         (hb (must-ok "up b" (rt/rt-upload-f32 sess bv)))
+         (l0 (cat "FILL f32 " (str (fx+ (fx* m n) 16)) " 7.0"))
+         (l1 (cat "KERNEL_LAUNCH " (str kid) " " (str (sbm/sb-cdiv n bn)) " " (str (sbm/sb-cdiv m 32))
+                  " 1 128 1 1 0 7 r:f32:p:0 r:f32:p:1 r:f32:p:2 w:f32:r:0 s:u32:"
+                  (str m) " s:u32:" (str n) " s:u32:" (str k)))
+         (pid (must-ok "pc" (rt/rt-plan-create sess 3 '(0) (list l0 l1))))
+         (outs (must-ok "pr" (rt/rt-plan-run sess pid (list hx hw hb) nil)))
+         (got (must-ok "dl" (rt/rt-download-f32 sess (car outs))))
+         (err (max-abs-err got ref 0 (fx* m n) 0.0))
+         (c0 (at got (fx* m n)))
+         (_pf (rt/rt-plan-free sess pid))
+         (_f (free-all! sess (cons hx (cons hw (cons hb outs))))))
+    (assert! (f64< err 1.0e-5) (cat label " max_abs=" (str err)))
+    (assert! (f64< (let ((d (f64- c0 7.0))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1.0e-5) (cat label " canary clobbered"))
+    t))
+
+;; Tests sigmoid head kernel against FP64 reference, optionally with +4B X shift.
+(def- test-sig-one! ((sess rt/RtSession) (label str) (kid i64) (m i64) (k i64) (shift4 bool)) -> bool (!io !fs !net !try)
+  (let* ((xv (gen-f32 (fx* m k) (fx+ m k) 0.4))
+         (wv (gen-f32 k (fx+ (fx* m 5) k) 0.4))
+         (bv (f32-vec-make 1 -0.15))
+         (ref (ref-sig xv wv -0.15 m k))
+         (hx (must-ok "up x" (rt/rt-upload-f32 sess (if shift4 (prepend-f32 xv) xv))))
+         (hw (must-ok "up w" (rt/rt-upload-f32 sess wv)))
+         (hb (must-ok "up b" (rt/rt-upload-f32 sess bv)))
+         (l0 (cat "FILL f32 " (str (fx+ m 8)) " 7.0"))
+         (l1 (sbm/sb-sig-launch-line kid "p:0" "p:1" "p:2" "r:0" m k))
+         (pid (must-ok "pc" (rt/rt-plan-create sess 3 '(0) (list l0 l1))))
+         (outs (must-ok "pr" (rt/rt-plan-run sess pid (list hx hw hb) nil)))
+         (got (must-ok "dl" (rt/rt-download-f32 sess (car outs))))
+         (err (max-abs-err got ref 0 m 0.0))
+         (_pf (rt/rt-plan-free sess pid))
+         (_f (free-all! sess (cons hx (cons hw (cons hb outs))))))
+    (assert! (f64< err 1.0e-5) (cat label " max_abs=" (str err)))
+    t))
+
+;; Tests hstu_pack_4w_colcat_f32 against FP64 reference (bit-exact).
+(def- test-pack4w-one! ((sess rt/RtSession) (label str) (kid i64) (r i64) (c i64)) -> bool (!io !fs !net !try)
+  (let* ((n (fx* r c))
+         (w0 (gen-f32 n 101 1.0)) (w1 (gen-f32 n 202 1.0))
+         (w2 (gen-f32 n 303 1.0)) (w3 (gen-f32 n 404 1.0))
+         (ref (ref-pack4w w0 w1 w2 w3 r c))
+         (h0 (must-ok "up0" (rt/rt-upload-f32 sess w0))) (h1 (must-ok "up1" (rt/rt-upload-f32 sess w1)))
+         (h2 (must-ok "up2" (rt/rt-upload-f32 sess w2))) (h3 (must-ok "up3" (rt/rt-upload-f32 sess w3)))
+         (l0 (cat "FILL f32 " (str (fx+ (fx* n 4) 8)) " 7.0"))
+         (l1 (hsf/hstu-pack4w-launch-line kid "p:0" "p:1" "p:2" "p:3" "r:0" r c))
+         (pid (must-ok "pc" (rt/rt-plan-create sess 4 '(0) (list l0 l1))))
+         (outs (must-ok "pr" (rt/rt-plan-run sess pid (list h0 h1 h2 h3) nil)))
+         (got (must-ok "dl" (rt/rt-download-f32 sess (car outs))))
+         (err (max-abs-err got ref 0 (fx* n 4) 0.0))
+         (_pf (rt/rt-plan-free sess pid))
+         (_f (free-all! sess (append (list h0 h1 h2 h3) outs))))
+    (assert! (f64= err 0.0) (cat label " max_abs=" (str err)))
+    t))
+
+;; Tests hstu_split_qkvu_v4_f32 against FP64 reference (bit-exact), optionally with +4B input shift.
+(def- test-split4-one! ((sess rt/RtSession) (label str) (kid i64) (l i64) (c i64) (shift4 bool)) -> bool (!io !fs !net !try)
+  (let* ((n (fx* l c))
+         (src (gen-f32 (fx* n 4) (fx+ l c) 1.0))
+         (hi (must-ok "up in" (rt/rt-upload-f32 sess (if shift4 (prepend-f32 src) src))))
+         (l0 (cat "FILL f32 " (str n) " 7.0"))
+         (l4 (hsf/hstu-split4-launch-line kid "p:0" "r:0" "r:1" "r:2" "r:3" l c))
+         (pid (must-ok "pc" (rt/rt-plan-create sess 1 '(0 1 2 3) (list l0 l0 l0 l0 l4))))
+         (outs (must-ok "pr" (rt/rt-plan-run sess pid (list hi) nil)))
+         (gq (must-ok "dlq" (rt/rt-download-f32 sess (nth 0 outs))))
+         (gk (must-ok "dlk" (rt/rt-download-f32 sess (nth 1 outs))))
+         (gv (must-ok "dlv" (rt/rt-download-f32 sess (nth 2 outs))))
+         (gu (must-ok "dlu" (rt/rt-download-f32 sess (nth 3 outs))))
+         (eq (max-abs-err gq (ref-split4-chunk src l c 0) 0 n 0.0))
+         (ek (max-abs-err gk (ref-split4-chunk src l c 1) 0 n 0.0))
+         (ev (max-abs-err gv (ref-split4-chunk src l c 2) 0 n 0.0))
+         (eu (max-abs-err gu (ref-split4-chunk src l c 3) 0 n 0.0))
+         (_pf (rt/rt-plan-free sess pid))
+         (_f (free-all! sess (cons hi outs))))
+    (assert! (and (f64= eq 0.0) (f64= ek 0.0) (f64= ev 0.0) (f64= eu 0.0))
+             (cat label " split err=" (str eq) "/" (str ek) "/" (str ev) "/" (str eu)))
+    t))
+
+;; Builds a deterministic u8-vec of length n (optionally prepended with 1 canary byte).
+(def- make-u8-vec ((n i64) (prepend1 bool)) -> u8-vec
+  (let ((tot (if prepend1 (fx+ n 1) n)))
+    (fill-u8! (u8-vec-make tot 0) 0 n (if prepend1 1 0))))
+
+;; Fills dst[off..off+n) with deterministic byte values.
+(def- fill-u8! ((b !u8-vec) (i i64) (n i64) (off i64)) -> !u8-vec
+  (if (fx>= i n) b
+    (let (((b1 !u8-vec) (put b (fx+ i off) (fxmod (fx+ (fx* i 37) 13) 256))))
+      (fill-u8! b1 (fx+ i 1) n off))))
+
+;; Converts a list of i64s into an i64-vec.
+(def- list->i64v ((xs (list i64))) -> i64-vec
+  (fill-i64v! (i64-vec-make (length xs) 0) xs 0))
+
+;; Tail loop of list->i64v.
+(def- fill-i64v! ((v !i64-vec) (xs (list i64)) (i i64)) -> !i64-vec
+  (if (null xs) v
+    (let (((v1 !i64-vec) (put v i (car xs))))
+      (fill-i64v! v1 (cdr xs) (fx+ i 1)))))
+
+;; Tests dlrm_tbe_u8_v4_fwd_f32 (odd B=7, T=3, R=15, empty bag, OOB index skip), optionally with +1B q shift.
+(def- test-tbe-u8-one! ((sess rt/RtSession) (label str) (kid i64) (shift1 bool)) -> bool (!io !fs !net !try)
+  (let* ((b 7) (nt 3) (tot-r 15)
+         (q-raw (make-u8-vec (fx* tot-r 64) nil))
+         (q-up (if shift1 (make-u8-vec (fx* tot-r 64) t) q-raw))
+         (qp (gen-f32 (fx* tot-r 2) 777 0.25))
+         (ro (list->i64v '(0 5 10 15)))
+         ;; 21 bags (T=3 x B=7): includes empty bag, multi-hot bags, and OOB index (99) which must be skipped.
+         (idx (list->i64v '(0 3 1 4 2 2 99 0 1 3 4 0 2 1 3 4 2 0 1 4 3 2 1 0 4)))
+         (bo (list->i64v '(0 2 2 4 6 8 9 11 12 13 15 16 17 18 19 20 21 22 23 24 25 25)))
+         (ref (ref-tbe-u8 q-raw qp ro idx bo b nt tot-r))
+         (hq (upload-u8! sess q-up))
+         (hqp (must-ok "up qp" (rt/rt-upload-f32 sess qp)))
+         (hro (must-ok "up ro" (rt/rt-upload-i64 sess ro)))
+         (hidx (must-ok "up idx" (rt/rt-upload-i64 sess idx)))
+         (hbo (must-ok "up bo" (rt/rt-upload-i64 sess bo)))
+         (l0 (cat "FILL f32 " (str (fx* (fx* b nt) 64)) " 7.0"))
+         (l1 (sbm/sb-tbe-u8-launch-line kid "p:0" "p:1" "p:2" "p:3" "p:4" "r:0" b nt tot-r 64))
+         (pid (must-ok "pc" (rt/rt-plan-create sess 5 '(0) (list l0 l1))))
+         (outs (must-ok "pr" (rt/rt-plan-run sess pid (list hq hqp hro hidx hbo) nil)))
+         (got (must-ok "dl" (rt/rt-download-f32 sess (car outs))))
+         (err (max-abs-err got ref 0 (fx* (fx* b nt) 64) 0.0))
+         (_pf (rt/rt-plan-free sess pid))
+         (_f (free-all! sess (append (list hq hqp hro hidx hbo) outs))))
+    (assert! (f64< err 1.0e-5) (cat label " max_abs=" (str err)))
+    t))
+
+;; Live CUDA-Graph A/B/A bit-exact replay check on BN4 GEMM + sigmoid plan.
+(def- test-cgraph-aba! ((sess rt/RtSession) (k-bn4 i64) (k-sig i64)) -> bool (!io !fs !net !try)
+  (let* ((m 17) (n 16) (k 13)
+         (xa (gen-f32 (fx* m k) 501 0.5))
+         (xb (gen-f32 (fx* m k) 909 0.5))
+         (w1 (gen-f32 (fx* k n) 502 0.5))
+         (b1 (gen-f32 n 503 0.25))
+         (w2 (gen-f32 n 504 0.5))
+         (b2 (f32-vec-make 1 0.1))
+         (hxa (must-ok "xa" (rt/rt-upload-f32 sess xa)))
+         (hxb (must-ok "xb" (rt/rt-upload-f32 sess xb)))
+         (hw1 (must-ok "w1" (rt/rt-upload-f32 sess w1)))
+         (hb1 (must-ok "b1" (rt/rt-upload-f32 sess b1)))
+         (hw2 (must-ok "w2" (rt/rt-upload-f32 sess w2)))
+         (hb2 (must-ok "b2" (rt/rt-upload-f32 sess b2)))
+         (ops (list (cat "ALLOC f32 " (str (fx* m n)) " UNINIT")
+                    (sbm/sb-gemm-bn4-launch-line k-bn4 "p:0" "p:1" "p:2" "r:0" m n k)
+                    (cat "ALLOC f32 " (str m) " UNINIT")
+                    (sbm/sb-sig-launch-line k-sig "r:0" "p:3" "p:4" "r:2" m n)))
+         (pid (must-ok "pc aba" (rt/rt-plan-create sess 5 '(2) ops)))
+         (oa1 (must-ok "run A1" (rt/rt-plan-run sess pid (list hxa hw1 hb1 hw2 hb2) nil)))
+         (va1 (must-ok "dl A1" (rt/rt-download-f32 sess (car oa1))))
+         (ob (must-ok "run B" (rt/rt-plan-run sess pid (list hxb hw1 hb1 hw2 hb2) nil)))
+         (vb (must-ok "dl B" (rt/rt-download-f32 sess (car ob))))
+         (oa2 (must-ok "run A2" (rt/rt-plan-run sess pid (list hxa hw1 hb1 hw2 hb2) nil)))
+         (va2 (must-ok "dl A2" (rt/rt-download-f32 sess (car oa2))))
+         (d-aa (max-abs-f32 va1 va2 0 m 0.0))
+         (d-ab (max-abs-f32 va1 vb 0 m 0.0))
+         (_pf (rt/rt-plan-free sess pid))
+         (_f (free-all! sess (append (list hxa hxb hw1 hb1 hw2 hb2) (append oa1 (append ob oa2))))))
+    (assert! (f64= d-aa 0.0) (cat "A/B/A replay drift: " (str d-aa)))
+    (assert! (f64> d-ab 1.0e-4) (cat "A vs B unexpectedly identical: " (str d-ab)))
+    (print "[PASS] Gate 2c: live CUDA-Graph A/B/A bit-exact replay verified")
+    t))
+
+;; Starts an isolated CUDA daemon, runs launch-cmd on loaded kernel, and asserts a fail-closed trap error.
+(def- check-trap-res! ((gpu rt/RtSession) (label str) (r any)) -> bool (!io !fs !net !exec !try)
+  (let ((_s (xa-try (lambda () (rt/rt-stop gpu))))
+        (failed (or (eq (at r 0) 'err)
+                    (and (pairp (at r 1)) (eq (car (at r 1)) 'err)))))
+    (assert! failed (cat "trap probe did NOT fail closed: " label))
+    t))
+
+;; Runs live fail-closed 719 trap probes (undersized len, R>65535, D!=64, bx!=128) in isolated daemons.
+(def- gate2d-traps! ((launcher str)) -> bool (!io !fs !net !exec !try)
+  ;; 1. Undersized output buffer on BN4 GEMM (y_len=4 < M*N=16) -> 719 trap
+  (let* ((g1 (must-ok "start t1" (rt/rt-start launcher "cuda")))
+         (r1 (xa-try (lambda ()
+                       (let* ((kid (load-ptx! g1 (sbm/sb-gemm32-name) (sbm/sb-gemm32-ptx) 128))
+                              (hx (must-ok "x" (rt/rt-upload-f32 g1 (f32-vec-make 16 1.0))))
+                              (hw (must-ok "w" (rt/rt-upload-f32 g1 (f32-vec-make 16 1.0))))
+                              (hb (must-ok "b" (rt/rt-upload-f32 g1 (f32-vec-make 4 0.0))))
+                              (hy (must-ok "y" (rt/rt-upload-f32 g1 (f32-vec-make 4 0.0)))))
+                         (rt/rt-rpc g1 (cat "KERNEL_LAUNCH " (str kid) " 1 1 1 128 1 1 0 7 r:f32:" (str hx)
+                                            " r:f32:" (str hw) " r:f32:" (str hb) " w:f32:" (str hy)
+                                            " s:u32:4 s:u32:4 s:u32:4")))))))
+    (check-trap-res! g1 "undersized y_len BN4" r1))
+  ;; 2. Out-of-range R > 65535 on hstu_pack_4w_colcat_f32 -> 719 trap
+  (let* ((g2 (must-ok "start t2" (rt/rt-start launcher "cuda")))
+         (r2 (xa-try (lambda ()
+                       (let* ((kid (load-ptx! g2 (hsf/hstu-pack4w-name) (hsf/hstu-pack4w-ptx) 128))
+                              (h (must-ok "h" (rt/rt-upload-f32 g2 (f32-vec-make 16 1.0))))
+                              (ho (must-ok "o" (rt/rt-upload-f32 g2 (f32-vec-make 64 0.0)))))
+                         (rt/rt-rpc g2 (cat "KERNEL_LAUNCH " (str kid) " 1 1 1 128 1 1 0 7 r:f32:" (str h)
+                                            " r:f32:" (str h) " r:f32:" (str h) " r:f32:" (str h)
+                                            " w:f32:" (str ho) " s:u32:65536 s:u32:1")))))))
+    (check-trap-res! g2 "R>65535 pack4w" r2))
+  ;; 3. D != 64 on dlrm_tbe_u8_v4_fwd_f32 -> 719 trap
+  (let* ((g3 (must-ok "start t3" (rt/rt-start launcher "cuda")))
+         (r3 (xa-try (lambda ()
+                       (let* ((kid (load-ptx! g3 (sbm/sb-tbe-u8-name) (sbm/sb-tbe-u8-ptx) 128))
+                              (hq (upload-u8! g3 (u8-vec-make 64 0)))
+                              (hqp (must-ok "qp" (rt/rt-upload-f32 g3 (f32-vec-make 2 1.0))))
+                              (hro (must-ok "ro" (rt/rt-upload-i64 g3 (list->i64v '(0 1)))))
+                              (hidx (must-ok "idx" (rt/rt-upload-i64 g3 (list->i64v '(0)))))
+                              (hbo (must-ok "bo" (rt/rt-upload-i64 g3 (list->i64v '(0 1)))))
+                              (ho (must-ok "o" (rt/rt-upload-f32 g3 (f32-vec-make 64 0.0)))))
+                         (rt/rt-rpc g3 (cat "KERNEL_LAUNCH " (str kid) " 1 1 1 128 1 1 0 10 r:u8:" (str hq)
+                                            " r:f32:" (str hqp) " r:i64:" (str hro) " r:i64:" (str hidx)
+                                            " r:i64:" (str hbo) " w:f32:" (str ho) " s:u32:1 s:u32:1 s:u32:1 s:u32:32")))))))
+    (check-trap-res! g3 "D!=64 tbe_u8" r3))
+  ;; 4. Wrong blockDim.x (64 != 128) on hstu_split_qkvu_v4_f32 -> 719 trap
+  (let* ((g4 (must-ok "start t4" (rt/rt-start launcher "cuda")))
+         (r4 (xa-try (lambda ()
+                       (let* ((kid (load-ptx! g4 (hsf/hstu-split4-name) (hsf/hstu-split4-ptx) 64))
+                              (hi (must-ok "in" (rt/rt-upload-f32 g4 (f32-vec-make 16 1.0))))
+                              (hq (must-ok "q" (rt/rt-upload-f32 g4 (f32-vec-make 4 0.0))))
+                              (hk (must-ok "k" (rt/rt-upload-f32 g4 (f32-vec-make 4 0.0))))
+                              (hv (must-ok "v" (rt/rt-upload-f32 g4 (f32-vec-make 4 0.0))))
+                              (hu (must-ok "u" (rt/rt-upload-f32 g4 (f32-vec-make 4 0.0)))))
+                         (rt/rt-rpc g4 (cat "KERNEL_LAUNCH " (str kid) " 1 1 1 64 1 1 0 7 r:f32:" (str hi)
+                                            " w:f32:" (str hq) " w:f32:" (str hk) " w:f32:" (str hv) " w:f32:" (str hu)
+                                            " s:u32:1 s:u32:4")))))))
+    (check-trap-res! g4 "bx!=128 split4" r4))
+  (print "[PASS] Gate 2d: live fail-closed 719 trap probes verified (undersized len, R>65535, D!=64, bx!=128)")
+  t)
+
+;; Runs Gate 2a (all 6 kernels aligned+odd), Gate 2b (+4B/+1B misaligned fallback), and Gate 2c (A/B/A).
+(def- gate2-live! ((gpu rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((h0 (live-handles gpu))
+         (k-bn4 (load-ptx! gpu (sbm/sb-gemm32-name) (sbm/sb-gemm32-ptx) 128))
+         (k-bn8 (load-ptx! gpu (sbm/sb-gemm16-name) (sbm/sb-gemm16-ptx) 128))
+         (k-sig (load-ptx! gpu (sbm/sb-sig-name) (sbm/sb-sig-ptx) 128))
+         (k-tbe (load-ptx! gpu (sbm/sb-tbe-u8-name) (sbm/sb-tbe-u8-ptx) 128))
+         (k-pk4 (load-ptx! gpu (hsf/hstu-pack4w-name) (hsf/hstu-pack4w-ptx) 128))
+         (k-sp4 (load-ptx! gpu (hsf/hstu-split4-name) (hsf/hstu-split4-ptx) 128))
+         ;; Shifted +4B (+1B for u8) variants to exercise base-pointer misalignment fallback on aligned shapes.
+         (k-bn4-m (load-ptx! gpu (sbm/sb-gemm32-name) (shift-ptx-rd0 (sbm/sb-gemm32-ptx) "ld.param.u64 %rd0, [p_x]; ld.param.u64 %rd1, [p_x_len];" 4) 128))
+         (k-bn8-m (load-ptx! gpu (sbm/sb-gemm16-name) (shift-ptx-rd0 (sbm/sb-gemm16-ptx) "ld.param.u64 %rd0, [p_x]; ld.param.u64 %rd1, [p_x_len];" 4) 128))
+         (k-sig-m (load-ptx! gpu (sbm/sb-sig-name) (shift-ptx-rd0 (sbm/sb-sig-ptx) "ld.param.u64 %rd0, [p_x]; ld.param.u64 %rd1, [p_x_len];" 4) 128))
+         (k-tbe-m (load-ptx! gpu (sbm/sb-tbe-u8-name) (shift-ptx-rd0 (sbm/sb-tbe-u8-ptx) "ld.param.u64 %rd0, [p_q]; ld.param.u64 %rd1, [p_q_len];" 1) 128))
+         (k-sp4-m (load-ptx! gpu (hsf/hstu-split4-name) (shift-ptx-rd0 (hsf/hstu-split4-ptx) "ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_in_len];" 4) 128)))
+    ;; Gate 2a: aligned + odd/non-tile-multiple shapes for all 6 kernels
+    (test-gemm-one! gpu "BN4 aligned 32x64x32" k-bn4 4 32 64 32 nil)
+    (test-gemm-one! gpu "BN4 odd 17x13x19" k-bn4 4 17 13 19 nil)
+    (test-gemm-one! gpu "BN8 aligned 32x32x64" k-bn8 8 32 32 64 nil)
+    (test-gemm-one! gpu "BN8 odd 35x19x29" k-bn8 8 35 19 29 nil)
+    (test-sig-one! gpu "sig aligned 32x256" k-sig 32 256 nil)
+    (test-sig-one! gpu "sig odd 7x19" k-sig 7 19 nil)
+    (test-tbe-u8-one! gpu "tbe_u8 odd B=7 T=3" k-tbe nil)
+    (test-pack4w-one! gpu "pack4w aligned 16x32" k-pk4 16 32)
+    (test-pack4w-one! gpu "pack4w odd 7x13" k-pk4 7 13)
+    (test-split4-one! gpu "split4 aligned 16x128" k-sp4 16 128 nil)
+    (test-split4-one! gpu "split4 odd 13x19" k-sp4 13 19 nil)
+    (print "[PASS] Gate 2a: all 6 kernels aligned + odd/non-tile-multiple parity <= 1e-5")
+    ;; Gate 2b: +4B (+1B for u8) misaligned base-pointer scalar fallback parity
+    (test-gemm-one! gpu "BN4 +4B misalign 16x16x32" k-bn4-m 4 16 16 32 t)
+    (test-gemm-one! gpu "BN8 +4B misalign 16x16x32" k-bn8-m 8 16 16 32 t)
+    (test-sig-one! gpu "sig +4B misalign 16x64" k-sig-m 16 64 t)
+    (test-tbe-u8-one! gpu "tbe_u8 +1B misalign B=7 T=3" k-tbe-m t)
+    (test-split4-one! gpu "split4 +4B misalign 16x64" k-sp4-m 16 64 t)
+    (print "[PASS] Gate 2b: +4B / +1B misaligned pointer scalar fallback parity <= 1e-5")
+    ;; Gate 2c: live CUDA-Graph A/B/A bit-exact replay
+    (test-cgraph-aba! gpu k-bn4 k-sig)
+    (let ((h1 (live-handles gpu)))
+      (assert! (fx= h0 h1) (cat "GPU handle leak: " (str h0) " -> " (str h1))))
+    t))
+
+;; Writes a launcher wrapper enabling CUDA-Graph capture (and optional compute-sanitizer prefix).
+(def- make-launcher! ((dir str) (bin str) (prefix str)) -> str (!fs !try)
+  (let ((path (sh/path-join dir "cuda-cr20-w3")))
+    (assert! (sh/write-atomic path (cat "#!/bin/sh\nexport ALIEN_ML_PLAN_CGRAPH=1\nexec " prefix "'"
+                                        (strx/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448)
+             "write launcher")
+    path))
+
+;; True when CUDA is explicitly masked via CUDA_VISIBLE_DEVICES="".
+(def- cuda-masked-p () -> bool (!fs-ro !exec !try)
+  (let ((cvd (sh/getenv "CUDA_VISIBLE_DEVICES")))
+    (and (stringp cvd) (equal cvd ""))))
+
+;; Returns ALIEN_ML_RT_BIN or builds the source-fingerprinted daemon binary.
+(def- daemon-bin () -> str (!io !fs !fs-ro !exec !try)
+  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (if (equal bin "") (must-ok "rt-build-daemon" (rt/rt-build-daemon "." nil)) bin)))
+
+;; Runs one compute-sanitizer tool over the live Gate 2a+2b+2c daemon and asserts 0 errors/hazards.
+(def- sanitize-one! ((dir str) (bin str) (cs str) (tool str) (extra str)) -> bool (!io !fs !net !exec !try)
+  (let* ((log (sh/path-join dir (cat "cs_" tool ".log")))
+         (prefix (cat "'" cs "' --tool " tool " " extra " --log-file '" log "' "))
+         (launcher (make-launcher! dir bin prefix))
+         (gpu (must-ok (cat "start cs " tool) (rt/rt-start launcher "cuda")))
+         (r (xa-try (lambda () (gate2-live! gpu))))
+         (_s (xa-try (lambda () (rt/rt-stop gpu))))
+         (_ck (if (eq (at r 0) 'err) (error (str (at r 1))) t))
+         (txt (read-file log)))
+    (assert! (or (strx/contains txt "ERROR SUMMARY: 0 errors")
+                 (strx/contains txt "RACECHECK SUMMARY: 0 hazards"))
+             (cat "compute-sanitizer " tool " failed:\n" txt))
+    (print (cat "[PASS] Gate 3: compute-sanitizer --tool " tool " clean (0 errors/hazards)"))
+    t))
+
+;; Opt-in Gate 3 (ALIEN_CR20_SANITIZE=1): memcheck, racecheck info, initcheck, synccheck.
+(def- gate3-sanitize! ((dir str) (bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((p0 (sh/which "compute-sanitizer"))
+         (cs (cond ((not (null p0)) p0)
+                   ((sh/exec-p "/usr/local/cuda-12.8/bin/compute-sanitizer") "/usr/local/cuda-12.8/bin/compute-sanitizer")
+                   (t ""))))
+    (cond ((not (equal (sh/getenv-or "ALIEN_CR20_SANITIZE" "") "1"))
+           (print "[SKIP] Gate 3: compute-sanitizer (set ALIEN_CR20_SANITIZE=1)"))
+          ((equal cs "") (print "[SKIP] Gate 3: compute-sanitizer not found"))
+          (t (sanitize-one! dir bin cs "memcheck" "")
+             (sanitize-one! dir bin cs "racecheck" "--racecheck-detect-level info")
+             (sanitize-one! dir bin cs "initcheck" "")
+             (sanitize-one! dir bin cs "synccheck" "")))
+    t))
+
+;; Entry point verifying structural, ptxas, live CUDA parity/misaligned/A-B-A/719, and optional sanitizer gates.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((dir (sh/mktemp-dir "alien-cr20-w3"))
+         (r (xa-try
+              (lambda ()
+                (let ((ds (sbm/sb-dlrm-small-kernels))
+                      (hs (hsf/hstu-small-kernels)))
+                  (assert! (fx= (length ds) 4) "expected 4 DLRM small-batch kernels")
+                  (assert! (fx= (length hs) 2) "expected 2 HSTU small-batch kernels")
+                  (gate1-caps!)
+                  (check-dlrm-specs! ds)
+                  (check-hstu-specs! hs)
+                  (check-launch-lines!)
+                  (gate1-ptxas! dir)
+                  (if (and (cuda-masked-p) (not (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1")))
+                    (print "[SKIP] Gate 2 / 3: CUDA_VISIBLE_DEVICES is empty")
+                    (let* ((bin (daemon-bin))
+                           (launcher (make-launcher! dir bin ""))
+                           (gpu-r (rt/rt-start launcher "cuda")))
+                      (if (or (not (eq (car gpu-r) 'ok)) (not (equal (rt/rtsession-backend (cdr gpu-r)) "cuda")))
+                        (progn
+                          (if (eq (car gpu-r) 'ok) (rt/rt-stop (cdr gpu-r)) t)
+                          (if (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1")
+                            (error (cat "CR20-W3: CUDA daemon unavailable: " (format-sexp gpu-r)))
+                            (print "[SKIP] Gate 2 / 3: CUDA daemon unavailable")))
+                        (let* ((gpu (cdr gpu-r))
+                               (r2 (xa-try (lambda () (gate2-live! gpu)))))
+                          (rt/rt-stop gpu)
+                          (if (eq (at r2 0) 'err) (error (str (at r2 1))) t)
+                          (gate2d-traps! launcher)
+                          (gate3-sanitize! dir bin)))))
+                  (print "CUDA_SMALL_BATCH_RECSYS_TEST_PASS")
+                  t))))
+         (_rm (sh/rm-rf dir)))
+    (if (eq (at r 0) 'err) (error (str (at r 1))) 0)))
