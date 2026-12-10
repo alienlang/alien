@@ -231,6 +231,10 @@
     ("lib/os_keystore_tpm.aln" 1200 ("result" "os_sys" "crypto" "os_boot_access" "os_boot_codec" "os_keystore_be" "os_keystore_tpm_wire" "os_hal_types" "os_hal_core" "os_hal_tpm" "os_hal_rot_drv"))
     ("lib/os_keystore.aln" 1700 ("result" "os_sys" "os_boot_access" "os_boot_sm" "os_boot_codec" "os_boot_kdf" "os_keystore_be" "crypto_safe"))
     ("lib/os_keystore_fs_bridge.aln" 160 ("result" "os_sys" "os_keystore_be" "os_keystore" "os_fs_flash_hal"))
+    ("lib/os_keystore_user.aln" 650 ("result" "os_sys" "os_boot_access" "os_boot_codec" "os_boot_kdf" "os_keystore_be" "os_keystore" "crypto" "crypto_safe" "argon2"))
+    ("lib/os_pkg_install.aln" 650 ("result" "os_sys" "os_boot_access" "os_boot_codec" "os_boot_blob" "os_keystore_be" "os_keystore" "os_keystore_user" "crypto" "crypto_mldsa" "crypto_safe"))
+    ("lib/os_boot_ops_v2.aln" 650 ("result" "os_sys" "os_boot_access" "os_boot_codec" "os_boot_blob" "os_boot_sig" "os_boot_ctl" "crypto"))
+    ("lib/os_wasm_opfs_env.aln" 250 ("result" "os_sys" "crypto_safe"))
     ("lib/os_init.aln" 1600 ("result" "os_sys" "os_boot_access" "os_boot_sm"))
     ("lib/os_init_pkg.aln" 1300 ("result" "os_sys" "os_boot_access" "os_boot_codec" "os_boot_blob" "os_boot_policy" "os_boot_commit" "os_init"))
     ("lib/os_init_ui_bridge.aln" 160 ("result" "os_sys" "os_boot_codec" "os_boot_policy_wire" "os_ui_svc_state" "os_ui_svc_ops" "os_input" "os_consent"))
@@ -299,8 +303,8 @@
          (r-t1-udp (closure-of root ovr (list "os_sys" "os_access" "os_net_access" "os_net_core_t1" "os_net_l2l3" "os_boot_access" "os_boot_codec" "os_boot_blob" "os_boot_ctl" "os_init" "os_init_pkg")))
          (r-t2-host (closure-of root ovr (list "os_sys" "os_access" "os_net_access" "os_net_host_loop" "os_fs_core" "os_boot_access" "os_boot_codec" "os_boot_blob" "os_boot_ctl" "os_boot_sig" "os_init" "os_init_pkg")))
          (r-t2-nat (closure-of root ovr (list "os_sys" "os_access" "os_net_access" "os_net_native_loop" "os_fs_core" "os_boot_access" "os_boot_codec" "os_boot_blob" "os_boot_ctl" "os_boot_sig" "os_init" "os_init_pkg")))
-         (r-t2-tpm (closure-of root ovr (list "os_sys" "os_access" "os_net_access" "os_net_native_loop" "os_fs_crypto" "os_boot_access" "os_boot_codec" "os_boot_blob" "os_boot_ctl" "os_boot_sig" "os_init" "os_init_pkg" "os_keystore" "os_keystore_tpm" "os_keystore_fs_bridge")))
-         (r-t3-hw (closure-of root ovr (list "os_sys" "os_access" "os_net_access" "os_net_native_loop" "os_fs_crypto" "os_ui_access" "os_ui_svc" "os_ui_hw" "os_boot_access" "os_boot_codec" "os_boot_blob" "os_boot_ctl" "os_boot_sig" "os_init" "os_init_pkg" "os_keystore" "os_keystore_tpm" "os_keystore_fs_bridge" "os_init_ui_bridge")))
+         (r-t2-tpm (closure-of root ovr (list "os_sys" "os_access" "os_net_access" "os_net_native_loop" "os_fs_crypto" "os_boot_access" "os_boot_codec" "os_boot_blob" "os_boot_ctl" "os_boot_sig" "os_init" "os_init_pkg" "os_keystore" "os_keystore_tpm" "os_keystore_fs_bridge" "os_keystore_user" "os_pkg_install" "os_boot_ops_v2")))
+         (r-t3-hw (closure-of root ovr (list "os_sys" "os_access" "os_net_access" "os_net_native_loop" "os_fs_crypto" "os_ui_access" "os_ui_svc" "os_ui_hw" "os_boot_access" "os_boot_codec" "os_boot_blob" "os_boot_ctl" "os_boot_sig" "os_init" "os_init_pkg" "os_keystore" "os_keystore_tpm" "os_keystore_fs_bridge" "os_keystore_user" "os_pkg_install" "os_boot_ops_v2" "os_init_ui_bridge")))
          (r-s1 (if (has ovr "@stage1") (closure-bfs root ovr (get ovr "@stage1") nil nil)
                  (closure-bfs root ovr (append (file-imports (sh/path-join root "examples/alien_os/boot_stage1/stage1.aln"))
                                                (list "os_keystore_tpm_s1")) nil nil)))
@@ -325,10 +329,10 @@
          (b7 (first-denied-except c-tpm (crypto-pats) c-crypto))
          (b8 (first-denied non-test (list "os_keystore_sim")))
          (b9 (first-denied non-test (list "os_keystore_fixture")))
-         (b10 (first-denied c-s1 (list "os_fs_*" "os_net*" "os_keystore_tpm" "os_keystore" "os_keystore_sim" "os_keystore_fs_bridge" "os_ui_*" "os_init_ui_bridge")))
+         (b10 (first-denied c-s1 (list "os_fs_*" "os_net*" "os_keystore_tpm" "os_keystore" "os_keystore_sim" "os_keystore_fs_bridge" "os_keystore_user" "os_pkg_install" "os_boot_ops_v2" "os_wasm_opfs_env" "os_ui_*" "os_init_ui_bridge")))
          (b11a (first-denied kern-profs (list "os_keystore_tpm_s1")))
-         (b11b (first-denied (append no-ks-profs c-wasm) (list "os_boot_kdf")))
-         (b11c (first-denied c-wasm (list "os_keystore*" "os_fs_*" "os_net*" "os_init_ui_bridge")))
+         (b11b (first-denied (append no-ks-profs c-wasm) (list "os_boot_kdf" "os_keystore_user" "os_pkg_install" "os_boot_ops_v2" "os_wasm_opfs_env")))
+         (b11c (first-denied c-wasm (list "os_keystore*" "os_fs_*" "os_net*" "os_init_ui_bridge" "os_pkg_install" "os_boot_ops_v2" "os_wasm_opfs_env")))
          (b12 (first-denied (append c-t0 (append c-t1-off (append c-t1-udp (append c-t2-host (append c-t2-nat c-t2-tpm))))) (list "os_ui_*" "os_init_ui_bridge")))
          (b13 (first-denied non-test (list "os_boot_cert"))))
     (cond
@@ -785,6 +789,10 @@
 (def- has-sym-sub-p ((syms (list str)) (needle str)) -> bool
   (and (not (null syms)) (or (s/contains (car syms) needle) (has-sym-sub-p (cdr syms) needle))))
 
+;; True when any needle in needles matches any symbol in syms.
+(def- has-any-sym-sub-p ((syms (list str)) (needles (list str))) -> bool
+  (and (not (null needles)) (or (has-sym-sub-p syms (car needles)) (has-any-sym-sub-p syms (cdr needles)))))
+
 ;; Build a relocatable ELF64 .o probe with alien -O2 -g --out-obj and return exit code.
 (def- build-obj-probe ((root str) (src-path str) (obj-path str)) -> i64 (!io !exec)
   (at (sh/exec-cmd (list (sh/path-join root "build/alien") "-O2" "-g" "--lib-dir" (sh/path-join root "lib")
@@ -903,6 +911,17 @@
              (t2n-sig-pos (has-sym-sub-p (at a-t2n 3) "os_boot_sig/bpk-sig-count-doc"))
              (t2t-tpm-pos (has-sym-sub-p (at a-t2t 3) "os_keystore_tpm/"))
              (s1-tpm-pos (has-sym-sub-p (at a-s1 3) "os_keystore_tpm_s1/tpm-s1-provision"))
+             (m5-hooks (list "os_pkg_install/" "os_keystore_user/" "os_boot_ops_v2/" "os_wasm_opfs_env/"
+                             "os_keystore/ks-cap-mint-user" "os_keystore/ks-cap-mint-admin-pkg"
+                             "os_keystore/ks-cap-attenuate-user" "os_keystore/ks-cap-revoke-dom"
+                             "os_keystore/ks-dom-has-live-cap-p" "os_keystore/ks-gate-use-and-burn"
+                             "os_keystore/ks-broker-dsk-derive"))
+             (m5-ok-t0 (not (has-any-sym-sub-p (at a-t0 3) m5-hooks)))
+             (m5-ok-t1 (not (has-any-sym-sub-p (at a-t1 3) m5-hooks)))
+             (m5-ok-t1u (not (has-any-sym-sub-p (at a-t1u 3) m5-hooks)))
+             (m5-ok-t2h (not (has-any-sym-sub-p (at a-t2h 3) m5-hooks)))
+             (m5-ok-t2n (not (has-any-sym-sub-p (at a-t2n 3) m5-hooks)))
+             (m5-ok-s1 (not (has-any-sym-sub-p (at a-s1 3) m5-hooks)))
              (s1-ast-trap (paths-find-trap (mods-to-paths root (at a-s1 4) nil)))
              (s1-tw (sh/path-join td "s1_tree.wasm"))
              (wasm-a (sh/path-join td "bpk_wasm_audit.wasm"))
@@ -935,8 +954,16 @@
              (ok t)
              (ok (chk (and (at a-bare 0) (at a-acc 0) (at a-t0 0) (at a-t1 0) (at a-t1u 0)
                            (at a-t2h 0) t2h-sig-pos (at a-t2n 0) t2n-sig-pos (at a-t2t 0) t2t-tpm-pos
-                           (at a-t3hw 0) (at a-s1 0) s1-tpm-pos)
-                      "M4 all 10 ELF64 -O2 -g probes passed build, full SHT_SYMTAB extent validation, positive anchors & module bans" ok))
+                           (at a-t3hw 0) (at a-s1 0) s1-tpm-pos
+                           m5-ok-t0 m5-ok-t1 m5-ok-t1u m5-ok-t2h m5-ok-t2n m5-ok-s1
+                           (not (has-any-sym-sub-p s1w-names m5-hooks))
+                           (not (has-any-sym-sub-p w-names m5-hooks)))
+                      (cat "M4 ELF64 probes failed: bare=" (str (at a-bare 0)) " acc=" (str (at a-acc 0))
+                           " t0=" (str (at a-t0 0)) " t1=" (str (at a-t1 0)) " t1u=" (str (at a-t1u 0))
+                           " t2h=" (str (at a-t2h 0)) "/" (str t2h-sig-pos) " t2n=" (str (at a-t2n 0)) "/" (str t2n-sig-pos)
+                           " t2t=" (str (at a-t2t 0)) "/" (str t2t-tpm-pos) " t3hw=" (str (at a-t3hw 0))
+                           " s1=" (str (at a-s1 0)) "/" (str s1-tpm-pos)
+                           " m5=" (str m5-ok-t0) "/" (str m5-ok-t1) "/" (str m5-ok-t1u) "/" (str m5-ok-t2h) "/" (str m5-ok-t2n) "/" (str m5-ok-s1)) ok))
              (ok (chk (and (fx= es1w 0) (at s1wa 2) (fx> (at s1wa 0) 0)
                            (has-sym-sub-p s1w-names "stage1/stage1-boot")
                            (has-sym-sub-p s1w-names "os_keystore_tpm_s1/tpm-s1-provision")
@@ -971,13 +998,14 @@
 
 ;; True when repo-relative path p belongs to the AlienOS Boot, Packages & Keystore (bpk) domain.
 (def- bpk-owned-path-p ((p str)) -> bool
-  (any-pat-p p (list "lib/os_boot_*" "lib/os_keystore*" "lib/os_init*" "examples/alien_os/boot_stage1/*"
+  (any-pat-p p (list "lib/os_boot_*" "lib/os_keystore*" "lib/os_init*" "lib/os_pkg_install.aln"
+                     "lib/os_wasm_opfs_env.aln" "examples/alien_os/boot_stage1/*"
                      "examples/alien_os/bpk_wasm.aln" "tests/os_bpk_tpm_sim.c" "tests/run_os_boot_*" "tests/run_os_bpk_*"
                      "tests/run_os_vboot_*" "tests/run_os_keystore*" "tests/run_os_stage1_*" "tests/run_os_init_*"
                      "bench/alien_os/bpk_*" "bench/alien_os/run_bpk_bench.aln" "bench/verify/os/OsBoot*"
                      "bench/verify/os/OsKeystoreSafety.lean" "bench/verify/os/OsInitSafety.lean"
                      "bench/verify/os/AlienOsBootCert.lean" "tools/scripts/alien-pkg.aln"
-                     "docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md")))
+                     "docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md" "docs/ALIEN-OS-BOOT-PKG-POSTV1-DESIGN.md")))
 
 ;; True when at least one path in ps is bpk-owned.
 (def- any-bpk-path-p ((ps (list str))) -> bool
