@@ -1,0 +1,352 @@
+;;; audio_rt.nodes_ns_bands -- Bit-exact ADSP IR ports of WebRTC APM 2-band QMF (32 kHz) and 3-band polyphase
+;;; DCT filter bank (48 kHz) used around NoiseSuppressor and AGC2/AEC (docs/ALIEN-AUDIO-DSP-DESIGN.md sections
+;;; 9, 10.3, 10.4, and 11). Pure.
+;;;
+;;; Upstream provenance:
+;;;   Package:  webrtc-audio-processing 1.3 (SHA-256: 95552fc17faa0202133707bbb3727e8c2cf64d4266fe31bfdb2298d769c1db75)
+;;;   Files:    webrtc/modules/audio_processing/splitting_filter.cc
+;;;             webrtc/modules/audio_processing/three_band_filter_bank.{h,cc}
+;;;             webrtc/common_audio/signal_processing/splitting_filter.c
+;;;   License:  BSD-3-Clause with WebRTC Additional IP Rights Grant (Patents).
+;;;             Full verbatim license and patent grant text retained in `lib/audio_rt/THIRD_PARTY_NOTICES.md`.
+(module audio_rt.nodes_ns_bands
+  (export
+    ns-bands-const-regions ns-bands-const-inits
+    ns-bands-state-regions
+    emit-split-analysis-32k emit-split-synthesis-32k
+    emit-split-analysis-48k emit-split-synthesis-48k)
+
+  (import audio_rt.ir :as ir)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.sched :as sc)
+
+  ;; Exact f32 constant expression.
+  (def- kf32 ((x f64)) -> ir/Expr (ir/XF32 (fe/f32-bits x)))
+
+  ;; Signed 32-bit integer constant expression.
+  (def- ki32 ((v i64)) -> ir/Expr (ir/XInt (ir/TI32) v))
+
+  ;; Guarded + denormal-flushed scalar f32 expression for §5.3 state stores.
+  (def- safe-f ((u ir/Expr)) -> ir/Expr (ir/XFUn (ir/FFlush) (ir/TF32) (ir/XGuard (ir/TF32) u (kf32 0.0))))
+
+  ;; Fused/unfused multiply-add `a * b + c`.
+  (def- fmac ((fused bool) (a ir/Expr) (b ir/Expr) (c ir/Expr)) -> ir/Expr
+    (if fused (ir/XFma (ir/TF32) a b c)
+      (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XFBin (ir/FMul) (ir/TF32) a b) c)))
+
+  ;; Convert list of f64 literals to `ev/Val` f32 list.
+  (def- vf-list ((xs (list f64)) (acc (list ev/Val))) -> (list ev/Val)
+    (if (null xs) (reverse acc) (vf-list (cdr xs) (cons (ev/VF (fe/f32-round (car xs))) acc))))
+
+  ;; ---- 32 kHz 2-band QMF (`WebRtcSpl_AnalysisQMF` / `WebRtcSpl_SynthesisQMF`) ----
+
+  ;; Exact WebRTC `FloatS16ToS16(v)`: `clamp(v, -32768, 32767) + copysign(0.5, v)` truncated to `i16`.
+  (def- float-s16-to-i32 ((v ir/Expr)) -> ir/Expr
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+           (cl (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32 (ir/XGuard f32 v (kf32 0.0)) (kf32 -32768.0))
+                         (kf32 32767.0)))
+           (adj (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 cl (kf32 0.0)) (kf32 -0.5) (kf32 0.5))))
+      (ir/XIUn (ir/ISat16) i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XFBin (ir/FAdd) f32 cl adj)))))
+
+  ;; Exact `WEBRTC_SPL_SCALEDIFF32(A, B, C) = C + (B >> 16) * A + (((uint32_t)(B & 0xFFFF) * A) >> 16)`.
+  (def- scale-diff32 ((a-const i64) (b ir/Expr) (c ir/Expr)) -> ir/Expr
+    (let ((i32 (ir/TI32)))
+      (ir/XIBin (ir/IAddW) i32
+                (ir/XIBin (ir/IAddW) i32 c
+                          (ir/XIBin (ir/IMulW) i32 (ir/XIBin (ir/IShrS) i32 b (ki32 16)) (ki32 a-const)))
+                (ir/XIBin (ir/IShrU) i32
+                          (ir/XIBin (ir/IMulW) i32 (ir/XIBin (ir/IAnd) i32 b (ki32 65535)) (ki32 a-const))
+                          (ki32 16)))))
+
+  ;; Emit one first-order QMF allpass cascade stage (`src -> dst`, len 160, coef `a`, state `st-rn[s0..s1]`).
+  (def- emit-qmf-stage ((src str) (dst str) (a i64) (st-rn str) (s0 i64) (s1 i64)) -> ir/Stmt
+    (let ((i32 (ir/TI32)))
+      (ir/SFor "qs" 1
+        (list
+          (ir/SLet "px" i32 (ir/XLoad i32 st-rn (ir/IConst s0)))
+          (ir/SLet "py" i32 (ir/XLoad i32 st-rn (ir/IConst s1)))
+          (ir/SFor "k" 160
+            (list
+              (ir/SLet "xn" i32 (ir/XLoad i32 src (ir/IVar "k")))
+              (ir/SLet "df" i32 (ir/XIBin (ir/ISubSatS) i32 (ir/XVar "xn") (ir/XVar "py")))
+              (ir/SLet "yn" i32 (scale-diff32 a (ir/XVar "df") (ir/XVar "px")))
+              (ir/SStore i32 dst (ir/IVar "k") (ir/XVar "yn"))
+              (ir/SSet "px" (ir/XVar "xn"))
+              (ir/SSet "py" (ir/XVar "yn"))))
+          (ir/SStore i32 st-rn (ir/IConst s0) (ir/XVar "px"))
+          (ir/SStore i32 st-rn (ir/IConst s1) (ir/XVar "py"))))))
+
+  ;; Emit 3-stage `WebRtcSpl_AllPassQMF(in-buf, 160, out-buf, {c0, c1, c2}, st-rn[off..+5])`.
+  (def- emit-allpass-qmf ((in-buf str) (out-buf str) (c0 i64) (c1 i64) (c2 i64) (st-rn str) (off i64))
+      -> (list ir/Stmt)
+    (list
+      (emit-qmf-stage in-buf out-buf c0 st-rn off (fx+ off 1))
+      (emit-qmf-stage out-buf in-buf c1 st-rn (fx+ off 2) (fx+ off 3))
+      (emit-qmf-stage in-buf out-buf c2 st-rn (fx+ off 4) (fx+ off 5))))
+
+  ;; Emit 32 kHz 2-band QMF Analysis: `full[0..319]` (FloatS16) -> `b0[0..159]`, `b1[0..159]` (FloatS16).
+  (def emit-split-analysis-32k ((full-rn str) (b0-rn str) (b1-rn str) (st-rn str) (tmp-pfx str)) -> (list ir/Stmt)
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+           (h1 (cat tmp-pfx "_h1")) (h2 (cat tmp-pfx "_h2"))
+           (f1 (cat tmp-pfx "_f1")) (f2 (cat tmp-pfx "_f2"))
+           (ev (ir/IMulc 2 (ir/IVar "i"))) (od (ir/IAdd ev (ir/IConst 1))))
+      (append
+        (list
+          (ir/SFor "i" 160
+            (list
+              (ir/SStore i32 h2 (ir/IVar "i")
+                         (ir/XIBin (ir/IShl) i32 (float-s16-to-i32 (ir/XLoad f32 full-rn ev)) (ki32 10)))
+              (ir/SStore i32 h1 (ir/IVar "i")
+                         (ir/XIBin (ir/IShl) i32 (float-s16-to-i32 (ir/XLoad f32 full-rn od)) (ki32 10))))))
+        (append (emit-allpass-qmf h1 f1 6418 36982 57261 st-rn 0)
+          (append (emit-allpass-qmf h2 f2 21333 49062 63010 st-rn 6)
+            (list
+              (ir/SFor "i" 160
+                (list
+                  (ir/SLet "a" i32 (ir/XLoad i32 f1 (ir/IVar "i")))
+                  (ir/SLet "b" i32 (ir/XLoad i32 f2 (ir/IVar "i")))
+                  (ir/SLet "lo" i32
+                           (ir/XIUn (ir/ISat16) i32
+                                    (ir/XIBin (ir/IShrS) i32
+                                              (ir/XIBin (ir/IAddW) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "a") (ir/XVar "b"))
+                                                        (ki32 1024))
+                                              (ki32 11))))
+                  (ir/SLet "hi" i32
+                           (ir/XIUn (ir/ISat16) i32
+                                    (ir/XIBin (ir/IShrS) i32
+                                              (ir/XIBin (ir/IAddW) i32 (ir/XIBin (ir/ISubW) i32 (ir/XVar "a") (ir/XVar "b"))
+                                                        (ki32 1024))
+                                              (ki32 11))))
+                  (ir/SStore f32 b0-rn (ir/IVar "i") (safe-f (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "lo"))))
+                  (ir/SStore f32 b1-rn (ir/IVar "i") (safe-f (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "hi"))))))))))))
+
+  ;; Emit 32 kHz 2-band QMF Synthesis: `b0[0..159]`, `b1[0..159]` (FloatS16) -> `full[0..319]` (FloatS16).
+  (def emit-split-synthesis-32k ((b0-rn str) (b1-rn str) (full-rn str) (st-rn str) (tmp-pfx str)) -> (list ir/Stmt)
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+           (h1 (cat tmp-pfx "_h1")) (h2 (cat tmp-pfx "_h2"))
+           (f1 (cat tmp-pfx "_f1")) (f2 (cat tmp-pfx "_f2"))
+           (ev (ir/IMulc 2 (ir/IVar "i"))) (od (ir/IAdd ev (ir/IConst 1))))
+      (append
+        (list
+          (ir/SFor "i" 160
+            (list
+              (ir/SLet "lo" i32 (float-s16-to-i32 (ir/XLoad f32 b0-rn (ir/IVar "i"))))
+              (ir/SLet "hi" i32 (float-s16-to-i32 (ir/XLoad f32 b1-rn (ir/IVar "i"))))
+              (ir/SStore i32 h1 (ir/IVar "i")
+                         (ir/XIBin (ir/IShl) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "lo") (ir/XVar "hi")) (ki32 10)))
+              (ir/SStore i32 h2 (ir/IVar "i")
+                         (ir/XIBin (ir/IShl) i32 (ir/XIBin (ir/ISubW) i32 (ir/XVar "lo") (ir/XVar "hi")) (ki32 10))))))
+        (append (emit-allpass-qmf h1 f1 21333 49062 63010 st-rn 12)
+          (append (emit-allpass-qmf h2 f2 6418 36982 57261 st-rn 18)
+            (list
+              (ir/SFor "i" 160
+                (list
+                  (ir/SLet "e0" i32
+                           (ir/XIUn (ir/ISat16) i32
+                                    (ir/XIBin (ir/IShrS) i32
+                                              (ir/XIBin (ir/IAddW) i32 (ir/XLoad i32 f2 (ir/IVar "i")) (ki32 512))
+                                              (ki32 10))))
+                  (ir/SLet "o0" i32
+                           (ir/XIUn (ir/ISat16) i32
+                                    (ir/XIBin (ir/IShrS) i32
+                                              (ir/XIBin (ir/IAddW) i32 (ir/XLoad i32 f1 (ir/IVar "i")) (ki32 512))
+                                              (ki32 10))))
+                  (ir/SStore f32 full-rn ev (safe-f (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "e0"))))
+                  (ir/SStore f32 full-rn od (safe-f (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "o0"))))))))))))
+
+  ;; ---- 48 kHz 3-band polyphase DCT filter bank (`ThreeBandFilterBank`) ----
+
+  ;; 10 non-zero filter coefficients `[10][4]` flattened (`kFilterCoeffs`, Kaiser alpha = 3.5).
+  (def- tb-filter-coeffs () -> (list f64)
+    (list
+      -0.00047749 -0.00496888  0.16547118  0.00425496
+      -0.00173287 -0.01585778  0.14989004  0.00994113
+      -0.00304815 -0.02536082  0.12154542  0.01157993
+      -0.00346946 -0.02587886  0.04760441  0.00607594
+      -0.00154717 -0.01136076  0.01387458  0.00186353
+       0.00186353  0.01387458 -0.01136076 -0.00154717
+       0.00607594  0.04760441 -0.02587886 -0.00346946
+       0.00983212  0.08543175 -0.02982767 -0.00383509
+       0.00994113  0.14989004 -0.01585778 -0.00173287
+       0.00425496  0.16547118 -0.00496888 -0.00047749))
+
+  ;; 10 non-zero DCT modulation rows `[10][3]` flattened (`kDctModulation`).
+  (def- tb-dct-mod () -> (list f64)
+    (list
+       2.0  2.0  2.0
+       1.73205077  0.0 -1.73205077
+       1.0 -2.0  1.0
+      -1.0  2.0 -1.0
+      -1.73205077  0.0  1.73205077
+      -2.0 -2.0 -2.0
+      -1.73205077  0.0  1.73205077
+      -1.0  2.0 -1.0
+       1.0 -2.0  1.0
+       1.73205077  0.0 -1.73205077))
+
+  ;; `KConst` regions for 48 kHz 3-band filter bank (`nil` for 16/32 kHz).
+  (def ns-bands-const-regions ((sr i64)) -> (list ir/Region)
+    (if (fx= sr 48000)
+      (list (ir/make-region "tb_filt" (ir/EF32) 40 16 (ir/KConst) "")
+            (ir/make-region "tb_dct" (ir/EF32) 32 16 (ir/KConst) ""))
+      nil))
+
+  ;; `ConstInit` payloads for 48 kHz 3-band filter bank (`nil` for 16/32 kHz).
+  (def ns-bands-const-inits ((sr i64)) -> (list sc/ConstInit)
+    (if (fx= sr 48000)
+      (list (sc/make-constinit "tb_filt" (vf-list (tb-filter-coeffs) nil))
+            (sc/make-constinit "tb_dct" (vf-list (append (tb-dct-mod) (list 0.0 0.0)) nil)))
+      nil))
+
+  ;; `KState` regions needed for band splitting/merging at `sr` (`16000`, `32000`, or `48000`), owned by `owner`.
+  (def ns-bands-state-regions ((sr i64) (owner str) (tmp-pfx str)) -> (list ir/Region)
+    (case sr
+      (32000
+        (list (ir/make-region "qmf_st" (ir/EI32) 24 16 (ir/KState) owner)
+              (ir/make-region (cat tmp-pfx "_h1") (ir/EI32) 160 16 (ir/KState) owner)
+              (ir/make-region (cat tmp-pfx "_h2") (ir/EI32) 160 16 (ir/KState) owner)
+              (ir/make-region (cat tmp-pfx "_f1") (ir/EI32) 160 16 (ir/KState) owner)
+              (ir/make-region (cat tmp-pfx "_f2") (ir/EI32) 160 16 (ir/KState) owner)))
+      (48000
+        (list (ir/make-region "tb_an_st" (ir/EF32) 160 16 (ir/KState) owner)
+              (ir/make-region "tb_sy_st" (ir/EF32) 160 16 (ir/KState) owner)
+              (ir/make-region (cat tmp-pfx "_sub") (ir/EF32) 160 16 (ir/KState) owner)
+              (ir/make-region (cat tmp-pfx "_out") (ir/EF32) 160 16 (ir/KState) owner)
+              (ir/make-region (cat tmp-pfx "_ext") (ir/EF32) 176 16 (ir/KState) owner)))
+      (else nil)))
+
+  ;; Exact `ThreeBandFilterBank::FilterCore` for filter `fi` (`0..9`) and shift `in-shift` (`0..3`):
+  ;; concatenates `state[fi*16 .. fi*16+14]` (15 samples) + `in-sub[0..159]` into `ext[0..174]`, then computes
+  ;; `out[k] = sum_{i=0..3} ext[15 + k - in_shift - 4*i] * tb_filt[4*fi + i]` for `k = 0..159` and updates state!
+  (def- emit-tb-filter-core ((fused bool) (fi i64) (in-shift i64) (in-rn str) (out-rn str)
+                             (st-rn str) (ext-rn str)) -> (list ir/Stmt)
+    (let* ((f32 (ir/TF32))
+           (st-base (fx* fi 16))
+           (f-base (fx* fi 4))
+           (e0 (ir/IAdd (ir/IConst (fx- 15 in-shift)) (ir/IVar "k")))
+           (e1 (ir/IAdd (ir/IConst (fx- 11 in-shift)) (ir/IVar "k")))
+           (e2 (ir/IAdd (ir/IConst (fx- 7 in-shift)) (ir/IVar "k")))
+           (e3 (ir/IAdd (ir/IConst (fx- 3 in-shift)) (ir/IVar "k"))))
+      (list
+        (ir/SFor "k" 15
+          (list (ir/SStore f32 ext-rn (ir/IVar "k")
+                           (safe-f (ir/XLoad f32 st-rn (ir/IAdd (ir/IConst st-base) (ir/IVar "k")))))))
+        (ir/SFor "k" 160
+          (list (ir/SStore f32 ext-rn (ir/IAdd (ir/IConst 15) (ir/IVar "k"))
+                           (safe-f (ir/XLoad f32 in-rn (ir/IVar "k"))))))
+        (ir/SFor "k" 160
+          (list
+            (ir/SLet "y0" f32 (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 ext-rn e0) (ir/XLoad f32 "tb_filt" (ir/IConst f-base))))
+            (ir/SLet "y1" f32 (fmac fused (ir/XLoad f32 ext-rn e1) (ir/XLoad f32 "tb_filt" (ir/IConst (fx+ f-base 1))) (ir/XVar "y0")))
+            (ir/SLet "y2" f32 (fmac fused (ir/XLoad f32 ext-rn e2) (ir/XLoad f32 "tb_filt" (ir/IConst (fx+ f-base 2))) (ir/XVar "y1")))
+            (ir/SLet "y3" f32 (fmac fused (ir/XLoad f32 ext-rn e3) (ir/XLoad f32 "tb_filt" (ir/IConst (fx+ f-base 3))) (ir/XVar "y2")))
+            (ir/SStore f32 out-rn (ir/IVar "k") (safe-f (ir/XVar "y3")))))
+        (ir/SFor "k" 15
+          (list (ir/SStore f32 st-rn (ir/IAdd (ir/IConst st-base) (ir/IVar "k"))
+                           (safe-f (ir/XLoad f32 in-rn (ir/IAdd (ir/IConst 145) (ir/IVar "k"))))))))))
+
+  ;; Emit all active shifts (`in-shift = 0..3`) for one analysis subsampling index `ds` (`0..2`).
+  (def- emit-tb-an-shifts ((fused bool) (ds i64) (sh i64) (sub-rn str) (out-rn str) (ext-rn str)
+                           (b0-rn str) (b1-rn str) (b2-rn str) (acc (list ir/Stmt))) -> (list ir/Stmt)
+    (if (fx>= sh 4)
+      acc
+      (let* ((idx (fx+ ds (fx* sh 3))))
+        (if (or (fx= idx 3) (fx= idx 9))
+          (emit-tb-an-shifts fused ds (fx+ sh 1) sub-rn out-rn ext-rn b0-rn b1-rn b2-rn acc)
+          (let* ((f32 (ir/TF32))
+                 (fi (cond ((fx< idx 3) idx) ((fx< idx 9) (fx- idx 1)) (t (fx- idx 2))))
+                 (db (fx* fi 3))
+                 (fc (emit-tb-filter-core fused fi sh sub-rn out-rn "tb_an_st" ext-rn))
+                 (mod-st
+                   (list
+                     (ir/SFor "n" 160
+                       (list
+                         (ir/SLet "v" f32 (ir/XLoad f32 out-rn (ir/IVar "n")))
+                         (ir/SStore f32 b0-rn (ir/IVar "n")
+                                    (safe-f (fmac fused (ir/XLoad f32 "tb_dct" (ir/IConst db)) (ir/XVar "v")
+                                                  (ir/XLoad f32 b0-rn (ir/IVar "n")))))
+                         (ir/SStore f32 b1-rn (ir/IVar "n")
+                                    (safe-f (fmac fused (ir/XLoad f32 "tb_dct" (ir/IConst (fx+ db 1))) (ir/XVar "v")
+                                                  (ir/XLoad f32 b1-rn (ir/IVar "n")))))
+                         (ir/SStore f32 b2-rn (ir/IVar "n")
+                                    (safe-f (fmac fused (ir/XLoad f32 "tb_dct" (ir/IConst (fx+ db 2))) (ir/XVar "v")
+                                                  (ir/XLoad f32 b2-rn (ir/IVar "n"))))))))))
+            (emit-tb-an-shifts fused ds (fx+ sh 1) sub-rn out-rn ext-rn b0-rn b1-rn b2-rn
+                               (append acc (append fc mod-st))))))))
+
+  ;; Emit all 3 subsampling branches (`ds = 0..2`) of `ThreeBandFilterBank::Analysis`.
+  (def- emit-tb-an-ds ((fused bool) (ds i64) (full-rn str) (sub-rn str) (out-rn str) (ext-rn str)
+                       (b0-rn str) (b1-rn str) (b2-rn str) (acc (list ir/Stmt))) -> (list ir/Stmt)
+    (if (fx>= ds 3)
+      acc
+      (let* ((f32 (ir/TF32))
+             (sub-st (list
+                       (ir/SFor "k" 160
+                         (list (ir/SStore f32 sub-rn (ir/IVar "k")
+                                          (safe-f (ir/XLoad f32 full-rn
+                                                            (ir/IAdd (ir/IConst (fx- 2 ds)) (ir/IMulc 3 (ir/IVar "k")))))))))))
+        (emit-tb-an-ds fused (fx+ ds 1) full-rn sub-rn out-rn ext-rn b0-rn b1-rn b2-rn
+                       (append acc (append sub-st (emit-tb-an-shifts fused ds 0 sub-rn out-rn ext-rn b0-rn b1-rn b2-rn nil)))))))
+
+  ;; Emit 48 kHz `ThreeBandFilterBank::Analysis`: `full[0..479]` -> `b0`, `b1`, `b2` (`[0..159]` each).
+  (def emit-split-analysis-48k ((fused bool) (full-rn str) (b0-rn str) (b1-rn str) (b2-rn str) (tmp-pfx str))
+      -> (list ir/Stmt)
+    (let ((f32 (ir/TF32))
+          (sub-rn (cat tmp-pfx "_sub")) (out-rn (cat tmp-pfx "_out")) (ext-rn (cat tmp-pfx "_ext")))
+      (append
+        (list (ir/SFor "n" 160
+                (list (ir/SStore f32 b0-rn (ir/IVar "n") (kf32 0.0))
+                      (ir/SStore f32 b1-rn (ir/IVar "n") (kf32 0.0))
+                      (ir/SStore f32 b2-rn (ir/IVar "n") (kf32 0.0)))))
+        (emit-tb-an-ds fused 0 full-rn sub-rn out-rn ext-rn b0-rn b1-rn b2-rn nil))))
+
+  ;; Emit all active shifts (`sh = 0..3`) for one synthesis upsampling index `us` (`0..2`).
+  (def- emit-tb-sy-shifts ((fused bool) (us i64) (sh i64) (b0-rn str) (b1-rn str) (b2-rn str)
+                           (sub-rn str) (out-rn str) (ext-rn str) (full-rn str) (acc (list ir/Stmt))) -> (list ir/Stmt)
+    (if (fx>= sh 4)
+      acc
+      (let* ((idx (fx+ us (fx* sh 3))))
+        (if (or (fx= idx 3) (fx= idx 9))
+          (emit-tb-sy-shifts fused us (fx+ sh 1) b0-rn b1-rn b2-rn sub-rn out-rn ext-rn full-rn acc)
+          (let* ((f32 (ir/TF32))
+                 (fi (cond ((fx< idx 3) idx) ((fx< idx 9) (fx- idx 1)) (t (fx- idx 2))))
+                 (db (fx* fi 3))
+                 (prep
+                   (list
+                     (ir/SFor "n" 160
+                       (list
+                         (ir/SLet "m0" f32 (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "tb_dct" (ir/IConst db))
+                                                     (ir/XLoad f32 b0-rn (ir/IVar "n"))))
+                         (ir/SLet "m1" f32 (fmac fused (ir/XLoad f32 "tb_dct" (ir/IConst (fx+ db 1)))
+                                                 (ir/XLoad f32 b1-rn (ir/IVar "n")) (ir/XVar "m0")))
+                         (ir/SLet "m2" f32 (fmac fused (ir/XLoad f32 "tb_dct" (ir/IConst (fx+ db 2)))
+                                                 (ir/XLoad f32 b2-rn (ir/IVar "n")) (ir/XVar "m1")))
+                         (ir/SStore f32 sub-rn (ir/IVar "n") (safe-f (ir/XVar "m2")))))))
+                 (fc (emit-tb-filter-core fused fi sh sub-rn out-rn "tb_sy_st" ext-rn))
+                 (up
+                   (list
+                     (ir/SFor "k" 160
+                       (let ((ix (ir/IAdd (ir/IConst us) (ir/IMulc 3 (ir/IVar "k")))))
+                         (list (ir/SStore f32 full-rn ix
+                                          (safe-f (fmac fused (kf32 3.0) (ir/XLoad f32 out-rn (ir/IVar "k"))
+                                                        (ir/XLoad f32 full-rn ix))))))))))
+            (emit-tb-sy-shifts fused us (fx+ sh 1) b0-rn b1-rn b2-rn sub-rn out-rn ext-rn full-rn
+                               (append acc (append prep (append fc up)))))))))
+
+  ;; Emit all 3 upsampling branches (`us = 0..2`) of `ThreeBandFilterBank::Synthesis`.
+  (def- emit-tb-sy-us ((fused bool) (us i64) (b0-rn str) (b1-rn str) (b2-rn str)
+                       (sub-rn str) (out-rn str) (ext-rn str) (full-rn str) (acc (list ir/Stmt))) -> (list ir/Stmt)
+    (if (fx>= us 3)
+      acc
+      (emit-tb-sy-us fused (fx+ us 1) b0-rn b1-rn b2-rn sub-rn out-rn ext-rn full-rn
+                     (append acc (emit-tb-sy-shifts fused us 0 b0-rn b1-rn b2-rn sub-rn out-rn ext-rn full-rn nil)))))
+
+  ;; Emit 48 kHz `ThreeBandFilterBank::Synthesis`: `b0`, `b1`, `b2` (`[0..159]`) -> `full[0..479]`.
+  (def emit-split-synthesis-48k ((fused bool) (b0-rn str) (b1-rn str) (b2-rn str) (full-rn str) (tmp-pfx str))
+      -> (list ir/Stmt)
+    (let ((f32 (ir/TF32))
+          (sub-rn (cat tmp-pfx "_sub")) (out-rn (cat tmp-pfx "_out")) (ext-rn (cat tmp-pfx "_ext")))
+      (append
+        (list (ir/SFor "k" 480 (list (ir/SStore f32 full-rn (ir/IVar "k") (kf32 0.0)))))
+        (emit-tb-sy-us fused 0 b0-rn b1-rn b2-rn sub-rn out-rn ext-rn full-rn nil)))))

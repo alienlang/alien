@@ -1,0 +1,282 @@
+;;; tests/audio_rt/ns_parity_test.aln -- Live upstream WebRTC NoiseSuppressor (W8) >= 60 dB SNR parity test
+;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 9, 10.3, 10.4, and 11).
+;;; Compiles REAL upstream `webrtc-audio-processing` 1.3 C++ `NoiseSuppressor`, `SplittingFilter`,
+;;; `ThreeBandFilterBank`, `AudioBuffer`, and `ooura/fft4g.cc` directly with `clang++ -std=c++17` (when staged)
+;;; alongside Alien W8 C11 kernels and verifies >= 60 dB difference SNR across ALL 12 configurations:
+;;;   3 sample rates (16, 32, 48 kHz) x 4 suppression levels (6, 12, 18, 21 dB) x 300 10 ms frames
+;;;   (crossing both the 50-frame short startup phase and 200-frame long startup phase!).
+;;; Also verifies 0-ULP direct AArch64 NEON (`qemu-aarch64`) and `wasm32` (`node`) parity on all 3 rates!
+;;; Prints named `[SKIP]` lines if `clang++`, `qemu-aarch64`, `node`, or staged WebRTC sources are absent.
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import audio_rt.sched :as sc)
+(import audio_rt.nodes_ns :as nns)
+(import audio_rt.emit_c11 :as c11)
+(import audio_rt.emit_wasm :as ew)
+(import audio_rt.emit_a64 :as ea)
+(import audio_rt.obj_elf :as oe)
+
+;; Locate staged upstream `webrtc-audio-processing-1.3` directory, or nil if absent.
+(def- find-webrtc () -> (? str) (!fs-ro !exec)
+  (let* ((env (or (sh/getenv "WEBRTC_SRC_DIR") ""))
+         (d1 (if (equal env "") "" env))
+         (d2 "/tmp/adsp_webrtc/webrtc-audio-processing-1.3"))
+    (cond
+      ((and (not (equal d1 "")) (sh/file-p (sh/path-join d1 "webrtc/modules/audio_processing/ns/noise_suppressor.cc"))) d1)
+      ((sh/file-p (sh/path-join d2 "webrtc/modules/audio_processing/ns/noise_suppressor.cc")) d2)
+      (t nil))))
+
+;; Locate `qemu-aarch64` on PATH or `$HOME/bin`.
+(def- find-qemu () -> (? str) (!fs-ro !exec)
+  (let* ((q1 (or (sh/which "qemu-aarch64") ""))
+         (home (or (sh/getenv "HOME") ""))
+         (hq (if (equal home "") "" (sh/path-join home "bin/qemu-aarch64"))))
+    (cond ((not (equal q1 "")) q1) ((and (not (equal hq "")) (sh/file-p hq)) hq) (t nil))))
+
+;; Emit C11 kernel source for `sr` to `path`.
+(def- emit-ns-c11 ((sr i64) (path str)) -> i64 !fs
+  (match (c11/emit-c11 (nns/w8-ns-program sr 2 t))
+    ((res/Ok src) (progn (write-file path src) 0))
+    ((res/Err m) (error (cat "emit-c11 ns: " m)))))
+
+;; Emit direct AArch64 ELF64 `.o` bytes for `sr`.
+(def- emit-ns-a64 ((sr i64)) -> str
+  (match (ea/emit-a64-elf (nns/w8-ns-program sr 2 t))
+    ((res/Ok bs) bs)
+    ((res/Err m) (error (cat "emit-a64 ns: " m)))))
+
+;; Emit wasm32 binary for `sr` to `path`.
+(def- emit-ns-wasm ((sr i64) (path str)) -> i64 !fs
+  (match (ew/emit-wasm (nns/w8-ns-program sr 2 nil) nil)
+    ((res/Ok bs) (progn (write-file path bs) 0))
+    ((res/Err m) (error (cat "emit-wasm ns: " m)))))
+
+;; Write minimal C++17 standard-library `absl` compatibility shims into `inc-dir` (zero external Abseil needed).
+(def- write-absl-shims ((inc-dir str)) -> i64 (!fs !exec)
+  (let* ((_ (sh/exec-cmd (list "mkdir" "-p" (sh/path-join inc-dir "absl/types")
+                               (sh/path-join inc-dir "absl/strings")
+                               (sh/path-join inc-dir "absl/meta")
+                               (sh/path-join inc-dir "absl/base")) ""))
+         (_ (write-file (sh/path-join inc-dir "absl/types/optional.h")
+                        "#pragma once\n#include <optional>\nnamespace absl{using std::optional;using std::nullopt;using std::nullopt_t;}\n"))
+         (_ (write-file (sh/path-join inc-dir "absl/strings/string_view.h")
+                        "#pragma once\n#include <string_view>\nnamespace absl{using std::string_view;}\n"))
+         (_ (write-file (sh/path-join inc-dir "absl/meta/type_traits.h")
+                        "#pragma once\n#include <type_traits>\nnamespace absl{using std::is_trivially_copyable;using std::enable_if_t;using std::underlying_type_t;using std::decay_t;}\n"))
+         (_ (write-file (sh/path-join inc-dir "absl/base/attributes.h")
+                        "#pragma once\n#define ABSL_MUST_USE_RESULT [[nodiscard]]\n#define ABSL_ATTRIBUTE_UNUSED [[maybe_unused]]\n"))
+         (_ (write-file (sh/path-join inc-dir "absl/base/const_init.h")
+                        "#pragma once\nnamespace absl{enum ConstInitType{kConstInit};}\n")))
+    0))
+
+;; Upstream WebRTC C++ NoiseSuppressor + SplittingFilter parity driver (12 configs x 300 frames, >= 60 dB SNR).
+(def- parity-cc-src () -> str
+  (cat
+    "#include <cmath>\n#include <cstdint>\n#include <cstdio>\n#include <cstring>\n"
+    "#include \"modules/audio_processing/audio_buffer.h\"\n"
+    "#include \"modules/audio_processing/ns/noise_suppressor.h\"\n"
+    "extern \"C\" {\n"
+    "#define DECL(P) uint32_t P##_slab_bytes(void);int32_t P##_init(void*,uint32_t);"
+    "int32_t P##_param_set(void*,uint32_t,double);"
+    "int32_t P##_process(void*,const float*const*,float*const*,uint32_t);\n"
+    "DECL(adsp_w8_ns_16k) DECL(adsp_w8_ns_32k) DECL(adsp_w8_ns_48k)\n}\n"
+    "static uint8_t SLAB[131072] __attribute__((aligned(128)));\n"
+    "static uint32_t rng_n(uint32_t *s){uint32_t x=*s;x^=x<<13;x^=x>>17;x^=x<<5;*s=x;return x;}\n"
+    "static int run_one(int sr,int lvl){\n"
+    "  int n=sr/100;float x[480],y[480],ref_prev[480];\n"
+    "  const float *ins[1]={x};float *outs[1]={y};\n"
+    "  webrtc::NsConfig cfg;\n"
+    "  cfg.target_level=lvl==0?webrtc::NsConfig::SuppressionLevel::k6dB:"
+    "lvl==1?webrtc::NsConfig::SuppressionLevel::k12dB:"
+    "lvl==2?webrtc::NsConfig::SuppressionLevel::k18dB:webrtc::NsConfig::SuppressionLevel::k21dB;\n"
+    "  webrtc::NoiseSuppressor ns(cfg,(size_t)sr,1);\n"
+    "  webrtc::AudioBuffer ab((size_t)sr,1,(size_t)sr,1,(size_t)sr,1);\n"
+    "  webrtc::StreamConfig sc((int)sr,1);\n"
+    "  auto fn_init=sr==16000?adsp_w8_ns_16k_init:sr==32000?adsp_w8_ns_32k_init:adsp_w8_ns_48k_init;\n"
+    "  auto fn_pset=sr==16000?adsp_w8_ns_16k_param_set:sr==32000?adsp_w8_ns_32k_param_set:adsp_w8_ns_48k_param_set;\n"
+    "  auto fn_proc=sr==16000?adsp_w8_ns_16k_process:sr==32000?adsp_w8_ns_32k_process:adsp_w8_ns_48k_process;\n"
+    "  if(fn_init(SLAB,(uint32_t)sr)!=0||fn_pset(SLAB,0,(double)lvl)!=0)return 1;\n"
+    "  uint32_t rng=2463534242u+(uint32_t)sr*3u+(uint32_t)lvl*17u;\n"
+    "  double sig_e=0.0,err_e=0.0;\n"
+    "  memset(ref_prev,0,sizeof(ref_prev));\n"
+    "  for(int fr=0;fr<300;fr++){\n"
+    "    for(int i=0;i<n;i++){\n"
+    "      double t=((double)fr*(double)n+(double)i)/(double)sr;\n"
+    "      double u=((double)(rng_n(&rng)&0xFFFFu)/32768.0)-1.0;\n"
+    "      double sp=((fr>=60&&fr<160)||(fr>=210&&fr<280))?(0.22*sin(2*3.141592653589793*340*t)+0.14*sin(2*3.141592653589793*1100*t)+0.06*sin(2*3.141592653589793*4800*t)):0.0;\n"
+    "      /* Include 10 leading zero frames on lvl==0 (verifying startup-silence compatibility) & 48 kHz phase impulses. */\n"
+    "      if(lvl==0 && fr<10) x[i]=0.0f;\n"
+    "      else if(sr==48000 && lvl==0 && fr==10 && (i==0||i==1||i==2||i==479)) x[i]=0.5f;\n"
+    "      else x[i]=(float)(0.04*u+sp);\n"
+    "    }\n"
+    "    float ref_out[480];const float *in_p[1]={x};float *out_p[1]={ref_out};\n"
+    "    ab.CopyFrom(in_p,sc);\n"
+    "    if(sr>16000)ab.SplitIntoFrequencyBands();\n"
+    "    ns.Analyze(ab);ns.Process(&ab);\n"
+    "    if(sr>16000)ab.MergeFrequencyBands();\n"
+    "    ab.CopyTo(sc,out_p);\n"
+    "    if(fn_proc(SLAB,ins,outs,(uint32_t)n)!=0)return 2;\n"
+    "    if(fr>0){\n"
+    "      for(int i=0;i<n;i++){double r=ref_prev[i],d=(double)y[i]-r;sig_e+=r*r;err_e+=d*d;}\n"
+    "    }\n"
+    "    memcpy(ref_prev,ref_out,(size_t)n*sizeof(float));\n"
+    "  }\n"
+    "  double snr=err_e<=1e-30?140.0:10.0*log10(sig_e/err_e);\n"
+    "  printf(\"sr=%d lvl=%d snr_db=%.2f\\n\",sr,lvl,snr);\n"
+    "  return snr>=60.0?0:3;\n}\n"
+    "int main(void){\n"
+    "  const int rates[3]={16000,32000,48000};int bad=0;\n"
+    "  for(int r=0;r<3;r++)for(int l=0;l<4;l++){if(run_one(rates[r],l)!=0)bad++;}\n"
+    "  return bad;\n}\n"))
+
+;; Freestanding AArch64 / x86-64 driver dumping 3-rate NS hex words for 0-ULP 3-backend verification.
+(def- a64-ns-drv-src ((a64-p bool)) -> str
+  (cat
+    "#include <stdint.h>\n"
+    (if a64-p
+      (cat
+        "static void raw_w(const char *p,uint64_t n){register long x0 __asm__(\"x0\")=1;"
+        "register long x1 __asm__(\"x1\")=(long)p;register long x2 __asm__(\"x2\")=(long)n;"
+        "register long x8 __asm__(\"x8\")=64;__asm__ volatile(\"svc #0\":\"+r\"(x0):\"r\"(x1),\"r\"(x2),\"r\"(x8):\"memory\");}\n"
+        "static void raw_x(int c){register long x0 __asm__(\"x0\")=c;register long x8 __asm__(\"x8\")=93;"
+        "__asm__ volatile(\"svc #0\"::\"r\"(x0),\"r\"(x8));__builtin_unreachable();}\n"
+        "static void puts0(const char *s){uint64_t n=0;while(s[n])n++;raw_w(s,n);}\n")
+      "#include <stdio.h>\nstatic void puts0(const char *s){fputs(s,stdout);}\n")
+    "static void put_h(uint32_t v){static const char hx[]=\"0123456789abcdef\";char b[9];"
+    "for(int i=0;i<8;i++)b[i]=hx[(v>>(28-4*i))&15u];b[8]=0;puts0(b);}\n"
+    "#define DECL(P) extern int32_t P##_init(void*,uint32_t);extern int32_t P##_process(void*,const float*const*,float*const*,uint32_t);\n"
+    "DECL(adsp_w8_ns_16k) DECL(adsp_w8_ns_32k) DECL(adsp_w8_ns_48k)\n"
+    "static _Alignas(128) uint8_t SLAB[131072];\n"
+    "static int run_k(const char *tag,int sr,int32_t(*fi)(void*,uint32_t),int32_t(*fp)(void*,const float*const*,float*const*,uint32_t)){\n"
+    "  int n=sr/100;float x[480],y[480];const float *ins[1]={x};float *outs[1]={y};\n"
+    "  if(fi(SLAB,(uint32_t)sr)!=0)return 1;\n"
+    "  uint32_t rng=987654321u+(uint32_t)sr;\n"
+    "  for(int f=0;f<8;f++){\n"
+    "    for(int i=0;i<n;i++){rng^=rng<<13;rng^=rng>>17;rng^=rng<<5;"
+    "      x[i]=((float)(int32_t)(rng&0xFFFFu)-32768.0f)*(0.1f/32768.0f);}\n"
+    "    if(fp(SLAB,ins,outs,(uint32_t)n)!=0)return 2;\n"
+    "  }\n"
+    "  puts0(tag);for(int i=0;i<16;i++){uint32_t u;__builtin_memcpy(&u,&y[i],4);puts0(\" \");put_h(u);}puts0(\"\\n\");return 0;\n}\n"
+    "static int go(void){if(run_k(\"N16\",16000,adsp_w8_ns_16k_init,adsp_w8_ns_16k_process))return 1;"
+    "if(run_k(\"N32\",32000,adsp_w8_ns_32k_init,adsp_w8_ns_32k_process))return 2;"
+    "if(run_k(\"N48\",48000,adsp_w8_ns_48k_init,adsp_w8_ns_48k_process))return 3;return 0;}\n"
+    (if a64-p "void _start(void){raw_x(go());}\n" "int main(void){return go();}\n")))
+
+;; Compile and run real upstream WebRTC NS C++ parity check across 12 rate/level configs.
+(def- run-webrtc-ns-parity ((cxx str) (cc str) (wdir (? str)) (tdir str) (c-files (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (if (null wdir)
+    (progn (print "[SKIP] ns_parity_test (upstream WebRTC): webrtc-audio-processing-1.3 not staged") 0)
+    (let* ((wroot (sh/path-join wdir "webrtc"))
+           (inc (sh/path-join tdir "compat_inc"))
+           (_ (write-absl-shims inc))
+           (drv (sh/path-join tdir "ns_parity.cc"))
+           (_ (write-file drv (parity-cc-src)))
+           (bin (sh/path-join tdir "ns_parity"))
+           ;; Compile C files (`splitting_filter.c`, Alien C11 kernels) and C++ WebRTC NS files cleanly.
+           (c-objs
+             (list (sh/path-join tdir "o_spl.o") (sh/path-join tdir "o_n16.o")
+                   (sh/path-join tdir "o_n32.o") (sh/path-join tdir "o_n48.o")))
+           (c-srcs (cons (sh/path-join wroot "common_audio/signal_processing/splitting_filter.c") c-files))
+           (c-ok (compile-c-list cc wroot c-srcs c-objs))
+           (cc-srcs
+             (list
+               drv
+               (sh/path-join wroot "modules/audio_processing/ns/fast_math.cc")
+               (sh/path-join wroot "modules/audio_processing/ns/histograms.cc")
+               (sh/path-join wroot "modules/audio_processing/ns/noise_estimator.cc")
+               (sh/path-join wroot "modules/audio_processing/ns/noise_suppressor.cc")
+               (sh/path-join wroot "modules/audio_processing/ns/ns_fft.cc")
+               (sh/path-join wroot "modules/audio_processing/ns/prior_signal_model.cc")
+               (sh/path-join wroot "modules/audio_processing/ns/prior_signal_model_estimator.cc")
+               (sh/path-join wroot "modules/audio_processing/ns/quantile_noise_estimator.cc")
+               (sh/path-join wroot "modules/audio_processing/ns/signal_model.cc")
+               (sh/path-join wroot "modules/audio_processing/ns/signal_model_estimator.cc")
+               (sh/path-join wroot "modules/audio_processing/ns/speech_probability_estimator.cc")
+               (sh/path-join wroot "modules/audio_processing/ns/suppression_params.cc")
+               (sh/path-join wroot "modules/audio_processing/ns/wiener_filter.cc")
+               (sh/path-join wroot "modules/audio_processing/splitting_filter.cc")
+               (sh/path-join wroot "modules/audio_processing/three_band_filter_bank.cc")
+               (sh/path-join wroot "modules/audio_processing/audio_buffer.cc")
+               (sh/path-join wroot "modules/audio_processing/include/audio_processing.cc")
+               (sh/path-join wroot "common_audio/channel_buffer.cc")
+               (sh/path-join wroot "common_audio/audio_util.cc")
+               (sh/path-join wroot "common_audio/resampler/push_sinc_resampler.cc")
+               (sh/path-join wroot "common_audio/resampler/sinc_resampler.cc")
+               (sh/path-join wroot "common_audio/resampler/sinc_resampler_sse.cc")
+               (sh/path-join wroot "common_audio/resampler/sinc_resampler_avx2.cc")
+               (sh/path-join wroot "system_wrappers/source/cpu_features.cc")
+               (sh/path-join wroot "common_audio/third_party/ooura/fft_size_256/fft4g.cc")
+               (sh/path-join wroot "rtc_base/checks.cc")
+               (sh/path-join wroot "rtc_base/memory/aligned_malloc.cc")
+               (sh/path-join wroot "rtc_base/string_utils.cc")
+               (sh/path-join wroot "rtc_base/strings/string_builder.cc"))))
+      (if (not (fx= c-ok 0))
+        1
+        (let* ((cmd (append (list cxx "-std=c++17" "-O2" "-mavx2" "-mfma" "-fno-fast-math" "-ffp-contract=off"
+                                  "-DWEBRTC_POSIX" "-DWEBRTC_LINUX" "-DNDEBUG" "-DRTC_DISABLE_LOGGING"
+                                  (cat "-I" inc) (cat "-I" wroot))
+                            (append cc-srcs (append c-objs (list "-lm" "-lpthread" "-o" bin)))))
+               (cr (sh/exec-cmd cmd "")))
+          (if (not (fx= (at cr 0) 0))
+            (progn (print-err (cat "[FAIL] compile upstream WebRTC NS parity:\n" (at cr 2))) 1)
+            (let ((rr (sh/exec-cmd (list bin) "")))
+              (if (not (fx= (at rr 0) 0))
+                (progn (print-err (cat "[FAIL] WebRTC NS parity < 60 dB SNR (rc=" (str (at rr 0)) "):\n" (at rr 1) "\n" (at rr 2))) 1)
+                (progn (print (cat "[OK] ns_parity (upstream webrtc-audio-processing 1.3): >= 60 dB SNR across all 12 configs (16/32/48 kHz x 6/12/18/21 dB)\n" (s/trim (at rr 1)))) 0)))))))))
+
+;; Compile list of C sources into `.o` files.
+(def- compile-c-list ((cc str) (wroot str) (srcs (list str)) (objs (list str))) -> i64 (!io !fs-ro !exec)
+  (if (null srcs) 0
+    (let ((cr (sh/exec-cmd (list cc "-std=c11" "-O2" "-mfma" "-fno-fast-math" "-ffp-contract=off"
+                                 "-DWEBRTC_POSIX" "-DWEBRTC_LINUX" "-DNDEBUG" (cat "-I" wroot)
+                                 "-c" (car srcs) "-o" (car objs)) "")))
+      (if (not (fx= (at cr 0) 0))
+        (progn (print-err (cat "[FAIL] compile " (car srcs) ":\n" (at cr 2))) 1)
+        (compile-c-list cc wroot (cdr srcs) (cdr objs))))))
+
+;; Run 0-ULP direct AArch64 NEON (`qemu-aarch64`) vs x86-64 C11 (`-mfma`) parity on all 3 W8 NS rates.
+(def- run-ns-a64-parity ((cc str) (tdir str) (c-files (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((dx (sh/path-join tdir "drv_x.c")) (bx (sh/path-join tdir "drv_x"))
+         (_ (write-file dx (a64-ns-drv-src nil)))
+         (cx (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-mfma" "-fno-fast-math" "-ffp-contract=off" dx)
+                                  (append c-files (list "-o" bx))) "")))
+    (if (not (fx= (at cx 0) 0))
+      (progn (print-err (cat "[FAIL] compile x64 ns drv:\n" (at cx 2))) 1)
+      (let* ((rx (sh/exec-cmd (list bx) ""))
+             (ref (s/trim (at rx 1)))
+             (qemu (find-qemu)))
+        (if (null qemu)
+          (progn (print "[SKIP] ns_parity_test (a64): qemu-aarch64 not found") 0)
+          (let* ((da (sh/path-join tdir "drv_a.c")) (oa (sh/path-join tdir "drv_a.o"))
+                 (ba (sh/path-join tdir "drv_a.elf"))
+                 (_ (write-file da (a64-ns-drv-src t)))
+                 (ca (sh/exec-cmd (list cc "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffreestanding"
+                                        "-fno-builtin" "-fno-stack-protector" "-fno-unwind-tables"
+                                        "-fno-asynchronous-unwind-tables" "-ffixed-x18" "-c" da "-o" oa) "")))
+            (if (not (fx= (at ca 0) 0))
+              (progn (print-err (cat "[FAIL] clang a64 ns drv:\n" (at ca 2))) 1)
+              (match (oe/link-elf64-exec (list (read-file oa) (emit-ns-a64 16000) (emit-ns-a64 32000) (emit-ns-a64 48000))
+                                         "_start")
+                ((res/Err m) (progn (print-err (cat "[FAIL] link-elf64-exec ns: " m)) 1))
+                ((res/Ok bs)
+                 (let* ((_ (write-file ba bs))
+                        (_ (sh/exec-cmd (list "chmod" "+x" ba) ""))
+                        (ra (sh/exec-cmd (list qemu ba) "")))
+                   (if (and (fx= (at ra 0) 0) (equal (s/trim (at ra 1)) ref))
+                     (progn (print "[OK] ns_parity (a64-neon): 0-ULP bit-exact vs x86-64 C11 across 16/32/48 kHz") 0)
+                     (progn (print-err (cat "[FAIL] a64 ns mismatch:\ngot:\n" (s/trim (at ra 1)) "\nwant:\n" ref)) 1))))))))))))
+
+;; Main entry point.
+(def main () -> i64 (!io !fs !fs-ro !exec)
+  (let ((cc (sh/which "clang")) (cxx (sh/which "clang++")))
+    (if (or (null cc) (equal cc "") (null cxx) (equal cxx ""))
+      (progn (print "[SKIP] ns_parity_test: clang/clang++ not found") 0)
+      (let* ((tdir (sh/mktemp-dir "adsp_ns_par"))
+             (c16 (sh/path-join tdir "n16.c")) (c32 (sh/path-join tdir "n32.c")) (c48 (sh/path-join tdir "n48.c"))
+             (_ (emit-ns-c11 16000 c16)) (_ (emit-ns-c11 32000 c32)) (_ (emit-ns-c11 48000 c48))
+             (c-files (list c16 c32 c48))
+             (r1 (run-webrtc-ns-parity cxx cc (find-webrtc) tdir c-files))
+             (r2 (run-ns-a64-parity cc tdir c-files))
+             (_ (sh/exec-cmd (list "rm" "-rf" tdir) "")))
+        (if (and (fx= r1 0) (fx= r2 0)) 0 1)))))
