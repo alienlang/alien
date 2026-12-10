@@ -1,0 +1,644 @@
+#!/usr/bin/env alien-run
+;;; M13 CR19-W23: Pure-.aln Fused Two-Tower In-Batch InfoNCE / Log-Q Contrastive Retrieval Loss
+;;; & L2-Normalization Forward + Backward Verification Suite (lib/ml/cuda_retrieval_infonce.aln).
+;;;
+;;; Run from the repo root:
+;;;   ./build/alien-run --lib-dir lib tests/ml/m13_cr19_infonce_test.aln
+
+(import ml.cuda_retrieval_infonce :as ic)
+(import ml.runtime :as rt)
+(import sh :as sh)
+(import str :as s)
+
+;; Aborts with a clear diagnostic when an invariant fails.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "m13_cr19_infonce_test: FAIL: " label))))
+
+;; Unwraps (ok . v) or aborts with who.
+(def- ok ((who str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat "m13_cr19_infonce_test: " who ": " (format-sexp r)))))
+
+;; True when thunk raises an error (fail-closed guard check).
+(def- raises-p ((thunk (fn () any))) -> bool !try
+  (eq (at (xa-try thunk) 0) 'err))
+
+;; Returns first index of needle in hay, or (len hay) when absent.
+(def- idx-or-end ((hay str) (needle str)) -> i64
+  (let ((i (string-find hay needle 0))) (if (fx< i 0) (len hay) i)))
+
+;; Counts non-comment lines containing needle.
+(def- count-code-lines ((ls (list str)) (needle str) (acc i64)) -> i64
+  (if (null ls) acc
+    (let ((tr (s/trim-left (car ls))))
+      (count-code-lines (cdr ls) needle
+                        (if (and (not (s/starts-with tr ";")) (s/contains tr needle)) (fx+ acc 1) acc)))))
+
+;; Locates a host tool on PATH or standard CUDA 12.8 locations, or "".
+(def- find-cuda-tool ((name str)) -> str (!fs-ro !exec !try)
+  (let ((p (sh/which name)))
+    (cond
+      ((not (null p)) p)
+      ((sh/exists-p (cat "/usr/local/cuda-12.8/bin/" name)) (cat "/usr/local/cuda-12.8/bin/" name))
+      ((sh/exists-p (cat "/usr/local/cuda/bin/" name)) (cat "/usr/local/cuda/bin/" name))
+      (t ""))))
+
+;; Finds a C compiler on PATH, or "".
+(def- find-cc () -> str (!fs-ro !exec !try)
+  (let ((g (sh/which "gcc")) (c (sh/which "cc")) (cl (sh/which "clang")))
+    (cond ((not (null g)) g) ((not (null c)) c) ((not (null cl)) cl) (t ""))))
+
+;; True when CUDA is not masked off via CUDA_VISIBLE_DEVICES="".
+(def- cuda-enabled-p () -> bool (!fs-ro !exec !try)
+  (let ((v (sh/getenv "CUDA_VISIBLE_DEVICES")))
+    (not (and (stringp v) (equal v "")))))
+
+;; True when ALIEN_ML_REQUIRE_CUDA=1 is set.
+(def- cuda-required-p () -> bool (!fs-ro !exec !try)
+  (let ((v (sh/getenv "ALIEN_ML_REQUIRE_CUDA")))
+    (and (stringp v) (equal v "1"))))
+
+;; True when ALIEN_CR19_SANITIZE=1 is set.
+(def- sanitize-enabled-p () -> bool (!fs-ro !exec !try)
+  (let ((v (sh/getenv "ALIEN_CR19_SANITIZE")))
+    (and (stringp v) (equal v "1"))))
+
+;; Parses an integer value after key (e.g. "captures=") in a space-delimited info string.
+(def- parse-kv-i64 ((txt str) (key str)) -> i64
+  (let ((i (string-find txt key 0)))
+    (if (fx< i 0) -1
+      (let* ((st (fx+ i (len key)))
+             (sp (string-find txt " " st))
+             (en (if (fx< sp 0) (len txt) sp)))
+        (int (sub txt st en))))))
+
+;; Builds an f64-vec from a list of f64 values.
+(def- list->f64v ((xs (list f64))) -> f64-vec
+  (list->f64v-acc xs 0 (f64-vec-make (length xs) 0.0)))
+
+;; Tail-recursive accumulator for list->f64v.
+(def- list->f64v-acc ((xs (list f64)) (i i64) (v f64-vec)) -> f64-vec
+  (if (null xs) v (list->f64v-acc (cdr xs) (fx+ i 1) (put v i (car xs)))))
+
+;; Builds an i64-vec from a list of i64 values.
+(def- list->i64v ((xs (list i64))) -> i64-vec
+  (list->i64v-acc xs 0 (i64-vec-make (length xs) 0)))
+
+;; Tail-recursive accumulator for list->i64v.
+(def- list->i64v-acc ((xs (list i64)) (i i64) (v i64-vec)) -> i64-vec
+  (if (null xs) v (list->i64v-acc (cdr xs) (fx+ i 1) (put v i (car xs)))))
+
+;; Builds an i32-vec from a list of i64 values.
+(def- list->i32v ((xs (list i64))) -> i32-vec
+  (list->i32v-acc xs 0 (i32-vec-make (length xs) 0)))
+
+;; Tail-recursive accumulator for list->i32v.
+(def- list->i32v-acc ((xs (list i64)) (i i64) (v i32-vec)) -> i32-vec
+  (if (null xs) v (list->i32v-acc (cdr xs) (fx+ i 1) (put v i (car xs)))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: Pure --caps none, 0 !dyn, 0 bra.uni, 24/24 ptxas -v & CPU FD Gradcheck
+;; ---------------------------------------------------------------------------
+
+;; Verifies lib/ml/cuda_retrieval_infonce.aln passes --caps none with 0 !dyn.
+(def- gate-caps! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((src (read-file "lib/ml/cuda_retrieval_infonce.aln"))
+         (_nd (check "0 !dyn in cuda_retrieval_infonce.aln"
+                     (fx= (count-code-lines (s/split-lines src) "!dyn" 0) 0)))
+         (probe (cat dir "/caps_probe.aln"))
+         (_w (write-file probe
+               (cat "(import ml.cuda_retrieval_infonce :as ic)\n"
+                    "(def main () -> i64\n"
+                    "  (let ((a (ic/infonce-ptx 'bf16))\n"
+                    "        (b (ic/l2norm-ptx-for \"sm_90\" 'f16)))\n"
+                    "    (if (and (fx> (len a) 100) (fx> (len b) 100)) 0 1)))\n")))
+         (r (sh/exec-cmd (list "build/alien" "--caps" "none" "--lib-dir" "lib" "--file" probe "--run" "main") "")))
+    (check (cat "cuda_retrieval_infonce passes --caps none: " (at r 2)) (fx= (at r 0) 0))
+    (print "[OK] cr19_w23_caps_none (0 !dyn, --caps none clean)")
+    t))
+
+;; Verifies config validators, plan builders, and pure CPU FP64 central FD gradchecks.
+(def- gate-contracts-and-fd! () -> bool (!io !try)
+  (let ((tau (ic/ince-f32-bits 10.0)) (sc (ic/ince-f32-bits 0.25)) (eps (ic/ince-f32-bits 1e-6))
+        (zero (ic/ince-f32-bits 0.0)) (neg (ic/ince-f32-bits -1.0)))
+    (check "infonce ok" (ic/infonce-cfg-ok-p (ic/make-infoncecfg 'bf16 16 128 tau sc 1)))
+    (check "infonce rejects B=0" (not (ic/infonce-cfg-ok-p (ic/make-infoncecfg 'f32 0 16 tau sc 0))))
+    (check "infonce rejects B=65536" (not (ic/infonce-cfg-ok-p (ic/make-infoncecfg 'f32 65536 16 tau sc 0))))
+    (check "infonce rejects N=8193" (not (ic/infonce-cfg-ok-p (ic/make-infoncecfg 'f32 4 8193 tau sc 0))))
+    (check "infonce rejects inv_tau=0" (not (ic/infonce-cfg-ok-p (ic/make-infoncecfg 'f32 4 16 zero sc 0))))
+    (check "infonce rejects scale<0" (not (ic/infonce-cfg-ok-p (ic/make-infoncecfg 'f32 4 16 tau neg 0))))
+    (check "infonce rejects flags=2" (not (ic/infonce-cfg-ok-p (ic/make-infoncecfg 'f32 4 16 tau sc 2))))
+    (check "l2norm ok" (ic/l2norm-cfg-ok-p (ic/make-l2normcfg 'f16 8 64 eps 1)))
+    (check "l2norm rejects D=4097" (not (ic/l2norm-cfg-ok-p (ic/make-l2normcfg 'f32 4 4097 eps 0))))
+    (check "l2norm rejects eps=0" (not (ic/l2norm-cfg-ok-p (ic/make-l2normcfg 'f32 4 16 zero 0))))
+    (check "l2norm rejects mode=2" (not (ic/l2norm-cfg-ok-p (ic/make-l2normcfg 'f32 4 16 eps 2))))
+    (check "two-tower ok" (ic/two-tower-cfg-ok-p (ic/make-twotowercfg 'bf16 8 16 32 tau sc eps 1)))
+    (check "bad dt raises" (raises-p (lambda () (ic/infonce-ptx 'i32))))
+    (check "bad arch raises" (raises-p (lambda () (ic/l2norm-ptx-for "sm_70" 'f32))))
+    (let* ((refs (put (put (put (put (map) "q" "p:0") "k" "p:1") "pos_idx" "p:2") "log_q" "p:3"))
+           (kids (put (put (map) (ic/l2norm-name 'bf16) 1) (ic/infonce-name 'bf16) 2))
+           (pl (ic/two-tower-infonce-plan-build (ic/make-twotowercfg 'bf16 4 8 16 tau sc eps 1) refs kids)))
+      (check "two-tower plan 5 outputs" (fx= (length (ic/inceplan-out-regs pl)) 5)))
+    ;; Pure CPU FP64 central FD gradchecks: InfoNCE (flags=0 & flags=1), L2Norm, and full Two-Tower (dQ & dK)
+    (let* ((sim (list->f64v '(0.8 -0.2 0.3 0.1 -0.5   -0.4 0.9 0.2 -0.1 0.4   0.1 0.2 -0.3 0.7 0.0)))
+           (pos (list->i64v '(0 1 3)))
+           (lq (list->f64v '(-2.1 -3.5 -1.4 -4.0 -2.8)))
+           (e-in0 (ic/infonce-fd-grad-max-err sim pos lq 3 5 5.0 0.3333 0 1e-6))
+           (e-in1 (ic/infonce-fd-grad-max-err sim pos lq 3 5 5.0 0.3333 1 1e-6))
+           (qx (list->f64v '(0.6 -0.8 0.3 0.5   -0.2 0.9 0.4 -0.7   0.1 0.2 -0.5 0.6)))
+           (kx (list->f64v '(0.7 -0.6 0.2 0.4   -0.3 0.8 0.5 -0.6   0.4 -0.1 0.3 0.2   0.2 0.3 -0.4 0.7)))
+           (dy (list->f64v '(0.3 -0.5 0.7 -0.2   0.4 0.1 -0.6 0.8   -0.3 0.2 0.5 -0.4)))
+           (e-l2 (ic/l2norm-fd-grad-max-err qx dy 3 4 1e-5 1e-6))
+           (pos4 (list->i64v '(0 1 3)))
+           (lq4 (list->f64v '(-2.0 -3.2 -1.7 -2.9)))
+           (e-tt (ic/two-tower-fd-grad-max-err qx kx pos4 lq4 3 4 4 4.0 0.3333 1e-5 1 1e-6)))
+      (check (cat "infonce(flags=0) FD err < 1e-6: " (str e-in0)) (f64< e-in0 1e-6))
+      (check (cat "infonce(flags=1) FD err < 1e-6: " (str e-in1)) (f64< e-in1 1e-6))
+      (check (cat "l2norm FD err < 1e-6: " (str e-l2)) (f64< e-l2 1e-6))
+      (check (cat "two-tower(dQ,dK) FD err < 1e-6: " (str e-tt)) (f64< e-tt 1e-6))
+      (print (cat "[OK] cr19_w23_contracts_fd (in0=" (str e-in0) ", in1=" (str e-in1)
+                  ", l2=" (str e-l2) ", tt=" (str e-tt) ")"))))
+  t)
+
+;; Structural PTX audit for one kernel: 0 bra.uni, trap before mul.wide.u32 / global / bar.sync.
+(def- audit-ptx ((name str) (ptx str)) -> bool
+  (let ((ti (string-find ptx "trap;" 0)))
+    (check (cat name ": 0 bra.uni") (not (s/contains ptx "bra.uni")))
+    (check (cat name ": has trap") (fx> ti 0))
+    (check (cat name ": trap before mul.wide.u32") (fx< ti (idx-or-end ptx "mul.wide.u32")))
+    (check (cat name ": trap before ld.global") (fx< ti (idx-or-end ptx "ld.global")))
+    (check (cat name ": trap before st.global") (fx< ti (idx-or-end ptx "st.global")))
+    (check (cat name ": trap before bar.sync") (fx< ti (idx-or-end ptx "bar.sync")))
+    (check (cat name ": has mul.wide.u32") (s/contains ptx "mul.wide.u32"))
+    t))
+
+;; Compiles one PTX file with ptxas -v on arch and verifies 0 stack, 0 spills, 0 warnings.
+(def- check-ptxas-one! ((ptxas str) (dir str) (tag str) (arch str) (ptx str)) -> bool (!fs !exec !try)
+  (let* ((pf (cat dir "/" tag "_" arch ".ptx"))
+         (cf (cat dir "/" tag "_" arch ".cubin"))
+         (_w (write-file pf ptx))
+         (r (sh/exec-cmd (list ptxas "-v" (cat "--gpu-name=" arch) pf "-o" cf) ""))
+         (txt (cat (at r 1) "\n" (at r 2))))
+    (check (cat tag "@" arch ": ptxas rc==0: " txt) (fx= (at r 0) 0))
+    (check (cat tag "@" arch ": 0 stack") (s/contains txt "0 bytes stack frame"))
+    (check (cat tag "@" arch ": 0 spill stores") (s/contains txt "0 bytes spill stores"))
+    (check (cat tag "@" arch ": 0 spill loads") (s/contains txt "0 bytes spill loads"))
+    (check (cat tag "@" arch ": 0 warnings") (not (s/contains txt "warning")))
+    t))
+
+;; Audits and ptxas-compiles all 6 kernels across sm_80/86/90/100 (24/24 builds).
+(def- gate-ptx-matrix! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((ptxas (find-cuda-tool "ptxas"))
+         (k80 (ic/ince-all-kernels-for "sm_80"))
+         (k90 (ic/ince-all-kernels-for "sm_90")))
+    (check "6 kernels total" (fx= (length k80) 6))
+    (gate-ptx-loop! ptxas dir k80 k90)
+    (if (equal ptxas "")
+      (print "[SKIP] cr19_w23_ptxas: ptxas not found (structural audit passed 6/6)")
+      (print "[OK] cr19_w23_ptxas (24/24 sm_80/86/90/100: 0 stack, 0 spill, 0 warnings)"))
+    t))
+
+;; Audits and ptxas-compiles each kernel pair across sm_80/86/90/100.
+(def- gate-ptx-loop! ((ptxas str) (dir str) (k80 (list ic/InceKSpec)) (k90 (list ic/InceKSpec))) -> bool (!fs !exec !try)
+  (if (null k80) t
+    (let* ((a (car k80)) (b (car k90)) (nm (ic/incekspec-name a))
+           (p80 (ic/incekspec-ptx a)) (p90 (ic/incekspec-ptx b)))
+      (audit-ptx nm p80)
+      (audit-ptx nm p90)
+      (if (not (equal ptxas ""))
+        (progn
+          (check-ptxas-one! ptxas dir nm "sm_80" p80)
+          (check-ptxas-one! ptxas dir nm "sm_86" p80)
+          (check-ptxas-one! ptxas dir nm "sm_90" p90)
+          (check-ptxas-one! ptxas dir nm "sm_100" p90))
+        nil)
+      (gate-ptx-loop! ptxas dir (cdr k80) (cdr k90)))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2a & Gate 3: C11 CUDA Driver-API Exact-Size + Guard-Band + Traps + Sanitizer
+;; ---------------------------------------------------------------------------
+
+;; C11 CUDA Driver-API harness part 1: dynamic loader, fp16/bf16 codecs, FP64 references.
+(def- c-drv-p1 () -> str
+  (string-join
+    (list
+      "#define _POSIX_C_SOURCE 200809L"
+      "#include <stdio.h>"
+      "#include <stdlib.h>"
+      "#include <stdint.h>"
+      "#include <string.h>"
+      "#include <math.h>"
+      "#include <dlfcn.h>"
+      "#include <unistd.h>"
+      "#include <sys/wait.h>"
+      "typedef int CUresult; typedef int CUdevice; typedef void *CUcontext; typedef void *CUmodule;"
+      "typedef void *CUfunction; typedef void *CUstream; typedef uint64_t CUdeviceptr;"
+      "static CUresult (*p_cuInit)(unsigned); static CUresult (*p_cuDeviceGet)(CUdevice*,int);"
+      "static CUresult (*p_cuCtxCreate)(CUcontext*,unsigned,CUdevice); static CUresult (*p_cuCtxDestroy)(CUcontext);"
+      "static CUresult (*p_cuCtxSynchronize)(void);"
+      "static CUresult (*p_cuModuleLoadDataEx)(CUmodule*,const void*,unsigned,void*,void*);"
+      "static CUresult (*p_cuModuleGetFunction)(CUfunction*,CUmodule,const char*);"
+      "static CUresult (*p_cuMemAlloc)(CUdeviceptr*,size_t); static CUresult (*p_cuMemFree)(CUdeviceptr);"
+      "static CUresult (*p_cuMemcpyHtoD)(CUdeviceptr,const void*,size_t);"
+      "static CUresult (*p_cuMemcpyDtoH)(void*,CUdeviceptr,size_t);"
+      "static CUresult (*p_cuLaunchKernel)(CUfunction,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,CUstream,void**,void**);"
+      "static int load_cuda(void) {"
+      "  void *h = dlopen(\"libcuda.so.1\", RTLD_LAZY); if(!h) h = dlopen(\"libcuda.so\", RTLD_LAZY); if(!h) return 0;"
+      "  *(void**)&p_cuInit = dlsym(h,\"cuInit\"); *(void**)&p_cuDeviceGet = dlsym(h,\"cuDeviceGet\");"
+      "  *(void**)&p_cuCtxCreate = dlsym(h,\"cuCtxCreate_v2\"); *(void**)&p_cuCtxDestroy = dlsym(h,\"cuCtxDestroy_v2\");"
+      "  *(void**)&p_cuCtxSynchronize = dlsym(h,\"cuCtxSynchronize\"); *(void**)&p_cuModuleLoadDataEx = dlsym(h,\"cuModuleLoadDataEx\");"
+      "  *(void**)&p_cuModuleGetFunction = dlsym(h,\"cuModuleGetFunction\"); *(void**)&p_cuMemAlloc = dlsym(h,\"cuMemAlloc_v2\");"
+      "  *(void**)&p_cuMemFree = dlsym(h,\"cuMemFree_v2\"); *(void**)&p_cuMemcpyHtoD = dlsym(h,\"cuMemcpyHtoD_v2\");"
+      "  *(void**)&p_cuMemcpyDtoH = dlsym(h,\"cuMemcpyDtoH_v2\"); *(void**)&p_cuLaunchKernel = dlsym(h,\"cuLaunchKernel\");"
+      "  return p_cuInit && p_cuDeviceGet && p_cuCtxCreate && p_cuLaunchKernel;"
+      "}"
+      "static uint32_t f2u(float x){ uint32_t u; memcpy(&u,&x,4); return u; }"
+      "static uint16_t f2bf(float x){ uint32_t u=f2u(x); u += 0x7fff + ((u>>16)&1); return (uint16_t)(u>>16); }"
+      "static float bf2f(uint16_t h){ uint32_t u=((uint32_t)h)<<16; float f; memcpy(&f,&u,4); return f; }"
+      "static uint16_t f2h(float x){"
+      "  uint32_t u=f2u(x); uint32_t s=(u>>16)&0x8000; int e=((u>>23)&0xff)-127+15; uint32_t m=u&0x7fffff;"
+      "  if(e<=0) return (uint16_t)s; if(e>=31) return (uint16_t)(s|0x7c00);"
+      "  return (uint16_t)(s|((uint32_t)e<<10)|((m+0xfff+((m>>13)&1))>>13));"
+      "}"
+      "static float h2f(uint16_t h){"
+      "  uint32_t s=((uint32_t)(h&0x8000))<<16; int e=(h>>10)&0x1f; uint32_t m=h&0x3ff;"
+      "  uint32_t u=(e==0)?s:(s|((uint32_t)(e-15+127)<<23)|(m<<13)); float f; memcpy(&f,&u,4); return f;"
+      "}"
+      "static char *read_all(const char *p){ FILE *f=fopen(p,\"rb\"); if(!f) return NULL; fseek(f,0,SEEK_END); long n=ftell(f); fseek(f,0,SEEK_SET); char *b=malloc(n+1); if(fread(b,1,n,f)!=(size_t)n){free(b);fclose(f);return NULL;} b[n]=0; fclose(f); return b; }"
+      "static double rnd(uint64_t *s){ *s=*s*6364136223846793005ULL+1442695040888963407ULL; return (double)(*s>>11)*(1.0/9007199254740992.0)*2.0-1.0; }"
+      "static double pack_dt(int dt, uint8_t *buf, size_t i, double v){"
+      "  if(dt==0){ float f=(float)v; memcpy(buf+i*4,&f,4); return (double)f; }"
+      "  if(dt==1){ uint16_t h=f2bf((float)v); memcpy(buf+i*2,&h,2); return (double)bf2f(h); }"
+      "  uint16_t h=f2h((float)v); memcpy(buf+i*2,&h,2); return (double)h2f(h);"
+      "}"
+      "static double unpack_dt(int dt, const uint8_t *buf, size_t i){"
+      "  if(dt==0) return (double)((const float*)buf)[i];"
+      "  if(dt==1) return (double)bf2f(((const uint16_t*)buf)[i]);"
+      "  return (double)h2f(((const uint16_t*)buf)[i]);"
+      "}"
+      "static void fill_nan_dt(int dt, uint8_t *buf, size_t n){"
+      "  if(dt==0){ uint32_t v=0x7FC00000U; for(size_t i=0;i<n;i++) memcpy(buf+i*4,&v,4); }"
+      "  else { uint16_t v=(dt==1)?0x7FC0U:0x7E00U; for(size_t i=0;i<n;i++) memcpy(buf+i*2,&v,2); }"
+      "}")
+    "\n"))
+
+;; C11 CUDA Driver-API harness part 2: InfoNCE + L2Norm exact-size/guard-band/NaN-prefill parity tests.
+(def- c-drv-p2 () -> str
+  (string-join
+    (list
+      "static int test_infonce(const char *dir, const char *kn, int dt, int B, int N, int flags, int misalign, int exact_only) {"
+      "  char path[512]; snprintf(path,sizeof(path),\"%s/%s.ptx\",dir,kn); char *ptx=read_all(path); if(!ptx) return 1;"
+      "  CUmodule mod; CUfunction fn; if(p_cuModuleLoadDataEx(&mod,ptx,0,NULL,NULL)!=0||p_cuModuleGetFunction(&fn,mod,kn)!=0){free(ptx);return 1;} free(ptx);"
+      "  size_t bn=(size_t)B*N, esz=(dt==0)?4:2, sb=bn*esz, pb=(size_t)B*4, lqb=(size_t)N*4;"
+      "  size_t guard=exact_only?0:64, pad=exact_only?0:(misalign?(dt==0?4:2):0), pad4=exact_only?0:(misalign?4:0);"
+      "  uint8_t *hsim=malloc(sb), *hds=malloc(sb+2*guard+16); int32_t *hpos=malloc(pb); float *hlq=malloc(lqb), *hlo=malloc(pb+2*guard+16);"
+      "  double *dsim=malloc(bn*8), *rlo=malloc((size_t)B*8), *rds=malloc(bn*8);"
+      "  uint64_t rng=0x9e3779b97f4a7c15ULL ^ (uint64_t)(B*131+N*17+dt*7+flags*3+misalign);"
+      "  for(size_t i=0;i<bn;i++) dsim[i]=pack_dt(dt,hsim,i,rnd(&rng)*1.2);"
+      "  for(int b=0;b<B;b++) hpos[b]=(b*7+3)%N;"
+      "  for(int j=0;j<N;j++) hlq[j]=(float)(-1.0 - fabs(rnd(&rng))*3.0);"
+      "  float inv_tau=12.5f, scale=1.0f/(float)B;"
+      "  for(int b=0;b<B;b++){ int p=hpos[b]; double mx=-1e300;"
+      "    for(int j=0;j<N;j++){ double z=dsim[(size_t)b*N+j]*inv_tau - (flags?(double)hlq[j]:0.0); if(z>mx) mx=z; }"
+      "    double zz=0; for(int j=0;j<N;j++){ double z=dsim[(size_t)b*N+j]*inv_tau - (flags?(double)hlq[j]:0.0); zz+=exp(z-mx); }"
+      "    double zp=dsim[(size_t)b*N+p]*inv_tau - (flags?(double)hlq[p]:0.0); rlo[b]=log(zz)-(zp-mx);"
+      "    for(int j=0;j<N;j++){ double z=dsim[(size_t)b*N+j]*inv_tau - (flags?(double)hlq[j]:0.0);"
+      "      double pj=exp(z-mx)/zz; rds[(size_t)b*N+j]=(double)scale*(double)inv_tau*(pj-(j==p?1.0:0.0)); }"
+      "  }"
+      "  memset(hds,0x7F,sb+2*guard+16); memset(hlo,0x7F,pb+2*guard+16);"
+      "  fill_nan_dt(dt,hds+guard+pad,bn); fill_nan_dt(0,(uint8_t*)hlo+guard+pad4,(size_t)B);"
+      "  CUdeviceptr dsim0,dpos0,dlq0,dlo0,dds0;"
+      "  p_cuMemAlloc(&dsim0,sb+pad); p_cuMemAlloc(&dpos0,pb+pad4); p_cuMemAlloc(&dlq0,lqb+pad4);"
+      "  p_cuMemAlloc(&dlo0,pb+2*guard+pad4); p_cuMemAlloc(&dds0,sb+2*guard+pad);"
+      "  CUdeviceptr psim=dsim0+pad, ppos=dpos0+pad4, plq=dlq0+pad4, plo=dlo0+guard+pad4, pds=dds0+guard+pad;"
+      "  p_cuMemcpyHtoD(psim,hsim,sb); p_cuMemcpyHtoD(ppos,hpos,pb); p_cuMemcpyHtoD(plq,hlq,lqb);"
+      "  p_cuMemcpyHtoD(dlo0,hlo,pb+2*guard+pad4); p_cuMemcpyHtoD(dds0,hds,sb+2*guard+pad);"
+      "  uint64_t lbn=bn, lb64=B, ln64=N; uint32_t uB=B, uN=N, uT=f2u(inv_tau), uS=f2u(scale), uF=flags;"
+      "  void *args[]={&psim,&lbn,&ppos,&lb64,&plq,&ln64,&plo,&lb64,&pds,&lbn,&uB,&uN,&uT,&uS,&uF};"
+      "  CUresult rc=p_cuLaunchKernel(fn,(unsigned)B,1,1,256,1,1,0,NULL,args,NULL), src=p_cuCtxSynchronize();"
+      "  int fail=(rc!=0||src!=0);"
+      "  if(!fail){"
+      "    p_cuMemcpyDtoH(hlo,dlo0,pb+2*guard+pad4); p_cuMemcpyDtoH(hds,dds0,sb+2*guard+pad);"
+      "    uint8_t *lr=(uint8_t*)hlo, *dr=hds;"
+      "    for(size_t k=0;k<guard;k++) if(lr[k]!=0x7F||lr[guard+pad4+pb+k]!=0x7F||dr[k]!=0x7F||dr[guard+pad+sb+k]!=0x7F) fail=1;"
+      "    float *glo=(float*)(lr+guard+pad4); uint8_t *gds=dr+guard+pad;"
+      "    double atol=(dt==0)?3e-4:((dt==2)?5e-3:2e-2), rtol=(dt==0)?3e-4:((dt==2)?5e-3:2e-2);"
+      "    for(int b=0;b<B&&!fail;b++) if(!isfinite(glo[b])||fabs((double)glo[b]-rlo[b])>atol+rtol*fabs(rlo[b])){fail=1;fprintf(stderr,\"INCE LOSS FAIL %s N=%d f=%d b=%d got=%g ref=%g\\n\",kn,N,flags,b,glo[b],rlo[b]);}"
+      "    for(size_t i=0;i<bn&&!fail;i++){ double g=unpack_dt(dt,gds,i); if(!isfinite(g)||fabs(g-rds[i])>atol+rtol*fabs(rds[i])){fail=1;fprintf(stderr,\"INCE GRAD FAIL %s N=%d f=%d i=%zu got=%g ref=%g\\n\",kn,N,flags,i,g,rds[i]);} }"
+      "  } else fprintf(stderr,\"INCE LAUNCH FAIL %s rc=%d src=%d\\n\",kn,rc,src);"
+      "  p_cuMemFree(dsim0); p_cuMemFree(dpos0); p_cuMemFree(dlq0); p_cuMemFree(dlo0); p_cuMemFree(dds0);"
+      "  free(hsim); free(hds); free(hpos); free(hlq); free(hlo); free(dsim); free(rlo); free(rds); return fail;"
+      "}"
+      "static int test_l2norm(const char *dir, const char *kn, int dt, int B, int D, int misalign, int exact_only) {"
+      "  char path[512]; snprintf(path,sizeof(path),\"%s/%s.ptx\",dir,kn); char *ptx=read_all(path); if(!ptx) return 1;"
+      "  CUmodule mod; CUfunction fn; if(p_cuModuleLoadDataEx(&mod,ptx,0,NULL,NULL)!=0||p_cuModuleGetFunction(&fn,mod,kn)!=0){free(ptx);return 1;} free(ptx);"
+      "  size_t bd=(size_t)B*D, esz=(dt==0)?4:2, xb=bd*esz, ib=(size_t)B*4;"
+      "  size_t guard=exact_only?0:64, pad=exact_only?0:(misalign?(dt==0?4:2):0), pad4=exact_only?0:(misalign?4:0);"
+      "  uint8_t *hx=malloc(xb), *hdy=malloc(xb), *hy=malloc(xb+2*guard+16), *hdx=malloc(xb+2*guard+16); float *hinv=malloc(ib+2*guard+16);"
+      "  double *dx_in=malloc(bd*8), *ddy=malloc(bd*8), *ry=malloc(bd*8), *rinv=malloc((size_t)B*8), *rdx=malloc(bd*8);"
+      "  uint64_t rng=0x123456789abcdef0ULL ^ (uint64_t)(B*97+D*31+dt*5+misalign);"
+      "  for(size_t i=0;i<bd;i++){ dx_in[i]=pack_dt(dt,hx,i,rnd(&rng)*2.0); ddy[i]=pack_dt(dt,hdy,i,rnd(&rng)*2.0); }"
+      "  float eps=1e-5f;"
+      "  for(int b=0;b<B;b++){ double ss=0; for(int d=0;d<D;d++){ double v=dx_in[(size_t)b*D+d]; ss+=v*v; }"
+      "    double inv=1.0/sqrt(ss+(double)eps); rinv[b]=inv; double dot=0;"
+      "    for(int d=0;d<D;d++){ double yv=dx_in[(size_t)b*D+d]*inv; ry[(size_t)b*D+d]=yv; dot+=yv*ddy[(size_t)b*D+d]; }"
+      "    for(int d=0;d<D;d++) rdx[(size_t)b*D+d]=(ddy[(size_t)b*D+d]-ry[(size_t)b*D+d]*dot)*inv;"
+      "  }"
+      "  memset(hy,0x7F,xb+2*guard+16); memset(hdx,0x7F,xb+2*guard+16); memset(hinv,0x7F,ib+2*guard+16);"
+      "  fill_nan_dt(dt,hy+guard+pad,bd); fill_nan_dt(dt,hdx+guard+pad,bd); fill_nan_dt(0,(uint8_t*)hinv+guard+pad4,(size_t)B);"
+      "  CUdeviceptr dx0,ddy0,dinv0,dy0,ddx0;"
+      "  p_cuMemAlloc(&dx0,xb+pad); p_cuMemAlloc(&ddy0,xb+pad); p_cuMemAlloc(&dinv0,ib+2*guard+pad4);"
+      "  p_cuMemAlloc(&dy0,xb+2*guard+pad); p_cuMemAlloc(&ddx0,xb+2*guard+pad);"
+      "  CUdeviceptr px=dx0+pad, pdy=ddy0+pad, pinv=dinv0+guard+pad4, py=dy0+guard+pad, pdx=ddx0+guard+pad;"
+      "  p_cuMemcpyHtoD(px,hx,xb); p_cuMemcpyHtoD(pdy,hdy,xb);"
+      "  p_cuMemcpyHtoD(dinv0,hinv,ib+2*guard+pad4); p_cuMemcpyHtoD(dy0,hy,xb+2*guard+pad); p_cuMemcpyHtoD(ddx0,hdx,xb+2*guard+pad);"
+      "  uint64_t lbd=bd, lb64=B; uint32_t uB=B, uD=D, uE=f2u(eps), m0=0, m1=1;"
+      "  void *af[]={&px,&lbd,&px,&lbd,&pinv,&lb64,&py,&lbd,&uB,&uD,&uE,&m0};"
+      "  void *ab[]={&py,&lbd,&pdy,&lbd,&pinv,&lb64,&pdx,&lbd,&uB,&uD,&uE,&m1};"
+      "  CUresult rc1=p_cuLaunchKernel(fn,(unsigned)B,1,1,256,1,1,0,NULL,af,NULL), s1=p_cuCtxSynchronize();"
+      "  CUresult rc2=(rc1==0&&s1==0)?p_cuLaunchKernel(fn,(unsigned)B,1,1,256,1,1,0,NULL,ab,NULL):rc1, s2=(rc2==0)?p_cuCtxSynchronize():s1;"
+      "  int fail=(rc1!=0||s1!=0||rc2!=0||s2!=0);"
+      "  if(!fail){"
+      "    p_cuMemcpyDtoH(hinv,dinv0,ib+2*guard+pad4); p_cuMemcpyDtoH(hy,dy0,xb+2*guard+pad); p_cuMemcpyDtoH(hdx,ddx0,xb+2*guard+pad);"
+      "    uint8_t *ir=(uint8_t*)hinv;"
+      "    for(size_t k=0;k<guard;k++) if(ir[k]!=0x7F||ir[guard+pad4+ib+k]!=0x7F||hy[k]!=0x7F||hy[guard+pad+xb+k]!=0x7F||hdx[k]!=0x7F||hdx[guard+pad+xb+k]!=0x7F) fail=1;"
+      "    double atol=(dt==0)?3e-4:((dt==2)?5e-3:2e-2), rtol=(dt==0)?3e-4:((dt==2)?5e-3:2e-2);"
+      "    for(size_t i=0;i<bd&&!fail;i++){ double gy=unpack_dt(dt,hy+guard+pad,i), gdx=unpack_dt(dt,hdx+guard+pad,i);"
+      "      if(!isfinite(gy)||fabs(gy-ry[i])>atol+rtol*fabs(ry[i])||!isfinite(gdx)||fabs(gdx-rdx[i])>atol+rtol*fabs(rdx[i])){fail=1;fprintf(stderr,\"L2 FAIL %s D=%d i=%zu\\n\",kn,D,i);} }"
+      "  } else fprintf(stderr,\"L2 LAUNCH FAIL %s rc=%d/%d src=%d/%d\\n\",kn,rc1,rc2,s1,s2);"
+      "  p_cuMemFree(dx0); p_cuMemFree(ddy0); p_cuMemFree(dinv0); p_cuMemFree(dy0); p_cuMemFree(ddx0);"
+      "  free(hx); free(hdy); free(hy); free(hdx); free(hinv); free(dx_in); free(ddy); free(ry); free(rinv); free(rdx); return fail;"
+      "}")
+    "\n"))
+
+;; C11 CUDA Driver-API harness part 3: fresh-process 719 trap matrix + main.
+(def- c-drv-p3 () -> str
+  (string-join
+    (list
+      "static int exec_trap(const char *self, const char *dir, const char *kn, int is_l2, int dt, int mode) {"
+      "  pid_t pid=fork(); if(pid>0){ int st=0; waitpid(pid,&st,0); return (WIFEXITED(st)&&WEXITSTATUS(st)==0)?0:1; }"
+      "  char s1[8],s2[8],s3[8]; snprintf(s1,8,\"%d\",is_l2); snprintf(s2,8,\"%d\",dt); snprintf(s3,8,\"%d\",mode);"
+      "  execl(self,self,\"--trap\",dir,kn,s1,s2,s3,(char*)NULL); _exit(127);"
+      "}"
+      "static int run_trap(const char *dir, const char *kn, int is_l2, int dt, int mode) {"
+      "  if(!load_cuda()) return 3; CUcontext ctx; int dev=0;"
+      "  if(p_cuInit(0)!=0||p_cuDeviceGet(&dev,0)!=0||p_cuCtxCreate(&ctx,0,dev)!=0) return 4;"
+      "  char path[512]; snprintf(path,sizeof(path),\"%s/%s.ptx\",dir,kn); char *ptx=read_all(path);"
+      "  CUmodule mod; CUfunction fn; p_cuModuleLoadDataEx(&mod,ptx,0,NULL,NULL); p_cuModuleGetFunction(&fn,mod,kn); free(ptx);"
+      "  int B=4, N=16; size_t bn=64, esz=(dt==0)?4:2; unsigned gx=B, gy=1, gz=1, bx=256;"
+      "  CUresult rc=0, src=0;"
+      "  if(!is_l2){"
+      "    CUdeviceptr dsim,dpos,dlq,dlo,dds; p_cuMemAlloc(&dsim,bn*esz+16); p_cuMemAlloc(&dpos,B*4+16);"
+      "    p_cuMemAlloc(&dlq,N*4+16); p_cuMemAlloc(&dlo,B*4+16); p_cuMemAlloc(&dds,bn*esz+16);"
+      "    int32_t pos[4]={0,1,2,3}; if(mode==14) pos[2]=16; if(mode==15) pos[1]=-1; p_cuMemcpyHtoD(dpos,pos,sizeof(pos));"
+      "    uint64_t ls=bn, lp=B, lq=N, ll=B, ld=bn; uint32_t uB=B, uN=N, uT=f2u(10.0f), uS=f2u(0.25f), uF=1;"
+      "    if(mode==1) bx=128; else if(mode==2) gy=2; else if(mode==3) gz=2; else if(mode==4) gx=B+1;"
+      "    else if(mode==5){ uB=0; ls=lp=lq=ll=ld=~0ULL; } else if(mode==6){ uB=65536; ls=lp=lq=ll=ld=~0ULL; }"
+      "    else if(mode==7){ uB=0xFFFFFFFFU; ls=lp=lq=ll=ld=~0ULL; } else if(mode==8){ uN=0; ls=lp=lq=ll=ld=~0ULL; }"
+      "    else if(mode==9){ uN=8193; ls=lp=lq=ll=ld=~0ULL; } else if(mode==10) uT=0; else if(mode==11) uT=0x7FC00000U;"
+      "    else if(mode==12) uS=f2u(-1.0f); else if(mode==13) uF=2;"
+      "    else if(mode==16) dsim += (dt==0?2:1); else if(mode==17) ld=bn-1; else if(mode==18) dds=dsim; else if(mode==19) dlo=dlq;"
+      "    else if(mode==20) dpos += 2; else if(mode==21) dlq += 2; else if(mode==22) dlo += 2;"
+      "    else if(mode==23) dlo=dsim; else if(mode==24) dlo=dpos; else if(mode==25) dds=dpos;"
+      "    void *a[]={&dsim,&ls,&dpos,&lp,&dlq,&lq,&dlo,&ll,&dds,&ld,&uB,&uN,&uT,&uS,&uF};"
+      "    rc=p_cuLaunchKernel(fn,gx,gy,gz,bx,1,1,0,NULL,a,NULL); src=p_cuCtxSynchronize();"
+      "  } else {"
+      "    CUdeviceptr da,db,di,do0; p_cuMemAlloc(&da,bn*esz+16); p_cuMemAlloc(&db,bn*esz+16); p_cuMemAlloc(&di,B*4+16); p_cuMemAlloc(&do0,bn*esz+16);"
+      "    uint64_t la=bn, lb=bn, li=B, lo=bn; uint32_t uB=B, uD=N, uE=f2u(1e-5f), uM=0;"
+      "    if(mode==1) bx=128; else if(mode==2) gx=B+1; else if(mode==3){ uB=0; la=lb=li=lo=~0ULL; }"
+      "    else if(mode==4){ uB=65536; la=lb=li=lo=~0ULL; } else if(mode==5){ uD=0; la=lb=li=lo=~0ULL; }"
+      "    else if(mode==6){ uD=4097; la=lb=li=lo=~0ULL; } else if(mode==7) uE=0; else if(mode==8) uE=0x7FC00000U;"
+      "    else if(mode==9) uM=2; else if(mode==10) da += (dt==0?2:1); else if(mode==11) lo=bn-1;"
+      "    else if(mode==12) do0=da; else if(mode==13) di=do0;"
+      "    void *a[]={&da,&la,&db,&lb,&di,&li,&do0,&lo,&uB,&uD,&uE,&uM};"
+      "    rc=p_cuLaunchKernel(fn,gx,gy,gz,bx,1,1,0,NULL,a,NULL); src=p_cuCtxSynchronize();"
+      "  }"
+      "  int ok=(mode==0)?(rc==0&&src==0):(rc==0&&src==719);"
+      "  if(!ok) fprintf(stderr,\"TRAP FAIL %s mode=%d rc=%d src=%d\\n\",kn,mode,rc,src);"
+      "  return ok?0:1;"
+      "}"
+      "int main(int argc, char **argv) {"
+      "  if(argc>=7 && strcmp(argv[1],\"--trap\")==0) return run_trap(argv[2],argv[3],atoi(argv[4]),atoi(argv[5]),atoi(argv[6]));"
+      "  if(argc<2) return 2; const char *dir=argv[1]; int san=(argc>=3 && strcmp(argv[2],\"--sanitize\")==0);"
+      "  if(!load_cuda()){ printf(\"[SKIP] gpu_cr19_w23: libcuda.so.1 not available\\n\"); return 77; }"
+      "  CUcontext ctx; int dev=0; if(p_cuInit(0)!=0||p_cuDeviceGet(&dev,0)!=0||p_cuCtxCreate(&ctx,0,dev)!=0){ printf(\"[SKIP] gpu_cr19_w23: no CUDA GPU available\\n\"); return 77; }"
+      "  int err=0;"
+      "  const char *in_ks[3]={\"alien_infonce_logq_fwd_bwd_f32\",\"alien_infonce_logq_fwd_bwd_bf16\",\"alien_infonce_logq_fwd_bwd_f16\"};"
+      "  const char *l2_ks[3]={\"alien_l2norm_fwd_bwd_f32\",\"alien_l2norm_fwd_bwd_bf16\",\"alien_l2norm_fwd_bwd_f16\"};"
+      "  int ns[4]={1,13,256,4096}; int ds[4]={1,13,256,1024};"
+      "  int sns[3]={1,256,8192}; int sds[3]={1,256,4096};"
+      "  for(int dt=0;dt<3;dt++){"
+      "    if(san){ for(int k=0;k<3;k++){ err |= test_infonce(dir,in_ks[dt],dt,2,sns[k],1,0,1); err |= test_l2norm(dir,l2_ks[dt],dt,2,sds[k],0,1); } }"
+      "    else {"
+      "      for(int k=0;k<4;k++){ err |= test_infonce(dir,in_ks[dt],dt,4,ns[k],0,0,0); err |= test_infonce(dir,in_ks[dt],dt,4,ns[k],1,1,0); }"
+      "      for(int k=0;k<4;k++) err |= test_l2norm(dir,l2_ks[dt],dt,4,ds[k],k%2,0);"
+      "    }"
+      "  }"
+      "  p_cuCtxDestroy(ctx);"
+      "  if(!san && !err){"
+      "    for(int m=0;m<=25;m++) err |= exec_trap(argv[0],dir,in_ks[1],0,1,m);"
+      "    for(int m=0;m<=13;m++) err |= exec_trap(argv[0],dir,l2_ks[0],1,0,m);"
+      "  }"
+      "  if(!err) printf(\"[OK] c_driver (6x kernels FP64 parity + N={1,13,256,4096} + flags=0/1 + +2B/+4B misalign + %s)\\n\", san?\"exact-size sanitize N={1,256,8192} D={1,256,4096}\":\"40x traps/OK controls\");"
+      "  return err;"
+      "}")
+    "\n"))
+
+;; Runs compute-sanitizer tools (memcheck, racecheck info, initcheck, synccheck) on bpath.
+(def- run-sanitizers! ((cs str) (bpath str) (dir str) (tools (list str))) -> bool (!exec !try)
+  (if (null tools) t
+    (let* ((tl (car tools))
+           (cmd (if (equal tl "racecheck")
+                  (list cs "--tool" "racecheck" "--racecheck-detect-level" "info" "--error-exitcode=99" bpath dir "--sanitize")
+                  (list cs "--tool" tl "--error-exitcode=99" bpath dir "--sanitize")))
+           (rs (sh/exec-cmd cmd "")))
+      (check (cat "compute-sanitizer " tl ": " (at rs 1) " " (at rs 2)) (fx= (at rs 0) 0))
+      (run-sanitizers! cs bpath dir (cdr tools)))))
+
+;; Writes all 6 PTX files into dir.
+(def- write-all-ptx! ((dir str) (ks (list ic/InceKSpec))) -> bool (!fs !try)
+  (if (null ks) t
+    (progn (write-file (cat dir "/" (ic/incekspec-name (car ks)) ".ptx") (ic/incekspec-ptx (car ks)))
+           (write-all-ptx! dir (cdr ks)))))
+
+;; Builds and runs the C11 driver + optional Gate 3 compute-sanitizer.
+;; Returns 'ok, 'no-gpu, or 'no-cc.
+(def- gate-gpu-driver! ((dir str)) -> sym (!io !fs !fs-ro !exec !try)
+  (let ((cc (find-cc)) (cs (find-cuda-tool "compute-sanitizer")))
+    (if (equal cc "")
+      (if (cuda-required-p) (error "m13_cr19_infonce_test: no C compiler found")
+        (progn (print "[SKIP] gpu_cr19_w23: C compiler not found") 'no-cc))
+      (let* ((_wp (write-all-ptx! dir (ic/ince-all-kernels-for "sm_80")))
+             (cpath (cat dir "/cr19_w23_drv.c")) (bpath (cat dir "/cr19_w23_drv"))
+             (_wc (write-file cpath (cat (c-drv-p1) "\n" (c-drv-p2) "\n" (c-drv-p3) "\n")))
+             (rc (sh/exec-cmd (list cc "-std=c11" "-O2" cpath "-o" bpath "-ldl" "-lm") "")))
+        (check (cat "cc driver: " (at rc 2)) (fx= (at rc 0) 0))
+        (let* ((rr (sh/exec-cmd (list bpath dir) "")) (code (at rr 0)))
+          (print (at rr 1))
+          (cond
+            ((fx= code 77)
+             (if (cuda-required-p) (error "m13_cr19_infonce_test: ALIEN_ML_REQUIRE_CUDA=1 but no CUDA GPU available")
+               'no-gpu))
+            (t
+             (check (cat "driver parity+traps: " (at rr 2)) (fx= code 0))
+             (if (sanitize-enabled-p)
+               (if (equal cs "")
+                 (if (cuda-required-p) (error "ALIEN_CR19_SANITIZE=1 but compute-sanitizer not found")
+                   (print "[SKIP] cr19_w23_sanitizer: compute-sanitizer not found"))
+                 (progn
+                   (run-sanitizers! cs bpath dir '("memcheck" "racecheck" "initcheck" "synccheck"))
+                   (print "[OK] cr19_w23_sanitizer (memcheck=0, racecheck info=0, initcheck=0, synccheck=0)")))
+               (print "[SKIP] cr19_w23_sanitizer: set ALIEN_CR19_SANITIZE=1 to run"))
+             'ok)))))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2b: Live CUDA-Graph A/B/A Replay on End-to-End Two-Tower Train Plan
+;; ---------------------------------------------------------------------------
+
+;; Resolves caller-supplied ALIEN_ML_RT_BIN or builds via source-fingerprinted rt-build-daemon.
+(def- resolve-daemon! () -> str (!io !fs !fs-ro !exec !try)
+  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (cond
+      ((equal bin "") (ok "build-rt" (rt/rt-build-daemon "." nil)))
+      ((sh/exec-p bin) bin)
+      (t (error "ALIEN_ML_RT_BIN is not executable")))))
+
+;; Frees a list of device handles.
+(def- free-hs! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (progn (rt/rt-free sess (car hs)) (free-hs! sess (cdr hs)))))
+
+;; Fills an f32-vec with deterministic pseudo-random values in [-sc, sc].
+(def- fill-rnd! ((v f32-vec) (i i64) (n i64) (s i64) (sc f64)) -> f32-vec
+  (if (fx>= i n) v
+    (let* ((s1 (fx+ (fx* s 1103515245) 12345))
+           (u (f64/ (f64 (fxand (fxshr s1 16) 32767)) 16384.0)))
+      (fill-rnd! (put v i (f64* (f64- u 1.0) sc)) (fx+ i 1) n s1 sc))))
+
+;; Uploads f32-vec in dt ('f32, 'bf16, or 'f16).
+(def- up-dt! ((sess rt/RtSession) (dt sym) (v f32-vec)) -> i64 (!io !fs !net !try)
+  (cond
+    ((eq dt 'bf16) (ok "up-bf16" (rt/rt-upload-bf16 sess v)))
+    ((eq dt 'f16) (ok "up-f16" (rt/rt-upload-f16 sess v)))
+    (t (ok "up-f32" (rt/rt-upload-f32 sess v)))))
+
+;; Downloads handle h of dtype dt ('f32, 'bf16, or 'f16) as f32-vec.
+(def- dl-dt! ((sess rt/RtSession) (dt sym) (h i64)) -> f32-vec (!io !fs-ro !net !try)
+  (cond
+    ((eq dt 'bf16) (ok "dl-bf16" (rt/rt-download-bf16 sess h)))
+    ((eq dt 'f16) (ok "dl-f16" (rt/rt-download-f16 sess h)))
+    (t (ok "dl-f32" (rt/rt-download-f32 sess h)))))
+
+;; True when two f32-vecs are bit-for-bit identical across n elements.
+(def- f32-eq-p ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t) ((not (f64= (at a i) (at b i))) nil) (t (f32-eq-p a b (fx+ i 1) n))))
+
+;; Copies f32-vec to f64-vec.
+(def- f32->f64v ((v f32-vec) (i i64) (n i64) (dst f64-vec)) -> f64-vec
+  (if (fx>= i n) dst (f32->f64v v (fx+ i 1) n (put dst i (at v i)))))
+
+;; Max abs error between f32-vec got and f64-vec ref.
+(def- max-abs-diff ((got f32-vec) (ref f64-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc
+    (let* ((d (f64- (at got i) (at ref i))) (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+      (max-abs-diff got ref (fx+ i 1) n (if (f64> ad acc) ad acc)))))
+
+;; Runs one A/B/A CUDA-Graph capture + replay + CPU FP64 parity check on full Two-Tower train plan.
+(def- run-tt-cgraph-aba! ((sess rt/RtSession) (dt sym) (flags i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((b 8) (n 16) (d 32) (bd (fx* b d)) (nd (fx* n d))
+         (refs (put (put (put (put (map) "q" "p:0") "k" "p:1") "pos_idx" "p:2") "log_q" "p:3"))
+         (cfg (ic/make-twotowercfg dt b n d (ic/ince-f32-bits 8.0) (ic/ince-f32-bits 0.125)
+                                   (ic/ince-f32-bits 1e-5) flags))
+         (h (ok "compile"
+                (ic/two-tower-infonce-plan-compile!
+                  (lambda ((nm str) (ptx str) (th i64)) (rt/rt-kernel-load-ptx sess nm ptx th))
+                  (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls))
+                  cfg refs 4)))
+         (pid (ic/incehandle-pid h))
+         (qa-v (fill-rnd! (f32-vec-make bd 0.0) 0 bd 17 1.5))
+         (qb-v (fill-rnd! (f32-vec-make bd 0.0) 0 bd 99 1.5))
+         (kv (fill-rnd! (f32-vec-make nd 0.0) 0 nd 41 1.5))
+         (lqv (fill-rnd! (f32-vec-make n 0.0) 0 n 73 1.2))
+         (pos-l '(0 3 5 7 9 11 13 15))
+         (qa (up-dt! sess dt qa-v)) (qb (up-dt! sess dt qb-v)) (kh (up-dt! sess dt kv))
+         (ph (ok "up-pos" (rt/rt-upload-i32 sess (list->i32v pos-l))))
+         (lqh (ok "up-lq" (rt/rt-upload-f32 sess lqv)))
+         (ia (list qa kh ph lqh)) (ib (list qb kh ph lqh))
+         (oa1 (ok "a1" (ic/ince-plan-run! (lambda ((p i64) (ins (list i64)) (outs (list i64))) (rt/rt-plan-run sess p ins outs)) h ia nil)))
+         (la1 (dl-dt! sess 'f32 (car oa1))) (dqa1 (dl-dt! sess dt (car (cdr oa1)))) (dka1 (dl-dt! sess dt (car (cdr (cdr oa1)))))
+         (ob (ok "b" (ic/ince-plan-run! (lambda ((p i64) (ins (list i64)) (outs (list i64))) (rt/rt-plan-run sess p ins outs)) h ib nil)))
+         (lb1 (dl-dt! sess 'f32 (car ob))) (dqb1 (dl-dt! sess dt (car (cdr ob))))
+         (oa2 (ok "a2" (ic/ince-plan-run! (lambda ((p i64) (ins (list i64)) (outs (list i64))) (rt/rt-plan-run sess p ins outs)) h ia nil)))
+         (la2 (dl-dt! sess 'f32 (car oa2))) (dqa2 (dl-dt! sess dt (car (cdr oa2)))) (dka2 (dl-dt! sess dt (car (cdr (cdr oa2)))))
+         (pinfo (str (ok "pinfo" (rt/rt-plan-info sess pid))))
+         (cg (parse-kv-i64 pinfo "cgraph="))
+         (caps (parse-kv-i64 pinfo "captures="))
+         (reps (parse-kv-i64 pinfo "replays="))
+         (tag (cat "two_tower_" (str dt) "_f" (str flags)))
+         ;; Verify GPU outputs against pure CPU FP64 Two-Tower reference
+         (ref (ic/two-tower-cpu-fp64-ref (f32->f64v qa-v 0 bd (f64-vec-make bd 0.0))
+                                         (f32->f64v kv 0 nd (f64-vec-make nd 0.0))
+                                         (list->i64v pos-l)
+                                         (f32->f64v lqv 0 n (f64-vec-make n 0.0))
+                                         b n d 8.0 0.125 1e-5 flags))
+         (tol (cond ((eq dt 'f32) 3e-3) ((eq dt 'f16) 4e-2) (t 1.2e-1)))
+         (e-lo (max-abs-diff la1 (car ref) 0 b 0.0))
+         (e-dq (max-abs-diff dqa1 (car (cdr ref)) 0 bd 0.0))
+         (e-dk (max-abs-diff dka1 (car (cdr (cdr ref))) 0 nd 0.0)))
+    (check (cat tag " cgraph==1: " pinfo) (fx= cg 1))
+    (check (cat tag " captures>=1: " pinfo) (fx>= caps 1))
+    (check (cat tag " replays>=2: " pinfo) (fx>= reps 2))
+    (check (cat tag " losses A/B/A exact") (f32-eq-p la1 la2 0 b))
+    (check (cat tag " d_q A/B/A exact") (f32-eq-p dqa1 dqa2 0 bd))
+    (check (cat tag " d_k A/B/A exact") (f32-eq-p dka1 dka2 0 nd))
+    (check (cat tag " losses A != B") (not (f32-eq-p la1 lb1 0 b)))
+    (check (cat tag " d_q A != B") (not (f32-eq-p dqa1 dqb1 0 bd)))
+    (check (cat tag " loss parity err=" (str e-lo)) (f64< e-lo tol))
+    (check (cat tag " d_q parity err=" (str e-dq)) (f64< e-dq tol))
+    (check (cat tag " d_k parity err=" (str e-dk)) (f64< e-dk tol))
+    (free-hs! sess oa1) (free-hs! sess ob) (free-hs! sess oa2)
+    (ok "free-plan" (ic/ince-plan-free! (lambda ((p i64)) (rt/rt-plan-free sess p)) h))
+    (free-hs! sess (list qa qb kh ph lqh))
+    t))
+
+;; Live CUDA-Graph A/B/A replay test on full Two-Tower train plan + active_handles == 0 check.
+;; Runs even without a host C compiler when ALIEN_ML_RT_BIN or a cached daemon exists; prints
+;; [SKIP] when no GPU/daemon is available and ALIEN_ML_REQUIRE_CUDA != 1.
+(def- gate-gpu-aba! () -> bool (!io !fs !fs-ro !net !exec !try)
+  (let ((btry (xa-try (lambda () (resolve-daemon!)))))
+    (if (eq (at btry 0) 'err)
+      (if (cuda-required-p) (error (str (at btry 1)))
+        (progn (print (cat "[SKIP] cr19_w23_aba_cgraph: " (str (at btry 1)))) nil))
+      (let ((st (rt/rt-start (at btry 1) "cuda")))
+        (if (eq (car st) 'err)
+          (if (cuda-required-p) (error (cat "m13_cr19_infonce_test: start: " (format-sexp st)))
+            (progn (print (cat "[SKIP] cr19_w23_aba_cgraph: " (str (cdr st)))) nil))
+          (let* ((sess (cdr st))
+                 (res (xa-try
+                        (lambda ()
+                          (ok "cgraph-on" (rt/rt-set-plan-cgraph sess t))
+                          (run-tt-cgraph-aba! sess 'f32 0)
+                          (run-tt-cgraph-aba! sess 'f32 1)
+                          (run-tt-cgraph-aba! sess 'bf16 1)
+                          (run-tt-cgraph-aba! sess 'f16 1)
+                          (let ((info (ok "info" (rt/rt-info sess))))
+                            (check (cat "active_handles == 0: " (format-sexp info))
+                                   (equal (get info "active_handles") "0")))
+                          (print "[OK] cr19_w23_aba_cgraph (Two-Tower E2E f32/bf16/f16 cgraph=1, captures>=1, replays>=2, A/B/A exact, FP64 parity, active_handles=0)")
+                          t))))
+            (rt/rt-stop sess)
+            (if (eq (at res 0) 'err) (error (str (at res 1))) t)))))))
+
+;; Main test entrypoint with sh/with-temp-dir cleanup.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (sh/with-temp-dir "cr19_w23_infonce"
+    (lambda ((dir str))
+      (gate-caps! dir)
+      (gate-contracts-and-fd!)
+      (gate-ptx-matrix! dir)
+      (if (cuda-enabled-p)
+        (let ((drv (gate-gpu-driver! dir)))
+          (if (not (eq drv 'no-gpu)) (gate-gpu-aba!) nil))
+        (if (cuda-required-p)
+          (error "ALIEN_ML_REQUIRE_CUDA=1 but CUDA_VISIBLE_DEVICES is empty")
+          (print "[SKIP] gpu_cr19_w23: CUDA_VISIBLE_DEVICES is empty")))
+      (print "M13_CR19_INFONCE_PASS")
+      0)))
