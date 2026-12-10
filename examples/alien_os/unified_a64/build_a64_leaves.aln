@@ -365,12 +365,26 @@
             (print (cat "AArch64 Tier-1 MIR verify: " (s/trim (at va 1))))
             (print (cat "AArch64 Tier-2 MIR verify: " (s/trim (at vt2 1))))
             (print (cat "x86-64 MIR verify: " (s/trim (at vx 1))))
-            (run-ok (list "chmod" "+x" a64-bin) 10)
-            (write-file c-src (x64-c-wrapper))
-            (if (and (run-ok (list "as" "-I" work (cat work "/x64_leaves.S") "-o" x64-obj) 60)
-                     (run-ok (list "cc" "-O2" "-Wall" "-Wextra" c-src x64-obj "-o" x64-bin) 60))
-              (progn (print (cat "BUILT: " x64-bin " and " a64-bin)) 0)
-              1)))))))
+            (let* ((pq-dir (cat work "/pq_a64"))
+                   (rpq (sh/exec-timeout 300 nil
+                          (list "./build/alien-run" "--lib-dir" "lib"
+                                "tools/crypto/emit_mldsa65_leaf.aln"
+                                "--out-dir" pq-dir "--arch" "a64") ""))
+                   (vpq (if (fx= (at rpq 0) 0)
+                          (sh/exec-timeout 120 nil
+                            (list "build/alien-ir-verify" "--air-file"
+                                  (cat pq-dir "/mldsa65-leaf.a64.airdump") "--strict-unpriv") "")
+                          (vec 1 "" (cat "emit_mldsa65_leaf failed: " (at rpq 1) (at rpq 2))))))
+              (if (not (fx= (at vpq 0) 0))
+                (progn (print-err (cat "FAIL PQ AArch64 emit/verify:\n" (at vpq 1) (at vpq 2))) 1)
+                (progn
+                  (print (cat "AArch64 ML-DSA-65 MIR verify: " (s/trim (at vpq 1))))
+                  (run-ok (list "chmod" "+x" a64-bin) 10)
+                  (write-file c-src (x64-c-wrapper))
+                  (if (and (run-ok (list "as" "-I" work (cat work "/x64_leaves.S") "-o" x64-obj) 60)
+                           (run-ok (list "cc" "-O2" "-Wall" "-Wextra" c-src x64-obj "-o" x64-bin) 60))
+                    (progn (print (cat "BUILT: " x64-bin " and " a64-bin)) 0)
+                    1))))))))))
 
 ;; CLI entrypoint supporting --emit-vectors <out>, --check, and --build <work_dir>.
 (def xa-cli-main () -> i64 (!fs-ro !fs !io !exec)
