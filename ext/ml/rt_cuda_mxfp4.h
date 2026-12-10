@@ -2426,10 +2426,19 @@ static bool rt_mx_fits(const RtSlot *s, RtDtype dt, uint64_t need, uint64_t alig
 static bool rt_mx_overlap(const RtSlot *a, const RtSlot *b) {
     if (!a || !b) return false;
     if (a == b) return true;
+    if (a->numel < 0 || b->numel < 0) return true;
     uint64_t ab = (uint64_t)a->dev_ptr;
-    uint64_t ae = ab + (uint64_t)a->numel * (uint64_t)rt_dtype_size(a->dtype);
     uint64_t bb = (uint64_t)b->dev_ptr;
-    uint64_t be = bb + (uint64_t)b->numel * (uint64_t)rt_dtype_size(b->dtype);
+    uint64_t alen = (uint64_t)(a->nbytes > a->alloc_bytes ? a->nbytes : a->alloc_bytes);
+    uint64_t blen = (uint64_t)(b->nbytes > b->alloc_bytes ? b->nbytes : b->alloc_bytes);
+    uint64_t anum_b = 0, bnum_b = 0;
+    if (__builtin_mul_overflow((uint64_t)a->numel, (uint64_t)rt_dtype_size(a->dtype), &anum_b)) return true;
+    if (__builtin_mul_overflow((uint64_t)b->numel, (uint64_t)rt_dtype_size(b->dtype), &bnum_b)) return true;
+    if (anum_b > alen) alen = anum_b;
+    if (bnum_b > blen) blen = bnum_b;
+    if (alen == 0u || blen == 0u) return false;
+    uint64_t ae = (ab <= UINT64_MAX - alen) ? (ab + alen) : UINT64_MAX;
+    uint64_t be = (bb <= UINT64_MAX - blen) ? (bb + blen) : UINT64_MAX;
     return ab < be && bb < ae;
 }
 
@@ -2830,7 +2839,8 @@ static int rt_mx_moe_gate_up(RtState *st, char **a, char *errcode, char *errbuf,
         return -1;
     }
     if (max_tasks < 1 || max_tasks > 65535 || E < 1 || E > 256 || I < 1 || K < 32 || (K & 31) != 0 ||
-        !isfinite(alpha) || !isfinite(limit) || limit <= 0.0) {
+        !isfinite(alpha) || !isfinite((float)alpha) || !isfinite(limit) || limit <= 0.0 ||
+        !isfinite((float)limit) || (float)limit <= 0.0f) {
         RT_MX_ERR("ERR_INVALID_ARG", "MXFP4_MOE_GATE_UP_SWIGLU invalid dimensions or alpha/limit");
         return -1;
     }
@@ -2982,7 +2992,7 @@ static int rt_mx_add_rmsnorm(RtState *st, char **a, char *errcode, char *errbuf,
     if (!rt_mx_slot(st, a[0], false, &h) || !rt_mx_slot(st, a[1], true, &delta) ||
         !rt_mx_slot(st, a[2], false, &w) || !rt_mx_slot(st, a[3], false, &out) ||
         !rt_parse_int(a[4], &M) || !rt_parse_int(a[5], &D) || !rt_mx_parse_f64(a[6], &eps) ||
-        M < 1 || D < 1 || !isfinite(eps) || eps < 0.0) {
+        M < 1 || D < 1 || !isfinite(eps) || eps < 0.0 || !isfinite((float)eps) || (float)eps < 0.0f) {
         RT_MX_ERR("ERR_INVALID_ARG", "MXFP4_ADD_RMSNORM bad arguments");
         return -1;
     }

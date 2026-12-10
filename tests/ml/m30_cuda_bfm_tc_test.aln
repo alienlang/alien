@@ -3,7 +3,7 @@
 ;;; Always runs pure CPU Gates 1a/1b/1c:
 ;;;   * Gate 1a: ml.cuda_bfm_tc compiles under --caps none with zero !dyn and zero bra.uni
 ;;;   * Gate 1b: fail-closed eligibility/bounds/arch/dtype guards & grid geometry invariants
-;;;   * Gate 1c: 10-kernel catalog x 4 arches (sm_80/sm_86/sm_90/sm_100) ptxas -v 0-stack/0-spill
+;;;   * Gate 1c: 10-kernel catalog (sm_80 PTX x 6 arches + sm_90 PTX x 3 arches = 90 compiles) ptxas -v 0-stack/0-spill + sm_100 64-reg occ pin
 ;;; When ALIEN_ML_CUDA_LIVE=1, runs live GPU Gates 2a/2b/2c:
 ;;;   * Gate 2a: FP64 CPU reference parity across bf16 & f16, fwd-infer & full train (out/dx/dv),
 ;;;     non-32-multiple batches (B=19, B=65), non-32-multiple D/R (D=16, D=48, R=16), and Sk>1
@@ -174,9 +174,27 @@
     (let ((sk (bfm/bfm-tc-dv-splits 4096 1024 128))) (and (fx>= sk 1) (fx<= sk 32))))
   (assert-true "g1b-sm90-native-bf16"
     (fx> (count-sub (bfm/bfm-tc-fwd-ptx-for "sm_90" 'bf16 nil) "mul.rn.bf16x2" 0 0) 0))
+  ;; Overflow & division-by-zero regression checks (61-bit fixnum wraparound)
+  (let ((maxfx (fx- (fxshl 1 60) 1)))
+    (assert-true "g1b-elig-div0-safe" (not (bfm/bfm-tc-eligible-p 'bf16 128 1073741824 2147483648)))
+    (assert-true "g1b-splits-huge-safe" (fx= (bfm/bfm-tc-dv-splits 128 1073741824 2147483648) 1))
+    (assert-true "g1b-elig-maxfx-b" (not (bfm/bfm-tc-eligible-p 'bf16 maxfx 16 16)))
+    (assert-true "g1b-elig-maxfx-d" (not (bfm/bfm-tc-eligible-p 'bf16 16 (fx- maxfx 15) 16)))
+    (assert-true "g1b-grid-maxfx-pos" (fx> (nth 1 (bfm/bfm-tc-fwd-grid maxfx 64)) 0))
+    ;; Guard pin: d == r == 2^31 would bypass an XOR-based bit-range guard and overflow d*r
+    (assert-true "g1b-splits-d-eq-r-huge" (fx= (bfm/bfm-tc-dv-splits 128 2147483648 2147483648) 1))
+    (assert-true "g1b-elig-d-eq-r-huge" (not (bfm/bfm-tc-eligible-p 'bf16 128 2147483648 2147483648)))
+    ;; Eligibility boundary pins: each bound is load-bearing at its own boundary (all other bounds pass)
+    (assert-true "g1b-elig-r-cap-ok" (bfm/bfm-tc-eligible-p 'bf16 1 16 4194240))
+    (assert-true "g1b-elig-r-cap-bad" (not (bfm/bfm-tc-eligible-p 'bf16 1 16 4194256)))
+    (assert-true "g1b-elig-bd-bad" (not (bfm/bfm-tc-eligible-p 'bf16 2097120 2096 16)))
+    (assert-true "g1b-elig-bd-ok" (bfm/bfm-tc-eligible-p 'bf16 2097120 2048 16))
+    (assert-true "g1b-elig-br-bad" (not (bfm/bfm-tc-eligible-p 'bf16 2097120 16 2064)))
+    (assert-true "g1b-elig-br-ok" (bfm/bfm-tc-eligible-p 'bf16 2097120 16 2048)))
   t)
 
-;; Gate 1c: 10-kernel catalog x 4 arches (sm_80/sm_86/sm_90/sm_100) ptxas -v 0-stack/0-spill.
+;; Gate 1c: 10-kernel catalog (sm_80 PTX x 6 arches + sm_90 PTX x 3 arches = 90 compiles) ptxas -v
+;; 0-stack/0-spill/0-warn plus sm_100 64-reg occupancy pins on bwd_dx.
 (def- find-ptxas () -> str (!io !fs !exec)
   (let* ((envp (sh/getenv-or "PTXAS_BIN" ""))
          (p0 (sh/which "ptxas")))
@@ -187,27 +205,44 @@
       ((and (not (null p0)) (sh/exec-p (str p0))) (str p0))
       (t ""))))
 
-(def- chk-one-ptx! ((ptxas str) (tmpd str) (arch str) (k (list any))) -> i64 (!io !fs !exec)
+;; Parse register count from ptxas -v output ("Used N registers"); returns -1 if absent.
+(def- parse-ptxas-regs ((comb str)) -> i64
+  (let ((i (s/index-of comb "Used ")))
+    (if (fx< i 0) -1
+      (let* ((rest (sub comb (fx+ i 5) (len comb)))
+             (j (s/index-of rest " registers")))
+        (if (fx<= j 0) -1 (int (sub rest 0 j)))))))
+
+;; Compile one kernel with ptxas -v and assert 0 errors/warnings/spills plus sm_100 occupancy pin.
+(def- chk-one-ptx! ((ptxas str) (tmpd str) (variant str) (arch str) (k (list any))) -> i64 (!io !fs !exec)
   (let* ((nm (at k 0)) (ptx (at k 1))
-         (pf (cat tmpd "/" nm "_" arch ".ptx"))
-         (cf (cat tmpd "/" nm "_" arch ".cubin"))
+         (pf (cat tmpd "/" variant "_" nm "_" arch ".ptx"))
+         (cf (cat tmpd "/" variant "_" nm "_" arch ".cubin"))
          (_w (write-file pf ptx))
          (r (sh/exec-cmd (list ptxas "-v" (cat "--gpu-name=" arch) pf "-o" cf) ""))
-         (comb (cat (at r 1) "\n" (at r 2))))
-    (assert-true (cat "ptxas-rc " arch "/" nm ": " comb) (fx= (at r 0) 0))
-    (assert-true (cat "ptxas-warn " arch "/" nm ": " comb) (fx= (count-sub comb "warning" 0 0) 0))
-    (assert-true (cat "ptxas-spill " arch "/" nm ": " comb)
+         (comb (cat (at r 1) "\n" (at r 2)))
+         (regs (parse-ptxas-regs comb)))
+    (assert-true (cat "ptxas-rc " variant "/" arch "/" nm ": " comb) (fx= (at r 0) 0))
+    (assert-true (cat "ptxas-warn " variant "/" arch "/" nm ": " comb) (fx= (count-sub comb "warning" 0 0) 0))
+    (assert-true (cat "ptxas-spill " variant "/" arch "/" nm ": " comb)
                  (fx= (count-sub comb "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" 0 0) 1))
+    (assert-true (cat "ptxas-regs " variant "/" arch "/" nm ": " comb) (fx> regs 0))
+    (if (and (equal arch "sm_100")
+             (or (equal nm "bfm_tc_bwd_dx_f16")
+                 (and (equal variant "sm_90") (equal nm "bfm_tc_bwd_dx_bf16"))))
+      (assert-true (cat "ptxas-occ-64reg " variant "/" arch "/" nm " used=" (str regs)) (fx<= regs 64))
+      t)
     1))
 
-(def- chk-ks-ptx! ((ptxas str) (tmpd str) (arch str) (xs (list (list any))) (c i64)) -> i64 (!io !fs !exec)
-  (if (null xs) c (chk-ks-ptx! ptxas tmpd arch (cdr xs) (fx+ c (chk-one-ptx! ptxas tmpd arch (car xs))))))
+;; Compile a list of kernels for one (variant, arch) pair.
+(def- chk-ks-ptx! ((ptxas str) (tmpd str) (variant str) (arch str) (xs (list (list any))) (c i64)) -> i64 (!io !fs !exec)
+  (if (null xs) c (chk-ks-ptx! ptxas tmpd variant arch (cdr xs) (fx+ c (chk-one-ptx! ptxas tmpd variant arch (car xs))))))
 
-(def- chk-arches-ptx! ((ptxas str) (tmpd str) (k80 (list (list any))) (k90 (list (list any)))
-                       (as (list str)) (cnt i64)) -> i64 (!io !fs !exec)
+;; Compile all kernels of one variant across a list of target arches.
+(def- chk-variant-arches! ((ptxas str) (tmpd str) (variant str) (ks (list (list any)))
+                           (as (list str)) (cnt i64)) -> i64 (!io !fs !exec)
   (if (null as) cnt
-    (let* ((a (car as)) (ks (if (equal a "sm_90") k90 k80)))
-      (chk-arches-ptx! ptxas tmpd k80 k90 (cdr as) (chk-ks-ptx! ptxas tmpd a ks cnt)))))
+    (chk-variant-arches! ptxas tmpd variant ks (cdr as) (chk-ks-ptx! ptxas tmpd variant (car as) ks cnt))))
 
 (def- gate-1c! () -> bool (!io !fs !exec)
   (let* ((k80 (bfm/bfm-tc-all-kernels-for "sm_80"))
@@ -220,9 +255,191 @@
       (if req-cuda (error "g1c: ptxas not found under ALIEN_ML_REQUIRE_CUDA=1") nil)
       (let* ((tmpd (cat "/tmp/m30_ptxas_" (str (sys-time-ns))))
              (_md (sh/exec-cmd (list "mkdir" "-p" tmpd) ""))
-             (tot (chk-arches-ptx! ptxas tmpd k80 k90 (list "sm_80" "sm_86" "sm_90" "sm_100") 0))
+             (c1 (chk-variant-arches! ptxas tmpd "sm_80" k80
+                                      (list "sm_80" "sm_86" "sm_89" "sm_90" "sm_100" "sm_120") 0))
+             (tot (chk-variant-arches! ptxas tmpd "sm_90" k90 (list "sm_90" "sm_100" "sm_120") c1))
              (_rm (sh/exec-cmd (list "rm" "-rf" tmpd) "")))
-        (assert-true "g1c-40-compiles" (fx= tot 40))))))
+        (assert-true "g1c-90-compiles" (fx= tot 90))))))
+
+;; Mask to unsigned 32-bit value.
+(def- u32m ((x i64)) -> i64 (fxand x 4294967295))
+
+;; Strip punctuation from one PTX operand token.
+(def- clean-tok ((t0 str)) -> str
+  (let* ((t1 (s/trim t0))
+         (n (len t1))
+         (t2 (if (and (fx> n 0) (equal (sub t1 (fx- n 1) n) ",")) (sub t1 0 (fx- n 1)) t1))
+         (m (len t2)))
+    (if (and (fx>= m 2) (equal (sub t2 0 1) "[") (equal (sub t2 (fx- m 1) m) "]"))
+      (sub t2 1 (fx- m 1))
+      t2)))
+
+;; Split one PTX line on `;` into individual trimmed statements.
+(def- split-stmts ((ln str)) -> (list str)
+  (let ((i (s/index-of ln ";")))
+    (if (fx< i 0)
+      (let ((t0 (s/trim ln))) (if (fx= (len t0) 0) nil (list t0)))
+      (let ((hd (s/trim (sub ln 0 i))) (tl (split-stmts (sub ln (fx+ i 1) (len ln)))))
+        (if (fx= (len hd) 0) tl (cons hd tl))))))
+
+;; Flatten PTX lines into guard statements: everything through `@%p0 trap` plus the NULL traps after it
+;; (stops at the first post-guard statement: the 16B fast-path probe `mov.u64 %rd37` or `mov.u32 %r0`).
+(def- guard-stop-p ((s0 str)) -> bool
+  (or (s/starts-with s0 "mov.u64 %rd37,") (s/starts-with s0 "mov.u32 %r0,") (s/starts-with s0 "ld.global")))
+
+(def- collect-guard-stmts ((lns (list str)) (acc (list str))) -> (list str)
+  (if (null lns) (reverse acc)
+    (let* ((st (split-stmts (car lns)))
+           (r (collect-guard-st-lp st acc)))
+      (if (car r) (reverse (cdr r)) (collect-guard-stmts (cdr lns) (cdr r))))))
+
+(def- collect-guard-st-lp ((ss (list str)) (acc (list str))) -> (pair bool (list str))
+  (if (null ss) (cons nil acc)
+    (let ((s0 (car ss)))
+      (if (guard-stop-p s0) (cons t acc)
+        (collect-guard-st-lp (cdr ss) (cons s0 acc))))))
+
+;; Resolve PTX register, special register, or integer immediate.
+(def- eval-op ((tok str) (regs (map str i64)) (env (map str i64))) -> i64
+  (let ((k (clean-tok tok)))
+    (cond
+      ((has regs k) (get regs k))
+      ((has env k) (get env k))
+      (t (int k)))))
+
+;; Execute one PTX guard statement, returning (trapped . updated-regs).
+(def- exec-guard-stmt ((st str) (regs (map str i64)) (params (map str i64))
+                       (env (map str i64))) -> (pair bool (map str i64))
+  (let* ((ts (s/split-ws st)) (op (if (null ts) "" (car ts))))
+    (cond
+      ((equal st "@%p0 trap") (cons (not (fx= (get-or regs "%p0" 0) 0)) regs))
+      ((equal st "@%p1 trap") (cons (not (fx= (get-or regs "%p1" 0) 0)) regs))
+      ((or (equal op "ld.param.u64") (equal op "ld.param.u32"))
+       (let ((dst (clean-tok (nth 1 ts))) (src (clean-tok (nth 2 ts))))
+         (cons nil (put regs dst (get-or params src 0)))))
+      ((equal op "mov.u32")
+       (cons nil (put regs (clean-tok (nth 1 ts)) (u32m (eval-op (nth 2 ts) regs env)))))
+      ((equal op "sub.u32")
+       (cons nil (put regs (clean-tok (nth 1 ts)) (u32m (fx- (eval-op (nth 2 ts) regs env) (eval-op (nth 3 ts) regs env))))))
+      ((equal op "add.u32")
+       (cons nil (put regs (clean-tok (nth 1 ts)) (u32m (fx+ (eval-op (nth 2 ts) regs env) (eval-op (nth 3 ts) regs env))))))
+      ((equal op "shr.u32")
+       (cons nil (put regs (clean-tok (nth 1 ts)) (u32m (fxshr (u32m (eval-op (nth 2 ts) regs env)) (eval-op (nth 3 ts) regs env))))))
+      ((equal op "div.u32")
+       (let ((a (u32m (eval-op (nth 2 ts) regs env))) (b (u32m (eval-op (nth 3 ts) regs env))))
+         (cons nil (put regs (clean-tok (nth 1 ts)) (if (fx= b 0) 0 (fx/ a b))))))
+      ((equal op "and.b32")
+       (cons nil (put regs (clean-tok (nth 1 ts)) (u32m (fxand (eval-op (nth 2 ts) regs env) (eval-op (nth 3 ts) regs env))))))
+      ((equal op "and.b64")
+       (cons nil (put regs (clean-tok (nth 1 ts)) (fxand (eval-op (nth 2 ts) regs env) (eval-op (nth 3 ts) regs env)))))
+      ((equal op "mul.wide.u32")
+       (cons nil (put regs (clean-tok (nth 1 ts)) (fx* (u32m (eval-op (nth 2 ts) regs env)) (u32m (eval-op (nth 3 ts) regs env))))))
+      ((equal op "cvt.u32.u64")
+       (cons nil (put regs (clean-tok (nth 1 ts)) (u32m (eval-op (nth 2 ts) regs env)))))
+      ((equal op "cvt.u64.u32")
+       (cons nil (put regs (clean-tok (nth 1 ts)) (u32m (eval-op (nth 2 ts) regs env)))))
+      ((equal op "or.pred")
+       (let ((a (get-or regs (clean-tok (nth 2 ts)) 0)) (b (get-or regs (clean-tok (nth 3 ts)) 0)))
+         (cons nil (put regs (clean-tok (nth 1 ts)) (if (or (not (fx= a 0)) (not (fx= b 0))) 1 0)))))
+      ((s/starts-with op "setp.")
+       (let* ((a (eval-op (nth 2 ts) regs env)) (b (eval-op (nth 3 ts) regs env))
+              (is32 (s/ends-with op ".u32"))
+              (va (if is32 (u32m a) a)) (vb (if is32 (u32m b) b))
+              (res (cond
+                     ((s/starts-with op "setp.eq.") (fx= va vb))
+                     ((s/starts-with op "setp.ne.") (not (fx= va vb)))
+                     ((s/starts-with op "setp.lt.") (fx< va vb))
+                     ((s/starts-with op "setp.gt.") (fx> va vb))
+                     (t (error (cat "unsupported setp: " op))))))
+         (cons nil (put regs (clean-tok (nth 1 ts)) (if res 1 0)))))
+      (t (cons nil regs)))))
+
+(def- run-guard-lp ((ss (list str)) (regs (map str i64)) (params (map str i64)) (env (map str i64))) -> bool
+  (if (null ss) nil
+    (let ((r (exec-guard-stmt (car ss) regs params env)))
+      (if (car r) t (run-guard-lp (cdr ss) (cdr r) params env)))))
+
+(def- eval-guard-ptx ((ptx str) (params (map str i64)) (gx i64) (gy i64) (gz i64) (bx i64)) -> bool
+  (let* ((ss (collect-guard-stmts (s/split-lines ptx) nil))
+         (env (put (put (put (put (put (put (map) "%ntid.x" bx) "%ntid.y" 1) "%ntid.z" 1)
+                                  "%nctaid.x" gx) "%nctaid.y" gy) "%nctaid.z" gz)))
+    (run-guard-lp ss (map) params env)))
+
+;; Build default valid parameter map for a pointer-name list (base=4096, len=lenv).
+(def- mk-ptr-params ((ns (list str)) (lenv i64) (acc (map str i64))) -> (map str i64)
+  (if (null ns) acc
+    (let ((n (car ns)))
+      (mk-ptr-params (cdr ns) lenv (put (put acc (cat "p_" n) 4096) (cat "p_" n "_len") lenv)))))
+
+;; Assert every pointer param triggers a fail-closed trap when set to NULL (0).
+(def- chk-null-ptrs! ((lbl str) (ptx str) (base (map str i64)) (ns (list str))
+                      (gx i64) (gy i64) (gz i64) (bx i64)) -> bool
+  (if (null ns) t
+    (let* ((n (car ns))
+           (bad (put base (cat "p_" n) 0)))
+      (assert-true (cat lbl "-null-" n) (eval-guard-ptx ptx bad gx gy gz bx))
+      (chk-null-ptrs! lbl ptx base (cdr ns) gx gy gz bx))))
+
+;; Gate 1d: semantic PTX guard evaluator across all 10 kernels (NULL, align, 32-bit wrap, host parity).
+(def- gate-1d! () -> bool
+  ;; 1. fwd infer/train (bf16 & f16): valid, NULL every ptr, misaligned, short len
+  (let* ((pf (put (put (put (mk-ptr-params (list "x" "v" "out" "xv") 4096 (map)) "p_B" 16) "p_D" 16) "p_R" 16))
+         (p-fi (bfm/bfm-tc-fwd-ptx 'bf16 nil))
+         (p-ft (bfm/bfm-tc-fwd-ptx 'f16 t))
+         (p-dx (bfm/bfm-tc-bwd-dx-ptx 'bf16))
+         (p-s1 (bfm/bfm-tc-bwd-dv-s1-ptx 'f16))
+         (p-s2 (bfm/bfm-tc-bwd-dv-s2-ptx 'bf16))
+         (pdx (put (put (put (mk-ptr-params (list "dy" "xv" "v" "x" "dx") 4096 (map)) "p_B" 16) "p_D" 16) "p_R" 16))
+         (ps1 (put (put (put (put (mk-ptr-params (list "x" "dy" "xv" "part_va" "part_vb") 4096 (map)) "p_B" 16) "p_D" 16) "p_R" 16) "p_Sk" 1))
+         (ps2 (put (put (mk-ptr-params (list "part_va" "part_vb" "v" "dv") 4096 (map)) "p_N" 256) "p_Sk" 1)))
+    (assert-true "g1d-fi-ok" (not (eval-guard-ptx p-fi pf 1 1 1 128)))
+    (chk-null-ptrs! "g1d-fi" p-fi pf (list "x" "v" "out") 1 1 1 128)
+    (assert-true "g1d-ft-ok" (not (eval-guard-ptx p-ft pf 1 1 1 128)))
+    (chk-null-ptrs! "g1d-ft" p-ft pf (list "x" "v" "out" "xv") 1 1 1 128)
+    (assert-true "g1d-dx-ok" (not (eval-guard-ptx p-dx pdx 1 1 1 128)))
+    (chk-null-ptrs! "g1d-dx" p-dx pdx (list "dy" "xv" "v" "x" "dx") 1 1 1 128)
+    (assert-true "g1d-s1-ok" (not (eval-guard-ptx p-s1 ps1 1 1 1 128)))
+    (chk-null-ptrs! "g1d-s1" p-s1 ps1 (list "x" "dy" "xv" "part_va" "part_vb") 1 1 1 128)
+    (assert-true "g1d-s1-align-va" (eval-guard-ptx p-s1 (put ps1 "p_part_va" 4100) 1 1 1 128))
+    (assert-true "g1d-s2-ok" (not (eval-guard-ptx p-s2 ps2 1 1 1 256)))
+    (chk-null-ptrs! "g1d-s2" p-s2 ps2 (list "part_va" "part_vb" "v" "dv") 1 1 1 256)
+    ;; Regression: bwd_dv_s2 at N=0xFFFFFF01 and N=0xFFFFFFFF MUST NOT false-trap on 32-bit ceil-div wrap!
+    (let ((p-hi1 (put (put (mk-ptr-params (list "part_va" "part_vb" "v" "dv") 4294967295 (map)) "p_N" 4294967041) "p_Sk" 1))
+          (p-hi2 (put (put (mk-ptr-params (list "part_va" "part_vb" "v" "dv") 4294967295 (map)) "p_N" 4294967295) "p_Sk" 1)))
+      (assert-true "g1d-s2-no-wrap-0xffffff01" (not (eval-guard-ptx p-s2 p-hi1 16777216 1 1 256)))
+      (assert-true "g1d-s2-no-wrap-0xffffffff" (not (eval-guard-ptx p-s2 p-hi2 16777216 1 1 256)))
+      (assert-true "g1d-s2-bad-grid-traps" (eval-guard-ptx p-s2 p-hi2 16777215 1 1 256)))
+    ;; Host-vs-device boundary parity: max eligible shapes produce 0 false traps
+    (let* ((bb 2097120) (dd 16) (rr 16) (sk (bfm/bfm-tc-dv-splits bb dd rr))
+           (g-f (bfm/bfm-tc-fwd-grid bb rr)) (g-dx (bfm/bfm-tc-bwd-dx-grid bb dd))
+           (g-s1 (bfm/bfm-tc-bwd-dv-s1-grid bb dd rr)) (g-s2 (bfm/bfm-tc-bwd-dv-s2-grid dd rr))
+           (pb1 (put (put (put (mk-ptr-params (list "x" "v" "out" "xv") (fx* bb dd) (map)) "p_B" bb) "p_D" dd) "p_R" rr))
+           (pb2 (put (put (put (mk-ptr-params (list "dy" "xv" "v" "x" "dx") (fx* bb dd) (map)) "p_B" bb) "p_D" dd) "p_R" rr))
+           (pb3 (put (put (put (put (mk-ptr-params (list "x" "dy" "xv" "part_va" "part_vb") (fx* bb dd) (map)) "p_B" bb) "p_D" dd) "p_R" rr) "p_Sk" sk))
+           (pb4 (put (put (mk-ptr-params (list "part_va" "part_vb" "v" "dv") (fx* sk (fx* dd rr)) (map)) "p_N" (fx* dd rr)) "p_Sk" sk)))
+      (assert-true "g1d-host-elig-maxb" (bfm/bfm-tc-eligible-p 'bf16 bb dd rr))
+      (assert-true "g1d-parity-fwd" (not (eval-guard-ptx p-fi pb1 (nth 0 g-f) (nth 1 g-f) (nth 2 g-f) 128)))
+      (assert-true "g1d-parity-dx" (not (eval-guard-ptx p-dx pb2 (nth 0 g-dx) (nth 1 g-dx) (nth 2 g-dx) 128)))
+      (assert-true "g1d-parity-s1" (not (eval-guard-ptx p-s1 pb3 (nth 0 g-s1) (nth 1 g-s1) (nth 2 g-s1) 128)))
+      (assert-true "g1d-parity-s2" (not (eval-guard-ptx p-s2 pb4 (nth 0 g-s2) (nth 1 g-s2) (nth 2 g-s2) 256))))
+    ;; Realistic shape with D, R > 64 so every tile-32/64/256 grid-ceil shift is exercised (no false trap)
+    (let* ((bb 4096) (dd 256) (rr 192) (sk (bfm/bfm-tc-dv-splits bb dd rr)) (ln (fx* bb dd))
+           (g-f (bfm/bfm-tc-fwd-grid bb rr)) (g-dx (bfm/bfm-tc-bwd-dx-grid bb dd))
+           (g-s1 (bfm/bfm-tc-bwd-dv-s1-grid bb dd rr)) (g-s2 (bfm/bfm-tc-bwd-dv-s2-grid dd rr))
+           (pr1 (put (put (put (mk-ptr-params (list "x" "v" "out" "xv") ln (map)) "p_B" bb) "p_D" dd) "p_R" rr))
+           (pr2 (put (put (put (mk-ptr-params (list "dy" "xv" "v" "x" "dx") ln (map)) "p_B" bb) "p_D" dd) "p_R" rr))
+           (pr3 (put (put (put (put (mk-ptr-params (list "x" "dy" "xv" "part_va" "part_vb")
+                                                  (if (fx> (fx* sk (fx* dd rr)) ln) (fx* sk (fx* dd rr)) ln) (map))
+                                   "p_B" bb) "p_D" dd) "p_R" rr) "p_Sk" sk))
+           (pr4 (put (put (mk-ptr-params (list "part_va" "part_vb" "v" "dv") (fx* sk (fx* dd rr)) (map)) "p_N" (fx* dd rr)) "p_Sk" sk)))
+      (assert-true "g1d-real-elig" (bfm/bfm-tc-eligible-p 'bf16 bb dd rr))
+      (assert-true "g1d-real-fwd" (not (eval-guard-ptx p-fi pr1 (nth 0 g-f) (nth 1 g-f) (nth 2 g-f) 128)))
+      (assert-true "g1d-real-fwd-gx-1" (eval-guard-ptx p-fi pr1 (fx- (nth 0 g-f) 1) (nth 1 g-f) (nth 2 g-f) 128))
+      (assert-true "g1d-real-dx" (not (eval-guard-ptx p-dx pr2 (nth 0 g-dx) (nth 1 g-dx) (nth 2 g-dx) 128)))
+      (assert-true "g1d-real-s1" (not (eval-guard-ptx p-s1 pr3 (nth 0 g-s1) (nth 1 g-s1) (nth 2 g-s1) 128)))
+      (assert-true "g1d-real-s2" (not (eval-guard-ptx p-s2 pr4 (nth 0 g-s2) (nth 1 g-s2) (nth 2 g-s2) 256)))
+      (assert-true "g1d-real-s2-gx+1" (eval-guard-ptx p-s2 pr4 (fx+ (nth 0 g-s2) 1) (nth 1 g-s2) (nth 2 g-s2) 256)))
+    t))
 
 ;; Upload f32-vec and cast to target half dtype (bf16/f16) on GPU.
 (def- upload-dt! ((sess rt/RtSession) (dt sym) (v f32-vec)) -> i64 (!io !fs !net !try)
@@ -433,8 +650,10 @@
          (_g1b (gate-1b!))
          (_p1b (print "[PASS] Gate 1b: fail-closed eligibility, arch/dtype guards & grid invariants\n"))
          (g1c-ran (gate-1c!))
-         (_p1c (print (if g1c-ran "[PASS] Gate 1c: 10 kernels x 4 arches (40 compiles) ptxas -v 0-stack/0-spill/0-warn\n"
+         (_p1c (print (if g1c-ran "[PASS] Gate 1c: 10 kernels (sm_80 x 6 + sm_90 x 3 = 90 compiles) ptxas -v 0-stack/0-spill/0-warn + sm_100 occ\n"
                           "[SKIP] Gate 1c: ptxas not found (set ALIEN_ML_REQUIRE_CUDA=1 to fail)\n")))
+         (_g1d (gate-1d!))
+         (_p1d (print "[PASS] Gate 1d: semantic PTX guard evaluator (NULL/align/u32-wrap/host-parity)\n"))
          (live (equal (sh/getenv-or "ALIEN_ML_CUDA_LIVE" "0") "1")))
     (if (not live)
       (progn (print "M30_CUDA_BFM_TC_CPU_PASS\n") 0)
