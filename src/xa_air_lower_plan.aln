@@ -818,13 +818,20 @@
                     (cons (list 'imm-sym "rt_b_vec_ref") (xa-air-l-map-vars vnames nil)) st)))
            (xa-air-l-return (list 'ok (car r)) (nth 1 data) (nth 2 data) kstk (cdr r))))))))
 
+;; True when `rt-name` is a provably non-allocating `ext-bytes` runtime leaf eligible for `(attr nogc t)`.
+(def- xa-air-l-ext-bytes-nogc-rt-p (rt-name)
+  (xa-str-in rt-name
+    "rt_ext_bytes_len" "rt_ext_bytes_u8_at" "rt_ext_bytes_u16_at" "rt_ext_bytes_u32_at"
+    "rt_ext_bytes_eq" "rt_ext_bytes_eq_str_at" "rt_ext_bytes_cmp_str_range" "rt_ext_bytes_crc32c"))
+
 ;; Runtime call completion for finished call arguments, choosing tail, multi-value, FFI, and plain call emission.
 (def- xa-air-l-finish-args-call-rt (data vnames kstk st)
   (let* ((rt-name (nth 0 data))
         (cap (nth 1 data))
         (in-tail (nth 2 data))
         (want-mv (nth 3 data))
-        (xattrs (xa-air-l-nth-or-nil data 4))
+        (xattrs0 (xa-air-l-nth-or-nil data 4))
+        (xattrs (if (xa-air-l-ext-bytes-nogc-rt-p rt-name) (cons (list "nogc" t) xattrs0) xattrs0))
         (attrs (if (null cap) xattrs (cons (list "cap" cap) xattrs)))
         (st1 (if (null cap) st (xa-air-l-st-add-cap st (xa-air-cap-bit cap))))
         (mv-rt-p (or (equal rt-name "rt_b_apply") (equal rt-name "rt_b_funcall")
@@ -838,6 +845,8 @@
         (tg (xa-air-l-tail-retguard-kind st1))
         (tg-ok (or (null tg) (stringp tg))))
    (cond
+     ((and (equal rt-name "rt_ffi_ext_bytes_wrap") (xa-sb-has-p " ?wasm" (xa-air-l-st-fnsigs st1)))
+      (xa-air-l-cont (list 'err "ffi-ext-bytes-wrap is not supported on wasm32") kstk st1))
      ((and (equal rt-name "rt_b_funcall") (pairp vnames) (fx> (xa-list-len (cdr vnames)) 1030))
       (xa-air-l-cont (list 'err "Too many call arguments (max 1030)") kstk st1))
      ;; Tail funcall: direct tailcall.clo for var-results, or guarded tailcall.clo (attr ret-guard tg)

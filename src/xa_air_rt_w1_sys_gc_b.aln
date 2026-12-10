@@ -141,7 +141,7 @@
      (if (== sub 232)
        (progn (set! sb (+ scan 16)) (set! se (+ scan totb)))
        (progn
-         (if (== (and (shr 577282104 (shr sub 3)) 1) 0)
+         (if (== (and (shr 577282360 (shr sub 3)) 1) 0)
            (progn (set! scan (+ scan totb)) (continue)))
          (if (== sub 104)
            (let ((n i64 (load i64 (i64->ptr scan) 8)))
@@ -1052,7 +1052,7 @@
             (progn
               (call-void "rt_w1s_gc_scan_range_2gen" (+ p 8) (+ p 24) ns ne os oe to_slot is_maj)
               (ret (+ p 24)))
-            (if (or (== sub 24) (== sub 40) (== sub 120) (== sub 152) (== sub 176) (== sub 200))
+            (if (or (== sub 24) (== sub 40) (== sub 64) (== sub 120) (== sub 152) (== sub 176) (== sub 200))
               (call-void "rt_w1s_gc_scan_range_2gen" (+ p 8) (+ p 16) ns ne os oe to_slot is_maj)
               (if (== sub 32)
                 (call-void "rt_w1s_gc_scan_range_2gen" (+ p 32) (+ p totb) ns ne os oe to_slot is_maj)
@@ -1286,7 +1286,7 @@
                   (if (u< (- obj1 ns) nsz)
                     (store i64 pp 16 (call "rt_w1s_gc_copy_nursery" obj1 tg1 to_slot))))))
             (ret (+ p 24)))
-          (if (or (== sub 24) (== sub 40) (== sub 120) (== sub 152) (== sub 176) (== sub 200))
+          (if (or (== sub 24) (== sub 40) (== sub 64) (== sub 120) (== sub 152) (== sub 176) (== sub 200))
             (let* ((ov i64 (load i64 pp 8))
                    (tg i64 (and ov 7)))
               (if (and (!= tg 0) (!= ov 7))
@@ -1845,8 +1845,8 @@
                                 (set! off (- off 16)))
                               (vstore (vec i8 16) dp 8 (vload (vec i8 16) op 8)))))))))
                 (store i64 op 0 (or dst 1)))
-              ;; 577282106 has bit kind/8 set for every pointer-bearing kind (8, 24, 32, 40, 104, 120, 152, 168, 176, 200, 232).
-              (if (!= (and (shr 577282106 (shr sub 3)) 1) 0)
+              ;; 577282362 has bit kind/8 set for every pointer-bearing kind (8, 24, 32, 40, 64, 104, 120, 152, 168, 176, 200, 232).
+              (if (!= (and (shr 577282362 (shr sub 3)) 1) 0)
                 (ret (or dst tg) dst))
               (ret (or dst tg) 0))))))
     ;; Grows rt_w1s_freeze_val_nolock's explicit scan worklist (stack buffer -> mmap -> doubled mmap).
@@ -1918,8 +1918,8 @@
                         (progn
                           (set! sb (+ cur 16))
                           (set! se (+ cur 24)))
-                        ;; 38305832 has bit kind/8 set for the one-slot kinds 24, 40, 120, 152, 176 and 200.
-                        (if (!= (and (shr 38305832 (shr sub 3)) 1) 0)
+                        ;; 38306088 has bit kind/8 set for the one-slot kinds 24, 40, 64, 120, 152, 176 and 200.
+                        (if (!= (and (shr 38306088 (shr sub 3)) 1) 0)
                           (progn
                             (set! sb (+ cur 8))
                             (set! se (+ cur 16)))))))))
@@ -1981,6 +1981,9 @@
       (let ((tg i64 (and v 7)))
         (if (or (== tg 0) (== v 7))
           (ret v))
+        (impl
+          (wasm32 (progn))
+          (portable (call-void "rt_ext_bytes_prescan_no_host" v)))
         (let* ((obj i64 (- v tg))
                (ns i64 (tc-load nursery-start))
                (ne i64 (tc-load nursery-end))
@@ -2120,8 +2123,8 @@
           (ret))
         (if (== sub 8)
           (call-void "rt_w1s_fwd_range" (+ p 8) (+ p 24))
-          ;; 38305832 has bit kind/8 set for the one-slot kinds 24, 40, 120, 152, 176 and 200.
-          (if (!= (and (shr 38305832 (shr sub 3)) 1) 0)
+          ;; 38306088 has bit kind/8 set for the one-slot kinds 24, 40, 64, 120, 152, 176 and 200.
+          (if (!= (and (shr 38306088 (shr sub 3)) 1) 0)
             (call-void "rt_w1s_fwd_range" (+ p 8) (+ p 16))
             (if (== sub 32)
               (call-void "rt_w1s_fwd_range" (+ p 32) (+ p totb))
