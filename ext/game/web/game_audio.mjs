@@ -24,12 +24,18 @@ const CUE_SPECS = {
 };
 
 export class AlienAudioRtEngine {
-  constructor() {
+  constructor(opts = {}) {
     this.ctx = null;
     this.dspEx = null;
+    this.wasmModule = null;
+    this.workletNode = null;
+    this.workletReady = false;
+    this.workletUrl = opts.workletUrl || new URL('./game_audio_worklet.mjs', import.meta.url).href;
     this.sampleRate = 48000;
     this.muted = false;
     this.enabled = false;
+    this.musicEnabled = false;
+    this.lastMutatorGen = 0;
     this.bufferCache = new Map();
     this.lastDispatchedCommitSeq = -1;
     this.lastEpoch = -1;
@@ -49,6 +55,7 @@ export class AlienAudioRtEngine {
     if (WebAssembly.Module.imports(mod).length !== 0) {
       throw new Error('adsp_game_sfx.unshared.wasm must have zero imports');
     }
+    this.wasmModule = mod;
     const inst = await WebAssembly.instantiate(mod, {});
     const ex = inst.exports;
     if (typeof ex.init !== 'function' || typeof ex.process !== 'function' || typeof ex.param_set !== 'function' ||
@@ -65,11 +72,57 @@ export class AlienAudioRtEngine {
     this.dspEx = ex;
     this.dspEx.init(this.sampleRate);
     this.bufferCache.clear();
+    if (this.ctx && !this.workletNode) this._initWorklet();
     return {
       maxFrames,
       channelsOut,
       abiVersion: ex.abi_version(),
+      workletSupported: !!(this.ctx && this.ctx.audioWorklet),
     };
+  }
+
+  async _initWorklet() {
+    if (!this.ctx || !this.ctx.audioWorklet || !this.wasmModule || this.workletNode) return false;
+    try {
+      await this.ctx.audioWorklet.addModule(this.workletUrl);
+      const node = new AudioWorkletNode(this.ctx, 'alien-audio-rt', {
+        numberOfInputs: 0,
+        numberOfOutputs: 1,
+        outputChannelCount: [2],
+      });
+      node.port.onmessage = (ev) => {
+        if (ev.data && ev.data.type === 'ready') {
+          this.workletReady = true;
+          node.port.postMessage({ type: 'music', enabled: this.musicEnabled });
+          if (this.lastMutatorGen > 0) node.port.postMessage({ type: 'mut_gen', gen: this.lastMutatorGen });
+        }
+      };
+      node.connect(this.ctx.destination);
+      node.port.postMessage({ type: 'init', module: this.wasmModule });
+      this.workletNode = node;
+      return true;
+    } catch (_) {
+      this.workletNode = null;
+      this.workletReady = false;
+      return false;
+    }
+  }
+
+  setMusicEnabled(on) {
+    this.musicEnabled = !!on;
+    if (this.workletNode) {
+      try { this.workletNode.port.postMessage({ type: 'music', enabled: this.musicEnabled }); } catch (_) {}
+    }
+  }
+
+  setMutatorGen(gen) {
+    const g = Math.max(0, (Number(gen) || 0) | 0);
+    if (g !== this.lastMutatorGen) {
+      this.lastMutatorGen = g;
+      if (this.workletNode) {
+        try { this.workletNode.port.postMessage({ type: 'mut_gen', gen: g }); } catch (_) {}
+      }
+    }
   }
 
   unlock(AudioContextCtor = (typeof globalThis !== 'undefined' ? (globalThis.AudioContext || globalThis.webkitAudioContext) : null)) {
@@ -91,6 +144,7 @@ export class AlienAudioRtEngine {
     if (this.ctx && this.ctx.state === 'suspended') {
       try { this.ctx.resume(); } catch (_) {}
     }
+    if (this.ctx && this.wasmModule && !this.workletNode) this._initWorklet();
     this.enabled = true;
     return !!this.ctx;
   }
@@ -158,6 +212,21 @@ export class AlienAudioRtEngine {
 
   playCue(cueId, vol = 0.4, pitch = 1.0) {
     if (this.muted || !this.ctx || this.ctx.state !== 'running') return false;
+    if (this.workletReady && this.workletNode) {
+      const spec = CUE_SPECS[cueId] || { freq: 330.0, dur: 0.14, svfG: 0.45, svfK: 0.6, gain: 0.45 };
+      const p = Number.isFinite(pitch) ? Math.max(0.5, Math.min(2.5, pitch)) : 1.0;
+      try {
+        this.workletNode.port.postMessage({
+          type: 'cue',
+          freq: spec.freq * p,
+          dur: spec.dur,
+          svfG: spec.svfG,
+          svfK: spec.svfK,
+          gain: Math.max(0.05, Math.min(1.0, (Number.isFinite(vol) ? vol : 0.4) * 1.4)),
+        });
+        return true;
+      } catch (_) {}
+    }
     const pBucket = Math.round(Math.max(0.5, Math.min(2.5, Number.isFinite(pitch) ? pitch : 1.0)) * 20) / 20;
     const key = `${cueId}:${pBucket}`;
     let buf = this.bufferCache.get(key);
@@ -196,6 +265,7 @@ export class AlienAudioRtEngine {
     }
     if (frame.commitSeq === this.lastDispatchedCommitSeq) return 0;
     this.lastDispatchedCommitSeq = frame.commitSeq;
+    if (Number.isFinite(frame.activeMutatorGen)) this.setMutatorGen(frame.activeMutatorGen);
     let played = 0;
     if (frame.dv && Number.isFinite(frame.totalBytes) && frame.totalBytes >= 40) {
       const dv = frame.dv;
