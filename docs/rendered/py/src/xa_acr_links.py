@@ -3988,7 +3988,9 @@ def xa_acr_links_park_direct():
                         [sym("!="), [sym("load"), sym("i64"), sym("tp"), 65496], 0],
                         [sym("!="), [sym("load"), sym("i64"), sym("tp"), 69648], 0],
                         [sym("!="), [sym("load"), sym("i64"), sym("tp"), 69720], 0],
-                        [sym("!="), [sym("load"), sym("i64"), sym("tp"), 70056], 0]
+                        [sym("!="), [sym("load"), sym("i64"), sym("tp"), 70056], 0],
+                        [sym("!="), [sym("load"), sym("i64"), sym("tp"), 73696], 0],
+                        [sym("!="), [sym("load"), sym("i64"), sym("tp"), 73704], 0]
                     ],
                     [sym("ret"), 0]
                 ]

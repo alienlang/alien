@@ -100,17 +100,25 @@
   (def tbe-quant-bags-per-cta ((bits i64)) -> i64
     (if (tbe-quant-bits-ok-p bits) 32 (error "tbe-quant-bags-per-cta: bad bits")))
 
+  ;; True when positive fixnums a and b satisfy a * b <= lim without 61-bit fixnum wraparound.
+  (def- fx-mul-le-p ((a i64) (b i64) (lim i64)) -> bool
+    (if (fx<= (fxor a b) 536870911)
+      (fx<= (fx* a b) lim)
+      (and (fx<= a lim) (fx<= b lim) (fx<= a (fx/ lim b)))))
+
   ;; Launch grid `(ceil(T * B / 32), 1, 1)` for quantized TBE forward.
   (def tbe-quant-grid ((bits i64) (num-tables i64) (batch i64)) -> (list i64)
-    (if (or (not (tbe-quant-bits-ok-p bits)) (fx<= num-tables 0) (fx<= batch 0))
-      (error "tbe-quant-grid: invalid bits/num-tables/batch")
-      (list (ceil-div (fx* num-tables batch) (tbe-quant-bags-per-cta bits)) 1 1)))
+    (if (and (or (fx= bits 4) (fx= bits 8))
+             (fx> num-tables 0) (fx> batch 0)
+             (or (and (fx<= (fxor num-tables batch) 536870911) (fx<= (fx* num-tables batch) 2147483647))
+                 (and (fx<= num-tables 2147483647) (fx<= batch 2147483647) (fx<= num-tables (fx/ 2147483647 batch)))))
+      (list (fxshr (fx+ (fx* num-tables batch) 31) 5) 1 1)
+      (error "tbe-quant-grid: invalid bits/num-tables/batch")))
 
   ;; Validates TbeQuantCfg dimensions, bounds, and dtypes.
   (def tbe-quant-cfg-ok-p ((c TbeQuantCfg)) -> bool
     (let* ((nt (tbequantcfg-num-tables c))
            (b (tbequantcfg-batch c))
-           (nb (fx* nt b))
            (nr (tbequantcfg-total-rows c))
            (nnz (tbequantcfg-total-nnz c))
            (d (tbequantcfg-dim c)))
@@ -118,7 +126,9 @@
            (tbe-quant-dt-ok-p (tbequantcfg-out-dt c))
            (tbe-quant-mode-ok-p (tbequantcfg-mode c))
            (fx> nt 0) (fx> b 0) (fx> nr 0) (fx>= nnz 0) (fx> d 0)
-           (fx<= nb 2147483647)
+           (or (and (fx<= (fxor nt b) 536870911) (fx<= (fx* nt b) 2147483647))
+               (and (fx> (fxor nt b) 536870911) (fx<= nt 2147483647) (fx<= b 2147483647)
+                    (fx<= nt (fx/ 2147483647 b))))
            (fx<= nr 2147483647)
            (fx<= nnz 2147483647)
            (fx<= d 65536))))
@@ -229,7 +239,7 @@
 
   ;; Quantizes a flat [nrows, d] f32 table into rowwise affine INT8 + [nrows, 2] f32 qparams.
   (def tbe-quant-int8-pack-f32 ((w f32-vec) (nrows i64) (d i64)) -> TbeQuantPack
-    (if (or (fx<= nrows 0) (fx<= d 0) (fx< (len w) (fx* nrows d)))
+    (if (or (fx<= nrows 0) (fx<= d 0) (not (fx-mul-le-p nrows d (len w))))
       (error "tbe-quant-int8-pack-f32: invalid nrows/dim/len")
       (let* (((qp0 !f32-vec) (f32-vec-make (fx* nrows 2) 0.0))
              (qp (pack-qparams! w 0 nrows d 255.0 qp0))
@@ -264,7 +274,7 @@
 
   ;; Quantizes a flat [nrows, d] f32 table into rowwise affine INT4 + [nrows, 2] f32 qparams.
   (def tbe-quant-int4-pack-f32 ((w f32-vec) (nrows i64) (d i64)) -> TbeQuantPack
-    (if (or (fx<= nrows 0) (fx<= d 0) (fx< (len w) (fx* nrows d)))
+    (if (or (fx<= nrows 0) (fx<= d 0) (not (fx-mul-le-p nrows d (len w))))
       (error "tbe-quant-int4-pack-f32: invalid nrows/dim/len")
       (let* ((rb (tbe-quant-row-bytes 4 d))
              ((qp0 !f32-vec) (f32-vec-make (fx* nrows 2) 0.0))
@@ -681,8 +691,8 @@
             "  mov.f32 %bsum, 0.0;"
             "  mov.u32 %k, %st;"
             "L_FAST_K2:"
-            "  add.u32 %k1, %k, 1;"
-            "  setp.ge.u32 %p_done, %k1, %en;"
+            "  sub.u32 %k1, %en, %k;"
+            "  setp.lt.u32 %p_done, %k1, 2;"
             "  @%p_done bra L_FAST_K;")
       (ptx-fast-k2-body bits weighted qp-mode)
       (list "  add.u32 %k, %k, 2;"

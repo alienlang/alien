@@ -576,6 +576,7 @@ using XrtLibJobSpec = std::tuple<std::string, std::string, std::vector<std::stri
     "tests/multi_target/w13b_mv_f64_abi_test.aln",
     "tests/multi_target/w13a_csp_targets_test.aln",
     "tests/multi_target/a64_neon_autovec_test.aln",
+    "tests/multi_target/a64_scalar_codegen_test.aln",
     "tests/compiler/p12_typefacts_debug_compat_test.aln",
     "tests/compiler/p12_scalar_fp_los_test.aln",
     "tests/compiler/p12_compile_speed_inliner_test.aln",

@@ -1357,6 +1357,22 @@ func xaBuiltinInfoFfi(name any) any {
 		return []any{0, "rt_ffi_state_get", "rt_clo_ffi_state_get"}
 	} else if alEqual(name, "ffi-state-set") {
 		return []any{1, "rt_ffi_state_set", "rt_clo_ffi_state_set"}
+	} else if alEqual(name, "ffi-handle-new") {
+		return []any{1, "rt_ffi_handle_new", "rt_clo_ffi_handle_new"}
+	} else if alEqual(name, "ffi-handle-get") {
+		return []any{1, "rt_ffi_handle_get", "rt_clo_ffi_handle_get"}
+	} else if alEqual(name, "ffi-handle-set") {
+		return []any{2, "rt_ffi_handle_set", "rt_clo_ffi_handle_set"}
+	} else if alEqual(name, "ffi-handle-take") {
+		return []any{1, "rt_ffi_handle_take", "rt_clo_ffi_handle_take"}
+	} else if alEqual(name, "ffi-handle-put") {
+		return []any{2, "rt_ffi_handle_put", "rt_clo_ffi_handle_put"}
+	} else if alEqual(name, "ffi-handle-poison") {
+		return []any{1, "rt_ffi_handle_poison", "rt_clo_ffi_handle_poison"}
+	} else if alEqual(name, "ffi-handle-free") {
+		return []any{1, "rt_ffi_handle_free", "rt_clo_ffi_handle_free"}
+	} else if alEqual(name, "ffi-handle-valid-p") {
+		return []any{1, "rt_ffi_handle_valid_p", "rt_clo_ffi_handle_valid_p"}
 	} else if alEqual(name, "ffi-secret-alloc") {
 		return []any{1, "rt_ffi_secret_alloc", "rt_clo_ffi_secret_alloc"}
 	} else if alEqual(name, "ffi-zeroize!") {
@@ -4257,6 +4273,10 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 			"strbuf-len",
 			"ffi-alloc-buf",
 			"ffi-secret-alloc",
+			"ffi-handle-new",
+			"ffi-handle-poison",
+			"ffi-handle-free",
+			"ffi-handle-valid-p",
 			"i64-popcnt",
 			"i64-ctz",
 			"i64-clz",
@@ -4296,6 +4316,8 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 				"ffi-read-u32-be",
 				"ffi-read-u8",
 				"ffi-zeroize!",
+				"ffi-handle-set",
+				"ffi-handle-put",
 			))) {
 			return 1
 		} else {

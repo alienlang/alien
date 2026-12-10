@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 262 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 263 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3602,9 +3602,26 @@ func xaBeWasmHostReturnBody(mc any) any {
 	)
 }
 
+// Poison any busy R1 library handles (TC+73704 != 0) when the module links rt_ffi_handle_poison_busy.
+func xaBeWasmPoisonBusyHandles(mc any, acc any) any {
+	info := xaBeWasmFnInfo("rt_ffi_handle_poison_busy", mc)
+	if (info == nil) {
+		return acc
+	} else {
+		__th_1 := acc
+		__th_2 := xaObjWasmI32Const(alWrap((xaBeWasmTcBase() + 73704)), __th_1)
+		__th_3 := xaObjWasmMem(41, 3, 0, __th_2)
+		__th_4 := xaObjWasmI64Const(0, __th_3)
+		__th_5 := xaObjWasmOp(82, __th_4)
+		__th_6 := xaObjWasmIf(64, __th_5)
+		__th_7 := xaObjWasmCall(nth(0, info), __th_6)
+		return xaObjWasmEnd(__th_7)
+	}
+}
+
 // Body of rt_wasm_reset_state, run when a host entry finds the in-wasm flag still set (an uncatchable trap killed the
 // previous activation): with no suspended host import return to the idle baseline, else roll back to the innermost
-// import record, whose caller may still be live. Clears the flag.
+// import record, whose caller may still be live. Poisons any busy R1 handles and clears the flag.
 func xaBeWasmResetStateBody(mc any) any {
 	zero := xaObjWasmI64Const(0, nil)
 	return xaBeWasmAsm(
@@ -3622,6 +3639,7 @@ func xaBeWasmResetStateBody(mc any) any {
 		else_(),
 		xaBeWasmRestoreImpRec(mc),
 		end(),
+		xaBeWasmPoisonBusyHandles(mc),
 		i32(0),
 		gset(xaBeWasmGAct()),
 	)
@@ -4746,8 +4764,10 @@ func xaBeWasmHelperGuard(sv any, bt any, body any, dflt any, mc any) any {
 			try(bt),
 			xaBeWasmAccAppend(body),
 			catch(xaBeWasmExitTag()),
+			xaBeWasmPoisonBusyHandles(mc),
 			xaBeWasmAccAppend(dflt),
 			catchAll(),
+			xaBeWasmPoisonBusyHandles(mc),
 			xaBeWasmRestoreState(sv, mc),
 			xaBeWasmLeave(),
 			rethrow(0),
@@ -5528,7 +5548,8 @@ func xaBeWasmCompileModOpts(cmod any, lmod any, topFn any, fnLblMap any, dataMap
 	wasi := xaTgtWasiP(td)
 	hasFfi := ((!(exps == nil)) || (!(exts == nil)))
 	lmod1 := func() any { if alTruthy(shakeP) { return xaBeWasmShakeUserLmod(lmod, cmod, topFn, fnLblMap, libP, exps) }; return lmod }()
-	lmod2 := xaBeWasmSpecPrintMod(lmod1, dataMap)
+	lmod2a := xaBeWasmSpecPrintMod(lmod1, dataMap)
+	lmod2 := xaBeWasmSpecF64Mod(lmod2a, cmod)
 	bcloTbl := xaAirRtBcloTable()
 	bcloRefs0 := xaAirRtCollectBcloRefs(lmod2, cmod)
 	bcloFlbls := xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, nil)

@@ -371,8 +371,35 @@
     (let ((r (xa-comp-tmpl-run-direct lut s i end 0 nil)))
       (xa-comp-tmpl-pieces lut s (nth 0 r) end (cons (cons (nth 1 r) (reverse (nth 2 r))) acc)))))
 
-;; Fast template shard decoder with the same record and feature metadata as the reference decoder.
-(def xa-comp-tmpl-shard (lut text shard o1 o2 fpre)
+;; Fast two-character base64 dictionary/pool index decoder with inline LUT checks.
+(def- xa-comp-tmpl-idx2 (lut s i)
+  (let ((a (char-code-at lut (char-code-at s i)))
+        (b (char-code-at lut (char-code-at s (fx+ i 1)))))
+    (if (fx> (fxor a b) 63)
+      (xa-air-m4b-tmpl-corrupt)
+      (fxor a (fxshl b 6)))))
+
+;; Map each routine name in shard `shard` to its packed start, skipping `*` -O2 variant lines when `o2-p` is nil.
+(def- xa-comp-tmpl-records (lut s i n dict shard o2-p acc acc2)
+  (if (fx>= i n)
+    (cons acc acc2)
+    (let* ((eol (string-find s "\n" i))
+           (o2 (fx= (char-code-at s i) 42)))
+      (if (and o2 (not o2-p))
+        (if (fx< eol (fx+ i 4))
+          (xa-air-m4b-tmpl-corrupt)
+          (xa-comp-tmpl-records lut s (fx+ eol 1) n dict shard o2-p acc acc2))
+        (let ((st (if o2 (fx+ i 1) i)))
+          (if (fx< eol (fx+ st 3))
+            (xa-air-m4b-tmpl-corrupt)
+            (let ((name (at dict (xa-comp-tmpl-idx2 lut s st)))
+                  (start (fx+ (fxshl st 4) shard)))
+              (if o2
+                (xa-comp-tmpl-records lut s (fx+ eol 1) n dict shard o2-p acc (put acc2 name start))
+                (xa-comp-tmpl-records lut s (fx+ eol 1) n dict shard o2-p (put acc name start) acc2)))))))))
+
+;; Fast template shard decoder supporting optional -O2 skipping (`o2-p`) and deferred pool decoding (`lazy-p`).
+(def- xa-comp-tmpl-shard-opts (lut text shard o1 o2 fpre o2-p lazy-p)
   (let ((n (len text)))
     (if (fx= n 0)
       (list (vec text (vec) (vec) -1) o1 o2 fpre)
@@ -384,22 +411,220 @@
                  (r0 (if (fx< lk 0) (fx+ e2 1) (fx+ (string-find text "\n" lk) 1)))
                  (dict (xa-comp-tmpl-words text 0 e1 nil))
                  (features (xa-air-m4b-tmpl-read-fpre text r0 n fpre))
-                 (recs (xa-air-m4b-tmpl-records lut text (car features) n dict shard o1 o2)))
-            (list (vec text dict (xa-comp-tmpl-pieces lut text (fx+ e1 1) e2 nil) lk)
+                 (recs (xa-comp-tmpl-records lut text (car features) n dict shard o2-p o1 o2))
+                 (pcs (if lazy-p (cons (fx+ e1 1) e2) (xa-comp-tmpl-pieces lut text (fx+ e1 1) e2 nil))))
+            (list (vec text dict pcs lk)
                   (car recs) (cdr recs) (cdr features))))))))
 
-;; Parse the shard tables in order with the single-pass decoders, numbering them as the record starts encode them.
-(def xa-comp-tmpl-index-loop (lut texts shard subs o1 o2 fpre)
+;; Fast template shard decoder with the same record and feature metadata as the reference decoder.
+(def xa-comp-tmpl-shard (lut text shard o1 o2 fpre)
+  (xa-comp-tmpl-shard-opts lut text shard o1 o2 fpre t nil))
+
+;; Parse shard tables in order using `o2-p` and `lazy-p` flags.
+(def- xa-comp-tmpl-index-opts (lut texts shard subs o1 o2 fpre o2-p lazy-p)
   (cond
     ((null texts) (vec (xa-air-list-to-vec (reverse subs)) nil nil o1 lut o2 fpre))
     ((fx>= shard (xa-air-m4b-tmpl-max-shards)) (xa-air-m4b-tmpl-corrupt))
     (t
-     (let ((r (xa-comp-tmpl-shard lut (car texts) shard o1 o2 fpre)))
-       (xa-comp-tmpl-index-loop lut (cdr texts) (fx+ shard 1) (cons (car r) subs) (nth 1 r) (nth 2 r) (nth 3 r))))))
+     (let ((r (xa-comp-tmpl-shard-opts lut (car texts) shard o1 o2 fpre o2-p lazy-p)))
+       (xa-comp-tmpl-index-opts lut (cdr texts) (fx+ shard 1) (cons (car r) subs) (nth 1 r) (nth 2 r) (nth 3 r) o2-p lazy-p)))))
+
+;; Parse the shard tables in order with the single-pass decoders, numbering them as the record starts encode them.
+(def xa-comp-tmpl-index-loop (lut texts shard subs o1 o2 fpre)
+  (xa-comp-tmpl-index-opts lut texts shard subs o1 o2 fpre t nil))
 
 ;; Fast drop-in replacement for `xa-air-m4b-tmpl-index`, including the computed feature precondition set.
 (def xa-comp-tmpl-index (texts)
-  (xa-comp-tmpl-index-loop (xa-air-m4b-tmpl-lut 255 nil) texts 0 nil (map) (map) (map)))
+  (xa-comp-tmpl-index-opts (xa-air-m4b-tmpl-lut 255 nil) texts 0 nil (map) (map) (map) t nil))
+
+;; Lazy template index skipping -O2 variant indexing when `o2-p` is nil and deferring pool decoding until link time.
+(def xa-comp-tmpl-index-fast (texts o2-p)
+  (xa-comp-tmpl-index-opts (xa-air-m4b-tmpl-lut 255 nil) texts 0 nil (map) (map) (map) o2-p t))
+
+;; Collect `#XX` pool piece indices referenced in one template record `[i, end)` into `need` (or `'all` on malformed token).
+(def- xa-comp-tmpl-scan-rec-pieces (lut s i end need)
+  (if (or (eq need 'all) (fx>= i end))
+    need
+    (let ((p (string-find s " #" i)))
+      (if (or (fx< p 0) (fx>= p end))
+        need
+        (let ((j (fx+ p 4)))
+          (if (and (fx<= j end) (or (fx= j end) (fx= (char-code-at s j) 32)))
+            (let ((a (char-code-at lut (char-code-at s (fx+ p 2))))
+                  (b (char-code-at lut (char-code-at s (fx+ p 3)))))
+              (if (fx> (fxor a b) 63)
+                'all
+                (xa-comp-tmpl-scan-rec-pieces lut s j end (put need (fxor a (fxshl b 6)) t))))
+            'all))))))
+
+;; Scan all selected routine starts to build `shard -> piece-idx-set` of pool pieces actually referenced by this link.
+(def- xa-comp-tmpl-scan-starts-pieces (starts subs lut need-m)
+  (if (null starts)
+    need-m
+    (let* ((st (car starts))
+           (sh (fxand st 15))
+           (sub (at subs sh))
+           (pcs (at sub 2)))
+      (if (vecp pcs)
+        (xa-comp-tmpl-scan-starts-pieces (cdr starts) subs lut need-m)
+        (let* ((s (at sub 0))
+               (off (fxshr st 4))
+               (end (string-find s "\n" off))
+               (cur0 (get need-m sh))
+               (cur (if (null cur0) (map) cur0))
+               (nxt (xa-comp-tmpl-scan-rec-pieces lut s off end cur)))
+          (xa-comp-tmpl-scan-starts-pieces (cdr starts) subs lut (put need-m sh nxt)))))))
+
+;; Decode only pool pieces whose indices appear in `need` (or all when `need` is `'all`), skipping unused tokens in place.
+(def- xa-comp-tmpl-pieces-sel (lut s i end need idx acc)
+  (cond
+    ((fx>= i end) (xa-air-list-to-vec (reverse acc)))
+    ((or (eq need 'all) (has need idx))
+     (let ((r (xa-comp-tmpl-run-direct lut s i end 0 nil)))
+       (xa-comp-tmpl-pieces-sel lut s (nth 0 r) end need (fx+ idx 1) (cons (cons (nth 1 r) (reverse (nth 2 r))) acc))))
+    (t
+     (let ((j (xa-comp-tmpl-skip-to-sp s i end)))
+       (xa-comp-tmpl-pieces-sel lut s (fx+ j 1) end need (fx+ idx 1) (cons nil acc))))))
+
+;; Materialize deferred pool vectors across shards `k..n-1`, decoding only pieces needed by `need-m` (or all pieces when `need-m` is `'all`).
+(def- xa-comp-tmpl-mat-subs (subs k n lut need-m acc)
+  (if (fx>= k n)
+    (xa-air-list-to-vec (reverse acc))
+    (let* ((sub (at subs k))
+           (pcs (at sub 2)))
+      (if (vecp pcs)
+        (xa-comp-tmpl-mat-subs subs (fx+ k 1) n lut need-m (cons sub acc))
+        (let* ((need (if (eq need-m 'all) 'all (get need-m k)))
+               (pv (if (or (null need) (and (not (eq need 'all)) (fx= (map-len need) 0)))
+                     (vec)
+                     (xa-comp-tmpl-pieces-sel lut (at sub 0) (car pcs) (cdr pcs) need 0 nil))))
+          (xa-comp-tmpl-mat-subs subs (fx+ k 1) n lut need-m
+            (cons (vec (at sub 0) (at sub 1) pv (at sub 3)) acc)))))))
+
+;; Materialize every deferred pool shard eagerly so fallback paths calling `xa-air-m4b-tmpl-code` always see pool vectors.
+(def- xa-comp-tmpl-materialize-all (index)
+  (let* ((subs (at index 0))
+         (n (vec-len subs))
+         (lut (at index 4)))
+    (if (and (fx> n 0) (vecp (at (at subs 0) 2)))
+      index
+      (vec (xa-comp-tmpl-mat-subs subs 0 n lut 'all nil)
+           (at index 1) (at index 2) (at index 3) lut (at index 5) (at index 6)))))
+
+;; Materialize only the pool pieces referenced by `starts` into `index`, returning `index` unchanged when already eager.
+(def xa-comp-tmpl-materialize-pieces (index starts)
+  (let* ((subs (at index 0))
+         (n (vec-len subs))
+         (lut (at index 4))
+         (need-m (xa-comp-tmpl-scan-starts-pieces starts subs lut (map))))
+    (if (fx= (map-len need-m) 0)
+      (if (and (fx> n 0) (vecp (at (at subs 0) 2)))
+        index
+        (vec (xa-comp-tmpl-mat-subs subs 0 n lut need-m nil)
+             (at index 1) (at index 2) (at index 3) lut (at index 5) (at index 6)))
+      (vec (xa-comp-tmpl-mat-subs subs 0 n lut need-m nil)
+           (at index 1) (at index 2) (at index 3) lut (at index 5) (at index 6)))))
+
+;; Direct-streaming template label decoder inserting `(label -> vbase + pos + off)` straight into `gtbl`
+;; (preserving first-definition precedence identically to `xa-par-shift-defs`).
+(def- xa-comp-tmpl-defs-direct (lut s i end dict labels vbase pos gtbl)
+  (cond
+    ((or (fx>= i end) (not (fx= (char-code-at s i) 33))) (cons i gtbl))
+    ((fx> (fx+ i 3) end) (xa-air-m4b-tmpl-corrupt))
+    (t
+     (let* ((j (xa-comp-tmpl-skip-to-sp s (fx+ i 3) end))
+            (g (at dict (xa-comp-tmpl-idx2 lut s (fx+ i 1))))
+            (label (if (null labels) g (let ((h (xa-sb-get-val g labels))) (if (null h) g h))))
+            (addr (fx+ vbase (fx+ pos (xa-air-m4b-tmpl-num s (fx+ i 3) j))))
+            (gtbl1 (if (null (xa-lbl-get-val label gtbl)) (xa-lbl-put label addr gtbl) gtbl)))
+       (xa-comp-tmpl-defs-direct lut s (fx+ j 1) end dict labels vbase pos gtbl1)))))
+
+;; Direct-streaming template code decoder emitting relocations `(label . vbase + next)` and packed bytes straight onto `acc`.
+(def- xa-comp-tmpl-code-direct (lut s i end sdict pieces vbase pos labels acc)
+  (if (fx>= i end)
+    (cons pos acc)
+    (let ((c (char-code-at s i)))
+      (cond
+        ((fx= c 64)
+         (let ((j (fx+ i 3)))
+           (if (and (fx<= j end) (or (fx= j end) (fx= (char-code-at s j) 32)))
+             (let* ((g (at sdict (xa-comp-tmpl-idx2 lut s (fx+ i 1))))
+                    (label (if (null labels) g (let ((h (xa-sb-get-val g labels))) (if (null h) g h))))
+                    (next (fx+ pos 4)))
+               (xa-comp-tmpl-code-direct lut s (fx+ j 1) end sdict pieces vbase next labels (cons (cons label (fx+ vbase next)) acc)))
+             (xa-air-m4b-tmpl-corrupt))))
+        ((fx= c 35)
+         (let ((j (fx+ i 3)))
+           (if (and (fx<= j end) (or (fx= j end) (fx= (char-code-at s j) 32)))
+             (let ((piece (at pieces (xa-comp-tmpl-idx2 lut s (fx+ i 1)))))
+               (xa-comp-tmpl-code-direct lut s (fx+ j 1) end sdict pieces vbase (fx+ pos (car piece)) labels
+                 (xa-rev-prepend (cdr piece) acc)))
+             (xa-air-m4b-tmpl-corrupt))))
+        (t
+         (let ((r (xa-comp-tmpl-run-direct lut s i end pos acc)))
+           (xa-comp-tmpl-code-direct lut s (nth 0 r) end sdict pieces vbase (nth 1 r) labels (nth 2 r))))))))
+
+;; Direct-streaming template linker writing labels into `gtbl` and code directly onto `acc` (zero `xa-par-pack-cacc`).
+(def- xa-comp-tmpl-link-direct (index start cur-id mod vbase pos acc gtbl)
+  (let* ((sub (at (at index 0) (fxand start 15)))
+         (s (at sub 0)) (dict (at sub 1)) (pieces (at sub 2)) (lut (at index 4))
+         (off (fxshr start 4)) (end (string-find s "\n" off))
+         (h (fx+ off 3)) (hend (xa-comp-tmpl-skip-to-sp s h end)) (kind (char-code-at s h))
+         (i0 (xa-air-m4b-tmpl-skip-deps s (fx+ hend 1) end))
+         (c0 (if (fx< i0 end) (char-code-at s i0) 0))
+         (has-ev (or (fx= c0 36) (fx= c0 39) (fx= c0 38)))
+         (ev (if has-ev (xa-air-m4b-tmpl-events lut s i0 end dict 1 (xa-air-m4b-cmod-set-id mod cur-id) nil) nil))
+         (i1 (if has-ev (car ev) i0)) (m0 (if has-ev (nth 1 ev) mod))
+         (id1 (if has-ev (xa-cmod-xcmid m0) cur-id)) (labels (if has-ev (nth 2 ev) nil))
+         (next-id (if has-ev (nth 3 ev) 1))
+         (has-bc (and (fx< i1 end) (fx= (char-code-at s i1) 37)))
+         (bc (if has-bc (xa-air-m4b-tmpl-bclos lut s i1 end dict nil) nil))
+         (i2 (if has-bc (car bc) i1)) (bclos (if has-bc (cdr bc) nil))
+         (pad (cond ((fx= kind 65) (xa-align16-pad pos)) ((fx= kind 85) 0) (t (xa-air-m4b-tmpl-corrupt))))
+         (pos1 (fx+ pos pad)) (acc1 (if (fx= pad 0) acc (xa-push-nops-raw pad acc)))
+         (df (xa-comp-tmpl-defs-direct lut s i2 end dict labels vbase pos1 gtbl))
+         (i3 (car df)) (has-dt (and (fx< i3 end) (fx= (char-code-at s i3) 46)))
+         (dt (if has-dt (xa-air-m4b-tmpl-data lut s i3 end dict labels m0) nil))
+         (i4 (if has-dt (car dt) i3)) (m1 (if has-dt (cdr dt) m0))
+         (code (xa-comp-tmpl-code-direct lut s i4 end dict pieces vbase pos1 labels acc1))
+         (gap (fx- (xa-air-m4b-tmpl-num s (fx+ h 1) hend) next-id)))
+    (if (fx< gap 0)
+      (xa-air-m4b-tmpl-corrupt)
+      (list (fx+ id1 gap) m1 (car code) (cdr code) (cdr df) bclos))))
+
+;; Link one bucket of template start offsets straight into `(pos acc gtbl)` without intermediate packing.
+(def- xa-comp-rt-stream-chunk-loop (starts cur-id mod vbase pos acc gtbl collect-bc-p bacc tmpl)
+  (if (null starts)
+    (list mod pos acc gtbl (if collect-bc-p (xa-air-list-to-vec (reverse bacc)) nil))
+    (let ((res (xa-comp-tmpl-link-direct tmpl (car starts) cur-id mod vbase pos acc gtbl)))
+      (xa-comp-rt-stream-chunk-loop (cdr starts) (nth 0 res) (nth 1 res) vbase (nth 2 res) (nth 3 res) (nth 4 res)
+        collect-bc-p (if collect-bc-p (cons (nth 5 res) bacc) bacc) tmpl))))
+
+;; Stream all `nworkers` round-robin template buckets directly into `(cmodp sst0)` in exact chunk order `0..nworkers-1`,
+;; preserving bit-identical 16-byte chunk padding, label IDs, and module metadata with zero `xa-par-pack-cacc` copies.
+(def- xa-comp-rt-stream-buckets (bmap k nworkers id0 cmodp cmod-empty tmpl vbase pos gtbl acc
+                                  cold syms symord strs strord bigs bigord quos data collect-bc-p bvecs)
+  (if (fx>= k nworkers)
+    (let ((mod2 (xa-cmod-upd cmodp :code nil :cold cold :id (+ id0 (* (+ nworkers 1) 10000000)) :lams nil
+                  :syms syms :symord symord :strs strs :strord strord :bigs bigs :bigord bigord :quos quos :data data)))
+      (list mod2 (list pos gtbl acc) (if collect-bc-p (xa-air-list-to-vec (reverse bvecs)) nil)))
+    (let* ((base-id (+ id0 (* (+ k 1) 10000000)))
+           (st (reverse (xa-sb-get-val k bmap)))
+           (r (xa-comp-rt-stream-chunk-loop st base-id (xa-air-m4b-cmod-set-id cmod-empty base-id)
+                vbase pos acc gtbl collect-bc-p nil tmpl))
+           (mf (nth 0 r))
+           (pos1 (nth 1 r))
+           (cpad (xa-align16-pad pos1))
+           (pos2 (fx+ pos1 cpad))
+           (acc2 (xa-push-nops cpad (nth 2 r)))
+           (csyms (xa-cmod-xcmsymord mf)) (cstrs (xa-cmod-xcmstrord mf)) (cbigs (xa-cmod-xcmbigord mf)))
+      (xa-comp-rt-stream-buckets bmap (fx+ k 1) nworkers id0 cmodp cmod-empty tmpl vbase pos2 (nth 3 r) acc2
+        (xa-append-fast (xa-cmod-xcmcold mf) cold)
+        (if (null csyms) syms (xa-par-merge-intern-map csyms syms)) (xa-append-fast csyms symord)
+        (if (null cstrs) strs (xa-par-merge-intern-map cstrs strs)) (xa-append-fast cstrs strord)
+        (if (null cbigs) bigs (xa-par-merge-intern-map cbigs bigs)) (xa-append-fast cbigs bigord)
+        (xa-append-fast (xa-cmod-xcmquos mf) quos) (xa-append-fast (xa-cmod-xcmdata mf) data)
+        collect-bc-p (if collect-bc-p (cons (nth 4 r) bvecs) bvecs)))))
 
 ;; Fast template string-label definition decoder appending `(label . addr)` directly to `sdefs` (workers do not use `gtbl`).
 (def xa-comp-tmpl-defs (lut s i end dict labels pos sdefs)
@@ -408,7 +633,7 @@
     ((fx> (fx+ i 3) end) (xa-air-m4b-tmpl-corrupt))
     (t
      (let* ((j (xa-comp-tmpl-skip-to-sp s (fx+ i 3) end))
-            (g (at dict (xa-air-m4b-tmpl-idx lut s (fx+ i 1))))
+            (g (at dict (xa-comp-tmpl-idx2 lut s (fx+ i 1))))
             (label (if (null labels) g (let ((h (xa-sb-get-val g labels))) (if (null h) g h))))
             (addr (fx+ pos (xa-air-m4b-tmpl-num s (fx+ i 3) j))))
        (xa-comp-tmpl-defs lut s (fx+ j 1) end dict labels pos (cons (cons label addr) sdefs))))))
@@ -422,7 +647,7 @@
         ((fx= c 64)
          (let ((j (fx+ i 3)))
            (if (and (fx<= j end) (or (fx= j end) (fx= (char-code-at s j) 32)))
-             (let* ((g (at sdict (xa-air-m4b-tmpl-idx lut s (fx+ i 1))))
+             (let* ((g (at sdict (xa-comp-tmpl-idx2 lut s (fx+ i 1))))
                     (label (if (null labels) g (let ((h (xa-sb-get-val g labels))) (if (null h) g h))))
                     (next (fx+ pos 4)))
                (xa-comp-tmpl-code lut s (fx+ j 1) end sdict pieces next labels (cons (cons label next) acc)))
@@ -430,7 +655,7 @@
         ((fx= c 35)
          (let ((j (fx+ i 3)))
            (if (and (fx<= j end) (or (fx= j end) (fx= (char-code-at s j) 32)))
-             (let ((piece (at pieces (xa-air-m4b-tmpl-idx lut s (fx+ i 1)))))
+             (let ((piece (at pieces (xa-comp-tmpl-idx2 lut s (fx+ i 1)))))
                (xa-comp-tmpl-code lut s (fx+ j 1) end sdict pieces (fx+ pos (car piece)) labels
                  (xa-rev-prepend (cdr piece) acc)))
              (xa-air-m4b-tmpl-corrupt))))
@@ -567,6 +792,199 @@
           (xa-cmod-xcmdata mf)
           (nth 3 res))))
 
+;; Filter raw `(data lbl kind payload)` forms against `visited` (and optional `pal-m`), parsing only live records.
+(def- xa-comp-rt-live-from-forms (forms pal-m visited check-ffi-p acc em)
+  (if (null forms)
+    (cons acc em)
+    (let* ((f (car forms))
+           (lbl (if (and (pairp f) (pairp (cdr f))) (car (cdr f)) nil)))
+      (if (and (stringp lbl)
+               (has visited lbl)
+               (or (null pal-m) (not (has pal-m lbl)))
+               (or (not check-ffi-p) (not (xa-air-rt-pal-ffi-str-p lbl)) (has visited "rt_ffi_trap_msg")))
+        (let ((dr (xa-air-parse-data f)))
+          (if (xa-air-err-p dr)
+            (error (cdr dr))
+            (xa-comp-rt-live-from-forms (cdr forms) pal-m visited check-ffi-p (cons (cdr dr) acc) (put em lbl t))))
+        (xa-comp-rt-live-from-forms (cdr forms) pal-m visited check-ffi-p acc em)))))
+
+;; Append a parsed `(lbl kind payload)` record onto `(acc . em)` when `lbl` is live in `visited`.
+(def- xa-comp-rt-add-raw (lbl payload visited acc em)
+  (if (has visited lbl)
+    (let ((dr (xa-air-parse-data (list 'data lbl "raw" payload))))
+      (if (xa-air-err-p dr) (error (cdr dr)) (cons (cons (cdr dr) acc) (put em lbl t))))
+    (cons acc em)))
+
+;; Scan `visited` keys once to collect `rt_d_*` labels and compute a bitmask of active optional runtime data groups.
+(def- xa-comp-rt-scan-visited (ks gmask rtds)
+  (if (null ks)
+    (cons gmask rtds)
+    (let ((k (car ks)))
+      (cond
+        ((not (stringp k)) (xa-comp-rt-scan-visited (cdr ks) gmask rtds))
+        ((equal k "rt_ffi_trap_msg") (xa-comp-rt-scan-visited (cdr ks) (fxor gmask 32) rtds))
+        ((string-eq-at k 0 "rt_d_")
+         (let ((m1 (cond
+                     ((or (string-eq-at k 5 "w1n_") (string-eq-at k 5 "ryu_")
+                          (equal k "rt_d_digits100") (equal k "rt_d_f64_pow10") (equal k "rt_d_zero_str")
+                          (equal k "rt_d_nan") (equal k "rt_d_inf") (equal k "rt_d_neg_inf")
+                          (equal k "rt_d_pos_zero") (equal k "rt_d_neg_zero")
+                          (equal k "rt_d_msg_f64_int") (equal k "rt_d_msg_bits_f64"))
+                      (fxor gmask 1))
+                     ((string-eq-at k 5 "w1s_") (fxor gmask 2))
+                     ((string-eq-at k 5 "w1f_") (fxor gmask 4))
+                     ((string-eq-at k 5 "w1u_") (fxor gmask 8))
+                     ((string-eq-at k 5 "w2p_") (fxor gmask 16))
+                     (t gmask))))
+           (xa-comp-rt-scan-visited (cdr ks) m1 (cons k rtds))))
+        (t (xa-comp-rt-scan-visited (cdr ks) gmask rtds))))))
+
+;; Materialize only the live `w1n` numeric runtime data records in exact `xa-air-rt-w1n-data` order.
+(def- xa-comp-rt-live-w1n (visited acc em)
+  (let* ((s0 (xa-comp-rt-live-from-forms
+               '((data "rt_d_msg_f64_int" "string" "f64->int: value is NaN, infinite, or outside the 64-bit integer range\n")
+                 (data "rt_d_msg_bits_f64" "string" "bits->f64 expects an integer from 0 to 18446744073709551615\n")
+                 (data "rt_d_nan" "string" "nan")
+                 (data "rt_d_inf" "string" "inf")
+                 (data "rt_d_neg_inf" "string" "-inf")
+                 (data "rt_d_pos_zero" "string" "0.0")
+                 (data "rt_d_neg_zero" "string" "-0.0")
+                 (data "rt_d_zero_str" "string" "0")
+                 (data "rt_d_w1n_sb_mem" "string" "Sandbox memory limit exceeded")
+                 (data "rt_d_digits100" "string"
+                   "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"))
+               nil visited nil acc em))
+         (s1 (if (has visited "rt_d_w1n_i100_strs") (xa-comp-rt-add-raw "rt_d_w1n_i100_strs" (xa-air-rt-w1n-i100-strs-rev 99 nil) visited (car s0) (cdr s0)) s0))
+         (s2 (if (has visited "rt_d_f64_pow10") (xa-comp-rt-add-raw "rt_d_f64_pow10" (xa-air-rt-w1n-u64s-bytes (xa-air-rt-w1n-f64-pow10-list) nil) visited (car s1) (cdr s1)) s1))
+         (s3 (if (has visited "rt_d_w1n_ryu_hot_pos") (xa-comp-rt-add-raw "rt_d_w1n_ryu_hot_pos" (xa-air-rt-w1n-u64s-bytes (xa-air-rt-w1n-ryu-hot 0 1 1 nil nil) nil) visited (car s2) (cdr s2)) s2))
+         (s4 (if (has visited "rt_d_w1n_ryu_hot_inv") (xa-comp-rt-add-raw "rt_d_w1n_ryu_hot_inv" (xa-air-rt-w1n-u64s-bytes (xa-air-rt-w1n-ryu-hot 0 1 1 t nil) nil) visited (car s3) (cdr s3)) s3))
+         (s5 (if (has visited "rt_d_ryu_pow10_u64") (xa-comp-rt-add-raw "rt_d_ryu_pow10_u64" (xa-air-rt-w1n-u64s-bytes (xa-air-rt-w1n-pow10-u64-list) nil) visited (car s4) (cdr s4)) s4))
+         (s6 (if (has visited "rt_d_w1n_p5div") (xa-comp-rt-add-raw "rt_d_w1n_p5div" (xa-air-rt-w1n-u64s-bytes (xa-air-rt-w1n-p5div-list 0 1 1 nil) nil) visited (car s5) (cdr s5)) s5))
+         (s7 (if (has visited "rt_d_ryu_p5") (xa-comp-rt-add-raw "rt_d_ryu_p5" (xa-air-rt-w1n-u64s-bytes (xa-air-rt-w1n-p5-list-loop 26 1 nil) nil) visited (car s6) (cdr s6)) s6))
+         (s8 (if (has visited "rt_d_ryu_bsp") (xa-comp-rt-add-raw "rt_d_ryu_bsp" (xa-air-rt-w1n-u64s-bytes (xa-air-rt-w1n-ryu-bsp-list) nil) visited (car s7) (cdr s7)) s7))
+         (s9 (if (has visited "rt_d_ryu_binv") (xa-comp-rt-add-raw "rt_d_ryu_binv" (xa-air-rt-w1n-u64s-bytes (xa-air-rt-w1n-ryu-binv-list) nil) visited (car s8) (cdr s8)) s8))
+         (s10 (if (has visited "rt_d_ryu_csp") (xa-comp-rt-add-raw "rt_d_ryu_csp" (xa-air-rt-w1n-u64s-bytes (xa-air-rt-w1n-ryu-csp-list) nil) visited (car s9) (cdr s9)) s9)))
+    (if (has visited "rt_d_ryu_cinv") (xa-comp-rt-add-raw "rt_d_ryu_cinv" (xa-air-rt-w1n-u64s-bytes (xa-air-rt-w1n-ryu-cinv-list) nil) visited (car s10) (cdr s10)) s10)))
+
+;; Materialize only the live `w1d` primary raw tables in exact `xa-air-rt-w1d-data` order.
+(def- xa-comp-rt-live-w1d-raws (visited acc em)
+  (let* ((s0 (if (has visited "rt_d_empty_map_raw") (xa-comp-rt-add-raw "rt_d_empty_map_raw" '(168 24 0 0 0 0 0 0 0 0 0 0 0 0 0 0 7 0 0 0 0 0 0 0) visited acc em) (cons acc em)))
+         (s1 (if (has visited "rt_d_byte_strs") (xa-comp-rt-add-raw "rt_d_byte_strs" (xa-air-rt-w1d-byte-strs-rev 255 nil) visited (car s0) (cdr s0)) s0))
+         (s2 (if (has visited "rt_d_sha_h0") (xa-comp-rt-add-raw "rt_d_sha_h0" (xa-air-rt-w1d-u32s-to-le '(1779033703 3144134277 1013904242 2773480762 1359893119 2600822924 528734635 1541459225)) visited (car s1) (cdr s1)) s1))
+         (s3 (if (has visited "rt_d_sha_k") (xa-comp-rt-add-raw "rt_d_sha_k" (xa-air-rt-w1d-u32s-to-le (xa-rt-act-sha-k-list)) visited (car s2) (cdr s2)) s2))
+         (s4 (if (has visited "rt_d_sha_k64") (xa-comp-rt-add-raw "rt_d_sha_k64" (xa-air-rt-w1d-u32s-to-u64-le (xa-rt-act-sha-k-list)) visited (car s3) (cdr s3)) s3))
+         (s5 (if (has visited "rt_d_lut_ws") (xa-comp-rt-add-raw "rt_d_lut_ws" (xa-air-rt-w1d-lut256-rev 255 '(9 10 13 32) nil) visited (car s4) (cdr s4)) s4))
+         (s6 (if (has visited "rt_d_lut_delim") (xa-comp-rt-add-raw "rt_d_lut_delim" (xa-air-rt-w1d-lut256-rev 255 '(9 10 13 32 34 39 40 41 44 59 96) nil) visited (car s5) (cdr s5)) s5))
+         (s7 (if (has visited "rt_d_simd_ws") (xa-comp-rt-add-raw "rt_d_simd_ws" (xa-air-rt-w1d-splats32-rev '(32 13 10 9) nil) visited (car s6) (cdr s6)) s6))
+         (s8 (if (has visited "rt_d_simd_hmask") (xa-comp-rt-add-raw "rt_d_simd_hmask" (xa-air-rt-w1d-hmask-rev 32 nil) visited (car s7) (cdr s7)) s7))
+         (s9 (if (has visited "rt_d_simd_delim") (xa-comp-rt-add-raw "rt_d_simd_delim" (xa-air-rt-w1d-splats32-rev '(96 59 44 41 40 39 34 32 13 10 9) nil) visited (car s8) (cdr s8)) s8))
+         (s10 (if (has visited "rt_d_simd_atom_k") (xa-comp-rt-add-raw "rt_d_simd_atom_k" (xa-air-rt-w1d-splats32-rev '(96 59 211) nil) visited (car s9) (cdr s9)) s9))
+         (s11 (if (has visited "rt_d_bit32") (xa-comp-rt-add-raw "rt_d_bit32" (xa-air-rt-w1d-u32s-to-le '(1 2 4 8 16 32 64 128 256 512 1024 2048 4096 8192 16384 32768 65536 131072 262144 524288 1048576 2097152 4194304 8388608 16777216 33554432 67108864 134217728 268435456 536870912 1073741824 2147483648)) visited (car s10) (cdr s10)) s10))
+         (s12 (if (has visited "rt_d_hmac_consts") (xa-comp-rt-add-raw "rt_d_hmac_consts" '(54 54 54 54 54 54 54 54 54 54 54 54 54 54 54 54 92 92 92 92 92 92 92 92 92 92 92 92 92 92 92 92 128 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 3 0) visited (car s11) (cdr s11)) s11))
+         (s13 (if (has visited "rt_d_crc32c_s8") (xa-comp-rt-add-raw "rt_d_crc32c_s8" (xa-air-rt-w1d-crc32c-s8-bytes) visited (car s12) (cdr s12)) s12)))
+    (if (has visited "rt_d_mask8_idx") (xa-comp-rt-add-raw "rt_d_mask8_idx" (xa-air-rt-w1d-mask8-bytes) visited (car s13) (cdr s13)) s13)))
+
+;; Materialize only the live `w1d` crypto/html sub-group data records in exact `xa-air-rt-w1d-data` order.
+(def- xa-comp-rt-live-w1d-subs (visited acc em)
+  (let* ((s0 (if (has visited "rt_d_simd_html") (xa-comp-rt-live-from-forms (xa-air-rt-w1d-html-data) nil visited nil acc em) (cons acc em)))
+         (s1 (xa-comp-rt-live-from-forms
+               '((data "rt_d_aead_hw_flags" "raw" (0 0 0 0 0 0 0 0))
+                 (data "rt_d_aead_bad_key" "string" "AEAD: invalid key length\n")
+                 (data "rt_d_aead_bad_nonce" "string" "AEAD: invalid nonce length\n")
+                 (data "rt_d_aead_bad_blk" "string" "AES-128-ECB: block must be 16 bytes\n")
+                 (data "rt_d_aead_too_long" "string" "AEAD: plaintext exceeds the per-nonce length limit\n")
+                 (data "rt_d_aes_rcon" "raw" (1 2 4 8 16 32 64 128 27 54 0 0 0 0 0 0)))
+               nil visited nil (car s0) (cdr s0)))
+         (s2 (if (or (has visited "rt_d_keccak_rc") (has visited "rt_d_keccak_bad") (has visited "rt_d_pqc_hw_flags"))
+               (xa-comp-rt-live-from-forms (xa-air-rt-w1d-keccak-data) nil visited nil (car s1) (cdr s1)) s1))
+         (s3 (if (or (has visited "rt_d_mldsa_zeta") (has visited "rt_d_mlkem_zeta") (has visited "rt_d_pq_ntt_aux")
+                     (has visited "rt_d_pq_mul_zeta") (has visited "rt_d_pq_ntt_bad") (has visited "rt_d_pq_mul_bad"))
+               (xa-comp-rt-live-from-forms (xa-air-rt-w1d-pq-data) nil visited nil (car s2) (cdr s2)) s2))
+         (s4 (if (or (has visited "rt_d_sha512_k") (has visited "rt_d_sha512_iv") (has visited "rt_d_sha384_iv") (has visited "rt_d_sha512_hw_flags"))
+               (xa-comp-rt-live-from-forms (xa-air-rt-w1d-sha512-data) nil visited nil (car s3) (cdr s3)) s3))
+         (s5 (if (or (has visited "rt_d_ecc_hw_flags") (has visited "rt_d_ecc_bad"))
+               (xa-comp-rt-live-from-forms (xa-air-rt-w1d-ecc-data) nil visited nil (car s4) (cdr s4)) s4))
+         (s6 (if (or (has visited "rt_d_blake2b_iv") (has visited "rt_d_blake2b_bad"))
+               (xa-comp-rt-live-from-forms (xa-air-rt-w1d-blake2b-data) nil visited nil (car s5) (cdr s5)) s5))
+         (s7 (if (has visited "rt_d_sha1_iv")
+               (xa-comp-rt-live-from-forms (xa-air-rt-w1d-sha1-data) nil visited nil (car s6) (cdr s6)) s6))
+         (s8 (if (has visited "rt_d_hmac_sha256_bad_st")
+               (xa-comp-rt-live-from-forms (xa-air-rt-w1d-hmac-data) nil visited nil (car s7) (cdr s7)) s7))
+         (s9 (if (or (has visited "rt_d_modexp_hw_flags") (has visited "rt_d_modexp_bad"))
+               (xa-comp-rt-live-from-forms (xa-air-rt-w1d-modexp-data) nil visited nil (car s8) (cdr s8)) s8)))
+    (if (or (has visited "rt_d_sslot_hdr") (has visited "rt_d_sslot_bad"))
+      (xa-comp-rt-live-from-forms (xa-air-rt-w1d-siv-data) nil visited nil (car s9) (cdr s9)) s9)))
+
+;; Materialize only the live `w1d` data records in exact `xa-air-rt-w1d-data` order.
+(def- xa-comp-rt-live-w1d (visited acc em)
+  (let* ((s0 (xa-comp-rt-live-w1d-raws visited acc em))
+         (s1 (xa-comp-rt-live-from-forms
+               '((data "rt_d_msg_not_map" "string" "Expected map\n")
+                 (data "rt_d_msg_not_slice" "string" "Expected slice\n")
+                 (data "rt_d_msg_depth" "string" "Maximum recursion depth exceeded\n")
+                 (data "rt_d_msg_i32_rng" "string" "i32 element out of range (expected -2147483648..2147483647)\n")
+                 (data "rt_d_msg_u8_rng" "string" "u8 element out of range (expected 0..255)\n")
+                 (data "rt_d_msg_f32add_len" "string" "f32-vec-add length mismatch\n")
+                 (data "rt_d_msg_i32add_len" "string" "i32-vec-add length mismatch\n")
+                 (data "rt_d_msg_nul" "string" "Path contains interior NUL byte\n")
+                 (data "rt_d_msg_map_odd" "string" "map expects even number of key/value arguments\n")
+                 (data "rt_d_fmt_map_pfx" "string" "#<map:")
+                 (data "rt_d_fmt_pid_pfx" "string" "#<pid:")
+                 (data "rt_d_fmt_fut" "string" "#<future>")
+                 (data "rt_d_fmt_f64v_pfx" "string" "#<f64-vec:")
+                 (data "rt_d_fmt_i64v_pfx" "string" "#<i64-vec:")
+                 (data "rt_d_fmt_f32v_pfx" "string" "#<f32-vec:")
+                 (data "rt_d_fmt_i32v_pfx" "string" "#<i32-vec:")
+                 (data "rt_d_fmt_u8v_pfx" "string" "#<u8-vec:")
+                 (data "rt_d_ef_strbuf" "string" "strbuf: expected builder, got ")
+                 (data "rt_d_fmt_gt" "string" ">")
+                 (data "rt_d_fmt_squote" "string" "'")
+                 (data "rt_d_fmt_dotch" "string" ".")
+                 (data "rt_d_fmt_bar" "string" "|")
+                 (data "rt_d_fmt_esc_nl" "string" "\\n")
+                 (data "rt_d_fmt_esc_tab" "string" "\\t")
+                 (data "rt_d_fmt_esc_cr" "string" "\\r")
+                 (data "rt_d_w1d_io" "string" "File I/O error\n"))
+               nil visited nil (car s0) (cdr s0))))
+    (xa-comp-rt-live-w1d-subs visited (car s1) (cdr s1))))
+
+;; Verify every visited `rt_d_*` label (excluding static-dropped PAL labels) was accounted for by the lazy selector.
+(def- xa-comp-rt-rtds-complete-p (rtds em has-ffi-p)
+  (if (null rtds)
+    t
+    (let ((lbl (car rtds)))
+      (if (or (has em lbl)
+              (equal lbl "rt_d_sym_t")
+              (string-eq-at lbl 0 "rt_d_lib_")
+              (and (not has-ffi-p) (xa-air-rt-pal-ffi-str-p lbl)))
+        (xa-comp-rt-rtds-complete-p (cdr rtds) em has-ffi-p)
+        nil))))
+
+;; Lazily materialize live static x86-64 portable data records in exact merged order, skipping dead Ryu/PQ/AEAD/CRC/PAL
+;; table generators and falling back automatically to the full walk if any unrecognized `rt_d_*` label appears.
+(def xa-comp-rt-live-data-select (visited)
+  (let* ((sc (xa-comp-rt-scan-visited (map-keys visited) 0 nil))
+         (gm (car sc))
+         (rtds (cdr sc))
+         (s0 (xa-comp-rt-live-from-forms (xa-air-rt-core-data) nil visited nil nil (map)))
+         (s1 (if (fx= (fxand gm 1) 0) s0 (xa-comp-rt-live-w1n visited (car s0) (cdr s0))))
+         (s2 (xa-comp-rt-live-w1d visited (car s1) (cdr s1)))
+         (s3 (if (fx= (fxand gm 2) 0) s2 (xa-comp-rt-live-from-forms (xa-air-rt-w1s-data) nil visited nil (car s2) (cdr s2))))
+         (s4 (if (fx= (fxand gm 4) 0) s3 (xa-comp-rt-live-from-forms (xa-air-rt-w1f-data) nil visited nil (car s3) (cdr s3))))
+         (s5 (if (fx= (fxand gm 8) 0) s4 (xa-comp-rt-live-from-forms (xa-air-rt-w1u-data) nil visited nil (car s4) (cdr s4))))
+         (s6 (xa-comp-rt-live-from-forms (xa-air-rt-w2s-data) nil visited nil (car s5) (cdr s5)))
+         (s7 (if (fx= (fxand gm 16) 0) s6 (xa-comp-rt-live-from-forms (xa-air-rt-w2p-data) nil visited nil (car s6) (cdr s6))))
+         (has-ffi-p (not (fx= (fxand gm 32) 0)))
+         (s8 (if has-ffi-p
+               (let* ((pal (xa-air-rt-pal-data))
+                      (pal-m (xa-air-m4b-static-pal-labels pal)))
+                 (xa-comp-rt-live-from-forms pal pal-m visited t (car s7) (cdr s7)))
+               s7)))
+    (if (xa-comp-rt-rtds-complete-p rtds (cdr s8) has-ffi-p)
+      (reverse (car s8))
+      (let ((pal (xa-air-rt-pal-data)))
+        (xa-air-rt-live-data-forms (xa-air-rt-full-data-forms-pal pal) (xa-air-m4b-static-pal-labels pal) visited nil)))))
+
 ;; Build a vector of lean template-only RT worker tasks from round-robin buckets of start offsets.
 (def xa-comp-rt-build-tmpl-tasks (bmap k nworkers id0 id-step cmodw tmpl collect-bc-p acc)
   (if (fx>= k nworkers)
@@ -584,40 +1002,52 @@
   (let ((n (xa-list-len rforms)))
     (if (and (>= n 1) (null (xa-cmod-sandbox-p cmod)))
       (let* ((cmodp (xa-air-preintern-data-loop mod-data cmod))
-             (cmodw (xa-air-strip-cmod-worker cmodp (xa-cmod-xcmprof cmodp)))
              (nworkers (if (>= n 48) 8 1))
              (id0 (xa-cmod-xcmid cmodp))
              ;; The stage's template index is shared with the dependency walk.
-             (starts (xa-comp-rt-tmpl-starts rforms tmpl cmodp nil))
-             (res-vec
-               (if (not (null starts))
-                 (let* ((bmap (xa-air-rr-deal-loop starts 0 nworkers (map)))
-                        (tasks (xa-comp-rt-build-tmpl-tasks bmap 0 nworkers id0 10000000 cmodw tmpl (not (null bclo-tbl)) nil)))
-                   (if (fx= nworkers 1)
-                     (vec (xa-comp-rt-par-tmpl-chunk (at tasks 0)))
-                     (pmap-vec xa-comp-rt-par-tmpl-chunk tasks)))
-                 (let* ((full-forms (xa-air-rt-full-merged-forms))
-                        (sigs1 (if (null sigs) (xa-air-rt-scan-mod-sigs full-forms (xa-air-rt-default-sigs)) sigs))
-                        (flm1 (if (null sigs) (xa-air-rt-add-tramp-lbls (xa-air-rt-hdr-lbl-loop full-forms (map))) fn-lbl-map))
-                        (dm1 (if (null data-map) (xa-be-x64-build-data-map-loop mod-data (map)) data-map))
-                        (tasks (xa-air-split-chunks-rr (xa-air-rt-named-forms rforms) nworkers id0 10000000 cmodw
-                                 flm1 dm1 sigs1 (list target-s bclo-tbl tmpl (xa-air-rt-fpre-table)))))
-                   (if (fx= nworkers 1)
-                     (vec (xa-air-par-rt-lower-compile-chunk (at tasks 0)))
-                     (pmap-vec xa-air-par-rt-lower-compile-chunk tasks)))))
-             (pos0 (car sst0))
-             (pad0 (xa-align16-pad pos0))
-             (pos0a (fx+ pos0 pad0))
-             (acc0a (xa-push-nops pad0 (nth 2 sst0)))
-             (mpr (xa-par-merge-chunks-opts res-vec 0 cmodp 4194304 pos0a (nth 1 sst0) acc0a
-                    (xa-cmod-xcmcold cmodp) (xa-cmod-xcmsyms cmodp) (xa-cmod-xcmsymord cmodp)
-                    (xa-cmod-xcmstrs cmodp) (xa-cmod-xcmstrord cmodp)
-                    (xa-cmod-xcmbigs cmodp) (xa-cmod-xcmbigord cmodp)
-                    (xa-cmod-xcmquos cmodp) (xa-cmod-xcmdata cmodp) t)))
-        (list (car mpr) (cdr mpr)
+             (starts (xa-comp-rt-tmpl-starts rforms tmpl cmodp nil)))
+        (if (not (null starts))
+          (let* ((tmpl1 (xa-comp-tmpl-materialize-pieces tmpl starts))
+                 (bmap (xa-air-rr-deal-loop starts 0 nworkers (map)))
+                 (pos0 (car sst0))
+                 (pad0 (xa-align16-pad pos0))
+                 (pos0a (fx+ pos0 pad0))
+                 (acc0a (xa-push-nops pad0 (nth 2 sst0)))
+                 (cmod-empty (xa-cmod-upd cmodp :code nil :cold nil :lams nil
+                               :symord nil :strord nil :bigord nil :quos nil :data nil))
+                 (collect-bc-p (not (null bclo-tbl)))
+                 (sr (xa-comp-rt-stream-buckets bmap 0 nworkers id0 cmodp cmod-empty tmpl1 4194304
+                       pos0a (nth 1 sst0) acc0a (xa-cmod-xcmcold cmodp)
+                       (xa-cmod-xcmsyms cmodp) (xa-cmod-xcmsymord cmodp)
+                       (xa-cmod-xcmstrs cmodp) (xa-cmod-xcmstrord cmodp)
+                       (xa-cmod-xcmbigs cmodp) (xa-cmod-xcmbigord cmodp)
+                       (xa-cmod-xcmquos cmodp) (xa-cmod-xcmdata cmodp) collect-bc-p nil)))
+            (list (nth 0 sr) (nth 1 sr)
+              (if collect-bc-p (xa-air-rr-unchunk-loop (nth 2 sr) 0 n nworkers nil) nil)))
+          (let* ((cmodw (xa-air-strip-cmod-worker cmodp (xa-cmod-xcmprof cmodp)))
+                 (tmpl-full (if (null tmpl) nil (xa-comp-tmpl-materialize-all tmpl)))
+                 (full-forms (xa-air-rt-full-merged-forms))
+                 (sigs1 (if (null sigs) (xa-air-rt-scan-mod-sigs full-forms (xa-air-rt-default-sigs)) sigs))
+                 (flm1 (if (null sigs) (xa-air-rt-add-tramp-lbls (xa-air-rt-hdr-lbl-loop full-forms (map))) fn-lbl-map))
+                 (dm1 (if (null data-map) (xa-be-x64-build-data-map-loop mod-data (map)) data-map))
+                 (tasks (xa-air-split-chunks-rr (xa-air-rt-named-forms rforms) nworkers id0 10000000 cmodw
+                          flm1 dm1 sigs1 (list target-s bclo-tbl tmpl-full (xa-air-rt-fpre-table))))
+                 (res-vec (if (fx= nworkers 1)
+                            (vec (xa-air-par-rt-lower-compile-chunk (at tasks 0)))
+                            (pmap-vec xa-air-par-rt-lower-compile-chunk tasks)))
+                 (pos0 (car sst0))
+                 (pad0 (xa-align16-pad pos0))
+                 (pos0a (fx+ pos0 pad0))
+                 (acc0a (xa-push-nops pad0 (nth 2 sst0)))
+                 (mpr (xa-par-merge-chunks-opts res-vec 0 cmodp 4194304 pos0a (nth 1 sst0) acc0a
+                        (xa-cmod-xcmcold cmodp) (xa-cmod-xcmsyms cmodp) (xa-cmod-xcmsymord cmodp)
+                        (xa-cmod-xcmstrs cmodp) (xa-cmod-xcmstrord cmodp)
+                        (xa-cmod-xcmbigs cmodp) (xa-cmod-xcmbigord cmodp)
+                        (xa-cmod-xcmquos cmodp) (xa-cmod-xcmdata cmodp) t)))
+            (list (car mpr) (cdr mpr)
               (if (null bclo-tbl)
                 nil
-                (xa-air-rr-unchunk-loop (xa-air-rr-chunk-vecs-loop res-vec 0 nil) 0 n nworkers nil))))
+                (xa-air-rr-unchunk-loop (xa-air-rr-chunk-vecs-loop res-vec 0 nil) 0 n nworkers nil))))))
       (let* ((full-forms (if (null sigs) (xa-air-rt-full-merged-forms) nil))
              (sigs1 (if (null sigs) (xa-air-rt-scan-mod-sigs full-forms (xa-air-rt-default-sigs)) sigs))
              (flm1 (if (null sigs) (xa-air-rt-add-tramp-lbls (xa-air-rt-hdr-lbl-loop full-forms (map))) fn-lbl-map))
@@ -842,6 +1272,7 @@
     (xa-rt-data-q "rt_weak_swept" 0)
     (xa-rt-data-q "rt_node_id" 0)
     (xa-rt-data-q "rt_next_local_id" 2)
+    (xa-rt-data-q "rt_ffi_handle_next_gen" 0)
     (xa-rt-data-q "rt_actor_lock" 0)
     (xa-rt-data-q "rt_mon_fl_lock" 0)
     (xa-rt-data-q "rt_mon_freelist" 0)
@@ -1099,8 +1530,8 @@
         (t
          (xa-air-m4b-shake-rt-data-loop (cdr xs) live-lbls pin nil pend-align acc))))))
 
-;; Assemble the complete M4b runtime `.data` section: GC root ranges, hash buckets, scalars, strings, builtin closures, and JIT symtab.
-(def xa-air-m4b-rt-data-opts (bclo-refs jit-syms)
+;; Assemble the complete M4b runtime `.data` section using a pre-built `bclo-tbl` (avoids rebuilding the closure table).
+(def xa-air-m4b-rt-data-opts-tbl (bclo-refs jit-syms bclo-tbl)
   (->>
     (xa-asm nil
       (align8)
@@ -1152,17 +1583,25 @@
       (align8))
     xa-air-m4b-rt-data-scalars
     xa-air-m4b-rt-data-cstrs
-    (xa-air-m4b-data-bclos bclo-refs (xa-air-rt-bclo-table))
+    (xa-air-m4b-data-bclos bclo-refs (if (null bclo-tbl) (xa-air-rt-bclo-table) bclo-tbl))
     (xa-air-m4b-rt-symtab-onto jit-syms)
     reverse))
+
+;; Assemble the complete M4b runtime `.data` section: GC root ranges, hash buckets, scalars, strings, builtin closures, and JIT symtab.
+(def xa-air-m4b-rt-data-opts (bclo-refs jit-syms)
+  (xa-air-m4b-rt-data-opts-tbl bclo-refs jit-syms nil))
+
+;; Assemble M4b runtime `.data` shaken directly by `live-lbls` using a pre-built `bclo-tbl`.
+(def xa-air-m4b-rt-data-shaken-tbl (bclo-refs jit-syms live-lbls bclo-tbl)
+  (let ((base (xa-air-m4b-rt-data-opts-tbl bclo-refs jit-syms bclo-tbl)))
+    (if (or (not (null jit-syms)) (null live-lbls))
+      base
+      (xa-air-m4b-shake-rt-data-loop base live-lbls nil nil nil nil))))
 
 ;; Assemble M4b runtime `.data` shaken directly by referenced label map `live-lbls` (full unshaken layout for JIT
 ;; hosts or when `live-lbls` is nil). Both the ELF linker and `xa-m4b-verify-grounding` feed identical label sets.
 (def xa-air-m4b-rt-data-shaken (bclo-refs jit-syms live-lbls)
-  (let ((base (xa-air-m4b-rt-data-opts bclo-refs jit-syms)))
-    (if (or (not (null jit-syms)) (null live-lbls))
-      base
-      (xa-air-m4b-shake-rt-data-loop base live-lbls nil nil nil nil))))
+  (xa-air-m4b-rt-data-shaken-tbl bclo-refs jit-syms live-lbls nil))
 
 ;; Emit the PAL-only `.data` globals (tracked perm slabs, --lib lifecycle and library-thread state, pool worker
 ;; handle table, init error buffer) appended only to relocatable x86-64-linux objects: static zero-libc ELF binaries

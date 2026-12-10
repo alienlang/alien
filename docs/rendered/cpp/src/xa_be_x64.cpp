@@ -1675,9 +1675,18 @@ template <typename Tk = AlVal, typename Tv = AlVal>
           al_equal(rt_name, "rt_ffi_alloc_buf") ||
           al_equal(rt_name, "rt_ffi_state_set") ||
           al_equal(rt_name, "rt_ffi_secret_alloc") ||
+          al_equal(rt_name, "rt_ffi_handle_new") ||
+          al_equal(rt_name, "rt_ffi_handle_get") ||
+          al_equal(rt_name, "rt_ffi_handle_take") ||
+          al_equal(rt_name, "rt_ffi_handle_poison") ||
+          al_equal(rt_name, "rt_ffi_handle_free") ||
+          al_equal(rt_name, "rt_ffi_handle_valid_p") ||
           al_equal(rt_name, "rt_ffi_bmi2_probe")) {
           return int64_t{1};
-        } else if (al_equal(rt_name, "rt_ffi_free_buf") || al_equal(rt_name, "rt_ffi_zeroize")) {
+        } else if (al_equal(rt_name, "rt_ffi_free_buf") ||
+          al_equal(rt_name, "rt_ffi_zeroize") ||
+          al_equal(rt_name, "rt_ffi_handle_set") ||
+          al_equal(rt_name, "rt_ffi_handle_put")) {
           return int64_t{2};
         } else if (al_equal(rt_name, "rt_fbip_vec_set") ||
           al_equal(rt_name, "rt_fbip_map_put") ||

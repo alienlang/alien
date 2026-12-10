@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 128 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 132 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -866,13 +866,105 @@ func xaBeA64WrapRegWidth(reg any, wty any, signedP any, st any) any {
 	}
 }
 
+// Return `k` in `1..59` when fixnum `v` equals `2^k`, else `-1`.
+// local
+func xaBeA64Pow2ShiftLoop(v int64, k int64) int64 {
+	if (v == 1) {
+		return k
+	} else if (k >= 59) {
+		return -1
+	} else {
+		return xaBeA64Pow2ShiftLoop(alShr(v, 1), alWrap((k + 1)))
+	}
+}
+
+// Return exact shift count `k` in `1..59` when integer `c` is an exact power of two `2^k`, else `-1`.
+func xaBeA64ImmPow2K(c any) int64 {
+	if (numberp(c) &&
+		(!f64p(c)) &&
+		(c >= 2) &&
+		(c <= 576460752303423488) &&
+		((c & alWrap((c - 1))) == 0)) {
+		return xaBeA64Pow2ShiftLoop(c, 0)
+	} else {
+		return -1
+	}
+}
+
+// Emit a single-instruction ARMv8 strength-reduced multiply by `imm` (`0`, `±1`, `2^k`, `2^k+1`, `1-2^k`), or return nil.
+// local
+func xaBeA64TryMulImm(rD any, ra any, imm any, st any) any {
+	if alEqual(imm, 0) {
+		return xaBeA64Emit([]any{alSym("movz"), rD, 0, 0}, st)
+	} else if alEqual(imm, 1) {
+		if (rD == ra) {
+			return st
+		} else {
+			return xaBeA64Emit([]any{alSym("mov-rr"), rD, ra}, st)
+		}
+	} else if alEqual(imm, -1) {
+		return xaBeA64Emit([]any{alSym("neg-r"), rD, ra}, st)
+	} else {
+		k0 := xaBeA64ImmPow2K(imm)
+		if (k0 > 0) {
+			return xaBeA64Emit([]any{alSym("ubfm"), rD, ra, alWrap((64 - k0)), alWrap((63 - k0))}, st)
+		} else {
+			k1 := func() any { if (imm > 2) { return xaBeA64ImmPow2K((imm - 1)) }; return -1 }()
+			if (k1 > 0) {
+				return xaBeA64Emit([]any{alSym("add-r-lsl"), rD, ra, ra, k1}, st)
+			} else {
+				k2 := func() any { if (imm < -1) { return xaBeA64ImmPow2K((1 - imm)) }; return -1 }()
+				if (k2 > 0) {
+					return xaBeA64Emit([]any{alSym("sub-r-lsl"), rD, ra, ra, k2}, st)
+				} else {
+					return nil
+				}
+			}
+		}
+	}
+}
+
+// Emit 2-instruction 24-bit `add-i12 + add-i` / `sub-i12 + sub-i` when `|imm|` in `(65535, 16777215]` avoids 3-insn `movz+movk+add`.
+// local
+func xaBeA64TryAddsub24(kind any, rD any, ra any, imm any, st any) any {
+	negP := (imm < 0)
+	mag := func() any { if alTruthy(negP) { return (0 - imm) }; return imm }()
+	if ((mag > 65535) && (mag <= 16777215) && (!(alMod(mag, 4096) == 0))) {
+		subP := func() any { if alEq(kind, alSym("add")) { return negP }; return (!alTruthy(negP)) }()
+		hi := alDiv(mag, 4096)
+		lo := alMod(mag, 4096)
+		__th_1 := st
+		__th_2 := xaBeA64Emit(
+			[]any{
+				func() any { if alTruthy(subP) { return alSym("sub-i12") }; return alSym("add-i12") }(),
+				rD,
+				ra,
+				hi,
+			},
+			__th_1,
+		)
+		return xaBeA64Emit(
+			[]any{
+				func() any { if alTruthy(subP) { return alSym("sub-i") }; return alSym("add-i") }(),
+				rD,
+				rD,
+				lo,
+			},
+			__th_2,
+		)
+	} else {
+		return nil
+	}
+}
+
 // Helper for 3-address GPR ALU
 // Lower 3-address GPR ALU ops (`l.add/sub/mul/and/or/xor`), exploiting commuted immediates,
-// 12-bit/shifted ADD/SUB immediates, and ARMv8 logical bitmask encodings before falling back to register ops.
+// 12-bit/shifted/24-bit ADD/SUB immediates, 1-insn MUL strength reduction, and ARMv8 bitmask encodings.
 func xaBeA64EmitAluGpr(rrOp any, kind any, dstXloc any, opA any, opB any, dty any, locMap any, vmap any, fr any, dataMap any, st any) any {
 	swapP := (alEq(xaAirVOpTag(opA), alSym("imm-i")) &&
 		(!(alEq(xaAirVOpTag(opB), alSym("imm-i")))) &&
 		(alEq(kind, alSym("add")) ||
+			alEq(kind, alSym("mul")) ||
 			alEq(kind, alSym("and")) ||
 			alEq(kind, alSym("or")) ||
 			alEq(kind, alSym("xor"))))
@@ -937,6 +1029,36 @@ func xaBeA64EmitAluGpr(rrOp any, kind any, dstXloc any, opA any, opB any, dty an
 		__th_2 := xaBeA64Emit([]any{alHead(asImm), rD, ra, alTail(asImm)}, __th_1)
 		__th_3 := xaBeA64WrapRegWidth(rD, dty, true, __th_2)
 		return xaBeA64StoreGpr(dstXloc, rD, __th_3)
+	} else if (alTruthy(isAddsub) &&
+		alTruthy(rImmP) &&
+		alTruthy(func() any {
+			mag := func() any { if (rImm < 0) { return (0 - rImm) }; return rImm }()
+			return ((mag >= 65536) && (mag <= 16777215) && (!(alMod(mag, 4096) == 0)))
+		}())) {
+		ra := func() any { if (lg >= 0) { return lg }; return 16 }()
+		s0 := func() any { if (lg >= 0) { return st }; return xaBeA64LoadOpGpr(lhs, ra, locMap, vmap, fr, nil, dataMap, st) }()
+		__th_1 := xaBeA64TryAddsub24(kind, rD, ra, rImm, s0)
+		__th_2 := xaBeA64WrapRegWidth(rD, dty, true, __th_1)
+		return xaBeA64StoreGpr(dstXloc, rD, __th_2)
+	} else if (alEq(kind, alSym("mul")) && alTruthy(rImmP) && alEqual(rImm, 0)) {
+		__th_1 := st
+		__th_2 := xaBeA64Emit([]any{alSym("movz"), rD, 0, 0}, __th_1)
+		__th_3 := xaBeA64WrapRegWidth(rD, dty, true, __th_2)
+		return xaBeA64StoreGpr(dstXloc, rD, __th_3)
+	} else if (alEq(kind, alSym("mul")) &&
+		alTruthy(rImmP) &&
+		alTruthy(func() any {
+			ra := func() any { if (lg >= 0) { return lg }; return 16 }()
+			__th_1 := func() any { if (lg >= 0) { return st }; return xaBeA64LoadOpGpr(lhs, ra, locMap, vmap, fr, nil, dataMap, st) }()
+			__th_2 := xaBeA64TryMulImm(rD, ra, rImm, __th_1)
+			__th_3 := (__th_2 == nil)
+			return (!alTruthy(__th_3))
+		}())) {
+		ra := func() any { if (lg >= 0) { return lg }; return 16 }()
+		s0 := func() any { if (lg >= 0) { return st }; return xaBeA64LoadOpGpr(lhs, ra, locMap, vmap, fr, nil, dataMap, st) }()
+		__th_1 := xaBeA64TryMulImm(rD, ra, rImm, s0)
+		__th_2 := xaBeA64WrapRegWidth(rD, dty, true, __th_1)
+		return xaBeA64StoreGpr(dstXloc, rD, __th_2)
 	} else if (!(bm == nil)) {
 		ra := func() any { if (lg >= 0) { return lg }; return 16 }()
 		baseBm := func() any {
@@ -2909,18 +3031,30 @@ func xaBeA64StageArgvLoop(args any, j any, argc any, fr any, locMap any, vmap an
 	}
 }
 
-// Tail-recursively overwrite staged GC slots with tagged nil (`x16 = 7`).
+// Tail-recursively overwrite staged GC slots with tagged nil (`x16 = 7`), pairing adjacent slots into `stp-off` when in range.
 func xaBeA64ScrubStageSlotsLoop(idx any, cnt any, fr any, st any) any {
 	if (idx >= cnt) {
 		return st
 	} else {
 		off := xaBeA64StageSlotOff(fr, idx)
-		return xaBeA64ScrubStageSlotsLoop(
-			alWrap((idx + 1)),
-			cnt,
-			fr,
-			xaBeA64EmitStoreOff(alSym("x"), 16, 29, off, 17, st),
-		)
+		if ((alWrap((idx + 1)) < cnt) &&
+			(alWrap((off - 8)) >= -512) &&
+			(alWrap((off - 8)) <= 504) &&
+			(alMod(off, 8) == 0)) {
+			return xaBeA64ScrubStageSlotsLoop(
+				alWrap((idx + 2)),
+				cnt,
+				fr,
+				xaBeA64Emit([]any{alSym("stp-off"), 16, 16, 29, alDiv(alWrap((off - 8)), 8)}, st),
+			)
+		} else {
+			return xaBeA64ScrubStageSlotsLoop(
+				alWrap((idx + 1)),
+				cnt,
+				fr,
+				xaBeA64EmitStoreOff(alSym("x"), 16, 29, off, 17, st),
+			)
+		}
 	}
 }
 
