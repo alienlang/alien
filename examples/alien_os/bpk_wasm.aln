@@ -408,15 +408,15 @@
       (let ((hx (at st 12))) (if (and (stringp hx) (fx= (len hx) 64)) (progn (ffi-write-bytes out-ptr out-cap hx) 64) -1)))))
 
 ;; Execute full T3-Wasm verified boot fixture & os_init settlement inside Wasm32; returns 1 on full pass, 0 otherwise.
+;; Clears any stale handoff digest on failed boot; hashes fixed 32-byte component digests (no delimiter ambiguity).
 (def bpk-wasm-boot-init () -> i64 !ffi
   (let ((st (ffi-state-get)))
-    (if (or (not (vecp st))
-            (not (fx= (boot-verify-once (at st 6) (at st 0) (at st 11) (at st 1) (at st 2) (at st 7) (at st 3) (at st 9) (at st 10) (at st 4)) 1)))
-        0
-      (let ((hx (bytes-to-hex (sha256 (cat "AOSV1-T3WASM|" (at st 1) "|" (at st 2) "|" (at st 7))) 0 "")))
-        (ffi-state-set (vec (at st 0) (at st 1) (at st 2) (at st 3) (at st 4) (at st 5)
-                            (at st 6) (at st 7) (at st 8) (at st 9) (at st 10) (at st 11) hx))
-        1))))
+    (if (not (vecp st)) 0
+      (let ((ok (boot-verify-once (at st 6) (at st 0) (at st 11) (at st 1) (at st 2) (at st 7) (at st 3) (at st 9) (at st 10) (at st 4))))
+        (if (not (fx= ok 1))
+            (progn (ffi-state-set (vec (at st 0) (at st 1) (at st 2) (at st 3) (at st 4) (at st 5) (at st 6) (at st 7) (at st 8) (at st 9) (at st 10) (at st 11))) 0)
+          (let ((hx (bytes-to-hex (sha256 (cat "AOSV1-T3WASM" (sha256 (at st 1)) (sha256 (at st 2)) (sha256 (at st 7)))) 0 "")))
+            (ffi-state-set (vec (at st 0) (at st 1) (at st 2) (at st 3) (at st 4) (at st 5) (at st 6) (at st 7) (at st 8) (at st 9) (at st 10) (at st 11) hx)) 1))))))
 
 ;; Pure isolated negative regression checks over Root 3, Section 6.4 companion digests, InitPolicy & AOSA1/AOSI1 join.
 (def- neg-isolated-ok-p ((dset bc/TrustAnchorSet) (board-aosh1 str) (rel bc/ReleaseManifest) (am bc/AppManifest)
@@ -490,11 +490,7 @@
                        (neg-isolated-ok-p dset bpin (res/ok-val dr) (res/ok-val dm) (res/ok-val di) pay-a cid-a))))
         (if (and c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11 iso) 1 0)))))
 
-(export-c "bpk_wasm_init" bpk-wasm-init () -> i64)
-(export-c "bpk_wasm_verify_sig" bpk-wasm-verify-sig ((n i64)) -> i64)
-(export-c "bpk_wasm_verify_blob" bpk-wasm-verify-blob ((n i64)) -> i64)
-(export-c "bpk_wasm_verify_aosa1" bpk-wasm-verify-aosa1 ((n i64)) -> i64)
-(export-c "bpk_wasm_run_roots" bpk-wasm-run-roots ((n i64)) -> i64)
-(export-c "bpk_wasm_boot_init" bpk-wasm-boot-init () -> i64)
-(export-c "bpk_wasm_handoff_hex" bpk-wasm-handoff-hex ((out-ptr c-ptr) (out-cap i64)) -> i64)
-(export-c "bpk_wasm_neg_checks" bpk-wasm-neg-checks () -> i64)
+(export-c "bpk_wasm_init" bpk-wasm-init () -> i64) (export-c "bpk_wasm_verify_sig" bpk-wasm-verify-sig ((n i64)) -> i64)
+(export-c "bpk_wasm_verify_blob" bpk-wasm-verify-blob ((n i64)) -> i64) (export-c "bpk_wasm_verify_aosa1" bpk-wasm-verify-aosa1 ((n i64)) -> i64)
+(export-c "bpk_wasm_run_roots" bpk-wasm-run-roots ((n i64)) -> i64) (export-c "bpk_wasm_boot_init" bpk-wasm-boot-init () -> i64)
+(export-c "bpk_wasm_handoff_hex" bpk-wasm-handoff-hex ((out-ptr c-ptr) (out-cap i64)) -> i64) (export-c "bpk_wasm_neg_checks" bpk-wasm-neg-checks () -> i64)
