@@ -5,7 +5,7 @@
 ;;;
 ;;; Gate 1 (CPU only):
 ;;;   * ml.plan_dcn_fuse and ml.cuda_dcn_fused pass --caps none (0 !dyn);
-;;;   * dcn-f32-nn-p enables in-plan weight transpose for cols < 1024 or cols >= 4096 (direct NT for 1024 <= cols < 4096);
+;;;   * dcn-f32-nn-p enables in-plan weight transpose for cols < 1024 (direct NT for cols >= 1024);
 ;;;   * dcn-fwd-kernel-key and dcn-cross-fwd-grid dispatch _flat (1D) for cols < 128 and _2d (2D) for cols >= 128;
 ;;;   * dcn-fused-plan emits direct GEMM for strict-f32 fwd / dW and LT_GEMM_ACC for dX;
 ;;;   * ptxas -v 0 stack / 0 spill / 0 warnings and 0 bra.uni across sm_80/86 (sm_80 PTX) and sm_90/100 (native sm_90 PTX).
@@ -103,13 +103,13 @@
          (c-kn (pdf/make-dcncfg 'f32 'f32 'f32 2048 512 4 t 'f32 t))
          (p-inf (pdf/dcn-fused-plan c-wide-inf (list 1)))
          (p-tr (pdf/dcn-fused-plan c-wide-tr (list 1 2 3 4)))
-         (p-4096 (pdf/dcn-fused-plan c-4096 (list 1 2 3 4 5)))
+         (p-4096 (pdf/dcn-fused-plan c-4096 (list 1 2 3 4)))
          (l-inf (pdf/dcnplan-lines p-inf))
          (l-tr (pdf/dcnplan-lines p-tr))
          (l-4096 (pdf/dcnplan-lines p-4096))
          (g1d (dcn/dcn-cross-fwd-grid 'f32 2048 64))
          (g2d (dcn/dcn-cross-fwd-grid 'f32 2048 2048)))
-    (check "dcn-f32-nn-p true for cols=4096 train" (pdf/dcn-f32-nn-p c-4096))
+    (check "dcn-f32-nn-p false for cols=4096 train" (not (pdf/dcn-f32-nn-p c-4096)))
     (check "dcn-f32-nn-p false for cols=4096 w-kn=t" (not (pdf/dcn-f32-nn-p c-4096-kn)))
     (check "dcn-f32-nn-p false for cols=2048 infer" (not (pdf/dcn-f32-nn-p c-wide-inf)))
     (check "dcn-f32-nn-p false for cols=2048 train" (not (pdf/dcn-f32-nn-p c-wide-tr)))
@@ -120,7 +120,7 @@
     (check "dcn-fwd-kernel-key _flat for cols=64" (s/ends-with (pdf/dcn-fwd-kernel-key 'f32 'f32 64) "_flat"))
     (check "dcn-fwd-kernel-key _flat for cols=127" (s/ends-with (pdf/dcn-fwd-kernel-key 'f32 'f32 127) "_flat"))
     (check "dcn-fwd-kernel-key _2d for cols=128" (s/ends-with (pdf/dcn-fwd-kernel-key 'f32 'f32 128) "_2d"))
-    (check "4096 train specs has 5 kernels (with transpose)" (fx= (length (pdf/dcn-kernel-specs c-4096)) 5))
+    (check "4096 train specs has 4 kernels (no transpose)" (fx= (length (pdf/dcn-kernel-specs c-4096)) 4))
     (check "4096 train emits UNINIT db allocs" (fx= (count-prefix l-4096 "ALLOC f32 4096 UNINIT" 0) 16))
     ;; Odd-width 16-bit grad-dt uses put-u32-lo-preserve on the trailing word, so db MUST NOT be UNINIT.
     (let* ((c-odd-bf (pdf/make-dcncfg 'f32 'f32 'f32 64 131 2 t 'bf16 nil))
@@ -153,7 +153,7 @@
       (check "dcn-fused-plan rejects missing transpose kid (infer cols<1024)" (eq (at r-short-inf 0) 'err))
       (check "dcn-fused-plan rejects non-positive kid" (eq (at r-bad-kid 0) 'err))
       (check "dcn-fused-plan rejects invalid DcnCfg" (eq (at r-bad-cfg 0) 'err)))
-    (print "[PASS] Gate 1b: strict-f32 plan structure (NN < 1024 or >= 4096, direct NT 1024..4095, _flat/_2d fwd, direct GEMM, LT_GEMM_ACC dX)")
+    (print "[PASS] Gate 1b: strict-f32 plan structure (NN < 1024, direct NT >= 1024, _flat/_2d fwd, direct GEMM, LT_GEMM_ACC dX)")
     t))
 
 ;; Finds ptxas on PATH or standard CUDA location, or "".
@@ -518,6 +518,7 @@
          (srows '(0 1 63 64 127 128 1023 2047 4094 4095)))
     (run-case! sess "strict-f32 infer cols=2048 w-kn=nil" 64 2048 2 nil nil)
     (run-case! sess "strict-f32 train cols=4096 w-kn=nil" 32 4096 1 t nil)
+    (run-case! sess "strict-f32 train M>64 96x4096 w-kn=nil" 96 4096 1 t nil)
     (run-case! sess "strict-f32 train cols=2048 w-kn=nil" 64 2048 2 t nil)
     (run-case! sess "strict-f32 train cols=2048 w-kn=t" 64 2048 2 t t)
     (run-case! sess "strict-f32 train M>64 odd 130x1025 w-kn=nil" 130 1025 1 t nil)
