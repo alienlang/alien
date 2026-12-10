@@ -1,0 +1,84 @@
+#!/usr/bin/env alien-run
+;;; ext/media_mobile/ios/build_xcframework.aln -- Builds 3-slice Apple AlienMediaCore.xcframework.
+;;; Targets: aarch64-apple-ios, aarch64-apple-ios-sim, aarch64-apple-darwin.
+;;; Prints [SKIP] and exits 0 when run off macOS or when Xcode tools are absent.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Returns trimmed stdout of a command, or empty string on failure.
+(def- cmd-out ((argv (list (? str)))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (= (at r 0) 0) (s/trim (at r 1)) "")))
+
+;; Returns true iff program is available on PATH.
+(def- has-tool? ((name str)) -> bool (!exec !fs-ro)
+  (not (null (sh/which name))))
+
+;; Builds one Apple Mach-O slice (Alien .o + amm_core.c -> static .a).
+(def- build-slice ((alien-bin str) (entry str) (target str) (sdk str) (minos-flag str)
+                   (minos-val str) (profile str) (out-dir str) (slice-name str)) -> i64 (!exec !fs !io)
+  (let* ((sdir (cat out-dir "/" slice-name))
+         (a-obj (cat sdir "/amm_alien.o"))
+         (c-obj (cat sdir "/amm_core.o"))
+         (lib-a (cat sdir "/libAlienMediaCore.a"))
+         (sdk-path (cmd-out (list "xcrun" "--sdk" sdk "--show-sdk-path"))))
+    (sh/mkdir-p sdir)
+    (let ((r1 (sh/exec-cmd (list alien-bin "--lib-dir" "lib" "--target" target "--minos" minos-val
+                                 "--out-obj" a-obj "--lib" "--strict-types" "--strict-c-abi"
+                                 "--lib-prefix" "amm_" "--file" entry) "")))
+      (if (not (= (at r1 0) 0))
+        (progn (print (cat "build_xcframework: alien compile failed for " slice-name)) 1)
+        (let ((r2 (sh/exec-cmd (list "xcrun" "--sdk" sdk "clang" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                                     "-Wpedantic" "-O2" "-arch" "arm64" "-isysroot" sdk-path
+                                     (cat minos-flag "=" minos-val)
+                                     (cat "-DAMM_PROFILE=" profile)
+                                     "-Iext/media_mobile/core" "-c" "ext/media_mobile/core/amm_core.c"
+                                     "-o" c-obj) "")))
+          (if (not (= (at r2 0) 0))
+            (progn (print (cat "build_xcframework: clang compile failed for " slice-name)) 1)
+            (let ((r3 (sh/exec-cmd (list "libtool" "-static" "-o" lib-a a-obj c-obj) "")))
+              (if (= (at r3 0) 0) 0 1))))))))
+
+;; Entrypoint: checks macOS/Xcode availability, builds 3 arm64 slices, and packages XCFramework.
+(def xa-cli-main () -> i64 (!exec !fs !fs-ro !io)
+  (let* ((host-os (cmd-out (list "uname" "-s")))
+         (args (cdr (sys-argv)))
+         (profile (if (and (pairp args) (equal (car args) "full")) "1" "0"))
+         (entry (if (equal profile "1") "lib/media_ffi_full_native.aln" "lib/media_ffi_decode_native.aln")))
+    (cond
+      ((not (equal host-os "Darwin"))
+       (print (cat "[SKIP] build_xcframework: macOS host required (detected " host-os ")"))
+       0)
+      ((or (not (has-tool? "xcodebuild")) (not (has-tool? "xcrun")) (not (has-tool? "libtool")))
+       (print "[SKIP] build_xcframework: Xcode tools (xcodebuild/xcrun/libtool) not found")
+       0)
+      (t
+       (let* ((out-dir "ext/media_mobile/ios/build")
+              (xcf (cat out-dir "/AlienMediaCore.xcframework"))
+              (alien-bin "build/alien")
+              (s1 (build-slice alien-bin entry "aarch64-apple-ios" "iphoneos"
+                               "-miphoneos-version-min" "16.0" profile out-dir "ios"))
+              (s2 (if (fx= s1 0)
+                    (build-slice alien-bin entry "aarch64-apple-ios-sim" "iphonesimulator"
+                                 "-mios-simulator-version-min" "16.0" profile out-dir "ios-sim")
+                    1))
+              (s3 (if (fx= s2 0)
+                    (build-slice alien-bin entry "aarch64-apple-darwin" "macosx"
+                                 "-mmacosx-version-min" "13.0" profile out-dir "macos")
+                    1)))
+         (if (not (fx= s3 0))
+           1
+           (progn
+             (sh/rm-rf xcf)
+             (let ((r (sh/exec-cmd (list "xcodebuild" "-create-xcframework"
+                                         "-library" (cat out-dir "/ios/libAlienMediaCore.a")
+                                         "-headers" "ext/media_mobile/core"
+                                         "-library" (cat out-dir "/ios-sim/libAlienMediaCore.a")
+                                         "-headers" "ext/media_mobile/core"
+                                         "-library" (cat out-dir "/macos/libAlienMediaCore.a")
+                                         "-headers" "ext/media_mobile/core"
+                                         "-output" xcf) "")))
+               (if (= (at r 0) 0)
+                 (progn (print (cat "Built " xcf)) 0)
+                 (progn (print "build_xcframework: xcodebuild failed") 1))))))))))
