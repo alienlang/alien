@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 390 462" width="390" height="462" role="img" aria-label="Alien Audio DSP Wave 4 and 5 Voice and Spectral Performance">
+  <style>text{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;}</style>
+  <rect x="0" y="0" width="390" height="462" rx="12" fill="#ffffff" stroke="#d0d7de"/>
+  <text x="16" y="30" font-size="18.0" font-weight="700" fill="#1f2328">Alien Audio DSP: Spectral &amp; Voice</text>
+  <text x="16" y="51" font-size="13.5" fill="#59636e">C11 [LINUX] vs WebRTC 1.3 / Wasm [ENGINE]</text>
+  <text x="16" y="69" font-size="13.5" fill="#59636e">100% VAD; 88-119 dB NS; 105-107 dB AGC2</text>
+  <text x="16" y="103" font-size="15.0" font-weight="700" fill="#1f2328">W8 NS 16 kHz (10 ms)</text>
+  <rect x="246" y="87" width="128" height="22" rx="11" fill="#dafbe1"/>
+  <text x="310" y="102" text-anchor="middle" font-size="13.5" font-weight="700" fill="#116329">1.10x WebRTC</text>
+  <rect x="16" y="112" width="204" height="18" rx="4" fill="#eaeef2"/>
+  <rect x="16" y="112" width="168" height="18" rx="4" fill="#1a7f37"/>
+  <text x="228" y="126" font-size="14.5" font-weight="700" fill="#1f2328">Alien: 4.80 us</text>
+  <rect x="16" y="136" width="204" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="16" y="136" width="185" height="16" rx="4" fill="#0969da"/>
+  <text x="228" y="149" font-size="14.5" fill="#59636e">WebRTC: 5.29 us</text>
+  <text x="16" y="185" font-size="15.0" font-weight="700" fill="#1f2328">W10b Voice 16k (10 ms)</text>
+  <rect x="246" y="169" width="128" height="22" rx="11" fill="#dafbe1"/>
+  <text x="310" y="184" text-anchor="middle" font-size="13.5" font-weight="700" fill="#116329">Parity vs WebRTC</text>
+  <rect x="16" y="194" width="204" height="18" rx="4" fill="#eaeef2"/>
+  <rect x="16" y="194" width="184" height="18" rx="4" fill="#1a7f37"/>
+  <text x="228" y="208" font-size="14.5" font-weight="700" fill="#1f2328">Alien: 8.29 us</text>
+  <rect x="16" y="218" width="204" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="16" y="218" width="185" height="16" rx="4" fill="#0969da"/>
+  <text x="228" y="231" font-size="14.5" fill="#59636e">WebRTC: 8.34 us</text>
+  <text x="16" y="267" font-size="15.0" font-weight="700" fill="#1f2328">W4 1s Stereo Conv</text>
+  <rect x="246" y="251" width="128" height="22" rx="11" fill="#dafbe1"/>
+  <text x="310" y="266" text-anchor="middle" font-size="13.5" font-weight="700" fill="#116329">70x / 65x RT</text>
+  <rect x="16" y="276" width="204" height="18" rx="4" fill="#eaeef2"/>
+  <rect x="16" y="276" width="171" height="18" rx="4" fill="#1a7f37"/>
+  <text x="228" y="290" font-size="14.5" font-weight="700" fill="#1f2328">C11: 38.05 us</text>
+  <rect x="16" y="300" width="204" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="16" y="300" width="185" height="16" rx="4" fill="#0969da"/>
+  <text x="228" y="313" font-size="14.5" fill="#59636e">Wasm: 41.20 us</text>
+  <text x="16" y="349" font-size="15.0" font-weight="700" fill="#1f2328">W5 Stereo Freeverb</text>
+  <rect x="246" y="333" width="128" height="22" rx="11" fill="#dafbe1"/>
+  <text x="310" y="348" text-anchor="middle" font-size="13.5" font-weight="700" fill="#116329">145x / 143x RT</text>
+  <rect x="16" y="358" width="204" height="18" rx="4" fill="#eaeef2"/>
+  <rect x="16" y="358" width="182" height="18" rx="4" fill="#1a7f37"/>
+  <text x="228" y="372" font-size="14.5" font-weight="700" fill="#1f2328">C11: 18.37 us</text>
+  <rect x="16" y="382" width="204" height="16" rx="4" fill="#eaeef2"/>
+  <rect x="16" y="382" width="185" height="16" rx="4" fill="#0969da"/>
+  <text x="228" y="395" font-size="14.5" fill="#59636e">Wasm: 18.69 us</text>
+  <text x="16" y="426" font-size="13.5" fill="#59636e">W9 AEC 16k: 3.89 us (27.11 dB ERLE, 27.18 dB SI-SDR)</text>
+  <text x="16" y="446" font-size="13.5" fill="#59636e">Source: bench/audio_rt/results_w45.json</text>
+</svg>
