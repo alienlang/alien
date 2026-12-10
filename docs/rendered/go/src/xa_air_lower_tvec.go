@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 265 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 274 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1408,6 +1408,40 @@ func xaAirWproofLenofInsts(insts any, i any, n any, subst any, valtbl any, block
 	}
 }
 
+// `subst` over every block of `blocks` from index `b` (no length-read scan).
+// local
+func xaAirWproofScanSubstBlks(blocks any, b any, nb any, subst any) any {
+	if (b >= nb) {
+		return subst
+	} else {
+		insts := xaAirBlkInsts(alVecRef(blocks, b))
+		return xaAirWproofScanSubstBlks(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			xaAirWproofSubstInsts(insts, 0, alLen(insts), subst),
+		)
+	}
+}
+
+// `lenof` over every block of `blocks` from index `b` using precomputed substitution `subst`.
+// local
+func xaAirWproofScanLenofBlks(blocks any, b any, nb any, valtbl any, subst any, lenof any) any {
+	if (b >= nb) {
+		return lenof
+	} else {
+		insts := xaAirBlkInsts(alVecRef(blocks, b))
+		return xaAirWproofScanLenofBlks(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			valtbl,
+			subst,
+			xaAirWproofLenofInsts(insts, 0, alLen(insts), subst, valtbl, blocks, lenof),
+		)
+	}
+}
+
 // `(subst . lenof)` over every block of `blocks` from index `b`.
 func xaAirWproofScanBlks(blocks any, b any, nb any, valtbl any, subst any, lenof any) any {
 	if (b >= nb) {
@@ -1426,24 +1460,28 @@ func xaAirWproofScanBlks(blocks any, b any, nb any, valtbl any, subst any, lenof
 	}
 }
 
-// Analysis record `(vec fn blocks valtbl subst lenof preds rpo idom)` of an AIR-H function; the substitution and the
-// length map are complete before any relation is evaluated.
+// Analysis record `(vec fn blocks valtbl subst lenof preds rpo idom ctx ws succs)` of an AIR-H function; the
+// substitution, length map, and dense successor vector are computed once before any relation or path query.
 func xaAirWproofHInfo(fn any) any {
 	blocks := xaAirFnBlocks(fn)
+	nb := alLen(blocks)
 	valtbl := xaAirFnValtbl(fn)
-	sl := xaAirWproofScanBlks(blocks, 0, alLen(blocks), valtbl, xaAirWproofSubstOf(fn), map[any]any{})
+	subst := xaAirWproofSubstOf(fn)
+	lenof := xaAirWproofScanLenofBlks(blocks, 0, nb, valtbl, subst, map[any]any{})
 	cr := xaAirOptBlksPri(blocks, xaAirFnBlkidx(fn))
+	preds := nth(0, cr)
 	return []any{
 		fn,
 		blocks,
 		valtbl,
-		alHead(sl),
-		alTail(sl),
-		nth(0, cr),
+		subst,
+		lenof,
+		preds,
 		nth(1, cr),
 		nth(2, cr),
 		-1,
 		map[any]any{},
+		xaAirWproofSuccsV(preds, 0, nb, xaAirMkVecFill(nb, nil)),
 	}
 }
 
@@ -1770,17 +1808,29 @@ func xaAirWproofArgRoots(args any, subst any, acc any) any {
 	}
 }
 
-// W1/W2 facts at the call in block `b` whose instructions before position `i` (all of them for a terminator, `i` =
-// -1) must be kill-free, with argument operands `args`, given the entry relations `ins` of the walk: the solved
-// `len-lin` facts and, per argument, the raw `shape` atoms its constructor and dominating guards establish.
-func xaAirWproofSiteFacts(fi any, b any, i any, args any, ins any, lvl any) any {
+// W1/W2 facts at the call in block `b` before instruction `i` (`-1` for terminator), skipping `shape-raw` when
+// `need-shape-p` is nil (the callee has no struct shape needs).
+// local
+func xaAirWproofSiteFactsOpt(fi any, b any, i any, args any, ins any, lvl any, needShapeP any) any {
 	insts := xaAirBlkInsts(alVecRef(alVecRef(fi, 1), b))
 	upto := func() any { if (i < 0) { return alLen(insts) }; return i }()
 	roots := xaAirWproofArgRoots(args, alVecRef(fi, 3), nil)
 	pos := xaAirWproofPosMap(roots, 0, map[any]any{})
 	r0 := func() any { if alTruthy(xaAirWproofSafeInstsP(insts, 0, upto)) { return alGet(ins, b) }; return nil }()
 	rels := xaAirWproofCtorRels(fi, roots, lvl, b, i, r0)
-	return xaAirWproofShapeRaw(fi, roots, lvl, b, i, 0, xaAirWproofSolveRels(rels, roots, pos, nil))
+	base := xaAirWproofSolveRels(rels, roots, pos, nil)
+	if alTruthy(needShapeP) {
+		return xaAirWproofShapeRaw(fi, roots, lvl, b, i, 0, base)
+	} else {
+		return base
+	}
+}
+
+// W1/W2 facts at the call in block `b` whose instructions before position `i` (all of them for a terminator, `i` =
+// -1) must be kill-free, with argument operands `args`, given the entry relations `ins` of the walk: the solved
+// `len-lin` facts and, per argument, the raw `shape` atoms its constructor and dominating guards establish.
+func xaAirWproofSiteFacts(fi any, b any, i any, args any, ins any, lvl any) any {
+	return xaAirWproofSiteFactsOpt(fi, b, i, args, ins, lvl, true)
 }
 
 // Call sites `(vec b i callee args)` of instructions `i..n-1` of block `b` whose callee is a module function in `names`
@@ -1856,14 +1906,15 @@ func xaAirWproofFnSites(fn any, names any, nm any) any {
 	}
 }
 
-// Attach the W1/W2 facts of each site of `ss`: the solved `len-lin` facts, the raw `shape` atoms, and every `shape`
-// fact the callee needs (`nm`) whose atoms one argument's raw atoms contain.
+// Attach the W1/W2 facts of each site of `ss`: the solved `len-lin` facts, the raw `shape` atoms (only when the callee
+// declares struct shape needs in `nm`), and every `shape` fact the callee needs whose atoms one argument contains.
 func xaAirWproofSitesFacts(fi any, ss any, ins any, nm any, acc any) any {
 	if (ss == nil) {
 		return reverse(acc)
 	} else {
 		s := alHead(ss)
-		fs := xaAirWproofSiteFacts(fi, alVecRef(s, 0), alVecRef(s, 1), alVecRef(s, 3), ins, nil)
+		cneeds := alGet(nm, alVecRef(s, 2))
+		fs := xaAirWproofSiteFactsOpt(fi, alVecRef(s, 0), alVecRef(s, 1), alVecRef(s, 3), ins, nil, true)
 		return xaAirWproofSitesFacts(
 			fi,
 			alTail(ss),
@@ -1874,7 +1925,7 @@ func xaAirWproofSitesFacts(fi any, ss any, ins any, nm any, acc any) any {
 				alVecRef(s, 1),
 				alVecRef(s, 2),
 				alVecRef(s, 3),
-				xaAirWproofFactsUnion(fs, xaAirWproofShapeUp(alGet(nm, alVecRef(s, 2)), fs, nil)),
+				func() any { if (cneeds == nil) { return fs }; return xaAirWproofFactsUnion(fs, xaAirWproofShapeUp(cneeds, fs, nil)) }(),
 			}, acc),
 		)
 	}
@@ -2307,14 +2358,9 @@ func xaAirWproofAllSites(sl any, fm any, tw any, acc any) any {
 // (xa-air-wproof-param-alias).
 func xaAirWproofSubstOf(fn any) any {
 	blocks := xaAirFnBlocks(fn)
-	s0 := alHead(xaAirWproofScanBlks(blocks, 0, alLen(blocks), xaAirFnValtbl(fn), map[any]any{}, map[any]any{}))
-	return xaAirWproofParamAlias(
-		blocks,
-		1,
-		alLen(blocks),
-		xaAirWproofLEdges(blocks, 0, alLen(blocks), map[any]any{}),
-		s0,
-	)
+	nb := alLen(blocks)
+	s0 := xaAirWproofScanSubstBlks(blocks, 0, nb, map[any]any{})
+	return xaAirWproofParamAlias(blocks, 1, nb, xaAirWproofLEdges(blocks, 0, nb, map[any]any{}), s0)
 }
 
 // `subst` extended, for blocks `b..nb-1` in order, with every parameter that each incoming edge binds to one same
@@ -2776,6 +2822,23 @@ func xaAirWproofCertifyFns(fns any, dataKinds any) any {
 		r := xaAirWproofAnalyze(fns1, dataKinds)
 		if (r == nil) {
 			return alCons(fns, dataKinds)
+		} else {
+			return alCons(alHead(r), xaSbPut(xaAirWproofTblKey(), alTail(r), dataKinds))
+		}
+	}
+}
+
+// Optimizing-pipeline certifier: identical to xa-air-wproof-certify-fns, except when no twin survives it retains the
+// already-finalized `h-final` functions so the caller skips re-running `xa-air-opt-h-fn-dk` on every function.
+func xaAirWproofCertifyFnsOpt(fns any, dataKinds any) any {
+	names := xaAirWproofFnMap(fns, map[any]any{})
+	if (!(alTruthy(xaAirWproofPreP(fns, names)))) {
+		return alCons(fns, dataKinds)
+	} else {
+		fns1 := xaAirWproofFinalH(fns, dataKinds)
+		r := xaAirWproofAnalyze(fns1, dataKinds)
+		if (r == nil) {
+			return alCons(fns1, dataKinds)
 		} else {
 			return alCons(alHead(r), xaSbPut(xaAirWproofTblKey(), alTail(r), dataKinds))
 		}
@@ -3461,17 +3524,19 @@ func xaAirWproofLInfo(fn any) any {
 	blocks := xaAirFnBlocks(fn)
 	nb := alLen(blocks)
 	cr := xaAirOptBlksPri(blocks, xaAirFnBlkidx(fn))
+	preds := nth(0, cr)
 	return []any{
 		fn,
 		blocks,
 		xaAirFnValtbl(fn),
 		xaAirWproofSubstOf(fn),
 		alCons(xaAirWproofLPdefs(blocks, 0, nb, map[any]any{}), xaAirWproofLEdges(blocks, 0, nb, map[any]any{})),
-		nth(0, cr),
+		preds,
 		nth(1, cr),
 		nth(2, cr),
 		-1,
 		map[any]any{},
+		xaAirWproofSuccsV(preds, 0, nb, xaAirMkVecFill(nb, nil)),
 	}
 }
 
@@ -3488,6 +3553,7 @@ func xaAirWproofFiAt(fi any, b any) any {
 		alVecRef(fi, 7),
 		b,
 		alVecRef(fi, 9),
+		func() any { if (alLen(fi) > 10) { return alVecRef(fi, 10) }; return nil }(),
 	}
 }
 
@@ -3504,6 +3570,7 @@ func xaAirWproofFiWs(fi any, ws any) any {
 		alVecRef(fi, 7),
 		alVecRef(fi, 8),
 		ws,
+		func() any { if (alLen(fi) > 10) { return alVecRef(fi, 10) }; return nil }(),
 	}
 }
 
@@ -4930,54 +4997,120 @@ func xaAirWproofReach(work any, nbr any, seen any) any {
 	}
 }
 
+// Adds block `x` as a successor of each predecessor in `ps` inside dense `!vec` `sm`.
+// local
+// !unique: sm: !vec, -> !vec
+func xaAirWproofSuccAddV(ps any, x int64, sm []any) []any {
+	if (ps == nil) {
+		return sm
+	} else {
+		p := alHead(ps)
+		return xaAirWproofSuccAddV(alTail(ps), x, vecSet(sm, p, alCons(x, alVecRef(sm, p))))
+	}
+}
+
+// Builds a dense successor vector (length `nb`) once from predecessor map `preds`.
+// local
+// !unique: sm: !vec, -> !vec
+func xaAirWproofSuccsV(preds any, b int64, nb int64, sm []any) []any {
+	if (b >= nb) {
+		return sm
+	} else {
+		return xaAirWproofSuccsV(preds, alWrap((b + 1)), nb, xaAirWproofSuccAddV(alGet(preds, b), b, sm))
+	}
+}
+
+// Dense `!i64-vec` forward reachability from `work` through neighbor vector `nbr`; returns `(seen-vec . visited-list)`.
+// local
+// !unique: seen: !i64-vec
+func xaAirWproofReachV(work any, nbr []any, seen []int64, acc any) any {
+	if (work == nil) {
+		return alCons(seen, acc)
+	} else if (!(alVecRef(seen, alHead(work)) == 0)) {
+		return xaAirWproofReachV(alTail(work), nbr, seen, acc)
+	} else {
+		x := alHead(work)
+		return xaAirWproofReachV(
+			xaAppendFast(alVecRef(nbr, x), alTail(work)),
+			nbr,
+			i64VecSet(seen, x, 1),
+			alCons(x, acc),
+		)
+	}
+}
+
+// Dense `!i64-vec` backward reachability from `work` through predecessor map `nbr`.
+// local
+// !unique: seen: !i64-vec, -> !i64-vec
+func xaAirWproofReachM(work any, nbr any, seen []int64) []int64 {
+	if (work == nil) {
+		return seen
+	} else if (!(alVecRef(seen, alHead(work)) == 0)) {
+		return xaAirWproofReachM(alTail(work), nbr, seen)
+	} else {
+		x := alHead(work)
+		return xaAirWproofReachM(xaAppendFast(alGet(nbr, x), alTail(work)), nbr, i64VecSet(seen, x, 1))
+	}
+}
+
+// True when every block of `ks` that can also reach the target (dense `bk` vector) is kill-free as a whole.
+// local
+func xaAirWproofMidKfV(fi any, own any, ks any, bk []int64) any {
+	if (ks == nil) {
+		return true
+	} else if ((!(alVecRef(bk, alHead(ks)) == 0)) &&
+		alTruthy(func() any {
+			is := xaAirBlkInsts(alVecRef(alVecRef(fi, 1), alHead(ks)))
+			return (!(alTruthy(xaAirWproofKfInstsP(fi, own, is, 0, alLen(is)))))
+		}())) {
+		return nil
+	} else {
+		return xaAirWproofMidKfV(fi, own, alTail(ks), bk)
+	}
+}
+
 // True when no instruction that may kill a witness with chain `own` lies on any path from just after instruction `j`
 // of block `q` (-1: the block start) to just before instruction `upto` of block `p` (-1: its terminator); false when
 // no such path exists. Blocks on a path through a cycle are checked whole.
 func xaAirWproofKfP(fi any, own any, q any, j any, p any, upto any) any {
 	blocks := alVecRef(fi, 1)
+	nb := alLen(blocks)
 	qis := xaAirBlkInsts(alVecRef(blocks, q))
 	pis := xaAirBlkInsts(alVecRef(blocks, p))
 	pn := func() any { if (upto < 0) { return alLen(pis) }; return upto }()
-	sm := xaAirWproofSuccs(fi, 0, alLen(blocks), map[any]any{})
-	fw := xaAirWproofReach(alGet(sm, q), sm, map[any]any{})
 	direct := ((q == p) && (j < pn))
-	around := alHas(fw, p)
-	return alAnd(
-		alOr(direct, func() any { return around }),
-		func() any {
-			return alAnd(
-				alOr(
-					(!alTruthy(direct)),
+	if (alTruthy(direct) && (!(alTruthy(xaAirWproofKfInstsP(fi, own, qis, alWrap((j + 1)), pn))))) {
+		return nil
+	} else {
+		sm := func() any { if ((alLen(fi) > 10) && vecp(alVecRef(fi, 10))) { return alVecRef(fi, 10) }; return xaAirWproofSuccsV(alVecRef(fi, 5), 0, nb, xaAirMkVecFill(nb, nil)) }()
+		qsuccs := alVecRef(sm, q)
+		if (qsuccs == nil) {
+			return direct
+		} else {
+			fwr := xaAirWproofReachV(qsuccs, sm, i64VecMake(nb, 0), nil)
+			around := (!(alVecRef(alHead(fwr), p) == 0))
+			if (!alTruthy(around)) {
+				return direct
+			} else {
+				return alAnd(
+					xaAirWproofKfInstsP(fi, own, qis, alWrap((j + 1)), alLen(qis)),
 					func() any {
-						return xaAirWproofKfInstsP(fi, own, qis, alWrap((j + 1)), pn)
+						return alAnd(
+							xaAirWproofKfInstsP(fi, own, pis, 0, pn),
+							func() any {
+								return xaAirWproofMidKfV(
+									fi,
+									own,
+									alTail(fwr),
+									xaAirWproofReachM(alGet(alVecRef(fi, 5), p), alVecRef(fi, 5), i64VecMake(nb, 0)),
+								)
+							},
+						)
 					},
-				),
-				func() any {
-					return alOr(
-						(!alTruthy(around)),
-						func() any {
-							return alAnd(
-								xaAirWproofKfInstsP(fi, own, qis, alWrap((j + 1)), alLen(qis)),
-								func() any {
-									return alAnd(
-										xaAirWproofKfInstsP(fi, own, pis, 0, pn),
-										func() any {
-											return xaAirWproofMidKfP(
-												fi,
-												own,
-												mapKeys(fw),
-												xaAirWproofReach(alGet(alVecRef(fi, 5), p), alVecRef(fi, 5), map[any]any{}),
-											)
-										},
-									)
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
+				)
+			}
+		}
+	}
 }
 
 // True when every block of `ks` that can also reach the target (`bk`) is kill-free as a whole.
@@ -5057,17 +5190,28 @@ func xaAirWproofNthArgs(eds any, j any, acc any) any {
 	}
 }
 
-// `(b . i)` of the instruction defining root `r`, else nil.
+// `(b . i)` of the instruction defining root `r`, else nil (O(1) via `valtbl` index with scan fallback).
 func xaAirWproofDefPos(fi any, r any) any {
-	b := xaAirWproofLDefBlk(fi, r)
-	if ((b < 0) || (b >= alLen(alVecRef(fi, 1)))) {
+	ve := xaAirVValEntry(r, alVecRef(fi, 2))
+	blocks := alVecRef(fi, 1)
+	b := func() any { if (pairp(ve) && numberp(nth(3, ve))) { return nth(3, ve) }; return -1 }()
+	if ((b < 0) || (b >= alLen(blocks))) {
 		return nil
 	} else {
-		i := xaAirWproofDstIdx(xaAirBlkInsts(alVecRef(alVecRef(fi, 1), b)), 0, r)
-		if (i < 0) {
-			return nil
+		insts := xaAirBlkInsts(alVecRef(blocks, b))
+		vi := func() any { if pairp(ve) { return nth(3, func() any { if pairp(ve) { return alTail(ve) }; return nil }()) }; return nil }()
+		if (numberp(vi) &&
+			(vi >= 0) &&
+			(vi < alLen(insts)) &&
+			alTruthy(xaAirWproofDstsHaveP(xaAirInstDsts(alVecRef(insts, vi)), r))) {
+			return alCons(b, vi)
 		} else {
-			return alCons(b, i)
+			i := xaAirWproofDstIdx(insts, 0, r)
+			if (i < 0) {
+				return nil
+			} else {
+				return alCons(b, i)
+			}
 		}
 	}
 }

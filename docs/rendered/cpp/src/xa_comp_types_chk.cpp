@@ -2372,23 +2372,28 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   return al_cons(inf, w1);
 }
 
-/// Builds a symbol-keyed copy of `nset` mapping exact and lowercased symbols to canonical function names for fast lookup.
-[[nodiscard]] AlVal xa_gtyp_name_sym_set(auto names, auto nset, auto acc) {
+/// Builds a symbol-keyed copy of `nset` mapping exact and lowercased symbols to canonical function names via `!map`.
+// !unique: acc: !map, -> !map
+[[nodiscard]] AlMap xa_gtyp_name_sym_set(auto names, auto nset, AlMap acc) {
   if (al_is_null(names)) {
     return acc;
   } else {
     const auto fn = al_head(names);
     const auto low = al_string_downcase(al_str(fn));
     const auto canon = al_get(nset, low);
-    const auto a1 = al_put(acc, al_sym(fn), canon);
-    const auto a2 = al_if(al_equal(low, fn), [&]() { return a1; }, [&]() { return al_put(a1, al_sym(low), canon); });
-    return xa_gtyp_name_sym_set(al_tail(names), nset, a2);
+    const AlMap a1 = al_put(acc, al_sym(fn), canon); // !unique
+    return xa_gtyp_name_sym_set(
+      al_tail(names),
+      nset,
+      al_if(al_equal(low, fn), [&]() { return a1; }, [&]() { return al_put(a1, al_sym(low), canon); })
+    );
   }
 }
 
 /// Caches non-self edges and case-insensitive self mentions in the original leaf order, using symbol-keyed O(1) lookup
-/// to skip `string-downcase` on lowercase symbols.
-[[nodiscard]] AlVal xa_gtyp_body_callees(auto x, auto stk, auto nset, auto nsym, auto self, auto self_s, auto self_ls, auto seen, auto acc, auto selfr) {
+/// to skip `string-downcase` on lowercase symbols and in-place `!map` `seen`.
+// !unique: seen: !map
+[[nodiscard]] AlVal xa_gtyp_body_callees(auto x, auto stk, auto nset, auto nsym, auto self, auto self_s, auto self_ls, AlMap seen, auto acc, auto selfr) {
   const auto has_tail = al_is_pair(x);
   const auto hd = al_if(al_truthy(has_tail), [&]() { return al_head(x); }, [&]() { return x; });
   const auto tl = al_if(al_truthy(has_tail), [&]() { return al_tail(x); }, [&]() { return nullptr; });
@@ -2428,11 +2433,21 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     } else {
       const auto r0 = al_get(nsym, hd);
       if (!al_is_null(r0)) {
-        const auto add = (!(al_truthy(xa_sb_has_p(r0, seen))));
+        const auto add = (!(al_has(seen, r0)));
         const auto a1 = al_if(al_truthy(add), [&]() { return al_cons(r0, acc); }, [&]() { return acc; });
-        const auto sn1 = al_if(al_truthy(add), [&]() { return xa_sb_put(r0, true, seen); }, [&]() { return seen; });
         if (al_truthy(tl)) {
-          return xa_gtyp_body_callees(tl, stk, nset, nsym, self, self_s, self_ls, sn1, a1, selfr);
+          return xa_gtyp_body_callees(
+            tl,
+            stk,
+            nset,
+            nsym,
+            self,
+            self_s,
+            self_ls,
+            al_if(al_truthy(add), [&]() { return al_put(seen, r0, true); }, [&]() { return seen; }),
+            a1,
+            selfr
+          );
         } else if (al_is_null(stk)) {
           return al_cons(selfr, a1);
         } else {
@@ -2444,7 +2459,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             self,
             self_s,
             self_ls,
-            sn1,
+            al_if(al_truthy(add), [&]() { return al_put(seen, r0, true); }, [&]() { return seen; }),
             a1,
             selfr
           );
@@ -2456,12 +2471,22 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           const auto k = al_string_downcase(s);
           const auto is_self = al_equal(k, self);
           const auto r = al_and((!al_truthy(is_self)), [&]() -> AlVal { return al_get(nset, k); });
-          const auto add = al_and(r, [&]() -> AlVal { return (!(al_truthy(xa_sb_has_p(r, seen)))); });
+          const auto add = al_and(r, [&]() -> AlVal { return (!(al_has(seen, r))); });
           const auto a1 = al_if(al_truthy(add), [&]() { return al_cons(r, acc); }, [&]() { return acc; });
-          const auto sn1 = al_if(al_truthy(add), [&]() { return xa_sb_put(r, true, seen); }, [&]() { return seen; });
           const auto s1 = al_or(selfr, [&]() -> AlVal { return is_self; });
           if (al_truthy(tl)) {
-            return xa_gtyp_body_callees(tl, stk, nset, nsym, self, self_s, self_ls, sn1, a1, s1);
+            return xa_gtyp_body_callees(
+              tl,
+              stk,
+              nset,
+              nsym,
+              self,
+              self_s,
+              self_ls,
+              al_if(al_truthy(add), [&]() { return al_put(seen, r, true); }, [&]() { return seen; }),
+              a1,
+              s1
+            );
           } else if (al_is_null(stk)) {
             return al_cons(s1, a1);
           } else {
@@ -2473,7 +2498,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
               self,
               self_s,
               self_ls,
-              sn1,
+              al_if(al_truthy(add), [&]() { return al_put(seen, r, true); }, [&]() { return seen; }),
               a1,
               s1
             );
@@ -2519,7 +2544,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Keeps the original case-insensitive vertex mapping, including collisions with declared functions.
-[[nodiscard]] AlVal xa_gtyp_name_set(auto names, auto acc) {
+// !unique: acc: !map, -> !map
+[[nodiscard]] AlMap xa_gtyp_name_set(auto names, AlMap acc) {
   if (al_is_null(names)) {
     return acc;
   } else {
@@ -2560,7 +2586,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Builds the forward dependency map and the self-mention set, retaining all vertices that can affect the old postorder.
 /// A dependency on a declared function can still order inferred functions through its body; the reverse map is
 /// rebuilt from `deps` by `xa-gtyp-rdeps-loop` only when a non-converged fixpoint needs it.
-[[nodiscard]] AlVal xa_gtyp_call_graph(auto ns, auto nset, auto nsym, auto funs, auto deps, auto selfs) {
+// !unique: deps: !map, selfs: !map
+[[nodiscard]] AlVal xa_gtyp_call_graph(auto ns, auto nset, auto nsym, auto funs, AlMap deps, AlMap selfs) {
   if (al_is_null(ns)) {
     return al_cons(deps, selfs);
   } else {
@@ -2577,7 +2604,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           low,
           al_sym(fn),
           al_sym(low),
-          nullptr,
+          {},
           nullptr,
           nullptr
         );
@@ -2592,27 +2619,29 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       nsym,
       funs,
       al_if(al_truthy(cs), [&]() { return al_put(deps, fn, cs); }, [&]() { return deps; }),
-      al_if((al_truthy(rel) && al_truthy(al_head(rel))), [&]() { return xa_sb_put(fn, true, selfs); }, [&]() { return selfs; })
+      al_if((al_truthy(rel) && al_truthy(al_head(rel))), [&]() { return al_put(selfs, fn, true); }, [&]() { return selfs; })
     );
   }
 }
 
 /// Records `fn` as a caller of every callee in `cs` in the reverse call map.
-[[nodiscard]] AlVal xa_gtyp_add_callers(auto cs, auto fn, auto rdeps) {
+// !unique: rdeps: !map, -> !map
+[[nodiscard]] AlMap xa_gtyp_add_callers(auto cs, auto fn, AlMap rdeps) {
   if (al_is_null(cs)) {
     return rdeps;
   } else {
     return xa_gtyp_add_callers(
       al_tail(cs),
       fn,
-      xa_sb_put(al_head(cs), al_cons(fn, xa_sb_get_val(al_head(cs), rdeps)), rdeps)
+      al_put(rdeps, al_head(cs), al_cons(fn, al_get(rdeps, al_head(cs))))
     );
   }
 }
 
 /// Rebuilds the reverse call map from the forward `deps` of `xa-gtyp-call-graph`, visiting vertices `ns` in the same
 /// order so every callee's caller list matches an eager build.
-[[nodiscard]] AlVal xa_gtyp_rdeps_loop(auto ns, auto deps, auto rdeps) {
+// !unique: rdeps: !map, -> !map
+[[nodiscard]] AlMap xa_gtyp_rdeps_loop(auto ns, auto deps, AlMap rdeps) {
   if (al_is_null(ns)) {
     return rdeps;
   } else {
@@ -2625,7 +2654,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Marks the exact names to retain after touring the full dependency graph.
-[[nodiscard]] AlVal xa_gtyp_name_set_exact(auto names, auto acc) {
+// !unique: acc: !map, -> !map
+[[nodiscard]] AlMap xa_gtyp_name_set_exact(auto names, AlMap acc) {
   if (al_is_null(names)) {
     return acc;
   } else {
@@ -2634,7 +2664,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Explicit-stack DFS in the original edge order, yielding only vertices with an inference step.
-[[nodiscard]] AlVal xa_gtyp_topo_loop(auto todo, auto stk, auto deps, auto seen, auto active, auto acc) {
+// !unique: seen: !map
+[[nodiscard]] AlVal xa_gtyp_topo_loop(auto todo, auto stk, auto deps, AlMap seen, auto active, auto acc) {
   if (al_is_pair(stk)) {
     const auto fr = al_head(stk);
     const auto fn = al_head(fr);
@@ -2710,7 +2741,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Rounds re-infer only stale functions unless `full`. Returns `(grtbl . w)`.
 [[nodiscard]] AlVal xa_gtyp_infer_fix(auto names, auto funs, auto ft2, auto st0, auto has_gen, auto msets, auto selfs, auto grtbl, auto wlim, auto w, auto left, auto cgnames, auto deps, auto chg, auto full, auto clk, auto itm, auto ctm) {
   if (left <= int64_t{0}) {
-    return al_cons(xa_gtyp_widen_deps(chg, xa_gtyp_rdeps_loop(cgnames, deps, nullptr), grtbl, nullptr), w);
+    return al_cons(xa_gtyp_widen_deps(chg, xa_gtyp_rdeps_loop(cgnames, deps, {}), grtbl, nullptr), w);
   } else {
     const auto r = xa_gtyp_infer_round(
       names,
@@ -3134,15 +3165,15 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// charge every body, or when two definitions share a case-folded name (the case-insensitive edges could then miss a
 /// read entry).
 [[nodiscard]] AlVal xa_gtyp_infer_mod(auto names, auto eligible, auto funs, auto ft2, auto st0, auto has_gen, auto msets, auto wlim, auto f1) {
-  const auto nset = xa_gtyp_name_set(names, AlMap{});
-  const auto nsym = xa_gtyp_name_sym_set(names, nset, AlMap{});
+  const auto nset = xa_gtyp_name_set(names, {});
+  const auto nsym = xa_gtyp_name_sym_set(names, nset, {});
   const auto nn = al_len(names);
-  const auto cg = xa_gtyp_call_graph(names, nset, nsym, funs, AlMap{}, nullptr);
+  const auto cg = xa_gtyp_call_graph(names, nset, nsym, funs, {}, {});
   const auto deps = al_head(cg);
   const auto selfs = al_tail(cg);
   const auto full = ((!al_is_null(wlim)) || (!(al_len(nset) == nn)));
-  const auto active = al_if(al_eq(al_len(eligible), nn), [&]() { return nullptr; }, [&]() { return xa_gtyp_name_set_exact(eligible, AlMap{}); });
-  const auto inames = xa_gtyp_topo_loop(names, nullptr, deps, AlMap{}, active, nullptr);
+  const auto active = al_if(al_eq(al_len(eligible), nn), [&]() { return nullptr; }, [&]() { return xa_gtyp_name_set_exact(eligible, {}); });
+  const auto inames = xa_gtyp_topo_loop(names, nullptr, deps, {}, active, nullptr);
   const auto r1 = xa_gtyp_infer_round(
     inames,
     funs,

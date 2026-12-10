@@ -2639,19 +2639,12 @@ function xaAirH2lCheckKnownP(kind, xOp, kmap) {
   );
 }
 
-/**
- * Dispatch one AIR-H instruction. Walk the fixed record spine once, and do not unpack
- * facts or attributes when an unchanged instruction can be forwarded verbatim.
- */
+/** Dispatch one AIR-H instruction via O(1) flat-vector field reads; forward unchanged instructions verbatim. */
 function xaAirH2lInst(ins, valtbl, blocks, st) {
-  const fields = tail(ins);
-  const opArgs = tail(fields);
-  const argMeta = tail(opArgs);
-  const meta = tail(argMeta);
-  const op0 = head(opArgs);
+  const dsts = xaAirInstDsts(ins);
+  const op0 = xaAirInstOp(ins);
   const op = (stringp(op0) ? op0 : al_str(op0));
-  const dsts = head(fields);
-  const src = head(tail(meta));
+  const src = xaAirInstSrc(ins);
   const st0 = xaAirH2lStSetSrc(st, src);
   const action = xaAirH2lVsAction(dsts, xaAirH2lStVs(st0));
   if (al_eq(action, sym("skip"))) {
@@ -2666,7 +2659,7 @@ function xaAirH2lInst(ins, valtbl, blocks, st) {
       st0
     );
   } else {
-    const origArgs = head(argMeta);
+    const origArgs = xaAirInstArgs(ins);
     const subst = xaAirH2lStSubst(st0);
     const args = (
       ((origArgs === null) || (al_len(subst) === 0n))
@@ -2676,10 +2669,10 @@ function xaAirH2lInst(ins, valtbl, blocks, st) {
     if (al_equal(op, "h.const")) {
       return xaAirH2lF64ConstRaw(dsts, args, xaAirH2lEmitInst(ins, st0));
     } else if ((al_equal(op, "call") &&
-      (!(xaAirH2lGetorCallee(args, dsts, nth(2n, meta), valtbl, blocks, st0) === null)))) {
-      return xaAirH2lLowerGetOr(xaAirH2lGetorCallee(args, dsts, nth(2n, meta), valtbl, blocks, st0), dsts, args, nth(2n, meta), st0);
+      (!(xaAirH2lGetorCallee(args, dsts, xaAirInstAttrs(ins), valtbl, blocks, st0) === null)))) {
+      return xaAirH2lLowerGetOr(xaAirH2lGetorCallee(args, dsts, xaAirInstAttrs(ins), valtbl, blocks, st0), dsts, args, xaAirInstAttrs(ins), st0);
     } else if ((al_truthy(stringEqAt(op, 0n, "l.")) || al_equal(op, "call") || al_equal(op, "call.clo"))) {
-      const a0 = nth(2n, meta);
+      const a0 = xaAirInstAttrs(ins);
       const a1 = (
         (al_equal(op, "call") && (!(xaAirVGetAttr(a0, "bmask") === null)))
           ? xaAirH2lDropAttr(a0, "bmask")
@@ -2689,12 +2682,12 @@ function xaAirH2lInst(ins, valtbl, blocks, st) {
         (
           (al_eq(args, origArgs) && al_eq(a1, a0))
             ? ins
-            : xaAirMkInst(dsts, op0, args, head(meta), src, a1)
+            : xaAirMkInst(dsts, op0, args, xaAirInstFacts(ins), src, a1)
         ),
         st0
       );
     } else {
-      return xaAirH2lInstH(ins, op0, op, dsts, origArgs, args, head(meta), src, nth(2n, meta), subst, valtbl, blocks, st0);
+      return xaAirH2lInstH(ins, op0, op, dsts, origArgs, args, xaAirInstFacts(ins), src, xaAirInstAttrs(ins), subst, valtbl, blocks, st0);
     }
   }
 }

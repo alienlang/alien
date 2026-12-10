@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 276 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 277 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1720,7 +1720,8 @@ func xaAirRaBridgeVregsScan(vars any, valtbl any, vid any, ok any, reps any, acc
 }
 
 // Name -> vreg id map of the ordered variables `vars` (a later duplicate name keeps the later id).
-func xaAirRaBridgeVmapLoop(vars any, vid any, vmap any) any {
+// !unique: vmap: !map, -> !map
+func xaAirRaBridgeVmapLoop(vars any, vid any, vmap map[any]any) map[any]any {
 	if (vars == nil) {
 		return vmap
 	} else {
@@ -1749,7 +1750,8 @@ func xaAirRaBridgeVregsLoop(vars any, valtbl any, vid any, vmap any, vrepM any, 
 }
 
 // Maps every AIR block label name to its dense integer block ID.
-func xaAirRaBridgeBlkMapLoop(blocks any, i any, n any, bmap any) any {
+// !unique: bmap: !map, -> !map
+func xaAirRaBridgeBlkMapLoop(blocks any, i any, n any, bmap map[any]any) map[any]any {
 	if (i >= n) {
 		return bmap
 	} else {
@@ -3720,76 +3722,74 @@ func xaAirRaXcMarkExitCalls(airFn any, target any) any {
 	if ((n < 2) || (!alTruthy(xaAirRaTgtColdCallsP(target)))) {
 		return airFn
 	} else {
-		bi := xaAirRaXcBlocks(
-			blocks,
-			0,
-			n,
-			xaAirRaBridgeBlkMapLoop(blocks, 0, n, map[any]any{}),
-			nil,
-			nil,
-			nil,
-		)
-		pd := func() any { if alTruthy(alVecRef(bi, 2)) { return nil }; return xaAirRaXcPreds(alVecRef(bi, 0), 0, n, map[any]any{}, map[any]any{}) }()
-		done := func() any {
-			if (pd == nil) {
-				return nil
-			} else {
-				return xaAirRaXcPeel(
-					xaAirRaXcPick(alTail(pd), nil, true, 0, n, nil),
-					alHead(pd),
-					alTail(pd),
-					map[any]any{},
-				)
-			}
-		}()
-		cands := func() any {
-			if ((done == nil) || (alLen(done) == n)) {
-				return alCons(map[any]any{}, 0)
-			} else {
-				return xaAirRaXcCands(
-					blocks,
-					0,
-					n,
-					alVecRef(bi, 1),
-					done,
-					xaAirRaXcReach(xaAirRaXcPick(nil, done, nil, 0, n, nil), alVecRef(bi, 0), map[any]any{}),
-					xaAirRaXcBypass(alVecRef(bi, 0), alHead(pd), n, done),
-					map[any]any{},
-					0,
-				)
-			}
-		}()
-		mk := func() any {
-			if (alLen(alHead(cands)) == 0) {
-				return cands
-			} else {
-				return xaAirRaXcGainers(
-					mapKeys(alHead(cands)),
-					blocks,
-					alVecRef(bi, 0),
-					done,
-					alCons(xaAirRaXcRegionDefs(blocks, 0, n, done, map[any]any{}), xaAirFnValtbl(airFn)),
-					xaAirListToVec(alVecRef(bi, 1)),
-					map[any]any{},
-					0,
-				)
-			}
-		}()
-		if ((alLen(alHead(mk)) == 0) || (alTail(mk) > 2)) {
+		bi0 := xaAirFnBlkidx(airFn)
+		bmap := func() any { if (mapp(bi0) && (alLen(bi0) == n)) { return bi0 }; return xaAirRaBridgeBlkMapLoop(blocks, 0, n, map[any]any{}) }()
+		if (!(alTruthy(xaAirOptLicmHasRetreatP(blocks, 0, n, bmap)))) {
 			return airFn
 		} else {
-			return xaAirMkFn(
-				xaAirFnName(airFn),
-				xaAirFnParams(airFn),
-				xaAirFnRets(airFn),
-				xaAirFnEffects(airFn),
-				xaAirFnCaps(airFn),
-				xaAirRaXcMark(blocks, 0, n, alHead(mk), nil),
-				xaAirFnValtbl(airFn),
-				xaAirFnValord(airFn),
-				xaAirFnBlkidx(airFn),
-				xaAirFnAttrs(airFn),
-			)
+			bi := xaAirRaXcBlocks(blocks, 0, n, bmap, nil, nil, nil)
+			pd := func() any { if alTruthy(alVecRef(bi, 2)) { return nil }; return xaAirRaXcPreds(alVecRef(bi, 0), 0, n, map[any]any{}, map[any]any{}) }()
+			done := func() any {
+				if (pd == nil) {
+					return nil
+				} else {
+					return xaAirRaXcPeel(
+						xaAirRaXcPick(alTail(pd), nil, true, 0, n, nil),
+						alHead(pd),
+						alTail(pd),
+						map[any]any{},
+					)
+				}
+			}()
+			cands := func() any {
+				if ((done == nil) || (alLen(done) == n)) {
+					return alCons(map[any]any{}, 0)
+				} else {
+					return xaAirRaXcCands(
+						blocks,
+						0,
+						n,
+						alVecRef(bi, 1),
+						done,
+						xaAirRaXcReach(xaAirRaXcPick(nil, done, nil, 0, n, nil), alVecRef(bi, 0), map[any]any{}),
+						xaAirRaXcBypass(alVecRef(bi, 0), alHead(pd), n, done),
+						map[any]any{},
+						0,
+					)
+				}
+			}()
+			mk := func() any {
+				if (alLen(alHead(cands)) == 0) {
+					return cands
+				} else {
+					return xaAirRaXcGainers(
+						mapKeys(alHead(cands)),
+						blocks,
+						alVecRef(bi, 0),
+						done,
+						alCons(xaAirRaXcRegionDefs(blocks, 0, n, done, map[any]any{}), xaAirFnValtbl(airFn)),
+						xaAirListToVec(alVecRef(bi, 1)),
+						map[any]any{},
+						0,
+					)
+				}
+			}()
+			if ((alLen(alHead(mk)) == 0) || (alTail(mk) > 2)) {
+				return airFn
+			} else {
+				return xaAirMkFn(
+					xaAirFnName(airFn),
+					xaAirFnParams(airFn),
+					xaAirFnRets(airFn),
+					xaAirFnEffects(airFn),
+					xaAirFnCaps(airFn),
+					xaAirRaXcMark(blocks, 0, n, alHead(mk), nil),
+					xaAirFnValtbl(airFn),
+					xaAirFnValord(airFn),
+					xaAirFnBlkidx(airFn),
+					xaAirFnAttrs(airFn),
+				)
+			}
 		}
 	}
 }
@@ -4193,9 +4193,9 @@ func xaAirRaLxPartnerW(iv any, cmask any, active any, rs any, s any, cm any, loc
 // register already used by another interval (its prologue save is paid anyway) is taken instead. Interval candidates
 // are tried in their pool order, so caller-saved registers still come first and call-free leaf functions gain no
 // saves; -1 when no candidate is free.
-func xaAirRaLxPickFreeCs(cands any, active any, rs any, s any, cm any, cx any, st any, vid any) any {
+// Free candidate register index for `iv`, taking `used` mask directly (zero `st` boxing).
+func xaAirRaLxPickFreeCsU(cands any, active any, rs any, s any, cm any, cx any, used int64, vid any) any {
 	r := xaAirRaLxPickFree(cands, active, rs, s, cm, alVecRef(cx, 11), vid)
-	used := alVecRef(st, 4)
 	bit := func() any { if (r < 0) { return 0 }; return alWrap(alShl(1, r)) }()
 	if ((bit == 0) || (!((alVecRef(cx, 10) & bit) == 0)) || (!((used & bit) == 0))) {
 		return r
@@ -4215,6 +4215,10 @@ func xaAirRaLxPickFreeCs(cands any, active any, rs any, s any, cm any, cx any, s
 			return r
 		}
 	}
+}
+
+func xaAirRaLxPickFreeCs(cands any, active any, rs any, s any, cm any, cx any, st any, vid any) any {
+	return xaAirRaLxPickFreeCsU(cands, active, rs, s, cm, cx, alVecRef(st, 4), vid)
 }
 
 // True when the AIR-L instruction `op dsts args` is an `f64` constant (`(l.bitcast (type f64) (i bits))`) that one

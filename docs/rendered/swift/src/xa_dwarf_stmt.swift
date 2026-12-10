@@ -484,7 +484,8 @@ func xaDwsLRestore(_ st: Any?, _ src: Any?) -> Any? {
 
 /// Instruction `ins` stamped with the current position of debug slot `d` when it has no `src` yet.
 func xaDwsLStamp(_ ins: Any?, _ d: Any?) -> Any? {
-    if (!pairp(ins) || !(ins.0 == "air-inst") || d[0] == nil || xaAirInstSrc(ins) != nil) {
+    let isInst = (vecp(ins) ? ins[0] == "air-inst" : (pairp(ins) && ins.0 == "air-inst"))
+    if (!(isInst != nil) || d[0] == nil || xaAirInstSrc(ins) != nil) {
         return ins
     } else {
         return xaAirMkInst(
@@ -500,7 +501,8 @@ func xaDwsLStamp(_ ins: Any?, _ d: Any?) -> Any? {
 
 /// Terminator `term` stamped with the current position of debug slot `d` when it has no `src` yet.
 func xaDwsLStampTerm(_ term: Any?, _ d: Any?) -> Any? {
-    if (!pairp(term) || !(term.0 == "air-term") || d[0] == nil || xaAirTermSrc(term) != nil) {
+    let isTerm = (vecp(term) ? term[0] == "air-term" : (pairp(term) && term.0 == "air-term"))
+    if (!(isTerm != nil) || d[0] == nil || xaAirTermSrc(term) != nil) {
         return term
     } else {
         return xaAirMkTerm(xaAirTermOp(term), xaAirTermArgs(term), d[0], xaAirTermAttrs(term))

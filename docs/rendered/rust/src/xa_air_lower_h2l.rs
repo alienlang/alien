@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 160 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 168 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -423,7 +423,7 @@ pub fn xa_air_l_r1w_preds(blocks: Val, b: Val, nb: Val, m: Val) -> Val {
         let blk = al_vec_ref(blocks, b);
         let tm = xa_air_blk_term(blk);
         let insts = xa_air_blk_insts(blk);
-        let ts = (if pairp(tm) { xa_air_l_r1w_targets(xa_air_term_args(tm), None) } else { None });
+        let ts = (if (!tm.is_none()) { xa_air_l_r1w_targets(xa_air_term_args(tm), None) } else { None });
         xa_air_l_r1w_preds(blocks, al_wrap((b + 1)), nb, xa_air_l_r1w_preds_add(xa_air_l_r1w_catch_targets(insts, 0, insts.len(), ts), b, m))
     }
 }
@@ -660,7 +660,11 @@ pub fn xa_air_l_r1w_taint_blks(blocks: Val, b: Val, nb: Val, fn_: Val, preds: Va
         let insts = xa_air_blk_insts(blk);
         let tm1 = xa_air_l_r1w_taint_insts(insts, 0, insts.len(), b, fn_, preds, tm);
         let term = xa_air_blk_term(blk);
-        xa_air_l_r1w_taint_blks(blocks, al_wrap((b + 1)), nb, fn_, preds, (if pairp(term) { xa_air_l_r1w_taint_edges(xa_air_term_args(term), fn_, tm1) } else { tm1 }))
+        xa_air_l_r1w_taint_blks(blocks, al_wrap((b + 1)), nb, fn_, preds, if (!term.is_none()) {
+            xa_air_l_r1w_taint_edges(xa_air_term_args(term), fn_, tm1)
+        } else {
+            tm1
+        })
     }
 }
 
@@ -2596,8 +2600,9 @@ pub fn xa_air_wproof_shape_raw(fi: Val, roots: Val, lvl: Val, b: Val, i: Val, j:
         acc
     } else {
         let r = head(roots);
-        let w1 = if (stringp(r) && al_truthy(&(xa_air_wproof_ops_kf_p(fi, lvl, vec![vec![sym("var"), r]], b, i)))) {
-            xa_air_wproof_obj_atoms(fi, r)
+        let oa = (if stringp(r) { xa_air_wproof_obj_atoms(fi, r) } else { None });
+        let w1 = if (pairp(oa) && al_truthy(&(xa_air_wproof_ops_kf_p(fi, lvl, vec![vec![sym("var"), r]], b, i)))) {
+            oa
         } else {
             None
         };
@@ -2983,5 +2988,134 @@ pub fn xa_air_wproof_module_proposals_p(cmod: Val) -> Val {
     } else {
         None
     }
+}
+
+/// In-place `!map` predecessor accumulator matching `xa-air-v-add-preds` semantics with zero HAMT node copies.
+// !unique: preds_m: !map, -> !map
+pub fn xa_air_opt_add_preds_u(b: i64, succs: Val, preds_m: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if succs.is_none() {
+        preds_m
+    } else {
+        let s = head(succs);
+        xa_air_opt_add_preds_u(b, tail(succs), map_put(preds_m, s, cons(b, preds_m.get(s))))
+    }
+}
+
+/// In-place `!map` incoming-edge accumulator matching `xa-air-v-add-in-edges` semantics with zero HAMT node copies.
+// !unique: in_edges_m: !map, -> !map
+pub fn xa_air_opt_add_in_edges_u(b: i64, edges: Val, in_edges_m: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if edges.is_none() {
+        in_edges_m
+    } else {
+        let e = head(edges);
+        let s = head(e);
+        xa_air_opt_add_in_edges_u(b, tail(edges), map_put(in_edges_m, s, cons(cons(b, tail(e)), in_edges_m.get(s))))
+    }
+}
+
+/// True when any candidate in `cand-map` has >= 2 return values (the only case `xa-air-opt-h-inline-post-slot-facts`
+/// queries `fn-fix-m`).
+pub fn xa_air_opt_h_mv_cands_p(ks: Val, cand_map: Val) -> bool {
+    if ks.is_none() {
+        None
+    } else if al_truthy(&({
+        let fn_ = cand_map.get(head(ks));
+        ((!fn_.is_none()) && pairp(tail(xa_air_fn_rets(fn_))))
+    })) {
+        true
+    } else {
+        xa_air_opt_h_mv_cands_p(tail(ks), cand_map)
+    }
+}
+
+/// Filters `funcs` to multi-return functions (`nrets >= 2`); tailcalls match return arity so 1-return functions never
+/// affect multi-return slot fixpoint results.
+pub fn xa_air_opt_h_filter_mv_fns(funcs: Val, acc: Val) -> Val {
+    if funcs.is_none() {
+        reverse(acc)
+    } else {
+        let fn_ = head(funcs);
+        xa_air_opt_h_filter_mv_fns(tail(funcs), (if pairp(tail(xa_air_fn_rets(fn_))) { cons(fn_, acc) } else { acc }))
+    }
+}
+
+/// Single-function `!i64-vec` CHK dominator pass (state-machine arms keep `idv` uniquely owned without borrows).
+/// Modes: `'blk` (next RPO block), `'fst` (find first processed pred), `'mrg` (merge remaining preds), `'int` (intersect).
+// local
+// !unique: idv: !i64-vec, -> !i64-vec
+fn xa_air_opt_idom_d_step(mode: Val, rpo: Val, preds_m: Val, nb: i64, b: i64, ps: Val, cur: i64, f1: i64, f2: i64, idv: Vec<i64>, rnv: Val) -> Vec<i64> {
+    if al_eq(mode, sym("int")) {
+        if (f1 == f2) {
+            xa_air_opt_idom_d_step(sym("mrg"), rpo, preds_m, nb, b, ps, f1, 0, 0, idv, rnv)
+        } else if (al_vec_ref(rnv, f1) > al_vec_ref(rnv, f2)) {
+            xa_air_opt_idom_d_step(sym("int"), rpo, preds_m, nb, b, ps, cur, al_vec_ref(idv, f1), f2, idv, rnv)
+        } else {
+            xa_air_opt_idom_d_step(sym("int"), rpo, preds_m, nb, b, ps, cur, f1, al_vec_ref(idv, f2), idv, rnv)
+        }
+    } else if al_eq(mode, sym("mrg")) {
+        if ps.is_none() {
+            if (al_vec_ref(idv, b) == cur) {
+                xa_air_opt_idom_d_step(sym("blk"), rpo, preds_m, nb, 0, None, 0, 0, 0, idv, rnv)
+            } else {
+                xa_air_opt_idom_d_step(sym("blk"), rpo, preds_m, nb, 0, None, 0, 0, 0, i64_vec_set(i64_vec_set(idv, b, cur), nb, 1), rnv)
+            }
+        } else {
+            let p = head(ps);
+            if (al_vec_ref(idv, p) < 0) {
+                xa_air_opt_idom_d_step(sym("mrg"), rpo, preds_m, nb, b, tail(ps), cur, 0, 0, idv, rnv)
+            } else {
+                xa_air_opt_idom_d_step(sym("int"), rpo, preds_m, nb, b, tail(ps), cur, p, cur, idv, rnv)
+            }
+        }
+    } else if al_eq(mode, sym("fst")) {
+        if ps.is_none() {
+            xa_air_opt_idom_d_step(sym("blk"), rpo, preds_m, nb, 0, None, 0, 0, 0, idv, rnv)
+        } else if (al_vec_ref(idv, head(ps)) >= 0) {
+            xa_air_opt_idom_d_step(sym("mrg"), rpo, preds_m, nb, b, tail(ps), head(ps), 0, 0, idv, rnv)
+        } else {
+            xa_air_opt_idom_d_step(sym("fst"), rpo, preds_m, nb, b, tail(ps), 0, 0, 0, idv, rnv)
+        }
+    } else if rpo.is_none() {
+        idv
+    } else {
+        let nb0 = head(rpo);
+        if (nb0 == 0) {
+            xa_air_opt_idom_d_step(sym("blk"), tail(rpo), preds_m, nb, 0, None, 0, 0, 0, idv, rnv)
+        } else {
+            xa_air_opt_idom_d_step(sym("fst"), tail(rpo), preds_m, nb, nb0, preds_m.get(nb0), 0, 0, 0, idv, rnv)
+        }
+    }
+}
+
+/// Converges dense CHK dominators in place over `idv[0..nb)` (slot `nb` is the per-sweep changed flag).
+// local
+// !unique: idv: !i64-vec, -> !i64-vec
+fn xa_air_opt_idom_d_fix(rpo: Val, preds_m: Val, nb: i64, idv: Vec<i64>, rnv: Val) -> Vec<i64> {
+    let v1: Vec<i64> = xa_air_opt_idom_d_step(sym("blk"), rpo, preds_m, nb, 0, None, 0, 0, 0, i64_vec_set(idv, nb, 0), rnv); // !unique
+    if (al_vec_ref(v1, nb) == 0) {
+        v1
+    } else {
+        xa_air_opt_idom_d_fix(rpo, preds_m, nb, v1, rnv)
+    }
+}
+
+/// Materializes converged dense `idv` into a `!map` (`b -> idom(b)`) once at the end of dominator computation.
+// local
+// !unique: m: !map, -> !map
+fn xa_air_opt_idom_d_tomap(rpo: Val, idv: Val, m: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if rpo.is_none() {
+        m
+    } else {
+        let b = head(rpo);
+        let d = al_vec_ref(idv, b);
+        xa_air_opt_idom_d_tomap(tail(rpo), idv, (if (d >= 0) { map_put(m, b, d) } else { m }))
+    }
+}
+
+/// Computes the exact Cooper-Harvey-Kennedy immediate-dominator map using dense `!i64-vec` tables for `nb <= dense-cap`.
+// !unique: -> !map
+pub fn xa_air_opt_idom_dense(rpo: Val, preds_m: Val, nb: i64, rnv: Val) -> HashMap<Val, Val> {
+    let idv: Vec<i64> = xa_air_opt_idom_d_fix(rpo, preds_m, nb, i64_vec_set(vec![-1; (al_wrap((nb + 1))) as usize], 0, 0), rnv); // !unique
+    xa_air_opt_idom_d_tomap(rpo, idv, HashMap::new())
 }
 

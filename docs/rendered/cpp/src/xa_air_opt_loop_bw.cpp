@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 232 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 234 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -520,8 +520,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_opt_bw_bits_rng(auto x, auto cx);
 [[nodiscard]] AlVal xa_air_opt_bw_rng2(auto op, auto x, auto y, auto cx, int64_t d);
 [[nodiscard]] AlVal xa_air_opt_bw_nonneg_p(auto root, auto kmin, auto kmax, auto cx);
-[[nodiscard]] AlVal xa_air_opt_bw_put_names(auto ds, auto acc);
-[[nodiscard]] AlVal xa_air_opt_bw_def_insts(std::vector<AlVal> insts, int64_t i, auto acc);
+[[nodiscard]] AlMap xa_air_opt_bw_put_names(auto ds, AlMap acc);
+[[nodiscard]] AlMap xa_air_opt_bw_def_insts(std::vector<AlVal> insts, int64_t i, AlMap acc);
 [[nodiscard]] AlVal xa_air_opt_bw_ops_uses(auto os, auto dm, auto acc);
 [[nodiscard]] AlVal xa_air_opt_bw_fact_uses(auto fs, auto dm, auto acc);
 [[nodiscard]] AlVal xa_air_opt_bw_blk_uses(auto blk, auto dm);
@@ -1850,8 +1850,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Map of every SSA name the blocks `bs` define (parameters and instruction results) to t.
-[[nodiscard]] AlVal xa_air_opt_bw_defs(auto bs, auto cx, auto acc) {
+/// Map of every SSA name the blocks `bs` define (parameters and instruction results) to t, built in-place via `!map`.
+// !unique: acc: !map, -> !map
+[[nodiscard]] AlMap xa_air_opt_bw_defs(auto bs, auto cx, AlMap acc) {
   if (al_is_null(bs)) {
     return acc;
   } else {
@@ -1869,7 +1870,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// `acc` with the names of the `(name type ...)` entries `ds` mapped to t.
-[[nodiscard]] AlVal xa_air_opt_bw_put_names(auto ds, auto acc) {
+// !unique: acc: !map, -> !map
+[[nodiscard]] AlMap xa_air_opt_bw_put_names(auto ds, AlMap acc) {
   if (al_is_null(ds)) {
     return acc;
   } else {
@@ -1878,7 +1880,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// `acc` with the destinations of instructions `insts` from `i` mapped to t.
-[[nodiscard]] AlVal xa_air_opt_bw_def_insts(std::vector<AlVal> insts, int64_t i, auto acc) {
+// !unique: acc: !map, -> !map
+[[nodiscard]] AlMap xa_air_opt_bw_def_insts(std::vector<AlVal> insts, int64_t i, AlMap acc) {
   if (i >= al_len(insts)) {
     return acc;
   } else {
@@ -2294,10 +2297,20 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     AlMap{},
     int64_t{0}
   );
-  const auto dm = al_if(al_is_null(w), [&]() { return nullptr; }, [&]() { return xa_air_opt_bw_defs(al_map_keys(al_head(w)), cx, AlMap{}); });
-  const auto ab = al_if(al_is_null(w), [&]() { return nullptr; }, [&]() { return xa_air_opt_bw_absorb(al_map_keys(al_tail(w)), cx, al_head(w), dm, nullptr); });
+  const auto wk = al_if(al_is_null(w), [&]() { return nullptr; }, [&]() { return al_map_keys(al_head(w)); });
+  const auto w_ok = ((!al_is_null(w)) && (xa_air_opt_bw_ninsts(wk, cx, int64_t{0}) <= ilim));
+  const auto dm = al_if(al_truthy(w_ok), [&]() { return xa_air_opt_bw_defs(wk, cx, {}); }, [&]() { return nullptr; });
+  const auto ab = al_if(al_truthy(w_ok), [&]() { return xa_air_opt_bw_absorb(al_map_keys(al_tail(w)), cx, al_head(w), dm, nullptr); }, [&]() { return nullptr; });
   const auto rset = al_if(al_is_null(ab), [&]() { return nullptr; }, [&]() { return al_head(ab); });
-  const auto rl = al_if(al_is_null(ab), [&]() { return nullptr; }, [&]() { return al_map_keys(rset); });
+  const auto rl = [&]() -> AlVal {
+    if (al_is_null(ab)) {
+      return nullptr;
+    } else if (al_is_null(al_tail(ab))) {
+      return wk;
+    } else {
+      return al_map_keys(rset);
+    }
+  }();
   const auto ok = al_and(
     (!al_is_null(ab)),
     [&]() -> AlVal {
@@ -2305,7 +2318,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         xa_air_opt_bw_preds_in_p(al_get(al_at_c<3>(cx), m), rset),
         [&]() -> AlVal {
           return al_and(
-            (xa_air_opt_bw_ninsts(rl, cx, int64_t{0}) <= ilim),
+            (al_is_null(al_tail(ab)) || (xa_air_opt_bw_ninsts(rl, cx, int64_t{0}) <= ilim)),
             [&]() -> AlVal {
               return al_and(
                 xa_air_opt_bw_mems_in_p(mems, rset, h),
@@ -2339,7 +2352,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return nullptr;
     }
   }();
-  const auto dr = al_if(al_is_null(af), [&]() { return nullptr; }, [&]() { return xa_air_opt_bw_defs(rl, cx, AlMap{}); });
+  const auto dr = [&]() -> AlVal {
+    if (al_is_null(af)) {
+      return nullptr;
+    } else if (al_is_null(al_tail(ab))) {
+      return dm;
+    } else {
+      return xa_air_opt_bw_defs(rl, cx, {});
+    }
+  }();
   const auto lo = [&]() -> AlVal {
     if (al_is_null(af)) {
       return nullptr;
@@ -2902,7 +2923,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return al_cons(vren, bren);
   } else {
     const auto blk = xa_air_opt_bw_blk(al_head(bs), cx);
-    const auto dm = xa_air_opt_bw_defs(al_list(al_head(bs)), cx, AlMap{});
+    const auto dm = xa_air_opt_bw_defs(al_list(al_head(bs)), cx, {});
     return xa_air_opt_bw_ren_maps(
       al_tail(bs),
       cx,
@@ -6863,6 +6884,60 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// Zero-alloc pre-check: true when `insts` contains an `l.mul`/`l.mulh`/`l.umulh` with a non-imm32 `imm-i` operand.
+// local
+[[nodiscard]] bool xa_air_opt_lh_insts_cand_p(std::vector<AlVal> insts, int64_t i, int64_t n) {
+  if (i >= n) {
+    return false;
+  } else {
+    const auto ins = al_vec_ref(insts, i);
+    const auto op0 = xa_air_inst_op(ins);
+    const auto op = al_if(al_is_str(op0), [&]() { return op0; }, [&]() { return al_str(op0); });
+    if (al_truthy(xa_air_opt_lh_op_ok_p(op)) &&
+      al_truthy([&]() -> AlVal {
+        const auto args = xa_air_inst_args(ins);
+        return al_and(
+          al_is_pair(args),
+          [&]() -> AlVal {
+            return al_and(
+              al_is_pair(al_tail(args)),
+              [&]() -> AlVal {
+                return al_and(
+                  al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, args)), al_sym("imm-i")),
+                  [&]() -> AlVal {
+                    return [&]() -> AlVal {
+                      const auto c = xa_air_v_op_arg1(al_nth(int64_t{1}, args));
+                      return (al_is_int(c) && (!al_is_f64(c)) && (!al_truthy(xa_air_opt_kb_imm32_p(c))));
+                    }();
+                  }
+                );
+              }
+            );
+          }
+        );
+      }())) {
+      return true;
+    } else {
+      return xa_air_opt_lh_insts_cand_p(insts, al_fx_add(i, int64_t{1}), n);
+    }
+  }
+}
+
+/// Zero-alloc pre-check across blocks `b..nb-1` before running RPO/dominator analysis for imm64 loop hoisting.
+// local
+[[nodiscard]] bool xa_air_opt_lh_has_cand_p(std::vector<AlVal> blocks, int64_t b, int64_t nb) {
+  if (b >= nb) {
+    return false;
+  } else if (al_truthy([&]() -> AlVal {
+    const auto is = xa_air_blk_insts(al_vec_ref(blocks, b));
+    return xa_air_opt_lh_insts_cand_p(is, int64_t{0}, al_len(is));
+  }())) {
+    return true;
+  } else {
+    return xa_air_opt_lh_has_cand_p(blocks, al_fx_add(b, int64_t{1}), nb);
+  }
+}
+
 /// Hoist up to 2 non-imm32 constants from call-free natural loops into loop preheaders.
 [[nodiscard]] AlVal xa_air_opt_l_hoist_imm64_fn(auto fn) {
   const auto blocks = xa_air_fn_blocks(fn);
@@ -6870,6 +6945,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto blkidx = xa_air_fn_blkidx(fn);
   if ((nb <= int64_t{1}) ||
     al_is_null(blkidx) ||
+    (!(xa_air_opt_lh_has_cand_p(blocks, int64_t{0}, nb))) ||
     (!(al_truthy(xa_air_opt_licm_has_retreat_p(blocks, int64_t{0}, nb, blkidx)))) ||
     al_truthy(xa_air_opt_has_handler_p(blocks, int64_t{0}, nb)) ||
     al_truthy(xa_air_opt_rpo_has_hcase_p(xa_air_opt_licm_iota(int64_t{0}, nb, nullptr), blocks))) {

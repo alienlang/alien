@@ -1732,7 +1732,7 @@ xa_be_x64_nzc_refs(Stk, M) ->
         end
     end.
 
-%% Pushes every instruction and terminator of blocks i..n-1 onto acc, the worklist xa-be-x64-nzc-refs scans.
+%% Pushes every instruction's and terminator's args of blocks i..n-1 onto acc, the worklist xa-be-x64-nzc-refs scans.
 % local
 xa_be_x64_nzc_all_forms(Blks, I, N, Acc) ->
     case (I >= N) of
@@ -1740,16 +1740,35 @@ xa_be_x64_nzc_all_forms(Blks, I, N, Acc) ->
         false ->
             B = xa_air_v_blk_at(Blks, I),
             Insts = xa_air_blk_insts(B),
-            Acc1 = xa_be_x64_nzc_insts_forms(Insts, 0, xa_air_v_ninsts(Insts), al_cons(xa_air_blk_term(B), Acc)),
-            xa_be_x64_nzc_all_forms(Blks, al_wrap((I + 1)), N, Acc1)
+            Tm = xa_air_blk_term(B),
+            xa_be_x64_nzc_all_forms(
+                Blks,
+                al_wrap((I + 1)),
+                N,
+                xa_be_x64_nzc_insts_forms(
+                    Insts,
+                    0,
+                    xa_air_v_ninsts(Insts),
+                    case (Tm =:= nil orelse Tm =:= []) of
+                        true -> Acc;
+                        false -> al_cons(xa_air_term_args(Tm), Acc)
+                    end
+                )
+            )
     end.
 
-%% Pushes the instructions i..n-1 of one block onto acc.
+%% Pushes the operand lists of instructions i..n-1 of one block onto acc.
 % local
 xa_be_x64_nzc_insts_forms(Insts, I, N, Acc) ->
     case (I >= N) of
         true -> Acc;
-        false -> xa_be_x64_nzc_insts_forms(Insts, al_wrap((I + 1)), N, al_cons(xa_air_v_inst_at(Insts, I), Acc))
+        false ->
+            xa_be_x64_nzc_insts_forms(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                al_cons(xa_air_inst_args(xa_air_v_inst_at(Insts, I)), Acc)
+            )
     end.
 
 %% Maps every single-destination instruction's SSA name to that instruction (AIR-L defines each name once).
@@ -1949,7 +1968,7 @@ xa_be_x64_nzc_scan(Insts, I, N, V, K, VFixP, Nzs, Res) ->
 % local
 xa_be_x64_nzc_blk(Blks, I, Defs, Refs, Valtbl, Entry, Res) ->
     Tm = xa_air_blk_term(xa_air_v_blk_at(Blks, I)),
-    Targs = case (is_list(Tm) andalso Tm =/= []) of
+    Targs = case (not (Tm =:= nil orelse Tm =:= [])) of
         true -> xa_air_term_args(Tm);
         false -> nil
     end,
@@ -1957,7 +1976,7 @@ xa_be_x64_nzc_blk(Blks, I, Defs, Refs, Valtbl, Entry, Res) ->
         true -> al_car(Targs);
         false -> nil
     end,
-    Cdef = case ((is_list(Tm) andalso Tm =/= []) andalso
+    Cdef = case ((not (Tm =:= nil orelse Tm =:= [])) andalso
         (al_str(xa_air_term_op(Tm)) =:= "br") andalso
         (xa_air_v_op_tag(C) =:= var) andalso
         maps:is_key(xa_air_v_op_arg1(C), Defs)) of
@@ -2385,6 +2404,8 @@ xa_be_x64_emit_rmw(E, Ctx, St) ->
     end.
 
 %% Map each block id to the ids of its distinct CFG predecessors (terminator and `h.catch.enter` successors).
+% !unique: Acc: !map, -> !map
+% -spec xa_be_x64_pred_sets(any(), any(), any(), any(), map()) -> map().
 xa_be_x64_pred_sets(Blks, B, Nb, Bmap, Acc) ->
     case (B >= Nb) of
         true -> Acc;
@@ -2399,6 +2420,8 @@ xa_be_x64_pred_sets(Blks, B, Nb, Bmap, Acc) ->
     end.
 
 %% Record block `b` as a predecessor of every successor id in `ss`.
+% !unique: Acc: !map, -> !map
+% -spec xa_be_x64_pred_add(any(), any(), map()) -> map().
 xa_be_x64_pred_add(B, Ss, Acc) ->
     case (Ss =:= nil orelse Ss =:= []) of
         true -> Acc;
@@ -2406,23 +2429,17 @@ xa_be_x64_pred_add(B, Ss, Acc) ->
             xa_be_x64_pred_add(
                 B,
                 al_cdr(Ss),
-                al_put(Acc, al_car(Ss), al_cons(B, case maps:is_key(al_car(Ss), Acc) of
-                    true -> maps:get(al_car(Ss), Acc, nil);
-                    false -> nil
-                end))
+                al_put(Acc, al_car(Ss), al_cons(B, maps:get(al_car(Ss), Acc, nil)))
             )
     end.
 
-%% Layout align map with every block whose only predecessor is the block laid out right before it marked `'ft`: such a
-%% block (an unrolled loop copy chained by fallthrough) is never a branch target from elsewhere, so the align16 padding
-%% xa-be-x64-lower-blks-loop gives loop headers would only execute nops on every iteration.
+%% Layout align map with fallthrough-only blocks marked `'ft`; skipped when no non-entry block is a loop header.
 xa_be_x64_ft_align_m(Ord, Blks, Bmap, AlignM) ->
-    xa_be_x64_ft_align_loop(
-        Ord,
-        nil,
-        xa_be_x64_pred_sets(Blks, 0, xa_air_v_nblks(Blks), Bmap, #{}),
-        AlignM
-    ).
+    Nb = xa_air_v_nblks(Blks),
+    case ((Nb =< 1) orelse (not al_truthy(xa_be_x64_blks_has_lh_p(Blks, 1, Nb)))) of
+        true -> AlignM;
+        false -> xa_be_x64_ft_align_loop(Ord, nil, xa_be_x64_pred_sets(Blks, 0, Nb, Bmap, #{}), AlignM)
+    end.
 
 %% Walk the layout order `ord` (previous block id `prev`) marking fallthrough-only blocks with no align record.
 xa_be_x64_ft_align_loop(Ord, Prev, Pc, AlignM) ->

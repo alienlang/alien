@@ -719,10 +719,8 @@ func xaDwsLRestore(st any, src any) any {
 
 // Instruction `ins` stamped with the current position of debug slot `d` when it has no `src` yet.
 func xaDwsLStamp(ins any, d any) any {
-	if ((!pairp(ins)) ||
-		(!(alEq(alHead(ins), alSym("air-inst")))) ||
-		(alAt(d, 0) == nil) ||
-		(!(xaAirInstSrc(ins) == nil))) {
+	isInst := func() any { if vecp(ins) { return alEq(alVecRef(ins, 0), alSym("air-inst")) }; return (pairp(ins) && alEq(alHead(ins), alSym("air-inst"))) }()
+	if ((!alTruthy(isInst)) || (alAt(d, 0) == nil) || (!(xaAirInstSrc(ins) == nil))) {
 		return ins
 	} else {
 		return xaAirMkInst(
@@ -738,10 +736,8 @@ func xaDwsLStamp(ins any, d any) any {
 
 // Terminator `term` stamped with the current position of debug slot `d` when it has no `src` yet.
 func xaDwsLStampTerm(term any, d any) any {
-	if ((!pairp(term)) ||
-		(!(alEq(alHead(term), alSym("air-term")))) ||
-		(alAt(d, 0) == nil) ||
-		(!(xaAirTermSrc(term) == nil))) {
+	isTerm := func() any { if vecp(term) { return alEq(alVecRef(term, 0), alSym("air-term")) }; return (pairp(term) && alEq(alHead(term), alSym("air-term"))) }()
+	if ((!alTruthy(isTerm)) || (alAt(d, 0) == nil) || (!(xaAirTermSrc(term) == nil))) {
 		return term
 	} else {
 		return xaAirMkTerm(xaAirTermOp(term), xaAirTermArgs(term), alAt(d, 0), xaAirTermAttrs(term))

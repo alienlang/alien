@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 160 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 161 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_l_special_c0_p/1, xa_air_l_wide_call_form/2, xa_air_l_eval_call/6, xa_air_l_eval_call_literal/12, xa_air_l_eval_call_control/10, xa_air_l_eval_call_region/10, xa_air_l_eval_call_planned/10, xa_air_l_send_move_kind/3, xa_air_l_fbip_var_p/4, xa_air_l_nth_or_nil/2, xa_air_l_st_set_fbip_at/3, xa_air_l_uniq_key/2, xa_air_l_uniq_pend/3, xa_air_l_uniq_bind/3, xa_air_l_refine_own_copy/4, xa_air_l_uniq_sym_base/3, xa_air_l_uniq_fresh_base/2, xa_air_l_ro_upd_idx/2, xa_air_l_ro_upd_base/1, xa_air_l_uniq_upd_idx/2, xa_air_l_uniq_expr_base/3, xa_air_l_apply_vec_p/4, xa_air_l_uniq_call_base/2, xa_air_l_st_inherit_uret/2, xa_air_l_fbip_upd_lbl/4, xa_air_l_fbip_bind_map/3, xa_air_l_cmod_fbip_pnames_loop/5, xa_air_l_ap_sym/2, xa_air_l_ap_names/4, xa_air_l_ap_binds/3, xa_air_l_ap_tail_expr/2, xa_air_l_ap_elems/4, xa_air_l_ap_pairs/4, xa_air_l_ap_clause/4, xa_air_l_ap_clauses/6, xa_air_l_apply_dispatch/3, xa_air_l_apply_spread_p/3, xa_air_l_apply_spread_args/2, xa_air_l_fnsigs_retmap_keys/3, xa_air_l_fnsigs_to_retmap/1, xa_air_l_builtin_sym_p/1, xa_air_l_eval/6, xa_air_l_cont_term_pass_p/1, xa_air_l_emit_plain_vec_p/5, xa_air_l_emit_raw_struct_p/8, xa_air_l_cont/3, xa_air_l_params_add_nil_facts/2, xa_air_l_reg_params_vt/5, xa_air_l_reg_dsts_vt/8, xa_air_l_reg_insts_vt/7, xa_air_l_build_blks_loop/9, xa_air_l_seed_param_env/3, xa_air_l_has_nonnil_p/1, xa_air_l_emit_param_guards_loop/4, xa_air_l_bind_body_params_loop/4, xa_air_l_params_have_facts_p/1, xa_air_l_copy_param_facts/3, xa_air_l_rcc_param_specs/3, xa_air_l_rcc_bp_specs/3, xa_air_l_rcc_box_names/4, xa_air_l_rcc_emit_boxes/4, xa_air_l_rcc_conv_args/4, xa_air_l_rcc_cur_rty/1, xa_air_l_lower_def/2, xa_air_l_def_fn_attrs/2, xa_air_l_lower_defs_loop/3, xa_air_l_s1_err_p/1, xa_air_l_s1_push_binds/2, xa_air_l_s1_pure_p/1, xa_air_l_s1_mentions_p/2, xa_air_l_s1_peel/2, xa_air_l_s1_wrap/2, xa_air_l_s1_mask/3, xa_air_l_s1_pick/3, xa_air_l_s1_names/2, xa_air_l_s1_col/3, xa_air_l_s1_plan/7, xa_air_l_s1_env_vals/3, xa_air_l_s1_specs/4, xa_air_l_s1_km_copy/3, xa_air_l_s1_own_copy/4, xa_air_l_s1_rebind/3, xa_air_l_s1_open/6, xa_air_l_s1_pick_set/3, xa_air_l_s1_verbatim_p/3, xa_air_l_s1_self_jump/4, xa_air_l_s1_mark_hdr/2, xa_air_l_s1_mark_loop/3, xa_air_l_op_local_eff/8, xa_air_l_scan_insts_eff/8, xa_air_l_scan_blks_eff/8, xa_air_l_term_succs/3, xa_air_l_catch_succs/5, xa_air_l_blk_succs/2, xa_air_l_has_back_edge_dfs/5, xa_air_l_has_back_edge_fast_p/2, xa_air_l_fn_local_info/3, xa_air_l_build_fn_map/2, xa_air_l_collect_local_infos/4, xa_air_l_build_leff_adj/3, xa_air_l_has_str_p/2, xa_air_l_tarjan_pop_scc/4, xa_air_l_scc_callees_eff/3, xa_air_l_scc_compute_eff/5, xa_air_l_scc_store_eff/3, xa_air_l_tarjan_dfs/9, xa_air_l_tarjan_outer/9, xa_air_l_apply_effs/3, xa_air_l_fix_effects_opts/2, xa_air_l_fix_effects/1, xa_air_l_ext_marshal_one/3, xa_air_l_lower_ffi_cb/5, xa_air_l_seed_cb_tbl/3, xa_air_l_cb_data_tbl/1, xa_air_l_ext_marshal_args/5, xa_air_l_ext_emit_call/4, xa_air_l_ext_emit_cleanups/2, xa_air_l_ext_unmarshal_ret/3, xa_air_l_has_extern_c_sigs_loop/2, xa_air_l_has_extern_c_sigs_p/1, xa_air_l_cmod_add_externs/2, xa_air_lower_mod_forms_ext/5, xa_air_l_lower_mod_forms_opts/4]).
 
@@ -3145,36 +3145,11 @@ xa_air_l_reg_insts_vt(Insts, I, N, BlkId, Valtbl, ValordRev, Vid) ->
         true -> [Valtbl, ValordRev, Vid];
         false ->
             Ins = al_at(Insts, I),
-            Ia = case (is_list(Ins) andalso Ins =/= []) of
-                true -> al_cdr(Ins);
-                false -> nil
-            end,
-            Dsts = case (is_list(Ia) andalso Ia =/= []) of
-                true -> al_car(Ia);
-                false -> nil
-            end,
+            Dsts = xa_air_inst_dsts(Ins),
             case (Dsts =:= nil orelse Dsts =:= []) of
                 true -> xa_air_l_reg_insts_vt(Insts, al_wrap((I + 1)), N, BlkId, Valtbl, ValordRev, Vid);
-                false -> Ib = case (is_list(Ia) andalso Ia =/= []) of
-                    true -> al_cdr(Ia);
-                    false -> nil
-                end,
-                Op = case (is_list(Ib) andalso Ib =/= []) of
-                    true -> al_car(Ib);
-                    false -> nil
-                end,
-                Ic = case (is_list(Ib) andalso Ib =/= []) of
-                    true -> al_cdr(Ib);
-                    false -> nil
-                end,
-                Id = case (is_list(Ic) andalso Ic =/= []) of
-                    true -> al_cdr(Ic);
-                    false -> nil
-                end,
-                Facts = case (is_list(Id) andalso Id =/= []) of
-                    true -> al_car(Id);
-                    false -> nil
-                end,
+                false -> Op = xa_air_inst_op(Ins),
+                Facts = xa_air_inst_facts(Ins),
                 case al_null(al_cdr(Dsts)) of
                     true ->
                         D = al_car(Dsts),
@@ -3203,73 +3178,220 @@ xa_air_l_reg_insts_vt(Insts, I, N, BlkId, Valtbl, ValordRev, Vid) ->
             end
     end.
 
+%% Unified in-place `!map` builder for `xa-air-l-build-blks-loop`: populates `valtbl` and `blkidx` with
+%% `rt_fbip_map_put` and zero per-block helper tuple allocations.
+% local
+% !unique: Valtbl: !map, Blkidx: !map
+% -spec xa_air_l_build_blks_u(any(), integer(), any(), any(), any(), any(), integer(), any(), integer(), integer(), any(), any(), any(), map(), any(), integer(), map()) -> any().
+xa_air_l_build_blks_u(RawBlks, BlkId, Loophdr, SelfTgt, BlkAcc, Bparams, CurB, Insts, I, Ni, Dsts, Iop, Ifacts, Valtbl, ValordRev, Vid, Blkidx) ->
+    case (is_list(Dsts) andalso Dsts =/= []) of
+        true -> D = al_car(Dsts),
+        xa_air_l_build_blks_u(
+            RawBlks,
+            BlkId,
+            Loophdr,
+            SelfTgt,
+            BlkAcc,
+            nil,
+            CurB,
+            Insts,
+            I,
+            Ni,
+            al_cdr(Dsts),
+            Iop,
+            Ifacts,
+            al_put(Valtbl, al_car(D), [Vid, al_car(al_cdr(D)), Ifacts, CurB, al_wrap((I - 1)), Iop]),
+            al_cons(al_car(D), ValordRev),
+            al_wrap((Vid + 1)),
+            Blkidx
+        );
+        false -> case (is_list(Bparams) andalso Bparams =/= []) of
+            true -> P = al_car(Bparams),
+            xa_air_l_build_blks_u(
+                RawBlks,
+                BlkId,
+                Loophdr,
+                SelfTgt,
+                BlkAcc,
+                al_cdr(Bparams),
+                CurB,
+                Insts,
+                I,
+                Ni,
+                nil,
+                nil,
+                nil,
+                al_put(Valtbl, al_car(P), [Vid, al_car(al_cdr(P)), al_nth(2, P), CurB, -1, "param"]),
+                al_cons(al_car(P), ValordRev),
+                al_wrap((Vid + 1)),
+                Blkidx
+            );
+            false -> case (I < Ni) of
+                true -> Ins = al_at(Insts, I),
+                Ds = xa_air_inst_dsts(Ins),
+                case (Ds =:= nil orelse Ds =:= []) of
+                    true ->
+                        xa_air_l_build_blks_u(
+                            RawBlks,
+                            BlkId,
+                            Loophdr,
+                            SelfTgt,
+                            BlkAcc,
+                            nil,
+                            CurB,
+                            Insts,
+                            al_wrap((I + 1)),
+                            Ni,
+                            nil,
+                            nil,
+                            nil,
+                            Valtbl,
+                            ValordRev,
+                            Vid,
+                            Blkidx
+                        );
+                    false ->
+                        Op = xa_air_inst_op(Ins),
+                        Facts = xa_air_inst_facts(Ins),
+                        D0 = al_car(Ds),
+                        case al_null(al_cdr(Ds)) of
+                            true ->
+                                xa_air_l_build_blks_u(
+                                    RawBlks,
+                                    BlkId,
+                                    Loophdr,
+                                    SelfTgt,
+                                    BlkAcc,
+                                    nil,
+                                    CurB,
+                                    Insts,
+                                    al_wrap((I + 1)),
+                                    Ni,
+                                    nil,
+                                    nil,
+                                    nil,
+                                    al_put(Valtbl, al_car(D0), [Vid, al_car(al_cdr(D0)), Facts, CurB, I, Op]),
+                                    al_cons(al_car(D0), ValordRev),
+                                    al_wrap((Vid + 1)),
+                                    Blkidx
+                                );
+                            false ->
+                                xa_air_l_build_blks_u(
+                                    RawBlks,
+                                    BlkId,
+                                    Loophdr,
+                                    SelfTgt,
+                                    BlkAcc,
+                                    nil,
+                                    CurB,
+                                    Insts,
+                                    al_wrap((I + 1)),
+                                    Ni,
+                                    Ds,
+                                    Op,
+                                    Facts,
+                                    Valtbl,
+                                    ValordRev,
+                                    Vid,
+                                    Blkidx
+                                )
+                        end
+                end;
+                false -> case (RawBlks =:= nil orelse RawBlks =:= []) of
+                    true -> [lists:reverse(BlkAcc), Valtbl, lists:reverse(ValordRev), Blkidx];
+                    false -> Rb = al_car(RawBlks),
+                    R1 = case (is_list(Rb) andalso Rb =/= []) of
+                        true -> al_cdr(Rb);
+                        false -> nil
+                    end,
+                    R2 = case (is_list(R1) andalso R1 =/= []) of
+                        true -> al_cdr(R1);
+                        false -> nil
+                    end,
+                    R3 = case (is_list(R2) andalso R2 =/= []) of
+                        true -> al_cdr(R2);
+                        false -> nil
+                    end,
+                    R4 = case (is_list(R3) andalso R3 =/= []) of
+                        true -> al_cdr(R3);
+                        false -> nil
+                    end,
+                    Bname = case (is_list(Rb) andalso Rb =/= []) of
+                        true -> al_car(Rb);
+                        false -> nil
+                    end,
+                    Bps = case (is_list(R1) andalso R1 =/= []) of
+                        true -> al_car(R1);
+                        false -> nil
+                    end,
+                    InstsVec = xa_air_list_to_vec(
+                        case (is_list(R2) andalso R2 =/= []) of
+                            true -> al_car(R2);
+                            false -> nil
+                        end
+                    ),
+                    Term = case (is_list(R3) andalso R3 =/= []) of
+                        true -> al_car(R3);
+                        false -> nil
+                    end,
+                    Battrs0 = al_car(R4),
+                    Battrs = case (al_truthy(Loophdr) andalso (Bname =:= SelfTgt)) of
+                        true -> al_cons("loop-header", Battrs0);
+                        false -> Battrs0
+                    end,
+                    Blk = xa_air_mk_blk(BlkId, Bname, Bps, InstsVec, Term, Battrs),
+                    xa_air_l_build_blks_u(
+                        al_cdr(RawBlks),
+                        al_wrap((BlkId + 1)),
+                        Loophdr,
+                        SelfTgt,
+                        al_cons(Blk, BlkAcc),
+                        Bps,
+                        BlkId,
+                        InstsVec,
+                        0,
+                        al_len(InstsVec),
+                        nil,
+                        nil,
+                        nil,
+                        Valtbl,
+                        ValordRev,
+                        Vid,
+                        al_put(Blkidx, Bname, BlkId)
+                    )
+                end
+            end
+        end
+    end.
+
 %% Finalize raw lowered blocks into indexed AIR block records, attaching `loop-header` where needed and
 %% building `valtbl`, `valord`, and `blkidx`.
 xa_air_l_build_blks_loop(RawBlks, BlkId, Loophdr, SelfTgt, BlkAcc, Valtbl, ValordRev, Vid, Blkidx) ->
-    case (RawBlks =:= nil orelse RawBlks =:= []) of
-        true -> [lists:reverse(BlkAcc), Valtbl, lists:reverse(ValordRev), Blkidx];
-        false ->
-            Rb = al_car(RawBlks),
-            R1 = case (is_list(Rb) andalso Rb =/= []) of
-                true -> al_cdr(Rb);
-                false -> nil
-            end,
-            R2 = case (is_list(R1) andalso R1 =/= []) of
-                true -> al_cdr(R1);
-                false -> nil
-            end,
-            R3 = case (is_list(R2) andalso R2 =/= []) of
-                true -> al_cdr(R2);
-                false -> nil
-            end,
-            R4 = case (is_list(R3) andalso R3 =/= []) of
-                true -> al_cdr(R3);
-                false -> nil
-            end,
-            Bname = case (is_list(Rb) andalso Rb =/= []) of
-                true -> al_car(Rb);
-                false -> nil
-            end,
-            Bparams = case (is_list(R1) andalso R1 =/= []) of
-                true -> al_car(R1);
-                false -> nil
-            end,
-            InstsVec = xa_air_list_to_vec(
-                case (is_list(R2) andalso R2 =/= []) of
-                    true -> al_car(R2);
-                    false -> nil
-                end
-            ),
-            Term = case (is_list(R3) andalso R3 =/= []) of
-                true -> al_car(R3);
-                false -> nil
-            end,
-            Battrs0 = al_car(R4),
-            Battrs = case (al_truthy(Loophdr) andalso (Bname =:= SelfTgt)) of
-                true -> al_cons("loop-header", Battrs0);
-                false -> Battrs0
-            end,
-            Blk = xa_air_mk_blk(BlkId, Bname, Bparams, InstsVec, Term, Battrs),
-            Nblkidx = al_put(Blkidx, Bname, BlkId),
-            InstN = al_len(InstsVec),
-            Sti = case (Bparams =:= nil orelse Bparams =:= []) of
-                true -> xa_air_l_reg_insts_vt(InstsVec, 0, InstN, BlkId, Valtbl, ValordRev, Vid);
-                false ->
-                    Stp = xa_air_l_reg_params_vt(Bparams, BlkId, Valtbl, ValordRev, Vid),
-                    xa_air_l_reg_insts_vt(InstsVec, 0, InstN, BlkId, al_car(Stp), al_car(al_cdr(Stp)), al_nth(2, Stp))
-            end,
-            xa_air_l_build_blks_loop(
-                al_cdr(RawBlks),
-                al_wrap((BlkId + 1)),
-                Loophdr,
-                SelfTgt,
-                al_cons(Blk, BlkAcc),
-                al_nth(0, Sti),
-                al_nth(1, Sti),
-                al_nth(2, Sti),
-                Nblkidx
-            )
-    end.
+    xa_air_l_build_blks_u(
+        RawBlks,
+        BlkId,
+        Loophdr,
+        SelfTgt,
+        BlkAcc,
+        nil,
+        BlkId,
+        nil,
+        0,
+        0,
+        nil,
+        nil,
+        nil,
+        case (al_len(Valtbl) =:= 0) of
+            true -> #{};
+            false -> xa_air_copy_to_umap(maps:keys(Valtbl), Valtbl, #{})
+        end,
+        ValordRev,
+        Vid,
+        case (al_len(Blkidx) =:= 0) of
+            true -> #{};
+            false -> xa_air_copy_to_umap(maps:keys(Blkidx), Blkidx, #{})
+        end
+    ).
 
 %% Populate an identity lexical environment and reserved-name set from a function's SSA parameter specs.
 xa_air_l_seed_param_env(Params, Env, Used) ->

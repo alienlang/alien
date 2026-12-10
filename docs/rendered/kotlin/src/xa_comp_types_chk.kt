@@ -1602,23 +1602,24 @@ fun xaGtypInferOne(fn: Any?, params: Any?, body: Any?, ptypes: Any?, sktmap: Any
     return Pair(inf, w1)
 }
 
-// Builds a symbol-keyed copy of `nset` mapping exact and lowercased symbols to canonical function names for fast lookup.
-fun xaGtypNameSymSet(names: Any?, nset: Any?, acc: Any?): Any? {
+// Builds a symbol-keyed copy of `nset` mapping exact and lowercased symbols to canonical function names via `!map`.
+// !unique: acc: !map, -> !map
+fun xaGtypNameSymSet(names: Any?, nset: Any?, acc: Map<Any?, Any?>): Map<Any?, Any?> {
     if (names == null) {
         return acc
     } else {
         val fn = names.first
         val low = stringDowncase(fn.toString())
         val canon = nset[low]
-        val a1 = (acc + (sym(fn) to canon))
-        val a2 = if (low == fn) a1 else (a1 + (sym(low) to canon))
-        return xaGtypNameSymSet(names.second, nset, a2)
+        val a1: Map<Any?, Any?> = (acc + (sym(fn) to canon)) // !unique
+        return xaGtypNameSymSet(names.second, nset, if (low == fn) a1 else (a1 + (sym(low) to canon)))
     }
 }
 
 // Caches non-self edges and case-insensitive self mentions in the original leaf order, using symbol-keyed O(1) lookup
-// to skip `string-downcase` on lowercase symbols.
-fun xaGtypBodyCallees(x: Any?, stk: Any?, nset: Any?, nsym: Any?, self: Any?, selfS: Any?, selfLs: Any?, seen: Any?, acc: Any?, selfr: Any?): Any? {
+// to skip `string-downcase` on lowercase symbols and in-place `!map` `seen`.
+// !unique: seen: !map
+fun xaGtypBodyCallees(x: Any?, stk: Any?, nset: Any?, nsym: Any?, self: Any?, selfS: Any?, selfLs: Any?, seen: Map<Any?, Any?>, acc: Any?, selfr: Any?): Any? {
     val hasTail = pairp(x)
     val hd = if (hasTail != null) x.first else x
     val tl = if (hasTail != null) x.second else null
@@ -1655,18 +1656,39 @@ fun xaGtypBodyCallees(x: Any?, stk: Any?, nset: Any?, nsym: Any?, self: Any?, se
                 else -> {
                     val r0 = nsym[hd]
                     if (r0 != null) {
-                        val add = !(xaSbHasP(r0, seen) != null)
+                        val add = !seen.containsKey(r0)
                         val a1 = if (add != null) Pair(r0, acc) else acc
-                        val sn1 = if (add != null) xaSbPut(r0, true, seen) else seen
                         when {
                             tl != null -> {
-                                return xaGtypBodyCallees(tl, stk, nset, nsym, self, selfS, selfLs, sn1, a1, selfr)
+                                return xaGtypBodyCallees(
+                                    tl,
+                                    stk,
+                                    nset,
+                                    nsym,
+                                    self,
+                                    selfS,
+                                    selfLs,
+                                    if (add != null) (seen + (r0 to true)) else seen,
+                                    a1,
+                                    selfr
+                                )
                             }
                             stk == null -> {
                                 return Pair(selfr, a1)
                             }
                             else -> {
-                                return xaGtypBodyCallees(stk.first, stk.second, nset, nsym, self, selfS, selfLs, sn1, a1, selfr)
+                                return xaGtypBodyCallees(
+                                    stk.first,
+                                    stk.second,
+                                    nset,
+                                    nsym,
+                                    self,
+                                    selfS,
+                                    selfLs,
+                                    if (add != null) (seen + (r0 to true)) else seen,
+                                    a1,
+                                    selfr
+                                )
                             }
                         }
                     } else {
@@ -1677,19 +1699,40 @@ fun xaGtypBodyCallees(x: Any?, stk: Any?, nset: Any?, nsym: Any?, self: Any?, se
                                 val k = stringDowncase(s)
                                 val isSelf = k == self
                                 val r = (!(isSelf != null) && nset[k] != null)
-                                val add = (r != null && !(xaSbHasP(r, seen) != null))
+                                val add = (r != null && !seen.containsKey(r))
                                 val a1 = if (add != null) Pair(r, acc) else acc
-                                val sn1 = if (add != null) xaSbPut(r, true, seen) else seen
                                 val s1 = (selfr != null || isSelf != null)
                                 when {
                                     tl != null -> {
-                                        return xaGtypBodyCallees(tl, stk, nset, nsym, self, selfS, selfLs, sn1, a1, s1)
+                                        return xaGtypBodyCallees(
+                                            tl,
+                                            stk,
+                                            nset,
+                                            nsym,
+                                            self,
+                                            selfS,
+                                            selfLs,
+                                            if (add != null) (seen + (r to true)) else seen,
+                                            a1,
+                                            s1
+                                        )
                                     }
                                     stk == null -> {
                                         return Pair(s1, a1)
                                     }
                                     else -> {
-                                        return xaGtypBodyCallees(stk.first, stk.second, nset, nsym, self, selfS, selfLs, sn1, a1, s1)
+                                        return xaGtypBodyCallees(
+                                            stk.first,
+                                            stk.second,
+                                            nset,
+                                            nsym,
+                                            self,
+                                            selfS,
+                                            selfLs,
+                                            if (add != null) (seen + (r to true)) else seen,
+                                            a1,
+                                            s1
+                                        )
                                     }
                                 }
                             }
@@ -1720,7 +1763,8 @@ fun xaGtypBodyCallees(x: Any?, stk: Any?, nset: Any?, nsym: Any?, self: Any?, se
 }
 
 // Keeps the original case-insensitive vertex mapping, including collisions with declared functions.
-fun xaGtypNameSet(names: Any?, acc: Any?): Any? {
+// !unique: acc: !map, -> !map
+fun xaGtypNameSet(names: Any?, acc: Map<Any?, Any?>): Map<Any?, Any?> {
     if (names == null) {
         return acc
     } else {
@@ -1758,14 +1802,15 @@ fun xaGtypInferNamesIdx(names: Any?, funs: Any?, gidx: Any?, acc: Any?): Any? {
 // Builds the forward dependency map and the self-mention set, retaining all vertices that can affect the old postorder.
 // A dependency on a declared function can still order inferred functions through its body; the reverse map is
 // rebuilt from `deps` by `xa-gtyp-rdeps-loop` only when a non-converged fixpoint needs it.
-fun xaGtypCallGraph(ns: Any?, nset: Any?, nsym: Any?, funs: Any?, deps: Any?, selfs: Any?): Any? {
+// !unique: deps: !map, selfs: !map
+fun xaGtypCallGraph(ns: Any?, nset: Any?, nsym: Any?, funs: Any?, deps: Map<Any?, Any?>, selfs: Map<Any?, Any?>): Any? {
     if (ns == null) {
         return Pair(deps, selfs)
     } else {
         val fn = ns.first
         val body = nth(3L, funs[fn])
         val low = stringDowncase(fn)
-        val rel = if (body != null) xaGtypBodyCallees(body, null, nset, nsym, low, sym(fn), sym(low), null, null, null) else null
+        val rel = if (body != null) xaGtypBodyCallees(body, null, nset, nsym, low, sym(fn), sym(low), emptyMap(), null, null) else null
         val cs = if (rel == null) null else rel.second
         return xaGtypCallGraph(
             ns.second,
@@ -1773,23 +1818,25 @@ fun xaGtypCallGraph(ns: Any?, nset: Any?, nsym: Any?, funs: Any?, deps: Any?, se
             nsym,
             funs,
             if (cs != null) (deps + (fn to cs)) else deps,
-            if (rel != null && rel.first != null) xaSbPut(fn, true, selfs) else selfs
+            if (rel != null && rel.first != null) (selfs + (fn to true)) else selfs
         )
     }
 }
 
 // Records `fn` as a caller of every callee in `cs` in the reverse call map.
-fun xaGtypAddCallers(cs: Any?, fn: Any?, rdeps: Any?): Any? {
+// !unique: rdeps: !map, -> !map
+fun xaGtypAddCallers(cs: Any?, fn: Any?, rdeps: Map<Any?, Any?>): Map<Any?, Any?> {
     if (cs == null) {
         return rdeps
     } else {
-        return xaGtypAddCallers(cs.second, fn, xaSbPut(cs.first, Pair(fn, xaSbGetVal(cs.first, rdeps)), rdeps))
+        return xaGtypAddCallers(cs.second, fn, (rdeps + (cs.first to Pair(fn, rdeps[cs.first]))))
     }
 }
 
 // Rebuilds the reverse call map from the forward `deps` of `xa-gtyp-call-graph`, visiting vertices `ns` in the same
 // order so every callee's caller list matches an eager build.
-fun xaGtypRdepsLoop(ns: Any?, deps: Any?, rdeps: Any?): Any? {
+// !unique: rdeps: !map, -> !map
+fun xaGtypRdepsLoop(ns: Any?, deps: Any?, rdeps: Map<Any?, Any?>): Map<Any?, Any?> {
     if (ns == null) {
         return rdeps
     } else {
@@ -1798,7 +1845,8 @@ fun xaGtypRdepsLoop(ns: Any?, deps: Any?, rdeps: Any?): Any? {
 }
 
 // Marks the exact names to retain after touring the full dependency graph.
-fun xaGtypNameSetExact(names: Any?, acc: Any?): Any? {
+// !unique: acc: !map, -> !map
+fun xaGtypNameSetExact(names: Any?, acc: Map<Any?, Any?>): Map<Any?, Any?> {
     if (names == null) {
         return acc
     } else {
@@ -1807,7 +1855,8 @@ fun xaGtypNameSetExact(names: Any?, acc: Any?): Any? {
 }
 
 // Explicit-stack DFS in the original edge order, yielding only vertices with an inference step.
-fun xaGtypTopoLoop(todo: Any?, stk: Any?, deps: Any?, seen: Any?, active: Any?, acc: Any?): Any? {
+// !unique: seen: !map
+fun xaGtypTopoLoop(todo: Any?, stk: Any?, deps: Any?, seen: Map<Any?, Any?>, active: Any?, acc: Any?): Any? {
     when {
         pairp(stk) -> {
             val fr = stk.first
@@ -1889,7 +1938,7 @@ fun xaGtypWidenDeps(work: Any?, rdeps: Any?, grtbl: Any?, seen: Any?): Any? {
 // Rounds re-infer only stale functions unless `full`. Returns `(grtbl . w)`.
 fun xaGtypInferFix(names: Any?, funs: Any?, ft2: Any?, st0: Any?, hasGen: Any?, msets: Any?, selfs: Any?, grtbl: Any?, wlim: Any?, w: Any?, left: Any?, cgnames: Any?, deps: Any?, chg: Any?, full: Any?, clk: Any?, itm: Any?, ctm: Any?): Any? {
     if (left <= 0L) {
-        return Pair(xaGtypWidenDeps(chg, xaGtypRdepsLoop(cgnames, deps, null), grtbl, null), w)
+        return Pair(xaGtypWidenDeps(chg, xaGtypRdepsLoop(cgnames, deps, emptyMap()), grtbl, null), w)
     } else {
         val r = xaGtypInferRound(
             names, funs, ft2, st0, hasGen, msets, selfs, grtbl, wlim, w, null, full,
@@ -2294,7 +2343,7 @@ fun xaGtypInferMod(names: Any?, eligible: Any?, funs: Any?, ft2: Any?, st0: Any?
     val nset = xaGtypNameSet(names, emptyMap())
     val nsym = xaGtypNameSymSet(names, nset, emptyMap())
     val nn = names.size
-    val cg = xaGtypCallGraph(names, nset, nsym, funs, emptyMap(), null)
+    val cg = xaGtypCallGraph(names, nset, nsym, funs, emptyMap(), emptyMap())
     val deps = cg.first
     val selfs = cg.second
     val full = (wlim != null || !(nset.size == nn))

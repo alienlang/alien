@@ -1952,7 +1952,7 @@ function xaBeX64NzcRefs(stk, m) {
   }
 }
 
-/** Pushes every instruction and terminator of blocks i..n-1 onto acc, the worklist xa-be-x64-nzc-refs scans. */
+/** Pushes every instruction's and terminator's args of blocks i..n-1 onto acc, the worklist xa-be-x64-nzc-refs scans. */
 // local
 function xaBeX64NzcAllForms(blks, i, n, acc) {
   if ((i >= n)) {
@@ -1960,18 +1960,18 @@ function xaBeX64NzcAllForms(blks, i, n, acc) {
   } else {
     const b = xaAirVBlkAt(blks, i);
     const insts = xaAirBlkInsts(b);
-    const acc1 = xaBeX64NzcInstsForms(insts, 0n, xaAirVNinsts(insts), cons(xaAirBlkTerm(b), acc));
-    return xaBeX64NzcAllForms(blks, al_wrap((i + 1n)), n, acc1);
+    const tm = xaAirBlkTerm(b);
+    return xaBeX64NzcAllForms(blks, al_wrap((i + 1n)), n, xaBeX64NzcInstsForms(insts, 0n, xaAirVNinsts(insts), ((tm === null) ? acc : cons(xaAirTermArgs(tm), acc))));
   }
 }
 
-/** Pushes the instructions i..n-1 of one block onto acc. */
+/** Pushes the operand lists of instructions i..n-1 of one block onto acc. */
 // local
 function xaBeX64NzcInstsForms(insts, i, n, acc) {
   if ((i >= n)) {
     return acc;
   } else {
-    return xaBeX64NzcInstsForms(insts, al_wrap((i + 1n)), n, cons(xaAirVInstAt(insts, i), acc));
+    return xaBeX64NzcInstsForms(insts, al_wrap((i + 1n)), n, cons(xaAirInstArgs(xaAirVInstAt(insts, i)), acc));
   }
 }
 
@@ -2129,10 +2129,10 @@ function xaBeX64NzcScan(insts, i, n, v, k, vFixP, nzs, res) {
 // local
 function xaBeX64NzcBlk(blks, i, defs, refs, valtbl, entry, res) {
   const tm = xaAirBlkTerm(xaAirVBlkAt(blks, i));
-  const targs = (pairp(tm) ? xaAirTermArgs(tm) : null);
+  const targs = ((!(tm === null)) ? xaAirTermArgs(tm) : null);
   const c = (pairp(targs) ? head(targs) : null);
   const cdef = (
-    (pairp(tm) &&
+    ((!(tm === null)) &&
       al_equal(al_str(xaAirTermOp(tm)), "br") &&
       al_eq(xaAirVOpTag(c), sym("var")) &&
       defs.has(xaAirVOpArg1(c)))
@@ -2508,6 +2508,7 @@ function xaBeX64EmitRmw(e, ctx, st) {
 }
 
 /** Map each block id to the ids of its distinct CFG predecessors (terminator and `h.catch.enter` successors). */
+/** @param {ReadonlyMap<unknown, unknown>} acc @unique acc: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
 function xaBeX64PredSets(blks, b, nb, bmap, acc) {
   if ((b >= nb)) {
     return acc;
@@ -2517,21 +2518,23 @@ function xaBeX64PredSets(blks, b, nb, bmap, acc) {
 }
 
 /** Record block `b` as a predecessor of every successor id in `ss`. */
+/** @param {ReadonlyMap<unknown, unknown>} acc @unique acc: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
 function xaBeX64PredAdd(b, ss, acc) {
   if ((ss === null)) {
     return acc;
   } else {
-    return xaBeX64PredAdd(b, tail(ss), mapPut(acc, head(ss), cons(b, (acc.has(head(ss)) ? (acc.get(head(ss)) ?? null) : null))));
+    return xaBeX64PredAdd(b, tail(ss), mapPut(acc, head(ss), cons(b, (acc.get(head(ss)) ?? null))));
   }
 }
 
-/**
- * Layout align map with every block whose only predecessor is the block laid out right before it marked `'ft`: such a
- * block (an unrolled loop copy chained by fallthrough) is never a branch target from elsewhere, so the align16 padding
- * xa-be-x64-lower-blks-loop gives loop headers would only execute nops on every iteration.
- */
+/** Layout align map with fallthrough-only blocks marked `'ft`; skipped when no non-entry block is a loop header. */
 function xaBeX64FtAlignM(ord, blks, bmap, alignM) {
-  return xaBeX64FtAlignLoop(ord, null, xaBeX64PredSets(blks, 0n, xaAirVNblks(blks), bmap, new Map()), alignM);
+  const nb = xaAirVNblks(blks);
+  if (((nb <= 1n) || (!(al_truthy(xaBeX64BlksHasLhP(blks, 1n, nb)))))) {
+    return alignM;
+  } else {
+    return xaBeX64FtAlignLoop(ord, null, xaBeX64PredSets(blks, 0n, nb, bmap, new Map()), alignM);
+  }
 }
 
 /** Walk the layout order `ord` (previous block id `prev`) marking fallthrough-only blocks with no align record. */

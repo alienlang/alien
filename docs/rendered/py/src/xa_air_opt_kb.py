@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 240 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 242 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2570,8 +2570,32 @@ def xa_air_opt_ci64_rep_p(ks, cnt_m):
     else:
         return xa_air_opt_ci64_rep_p(tail(ks), cnt_m)
 
+# Zero-alloc pre-check: true when `insts` contains at least 2 non-imm32 `imm-i` operands (needed for intra-block CSE).
+# local
+def xa_air_opt_ci64_has2_p(insts: list[Any], i: int, n: int, seen: int) -> bool:
+    if (seen >= 2):
+        return True
+    elif (i >= n):
+        return None
+    else:
+        args = xa_air_inst_args(al_vec_ref(insts, i))
+        s1 = (
+            al_wrap((seen + al_wrap(((1 if al_truthy(xa_air_opt_ci64_big_imm_p(head(args))) else 0) + (1 if al_truthy(xa_air_opt_ci64_big_imm_p(head(tail(args)))) else 0)))))
+            if (pairp(args) and pairp(tail(args)) and (tail(tail(args)) is None))
+            else seen
+        )
+        return xa_air_opt_ci64_has2_p(insts, al_wrap((i + 1)), n, s1)
+
+# Copies unchanged blocks `0..end-1` in reverse onto `acc` on the first edited block in `xa-air-opt-ci64-blks`.
+# local
+def xa_air_opt_ci64_blk_pfx(blocks: list[Any], i: int, end: int, acc):
+    if (i >= end):
+        return acc
+    else:
+        return xa_air_opt_ci64_blk_pfx(blocks, al_wrap((i + 1)), end, cons(al_vec_ref(blocks, i), acc))
+
 # Walks blocks `b..nb-1` materializing the non-imm32 `imm-i` constants repeated within one barrier-free run of a
-# block (xa-air-opt-ci64-runs), after a whole-block count rules out the blocks without a repeated constant.
+# block (xa-air-opt-ci64-runs), skipping map/list allocations on blocks without at least two big immediates.
 # local
 def xa_air_opt_ci64_blks(blocks: list[Any], b: int, nb: int, valtbl, id, acc, chg):
     if (b >= nb):
@@ -2582,7 +2606,7 @@ def xa_air_opt_ci64_blks(blocks: list[Any], b: int, nb: int, valtbl, id, acc, ch
         ni = al_len(insts)
         r = (
             None
-            if (ni < 2)
+            if ((ni < 2) or (not al_truthy(xa_air_opt_ci64_has2_p(insts, 0, ni, 0))))
             else (
                 lambda cr:
                     (
@@ -2593,8 +2617,9 @@ def xa_air_opt_ci64_blks(blocks: list[Any], b: int, nb: int, valtbl, id, acc, ch
             )(xa_air_opt_ci64_count(insts, 0, ni, valtbl, {}, None))
         )
         if ((r is None) or (not al_truthy(nth(2, r)))):
-            return xa_air_opt_ci64_blks(blocks, al_wrap((b + 1)), nb, valtbl, (id if (r is None) else nth(1, r)), cons(blk, acc), chg)
+            return xa_air_opt_ci64_blks(blocks, al_wrap((b + 1)), nb, valtbl, (id if (r is None) else nth(1, r)), (cons(blk, acc) if al_truthy(chg) else acc), chg)
         else:
+            pfx = (acc if al_truthy(chg) else xa_air_opt_ci64_blk_pfx(blocks, 0, b, None))
             return xa_air_opt_ci64_blks(blocks, al_wrap((b + 1)), nb, valtbl, nth(1, r), cons(
                 xa_air_mk_blk(
                     b,
@@ -2604,7 +2629,7 @@ def xa_air_opt_ci64_blks(blocks: list[Any], b: int, nb: int, valtbl, id, acc, ch
                     xa_air_blk_term(blk),
                     xa_air_blk_attrs(blk)
                 ),
-                acc
+                pfx
             ), True)
 
 # Intra-block CSE for non-imm32 64-bit `imm-i` constants repeated between two calls or safepoints (max 2 per run,
@@ -3755,7 +3780,7 @@ def xa_air_opt_kb_sp_refs1(xs, acc):
 # Successor names of a finished block `(name params insts term attrs)`: its terminator's and instructions' block refs.
 def xa_air_opt_kb_sp_succs(fblk):
     term = nth(3, fblk)
-    return xa_air_opt_kb_sp_inst_refs(nth(2, fblk), (xa_air_opt_kb_sp_refs(xa_air_term_args(term), None) if pairp(term) else None))
+    return xa_air_opt_kb_sp_inst_refs(nth(2, fblk), (xa_air_opt_kb_sp_refs(xa_air_term_args(term), None) if (not (term is None)) else None))
 
 # Block refs of every instruction operand list in `insts`, prepended to `acc`.
 def xa_air_opt_kb_sp_inst_refs(insts, acc):

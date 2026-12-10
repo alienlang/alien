@@ -981,18 +981,19 @@
        (xa-be-x64-nzc-refs (cons (cdr (cdr (car stk))) (cdr stk)) (put m nm (fx+ (if (has m nm) (get m nm) 0) 1)))))
     (t (xa-be-x64-nzc-refs (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) m))))
 
-;; Pushes every instruction and terminator of blocks i..n-1 onto acc, the worklist xa-be-x64-nzc-refs scans.
+;; Pushes every instruction's and terminator's args of blocks i..n-1 onto acc, the worklist xa-be-x64-nzc-refs scans.
 (def- xa-be-x64-nzc-all-forms (blks i n acc)
   (if (fx>= i n)
     acc
     (let* ((b (xa-air-v-blk-at blks i))
            (insts (xa-air-blk-insts b))
-           (acc1 (xa-be-x64-nzc-insts-forms insts 0 (xa-air-v-ninsts insts) (cons (xa-air-blk-term b) acc))))
-      (xa-be-x64-nzc-all-forms blks (fx+ i 1) n acc1))))
+           (tm (xa-air-blk-term b)))
+      (xa-be-x64-nzc-all-forms blks (fx+ i 1) n
+        (xa-be-x64-nzc-insts-forms insts 0 (xa-air-v-ninsts insts) (if (null tm) acc (cons (xa-air-term-args tm) acc)))))))
 
-;; Pushes the instructions i..n-1 of one block onto acc.
+;; Pushes the operand lists of instructions i..n-1 of one block onto acc.
 (def- xa-be-x64-nzc-insts-forms (insts i n acc)
-  (if (fx>= i n) acc (xa-be-x64-nzc-insts-forms insts (fx+ i 1) n (cons (xa-air-v-inst-at insts i) acc))))
+  (if (fx>= i n) acc (xa-be-x64-nzc-insts-forms insts (fx+ i 1) n (cons (xa-air-inst-args (xa-air-v-inst-at insts i)) acc))))
 
 ;; Maps every single-destination instruction's SSA name to that instruction (AIR-L defines each name once).
 (def- xa-be-x64-nzc-defs (blks i n m)
@@ -1078,9 +1079,9 @@
 ;; the entry block, is not the other arm too, and has exactly one incoming reference (this branch).
 (def- xa-be-x64-nzc-blk (blks i defs refs valtbl entry res)
   (let* ((tm (xa-air-blk-term (xa-air-v-blk-at blks i)))
-         (targs (if (pairp tm) (xa-air-term-args tm) nil))
+         (targs (if (not (null tm)) (xa-air-term-args tm) nil))
          (c (if (pairp targs) (car targs) nil))
-         (cdef (if (and (pairp tm) (equal (str (xa-air-term-op tm)) "br") (eq (xa-air-v-op-tag c) 'var)
+         (cdef (if (and (not (null tm)) (equal (str (xa-air-term-op tm)) "br") (eq (xa-air-v-op-tag c) 'var)
                         (has defs (xa-air-v-op-arg1 c)))
                  (get defs (xa-air-v-op-arg1 c))
                  nil))
@@ -1283,23 +1284,19 @@
         (xa-be-x64-emit (list 190 (nth 0 e) (nth 1 e) 11 0 (nth 3 e)))))))
 
 ;; Map each block id to the ids of its distinct CFG predecessors (terminator and `h.catch.enter` successors).
-(def xa-be-x64-pred-sets (blks b nb bmap acc)
-  (if (fx>= b nb)
-    acc
-    (xa-be-x64-pred-sets blks (fx+ b 1) nb bmap
-      (xa-be-x64-pred-add b (xa-air-opt-blk-succs (xa-air-v-blk-at blks b) bmap) acc))))
+(def xa-be-x64-pred-sets (blks b nb bmap (acc !map)) -> !map
+  (if (fx>= b nb) acc (xa-be-x64-pred-sets blks (fx+ b 1) nb bmap (xa-be-x64-pred-add b (xa-air-opt-blk-succs (xa-air-v-blk-at blks b) bmap) acc))))
 
 ;; Record block `b` as a predecessor of every successor id in `ss`.
-(def xa-be-x64-pred-add (b ss acc)
-  (if (null ss)
-    acc
-    (xa-be-x64-pred-add b (cdr ss) (put acc (car ss) (cons b (if (has acc (car ss)) (get acc (car ss)) nil))))))
+(def xa-be-x64-pred-add (b ss (acc !map)) -> !map
+  (if (null ss) acc (xa-be-x64-pred-add b (cdr ss) (put acc (car ss) (cons b (get acc (car ss)))))))
 
-;; Layout align map with every block whose only predecessor is the block laid out right before it marked `'ft`: such a
-;; block (an unrolled loop copy chained by fallthrough) is never a branch target from elsewhere, so the align16 padding
-;; xa-be-x64-lower-blks-loop gives loop headers would only execute nops on every iteration.
+;; Layout align map with fallthrough-only blocks marked `'ft`; skipped when no non-entry block is a loop header.
 (def xa-be-x64-ft-align-m (ord blks bmap align-m)
-  (xa-be-x64-ft-align-loop ord nil (xa-be-x64-pred-sets blks 0 (xa-air-v-nblks blks) bmap (map)) align-m))
+  (let ((nb (xa-air-v-nblks blks)))
+    (if (or (fx<= nb 1) (not (xa-be-x64-blks-has-lh-p blks 1 nb)))
+      align-m
+      (xa-be-x64-ft-align-loop ord nil (xa-be-x64-pred-sets blks 0 nb bmap (map)) align-m))))
 
 ;; Walk the layout order `ord` (previous block id `prev`) marking fallthrough-only blocks with no align record.
 (def xa-be-x64-ft-align-loop (ord prev pc align-m)

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 240 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 242 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2939,9 +2939,37 @@ function xaAirOptCi64RepP(ks: unknown, cntM: unknown): unknown {
   }
 }
 
+/** Zero-alloc pre-check: true when `insts` contains at least 2 non-imm32 `imm-i` operands (needed for intra-block CSE). */
+// local
+function xaAirOptCi64Has2P(insts: readonly unknown[], i: bigint, n: bigint, seen: bigint): boolean {
+  if ((seen >= 2n)) {
+    return true;
+  } else if ((i >= n)) {
+    return null;
+  } else {
+    const args = xaAirInstArgs(al_vec_ref(insts, i));
+    const s1 = (
+      (pairp(args) && pairp(tail(args)) && (tail(tail(args)) === null))
+        ? al_wrap((seen + al_wrap(((al_truthy(xaAirOptCi64BigImmP(head(args))) ? 1n : 0n) + (al_truthy(xaAirOptCi64BigImmP(head(tail(args)))) ? 1n : 0n)))))
+        : seen
+    );
+    return xaAirOptCi64Has2P(insts, al_wrap((i + 1n)), n, s1);
+  }
+}
+
+/** Copies unchanged blocks `0..end-1` in reverse onto `acc` on the first edited block in `xa-air-opt-ci64-blks`. */
+// local
+function xaAirOptCi64BlkPfx(blocks: readonly unknown[], i: bigint, end: bigint, acc: unknown): unknown {
+  if ((i >= end)) {
+    return acc;
+  } else {
+    return xaAirOptCi64BlkPfx(blocks, al_wrap((i + 1n)), end, cons(al_vec_ref(blocks, i), acc));
+  }
+}
+
 /**
  * Walks blocks `b..nb-1` materializing the non-imm32 `imm-i` constants repeated within one barrier-free run of a
- * block (xa-air-opt-ci64-runs), after a whole-block count rules out the blocks without a repeated constant.
+ * block (xa-air-opt-ci64-runs), skipping map/list allocations on blocks without at least two big immediates.
  */
 // local
 function xaAirOptCi64Blks(blocks: readonly unknown[], b: bigint, nb: bigint, valtbl: unknown, id: unknown, acc: unknown, chg: unknown): unknown {
@@ -2952,7 +2980,7 @@ function xaAirOptCi64Blks(blocks: readonly unknown[], b: bigint, nb: bigint, val
     const insts = xaAirBlkInsts(blk);
     const ni = al_len(insts);
     const r = (
-      (ni < 2n)
+      ((ni < 2n) || (!(al_truthy(xaAirOptCi64Has2P(insts, 0n, ni, 0n)))))
         ? null
         : (() => {
           const cr = xaAirOptCi64Count(insts, 0n, ni, valtbl, new Map(), null);
@@ -2964,8 +2992,9 @@ function xaAirOptCi64Blks(blocks: readonly unknown[], b: bigint, nb: bigint, val
         })()
     );
     if (((r === null) || (!(al_truthy(nth(2n, r)))))) {
-      return xaAirOptCi64Blks(blocks, al_wrap((b + 1n)), nb, valtbl, ((r === null) ? id : nth(1n, r)), cons(blk, acc), chg);
+      return xaAirOptCi64Blks(blocks, al_wrap((b + 1n)), nb, valtbl, ((r === null) ? id : nth(1n, r)), (al_truthy(chg) ? cons(blk, acc) : acc), chg);
     } else {
+      const pfx = (al_truthy(chg) ? acc : xaAirOptCi64BlkPfx(blocks, 0n, b, null));
       return xaAirOptCi64Blks(blocks, al_wrap((b + 1n)), nb, valtbl, nth(1n, r), cons(
         xaAirMkBlk(
           b,
@@ -2975,7 +3004,7 @@ function xaAirOptCi64Blks(blocks: readonly unknown[], b: bigint, nb: bigint, val
           xaAirBlkTerm(blk),
           xaAirBlkAttrs(blk)
         ),
-        acc
+        pfx
       ), true);
     }
   }
@@ -4293,7 +4322,7 @@ export function xaAirOptKbSpRefs1(xs: unknown, acc: unknown): unknown {
 /** Successor names of a finished block `(name params insts term attrs)`: its terminator's and instructions' block refs. */
 export function xaAirOptKbSpSuccs(fblk: unknown): unknown {
   const term = nth(3n, fblk);
-  return xaAirOptKbSpInstRefs(nth(2n, fblk), (pairp(term) ? xaAirOptKbSpRefs(xaAirTermArgs(term), null) : null));
+  return xaAirOptKbSpInstRefs(nth(2n, fblk), ((!(term === null)) ? xaAirOptKbSpRefs(xaAirTermArgs(term), null) : null));
 }
 
 /** Block refs of every instruction operand list in `insts`, prepended to `acc`. */

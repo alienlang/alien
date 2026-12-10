@@ -329,16 +329,18 @@
 
 ;; Instruction `ins` stamped with the current position of debug slot `d` when it has no `src` yet.
 (def xa-dws-l-stamp (ins d)
-  (if (or (not (pairp ins)) (not (eq (car ins) 'air-inst)) (null (at d 0)) (not (null (xa-air-inst-src ins))))
-    ins
-    (xa-air-mk-inst (xa-air-inst-dsts ins) (xa-air-inst-op ins) (xa-air-inst-args ins) (xa-air-inst-facts ins)
-      (at d 0) (xa-air-inst-attrs ins))))
+  (let ((is-inst (if (vecp ins) (eq (vec-ref ins 0) 'air-inst) (and (pairp ins) (eq (car ins) 'air-inst)))))
+    (if (or (not is-inst) (null (at d 0)) (not (null (xa-air-inst-src ins))))
+      ins
+      (xa-air-mk-inst (xa-air-inst-dsts ins) (xa-air-inst-op ins) (xa-air-inst-args ins) (xa-air-inst-facts ins)
+        (at d 0) (xa-air-inst-attrs ins)))))
 
 ;; Terminator `term` stamped with the current position of debug slot `d` when it has no `src` yet.
 (def xa-dws-l-stamp-term (term d)
-  (if (or (not (pairp term)) (not (eq (car term) 'air-term)) (null (at d 0)) (not (null (xa-air-term-src term))))
-    term
-    (xa-air-mk-term (xa-air-term-op term) (xa-air-term-args term) (at d 0) (xa-air-term-attrs term))))
+  (let ((is-term (if (vecp term) (eq (vec-ref term 0) 'air-term) (and (pairp term) (eq (car term) 'air-term)))))
+    (if (or (not is-term) (null (at d 0)) (not (null (xa-air-term-src term))))
+      term
+      (xa-air-mk-term (xa-air-term-op term) (xa-air-term-args term) (at d 0) (xa-air-term-attrs term)))))
 
 ;; ---------------------------------------------------------------------------
 ;; x86-64: final instructions -> source positions

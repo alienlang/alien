@@ -973,18 +973,12 @@ func xaAirOptHFactsInsts(insts []any, i int64, n int64, fm any, chkM any, condM 
 		orig := alVecRef(insts, i)
 		ins0 := func() any { if (alLen(subst) == 0) { return orig }; return xaAirOptSubstInst(orig, subst) }()
 		subChg := (!(alEq(ins0, orig)))
-		ia := func() any { if pairp(ins0) { return alTail(ins0) }; return nil }()
-		dsts := func() any { if pairp(ia) { return alHead(ia) }; return nil }()
-		ib := func() any { if pairp(ia) { return alTail(ia) }; return nil }()
-		op := func() any { if pairp(ib) { return alHead(ib) }; return nil }()
-		ic := func() any { if pairp(ib) { return alTail(ib) }; return nil }()
-		args := func() any { if pairp(ic) { return alHead(ic) }; return nil }()
-		id := func() any { if pairp(ic) { return alTail(ic) }; return nil }()
-		facts0 := func() any { if pairp(id) { return alHead(id) }; return nil }()
-		ie := func() any { if pairp(id) { return alTail(id) }; return nil }()
-		isrc := func() any { if pairp(ie) { return alHead(ie) }; return nil }()
-		ig := func() any { if pairp(ie) { return alTail(ie) }; return nil }()
-		attrs := func() any { if pairp(ig) { return alHead(ig) }; return nil }()
+		dsts := xaAirInstDsts(ins0)
+		op := xaAirInstOp(ins0)
+		args := xaAirInstArgs(ins0)
+		facts0 := xaAirInstFacts(ins0)
+		isrc := xaAirInstSrc(ins0)
+		attrs := xaAirInstAttrs(ins0)
 		opstr := func() any { if stringp(op) { return op }; return alStr(op) }()
 		d0 := func() any { if pairp(dsts) { return xaAirVDstName(alHead(dsts)) }; return nil }()
 		isCe := ((hasCe == nil) && alEqual(opstr, "h.catch.enter"))
@@ -1752,23 +1746,18 @@ func xaAirOptHDecidedSucc(term any, condM any) any {
 // reusable check results still intersect every CFG predecessor, as they must dominate until cfold drops dead edges.
 // A single snapshot per block contains exit facts, checks, integer metadata and the optional pre-catch state.
 // local
-func xaAirOptHFactsRpoLoop(rpo any, blocks []any, predsM any, inEdgesM any, rpoNum any, idom any, lhPfacts any, exitM any, condM any, carcdrM any, subst any, blksM any, liveM any) any {
+// !unique: blksM: !map
+func xaAirOptHFactsRpoLoop(rpo any, blocks []any, predsM any, inEdgesM any, rpoNum any, idom any, lhPfacts any, exitM any, condM any, carcdrM any, subst any, blksM map[any]any, liveM any) any {
 	if (rpo == nil) {
 		return []any{subst, blksM}
 	} else {
 		b := alHead(rpo)
 		blk := alVecRef(blocks, b)
-		ba := func() any { if pairp(blk) { return alTail(blk) }; return nil }()
-		bb := func() any { if pairp(ba) { return alTail(ba) }; return nil }()
-		bname := func() any { if pairp(bb) { return alHead(bb) }; return nil }()
-		bc := func() any { if pairp(bb) { return alTail(bb) }; return nil }()
-		bparams0 := func() any { if pairp(bc) { return alHead(bc) }; return nil }()
-		bd := func() any { if pairp(bc) { return alTail(bc) }; return nil }()
-		insts := func() any { if pairp(bd) { return alHead(bd) }; return nil }()
-		be := func() any { if pairp(bd) { return alTail(bd) }; return nil }()
-		term0 := func() any { if pairp(be) { return alHead(be) }; return nil }()
-		bf := func() any { if pairp(be) { return alTail(be) }; return nil }()
-		battrs := func() any { if pairp(bf) { return alHead(bf) }; return nil }()
+		bname := xaAirBlkName(blk)
+		bparams0 := xaAirBlkParams(blk)
+		insts := xaAirBlkInsts(blk)
+		term0 := xaAirBlkTerm(blk)
+		battrs := xaAirBlkAttrs(blk)
 		lpm := func() any { if (lhPfacts == nil) { return nil }; return alGet(lhPfacts, b) }()
 		ap := func() any { if ((lpm == nil) || (bparams0 == nil)) { return alCons(bparams0, nil) }; return xaAirOptHAttachParamFacts(bparams0, lpm, nil, nil) }()
 		bparams := alHead(ap)
@@ -1888,7 +1877,6 @@ func xaAirOptHFactsRpoLoop(rpo any, blocks []any, predsM any, inEdgesM any, rpoN
 		ncarcdr := alHead(alTail(ir10))
 		nterm := xaAirOptSubstTerm(term0, nsubst)
 		bchg := alOr(pchg, func() any { return alOr(ichg, func() any { return (!(alEq(nterm, term0))) }) })
-		nblksM := func() any { if alTruthy(bchg) { return alPut(blksM, b, xaAirMkBlk(b, bname, bparams, ninsts, nterm, battrs)) }; return blksM }()
 		nlive := func() any {
 			if alTruthy(deadP) {
 				return alPut(liveM, b, alSym("none"))
@@ -1919,7 +1907,7 @@ func xaAirOptHFactsRpoLoop(rpo any, blocks []any, predsM any, inEdgesM any, rpoN
 			ncond,
 			ncarcdr,
 			nsubst,
-			nblksM,
+			func() any { if alTruthy(bchg) { return alPut(blksM, b, xaAirMkBlk(b, bname, bparams, ninsts, nterm, battrs)) }; return blksM }(),
 			nlive,
 		)
 	}
@@ -1941,8 +1929,9 @@ func xaAirOptHMergeBlks(blocks any, b any, nb any, blksM any, acc any) any {
 	}
 }
 
-// Builds succs, preds, and in-edges for AIR-H facts, skipping instruction scans when no handler block exists.
-func xaAirOptHCfgLoop(blocks any, b any, nb any, blkidx any, hasHnd any, succsM any, predsM any, inEdgesM any) any {
+// Builds succs, preds, and in-edges for AIR-H facts using in-place `!map`s, skipping instruction scans without handlers.
+// !unique: succsM: !map, predsM: !map, inEdgesM: !map
+func xaAirOptHCfgLoop(blocks any, b any, nb any, blkidx any, hasHnd any, succsM map[any]any, predsM map[any]any, inEdgesM map[any]any) any {
 	if (b >= nb) {
 		return []any{succsM, predsM, inEdgesM}
 	} else {
@@ -1966,8 +1955,8 @@ func xaAirOptHCfgLoop(blocks any, b any, nb any, blkidx any, hasHnd any, succsM 
 			blkidx,
 			hasHnd,
 			alPut(succsM, b, succs),
-			xaAirVAddPreds(b, succs, predsM),
-			xaAirVAddInEdges(b, alledges, inEdgesM),
+			xaAirOptAddPredsU(b, succs, predsM),
+			xaAirOptAddInEdgesU(b, alledges, inEdgesM),
 		)
 	}
 }
@@ -2047,7 +2036,7 @@ func xaAirOptHFactsMulti(blocks any, blkidx any, nb int64) any {
 	predsM := nth(1, hcfg)
 	inEdgesM := nth(2, hcfg)
 	hasLoop := xaAirOptHAnyBackedgeP(rpo, predsM, rpoNum)
-	idom := func() any { if alTruthy(hasLoop) { return xaAirVComputeIdomLoop(rpo, predsM, alPut(map[any]any{}, 0, 0), xaAirOptRnMap(rpo, rpoNum)) }; return map[any]any{} }()
+	idom := func() any { if alTruthy(hasLoop) { return func() any { if i64Vecp(rpoNum) { return xaAirOptIdomDense(rpo, predsM, nb, rpoNum) }; return xaAirVComputeIdomLoop(rpo, predsM, alPut(map[any]any{}, 0, 0), xaAirOptRnMap(rpo, rpoNum)) }() }; return map[any]any{} }()
 	lhs := func() any { if alTruthy(hasLoop) { return xaAirOptHFindLhBparams(rpo, blocks, predsM, inEdgesM, rpoNum, nil) }; return nil }()
 	lhPfacts := func() any { if (lhs == nil) { return nil }; return xaAirOptHLhFixpoint(lhs, rpo, blocks, predsM, inEdgesM, rpoNum, idom, map[any]any{}, 3) }()
 	allVis := (xaAirOptRnCount(rpoNum) == nb)
@@ -2266,18 +2255,12 @@ func xaAirOptHCfoldInsts(insts any, i any, n any, cvalM any, cb1M any, acc any, 
 		}
 	} else {
 		ins := alVecRef(insts, i)
-		ia := func() any { if pairp(ins) { return alTail(ins) }; return nil }()
-		dsts := func() any { if pairp(ia) { return alHead(ia) }; return nil }()
-		ib := func() any { if pairp(ia) { return alTail(ia) }; return nil }()
-		op := func() any { if pairp(ib) { return alHead(ib) }; return nil }()
-		ic := func() any { if pairp(ib) { return alTail(ib) }; return nil }()
-		args := func() any { if pairp(ic) { return alHead(ic) }; return nil }()
-		id := func() any { if pairp(ic) { return alTail(ic) }; return nil }()
-		facts := func() any { if pairp(id) { return alHead(id) }; return nil }()
-		ie := func() any { if pairp(id) { return alTail(id) }; return nil }()
-		src := func() any { if pairp(ie) { return alHead(ie) }; return nil }()
-		ig := func() any { if pairp(ie) { return alTail(ie) }; return nil }()
-		attrs := func() any { if pairp(ig) { return alHead(ig) }; return nil }()
+		dsts := xaAirInstDsts(ins)
+		op := xaAirInstOp(ins)
+		args := xaAirInstArgs(ins)
+		facts := xaAirInstFacts(ins)
+		src := xaAirInstSrc(ins)
+		attrs := xaAirInstAttrs(ins)
 		opstr := func() any { if stringp(op) { return op }; return alStr(op) }()
 		d0 := func() any { if pairp(dsts) { return xaAirVDstName(alHead(dsts)) }; return nil }()
 		if (alEqual(opstr, "h.const") && stringp(d0) && pairp(args)) {
@@ -4004,7 +3987,8 @@ func xaAirOptHFnSlotFixVisitBlks(blocks any, b any, nb any, valtbl any, fnFixMap
 }
 
 // Seeds GFP with all-true booleans for every local fn with at least one return.
-func xaAirOptHFnSlotFixInit(funcs any, acc any) any {
+// !unique: acc: !map, -> !map
+func xaAirOptHFnSlotFixInit(funcs any, acc map[any]any) map[any]any {
 	if (funcs == nil) {
 		return acc
 	} else {
@@ -4018,7 +4002,8 @@ func xaAirOptHFnSlotFixInit(funcs any, acc any) any {
 }
 
 // One GFP sweep: recomputes every fn's per-slot fix bool list using `prev-map` for tailcall lookups.
-func xaAirOptHFnSlotFixIter(funcs any, acc any, chg any, prevMap any) any {
+// !unique: acc: !map
+func xaAirOptHFnSlotFixIter(funcs any, acc map[any]any, chg any, prevMap any) any {
 	if (funcs == nil) {
 		return alCons(acc, chg)
 	} else {
@@ -4810,7 +4795,7 @@ func xaAirOptHInlineLocalFns(funcs any, dataKinds any) any {
 	} else {
 		devirtFns := xaAirOptHTcDevirtFnsLoop(funcs, funcs, candMap, nil, nil)
 		candMap2 := func() any { if alEq(devirtFns, funcs) { return candMap }; return xaAirOptHInlineUpdateCands(funcs, devirtFns, dataKinds, retsMap, candMap) }()
-		fixM1 := xaAirOptHFnSlotFixBuild(devirtFns)
+		fixM1 := func() any { if alTruthy(xaAirOptHMvCandsP(mapKeys(candMap2), candMap2)) { return xaAirOptHFnSlotFixBuild(xaAirOptHFilterMvFns(devirtFns, nil)) }; return map[any]any{} }()
 		pass1 := xaAirOptHInlineFnsLoop(devirtFns, devirtFns, candMap2, fixM1, nil, nil)
 		if alEq(pass1, devirtFns) {
 			return pass1
@@ -4818,7 +4803,7 @@ func xaAirOptHInlineLocalFns(funcs any, dataKinds any) any {
 			candP1 := xaAirOptHInlineUpdateCands(devirtFns, pass1, dataKinds, retsMap, candMap2)
 			devirt2 := func() any { if (alLen(candP1) == 0) { return pass1 }; return xaAirOptHTcDevirtFnsLoop(pass1, pass1, candP1, nil, nil) }()
 			candMap3 := func() any { if alEq(devirt2, pass1) { return candP1 }; return xaAirOptHInlineUpdateCands(pass1, devirt2, dataKinds, retsMap, candP1) }()
-			fixM2 := xaAirOptHFnSlotFixBuild(devirt2)
+			fixM2 := func() any { if alTruthy(xaAirOptHMvCandsP(mapKeys(candMap3), candMap3)) { return xaAirOptHFnSlotFixBuild(xaAirOptHFilterMvFns(devirt2, nil)) }; return map[any]any{} }()
 			if (alLen(candMap3) == 0) {
 				return devirt2
 			} else {
