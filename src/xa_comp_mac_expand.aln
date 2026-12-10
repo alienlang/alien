@@ -2486,16 +2486,16 @@
 (def- xa-fev-type-decl-p (hhd)
   (or (equal hhd "struct") (equal hhd "defstruct") (equal hhd "data") (equal hhd "type")))
 
-;; Collect eligible helper names and exact arities into `harity`, skipping unused type declarations and
-;; returning `nil` on duplicate or malformed def helpers.
+;; Collect eligible helper names and exact arities into `harity`, recording struct/data generated ops as `-1`
+;; (so any call fails closed to sandbox) and returning `nil` on duplicate or malformed helpers.
 (def- xa-fev-collect-hnames (helpers harity)
-  (if (null helpers)
+  (if (or (null helpers) (null harity))
     harity
     (let ((hf (car helpers)))
       (if (and (pairp hf) (symbolp (car hf)))
         (let ((hhd (string-downcase (str (car hf)))))
           (cond
-            ((xa-fev-type-decl-p hhd) (xa-fev-collect-hnames (cdr helpers) harity))
+            ((xa-fev-type-decl-p hhd) (xa-fev-collect-hnames (cdr helpers) (xa-umac-fev-add-tdecl hhd hf harity)))
             ((and (fx>= (xa-fev-plen hf 0) 4) (symbolp (nth 1 hf)) (not (null (nth 1 hf)))
                   (or (equal hhd "def") (equal hhd "defun") (equal hhd "def-") (equal hhd "defun-local")))
              (let ((hnm (string-downcase (str (nth 1 hf))))

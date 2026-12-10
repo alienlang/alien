@@ -1,23 +1,39 @@
 ;;; examples/games/alien_os_launcher/alien_games_arcade_app.aln -- Optional one-way AlienOS Desktop Arcade adapter.
 ;;;
-;;; Strictly one-way dependency (zero lib/os_* imports in lib/game/ or game cores, TC1-clean: zero os_display_paint).
-;;; Exposes pure catalog metadata and window-mount descriptors for all 5 AlienGames Wasm32 titles so AlienOS Desktop
-;;; can launch any game inside a TCB-owned window canvas without coupling AlienGames to AlienOS.
+;;; Strictly one-way integration: zero `lib/os_*` imports in `lib/game/` or game cores.
+;;; Exposes the 7-game zero-import Wasm32 AlienGames catalog (including Flagship 2D Plasma Rift
+;;; and Flagship 3D Hyperion 3D) so AlienOS Desktop can mount an optional Arcade launcher window.
 
 (module alien_games_arcade_app
-  (export ArcadeEntry make-arcadeentry arcadeentry-id arcadeentry-title arcadeentry-wasm-path
-          arcadeentry-width arcadeentry-height arcade-catalog arcade-entry-count)
+  (export ArcadeEntry make-arcadeentry arcadeentry-id arcadeentry-title arcadeentry-url
+          arcadeentry-wasm arcadeentry-tagline arcade-catalog arcade-game-count arcade-catalog-json)
 
-  (struct ArcadeEntry
-    (id str) (title str) (wasm-path str) (width i64) (height i64))
+  (struct ArcadeEntry (id str) (title str) (url str) (wasm str) (tagline str))
+
+  (def arcade-game-count () -> i64 7)
 
   (def arcade-catalog () -> (list ArcadeEntry)
     (list
-      (make-arcadeentry "saucer_breaker" "Saucer Breaker" "games/saucer_breaker/saucer_breaker.wasm" 360 640)
-      (make-arcadeentry "nebula_drop" "Nebula Drop" "games/nebula_drop/nebula_drop.wasm" 360 640)
-      (make-arcadeentry "swarm_gliese" "Swarm of Gliese" "games/swarm_gliese/swarm_gliese.wasm" 360 640)
-      (make-arcadeentry "kepler_dash" "Kepler Dash" "games/kepler_dash/kepler_dash.wasm" 360 640)
-      (make-arcadeentry "titan_defense" "Titan Defense" "games/titan_defense/titan_defense.wasm" 360 640)))
+      (make-arcadeentry "plasma_rift"    "Plasma Rift (2D HDR)"   "/alien/games/plasma_rift/"    "plasma_rift.wasm"    "Flagship 2D neon plasma surfer with WebGL2 bloom & crystal shatters")
+      (make-arcadeentry "hyperion_3d"    "Hyperion 3D"            "/alien/games/hyperion_3d/"    "hyperion_3d.wasm"    "Flagship 3D perspective starfighter megastructure trench runner")
+      (make-arcadeentry "saucer_breaker" "Saucer Breaker"         "/alien/games/saucer_breaker/" "saucer_breaker.wasm" "6-world Alien arcade breaker with live AGMP v1 physics")
+      (make-arcadeentry "nebula_drop"    "Nebula Drop"            "/alien/games/nebula_drop/"    "nebula_drop.wasm"    "Celestial orb merger with audio_rt synth64 harmonics")
+      (make-arcadeentry "swarm_gliese"   "Swarm of Gliese"        "/alien/games/swarm_gliese/"   "swarm_gliese.wasm"   "60 Hz SoA survivor arena with live boss wave scripting")
+      (make-arcadeentry "kepler_dash"    "Kepler Dash"            "/alien/games/kepler_dash/"    "kepler_dash.wasm"    "Deterministic A* procedural rover heist")
+      (make-arcadeentry "titan_defense"  "Titan Defense"          "/alien/games/titan_defense/"  "titan_defense.wasm"  "Live-codeable A* canyon tower defense")))
 
-  (def arcade-entry-count () -> i64 5)
+  (def- entries-json ((xs (list ArcadeEntry)) (first bool)) -> str
+    (if (null xs)
+      "]"
+      (let* ((e (car xs))
+             (sep (if first "" ","))
+             (item (cat sep "{\"id\":\"" (arcadeentry-id e)
+                        "\",\"title\":\"" (arcadeentry-title e)
+                        "\",\"url\":\"" (arcadeentry-url e)
+                        "\",\"wasm\":\"" (arcadeentry-wasm e)
+                        "\",\"tagline\":\"" (arcadeentry-tagline e) "\"}")))
+        (cat item (entries-json (cdr xs) nil)))))
+
+  (def arcade-catalog-json () -> str
+    (cat "[" (entries-json (arcade-catalog) t)))
 )

@@ -1,8 +1,15 @@
 /* ext/audio_rt/apple/adsp_coreaudio_duplex.c -- CoreAudio full-duplex render+capture shim (section 8.5 & 8.6). */
 #include "adsp_coreaudio_duplex.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
+
+static int valid_fifo_for(const struct adsp_spsc_fifo *f, uint32_t chans) {
+  return f && f->buf && f->cap_frames >= 2u &&
+         (f->cap_frames & (f->cap_frames - 1u)) == 0u &&
+         f->mask == (f->cap_frames - 1u) && f->chans == chans;
+}
 
 static void stat_add64(uint64_t *p, uint64_t d) {
   if (p && d > 0u) __atomic_fetch_add(p, d, __ATOMIC_RELAXED);
@@ -43,7 +50,7 @@ int adsp_ca_duplex_ctx_init(struct adsp_ca_duplex_ctx *ctx,
                             struct adsp_spsc_fifo *far_fifo, struct adsp_spsc_fifo *send_fifo,
                             struct adsp_shim_stats *stats, struct adsp_ca_duplex_stats *dstats) {
   if (!ctx || !vt || !slab || !pull_capture || !far_fifo || !send_fifo) return -1;
-  if (h_max == 0u || h_max > ADSP_DEFAULT_H_MAX) return -1;
+  if (sample_rate == 0u || h_max == 0u || h_max > ADSP_DEFAULT_H_MAX) return -1;
   if (!adsp_validate_kernel_vtable(vt, h_max)) return -1;
   if (cap_chans == 0u || far_chans == 0u || spk_chans == 0u || send_chans == 0u) return -1;
   if (cap_chans >= ADSP_CA_MAX_CHANS || far_chans >= ADSP_CA_MAX_CHANS ||
@@ -54,7 +61,10 @@ int adsp_ca_duplex_ctx_init(struct adsp_ca_duplex_ctx *ctx,
       spk_chans + send_chans != vt->channels_out()) {
     return -1;
   }
-  if (far_fifo->chans != far_chans || send_fifo->chans != send_chans) return -1;
+  if (far_fifo == send_fifo || !valid_fifo_for(far_fifo, far_chans) ||
+      !valid_fifo_for(send_fifo, send_chans)) {
+    return -1;
+  }
 
   memset(ctx, 0, sizeof(*ctx));
   adsp_gate_init(&ctx->gate);
@@ -138,23 +148,11 @@ int32_t adsp_ca_duplex_render_callback(struct adsp_ca_duplex_ctx *ctx,
     return ADSP_CA_OK;
   }
 
-  /* Admitted (holding ownership bit B). */
-  if (val_err != ADSP_CA_OK) {
-    adsp_gate_mark_gap(&ctx->gate);
-    if (val_err == ADSP_CA_ERR_PARAM) {
-      if (ctx->stats) stat_add64(&ctx->stats->callbacks_bad_buffers, 1u);
-      zero_valid_ca_bufs(io_data, spk_chans, num_frames);
-    } else if (ctx->stats) {
-      stat_add64(&ctx->stats->callbacks_oversized, 1u);
-    }
-    adsp_gate_exit(&ctx->gate);
-    return val_err;
-  }
-
-  /* Timestamp continuity check (section 2.4 & 8.5): invalid timestamp clears baseline so the next valid
-   * timestamp re-establishes continuity without triggering a spurious jump across untimestamped slices. */
+  /* Admitted (holding ownership bit B). Update timestamp baseline on every admitted callback
+   * (section 2.4 & 8.5): invalid/non-finite timestamps clear baseline cleanly without poisoning
+   * last_sample_time, and host-caused bad-buffer/oversized slices do not double-count as TS jumps. */
   int ts_gap = 0;
-  if (ts && (ts->flags & ADSP_CA_TS_SAMPLE_TIME_VALID) != 0u) {
+  if (ts && (ts->flags & ADSP_CA_TS_SAMPLE_TIME_VALID) != 0u && isfinite(ts->sample_time)) {
     if (ctx->ts_baseline_valid) {
       double expected = ctx->last_sample_time + (double)ctx->last_frames;
       if (ts->sample_time != expected) {
@@ -167,6 +165,18 @@ int32_t adsp_ca_duplex_render_callback(struct adsp_ca_duplex_ctx *ctx,
     ctx->ts_baseline_valid = 1u;
   } else {
     ctx->ts_baseline_valid = 0u;
+  }
+
+  if (val_err != ADSP_CA_OK) {
+    adsp_gate_mark_gap(&ctx->gate);
+    if (val_err == ADSP_CA_ERR_PARAM) {
+      if (ctx->stats) stat_add64(&ctx->stats->callbacks_bad_buffers, 1u);
+      zero_valid_ca_bufs(io_data, spk_chans, num_frames);
+    } else if (ctx->stats) {
+      stat_add64(&ctx->stats->callbacks_oversized, 1u);
+    }
+    adsp_gate_exit(&ctx->gate);
+    return val_err;
   }
 
   if (num_frames == 0u) {

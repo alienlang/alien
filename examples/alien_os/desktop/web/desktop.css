@@ -66,14 +66,20 @@ html, body {
   flex-shrink: 0;
 }
 
+input, textarea, select {
+  font-size: max(16px, 1em);
+}
+
 .pass-input {
-  width: 82px;
-  padding: 3px 5px;
+  width: 84px;
+  padding: 2px 5px;
   background: #050d12;
   color: #e8faf6;
   border: 1px solid #1c3e4d;
   border-radius: 6px;
   font: inherit;
+  font-size: 16px;
+  line-height: 1.15;
   flex-shrink: 0;
 }
 
@@ -187,6 +193,7 @@ html, body {
   opacity: 0;
   border: 0;
   padding: 0;
+  font-size: 16px;
 }
 
 .showcase-cursor-layer {

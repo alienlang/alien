@@ -42,6 +42,21 @@ export function isLoopbackHostname(hostname) {
   return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]';
 }
 
+// Coalesce high-frequency viewport/observer callbacks to at most one rAF invocation per frame.
+export function createViewportSyncCoalescer(onSync, rafFn = (cb) => requestAnimationFrame(cb)) {
+  let pending = false, cancelled = false;
+  return {
+    schedule() {
+      if (pending || cancelled) return false;
+      pending = true;
+      rafFn(() => { pending = false; if (!cancelled) onSync(); });
+      return true;
+    },
+    cancel() { cancelled = true; pending = false; },
+    isPending() { return pending; },
+  };
+}
+
 const APP_META = {
   'alien-files': { dom: 3, workerKey: 'alien_files', label: 'AlienFiles' },
   'alien-browser': { dom: 5, workerKey: 'alien_browser', label: 'AlienBrowser' },
@@ -86,6 +101,8 @@ export class DesktopHostShim {
     this._overlayOpenSubId = 0; this.lastOverlayPresent = null; this._workerReqSeq = 1;
     this.halted = false; this.deferredRender = null; this.mediaRecentlyActive = false;
     this.lastBoot = null; this.lastHandoff = null; this._lastHostNowMs = 0; this._tickTimer = null;
+    this.pendingHandoffKind = 'none'; this._lastViewQualified = null; this._handoffRetryCount = 0;
+    this._lastDpr = 0; this._scheduleViewportSync = typeof opts.scheduleViewportSync === 'function' ? opts.scheduleViewportSync : null;
     this.telemetryVisible = false; this.telemetryFps = 60; this._frameStampMs = 0;
     this.appReqIds = { 'alien-files': 1, 'alien-browser': 1, 'alien-pic': 1, 'sec-inspector': 1 };
     this.onStatusChange = typeof opts.onStatusChange === 'function' ? opts.onStatusChange : null;
@@ -117,7 +134,8 @@ export class DesktopHostShim {
   }
   stopTickTimer() { if (this._tickTimer !== null) { clearInterval(this._tickTimer); this._tickTimer = null; } }
   destroy({ pagehide = false } = {}) {
-    this.destroyed = true; this.authEpoch++; this.stopTickTimer(); this.teardownMediaAndWorkers();
+    this.destroyed = true; this.authEpoch++; this.pendingHandoffKind = 'none'; this._handoffRetryCount = 0;
+    this.stopTickTimer(); this.teardownMediaAndWorkers();
     const br = this.fsBridge;
     return br ? br.close({ fromPagehide: pagehide }) : Promise.resolve();
   }
@@ -336,6 +354,10 @@ export class DesktopHostShim {
       this.framedRo = Boolean(this.lastBoot.framed_ro);
       if (this.framedRo) this.opfs.setReadOnly(true);
       this.locked = this.lastBoot.lock_state !== 1;
+      const bootPend = this.lastBoot.pending_handoff;
+      this.pendingHandoffKind = this.framedRo ? 'none' : ((bootPend === 'lock' || bootPend === 'neutral' || bootPend === 'none') ? bootPend : (this.locked ? 'lock' : 'none'));
+      this._handoffRetryCount = 0;
+      const bootDpr = this.measureViewFn()?.dpr; if (typeof bootDpr === 'number' && Number.isFinite(bootDpr) && bootDpr > 0) this._lastDpr = bootDpr;
       this.curW = this.lastBoot.fb_w || w; this.curH = this.lastBoot.fb_h || h;
       const cls = this.framedRo ? 'teardown' : 'lock';
       this.gate.installAuthority(this.lastBoot.authority_gen || 1, cls, this.lastBoot.required_indicators || []);
@@ -347,6 +369,7 @@ export class DesktopHostShim {
 
   _finishSettledDraw(wr, frameClass, submissionId, authorityGen, snap1) {
     const sr = this.gate.settleDraw(wr.drawId, wr.written ? 'report' : 'cancelled', snap1);
+    if (sr.settledNow) this._lastViewQualified = Boolean(sr.qualified);
     if (this.halted || this.framedRo || authorityGen < this.gate.authorityGen) return sr;
     const needOverlayReport = this._overlayOpenSubId > 0 && submissionId >= this._overlayOpenSubId;
     if (sr.settledNow && (frameClass === 'lock' || frameClass === 'neutral' || needOverlayReport)) {
@@ -362,12 +385,19 @@ export class DesktopHostShim {
       if (rep && rep.ok && !this.halted && !this.framedRo && authorityGen === this.gate.authorityGen) {
         if (frameClass === 'neutral' && rep.latched === true && rep.lock_state === 1) {
           if (this.gate.installAuthority(authorityGen, 'ordinary', [...this.gate.requiredIndicators])) {
-            this.locked = false; this._notifyStatus('Unlocked'); this._emitTelemetry();
+            this.locked = false; this.pendingHandoffKind = 'none'; this._handoffRetryCount = 0;
+            this._notifyStatus('Unlocked'); this._emitTelemetry();
             if (this._staleFsSurfaces) queueMicrotask(() => this._retireFsSurfaces());
           }
         } else {
           this.locked = rep.lock_state !== 1;
-          if (frameClass === 'lock' && rep.latched === true && rep.lock_state === 2) { this._notifyStatus('Locked'); this._emitTelemetry(); }
+          if (frameClass === 'lock' && rep.latched === true && (rep.lock_state === 0 || rep.lock_state === 2)) {
+            this.pendingHandoffKind = 'none'; this._handoffRetryCount = 0;
+            if (rep.lock_state === 2) { this._notifyStatus('Locked'); this._emitTelemetry(); }
+          } else if (lockOrNeutral && !sr.qualified && !rep.latched && snap1?.qualified === true && this.pendingHandoffKind !== 'none' && this._handoffRetryCount < 8) {
+            if (this._scheduleViewportSync) this._scheduleViewportSync();
+            else if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => { if (!this.destroyed) this.syncViewportChange(this.curW, this.curH, this.measureViewFn()); });
+          }
         }
       }
     }
@@ -410,6 +440,8 @@ export class DesktopHostShim {
       const r = this.kernel.execHostCtrl({ op: 'host_unlock', passphrase, now_ms: t });
       if (r.ok) {
         this.deferredRender = null; this.curW = r.fb_w; this.curH = r.fb_h; this.locked = r.lock_state !== 1;
+        this.pendingHandoffKind = (r.pending_handoff === 'neutral' || r.pending_handoff === 'lock' || r.pending_handoff === 'none') ? r.pending_handoff : (r.lock_state === 4 ? 'neutral' : 'none');
+        this._handoffRetryCount = 0;
         this.gate.installAuthority(r.authority_gen, 'neutral', r.required_indicators || []);
         this.renderCurrentFramebuffer(r.fb_w, r.fb_h, 'neutral', r.submission_id, r.authority_gen, r.strip_verified === true, r.indicators || []);
         if (this.lastHandoff && this.lastHandoff.ok && this.lastHandoff.latched_kind === 'neutral') {
@@ -435,8 +467,12 @@ export class DesktopHostShim {
         else if (resized && this._overlayOpenSubId > 0) this._overlayOpenSubId = r.submission_id;
         this._notifyCamera(Array.isArray(r.indicators) && r.indicators.includes('camera'));
         if (r.pending_handoff === 'lock' || r.pending_handoff === 'neutral') {
+          if (this.pendingHandoffKind !== r.pending_handoff || resized || opts.lockHandoff) this._handoffRetryCount = 0;
+          this.pendingHandoffKind = r.pending_handoff;
           this.deferredRender = null;
           if (this.gate.activeDrawId !== 0) this.gate.settleDraw(this.gate.activeDrawId, 'cancelled', null);
+        } else if (r.pending_handoff === 'none' || r.lock_state === 1 || this.framedRo || r.qstate !== 0) {
+          this.pendingHandoffKind = 'none'; this._handoffRetryCount = 0;
         }
         const cls = r.qstate !== 0 ? 'emergency' : (this.framedRo ? 'teardown' : (r.lock_state === 4 ? 'neutral' : (this.locked ? 'lock' : 'ordinary')));
         this.gate.installAuthority(r.authority_gen, cls, r.required_indicators || []);
@@ -444,6 +480,30 @@ export class DesktopHostShim {
       }
       return r;
     });
+  }
+
+  // Handle viewport dimension, DPR, or visualViewport changes: recompose on resize/DPR change or on a
+  // false->true view-qualification edge while a kernel-reported lock/unlock handoff is still unlatched.
+  syncViewportChange(w, h, view) {
+    if (this.destroyed || this.halted) return { ok: false, recomposed: false, reason: 'stopped' };
+    if (!view || typeof view !== 'object') return { ok: false, recomposed: false, reason: 'bad_view' };
+    if (!view.top && !this.framedRo) { this.latchLateFramedRo(); return { ok: true, recomposed: true, reason: 'framed_ro' }; }
+    const prevQ = this._lastViewQualified, curQ = Boolean(view.qualified);
+    const curDpr = typeof view.dpr === 'number' && Number.isFinite(view.dpr) && view.dpr > 0 ? view.dpr : 0;
+    const dprChanged = curDpr > 0 && this._lastDpr > 0 && Math.abs(curDpr - this._lastDpr) > 0.001;
+    if (curDpr > 0) this._lastDpr = curDpr;
+    const dimsChanged = (isSafeInt(w) && isSafeInt(h) && (w !== this.curW || h !== this.curH)) || dprChanged;
+    const handoffPending = !this.framedRo && (this.pendingHandoffKind === 'neutral' || this.pendingHandoffKind === 'lock');
+    if (!(handoffPending && curQ && this.gate.activeDrawId !== 0)) this._lastViewQualified = curQ;
+    const handoffEdgeRetry = handoffPending && curQ && prevQ === false && this.gate.activeDrawId === 0 && this._handoffRetryCount < 8;
+    if (dimsChanged || handoffEdgeRetry) {
+      if (!dimsChanged) this._handoffRetryCount++;
+      const rec = this.recomposeViewport(isSafeInt(w) && isSafeInt(h) ? w : this.curW, isSafeInt(w) && isSafeInt(h) ? h : this.curH);
+      this.input.measureView(this.measureViewFn());
+      return { ok: true, recomposed: true, reason: dimsChanged ? 'resize' : 'handoff_retry', rec };
+    }
+    this.input.measureView(view);
+    return { ok: true, recomposed: false, reason: 'noop' };
   }
 
   forwardInputEvent(rec) {
@@ -706,6 +766,7 @@ export class DesktopHostShim {
   latchLateFramedRo(camInd = false, micInd = false) {
     this._hideDrawers();
     this.framedRo = true; this.locked = true; this.deferredRender = null;
+    this.pendingHandoffKind = 'none'; this._handoffRetryCount = 0;
     this.opfs.setReadOnly(true); this.teardownMediaAndWorkers();
     return this._guardKernel(() => {
       const r = this.kernel.execHostCtrl({ op: 'host_framed_latch', cam_ind: camInd, mic_ind: micInd });
@@ -721,6 +782,7 @@ export class DesktopHostShim {
   haltTrap(reason = 'kernel trap') {
     this._hideDrawers();
     this.halted = true; this.stopTickTimer(); this.deferredRender = null;
+    this.pendingHandoffKind = 'none'; this._handoffRetryCount = 0;
     this.gate.installAuthority(this.gate.authorityGen + 100, 'emergency', []);
     this.teardownMediaAndWorkers(); this._notifyStatus('Halted');
     if (this.canvas && this.ctx) {
@@ -849,7 +911,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }
 
       const bindTrusted = (id, fn) => { const el = byId(id); if (el) el.addEventListener('click', (ev) => { if (ev.isTrusted !== true) shim.input.droppedUntrusted++; else fn(ev); }); };
-      bindTrusted('btn-unlock', () => { if (!passInput) return; const pass = passInput.value; passInput.value = ''; const r = shim.unlockWithFixture(pass); if (!r?.ok && statusEl) statusEl.textContent = `Unlock failed (${r ? r.code : 'ERR'})`; });
+      bindTrusted('btn-unlock', () => { if (!passInput) return; const pass = passInput.value; passInput.value = ''; const r = shim.unlockWithFixture(pass); if (r?.ok) { try { passInput.blur(); } catch (_) {} } else if (statusEl) statusEl.textContent = `Unlock failed (${r ? r.code : 'ERR'})`; });
       bindTrusted('btn-launcher', () => shim.toggleLauncher());
       for (const [id, ep] of [['btn-launch-files', 'alien-files'], ['btn-launch-pic', 'alien-pic'], ['btn-launch-inspector', 'sec-inspector'], ['btn-launch-browser', 'alien-browser']]) bindTrusted(id, () => shim.launchApp(ep));
       let attackMounted = false, v16Mounted = false;
@@ -935,17 +997,22 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (imeProxy) { imeProxy.addEventListener('compositionstart', () => { shim.input.composing = true; }); imeProxy.addEventListener('compositionend', () => { shim.input.composing = false; }); }
       window.addEventListener('blur', () => { shim.dragState = null; shim.resizeState = null; shim.overlayPress = null; if (imeProxy) { imeProxy.value = ''; try { imeProxy.blur(); } catch (_) {} } shim.input.onBlur(getView()); });
       window.addEventListener('focus', () => shim.input.onFocusRegain(getView(), 0));
-      const syncStageResize = () => {
-        const d = getDims(), v0 = getView();
-        if (!v0.top && !shim.framedRo) { shim.latchLateFramedRo(); return; }
-        if (d.cw !== shim.curW || d.ch !== shim.curH) shim.recomposeViewport(d.cw, d.ch);
-        shim.input.measureView(getView());
-      };
-      window.addEventListener('resize', () => { const d = getDims(), v0 = getView(); if (!v0.top && !shim.framedRo) { shim.latchLateFramedRo(); return; } shim.recomposeViewport(d.cw, d.ch); shim.input.measureView(getView()); });
-      if (stage && typeof ResizeObserver === 'function') new ResizeObserver(() => syncStageResize()).observe(stage);
-      document.addEventListener('visibilitychange', () => { const v = getView(); shim.input.measureView(v); shim.handleVisibilityChange(v.visible); });
-      window.addEventListener('pagehide', () => { shim.destroy({ pagehide: true }); });
-      window.addEventListener('beforeunload', () => { shim.destroy({ pagehide: true }); });
+      const viewportSync = createViewportSyncCoalescer(() => {
+        const d = getDims();
+        shim.syncViewportChange(d.cw, d.ch, getView());
+      });
+      const scheduleViewportSync = () => viewportSync.schedule();
+      shim._scheduleViewportSync = scheduleViewportSync;
+      window.addEventListener('resize', scheduleViewportSync);
+      if (window.visualViewport && typeof window.visualViewport.addEventListener === 'function') {
+        window.visualViewport.addEventListener('resize', scheduleViewportSync);
+        window.visualViewport.addEventListener('scroll', scheduleViewportSync);
+      }
+      if (stage && typeof ResizeObserver === 'function') new ResizeObserver(scheduleViewportSync).observe(stage);
+      document.addEventListener('visibilitychange', () => { const v = getView(); shim.input.measureView(v); shim.handleVisibilityChange(v.visible); if (v.visible) scheduleViewportSync(); });
+      const onPageExit = () => { viewportSync.cancel(); shim.destroy({ pagehide: true }); };
+      window.addEventListener('pagehide', onPageExit);
+      window.addEventListener('beforeunload', onPageExit);
     } catch (err) {
       if (statusEl) statusEl.textContent = 'Boot error (fail-closed)';
       const ctx = canvas.getContext('2d');

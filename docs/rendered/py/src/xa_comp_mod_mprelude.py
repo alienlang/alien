@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 205 fns, 0 structs | 37 effectful]
+# [Alien pure view (python) | 207 fns, 0 structs | 37 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2513,10 +2513,20 @@ def xa_air_opt_hl_fns_loop(fns, data_kinds, kd_ctx, acc):
             acc
         ))
 
-# Parallel worker running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt over one contiguous slice.
+# Worker inner loop running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt on one LPT bucket.
+# local
+def xa_air_opt_hl_par_loop(items, dk, kd_ctx, acc):
+    if (items is None):
+        return cons(True, reverse(acc))
+    else:
+        it = head(items)
+        nfn = xa_air_opt_l_fn(xa_air_opt_kd_apply_one(xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(tail(it), dk), dk), kd_ctx))
+        return xa_air_opt_hl_par_loop(tail(items), dk, kd_ctx, cons(cons(head(it), nfn), acc))
+
+# Parallel worker running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt over one LPT bucket.
 def xa_air_opt_hl_par_chunk(task):
     sh = tail(task)
-    return xa_air_opt_hl_fns_loop(head(task), head(sh), tail(sh), None)
+    return xa_air_opt_hl_par_loop(head(task), head(sh), tail(sh), None)
 
 # Build contiguous order-preserving chunks of functions paired with shared payload `shared` for `pmap-vec`.
 def xa_air_opt_hl_split_loop(fns, k, nworkers, q, r, shared, acc):
@@ -2534,21 +2544,27 @@ def xa_air_opt_hl_merge_loop(res_vec, idx, n, acc_rev):
     else:
         return xa_air_opt_hl_merge_loop(res_vec, al_wrap((idx + 1)), n, xa_rev_prepend(al_at(res_vec, idx), acc_rev))
 
-# Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using 8-way `pmap-vec` for >=24 functions; the
-# module-wide W13-C certifier and closed-world `mod-local` seed scan run first, before any split.
-def xa_air_opt_hl_fns(fns0, data_kinds0, mod_data):
+# Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions with configurable LPT parallel thresholds.
+def xa_air_opt_hl_fns_opts(fns0, data_kinds0, mod_data, min_n: int, min_w: int):
     wcr = xa_air_wproof_certify_fns_opt(fns0, data_kinds0)
     fns = head(wcr)
     data_kinds = tail(wcr)
     kd_ctx = xa_air_opt_kd_collect_seeds(fns, mod_data)
-    n = xa_list_len(fns)
-    if (n >= 24):
-        nw = 8
-        tasks = xa_air_opt_hl_split_loop(fns, 0, nw, al_wrap((n // nw)), (n % nw), cons(data_kinds, kd_ctx), None)
-        res_vec = pmap_vec(xa_air_opt_hl_par_chunk, tasks)
-        return xa_air_opt_hl_merge_loop(res_vec, 0, al_len(res_vec), None)
-    else:
+    tg = xa_air_opt_par_tag_all(fns, 0, None, 0)
+    n = nth(1, tg)
+    tw = nth(2, tg)
+    if ((n < min_n) or (tw < min_w)):
         return xa_air_opt_hl_fns_loop(fns, data_kinds, kd_ctx, None)
+    else:
+        buckets = xa_air_opt_par_lpt_buckets(nth(0, tg), xa_air_choose_nchunks(n, None))
+        tasks = xa_air_opt_par_mk_tasks(buckets, cons(data_kinds, kd_ctx), None)
+        m = xa_air_opt_par_merge_res(pmap_vec(xa_air_opt_hl_par_chunk, tasks))
+        return xa_air_opt_par_strip_idx(tail(m), None)
+
+# Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using LPT `pmap-vec` for >= 24 functions and >= 200 inst weight;
+# the module-wide W13-C certifier and closed-world `mod-local` seed scan run first, before any split.
+def xa_air_opt_hl_fns(fns0, data_kinds0, mod_data):
+    return xa_air_opt_hl_fns_opts(fns0, data_kinds0, mod_data, 24, 200)
 
 # Run AIR-H optimization, H-to-L lowering, and AIR-L optimization (skipping opt passes when `fast-p` is set).
 # The optimizing path fuses the per-function passes and runs the interprocedural effect fixpoint once on the

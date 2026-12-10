@@ -167,7 +167,7 @@ int ampk_audio_encode(ampk_model *m, const float *pcm_16k, int32_t n_samples, am
 int ampk_vad_step(ampk_model *m, const float *pcm_512, float *out_prob, ampk_err *e);
 int ampk_vad_reset(ampk_model *m, ampk_err *e);
 
-/* Vision (Wave 6). */
+/* Vision (SigLIP and CLIP image towers; AMPK-RS1 fixed-point resize into RGB_IN, then IMAGE_ENCODE). */
 int ampk_image_embed(ampk_model *m, const uint8_t *rgb8, size_t len, int32_t w, int32_t h,
                      int32_t stride, const float **out_embedding, int32_t *out_dim, ampk_err *e);
 

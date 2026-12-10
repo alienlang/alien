@@ -5038,7 +5038,7 @@ xa_air_opt_h_inline_local_fns(Funcs, DataKinds) ->
     case (al_len(CandMap) =:= 0) of
         true -> Funcs;
         false ->
-            DevirtFns = xa_air_opt_h_tc_devirt_fns_loop(Funcs, Funcs, CandMap, nil, nil),
+            DevirtFns = xa_air_opt_par_tc_devirt_fns(Funcs, Funcs, CandMap),
             CandMap2 = case (DevirtFns =:= Funcs) of
                 true -> CandMap;
                 false -> xa_air_opt_h_inline_update_cands(Funcs, DevirtFns, DataKinds, RetsMap, CandMap)
@@ -5054,7 +5054,7 @@ xa_air_opt_h_inline_local_fns(Funcs, DataKinds) ->
                     CandP1 = xa_air_opt_h_inline_update_cands(DevirtFns, Pass1, DataKinds, RetsMap, CandMap2),
                     Devirt2 = case (al_len(CandP1) =:= 0) of
                         true -> Pass1;
-                        false -> xa_air_opt_h_tc_devirt_fns_loop(Pass1, Pass1, CandP1, nil, nil)
+                        false -> xa_air_opt_par_tc_devirt_fns(Pass1, Pass1, CandP1)
                     end,
                     CandMap3 = case (Devirt2 =:= Pass1) of
                         true -> CandP1;
@@ -5340,7 +5340,7 @@ xa_air_opt_h_known_clo_local(Funcs) ->
     Targets = xa_air_opt_h_known_clo_targets(Funcs, #{}),
     case (al_len(Targets) =:= 0) of
         true -> Funcs;
-        false -> xa_air_opt_h_known_clo_fns(Funcs, Targets, nil)
+        false -> xa_air_opt_par_known_clo_fns(Funcs, Targets)
     end.
 
 %% Specialize known scalar calls, local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion.
@@ -5616,29 +5616,19 @@ xa_air_opt_h_mod_opts(Hmod, NoInlineP) ->
         false ->
             Kinds = xa_air_opt_h_inline_build_data_kinds(xa_air_mod_data(Hmod), #{}),
             Literals = maps:get('literal-vecs', Kinds, nil),
+            Dk = xa_air_h2l_build_data_kinds(xa_air_mod_data(Hmod), #{}),
             Hmod1 = case al_truthy(NoInlineP) of
                 true -> Hmod;
                 false -> xa_air_opt_h_inline_mod(Hmod)
             end,
-            Fns1 = xa_air_opt_h_fns_loop(
-                xa_air_mod_funcs(Hmod1),
-                Literals,
-                xa_air_h2l_build_data_kinds(xa_air_mod_data(Hmod1), #{}),
-                nil
-            ),
+            Fns1 = xa_air_opt_par_h_fns(xa_air_mod_funcs(Hmod1), Literals, Dk),
             Hmod2 = case al_truthy(NoInlineP) of
                 true -> Hmod1;
                 false -> xa_air_opt_h_inline_mod(xa_air_mk_mod(xa_air_mod_name(Hmod1), xa_air_mod_data(Hmod1), Fns1, xa_air_mod_attrs(Hmod1)))
             end,
             Fns2 = case al_truthy(NoInlineP) of
                 true -> Fns1;
-                false ->
-                    xa_air_opt_h_fns_loop(
-                        xa_air_mod_funcs(Hmod2),
-                        Literals,
-                        xa_air_h2l_build_data_kinds(xa_air_mod_data(Hmod2), #{}),
-                        nil
-                    )
+                false -> xa_air_opt_par_h_fns(xa_air_mod_funcs(Hmod2), Literals, Dk)
             end,
             PrivP = xa_air_v_has_attr_p(xa_air_mod_attrs(Hmod2), "privileged"),
             Fns = xa_air_l_fix_effects_opts(Fns2, PrivP),

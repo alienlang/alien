@@ -1,0 +1,443 @@
+#!/usr/bin/env alien-run
+;;; tests/compiler/p3_par_o2_a64_xao_test.aln -- Track 4 verification:
+;;; Deterministic parallel AIR-O2 pipeline + AArch64 `alien-link` incremental XAO7.
+;;; Checks:
+;;;   1. Bit-exact sequential vs forced-parallel AIR-H, fused H->L, and AIR-L parity on a 40-fn AIR module.
+;;;   2. Repeat-compile bit-exact `-O2` determinism on `mini_alien` (x86-64 + AArch64), `big80` (exact result),
+;;;      and tiny-program `hello_pure`.
+;;;   3. 64+-def `--out-obj` parallel lowering (`xa-obj-lower-cmod-par`) determinism on `wasm32-wasi` (+ Node WASI
+;;;      execution parity) and `x86-64-linux` ELF `.o`.
+;;;   4. Multi-module AArch64 `alien-link` incremental XAO7 (`aarch64-linux`, alias `aarch64`, `-O2` cold miss +
+;;;      ELF hash distinct from `-O1`, `--xao-cache -O2` via `alien`, shared-cache x86/AArch64 isolation, 1-module edit).
+;;;   5. 42-function AArch64 user unit via `alien-link -O2` (8-way `xa-air-xao-a64-compile-par` repeat determinism,
+;;;      `--verify-ir` parity, and `qemu-aarch64` execution parity).
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+
+;; Print one test result line and return 1 on failure, 0 on pass.
+(def- report ((ok bool) (label str) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) 0)
+    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+
+;; Trim trailing CR/LF from command output.
+(def- trim-nl ((txt str)) -> str
+  (s/trim-right txt))
+
+;; Locate `qemu-aarch64` or `qemu-aarch64-static`, returning "" when absent.
+(def- find-qemu () -> str (!fs-ro !exec)
+  (let ((q1 (sh/which "qemu-aarch64")))
+    (if (and (stringp q1) (fx> (len q1) 0))
+      q1
+      (let ((q2 (sh/which "qemu-aarch64-static")))
+        (if (and (stringp q2) (fx> (len q2) 0)) q2 "")))))
+
+;; Locate `node`, returning "" when absent.
+(def- find-node () -> str (!fs-ro !exec)
+  (let ((n (sh/which "node")))
+    (if (and (stringp n) (fx> (len n) 0)) n "")))
+
+;; Read little-endian u16 ELF `e_machine` at offset 18 of `path`, or -1 on error.
+(def- elf-machine ((path str)) -> i64 (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file path)))))
+    (if (not (eq (vec-ref r 0) 'ok))
+      -1
+      (let ((b (vec-ref r 1)))
+        (if (or (not (stringp b)) (fx< (len b) 20))
+          -1
+          (fxor (at b 18) (fxshl (at b 19) 8)))))))
+
+;; SHA-256 hex digest of file bytes at `path`, or "" on failure.
+(def- file-sha ((path str)) -> str (!fs-ro !try)
+  (let ((r (xa-try (lambda () (sha256 (read-file path))))))
+    (if (eq (vec-ref r 0) 'ok) (vec-ref r 1) "")))
+
+;; Measure elapsed wall milliseconds for one `sys-exec` call, returning `(vec rc out err ms)`.
+(def- run-timed ((argv (list str))) -> vec (!io !exec)
+  (let* ((t0 (sys-time-ns))
+         (r (sys-exec argv ""))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (vec (car r) (cadr r) (nth 2 r) ms)))
+
+;; Build one AIR-H function `fn_<i>` with loop, branch, arithmetic, and constant folding opportunities.
+(def- mk-air-fn ((i i64)) -> str
+  (let ((si (str i))
+        (c1 (str (fx+ (fx* i 3) 7)))
+        (c2 (str (fx+ (fxmod i 5) 2))))
+    (cat
+      "  (func fn_" si " ((n i64) (a i64)) -> (val)\n"
+      "    (attrs (effects trap) loop-opt)\n"
+      "    (block entry ((n i64) (a i64))\n"
+      "      (jump lp (i 0) a))\n"
+      "    (block lp ((k i64) (acc i64))\n"
+      "      (attrs loop-header)\n"
+      "      (= (done b1) (l.ge k n))\n"
+      "      (br done ex bd))\n"
+      "    (block bd ()\n"
+      "      (= (t1 i64) (l.add k (i " c1 ")))\n"
+      "      (= (t2 i64) (l.mul t1 (i " c2 ")))\n"
+      "      (= (acc1 i64) (l.add acc t2))\n"
+      "      (= (k1 i64) (l.add k (i 1)))\n"
+      "      (jump lp k1 acc1))\n"
+      "    (block ex ()\n"
+      "      (= (r val) (l.fix.word acc))\n"
+      "      (ret r)))\n")))
+
+;; Generate a 40-function AIR-H module string for sequential-vs-parallel bit-exact verification.
+(def- mk-air-mod-loop ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (cat "(air-module p3_par_det\n" (bytes-concat (reverse acc)) ")\n")
+    (mk-air-mod-loop (fx+ i 1) n (cons (mk-air-fn i) acc))))
+
+;; Check 1: bit-exact sequential vs forced-parallel AIR-H, fused H->L, and AIR-L parity via `xa-air-opt-par-det-check-str`.
+(def- check-air-det ((wd str)) -> i64 (!io !fs !exec)
+  (let* ((air-p (cat wd "/det40.air"))
+         (_w (write-file air-p (mk-air-mod-loop 0 40 nil)))
+         (r (run-timed (list "./build/alien-compiler" "--call" "xa-air-opt-par-det-check-str" "--file-arg" air-p)))
+         (out (trim-nl (at r 1)))
+         (ok (and (fx= (at r 0) 0) (or (equal out "OK") (equal out "\"OK\"")))))
+    (report ok "AIR-H, fused H->L & AIR-L seq vs forced-parallel LPT parity (40 fns)"
+      (cat "rc=" (str (at r 0)) " out=" out " err=" (trim-nl (at r 2))))))
+
+;; Reference evaluator for one `big80` loop function `f<i>(10, a)` to verify exact expected runtime output.
+(def- big80-ref-lp ((i i64) (k i64) (n i64) (acc i64)) -> i64
+  (if (fx>= k n)
+    acc
+    (let ((v (fx+ (fx* (fx+ k i) 3) (fx+ acc 1))))
+      (big80-ref-lp i (fx+ k 1) n (fx+ acc (if (fx= (fxmod v 2) 0) v (fx- v 1)))))))
+
+;; Exact expected `big80` `main` result string.
+(def- big80-expected () -> str
+  (str (fx+ (big80-ref-lp 0 0 10 1)
+         (fx+ (big80-ref-lp 20 0 10 2)
+           (fx+ (big80-ref-lp 40 0 10 3) (big80-ref-lp 60 0 10 4))))))
+
+;; Build an 80-pair (161-def) `-O2` Alien source file exercising structs, loops, arithmetic, and branches.
+(def- mk-big80-loop ((i i64) (n i64) (tail str) (acc (list str))) -> str
+  (if (fx>= i n)
+    (cat "(struct Pt (x i64) (y i64))\n"
+      (bytes-concat (reverse acc))
+      "(def compute-big80 () -> i64 (+ (f0 10 1) (+ (f20 10 2) (+ (f40 10 3) (f60 10 4)))))\n"
+      tail)
+    (let ((si (str i)))
+      (mk-big80-loop (fx+ i 1) n tail
+        (cons (cat "(def f" si "-lp ((k i64) (n i64) (acc i64)) -> i64\n"
+                   "  (if (>= k n) acc\n"
+                   "    (let* ((p (make-Pt (+ k " si ") (+ acc 1)))\n"
+                   "           (v (+ (* (Pt-x p) 3) (Pt-y p))))\n"
+                   "      (f" si "-lp (+ k 1) n (+ acc (if (= (mod v 2) 0) v (- v 1)))))))\n"
+                   "(def f" si " ((n i64) (a i64)) -> i64 (f" si "-lp 0 n a))\n")
+          acc)))))
+
+;; Check 2: repeat-compile bit-exact `-O2` determinism on `mini_alien` (x64 + a64), `big80` (exact result), and `hello_pure`.
+(def- check-o2-determinism ((wd str)) -> i64 (!io !fs !exec !try)
+  (let* ((h-bin (cat wd "/hello_o2"))
+         (rh (run-timed (list "./build/alien" "--file" "examples/hello_pure.aln" "-O2" "--bin" h-bin)))
+         (rh-run (if (fx= (at rh 0) 0) (run-timed (list h-bin)) (vec 1 "" "" 0)))
+         (f0 (report (and (fx= (at rh 0) 0) (fx= (at rh-run 0) 0))
+               (cat "hello_pure -O2 tiny-program fast path (" (str (at rh 3)) " ms)")
+               (cat "rc=" (str (at rh 0)) " err=" (trim-nl (at rh 2)))))
+         (m1 (cat wd "/mini_x64_1"))
+         (m2 (cat wd "/mini_x64_2"))
+         (rm1 (run-timed (list "./build/alien" "--file" "bench/mini_alien.aln" "-O2" "--bin" m1)))
+         (rm2 (run-timed (list "./build/alien" "--file" "bench/mini_alien.aln" "-O2" "--bin" m2)))
+         (sm1 (file-sha m1))
+         (sm2 (file-sha m2))
+         (f1 (report (and (fx= (at rm1 0) 0) (fx= (at rm2 0) 0) (fx> (len sm1) 0) (equal sm1 sm2))
+               (cat "mini_alien -O2 x86-64 bit-exact repeat build (" (str (at rm1 3)) " ms / " (str (at rm2 3)) " ms)")
+               (cat "sha1=" sm1 " sha2=" sm2)))
+         (ma1 (cat wd "/mini_a64_1"))
+         (ma2 (cat wd "/mini_a64_2"))
+         (rma1 (run-timed (list "./build/alien" "--file" "bench/mini_alien.aln" "-O2" "--target" "aarch64-linux" "--bin" ma1)))
+         (rma2 (run-timed (list "./build/alien" "--file" "bench/mini_alien.aln" "-O2" "--target" "aarch64-linux" "--bin" ma2)))
+         (sma1 (file-sha ma1))
+         (sma2 (file-sha ma2))
+         (f2 (report (and (fx= (at rma1 0) 0) (fx= (at rma2 0) 0) (fx> (len sma1) 0) (equal sma1 sma2)
+                          (fx= (elf-machine ma1) 183))
+               (cat "mini_alien -O2 aarch64-linux bit-exact repeat build (" (str (at rma1 3)) " ms / " (str (at rma2 3)) " ms)")
+               (cat "sha1=" sma1 " sha2=" sma2 " em=" (str (elf-machine ma1)))))
+         (b-src (cat wd "/big80.aln"))
+         (_wb (write-file b-src (mk-big80-loop 0 80 "(def main () -> i64 (compute-big80))\n" nil)))
+         (b1 (cat wd "/big80_1"))
+         (b2 (cat wd "/big80_2"))
+         (rb1 (run-timed (list "./build/alien" "--file" b-src "-O2" "--bin" b1)))
+         (rb2 (run-timed (list "./build/alien" "--file" b-src "-O2" "--bin" b2)))
+         (sb1 (file-sha b1))
+         (sb2 (file-sha b2))
+         (want (big80-expected))
+         (rbrun (if (fx= (at rb1 0) 0) (run-timed (list b1 "--call" "main")) (vec 1 "" "" 0)))
+         (got (trim-nl (at rbrun 1)))
+         (f3 (report (and (fx= (at rb1 0) 0) (fx= (at rb2 0) 0) (fx> (len sb1) 0) (equal sb1 sb2)
+                          (fx= (at rbrun 0) 0) (equal got want))
+               (cat "big80 -O2 x86-64 bit-exact repeat build + exact output (" got ", " (str (at rb1 3)) " ms)")
+               (cat "sha1=" sb1 " sha2=" sb2 " got=" got " want=" want))))
+    (fx+ f0 (fx+ f1 (fx+ f2 f3)))))
+
+;; Node script running a `wasm32-wasi` module (`argv[2]`) through WASI preview1.
+(def- wasi-js () -> str
+  (cat "const fs=require('fs'),{WASI}=require('wasi');"
+       "(async()=>{const w=new WASI({version:'preview1',returnOnExit:true});"
+       "const m=await WebAssembly.compile(fs.readFileSync(process.argv[2]));"
+       "const i=await WebAssembly.instantiate(m,{wasi_snapshot_preview1:w.wasiImport});"
+       "process.exitCode=w.start(i)||0;})().catch(e=>{console.error(String(e));process.exit(2);});"))
+
+;; Check 3: 64+-def `--out-obj` (`xa-obj-lower-cmod-par`) determinism on `wasm32-wasi` (+ Node parity) and `x86-64-linux` `.o`.
+(def- check-obj-par ((wd str) (node str)) -> i64 (!io !fs !exec !try)
+  (let* ((want (big80-expected))
+         (wsrc (cat wd "/big80_wasi.aln"))
+         (_ww (write-file wsrc (mk-big80-loop 0 80 "(def main () -> i64 !io (print (compute-big80)) 0)\n" nil)))
+         (w1 (cat wd "/big80_1.wasm"))
+         (w2 (cat wd "/big80_2.wasm"))
+         (rw1 (run-timed (list "./build/alien" "--file" wsrc "-O2" "--target" "wasm32-wasi" "--out-obj" w1)))
+         (rw2 (run-timed (list "./build/alien" "--file" wsrc "-O2" "--target" "wasm32-wasi" "--out-obj" w2)))
+         (sw1 (file-sha w1))
+         (sw2 (file-sha w2))
+         (f1 (report (and (fx= (at rw1 0) 0) (fx= (at rw2 0) 0) (fx> (len sw1) 0) (equal sw1 sw2))
+               (cat "big80 (161 defs) wasm32-wasi -O2 --out-obj repeat determinism (" (str (at rw1 3)) " ms)")
+               (cat "rc1=" (str (at rw1 0)) " rc2=" (str (at rw2 0)) " sha1=" sw1 " sha2=" sw2 " err=" (trim-nl (at rw1 2)))))
+         (f2 (if (equal node "")
+               (progn (print "[SKIP] big80 wasm32-wasi -O2 Node parity: node not found") 0)
+               (let* ((js-p (cat wd "/run_wasi.cjs"))
+                      (_wj (write-file js-p (wasi-js)))
+                      (rn (run-timed (list node js-p w1)))
+                      (got (trim-nl (at rn 1))))
+                 (report (and (fx= (at rn 0) 0) (equal got want))
+                   (cat "big80 (161 defs) wasm32-wasi -O2 Node WASI parity (" got ")")
+                   (cat "rc=" (str (at rn 0)) " got=" got " want=" want " err=" (trim-nl (at rn 2)))))))
+         (o1 (cat wd "/big80_1.o"))
+         (o2 (cat wd "/big80_2.o"))
+         (ro1 (run-timed (list "./build/alien" "--file" wsrc "-O2" "--target" "x86-64-linux" "--out-obj" o1)))
+         (ro2 (run-timed (list "./build/alien" "--file" wsrc "-O2" "--target" "x86-64-linux" "--out-obj" o2)))
+         (so1 (file-sha o1))
+         (so2 (file-sha o2))
+         (f3 (report (and (fx= (at ro1 0) 0) (fx= (at ro2 0) 0) (fx> (len so1) 0) (equal so1 so2))
+               (cat "big80 (161 defs) x86-64-linux -O2 --out-obj repeat determinism (" (str (at ro1 3)) " ms)")
+               (cat "rc1=" (str (at ro1 0)) " rc2=" (str (at ro2 0)) " sha1=" so1 " sha2=" so2 " err=" (trim-nl (at ro1 2))))))
+    (fx+ f1 (fx+ f2 f3))))
+
+;; Parse `--json` output of `alien-link` and extract integer field `key`, or -1 on parse failure.
+(def- json-int ((out str) (key str)) -> i64
+  (let ((d (sj/decode (trim-nl out))))
+    (if (and (pairp d) (eq (car d) 'ok) (mapp (cdr d)) (has (cdr d) key))
+      (let ((v (get (cdr d) key)))
+        (if (numberp v) v -1))
+      -1)))
+
+;; Write the 4-module multi-feature project (`m_math`, `m_types`, `m_clo`, `main`) with leaf factor `k`.
+(def- write-xao-project ((proj str) (k i64)) -> str !fs
+  (let* ((p1 (cat proj "/m_math.aln"))
+         (p2 (cat proj "/m_types.aln"))
+         (p3 (cat proj "/m_clo.aln"))
+         (p4 (cat proj "/main.aln"))
+         (man (cat proj "/app.manifest")))
+    (write-file p1
+      (cat "(module m_math\n"
+           "  (export scale g-bias)\n"
+           "  (def g-bias () -> i64 " (str k) ")\n"
+           "  (def scale ((x i64)) -> i64 (+ (* x " (str k) ") 1)))\n"))
+    (write-file p2
+      (cat "(module m_types\n"
+           "  (export Box make-Box Box-v Shape Circle Rect Scorable score score-of)\n"
+           "  (struct Box (v i64))\n"
+           "  (data Shape (Circle (r i64)) (Rect (w i64) (h i64)))\n"
+           "  (trait (Scorable a) (score ((x a)) -> i64))\n"
+           "  (impl (Scorable Box) (def score ((b Box)) -> i64 (Box-v b)))\n"
+           "  (impl (Scorable Shape)\n"
+           "    (def score ((sh Shape)) -> i64\n"
+           "      (match sh ((Circle r) (* r r)) ((Rect w h) (* w h)))))\n"
+           "  (def (score-of (a Scorable)) ((x a)) -> i64 (score x)))\n"))
+    (write-file p3
+      (cat "(module m_clo\n"
+           "  (export make-adder apply-twice quote-sum)\n"
+           "  (import m_math :as mm)\n"
+           "  (def make-adder ((base i64)) -> (fn (i64) i64)\n"
+           "    (lambda ((x i64)) -> i64 (+ (mm/scale x) base)))\n"
+           "  (def apply-twice ((f (fn (i64) i64)) (v i64)) -> i64 (f (f v)))\n"
+           "  (def- sum-list ((xs (list i64)) (acc i64)) -> i64\n"
+           "    (if (null xs) acc (sum-list (cdr xs) (+ acc (car xs)))))\n"
+           "  (def quote-sum () -> i64 (sum-list '(10 20 30) (mm/g-bias))))\n"))
+    (write-file p4
+      (cat "(import m_math :as mm)\n"
+           "(import m_types :as mt)\n"
+           "(import m_clo :as mc)\n"
+           "(def main () -> (list any)\n"
+           "  (let* ((add5 (mc/make-adder 5))\n"
+           "         (cval (mc/apply-twice add5 2))\n"
+           "         (sval (+ (mt/score-of (mt/make-Box (mm/scale 4))) (mt/score-of (mt/Rect 3 5))))\n"
+           "         (qval (mc/quote-sum))\n"
+           "         (tag 'a64_xao7_ok))\n"
+           "    (list cval sval qval tag)))\n"))
+    (write-file man (cat p1 "\n" p2 "\n" p3 "\n" p4 "\n"))
+    man))
+
+;; Run a linked ELF binary (natively for x86-64, or under `qemu` for AArch64) and compare `--call main` output.
+(def- run-elf-check ((elf str) (is-a64 bool) (qemu str) (want str) (label str)) -> i64 (!io !exec)
+  (cond
+    ((and is-a64 (equal qemu ""))
+     (progn (print (cat "[SKIP] " label ": qemu-aarch64 not found")) 0))
+    (t
+     (let* ((cmd (if is-a64 (list qemu elf "--call" "main") (list elf "--call" "main")))
+            (r (run-timed cmd))
+            (got (trim-nl (at r 1))))
+       (report (and (fx= (at r 0) 0) (equal got want))
+         (cat label " (" got ")")
+         (cat "rc=" (str (at r 0)) " got=" got " want=" want " err=" (trim-nl (at r 2))))))))
+
+;; Check 4: multi-module AArch64 `alien-link` incremental XAO7 (`-O1`, alias `aarch64`, `-O2` cold miss + hash diff,
+;; `--xao-cache -O2` via `alien`, shared-cache x86/AArch64 isolation, and 1-module edit invalidation).
+(def- check-a64-xao ((wd str) (qemu str)) -> i64 (!io !fs !exec !try)
+  (let* ((proj (cat wd "/xao_proj"))
+         (cdir (cat wd "/xao_cache"))
+         (_m1 (sys-exec (list "/bin/mkdir" "-m" "700" "-p" proj cdir) ""))
+         (man (write-xao-project proj 3))
+         (want3 "(42 28 63 a64_xao7_ok)")
+         (elf-a1 (cat wd "/app_a64_1.elf"))
+         (r1 (run-timed (list "./build/alien-link" "--target" "aarch64-linux" "--manifest" man
+                          "--out-elf" elf-a1 "--compiler" "./build/alien-compiler" "--cache-dir" cdir "--workers" "4" "--json")))
+         (sha-o1 (file-sha elf-a1))
+         (f1 (report (and (fx= (at r1 0) 0) (fx= (elf-machine elf-a1) 183) (fx> (json-int (at r1 1) "misses") 0))
+               (cat "alien-link --target aarch64-linux cold XAO7 build (EM_AARCH64=183, " (str (at r1 3)) " ms)")
+               (cat "rc=" (str (at r1 0)) " em=" (str (elf-machine elf-a1)) " err=" (trim-nl (at r1 2)))))
+         (f2 (run-elf-check elf-a1 t qemu want3 "alien-link aarch64-linux cold qemu-aarch64 run"))
+         (elf-a2 (cat wd "/app_a64_2.elf"))
+         (r2 (run-timed (list "./build/alien-link" "--target" "aarch64" "--manifest" man
+                          "--out-elf" elf-a2 "--compiler" "./build/alien-compiler" "--cache-dir" cdir "--workers" "4" "--json")))
+         (f3 (report (and (fx= (at r2 0) 0) (fx= (elf-machine elf-a2) 183)
+                          (fx= (json-int (at r2 1) "misses") 0) (fx> (json-int (at r2 1) "hits") 0))
+               (cat "alien-link --target aarch64 alias warm cache hit (misses=0, " (str (at r2 3)) " ms)")
+               (cat "rc=" (str (at r2 0)) " out=" (trim-nl (at r2 1)) " err=" (trim-nl (at r2 2)))))
+         (elf-o2 (cat wd "/app_a64_o2.elf"))
+         (ro2a (run-timed (list "./build/alien-link" "--target" "aarch64-linux" "-O2" "--manifest" man
+                            "--out-elf" elf-o2 "--compiler" "./build/alien-compiler" "--cache-dir" cdir "--workers" "4" "--json")))
+         (sha-o2 (file-sha elf-o2))
+         (ro2b (run-timed (list "./build/alien-link" "--target" "aarch64" "-O2" "--manifest" man
+                            "--out-elf" elf-o2 "--compiler" "./build/alien-compiler" "--cache-dir" cdir "--workers" "4" "--json")))
+         (f4 (report (and (fx= (at ro2a 0) 0) (fx= (at ro2b 0) 0) (fx= (elf-machine elf-o2) 183)
+                          (fx> (json-int (at ro2a 1) "misses") 0) (fx= (json-int (at ro2b 1) "misses") 0)
+                          (fx> (len sha-o1) 0) (fx> (len sha-o2) 0) (not (equal sha-o1 sha-o2)))
+               (cat "alien-link aarch64-linux -O2 cold miss + distinct ELF hash vs -O1 + warm hit ("
+                 (str (at ro2a 3)) " ms / " (str (at ro2b 3)) " ms)")
+               (cat "rc1=" (str (at ro2a 0)) " m1=" (str (json-int (at ro2a 1) "misses"))
+                 " m2=" (str (json-int (at ro2b 1) "misses")) " sha_eq=" (str (equal sha-o1 sha-o2)))))
+         (f5 (run-elf-check elf-o2 t qemu want3 "alien-link aarch64-linux -O2 qemu-aarch64 run"))
+         (cli-elf (cat wd "/cli_a64_o2.elf"))
+         (rcli (run-timed (list "./build/alien" "--file" "examples/hello_pure.aln" "-O2" "--target" "aarch64-linux"
+                            "--xao-cache" cdir "--bin" cli-elf)))
+         (f-cli (report (and (fx= (at rcli 0) 0) (fx= (elf-machine cli-elf) 183))
+                  (cat "alien --xao-cache --target aarch64-linux -O2 allowed & links EM_AARCH64 (" (str (at rcli 3)) " ms)")
+                  (cat "rc=" (str (at rcli 0)) " em=" (str (elf-machine cli-elf)) " err=" (trim-nl (at rcli 2)))))
+         (elf-x64 (cat wd "/app_x64.elf"))
+         (rx (run-timed (list "./build/alien-link" "--target" "x86_64-linux" "--manifest" man
+                          "--out-elf" elf-x64 "--compiler" "./build/alien-compiler" "--cache-dir" cdir "--workers" "4" "--json")))
+         (ra-after (run-timed (list "./build/alien-link" "--target" "aarch64-linux" "--manifest" man
+                                "--out-elf" elf-a2 "--compiler" "./build/alien-compiler" "--cache-dir" cdir "--workers" "4" "--json")))
+         (f6 (report (and (fx= (at rx 0) 0) (fx= (elf-machine elf-x64) 62)
+                          (fx= (at ra-after 0) 0) (fx= (json-int (at ra-after 1) "misses") 0))
+               "alien-link shared-cache x86_64-linux (EM=62) + aarch64-linux (EM=183) zero collision"
+               (cat "rx=" (str (at rx 0)) " emx=" (str (elf-machine elf-x64)) " ra=" (trim-nl (at ra-after 1)))))
+         (f7 (run-elf-check elf-x64 nil "" want3 "alien-link x86_64-linux native parity run"))
+         (_edit (write-xao-project proj 5))
+         (want5 "(86 36 65 a64_xao7_ok)")
+         (elf-a3 (cat wd "/app_a64_edit.elf"))
+         (r3 (run-timed (list "./build/alien-link" "--target" "aarch64-linux" "--manifest" man
+                          "--out-elf" elf-a3 "--compiler" "./build/alien-compiler" "--cache-dir" cdir "--workers" "4" "--json")))
+         (um (json-int (at r3 1) "user_misses"))
+         (uh (json-int (at r3 1) "user_hits"))
+         (f8 (report (and (fx= (at r3 0) 0) (fx= (elf-machine elf-a3) 183) (fx= um 1) (fx= uh 3))
+               (cat "alien-link aarch64-linux 1-module edit invalidation (user_misses=1, user_hits=3, " (str (at r3 3)) " ms)")
+               (cat "rc=" (str (at r3 0)) " um=" (str um) " uh=" (str uh) " out=" (trim-nl (at r3 1)) " err=" (trim-nl (at r3 2)))))
+         (f9 (run-elf-check elf-a3 t qemu want5 "alien-link aarch64-linux post-edit qemu-aarch64 run")))
+    (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f-cli (fx+ f6 (fx+ f7 (fx+ f8 f9)))))))))))
+
+;; Generate space-separated export names `w0 w1 ... w<n-1>` for `m_par40`.
+(def- mk-par40-exports ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (mk-par40-exports (fx+ i 1) n (cons (cat " w" (str i)) acc))))
+
+;; Generate `n` exported self-recursive loop functions inside `m_par40` (>= 40 surviving fns for 8-way A64 XAO).
+(def- mk-par40-fns ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let ((si (str i)))
+      (mk-par40-fns (fx+ i 1) n
+        (cons (cat "  (def w" si " ((k i64) (lim i64) (s i64)) -> i64\n"
+                   "    (if (>= k lim) s (w" si " (+ k 1) lim (+ s (+ (* k 3) " si ")))))\n")
+          acc)))))
+
+;; Generate call chain `(+ (w0 0 6 0) (+ (w1 0 6 1) ... 0))` for `m_par40/sum-all`.
+(def- mk-par40-sum ((i i64) (n i64)) -> str
+  (if (fx>= i n)
+    "0"
+    (let ((si (str i)))
+      (cat "(+ (w" si " 0 6 " si ") " (mk-par40-sum (fx+ i 1) n) ")"))))
+
+;; Reference sum for `m_par40/sum-all` with `n` workers and `lim = 6`.
+(def- par40-expected ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    ;; w_i(0, 6, i) = i + sum_{k=0..5}(3*k + i) = 7*i + 45
+    (par40-expected (fx+ i 1) n (fx+ acc (fx+ (fx* 7 i) 45)))))
+
+;; Check 5: 42-function AArch64 user unit built via `alien-link -O2` (8-way `xa-air-xao-a64-compile-par` path),
+;; verifying repeat-build determinism, `--verify-ir` parity, and `qemu-aarch64` output parity.
+(def- check-a64-xao-par40 ((wd str) (qemu str)) -> i64 (!io !fs !exec !try)
+  (let* ((proj (cat wd "/par40_proj"))
+         (c1 (cat wd "/par40_c1"))
+         (c2 (cat wd "/par40_c2"))
+         (cv (cat wd "/par40_cv"))
+         (_mk (sys-exec (list "/bin/mkdir" "-m" "700" "-p" proj c1 c2 cv) ""))
+         (p1 (cat proj "/m_par40.aln"))
+         (p2 (cat proj "/main.aln"))
+         (man (cat proj "/par40.manifest"))
+         (_w1 (write-file p1
+                (cat "(module m_par40\n"
+                     "  (export sum-all tag-ok" (mk-par40-exports 0 40 nil) ")\n"
+                     (mk-par40-fns 0 40 nil)
+                     "  (def tag-ok () -> sym 'a64_par42_ok)\n"
+                     "  (def sum-all () -> i64 " (mk-par40-sum 0 40) "))\n")))
+         (_w2 (write-file p2
+                (cat "(import m_par40 :as mp)\n"
+                     "(def main () -> (list any) (list (mp/sum-all) (mp/tag-ok)))\n")))
+         (_wm (write-file man (cat p1 "\n" p2 "\n")))
+         (want (cat "(" (str (par40-expected 0 40 0)) " a64_par42_ok)"))
+         (e1 (cat wd "/par40_1.elf"))
+         (e2 (cat wd "/par40_2.elf"))
+         (ev (cat wd "/par40_ver.elf"))
+         (r1 (run-timed (list "./build/alien-link" "--target" "aarch64-linux" "-O2" "--manifest" man
+                          "--out-elf" e1 "--compiler" "./build/alien-compiler" "--cache-dir" c1 "--workers" "4" "--json")))
+         (r2 (run-timed (list "./build/alien-link" "--target" "aarch64-linux" "-O2" "--manifest" man
+                          "--out-elf" e2 "--compiler" "./build/alien-compiler" "--cache-dir" c2 "--workers" "4" "--json")))
+         (rv (run-timed (list "./build/alien-link" "--target" "aarch64-linux" "-O2" "--verify-ir" "--manifest" man
+                          "--out-elf" ev "--compiler" "./build/alien-compiler" "--cache-dir" cv "--workers" "4" "--json")))
+         (s1 (file-sha e1))
+         (s2 (file-sha e2))
+         (f1 (report (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (elf-machine e1) 183)
+                          (fx> (len s1) 0) (equal s1 s2))
+               (cat "alien-link aarch64-linux -O2 42-fn user unit 8-way repeat determinism (" (str (at r1 3)) " ms)")
+               (cat "rc1=" (str (at r1 0)) " rc2=" (str (at r2 0)) " sha1=" s1 " sha2=" s2 " err=" (trim-nl (at r1 2)))))
+         (f2 (report (and (fx= (at rv 0) 0) (fx= (elf-machine ev) 183))
+               (cat "alien-link aarch64-linux -O2 --verify-ir 42-fn user unit (" (str (at rv 3)) " ms)")
+               (cat "rc=" (str (at rv 0)) " em=" (str (elf-machine ev)) " err=" (trim-nl (at rv 2)))))
+         (f3 (run-elf-check e1 t qemu want "alien-link aarch64-linux -O2 42-fn par qemu-aarch64 run"))
+         (f4 (run-elf-check ev t qemu want "alien-link aarch64-linux -O2 --verify-ir 42-fn qemu-aarch64 run")))
+    (fx+ f1 (fx+ f2 (fx+ f3 f4)))))
+
+;; Script entry point running all Track 4 parallel AIR-O2 and AArch64 XAO7 checks via `sh/with-temp-dir`.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((fails
+          (sh/with-temp-dir "p3-par-o2-a64-xao"
+            (lambda ((wd str)) -> i64
+              (let* ((qemu (find-qemu))
+                     (node (find-node))
+                     (f1 (check-air-det wd))
+                     (f2 (check-o2-determinism wd))
+                     (f3 (check-obj-par wd node))
+                     (f4 (check-a64-xao wd qemu))
+                     (f5 (check-a64-xao-par40 wd qemu)))
+                (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5)))))))))
+    (if (fx= fails 0)
+      (progn (print "[PASS] p3_par_o2_a64_xao_test: all checks passed") 0)
+      (progn (print (cat "[FAIL] p3_par_o2_a64_xao_test: " (str fails) " failure(s)")) 1))))

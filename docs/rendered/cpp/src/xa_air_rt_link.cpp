@@ -3243,6 +3243,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_truthy(xa_air_rt_diet_has_sub_p(nm, "u8_set")) ||
       al_truthy(xa_air_rt_diet_has_sub_p(nm, "beam_")) ||
       al_truthy(xa_air_rt_diet_has_sub_p(nm, "code_rows")) ||
+      al_truthy(xa_air_rt_diet_has_sub_p(nm, "pread_u8")) ||
+      al_truthy(xa_air_rt_diet_has_sub_p(nm, "mmap_read_u8")) ||
       al_equal(nm, "rt_b_f64_vec_mask_filter") ||
       al_equal(nm, "rt_b_i32_vec_mask_range") ||
       al_equal(nm, "rt_b_i64_vec_count_distinct_sel") ||
@@ -3538,6 +3540,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return xa_air_rt_in_list_p("rt_clo_cli_args", u_both);
     }
   );
+  const auto all_zero_eff = al_and(
+    all_zero_p,
+    [&]() -> AlVal {
+      return (!(al_truthy(xa_air_rt_in_list_p("rt_w2s_jit_cli_exec", extra_roots))));
+    }
+  );
   const auto a0 = xa_air_rt_standalone_jit_alts();
   const auto a1 = al_if(al_truthy(par_p), [&]() { return a0; }, [&]() { return al_cons(al_cons("rt_sb_unlock_locks", "rt_sb_unlock_locks_nopar"), a0); });
   const auto a2 = [&]() -> AlVal {
@@ -3600,7 +3608,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     u_both,
     cmod,
     cli_main_p,
-    all_zero_p,
+    all_zero_eff,
     has_repl_p,
     scalar_p,
     cli_args_p,
@@ -3614,7 +3622,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         (!al_truthy(try_p)),
         [&]() -> AlVal {
           return al_and(
-            al_or(cli_main_p, [&]() -> AlVal { return all_zero_p; }),
+            al_or(cli_main_p, [&]() -> AlVal { return all_zero_eff; }),
             [&]() -> AlVal {
               return ((!al_is_null(cmod)) &&
                 al_is_null(xa_cmod_xcmsymord(cmod)) &&
@@ -3646,7 +3654,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       (!al_truthy(par_p)) &&
       (!al_truthy(try_p)) &&
       al_truthy(scalar_p) &&
-      (al_truthy(cli_main_p) || al_truthy(all_zero_p))) {
+      (al_truthy(cli_main_p) || al_truthy(all_zero_eff))) {
       return xa_append_fast(xa_air_rt_cli_min_elf_alts(), a6);
     } else {
       return a6;

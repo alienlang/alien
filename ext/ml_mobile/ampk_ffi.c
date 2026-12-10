@@ -522,3 +522,117 @@ int32_t ampk_ffi_vad_reset(int32_t handle) {
     ffi_clear_err();
     return 0;
 }
+
+/* Row provider over a validated packed hex RGB8 image (6 hex chars per pixel, rows 6 * w chars apart): decodes
+ * row y into the vision workspace's row buffer, so the FFI embeds without any allocation. */
+typedef struct {
+    const char *hex;
+    uint32_t w;
+} ffi_hex_rows;
+
+static const uint8_t *ffi_hex_row(void *ctx, uint32_t y, uint8_t *scratch) {
+    const ffi_hex_rows *r = (const ffi_hex_rows *)ctx;
+    const uint8_t *p = (const uint8_t *)r->hex + 6ull * r->w * y;
+    for (uint32_t i = 0u; i < 3u * r->w; i++) {
+        int hi = hex_nibble(p[2u * i]), lo = hex_nibble(p[2u * i + 1u]);
+        if (hi < 0 || lo < 0) return NULL;
+        scratch[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return scratch;
+}
+
+/* Validate that model m is a vision model with IMAGE_ENCODE and roles (Section 7.2). */
+static int32_t ffi_image_kind_ok(const ampk_model *m) {
+    if (ampk_meta32(&m->pi, AMPK_M_MODEL_KIND) != AMPK_KIND_VISION || m->image_op_count == 0u ||
+        !m->role_ptr[AMPK_ROLE_RGB_IN] || !m->role_ptr[AMPK_ROLE_EMBEDDING_OUT] || m->lay.vis_ws_size == 0u) {
+        return ffi_record_msg(AMPK_ERR_UNSUPPORTED, "model lacks vision IMAGE_ENCODE program");
+    }
+    return AMPK_OK;
+}
+
+/* Validate an image-embed request before anything changes (Section 7.2): a non-vision model is
+ * AMPK_ERR_UNSUPPORTED, then the size, the hex digits and the exact length are AMPK_ERR_ARG. */
+static int32_t ffi_image_precheck(const ampk_model *m, const char *hex, int32_t w, int32_t h) {
+    int32_t kind_rc = ffi_image_kind_ok(m);
+    if (kind_rc != AMPK_OK) return kind_rc;
+    if (!hex || w < 1 || h < 1 || w > (int32_t)AMPK_VIS_MAX_EDGE || h > (int32_t)AMPK_VIS_MAX_EDGE) {
+        return ffi_record_msg(AMPK_ERR_ARG, "invalid image size or null hex");
+    }
+    uint64_t nch = 6ull * (uint32_t)w * (uint32_t)h;
+    for (uint64_t i = 0u; i < nch; i++) {
+        if (hex_nibble((uint8_t)hex[i]) < 0) return ffi_record_msg(AMPK_ERR_ARG, "invalid or short hex image");
+    }
+    if (hex[nch] != '\0') return ffi_record_msg(AMPK_ERR_ARG, "image hex length mismatch");
+    return AMPK_OK;
+}
+
+/* Embed a tightly packed w x h RGB8 image supplied as 6 * w * h hex chars (validated upfront, exact length);
+ * returns the embedding dimension (read it with ampk_ffi_embed_bits) or -err_code < 0. A rejected request
+ * (UNSUPPORTED or ARG) keeps the previous embedding readable; only a failure after execution starts, which zeroes
+ * EMBEDDING_OUT, invalidates it. */
+int32_t ampk_ffi_image_embed_hex(int32_t handle, const char *hex, int32_t w, int32_t h) {
+    ampk_model *m = NULL;
+    int32_t slot = 0;
+    int32_t acq = acquire_handle(handle, &m, &slot);
+    if (acq != AMPK_OK) return acq;
+    int32_t pre = ffi_image_precheck(m, hex, w, h);
+    if (pre != AMPK_OK) {
+        release_handle(slot);
+        return pre;
+    }
+    ffi_hex_rows rows = {hex, (uint32_t)w};
+    const float *emb = NULL;
+    int32_t dim = 0;
+    ampk_err e = {0, NULL};
+    int rc = ampk_image_embed_rows(m, ffi_hex_row, &rows, w, h, &emb, &dim, &e);
+    m->ffi_emb_dim = (rc == AMPK_OK) ? dim : 0;
+    release_handle(slot);
+    if (rc != AMPK_OK) return ffi_record_err(rc, &e);
+    ffi_clear_err();
+    return dim;
+}
+
+/* Embed a tightly packed w x h RGB8 image from raw bytes (exact length 3 * w * h, embedded 0x00 bytes safe,
+ * up to 4096 x 4096 = 50,331,648 B with zero hex expansion). Non-vision models fail AMPK_ERR_UNSUPPORTED
+ * before argument checks; rejected requests keep m->ffi_emb_dim and EMBEDDING_OUT intact. */
+int32_t ampk_ffi_image_embed_raw(int32_t handle, const uint8_t *rgb, int64_t byte_len, int32_t w, int32_t h) {
+    ampk_model *m = NULL;
+    int32_t slot = 0;
+    int32_t acq = acquire_handle(handle, &m, &slot);
+    if (acq != AMPK_OK) return acq;
+    int32_t kind_rc = ffi_image_kind_ok(m);
+    if (kind_rc != AMPK_OK) {
+        release_handle(slot);
+        return kind_rc;
+    }
+    if (!rgb || w < 1 || h < 1 || w > (int32_t)AMPK_VIS_MAX_EDGE || h > (int32_t)AMPK_VIS_MAX_EDGE ||
+        byte_len != (int64_t)(3ull * (uint32_t)w * (uint32_t)h)) {
+        release_handle(slot);
+        return ffi_record_msg(AMPK_ERR_ARG, "invalid image size, null buffer, or length mismatch");
+    }
+    const float *emb = NULL;
+    int32_t dim = 0;
+    ampk_err e = {0, NULL};
+    int rc = ampk_image_embed(m, rgb, (size_t)byte_len, w, h, 3 * w, &emb, &dim, &e);
+    m->ffi_emb_dim = (rc == AMPK_OK) ? dim : 0;
+    release_handle(slot);
+    if (rc != AMPK_OK) return ffi_record_err(rc, &e);
+    ffi_clear_err();
+    return dim;
+}
+
+/* Raw unsigned binary32 bits (0..0xFFFFFFFF) of embedding value idx of the last successful image embed. */
+int64_t ampk_ffi_embed_bits(int32_t handle, int32_t idx) {
+    ampk_model *m = NULL;
+    int32_t slot = 0;
+    int32_t acq = acquire_handle(handle, &m, &slot);
+    if (acq != AMPK_OK) return (int64_t)acq;
+    if (idx < 0 || idx >= m->ffi_emb_dim || !m->role_ptr[AMPK_ROLE_EMBEDDING_OUT]) {
+        release_handle(slot);
+        return (int64_t)ffi_record_msg(AMPK_ERR_ARG, "embedding index out of range");
+    }
+    float v = ((const float *)(const void *)m->role_ptr[AMPK_ROLE_EMBEDDING_OUT])[idx];
+    release_handle(slot);
+    ffi_clear_err();
+    return (int64_t)ampk_f32_bits(v);
+}

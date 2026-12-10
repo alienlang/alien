@@ -511,6 +511,133 @@ theorem gp4_agst_titan_defense_sizes :
     game_agst_frame_agst_expected_bytes_typed 1 1960 = 2560 := by
   decide
 
+-- ===========================================================================
+-- G-P5: Deterministic Rollback Netcode & Ghost Replay Safety (lib/game/rollback.aln)
+-- ===========================================================================
+
+theorem gp5_rb_window_positive :
+    game_rollback_rb_window_typed = 16 ∧ 0 < game_rollback_rb_window_typed := by
+  decide
+
+theorem gp5_rb_slot_negative_safe (tick : Int) (h0 : -1000000 ≤ tick) (h1 : tick < 0) :
+    game_rollback_rb_slot_typed tick = 0 := by
+  unfold game_rollback_rb_slot_typed
+  rw [wrap_id tick (by omega) (by omega), wrap_id 0 (by decide) (by decide)]
+  simp [h1]
+
+theorem gp5_rb_slot_window_bijective (t1 t2 : Int)
+    (h0 : 0 ≤ t1) (h1 : t1 < 16) (h2 : 0 ≤ t2) (h3 : t2 < 16)
+    (heq : game_rollback_rb_slot_typed t1 = game_rollback_rb_slot_typed t2) :
+    t1 = t2 := by
+  have ht1 : t1 = 0 ∨ t1 = 1 ∨ t1 = 2 ∨ t1 = 3 ∨ t1 = 4 ∨ t1 = 5 ∨ t1 = 6 ∨ t1 = 7 ∨
+             t1 = 8 ∨ t1 = 9 ∨ t1 = 10 ∨ t1 = 11 ∨ t1 = 12 ∨ t1 = 13 ∨ t1 = 14 ∨ t1 = 15 := by omega
+  have ht2 : t2 = 0 ∨ t2 = 1 ∨ t2 = 2 ∨ t2 = 3 ∨ t2 = 4 ∨ t2 = 5 ∨ t2 = 6 ∨ t2 = 7 ∨
+             t2 = 8 ∨ t2 = 9 ∨ t2 = 10 ∨ t2 = 11 ∨ t2 = 12 ∨ t2 = 13 ∨ t2 = 14 ∨ t2 = 15 := by omega
+  rcases ht1 with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+                  rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+  rcases ht2 with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+                  rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+  first | rfl | (exfalso; revert heq; decide)
+
+theorem gp5_rb_clamp_target_bounded (cur conf req : Int)
+    (hc0 : 0 ≤ cur) (hc1 : cur ≤ 100000000)
+    (hf0 : 0 ≤ conf) (hf1 : conf ≤ cur)
+    (hr0 : -1000000 ≤ req) (hr1 : req ≤ 100000000) :
+    conf ≤ game_rollback_rb_clamp_rollback_target_typed cur conf req ∧
+    game_rollback_rb_clamp_rollback_target_typed cur conf req ≤ cur ∧
+    cur - game_rollback_rb_clamp_rollback_target_typed cur conf req ≤ 16 := by
+  unfold game_rollback_rb_clamp_rollback_target_typed
+  dsimp only
+  have wc := wrap_id cur (by omega) (by omega)
+  have w16 := wrap_id 16 (by decide) (by decide)
+  have wf := wrap_id conf (by omega) (by omega)
+  have wr := wrap_id req (by omega) (by omega)
+  have w0 := wrap_id 0 (by decide) (by decide)
+  by_cases h16 : aFxWrap cur > aFxWrap 16
+  · simp only [h16, ↓reduceDIte]
+    have hgt : cur > 16 := by omega
+    rw [sub_id cur 16 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)]
+    have wm := wrap_id (cur - 16) (by omega) (by omega)
+    split <;> split <;> split <;> (try split) <;> omega
+  · simp only [h16, ↓reduceDIte]
+    have hle : cur ≤ 16 := by omega
+    split <;> split <;> split <;> (try split) <;> omega
+
+theorem gp5_rb_next_confirmed_monotonic (cur conf ack : Int)
+    (hc0 : 0 ≤ cur) (hc1 : cur ≤ 100000000)
+    (hf0 : 0 ≤ conf) (hf1 : conf ≤ cur)
+    (ha0 : -1000000 ≤ ack) (ha1 : ack ≤ 100000000) :
+    conf ≤ game_rollback_rb_next_confirmed_typed cur conf ack ∧
+    game_rollback_rb_next_confirmed_typed cur conf ack ≤ cur := by
+  unfold game_rollback_rb_next_confirmed_typed
+  dsimp only
+  have wc := wrap_id cur (by omega) (by omega)
+  have wf := wrap_id conf (by omega) (by omega)
+  have wa := wrap_id ack (by omega) (by omega)
+  by_cases h1 : aFxWrap ack > aFxWrap cur
+  · simp only [h1, ↓reduceDIte]
+    split <;> omega
+  · simp only [h1, ↓reduceDIte]
+    split <;> omega
+
+theorem gp5_rb_no_mispredict_zero_resim (cur conf req : Int) :
+    game_rollback_rb_resim_steps_typed cur conf req 0 = 0 := by
+  unfold game_rollback_rb_resim_steps_typed
+  simp
+
+theorem gp5_rb_resim_steps_bounded (cur conf req : Int)
+    (hc0 : 0 ≤ cur) (hc1 : cur ≤ 100000000)
+    (hf0 : 0 ≤ conf) (hf1 : conf ≤ cur)
+    (hr0 : -1000000 ≤ req) (hr1 : req ≤ 100000000) :
+    0 ≤ game_rollback_rb_resim_steps_typed cur conf req 1 ∧
+    game_rollback_rb_resim_steps_typed cur conf req 1 ≤ 16 := by
+  have hb := gp5_rb_clamp_target_bounded cur conf req hc0 hc1 hf0 hf1 hr0 hr1
+  unfold game_rollback_rb_resim_steps_typed
+  have h10 : ¬ (aFxWrap 1 = aFxWrap 0) := by decide
+  simp only [h10, ↓reduceDIte]
+  have hlo : 0 ≤ game_rollback_rb_clamp_rollback_target_typed cur conf req := by omega
+  have hhi : game_rollback_rb_clamp_rollback_target_typed cur conf req ≤ cur := hb.2.1
+  have hdiff : cur - game_rollback_rb_clamp_rollback_target_typed cur conf req ≤ 16 := hb.2.2
+  rw [wrap_id cur (by omega) (by omega),
+      wrap_id (game_rollback_rb_clamp_rollback_target_typed cur conf req) (by omega) (by omega)]
+  by_cases hgt : cur > game_rollback_rb_clamp_rollback_target_typed cur conf req
+  · simp only [hgt, ↓reduceDIte]
+    rw [sub_id cur (game_rollback_rb_clamp_rollback_target_typed cur conf req)
+        (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    omega
+  · simp only [hgt, ↓reduceDIte]; omega
+
+theorem gp5_rb_mispredict_reflexive_false (k px : Int) :
+    game_rollback_rb_mispredict_p_typed k k px px = false := by
+  unfold game_rollback_rb_mispredict_p_typed
+  simp
+
+theorem gp5_rb_ghost_next_idx_bounded (idx total : Int)
+    (ht0 : 0 ≤ total) (ht1 : total ≤ 100000)
+    (hi0 : -1000 ≤ idx) (hi1 : idx ≤ 100000) :
+    0 ≤ game_rollback_rb_ghost_next_idx_typed idx total ∧
+    game_rollback_rb_ghost_next_idx_typed idx total ≤ total := by
+  unfold game_rollback_rb_ghost_next_idx_typed
+  rw [wrap_id total (by omega) (by omega), wrap_id idx (by omega) (by omega),
+      wrap_id 0 (by decide) (by decide)]
+  by_cases hle : total ≤ 0
+  · simp only [hle, ↓reduceDIte]; omega
+  · simp only [hle, ↓reduceDIte]
+    by_cases hneg : idx < 0
+    · simp only [hneg, ↓reduceDIte]; omega
+    · simp only [hneg, ↓reduceDIte]
+      by_cases hlt : idx < total
+      · simp only [hlt, ↓reduceDIte]
+        rw [add_id idx 1 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)]
+        omega
+      · simp only [hlt, ↓reduceDIte]; omega
+
+theorem gp5_rb_valid_window_rejects_excess_horizon :
+    game_rollback_rb_valid_window_p_typed 100 84 = true ∧
+    game_rollback_rb_valid_window_p_typed 100 83 = false ∧
+    game_rollback_rb_valid_window_p_typed 10 11 = false := by
+  decide
+
 end GameProofs
 
 -- ===========================================================================
@@ -546,3 +673,13 @@ end GameProofs
 #print axioms GameProofs.gp4_agst_rejects_unaligned_body
 #print axioms GameProofs.gp4_agst_kepler_dash_sizes
 #print axioms GameProofs.gp4_agst_titan_defense_sizes
+#print axioms GameProofs.gp5_rb_window_positive
+#print axioms GameProofs.gp5_rb_slot_negative_safe
+#print axioms GameProofs.gp5_rb_slot_window_bijective
+#print axioms GameProofs.gp5_rb_clamp_target_bounded
+#print axioms GameProofs.gp5_rb_next_confirmed_monotonic
+#print axioms GameProofs.gp5_rb_no_mispredict_zero_resim
+#print axioms GameProofs.gp5_rb_resim_steps_bounded
+#print axioms GameProofs.gp5_rb_mispredict_reflexive_false
+#print axioms GameProofs.gp5_rb_ghost_next_idx_bounded
+#print axioms GameProofs.gp5_rb_valid_window_rejects_excess_horizon

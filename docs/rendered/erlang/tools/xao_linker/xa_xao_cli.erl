@@ -1730,6 +1730,7 @@ xal_st_a64_veneer_and_guards() ->
                             KA64 = xal_compiler_cache_key("aarch64-linux", "same"),
                             FakeFs = [al_vec([0, "a.aln", 1, 0, xal_hash16("x")])],
                             {values, CliA64, CliErr1} = xal_parse_cli(["--target", "arm64-linux"], xal_default_cli_opts()),
+                            {values, CliA64b, CliErr1b} = xal_parse_cli(["--target", "aarch64"], xal_default_cli_opts()),
                             case (not (WFarBl =:= 2483027972)) of
                                 true -> ("a64 veneer bl mismatch: " ++ al_str(WFarBl));
                                 false -> case (not (WFarB =:= 335544323)) of
@@ -1750,13 +1751,16 @@ xal_st_a64_veneer_and_guards() ->
                                                                 true -> "manifest key collided across targets";
                                                                 false -> case (al_truthy(CliErr1) orelse (not (al_at(CliA64, 8) =:= "aarch64-linux"))) of
                                                                     true -> "alien-link --target arm64-linux normalization failed";
-                                                                    false -> case al_null(xal_err_of(xal_parse_cli(["--target", "riscv64-linux"], xal_default_cli_opts()))) of
-                                                                        true -> "alien-link invalid --target was not rejected";
-                                                                        false -> case al_null(xal_err_of(xal_parse_cli(["--backend", "elf"], xal_default_cli_opts()))) of
-                                                                            true -> "alien-link --backend was not rejected";
-                                                                            false -> case al_null(xal_err_of(xal_parse_cli(["--target", "x86_64-linux-air"], xal_default_cli_opts()))) of
-                                                                                true -> "alien-link --target x86_64-linux-air was not rejected";
-                                                                                false -> nil
+                                                                    false -> case (al_truthy(CliErr1b) orelse (not (al_at(CliA64b, 8) =:= "aarch64-linux"))) of
+                                                                        true -> "alien-link --target aarch64 normalization failed";
+                                                                        false -> case al_null(xal_err_of(xal_parse_cli(["--target", "riscv64-linux"], xal_default_cli_opts()))) of
+                                                                            true -> "alien-link invalid --target was not rejected";
+                                                                            false -> case al_null(xal_err_of(xal_parse_cli(["--backend", "elf"], xal_default_cli_opts()))) of
+                                                                                true -> "alien-link --backend was not rejected";
+                                                                                false -> case al_null(xal_err_of(xal_parse_cli(["--target", "x86_64-linux-air"], xal_default_cli_opts()))) of
+                                                                                    true -> "alien-link --target x86_64-linux-air was not rejected";
+                                                                                    false -> nil
+                                                                                end
                                                                             end
                                                                         end
                                                                     end
@@ -1883,6 +1887,8 @@ xal_st_a64_fwd_veneer_and_guards() ->
                                         )) of
                                             true -> "a64 ADR21 rd=31 (XZR/SP) was not rejected";
                                             false -> case (not ((xal_norm_target("arm64-linux") =:= "aarch64-linux") andalso
+                                                (xal_norm_target("aarch64") =:= "aarch64-linux") andalso
+                                                (xal_norm_target("arm64") =:= "aarch64-linux") andalso
                                                 (xal_norm_target("x86-64-linux") =:= "x86_64-linux") andalso
                                                 al_null(xal_norm_target("riscv64-linux")))) of
                                                 true -> "xal-norm-target failed";

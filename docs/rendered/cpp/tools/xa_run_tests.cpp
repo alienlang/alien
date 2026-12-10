@@ -4487,6 +4487,18 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
     ),
     xrt_mk_job(
       al_sym("temp-cmd"),
+      "p3-par-o2-a64-xao",
+      "",
+      std::vector<AlVal>{
+        repo,
+        need_cd,
+        "p3t4",
+        xrt_aln_script(repo, "tests/compiler/p3_par_o2_a64_xao_test.aln", nullptr),
+        env_s,
+      }
+    ),
+    xrt_mk_job(
+      al_sym("temp-cmd"),
       "o2-licm-loopsroa-soundness",
       "",
       std::vector<AlVal>{

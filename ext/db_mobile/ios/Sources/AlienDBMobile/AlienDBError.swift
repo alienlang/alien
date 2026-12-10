@@ -77,6 +77,9 @@ public enum AlienDBError: Error, Equatable, Sendable, CustomStringConvertible {
     case unknownOutcome
     case durabilityLost(fromLsn: UInt64, toLsn: UInt64)
     case io
+    case sealedProfileRequired
+    case authFailed
+    case wrongKey
     case integerOutOfRange(Int64)
     case invalidBridgeStoreId(String)
     case notOpen
@@ -123,6 +126,12 @@ public enum AlienDBError: Error, Equatable, Sendable, CustomStringConvertible {
             return .durabilityLost(fromLsn: 0, toLsn: 0)
         case Int32(ADM_ERR_IO):
             return .io
+        case Int32(ADM_ERR_UNSUPPORTED_PROFILE):
+            return .sealedProfileRequired
+        case Int32(ADM_ERR_AUTH_FAILED):
+            return .authFailed
+        case Int32(ADM_ERR_WRONG_KEY):
+            return .wrongKey
         default:
             return .unknownStatus(code)
         }
@@ -169,6 +178,12 @@ public enum AlienDBError: Error, Equatable, Sendable, CustomStringConvertible {
             return "AlienDBError.durabilityLost: flush failed for LSN range \(fromLsn)...\(toLsn)"
         case .io:
             return "AlienDBError.io: platform I/O error"
+        case .sealedProfileRequired:
+            return "AlienDBError.sealedProfileRequired: sealed ADME v1 profile or key is required"
+        case .authFailed:
+            return "AlienDBError.authFailed: ADME v1 AEAD authentication failed"
+        case .wrongKey:
+            return "AlienDBError.wrongKey: invalid or wrong ADME v1 encryption key"
         case let .integerOutOfRange(val):
             return "AlienDBError.integerOutOfRange: \(val) outside signed 61-bit range"
         case let .invalidBridgeStoreId(id):

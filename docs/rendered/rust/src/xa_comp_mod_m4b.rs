@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 216 fns, 0 structs | 21 effectful]
+// [Alien pure view (rust) | 217 fns, 0 structs | 21 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1812,15 +1812,15 @@ pub fn xa_air_m4b_inline_blocks(blocks: Val, i: Val, n: Val, caller: Val, candid
     }
 }
 
-/// Rewrite callers with a small per-function expansion budget (`thin` names the thin callees), retaining original
-/// exported definitions.
-pub fn xa_air_m4b_inline_air_fns(fns: Val, candidates: Val, thin: Val, acc: Val) -> Val {
-    if fns.is_none() {
-        reverse(acc)
+/// Rewrite one caller with a small per-function expansion budget (`thin` names thin callees) and jump merging,
+/// skipping callers with zero matching `call` sites before allocating block-name maps.
+pub fn xa_air_m4b_inline_air_one(fn_: Val, candidates: Val, thin: Val) -> Val {
+    let blocks = xa_air_fn_blocks(fn_);
+    let nb = blocks.len();
+    if ((nb <= 0) ||
+        (!(al_truthy(&(xa_air_opt_h_inline_has_site_p(blocks, 0, nb, candidates, xa_air_fn_name(fn_))))))) {
+        fn_
     } else {
-        let fn_ = head(fns);
-        let blocks = xa_air_fn_blocks(fn_);
-        let nb = blocks.len();
         let nf = xa_air_m4b_inline_blocks(blocks, 0, nb, fn_, candidates, vec![
             xa_air_fn_valtbl(fn_),
             0,
@@ -1830,9 +1830,23 @@ pub fn xa_air_m4b_inline_air_fns(fns: Val, candidates: Val, thin: Val, acc: Val)
             0,
             thin,
             0,
-            (if (nb > 0) { xa_air_v_has_attr_p(xa_air_blk_attrs(al_at(blocks, 0)), "cold") } else { None })
+            xa_air_v_has_attr_p(xa_air_blk_attrs(al_at(blocks, 0)), "cold")
         ]);
-        xa_air_m4b_inline_air_fns(tail(fns), candidates, thin, cons((if al_eq(nf, fn_) { fn_ } else { xa_air_m4b_merge_jumps(nf) }), acc))
+        if al_eq(nf, fn_) {
+            fn_
+        } else {
+            xa_air_m4b_merge_jumps(nf)
+        }
+    }
+}
+
+/// Rewrite callers with a small per-function expansion budget (`thin` names the thin callees), retaining original
+/// exported definitions.
+pub fn xa_air_m4b_inline_air_fns(fns: Val, candidates: Val, thin: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        reverse(acc)
+    } else {
+        xa_air_m4b_inline_air_fns(tail(fns), candidates, thin, cons(xa_air_m4b_inline_air_one(head(fns), candidates, thin), acc))
     }
 }
 
@@ -2330,11 +2344,11 @@ pub fn xa_air_choose_nchunks(n: Val, unified_jit_p: Val) -> Val {
     }
 }
 
-/// Lower a list of scanned definitions to AIR-H, using LPT-balanced parallel chunks only when `>= 160` defs justify CFG marshaling.
+/// Lower a list of scanned definitions to AIR-H, using LPT-balanced parallel chunks from 64 defs on.
 pub fn xa_air_m4b_lower_defs_par(defs: Val, sigs: Val, top_fn: Val, pure_clo: Val) -> Val {
     let n = xa_list_len(defs);
-    if (n >= 160) {
-        let k = 16;
+    if (n >= 64) {
+        let k = (if (n >= 160) { 16 } else { 8 });
         let chunks = xa_air_lpt_partition(xa_air_weight_defs_loop(defs, None), k);
         let tasks = xa_air_mk_lower_tasks(chunks, 0, sigs, top_fn, pure_clo, None);
         xa_air_merge_lower_chunks(pmap_vec(xa_air_par_lower_chunk, tasks), 0, None, None)
@@ -4242,7 +4256,7 @@ pub fn xa_air_m4b_o2_inline_single_pass(cmod: Val, plan0: Val, chk: Val) -> Val 
     let final_cmod = nth(0, pk);
     let final_fns = nth(1, pk);
     let data = nth(2, pk);
-    if (xa_list_len(final_fns) >= 128) {
+    if (xa_list_len(final_fns) >= 64) {
         xa_air_m4b_finish_hmod_par(final_cmod, top_fn, None, final_fns, data, chk)
     } else {
         let _c = xa_air_run_deferred_chk(chk);

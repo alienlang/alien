@@ -5802,14 +5802,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Module entry of closure devirtualization, run before the AIR-H inliner: escape-free local closures of `-O2` functions
 /// become direct inlined calls of their lambdas (captures passed as values), and their allocations disappear.
 [[nodiscard]] AlVal xa_air_sroa_clo_fns(auto fns, auto dk) {
-  return xa_air_sroa_clo_fns_loop(
-    fns,
-    fns,
-    xa_air_sroa_fn_map(fns, AlMap{}),
-    al_if(al_is_null(dk), [&]() { return AlMap{}; }, [&]() { return dk; }),
-    nullptr,
-    nullptr
-  );
+  return xa_air_opt_par_sroa_clo_fns(fns, dk);
 }
 
 /// Repeats SROA rounds (bounded by `fuel`) so a record that only escaped into another record's fields (`Point` inside

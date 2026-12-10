@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 129 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 130 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4728,12 +4728,19 @@ func xaBeX64UpDeadRbpStP(off any, xs any, fuel int64) any {
 			rd := nth(1, x)
 			b := nth(2, x)
 			d := nth(3, x)
-			if ((rd == 4) || (rd == 5) || ((b == 5) && (d >= alWrap((off - 7))) && (d <= alWrap((off + 7))))) {
+			if ((rd == 4) ||
+				(rd == 5) ||
+				(b == 4) ||
+				((b == 5) && (d >= alWrap((off - 7))) && (d <= alWrap((off + 7))))) {
 				return nil
 			} else {
 				return xaBeX64UpDeadRbpStP(off, alTail(xs), alWrap((fuel - 1)))
 			}
-		} else if ((op == 14) && (!(nth(1, x) == 4)) && (!(nth(1, x) == 5)) && (!(nth(2, x) == 5))) {
+		} else if ((op == 14) &&
+			(!(nth(1, x) == 4)) &&
+			(!(nth(1, x) == 5)) &&
+			(!(nth(2, x) == 5)) &&
+			(!(nth(2, x) == 4))) {
 			return xaBeX64UpDeadRbpStP(off, alTail(xs), alWrap((fuel - 1)))
 		} else if alTruthy(func() any {
 			__xar_case_k := op
@@ -4857,18 +4864,22 @@ func xaBeX64UpNextKs(ins any, op any, smin any, ks any, acc any) any {
 	}
 }
 
-// True when any instruction in `xs` takes a frame address `(14 _ 5 _)` (`lea r, [rbp+disp]`).
+// True when any instruction in `xs` escapes a frame address (`lea`/`lea-sib`/`mov` from `rbp` or `rsp`).
 // local
 func xaBeX64UpEscRbpP(xs any) any {
 	if (xs == nil) {
 		return nil
-	} else if alTruthy(func() any {
-		x := alHead(xs)
-		return ((alHead(x) == 14) && (nth(2, x) == 5))
-	}()) {
-		return true
 	} else {
-		return xaBeX64UpEscRbpP(alTail(xs))
+		x := alHead(xs)
+		op := alHead(x)
+		if (((op == 14) && ((nth(2, x) == 5) || (nth(2, x) == 4))) ||
+			((op == 148) && ((nth(2, x) == 5) || (nth(3, x) == 5) || (nth(2, x) == 4))) ||
+			((op == 1) &&
+				(((nth(2, x) == 5) && (!(nth(1, x) == 4))) || ((nth(2, x) == 4) && (!(nth(1, x) == 5)))))) {
+			return true
+		} else {
+			return xaBeX64UpEscRbpP(alTail(xs))
+		}
 	}
 }
 
@@ -5226,6 +5237,23 @@ func xaBeX64OvfWalk(xs any, ltM any, callArityM any, retMask any, pfx any, nx an
 	}
 }
 
+// True when IR `xs` writes or reads TC MV lanes (`gs:[216]`/`gs:[224]`), matching `xa-be-x64-lv-split`.
+// local
+func xaBeX64OvfHasMvP(xs any) any {
+	if (xs == nil) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if (((op == 71) && ((nth(1, ins) == 216) || (nth(1, ins) == 224))) ||
+			((op == 70) && (nth(2, ins) == 224))) {
+			return true
+		} else {
+			return xaBeX64OvfHasMvP(alTail(xs))
+		}
+	}
+}
+
 // Collapse checked fixnum `add`/`sub` copy-around-overflow (`mov t,a; ...; add/sub t,b; jo L; mov dst,t`) into
 // in-place `add/sub dst,other; jo L_undo` with a cold 2-insn exact modular undo stub `(sub/add dst,other; jmp L)`.
 func xaBeX64OvfUndo(ir any, callArityM any, mvRetP any) any {
@@ -5235,7 +5263,7 @@ func xaBeX64OvfUndo(ir any, callArityM any, mvRetP any) any {
 		(!alTruthy(xaBeX64OvfHasJoP(ir)))) {
 		return ir
 	} else {
-		rm := func() any { if (alTruthy(mvRetP) || alTruthy(xaBeX64IrReadsMvP(ir))) { return 61759 }; return 61497 }()
+		rm := func() any { if (alTruthy(mvRetP) || alTruthy(xaBeX64OvfHasMvP(ir))) { return 61759 }; return 61497 }()
 		return xaBeX64OvfWalk(
 			ir,
 			xaBeX64PpLblTails(ir, map[any]any{}),
