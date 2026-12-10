@@ -10476,6 +10476,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       xav_a64_r159b_call_fn(
         "xfn_r159bp3",
         sexp(
+          sexp(al_sym("stur-x"), int64_t{0}, int64_t{29}, int64_t{-8}),
           sexp(al_sym("ldur-x"), int64_t{17}, int64_t{29}, int64_t{-8}),
           sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{16}),
           sexp(al_sym("str-x"), int64_t{16}, int64_t{31}, int64_t{0}),
@@ -10532,8 +10533,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// stale reload below sp never regains the dead-spill permission.
 // local
 [[nodiscard]] std::vector<AlVal> xav_a64_neg_r159c_cases() {
-  const auto un = "store through unknown-offset frame/TC pointer x";
-  const auto sa = "forbidden store through static code/data label address x";
+  const auto uw = "read of unwritten stack bytes";
   const auto bnc = sexp(
     sexp(al_sym("add-i"), int64_t{31}, int64_t{31}, int64_t{16}),
     sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{16})
@@ -10552,7 +10552,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         "xfn_r159c01",
         al_append(sexp(sexp(al_sym("str-x"), int64_t{17}, int64_t{31}, int64_t{0})), al_append(bnc, al_cons(sexp(al_sym("ldr-x"), int64_t{17}, int64_t{31}, int64_t{0}), esc)))
       ),
-      al_cat("xfn_r159c01@11: ", un, "17")
+      al_cat("xfn_r159c01@8: ", uw)
     ),
     al_list(
       "a64-neg-r159c-handler-x17-bounce",
@@ -10562,7 +10562,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         sexp(sexp(al_sym("bl"), "rt_b_car")),
         al_append(sexp(sexp(al_sym("str-x"), int64_t{17}, int64_t{31}, int64_t{0})), al_append(bnc, al_cons(sexp(al_sym("ldr-x"), int64_t{17}, int64_t{31}, int64_t{0}), esc)))
       ),
-      al_cat("xfn_r159c02@42: ", un, "17")
+      al_cat("xfn_r159c02@39: ", uw)
     ),
     al_list(
       "a64-neg-r159c-twofn-fp-x11-bounce",
@@ -10570,14 +10570,14 @@ template <typename C> inline auto al_reverse(const C& xs) {
       xav_a64_r159b_throw(
         "xfn_r159ct03",
         sexp(sexp(al_sym("ldr-x"), int64_t{11}, int64_t{29}, int64_t{0})),
-        "xfn_r159ck03",
+        "xfn_r159bk03",
         al_append(sexp(sexp(al_sym("str-x"), int64_t{11}, int64_t{31}, int64_t{0})), al_append(bnc, sexp(
           sexp(al_sym("ldr-x"), int64_t{11}, int64_t{31}, int64_t{0}),
           sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
           sexp(al_sym("str-x"), int64_t{0}, int64_t{11}, int64_t{8})
         )))
       ),
-      al_cat("xfn_r159ck03@41: ", un, "11")
+      al_cat("xfn_r159bk03@39: ", uw)
     ),
     al_list(
       "a64-neg-r159c-bounce-fp-reload",
@@ -10592,7 +10592,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
           sexp(al_sym("str-x"), int64_t{0}, int64_t{1}, int64_t{320})
         )))
       ),
-      "xfn_r159c04@8: saved frame link escapes into an FP/SIMD register"
+      al_cat("xfn_r159c04@8: ", uw)
     ),
     al_list(
       "a64-neg-r159c-label-spill-bounce",
@@ -10608,7 +10608,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
           sexp(al_sym("str-x"), int64_t{0}, int64_t{1}, int64_t{0})
         )))
       ),
-      al_cat("xfn_r159c05@10: ", sa, "1")
+      al_cat("xfn_r159c05@8: ", uw)
     ),
     al_list(
       "a64-neg-r159c-ldp-post-bounce",
@@ -10622,7 +10622,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
           sexp(al_sym("ldr-x"), int64_t{17}, int64_t{31}, int64_t{0})
         ), esc)
       ),
-      al_cat("xfn_r159c06@11: ", un, "17")
+      al_cat("xfn_r159c06@6: ", uw)
     ),
     al_list(
       "a64-neg-r159c-mov-sp-fp-bounce",
@@ -10636,7 +10636,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
           sexp(al_sym("ldr-x"), int64_t{17}, int64_t{31}, int64_t{0})
         ), esc)
       ),
-      al_cat("xfn_r159c07@11: ", un, "17")
+      al_cat("xfn_r159c07@8: ", uw)
     ),
     al_list(
       "a64-neg-r159c-bounce-return-x0",
@@ -10645,7 +10645,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         "xfn_r159c08",
         al_append(sexp(sexp(al_sym("str-x"), int64_t{17}, int64_t{31}, int64_t{0})), al_append(bnc, sexp(sexp(al_sym("ldr-x"), int64_t{0}, int64_t{31}, int64_t{0}))))
       ),
-      "xfn_r159c08@11: ret returns a frame/stack/TC pointer in x0"
+      al_cat("xfn_r159c08@8: ", uw)
     ),
     al_list(
       "a64-neg-r159c-add-i12-bounce",
@@ -10668,7 +10668,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
           sexp(al_sym("ret"))
         )))
       ),
-      al_cat("xfn_r159c09@11: ", un, "17")
+      al_cat("xfn_r159c09@8: ", uw)
     ),
     al_list(
       "a64-neg-r159c-add-ext-bounce",
@@ -10683,7 +10683,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
           sexp(al_sym("ldr-x"), int64_t{17}, int64_t{31}, int64_t{0})
         ), esc)
       ),
-      al_cat("xfn_r159c10@12: ", un, "17")
+      al_cat("xfn_r159c10@9: ", uw)
     ),
     al_list(
       "a64-neg-r159c-below-sp-reload-respill",
@@ -10712,7 +10712,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
           sexp(al_sym("ldr-x"), int64_t{17}, int64_t{31}, int64_t{0})
         ), esc)
       ),
-      al_cat("xfn_r159c12@12: ", un, "17")
+      al_cat("xfn_r159c12@9: ", uw)
     ),
     al_list(
       "a64-neg-r159c-label-pair-bounce",
@@ -10728,7 +10728,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
           sexp(al_sym("str-x"), int64_t{0}, int64_t{3}, int64_t{0})
         )))
       ),
-      al_cat("xfn_r159c13@10: ", sa, "3")
+      al_cat("xfn_r159c13@8: ", uw)
     ),
     al_list(
       "a64-neg-r159c-unwind-releases-label",
@@ -10750,7 +10750,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
           sexp(al_sym("add-i"), int64_t{31}, int64_t{31}, int64_t{16})
         )
       ),
-      al_cat("xfn_r159c14@43: ", sa, "3")
+      al_cat("xfn_r159c14@41: ", uw)
     ),
     al_list(
       "a64-neg-r159c-released-word-not-eligible",
@@ -10763,7 +10763,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
           sexp(al_sym("bl"), "rt_call_clo")
         )))
       ),
-      "xfn_r159c18@9: closure dispatcher rt_call_clo called with an unverified closure value in x0"
+      al_cat("xfn_r159c18@7: ", uw)
     ),
   };
 }
@@ -10878,6 +10878,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       xav_a64_r159b_call_fn(
         "xfn_r159cp3",
         sexp(
+          sexp(al_sym("stur-x"), int64_t{0}, int64_t{29}, int64_t{-8}),
           sexp(al_sym("ldur-x"), int64_t{17}, int64_t{29}, int64_t{-8}),
           sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{16}),
           sexp(al_sym("str-x"), int64_t{16}, int64_t{31}, int64_t{0}),

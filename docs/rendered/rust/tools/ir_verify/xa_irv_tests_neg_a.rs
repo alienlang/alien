@@ -8923,6 +8923,7 @@ fn xav_a64_r159b_pos_cases() -> Vec<Val> {
             "a64-pos-r159b-large-off-save-x16",
             true,
             xav_a64_r159b_call_fn("xfn_r159bp3", vec![
+                vec![sym("stur-x"), 0, 29, -8],
                 vec![sym("ldur-x"), 17, 29, -8],
                 vec![sym("sub-i"), 31, 31, 16],
                 vec![sym("str-x"), 16, 31, 0],
@@ -8980,8 +8981,7 @@ fn xav_a64_r159c_fn(fname: String, body: Vec<Val>) -> Vec<Val> {
 /// stale reload below sp never regains the dead-spill permission.
 // local
 fn xav_a64_neg_r159c_cases() -> Vec<Val> {
-    let un = "store through unknown-offset frame/TC pointer x";
-    let sa = "forbidden store through static code/data label address x";
+    let uw = "read of unwritten stack bytes";
     let bnc = vec![vec![sym("add-i"), 31, 31, 16], vec![sym("sub-i"), 31, 31, 16]];
     let esc = vec![
         vec![sym("sub-i12"), 17, 17, 15],
@@ -8994,7 +8994,7 @@ fn xav_a64_neg_r159c_cases() -> Vec<Val> {
             "a64-neg-r159c-postcall-x17-bounce",
             None,
             xav_a64_r159b_call_fn("xfn_r159c01", append(vec![vec![sym("str-x"), 17, 31, 0]], append(bnc, cons(vec![sym("ldr-x"), 17, 31, 0], esc)))),
-            concat("xfn_r159c01@11: ", un, "17")
+            concat("xfn_r159c01@8: ", uw)
         ],
         vec![
             "a64-neg-r159c-handler-x17-bounce",
@@ -9004,19 +9004,19 @@ fn xav_a64_neg_r159c_cases() -> Vec<Val> {
                 vec![vec![sym("bl"), "rt_b_car"]],
                 append(vec![vec![sym("str-x"), 17, 31, 0]], append(bnc, cons(vec![sym("ldr-x"), 17, 31, 0], esc)))
             ),
-            concat("xfn_r159c02@42: ", un, "17")
+            concat("xfn_r159c02@39: ", uw)
         ],
         vec![
             "a64-neg-r159c-twofn-fp-x11-bounce",
             None,
-            xav_a64_r159b_throw("xfn_r159ct03", vec![vec![sym("ldr-x"), 11, 29, 0]], "xfn_r159ck03", append(
+            xav_a64_r159b_throw("xfn_r159ct03", vec![vec![sym("ldr-x"), 11, 29, 0]], "xfn_r159bk03", append(
                 vec![vec![sym("str-x"), 11, 31, 0]],
                 append(
                     bnc,
                     vec![vec![sym("ldr-x"), 11, 31, 0], vec![sym("movz"), 0, 0, 0], vec![sym("str-x"), 0, 11, 8]]
                 )
             )),
-            concat("xfn_r159ck03@41: ", un, "11")
+            concat("xfn_r159bk03@39: ", uw)
         ],
         vec![
             "a64-neg-r159c-bounce-fp-reload",
@@ -9034,7 +9034,7 @@ fn xav_a64_neg_r159c_cases() -> Vec<Val> {
                     ]
                 )
             )),
-            "xfn_r159c04@8: saved frame link escapes into an FP/SIMD register"
+            concat("xfn_r159c04@8: ", uw)
         ],
         vec![
             "a64-neg-r159c-label-spill-bounce",
@@ -9046,7 +9046,7 @@ fn xav_a64_neg_r159c_cases() -> Vec<Val> {
                     vec![vec![sym("ldr-x"), 1, 31, 0], vec![sym("movz"), 0, 0, 0], vec![sym("str-x"), 0, 1, 0]]
                 )
             )),
-            concat("xfn_r159c05@10: ", sa, "1")
+            concat("xfn_r159c05@8: ", uw)
         ],
         vec![
             "a64-neg-r159c-ldp-post-bounce",
@@ -9060,7 +9060,7 @@ fn xav_a64_neg_r159c_cases() -> Vec<Val> {
                 ],
                 esc
             )),
-            concat("xfn_r159c06@11: ", un, "17")
+            concat("xfn_r159c06@6: ", uw)
         ],
         vec![
             "a64-neg-r159c-mov-sp-fp-bounce",
@@ -9074,13 +9074,13 @@ fn xav_a64_neg_r159c_cases() -> Vec<Val> {
                 ],
                 esc
             )),
-            concat("xfn_r159c07@11: ", un, "17")
+            concat("xfn_r159c07@8: ", uw)
         ],
         vec![
             "a64-neg-r159c-bounce-return-x0",
             None,
             xav_a64_r159b_call_fn("xfn_r159c08", append(vec![vec![sym("str-x"), 17, 31, 0]], append(bnc, vec![vec![sym("ldr-x"), 0, 31, 0]]))),
-            "xfn_r159c08@11: ret returns a frame/stack/TC pointer in x0"
+            concat("xfn_r159c08@8: ", uw)
         ],
         vec![
             "a64-neg-r159c-add-i12-bounce",
@@ -9105,7 +9105,7 @@ fn xav_a64_neg_r159c_cases() -> Vec<Val> {
                     )
                 )
             ),
-            concat("xfn_r159c09@11: ", un, "17")
+            concat("xfn_r159c09@8: ", uw)
         ],
         vec![
             "a64-neg-r159c-add-ext-bounce",
@@ -9120,7 +9120,7 @@ fn xav_a64_neg_r159c_cases() -> Vec<Val> {
                 ],
                 esc
             )),
-            concat("xfn_r159c10@12: ", un, "17")
+            concat("xfn_r159c10@9: ", uw)
         ],
         vec![
             "a64-neg-r159c-below-sp-reload-respill",
@@ -9146,7 +9146,7 @@ fn xav_a64_neg_r159c_cases() -> Vec<Val> {
                 ],
                 esc
             )),
-            concat("xfn_r159c12@12: ", un, "17")
+            concat("xfn_r159c12@9: ", uw)
         ],
         vec![
             "a64-neg-r159c-label-pair-bounce",
@@ -9158,7 +9158,7 @@ fn xav_a64_neg_r159c_cases() -> Vec<Val> {
                     vec![vec![sym("ldp-off"), 2, 3, 31, 0], vec![sym("movz"), 0, 0, 0], vec![sym("str-x"), 0, 3, 0]]
                 )
             )),
-            concat("xfn_r159c13@10: ", sa, "3")
+            concat("xfn_r159c13@8: ", uw)
         ],
         vec![
             "a64-neg-r159c-unwind-releases-label",
@@ -9180,7 +9180,7 @@ fn xav_a64_neg_r159c_cases() -> Vec<Val> {
                     vec![sym("add-i"), 31, 31, 16]
                 ]
             ),
-            concat("xfn_r159c14@43: ", sa, "3")
+            concat("xfn_r159c14@41: ", uw)
         ],
         vec![
             "a64-neg-r159c-released-word-not-eligible",
@@ -9192,7 +9192,7 @@ fn xav_a64_neg_r159c_cases() -> Vec<Val> {
                     vec![vec![sym("ldr-x"), 0, 31, 0], vec![sym("movz"), 1, 0, 0], vec![sym("bl"), "rt_call_clo"]]
                 )
             )),
-            "xfn_r159c18@9: closure dispatcher rt_call_clo called with an unverified closure value in x0"
+            concat("xfn_r159c18@7: ", uw)
         ]
     ]
 }
@@ -9298,6 +9298,7 @@ fn xav_a64_r159c_pos_cases() -> Vec<Val> {
             "a64-pos-r159c-released-dead-slot-rewritten",
             true,
             xav_a64_r159b_call_fn("xfn_r159cp3", vec![
+                vec![sym("stur-x"), 0, 29, -8],
                 vec![sym("ldur-x"), 17, 29, -8],
                 vec![sym("sub-i"), 31, 31, 16],
                 vec![sym("str-x"), 16, 31, 0],

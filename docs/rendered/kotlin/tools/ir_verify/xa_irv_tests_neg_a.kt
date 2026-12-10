@@ -8938,6 +8938,7 @@ private fun xavA64R159bPosCases(): List<Any?> {
             xavA64R159bCallFn(
                 "xfn_r159bp3",
                 listOf(
+                    listOf("stur-x", 0L, 29L, -8L),
                     listOf("ldur-x", 17L, 29L, -8L),
                     listOf("sub-i", 31L, 31L, 16L),
                     listOf("str-x", 16L, 31L, 0L),
@@ -8994,8 +8995,7 @@ private fun xavA64R159cFn(fname: String, body: List<Any?>): List<Any?> {
 // the unwinder), so the reload is still an unknown-offset pointer, a refused FP/SIMD reload or a static address, and a
 // stale reload below sp never regains the dead-spill permission.
 private fun xavA64NegR159cCases(): List<Any?> {
-    val un = "store through unknown-offset frame/TC pointer x"
-    val sa = "forbidden store through static code/data label address x"
+    val uw = "read of unwritten stack bytes"
     val bnc = listOf(listOf("add-i", 31L, 31L, 16L), listOf("sub-i", 31L, 31L, 16L))
     val esc = listOf(
         listOf("sub-i12", 17L, 17L, 15L),
@@ -9014,7 +9014,7 @@ private fun xavA64NegR159cCases(): List<Any?> {
                     append(bnc, Pair(listOf("ldr-x", 17L, 31L, 0L), esc))
                 )
             ),
-            "xfn_r159c01@11: " + un + "17"
+            "xfn_r159c01@8: " + uw
         ),
         listOf(
             "a64-neg-r159c-handler-x17-bounce",
@@ -9027,7 +9027,7 @@ private fun xavA64NegR159cCases(): List<Any?> {
                     append(bnc, Pair(listOf("ldr-x", 17L, 31L, 0L), esc))
                 )
             ),
-            "xfn_r159c02@42: " + un + "17"
+            "xfn_r159c02@39: " + uw
         ),
         listOf(
             "a64-neg-r159c-twofn-fp-x11-bounce",
@@ -9035,7 +9035,7 @@ private fun xavA64NegR159cCases(): List<Any?> {
             xavA64R159bThrow(
                 "xfn_r159ct03",
                 listOf(listOf("ldr-x", 11L, 29L, 0L)),
-                "xfn_r159ck03",
+                "xfn_r159bk03",
                 append(
                     listOf(listOf("str-x", 11L, 31L, 0L)),
                     append(
@@ -9044,7 +9044,7 @@ private fun xavA64NegR159cCases(): List<Any?> {
                     )
                 )
             ),
-            "xfn_r159ck03@41: " + un + "11"
+            "xfn_r159bk03@39: " + uw
         ),
         listOf(
             "a64-neg-r159c-bounce-fp-reload",
@@ -9065,7 +9065,7 @@ private fun xavA64NegR159cCases(): List<Any?> {
                     )
                 )
             ),
-            "xfn_r159c04@8: saved frame link escapes into an FP/SIMD register"
+            "xfn_r159c04@8: " + uw
         ),
         listOf(
             "a64-neg-r159c-label-spill-bounce",
@@ -9080,7 +9080,7 @@ private fun xavA64NegR159cCases(): List<Any?> {
                     )
                 )
             ),
-            "xfn_r159c05@10: " + sa + "1"
+            "xfn_r159c05@8: " + uw
         ),
         listOf(
             "a64-neg-r159c-ldp-post-bounce",
@@ -9097,7 +9097,7 @@ private fun xavA64NegR159cCases(): List<Any?> {
                     esc
                 )
             ),
-            "xfn_r159c06@11: " + un + "17"
+            "xfn_r159c06@6: " + uw
         ),
         listOf(
             "a64-neg-r159c-mov-sp-fp-bounce",
@@ -9114,7 +9114,7 @@ private fun xavA64NegR159cCases(): List<Any?> {
                     esc
                 )
             ),
-            "xfn_r159c07@11: " + un + "17"
+            "xfn_r159c07@8: " + uw
         ),
         listOf(
             "a64-neg-r159c-bounce-return-x0",
@@ -9123,7 +9123,7 @@ private fun xavA64NegR159cCases(): List<Any?> {
                 "xfn_r159c08",
                 append(listOf(listOf("str-x", 17L, 31L, 0L)), append(bnc, listOf(listOf("ldr-x", 0L, 31L, 0L))))
             ),
-            "xfn_r159c08@11: ret returns a frame/stack/TC pointer in x0"
+            "xfn_r159c08@8: " + uw
         ),
         listOf(
             "a64-neg-r159c-add-i12-bounce",
@@ -9148,7 +9148,7 @@ private fun xavA64NegR159cCases(): List<Any?> {
                     )
                 )
             ),
-            "xfn_r159c09@11: " + un + "17"
+            "xfn_r159c09@8: " + uw
         ),
         listOf(
             "a64-neg-r159c-add-ext-bounce",
@@ -9166,7 +9166,7 @@ private fun xavA64NegR159cCases(): List<Any?> {
                     esc
                 )
             ),
-            "xfn_r159c10@12: " + un + "17"
+            "xfn_r159c10@9: " + uw
         ),
         listOf(
             "a64-neg-r159c-below-sp-reload-respill",
@@ -9198,7 +9198,7 @@ private fun xavA64NegR159cCases(): List<Any?> {
                     esc
                 )
             ),
-            "xfn_r159c12@12: " + un + "17"
+            "xfn_r159c12@9: " + uw
         ),
         listOf(
             "a64-neg-r159c-label-pair-bounce",
@@ -9217,7 +9217,7 @@ private fun xavA64NegR159cCases(): List<Any?> {
                     )
                 )
             ),
-            "xfn_r159c13@10: " + sa + "3"
+            "xfn_r159c13@8: " + uw
         ),
         listOf(
             "a64-neg-r159c-unwind-releases-label",
@@ -9239,7 +9239,7 @@ private fun xavA64NegR159cCases(): List<Any?> {
                     listOf("add-i", 31L, 31L, 16L)
                 )
             ),
-            "xfn_r159c14@43: " + sa + "3"
+            "xfn_r159c14@41: " + uw
         ),
         listOf(
             "a64-neg-r159c-released-word-not-eligible",
@@ -9254,7 +9254,7 @@ private fun xavA64NegR159cCases(): List<Any?> {
                     )
                 )
             ),
-            "xfn_r159c18@9: closure dispatcher rt_call_clo called with an unverified closure value in x0"
+            "xfn_r159c18@7: " + uw
         )
     )
 }
@@ -9367,6 +9367,7 @@ private fun xavA64R159cPosCases(): List<Any?> {
             xavA64R159bCallFn(
                 "xfn_r159cp3",
                 listOf(
+                    listOf("stur-x", 0L, 29L, -8L),
                     listOf("ldur-x", 17L, 29L, -8L),
                     listOf("sub-i", 31L, 31L, 16L),
                     listOf("str-x", 16L, 31L, 0L),

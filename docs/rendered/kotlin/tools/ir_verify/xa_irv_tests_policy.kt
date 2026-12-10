@@ -9531,7 +9531,10 @@ fun xavRunV1PolicyTests(rtA: List<Any?>): Any? {
                                                                 xavPolNegBsxCases(),
                                                                 append(
                                                                     append(xavPolNegLinkCasesA(), xavPolNegLinkCasesB()),
-                                                                    append(xavPolNegLinkAdrCases(), append(xavPolNegVscrCases(), xavPolNegVscrExtCases()))
+                                                                    append(
+                                                                        xavPolNegLinkAdrCases(),
+                                                                        append(xavPolNegVscrCases(), append(xavPolNegVscrExtCases(), xavPolNegR191Low4Cases()))
+                                                                    )
                                                                 )
                                                             )
                                                         )
