@@ -105,6 +105,10 @@ function xaWordBuiltinInfo(name) {
     return [5n, "rt_b_secret_slot_aead_seal", "rt_clo_secret_slot_aead_seal"];
   } else if (al_equal(name, "secret-slot-aead-open")) {
     return [5n, "rt_b_secret_slot_aead_open", "rt_clo_secret_slot_aead_open"];
+  } else if (al_equal(name, "secret-slot-aead-seal-into")) {
+    return [7n, "rt_b_secret_slot_aead_seal_into", "rt_clo_secret_slot_aead_seal_into"];
+  } else if (al_equal(name, "secret-slot-aead-open-into")) {
+    return [7n, "rt_b_secret_slot_aead_open_into", "rt_clo_secret_slot_aead_open_into"];
   } else if (al_equal(name, "secret-slot-hmac-into")) {
     return [3n, "rt_b_secret_slot_hmac_into", "rt_clo_secret_slot_hmac_into"];
   } else if (al_equal(name, "secret-slot-hkdf-expand")) {
@@ -339,6 +343,10 @@ function xaWordRetType(hn, argc) {
     return 1n;
   } else if ((al_equal(argc, 5n) && al_equal(hn, "secret-slot-aead-seal"))) {
     return "str";
+  } else if ((al_equal(argc, 7n) && al_equal(hn, "secret-slot-aead-seal-into"))) {
+    return "u8-vec";
+  } else if ((al_equal(argc, 7n) && al_equal(hn, "secret-slot-aead-open-into"))) {
+    return "opt:u8-vec";
   } else if ((al_equal(argc, 3n) && al_equal(hn, "secret-slot-hmac-into"))) {
     return 1n;
   } else if ((al_equal(argc, 4n) && al_equal(hn, "secret-slot-hkdf-expand"))) {
@@ -421,6 +429,15 @@ function xaWordArgType(hn, argc, idx) {
       return 1n;
     } else {
       return "str";
+    }
+  } else if ((al_equal(argc, 7n) &&
+    al_truthy(xaStrIn(hn, "secret-slot-aead-seal-into", "secret-slot-aead-open-into")))) {
+    if ((al_equal(idx, 0n) || al_equal(idx, 5n))) {
+      return "u8-vec";
+    } else if ((al_equal(idx, 3n) || al_equal(idx, 4n))) {
+      return "str";
+    } else {
+      return 1n;
     }
   } else if ((al_equal(argc, 3n) && al_truthy(xaStrIn(hn, "secret-slot-hmac-into", "secret-slot-hkdf-iv12")))) {
     if ((idx < 2n)) {
@@ -608,7 +625,9 @@ function xaWordRtKind(rtn) {
     "rt_b_u8_vec_copy",
     "rt_fbip_u8_vec_copy",
     "rt_b_u8_vec_fill",
-    "rt_fbip_u8_vec_fill"
+    "rt_fbip_u8_vec_fill",
+    "rt_b_secret_slot_aead_seal_into",
+    "rt_fbip_secret_slot_aead_seal_into"
   ))) {
     return "u8-vec";
   } else if (al_truthy(xaWordStrbufRtP(rtn))) {
@@ -734,7 +753,10 @@ function xaWordRtArity2P(rtn) {
                   "rt_b_secret_slot_aes128_ecb",
                   "rt_b_secret_slot_ct_eq"
                 ),
-                () => (al_equal(rtn, "rt_keccak4x_hw") || al_equal(rtn, "rt_keccak1x_hw"))
+                () => (
+                  al_equal(rtn, "rt_keccak4x_hw") ||
+                  (al_equal(rtn, "rt_keccak1x_hw") || al_equal(rtn, "rt_keccak1x_avx512"))
+                )
               )
             )
         )
@@ -840,7 +862,8 @@ function xaWordRtArity5P(rtn) {
     "rt_b_secret_slot_aead_open",
     "rt_b_u8_vec_copy",
     "rt_fbip_u8_vec_copy",
-    "rt_b_u8_vec_eq_range"
+    "rt_b_u8_vec_eq_range",
+    "rt_keccak1x_absorb_avx512"
   );
 }
 

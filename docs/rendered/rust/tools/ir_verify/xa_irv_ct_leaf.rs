@@ -1149,6 +1149,8 @@ pub fn xcl_policy(arch: String, name: String) -> Val {
             vec!["rt_sha512_blocks_hw", 2, 0],
             vec!["rt_sha512_blocks_avx512", 2, 0],
             vec!["rt_keccak1x_hw", 2, 0],
+            vec!["rt_keccak1x_avx512", 2, 0],
+            vec!["rt_keccak1x_absorb_avx512", 2, 0],
             vec!["rt_keccak4x_hw", 2, 0],
             vec!["rt_ntt_avx2", 2, 4],
             vec!["rt_pqmul_avx2", 2, 2],
@@ -1214,6 +1216,8 @@ pub fn xcl_known_leaves(arch: String) -> Val {
                 "rt_sha512_blocks_hw",
                 "rt_sha512_blocks_avx512",
                 "rt_keccak1x_hw",
+                "rt_keccak1x_avx512",
+                "rt_keccak1x_absorb_avx512",
                 "rt_keccak4x_hw",
                 "rt_ntt_avx2",
                 "rt_pqmul_avx2",
@@ -1861,6 +1865,19 @@ pub fn xcl_x86_1b(code: String, p0: i64, q: i64, end: i64, addr: i64, pf: i64, r
         xcl_x86_movs(code, p0, q, end, pf, rex, b)
     } else if ((b == 144) && (bx == 0)) {
         xcl_ins(n1, 14, None, None, None, -1, "nop")
+    } else if ((b == 46) &&
+        (pf == 1) &&
+        (rex == 0) &&
+        (al_wrap((q + 9)) <= end) &&
+        (al_at(code, al_wrap((q + 1))) == 15) &&
+        (al_at(code, al_wrap((q + 2))) == 31) &&
+        (al_at(code, al_wrap((q + 3))) == 132) &&
+        (al_at(code, al_wrap((q + 4))) == 0) &&
+        (al_at(code, al_wrap((q + 5))) == 0) &&
+        (al_at(code, al_wrap((q + 6))) == 0) &&
+        (al_at(code, al_wrap((q + 7))) == 0) &&
+        (al_at(code, al_wrap((q + 8))) == 0)) {
+        xcl_ins(al_wrap((n1 + 8)), 14, None, None, None, -1, "nop")
     } else if (b == 168) {
         if (al_wrap((q + 1)) >= end) {
             xcl_bad(0, "truncated")
@@ -1925,7 +1942,14 @@ pub fn xcl_x86_0f(code: String, p0: i64, q: i64, end: i64, addr: i64, pf: i64, r
     } else {
         let b = al_at(code, q);
         let n1 = al_wrap((al_wrap((q - p0)) + 1));
-        if (b == 56) {
+        if (b == 31) {
+            let mr = xcl_modrm(code, al_wrap((q + 1)), end, rex);
+            if (mr.is_none() || (!((al_at(mr, 2) & 7) == 0))) {
+                xcl_bad(n1, "unmodeled 0x0f 0x1f")
+            } else {
+                xcl_ins(al_wrap((n1 + al_at(mr, 0))), 14, None, None, None, -1, "nop")
+            }
+        } else if (b == 56) {
             xcl_x86_0f38(code, p0, al_wrap((q + 1)), end, pf, rex)
         } else if (b == 58) {
             xcl_x86_0f3a(code, p0, al_wrap((q + 1)), end, pf, rex)
@@ -2368,11 +2392,12 @@ pub fn xcl_x86_evex(code: String, p0: i64, q: i64, end: i64) -> Val {
     }
 }
 
-/// EVEX operand form of (map, pp, opcode) as in `xcl-vex-form` (1 rvm, 2 rm, 3 vmi shift, 4 mr) and the memory operand
+/// EVEX operand form of (map, pp, opcode, w) as in `xcl-vex-form` (1 rvm, 2 rm, 3 vmi shift, 4 mr) and the memory operand
 /// size for vector length ll: (pair form size), form 0 = unmodeled. Full-vector operands have size 16 << ll; the
-/// 128 / 256-bit broadcast, insert and extract forms have their fixed tuple size.
-pub fn xcl_evex_form(mm: i64, pp: i64, o: i64, ll: i64) -> (i64, i64) {
+/// 128 / 256-bit broadcast, insert and extract forms have their fixed tuple size, and W-sensitive T1S forms validate W.
+pub fn xcl_evex_form(mm: i64, pp: i64, o: i64, ll: i64, w: i64) -> (i64, i64) {
     let fv = al_wrap((16 << (ll & 63)));
+    let w1 = (!(w == 0));
     if ((mm == 1) && (pp == 1)) {
         if al_truthy(&(member(o, vec![239, 254, 212, 219, 235, 223, 108, 109, 98, 106, 244, 250, 251]))) {
             cons(1, fv)
@@ -2382,20 +2407,32 @@ pub fn xcl_evex_form(mm: i64, pp: i64, o: i64, ll: i64) -> (i64, i64) {
             cons(3, fv)
         } else if (o == 127) {
             cons(4, fv)
+        } else if ((o == 214) && (ll == 0) && al_truthy(&(w1))) {
+            cons(4, 8)
+        } else if ((o == 110) && (ll == 0)) {
+            cons(9, (if al_truthy(&(w1)) { 8 } else { 4 }))
+        } else if ((o == 126) && (ll == 0)) {
+            cons(10, (if al_truthy(&(w1)) { 8 } else { 4 }))
         } else {
             cons(0, 0)
         }
     } else if ((mm == 1) && (pp == 2)) {
         if (o == 111) {
             cons(2, fv)
+        } else if ((o == 126) && (ll == 0) && al_truthy(&(w1))) {
+            cons(2, 8)
         } else if (o == 127) {
             cons(4, fv)
         } else {
             cons(0, 0)
         }
     } else if ((mm == 2) && (pp == 1)) {
-        if al_truthy(&(member(o, vec![0, 220, 221, 222, 223, 64]))) {
+        if al_truthy(&(member(o, vec![0, 220, 221, 222, 223, 64, 180, 181]))) {
             cons(1, fv)
+        } else if ((o == 88) && (!al_truthy(&(w1)))) {
+            cons(2, 4)
+        } else if ((o == 89) && al_truthy(&(w1))) {
+            cons(2, 8)
         } else if ((o == 90) && (ll > 0)) {
             cons(2, 16)
         } else {
@@ -2420,24 +2457,27 @@ pub fn xcl_evex_form(mm: i64, pp: i64, o: i64, ll: i64) -> (i64, i64) {
     }
 }
 
-/// EVEX instruction at opcode byte q: extend ModRM.reg by EVEX.R' and a register rm by EVEX.X, scale a disp8 by the
-/// memory operand size, build through `xcl-vex-build`, then set the exact memory width; vpternlog also reads its
-/// destination.
+/// EVEX instruction at opcode byte q: extend ModRM.reg by EVEX.R' and a register rm by EVEX.X (rejecting EVEX.X == 0
+/// on GPR rm forms 9/10), scale a disp8 by the memory operand size, build through `xcl-vex-build`, then set the exact
+/// memory width; vpternlog and vpmadd52 also read their destination.
 pub fn xcl_evex_op(code: String, p0: i64, q: i64, end: i64, rx: i64, mm: i64, pp: i64, ll: i64, v: i64, e0: i64) -> Val {
     let o = al_at(code, q);
     let n1 = al_wrap((al_wrap((q - p0)) + 1));
-    let fs = xcl_evex_form(mm, pp, o, ll);
+    let fs = xcl_evex_form(mm, pp, o, ll, ((rx >> 3) & 1));
     let f = head(fs);
     let nm = tail(fs);
     let mr0 = xcl_modrm(code, al_wrap((q + 1)), end, rx);
-    if ((f == 0) || mr0.is_none() || ((mm == 2) && (o == 90) && (al_at(mr0, 1) == 3))) {
+    if ((f == 0) ||
+        mr0.is_none() ||
+        ((mm == 2) && (o == 90) && (al_at(mr0, 1) == 3)) ||
+        (((f == 9) || (f == 10)) && (al_at(mr0, 1) == 3) && ((e0 & 64) == 0))) {
         xcl_bad(n1, concat("unmodeled EVEX opcode map ", mm.to_string(), " 0x", xcl_hex(o)))
     } else {
         let r3 = (al_at(mr0, 1) == 3);
         let m0 = al_at(mr0, 4);
         let l = (if (ll > 0) { 1 } else { 0 });
         let g = (al_at(mr0, 2) | (if ((e0 & 16) == 0) { 16 } else { 0 }));
-        let e = if al_truthy(&(r3)) {
+        let e = if (al_truthy(&(r3)) && (!((f == 9) || (f == 10)))) {
             (al_at(mr0, 3) | (if ((e0 & 64) == 0) { 16 } else { 0 }))
         } else {
             al_at(mr0, 3)
@@ -2455,7 +2495,7 @@ pub fn xcl_evex_op(code: String, p0: i64, q: i64, end: i64, rx: i64, mm: i64, pp
             let ins = xcl_vex_build(n, f, vec![al_at(mr0, 0), al_at(mr0, 1), g, e, mem], o, l, v, 4, ((f == 1) && ((mm == 1) && (o == 239))));
             let im = al_at(ins, 4);
             let ins1 = (if im.is_none() { ins } else { vec_set(ins, 4, xcl_memw(im, nm, al_at(im, 4))) });
-            if ((mm == 3) && (o == 37)) {
+            if (((mm == 3) && (o == 37)) || ((mm == 2) && ((o == 180) || (o == 181)))) {
                 vec_set(ins1, 3, xav_append_fast(xcl_vk(g, l), al_at(ins1, 3)))
             } else {
                 ins1

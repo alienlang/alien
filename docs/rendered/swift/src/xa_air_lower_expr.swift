@@ -771,6 +771,8 @@ func xaAirLRoUpdIdx(_ bn: Any?, _ argc: Any?) -> Any? {
         return 0
     } else if (argc == 5 && bn == "u8-vec-copy") {
         return 0
+    } else if (argc == 7 && (bn == "secret-slot-aead-seal-into" || bn == "secret-slot-aead-open-into")) {
+        return 0
     } else if (argc == 7 && bn == "f32-vec-dot-rows") {
         return 6
     } else if (argc == 6 && (bn == "u8-vec-hamming-rows" || bn == "u8-vec-adc-rows")) {
@@ -794,7 +796,10 @@ func xaAirLRoUpdIdx(_ bn: Any?, _ argc: Any?) -> Any? {
 func xaAirLRoUpdBase(_ bn: Any?) -> Any? {
     if bn == "f32-vec-rng-select" {
         return "i32-vec"
-    } else if (bn == "u8-vec-blit-2d" || bn == "u8-vec-copy") {
+    } else if (bn == "u8-vec-blit-2d" ||
+        bn == "u8-vec-copy" ||
+        bn == "secret-slot-aead-seal-into" ||
+        bn == "secret-slot-aead-open-into") {
         return "u8-vec"
     } else if (bn == "i64-vec-ntt" || bn == "i64-vec-pqmul" || bn == "i64-vec-ecc") {
         return "i64-vec"

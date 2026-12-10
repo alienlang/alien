@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 281 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 278 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1011,8 +1011,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 }
 
 /// Emit `rt_aead_hw_probe(rdi=dummy) -> rax=flags` (bit layout above; 1 = portable only).
-/// `ALIEN_NO_HW_AEAD=1` forces 1, `ALIEN_NO_HW_AEAD=2` clears bits 3, 4 and 6 (the 4-block AES-NI and AVX2 leaves) and
-/// `ALIEN_NO_HW_AEAD=3` clears bit 6 (the 8-block ymm loops), so tests check every leaf bit-for-bit on one host.
+/// `ALIEN_NO_HW_AEAD=1` forces 1, `=2` clears bits 3, 4, 6 and 7 (4-block AES-NI / AVX2 leaves), `=3` clears bits
+/// 6 and 7 (no 512-bit VAES/IFMA loops), and `=4` clears only bit 7 (AVX-512 vpmuludq instead of IFMA).
 // local
 [[nodiscard]] AlVal xa_rt_aead_probe_onto(auto acc) {
   return xa_asm(
@@ -1060,13 +1060,16 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     jcc("ne", ".Laead_env_lp"),
     cmp_ri(int64_t{0}, int64_t{49}),
     jcc("e", ".Laead_env_sw"),
-    mov_ri(int64_t{7}, int64_t{-65}),
+    mov_ri(int64_t{7}, int64_t{-193}),
     cmp_ri(int64_t{0}, int64_t{51}),
+    jcc("e", ".Laead_env_none"),
+    mov_ri(int64_t{7}, int64_t{-129}),
+    cmp_ri(int64_t{0}, int64_t{52}),
     jcc("e", ".Laead_env_none"),
     mov_ri(int64_t{7}, int64_t{-1}),
     cmp_ri(int64_t{0}, int64_t{50}),
     jcc("ne", ".Laead_env_lp"),
-    mov_ri(int64_t{7}, int64_t{-89}),
+    mov_ri(int64_t{7}, int64_t{-217}),
     jmp(".Laead_env_none"),
     label(".Laead_env_sw"),
     add_ri(int64_t{4}, int64_t{24}),
@@ -1124,6 +1127,10 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     cmp_ri(int64_t{11}, int64_t{230}),
     jcc("ne", ".Laead_probe_done"),
     or_ri(int64_t{8}, int64_t{16}),
+    test_ri(int64_t{3}, int64_t{2097152}),
+    jcc("e", ".Laead_probe_bw"),
+    or_ri(int64_t{8}, int64_t{128}),
+    label(".Laead_probe_bw"),
     test_ri(int64_t{3}, int64_t{1073741824}),
     jcc("e", ".Laead_probe_done"),
     test_ri(int64_t{8}, int64_t{8}),
@@ -2109,40 +2116,12 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   );
 }
 
-/// With flags bit 3 (r8 = ctx, xmm10 = H^4'), compute H^5'..H^8' and fill the VAES frame: broadcast round keys,
-/// H pairs, counter steps and the ymm byte-swap mask (label prefix `p`).
+/// Fill the VAES broadcast round keys, counter steps, and byte-swap mask in `[rsp + 448..1247]`.
 // local
-[[nodiscard]] AlVal xa_aead_vaes_setup(auto acc, auto nr, auto p) {
-  const auto a0 = xa_asm(
-    acc,
-    mov_rm(int64_t{0}, int64_t{8}, int64_t{72}),
-    and_ri(int64_t{0}, int64_t{72}),
-    cmp_ri(int64_t{0}, int64_t{8}),
-    jcc("ne", al_cat(p, "_novaes"))
-  );
-  const auto a1 = xa_asm(xa_aead_ghash_mul(a0), movdqu_mx(int64_t{4}, int64_t{1248}, int64_t{10}));
-  const auto a2 = xa_asm(xa_aead_ghash_mul(a1), movdqu_mx(int64_t{4}, int64_t{1264}, int64_t{10}));
-  const auto a3 = xa_asm(xa_aead_ghash_mul(a2), movdqu_mx(int64_t{4}, int64_t{1280}, int64_t{10}));
-  const auto a4 = xa_asm(xa_aead_ghash_mul(a3), movdqu_mx(int64_t{4}, int64_t{1296}, int64_t{10}));
-  const auto a5 = xa_aead_hpair(
-    xa_aead_hpair(
-      xa_aead_hpair(
-        xa_aead_hpair(a4, int64_t{1296}, int64_t{1280}, int64_t{928}),
-        int64_t{1264},
-        int64_t{1248},
-        int64_t{960}
-      ),
-      int64_t{368},
-      int64_t{352},
-      int64_t{992}
-    ),
-    int64_t{336},
-    int64_t{320},
-    int64_t{1024}
-  );
+[[nodiscard]] AlVal xa_aead_vaes_frame_tail(auto acc, auto nr) {
   const auto a6 = xa_aead_store_u32s(
     xa_aead_store_u32s(
-      xa_aead_yrk_loop(a5, int64_t{0}, nr),
+      xa_aead_yrk_loop(acc, int64_t{0}, nr),
       int64_t{0},
       int64_t{1056},
       sexp(
@@ -2200,24 +2179,55 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       int64_t{0}
     )
   );
-  return xa_asm(
-    xa_aead_store_u32s(
-      a7,
-      int64_t{0},
-      int64_t{1216},
-      sexp(
-        int64_t{202182159},
-        int64_t{134810123},
-        int64_t{67438087},
-        int64_t{66051},
-        int64_t{202182159},
-        int64_t{134810123},
-        int64_t{67438087},
-        int64_t{66051}
-      )
-    ),
-    label(al_cat(p, "_novaes"))
+  return xa_aead_store_u32s(
+    a7,
+    int64_t{0},
+    int64_t{1216},
+    sexp(
+      int64_t{202182159},
+      int64_t{134810123},
+      int64_t{67438087},
+      int64_t{66051},
+      int64_t{202182159},
+      int64_t{134810123},
+      int64_t{67438087},
+      int64_t{66051}
+    )
   );
+}
+
+/// With flags bit 3 (r8 = ctx, xmm10 = H^4'), compute H^5'..H^8' and fill the VAES frame: broadcast round keys,
+/// H pairs, counter steps and the ymm byte-swap mask (label prefix `p`).
+// local
+[[nodiscard]] AlVal xa_aead_vaes_setup(auto acc, auto nr, auto p) {
+  const auto a0 = xa_asm(
+    acc,
+    mov_rm(int64_t{0}, int64_t{8}, int64_t{72}),
+    and_ri(int64_t{0}, int64_t{72}),
+    cmp_ri(int64_t{0}, int64_t{8}),
+    jcc("ne", al_cat(p, "_novaes"))
+  );
+  const auto a1 = xa_asm(xa_aead_ghash_mul(a0), movdqu_mx(int64_t{4}, int64_t{1248}, int64_t{10}));
+  const auto a2 = xa_asm(xa_aead_ghash_mul(a1), movdqu_mx(int64_t{4}, int64_t{1264}, int64_t{10}));
+  const auto a3 = xa_asm(xa_aead_ghash_mul(a2), movdqu_mx(int64_t{4}, int64_t{1280}, int64_t{10}));
+  const auto a4 = xa_asm(xa_aead_ghash_mul(a3), movdqu_mx(int64_t{4}, int64_t{1296}, int64_t{10}));
+  const auto a5 = xa_aead_hpair(
+    xa_aead_hpair(
+      xa_aead_hpair(
+        xa_aead_hpair(a4, int64_t{1296}, int64_t{1280}, int64_t{928}),
+        int64_t{1264},
+        int64_t{1248},
+        int64_t{960}
+      ),
+      int64_t{368},
+      int64_t{352},
+      int64_t{992}
+    ),
+    int64_t{336},
+    int64_t{320},
+    int64_t{1024}
+  );
+  return xa_asm(xa_aead_vaes_frame_tail(a5, nr), label(al_cat(p, "_novaes")));
 }
 
 /// Emit the VAES CTR loops (128 bytes per iteration), entered with rsi = in, rdx = out, rcx = remaining,
@@ -2315,69 +2325,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   );
 }
 
-/// Add the 4 carry-less products of the byte-swapped ciphertext zmm(4 + j) (X folded into lane 0 when `xin` and
-/// j = 0) by the H quad at `[rsp + q + 64 j]` to lo zmm8 / hi zmm9 / middle zmm14 (`first` initializes them; zmm12
-/// temporary, `c` consumed). AES-128 (`nr` = 10) keeps Q0..Q3 in zmm27..zmm30, otherwise the quad is loaded into zmm11.
-// local
-[[nodiscard]] AlVal xa_aead_zghash_acc(auto acc, auto j, auto first, auto nr, auto q, auto xin) {
-  const auto c = (int64_t{4} + j);
-  const auto h = al_if(((nr == int64_t{10}) && (q == int64_t{1344})), [&]() { return (int64_t{27} + j); }, [&]() { return int64_t{11}; });
-  const auto a0 = xa_aead_z3(acc, int64_t{2}, int64_t{0}, int64_t{0}, c, c, int64_t{31}, int64_t{-1});
-  const auto a1 = al_if((al_truthy(xin) && (j == int64_t{0})), [&]() { return xa_aead_zxor(a0, c, c, int64_t{10}); }, [&]() { return a0; });
-  const auto a2 = al_if((h == int64_t{11}), [&]() { return xa_aead_zld(a1, int64_t{11}, int64_t{4}, (q + (int64_t{64} * j))); }, [&]() { return a1; });
-  if (al_truthy(first)) {
-    return xa_aead_zxor(
-      xa_aead_zclmul(
-        xa_aead_zclmul(
-          xa_aead_zclmul(
-            xa_aead_zclmul(a2, int64_t{8}, c, h, int64_t{0}),
-            int64_t{9},
-            c,
-            h,
-            int64_t{17}
-          ),
-          int64_t{14},
-          c,
-          h,
-          int64_t{1}
-        ),
-        c,
-        c,
-        h,
-        int64_t{16}
-      ),
-      int64_t{14},
-      int64_t{14},
-      c
-    );
-  } else {
-    const auto a3 = xa_aead_zxor(
-      xa_aead_zclmul(a2, int64_t{12}, c, h, int64_t{0}),
-      int64_t{8},
-      int64_t{8},
-      int64_t{12}
-    );
-    const auto a4 = xa_aead_zxor(
-      xa_aead_zclmul(a3, int64_t{12}, c, h, int64_t{17}),
-      int64_t{9},
-      int64_t{9},
-      int64_t{12}
-    );
-    return xa_aead_z3(
-      xa_aead_zclmul(xa_aead_zclmul(a4, int64_t{12}, c, h, int64_t{1}), c, c, h, int64_t{16}),
-      int64_t{3},
-      int64_t{1},
-      int64_t{37},
-      int64_t{14},
-      int64_t{12},
-      c,
-      int64_t{150}
-    );
-  }
-}
-
 /// Fold the middle zmm `mid` into zmm `lo` / `hi` and reduce every 128-bit lane into `hi` with the constant at
-/// `[rsp + 1600]` (two folds, as in `xa-aead-ghash-reduce`; temporary `t`).
+/// `[rsp + 1472]` (two folds, as in `xa-aead-ghash-reduce`; temporary `t`).
 // local
 [[nodiscard]] AlVal xa_aead_zreduce(auto acc, auto lo, auto hi, auto mid, auto t) {
   const auto a0 = xa_aead_ev(
@@ -2413,7 +2362,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     int64_t{68},
     t,
     int64_t{4},
-    int64_t{1600},
+    int64_t{1472},
     int64_t{64},
     int64_t{0}
   );
@@ -2443,7 +2392,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     int64_t{68},
     t,
     int64_t{4},
-    int64_t{1600},
+    int64_t{1472},
     int64_t{64},
     int64_t{0}
   );
@@ -2470,50 +2419,18 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   );
 }
 
-/// zmm `dst` = zmm `a` * zmm `h` lane-wise, reduced (`a` and `h` kept; temporaries `lo`, `mid`, `t`).
+/// Emit one 16-block paired Karatsuba GHASH part over big-endian block quads zmm4..zmm7 with H quads at `[r10 + q]`
+/// and Karatsuba middles at `[r10 + qk]`: `init` starts new lo / hi / mid_k sums, `xin` folds X into the first block,
+/// and `red` finishes `mid = mid_k ^ lo ^ hi`, reduces, and folds the 4 lanes into xmm10 (X).
 // local
-[[nodiscard]] AlVal xa_aead_zmulr(auto acc, auto dst, auto a, auto h, auto lo, auto mid, auto t) {
-  const auto a0 = xa_aead_zclmul(
-    xa_aead_zclmul(
-      xa_aead_zclmul(xa_aead_zclmul(acc, lo, a, h, int64_t{0}), dst, a, h, int64_t{17}),
-      mid,
-      a,
-      h,
-      int64_t{1}
-    ),
-    t,
-    a,
-    h,
-    int64_t{16}
-  );
-  return xa_aead_zreduce(xa_aead_zxor(a0, mid, mid, t), lo, dst, mid, t);
-}
-
-/// Emit one 16-block GHASH part over the big-endian block quads zmm4..zmm7 with the H quads at `[rsp + q]`: `init`
-/// starts new lo / hi / middle sums, `xin` folds X into the first block, and `red` reduces and folds the 4 lanes into
-/// xmm10 (X).
-// local
-[[nodiscard]] AlVal xa_aead_zghash_part(auto acc, auto nr, auto q, auto xin, auto init, auto red) {
-  const auto a0 = xa_aead_zghash_acc(
-    xa_aead_zghash_acc(
-      xa_aead_zghash_acc(
-        xa_aead_zghash_acc(acc, int64_t{0}, init, nr, q, xin),
-        int64_t{1},
-        nullptr,
-        nr,
-        q,
-        xin
-      ),
-      int64_t{2},
-      nullptr,
-      nr,
-      q,
-      xin
-    ),
-    int64_t{3},
+[[nodiscard]] AlVal xa_aead_zghash_part(auto acc, auto nr, auto q, auto qk, auto xin, auto init, auto red) {
+  const auto a0 = xa_aead_gcm_zghash_k_pair(
+    xa_aead_gcm_zghash_k_pair(acc, int64_t{0}, init, nr, q, qk, xin),
+    int64_t{2},
     nullptr,
     nr,
     q,
+    qk,
     xin
   );
   if (al_truthy(red)) {
@@ -2521,7 +2438,22 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       xa_aead_vextracti128(
         xa_aead_vx(
           xa_aead_ev(
-            xa_aead_zreduce(a0, int64_t{8}, int64_t{9}, int64_t{14}, int64_t{12}),
+            xa_aead_zreduce(
+              xa_aead_z3(
+                a0,
+                int64_t{3},
+                int64_t{1},
+                int64_t{37},
+                int64_t{14},
+                int64_t{8},
+                int64_t{9},
+                int64_t{150}
+              ),
+              int64_t{8},
+              int64_t{9},
+              int64_t{14},
+              int64_t{12}
+            ),
             int64_t{2},
             int64_t{1},
             int64_t{3},
@@ -2757,228 +2689,39 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   );
 }
 
-/// Broadcast round keys rk[r..nr] into zmm(16 + r).
+/// Broadcast round keys rk[r..nr] from `[base + off0 + 16*r]` into zmm(16 + r).
 // local
-[[nodiscard]] AlVal xa_aead_zrk_loop(auto acc, auto r, auto nr) {
+[[nodiscard]] AlVal xa_aead_zrk_loop(auto acc, auto base, auto off0, auto r, auto nr) {
   if (r > nr) {
     return acc;
   } else {
     return xa_aead_zrk_loop(
-      xa_aead_zbcast(acc, (int64_t{16} + r), (int64_t{16} * r)),
+      xa_aead_evm(
+        acc,
+        int64_t{2},
+        int64_t{1},
+        int64_t{2},
+        int64_t{0},
+        int64_t{0},
+        int64_t{90},
+        (int64_t{16} + r),
+        base,
+        (off0 + (int64_t{16} * r)),
+        int64_t{16},
+        int64_t{-1}
+      ),
+      base,
+      off0,
       (r + int64_t{1}),
       nr
     );
   }
 }
 
-/// Emit `vinserti32x4 zmm_dst, zmm_src, [rsp + off], imm8`.
+/// Fill the zmm state: counters xmm11 + 1..4 in zmm13, byte-swap mask, reduction constant, counter step (zmm15),
+/// round keys (directly from cache on cached calls to avoid store-to-load stalls), and base pointer r10.
 // local
-[[nodiscard]] AlVal xa_aead_zins_m(auto acc, auto dst, auto src, auto off, auto imm) {
-  return xa_aead_evm(
-    acc,
-    int64_t{2},
-    int64_t{1},
-    int64_t{3},
-    int64_t{0},
-    src,
-    int64_t{56},
-    dst,
-    int64_t{4},
-    off,
-    int64_t{16},
-    imm
-  );
-}
-
-/// Compute the H quads in registers and store them: Q3 (zmm0) = H^4'..H^1', Q2 (zmm2) = Q3 * H^4,
-/// Q1 (zmm4) = Q3 * H^8 and Q0 (zmm8) = Q2 * H^8, then Q4..Q7 = Q0..Q3 * H^16 (3 dependent multiply levels); AES-128
-/// also copies Q0..Q3 into zmm27..zmm30.
-// local
-[[nodiscard]] AlVal xa_aead_zhpow(auto acc, auto nr) {
-  const auto a0 = xa_aead_zins_m(
-    xa_aead_zins_m(
-      xa_aead_zins_m(
-        xa_aead_zbcast(acc, int64_t{0}, int64_t{368}),
-        int64_t{0},
-        int64_t{0},
-        int64_t{352},
-        int64_t{1}
-      ),
-      int64_t{0},
-      int64_t{0},
-      int64_t{336},
-      int64_t{2}
-    ),
-    int64_t{0},
-    int64_t{0},
-    int64_t{320},
-    int64_t{3}
-  );
-  const auto a1 = xa_aead_zmulr(
-    xa_aead_zbcast(a0, int64_t{1}, int64_t{368}),
-    int64_t{2},
-    int64_t{0},
-    int64_t{1},
-    int64_t{3},
-    int64_t{5},
-    int64_t{6}
-  );
-  const auto a2 = xa_aead_zmulr(
-    xa_aead_zmulr(
-      xa_aead_z3(
-        a1,
-        int64_t{3},
-        int64_t{1},
-        int64_t{67},
-        int64_t{3},
-        int64_t{2},
-        int64_t{2},
-        int64_t{0}
-      ),
-      int64_t{4},
-      int64_t{0},
-      int64_t{3},
-      int64_t{5},
-      int64_t{6},
-      int64_t{7}
-    ),
-    int64_t{8},
-    int64_t{2},
-    int64_t{3},
-    int64_t{9},
-    int64_t{12},
-    int64_t{14}
-  );
-  const auto a3 = xa_aead_zmulr(
-    xa_aead_zmulr(
-      xa_aead_z3(
-        a2,
-        int64_t{3},
-        int64_t{1},
-        int64_t{67},
-        int64_t{15},
-        int64_t{8},
-        int64_t{8},
-        int64_t{0}
-      ),
-      int64_t{1},
-      int64_t{8},
-      int64_t{15},
-      int64_t{3},
-      int64_t{5},
-      int64_t{6}
-    ),
-    int64_t{7},
-    int64_t{4},
-    int64_t{15},
-    int64_t{9},
-    int64_t{12},
-    int64_t{14}
-  );
-  const auto a4 = xa_aead_zmulr(
-    xa_aead_zmulr(
-      a3,
-      int64_t{3},
-      int64_t{2},
-      int64_t{15},
-      int64_t{5},
-      int64_t{6},
-      int64_t{9}
-    ),
-    int64_t{5},
-    int64_t{0},
-    int64_t{15},
-    int64_t{6},
-    int64_t{12},
-    int64_t{14}
-  );
-  const auto a5 = xa_aead_zst(
-    xa_aead_zst(
-      xa_aead_zst(
-        xa_aead_zst(a4, int64_t{4}, int64_t{1344}, int64_t{8}),
-        int64_t{4},
-        int64_t{1408},
-        int64_t{4}
-      ),
-      int64_t{4},
-      int64_t{1472},
-      int64_t{2}
-    ),
-    int64_t{4},
-    int64_t{1536},
-    int64_t{0}
-  );
-  const auto a6 = xa_aead_zst(
-    xa_aead_zst(
-      xa_aead_zst(
-        xa_aead_zst(a5, int64_t{4}, int64_t{1664}, int64_t{1}),
-        int64_t{4},
-        int64_t{1728},
-        int64_t{7}
-      ),
-      int64_t{4},
-      int64_t{1792},
-      int64_t{3}
-    ),
-    int64_t{4},
-    int64_t{1856},
-    int64_t{5}
-  );
-  if (nr == int64_t{10}) {
-    return xa_aead_ev(
-      xa_aead_ev(
-        xa_aead_ev(
-          xa_aead_ev(
-            a6,
-            int64_t{2},
-            int64_t{1},
-            int64_t{1},
-            int64_t{1},
-            int64_t{0},
-            int64_t{111},
-            int64_t{27},
-            int64_t{8},
-            int64_t{-1}
-          ),
-          int64_t{2},
-          int64_t{1},
-          int64_t{1},
-          int64_t{1},
-          int64_t{0},
-          int64_t{111},
-          int64_t{28},
-          int64_t{4},
-          int64_t{-1}
-        ),
-        int64_t{2},
-        int64_t{1},
-        int64_t{1},
-        int64_t{1},
-        int64_t{0},
-        int64_t{111},
-        int64_t{29},
-        int64_t{2},
-        int64_t{-1}
-      ),
-      int64_t{2},
-      int64_t{1},
-      int64_t{1},
-      int64_t{1},
-      int64_t{0},
-      int64_t{111},
-      int64_t{30},
-      int64_t{0},
-      int64_t{-1}
-    );
-  } else {
-    return a6;
-  }
-}
-
-/// Fill the zmm frame: the counters xmm11 + 1..4 into the lanes of zmm13 (built in xmm0..xmm3), round keys,
-/// byte-swap mask, reduction constant, H quads and the counter step (zmm15).
-// local
-[[nodiscard]] AlVal xa_aead_zsetup(auto acc, auto nr) {
+[[nodiscard]] AlVal xa_aead_zsetup(auto acc, auto nr, auto p) {
   const auto a0 = xa_aead_vxm(
     xa_aead_vxm(
       xa_aead_vxm(
@@ -3059,13 +2802,9 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     int64_t{3}
   );
   const auto a2 = xa_aead_zbcast(
-    xa_aead_zrk_loop(
-      xa_asm(a1, movdqu_mx(int64_t{4}, int64_t{1312}, int64_t{6})),
-      int64_t{0},
-      nr
-    ),
+    xa_asm(a1, movdqu_mx(int64_t{4}, int64_t{1536}, int64_t{6})),
     int64_t{31},
-    int64_t{1312}
+    int64_t{1536}
   );
   const auto a3 = xa_aead_zst(
     xa_aead_zbcast(
@@ -3074,12 +2813,108 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       int64_t{256}
     ),
     int64_t{4},
-    int64_t{1600},
+    int64_t{1472},
     int64_t{12}
   );
+  const auto a4 = xa_asm(
+    a3,
+    mov_rm(int64_t{0}, int64_t{8}, int64_t{96}),
+    cmp_ri(int64_t{0}, int64_t{0}),
+    jcc("ne", al_cat(p, "_z_ch"))
+  );
+  const auto a5 = xa_aead_gcm_zhpow_to(
+    xa_aead_zrk_loop(a4, int64_t{4}, int64_t{0}, int64_t{0}, nr),
+    int64_t{4}
+  );
+  const auto a6 = [&]() -> AlVal {
+    if (nr == int64_t{10}) {
+      return xa_aead_ev(
+        xa_aead_ev(
+          xa_aead_ev(
+            xa_aead_ev(
+              a5,
+              int64_t{2},
+              int64_t{1},
+              int64_t{1},
+              int64_t{1},
+              int64_t{0},
+              int64_t{111},
+              int64_t{27},
+              int64_t{8},
+              int64_t{-1}
+            ),
+            int64_t{2},
+            int64_t{1},
+            int64_t{1},
+            int64_t{1},
+            int64_t{0},
+            int64_t{111},
+            int64_t{28},
+            int64_t{4},
+            int64_t{-1}
+          ),
+          int64_t{2},
+          int64_t{1},
+          int64_t{1},
+          int64_t{1},
+          int64_t{0},
+          int64_t{111},
+          int64_t{29},
+          int64_t{2},
+          int64_t{-1}
+        ),
+        int64_t{2},
+        int64_t{1},
+        int64_t{1},
+        int64_t{1},
+        int64_t{0},
+        int64_t{111},
+        int64_t{30},
+        int64_t{0},
+        int64_t{-1}
+      );
+    } else {
+      return a5;
+    }
+  }();
+  const auto a7 = xa_aead_zrk_loop(
+    xa_asm(
+      a6,
+      mov_rr(int64_t{10}, int64_t{4}),
+      jmp(al_cat(p, "_z_hd")),
+      label(al_cat(p, "_z_ch")),
+      mov_rm(int64_t{10}, int64_t{8}, int64_t{88})
+    ),
+    int64_t{10},
+    int64_t{64},
+    int64_t{0},
+    nr
+  );
+  const auto a8 = [&]() -> AlVal {
+    if (nr == int64_t{10}) {
+      return xa_aead_zld(
+        xa_aead_zld(
+          xa_aead_zld(
+            xa_aead_zld(a7, int64_t{27}, int64_t{10}, int64_t{960}),
+            int64_t{28},
+            int64_t{10},
+            int64_t{1024}
+          ),
+          int64_t{29},
+          int64_t{10},
+          int64_t{1088}
+        ),
+        int64_t{30},
+        int64_t{10},
+        int64_t{1152}
+      );
+    } else {
+      return a7;
+    }
+  }();
   return xa_aead_zbcast(
     xa_aead_store_u32s(
-      xa_aead_zhpow(a3, nr),
+      xa_asm(a8, label(al_cat(p, "_z_hd"))),
       int64_t{0},
       int64_t{256},
       sexp(int64_t{4}, int64_t{0}, int64_t{0}, int64_t{0})
@@ -3087,20 +2922,6 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     int64_t{15},
     int64_t{256}
   );
-}
-
-/// Store zmm16 (zero) over the `n` 64-byte frame slots from `[rsp + off]`.
-// local
-[[nodiscard]] AlVal xa_aead_zwipe_slots(auto acc, auto off, auto n) {
-  if (n == int64_t{0}) {
-    return acc;
-  } else {
-    return xa_aead_zwipe_slots(
-      xa_aead_zst(acc, int64_t{4}, off, int64_t{16}),
-      (off + int64_t{64}),
-      (n - int64_t{1})
-    );
-  }
 }
 
 /// Zero zmm`i`..zmm31 (vzeroupper does not reach them).
@@ -3114,7 +2935,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 }
 
 /// Leave the zmm path: last used counter into xmm11, clear the upper register state, reload the xmm constants
-/// (mask, reduction constant, H^1' and its middle) and wipe zmm16..zmm31 and the H-derived frame slots.
+/// (mask, reduction constant, H^1' and its middle) and wipe zmm16..zmm31 (frame slots are wiped in xa-aead-gcm-wipe-any).
 // local
 [[nodiscard]] AlVal xa_aead_zexit(auto acc) {
   const auto a0 = xa_aead_vxm(
@@ -3143,23 +2964,12 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   const auto a1 = xa_asm(
     a0,
     vzeroupper(),
-    movdqu_xm(int64_t{6}, int64_t{4}, int64_t{1312}),
-    movdqu_xm(int64_t{7}, int64_t{4}, int64_t{1600}),
+    movdqu_xm(int64_t{6}, int64_t{4}, int64_t{1536}),
+    movdqu_xm(int64_t{7}, int64_t{4}, int64_t{1472}),
     movdqu_xm(int64_t{8}, int64_t{4}, int64_t{320}),
     movdqu_xm(int64_t{9}, int64_t{4}, int64_t{384})
   );
-  return xa_aead_zwipe_regs(
-    xa_aead_zwipe_slots(
-      xa_aead_zwipe_slots(
-        xa_aead_zxor(a1, int64_t{16}, int64_t{16}, int64_t{16}),
-        int64_t{1344},
-        int64_t{4}
-      ),
-      int64_t{1664},
-      int64_t{4}
-    ),
-    int64_t{17}
-  );
+  return xa_aead_zwipe_regs(xa_aead_zxor(a1, int64_t{16}, int64_t{16}, int64_t{16}), int64_t{17});
 }
 
 /// Emit the 16-block CTR loops for flags bit 6 with at least 256 bytes, entered like `xa-aead-vaes-ctr` and leaving
@@ -3180,7 +2990,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   const auto a1 = xa_asm(
     xa_aead_zstep(
       xa_asm(
-        xa_aead_zsetup(a0, nr),
+        xa_aead_zsetup(a0, nr, p),
         cmp_ri(int64_t{9}, int64_t{0}),
         jcc("ne", al_cat(p, "_zo"))
       ),
@@ -3196,7 +3006,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     xa_aead_zstep(
       a1,
       nr,
-      xa_aead_zghash_part(nullptr, nr, int64_t{1664}, true, true, nullptr),
+      xa_aead_zghash_part(nullptr, nr, int64_t{1216}, int64_t{704}, true, true, nullptr),
       sexp(int64_t{4}, int64_t{5}, int64_t{6}, int64_t{7})
     ),
     cmp_ri(int64_t{1}, int64_t{256}),
@@ -3206,19 +3016,19 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     xa_aead_zstep(
       a2,
       nr,
-      xa_aead_zghash_part(nullptr, nr, int64_t{1344}, nullptr, nullptr, true),
+      xa_aead_zghash_part(nullptr, nr, int64_t{960}, int64_t{448}, nullptr, nullptr, true),
       sexp(int64_t{4}, int64_t{5}, int64_t{6}, int64_t{7})
     ),
     jmp(al_cat(p, "_zs1")),
     label(al_cat(p, "_zf1"))
   );
   const auto a4 = xa_asm(
-    xa_aead_zghash_part(a3, nr, int64_t{1344}, true, true, true),
+    xa_aead_zghash_part(a3, nr, int64_t{960}, int64_t{448}, true, true, true),
     jmp(al_cat(p, "_zx")),
     label(al_cat(p, "_zf2"))
   );
   const auto a5 = xa_asm(
-    xa_aead_zghash_part(a4, nr, int64_t{1344}, nullptr, nullptr, true),
+    xa_aead_zghash_part(a4, nr, int64_t{960}, int64_t{448}, nullptr, nullptr, true),
     jmp(al_cat(p, "_zx")),
     label(al_cat(p, "_zo")),
     cmp_ri(int64_t{1}, int64_t{512}),
@@ -3227,14 +3037,14 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   const auto a6 = xa_aead_zstep(
     xa_aead_zld4(a5),
     nr,
-    xa_aead_zghash_part(nullptr, nr, int64_t{1664}, true, true, nullptr),
+    xa_aead_zghash_part(nullptr, nr, int64_t{1216}, int64_t{704}, true, true, nullptr),
     sexp(int64_t{0}, int64_t{1}, int64_t{2}, int64_t{3})
   );
   const auto a7 = xa_asm(
     xa_aead_zstep(
       xa_aead_zld4(a6),
       nr,
-      xa_aead_zghash_part(nullptr, nr, int64_t{1344}, nullptr, nullptr, true),
+      xa_aead_zghash_part(nullptr, nr, int64_t{960}, int64_t{448}, nullptr, nullptr, true),
       sexp(int64_t{0}, int64_t{1}, int64_t{2}, int64_t{3})
     ),
     jmp(al_cat(p, "_zo")),
@@ -3245,7 +3055,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   const auto a8 = xa_aead_zstep(
     xa_aead_zld4(a7),
     nr,
-    xa_aead_zghash_part(nullptr, nr, int64_t{1344}, true, true, true),
+    xa_aead_zghash_part(nullptr, nr, int64_t{960}, int64_t{448}, true, true, true),
     sexp(int64_t{0}, int64_t{1}, int64_t{2}, int64_t{3})
   );
   return xa_asm(xa_aead_zexit(xa_asm(a8, label(al_cat(p, "_zx")))), label(al_cat(p, "_z_skip")));
@@ -3291,10 +3101,10 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     movdqu_mx(int64_t{2}, int64_t{48}, int64_t{3}),
     cmp_ri(int64_t{9}, int64_t{0}),
     jcc("e", al_cat(p, "_bulk4_h")),
-    movdqu_xm(int64_t{0}, int64_t{6}, int64_t{0}),
-    movdqu_xm(int64_t{1}, int64_t{6}, int64_t{16}),
-    movdqu_xm(int64_t{2}, int64_t{6}, int64_t{32}),
-    movdqu_xm(int64_t{3}, int64_t{6}, int64_t{48}),
+    movdqa_xx(int64_t{0}, int64_t{4}),
+    movdqa_xx(int64_t{1}, int64_t{5}),
+    movdqa_xx(int64_t{2}, int64_t{12}),
+    movdqa_xx(int64_t{3}, int64_t{13}),
     label(al_cat(p, "_bulk4_h"))
   );
   const auto a3 = xa_aead_ghash4(a2);
@@ -3433,35 +3243,155 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   );
 }
 
-/// Emit GCM setup for `nr` rounds: key schedule, constants, H^1..H^4, VAES setup, J0 and E(K, J0), zero X, then GHASH AAD.
-/// Leaves r8 = ctx.
+/// Emit GCM key-schedule + H-power setup with optional pre-expanded cache (ctx[88]=cache_ptr, ctx[96]=0 uncached /
+/// 1 MISS populate / 2 HIT reuse). Leaves r8 = ctx, xmm6 = bswap, xmm7 = poly, xmm8 = H^1', xmm9 = H^1'_k.
 // local
-[[nodiscard]] AlVal xa_aead_gcm_setup_onto(auto acc, auto nr, auto p) {
-  const auto a1 = xa_aead_expand_onto(acc, nr);
-  const auto a1b = xa_aead_store_u32s(
-    a1,
-    int64_t{0},
-    int64_t{304},
-    sexp(int64_t{1}, int64_t{0}, int64_t{0}, int64_t{0})
-  );
-  const auto a1c = xa_aead_load_xmm128(
-    a1b,
-    int64_t{6},
-    int64_t{0},
-    int64_t{256},
-    sexp(int64_t{202182159}, int64_t{134810123}, int64_t{67438087}, int64_t{66051})
-  );
-  const auto a1d = xa_aead_load_xmm128(
-    a1c,
+[[nodiscard]] AlVal xa_aead_gcm_key_setup(auto acc, auto nr, auto p) {
+  const auto a0 = xa_aead_load_xmm128(
+    xa_aead_load_xmm128(
+      xa_aead_store_u32s(
+        acc,
+        int64_t{0},
+        int64_t{304},
+        sexp(int64_t{1}, int64_t{0}, int64_t{0}, int64_t{0})
+      ),
+      int64_t{6},
+      int64_t{0},
+      int64_t{256},
+      sexp(int64_t{202182159}, int64_t{134810123}, int64_t{67438087}, int64_t{66051})
+    ),
     int64_t{7},
     int64_t{0},
     int64_t{256},
     sexp(int64_t{0}, int64_t{3254779904LL}, int64_t{0}, int64_t{0})
   );
-  const auto a3 = xa_aead_enc1(xa_asm(a1d, pxor_xx(int64_t{8}, int64_t{8})), int64_t{8}, nr);
-  const auto a4 = xa_aead_gcm_hpowers_onto(xa_aead_ghash_init_h(xa_asm(a3, pshufb_xx(int64_t{8}, int64_t{6}))));
-  const auto a4b = xa_aead_vaes_setup(xa_asm(a4, mov_rm(int64_t{8}, int64_t{4}, int64_t{272})), nr, p);
-  const auto a5 = xa_asm(xa_aead_gcm_j0_onto(a4b, p), movdqa_xx(int64_t{0}, int64_t{11}));
+  const auto a1 = xa_asm(
+    a0,
+    mov_rm(int64_t{8}, int64_t{4}, int64_t{272}),
+    mov_rm(int64_t{0}, int64_t{8}, int64_t{96}),
+    cmp_ri(int64_t{0}, int64_t{2}),
+    jcc("e", al_cat(p, "_chit")),
+    mov_rm(int64_t{7}, int64_t{8}, int64_t{0})
+  );
+  const auto a2 = xa_aead_enc1(
+    xa_asm(xa_aead_expand_onto(a1, nr), pxor_xx(int64_t{8}, int64_t{8})),
+    int64_t{8},
+    nr
+  );
+  const auto a3 = xa_aead_vaes_setup(
+    xa_asm(
+      xa_aead_gcm_hpowers_onto(xa_aead_ghash_init_h(xa_asm(a2, pshufb_xx(int64_t{8}, int64_t{6})))),
+      mov_rm(int64_t{8}, int64_t{4}, int64_t{272})
+    ),
+    nr,
+    p
+  );
+  const auto a4 = xa_asm(
+    a3,
+    mov_rm(int64_t{0}, int64_t{8}, int64_t{96}),
+    cmp_ri(int64_t{0}, int64_t{1}),
+    jcc("ne", al_cat(p, "_sj0")),
+    mov_rm(int64_t{10}, int64_t{8}, int64_t{88})
+  );
+  const auto a5 = xa_aead_gcm_copy16(
+    xa_aead_gcm_copy16(
+      a4,
+      int64_t{10},
+      int64_t{64},
+      int64_t{4},
+      int64_t{0},
+      (nr + int64_t{1})
+    ),
+    int64_t{10},
+    int64_t{320},
+    int64_t{4},
+    int64_t{320},
+    int64_t{8}
+  );
+  const auto a6 = xa_asm(
+    a5,
+    mov_rm(int64_t{0}, int64_t{8}, int64_t{72}),
+    test_ri(int64_t{0}, int64_t{64}),
+    jcc("ne", al_cat(p, "_cmz")),
+    and_ri(int64_t{0}, int64_t{72}),
+    cmp_ri(int64_t{0}, int64_t{8}),
+    jcc("ne", al_cat(p, "_sj0"))
+  );
+  const auto a7 = xa_asm(
+    xa_aead_gcm_copy16(a6, int64_t{10}, int64_t{1472}, int64_t{4}, int64_t{928}, int64_t{8}),
+    jmp(al_cat(p, "_sj0")),
+    label(al_cat(p, "_cmz")),
+    vzeroupper(),
+    movdqu_mx(int64_t{4}, int64_t{1536}, int64_t{6}),
+    movdqu_mx(int64_t{4}, int64_t{256}, int64_t{7})
+  );
+  const auto a8 = xa_aead_gcm_zhpow_to(
+    xa_aead_zst(
+      xa_aead_zbcast(a7, int64_t{12}, int64_t{256}),
+      int64_t{4},
+      int64_t{1472},
+      int64_t{12}
+    ),
+    int64_t{10}
+  );
+  const auto a9 = xa_asm(
+    a8,
+    vzeroupper(),
+    movdqu_xm(int64_t{6}, int64_t{4}, int64_t{1536}),
+    movdqu_xm(int64_t{7}, int64_t{4}, int64_t{1472}),
+    movdqu_xm(int64_t{8}, int64_t{4}, int64_t{320}),
+    movdqu_xm(int64_t{9}, int64_t{4}, int64_t{384}),
+    jmp(al_cat(p, "_sj0")),
+    label(al_cat(p, "_chit")),
+    mov_rm(int64_t{10}, int64_t{8}, int64_t{88})
+  );
+  const auto a10 = xa_asm(
+    xa_aead_gcm_copy16(
+      xa_aead_gcm_copy16(
+        a9,
+        int64_t{4},
+        int64_t{0},
+        int64_t{10},
+        int64_t{64},
+        (nr + int64_t{1})
+      ),
+      int64_t{4},
+      int64_t{320},
+      int64_t{10},
+      int64_t{320},
+      int64_t{8}
+    ),
+    movdqu_xm(int64_t{8}, int64_t{10}, int64_t{320}),
+    movdqu_xm(int64_t{9}, int64_t{10}, int64_t{384}),
+    mov_rm(int64_t{0}, int64_t{8}, int64_t{72}),
+    and_ri(int64_t{0}, int64_t{72}),
+    cmp_ri(int64_t{0}, int64_t{8}),
+    jcc("ne", al_cat(p, "_sj0"))
+  );
+  return xa_asm(
+    xa_aead_vaes_frame_tail(
+      xa_aead_gcm_copy16(
+        a10,
+        int64_t{4},
+        int64_t{928},
+        int64_t{10},
+        int64_t{1472},
+        int64_t{8}
+      ),
+      nr
+    ),
+    label(al_cat(p, "_sj0"))
+  );
+}
+
+/// Emit GCM setup for `nr` rounds: key schedule / cache load, constants, H^1..H^4, VAES setup, J0 and E(K, J0), zero X,
+/// then GHASH AAD. Leaves r8 = ctx.
+// local
+[[nodiscard]] AlVal xa_aead_gcm_setup_onto(auto acc, auto nr, auto p) {
+  const auto a5 = xa_asm(
+    xa_aead_gcm_j0_onto(xa_aead_gcm_key_setup(acc, nr, p), p),
+    movdqa_xx(int64_t{0}, int64_t{11})
+  );
   const auto a6 = xa_aead_enc1(a5, int64_t{0}, nr);
   const auto a7 = xa_asm(
     a6,
@@ -3492,18 +3422,18 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   );
 }
 
-/// Zero the first 1312 bytes of the GCM frame (round keys, H powers, keystream and tag scratch) and xmm0..xmm15
+/// Zero the first 1472 bytes of the GCM frame (round keys, H powers, Q/Qk, keystream and tag scratch) and xmm0..xmm15
 /// before return (legacy SSE only, so the AES-NI path never needs AVX; the VAES loops already ran vzeroupper and the
-/// zmm loop wiped zmm16..zmm31 and its frame slots).
+/// zmm loop wiped zmm16..zmm31).
 // local
 [[nodiscard]] AlVal xa_aead_gcm_wipe(auto acc) {
   return xa_aead_zero_xmms(
-    xa_aead_wipe16(xa_asm(acc, pxor_xx(int64_t{1}, int64_t{1})), int64_t{0}, int64_t{82}),
+    xa_aead_wipe16(xa_asm(acc, pxor_xx(int64_t{1}, int64_t{1})), int64_t{0}, int64_t{92}),
     int64_t{0}
   );
 }
 
-/// Zero the first 1312 frame bytes with 512-bit stores, then every zmm0..zmm15 (`vzeroall`), when flags bit 6 is set
+/// Zero the first 1472 frame bytes with 23 512-bit stores, then every zmm0..zmm15 (`vzeroall`), when flags bit 6 is set
 /// (r8 = ctx), else run `xa-aead-gcm-wipe`; label prefix `p`.
 // local
 [[nodiscard]] AlVal xa_aead_gcm_wipe_any(auto acc, auto p) {
@@ -3517,15 +3447,10 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     xa_aead_gcm_wipe(
       xa_asm(
         xa_aead_vzeroall(
-          xa_aead_yst(
-            xa_aead_zwipe_frame(
-              xa_aead_zxor(a0, int64_t{0}, int64_t{0}, int64_t{0}),
-              int64_t{0},
-              int64_t{20}
-            ),
-            int64_t{4},
-            int64_t{1280},
-            int64_t{0}
+          xa_aead_zwipe_frame(
+            xa_aead_zxor(a0, int64_t{0}, int64_t{0}, int64_t{0}),
+            int64_t{0},
+            int64_t{23}
           )
         ),
         jmp(al_cat(p, "_wdone")),
@@ -3558,9 +3483,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   const auto a0 = xa_asm(
     acc,
     label(name),
-    sub_ri(int64_t{4}, int64_t{1920}),
-    mov_mr(int64_t{4}, int64_t{272}, int64_t{7}),
-    mov_rm(int64_t{7}, int64_t{7}, int64_t{0})
+    sub_ri(int64_t{4}, int64_t{1600}),
+    mov_mr(int64_t{4}, int64_t{272}, int64_t{7})
   );
   const auto a11 = xa_asm(
     xa_aead_gcm_setup_onto(a0, nr, p),
@@ -3617,7 +3541,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     label(al_cat(p, "_exit")),
     mov_rm(int64_t{8}, int64_t{4}, int64_t{272})
   );
-  return xa_asm(xa_aead_gcm_wipe_any(a16, p), add_ri(int64_t{4}, int64_t{1920}), ret());
+  return xa_asm(xa_aead_gcm_wipe_any(a16, p), add_ri(int64_t{4}, int64_t{1600}), ret());
 }
 
 /// Emit the AES-128-GCM leaf `rt_aead_aes128_gcm_hw` (10 rounds).
@@ -7168,13 +7092,15 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 }
 
 /// Emit an environment + CPUID capability probe at label lbl (local labels prefixed pfx): returns 1 (portable) when
-/// the 16-byte variable name with the four little-endian words envw is set to exactly "1", fail-val when AVX state
-/// (CPUID.1:ECX OSXSAVE + AVX, XCR0 bits 1-2) or any CPUID.7.0:EBX bit of ebx-mask is missing, otherwise ok-val.
+/// the 16-byte variable name with the four little-endian words envw is set to "1", fail-val when AVX state
+/// (CPUID.1:ECX OSXSAVE + AVX, XCR0 bits 1-2) or any CPUID.7.0:EBX bit of ebx-mask is missing, ok-val otherwise,
+/// and upgrades to zval when zmask > 0, the env var is not "2", XCR0 has bits 1,2,5,6,7 (0xE6) and EBX has zmask.
 // local
-[[nodiscard]] AlVal xa_rt_env_cpuid_probe_onto(auto acc, auto lbl, auto pfx, auto envw, auto ebx_mask, auto fail_val, auto ok_val) {
-  return xa_asm(
+[[nodiscard]] AlVal xa_rt_env_cpuid_probe_onto(auto acc, auto lbl, auto pfx, auto envw, auto ebx_mask, auto fail_val, auto ok_val, auto zmask, auto zval) {
+  const auto a0 = xa_asm(
     acc,
     label(lbl),
+    xor_rr(int64_t{11}, int64_t{11}),
     mov_rrip(int64_t{8}, "rt_cli_envp"),
     cmp_ri(int64_t{8}, int64_t{0}),
     jcc("e", al_cat(pfx, "cpuid")),
@@ -7208,15 +7134,40 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     label(al_cat(pfx, "env_hit")),
     movzx_rm8(int64_t{0}, int64_t{9}, int64_t{0}),
     cmp_ri(int64_t{0}, int64_t{49}),
-    jcc("ne", al_cat(pfx, "env_lp")),
+    jcc(
+      "ne",
+      al_if((zmask > int64_t{0}), [&]() { return al_cat(pfx, "env_c2"); }, [&]() { return al_cat(pfx, "env_lp"); })
+    ),
     movzx_rm8(int64_t{0}, int64_t{9}, int64_t{1}),
     cmp_ri(int64_t{0}, int64_t{0}),
     jcc("ne", al_cat(pfx, "env_lp")),
     add_ri(int64_t{4}, int64_t{24}),
     mov_ri(int64_t{0}, int64_t{1}),
-    ret(),
-    label(al_cat(pfx, "env_none")),
-    add_ri(int64_t{4}, int64_t{24}),
+    ret()
+  );
+  const auto a1 = [&]() -> AlVal {
+    if (zmask > int64_t{0}) {
+      return xa_asm(
+        a0,
+        label(al_cat(pfx, "env_c2")),
+        cmp_ri(int64_t{0}, int64_t{50}),
+        jcc("ne", al_cat(pfx, "env_lp")),
+        movzx_rm8(int64_t{0}, int64_t{9}, int64_t{1}),
+        cmp_ri(int64_t{0}, int64_t{0}),
+        jcc("ne", al_cat(pfx, "env_lp")),
+        mov_ri(int64_t{11}, int64_t{1}),
+        jmp(al_cat(pfx, "env_done")),
+        label(al_cat(pfx, "env_none")),
+        xor_rr(int64_t{11}, int64_t{11}),
+        label(al_cat(pfx, "env_done")),
+        add_ri(int64_t{4}, int64_t{24})
+      );
+    } else {
+      return xa_asm(a0, label(al_cat(pfx, "env_none")), add_ri(int64_t{4}, int64_t{24}));
+    }
+  }();
+  const auto a2 = xa_asm(
+    a1,
     label(al_cat(pfx, "cpuid")),
     push(int64_t{3}),
     mov_ri(int64_t{8}, fail_val),
@@ -7228,6 +7179,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     jcc("ne", al_cat(pfx, "done")),
     xor_rr(int64_t{1}, int64_t{1}),
     xgetbv(),
+    mov_rr(int64_t{10}, int64_t{0}),
     and_ri(int64_t{0}, int64_t{6}),
     cmp_ri(int64_t{0}, int64_t{6}),
     jcc("ne", al_cat(pfx, "done")),
@@ -7239,10 +7191,33 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     mov_ri(int64_t{0}, int64_t{7}),
     xor_rr(int64_t{1}, int64_t{1}),
     cpuid(),
+    mov_rr(int64_t{9}, int64_t{3}),
     and_ri(int64_t{3}, ebx_mask),
     cmp_ri(int64_t{3}, ebx_mask),
     jcc("ne", al_cat(pfx, "done")),
-    mov_ri(int64_t{8}, ok_val),
+    mov_ri(int64_t{8}, ok_val)
+  );
+  const auto a3 = [&]() -> AlVal {
+    if (zmask > int64_t{0}) {
+      return xa_asm(
+        a2,
+        test_rr(int64_t{11}, int64_t{11}),
+        jcc("ne", al_cat(pfx, "done")),
+        and_ri(int64_t{10}, int64_t{230}),
+        cmp_ri(int64_t{10}, int64_t{230}),
+        jcc("ne", al_cat(pfx, "done")),
+        mov_ri(int64_t{0}, zmask),
+        and_rr(int64_t{9}, int64_t{0}),
+        cmp_rr(int64_t{9}, int64_t{0}),
+        jcc("ne", al_cat(pfx, "done")),
+        mov_ri(int64_t{8}, zval)
+      );
+    } else {
+      return a2;
+    }
+  }();
+  return xa_asm(
+    a3,
     label(al_cat(pfx, "done")),
     pop(int64_t{3}),
     mov_rr(int64_t{0}, int64_t{8}),
@@ -7250,8 +7225,9 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   );
 }
 
-/// Emit `rt_pqc_hw_probe(rdi) -> rax`: 1 (portable Keccak and NTT) when the environment has `ALIEN_NO_HW_PQC=1`,
-/// else bit 2 (scalar Keccak leaf) plus bit 1 when AVX2 (CPUID.7.0:EBX bit 5) is usable: 7 or 5.
+/// Emit `rt_pqc_hw_probe(rdi) -> rax`: 1 (portable Keccak and NTT) when `ALIEN_NO_HW_PQC=1`, else bit 2 (scalar
+/// Keccak leaf) plus bit 1 when AVX2 (EBX bit 5) is usable, plus bit 3 (AVX-512VL Keccak) when AVX512F+AVX512VL
+/// (EBX bits 16,31) and XCR0 0xE6 are usable and `ALIEN_NO_HW_PQC` is not "2": 15, 7 or 5.
 // local
 [[nodiscard]] AlVal xa_rt_pqc_probe_onto(auto acc) {
   return xa_rt_env_cpuid_probe_onto(
@@ -7261,7 +7237,9 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     sexp(int64_t{1162431553}, int64_t{1330536270}, int64_t{1599555679}, int64_t{1027821904}),
     int64_t{32},
     int64_t{5},
-    int64_t{7}
+    int64_t{7},
+    int64_t{2147549184LL},
+    int64_t{15}
   );
 }
 
@@ -7282,6 +7260,10 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     (!(al_is_null(xa_sb_has_p("rt_b_bytes_aes256_gcm_siv_open", rt_names)))) ||
     (!(al_is_null(xa_sb_has_p("rt_b_secret_slot_aead_seal", rt_names)))) ||
     (!(al_is_null(xa_sb_has_p("rt_b_secret_slot_aead_open", rt_names)))) ||
+    (!(al_is_null(xa_sb_has_p("rt_b_secret_slot_aead_seal_into", rt_names)))) ||
+    (!(al_is_null(xa_sb_has_p("rt_fbip_secret_slot_aead_seal_into", rt_names)))) ||
+    (!(al_is_null(xa_sb_has_p("rt_b_secret_slot_aead_open_into", rt_names)))) ||
+    (!(al_is_null(xa_sb_has_p("rt_fbip_secret_slot_aead_open_into", rt_names)))) ||
     (!(al_is_null(xa_sb_has_p("rt_b_secret_slot_aes128_ecb", rt_names)))) ||
     (!(al_is_null(xa_sb_has_p("rt_b_secret_slot_hmac_into", rt_names)))) ||
     (!(al_is_null(xa_sb_has_p("rt_b_secret_slot_hkdf_expand", rt_names)))) ||
@@ -8820,7 +8802,9 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     sexp(int64_t{1162431553}, int64_t{1330536270}, int64_t{1599555679}, int64_t{1027818309}),
     int64_t{524576},
     int64_t{1},
-    int64_t{3}
+    int64_t{3},
+    int64_t{0},
+    int64_t{0}
   );
 }
 
@@ -9599,7 +9583,9 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     sexp(int64_t{1162431553}, int64_t{1330536270}, int64_t{1599555679}, int64_t{1027886925}),
     int64_t{524576},
     int64_t{1},
-    int64_t{3}
+    int64_t{3},
+    int64_t{0},
+    int64_t{0}
   );
 }
 

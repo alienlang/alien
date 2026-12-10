@@ -2151,6 +2151,8 @@ func xavFpKnownStubP(nm string) bool {
 		alEqual(nm, "rt_sha512_blocks_avx512") ||
 		alEqual(nm, "rt_pqc_hw_probe") ||
 		alEqual(nm, "rt_keccak1x_hw") ||
+		alEqual(nm, "rt_keccak1x_avx512") ||
+		alEqual(nm, "rt_keccak1x_absorb_avx512") ||
 		alEqual(nm, "rt_keccak4x_hw") ||
 		alEqual(nm, "rt_ntt_avx2") ||
 		alEqual(nm, "rt_pqmul_avx2") ||
