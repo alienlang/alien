@@ -2233,7 +2233,7 @@ static i64 sys_blk_io_cap(unsigned d, u64 *f) {
             spin_unlock_irqrestore(&frame_lock, rf);
             return AOS_EFAULT;
         }
-        if (g_blk_inflight_r3_write) {
+        if (g_blk_inflight_r3_write || g_blk_inflight_r3_flush) {
             spin_unlock_irqrestore(&frame_lock, rf);
             return AOS_EBUSY;
         }
@@ -2262,6 +2262,10 @@ static i64 sys_blk_io_cap(unsigned d, u64 *f) {
     }
     if (op == BLK_OP_FLUSH && tpm_mode) {
         u64 rf = spin_lock_irqsave(&frame_lock);
+        if (g_blk_inflight_r3_write || g_blk_inflight_r3_flush) {
+            spin_unlock_irqrestore(&frame_lock, rf);
+            return AOS_EBUSY;
+        }
         g_blk_inflight_r3_flush = 1;
         spin_unlock_irqrestore(&frame_lock, rf);
         i64 rc = capstone_blk_io(d, doms[d].dom_gen, op, arg, phys, f[F_R8]);

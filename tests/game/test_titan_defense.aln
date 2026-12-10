@@ -22,6 +22,82 @@
   (if (fx<= n 0) st
     (step-n (cdr (td/td-step st in "" 16667)) in (fx- n 1))))
 
+;; Encodes a raw AGST1 snapshot with a custom 1960-byte body for fail-closed restore testing.
+(def- mk-bad-agst ((snap-ok str) (off i64) (patch str)) -> str
+  (let* ((body (gcore/ag-agst-body snap-ok))
+         (body2 (cat (sub body 0 off) (cat patch (sub body (fx+ off (len patch)) (len body))))))
+    (gcore/ag-encode-agst (td/td-schema-hash) 0 0 4 0 0 0 (td/td-fixed-dt-us) 0 "" body2)))
+
+;; Verifies game-over does not award a wave clear, turrets cannot be built on live enemies, and forged AGST snapshots fail closed.
+(def- check-td-regressions ((st0 td/TdState) (in-idle str) (in-tap str)) -> i64
+  (let* (;; 1. Final enemy of Wave 1 breaches Core with core_hp=1, spawn_rem=0 -> game_over=1, wave MUST stay 1, score=0, shards=60.
+         (sc0 (i32-vec-set (i32-vec-set (td/tdstate-sc st0) 6 1) 22 0))
+         (es0 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (td/tdstate-enemies st0)
+                0 180.0) 1 546.0) 2 10.0) 3 10.0))
+         (st-go0 (td/make-tdstate sc0 (td/tdstate-pf st0) (td/tdstate-grid st0) (td/tdstate-turrets st0)
+                                  es0 (td/tdstate-bolts st0) (td/tdstate-sfx st0) (td/tdstate-hap st0) (td/tdstate-params st0)))
+         (sc-go1 (td/tdstate-sc (cdr (td/td-step st-go0 in-idle "" 16667))))
+         ;; 2. Enemy standing on open cell (3, 4) -> tapping (144, 258) MUST NOT place a turret on top of it.
+         (es-occ (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (td/tdstate-enemies st0)
+                   0 144.0) 1 258.0) 2 50.0) 3 50.0))
+         (st-occ0 (td/make-tdstate (td/tdstate-sc st0) (td/tdstate-pf st0) (td/tdstate-grid st0) (td/tdstate-turrets st0)
+                                   es-occ (td/tdstate-bolts st0) (td/tdstate-sfx st0) (td/tdstate-hap st0) (td/tdstate-params st0)))
+         (st-occ1 (cdr (td/td-step st-occ0 in-tap "" 16667)))
+         ;; 3. Crafted AGST snapshots: phantom turret, u32 high-bit shards (must return Err -2, never throw), negative pf, hp > max_hp.
+         (snap0 (td/td-snapshot st0))
+         (u32-hi (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) 2147483648)))
+         (f64-neg (strbuf-to-str (strbuf-push-f64! (strbuf-new 8) -1.0)))
+         (f64-two (strbuf-to-str (strbuf-push-f64! (strbuf-new 8) 2.0)))
+         (s-sh (mk-bad-agst snap0 16 u32-hi))
+         (s-kl (mk-bad-agst snap0 24 u32-hi))
+         (s-pf (mk-bad-agst snap0 48 f64-neg))
+         (s-tu (mk-bad-agst snap0 280 f64-two))
+         (s-en (mk-bad-agst snap0 696 f64-two))
+         ;; 4. R521: header score is a raw u32; 2^31 must fail closed (Err -2), never raise out of i32-vec-set.
+         (s-sc (gcore/ag-encode-agst (td/td-schema-hash) 0 2147483648 4 0 0 0 (td/td-fixed-dt-us) 0 "" (gcore/ag-agst-body snap0)))
+         ;; 5. R521: enemy at open cell (0,4) whose only exit is (0,5) ((0,3) and (1,4) walled): a turret at (0,5) severs its
+         ;;    path to Core without occupying its cell, so only the per-enemy A* check can refuse it.
+         (g-pk (u8-vec-set (u8-vec-set (td/tdstate-grid st0) 27 1) 37 1))
+         (es-pk (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (td/tdstate-enemies st0)
+                  0 36.0) 1 258.0) 2 50.0) 3 50.0))
+         (st-pk0 (td/make-tdstate (td/tdstate-sc st0) (td/tdstate-pf st0) g-pk (td/tdstate-turrets st0)
+                                  es-pk (td/tdstate-bolts st0) (td/tdstate-sfx st0) (td/tdstate-hap st0) (td/tdstate-params st0)))
+         (st-pk1 (cdr (td/td-step st-pk0 (mk-agin 0 0 36.0 294.0 t) "" 16667)))
+         ;; 6. R521 LOW-4: live enemies restored inside basalt rock (2,3) or starter turret (4,4) must fail closed (Err -2);
+         ;;    restored INT32_MAX score/shards/kills must saturate at 2^31-1 on kill + wave clear instead of raising.
+         (en-wall (strbuf-to-str (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! (strbuf-new 32)
+                    108.0) 222.0) 10.0) 10.0)))
+         (en-tur (strbuf-to-str (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! (strbuf-new 32)
+                   180.0) 258.0) 10.0) 10.0)))
+         (s-wall (mk-bad-agst snap0 680 en-wall))
+         (s-tur (mk-bad-agst snap0 680 en-tur))
+         (sc-max (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (td/tdstate-sc st0)
+                   1 2147483647) 7 2147483647) 9 2147483647) 22 0))
+         (es-die (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (td/tdstate-enemies st0)
+                   0 144.0) 1 258.0) 2 1.0) 3 10.0))
+         (st-sat0 (td/make-tdstate sc-max (td/tdstate-pf st0) (td/tdstate-grid st0) (td/tdstate-turrets st0)
+                                   es-die (td/tdstate-bolts st0) (td/tdstate-sfx st0) (td/tdstate-hap st0) (td/tdstate-params st0)))
+         (sc-sat (td/tdstate-sc (cdr (td/td-step st-sat0 in-idle "" 16667)))))
+    (cond
+      ((or (not (fx= (i32-vec-ref sc-go1 10) 1)) (not (fx= (i32-vec-ref sc-go1 5) 1))
+           (not (fx= (i32-vec-ref sc-go1 1) 0)) (not (fx= (i32-vec-ref sc-go1 7) 60))) 7)
+      ((or (not (fx= (u8-vec-ref (td/tdstate-grid st-occ1) (fx+ (fx* 4 9) 3)) 0))
+           (not (fx= (i32-vec-ref (td/tdstate-sc st-occ1) 7) 60))) 8)
+      ((match (td/td-restore s-sh) ((r/Err rc) (not (fx= rc (gcore/ag-err-bad-input)))) ((r/Ok _) t)) 9)
+      ((match (td/td-restore s-kl) ((r/Err rc) (not (fx= rc (gcore/ag-err-bad-input)))) ((r/Ok _) t)) 10)
+      ((match (td/td-restore s-pf) ((r/Err rc) (not (fx= rc (gcore/ag-err-bad-input)))) ((r/Ok _) t)) 11)
+      ((match (td/td-restore s-tu) ((r/Err rc) (not (fx= rc (gcore/ag-err-bad-input)))) ((r/Ok _) t)) 12)
+      ((match (td/td-restore s-en) ((r/Err rc) (not (fx= rc (gcore/ag-err-bad-input)))) ((r/Ok _) t)) 13)
+      ((match (td/td-restore s-sc) ((r/Err rc) (not (fx= rc (gcore/ag-err-bad-input)))) ((r/Ok _) t)) 14)
+      ((or (not (fx= (u8-vec-ref (td/tdstate-grid st-pk1) 45) 0))
+           (not (fx= (i32-vec-ref (td/tdstate-sc st-pk1) 7) 60))) 15)
+      ((match (td/td-restore s-wall) ((r/Err rc) (not (fx= rc (gcore/ag-err-bad-input)))) ((r/Ok _) t)) 16)
+      ((match (td/td-restore s-tur) ((r/Err rc) (not (fx= rc (gcore/ag-err-bad-input)))) ((r/Ok _) t)) 17)
+      ((or (not (fx= (i32-vec-ref sc-sat 1) 2147483647))
+           (not (fx= (i32-vec-ref sc-sat 7) 2147483647))
+           (not (fx= (i32-vec-ref sc-sat 9) 2147483647))) 18)
+      (t 0))))
+
 (def main () -> i64
   (let* ((expected-h (gsh/ag-compute-schema-hash (td/td-game-id) 1 (td/td-param-contract) (td/td-body-desc)))
          (actual-h (td/td-schema-hash)))
@@ -50,4 +126,6 @@
              ((r/Ok st2r)
               (let ((dl-a (td/td-render (step-n st2 in-idle 60)))
                     (dl-b (td/td-render (step-n st2r in-idle 60))))
-                (if (gcore/ag-bytes-eq? dl-a dl-b) 0 6))))))))))
+                (if (gcore/ag-bytes-eq? dl-a dl-b)
+                  (check-td-regressions st0 in-idle in-tap)
+                  6))))))))))
