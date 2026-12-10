@@ -87,15 +87,46 @@
          (tcrc (crc32c-str hcrc ct 0 (len ct))))
     (cat f12 (bytes-u32 hcrc) ct (bytes-u32 tcrc))))
 
-;; Deterministic test fixtures matching /tmp/dbm-m2/seal-kat/gen_kats.py.
+;; Decode a single lowercase hex ASCII byte to 0..15.
+(def- from-hex-nib ((c i64)) -> i64
+  (if (fx<= c 57) (fx- c 48) (fx- c 87)))
+
+;; Decode lowercase hex string s into raw bytes.
+(def- from-hex-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((b (fxor (fxshl (from-hex-nib (byte s i)) 4) (from-hex-nib (byte s (fx+ i 1))))))
+      (from-hex-loop s (fx+ i 2) n (strbuf-push-byte! sb b)))))
+
+;; Convert lowercase hex string s into raw byte string.
+(def- from-hex ((s str)) -> str
+  (from-hex-loop s 0 (len s) (strbuf-new (fx/ (len s) 2))))
+
+;; Deterministic 32-byte db_id fixture for ADME v1 golden KATs.
 (def- fx-db-id () -> str (seq-bytes 16 32))
+
+;; Deterministic 32-byte DEK_atrest fixture for ADME v1 golden KATs.
 (def- fx-dek () -> str (seq-bytes 32 32))
+
+;; Deterministic 32-byte K_sync fixture for ADME v1 golden KATs.
 (def- fx-ksync () -> str (seq-bytes 80 32))
+
+;; Deterministic 32-byte schema fingerprint fixture for ADME v1 golden KATs.
 (def- fx-schema-fp () -> str "0123456789abcdef0123456789abcdef")
+
+;; Deterministic 24-byte manifest salt fixture for ADME v1 golden KATs.
 (def- fx-man-salt () -> str (seq-bytes 1 24))
+
+;; Deterministic 24-byte segment salt fixture for ADME v1 golden KATs.
 (def- fx-seg-salt () -> str (seq-bytes 49 24))
+
+;; Deterministic 24-byte log salt fixture for ADME v1 golden KATs.
 (def- fx-log-salt () -> str (seq-bytes 97 24))
+
+;; Deterministic 24-byte SyncReq message salt fixture for ADME v1 golden KATs.
 (def- fx-msg-salt-req () -> str (seq-bytes 129 24))
+
+;; Deterministic 24-byte SyncResp message salt fixture for ADME v1 golden KATs.
 (def- fx-msg-salt-resp () -> str (seq-bytes 161 24))
 
 ;; Build a minimal valid ADMC v1 raw message (64 B header + 4 B CRC32C) for group gid.
@@ -150,23 +181,32 @@
          (fx= (err-code (sl/adme-check-manifest-flags 2)) 14)
          (fx= (err-code (sl/adme-check-manifest-flags 19)) 14))))
 
-;; Group 2: Key hierarchy creation, separation guard, independent domains, salt guardrails, and wipe.
+;; Group 2: Key hierarchy creation, separation guard, group_id >= 1, 64-salt history (A->B->A), and wipe.
 (def- g2-keys-salts () -> bool
   (let* ((be (skw/seal-backend-wasm))
          (r-bad-suite (sl/seal-keyring-new be 2 (fx-db-id) (fx-dek) 42 (fx-ksync)))
          (r-no-keys (sl/seal-keyring-new be 1 nil nil 0 nil))
          (r-zero-did (sl/seal-keyring-new be 1 (zeros 32) (fx-dek) 0 nil))
          (r-short-dek (sl/seal-keyring-new be 1 (fx-db-id) "short" 0 nil))
+         (r-zero-gid (sl/seal-keyring-new be 1 nil nil 0 (fx-ksync)))
          (r-same-key (sl/seal-keyring-new be 1 (fx-db-id) (fx-dek) 42 (fx-dek)))
          (ar-only (match (sl/seal-keyring-new be 1 (fx-db-id) (fx-dek) 0 nil) ((res/Ok k) k) ((res/Err _) (error "ar"))))
          (sy-only (match (sl/seal-keyring-new be 1 nil nil 42 (fx-ksync)) ((res/Ok k) k) ((res/Err _) (error "sy"))))
+         (both (mk-kat-ring))
+         ;; Salt A -> Salt B -> Salt A across object classes MUST be rejected!
+         (sa-res (sl/seal-segment both 2 "seg-1-0.adms" (fx-seg-salt) 4096 "a"))
+         (kr-a (match sa-res ((res/Ok o) (sl/sealout-ring o)) ((res/Err _) both)))
+         (sb-res (sl/seal-log-header kr-a 2 11 (fx-log-salt)))
+         (kr-ab (match sb-res ((res/Ok o) (sl/sealout-ring o)) ((res/Err _) kr-a)))
+         (sa-repeat (sl/seal-segment kr-ab 2 "seg-1-0.adms" (fx-seg-salt) 4096 "b"))
          (s1 (sl/seal-sync-msg sy-only 1 (fx-msg-salt-req) (mk-dummy-admc 1 42)))
          (kr-after (match s1 ((res/Ok o) (sl/sealout-ring o)) ((res/Err _) sy-only)))
-         (wiped (sl/seal-keyring-wipe! ar-only)))
+         (wiped (sl/seal-keyring-wipe! both)))
     (and (fx= (err-code r-bad-suite) 1)
          (fx= (err-code r-no-keys) 3)
          (fx= (err-code r-zero-did) 6)
          (fx= (err-code r-short-dek) 3)
+         (fx= (err-code r-zero-gid) 3)
          (fx= (err-code r-same-key) 2)
          (fx= (err-code (sl/seal-sync-msg ar-only 1 (fx-msg-salt-req) (mk-dummy-admc 1 42))) 18)
          (fx= (err-code (sl/seal-segment sy-only 2 "seg-1-0.adms" (fx-seg-salt) 4096 "hello")) 18)
@@ -174,8 +214,16 @@
          (fx= (err-code (sl/seal-sync-msg sy-only 1 "short" (mk-dummy-admc 1 42))) 4)
          (fx= (err-code s1) 0)
          (fx= (err-code (sl/seal-sync-msg kr-after 1 (fx-msg-salt-req) (mk-dummy-admc 1 42))) 5)
+         (fx= (err-code sa-res) 0)
+         (fx= (err-code sb-res) 0)
+         (fx= (err-code sa-repeat) 5)
          (sl/sealkeyring-wiped wiped)
-         (fx= (err-code (sl/seal-segment wiped 2 "seg-1-0.adms" (fx-seg-salt) 4096 "hello")) 19))))
+         (fx= (err-code (sl/seal-manifest wiped (mk-kat-manifest 1 (fx-man-salt)))) 19)
+         (fx= (err-code (sl/seal-segment wiped 2 "seg-1-0.adms" (fx-seg-salt) 4096 "hello")) 19)
+         (fx= (err-code (sl/seal-log-header wiped 2 11 (fx-log-salt))) 19)
+         (fx= (err-code (sl/seal-sync-msg wiped 1 (fx-msg-salt-req) (mk-dummy-admc 1 42))) 19)
+         (fx= (err-code (sl/open-sync-msg wiped 1 (ok-out s1))) 19)
+         (fx= (sl/seal-self-test be) 0))))
 
 ;; Group 3: Independent RFC 8439 + RFC 5869 + OpenSSL 3.x golden KATs across all four object classes.
 (def- g3-golden-kats () -> bool
@@ -264,6 +312,14 @@
          (s8-bad-flags (reseal-crc (set-byte s8 18 5)))
          (s8-bad-pad (reseal-crc (set-byte s8 5000 1)))
          (s8-bad-crc (flip s8 100))
+         ;; Downgraded gen-8 slot: seal_flags zeroed to 0x0000 with valid recomputed CRC32C (Sol H3 counterexample).
+         (s8-downgraded (reseal-crc (set-byte (set-byte s8 18 0) 19 0)))
+         ;; Manifest with segment entry exceeding ADME-MAX-SEG-BYTES.
+         (man-huge-seg (sl/make-sealedmanifest 9 1 2 16777216 (fx-db-id) (seq-bytes 4 24) (fx-schema-fp) 1 10 12 2
+                         (list (sg/make-structentry 1 1 1 t))
+                         (list (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms"
+                                                 (fx+ (sl/ADME-MAX-SEG-BYTES) 1) 123456 0 0 0))
+                         (list (sl/make-sealedlogentry 2 "log-2.adml" (fx-log-salt) 11 0))))
          (s8-alt (ok-out (sl/seal-manifest kr (mk-kat-manifest 8 (seq-bytes 3 24))))))
     (and (fx= (err-code (sl/open-manifest kr s8-bad-ct 0)) 7)
          (fx= (err-code (sl/open-manifest kr s8-bad-tag 0)) 7)
@@ -275,6 +331,7 @@
          (fx= (err-code (sl/open-manifest kr s8-bad-pad 0)) 15)
          (fx= (err-code (sl/open-manifest kr s8-bad-crc 0)) 13)
          (fx= (err-code (sl/open-manifest kr2 s8 0)) 7)
+         (fx= (err-code (sl/seal-manifest kr man-huge-seg)) 14)
          ;; Rollback protection via min_generation
          (fx= (err-code (sl/open-manifest kr s7 8)) 8)
          (fx= (err-code (sl/open-manifest kr s7 7)) 0)
@@ -285,6 +342,9 @@
            ((res/Err _) nil))
          ;; Forged CRC32C on highest-gen slot MUST fail closed (SealAuthFailed), NEVER silently fall back to s7!
          (fx= (err-code (sl/seal-select-and-open-manifest kr s7 s8-bad-ct 0)) 7)
+         ;; Downgraded unsealed (0x0000) highest-gen CRC-valid slot MUST fail closed (SealBadHeader), NEVER fall back!
+         (fx= (err-code (sl/seal-select-and-open-manifest kr s7 s8-downgraded 0)) 14)
+         (fx= (err-code (sl/seal-select-and-open-manifest kr s8-downgraded s7 0)) 14)
          ;; Equal generation differing bytes fails closed with SealSlotConflict
          (fx= (err-code (sl/seal-select-and-open-manifest kr s8 s8-alt 0)) 17))))
 
@@ -305,9 +365,17 @@
          (e8-c0 (sub env8k 80 (fx+ 80 4112)))
          (e8-c1 (sub env8k (fx+ 80 4112) (fx- (len env8k) 4)))
          (swap8k (reseal-crc (cat (sub env8k 0 80) e8-c1 e8-c0 (bytes-u32 0))))
-         (dup8k (reseal-crc (cat (sub env8k 0 80) e8-c0 e8-c0 (bytes-u32 0)))))
+         (dup8k (reseal-crc (cat (sub env8k 0 80) e8-c0 e8-c0 (bytes-u32 0))))
+         ;; Oversized 400-byte filename (Opus M2 regression: must return SealBadHeader, never abort native).
+         (long-name (seq-bytes 97 400)))
     (and ;; Rename fails AEAD
          (fx= (err-code (sl/open-segment kr "seg-1-1.adms" env)) 7)
+         ;; Oversized filename and kind/filename mismatch rejected cleanly
+         (fx= (err-code (sl/seal-segment kr 2 long-name (seq-bytes 56 24) 4096 "x")) 14)
+         (fx= (err-code (sl/open-segment kr long-name env)) 14)
+         (fx= (err-code (sl/open-segment-chunk kr long-name hdr 0 c0)) 14)
+         (fx= (err-code (sl/seal-segment kr 1 "seg-1-0.adms" (seq-bytes 57 24) 4096 "x")) 14)
+         (fx= (err-code (sl/open-segment kr "genesis.adms" env)) 14)
          ;; Header/ct/tag bit-flips with recomputed CRC
          (fx= (err-code (sl/open-segment kr "seg-1-0.adms" (reseal-crc (flip env 7)))) 7)
          (fx= (err-code (sl/open-segment kr "seg-1-0.adms" (reseal-crc (flip env 40)))) 7)
@@ -375,15 +443,29 @@
          ;; Budget enforcement
          (fx= (err-code (sl/scan-sealed-log kr log-3 2 (fx-log-salt) 11 10 12 -1 nil 2)) 23))))
 
-;; Group 7: Adversarial tampering on ADMC sealed sync envelopes (reflection, plaintext reject, group mismatch, bit-flips).
+;; Group 7: Adversarial tampering on ADMC sealed sync envelopes (reflection, inner kind/CRC mismatch, plaintext reject).
 (def- g7-sync-tamper () -> bool
   (let* ((kr (mk-kat-ring))
-         (kr-other (match (sl/seal-keyring-new (skw/seal-backend-wasm) 1 nil nil 42 (seq-bytes 90 32))
+         (be (skw/seal-backend-wasm))
+         (kr-other (match (sl/seal-keyring-new be 1 nil nil 42 (seq-bytes 90 32))
                      ((res/Ok k) k) ((res/Err _) kr)))
-         (kr-g99 (match (sl/seal-keyring-new (skw/seal-backend-wasm) 1 nil nil 99 (fx-ksync))
+         (kr-g99 (match (sl/seal-keyring-new be 1 nil nil 99 (fx-ksync))
                    ((res/Ok k) k) ((res/Err _) kr)))
          (raw-req (mk-dummy-admc 1 42))
-         (sreq (ok-out (sl/seal-sync-msg kr 1 (fx-msg-salt-req) raw-req))))
+         (raw-resp (mk-dummy-admc 2 42))
+         (sreq (ok-out (sl/seal-sync-msg kr 1 (fx-msg-salt-req) raw-req)))
+         ;; Forge a legitimately AEAD-authenticated outer dir=1 envelope whose inner ADMC is kind=2 (Sol M2).
+         (forged-salt (seq-bytes 201 24))
+         (env48 (cat "ADME" (bytes-byte 1) (bytes-byte 3) (bytes-byte 1) (bytes-byte 1)
+                     (bytes-u64 42) forged-salt (bytes-u32 (len raw-resp)) (bytes-u32 0)))
+         (k-forged (funcall (sl/sealbackend-hkdf-expand-32 be) (sl/sealkeyring-prk-sync kr)
+                            (cat "adme-v1-sync-key" (bytes-u64 42) (bytes-byte 1) forged-salt)))
+         (ct-forged (funcall (sl/sealbackend-aead-seal be) k-forged (zeros 12) env48 raw-resp))
+         (forged-mismatch (cat env48 ct-forged))
+         ;; Forge a legitimately AEAD-authenticated envelope with corrupt inner ADMC CRC32C.
+         (bad-crc-inner (flip raw-req 65))
+         (ct-bad-crc (funcall (sl/sealbackend-aead-seal be) k-forged (zeros 12) env48 bad-crc-inner))
+         (forged-bad-crc (cat env48 ct-bad-crc)))
     (and ;; Reject plaintext ADMC when sealed mode active
          (fx= (err-code (sl/open-sync-msg kr 1 raw-req)) 10)
          ;; Direction reflection (req opened as resp) and patched direction byte
@@ -398,10 +480,43 @@
          (fx= (err-code (sl/open-sync-msg kr 1 (flip sreq 16))) 7)
          (fx= (err-code (sl/open-sync-msg kr 1 (flip sreq 52))) 7)
          (fx= (err-code (sl/open-sync-msg kr 1 (flip sreq (fx- (len sreq) 1)))) 7)
-         ;; Seal rejects inner ADMC with mismatched group_id
-         (fx= (err-code (sl/seal-sync-msg kr 1 (fx-msg-salt-req) (mk-dummy-admc 1 99))) 20))))
+         ;; Seal rejects inner ADMC with mismatched group_id, mismatched kind, bad version, or bad CRC32C
+         (fx= (err-code (sl/seal-sync-msg kr 1 (fx-msg-salt-req) (mk-dummy-admc 1 99))) 20)
+         (fx= (err-code (sl/seal-sync-msg kr 1 (fx-msg-salt-req) raw-resp)) 14)
+         (fx= (err-code (sl/seal-sync-msg kr 2 (fx-msg-salt-resp) raw-req)) 14)
+         (fx= (err-code (sl/seal-sync-msg kr 1 (fx-msg-salt-req) (reseal-crc (set-byte raw-req 4 2)))) 11)
+         (fx= (err-code (sl/seal-sync-msg kr 1 (fx-msg-salt-req) (flip raw-req 66))) 13)
+         ;; Open rejects authenticated envelope with mismatched inner kind or corrupt inner CRC32C
+         (fx= (err-code (sl/open-sync-msg kr 1 forged-mismatch)) 14)
+         (fx= (err-code (sl/open-sync-msg kr 1 forged-bad-crc)) 13))))
 
-;; Run all 7 test groups; returns 0 if all pass, else 1-based failing group index.
+;; Group 8: Direct published IETF standard test vectors (RFC 8439 section 2.8.2 AEAD + RFC 5869 Appendix A.1 HKDF).
+(def- g8-rfc-vectors () -> bool
+  (let* ((be (skw/seal-backend-wasm))
+         ;; RFC 8439 section 2.8.2: ChaCha20-Poly1305 AEAD test vector
+         (k-rfc (funcall (sl/sealbackend-from-bytes be) (seq-bytes 128 32)))
+         (nonce-rfc (from-hex "070000004041424344454647"))
+         (aad-rfc (from-hex "50515253c0c1c2c3c4c5c6c7"))
+         (pt-rfc "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.")
+         (want-ct (cat "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6"
+                       "3dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36"
+                       "92ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc"
+                       "3ff4def08e4b7a9de576d26586cec64b6116"))
+         (want-tag "1ae10b594f09e26a7e902ecbd0600691")
+         (got-ct-tag (funcall (sl/sealbackend-aead-seal be) k-rfc nonce-rfc aad-rfc pt-rfc))
+         (got-pt (funcall (sl/sealbackend-aead-open be) k-rfc nonce-rfc aad-rfc got-ct-tag))
+         ;; RFC 5869 Appendix A.1: HKDF-Expand-SHA256(PRK, info, 32) = first 32 bytes of OKM (T(1))
+         (prk-rfc (funcall (sl/sealbackend-from-bytes be)
+                           (from-hex "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5")))
+         (okm-k (funcall (sl/sealbackend-hkdf-expand-32 be) prk-rfc (seq-bytes 240 10)))
+         (got-okm (to-hex (funcall (sl/sealkey-box okm-k))))
+         (want-okm "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf"))
+    (and (equal (to-hex got-ct-tag) (cat want-ct want-tag))
+         (not (null got-pt))
+         (equal got-pt pt-rfc)
+         (equal got-okm want-okm))))
+
+;; Run all 8 test groups; returns 0 if all pass, else 1-based failing group index.
 (def main () -> i64
   (cond
     ((not (g1-errors-hooks)) 1)
@@ -411,4 +526,5 @@
     ((not (g5-segment-tamper)) 5)
     ((not (g6-log-tamper)) 6)
     ((not (g7-sync-tamper)) 7)
+    ((not (g8-rfc-vectors)) 8)
     (t 0)))

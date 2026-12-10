@@ -1,57 +1,36 @@
-;;; AlienDB Mobile `core+seal` opt-in profile entry module for native iOS/Android/Linux (--lib).
-;;; Links core modules plus ADME v1 authenticated encryption backed by non-moving wipeable SecretSlot keys
-;;; (seal.aln + seal_key_native.aln) and exports adm_serve_loop, adm_profile_level, and adm_seal_suite.
-(import result :as res)
-(import db_mobile.proto :as pr)
-(import db_mobile.step_codec :as sc)
-(import db_mobile.step_core :as core)
-(import db_mobile.ffi_serve_native :as srv)
+;;; AlienDB Mobile standalone ADME v1 sealing FFI library for native iOS/Android/Linux (--lib).
+;;; Uses non-moving wipeable SecretSlot keys (seal_key_native.aln) and exports honest C-ABI
+;;; ADME v1 metadata, keyless sealed-format detectors, and an end-to-end 4-class self-test.
+(import db_mobile.segment :as sg)
 (import db_mobile.seal :as sl)
 (import db_mobile.seal_key_native :as skn)
 
-;; Initialize one CoreState handle payload for the native serve loop.
-(def- core-init-cb () -> core/CoreState
-  (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)))
-
-;; Step callback bridging CoreState to core-step-raw.
-(def- core-step-cb ((st core/CoreState) (raw str)) -> (pair core/CoreState (pair str bool))
-  (let ((out (core/core-step-raw st raw)))
-    (cons (core/stepout-state out) (cons (core/stepout-resp out) (core/stepout-poisoned out)))))
-
-;; Exercise all four ADME v1 object-class entrypoints on the native SecretSlot backend.
-(def- seal-op-dispatch ((op i64) (raw str) (aux str)) -> i64
-  (let ((be (skn/seal-backend-native)))
-    (match (sl/seal-keyring-new be (sl/ADME-SUITE-CHACHA20-POLY1305) aux aux 1 raw)
-      ((res/Err e) (sl/seal-err-code e))
-      ((res/Ok kr)
-        (let* ((rc (cond
-                     ((fx= op 1) (match (sl/seal-select-and-open-manifest kr raw aux 0) ((res/Ok _) 0) ((res/Err e) (sl/seal-err-code e))))
-                     ((fx= op 2) (match (sl/open-segment kr aux raw) ((res/Ok _) 0) ((res/Err e) (sl/seal-err-code e))))
-                     ((fx= op 3) (match (sl/seal-segment kr 1 aux raw 4096 aux) ((res/Ok _) 0) ((res/Err e) (sl/seal-err-code e))))
-                     ((fx= op 4) (match (sl/scan-sealed-log kr raw 1 aux 1 0 0 -1 nil 64) ((res/Ok _) 0) ((res/Err e) (sl/seal-err-code e))))
-                     ((fx= op 5) (match (sl/seal-log-header kr 1 1 aux) ((res/Ok _) 0) ((res/Err e) (sl/seal-err-code e))))
-                     ((fx= op 6) (match (sl/seal-log-frame kr 1 aux 100 1 1 raw) ((res/Ok _) 0) ((res/Err e) (sl/seal-err-code e))))
-                     ((fx= op 7) (match (sl/seal-sync-msg kr 1 aux raw) ((res/Ok _) 0) ((res/Err e) (sl/seal-err-code e))))
-                     ((fx= op 8) (match (sl/open-sync-msg kr 1 raw) ((res/Ok _) 0) ((res/Err e) (sl/seal-err-code e))))
-                     (t (if (sl/adme-is-sealed-magic-p raw) 1 0))))
-               (_w (sl/seal-keyring-wipe! kr)))
-          rc)))))
-
-;; Return the compiled profile level (1 = core, with ADME v1 seal enabled).
-(def adm-profile-level () -> i64 (sc/PROFILE-CORE))
+;; Return the ADME envelope format version (1).
+(def adm-seal-version () -> i64 (sl/ADME-VERSION))
 
 ;; Return the supported ADME v1 cipher suite ID (1 = ChaCha20-Poly1305 + HKDF-Expand-SHA256).
 (def adm-seal-suite () -> i64 (sl/ADME-SUITE-CHACHA20-POLY1305))
 
-;; Dispatch a sealed envelope check (op 0..8) over raw/aux inputs; returns 0 on Ok or SealErr code.
-(def adm-seal-check ((op i64)) -> i64
-  (seal-op-dispatch op "" ""))
+;; Return 1 if ptr[0..n) is a 64 KiB ADMN v1 manifest slot with seal bit set, 0 if not, or -1 on invalid span.
+(def adm-seal-is-sealed-manifest ((ptr int) (n int)) -> i64 !ffi
+  (cond
+    ((or (< n 0) (ffi-ptr-null? ptr)) -1)
+    ((not (= n (sg/ADMN-SLOT-BYTES))) 0)
+    (t (if (sl/adme-is-sealed-manifest-p (ffi-read-str ptr (sg/ADMN-SLOT-BYTES))) 1 0))))
 
-;; Run the blocking command serve loop on the dedicated DB thread until ADM-CMD-SHUTDOWN.
-(def adm-serve-loop ((ctx int)) -> i64 !ffi
-  (srv/native-adm-serve-loop ctx core-init-cb core-step-cb))
+;; Return 1 if ptr[0..n) starts with the 4-byte "ADME" magic, 0 if not, or -1 on invalid span.
+(def adm-seal-is-sealed-magic ((ptr int) (n int)) -> i64 !ffi
+  (cond
+    ((or (< n 0) (ffi-ptr-null? ptr)) -1)
+    ((< n 4) 0)
+    (t (if (sl/adme-is-sealed-magic-p (ffi-read-str ptr 4)) 1 0))))
 
-(export-c "adm_profile_level" adm-profile-level () -> i64)
+;; Run end-to-end ADME v1 round-trip self-test over ADMN, ADMS, ADML, ADMC and wipe; returns 0 on pass.
+(def adm-seal-self-test () -> i64
+  (sl/seal-self-test (skn/seal-backend-native)))
+
+(export-c "adm_seal_version" adm-seal-version () -> i64)
 (export-c "adm_seal_suite" adm-seal-suite () -> i64)
-(export-c "adm_seal_check" adm-seal-check ((op i64)) -> i64)
-(export-c "adm_serve_loop" adm-serve-loop ((ctx c-ptr)) -> i64)
+(export-c "adm_seal_is_sealed_manifest" adm-seal-is-sealed-manifest ((ptr c-ptr) (n i64)) -> i64)
+(export-c "adm_seal_is_sealed_magic" adm-seal-is-sealed-magic ((ptr c-ptr) (n i64)) -> i64)
+(export-c "adm_seal_self_test" adm-seal-self-test () -> i64)
