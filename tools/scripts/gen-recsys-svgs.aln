@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/gen-recsys-svgs.aln -- Generates mobile Light/Dark A100 RecSys/Tabular/GBDT/FP8/LN SVGs.
+;;; tools/scripts/gen-recsys-svgs.aln -- Generates mobile Light/Dark A100 RecSys/Tabular/GBDT/FP8/LN/HSTU SVGs.
 ;;;
-;;; Emits up to 52 responsive Light/Dark panel SVGs under docs/assets/bench/:
+;;; Emits up to 56 responsive Light/Dark panel SVGs under docs/assets/bench/:
 ;;;   - ml-recsys-{1..4} (8, 386x416) from bench/ml/results_a100_recsys.json
 ;;;   - ml-tabular-{1..2} (4, 386x330) from bench/ml/results_a100_tabular.json
 ;;;   - ml-tabular-{3..4} (4, 386x330) from bench/ml/results_a100_recsys_cross.json
@@ -14,6 +14,7 @@
 ;;;   - ml-recsys-full-{1..2} (4, 386x330) from bench/ml/results_a100_recsys_fullstack.json
 ;;;   - ml-fp8-quant-{1..2} (4, 386x330) from bench/ml/results_a100_fp8_quant_fused.json
 ;;;   - ml-recsys-ln-{1..2} (4, 386x330) from bench/ml/results_a100_recsys_fused_ln.json
+;;;   - ml-recsys-hstu-{1..2} (4, 386x330) from bench/ml/results_a100_recsys_hstu.json
 ;;; All badge ratios, win/tie/loss counts, and parity labels are derived dynamically from the JSONs.
 
 (import str :as s)
@@ -644,6 +645,51 @@
         (append (bresp/emit-pair bdir "ml-recsys-ln-1" np1)
                 (bresp/emit-pair bdir "ml-recsys-ln-2" np2))))))
 
+;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results_a100_recsys_hstu.json when present.
+(def- build-hstu-pairs ((root str) (bdir str)) -> (list (pair str str)) (!fs-ro)
+  (let ((hpath (sh/path-join root "bench/ml/results_a100_recsys_hstu.json")))
+    (if (not (sh/file-p hpath))
+      nil
+      (let* ((src "results_a100_recsys_hstu.json")
+             (hm (load-cell-map hpath src))
+             (fwd-cg (list (pick-cell hm src "hstu_bf16_b64_h4_l128_d64_causal_fwd" "L128 D64 B64" "alien_us" "pt_cudagraph_us")
+                           (pick-cell hm src "hstu_bf16_b64_h4_l256_d64_causal_fwd" "L256 D64 B64" "alien_us" "pt_cudagraph_us")
+                           (pick-cell hm src "hstu_bf16_b32_h4_l512_d64_causal_jagged_fwd" "L512 Jag+RAB" "alien_us" "pt_cudagraph_us")
+                           (pick-cell hm src "hstu_bf16_b16_h4_l1024_d64_causal_fwd" "L1024 D64 B16" "alien_us" "pt_cudagraph_us")))
+             (fwd-eg (list (pick-cell hm src "hstu_bf16_b64_h4_l128_d64_causal_fwd" "a" "alien_us" "pt_eager_us")
+                           (pick-cell hm src "hstu_bf16_b64_h4_l256_d64_causal_fwd" "b" "alien_us" "pt_eager_us")
+                           (pick-cell hm src "hstu_bf16_b32_h4_l512_d64_causal_jagged_fwd" "c" "alien_us" "pt_eager_us")
+                           (pick-cell hm src "hstu_bf16_b16_h4_l1024_d64_causal_fwd" "d" "alien_us" "pt_eager_us")))
+             (trn-cg (list (pick-cell hm src "hstu_bf16_b64_h4_l128_d64_causal_train" "L128 D64 B64" "alien_us" "pt_cudagraph_us")
+                           (pick-cell hm src "hstu_bf16_b32_h4_l256_d64_causal_jagged_train" "L256 Jag+RAB" "alien_us" "pt_cudagraph_us")
+                           (pick-cell hm src "hstu_bf16_b32_h4_l512_d64_causal_train" "L512 D64 B32" "alien_us" "pt_cudagraph_us")
+                           (pick-cell hm src "hstu_bf16_b16_h4_l512_d128_causal_train" "L512 D128 B16" "alien_us" "pt_cudagraph_us")))
+             (trn-eg (list (pick-cell hm src "hstu_bf16_b64_h4_l128_d64_causal_train" "a" "alien_us" "pt_eager_us")
+                           (pick-cell hm src "hstu_bf16_b32_h4_l256_d64_causal_jagged_train" "b" "alien_us" "pt_eager_us")
+                           (pick-cell hm src "hstu_bf16_b32_h4_l512_d64_causal_train" "c" "alien_us" "pt_eager_us")
+                           (pick-cell hm src "hstu_bf16_b16_h4_l512_d128_causal_train" "d" "alien_us" "pt_eager_us")))
+             (sf-cg (rows-stats fwd-cg 0.0 0.0 0 0 0))
+             (sf-eg (rows-stats fwd-eg 0.0 0.0 0 0 0))
+             (st-cg (rows-stats trn-cg 0.0 0.0 0 0 0))
+             (st-eg (rows-stats trn-eg 0.0 0.0 0 0 0))
+             (leg "Teal: Alien-ML · Amber: PyTorch 2.8 CG")
+             (hp1 (render-panel-h
+                    "A100-40GB: HSTU Attn Fwd (us)"
+                    "Alien-ML TensorCore fused HSTU sequential attention vs PyTorch 2.8 Manual CUDAGraph forward."
+                    leg fwd-cg
+                    (cat (fmt-x (at sf-cg 0)) "-" (fmt-x (at sf-cg 1)) " vs PT CG (" (fmt-wtl sf-cg) ")")
+                    (cat (fmt-x (at sf-eg 0)) "-" (fmt-x (at sf-eg 1)) " vs PT Eager (" (fmt-wtl sf-eg) ")")
+                    330 44.5))
+             (hp2 (render-panel-h
+                    "A100-40GB: HSTU Attn Train (us)"
+                    "Alien-ML TensorCore fused HSTU sequential attention vs PyTorch 2.8 Manual CUDAGraph training."
+                    leg trn-cg
+                    (cat (fmt-x (at st-cg 0)) "-" (fmt-x (at st-cg 1)) " vs PT CG (" (fmt-wtl st-cg) ")")
+                    (cat (fmt-x (at st-eg 0)) "-" (fmt-x (at st-eg 1)) " vs PT Eager (" (fmt-wtl st-eg) ")")
+                    330 44.5)))
+        (append (bresp/emit-pair bdir "ml-recsys-hstu-1" hp1)
+                (bresp/emit-pair bdir "ml-recsys-hstu-2" hp2))))))
+
 ;; Converts a JSON array of result objects into a name -> object map.
 (def- index-rows ((arr any) (i i64) (n i64) (acc (map str any))) -> (map str any)
   (index-by arr "name" i n acc))
@@ -798,7 +844,7 @@
                         (append (bresp/emit-pair bdir "ml-recsys-3" p3)
                                 (bresp/emit-pair bdir "ml-recsys-4" p4))))))))
 
-;; Reads A100 RecSys/Tabular/GBDT/FP8/LN JSONs and writes (or --check verifies) up to 52 SVGs.
+;; Reads A100 RecSys/Tabular/GBDT/FP8/LN/HSTU JSONs and writes (or --check verifies) up to 56 SVGs.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro)
   (let* ((argv (sys-argv))
          (check-p (has-flag-p "--check" argv))
@@ -815,10 +861,11 @@
                                                                                 (append (build-mmoe-pairs root bdir)
                                                                                         (append (build-fullstack-pairs root bdir)
                                                                                                 (append (build-fp8-pairs root bdir)
-                                                                                                        (build-ln-pairs root bdir)))))))))))))
+                                                                                                        (append (build-ln-pairs root bdir)
+                                                                                                                (build-hstu-pairs root bdir))))))))))))))
          (ntot (len pairs)))
     (sync-all! pairs check-p)
     (print (if check-p
-             (cat "[OK] All " (str ntot) " A100 RecSys/Tabular/GBDT/FullStack/FP8/LN SVG charts are up to date.")
-             (cat "[OK] Generated " (str ntot) " A100 RecSys/Tabular/GBDT/FullStack/FP8/LN Light/Dark SVG charts under docs/assets/bench/.")))
+             (cat "[OK] All " (str ntot) " A100 RecSys/Tabular/GBDT/FullStack/FP8/LN/HSTU SVG charts are up to date.")
+             (cat "[OK] Generated " (str ntot) " A100 RecSys/Tabular/GBDT/FullStack/FP8/LN/HSTU Light/Dark SVG charts under docs/assets/bench/.")))
     0))
