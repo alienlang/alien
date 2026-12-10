@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 157 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 159 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3979,10 +3979,11 @@ func xaBeWasmClrRewrite(rev any, np any, cmap any, acc any) any {
 	}
 }
 
-// Color non-interfering same-type Wasm locals in post-`pp-body-rw` reversed body `body-rev`.
-func xaBeWasmColorLocals(bodyRev any, np any, locals any) any {
+// Color non-interfering same-type Wasm locals in post-`pp-body-rw` reversed body `body-rev`, returning `(crev . cmap)`.
+// local
+func xaBeWasmColorLocalsMap(bodyRev any, np any, locals any) any {
 	if ((locals == nil) || (alTail(locals) == nil)) {
-		return bodyRev
+		return alCons(bodyRev, nil)
 	} else {
 		lvt := xaBeWasmClrLvtMap(locals, np, map[any]any{})
 		sc := xaBeWasmClrScan(
@@ -3998,16 +3999,38 @@ func xaBeWasmColorLocals(bodyRev any, np any, locals any) any {
 		)
 		linfo := alTail(sc)
 		if (alLen(linfo) <= 1) {
-			return bodyRev
+			return alCons(bodyRev, nil)
 		} else {
 			byVt := xaBeWasmClrGroupIvs(mapKeys(linfo), linfo, alHead(sc), lvt, map[any]any{})
 			asgn := xaBeWasmClrAssignAll([]any{127, 126, 125, 124, 123}, byVt, map[any]any{}, nil)
 			if (!alTruthy(alTail(asgn))) {
-				return bodyRev
+				return alCons(bodyRev, nil)
 			} else {
-				return xaBeWasmClrRewrite(bodyRev, np, alHead(asgn), nil)
+				return alCons(xaBeWasmClrRewrite(bodyRev, np, alHead(asgn), nil), alHead(asgn))
 			}
 		}
+	}
+}
+
+// Color non-interfering same-type Wasm locals in post-`pp-body-rw` reversed body `body-rev`.
+func xaBeWasmColorLocals(bodyRev any, np any, locals any) any {
+	return alHead(xaBeWasmColorLocalsMap(bodyRev, np, locals))
+}
+
+// Compose coloring map `cmap` (`old -> colored`) into relocal map `lmap` (`colored -> final`) for `-g` local lookup.
+// local
+func xaBeWasmClrComposeLmap(ks any, cmap any, lmap any) any {
+	if (ks == nil) {
+		return lmap
+	} else {
+		k := alHead(ks)
+		c := alGet(cmap, k)
+		f := func() any { if (c == nil) { return nil }; return alGet(lmap, c) }()
+		return xaBeWasmClrComposeLmap(
+			alTail(ks),
+			cmap,
+			func() any { if (f == nil) { return lmap }; return alPut(lmap, k, f) }(),
+		)
 	}
 }
 
@@ -4018,9 +4041,12 @@ func xaBeWasmFinishOne(r any, tidx any, amap any, thunks any, trapFn any) any {
 	res0 := xaBeWasmResolveBody(nth(4, r), amap, thunks, nil)
 	res1 := xaBeWasmPeepOpt(res0, np)
 	rw := xaObjWasmPpBodyRw(res1, np, nth(3, r), nth(2, r), trapFn)
-	crev := xaBeWasmColorLocals(alHead(rw), np, nth(3, r))
+	cp := xaBeWasmColorLocalsMap(alHead(rw), np, nth(3, r))
+	crev := alHead(cp)
+	cmap := alTail(cp)
 	lr := xaObjWasmPpRelocal(crev, np, nth(3, r))
-	return []any{tidx, alHead(lr), crev, alTail(rw), alTail(lr)}
+	lmap := func() any { if mapp(cmap) { return xaBeWasmClrComposeLmap(mapKeys(cmap), cmap, alTail(lr)) }; return alTail(lr) }()
+	return []any{tidx, alHead(lr), crev, alTail(rw), lmap}
 }
 
 // Pre-intern function types sequentially and tag live records as `(weight . (pos tidx rec))` for LPT finishing.

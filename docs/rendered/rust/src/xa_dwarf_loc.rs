@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 74 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 78 fns, 0 structs | 0 effectful]
 // effects: pmap=1
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -16,6 +16,7 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Name of one parameter spec (a symbol, or `(name type ...)`), or nil for `&`-markers and destructuring patterns.
@@ -723,19 +724,38 @@ pub fn xa_dwl_dwreg(r: Val, a64: Val) -> Val {
     }
 }
 
+/// True when DWARF type key `ty` names a tagged heap struct/ADT pointer (`struct:*` or `data:*`).
+pub fn xa_dwl_ptr_type_p(ty: Val) -> Val {
+    if stringp(ty) {
+        al_or(xa_dw_prefix_p(ty, "struct:"), || xa_dw_prefix_p(ty, "data:"))
+    } else {
+        None
+    }
+}
+
 /// Location expression of a value in register `r`: the tagged word, shown untagged (`word >> 3`) when it is a fixnum
 /// (low three bits clear), as a computed value.
 pub fn xa_dwl_expr(r: Val, a64: Val) -> Val {
     xa_dwc_bytes(reverse(vec![al_wrap((112 + xa_dwl_dwreg(r, a64))), 0, 18, 55, 26, 40, 2, 0, 51, 38, 159]))
 }
 
+/// Location expression of a tagged heap pointer in register `r`: clears the 3-bit low heap tag (`word & ~7`)
+/// before `DW_OP_stack_value` so `DW_TAG_pointer_type` dereferences (`p *p`) read the real heap object.
+pub fn xa_dwl_expr_ptr(r: Val, a64: Val) -> Val {
+    xa_dwc_bytes(reverse(vec![al_wrap((112 + xa_dwl_dwreg(r, a64))), 0, 55, 32, 26, 159]))
+}
+
 /// Location-list bytes of ranges `rs` in a function at address `base`, terminated by the end-of-list entry.
-pub fn xa_dwl_loclist(rs: Val, base: Val, acc: Val, a64: Val) -> Val {
+pub fn xa_dwl_loclist(rs: Val, base: Val, acc: Val, a64: Val, ptr_p: Val) -> Val {
     if rs.is_none() {
         xa_dw_join(reverse(cons(xa_dw_join(vec![xa_dw_u64(0), xa_dw_u64(0)]), acc)))
     } else {
         let r = head(rs);
-        let e = xa_dwl_expr(nth(2, r), a64);
+        let e = if al_truthy(&(ptr_p)) {
+            xa_dwl_expr_ptr(nth(2, r), a64)
+        } else {
+            xa_dwl_expr(nth(2, r), a64)
+        };
         xa_dwl_loclist(tail(rs), base, cons(
             xa_dw_join(
                 vec![
@@ -746,7 +766,7 @@ pub fn xa_dwl_loclist(rs: Val, base: Val, acc: Val, a64: Val) -> Val {
                 ]
             ),
             acc
-        ), a64)
+        ), a64, ptr_p)
     }
 }
 
@@ -760,7 +780,7 @@ pub fn xa_dwl_fn_params(names: Val, ranges: Val, base: Val, pos: Val, loc: Val, 
         if rs.is_none() {
             xa_dwl_fn_params(tail(names), (if pairp(ranges) { tail(ranges) } else { None }), base, pos, loc, cons(cons(head(names), None), acc), a64)
         } else {
-            let ll = xa_dwl_loclist(rs, base, None, a64);
+            let ll = xa_dwl_loclist(rs, base, None, a64, None);
             xa_dwl_fn_params(tail(names), tail(ranges), base, al_wrap((pos + ll.len())), cons(ll, loc), cons(cons(head(names), pos), acc), a64)
         }
     }
@@ -790,13 +810,16 @@ pub fn xa_dwl_cu_params(fs: Val, funs: Val, ftypes: Val, img: Val, vb: Val, m: V
     }
 }
 
-/// DWARF 4 location expression bytes for local variable type `vty` (`"val"`, `"i64"`, `"f64"`, `"b1"`) at resolved
-/// location `xloc` (`(gpr . r)`, `(xmm . r)`, `(fpr . r)`, or `(mem . fp-off)`).
+/// DWARF 4 location expression bytes for local variable type `vty` (`"val"`, `"i64"`, `"f64"`, `"b1"`, or
+/// `"struct:*"`/`"data:*"`) at resolved location `xloc` (`(gpr . r)`, `(xmm . r)`, `(fpr . r)`, or `(mem . fp-off)`).
 pub fn xa_dwl_local_expr(vty: Val, xloc: Val, a64: Val) -> Val {
     let tag = head(xloc);
     let val = tail(xloc);
+    let ptr_p = xa_dwl_ptr_type_p(vty);
     if al_eq(tag, sym("gpr")) {
-        if (vty == "val") {
+        if al_truthy(&(ptr_p)) {
+            xa_dwl_expr_ptr(val, a64)
+        } else if (vty == "val") {
             xa_dwl_expr(val, a64)
         } else {
             xa_dw_u8(al_wrap((80 + xa_dwl_dwreg(val, a64))))
@@ -810,7 +833,9 @@ pub fn xa_dwl_local_expr(vty: Val, xloc: Val, a64: Val) -> Val {
         }
     } else if al_eq(tag, sym("mem")) {
         let fb = concat(xa_dw_u8(145), xa_dw_sleb(al_wrap((val - 16))));
-        if (vty == "val") {
+        if al_truthy(&(ptr_p)) {
+            concat(fb, xa_dwc_bytes(reverse(vec![6, 55, 32, 26, 159])))
+        } else if (vty == "val") {
             concat(fb, xa_dwc_bytes(reverse(vec![6, 18, 55, 26, 40, 2, 0, 51, 38, 159])))
         } else {
             fb
@@ -1711,29 +1736,65 @@ pub fn xa_dwl_fn_vars(recs: Val, fstarts: Val, flo: Val, fhi: Val, img: Val, vb:
 }
 
 /// Parameter location-list relocations for Mach-O 64 (`rel1` non-nil) across ranges `rs` starting at `pos`.
-pub fn xa_dwl_param_loc_rels(rs: Val, pos: Val, rel1: Val, acc: Val) -> Val {
+pub fn xa_dwl_param_loc_rels(rs: Val, pos: Val, rel1: Val, ptr_p: Val, acc: Val) -> Val {
     if (rs.is_none() || rel1.is_none()) {
         acc
     } else {
         let r = head(rs);
-        let e = xa_dwl_expr(nth(2, r), true);
+        let e = if al_truthy(&(ptr_p)) {
+            xa_dwl_expr_ptr(nth(2, r), true)
+        } else {
+            xa_dwl_expr(nth(2, r), true)
+        };
         let esz = al_wrap((18 + e.len()));
-        xa_dwl_param_loc_rels(tail(rs), al_wrap((pos + esz)), rel1, cons(cons(al_wrap((pos + 8)), rel1), cons(cons(pos, rel1), acc)))
+        xa_dwl_param_loc_rels(tail(rs), al_wrap((pos + esz)), rel1, ptr_p, cons(cons(al_wrap((pos + 8)), rel1), cons(cons(pos, rel1), acc)))
     }
 }
 
-/// Like `xa-dwl-fn-params`, also collecting Mach-O 64 `rel1` relocations on `.debug_loc` range entries.
-pub fn xa_dwl_fn_params_rel(names: Val, ranges: Val, base: Val, pos: Val, loc: Val, rels: Val, acc: Val, a64: Val, rel1: Val) -> Val {
+/// Normalize a type-table parameter type into a DWARF type-map key (`"struct:<name>"`, `"data:<name>"`, or `"val"`).
+pub fn xa_dwl_param_type_key(ty: Val) -> Val {
+    if stringp(ty) {
+        let s = string_downcase(ty);
+        if (al_truthy(&(xa_dw_prefix_p(s, "struct:"))) || al_truthy(&(xa_dw_prefix_p(s, "data:")))) {
+            s
+        } else {
+            "val"
+        }
+    } else if symbolp(ty) {
+        xa_dwl_param_type_key(symbol_to_string(ty))
+    } else if pairp(ty) {
+        xa_dwl_param_type_key(head(ty))
+    } else {
+        "val"
+    }
+}
+
+/// Parameter type-key list for function `name` from `ftypes` (nil when unavailable).
+pub fn xa_dwl_fn_ptypes(name: Val, ftypes: Val) -> Val {
+    let hit = (if ftypes.is_none() { None } else { xa_sb_get(name, ftypes) });
+    if (pairp(hit) && pairp(tail(hit)) && pairp(head(tail(hit)))) {
+        head(tail(hit))
+    } else {
+        None
+    }
+}
+
+/// Like `xa-dwl-fn-params`, also collecting Mach-O 64 `rel1` relocations on `.debug_loc` range entries and
+/// carrying per-parameter type keys `(list name loc-off-or-nil ty-key)`.
+pub fn xa_dwl_fn_params_rel(names: Val, ptys: Val, ranges: Val, base: Val, pos: Val, loc: Val, rels: Val, acc: Val, a64: Val, rel1: Val) -> Val {
     if names.is_none() {
         vec![reverse(acc), pos, loc, rels]
     } else {
         let rs = (if pairp(ranges) { head(ranges) } else { None });
+        let tk = (if pairp(ptys) { xa_dwl_param_type_key(head(ptys)) } else { "val" });
+        let pt1 = (if pairp(ptys) { tail(ptys) } else { None });
         if rs.is_none() {
-            xa_dwl_fn_params_rel(tail(names), (if pairp(ranges) { tail(ranges) } else { None }), base, pos, loc, rels, cons(cons(head(names), None), acc), a64, rel1)
+            xa_dwl_fn_params_rel(tail(names), pt1, (if pairp(ranges) { tail(ranges) } else { None }), base, pos, loc, rels, cons(vec![head(names), None, tk], acc), a64, rel1)
         } else {
-            let ll = xa_dwl_loclist(rs, base, None, a64);
-            let pr = xa_dwl_param_loc_rels(rs, pos, rel1, rels);
-            xa_dwl_fn_params_rel(tail(names), tail(ranges), base, al_wrap((pos + ll.len())), cons(ll, loc), pr, cons(cons(head(names), pos), acc), a64, rel1)
+            let ptr_p = xa_dwl_ptr_type_p(tk);
+            let ll = xa_dwl_loclist(rs, base, None, a64, ptr_p);
+            let pr = xa_dwl_param_loc_rels(rs, pos, rel1, ptr_p, rels);
+            xa_dwl_fn_params_rel(tail(names), pt1, tail(ranges), base, al_wrap((pos + ll.len())), cons(ll, loc), pr, cons(vec![head(names), pos, tk], acc), a64, rel1)
         }
     }
 }
@@ -1756,10 +1817,11 @@ pub fn xa_dwl_cu_all(fs: Val, funs: Val, ftypes: Val, img: Val, vb: Val, fn_loca
         } else {
             None
         };
+        let ptys = (if pnames.is_none() { None } else { xa_dwl_fn_ptypes(al_at(f, 2), ftypes) });
         let pr = if pnames.is_none() {
             vec![None, pos, loc, rels]
         } else {
-            xa_dwl_fn_params_rel(pnames, xa_dwl_fn_locs(img, al_wrap((flo - vb)), al_wrap((fhi - flo)), pnames.len(), a64), flo, pos, loc, rels, None, a64, rel1)
+            xa_dwl_fn_params_rel(pnames, ptys, xa_dwl_fn_locs(img, al_wrap((flo - vb)), al_wrap((fhi - flo)), pnames.len(), a64), flo, pos, loc, rels, None, a64, rel1)
         };
         let pm1 = (if (nth(0, pr)).is_none() { pm } else { map_put(pm, flo, nth(0, pr)) });
         let lhit = if (al_truthy(&(al_at(f, 3))) && mapp(fn_locals_map)) {

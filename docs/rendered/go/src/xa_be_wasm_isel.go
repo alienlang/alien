@@ -4271,7 +4271,7 @@ func xaBeWasmEmitInsts(insts any, i any, n any, bi any, fx any, mc any, acc any)
 			return xaBeWasmEmitInsts(insts, alWrap((i + 2)), n, bi, fx, alTail(r), alHead(r))
 		} else {
 			src := xaAirInstSrc(ins)
-			acc0 := func() any { if (numberp(src) && (!(xaBeWasmO(mc, "dbg") == nil))) { return alCons([]any{alSym("dbg"), src}, acc) }; return acc }()
+			acc0 := func() any { if ((!(src == nil)) && (!(xaBeWasmO(mc, "dbg") == nil))) { return alCons([]any{alSym("dbg"), src}, acc) }; return acc }()
 			r := xaBeWasmLowerInst(ins, bi, i, fx, mc, acc0)
 			a1 := func() any { if (alTruthy(alGet(fx, "use-tlim8")) && alTruthy(xaBeWasmMayGrowP(ins, alGet(alTail(r), "nogc")))) { return xaObjWasmLocalSet(alGet(fx, "tlim8"), xaObjWasmGlobalGet(xaBeWasmGLim(8), alHead(r))) }; return alHead(r) }()
 			return xaBeWasmEmitInsts(insts, alWrap((i + 1)), n, bi, fx, alTail(r), a1)
@@ -4446,7 +4446,8 @@ func xaBeWasmCompileFn(fn00 any, dm any, flm any, rtP any, mc any) any {
 				}
 			}()
 			r := xaBeWasmEmitBody(fn, fx, mc)
-			return alCons([]any{nm, pv, alGet(fx, "res"), reverse(alGet(fx, "ltypes")), alHead(r)}, alTail(r))
+			mc1 := xaObjWasmRecDbgVmap(alTail(r), rtP, nm, fn, fx, pv)
+			return alCons([]any{nm, pv, alGet(fx, "res"), reverse(alGet(fx, "ltypes")), alHead(r)}, mc1)
 		}
 	}
 }

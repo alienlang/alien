@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 142 fns, 0 structs | 5 effectful]
+// [Alien pure view (go) | 172 fns, 0 structs | 7 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1505,11 +1505,569 @@ func xaDwLang() any {
 	return 32768
 }
 
-// The abbreviation table:
+// Initialize a deduplicated `.debug_str` builder `#(str->off chunks-rev next-off)` with the empty string at 0.
+func xaDwStrtabNew() any {
+	return []any{alPut(map[any]any{}, "", 0), []any{xaDwU8(0)}, 1}
+}
+
+// Intern string `s` in `.debug_str` builder `st`, returning `(offset . new-st)`.
+func xaDwStrtabAdd(s any, st any) any {
+	m := alAt(st, 0)
+	hit := alGet(m, s)
+	if numberp(hit) {
+		return alCons(hit, st)
+	} else {
+		off := alAt(st, 2)
+		return alCons(off, []any{
+			alPut(m, s, off),
+			alCons(xaDwCstr(s), alAt(st, 1)),
+			alWrap((off + alWrap((alLen(s) + 1)))),
+		})
+	}
+}
+
+// Finalize `.debug_str` builder `st` into one byte string.
+func xaDwStrtabBytes(st any) any {
+	return xaDwJoin(reverse(alAt(st, 1)))
+}
+
+// Module prefix up to and including the last `/` in `s`, or `""` when unqualified.
+func xaDwModPfx(s any, i any, last any) any {
+	if (i >= alLen(s)) {
+		if (last < 0) {
+			return ""
+		} else {
+			return alSub(s, 0, alWrap((last + 1)))
+		}
+	} else {
+		return xaDwModPfx(s, alWrap((i + 1)), func() any { if (alAt(s, i) == 47) { return i }; return last }())
+	}
+}
+
+// Resolve non-generic `(type Name Target)` alias chains up to `depth` steps (cycle-safe), honoring module prefix `pfx`.
+func xaDwResolveAlias(nm any, aliases any, pfx any, depth any) any {
+	if ((depth <= 0) || (aliases == nil)) {
+		return nm
+	} else {
+		q := ((alLen(pfx) > 0) && (stringFind(nm, "/", 0) < 0))
+		hit := func() any { if alTruthy(q) { return alGet(aliases, alCat(pfx, nm)) }; return nil }()
+		tgt := func() any { if stringp(hit) { return hit }; return alGet(aliases, nm) }()
+		if ((!stringp(tgt)) || alEqual(tgt, nm)) {
+			return nm
+		} else {
+			npfx := func() any { if (stringFind(nm, "/", 0) >= 0) { return xaDwModPfx(nm, 0, -1) }; return pfx }()
+			return xaDwResolveAlias(tgt, aliases, npfx, alWrap((depth - 1)))
+		}
+	}
+}
+
+// Map a declared struct field type name (resolving `(type ...)` aliases) to a raw-unbox key (`"i64"`, `"f64"`, `"val"`).
+func xaDwFieldTy(tname any, aliases any, pfx any) any {
+	s := xaDwResolveAlias(stringDowncase(tname), aliases, pfx, 16)
+	if (alEqual(s, "i64") || alEqual(s, "fixnum")) {
+		return "i64"
+	} else if (alEqual(s, "f64") || alEqual(s, "float")) {
+		return "f64"
+	} else {
+		return "val"
+	}
+}
+
+// True when lowercased symbol `s` is a built-in type name or `!T` unique container type.
+func xaDwBuiltinTyP(s any) any {
+	if ((alLen(s) > 1) && (alAt(s, 0) == 33)) {
+		return xaTypeFbipBaseP(alSub(s, 1, alLen(s)))
+	} else if alTruthy(xaNumPrimNameP(s)) {
+		return true
+	} else if alTruthy(xaBuiltinTypeNameP(s)) {
+		return (!(alEqual(s, "values") ||
+			alEqual(s, "struct") ||
+			alEqual(s, "data") ||
+			alEqual(s, "type") ||
+			alEqual(s, "module") ||
+			alEqual(s, "import") ||
+			alEqual(s, "t") ||
+			alEqual(s, "nil") ||
+			alEqual(s, "_") ||
+			alEqual(s, "?") ||
+			alEqual(s, "or") ||
+			alEqual(s, "tuple")))
+	} else {
+		return nil
+	}
+}
+
+// True when lowercased symbol `s` is a type expression in a 2-element struct field spec `(a b)`.
+// Mirrors `xa-mac-field-texpr-p-in`: built-in type, qualified `mod/Type`, generic type param, or declared type name.
+func xaDwTexprSymP(s any, tnames any, tpset any, pfx any) any {
+	return alOr(
+		xaDwBuiltinTyP(s),
+		func() any {
+			return ((stringFind(s, "/", 0) >= 0) ||
+				alHas(tpset, s) ||
+				alHas(tnames, s) ||
+				((alLen(pfx) > 0) && alHas(tnames, alCat(pfx, s))))
+		},
+	)
+}
+
+// True when every `(fname . fty)` pair in `fs` has field type `want`.
+func xaDwAllFieldTyP(fs any, want any) any {
+	if (fs == nil) {
+		return true
+	} else if alEqual(alTail(alHead(fs)), want) {
+		return xaDwAllFieldTyP(alTail(fs), want)
+	} else {
+		return nil
+	}
+}
+
+// Read items inside a parenthesized list from `i` up to `)` as forward `(sym-str . is-list-p)` pairs.
+func xaDwListItems(s any, i any, n any, acc any) any {
+	j := xaDwSkipWs(s, i, n)
+	if ((j >= n) || (alAt(s, j) == 41)) {
+		return reverse(acc)
+	} else if (alAt(s, j) == 40) {
+		r := xaDwReadSym(s, alWrap((j + 1)), n)
+		return xaDwListItems(
+			s,
+			xaDwSkipDatum(s, j, n, 0),
+			n,
+			alCons(alCons(func() any { if (r == nil) { return "any" }; return alHead(r) }(), true), acc),
+		)
+	} else {
+		r := xaDwReadSym(s, j, n)
+		return xaDwListItems(
+			s,
+			xaDwSkipDatum(s, j, n, 0),
+			n,
+			func() any { if (r == nil) { return acc }; return alCons(alCons(alHead(r), nil), acc) }(),
+		)
+	}
+}
+
+// Build a map of generic type parameter names from `(Name a ...)` header items `cdr-items`.
+func xaDwTparamsMap(items any, m any) any {
+	if (items == nil) {
+		return m
+	} else {
+		return xaDwTparamsMap(alTail(items), alPut(m, alHead(alHead(items)), true))
+	}
+}
+
+// Append untyped `(name . "val")` pairs for each `(sym . is-list-p)` item in `xs` onto `acc`.
+func xaDwUntypedItems(xs any, acc any) any {
+	if (xs == nil) {
+		return acc
+	} else {
+		return xaDwUntypedItems(alTail(xs), alCons(alCons(alHead(alHead(xs)), "val"), acc))
+	}
+}
+
+// Parse struct/variant field specs from `i` to `)` into ordered `(field-name . type-key)` pairs.
+// Mirrors `xa-mac-field-texpr-p-in`: a sole parenthesized form `(a b ...)` is a single typed field only when
+// its tail is empty or a refinement list and `b` is a list or recognized type name; otherwise it is a grouped
+// untyped field list `(defstruct pt (x y))`. ADT variants (`data-p` non-nil) never use grouped lists.
+func xaDwStructFieldSpecs(s any, i any, n any, dataP any, tnames any, aliases any, tpset any, pfx any, acc any) any {
+	j := xaDwSkipWs(s, i, n)
+	if ((j >= n) || (alAt(s, j) == 41)) {
+		return reverse(acc)
+	} else if (alAt(s, j) == 40) {
+		nxt := xaDwSkipDatum(s, j, n, 0)
+		more := func() any {
+			k := xaDwSkipWs(s, nxt, n)
+			return ((k < n) && (!(alAt(s, k) == 41)))
+		}()
+		items := xaDwListItems(s, alWrap((j + 1)), n, nil)
+		nxs := alLen(items)
+		tailOk := alOr(
+			(nxs == 2),
+			func() any {
+				return alOr(
+					alAnd((nxs == 3), func() any { return alTail(nth(2, items)) }),
+					func() any {
+						return ((nxs >= 3) && alEqual(alHead(nth(2, items)), ":where"))
+					},
+				)
+			},
+		)
+		texprOk := alAnd(
+			(nxs >= 2),
+			func() any {
+				return alOr(
+					alTail(nth(1, items)),
+					func() any {
+						return xaDwTexprSymP(alHead(nth(1, items)), tnames, tpset, pfx)
+					},
+				)
+			},
+		)
+		if (items == nil) {
+			return xaDwStructFieldSpecs(s, nxt, n, dataP, tnames, aliases, tpset, pfx, acc)
+		} else if alTruthy(dataP) {
+			return xaDwStructFieldSpecs(
+				s,
+				nxt,
+				n,
+				dataP,
+				tnames,
+				aliases,
+				tpset,
+				pfx,
+				alCons(alCons(alHead(nth(0, items)), "val"), acc),
+			)
+		} else if (alTruthy(more) || (!(acc == nil)) || (alTruthy(tailOk) && alTruthy(texprOk))) {
+			return xaDwStructFieldSpecs(
+				s,
+				nxt,
+				n,
+				dataP,
+				tnames,
+				aliases,
+				tpset,
+				pfx,
+				alCons(alCons(alHead(nth(0, items)), func() any { if pairp(alTail(items)) { return xaDwFieldTy(alHead(nth(1, items)), aliases, pfx) }; return "val" }()), acc),
+			)
+		} else {
+			return xaDwStructFieldSpecs(
+				s,
+				nxt,
+				n,
+				dataP,
+				tnames,
+				aliases,
+				tpset,
+				pfx,
+				xaDwUntypedItems(items, acc),
+			)
+		}
+	} else {
+		r := xaDwReadSym(s, j, n)
+		return xaDwStructFieldSpecs(
+			s,
+			xaDwSkipDatum(s, j, n, 0),
+			n,
+			dataP,
+			tnames,
+			aliases,
+			tpset,
+			pfx,
+			func() any { if (r == nil) { return acc }; return alCons(alCons(alHead(r), "val"), acc) }(),
+		)
+	}
+}
+
+// Convert `(fname . fty)` pairs into `#(fname fty byte-offset)` records starting at `off` (8-byte stride).
+// When `force-val` is non-nil (boxed structs and ADTs), every field has type `"val"` (`aln_value`).
+func xaDwMakeFieldRecs(fs any, off any, forceVal any, acc any) any {
+	if (fs == nil) {
+		return reverse(acc)
+	} else {
+		fty := func() any { if alTruthy(forceVal) { return "val" }; return alTail(alHead(fs)) }()
+		return xaDwMakeFieldRecs(
+			alTail(fs),
+			alWrap((off + 8)),
+			forceVal,
+			alCons([]any{alHead(alHead(fs)), fty, off}, acc),
+		)
+	}
+}
+
+// Collect compound struct specs for a `data` ADT's variants from `i` to `)`.
+func xaDwDataStructSpecs(s any, i any, n any, pfx any, tnames any, aliases any, acc any) any {
+	j := xaDwSkipWs(s, i, n)
+	if ((j >= n) || (alAt(s, j) == 41)) {
+		return acc
+	} else if (alAt(s, j) == 40) {
+		nxt := xaDwSkipDatum(s, j, n, 0)
+		r := xaDwReadSym(s, alWrap((j + 1)), n)
+		if (r == nil) {
+			return xaDwDataStructSpecs(s, nxt, n, pfx, tnames, aliases, acc)
+		} else {
+			vn := alCat(pfx, alHead(r))
+			fs := xaDwStructFieldSpecs(s, alTail(r), n, true, tnames, aliases, map[any]any{}, pfx, nil)
+			frecs := alCons([]any{"_tag", "val", 16}, xaDwMakeFieldRecs(fs, 24, true, nil))
+			bsz := alWrap((24 + alWrap((8 * alLen(fs)))))
+			return xaDwDataStructSpecs(
+				s,
+				nxt,
+				n,
+				pfx,
+				tnames,
+				aliases,
+				alCons([]any{vn, alCat("data-var:", stringDowncase(vn)), bsz, frecs}, acc),
+			)
+		}
+	} else {
+		return xaDwDataStructSpecs(s, xaDwSkipDatum(s, j, n, 0), n, pfx, tnames, aliases, acc)
+	}
+}
+
+// Extract struct/ADT specs from one list form starting at `j` with head `hd` ending at `he`.
+// Non-generic structs with 1..6 all-`i64` or all-`f64` fields (after resolving `(type ...)` aliases) use
+// unboxed layout at offset 16; all other structs and ADTs use boxed `vec` layout at offset 24 (ADT `_tag` at 16).
+func xaDwFormStructs(s any, n any, hd any, he any, pfx any, tnames any, aliases any, acc any) any {
+	if (alEqual(hd, "struct") || alEqual(hd, "defstruct")) {
+		k := xaDwSkipWs(s, he, n)
+		isGen := ((k < n) && (alAt(s, k) == 40))
+		nm := xaDwReadDefName(s, he, n)
+		tpset := func() any { if alTruthy(isGen) { return xaDwTparamsMap(alTail(xaDwListItems(s, alWrap((k + 1)), n, nil)), map[any]any{}) }; return map[any]any{} }()
+		after := xaDwSkipDatum(s, k, n, 0)
+		if (nm == nil) {
+			return acc
+		} else {
+			qn := alCat(pfx, nm)
+			fs := xaDwStructFieldSpecs(s, after, n, nil, tnames, aliases, tpset, pfx, nil)
+			nf := alLen(fs)
+			isRaw := alAnd(
+				(!alTruthy(isGen)),
+				func() any {
+					return alAnd(
+						(nf >= 1),
+						func() any {
+							return alAnd(
+								(nf <= 6),
+								func() any {
+									return alOr(xaDwAllFieldTyP(fs, "i64"), func() any { return xaDwAllFieldTyP(fs, "f64") })
+								},
+							)
+						},
+					)
+				},
+			)
+			frecs := func() any { if alTruthy(isRaw) { return xaDwMakeFieldRecs(fs, 16, nil, nil) }; return xaDwMakeFieldRecs(fs, 24, true, nil) }()
+			bsz := alWrap((func() any { if alTruthy(isRaw) { return 16 }; return 24 }() + alWrap((8 * nf))))
+			return alCons([]any{qn, alCat("struct:", stringDowncase(qn)), bsz, frecs}, acc)
+		}
+	} else if alEqual(hd, "data") {
+		k := xaDwSkipWs(s, he, n)
+		nm := xaDwReadDefName(s, he, n)
+		after := xaDwSkipDatum(s, k, n, 0)
+		if (nm == nil) {
+			return acc
+		} else {
+			qn := alCat(pfx, nm)
+			base := []any{qn, alCat("struct:", stringDowncase(qn)), 24, []any{[]any{"_tag", "val", 16}}}
+			return xaDwDataStructSpecs(s, after, n, pfx, tnames, aliases, alCons(base, acc))
+		}
+	} else {
+		return acc
+	}
+}
+
+// Record declared type names (`struct`/`defstruct`/`data`/`newtype`/`type`) and non-generic `(type Name Target)`
+// aliases from one list form into `(tnames . aliases)`.
+func xaDwTdeclForm(s any, n any, hd any, he any, pfx any, st any) any {
+	if (alEqual(hd, "struct") ||
+		alEqual(hd, "defstruct") ||
+		alEqual(hd, "data") ||
+		alEqual(hd, "newtype")) {
+		nm := xaDwReadDefName(s, he, n)
+		if (nm == nil) {
+			return st
+		} else {
+			return alCons(alPut(alHead(st), alCat(pfx, nm), true), alTail(st))
+		}
+	} else if alEqual(hd, "type") {
+		k := xaDwSkipWs(s, he, n)
+		isGen := ((k < n) && (alAt(s, k) == 40))
+		nm := xaDwReadDefName(s, he, n)
+		if (nm == nil) {
+			return st
+		} else {
+			qn := alCat(pfx, nm)
+			tn1 := alPut(alHead(st), qn, true)
+			after := xaDwSkipDatum(s, k, n, 0)
+			tgt := func() any { if alTruthy(isGen) { return nil }; return xaDwReadDefName(s, after, n) }()
+			return alCons(tn1, func() any { if stringp(tgt) { return alPut(alTail(st), qn, tgt) }; return alTail(st) }())
+		}
+	} else {
+		return st
+	}
+}
+
+// Scan `(module m ...)` body forms from `i` to `)` for type declarations and aliases into `(tnames . aliases)`.
+func xaDwTdeclMod(s any, i any, n any, pfx any, st any) any {
+	j := xaDwSkipWs(s, i, n)
+	if ((j >= n) || (alAt(s, j) == 41)) {
+		return st
+	} else if (alAt(s, j) == 40) {
+		h := xaDwReadSym(s, alWrap((j + 1)), n)
+		return xaDwTdeclMod(
+			s,
+			xaDwSkipDatum(s, j, n, 0),
+			n,
+			pfx,
+			func() any { if (h == nil) { return st }; return xaDwTdeclForm(s, n, alHead(h), alTail(h), pfx, st) }(),
+		)
+	} else {
+		return xaDwTdeclMod(s, xaDwSkipDatum(s, j, n, 0), n, pfx, st)
+	}
+}
+
+// Scan top-level forms of source text `s` from `i` for type declarations and aliases into `(tnames . aliases)`.
+func xaDwTdeclTop(s any, i any, n any, st any) any {
+	j := xaDwSkipWs(s, i, n)
+	if (j >= n) {
+		return st
+	} else {
+		e := xaDwSkipDatum(s, j, n, 0)
+		h := func() any { if (alAt(s, j) == 40) { return xaDwReadSym(s, alWrap((j + 1)), n) }; return nil }()
+		hd := func() any { if (h == nil) { return "" }; return alHead(h) }()
+		if alEqual(hd, "module") {
+			m := xaDwReadSym(s, alTail(h), n)
+			return xaDwTdeclTop(
+				s,
+				e,
+				n,
+				func() any { if (m == nil) { return st }; return xaDwTdeclMod(s, alTail(m), n, alCat(alHead(m), "/"), st) }(),
+			)
+		} else if (h == nil) {
+			return xaDwTdeclTop(s, e, n, st)
+		} else {
+			return xaDwTdeclTop(s, e, n, xaDwTdeclForm(s, n, hd, alTail(h), "", st))
+		}
+	}
+}
+
+// Scan `(module m ...)` body forms from `i` to `)` for `defstruct`/`struct`/`data` declarations.
+func xaDwScanStructsMod(s any, i any, n any, pfx any, tnames any, aliases any, acc any) any {
+	j := xaDwSkipWs(s, i, n)
+	if ((j >= n) || (alAt(s, j) == 41)) {
+		return acc
+	} else if (alAt(s, j) == 40) {
+		h := xaDwReadSym(s, alWrap((j + 1)), n)
+		return xaDwScanStructsMod(
+			s,
+			xaDwSkipDatum(s, j, n, 0),
+			n,
+			pfx,
+			tnames,
+			aliases,
+			func() any { if (h == nil) { return acc }; return xaDwFormStructs(s, n, alHead(h), alTail(h), pfx, tnames, aliases, acc) }(),
+		)
+	} else {
+		return xaDwScanStructsMod(s, xaDwSkipDatum(s, j, n, 0), n, pfx, tnames, aliases, acc)
+	}
+}
+
+// Scan top-level forms of source text `s` from `i` for `defstruct`/`struct`/`data` declarations.
+func xaDwScanStructsTop(s any, i any, n any, tnames any, aliases any, acc any) any {
+	j := xaDwSkipWs(s, i, n)
+	if (j >= n) {
+		return acc
+	} else {
+		e := xaDwSkipDatum(s, j, n, 0)
+		h := func() any { if (alAt(s, j) == 40) { return xaDwReadSym(s, alWrap((j + 1)), n) }; return nil }()
+		hd := func() any { if (h == nil) { return "" }; return alHead(h) }()
+		if alEqual(hd, "module") {
+			m := xaDwReadSym(s, alTail(h), n)
+			return xaDwScanStructsTop(
+				s,
+				e,
+				n,
+				tnames,
+				aliases,
+				func() any { if (m == nil) { return acc }; return xaDwScanStructsMod(s, alTail(m), n, alCat(alHead(m), "/"), tnames, aliases, acc) }(),
+			)
+		} else if (h == nil) {
+			return xaDwScanStructsTop(s, e, n, tnames, aliases, acc)
+		} else {
+			return xaDwScanStructsTop(
+				s,
+				e,
+				n,
+				tnames,
+				aliases,
+				xaDwFormStructs(s, n, hd, alTail(h), "", tnames, aliases, acc),
+			)
+		}
+	}
+}
+
+// Read readable source files from `paths` into a forward list of texts.
+// !caps: (!fs-ro !try)
+func xaDwReadTexts(paths any, acc any) any {
+	if (paths == nil) {
+		return reverse(acc)
+	} else {
+		r := xaTry(
+			func() any {
+				return readFile(alHead(paths))
+			},
+		)
+		txt := func() any { if (alEq(alAt(r, 0), alSym("ok")) && stringp(alAt(r, 1))) { return alAt(r, 1) }; return nil }()
+		return xaDwReadTexts(
+			alTail(paths),
+			func() any { if (txt == nil) { return acc }; return alCons(txt, acc) }(),
+		)
+	}
+}
+
+// Pass 1 over source texts `txts`: collect `(tnames . aliases)`.
+func xaDwTdeclTexts(txts any, st any) any {
+	if (txts == nil) {
+		return st
+	} else {
+		txt := alHead(txts)
+		n := alLen(txt)
+		s0 := func() any { if ((n >= 2) && alTruthy(stringEqAt(txt, 0, "#!"))) { return xaStdTokComment(txt, 2, n) }; return 0 }()
+		return xaDwTdeclTexts(alTail(txts), xaDwTdeclTop(txt, s0, n, st))
+	}
+}
+
+// Pass 2 over source texts `txts`: collect reversed `#(name key byte-size fields)` struct/ADT specs.
+func xaDwScanStructsTexts(txts any, tnames any, aliases any, acc any) any {
+	if (txts == nil) {
+		return acc
+	} else {
+		txt := alHead(txts)
+		n := alLen(txt)
+		s0 := func() any { if ((n >= 2) && alTruthy(stringEqAt(txt, 0, "#!"))) { return xaStdTokComment(txt, 2, n) }; return 0 }()
+		return xaDwScanStructsTexts(
+			alTail(txts),
+			tnames,
+			aliases,
+			xaDwScanStructsTop(txt, s0, n, tnames, aliases, acc),
+		)
+	}
+}
+
+// Deduplicate reversed struct/ADT specs by key (later definition wins) and return in declaration order.
+func xaDwDedupStructs(rev any, seen any, acc any) any {
+	if (rev == nil) {
+		return acc
+	} else {
+		sp := alHead(rev)
+		k := alAt(sp, 1)
+		if alHas(seen, k) {
+			return xaDwDedupStructs(alTail(rev), seen, acc)
+		} else {
+			return xaDwDedupStructs(alTail(rev), alPut(seen, k, true), alCons(sp, acc))
+		}
+	}
+}
+
+// Scan all program source files `paths` for `defstruct`/`struct`/`data` specs (main source last so it wins).
+// !caps: (!fs-ro !try)
+func xaDwScanStructs(paths any) any {
+	if (paths == nil) {
+		return nil
+	} else {
+		ordered := append(alTail(paths), []any{alHead(paths)})
+		txts := xaDwReadTexts(ordered, nil)
+		td := xaDwTdeclTexts(txts, alCons(map[any]any{}, map[any]any{}))
+		a2 := xaDwScanStructsTexts(txts, alHead(td), alTail(td), nil)
+		return xaDwDedupStructs(a2, map[any]any{}, nil)
+	}
+}
+
+// The abbreviation table (all string attributes use `DW_FORM_strp` = 14 into `.debug_str`):
 // 1 CU, 2 subprogram (decl, no kids), 3 subprogram (no decl, no kids), 4 subprogram (decl, frame_base, kids),
 // 5 formal_parameter (loclist), 6 formal_parameter (no loc), 7 base_type,
 // 8 variable (loclist), 9 variable (exprloc), 10 abstract subprogram (DW_INL_inlined),
-// 11 inlined_subroutine (no kids), 12 inlined_subroutine (with kids), 13 lexical_block (with kids).
+// 11 inlined_subroutine (no kids), 12 inlined_subroutine (with kids), 13 lexical_block (with kids),
+// 14 structure_type (with member kids), 15 member, 16 pointer_type.
 func xaDwAbbrev() any {
 	return xaDwcBytes(
 		reverse(
@@ -1518,13 +2076,13 @@ func xaDwAbbrev() any {
 				17,
 				1,
 				37,
-				8,
+				14,
 				19,
 				5,
 				3,
-				8,
+				14,
 				27,
-				8,
+				14,
 				17,
 				1,
 				85,
@@ -1537,7 +2095,7 @@ func xaDwAbbrev() any {
 				46,
 				0,
 				3,
-				8,
+				14,
 				58,
 				15,
 				59,
@@ -1552,7 +2110,7 @@ func xaDwAbbrev() any {
 				46,
 				0,
 				3,
-				8,
+				14,
 				17,
 				1,
 				18,
@@ -1563,7 +2121,7 @@ func xaDwAbbrev() any {
 				46,
 				1,
 				3,
-				8,
+				14,
 				58,
 				15,
 				59,
@@ -1580,7 +2138,7 @@ func xaDwAbbrev() any {
 				5,
 				0,
 				3,
-				8,
+				14,
 				73,
 				19,
 				2,
@@ -1591,7 +2149,7 @@ func xaDwAbbrev() any {
 				5,
 				0,
 				3,
-				8,
+				14,
 				73,
 				19,
 				0,
@@ -1600,7 +2158,7 @@ func xaDwAbbrev() any {
 				36,
 				0,
 				3,
-				8,
+				14,
 				62,
 				11,
 				11,
@@ -1611,7 +2169,7 @@ func xaDwAbbrev() any {
 				52,
 				0,
 				3,
-				8,
+				14,
 				58,
 				15,
 				59,
@@ -1626,7 +2184,7 @@ func xaDwAbbrev() any {
 				52,
 				0,
 				3,
-				8,
+				14,
 				58,
 				15,
 				59,
@@ -1641,7 +2199,7 @@ func xaDwAbbrev() any {
 				46,
 				0,
 				3,
-				8,
+				14,
 				58,
 				15,
 				59,
@@ -1689,29 +2247,124 @@ func xaDwAbbrev() any {
 				6,
 				0,
 				0,
+				14,
+				19,
+				1,
+				3,
+				14,
+				11,
+				15,
+				0,
+				0,
+				15,
+				13,
+				0,
+				3,
+				14,
+				73,
+				19,
+				56,
+				15,
+				0,
+				0,
+				16,
+				15,
+				0,
+				11,
+				11,
+				73,
+				19,
+				0,
+				0,
 				0,
 			},
 		),
 	)
 }
 
-// DIE of one DWARF 4 base type (`DW_TAG_base_type`, abbrev 7).
-func xaDwOneBaseType(name any, enc any, sz any) any {
-	return xaDwJoin([]any{xaDwU8(7), xaDwCstr(name), xaDwU8(enc), xaDwU8(sz)})
+// Emit one DWARF 4 base type (`DW_TAG_base_type`, abbrev 7) into `st`, returning `#(bytes st1 rels1)`.
+func xaDwOneBaseType(name any, enc any, sz any, pos any, st any, elfRel any, rels any) any {
+	sr := xaDwStrtabAdd(name, st)
+	b := xaDwJoin([]any{xaDwU8(7), xaDwU32(alHead(sr)), xaDwU8(enc), xaDwU8(sz)})
+	r1 := func() any { if alTruthy(elfRel) { return alCons([]any{alWrap((pos + 1)), 10, alSym("str"), alHead(sr)}, rels) }; return rels }()
+	return []any{b, alTail(sr), r1}
 }
 
-// Emit the four Alien DWARF base types (`aln_value`, `i64`, `f64`, `b1`) starting at CU offset `off`:
-// returns `(bytes . type-key->cu-offset-map)`.
-func xaDwBaseTypes(off any) any {
-	bVal := xaDwOneBaseType("aln_value", 5, 8)
-	oI64 := alWrap((off + alLen(bVal)))
-	bI64 := xaDwOneBaseType("i64", 5, 8)
-	oF64 := alWrap((oI64 + alLen(bI64)))
-	bF64 := xaDwOneBaseType("f64", 4, 8)
-	oB1 := alWrap((oF64 + alLen(bF64)))
-	bB1 := xaDwOneBaseType("b1", 2, 1)
-	tm := alPut(alPut(alPut(alPut(map[any]any{}, "val", off), "i64", oI64), "f64", oF64), "b1", oB1)
-	return alCons(xaDwJoin([]any{bVal, bI64, bF64, bB1}), tm)
+// Emit the four Alien DWARF base types (`aln_value`, `i64`, `f64`, `b1`) starting at CU offset `off` (section
+// offset `pos`): returns `#(bytes type-key->cu-offset-map st1 rels1)`.
+func xaDwBaseTypesSt(off any, pos any, st any, elfRel any, rels any) any {
+	r0 := xaDwOneBaseType("aln_value", 5, 8, pos, st, elfRel, rels)
+	o1 := alWrap((off + 7))
+	p1 := alWrap((pos + 7))
+	r1 := xaDwOneBaseType("i64", 5, 8, p1, alAt(r0, 1), elfRel, alAt(r0, 2))
+	o2 := alWrap((o1 + 7))
+	p2 := alWrap((p1 + 7))
+	r2 := xaDwOneBaseType("f64", 4, 8, p2, alAt(r1, 1), elfRel, alAt(r1, 2))
+	o3 := alWrap((o2 + 7))
+	p3 := alWrap((p2 + 7))
+	r3 := xaDwOneBaseType("b1", 2, 1, p3, alAt(r2, 1), elfRel, alAt(r2, 2))
+	tm := alPut(alPut(alPut(alPut(map[any]any{}, "val", off), "i64", o1), "f64", o2), "b1", o3)
+	return []any{
+		xaDwJoin([]any{alAt(r0, 0), alAt(r1, 0), alAt(r2, 0), alAt(r3, 0)}),
+		tm,
+		alAt(r3, 1),
+		alAt(r3, 2),
+	}
+}
+
+// Emit `DW_TAG_member` DIEs (abbrev 15) for struct fields `fs` at section offset `pos`, returning `#(bytes st1 rels1)`.
+func xaDwStructMembers(fs any, tyMap any, pos any, st any, elfRel any, rels any, parts any) any {
+	if (fs == nil) {
+		return []any{xaDwJoin(reverse(parts)), st, rels}
+	} else {
+		f := alHead(fs)
+		sr := xaDwStrtabAdd(alAt(f, 0), st)
+		t0 := alGet(tyMap, alAt(f, 1))
+		ty := func() any { if numberp(t0) { return t0 }; return alGet(tyMap, "val") }()
+		die := xaDwJoin([]any{xaDwU8(15), xaDwU32(alHead(sr)), xaDwU32(ty), xaDwUleb(alAt(f, 2))})
+		r1 := func() any { if alTruthy(elfRel) { return alCons([]any{alWrap((pos + 1)), 10, alSym("str"), alHead(sr)}, rels) }; return rels }()
+		return xaDwStructMembers(
+			alTail(fs),
+			tyMap,
+			alWrap((pos + alLen(die))),
+			alTail(sr),
+			elfRel,
+			r1,
+			alCons(die, parts),
+		)
+	}
+}
+
+// Emit `DW_TAG_structure_type` + `DW_TAG_member` + `DW_TAG_pointer_type` DIEs for struct/ADT specs `specs`
+// starting at CU offset `off` (section offset `pos`), updating `ty-map` with `key -> ptr-die-off`.
+// Returns `#(bytes ty-map1 st1 rels1)`.
+func xaDwStructTypesSt(specs any, tyMap any, off any, pos any, ptrSz any, st any, elfRel any, rels any, parts any) any {
+	if (specs == nil) {
+		return []any{xaDwJoin(reverse(parts)), tyMap, st, rels}
+	} else {
+		sp := alHead(specs)
+		sr := xaDwStrtabAdd(alAt(sp, 0), st)
+		head := xaDwJoin([]any{xaDwU8(14), xaDwU32(alHead(sr)), xaDwUleb(alAt(sp, 2))})
+		r1 := func() any { if alTruthy(elfRel) { return alCons([]any{alWrap((pos + 1)), 10, alSym("str"), alHead(sr)}, rels) }; return rels }()
+		mr := xaDwStructMembers(alAt(sp, 3), tyMap, alWrap((pos + alLen(head))), alTail(sr), elfRel, r1, nil)
+		sdie := xaDwJoin([]any{head, alAt(mr, 0), xaDwU8(0)})
+		slen := alLen(sdie)
+		poff := alWrap((off + slen))
+		pdie := xaDwJoin([]any{xaDwU8(16), xaDwU8(ptrSz), xaDwU32(off)})
+		tlen := alWrap((slen + alLen(pdie)))
+		tm1 := alPut(tyMap, alAt(sp, 1), poff)
+		return xaDwStructTypesSt(
+			alTail(specs),
+			tm1,
+			alWrap((off + tlen)),
+			alWrap((pos + tlen)),
+			ptrSz,
+			alAt(mr, 1),
+			elfRel,
+			alAt(mr, 2),
+			alCons(pdie, alCons(sdie, parts)),
+		)
+	}
 }
 
 // Collect all distinct callee names from an inline node list (using mutual helper for nested children).
@@ -1747,48 +2400,80 @@ func xaDwAllInlCallees(ks any, inlSpans any, seen any, acc any) any {
 	}
 }
 
-// Emit abstract `DW_TAG_subprogram` DIEs (abbrev 10, `DW_INL_inlined`) for `callees` starting at CU offset `off`:
-// returns `(bytes . callee-name->cu-offset-map)`.
-func xaDwAbstractSubs(callees any, lmap any, off any, parts any, m any) any {
+// Emit abstract `DW_TAG_subprogram` DIEs (abbrev 10, `DW_INL_inlined`) for `callees` starting at CU offset `off`
+// (section offset `pos`): returns `#(bytes callee-name->cu-offset-map st1 rels1)`.
+func xaDwAbstractSubsSt(callees any, lmap any, off any, pos any, st any, elfRel any, rels any, parts any, m any) any {
 	if (callees == nil) {
-		return alCons(xaDwJoin(reverse(parts)), m)
+		return []any{xaDwJoin(reverse(parts)), m, st, rels}
 	} else {
 		nm := alHead(callees)
 		fl := func() any { if mapp(lmap) { return xaDwGet2(lmap, nm, xaDwLineKey(nm)) }; return nil }()
 		file := func() any { if pairp(fl) { return alHead(fl) }; return 1 }()
 		line := func() any { if pairp(fl) { return alTail(fl) }; return 1 }()
-		die := xaDwJoin([]any{xaDwU8(10), xaDwCstr(nm), xaDwUleb(file), xaDwUleb(line), xaDwU8(1)})
-		return xaDwAbstractSubs(
+		sr := xaDwStrtabAdd(nm, st)
+		die := xaDwJoin([]any{xaDwU8(10), xaDwU32(alHead(sr)), xaDwUleb(file), xaDwUleb(line), xaDwU8(1)})
+		r1 := func() any { if alTruthy(elfRel) { return alCons([]any{alWrap((pos + 1)), 10, alSym("str"), alHead(sr)}, rels) }; return rels }()
+		dlen := alLen(die)
+		return xaDwAbstractSubsSt(
 			alTail(callees),
 			lmap,
-			alWrap((off + alLen(die))),
+			alWrap((off + dlen)),
+			alWrap((pos + dlen)),
+			alTail(sr),
+			elfRel,
+			r1,
 			alCons(die, parts),
 			alPut(m, nm, off),
 		)
 	}
 }
 
-// DIEs of the parameter entries `ps` (`(name . loclist-offset-or-nil)`), typed by `ty-val`.
-func xaDwParamDies(ps any, tyVal any, acc any) any {
+// Resolve a parameter entry `(list name loc-off ty-key)` or legacy `(name . loc-off)` into its CU type offset.
+func xaDwParamTy(p any, tyMap any) any {
+	tk := func() any { if (pairp(alTail(p)) && pairp(alTail(alTail(p)))) { return nth(2, p) }; return "val" }()
+	hit := alGet(tyMap, tk)
+	if numberp(hit) {
+		return hit
+	} else {
+		return alGet(tyMap, "val")
+	}
+}
+
+// Extract the optional `.debug_loc` offset from a parameter entry `(list name loc-off ty-key)` or `(name . loc-off)`.
+func xaDwParamLoc(p any) any {
+	if pairp(alTail(p)) {
+		return nth(1, p)
+	} else {
+		return alTail(p)
+	}
+}
+
+// DIEs of parameter entries `ps`, threading `.debug_str` builder `st`; returns `(bytes . st1)`.
+func xaDwParamDies(ps any, tyMap any, st any, acc any) any {
 	if (ps == nil) {
-		return xaDwJoin(reverse(acc))
+		return alCons(xaDwJoin(reverse(acc)), st)
 	} else {
 		p := alHead(ps)
+		sr := xaDwStrtabAdd(alHead(p), st)
+		ty := xaDwParamTy(p, tyMap)
+		lo := xaDwParamLoc(p)
 		return xaDwParamDies(
 			alTail(ps),
-			tyVal,
-			alCons(func() any { if (alTail(p) == nil) { return xaDwJoin([]any{xaDwU8(6), xaDwCstr(alHead(p)), xaDwU32(tyVal)}) }; return xaDwJoin([]any{xaDwU8(5), xaDwCstr(alHead(p)), xaDwU32(tyVal), xaDwU32(alTail(p))}) }(), acc),
+			tyMap,
+			alTail(sr),
+			alCons(func() any { if (lo == nil) { return xaDwJoin([]any{xaDwU8(6), xaDwU32(alHead(sr)), xaDwU32(ty)}) }; return xaDwJoin([]any{xaDwU8(5), xaDwU32(alHead(sr)), xaDwU32(ty), xaDwU32(lo)}) }(), acc),
 		)
 	}
 }
 
-// DIEs of local variable entries `vs` (`#(nm file line vty loc-off expr-or-nil block-p saddr eaddr)`),
-// wrapping shadowed inner bindings in `DW_TAG_lexical_block` (abbrev 13).
-func xaDwVarDies(vs any, tyMap any, acc any) any {
+// DIEs of local variable entries `vs`, wrapping shadowed inner bindings in `DW_TAG_lexical_block` (abbrev 13),
+// threading `.debug_str` builder `st`; returns `(bytes . st1)`.
+func xaDwVarDies(vs any, tyMap any, st any, acc any) any {
 	if (vs == nil) {
-		return xaDwJoin(reverse(acc))
+		return alCons(xaDwJoin(reverse(acc)), st)
 	} else {
 		v := alHead(vs)
+		sr := xaDwStrtabAdd(alAt(v, 0), st)
 		ty0 := alGet(tyMap, alAt(v, 3))
 		ty := func() any { if numberp(ty0) { return ty0 }; return alGet(tyMap, "val") }()
 		file := func() any { if (alAt(v, 1) > 0) { return alAt(v, 1) }; return 1 }()
@@ -1799,7 +2484,7 @@ func xaDwVarDies(vs any, tyMap any, acc any) any {
 				return xaDwJoin(
 					[]any{
 						xaDwU8(9),
-						xaDwCstr(alAt(v, 0)),
+						xaDwU32(alHead(sr)),
 						xaDwUleb(file),
 						xaDwUleb(line),
 						xaDwU32(ty),
@@ -1811,7 +2496,7 @@ func xaDwVarDies(vs any, tyMap any, acc any) any {
 				return xaDwJoin(
 					[]any{
 						xaDwU8(8),
-						xaDwCstr(alAt(v, 0)),
+						xaDwU32(alHead(sr)),
 						xaDwUleb(file),
 						xaDwUleb(line),
 						xaDwU32(ty),
@@ -1835,7 +2520,7 @@ func xaDwVarDies(vs any, tyMap any, acc any) any {
 				return vdie
 			}
 		}()
-		return xaDwVarDies(alTail(vs), tyMap, alCons(die, acc))
+		return xaDwVarDies(alTail(vs), tyMap, alTail(sr), alCons(die, acc))
 	}
 }
 
@@ -1894,29 +2579,32 @@ func xaDwInlDies(nodes any, absMap any, acc any) any {
 	}
 }
 
-// DIE bytes of one function record without children.
-func xaDwSubprogramDie(f any) any {
-	if (alAt(f, 5) > 0) {
-		return xaDwJoin(
-			[]any{
-				xaDwU8(2),
-				xaDwCstr(alAt(f, 2)),
-				xaDwUleb(alAt(f, 4)),
-				xaDwUleb(alAt(f, 5)),
-				xaDwU64(alAt(f, 0)),
-				xaDwU32(alWrap((alAt(f, 1) - alAt(f, 0)))),
-			},
-		)
-	} else {
-		return xaDwJoin(
-			[]any{
-				xaDwU8(3),
-				xaDwCstr(alAt(f, 2)),
-				xaDwU64(alAt(f, 0)),
-				xaDwU32(alWrap((alAt(f, 1) - alAt(f, 0)))),
-			},
-		)
-	}
+// DIE bytes of one function record without children, threading `.debug_str` builder `st`; returns `(bytes . st1)`.
+func xaDwSubprogramDie(f any, st any) any {
+	sr := xaDwStrtabAdd(alAt(f, 2), st)
+	return alCons(func() any {
+		if (alAt(f, 5) > 0) {
+			return xaDwJoin(
+				[]any{
+					xaDwU8(2),
+					xaDwU32(alHead(sr)),
+					xaDwUleb(alAt(f, 4)),
+					xaDwUleb(alAt(f, 5)),
+					xaDwU64(alAt(f, 0)),
+					xaDwU32(alWrap((alAt(f, 1) - alAt(f, 0)))),
+				},
+			)
+		} else {
+			return xaDwJoin(
+				[]any{
+					xaDwU8(3),
+					xaDwU32(alHead(sr)),
+					xaDwU64(alAt(f, 0)),
+					xaDwU32(alWrap((alAt(f, 1) - alAt(f, 0)))),
+				},
+			)
+		}
+	}(), alTail(sr))
 }
 
 // Collect top-level `(lo . hi)` PC intervals of inline nodes `inls`.
@@ -1965,59 +2653,58 @@ func xaDwFilterVarBlocks(vs any, used any, acc any) any {
 	}
 }
 
-// DIE of a function record with children (`ps` parameters, `vs` local variables, `inls` inlined subroutines).
-func xaDwSubprogramDieKids(f any, ps any, vs any, inls any, tyMap any, absMap any) any {
+// DIE of a function record with children (`ps`, `vs`, `inls`), threading `.debug_str` builder `st`: `(bytes . st1)`.
+func xaDwSubprogramDieKids(f any, ps any, vs any, inls any, tyMap any, absMap any, st any) any {
 	vs1 := func() any { if (vs == nil) { return nil }; return xaDwFilterVarBlocks(vs, xaDwInlRanges(inls, nil), nil) }()
-	return xaDwJoin(
+	sr := xaDwStrtabAdd(alAt(f, 2), st)
+	pr := func() any { if (ps == nil) { return alCons("", alTail(sr)) }; return xaDwParamDies(ps, tyMap, alTail(sr), nil) }()
+	vr := func() any { if (vs1 == nil) { return alCons("", alTail(pr)) }; return xaDwVarDies(vs1, tyMap, alTail(pr), nil) }()
+	return alCons(xaDwJoin(
 		[]any{
 			xaDwU8(4),
-			xaDwCstr(alAt(f, 2)),
+			xaDwU32(alHead(sr)),
 			xaDwUleb(alAt(f, 4)),
 			xaDwUleb(alAt(f, 5)),
 			xaDwU64(alAt(f, 0)),
 			xaDwU32(alWrap((alAt(f, 1) - alAt(f, 0)))),
 			xaDwU8(1),
 			xaDwU8(156),
-			func() any { if (ps == nil) { return "" }; return xaDwParamDies(ps, alGet(tyMap, "val"), nil) }(),
-			func() any { if (vs1 == nil) { return "" }; return xaDwVarDies(vs1, tyMap, nil) }(),
+			alHead(pr),
+			alHead(vr),
 			func() any { if (inls == nil) { return "" }; return xaDwInlDies(inls, absMap, nil) }(),
 			xaDwU8(0),
 		},
-	)
+	), alTail(vr))
 }
 
-// DIE byte strings of the function records, in order; `pm`/`vm`/`inlm` map record start to params/vars/inlines.
-func xaDwSubprogramDies(fs any, pm any, vm any, inlm any, tyMap any, absMap any, acc any) any {
+// DIE byte strings of the function records, threading `.debug_str` builder `st`: `(bytes-list . st1)`.
+func xaDwSubprogramDies(fs any, pm any, vm any, inlm any, tyMap any, absMap any, st any, acc any) any {
 	if (fs == nil) {
-		return reverse(acc)
+		return alCons(reverse(acc), st)
 	} else {
 		f := alHead(fs)
 		hasLine := (alAt(f, 5) > 0)
 		ps := func() any { if (alTruthy(hasLine) && mapp(pm)) { return alGet(pm, alAt(f, 0)) }; return nil }()
 		vs := func() any { if (alTruthy(hasLine) && mapp(vm)) { return alGet(vm, alAt(f, 0)) }; return nil }()
 		inls := func() any { if (alTruthy(hasLine) && mapp(inlm)) { return alGet(inlm, alAt(f, 0)) }; return nil }()
-		return xaDwSubprogramDies(
-			alTail(fs),
-			pm,
-			vm,
-			inlm,
-			tyMap,
-			absMap,
-			alCons(func() any { if ((ps == nil) && (vs == nil) && (inls == nil)) { return xaDwSubprogramDie(f) }; return xaDwSubprogramDieKids(f, ps, vs, inls, tyMap, absMap) }(), acc),
-		)
+		r := func() any { if ((ps == nil) && (vs == nil) && (inls == nil)) { return xaDwSubprogramDie(f, st) }; return xaDwSubprogramDieKids(f, ps, vs, inls, tyMap, absMap, st) }()
+		return xaDwSubprogramDies(alTail(fs), pm, vm, inlm, tyMap, absMap, alTail(r), alCons(alHead(r), acc))
 	}
 }
 
-// One compile unit of `.debug_info`: header (version 4, abbrev offset 0, 8-byte addresses), the CU DIE, optional
-// base types and abstract inlined subprograms when `extra` (`#(pm vm inlm lmap)`) is given, and the subprograms.
-func xaDwCuInfo(fs any, name any, compDir any, rangesOff any, lineOff any, extra any) any {
+// One compile unit of `.debug_info` threading `.debug_str` builder `st`: returns `(bytes . st1)`.
+// `extra` is `#(pm vm inlm lmap loc-bytes structs)` (or nil for runtime CU).
+func xaDwCuInfo(fs any, name any, compDir any, rangesOff any, lineOff any, extra any, st any) any {
+	sp0 := xaDwStrtabAdd(xaDwProducer(), st)
+	sp1 := xaDwStrtabAdd(name, alTail(sp0))
+	sp2 := xaDwStrtabAdd(compDir, alTail(sp1))
 	cu := xaDwJoin(
 		[]any{
 			xaDwU8(1),
-			xaDwCstr(xaDwProducer()),
+			xaDwU32(alHead(sp0)),
 			xaDwU16(xaDwLang()),
-			xaDwCstr(name),
-			xaDwCstr(compDir),
+			xaDwU32(alHead(sp1)),
+			xaDwU32(alHead(sp2)),
 			xaDwU64(0),
 			xaDwU32(rangesOff),
 			xaDwU32(lineOff),
@@ -2027,16 +2714,19 @@ func xaDwCuInfo(fs any, name any, compDir any, rangesOff any, lineOff any, extra
 	vm := func() any { if vecp(extra) { return alAt(extra, 1) }; return nil }()
 	inlm := func() any { if vecp(extra) { return alAt(extra, 2) }; return nil }()
 	lmap := func() any { if vecp(extra) { return alAt(extra, 3) }; return nil }()
+	structs := func() any { if (vecp(extra) && (alLen(extra) > 5)) { return alAt(extra, 5) }; return nil }()
 	off0 := alWrap((11 + alLen(cu)))
-	needBt := ((mapp(pm) && (alLen(pm) > 0)) || (mapp(vm) && (alLen(vm) > 0)))
-	bt := func() any { if alTruthy(needBt) { return xaDwBaseTypes(off0) }; return alCons("", map[any]any{}) }()
-	off1 := alWrap((off0 + alLen(alHead(bt))))
+	needBt := ((!(structs == nil)) || (mapp(pm) && (alLen(pm) > 0)) || (mapp(vm) && (alLen(vm) > 0)))
+	bt := func() any { if alTruthy(needBt) { return xaDwBaseTypesSt(off0, 0, alTail(sp2), nil, nil) }; return []any{"", map[any]any{}, alTail(sp2), nil} }()
+	off1 := alWrap((off0 + alLen(alAt(bt, 0))))
+	stTy := func() any { if (structs == nil) { return []any{"", alAt(bt, 1), alAt(bt, 2), nil} }; return xaDwStructTypesSt(structs, alAt(bt, 1), off1, 0, 8, alAt(bt, 2), nil, nil, nil) }()
+	off2 := alWrap((off1 + alLen(alAt(stTy, 0))))
 	callees := func() any { if (mapp(inlm) && (alLen(inlm) > 0)) { return xaDwAllInlCallees(xaDwcIsort(mapKeys(inlm)), inlm, map[any]any{}, nil) }; return nil }()
-	ab := func() any { if (callees == nil) { return alCons("", map[any]any{}) }; return xaDwAbstractSubs(callees, lmap, off1, nil, map[any]any{}) }()
-	subs := xaDwSubprogramDies(fs, pm, vm, inlm, alTail(bt), alTail(ab), nil)
-	body := xaDwJoin(alCons(cu, alCons(alHead(bt), alCons(alHead(ab), append(subs, []any{xaDwU8(0)})))))
+	ab := func() any { if (callees == nil) { return []any{"", map[any]any{}, alAt(stTy, 2), nil} }; return xaDwAbstractSubsSt(callees, lmap, off2, 0, alAt(stTy, 2), nil, nil, nil, map[any]any{}) }()
+	sr := xaDwSubprogramDies(fs, pm, vm, inlm, alAt(stTy, 1), alAt(ab, 1), alAt(ab, 2), nil)
+	body := xaDwJoin(alCons(cu, alCons(alAt(bt, 0), alCons(alAt(stTy, 0), alCons(alAt(ab, 0), append(alHead(sr), []any{xaDwU8(0)}))))))
 	hdr := xaDwJoin([]any{xaDwU16(4), xaDwU32(0), xaDwU8(8)})
-	return xaDwJoin([]any{xaDwU32(alWrap((alLen(hdr) + alLen(body)))), hdr, body})
+	return alCons(xaDwJoin([]any{xaDwU32(alWrap((alLen(hdr) + alLen(body)))), hdr, body}), alTail(sr))
 }
 
 // Maximal contiguous runs `(start . end)` of the records `fs` (ascending), keeping only those passing `keep`
@@ -2210,30 +2900,34 @@ func xaDwLine(fs any, paths any, ss any) any {
 	return alCat(xaDwU32(alLen(afterLen)), afterLen)
 }
 
-// The DWARF sections for the program CU (records `ufs`, statement rows `uss`, extra `#(pm vm inlm lmap loc-bytes)`
+// The DWARF sections for the program CU (records `ufs`, statement rows `uss`, extra `#(pm vm inlm lmap loc-bytes structs)`
 // or nil, displayed sources `usrcs`, directory `comp-dir`) and the runtime CU (records `rfs`, displayed sources
-// `rsrcs`, directory `rt-comp-dir`): `#(info line ranges aranges loc)`.
+// `rsrcs`, directory `rt-comp-dir`): `#(info line ranges aranges loc str)`.
 func xaDwDebugSections(ufs any, uss any, uext any, usrcs any, rfs any, rsrcs any, compDir any, rtCompDir any) any {
 	l1 := xaDwLine(ufs, usrcs, uss)
 	l2 := xaDwLine(rfs, rsrcs, nil)
 	uRuns := xaDwRuns(ufs, 0, nil, nil)
 	rRuns := xaDwRuns(rfs, 0, nil, nil)
 	rg1 := xaDwRanges(uRuns, nil)
-	i1 := xaDwCuInfo(
+	i1r := xaDwCuInfo(
 		ufs,
 		func() any { if (usrcs == nil) { return "<unknown>" }; return alHead(usrcs) }(),
 		compDir,
 		0,
 		0,
 		uext,
+		xaDwStrtabNew(),
 	)
-	i2 := xaDwCuInfo(rfs, "<alien-runtime>", rtCompDir, alLen(rg1), alLen(l1), nil)
+	i1 := alHead(i1r)
+	i2r := xaDwCuInfo(rfs, "<alien-runtime>", rtCompDir, alLen(rg1), alLen(l1), nil, alTail(i1r))
+	i2 := alHead(i2r)
 	return []any{
 		alCat(i1, i2),
 		alCat(l1, l2),
 		alCat(rg1, xaDwRanges(rRuns, nil)),
 		alCat(xaDwAranges(uRuns, 0), xaDwAranges(rRuns, alLen(i1))),
 		func() any { if vecp(uext) { return alAt(uext, 4) }; return "" }(),
+		xaDwStrtabBytes(alTail(i2r)),
 	}
 }
 
@@ -2582,7 +3276,8 @@ func xaDwElfSections(lay any, dw any, fs any, frames any) any {
 		xaDwSec(".debug_aranges", 1, 0, 0, 0, 0, 0, 0, 1, 0, alAt(dw, 3)),
 		xaDwSec(".debug_frame", 1, 0, 0, 0, 0, 0, 0, 8, 0, frames),
 		xaDwSec(".debug_loc", 1, 0, 0, 0, 0, 0, 0, 1, 0, alAt(dw, 4)),
-		xaDwSec(".symtab", 2, 0, 0, 0, 0, 12, alWrap((alLen(syms) + 1)), 8, 24, alHead(st)),
+		xaDwSec(".debug_str", 1, 48, 0, 0, 0, 0, 0, 1, 1, alAt(dw, 5)),
+		xaDwSec(".symtab", 2, 0, 0, 0, 0, 13, alWrap((alLen(syms) + 1)), 8, 24, alHead(st)),
 		xaDwSec(".strtab", 3, 0, 0, 0, 0, 0, 0, 1, 0, alTail(st)),
 		xaDwSec(".shstrtab", 3, 0, 0, 0, 0, 0, 0, 1, 0, ""),
 	}
@@ -2644,7 +3339,7 @@ func xaDwarfElfFromCapture(cap_2 any, dbg any, a64 any) any {
 		nil,
 		nil,
 	)
-	uext := []any{alAt(va, 0), alAt(va, 1), inlm, alAt(sc, 0), alAt(va, 2)}
+	uext := []any{alAt(va, 0), alAt(va, 1), inlm, alAt(sc, 0), alAt(va, 2), xaDwScanStructs(usrcs)}
 	dw := xaDwDebugSections(
 		ufs,
 		xaDwsLabelRows(tbl, lo, hi),

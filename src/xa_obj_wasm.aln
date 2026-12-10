@@ -1083,38 +1083,406 @@
              (remap (xa-obj-wasm-pp-hot-renum sorted nimp imp-m)))
         (cons (xa-obj-wasm-pp-hot-keep sorted remap nil) remap)))))
 
-;; Like `xa-obj-wasm-pp-keep`, returning `(cons funcs-fwd exact-dbg-rows-fwd)`.
-(def xa-obj-wasm-pp-keep-dbg (fs i seen remap acc dacc)
+;; Like `xa-obj-wasm-pp-keep`, returning `(list funcs-fwd exact-dbg-rows-fwd lmaps-fwd)`.
+(def xa-obj-wasm-pp-keep-dbg (fs i seen remap acc dacc lacc)
   (cond
-    ((null fs) (cons (reverse acc) (reverse dacc)))
-    ((null (get seen i)) (xa-obj-wasm-pp-keep-dbg (cdr fs) (fx+ i 1) seen remap acc dacc))
+    ((null fs) (list (reverse acc) (reverse dacc) (reverse lacc)))
+    ((null (get seen i)) (xa-obj-wasm-pp-keep-dbg (cdr fs) (fx+ i 1) seen remap acc dacc lacc))
     (t (let* ((f (car fs))
               (fxr (xa-obj-wasm-pp-fix-dbg (nth 2 f) remap (nth 4 f) nil 0 nil)))
          (xa-obj-wasm-pp-keep-dbg (cdr fs) (fx+ i 1) seen remap
-           (cons (list (nth 0 f) (nth 1 f) (car fxr)) acc) (cons (cdr fxr) dacc))))))
+           (cons (list (nth 0 f) (nth 1 f) (car fxr)) acc) (cons (cdr fxr) dacc) (cons (nth 4 f) lacc))))))
 
-;; Like `xa-obj-wasm-pp-hot-keep`, returning `(cons funcs-fwd exact-dbg-rows-fwd)`.
-(def xa-obj-wasm-pp-hot-keep-dbg (es remap acc dacc)
+;; Like `xa-obj-wasm-pp-hot-keep`, returning `(list funcs-fwd exact-dbg-rows-fwd lmaps-fwd)`.
+(def xa-obj-wasm-pp-hot-keep-dbg (es remap acc dacc lacc)
   (if (null es)
-    (cons (reverse acc) (reverse dacc))
+    (list (reverse acc) (reverse dacc) (reverse lacc))
     (let* ((f (cdr (cdr (car es))))
            (fxr (xa-obj-wasm-pp-fix-dbg (nth 2 f) remap (nth 4 f) nil 0 nil)))
       (xa-obj-wasm-pp-hot-keep-dbg (cdr es) remap
-        (cons (list (nth 0 f) (nth 1 f) (car fxr)) acc) (cons (cdr fxr) dacc)))))
+        (cons (list (nth 0 f) (nth 1 f) (car fxr)) acc) (cons (cdr fxr) dacc) (cons (nth 4 f) lacc)))))
 
-;; Like `xa-obj-wasm-pp-shake`, returning `(list funcs remap exact-dbg-rows)` with exact post-shake byte offsets.
+;; Like `xa-obj-wasm-pp-shake`, returning `(list funcs remap exact-dbg-rows lmaps)` with exact post-shake byte offsets.
 (def xa-obj-wasm-pp-shake-dbg (fs nimp roots)
   (let* ((seen (xa-obj-wasm-pp-reach roots (xa-obj-wasm-pp-callmap fs nimp (map)) (map)))
          (imp-m (xa-obj-wasm-pp-imp-map 0 nimp (map))))
     (if (fx<= (fx+ nimp (map-len seen)) 128)
       (let* ((remap (xa-obj-wasm-pp-renum fs nimp nimp seen imp-m))
-             (kr (xa-obj-wasm-pp-keep-dbg fs nimp seen remap nil nil)))
-        (list (car kr) remap (cdr kr)))
+             (kr (xa-obj-wasm-pp-keep-dbg fs nimp seen remap nil nil nil)))
+        (list (nth 0 kr) remap (nth 1 kr) (nth 2 kr)))
       (let* ((cnts (xa-obj-wasm-pp-call-counts fs nimp seen (map)))
              (sorted (xa-obj-wasm-pp-sort-hot (xa-obj-wasm-pp-hot-ents fs nimp seen cnts nil)))
              (remap (xa-obj-wasm-pp-hot-renum sorted nimp imp-m))
-             (kr (xa-obj-wasm-pp-hot-keep-dbg sorted remap nil nil)))
-        (list (car kr) remap (cdr kr))))))
+             (kr (xa-obj-wasm-pp-hot-keep-dbg sorted remap nil nil nil)))
+        (list (nth 0 kr) remap (nth 1 kr) (nth 2 kr))))))
+
+;; ---------------------------------------------------------------------------
+;; WebAssembly DWARF v4 custom sections (params, locals via DW_OP_WASM_location,
+;; inlined subroutines, compound struct/ADT DIEs, statement-level lines)
+;; ---------------------------------------------------------------------------
+
+;; Record per-user-function Wasm local map, local types, param types and `dbg-locals` on `mc` when `-g` is active.
+(def xa-obj-wasm-rec-dbg-vmap (mc rt-p nm fn fx pv)
+  (if (or rt-p (null (xa-be-wasm-o mc "dbg")))
+    mc
+    (let* ((vm0 (get mc "dbg-vmaps"))
+           (dl (xa-air-v-get-attr (xa-air-fn-attrs fn) "dbg-locals"))
+           (rec (vec (get fx "loc") (get fx "lvt") pv (if (pairp dl) (cdr dl) nil))))
+      (put mc "dbg-vmaps" (put (if (mapp vm0) vm0 (map)) (str nm) rec)))))
+
+;; Map final user function index -> t for original user range `[i, end)` through `remap`.
+(def- xa-obj-wasm-dw-user-set (i end remap m)
+  (if (fx>= i end)
+    m
+    (let ((ni (get remap i)))
+      (xa-obj-wasm-dw-user-set (fx+ i 1) end remap (if (null ni) m (put m ni t))))))
+
+;; Look up `(file . line)` for Wasm debug function name `nm` in source scan `lmap`.
+(def- xa-obj-wasm-dw-fl (nm lmap)
+  (let* ((k (xa-dw-line-key nm))
+         (h (get lmap nm)))
+    (if (null h) (get lmap k) h)))
+
+;; Build DWARF subprogram records `(list name file line low sz stmts lmap)` for resolved user functions.
+(def- xa-obj-wasm-dw-subs (spans names drows lmaps user-set lmap idx acc)
+  (if (null spans)
+    (reverse acc)
+    (let* ((sp (car spans))
+           (low (car sp))
+           (sz (cdr sp))
+           (nm (if (pairp names) (car names) nil))
+           (stmts (if (pairp drows) (car drows) nil))
+           (lm (if (pairp lmaps) (car lmaps) nil))
+           (fl (if (and (not (null (get user-set idx))) (stringp nm) (fx> sz 0)) (xa-obj-wasm-dw-fl nm lmap) nil)))
+      (xa-obj-wasm-dw-subs (cdr spans) (if (pairp names) (cdr names) nil)
+        (if (pairp drows) (cdr drows) nil) (if (pairp lmaps) (cdr lmaps) nil) user-set lmap (fx+ idx 1)
+        (if (null fl) acc (cons (list nm (car fl) (cdr fl) low sz stmts lm) acc))))))
+
+;; Compute `(cons min-low max-end)` across subprogram records `subs`.
+(def- xa-obj-wasm-dw-bounds (subs lo hi)
+  (if (null subs)
+    (cons lo hi)
+    (let* ((s (car subs))
+           (a (nth 3 s))
+           (b (fx+ a (nth 4 s))))
+      (xa-obj-wasm-dw-bounds (cdr subs) (if (fx< a lo) a lo) (if (fx> b hi) b hi)))))
+
+;; DWARF v4 `.debug_abbrev` for WebAssembly (`addr_size = 4`, params/locals via `DW_OP_WASM_location`, inlines, structs).
+(def- xa-obj-wasm-dw-abbrev ()
+  (xa-dwc-bytes
+    (reverse
+      (list 1 17 1 37 14 19 5 3 14 27 14 16 23 17 1 18 6 0 0
+            2 46 0 3 14 58 6 59 6 17 1 18 6 0 0
+            3 46 1 3 14 58 6 59 6 17 1 18 6 0 0
+            4 36 0 3 14 62 11 11 11 0 0
+            5 5 0 3 14 73 19 2 24 0 0
+            6 52 0 3 14 58 15 59 15 73 19 2 24 0 0
+            7 46 0 3 14 58 15 59 15 32 11 0 0
+            8 29 0 49 19 17 1 18 6 88 15 89 15 0 0
+            9 29 1 49 19 17 1 18 6 88 15 89 15 0 0
+            10 19 1 3 14 11 15 0 0
+            11 13 0 3 14 73 19 56 15 0 0
+            12 15 0 11 11 73 19 0 0
+            0))))
+
+;; Encode `DW_OP_WASM_location 0x00 <uleb128 idx>, DW_OP_stack_value` as a `DW_FORM_exprloc` byte string.
+(def- xa-obj-wasm-dw-loc-expr (idx)
+  (let ((e (xa-dw-join (list (xa-dw-u8 237) (xa-dw-u8 0) (xa-dw-uleb idx) (xa-dw-u8 159)))))
+    (string-append (xa-dw-uleb (string-length e)) e)))
+
+;; Emit one Wasm DWARF base type (abbrev 4) into `st`, returning `(bytes . st1)`.
+(def- xa-obj-wasm-dw-one-bt (name enc sz st)
+  (let ((sr (xa-dw-strtab-add name st)))
+    (cons (xa-dw-join (list (xa-dw-u8 4) (xa-dw-u32 (car sr)) (xa-dw-u8 enc) (xa-dw-u8 sz))) (cdr sr))))
+
+;; Emit the four Wasm base types (`aln_value`, `i64`, `f64`, `b1`) from CU offset `off`: `#(bytes ty-map st1)`.
+(def- xa-obj-wasm-dw-base-types (off st)
+  (let* ((r0 (xa-obj-wasm-dw-one-bt "aln_value" 5 8 st))
+         (o1 (fx+ off 7))
+         (r1 (xa-obj-wasm-dw-one-bt "i64" 5 8 (cdr r0)))
+         (o2 (fx+ o1 7))
+         (r2 (xa-obj-wasm-dw-one-bt "f64" 4 8 (cdr r1)))
+         (o3 (fx+ o2 7))
+         (r3 (xa-obj-wasm-dw-one-bt "b1" 2 1 (cdr r2)))
+         (tm (put (put (put (put (map) "val" off) "i64" o1) "f64" o2) "b1" o3)))
+    (vec (xa-dw-join (list (car r0) (car r1) (car r2) (car r3))) tm (cdr r3))))
+
+;; Emit Wasm `DW_TAG_member` DIEs (abbrev 11) for struct fields `fs`: `(bytes . st1)`.
+(def- xa-obj-wasm-dw-members (fs ty-map st parts)
+  (if (null fs)
+    (cons (xa-dw-join (reverse parts)) st)
+    (let* ((f (car fs))
+           (sr (xa-dw-strtab-add (at f 0) st))
+           (t0 (get ty-map (at f 1)))
+           (ty (if (numberp t0) t0 (get ty-map "val")))
+           (die (xa-dw-join (list (xa-dw-u8 11) (xa-dw-u32 (car sr)) (xa-dw-u32 ty) (xa-dw-uleb (at f 2))))))
+      (xa-obj-wasm-dw-members (cdr fs) ty-map (cdr sr) (cons die parts)))))
+
+;; Emit Wasm `DW_TAG_structure_type` + `DW_TAG_member` + `DW_TAG_pointer_type` DIEs: `#(bytes ty-map1 st1)`.
+(def- xa-obj-wasm-dw-structs (specs ty-map off st parts)
+  (if (null specs)
+    (vec (xa-dw-join (reverse parts)) ty-map st)
+    (let* ((sp (car specs))
+           (sr (xa-dw-strtab-add (at sp 0) st))
+           (head (xa-dw-join (list (xa-dw-u8 10) (xa-dw-u32 (car sr)) (xa-dw-uleb (at sp 2)))))
+           (mr (xa-obj-wasm-dw-members (at sp 3) ty-map (cdr sr) nil))
+           (sdie (xa-dw-join (list head (car mr) (xa-dw-u8 0))))
+           (slen (string-length sdie))
+           (poff (fx+ off slen))
+           (pdie (xa-dw-join (list (xa-dw-u8 12) (xa-dw-u8 4) (xa-dw-u32 off))))
+           (tlen (fx+ slen (string-length pdie))))
+      (xa-obj-wasm-dw-structs (cdr specs) (put ty-map (at sp 1) poff) (fx+ off tlen) (cdr mr)
+        (cons pdie (cons sdie parts))))))
+
+;; Emit Wasm abstract `DW_TAG_subprogram` DIEs (abbrev 7) for inlined `callees`: `#(bytes abs-map st1)`.
+(def- xa-obj-wasm-dw-abs-subs (callees lmap off st parts m)
+  (if (null callees)
+    (vec (xa-dw-join (reverse parts)) m st)
+    (let* ((nm (car callees))
+           (fl (if (mapp lmap) (xa-dw-get2 lmap nm (xa-dw-line-key nm)) nil))
+           (file (if (pairp fl) (car fl) 1))
+           (line (if (pairp fl) (cdr fl) 1))
+           (sr (xa-dw-strtab-add nm st))
+           (die (xa-dw-join (list (xa-dw-u8 7) (xa-dw-u32 (car sr)) (xa-dw-uleb file) (xa-dw-uleb line) (xa-dw-u8 1)))))
+      (xa-obj-wasm-dw-abs-subs (cdr callees) lmap (fx+ off (string-length die)) (cdr sr)
+        (cons die parts) (put m nm off)))))
+
+;; Build `#(abs-lo abs-hi chain)` segments for inline tree construction from one Wasm function's `(rel-off . src)` rows.
+(def- xa-obj-wasm-dw-inl-segs (stmts low sz acc)
+  (if (null stmts)
+    (reverse acc)
+    (let* ((r (car stmts))
+           (rest (cdr stmts))
+           (ro (car r))
+           (ch (xa-dws-src-chain (cdr r)))
+           (nxt (if (and (pairp rest) (fx< (car (car rest)) sz)) (car (car rest)) sz)))
+      (xa-obj-wasm-dw-inl-segs rest low sz
+        (if (and (fx>= ro 0) (fx< ro nxt)) (cons (vec (fx+ low ro) (fx+ low nxt) ch) acc) acc)))))
+
+;; Build map `sub-low -> inline-tree-nodes` across all Wasm user subprograms `subs`.
+(def- xa-obj-wasm-dw-inlm (subs m)
+  (if (null subs)
+    m
+    (let* ((s (car subs))
+           (low (nth 3 s))
+           (segs (xa-obj-wasm-dw-inl-segs (nth 5 s) low (nth 4 s) nil))
+           (nodes (if (null segs) nil (xa-dws-inl-build-level segs 0 nil))))
+      (xa-obj-wasm-dw-inlm (cdr subs) (if (null nodes) m (put m low nodes))))))
+
+;; Mutual helper for nested Wasm `DW_TAG_inlined_subroutine` DIEs (32-bit `low_pc` / `high_pc`).
+(def- xa-obj-wasm-dw-inl-dies-kids (kids abs-map)
+  (xa-obj-wasm-dw-inl-dies kids abs-map nil))
+
+;; Encode Wasm `DW_TAG_inlined_subroutine` DIEs (abbrevs 8/9, 32-bit PCs) for inline tree `nodes`.
+(def- xa-obj-wasm-dw-inl-dies (nodes abs-map acc)
+  (if (null nodes)
+    (xa-dw-join (reverse acc))
+    (let* ((nd (car nodes))
+           (aoff (get abs-map (at nd 0)))
+           (kids (at nd 5))
+           (cf (if (fx> (at nd 1) 0) (at nd 1) 1))
+           (cl (if (fx> (at nd 2) 0) (at nd 2) 1))
+           (lo (at nd 3))
+           (hi (at nd 4)))
+      (if (or (not (numberp aoff)) (fx>= lo hi))
+        (xa-obj-wasm-dw-inl-dies (cdr nodes) abs-map acc)
+        (xa-obj-wasm-dw-inl-dies (cdr nodes) abs-map
+          (cons (if (null kids)
+                  (xa-dw-join (list (xa-dw-u8 8) (xa-dw-u32 aoff) (xa-dw-u32 lo) (xa-dw-u32 (fx- hi lo))
+                                    (xa-dw-uleb cf) (xa-dw-uleb cl)))
+                  (xa-dw-join (list (xa-dw-u8 9) (xa-dw-u32 aoff) (xa-dw-u32 lo) (xa-dw-u32 (fx- hi lo))
+                                    (xa-dw-uleb cf) (xa-dw-uleb cl) (xa-obj-wasm-dw-inl-dies-kids kids abs-map)
+                                    (xa-dw-u8 0))))
+                acc))))))
+
+;; Emit Wasm `DW_TAG_formal_parameter` DIEs (abbrev 5) for parameter names `pnames` at Wasm locals `k..`: `(bytes . st1)`.
+;; Wasm32 Alien values are 64-bit tagged `i64` words (or unboxed `f64`), so parameters stay typed `aln_value`/`f64`
+;; to match the Wasm local's exact width while compound `DW_TAG_structure_type` DIEs live in the CU.
+(def- xa-obj-wasm-dw-param-dies (pnames pv k ty-map st acc)
+  (if (or (null pnames) (null pv))
+    (cons (xa-dw-join (reverse acc)) st)
+    (let* ((sr (xa-dw-strtab-add (car pnames) st))
+           (tk (if (fx= (car pv) 124) "f64" "val"))
+           (t0 (get ty-map tk))
+           (ty (if (numberp t0) t0 (get ty-map "val")))
+           (die (xa-dw-join (list (xa-dw-u8 5) (xa-dw-u32 (car sr)) (xa-dw-u32 ty) (xa-obj-wasm-dw-loc-expr k)))))
+      (xa-obj-wasm-dw-param-dies (cdr pnames) (cdr pv) (fx+ k 1) ty-map (cdr sr) (cons die acc)))))
+
+;; Map AIR/Wasm local type `vty` and Wasm value type `lvt` to a DWARF type-map key.
+(def- xa-obj-wasm-dw-vty (vty lvt)
+  (cond
+    ((or (equal vty "f64") (equal lvt "f64")) "f64")
+    ((or (equal vty "i64") (equal lvt "i64")) "i64")
+    ((or (equal vty "b1") (equal lvt "b1")) "b1")
+    (t "val")))
+
+;; Emit Wasm `DW_TAG_variable` DIEs (abbrev 6) for live `dbg-locals` entries `dlocs`: `(bytes . st1)`.
+(def- xa-obj-wasm-dw-var-dies (dlocs vmap lvt lmap np ty-map seen st acc)
+  (if (null dlocs)
+    (cons (xa-dw-join (reverse acc)) st)
+    (let* ((d (car dlocs))
+           (vnm (at d 0))
+           (dsrc (at d 1))
+           (ssa (at d 2))
+           (vty (at d 3))
+           (pre (if (mapp vmap) (get vmap ssa) nil))
+           (fin (cond ((not (numberp pre)) nil)
+                      ((fx< pre np) pre)
+                      ((mapp lmap) (get lmap pre))
+                      (t nil))))
+      (if (or (null fin) (has seen vnm))
+        (xa-obj-wasm-dw-var-dies (cdr dlocs) vmap lvt lmap np ty-map seen st acc)
+        (let* ((sr (xa-dw-strtab-add vnm st))
+               (f (if (numberp dsrc) (xa-dws-src-file dsrc) 1))
+               (l (if (numberp dsrc) (xa-dws-src-line dsrc) 1))
+               (tk (xa-obj-wasm-dw-vty vty (if (mapp lvt) (get lvt ssa) nil)))
+               (t0 (get ty-map tk))
+               (ty (if (numberp t0) t0 (get ty-map "val")))
+               (die (xa-dw-join (list (xa-dw-u8 6) (xa-dw-u32 (car sr)) (xa-dw-uleb (if (fx> f 0) f 1))
+                                      (xa-dw-uleb (if (fx> l 0) l 1)) (xa-dw-u32 ty)
+                                      (xa-obj-wasm-dw-loc-expr fin)))))
+          (xa-obj-wasm-dw-var-dies (cdr dlocs) vmap lvt lmap np ty-map (put seen vnm t) (cdr sr) (cons die acc)))))))
+
+;; Encode all Wasm `DW_TAG_subprogram` DIEs (with params, locals and inlined children): `(bytes-list . st1)`.
+(def- xa-obj-wasm-dw-sub-dies (subs funs ftypes dbg-vmaps inlm ty-map abs-map st acc)
+  (if (null subs)
+    (cons (reverse acc) st)
+    (let* ((s (car subs))
+           (nm (nth 0 s))
+           (low (nth 3 s))
+           (sz (nth 4 s))
+           (lmap (nth 6 s))
+           (sr (xa-dw-strtab-add nm st))
+           (vmr (if (mapp dbg-vmaps) (get dbg-vmaps nm) nil))
+           (pv (if (vecp vmr) (at vmr 2) nil))
+           (np (xa-list-len pv))
+           (pnames (if (and (not (null funs)) (fx> np 0)) (xa-dwl-params (xa-sb-get-val nm funs)) nil))
+           (pr (if (null pnames) (cons "" (cdr sr))
+                 (xa-obj-wasm-dw-param-dies pnames pv 0 ty-map (cdr sr) nil)))
+           (dlocs (if (and (vecp vmr) (fx> (vec-len vmr) 3)) (at vmr 3) nil))
+           (vr (if (null dlocs) (cons "" (cdr pr))
+                 (xa-obj-wasm-dw-var-dies dlocs (at vmr 0) (at vmr 1) lmap np ty-map (map) (cdr pr) nil)))
+           (inls (if (mapp inlm) (get inlm low) nil))
+           (ib (if (null inls) "" (xa-obj-wasm-dw-inl-dies inls abs-map nil)))
+           (kids (xa-dw-join (list (car pr) (car vr) ib)))
+           (has-kids (fx> (string-length kids) 0))
+           (die (if has-kids
+                  (xa-dw-join (list (xa-dw-u8 3) (xa-dw-u32 (car sr)) (xa-dw-u32 (nth 1 s)) (xa-dw-u32 (nth 2 s))
+                                    (xa-dw-u32 low) (xa-dw-u32 sz) kids (xa-dw-u8 0)))
+                  (xa-dw-join (list (xa-dw-u8 2) (xa-dw-u32 (car sr)) (xa-dw-u32 (nth 1 s)) (xa-dw-u32 (nth 2 s))
+                                    (xa-dw-u32 low) (xa-dw-u32 sz))))))
+      (xa-obj-wasm-dw-sub-dies (cdr subs) funs ftypes dbg-vmaps inlm ty-map abs-map (cdr vr) (cons die acc)))))
+
+;; Emit statement-level `.debug_line` opcodes for one Wasm subprogram's exact `(rel-off . src)` list.
+(def- xa-obj-wasm-dw-line-stmts (stmts sz cur-rel cur-file cur-line acc)
+  (if (null stmts)
+    (cons cur-rel acc)
+    (let* ((r (car stmts))
+           (ro (car r))
+           (src (cdr r))
+           (f (xa-dws-src-file src))
+           (l (xa-dws-src-line src)))
+      (if (or (fx<= ro cur-rel) (fx>= ro sz) (fx<= f 0) (fx<= l 0) (and (fx= f cur-file) (fx= l cur-line)))
+        (xa-obj-wasm-dw-line-stmts (cdr stmts) sz cur-rel cur-file cur-line acc)
+        (let* ((a1 (if (fx= f cur-file) acc (cons (xa-dw-uleb f) (cons (xa-dw-u8 4) acc))))
+               (a2 (if (fx= l cur-line) a1 (cons (xa-dw-sleb (fx- l cur-line)) (cons (xa-dw-u8 3) a1))))
+               (a3 (cons (xa-dw-u8 1) (cons (xa-dw-uleb (fx- ro cur-rel)) (cons (xa-dw-u8 2) a2)))))
+          (xa-obj-wasm-dw-line-stmts (cdr stmts) sz ro f l a3))))))
+
+;; Emit `.debug_line` sequences for all Wasm user subprograms `subs` (`addr_size = 4`, Code-section-relative PCs).
+(def- xa-obj-wasm-dw-line-seqs (subs acc)
+  (if (null subs)
+    (xa-dw-join (reverse acc))
+    (let* ((s (car subs))
+           (f (nth 1 s))
+           (l (nth 2 s))
+           (low (nth 3 s))
+           (sz (nth 4 s))
+           (stmts (nth 5 s))
+           (a0 (cons (xa-dw-u8 1)
+                 (cons (xa-dw-sleb (fx- l 1))
+                   (cons (xa-dw-u8 3)
+                     (cons (xa-dw-uleb f)
+                       (cons (xa-dw-u8 4)
+                         (cons (xa-dw-u32 low)
+                           (cons (xa-dw-u8 2)
+                             (cons (xa-dw-u8 5)
+                               (cons (xa-dw-u8 0) acc))))))))))
+           (sr (xa-obj-wasm-dw-line-stmts stmts sz 0 f l a0))
+           (a1 (cons (xa-dw-u8 1)
+                 (cons (xa-dw-u8 1)
+                   (cons (xa-dw-u8 0)
+                     (cons (xa-dw-uleb (fx- sz (car sr)))
+                       (cons (xa-dw-u8 2) (cdr sr))))))))
+      (xa-obj-wasm-dw-line-seqs (cdr subs) a1))))
+
+;; Build DWARF v4 `.debug_line` payload for Wasm user subprograms `subs` and source file list `usrcs`.
+(def- xa-obj-wasm-dw-line (subs usrcs)
+  (let* ((files (if (null usrcs) (list "<alien>") usrcs))
+         (pro (xa-dw-join
+                (list (xa-dw-u8 1) (xa-dw-u8 1) (xa-dw-u8 1) (xa-dw-u8 251) (xa-dw-u8 14) (xa-dw-u8 13)
+                      (xa-dw-u8 0) (xa-dw-u8 1) (xa-dw-u8 1) (xa-dw-u8 1) (xa-dw-u8 1)
+                      (xa-dw-u8 0) (xa-dw-u8 0) (xa-dw-u8 0) (xa-dw-u8 1) (xa-dw-u8 0) (xa-dw-u8 0) (xa-dw-u8 1)
+                      (xa-dw-u8 0)
+                      (xa-dw-line-files files nil))))
+         (prog (xa-obj-wasm-dw-line-seqs subs nil))
+         (ulen (fx+ (fx+ 6 (len pro)) (len prog))))
+    (xa-dw-join (list (xa-dw-u32 ulen) (xa-dw-u16 4) (xa-dw-u32 (len pro)) pro prog))))
+
+;; Build WebAssembly DWARF v4 custom sections (`.debug_abbrev`, `.debug_info`, `.debug_line`, `.debug_str`)
+;; with formal parameters, locals (`DW_OP_WASM_location`), inlined subroutines, and struct/ADT DIEs.
+(def xa-obj-wasm-dwarf-customs (funcs all-names dbg-rows dbg-lmaps nimp u-start u-end remap dbg cmod dbg-vmaps) (!fs-ro !try)
+  (if (null dbg)
+    nil
+    (let* ((disp (xa-dw-display dbg))
+           (cdir (at disp 0))
+           (usrcs (at disp 1))
+           (scan (xa-dw-scan-sources (nth 1 dbg)))
+           (lmap (at scan 0))
+           (structs (xa-dw-scan-structs (nth 1 dbg)))
+           (spans (xa-obj-wasm-code-spans funcs))
+           (kept (xa-be-wasm-keep-names all-names 0 remap nil))
+           (fnames (xa-be-wasm-drop-n kept nimp))
+           (uset (xa-obj-wasm-dw-user-set u-start u-end remap (map)))
+           (subs (xa-obj-wasm-dw-subs spans fnames dbg-rows dbg-lmaps uset lmap nimp nil))
+           (bnds (if (null subs) (cons 0 0) (xa-obj-wasm-dw-bounds subs (nth 3 (car subs)) 0)))
+           (cu-lo (car bnds))
+           (cu-sz (fx- (cdr bnds) cu-lo))
+           (p0 (xa-dw-strtab-add (xa-dw-producer) (xa-dw-strtab-new)))
+           (p1 (xa-dw-strtab-add (if (pairp usrcs) (car usrcs) "<alien>") (cdr p0)))
+           (p2 (xa-dw-strtab-add cdir (cdr p1)))
+           (cu-die (xa-dw-join
+                     (list (xa-dw-u8 1) (xa-dw-u32 (car p0)) (xa-dw-u16 (xa-dw-lang))
+                           (xa-dw-u32 (car p1)) (xa-dw-u32 (car p2)) (xa-dw-u32 0)
+                           (xa-dw-u32 cu-lo) (xa-dw-u32 cu-sz))))
+           (off0 (fx+ 11 (string-length cu-die)))
+           (bt (xa-obj-wasm-dw-base-types off0 (cdr p2)))
+           (off1 (fx+ off0 (string-length (at bt 0))))
+           (st-ty (if (null structs)
+                    (vec "" (at bt 1) (at bt 2))
+                    (xa-obj-wasm-dw-structs structs (at bt 1) off1 (at bt 2) nil)))
+           (off2 (fx+ off1 (string-length (at st-ty 0))))
+           (inlm (xa-obj-wasm-dw-inlm subs (map)))
+           (callees (if (fx> (map-len inlm) 0)
+                      (xa-dw-all-inl-callees (xa-dwc-isort (map-keys inlm)) inlm (map) nil)
+                      nil))
+           (ab (if (null callees)
+                 (vec "" (map) (at st-ty 2))
+                 (xa-obj-wasm-dw-abs-subs callees lmap off2 (at st-ty 2) nil (map))))
+           (funs (if (null cmod) nil (xa-cmod-xcmfuns cmod)))
+           (tt (if (null cmod) nil (xa-cmod-typtbl cmod)))
+           (ftypes (if (pairp tt) (car tt) nil))
+           (sd (xa-obj-wasm-dw-sub-dies subs funs ftypes dbg-vmaps inlm (at st-ty 1) (at ab 1) (at ab 2) nil))
+           (body (xa-dw-join (cons cu-die (cons (at bt 0) (cons (at st-ty 0)
+                               (cons (at ab 0) (xa-append-fast (car sd) (list (xa-dw-u8 0)))))))))
+           (info (xa-dw-join (list (xa-dw-u32 (fx+ 7 (len body))) (xa-dw-u16 4) (xa-dw-u32 0) (xa-dw-u8 4) body)))
+           (abbrev (xa-obj-wasm-dw-abbrev))
+           (line (xa-obj-wasm-dw-line subs usrcs))
+           (dstr (xa-dw-strtab-bytes (cdr sd))))
+      (list (list ".debug_abbrev" abbrev)
+            (list ".debug_info" info)
+            (list ".debug_line" line)
+            (list ".debug_str" dstr)))))
 
 ;; Mark signature indices referenced by surviving functions or imports.
 (def xa-obj-wasm-pp-type-uses (recs col m)

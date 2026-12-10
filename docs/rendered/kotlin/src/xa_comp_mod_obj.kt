@@ -1979,8 +1979,10 @@ fun xaObjFinishX64(cmod0: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?, dataMap
             if (dbg == null) {
                 return xaObjCoffEmit(bundle)
             } else {
-                val tt = xaCmodTyptbl(cmod0)
-                return xaObjCoffEmitDbg(bundle, dbg, xaCmodXcmfuns(cmod0), if (pairp(tt)) tt.first else null)
+                val sp = xaDwoSplitXdbgBundle(bundle)
+                val tt = xaCmodTyptbl(modf)
+                val extra = listOf(sp.second, xaCmodXcmdbg(modf), xaCmodXcmfuns(modf), if (pairp(tt)) tt.first else null)
+                return xaObjCoffEmitDbg(sp.first, dbg, extra)
             }
         } else {
             return xaObjEmitElfWithDbg(bundle, modf, tgtDesc)
@@ -3386,12 +3388,13 @@ fun xaCompileAirObjCli(): Any? {
             opts["debug-comp-dir"] == null -> {
                 null
             }
-            (xaTgtAppleP(td0) != null || tname == "x86-64-linux" || tname == "aarch64-linux") -> {
+            (xaTgtAppleP(td0) != null ||
+                xaTgtAndroidP(td0) != null ||
+                xaTgtCoffP(td0) != null ||
+                tname == "x86-64-linux" ||
+                tname == "aarch64-linux") -> {
                 val d0 = xaDwarfObjCliDbg(opts)
                 append(d0, listOf(xaDwsCtx(nth(1L, d0))))
-            }
-            xaTgtCoffP(td0) != null -> {
-                xaDwarfObjCliDbg(opts)
             }
             else -> {
                 null

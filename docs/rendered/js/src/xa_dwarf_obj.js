@@ -235,33 +235,44 @@ function xaDwoSplitXdbgBundle(bundle) {
   }
 }
 
-/** Parameter DIEs with optional `.debug_loc` relocations (`elf-rel` true for ELF64, nil for Mach-O 64): `(bytes . rels)`. */
-function xaDwoParamDies(ps, tyVal, pos, elfRel, acc, rel) {
+/**
+ * Parameter DIEs with `DW_FORM_strp` and optional `.debug_loc` / `.debug_str` relocations (`elf-rel` true for
+ * ELF64/COFF, nil for Mach-O 64): returns `#(bytes st1 rels1)`.
+ */
+function xaDwoParamDies(ps, tyMap, pos, elfRel, st, acc, rel) {
   if ((ps === null)) {
-    return cons(xaDwJoin(reverse(acc)), rel);
+    return [xaDwJoin(reverse(acc)), st, rel];
   } else {
     const p = head(ps);
-    const hasLoc = al_bool((!(tail(p) === null)));
+    const sr = xaDwStrtabAdd(head(p), st);
+    const ty = xaDwParamTy(p, tyMap);
+    const lo = xaDwParamLoc(p);
+    const hasLoc = al_bool((!(lo === null)));
     const die = (
       al_truthy(hasLoc)
-        ? xaDwJoin([xaDwU8(5n), xaDwCstr(head(p)), xaDwU32(tyVal), xaDwU32(tail(p))])
-        : xaDwJoin([xaDwU8(6n), xaDwCstr(head(p)), xaDwU32(tyVal)])
+        ? xaDwJoin([xaDwU8(5n), xaDwU32(head(sr)), xaDwU32(ty), xaDwU32(lo)])
+        : xaDwJoin([xaDwU8(6n), xaDwU32(head(sr)), xaDwU32(ty)])
     );
+    const rel0 = (al_truthy(elfRel) ? cons([al_wrap((pos + 1n)), 10n, sym("str"), head(sr)], rel) : rel);
     const rel1 = (
       (al_truthy(elfRel) && al_truthy(hasLoc))
-        ? cons([al_wrap((pos + al_wrap((al_len(die) - 4n)))), 10n, sym("loc"), tail(p)], rel)
-        : rel
+        ? cons([al_wrap((pos + 9n)), 10n, sym("loc"), lo], rel0)
+        : rel0
     );
-    return xaDwoParamDies(tail(ps), tyVal, al_wrap((pos + al_len(die))), elfRel, cons(die, acc), rel1);
+    return xaDwoParamDies(tail(ps), tyMap, al_wrap((pos + al_len(die))), elfRel, tail(sr), cons(die, acc), rel1);
   }
 }
 
-/** Local variable DIEs with optional `.debug_loc` and `DW_TAG_lexical_block` `low_pc` relocations: `(bytes . rels)`. */
-function xaDwoVarDies(vs, tyMap, pos, elfRel, mrel1, acc, rel) {
+/**
+ * Local variable DIEs with `DW_FORM_strp`, optional `.debug_loc`, `.debug_str`, and `DW_TAG_lexical_block`
+ * `low_pc` relocations: returns `#(bytes st1 rels1)`.
+ */
+function xaDwoVarDies(vs, tyMap, pos, elfRel, mrel1, st, acc, rel) {
   if ((vs === null)) {
-    return cons(xaDwJoin(reverse(acc)), rel);
+    return [xaDwJoin(reverse(acc)), st, rel];
   } else {
     const v = head(vs);
+    const sr = xaDwStrtabAdd(al_at(v, 0n), st);
     const ty0 = (tyMap.get(al_at(v, 3n)) ?? null);
     const ty = (numberp(ty0) ? ty0 : (tyMap.get("val") ?? null));
     const file = ((al_at(v, 1n) > 0n) ? al_at(v, 1n) : 1n);
@@ -272,7 +283,7 @@ function xaDwoVarDies(vs, tyMap, pos, elfRel, mrel1, acc, rel) {
         ? xaDwJoin(
           [
             xaDwU8(9n),
-            xaDwCstr(al_at(v, 0n)),
+            xaDwU32(head(sr)),
             xaDwUleb(file),
             xaDwUleb(line),
             xaDwU32(ty),
@@ -280,16 +291,7 @@ function xaDwoVarDies(vs, tyMap, pos, elfRel, mrel1, acc, rel) {
             expr
           ]
         )
-        : xaDwJoin(
-          [
-            xaDwU8(8n),
-            xaDwCstr(al_at(v, 0n)),
-            xaDwUleb(file),
-            xaDwUleb(line),
-            xaDwU32(ty),
-            xaDwU32(al_at(v, 4n))
-          ]
-        )
+        : xaDwJoin([xaDwU8(8n), xaDwU32(head(sr)), xaDwUleb(file), xaDwUleb(line), xaDwU32(ty), xaDwU32(al_at(v, 4n))])
     );
     const blkP = ((al_len(v) > 8n) ? al_at(v, 6n) : null);
     const vpos = (al_truthy(blkP) ? al_wrap((pos + 13n)) : pos);
@@ -318,12 +320,13 @@ function xaDwoVarDies(vs, tyMap, pos, elfRel, mrel1, acc, rel) {
         )
         : rel
     );
-    const rel1 = (
+    const rel1 = (al_truthy(elfRel) ? cons([al_wrap((vpos + 1n)), 10n, sym("str"), head(sr)], rel0) : rel0);
+    const rel2 = (
       (al_truthy(elfRel) && (!stringp(expr)))
-        ? cons([al_wrap((vpos + al_wrap((al_len(vdie) - 4n)))), 10n, sym("loc"), al_at(v, 4n)], rel0)
-        : rel0
+        ? cons([al_wrap((vpos + al_wrap((al_len(vdie) - 4n)))), 10n, sym("loc"), al_at(v, 4n)], rel1)
+        : rel1
     );
-    return xaDwoVarDies(tail(vs), tyMap, al_wrap((pos + al_len(die))), elfRel, mrel1, cons(die, acc), rel1);
+    return xaDwoVarDies(tail(vs), tyMap, al_wrap((pos + al_len(die))), elfRel, mrel1, tail(sr), cons(die, acc), rel2);
   }
 }
 
@@ -370,38 +373,48 @@ function xaDwoInlDies(nodes, absMap, pos, mrel1, acc, rel) {
   }
 }
 
-/** Subprogram DIEs of the records from DIE offset `pos` with optional children (`pm`, `vm`, `inlm`): `(bytes-list . relocs)`. */
-function xaDwoDies(fs, pm, vm, inlm, tyMap, absMap, pos, mrel1, parts, rel) {
+/**
+ * Subprogram DIEs of the records from DIE offset `pos` with optional children (`pm`, `vm`, `inlm`), threading
+ * `.debug_str` builder `st`: returns `#(bytes-list st1 rels1)`.
+ */
+function xaDwoDies(fs, pm, vm, inlm, tyMap, absMap, pos, mrel1, st, parts, rel) {
   if ((fs === null)) {
-    return cons(reverse(parts), rel);
+    return [reverse(parts), st, rel];
   } else {
     const f = head(fs);
+    const elfRel = al_bool((mrel1 === null));
     const hasLine = al_bool((al_at(f, 5n) > 0n));
     const ps = ((al_truthy(hasLine) && mapp(pm)) ? (pm.get(al_at(f, 0n)) ?? null) : null);
     const vs = ((al_truthy(hasLine) && mapp(vm)) ? (vm.get(al_at(f, 0n)) ?? null) : null);
     const inls = ((al_truthy(hasLine) && mapp(inlm)) ? (inlm.get(al_at(f, 0n)) ?? null) : null);
-    const lp = al_wrap((al_wrap((2n + al_len(al_at(f, 2n)))) + (
+    const lp = al_wrap((5n + (
       al_truthy(hasLine)
         ? al_wrap((al_len(xaDwUleb(al_at(f, 4n))) + al_len(xaDwUleb(al_at(f, 5n)))))
         : 0n
     )));
     const r0 = cons(
       (
-        (mrel1 === null)
+        al_truthy(elfRel)
           ? [al_wrap((pos + lp)), 1n, sym("text"), al_at(f, 0n)]
           : cons(al_wrap((pos + lp)), mrel1)
       ),
       rel
     );
     if (((ps === null) && (vs === null) && (inls === null))) {
-      const die = xaDwSubprogramDie(f);
-      return xaDwoDies(tail(fs), pm, vm, inlm, tyMap, absMap, al_wrap((pos + al_len(die))), mrel1, cons(die, parts), r0);
+      const dr = xaDwSubprogramDie(f, st);
+      const die = head(dr);
+      const r1 = (
+        al_truthy(elfRel)
+          ? cons([al_wrap((pos + 1n)), 10n, sym("str"), xaDwoRd(die, 1n, 4n)], r0)
+          : r0
+      );
+      return xaDwoDies(tail(fs), pm, vm, inlm, tyMap, absMap, al_wrap((pos + al_len(die))), mrel1, tail(dr), cons(die, parts), r1);
     } else {
-      const elfRel = al_bool((mrel1 === null));
+      const sr = xaDwStrtabAdd(al_at(f, 2n), st);
       const hdr = xaDwJoin(
         [
           xaDwU8(4n),
-          xaDwCstr(al_at(f, 2n)),
+          xaDwU32(head(sr)),
           xaDwUleb(al_at(f, 4n)),
           xaDwUleb(al_at(f, 5n)),
           xaDwU64(al_at(f, 0n)),
@@ -410,44 +423,88 @@ function xaDwoDies(fs, pm, vm, inlm, tyMap, absMap, pos, mrel1, parts, rel) {
           xaDwU8(156n)
         ]
       );
+      const r1 = (al_truthy(elfRel) ? cons([al_wrap((pos + 1n)), 10n, sym("str"), head(sr)], r0) : r0);
       const p1 = al_wrap((pos + al_len(hdr)));
-      const pr = (
-        (ps === null)
-          ? cons("", r0)
-          : xaDwoParamDies(ps, (tyMap.get("val") ?? null), p1, elfRel, null, r0)
-      );
-      const p2 = al_wrap((p1 + al_len(head(pr))));
+      const pr = ((ps === null) ? ["", tail(sr), r1] : xaDwoParamDies(ps, tyMap, p1, elfRel, tail(sr), null, r1));
+      const p2 = al_wrap((p1 + al_len(al_at(pr, 0n))));
       const vs1 = ((vs === null) ? null : xaDwFilterVarBlocks(vs, xaDwInlRanges(inls, null), null));
       const vr = (
         (vs1 === null)
-          ? cons("", tail(pr))
-          : xaDwoVarDies(vs1, tyMap, p2, elfRel, mrel1, null, tail(pr))
+          ? ["", al_at(pr, 1n), al_at(pr, 2n)]
+          : xaDwoVarDies(vs1, tyMap, p2, elfRel, mrel1, al_at(pr, 1n), null, al_at(pr, 2n))
       );
-      const p3 = al_wrap((p2 + al_len(head(vr))));
-      const ir = ((inls === null) ? cons("", tail(vr)) : xaDwoInlDies(inls, absMap, p3, mrel1, null, tail(vr)));
-      const die = xaDwJoin([hdr, head(pr), head(vr), head(ir), xaDwU8(0n)]);
-      return xaDwoDies(tail(fs), pm, vm, inlm, tyMap, absMap, al_wrap((pos + al_len(die))), mrel1, cons(die, parts), tail(ir));
+      const p3 = al_wrap((p2 + al_len(al_at(vr, 0n))));
+      const ir = (
+        (inls === null)
+          ? cons("", al_at(vr, 2n))
+          : xaDwoInlDies(inls, absMap, p3, mrel1, null, al_at(vr, 2n))
+      );
+      const die = xaDwJoin([hdr, al_at(pr, 0n), al_at(vr, 0n), head(ir), xaDwU8(0n)]);
+      return xaDwoDies(tail(fs), pm, vm, inlm, tyMap, absMap, al_wrap((pos + al_len(die))), mrel1, al_at(vr, 1n), cons(die, parts), tail(ir));
     }
   }
 }
 
 /**
- * One compile unit at `.debug_info` offset `base`: `(bytes . relocs)`, with relocations for the abbreviation offset,
- * the CU base address, the range list, the line program, and optional params/locals/inlines (`uext`).
+ * One compile unit at `.debug_info` offset `base`, threading `.debug_str` builder `st`: returns `#(bytes st1 relocs)`,
+ * with relocations for the abbreviation offset, CU strings, CU base address, range list, line program, and optional
+ * params/locals/inlines/structs (`uext`).
  */
-function xaDwoCuInfo(fs, name, compDir, rangesOff, lineOff, base, uext) {
-  const pre = xaDwJoin([xaDwU8(1n), xaDwCstr(xaDwProducer()), xaDwU16(xaDwLang()), xaDwCstr(name), xaDwCstr(compDir)]);
-  const lowpc = al_wrap((al_wrap((base + 11n)) + al_len(pre)));
-  const cu = xaDwJoin([pre, xaDwU64(0n), xaDwU32(rangesOff), xaDwU32(lineOff)]);
+function xaDwoCuInfo(fs, name, compDir, rangesOff, lineOff, base, uext, st) {
+  const sp0 = xaDwStrtabAdd(xaDwProducer(), st);
+  const sp1 = xaDwStrtabAdd(name, tail(sp0));
+  const sp2 = xaDwStrtabAdd(compDir, tail(sp1));
+  const cuBase = al_wrap((base + 11n));
+  const lowpc = al_wrap((cuBase + 15n));
+  const cu = xaDwJoin(
+    [
+      xaDwU8(1n),
+      xaDwU32(head(sp0)),
+      xaDwU16(xaDwLang()),
+      xaDwU32(head(sp1)),
+      xaDwU32(head(sp2)),
+      xaDwU64(0n),
+      xaDwU32(rangesOff),
+      xaDwU32(lineOff)
+    ]
+  );
   const pm = (vecp(uext) ? al_at(uext, 0n) : null);
   const vm = (vecp(uext) ? al_at(uext, 1n) : null);
   const inlm = (vecp(uext) ? al_at(uext, 2n) : null);
   const lmap = (vecp(uext) ? al_at(uext, 3n) : null);
-  const off0 = al_wrap((al_wrap((base + 11n)) + al_len(cu)));
+  const structs = ((vecp(uext) && (al_len(uext) > 6n)) ? al_at(uext, 6n) : null);
+  const off0 = al_wrap((cuBase + al_len(cu)));
   const cuOff0 = al_wrap((11n + al_len(cu)));
-  const needBt = ((mapp(pm) && al_bool((al_len(pm) > 0n))) || (mapp(vm) && al_bool((al_len(vm) > 0n))));
-  const bt = (al_truthy(needBt) ? xaDwBaseTypes(cuOff0) : cons("", new Map()));
-  const cuOff1 = al_wrap((cuOff0 + al_len(head(bt))));
+  const needBt = (
+    al_bool((!(structs === null))) ||
+    ((mapp(pm) && al_bool((al_len(pm) > 0n))) || (mapp(vm) && al_bool((al_len(vm) > 0n))))
+  );
+  const bt = (
+    al_truthy(needBt)
+      ? xaDwBaseTypesSt(cuOff0, off0, tail(sp2), true, null)
+      : ["", new Map(), tail(sp2), null]
+  );
+  const btLen = al_len(al_at(bt, 0n));
+  const cuOff1 = al_wrap((cuOff0 + btLen));
+  const off1 = al_wrap((off0 + btLen));
+  const stTy = (
+    (structs === null)
+      ? ["", al_at(bt, 1n), al_at(bt, 2n), al_at(bt, 3n)]
+      : xaDwStructTypesSt(
+        structs,
+        al_at(bt, 1n),
+        cuOff1,
+        off1,
+        8n,
+        al_at(bt, 2n),
+        true,
+        al_at(bt, 3n),
+        null
+      )
+  );
+  const stLen = al_len(al_at(stTy, 0n));
+  const cuOff2 = al_wrap((cuOff1 + stLen));
+  const off2 = al_wrap((off1 + stLen));
   const callees = (
     (mapp(inlm) && (al_len(inlm) > 0n))
       ? xaDwAllInlCallees(xaDwcIsort(mapKeys(inlm)), inlm, new Map(), null)
@@ -455,29 +512,50 @@ function xaDwoCuInfo(fs, name, compDir, rangesOff, lineOff, base, uext) {
   );
   const ab = (
     (callees === null)
-      ? cons("", new Map())
-      : xaDwAbstractSubs(callees, lmap, cuOff1, null, new Map())
+      ? ["", new Map(), al_at(stTy, 2n), al_at(stTy, 3n)]
+      : xaDwAbstractSubsSt(
+        callees,
+        lmap,
+        cuOff2,
+        off2,
+        al_at(stTy, 2n),
+        true,
+        al_at(stTy, 3n),
+        null,
+        new Map()
+      )
   );
-  const dies = xaDwoDies(fs, pm, vm, inlm, tail(bt), tail(ab), al_wrap((off0 + al_wrap((al_len(head(bt)) + al_len(head(ab)))))), null, null, null);
-  const body = xaDwJoin(cons(cu, cons(head(bt), cons(head(ab), append(head(dies), [xaDwU8(0n)])))));
-  const hdr = xaDwJoin([xaDwU16(4n), xaDwU32(0n), xaDwU8(8n)]);
-  return cons(
-    xaDwJoin([xaDwU32(al_wrap((al_len(hdr) + al_len(body)))), hdr, body]),
-    append(
-      [
-        [al_wrap((base + 6n)), 10n, sym("abbrev"), 0n],
-        [lowpc, 1n, sym("text"), 0n],
-        [al_wrap((lowpc + 8n)), 10n, sym("ranges"), rangesOff],
-        [al_wrap((lowpc + 12n)), 10n, sym("line"), lineOff]
-      ],
-      tail(dies)
+  const dies = xaDwoDies(fs, pm, vm, inlm, al_at(stTy, 1n), al_at(ab, 1n), al_wrap((off2 + al_len(al_at(ab, 0n)))), null, al_at(ab, 2n), null, al_at(ab, 3n));
+  const body = xaDwJoin(
+    cons(
+      cu,
+      cons(
+        al_at(bt, 0n),
+        cons(al_at(stTy, 0n), cons(al_at(ab, 0n), append(al_at(dies, 0n), [xaDwU8(0n)])))
+      )
     )
   );
+  const hdr = xaDwJoin([xaDwU16(4n), xaDwU32(0n), xaDwU8(8n)]);
+  const headRels = [
+    [al_wrap((base + 6n)), 10n, sym("abbrev"), 0n],
+    [al_wrap((cuBase + 1n)), 10n, sym("str"), head(sp0)],
+    [al_wrap((cuBase + 7n)), 10n, sym("str"), head(sp1)],
+    [al_wrap((cuBase + 11n)), 10n, sym("str"), head(sp2)],
+    [lowpc, 1n, sym("text"), 0n],
+    [al_wrap((lowpc + 8n)), 10n, sym("ranges"), rangesOff],
+    [al_wrap((lowpc + 12n)), 10n, sym("line"), lineOff]
+  ];
+  return [
+    xaDwJoin([xaDwU32(al_wrap((al_len(hdr) + al_len(body)))), hdr, body]),
+    al_at(dies, 1n),
+    append(headRels, al_at(dies, 2n))
+  ];
 }
 
-/** One compile unit at `.debug_info` offset `base` with optional parameter map `pm` (used by COFF DWARF emitter). */
+/** One compile unit at `.debug_info` offset `base` with optional parameter map `pm`. */
 function xaDwoCuInfoPm(fs, name, compDir, rangesOff, lineOff, base, pm) {
-  return xaDwoCuInfo(fs, name, compDir, rangesOff, lineOff, base, ((pm === null) ? null : [pm, null, null, null]));
+  const r = xaDwoCuInfo(fs, name, compDir, rangesOff, lineOff, base, ((pm === null) ? null : [pm, null, null, null, "", null, null]), xaDwStrtabNew());
+  return cons(al_at(r, 0n), al_at(r, 2n));
 }
 
 /**
@@ -579,21 +657,23 @@ function xaDwoDebugSections(ufs, uss, uext, usrcs, rfs, rsrcs, compDir, rtCompDi
   const uRuns = xaDwoRelRuns(ufs);
   const rRuns = xaDwoRelRuns(rfs);
   const rg1 = xaDwRanges(uRuns, null);
-  const i1 = xaDwoCuInfo(ufs, ((usrcs === null) ? "<unknown>" : head(usrcs)), compDir, 0n, 0n, 0n, uext);
-  const i1b = xaDwoBytes(i1);
-  const i2 = xaDwoCuInfo(rfs, "<alien-runtime>", rtCompDir, al_len(rg1), al_len(l1b), al_len(i1b), null);
+  const i1 = xaDwoCuInfo(ufs, ((usrcs === null) ? "<unknown>" : head(usrcs)), compDir, 0n, 0n, 0n, uext, xaDwStrtabNew());
+  const i1b = al_at(i1, 0n);
+  const i2 = xaDwoCuInfo(rfs, "<alien-runtime>", rtCompDir, al_len(rg1), al_len(l1b), al_len(i1b), null, al_at(i1, 1n));
+  const irels = append(al_at(i1, 2n), al_at(i2, 2n));
   const a1 = xaDwoAranges(xaDwRuns(ufs, 0n, null, null), 0n, 0n);
   const a1b = xaDwoBytes(a1);
   const a2 = xaDwoAranges(xaDwRuns(rfs, 0n, null, null), al_len(i1b), al_len(a1b));
   return [
-    xaDwoZero((i1b + xaDwoBytes(i2)), append(tail(i1), tail(i2))),
-    append(tail(i1), tail(i2)),
+    xaDwoZero((i1b + al_at(i2, 0n)), irels),
+    irels,
     xaDwoZero((l1b + xaDwoBytes(l2)), append(tail(l1), tail(l2))),
     append(tail(l1), tail(l2)),
     (rg1 + xaDwRanges(rRuns, null)),
     xaDwoZero((a1b + xaDwoBytes(a2)), append(tail(a1), tail(a2))),
     append(tail(a1), tail(a2)),
-    (vecp(uext) ? al_at(uext, 4n) : "")
+    (vecp(uext) ? al_at(uext, 4n) : ""),
+    xaDwStrtabBytes(al_at(i2, 1n))
   ];
 }
 
@@ -638,7 +718,7 @@ function xaDwoSymIndex(i) {
   } else if ((i < 4n)) {
     return al_wrap((i + 1n));
   } else {
-    return al_wrap((i + 7n));
+    return al_wrap((i + 8n));
   }
 }
 
@@ -656,8 +736,10 @@ function xaDwoTargetSym(k) {
     return 8n;
   } else if (al_eq(k, sym("frame"))) {
     return 9n;
-  } else {
+  } else if (al_eq(k, sym("loc"))) {
     return 10n;
+  } else {
+    return 11n;
   }
 }
 
@@ -718,8 +800,8 @@ function xaDwoNewName(s, recs) {
 
 /**
  * New `.symtab` and `.strtab`: the null symbol, an STT_FILE symbol named `file`, the three section symbols, the
- * six debug section symbols, then the object's other symbols (local `xfn_*` functions renamed). Names are
- * appended to the original `.strtab`.
+ * seven debug section symbols (including `.debug_str`), then the object's other symbols (local `xfn_*` functions
+ * renamed). Names are appended to the original `.strtab`.
  */
 function xaDwoSymtab(st, strs, syms, recs, file) {
   const sec = ((shndx) => {
@@ -736,7 +818,8 @@ function xaDwoSymtab(st, strs, syms, recs, file) {
       sec(13n),
       sec(15n),
       sec(18n),
-      sec(20n)
+      sec(20n),
+      sec(21n)
     ]
   );
   const spos = al_wrap((al_wrap((al_len(strs) + al_len(file))) + 1n));
@@ -800,7 +883,7 @@ function xaDwoSections(b, hs, names, dw, frames, frel, symtab, a64) {
     xaDwoKeep(h(3n), ".bss", null),
     xaDwoKeep(h(4n), ".rela.text", xaDwoShiftRela(d(4n), 0n, null)),
     xaDwoKeep(h(5n), ".rela.data", xaDwoShiftRela(d(5n), 0n, null)),
-    xaDwSec(".symtab", 2n, 0n, 0n, 0n, 0n, 7n, al_wrap((al_at(h(6n), 7n) + 7n)), 8n, 24n, head(symtab)),
+    xaDwSec(".symtab", 2n, 0n, 0n, 0n, 0n, 7n, al_wrap((al_at(h(6n), 7n) + 8n)), 8n, 24n, head(symtab)),
     xaDwSec(".strtab", 3n, 0n, 0n, 0n, 0n, 0n, 0n, 1n, 0n, tail(symtab)),
     xaDwSec(".shstrtab", 3n, 0n, 0n, 0n, 0n, 0n, 0n, 1n, 0n, ""),
     xaDwoKeep(h(9n), ".note.GNU-stack", ""),
@@ -850,7 +933,8 @@ function xaDwoSections(b, hs, names, dw, frames, frel, symtab, a64) {
     ),
     xaDwSec(".debug_frame", 1n, 0n, 0n, 0n, 0n, 0n, 0n, 8n, 0n, frames),
     xaDwSec(".rela.debug_frame", 4n, 64n, 0n, 0n, 0n, 6n, 18n, 8n, 24n, xaDwoRela(frel, null, a64)),
-    xaDwSec(".debug_loc", 1n, 0n, 0n, 0n, 0n, 0n, 0n, 1n, 0n, al_at(dw, 7n))
+    xaDwSec(".debug_loc", 1n, 0n, 0n, 0n, 0n, 0n, 0n, 1n, 0n, al_at(dw, 7n)),
+    xaDwSec(".debug_str", 1n, 48n, 0n, 0n, 0n, 0n, 0n, 1n, 1n, al_at(dw, 8n))
   ];
 }
 
@@ -898,12 +982,16 @@ function xaDwPatchEhdrN(h, shoff, shnum, shstrndx) {
 }
 
 /**
- * Build `uext` (`#(pm vm inlm lmap loc-bytes loc-rels)`) and statement rows `uss` for an object when `extra`
- * (`#(tbl dctx funs ftypes)`) is provided; returns `(uss . uext)`.
+ * Build `uext` (`#(pm vm inlm lmap loc-bytes loc-rels structs)`) and statement rows `uss` for an object when
+ * `extra` (`#(tbl dctx funs ftypes)`) is provided; returns `(uss . uext)`.
  */
-function xaDwoBuildExtra(ufs, text, sc, extra, a64, rel1) {
+function xaDwoBuildExtra(ufs, text, sc, extra, a64, rel1, structs) {
   if ((!vecp(extra))) {
-    return cons(null, null);
+    if ((structs === null)) {
+      return cons(null, null);
+    } else {
+      return cons(null, [new Map(), new Map(), new Map(), al_at(sc, 0n), "", null, structs]);
+    }
   } else {
     const tbl = al_at(extra, 0n);
     const dctx = al_at(extra, 1n);
@@ -937,7 +1025,10 @@ function xaDwoBuildExtra(ufs, text, sc, extra, a64, rel1) {
       null,
       null
     );
-    return cons(uss, [al_at(va, 0n), al_at(va, 1n), inlm, al_at(sc, 0n), al_at(va, 2n), al_at(va, 3n)]);
+    return cons(
+      uss,
+      [al_at(va, 0n), al_at(va, 1n), inlm, al_at(sc, 0n), al_at(va, 2n), al_at(va, 3n), structs]
+    );
   }
 }
 
@@ -996,7 +1087,7 @@ function xaDwoAddChecked(b, hs, dbg, a64, extra) {
   const frel = xaDwoFrameRel(al_at(fr, 3n), null);
   const disp = xaDwDisplay(dbg);
   const ufs = xaDwFilterUser(fs, true, null);
-  const ex = xaDwoBuildExtra(ufs, text, sc, extra, a64, null);
+  const ex = xaDwoBuildExtra(ufs, text, sc, extra, a64, null, xaDwScanStructs(usrcs));
   const dw = xaDwoDebugSections(ufs, head(ex), tail(ex), al_at(disp, 1n), xaDwFilterUser(fs, null, null), append(al_at(disp, 3n), ["<alien-runtime>"]), al_at(disp, 0n), al_at(disp, 2n));
   return xaDwoAssemble(al_sub(b, 0n, 64n), xaDwoSections(b, hs, null, dw, xaDwoZero(al_at(fr, 0n), frel), frel, xaDwoSymtab(st, strs, syms, xaDwoRecMap(fs, new Map()), ((al_at(disp, 1n) === null) ? "<unknown>" : head(al_at(disp, 1n)))), a64));
 }
@@ -1110,17 +1201,20 @@ function xaDwoMSymtabLmap(syms, m) {
 }
 
 /**
- * One Mach-O compile unit at `__debug_info` offset `base`: `(bytes . relocs)`. Cross-section offsets are in-place;
- * CU `DW_AT_low_pc` is unrelocated 0 (base 0 for `__debug_ranges` and `__debug_loc`).
+ * One Mach-O compile unit at `__debug_info` offset `base`, threading `.debug_str` builder `st`: returns
+ * `#(bytes st1 relocs)`. Cross-section offsets are in-place; CU `DW_AT_low_pc` is unrelocated 0.
  */
-function xaDwoMCuInfo(fs, name, compDir, rangesOff, lineOff, base, rel1, uext) {
+function xaDwoMCuInfo(fs, name, compDir, rangesOff, lineOff, base, rel1, uext, st) {
+  const sp0 = xaDwStrtabAdd(xaDwProducer(), st);
+  const sp1 = xaDwStrtabAdd(name, tail(sp0));
+  const sp2 = xaDwStrtabAdd(compDir, tail(sp1));
   const cu = xaDwJoin(
     [
       xaDwU8(1n),
-      xaDwCstr(xaDwProducer()),
+      xaDwU32(head(sp0)),
       xaDwU16(xaDwLang()),
-      xaDwCstr(name),
-      xaDwCstr(compDir),
+      xaDwU32(head(sp1)),
+      xaDwU32(head(sp2)),
       xaDwU64(0n),
       xaDwU32(rangesOff),
       xaDwU32(lineOff)
@@ -1130,10 +1224,24 @@ function xaDwoMCuInfo(fs, name, compDir, rangesOff, lineOff, base, rel1, uext) {
   const vm = (vecp(uext) ? al_at(uext, 1n) : null);
   const inlm = (vecp(uext) ? al_at(uext, 2n) : null);
   const lmap = (vecp(uext) ? al_at(uext, 3n) : null);
+  const structs = ((vecp(uext) && (al_len(uext) > 6n)) ? al_at(uext, 6n) : null);
   const cuOff0 = al_wrap((11n + al_len(cu)));
-  const needBt = ((mapp(pm) && al_bool((al_len(pm) > 0n))) || (mapp(vm) && al_bool((al_len(vm) > 0n))));
-  const bt = (al_truthy(needBt) ? xaDwBaseTypes(cuOff0) : cons("", new Map()));
-  const cuOff1 = al_wrap((cuOff0 + al_len(head(bt))));
+  const needBt = (
+    al_bool((!(structs === null))) ||
+    ((mapp(pm) && al_bool((al_len(pm) > 0n))) || (mapp(vm) && al_bool((al_len(vm) > 0n))))
+  );
+  const bt = (
+    al_truthy(needBt)
+      ? xaDwBaseTypesSt(cuOff0, 0n, tail(sp2), null, null)
+      : ["", new Map(), tail(sp2), null]
+  );
+  const cuOff1 = al_wrap((cuOff0 + al_len(al_at(bt, 0n))));
+  const stTy = (
+    (structs === null)
+      ? ["", al_at(bt, 1n), al_at(bt, 2n), null]
+      : xaDwStructTypesSt(structs, al_at(bt, 1n), cuOff1, 0n, 8n, al_at(bt, 2n), null, null, null)
+  );
+  const cuOff2 = al_wrap((cuOff1 + al_len(al_at(stTy, 0n))));
   const callees = (
     (mapp(inlm) && (al_len(inlm) > 0n))
       ? xaDwAllInlCallees(xaDwcIsort(mapKeys(inlm)), inlm, new Map(), null)
@@ -1141,13 +1249,25 @@ function xaDwoMCuInfo(fs, name, compDir, rangesOff, lineOff, base, rel1, uext) {
   );
   const ab = (
     (callees === null)
-      ? cons("", new Map())
-      : xaDwAbstractSubs(callees, lmap, cuOff1, null, new Map())
+      ? ["", new Map(), al_at(stTy, 2n), null]
+      : xaDwAbstractSubsSt(callees, lmap, cuOff2, 0n, al_at(stTy, 2n), null, null, null, new Map())
   );
-  const dies = xaDwoDies(fs, pm, vm, inlm, tail(bt), tail(ab), al_wrap((base + al_wrap((cuOff1 + al_len(head(ab)))))), rel1, null, null);
-  const body = xaDwJoin(cons(cu, cons(head(bt), cons(head(ab), append(head(dies), [xaDwU8(0n)])))));
+  const dies = xaDwoDies(fs, pm, vm, inlm, al_at(stTy, 1n), al_at(ab, 1n), al_wrap((base + al_wrap((cuOff2 + al_len(al_at(ab, 0n)))))), rel1, al_at(ab, 2n), null, null);
+  const body = xaDwJoin(
+    cons(
+      cu,
+      cons(
+        al_at(bt, 0n),
+        cons(al_at(stTy, 0n), cons(al_at(ab, 0n), append(al_at(dies, 0n), [xaDwU8(0n)])))
+      )
+    )
+  );
   const hdr = xaDwJoin([xaDwU16(4n), xaDwU32(0n), xaDwU8(8n)]);
-  return cons(xaDwJoin([xaDwU32(al_wrap((al_len(hdr) + al_len(body)))), hdr, body]), tail(dies));
+  return [
+    xaDwJoin([xaDwU32(al_wrap((al_len(hdr) + al_len(body)))), hdr, body]),
+    al_at(dies, 1n),
+    al_at(dies, 2n)
+  ];
 }
 
 /** Mach-O line-program rows with section-relative `ARM64_RELOC_UNSIGNED` (`rel1`) and optional statement rows `ss`. */
@@ -1238,7 +1358,7 @@ function xaDwoMFrameRels(locs, rel1, acc) {
 
 /**
  * Build all Mach-O `__DWARF` sections and their `ARM64_RELOC_UNSIGNED` relocation lists:
- * `#(info info-rel line line-rel ranges ranges-rel aranges aranges-rel loc loc-rel)`.
+ * `#(info info-rel line line-rel ranges ranges-rel aranges aranges-rel loc loc-rel str)`.
  */
 function xaDwoMDebugSections(ufs, uss, uext, usrcs, rfs, rsrcs, compDir, rtCompDir, rel1) {
   const l1 = xaDwoMLine(ufs, usrcs, uss, 0n, rel1);
@@ -1249,15 +1369,15 @@ function xaDwoMDebugSections(ufs, uss, uext, usrcs, rfs, rsrcs, compDir, rtCompD
   const rg1 = xaDwoMRanges(uRuns, 0n, rel1, null, null);
   const rg1b = xaDwoBytes(rg1);
   const rg2 = xaDwoMRanges(rRuns, al_len(rg1b), rel1, null, null);
-  const i1 = xaDwoMCuInfo(ufs, ((usrcs === null) ? "<unknown>" : head(usrcs)), compDir, 0n, 0n, 0n, rel1, uext);
-  const i1b = xaDwoBytes(i1);
-  const i2 = xaDwoMCuInfo(rfs, "<alien-runtime>", rtCompDir, al_len(rg1b), al_len(l1b), al_len(i1b), rel1, null);
+  const i1 = xaDwoMCuInfo(ufs, ((usrcs === null) ? "<unknown>" : head(usrcs)), compDir, 0n, 0n, 0n, rel1, uext, xaDwStrtabNew());
+  const i1b = al_at(i1, 0n);
+  const i2 = xaDwoMCuInfo(rfs, "<alien-runtime>", rtCompDir, al_len(rg1b), al_len(l1b), al_len(i1b), rel1, null, al_at(i1, 1n));
   const a1 = xaDwoMAranges(uRuns, 0n, 0n, rel1);
   const a1b = xaDwoBytes(a1);
   const a2 = xaDwoMAranges(rRuns, al_len(i1b), al_len(a1b), rel1);
   return [
-    (i1b + xaDwoBytes(i2)),
-    append(tail(i1), tail(i2)),
+    (i1b + al_at(i2, 0n)),
+    append(al_at(i1, 2n), al_at(i2, 2n)),
     (l1b + xaDwoBytes(l2)),
     append(tail(l1), tail(l2)),
     (rg1b + xaDwoBytes(rg2)),
@@ -1265,7 +1385,8 @@ function xaDwoMDebugSections(ufs, uss, uext, usrcs, rfs, rsrcs, compDir, rtCompD
     (a1b + xaDwoBytes(a2)),
     append(tail(a1), tail(a2)),
     (vecp(uext) ? al_at(uext, 4n) : ""),
-    (vecp(uext) ? al_at(uext, 5n) : null)
+    (vecp(uext) ? al_at(uext, 5n) : null),
+    xaDwStrtabBytes(al_at(i2, 1n))
   ];
 }
 
@@ -1353,7 +1474,7 @@ function xaDwoMEncRel(rels) {
 }
 
 /**
- * Emit the 1040-byte Mach-O 64 header and load commands (`LC_SEGMENT_64` with 10 sections, `LC_BUILD_VERSION`,
+ * Emit the 1120-byte Mach-O 64 header and load commands (`LC_SEGMENT_64` with 11 sections, `LC_BUILD_VERSION`,
  * `LC_SYMTAB`, `LC_DYSYMTAB`, 8-byte pad).
  */
 function xaDwoMHeader(mhFlags, lcBver, lcDysym, vmsize, filesize, sects, symOff, nsyms, strOff, strSz) {
@@ -1364,22 +1485,22 @@ function xaDwoMHeader(mhFlags, lcBver, lcDysym, vmsize, filesize, sects, symOff,
     const __th_4 = xaMachoPushU32(0n, __th_3);
     const __th_5 = xaMachoPushU32(1n, __th_4);
     const __th_6 = xaMachoPushU32(4n, __th_5);
-    const __th_7 = xaMachoPushU32(1000n, __th_6);
+    const __th_7 = xaMachoPushU32(1080n, __th_6);
     const __th_8 = xaMachoPushU32(mhFlags, __th_7);
     return xaMachoPushU32(0n, __th_8);
   })();
   const a1 = (() => {
     const __th_1 = a0;
     const __th_2 = xaMachoPushU32(25n, __th_1);
-    const __th_3 = xaMachoPushU32(872n, __th_2);
+    const __th_3 = xaMachoPushU32(952n, __th_2);
     const __th_4 = xaMachoPushFixedStr("", 16n, __th_3);
     const __th_5 = xaMachoPushU64(0n, __th_4);
     const __th_6 = xaMachoPushU64(vmsize, __th_5);
-    const __th_7 = xaMachoPushU64(1040n, __th_6);
+    const __th_7 = xaMachoPushU64(1120n, __th_6);
     const __th_8 = xaMachoPushU64(filesize, __th_7);
     const __th_9 = xaMachoPushU32(7n, __th_8);
     const __th_10 = xaMachoPushU32(7n, __th_9);
-    const __th_11 = xaMachoPushU32(10n, __th_10);
+    const __th_11 = xaMachoPushU32(11n, __th_10);
     return xaMachoPushU32(0n, __th_11);
   })();
   const a2 = xaDwoMPushSects(sects, a1);
@@ -1403,7 +1524,7 @@ function xaDwoMHeader(mhFlags, lcBver, lcDysym, vmsize, filesize, sects, symOff,
   return bytesConcat([head_2, lcBver, symcmd, lcDysym, xaDwZeros(8n)]);
 }
 
-/** Push a list of 10 section descriptors `#(sect seg addr sz off align reloff nreloc flags)` onto byte accumulator `acc`. */
+/** Push a list of 11 section descriptors `#(sect seg addr sz off align reloff nreloc flags)` onto byte accumulator `acc`. */
 function xaDwoMPushSects(sects, acc) {
   if ((sects === null)) {
     return acc;
@@ -1425,9 +1546,10 @@ function xaDwoMPushSects(sects, acc) {
 }
 
 /**
- * Assemble the rewritten Mach-O 64 object with untouched `__text`/`__data` bytes, 7 `__DWARF` sections, relocations,
- * renamed `LC_SYMTAB` and `strtab`. `orig` carries `#(mh-flags lc-bver lc-dysym text data bss-addr bss-sz text-pad
- * data-addr trel-n trel-bytes drel-n drel-bytes)` and `dw` carries the 7 DWARF blobs + 6 encoded reloc pairs.
+ * Assemble the rewritten Mach-O 64 object with untouched `__text`/`__data` bytes, 8 `__DWARF` sections (including
+ * `__debug_str`), relocations, renamed `LC_SYMTAB` and `strtab`. `orig` carries `#(mh-flags lc-bver lc-dysym text
+ * data bss-addr bss-sz text-pad data-addr trel-n trel-bytes drel-n drel-bytes)` and `dw` carries the 8 DWARF blobs
+ * + 6 encoded reloc pairs.
  */
 function xaDwoMAssemble(orig, dw, symList) {
   const text = al_at(orig, 3n);
@@ -1436,7 +1558,7 @@ function xaDwoMAssemble(orig, dw, symList) {
   const dataSz = al_len(data);
   const dataAddr = al_at(orig, 8n);
   const textPad = al_at(orig, 7n);
-  const dataOff = al_wrap((1040n + dataAddr));
+  const dataOff = al_wrap((1120n + dataAddr));
   const bssAddr = al_at(orig, 5n);
   const bssSz = al_at(orig, 6n);
   const ab = al_at(dw, 0n);
@@ -1446,10 +1568,11 @@ function xaDwoMAssemble(orig, dw, symList) {
   const ar = al_at(dw, 4n);
   const fr = al_at(dw, 5n);
   const lc = al_at(dw, 6n);
+  const dstr = al_at(dw, 13n);
   const afterData = al_wrap((dataOff + dataSz));
   const d0Off = xaMachoAlignUp(afterData, 8n);
   const d0Pad = al_wrap((d0Off - afterData));
-  const d0Addr = al_wrap((d0Off - 1040n));
+  const d0Addr = al_wrap((d0Off - 1120n));
   const abOff = d0Off;
   const abAddr = d0Addr;
   const inOff = al_wrap((abOff + al_len(ab)));
@@ -1467,12 +1590,14 @@ function xaDwoMAssemble(orig, dw, symList) {
   const frAddr = xaMachoAlignUp(arEndAddr, 8n);
   const lcOff = al_wrap((frOff + al_len(fr)));
   const lcAddr = al_wrap((frAddr + al_len(fr)));
-  const lcEndOff = al_wrap((lcOff + al_len(lc)));
-  const newBssAddr = xaMachoAlignUp(al_wrap((lcAddr + al_len(lc))), 16n);
+  const dsOff = al_wrap((lcOff + al_len(lc)));
+  const dsAddr = al_wrap((lcAddr + al_len(lc)));
+  const dsEndOff = al_wrap((dsOff + al_len(dstr)));
+  const newBssAddr = xaMachoAlignUp(al_wrap((dsAddr + al_len(dstr))), 16n);
   const vmsize = al_wrap((newBssAddr + bssSz));
-  const filesize = al_wrap((lcEndOff - 1040n));
-  const rel0 = xaMachoAlignUp(lcEndOff, 8n);
-  const rel0Pad = al_wrap((rel0 - lcEndOff));
+  const filesize = al_wrap((dsEndOff - 1120n));
+  const rel0 = xaMachoAlignUp(dsEndOff, 8n);
+  const rel0Pad = al_wrap((rel0 - dsEndOff));
   const tn = al_at(orig, 9n);
   const tb = al_at(orig, 10n);
   const dn = al_at(orig, 11n);
@@ -1506,7 +1631,7 @@ function xaDwoMAssemble(orig, dw, symList) {
   const strOff = al_wrap((symOff + al_wrap((nsyms * 16n))));
   const stRes = xaMachoBuildStrtab(symList2, 1n, [bytesByte(0n)], null);
   const sects = [
-    ["__text", "__TEXT", 0n, textSz, 1040n, 4n, trelOff, tn, 2147484672n],
+    ["__text", "__TEXT", 0n, textSz, 1120n, 4n, trelOff, tn, 2147484672n],
     ["__data", "__DATA", dataAddr, dataSz, dataOff, 4n, drelOff, dn, 0n],
     ["__bss", "__DATA", newBssAddr, bssSz, 0n, 4n, 0n, 0n, 1n],
     ["__debug_abbrev", "__DWARF", abAddr, al_len(ab), abOff, 0n, 0n, 0n, 33554432n],
@@ -1515,7 +1640,8 @@ function xaDwoMAssemble(orig, dw, symList) {
     ["__debug_ranges", "__DWARF", rgAddr, al_len(rg), rgOff, 0n, rgrelOff, head(rgR), 33554432n],
     ["__debug_aranges", "__DWARF", arAddr, al_len(ar), arOff, 0n, arelOff, head(arR), 33554432n],
     ["__debug_frame", "__DWARF", frAddr, al_len(fr), frOff, 3n, frelOff, head(frR), 33554432n],
-    ["__debug_loc", "__DWARF", lcAddr, al_len(lc), lcOff, 0n, lcrelOff, head(lcR), 33554432n]
+    ["__debug_loc", "__DWARF", lcAddr, al_len(lc), lcOff, 0n, lcrelOff, head(lcR), 33554432n],
+    ["__debug_str", "__DWARF", dsAddr, al_len(dstr), dsOff, 0n, 0n, 0n, 33554432n]
   ];
   const hdr = xaDwoMHeader(al_at(orig, 0n), al_at(orig, 1n), al_at(orig, 2n), vmsize, filesize, sects, symOff, nsyms, strOff, nth(0n, stRes));
   return bytesConcat(
@@ -1533,6 +1659,7 @@ function xaDwoMAssemble(orig, dw, symList) {
       xaDwZeros(frPad),
       fr,
       lc,
+      dstr,
       xaDwZeros(rel0Pad),
       tb,
       db,
@@ -1602,7 +1729,7 @@ function xaDwarfObjMachoAddExt(b, dbg, symInfo, extra) {
     const frels = xaDwoMFrameRels(al_at(fr0, 3n), rel1, null);
     const disp = xaDwDisplay(dbg);
     const ufs = xaDwFilterUser(fs, true, null);
-    const ex = xaDwoBuildExtra(ufs, text, sc, extra, true, rel1);
+    const ex = xaDwoBuildExtra(ufs, text, sc, extra, true, rel1, xaDwScanStructs(usrcs));
     const dw0 = xaDwoMDebugSections(ufs, head(ex), tail(ex), al_at(disp, 1n), xaDwFilterUser(fs, null, null), append(al_at(disp, 3n), ["<alien-runtime>"]), al_at(disp, 0n), al_at(disp, 2n), rel1);
     const nAnc = (pairp(symInfo) ? al_wrap((nLoc - xaListLen(head(symInfo)))) : -1n);
     const rmap = (
@@ -1639,7 +1766,8 @@ function xaDwarfObjMachoAddExt(b, dbg, symInfo, extra) {
       xaDwoMEncRel(al_at(dw0, 5n)),
       xaDwoMEncRel(al_at(dw0, 7n)),
       xaDwoMEncRel(frels),
-      xaDwoMEncRel(al_at(dw0, 9n))
+      xaDwoMEncRel(al_at(dw0, 9n)),
+      al_at(dw0, 10n)
     ];
     return xaDwoMAssemble(orig, dw, symList);
   }
@@ -1719,8 +1847,9 @@ function xaDwarfObjAddFile(path, dbg) {
 }
 
 /**
- * After `xa-compile-air-obj-cli` wrote `out-obj`: supported targets (`x86-64-linux`, `aarch64-linux`, and Apple
- * Silicon Mach-O 64) already receive full DWARF in `xa-obj-finish-*`; unsupported targets fail closed here.
+ * After `xa-compile-air-obj-cli` wrote `out-obj`: supported targets (`x86-64-linux`, `aarch64-linux`,
+ * `x86-64-linux-android`, `aarch64-linux-android`, and Apple Silicon Mach-O 64) already receive full DWARF in
+ * `xa-obj-finish-*`; unsupported targets fail closed here.
  */
 /** @caps (!fs !try) */
 function xaDwarfObjCliPost(opts, outObj) {
@@ -1729,7 +1858,9 @@ function xaDwarfObjCliPost(opts, outObj) {
     return 0n;
   } else if ((al_truthy(xaDwoAppleTargetP(tgt)) ||
     al_equal(tgt, "x86-64-linux") ||
-    al_equal(tgt, "aarch64-linux"))) {
+    al_equal(tgt, "aarch64-linux") ||
+    al_equal(tgt, "x86-64-linux-android") ||
+    al_equal(tgt, "aarch64-linux-android"))) {
     return 0n;
   } else {
     throw new Error(("-g: debug info is not supported for --target " + al_str(tgt) + " yet"));

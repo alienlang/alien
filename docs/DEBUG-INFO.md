@@ -1,16 +1,18 @@
 # Debug Info (`alien -g`): DWARF Lines, CFI, Parameters & Symbols
 
-`alien -g` (long form `--debug-info`) makes x86-64 Linux, AArch64 Linux (static ELF, `--out-obj` objects and
-`--link-*` builds), Apple Silicon Mach-O 64 (`aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`
-`--out-obj` objects and `--link-staticlib` archives), Windows x64 PE/COFF (`x86-64-pc-windows-msvc` `--out-obj`
-objects and `--link-staticlib` archives), and WebAssembly (`wasm32-web`, `wasm32-wasi`,
-`wasm32-unknown-unknown` `--out-obj` `.wasm` modules) debuggable and profilable with standard tools. On native Linux,
-Apple Silicon, and Windows x64 targets, `gdb` and `lldb` break on functions and lines, step a function statement by
-statement with `next`/`step`, show parameters with `info args`, and unwind through Alien frames; `addr2line` maps
-addresses to functions and source lines; and `perf report --sort srcline` attributes hot-loop samples to exact source
-lines. On WebAssembly targets, `-g` appends DWARF 4 custom sections (`.debug_abbrev`, `.debug_info`, `.debug_line`,
-`.debug_str`) with 32-bit `Code`-section-relative instruction-boundary PCs for user functions, consumed by
-`llvm-dwarfdump` and WebAssembly DWARF debuggers (browser DevTools, `wasmtime`).
+`alien -g` (long form `--debug-info`) makes all 10 Alien targets debuggable and profilable with standard tools:
+x86-64 Linux, AArch64 Linux (static ELF, `--out-obj` objects and `--link-*` builds), Android ELF64
+(`aarch64-linux-android`, `x86-64-linux-android` `--out-obj` objects and `--link-staticlib` archives), Apple Silicon
+Mach-O 64 (`aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim` `--out-obj` objects and
+`--link-staticlib` archives), Windows x64 PE/COFF (`x86-64-pc-windows-msvc` `--out-obj` objects and `--link-staticlib`
+archives), and WebAssembly (`wasm32-web`, `wasm32-wasi`, `wasm32-unknown-unknown` `--out-obj` `.wasm` modules). On
+native Linux, Android, Apple Silicon, and Windows x64 targets, `gdb` and `lldb` break on functions and lines, step a
+function statement by statement with `next`/`step`, inspect parameters, locals, compound struct/ADT types, and inlined
+frames, and unwind through Alien frames; `addr2line` maps addresses to functions and source lines; and
+`perf report --sort srcline` attributes hot-loop samples to exact source lines. On WebAssembly targets, `-g` appends
+DWARF 4 custom sections (`.debug_abbrev`, `.debug_info`, `.debug_line`, `.debug_str`) with 32-bit `Code`-section-relative
+instruction-boundary PCs, formal parameters and locals via `DW_OP_WASM_location`, inlined subroutines, and compound
+struct/ADT type DIEs, consumed by `llvm-dwarfdump` and WebAssembly DWARF debuggers (browser DevTools, `wasmtime`, `lldb`).
 Without `-g` nothing changes: the compiler output is byte-identical to a build that never heard of `-g`, and a `-g`
 build loads exactly the bytes of the plain build.
 
@@ -44,7 +46,7 @@ The loaded image is left exactly as an ordinary build produces it. Only four ELF
 `e_shentsize`, `e_shnum`, `e_shstrndx`), and non-allocated sections are appended after the last loaded byte:
 
 - **`.text`, `.data`, `.bss`:** Headers over the existing code, data and zero-fill regions (no bytes added; on AArch64 `.data` sits at the data segment's 64 KiB-congruent address).
-- **`.debug_info`, `.debug_abbrev`:** DWARF 4, two compile units: the program (named after its main source) and `<alien-runtime>`. Each holds one `DW_TAG_subprogram` per function (name, `low_pc`/`high_pc`, and `decl_file`/`decl_line` when known) and covers exactly its functions through `DW_AT_ranges`. On both x86-64 and AArch64 static ELFs, a program function's parameters are `DW_TAG_formal_parameter` children of type `aln_value` ([section 5](#5-formal-parameters)).
+- **`.debug_info`, `.debug_abbrev`, `.debug_str`:** DWARF 4, two compile units: the program (named after its main source) and `<alien-runtime>`, sharing a deduplicated `.debug_str` table via `DW_FORM_strp`. Each holds one `DW_TAG_subprogram` per function (name, `low_pc`/`high_pc`, and `decl_file`/`decl_line` when known) and covers exactly its functions through `DW_AT_ranges`. Program CUs emit base types (`aln_value`, `i64`, `f64`, `b1`), compound `DW_TAG_structure_type` + `DW_TAG_member` + `DW_TAG_pointer_type` DIEs for declared `defstruct`/`struct` and `data` ADT types matching Alien's exact heap layout, formal parameters, local variables, lexical blocks, and nested inlined subroutines ([section 5](#5-formal-parameters)).
 - **`.debug_line`:** One DWARF 4 line program per compile unit: a row at every function entry (its definition line) and, on x86-64 and AArch64 static ELFs, a row wherever the code moves to another source line inside a function ([section 2](#2-statement-level-lines)); one sequence per contiguous run of functions.
 - **`.debug_loc`:** Location lists of the parameters (x86-64 and AArch64 static ELFs).
 - **`.debug_ranges`, `.debug_aranges`:** Address ranges of each compile unit.
@@ -246,7 +248,14 @@ arrive there with other values, such as a self-tail-call loop's back edge), at t
 fall-through, or at an undecodable byte. Each parameter's `.debug_loc` list covers exactly that region, register by
 register. The location expression shows fixnums untagged: `DW_OP_breg<r> 0; dup; lit7; and; bra +2; lit3; shra;
 stack_value`, so a word whose low three bits are clear prints as `word >> 3` and any other value as the raw tagged
-word.
+word. Parameters typed as a declared `defstruct`/`struct` or `data` ADT receive a `DW_TAG_pointer_type` pointing to
+the corresponding `DW_TAG_structure_type`, with a pointer-untagging location expression (`DW_OP_breg<r> 0; lit7; not;
+and; stack_value`, or `DW_OP_fbreg off; deref; lit7; not; and; stack_value` for frame slots) that strips the 3-bit low
+heap tag so `gdb` `p *p` dereferences the live heap object directly:
+
+- **Unboxed all-`i64` and all-`f64` structs:** Non-generic structs with 1 to 6 fields where every field is `i64`/`fixnum` (subtag 152) or every field is `f64`/`float` (subtag 120) store raw unboxed fields starting at byte offset 16 (stride 8, `byte_size = 16 + 8 * nf`, after the 8-byte GC header and 8-byte tag symbol).
+- **Boxed and mixed structs:** All other structs (mixed field types, generic structs, empty structs, or structs with more than 6 fields) use `vec` layout with 8-byte tagged `aln_value` fields starting at byte offset 24 (`byte_size = 24 + 8 * nf`, after the GC header, length word, and slot-0 tag symbol).
+- **ADT `data` types and variants:** Backed by `vec` layout with `_tag` (`aln_value`) at byte offset 16 and `aln_value` payload fields starting at byte offset 24 (`byte_size = 24 + 8 * nf`). On Wasm32, compound struct/ADT DIEs are emitted in the CU while formal parameters stay typed `aln_value` (or `f64`) to match the 64-bit Wasm local width.
 
 gdb stops at a function's first instruction (it does no prologue skipping for an unknown producer), so
 `break f` then `info args` or `print x` shows the arguments; outside the proven region gdb says `<optimized out>`
@@ -283,7 +292,7 @@ inlined frames and `info locals` / `frame variable` prints live local values.
 writer produced, dispatching automatically on the magic bytes (`0x7F "ELF"` for x86-64/AArch64 ELF64 or `0xFEEDFACF`
 for Apple Silicon ARM64 Mach-O 64), so object code generation is untouched as well:
 
-- **ELF64 relocatable objects (`x86-64-linux`, `aarch64-linux`)**:
+- **ELF64 relocatable objects (`x86-64-linux`, `aarch64-linux`, `x86-64-linux-android`, `aarch64-linux-android`)**:
   - **Function model from the object itself**: function symbols of `.text` give the boundaries; `xfn_<fid>` labels are
     named through the `xen_<fid>` name strings in `.data`, lifted lambdas through their `xclo_lam_*` closure labels,
     and the source scanner supplies the lines exactly as for static ELF.
@@ -305,11 +314,12 @@ for Apple Silicon ARM64 Mach-O 64), so object code generation is untouched as we
     and `objdump` see real function sizes; x86-64 symbols already carry exact sizes and `.L*` block labels stay unsized.
 - **Apple Silicon Mach-O 64 relocatable objects (`aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`)**:
   - **Single `LC_SEGMENT_64` layout**: keeps `__TEXT,__text`, `__DATA,__data`, `LC_BUILD_VERSION`, `LC_DYSYMTAB`,
-    `MH_SUBSECTIONS_VIA_SYMBOLS`, and all existing `__text`/`__data` bytes and relocations untouched, appending seven
+    `MH_SUBSECTIONS_VIA_SYMBOLS`, and all existing `__text`/`__data` bytes and relocations untouched, appending eight
     `S_ATTR_DEBUG` (`0x02000000`) sections inside the single `MH_OBJECT` `LC_SEGMENT_64` (`__DWARF,__debug_abbrev`,
     `__DWARF,__debug_info`, `__DWARF,__debug_line`, `__DWARF,__debug_ranges`, `__DWARF,__debug_aranges`,
-    `__DWARF,__debug_frame` with AArch64 callee-saved `x19`..`x28` CFI, and `__DWARF,__debug_loc`) and placing zerofill
-    `__DATA,__bss` last in `vmaddr` (matching `llvm-mc`, with `__bss` symbol `n_value` entries shifted accordingly).
+    `__DWARF,__debug_frame` with AArch64 callee-saved `x19`..`x28` CFI, `__DWARF,__debug_loc`, and
+    `__DWARF,__debug_str`) and placing zerofill `__DATA,__bss` last in `vmaddr` (matching `llvm-mc`, with `__bss`
+    symbol `n_value` entries shifted accordingly).
   - **Mach-O ARM64 relocations**: emits descending section-relative `ARM64_RELOC_UNSIGNED` (type `0`, `r_length=3`
     8-byte, `r_extern=0`, `r_pcrel=0`, `r_symbolnum=1` targeting `__TEXT,__text`, matching `llvm-mc`) with
     `__text`-relative addresses in place on `__debug_info` (subprogram and `DW_TAG_inlined_subroutine` `low_pc`),
@@ -321,12 +331,14 @@ for Apple Silicon ARM64 Mach-O 64), so object code generation is untouched as we
     exported or relocated symbol index.
 - **Windows x64 PE/COFF relocatable objects (`x86-64-pc-windows-msvc`)**:
   - **Discardable DWARF 4 sections**: keeps `.text`, `.rdata`, `.data`, `.bss`, `.xdata`, and `.pdata` section bytes
-    bit-for-bit identical to non-`-g` builds, appending seven `IMAGE_SCN_MEM_DISCARDABLE` DWARF 4
-    sections (`.debug_abbrev`, `.debug_info`, `.debug_line`, `.debug_ranges`, `.debug_aranges`, `.debug_frame`, and
-    `.debug_loc`) named via COFF `/offset` string-table references.
-  - **COFF AMD64 relocations & parameters**: emits `IMAGE_REL_AMD64_ADDR64` (type `1`) against `.text` for code
-    addresses and `IMAGE_REL_AMD64_SECREL` (type `11`) against target `.debug_*` section symbols for cross-section
-    offsets, with in-place addends, formal parameter DIEs (`DW_TAG_formal_parameter` + `.debug_loc`), and full
+    bit-for-bit identical to non-`-g` builds (with zero `xdbg_*` debug labels leaked into the COFF symbol table),
+    appending eight `IMAGE_SCN_MEM_DISCARDABLE` DWARF 4 sections (`.debug_abbrev`, `.debug_info`, `.debug_line`,
+    `.debug_ranges`, `.debug_aranges`, `.debug_frame`, `.debug_loc`, and `.debug_str`) named via COFF `/offset`
+    string-table references.
+  - **COFF AMD64 relocations, locals & inlined frames**: emits `IMAGE_REL_AMD64_ADDR64` (type `1`) against `.text` for
+    code addresses and `IMAGE_REL_AMD64_SECREL` (type `11`) against target `.debug_*` section symbols for cross-section
+    offsets, with in-place addends, statement-level lines, formal parameters, local variables (`.debug_loc`), lexical
+    blocks (`DW_TAG_lexical_block`), nested `DW_TAG_inlined_subroutine` DIEs, compound struct/ADT types, and full
     `llvm-dwarfdump --verify` conformance on `--out-obj -g` and `--link-staticlib -g` builds.
 
 On Linux ELF, `--link-exe`, `--link-shared` and `--link-staticlib` compile through the same object, so the host linker
@@ -339,9 +351,9 @@ Apple `--link-exe -g` and `--link-shared -g` fail closed with a clear message po
 `--link-staticlib <path.a> -g`. Similarly, Windows x64 COFF `--link-exe` and
 `--link-shared` reject `-g` with a clear diagnostic instead of silently stripping discardable `.debug_*` sections
 (compile with `--out-obj <path.obj> -g` and link with `lld-link /debug:dwarf`, or use `--link-staticlib <path.lib> -g`).
-Relocatable ELF and Apple Silicon Mach-O 64 objects carry statement-level lines, formal parameters, local variables,
-and nested inlined subroutines; Windows x64 COFF objects carry function-level lines and formal parameters via
-`.debug_loc` ([section 10](#10-scope-limits--next-steps)).
+Relocatable ELF (Linux and Android), Apple Silicon Mach-O 64, and Windows x64 COFF objects all carry statement-level
+lines, formal parameters, local variables, lexical blocks, compound struct/ADT types, and nested inlined subroutines
+([section 10](#10-scope-limits--next-steps)).
 
 ## 7. Paths & Reproducible Builds (`--debug-prefix-map`)
 
@@ -504,16 +516,18 @@ reports no errors on static `-g` binaries (x86-64 and AArch64, the compiler itse
 
 ## 10. Scope, Limits & Next Steps
 
-- **Covered**: x86-64 and AArch64 Linux static ELF (`-O1`, `-O2`, `--caps`, `--check-contracts`, `--trace`,
-  `--no-shake`, `--profile`, `--run`), x86-64 and AArch64 Linux ELF objects and `--link-*` builds, Apple Silicon
-  Mach-O 64 `--out-obj` objects, `--link-staticlib` archives, and macOS-host `--link-exe` / `--link-shared` /
+- **Covered (all 10 targets)**: x86-64 and AArch64 Linux static ELF (`-O1`, `-O2`, `--caps`, `--check-contracts`,
+  `--trace`, `--no-shake`, `--profile`, `--run`), x86-64 and AArch64 Linux ELF objects and `--link-*` builds, Android
+  ELF64 `--out-obj` objects and `--link-staticlib` archives (`aarch64-linux-android`, `x86-64-linux-android`), Apple
+  Silicon Mach-O 64 `--out-obj` objects, `--link-staticlib` archives, and macOS-host `--link-exe` / `--link-shared` /
   Darwin `--out-elf` builds (emitting `<out>.dSYM` via `dsymutil` before temporary `.o` cleanup) (`aarch64-apple-darwin`,
   `aarch64-apple-ios`, `aarch64-apple-ios-sim`), Windows x64 PE/COFF `--out-obj` objects and `--link-staticlib` archives
   (`x86-64-pc-windows-msvc`), WebAssembly (`wasm32-web`, `wasm32-wasi`, `wasm32-unknown-unknown` `--out-obj` `.wasm`
   modules, including `--wasm-compact`, emitting `.debug_abbrev`, `.debug_info`, `.debug_line`, and `.debug_str`
   custom sections for user functions with 32-bit `Code`-section-relative instruction-boundary PCs, statement-level
-  lines, and zero `Code`-section byte drift; combining `-g --wasm-strip` omits the Wasm `name` section while still
-  writing user function names into `.debug_str`/`.debug_info`), single files with imports, and manifests.
+  lines, formal parameters and locals via `DW_OP_WASM_location`, inlined subroutines, compound struct/ADT types, and
+  zero `Code`-section byte drift; combining `-g --wasm-strip` omits the Wasm `name` section while still writing user
+  function names into `.debug_str`/`.debug_info`), single files with imports, and manifests.
 - **`--acr` green-actor builds** (x86-64 and AArch64 Linux static ELF, with `-O2`, `--acr-coop`, `--acr-rt-qos`,
   `--caps`, `--check-contracts`): the same sections over the unchanged ACR image. The ACR runtime routines are
   lined to their `src/xa_acr_*.aln` sources, and the green-stack entry trampolines (`rt_acr_ctx_trampoline`,
@@ -521,21 +535,19 @@ reports no errors on static `-g` binaries (x86-64 and AArch64, the compiler itse
   `worker-sum (lo=1, hi=50, acc=0)`, `worker-loop (parent=..., scale=2)`, `rt_acr_apply_list_entry`,
   `rt_acr_actor_entry`, `rt_acr_ctx_trampoline` ([`tests/acr/t64_acr_dwarf_caps.aln`](../tests/acr/t64_acr_dwarf_caps.aln)).
   `--acr --lib` and Apple / Android ACR objects reject `-g`.
-- **Statement-level lines, parameters, locals, and inlined frames** on x86-64 static/relocatable ELF, AArch64
-  static/relocatable ELF, and Apple Silicon Mach-O 64 objects (`DW_TAG_formal_parameter`, `DW_TAG_variable` with
-  GPR/FPR/frame-slot `.debug_loc` lists and `aln_value`/`i64`/`f64`/`b1` types, and nested `DW_TAG_inlined_subroutine`
-  with abstract `DW_TAG_subprogram` DIEs).
+- **Statement-level lines, parameters, locals, compound struct/ADT types, and inlined frames** across all 10 targets
+  (x86-64 and AArch64 Linux/Android ELF, Apple Silicon Mach-O 64, Windows x64 COFF, and Wasm32):
+  `DW_TAG_formal_parameter`, `DW_TAG_variable`, `DW_TAG_lexical_block`, `DW_TAG_structure_type` + `DW_TAG_member` +
+  `DW_TAG_pointer_type`, nested `DW_TAG_inlined_subroutine` with abstract `DW_TAG_subprogram` DIEs, and deduplicated
+  `.debug_str` strings across compile units.
 - **Callee-saved CFI** for x86-64 root registers (`rbx`, `r14`, `r15`) and AArch64 callee-saved GPRs (`x19`..`x28`,
   `x29`, `x30`); not yet for the C callee-saved registers the FFI wrappers save ([section 4](#4-cfi-model-for-alien-frames)).
-- **Rejected with a clear message**: `--target` outside Linux ELF (`x86-64-linux`, `aarch64-linux`), Apple Silicon
-  Mach-O (`aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`), Windows x64 COFF
-  (`x86-64-pc-windows-msvc`), and WebAssembly (`wasm32-web`, `wasm32-wasi`, `wasm32-unknown-unknown`), Linux cross-host
-  Apple `--link-exe` / `--link-shared` builds (use `--out-obj -g` or `--link-staticlib -g`), Windows `--link-exe` /
-  `--link-shared` builds, `--acr` objects, `--xao-cache` / `--auto-xao`, and `-g` in any mode that
+- **Rejected with a clear message**: Linux cross-host Apple `--link-exe` / `--link-shared` builds (use `--out-obj -g`
+  or `--link-staticlib -g`), Windows `--link-exe` / `--link-shared` builds, `--acr` objects, `--xao-cache` /
+  `--auto-xao`, and `-g` in any mode that
   builds nothing (`--render`, `--lean`, `--verify`, `--verify-native`, `--emit-air`, `--fmt`, `--expand-macros`,
   `--jit-aln`, `--compile-daemon`, `--daemon-*`, `--eval-fast`). The `--fast` daemon is skipped (a cold compile serves
   `-g`).
 - In a `--link-exe` build whose program defines `main`, both that function and the C entry the link adds are named
   `main` (in `.symtab` and in the debug info), so `break main` stops at both.
-- **Next**: multi-block register-allocator home tracking for formal parameters across loop back-edges, and structured
-  compound-type DIEs for structs and ADTs.
+- **Next**: multi-block register-allocator home tracking for formal parameters across loop back-edges.

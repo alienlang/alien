@@ -5224,7 +5224,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       );
     } else {
       const auto src = xa_air_inst_src(ins);
-      const auto acc0 = al_if((al_is_int(src) && (!(al_is_null(xa_be_wasm_o(mc, "dbg"))))), [&]() { return al_cons(al_list(al_sym("dbg"), src), acc); }, [&]() { return acc; });
+      const auto acc0 = al_if(((!al_is_null(src)) && (!(al_is_null(xa_be_wasm_o(mc, "dbg"))))), [&]() { return al_cons(al_list(al_sym("dbg"), src), acc); }, [&]() { return acc; });
       const auto r = xa_be_wasm_lower_inst(ins, bi, i, fx, mc, acc0);
       const auto a1 = [&]() -> AlVal {
         if (al_truthy(al_get(fx, "use-tlim8")) &&
@@ -5428,7 +5428,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
         }
       }());
       const auto r = xa_be_wasm_emit_body(fn, fx, mc);
-      return al_cons(al_list(nm, pv, al_get(fx, "res"), al_reverse(al_get(fx, "ltypes")), al_head(r)), al_tail(r));
+      const auto mc1 = xa_obj_wasm_rec_dbg_vmap(al_tail(r), rt_p, nm, fn, fx, pv);
+      return al_cons(al_list(nm, pv, al_get(fx, "res"), al_reverse(al_get(fx, "ltypes")), al_head(r)), mc1);
     }
   }
 }

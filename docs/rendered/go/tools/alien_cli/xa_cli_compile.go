@@ -1129,9 +1129,10 @@ func xacDebugInfoErr(opts XacOpts) any {
 	} else if (alTruthy(xacNonX64TargetP(opts)) &&
 		(!alTruthy(xacA64TargetP(opts))) &&
 		(!alTruthy(xacAppleTargetP(opts))) &&
+		(!alTruthy(xacAndroidTargetP(opts))) &&
 		(!alTruthy(xacWindowsTargetP(opts))) &&
 		(!alTruthy(xacWasmTargetP(opts)))) {
-		return alCat("-g is not supported for --target ", alGet(opts, "target"), " yet (x86-64/AArch64 Linux, Apple Silicon Mach-O, Windows x64 COFF, and wasm32 only, see docs/DEBUG-INFO.md)")
+		return alCat("-g is not supported for --target ", alGet(opts, "target"), " yet (x86-64/AArch64 Linux & Android, Apple Silicon Mach-O, Windows x64 COFF, and wasm32 only, see docs/DEBUG-INFO.md)")
 	} else if (alTruthy(xacAppleDebugLinkP(opts)) && (!alTruthy(xacAppleLinkHostOkP()))) {
 		return alCat("-g with ", func() any {
 			if (!(alGet(opts, "link-shared") == nil)) {

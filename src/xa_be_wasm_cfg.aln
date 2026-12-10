@@ -1993,21 +1993,34 @@
             (cons (if (null c) x (list 'loc (nth 1 x) c)) acc)))
         (xa-be-wasm-clr-rewrite (cdr rev) np cmap (cons x acc))))))
 
-;; Color non-interfering same-type Wasm locals in post-`pp-body-rw` reversed body `body-rev`.
-(def xa-be-wasm-color-locals (body-rev np locals)
+;; Color non-interfering same-type Wasm locals in post-`pp-body-rw` reversed body `body-rev`, returning `(crev . cmap)`.
+(def- xa-be-wasm-color-locals-map (body-rev np locals)
   (if (or (null locals) (null (cdr locals)))
-    body-rev
+    (cons body-rev nil)
     (let* ((lvt (xa-be-wasm-clr-lvt-map locals np (map)))
            (sc (xa-be-wasm-clr-scan (reverse body-rev) np 0 (list (list 0 0 -1)) 1
                  (put (map) 0 -1) (put (map) 0 0) nil (map)))
            (linfo (cdr sc)))
       (if (fx<= (map-len linfo) 1)
-        body-rev
+        (cons body-rev nil)
         (let* ((by-vt (xa-be-wasm-clr-group-ivs (map-keys linfo) linfo (car sc) lvt (map)))
                (asgn (xa-be-wasm-clr-assign-all (list 127 126 125 124 123) by-vt (map) nil)))
           (if (not (cdr asgn))
-            body-rev
-            (xa-be-wasm-clr-rewrite body-rev np (car asgn) nil)))))))
+            (cons body-rev nil)
+            (cons (xa-be-wasm-clr-rewrite body-rev np (car asgn) nil) (car asgn))))))))
+
+;; Color non-interfering same-type Wasm locals in post-`pp-body-rw` reversed body `body-rev`.
+(def xa-be-wasm-color-locals (body-rev np locals)
+  (car (xa-be-wasm-color-locals-map body-rev np locals)))
+
+;; Compose coloring map `cmap` (`old -> colored`) into relocal map `lmap` (`colored -> final`) for `-g` local lookup.
+(def- xa-be-wasm-clr-compose-lmap (ks cmap lmap)
+  (if (null ks)
+    lmap
+    (let* ((k (car ks))
+           (c (get cmap k))
+           (f (if (null c) nil (get lmap c))))
+      (xa-be-wasm-clr-compose-lmap (cdr ks) cmap (if (null f) lmap (put lmap k f))))))
 
 ;; Finish one live function record through resolve, peepholes, `pp-body-rw`, local coloring, and relocal.
 (def- xa-be-wasm-finish-one (r tidx amap thunks trap-fn)
@@ -2015,9 +2028,12 @@
          (res0 (xa-be-wasm-resolve-body (nth 4 r) amap thunks nil))
          (res1 (xa-be-wasm-peep-opt res0 np))
          (rw (xa-obj-wasm-pp-body-rw res1 np (nth 3 r) (nth 2 r) trap-fn))
-         (crev (xa-be-wasm-color-locals (car rw) np (nth 3 r)))
-         (lr (xa-obj-wasm-pp-relocal crev np (nth 3 r))))
-    (list tidx (car lr) crev (cdr rw) (cdr lr))))
+         (cp (xa-be-wasm-color-locals-map (car rw) np (nth 3 r)))
+         (crev (car cp))
+         (cmap (cdr cp))
+         (lr (xa-obj-wasm-pp-relocal crev np (nth 3 r)))
+         (lmap (if (mapp cmap) (xa-be-wasm-clr-compose-lmap (map-keys cmap) cmap (cdr lr)) (cdr lr))))
+    (list tidx (car lr) crev (cdr rw) lmap)))
 
 ;; Pre-intern function types sequentially and tag live records as `(weight . (pos tidx rec))` for LPT finishing.
 (def- xa-be-wasm-finish-prep (recs idx thunk-base live-seen mc pos witems live-cnt names)

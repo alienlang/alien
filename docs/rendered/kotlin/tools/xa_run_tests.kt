@@ -3121,6 +3121,18 @@ private fun xrtWave1CoreJobs(repo: Any?, needCd: Any?, wd: Any?, selfExe: Any?, 
         ),
         xrtMkJob(
             "temp-cmd",
+            "p5-dwarf-10target-structs (-g)",
+            "",
+            listOf(
+                repo,
+                needCd,
+                "p5dwarf",
+                xrtAlnScript(repo, "tests/compiler/p5_dwarf_10target_structs_test.aln", null),
+                envS
+            )
+        ),
+        xrtMkJob(
+            "temp-cmd",
             "alien-s-selftest",
             "",
             listOf(

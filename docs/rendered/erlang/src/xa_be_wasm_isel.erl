@@ -4337,7 +4337,7 @@ xa_be_wasm_emit_insts(Insts, I, N, Bi, Fx, Mc, Acc) ->
                     true -> R = xa_be_wasm_emit_vpair(Ins, xa_air_v_inst_at(Insts, al_wrap((I + 1))), Fx, Mc, Acc),
                     xa_be_wasm_emit_insts(Insts, al_wrap((I + 2)), N, Bi, Fx, al_cdr(R), al_car(R));
                     false -> Src = xa_air_inst_src(Ins),
-                    Acc0 = case (is_number(Src) andalso (not al_null(xa_be_wasm_o(Mc, "dbg")))) of
+                    Acc0 = case ((not (Src =:= nil orelse Src =:= [])) andalso (not al_null(xa_be_wasm_o(Mc, "dbg")))) of
                         true -> al_cons([dbg, Src], Acc);
                         false -> Acc
                     end,
@@ -4543,7 +4543,8 @@ xa_be_wasm_compile_fn(Fn00, Dm, Flm, RtP, Mc) ->
                     false -> true
                 end,
                 R = xa_be_wasm_emit_body(Fn, Fx, Mc),
-                al_cons([Nm, Pv, maps:get("res", Fx, nil), lists:reverse(maps:get("ltypes", Fx, nil)), al_car(R)], al_cdr(R))
+                Mc1 = xa_obj_wasm_rec_dbg_vmap(al_cdr(R), RtP, Nm, Fn, Fx, Pv),
+                al_cons([Nm, Pv, maps:get("res", Fx, nil), lists:reverse(maps:get("ltypes", Fx, nil)), al_car(R)], Mc1)
             end
     end.
 

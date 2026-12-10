@@ -826,7 +826,7 @@ private fun xaObjCoffAsStr(payload: Any?): Any? {
     }
 }
 
-// Map logical DWARF relocation target symbol to its COFF section symbol table index (sections 7..13 = syms 12..24).
+// Map logical DWARF relocation target symbol to its COFF section symbol table index (sections 7..14 = syms 12..26).
 private fun xaObjCoffDwTargetSym(k: Any?): Any? {
     when {
         k == "text" -> {
@@ -849,6 +849,9 @@ private fun xaObjCoffDwTargetSym(k: Any?): Any? {
         }
         k == "loc" -> {
             return 24L
+        }
+        k == "str" -> {
+            return 26L
         }
         else -> {
             error("xa-obj-coff-emit-dbg: unknown DWARF reloc target: " + k.toString())
@@ -892,10 +895,11 @@ fun xaObjCoffDwRelsCheck(rels: Any?, secSz: Any?): Any? {
     return xaObjCoffProcDwRels(rels, secSz, emptyMap(), null)
 }
 
-// Build all 7 DWARF 4 section records for Win64 COFF from assembled `.text`/`.data`, ObjBundle symbols and `-g` spec.
-// Returns a list of 7 records `(name payload patch-map relocs align-chars)` for `.debug_abbrev`..`.debug_loc`.
+// Build all 8 DWARF 4 section records for Win64 COFF from assembled `.text`/`.data`, ObjBundle symbols, `-g` spec
+// and optional `extra` (`#(xdbg-tbl dctx funs ftypes)` for locals, statement lines, inlined frames and structs).
+// Returns a list of 8 records `(name payload patch-map relocs align-chars)` for `.debug_abbrev`..`.debug_str`.
 // !caps: (!fs-ro !try)
-private fun xaObjCoffBuildDwarf(textS: Any?, dataS: Any?, locals: Any?, globals: Any?, dbg: Any?, funs: Any?, ftypes: Any?): Any? {
+private fun xaObjCoffBuildDwarf(textS: Any?, dataS: Any?, locals: Any?, globals: Any?, dbg: Any?, extra: Any?): Any? {
     val bs = xaDwoMBundleSyms(append(locals, globals), dataS, emptyMap(), emptyMap(), null)
     val lmap = bs[0]
     val usrcs = nth(1L, dbg)
@@ -914,26 +918,37 @@ private fun xaObjCoffBuildDwarf(textS: Any?, dataS: Any?, locals: Any?, globals:
     val ufs = xaDwFilterUser(fs, true, null)
     val rfs = xaDwFilterUser(fs, null, null)
     val disp = xaDwDisplay(dbg)
-    val ppr = if (funs == null) Pair(emptyMap(), "") else xaDwlCuParams(ufs, funs, ftypes, textS, 0L, emptyMap(), 0L, null, null)
-    val pm = ppr.first
-    val locS = ppr.second
-    val l1 = xaDwoLine(ufs, disp[1], null, 0L)
+    val ex = xaDwoBuildExtra(ufs, textS, sc, extra, null, null, xaDwScanStructs(usrcs))
+    val uss = ex.first
+    val uext = ex.second
+    val locS = if (vecp(uext)) uext[4] else ""
+    val l1 = xaDwoLine(ufs, disp[1], uss, 0L)
     val l1b = xaDwoBytes(l1)
     val l2 = xaDwoLine(rfs, append(disp[3], listOf("<alien-runtime>")), null, l1b.length)
     val lineS = l1b + xaDwoBytes(l2)
     val rg1 = xaDwRanges(xaDwoRelRuns(ufs), null)
     val rgS = rg1 + xaDwRanges(xaDwoRelRuns(rfs), null)
-    val i1 = xaDwoCuInfoPm(ufs, if (disp[1] == null) "<unknown>" else disp[1].first, disp[0], 0L, 0L, 0L, pm)
-    val i1b = xaDwoBytes(i1)
-    val i2 = xaDwoCuInfoPm(rfs, "<alien-runtime>", disp[2], rg1.length, l1b.length, i1b.length, null)
-    val infoS = i1b + xaDwoBytes(i2)
+    val i1 = xaDwoCuInfo(
+        ufs,
+        if (disp[1] == null) "<unknown>" else disp[1].first,
+        disp[0],
+        0L,
+        0L,
+        0L,
+        uext,
+        xaDwStrtabNew()
+    )
+    val i1b = i1[0]
+    val i2 = xaDwoCuInfo(rfs, "<alien-runtime>", disp[2], rg1.length, l1b.length, i1b.length, null, i1[1])
+    val infoS = i1b + i2[0]
+    val strS = xaDwStrtabBytes(i2[1])
     val a1 = xaDwoAranges(xaDwRuns(ufs, 0L, null, null), 0L, 0L)
     val a1b = xaDwoBytes(a1)
     val a2 = xaDwoAranges(xaDwRuns(rfs, 0L, null, null), i1b.length, a1b.length)
     val arS = a1b + xaDwoBytes(a2)
     val fr = xaDwcDebugFrame(textS, 0L, xaDwCfiFuncs(fs, 0L, null), null)
     val frS = fr[0]
-    val ir = xaObjCoffProcDwRels(append(i1.second, i2.second), infoS.length, emptyMap(), null)
+    val ir = xaObjCoffProcDwRels(append(i1[2], i2[2]), infoS.length, emptyMap(), null)
     val lr = xaObjCoffProcDwRels(append(l1.second, l2.second), lineS.length, emptyMap(), null)
     val ar = xaObjCoffProcDwRels(append(a1.second, a2.second), arS.length, emptyMap(), null)
     val frr = xaObjCoffProcDwRels(xaDwoFrameRel(fr[3], null), frS.length, emptyMap(), null)
@@ -946,7 +961,8 @@ private fun xaObjCoffBuildDwarf(textS: Any?, dataS: Any?, locals: Any?, globals:
         listOf(".debug_ranges", rgS, emptyMap(), null, c1),
         listOf(".debug_aranges", arS, ar.second, ar.first, c1),
         listOf(".debug_frame", frS, frr.second, frr.first, c8),
-        listOf(".debug_loc", locS, emptyMap(), null, c1)
+        listOf(".debug_loc", locS, emptyMap(), null, c1),
+        listOf(".debug_str", strS, emptyMap(), null, c1)
     )
 }
 
@@ -1027,10 +1043,10 @@ private fun xaObjCoffPushDwBodies(dsecs: Any?, lays: Any?, acc: Any?): Any? {
     }
 }
 
-// Emit a PE/COFF AMD64 .obj byte list with DWARF 4 debug sections (`.debug_abbrev`..`.debug_loc`) and 0-byte
+// Emit a PE/COFF AMD64 .obj byte list with DWARF 4 debug sections (`.debug_abbrev`..`.debug_str`) and 0-byte
 // `.text`/`.data`/`.bss`/`.xdata`/`.pdata` section drift vs `xa-obj-coff-emit`.
 // !caps: (!fs-ro !try)
-fun xaObjCoffEmitDbg(bundle0: Any?, dbg: Any?, funs: Any?, ftypes: Any?): Any? {
+fun xaObjCoffEmitDbg(bundle0: Any?, dbg: Any?, extra: Any?): Any? {
     val bundle = xaObjPruneBssBundle(bundle0)
     val dsecs = xaObjCoffBuildDwarf(
         xaObjCoffAsStr(xaObjBText(bundle)),
@@ -1038,8 +1054,7 @@ fun xaObjCoffEmitDbg(bundle0: Any?, dbg: Any?, funs: Any?, ftypes: Any?): Any? {
         xaObjBLocals(bundle),
         xaObjBGlobals(bundle),
         dbg,
-        funs,
-        ftypes
+        extra
     )
     return xaObjCoffEmitWithDsecs(bundle, dsecs)
 }

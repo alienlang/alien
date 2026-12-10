@@ -3929,7 +3929,7 @@ export function xaBeWasmEmitInsts(insts: unknown, i: unknown, n: unknown, bi: un
       return xaBeWasmEmitInsts(insts, al_wrap((i + 2n)), n, bi, fx, tail(r), head(r));
     } else {
       const src = xaAirInstSrc(ins);
-      const acc0 = ((numberp(src) && (!(xaBeWasmO(mc, "dbg") === null))) ? cons([sym("dbg"), src], acc) : acc);
+      const acc0 = (((!(src === null)) && (!(xaBeWasmO(mc, "dbg") === null))) ? cons([sym("dbg"), src], acc) : acc);
       const r = xaBeWasmLowerInst(ins, bi, i, fx, mc, acc0);
       const a1 = (
         (al_truthy((fx.get("use-tlim8") ?? null)) &&
@@ -4102,7 +4102,8 @@ export function xaBeWasmCompileFn(fn00: unknown, dm: unknown, flm: unknown, rtP:
           : true
       );
       const r = xaBeWasmEmitBody(fn, fx, mc);
-      return cons([nm, pv, (fx.get("res") ?? null), reverse((fx.get("ltypes") ?? null)), head(r)], tail(r));
+      const mc1 = xaObjWasmRecDbgVmap(tail(r), rtP, nm, fn, fx, pv);
+      return cons([nm, pv, (fx.get("res") ?? null), reverse((fx.get("ltypes") ?? null)), head(r)], mc1);
     }
   }
 }

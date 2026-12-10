@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 157 fns, 0 structs | 4 effectful]
+// [Alien pure view (ts) | 159 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3347,25 +3347,44 @@ function xaBeWasmClrRewrite(rev: unknown, np: unknown, cmap: unknown, acc: unkno
   }
 }
 
-/** Color non-interfering same-type Wasm locals in post-`pp-body-rw` reversed body `body-rev`. */
-export function xaBeWasmColorLocals(bodyRev: unknown, np: unknown, locals: unknown): unknown {
+/** Color non-interfering same-type Wasm locals in post-`pp-body-rw` reversed body `body-rev`, returning `(crev . cmap)`. */
+// local
+function xaBeWasmColorLocalsMap(bodyRev: unknown, np: unknown, locals: unknown): unknown {
   if (((locals === null) || (tail(locals) === null))) {
-    return bodyRev;
+    return cons(bodyRev, null);
   } else {
     const lvt = xaBeWasmClrLvtMap(locals, np, new Map());
     const sc = xaBeWasmClrScan(reverse(bodyRev), np, 0n, [[0n, 0n, -1n]], 1n, mapPut(new Map(), 0n, -1n), mapPut(new Map(), 0n, 0n), null, new Map());
     const linfo = tail(sc);
     if ((al_len(linfo) <= 1n)) {
-      return bodyRev;
+      return cons(bodyRev, null);
     } else {
       const byVt = xaBeWasmClrGroupIvs(mapKeys(linfo), linfo, head(sc), lvt, new Map());
       const asgn = xaBeWasmClrAssignAll([127n, 126n, 125n, 124n, 123n], byVt, new Map(), null);
       if ((!al_truthy(tail(asgn)))) {
-        return bodyRev;
+        return cons(bodyRev, null);
       } else {
-        return xaBeWasmClrRewrite(bodyRev, np, head(asgn), null);
+        return cons(xaBeWasmClrRewrite(bodyRev, np, head(asgn), null), head(asgn));
       }
     }
+  }
+}
+
+/** Color non-interfering same-type Wasm locals in post-`pp-body-rw` reversed body `body-rev`. */
+export function xaBeWasmColorLocals(bodyRev: unknown, np: unknown, locals: unknown): unknown {
+  return head(xaBeWasmColorLocalsMap(bodyRev, np, locals));
+}
+
+/** Compose coloring map `cmap` (`old -> colored`) into relocal map `lmap` (`colored -> final`) for `-g` local lookup. */
+// local
+function xaBeWasmClrComposeLmap(ks: unknown, cmap: unknown, lmap: unknown): unknown {
+  if ((ks === null)) {
+    return lmap;
+  } else {
+    const k = head(ks);
+    const c = (cmap.get(k) ?? null);
+    const f = ((c === null) ? null : (lmap.get(c) ?? null));
+    return xaBeWasmClrComposeLmap(tail(ks), cmap, ((f === null) ? lmap : mapPut(lmap, k, f)));
   }
 }
 
@@ -3376,9 +3395,12 @@ function xaBeWasmFinishOne(r: unknown, tidx: unknown, amap: unknown, thunks: unk
   const res0 = xaBeWasmResolveBody(nth(4n, r), amap, thunks, null);
   const res1 = xaBeWasmPeepOpt(res0, np);
   const rw = xaObjWasmPpBodyRw(res1, np, nth(3n, r), nth(2n, r), trapFn);
-  const crev = xaBeWasmColorLocals(head(rw), np, nth(3n, r));
+  const cp = xaBeWasmColorLocalsMap(head(rw), np, nth(3n, r));
+  const crev = head(cp);
+  const cmap = tail(cp);
   const lr = xaObjWasmPpRelocal(crev, np, nth(3n, r));
-  return [tidx, head(lr), crev, tail(rw), tail(lr)];
+  const lmap = (mapp(cmap) ? xaBeWasmClrComposeLmap(mapKeys(cmap), cmap, tail(lr)) : tail(lr));
+  return [tidx, head(lr), crev, tail(rw), lmap];
 }
 
 /** Pre-intern function types sequentially and tag live records as `(weight . (pos tidx rec))` for LPT finishing. */

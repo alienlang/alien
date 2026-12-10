@@ -850,9 +850,10 @@ func xacDebugInfoErr(_ opts: XacOpts) -> Any {
     } else if (xacNonX64TargetP(opts) != nil &&
         !(xacA64TargetP(opts) != nil) &&
         !(xacAppleTargetP(opts) != nil) &&
+        !(xacAndroidTargetP(opts) != nil) &&
         !(xacWindowsTargetP(opts) != nil) &&
         !(xacWasmTargetP(opts) != nil)) {
-        return "-g is not supported for --target " + opts["target"] + " yet (x86-64/AArch64 Linux, Apple Silicon Mach-O, Windows x64 COFF, and wasm32 only, see docs/DEBUG-INFO.md)"
+        return "-g is not supported for --target " + opts["target"] + " yet (x86-64/AArch64 Linux & Android, Apple Silicon Mach-O, Windows x64 COFF, and wasm32 only, see docs/DEBUG-INFO.md)"
     } else if (xacAppleDebugLinkP(opts) && !xacAppleLinkHostOkP()) {
         return "-g with " + ({
             if opts["link-shared"] != nil {

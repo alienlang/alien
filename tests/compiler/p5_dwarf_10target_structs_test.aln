@@ -1,0 +1,484 @@
+#!/usr/bin/env alien-run
+;; Regression test for 10/10 target DWARF parity and compound struct/ADT type DIEs:
+;; 1) Android aarch64-linux-android & x86-64-linux-android -O2 -g (--out-obj, --link-staticlib, --debug-prefix-map)
+;; 2) Win64 COFF x86-64-pc-windows-msvc -O2 -g full locals, lexical blocks, nested inlined frames, 0 xdbg_* symbols
+;; 3) Wasm32 wasm32-web & wasm32-wasi -O2 -g (+ --wasm-compact, -g --wasm-strip) DW_OP_WASM_location + inlines
+;; 4) Compound DW_TAG_structure_type / DW_TAG_member / DW_TAG_pointer_type & .debug_str deduplication + live gdb
+
+(import sh)
+
+;; Run `argv` via sys-exec and return `(rc . combined-stdout-stderr)`.
+(def- run-cmd ((argv (list str))) -> any (!exec !try)
+  (let* ((r (sys-exec argv ""))
+         (rc (nth 0 r))
+         (out (nth 1 r))
+         (err (nth 2 r)))
+    (cons rc (if (fx= (len err) 0) out (cat out "\n" err)))))
+
+;; Probe candidate paths for an optional external binary; return its path or nil.
+(def- find-tool ((cands (list str))) -> any (!fs-ro !try)
+  (cond
+    ((null cands) nil)
+    ((sh/file-p (car cands)) (car cands))
+    (t (find-tool (cdr cands)))))
+
+;; Locate `llvm-dwarfdump` if installed.
+(def- find-dwarfdump () -> any (!fs-ro !try)
+  (find-tool (list "/opt/llvm/bin/llvm-dwarfdump" "/usr/bin/llvm-dwarfdump" "/usr/local/bin/llvm-dwarfdump")))
+
+;; Locate `llvm-nm` if installed.
+(def- find-llvm-nm () -> any (!fs-ro !try)
+  (find-tool (list "/opt/llvm/bin/llvm-nm" "/usr/bin/llvm-nm" "/usr/local/bin/llvm-nm")))
+
+;; Locate `dsymutil` if installed.
+(def- find-dsymutil () -> any (!fs-ro !try)
+  (find-tool (list "/opt/llvm/bin/dsymutil" "/usr/bin/dsymutil" "/usr/local/bin/dsymutil")))
+
+;; Locate `gdb` if installed.
+(def- find-gdb () -> any (!fs-ro !try)
+  (find-tool (list "/usr/local/bin/gdb" "/usr/bin/gdb")))
+
+;; Record a pass or fail with diagnostic detail; returns 0 on pass, 1 on fail.
+(def- chk ((name str) (ok bool) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " name)) 0)
+    (progn (print (cat "[FAIL] " name (if (fx> (len detail) 0) (cat ": " detail) ""))) 1)))
+
+;; True when `hay` contains `needle`.
+(def- has-str ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Count non-overlapping occurrences of `needle` in `hay` starting at `pos`.
+(def- count-str ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find hay needle pos)))
+    (if (fx< i 0) acc (count-str hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+;; Read unsigned little-endian `w`-byte integer at offset `off` in byte string `b`.
+(def- rd-u ((b str) (off i64) (w i64)) -> i64
+  (rd-u-loop b off 0 w 0))
+
+;; Tail-recursive accumulator for `rd-u`.
+(def- rd-u-loop ((b str) (off i64) (i i64) (w i64) (acc i64)) -> i64
+  (if (fx>= i w)
+    acc
+    (rd-u-loop b off (fx+ i 1) w (fxor acc (fxshl (char-code-at b (fx+ off i)) (fx* i 8))))))
+
+;; Extract ELF64 section `target-name` bytes from object `b`, or `nil` when absent.
+(def- elf-sec-bytes ((b str) (target-name str)) -> any
+  (if (or (fx< (len b) 64)
+          (not (and (fx= (char-code-at b 0) 127) (equal (sub b 1 4) "ELF"))))
+    nil
+    (let* ((shoff (rd-u b 40 8))
+           (shnum (rd-u b 60 2))
+           (shstrndx (rd-u b 62 2))
+           (str-sh (fx+ shoff (fx* shstrndx 64)))
+           (str-off (rd-u b (fx+ str-sh 24) 8))
+           (str-sz (rd-u b (fx+ str-sh 32) 8)))
+      (elf-sec-scan b shoff shnum str-off (fx+ str-off str-sz) 0 target-name))))
+
+;; Read NUL-terminated string starting at `off` in `b` up to `lim`.
+(def- cstr-at ((b str) (off i64) (lim i64)) -> str
+  (cstr-scan b off off lim))
+
+;; Tail-recursive NUL terminator scan for `cstr-at`.
+(def- cstr-scan ((b str) (start i64) (i i64) (lim i64)) -> str
+  (if (or (fx>= i lim) (fx= (char-code-at b i) 0))
+    (sub b start i)
+    (cstr-scan b start (fx+ i 1) lim)))
+
+;; Scan ELF64 section headers `i..shnum-1` for section named `want`.
+(def- elf-sec-scan ((b str) (shoff i64) (shnum i64) (stroff i64) (strlim i64) (i i64) (want str)) -> any
+  (if (fx>= i shnum)
+    nil
+    (let* ((h (fx+ shoff (fx* i 64)))
+           (nm (cstr-at b (fx+ stroff (rd-u b h 4)) strlim)))
+      (if (equal nm want)
+        (let ((off (rd-u b (fx+ h 24) 8))
+              (sz (rd-u b (fx+ h 32) 8)))
+          (sub b off (fx+ off sz)))
+        (elf-sec-scan b shoff shnum stroff strlim (fx+ i 1) want)))))
+
+;; Extract COFF section bytes for named short section `want` (<= 8 chars, e.g. `.text`, `.rdata`, `.data`).
+(def- coff-sec-bytes ((b str) (want str)) -> any
+  (if (fx< (len b) 20)
+    nil
+    (coff-sec-scan b (rd-u b 2 2) 0 want)))
+
+;; Scan COFF section headers `i..nsec-1` for section named `want`.
+(def- coff-sec-scan ((b str) (nsec i64) (i i64) (want str)) -> any
+  (if (fx>= i nsec)
+    nil
+    (let* ((h (fx+ 20 (fx* i 40)))
+           (nm (cstr-at b h (fx+ h 8))))
+      (if (equal nm want)
+        (let ((sz (rd-u b (fx+ h 16) 4))
+              (off (rd-u b (fx+ h 20) 4)))
+          (if (fx= off 0) (str sz) (sub b off (fx+ off sz))))
+        (coff-sec-scan b nsec (fx+ i 1) want)))))
+
+;; Decode unsigned LEB128 at `pos` in `b`, returning `(val . next-pos)`.
+(def- rd-uleb ((b str) (pos i64) (shift i64) (acc i64)) -> any
+  (let* ((byte (char-code-at b pos))
+         (v (fxor acc (fxshl (fxand byte 127) shift))))
+    (if (fx= (fxand byte 128) 0)
+      (cons v (fx+ pos 1))
+      (rd-uleb b (fx+ pos 1) (fx+ shift 7) v))))
+
+;; Extract Wasm section `want-id` (e.g. 10 = Code) raw payload bytes from `.wasm` binary `b`.
+(def- wasm-sec-bytes ((b str) (want-id i64)) -> any
+  (if (or (fx< (len b) 8)
+          (not (and (fx= (char-code-at b 0) 0) (equal (sub b 1 4) "asm"))))
+    nil
+    (wasm-sec-scan b 8 (len b) want-id)))
+
+;; Walk Wasm sections from `pos` to `n` until section id `want-id` is found.
+(def- wasm-sec-scan ((b str) (pos i64) (n i64) (want-id i64)) -> any
+  (if (fx>= pos n)
+    nil
+    (let* ((sid (char-code-at b pos))
+           (lr (rd-uleb b (fx+ pos 1) 0 0))
+           (sz (car lr))
+           (p1 (cdr lr)))
+      (if (fx= sid want-id)
+        (sub b p1 (fx+ p1 sz))
+        (wasm-sec-scan b (fx+ p1 sz) n want-id)))))
+
+;; Sample Alien program exercising unboxed/boxed structs, ADTs, phantom-field edge cases, shadowed locals,
+;; nested inlining, and live gdb inspection at both -O1 and -O2.
+(def- sample-program () -> str
+  (cat
+    "(type Meters i64)\n"
+    "(type Secs f64)\n"
+    "(defstruct point (x i64) (y i64))\n"
+    "(defstruct vec2f (a f64) (b f64))\n"
+    "(defstruct seg (a Meters) (b Meters))\n"
+    "(defstruct dur (a Secs) (b Secs))\n"
+    "(defstruct pt (x y))\n"
+    "(defstruct mixed (n i64) (s str))\n"
+    "(defstruct wrapper (inner point))\n"
+    "(data shape (circle (r f64)) (rect (w i64) (h i64)))\n"
+    "(data (Opt a) (Some (v a)) (None))\n"
+    "\n"
+    "(def- leaf-add ((a i64) (b i64)) -> i64\n"
+    "  (fx+ (fx* a 2) b))\n"
+    "\n"
+    "(def- mid-calc ((a i64) (b i64)) -> i64\n"
+    "  (let ((t1 (leaf-add a b)))\n"
+    "    (fx+ t1 10)))\n"
+    "\n"
+    "(def point-score ((p point) (k i64)) -> i64\n"
+    "  (let ((sum (fx+ (point-x p) (point-y p)))\n"
+    "        (m (mid-calc (point-x p) k)))\n"
+    "    (let ((sum (fx+ sum 100)))\n"
+    "      (if (fx<= k 0)\n"
+    "        (fx+ sum m)\n"
+    "        (fx+ sum (point-score p (fx- k 1)))))))\n"
+    "\n"
+    "(def inspect-structs ((p point) (v vec2f) (m mixed) (s seg) (d dur) (k i64)) -> i64 !io\n"
+    "  (print (cat (str (point-x p)) \" \" (str (mixed-n m)) \" \" (mixed-s m) \" \" (str (seg-a s))))\n"
+    "  (if (fx<= k 0)\n"
+    "    (fx+ (fx+ (point-x p) (point-y p))\n"
+    "         (fx+ (fx+ (mixed-n m) (fx+ (seg-a s) (seg-b s)))\n"
+    "              (if (> (+ (+ (vec2f-a v) (vec2f-b v)) (+ (dur-a d) (dur-b d))) 0.0) 1 0)))\n"
+    "    (inspect-structs p v m s d (fx- k 1))))\n"
+    "\n"
+    "(def shadow-calc ((a i64) (b i64)) -> i64 !io\n"
+    "  (let ((sv (fx+ a 7)))\n"
+    "    (print sv)\n"
+    "    (let ((sv (fx* sv (fx+ b 3))))\n"
+    "      (print sv)\n"
+    "      (fx+ sv 1))))\n"
+    "\n"
+    "(def main () -> i64 !io\n"
+    "  (let* ((n (fx+ 2 (len (sys-argv))))\n"
+    "         (p (make-point 1111 2222))\n"
+    "         (v (make-vec2f 1.5 2.5))\n"
+    "         (s (make-seg 11 22))\n"
+    "         (d (make-dur 3.25 4.75))\n"
+    "         (q (make-pt 7 8))\n"
+    "         (m (make-mixed 3333 \"hi\"))\n"
+    "         (w (make-wrapper p))\n"
+    "         (o (Some n))\n"
+    "         (r (fx+ (fx+ (point-score (wrapper-inner w) n) (inspect-structs p v m s d 1))\n"
+    "                 (fx+ (shadow-calc n 5) (fx+ (pt-x q) (fx+ (pt-y q) (if (Some-p o) 1 0)))))))\n"
+    "    (print (str r))\n"
+    "    0))\n"
+    "\n"
+    "(main)\n"))
+
+;; Verify `llvm-dwarfdump --verify` passes with 0 errors and return `(fails . dump-info-text)`.
+(def- verify-and-dump ((dd any) (path str) (label str)) -> any (!io !exec !try)
+  (if (null dd)
+    (progn (print (cat "[SKIP] " label " llvm-dwarfdump: not found")) (cons 0 ""))
+    (let* ((vr (run-cmd (list dd "--verify" path)))
+           (f0 (chk (cat label " llvm-dwarfdump --verify") (fx= (car vr) 0) (cdr vr)))
+           (dr (run-cmd (list dd "--debug-info" path))))
+      (cons f0 (cdr dr)))))
+
+;; Deliverable 1: Android aarch64-linux-android and x86-64-linux-android -O2 -g parity checks.
+(def- test-android-target ((alien str) (dd any) (src str) (tmp str) (tgt str)) -> i64 (!io !fs !exec !try)
+  (let* ((po (cat tmp "/" tgt "-plain.o"))
+         (go (cat tmp "/" tgt "-dbg.o"))
+         (sa (cat tmp "/" tgt "-dbg.a"))
+         (rp (run-cmd (list alien "--file" src "--out-obj" po "--target" tgt "-O2")))
+         (rg (run-cmd (list alien "--file" src "--out-obj" go "--target" tgt "-O2" "-g"
+                            "--debug-prefix-map" (cat tmp "=/android-src"))))
+         (ra (run-cmd (list alien "--file" src "--link-staticlib" sa "--target" tgt "-O2" "-g")))
+         (f0 (chk (cat tgt " -O2 -g builds (--out-obj + --link-staticlib + --debug-prefix-map)")
+                  (and (fx= (car rp) 0) (fx= (car rg) 0) (fx= (car ra) 0) (sh/file-p sa))
+                  (cat (cdr rp) " | " (cdr rg) " | " (cdr ra))))
+         (pb (if (sh/file-p po) (read-file po) ""))
+         (gb (if (sh/file-p go) (read-file go) ""))
+         (f1 (chk (cat tgt " -O2 -g has 0-byte .text and .data drift")
+                  (and (fx> (len pb) 0)
+                       (equal (elf-sec-bytes pb ".text") (elf-sec-bytes gb ".text"))
+                       (equal (elf-sec-bytes pb ".data") (elf-sec-bytes gb ".data")))
+                  ""))
+         (vd (verify-and-dump dd go (cat tgt " -O2 -g")))
+         (di (cdr vd))
+         (dstr (elf-sec-bytes gb ".debug_str"))
+         (f2 (if (null dd)
+               0
+               (chk (cat tgt " -O2 -g has locals, params, inlined frames, structs, prefix-map")
+                    (and (has-str di "DW_TAG_formal_parameter")
+                         (has-str di "DW_TAG_variable")
+                         (has-str di "DW_TAG_inlined_subroutine")
+                         (has-str di "DW_TAG_structure_type")
+                         (has-str di "/android-src/prog.aln")
+                         (not (null dstr))
+                         (not (has-str dstr tmp)))
+                    "")))
+         (f3 (chk (cat tgt " -O2 -g .debug_str present and --link-staticlib preserves .debug_info")
+                  (and (not (null dstr))
+                       (not (null (elf-sec-bytes gb ".debug_loc")))
+                       (not (null (elf-sec-bytes gb ".debug_frame")))
+                       (has-str (read-file sa) ".debug_info"))
+                  "")))
+    (fx+ (fx+ f0 f1) (fx+ (car vd) (fx+ f2 f3)))))
+
+;; Deliverable 2: Win64 COFF full locals, lexical blocks, nested inlined frames, 0 xdbg_* symbols, 0 section drift.
+(def- test-win64-coff ((alien str) (dd any) (nm any) (src str) (tmp str)) -> i64 (!io !fs !exec !try)
+  (let* ((po (cat tmp "/win64-plain.obj"))
+         (go (cat tmp "/win64-dbg.obj"))
+         (rp (run-cmd (list alien "--file" src "--out-obj" po "--target" "x86-64-pc-windows-msvc" "-O2")))
+         (rg (run-cmd (list alien "--file" src "--out-obj" go "--target" "x86-64-pc-windows-msvc" "-O2" "-g")))
+         (f0 (chk "Win64 COFF -O2 -g builds" (and (fx= (car rp) 0) (fx= (car rg) 0)) (cat (cdr rp) " | " (cdr rg))))
+         (pb (if (sh/file-p po) (read-file po) ""))
+         (gb (if (sh/file-p go) (read-file go) ""))
+         (f1 (chk "Win64 COFF -O2 -g has 0-byte .text/.rdata/.data/.bss/.xdata/.pdata drift"
+                  (and (fx> (len pb) 0)
+                       (equal (coff-sec-bytes pb ".text") (coff-sec-bytes gb ".text"))
+                       (equal (coff-sec-bytes pb ".rdata") (coff-sec-bytes gb ".rdata"))
+                       (equal (coff-sec-bytes pb ".data") (coff-sec-bytes gb ".data"))
+                       (equal (coff-sec-bytes pb ".bss") (coff-sec-bytes gb ".bss"))
+                       (equal (coff-sec-bytes pb ".xdata") (coff-sec-bytes gb ".xdata"))
+                       (equal (coff-sec-bytes pb ".pdata") (coff-sec-bytes gb ".pdata")))
+                  ""))
+         (vd (verify-and-dump dd go "Win64 COFF -O2 -g"))
+         (di (cdr vd))
+         (f2 (if (null dd)
+               0
+               (chk "Win64 COFF -O2 -g has DW_TAG_variable, DW_TAG_lexical_block, nested DW_TAG_inlined_subroutine, structs"
+                    (and (has-str di "DW_TAG_formal_parameter")
+                         (has-str di "DW_TAG_variable")
+                         (has-str di "DW_TAG_lexical_block")
+                         (has-str di "DW_TAG_inlined_subroutine")
+                         (has-str di "DW_AT_inline")
+                         (has-str di "DW_TAG_structure_type")
+                         (has-str di "DW_TAG_member"))
+                    "")))
+         (f3 (if (null nm)
+               (progn (print "[SKIP] Win64 COFF llvm-nm xdbg check: llvm-nm not found") 0)
+               (let ((nr (run-cmd (list nm go))))
+                 (chk "Win64 COFF -O2 -g leaks 0 xdbg_* symbols in llvm-nm"
+                      (and (fx= (car nr) 0) (not (has-str (cdr nr) "xdbg_")))
+                      "")))))
+    (fx+ (fx+ f0 f1) (fx+ (car vd) (fx+ f2 f3)))))
+
+;; Deliverable 3: Wasm32 wasm32-web & wasm32-wasi (+ --wasm-compact, -g --wasm-strip) DW_OP_WASM_location + inlines.
+(def- test-wasm32 ((alien str) (dd any) (src str) (tmp str)) -> i64 (!io !fs !exec !try)
+  (let* ((wp (cat tmp "/w-plain.wasm"))
+         (wg (cat tmp "/w-dbg.wasm"))
+         (wcp (cat tmp "/w-cmp-plain.wasm"))
+         (wcg (cat tmp "/w-cmp-dbg.wasm"))
+         (wsg (cat tmp "/w-strip-dbg.wasm"))
+         (wwg (cat tmp "/w-wasi-dbg.wasm"))
+         (r0 (run-cmd (list alien "--file" src "--out-obj" wp "--target" "wasm32-web" "-O2")))
+         (r1 (run-cmd (list alien "--file" src "--out-obj" wg "--target" "wasm32-web" "-O2" "-g")))
+         (r2 (run-cmd (list alien "--file" src "--out-obj" wcp "--target" "wasm32-web" "-O2" "--wasm-compact")))
+         (r3 (run-cmd (list alien "--file" src "--out-obj" wcg "--target" "wasm32-web" "-O2" "-g" "--wasm-compact")))
+         (r4 (run-cmd (list alien "--file" src "--out-obj" wsg "--target" "wasm32-web" "-O2" "-g" "--wasm-strip")))
+         (r5 (run-cmd (list alien "--file" src "--out-obj" wwg "--target" "wasm32-wasi" "-O2" "-g")))
+         (f0 (chk "Wasm32 -O2 -g builds (web, wasi, compact, strip)"
+                  (and (fx= (car r0) 0) (fx= (car r1) 0) (fx= (car r2) 0)
+                       (fx= (car r3) 0) (fx= (car r4) 0) (fx= (car r5) 0))
+                  (cat (cdr r1) " | " (cdr r3) " | " (cdr r4) " | " (cdr r5))))
+         (f1 (chk "Wasm32 -O2 -g has 0-byte Code-section drift (default and --wasm-compact)"
+                  (and (equal (wasm-sec-bytes (read-file wp) 10) (wasm-sec-bytes (read-file wg) 10))
+                       (equal (wasm-sec-bytes (read-file wcp) 10) (wasm-sec-bytes (read-file wcg) 10)))
+                  ""))
+         (v1 (verify-and-dump dd wg "wasm32-web -O2 -g"))
+         (v2 (verify-and-dump dd wcg "wasm32-web -O2 -g --wasm-compact"))
+         (v3 (verify-and-dump dd wsg "wasm32-web -O2 -g --wasm-strip"))
+         (v4 (verify-and-dump dd wwg "wasm32-wasi -O2 -g"))
+         (di (cdr v1))
+         (f2 (if (null dd)
+               0
+               (chk "Wasm32 -O2 -g emits DW_OP_WASM_location params/locals, DW_TAG_inlined_subroutine & structs"
+                    (and (has-str di "DW_TAG_formal_parameter")
+                         (has-str di "DW_TAG_variable")
+                         (has-str di "DW_OP_WASM_location")
+                         (has-str di "DW_TAG_inlined_subroutine")
+                         (has-str di "DW_AT_inline")
+                         (has-str di "DW_TAG_structure_type")
+                         (has-str di "DW_TAG_member")
+                         (has-str (cdr v4) "DW_OP_WASM_location"))
+                    ""))))
+    (fx+ (fx+ f0 f1) (fx+ (fx+ (car v1) (car v2)) (fx+ (fx+ (car v3) (car v4)) f2)))))
+
+;; Extract the DWARF dump block for one `DW_TAG_structure_type` named `sname` up to the next top-level DIE.
+(def- struct-die-block ((di str) (sname str)) -> str
+  (let* ((needle (cat "DW_AT_name\t(\"" sname "\")"))
+         (p (string-find di needle 0)))
+    (if (fx< p 0)
+      ""
+      (let* ((e1 (string-find di "DW_TAG_pointer_type" p))
+             (end (if (fx< e1 0) (len di) e1)))
+        (sub di p end)))))
+
+;; Live gdb verification of unboxed all-i64 (`point`, `seg`), unboxed all-f64 (`vec2f`, `dur`), and boxed (`mixed`).
+(def- check-live-gdb-structs ((gdb any) (bin str) (label str)) -> i64 (!io !exec !try)
+  (if (null gdb)
+    (progn (print (cat "[SKIP] " label " live gdb struct check: gdb not found")) 0)
+    (let* ((gr (run-cmd (list gdb "-batch" "-ex" "break inspect-structs" "-ex" "run"
+                              "-ex" "ptype *p" "-ex" "p *p"
+                              "-ex" "ptype *v" "-ex" "p *v"
+                              "-ex" "ptype *m" "-ex" "p *m"
+                              "-ex" "ptype *s" "-ex" "p *s"
+                              "-ex" "ptype *d" "-ex" "p *d" bin)))
+           (out (cdr gr))
+           (f0 (chk (cat label " live gdb p *p reads unboxed point { x = 1111, y = 2222 }")
+                    (and (fx= (car gr) 0)
+                         (has-str out "i64 x;") (has-str out "i64 y;")
+                         (has-str out "x = 1111") (has-str out "y = 2222"))
+                    out))
+           (f1 (chk (cat label " live gdb p *v reads unboxed vec2f { a = 1.5, b = 2.5 }")
+                    (and (fx= (car gr) 0)
+                         (has-str out "f64 a;") (has-str out "f64 b;")
+                         (has-str out "a = 1.5") (has-str out "b = 2.5"))
+                    out))
+           (f2 (chk (cat label " live gdb ptype/p *m reads boxed mixed { aln_value n = 26664, aln_value s }")
+                    (and (fx= (car gr) 0)
+                         (has-str out "aln_value n;") (has-str out "aln_value s;")
+                         (has-str out "n = 26664"))
+                    out))
+           (f3 (chk (cat label " live gdb p *s reads aliased unboxed seg { a = 11, b = 22 }")
+                    (and (fx= (car gr) 0)
+                         (has-str out "i64 a;") (has-str out "i64 b;")
+                         (has-str out "a = 11") (has-str out "b = 22"))
+                    out))
+           (f4 (chk (cat label " live gdb p *d reads aliased unboxed dur { a = 3.25, b = 4.75 }")
+                    (and (fx= (car gr) 0)
+                         (has-str out "a = 3.25") (has-str out "b = 4.75"))
+                    out)))
+      (fx+ (fx+ f0 f1) (fx+ f2 (fx+ f3 f4))))))
+
+;; Deliverable 4: Compound struct/ADT DIEs, phantom-member regression, .debug_str dedup, Mach-O dsymutil, and live gdb.
+(def- test-structs-dedup-gdb ((alien str) (dd any) (dsu any) (gdb any) (src str) (tmp str)) -> i64 (!io !fs !exec !try)
+  (let* ((elf1 (cat tmp "/prog-elf-o1"))
+         (elf2 (cat tmp "/prog-elf-o2"))
+         (a64 (cat tmp "/prog-a64.o"))
+         (mac (cat tmp "/prog-mac.o"))
+         (r0a (run-cmd (list alien "--file" src "--bin" elf1 "-O1" "-g")))
+         (r0b (run-cmd (list alien "--file" src "--bin" elf2 "-O2" "-g")))
+         (r1 (run-cmd (list alien "--file" src "--out-obj" a64 "--target" "aarch64-linux" "-O2" "-g")))
+         (r2 (run-cmd (list alien "--file" src "--out-obj" mac "--target" "aarch64-apple-darwin" "-O2" "-g")))
+         (f0 (chk "ELF64 (-O1 & -O2), AArch64 ELF .o, and Mach-O 64 .o -g build"
+                  (and (fx= (car r0a) 0) (fx= (car r0b) 0) (fx= (car r1) 0) (fx= (car r2) 0))
+                  (cat (cdr r0a) " | " (cdr r0b) " | " (cdr r1) " | " (cdr r2))))
+         (ve1 (verify-and-dump dd elf1 "ELF64 static -O1 -g"))
+         (ve2 (verify-and-dump dd elf2 "ELF64 static -O2 -g"))
+         (va (verify-and-dump dd a64 "AArch64 ELF .o -O2 -g"))
+         (vm (verify-and-dump dd mac "Mach-O 64 .o -O2 -g"))
+         (di (cdr ve2))
+         (pt-blk (struct-die-block di "point"))
+         (vf-blk (struct-die-block di "vec2f"))
+         (sg-blk (struct-die-block di "seg"))
+         (du-blk (struct-die-block di "dur"))
+         (up-blk (struct-die-block di "pt"))
+         (mx-blk (struct-die-block di "mixed"))
+         (wr-blk (struct-die-block di "wrapper"))
+         (sm-blk (struct-die-block di "some"))
+         (dstr (elf-sec-bytes (read-file elf2) ".debug_str"))
+         (f1 (chk "Unboxed/boxed/aliased/grouped struct & ADT DIE layouts + phantom-member guard + .debug_str dedup"
+                  (and (not (null dstr))
+                       (fx= (count-str dstr "Alien compiler (alien -g, DWARF 4 statement lines)" 0 0) 1)
+                       (or (null dd)
+                           (and (has-str pt-blk "DW_AT_byte_size\t(32)")
+                                (has-str pt-blk "DW_AT_data_member_location\t(16)")
+                                (has-str pt-blk "DW_AT_data_member_location\t(24)")
+                                (has-str vf-blk "DW_AT_byte_size\t(32)")
+                                (has-str vf-blk "DW_AT_data_member_location\t(16)")
+                                (has-str sg-blk "DW_AT_byte_size\t(32)")
+                                (has-str sg-blk "DW_AT_data_member_location\t(16)")
+                                (has-str sg-blk "DW_AT_data_member_location\t(24)")
+                                (has-str du-blk "DW_AT_byte_size\t(32)")
+                                (has-str du-blk "DW_AT_data_member_location\t(16)")
+                                (has-str du-blk "DW_AT_data_member_location\t(24)")
+                                (has-str up-blk "DW_AT_byte_size\t(40)")
+                                (fx= (count-str up-blk "DW_TAG_member" 0 0) 2)
+                                (has-str up-blk "DW_AT_name\t(\"x\")")
+                                (has-str up-blk "DW_AT_name\t(\"y\")")
+                                (has-str up-blk "DW_AT_data_member_location\t(24)")
+                                (has-str up-blk "DW_AT_data_member_location\t(32)")
+                                (has-str mx-blk "DW_AT_byte_size\t(40)")
+                                (has-str mx-blk "DW_AT_data_member_location\t(24)")
+                                (has-str mx-blk "DW_AT_data_member_location\t(32)")
+                                (fx= (count-str wr-blk "DW_TAG_member" 0 0) 1)
+                                (has-str wr-blk "DW_AT_name\t(\"inner\")")
+                                (not (has-str wr-blk "DW_AT_name\t(\"point\")"))
+                                (fx= (count-str sm-blk "DW_TAG_member" 0 0) 2)
+                                (has-str sm-blk "DW_AT_name\t(\"_tag\")")
+                                (has-str sm-blk "DW_AT_name\t(\"v\")")
+                                (not (has-str sm-blk "DW_AT_name\t(\"a\")"))
+                                (has-str (cdr va) "DW_TAG_structure_type")
+                                (has-str (cdr vm) "DW_TAG_structure_type"))))
+                  ""))
+         (f2a (check-live-gdb-structs gdb elf1 "ELF64 -O1 -g"))
+         (f2b (check-live-gdb-structs gdb elf2 "ELF64 -O2 -g"))
+         (f3 (if (or (null dsu) (null dd))
+               (progn (print "[SKIP] Mach-O dsymutil struct check: dsymutil/llvm-dwarfdump not found") 0)
+               (let* ((ym (cat tmp "/dmap.yml"))
+                      (ds (cat tmp "/prog.dSYM"))
+                      (_w (write-file ym (cat "---\ntriple: 'arm64-apple-darwin'\nbinary-path: '" mac
+                                              "'\nobjects:\n  - filename: '" mac
+                                              "'\n    symbols:\n      - { sym: _main, objAddr: 0x0, binAddr: 0x100004000, size: 0x100 }\n")))
+                      (dr (run-cmd (list dsu "-y" ym "-o" ds)))
+                      (dbin (cat ds "/Contents/Resources/DWARF/dmap.yml"))
+                      (dv (if (and (fx= (car dr) 0) (sh/file-p dbin))
+                            (run-cmd (list dd "--verify" dbin))
+                            (cons 1 (cdr dr)))))
+                 (chk "Mach-O 64 dsymutil + llvm-dwarfdump --verify with __debug_str & struct DIEs"
+                      (and (fx= (car dr) 0) (fx= (car dv) 0)) (cdr dv))))))
+    (fx+ (fx+ f0 f1) (fx+ (fx+ (car ve1) (car ve2)) (fx+ (fx+ (car va) (car vm)) (fx+ (fx+ f2a f2b) f3))))))
+
+;; Run all 4 deliverables in an isolated temporary directory and return 0 on full pass.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((alien "build/alien")
+         (dd (find-dwarfdump))
+         (nm (find-llvm-nm))
+         (dsu (find-dsymutil))
+         (gdb (find-gdb))
+         (tmp (sh/mktemp-dir "p5_dwarf_10t"))
+         (src (cat tmp "/prog.aln"))
+         (_w (write-file src (sample-program)))
+         (f1 (test-android-target alien dd src tmp "aarch64-linux-android"))
+         (f2 (test-android-target alien dd src tmp "x86-64-linux-android"))
+         (f3 (test-win64-coff alien dd nm src tmp))
+         (f4 (test-wasm32 alien dd src tmp))
+         (f5 (test-structs-dedup-gdb alien dd dsu gdb src tmp))
+         (_rm (sh/rm-rf tmp))
+         (tot (fx+ (fx+ f1 f2) (fx+ (fx+ f3 f4) f5))))
+    (if (fx= tot 0)
+      (progn (print "p5-dwarf-10target-structs: ALL PASS") 0)
+      (progn (print (cat "p5-dwarf-10target-structs: " (str tot) " check(s) failed")) 1))))

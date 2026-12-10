@@ -635,7 +635,7 @@
 (def- xa-obj-coff-as-str (payload)
   (if (stringp payload) payload (xa-dwc-bytes (reverse payload))))
 
-;; Map logical DWARF relocation target symbol to its COFF section symbol table index (sections 7..13 = syms 12..24).
+;; Map logical DWARF relocation target symbol to its COFF section symbol table index (sections 7..14 = syms 12..26).
 (def- xa-obj-coff-dw-target-sym (k)
   (cond
     ((eq k 'text) 0)
@@ -645,6 +645,7 @@
     ((eq k 'ranges) 18)
     ((eq k 'frame) 22)
     ((eq k 'loc) 24)
+    ((eq k 'str) 26)
     (t (error (cat "xa-obj-coff-emit-dbg: unknown DWARF reloc target: " (str k))))))
 
 ;; Convert DWARF relocs `(off ty tgt addend)` into `(coff-rels . patch-map)` using ADDR64 (1) and SECREL (11),
@@ -671,9 +672,10 @@
 (def xa-obj-coff-dw-rels-check (rels sec-sz)
   (xa-obj-coff-proc-dw-rels rels sec-sz (map) nil))
 
-;; Build all 7 DWARF 4 section records for Win64 COFF from assembled `.text`/`.data`, ObjBundle symbols and `-g` spec.
-;; Returns a list of 7 records `(name payload patch-map relocs align-chars)` for `.debug_abbrev`..`.debug_loc`.
-(def- xa-obj-coff-build-dwarf (text-s data-s locals globals dbg funs ftypes) (!fs-ro !try)
+;; Build all 8 DWARF 4 section records for Win64 COFF from assembled `.text`/`.data`, ObjBundle symbols, `-g` spec
+;; and optional `extra` (`#(xdbg-tbl dctx funs ftypes)` for locals, statement lines, inlined frames and structs).
+;; Returns a list of 8 records `(name payload patch-map relocs align-chars)` for `.debug_abbrev`..`.debug_str`.
+(def- xa-obj-coff-build-dwarf (text-s data-s locals globals dbg extra) (!fs-ro !try)
   (let* ((bs (xa-dwo-m-bundle-syms (append locals globals) data-s (map) (map) nil))
          (lmap (at bs 0))
          (usrcs (nth 1 dbg))
@@ -685,27 +687,30 @@
          (ufs (xa-dw-filter-user fs t nil))
          (rfs (xa-dw-filter-user fs nil nil))
          (disp (xa-dw-display dbg))
-         (ppr (if (null funs) (cons (map) "") (xa-dwl-cu-params ufs funs ftypes text-s 0 (map) 0 nil nil)))
-         (pm (car ppr))
-         (loc-s (cdr ppr))
-         (l1 (xa-dwo-line ufs (at disp 1) nil 0))
+         (ex (xa-dwo-build-extra ufs text-s sc extra nil nil (xa-dw-scan-structs usrcs)))
+         (uss (car ex))
+         (uext (cdr ex))
+         (loc-s (if (vecp uext) (at uext 4) ""))
+         (l1 (xa-dwo-line ufs (at disp 1) uss 0))
          (l1b (xa-dwo-bytes l1))
          (l2 (xa-dwo-line rfs (append (at disp 3) (list "<alien-runtime>")) nil (string-length l1b)))
          (line-s (string-append l1b (xa-dwo-bytes l2)))
          (rg1 (xa-dw-ranges (xa-dwo-rel-runs ufs) nil))
          (rg-s (string-append rg1 (xa-dw-ranges (xa-dwo-rel-runs rfs) nil)))
-         (i1 (xa-dwo-cu-info-pm ufs (if (null (at disp 1)) "<unknown>" (car (at disp 1))) (at disp 0) 0 0 0 pm))
-         (i1b (xa-dwo-bytes i1))
-         (i2 (xa-dwo-cu-info-pm rfs "<alien-runtime>" (at disp 2) (string-length rg1) (string-length l1b)
-               (string-length i1b) nil))
-         (info-s (string-append i1b (xa-dwo-bytes i2)))
+         (i1 (xa-dwo-cu-info ufs (if (null (at disp 1)) "<unknown>" (car (at disp 1))) (at disp 0) 0 0 0 uext
+               (xa-dw-strtab-new)))
+         (i1b (at i1 0))
+         (i2 (xa-dwo-cu-info rfs "<alien-runtime>" (at disp 2) (string-length rg1) (string-length l1b)
+               (string-length i1b) nil (at i1 1)))
+         (info-s (string-append i1b (at i2 0)))
+         (str-s (xa-dw-strtab-bytes (at i2 1)))
          (a1 (xa-dwo-aranges (xa-dw-runs ufs 0 nil nil) 0 0))
          (a1b (xa-dwo-bytes a1))
          (a2 (xa-dwo-aranges (xa-dw-runs rfs 0 nil nil) (string-length i1b) (string-length a1b)))
          (ar-s (string-append a1b (xa-dwo-bytes a2)))
          (fr (xa-dwc-debug-frame text-s 0 (xa-dw-cfi-funcs fs 0 nil) nil))
          (fr-s (at fr 0))
-         (ir (xa-obj-coff-proc-dw-rels (append (cdr i1) (cdr i2)) (string-length info-s) (map) nil))
+         (ir (xa-obj-coff-proc-dw-rels (append (at i1 2) (at i2 2)) (string-length info-s) (map) nil))
          (lr (xa-obj-coff-proc-dw-rels (append (cdr l1) (cdr l2)) (string-length line-s) (map) nil))
          (ar (xa-obj-coff-proc-dw-rels (append (cdr a1) (cdr a2)) (string-length ar-s) (map) nil))
          (frr (xa-obj-coff-proc-dw-rels (xa-dwo-frame-rel (at fr 3) nil) (string-length fr-s) (map) nil))
@@ -719,7 +724,8 @@
           (list ".debug_ranges" rg-s (map) nil c1)
           (list ".debug_aranges" ar-s (cdr ar) (car ar) c1)
           (list ".debug_frame" fr-s (cdr frr) (car frr) c8)
-          (list ".debug_loc" loc-s (map) nil c1))))
+          (list ".debug_loc" loc-s (map) nil c1)
+          (list ".debug_str" str-s (map) nil c1))))
 
 ;; Emit COFF section + aux symbol entries for DWARF sections `dsecs` from section number `secn`, returning
 ;; `(str-rev str-off acc shdr-names)` with inline names for <= 8 bytes or `"/<str-table-offset>"` for > 8 bytes.
@@ -775,11 +781,11 @@
         (xa-obj-coff-push-reloc-tbl (nth 3 ds) (nth 3 l))
         (xa-obj-coff-push-dw-bodies (cdr dsecs) (cdr lays))))))
 
-;; Emit a PE/COFF AMD64 .obj byte list with DWARF 4 debug sections (`.debug_abbrev`..`.debug_loc`) and 0-byte
+;; Emit a PE/COFF AMD64 .obj byte list with DWARF 4 debug sections (`.debug_abbrev`..`.debug_str`) and 0-byte
 ;; `.text`/`.data`/`.bss`/`.xdata`/`.pdata` section drift vs `xa-obj-coff-emit`.
-(def xa-obj-coff-emit-dbg (bundle0 dbg funs ftypes) (!fs-ro !try)
+(def xa-obj-coff-emit-dbg (bundle0 dbg extra) (!fs-ro !try)
   (let* ((bundle (xa-obj-prune-bss-bundle bundle0))
          (dsecs (xa-obj-coff-build-dwarf (xa-obj-coff-as-str (xa-obj-b-text bundle))
                   (xa-obj-coff-as-str (xa-obj-b-data bundle))
-                  (xa-obj-b-locals bundle) (xa-obj-b-globals bundle) dbg funs ftypes)))
+                  (xa-obj-b-locals bundle) (xa-obj-b-globals bundle) dbg extra)))
     (xa-obj-coff-emit-with-dsecs bundle dsecs)))

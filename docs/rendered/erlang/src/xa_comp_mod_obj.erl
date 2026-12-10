@@ -2315,16 +2315,18 @@ end, ObjAlts)
                     case (Dbg =:= nil orelse Dbg =:= []) of
                         true -> xa_obj_coff_emit(Bundle);
                         false ->
-                            Tt = xa_cmod_typtbl(Cmod0),
-                            xa_obj_coff_emit_dbg(
-                                Bundle,
-                                Dbg,
-                                xa_cmod_xcmfuns(Cmod0),
+                            Sp = xa_dwo_split_xdbg_bundle(Bundle),
+                            Tt = xa_cmod_typtbl(Modf),
+                            Extra = al_vec([
+                                al_cdr(Sp),
+                                xa_cmod_xcmdbg(Modf),
+                                xa_cmod_xcmfuns(Modf),
                                 case (is_list(Tt) andalso Tt =/= []) of
                                     true -> al_car(Tt);
                                     false -> nil
                                 end
-                            )
+                            ]),
+                            xa_obj_coff_emit_dbg(al_car(Sp), Dbg, Extra)
                     end;
                 false -> xa_obj_emit_elf_with_dbg(Bundle, Modf, TgtDesc)
             end
@@ -3961,14 +3963,13 @@ xa_compile_air_obj_cli() ->
     Adbg = case al_null(maps:get("debug-comp-dir", Opts, nil)) of
         true -> nil;
         false -> case (al_truthy(xa_tgt_apple_p(Td0)) orelse
+            al_truthy(xa_tgt_android_p(Td0)) orelse
+            al_truthy(xa_tgt_coff_p(Td0)) orelse
             (Tname =:= "x86-64-linux") orelse
             (Tname =:= "aarch64-linux")) of
             true -> D0 = xa_dwarf_obj_cli_dbg(Opts),
             (D0 ++ [xa_dws_ctx(al_nth(1, D0))]);
-            false -> case al_truthy(xa_tgt_coff_p(Td0)) of
-                true -> xa_dwarf_obj_cli_dbg(Opts);
-                false -> nil
-            end
+            false -> nil
         end
     end,
     Wdbg = case (al_truthy(xa_tgt_wasm_p(Td0)) andalso (not al_null(maps:get("debug-comp-dir", Opts, nil)))) of

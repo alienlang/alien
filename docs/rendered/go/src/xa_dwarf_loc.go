@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 74 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 78 fns, 0 structs | 0 effectful]
 // effects: pmap=1
 package alien
 
@@ -879,19 +879,35 @@ func xaDwlDwreg(r any, a64 any) any {
 	}
 }
 
+// True when DWARF type key `ty` names a tagged heap struct/ADT pointer (`struct:*` or `data:*`).
+func xaDwlPtrTypeP(ty any) any {
+	return alAnd(
+		stringp(ty),
+		func() any {
+			return alOr(xaDwPrefixP(ty, "struct:"), func() any { return xaDwPrefixP(ty, "data:") })
+		},
+	)
+}
+
 // Location expression of a value in register `r`: the tagged word, shown untagged (`word >> 3`) when it is a fixnum
 // (low three bits clear), as a computed value.
 func xaDwlExpr(r any, a64 any) any {
 	return xaDwcBytes(reverse([]any{alWrap((112 + xaDwlDwreg(r, a64))), 0, 18, 55, 26, 40, 2, 0, 51, 38, 159}))
 }
 
+// Location expression of a tagged heap pointer in register `r`: clears the 3-bit low heap tag (`word & ~7`)
+// before `DW_OP_stack_value` so `DW_TAG_pointer_type` dereferences (`p *p`) read the real heap object.
+func xaDwlExprPtr(r any, a64 any) any {
+	return xaDwcBytes(reverse([]any{alWrap((112 + xaDwlDwreg(r, a64))), 0, 55, 32, 26, 159}))
+}
+
 // Location-list bytes of ranges `rs` in a function at address `base`, terminated by the end-of-list entry.
-func xaDwlLoclist(rs any, base any, acc any, a64 any) any {
+func xaDwlLoclist(rs any, base any, acc any, a64 any, ptrP any) any {
 	if (rs == nil) {
 		return xaDwJoin(reverse(alCons(xaDwJoin([]any{xaDwU64(0), xaDwU64(0)}), acc)))
 	} else {
 		r := alHead(rs)
-		e := xaDwlExpr(nth(2, r), a64)
+		e := func() any { if alTruthy(ptrP) { return xaDwlExprPtr(nth(2, r), a64) }; return xaDwlExpr(nth(2, r), a64) }()
 		return xaDwlLoclist(
 			alTail(rs),
 			base,
@@ -904,6 +920,7 @@ func xaDwlLoclist(rs any, base any, acc any, a64 any) any {
 				},
 			), acc),
 			a64,
+			ptrP,
 		)
 	}
 }
@@ -926,7 +943,7 @@ func xaDwlFnParams(names any, ranges any, base any, pos any, loc any, acc any, a
 				a64,
 			)
 		} else {
-			ll := xaDwlLoclist(rs, base, nil, a64)
+			ll := xaDwlLoclist(rs, base, nil, a64, nil)
 			return xaDwlFnParams(
 				alTail(names),
 				alTail(ranges),
@@ -974,13 +991,16 @@ func xaDwlCuParams(fs any, funs any, ftypes any, img any, vb any, m any, pos any
 	}
 }
 
-// DWARF 4 location expression bytes for local variable type `vty` (`"val"`, `"i64"`, `"f64"`, `"b1"`) at resolved
-// location `xloc` (`(gpr . r)`, `(xmm . r)`, `(fpr . r)`, or `(mem . fp-off)`).
+// DWARF 4 location expression bytes for local variable type `vty` (`"val"`, `"i64"`, `"f64"`, `"b1"`, or
+// `"struct:*"`/`"data:*"`) at resolved location `xloc` (`(gpr . r)`, `(xmm . r)`, `(fpr . r)`, or `(mem . fp-off)`).
 func xaDwlLocalExpr(vty any, xloc any, a64 any) any {
 	tag := alHead(xloc)
 	val := alTail(xloc)
+	ptrP := xaDwlPtrTypeP(vty)
 	if alEq(tag, alSym("gpr")) {
-		if alEqual(vty, "val") {
+		if alTruthy(ptrP) {
+			return xaDwlExprPtr(val, a64)
+		} else if alEqual(vty, "val") {
 			return xaDwlExpr(val, a64)
 		} else {
 			return xaDwU8(alWrap((80 + xaDwlDwreg(val, a64))))
@@ -994,7 +1014,9 @@ func xaDwlLocalExpr(vty any, xloc any, a64 any) any {
 		}
 	} else if alEq(tag, alSym("mem")) {
 		fb := alCat(xaDwU8(145), xaDwSleb(alWrap((val - 16))))
-		if alEqual(vty, "val") {
+		if alTruthy(ptrP) {
+			return alCat(fb, xaDwcBytes(reverse([]any{6, 55, 32, 26, 159})))
+		} else if alEqual(vty, "val") {
 			return alCat(fb, xaDwcBytes(reverse([]any{6, 18, 55, 26, 40, 2, 0, 51, 38, 159})))
 		} else {
 			return fb
@@ -1899,51 +1921,86 @@ func xaDwlFnVars(recs any, fstarts any, flo any, fhi any, img any, vb any, pos a
 }
 
 // Parameter location-list relocations for Mach-O 64 (`rel1` non-nil) across ranges `rs` starting at `pos`.
-func xaDwlParamLocRels(rs any, pos any, rel1 any, acc any) any {
+func xaDwlParamLocRels(rs any, pos any, rel1 any, ptrP any, acc any) any {
 	if ((rs == nil) || (rel1 == nil)) {
 		return acc
 	} else {
 		r := alHead(rs)
-		e := xaDwlExpr(nth(2, r), true)
+		e := func() any { if alTruthy(ptrP) { return xaDwlExprPtr(nth(2, r), true) }; return xaDwlExpr(nth(2, r), true) }()
 		esz := alWrap((18 + alLen(e)))
 		return xaDwlParamLocRels(
 			alTail(rs),
 			alWrap((pos + esz)),
 			rel1,
+			ptrP,
 			alCons(alCons(alWrap((pos + 8)), rel1), alCons(alCons(pos, rel1), acc)),
 		)
 	}
 }
 
-// Like `xa-dwl-fn-params`, also collecting Mach-O 64 `rel1` relocations on `.debug_loc` range entries.
-func xaDwlFnParamsRel(names any, ranges any, base any, pos any, loc any, rels any, acc any, a64 any, rel1 any) any {
+// Normalize a type-table parameter type into a DWARF type-map key (`"struct:<name>"`, `"data:<name>"`, or `"val"`).
+func xaDwlParamTypeKey(ty any) any {
+	if stringp(ty) {
+		s := stringDowncase(ty)
+		if (alTruthy(xaDwPrefixP(s, "struct:")) || alTruthy(xaDwPrefixP(s, "data:"))) {
+			return s
+		} else {
+			return "val"
+		}
+	} else if symbolp(ty) {
+		return xaDwlParamTypeKey(alStr(ty))
+	} else if pairp(ty) {
+		return xaDwlParamTypeKey(alHead(ty))
+	} else {
+		return "val"
+	}
+}
+
+// Parameter type-key list for function `name` from `ftypes` (nil when unavailable).
+func xaDwlFnPtypes(name any, ftypes any) any {
+	hit := func() any { if (ftypes == nil) { return nil }; return xaSbGet(name, ftypes) }()
+	if (pairp(hit) && pairp(alTail(hit)) && pairp(alHead(alTail(hit)))) {
+		return alHead(alTail(hit))
+	} else {
+		return nil
+	}
+}
+
+// Like `xa-dwl-fn-params`, also collecting Mach-O 64 `rel1` relocations on `.debug_loc` range entries and
+// carrying per-parameter type keys `(list name loc-off-or-nil ty-key)`.
+func xaDwlFnParamsRel(names any, ptys any, ranges any, base any, pos any, loc any, rels any, acc any, a64 any, rel1 any) any {
 	if (names == nil) {
 		return []any{reverse(acc), pos, loc, rels}
 	} else {
 		rs := func() any { if pairp(ranges) { return alHead(ranges) }; return nil }()
+		tk := func() any { if pairp(ptys) { return xaDwlParamTypeKey(alHead(ptys)) }; return "val" }()
+		pt1 := func() any { if pairp(ptys) { return alTail(ptys) }; return nil }()
 		if (rs == nil) {
 			return xaDwlFnParamsRel(
 				alTail(names),
+				pt1,
 				func() any { if pairp(ranges) { return alTail(ranges) }; return nil }(),
 				base,
 				pos,
 				loc,
 				rels,
-				alCons(alCons(alHead(names), nil), acc),
+				alCons([]any{alHead(names), nil, tk}, acc),
 				a64,
 				rel1,
 			)
 		} else {
-			ll := xaDwlLoclist(rs, base, nil, a64)
-			pr := xaDwlParamLocRels(rs, pos, rel1, rels)
+			ptrP := xaDwlPtrTypeP(tk)
+			ll := xaDwlLoclist(rs, base, nil, a64, ptrP)
+			pr := xaDwlParamLocRels(rs, pos, rel1, ptrP, rels)
 			return xaDwlFnParamsRel(
 				alTail(names),
+				pt1,
 				alTail(ranges),
 				base,
 				alWrap((pos + alLen(ll))),
 				alCons(ll, loc),
 				pr,
-				alCons(alCons(alHead(names), pos), acc),
+				alCons([]any{alHead(names), pos, tk}, acc),
 				a64,
 				rel1,
 			)
@@ -1971,12 +2028,14 @@ func xaDwlCuAll(fs any, funs any, ftypes any, img any, vb any, fnLocalsMap any, 
 				return nil
 			}
 		}()
+		ptys := func() any { if (pnames == nil) { return nil }; return xaDwlFnPtypes(alAt(f, 2), ftypes) }()
 		pr := func() any {
 			if (pnames == nil) {
 				return []any{nil, pos, loc, rels}
 			} else {
 				return xaDwlFnParamsRel(
 					pnames,
+					ptys,
 					xaDwlFnLocs(img, alWrap((flo - vb)), alWrap((fhi - flo)), alLen(pnames), a64),
 					flo,
 					pos,

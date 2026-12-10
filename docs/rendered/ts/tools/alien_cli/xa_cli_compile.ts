@@ -1000,9 +1000,10 @@ export function xacDebugInfoErr(opts: XacOpts): unknown {
   } else if ((al_truthy(xacNonX64TargetP(opts)) &&
     (!al_truthy(xacA64TargetP(opts))) &&
     (!al_truthy(xacAppleTargetP(opts))) &&
+    (!al_truthy(xacAndroidTargetP(opts))) &&
     (!al_truthy(xacWindowsTargetP(opts))) &&
     (!al_truthy(xacWasmTargetP(opts))))) {
-    return ("-g is not supported for --target " + (opts.get("target") ?? null) + " yet (x86-64/AArch64 Linux, Apple Silicon Mach-O, Windows x64 COFF, and wasm32 only, see docs/DEBUG-INFO.md)");
+    return ("-g is not supported for --target " + (opts.get("target") ?? null) + " yet (x86-64/AArch64 Linux & Android, Apple Silicon Mach-O, Windows x64 COFF, and wasm32 only, see docs/DEBUG-INFO.md)");
   } else if ((al_truthy(xacAppleDebugLinkP(opts)) && (!al_truthy(xacAppleLinkHostOkP())))) {
     return ("-g with " + ((!((opts.get("link-shared") ?? null) === null)) ? "--link-shared" : ((!((opts.get("link-exe") ?? null) === null)) ? "--link-exe" : "temporary linking")) + " on Apple targets requires a macOS host with Apple clang and dsymutil (on Linux cross-compilation, use --out-obj <path.o> -g or --link-staticlib <path.a> -g)");
   } else if ((al_truthy(xacWindowsTargetP(opts)) &&

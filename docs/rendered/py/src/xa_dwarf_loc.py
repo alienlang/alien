@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 74 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 78 fns, 0 structs | 0 effectful]
 # effects: pmap=1
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -10,6 +10,7 @@ def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -660,18 +661,31 @@ def xa_dwl_dwreg(r, a64):
     else:
         return nth(r, [0, 2, 1, 3, 7, 6, 4, 5])
 
+# True when DWARF type key `ty` names a tagged heap struct/ADT pointer (`struct:*` or `data:*`).
+def xa_dwl_ptr_type_p(ty):
+    return (
+        al_or(xa_dw_prefix_p(ty, "struct:"), lambda: xa_dw_prefix_p(ty, "data:"))
+        if stringp(ty)
+        else None
+    )
+
 # Location expression of a value in register `r`: the tagged word, shown untagged (`word >> 3`) when it is a fixnum
 # (low three bits clear), as a computed value.
 def xa_dwl_expr(r, a64):
     return xa_dwc_bytes(reverse([al_wrap((112 + xa_dwl_dwreg(r, a64))), 0, 18, 55, 26, 40, 2, 0, 51, 38, 159]))
 
+# Location expression of a tagged heap pointer in register `r`: clears the 3-bit low heap tag (`word & ~7`)
+# before `DW_OP_stack_value` so `DW_TAG_pointer_type` dereferences (`p *p`) read the real heap object.
+def xa_dwl_expr_ptr(r, a64):
+    return xa_dwc_bytes(reverse([al_wrap((112 + xa_dwl_dwreg(r, a64))), 0, 55, 32, 26, 159]))
+
 # Location-list bytes of ranges `rs` in a function at address `base`, terminated by the end-of-list entry.
-def xa_dwl_loclist(rs, base, acc, a64):
+def xa_dwl_loclist(rs, base, acc, a64, ptr_p):
     if (rs is None):
         return xa_dw_join(reverse(cons(xa_dw_join([xa_dw_u64(0), xa_dw_u64(0)]), acc)))
     else:
         r = head(rs)
-        e = xa_dwl_expr(nth(2, r), a64)
+        e = (xa_dwl_expr_ptr(nth(2, r), a64) if al_truthy(ptr_p) else xa_dwl_expr(nth(2, r), a64))
         return xa_dwl_loclist(tail(rs), base, cons(
             xa_dw_join(
                 [
@@ -682,7 +696,7 @@ def xa_dwl_loclist(rs, base, acc, a64):
                 ]
             ),
             acc
-        ), a64)
+        ), a64, ptr_p)
 
 # Parameter entries `(name . loclist-offset-or-nil)` of one function, appending its lists to `loc` (reversed byte
 # strings, `pos` bytes so far); returns `(entries pos . loc)`.
@@ -694,7 +708,7 @@ def xa_dwl_fn_params(names, ranges, base, pos, loc, acc, a64):
         if (rs is None):
             return xa_dwl_fn_params(tail(names), (tail(ranges) if pairp(ranges) else None), base, pos, loc, cons(cons(head(names), None), acc), a64)
         else:
-            ll = xa_dwl_loclist(rs, base, None, a64)
+            ll = xa_dwl_loclist(rs, base, None, a64, None)
             return xa_dwl_fn_params(tail(names), tail(ranges), base, al_wrap((pos + al_len(ll))), cons(ll, loc), cons(cons(head(names), pos), acc), a64)
 
 # Parameter information of the user records `fs` over the image `img` (mapped at `vb`), the function table `funs`
@@ -718,13 +732,16 @@ def xa_dwl_cu_params(fs, funs, ftypes, img, vb, m, pos, loc, a64):
             r = xa_dwl_fn_params(names, rngs, al_at(f, 0), pos, loc, None, a64)
             return xa_dwl_cu_params(tail(fs), funs, ftypes, img, vb, map_put(m, al_at(f, 0), head(r)), head(tail(r)), tail(tail(r)), a64)
 
-# DWARF 4 location expression bytes for local variable type `vty` (`"val"`, `"i64"`, `"f64"`, `"b1"`) at resolved
-# location `xloc` (`(gpr . r)`, `(xmm . r)`, `(fpr . r)`, or `(mem . fp-off)`).
+# DWARF 4 location expression bytes for local variable type `vty` (`"val"`, `"i64"`, `"f64"`, `"b1"`, or
+# `"struct:*"`/`"data:*"`) at resolved location `xloc` (`(gpr . r)`, `(xmm . r)`, `(fpr . r)`, or `(mem . fp-off)`).
 def xa_dwl_local_expr(vty, xloc, a64):
     tag = head(xloc)
     val = tail(xloc)
+    ptr_p = xa_dwl_ptr_type_p(vty)
     if al_eq(tag, sym("gpr")):
-        if al_equal(vty, "val"):
+        if al_truthy(ptr_p):
+            return xa_dwl_expr_ptr(val, a64)
+        elif al_equal(vty, "val"):
             return xa_dwl_expr(val, a64)
         else:
             return xa_dw_u8(al_wrap((80 + xa_dwl_dwreg(val, a64))))
@@ -736,7 +753,9 @@ def xa_dwl_local_expr(vty, xloc, a64):
             return (xa_dw_u8(144) + xa_dw_uleb(dwr))
     elif al_eq(tag, sym("mem")):
         fb = (xa_dw_u8(145) + xa_dw_sleb(al_wrap((val - 16))))
-        if al_equal(vty, "val"):
+        if al_truthy(ptr_p):
+            return (fb + xa_dwc_bytes(reverse([6, 55, 32, 26, 159])))
+        elif al_equal(vty, "val"):
             return (fb + xa_dwc_bytes(reverse([6, 18, 55, 26, 40, 2, 0, 51, 38, 159])))
         else:
             return fb
@@ -1562,27 +1581,54 @@ def xa_dwl_fn_vars(recs, fstarts, flo, fhi, img, vb, pos, loc, rels, a64, rel1, 
         return xa_dwl_emit_var_locs(resolved, pos, loc, rels, rel1, acc)
 
 # Parameter location-list relocations for Mach-O 64 (`rel1` non-nil) across ranges `rs` starting at `pos`.
-def xa_dwl_param_loc_rels(rs, pos, rel1, acc):
+def xa_dwl_param_loc_rels(rs, pos, rel1, ptr_p, acc):
     if ((rs is None) or (rel1 is None)):
         return acc
     else:
         r = head(rs)
-        e = xa_dwl_expr(nth(2, r), True)
+        e = (xa_dwl_expr_ptr(nth(2, r), True) if al_truthy(ptr_p) else xa_dwl_expr(nth(2, r), True))
         esz = al_wrap((18 + al_len(e)))
-        return xa_dwl_param_loc_rels(tail(rs), al_wrap((pos + esz)), rel1, cons(cons(al_wrap((pos + 8)), rel1), cons(cons(pos, rel1), acc)))
+        return xa_dwl_param_loc_rels(tail(rs), al_wrap((pos + esz)), rel1, ptr_p, cons(cons(al_wrap((pos + 8)), rel1), cons(cons(pos, rel1), acc)))
 
-# Like `xa-dwl-fn-params`, also collecting Mach-O 64 `rel1` relocations on `.debug_loc` range entries.
-def xa_dwl_fn_params_rel(names, ranges, base, pos, loc, rels, acc, a64, rel1):
+# Normalize a type-table parameter type into a DWARF type-map key (`"struct:<name>"`, `"data:<name>"`, or `"val"`).
+def xa_dwl_param_type_key(ty):
+    if stringp(ty):
+        s = string_downcase(ty)
+        if (al_truthy(xa_dw_prefix_p(s, "struct:")) or al_truthy(xa_dw_prefix_p(s, "data:"))):
+            return s
+        else:
+            return "val"
+    elif symbolp(ty):
+        return xa_dwl_param_type_key(symbol_to_string(ty))
+    elif pairp(ty):
+        return xa_dwl_param_type_key(head(ty))
+    else:
+        return "val"
+
+# Parameter type-key list for function `name` from `ftypes` (nil when unavailable).
+def xa_dwl_fn_ptypes(name, ftypes):
+    hit = (None if (ftypes is None) else xa_sb_get(name, ftypes))
+    if (pairp(hit) and pairp(tail(hit)) and pairp(head(tail(hit)))):
+        return head(tail(hit))
+    else:
+        return None
+
+# Like `xa-dwl-fn-params`, also collecting Mach-O 64 `rel1` relocations on `.debug_loc` range entries and
+# carrying per-parameter type keys `(list name loc-off-or-nil ty-key)`.
+def xa_dwl_fn_params_rel(names, ptys, ranges, base, pos, loc, rels, acc, a64, rel1):
     if (names is None):
         return [reverse(acc), pos, loc, rels]
     else:
         rs = (head(ranges) if pairp(ranges) else None)
+        tk = (xa_dwl_param_type_key(head(ptys)) if pairp(ptys) else "val")
+        pt1 = (tail(ptys) if pairp(ptys) else None)
         if (rs is None):
-            return xa_dwl_fn_params_rel(tail(names), (tail(ranges) if pairp(ranges) else None), base, pos, loc, rels, cons(cons(head(names), None), acc), a64, rel1)
+            return xa_dwl_fn_params_rel(tail(names), pt1, (tail(ranges) if pairp(ranges) else None), base, pos, loc, rels, cons([head(names), None, tk], acc), a64, rel1)
         else:
-            ll = xa_dwl_loclist(rs, base, None, a64)
-            pr = xa_dwl_param_loc_rels(rs, pos, rel1, rels)
-            return xa_dwl_fn_params_rel(tail(names), tail(ranges), base, al_wrap((pos + al_len(ll))), cons(ll, loc), pr, cons(cons(head(names), pos), acc), a64, rel1)
+            ptr_p = xa_dwl_ptr_type_p(tk)
+            ll = xa_dwl_loclist(rs, base, None, a64, ptr_p)
+            pr = xa_dwl_param_loc_rels(rs, pos, rel1, ptr_p, rels)
+            return xa_dwl_fn_params_rel(tail(names), pt1, tail(ranges), base, al_wrap((pos + al_len(ll))), cons(ll, loc), pr, cons([head(names), pos, tk], acc), a64, rel1)
 
 # Compute both formal parameters and local variables for all user records `fs`:
 # returns `#(param-map var-map debug-loc-bytes loc-rels)`.
@@ -1602,10 +1648,11 @@ def xa_dwl_cu_all(fs, funs, ftypes, img, vb, fn_locals_map, var_starts, jts, a64
                 (not al_truthy(xa_dwl_f64_fn_p(al_at(f, 2), ftypes))))
             else None
         )
+        ptys = (None if (pnames is None) else xa_dwl_fn_ptypes(al_at(f, 2), ftypes))
         pr = (
             [None, pos, loc, rels]
             if (pnames is None)
-            else xa_dwl_fn_params_rel(pnames, xa_dwl_fn_locs(img, al_wrap((flo - vb)), al_wrap((fhi - flo)), al_len(pnames), a64), flo, pos, loc, rels, None, a64, rel1)
+            else xa_dwl_fn_params_rel(pnames, ptys, xa_dwl_fn_locs(img, al_wrap((flo - vb)), al_wrap((fhi - flo)), al_len(pnames), a64), flo, pos, loc, rels, None, a64, rel1)
         )
         pm1 = (pm if (nth(0, pr) is None) else map_put(pm, flo, nth(0, pr)))
         lhit = (

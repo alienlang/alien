@@ -2469,7 +2469,7 @@
            (xa-be-wasm-emit-insts insts (fx+ i 2) n bi fx (cdr r) (car r))))
         (t
          (let* ((src (xa-air-inst-src ins))
-                (acc0 (if (and (numberp src) (not (null (xa-be-wasm-o mc "dbg")))) (cons (list 'dbg src) acc) acc))
+                (acc0 (if (and (not (null src)) (not (null (xa-be-wasm-o mc "dbg")))) (cons (list 'dbg src) acc) acc))
                 (r (xa-be-wasm-lower-inst ins bi i fx mc acc0))
                 (a1 (if (and (get fx "use-tlim8") (xa-be-wasm-may-grow-p ins (get (cdr r) "nogc")))
                       (xa-obj-wasm-local-set (get fx "tlim8") (xa-obj-wasm-global-get (xa-be-wasm-g-lim 8) (car r)))
@@ -2586,8 +2586,9 @@
                   (_ (if (and ns (or (xa-air-v-in-list-p 123 pv) (xa-air-v-in-list-p 123 (get fx "res"))
                                      (xa-air-v-in-list-p 123 (get fx "ltypes"))))
                        (error (cat "unsupported on wasm32 with --wasm-no-simd: v128 value in " (str nm))) t))
-                  (r (xa-be-wasm-emit-body fn fx mc)))
-             (cons (list nm pv (get fx "res") (reverse (get fx "ltypes")) (car r)) (cdr r)))))))))
+                  (r (xa-be-wasm-emit-body fn fx mc))
+                  (mc1 (xa-obj-wasm-rec-dbg-vmap (cdr r) rt-p nm fn fx pv)))
+             (cons (list nm pv (get fx "res") (reverse (get fx "ltypes")) (car r)) mc1))))))))
 
 ;; Add one reference to each of names in the count map m.
 (def xa-be-wasm-ns-bump (names m)
