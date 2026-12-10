@@ -1,12 +1,18 @@
-;;; AlienOS Capstone V2.1: freestanding Typed Alien-S decision leaves for C8, C9, C10a, C10b.
+;;; AlienOS Capstone V2.1: freestanding Typed Alien-S decision leaves for C8..C13.
 ;;; Pure Typed Alien-S (no heap, no FP, <= 2 flattened ABI words, zero constant pool)
 ;;; passing build/alien-ir-verify --strict-unpriv on both x86-64 and AArch64.
 ;;;
 ;;; C ABI summary (every (slice u8) flattens to 2 ABI words: ptr, len):
-;;;   cap_ks_op_admit(args, args_len)         [2 words, 23 x i64 = 184 B]
-;;;   cap_aosk_fresh_admit(args, args_len)    [2 words, 10 x i64 = 80 B]
-;;;   cap_hybrid_sig_count(args, args_len)    [2 words, 24 + n*40 B]
-;;;   cap_classical_sig_count(args, args_len) [2 words, 24 + n*40 B]
+;;;   Kernel-linked leaves (xa-cap-v21-leaves-src, C8..C10):
+;;;     cap_ks_op_admit(args, args_len)          [2 words, 23 x i64 = 184 B]
+;;;     cap_aosk_fresh_admit(args, args_len)     [2 words, 10 x i64 = 80 B]
+;;;     cap_hybrid_sig_count(args, args_len)     [2 words, 24 + n*40 B]
+;;;     cap_classical_sig_count(args, args_len)  [2 words, 24 + n*40 B]
+;;;   Extracted pure decision-model leaves (xa-cap-v21-audit-leaves-src, C11..C13):
+;;;     cap_v21_afs_flow_admit(args, args_len)   [2 words, 11 x i64 = 88 B] (C11: kcapstone_afs.inc / HW-STORAGE §2.2 + PROVEN-ACCESS §3.1)
+;;;     cap_aosw1_snap_admit(args, args_len)     [2 words,  9 x i64 = 72 B] (C12: abstract provenance model for os_whole_audit.aln + kkeystore.c/ktpm.c)
+;;;     cap_a64_boot_admit(args, args_len)       [2 words,  9 x i64 = 72 B] (C13: unified_a64/{kernel_a64,virtio_mmio_a64}.c)
+;;;     cap_a64_quarantine_latch(args, args_len) [2 words,  2 x i64 = 16 B] (C13: unified_a64/virtio_mmio_a64.c)
 
 ;; Capstone V2.1 pure decision leaves for KeystoreCap (C9), AOSK freshness (C8), and Stage-1 sigs (C10a/C10b).
 (def xa-cap-v21-leaves-src ()
@@ -156,3 +162,113 @@
                   (set! n_valid (+ n_valid 1)))))
             (set! i (+ i 1)))
           (if (>= n_valid thr_release) (return 1) (return 0)))))))
+
+;; Extracted pure decision-model leaves for C11 (AlienFS flow), C12 (AOSW1/AOSWS1 snap), and C13 (A64 boot & DMA latch).
+(def xa-cap-v21-audit-leaves-src ()
+  '(;; Pure AlienFS kernel information-flow & store-fence decision-model leaf (C11).
+    ;; Mirrors store-fence / client-op gating in docs/ALIEN-FS-HW-STORAGE-DESIGN.md Section 2.2
+    ;; (kcapstone_afs.inc afs_client_admit_locked: afs_halted() denies all client ops 1..4)
+    ;; and the write-down prohibition (file_cls >= hwm_cls), sink-mask confinement, and monotone
+    ;; reply taint fold from docs/ALIEN-FS-PROVEN-ACCESS-DESIGN.md Section 3.1 (models the
+    ;; write-down / sink-confinement / store-fence half, not full Rule A3(a)-(d)).
+    ;; args[0..88) holds 11 packed i64 fields:
+    ;;   0: dom_id (>= 0), 8: op_kind (0=MOUNT, 1=READ, 2=WRITE, 3=LIST, 4=STAT, 5=FENCE),
+    ;;   16: hwm_cls (0..3), 24: file_cls (0..3), 32: allowed_sinks (0..63), 40: req_sink (0..63),
+    ;;   48: store_fenced, 56: aosk_bitmap_ready, 64: files_gen (>= 1), 72: cap_gen, 80: hw_frozen.
+    ;; MOUNT (0) and FENCE (5) remain outside the client-op bitmap/fence gates for store bootstrap,
+    ;; recovery, and halt fencing; all client ops READ (1), WRITE (2), LIST (3), and STAT (4)
+    ;; strictly require aosk_bitmap_ready == 1 and store_fenced == 0.
+    ;; WRITE (2) unconditionally enforces write-down prohibition (file_cls >= hwm_cls).
+    ;; Returns out_hwm (0..3) admitted, -1 denied.
+    (def cap_v21_afs_flow_admit ((args (slice u8))) -> i64
+      (if (< (len args) 88) (return -1))
+      (let* ((dom_id i64 (load-u64 args 0))
+             (op_kind i64 (load-u64 args 8))
+             (hwm_cls i64 (load-u64 args 16))
+             (file_cls i64 (load-u64 args 24))
+             (allowed_sinks i64 (load-u64 args 32))
+             (req_sink i64 (load-u64 args 40))
+             (store_fenced i64 (load-u64 args 48))
+             (aosk_bitmap_ready i64 (load-u64 args 56))
+             (files_gen i64 (load-u64 args 64))
+             (cap_gen i64 (load-u64 args 72))
+             (hw_frozen i64 (load-u64 args 80)))
+        (if (!= hw_frozen 0) (return -1))
+        (if (or (< dom_id 0) (< op_kind 0) (> op_kind 5)
+                (< hwm_cls 0) (> hwm_cls 3) (< file_cls 0) (> file_cls 3)
+                (< allowed_sinks 0) (> allowed_sinks 63)
+                (< req_sink 0) (> req_sink 63) (< files_gen 1))
+          (return -1))
+        (if (!= cap_gen files_gen) (return -1))
+        (if (and (>= op_kind 1) (<= op_kind 4) (!= aosk_bitmap_ready 1))
+          (return -1))
+        (if (and (>= op_kind 1) (<= op_kind 4) (!= store_fenced 0))
+          (return -1))
+        (if (!= (bit-and req_sink (bit-not allowed_sinks)) 0) (return -1))
+        (if (and (= op_kind 2) (< file_cls hwm_cls)) (return -1))
+        (if (= op_kind 1)
+          (if (> file_cls hwm_cls) (return file_cls) (return hwm_cls))
+          (return hwm_cls))))
+
+    ;; Abstract whole-OS provenance snapshot decision-model leaf (C12), complementing
+    ;; tools/os_whole_audit.aln (os-wc-coherent-p / os-wc-epoch-step-ok) and
+    ;; kkeystore.c/ktpm.c PCR-12 closure invariants (not linked into or mirroring kcapstone.c).
+    ;; args[0..72) holds 9 packed i64 fields. Returns 1 admitted, 0 denied.
+    (def cap_aosw1_snap_admit ((args (slice u8))) -> i64
+      (if (< (len args) 72) (return 0))
+      (let* ((snap_gen i64 (load-u64 args 0))
+             (prev_gen i64 (load-u64 args 8))
+             (hw_frozen i64 (load-u64 args 16))
+             (taint_cls i64 (load-u64 args 24))
+             (max_allowed_cls i64 (load-u64 args 32))
+             (tpm_active i64 (load-u64 args 40))
+             (pcr12_closed i64 (load-u64 args 48))
+             (audit_hash_ok i64 (load-u64 args 56))
+             (dom_count i64 (load-u64 args 64)))
+        (if (!= hw_frozen 0) (return 0))
+        (if (or (< prev_gen 0) (<= snap_gen prev_gen)) (return 0))
+        (if (and (!= tpm_active 0) (!= pcr12_closed 1)) (return 0))
+        (if (or (< taint_cls 0) (> taint_cls 3)
+                (< max_allowed_cls 0) (> max_allowed_cls 3)
+                (> taint_cls max_allowed_cls))
+          (return 0))
+        (if (or (!= audit_hash_ok 1) (<= dom_count 0)) (return 0))
+        (return 1)))
+
+    ;; Pure CAPSTONE-A64-V1 Slot A/B, AOSFLR1 and Stage-1 DMA fault-quarantine decision-model leaf (C13,
+    ;; mirroring unified_a64/kernel_a64.c and virtio_mmio_a64.c).
+    ;; args[0..72) holds 9 packed i64 fields; offset 56 is stage1_dma_faulted:
+    ;;   0 = healthy Stage-1 aperture, 1 = fault-quarantined aperture after VirtIO probe timeout /
+    ;;   ring-ID mismatch / reset failure (matching g_stage1_dma_quarantined in virtio_mmio_a64.c verbatim).
+    ;; Returns 1 admitted, 0 denied.
+    (def cap_a64_boot_admit ((args (slice u8))) -> i64
+      (if (< (len args) 72) (return 0))
+      (let* ((active_slot i64 (load-u64 args 0))
+             (slot_sig_ok i64 (load-u64 args 8))
+             (merkle_ok i64 (load-u64 args 16))
+             (elf_a64_ok i64 (load-u64 args 24))
+             (floor_svn i64 (load-u64 args 32))
+             (rel_svn i64 (load-u64 args 40))
+             (topo_ok i64 (load-u64 args 48))
+             (stage1_dma_faulted i64 (load-u64 args 56))
+             (fp_simd_count i64 (load-u64 args 64)))
+        (if (!= stage1_dma_faulted 0) (return 0))
+        (if (!= topo_ok 1) (return 0))
+        (if (and (!= active_slot 0) (!= active_slot 1)) (return 0))
+        (if (or (!= slot_sig_ok 1) (!= merkle_ok 1) (!= elf_a64_ok 1))
+          (return 0))
+        (if (or (< floor_svn 0) (< rel_svn floor_svn)) (return 0))
+        (if (!= fp_simd_count 0) (return 0))
+        (return 1)))
+
+    ;; Pure CAPSTONE-A64-V1 Stage-1 DMA fault-quarantine latch decision-model leaf (C13,
+    ;; mirroring monotonic g_stage1_dma_quarantined latching in unified_a64/virtio_mmio_a64.c).
+    ;; args[0..16) holds 2 packed i64 fields: prev_faulted (offset 0) and fault_event (offset 8).
+    ;; Returns 1 if prev_faulted != 0 || fault_event != 0, 0 if both are 0, -1 if (< (len args) 16).
+    (def cap_a64_quarantine_latch ((args (slice u8))) -> i64
+      (if (< (len args) 16) (return -1))
+      (let* ((prev_faulted i64 (load-u64 args 0))
+             (fault_event i64 (load-u64 args 8)))
+        (if (or (!= prev_faulted 0) (!= fault_event 0))
+          (return 1)
+          (return 0))))))
