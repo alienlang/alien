@@ -1,0 +1,948 @@
+// examples/alien_os/desktop/web/desktop_host.mjs -- Audited T3-Wasm Host Shim (TCB).
+// Zero innerHTML/outerHTML/insertAdjacentHTML; <= 960 LOC; form-factor agnostic (mobile + desktop);
+// usable in real browsers AND headless Node v24. Coordinates kernel boot/RPC bridge, W1 presentation
+// gate, TCB overlays, certified TC1 Workers, AlienBrowser TabPolicy, WM maximize/snap & Telemetry HUD.
+
+import { WorkletCreditController, UI_PCM_WORKLET_CREDITS } from './desktop_worklet.mjs';
+import { buildAppCompactFrame, buildBrowserSubFrame } from './desktop_worker.mjs';
+import {
+  isSafeInt, detectFramedRo, qualifyView, InputNormalizer,
+  clampWindowBounds, computeMaximizeGeom, computeSnapGeom, defaultWinGeom,
+  ALLOWED_BROWSER_PAGES, validateBrowserUrl, navigateBrowserForShim, stepBrowserHistoryForShim,
+  maximizeWindowForShim, restoreWindowForShim, snapWindowForShim,
+  handleCanvasPointerForShim, handleRoutedKeyForShim,
+} from './desktop_wm_input.mjs';
+import {
+  OpfsPhotoStore, DecoderPoolController, verifyPngBytes, buildExportPngBlob, sha256HexBrowser,
+  createFilesEntryViaBridge, saveFileEditViaBridge, deleteFilesEntryViaBridge, exportCurrentPngViaBridge,
+  decodeFilesTilesViaBridge, captureCameraSnapshotViaBridge, playSpeakerChimeViaBridge,
+  ensureCertifiedWorkerViaBridge, refreshViaWorkerViaBridge,
+} from './desktop_media_bridge.mjs';
+
+export {
+  isSafeInt, detectFramedRo, qualifyView, InputNormalizer,
+  clampWindowBounds, computeMaximizeGeom, computeSnapGeom,
+  ALLOWED_BROWSER_PAGES, validateBrowserUrl,
+  OpfsPhotoStore, DecoderPoolController, verifyPngBytes, buildExportPngBlob,
+};
+
+const TE = new TextEncoder();
+const TD = new TextDecoder();
+const HEX64_RE = /^[0-9a-f]{64}$/;
+const VALID_FRAME_CLASSES = new Set(['ordinary', 'lock', 'neutral', 'emergency', 'teardown']);
+
+export function isLoopbackHostname(hostname) {
+  return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]';
+}
+
+const APP_META = {
+  'alien-files': { dom: 3, workerKey: 'alien_files', label: 'AlienFiles' },
+  'alien-browser': { dom: 5, workerKey: 'alien_browser', label: 'AlienBrowser' },
+  'alien-pic': { dom: 6, workerKey: 'alien_pic', label: 'AlienPic' },
+  'sec-inspector': { dom: 11, workerKey: 'sec_inspector', label: 'Inspector' },
+  'ui-decode': { dom: 17, workerKey: 'ui_decode', label: 'UI Decoder' },
+};
+
+// Wrapper around alien_os_desktop.wasm stateful kernel (os_k_boot, os_k_exec, os_k_read) with private #hostToken.
+export class WasmDesktopKernel {
+  #hostToken = '';
+  #nextHostReqId = 1;
+  constructor(instance) {
+    this.instance = instance; this.e = instance.exports; this._lastNowMs = 0;
+    if (typeof this.e.alien_lib_init === 'function') this.e.alien_lib_init();
+  }
+  static async fromBytes(wasmBytes) {
+    if (!(wasmBytes instanceof Uint8Array) && !(wasmBytes instanceof ArrayBuffer)) {
+      throw new Error('ERR_CORRUPT: desktop kernel wasm must be Uint8Array or ArrayBuffer');
+    }
+    const bytes = wasmBytes instanceof Uint8Array ? wasmBytes : new Uint8Array(wasmBytes);
+    const mod = await WebAssembly.compile(bytes);
+    if (WebAssembly.Module.imports(mod).length !== 0) throw new Error('ERR_CORRUPT: desktop kernel wasm must have zero imports');
+    return new WasmDesktopKernel(await WebAssembly.instantiate(mod, {}));
+  }
+  _allocBytes(bytes) {
+    const p = this.e.alien_wasm_alloc(bytes.length || 1);
+    if (p <= 0) throw new Error('ERR_NOMEM: alien_wasm_alloc failed');
+    if (bytes.length > 0) new Uint8Array(this.e.memory.buffer, p, bytes.length).set(bytes);
+    return p;
+  }
+  _readBytes(fn) {
+    let cap = 8192;
+    for (let tries = 0; tries < 8; tries++) {
+      const p = this.e.alien_wasm_alloc(cap);
+      if (p <= 0) throw new Error('ERR_NOMEM: alien_wasm_alloc failed');
+      const r = Number(fn(p, cap));
+      if (r >= 0) { const copy = new Uint8Array(this.e.memory.buffer, p, r).slice(); this.e.alien_wasm_free(p); return copy; }
+      this.e.alien_wasm_free(p);
+      if (r < -cap) { cap = -r; continue; }
+      throw new Error(`ERR_STATE: kernel read returned ${r}`);
+    }
+    throw new Error('ERR_SIZE: response exceeded resize loop');
+  }
+  boot(bootId, opts = {}) {
+    if (typeof globalThis.crypto?.getRandomValues !== 'function') throw new Error('ERR_STATE: crypto.getRandomValues is required for boot host_nonce');
+    const nonceBytes = new Uint8Array(32);
+    globalThis.crypto.getRandomValues(nonceBytes);
+    const hostNonce = [...nonceBytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+    const manifestObj = { w: isSafeInt(opts.w) ? opts.w : 512, h: isSafeInt(opts.h) ? opts.h : 300, now_ms: isSafeInt(opts.now_ms) ? opts.now_ms : 1000, framed_ro: Boolean(opts.framed_ro), host_nonce: hostNonce };
+    if (this.#hostToken && opts.omitHostToken !== true) manifestObj.host_token = this.#hostToken;
+    const man = TE.encode(JSON.stringify(manifestObj)), mp = this._allocBytes(man);
+    try {
+      const out = this._readBytes((p, c) => this.e.os_k_boot(BigInt(bootId), opts.framed_ro ? 1n : 0n, mp, BigInt(man.length), p, BigInt(c)));
+      const parsed = JSON.parse(TD.decode(out));
+      if (typeof parsed.host_token === 'string') { this.#hostToken = parsed.host_token; this.#nextHostReqId = 1; delete parsed.host_token; }
+      if (parsed && parsed.ok && isSafeInt(manifestObj.now_ms)) this._lastNowMs = Math.max(this._lastNowMs, manifestObj.now_ms);
+      return parsed;
+    } finally { this.e.alien_wasm_free(mp); }
+  }
+  execRawHandle(envelope) {
+    const raw = TE.encode(JSON.stringify(envelope)), rp = this._allocBytes(raw);
+    try { return Number(this.e.os_k_exec(rp, BigInt(raw.length))); } finally { this.e.alien_wasm_free(rp); }
+  }
+  readHandleJson(handleId) { return JSON.parse(TD.decode(this._readBytes((p, c) => this.e.os_k_read(BigInt(handleId), p, BigInt(c))))); }
+  execJson(envelope) { const rid = this.execRawHandle(envelope); return rid <= 0 ? { ok: false, code: `ERR_WIRE_${rid}` } : this.readHandleJson(rid); }
+  execHostCtrl(hostCtrl, nowMs) {
+    const ctrl = nowMs !== undefined ? { ...hostCtrl, now_ms: nowMs } : hostCtrl;
+    const r = this.execJson({ ep: 'host', host_token: this.#hostToken, host_ctrl: ctrl });
+    if (r && r.ok) {
+      if (isSafeInt(r.now_ms)) this._lastNowMs = Math.max(this._lastNowMs, r.now_ms);
+      else if (isSafeInt(ctrl.now_ms)) this._lastNowMs = Math.max(this._lastNowMs, ctrl.now_ms);
+    }
+    return r;
+  }
+  execHostOp(op, args = [], nowMs, reqId) {
+    const rid = isSafeInt(reqId) && reqId > 0 ? reqId : this.#nextHostReqId++;
+    const env = { ep: 'host', inc: 1, dom: 'host', gen: 1, req_id: rid, host_token: this.#hostToken, body: JSON.stringify({ op, args }) };
+    if (isSafeInt(nowMs)) { env.now_ms = nowMs; env.wall_ms = nowMs; }
+    const r = this.execJson(env);
+    if (r && r.status === 'OK' && isSafeInt(nowMs)) this._lastNowMs = Math.max(this._lastNowMs, nowMs);
+    return r;
+  }
+  readFramebufferRgba(w, h) {
+    if (!isSafeInt(w) || !isSafeInt(h) || w <= 0 || h <= 0) throw new Error('ERR_ARG: invalid framebuffer dimensions');
+    const total = w * h * 4;
+    const rid = this.execRawHandle({ ep: 'host', host_token: this.#hostToken, host_ctrl: { op: 'host_fb_slice', offset: 0, len: total } });
+    if (rid <= 0) throw new Error(`ERR_STATE: host_fb_slice failed (${rid})`);
+    const p = this.e.alien_wasm_alloc(total);
+    if (p <= 0) throw new Error('ERR_NOMEM: alien_wasm_alloc failed');
+    try {
+      const r = Number(this.e.os_k_read(BigInt(rid), p, BigInt(total)));
+      if (r !== total) throw new Error(`ERR_STATE: truncated framebuffer slice (expected ${total}, got ${r})`);
+      return new Uint8Array(this.e.memory.buffer, p, total).slice();
+    } finally { this.e.alien_wasm_free(p); }
+  }
+}
+
+// Authority-checked presentation & W1 single-settlement gate (Sol M1).
+export class PresentationGate {
+  constructor() {
+    this.authorityGen = 1; this.permittedClass = 'lock'; this.hwmSubByAuth = new Map();
+    this.requiredIndicators = new Set(); this.pendingDraws = new Map();
+    this.activeDrawId = 0; this.nextDrawId = 1; this.settledCount = new Map();
+    this.rejectedCount = 0; this.writtenFrames = 0;
+  }
+  _recordSatisfies(rec, authGen, frameClass, reqSet) {
+    return rec.authGen === authGen && rec.frameClass === frameClass && [...reqSet].every((ind) => rec.indicators.includes(ind));
+  }
+  installAuthority(authGen, frameClass, requiredIndicators = []) {
+    if (!isSafeInt(authGen) || authGen < this.authorityGen) return false;
+    if (!VALID_FRAME_CLASSES.has(frameClass) || !Array.isArray(requiredIndicators)) return false;
+    const nextReq = new Set(requiredIndicators);
+    this.authorityGen = authGen; this.permittedClass = frameClass; this.requiredIndicators = nextReq;
+    for (const rec of this.pendingDraws.values()) {
+      if (!rec.settled && !this._recordSatisfies(rec, authGen, frameClass, nextReq)) {
+        rec.retiredByTakeover = true;
+        if (rec.drawId === this.activeDrawId) this.settleDraw(rec.drawId, 'cancelled', null);
+      }
+    }
+    while (this.hwmSubByAuth.size > 8) {
+      const oldest = this.hwmSubByAuth.keys().next().value;
+      if (oldest === authGen) break;
+      this.hwmSubByAuth.delete(oldest);
+    }
+    return true;
+  }
+  setRequiredIndicators(requiredIndicators = []) { return this.installAuthority(this.authorityGen, this.permittedClass, requiredIndicators); }
+  tryWriteCut(frame, viewSnap, putFn) {
+    const drawId = this.nextDrawId++, hwm = this.hwmSubByAuth.get(frame.authorityGen) || 0;
+    const indsOk = Array.isArray(frame.indicators), inds = indsOk ? frame.indicators.slice() : [];
+    const missingInd = !indsOk || [...this.requiredIndicators].some((ind) => !inds.includes(ind));
+    const slotBusy = this.activeDrawId !== 0 && this.pendingDraws.has(this.activeDrawId) && !this.pendingDraws.get(this.activeDrawId).settled;
+    const allowed = frame.authorityGen === this.authorityGen && frame.frameClass === this.permittedClass &&
+      isSafeInt(frame.submissionId) && frame.submissionId > hwm && frame.stripVerified === true && !missingInd && !slotBusy;
+    if (!allowed) {
+      this.rejectedCount++;
+      const reason = !frame.stripVerified ? 'STRIP_UNVERIFIED' : missingInd ? 'MISSING_INDICATOR' : slotBusy ? 'SLOT_BUSY' : 'RETIRED';
+      this.pendingDraws.set(drawId, { drawId, authGen: frame.authorityGen, frameClass: frame.frameClass, subId: frame.submissionId, indicators: inds, written: false, settled: false, retiredByTakeover: false, viewSnap });
+      return { drawId, written: false, reason };
+    }
+    putFn(frame); this.hwmSubByAuth.set(frame.authorityGen, frame.submissionId); this.writtenFrames++;
+    this.pendingDraws.set(drawId, { drawId, authGen: frame.authorityGen, frameClass: frame.frameClass, subId: frame.submissionId, indicators: inds, written: true, settled: false, retiredByTakeover: false, viewSnap });
+    this.activeDrawId = drawId;
+    return { drawId, written: true, reason: 'WRITTEN' };
+  }
+  settleDraw(drawId, kind, currentViewSnap) {
+    const rec = this.pendingDraws.get(drawId);
+    if (!rec || rec.settled) return { settledNow: false, qualified: false };
+    rec.settled = true;
+    if (this.activeDrawId === drawId) this.activeDrawId = 0;
+    this.settledCount.set(drawId, (this.settledCount.get(drawId) || 0) + 1);
+    while (this.settledCount.size > 64) {
+      const oldestSettled = this.settledCount.keys().next().value;
+      if (oldestSettled === drawId) break;
+      this.settledCount.delete(oldestSettled);
+    }
+    const qualifiedView = rec.viewSnap !== null && typeof rec.viewSnap === 'object' && rec.viewSnap.qualified === true &&
+      currentViewSnap !== null && typeof currentViewSnap === 'object' && currentViewSnap.qualified === true &&
+      JSON.stringify(rec.viewSnap) === JSON.stringify(currentViewSnap);
+    const qualified = kind === 'report' && rec.written && !rec.retiredByTakeover && qualifiedView;
+    if (this.pendingDraws.size > 32) {
+      let excess = this.pendingDraws.size - 32;
+      for (const [k, v] of this.pendingDraws) {
+        if (excess <= 0) break;
+        if (v.settled && k !== this.activeDrawId) { this.pendingDraws.delete(k); excess--; }
+      }
+    }
+    return { settledNow: true, qualified, written: rec.written };
+  }
+}
+
+// Complete T3-Wasm Host Shim controller orchestrating kernel RPCs, W1 presentation, WM/input,
+// certified TC1 Workers, OPFS/Media bridge, AlienBrowser TabPolicy, and Telemetry HUD.
+export class DesktopHostShim {
+  #authorityGen = 1;
+  constructor(kernel, opts = {}) {
+    this.kernel = kernel; this.framedRo = Boolean(opts.framedRo); this.locked = true;
+    this.curW = 512; this.curH = 300;
+    this.gate = new PresentationGate(); this.input = new InputNormalizer();
+    this.decoderPool = new DecoderPoolController(2);
+    this.worklet = new WorkletCreditController(1, UI_PCM_WORKLET_CREDITS);
+    this.opfs = new OpfsPhotoStore({ readOnly: this.framedRo });
+    this.manifest = opts.manifest || null; this.workers = new Map(); this.workerMeta = new Map();
+    this._pendingBoots = new Map(); this._workerIncSeq = 1; this._workerScriptVerified = false;
+    this._workerScriptBytes = null; this._workerScriptSha256 = '';
+    this._workletScriptBytes = null; this._workletScriptSha256 = '';
+    this.destroyed = false; this.authEpoch = 0;
+    this.workerRpcTimeoutMs = isSafeInt(opts.workerRpcTimeoutMs) && opts.workerRpcTimeoutMs > 0 ? opts.workerRpcTimeoutMs : 4000;
+    this.appWindows = new Map(); this.savedWindowGeoms = new Map();
+    this.activeTracks = []; this.activeAudioSources = [];
+    this.audioCtx = null; this.audioWorkletNode = null; this.audioWorkletVerified = false;
+    this.chimeCount = 0; this.camLive = false; this.camFrames = 0; this.selectedFileIdx = 0;
+    this.filesInputActive = false; this.filesNewName = ''; this.filesEditActive = false; this.filesEditDraft = '';
+    this.workerFrames = 0; this.browserUrl = 'alien://os/shell'; this.browserUrlDraft = this.browserUrl;
+    this.browserUrlEditing = false; this.browserUrlSelectAll = false; this.browserNavCount = 0;
+    this.browserError = ''; this.browserHistory = [this.browserUrl]; this.browserHistIdx = 0;
+    this.snapInfo = ''; this.snapRgba = 0x3b6e8cff; this.lastSnap = null;
+    this.photoGranted = ''; this.picSelectedItemId = 0; this.lastExportedPng = null; this.decodedTiles = 0;
+    this.dragState = null; this.resizeState = null; this.overlayPress = null;
+    this._overlayOpenSubId = 0; this.lastOverlayPresent = null; this._workerReqSeq = 1;
+    this.halted = false; this.deferredRender = null; this.mediaRecentlyActive = false;
+    this.lastBoot = null; this.lastHandoff = null; this._lastHostNowMs = 0; this._tickTimer = null;
+    this.telemetryVisible = false; this.telemetryFps = 60; this._frameStampMs = 0;
+    this.appReqIds = { 'alien-files': 1, 'alien-browser': 1, 'alien-pic': 1, 'sec-inspector': 1 };
+    this.onStatusChange = typeof opts.onStatusChange === 'function' ? opts.onStatusChange : null;
+    this.onCameraChange = typeof opts.onCameraChange === 'function' ? opts.onCameraChange : null;
+    this.onTelemetryChange = typeof opts.onTelemetryChange === 'function' ? opts.onTelemetryChange : null;
+    this.canvas = opts.canvas || null;
+    this.ctx = this.canvas ? this.canvas.getContext('2d') : null;
+    this.measureViewFn = typeof opts.measureView === 'function' ? opts.measureView : () => {
+      const v = { visible: true, w: this.curW, h: this.curH, backingW: this.curW, backingH: this.curH, cssW: this.curW, cssH: this.curH, dpr: 1, ox: 0, oy: 0, top: !this.framedRo, opener: false, inViewport: true, inStage: true, identityTransform: true, viewEpoch: this.input.viewEpoch };
+      return { ...v, qualified: qualifyView(v) };
+    };
+  }
+  _appExec(ep, op, args) { return this.kernel.execJson({ ep, inc: 1, dom: ep, gen: 1, req_id: this.appReqIds[ep]++, body: JSON.stringify({ op, args }) }); }
+  _nextHostNowMs(minMs) {
+    const wall = typeof performance?.now === 'function' ? Math.floor(performance.now()) + 1000 : (this._lastHostNowMs + 1);
+    const kNow = this.kernel && isSafeInt(this.kernel._lastNowMs) ? this.kernel._lastNowMs : 0;
+    return (this._lastHostNowMs = Math.max(isSafeInt(minMs) && minMs >= 0 ? minMs : wall, Math.max(this._lastHostNowMs, kNow) + 1));
+  }
+  tickHost() {
+    if (this.halted) return { ok: false, code: 'ERR_STATE' };
+    const now = this._nextHostNowMs();
+    return this._guardKernel(() => this.kernel.execHostCtrl({ op: 'host_tick', now_ms: now, wall_ms: now }));
+  }
+  startTickTimer(intervalMs = 1000) {
+    if (this._tickTimer !== null) return;
+    this._tickTimer = setInterval(() => { if (this.halted) this.stopTickTimer(); else { this.tickHost(); this._emitTelemetry(); } }, Math.max(10, isSafeInt(intervalMs) ? intervalMs : 1000));
+    if (typeof this._tickTimer?.unref === 'function') this._tickTimer.unref();
+  }
+  stopTickTimer() { if (this._tickTimer !== null) { clearInterval(this._tickTimer); this._tickTimer = null; } }
+  destroy() { this.destroyed = true; this.authEpoch++; this.stopTickTimer(); this.teardownMediaAndWorkers(); }
+  _guardKernel(fn) {
+    try { return fn(); } catch (err) { const msg = String(err?.message || err); this.haltTrap(msg); return { ok: false, code: 'ERR_TRAP', detail: msg }; }
+  }
+  _syncCanvasExactDpr(w, h) {
+    if (!this.canvas) return;
+    const dpr = (typeof window !== 'undefined' && window.devicePixelRatio > 0) ? window.devicePixelRatio : 1;
+    if (this.canvas.width !== w || this.canvas.height !== h) { this.canvas.width = w; this.canvas.height = h; }
+    if (this.canvas.style) { this.canvas.style.width = `${w / dpr}px`; this.canvas.style.height = `${h / dpr}px`; }
+  }
+  _notifyStatus(text) { if (this.onStatusChange) { try { this.onStatusChange(text); } catch (_) {} } }
+  _notifyCamera(live) { this.camLive = Boolean(live); if (live) this.mediaRecentlyActive = true; if (this.onCameraChange) { try { this.onCameraChange(this.camLive); } catch (_) {} } }
+  _recordFrameTick() {
+    const now = typeof performance?.now === 'function' ? performance.now() : 0;
+    if (now > 0 && this._frameStampMs > 0) {
+      const dt = now - this._frameStampMs;
+      if (dt >= 4 && dt <= 2000) this.telemetryFps = Math.round(this.telemetryFps * 0.7 + Math.min(120, Math.max(1, 1000 / dt)) * 0.3);
+    }
+    this._frameStampMs = now; this._emitTelemetry();
+  }
+  getTelemetrySnapshot() {
+    const memBytes = this.kernel?.e?.memory?.buffer?.byteLength || 0;
+    const wasmMemMiB = Number((memBytes / (1024 * 1024)).toFixed(2));
+    const activeWindows = (this.locked || this.framedRo || this.halted) ? 0 : this.appWindows.size;
+    const aosd1 = this.lastBoot?.aosd1_digest || this.manifest?.aosd1_sha256 || this.manifest?.aosd1_digest || '';
+    const aosd1Short = aosd1 ? aosd1.slice(0, 12) : 'unbooted';
+    return {
+      visible: this.telemetryVisible, fps: this.telemetryFps, wasmMemBytes: memBytes, wasmMemMiB, activeWindows, aosd1Short,
+      text: `FPS:${this.telemetryFps} | Wasm:${wasmMemMiB.toFixed(1)}MiB | Win:${activeWindows} | AOSD1:${aosd1Short}`,
+    };
+  }
+  _emitTelemetry() { if (this.onTelemetryChange) { try { this.onTelemetryChange(this.getTelemetrySnapshot()); } catch (_) {} } }
+  toggleTelemetryHud() { this.telemetryVisible = !this.telemetryVisible; const snap = this.getTelemetrySnapshot(); this._emitTelemetry(); return snap; }
+
+  _stopMediaAndAudio() {
+    this.#authorityGen++; this.authEpoch++; this.worklet.beginRetire();
+    if (this.audioWorkletNode) { try { this.audioWorkletNode.port.postMessage({ type: 'stop' }); this.audioWorkletNode.disconnect(); } catch (_) {} this.audioWorkletNode = null; }
+    if (this.audioCtx) { try { this.audioCtx.close(); } catch (_) {} this.audioCtx = null; }
+    for (const t of this.activeTracks) { try { t.stop(); } catch (_) {} }
+    this.activeTracks = [];
+    for (const s of this.activeAudioSources) { try { s.stop(); s.disconnect(); } catch (_) {} }
+    this.activeAudioSources = [];
+  }
+  _retireWorker(ep, w) {
+    if (w) { try { w.terminate(); } catch (_) {} }
+    if (this.workers.get(ep) === w) this.workers.delete(ep);
+    if (this.workerMeta.get(ep)?.worker === w) this.workerMeta.delete(ep);
+  }
+  teardownMediaAndWorkers() {
+    this.dragState = null; this.resizeState = null; this.overlayPress = null; this._overlayOpenSubId = 0;
+    this.savedWindowGeoms.clear(); this._stopMediaAndAudio(); this._pendingBoots.clear();
+    for (const w of this.workers.values()) { try { w.terminate(); } catch (_) {} }
+    this.workers.clear(); this.workerMeta.clear();
+    if (this.decoderPool.activeJobId !== 0 && this.decoderPool.abortJob(this.decoderPool.activeJobId)) this.decoderPool.onRetiringSettled();
+  }
+  async initBrowserExtras(preloadedManifest = null) {
+    if (this.framedRo) this.opfs.setReadOnly(true);
+    else await this.opfs.init();
+    if (preloadedManifest && typeof preloadedManifest === 'object') { this.manifest = preloadedManifest; return; }
+    if (this.manifest && typeof this.manifest === 'object') return;
+    if (typeof fetch === 'function' && typeof window !== 'undefined') {
+      try { const resp = await fetch('./desktop_manifest.json'); if (resp.ok) { this.manifest = await resp.json(); } } catch (_) {}
+    }
+  }
+
+  ensureCertifiedWorker(ep) { return ensureCertifiedWorkerViaBridge(this, ep, APP_META); }
+  _refreshViaWorker(ep) { return refreshViaWorkerViaBridge(this, ep); }
+  decodeFilesTiles() { return decodeFilesTilesViaBridge(this); }
+  captureCameraSnapshot() { return captureCameraSnapshotViaBridge(this); }
+  playSpeakerChime(freqHz = 660, durationMs = 140) { return playSpeakerChimeViaBridge(this, freqHz, durationMs, () => this.#authorityGen); }
+  createFilesEntry(rawName, content = '') { return createFilesEntryViaBridge(this, rawName, content); }
+  saveSelectedFileEdit(newContent, targetIdOrName) { return saveFileEditViaBridge(this, newContent, targetIdOrName); }
+  deleteFilesEntry(target) { return deleteFilesEntryViaBridge(this, target); }
+  deleteFilesEntryByIndex(idx) { return deleteFilesEntryViaBridge(this, { index: idx }); }
+  deleteFilesEntryById(id) { return deleteFilesEntryViaBridge(this, { id }); }
+  exportCurrentPng() { return exportCurrentPngViaBridge(this); }
+  maximizeWindow(sid) { return maximizeWindowForShim(this, sid); }
+  restoreWindow(sid) { return restoreWindowForShim(this, sid); }
+  toggleMaximizeWindow(sid) { return this.savedWindowGeoms.get(sid)?.mode === 'maximized' ? restoreWindowForShim(this, sid) : maximizeWindowForShim(this, sid); }
+  snapWindow(sid, side = 'left') { return snapWindowForShim(this, sid, side); }
+  navigateBrowser(rawUrl) { return navigateBrowserForShim(this, rawUrl); }
+  browserBack() { return stepBrowserHistoryForShim(this, -1); }
+  browserForward() { return stepBrowserHistoryForShim(this, 1); }
+  handleRoutedKey(rec, fwdRes) { return handleRoutedKeyForShim(this, rec, fwdRes); }
+  handleCanvasPointer(rec) { return handleCanvasPointerForShim(this, rec); }
+  _defaultWinGeom(ep) { return defaultWinGeom(ep, this.curW, this.curH); }
+
+  _presentKernelFrame(r) {
+    if (!r || !r.ok || !r.fb_w || !r.fb_h) return r;
+    this.curW = r.fb_w; this.curH = r.fb_h;
+    if (r.lock_state !== undefined) this.locked = r.lock_state !== 1;
+    const inds = Array.isArray(r.indicators) ? r.indicators : [];
+    this._notifyCamera(inds.includes('camera'));
+    const cls = r.qstate !== 0 ? 'emergency' : (this.framedRo ? 'teardown' : (r.lock_state === 4 ? 'neutral' : (this.locked ? 'lock' : 'ordinary')));
+    const ag = r.authority_gen || this.gate.authorityGen;
+    const reqInds = Array.isArray(r.required_indicators) ? r.required_indicators : [];
+    if (ag > this.gate.authorityGen || cls !== this.gate.permittedClass || reqInds.join(',') !== [...this.gate.requiredIndicators].join(',')) {
+      this.gate.installAuthority(ag, cls, reqInds);
+    }
+    this.renderCurrentFramebuffer(r.fb_w, r.fb_h, cls, r.submission_id, ag, r.strip_verified === true, inds);
+    return r;
+  }
+
+  bootDesktop(w, h, nowMs) {
+    return this._guardKernel(() => {
+      this.authEpoch++; this.deferredRender = null; this.overlayPress = null; this._overlayOpenSubId = 0; this.savedWindowGeoms.clear();
+      const t = isSafeInt(nowMs) && nowMs >= 0 ? (this._lastHostNowMs = Math.max(this._lastHostNowMs, nowMs)) : this._nextHostNowMs();
+      this.lastBoot = this.kernel.boot(7, { w, h, now_ms: t, framed_ro: this.framedRo });
+      this.framedRo = Boolean(this.lastBoot.framed_ro);
+      if (this.framedRo) this.opfs.setReadOnly(true);
+      this.locked = this.lastBoot.lock_state !== 1;
+      this.curW = this.lastBoot.fb_w || w; this.curH = this.lastBoot.fb_h || h;
+      const cls = this.framedRo ? 'teardown' : 'lock';
+      this.gate.installAuthority(this.lastBoot.authority_gen || 1, cls, this.lastBoot.required_indicators || []);
+      this.renderCurrentFramebuffer(this.curW, this.curH, cls, this.lastBoot.submission_id || 1, this.lastBoot.authority_gen || 1, this.lastBoot.strip_verified === true && this.lastBoot.ok === true, this.lastBoot.indicators || []);
+      this._notifyStatus(this.framedRo ? 'Read-Only (Framed)' : 'Locked');
+      return this.lastBoot;
+    });
+  }
+
+  _finishSettledDraw(wr, frameClass, submissionId, authorityGen, snap1) {
+    const sr = this.gate.settleDraw(wr.drawId, wr.written ? 'report' : 'cancelled', snap1);
+    if (this.halted || this.framedRo || authorityGen < this.gate.authorityGen) return sr;
+    const needOverlayReport = this._overlayOpenSubId > 0 && submissionId >= this._overlayOpenSubId;
+    if (sr.settledNow && (frameClass === 'lock' || frameClass === 'neutral' || needOverlayReport)) {
+      const lockOrNeutral = frameClass === 'lock' || frameClass === 'neutral';
+      if (lockOrNeutral) this._lastHostNowMs = Math.max(this._lastHostNowMs, this.kernel && isSafeInt(this.kernel._lastNowMs) ? this.kernel._lastNowMs : 0);
+      const reportNow = lockOrNeutral ? this._lastHostNowMs : (typeof requestAnimationFrame === 'function' ? this._nextHostNowMs() : this._lastHostNowMs);
+      const rep = this.kernel.execHostCtrl({
+        op: 'host_report_present', sub_id: submissionId, auth_gen: authorityGen, frame_class: frameClass,
+        verified: sr.qualified === true, view_epoch: isSafeInt(snap1?.viewEpoch) ? snap1.viewEpoch : this.input.viewEpoch, now_ms: reportNow,
+      });
+      if (lockOrNeutral) this.lastHandoff = rep;
+      if (needOverlayReport) this.lastOverlayPresent = rep;
+      if (rep && rep.ok && !this.halted && !this.framedRo && authorityGen === this.gate.authorityGen) {
+        if (frameClass === 'neutral' && rep.latched === true && rep.lock_state === 1) {
+          if (this.gate.installAuthority(authorityGen, 'ordinary', [...this.gate.requiredIndicators])) { this.locked = false; this._notifyStatus('Unlocked'); this._emitTelemetry(); }
+        } else {
+          this.locked = rep.lock_state !== 1;
+          if (frameClass === 'lock' && rep.latched === true && rep.lock_state === 2) { this._notifyStatus('Locked'); this._emitTelemetry(); }
+        }
+      }
+    }
+    if (!this.halted && this.deferredRender && this.gate.activeDrawId === 0) {
+      const d = this.deferredRender; this.deferredRender = null;
+      if (d.authorityGen === this.gate.authorityGen && d.frameClass === this.gate.permittedClass) {
+        this._guardKernel(() => this.renderCurrentFramebuffer(d.w, d.h, d.frameClass, d.submissionId, d.authorityGen, d.stripVerified, d.indicators));
+      }
+    }
+    return sr;
+  }
+
+  renderCurrentFramebuffer(w, h, frameClass, submissionId, authorityGen, stripVerified, indicators = []) {
+    if (this.halted) return { written: false, reason: 'HALTED' };
+    if (!Number.isFinite(w) || !Number.isFinite(h)) return { written: false, reason: 'BAD_DIMS' };
+    const cw = Math.max(512, Math.min(1280, Math.floor(w))), ch = Math.max(200, Math.min(800, Math.floor(h)));
+    const rgba = this.kernel.readFramebufferRgba(cw, ch);
+    this._syncCanvasExactDpr(cw, ch);
+    const snap0 = this.measureViewFn();
+    const wr = this.gate.tryWriteCut(
+      { authorityGen, frameClass, submissionId, stripVerified: Boolean(stripVerified), indicators, rgba, w: cw, h: ch }, snap0,
+      (frame) => {
+        if (this.canvas && this.ctx) {
+          this._syncCanvasExactDpr(frame.w, frame.h);
+          const img = this.ctx.createImageData(frame.w, frame.h); img.data.set(frame.rgba); this.ctx.putImageData(img, 0, 0);
+        }
+        this._recordFrameTick();
+      },
+    );
+    if (!wr.written && wr.reason === 'SLOT_BUSY') this.deferredRender = { w: cw, h: ch, frameClass, submissionId, authorityGen, stripVerified, indicators };
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => this._guardKernel(() => this._finishSettledDraw(wr, frameClass, submissionId, authorityGen, this.measureViewFn())));
+    else this._finishSettledDraw(wr, frameClass, submissionId, authorityGen, this.measureViewFn());
+    return { ...wr, w: cw, h: ch, rgbaLen: rgba.length };
+  }
+
+  unlockWithFixture(passphrase, nowMs) {
+    if (this.framedRo || this.halted) return { ok: false, code: 'ERR_STATE' };
+    return this._guardKernel(() => {
+      const t = isSafeInt(nowMs) && nowMs >= 0 ? (this._lastHostNowMs = Math.max(this._lastHostNowMs, nowMs)) : this._nextHostNowMs();
+      const r = this.kernel.execHostCtrl({ op: 'host_unlock', passphrase, now_ms: t });
+      if (r.ok) {
+        this.deferredRender = null; this.curW = r.fb_w; this.curH = r.fb_h; this.locked = r.lock_state !== 1;
+        this.gate.installAuthority(r.authority_gen, 'neutral', r.required_indicators || []);
+        this.renderCurrentFramebuffer(r.fb_w, r.fb_h, 'neutral', r.submission_id, r.authority_gen, r.strip_verified === true, r.indicators || []);
+        if (this.lastHandoff && this.lastHandoff.ok && this.lastHandoff.latched_kind === 'neutral') {
+          return { ...r, lock_state: this.lastHandoff.lock_state, handoff_latched: this.lastHandoff.latched === true };
+        }
+      }
+      return r;
+    });
+  }
+
+  recomposeViewport(w, h, opts = {}) {
+    if (this.halted) return { ok: false, code: 'ERR_STATE' };
+    return this._guardKernel(() => {
+      const resized = w !== this.curW || h !== this.curH || Boolean(opts.viewEpochBumped);
+      if (resized) this.overlayPress = null;
+      const r = this.kernel.execHostCtrl({
+        op: 'host_recompose', w, h, cam_ind: Boolean(opts.camInd), mic_ind: Boolean(opts.micInd),
+        title: opts.title || '', body: opts.body || '', lock_handoff: Boolean(opts.lockHandoff), view_epoch_bumped: resized,
+      });
+      if (r.ok) {
+        this.curW = r.fb_w; this.curH = r.fb_h; this.locked = r.lock_state !== 1;
+        if (this.locked || r.qstate !== 0 || this.framedRo) this._overlayOpenSubId = 0;
+        else if (resized && this._overlayOpenSubId > 0) this._overlayOpenSubId = r.submission_id;
+        this._notifyCamera(Array.isArray(r.indicators) && r.indicators.includes('camera'));
+        if (r.pending_handoff === 'lock' || r.pending_handoff === 'neutral') {
+          this.deferredRender = null;
+          if (this.gate.activeDrawId !== 0) this.gate.settleDraw(this.gate.activeDrawId, 'cancelled', null);
+        }
+        const cls = r.qstate !== 0 ? 'emergency' : (this.framedRo ? 'teardown' : (r.lock_state === 4 ? 'neutral' : (this.locked ? 'lock' : 'ordinary')));
+        this.gate.installAuthority(r.authority_gen, cls, r.required_indicators || []);
+        this.renderCurrentFramebuffer(r.fb_w, r.fb_h, cls, r.submission_id, r.authority_gen, r.strip_verified === true, r.indicators || []);
+      }
+      return r;
+    });
+  }
+
+  forwardInputEvent(rec) {
+    if (this.halted || this.framedRo || !rec) return { ok: false, code: 'ERR_STATE' };
+    return this._guardKernel(() => this.kernel.execHostOp('ui_host_input', [rec.kind, rec.x ?? 0, rec.y ?? 0, rec.button ?? 0, rec.viewEpoch || 1, rec.code || ''], this._nextHostNowMs()));
+  }
+  triggerSak(viewEpoch = 1) {
+    if (this.halted || this.framedRo) return { ok: false, code: 'ERR_STATE' };
+    return this._guardKernel(() => {
+      this.dragState = null; this.resizeState = null; this.overlayPress = null; this._overlayOpenSubId = 0; this._stopMediaAndAudio();
+      const r = this.kernel.execHostOp('ui_host_sak', [1, viewEpoch], this._nextHostNowMs());
+      if (r.status === 'OK') {
+        this.locked = true; this._notifyCamera(false); this.deferredRender = null; this._notifyStatus('Locked (SAK)');
+        this.recomposeViewport(this.curW, this.curH, { lockHandoff: true });
+      }
+      return r;
+    });
+  }
+  handleVisibilityChange(visible) { return this.halted ? { ok: false, code: 'ERR_STATE' } : this._guardKernel(() => this.kernel.execHostOp('ui_host_visibility', [Boolean(visible)], this._nextHostNowMs())); }
+  getWindows() { return this.halted ? { ok: false, windows: [] } : this._guardKernel(() => this.kernel.execHostCtrl({ op: 'host_windows' })); }
+  focusWindow(sid) { return (this.halted || this.framedRo || this.locked) ? { ok: false, code: 'ERR_STATE' } : this._guardKernel(() => this._presentKernelFrame(this.kernel.execHostCtrl({ op: 'host_wm_focus', sid }))); }
+  moveWindow(sid, x, y) { return (this.halted || this.framedRo || this.locked) ? { ok: false, code: 'ERR_STATE' } : this._guardKernel(() => this._presentKernelFrame(this.kernel.execHostCtrl({ op: 'host_wm_move', sid, x: Math.round(x), y: Math.round(y) }))); }
+
+  resizeWindow(sid, w, h) {
+    if (this.halted || this.framedRo || this.locked) return { ok: false, code: 'ERR_STATE' };
+    return this._guardKernel(() => {
+      this.tickHost();
+      let foundEp = null, foundInfo = null;
+      for (const [ep, info] of this.appWindows.entries()) { if (info.sid === sid) { foundEp = ep; foundInfo = info; break; } }
+      const r = this.kernel.execHostCtrl({ op: 'host_wm_resize', sid, w: Math.round(w), h: Math.round(h), no_compose: Boolean(foundEp) });
+      if (!r || !r.ok) return r;
+      if (foundEp && foundInfo) {
+        foundInfo.w = r.w; foundInfo.h = r.h;
+        if (isSafeInt(r.configure_seq) && r.configure_seq > 0) foundInfo.cfgSeq = r.configure_seq;
+        if (foundEp === 'alien-browser' && isSafeInt(r.sub_sid) && r.sub_sid > 0) {
+          foundInfo.subSid = r.sub_sid; foundInfo.subW = r.sub_w; foundInfo.subH = r.sub_h;
+          this.kernel.execHostCtrl({ op: 'host_commit_tcb_frame', sid: r.sub_sid, seq: 1, compact: buildBrowserSubFrame(1, r.sub_w, r.sub_h, this._appState('alien-browser')) });
+        }
+        if (foundInfo.surfaceHandle > 0 && foundEp !== 'sec-inspector') this._appExec(foundEp, 'ui_configure_ack', [foundInfo.surfaceHandle, foundInfo.cfgSeq]);
+        this._refreshAppFrame(foundEp); return r;
+      }
+      return this._presentKernelFrame(r);
+    });
+  }
+
+  startEditSelectedFile() {
+    if (this.halted || this.framedRo || this.locked) return { ok: false, code: 'ERR_STATE' };
+    const item = this.opfs.list()[this.selectedFileIdx];
+    if (!item) return { ok: false, code: 'ERR_ARG' };
+    this.filesInputActive = false; this.filesEditActive = true; this.filesEditDraft = String(item.content || '');
+    this._refreshAppFrame('alien-files'); return { ok: true, item };
+  }
+  openFileInPicByIndex(idx) { return this.openFileInPic({ index: idx }); }
+  openFileInPicById(id) { return this.openFileInPic({ id }); }
+  openFileInPic(target) {
+    if (this.halted || this.framedRo || this.locked) return { ok: false, code: 'ERR_STATE' };
+    const items = this.opfs.list();
+    let item = null;
+    if (target === undefined) item = items[this.selectedFileIdx] || null;
+    else if (target && typeof target === 'object') {
+      if (Object.prototype.hasOwnProperty.call(target, 'id')) item = isSafeInt(target.id) ? (items.find((x) => x.id === target.id) || null) : null;
+      else if (Object.prototype.hasOwnProperty.call(target, 'index')) item = (isSafeInt(target.index) && target.index >= 0 && target.index < items.length) ? items[target.index] : null;
+      else if (Object.prototype.hasOwnProperty.call(target, 'name')) item = items.find((x) => x.name === String(target.name || '')) || null;
+    } else if (typeof target === 'string') item = items.find((x) => x.name === target) || null;
+    else if (typeof target === 'number') item = isSafeInt(target) ? (items.find((x) => x.id === target) || null) : null;
+    if (!item || !String(item.name || '').toLowerCase().endsWith('.png')) return { ok: false, code: 'ERR_ARG', detail: 'Open in Pic requires a .png file' };
+    this.picSelectedItemId = item.id; this.photoGranted = item.name;
+    const lr = this.launchApp('alien-pic'); this._refreshAppFrame('alien-pic');
+    this._notifyStatus(`Opened ${item.name} in AlienPic`); return { ok: true, item, pic: lr };
+  }
+  getPicGallery() { return this.opfs.listPhotos(); }
+  _activePicItem() {
+    const photos = this.getPicGallery();
+    if (photos.length === 0) return null;
+    return photos.find((p) => p.id === this.picSelectedItemId) || (this.photoGranted ? photos.find((p) => p.name === this.photoGranted) : null) || photos[photos.length - 1];
+  }
+  selectPicGallery(idx) {
+    const photos = this.getPicGallery();
+    if (idx < 0 || idx >= photos.length) return { ok: false, code: 'ERR_ARG' };
+    this.picSelectedItemId = photos[idx].id; this._refreshAppFrame('alien-pic'); return { ok: true, item: photos[idx] };
+  }
+
+  getBrowserState() {
+    return { url: this.browserUrl, error: this.browserError, navCount: this.browserNavCount, canBack: this.browserHistIdx > 0, canForward: this.browserHistIdx < this.browserHistory.length - 1, historyLen: this.browserHistory.length };
+  }
+  _commitBrowserFrames() {
+    const info = this.appWindows.get('alien-browser');
+    if (info && info.subSid > 0) {
+      info.frameSeq = (info.frameSeq || 1) + 1;
+      const subCompact = buildBrowserSubFrame(info.frameSeq, info.subW || (info.w - 20), info.subH || Math.max(60, info.h - 76), this._appState('alien-browser'));
+      this.kernel.execHostCtrl({ op: 'host_commit_tcb_frame', sid: info.subSid, seq: info.frameSeq, compact: subCompact });
+    }
+    this._refreshAppFrame('alien-browser');
+  }
+
+  closeWindow(sid) {
+    if (this.halted || this.framedRo || this.locked) return { ok: false, code: 'ERR_STATE' };
+    return this._guardKernel(() => {
+      this.savedWindowGeoms.delete(sid);
+      let foundEp = null, foundInfo = null;
+      for (const [ep, info] of this.appWindows.entries()) { if (info.sid === sid) { foundEp = ep; foundInfo = info; break; } }
+      if (foundEp && foundInfo?.surfaceHandle > 0 && foundEp !== 'sec-inspector') {
+        const rd = this._appExec(foundEp, 'ui_surface_destroy', [foundInfo.surfaceHandle]);
+        if (rd.status === 'OK') {
+          this.appWindows.delete(foundEp);
+          const rec = this.recomposeViewport(this.curW, this.curH);
+          this._notifyStatus(`Closed ${APP_META[foundEp].label}`);
+          return { ...rec, closed_sid: sid, via: 'ui_surface_destroy' };
+        }
+      }
+      const r = this.kernel.execHostCtrl({ op: 'host_wm_close', sid });
+      if (r && r.ok && foundEp) this.appWindows.delete(foundEp);
+      this._presentKernelFrame(r);
+      if (r && r.ok) this._notifyStatus(`Closed window #${sid}`);
+      return r;
+    });
+  }
+  openOverlay(mode, targetRef = 0) {
+    if (this.halted || this.framedRo || this.locked) return { ok: false, code: 'ERR_STATE' };
+    return this._guardKernel(() => {
+      this.dragState = null; this.resizeState = null; this.overlayPress = null; this.lastOverlayPresent = null;
+      const r = this.kernel.execHostCtrl({ op: 'host_overlay_open', mode, target_ref: targetRef, now_ms: this._nextHostNowMs() });
+      if (r && r.ok) {
+        this._overlayOpenSubId = mode === 'none' ? 0 : (r.overlay_open_sub_id || r.submission_id || 0);
+        this._notifyStatus(mode === 'none' ? 'Desktop ready' : `TCB Overlay: ${mode}`);
+        this._presentKernelFrame(r);
+        const pms = this.lastOverlayPresent?.ok ? (this.lastOverlayPresent.overlay_presented_ms || 0) : 0;
+        return { ...r, overlay_presented_ms: pms, overlay_shown_ms: pms };
+      }
+      return r;
+    });
+  }
+  toggleLauncher() {
+    if (this.halted || this.framedRo || this.locked) return { ok: false, code: 'ERR_STATE' };
+    const ws = this.getWindows();
+    return this.openOverlay(ws && ws.overlay_mode === 'launcher' ? 'none' : 'launcher', 0);
+  }
+  actOnOverlay(action, item = '', nowMs) {
+    if (this.halted || this.framedRo || this.locked) return { ok: false, code: 'ERR_STATE' };
+    return this._guardKernel(() => {
+      const t = isSafeInt(nowMs) ? Math.max(nowMs, this._lastHostNowMs + 1) : this._nextHostNowMs();
+      this._lastHostNowMs = Math.max(this._lastHostNowMs, t);
+      const r = this.kernel.execHostCtrl({ op: 'host_overlay_action', action, item, now_ms: t, view_epoch: this.input.viewEpoch });
+      if (!r || !r.ok) return r;
+      this._overlayOpenSubId = 0; this.overlayPress = null; this._presentKernelFrame(r);
+      if (r.decision === 'launch' && r.launch_app) this.launchApp(r.launch_app);
+      else if (r.decision === 'allowed' && r.cam_live) { this.camFrames++; this._refreshAppFrame('alien-pic'); this._refreshAppFrame('sec-inspector'); this._notifyStatus('Camera LIVE (TCB CAM pill ON)'); }
+      else if (r.decision === 'allowed' && r.photo_granted) {
+        this.photoGranted = r.photo_granted;
+        const match = this.opfs.getItem(r.photo_granted);
+        if (match) this.picSelectedItemId = match.id;
+        this._refreshAppFrame('alien-pic'); this._notifyStatus(`Photo granted: ${r.photo_granted}`);
+      } else if (r.decision === 'revoked') { this.authEpoch++; this._refreshAppFrame('sec-inspector'); this._refreshAppFrame('alien-pic'); this._notifyStatus(`Revoked grant #${r.revoked_ref}`); }
+      else if (r.decision === 'sak_lock') return this.triggerSak(this.input.viewEpoch);
+      else if (r.decision === 'stop_cam') { this.authEpoch++; this._refreshAppFrame('alien-pic'); this._refreshAppFrame('sec-inspector'); this._notifyStatus('Camera stopped'); }
+      else if (r.decision === 'open_inspector') this.launchApp('sec-inspector');
+      return r;
+    });
+  }
+  stopCamera() {
+    if (this.halted || this.framedRo || this.locked) return { ok: false, code: 'ERR_STATE' };
+    return this._guardKernel(() => {
+      this.authEpoch++;
+      for (const t of this.activeTracks) { try { t.stop(); } catch (_) {} }
+      this.activeTracks = [];
+      const r = this.kernel.execHostCtrl({ op: 'host_stop_camera' });
+      this._presentKernelFrame(r);
+      if (r && r.ok) { this._refreshAppFrame('alien-pic'); this._refreshAppFrame('sec-inspector'); this._notifyStatus('Camera stopped (CAM pill OFF)'); }
+      return r;
+    });
+  }
+
+  _appState(ep, inspRows = [], grants = []) {
+    const cidShort = this.workerMeta.get(ep)?.cidShort || '';
+    if (ep === 'alien-files') return { cidShort, backend: this.opfs.backend, items: this.opfs.list(), selectedFileIdx: this.selectedFileIdx, decodedTiles: this.decodedTiles, filesInputActive: this.filesInputActive, filesNewName: this.filesNewName, filesEditActive: this.filesEditActive, filesEditDraft: this.filesEditDraft };
+    if (ep === 'alien-pic') return { cidShort, camLive: this.camLive, camFrames: this.camFrames, photoGranted: this.photoGranted, snapInfo: this.snapInfo, snapRgba: this.snapRgba, gallery: this.getPicGallery(), activePhoto: this._activePicItem() };
+    if (ep === 'alien-browser') return { cidShort, url: this.browserUrl, urlDraft: this.browserUrlDraft, urlEditing: this.browserUrlEditing, navCount: this.browserNavCount, error: this.browserError, canBack: this.browserHistIdx > 0, canForward: this.browserHistIdx < this.browserHistory.length - 1 };
+    return { cidShort, inspRows, grants };
+  }
+
+  _refreshAppFrame(ep) {
+    const info = this.appWindows.get(ep);
+    if (!info || this.locked || this.framedRo || this.halted) return;
+    this.tickHost(); info.frameSeq = (info.frameSeq || 1) + 1;
+    if (ep === 'sec-inspector') {
+      const iRes = this._appExec('sec-inspector', 'ui_inspect', [1, 1, 0]);
+      const rows = (iRes?.status === 'OK' && Array.isArray(iRes.result?.rows)) ? iRes.result.rows : [];
+      const ws = this.getWindows();
+      const compact = buildAppCompactFrame(ep, info.frameSeq, info.w, info.h, this._appState(ep, rows, Array.isArray(ws?.grants) ? ws.grants : []));
+      this._presentKernelFrame(this.kernel.execHostCtrl({ op: 'host_commit_tcb_frame', sid: info.sid, seq: info.frameSeq, compact }));
+      return;
+    }
+    const compact = buildAppCompactFrame(ep, info.frameSeq, info.w, info.h, this._appState(ep));
+    const rc = this._appExec(ep, 'ui_commit', [info.surfaceHandle, info.frameSeq, 1, compact]);
+    if (rc && rc.status === 'OK') this.recomposeViewport(this.curW, this.curH);
+  }
+
+  launchApp(appName) {
+    if (this.halted || this.framedRo || this.locked) return { ok: false, code: 'ERR_STATE' };
+    return this._guardKernel(() => {
+      const ep = appName === 'alien-pic' ? 'alien-pic' : (appName === 'alien-browser' ? 'alien-browser' : (appName === 'sec-inspector' ? 'sec-inspector' : 'alien-files'));
+      const existing = this.appWindows.get(ep);
+      if (existing) {
+        if (this.getWindows()?.windows?.some((w) => w.sid === existing.sid)) {
+          this.focusWindow(existing.sid); this._refreshAppFrame(ep);
+          return { ok: true, status: 'OK', sid: existing.sid, surface_handle: existing.surfaceHandle, focused: true };
+        }
+        this.appWindows.delete(ep);
+      }
+      const geom = this._defaultWinGeom(ep);
+      if (ep === 'sec-inspector') {
+        const iRes = this._appExec('sec-inspector', 'ui_inspect', [1, 1, 0]);
+        const rows = (iRes?.status === 'OK' && Array.isArray(iRes.result?.rows)) ? iRes.result.rows : [];
+        const ws = this.getWindows();
+        const compact = buildAppCompactFrame(ep, 1, geom.w, geom.h, this._appState(ep, rows, Array.isArray(ws?.grants) ? ws.grants : []));
+        const rc = this.kernel.execHostCtrl({ op: 'host_create_inspector_window', x: geom.x, y: geom.y, w: geom.w, h: geom.h, compact });
+        if (rc && rc.ok) {
+          this.appWindows.set(ep, { sid: rc.sid, surfaceHandle: 0, cfgSeq: 1, frameSeq: 1, w: geom.w, h: geom.h });
+          this._presentKernelFrame(rc); this._notifyStatus(`Inspector: ${rows.length} rows`);
+          this.ensureCertifiedWorker(ep).then((wm) => { if (wm) this._refreshViaWorker(ep); }).catch(() => {});
+          return { ...iRes, ok: true, sid: rc.sid, fb_sha256: rc.fb_sha256 };
+        }
+        return iRes;
+      }
+      const meta = APP_META[ep], gm = this.kernel.execHostCtrl({ op: 'host_mint_gesture', dom: meta.dom, gen: 1, sid: 0 });
+      const gest = (gm?.ok && isSafeInt(gm.gesture)) ? gm.gesture : 0;
+      const r1 = this._appExec(ep, 'ui_surface_create', [1, 0, geom.w, geom.h, gest]);
+      if (r1.status !== 'OK') return r1;
+      const sh = r1.result.surface_handle, cseq = r1.result.configure_seq;
+      const r2 = this._appExec(ep, 'ui_configure_ack', [sh, cseq]);
+      if (r2.status !== 'OK') return r2;
+      const r3 = this._appExec(ep, 'ui_commit', [sh, 1, 1, buildAppCompactFrame(ep, 1, geom.w, geom.h, this._appState(ep))]);
+      if (r3.status !== 'OK') return r3;
+      const matching = (this.getWindows()?.windows || []).filter((w) => w.dom === meta.dom && w.kind === 0);
+      const sid = matching.length > 0 ? matching[matching.length - 1].sid : 0;
+      const winRec = { sid, surfaceHandle: sh, inputHandle: r1.result.input_handle || 0, cfgSeq: cseq, frameSeq: 1, w: geom.w, h: geom.h, subSid: 0, subW: 0, subH: 0 };
+      this.appWindows.set(ep, winRec);
+      if (sid > 0) {
+        this.kernel.execHostCtrl({ op: 'host_wm_move', sid, x: geom.x, y: geom.y, no_compose: true });
+        this.kernel.execHostCtrl({ op: 'host_wm_focus', sid, no_compose: true });
+      }
+      let subSid = 0;
+      if (ep === 'alien-browser' && sid > 0) {
+        const sw = geom.w - 20, shSub = Math.max(80, geom.h - 76);
+        const rs = this.kernel.execHostCtrl({ op: 'host_create_browser_sub', parent_sid: sid, rel_x: 10, rel_y: 50, w: sw, h: shSub, compact: buildBrowserSubFrame(1, sw, shSub, this._appState(ep)), no_compose: true });
+        if (rs && rs.ok) { subSid = rs.sub_sid; winRec.subSid = subSid; winRec.subW = sw; winRec.subH = shSub; }
+      }
+      const rec = this.recomposeViewport(this.curW, this.curH);
+      this._notifyStatus(`Launched ${meta.label}`);
+      this.ensureCertifiedWorker(ep).then(async (wm) => {
+        if (!wm || this.locked || this.halted) return;
+        if (ep === 'alien-files') await this.decodeFilesTiles();
+        await this._refreshViaWorker(ep);
+      }).catch(() => {});
+      return { ok: true, status: 'OK', surface_handle: sh, sid, sub_sid: subSid, fb_sha256: rec.fb_sha256 };
+    });
+  }
+
+  latchLateFramedRo(camInd = false, micInd = false) {
+    this.framedRo = true; this.locked = true; this.deferredRender = null;
+    this.opfs.setReadOnly(true); this.teardownMediaAndWorkers();
+    return this._guardKernel(() => {
+      const r = this.kernel.execHostCtrl({ op: 'host_framed_latch', cam_ind: camInd, mic_ind: micInd });
+      if (r.ok) {
+        this.curW = r.fb_w; this.curH = r.fb_h;
+        this.gate.installAuthority(r.authority_gen, 'teardown', r.required_indicators || []);
+        this.renderCurrentFramebuffer(r.fb_w, r.fb_h, 'teardown', r.submission_id, r.authority_gen, r.strip_verified === true, r.indicators || []);
+        this._notifyStatus('Read-Only (Framed)');
+      }
+      return r;
+    });
+  }
+  haltTrap(reason = 'kernel trap') {
+    this.halted = true; this.stopTickTimer(); this.deferredRender = null;
+    this.gate.installAuthority(this.gate.authorityGen + 100, 'emergency', []);
+    this.teardownMediaAndWorkers(); this._notifyStatus('Halted');
+    if (this.canvas && this.ctx) {
+      this.ctx.fillStyle = '#1c1010'; this.ctx.fillRect(0, 0, this.canvas.width || 512, this.canvas.height || 300);
+      this.ctx.fillStyle = '#f85149'; this.ctx.font = 'bold 16px monospace'; this.ctx.fillText('AlienOS Halted (Emergency Takeover)', 16, 48);
+      this.ctx.fillStyle = '#f0f6fc'; this.ctx.font = '13px monospace'; this.ctx.fillText(`Reason: ${String(reason).slice(0, 48)}`, 16, 76);
+      if (this.mediaRecentlyActive) this.ctx.fillText('Notice: camera or microphone was recently active.', 16, 104);
+    }
+    return { halted: true, mediaRecentlyActive: this.mediaRecentlyActive };
+  }
+}
+
+// Fail-closed browser boot: fetch & validate desktop_manifest.json, verify alien_os_desktop.wasm SHA-256
+// BEFORE WebAssembly.compile/instantiate, then boot and verify boot.aosd1_digest against manifest.
+export async function bootVerifiedDesktop({ fetchFn = globalThis.fetch, kernelFactory = WasmDesktopKernel.fromBytes, shimOpts = {}, w = 512, h = 300, nowMs } = {}) {
+  if (typeof fetchFn !== 'function') throw new Error('ERR_STATE: fetch is required for verified desktop boot');
+  const mResp = await fetchFn('./desktop_manifest.json');
+  if (!mResp || !mResp.ok) throw new Error('ERR_CORRUPT: failed to fetch desktop_manifest.json');
+  const manifest = await mResp.json();
+  if (!manifest || typeof manifest !== 'object') throw new Error('ERR_CORRUPT: malformed desktop_manifest.json');
+  const kCid = manifest.kernel?.cid;
+  if (typeof kCid !== 'string' || !HEX64_RE.test(kCid)) throw new Error('ERR_CORRUPT: invalid manifest kernel.cid');
+  if (manifest.kernel?.file !== undefined && manifest.kernel.file !== 'alien_os_desktop.wasm') {
+    throw new Error('ERR_CORRUPT: unexpected manifest kernel.file');
+  }
+  const a1 = manifest.aosd1_sha256, a2 = manifest.aosd1_digest;
+  if (a1 !== undefined && (typeof a1 !== 'string' || !HEX64_RE.test(a1))) throw new Error('ERR_CORRUPT: invalid manifest aosd1_sha256');
+  if (a2 !== undefined && (typeof a2 !== 'string' || !HEX64_RE.test(a2))) throw new Error('ERR_CORRUPT: invalid manifest aosd1_digest');
+  if (a1 && a2 && a1 !== a2) throw new Error('ERR_CORRUPT: manifest aosd1_sha256/aosd1_digest mismatch');
+  const expectedAos = a1 || a2;
+  if (!expectedAos) throw new Error('ERR_CORRUPT: missing manifest aosd1 digest');
+
+  const wResp = await fetchFn('./alien_os_desktop.wasm');
+  if (!wResp || !wResp.ok) throw new Error('ERR_CORRUPT: failed to fetch alien_os_desktop.wasm');
+  const bytes = new Uint8Array(await wResp.arrayBuffer());
+  const actualCid = await sha256HexBrowser(bytes);
+  if (actualCid !== kCid) throw new Error('ERR_CORRUPT: alien_os_desktop.wasm SHA-256 mismatch');
+
+  const kernel = await kernelFactory(bytes);
+  const shim = new DesktopHostShim(kernel, { ...shimOpts, manifest });
+  await shim.initBrowserExtras(manifest);
+  const boot = shim.bootDesktop(w, h, nowMs);
+  if (!boot || !boot.ok || boot.aosd1_digest !== expectedAos) {
+    shim.haltTrap('ERR_CORRUPT: aosd1_digest mismatch');
+    throw new Error('ERR_CORRUPT: kernel boot aosd1_digest mismatch');
+  }
+  return { manifest, kernel, shim, boot };
+}
+
+// Auto-boot when loaded directly in a browser page (not when imported by Node tests).
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  window.addEventListener('DOMContentLoaded', async () => {
+    const byId = (id) => document.getElementById(id);
+    const canvas = byId('desktop-canvas'), stage = byId('canvas-stage'), imeProxy = byId('ime-proxy');
+    const statusEl = byId('shell-status'), passInput = byId('unlock-passphrase');
+    const btnCamera = byId('btn-camera'), btnStats = byId('btn-stats-hud'), hudEl = byId('telemetry-hud');
+    if (!canvas) return;
+    const framedRo = detectFramedRo(window);
+    const computeStageDims = () => {
+      const dpr = window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
+      const sr = stage ? stage.getBoundingClientRect() : { width: window.innerWidth, height: window.innerHeight };
+      return { cw: Math.max(512, Math.min(1280, Math.floor((sr.width || window.innerWidth) * dpr))), ch: Math.max(200, Math.min(800, Math.floor((sr.height || window.innerHeight) * dpr))), dpr };
+    };
+    const measureLiveView = () => {
+      const liveFramed = detectFramedRo(window), rect = canvas.getBoundingClientRect(), srect = stage?.getBoundingClientRect() || null;
+      const dpr = window.devicePixelRatio > 0 ? window.devicePixelRatio : 1, vv = window.visualViewport;
+      const scaleOk = !vv || Math.abs((vv.scale || 1) - 1) < 0.001, vpW = vv ? vv.width : window.innerWidth, vpH = vv ? vv.height : window.innerHeight;
+      const inVp = rect.width > 0 && rect.height > 0 && rect.left >= -0.5 && rect.top >= -0.5 && rect.right <= vpW + 0.5 && rect.bottom <= vpH + 0.5 && scaleOk;
+      const inStage = !srect || (rect.left >= srect.left - 0.5 && rect.top >= srect.top - 0.5 && rect.right <= srect.right + 0.5 && rect.bottom <= srect.bottom + 0.5);
+      const tf = typeof getComputedStyle === 'function' ? getComputedStyle(canvas).transform : 'none';
+      const v = {
+        visible: document.visibilityState === 'visible', w: canvas.width || Math.round(rect.width * dpr), h: canvas.height || Math.round(rect.height * dpr),
+        backingW: canvas.width, backingH: canvas.height, cssW: rect.width, cssH: rect.height, dpr, ox: rect.left || 0, oy: rect.top || 0,
+        top: !liveFramed, opener: Boolean(window.opener), inViewport: inVp, inStage, identityTransform: !tf || tf === 'none' || tf === 'matrix(1, 0, 0, 1, 0, 0)',
+      };
+      return { ...v, qualified: qualifyView(v) };
+    };
+    try {
+      const d0 = computeStageDims();
+      const { kernel, shim, boot } = await bootVerifiedDesktop({
+        fetchFn: fetch,
+        kernelFactory: WasmDesktopKernel.fromBytes,
+        w: d0.cw, h: d0.ch,
+        shimOpts: {
+          framedRo, canvas, measureView: measureLiveView,
+          onStatusChange: (txt) => { if (statusEl) statusEl.textContent = txt; },
+          onCameraChange: (live) => { if (btnCamera) { btnCamera.textContent = live ? 'Stop Cam' : 'Camera'; btnCamera.classList.toggle('ctrl-btn-live', Boolean(live)); } },
+          onTelemetryChange: (snap) => {
+            if (hudEl) { hudEl.hidden = !snap.visible; hudEl.textContent = snap.visible ? snap.text : ''; }
+            if (btnStats) { btnStats.setAttribute('aria-pressed', snap.visible ? 'true' : 'false'); btnStats.classList.toggle('ctrl-btn-accent', snap.visible); }
+          },
+        },
+      });
+      shim.startTickTimer(500);
+      shim.input.measureView(measureLiveView());
+      if (isLoopbackHostname(window.location.hostname)) {
+        const handle = {
+          getBoot: () => boot, getFramedRo: () => shim.framedRo, getLocked: () => shim.locked,
+          getFrameClass: () => shim.gate.permittedClass, getViewEpoch: () => shim.input.viewEpoch,
+          getViewQualified: () => measureLiveView().qualified, getDroppedUntrusted: () => shim.input.droppedUntrusted,
+          getInputEvents: () => shim.input.events.slice(), getStatus: () => kernel.execHostCtrl({ op: 'host_status' }),
+          getWindows: () => shim.getWindows(), getWorkers: () => Object.fromEntries(shim.workerMeta.entries()),
+          getOpfsBackend: () => shim.opfs.backend, getFilesList: () => shim.opfs.list(), getPicGallery: () => shim.getPicGallery(),
+          getLastExportedPng: () => shim.lastExportedPng ? { ...shim.lastExportedPng, bytes: undefined, blob: undefined } : null,
+          getBrowserUrl: () => shim.browserUrl, getBrowserState: () => shim.getBrowserState(),
+          getWorkerFrames: () => shim.workerFrames, getLastSnap: () => shim.lastSnap ? { ...shim.lastSnap, pngBytes: undefined } : null,
+          getTelemetry: () => shim.getTelemetrySnapshot(), getAudioState: () => ({ chimes: shim.chimeCount, workletVerified: shim.audioWorkletVerified }),
+        };
+        if (new URLSearchParams(window.location.search).get('test_harness') === '1') {
+          handle.unlockFixture = (pass) => shim.unlockWithFixture(pass);
+          handle.recompose = (w, h, opts) => shim.recomposeViewport(w, h, opts);
+          handle.haltTrap = (reason) => shim.haltTrap(reason);
+        }
+        window.__ALIEN_DESKTOP_HOST__ = Object.freeze(handle);
+      }
+
+      const bindTrusted = (id, fn) => {
+        const el = byId(id);
+        if (el) el.addEventListener('click', (ev) => { if (ev.isTrusted !== true) shim.input.droppedUntrusted++; else fn(ev); });
+      };
+      bindTrusted('btn-unlock', () => {
+        if (!passInput) return;
+        const pass = passInput.value; passInput.value = '';
+        const r = shim.unlockWithFixture(pass);
+        if (!r?.ok && statusEl) statusEl.textContent = `Unlock failed (${r ? r.code : 'ERR'})`;
+      });
+      bindTrusted('btn-launcher', () => shim.toggleLauncher());
+      bindTrusted('btn-launch-files', () => shim.launchApp('alien-files'));
+      bindTrusted('btn-launch-pic', () => shim.launchApp('alien-pic'));
+      bindTrusted('btn-launch-inspector', () => shim.launchApp('sec-inspector'));
+      bindTrusted('btn-launch-browser', () => shim.launchApp('alien-browser'));
+      bindTrusted('btn-photo-picker', () => { if (!shim.appWindows.has('alien-pic')) shim.launchApp('alien-pic'); shim.openOverlay('consent_photo', 0); });
+      bindTrusted('btn-camera', () => { if (shim.camLive) shim.stopCamera(); else { if (!shim.appWindows.has('alien-pic')) shim.launchApp('alien-pic'); shim.openOverlay('consent_cam', 0); } });
+      bindTrusted('btn-audio-chime', () => { shim.playSpeakerChime(660, 140); });
+      bindTrusted('btn-stats-hud', () => { shim.toggleTelemetryHud(); });
+      bindTrusted('btn-sys-menu', () => shim.openOverlay('sak_menu', 0));
+      bindTrusted('btn-lock-sak', () => shim.triggerSak(shim.input.viewEpoch));
+
+      const onPtr = (ev) => {
+        if (ev.isTrusted !== true) { shim.input.droppedUntrusted++; return; }
+        if (ev.type === 'pointerdown' && typeof canvas.setPointerCapture === 'function') { try { canvas.setPointerCapture(ev.pointerId); } catch (_) {} }
+        for (const rec of shim.input.onPointerEvent(ev, measureLiveView(), false)) { shim.forwardInputEvent(rec); shim.handleCanvasPointer(rec); }
+      };
+      for (const t of ['pointerdown', 'pointerup', 'pointermove', 'pointercancel', 'lostpointercapture']) canvas.addEventListener(t, onPtr);
+      const onKey = (ev) => {
+        const rec = shim.input.onKeyEvent(ev, measureLiveView(), false);
+        if (!rec) return;
+        if (rec.kind === 'SAK') shim.triggerSak(rec.viewEpoch);
+        else if (rec.sakMenu && !shim.locked) shim.openOverlay('sak_menu', 0);
+        else { const fwd = shim.forwardInputEvent(rec); if (shim.handleRoutedKey(rec, fwd) && typeof ev.preventDefault === 'function') ev.preventDefault(); }
+      };
+      canvas.addEventListener('keydown', onKey);
+      canvas.addEventListener('keyup', onKey);
+      window.addEventListener('keydown', (ev) => {
+        if (ev.target === canvas || ev.isTrusted !== true || ev.repeat) return;
+        if (ev.altKey && !ev.ctrlKey && !shim.locked && (ev.code === 'ArrowUp' || ev.code === 'ArrowLeft' || ev.code === 'ArrowRight')) {
+          const rec = shim.input.onKeyEvent(ev, measureLiveView(), false);
+          if (rec && shim.handleRoutedKey(rec, null) && typeof ev.preventDefault === 'function') ev.preventDefault();
+          return;
+        }
+        if (!ev.ctrlKey || !ev.altKey) return;
+        const isSakKey = ev.code === 'KeyL' || ev.key === 'l' || ev.key === 'L' || ev.code === 'Delete' || ev.key === 'Delete' || (ev.shiftKey && (ev.code === 'Escape' || ev.key === 'Escape'));
+        const isSakMenuKey = !ev.shiftKey && (ev.code === 'KeyS' || ev.key === 's' || ev.key === 'S');
+        if (!isSakKey && !isSakMenuKey) return;
+        const rec = shim.input.onKeyEvent(ev, measureLiveView(), false);
+        if (rec?.kind === 'SAK') shim.triggerSak(rec.viewEpoch);
+        else if (rec?.sakMenu && !shim.locked) shim.openOverlay('sak_menu', 0);
+      });
+      if (imeProxy) { imeProxy.addEventListener('compositionstart', () => { shim.input.composing = true; }); imeProxy.addEventListener('compositionend', () => { shim.input.composing = false; }); }
+      window.addEventListener('blur', () => { shim.dragState = null; shim.resizeState = null; shim.overlayPress = null; if (imeProxy) { imeProxy.value = ''; try { imeProxy.blur(); } catch (_) {} } shim.input.onBlur(measureLiveView()); });
+      window.addEventListener('focus', () => shim.input.onFocusRegain(measureLiveView(), 0));
+      const syncStageResize = () => {
+        const d = computeStageDims(), v0 = measureLiveView();
+        if (!v0.top && !shim.framedRo) { shim.latchLateFramedRo(); return; }
+        if (d.cw !== shim.curW || d.ch !== shim.curH) shim.recomposeViewport(d.cw, d.ch);
+        shim.input.measureView(measureLiveView());
+      };
+      window.addEventListener('resize', () => { const d = computeStageDims(), v0 = measureLiveView(); if (!v0.top && !shim.framedRo) { shim.latchLateFramedRo(); return; } shim.recomposeViewport(d.cw, d.ch); shim.input.measureView(measureLiveView()); });
+      if (stage && typeof ResizeObserver === 'function') new ResizeObserver(() => syncStageResize()).observe(stage);
+      document.addEventListener('visibilitychange', () => { const v = measureLiveView(); shim.input.measureView(v); shim.handleVisibilityChange(v.visible); });
+      window.addEventListener('pagehide', () => shim.destroy());
+      window.addEventListener('beforeunload', () => shim.destroy());
+    } catch (err) {
+      if (statusEl) statusEl.textContent = 'Boot error (fail-closed)';
+      const ctx = canvas.getContext('2d');
+      if (ctx) { ctx.fillStyle = '#1c1010'; ctx.fillRect(0, 0, canvas.width || 390, canvas.height || 300); ctx.fillStyle = '#f85149'; ctx.font = '14px monospace'; ctx.fillText(`Boot error: ${String(err?.message || err).slice(0, 64)}`, 16, 40); }
+    }
+  });
+}
