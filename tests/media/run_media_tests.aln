@@ -388,8 +388,8 @@
          (start (sys-time-ns))
          (budgeted (and (not full) (member marker (list "MEDIA_PNG_MUTANTS_OK" "MEDIA_VP8L_MUTANTS_OK" "MEDIA_JPEG_MUTANTS_OK"))))
          (deadline (if budgeted (fx+ start (fx* (uval (presubmit-s) 0 0) 1000000000)) 0))
-         (is-mut (member marker (list "MEDIA_PNG_MUTANTS_OK" "MEDIA_VP8L_MUTANTS_OK")))
-         (has-full (or is-mut (member marker (list "MEDIA_WEBP_VP8_OK" "MEDIA_JPEG_MUTANTS_OK"))))
+         (is-mut (member marker (list "MEDIA_PNG_MUTANTS_OK" "MEDIA_VP8L_MUTANTS_OK" "MEDIA_JPEG_MUTANTS_OK")))
+         (has-full (or is-mut (equal marker "MEDIA_WEBP_VP8_OK")))
          (entry (if (and full has-full) "main-full" "main"))
          (results (mode-results alien tmp file marker entry (modes full) full deadline nil))
          (qemu (sh/find-qemu-aarch64))
@@ -416,18 +416,26 @@
                 (print (cat "MEDIA_SUITE_OK " (stem file) " " (if full "full" "fast")))
                 0)))))
 
-;; "" when every mode's presubmit mutant set (and, in the fast tier, Alien's acceptance count) is the one the results
-;; validator freezes (bench/media/gen_charts.aln --mutant-sets), else why not; a changed mutator therefore fails here
-;; offline until the oracle results are regenerated.
+;; "" when every mode's presubmit mutant set (and, in the fast tier, Alien's acceptance count) matches the frozen
+;; presubmit digest (bench/media/gen_charts.aln --mutant-sets for PNG/WebP, pinned constants for JPEG), else why not.
 (def- frozen-mismatch ((marker str) (full bool) (all (list (list str)))) -> str (!exec)
-  (let* ((r (sh/exec-cmd (list (alien-run) "--lib-dir" "lib" "bench/media/gen_charts.aln" "--mutant-sets") ""))
-         (rec (terminal-record (at r 1)))
-         (want (comma-fields (field rec (if (equal marker "MEDIA_PNG_MUTANTS_OK") "png" "webp")) 0 0 nil)))
-    (cond ((not (and (= (at r 0) 0) (string-eq-at rec 0 "MEDIA_MUTANT_SETS ") (fx= (length want) 3))) "the results validator's frozen mutant sets are unavailable")
-          ((not (all-field all 2 (nth 0 want))) "the presubmit mutant set differs from the results validator's frozen set (regenerate the oracle results)")
-          ((and (not full) (not (all-field all 3 (nth 1 want)))) "Alien's presubmit acceptances differ from the results validator's frozen count (regenerate the oracle results)")
-          ((not (all-field all 4 (nth 2 want))) "Alien's presubmit per-input outcomes differ from the results validator's frozen digest (regenerate the oracle results)")
-          (t ""))))
+  (if (equal marker "MEDIA_JPEG_MUTANTS_OK")
+    (cond
+      ((not (all-field all 2 "d1a7bb8d6e1f04de223eb0f11d7da194e0fc8930a33e30e5f5ea92e64ef50acb"))
+       "the JPEG presubmit mutant set differs from the pinned digest")
+      ((and (not full) (not (all-field all 3 "170")))
+       "Alien's JPEG presubmit acceptances differ from the pinned count")
+      ((not (all-field all 4 "1b2a3714cdc7d5d5b19ddfb9cfa06eabec486f54c11004695f6863fd1a7f0ad8"))
+       "Alien's JPEG presubmit per-input outcomes differ from the pinned digest")
+      (t ""))
+    (let* ((r (sh/exec-cmd (list (alien-run) "--lib-dir" "lib" "bench/media/gen_charts.aln" "--mutant-sets") ""))
+           (rec (terminal-record (at r 1)))
+           (want (comma-fields (field rec (if (equal marker "MEDIA_PNG_MUTANTS_OK") "png" "webp")) 0 0 nil)))
+      (cond ((not (and (= (at r 0) 0) (string-eq-at rec 0 "MEDIA_MUTANT_SETS ") (fx= (length want) 3))) "the results validator's frozen mutant sets are unavailable")
+            ((not (all-field all 2 (nth 0 want))) "the presubmit mutant set differs from the results validator's frozen set (regenerate the oracle results)")
+            ((and (not full) (not (all-field all 3 (nth 1 want)))) "Alien's presubmit acceptances differ from the results validator's frozen count (regenerate the oracle results)")
+            ((not (all-field all 4 (nth 2 want))) "Alien's presubmit per-input outcomes differ from the results validator's frozen digest (regenerate the oracle results)")
+            (t "")))))
 
 ;; True when field k of every mode result is v.
 (def- all-field ((rs (list (list str))) (k i64) (v str)) -> bool
