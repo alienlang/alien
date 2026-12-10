@@ -2214,6 +2214,8 @@ def xa_air_rt_diet_ref_bits_lo(nm, bits):
             al_truthy(xa_air_rt_diet_has_sub_p(nm, "u8_set")) or
             al_truthy(xa_air_rt_diet_has_sub_p(nm, "beam_")) or
             al_truthy(xa_air_rt_diet_has_sub_p(nm, "code_rows")) or
+            al_truthy(xa_air_rt_diet_has_sub_p(nm, "pread_u8")) or
+            al_truthy(xa_air_rt_diet_has_sub_p(nm, "mmap_read_u8")) or
             al_equal(nm, "rt_b_f64_vec_mask_filter") or
             al_equal(nm, "rt_b_i32_vec_mask_range") or
             al_equal(nm, "rt_b_i64_vec_count_distinct_sel") or

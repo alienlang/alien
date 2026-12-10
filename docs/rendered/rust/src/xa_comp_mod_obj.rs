@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 191 fns, 0 structs | 18 effectful]
+// [Alien pure view (rust) | 192 fns, 0 structs | 18 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1556,6 +1556,17 @@ fn xa_obj_x64_compile_rt_hybrid(tgt_desc: Val, u_refs0: Val, extra_roots: Val, l
     vec![head(rr), tail(rr), bclo_refs1, kept_m, rt_pos, rt_sdefs, rt_cacc, live_fns]
 }
 
+/// Insert each builtin closure's target function label from `bclo-refs` via `bclo-tbl` into label map `m`.
+// local
+fn xa_obj_add_bclo_flbls(bclo_refs: Val, bclo_tbl: Val, m: Val) -> Val {
+    if bclo_refs.is_none() {
+        m
+    } else {
+        let ent = xa_sb_get_val(head(bclo_refs), bclo_tbl);
+        xa_obj_add_bclo_flbls(tail(bclo_refs), bclo_tbl, (if pairp(ent) { xa_sb_put(head(ent), true, m) } else { m }))
+    }
+}
+
 /// Build shaken x86-64 object trampolines (omitting dead GC, tail-guard, call_clo_vec, try/unwind, clone, sandbox, HW leaves).
 // local
 fn xa_obj_x64_tramps_shaken(tc_r15_p: Val, android_p: Val, win64_p: Val, ffi_p: Val, uses_jit_p: Val, gc_rt_p: Val, bmi2_p: Val, ref_m: Val, pswap_ir: Val) -> Val {
@@ -1645,7 +1656,8 @@ fn xa_obj_finish_x64_tmpl(cmod0: Val, top_fn: Val, lib_p: Val, lib_pfx: Val, exp
         let __th_5 = xa_obj_x64_collect_ref_lbls(cb_ir, __th_4);
         let __th_6 = xa_obj_x64_collect_ref_lbls(init_ir, __th_5);
         let __th_7 = xa_obj_x64_irs_collect_ref_lbls(rt_irs, __th_6);
-        xa_obj_x64_irs_collect_ref_lbls(u_irs, __th_7)
+        let __th_8 = xa_obj_x64_irs_collect_ref_lbls(u_irs, __th_7);
+        xa_obj_add_bclo_flbls(bclo_refs, bclo_tbl, __th_8)
     };
     let tramp_base = xa_obj_x64_tramps_shaken(None, None, None, (if al_truthy(&(lib_p)) { lib_p } else { has_ffi }), None, xa_sb_has_p("rt_gc_run", kept_m), xa_rt_ffi_bmi2_needed_p(kept_m), pre_refs, None);
     let pthr_ir = if (!(al_truthy(&(xa_sb_has_p("rt_thr_pthread_start", pre_refs))))) {
@@ -1804,7 +1816,8 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
             let __th_5 = xa_obj_x64_collect_ref_lbls(cb_ir, __th_4);
             let __th_6 = xa_obj_x64_collect_ref_lbls(init_ir, __th_5);
             let __th_7 = xa_obj_x64_irs_collect_ref_lbls(rt_irs, __th_6);
-            xa_obj_x64_irs_collect_ref_lbls(u_irs, __th_7)
+            let __th_8 = xa_obj_x64_irs_collect_ref_lbls(u_irs, __th_7);
+            xa_obj_add_bclo_flbls(bclo_refs, bclo_tbl, __th_8)
         };
         let rt_fns = xa_air_mod_funcs(rt_mod);
         let tramp_base = xa_obj_x64_tramps_shaken(tc_r15_p, android_p, win64_p, (if al_truthy(&(lib_p)) { lib_p } else { has_ffi }), uses_jit_p, xa_obj_a64_has_fn_p(rt_fns, "rt_gc_run"), xa_rt_ffi_bmi2_needed_p_fns(rt_fns), pre_refs, tail(pswap));
@@ -2169,7 +2182,8 @@ pub fn xa_obj_a64_build_ir(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, 
             let __th_2 = xa_obj_a64_collect_ref_lbls(entry_ir, __th_1);
             let __th_3 = xa_obj_a64_collect_ref_lbls(exp_ir, __th_2);
             let __th_4 = xa_obj_a64_collect_ref_lbls(cb_ir, __th_3);
-            xa_obj_a64_collect_ref_lbls(init_ir, __th_4)
+            let __th_5 = xa_obj_a64_collect_ref_lbls(init_ir, __th_4);
+            xa_obj_add_bclo_flbls(bclo_refs, bclo_tbl, __th_5)
         }
     };
     let shani_p = if al_truthy(&(uses_jit_p)) {

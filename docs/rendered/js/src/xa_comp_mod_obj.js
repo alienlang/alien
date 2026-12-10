@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 191 fns, 0 structs | 18 effectful]
+// [Alien pure view (js) | 192 fns, 0 structs | 18 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1522,6 +1522,17 @@ function xaObjX64CompileRtHybrid(tgtDesc, uRefs0, extraRoots, linkMode, bcloRefs
   return [head(rr), tail(rr), bcloRefs1, keptM, rtPos, rtSdefs, rtCacc, liveFns];
 }
 
+/** Insert each builtin closure's target function label from `bclo-refs` via `bclo-tbl` into label map `m`. */
+// local
+function xaObjAddBcloFlbls(bcloRefs, bcloTbl, m) {
+  if ((bcloRefs === null)) {
+    return m;
+  } else {
+    const ent = xaSbGetVal(head(bcloRefs), bcloTbl);
+    return xaObjAddBcloFlbls(tail(bcloRefs), bcloTbl, (pairp(ent) ? xaSbPut(head(ent), true, m) : m));
+  }
+}
+
 /** Build shaken x86-64 object trampolines (omitting dead GC, tail-guard, call_clo_vec, try/unwind, clone, sandbox, HW leaves). */
 // local
 function xaObjX64TrampsShaken(tcR15P, androidP, win64P, ffiP, usesJitP, gcRtP, bmi2P, refM, pswapIr) {
@@ -1603,7 +1614,8 @@ function xaObjFinishX64Tmpl(cmod0, topFn, libP, libPfx, exps, exts, tgtDesc, raT
     const __th_5 = xaObjX64CollectRefLbls(cbIr, __th_4);
     const __th_6 = xaObjX64CollectRefLbls(initIr, __th_5);
     const __th_7 = xaObjX64IrsCollectRefLbls(rtIrs, __th_6);
-    return xaObjX64IrsCollectRefLbls(uIrs, __th_7);
+    const __th_8 = xaObjX64IrsCollectRefLbls(uIrs, __th_7);
+    return xaObjAddBcloFlbls(bcloRefs, bcloTbl, __th_8);
   })();
   const trampBase = xaObjX64TrampsShaken(null, null, null, (al_truthy(libP) ? libP : hasFfi), null, xaSbHasP("rt_gc_run", keptM), xaRtFfiBmi2NeededP(keptM), preRefs, null);
   const pthrIr = (
@@ -1734,7 +1746,8 @@ function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exp
       const __th_5 = xaObjX64CollectRefLbls(cbIr, __th_4);
       const __th_6 = xaObjX64CollectRefLbls(initIr, __th_5);
       const __th_7 = xaObjX64IrsCollectRefLbls(rtIrs, __th_6);
-      return xaObjX64IrsCollectRefLbls(uIrs, __th_7);
+      const __th_8 = xaObjX64IrsCollectRefLbls(uIrs, __th_7);
+      return xaObjAddBcloFlbls(bcloRefs, bcloTbl, __th_8);
     })();
     const rtFns = xaAirModFuncs(rtMod);
     const trampBase = xaObjX64TrampsShaken(tcR15P, androidP, win64P, (al_truthy(libP) ? libP : hasFfi), usesJitP, xaObjA64HasFnP(rtFns, "rt_gc_run"), xaRtFfiBmi2NeededPFns(rtFns), preRefs, tail(pswap));
@@ -2065,7 +2078,8 @@ function xaObjA64BuildIr(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, mi
         const __th_2 = xaObjA64CollectRefLbls(entryIr, __th_1);
         const __th_3 = xaObjA64CollectRefLbls(expIr, __th_2);
         const __th_4 = xaObjA64CollectRefLbls(cbIr, __th_3);
-        return xaObjA64CollectRefLbls(initIr, __th_4);
+        const __th_5 = xaObjA64CollectRefLbls(initIr, __th_4);
+        return xaObjAddBcloFlbls(bcloRefs, bcloTbl, __th_5);
       })()
   );
   const shaniP = (al_truthy(usesJitP) ? usesJitP : xaSbHasP("rt_sha256_blocks_shani", preRefs));
