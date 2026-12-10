@@ -741,7 +741,9 @@ static bool rt_dma_sync_all(RtState *st) {
     return ok;
 }
 
-static void rt_dma_cp_free(RtState *st, RtDmaChan *c) {
+/* release_waits: full teardown only (rt_dma_free). A re-prepare keeps the shared control page, so releasing its
+ * semaphores there would leave cp_dkv_rdy / cp_dkv_dn pre-satisfied for the next session's GPU waits. */
+static void rt_dma_cp_free(RtState *st, RtDmaChan *c, bool release_waits) {
     if (c->cp_thr_started) {
         pthread_mutex_lock(&c->cp_mu);
         atomic_store_explicit(&c->cp_stop, true, memory_order_release);
@@ -756,6 +758,14 @@ static void rt_dma_cp_free(RtState *st, RtDmaChan *c) {
         c->cp_thr_started = false;
     }
     rt_dma_pool_destroy(&c->cp_pool);
+    /* Release any GPU streams parked on cp_dkv_* wait values before synchronizing after an abrupt worker stop. */
+    if (release_waits && c->map && c->rank >= 0 && c->rank < RT_DMA_MAX_W) {
+        RtDmaCtl *ctl = rt_dma_ctl(c);
+        __atomic_store_n(&ctl->cp_dkv_rdy[c->rank], UINT64_MAX / 2u, __ATOMIC_RELEASE);
+        for (int sl = 0; sl < 2; ++sl) {
+            __atomic_store_n(&ctl->cp_dkv_dn[sl][c->rank], UINT64_MAX / 2u, __ATOMIC_RELEASE);
+        }
+    }
     bool cuda_ok = st && st->is_cuda && st->cu.loaded && !st->poisoned;
     if (cuda_ok && c->s_cp_up) (void)st->cu.cuStreamSynchronize(c->s_cp_up);
     if (cuda_ok && c->s_cp_dn) (void)st->cu.cuStreamSynchronize(c->s_cp_dn);
@@ -770,7 +780,7 @@ static void rt_dma_cp_free(RtState *st, RtDmaChan *c) {
 }
 
 static void rt_dma_free(RtState *st, RtDmaChan *c) {
-    rt_dma_cp_free(st, c);
+    rt_dma_cp_free(st, c, true);
     if (c->rs_thr_started) {
         pthread_mutex_lock(&c->rs_mu);
         atomic_store_explicit(&c->rs_stop, true, memory_order_release);
@@ -785,6 +795,12 @@ static void rt_dma_free(RtState *st, RtDmaChan *c) {
         c->rs_thr_started = false;
     }
     rt_dma_pool_destroy(&c->rs_pool);
+    /* Release any GPU streams parked on rs_go_up / rs_go_dn before synchronizing after an abrupt worker stop. */
+    if (c->map && c->rank >= 0 && c->rank < RT_DMA_MAX_W) {
+        RtDmaCtl *ctl = rt_dma_ctl(c);
+        __atomic_store_n(&ctl->rs_go_up[c->rank], UINT64_MAX / 2u, __ATOMIC_RELEASE);
+        __atomic_store_n(&ctl->rs_go_dn[c->rank], UINT64_MAX / 2u, __ATOMIC_RELEASE);
+    }
     bool cuda_ok = st && st->is_cuda && st->cu.loaded && !st->poisoned;
     CUstream *ss[6] = { &c->s_ag_up, &c->s_ag_dn, &c->s_rs_up, &c->s_rs_dn, &c->s_cp_up, &c->s_cp_dn };
     for (int i = 0; i < 6; ++i) {
@@ -1331,7 +1347,7 @@ static size_t rt_dma_ar_chunk(size_t bytes) {
 }
 
 static bool rt_dma_ar_async(RtState *st, int pg_id, uint64_t in_h, uint64_t out_h,
-                            const char *op_str, int64_t elem_off, int64_t slice_numel,
+                            const char *op_str, bool has_slice, int64_t elem_off, int64_t slice_numel,
                             int wait_eid, int done_eid,
                             char *errcode, char *errbuf, size_t errsz) {
     if (st && st->is_cuda && st->cu.is_capturing) {
@@ -1369,7 +1385,7 @@ static bool rt_dma_ar_async(RtState *st, int pg_id, uint64_t in_h, uint64_t out_
         !rt_streams_check_event_opt(ss, done_eid, "done", errcode, errbuf, errsz)) {
         return false;
     }
-    if (slice_numel < 0) {
+    if (!has_slice) {
         if (s_in->numel != s_out->numel) {
             strcpy(errcode, "ERR_INVALID_ARG");
             snprintf(errbuf, errsz, "SHM_DMA_AR_ASYNC: in/out numel mismatch");
@@ -1414,6 +1430,8 @@ static bool rt_dma_ar_async(RtState *st, int pg_id, uint64_t in_h, uint64_t out_
                 return false;
             }
         }
+        ss->comm_seq++;
+        ss->lanes[pg_id].seq++;
         return rt_streams_record_event_on(st, ss, lane_s, done_eid, errcode, errbuf, errsz);
     }
 
@@ -1534,7 +1552,7 @@ static bool rt_dma_cp_prepare(RtState *st, int pg_id, size_t kv_bytes, size_t dk
         snprintf(errbuf, errsz, "SHM_CP_PREPARE: channel sync failed before re-prepare");
         return false;
     }
-    rt_dma_cp_free(st, c);
+    rt_dma_cp_free(st, c, false);
 
     c->cp_kv_stride = kv_st;
     c->cp_dkv_stride = dkv_st;
@@ -1557,7 +1575,7 @@ static bool rt_dma_cp_prepare(RtState *st, int pg_id, size_t kv_bytes, size_t dk
         rec.ok = 1;
     }
     if (!rt_dma_allgather_rec(st, pg, c, &rec, errcode, errbuf, errsz)) {
-        rt_dma_cp_free(st, c);
+        rt_dma_cp_free(st, c, false);
         c->cp_state = RT_DMA_FAILED;
         return false;
     }
@@ -1600,7 +1618,7 @@ static bool rt_dma_cp_prepare(RtState *st, int pg_id, size_t kv_bytes, size_t dk
     rec.phase = 2;
     rec.ok = ok1 && falloc_ok && c->cp_map != NULL;
     if (!rt_dma_allgather_rec(st, pg, c, &rec, errcode, errbuf, errsz)) {
-        rt_dma_cp_free(st, c);
+        rt_dma_cp_free(st, c, false);
         c->cp_state = RT_DMA_FAILED;
         return false;
     }
@@ -1611,7 +1629,7 @@ static bool rt_dma_cp_prepare(RtState *st, int pg_id, size_t kv_bytes, size_t dk
     rec.phase = 3;
     rec.ok = lok;
     if (!rt_dma_allgather_rec(st, pg, c, &rec, errcode, errbuf, errsz)) {
-        rt_dma_cp_free(st, c);
+        rt_dma_cp_free(st, c, false);
         c->cp_state = RT_DMA_FAILED;
         return false;
     }
@@ -1620,7 +1638,7 @@ static bool rt_dma_cp_prepare(RtState *st, int pg_id, size_t kv_bytes, size_t dk
         c->cp_linked = false;
     }
     if (!rt_dma_all_ok(c, c->W, RT_DMA_CP_MAGIC, 3)) {
-        rt_dma_cp_free(st, c);
+        rt_dma_cp_free(st, c, false);
         c->cp_state = RT_DMA_FAILED;
         return true;
     }
@@ -1969,7 +1987,8 @@ static int rt_dma_try_dispatch(RtState *st, const char *verb, char **toks, int n
     if (strcmp(verb, "SHM_DMA_AR_ASYNC") == 0) {
         int pg_id = 0, we = 0, de = 0;
         uint64_t in_h = 0, out_h = 0;
-        int64_t elem_off = 0, slice_numel = -1;
+        bool has_slice = false;
+        int64_t elem_off = 0, slice_numel = 0;
         if (ntoks == 9) {
             if (!rt_parse_int(toks[3], &pg_id) || !rt_parse_u64(toks[4], &in_h) || !rt_parse_u64(toks[5], &out_h) ||
                 !rt_parse_int(toks[7], &we) || !rt_parse_int(toks[8], &de)) {
@@ -1978,6 +1997,7 @@ static int rt_dma_try_dispatch(RtState *st, const char *verb, char **toks, int n
                 return -1;
             }
         } else if (ntoks == 11) {
+            has_slice = true;
             if (!rt_parse_int(toks[3], &pg_id) || !rt_parse_u64(toks[4], &in_h) || !rt_parse_u64(toks[5], &out_h) ||
                 !rt_parse_int(toks[7], &we) || !rt_parse_int(toks[8], &de) ||
                 !rt_parse_i64(toks[9], &elem_off) || !rt_parse_i64(toks[10], &slice_numel)) {
@@ -1990,7 +2010,7 @@ static int rt_dma_try_dispatch(RtState *st, const char *verb, char **toks, int n
             snprintf(errbuf, errsz, "SHM_DMA_AR_ASYNC expects pg in_h out_h op wait_eid done_eid [elem_off numel]");
             return -1;
         }
-        return rt_dma_ar_async(st, pg_id, in_h, out_h, toks[6], elem_off, slice_numel, we, de,
+        return rt_dma_ar_async(st, pg_id, in_h, out_h, toks[6], has_slice, elem_off, slice_numel, we, de,
                                errcode, errbuf, errsz) ? 1 : -1;
     }
     if (strcmp(verb, "SHM_DMA_SYNC") == 0) {
@@ -2011,6 +2031,11 @@ static int rt_dma_try_dispatch(RtState *st, const char *verb, char **toks, int n
             return -1;
         }
         return 1;
+    }
+    if (strncmp(verb, "SHM_CP_", 7) == 0 && st && st->is_cuda && st->cu.is_capturing) {
+        strcpy(errcode, "ERR_CAPTURE");
+        snprintf(errbuf, errsz, "%s cannot run during CUDA Graph capture", verb);
+        return -1;
     }
     if (strcmp(verb, "SHM_CP_PREPARE") == 0) {
         int pg_id = 0, ready = 0;
