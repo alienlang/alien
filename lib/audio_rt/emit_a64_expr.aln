@@ -302,10 +302,24 @@
          (emit-load-slot b ctx sl dst)
          (error (cat "emit_a64_expr: unbound IExpr var " nm))))
       ((ir/IAdd a b-ix)
-       ;; Fast path for `IAdd x (IConst c)` or `IAdd (IConst c) x` with small non-negative `c <= 4095`.
-       (let ((ca (match a ((ir/IConst v) (if (and (fx>= v 0) (fx<= v 4095)) v -1)) (_ -1)))
+       ;; Fast path for `IAdd x (IMulc -1 y)` / `IAdd (IMulc -1 y) x` -> `sub dst, rx, ry` (stays non-negative!).
+       (let ((neg-b (match b-ix ((ir/IMulc c y) (if (fx= c -1) y nil)) (_ nil)))
+             (neg-a (match a ((ir/IMulc c y) (if (fx= c -1) y nil)) (_ nil)))
+             (ca (match a ((ir/IConst v) (if (and (fx>= v 0) (fx<= v 4095)) v -1)) (_ -1)))
              (cb (match b-ix ((ir/IConst v) (if (and (fx>= v 0) (fx<= v 4095)) v -1)) (_ -1))))
          (cond
+           ((not (null neg-b))
+            (let* ((ra-p (eval-iop b ctx env a depth))
+                   (rb-p (eval-iop (car ra-p) ctx env neg-b (cdr (cdr ra-p))))
+                   (ra-m (mat-op (car rb-p) ctx (ir/TI32) (car (cdr ra-p)) 5))
+                   (rb-m (mat-op (car ra-m) ctx (ir/TI32) (car (cdr rb-p)) 6)))
+              (buf/buf-emit (car rb-m) (enc/enc-sub-reg 0 dst (cdr ra-m) (cdr rb-m)))))
+           ((not (null neg-a))
+            (let* ((rb-p (eval-iop b ctx env b-ix depth))
+                   (ra-p (eval-iop (car rb-p) ctx env neg-a (cdr (cdr rb-p))))
+                   (rb-m (mat-op (car ra-p) ctx (ir/TI32) (car (cdr rb-p)) 5))
+                   (ra-m (mat-op (car rb-m) ctx (ir/TI32) (car (cdr ra-p)) 6)))
+              (buf/buf-emit (car ra-m) (enc/enc-sub-reg 0 dst (cdr rb-m) (cdr ra-m)))))
            ((fx>= cb 0)
             (let* ((ra-p (eval-iop b ctx env a depth))
                    (ra-m (mat-op (car ra-p) ctx (ir/TI32) (car (cdr ra-p)) 5)))
@@ -362,18 +376,31 @@
               (b6 (buf/buf-emit b5 (enc/enc-subs-reg 0 (enc/REG-ZR) (R-TMP0) (R-TMP3)))))
          (buf/buf-emit b6 (enc/enc-csel 0 dst (R-TMP3) (R-TMP0) (enc/CC-GT)))))))
 
-  ;; Peel non-negative constant addend out of `ix` in O(N) time: returns `(pair base-iexpr const-elem-offset)`.
-  (def- peel-iexpr-const ((ix ir/IExpr)) -> (pair (? ir/IExpr) i64)
+  ;; True when `ix` contains a negative `IMulc` multiplier (do not peel positive offsets away from subtractions).
+  (def- iexpr-has-neg-mul-p ((ix ir/IExpr)) -> bool
+    (match ix
+      ((ir/IMulc c a) (or (fx< c 0) (iexpr-has-neg-mul-p a)))
+      ((ir/IAdd a b) (or (iexpr-has-neg-mul-p a) (iexpr-has-neg-mul-p b)))
+      ((ir/IMask _ a) (iexpr-has-neg-mul-p a))
+      ((ir/IClamp _ _ a) (iexpr-has-neg-mul-p a))
+      (_ nil)))
+
+  ;; Peel non-negative constant addend out of `ix` (unchecked recursive helper; caller verified no neg `IMulc`).
+  (def- peel-iexpr-const-rec ((ix ir/IExpr)) -> (pair (? ir/IExpr) i64)
     (match ix
       ((ir/IConst c) (if (fx>= c 0) (cons nil c) (cons ix 0)))
       ((ir/IAdd a b)
-       (let* ((pa (peel-iexpr-const a))
-              (pb (peel-iexpr-const b))
+       (let* ((pa (peel-iexpr-const-rec a))
+              (pb (peel-iexpr-const-rec b))
               (sum (fx+ (cdr pa) (cdr pb))))
          (if-some (ba (car pa))
            (if-some (bb (car pb)) (cons (ir/IAdd ba bb) sum) (cons ba sum))
            (if-some (bb (car pb)) (cons bb sum) (cons nil sum)))))
       (_ (cons ix 0))))
+
+  ;; Peel non-negative constant addend out of `ix` in O(N) time: returns `(pair base-iexpr const-elem-offset)`.
+  (def- peel-iexpr-const ((ix ir/IExpr)) -> (pair (? ir/IExpr) i64)
+    (if (iexpr-has-neg-mul-p ix) (cons ix 0) (peel-iexpr-const-rec ix)))
 
   ;; Peel a small power-of-2 multiplier (`2`, `4`, `8`) out of `ix` into extra shift `(inner . extra-sh)`.
   (def- peel-iexpr-sh ((ix ir/IExpr)) -> (pair ir/IExpr i64)

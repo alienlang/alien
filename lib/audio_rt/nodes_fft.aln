@@ -1,0 +1,432 @@
+;;; audio_rt.nodes_fft -- Mixed-radix SIMD128 FFT/IFFT ADSP IR emitters and constant twiddle tables
+;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 5.3, 9, and 10.4). Pure.
+;;; Supports every power-of-two size N in {64, 128, 256, 512, 1024, 2048, 4096} using radix-4 stages plus
+;;; at most one radix-2 stage (for odd log2 N), precomputed KConst digit-reversal permutation and twiddle
+;;; tables, and 16-byte aligned 4-wide TF32x4 SIMD128 butterflies for every stage with quarter-stride q >= 4.
+;;; Also provides 2-in-1 stereo real FFT unpack/pack so stereo overlap-save convolution computes both channels
+;;; in a single complex FFT + IFFT pair. Zero libm, zero allocations, 100% bounds/check/audit clean.
+(module audio_rt.nodes_fft
+  (export
+    fft-size-log2 fft-perm-values fft-twiddle-values
+    fft-const-regions fft-const-inits
+    emit-fft-perm-load-blk emit-fft-perm-load-bufs emit-fft-perm-load-win
+    emit-fft-stages emit-fft-scale
+    emit-stereo-fft-unpack emit-stereo-ifft-pack
+    fft-test-program)
+
+  (import audio_rt.ir :as ir)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.sched :as sc)
+  (import ml.math_pure :as mp)
+
+  ;; Exact f32 constant expression from an f64 literal.
+  (def- kf32 ((x f64)) -> ir/Expr (ir/XF32 (fe/f32-bits x)))
+
+  ;; Exact TF32x4 splat constant expression from an f64 literal.
+  (def- kf32x4 ((x f64)) -> ir/Expr (ir/XSplat (ir/TF32x4) (kf32 x)))
+
+  ;; 2 * pi in f64.
+  (def- two-pi () -> f64 6.283185307179586476925286766559)
+
+  ;; sqrt(0.5) in f64 (exact 1/sqrt(2) for q = 2 radix-4 W_8 twiddles).
+  (def- inv-sqrt2 () -> f64 0.70710678118654752440084436210485)
+
+  ;; Return log2(n) for supported FFT sizes n in {64, 128, 256, 512, 1024, 2048, 4096}, or 0 if unsupported.
+  (def fft-size-log2 ((n i64)) -> i64
+    (case n
+      (64 6) (128 7) (256 8) (512 9) (1024 10) (2048 11) (4096 12)
+      (else 0)))
+
+  ;; Reverse `ns` base-4 digits of `rem` into `acc`.
+  (def- rev4-loop ((rem i64) (ns i64) (acc i64)) -> i64
+    (if (fx<= ns 0)
+      acc
+      (rev4-loop (fxshr rem 2) (fx- ns 1) (fxor (fxshl acc 2) (fxand rem 3)))))
+
+  ;; Mixed-radix DIT digit-reversal index for `idx` in `0 .. 2^k - 1` (radix-2 first when `k` is odd).
+  (def- perm-at ((idx i64) (k i64)) -> i64
+    (let* ((odd (fx= (fxand k 1) 1))
+           (ns (fxshr k 1))
+           (rem (if odd (fxshr idx 1) idx))
+           (lo (if odd (fxand idx 1) 0))
+           (r4 (rev4-loop rem ns 0)))
+      (if odd (fxor (fxshl lo (fx- k 1)) r4) r4)))
+
+  ;; Build `EI32` permutation table `[perm-at(0, k) .. perm-at(n-1, k)]` as `ev/Val` list.
+  (def- perm-vals-loop ((i i64) (n i64) (k i64) (acc (list ev/Val))) -> (list ev/Val)
+    (if (fx>= i n)
+      (reverse acc)
+      (perm-vals-loop (fx+ i 1) n k (cons (ev/VI (perm-at i k)) acc))))
+
+  ;; Compile-time `KConst` digit-reversal permutation table for an N-point mixed-radix FFT.
+  (def fft-perm-values ((n i64)) -> (list ev/Val)
+    (perm-vals-loop 0 n (fft-size-log2 n) nil))
+
+  ;; Append `q` twiddle values (`cos` or `sin` of `2*pi * mult * j / (4*q)`) onto `acc` (reversed).
+  (def- tw-vec-loop ((j i64) (q i64) (step f64) (is-sin bool) (acc (list ev/Val))) -> (list ev/Val)
+    (if (fx>= j q)
+      acc
+      (let* ((ang (f64* (f64 j) step))
+             (v (fe/f32-round (if is-sin (mp/sin ang) (mp/cos ang)))))
+        (tw-vec-loop (fx+ j 1) q step is-sin (cons (ev/VF v) acc)))))
+
+  ;; Append all 6 twiddle vectors `(c1, s1, c2, s2, c3, s3)` for a radix-4 stage of quarter-stride `q`.
+  (def- tw-stage-vals ((q i64) (acc (list ev/Val))) -> (list ev/Val)
+    (let* ((base (f64/ (two-pi) (f64 (fx* 4 q))))
+           (a1 (tw-vec-loop 0 q base nil acc))
+           (a2 (tw-vec-loop 0 q base t a1))
+           (a3 (tw-vec-loop 0 q (f64* 2.0 base) nil a2))
+           (a4 (tw-vec-loop 0 q (f64* 2.0 base) t a3))
+           (a5 (tw-vec-loop 0 q (f64* 3.0 base) nil a4)))
+      (tw-vec-loop 0 q (f64* 3.0 base) t a5)))
+
+  ;; Build flat twiddle table for all radix-4 stages with `q >= 4` and `4*q <= n`.
+  (def- tw-all-loop ((q i64) (n i64) (acc (list ev/Val))) -> (list ev/Val)
+    (if (fx> (fx* 4 q) n)
+      (reverse acc)
+      (tw-all-loop (fx* 4 q) n (tw-stage-vals q acc))))
+
+  ;; First quarter-stride `q >= 4` for an N-point mixed-radix FFT (`4` for even log2, `8` for odd log2).
+  (def- first-simd-q ((n i64)) -> i64
+    (if (fx= (fxand (fft-size-log2 n) 1) 1) 8 4))
+
+  ;; Compile-time `KConst` flat twiddle table for all SIMD radix-4 stages (`q >= 4`) of an N-point FFT.
+  (def fft-twiddle-values ((n i64)) -> (list ev/Val)
+    (let ((vs (tw-all-loop (first-simd-q n) n nil)))
+      (if (null vs) (list (ev/VF 1.0) (ev/VF 0.0) (ev/VF 0.0) (ev/VF 0.0)) vs)))
+
+  ;; `KConst` region declarations `(perm, tw)` with prefix `pfx` for an N-point mixed-radix FFT.
+  (def fft-const-regions ((pfx str) (n i64)) -> (list ir/Region)
+    (let ((tw-n (len (fft-twiddle-values n))))
+      (list (ir/make-region (cat pfx "_perm") (ir/EI32) n 16 (ir/KConst) "")
+            (ir/make-region (cat pfx "_tw") (ir/EF32) tw-n 16 (ir/KConst) ""))))
+
+  ;; `ConstInit` payloads `(perm, tw)` matching `fft-const-regions`.
+  (def fft-const-inits ((pfx str) (n i64)) -> (list sc/ConstInit)
+    (list (sc/make-constinit (cat pfx "_perm") (fft-perm-values n))
+          (sc/make-constinit (cat pfx "_tw") (fft-twiddle-values n))))
+
+  ;; Complex fused/unfused multiply-add helper (`a * b + c` or `c - a * b` when `sub-p`).
+  (def- fmac ((fused bool) (ty ir/Ty) (sub-p bool) (a ir/Expr) (b ir/Expr) (c ir/Expr)) -> ir/Expr
+    (if fused
+      (ir/XFma ty (if sub-p (ir/XFUn (ir/FNeg) ty a) a) b c)
+      (ir/XFBin (if sub-p (ir/FSub) (ir/FAdd)) ty c (ir/XFBin (ir/FMul) ty a b))))
+
+  ;; Gather `N` samples from block ports (`pt-re`, optional `pt-im` >= 0) through `perm` into `re`/`im`.
+  (def emit-fft-perm-load-blk ((n i64) (perm-rn str) (re-rn str) (im-rn str) (pt-re i64) (pt-im i64))
+      -> (list ir/Stmt)
+    (let* ((k (fft-size-log2 n))
+           (f32 (ir/TF32))
+           (i32 (ir/TI32))
+           (pidx (ir/IMask k (ir/IVar "p")))
+           (vr (ir/XGuard f32 (ir/XBlockIn pt-re pidx) (kf32 0.0)))
+           (vi (if (fx>= pt-im 0) (ir/XGuard f32 (ir/XBlockIn pt-im pidx) (kf32 0.0)) (kf32 0.0))))
+      (list
+        (ir/SFor "i" n
+          (list
+            (ir/SLet "p" i32 (ir/XLoad i32 perm-rn (ir/IVar "i")))
+            (ir/SStore f32 re-rn (ir/IVar "i") vr)
+            (ir/SStore f32 im-rn (ir/IVar "i") vi))))))
+
+  ;; Gather `N` samples from slab regions (`src-re`, optional `src-im` non-empty) through `perm` into `re`/`im`.
+  (def emit-fft-perm-load-bufs ((n i64) (perm-rn str) (src-re str) (src-im str) (re-rn str) (im-rn str))
+      -> (list ir/Stmt)
+    (let* ((k (fft-size-log2 n))
+           (f32 (ir/TF32))
+           (i32 (ir/TI32))
+           (pidx (ir/IMask k (ir/IVar "p")))
+           (vr (ir/XGuard f32 (ir/XLoad f32 src-re pidx) (kf32 0.0)))
+           (vi (if (fx> (len src-im) 0) (ir/XGuard f32 (ir/XLoad f32 src-im pidx) (kf32 0.0)) (kf32 0.0))))
+      (list
+        (ir/SFor "i" n
+          (list
+            (ir/SLet "p" i32 (ir/XLoad i32 perm-rn (ir/IVar "i")))
+            (ir/SStore f32 re-rn (ir/IVar "i") vr)
+            (ir/SStore f32 im-rn (ir/IVar "i") vi))))))
+
+  ;; Gather real `src-re` multiplied by `win-rn` through `perm` into `re`/`im` (zeroing `im`).
+  (def emit-fft-perm-load-win ((n i64) (perm-rn str) (src-re str) (win-rn str) (re-rn str) (im-rn str))
+      -> (list ir/Stmt)
+    (let* ((k (fft-size-log2 n))
+           (f32 (ir/TF32))
+           (i32 (ir/TI32))
+           (pidx (ir/IMask k (ir/IVar "p")))
+           (xr (ir/XGuard f32 (ir/XLoad f32 src-re pidx) (kf32 0.0)))
+           (w (ir/XLoad f32 win-rn pidx)))
+      (list
+        (ir/SFor "i" n
+          (list
+            (ir/SLet "p" i32 (ir/XLoad i32 perm-rn (ir/IVar "i")))
+            (ir/SStore f32 re-rn (ir/IVar "i") (ir/XFBin (ir/FMul) f32 xr w))
+            (ir/SStore f32 im-rn (ir/IVar "i") (kf32 0.0)))))))
+
+  ;; Emit the radix-2 base stage (`q = 1`, zero twiddle multiplies) for odd `log2(n)`.
+  (def- emit-r2-stage ((n i64) (re-rn str) (im-rn str)) -> ir/Stmt
+    (let* ((f32 (ir/TF32))
+           (i0 (ir/IMulc 2 (ir/IVar "g")))
+           (i1 (ir/IAdd i0 (ir/IConst 1))))
+      (ir/SFor "g" (fxshr n 1)
+        (list
+          (ir/SLet "r0" f32 (ir/XLoad f32 re-rn i0))
+          (ir/SLet "m0" f32 (ir/XLoad f32 im-rn i0))
+          (ir/SLet "r1" f32 (ir/XLoad f32 re-rn i1))
+          (ir/SLet "m1" f32 (ir/XLoad f32 im-rn i1))
+          (ir/SStore f32 re-rn i0 (ir/XFBin (ir/FAdd) f32 (ir/XVar "r0") (ir/XVar "r1")))
+          (ir/SStore f32 im-rn i0 (ir/XFBin (ir/FAdd) f32 (ir/XVar "m0") (ir/XVar "m1")))
+          (ir/SStore f32 re-rn i1 (ir/XFBin (ir/FSub) f32 (ir/XVar "r0") (ir/XVar "r1")))
+          (ir/SStore f32 im-rn i1 (ir/XFBin (ir/FSub) f32 (ir/XVar "m0") (ir/XVar "m1")))))))
+
+  ;; Emit the 4-point butterfly finish (`t0..t3` -> stores into `i0..i3`) for scalar or vector `ty`.
+  (def- emit-r4-finish ((ty ir/Ty) (inv bool) (re-rn str) (im-rn str)
+                        (i0 ir/IExpr) (i1 ir/IExpr) (i2 ir/IExpr) (i3 ir/IExpr)) -> (list ir/Stmt)
+    (let ((op-y1r (if inv (ir/FSub) (ir/FAdd)))
+          (op-y1m (if inv (ir/FAdd) (ir/FSub)))
+          (op-y3r (if inv (ir/FAdd) (ir/FSub)))
+          (op-y3m (if inv (ir/FSub) (ir/FAdd))))
+      (list
+        (ir/SLet "a0r" ty (ir/XFBin (ir/FAdd) ty (ir/XVar "t0r") (ir/XVar "t2r")))
+        (ir/SLet "a0m" ty (ir/XFBin (ir/FAdd) ty (ir/XVar "t0m") (ir/XVar "t2m")))
+        (ir/SLet "a1r" ty (ir/XFBin (ir/FSub) ty (ir/XVar "t0r") (ir/XVar "t2r")))
+        (ir/SLet "a1m" ty (ir/XFBin (ir/FSub) ty (ir/XVar "t0m") (ir/XVar "t2m")))
+        (ir/SLet "a2r" ty (ir/XFBin (ir/FAdd) ty (ir/XVar "t1r") (ir/XVar "t3r")))
+        (ir/SLet "a2m" ty (ir/XFBin (ir/FAdd) ty (ir/XVar "t1m") (ir/XVar "t3m")))
+        (ir/SLet "a3r" ty (ir/XFBin (ir/FSub) ty (ir/XVar "t1r") (ir/XVar "t3r")))
+        (ir/SLet "a3m" ty (ir/XFBin (ir/FSub) ty (ir/XVar "t1m") (ir/XVar "t3m")))
+        (ir/SStore ty re-rn i0 (ir/XFBin (ir/FAdd) ty (ir/XVar "a0r") (ir/XVar "a2r")))
+        (ir/SStore ty im-rn i0 (ir/XFBin (ir/FAdd) ty (ir/XVar "a0m") (ir/XVar "a2m")))
+        (ir/SStore ty re-rn i2 (ir/XFBin (ir/FSub) ty (ir/XVar "a0r") (ir/XVar "a2r")))
+        (ir/SStore ty im-rn i2 (ir/XFBin (ir/FSub) ty (ir/XVar "a0m") (ir/XVar "a2m")))
+        (ir/SStore ty re-rn i1 (ir/XFBin op-y1r ty (ir/XVar "a1r") (ir/XVar "a3m")))
+        (ir/SStore ty im-rn i1 (ir/XFBin op-y1m ty (ir/XVar "a1m") (ir/XVar "a3r")))
+        (ir/SStore ty re-rn i3 (ir/XFBin op-y3r ty (ir/XVar "a1r") (ir/XVar "a3m")))
+        (ir/SStore ty im-rn i3 (ir/XFBin op-y3m ty (ir/XVar "a1m") (ir/XVar "a3r"))))))
+
+  ;; Emit the `q = 1` radix-4 base stage (even `log2(n)`, all twiddles equal 1 + 0i, zero multiplies).
+  (def- emit-r4-q1 ((n i64) (inv bool) (re-rn str) (im-rn str)) -> ir/Stmt
+    (let* ((f32 (ir/TF32))
+           (b (ir/IMulc 4 (ir/IVar "g")))
+           (i0 b) (i1 (ir/IAdd b (ir/IConst 1))) (i2 (ir/IAdd b (ir/IConst 2))) (i3 (ir/IAdd b (ir/IConst 3))))
+      (ir/SFor "g" (fxshr n 2)
+        (append
+          (list
+            (ir/SLet "t0r" f32 (ir/XLoad f32 re-rn i0)) (ir/SLet "t0m" f32 (ir/XLoad f32 im-rn i0))
+            (ir/SLet "t1r" f32 (ir/XLoad f32 re-rn i1)) (ir/SLet "t1m" f32 (ir/XLoad f32 im-rn i1))
+            (ir/SLet "t2r" f32 (ir/XLoad f32 re-rn i2)) (ir/SLet "t2m" f32 (ir/XLoad f32 im-rn i2))
+            (ir/SLet "t3r" f32 (ir/XLoad f32 re-rn i3)) (ir/SLet "t3m" f32 (ir/XLoad f32 im-rn i3)))
+          (emit-r4-finish f32 inv re-rn im-rn i0 i1 i2 i3)))))
+
+  ;; Emit the `j = 1` half of the `q = 2` radix-4 stage (specialized W_8 constants, only 4 scalar muls).
+  (def- emit-r4-q2-j1 ((n i64) (inv bool) (re-rn str) (im-rn str)) -> ir/Stmt
+    (let* ((f32 (ir/TF32))
+           (b (ir/IMulc 8 (ir/IVar "g")))
+           (r2 (kf32 (inv-sqrt2)))
+           (j0 (ir/IAdd b (ir/IConst 1))) (j1 (ir/IAdd b (ir/IConst 3)))
+           (j2 (ir/IAdd b (ir/IConst 5))) (j3 (ir/IAdd b (ir/IConst 7)))
+           (op-sum (if inv (ir/FSub) (ir/FAdd)))
+           (op-dif (if inv (ir/FAdd) (ir/FSub)))
+           (t2r-e (if inv (ir/XFUn (ir/FNeg) f32 (ir/XVar "x2m")) (ir/XVar "x2m")))
+           (t2m-e (if inv (ir/XVar "x2r") (ir/XFUn (ir/FNeg) f32 (ir/XVar "x2r"))))
+           (t3r-e (if inv
+                    (ir/XFBin (ir/FMul) f32 r2 (ir/XFBin (ir/FSub) f32 (ir/XFUn (ir/FNeg) f32 (ir/XVar "x3r")) (ir/XVar "x3m")))
+                    (ir/XFBin (ir/FMul) f32 r2 (ir/XFBin (ir/FSub) f32 (ir/XVar "x3m") (ir/XVar "x3r")))))
+           (t3m-e (if inv
+                    (ir/XFBin (ir/FMul) f32 r2 (ir/XFBin (ir/FSub) f32 (ir/XVar "x3r") (ir/XVar "x3m")))
+                    (ir/XFBin (ir/FMul) f32 r2 (ir/XFUn (ir/FNeg) f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "x3r") (ir/XVar "x3m")))))))
+      (ir/SFor "g" (fxshr n 3)
+        (append
+          (list
+            (ir/SLet "t0r" f32 (ir/XLoad f32 re-rn j0)) (ir/SLet "t0m" f32 (ir/XLoad f32 im-rn j0))
+            (ir/SLet "x1r" f32 (ir/XLoad f32 re-rn j1)) (ir/SLet "x1m" f32 (ir/XLoad f32 im-rn j1))
+            (ir/SLet "x2r" f32 (ir/XLoad f32 re-rn j2)) (ir/SLet "x2m" f32 (ir/XLoad f32 im-rn j2))
+            (ir/SLet "x3r" f32 (ir/XLoad f32 re-rn j3)) (ir/SLet "x3m" f32 (ir/XLoad f32 im-rn j3))
+            (ir/SLet "t1r" f32 (ir/XFBin (ir/FMul) f32 r2 (ir/XFBin op-sum f32 (ir/XVar "x1r") (ir/XVar "x1m"))))
+            (ir/SLet "t1m" f32 (ir/XFBin (ir/FMul) f32 r2 (ir/XFBin op-dif f32 (ir/XVar "x1m") (ir/XVar "x1r"))))
+            (ir/SLet "t2r" f32 t2r-e) (ir/SLet "t2m" f32 t2m-e)
+            (ir/SLet "t3r" f32 t3r-e) (ir/SLet "t3m" f32 t3m-e))
+          (emit-r4-finish f32 inv re-rn im-rn j0 j1 j2 j3)))))
+
+  ;; Emit the `q = 2` radix-4 stage (odd `log2(n)`, immediately after radix-2) as two sibling loops (`j = 0`, `j = 1`).
+  (def- emit-r4-q2 ((n i64) (inv bool) (re-rn str) (im-rn str)) -> (list ir/Stmt)
+    (let* ((f32 (ir/TF32))
+           (b (ir/IMulc 8 (ir/IVar "g")))
+           (i0 b) (i1 (ir/IAdd b (ir/IConst 2))) (i2 (ir/IAdd b (ir/IConst 4))) (i3 (ir/IAdd b (ir/IConst 6))))
+      (list
+        (ir/SFor "g" (fxshr n 3)
+          (append
+            (list
+              (ir/SLet "t0r" f32 (ir/XLoad f32 re-rn i0)) (ir/SLet "t0m" f32 (ir/XLoad f32 im-rn i0))
+              (ir/SLet "t1r" f32 (ir/XLoad f32 re-rn i1)) (ir/SLet "t1m" f32 (ir/XLoad f32 im-rn i1))
+              (ir/SLet "t2r" f32 (ir/XLoad f32 re-rn i2)) (ir/SLet "t2m" f32 (ir/XLoad f32 im-rn i2))
+              (ir/SLet "t3r" f32 (ir/XLoad f32 re-rn i3)) (ir/SLet "t3m" f32 (ir/XLoad f32 im-rn i3)))
+            (emit-r4-finish f32 inv re-rn im-rn i0 i1 i2 i3)))
+        (emit-r4-q2-j1 n inv re-rn im-rn))))
+
+  ;; Emit one complex twiddle multiply (`t<k>r`, `t<k>m`) for a 4-wide `TF32x4` lane group.
+  (def- emit-cmul-v4 ((fused bool) (inv bool) (k str) (re-rn str) (im-rn str) (tw-rn str)
+                      (ix ir/IExpr) (c-ix ir/IExpr) (s-ix ir/IExpr)) -> (list ir/Stmt)
+    (let ((v4 (ir/TF32x4)) (xr (cat "x" k "r")) (xm (cat "x" k "m")) (c (cat "c" k)) (s (cat "s" k)))
+      (list
+        (ir/SLet xr v4 (ir/XLoad v4 re-rn ix))
+        (ir/SLet xm v4 (ir/XLoad v4 im-rn ix))
+        (ir/SLet c v4 (ir/XLoad v4 tw-rn c-ix))
+        (ir/SLet s v4 (ir/XLoad v4 tw-rn s-ix))
+        (ir/SLet (cat "t" k "r") v4
+                 (fmac fused v4 inv (ir/XVar xm) (ir/XVar s) (ir/XFBin (ir/FMul) v4 (ir/XVar xr) (ir/XVar c))))
+        (ir/SLet (cat "t" k "m") v4
+                 (fmac fused v4 (not inv) (ir/XVar xr) (ir/XVar s) (ir/XFBin (ir/FMul) v4 (ir/XVar xm) (ir/XVar c)))))))
+
+  ;; Emit one SIMD128 `TF32x4` radix-4 stage of quarter-stride `q >= 4` reading twiddles from `tw-off`.
+  (def- emit-r4-simd-stage ((n i64) (q i64) (tw-off i64) (inv bool) (fused bool)
+                            (re-rn str) (im-rn str) (tw-rn str)) -> ir/Stmt
+    (let* ((v4 (ir/TF32x4))
+           (m (fx* 4 q))
+           (groups (fx/ n m))
+           (jv-trips (fxshr q 2))
+           (j4 (ir/IMulc 4 (ir/IVar "jv")))
+           (i0 (ir/IAdd (ir/IMulc m (ir/IVar "g")) j4))
+           (i1 (ir/IAdd i0 (ir/IConst q)))
+           (i2 (ir/IAdd i0 (ir/IConst (fx* 2 q))))
+           (i3 (ir/IAdd i0 (ir/IConst (fx* 3 q))))
+           (body (append
+                   (list (ir/SLet "t0r" v4 (ir/XLoad v4 re-rn i0))
+                         (ir/SLet "t0m" v4 (ir/XLoad v4 im-rn i0)))
+                   (append
+                     (emit-cmul-v4 fused inv "1" re-rn im-rn tw-rn i1
+                                   (ir/IAdd (ir/IConst tw-off) j4)
+                                   (ir/IAdd (ir/IConst (fx+ tw-off q)) j4))
+                     (append
+                       (emit-cmul-v4 fused inv "2" re-rn im-rn tw-rn i2
+                                     (ir/IAdd (ir/IConst (fx+ tw-off (fx* 2 q))) j4)
+                                     (ir/IAdd (ir/IConst (fx+ tw-off (fx* 3 q))) j4))
+                       (append
+                         (emit-cmul-v4 fused inv "3" re-rn im-rn tw-rn i3
+                                       (ir/IAdd (ir/IConst (fx+ tw-off (fx* 4 q))) j4)
+                                       (ir/IAdd (ir/IConst (fx+ tw-off (fx* 5 q))) j4))
+                         (emit-r4-finish v4 inv re-rn im-rn i0 i1 i2 i3)))))))
+      (ir/SFor "g" groups (list (ir/SFor "jv" jv-trips body)))))
+
+  ;; Emit all SIMD128 `q >= 4` radix-4 stages in order.
+  (def- emit-simd-stages ((n i64) (q i64) (tw-off i64) (inv bool) (fused bool)
+                          (re-rn str) (im-rn str) (tw-rn str) (acc (list ir/Stmt))) -> (list ir/Stmt)
+    (if (fx> (fx* 4 q) n)
+      (reverse acc)
+      (emit-simd-stages n (fx* 4 q) (fx+ tw-off (fx* 6 q)) inv fused re-rn im-rn tw-rn
+                        (cons (emit-r4-simd-stage n q tw-off inv fused re-rn im-rn tw-rn) acc))))
+
+  ;; Emit all in-place mixed-radix FFT (`inv = nil`) or IFFT (`inv = t`, unscaled) stages on `re-rn`, `im-rn`.
+  (def emit-fft-stages ((n i64) (inv bool) (fused bool) (re-rn str) (im-rn str) (tw-rn str)) -> (list ir/Stmt)
+    (let* ((k (fft-size-log2 n))
+           (odd (fx= (fxand k 1) 1))
+           (base (if odd
+                   (cons (emit-r2-stage n re-rn im-rn) (emit-r4-q2 n inv re-rn im-rn))
+                   (list (emit-r4-q1 n inv re-rn im-rn)))))
+      (append base (emit-simd-stages n (first-simd-q n) 0 inv fused re-rn im-rn tw-rn nil))))
+
+  ;; Scale both `re-rn` and `im-rn` by `1 / N` in 4-wide `TF32x4` SIMD128 (after inverse FFT).
+  (def emit-fft-scale ((n i64) (re-rn str) (im-rn str)) -> (list ir/Stmt)
+    (let* ((v4 (ir/TF32x4))
+           (sc (kf32x4 (f64/ 1.0 (f64 n))))
+           (ix (ir/IMulc 4 (ir/IVar "i"))))
+      (list
+        (ir/SFor "i" (fxshr n 2)
+          (list
+            (ir/SStore v4 re-rn ix (ir/XFBin (ir/FMul) v4 (ir/XLoad v4 re-rn ix) sc))
+            (ir/SStore v4 im-rn ix (ir/XFBin (ir/FMul) v4 (ir/XLoad v4 im-rn ix) sc)))))))
+
+  ;; Unpack 2-in-1 stereo FFT (`Z = FFT(xL + i xR)`) into `(N/2 + 4)`-element spectra (`im[0] = im[N/2] = 0`,
+  ;; pad lanes `N/2 + 1 .. N/2 + 3 = 0`) so all `(N/8 + 1)` SIMD `TF32x4` vectors use uniform complex MAC!
+  (def emit-stereo-fft-unpack ((n i64) (zr str) (zm str) (lr str) (lm str) (rr str) (rm str)) -> (list ir/Stmt)
+    (let* ((f32 (ir/TF32))
+           (half (fxshr n 1))
+           (half-m1 (fx- half 1))
+           (h (kf32 0.5))
+           (z (kf32 0.0))
+           (k (ir/IAdd (ir/IVar "k0") (ir/IConst 1)))
+           (nk (ir/IAdd (ir/IConst (fx- n 1)) (ir/IMulc -1 (ir/IVar "k0")))))
+      (list
+        (ir/SStore f32 lr (ir/IConst 0) (ir/XLoad f32 zr (ir/IConst 0)))
+        (ir/SStore f32 lm (ir/IConst 0) z)
+        (ir/SStore f32 rr (ir/IConst 0) (ir/XLoad f32 zm (ir/IConst 0)))
+        (ir/SStore f32 rm (ir/IConst 0) z)
+        (ir/SStore f32 lr (ir/IConst half) (ir/XLoad f32 zr (ir/IConst half)))
+        (ir/SStore f32 lm (ir/IConst half) z)
+        (ir/SStore f32 rr (ir/IConst half) (ir/XLoad f32 zm (ir/IConst half)))
+        (ir/SStore f32 rm (ir/IConst half) z)
+        (ir/SFor "p0" 3
+          (let ((px (ir/IAdd (ir/IConst (fx+ half 1)) (ir/IVar "p0"))))
+            (list (ir/SStore f32 lr px z) (ir/SStore f32 lm px z)
+                  (ir/SStore f32 rr px z) (ir/SStore f32 rm px z))))
+        (ir/SFor "k0" half-m1
+          (list
+            (ir/SLet "ar" f32 (ir/XLoad f32 zr k))
+            (ir/SLet "am" f32 (ir/XLoad f32 zm k))
+            (ir/SLet "br" f32 (ir/XLoad f32 zr nk))
+            (ir/SLet "bm" f32 (ir/XLoad f32 zm nk))
+            (ir/SStore f32 lr k (ir/XFBin (ir/FMul) f32 h (ir/XFBin (ir/FAdd) f32 (ir/XVar "ar") (ir/XVar "br"))))
+            (ir/SStore f32 lm k (ir/XFBin (ir/FMul) f32 h (ir/XFBin (ir/FSub) f32 (ir/XVar "am") (ir/XVar "bm"))))
+            (ir/SStore f32 rr k (ir/XFBin (ir/FMul) f32 h (ir/XFBin (ir/FAdd) f32 (ir/XVar "am") (ir/XVar "bm"))))
+            (ir/SStore f32 rm k (ir/XFBin (ir/FMul) f32 h (ir/XFBin (ir/FSub) f32 (ir/XVar "br") (ir/XVar "ar")))))))))
+
+  ;; Pack two `(N/2 + 4)`-element real-signal spectra into one N-point complex spectrum `W = YL + i YR`.
+  (def emit-stereo-ifft-pack ((n i64) (lr str) (lm str) (rr str) (rm str) (wr str) (wm str)) -> (list ir/Stmt)
+    (let* ((f32 (ir/TF32))
+           (half (fxshr n 1))
+           (half-m1 (fx- half 1))
+           (k (ir/IAdd (ir/IVar "k0") (ir/IConst 1)))
+           (nk (ir/IAdd (ir/IConst (fx- n 1)) (ir/IMulc -1 (ir/IVar "k0")))))
+      (list
+        (ir/SStore f32 wr (ir/IConst 0) (ir/XLoad f32 lr (ir/IConst 0)))
+        (ir/SStore f32 wm (ir/IConst 0) (ir/XLoad f32 rr (ir/IConst 0)))
+        (ir/SStore f32 wr (ir/IConst half) (ir/XLoad f32 lr (ir/IConst half)))
+        (ir/SStore f32 wm (ir/IConst half) (ir/XLoad f32 rr (ir/IConst half)))
+        (ir/SFor "k0" half-m1
+          (list
+            (ir/SLet "alr" f32 (ir/XLoad f32 lr k))
+            (ir/SLet "alm" f32 (ir/XLoad f32 lm k))
+            (ir/SLet "arr" f32 (ir/XLoad f32 rr k))
+            (ir/SLet "arm" f32 (ir/XLoad f32 rm k))
+            (ir/SStore f32 wr k (ir/XFBin (ir/FSub) f32 (ir/XVar "alr") (ir/XVar "arm")))
+            (ir/SStore f32 wm k (ir/XFBin (ir/FAdd) f32 (ir/XVar "alm") (ir/XVar "arr")))
+            (ir/SStore f32 wr nk (ir/XFBin (ir/FAdd) f32 (ir/XVar "alr") (ir/XVar "arm")))
+            (ir/SStore f32 wm nk (ir/XFBin (ir/FSub) f32 (ir/XVar "arr") (ir/XVar "alm"))))))))
+
+  ;; Build a standalone certified complex FFT (`inv = nil`) or scaled IFFT (`inv = t`) test Program of length `n`
+  ;; (2 in = re, im -> 2 out = re, im, latency `n` frames).
+  (def fft-test-program ((n i64) (inv bool) (fused bool)) -> sc/Program
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+           (k (fft-size-log2 n))
+           (pfx (cat "fft" (str n)))
+           (kname (cat "adsp_" pfx (if inv "_inv" "_fwd")))
+           (regs (append (fft-const-regions pfx n)
+                         (list (ir/make-region "re" (ir/EF32) n 16 (ir/KScratch) "fft")
+                               (ir/make-region "im" (ir/EF32) n 16 (ir/KScratch) "fft")
+                               (ir/make-region "out_re" (ir/EF32) n 16 (ir/KState) "fft")
+                               (ir/make-region "out_im" (ir/EF32) n 16 (ir/KState) "fft")
+                               (ir/make-region "rd_idx" (ir/EI32) 4 16 (ir/KState) "fft"))))
+           (blk-body (append
+                       (emit-fft-perm-load-blk n (cat pfx "_perm") "re" "im" 0 1)
+                       (append
+                         (emit-fft-stages n inv fused "re" "im" (cat pfx "_tw"))
+                         (append
+                           (if inv (emit-fft-scale n "re" "im") nil)
+                           (list
+                             (ir/SFor "i" n
+                               (list
+                                 (ir/SStore f32 "out_re" (ir/IVar "i") (ir/XLoad f32 "re" (ir/IVar "i")))
+                                 (ir/SStore f32 "out_im" (ir/IVar "i") (ir/XLoad f32 "im" (ir/IVar "i")))))
+                             (ir/SStore i32 "rd_idx" (ir/IConst 0) (ir/XInt i32 0)))))))
+           (fr-body (list
+                      (ir/SLet "ri" i32 (ir/XLoad i32 "rd_idx" (ir/IConst 0)))
+                      (ir/SOut 0 (ir/XLoad f32 "out_re" (ir/IMask k (ir/IVar "ri"))))
+                      (ir/SOut 1 (ir/XLoad f32 "out_im" (ir/IMask k (ir/IVar "ri"))))
+                      (ir/SStore i32 "rd_idx" (ir/IConst 0)
+                                 (ir/XIBin (ir/IAnd) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "ri") (ir/XInt i32 1))
+                                           (ir/XInt i32 (fx- n 1))))))
+           (st-blk (ir/make-step "fft" (ir/SKBlock n) 2 0 blk-body))
+           (st-fr (ir/make-step "fft" (ir/SKFrame) 0 2 fr-body))
+           (kern (ir/make-kernel kname n 2 2 (list 48000) 6 8 4 fused 16777216 regs (list st-blk st-fr))))
+      (sc/program-build kern n nil nil nil nil
+                        (list (list (sc/WireIn 0) (sc/WireIn 1)) nil)
+                        (list (sc/WireOut 1 0) (sc/WireOut 1 1))
+                        nil (fft-const-inits pfx n) nil))))
