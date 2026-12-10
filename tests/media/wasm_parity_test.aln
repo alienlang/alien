@@ -274,7 +274,7 @@
                "(d1 (match (jd/jpeg-decode j1) ((res/Ok d) (let ((b (img/image-bytes (jd/jpegdecoded-image d)))) (psha (bytes-from-tvec b 0 (u8-vec-len b))))) ((res/Err e) (error e)))) "
                "(d2 (match (jd/jpeg-decode j2) ((res/Ok d) (let ((b (img/image-bytes (jd/jpegdecoded-image d)))) (psha (bytes-from-tvec b 0 (u8-vec-len b))))) ((res/Err e) (error e))))) "
                "(cat (str qs) \":\" (if ko \"1\" \"0\") \":\" (str z0) \"|\" e0 \"|\" (psha j1) \"|\" d1 \"|\" (psha j2) \"|\" d2))")
-          "dfa13529345fa984b7cb98dc14ce4baa865ea4da5d22d87147756f61aab9d8db"))))
+          "0cd0026f07575f6915a47161d42e4c96f6f62477aa4416fabf9fa210e54ccd71"))))
 
 ;; Promoted W5 media modules + near-limit repeated-call soak probe (11 probes).
 (def- promoted-media-probes () -> (list (list str))
@@ -1080,11 +1080,14 @@
                       "(cat (str (img/image-width im)) \"x\" (str (img/image-height im)) \":\" (psha (bytes-from-tvec b 0 (u8-vec-len b))))))))"))
          (e-ref (cat "(let* ((o3m (jd/jpeg-opts (img/image-limits 4096 4096 8388608 3145728) nil)) "
                      "(o32 (jd/jpeg-opts (img/image-limits 4096 4096 8388608 33554432) nil)) "
-                     "(r1 (match (jd/jpeg-decode-opts (j-mk-synth 2048 2040 17 nil 0) o3m) ((res/Ok _) (error \"r1\")) ((res/Err e) e))) "
-                     "(r2 (match (jd/jpeg-decode-opts (j-mk-synth 4096 4096 17 nil 0) o32) ((res/Ok _) (error \"r2\")) ((res/Err e) e))) "
-                     "(r3 (match (jd/jpeg-decode-opts (j-mk-synth 3000 2500 17 t 0) o32) ((res/Ok _) (error \"r3\")) ((res/Err e) e)))) "
+                     "(chk-e (lambda ((r (res/Result jd/JpegDecoded str)) (want str)) "
+                     "(match r ((res/Ok _) (error (cat \"expected-err:\" want))) "
+                     "((res/Err e) (if (equal e want) e (error (cat \"wrong-err:got=\" e \" want=\" want))))))) "
+                     "(r1 (chk-e (jd/jpeg-decode-opts (j-mk-synth 2048 2040 17 nil 0) o3m) \"jpeg: image: decoded byte size exceeds limit\")) "
+                     "(r2 (chk-e (jd/jpeg-decode-opts (j-mk-synth 4096 4096 17 nil 0) o32) \"jpeg: image: pixel count exceeds limit\")) "
+                     "(r3 (chk-e (jd/jpeg-decode-opts (j-mk-synth 3000 2500 17 t 0) o32) \"jpeg: frame working buffers exceed memory limit\"))) "
                      "(cat r1 \"|\" r2 \"|\" r3))"))
-         (enc-imps (cat "(import result :as res)\n(import image :as img)\n(import jpeg_enc :as je)\n"
+         (enc-imps (cat "(import result :as res)\n(import image :as img)\n(import jpeg :as jd)\n(import jpeg_enc :as je)\n"
                         "(def- je-rng ((s i64)) -> i64\n"
                         "  (let* ((a (fxxor s (fxshr s 12))) (b (fxxor a (fxshl (fxand a 562949953421311) 11))) (c (fxxor b (fxshr b 27))))\n"
                         "    (fxand (fx+ (fx* c 2685821) 1) 1152921504606846975)))\n"
@@ -1095,7 +1098,11 @@
          (e-enc-ok (cat "(let* ((im (match (img/image-make 640 480 3 8 (je-grad (u8-vec-make 921600 0) 0 921600)) ((res/Ok x) x) ((res/Err e) (error e)))) "
                         "(opts (je/jpeg-enc-opts 75 'y420 nil 0 4194304))) "
                         "(match (je/jpeg-encode-opts im opts) ((res/Err e) (error e)) "
-                        "((res/Ok jpg) (cat (str (len jpg)) \":\" (psha jpg)))))"))
+                        "((res/Ok jpg) (match (jd/jpeg-decode jpg) ((res/Err e) (error e)) "
+                        "((res/Ok d) (let* ((o (jd/jpegdecoded-image d)) (b (img/image-bytes o))) "
+                        "(if (and (fx= (img/image-width o) 640) (fx= (img/image-height o) 480)) "
+                        "(cat (str (len jpg)) \":\" (psha jpg) \":\" (psha (bytes-from-tvec b 0 (u8-vec-len b)))) "
+                        "(error \"rt-dims\"))))))))"))
          (e-enc-ref (cat "(let* ((im (match (img/image-make 64 64 3 8 (je-fill (u8-vec-make 12288 0) 0 12288 20261210)) ((res/Ok x) x) ((res/Err e) (error e)))) "
                          "(opts (je/jpeg-enc-opts 95 'y444 nil 0 1024))) "
                          "(match (je/jpeg-encode-opts im opts) ((res/Ok _) (error \"expected-err\")) "
@@ -1154,6 +1161,32 @@
               (f (+ (run1 node-st "node") (run1 bun-st "bun"))))
          (if (= f 0) (progn (print "[PASS] wasm32 4096-page 20-call same-instance JPEG decode+encode soak") 0) f))))))
 
+;; Verifies unstripped decode-only Wasm32 modules (jpeg_decode, media_decode) contain 0 jpeg_enc / jpeg_fdct symbols,
+;; while unstripped jpeg_encode positively contains them (proving the name-section check is non-vacuous).
+(def- run-jpeg-dec-isolation-check ((tmp str)) -> i64 (!io !fs-ro)
+  (let* ((p-dec (sh/path-join tmp "p_jpeg_decode_wasm32-web_simd.wasm"))
+         (p-md (sh/path-join tmp "p_media_decode_wasm32-web_simd.wasm"))
+         (p-enc (sh/path-join tmp "p_jpeg_encode_wasm32-web_simd.wasm"))
+         (b-dec (if (sh/file-p p-dec) (read-file p-dec) ""))
+         (b-md (if (sh/file-p p-md) (read-file p-md) ""))
+         (b-enc (if (sh/file-p p-enc) (read-file p-enc) ""))
+         (has-enc? (lambda ((b str))
+                     (or (s/contains b "jpeg_enc") (s/contains b "jpeg_fdct")
+                         (s/contains b "jpeg-enc") (s/contains b "fdct-islow")
+                         (s/contains b "jpeg_enc_geom")))))
+    (cond
+      ((or (fx= (len b-dec) 0) (fx= (len b-md) 0) (fx= (len b-enc) 0))
+       (progn (print "[FAIL] wasm32 decode-only isolation check: missing unstripped wasm probe artifact") 1))
+      ((not (and (s/contains b-dec "jpeg-decode") (s/contains b-enc "jpeg-encode")))
+       (progn (print "[FAIL] wasm32 decode-only isolation check: unstripped name section missing expected symbols") 1))
+      ((not (has-enc? b-enc))
+       (progn (print "[FAIL] wasm32 decode-only isolation check: encoder witness did not contain jpeg_enc/jpeg_fdct symbols") 1))
+      ((has-enc? b-dec)
+       (progn (print "[FAIL] wasm32 decode-only isolation check: jpeg_decode wasm leaked jpeg_enc/jpeg_fdct symbols") 1))
+      ((has-enc? b-md)
+       (progn (print "[FAIL] wasm32 decode-only isolation check: media_decode wasm leaked jpeg_enc/jpeg_fdct symbols") 1))
+      (t (progn (print "[PASS] wasm32 unstripped decode-only symbol isolation: 0 jpeg_enc/jpeg_fdct symbols in jpeg_decode & media_decode") 0)))))
+
 ;; Entry point.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((args (cdr (sys-argv)))
@@ -1173,6 +1206,7 @@
              (f-probes (if (= eng-fail 0)
                          (run-all-probes alien tmp js node-st bun-st (promoted-probes))
                          0))
+             (f-iso (if (= eng-fail 0) (run-jpeg-dec-isolation-check tmp) 0))
              (f-512 (if (= eng-fail 0) (run-deferred-512-check alien tmp js node-st bun-st) 0))
              (f-w4m (if (= eng-fail 0) (run-w4-mem-checks alien tmp js node-st bun-st) 0))
              (f-j512 (if (= eng-fail 0) (run-jpeg-w10-512-checks alien tmp js node-st bun-st) 0))
@@ -1180,7 +1214,7 @@
              (f-h4 (if (= eng-fail 0) (run-h4-demo-check alien tmp node-st bun-st) 0))
              (f-cstr (if (= eng-fail 0) (run-ffi-cstr-oob-check alien tmp node-st bun-st) 0))
              (f-neg-l (if (= eng-fail 0) (run-neg-selftest alien tmp js node-st bun-st) (list 0 0)))
-             (tot (+ eng-fail (+ f-probes (+ f-512 (+ f-w4m (+ f-j512 (+ f-jsoak (+ f-h4 (+ f-cstr (nth 0 f-neg-l)))))))))))
+             (tot (+ eng-fail (+ f-probes (+ f-iso (+ f-512 (+ f-w4m (+ f-j512 (+ f-jsoak (+ f-h4 (+ f-cstr (nth 0 f-neg-l))))))))))))
         (if (= tot 0)
           (progn (print "MEDIA_WASM_PARITY_ALL_OK modules=29 cells=4 h4=1 neg=4") 0)
           (progn (print (cat "[FAIL] wasm32 parity: " (str tot) " failure(s)")) 1))))))
