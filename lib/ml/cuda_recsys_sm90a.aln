@@ -54,10 +54,11 @@
   ;; Warpgroup block size (128 threads = 4 warps) used by all WGMMA and FP8 row kernels.
   (def recsys-sm90a-block () -> i64 128)
 
-  ;; Parses decimal digits at s[i..end) into a non-negative integer, or -1 if invalid.
+  ;; Parses decimal digits at s[i..end) into a non-negative integer, or -1 if invalid or overflowing.
   (def- parse-sm-num-loop ((s str) (i i64) (end i64) (acc i64)) -> i64
     (cond
       ((fx>= i end) acc)
+      ((fx> acc 100000) -1)
       (t (let ((c (byte s i)))
            (if (and (fx>= c 48) (fx<= c 57))
              (parse-sm-num-loop s (fx+ i 1) end (fx+ (fx* acc 10) (fx- c 48)))
@@ -683,12 +684,24 @@
           "  setp.gt.u32 %p_bad, %r_tid, %u32_t;"
           "  @%p_bad trap;"
           "  mul.wide.u32 %g_tmp, %u_e, %u_slot;"
-          "  cvt.u64.u32 %g_need, %u_k;"
-          "  mul.lo.u64 %g_need, %g_tmp, %g_need;"
+          "  cvt.u64.u32 %g_off, %u_k;"
+          "  mul.hi.u64 %g_addr, %g_tmp, %g_off;"
+          "  setp.ne.u64 %p_bad, %g_addr, 0;"
+          "  @%p_bad trap;"
+          "  mul.lo.u64 %g_need, %g_tmp, %g_off;"
+          (if (fx= eb 2)
+            "  shr.u64 %g_addr, %g_need, 63; setp.ne.u64 %p_bad, %g_addr, 0; @%p_bad trap;"
+            "  mov.u64 %g_addr, 0;")
           "  setp.lt.u64 %p_bad, %l_x, %g_need;"
           "  @%p_bad trap;"
-          "  cvt.u64.u32 %g_need, %u_n;"
-          "  mul.lo.u64 %g_need, %g_tmp, %g_need;"
+          "  cvt.u64.u32 %g_off, %u_n;"
+          "  mul.hi.u64 %g_addr, %g_tmp, %g_off;"
+          "  setp.ne.u64 %p_bad, %g_addr, 0;"
+          "  @%p_bad trap;"
+          "  mul.lo.u64 %g_need, %g_tmp, %g_off;"
+          "  shr.u64 %g_addr, %g_need, 62;"
+          "  setp.ne.u64 %p_bad, %g_addr, 0;"
+          "  @%p_bad trap;"
           "  setp.lt.u64 %p_bad, %l_out, %g_need;"
           "  @%p_bad trap;")
         (if fp8
@@ -701,8 +714,14 @@
           nil)
         (list
           "  mul.wide.u32 %g_tmp, %u_n, %u_k;"
-          "  cvt.u64.u32 %g_need, %u_e;"
-          "  mul.lo.u64 %g_need, %g_tmp, %g_need;"
+          "  cvt.u64.u32 %g_off, %u_e;"
+          "  mul.hi.u64 %g_addr, %g_tmp, %g_off;"
+          "  setp.ne.u64 %p_bad, %g_addr, 0;"
+          "  @%p_bad trap;"
+          "  mul.lo.u64 %g_need, %g_tmp, %g_off;"
+          (if (fx= eb 2)
+            "  shr.u64 %g_addr, %g_need, 63; setp.ne.u64 %p_bad, %g_addr, 0; @%p_bad trap;"
+            "  mov.u64 %g_addr, 0;")
           "  setp.lt.u64 %p_bad, %l_w1, %g_need;"
           "  @%p_bad trap;")
         (if two-w
@@ -1297,6 +1316,7 @@
       "Q_STORE_BYTE:"))
 
   ;; Emits hardware sm_89/sm_90a/sm_100a OCP E4M3FN conversion (%f_v -> %u_q) preserving NaN.
+  ;; Hardware cvt.rn.satfinite.e4m3x2.f32 already saturates +/-Inf to +/-448 (0x7E/0xFE), matching sm_80 SW.
   (def- emit-hw-f32-to-e4m3 () -> (list str)
     (list
       "  setp.nan.f32 %p_nan, %f_v, %f_v;"

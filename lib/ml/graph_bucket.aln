@@ -122,21 +122,75 @@
       ((fx> cur (fx/ hi 2)) hi)
       (t (pow2-bucket-loop (fx* cur 2) size hi))))
 
-  ;; Computes ceil(cur * rn / rd) with guaranteed strict progress (>= cur + 1) and clamp to hi.
-  (def- geo-step ((cur i64) (rn i64) (rd i64) (hi i64)) -> i64
-    (if (fx> cur (fx/ 2147483647 rn))
-      hi
-      (let* ((num (fx+ (fx* cur rn) (fx- rd 1)))
-             (nxt (fx/ num rd))
-             (prog (if (fx<= nxt cur) (fx+ cur 1) nxt)))
-        (if (fx> prog hi) hi prog))))
+  ;; Computes exact ceil(a * b / d) without 61-bit fixnum overflow for 0 < a < d and 0 < b < d.
+  (def- mul-div-ceil-loop ((a i64) (d i64) (cq i64) (cr i64) (aq i64) (ar i64)) -> i64
+    (if (fx<= a 0)
+      aq
+      (let* ((take (fx= (fxand a 1) 1))
+             (gap-a (fx- d cr))
+             (carry-a (if (and take (fx>= ar gap-a)) 1 0))
+             (naq (if take (fx+ (fx+ aq cq) carry-a) aq))
+             (nar (if take (if (fx= carry-a 1) (fx- ar gap-a) (fx+ ar cr)) ar))
+             (a1 (fxshr a 1)))
+        (if (fx<= a1 0)
+          (if (fx> nar 0) (fx+ naq 1) naq)
+          (let* ((gap-c (fx- d cr))
+                 (carry-c (if (fx>= cr gap-c) 1 0))
+                 (ncq (fx+ (fx+ cq cq) carry-c))
+                 (ncr (if (fx= carry-c 1) (fx- cr gap-c) (fx+ cr cr))))
+            (mul-div-ceil-loop a1 d ncq ncr naq nar))))))
 
-  ;; Finds the smallest geometric bucket >= size, clamped to hi.
-  (def- geo-bucket-loop ((cur i64) (size i64) (rn i64) (rd i64) (hi i64)) -> i64
+  ;; Exact overflow-free ceil(cur * rn / rd) slow path when cur * rn > 2^60 - 1, clamped to hi.
+  (def- geo-step-wide ((cur i64) (rn i64) (rd i64) (hi i64)) -> i64
+    (let* ((q (fx/ rn rd))
+           (r (fxmod rn rd)))
+      (if (fx> cur (fx/ hi q))
+        hi
+        (let* ((base (fx* cur q))
+               (room (fx- hi base)))
+          (if (fx= r 0)
+            (if (fx> base hi) hi base)
+            (let* ((qc (fx/ cur rd))
+                   (rc (fxmod cur rd)))
+              (if (fx> qc (fx/ room r))
+                hi
+                (let* ((t1 (fx* qc r))
+                       (room2 (fx- room t1))
+                       (t2 (cond
+                             ((fx= rc 0) 0)
+                             ((fx<= rc (fx/ 1152921504606846975 r))
+                              (fx+ (fx/ (fx- (fx* rc r) 1) rd) 1))
+                             (t (mul-div-ceil-loop rc rd 0 r 0 0)))))
+                  (if (fx> t2 room2)
+                    hi
+                    (let* ((nxt (fx+ base (fx+ t1 t2)))
+                           (prog (if (fx<= nxt cur) (fx+ cur 1) nxt)))
+                      (if (fx> prog hi) hi prog)))))))))))
+
+  ;; Computes ceil(cur * rn / rd) with guaranteed strict progress (>= cur + 1), zero 61-bit overflow, and clamp to hi.
+  (def- geo-step ((cur i64) (rn i64) (rd i64) (hi i64) (safe-lim i64)) -> i64
+    (if (fx<= cur safe-lim)
+      (let* ((nxt (fx+ (fx/ (fx- (fx* cur rn) 1) rd) 1))
+             (prog (if (fx<= nxt cur) (fx+ cur 1) nxt)))
+        (if (fx> prog hi) hi prog))
+      (geo-step-wide cur rn rd hi)))
+
+  ;; Bounded-factor fast geometric loop when hi < 2^30 and rn < 2^30 (zero 61-bit division, step-bounded).
+  ;; cur * rn + rd - 1 < 2^60 here, so ceil(cur * rn / rd) needs no post-division +1 on the loop-carried chain.
+  (def- geo-bucket-loop-fast ((cur i64) (size i64) (rn i64) (rd i64) (hi i64) (rem i64)) -> i64
     (cond
       ((fx>= cur size) (if (fx> cur hi) hi cur))
-      ((fx>= cur hi) hi)
-      (t (geo-bucket-loop (geo-step cur rn rd hi) size rn rd hi))))
+      ((or (fx>= cur hi) (fx<= rem 0)) hi)
+      (t (let* ((nxt (fx/ (fx+ (fx* cur rn) (fx- rd 1)) rd))
+                (prog (if (fx<= nxt cur) (fx+ cur 1) nxt)))
+           (geo-bucket-loop-fast (if (fx> prog hi) hi prog) size rn rd hi (fx- rem 1))))))
+
+  ;; Finds the smallest geometric bucket >= size, clamped to hi (step-bounded against near-1 ratio hangs).
+  (def- geo-bucket-loop ((cur i64) (size i64) (rn i64) (rd i64) (hi i64) (safe-lim i64) (rem i64)) -> i64
+    (cond
+      ((fx>= cur size) (if (fx> cur hi) hi cur))
+      ((or (fx>= cur hi) (fx<= rem 0)) hi)
+      (t (geo-bucket-loop (geo-step cur rn rd hi safe-lim) size rn rd hi safe-lim (fx- rem 1)))))
 
   ;; Finds the smallest entry in an ascending bucket table >= size.
   (def- table-bucket-loop ((xs (list i64)) (size i64)) -> (pair sym any)
@@ -158,9 +212,13 @@
         ((eq (bucketpolicy-kind pol) 'pow2)
          (cons 'ok (pow2-bucket-loop (bucketpolicy-min-size pol) size (bucketpolicy-max-size pol))))
         ((eq (bucketpolicy-kind pol) 'geometric)
-         (cons 'ok (geo-bucket-loop (bucketpolicy-min-size pol) size
-                                    (bucketpolicy-ratio-num pol) (bucketpolicy-ratio-den pol)
-                                    (bucketpolicy-max-size pol))))
+         (let ((lo (bucketpolicy-min-size pol))
+               (hi (bucketpolicy-max-size pol))
+               (rn (bucketpolicy-ratio-num pol))
+               (rd (bucketpolicy-ratio-den pol)))
+           (if (fx< (fxor hi rn) 1073741824)
+             (cons 'ok (geo-bucket-loop-fast lo size rn rd hi 4096))
+             (cons 'ok (geo-bucket-loop lo size rn rd hi (fx/ 1152921504606846975 rn) 4096)))))
         ((eq (bucketpolicy-kind pol) 'linear)
          (let* ((lo (bucketpolicy-min-size pol))
                 (hi (bucketpolicy-max-size pol))
@@ -219,12 +277,29 @@
     (cap-rows i64)
     (cols i64))
 
-  ;; Validates and constructs a BucketSlice (actual-rows > 0, cap-rows >= actual-rows, cols > 0).
+  ;; Returns "" when sl has valid positive dims and overflow-free numel, else an error message.
+  (def- bucket-slice-error ((sl BucketSlice)) -> str
+    (let ((act (bucketslice-actual-rows sl))
+          (cap (bucketslice-cap-rows sl))
+          (cols (bucketslice-cols sl)))
+      (cond
+        ((fx<= act 0) "BucketSlice: actual-rows must be > 0")
+        ((fx< cap act) "BucketSlice: cap-rows must be >= actual-rows")
+        ((fx<= cols 0) "BucketSlice: cols must be > 0")
+        ((and (fx>= (fxor cap cols) 1073741824)
+              (fx> cap (fx/ 1152921504606846975 cols)))
+         "BucketSlice: cap-rows * cols overflows i64")
+        (t ""))))
+
+  ;; Validates and constructs a BucketSlice (actual-rows > 0, cap-rows >= actual-rows, cols > 0, no numel overflow).
   (def make-bucket-slice-checked ((actual-rows i64) (cap-rows i64) (cols i64)) -> (pair sym any)
     (cond
       ((fx<= actual-rows 0) (cons 'err "BucketSlice: actual-rows must be > 0"))
       ((fx< cap-rows actual-rows) (cons 'err "BucketSlice: cap-rows must be >= actual-rows"))
       ((fx<= cols 0) (cons 'err "BucketSlice: cols must be > 0"))
+      ((and (fx>= (fxor cap-rows cols) 1073741824)
+            (fx> cap-rows (fx/ 1152921504606846975 cols)))
+       (cons 'err "BucketSlice: cap-rows * cols overflows i64"))
       (t (cons 'ok (make-bucketslice actual-rows cap-rows cols)))))
 
   ;; Number of padded tail rows in sl.
@@ -253,34 +328,54 @@
 
   ;; Zero-pads a row-major f64 list from actual-numel to cap-numel so tail rows are deterministic 0.0.
   (def bucket-slice-pad-f64 ((sl BucketSlice) (vals (list f64))) -> (pair sym any)
-    (let ((act (bucket-slice-actual-numel sl))
-          (cap (bucket-slice-cap-numel sl)))
-      (cond
-        ((not (fx= (length vals) act))
-         (cons 'err (cat "bucket-slice-pad-f64: expected " (str act) " elements, got " (str (length vals)))))
-        ((fx= act cap) (cons 'ok vals))
-        (t (cons 'ok (append vals (cons-repeat-f64 (fx- cap act) 0.0 nil)))))))
+    (let ((act-r (bucketslice-actual-rows sl))
+          (cap-r (bucketslice-cap-rows sl))
+          (cols (bucketslice-cols sl)))
+      (if (and (fx> act-r 0) (fx>= cap-r act-r) (fx> cols 0)
+               (or (fx< (fxor cap-r cols) 1073741824) (fx<= cap-r (fx/ 1152921504606846975 cols))))
+        (let ((act (fx* act-r cols))
+              (cap (fx* cap-r cols))
+              (nv (length vals)))
+          (cond
+            ((not (fx= nv act))
+             (cons 'err (cat "bucket-slice-pad-f64: expected " (str act) " elements, got " (str nv))))
+            ((fx= act cap) (cons 'ok vals))
+            (t (cons 'ok (append vals (cons-repeat-f64 (fx- cap act) 0.0 nil))))))
+        (cons 'err (cat "bucket-slice-pad-f64: " (bucket-slice-error sl))))))
 
   ;; Extracts the exact unpadded prefix [0 .. actual-numel) from a bucketed output list.
   (def bucket-slice-unpad-f64 ((sl BucketSlice) (vals (list f64))) -> (pair sym any)
-    (let ((act (bucket-slice-actual-numel sl))
-          (cap (bucket-slice-cap-numel sl)))
-      (cond
-        ((not (fx= (length vals) cap))
-         (cons 'err (cat "bucket-slice-unpad-f64: expected " (str cap) " elements, got " (str (length vals)))))
-        ((fx= act cap) (cons 'ok vals))
-        (t (cons 'ok (take-f64 vals act nil))))))
+    (let ((act-r (bucketslice-actual-rows sl))
+          (cap-r (bucketslice-cap-rows sl))
+          (cols (bucketslice-cols sl)))
+      (if (and (fx> act-r 0) (fx>= cap-r act-r) (fx> cols 0)
+               (or (fx< (fxor cap-r cols) 1073741824) (fx<= cap-r (fx/ 1152921504606846975 cols))))
+        (let ((act (fx* act-r cols))
+              (cap (fx* cap-r cols))
+              (nv (length vals)))
+          (cond
+            ((not (fx= nv cap))
+             (cons 'err (cat "bucket-slice-unpad-f64: expected " (str cap) " elements, got " (str nv))))
+            ((fx= act cap) (cons 'ok vals))
+            (t (cons 'ok (take-f64 vals act nil)))))
+        (cons 'err (cat "bucket-slice-unpad-f64: " (bucket-slice-error sl))))))
 
   ;; Zero-masks padded tail rows [actual-numel .. cap-numel) in place of loss/gradient accumulation.
   (def bucket-slice-mask-f64 ((sl BucketSlice) (vals (list f64))) -> (pair sym any)
-    (let ((act (bucket-slice-actual-numel sl))
-          (cap (bucket-slice-cap-numel sl)))
-      (cond
-        ((not (fx= (length vals) cap))
-         (cons 'err (cat "bucket-slice-mask-f64: expected " (str cap) " elements, got " (str (length vals)))))
-        ((fx= act cap) (cons 'ok vals))
-        (t
-         (cons 'ok (append (take-f64 vals act nil) (cons-repeat-f64 (fx- cap act) 0.0 nil)))))))
+    (let ((act-r (bucketslice-actual-rows sl))
+          (cap-r (bucketslice-cap-rows sl))
+          (cols (bucketslice-cols sl)))
+      (if (and (fx> act-r 0) (fx>= cap-r act-r) (fx> cols 0)
+               (or (fx< (fxor cap-r cols) 1073741824) (fx<= cap-r (fx/ 1152921504606846975 cols))))
+        (let ((act (fx* act-r cols))
+              (cap (fx* cap-r cols))
+              (nv (length vals)))
+          (cond
+            ((not (fx= nv cap))
+             (cons 'err (cat "bucket-slice-mask-f64: expected " (str cap) " elements, got " (str nv))))
+            ((fx= act cap) (cons 'ok vals))
+            (t (cons 'ok (append (take-f64 vals act nil) (cons-repeat-f64 (fx- cap act) 0.0 nil))))))
+        (cons 'err (cat "bucket-slice-mask-f64: " (bucket-slice-error sl))))))
 
   ;; Builds a length cap-rows binary mask (1.0 for active rows, 0.0 for padded tail rows).
   (def bucket-slice-row-mask ((sl BucketSlice)) -> (list f64)
@@ -295,43 +390,68 @@
 
   ;; Zero-pads a packed f32-vec from actual-numel to cap-numel (zero cons allocations).
   (def bucket-slice-pad-f32v ((sl BucketSlice) (v f32-vec)) -> (pair sym any)
-    (let ((act (bucket-slice-actual-numel sl))
-          (cap (bucket-slice-cap-numel sl)))
-      (cond
-        ((not (fx= (f32-vec-len v) act))
-         (cons 'err (cat "bucket-slice-pad-f32v: expected " (str act) " elements, got " (str (f32-vec-len v)))))
-        ((fx= act cap) (cons 'ok v))
-        (t (cons 'ok (copy-f32v-loop v (f32-vec-make cap 0.0) 0 act))))))
+    (let ((act-r (bucketslice-actual-rows sl))
+          (cap-r (bucketslice-cap-rows sl))
+          (cols (bucketslice-cols sl)))
+      (if (and (fx> act-r 0) (fx>= cap-r act-r) (fx> cols 0)
+               (or (fx< (fxor cap-r cols) 1073741824) (fx<= cap-r (fx/ 1152921504606846975 cols))))
+        (let ((act (fx* act-r cols))
+              (cap (fx* cap-r cols))
+              (nv (f32-vec-len v)))
+          (cond
+            ((not (fx= nv act))
+             (cons 'err (cat "bucket-slice-pad-f32v: expected " (str act) " elements, got " (str nv))))
+            ((fx= act cap) (cons 'ok v))
+            (t (cons 'ok (copy-f32v-loop v (f32-vec-make cap 0.0) 0 act)))))
+        (cons 'err (cat "bucket-slice-pad-f32v: " (bucket-slice-error sl))))))
 
   ;; Extracts the exact unpadded prefix [0 .. actual-numel) from a bucketed packed f32-vec.
   (def bucket-slice-unpad-f32v ((sl BucketSlice) (v f32-vec)) -> (pair sym any)
-    (let ((act (bucket-slice-actual-numel sl))
-          (cap (bucket-slice-cap-numel sl)))
-      (cond
-        ((not (fx= (f32-vec-len v) cap))
-         (cons 'err (cat "bucket-slice-unpad-f32v: expected " (str cap) " elements, got " (str (f32-vec-len v)))))
-        ((fx= act cap) (cons 'ok v))
-        (t (cons 'ok (copy-f32v-loop v (f32-vec-make act 0.0) 0 act))))))
+    (let ((act-r (bucketslice-actual-rows sl))
+          (cap-r (bucketslice-cap-rows sl))
+          (cols (bucketslice-cols sl)))
+      (if (and (fx> act-r 0) (fx>= cap-r act-r) (fx> cols 0)
+               (or (fx< (fxor cap-r cols) 1073741824) (fx<= cap-r (fx/ 1152921504606846975 cols))))
+        (let ((act (fx* act-r cols))
+              (cap (fx* cap-r cols))
+              (nv (f32-vec-len v)))
+          (cond
+            ((not (fx= nv cap))
+             (cons 'err (cat "bucket-slice-unpad-f32v: expected " (str cap) " elements, got " (str nv))))
+            ((fx= act cap) (cons 'ok v))
+            (t (cons 'ok (copy-f32v-loop v (f32-vec-make act 0.0) 0 act)))))
+        (cons 'err (cat "bucket-slice-unpad-f32v: " (bucket-slice-error sl))))))
 
   ;; Zero-masks padded tail rows [actual-numel .. cap-numel) in a packed f32-vec.
   (def bucket-slice-mask-f32v ((sl BucketSlice) (v f32-vec)) -> (pair sym any)
-    (let ((act (bucket-slice-actual-numel sl))
-          (cap (bucket-slice-cap-numel sl)))
-      (cond
-        ((not (fx= (f32-vec-len v) cap))
-         (cons 'err (cat "bucket-slice-mask-f32v: expected " (str cap) " elements, got " (str (f32-vec-len v)))))
-        ((fx= act cap) (cons 'ok v))
-        (t (cons 'ok (copy-f32v-loop v (f32-vec-make cap 0.0) 0 act))))))
+    (let ((act-r (bucketslice-actual-rows sl))
+          (cap-r (bucketslice-cap-rows sl))
+          (cols (bucketslice-cols sl)))
+      (if (and (fx> act-r 0) (fx>= cap-r act-r) (fx> cols 0)
+               (or (fx< (fxor cap-r cols) 1073741824) (fx<= cap-r (fx/ 1152921504606846975 cols))))
+        (let ((act (fx* act-r cols))
+              (cap (fx* cap-r cols))
+              (nv (f32-vec-len v)))
+          (cond
+            ((not (fx= nv cap))
+             (cons 'err (cat "bucket-slice-mask-f32v: expected " (str cap) " elements, got " (str nv))))
+            ((fx= act cap) (cons 'ok v))
+            (t (cons 'ok (copy-f32v-loop v (f32-vec-make cap 0.0) 0 act)))))
+        (cons 'err (cat "bucket-slice-mask-f32v: " (bucket-slice-error sl))))))
 
-  ;; Validates jagged sequence lengths and returns (ok . (sum . count)) or (err . msg).
+  ;; Validates jagged sequence lengths and returns (ok . (sum . count)) or (err . msg) with overflow checks.
   (def- jagged-lens-stats ((lens (list i64)) (max-seq-len i64) (idx i64) (acc i64)) -> (pair sym any)
-    (cond
-      ((and (null lens) (fx= idx 0)) (cons 'err "jagged lens must be non-empty"))
-      ((null lens) (cons 'ok (cons acc idx)))
-      ((fx< (car lens) 0) (cons 'err (cat "negative sequence length at index " (str idx))))
-      ((fx> (car lens) max-seq-len)
-       (cons 'err (cat "sequence length " (str (car lens)) " exceeds max-seq-len " (str max-seq-len))))
-      (t (jagged-lens-stats (cdr lens) max-seq-len (fx+ idx 1) (fx+ acc (car lens))))))
+    (if (null lens)
+      (if (fx= idx 0) (cons 'err "jagged lens must be non-empty") (cons 'ok (cons acc idx)))
+      (let ((x (car lens)))
+        (cond
+          ((fx< x 0) (cons 'err (cat "negative sequence length at index " (str idx))))
+          ((fx> x max-seq-len)
+           (cons 'err (cat "sequence length " (str x) " exceeds max-seq-len " (str max-seq-len))))
+          (t (let ((nacc (fx+ acc x)))
+               (if (fx< nacc 0)
+                 (cons 'err "jagged lens sum overflows i64")
+                 (jagged-lens-stats (cdr lens) max-seq-len (fx+ idx 1) nacc))))))))
 
   ;; Computes the minimum bucketed sequence count b-cnt needed to absorb (cap-total-l - sum(lens)) tail tokens.
   (def bucket-min-jagged-b-cnt ((lens (list i64)) (cap-total-l i64) (max-seq-len i64)) -> (pair sym any)
@@ -347,8 +467,11 @@
              (if (fx> tot cap-total-l)
                (cons 'err (cat "bucket-min-jagged-b-cnt: sum(lens)=" (str tot) " > cap-total-l=" (str cap-total-l)))
                (let* ((rem (fx- cap-total-l tot))
-                      (pad-seqs (if (fx= rem 0) 0 (fx/ (fx+ rem (fx- max-seq-len 1)) max-seq-len))))
-                 (cons 'ok (fx+ bcnt pad-seqs))))))))))
+                      (pad-seqs (if (fx= rem 0) 0 (fx+ (fx/ (fx- rem 1) max-seq-len) 1)))
+                      (tot-b (fx+ bcnt pad-seqs)))
+                 (if (fx< tot-b 0)
+                   (cons 'err "bucket-min-jagged-b-cnt: required sequence count overflows i64")
+                   (cons 'ok tot-b))))))))))
 
   ;; Appends tail sequence lengths summing to rem (each <= max-seq-len) and pads remaining slots with 0.
   (def- pad-tail-lens ((rem i64) (slots i64) (max-seq-len i64) (acc (list i64))) -> (list i64)
@@ -362,17 +485,26 @@
   ;; Pads jagged sequence lengths to exact length cap-b-cnt and exact sum cap-total-l without modifying real sequences.
   (def bucket-pad-jagged-lens ((lens (list i64)) (cap-total-l i64) (cap-b-cnt i64) (max-seq-len i64))
     -> (pair sym any)
-    (let ((rm (bucket-min-jagged-b-cnt lens cap-total-l max-seq-len)))
-      (if (eq (car rm) 'err)
-        rm
-        (let ((min-b (cdr rm)))
-          (if (fx< cap-b-cnt min-b)
-            (cons 'err (cat "bucket-pad-jagged-lens: cap-b-cnt=" (str cap-b-cnt) " < required " (str min-b)))
-            (let* ((st (jagged-lens-stats lens max-seq-len 0 0))
-                   (tot (car (cdr st)))
-                   (bcnt (cdr (cdr st)))
-                   (tail (pad-tail-lens (fx- cap-total-l tot) (fx- cap-b-cnt bcnt) max-seq-len nil)))
-              (cons 'ok (append lens tail))))))))
+    (cond
+      ((fx<= max-seq-len 0) (cons 'err "bucket-min-jagged-b-cnt: max-seq-len must be > 0"))
+      ((fx<= cap-total-l 0) (cons 'err "bucket-min-jagged-b-cnt: cap-total-l must be > 0"))
+      (t
+       (let ((st (jagged-lens-stats lens max-seq-len 0 0)))
+         (if (eq (car st) 'err)
+           st
+           (let* ((tot (car (cdr st)))
+                  (bcnt (cdr (cdr st))))
+             (if (fx> tot cap-total-l)
+               (cons 'err (cat "bucket-min-jagged-b-cnt: sum(lens)=" (str tot) " > cap-total-l=" (str cap-total-l)))
+               (let* ((rem (fx- cap-total-l tot))
+                      (pad-seqs (if (fx= rem 0) 0 (fx+ (fx/ (fx- rem 1) max-seq-len) 1)))
+                      (min-b (fx+ bcnt pad-seqs)))
+                 (cond
+                   ((fx< min-b 0)
+                    (cons 'err "bucket-min-jagged-b-cnt: required sequence count overflows i64"))
+                   ((fx< cap-b-cnt min-b)
+                    (cons 'err (cat "bucket-pad-jagged-lens: cap-b-cnt=" (str cap-b-cnt) " < required " (str min-b))))
+                   (t (cons 'ok (append lens (pad-tail-lens rem (fx- cap-b-cnt bcnt) max-seq-len nil)))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Pure Deterministic LRU Cache (MRU at head, LRU at tail)
@@ -445,32 +577,36 @@
   ;; Inserts (key, val) at MRU head, returning (ok . (list new-cache evicted-entry-or-nil)) or (err . msg).
   ;; Replacing an existing key returns the replaced entry as evicted-entry so callers never leak handles.
   (def cache-insert ((cache GraphCache) (key str) (val any)) -> (pair sym any)
-    (if (equal key "")
-      (cons 'err "cache-insert: key must be non-empty")
-      (let* ((nt (fx+ (graphcache-tick cache) 1))
-             (entry (make-cacheentry key val nt))
-             (sp (extract-entry (graphcache-entries cache) key nil))
-             (old (car sp))
-             (rest (cdr sp)))
-        (cond
-          ((not (null old))
-           (cons 'ok (list (make-graphcache (graphcache-max-entries cache) nt (cons entry rest)
-                                            (graphcache-hits cache) (graphcache-misses cache)
-                                            (graphcache-evictions cache))
-                           (if (equal (cacheentry-val old) val) nil old))))
-          ((fx< (length rest) (graphcache-max-entries cache))
-           (cons 'ok (list (make-graphcache (graphcache-max-entries cache) nt (cons entry rest)
-                                            (graphcache-hits cache) (graphcache-misses cache)
-                                            (graphcache-evictions cache))
-                           nil)))
-          (t
-           (let* ((ev (pop-last-entry rest nil))
-                  (victim (car ev))
-                  (kept (cdr ev)))
-             (cons 'ok (list (make-graphcache (graphcache-max-entries cache) nt (cons entry kept)
-                                              (graphcache-hits cache) (graphcache-misses cache)
-                                              (fx+ (graphcache-evictions cache) 1))
-                             victim))))))))
+    (cond
+      ((fx<= (graphcache-max-entries cache) 0)
+       (cons 'err "cache-insert: invalid cache max-entries <= 0"))
+      ((equal key "")
+       (cons 'err "cache-insert: key must be non-empty"))
+      (t
+       (let* ((nt (fx+ (graphcache-tick cache) 1))
+              (entry (make-cacheentry key val nt))
+              (sp (extract-entry (graphcache-entries cache) key nil))
+              (old (car sp))
+              (rest (cdr sp)))
+         (cond
+           ((not (null old))
+            (cons 'ok (list (make-graphcache (graphcache-max-entries cache) nt (cons entry rest)
+                                             (graphcache-hits cache) (graphcache-misses cache)
+                                             (graphcache-evictions cache))
+                            (if (equal (cacheentry-val old) val) nil old))))
+           ((fx< (length rest) (graphcache-max-entries cache))
+            (cons 'ok (list (make-graphcache (graphcache-max-entries cache) nt (cons entry rest)
+                                             (graphcache-hits cache) (graphcache-misses cache)
+                                             (graphcache-evictions cache))
+                            nil)))
+           (t
+            (let* ((ev (pop-last-entry rest nil))
+                   (victim (car ev))
+                   (kept (cdr ev)))
+              (cons 'ok (list (make-graphcache (graphcache-max-entries cache) nt (cons entry kept)
+                                               (graphcache-hits cache) (graphcache-misses cache)
+                                               (fx+ (graphcache-evictions cache) 1))
+                              victim)))))))))
 
   ;; Evicts the LRU tail entry when cache is full (size >= max-entries), returning (list evicted-or-nil new-cache).
   (def cache-evict-lru ((cache GraphCache)) -> (list any)
