@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 180 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 181 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_a64_sw_rewrite_pfx/11, xa_be_a64_sw_dead_lbls/6, xa_be_a64_sw_drop_dead_exits/4, xa_be_a64_sw_scan_pure_loop/6, xa_be_a64_sw_find_lbl_tail/2, xa_be_a64_sw_classify_loop_tgts/9, xa_be_a64_sw_alloc_lbl_map/4, xa_be_a64_sw_clone_loop_insns/3, xa_be_a64_sw_emit_loop_exits/6, xa_be_a64_sw_emit_loop_frs/4, xa_be_a64_sw_try_pure_loop/7, xa_be_a64_tco_fn_ok_p/3, xa_be_a64_tco_match_epi/5, xa_be_a64_tco_collect_epis/2, xa_be_a64_tco_rewrite/4, xa_be_a64_tco_rt_ok_p/1, xa_be_a64_peep_sibling_tco/4, xa_be_a64_ccsw_cold_callee_p/1, xa_be_a64_ccsw_reads_flags_p/1, xa_be_a64_ccsw_setup_ok_p/4, xa_be_a64_ccsw_parse_cold_blk/8, xa_be_a64_ccsw_match_hot_epi/2, xa_be_a64_ccsw_partition/5, xa_be_a64_ccsw_rt_arg_mask/1, xa_be_a64_ccsw_items_mask/3, xa_be_a64_ccsw_insns_mask/3, xa_be_a64_ccsw_entry_copies/2, xa_be_a64_ccsw_cs_list/3, xa_be_a64_ccsw_assign/5, xa_be_a64_ccsw_solve_cold_lives/6, xa_be_a64_ccsw_find_bl_live/3, xa_be_a64_ccsw_extract_bl_lives/7, xa_be_a64_ccsw_cold_lbl_set/2, xa_be_a64_ccsw_slot_pairs/5, xa_be_a64_ccsw_emit_saves/2, xa_be_a64_ccsw_emit_loads/2, xa_be_a64_ccsw_emit_nils/3, xa_be_a64_ccsw_subst_list/3, xa_be_a64_ccsw_emit_bridge_a/7, xa_be_a64_ccsw_bl/2, xa_be_a64_ccsw_emit_items/9, xa_be_a64_cold_call_sw_ex/7, xa_be_a64_cold_call_sw/6, xa_be_a64_shrink_wrap/5, xa_be_a64_jtbl_reg_bref/5, xa_be_a64_jtbl_reg_arms/5, xa_be_a64_collect_jtbl_blks/7, xa_be_a64_find_shared_epi/7, xa_be_a64_emit_fn_body_ex/17, xa_be_a64_emit_fn_body/14, xa_be_a64_sv_scan_blks/5, xa_be_a64_sv_init_loop/4, xa_be_a64_sv_deps_ok_p/2, xa_be_a64_sv_prune_pass/4, xa_be_a64_sv_fixpoint/2, xa_be_a64_compute_sv_lbls/2, xa_be_a64_peep_sink_cold_mov/1, xa_be_a64_peep_final_reloads/3, xa_be_a64_ra_remat_nhr_ipra/8, xa_be_a64_ra_remat_nhr/6, xa_be_a64_ra_remat_ipra/6, xa_be_a64_ra_remat/5, xa_be_a64_remat_st_loop/3, xa_be_a64_remat_selftest/0, xa_be_a64_compile_fn_with_tgt_sv_nhr_ipra/10, xa_be_a64_compile_fn_ev/7, xa_be_a64_compile_fn_with_tgt_sv_nhr/9, xa_be_a64_compile_fn_with_tgt_ipra/9, xa_be_a64_compile_fn_with_tgt_sv/8, xa_be_a64_compile_fn_with_tgt/7, xa_be_a64_compile_fn_opts/6, xa_be_a64_compile_fn/5, xa_be_a64_build_data_map_loop/2, xa_be_a64_compile_mod_loop_with_tgt/8, xa_be_a64_compile_mod_loop_opts/7, xa_be_a64_compile_mod_loop/6, xa_be_a64_cmod_chunk_init/2, xa_be_a64_cmod_merge_final/10, xa_be_a64_par_take_drop/3, xa_be_a64_par_merge_intern/2, xa_be_a64_par_split_tasks_sv/14, xa_be_a64_par_split_tasks/13, xa_be_a64_par_compile_chunk/1, xa_be_a64_par_merge_res/14, xa_be_a64_compile_mod_par/6, xa_be_a64_compile_fns_packed_loop_sv/9, xa_be_a64_compile_fns_packed_loop_nhr/10, xa_be_a64_compile_fns_packed_loop/8, xa_be_a64_par_compile_packed_chunk/1, xa_be_a64_par_merge_packed_res/14, xa_be_a64_compile_mod_packed_par/6, xa_be_a64_compile_mod_packed_par_nhr/7, xa_be_a64_compile_full_rt_packed/5, xa_be_a64_ast_sv_builtin_p/1, xa_be_a64_ast_sv_push_cond/3, xa_be_a64_ast_sv_push_case/3, xa_be_a64_ast_sv_push_all/3, xa_be_a64_ast_sv_expr_loop/4, xa_be_a64_ast_sv_init/5, xa_be_a64_compute_ast_sv_lbls/3, xa_be_a64_split_fused_chunks_loop/13, xa_be_a64_dedup_refs_loop/3, xa_be_a64_par_fused_chunk_loop/17, xa_be_a64_par_fused_chunk/1, xa_be_a64_par_merge_fused_res/17, xa_be_a64_compile_mod_par_opts/7, xa_be_a64_compile_mod_full_opts/7, xa_be_a64_compile_mod_opts/5, xa_be_a64_compile_mod/4]).
 
@@ -4829,6 +4829,36 @@ xa_be_a64_rt_sv_matches_p(Fns, FnLblMap, SvM) ->
             end
     end.
 
+%% Build round-robin balanced AArch64 runtime worker tasks from bucket map `bmap`.
+% local
+xa_be_a64_rr_rt_tasks(Bmap, K, Nworkers, Id0, IdStep, Cmod, FnLblMap, DataMap, FastP, Shared, Acc) ->
+    case (K >= Nworkers) of
+        true -> xa_air_list_to_vec(lists:reverse(Acc));
+        false ->
+            xa_be_a64_rr_rt_tasks(
+                Bmap,
+                al_wrap((K + 1)),
+                Nworkers,
+                Id0,
+                IdStep,
+                Cmod,
+                FnLblMap,
+                DataMap,
+                FastP,
+                Shared,
+                al_cons([
+                    (Id0 + ((K + 1) * IdStep)),
+                    lists:reverse(xa_sb_get_val(K, Bmap)),
+                    Cmod,
+                    FnLblMap,
+                    DataMap,
+                    FastP,
+                    nil,
+                    Shared
+                ], Acc)
+            )
+    end.
+
 %% Lower and assemble one trusted runtime slice on the same worker, keeping AIR-L off the handoff path.
 % local
 xa_be_a64_full_rt_chunk(Task) ->
@@ -4844,7 +4874,7 @@ xa_be_a64_full_rt_chunk(Task) ->
                 RtLbls,
                 al_nth(4, Task),
                 Cm,
-                nil,
+                al_nth(5, Task),
                 nil,
                 xa_air_ra_target_a64(),
                 xa_be_a64_stream_new(0, nil),
@@ -4866,52 +4896,18 @@ xa_be_a64_full_rt_lowered_p(Chunks, I, N) ->
             end
     end.
 
-%% Keep the original eight-way partition and deterministic symbol ranges, exchanging packed code, not lowered AIR-L.
+%% Partition runtime forms round-robin across workers, exchanging packed code instead of lowered AIR-L.
 xa_be_a64_compile_full_rt_packed(Rforms, Sigs, FnLblMap, DataMap, Cmod) ->
-    Nworkers = 8,
     N = xa_list_len(Rforms),
-    Q = al_wrap(al_div(N, Nworkers)),
-    R = al_mod(N, Nworkers),
+    Nworkers = case (N >= 120) of
+        true -> 8;
+        false -> 4
+    end,
     Id0 = xa_cmod_xcmid(Cmod),
     IdStep = 10000000,
     SvM = xa_be_a64_rt_sv_init(Rforms, FnLblMap, #{}, nil),
-    Tasks = xa_be_a64_par_split_tasks_sv(
-        Rforms,
-        0,
-        Nworkers,
-        Q,
-        R,
-        Id0,
-        IdStep,
-        Cmod,
-        FnLblMap,
-        DataMap,
-        nil,
-        nil,
-        al_cons(Sigs, SvM),
-        nil
-    ),
-    ResVec = pmap_vec(fun xa_be_a64_full_rt_chunk/1, Tasks),
-    NewId = al_wrap((Id0 + al_wrap((al_wrap((Nworkers + 1)) * IdStep)))),
-    case al_truthy(xa_be_a64_full_rt_lowered_p(ResVec, 0, Nworkers)) of
+    case (N < 48) of
         true ->
-            xa_be_a64_par_merge_packed_res(
-                ResVec,
-                0,
-                Nworkers,
-                Cmod,
-                NewId,
-                nil,
-                xa_cmod_xcmsyms(Cmod),
-                xa_cmod_xcmsymord(Cmod),
-                xa_cmod_xcmstrs(Cmod),
-                xa_cmod_xcmstrord(Cmod),
-                xa_cmod_xcmbigs(Cmod),
-                xa_cmod_xcmbigord(Cmod),
-                xa_cmod_xcmquos(Cmod),
-                xa_cmod_xcmdata(Cmod)
-            );
-        false ->
             xa_be_a64_compile_mod_packed_par(
                 xa_air_rt_lower_routines(Rforms, "aarch64", Sigs),
                 FnLblMap,
@@ -4919,7 +4915,52 @@ xa_be_a64_compile_full_rt_packed(Rforms, Sigs, FnLblMap, DataMap, Cmod) ->
                 Cmod,
                 nil,
                 nil
-            )
+            );
+        false ->
+            Bmap = xa_air_rr_deal_loop(Rforms, 0, Nworkers, #{}),
+            Tasks = xa_be_a64_rr_rt_tasks(
+                Bmap,
+                0,
+                Nworkers,
+                Id0,
+                IdStep,
+                Cmod,
+                FnLblMap,
+                DataMap,
+                nil,
+                al_cons(Sigs, SvM),
+                nil
+            ),
+            ResVec = pmap_vec(fun xa_be_a64_full_rt_chunk/1, Tasks),
+            NewId = al_wrap((Id0 + al_wrap((al_wrap((Nworkers + 1)) * IdStep)))),
+            case al_truthy(xa_be_a64_full_rt_lowered_p(ResVec, 0, Nworkers)) of
+                true ->
+                    xa_be_a64_par_merge_packed_res(
+                        ResVec,
+                        0,
+                        Nworkers,
+                        Cmod,
+                        NewId,
+                        nil,
+                        xa_cmod_xcmsyms(Cmod),
+                        xa_cmod_xcmsymord(Cmod),
+                        xa_cmod_xcmstrs(Cmod),
+                        xa_cmod_xcmstrord(Cmod),
+                        xa_cmod_xcmbigs(Cmod),
+                        xa_cmod_xcmbigord(Cmod),
+                        xa_cmod_xcmquos(Cmod),
+                        xa_cmod_xcmdata(Cmod)
+                    );
+                false ->
+                    xa_be_a64_compile_mod_packed_par(
+                        xa_air_rt_lower_routines(Rforms, "aarch64", Sigs),
+                        FnLblMap,
+                        DataMap,
+                        Cmod,
+                        nil,
+                        nil
+                    )
+            end
     end.
 
 %% Return true for known single-value Alien builtins guaranteed to return 1 value with `[x28+224] == 0`.

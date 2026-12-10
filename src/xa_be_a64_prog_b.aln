@@ -713,18 +713,50 @@
     (xa-be-a64-collect-chunks-lbls (cdr chunks)
       (xa-be-a64-collect-sdefs-into (nth 3 (car chunks)) tbl))))
 
+;; Route the original ABI entries to retained standalone alternatives using O(1) membership map `names-m`.
+(def- xa-be-a64-standalone-jit-stubs-m (alts names-m acc)
+  (if (null alts)
+    acc
+    (let* ((edge (car alts))
+           (next (if (and (xa-sb-has-p (cdr edge) names-m) (not (xa-sb-has-p (car edge) names-m)))
+                   (cons (list 'lbl (car edge)) (cons (list 'b (cdr edge)) acc))
+                   acc)))
+      (xa-be-a64-standalone-jit-stubs-m (cdr alts) names-m next))))
+
+;; Unused JIT CLI stubs and standalone forwarding stubs from O(1) kept-routine map `names-m`.
+(def- xa-be-a64-unused-jit-cli-stubs-m (names-m)
+  (let* ((s0 (if (not (xa-sb-has-p "rt_sandbox_worker_main" names-m))
+               (list (list 'lbl "rt_sandbox_worker_main")
+                 (list 'movz 0 1 0) (list 'movz 8 94 0) (list 'svc 0))
+               nil))
+         (s1 (if (and (not (xa-sb-has-p "rt_w2s_jit_cli_exec" names-m))
+                      (not (xa-sb-has-p "rt_aot_jit_cli_exec" names-m)))
+               (cons (list 'lbl "rt_w2s_jit_cli_exec")
+                 (cons (list 'movz 0 1 0) (cons (list 'movz 8 94 0) (cons (list 'svc 0) s0))))
+               s0))
+         (s2 (if (not (xa-sb-has-p "rt_w2s_jit_cli_cleanup" names-m))
+               (cons (list 'lbl "rt_w2s_jit_cli_cleanup") (cons (list 'ret) s1))
+               s1))
+         (alts (xa-append-fast (xa-air-rt-standalone-jit-alts) (xa-air-rt-zero-stub-alts))))
+    (xa-be-a64-standalone-jit-stubs-m alts names-m s2)))
+
+;; Filter label list `ks` to those registered in builtin closure table `bclo-tbl`.
+(def- xa-be-a64-bclo-filter (ks bclo-tbl acc)
+  (if (null ks)
+    acc
+    (xa-be-a64-bclo-filter (cdr ks) bclo-tbl
+      (if (xa-sb-has-p (car ks) bclo-tbl) (cons (car ks) acc) acc))))
+
 ;; Compile the shaken runtime, synthesize `xa_init_program` and JIT symtab, and link user+runtime+top chunks into ELF64.
 (def xa-be-a64-finish-elf-from-user-opts (u-chunks top-chunks cmod0c uses-jit-p bclo-refs0 rt-pr top-fn fn-lbl-map0)
   (let* ((bclo-tbl (xa-air-rt-bclo-table))
-         (rt-mod (if uses-jit-p nil (car rt-pr)))
-         (rt-fn-lbl-map (if uses-jit-p (nth 3 rt-pr) (cdr rt-pr)))
-         (bclo-refs (if uses-jit-p
-                      (map-keys bclo-tbl)
-                      (xa-be-a64-merge-bclos bclo-refs0 (xa-air-rt-collect-bclo-refs rt-mod cmod0c))))
-         (rt-mod-data (if uses-jit-p (car rt-pr) (xa-air-mod-data rt-mod)))
+         (raw-p (and (pairp rt-pr) (pairp (cdr rt-pr)) (pairp (cddr rt-pr))))
+         (rt-mod (if raw-p nil (car rt-pr)))
+         (rt-fn-lbl-map (if raw-p (nth 3 rt-pr) (cdr rt-pr)))
+         (rt-mod-data (if raw-p (car rt-pr) (xa-air-mod-data rt-mod)))
          (rt-dm (xa-be-a64-build-data-map-loop rt-mod-data (map)))
          (cmod0p (xa-air-preintern-data-loop rt-mod-data cmod0c))
-         (rt-res (if uses-jit-p
+         (rt-res (if raw-p
                    (xa-be-a64-compile-full-rt-packed (nth 1 rt-pr) (nth 2 rt-pr) rt-fn-lbl-map rt-dm cmod0p)
                    (xa-be-a64-compile-mod-packed-par (xa-air-mod-funcs rt-mod) rt-fn-lbl-map rt-dm cmod0p nil nil)))
          (rt-pl (if (xa-air-err-p rt-res) (error (cdr rt-res)) (cdr rt-res)))
@@ -733,15 +765,24 @@
          (ipr (xa-be-a64-init-program-ir cmod1 top-fn fn-lbl-map0))
          (modf (car ipr))
          (init-ir (cdr ipr))
-         (bclo-refs-f (if uses-jit-p
-                        bclo-refs
-                        (xa-be-a64-merge-bclos bclo-refs (xa-air-rt-collect-bclo-refs nil modf))))
-         (jit-stubs (if uses-jit-p nil (xa-be-a64-unused-jit-cli-stubs rt-mod)))
+         (jit-stubs (cond
+                      (uses-jit-p nil)
+                      (raw-p (xa-be-a64-unused-jit-cli-stubs-m (xa-air-rt-rform-names-map (nth 1 rt-pr) (map))))
+                      (t (xa-be-a64-unused-jit-cli-stubs rt-mod))))
          (cli-main-p (and (not uses-jit-p) (xa-air-m4b-main-export-p cmod0c)))
          (rt-refs (if uses-jit-p
                     nil
                     (xa-be-a64-collect-chunks-rel-lbls rt-chunks
                       (xa-be-a64-collect-chunks-rel-lbls u-chunks (map)))))
+         (bclo-refs-f (cond
+                        (uses-jit-p (map-keys bclo-tbl))
+                        (raw-p
+                         (xa-be-a64-merge-bclos bclo-refs0
+                           (xa-be-a64-merge-bclos (xa-be-a64-bclo-filter (map-keys rt-refs) bclo-tbl nil)
+                             (xa-air-rt-bclo-refs-from-fn-lists nil rt-mod-data modf bclo-tbl))))
+                        (t
+                         (xa-be-a64-merge-bclos (xa-be-a64-merge-bclos bclo-refs0 (xa-air-rt-collect-bclo-refs rt-mod cmod0c))
+                           (xa-air-rt-collect-bclo-refs nil modf)))))
          (shani-p (or uses-jit-p (xa-sb-has-p "rt_sha256_blocks_shani" rt-refs)))
          (crc32c-p (or uses-jit-p (xa-sb-has-p "rt_crc32c_hw" rt-refs)))
          (pfx-ir (xa-append-fast (xa-be-a64-trampoline-ir-shaken cli-main-p shani-p crc32c-p) jit-stubs))
@@ -788,20 +829,19 @@
        (if (xa-air-err-p m2) (error (cdr m2)) (cdr m2))))))
 
 ;; Select the full raw runtime for JIT. Otherwise trim routines and data, preserving the diagnostics
-;; of unbacked JIT calls and adding a worker entry only if its launching routine is reachable.
+;; of unbacked JIT calls and adding a worker entry only if its launching routine is reachable, returning raw
+;; `(rt-data rforms sigs lbl-map)` so workers lower and compile in one fused parallel wave.
 (def- xa-be-a64-elf-rt-plan (uses-jit-p refs roots bclo-refs daemon-p)
   (if uses-jit-p
     (xa-air-rt-full-raw-and-lbl-map-for "aarch64")
     (let* ((extra-roots (xa-air-m4b-unbacked-jit-roots refs bclo-refs roots t))
            (link-mode (cons 'compact (xa-air-rt-compact-elf-alts refs extra-roots daemon-p)))
            (raw (xa-air-rt-shaken-raw-from-refs-opts "aarch64" refs extra-roots link-mode nil))
-           (names (xa-air-rt-rform-names-map (nth 1 raw) (map)))
-           (live (if (and (xa-sb-has-p "rt_b_xa_jit_sandbox_isolated" names)
-                          (not (xa-sb-has-p "rt_sandbox_worker_main" names)))
-                   (xa-air-rt-shaken-raw-from-refs-opts "aarch64" refs (cons "rt_sandbox_worker_main" extra-roots) link-mode nil)
-                   raw))
-           (fns (xa-air-rt-lower-routines (nth 1 live) "aarch64" (nth 2 live))))
-      (cons (xa-air-mk-mod "xa_rt_full" (nth 0 live) fns (list "privileged")) (nth 3 live)))))
+           (names (xa-air-rt-rform-names-map (nth 1 raw) (map))))
+      (if (and (xa-sb-has-p "rt_b_xa_jit_sandbox_isolated" names)
+               (not (xa-sb-has-p "rt_sandbox_worker_main" names)))
+        (xa-air-rt-shaken-raw-from-refs-opts "aarch64" refs (cons "rt_sandbox_worker_main" extra-roots) link-mode nil)
+        raw))))
 
 ;; End-to-end Linux AArch64 static ELF64 compiler from Alien AST forms (fused parallel pipeline for >=64 defs)
 ;; honoring `--profile` (per-function fids, no inlining), `--check-contracts`, and `--trace`.
