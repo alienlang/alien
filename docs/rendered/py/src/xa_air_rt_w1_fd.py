@@ -1331,8 +1331,9 @@ def xa_air_rt_w1f_adler32_hw_routine():
         [sym("ret"), 0]
     ]
 
-# Lazy cached media checksum hardware feature flags: bit 0 = probed, bit 1 = PCLMULQDQ/PMULL IEEE CRC-32,
-# bit 2 = AVX2/NEON Adler-32, bit 3 = SSSE3 Adler-32. Honors ALIEN_NO_HW_MEDIA=1.
+# Lazy cached media hardware feature flags: on native targets bit 0 = probed, bit 1 = PCLMULQDQ/PMULL CRC-32,
+# bit 2 = AVX2/NEON Adler-32/R4, bit 3 = SSSE3 Adler-32/R4 (honors ALIEN_NO_HW_MEDIA=1). On wasm32 returns
+# rt_media_hw_probe(0): 1 when SIMD128 R4 leaves are enabled (default), 0 under --wasm-no-simd.
 def xa_air_rt_w1f_media_hw_flags_routine():
     return [
         sym("routine"),
@@ -1343,7 +1344,7 @@ def xa_air_rt_w1f_media_hw_flags_routine():
         [sym("attrs"), sym("noguard")],
         [
             sym("impl"),
-            [sym("wasm32"), [sym("ret"), 1]],
+            [sym("wasm32"), [sym("ret"), [sym("call"), "rt_media_hw_probe", 0]]],
             [sym("windows"), [sym("ret"), 1]],
             [sym("apple"), [sym("ret"), [sym("if"), [sym("=="), [sym("arch-id")], 1], 7, 1]]],
             [
@@ -3848,7 +3849,22 @@ def xa_air_rt_w1f_u8_byte_op_routine():
                             [[sym("done"), sym("i64"), 0]],
                             [
                                 sym("impl"),
-                                [sym("wasm32"), [sym("progn")]],
+                                [
+                                    sym("wasm32"),
+                                    [
+                                        sym("if"),
+                                        [
+                                            sym("and"),
+                                            [sym(">="), sym("cnt"), 16],
+                                            [sym("!="), [sym("and"), [sym("call"), "rt_w1f_media_hw_flags"], 1], 0]
+                                        ],
+                                        [
+                                            sym("progn"),
+                                            [sym("set!"), sym("done"), [sym("and"), sym("cnt"), -16]],
+                                            [sym("call"), "rt_r4_byte_op_hw", sym("op"), sym("dp"), sym("ap"), sym("bp"), sym("done"), 1]
+                                        ]
+                                    ]
+                                ],
                                 [sym("windows"), [sym("progn")]],
                                 [
                                     sym("aarch64"),
@@ -4440,7 +4456,22 @@ def xa_air_rt_w1f_u8_swizzle4_routine():
                     ],
                     [
                         sym("impl"),
-                        [sym("wasm32"), [sym("progn")]],
+                        [
+                            sym("wasm32"),
+                            [
+                                sym("if"),
+                                [
+                                    sym("and"),
+                                    [sym(">="), sym("cnt"), 4],
+                                    [sym("!="), [sym("and"), [sym("call"), "rt_w1f_media_hw_flags"], 1], 0]
+                                ],
+                                [
+                                    sym("progn"),
+                                    [sym("set!"), sym("done"), [sym("and"), sym("cnt"), -4]],
+                                    [sym("call"), "rt_r4_swizzle4_hw", sym("dp"), sym("sp"), sym("perm"), sym("done"), 1]
+                                ]
+                            ]
+                        ],
                         [sym("windows"), [sym("progn")]],
                         [
                             sym("aarch64"),
@@ -4782,7 +4813,22 @@ def xa_air_rt_w1f_u8_deinterleave_routine():
                     ],
                     [
                         sym("impl"),
-                        [sym("wasm32"), [sym("progn")]],
+                        [
+                            sym("wasm32"),
+                            [
+                                sym("if"),
+                                [
+                                    sym("and"),
+                                    [sym(">="), sym("cnt"), 16],
+                                    [sym("!="), [sym("and"), [sym("call"), "rt_w1f_media_hw_flags"], 1], 0]
+                                ],
+                                [
+                                    sym("progn"),
+                                    [sym("set!"), sym("done"), [sym("and"), sym("cnt"), -16]],
+                                    [sym("call"), "rt_r4_deinterleave_hw", sym("dp"), sym("dstr"), sym("sp"), sym("ch"), sym("done"), 1]
+                                ]
+                            ]
+                        ],
                         [sym("windows"), [sym("progn")]],
                         [
                             sym("aarch64"),
@@ -5017,7 +5063,22 @@ def xa_air_rt_w1f_u8_interleave_routine():
                     ],
                     [
                         sym("impl"),
-                        [sym("wasm32"), [sym("progn")]],
+                        [
+                            sym("wasm32"),
+                            [
+                                sym("if"),
+                                [
+                                    sym("and"),
+                                    [sym(">="), sym("cnt"), 16],
+                                    [sym("!="), [sym("and"), [sym("call"), "rt_w1f_media_hw_flags"], 1], 0]
+                                ],
+                                [
+                                    sym("progn"),
+                                    [sym("set!"), sym("done"), [sym("and"), sym("cnt"), -16]],
+                                    [sym("call"), "rt_r4_interleave_hw", sym("dp"), sym("sp"), sym("sstr"), sym("ch"), sym("done"), 1]
+                                ]
+                            ]
+                        ],
                         [sym("windows"), [sym("progn")]],
                         [
                             sym("aarch64"),
@@ -5588,7 +5649,22 @@ def xa_air_rt_w1f_u8_macc_routine():
                         ],
                         [
                             sym("impl"),
-                            [sym("wasm32"), [sym("progn")]],
+                            [
+                                sym("wasm32"),
+                                [
+                                    sym("if"),
+                                    [
+                                        sym("and"),
+                                        [sym(">="), sym("hw_done"), 16],
+                                        [sym("!="), [sym("and"), [sym("call"), "rt_w1f_media_hw_flags"], 1], 0]
+                                    ],
+                                    [
+                                        sym("progn"),
+                                        [sym("set!"), sym("done"), sym("hw_done")],
+                                        [sym("call"), "rt_r4_macc_u8_hw", sym("dp"), sym("ptrs"), sym("p2"), sym("done"), 1]
+                                    ]
+                                ]
+                            ],
                             [sym("windows"), [sym("progn")]],
                             [
                                 sym("aarch64"),
@@ -6119,7 +6195,31 @@ def xa_air_rt_w1f_resample_h_routine():
                         ],
                         [
                             sym("impl"),
-                            [sym("wasm32"), [sym("progn")]],
+                            [
+                                sym("wasm32"),
+                                [
+                                    sym("if"),
+                                    [
+                                        sym("and"),
+                                        [sym("=="), sym("ch"), 4],
+                                        [sym("!="), [sym("and"), [sym("call"), "rt_w1f_media_hw_flags"], 1], 0]
+                                    ],
+                                    [
+                                        sym("progn"),
+                                        [
+                                            sym("call"),
+                                            "rt_r4_resample_h_hw",
+                                            sym("dp"),
+                                            sym("sp"),
+                                            sym("ip2"),
+                                            sym("wp2"),
+                                            sym("op2"),
+                                            sym("pp2")
+                                        ],
+                                        [sym("set!"), sym("ran_hw"), 1]
+                                    ]
+                                ]
+                            ],
                             [sym("windows"), [sym("progn")]],
                             [
                                 sym("portable"),
@@ -6696,7 +6796,18 @@ def xa_air_rt_w1f_resample_v16_routine():
                             ],
                             [
                                 sym("impl"),
-                                [sym("wasm32"), [sym("progn")]],
+                                [
+                                    sym("wasm32"),
+                                    [
+                                        sym("if"),
+                                        [
+                                            sym("and"),
+                                            [sym(">="), sym("re"), 4],
+                                            [sym("!="), [sym("and"), [sym("call"), "rt_w1f_media_hw_flags"], 1], 0]
+                                        ],
+                                        [sym("set!"), sym("use_hw"), 1]
+                                    ]
+                                ],
                                 [sym("windows"), [sym("progn")]],
                                 [
                                     sym("portable"),

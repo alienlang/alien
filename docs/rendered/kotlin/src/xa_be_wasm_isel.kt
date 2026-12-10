@@ -4369,30 +4369,35 @@ fun xaBeWasmEmitBody(fn: Any?, fx: Any?, mc: Any?): Any? {
 // under --wasm-no-simd they strip to 128-bit, scalarize 128-bit copies, and reject any remaining v128 value.
 fun xaBeWasmCompileFn(fn00: Any?, dm: Any?, flm: Any?, rtP: Any?, mc: Any?): Any? {
     val ns = xaBeWasmO(mc, "no-simd")
-    val fn0 = if (ns != null) xaAirOptLvAvx2StripFn(fn00) else xaBeWasmW256Fn(fn00, mc)
-    val fn1 = if (ns != null) xaBeWasmNosimdFn(fn0) else fn0
-    val fn = xaBeWasmPruneFn(fn1)
-    val nm = xaAirFnName(fn)
-    val pv = xaBeWasmParamVts(xaAirFnParams(fn), null)
-    val msg = xaBeWasmFnUnsup(fn, mc)
-    when {
-        msg != null -> {
-            error("unsupported on wasm32: " + msg + " in " + nm.toString())
-        }
-        else -> {
-            val fx = xaBeWasmMkFx(fn, dm, flm, rtP, mc)
-            run {
-                if (ns != null &&
-                    (xaAirVInListP(123L, pv) != null ||
-                        xaAirVInListP(123L, fx["res"]) != null ||
-                        xaAirVInListP(123L, fx["ltypes"]) != null)) {
-                    error("unsupported on wasm32 with --wasm-no-simd: v128 value in " + nm.toString())
-                } else {
-                    true
-                }
+    val leaf = if (rtP != null) xaBeWasmMediaLeafRec(xaAirFnName(fn00), ns) else null
+    if (leaf != null) {
+        return Pair(leaf, mc)
+    } else {
+        val fn0 = if (ns != null) xaAirOptLvAvx2StripFn(fn00) else xaBeWasmW256Fn(fn00, mc)
+        val fn1 = if (ns != null) xaBeWasmNosimdFn(fn0) else fn0
+        val fn = xaBeWasmPruneFn(fn1)
+        val nm = xaAirFnName(fn)
+        val pv = xaBeWasmParamVts(xaAirFnParams(fn), null)
+        val msg = xaBeWasmFnUnsup(fn, mc)
+        when {
+            msg != null -> {
+                error("unsupported on wasm32: " + msg + " in " + nm.toString())
             }
-            val r = xaBeWasmEmitBody(fn, fx, mc)
-            return Pair(listOf(nm, pv, fx["res"], reverse(fx["ltypes"]), r.first), r.second)
+            else -> {
+                val fx = xaBeWasmMkFx(fn, dm, flm, rtP, mc)
+                run {
+                    if (ns != null &&
+                        (xaAirVInListP(123L, pv) != null ||
+                            xaAirVInListP(123L, fx["res"]) != null ||
+                            xaAirVInListP(123L, fx["ltypes"]) != null)) {
+                        error("unsupported on wasm32 with --wasm-no-simd: v128 value in " + nm.toString())
+                    } else {
+                        true
+                    }
+                }
+                val r = xaBeWasmEmitBody(fn, fx, mc)
+                return Pair(listOf(nm, pv, fx["res"], reverse(fx["ltypes"]), r.first), r.second)
+            }
         }
     }
 }

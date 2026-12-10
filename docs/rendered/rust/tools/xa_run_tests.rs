@@ -1693,6 +1693,7 @@ pub fn xrt_compiler_modules() -> Val {
         "src/xa_be_wasm_vec.aln",
         "src/xa_be_wasm_diet.aln",
         "src/xa_be_wasm_cfg.aln",
+        "src/xa_be_wasm_media_leaf.aln",
         "src/xa_comp_mac.aln",
         "src/xa_comp_mac_struct.aln",
         "src/xa_comp_newtype.aln",
