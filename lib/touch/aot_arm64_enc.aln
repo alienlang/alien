@@ -11,7 +11,7 @@
           ins-add-reg ins-sub-reg ins-adds-reg ins-subs-reg ins-add-ext ins-sub-ext
           ins-and-reg ins-orr-reg ins-orr-lsl ins-eor-reg
           ins-and-7 ins-and-1 ins-and-not7 ins-and-lowbits ins-tst-7 ins-tst-w-7 ins-tst-6
-          ins-lsl3 ins-asr3 ins-lsr3 ins-lsr4 ins-lsl5 ins-asr5 ins-lsl-imm ins-asr61
+          ins-lsl3 ins-asr3 ins-lsr3 ins-lsr4 ins-lsl5 ins-asr5 ins-lsr5 ins-lsl-imm ins-lsr-imm ins-asr61
           ins-asr-imm ins-sub-asr63 ins-lsrv-w
           ins-mul ins-smulh ins-sdiv ins-udiv ins-msub ins-negs
           ins-cmp-reg ins-cmp-imm ins-cmp-asr63 ins-ccmp-imm ins-cset ins-csel ins-cneg
@@ -162,12 +162,15 @@
   (def ins-lsr4 ((rd i64) (rn i64)) -> i64
     (fxor 3544513536 (fxor (fxshl rn 5) rd)))
 
-  ;; LSL Xd, Xn, #5 (UBFM Xd, Xn, #59, #58) & ASR Xd, Xn, #5 (SBFM Xd, Xn, #5, #63).
+  ;; LSL Xd, Xn, #5 (UBFM Xd, Xn, #59, #58), ASR Xd, Xn, #5, and LSR Xd, Xn, #5.
   (def ins-lsl5 ((rd i64) (rn i64)) -> i64
     (fxor 3548112896 (fxor (fxshl rn 5) rd)))
 
   (def ins-asr5 ((rd i64) (rn i64)) -> i64
     (fxor 2470837248 (fxor (fxshl rn 5) rd)))
+
+  (def ins-lsr5 ((rd i64) (rn i64)) -> i64
+    (fxor 3544579072 (fxor (fxshl rn 5) rd)))
 
   ;; LSL Xd, Xn, #sh (UBFM Xd, Xn, #(64-sh), #(63-sh)) for 1<=sh<=63.
   (def ins-lsl-imm ((rd i64) (rn i64) (sh i64)) -> i64
@@ -175,6 +178,10 @@
           (fxor (fxshl (fxand (- 64 sh) 63) 16)
                 (fxor (fxshl (fxand (- 63 sh) 63) 10)
                       (fxor (fxshl rn 5) rd)))))
+
+  ;; LSR Xd, Xn, #sh (UBFM Xd, Xn, #sh, #63) for 0<=sh<=63.
+  (def ins-lsr-imm ((rd i64) (rn i64) (sh i64)) -> i64
+    (fxor 3544251392 (fxor (fxshl (fxand sh 63) 16) (fxor (fxshl rn 5) rd))))
 
   ;; ASR Xd, Xn, #sh extracts the signed quotient from a high product.
   (def ins-asr-imm ((rd i64) (rn i64) (sh i64)) -> i64
