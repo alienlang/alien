@@ -170,25 +170,32 @@ func xaDwoSplitXdbgBundle(_ bundle: Any?) -> Any? {
     }
 }
 
-/// Parameter DIEs with optional `.debug_loc` relocations (`elf-rel` true for ELF64, nil for Mach-O 64): `(bytes . rels)`.
-func xaDwoParamDies(_ ps: Any?, _ tyVal: Any?, _ pos: Any?, _ elfRel: Any?, _ acc: Any?, _ rel: Any?) -> Any? {
+/// Parameter DIEs with `DW_FORM_strp` and optional `.debug_loc` / `.debug_str` relocations (`elf-rel` true for
+/// ELF64/COFF, nil for Mach-O 64): returns `#(bytes st1 rels1)`.
+func xaDwoParamDies(_ ps: Any?, _ tyMap: Any?, _ pos: Any?, _ elfRel: Any?, _ st: Any?, _ acc: Any?, _ rel: Any?) -> Any? {
     if ps == nil {
-        return (xaDwJoin(reverse(acc)), rel)
+        return [xaDwJoin(reverse(acc)), st, rel]
     } else {
         let p = ps.0
-        let hasLoc = p.1 != nil
-        let die = (hasLoc != nil ? xaDwJoin([xaDwU8(5), xaDwCstr(p.0), xaDwU32(tyVal), xaDwU32(p.1)]) : xaDwJoin([xaDwU8(6), xaDwCstr(p.0), xaDwU32(tyVal)]))
-        let rel1 = ((elfRel != nil && hasLoc != nil) ? ([pos + (Int64(die.count) - 4), 10, "loc", p.1], rel) : rel)
-        return xaDwoParamDies(ps.1, tyVal, pos + Int64(die.count), elfRel, (die, acc), rel1)
+        let sr = xaDwStrtabAdd(p.0, st)
+        let ty = xaDwParamTy(p, tyMap)
+        let lo = xaDwParamLoc(p)
+        let hasLoc = lo != nil
+        let die = (hasLoc != nil ? xaDwJoin([xaDwU8(5), xaDwU32(sr.0), xaDwU32(ty), xaDwU32(lo)]) : xaDwJoin([xaDwU8(6), xaDwU32(sr.0), xaDwU32(ty)]))
+        let rel0 = (elfRel != nil ? ([pos + 1, 10, "str", sr.0], rel) : rel)
+        let rel1 = ((elfRel != nil && hasLoc != nil) ? ([pos + 9, 10, "loc", lo], rel0) : rel0)
+        return xaDwoParamDies(ps.1, tyMap, pos + Int64(die.count), elfRel, sr.1, (die, acc), rel1)
     }
 }
 
-/// Local variable DIEs with optional `.debug_loc` and `DW_TAG_lexical_block` `low_pc` relocations: `(bytes . rels)`.
-func xaDwoVarDies(_ vs: Any?, _ tyMap: Any?, _ pos: Any?, _ elfRel: Any?, _ mrel1: Any?, _ acc: Any?, _ rel: Any?) -> Any? {
+/// Local variable DIEs with `DW_FORM_strp`, optional `.debug_loc`, `.debug_str`, and `DW_TAG_lexical_block`
+/// `low_pc` relocations: returns `#(bytes st1 rels1)`.
+func xaDwoVarDies(_ vs: Any?, _ tyMap: Any?, _ pos: Any?, _ elfRel: Any?, _ mrel1: Any?, _ st: Any?, _ acc: Any?, _ rel: Any?) -> Any? {
     if vs == nil {
-        return (xaDwJoin(reverse(acc)), rel)
+        return [xaDwJoin(reverse(acc)), st, rel]
     } else {
         let v = vs.0
+        let sr = xaDwStrtabAdd(v[0], st)
         let ty0 = tyMap[v[3]]
         let ty = (numberp(ty0) ? ty0 : tyMap["val"])
         let file = (v[1] > 0 ? v[1] : 1)
@@ -199,7 +206,7 @@ func xaDwoVarDies(_ vs: Any?, _ tyMap: Any?, _ pos: Any?, _ elfRel: Any?, _ mrel
                 return xaDwJoin(
                     [
                         xaDwU8(9),
-                        xaDwCstr(v[0]),
+                        xaDwU32(sr.0),
                         xaDwUleb(file),
                         xaDwUleb(line),
                         xaDwU32(ty),
@@ -208,15 +215,16 @@ func xaDwoVarDies(_ vs: Any?, _ tyMap: Any?, _ pos: Any?, _ elfRel: Any?, _ mrel
                     ]
                 )
             } else {
-                return xaDwJoin([xaDwU8(8), xaDwCstr(v[0]), xaDwUleb(file), xaDwUleb(line), xaDwU32(ty), xaDwU32(v[4])])
+                return xaDwJoin([xaDwU8(8), xaDwU32(sr.0), xaDwUleb(file), xaDwUleb(line), xaDwU32(ty), xaDwU32(v[4])])
             }
         }())
         let blkP = (Int64(v.count) > 8 && v[6] != nil)
         let vpos = (blkP != nil ? pos + 13 : pos)
         let die = (blkP != nil ? xaDwJoin([xaDwU8(13), xaDwU64(v[7]), xaDwU32(v[8] - v[7]), vdie, xaDwU8(0)]) : vdie)
         let rel0 = (blkP != nil ? ((mrel1 == nil ? [pos + 1, 1, "text", v[7]] : (pos + 1, mrel1)), rel) : rel)
-        let rel1 = ((elfRel != nil && !stringp(expr)) ? ([vpos + (Int64(vdie.count) - 4), 10, "loc", v[4]], rel0) : rel0)
-        return xaDwoVarDies(vs.1, tyMap, pos + Int64(die.count), elfRel, mrel1, (die, acc), rel1)
+        let rel1 = (elfRel != nil ? ([vpos + 1, 10, "str", sr.0], rel0) : rel0)
+        let rel2 = ((elfRel != nil && !stringp(expr)) ? ([vpos + (Int64(vdie.count) - 4), 10, "loc", v[4]], rel1) : rel1)
+        return xaDwoVarDies(vs.1, tyMap, pos + Int64(die.count), elfRel, mrel1, sr.1, (die, acc), rel2)
     }
 }
 
@@ -259,27 +267,43 @@ func xaDwoInlDies(_ nodes: Any?, _ absMap: Any?, _ pos: Any?, _ mrel1: Any?, _ a
     }
 }
 
-/// Subprogram DIEs of the records from DIE offset `pos` with optional children (`pm`, `vm`, `inlm`): `(bytes-list . relocs)`.
-func xaDwoDies(_ fs: Any?, _ pm: Any?, _ vm: Any?, _ inlm: Any?, _ tyMap: Any?, _ absMap: Any?, _ pos: Any?, _ mrel1: Any?, _ parts: Any?, _ rel: Any?) -> Any? {
+/// Subprogram DIEs of the records from DIE offset `pos` with optional children (`pm`, `vm`, `inlm`), threading
+/// `.debug_str` builder `st`: returns `#(bytes-list st1 rels1)`.
+func xaDwoDies(_ fs: Any?, _ pm: Any?, _ vm: Any?, _ inlm: Any?, _ tyMap: Any?, _ absMap: Any?, _ pos: Any?, _ mrel1: Any?, _ st: Any?, _ parts: Any?, _ rel: Any?) -> Any? {
     if fs == nil {
-        return (reverse(parts), rel)
+        return [reverse(parts), st, rel]
     } else {
         let f = fs.0
+        let elfRel = mrel1 == nil
         let hasLine = f[5] > 0
         let ps = ((hasLine != nil && mapp(pm)) ? pm[f[0]] : nil)
         let vs = ((hasLine != nil && mapp(vm)) ? vm[f[0]] : nil)
         let inls = ((hasLine != nil && mapp(inlm)) ? inlm[f[0]] : nil)
-        let lp = (2 + Int64(f[2].count)) + ((hasLine != nil ? Int64(xaDwUleb(f[4]).count) + Int64(xaDwUleb(f[5]).count) : 0))
-        let r0 = ((mrel1 == nil ? [pos + lp, 1, "text", f[0]] : (pos + lp, mrel1)), rel)
+        let lp = 5 + ((hasLine != nil ? Int64(xaDwUleb(f[4]).count) + Int64(xaDwUleb(f[5]).count) : 0))
+        let r0 = ((elfRel != nil ? [pos + lp, 1, "text", f[0]] : (pos + lp, mrel1)), rel)
         if (ps == nil && vs == nil && inls == nil) {
-            let die = xaDwSubprogramDie(f)
-            return xaDwoDies(fs.1, pm, vm, inlm, tyMap, absMap, pos + Int64(die.count), mrel1, (die, parts), r0)
+            let dr = xaDwSubprogramDie(f, st)
+            let die = dr.0
+            let r1 = (elfRel != nil ? ([pos + 1, 10, "str", xaDwoRd(die, 1, 4)], r0) : r0)
+            return xaDwoDies(
+                fs.1,
+                pm,
+                vm,
+                inlm,
+                tyMap,
+                absMap,
+                pos + Int64(die.count),
+                mrel1,
+                dr.1,
+                (die, parts),
+                r1
+            )
         } else {
-            let elfRel = mrel1 == nil
+            let sr = xaDwStrtabAdd(f[2], st)
             let hdr = xaDwJoin(
                 [
                     xaDwU8(4),
-                    xaDwCstr(f[2]),
+                    xaDwU32(sr.0),
                     xaDwUleb(f[4]),
                     xaDwUleb(f[5]),
                     xaDwU64(f[0]),
@@ -288,72 +312,103 @@ func xaDwoDies(_ fs: Any?, _ pm: Any?, _ vm: Any?, _ inlm: Any?, _ tyMap: Any?, 
                     xaDwU8(156)
                 ]
             )
+            let r1 = (elfRel != nil ? ([pos + 1, 10, "str", sr.0], r0) : r0)
             let p1 = pos + Int64(hdr.count)
-            let pr = (ps == nil ? ("", r0) : xaDwoParamDies(ps, tyMap["val"], p1, elfRel, nil, r0))
-            let p2 = p1 + Int64(pr.0.count)
+            let pr = (ps == nil ? ["", sr.1, r1] : xaDwoParamDies(ps, tyMap, p1, elfRel, sr.1, nil, r1))
+            let p2 = p1 + Int64(pr[0].count)
             let vs1 = (vs == nil ? nil : xaDwFilterVarBlocks(vs, xaDwInlRanges(inls, nil), nil))
-            let vr = (vs1 == nil ? ("", pr.1) : xaDwoVarDies(vs1, tyMap, p2, elfRel, mrel1, nil, pr.1))
-            let p3 = p2 + Int64(vr.0.count)
-            let ir = (inls == nil ? ("", vr.1) : xaDwoInlDies(inls, absMap, p3, mrel1, nil, vr.1))
-            let die = xaDwJoin([hdr, pr.0, vr.0, ir.0, xaDwU8(0)])
-            return xaDwoDies(fs.1, pm, vm, inlm, tyMap, absMap, pos + Int64(die.count), mrel1, (die, parts), ir.1)
+            let vr = (vs1 == nil ? ["", pr[1], pr[2]] : xaDwoVarDies(vs1, tyMap, p2, elfRel, mrel1, pr[1], nil, pr[2]))
+            let p3 = p2 + Int64(vr[0].count)
+            let ir = (inls == nil ? ("", vr[2]) : xaDwoInlDies(inls, absMap, p3, mrel1, nil, vr[2]))
+            let die = xaDwJoin([hdr, pr[0], vr[0], ir.0, xaDwU8(0)])
+            return xaDwoDies(
+                fs.1,
+                pm,
+                vm,
+                inlm,
+                tyMap,
+                absMap,
+                pos + Int64(die.count),
+                mrel1,
+                vr[1],
+                (die, parts),
+                ir.1
+            )
         }
     }
 }
 
-/// One compile unit at `.debug_info` offset `base`: `(bytes . relocs)`, with relocations for the abbreviation offset,
-/// the CU base address, the range list, the line program, and optional params/locals/inlines (`uext`).
-func xaDwoCuInfo(_ fs: Any?, _ name: Any?, _ compDir: Any?, _ rangesOff: Any?, _ lineOff: Any?, _ base: Any?, _ uext: Any?) -> Any? {
-    let pre = xaDwJoin([xaDwU8(1), xaDwCstr(xaDwProducer()), xaDwU16(xaDwLang()), xaDwCstr(name), xaDwCstr(compDir)])
-    let lowpc = (base + 11) + Int64(pre.count)
-    let cu = xaDwJoin([pre, xaDwU64(0), xaDwU32(rangesOff), xaDwU32(lineOff)])
+/// One compile unit at `.debug_info` offset `base`, threading `.debug_str` builder `st`: returns `#(bytes st1 relocs)`,
+/// with relocations for the abbreviation offset, CU strings, CU base address, range list, line program, and optional
+/// params/locals/inlines/structs (`uext`).
+func xaDwoCuInfo(_ fs: Any?, _ name: Any?, _ compDir: Any?, _ rangesOff: Any?, _ lineOff: Any?, _ base: Any?, _ uext: Any?, _ st: Any?) -> Any? {
+    let sp0 = xaDwStrtabAdd(xaDwProducer(), st)
+    let sp1 = xaDwStrtabAdd(name, sp0.1)
+    let sp2 = xaDwStrtabAdd(compDir, sp1.1)
+    let cuBase = base + 11
+    let lowpc = cuBase + 15
+    let cu = xaDwJoin(
+        [
+            xaDwU8(1),
+            xaDwU32(sp0.0),
+            xaDwU16(xaDwLang()),
+            xaDwU32(sp1.0),
+            xaDwU32(sp2.0),
+            xaDwU64(0),
+            xaDwU32(rangesOff),
+            xaDwU32(lineOff)
+        ]
+    )
     let pm = (vecp(uext) ? uext[0] : nil)
     let vm = (vecp(uext) ? uext[1] : nil)
     let inlm = (vecp(uext) ? uext[2] : nil)
     let lmap = (vecp(uext) ? uext[3] : nil)
-    let off0 = (base + 11) + Int64(cu.count)
+    let structs = ((vecp(uext) && Int64(uext.count) > 6) ? uext[6] : nil)
+    let off0 = cuBase + Int64(cu.count)
     let cuOff0 = 11 + Int64(cu.count)
-    let needBt = ((mapp(pm) && Int64(pm.count) > 0) || (mapp(vm) && Int64(vm.count) > 0))
-    let bt = (needBt != nil ? xaDwBaseTypes(cuOff0) : ("", [:]))
-    let cuOff1 = cuOff0 + Int64(bt.0.count)
+    let needBt = (structs != nil || (mapp(pm) && Int64(pm.count) > 0) || (mapp(vm) && Int64(vm.count) > 0))
+    let bt = (needBt != nil ? xaDwBaseTypesSt(cuOff0, off0, sp2.1, true, nil) : ["", [:], sp2.1, nil])
+    let btLen = Int64(bt[0].count)
+    let cuOff1 = cuOff0 + btLen
+    let off1 = off0 + btLen
+    let stTy = (structs == nil ? ["", bt[1], bt[2], bt[3]] : xaDwStructTypesSt(structs, bt[1], cuOff1, off1, 8, bt[2], true, bt[3], nil))
+    let stLen = Int64(stTy[0].count)
+    let cuOff2 = cuOff1 + stLen
+    let off2 = off1 + stLen
     let callees = ((mapp(inlm) && Int64(inlm.count) > 0) ? xaDwAllInlCallees(xaDwcIsort(mapKeys(inlm)), inlm, [:], nil) : nil)
-    let ab = (callees == nil ? ("", [:]) : xaDwAbstractSubs(callees, lmap, cuOff1, nil, [:]))
-    let dies = xaDwoDies(
-        fs,
-        pm,
-        vm,
-        inlm,
-        bt.1,
-        ab.1,
-        off0 + (Int64(bt.0.count) + Int64(ab.0.count)),
-        nil,
-        nil,
-        nil
-    )
-    let body = xaDwJoin((cu, (bt.0, (ab.0, append(dies.0, [xaDwU8(0)])))))
+    let ab = (callees == nil ? ["", [:], stTy[2], stTy[3]] : xaDwAbstractSubsSt(callees, lmap, cuOff2, off2, stTy[2], true, stTy[3], nil, [:]))
+    let dies = xaDwoDies(fs, pm, vm, inlm, stTy[1], ab[1], off2 + Int64(ab[0].count), nil, ab[2], nil, ab[3])
+    let body = xaDwJoin((cu, (bt[0], (stTy[0], (ab[0], append(dies[0], [xaDwU8(0)]))))))
     let hdr = xaDwJoin([xaDwU16(4), xaDwU32(0), xaDwU8(8)])
-    return (xaDwJoin([xaDwU32(Int64(hdr.count) + Int64(body.count)), hdr, body]), append(
-        [
-            [base + 6, 10, "abbrev", 0],
-            [lowpc, 1, "text", 0],
-            [lowpc + 8, 10, "ranges", rangesOff],
-            [lowpc + 12, 10, "line", lineOff]
-        ],
-        dies.1
-    ))
+    let headRels = [
+        [base + 6, 10, "abbrev", 0],
+        [cuBase + 1, 10, "str", sp0.0],
+        [cuBase + 7, 10, "str", sp1.0],
+        [cuBase + 11, 10, "str", sp2.0],
+        [lowpc, 1, "text", 0],
+        [lowpc + 8, 10, "ranges", rangesOff],
+        [lowpc + 12, 10, "line", lineOff]
+    ]
+    return [
+        xaDwJoin([xaDwU32(Int64(hdr.count) + Int64(body.count)), hdr, body]),
+        dies[1],
+        append(headRels, dies[2])
+    ]
 }
 
-/// One compile unit at `.debug_info` offset `base` with optional parameter map `pm` (used by COFF DWARF emitter).
+/// One compile unit at `.debug_info` offset `base` with optional parameter map `pm`.
 func xaDwoCuInfoPm(_ fs: Any?, _ name: Any?, _ compDir: Any?, _ rangesOff: Any?, _ lineOff: Any?, _ base: Any?, _ pm: Any?) -> Any? {
-    return xaDwoCuInfo(
+    let r = xaDwoCuInfo(
         fs,
         name,
         compDir,
         rangesOff,
         lineOff,
         base,
-        (pm == nil ? nil : [pm, nil, nil, nil])
+        (pm == nil ? nil : [pm, nil, nil, nil, "", nil, nil]),
+        xaDwStrtabNew()
     )
+    return (r[0], r[2])
 }
 
 /// Line-program rows with relocations: like `xa-dw-line-rows`, tracking byte position `pos` so every sequence
@@ -441,8 +496,17 @@ func xaDwoDebugSections(_ ufs: Any?, _ uss: Any?, _ uext: Any?, _ usrcs: Any?, _
     let uRuns = xaDwoRelRuns(ufs)
     let rRuns = xaDwoRelRuns(rfs)
     let rg1 = xaDwRanges(uRuns, nil)
-    let i1 = xaDwoCuInfo(ufs, (usrcs == nil ? "<unknown>" : usrcs.0), compDir, 0, 0, 0, uext)
-    let i1b = xaDwoBytes(i1)
+    let i1 = xaDwoCuInfo(
+        ufs,
+        (usrcs == nil ? "<unknown>" : usrcs.0),
+        compDir,
+        0,
+        0,
+        0,
+        uext,
+        xaDwStrtabNew()
+    )
+    let i1b = i1[0]
     let i2 = xaDwoCuInfo(
         rfs,
         "<alien-runtime>",
@@ -450,20 +514,23 @@ func xaDwoDebugSections(_ ufs: Any?, _ uss: Any?, _ uext: Any?, _ usrcs: Any?, _
         Int64(rg1.count),
         Int64(l1b.count),
         Int64(i1b.count),
-        nil
+        nil,
+        i1[1]
     )
+    let irels = append(i1[2], i2[2])
     let a1 = xaDwoAranges(xaDwRuns(ufs, 0, nil, nil), 0, 0)
     let a1b = xaDwoBytes(a1)
     let a2 = xaDwoAranges(xaDwRuns(rfs, 0, nil, nil), Int64(i1b.count), Int64(a1b.count))
     return [
-        xaDwoZero(i1b + xaDwoBytes(i2), append(i1.1, i2.1)),
-        append(i1.1, i2.1),
+        xaDwoZero(i1b + i2[0], irels),
+        irels,
         xaDwoZero(l1b + xaDwoBytes(l2), append(l1.1, l2.1)),
         append(l1.1, l2.1),
         rg1 + xaDwRanges(rRuns, nil),
         xaDwoZero(a1b + xaDwoBytes(a2), append(a1.1, a2.1)),
         append(a1.1, a2.1),
-        (vecp(uext) ? uext[4] : "")
+        (vecp(uext) ? uext[4] : ""),
+        xaDwStrtabBytes(i2[1])
     ]
 }
 
@@ -509,7 +576,7 @@ func xaDwoSymIndex(_ i: Any?) -> Any? {
     } else if i < 4 {
         return i + 1
     } else {
-        return i + 7
+        return i + 8
     }
 }
 
@@ -527,8 +594,10 @@ func xaDwoTargetSym(_ k: Any?) -> Any? {
         return 8
     } else if k == "frame" {
         return 9
-    } else {
+    } else if k == "loc" {
         return 10
+    } else {
+        return 11
     }
 }
 
@@ -578,8 +647,8 @@ func xaDwoNewName(_ s: Any?, _ recs: Any?) -> Any? {
 }
 
 /// New `.symtab` and `.strtab`: the null symbol, an STT_FILE symbol named `file`, the three section symbols, the
-/// six debug section symbols, then the object's other symbols (local `xfn_*` functions renamed). Names are
-/// appended to the original `.strtab`.
+/// seven debug section symbols (including `.debug_str`), then the object's other symbols (local `xfn_*` functions
+/// renamed). Names are appended to the original `.strtab`.
 func xaDwoSymtab(_ st: Any?, _ strs: Any?, _ syms: Any?, _ recs: Any?, _ file: Any?) -> Any? {
     let sec = { (shndx) in
         return xaDwJoin([xaDwU32(0), xaDwU8(3), xaDwU8(0), xaDwU16(shndx), xaDwU64(0), xaDwU64(0)])
@@ -595,7 +664,8 @@ func xaDwoSymtab(_ st: Any?, _ strs: Any?, _ syms: Any?, _ recs: Any?, _ file: A
             sec(13),
             sec(15),
             sec(18),
-            sec(20)
+            sec(20),
+            sec(21)
         ]
     )
     let spos = (Int64(strs.count) + Int64(file.count)) + 1
@@ -651,7 +721,7 @@ func xaDwoSections(_ b: Any?, _ hs: Any?, _ names: Any?, _ dw: Any?, _ frames: A
         xaDwoKeep(h(3), ".bss", nil),
         xaDwoKeep(h(4), ".rela.text", xaDwoShiftRela(d(4), 0, nil)),
         xaDwoKeep(h(5), ".rela.data", xaDwoShiftRela(d(5), 0, nil)),
-        xaDwSec(".symtab", 2, 0, 0, 0, 0, 7, h(6)[7] + 7, 8, 24, symtab.0),
+        xaDwSec(".symtab", 2, 0, 0, 0, 0, 7, h(6)[7] + 8, 8, 24, symtab.0),
         xaDwSec(".strtab", 3, 0, 0, 0, 0, 0, 0, 1, 0, symtab.1),
         xaDwSec(".shstrtab", 3, 0, 0, 0, 0, 0, 0, 1, 0, ""),
         xaDwoKeep(h(9), ".note.GNU-stack", ""),
@@ -665,7 +735,8 @@ func xaDwoSections(_ b: Any?, _ hs: Any?, _ names: Any?, _ dw: Any?, _ frames: A
         xaDwSec(".rela.debug_aranges", 4, 64, 0, 0, 0, 6, 16, 8, 24, xaDwoRela(dw[6], nil, a64)),
         xaDwSec(".debug_frame", 1, 0, 0, 0, 0, 0, 0, 8, 0, frames),
         xaDwSec(".rela.debug_frame", 4, 64, 0, 0, 0, 6, 18, 8, 24, xaDwoRela(frel, nil, a64)),
-        xaDwSec(".debug_loc", 1, 0, 0, 0, 0, 0, 0, 1, 0, dw[7])
+        xaDwSec(".debug_loc", 1, 0, 0, 0, 0, 0, 0, 1, 0, dw[7]),
+        xaDwSec(".debug_str", 1, 48, 0, 0, 0, 0, 0, 1, 1, dw[8])
     ]
 }
 
@@ -716,11 +787,15 @@ func xaDwPatchEhdrN(_ h: Any?, _ shoff: Any?, _ shnum: Any?, _ shstrndx: Any?) -
     return xaDwJoin([substring(h, 0, 40), xaDwU64(shoff), substring(h, 48, 60), xaDwU16(shnum), xaDwU16(shstrndx)])
 }
 
-/// Build `uext` (`#(pm vm inlm lmap loc-bytes loc-rels)`) and statement rows `uss` for an object when `extra`
-/// (`#(tbl dctx funs ftypes)`) is provided; returns `(uss . uext)`.
-func xaDwoBuildExtra(_ ufs: Any?, _ text: Any?, _ sc: Any?, _ extra: Any?, _ a64: Any?, _ rel1: Any?) -> Any? {
+/// Build `uext` (`#(pm vm inlm lmap loc-bytes loc-rels structs)`) and statement rows `uss` for an object when
+/// `extra` (`#(tbl dctx funs ftypes)`) is provided; returns `(uss . uext)`.
+func xaDwoBuildExtra(_ ufs: Any?, _ text: Any?, _ sc: Any?, _ extra: Any?, _ a64: Any?, _ rel1: Any?, _ structs: Any?) -> Any? {
     if !vecp(extra) {
-        return (nil, nil)
+        if structs == nil {
+            return (nil, nil)
+        } else {
+            return (nil, [[:], [:], [:], sc[0], "", nil, structs])
+        }
     } else {
         let tbl = extra[0]
         let dctx = extra[1]
@@ -734,7 +809,7 @@ func xaDwoBuildExtra(_ ufs: Any?, _ text: Any?, _ sc: Any?, _ extra: Any?, _ a64
         let jts = (mapp(tbl) ? xaDwlJtAddrs(mapKeys(tbl), tbl, 0, tsz, nil) : nil)
         let inlm = (mapp(tbl) ? xaDwsInlineSpans(tbl, inlMap, ufs, 0, tsz) : [:])
         let va = xaDwlCuAll(ufs, funs, ftypes, text, 0, fnLocs, vstarts, jts, a64, rel1, [:], [:], 0, nil, nil)
-        return (uss, [va[0], va[1], inlm, sc[0], va[2], va[3]])
+        return (uss, [va[0], va[1], inlm, sc[0], va[2], va[3], structs])
     }
 }
 
@@ -789,7 +864,7 @@ func xaDwoAddChecked(_ b: Any?, _ hs: Any?, _ dbg: Any?, _ a64: Any?, _ extra: A
     let frel = xaDwoFrameRel(fr[3], nil)
     let disp = xaDwDisplay(dbg)
     let ufs = xaDwFilterUser(fs, true, nil)
-    let ex = xaDwoBuildExtra(ufs, text, sc, extra, a64, nil)
+    let ex = xaDwoBuildExtra(ufs, text, sc, extra, a64, nil, xaDwScanStructs(usrcs))
     let dw = xaDwoDebugSections(
         ufs,
         ex.0,
@@ -889,16 +964,19 @@ func xaDwoMSymtabLmap(_ syms: Any?, _ m: Any?) -> Any? {
     }
 }
 
-/// One Mach-O compile unit at `__debug_info` offset `base`: `(bytes . relocs)`. Cross-section offsets are in-place;
-/// CU `DW_AT_low_pc` is unrelocated 0 (base 0 for `__debug_ranges` and `__debug_loc`).
-func xaDwoMCuInfo(_ fs: Any?, _ name: Any?, _ compDir: Any?, _ rangesOff: Any?, _ lineOff: Any?, _ base: Any?, _ rel1: Any?, _ uext: Any?) -> Any? {
+/// One Mach-O compile unit at `__debug_info` offset `base`, threading `.debug_str` builder `st`: returns
+/// `#(bytes st1 relocs)`. Cross-section offsets are in-place; CU `DW_AT_low_pc` is unrelocated 0.
+func xaDwoMCuInfo(_ fs: Any?, _ name: Any?, _ compDir: Any?, _ rangesOff: Any?, _ lineOff: Any?, _ base: Any?, _ rel1: Any?, _ uext: Any?, _ st: Any?) -> Any? {
+    let sp0 = xaDwStrtabAdd(xaDwProducer(), st)
+    let sp1 = xaDwStrtabAdd(name, sp0.1)
+    let sp2 = xaDwStrtabAdd(compDir, sp1.1)
     let cu = xaDwJoin(
         [
             xaDwU8(1),
-            xaDwCstr(xaDwProducer()),
+            xaDwU32(sp0.0),
             xaDwU16(xaDwLang()),
-            xaDwCstr(name),
-            xaDwCstr(compDir),
+            xaDwU32(sp1.0),
+            xaDwU32(sp2.0),
             xaDwU64(0),
             xaDwU32(rangesOff),
             xaDwU32(lineOff)
@@ -908,16 +986,31 @@ func xaDwoMCuInfo(_ fs: Any?, _ name: Any?, _ compDir: Any?, _ rangesOff: Any?, 
     let vm = (vecp(uext) ? uext[1] : nil)
     let inlm = (vecp(uext) ? uext[2] : nil)
     let lmap = (vecp(uext) ? uext[3] : nil)
+    let structs = ((vecp(uext) && Int64(uext.count) > 6) ? uext[6] : nil)
     let cuOff0 = 11 + Int64(cu.count)
-    let needBt = ((mapp(pm) && Int64(pm.count) > 0) || (mapp(vm) && Int64(vm.count) > 0))
-    let bt = (needBt != nil ? xaDwBaseTypes(cuOff0) : ("", [:]))
-    let cuOff1 = cuOff0 + Int64(bt.0.count)
+    let needBt = (structs != nil || (mapp(pm) && Int64(pm.count) > 0) || (mapp(vm) && Int64(vm.count) > 0))
+    let bt = (needBt != nil ? xaDwBaseTypesSt(cuOff0, 0, sp2.1, nil, nil) : ["", [:], sp2.1, nil])
+    let cuOff1 = cuOff0 + Int64(bt[0].count)
+    let stTy = (structs == nil ? ["", bt[1], bt[2], nil] : xaDwStructTypesSt(structs, bt[1], cuOff1, 0, 8, bt[2], nil, nil, nil))
+    let cuOff2 = cuOff1 + Int64(stTy[0].count)
     let callees = ((mapp(inlm) && Int64(inlm.count) > 0) ? xaDwAllInlCallees(xaDwcIsort(mapKeys(inlm)), inlm, [:], nil) : nil)
-    let ab = (callees == nil ? ("", [:]) : xaDwAbstractSubs(callees, lmap, cuOff1, nil, [:]))
-    let dies = xaDwoDies(fs, pm, vm, inlm, bt.1, ab.1, base + (cuOff1 + Int64(ab.0.count)), rel1, nil, nil)
-    let body = xaDwJoin((cu, (bt.0, (ab.0, append(dies.0, [xaDwU8(0)])))))
+    let ab = (callees == nil ? ["", [:], stTy[2], nil] : xaDwAbstractSubsSt(callees, lmap, cuOff2, 0, stTy[2], nil, nil, nil, [:]))
+    let dies = xaDwoDies(
+        fs,
+        pm,
+        vm,
+        inlm,
+        stTy[1],
+        ab[1],
+        base + (cuOff2 + Int64(ab[0].count)),
+        rel1,
+        ab[2],
+        nil,
+        nil
+    )
+    let body = xaDwJoin((cu, (bt[0], (stTy[0], (ab[0], append(dies[0], [xaDwU8(0)]))))))
     let hdr = xaDwJoin([xaDwU16(4), xaDwU32(0), xaDwU8(8)])
-    return (xaDwJoin([xaDwU32(Int64(hdr.count) + Int64(body.count)), hdr, body]), dies.1)
+    return [xaDwJoin([xaDwU32(Int64(hdr.count) + Int64(body.count)), hdr, body]), dies[1], dies[2]]
 }
 
 /// Mach-O line-program rows with section-relative `ARM64_RELOC_UNSIGNED` (`rel1`) and optional statement rows `ss`.
@@ -1010,7 +1103,7 @@ func xaDwoMFrameRels(_ locs: Any?, _ rel1: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Build all Mach-O `__DWARF` sections and their `ARM64_RELOC_UNSIGNED` relocation lists:
-/// `#(info info-rel line line-rel ranges ranges-rel aranges aranges-rel loc loc-rel)`.
+/// `#(info info-rel line line-rel ranges ranges-rel aranges aranges-rel loc loc-rel str)`.
 func xaDwoMDebugSections(_ ufs: Any?, _ uss: Any?, _ uext: Any?, _ usrcs: Any?, _ rfs: Any?, _ rsrcs: Any?, _ compDir: Any?, _ rtCompDir: Any?, _ rel1: Any?) -> Any? {
     let l1 = xaDwoMLine(ufs, usrcs, uss, 0, rel1)
     let l1b = xaDwoBytes(l1)
@@ -1020,8 +1113,18 @@ func xaDwoMDebugSections(_ ufs: Any?, _ uss: Any?, _ uext: Any?, _ usrcs: Any?, 
     let rg1 = xaDwoMRanges(uRuns, 0, rel1, nil, nil)
     let rg1b = xaDwoBytes(rg1)
     let rg2 = xaDwoMRanges(rRuns, Int64(rg1b.count), rel1, nil, nil)
-    let i1 = xaDwoMCuInfo(ufs, (usrcs == nil ? "<unknown>" : usrcs.0), compDir, 0, 0, 0, rel1, uext)
-    let i1b = xaDwoBytes(i1)
+    let i1 = xaDwoMCuInfo(
+        ufs,
+        (usrcs == nil ? "<unknown>" : usrcs.0),
+        compDir,
+        0,
+        0,
+        0,
+        rel1,
+        uext,
+        xaDwStrtabNew()
+    )
+    let i1b = i1[0]
     let i2 = xaDwoMCuInfo(
         rfs,
         "<alien-runtime>",
@@ -1030,14 +1133,15 @@ func xaDwoMDebugSections(_ ufs: Any?, _ uss: Any?, _ uext: Any?, _ usrcs: Any?, 
         Int64(l1b.count),
         Int64(i1b.count),
         rel1,
-        nil
+        nil,
+        i1[1]
     )
     let a1 = xaDwoMAranges(uRuns, 0, 0, rel1)
     let a1b = xaDwoBytes(a1)
     let a2 = xaDwoMAranges(rRuns, Int64(i1b.count), Int64(a1b.count), rel1)
     return [
-        i1b + xaDwoBytes(i2),
-        append(i1.1, i2.1),
+        i1b + i2[0],
+        append(i1[2], i2[2]),
         l1b + xaDwoBytes(l2),
         append(l1.1, l2.1),
         rg1b + xaDwoBytes(rg2),
@@ -1045,7 +1149,8 @@ func xaDwoMDebugSections(_ ufs: Any?, _ uss: Any?, _ uext: Any?, _ usrcs: Any?, 
         a1b + xaDwoBytes(a2),
         append(a1.1, a2.1),
         (vecp(uext) ? uext[4] : ""),
-        (vecp(uext) ? uext[5] : nil)
+        (vecp(uext) ? uext[5] : nil),
+        xaDwStrtabBytes(i2[1])
     ]
 }
 
@@ -1130,7 +1235,7 @@ func xaDwoMEncRel(_ rels: Any?) -> Any? {
     return (xaListLen(sorted), xaMachoRelocsStrLoop(sorted, nil, 0, nil))
 }
 
-/// Emit the 1040-byte Mach-O 64 header and load commands (`LC_SEGMENT_64` with 10 sections, `LC_BUILD_VERSION`,
+/// Emit the 1120-byte Mach-O 64 header and load commands (`LC_SEGMENT_64` with 11 sections, `LC_BUILD_VERSION`,
 /// `LC_SYMTAB`, `LC_DYSYMTAB`, 8-byte pad).
 func xaDwoMHeader(_ mhFlags: Any?, _ lcBver: Any?, _ lcDysym: Any?, _ vmsize: Any?, _ filesize: Any?, _ sects: Any?, _ symOff: Any?, _ nsyms: Any?, _ strOff: Any?, _ strSz: Any?) -> Any? {
     let a0 = ({
@@ -1140,22 +1245,22 @@ func xaDwoMHeader(_ mhFlags: Any?, _ lcBver: Any?, _ lcDysym: Any?, _ vmsize: An
         let __th_4 = xaMachoPushU32(0, __th_3)
         let __th_5 = xaMachoPushU32(1, __th_4)
         let __th_6 = xaMachoPushU32(4, __th_5)
-        let __th_7 = xaMachoPushU32(1000, __th_6)
+        let __th_7 = xaMachoPushU32(1080, __th_6)
         let __th_8 = xaMachoPushU32(mhFlags, __th_7)
         return xaMachoPushU32(0, __th_8)
     }())
     let a1 = ({
         let __th_1 = a0
         let __th_2 = xaMachoPushU32(25, __th_1)
-        let __th_3 = xaMachoPushU32(872, __th_2)
+        let __th_3 = xaMachoPushU32(952, __th_2)
         let __th_4 = xaMachoPushFixedStr("", 16, __th_3)
         let __th_5 = xaMachoPushU64(0, __th_4)
         let __th_6 = xaMachoPushU64(vmsize, __th_5)
-        let __th_7 = xaMachoPushU64(1040, __th_6)
+        let __th_7 = xaMachoPushU64(1120, __th_6)
         let __th_8 = xaMachoPushU64(filesize, __th_7)
         let __th_9 = xaMachoPushU32(7, __th_8)
         let __th_10 = xaMachoPushU32(7, __th_9)
-        let __th_11 = xaMachoPushU32(10, __th_10)
+        let __th_11 = xaMachoPushU32(11, __th_10)
         return xaMachoPushU32(0, __th_11)
     }())
     let a2 = xaDwoMPushSects(sects, a1)
@@ -1179,7 +1284,7 @@ func xaDwoMHeader(_ mhFlags: Any?, _ lcBver: Any?, _ lcDysym: Any?, _ vmsize: An
     return bytesConcat([head, lcBver, symcmd, lcDysym, xaDwZeros(8)])
 }
 
-/// Push a list of 10 section descriptors `#(sect seg addr sz off align reloff nreloc flags)` onto byte accumulator `acc`.
+/// Push a list of 11 section descriptors `#(sect seg addr sz off align reloff nreloc flags)` onto byte accumulator `acc`.
 func xaDwoMPushSects(_ sects: Any?, _ acc: Any?) -> Any? {
     if sects == nil {
         return acc
@@ -1192,9 +1297,10 @@ func xaDwoMPushSects(_ sects: Any?, _ acc: Any?) -> Any? {
     }
 }
 
-/// Assemble the rewritten Mach-O 64 object with untouched `__text`/`__data` bytes, 7 `__DWARF` sections, relocations,
-/// renamed `LC_SYMTAB` and `strtab`. `orig` carries `#(mh-flags lc-bver lc-dysym text data bss-addr bss-sz text-pad
-/// data-addr trel-n trel-bytes drel-n drel-bytes)` and `dw` carries the 7 DWARF blobs + 6 encoded reloc pairs.
+/// Assemble the rewritten Mach-O 64 object with untouched `__text`/`__data` bytes, 8 `__DWARF` sections (including
+/// `__debug_str`), relocations, renamed `LC_SYMTAB` and `strtab`. `orig` carries `#(mh-flags lc-bver lc-dysym text
+/// data bss-addr bss-sz text-pad data-addr trel-n trel-bytes drel-n drel-bytes)` and `dw` carries the 8 DWARF blobs
+/// + 6 encoded reloc pairs.
 func xaDwoMAssemble(_ orig: Any?, _ dw: Any?, _ symList: Any?) -> Any? {
     let text = orig[3]
     let data = orig[4]
@@ -1202,7 +1308,7 @@ func xaDwoMAssemble(_ orig: Any?, _ dw: Any?, _ symList: Any?) -> Any? {
     let dataSz = Int64(data.count)
     let dataAddr = orig[8]
     let textPad = orig[7]
-    let dataOff = 1040 + dataAddr
+    let dataOff = 1120 + dataAddr
     let bssAddr = orig[5]
     let bssSz = orig[6]
     let ab = dw[0]
@@ -1212,10 +1318,11 @@ func xaDwoMAssemble(_ orig: Any?, _ dw: Any?, _ symList: Any?) -> Any? {
     let ar = dw[4]
     let fr = dw[5]
     let lc = dw[6]
+    let dstr = dw[13]
     let afterData = dataOff + dataSz
     let d0Off = xaMachoAlignUp(afterData, 8)
     let d0Pad = d0Off - afterData
-    let d0Addr = d0Off - 1040
+    let d0Addr = d0Off - 1120
     let abOff = d0Off
     let abAddr = d0Addr
     let inOff = abOff + Int64(ab.count)
@@ -1233,12 +1340,14 @@ func xaDwoMAssemble(_ orig: Any?, _ dw: Any?, _ symList: Any?) -> Any? {
     let frAddr = xaMachoAlignUp(arEndAddr, 8)
     let lcOff = frOff + Int64(fr.count)
     let lcAddr = frAddr + Int64(fr.count)
-    let lcEndOff = lcOff + Int64(lc.count)
-    let newBssAddr = xaMachoAlignUp(lcAddr + Int64(lc.count), 16)
+    let dsOff = lcOff + Int64(lc.count)
+    let dsAddr = lcAddr + Int64(lc.count)
+    let dsEndOff = dsOff + Int64(dstr.count)
+    let newBssAddr = xaMachoAlignUp(dsAddr + Int64(dstr.count), 16)
     let vmsize = newBssAddr + bssSz
-    let filesize = lcEndOff - 1040
-    let rel0 = xaMachoAlignUp(lcEndOff, 8)
-    let rel0Pad = rel0 - lcEndOff
+    let filesize = dsEndOff - 1120
+    let rel0 = xaMachoAlignUp(dsEndOff, 8)
+    let rel0Pad = rel0 - dsEndOff
     let tn = orig[9]
     let tb = orig[10]
     let dn = orig[11]
@@ -1272,7 +1381,7 @@ func xaDwoMAssemble(_ orig: Any?, _ dw: Any?, _ symList: Any?) -> Any? {
     let strOff = symOff + (nsyms * 16)
     let stRes = xaMachoBuildStrtab(symList2, 1, [bytesByte(0)], nil)
     let sects = [
-        ["__text", "__TEXT", 0, textSz, 1040, 4, trelOff, tn, 2147484672],
+        ["__text", "__TEXT", 0, textSz, 1120, 4, trelOff, tn, 2147484672],
         ["__data", "__DATA", dataAddr, dataSz, dataOff, 4, drelOff, dn, 0],
         ["__bss", "__DATA", newBssAddr, bssSz, 0, 4, 0, 0, 1],
         ["__debug_abbrev", "__DWARF", abAddr, Int64(ab.count), abOff, 0, 0, 0, 33554432],
@@ -1281,7 +1390,8 @@ func xaDwoMAssemble(_ orig: Any?, _ dw: Any?, _ symList: Any?) -> Any? {
         ["__debug_ranges", "__DWARF", rgAddr, Int64(rg.count), rgOff, 0, rgrelOff, rgR.0, 33554432],
         ["__debug_aranges", "__DWARF", arAddr, Int64(ar.count), arOff, 0, arelOff, arR.0, 33554432],
         ["__debug_frame", "__DWARF", frAddr, Int64(fr.count), frOff, 3, frelOff, frR.0, 33554432],
-        ["__debug_loc", "__DWARF", lcAddr, Int64(lc.count), lcOff, 0, lcrelOff, lcR.0, 33554432]
+        ["__debug_loc", "__DWARF", lcAddr, Int64(lc.count), lcOff, 0, lcrelOff, lcR.0, 33554432],
+        ["__debug_str", "__DWARF", dsAddr, Int64(dstr.count), dsOff, 0, 0, 0, 33554432]
     ]
     let hdr = xaDwoMHeader(
         orig[0],
@@ -1310,6 +1420,7 @@ func xaDwoMAssemble(_ orig: Any?, _ dw: Any?, _ symList: Any?) -> Any? {
             xaDwZeros(frPad),
             fr,
             lc,
+            dstr,
             xaDwZeros(rel0Pad),
             tb,
             db,
@@ -1373,7 +1484,7 @@ func xaDwarfObjMachoAddExt(_ b: Any?, _ dbg: Any?, _ symInfo: Any?, _ extra: Any
         let frels = xaDwoMFrameRels(fr0[3], rel1, nil)
         let disp = xaDwDisplay(dbg)
         let ufs = xaDwFilterUser(fs, true, nil)
-        let ex = xaDwoBuildExtra(ufs, text, sc, extra, true, rel1)
+        let ex = xaDwoBuildExtra(ufs, text, sc, extra, true, rel1, xaDwScanStructs(usrcs))
         let dw0 = xaDwoMDebugSections(
             ufs,
             ex.0,
@@ -1430,7 +1541,8 @@ func xaDwarfObjMachoAddExt(_ b: Any?, _ dbg: Any?, _ symInfo: Any?, _ extra: Any
             xaDwoMEncRel(dw0[5]),
             xaDwoMEncRel(dw0[7]),
             xaDwoMEncRel(frels),
-            xaDwoMEncRel(dw0[9])
+            xaDwoMEncRel(dw0[9]),
+            dw0[10]
         ]
         return xaDwoMAssemble(orig, dw, symList)
     }
@@ -1496,14 +1608,19 @@ func xaDwarfObjAddFile(_ path: Any?, _ dbg: Any?) -> Any? {
     return 0
 }
 
-/// After `xa-compile-air-obj-cli` wrote `out-obj`: supported targets (`x86-64-linux`, `aarch64-linux`, and Apple
-/// Silicon Mach-O 64) already receive full DWARF in `xa-obj-finish-*`; unsupported targets fail closed here.
+/// After `xa-compile-air-obj-cli` wrote `out-obj`: supported targets (`x86-64-linux`, `aarch64-linux`,
+/// `x86-64-linux-android`, `aarch64-linux-android`, and Apple Silicon Mach-O 64) already receive full DWARF in
+/// `xa-obj-finish-*`; unsupported targets fail closed here.
 // !caps: (!fs !try)
 func xaDwarfObjCliPost(_ opts: Any?, _ outObj: Any?) -> Any? {
     let tgt = opts["target"]
     if opts["debug-comp-dir"] == nil {
         return 0
-    } else if (xaDwoAppleTargetP(tgt) != nil || tgt == "x86-64-linux" || tgt == "aarch64-linux") {
+    } else if (xaDwoAppleTargetP(tgt) != nil ||
+        tgt == "x86-64-linux" ||
+        tgt == "aarch64-linux" ||
+        tgt == "x86-64-linux-android" ||
+        tgt == "aarch64-linux-android") {
         return 0
     } else {
         fatalError("-g: debug info is not supported for --target " + String(tgt) + " yet")

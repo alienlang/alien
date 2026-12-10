@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 171 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 195 fns, 0 structs | 3 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1620,44 +1620,757 @@ pub fn xa_obj_wasm_pp_shake(fs: Val, nimp: Val, roots: Val) -> Val {
     }
 }
 
-/// Like `xa-obj-wasm-pp-keep`, returning `(cons funcs-fwd exact-dbg-rows-fwd)`.
-pub fn xa_obj_wasm_pp_keep_dbg(fs: Val, i: Val, seen: Val, remap: Val, acc: Val, dacc: Val) -> Val {
+/// Like `xa-obj-wasm-pp-keep`, returning `(list funcs-fwd exact-dbg-rows-fwd lmaps-fwd)`.
+pub fn xa_obj_wasm_pp_keep_dbg(fs: Val, i: Val, seen: Val, remap: Val, acc: Val, dacc: Val, lacc: Val) -> Val {
     if fs.is_none() {
-        cons(reverse(acc), reverse(dacc))
+        vec![reverse(acc), reverse(dacc), reverse(lacc)]
     } else if seen.get(i).is_none() {
-        xa_obj_wasm_pp_keep_dbg(tail(fs), al_wrap((i + 1)), seen, remap, acc, dacc)
+        xa_obj_wasm_pp_keep_dbg(tail(fs), al_wrap((i + 1)), seen, remap, acc, dacc, lacc)
     } else {
         let f = head(fs);
         let fxr = xa_obj_wasm_pp_fix_dbg(nth(2, f), remap, nth(4, f), None, 0, None);
-        xa_obj_wasm_pp_keep_dbg(tail(fs), al_wrap((i + 1)), seen, remap, cons(vec![nth(0, f), nth(1, f), head(fxr)], acc), cons(tail(fxr), dacc))
+        xa_obj_wasm_pp_keep_dbg(tail(fs), al_wrap((i + 1)), seen, remap, cons(vec![nth(0, f), nth(1, f), head(fxr)], acc), cons(tail(fxr), dacc), cons(nth(4, f), lacc))
     }
 }
 
-/// Like `xa-obj-wasm-pp-hot-keep`, returning `(cons funcs-fwd exact-dbg-rows-fwd)`.
-pub fn xa_obj_wasm_pp_hot_keep_dbg(es: Val, remap: Val, acc: Val, dacc: Val) -> Val {
+/// Like `xa-obj-wasm-pp-hot-keep`, returning `(list funcs-fwd exact-dbg-rows-fwd lmaps-fwd)`.
+pub fn xa_obj_wasm_pp_hot_keep_dbg(es: Val, remap: Val, acc: Val, dacc: Val, lacc: Val) -> Val {
     if es.is_none() {
-        cons(reverse(acc), reverse(dacc))
+        vec![reverse(acc), reverse(dacc), reverse(lacc)]
     } else {
         let f = tail(tail(head(es)));
         let fxr = xa_obj_wasm_pp_fix_dbg(nth(2, f), remap, nth(4, f), None, 0, None);
-        xa_obj_wasm_pp_hot_keep_dbg(tail(es), remap, cons(vec![nth(0, f), nth(1, f), head(fxr)], acc), cons(tail(fxr), dacc))
+        xa_obj_wasm_pp_hot_keep_dbg(tail(es), remap, cons(vec![nth(0, f), nth(1, f), head(fxr)], acc), cons(tail(fxr), dacc), cons(nth(4, f), lacc))
     }
 }
 
-/// Like `xa-obj-wasm-pp-shake`, returning `(list funcs remap exact-dbg-rows)` with exact post-shake byte offsets.
+/// Like `xa-obj-wasm-pp-shake`, returning `(list funcs remap exact-dbg-rows lmaps)` with exact post-shake byte offsets.
 pub fn xa_obj_wasm_pp_shake_dbg(fs: Val, nimp: Val, roots: Val) -> Val {
     let seen = xa_obj_wasm_pp_reach(roots, xa_obj_wasm_pp_callmap(fs, nimp, HashMap::new()), HashMap::new());
     let imp_m = xa_obj_wasm_pp_imp_map(0, nimp, HashMap::new());
     if (al_wrap((nimp + seen.len())) <= 128) {
         let remap = xa_obj_wasm_pp_renum(fs, nimp, nimp, seen, imp_m);
-        let kr = xa_obj_wasm_pp_keep_dbg(fs, nimp, seen, remap, None, None);
-        vec![head(kr), remap, tail(kr)]
+        let kr = xa_obj_wasm_pp_keep_dbg(fs, nimp, seen, remap, None, None, None);
+        vec![nth(0, kr), remap, nth(1, kr), nth(2, kr)]
     } else {
         let cnts = xa_obj_wasm_pp_call_counts(fs, nimp, seen, HashMap::new());
         let sorted = xa_obj_wasm_pp_sort_hot(xa_obj_wasm_pp_hot_ents(fs, nimp, seen, cnts, None));
         let remap = xa_obj_wasm_pp_hot_renum(sorted, nimp, imp_m);
-        let kr = xa_obj_wasm_pp_hot_keep_dbg(sorted, remap, None, None);
-        vec![head(kr), remap, tail(kr)]
+        let kr = xa_obj_wasm_pp_hot_keep_dbg(sorted, remap, None, None, None);
+        vec![nth(0, kr), remap, nth(1, kr), nth(2, kr)]
+    }
+}
+
+/// Record per-user-function Wasm local map, local types, param types and `dbg-locals` on `mc` when `-g` is active.
+pub fn xa_obj_wasm_rec_dbg_vmap(mc: Val, rt_p: Val, nm: Val, fn_: Val, fx: Val, pv: Val) -> Val {
+    if (al_truthy(&(rt_p)) || (xa_be_wasm_o(mc, "dbg")).is_none()) {
+        mc
+    } else {
+        let vm0 = mc.get("dbg-vmaps");
+        let dl = xa_air_v_get_attr(xa_air_fn_attrs(fn_), "dbg-locals");
+        let rec = vec![fx.get("loc"), fx.get("lvt"), pv, (if pairp(dl) { tail(dl) } else { None })];
+        map_put(mc, "dbg-vmaps", map_put((if mapp(vm0) { vm0 } else { HashMap::new() }), nm.to_string(), rec))
+    }
+}
+
+/// Map final user function index -> t for original user range `[i, end)` through `remap`.
+// local
+fn xa_obj_wasm_dw_user_set(i: Val, end: Val, remap: Val, m: Val) -> Val {
+    if (i >= end) {
+        m
+    } else {
+        let ni = remap.get(i);
+        xa_obj_wasm_dw_user_set(al_wrap((i + 1)), end, remap, (if ni.is_none() { m } else { map_put(m, ni, true) }))
+    }
+}
+
+/// Look up `(file . line)` for Wasm debug function name `nm` in source scan `lmap`.
+// local
+fn xa_obj_wasm_dw_fl(nm: Val, lmap: Val) -> Val {
+    let k = xa_dw_line_key(nm);
+    let h = lmap.get(nm);
+    if h.is_none() {
+        lmap.get(k)
+    } else {
+        h
+    }
+}
+
+/// Build DWARF subprogram records `(list name file line low sz stmts lmap)` for resolved user functions.
+// local
+fn xa_obj_wasm_dw_subs(spans: Val, names: Val, drows: Val, lmaps: Val, user_set: Val, lmap: Val, idx: Val, acc: Val) -> Val {
+    if spans.is_none() {
+        reverse(acc)
+    } else {
+        let sp = head(spans);
+        let low = head(sp);
+        let sz = tail(sp);
+        let nm = (if pairp(names) { head(names) } else { None });
+        let stmts = (if pairp(drows) { head(drows) } else { None });
+        let lm = (if pairp(lmaps) { head(lmaps) } else { None });
+        let fl = if ((!user_set.get(idx).is_none()) && stringp(nm) && (sz > 0)) {
+            xa_obj_wasm_dw_fl(nm, lmap)
+        } else {
+            None
+        };
+        xa_obj_wasm_dw_subs(tail(spans), (if pairp(names) { tail(names) } else { None }), (if pairp(drows) { tail(drows) } else { None }), (if pairp(lmaps) { tail(lmaps) } else { None }), user_set, lmap, al_wrap((idx + 1)), (if fl.is_none() { acc } else { cons(vec![nm, head(fl), tail(fl), low, sz, stmts, lm], acc) }))
+    }
+}
+
+/// Compute `(cons min-low max-end)` across subprogram records `subs`.
+// local
+fn xa_obj_wasm_dw_bounds(subs: Val, lo: Val, hi: Val) -> Val {
+    if subs.is_none() {
+        cons(lo, hi)
+    } else {
+        let s = head(subs);
+        let a = nth(3, s);
+        let b = al_wrap((a + nth(4, s)));
+        xa_obj_wasm_dw_bounds(tail(subs), (if (a < lo) { a } else { lo }), (if (b > hi) { b } else { hi }))
+    }
+}
+
+/// DWARF v4 `.debug_abbrev` for WebAssembly (`addr_size = 4`, params/locals via `DW_OP_WASM_location`, inlines, structs).
+// local
+fn xa_obj_wasm_dw_abbrev() -> Val {
+    xa_dwc_bytes(
+        reverse(
+            vec![
+                1,
+                17,
+                1,
+                37,
+                14,
+                19,
+                5,
+                3,
+                14,
+                27,
+                14,
+                16,
+                23,
+                17,
+                1,
+                18,
+                6,
+                0,
+                0,
+                2,
+                46,
+                0,
+                3,
+                14,
+                58,
+                6,
+                59,
+                6,
+                17,
+                1,
+                18,
+                6,
+                0,
+                0,
+                3,
+                46,
+                1,
+                3,
+                14,
+                58,
+                6,
+                59,
+                6,
+                17,
+                1,
+                18,
+                6,
+                0,
+                0,
+                4,
+                36,
+                0,
+                3,
+                14,
+                62,
+                11,
+                11,
+                11,
+                0,
+                0,
+                5,
+                5,
+                0,
+                3,
+                14,
+                73,
+                19,
+                2,
+                24,
+                0,
+                0,
+                6,
+                52,
+                0,
+                3,
+                14,
+                58,
+                15,
+                59,
+                15,
+                73,
+                19,
+                2,
+                24,
+                0,
+                0,
+                7,
+                46,
+                0,
+                3,
+                14,
+                58,
+                15,
+                59,
+                15,
+                32,
+                11,
+                0,
+                0,
+                8,
+                29,
+                0,
+                49,
+                19,
+                17,
+                1,
+                18,
+                6,
+                88,
+                15,
+                89,
+                15,
+                0,
+                0,
+                9,
+                29,
+                1,
+                49,
+                19,
+                17,
+                1,
+                18,
+                6,
+                88,
+                15,
+                89,
+                15,
+                0,
+                0,
+                10,
+                19,
+                1,
+                3,
+                14,
+                11,
+                15,
+                0,
+                0,
+                11,
+                13,
+                0,
+                3,
+                14,
+                73,
+                19,
+                56,
+                15,
+                0,
+                0,
+                12,
+                15,
+                0,
+                11,
+                11,
+                73,
+                19,
+                0,
+                0,
+                0
+            ]
+        )
+    )
+}
+
+/// Encode `DW_OP_WASM_location 0x00 <uleb128 idx>, DW_OP_stack_value` as a `DW_FORM_exprloc` byte string.
+// local
+fn xa_obj_wasm_dw_loc_expr(idx: Val) -> Val {
+    let e = xa_dw_join(vec![xa_dw_u8(237), xa_dw_u8(0), xa_dw_uleb(idx), xa_dw_u8(159)]);
+    concat(xa_dw_uleb(e.len()), e)
+}
+
+/// Emit one Wasm DWARF base type (abbrev 4) into `st`, returning `(bytes . st1)`.
+// local
+fn xa_obj_wasm_dw_one_bt(name: Val, enc: Val, sz: Val, st: Val) -> Val {
+    let sr = xa_dw_strtab_add(name, st);
+    cons(xa_dw_join(vec![xa_dw_u8(4), xa_dw_u32(head(sr)), xa_dw_u8(enc), xa_dw_u8(sz)]), tail(sr))
+}
+
+/// Emit the four Wasm base types (`aln_value`, `i64`, `f64`, `b1`) from CU offset `off`: `#(bytes ty-map st1)`.
+// local
+fn xa_obj_wasm_dw_base_types(off: Val, st: Val) -> Val {
+    let r0 = xa_obj_wasm_dw_one_bt("aln_value", 5, 8, st);
+    let o1 = al_wrap((off + 7));
+    let r1 = xa_obj_wasm_dw_one_bt("i64", 5, 8, tail(r0));
+    let o2 = al_wrap((o1 + 7));
+    let r2 = xa_obj_wasm_dw_one_bt("f64", 4, 8, tail(r1));
+    let o3 = al_wrap((o2 + 7));
+    let r3 = xa_obj_wasm_dw_one_bt("b1", 2, 1, tail(r2));
+    let tm = map_put(map_put(map_put(map_put(HashMap::new(), "val", off), "i64", o1), "f64", o2), "b1", o3);
+    vec![xa_dw_join(vec![head(r0), head(r1), head(r2), head(r3)]), tm, tail(r3)]
+}
+
+/// Emit Wasm `DW_TAG_member` DIEs (abbrev 11) for struct fields `fs`: `(bytes . st1)`.
+// local
+fn xa_obj_wasm_dw_members(fs: Val, ty_map: Val, st: Val, parts: Val) -> Val {
+    if fs.is_none() {
+        cons(xa_dw_join(reverse(parts)), st)
+    } else {
+        let f = head(fs);
+        let sr = xa_dw_strtab_add(al_at(f, 0), st);
+        let t0 = ty_map.get(al_at(f, 1));
+        let ty = (if numberp(t0) { t0 } else { ty_map.get("val") });
+        let die = xa_dw_join(vec![xa_dw_u8(11), xa_dw_u32(head(sr)), xa_dw_u32(ty), xa_dw_uleb(al_at(f, 2))]);
+        xa_obj_wasm_dw_members(tail(fs), ty_map, tail(sr), cons(die, parts))
+    }
+}
+
+/// Emit Wasm `DW_TAG_structure_type` + `DW_TAG_member` + `DW_TAG_pointer_type` DIEs: `#(bytes ty-map1 st1)`.
+// local
+fn xa_obj_wasm_dw_structs(specs: Val, ty_map: Val, off: Val, st: Val, parts: Val) -> Val {
+    if specs.is_none() {
+        vec![xa_dw_join(reverse(parts)), ty_map, st]
+    } else {
+        let sp = head(specs);
+        let sr = xa_dw_strtab_add(al_at(sp, 0), st);
+        let head_2 = xa_dw_join(vec![xa_dw_u8(10), xa_dw_u32(head(sr)), xa_dw_uleb(al_at(sp, 2))]);
+        let mr = xa_obj_wasm_dw_members(al_at(sp, 3), ty_map, tail(sr), None);
+        let sdie = xa_dw_join(vec![head_2, head(mr), xa_dw_u8(0)]);
+        let slen = sdie.len();
+        let poff = al_wrap((off + slen));
+        let pdie = xa_dw_join(vec![xa_dw_u8(12), xa_dw_u8(4), xa_dw_u32(off)]);
+        let tlen = al_wrap((slen + pdie.len()));
+        xa_obj_wasm_dw_structs(tail(specs), map_put(ty_map, al_at(sp, 1), poff), al_wrap((off + tlen)), tail(mr), cons(pdie, cons(sdie, parts)))
+    }
+}
+
+/// Emit Wasm abstract `DW_TAG_subprogram` DIEs (abbrev 7) for inlined `callees`: `#(bytes abs-map st1)`.
+// local
+fn xa_obj_wasm_dw_abs_subs(callees: Val, lmap: Val, off: Val, st: Val, parts: Val, m: Val) -> Val {
+    if callees.is_none() {
+        vec![xa_dw_join(reverse(parts)), m, st]
+    } else {
+        let nm = head(callees);
+        let fl = (if mapp(lmap) { xa_dw_get2(lmap, nm, xa_dw_line_key(nm)) } else { None });
+        let file = (if pairp(fl) { head(fl) } else { 1 });
+        let line = (if pairp(fl) { tail(fl) } else { 1 });
+        let sr = xa_dw_strtab_add(nm, st);
+        let die = xa_dw_join(vec![xa_dw_u8(7), xa_dw_u32(head(sr)), xa_dw_uleb(file), xa_dw_uleb(line), xa_dw_u8(1)]);
+        xa_obj_wasm_dw_abs_subs(tail(callees), lmap, al_wrap((off + die.len())), tail(sr), cons(die, parts), map_put(m, nm, off))
+    }
+}
+
+/// Build `#(abs-lo abs-hi chain)` segments for inline tree construction from one Wasm function's `(rel-off . src)` rows.
+// local
+fn xa_obj_wasm_dw_inl_segs(stmts: Val, low: Val, sz: Val, acc: Val) -> Val {
+    if stmts.is_none() {
+        reverse(acc)
+    } else {
+        let r = head(stmts);
+        let rest = tail(stmts);
+        let ro = head(r);
+        let ch = xa_dws_src_chain(tail(r));
+        let nxt = (if (pairp(rest) && (head(head(rest)) < sz)) { head(head(rest)) } else { sz });
+        xa_obj_wasm_dw_inl_segs(rest, low, sz, if ((ro >= 0) && (ro < nxt)) {
+            cons(vec![al_wrap((low + ro)), al_wrap((low + nxt)), ch], acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Build map `sub-low -> inline-tree-nodes` across all Wasm user subprograms `subs`.
+// local
+fn xa_obj_wasm_dw_inlm(subs: Val, m: Val) -> Val {
+    if subs.is_none() {
+        m
+    } else {
+        let s = head(subs);
+        let low = nth(3, s);
+        let segs = xa_obj_wasm_dw_inl_segs(nth(5, s), low, nth(4, s), None);
+        let nodes = (if segs.is_none() { None } else { xa_dws_inl_build_level(segs, 0, None) });
+        xa_obj_wasm_dw_inlm(tail(subs), (if nodes.is_none() { m } else { map_put(m, low, nodes) }))
+    }
+}
+
+/// Mutual helper for nested Wasm `DW_TAG_inlined_subroutine` DIEs (32-bit `low_pc` / `high_pc`).
+// local
+fn xa_obj_wasm_dw_inl_dies_kids(kids: Val, abs_map: Val) -> Val {
+    xa_obj_wasm_dw_inl_dies(kids, abs_map, None)
+}
+
+/// Encode Wasm `DW_TAG_inlined_subroutine` DIEs (abbrevs 8/9, 32-bit PCs) for inline tree `nodes`.
+// local
+fn xa_obj_wasm_dw_inl_dies(nodes: Val, abs_map: Val, acc: Val) -> Val {
+    if nodes.is_none() {
+        xa_dw_join(reverse(acc))
+    } else {
+        let nd = head(nodes);
+        let aoff = abs_map.get(al_at(nd, 0));
+        let kids = al_at(nd, 5);
+        let cf = (if (al_at(nd, 1) > 0) { al_at(nd, 1) } else { 1 });
+        let cl = (if (al_at(nd, 2) > 0) { al_at(nd, 2) } else { 1 });
+        let lo = al_at(nd, 3);
+        let hi = al_at(nd, 4);
+        if ((!numberp(aoff)) || (lo >= hi)) {
+            xa_obj_wasm_dw_inl_dies(tail(nodes), abs_map, acc)
+        } else {
+            xa_obj_wasm_dw_inl_dies(tail(nodes), abs_map, cons(
+                if kids.is_none() {
+                    xa_dw_join(
+                        vec![
+                            xa_dw_u8(8),
+                            xa_dw_u32(aoff),
+                            xa_dw_u32(lo),
+                            xa_dw_u32(al_wrap((hi - lo))),
+                            xa_dw_uleb(cf),
+                            xa_dw_uleb(cl)
+                        ]
+                    )
+                } else {
+                    xa_dw_join(
+                        vec![
+                            xa_dw_u8(9),
+                            xa_dw_u32(aoff),
+                            xa_dw_u32(lo),
+                            xa_dw_u32(al_wrap((hi - lo))),
+                            xa_dw_uleb(cf),
+                            xa_dw_uleb(cl),
+                            xa_obj_wasm_dw_inl_dies_kids(kids, abs_map),
+                            xa_dw_u8(0)
+                        ]
+                    )
+                },
+                acc
+            ))
+        }
+    }
+}
+
+/// Emit Wasm `DW_TAG_formal_parameter` DIEs (abbrev 5) for parameter names `pnames` at Wasm locals `k..`: `(bytes . st1)`.
+/// Wasm32 Alien values are 64-bit tagged `i64` words (or unboxed `f64`), so parameters stay typed `aln_value`/`f64`
+/// to match the Wasm local's exact width while compound `DW_TAG_structure_type` DIEs live in the CU.
+// local
+fn xa_obj_wasm_dw_param_dies(pnames: Val, pv: Val, k: Val, ty_map: Val, st: Val, acc: Val) -> Val {
+    if (pnames.is_none() || pv.is_none()) {
+        cons(xa_dw_join(reverse(acc)), st)
+    } else {
+        let sr = xa_dw_strtab_add(head(pnames), st);
+        let tk = (if (head(pv) == 124) { "f64" } else { "val" });
+        let t0 = ty_map.get(tk);
+        let ty = (if numberp(t0) { t0 } else { ty_map.get("val") });
+        let die = xa_dw_join(vec![xa_dw_u8(5), xa_dw_u32(head(sr)), xa_dw_u32(ty), xa_obj_wasm_dw_loc_expr(k)]);
+        xa_obj_wasm_dw_param_dies(tail(pnames), tail(pv), al_wrap((k + 1)), ty_map, tail(sr), cons(die, acc))
+    }
+}
+
+/// Map AIR/Wasm local type `vty` and Wasm value type `lvt` to a DWARF type-map key.
+// local
+fn xa_obj_wasm_dw_vty(vty: Val, lvt: Val) -> Val {
+    if ((vty == "f64") || (lvt == "f64")) {
+        "f64"
+    } else if ((vty == "i64") || (lvt == "i64")) {
+        "i64"
+    } else if ((vty == "b1") || (lvt == "b1")) {
+        "b1"
+    } else {
+        "val"
+    }
+}
+
+/// Emit Wasm `DW_TAG_variable` DIEs (abbrev 6) for live `dbg-locals` entries `dlocs`: `(bytes . st1)`.
+// local
+fn xa_obj_wasm_dw_var_dies(dlocs: Val, vmap: Val, lvt: Val, lmap: Val, np: Val, ty_map: Val, seen: Val, st: Val, acc: Val) -> Val {
+    if dlocs.is_none() {
+        cons(xa_dw_join(reverse(acc)), st)
+    } else {
+        let d = head(dlocs);
+        let vnm = al_at(d, 0);
+        let dsrc = al_at(d, 1);
+        let ssa = al_at(d, 2);
+        let vty = al_at(d, 3);
+        let pre = (if mapp(vmap) { vmap.get(ssa) } else { None });
+        let fin = (if (!numberp(pre)) { None } else { (if (pre < np) { pre } else { (if mapp(lmap) { lmap.get(pre) } else { None }) }) });
+        if (fin.is_none() || seen.contains_key(vnm)) {
+            xa_obj_wasm_dw_var_dies(tail(dlocs), vmap, lvt, lmap, np, ty_map, seen, st, acc)
+        } else {
+            let sr = xa_dw_strtab_add(vnm, st);
+            let f = (if numberp(dsrc) { xa_dws_src_file(dsrc) } else { 1 });
+            let l = (if numberp(dsrc) { xa_dws_src_line(dsrc) } else { 1 });
+            let tk = xa_obj_wasm_dw_vty(vty, (if mapp(lvt) { lvt.get(ssa) } else { None }));
+            let t0 = ty_map.get(tk);
+            let ty = (if numberp(t0) { t0 } else { ty_map.get("val") });
+            let die = xa_dw_join(
+                vec![
+                    xa_dw_u8(6),
+                    xa_dw_u32(head(sr)),
+                    xa_dw_uleb((if (f > 0) { f } else { 1 })),
+                    xa_dw_uleb((if (l > 0) { l } else { 1 })),
+                    xa_dw_u32(ty),
+                    xa_obj_wasm_dw_loc_expr(fin)
+                ]
+            );
+            xa_obj_wasm_dw_var_dies(tail(dlocs), vmap, lvt, lmap, np, ty_map, map_put(seen, vnm, true), tail(sr), cons(die, acc))
+        }
+    }
+}
+
+/// Encode all Wasm `DW_TAG_subprogram` DIEs (with params, locals and inlined children): `(bytes-list . st1)`.
+// local
+fn xa_obj_wasm_dw_sub_dies(subs: Val, funs: Val, ftypes: Val, dbg_vmaps: Val, inlm: Val, ty_map: Val, abs_map: Val, st: Val, acc: Val) -> Val {
+    if subs.is_none() {
+        cons(reverse(acc), st)
+    } else {
+        let s = head(subs);
+        let nm = nth(0, s);
+        let low = nth(3, s);
+        let sz = nth(4, s);
+        let lmap = nth(6, s);
+        let sr = xa_dw_strtab_add(nm, st);
+        let vmr = (if mapp(dbg_vmaps) { dbg_vmaps.get(nm) } else { None });
+        let pv = (if vecp(vmr) { al_at(vmr, 2) } else { None });
+        let np = xa_list_len(pv);
+        let pnames = (if ((!funs.is_none()) && (np > 0)) { xa_dwl_params(xa_sb_get_val(nm, funs)) } else { None });
+        let pr = if pnames.is_none() {
+            cons("", tail(sr))
+        } else {
+            xa_obj_wasm_dw_param_dies(pnames, pv, 0, ty_map, tail(sr), None)
+        };
+        let dlocs = (if (vecp(vmr) && (vmr.len() > 3)) { al_at(vmr, 3) } else { None });
+        let vr = if dlocs.is_none() {
+            cons("", tail(pr))
+        } else {
+            xa_obj_wasm_dw_var_dies(dlocs, al_at(vmr, 0), al_at(vmr, 1), lmap, np, ty_map, HashMap::new(), tail(pr), None)
+        };
+        let inls = (if mapp(inlm) { inlm.get(low) } else { None });
+        let ib = (if inls.is_none() { "" } else { xa_obj_wasm_dw_inl_dies(inls, abs_map, None) });
+        let kids = xa_dw_join(vec![head(pr), head(vr), ib]);
+        let has_kids = (kids.len() > 0);
+        let die = if al_truthy(&(has_kids)) {
+            xa_dw_join(
+                vec![
+                    xa_dw_u8(3),
+                    xa_dw_u32(head(sr)),
+                    xa_dw_u32(nth(1, s)),
+                    xa_dw_u32(nth(2, s)),
+                    xa_dw_u32(low),
+                    xa_dw_u32(sz),
+                    kids,
+                    xa_dw_u8(0)
+                ]
+            )
+        } else {
+            xa_dw_join(
+                vec![
+                    xa_dw_u8(2),
+                    xa_dw_u32(head(sr)),
+                    xa_dw_u32(nth(1, s)),
+                    xa_dw_u32(nth(2, s)),
+                    xa_dw_u32(low),
+                    xa_dw_u32(sz)
+                ]
+            )
+        };
+        xa_obj_wasm_dw_sub_dies(tail(subs), funs, ftypes, dbg_vmaps, inlm, ty_map, abs_map, tail(vr), cons(die, acc))
+    }
+}
+
+/// Emit statement-level `.debug_line` opcodes for one Wasm subprogram's exact `(rel-off . src)` list.
+// local
+fn xa_obj_wasm_dw_line_stmts(stmts: Val, sz: Val, cur_rel: Val, cur_file: Val, cur_line: Val, acc: Val) -> Val {
+    if stmts.is_none() {
+        cons(cur_rel, acc)
+    } else {
+        let r = head(stmts);
+        let ro = head(r);
+        let src = tail(r);
+        let f = xa_dws_src_file(src);
+        let l = xa_dws_src_line(src);
+        if ((ro <= cur_rel) || (ro >= sz) || (f <= 0) || (l <= 0) || ((f == cur_file) && (l == cur_line))) {
+            xa_obj_wasm_dw_line_stmts(tail(stmts), sz, cur_rel, cur_file, cur_line, acc)
+        } else {
+            let a1 = (if (f == cur_file) { acc } else { cons(xa_dw_uleb(f), cons(xa_dw_u8(4), acc)) });
+            let a2 = if (l == cur_line) {
+                a1
+            } else {
+                cons(xa_dw_sleb(al_wrap((l - cur_line))), cons(xa_dw_u8(3), a1))
+            };
+            let a3 = cons(xa_dw_u8(1), cons(xa_dw_uleb(al_wrap((ro - cur_rel))), cons(xa_dw_u8(2), a2)));
+            xa_obj_wasm_dw_line_stmts(tail(stmts), sz, ro, f, l, a3)
+        }
+    }
+}
+
+/// Emit `.debug_line` sequences for all Wasm user subprograms `subs` (`addr_size = 4`, Code-section-relative PCs).
+// local
+fn xa_obj_wasm_dw_line_seqs(subs: Val, acc: Val) -> Val {
+    if subs.is_none() {
+        xa_dw_join(reverse(acc))
+    } else {
+        let s = head(subs);
+        let f = nth(1, s);
+        let l = nth(2, s);
+        let low = nth(3, s);
+        let sz = nth(4, s);
+        let stmts = nth(5, s);
+        let a0 = cons(
+            xa_dw_u8(1),
+            cons(
+                xa_dw_sleb(al_wrap((l - 1))),
+                cons(
+                    xa_dw_u8(3),
+                    cons(
+                        xa_dw_uleb(f),
+                        cons(
+                            xa_dw_u8(4),
+                            cons(xa_dw_u32(low), cons(xa_dw_u8(2), cons(xa_dw_u8(5), cons(xa_dw_u8(0), acc))))
+                        )
+                    )
+                )
+            )
+        );
+        let sr = xa_obj_wasm_dw_line_stmts(stmts, sz, 0, f, l, a0);
+        let a1 = cons(
+            xa_dw_u8(1),
+            cons(
+                xa_dw_u8(1),
+                cons(xa_dw_u8(0), cons(xa_dw_uleb(al_wrap((sz - head(sr)))), cons(xa_dw_u8(2), tail(sr))))
+            )
+        );
+        xa_obj_wasm_dw_line_seqs(tail(subs), a1)
+    }
+}
+
+/// Build DWARF v4 `.debug_line` payload for Wasm user subprograms `subs` and source file list `usrcs`.
+// local
+fn xa_obj_wasm_dw_line(subs: Val, usrcs: Val) -> Val {
+    let files = (if usrcs.is_none() { vec!["<alien>"] } else { usrcs });
+    let pro = xa_dw_join(
+        vec![
+            xa_dw_u8(1),
+            xa_dw_u8(1),
+            xa_dw_u8(1),
+            xa_dw_u8(251),
+            xa_dw_u8(14),
+            xa_dw_u8(13),
+            xa_dw_u8(0),
+            xa_dw_u8(1),
+            xa_dw_u8(1),
+            xa_dw_u8(1),
+            xa_dw_u8(1),
+            xa_dw_u8(0),
+            xa_dw_u8(0),
+            xa_dw_u8(0),
+            xa_dw_u8(1),
+            xa_dw_u8(0),
+            xa_dw_u8(0),
+            xa_dw_u8(1),
+            xa_dw_u8(0),
+            xa_dw_line_files(files, None)
+        ]
+    );
+    let prog = xa_obj_wasm_dw_line_seqs(subs, None);
+    let ulen = al_wrap((al_wrap((6 + pro.len())) + prog.len()));
+    xa_dw_join(vec![xa_dw_u32(ulen), xa_dw_u16(4), xa_dw_u32(pro.len()), pro, prog])
+}
+
+/// Build WebAssembly DWARF v4 custom sections (`.debug_abbrev`, `.debug_info`, `.debug_line`, `.debug_str`)
+/// with formal parameters, locals (`DW_OP_WASM_location`), inlined subroutines, and struct/ADT DIEs.
+// !caps: (!fs-ro !try)
+pub fn xa_obj_wasm_dwarf_customs(funcs: Val, all_names: Val, dbg_rows: Val, dbg_lmaps: Val, nimp: Val, u_start: Val, u_end: Val, remap: Val, dbg: Val, cmod: Val, dbg_vmaps: Val) -> Val {
+    if dbg.is_none() {
+        None
+    } else {
+        let disp = xa_dw_display(dbg);
+        let cdir = al_at(disp, 0);
+        let usrcs = al_at(disp, 1);
+        let scan = xa_dw_scan_sources(nth(1, dbg));
+        let lmap = al_at(scan, 0);
+        let structs = xa_dw_scan_structs(nth(1, dbg));
+        let spans = xa_obj_wasm_code_spans(funcs);
+        let kept = xa_be_wasm_keep_names(all_names, 0, remap, None);
+        let fnames = xa_be_wasm_drop_n(kept, nimp);
+        let uset = xa_obj_wasm_dw_user_set(u_start, u_end, remap, HashMap::new());
+        let subs = xa_obj_wasm_dw_subs(spans, fnames, dbg_rows, dbg_lmaps, uset, lmap, nimp, None);
+        let bnds = (if subs.is_none() { cons(0, 0) } else { xa_obj_wasm_dw_bounds(subs, nth(3, head(subs)), 0) });
+        let cu_lo = head(bnds);
+        let cu_sz = al_wrap((tail(bnds) - cu_lo));
+        let p0 = xa_dw_strtab_add(xa_dw_producer(), xa_dw_strtab_new());
+        let p1 = xa_dw_strtab_add((if pairp(usrcs) { head(usrcs) } else { "<alien>" }), tail(p0));
+        let p2 = xa_dw_strtab_add(cdir, tail(p1));
+        let cu_die = xa_dw_join(
+            vec![
+                xa_dw_u8(1),
+                xa_dw_u32(head(p0)),
+                xa_dw_u16(xa_dw_lang()),
+                xa_dw_u32(head(p1)),
+                xa_dw_u32(head(p2)),
+                xa_dw_u32(0),
+                xa_dw_u32(cu_lo),
+                xa_dw_u32(cu_sz)
+            ]
+        );
+        let off0 = al_wrap((11 + cu_die.len()));
+        let bt = xa_obj_wasm_dw_base_types(off0, tail(p2));
+        let off1 = al_wrap((off0 + (al_at(bt, 0)).len()));
+        let st_ty = if structs.is_none() {
+            vec!["", al_at(bt, 1), al_at(bt, 2)]
+        } else {
+            xa_obj_wasm_dw_structs(structs, al_at(bt, 1), off1, al_at(bt, 2), None)
+        };
+        let off2 = al_wrap((off1 + (al_at(st_ty, 0)).len()));
+        let inlm = xa_obj_wasm_dw_inlm(subs, HashMap::new());
+        let callees = if (inlm.len() > 0) {
+            xa_dw_all_inl_callees(xa_dwc_isort(map_keys(inlm)), inlm, HashMap::new(), None)
+        } else {
+            None
+        };
+        let ab = if callees.is_none() {
+            vec!["", HashMap::new(), al_at(st_ty, 2)]
+        } else {
+            xa_obj_wasm_dw_abs_subs(callees, lmap, off2, al_at(st_ty, 2), None, HashMap::new())
+        };
+        let funs = (if cmod.is_none() { None } else { xa_cmod_xcmfuns(cmod) });
+        let tt = (if cmod.is_none() { None } else { xa_cmod_typtbl(cmod) });
+        let ftypes = (if pairp(tt) { head(tt) } else { None });
+        let sd = xa_obj_wasm_dw_sub_dies(subs, funs, ftypes, dbg_vmaps, inlm, al_at(st_ty, 1), al_at(ab, 1), al_at(ab, 2), None);
+        let body = xa_dw_join(
+            cons(
+                cu_die,
+                cons(
+                    al_at(bt, 0),
+                    cons(al_at(st_ty, 0), cons(al_at(ab, 0), xa_append_fast(head(sd), vec![xa_dw_u8(0)])))
+                )
+            )
+        );
+        let info = xa_dw_join(vec![xa_dw_u32(al_wrap((7 + body.len()))), xa_dw_u16(4), xa_dw_u32(0), xa_dw_u8(4), body]);
+        let abbrev = xa_obj_wasm_dw_abbrev();
+        let line = xa_obj_wasm_dw_line(subs, usrcs);
+        let dstr = xa_dw_strtab_bytes(tail(sd));
+        vec![
+            vec![".debug_abbrev", abbrev],
+            vec![".debug_info", info],
+            vec![".debug_line", line],
+            vec![".debug_str", dstr]
+        ]
     }
 }
 

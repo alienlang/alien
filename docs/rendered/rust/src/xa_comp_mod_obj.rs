@@ -2023,8 +2023,15 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
             if dbg.is_none() {
                 xa_obj_coff_emit(bundle)
             } else {
-                let tt = xa_cmod_typtbl(cmod0);
-                xa_obj_coff_emit_dbg(bundle, dbg, xa_cmod_xcmfuns(cmod0), (if pairp(tt) { head(tt) } else { None }))
+                let sp = xa_dwo_split_xdbg_bundle(bundle);
+                let tt = xa_cmod_typtbl(modf);
+                let extra = vec![
+                    tail(sp),
+                    xa_cmod_xcmdbg(modf),
+                    xa_cmod_xcmfuns(modf),
+                    (if pairp(tt) { head(tt) } else { None })
+                ];
+                xa_obj_coff_emit_dbg(head(sp), dbg, extra)
             }
         } else {
             xa_obj_emit_elf_with_dbg(bundle, modf, tgt_desc)
@@ -3285,10 +3292,14 @@ pub fn xa_compile_air_obj_cli() -> Val {
         true
     };
     let tname = xa_tgt_name(td0);
-    let adbg = (if opts.get("debug-comp-dir").is_none() { None } else { (if (al_truthy(&(xa_tgt_apple_p(td0))) || (tname == "x86-64-linux") || (tname == "aarch64-linux")) { {
+    let adbg = (if opts.get("debug-comp-dir").is_none() { None } else { (if (al_truthy(&(xa_tgt_apple_p(td0))) ||
+        al_truthy(&(xa_tgt_android_p(td0))) ||
+        al_truthy(&(xa_tgt_coff_p(td0))) ||
+        (tname == "x86-64-linux") ||
+        (tname == "aarch64-linux")) { {
         let d0 = xa_dwarf_obj_cli_dbg(opts);
         append(d0, vec![xa_dws_ctx(nth(1, d0))])
-    } } else { (if al_truthy(&(xa_tgt_coff_p(td0))) { xa_dwarf_obj_cli_dbg(opts) } else { None }) }) });
+    } } else { None }) });
     let wdbg = if (al_truthy(&(xa_tgt_wasm_p(td0))) && (!opts.get("debug-comp-dir").is_none())) {
         xa_dwarf_obj_cli_dbg(opts)
     } else {

@@ -4672,6 +4672,7 @@ func xaBeWasmCompileModOpts(_ cmod: Any?, _ lmod: Any?, _ topFn: Any?, _ fnLblMa
     let shkFns = shk.0
     let remap = (dbg == nil ? shk.1 : nth(1, shk))
     let dbgRows = (dbg == nil ? nil : nth(2, shk))
+    let dbgLmaps = (dbg == nil ? nil : nth(3, shk))
     let exports = xaBeWasmRemapExports(exports0, remap, nil)
     let allNms = xaAppendFast(xaBeWasmImportNames(imports, nil), nth(2, fin))
     let types = xaObjWasmPpTypes(reverse(mc6["typelist"]), impR.0, shkFns)
@@ -4689,7 +4690,19 @@ func xaBeWasmCompileModOpts(_ cmod: Any?, _ lmod: Any?, _ topFn: Any?, _ fnLblMa
         ("elems", (nthunk == 0 ? nil : [[1, xaBeWasmRemapIdxs(tslots, remap, nil)]])),
         ("datas", segs),
         ("names", (xaBeWasmO(mc6, "strip") != nil ? nil : xaBeWasmKeepNames(allNms, 0, remap, nil))),
-        ("customs", xaBeWasmDwarfCustoms(nth(2, types), allNms, dbgRows, nimp, r0.1, r1.1, remap, dbg))
+        ("customs", xaObjWasmDwarfCustoms(
+            nth(2, types),
+            allNms,
+            dbgRows,
+            dbgLmaps,
+            nimp,
+            r0.1,
+            r1.1,
+            remap,
+            dbg,
+            cmod,
+            mc6["dbg-vmaps"]
+        ))
     ]
     return xaObjWasmEmit(spec)
 }

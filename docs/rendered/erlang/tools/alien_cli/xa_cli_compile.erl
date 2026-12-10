@@ -1134,9 +1134,10 @@ xac_debug_info_err(Opts) ->
                 false -> case (al_truthy(xac_non_x64_target_p(Opts)) andalso
                     (not al_truthy(xac_a64_target_p(Opts))) andalso
                     (not al_truthy(xac_apple_target_p(Opts))) andalso
+                    (not al_truthy(xac_android_target_p(Opts))) andalso
                     (not al_truthy(xac_windows_target_p(Opts))) andalso
                     (not al_truthy(xac_wasm_target_p(Opts)))) of
-                    true -> ("-g is not supported for --target " ++ maps:get("target", Opts, nil) ++ " yet (x86-64/AArch64 Linux, Apple Silicon Mach-O, Windows x64 COFF, and wasm32 only, see docs/DEBUG-INFO.md)");
+                    true -> ("-g is not supported for --target " ++ maps:get("target", Opts, nil) ++ " yet (x86-64/AArch64 Linux & Android, Apple Silicon Mach-O, Windows x64 COFF, and wasm32 only, see docs/DEBUG-INFO.md)");
                     false -> case (al_truthy(xac_apple_debug_link_p(Opts)) andalso (not al_truthy(xac_apple_link_host_ok_p()))) of
                         true -> ("-g with " ++ case (not al_null(maps:get("link-shared", Opts, nil))) of
     true -> "--link-shared";

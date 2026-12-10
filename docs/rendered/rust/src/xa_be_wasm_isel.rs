@@ -3963,7 +3963,7 @@ pub fn xa_be_wasm_emit_insts(insts: Val, i: Val, n: Val, bi: Val, fx: Val, mc: V
             xa_be_wasm_emit_insts(insts, al_wrap((i + 2)), n, bi, fx, tail(r), head(r))
         } else {
             let src = xa_air_inst_src(ins);
-            let acc0 = if (numberp(src) && (!(xa_be_wasm_o(mc, "dbg")).is_none())) {
+            let acc0 = if ((!src.is_none()) && (!(xa_be_wasm_o(mc, "dbg")).is_none())) {
                 cons(vec![sym("dbg"), src], acc)
             } else {
                 acc
@@ -4142,7 +4142,8 @@ pub fn xa_be_wasm_compile_fn(fn00: Val, dm: Val, flm: Val, rt_p: Val, mc: Val) -
                 true
             };
             let r = xa_be_wasm_emit_body(fn_, fx, mc);
-            cons(vec![nm, pv, fx.get("res"), reverse(fx.get("ltypes")), head(r)], tail(r))
+            let mc1 = xa_obj_wasm_rec_dbg_vmap(tail(r), rt_p, nm, fn_, fx, pv);
+            cons(vec![nm, pv, fx.get("res"), reverse(fx.get("ltypes")), head(r)], mc1)
         }
     }
 }

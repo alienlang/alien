@@ -433,21 +433,30 @@
     ((fx>= r 8) r)
     (t (nth r (list 0 2 1 3 7 6 4 5)))))
 
+;; True when DWARF type key `ty` names a tagged heap struct/ADT pointer (`struct:*` or `data:*`).
+(def xa-dwl-ptr-type-p (ty)
+  (and (stringp ty) (or (xa-dw-prefix-p ty "struct:") (xa-dw-prefix-p ty "data:"))))
+
 ;; Location expression of a value in register `r`: the tagged word, shown untagged (`word >> 3`) when it is a fixnum
 ;; (low three bits clear), as a computed value.
 (def xa-dwl-expr (r a64)
   (xa-dwc-bytes (reverse (list (fx+ 112 (xa-dwl-dwreg r a64)) 0 18 55 26 40 2 0 51 38 159))))
 
+;; Location expression of a tagged heap pointer in register `r`: clears the 3-bit low heap tag (`word & ~7`)
+;; before `DW_OP_stack_value` so `DW_TAG_pointer_type` dereferences (`p *p`) read the real heap object.
+(def xa-dwl-expr-ptr (r a64)
+  (xa-dwc-bytes (reverse (list (fx+ 112 (xa-dwl-dwreg r a64)) 0 55 32 26 159))))
+
 ;; Location-list bytes of ranges `rs` in a function at address `base`, terminated by the end-of-list entry.
-(def xa-dwl-loclist (rs base acc a64)
+(def xa-dwl-loclist (rs base acc a64 ptr-p)
   (if (null rs)
     (xa-dw-join (reverse (cons (xa-dw-join (list (xa-dw-u64 0) (xa-dw-u64 0))) acc)))
     (let* ((r (car rs))
-           (e (xa-dwl-expr (nth 2 r) a64)))
+           (e (if ptr-p (xa-dwl-expr-ptr (nth 2 r) a64) (xa-dwl-expr (nth 2 r) a64))))
       (xa-dwl-loclist (cdr rs) base
         (cons (xa-dw-join (list (xa-dw-u64 (fx+ base (nth 0 r))) (xa-dw-u64 (fx+ base (nth 1 r))) (xa-dw-u16 (string-length e)) e))
               acc)
-        a64))))
+        a64 ptr-p))))
 
 ;; Parameter entries `(name . loclist-offset-or-nil)` of one function, appending its lists to `loc` (reversed byte
 ;; strings, `pos` bytes so far); returns `(entries pos . loc)`.
@@ -457,7 +466,7 @@
     (let ((rs (if (pairp ranges) (car ranges) nil)))
       (if (null rs)
         (xa-dwl-fn-params (cdr names) (if (pairp ranges) (cdr ranges) nil) base pos loc (cons (cons (car names) nil) acc) a64)
-        (let ((ll (xa-dwl-loclist rs base nil a64)))
+        (let ((ll (xa-dwl-loclist rs base nil a64 nil)))
           (xa-dwl-fn-params (cdr names) (cdr ranges) base (fx+ pos (string-length ll)) (cons ll loc)
             (cons (cons (car names) pos) acc) a64))))))
 
@@ -480,16 +489,18 @@
 ;; Local variables (`DW_TAG_variable` + `.debug_loc`)
 ;; ---------------------------------------------------------------------------
 
-;; DWARF 4 location expression bytes for local variable type `vty` (`"val"`, `"i64"`, `"f64"`, `"b1"`) at resolved
-;; location `xloc` (`(gpr . r)`, `(xmm . r)`, `(fpr . r)`, or `(mem . fp-off)`).
+;; DWARF 4 location expression bytes for local variable type `vty` (`"val"`, `"i64"`, `"f64"`, `"b1"`, or
+;; `"struct:*"`/`"data:*"`) at resolved location `xloc` (`(gpr . r)`, `(xmm . r)`, `(fpr . r)`, or `(mem . fp-off)`).
 (def xa-dwl-local-expr (vty xloc a64)
   (let ((tag (car xloc))
-        (val (cdr xloc)))
+        (val (cdr xloc))
+        (ptr-p (xa-dwl-ptr-type-p vty)))
     (cond
       ((eq tag 'gpr)
-       (if (equal vty "val")
-         (xa-dwl-expr val a64)
-         (xa-dw-u8 (fx+ 80 (xa-dwl-dwreg val a64)))))
+       (cond
+         (ptr-p (xa-dwl-expr-ptr val a64))
+         ((equal vty "val") (xa-dwl-expr val a64))
+         (t (xa-dw-u8 (fx+ 80 (xa-dwl-dwreg val a64))))))
       ((or (eq tag 'xmm) (eq tag 'fpr))
        (let ((dwr (if a64 (fx+ 64 val) (fx+ 17 val))))
          (if (fx< dwr 32)
@@ -497,9 +508,10 @@
            (string-append (xa-dw-u8 144) (xa-dw-uleb dwr)))))
       ((eq tag 'mem)
        (let ((fb (string-append (xa-dw-u8 145) (xa-dw-sleb (fx- val 16)))))
-         (if (equal vty "val")
-           (string-append fb (xa-dwc-bytes (reverse (list 6 18 55 26 40 2 0 51 38 159))))
-           fb)))
+         (cond
+           (ptr-p (string-append fb (xa-dwc-bytes (reverse (list 6 55 32 26 159)))))
+           ((equal vty "val") (string-append fb (xa-dwc-bytes (reverse (list 6 18 55 26 40 2 0 51 38 159)))))
+           (t fb))))
       (t ""))))
 
 ;; Sign-extend an 8-bit unsigned byte `b`.
@@ -1016,26 +1028,47 @@
         (xa-dwl-emit-var-locs resolved pos loc rels rel1 acc)))))
 
 ;; Parameter location-list relocations for Mach-O 64 (`rel1` non-nil) across ranges `rs` starting at `pos`.
-(def xa-dwl-param-loc-rels (rs pos rel1 acc)
+(def xa-dwl-param-loc-rels (rs pos rel1 ptr-p acc)
   (if (or (null rs) (null rel1))
     acc
     (let* ((r (car rs))
-           (e (xa-dwl-expr (nth 2 r) t))
+           (e (if ptr-p (xa-dwl-expr-ptr (nth 2 r) t) (xa-dwl-expr (nth 2 r) t)))
            (esz (fx+ 18 (string-length e))))
-      (xa-dwl-param-loc-rels (cdr rs) (fx+ pos esz) rel1 (cons (cons (fx+ pos 8) rel1) (cons (cons pos rel1) acc))))))
+      (xa-dwl-param-loc-rels (cdr rs) (fx+ pos esz) rel1 ptr-p (cons (cons (fx+ pos 8) rel1) (cons (cons pos rel1) acc))))))
 
-;; Like `xa-dwl-fn-params`, also collecting Mach-O 64 `rel1` relocations on `.debug_loc` range entries.
-(def xa-dwl-fn-params-rel (names ranges base pos loc rels acc a64 rel1)
+;; Normalize a type-table parameter type into a DWARF type-map key (`"struct:<name>"`, `"data:<name>"`, or `"val"`).
+(def xa-dwl-param-type-key (ty)
+  (cond
+    ((stringp ty)
+     (let ((s (string-downcase ty)))
+       (if (or (xa-dw-prefix-p s "struct:") (xa-dw-prefix-p s "data:")) s "val")))
+    ((symbolp ty) (xa-dwl-param-type-key (symbol-to-string ty)))
+    ((pairp ty) (xa-dwl-param-type-key (car ty)))
+    (t "val")))
+
+;; Parameter type-key list for function `name` from `ftypes` (nil when unavailable).
+(def xa-dwl-fn-ptypes (name ftypes)
+  (let ((hit (if (null ftypes) nil (xa-sb-get name ftypes))))
+    (if (and (pairp hit) (pairp (cdr hit)) (pairp (car (cdr hit))))
+      (car (cdr hit))
+      nil)))
+
+;; Like `xa-dwl-fn-params`, also collecting Mach-O 64 `rel1` relocations on `.debug_loc` range entries and
+;; carrying per-parameter type keys `(list name loc-off-or-nil ty-key)`.
+(def xa-dwl-fn-params-rel (names ptys ranges base pos loc rels acc a64 rel1)
   (if (null names)
     (list (reverse acc) pos loc rels)
-    (let ((rs (if (pairp ranges) (car ranges) nil)))
+    (let ((rs (if (pairp ranges) (car ranges) nil))
+          (tk (if (pairp ptys) (xa-dwl-param-type-key (car ptys)) "val"))
+          (pt1 (if (pairp ptys) (cdr ptys) nil)))
       (if (null rs)
-        (xa-dwl-fn-params-rel (cdr names) (if (pairp ranges) (cdr ranges) nil) base pos loc rels
-          (cons (cons (car names) nil) acc) a64 rel1)
-        (let ((ll (xa-dwl-loclist rs base nil a64))
-              (pr (xa-dwl-param-loc-rels rs pos rel1 rels)))
-          (xa-dwl-fn-params-rel (cdr names) (cdr ranges) base (fx+ pos (string-length ll)) (cons ll loc) pr
-            (cons (cons (car names) pos) acc) a64 rel1))))))
+        (xa-dwl-fn-params-rel (cdr names) pt1 (if (pairp ranges) (cdr ranges) nil) base pos loc rels
+          (cons (list (car names) nil tk) acc) a64 rel1)
+        (let* ((ptr-p (xa-dwl-ptr-type-p tk))
+               (ll (xa-dwl-loclist rs base nil a64 ptr-p))
+               (pr (xa-dwl-param-loc-rels rs pos rel1 ptr-p rels)))
+          (xa-dwl-fn-params-rel (cdr names) pt1 (cdr ranges) base (fx+ pos (string-length ll)) (cons ll loc) pr
+            (cons (list (car names) pos tk) acc) a64 rel1))))))
 
 ;; Compute both formal parameters and local variables for all user records `fs`:
 ;; returns `#(param-map var-map debug-loc-bytes loc-rels)`.
@@ -1049,9 +1082,10 @@
            (pnames (if (and (not (null funs)) (at f 3) (fx= (at f 6) 0) (not (xa-dwl-f64-fn-p (at f 2) ftypes)))
                      (xa-dwl-params (xa-sb-get-val (at f 2) funs))
                      nil))
+           (ptys (if (null pnames) nil (xa-dwl-fn-ptypes (at f 2) ftypes)))
            (pr (if (null pnames)
                  (list nil pos loc rels)
-                 (xa-dwl-fn-params-rel pnames (xa-dwl-fn-locs img (fx- flo vb) (fx- fhi flo) (length pnames) a64)
+                 (xa-dwl-fn-params-rel pnames ptys (xa-dwl-fn-locs img (fx- flo vb) (fx- fhi flo) (length pnames) a64)
                    flo pos loc rels nil a64 rel1)))
            (pm1 (if (null (nth 0 pr)) pm (put pm flo (nth 0 pr))))
            (lhit (if (and (at f 3) (mapp fn-locals-map)) (xa-dwl-find-fn-entry (at f 7) fn-locals-map) nil))

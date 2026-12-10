@@ -452,6 +452,7 @@ enum XaRunTestsLib {
             "tests/compiler/p3_dwarf_a64_macho_test.aln",
             "tests/compiler/p4_dwarf_locals_inlined_test.aln",
             "tests/compiler/p5_high_arity_leaf_inline_test.aln",
+            "tests/compiler/p5_dwarf_10target_structs_test.aln",
             "tests/run_alien_s_selftest.aln",
             "tests/run_alien_s_num_selftest.aln",
             "tests/run_alien_s_s2_mmio_test.aln",

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 142 fns, 0 structs | 5 effectful]
+// [Alien pure view (js) | 172 fns, 0 structs | 7 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1308,12 +1308,474 @@ function xaDwLang() {
   return 32768n;
 }
 
+/** Initialize a deduplicated `.debug_str` builder `#(str->off chunks-rev next-off)` with the empty string at 0. */
+function xaDwStrtabNew() {
+  return [mapPut(new Map(), "", 0n), [xaDwU8(0n)], 1n];
+}
+
+/** Intern string `s` in `.debug_str` builder `st`, returning `(offset . new-st)`. */
+function xaDwStrtabAdd(s, st) {
+  const m = al_at(st, 0n);
+  const hit = (m.get(s) ?? null);
+  if (numberp(hit)) {
+    return cons(hit, st);
+  } else {
+    const off = al_at(st, 2n);
+    return cons(
+      off,
+      [mapPut(m, s, off), cons(xaDwCstr(s), al_at(st, 1n)), al_wrap((off + al_wrap((al_len(s) + 1n))))]
+    );
+  }
+}
+
+/** Finalize `.debug_str` builder `st` into one byte string. */
+function xaDwStrtabBytes(st) {
+  return xaDwJoin(reverse(al_at(st, 1n)));
+}
+
+/** Module prefix up to and including the last `/` in `s`, or `""` when unqualified. */
+function xaDwModPfx(s, i, last) {
+  if ((i >= al_len(s))) {
+    if ((last < 0n)) {
+      return "";
+    } else {
+      return al_sub(s, 0n, al_wrap((last + 1n)));
+    }
+  } else {
+    return xaDwModPfx(s, al_wrap((i + 1n)), ((al_at(s, i) === 47n) ? i : last));
+  }
+}
+
+/** Resolve non-generic `(type Name Target)` alias chains up to `depth` steps (cycle-safe), honoring module prefix `pfx`. */
+function xaDwResolveAlias(nm, aliases, pfx, depth) {
+  if (((depth <= 0n) || (aliases === null))) {
+    return nm;
+  } else {
+    const q = (al_bool((al_len(pfx) > 0n)) && al_bool((stringFind(nm, "/", 0n) < 0n)));
+    const hit = (al_truthy(q) ? (aliases.get((pfx + nm)) ?? null) : null);
+    const tgt = (stringp(hit) ? hit : (aliases.get(nm) ?? null));
+    if (((!stringp(tgt)) || al_equal(tgt, nm))) {
+      return nm;
+    } else {
+      const npfx = ((stringFind(nm, "/", 0n) >= 0n) ? xaDwModPfx(nm, 0n, -1n) : pfx);
+      return xaDwResolveAlias(tgt, aliases, npfx, al_wrap((depth - 1n)));
+    }
+  }
+}
+
+/** Map a declared struct field type name (resolving `(type ...)` aliases) to a raw-unbox key (`"i64"`, `"f64"`, `"val"`). */
+function xaDwFieldTy(tname, aliases, pfx) {
+  const s = xaDwResolveAlias(stringDowncase(tname), aliases, pfx, 16n);
+  if ((al_equal(s, "i64") || al_equal(s, "fixnum"))) {
+    return "i64";
+  } else if ((al_equal(s, "f64") || al_equal(s, "float"))) {
+    return "f64";
+  } else {
+    return "val";
+  }
+}
+
+/** True when lowercased symbol `s` is a built-in type name or `!T` unique container type. */
+function xaDwBuiltinTyP(s) {
+  if (((al_len(s) > 1n) && (al_at(s, 0n) === 33n))) {
+    return xaTypeFbipBaseP(al_sub(s, 1n, al_len(s)));
+  } else if (al_truthy(xaNumPrimNameP(s))) {
+    return true;
+  } else if (al_truthy(xaBuiltinTypeNameP(s))) {
+    return al_bool((!(al_equal(s, "values") ||
+      al_equal(s, "struct") ||
+      al_equal(s, "data") ||
+      al_equal(s, "type") ||
+      al_equal(s, "module") ||
+      al_equal(s, "import") ||
+      al_equal(s, "t") ||
+      al_equal(s, "nil") ||
+      al_equal(s, "_") ||
+      al_equal(s, "?") ||
+      al_equal(s, "or") ||
+      al_equal(s, "tuple"))));
+  } else {
+    return null;
+  }
+}
+
 /**
- * The abbreviation table:
+ * True when lowercased symbol `s` is a type expression in a 2-element struct field spec `(a b)`.
+ * Mirrors `xa-mac-field-texpr-p-in`: built-in type, qualified `mod/Type`, generic type param, or declared type name.
+ */
+function xaDwTexprSymP(s, tnames, tpset, pfx) {
+  return al_or(
+    xaDwBuiltinTyP(s),
+    () => (
+      al_bool((stringFind(s, "/", 0n) >= 0n)) ||
+      (
+        al_bool(tpset.has(s)) ||
+        (al_bool(tnames.has(s)) || (al_bool((al_len(pfx) > 0n)) && al_bool(tnames.has((pfx + s)))))
+      )
+    )
+  );
+}
+
+/** True when every `(fname . fty)` pair in `fs` has field type `want`. */
+function xaDwAllFieldTyP(fs, want) {
+  if ((fs === null)) {
+    return true;
+  } else if (al_equal(tail(head(fs)), want)) {
+    return xaDwAllFieldTyP(tail(fs), want);
+  } else {
+    return null;
+  }
+}
+
+/** Read items inside a parenthesized list from `i` up to `)` as forward `(sym-str . is-list-p)` pairs. */
+function xaDwListItems(s, i, n, acc) {
+  const j = xaDwSkipWs(s, i, n);
+  if (((j >= n) || (al_at(s, j) === 41n))) {
+    return reverse(acc);
+  } else if ((al_at(s, j) === 40n)) {
+    const r = xaDwReadSym(s, al_wrap((j + 1n)), n);
+    return xaDwListItems(s, xaDwSkipDatum(s, j, n, 0n), n, cons(cons(((r === null) ? "any" : head(r)), true), acc));
+  } else {
+    const r = xaDwReadSym(s, j, n);
+    return xaDwListItems(s, xaDwSkipDatum(s, j, n, 0n), n, ((r === null) ? acc : cons(cons(head(r), null), acc)));
+  }
+}
+
+/** Build a map of generic type parameter names from `(Name a ...)` header items `cdr-items`. */
+function xaDwTparamsMap(items, m) {
+  if ((items === null)) {
+    return m;
+  } else {
+    return xaDwTparamsMap(tail(items), mapPut(m, head(head(items)), true));
+  }
+}
+
+/** Append untyped `(name . "val")` pairs for each `(sym . is-list-p)` item in `xs` onto `acc`. */
+function xaDwUntypedItems(xs, acc) {
+  if ((xs === null)) {
+    return acc;
+  } else {
+    return xaDwUntypedItems(tail(xs), cons(cons(head(head(xs)), "val"), acc));
+  }
+}
+
+/**
+ * Parse struct/variant field specs from `i` to `)` into ordered `(field-name . type-key)` pairs.
+ * Mirrors `xa-mac-field-texpr-p-in`: a sole parenthesized form `(a b ...)` is a single typed field only when
+ * its tail is empty or a refinement list and `b` is a list or recognized type name; otherwise it is a grouped
+ * untyped field list `(defstruct pt (x y))`. ADT variants (`data-p` non-nil) never use grouped lists.
+ */
+function xaDwStructFieldSpecs(s, i, n, dataP, tnames, aliases, tpset, pfx, acc) {
+  const j = xaDwSkipWs(s, i, n);
+  if (((j >= n) || (al_at(s, j) === 41n))) {
+    return reverse(acc);
+  } else if ((al_at(s, j) === 40n)) {
+    const nxt = xaDwSkipDatum(s, j, n, 0n);
+    const more = (() => {
+      const k = xaDwSkipWs(s, nxt, n);
+      return (al_bool((k < n)) && al_bool((!(al_at(s, k) === 41n))));
+    })();
+    const items = xaDwListItems(s, al_wrap((j + 1n)), n, null);
+    const nxs = al_len(items);
+    const tailOk = (
+      (nxs === 2n)
+        ? true
+        : al_or(
+          ((nxs === 3n) ? tail(nth(2n, items)) : null),
+          () => (al_bool((nxs >= 3n)) && al_equal(head(nth(2n, items)), ":where"))
+        )
+    );
+    const texprOk = (
+      (nxs >= 2n)
+        ? al_or(tail(nth(1n, items)), () => xaDwTexprSymP(head(nth(1n, items)), tnames, tpset, pfx))
+        : null
+    );
+    if ((items === null)) {
+      return xaDwStructFieldSpecs(s, nxt, n, dataP, tnames, aliases, tpset, pfx, acc);
+    } else if (al_truthy(dataP)) {
+      return xaDwStructFieldSpecs(s, nxt, n, dataP, tnames, aliases, tpset, pfx, cons(cons(head(nth(0n, items)), "val"), acc));
+    } else if ((al_truthy(more) || (!(acc === null)) || (al_truthy(tailOk) && al_truthy(texprOk)))) {
+      return xaDwStructFieldSpecs(s, nxt, n, dataP, tnames, aliases, tpset, pfx, cons(
+        cons(
+          head(nth(0n, items)),
+          (pairp(tail(items)) ? xaDwFieldTy(head(nth(1n, items)), aliases, pfx) : "val")
+        ),
+        acc
+      ));
+    } else {
+      return xaDwStructFieldSpecs(s, nxt, n, dataP, tnames, aliases, tpset, pfx, xaDwUntypedItems(items, acc));
+    }
+  } else {
+    const r = xaDwReadSym(s, j, n);
+    return xaDwStructFieldSpecs(s, xaDwSkipDatum(s, j, n, 0n), n, dataP, tnames, aliases, tpset, pfx, ((r === null) ? acc : cons(cons(head(r), "val"), acc)));
+  }
+}
+
+/**
+ * Convert `(fname . fty)` pairs into `#(fname fty byte-offset)` records starting at `off` (8-byte stride).
+ * When `force-val` is non-nil (boxed structs and ADTs), every field has type `"val"` (`aln_value`).
+ */
+function xaDwMakeFieldRecs(fs, off, forceVal, acc) {
+  if ((fs === null)) {
+    return reverse(acc);
+  } else {
+    const fty = (al_truthy(forceVal) ? "val" : tail(head(fs)));
+    return xaDwMakeFieldRecs(tail(fs), al_wrap((off + 8n)), forceVal, cons([head(head(fs)), fty, off], acc));
+  }
+}
+
+/** Collect compound struct specs for a `data` ADT's variants from `i` to `)`. */
+function xaDwDataStructSpecs(s, i, n, pfx, tnames, aliases, acc) {
+  const j = xaDwSkipWs(s, i, n);
+  if (((j >= n) || (al_at(s, j) === 41n))) {
+    return acc;
+  } else if ((al_at(s, j) === 40n)) {
+    const nxt = xaDwSkipDatum(s, j, n, 0n);
+    const r = xaDwReadSym(s, al_wrap((j + 1n)), n);
+    if ((r === null)) {
+      return xaDwDataStructSpecs(s, nxt, n, pfx, tnames, aliases, acc);
+    } else {
+      const vn = (pfx + head(r));
+      const fs = xaDwStructFieldSpecs(s, tail(r), n, true, tnames, aliases, new Map(), pfx, null);
+      const frecs = cons(["_tag", "val", 16n], xaDwMakeFieldRecs(fs, 24n, true, null));
+      const bsz = al_wrap((24n + al_wrap((8n * al_len(fs)))));
+      return xaDwDataStructSpecs(s, nxt, n, pfx, tnames, aliases, cons([vn, ("data-var:" + stringDowncase(vn)), bsz, frecs], acc));
+    }
+  } else {
+    return xaDwDataStructSpecs(s, xaDwSkipDatum(s, j, n, 0n), n, pfx, tnames, aliases, acc);
+  }
+}
+
+/**
+ * Extract struct/ADT specs from one list form starting at `j` with head `hd` ending at `he`.
+ * Non-generic structs with 1..6 all-`i64` or all-`f64` fields (after resolving `(type ...)` aliases) use
+ * unboxed layout at offset 16; all other structs and ADTs use boxed `vec` layout at offset 24 (ADT `_tag` at 16).
+ */
+function xaDwFormStructs(s, n, hd, he, pfx, tnames, aliases, acc) {
+  if ((al_equal(hd, "struct") || al_equal(hd, "defstruct"))) {
+    const k = xaDwSkipWs(s, he, n);
+    const isGen = (al_bool((k < n)) && al_bool((al_at(s, k) === 40n)));
+    const nm = xaDwReadDefName(s, he, n);
+    const tpset = (
+      al_truthy(isGen)
+        ? xaDwTparamsMap(tail(xaDwListItems(s, al_wrap((k + 1n)), n, null)), new Map())
+        : new Map()
+    );
+    const after = xaDwSkipDatum(s, k, n, 0n);
+    if ((nm === null)) {
+      return acc;
+    } else {
+      const qn = (pfx + nm);
+      const fs = xaDwStructFieldSpecs(s, after, n, null, tnames, aliases, tpset, pfx, null);
+      const nf = al_len(fs);
+      const isRaw = (
+        (!al_truthy(isGen))
+          ? (
+            (nf >= 1n)
+              ? ((nf <= 6n) ? al_or(xaDwAllFieldTyP(fs, "i64"), () => xaDwAllFieldTyP(fs, "f64")) : null)
+              : null
+          )
+          : null
+      );
+      const frecs = (
+        al_truthy(isRaw)
+          ? xaDwMakeFieldRecs(fs, 16n, null, null)
+          : xaDwMakeFieldRecs(fs, 24n, true, null)
+      );
+      const bsz = al_wrap(((al_truthy(isRaw) ? 16n : 24n) + al_wrap((8n * nf))));
+      return cons([qn, ("struct:" + stringDowncase(qn)), bsz, frecs], acc);
+    }
+  } else if (al_equal(hd, "data")) {
+    const k = xaDwSkipWs(s, he, n);
+    const nm = xaDwReadDefName(s, he, n);
+    const after = xaDwSkipDatum(s, k, n, 0n);
+    if ((nm === null)) {
+      return acc;
+    } else {
+      const qn = (pfx + nm);
+      const base = [qn, ("struct:" + stringDowncase(qn)), 24n, [["_tag", "val", 16n]]];
+      return xaDwDataStructSpecs(s, after, n, pfx, tnames, aliases, cons(base, acc));
+    }
+  } else {
+    return acc;
+  }
+}
+
+/**
+ * Record declared type names (`struct`/`defstruct`/`data`/`newtype`/`type`) and non-generic `(type Name Target)`
+ * aliases from one list form into `(tnames . aliases)`.
+ */
+function xaDwTdeclForm(s, n, hd, he, pfx, st) {
+  if ((al_equal(hd, "struct") ||
+    al_equal(hd, "defstruct") ||
+    al_equal(hd, "data") ||
+    al_equal(hd, "newtype"))) {
+    const nm = xaDwReadDefName(s, he, n);
+    if ((nm === null)) {
+      return st;
+    } else {
+      return cons(mapPut(head(st), (pfx + nm), true), tail(st));
+    }
+  } else if (al_equal(hd, "type")) {
+    const k = xaDwSkipWs(s, he, n);
+    const isGen = (al_bool((k < n)) && al_bool((al_at(s, k) === 40n)));
+    const nm = xaDwReadDefName(s, he, n);
+    if ((nm === null)) {
+      return st;
+    } else {
+      const qn = (pfx + nm);
+      const tn1 = mapPut(head(st), qn, true);
+      const after = xaDwSkipDatum(s, k, n, 0n);
+      const tgt = (al_truthy(isGen) ? null : xaDwReadDefName(s, after, n));
+      return cons(tn1, (stringp(tgt) ? mapPut(tail(st), qn, tgt) : tail(st)));
+    }
+  } else {
+    return st;
+  }
+}
+
+/** Scan `(module m ...)` body forms from `i` to `)` for type declarations and aliases into `(tnames . aliases)`. */
+function xaDwTdeclMod(s, i, n, pfx, st) {
+  const j = xaDwSkipWs(s, i, n);
+  if (((j >= n) || (al_at(s, j) === 41n))) {
+    return st;
+  } else if ((al_at(s, j) === 40n)) {
+    const h = xaDwReadSym(s, al_wrap((j + 1n)), n);
+    return xaDwTdeclMod(s, xaDwSkipDatum(s, j, n, 0n), n, pfx, ((h === null) ? st : xaDwTdeclForm(s, n, head(h), tail(h), pfx, st)));
+  } else {
+    return xaDwTdeclMod(s, xaDwSkipDatum(s, j, n, 0n), n, pfx, st);
+  }
+}
+
+/** Scan top-level forms of source text `s` from `i` for type declarations and aliases into `(tnames . aliases)`. */
+function xaDwTdeclTop(s, i, n, st) {
+  const j = xaDwSkipWs(s, i, n);
+  if ((j >= n)) {
+    return st;
+  } else {
+    const e = xaDwSkipDatum(s, j, n, 0n);
+    const h = ((al_at(s, j) === 40n) ? xaDwReadSym(s, al_wrap((j + 1n)), n) : null);
+    const hd = ((h === null) ? "" : head(h));
+    if (al_equal(hd, "module")) {
+      const m = xaDwReadSym(s, tail(h), n);
+      return xaDwTdeclTop(s, e, n, ((m === null) ? st : xaDwTdeclMod(s, tail(m), n, (head(m) + "/"), st)));
+    } else if ((h === null)) {
+      return xaDwTdeclTop(s, e, n, st);
+    } else {
+      return xaDwTdeclTop(s, e, n, xaDwTdeclForm(s, n, hd, tail(h), "", st));
+    }
+  }
+}
+
+/** Scan `(module m ...)` body forms from `i` to `)` for `defstruct`/`struct`/`data` declarations. */
+function xaDwScanStructsMod(s, i, n, pfx, tnames, aliases, acc) {
+  const j = xaDwSkipWs(s, i, n);
+  if (((j >= n) || (al_at(s, j) === 41n))) {
+    return acc;
+  } else if ((al_at(s, j) === 40n)) {
+    const h = xaDwReadSym(s, al_wrap((j + 1n)), n);
+    return xaDwScanStructsMod(s, xaDwSkipDatum(s, j, n, 0n), n, pfx, tnames, aliases, ((h === null) ? acc : xaDwFormStructs(s, n, head(h), tail(h), pfx, tnames, aliases, acc)));
+  } else {
+    return xaDwScanStructsMod(s, xaDwSkipDatum(s, j, n, 0n), n, pfx, tnames, aliases, acc);
+  }
+}
+
+/** Scan top-level forms of source text `s` from `i` for `defstruct`/`struct`/`data` declarations. */
+function xaDwScanStructsTop(s, i, n, tnames, aliases, acc) {
+  const j = xaDwSkipWs(s, i, n);
+  if ((j >= n)) {
+    return acc;
+  } else {
+    const e = xaDwSkipDatum(s, j, n, 0n);
+    const h = ((al_at(s, j) === 40n) ? xaDwReadSym(s, al_wrap((j + 1n)), n) : null);
+    const hd = ((h === null) ? "" : head(h));
+    if (al_equal(hd, "module")) {
+      const m = xaDwReadSym(s, tail(h), n);
+      return xaDwScanStructsTop(s, e, n, tnames, aliases, ((m === null) ? acc : xaDwScanStructsMod(s, tail(m), n, (head(m) + "/"), tnames, aliases, acc)));
+    } else if ((h === null)) {
+      return xaDwScanStructsTop(s, e, n, tnames, aliases, acc);
+    } else {
+      return xaDwScanStructsTop(s, e, n, tnames, aliases, xaDwFormStructs(s, n, hd, tail(h), "", tnames, aliases, acc));
+    }
+  }
+}
+
+/** Read readable source files from `paths` into a forward list of texts. */
+/** @caps (!fs-ro !try) */
+function xaDwReadTexts(paths, acc) {
+  if ((paths === null)) {
+    return reverse(acc);
+  } else {
+    const r = xaTry(
+      (() => {
+        return readFile(head(paths));
+      })
+    );
+    const txt = ((al_eq(al_at(r, 0n), sym("ok")) && stringp(al_at(r, 1n))) ? al_at(r, 1n) : null);
+    return xaDwReadTexts(tail(paths), ((txt === null) ? acc : cons(txt, acc)));
+  }
+}
+
+/** Pass 1 over source texts `txts`: collect `(tnames . aliases)`. */
+function xaDwTdeclTexts(txts, st) {
+  if ((txts === null)) {
+    return st;
+  } else {
+    const txt = head(txts);
+    const n = al_len(txt);
+    const s0 = (((n >= 2n) && al_truthy(stringEqAt(txt, 0n, "#!"))) ? xaStdTokComment(txt, 2n, n) : 0n);
+    return xaDwTdeclTexts(tail(txts), xaDwTdeclTop(txt, s0, n, st));
+  }
+}
+
+/** Pass 2 over source texts `txts`: collect reversed `#(name key byte-size fields)` struct/ADT specs. */
+function xaDwScanStructsTexts(txts, tnames, aliases, acc) {
+  if ((txts === null)) {
+    return acc;
+  } else {
+    const txt = head(txts);
+    const n = al_len(txt);
+    const s0 = (((n >= 2n) && al_truthy(stringEqAt(txt, 0n, "#!"))) ? xaStdTokComment(txt, 2n, n) : 0n);
+    return xaDwScanStructsTexts(tail(txts), tnames, aliases, xaDwScanStructsTop(txt, s0, n, tnames, aliases, acc));
+  }
+}
+
+/** Deduplicate reversed struct/ADT specs by key (later definition wins) and return in declaration order. */
+function xaDwDedupStructs(rev, seen, acc) {
+  if ((rev === null)) {
+    return acc;
+  } else {
+    const sp = head(rev);
+    const k = al_at(sp, 1n);
+    if (seen.has(k)) {
+      return xaDwDedupStructs(tail(rev), seen, acc);
+    } else {
+      return xaDwDedupStructs(tail(rev), mapPut(seen, k, true), cons(sp, acc));
+    }
+  }
+}
+
+/** Scan all program source files `paths` for `defstruct`/`struct`/`data` specs (main source last so it wins). */
+/** @caps (!fs-ro !try) */
+function xaDwScanStructs(paths) {
+  if ((paths === null)) {
+    return null;
+  } else {
+    const ordered = append(tail(paths), [head(paths)]);
+    const txts = xaDwReadTexts(ordered, null);
+    const td = xaDwTdeclTexts(txts, cons(new Map(), new Map()));
+    const a2 = xaDwScanStructsTexts(txts, head(td), tail(td), null);
+    return xaDwDedupStructs(a2, new Map(), null);
+  }
+}
+
+/**
+ * The abbreviation table (all string attributes use `DW_FORM_strp` = 14 into `.debug_str`):
  * 1 CU, 2 subprogram (decl, no kids), 3 subprogram (no decl, no kids), 4 subprogram (decl, frame_base, kids),
  * 5 formal_parameter (loclist), 6 formal_parameter (no loc), 7 base_type,
  * 8 variable (loclist), 9 variable (exprloc), 10 abstract subprogram (DW_INL_inlined),
- * 11 inlined_subroutine (no kids), 12 inlined_subroutine (with kids), 13 lexical_block (with kids).
+ * 11 inlined_subroutine (no kids), 12 inlined_subroutine (with kids), 13 lexical_block (with kids),
+ * 14 structure_type (with member kids), 15 member, 16 pointer_type.
  */
 function xaDwAbbrev() {
   return xaDwcBytes(
@@ -1323,13 +1785,13 @@ function xaDwAbbrev() {
         17n,
         1n,
         37n,
-        8n,
+        14n,
         19n,
         5n,
         3n,
-        8n,
+        14n,
         27n,
-        8n,
+        14n,
         17n,
         1n,
         85n,
@@ -1342,7 +1804,7 @@ function xaDwAbbrev() {
         46n,
         0n,
         3n,
-        8n,
+        14n,
         58n,
         15n,
         59n,
@@ -1357,7 +1819,7 @@ function xaDwAbbrev() {
         46n,
         0n,
         3n,
-        8n,
+        14n,
         17n,
         1n,
         18n,
@@ -1368,7 +1830,7 @@ function xaDwAbbrev() {
         46n,
         1n,
         3n,
-        8n,
+        14n,
         58n,
         15n,
         59n,
@@ -1385,7 +1847,7 @@ function xaDwAbbrev() {
         5n,
         0n,
         3n,
-        8n,
+        14n,
         73n,
         19n,
         2n,
@@ -1396,7 +1858,7 @@ function xaDwAbbrev() {
         5n,
         0n,
         3n,
-        8n,
+        14n,
         73n,
         19n,
         0n,
@@ -1405,7 +1867,7 @@ function xaDwAbbrev() {
         36n,
         0n,
         3n,
-        8n,
+        14n,
         62n,
         11n,
         11n,
@@ -1416,7 +1878,7 @@ function xaDwAbbrev() {
         52n,
         0n,
         3n,
-        8n,
+        14n,
         58n,
         15n,
         59n,
@@ -1431,7 +1893,7 @@ function xaDwAbbrev() {
         52n,
         0n,
         3n,
-        8n,
+        14n,
         58n,
         15n,
         59n,
@@ -1446,7 +1908,7 @@ function xaDwAbbrev() {
         46n,
         0n,
         3n,
-        8n,
+        14n,
         58n,
         15n,
         59n,
@@ -1494,31 +1956,110 @@ function xaDwAbbrev() {
         6n,
         0n,
         0n,
+        14n,
+        19n,
+        1n,
+        3n,
+        14n,
+        11n,
+        15n,
+        0n,
+        0n,
+        15n,
+        13n,
+        0n,
+        3n,
+        14n,
+        73n,
+        19n,
+        56n,
+        15n,
+        0n,
+        0n,
+        16n,
+        15n,
+        0n,
+        11n,
+        11n,
+        73n,
+        19n,
+        0n,
+        0n,
         0n
       ]
     )
   );
 }
 
-/** DIE of one DWARF 4 base type (`DW_TAG_base_type`, abbrev 7). */
-function xaDwOneBaseType(name, enc, sz) {
-  return xaDwJoin([xaDwU8(7n), xaDwCstr(name), xaDwU8(enc), xaDwU8(sz)]);
+/** Emit one DWARF 4 base type (`DW_TAG_base_type`, abbrev 7) into `st`, returning `#(bytes st1 rels1)`. */
+function xaDwOneBaseType(name, enc, sz, pos, st, elfRel, rels) {
+  const sr = xaDwStrtabAdd(name, st);
+  const b = xaDwJoin([xaDwU8(7n), xaDwU32(head(sr)), xaDwU8(enc), xaDwU8(sz)]);
+  const r1 = (al_truthy(elfRel) ? cons([al_wrap((pos + 1n)), 10n, sym("str"), head(sr)], rels) : rels);
+  return [b, tail(sr), r1];
 }
 
 /**
- * Emit the four Alien DWARF base types (`aln_value`, `i64`, `f64`, `b1`) starting at CU offset `off`:
- * returns `(bytes . type-key->cu-offset-map)`.
+ * Emit the four Alien DWARF base types (`aln_value`, `i64`, `f64`, `b1`) starting at CU offset `off` (section
+ * offset `pos`): returns `#(bytes type-key->cu-offset-map st1 rels1)`.
  */
-function xaDwBaseTypes(off) {
-  const bVal = xaDwOneBaseType("aln_value", 5n, 8n);
-  const oI64 = al_wrap((off + al_len(bVal)));
-  const bI64 = xaDwOneBaseType("i64", 5n, 8n);
-  const oF64 = al_wrap((oI64 + al_len(bI64)));
-  const bF64 = xaDwOneBaseType("f64", 4n, 8n);
-  const oB1 = al_wrap((oF64 + al_len(bF64)));
-  const bB1 = xaDwOneBaseType("b1", 2n, 1n);
-  const tm = mapPut(mapPut(mapPut(mapPut(new Map(), "val", off), "i64", oI64), "f64", oF64), "b1", oB1);
-  return cons(xaDwJoin([bVal, bI64, bF64, bB1]), tm);
+function xaDwBaseTypesSt(off, pos, st, elfRel, rels) {
+  const r0 = xaDwOneBaseType("aln_value", 5n, 8n, pos, st, elfRel, rels);
+  const o1 = al_wrap((off + 7n));
+  const p1 = al_wrap((pos + 7n));
+  const r1 = xaDwOneBaseType("i64", 5n, 8n, p1, al_at(r0, 1n), elfRel, al_at(r0, 2n));
+  const o2 = al_wrap((o1 + 7n));
+  const p2 = al_wrap((p1 + 7n));
+  const r2 = xaDwOneBaseType("f64", 4n, 8n, p2, al_at(r1, 1n), elfRel, al_at(r1, 2n));
+  const o3 = al_wrap((o2 + 7n));
+  const p3 = al_wrap((p2 + 7n));
+  const r3 = xaDwOneBaseType("b1", 2n, 1n, p3, al_at(r2, 1n), elfRel, al_at(r2, 2n));
+  const tm = mapPut(mapPut(mapPut(mapPut(new Map(), "val", off), "i64", o1), "f64", o2), "b1", o3);
+  return [
+    xaDwJoin([al_at(r0, 0n), al_at(r1, 0n), al_at(r2, 0n), al_at(r3, 0n)]),
+    tm,
+    al_at(r3, 1n),
+    al_at(r3, 2n)
+  ];
+}
+
+/** Emit `DW_TAG_member` DIEs (abbrev 15) for struct fields `fs` at section offset `pos`, returning `#(bytes st1 rels1)`. */
+function xaDwStructMembers(fs, tyMap, pos, st, elfRel, rels, parts) {
+  if ((fs === null)) {
+    return [xaDwJoin(reverse(parts)), st, rels];
+  } else {
+    const f = head(fs);
+    const sr = xaDwStrtabAdd(al_at(f, 0n), st);
+    const t0 = (tyMap.get(al_at(f, 1n)) ?? null);
+    const ty = (numberp(t0) ? t0 : (tyMap.get("val") ?? null));
+    const die = xaDwJoin([xaDwU8(15n), xaDwU32(head(sr)), xaDwU32(ty), xaDwUleb(al_at(f, 2n))]);
+    const r1 = (al_truthy(elfRel) ? cons([al_wrap((pos + 1n)), 10n, sym("str"), head(sr)], rels) : rels);
+    return xaDwStructMembers(tail(fs), tyMap, al_wrap((pos + al_len(die))), tail(sr), elfRel, r1, cons(die, parts));
+  }
+}
+
+/**
+ * Emit `DW_TAG_structure_type` + `DW_TAG_member` + `DW_TAG_pointer_type` DIEs for struct/ADT specs `specs`
+ * starting at CU offset `off` (section offset `pos`), updating `ty-map` with `key -> ptr-die-off`.
+ * Returns `#(bytes ty-map1 st1 rels1)`.
+ */
+function xaDwStructTypesSt(specs, tyMap, off, pos, ptrSz, st, elfRel, rels, parts) {
+  if ((specs === null)) {
+    return [xaDwJoin(reverse(parts)), tyMap, st, rels];
+  } else {
+    const sp = head(specs);
+    const sr = xaDwStrtabAdd(al_at(sp, 0n), st);
+    const head_2 = xaDwJoin([xaDwU8(14n), xaDwU32(head(sr)), xaDwUleb(al_at(sp, 2n))]);
+    const r1 = (al_truthy(elfRel) ? cons([al_wrap((pos + 1n)), 10n, sym("str"), head(sr)], rels) : rels);
+    const mr = xaDwStructMembers(al_at(sp, 3n), tyMap, al_wrap((pos + al_len(head_2))), tail(sr), elfRel, r1, null);
+    const sdie = xaDwJoin([head_2, al_at(mr, 0n), xaDwU8(0n)]);
+    const slen = al_len(sdie);
+    const poff = al_wrap((off + slen));
+    const pdie = xaDwJoin([xaDwU8(16n), xaDwU8(ptrSz), xaDwU32(off)]);
+    const tlen = al_wrap((slen + al_len(pdie)));
+    const tm1 = mapPut(tyMap, al_at(sp, 1n), poff);
+    return xaDwStructTypesSt(tail(specs), tm1, al_wrap((off + tlen)), al_wrap((pos + tlen)), ptrSz, al_at(mr, 1n), elfRel, al_at(mr, 2n), cons(pdie, cons(sdie, parts)));
+  }
 }
 
 /** Collect all distinct callee names from an inline node list (using mutual helper for nested children). */
@@ -1555,33 +2096,59 @@ function xaDwAllInlCallees(ks, inlSpans, seen, acc) {
 }
 
 /**
- * Emit abstract `DW_TAG_subprogram` DIEs (abbrev 10, `DW_INL_inlined`) for `callees` starting at CU offset `off`:
- * returns `(bytes . callee-name->cu-offset-map)`.
+ * Emit abstract `DW_TAG_subprogram` DIEs (abbrev 10, `DW_INL_inlined`) for `callees` starting at CU offset `off`
+ * (section offset `pos`): returns `#(bytes callee-name->cu-offset-map st1 rels1)`.
  */
-function xaDwAbstractSubs(callees, lmap, off, parts, m) {
+function xaDwAbstractSubsSt(callees, lmap, off, pos, st, elfRel, rels, parts, m) {
   if ((callees === null)) {
-    return cons(xaDwJoin(reverse(parts)), m);
+    return [xaDwJoin(reverse(parts)), m, st, rels];
   } else {
     const nm = head(callees);
     const fl = (mapp(lmap) ? xaDwGet2(lmap, nm, xaDwLineKey(nm)) : null);
     const file = (pairp(fl) ? head(fl) : 1n);
     const line = (pairp(fl) ? tail(fl) : 1n);
-    const die = xaDwJoin([xaDwU8(10n), xaDwCstr(nm), xaDwUleb(file), xaDwUleb(line), xaDwU8(1n)]);
-    return xaDwAbstractSubs(tail(callees), lmap, al_wrap((off + al_len(die))), cons(die, parts), mapPut(m, nm, off));
+    const sr = xaDwStrtabAdd(nm, st);
+    const die = xaDwJoin([xaDwU8(10n), xaDwU32(head(sr)), xaDwUleb(file), xaDwUleb(line), xaDwU8(1n)]);
+    const r1 = (al_truthy(elfRel) ? cons([al_wrap((pos + 1n)), 10n, sym("str"), head(sr)], rels) : rels);
+    const dlen = al_len(die);
+    return xaDwAbstractSubsSt(tail(callees), lmap, al_wrap((off + dlen)), al_wrap((pos + dlen)), tail(sr), elfRel, r1, cons(die, parts), mapPut(m, nm, off));
   }
 }
 
-/** DIEs of the parameter entries `ps` (`(name . loclist-offset-or-nil)`), typed by `ty-val`. */
-function xaDwParamDies(ps, tyVal, acc) {
+/** Resolve a parameter entry `(list name loc-off ty-key)` or legacy `(name . loc-off)` into its CU type offset. */
+function xaDwParamTy(p, tyMap) {
+  const tk = ((pairp(tail(p)) && pairp(tail(tail(p)))) ? nth(2n, p) : "val");
+  const hit = (tyMap.get(tk) ?? null);
+  if (numberp(hit)) {
+    return hit;
+  } else {
+    return (tyMap.get("val") ?? null);
+  }
+}
+
+/** Extract the optional `.debug_loc` offset from a parameter entry `(list name loc-off ty-key)` or `(name . loc-off)`. */
+function xaDwParamLoc(p) {
+  if (pairp(tail(p))) {
+    return nth(1n, p);
+  } else {
+    return tail(p);
+  }
+}
+
+/** DIEs of parameter entries `ps`, threading `.debug_str` builder `st`; returns `(bytes . st1)`. */
+function xaDwParamDies(ps, tyMap, st, acc) {
   if ((ps === null)) {
-    return xaDwJoin(reverse(acc));
+    return cons(xaDwJoin(reverse(acc)), st);
   } else {
     const p = head(ps);
-    return xaDwParamDies(tail(ps), tyVal, cons(
+    const sr = xaDwStrtabAdd(head(p), st);
+    const ty = xaDwParamTy(p, tyMap);
+    const lo = xaDwParamLoc(p);
+    return xaDwParamDies(tail(ps), tyMap, tail(sr), cons(
       (
-        (tail(p) === null)
-          ? xaDwJoin([xaDwU8(6n), xaDwCstr(head(p)), xaDwU32(tyVal)])
-          : xaDwJoin([xaDwU8(5n), xaDwCstr(head(p)), xaDwU32(tyVal), xaDwU32(tail(p))])
+        (lo === null)
+          ? xaDwJoin([xaDwU8(6n), xaDwU32(head(sr)), xaDwU32(ty)])
+          : xaDwJoin([xaDwU8(5n), xaDwU32(head(sr)), xaDwU32(ty), xaDwU32(lo)])
       ),
       acc
     ));
@@ -1589,14 +2156,15 @@ function xaDwParamDies(ps, tyVal, acc) {
 }
 
 /**
- * DIEs of local variable entries `vs` (`#(nm file line vty loc-off expr-or-nil block-p saddr eaddr)`),
- * wrapping shadowed inner bindings in `DW_TAG_lexical_block` (abbrev 13).
+ * DIEs of local variable entries `vs`, wrapping shadowed inner bindings in `DW_TAG_lexical_block` (abbrev 13),
+ * threading `.debug_str` builder `st`; returns `(bytes . st1)`.
  */
-function xaDwVarDies(vs, tyMap, acc) {
+function xaDwVarDies(vs, tyMap, st, acc) {
   if ((vs === null)) {
-    return xaDwJoin(reverse(acc));
+    return cons(xaDwJoin(reverse(acc)), st);
   } else {
     const v = head(vs);
+    const sr = xaDwStrtabAdd(al_at(v, 0n), st);
     const ty0 = (tyMap.get(al_at(v, 3n)) ?? null);
     const ty = (numberp(ty0) ? ty0 : (tyMap.get("val") ?? null));
     const file = ((al_at(v, 1n) > 0n) ? al_at(v, 1n) : 1n);
@@ -1606,21 +2174,14 @@ function xaDwVarDies(vs, tyMap, acc) {
       stringp(expr)
         ? xaDwJoin([
           xaDwU8(9n),
-          xaDwCstr(al_at(v, 0n)),
+          xaDwU32(head(sr)),
           xaDwUleb(file),
           xaDwUleb(line),
           xaDwU32(ty),
           xaDwUleb(al_len(expr)),
           expr
         ])
-        : xaDwJoin([
-          xaDwU8(8n),
-          xaDwCstr(al_at(v, 0n)),
-          xaDwUleb(file),
-          xaDwUleb(line),
-          xaDwU32(ty),
-          xaDwU32(al_at(v, 4n))
-        ])
+        : xaDwJoin([xaDwU8(8n), xaDwU32(head(sr)), xaDwUleb(file), xaDwUleb(line), xaDwU32(ty), xaDwU32(al_at(v, 4n))])
     );
     const die = (
       ((al_len(v) > 8n) && al_truthy(al_at(v, 6n)))
@@ -1633,7 +2194,7 @@ function xaDwVarDies(vs, tyMap, acc) {
         ])
         : vdie
     );
-    return xaDwVarDies(tail(vs), tyMap, cons(die, acc));
+    return xaDwVarDies(tail(vs), tyMap, tail(sr), cons(die, acc));
   }
 }
 
@@ -1678,25 +2239,29 @@ function xaDwInlDies(nodes, absMap, acc) {
   }
 }
 
-/** DIE bytes of one function record without children. */
-function xaDwSubprogramDie(f) {
-  if ((al_at(f, 5n) > 0n)) {
-    return xaDwJoin([
-      xaDwU8(2n),
-      xaDwCstr(al_at(f, 2n)),
-      xaDwUleb(al_at(f, 4n)),
-      xaDwUleb(al_at(f, 5n)),
-      xaDwU64(al_at(f, 0n)),
-      xaDwU32(al_wrap((al_at(f, 1n) - al_at(f, 0n))))
-    ]);
-  } else {
-    return xaDwJoin([
-      xaDwU8(3n),
-      xaDwCstr(al_at(f, 2n)),
-      xaDwU64(al_at(f, 0n)),
-      xaDwU32(al_wrap((al_at(f, 1n) - al_at(f, 0n))))
-    ]);
-  }
+/** DIE bytes of one function record without children, threading `.debug_str` builder `st`; returns `(bytes . st1)`. */
+function xaDwSubprogramDie(f, st) {
+  const sr = xaDwStrtabAdd(al_at(f, 2n), st);
+  return cons(
+    (
+      (al_at(f, 5n) > 0n)
+        ? xaDwJoin([
+          xaDwU8(2n),
+          xaDwU32(head(sr)),
+          xaDwUleb(al_at(f, 4n)),
+          xaDwUleb(al_at(f, 5n)),
+          xaDwU64(al_at(f, 0n)),
+          xaDwU32(al_wrap((al_at(f, 1n) - al_at(f, 0n))))
+        ])
+        : xaDwJoin([
+          xaDwU8(3n),
+          xaDwU32(head(sr)),
+          xaDwU64(al_at(f, 0n)),
+          xaDwU32(al_wrap((al_at(f, 1n) - al_at(f, 0n))))
+        ])
+    ),
+    tail(sr)
+  );
 }
 
 /** Collect top-level `(lo . hi)` PC intervals of inline nodes `inls`. */
@@ -1746,57 +2311,64 @@ function xaDwFilterVarBlocks(vs, used, acc) {
   }
 }
 
-/** DIE of a function record with children (`ps` parameters, `vs` local variables, `inls` inlined subroutines). */
-function xaDwSubprogramDieKids(f, ps, vs, inls, tyMap, absMap) {
+/** DIE of a function record with children (`ps`, `vs`, `inls`), threading `.debug_str` builder `st`: `(bytes . st1)`. */
+function xaDwSubprogramDieKids(f, ps, vs, inls, tyMap, absMap, st) {
   const vs1 = ((vs === null) ? null : xaDwFilterVarBlocks(vs, xaDwInlRanges(inls, null), null));
-  return xaDwJoin([
-    xaDwU8(4n),
-    xaDwCstr(al_at(f, 2n)),
-    xaDwUleb(al_at(f, 4n)),
-    xaDwUleb(al_at(f, 5n)),
-    xaDwU64(al_at(f, 0n)),
-    xaDwU32(al_wrap((al_at(f, 1n) - al_at(f, 0n)))),
-    xaDwU8(1n),
-    xaDwU8(156n),
-    ((ps === null) ? "" : xaDwParamDies(ps, (tyMap.get("val") ?? null), null)),
-    ((vs1 === null) ? "" : xaDwVarDies(vs1, tyMap, null)),
-    ((inls === null) ? "" : xaDwInlDies(inls, absMap, null)),
-    xaDwU8(0n)
-  ]);
+  const sr = xaDwStrtabAdd(al_at(f, 2n), st);
+  const pr = ((ps === null) ? cons("", tail(sr)) : xaDwParamDies(ps, tyMap, tail(sr), null));
+  const vr = ((vs1 === null) ? cons("", tail(pr)) : xaDwVarDies(vs1, tyMap, tail(pr), null));
+  return cons(
+    xaDwJoin([
+      xaDwU8(4n),
+      xaDwU32(head(sr)),
+      xaDwUleb(al_at(f, 4n)),
+      xaDwUleb(al_at(f, 5n)),
+      xaDwU64(al_at(f, 0n)),
+      xaDwU32(al_wrap((al_at(f, 1n) - al_at(f, 0n)))),
+      xaDwU8(1n),
+      xaDwU8(156n),
+      head(pr),
+      head(vr),
+      ((inls === null) ? "" : xaDwInlDies(inls, absMap, null)),
+      xaDwU8(0n)
+    ]),
+    tail(vr)
+  );
 }
 
-/** DIE byte strings of the function records, in order; `pm`/`vm`/`inlm` map record start to params/vars/inlines. */
-function xaDwSubprogramDies(fs, pm, vm, inlm, tyMap, absMap, acc) {
+/** DIE byte strings of the function records, threading `.debug_str` builder `st`: `(bytes-list . st1)`. */
+function xaDwSubprogramDies(fs, pm, vm, inlm, tyMap, absMap, st, acc) {
   if ((fs === null)) {
-    return reverse(acc);
+    return cons(reverse(acc), st);
   } else {
     const f = head(fs);
     const hasLine = al_bool((al_at(f, 5n) > 0n));
     const ps = ((al_truthy(hasLine) && mapp(pm)) ? (pm.get(al_at(f, 0n)) ?? null) : null);
     const vs = ((al_truthy(hasLine) && mapp(vm)) ? (vm.get(al_at(f, 0n)) ?? null) : null);
     const inls = ((al_truthy(hasLine) && mapp(inlm)) ? (inlm.get(al_at(f, 0n)) ?? null) : null);
-    return xaDwSubprogramDies(tail(fs), pm, vm, inlm, tyMap, absMap, cons(
-      (
-        ((ps === null) && (vs === null) && (inls === null))
-          ? xaDwSubprogramDie(f)
-          : xaDwSubprogramDieKids(f, ps, vs, inls, tyMap, absMap)
-      ),
-      acc
-    ));
+    const r = (
+      ((ps === null) && (vs === null) && (inls === null))
+        ? xaDwSubprogramDie(f, st)
+        : xaDwSubprogramDieKids(f, ps, vs, inls, tyMap, absMap, st)
+    );
+    return xaDwSubprogramDies(tail(fs), pm, vm, inlm, tyMap, absMap, tail(r), cons(head(r), acc));
   }
 }
 
 /**
- * One compile unit of `.debug_info`: header (version 4, abbrev offset 0, 8-byte addresses), the CU DIE, optional
- * base types and abstract inlined subprograms when `extra` (`#(pm vm inlm lmap)`) is given, and the subprograms.
+ * One compile unit of `.debug_info` threading `.debug_str` builder `st`: returns `(bytes . st1)`.
+ * `extra` is `#(pm vm inlm lmap loc-bytes structs)` (or nil for runtime CU).
  */
-function xaDwCuInfo(fs, name, compDir, rangesOff, lineOff, extra) {
+function xaDwCuInfo(fs, name, compDir, rangesOff, lineOff, extra, st) {
+  const sp0 = xaDwStrtabAdd(xaDwProducer(), st);
+  const sp1 = xaDwStrtabAdd(name, tail(sp0));
+  const sp2 = xaDwStrtabAdd(compDir, tail(sp1));
   const cu = xaDwJoin([
     xaDwU8(1n),
-    xaDwCstr(xaDwProducer()),
+    xaDwU32(head(sp0)),
     xaDwU16(xaDwLang()),
-    xaDwCstr(name),
-    xaDwCstr(compDir),
+    xaDwU32(head(sp1)),
+    xaDwU32(head(sp2)),
     xaDwU64(0n),
     xaDwU32(rangesOff),
     xaDwU32(lineOff)
@@ -1805,10 +2377,24 @@ function xaDwCuInfo(fs, name, compDir, rangesOff, lineOff, extra) {
   const vm = (vecp(extra) ? al_at(extra, 1n) : null);
   const inlm = (vecp(extra) ? al_at(extra, 2n) : null);
   const lmap = (vecp(extra) ? al_at(extra, 3n) : null);
+  const structs = ((vecp(extra) && (al_len(extra) > 5n)) ? al_at(extra, 5n) : null);
   const off0 = al_wrap((11n + al_len(cu)));
-  const needBt = ((mapp(pm) && al_bool((al_len(pm) > 0n))) || (mapp(vm) && al_bool((al_len(vm) > 0n))));
-  const bt = (al_truthy(needBt) ? xaDwBaseTypes(off0) : cons("", new Map()));
-  const off1 = al_wrap((off0 + al_len(head(bt))));
+  const needBt = (
+    al_bool((!(structs === null))) ||
+    ((mapp(pm) && al_bool((al_len(pm) > 0n))) || (mapp(vm) && al_bool((al_len(vm) > 0n))))
+  );
+  const bt = (
+    al_truthy(needBt)
+      ? xaDwBaseTypesSt(off0, 0n, tail(sp2), null, null)
+      : ["", new Map(), tail(sp2), null]
+  );
+  const off1 = al_wrap((off0 + al_len(al_at(bt, 0n))));
+  const stTy = (
+    (structs === null)
+      ? ["", al_at(bt, 1n), al_at(bt, 2n), null]
+      : xaDwStructTypesSt(structs, al_at(bt, 1n), off1, 0n, 8n, al_at(bt, 2n), null, null, null)
+  );
+  const off2 = al_wrap((off1 + al_len(al_at(stTy, 0n))));
   const callees = (
     (mapp(inlm) && (al_len(inlm) > 0n))
       ? xaDwAllInlCallees(xaDwcIsort(mapKeys(inlm)), inlm, new Map(), null)
@@ -1816,13 +2402,16 @@ function xaDwCuInfo(fs, name, compDir, rangesOff, lineOff, extra) {
   );
   const ab = (
     (callees === null)
-      ? cons("", new Map())
-      : xaDwAbstractSubs(callees, lmap, off1, null, new Map())
+      ? ["", new Map(), al_at(stTy, 2n), null]
+      : xaDwAbstractSubsSt(callees, lmap, off2, 0n, al_at(stTy, 2n), null, null, null, new Map())
   );
-  const subs = xaDwSubprogramDies(fs, pm, vm, inlm, tail(bt), tail(ab), null);
-  const body = xaDwJoin(cons(cu, cons(head(bt), cons(head(ab), append(subs, [xaDwU8(0n)])))));
+  const sr = xaDwSubprogramDies(fs, pm, vm, inlm, al_at(stTy, 1n), al_at(ab, 1n), al_at(ab, 2n), null);
+  const body = xaDwJoin(cons(
+    cu,
+    cons(al_at(bt, 0n), cons(al_at(stTy, 0n), cons(al_at(ab, 0n), append(head(sr), [xaDwU8(0n)]))))
+  ));
   const hdr = xaDwJoin([xaDwU16(4n), xaDwU32(0n), xaDwU8(8n)]);
-  return xaDwJoin([xaDwU32(al_wrap((al_len(hdr) + al_len(body)))), hdr, body]);
+  return cons(xaDwJoin([xaDwU32(al_wrap((al_len(hdr) + al_len(body)))), hdr, body]), tail(sr));
 }
 
 /**
@@ -1969,9 +2558,9 @@ function xaDwLine(fs, paths, ss) {
 }
 
 /**
- * The DWARF sections for the program CU (records `ufs`, statement rows `uss`, extra `#(pm vm inlm lmap loc-bytes)`
+ * The DWARF sections for the program CU (records `ufs`, statement rows `uss`, extra `#(pm vm inlm lmap loc-bytes structs)`
  * or nil, displayed sources `usrcs`, directory `comp-dir`) and the runtime CU (records `rfs`, displayed sources
- * `rsrcs`, directory `rt-comp-dir`): `#(info line ranges aranges loc)`.
+ * `rsrcs`, directory `rt-comp-dir`): `#(info line ranges aranges loc str)`.
  */
 function xaDwDebugSections(ufs, uss, uext, usrcs, rfs, rsrcs, compDir, rtCompDir) {
   const l1 = xaDwLine(ufs, usrcs, uss);
@@ -1979,14 +2568,17 @@ function xaDwDebugSections(ufs, uss, uext, usrcs, rfs, rsrcs, compDir, rtCompDir
   const uRuns = xaDwRuns(ufs, 0n, null, null);
   const rRuns = xaDwRuns(rfs, 0n, null, null);
   const rg1 = xaDwRanges(uRuns, null);
-  const i1 = xaDwCuInfo(ufs, ((usrcs === null) ? "<unknown>" : head(usrcs)), compDir, 0n, 0n, uext);
-  const i2 = xaDwCuInfo(rfs, "<alien-runtime>", rtCompDir, al_len(rg1), al_len(l1), null);
+  const i1r = xaDwCuInfo(ufs, ((usrcs === null) ? "<unknown>" : head(usrcs)), compDir, 0n, 0n, uext, xaDwStrtabNew());
+  const i1 = head(i1r);
+  const i2r = xaDwCuInfo(rfs, "<alien-runtime>", rtCompDir, al_len(rg1), al_len(l1), null, tail(i1r));
+  const i2 = head(i2r);
   return [
     (i1 + i2),
     (l1 + l2),
     (rg1 + xaDwRanges(rRuns, null)),
     (xaDwAranges(uRuns, 0n) + xaDwAranges(rRuns, al_len(i1))),
-    (vecp(uext) ? al_at(uext, 4n) : "")
+    (vecp(uext) ? al_at(uext, 4n) : ""),
+    xaDwStrtabBytes(tail(i2r))
   ];
 }
 
@@ -2252,7 +2844,8 @@ function xaDwElfSections(lay, dw, fs, frames) {
     xaDwSec(".debug_aranges", 1n, 0n, 0n, 0n, 0n, 0n, 0n, 1n, 0n, al_at(dw, 3n)),
     xaDwSec(".debug_frame", 1n, 0n, 0n, 0n, 0n, 0n, 0n, 8n, 0n, frames),
     xaDwSec(".debug_loc", 1n, 0n, 0n, 0n, 0n, 0n, 0n, 1n, 0n, al_at(dw, 4n)),
-    xaDwSec(".symtab", 2n, 0n, 0n, 0n, 0n, 12n, al_wrap((al_len(syms) + 1n)), 8n, 24n, head(st)),
+    xaDwSec(".debug_str", 1n, 48n, 0n, 0n, 0n, 0n, 0n, 1n, 1n, al_at(dw, 5n)),
+    xaDwSec(".symtab", 2n, 0n, 0n, 0n, 0n, 13n, al_wrap((al_len(syms) + 1n)), 8n, 24n, head(st)),
     xaDwSec(".strtab", 3n, 0n, 0n, 0n, 0n, 0n, 0n, 1n, 0n, tail(st)),
     xaDwSec(".shstrtab", 3n, 0n, 0n, 0n, 0n, 0n, 0n, 1n, 0n, "")
   ];
@@ -2316,7 +2909,7 @@ function xaDwarfElfFromCapture(cap, dbg, a64) {
     null,
     null
   );
-  const uext = [al_at(va, 0n), al_at(va, 1n), inlm, al_at(sc, 0n), al_at(va, 2n)];
+  const uext = [al_at(va, 0n), al_at(va, 1n), inlm, al_at(sc, 0n), al_at(va, 2n), xaDwScanStructs(usrcs)];
   const dw = xaDwDebugSections(ufs, xaDwsLabelRows(tbl, lo, hi), uext, al_at(disp, 1n), xaDwFilterUser(fs, null, null), append(al_at(disp, 3n), ["<alien-runtime>"]), al_at(disp, 0n), al_at(disp, 2n));
   const lay = [
     codeoff,
