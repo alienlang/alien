@@ -1,0 +1,963 @@
+;;; lib/os_net_wpan.aln -- Pure IEEE 802.15.4 MAC/CCM* protocol + stateless 6LoWPAN IPHC/FRAG codec.
+;;; Pure (--caps none --strict-types), zero os_sys, zero inline crypto primitives (CRYPTO_HITS = 0).
+;;; Direct imports: os_net_abi, os_net_access, os_net_wl_abi, os_net_wl_access, os_net_ipv6, result.
+;;; Specification: docs/ALIEN-OS-WIRELESS-DESIGN.md Section 5.1.
+
+(module os_net_wpan
+  (export
+    ;; Constants
+    WPAN-MAX-PHY-BYTES WPAN-MAX-PSDU-BYTES WPAN-KEY-ID-MAX
+    WPAN-TX-FC-MAX WPAN-RX-FC-MAX WPAN-TX-BLOCK-STRIDE
+    WPAN-6LO-MIN-DGRAM WPAN-6LO-MAX-DGRAM WPAN-6LO-MAX-SLOTS WPAN-6LO-SLOT-TTL-MS
+    WPAN-OP-TRX-OFF-SET WPAN-OP-PHY-CONFIG-READ WPAN-OP-RX-FIFO-FLUSH WPAN-OP-KEY-RAM-INIT
+    WPAN-OP-TX-ENABLE WPAN-OP-RX-ENABLE
+    LOWPAN-DISPATCH-IPHC LOWPAN-DISPATCH-FRAG1 LOWPAN-DISPATCH-FRAGN LOWPAN-DISPATCH-MESH
+    ;; Structs
+    WpanPeerConfig make-wpanpeerconfig wpanpeerconfig-p
+    wpanpeerconfig-peer-id wpanpeerconfig-pan-id wpanpeerconfig-key-id
+    wpanpeerconfig-key-epoch wpanpeerconfig-key-slot wpanpeerconfig-ext-addr
+    wpanpeerconfig-peer-ipv6 wpanpeerconfig-req-sec-level
+    WpanPeerCtrState make-wpanpeerctrstate wpanpeerctrstate-p
+    wpanpeerctrstate-peer-id wpanpeerctrstate-tx-fc-next wpanpeerctrstate-tx-fc-reserved-end
+    wpanpeerctrstate-tx-ctr-persisted wpanpeerctrstate-has-rx-fc wpanpeerctrstate-last-rx-fc
+    wpanpeerctrstate-rx-floor-persisted
+    WpanMacFrame make-wpanmacframe wpanmacframe-p
+    wpanmacframe-pan-id wpanmacframe-dst-ext wpanmacframe-src-ext wpanmacframe-sec-level
+    wpanmacframe-frame-ctr wpanmacframe-key-id wpanmacframe-aad wpanmacframe-payload
+    wpanmacframe-tag
+    SixLoFragSlot make-sixlofragslot sixlofragslot-p
+    sixlofragslot-key sixlofragslot-ifc-id sixlofragslot-rf-ep sixlofragslot-ifc-ep
+    sixlofragslot-peer-ext sixlofragslot-dst-ext sixlofragslot-key-epoch
+    sixlofragslot-dgram-tag sixlofragslot-dgram-size sixlofragslot-created-ms
+    sixlofragslot-stateless-ok sixlofragslot-udp-csum-elided sixlofragslot-covered-ranges
+    sixlofragslot-chunks sixlofragslot-total-covered
+    SixLoReasmTable make-sixloreasmtable sixloreasmtable-p
+    sixloreasmtable-slots sixloreasmtable-rf-ep sixloreasmtable-ifc-ep
+    WpanIphcResult make-wpaniphcresult wpaniphcresult-p
+    wpaniphcresult-decompressed-ipv6 wpaniphcresult-is-udp
+    wpaniphcresult-udp-from-nhc wpaniphcresult-udp-csum-elided
+    ;; Functions
+    wpan-requal-init-op-allowed-p wpan-build-ccm-nonce wpan-tag-len-for-sec-level
+    wpan-peer-config-valid-p wpan-peer-ctr-new wpan-peer-ctr-restore
+    wpan-tx-reserve-block wpan-tx-prepare-frame
+    wpan-rx-validate-and-open-op wpan-rx-commit-floor wpan-rx-authorize-delivery
+    wpan-iphc-decompress
+    wpan-6lo-reasm-new wpan-6lo-flush-epochs wpan-6lo-sweep-expired wpan-6lo-ingest-frag)
+
+  (import os_net_abi :as nabi)
+  (import os_net_access :as nacc)
+  (import os_net_wl_abi :as abi)
+  (import os_net_wl_access :as wla)
+  (import os_net_ipv6 :as ipv6)
+  (import result :as res)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants (Section 5.1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Maximum IEEE 802.15.4 PHY frame length in bytes (including 2-byte FCS).
+  (def WPAN-MAX-PHY-BYTES () -> i64 127)
+  ;; Maximum IEEE 802.15.4 MAC PSDU length in bytes (127 - 2-byte FCS).
+  (def WPAN-MAX-PSDU-BYTES () -> i64 125)
+  ;; Maximum 32-bit WPAN key identifier (WL-U32-MAX = 0xFFFFFFFF).
+  (def WPAN-KEY-ID-MAX () -> i64 4294967295)
+  ;; Hard fail-closed TX frame counter ceiling (0xFFFFFFFE).
+  (def WPAN-TX-FC-MAX () -> i64 4294967294)
+  ;; Exclusive upper bound for accepted RX frame counters (0xFFFFFFFF).
+  (def WPAN-RX-FC-MAX () -> i64 4294967295)
+  ;; Durable TX frame counter reservation block stride.
+  (def WPAN-TX-BLOCK-STRIDE () -> i64 256)
+  ;; Minimum uncompressed 6LoWPAN IPv6 datagram size in bytes.
+  (def WPAN-6LO-MIN-DGRAM () -> i64 40)
+  ;; Maximum uncompressed 6LoWPAN IPv6 datagram size in bytes (RFC 8200 minimum MTU).
+  (def WPAN-6LO-MAX-DGRAM () -> i64 1280)
+  ;; Maximum concurrent 6LoWPAN reassembly slots per interface.
+  (def WPAN-6LO-MAX-SLOTS () -> i64 4)
+  ;; Reassembly slot time-to-live in milliseconds.
+  (def WPAN-6LO-SLOT-TTL-MS () -> i64 10000)
+
+  ;; Closed non-RF REQUAL-INIT opcode 1: force transceiver into TRX_OFF state.
+  (def WPAN-OP-TRX-OFF-SET () -> i64 1)
+  ;; Closed non-RF REQUAL-INIT opcode 2: read static transceiver PHY configuration.
+  (def WPAN-OP-PHY-CONFIG-READ () -> i64 2)
+  ;; Closed non-RF REQUAL-INIT opcode 3: purge unread transceiver RX FIFO contents.
+  (def WPAN-OP-RX-FIFO-FLUSH () -> i64 3)
+  ;; Closed non-RF REQUAL-INIT opcode 4: initialize transceiver key RAM region.
+  (def WPAN-OP-KEY-RAM-INIT () -> i64 4)
+  ;; Forbidden RF-enabling opcode 10: transceiver TX enable (refused during REQUAL-INIT).
+  (def WPAN-OP-TX-ENABLE () -> i64 10)
+  ;; Forbidden RF-enabling opcode 11: transceiver RX enable (refused during REQUAL-INIT).
+  (def WPAN-OP-RX-ENABLE () -> i64 11)
+
+  ;; RFC 6282 LOWPAN_IPHC dispatch prefix byte (0x60, 011xxxxx).
+  (def LOWPAN-DISPATCH-IPHC () -> i64 96)
+  ;; RFC 4944 FRAG1 dispatch prefix byte (0xC0, 11000xxx).
+  (def LOWPAN-DISPATCH-FRAG1 () -> i64 192)
+  ;; RFC 4944 FRAGN dispatch prefix byte (0xE0, 11100xxx).
+  (def LOWPAN-DISPATCH-FRAGN () -> i64 224)
+  ;; RFC 4944 mesh header dispatch prefix byte (0x80, 10xxxxxx; unconditionally rejected).
+  (def LOWPAN-DISPATCH-MESH () -> i64 128)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Structs
+  ;; ---------------------------------------------------------------------------
+
+  ;; Certified per-peer 802.15.4 key, identity, and exact security-level binding.
+  (struct WpanPeerConfig
+    (peer-id i64) (pan-id i64) (key-id i64) (key-epoch i64)
+    (key-slot abi/KeySlotId) (ext-addr str) (peer-ipv6 str) (req-sec-level i64))
+
+  ;; Per-peer crash-ordered TX reservation window and monotonic RX replay floor.
+  (struct WpanPeerCtrState
+    (peer-id i64) (tx-fc-next i64) (tx-fc-reserved-end i64) (tx-ctr-persisted bool)
+    (has-rx-fc bool) (last-rx-fc i64) (rx-floor-persisted bool))
+
+  ;; Parsed IEEE 802.15.4 MAC security frame fields passed to RX validation.
+  (struct WpanMacFrame
+    (pan-id i64) (dst-ext str) (src-ext str) (sec-level i64)
+    (frame-ctr i64) (key-id i64) (aad str) (payload str) (tag str))
+
+  ;; Active 6LoWPAN reassembly slot keyed by the 8-tuple epoch/peer/tag identity.
+  (struct SixLoFragSlot
+    (key str) (ifc-id i64) (rf-ep i64) (ifc-ep i64) (peer-ext str) (dst-ext str)
+    (key-epoch i64) (dgram-tag i64) (dgram-size i64) (created-ms i64)
+    (stateless-ok bool) (udp-csum-elided bool)
+    (covered-ranges (list (pair i64 i64))) (chunks (map i64 str)) (total-covered i64))
+
+  ;; Epoch-bound table of active 6LoWPAN reassembly slots.
+  (struct SixLoReasmTable
+    (slots (map str SixLoFragSlot)) (rf-ep i64) (ifc-ep i64))
+
+  ;; Result of stateless RFC 6282 IPHC/NHC decompression.
+  (struct WpanIphcResult
+    (decompressed-ipv6 str) (is-udp bool) (udp-from-nhc bool) (udp-csum-elided bool))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Byte & Validation Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Read an unsigned 16-bit big-endian integer from wire s at byte offset off.
+  (def- read-u16-be ((s str) (off i64)) -> i64
+    (fxor (fxshl (byte s off) 8) (byte s (fx+ off 1))))
+
+  ;; Append an unsigned 16-bit big-endian integer to an affine string builder.
+  (def- push-u16-be ((sb !strbuf) (v i64)) -> !strbuf
+    (let (((s1 !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 8) 255))))
+      (strbuf-push-byte! s1 (fxand v 255))))
+
+  ;; Append an unsigned 16-bit little-endian integer to an affine string builder.
+  (def- push-u16-le ((sb !strbuf) (v i64)) -> !strbuf
+    (let (((s1 !strbuf) (strbuf-push-byte! sb (fxand v 255))))
+      (strbuf-push-byte! s1 (fxand (fxshr v 8) 255))))
+
+  ;; Append an unsigned 32-bit big-endian integer to an affine string builder.
+  (def- push-u32-be ((sb !strbuf) (v i64)) -> !strbuf
+    (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 24) 255)))
+           ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 16) 255)))
+           ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 8) 255))))
+      (strbuf-push-byte! s3 (fxand v 255))))
+
+  ;; Append an unsigned 32-bit little-endian integer to an affine string builder.
+  (def- push-u32-le ((sb !strbuf) (v i64)) -> !strbuf
+    (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand v 255)))
+           ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 8) 255)))
+           ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 16) 255))))
+      (strbuf-push-byte! s3 (fxand (fxshr v 24) 255))))
+
+  ;; Append n zero bytes to an affine string builder.
+  (def- push-zeros ((sb !strbuf) (n i64)) -> !strbuf
+    (if (fx<= n 0)
+      sb
+      (push-zeros (strbuf-push-byte! sb 0) (fx- n 1))))
+
+  ;; Return true iff key-slot carries a valid non-negative slot-id and positive generation.
+  (def- key-slot-valid-p ((ks abi/KeySlotId)) -> bool
+    (and (fx>= (abi/keyslotid-slot-id ks) 0)
+         (fx>= (abi/keyslotid-gen ks) 1)))
+
+  ;; Return true iff peer configuration fields satisfy structural 802.15.4 invariants.
+  (def wpan-peer-config-valid-p ((peer WpanPeerConfig)) -> bool
+    (and (fx>= (wpanpeerconfig-peer-id peer) 1)
+         (fx>= (wpanpeerconfig-pan-id peer) 0)
+         (fx<= (wpanpeerconfig-pan-id peer) 65535)
+         (fx>= (wpanpeerconfig-key-id peer) 1)
+         (fx<= (wpanpeerconfig-key-id peer) (WPAN-KEY-ID-MAX))
+         (fx>= (wpanpeerconfig-key-epoch peer) 1)
+         (key-slot-valid-p (wpanpeerconfig-key-slot peer))
+         (fx= (len (wpanpeerconfig-ext-addr peer)) 8)
+         (ipv6/os-net-ipv6-valid-p (wpanpeerconfig-peer-ipv6 peer))
+         (or (fx= (wpanpeerconfig-req-sec-level peer) 6)
+             (fx= (wpanpeerconfig-req-sec-level peer) 7))))
+
+  ;; Build canonical IEEE 802.15.4 MHR + Auxiliary Security Header AAD for TX frames.
+  (def- build-tx-mac-aad ((pan-id i64) (dst-ext8 str) (src-ext8 str)
+                          (sec-level i64) (tx-fc i64) (key-id i64)) -> str
+    (let* ((fcf 56393)
+           (wide-kid (fx> key-id 255))
+           (sec-ctrl (fxor (fxand sec-level 7) (if wide-kid 16 8)))
+           ((sb !strbuf) (strbuf-new (if wide-kid 31 27)))
+           ((s1 !strbuf) (push-u16-le sb fcf))
+           ((s2 !strbuf) (strbuf-push-byte! s1 (fxand tx-fc 255)))
+           ((s3 !strbuf) (push-u16-le s2 pan-id))
+           ((s4 !strbuf) (strbuf-push-str! s3 dst-ext8))
+           ((s5 !strbuf) (strbuf-push-str! s4 src-ext8))
+           ((s6 !strbuf) (strbuf-push-byte! s5 sec-ctrl))
+           ((s7 !strbuf) (push-u32-le s6 tx-fc)))
+      (if wide-kid
+        (let* (((s8 !strbuf) (push-u32-le s7 key-id))
+               ((s9 !strbuf) (strbuf-push-byte! s8 1)))
+          (strbuf-to-str s9))
+        (strbuf-to-str (strbuf-push-byte! s7 (fxand key-id 255))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. REQUAL-INIT Allowlist, Nonce, Counter Persistence & CCM* Op Emission
+  ;; ---------------------------------------------------------------------------
+
+  ;; Return true iff op belongs to the exact 4-operation non-RF WPAN REQUAL-INIT allowlist.
+  (def wpan-requal-init-op-allowed-p ((op i64)) -> bool
+    (or (fx= op (WPAN-OP-TRX-OFF-SET))
+        (fx= op (WPAN-OP-PHY-CONFIG-READ))
+        (fx= op (WPAN-OP-RX-FIFO-FLUSH))
+        (fx= op (WPAN-OP-KEY-RAM-INIT))))
+
+  ;; Return the CCM* MIC tag length in bytes (8 for ENC-MIC-64, 16 for ENC-MIC-128, else 0).
+  (def wpan-tag-len-for-sec-level ((sec-level i64)) -> i64
+    (cond
+      ((fx= sec-level 6) 8)
+      ((fx= sec-level 7) 16)
+      (t 0)))
+
+  ;; Build the exact 13-byte IEEE 802.15.4 CCM* nonce: src_ext_addr[8] || u32_be(fc)[4] || u8(sec_level)[1].
+  (def wpan-build-ccm-nonce ((src-ext8 str) (fc i64) (sec-level i64)) -> (res/Result str str)
+    (cond
+      ((not (fx= (len src-ext8) 8))
+       (res/Err "ERR_ARG: WPAN CCM* nonce requires 8-byte extended address"))
+      ((or (fx< fc 0) (fx> fc (WPAN-RX-FC-MAX)))
+       (res/Err "ERR_ARG: WPAN frame counter out of u32 range"))
+      ((not (or (fx= sec-level 6) (fx= sec-level 7)))
+       (res/Err "ERR_ARG: WPAN sec_level must be 6 or 7"))
+      (t
+       (let* (((sb !strbuf) (strbuf-new 13))
+              ((s1 !strbuf) (strbuf-push-str! sb src-ext8))
+              ((s2 !strbuf) (push-u32-be s1 fc))
+              ((s3 !strbuf) (strbuf-push-byte! s2 sec-level)))
+         (res/Ok (strbuf-to-str s3))))))
+
+  ;; Initialize a fresh unpersisted per-peer TX/RX frame counter state.
+  (def wpan-peer-ctr-new ((peer-id i64)) -> WpanPeerCtrState
+    (make-wpanpeerctrstate peer-id 0 0 nil nil 0 nil))
+
+  ;; Restore persisted TX reservation end and RX replay floor after reboot, forcing a fresh TX reserve.
+  (def wpan-peer-ctr-restore ((peer-id i64) (persisted-reserved-end i64)
+                              (has-rx-fc bool) (persisted-rx-floor i64)) -> WpanPeerCtrState
+    (let ((end-clamped (if (fx< persisted-reserved-end 0) 0 persisted-reserved-end))
+          (rx-clamped (if (or (not has-rx-fc) (fx< persisted-rx-floor 0)) 0 persisted-rx-floor)))
+      (make-wpanpeerctrstate peer-id end-clamped end-clamped nil has-rx-fc rx-clamped has-rx-fc)))
+
+  ;; Durably reserve the next +256 TX frame-counter stride, clamped at WPAN-TX-FC-MAX.
+  (def wpan-tx-reserve-block ((ctr WpanPeerCtrState) (durable-ok bool)) -> (res/Result WpanPeerCtrState str)
+    (let ((next-fc (wpanpeerctrstate-tx-fc-next ctr))
+          (cur-end (wpanpeerctrstate-tx-fc-reserved-end ctr)))
+      (cond
+        ((not durable-ok)
+         (res/Err "ERR_NOSYS: persistent_tx_ctr_unconfirmed"))
+        ((fx< next-fc 0)
+         (res/Err "ERR_ARG: negative tx_fc_next"))
+        ((fx>= next-fc (WPAN-TX-FC-MAX))
+         (res/Err "ERR_LIMIT: tx_fc_max_exhausted"))
+        (t
+         (let* ((base (if (fx> cur-end next-fc) cur-end next-fc))
+                (raw-end (fx+ base (WPAN-TX-BLOCK-STRIDE)))
+                (new-end (if (fx> raw-end (WPAN-TX-FC-MAX)) (WPAN-TX-FC-MAX) raw-end)))
+           (res/Ok (make-wpanpeerctrstate
+                     (wpanpeerctrstate-peer-id ctr)
+                     next-fc
+                     new-end
+                     t
+                     (wpanpeerctrstate-has-rx-fc ctr)
+                     (wpanpeerctrstate-last-rx-fc ctr)
+                     (wpanpeerctrstate-rx-floor-persisted ctr))))))))
+
+  ;; Validate TX counter reservation and peer policy, advance tx-fc-next, and emit WlOpAes128CcmSeal.
+  (def wpan-tx-prepare-frame ((peer WpanPeerConfig) (ctr WpanPeerCtrState) (own-ext8 str)
+                              (payload str) (rfkill i64) (quarantined i64))
+      -> (res/Result (pair WpanPeerCtrState abi/WlCryptoOp) str)
+    (let* ((req-sec (wpanpeerconfig-req-sec-level peer))
+           (tag-len (wpan-tag-len-for-sec-level req-sec))
+           (tx-fc (wpanpeerctrstate-tx-fc-next ctr))
+           (res-end (wpanpeerctrstate-tx-fc-reserved-end ctr))
+           (persisted (wpanpeerctrstate-tx-ctr-persisted ctr)))
+      (cond
+        ((not (wpan-peer-config-valid-p peer))
+         (res/Err "ERR_ARG: invalid WPAN peer config"))
+        ((not (fx= (wpanpeerconfig-peer-id peer) (wpanpeerctrstate-peer-id ctr)))
+         (res/Err "ERR_ARG: peer_id mismatch"))
+        ((not (fx= (len own-ext8) 8))
+         (res/Err "ERR_ARG: own extended address must be 8 bytes"))
+        ((not persisted)
+         (res/Err "ERR_NOSYS: persistent_tx_ctr_unconfirmed"))
+        ((fx>= tx-fc (WPAN-TX-FC-MAX))
+         (res/Err "ERR_LIMIT: tx_fc_max_reached"))
+        ((fx>= tx-fc res-end)
+         (res/Err "ERR_STATE: tx_fc_block_exhausted"))
+        (t
+         (let ((aad (build-tx-mac-aad (wpanpeerconfig-pan-id peer)
+                                      (wpanpeerconfig-ext-addr peer)
+                                      own-ext8 req-sec tx-fc
+                                      (wpanpeerconfig-key-id peer)))
+               (pers-i (if persisted 1 0))
+               (prov-i (if (wpan-peer-config-valid-p peer) 1 0)))
+           (cond
+             ((fx> (fx+ (len aad) (fx+ (len payload) tag-len)) (WPAN-MAX-PSDU-BYTES))
+              (res/Err "ERR_SIZE: WPAN frame exceeds 125-byte PSDU limit"))
+             ((not (wla/os-wl-wpan-tx-ok req-sec req-sec tx-fc pers-i prov-i 1 1 rfkill quarantined))
+              (res/Err "ERR_STATE: os-wl-wpan-tx-ok refused"))
+             (t
+              (match (wpan-build-ccm-nonce own-ext8 tx-fc req-sec)
+                ((res/Err e) (res/Err e))
+                ((res/Ok nonce)
+                 (let ((next-ctr (make-wpanpeerctrstate
+                                   (wpanpeerctrstate-peer-id ctr)
+                                   (fx+ tx-fc 1)
+                                   res-end
+                                   persisted
+                                   (wpanpeerctrstate-has-rx-fc ctr)
+                                   (wpanpeerctrstate-last-rx-fc ctr)
+                                   (wpanpeerctrstate-rx-floor-persisted ctr)))
+                       (op (abi/WlOpAes128CcmSeal (wpanpeerconfig-key-slot peer)
+                                                  nonce aad payload tag-len)))
+                   (res/Ok (cons next-ctr op))))))))))))
+
+  ;; Validate incoming 802.15.4 frame metadata, exact sec_level, and replay floor, then emit WlOpAes128CcmOpen.
+  (def wpan-rx-validate-and-open-op ((peer WpanPeerConfig) (ctr WpanPeerCtrState)
+                                     (frame WpanMacFrame) (rfkill i64) (quarantined i64))
+      -> (res/Result abi/WlCryptoOp str)
+    (let* ((req-sec (wpanpeerconfig-req-sec-level peer))
+           (f-sec (wpanmacframe-sec-level frame))
+           (tag-len (wpan-tag-len-for-sec-level req-sec))
+           (rx-fc (wpanmacframe-frame-ctr frame))
+           (has-rx (wpanpeerctrstate-has-rx-fc ctr))
+           (last-rx (wpanpeerctrstate-last-rx-fc ctr)))
+      (cond
+        ((not (wpan-peer-config-valid-p peer))
+         (res/Err "ERR_ARG: invalid WPAN peer config"))
+        ((not (fx= (wpanpeerconfig-peer-id peer) (wpanpeerctrstate-peer-id ctr)))
+         (res/Err "ERR_ARG: peer_id mismatch"))
+        ((not (fx= f-sec req-sec))
+         (res/Err "ERR_RIGHTS: WPAN sec_level mismatch"))
+        ((not (equal (wpanmacframe-src-ext frame) (wpanpeerconfig-ext-addr peer)))
+         (res/Err "ERR_RIGHTS: WPAN src_ext mismatch"))
+        ((not (fx= (wpanmacframe-pan-id frame) (wpanpeerconfig-pan-id peer)))
+         (res/Err "ERR_RIGHTS: WPAN pan_id mismatch"))
+        ((not (fx= (wpanmacframe-key-id frame) (wpanpeerconfig-key-id peer)))
+         (res/Err "ERR_RIGHTS: WPAN key_id mismatch"))
+        ((not (fx= (len (wpanmacframe-tag frame)) tag-len))
+         (res/Err "ERR_SIZE: WPAN MIC tag length mismatch"))
+        ((fx> (fx+ (len (wpanmacframe-aad frame))
+                   (fx+ (len (wpanmacframe-payload frame)) tag-len))
+              (WPAN-MAX-PSDU-BYTES))
+         (res/Err "ERR_SIZE: WPAN RX frame exceeds 125-byte PSDU limit"))
+        ((or (fx< rx-fc 0) (fx>= rx-fc (WPAN-RX-FC-MAX)))
+         (res/Err "ERR_LIMIT: WPAN rx_fc out of range"))
+        ((and has-rx (fx<= rx-fc last-rx))
+         (res/Err "ERR_STALE: WPAN rx_fc replay"))
+        ((or (not (fx= rfkill 0)) (not (fx= quarantined 0)))
+         (res/Err "ERR_STATE: WPAN RX refused under rfkill or quarantine"))
+        (t
+         (match (wpan-build-ccm-nonce (wpanmacframe-src-ext frame) rx-fc f-sec)
+           ((res/Err e) (res/Err e))
+           ((res/Ok nonce)
+            (res/Ok (abi/WlOpAes128CcmOpen
+                      (wpanpeerconfig-key-slot peer)
+                      nonce
+                      (wpanmacframe-aad frame)
+                      (cat (wpanmacframe-payload frame) (wpanmacframe-tag frame))
+                      tag-len))))))))
+
+  ;; Authorize post-open, post-floor-commit, post-reassembly WPAN RX delivery via os-wl-wpan-rx-ok
+  ;; using real runtime evidence for mic-ok, persistent-rx-floor-ok, pan-match, peer-known, and src-ipv6.
+  (def wpan-rx-authorize-delivery ((peer WpanPeerConfig) (frame WpanMacFrame)
+                                   (pre-has-rx bool) (pre-last-rx i64)
+                                   (mic-ok bool) (rx-floor-persisted bool)
+                                   (peer-known bool) (reassembled-ipv6 str)
+                                   (rfkill i64) (quarantined i64)) -> (res/Result bool str)
+    (let* ((req-sec (wpanpeerconfig-req-sec-level peer))
+           (f-sec (wpanmacframe-sec-level frame))
+           (rx-fc (wpanmacframe-frame-ctr frame))
+           (pan-ok (if (fx= (wpanmacframe-pan-id frame) (wpanpeerconfig-pan-id peer)) 1 0))
+           (key-ok (if (and (wpan-peer-config-valid-p peer)
+                            (fx= (wpanmacframe-key-id frame) (wpanpeerconfig-key-id peer)))
+                     1 0))
+           (src-ok (if (and (fx>= (len reassembled-ipv6) (WPAN-6LO-MIN-DGRAM))
+                            (equal (sub reassembled-ipv6 8 24) (wpanpeerconfig-peer-ipv6 peer)))
+                     1 0)))
+      (if (wla/os-wl-wpan-rx-ok f-sec req-sec (if mic-ok 1 0) (if pre-has-rx 1 0)
+                                rx-fc pre-last-rx (if rx-floor-persisted 1 0) key-ok
+                                pan-ok (if peer-known 1 0) src-ok rfkill quarantined)
+        (res/Ok t)
+        (res/Err "ERR_STATE: os-wl-wpan-rx-ok delivery refused"))))
+
+  ;; Commit durable RX replay floor strictly after CCM* MAC verification and durable write confirmation.
+  (def wpan-rx-commit-floor ((ctr WpanPeerCtrState) (rx-fc i64)
+                             (mac-verified bool) (durable-ok bool)) -> (res/Result WpanPeerCtrState str)
+    (cond
+      ((not mac-verified)
+       (res/Err "ERR_CORRUPT: mac_verification_failed"))
+      ((not durable-ok)
+       (res/Err "ERR_NOSYS: persistent_rx_floor_unconfirmed"))
+      ((or (fx< rx-fc 0) (fx>= rx-fc (WPAN-RX-FC-MAX)))
+       (res/Err "ERR_ARG: rx_fc out of range"))
+      ((and (wpanpeerctrstate-has-rx-fc ctr)
+            (fx<= rx-fc (wpanpeerctrstate-last-rx-fc ctr)))
+       (res/Err "ERR_STALE: rx_fc replay"))
+      (t
+       (res/Ok (make-wpanpeerctrstate
+                 (wpanpeerctrstate-peer-id ctr)
+                 (wpanpeerctrstate-tx-fc-next ctr)
+                 (wpanpeerctrstate-tx-fc-reserved-end ctr)
+                 (wpanpeerctrstate-tx-ctr-persisted ctr)
+                 t
+                 rx-fc
+                 t)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Pure Stateless RFC 6282 IPHC/NHC Decompression
+  ;; ---------------------------------------------------------------------------
+
+  ;; Derive a 16-byte link-local IPv6 address (fe80::IID) from an 8-byte EUI-64 extended address.
+  (def- link-local-from-ext8 ((ext8 str)) -> str
+    (let* (((sb !strbuf) (strbuf-new 16))
+           ((s1 !strbuf) (strbuf-push-byte! sb 254))
+           ((s2 !strbuf) (strbuf-push-byte! s1 128))
+           ((s3 !strbuf) (push-zeros s2 6))
+           ((s4 !strbuf) (strbuf-push-byte! s3 (fxxor (byte ext8 0) 2)))
+           ((s5 !strbuf) (strbuf-push-str! s4 (sub ext8 1 8))))
+      (strbuf-to-str s5)))
+
+  ;; Build a 16-byte link-local IPv6 address from a 64-bit (8-byte) inline IID.
+  (def- link-local-from-iid8 ((iid8 str)) -> str
+    (let* (((sb !strbuf) (strbuf-new 16))
+           ((s1 !strbuf) (strbuf-push-byte! sb 254))
+           ((s2 !strbuf) (strbuf-push-byte! s1 128))
+           ((s3 !strbuf) (push-zeros s2 6))
+           ((s4 !strbuf) (strbuf-push-str! s3 iid8)))
+      (strbuf-to-str s4)))
+
+  ;; Build a 16-byte link-local IPv6 address from a 16-bit (2-byte) inline short address.
+  (def- link-local-from-short2 ((s2bytes str)) -> str
+    (let* (((sb !strbuf) (strbuf-new 16))
+           ((s1 !strbuf) (strbuf-push-byte! sb 254))
+           ((s2 !strbuf) (strbuf-push-byte! s1 128))
+           ((s3 !strbuf) (push-zeros s2 9))
+           ((s4 !strbuf) (strbuf-push-byte! s3 255))
+           ((s5 !strbuf) (strbuf-push-byte! s4 254))
+           ((s6 !strbuf) (strbuf-push-byte! s5 0))
+           ((s7 !strbuf) (strbuf-push-str! s6 s2bytes)))
+      (strbuf-to-str s7)))
+
+  ;; Decode Traffic Class and Flow Label fields per RFC 6282 TF bits, returning ((tc . fl) . next-off).
+  (def- iphc-parse-tf ((wire str) (off i64) (tf i64)) -> (res/Result (pair (pair i64 i64) i64) str)
+    (let ((wlen (len wire)))
+      (cond
+        ((fx= tf 3)
+         (res/Ok (cons (cons 0 0) off)))
+        ((fx= tf 2)
+         (if (fx> (fx+ off 1) wlen)
+           (res/Err "ERR_NET_PROTO: truncated IPHC TF=10")
+           (let* ((b (byte wire off))
+                  (ecn (fxand (fxshr b 6) 3))
+                  (dscp (fxand b 63))
+                  (tc (fxor (fxshl dscp 2) ecn)))
+             (res/Ok (cons (cons tc 0) (fx+ off 1))))))
+        ((fx= tf 1)
+         (if (fx> (fx+ off 3) wlen)
+           (res/Err "ERR_NET_PROTO: truncated IPHC TF=01")
+           (let* ((b0 (byte wire off))
+                  (b1 (byte wire (fx+ off 1)))
+                  (b2 (byte wire (fx+ off 2)))
+                  (ecn (fxand (fxshr b0 6) 3))
+                  (fl (fxor (fxshl (fxand b0 15) 16) (fxor (fxshl b1 8) b2))))
+             (res/Ok (cons (cons ecn fl) (fx+ off 3))))))
+        (t
+         (if (fx> (fx+ off 4) wlen)
+           (res/Err "ERR_NET_PROTO: truncated IPHC TF=00")
+           (let* ((b0 (byte wire off))
+                  (b1 (byte wire (fx+ off 1)))
+                  (b2 (byte wire (fx+ off 2)))
+                  (b3 (byte wire (fx+ off 3)))
+                  (ecn (fxand (fxshr b0 6) 3))
+                  (dscp (fxand b0 63))
+                  (tc (fxor (fxshl dscp 2) ecn))
+                  (fl (fxor (fxshl (fxand b1 15) 16) (fxor (fxshl b2 8) b3))))
+             (res/Ok (cons (cons tc fl) (fx+ off 4)))))))))
+
+  ;; Decode a stateless unicast IPv6 address per RFC 6282 SAM/DAM (SAC=0 / DAC=0, M=0).
+  (def- iphc-parse-unicast-addr ((wire str) (off i64) (mode i64) (ext8 str))
+      -> (res/Result (pair str i64) str)
+    (let ((wlen (len wire)))
+      (cond
+        ((fx= mode 0)
+         (if (fx> (fx+ off 16) wlen)
+           (res/Err "ERR_NET_PROTO: truncated IPHC 128-bit address")
+           (res/Ok (cons (sub wire off (fx+ off 16)) (fx+ off 16)))))
+        ((fx= mode 1)
+         (if (fx> (fx+ off 8) wlen)
+           (res/Err "ERR_NET_PROTO: truncated IPHC 64-bit address")
+           (res/Ok (cons (link-local-from-iid8 (sub wire off (fx+ off 8))) (fx+ off 8)))))
+        ((fx= mode 2)
+         (if (fx> (fx+ off 2) wlen)
+           (res/Err "ERR_NET_PROTO: truncated IPHC 16-bit address")
+           (res/Ok (cons (link-local-from-short2 (sub wire off (fx+ off 2))) (fx+ off 2)))))
+        (t
+         (res/Ok (cons (link-local-from-ext8 ext8) off))))))
+
+  ;; Decode a stateless multicast destination IPv6 address per RFC 6282 (DAC=0, M=1).
+  (def- iphc-parse-mcast-addr ((wire str) (off i64) (dam i64)) -> (res/Result (pair str i64) str)
+    (let ((wlen (len wire)))
+      (cond
+        ((fx= dam 0)
+         (if (fx> (fx+ off 16) wlen)
+           (res/Err "ERR_NET_PROTO: truncated IPHC multicast 128-bit address")
+           (res/Ok (cons (sub wire off (fx+ off 16)) (fx+ off 16)))))
+        ((fx= dam 1)
+         (if (fx> (fx+ off 6) wlen)
+           (res/Err "ERR_NET_PROTO: truncated IPHC multicast 48-bit address")
+           (let* (((sb !strbuf) (strbuf-new 16))
+                  ((s1 !strbuf) (strbuf-push-byte! sb 255))
+                  ((s2 !strbuf) (strbuf-push-byte! s1 (byte wire off)))
+                  ((s3 !strbuf) (push-zeros s2 9))
+                  ((s4 !strbuf) (strbuf-push-str! s3 (sub wire (fx+ off 1) (fx+ off 6)))))
+             (res/Ok (cons (strbuf-to-str s4) (fx+ off 6))))))
+        ((fx= dam 2)
+         (if (fx> (fx+ off 4) wlen)
+           (res/Err "ERR_NET_PROTO: truncated IPHC multicast 32-bit address")
+           (let* (((sb !strbuf) (strbuf-new 16))
+                  ((s1 !strbuf) (strbuf-push-byte! sb 255))
+                  ((s2 !strbuf) (strbuf-push-byte! s1 (byte wire off)))
+                  ((s3 !strbuf) (push-zeros s2 11))
+                  ((s4 !strbuf) (strbuf-push-str! s3 (sub wire (fx+ off 1) (fx+ off 4)))))
+             (res/Ok (cons (strbuf-to-str s4) (fx+ off 4))))))
+        (t
+         (if (fx> (fx+ off 1) wlen)
+           (res/Err "ERR_NET_PROTO: truncated IPHC multicast 8-bit address")
+           (let* (((sb !strbuf) (strbuf-new 16))
+                  ((s1 !strbuf) (strbuf-push-byte! sb 255))
+                  ((s2 !strbuf) (strbuf-push-byte! s1 2))
+                  ((s3 !strbuf) (push-zeros s2 13))
+                  ((s4 !strbuf) (strbuf-push-byte! s3 (byte wire off))))
+             (res/Ok (cons (strbuf-to-str s4) (fx+ off 1)))))))))
+
+  ;; Decode RFC 6282 UDP NHC compressed ports, returning ((src-port . dst-port) . next-off).
+  (def- iphc-parse-udp-ports ((wire str) (off i64) (p-bits i64))
+      -> (res/Result (pair (pair i64 i64) i64) str)
+    (let ((wlen (len wire)))
+      (cond
+        ((fx= p-bits 0)
+         (if (fx> (fx+ off 4) wlen)
+           (res/Err "ERR_NET_PROTO: truncated UDP NHC P=00 ports")
+           (res/Ok (cons (cons (read-u16-be wire off) (read-u16-be wire (fx+ off 2))) (fx+ off 4)))))
+        ((fx= p-bits 1)
+         (if (fx> (fx+ off 3) wlen)
+           (res/Err "ERR_NET_PROTO: truncated UDP NHC P=01 ports")
+           (res/Ok (cons (cons (read-u16-be wire off) (fxor 61440 (byte wire (fx+ off 2))))
+                         (fx+ off 3)))))
+        ((fx= p-bits 2)
+         (if (fx> (fx+ off 3) wlen)
+           (res/Err "ERR_NET_PROTO: truncated UDP NHC P=10 ports")
+           (res/Ok (cons (cons (fxor 61440 (byte wire off)) (read-u16-be wire (fx+ off 1)))
+                         (fx+ off 3)))))
+        (t
+         (if (fx> (fx+ off 1) wlen)
+           (res/Err "ERR_NET_PROTO: truncated UDP NHC P=11 ports")
+           (let ((b (byte wire off)))
+             (res/Ok (cons (cons (fxor 61616 (fxshr b 4)) (fxor 61616 (fxand b 15)))
+                           (fx+ off 1)))))))))
+
+  ;; Decompress an RFC 6282 UDP NHC header and payload, forbidding checksum elision (C=1).
+  (def- iphc-decompress-udp-nhc ((wire str) (off i64)) -> (res/Result str str)
+    (let ((wlen (len wire)))
+      (if (fx>= off wlen)
+        (res/Err "ERR_NET_PROTO: missing LOWPAN_NHC header")
+        (let ((nhc (byte wire off)))
+          (cond
+            ((not (fx= (fxand nhc 248) 240))
+             (res/Err "ERR_NET_PROTO: unsupported LOWPAN_NHC header"))
+            ((fx= (fxand nhc 4) 4)
+             (res/Err "ERR_NET_PROTO: UDP checksum elision forbidden"))
+            (t
+             (match (iphc-parse-udp-ports wire (fx+ off 1) (fxand nhc 3))
+               ((res/Err e) (res/Err e))
+               ((res/Ok ports-off)
+                (let ((sp (car (car ports-off)))
+                      (dp (cdr (car ports-off)))
+                      (coff (cdr ports-off)))
+                  (if (fx> (fx+ coff 2) wlen)
+                    (res/Err "ERR_NET_PROTO: truncated inline UDP checksum")
+                    (let* ((csum (read-u16-be wire coff))
+                           (upay (sub wire (fx+ coff 2) wlen))
+                           (ulen (fx+ 8 (len upay)))
+                           ((sb !strbuf) (strbuf-new ulen))
+                           ((s1 !strbuf) (push-u16-be sb sp))
+                           ((s2 !strbuf) (push-u16-be s1 dp))
+                           ((s3 !strbuf) (push-u16-be s2 ulen))
+                           ((s4 !strbuf) (push-u16-be s3 csum))
+                           ((s5 !strbuf) (strbuf-push-str! s4 upay)))
+                      (res/Ok (strbuf-to-str s5)))))))))))))
+
+  ;; Assemble a 40-byte uncompressed IPv6 header concatenated with its payload.
+  (def- build-ipv6-raw ((tc i64) (fl i64) (nh i64) (hlim i64)
+                        (src16 str) (dst16 str) (payload str)) -> str
+    (let* ((plen (len payload))
+           ((sb !strbuf) (strbuf-new (fx+ 40 plen)))
+           ((s1 !strbuf) (strbuf-push-byte! sb (fxor 96 (fxand (fxshr tc 4) 15))))
+           ((s2 !strbuf) (strbuf-push-byte! s1 (fxor (fxshl (fxand tc 15) 4) (fxand (fxshr fl 16) 15))))
+           ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr fl 8) 255)))
+           ((s4 !strbuf) (strbuf-push-byte! s3 (fxand fl 255)))
+           ((s5 !strbuf) (push-u16-be s4 plen))
+           ((s6 !strbuf) (strbuf-push-byte! s5 (fxand nh 255)))
+           ((s7 !strbuf) (strbuf-push-byte! s6 (fxand hlim 255)))
+           ((s8 !strbuf) (strbuf-push-str! s7 src16))
+           ((s9 !strbuf) (strbuf-push-str! s8 dst16))
+           ((s10 !strbuf) (strbuf-push-str! s9 payload)))
+      (strbuf-to-str s10)))
+
+  ;; Finish stateless IPHC decoding after TF, NH, HLIM, and addresses have been parsed.
+  (def- iphc-finish ((wire str) (off i64) (nh-flag i64) (nh-inline i64)
+                     (tc i64) (fl i64) (hlim i64) (src16 str) (dst16 str))
+      -> (res/Result WpanIphcResult str)
+    (if (fx= nh-flag 1)
+      (match (iphc-decompress-udp-nhc wire off)
+        ((res/Err e) (res/Err e))
+        ((res/Ok udp-pkt)
+         (res/Ok (make-wpaniphcresult
+                   (build-ipv6-raw tc fl (ipv6/IPV6-NEXT-UDP) hlim src16 dst16 udp-pkt)
+                   t t nil))))
+      (let ((payload (sub wire off (len wire))))
+        (res/Ok (make-wpaniphcresult
+                  (build-ipv6-raw tc fl nh-inline hlim src16 dst16 payload)
+                  (fx= nh-inline (ipv6/IPV6-NEXT-UDP)) nil nil)))))
+
+  ;; Decode IPHC hop-limit, source address, and destination address after TF and NH.
+  (def- iphc-decode-addrs ((wire str) (off i64) (b1 i64) (nh-flag i64) (nh-inline i64)
+                           (hlim-bits i64) (tc i64) (fl i64) (src-ext8 str) (dst-ext8 str))
+      -> (res/Result WpanIphcResult str)
+    (let* ((wlen (len wire))
+           (hlim-inline (fx= hlim-bits 0))
+           (hlim-off (if hlim-inline (fx+ off 1) off)))
+      (if (and hlim-inline (fx> hlim-off wlen))
+        (res/Err "ERR_NET_PROTO: truncated IPHC inline hop limit")
+        (let ((hlim (cond ((fx= hlim-bits 0) (byte wire off))
+                          ((fx= hlim-bits 1) 1)
+                          ((fx= hlim-bits 2) 64)
+                          (t 255)))
+              (sam (fxand (fxshr b1 4) 3))
+              (m-bit (fxand (fxshr b1 3) 1))
+              (dam (fxand b1 3)))
+          (match (iphc-parse-unicast-addr wire hlim-off sam src-ext8)
+            ((res/Err e) (res/Err e))
+            ((res/Ok src-pair)
+             (let ((src16 (car src-pair))
+                   (doff (cdr src-pair)))
+               (match (if (fx= m-bit 1)
+                        (iphc-parse-mcast-addr wire doff dam)
+                        (iphc-parse-unicast-addr wire doff dam dst-ext8))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok dst-pair)
+                  (iphc-finish wire (cdr dst-pair) nh-flag nh-inline
+                               tc fl hlim src16 (car dst-pair)))))))))))
+
+  ;; Pure stateless RFC 6282 IPHC/NHC decompression; rejects mesh, CID/SAC/DAC=1, and UDP C=1.
+  (def wpan-iphc-decompress ((wire str) (src-ext8 str) (dst-ext8 str)) -> (res/Result WpanIphcResult str)
+    (cond
+      ((or (not (fx= (len src-ext8) 8)) (not (fx= (len dst-ext8) 8)))
+       (res/Err "ERR_ARG: IPHC decompression requires 8-byte link addresses"))
+      ((fx< (len wire) 2)
+       (res/Err "ERR_NET_PROTO: truncated IPHC header"))
+      (t
+       (let ((b0 (byte wire 0))
+             (b1 (byte wire 1)))
+         (cond
+           ((fx= (fxand b0 192) (LOWPAN-DISPATCH-MESH))
+            (res/Err "ERR_NET_PROTO: 6LoWPAN mesh header forbidden"))
+           ((not (fx= (fxand b0 224) (LOWPAN-DISPATCH-IPHC)))
+            (res/Err "ERR_NET_PROTO: non-IPHC dispatch"))
+           ((fx= (fxand b1 128) 128)
+            (res/Err "ERR_NET_PROTO: stateful CID forbidden"))
+           ((fx= (fxand b1 64) 64)
+            (res/Err "ERR_NET_PROTO: stateful SAC forbidden"))
+           ((fx= (fxand b1 4) 4)
+            (res/Err "ERR_NET_PROTO: stateful DAC forbidden"))
+           (t
+            (let ((tf (fxand (fxshr b0 3) 3))
+                  (nh-flag (fxand (fxshr b0 2) 1))
+                  (hlim-bits (fxand b0 3)))
+              (match (iphc-parse-tf wire 2 tf)
+                ((res/Err e) (res/Err e))
+                ((res/Ok tf-pair)
+                 (let ((tc (car (car tf-pair)))
+                       (fl (cdr (car tf-pair)))
+                       (off (cdr tf-pair)))
+                   (if (fx= nh-flag 0)
+                     (if (fx>= off (len wire))
+                       (res/Err "ERR_NET_PROTO: truncated IPHC inline next header")
+                       (iphc-decode-addrs wire (fx+ off 1) b1 0 (byte wire off)
+                                          hlim-bits tc fl src-ext8 dst-ext8))
+                     (iphc-decode-addrs wire off b1 1 0
+                                        hlim-bits tc fl src-ext8 dst-ext8))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. FRAG1-First RFC 4944 Reassembly
+  ;; ---------------------------------------------------------------------------
+
+  ;; Create an empty 6LoWPAN reassembly table bound to (rf-ep, ifc-ep).
+  (def wpan-6lo-reasm-new ((rf-ep i64) (ifc-ep i64)) -> SixLoReasmTable
+    (make-sixloreasmtable (map) rf-ep ifc-ep))
+
+  ;; Flush all reassembly slots when epochs advance; reject older epochs with ERR_STALE.
+  (def wpan-6lo-flush-epochs ((tbl SixLoReasmTable) (rf-ep i64) (ifc-ep i64))
+      -> (res/Result SixLoReasmTable str)
+    (let ((cur-rf (sixloreasmtable-rf-ep tbl))
+          (cur-ifc (sixloreasmtable-ifc-ep tbl)))
+      (cond
+        ((or (fx< rf-ep cur-rf) (fx< ifc-ep cur-ifc))
+         (res/Err "ERR_STALE: 6LoWPAN epoch regression"))
+        ((and (fx= rf-ep cur-rf) (fx= ifc-ep cur-ifc))
+         (res/Ok tbl))
+        (t
+         (res/Ok (make-sixloreasmtable (map) rf-ep ifc-ep))))))
+
+  ;; Tail-recursively evict expired reassembly slots where now-ms > created-ms + WPAN-6LO-SLOT-TTL-MS.
+  (def- sweep-slots-loop ((ks (list str)) (m (map str SixLoFragSlot)) (now-ms i64))
+      -> (map str SixLoFragSlot)
+    (if (null ks)
+      m
+      (let* ((k (car ks))
+             (slot (get m k))
+             (exp-ms (fx+ (sixlofragslot-created-ms slot) (WPAN-6LO-SLOT-TTL-MS)))
+             (m2 (if (fx> now-ms exp-ms) (del m k) m)))
+        (sweep-slots-loop (cdr ks) m2 now-ms))))
+
+  ;; Remove all reassembly slots whose 10,000 ms TTL has elapsed at now-ms.
+  (def wpan-6lo-sweep-expired ((tbl SixLoReasmTable) (now-ms i64)) -> SixLoReasmTable
+    (let* ((m (sixloreasmtable-slots tbl))
+           (m2 (sweep-slots-loop (map-keys m) m now-ms)))
+      (make-sixloreasmtable m2 (sixloreasmtable-rf-ep tbl) (sixloreasmtable-ifc-ep tbl))))
+
+  ;; Build an injective canonical string key for the 8-tuple reassembly slot identity.
+  (def- build-slot-key ((ifc-id i64) (rf-ep i64) (ifc-ep i64) (peer-ext str) (dst-ext str)
+                        (key-epoch i64) (dgram-tag i64) (dgram-size i64)) -> str
+    (cat (str ifc-id) ":" (str rf-ep) ":" (str ifc-ep) ":" (str key-epoch) ":"
+         (str dgram-tag) ":" (str dgram-size) ":" peer-ext dst-ext))
+
+  ;; Return true iff [start, end) overlaps any existing [s, e) interval in ranges.
+  (def- ranges-overlap-p ((ranges (list (pair i64 i64))) (start i64) (end i64)) -> bool
+    (if (null ranges)
+      nil
+      (let* ((r (car ranges))
+             (rs (car r))
+             (re (cdr r)))
+        (if (and (fx< start re) (fx< rs end))
+          t
+          (ranges-overlap-p (cdr ranges) start end)))))
+
+  ;; Insert a non-overlapping [start, end) interval into a start-sorted list of ranges.
+  (def- insert-range-sorted ((ranges (list (pair i64 i64))) (start i64) (end i64))
+      -> (list (pair i64 i64))
+    (if (or (null ranges) (fx< start (car (car ranges))))
+      (cons (cons start end) ranges)
+      (cons (car ranges) (insert-range-sorted (cdr ranges) start end))))
+
+  ;; Verify exact contiguous [0, dgram-size) coverage and assemble chunks in ascending offset order.
+  (def- assemble-contiguous ((ranges (list (pair i64 i64))) (chunks (map i64 str))
+                             (expect-off i64) (dgram-size i64) (sb !strbuf)) -> (res/Result str str)
+    (if (null ranges)
+      (if (fx= expect-off dgram-size)
+        (res/Ok (strbuf-to-str sb))
+        (res/Err "ERR_CORRUPT: incomplete 6LoWPAN coverage"))
+      (let* ((r (car ranges))
+             (rs (car r))
+             (re (cdr r)))
+        (if (not (fx= rs expect-off))
+          (res/Err "ERR_CORRUPT: non-contiguous 6LoWPAN coverage gap")
+          (match (res/map-get-opt chunks rs)
+            ((res/None) (res/Err "ERR_CORRUPT: missing 6LoWPAN chunk"))
+            ((res/Some chunk)
+             (if (not (fx= (fx+ rs (len chunk)) re))
+               (res/Err "ERR_CORRUPT: 6LoWPAN chunk length mismatch")
+               (assemble-contiguous (cdr ranges) chunks re dgram-size
+                                    (strbuf-push-str! sb chunk)))))))))
+
+  ;; Patch inferred RFC 6282 IPv6 payload length (and UDP length ONLY when udp-from-nhc is true).
+  (def- patch-frag1-lengths ((decomp str) (dgram-size i64) (udp-from-nhc bool)) -> str
+    (let* ((plen (fx- dgram-size 40))
+           (hi (fxand (fxshr plen 8) 255))
+           (lo (fxand plen 255))
+           (n (len decomp))
+           ((sb !strbuf) (strbuf-new n))
+           ((s1 !strbuf) (strbuf-push-str! sb (sub decomp 0 4)))
+           ((s2 !strbuf) (strbuf-push-byte! s1 hi))
+           ((s3 !strbuf) (strbuf-push-byte! s2 lo)))
+      (if (and udp-from-nhc (fx>= n 48))
+        (let* (((s4 !strbuf) (strbuf-push-str! s3 (sub decomp 6 44)))
+               ((s5 !strbuf) (strbuf-push-byte! s4 hi))
+               ((s6 !strbuf) (strbuf-push-byte! s5 lo))
+               ((s7 !strbuf) (strbuf-push-str! s6 (sub decomp 46 n))))
+          (strbuf-to-str s7))
+        (strbuf-to-str (strbuf-push-str! s3 (sub decomp 6 n))))))
+
+  ;; Verify completed reassembled IPv6 packet length invariant and strict peer source-IPv6 binding.
+  (def- validate-completed-ipv6 ((pkt str) (dgram-size i64) (peer WpanPeerConfig))
+      -> (res/Result str str)
+    (cond
+      ((or (fx< (len pkt) (WPAN-6LO-MIN-DGRAM)) (not (fx= (len pkt) dgram-size)))
+       (res/Err "ERR_SIZE: reassembled IPv6 length mismatch"))
+      ((not (fx= (fx+ (read-u16-be pkt 4) 40) dgram-size))
+       (res/Err "ERR_NET_PROTO: ipv6_payload_len + 40 != dgram_size"))
+      ((not (equal (sub pkt 8 24) (wpanpeerconfig-peer-ipv6 peer)))
+       (res/Err "ERR_RIGHTS: peer_src_ipv6_mismatch"))
+      (t (res/Ok pkt))))
+
+  ;; Ingest a validated FRAG1 header and payload, checking stateless IPHC before slot creation.
+  (def- ingest-frag1 ((tbl SixLoReasmTable) (peer WpanPeerConfig) (slot-key str)
+                      (ifc-id i64) (rf-ep i64) (ifc-ep i64) (dst-ext str)
+                      (dgram-tag i64) (dgram-size i64) (raw-payload str)
+                      (now-ms i64) (rfkill i64) (quarantined i64)) -> (res/Result (pair SixLoReasmTable (? str)) str)
+    (let ((slots (sixloreasmtable-slots tbl)))
+      (cond
+        ((res/some-p (res/map-get-opt slots slot-key))
+         (res/Err "ERR_NET_PROTO: duplicate FRAG1 overlap"))
+        ((or (fx< dgram-size (WPAN-6LO-MIN-DGRAM)) (fx> dgram-size (WPAN-6LO-MAX-DGRAM)))
+         (res/Err "ERR_SIZE: 6LoWPAN dgram_size out of bounds"))
+        (t
+         (match (wpan-iphc-decompress raw-payload (wpanpeerconfig-ext-addr peer) dst-ext)
+           ((res/Err e) (res/Err e))
+           ((res/Ok iphc)
+             (let* ((patched (patch-frag1-lengths (wpaniphcresult-decompressed-ipv6 iphc)
+                                                  dgram-size (wpaniphcresult-udp-from-nhc iphc)))
+                    (flen (len patched))
+                    (scount (len slots))
+                    (exp-ms (fx+ now-ms (WPAN-6LO-SLOT-TTL-MS)))
+                    (udp-elided-i (if (wpaniphcresult-udp-csum-elided iphc) 1 0)))
+               (cond
+                 ((not (wla/os-wl-6lo-frag-ok 1 scount dgram-size 0 flen 1 0 1 udp-elided-i
+                                              now-ms exp-ms rfkill quarantined))
+                  (res/Err "ERR_STATE: os-wl-6lo-frag-ok refused FRAG1"))
+                 ((fx= flen dgram-size)
+                  (match (validate-completed-ipv6 patched dgram-size peer)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok pkt) (res/Ok (cons tbl pkt)))))
+                 (t
+                  (let* ((chunks (put (map) 0 patched))
+                         (slot (make-sixlofragslot
+                                 slot-key ifc-id rf-ep ifc-ep (wpanpeerconfig-ext-addr peer)
+                                 dst-ext (wpanpeerconfig-key-epoch peer) dgram-tag dgram-size
+                                 now-ms t (wpaniphcresult-udp-csum-elided iphc)
+                                 (list (cons 0 flen)) chunks flen))
+                         (tbl2 (make-sixloreasmtable (put slots slot-key slot) rf-ep ifc-ep)))
+                    (res/Ok (cons tbl2 nil))))))))))))
+
+  ;; Ingest a FRAGN continuation fragment into an existing FRAG1-created slot.
+  (def- ingest-fragn ((tbl SixLoReasmTable) (peer WpanPeerConfig) (slot-key str)
+                      (rf-ep i64) (ifc-ep i64) (dgram-size i64) (frag-off i64)
+                      (raw-payload str) (now-ms i64) (rfkill i64) (quarantined i64))
+      -> (res/Result (pair SixLoReasmTable (? str)) str)
+    (let ((slots (sixloreasmtable-slots tbl)))
+      (match (res/map-get-opt slots slot-key)
+        ((res/None) (res/Err "ERR_STATE: FRAGN before FRAG1"))
+        ((res/Some slot)
+         (let* ((flen (len raw-payload))
+                (scount (len slots))
+                (exp-ms (fx+ (sixlofragslot-created-ms slot) (WPAN-6LO-SLOT-TTL-MS)))
+                (ranges (sixlofragslot-covered-ranges slot))
+                (ov (if (ranges-overlap-p ranges frag-off (fx+ frag-off flen)) 1 0))
+                (st-ok (if (sixlofragslot-stateless-ok slot) 1 0))
+                (u-el (if (sixlofragslot-udp-csum-elided slot) 1 0)))
+           (if (not (wla/os-wl-6lo-frag-ok 0 scount dgram-size frag-off flen 0 ov st-ok u-el
+                                           now-ms exp-ms rfkill quarantined))
+             (res/Err "ERR_STATE: os-wl-6lo-frag-ok refused FRAGN")
+             (let* ((ranges2 (insert-range-sorted ranges frag-off (fx+ frag-off flen)))
+                    (chunks2 (put (sixlofragslot-chunks slot) frag-off raw-payload))
+                    (cov2 (fx+ (sixlofragslot-total-covered slot) flen)))
+               (if (fx= cov2 dgram-size)
+                 (match (assemble-contiguous ranges2 chunks2 0 dgram-size (strbuf-new dgram-size))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok pkt)
+                    (match (validate-completed-ipv6 pkt dgram-size peer)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok ok-pkt)
+                       (let ((tbl-done (make-sixloreasmtable (del slots slot-key) rf-ep ifc-ep)))
+                         (res/Ok (cons tbl-done ok-pkt)))))))
+                 (let* ((slot2 (make-sixlofragslot
+                                 (sixlofragslot-key slot) (sixlofragslot-ifc-id slot)
+                                 (sixlofragslot-rf-ep slot) (sixlofragslot-ifc-ep slot)
+                                 (sixlofragslot-peer-ext slot) (sixlofragslot-dst-ext slot)
+                                 (sixlofragslot-key-epoch slot) (sixlofragslot-dgram-tag slot)
+                                 (sixlofragslot-dgram-size slot) (sixlofragslot-created-ms slot)
+                                 (sixlofragslot-stateless-ok slot) (sixlofragslot-udp-csum-elided slot)
+                                 ranges2 chunks2 cov2))
+                        (tbl2 (make-sixloreasmtable (put slots slot-key slot2) rf-ep ifc-ep)))
+                   (res/Ok (cons tbl2 nil)))))))))))
+
+  ;; Ingest an unfragmented IPHC (011xxxxx) frame directly and validate completed IPv6 invariants.
+  (def- ingest-unfrag-iphc ((tbl SixLoReasmTable) (peer WpanPeerConfig) (dst-ext str)
+                            (wire str) (rfkill i64) (quarantined i64))
+      -> (res/Result (pair SixLoReasmTable (? str)) str)
+    (if (or (not (fx= rfkill 0)) (not (fx= quarantined 0)))
+      (res/Err "ERR_STATE: 6LoWPAN IPHC refused under rfkill or quarantine")
+      (match (wpan-iphc-decompress wire (wpanpeerconfig-ext-addr peer) dst-ext)
+        ((res/Err e) (res/Err e))
+        ((res/Ok iphc)
+         (let* ((pkt (wpaniphcresult-decompressed-ipv6 iphc))
+                (dlen (len pkt)))
+           (if (or (fx< dlen (WPAN-6LO-MIN-DGRAM)) (fx> dlen (WPAN-6LO-MAX-DGRAM)))
+             (res/Err "ERR_SIZE: unfragmented IPHC IPv6 size out of bounds")
+             (match (validate-completed-ipv6 pkt dlen peer)
+               ((res/Err e) (res/Err e))
+               ((res/Ok ok-pkt) (res/Ok (cons tbl ok-pkt))))))))))
+
+  ;; Ingest an RFC 6282 unfragmented IPHC or RFC 4944 FRAG1/FRAGN frame with epoch flush,
+  ;; TTL sweep, FRAG1-first enforcement, and peer source-IPv6 binding.
+  (def wpan-6lo-ingest-frag ((tbl SixLoReasmTable) (peer WpanPeerConfig) (ifc-id i64)
+                             (rf-ep i64) (ifc-ep i64) (dst-ext str) (frag-wire str)
+                             (now-ms i64) (rfkill i64) (quarantined i64))
+      -> (res/Result (pair SixLoReasmTable (? str)) str)
+    (cond
+      ((not (wpan-peer-config-valid-p peer))
+       (res/Err "ERR_ARG: invalid WPAN peer config"))
+      ((not (fx= (len dst-ext) 8))
+       (res/Err "ERR_ARG: dst_ext must be 8 bytes"))
+      ((or (fx< ifc-id 0) (fx< now-ms 0))
+       (res/Err "ERR_ARG: negative ifc_id or now_ms"))
+      ((fx< (len frag-wire) 2)
+       (res/Err "ERR_NET_PROTO: truncated 6LoWPAN frame"))
+      (t
+       (match (wpan-6lo-flush-epochs tbl rf-ep ifc-ep)
+         ((res/Err e) (res/Err e))
+         ((res/Ok tbl1)
+          (let* ((tbl2 (wpan-6lo-sweep-expired tbl1 now-ms))
+                 (b0 (byte frag-wire 0)))
+            (cond
+              ((fx= (fxand b0 192) (LOWPAN-DISPATCH-MESH))
+               (res/Err "ERR_NET_PROTO: 6LoWPAN mesh header forbidden"))
+              ((fx= (fxand b0 224) (LOWPAN-DISPATCH-IPHC))
+               (ingest-unfrag-iphc tbl2 peer dst-ext frag-wire rfkill quarantined))
+              ((fx< (len frag-wire) 4)
+               (res/Err "ERR_NET_PROTO: truncated 6LoWPAN fragment"))
+              (t
+               (let* ((dgram-size (fxor (fxshl (fxand b0 7) 8) (byte frag-wire 1)))
+                      (dgram-tag (read-u16-be frag-wire 2))
+                      (skey (build-slot-key ifc-id rf-ep ifc-ep (wpanpeerconfig-ext-addr peer)
+                                            dst-ext (wpanpeerconfig-key-epoch peer)
+                                            dgram-tag dgram-size)))
+                 (cond
+                   ((fx= (fxand b0 248) (LOWPAN-DISPATCH-FRAG1))
+                    (ingest-frag1 tbl2 peer skey ifc-id rf-ep ifc-ep dst-ext dgram-tag dgram-size
+                                  (sub frag-wire 4 (len frag-wire)) now-ms rfkill quarantined))
+                   ((fx= (fxand b0 248) (LOWPAN-DISPATCH-FRAGN))
+                    (if (fx< (len frag-wire) 5)
+                      (res/Err "ERR_NET_PROTO: truncated FRAGN header")
+                      (ingest-fragn tbl2 peer skey rf-ep ifc-ep dgram-size
+                                    (fxshl (byte frag-wire 4) 3)
+                                    (sub frag-wire 5 (len frag-wire)) now-ms rfkill quarantined)))
+                   (t
+                    (res/Err "ERR_NET_PROTO: unsupported 6LoWPAN dispatch")))))))))))))

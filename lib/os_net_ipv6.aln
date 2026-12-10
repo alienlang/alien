@@ -41,6 +41,8 @@
     ndpcache-ctrl-rate ndpcache-echo-rate
     Ipv6RxOutcome Ipv6RxUdpDeliver Ipv6RxTcpDeliver Ipv6RxNdpNaReply
     Ipv6RxNdpNaResolved Ipv6RxEchoReply Ipv6RxDrop
+    StaticPeerEntry make-staticpeerentry staticpeerentry-p
+    staticpeerentry-peer-ipv6 staticpeerentry-ext-addr
     ;; Address & checksum helpers
     os-net-ipv6-valid-p os-net-ipv6-unspecified-p os-net-ipv6-loopback-p
     os-net-ipv6-multicast-p os-net-ipv6-mapped-v4-p os-net-ipv6-link-local-p
@@ -55,7 +57,10 @@
     ;; Neighbor cache & RX dispatch
     os-net-ndp-cache-new os-net-ndp-cache-invalidate-epoch os-net-ndp-cache-sweep
     os-net-ndp-cache-lookup os-net-ndp-cache-note-pending os-net-ndp-try-solicit
-    os-net-ipv6-handle-eth-frame os-net-ipv6-dispatch-l2l3)
+    os-net-ipv6-handle-eth-frame os-net-ipv6-dispatch-l2l3
+    ;; Static-peer L3 (zero-NDP) helpers
+    os-net-ipv6-static-peer-resolve os-net-ipv6-static-peer-verify-src
+    os-net-ipv6-handle-l3-packet)
 
   (import os_net_abi :as abi)
   (import os_net_access :as acc)
@@ -170,6 +175,10 @@
     (Ipv6RxNdpNaResolved (target-ip str) (target-mac str) (cache NdpCache))
     (Ipv6RxEchoReply (reply-frame str) (cache NdpCache))
     (Ipv6RxDrop (reason str) (cache NdpCache)))
+
+  ;; Static IPv6-to-8-byte extended link-layer address mapping for zero-NDP L3 links.
+  (struct StaticPeerEntry
+    (peer-ipv6 str) (ext-addr str))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Byte, Address & Checksum Helpers
@@ -918,4 +927,118 @@
     (match out
       ((l2/L2L3V2Ipv6Frame eth)
        (os-net-ipv6-handle-eth-frame lf c (l2/ethframe-src-mac eth) (l2/ethframe-payload eth) now-ms))
-      (_ (Ipv6RxDrop "not_ipv6_frame" c)))))
+      (_ (Ipv6RxDrop "not_ipv6_frame" c))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 9. Static-Peer Zero-NDP L3 Resolution & Direct IPv6 Packet Dispatch
+  ;; ---------------------------------------------------------------------------
+
+  ;; Scan peers for an exact 16-byte dst-ipv6 match with a valid 8-byte ext-addr.
+  (def- static-peer-resolve-loop ((dst-ipv6 str) (peers (list StaticPeerEntry))) -> (? str)
+    (if (null peers)
+      nil
+      (let ((e (car peers)))
+        (if (and (equal (staticpeerentry-peer-ipv6 e) dst-ipv6)
+                 (fx= (len (staticpeerentry-ext-addr e)) 8))
+          (staticpeerentry-ext-addr e)
+          (static-peer-resolve-loop dst-ipv6 (cdr peers))))))
+
+  ;; Resolve dst-ipv6 to its configured 8-byte extended address via static peer table (zero NDP).
+  (def os-net-ipv6-static-peer-resolve ((dst-ipv6 str) (peers (list StaticPeerEntry))) -> (? str)
+    (if (not (fx= (len dst-ipv6) 16))
+      nil
+      (static-peer-resolve-loop dst-ipv6 peers)))
+
+  ;; Scan peers for an exact (src-ipv6, src-ext-addr) pair match.
+  (def- static-peer-verify-loop ((src-ipv6 str) (src-ext-addr str)
+                                 (peers (list StaticPeerEntry))) -> bool
+    (if (null peers)
+      nil
+      (let ((e (car peers)))
+        (if (and (equal (staticpeerentry-peer-ipv6 e) src-ipv6)
+                 (equal (staticpeerentry-ext-addr e) src-ext-addr))
+          t
+          (static-peer-verify-loop src-ipv6 src-ext-addr (cdr peers))))))
+
+  ;; Verify that (src-ipv6, src-ext-addr) matches a static peer entry (exact 16 B and 8 B).
+  (def os-net-ipv6-static-peer-verify-src ((src-ipv6 str) (src-ext-addr str)
+                                           (peers (list StaticPeerEntry))) -> bool
+    (if (or (not (fx= (len src-ipv6) 16)) (not (fx= (len src-ext-addr) 8)))
+      nil
+      (static-peer-verify-loop src-ipv6 src-ext-addr peers)))
+
+  ;; True iff dst-ip is a valid unicast address matching our own ipv6 or link-local-ipv6.
+  (def- ipv6-l3-dst-for-us-p ((facts LinkFactsV6) (dst-ip str)) -> bool
+    (and (not (ndp-target-invalid-p dst-ip))
+         (or (equal dst-ip (linkfactsv6-ipv6 facts))
+             (equal dst-ip (linkfactsv6-link-local-ipv6 facts)))))
+
+  ;; Build a rate-limited raw L3 ICMPv6 Echo Reply IPv6 packet (no Ethernet header).
+  (def- handle-l3-icmpv6-echo ((c NdpCache) (pkt Ipv6Packet) (icmp Icmpv6Packet)
+                               (now-ms i64)) -> (pair NdpCache Ipv6RxOutcome)
+    (match (l2/l2l3-rate-window-try (ndpcache-echo-rate c) now-ms)
+      ((res/Err _e) (cons c (Ipv6RxDrop "echo_rate" c)))
+      ((res/Ok er2)
+       (let* ((c1 (make-ndpcache (ndpcache-max-entries c) (ndpcache-max-pending c)
+                                 (ndpcache-t1-mode c) (ndpcache-ifc-epoch c) now-ms
+                                 (ndpcache-entries c) (ndpcache-solicit-rate c)
+                                 (ndpcache-ctrl-rate c) er2))
+              (cb (try-ctrl-budget c1 now-ms))
+              (c2 (cdr cb)))
+         (if (not (car cb))
+           (cons c2 (Ipv6RxDrop "ctrl_rate" c2))
+           (let* ((reply-src (ipv6packet-dst-ip pkt))
+                  (reply-dst (ipv6packet-src-ip pkt))
+                  (reply (os-net-icmpv6-build reply-src reply-dst (ICMPV6-TYPE-ECHO-REPLY) 0
+                                              (icmpv6packet-body icmp))))
+             (match (os-net-ipv6-build reply-src reply-dst (IPV6-NEXT-ICMPV6)
+                                       (IPV6-TX-HOP-LIMIT) reply)
+               ((res/Err _e) (cons c2 (Ipv6RxDrop "echo_build" c2)))
+               ((res/Ok ip6-bytes) (cons c2 (Ipv6RxEchoReply ip6-bytes c2))))))))))
+
+  ;; Dispatch one raw L3 IPv6 packet (zero NDP) with persistent rate limits, static-peer
+  ;; source verification, and DENY-zone source rejection.
+  (def os-net-ipv6-handle-l3-packet ((facts LinkFactsV6) (cache NdpCache)
+                                     (peers (list StaticPeerEntry)) (src-ext str)
+                                     (raw-ipv6 str) (now-ms i64)) -> (pair NdpCache Ipv6RxOutcome)
+    (let ((c (if (not (fx= (ndpcache-ifc-epoch cache) (linkfactsv6-ifc-epoch facts)))
+               (os-net-ndp-cache-invalidate-epoch cache (linkfactsv6-ifc-epoch facts) now-ms)
+               (os-net-ndp-cache-sweep cache now-ms))))
+      (cond
+        ((not (linkfactsv6-link-up facts)) (cons c (Ipv6RxDrop "link_down" c)))
+        ((linkfactsv6-quarantined facts) (cons c (Ipv6RxDrop "quarantined" c)))
+        (t
+         (match (os-net-ipv6-parse raw-ipv6 (linkfactsv6-ipv6 facts)
+                                   (linkfactsv6-link-local-ipv6 facts))
+           ((res/Err _e) (cons c (Ipv6RxDrop "ipv6_bad_hdr" c)))
+           ((res/Ok pkt)
+            (let* ((src (ipv6packet-src-ip pkt))
+                   (dst (ipv6packet-dst-ip pkt))
+                   (z (acc/os-net-zone-v6 (v6-hextet src 0) (v6-hextet src 1)
+                                          (v6-hextet src 2) (v6-hextet src 3)
+                                          (v6-hextet src 4) (v6-hextet src 5)
+                                          (v6-hextet src 6) (v6-hextet src 7))))
+              (cond
+                ((not (ipv6-l3-dst-for-us-p facts dst))
+                 (cons c (Ipv6RxDrop "ipv6_dst_mismatch" c)))
+                ((not (os-net-ipv6-static-peer-verify-src src src-ext peers))
+                 (cons c (Ipv6RxDrop "ipv6_src_peer_mismatch" c)))
+                ((fx= z 0)
+                 (cons c (Ipv6RxDrop "ipv6_src_deny_zone" c)))
+                (t
+                 (let ((nh (ipv6packet-next-hdr pkt)))
+                   (cond
+                     ((fx= nh (IPV6-NEXT-UDP))
+                      (match (os-net-ipv6-udp-parse src dst (ipv6packet-payload pkt))
+                        ((res/Err _e) (cons c (Ipv6RxDrop "udp6_bad" c)))
+                        ((res/Ok dg) (cons c (Ipv6RxUdpDeliver dg "")))))
+                     ((fx= nh (IPV6-NEXT-TCP))
+                      (cons c (Ipv6RxTcpDeliver src dst (ipv6packet-payload pkt) "")))
+                     ((fx= nh (IPV6-NEXT-ICMPV6))
+                      (match (os-net-icmpv6-parse src dst (ipv6packet-payload pkt))
+                        ((res/Err _e) (cons c (Ipv6RxDrop "icmpv6_bad" c)))
+                        ((res/Ok icmp)
+                         (if (fx= (icmpv6packet-icmp-type icmp) (ICMPV6-TYPE-ECHO-REQ))
+                           (handle-l3-icmpv6-echo c pkt icmp now-ms)
+                           (cons c (Ipv6RxDrop "icmpv6_drop_type" c))))))
+                     (t (cons c (Ipv6RxDrop "ipv6_bad_nh" c)))))))))))))))
