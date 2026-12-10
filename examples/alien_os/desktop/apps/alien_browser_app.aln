@@ -156,15 +156,43 @@
   (def- find-colon ((s str) (i i64) (end i64)) -> i64
     (cond ((fx>= i end) end) ((fx= (byte s i) 58) i) (t (find-colon s (fx+ i 1) end))))
 
-  ;; True when every byte in port slice [i, end) is an ASCII digit ('0'..'9').
-  (def- digits-only-p ((s str) (i i64) (end i64)) -> bool
+  ;; True when host slice [i, end) contains only valid RFC hostname bytes ([a-zA-Z0-9.-]), no leading/trailing dot or "..".
+  (def- valid-host-loop ((s str) (i i64) (end i64) (prev-dot bool)) -> bool
+    (if (fx>= i end)
+      (not prev-dot)
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 46) (if prev-dot nil (valid-host-loop s (fx+ i 1) end t)))
+          ((or (and (fx>= c 48) (fx<= c 57))
+               (and (fx>= c 65) (fx<= c 90))
+               (and (fx>= c 97) (fx<= c 122))
+               (fx= c 45))
+           (valid-host-loop s (fx+ i 1) end nil))
+          (t nil)))))
+
+  ;; True when host slice [start, end) is non-empty and a valid hostname (no leading/trailing '.' or percent/control chars).
+  (def- valid-host-p ((s str) (start i64) (end i64)) -> bool
+    (and (fx< start end) (not (fx= (byte s start) 46)) (valid-host-loop s start end nil)))
+
+  ;; Parse strict decimal port in [1..65535] with no leading zero; returns 0 on any invalid port.
+  (def- parse-port-loop ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end)
+      acc
+      (let ((c (byte s i)))
+        (if (or (fx< c 48) (fx> c 57))
+          0
+          (let ((nxt (fx+ (fx* acc 10) (fx- c 48))))
+            (if (fx> nxt 65535) 0 (parse-port-loop s (fx+ i 1) end nxt)))))))
+
+  ;; Parse canonical port slice [i, end) strictly in 1..65535 without leading zeros, returning 0 if invalid.
+  (def- parse-port-strict ((s str) (i i64) (end i64)) -> i64
     (cond
-      ((fx>= i end) t)
-      ((let ((c (byte s i))) (and (fx>= c 48) (fx<= c 57))) (digits-only-p s (fx+ i 1) end))
-      (t nil)))
+      ((fx>= i end) 0)
+      ((fx= (byte s i) 48) 0)
+      (t (parse-port-loop s i end 0))))
 
   ;; Extract full canonical lowercase "scheme://host[:port]" origin with NO truncation; returns "" if invalid
-  ;; (rejects non-http(s), empty host incl. "https://:80", userinfo '@', bad port, controls; strips default port).
+  ;; (rejects non-http(s), empty/malformed host, userinfo '@', leading-zero/0/>65535 ports, controls; strips default port).
   (def browser-app-origin-of ((url str)) -> str
     (let ((n (len url)))
       (if (or (fx< n 8) (fx> n 1024) (has-bad-url-byte-p url 0 n))
@@ -177,30 +205,51 @@
             (let* ((end (find-auth-end url start n))
                    (col (find-colon url start end)))
               (cond
-                ((or (fx<= end start) (fx<= col start) (has-userinfo-p url start end)) "")
+                ((or (fx<= end start) (fx<= col start) (has-userinfo-p url start end)
+                     (not (valid-host-p url start col))) "")
                 ((fx= col end) (ascii-lower (sub url 0 end)))
-                ((or (fx>= (fx+ col 1) end) (not (digits-only-p url (fx+ col 1) end))) "")
                 (t
-                 (let ((port (sub url (fx+ col 1) end))
-                       (def-port (if is-https "443" "80")))
-                   (if (equal port def-port)
-                     (ascii-lower (sub url 0 col))
-                     (ascii-lower (sub url 0 end))))))))))))
+                 (let ((pnum (parse-port-strict url (fx+ col 1) end))
+                       (def-pnum (if is-https 443 80)))
+                   (cond
+                     ((fx<= pnum 0) "")
+                     ((fx= pnum def-pnum) (ascii-lower (sub url 0 col)))
+                     (t (ascii-lower (sub url 0 end)))))))))))))
 
   ;; True when URL parses to a valid canonical http(s) origin with non-empty host and no userinfo/controls.
   (def browser-app-scheme-ok-p ((url str)) -> bool
     (fx> (len (browser-app-origin-of url)) 0))
 
+  ;; True when header name contains only valid RFC 9110 HTTP token bytes (no whitespace, colon, CR/LF or controls).
+  (def- valid-hdr-name-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((c (byte s i)))
+        (if (or (and (fx>= c 48) (fx<= c 57))
+                (and (fx>= c 65) (fx<= c 90))
+                (and (fx>= c 97) (fx<= c 122))
+                (fx= c 45) (fx= c 95) (fx= c 46))
+          (valid-hdr-name-loop s (fx+ i 1) n)
+          nil))))
+
+  ;; True when header value contains only RFC 9110 field-value bytes (HTAB, SP, VCHAR, obs-text; rejects 0x00-0x08, 0x0A-0x1F, 0x7F).
+  (def- valid-hdr-val-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((c (byte s i)))
+        (if (or (fx< c 9) (and (fx>= c 10) (fx<= c 31)) (fx= c 127))
+          nil
+          (valid-hdr-val-loop s (fx+ i 1) n)))))
+
   ;; True when header name is broker-owned / reserved and must be stripped before NetReq dispatch.
   (def- broker-hdr-p ((name str)) -> bool
     (let ((lc (ascii-lower name)))
-      (or (equal lc "host") (equal lc "content-length") (equal lc "transfer-encoding")
+      (or (fx= (len lc) 0) (not (valid-hdr-name-loop lc 0 (len lc)))
+          (equal lc "host") (equal lc "content-length") (equal lc "transfer-encoding")
           (equal lc "connection") (equal lc "keep-alive") (equal lc "accept-encoding")
           (equal lc "upgrade") (equal lc "te") (equal lc "trailer") (equal lc "expect")
           (equal lc "via") (equal lc "max-forwards") (equal lc "idempotency-key")
           (and (fx>= (len lc) 6) (equal (sub lc 0 6) "proxy-")))))
 
-  ;; Strip broker-owned and reserved headers from an outbound chrome navigation header list.
+  ;; Strip broker-owned, reserved, whitespace-padded, and CTL-smuggled headers from an outbound chrome header list.
   (def browser-app-strip-headers ((hs (list (pair str str)))) -> (list (pair str str))
     (strip-hdrs-loop hs nil))
 
@@ -208,7 +257,8 @@
   (def- strip-hdrs-loop ((hs (list (pair str str))) (acc (list (pair str str)))) -> (list (pair str str))
     (if (null hs) (reverse acc)
       (let ((h (car hs)))
-        (strip-hdrs-loop (cdr hs) (if (broker-hdr-p (car h)) acc (cons h acc))))))
+        (strip-hdrs-loop (cdr hs)
+          (if (or (broker-hdr-p (car h)) (not (valid-hdr-val-loop (cdr h) 0 (len (cdr h))))) acc (cons h acc))))))
 
   ;; Derive a Root-17 commit-only KIND-SUB sub-surface (rights=1, in-mask=0) into supervised tab slot `slot-idx`.
   (def browser-app-derive-tab-surface ((drv y/OsDriver) (kst any) (p y/Principal) (a BrowserApp)
