@@ -127,23 +127,52 @@
             (cat "index.html CSP must pin " d))
       (require-csp-dirs csp (cdr dirs)))))
 
-;; Verify index.html pins a strict offline Content-Security-Policy meta tag with no wildcards or unsafe-inline.
+;; Strip HTML comments (<!-- ... -->) before CSP inspection; unterminated comments drop the tail (fail-closed).
+(def- strip-html-comments-loop ((s str) (pos i64) (n i64) (sb any)) -> str
+  (if (fx>= pos n)
+    (strbuf-to-str sb)
+    (let ((c0 (string-find s "<!--" pos)))
+      (if (fx< c0 0)
+        (strbuf-to-str (strbuf-push-str! sb (sub s pos n)))
+        (let* ((sb1 (strbuf-push-str! sb (sub s pos c0)))
+               (c1 (string-find s "-->" (fx+ c0 4))))
+          (if (fx< c1 0)
+            (strbuf-to-str sb1)
+            (strip-html-comments-loop s (fx+ c1 3) n sb1)))))))
+
+;; Strip HTML comments from raw HTML text so commented-out tags can never satisfy CSP checks.
+(def- strip-html-comments ((raw str)) -> str
+  (strip-html-comments-loop raw 0 (len raw) (strbuf-new (len raw))))
+
+;; Verify index.html pins a strict offline Content-Security-Policy meta tag inside <head> before any <script>.
 (def- check-index-csp ((raw str)) -> bool
-  (let* ((lo (ascii-lower raw))
+  (let* ((lo (ascii-lower (strip-html-comments raw)))
+         (h0 (string-find lo "<head" 0))
+         (h1 (if (fx>= h0 0) (string-find lo "</head>" h0) -1))
+         (_head (need (and (fx>= h0 0) (fx> h1 h0)) "index.html missing <head>...</head> section"))
          (tag "<meta http-equiv=\"content-security-policy\"")
          (p0 (string-find lo tag 0))
-         (_found (need (fx>= p0 0) "index.html missing strict Content-Security-Policy meta tag"))
+         (_found (need (and (fx>= p0 h0) (fx< p0 h1))
+                       "index.html missing active Content-Security-Policy meta tag inside <head>"))
          (_uniq (need (fx< (string-find lo tag (fx+ p0 1)) 0) "index.html must contain only one CSP meta tag"))
+         (sc0 (string-find lo "<script" 0))
+         (_pre (need (or (fx< sc0 0) (fx< p0 sc0)) "index.html CSP meta tag must appear before any <script> tag"))
+         (gt (string-find lo ">" p0))
+         (_gt (need (and (fx> gt p0) (fx< gt h1)) "index.html CSP meta tag unterminated inside <head>"))
          (c0 (string-find lo "content=\"" p0))
-         (_c0 (need (fx>= c0 p0) "index.html CSP meta tag missing content attribute"))
+         (_c0 (need (and (fx>= c0 p0) (fx< c0 gt)) "index.html CSP meta tag missing content attribute"))
          (v0 (fx+ c0 9))
          (v1 (string-find lo "\"" v0))
-         (_v1 (need (fx> v1 v0) "index.html CSP content attribute unterminated"))
+         (_v1 (need (and (fx> v1 v0) (fx< v1 gt)) "index.html CSP content attribute unterminated"))
          (csp (s/trim (sub lo v0 v1))))
-    (require-csp-dirs csp (list "default-src 'none'" "connect-src 'self'" "base-uri 'none'"
-                                "form-action 'none'" "object-src 'none'" "style-src 'self'"))
-    (need (s/contains csp "script-src 'self' 'wasm-unsafe-eval'") "index.html CSP must pin script-src 'self' 'wasm-unsafe-eval'")
-    (need (s/contains csp "worker-src 'self'") "index.html CSP must pin worker-src 'self'")
+    (require-csp-dirs csp (list "default-src 'none'"
+                                "script-src 'self' 'wasm-unsafe-eval' blob:"
+                                "worker-src 'self' blob:"
+                                "connect-src 'self'"
+                                "base-uri 'none'"
+                                "form-action 'none'"
+                                "object-src 'none'"
+                                "style-src 'self'"))
     (reject-needles csp (list "*" "unsafe-inline" "'unsafe-eval'" "http:" "https:" "ws:" "wss:") "index.html CSP")))
 
 ;; Reject external URLs, protocol-relative URLs, CDNs, and string-split URL smuggling across all text assets.
