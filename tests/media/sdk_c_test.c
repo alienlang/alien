@@ -2,17 +2,19 @@
  * tests/media/sdk_c_test.c -- Comprehensive C11 SDK & concurrency stress test (Wave 11).
  *
  * Tests BOTH AMM_PROFILE=0 (decode-only) and AMM_PROFILE=1 (full), mixed -fshort-enums ABI,
- * validation edge cases, orientation-6 JPEG/WebP decode parity, PNG/WebP-LL/VP8/JPEG encode,
- * NV21 camera grading, and deterministic 3-caller lifecycle/startup-failure/trap/shutdown stress
- * (clean under -Wall -Wextra -Werror -Wpedantic, ASan/UBSan, Valgrind, and TSan).
+ * validation edge cases, short AmmLimits allocation, encode output-slot overlap, exact NV21
+ * length, large out_cap > 256 MiB, orientation-6 JPEG/WebP decode parity, PNG/WebP-LL/VP8/JPEG
+ * encode, NV21 camera grading, POSIX cancellation safety, teardown failure, and deterministic
+ * barrier/condvar-synchronized lifecycle/startup-failure/trap/shutdown stress
+ * (clean under -O2 -DNDEBUG -Wall -Wextra -Werror -Wpedantic, ASan/UBSan, Valgrind, Helgrind).
  */
 #if !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
 
-#include <assert.h>
 #include <pthread.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,6 +22,15 @@
 #include <time.h>
 
 #include "amm_core.h"
+
+/* Always-active check macro (never stripped by -DNDEBUG). */
+#define CHECK(cond)                                                                           \
+    do {                                                                                      \
+        if (!(cond)) {                                                                        \
+            fprintf(stderr, "CHECK FAILED at %s:%d: %s\n", __FILE__, __LINE__, #cond);        \
+            abort();                                                                          \
+        }                                                                                     \
+    } while (0)
 
 /* Minimal valid 1x1 RGBA8 PNG (68 bytes). */
 static const uint8_t k_tiny_png[] = {
@@ -44,75 +55,140 @@ static const uint8_t k_tiny_vp8_webp[] = {
 };
 
 static void test_abi_and_validation(void) {
-    assert(amm_abi_version() == 1u);
-    assert(sizeof(AmmError) == 4u);
-    assert(sizeof(AmmPixelFormat) == 4u);
-    assert(sizeof(AmmContainerFormat) == 4u);
+    CHECK(amm_abi_version() == 1u);
+    CHECK(sizeof(AmmError) == 4u);
+    CHECK(sizeof(AmmPixelFormat) == 4u);
+    CHECK(sizeof(AmmContainerFormat) == 4u);
+
+    /* Explicit struct layout checks (must remain identical under -fshort-enums). */
+    CHECK(offsetof(AmmLimits, struct_size) == 0u);
+    CHECK(offsetof(AmmLimits, max_width) == 4u);
+    CHECK(offsetof(AmmLimits, max_height) == 8u);
+    CHECK(offsetof(AmmLimits, max_pixels) == 16u);
+    CHECK(offsetof(AmmLimits, max_bytes) == 24u);
+    CHECK(offsetof(AmmLimits, max_frames) == 32u);
+    CHECK(offsetof(AmmLimits, max_input_bytes) == 36u);
+    CHECK(offsetof(AmmLimits, max_output_bytes) == 40u);
+    CHECK(offsetof(AmmLimits, auto_orient) == 44u);
+    CHECK(sizeof(AmmLimits) == 48u);
+
+    CHECK(offsetof(AmmImage, struct_size) == 0u);
+    CHECK(offsetof(AmmImage, data) == 8u);
+    CHECK(offsetof(AmmImage, len) == 16u);
+    CHECK(offsetof(AmmImage, width) == 24u);
+    CHECK(offsetof(AmmImage, height) == 28u);
+    CHECK(offsetof(AmmImage, channels) == 32u);
+    CHECK(offsetof(AmmImage, pixel_format) == 36u);
+    CHECK(offsetof(AmmImage, orientation) == 40u);
+    CHECK(offsetof(AmmImage, orientation_applied) == 41u);
+    CHECK(sizeof(AmmImage) == 48u);
 
     AmmLimits def = amm_limits_default();
-    assert(def.struct_size == sizeof(AmmLimits));
-    assert(def.max_frames == 64u);
-    assert(def.auto_orient == 1u);
+    CHECK(def.struct_size == sizeof(AmmLimits));
+    CHECK(def.max_frames == 64u);
+    CHECK(def.auto_orient == 1u);
 
     /* NULL out_orientation -> INVALID_ARG */
-    assert(amm_exif_orientation(k_tiny_png, sizeof(k_tiny_png), NULL) == AMM_ERR_INVALID_ARG);
+    CHECK(amm_exif_orientation(k_tiny_png, sizeof(k_tiny_png), NULL) == AMM_ERR_INVALID_ARG);
 
     /* Short/NULL input -> INVALID_ARG, out_orientation reset to 1 */
     uint8_t ori = 7u;
-    assert(amm_exif_orientation(NULL, 10u, &ori) == AMM_ERR_INVALID_ARG);
-    assert(ori == 1u);
+    CHECK(amm_exif_orientation(NULL, 10u, &ori) == AMM_ERR_INVALID_ARG);
+    CHECK(ori == 1u);
     ori = 7u;
-    assert(amm_exif_orientation(k_tiny_png, 0u, &ori) == AMM_ERR_INVALID_ARG);
-    assert(ori == 1u);
+    CHECK(amm_exif_orientation(k_tiny_png, 0u, &ori) == AMM_ERR_INVALID_ARG);
+    CHECK(ori == 1u);
 
     /* Valid PNG EXIF -> orientation 1 */
-    assert(amm_exif_orientation(k_tiny_png, sizeof(k_tiny_png), &ori) == AMM_OK);
-    assert(ori == 1u);
+    CHECK(amm_exif_orientation(k_tiny_png, sizeof(k_tiny_png), &ori) == AMM_OK);
+    CHECK(ori == 1u);
 
     /* Bad out->struct_size -> INVALID_ARG */
     AmmImage img;
     memset(&img, 0, sizeof(img));
-    assert(amm_decode(k_tiny_png, sizeof(k_tiny_png), NULL, &img) == AMM_ERR_INVALID_ARG);
+    CHECK(amm_decode(k_tiny_png, sizeof(k_tiny_png), NULL, &img) == AMM_ERR_INVALID_ARG);
 
-    /* Bad limits->struct_size -> INVALID_ARG */
+    /* Genuinely short AmmLimits allocation (only 4 bytes!) must NOT over-read under Valgrind/ASan! */
     amm_image_init(&img);
-    AmmLimits bad_lim = def;
-    bad_lim.struct_size = 12u;
-    assert(amm_decode(k_tiny_png, sizeof(k_tiny_png), &bad_lim, &img) == AMM_ERR_INVALID_ARG);
+    uint32_t *short_lim = (uint32_t *)malloc(sizeof(uint32_t));
+    CHECK(short_lim != NULL);
+    *short_lim = (uint32_t)sizeof(uint32_t);
+    CHECK(amm_decode(k_tiny_png, sizeof(k_tiny_png), (const AmmLimits *)short_lim, &img) == AMM_ERR_INVALID_ARG);
+    free(short_lim);
 
     /* max_frames == 0 -> INVALID_ARG */
-    bad_lim = def;
+    AmmLimits bad_lim = def;
     bad_lim.max_frames = 0u;
-    assert(amm_decode(k_tiny_png, sizeof(k_tiny_png), &bad_lim, &img) == AMM_ERR_INVALID_ARG);
+    CHECK(amm_decode(k_tiny_png, sizeof(k_tiny_png), &bad_lim, &img) == AMM_ERR_INVALID_ARG);
 
     /* max_input_bytes exceeded -> LIMIT_EXCEEDED */
     AmmLimits small_lim = def;
     small_lim.max_input_bytes = 8u;
-    assert(amm_decode(k_tiny_png, sizeof(k_tiny_png), &small_lim, &img) == AMM_ERR_LIMIT_EXCEEDED);
+    CHECK(amm_decode(k_tiny_png, sizeof(k_tiny_png), &small_lim, &img) == AMM_ERR_LIMIT_EXCEEDED);
 
     /* Decode PNG with limits == NULL */
-    assert(amm_decode(k_tiny_png, sizeof(k_tiny_png), NULL, &img) == AMM_OK);
-    assert(img.data != NULL);
-    assert(img.width == 1u && img.height == 1u && img.channels == 4u);
-    assert(img.pixel_format == AMM_PIX_RGBA8);
-    assert(img.orientation == 1u && img.orientation_applied == 0u);
+    CHECK(amm_decode(k_tiny_png, sizeof(k_tiny_png), NULL, &img) == AMM_OK);
+    CHECK(img.data != NULL);
+    CHECK(img.width == 1u && img.height == 1u && img.channels == 4u);
+    CHECK(img.pixel_format == AMM_PIX_RGBA8);
+    CHECK(img.orientation == 1u && img.orientation_applied == 0u);
 
     /* Non-NULL out->data second-decode rejection must fail with INVALID_ARG and preserve out->data! */
     uint8_t *saved_ptr = img.data;
-    assert(amm_decode(k_tiny_png, sizeof(k_tiny_png), NULL, &img) == AMM_ERR_INVALID_ARG);
-    assert(img.data == saved_ptr);
+    CHECK(amm_decode(k_tiny_png, sizeof(k_tiny_png), NULL, &img) == AMM_ERR_INVALID_ARG);
+    CHECK(img.data == saved_ptr);
     amm_image_free(&img);
-    assert(img.data == NULL && img.struct_size == sizeof(AmmImage));
+    CHECK(img.data == NULL && img.struct_size == sizeof(AmmImage));
 
     /* Decode VP8 WebP */
-    assert(amm_decode(k_tiny_vp8_webp, sizeof(k_tiny_vp8_webp), NULL, &img) == AMM_OK);
-    assert(img.width == 3u && img.height == 3u && img.channels == 4u);
+    CHECK(amm_decode(k_tiny_vp8_webp, sizeof(k_tiny_vp8_webp), NULL, &img) == AMM_OK);
+    CHECK(img.width == 3u && img.height == 3u && img.channels == 4u);
     amm_image_free(&img);
 
     /* Unknown format -> UNSUPPORTED_FORMAT */
     static const uint8_t garbage[8] = {1, 2, 3, 4, 5, 6, 7, 8};
-    assert(amm_decode(garbage, sizeof(garbage), NULL, &img) == AMM_ERR_UNSUPPORTED_FORMAT);
-    assert(amm_last_error()[0] != '\0');
+    CHECK(amm_decode(garbage, sizeof(garbage), NULL, &img) == AMM_ERR_UNSUPPORTED_FORMAT);
+    CHECK(amm_last_error()[0] != '\0');
+
+    /* Encode output-slot overlap & single-NULL tests (valid in BOTH profiles). */
+    {
+        uint8_t sentinel_byte = 0x5au;
+        uint8_t *ob = &sentinel_byte;
+        size_t ol = 12345u;
+        uint8_t px[16];
+        memset(px, 0x77, sizeof(px));
+
+        /* Single NULL: disjoint non-NULL slot is cleared before INVALID_ARG */
+        CHECK(amm_encode(px, sizeof(px), 2u, 2u, AMM_PIX_RGBA8, AMM_FMT_PNG, 75u, NULL,
+                         &ob, NULL) == AMM_ERR_INVALID_ARG);
+        CHECK(ob == NULL);
+
+        ob = &sentinel_byte;
+        ol = 12345u;
+        CHECK(amm_encode(px, sizeof(px), 2u, 2u, AMM_PIX_RGBA8, AMM_FMT_PNG, 75u, NULL,
+                         NULL, &ol) == AMM_ERR_INVALID_ARG);
+        CHECK(ol == 0u);
+
+        /* Overlapping out_buf and pixels: must NOT clobber pixels! */
+        uint8_t *alias_buf = &sentinel_byte;
+        size_t alias_len = 999u;
+        uint8_t *saved_alias = alias_buf;
+        CHECK(amm_encode((const uint8_t *)&alias_buf, sizeof(alias_buf), 2u, 1u,
+                         AMM_PIX_RGBA8, AMM_FMT_PNG, 75u, NULL,
+                         &alias_buf, &alias_len) == AMM_ERR_INVALID_ARG);
+        CHECK(alias_buf == saved_alias);
+        CHECK(alias_len == 999u);
+
+        /* Overlapping out_buf and out_len: must NOT clobber! */
+        union {
+            uint8_t *p;
+            size_t   n;
+        } shared;
+        shared.n = 0x12345678u;
+        CHECK(amm_encode(px, sizeof(px), 2u, 2u, AMM_PIX_RGBA8, AMM_FMT_PNG, 75u, NULL,
+                         &shared.p, &shared.n) == AMM_ERR_INVALID_ARG);
+        CHECK(shared.n == 0x12345678u);
+    }
 }
 
 #if AMM_PROFILE == 0
@@ -120,14 +196,14 @@ static void test_profile_decode_only(void) {
     uint8_t px[12] = {0};
     uint8_t *out_buf = NULL;
     size_t out_len = 0u;
-    assert(amm_encode(px, sizeof(px), 2u, 2u, AMM_PIX_RGB8, AMM_FMT_PNG, 75u, NULL,
-                      &out_buf, &out_len) == AMM_ERR_PROFILE_DISABLED);
-    assert(out_buf == NULL && out_len == 0u);
+    CHECK(amm_encode(px, sizeof(px), 2u, 2u, AMM_PIX_RGB8, AMM_FMT_PNG, 75u, NULL,
+                     &out_buf, &out_len) == AMM_ERR_PROFILE_DISABLED);
+    CHECK(out_buf == NULL && out_len == 0u);
 
     uint8_t nv21[24] = {0};
     uint8_t rgba[64] = {0};
-    assert(amm_camera_nv21_grade(nv21, sizeof(nv21), 4u, 4u, 4u, 4u, 4u, 4u, 0u, 1u,
-                                 rgba, sizeof(rgba)) == AMM_ERR_PROFILE_DISABLED);
+    CHECK(amm_camera_nv21_grade(nv21, sizeof(nv21), 4u, 4u, 4u, 4u, 4u, 4u, 0u, 1u,
+                                rgba, sizeof(rgba)) == AMM_ERR_PROFILE_DISABLED);
 }
 #else
 static uint8_t *inject_jpeg_exif_ori(const uint8_t *jpg, size_t jpg_len, uint8_t ori, size_t *out_len) {
@@ -140,7 +216,7 @@ static uint8_t *inject_jpeg_exif_ori(const uint8_t *jpg, size_t jpg_len, uint8_t
     size_t seg_len = 2u + 6u + sizeof(tiff_hdr);
     size_t total = 2u + 2u + seg_len + (jpg_len - 2u);
     uint8_t *buf = (uint8_t *)malloc(total);
-    assert(buf != NULL);
+    CHECK(buf != NULL);
     buf[0] = 0xff; buf[1] = 0xd8;
     buf[2] = 0xff; buf[3] = 0xe1;
     buf[4] = (uint8_t)((seg_len >> 8) & 0xffu);
@@ -171,75 +247,92 @@ static void test_profile_full(void) {
         }
     }
 
-    /* Reject RGBA8 for JPEG & WebP-VP8 */
+    /* Short AmmLimits allocation on amm_encode must NOT over-read! */
     uint8_t *enc = NULL;
     size_t enc_len = 0u;
-    assert(amm_encode(rgba, sizeof(rgba), w, h, AMM_PIX_RGBA8, AMM_FMT_JPEG, 75u, NULL,
-                      &enc, &enc_len) == AMM_ERR_INVALID_ARG);
-    assert(amm_encode(rgba, sizeof(rgba), w, h, AMM_PIX_RGBA8, AMM_FMT_WEBP_VP8, 75u, NULL,
-                      &enc, &enc_len) == AMM_ERR_INVALID_ARG);
+    uint32_t *short_lim = (uint32_t *)malloc(sizeof(uint32_t));
+    CHECK(short_lim != NULL);
+    *short_lim = (uint32_t)sizeof(uint32_t);
+    CHECK(amm_encode(rgba, sizeof(rgba), w, h, AMM_PIX_RGBA8, AMM_FMT_PNG, 75u,
+                     (const AmmLimits *)short_lim, &enc, &enc_len) == AMM_ERR_INVALID_ARG);
+    free(short_lim);
+
+    /* Reject RGBA8 for JPEG & WebP-VP8 */
+    CHECK(amm_encode(rgba, sizeof(rgba), w, h, AMM_PIX_RGBA8, AMM_FMT_JPEG, 75u, NULL,
+                     &enc, &enc_len) == AMM_ERR_INVALID_ARG);
+    CHECK(amm_encode(rgba, sizeof(rgba), w, h, AMM_PIX_RGBA8, AMM_FMT_WEBP_VP8, 75u, NULL,
+                     &enc, &enc_len) == AMM_ERR_INVALID_ARG);
 
     /* Encode & round-trip PNG */
-    assert(amm_encode(rgba, sizeof(rgba), w, h, AMM_PIX_RGBA8, AMM_FMT_PNG, 75u, NULL,
-                      &enc, &enc_len) == AMM_OK);
+    CHECK(amm_encode(rgba, sizeof(rgba), w, h, AMM_PIX_RGBA8, AMM_FMT_PNG, 75u, NULL,
+                     &enc, &enc_len) == AMM_OK);
     AmmImage dec;
     amm_image_init(&dec);
-    assert(amm_decode(enc, enc_len, NULL, &dec) == AMM_OK);
-    assert(dec.width == w && dec.height == h && dec.len == sizeof(rgba));
-    assert(memcmp(dec.data, rgba, sizeof(rgba)) == 0);
+    CHECK(amm_decode(enc, enc_len, NULL, &dec) == AMM_OK);
+    CHECK(dec.width == w && dec.height == h && dec.len == sizeof(rgba));
+    CHECK(memcmp(dec.data, rgba, sizeof(rgba)) == 0);
     amm_image_free(&dec);
     amm_buffer_free(enc);
 
     /* Encode & round-trip WebP-LL */
-    assert(amm_encode(rgba, sizeof(rgba), w, h, AMM_PIX_RGBA8, AMM_FMT_WEBP_LL, 75u, NULL,
-                      &enc, &enc_len) == AMM_OK);
-    assert(amm_decode(enc, enc_len, NULL, &dec) == AMM_OK);
-    assert(dec.width == w && dec.height == h && dec.len == sizeof(rgba));
-    assert(memcmp(dec.data, rgba, sizeof(rgba)) == 0);
+    CHECK(amm_encode(rgba, sizeof(rgba), w, h, AMM_PIX_RGBA8, AMM_FMT_WEBP_LL, 75u, NULL,
+                     &enc, &enc_len) == AMM_OK);
+    CHECK(amm_decode(enc, enc_len, NULL, &dec) == AMM_OK);
+    CHECK(dec.width == w && dec.height == h && dec.len == sizeof(rgba));
+    CHECK(memcmp(dec.data, rgba, sizeof(rgba)) == 0);
     amm_image_free(&dec);
     amm_buffer_free(enc);
 
     /* Encode & decode WebP-VP8 */
-    assert(amm_encode(rgb, sizeof(rgb), w, h, AMM_PIX_RGB8, AMM_FMT_WEBP_VP8, 75u, NULL,
-                      &enc, &enc_len) == AMM_OK);
-    assert(amm_decode(enc, enc_len, NULL, &dec) == AMM_OK);
-    assert(dec.width == w && dec.height == h);
+    CHECK(amm_encode(rgb, sizeof(rgb), w, h, AMM_PIX_RGB8, AMM_FMT_WEBP_VP8, 75u, NULL,
+                     &enc, &enc_len) == AMM_OK);
+    CHECK(amm_decode(enc, enc_len, NULL, &dec) == AMM_OK);
+    CHECK(dec.width == w && dec.height == h);
     amm_image_free(&dec);
     amm_buffer_free(enc);
 
     /* Encode JPEG, inject EXIF orientation 6, verify auto_orient=1 vs auto_orient=0 parity */
-    assert(amm_encode(rgb, sizeof(rgb), w, h, AMM_PIX_RGB8, AMM_FMT_JPEG, 85u, NULL,
-                      &enc, &enc_len) == AMM_OK);
+    CHECK(amm_encode(rgb, sizeof(rgb), w, h, AMM_PIX_RGB8, AMM_FMT_JPEG, 85u, NULL,
+                     &enc, &enc_len) == AMM_OK);
     size_t ori6_len = 0u;
     uint8_t *ori6 = inject_jpeg_exif_ori(enc, enc_len, 6u, &ori6_len);
     amm_buffer_free(enc);
 
     uint8_t parsed_ori = 1u;
-    assert(amm_exif_orientation(ori6, ori6_len, &parsed_ori) == AMM_OK);
-    assert(parsed_ori == 6u);
+    CHECK(amm_exif_orientation(ori6, ori6_len, &parsed_ori) == AMM_OK);
+    CHECK(parsed_ori == 6u);
 
     AmmLimits lim = amm_limits_default();
     lim.auto_orient = 1u;
-    assert(amm_decode(ori6, ori6_len, &lim, &dec) == AMM_OK);
-    assert(dec.width == h && dec.height == w);
-    assert(dec.orientation == 6u && dec.orientation_applied == 1u);
+    CHECK(amm_decode(ori6, ori6_len, &lim, &dec) == AMM_OK);
+    CHECK(dec.width == h && dec.height == w);
+    CHECK(dec.orientation == 6u && dec.orientation_applied == 1u);
     amm_image_free(&dec);
 
     lim.auto_orient = 0u;
-    assert(amm_decode(ori6, ori6_len, &lim, &dec) == AMM_OK);
-    assert(dec.width == w && dec.height == h);
-    assert(dec.orientation == 6u && dec.orientation_applied == 0u);
+    CHECK(amm_decode(ori6, ori6_len, &lim, &dec) == AMM_OK);
+    CHECK(dec.width == w && dec.height == h);
+    CHECK(dec.orientation == 6u && dec.orientation_applied == 0u);
     amm_image_free(&dec);
     free(ori6);
 
-    /* NV21 camera grading + overlap rejection */
+    /* NV21 camera grading: exact length, trailing-byte rejection, large out_cap > 256 MiB, overlap rejection */
     uint8_t nv21[16u * 16u + 8u * 16u];
+    uint8_t nv21_extra[sizeof(nv21) + 1u];
     memset(nv21, 128, sizeof(nv21));
+    memset(nv21_extra, 128, sizeof(nv21_extra));
     uint8_t out_rgba[8u * 8u * 4u];
-    assert(amm_camera_nv21_grade(nv21, sizeof(nv21), 16u, 16u, 16u, 16u, 8u, 8u, 1u, 42u,
-                                 out_rgba, sizeof(out_rgba)) == AMM_OK);
-    assert(amm_camera_nv21_grade(nv21, sizeof(nv21), 16u, 16u, 16u, 16u, 4u, 4u, 0u, 1u,
-                                 nv21, 64u) == AMM_ERR_INVALID_ARG);
+    CHECK(amm_camera_nv21_grade(nv21, sizeof(nv21), 16u, 16u, 16u, 16u, 8u, 8u, 1u, 42u,
+                                out_rgba, sizeof(out_rgba)) == AMM_OK);
+    /* Trailing byte must be rejected! */
+    CHECK(amm_camera_nv21_grade(nv21_extra, sizeof(nv21_extra), 16u, 16u, 16u, 16u, 8u, 8u, 1u, 42u,
+                                out_rgba, sizeof(out_rgba)) == AMM_ERR_INVALID_ARG);
+    /* Large out_cap (> 256 MiB) must succeed cleanly! */
+    CHECK(amm_camera_nv21_grade(nv21, sizeof(nv21), 16u, 16u, 16u, 16u, 8u, 8u, 1u, 42u,
+                                out_rgba, (size_t)300u * 1024u * 1024u) == AMM_OK);
+    /* Overlap rejected */
+    CHECK(amm_camera_nv21_grade(nv21, sizeof(nv21), 16u, 16u, 16u, 16u, 4u, 4u, 0u, 1u,
+                                nv21, 64u) == AMM_ERR_INVALID_ARG);
 }
 #endif
 
@@ -247,8 +340,32 @@ static void test_profile_full(void) {
 typedef struct {
     int      id;
     AmmError rc;
-    int      err_nonempty;
+    char     msg[512];
 } CallerArg;
+
+static pthread_mutex_t g_sync_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_sync_cv = PTHREAD_COND_INITIALIZER;
+static int             g_barrier_count = 0;
+static int             g_hook_reached = 0;
+static int             g_hook_release = 0;
+
+static void reset_sync(void) {
+    pthread_mutex_lock(&g_sync_mu);
+    g_barrier_count = 0;
+    g_hook_reached = 0;
+    g_hook_release = 0;
+    pthread_mutex_unlock(&g_sync_mu);
+}
+
+static void sync_hook_wait(void) {
+    pthread_mutex_lock(&g_sync_mu);
+    g_hook_reached = 1;
+    pthread_cond_broadcast(&g_sync_cv);
+    while (!g_hook_release) {
+        pthread_cond_wait(&g_sync_cv, &g_sync_mu);
+    }
+    pthread_mutex_unlock(&g_sync_mu);
+}
 
 static void *tls_err_thread(void *v) {
     CallerArg *a = (CallerArg *)v;
@@ -261,7 +378,22 @@ static void *tls_err_thread(void *v) {
     } else {
         a->rc = amm_decode(k_tiny_png, sizeof(k_tiny_png), NULL, NULL);
     }
-    a->err_nonempty = (amm_last_error()[0] != '\0') ? 1 : 0;
+    /* Synchronize all 3 threads at a barrier BEFORE reading amm_last_error() to prove true TLS isolation! */
+    pthread_mutex_lock(&g_sync_mu);
+    g_barrier_count++;
+    pthread_cond_broadcast(&g_sync_cv);
+    while (g_barrier_count < 3) {
+        pthread_cond_wait(&g_sync_cv, &g_sync_mu);
+    }
+    pthread_mutex_unlock(&g_sync_mu);
+
+    const char *e = amm_last_error();
+    size_t n = strlen(e);
+    if (n >= sizeof(a->msg)) {
+        n = sizeof(a->msg) - 1u;
+    }
+    memcpy(a->msg, e, n);
+    a->msg[n] = '\0';
     return NULL;
 }
 
@@ -275,53 +407,80 @@ static void *exif_caller_thread(void *v) {
 static void *shutdown_thread(void *v) {
     CallerArg *a = (CallerArg *)v;
     a->rc = amm_shutdown();
+    const char *e = amm_last_error();
+    size_t n = strlen(e);
+    if (n >= sizeof(a->msg)) {
+        n = sizeof(a->msg) - 1u;
+    }
+    memcpy(a->msg, e, n);
+    a->msg[n] = '\0';
     return NULL;
 }
 
 static void test_s1_tls_and_clean_shutdown(void) {
-    /* S1: Concurrent amm_last_error() isolation across 3 threads */
+    /* S1: Concurrent amm_last_error() isolation across 3 threads with barrier + distinct messages! */
+    reset_sync();
     pthread_t th[3];
     CallerArg ca[3];
+    memset(ca, 0, sizeof(ca));
     for (int i = 0; i < 3; i++) {
         ca[i].id = i;
-        ca[i].rc = AMM_OK;
-        ca[i].err_nonempty = 0;
-        assert(pthread_create(&th[i], NULL, tls_err_thread, &ca[i]) == 0);
+        CHECK(pthread_create(&th[i], NULL, tls_err_thread, &ca[i]) == 0);
     }
     for (int i = 0; i < 3; i++) {
-        assert(pthread_join(th[i], NULL) == 0);
-        assert(ca[i].rc != AMM_OK);
-        assert(ca[i].err_nonempty == 1);
+        CHECK(pthread_join(th[i], NULL) == 0);
+        CHECK(ca[i].rc != AMM_OK);
+        CHECK(ca[i].msg[0] != '\0');
     }
+    /* All 3 threads must preserve their own distinct error messages! */
+    CHECK(strcmp(ca[0].msg, ca[1].msg) != 0);
+    CHECK(strcmp(ca[1].msg, ca[2].msg) != 0);
+    CHECK(strcmp(ca[0].msg, ca[2].msg) != 0);
 
     /* Shut down cleanly and verify idempotence + post-shutdown AMM_ERR_SHUTDOWN */
-    assert(amm_shutdown() == AMM_OK);
-    assert(amm_shutdown() == AMM_OK);
+    CHECK(amm_shutdown() == AMM_OK);
+    CHECK(amm_shutdown() == AMM_OK);
     uint8_t ori = 1u;
-    assert(amm_exif_orientation(k_tiny_png, sizeof(k_tiny_png), &ori) == AMM_ERR_SHUTDOWN);
+    CHECK(amm_exif_orientation(k_tiny_png, sizeof(k_tiny_png), &ori) == AMM_ERR_SHUTDOWN);
 }
 
 static void test_s2_starting_race(void) {
-    /* S2: Two first-time callers racing amm_shutdown() during AMM_LC_STARTING */
+    /* S2: Deterministic barrier proving amm_shutdown() enters while worker is in AMM_LC_STARTING */
+    reset_sync();
     AmmTestHooks h;
     memset(&h, 0, sizeof(h));
-    h.delay_start_ms = 30;
+    h.on_starting_hook = sync_hook_wait;
     amm_test_set_hooks(&h);
 
     pthread_t t1, t2, ts;
-    CallerArg a1 = {0, AMM_OK, 0}, a2 = {1, AMM_OK, 0}, as = {2, AMM_OK, 0};
-    assert(pthread_create(&t1, NULL, exif_caller_thread, &a1) == 0);
-    assert(pthread_create(&t2, NULL, exif_caller_thread, &a2) == 0);
-    struct timespec sl = {0, 5000000L}; /* 5 ms: lands squarely inside AMM_LC_STARTING */
-    nanosleep(&sl, NULL);
-    assert(pthread_create(&ts, NULL, shutdown_thread, &as) == 0);
+    CallerArg a1 = {0, AMM_OK, ""}, a2 = {1, AMM_OK, ""}, as = {2, AMM_OK, ""};
+    CHECK(pthread_create(&t1, NULL, exif_caller_thread, &a1) == 0);
 
-    assert(pthread_join(t1, NULL) == 0);
-    assert(pthread_join(t2, NULL) == 0);
-    assert(pthread_join(ts, NULL) == 0);
-    assert(as.rc == AMM_OK);
-    assert(a1.rc == AMM_OK || a1.rc == AMM_ERR_SHUTDOWN);
-    assert(a2.rc == AMM_OK || a2.rc == AMM_ERR_SHUTDOWN);
+    /* Wait until worker is guaranteed to be inside AMM_LC_STARTING! */
+    pthread_mutex_lock(&g_sync_mu);
+    while (!g_hook_reached) {
+        pthread_cond_wait(&g_sync_cv, &g_sync_mu);
+    }
+    pthread_mutex_unlock(&g_sync_mu);
+
+    /* Launch second caller + shutdown while worker is held in STARTING! */
+    CHECK(pthread_create(&t2, NULL, exif_caller_thread, &a2) == 0);
+    CHECK(pthread_create(&ts, NULL, shutdown_thread, &as) == 0);
+    struct timespec sl = {0, 5000000L};
+    nanosleep(&sl, NULL);
+
+    /* Release worker to finish startup! */
+    pthread_mutex_lock(&g_sync_mu);
+    g_hook_release = 1;
+    pthread_cond_broadcast(&g_sync_cv);
+    pthread_mutex_unlock(&g_sync_mu);
+
+    CHECK(pthread_join(t1, NULL) == 0);
+    CHECK(pthread_join(t2, NULL) == 0);
+    CHECK(pthread_join(ts, NULL) == 0);
+    CHECK(as.rc == AMM_OK);
+    CHECK(a1.rc == AMM_OK || a1.rc == AMM_ERR_SHUTDOWN);
+    CHECK(a2.rc == AMM_OK || a2.rc == AMM_ERR_SHUTDOWN);
 }
 
 static void test_s3_pthread_create_fail(void) {
@@ -331,9 +490,10 @@ static void test_s3_pthread_create_fail(void) {
     h.fail_pthread_create = 1;
     amm_test_set_hooks(&h);
     uint8_t ori = 1u;
-    assert(amm_exif_orientation(k_tiny_png, sizeof(k_tiny_png), &ori) == AMM_ERR_TRAPPED);
-    assert(amm_shutdown() == AMM_ERR_TRAPPED);
-    assert(amm_exif_orientation(k_tiny_png, sizeof(k_tiny_png), &ori) == AMM_ERR_TRAPPED);
+    CHECK(amm_exif_orientation(k_tiny_png, sizeof(k_tiny_png), &ori) == AMM_ERR_TRAPPED);
+    CHECK(amm_shutdown() == AMM_ERR_TRAPPED);
+    CHECK(amm_last_error()[0] != '\0');
+    CHECK(amm_exif_orientation(k_tiny_png, sizeof(k_tiny_png), &ori) == AMM_ERR_TRAPPED);
 }
 
 static void test_s4_lib_init_fail(void) {
@@ -343,44 +503,113 @@ static void test_s4_lib_init_fail(void) {
     h.fail_lib_init = 1;
     amm_test_set_hooks(&h);
     uint8_t ori = 1u;
-    assert(amm_exif_orientation(k_tiny_png, sizeof(k_tiny_png), &ori) == AMM_ERR_TRAPPED);
-    assert(amm_shutdown() == AMM_ERR_TRAPPED);
-    assert(amm_exif_orientation(k_tiny_png, sizeof(k_tiny_png), &ori) == AMM_ERR_TRAPPED);
+    CHECK(amm_exif_orientation(k_tiny_png, sizeof(k_tiny_png), &ori) == AMM_ERR_TRAPPED);
+    CHECK(amm_shutdown() == AMM_ERR_TRAPPED);
+    CHECK(amm_last_error()[0] != '\0');
+    CHECK(amm_exif_orientation(k_tiny_png, sizeof(k_tiny_png), &ori) == AMM_ERR_TRAPPED);
+}
+
+static void test_s4_teardown_fail(void) {
+    /* S4b: Forced runtime teardown failure -> amm_shutdown() returns AMM_ERR_TRAPPED + TLS error! */
+    uint8_t ori = 1u;
+    CHECK(amm_exif_orientation(k_tiny_png, sizeof(k_tiny_png), &ori) == AMM_OK);
+    AmmTestHooks h;
+    memset(&h, 0, sizeof(h));
+    h.fail_teardown = 1;
+    amm_test_set_hooks(&h);
+    CHECK(amm_shutdown() == AMM_ERR_TRAPPED);
+    CHECK(strstr(amm_last_error(), "teardown failed") != NULL);
+    CHECK(amm_shutdown() == AMM_ERR_TRAPPED);
 }
 
 static void test_s5_trap_during_draining(void) {
-    /* S5: 3 queued callers racing recoverable 0 trap sentinel + amm_shutdown() during DRAINING */
+    /* S5: Deterministic sync proving amm_shutdown() enters DRAINING BEFORE in-flight request traps! */
     uint8_t ori = 1u;
-    assert(amm_exif_orientation(k_tiny_png, sizeof(k_tiny_png), &ori) == AMM_OK);
+    CHECK(amm_exif_orientation(k_tiny_png, sizeof(k_tiny_png), &ori) == AMM_OK);
 
+    reset_sync();
     AmmTestHooks h;
     memset(&h, 0, sizeof(h));
-    h.delay_cmd_ms = 40;
+    h.on_cmd_enter_hook = sync_hook_wait;
     h.force_trap_once = 1;
     amm_test_set_hooks(&h);
 
     pthread_t t1, t2, t3, ts;
-    CallerArg a1 = {0, AMM_OK, 0}, a2 = {1, AMM_OK, 0}, a3 = {2, AMM_OK, 0}, as = {3, AMM_OK, 0};
-    assert(pthread_create(&t1, NULL, exif_caller_thread, &a1) == 0);
-    struct timespec sl1 = {0, 5000000L};
-    nanosleep(&sl1, NULL);
-    assert(pthread_create(&t2, NULL, exif_caller_thread, &a2) == 0);
-    assert(pthread_create(&t3, NULL, exif_caller_thread, &a3) == 0);
-    nanosleep(&sl1, NULL);
-    /* Shutdown enters DRAINING while t1 is in-flight and about to return 0 trap sentinel! */
-    assert(pthread_create(&ts, NULL, shutdown_thread, &as) == 0);
+    CallerArg a1 = {0, AMM_OK, ""}, a2 = {1, AMM_OK, ""}, a3 = {2, AMM_OK, ""}, as = {3, AMM_OK, ""};
+    CHECK(pthread_create(&t1, NULL, exif_caller_thread, &a1) == 0);
 
-    assert(pthread_join(t1, NULL) == 0);
-    assert(pthread_join(t2, NULL) == 0);
-    assert(pthread_join(t3, NULL) == 0);
-    assert(pthread_join(ts, NULL) == 0);
+    /* Wait until t1 is guaranteed in-flight inside worker! */
+    pthread_mutex_lock(&g_sync_mu);
+    while (!g_hook_reached) {
+        pthread_cond_wait(&g_sync_cv, &g_sync_mu);
+    }
+    pthread_mutex_unlock(&g_sync_mu);
 
-    /* Trap-during-DRAINING MUST return AMM_ERR_TRAPPED and still clean up runtime! */
-    assert(as.rc == AMM_ERR_TRAPPED);
-    assert(a1.rc == AMM_ERR_TRAPPED);
-    assert(a2.rc == AMM_ERR_TRAPPED || a2.rc == AMM_ERR_SHUTDOWN);
-    assert(a3.rc == AMM_ERR_TRAPPED || a3.rc == AMM_ERR_SHUTDOWN);
-    assert(amm_exif_orientation(k_tiny_png, sizeof(k_tiny_png), &ori) == AMM_ERR_TRAPPED);
+    CHECK(pthread_create(&t2, NULL, exif_caller_thread, &a2) == 0);
+    CHECK(pthread_create(&t3, NULL, exif_caller_thread, &a3) == 0);
+    CHECK(pthread_create(&ts, NULL, shutdown_thread, &as) == 0);
+    struct timespec sl = {0, 10000000L};
+    nanosleep(&sl, NULL);
+
+    /* Release worker so t1 now produces the 0 trap sentinel WHILE shutdown is in DRAINING! */
+    pthread_mutex_lock(&g_sync_mu);
+    g_hook_release = 1;
+    pthread_cond_broadcast(&g_sync_cv);
+    pthread_mutex_unlock(&g_sync_mu);
+
+    CHECK(pthread_join(t1, NULL) == 0);
+    CHECK(pthread_join(t2, NULL) == 0);
+    CHECK(pthread_join(t3, NULL) == 0);
+    CHECK(pthread_join(ts, NULL) == 0);
+
+    /* Trap-during-DRAINING MUST return AMM_ERR_TRAPPED + non-empty TLS error and clean up runtime! */
+    CHECK(as.rc == AMM_ERR_TRAPPED);
+    CHECK(as.msg[0] != '\0');
+    CHECK(a1.rc == AMM_ERR_TRAPPED);
+    CHECK(a2.rc == AMM_ERR_TRAPPED || a2.rc == AMM_ERR_SHUTDOWN);
+    CHECK(a3.rc == AMM_ERR_TRAPPED || a3.rc == AMM_ERR_SHUTDOWN);
+    CHECK(amm_exif_orientation(k_tiny_png, sizeof(k_tiny_png), &ori) == AMM_ERR_TRAPPED);
+}
+
+static void test_s6_cancel_safety(void) {
+    /* S6: POSIX thread cancellation while caller is blocked inside amm_submit() must NOT deadlock! */
+    uint8_t ori = 1u;
+    CHECK(amm_exif_orientation(k_tiny_png, sizeof(k_tiny_png), &ori) == AMM_OK);
+
+    reset_sync();
+    AmmTestHooks h;
+    memset(&h, 0, sizeof(h));
+    h.on_cmd_enter_hook = sync_hook_wait;
+    amm_test_set_hooks(&h);
+
+    pthread_t t1;
+    CallerArg a1 = {0, AMM_OK, ""};
+    CHECK(pthread_create(&t1, NULL, exif_caller_thread, &a1) == 0);
+
+    pthread_mutex_lock(&g_sync_mu);
+    while (!g_hook_reached) {
+        pthread_cond_wait(&g_sync_cv, &g_sync_mu);
+    }
+    pthread_mutex_unlock(&g_sync_mu);
+
+    /* Request cancellation while t1 is blocked on g_done_cv inside amm_submit()! */
+    CHECK(pthread_cancel(t1) == 0);
+    struct timespec sl = {0, 5000000L};
+    nanosleep(&sl, NULL);
+
+    /* Release worker: t1 must finish cleanly without stranding g_cmd_mu or g_active_req! */
+    pthread_mutex_lock(&g_sync_mu);
+    g_hook_release = 1;
+    pthread_cond_broadcast(&g_sync_cv);
+    pthread_mutex_unlock(&g_sync_mu);
+
+    CHECK(pthread_join(t1, NULL) == 0);
+
+    /* Clear hook and prove subsequent calls + amm_shutdown() succeed without deadlocking! */
+    amm_test_set_hooks(NULL);
+    CHECK(amm_exif_orientation(k_tiny_png, sizeof(k_tiny_png), &ori) == AMM_OK);
+    CHECK(ori == 1u);
+    CHECK(amm_shutdown() == AMM_OK);
 }
 #endif
 
@@ -402,9 +631,19 @@ int main(int argc, char **argv) {
             printf("AMM_SDK_C_TEST_OK (profile=%d case=s4)\n", AMM_PROFILE);
             return 0;
         }
+        if (strcmp(argv[1], "s4_td") == 0) {
+            test_s4_teardown_fail();
+            printf("AMM_SDK_C_TEST_OK (profile=%d case=s4_td)\n", AMM_PROFILE);
+            return 0;
+        }
         if (strcmp(argv[1], "s5") == 0) {
             test_s5_trap_during_draining();
             printf("AMM_SDK_C_TEST_OK (profile=%d case=s5)\n", AMM_PROFILE);
+            return 0;
+        }
+        if (strcmp(argv[1], "s6") == 0) {
+            test_s6_cancel_safety();
+            printf("AMM_SDK_C_TEST_OK (profile=%d case=s6)\n", AMM_PROFILE);
             return 0;
         }
     }
@@ -421,7 +660,7 @@ int main(int argc, char **argv) {
 #ifdef AMM_TESTING
     test_s1_tls_and_clean_shutdown();
 #else
-    assert(amm_shutdown() == AMM_OK);
+    CHECK(amm_shutdown() == AMM_OK);
 #endif
     printf("AMM_SDK_C_TEST_OK (profile=%d)\n", AMM_PROFILE);
     return 0;
