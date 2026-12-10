@@ -10,6 +10,7 @@ REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/../../.." && pwd)"
 PROFILE="core"
 MINOS="17.0"
 MACOS_MIN="14.0"
+WITH_SEAL=0
 OUT_XCF="$SCRIPT_DIR/build/AlienDBMobileCore.xcframework"
 
 while [ "$#" -gt 0 ]; do
@@ -34,8 +35,12 @@ while [ "$#" -gt 0 ]; do
             OUT_XCF="$2"
             shift 2
             ;;
+        --with-seal)
+            WITH_SEAL=1
+            shift
+            ;;
         -h|--help)
-            printf "Usage: %s [--profile local|core|search|full] [--minos 17.0] [--macos-min 14.0] [--out path/Name.xcframework]\n" "$0"
+            printf "Usage: %s [--profile local|core|search|full] [--with-seal] [--minos 17.0] [--macos-min 14.0] [--out path/Name.xcframework]\n" "$0"
             exit 0
             ;;
         *)
@@ -148,6 +153,28 @@ build_slice() {
         "-I$CORE_DIR"
     )
 
+    local -a EXTRA_OBJS=()
+    if [ "$WITH_SEAL" -eq 1 ]; then
+        local SEAL_ALN="$REPO_ROOT/lib/db_mobile/profile_seal_native.aln"
+        if [ ! -f "$SEAL_ALN" ]; then
+            printf "[FAIL] build_xcframework: missing seal entry module %s\n" "$SEAL_ALN" >&2
+            exit 1
+        fi
+        "$ALIEN_BIN" \
+            --target "$ALIEN_TARGET" \
+            --minos "$SLICE_MINOS" \
+            --strict-types \
+            --strict-c-abi \
+            -O2 \
+            --lib \
+            --c-prefix adm_seal_ \
+            --lib-dir "$REPO_ROOT/lib" \
+            --file "$SEAL_ALN" \
+            --out-obj "$SLICE_DIR/adm_seal.o"
+        CFLAGS+=(-DADM_HAS_SEAL)
+        EXTRA_OBJS+=("$SLICE_DIR/adm_seal.o")
+    fi
+
     "$CC_BIN" "${CFLAGS[@]}" -c "$CORE_DIR/adm_crc32c.c" -o "$SLICE_DIR/adm_crc32c.o"
     "$CC_BIN" "${CFLAGS[@]}" -c "$CORE_DIR/adm_store_posix.c" -o "$SLICE_DIR/adm_store_posix.o"
     "$CC_BIN" "${CFLAGS[@]}" -c "$CORE_DIR/adm_core.c" -o "$SLICE_DIR/adm_core.o"
@@ -155,6 +182,7 @@ build_slice() {
 
     libtool -static -o "$SLICE_DIR/libaliendb_mobile.a" \
         "$SLICE_DIR/adm_engine.o" \
+        "${EXTRA_OBJS[@]}" \
         "$SLICE_DIR/adm_crc32c.o" \
         "$SLICE_DIR/adm_store_posix.o" \
         "$SLICE_DIR/adm_core.o" \
@@ -203,4 +231,4 @@ fi
 mv -- "$TMP_XCF" "$OUT_XCF"
 TMP_XCF=""
 
-printf "[PASS] built %s (profile=%s, minos=%s)\n" "$OUT_XCF" "$PROFILE" "$MINOS"
+printf "[PASS] built %s (profile=%s, seal=%d, minos=%s)\n" "$OUT_XCF" "$PROFILE" "$WITH_SEAL" "$MINOS"

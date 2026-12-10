@@ -65,4 +65,4 @@
                              (sh/path-join root "ext/db_mobile/web/dist")
                              raw-out)))
              (sh/mkdir-p out-dir)
-             (build-all-profiles root out-dir (list "local" "core" "search" "full")))))))))
+             (build-all-profiles root out-dir (list "local" "core" "search" "full" "seal")))))))))
