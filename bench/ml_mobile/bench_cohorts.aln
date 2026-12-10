@@ -12,7 +12,7 @@
   (import result :as res)
   (export CohortState cohortstate-cid cohortstate-metric cohortstate-ckey cohortstate-ckey-base
           cohortstate-reg-seq cohortstate-j-at-reg cohortstate-s-planned cohortstate-status
-          cohortstate-repair-inv cohortstate-active-headline
+          cohortstate-repair-inv cohortstate-stale-pins cohortstate-active-headline
           ReplayOut replayout-d1-ok replayout-d1-err replayout-d2-ok replayout-d2-err
           replayout-head-sha replayout-cohorts replayout-cohort-order
           replayout-void-by-k replayout-void-total replayout-anomalies replayout-replayed-verdicts
@@ -413,17 +413,139 @@
                         (cohortstate-invalid-at cs) (cohortstate-term-inelig-at cs) (cohortstate-void-for-k cs)
                         (cohortstate-pins-sha cs) (cohortstate-stale-pins cs))))
 
-  ;; Compute canonical SHA-256 of RFC 8785 JCS {"corpus": bc, "models": bm} from intact replay_bundle_file (BP-33).
-  (def- bundle-pins-jcs-sha ((bf str) (files (map str str))) -> str
-    (match (validate-bundle-snapshot bf files)
-      ((res/Err _) "")
-      ((res/Ok bctx)
-       (let ((pair-obj (put (put (map) "corpus" (bj/JObj (car (car bctx))))
-                            "models" (bj/JObj (cdr (car bctx))))))
-         (bj/jcs-sha256-or (bj/JObj pair-obj) "")))))
+  ;; Return JObjMap at key k inside obj, or empty map when absent or non-object.
+  (def- obj-or-empty ((m bj/JObjMap) (k str)) -> bj/JObjMap
+    (match (bj/obj-obj m k) ((res/Some sub) sub) ((res/None) (map))))
+
+  ;; Filter JSON object m to entries whose keys start with prefix pfx.
+  (def- filter-obj-prefix ((m bj/JObjMap) (ks (list str)) (pfx str) (acc bj/JObjMap)) -> bj/JObjMap
+    (if (null ks)
+      acc
+      (let ((k (car ks)))
+        (filter-obj-prefix m (cdr ks) pfx
+                           (if (bj/str-starts-with k pfx) (put acc k (get m k)) acc)))))
+
+  ;; Filter JSON object m to entries whose keys contain substring needle.
+  (def- filter-obj-contains ((m bj/JObjMap) (ks (list str)) (needle str) (acc bj/JObjMap)) -> bj/JObjMap
+    (if (null ks)
+      acc
+      (let ((k (car ks)))
+        (filter-obj-contains m (cdr ks) needle
+                             (if (bj/str-contains k needle) (put acc k (get m k)) acc)))))
+
+  ;; Collect referenced fp32_references[ref_sha] entries for every ref_sha value present in idx.
+  (def- collect-fp32-refs ((idx bj/JObjMap) (ks (list str)) (refs bj/JObjMap) (acc bj/JObjMap)) -> bj/JObjMap
+    (if (null ks)
+      acc
+      (let ((rsha (bj/obj-str idx (car ks) "")))
+        (collect-fp32-refs idx (cdr ks) refs
+                           (if (and (fx> (len rsha) 0) (has refs rsha))
+                             (put acc rsha (get refs rsha))
+                             acc)))))
+
+  ;; Project the claim-relevant corpus slice for modality (whisper | vision | llm) + model source_sha256 (BP-36).
+  (def- claim-corpus-slice ((bc bj/JObjMap) (src str) (is-whisp bool) (is-vis bool) (m-fp32 bj/JObjMap))
+    -> bj/JObjMap
+    (cond
+      (is-whisp
+       (put (put (map) "modality" (bj/JStr "whisper")) "whisper" (bj/obj-get bc "whisper")))
+      (is-vis
+       (put (put (map) "modality" (bj/JStr "vision")) "vision" (bj/obj-get bc "vision")))
+      (t
+       (let* ((pfx (cat src "|"))
+              (idx-all (obj-or-empty bc "fp32_ref_index"))
+              (f-idx (filter-obj-prefix idx-all (map-keys idx-all) pfx (map)))
+              (refs-all (obj-or-empty bc "fp32_references"))
+              (f-refs0 (collect-fp32-refs f-idx (map-keys f-idx) refs-all (map)))
+              (f-refs (collect-fp32-refs m-fp32 (map-keys m-fp32) refs-all f-refs0))
+              (c0 (put (put (put (put (put (put (map)
+                    "modality" (bj/JStr "llm"))
+                    "llm_margins" (bj/obj-get bc "llm_margins"))
+                    "decode_excerpt_count" (bj/obj-get bc "decode_excerpt_count"))
+                    "decode_positions_per_excerpt" (bj/obj-get bc "decode_positions_per_excerpt"))
+                    "decode_scored_positions" (bj/obj-get bc "decode_scored_positions"))
+                    "decode_excerpts" (bj/obj-get bc "decode_excerpts")))
+              (c1 (put (put (put (put (put (put c0
+                    "prefill_prompt_count" (bj/obj-get bc "prefill_prompt_count"))
+                    "prefill_prompts" (bj/obj-get bc "prefill_prompts"))
+                    "parity_prompt_count" (bj/obj-get bc "parity_prompt_count"))
+                    "parity_prompts" (bj/obj-get bc "parity_prompts"))
+                    "parity_prompts_sha256" (bj/obj-get bc "parity_prompts_sha256"))
+                    "fp32_ref_index" (bj/JObj f-idx))))
+         (put c1 "fp32_references" (bj/JObj f-refs))))))
+
+  ;; Project the claim-relevant models.json pin slice for (reg_a, reg_c, metric) so unrelated model edits
+  ;; preserve P_prev while any edit affecting this claim's model, arm, or modality cuts P_prev (BP-36).
+  (def- claim-models-slice ((bm bj/JObjMap) (ra bj/JObjMap) (rc bj/JObjMap)
+                            (src str) (is-whisp bool) (is-vis bool)) -> bj/JObjMap
+    (let* ((pfx (cat src "|"))
+           (mid (cat "|" src "|"))
+           (c-arm (bj/obj-str rc "arm" ""))
+           (a-exec (bj/obj-str ra "exec_artifact_sha256" ""))
+           (c-exec (bj/obj-str rc "exec_artifact_sha256" ""))
+           (wp-all (obj-or-empty bm "workload_pins"))
+           (kv-all (obj-or-empty bm "kv_capacity_pins"))
+           (crp-all (obj-or-empty bm "comparator_runtime_params"))
+           (snc-all (obj-or-empty bm "sanity_nll_caps"))
+           (fp-all (obj-or-empty bm "freshness_pins"))
+           (f32-all (obj-or-empty bm "fp32_ref_pins"))
+           (ctrl-all (obj-or-empty bm "control_pins"))
+           (crp0 (if (fx> (len c-arm) 0) (put (map) c-arm (bj/obj-get crp-all c-arm)) (map)))
+           (ctrl-arm (cond (is-whisp "whisper.cpp") (is-vis "") (t "llama.cpp")))
+           (crp1 (if (and (fx> (len ctrl-arm) 0) (has crp-all ctrl-arm))
+                   (put crp0 ctrl-arm (get crp-all ctrl-arm)) crp0))
+           (m0 (put (put (put (put (put (put (put (map)
+                 "workload_pins" (bj/JObj (filter-obj-prefix wp-all (map-keys wp-all) pfx (map))))
+                 "kv_capacity_pins" (bj/JObj (filter-obj-prefix kv-all (map-keys kv-all) pfx (map))))
+                 "comparator_runtime_params" (bj/JObj crp1))
+                 "sanity_nll_caps" (bj/obj-get snc-all src))
+                 "freshness_pins" (bj/obj-get fp-all src))
+                 "fp32_ref_pins" (bj/JObj (filter-obj-prefix f32-all (map-keys f32-all) pfx (map))))
+                 "control_pins" (bj/JObj (filter-obj-contains ctrl-all (map-keys ctrl-all) mid (map)))))
+           (m1 (if (equal c-arm "executorch")
+                 (let* ((xe-all (obj-or-empty bm "xnnpack_export_pins"))
+                        (xc-all (obj-or-empty bm "xnnpack_control_pins"))
+                        (xc0 (put (put (map) src (bj/obj-get xc-all src))
+                                  "default" (bj/obj-get xc-all "default"))))
+                   (put (put m0 "xnnpack_export_pins" (bj/obj-get xe-all src))
+                        "xnnpack_control_pins" (bj/JObj xc0)))
+                 m0))
+           (m2 (if is-whisp
+                 (let ((ws-all (obj-or-empty bm "whisper_system_settings")))
+                   (put (put m1 "whisper_audio_ctx_pin" (bj/obj-get bm "whisper_audio_ctx_pin"))
+                        "whisper_system_settings" (bj/obj-get ws-all c-arm)))
+                 m1)))
+      (if is-vis
+        (let* ((eq-all (obj-or-empty bm "exec_artifact_quant_pins"))
+               (eq0 (if (fx> (len a-exec) 0) (put (map) a-exec (bj/obj-get eq-all a-exec)) (map)))
+               (eq1 (if (fx> (len c-exec) 0) (put eq0 c-exec (bj/obj-get eq-all c-exec)) eq0)))
+          (put m2 "exec_artifact_quant_pins" (bj/JObj eq1)))
+        m2)))
+
+  ;; Compute canonical SHA-256 of the claim-scoped (corpus, models) pin projection from intact replay_bundle_file (BP-33/BP-36).
+  (def- claim-scoped-pins-jcs-sha ((bf str) (files (map str str))
+                                   (ra bj/JObjMap) (rc bj/JObjMap) (metric str)) -> str
+    (let* ((mdl (obj-or-empty ra "model"))
+           (src (bj/obj-str mdl "source_sha256" "")))
+      (if (fx= (len src) 0)
+        ""
+        (match (validate-bundle-snapshot bf files)
+          ((res/Err _) "")
+          ((res/Ok bctx)
+           (let* ((bc (car (car bctx)))
+                  (bm (cdr (car bctx)))
+                  (is-whisp (or (equal metric "whisper_encode") (equal metric "whisper_decode_per_token")
+                                (not (bj/obj-null? ra "whisper"))))
+                  (is-vis (or (equal metric "vision_embed")
+                              (equal (bj/obj-str ra "metric_family" "") "vision")))
+                  (mslice (claim-models-slice bm ra rc src is-whisp is-vis))
+                  (m-fp32 (obj-or-empty mslice "fp32_ref_pins"))
+                  (cslice (claim-corpus-slice bc src is-whisp is-vis m-fp32))
+                  (pair-obj (put (put (map) "corpus" (bj/JObj cslice)) "models" (bj/JObj mslice))))
+             (bj/jcs-sha256-or (bj/JObj pair-obj) "")))))))
 
   ;; Compute P_prev(X): max registration_seq of a "pass" cohort P on key K with P.seq < max-seq that was NOT
-  ;; already repair_invalidated before x-reg-idx AND whose (bundle.corpus, bundle.models) JCS-equals X's (BP-33).
+  ;; already repair_invalidated before x-reg-idx AND whose claim-scoped (corpus, models) pins JCS-equal X's (BP-33/BP-36).
   (def- find-p-prev ((cohorts (map str CohortState)) (ks (list str)) (ckey str)
                      (x-seq i64) (x-reg-idx i64) (x-pins-sha str) (best i64)) -> i64
     (if (null ks)
@@ -697,7 +819,7 @@
                (p-ord (match ps-r ((res/Ok p) (car p)) ((res/Err _) nil)))
                (p-map (match ps-r ((res/Ok p) (cdr p)) ((res/Err _) (map))))
                (bf (bj/obj-str e "replay_bundle_file" ""))
-               (pins-sha (bundle-pins-jcs-sha bf files))
+               (pins-sha (claim-scoped-pins-jcs-sha bf files ra rc metric))
                (pp (find-p-prev cohorts (logstate-order st) ck rseq t-idx pins-sha 0))
                (j-reg (count-j-fails cohorts (logstate-order st) ck pp rseq 0))
                (cited (bundle-cited-qshas bf files (logstate-q-by-id st)))
@@ -1176,13 +1298,15 @@
 
   ;; ---- Latest-Cohort Dominance, Exact K \ {schedule} Decode Join, & Domain 2 Projection ----
 
-  ;; Find latest non-void cohort on key ckey (highest registration_seq among non-void_pre_warmup cohorts).
+  ;; Find latest non-void, non-stale-pins cohort on key ckey (highest registration_seq, BP-37).
   (def- latest-nonvoid-for-k ((cohorts (map str CohortState)) (ids (list str)) (ckey str)
                               (best (res/Option CohortState))) -> (res/Option CohortState)
     (if (null ids)
       best
       (let ((c (get cohorts (car ids))))
-        (if (and (equal (cohortstate-ckey c) ckey) (not (equal (cohortstate-status c) "void_pre_warmup")))
+        (if (and (equal (cohortstate-ckey c) ckey)
+                 (not (equal (cohortstate-status c) "void_pre_warmup"))
+                 (not (cohortstate-stale-pins c)))
           (let ((take-it (match best
                            ((res/None) t)
                            ((res/Some b) (fx> (cohortstate-reg-seq c) (cohortstate-reg-seq b))))))
@@ -1362,14 +1486,15 @@
         ((res/None) nil)
         ((res/Some lc) (cohort-cond123? lc cohorts order rows rows-by-id files corpus models)))))
 
-  ;; Find latest non-void cohort matching (ckey-base, schedule).
+  ;; Find latest non-void, non-stale-pins cohort matching (ckey-base, schedule) (BP-37).
   (def- find-latest-base-sched ((cohorts (map str CohortState)) (ids (list str)) (ckb str) (sched str)
                                 (best (res/Option CohortState))) -> (res/Option CohortState)
     (if (null ids)
       best
       (let ((c (get cohorts (car ids))))
         (if (and (equal (cohortstate-ckey-base c) ckb) (equal (cohortstate-schedule c) sched)
-                 (not (equal (cohortstate-status c) "void_pre_warmup")))
+                 (not (equal (cohortstate-status c) "void_pre_warmup"))
+                 (not (cohortstate-stale-pins c)))
           (let ((take-it (match best
                            ((res/None) t)
                            ((res/Some b) (fx> (cohortstate-reg-seq c) (cohortstate-reg-seq b))))))
@@ -1395,7 +1520,36 @@
                        t)))
          (and nl-ok pl-ok)))))
 
-  ;; Update active_headline and void_for_k on every CohortState.
+  ;; Pass 1 of Domain 2 publication: mark stale-pins on every unrepaired cohort whose frozen replay_bundle_file
+  ;; diverges from live corpus.json/models.json (repair_invalidated takes precedence so repaired cohorts still
+  ;; anchor X_latest and never resurrect a previously withdrawn headline! BP-33/BP-37).
+  (def- mark-stale-pins-pass ((cohorts (map str CohortState)) (ids (list str)) (files (map str str))
+                              (corpus bj/JObjMap) (models bj/JObjMap) (acc (map str CohortState)))
+    -> (map str CohortState)
+    (if (null ids)
+      acc
+      (let* ((id (car ids))
+             (c (get cohorts id))
+             (stale-p (and (not (cohortstate-repair-inv c))
+                           (not (bundle-matches-live-pins? c files corpus models))))
+             (c2 (make-cohortstate (cohortstate-cid c) (cohortstate-metric c) (cohortstate-ckey c)
+                                   (cohortstate-ckey-base c) (cohortstate-schedule c) (cohortstate-c-arm c)
+                                   (cohortstate-reg-seq c) (cohortstate-reg-idx c) (cohortstate-reg-sha c)
+                                   (cohortstate-j-at-reg c) (cohortstate-s-planned c)
+                                   (cohortstate-planned-order c) (cohortstate-planned-map c)
+                                   (cohortstate-reg-a c) (cohortstate-reg-c c) (cohortstate-bundle-file c)
+                                   (cohortstate-waiver c) (cohortstate-status c) (cohortstate-settle-idx c)
+                                   (cohortstate-repair-inv c) (cohortstate-repair-inv-at c) nil
+                                   (cohortstate-started c) (cohortstate-terminated c) (cohortstate-cited-q-shas c)
+                                   (cohortstate-obs-os-build c) (cohortstate-obs-browser-build c)
+                                   (cohortstate-has-void c) (cohortstate-has-withdraw c)
+                                   (cohortstate-void-sha c) (cohortstate-withdraw-sha c)
+                                   (cohortstate-valid-void-at c) (cohortstate-withdraw-at c)
+                                   (cohortstate-invalid-at c) (cohortstate-term-inelig-at c)
+                                   (cohortstate-void-for-k c) (cohortstate-pins-sha c) stale-p)))
+        (mark-stale-pins-pass cohorts (cdr ids) files corpus models (put acc id c2)))))
+
+  ;; Pass 2 of Domain 2 publication: compute active_headline and void_for_k after stale-pins is populated on all cohorts.
   (def- finalize-cohorts-pub ((cohorts (map str CohortState)) (ids (list str)) (all-ord (list str))
                               (void-by-k (map str i64)) (rows bj/JArrVec) (rows-by-id (map str bj/JObjMap))
                               (files (map str str)) (corpus bj/JObjMap) (models bj/JObjMap)
@@ -1405,7 +1559,6 @@
       acc
       (let* ((id (car ids))
              (c (get cohorts id))
-             (stale-p (not (bundle-matches-live-pins? c files corpus models)))
              (act (compute-active-headline c cohorts all-ord rows rows-by-id files corpus models))
              (vk (if (has void-by-k (cohortstate-ckey c)) (get void-by-k (cohortstate-ckey c)) 0))
              (c2 (make-cohortstate (cohortstate-cid c) (cohortstate-metric c) (cohortstate-ckey c)
@@ -1422,7 +1575,7 @@
                                    (cohortstate-void-sha c) (cohortstate-withdraw-sha c)
                                    (cohortstate-valid-void-at c) (cohortstate-withdraw-at c)
                                    (cohortstate-invalid-at c) (cohortstate-term-inelig-at c) vk
-                                   (cohortstate-pins-sha c) stale-p)))
+                                   (cohortstate-pins-sha c) (cohortstate-stale-pins c))))
         (finalize-cohorts-pub cohorts (cdr ids) all-ord void-by-k rows rows-by-id files corpus models (put acc id c2)))))
 
   ;; Verify Domain 2: results.rows non-status equality vs archived session rows (permitting measured -> stale).
@@ -1519,6 +1672,10 @@
                      (res/Err (cat "domain2: cohort_status mismatch for " id)))
                     ((not (equal (bj/obj-bool hc "repair_invalidated" nil) (cohortstate-repair-inv c)))
                      (res/Err (cat "domain2: repair_invalidated mismatch for " id)))
+                    ((match (bj/obj-bool-opt hc "stale_pins")
+                       ((res/None) t)
+                       ((res/Some sp) (not (equal sp (cohortstate-stale-pins c)))))
+                     (res/Err (cat "domain2: stale_pins missing or mismatch for " id)))
                     ((not (equal (bj/obj-bool hc "active_headline" nil) (cohortstate-active-headline c)))
                      (res/Err (cat "domain2: active_headline mismatch for " id)))
                     ((not (= (bj/obj-int hc "registration_seq" -1) (cohortstate-reg-seq c)))
@@ -1671,7 +1828,8 @@
            (hcs (match (bj/obj-arr results-doc "headline_cohorts") ((res/Some a) a) ((res/None) (vec))))
            (res-probes (match (bj/obj-arr results-doc "delegate_probes") ((res/Some a) a) ((res/None) (vec))))
            (r-by-id (index-rows-by-id rows 0 (len rows) (map)))
-           (cs-pub (finalize-cohorts-pub (logstate-cohorts st) (logstate-order st) (logstate-order st)
+           (cs-marked (mark-stale-pins-pass (logstate-cohorts st) (logstate-order st) files corpus models (map)))
+           (cs-pub (finalize-cohorts-pub cs-marked (logstate-order st) (logstate-order st)
                                          (logstate-void-by-k st) rows r-by-id files corpus models (map)))
            (need-head (or (fx> (len vs) 0) (fx> (len hcs) 0)))
            (decl-head (bj/obj-str results-doc "cohorts_registry_head_sha256" ""))
