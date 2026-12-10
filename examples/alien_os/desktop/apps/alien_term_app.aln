@@ -1,0 +1,551 @@
+;;; examples/alien_os/desktop/apps/alien_term_app.aln -- AlienTerm (`dom=4`) capability-scoped
+;;; developer shell for AlienOS Desktop V2.
+;;;
+;;; Pure (--caps none --strict-types); imports ONLY app_ui (ZERO desktop TCB modules, ZERO FS,
+;;; ZERO Net, ZERO Media). Consumes strictly the zero-global-ID self-only kernel projection
+;;; (self_label, active_caps_list, own_window_geom) preserving V1 WO11 noninterference, and embeds
+;;; a bounded-memory pure S-expression evaluator with checked 64-bit signed integer arithmetic.
+;;; Specification: docs/ALIEN-OS-DESKTOP-V2-DESIGN.md Section 2.4.3.
+
+(module alien_term_app
+  (export
+    TERM-DOM-ID TERM-MAX-INPUT TERM-MAX-TOKENS TERM-MAX-CELLS TERM-MAX-DEPTH TERM-MAX-STEPS
+    TERM-MAX-OUTPUT TERM-I64-MAX TERM-I64-MIN
+    TermSelfInfo make-termselfinfo termselfinfo-p
+    termselfinfo-self-label termselfinfo-active-caps
+    termselfinfo-win-x termselfinfo-win-y termselfinfo-win-w termselfinfo-win-h
+    TermApp make-termapp termapp-p
+    termapp-w termapp-h termapp-frame-seq termapp-lines termapp-input-buf
+    termapp-self-info termapp-local-clip termapp-consented-clip termapp-status
+    term-self-info-default term-app-new term-app-resize term-app-set-self-info
+    term-app-set-clips term-app-exec term-app-handle-tap term-app-build-frame
+    term-eval-sexp)
+
+  (import app_ui :as ui)
+
+  ;; Canonical AlienOS registry domain ID for AlienTerm.
+  (def TERM-DOM-ID () -> i64 4)
+  ;; Maximum input expression length in bytes.
+  (def TERM-MAX-INPUT () -> i64 512)
+  ;; Maximum lexer tokens per expression.
+  (def TERM-MAX-TOKENS () -> i64 128)
+  ;; Maximum AST nodes/cells allocated per parse.
+  (def TERM-MAX-CELLS () -> i64 4096)
+  ;; Maximum evaluation recursion depth.
+  (def TERM-MAX-DEPTH () -> i64 32)
+  ;; Maximum evaluation steps per expression.
+  (def TERM-MAX-STEPS () -> i64 10000)
+  ;; Maximum formatted output length in bytes.
+  (def TERM-MAX-OUTPUT () -> i64 512)
+  ;; Maximum representable checked signed integer (2^60 - 1, zero bignum promotion).
+  (def TERM-I64-MAX () -> i64 1152921504606846975)
+  ;; Minimum representable checked signed integer (-2^60, zero bignum promotion).
+  (def TERM-I64-MIN () -> i64 -1152921504606846976)
+
+  ;; Self-only kernel metadata projection (strictly zero global boot/gen/foreign fields).
+  (struct TermSelfInfo
+    (self-label str)
+    (active-caps (list str))
+    (win-x i64)
+    (win-y i64)
+    (win-w i64)
+    (win-h i64))
+
+  ;; AlienTerm application state in dom=4.
+  (struct TermApp
+    (w i64)
+    (h i64)
+    (frame-seq i64)
+    (lines (list str))
+    (input-buf str)
+    (self-info TermSelfInfo)
+    (local-clip str)
+    (consented-clip str)
+    (status str))
+
+  ;; S-expression AST node for the bounded pure evaluator.
+  (data SExp
+    (SNum (v i64))
+    (SSym (name str))
+    (SList (items (list SExp))))
+
+  ;; Tokenize result carrying either token list or error message.
+  (struct TokRes (ok bool) (toks (list str)) (err str))
+
+  ;; Parse result carrying remaining tokens, cell count, AST node, or error.
+  (struct ParseRes (ok bool) (node SExp) (rest (list str)) (cells i64) (err str))
+
+  ;; Evaluation result carrying integer value, remaining step budget, or error.
+  (struct EvalRes (ok bool) (val i64) (steps i64) (err str))
+
+  ;; Variable binding entry in the evaluator environment.
+  (struct EnvBind (name str) (val i64))
+
+  ;; Default self-only projection for AlienTerm (dom=4) at initial geometry.
+  (def term-self-info-default ((w i64) (h i64)) -> TermSelfInfo
+    (make-termselfinfo "alien-term (dom=4)" (list "CAP-SURFACE" "CAP-INPUT" "CLIP-CAP") 48 84 w h))
+
+  ;; Construct a fresh AlienTerm app state at viewport (w, h).
+  (def term-app-new ((w i64) (h i64)) -> TermApp
+    (let ((si (term-self-info-default w h)))
+      (make-termapp w h 0
+                    (list "AlienOS Term (dom=4, --caps none, TC1)"
+                          "Type 'help' for commands or 'eval (+ 20 22)'.")
+                    "" si "" "" "ready")))
+
+  ;; Resize AlienTerm viewport and update own window geometry width/height.
+  (def term-app-resize ((a TermApp) (w i64) (h i64)) -> TermApp
+    (let* ((si0 (termapp-self-info a))
+           (si1 (make-termselfinfo (termselfinfo-self-label si0) (termselfinfo-active-caps si0)
+                                   (termselfinfo-win-x si0) (termselfinfo-win-y si0) w h)))
+      (make-termapp w h (termapp-frame-seq a) (termapp-lines a) (termapp-input-buf a)
+                    si1 (termapp-local-clip a) (termapp-consented-clip a) "resized")))
+
+  ;; Update the self-only kernel projection delivered by ui_self_info.
+  (def term-app-set-self-info ((a TermApp) (si TermSelfInfo)) -> TermApp
+    (make-termapp (termapp-w a) (termapp-h a) (termapp-frame-seq a) (termapp-lines a)
+                  (termapp-input-buf a) si (termapp-local-clip a) (termapp-consented-clip a)
+                  (termapp-status a)))
+
+  ;; Update displayed local-slot and consented-paste clipboard strings.
+  (def term-app-set-clips ((a TermApp) (local-c str) (consented-c str)) -> TermApp
+    (make-termapp (termapp-w a) (termapp-h a) (termapp-frame-seq a) (termapp-lines a)
+                  (termapp-input-buf a) (termapp-self-info a) local-c consented-c (termapp-status a)))
+
+  ;; Checked signed integer addition returning EvalRes with ERR_OVERFLOW on overflow.
+  (def- chk-add ((a i64) (b i64) (st i64)) -> EvalRes
+    (cond
+      ((and (fx> b 0) (fx> a (fx- (TERM-I64-MAX) b))) (make-evalres nil 0 st "ERR_OVERFLOW"))
+      ((and (fx< b 0) (fx< a (fx- (TERM-I64-MIN) b))) (make-evalres nil 0 st "ERR_OVERFLOW"))
+      (t (make-evalres t (fx+ a b) st ""))))
+
+  ;; Checked signed integer subtraction returning EvalRes with ERR_OVERFLOW on overflow.
+  (def- chk-sub ((a i64) (b i64) (st i64)) -> EvalRes
+    (cond
+      ((and (fx< b 0) (fx> a (fx+ (TERM-I64-MAX) b))) (make-evalres nil 0 st "ERR_OVERFLOW"))
+      ((and (fx> b 0) (fx< a (fx+ (TERM-I64-MIN) b))) (make-evalres nil 0 st "ERR_OVERFLOW"))
+      (t (make-evalres t (fx- a b) st ""))))
+
+  ;; Checked signed integer absolute value returning EvalRes with ERR_OVERFLOW on MIN.
+  (def- chk-abs ((a i64) (st i64)) -> EvalRes
+    (if (fx= a (TERM-I64-MIN))
+      (make-evalres nil 0 st "ERR_OVERFLOW")
+      (make-evalres t (if (fx< a 0) (fx- 0 a) a) st "")))
+
+  ;; Checked signed integer multiplication returning EvalRes with ERR_OVERFLOW on overflow.
+  (def- chk-mul ((a i64) (b i64) (st i64)) -> EvalRes
+    (cond
+      ((or (fx= a 0) (fx= b 0)) (make-evalres t 0 st ""))
+      ((fx= a 1) (make-evalres t b st ""))
+      ((fx= b 1) (make-evalres t a st ""))
+      ((or (fx= a (TERM-I64-MIN)) (fx= b (TERM-I64-MIN))) (make-evalres nil 0 st "ERR_OVERFLOW"))
+      (t
+       (let* ((aa (if (fx< a 0) (fx- 0 a) a))
+              (bb (if (fx< b 0) (fx- 0 b) b)))
+         (if (fx> aa (fx/ (TERM-I64-MAX) bb))
+           (make-evalres nil 0 st "ERR_OVERFLOW")
+           (make-evalres t (fx* a b) st ""))))))
+
+  ;; Checked signed integer division returning ERR_DIV0 on zero divisor and ERR_OVERFLOW on MIN/-1.
+  (def- chk-div ((a i64) (b i64) (st i64)) -> EvalRes
+    (cond
+      ((fx= b 0) (make-evalres nil 0 st "ERR_DIV0"))
+      ((and (fx= a (TERM-I64-MIN)) (fx= b -1)) (make-evalres nil 0 st "ERR_OVERFLOW"))
+      (t (make-evalres t (fx/ a b) st ""))))
+
+  ;; Checked signed integer modulo returning ERR_DIV0 on zero divisor.
+  (def- chk-mod ((a i64) (b i64) (st i64)) -> EvalRes
+    (cond
+      ((fx= b 0) (make-evalres nil 0 st "ERR_DIV0"))
+      ((and (fx= a (TERM-I64-MIN)) (fx= b -1)) (make-evalres t 0 st ""))
+      (t (make-evalres t (fxmod a b) st ""))))
+
+  ;; True when ASCII byte b is whitespace (space, tab, LF, CR).
+  (def- ws-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+
+  ;; True when ASCII byte b is a decimal digit '0'..'9'.
+  (def- digit-p ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 57)))
+
+  ;; Advance index i past ASCII whitespace in src.
+  (def- skip-ws ((src str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (not (ws-p (byte src i)))) i (skip-ws src (fx+ i 1) n)))
+
+  ;; Scan one atom token until whitespace or parenthesis.
+  (def- scan-atom ((src str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) i
+      (let ((c (byte src i)))
+        (if (or (ws-p c) (fx= c 40) (fx= c 41)) i (scan-atom src (fx+ i 1) n)))))
+
+  ;; Tokenize src into a bounded list of at most TERM-MAX-TOKENS tokens.
+  (def- tok-loop ((src str) (i i64) (n i64) (cnt i64) (acc (list str))) -> TokRes
+    (let ((p (skip-ws src i n)))
+      (cond
+        ((fx>= p n) (make-tokres t (reverse acc) ""))
+        ((fx>= cnt (TERM-MAX-TOKENS))
+         (make-tokres nil nil "ERR_LIMIT: tokens > 128"))
+        (t
+         (let ((c (byte src p)))
+           (cond
+             ((fx= c 40) (tok-loop src (fx+ p 1) n (fx+ cnt 1) (cons "(" acc)))
+             ((fx= c 41) (tok-loop src (fx+ p 1) n (fx+ cnt 1) (cons ")" acc)))
+             (t
+              (let ((e (scan-atom src p n)))
+                (tok-loop src e n (fx+ cnt 1) (cons (sub src p e) acc))))))))))
+
+  ;; Parse unsigned decimal digits s[i..n) into checked non-negative integer, or fail ERR_OVERFLOW.
+  (def- parse-uint-loop ((s str) (i i64) (n i64) (acc i64) (neg bool)) -> EvalRes
+    (if (fx>= i n)
+      (make-evalres t (if neg (fx- 0 acc) acc) 0 "")
+      (let ((c (byte s i)))
+        (if (not (digit-p c))
+          (make-evalres nil 0 0 "ERR_SYNTAX")
+          (let* ((d (fx- c 48))
+                 (lim (fx/ (TERM-I64-MAX) 10))
+                 (rem (fxmod (TERM-I64-MAX) 10)))
+            (cond
+              ((and neg (fx= acc (fx/ (TERM-I64-MAX) 10)) (fx= d (fx+ rem 1)) (fx= (fx+ i 1) n))
+               (make-evalres t (TERM-I64-MIN) 0 ""))
+              ((or (fx> acc lim) (and (fx= acc lim) (fx> d rem)))
+               (make-evalres nil 0 0 "ERR_OVERFLOW"))
+              (t (parse-uint-loop s (fx+ i 1) n (fx+ (fx* acc 10) d) neg))))))))
+
+  ;; True when token s has integer literal syntax (optional '-' followed by 1+ ASCII digits).
+  (def- int-tok-p ((s str)) -> bool
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) nil)
+        ((fx= (byte s 0) 45) (and (fx> n 1) (digit-p (byte s 1))))
+        (t (digit-p (byte s 0))))))
+
+  ;; Parse a single S-expression with bounded cell count and nesting depth.
+  (def- parse-sexp ((toks (list str)) (cells i64) (depth i64)) -> ParseRes
+    (cond
+      ((null toks) (make-parseres nil (SNum 0) nil cells "ERR_SYNTAX: unexpected EOF"))
+      ((fx> depth (TERM-MAX-DEPTH)) (make-parseres nil (SNum 0) nil cells "ERR_LIMIT: depth > 32"))
+      ((fx>= cells (TERM-MAX-CELLS)) (make-parseres nil (SNum 0) nil cells "ERR_LIMIT: ast > 4096 cells"))
+      (t
+       (let ((tk (car toks)) (rest (cdr toks)))
+         (cond
+           ((equal tk ")") (make-parseres nil (SNum 0) nil cells "ERR_SYNTAX: unexpected ')'"))
+           ((equal tk "(") (parse-list rest (fx+ cells 1) (fx+ depth 1) nil))
+           ((int-tok-p tk)
+            (let* ((neg (fx= (byte tk 0) 45))
+                   (pr (parse-uint-loop tk (if neg 1 0) (len tk) 0 neg)))
+              (if (evalres-ok pr)
+                (make-parseres t (SNum (evalres-val pr)) rest (fx+ cells 1) "")
+                (make-parseres nil (SNum 0) nil cells (evalres-err pr)))))
+           (t (make-parseres t (SSym tk) rest (fx+ cells 1) "")))))))
+
+  ;; Parse list elements until matching ')'.
+  (def- parse-list ((toks (list str)) (cells i64) (depth i64) (acc (list SExp))) -> ParseRes
+    (cond
+      ((null toks) (make-parseres nil (SNum 0) nil cells "ERR_SYNTAX: missing ')'"))
+      ((equal (car toks) ")") (make-parseres t (SList (reverse acc)) (cdr toks) cells ""))
+      (t
+       (let ((pr (parse-sexp toks cells depth)))
+         (if (not (parseres-ok pr))
+           pr
+           (parse-list (parseres-rest pr) (parseres-cells pr) depth (cons (parseres-node pr) acc)))))))
+
+  ;; Look up variable name in lexical environment env.
+  (def- env-lookup ((env (list EnvBind)) (name str)) -> EvalRes
+    (cond
+      ((null env) (make-evalres nil 0 0 (cat "ERR_UNBOUND: " name)))
+      ((equal (envbind-name (car env)) name) (make-evalres t (envbind-val (car env)) 0 ""))
+      (t (env-lookup (cdr env) name))))
+
+  ;; Fold binary checked arithmetic operator op over remaining argument expressions.
+  (def- eval-arith-fold ((op str) (acc i64) (args (list SExp)) (env (list EnvBind)) (st i64) (dep i64)) -> EvalRes
+    (if (null args)
+      (make-evalres t acc st "")
+      (let ((er (eval-node (car args) env st dep)))
+        (if (not (evalres-ok er))
+          er
+          (let* ((v (evalres-val er))
+                 (s1 (evalres-steps er))
+                 (r (cond ((equal op "+") (chk-add acc v s1))
+                          ((equal op "-") (chk-sub acc v s1))
+                          ((equal op "*") (chk-mul acc v s1))
+                          ((equal op "/") (chk-div acc v s1))
+                          ((equal op "mod") (chk-mod acc v s1))
+                          ((equal op "min") (make-evalres t (if (fx< acc v) acc v) s1 ""))
+                          ((equal op "max") (make-evalres t (if (fx> acc v) acc v) s1 ""))
+                          (t (make-evalres nil 0 s1 (cat "ERR_OP: " op))))))
+            (if (not (evalres-ok r)) r (eval-arith-fold op (evalres-val r) (cdr args) env (evalres-steps r) dep)))))))
+
+  ;; Evaluate short-circuiting boolean 'and' over expressions (non-zero is true, returns 0 or 1).
+  (def- eval-and ((args (list SExp)) (env (list EnvBind)) (st i64) (dep i64)) -> EvalRes
+    (if (null args)
+      (make-evalres t 1 st "")
+      (let ((er (eval-node (car args) env st dep)))
+        (cond
+          ((not (evalres-ok er)) er)
+          ((fx= (evalres-val er) 0) (make-evalres t 0 (evalres-steps er) ""))
+          (t (eval-and (cdr args) env (evalres-steps er) dep))))))
+
+  ;; Evaluate short-circuiting boolean 'or' over expressions (non-zero is true, returns 0 or 1).
+  (def- eval-or ((args (list SExp)) (env (list EnvBind)) (st i64) (dep i64)) -> EvalRes
+    (if (null args)
+      (make-evalres t 0 st "")
+      (let ((er (eval-node (car args) env st dep)))
+        (cond
+          ((not (evalres-ok er)) er)
+          ((not (fx= (evalres-val er) 0)) (make-evalres t 1 (evalres-steps er) ""))
+          (t (eval-or (cdr args) env (evalres-steps er) dep))))))
+
+  ;; Bind sequential (let ((x e1) ...) body) bindings into env.
+  (def- eval-let-binds ((bs (list SExp)) (env (list EnvBind)) (st i64) (dep i64) (body SExp)) -> EvalRes
+    (if (null bs)
+      (eval-node body env st dep)
+      (match (car bs)
+        ((SList pair)
+         (if (not (fx= (len pair) 2))
+           (make-evalres nil 0 st "ERR_SYNTAX: let binding")
+           (match (car pair)
+             ((SSym nm)
+              (let ((er (eval-node (car (cdr pair)) env st dep)))
+                (if (not (evalres-ok er))
+                  er
+                  (eval-let-binds (cdr bs) (cons (make-envbind nm (evalres-val er)) env)
+                                  (evalres-steps er) dep body))))
+             (_ (make-evalres nil 0 st "ERR_SYNTAX: let name")))))
+        (_ (make-evalres nil 0 st "ERR_SYNTAX: let binding")))))
+
+  ;; Evaluate a 2-argument comparison operator ('=', '<', '>'), returning 1 for true and 0 for false.
+  (def- eval-cmp ((op str) (args (list SExp)) (env (list EnvBind)) (st i64) (dep i64)) -> EvalRes
+    (if (not (fx= (len args) 2))
+      (make-evalres nil 0 st (cat "ERR_ARITY: " op))
+      (let ((r1 (eval-node (car args) env st dep)))
+        (if (not (evalres-ok r1)) r1
+          (let ((r2 (eval-node (car (cdr args)) env (evalres-steps r1) dep)))
+            (if (not (evalres-ok r2)) r2
+              (let* ((a (evalres-val r1)) (b (evalres-val r2))
+                     (c (cond ((equal op "=") (fx= a b))
+                              ((equal op "<") (fx< a b))
+                              (t (fx> a b)))))
+                (make-evalres t (if c 1 0) (evalres-steps r2) ""))))))))
+
+  ;; Evaluate an operator call (op arg1 ...) inside the bounded step and depth budget.
+  (def- eval-call ((op str) (args (list SExp)) (env (list EnvBind)) (st i64) (dep i64)) -> EvalRes
+    (cond
+      ((equal op "if")
+       (if (not (fx= (len args) 3))
+         (make-evalres nil 0 st "ERR_ARITY: if")
+         (let ((rc (eval-node (car args) env st dep)))
+           (if (not (evalres-ok rc)) rc
+             (let ((br (if (fx= (evalres-val rc) 0) (car (cdr (cdr args))) (car (cdr args)))))
+               (eval-node br env (evalres-steps rc) dep))))))
+      ((equal op "let")
+       (if (not (fx= (len args) 2))
+         (make-evalres nil 0 st "ERR_ARITY: let")
+         (match (car args)
+           ((SList bs) (eval-let-binds bs env st dep (car (cdr args))))
+           (_ (make-evalres nil 0 st "ERR_SYNTAX: let")))))
+      ((equal op "and") (eval-and args env st dep))
+      ((equal op "or") (eval-or args env st dep))
+      ((equal op "not")
+       (if (not (fx= (len args) 1))
+         (make-evalres nil 0 st "ERR_ARITY: not")
+         (let ((r1 (eval-node (car args) env st dep)))
+           (if (not (evalres-ok r1)) r1
+             (make-evalres t (if (fx= (evalres-val r1) 0) 1 0) (evalres-steps r1) "")))))
+      ((equal op "abs")
+       (if (not (fx= (len args) 1))
+         (make-evalres nil 0 st "ERR_ARITY: abs")
+         (let ((r1 (eval-node (car args) env st dep)))
+           (if (not (evalres-ok r1)) r1 (chk-abs (evalres-val r1) (evalres-steps r1))))))
+      ((or (equal op "=") (equal op "<") (equal op ">")) (eval-cmp op args env st dep))
+      ((or (equal op "+") (equal op "-") (equal op "*") (equal op "/")
+           (equal op "mod") (equal op "min") (equal op "max"))
+       (cond
+         ((null args)
+          (cond ((equal op "+") (make-evalres t 0 st ""))
+                ((equal op "*") (make-evalres t 1 st ""))
+                (t (make-evalres nil 0 st (cat "ERR_ARITY: " op)))))
+         ((and (equal op "-") (fx= (len args) 1))
+          (let ((r1 (eval-node (car args) env st dep)))
+            (if (not (evalres-ok r1)) r1 (chk-sub 0 (evalres-val r1) (evalres-steps r1)))))
+         ((and (or (equal op "/") (equal op "mod")) (not (fx= (len args) 2)))
+          (make-evalres nil 0 st (cat "ERR_ARITY: " op)))
+         (t
+          (let ((r1 (eval-node (car args) env st dep)))
+            (if (not (evalres-ok r1)) r1
+              (eval-arith-fold op (evalres-val r1) (cdr args) env (evalres-steps r1) dep))))))
+      (t (make-evalres nil 0 st (cat "ERR_OP: " op)))))
+
+  ;; Evaluate one SExp node while enforcing TERM-MAX-DEPTH and TERM-MAX-STEPS.
+  (def- eval-node ((node SExp) (env (list EnvBind)) (st i64) (dep i64)) -> EvalRes
+    (cond
+      ((fx> dep (TERM-MAX-DEPTH)) (make-evalres nil 0 st "ERR_LIMIT: depth > 32"))
+      ((fx>= st (TERM-MAX-STEPS)) (make-evalres nil 0 st "ERR_LIMIT: steps > 10000"))
+      (t
+       (let ((s1 (fx+ st 1)))
+         (match node
+           ((SNum v) (make-evalres t v s1 ""))
+           ((SSym nm)
+            (cond ((equal nm "true") (make-evalres t 1 s1 ""))
+                  ((equal nm "false") (make-evalres t 0 s1 ""))
+                  (t (let ((lr (env-lookup env nm)))
+                       (make-evalres (evalres-ok lr) (evalres-val lr) s1 (evalres-err lr))))))
+           ((SList items)
+            (if (null items)
+              (make-evalres nil 0 s1 "ERR_SYNTAX: empty ()")
+              (match (car items)
+                ((SSym op) (eval-call op (cdr items) env s1 (fx+ dep 1)))
+                (_ (make-evalres nil 0 s1 "ERR_SYNTAX: operator must be symbol"))))))))))
+
+  ;; Clamp output string strictly to TERM-MAX-OUTPUT bytes.
+  (def- clamp-out ((s str)) -> str
+    (if (fx<= (len s) (TERM-MAX-OUTPUT)) s "ERR_LIMIT: output > 512 B"))
+
+  ;; Evaluate a bounded S-expression string under strict input, token, cell, depth, step, and output limits.
+  (def term-eval-sexp ((expr str)) -> str
+    (if (fx> (len expr) (TERM-MAX-INPUT))
+      "ERR_LIMIT: input > 512 B"
+      (let ((tr (tok-loop expr 0 (len expr) 0 nil)))
+        (cond
+          ((not (tokres-ok tr)) (tokres-err tr))
+          ((null (tokres-toks tr)) "ERR_SYNTAX: empty expression")
+          (t
+           (let ((pr (parse-sexp (tokres-toks tr) 0 0)))
+             (cond
+               ((not (parseres-ok pr)) (parseres-err pr))
+               ((not (null (parseres-rest pr))) "ERR_SYNTAX: trailing tokens")
+               (t
+                (let ((er (eval-node (parseres-node pr) nil 0 0)))
+                  (if (evalres-ok er) (clamp-out (str (evalres-val er))) (clamp-out (evalres-err er))))))))))))
+
+  ;; Trim leading and trailing ASCII whitespace from s.
+  (def- trim-ws ((s str)) -> str
+    (let* ((n (len s))
+           (lo (skip-ws s 0 n))
+           (hi (trim-right-loop s n lo)))
+      (sub s lo hi)))
+
+  ;; Find end index excluding trailing ASCII whitespace down to lo.
+  (def- trim-right-loop ((s str) (hi i64) (lo i64)) -> i64
+    (if (or (fx<= hi lo) (not (ws-p (byte s (fx- hi 1))))) hi (trim-right-loop s (fx- hi 1) lo)))
+
+  ;; True when s starts with prefix p.
+  (def- starts-with-p ((s str) (p str)) -> bool
+    (and (fx>= (len s) (len p)) (equal (sub s 0 (len p)) p)))
+
+  ;; Join a list of strings with separator sep.
+  (def- join-list ((xs (list str)) (sep str) (acc str)) -> str
+    (cond
+      ((null xs) acc)
+      ((equal acc "") (join-list (cdr xs) sep (car xs)))
+      (t (join-list (cdr xs) sep (cat acc sep (car xs))))))
+
+  ;; Keep only the last max-n lines of a console scrollback list.
+  (def- trim-lines ((xs (list str)) (max-n i64)) -> (list str)
+    (if (fx<= (len xs) max-n) xs (trim-lines (cdr xs) max-n)))
+
+  ;; Append prompt and output lines to the terminal scrollback (capped at 14 lines).
+  (def- push-output ((a TermApp) (cmd str) (out str) (st str)) -> TermApp
+    (let* ((ls1 (append (termapp-lines a) (list (cat "$ " cmd) (clamp-out out))))
+           (ls2 (trim-lines ls1 14)))
+      (make-termapp (termapp-w a) (termapp-h a) (termapp-frame-seq a) ls2 ""
+                    (termapp-self-info a) (termapp-local-clip a) (termapp-consented-clip a) st)))
+
+  ;; Execute one AlienTerm command line (help, clear, whoami, caps, wm, clip, fs, eval, lock).
+  (def term-app-exec ((a TermApp) (raw-cmd str)) -> TermApp
+    (if (fx> (len raw-cmd) (TERM-MAX-INPUT))
+      (push-output a "(oversize)" "ERR_LIMIT: input > 512 B" "err")
+      (let* ((cmd (trim-ws raw-cmd))
+             (si (termapp-self-info a)))
+        (cond
+          ((equal cmd "") a)
+          ((equal cmd "clear")
+           (make-termapp (termapp-w a) (termapp-h a) (termapp-frame-seq a) nil ""
+                         si (termapp-local-clip a) (termapp-consented-clip a) "cleared"))
+          ((equal cmd "help")
+           (push-output a cmd "cmds: help clear whoami caps wm clip fs eval lock" "ok"))
+          ((equal cmd "whoami")
+           (push-output a cmd (cat "self: " (termselfinfo-self-label si)) "ok"))
+          ((equal cmd "caps")
+           (push-output a cmd (cat "caps: " (join-list (termselfinfo-active-caps si) ", " "")) "ok"))
+          ((equal cmd "wm")
+           (push-output a cmd (cat "wm: pos=(" (str (termselfinfo-win-x si)) "," (str (termselfinfo-win-y si))
+                                   ") size=" (str (termselfinfo-win-w si)) "x" (str (termselfinfo-win-h si))) "ok"))
+          ((equal cmd "clip")
+           (push-output a cmd (cat "clip local=[" (termapp-local-clip a)
+                                   "] paste=[" (termapp-consented-clip a) "]") "ok"))
+          ((or (equal cmd "fs") (equal cmd "fs ls") (starts-with-p cmd "fs cat ") (starts-with-p cmd "fs "))
+           (push-output a cmd "ERR_PERM: AlienTerm (dom=4) holds zero AlienFS caps" "denied"))
+          ((equal cmd "lock")
+           (push-output a cmd "TCB-only: use Ctrl+Alt+L or TCB Strip Lock (SAK)" "hint"))
+          ((starts-with-p cmd "eval ")
+           (let* ((expr (trim-ws (sub cmd 5 (len cmd))))
+                  (res (term-eval-sexp expr)))
+             (push-output a cmd res (if (starts-with-p res "ERR_") "err" "ok"))))
+          ((equal cmd "eval")
+           (push-output a cmd "ERR_SYNTAX: usage: eval <sexp>" "err"))
+          (t
+           (push-output a cmd (cat "ERR_CMD: unknown '" cmd "' (try 'help')") "err"))))))
+
+  ;; Handle touch/pointer tap on AlienTerm quick-action toolbar buttons (help, caps, wm, clear).
+  (def term-app-handle-tap ((a TermApp) (px i64) (py i64)) -> TermApp
+    (let* ((sp (ui/ui-responsive-split (termapp-w a) (termapp-h a) 36 220))
+           (tb (ui/uisplit-toolbar sp)))
+      (if (not (ui/ui-hit-rect-p px py tb))
+        a
+        (let* ((bw (ui/ui-max 44 (fx/ (ui/uirect-w tb) 4)))
+               (idx (fx/ (fx- px (ui/uirect-x tb)) bw)))
+          (cond
+            ((fx= idx 0) (term-app-exec a "help"))
+            ((fx= idx 1) (term-app-exec a "caps"))
+            ((fx= idx 2) (term-app-exec a "wm"))
+            (t (term-app-exec a "clear")))))))
+
+  ;; Emit console scrollback line text commands inside primary pane pri.
+  (def- line-cmds ((ls (list str)) (pri ui/UiRect) (i i64) (acc (list str))) -> (list str)
+    (if (or (null ls) (fx>= i 12)) acc
+      (let ((y (fx+ (ui/uirect-y pri) (fx+ 26 (fx* i 18)))))
+        (if (fx>= y (fx+ (ui/uirect-y pri) (fx- (ui/uirect-h pri) 14)))
+          acc
+          (let* ((ln (car ls))
+                 (col (cond ((starts-with-p ln "ERR_") (ui/ui-rgba 251 113 133 255))
+                            ((starts-with-p ln "$ ") (ui/ui-rgba 52 211 153 255))
+                            (t (ui/ui-rgba 226 244 240 255)))))
+            (line-cmds (cdr ls) pri (fx+ i 1)
+                       (cons (ui/ui-cmd-text (fx+ (ui/uirect-x pri) 10) y 12 col ln) acc)))))))
+
+  ;; Emit toolbar quick-command touch button commands (4 equal cells inside tb).
+  (def- toolbar-cmds ((tb ui/UiRect) (labels (list str)) (i i64) (acc (list str))) -> (list str)
+    (if (null labels) acc
+      (let* ((bw (ui/ui-max 44 (fx/ (fx- (ui/uirect-w tb) 18) 4)))
+             (bx (fx+ (ui/uirect-x tb) (fx* i (fx+ bw 6))))
+             (by (ui/uirect-y tb))
+             (bh (ui/uirect-h tb)))
+        (toolbar-cmds tb (cdr labels) (fx+ i 1)
+                      (cons (ui/ui-cmd-text (fx+ bx 10) (fx+ by (fx/ bh 2)) 12 (ui/ui-rgba 232 250 246 255) (car labels))
+                            (cons (ui/ui-cmd-rrect bx by bw bh 6 (ui/ui-rgba 20 34 44 255)) acc))))))
+
+  ;; Build Obsidian Bioluminescence CompactDisplayFrame for AlienTerm (<= 48 cmds, responsive).
+  (def term-app-build-frame ((a TermApp) (next-seq i64)) -> str
+    (let* ((w (termapp-w a)) (h (termapp-h a))
+           (sp (ui/ui-responsive-split w h 36 220))
+           (hdr (ui/uisplit-header sp)) (pri (ui/uisplit-primary sp))
+           (sec (ui/uisplit-secondary sp)) (tb (ui/uisplit-toolbar sp))
+           (si (termapp-self-info a))
+           (c0 (list
+                 (ui/ui-cmd-rect (ui/uirect-x hdr) (ui/uirect-y hdr) (ui/uirect-w hdr) (ui/uirect-h hdr) (ui/ui-rgba 14 22 31 255))
+                 (ui/ui-cmd-text 12 22 14 (ui/ui-rgba 52 211 153 255) (cat "AlienTerm | " (termselfinfo-self-label si)))
+                 (ui/ui-cmd-rrect (ui/uirect-x pri) (ui/uirect-y pri) (ui/uirect-w pri) (ui/uirect-h pri) 8 (ui/ui-rgba 12 18 25 255))
+                 (ui/ui-cmd-stroke (ui/uirect-x pri) (ui/uirect-y pri) (ui/uirect-w pri) (ui/uirect-h pri) 1 (ui/ui-rgba 32 76 84 255))))
+           (c1 (if (fx> (ui/uirect-h sec) 0)
+                 (append c0
+                         (list
+                           (ui/ui-cmd-rrect (ui/uirect-x sec) (ui/uirect-y sec) (ui/uirect-w sec) (ui/uirect-h sec) 8 (ui/ui-rgba 15 24 34 255))
+                           (ui/ui-cmd-text (fx+ (ui/uirect-x sec) 10) (fx+ (ui/uirect-y sec) 20) 12 (ui/ui-rgba 103 232 249 255) "SELF-ONLY INFO")
+                           (ui/ui-cmd-text (fx+ (ui/uirect-x sec) 10) (fx+ (ui/uirect-y sec) 40) 11 (ui/ui-rgba 226 244 240 255)
+                                           (cat "wm " (str (termselfinfo-win-w si)) "x" (str (termselfinfo-win-h si))))
+                           (ui/ui-cmd-text (fx+ (ui/uirect-x sec) 10) (fx+ (ui/uirect-y sec) 58) 11 (ui/ui-rgba 148 196 190 255)
+                                           (join-list (termselfinfo-active-caps si) " " ""))))
+                 c0))
+           (c2 (append c1 (reverse (line-cmds (termapp-lines a) pri 0 nil))))
+           (c3 (append c2 (reverse (toolbar-cmds tb (list "help" "caps" "wm" "clear") 0 nil)))))
+      (ui/ui-compact-frame next-seq w h (ui/ui-rgba 9 14 20 255) c3))))

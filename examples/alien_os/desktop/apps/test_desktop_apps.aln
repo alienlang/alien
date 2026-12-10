@@ -28,6 +28,8 @@
 (import sec_inspector_app :as inspapp)
 (import mic_fixture_app :as micapp)
 (import alien_browser_app :as brw)
+(import alien_term_app :as term)
+(import alien_calc_app :as calc)
 (import browser.os_browser :as bos)
 
 ;; Check assertion cond, printing [FAIL] on failure and threading boolean ok.
@@ -542,7 +544,8 @@
                     "os_display" "os_input" "os_wm" "os_shell" "os_consent" "os_media"
                     "os_ui_svc" "os_ui_service" "os_ui_decode" "os_keystore_fixture"
                     "os_fs_" "os_net_" "os_ref" "browser." "ttf"))
-         (cl (walk-closure '("app_ui" "alien_files_app" "alien_pic_app" "sec_inspector_app" "mic_fixture_app" "alien_browser_app") (map)))
+         (cl (walk-closure '("app_ui" "alien_files_app" "alien_pic_app" "sec_inspector_app"
+                             "mic_fixture_app" "alien_browser_app" "alien_term_app" "alien_calc_app") (map)))
          (clean-imp (not (closure-has-forbidden-p cl bad-pfx)))
          (has-node (fx= (at (sh/exec-cmd (list "sh" "-c" "command -v node >/dev/null 2>&1") "") 0) 0))
          (tc1-ok
@@ -845,6 +848,144 @@
                   "BROWSER: responsive +Tab touch target" ok)))
     (test-browser-drain-integration drv k7 p5 ba8 ok)))
 
+;; Helper: compile a TC1 worker importing app-mod with --wasm-max-pages 64, verifying gzip <= max-gz,
+;; 0 Section 5 memory, exact 3 env.port_* + env.memory imports, and alien_lib_init + worker_step exports.
+(def- verify-tc1-app-wasm ((app-mod str) (step-body str) (max-gz i64)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((has-node (fx= (at (sh/exec-cmd (list "sh" "-c" "command -v node >/dev/null 2>&1") "") 0) 0)))
+    (if (not has-node)
+      (progn (print (cat "[SKIP] TC1 wasm32-web check (" app-mod "): node not found")) t)
+      (sh/with-temp-dir "v2_tc1_"
+        (lambda ((tdir str)) -> bool
+          (let* ((tmp (sh/path-join tdir (cat app-mod "_worker.aln")))
+                 (out (sh/path-join tdir (cat app-mod ".wasm")))
+                 (wsrc (cat "(import " app-mod " :as app)\n"
+                            "(extern-c port-exec \"port_exec\" ((op i64) (arg i64)) -> i64)\n"
+                            "(extern-c port-read \"port_read\" ((slot i64)) -> i64)\n"
+                            "(extern-c port-wait \"port_wait\" ((ms i64)) -> i64)\n"
+                            "(def worker-step ((w i64) (h i64)) -> i64 !ffi\n"
+                            step-body "\n)\n"
+                            "(export-c \"worker_step\" worker-step ((w i64) (h i64)) -> i64)\n"))
+                 (_w (write-file tmp wsrc))
+                 (cb (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O1" "--wasm-compact"
+                                        "--wasm-strip" "--wasm-no-eh" "--wasm-import-memory" "--wasm-min-pages" "16"
+                                        "--wasm-max-pages" "64" "--lib-dir" "examples/alien_os/desktop/apps"
+                                        "--file" tmp "--out-obj" out) ""))
+                 (gz (if (fx= (at cb 0) 0)
+                       (sh/exec-cmd (list "sh" "-c" "gzip -c \"$1\" | wc -c" "--" out) "")
+                       (vec 1 "" "")))
+                 (gz-ok (and (fx= (at gz 0) 0) (fx<= (int (s/trim (at gz 1))) max-gz)))
+                 (nv (if (fx= (at cb 0) 0)
+                       (sh/exec-cmd
+                         (list "node" "-e"
+                               (cat "const fs=require('fs');const b=fs.readFileSync('" out "');"
+                                    "let o=8,sec5=0;while(o<b.length){const id=b[o++];let sz=0,sh=0;for(;;){const x=b[o++];sz|=(x&127)<<sh;if(!(x&128))break;sh+=7;}if(id===5)sec5++;o+=sz;}"
+                                    "const m=new WebAssembly.Module(b);"
+                                    "const imps=WebAssembly.Module.imports(m).map(x=>x.module+'.'+x.name+':'+x.kind).sort().join(',');"
+                                    "const exps=WebAssembly.Module.exports(m);"
+                                    "const hasInit=exps.some(x=>x.name==='alien_lib_init'&&x.kind==='function');"
+                                    "const hasStep=exps.some(x=>x.name==='worker_step'&&x.kind==='function');"
+                                    "const mem=new WebAssembly.Memory({initial:16,maximum:64});"
+                                    "const inst=new WebAssembly.Instance(m,{env:{memory:mem,port_exec:(o,a)=>o+a,port_read:s=>s,port_wait:x=>x}});"
+                                    "const initRc=inst.exports.alien_lib_init();"
+                                    "const st=inst.exports.worker_step(1280n,800n);"
+                                    "console.log(imps+'|initFn='+hasInit+'|stepFn='+hasStep+'|sec5='+sec5+'|init='+initRc+'|st='+st);")) "")
+                       (vec 1 "" (cat "compile failed: " (at cb 2)))))
+                 (want "env.memory:memory,env.port_exec:function,env.port_read:function,env.port_wait:function|initFn=true|stepFn=true|sec5=0|init=0|st="))
+            (and (fx= (at cb 0) 0) gz-ok (fx= (at nv 0) 0) (s/contains (at nv 1) want))))))))
+
+;; Return the newest (last) line in a terminal scrollback list.
+(def- last-line ((xs (list str))) -> str
+  (cond ((null xs) "") ((null (cdr xs)) (car xs)) (t (last-line (cdr xs)))))
+
+;; Group 9: AlienTerm (dom=4) pure shell commands, bounded S-exp evaluator, responsive UI, & TC1 Wasm32.
+(def- test-alien-term-app () -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((t0 (term/term-app-new 1280 800))
+         (f-dsk (term/term-app-build-frame t0 1))
+         (f-mob (term/term-app-build-frame (term/term-app-resize t0 390 844) 2))
+         (t-who (term/term-app-exec t0 "whoami"))
+         (t-cap (term/term-app-exec t0 "caps"))
+         (t-wm (term/term-app-exec t0 "wm"))
+         (t-cl (term/term-app-exec (term/term-app-set-clips t0 "abc" "xyz") "clip"))
+         (t-fs1 (term/term-app-exec t0 "fs ls"))
+         (t-fs2 (term/term-app-exec t0 "fs cat secret.png"))
+         (t-lk (term/term-app-exec t0 "lock"))
+         (t-clr (term/term-app-exec t-who "clear"))
+         (t-ev (term/term-app-exec t0 "eval (let ((x 10) (y 5)) (+ (* x y) (abs -7)))"))
+         (ok t)
+         (ok (chk (and (fx> (len f-dsk) 40) (fx<= (len f-dsk) 3900) (fx> (len f-mob) 40) (fx<= (len f-mob) 3900))
+                  "TERM: responsive desktop 1280x800 & mobile 390x844 frames <= 3900 B" ok))
+         (ok (chk (and (s/contains (last-line (term/termapp-lines t-who)) "alien-term (dom=4)")
+                       (s/contains (last-line (term/termapp-lines t-cap)) "CAP-SURFACE")
+                       (s/contains (last-line (term/termapp-lines t-wm)) "1280x800")
+                       (s/contains (last-line (term/termapp-lines t-cl)) "local=[abc] paste=[xyz]")
+                       (s/contains (last-line (term/termapp-lines t-fs1)) "ERR_PERM")
+                       (s/contains (last-line (term/termapp-lines t-fs2)) "ERR_PERM")
+                       (s/contains (last-line (term/termapp-lines t-lk)) "TCB-only")
+                       (null (term/termapp-lines t-clr))
+                       (equal (last-line (term/termapp-lines t-ev)) "57"))
+                  "TERM: commands whoami/caps/wm/clip/fs/lock/clear/eval" ok))
+         (ok (chk (and (equal (term/term-eval-sexp "(+ 20 22)") "42")
+                       (equal (term/term-eval-sexp "(- 10 3)") "7")
+                       (equal (term/term-eval-sexp "(* 6 7)") "42")
+                       (equal (term/term-eval-sexp "(/ 43 2)") "21")
+                       (equal (term/term-eval-sexp "(mod 43 5)") "3")
+                       (equal (term/term-eval-sexp "(if (< 1 2) (max 5 9) (min 1 2))") "9")
+                       (equal (term/term-eval-sexp "(and 1 (or 0 1) (not 0))") "1")
+                       (equal (term/term-eval-sexp "(= 5 5)") "1")
+                       (equal (term/term-eval-sexp "(> 2 5)") "0"))
+                  "TERM: evaluator arithmetic/logic/comparisons" ok))
+         (ok (chk (and (equal (term/term-eval-sexp "(/ 10 0)") "ERR_DIV0")
+                       (equal (term/term-eval-sexp "(mod 10 0)") "ERR_DIV0")
+                       (equal (term/term-eval-sexp "(+ 1152921504606846975 1)") "ERR_OVERFLOW")
+                       (equal (term/term-eval-sexp "(* 1152921504606846975 2)") "ERR_OVERFLOW")
+                       (equal (term/term-eval-sexp "(abs -1152921504606846976)") "ERR_OVERFLOW")
+                       (equal (term/term-eval-sexp "(/ -1152921504606846976 -1)") "ERR_OVERFLOW")
+                       (equal (term/term-eval-sexp "99999999999999999999") "ERR_OVERFLOW")
+                       (s/contains (term/term-eval-sexp (s/repeat "1" 513)) "ERR_LIMIT")
+                       (s/contains (term/term-eval-sexp (cat "(+ " (s/repeat "1 " 130) ")")) "ERR_LIMIT")
+                       (s/contains (term/term-eval-sexp (cat (s/repeat "(+ 1 " 35) "0" (s/repeat ")" 35))) "ERR_LIMIT"))
+                  "TERM: evaluator ERR_DIV0, ERR_OVERFLOW, and input/token/depth limits" ok))
+         (tc1 (verify-tc1-app-wasm "alien_term_app"
+                                   "  (let* ((a (app/term-app-exec (app/term-app-new w h) \"eval (+ 20 22)\"))\n         (f (app/term-app-build-frame a 1))\n         (r1 (port-exec 4 (len f)))\n         (r2 (port-read r1)))\n    (port-wait r2))"
+                                   46080))
+         (ok (chk tc1 "TERM: TC1 wasm32-web <= 45 KiB gzip, 64 pages, 3 port imports & exact exports" ok)))
+    ok))
+
+;; Group 10: AlienCalc (demo signed AOSA1 Store app) checked i64 arithmetic, responsive UI, & TC1 Wasm32.
+(def- test-alien-calc-app () -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((c0 (calc/calc-app-new 1280 800))
+         (c1 (calc/calc-app-press (calc/calc-app-press (calc/calc-app-press
+               (calc/calc-app-press (calc/calc-app-press (calc/calc-app-press c0 "1") "2") "+") "3") "0") "="))
+         (c-neg (calc/calc-app-press c1 "+/-"))
+         (c-bs (calc/calc-app-press c1 "BS"))
+         (c-div0 (calc/calc-app-press (calc/calc-app-press (calc/calc-app-press c1 "/") "0") "="))
+         (c-clr (calc/calc-app-press c-div0 "C"))
+         (f-dsk (calc/calc-app-build-frame c1 1))
+         (f-mob (calc/calc-app-build-frame (calc/calc-app-resize c1 390 844) 2))
+         (ok t)
+         (ok (chk (and (fx> (len f-dsk) 40) (fx<= (len f-dsk) 3900) (fx> (len f-mob) 40) (fx<= (len f-mob) 3900))
+                  "CALC: responsive desktop 1280x800 & mobile 390x844 frames <= 3900 B" ok))
+         (ok (chk (and (equal (calc/calcapp-entry c1) "42")
+                       (fx= (len (calc/calcapp-history c1)) 1)
+                       (equal (car (calc/calcapp-history c1)) "12 + 30 = 42")
+                       (equal (calc/calcapp-entry c-neg) "-42")
+                       (equal (calc/calcapp-entry c-bs) "4")
+                       (equal (calc/calcapp-err c-div0) "ERR_DIV0")
+                       (equal (calc/calcapp-entry c-clr) "0")
+                       (equal (calc/calcapp-err c-clr) ""))
+                  "CALC: keypad sequence, history, +/-, BS, ERR_DIV0, and Clear" ok))
+         (ok (chk (and (equal (calc/calc-app-eval-bin 1152921504606846975 "+" 1) "ERR_OVERFLOW")
+                       (equal (calc/calc-app-eval-bin 1152921504606846975 "*" 2) "ERR_OVERFLOW")
+                       (equal (calc/calc-app-eval-bin 10 "/" 0) "ERR_DIV0")
+                       (equal (calc/calc-app-eval-bin 10 "%" 0) "ERR_DIV0")
+                       (equal (calc/calc-app-eval-bin 43 "%" 5) "3"))
+                  "CALC: checked i64 ERR_OVERFLOW & ERR_DIV0" ok))
+         (tc1 (verify-tc1-app-wasm "alien_calc_app"
+                                   "  (let* ((a (app/calc-app-press (app/calc-app-press (app/calc-app-press (app/calc-app-new w h) \"7\") \"*\") \"6\"))\n         (b (app/calc-app-press a \"=\"))\n         (f (app/calc-app-build-frame b 1))\n         (r1 (port-exec 64 (len f)))\n         (r2 (port-read r1)))\n    (port-wait r2))"
+                                   35840))
+         (ok (chk tc1 "CALC: TC1 wasm32-web <= 35 KiB gzip, 64 pages, 3 port imports & exact exports" ok)))
+    ok))
+
 ;; Suite entrypoint (xa-cli-main propagates non-zero exit code to alien-run / Makefile!).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((ok1 (test-responsive-layouts))
@@ -854,7 +995,9 @@
          (ok5 (test-mic-fixture-app))
          (ok6 (test-isolation-and-tc1-wasm))
          (ok7 (test-os-ui-svc-hardening))
-         (ok8 (test-browser-app)))
-    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8)
-      (progn (print "[PASS] test_desktop_apps: all 8 RESPONSIVE, ALIENFILES, ALIENPIC, INSPECTOR, MICFIXTURE, TC1-WASM, HARDENING & ALIENBROWSER groups OK") 0)
+         (ok8 (test-browser-app))
+         (ok9 (test-alien-term-app))
+         (ok10 (test-alien-calc-app)))
+    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10)
+      (progn (print "[PASS] test_desktop_apps: all 10 RESPONSIVE, ALIENFILES, ALIENPIC, INSPECTOR, MICFIXTURE, TC1-WASM, HARDENING, ALIENBROWSER, ALIENTERM & ALIENCALC groups OK") 0)
       (progn (print "[FAIL] test_desktop_apps") 1))))
