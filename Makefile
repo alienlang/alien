@@ -1016,9 +1016,9 @@ MLM_ISA_DOTPROD := -mcpu=generic -march=armv8.2-a+dotprod
 MLM_ISA_I8MM := -mcpu=generic -march=armv8.2-a+dotprod+i8mm
 endif
 MLM_CFLAGS := -std=c11 -O2 -ffp-contract=off -fno-fast-math -fno-lto -Wall -Wextra -Werror
-MLM_UNITS := ampk_tier_scalar ampk_tier_neon ampk_tier_wasm ampk_tier_wasm_relaxed ampk_tiers ampk_cpu ampk_ops_text
-# The cold validation, open, pool, state, sampler and tokenizer units, built for size (Section 7.1).
-MLM_COLD_UNITS := ampk_validate ampk_plan ampk_plan_ops ampk_run ampk_sample ampk_tok ampk_pool ampk_open ampk_ffi ampk_wasm ampk_wasi ampk_metal_meta
+MLM_UNITS := ampk_tier_scalar ampk_tier_neon ampk_tier_wasm ampk_tier_wasm_relaxed ampk_tiers ampk_cpu ampk_ops_text ampk_ops_speech
+# The cold validation, open, pool, state, sampler, tokenizer and Whisper units, built for size (Section 7.1).
+MLM_COLD_UNITS := ampk_validate ampk_plan ampk_plan_ops ampk_run ampk_sample ampk_tok ampk_pool ampk_open ampk_ffi ampk_wasm ampk_wasi ampk_metal_meta ampk_whisper
 MLM_COLD_FLAGS := -Os
 MLM_TEST_JOBS ?= 4
 MLM_TEST_ARGS ?= --full
@@ -1028,7 +1028,7 @@ ml-mobile-runtime: $(MLM_BUILD)/libampk.a
 $(MLM_BUILD)/libampk.a: $(MLM_UNITS:%=$(MLM_DIR)/%.c) $(MLM_COLD_UNITS:%=$(MLM_DIR)/%.c) $(MLM_DIR)/ampk_tier_dotprod.c $(MLM_DIR)/ampk_tier_i8mm.c $(MLM_DIR)/ampk_fenv.c $(wildcard $(MLM_DIR)/*.h) Makefile
 	mkdir -p $(MLM_BUILD)
 	for u in $(MLM_UNITS); do $(CC) $(MLM_CFLAGS) $(MLM_ISA) -I$(MLM_DIR) -c $(MLM_DIR)/$$u.c -o $(MLM_BUILD)/$$u.o || exit 1; done
-	for u in $(MLM_COLD_UNITS); do $(CC) $(MLM_CFLAGS) $(MLM_COLD_FLAGS) $(MLM_ISA) -I$(MLM_DIR) -c $(MLM_DIR)/$$u.c -o $(MLM_BUILD)/$$u.o || exit 1; done
+	for u in $(MLM_COLD_UNITS); do $(CC) $(MLM_CFLAGS) $(MLM_COLD_FLAGS) $(MLM_ISA) -DAMPK_SPEECH_STRONG=1 -I$(MLM_DIR) -c $(MLM_DIR)/$$u.c -o $(MLM_BUILD)/$$u.o || exit 1; done
 	$(CC) $(MLM_CFLAGS) $(MLM_ISA_DOTPROD) -I$(MLM_DIR) -c $(MLM_DIR)/ampk_tier_dotprod.c -o $(MLM_BUILD)/ampk_tier_dotprod.o
 	$(CC) $(MLM_CFLAGS) $(MLM_ISA_I8MM) -I$(MLM_DIR) -c $(MLM_DIR)/ampk_tier_i8mm.c -o $(MLM_BUILD)/ampk_tier_i8mm.o
 	$(CC) $(MLM_CFLAGS) $(MLM_ISA) -frounding-math -I$(MLM_DIR) -c $(MLM_DIR)/ampk_fenv.c -o $(MLM_BUILD)/ampk_fenv.o
@@ -1045,7 +1045,7 @@ test-ml-mobile: build/alien-compiler build/alien build/alien-run build/alien-fmt
 # Run the Lean 4 formal-verification gate for ml_mobile (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 10.1 & Appendix B):
 # checks pinned Lean 4.36.0 version + commit, byte-exact alien-lean extraction freshness on single-read snapshots,
 # run_verify.aln --verify-acr-file (0 sorry, standard axioms only, public theorem count equality), kernel-elaborated
-# SHA-256 obligation closures for all 34 obligations, and 16 self-tests. Fails closed (exit 1) if lean is missing.
+# SHA-256 obligation closures for all 35 obligations, and 16 self-tests. Fails closed (exit 1) if lean is missing.
 verify-ml-mobile: build/alien-compiler build/alien build/alien-run build/alien-lean
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \

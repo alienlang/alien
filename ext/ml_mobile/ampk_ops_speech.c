@@ -158,9 +158,11 @@ static void fill_default_twiddles400(float *re, float *im) {
     }
 }
 
-/* Stockham radix-5 stage (m * 5 * q == 400). */
+/* Stockham radix-5 stage (m * 5 * q == 400), bit-exact with lib/ml_mobile/ref_speech.aln. */
 static void stockham_r5(const float *in_re, const float *in_im, float *out_re, float *out_im,
                         const float *tw_re, const float *tw_im, uint32_t m, uint32_t q) {
+    float c1 = tw_re[80], s1 = tw_im[80];
+    float c2 = tw_re[160], s2 = tw_im[160];
     for (uint32_t k = 0u; k < q; k++) {
         for (uint32_t j = 0u; j < m; j++) {
             float are[5], aim[5];
@@ -177,20 +179,25 @@ static void stockham_r5(const float *in_re, const float *in_im, float *out_re, f
                     aim[p] = xr * wi + xi * wr;
                 }
             }
+            float t1r = are[1] + are[4], t1i = aim[1] + aim[4];
+            float t2r = are[2] + are[3], t2i = aim[2] + aim[3];
+            float d1r = are[1] - are[4], d1i = aim[1] - aim[4];
+            float d2r = are[2] - are[3], d2i = aim[2] - aim[3];
+            float m1r = are[0] + (c1 * t1r + c2 * t2r), m1i = aim[0] + (c1 * t1i + c2 * t2i);
+            float m2r = are[0] + (c2 * t1r + c1 * t2r), m2i = aim[0] + (c2 * t1i + c1 * t2i);
+            float n1r = s1 * d1r + s2 * d2r, n1i = s1 * d1i + s2 * d2i;
+            float n2r = s2 * d1r - s1 * d2r, n2i = s2 * d1i - s1 * d2i;
             uint32_t base = k * (5u * m) + j;
-            out_re[base] = (((are[0] + are[1]) + are[2]) + are[3]) + are[4];
-            out_im[base] = (((aim[0] + aim[1]) + aim[2]) + aim[3]) + aim[4];
-            for (uint32_t u = 1u; u < 5u; u++) {
-                float sr = are[0], si = aim[0];
-                for (uint32_t p = 1u; p < 5u; p++) {
-                    uint32_t tw = 80u * ((u * p) % 5u);
-                    float wr = tw_re[tw], wi = tw_im[tw];
-                    sr = sr + (are[p] * wr - aim[p] * wi);
-                    si = si + (are[p] * wi + aim[p] * wr);
-                }
-                out_re[base + u * m] = sr;
-                out_im[base + u * m] = si;
-            }
+            out_re[base] = are[0] + (t1r + t2r);
+            out_im[base] = aim[0] + (t1i + t2i);
+            out_re[base + m] = m1r - n1i;
+            out_im[base + m] = m1i + n1r;
+            out_re[base + 2u * m] = m2r - n2i;
+            out_im[base + 2u * m] = m2i + n2r;
+            out_re[base + 3u * m] = m2r + n2i;
+            out_im[base + 3u * m] = m2i - n2r;
+            out_re[base + 4u * m] = m1r + n1i;
+            out_im[base + 4u * m] = m1i - n1r;
         }
     }
 }

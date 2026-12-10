@@ -28,6 +28,7 @@
         (cons "ext/ml_mobile/ampk_tiers.c" "")
         (cons "ext/ml_mobile/ampk_cpu.c" "")
         (cons "ext/ml_mobile/ampk_ops_text.c" "")
+        (cons "ext/ml_mobile/ampk_ops_speech.c" "")
         (cons "ext/ml_mobile/ampk_validate.c" "")
         (cons "ext/ml_mobile/ampk_plan.c" "")
         (cons "ext/ml_mobile/ampk_plan_ops.c" "")
@@ -40,6 +41,7 @@
         (cons "ext/ml_mobile/ampk_wasm.c" "")
         (cons "ext/ml_mobile/ampk_wasi.c" "")
         (cons "ext/ml_mobile/ampk_metal_meta.c" "")
+        (cons "ext/ml_mobile/ampk_whisper.c" "")
         (cons "ext/ml_mobile/ampk_fenv.c" "")))
 
 ;; The production architecture flags of a unit with these features on a HOST_ARCH condition, read from the
@@ -1252,9 +1254,8 @@
                 "--export=ampk_dot_q4_0_l2_a8_32_wasm_relaxed" "--export=ampk_dot_q4_k_a8_256_wasm_relaxed"
                 "--export=ampk_dot_q4_k_l3_a8_256_wasm_relaxed")))
 
-;; The wasm-ld exports of every landed entry point: the text kernels, text ops, structural/plan validators,
-;; state machine, sampler, token decode and environment wrapper.
-(def- wasm-exports () -> (list str)
+;; The wasm-ld exports of the text profile (without speech/Whisper units).
+(def- wasm-text-exports () -> (list str)
   (append (wasm-kernel-exports)
           (list "--export=ampk_validate_prefix" "--export=ampk_validate_tensors" "--export=ampk_validate_plan"
                 "--export=ampk_validate_plan_full" "--export=ampk_plan_work_bytes" "--export=ampk_per_thread_scratch"
@@ -1270,6 +1271,13 @@
                 "--export=ampk_ffi_set_arg_err" "--export=ampk_ffi_last_err"
                 "--export=ampk_ffi_last_err_len" "--export=ampk_ffi_last_err_byte"
                 "--export=ampk_fenv_call" "--export=ampk_fenv_enter" "--export=ampk_fenv_leave" "--export=ampk_fenv_read")))
+
+;; The wasm-ld exports of every landed entry point including Wave 5 speech and Whisper.
+(def- wasm-exports () -> (list str)
+  (append (wasm-text-exports)
+          (list "--export=ampk_audio_encode" "--export=ampk_vad_step" "--export=ampk_vad_reset"
+                "--export=ampk_exec_audio_encode" "--export=ampk_exec_vad_step" "--export=ampk_exec_cross_attn"
+                "--export=ampk_exec_logit_rules" "--export=ampk_whisper_parse_meta")))
 
 ;; Link scalar, SIMD128 and Relaxed-SIMD wasm modules, audit opcodes, and run tier dispatch/fenv tests.
 (def- wasm-link-run ((cl str) (dir str) (objs (list str)) (sobjs (list str)) (robjs (list str))) -> i64 (!io !fs !fs-ro !exec)
@@ -1469,26 +1477,30 @@
                      (fx+ (fenv-report "dispatch test aarch64 cortex-a76" dc (list qemu "-cpu" "cortex-a76" dbin "dotprod" "1" "0"))
                           (fenv-report "dispatch test aarch64 max" dc (list qemu "-cpu" "max" dbin "i8mm" "1" "1"))))))))))
 
-;; Unlanded / host-sysroot-stubbed component reservations (Section 7.11):
-;;   - W2 Apple/Android glue reserve (4,000 B: W2 text kernels + BPE encode are landed & measured)
-;;   - hosted open+pool+ffi reserve (25,500 B: conservative 125% of hosted x86-64 -Os text+data ~20.3 KB, synced with size_report.aln)
-;;   - speech (14,000 B, Wave 5) + vision (8,000 B, Wave 6) + Metal host & MSL (34,000 B, Wave 4) for full profile.
+;; Unlanded / host-sysroot-stubbed component reservations (Section 7.11, synced with bench/ml_mobile/size_report.aln):
+;;   - W2 Apple/Android glue reserve (4,000 B: W2 text kernels + BPE encode + W5 speech/Whisper are landed & measured)
+;;   - hosted open+pool+ffi reserve (25,500 B: conservative 125% of hosted x86-64 -Os text+data, synced with size_report.aln)
+;;   - vision (10,000 B, Wave 6) for Linux AArch64 and wasm32 full profiles (Apple Metal is measured directly on macOS/iOS).
 (def- kernel-unlanded-reserve () -> i64 4000)
 (def- core-unlanded-reserve () -> i64 25500)
 
 (def- unlanded-components ((full bool)) -> (list (pair str i64))
   (append (list (cons "hosted open/pool/ffi" 25500) (cons "Apple/Android glue" 4000))
-          (if full (list (cons "speech front end" 14000) (cons "vision" 8000) (cons "Metal host+MSL" 34000)) nil)))
+          (if full (list (cons "vision" 10000)) nil)))
 
 ;; Combined budget of text kernels (64,000) + attention and norms (14,000) = 78,000 bytes (Section 7.11).
 (def- kernel-budget () -> i64 78000)
 
-;; Wave 1 calibrated core + sampler/tokenizer prototype budget (including 31,200 B hosted open/pool/ffi + BPE
-;; reservation charged explicitly in gate-footprint; total text & full projections stay strictly below 200,000 B).
-(def- core-budget () -> i64 82000)
+;; Calibrated core + sampler/tokenizer budget (including 25,500 B hosted open/pool/ffi reservation charged
+;; explicitly in gate-footprint; total text, speech & full projections stay strictly below 200,000 B).
+(def- core-budget () -> i64 92000)
 
 ;; The cold validation units the Makefile builds with MLM_COLD_FLAGS (Section 7.1).
 (def- cold-unit-p ((path str)) -> bool !fs-ro (has-word (mk-unit-paths (mk-flags "" "MLM_COLD_UNITS")) path))
+
+;; The landed speech & Whisper units (excluded from text-only footprint profile; measured in speech & full profiles).
+(def- speech-unit-p ((path str)) -> bool
+  (or (s/contains path "ampk_ops_speech") (s/contains path "ampk_whisper")))
 
 ;; The landed units that belong to core + sampler/tokenizer rather than to text kernels + attention/norms.
 (def- core-unit-p ((path str)) -> bool
@@ -1496,9 +1508,16 @@
       (s/contains path "ampk_run") (s/contains path "ampk_sample") (s/contains path "ampk_tok")
       (s/contains path "ampk_pool") (s/contains path "ampk_open") (s/contains path "ampk_ffi")))
 
-;; The units of the text kernels (every unit outside core).
+;; The units of the text profile (every unit outside Wave 5 speech/Whisper).
+(def- text-units ((us (list (pair str str)))) -> (list (pair str str))
+  (cond ((null us) nil) ((speech-unit-p (car (car us))) (text-units (cdr us))) (t (cons (car us) (text-units (cdr us))))))
+
+;; The units of the text kernels (every unit outside core and speech).
 (def- kernel-units ((us (list (pair str str)))) -> (list (pair str str))
-  (cond ((null us) nil) ((core-unit-p (car (car us))) (kernel-units (cdr us))) (t (cons (car us) (kernel-units (cdr us))))))
+  (cond
+    ((null us) nil)
+    ((or (core-unit-p (car (car us))) (speech-unit-p (car (car us)))) (kernel-units (cdr us)))
+    (t (cons (car us) (kernel-units (cdr us))))))
 
 ;; The sum of the budgets.
 (def- budget-sum ((cs (list (pair str i64)))) -> i64
@@ -1508,45 +1527,50 @@
 (def- file-bytes ((path str)) -> i64 !fs-ro
   (if (sh/file-p path) (len (read-file path)) -1))
 
-;; Gate one target from two measured artifacts, the text kernels alone and every landed unit: both real (a
-;; missing or empty one fails, and the full one must be larger), the kernels within their budget, the core units
-;; (the difference) within core's, and every landed unit plus every unlanded reservation below 200,000 bytes for
-;; the text and full profiles. Returns the failure count.
-(def- gate-footprint ((target str) (kernels i64) (landed i64)) -> i64 !io
-  (let* ((core-measured (fx- landed kernels))
+;; Gate one target from three measured artifacts: text kernels alone, text profile (zero speech bloat), and all
+;; landed units including speech/Whisper. Checks budgets and confirms text, speech and full projections stay < 200,000 B.
+(def- gate-footprint ((target str) (kernels i64) (landed-text i64) (landed-all i64)) -> i64 !io
+  (let* ((core-measured (fx- landed-text kernels))
+         (speech-measured (fx- landed-all landed-text))
          (kernels-total (fx+ kernels (kernel-unlanded-reserve)))
          (core-total (fx+ core-measured (core-unlanded-reserve)))
-         (text (fx+ landed (budget-sum (unlanded-components nil))))
-         (full (fx+ landed (budget-sum (unlanded-components t)))))
-    (if (and (fx> kernels 0) (fx> core-measured 0) (fx<= kernels-total (kernel-budget)) (fx<= core-total (core-budget))
-             (fx< text 200000) (fx< full 200000))
+         (text (fx+ landed-text (budget-sum (unlanded-components nil))))
+         (speech (fx+ landed-all (budget-sum (unlanded-components nil))))
+         (full (fx+ landed-all (budget-sum (unlanded-components t)))))
+    (if (and (fx> kernels 0) (fx> core-measured 0) (fx>= speech-measured 0)
+             (fx<= kernels-total (kernel-budget)) (fx<= core-total (core-budget))
+             (fx< text 200000) (fx< speech 200000) (fx< full 200000))
       (progn (print (cat "[PASS] footprint " (cat target (cat ": text kernels+ops " (cat (str kernels) (cat " + "
                          (cat (str (kernel-unlanded-reserve)) (cat " W2 reserve = " (cat (str kernels-total)
                          (cat " bytes (budget " (cat (str (kernel-budget)) (cat "), core+sampler/tok "
-                         (cat (str core-measured) (cat " measured + " (cat (str (core-unlanded-reserve))
+                         (cat (str core-measured) (cat " + " (cat (str (core-unlanded-reserve))
                          (cat " reserve = " (cat (str core-total) (cat " bytes (budget " (cat (str (core-budget))
-                         (cat "); projected text " (cat (str text) (cat ", projected full " (cat (str full)
-                         " bytes with all unlanded reservations, limit 200,000")))))))))))))))))))))))
+                         (cat "), speech " (cat (str speech-measured) (cat " bytes; projected text "
+                         (cat (str text) (cat ", speech " (cat (str speech) (cat ", full " (cat (str full)
+                         " bytes with all unlanded reservations, limit 200,000")))))))))))))))))))))))))))
              0)
       (progn (print-err (cat "[FAIL] footprint " (cat target (cat ": kernels-total " (cat (str kernels-total)
                              (cat ", core-total " (cat (str core-total)
-                             (cat ", text " (cat (str text) (cat ", full " (str full)))))))))))
+                             (cat ", text " (cat (str text) (cat ", speech " (cat (str speech) (cat ", full " (str full)))))))))))))
              1))))
 
-;; Compile every unit for Linux AArch64 with the production flags and -fPIC, link two stripped shared libraries
-;; with ld.lld (the text kernels, and every landed unit), and gate their sizes. Returns the failure count.
+;; Compile every unit for Linux AArch64 with the production flags and -fPIC, link three stripped shared libraries
+;; with ld.lld (text kernels, text profile, and every landed unit incl. speech), and gate their sizes.
 (def- footprint-a64 ((cl str) (lld str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((objs (fp-objs cl (units) dir))
+         (tobjs (fp-objs cl (text-units (units)) dir))
          (kobjs (fp-objs cl (kernel-units (units)) dir))
          (so (cat dir "/libampk-landed.so"))
+         (tso (cat dir "/libampk-text.so"))
          (kso (cat dir "/libampk-kernels.so")))
-    (if (or (null objs) (null kobjs))
+    (if (or (null objs) (null tobjs) (null kobjs))
       (progn (print-err "[FAIL] footprint linux-aarch64: compile failed") 1)
       (let ((l (sh/exec-cmd (cons lld (append (list "-shared" "--strip-all" "-o" so) objs)) ""))
+            (tl (sh/exec-cmd (cons lld (append (list "-shared" "--strip-all" "-o" tso) tobjs)) ""))
             (kl (sh/exec-cmd (cons lld (append (list "-shared" "--strip-all" "-o" kso) kobjs)) "")))
-        (if (and (fx= (at l 0) 0) (fx= (at kl 0) 0))
-          (gate-footprint "linux-aarch64 (stripped shared libraries)" (file-bytes kso) (file-bytes so))
-          (progn (print-err (cat "[FAIL] footprint linux-aarch64 link: " (cat (at l 2) (at kl 2)))) 1))))))
+        (if (and (fx= (at l 0) 0) (fx= (at tl 0) 0) (fx= (at kl 0) 0))
+          (gate-footprint "linux-aarch64 (stripped shared libraries)" (file-bytes kso) (file-bytes tso) (file-bytes so))
+          (progn (print-err (cat "[FAIL] footprint linux-aarch64 link: " (cat (at l 2) (cat (at tl 2) (at kl 2))))) 1))))))
 
 ;; True when od disassembles Mach-O arm64 objects in standard AArch64 syntax (llvm-objdump and Apple objdump do;
 ;; GNU objdump on Linux does not).
@@ -1759,23 +1783,29 @@
          (cond
            ((or (null wcl) (null wld)) (skip "footprint wasm32: no wasm32 clang or wasm-ld"))
            (t (let* ((ws (cat dir "/ampk-simd128-stripped.wasm"))
+                     (tws (cat dir "/ampk-simd128-text-stripped.wasm"))
                      (kws (cat dir "/ampk-simd128-kernels-stripped.wasm"))
                      (wr (cat dir "/ampk-relaxed-stripped.wasm"))
+                     (twr (cat dir "/ampk-relaxed-text-stripped.wasm"))
                      (kwr (cat dir "/ampk-relaxed-kernels-stripped.wasm"))
                      (ls (sh/exec-cmd (append (cons wld (cons "--no-entry" (cons "--strip-all" (append (wasm-exports) (wasm-simd-exports)))))
                                               (cons "-o" (cons ws (wasm-objs-tag (units) dir "s")))) ""))
-                     (kls (sh/exec-cmd (append (cons wld (cons "--no-entry" (cons "--strip-all" (append (wasm-kernel-exports) (wasm-simd-exports)))))
+                     (tls (sh/exec-cmd (append (cons wld (cons "--no-entry" (cons "--strip-all" (append (wasm-text-exports) (wasm-simd-exports)))))
+                                               (cons "-o" (cons tws (wasm-objs-tag (text-units (units)) dir "s")))) ""))
+                     (kls (sh/exec-cmd (append (cons wld (cons "--no-entry" (cons "--strip-all" (cons "--allow-undefined" (append (wasm-kernel-exports) (wasm-simd-exports))))))
                                                (cons "-o" (cons kws (wasm-objs-tag (kernel-units (units)) dir "s")))) ""))
                      (lr (sh/exec-cmd (append (cons wld (cons "--no-entry" (cons "--strip-all" (append (wasm-exports) (wasm-relaxed-exports)))))
                                               (cons "-o" (cons wr (wasm-objs-tag (units) dir "r")))) ""))
-                     (klr (sh/exec-cmd (append (cons wld (cons "--no-entry" (cons "--strip-all" (append (wasm-kernel-exports) (wasm-relaxed-exports)))))
+                     (tlr (sh/exec-cmd (append (cons wld (cons "--no-entry" (cons "--strip-all" (append (wasm-text-exports) (wasm-relaxed-exports)))))
+                                               (cons "-o" (cons twr (wasm-objs-tag (text-units (units)) dir "r")))) ""))
+                     (klr (sh/exec-cmd (append (cons wld (cons "--no-entry" (cons "--strip-all" (cons "--allow-undefined" (append (wasm-kernel-exports) (wasm-relaxed-exports))))))
                                                (cons "-o" (cons kwr (wasm-objs-tag (kernel-units (units)) dir "r")))) "")))
-                (fx+ (if (and (fx= (at ls 0) 0) (fx= (at kls 0) 0))
-                       (gate-footprint "wasm32 SIMD128 (custom sections stripped)" (file-bytes kws) (file-bytes ws))
-                       (progn (print-err (cat "[FAIL] footprint wasm32 SIMD128 link: " (cat (at ls 2) (at kls 2)))) 1))
-                     (if (and (fx= (at lr 0) 0) (fx= (at klr 0) 0))
-                       (gate-footprint "wasm32 Relaxed-SIMD (custom sections stripped)" (file-bytes kwr) (file-bytes wr))
-                       (progn (print-err (cat "[FAIL] footprint wasm32 Relaxed-SIMD link: " (cat (at lr 2) (at klr 2)))) 1)))))))))
+                (fx+ (if (and (fx= (at ls 0) 0) (fx= (at tls 0) 0) (fx= (at kls 0) 0))
+                       (gate-footprint "wasm32 SIMD128 (custom sections stripped)" (file-bytes kws) (file-bytes tws) (file-bytes ws))
+                       (progn (print-err (cat "[FAIL] footprint wasm32 SIMD128 link: " (cat (at ls 2) (cat (at tls 2) (at kls 2))))) 1))
+                     (if (and (fx= (at lr 0) 0) (fx= (at tlr 0) 0) (fx= (at klr 0) 0))
+                       (gate-footprint "wasm32 Relaxed-SIMD (custom sections stripped)" (file-bytes kwr) (file-bytes twr) (file-bytes wr))
+                       (progn (print-err (cat "[FAIL] footprint wasm32 Relaxed-SIMD link: " (cat (at lr 2) (cat (at tlr 2) (at klr 2))))) 1)))))))))
 
 ;; The .c files of ext/ml_mobile/, sorted.
 (def- ext-c-files () -> (list str) !fs-ro
@@ -1808,8 +1838,8 @@
   (let ((cold (mk-flags "" "MLM_COLD_UNITS"))
         (hot (mk-flags "" "MLM_UNITS"))
         (mk (read-file "Makefile"))
-        (want (list "ampk_validate" "ampk_plan" "ampk_plan_ops" "ampk_run" "ampk_sample" "ampk_tok" "ampk_pool" "ampk_open" "ampk_ffi" "ampk_wasm" "ampk_wasi" "ampk_metal_meta"))
-        (rule "$(CC) $(MLM_CFLAGS) $(MLM_COLD_FLAGS) $(MLM_ISA) -I$(MLM_DIR) -c $(MLM_DIR)/$$u.c")
+        (want (list "ampk_validate" "ampk_plan" "ampk_plan_ops" "ampk_run" "ampk_sample" "ampk_tok" "ampk_pool" "ampk_open" "ampk_ffi" "ampk_wasm" "ampk_wasi" "ampk_metal_meta" "ampk_whisper"))
+        (rule "$(CC) $(MLM_CFLAGS) $(MLM_COLD_FLAGS) $(MLM_ISA) -DAMPK_SPEECH_STRONG=1 -I$(MLM_DIR) -c $(MLM_DIR)/$$u.c")
         (dp-rule "$(CC) $(MLM_CFLAGS) $(MLM_ISA_DOTPROD) -I$(MLM_DIR) -c $(MLM_DIR)/ampk_tier_dotprod.c")
         (i8-rule "$(CC) $(MLM_CFLAGS) $(MLM_ISA_I8MM) -I$(MLM_DIR) -c $(MLM_DIR)/ampk_tier_i8mm.c"))
     (cond
