@@ -496,15 +496,20 @@
          (le32 0) (le32 0) (le32 0)))
 
   ;; Emit the mach_header_64 (32 bytes) with precomputed ncmds and sizeofcmds.
-  (def- macho-header ((ncmds i64) (sizeof-cmds i64)) -> str
+  ;; Emit the 32-byte Mach-O 64-bit header (subsections=t for Milestone 1 trivial writer,
+  ;; subsections=nil for full multi-chunk modules whose internal BLs are pre-resolved without relocs).
+  (def- macho-header-flags ((ncmds i64) (sizeof-cmds i64) (flags i64)) -> str
     (cat (le32 (macho-magic))
          (le32 (macho-cputype-arm64))
          (le32 0)                                ; cpusubtype = CPU_SUBTYPE_ARM64_ALL
          (le32 (macho-filetype-object))
          (le32 ncmds)
          (le32 sizeof-cmds)
-         (le32 (macho-flag-subsections))
+         (le32 flags)
          (le32 0)))                              ; reserved
+
+  (def- macho-header ((ncmds i64) (sizeof-cmds i64)) -> str
+    (macho-header-flags ncmds sizeof-cmds (macho-flag-subsections)))
 
   ;; Emit the LC_BUILD_VERSION command (cmdsize=24, ntools=0).
   (def- macho-lc-build-version () -> str
@@ -1277,10 +1282,11 @@
            (lc-size 440)
            (file-off-cmds-end (+ header-size lc-size))
            (text-off (+ file-off-cmds-end (align-pad file-off-cmds-end 16)))
-           (rodata-off (+ text-off text-size))
+           (rodata-pad (align-pad text-size 8))
+           (rodata-off (+ (+ text-off text-size) rodata-pad))
            (vtable-off (+ (+ rodata-off rodata-size) (align-pad (+ rodata-off rodata-size) 8)))
            (vtable-size 72)
-           (rodata-addr text-size)
+           (rodata-addr (+ text-size rodata-pad))
            (vtable-addr (- vtable-off text-off))
            (seg-span (- (+ vtable-off vtable-size) text-off))
            ;; Build local symbols: init(0), update(1), view(2), schema_desc(3),
@@ -1350,13 +1356,13 @@
                            (le32 7) (le32 7) (le32 3) (le32 0)))
            (lc-segment (cat seg-fixed (cat sec-text (cat sec-const sec-datac))))
            (image (bytes-concat
-                    (list (macho-header 4 lc-size)
+                    (list (macho-header-flags 4 lc-size 0)
                           lc-segment
                           (macho-lc-build-version)
                           (macho-lc-symtab symoff nsyms stroff strsz)
                           (macho-lc-dysymtab nlocal nextdef nundef)
                           (zeros (align-pad file-off-cmds-end 16))
-                          text rodata-raw
+                          text (zeros rodata-pad) rodata-raw
                           (zeros (align-pad (+ rodata-off rodata-size) 8))
                           vtable text-rel-bytes vt-rel-bytes
                           (car lb) (car pb) (car ub) strtab-bytes))))

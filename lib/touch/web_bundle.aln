@@ -450,11 +450,12 @@
                   (if (> (len (car kv)) 0) (put acc (car kv) (cdr kv)) acc)))))))))
 
   ;; True when a "/" after previous non-whitespace byte prev-c can begin a regex literal.
+  ;; Includes 47 (binary '/') and 3 (arrow '=>'); regex closes use sentinel 4 (not 47).
   (def- regex-after-byte? ((prev-c i64)) -> bool
-    (or (= prev-c 0) (= prev-c 10) (= prev-c 40) (= prev-c 91) (= prev-c 123) (= prev-c 125)
+    (or (= prev-c 0) (= prev-c 10) (= prev-c 3) (= prev-c 40) (= prev-c 91) (= prev-c 123) (= prev-c 125)
         (= prev-c 44) (= prev-c 59) (= prev-c 58) (= prev-c 61) (= prev-c 63)
         (= prev-c 33) (= prev-c 38) (= prev-c 124) (= prev-c 43) (= prev-c 45)
-        (= prev-c 42) (= prev-c 37) (= prev-c 60) (= prev-c 62) (= prev-c 94)
+        (= prev-c 42) (= prev-c 47) (= prev-c 37) (= prev-c 60) (= prev-c 62) (= prev-c 94)
         (= prev-c 126)))
 
   ;; True when previous identifier keyword permits a following "/" to begin a regex literal.
@@ -502,16 +503,26 @@
              (t (scan-template-end src (+ i 1) expr-depth))))
           (t (scan-template-end src (+ i 1) 0))))))
 
-  ;; Advance past a line comment // ... up to (not consuming) LF or CR.
+  ;; Advance past a line comment // ... up to (not consuming) LF, CR, or UTF-8 U+2028/U+2029.
   (def- skip-line-cmt ((src str) (i i64)) -> i64
-    (if (or (>= i (len src)) (= (byte src i) 10) (= (byte src i) 13)) i (skip-line-cmt src (+ i 1))))
+    (let ((n (len src)))
+      (cond
+        ((>= i n) i)
+        ((or (= (byte src i) 10) (= (byte src i) 13)) i)
+        ((and (= (byte src i) 226) (< (+ i 2) n) (= (byte src (+ i 1)) 128)
+              (or (= (byte src (+ i 2)) 168) (= (byte src (+ i 2)) 169))) i)
+        (t (skip-line-cmt src (+ i 1))))))
 
   ;; Advance past a block comment /* ... */ starting after "/*", returning (end-idx . had-newline?).
+  ;; Recognizes LF (10), CR (13), and UTF-8 U+2028/U+2029 (E2 80 A8/A9) line terminators per ECMAScript ASI.
   (def- skip-blk-cmt-info ((src str) (i i64) (had-nl bool)) -> (pair i64 bool)
     (cond
       ((>= (+ i 1) (len src)) (cons (len src) had-nl))
       ((and (= (byte src i) 42) (= (byte src (+ i 1)) 47)) (cons (+ i 2) had-nl))
       ((or (= (byte src i) 10) (= (byte src i) 13)) (skip-blk-cmt-info src (+ i 1) t))
+      ((and (= (byte src i) 226) (< (+ i 2) (len src)) (= (byte src (+ i 1)) 128)
+            (or (= (byte src (+ i 2)) 168) (= (byte src (+ i 2)) 169)))
+       (skip-blk-cmt-info src (+ i 3) t))
       (t (skip-blk-cmt-info src (+ i 1) had-nl))))
 
   (def- skip-blk-cmt ((src str) (i i64)) -> i64
@@ -561,7 +572,7 @@
           ((and (= c 47) (can-start-regex? prev-c prev-kw after-ctrl))
            (let* ((j (scan-regex-end src (+ i 1) nil))
                   ((s1 !strbuf) (strbuf-push-str! sb (sub src i j))))
-             (fold-consts-loop src j consts am-prefix? 47 "" ctrl-depth nil s1)))
+             (fold-consts-loop src j consts am-prefix? 1 "" ctrl-depth nil s1)))
           ((and am-prefix?
                 (= c 65) (< (+ i 3) n) (= (byte src (+ i 1)) 77) (= (byte src (+ i 2)) 46)
                 (or (= i 0) (let ((p (byte src (- i 1)))) (and (not (ident-byte? p)) (not (= p 46))))))
@@ -662,17 +673,49 @@
           (proto-fold-safe-mods? (cdr mods))
           nil))))
 
-  ;; Check whether any kept protocol function declares a parameter matching a protocol constant name.
-  (def- fn-params-shadow-const? ((hdr str) (consts (map str str))) -> bool
-    (let* ((lp (str-index-of hdr "("))
-           (rp (if (>= lp 0) (str-index-of (sub hdr (+ lp 1) (len hdr)) ")") -1)))
-      (if (or (< lp 0) (< rp 0)) nil
-        (params-in-map? (str-split-comma (sub hdr (+ lp 1) (+ (+ lp 1) rp))) consts))))
+  ;; Find matching ')' for parameter list starting right after '(', tracking nested parens, strings,
+  ;; templates, and // or /* */ comments. Returns -1 (fail-closed) on unclosed header or ambiguous '/'.
+  (def- find-param-close ((s str) (i i64) (depth i64)) -> i64
+    (let ((n (len s)))
+      (if (>= i n) -1
+        (let ((c (byte s i)))
+          (cond
+            ((or (= c 34) (= c 39)) (find-param-close s (scan-quoted-end s (+ i 1) c) depth))
+            ((= c 96) (find-param-close s (scan-template-end s (+ i 1) 0) depth))
+            ((and (= c 47) (< (+ i 1) n) (= (byte s (+ i 1)) 47))
+             (find-param-close s (skip-line-cmt s (+ i 2)) depth))
+            ((and (= c 47) (< (+ i 1) n) (= (byte s (+ i 1)) 42))
+             (find-param-close s (skip-blk-cmt s (+ i 2)) depth))
+            ((= c 47) -1)
+            ((= c 40) (find-param-close s (+ i 1) (+ depth 1)))
+            ((= c 41) (if (= depth 1) i (find-param-close s (+ i 1) (- depth 1))))
+            (t (find-param-close s (+ i 1) depth)))))))
 
-  (def- params-in-map? ((ps (list str)) (consts (map str str))) -> bool
-    (if (null ps) nil
-      (let ((p (first-ident (str-trim (car ps)) 0)))
-        (if (and (> (len p) 0) (has consts p)) t (params-in-map? (cdr ps) consts)))))
+  ;; Scan all identifier tokens inside a parameter list (including destructured [N] / {a: N}) against consts.
+  (def- param-str-shadows-const? ((s str) (i i64) (consts (map str str))) -> bool
+    (let ((n (len s)))
+      (if (>= i n) nil
+        (let ((c (byte s i)))
+          (cond
+            ((or (= c 34) (= c 39)) (param-str-shadows-const? s (scan-quoted-end s (+ i 1) c) consts))
+            ((= c 96) (param-str-shadows-const? s (scan-template-end s (+ i 1) 0) consts))
+            ((and (= c 47) (< (+ i 1) n) (= (byte s (+ i 1)) 47))
+             (param-str-shadows-const? s (skip-line-cmt s (+ i 2)) consts))
+            ((and (= c 47) (< (+ i 1) n) (= (byte s (+ i 1)) 42))
+             (param-str-shadows-const? s (skip-blk-cmt s (+ i 2)) consts))
+            ((ident-byte? c)
+             (let ((id (first-ident (sub s i n) 0)))
+               (if (has consts id) t (param-str-shadows-const? s (+ i (len id)) consts))))
+            (t (param-str-shadows-const? s (+ i 1) consts)))))))
+
+  ;; Check whether any kept protocol function declares a parameter (simple, nested, or destructured) matching a constant.
+  ;; Fails closed (returns t) if parameter list cannot be lexically bounded.
+  (def- fn-params-shadow-const? ((hdr str) (consts (map str str))) -> bool
+    (let ((lp (str-index-of hdr "(")))
+      (if (< lp 0) t
+        (let ((rp (find-param-close hdr (+ lp 1) 1)))
+          (if (< rp 0) t
+            (param-str-shadows-const? (sub hdr (+ lp 1) rp) 0 consts))))))
 
   ;; Check whether a function body declares any local (const/let/var/function) matching a protocol constant.
   (def- body-decl-shadows-const? ((src str) (i i64) (consts (map str str))) -> bool
@@ -834,7 +877,7 @@
         (and (= prev-c 45) (= nxt 45))  ; - -
         (and (= prev-c 60) (= nxt 33))  ; < ! (-- HTML comment hazard)
         (and (= prev-c 33) (= nxt 45))  ; ! -
-        (and (= prev-c 47) (or (= nxt 47) (= nxt 42))))) ; / / or / *
+        (and (or (= prev-c 47) (= prev-c 4)) (or (= nxt 47) (= nxt 42))))) ; / / or / * (incl. regex close sentinel 4)
 
   ;; Advance past horizontal spaces/tabs only (CR=13 is a JS line terminator, NOT horizontal whitespace!).
   (def- skip-hws ((src str) (i i64)) -> i64
@@ -842,9 +885,35 @@
       (skip-hws src (+ i 1))
       i))
 
+  ;; True iff a '{' at (prev-c, prev-kw, after-ctrl, in-obj-or-tern, expr-fn?) opens a value-producing
+  ;; brace (object literal, or function/class expression body) whose closing '}' can precede binary '/'.
+  (def- expr-brace-open? ((prev-c i64) (prev-kw str) (after-ctrl bool) (colon-expr bool) (expr-fn? bool)) -> bool
+    (or expr-fn?
+        (and (not after-ctrl)
+             (or (= prev-c 61) (= prev-c 40) (= prev-c 91) (= prev-c 44) (= prev-c 63)
+                 (and (= prev-c 58) colon-expr)
+                 (= prev-c 43) (= prev-c 45) (= prev-c 42) (= prev-c 47) (= prev-c 37) (= prev-c 38)
+                 (= prev-c 124) (= prev-c 94) (= prev-c 60) (= prev-c 62) (= prev-c 33) (= prev-c 126)
+                 (equal prev-kw "return") (equal prev-kw "throw") (equal prev-kw "case")
+                 (equal prev-kw "typeof") (equal prev-kw "void") (equal prev-kw "delete")
+                 (equal prev-kw "in") (equal prev-kw "instanceof") (equal prev-kw "of")
+                 (equal prev-kw "new") (equal prev-kw "yield") (equal prev-kw "await")))))
+
+  ;; Compute next prev-c across a line terminator when imp-st==0:
+  ;;   10 = true statement boundary (after BOF, ';', block '}', or regex-allowing keyword -> '/' can start regex)
+  ;;    2 = ASI boundary after an expression value / object-literal '}' (allows `import`, '/' continues as division)
+  ;;   prev-c = continuation operator (cannot end statement via ASI).
+  (def- nl-next-prev ((prev-c i64) (prev-kw str)) -> i64
+    (cond
+      ((not (asi-stmt-end-ok? prev-c)) prev-c)
+      ((or (= prev-c 0) (= prev-c 10) (= prev-c 59) (= prev-c 125) (regex-after-kw? prev-kw)) 10)
+      (t 2)))
+
   ;; Pure quote/template/regex-safe JS comment + horizontal-whitespace minifier.
-  ;; Preserves ASI newlines (including after '}', inside /*\n*/, and lone CR), control-header regexes, and operator separation.
-  (def- minify-js-loop ((src str) (i i64) (prev-c i64) (prev-kw str) (ctrl-depth i64) (after-ctrl bool) (sb !strbuf)) -> str
+  ;; Tracks bstack ((is-expr . saved-tern) per '{'), tern ('?' depth in current brace), pdepth ('(' depth),
+  ;; and expr-fn? (`const g = function({a}){} / 2` vs `function f(){} /re/`), plus '=>' sentinel 3.
+  (def- minify-js-loop ((src str) (i i64) (prev-c i64) (prev-kw str) (ctrl-depth i64) (after-ctrl bool)
+                        (bstack (list (pair bool i64))) (tern i64) (pdepth i64) (expr-fn? bool) (sb !strbuf)) -> str
     (let ((n (len src)))
       (if (>= i n)
         (strbuf-to-str sb)
@@ -853,13 +922,13 @@
             ((or (= c 34) (= c 39))
              (let* ((j (scan-quoted-end src (+ i 1) c))
                     ((s1 !strbuf) (strbuf-push-str! sb (sub src i j))))
-               (minify-js-loop src j c "" ctrl-depth nil s1)))
+               (minify-js-loop src j c "" ctrl-depth nil bstack tern pdepth expr-fn? s1)))
             ((= c 96)
              (let* ((j (scan-template-end src (+ i 1) 0))
                     ((s1 !strbuf) (strbuf-push-str! sb (sub src i j))))
-               (minify-js-loop src j c "" ctrl-depth nil s1)))
+               (minify-js-loop src j c "" ctrl-depth nil bstack tern pdepth expr-fn? s1)))
             ((and (= c 47) (< (+ i 1) n) (= (byte src (+ i 1)) 47))
-             (minify-js-loop src (skip-line-cmt src (+ i 2)) prev-c prev-kw ctrl-depth after-ctrl sb))
+             (minify-js-loop src (skip-line-cmt src (+ i 2)) prev-c prev-kw ctrl-depth after-ctrl bstack tern pdepth expr-fn? sb))
             ((and (= c 47) (< (+ i 1) n) (= (byte src (+ i 1)) 42))
              (let* ((info (skip-blk-cmt-info src (+ i 2) nil))
                     (j (car info))
@@ -867,25 +936,31 @@
                     (nxt (if (< j n) (byte src j) 10)))
                (cond
                  (had-nl
-                  (if (or (= prev-c 0) (= prev-c 10) (= prev-c 59) (= prev-c 123))
-                    (minify-js-loop src j prev-c prev-kw ctrl-depth after-ctrl sb)
-                    (minify-js-loop src j 10 "" ctrl-depth after-ctrl (strbuf-push-byte! sb 10))))
+                  (if (or (= prev-c 0) (= prev-c 10) (= prev-c 2) (= prev-c 59) (= prev-c 123))
+                    (minify-js-loop src j prev-c prev-kw ctrl-depth after-ctrl bstack tern pdepth expr-fn? sb)
+                    (minify-js-loop src j (nl-next-prev prev-c prev-kw) "" ctrl-depth after-ctrl bstack tern pdepth expr-fn? (strbuf-push-byte! sb 10))))
                  ((js-token-hazard? prev-c nxt)
-                  (minify-js-loop src j 32 "" ctrl-depth after-ctrl (strbuf-push-byte! sb 32)))
-                 (t (minify-js-loop src j prev-c prev-kw ctrl-depth after-ctrl sb)))))
+                  (minify-js-loop src j 32 "" ctrl-depth after-ctrl bstack tern pdepth expr-fn? (strbuf-push-byte! sb 32)))
+                 (t (minify-js-loop src j prev-c prev-kw ctrl-depth after-ctrl bstack tern pdepth expr-fn? sb)))))
             ((and (= c 47) (can-start-regex? prev-c prev-kw after-ctrl))
              (let* ((j (scan-regex-end src (+ i 1) nil))
                     ((s1 !strbuf) (strbuf-push-str! sb (sub src i j))))
-               (minify-js-loop src j 47 "" ctrl-depth nil s1)))
+               ;; Regex-close sentinel 4: value-end (next '/' is division) AND keeps / / and / * token hazard.
+               (minify-js-loop src j 4 "" ctrl-depth nil bstack tern pdepth (if (= pdepth 0) nil expr-fn?) s1)))
+            ((and (= c 61) (< (+ i 1) n) (= (byte src (+ i 1)) 62))
+             ;; Arrow '=>' uses sentinel 3 (not '>'=62) so arrow block body `()=>{}` pushes nil (block), not object.
+             (minify-js-loop src (+ i 2) 3 "" ctrl-depth nil bstack tern pdepth (if (= pdepth 0) nil expr-fn?) (strbuf-push-str! sb "=>")))
+            ((and (or (= c 43) (= c 45)) (< (+ i 1) n) (= (byte src (+ i 1)) c))
+             (minify-js-loop src (+ i 2) 1 "" ctrl-depth nil bstack tern pdepth (if (= pdepth 0) nil expr-fn?) (strbuf-push-str! sb (sub src i (+ i 2)))))
             ((or (= c 10) (= c 13))
              (let* ((i1 (if (and (= c 13) (< (+ i 1) n) (= (byte src (+ i 1)) 10)) (+ i 2) (+ i 1)))
                     (j (skip-hws src i1))
                     (nxt (if (< j n) (byte src j) 0)))
                ;; Never drop newline after '}' unless closing an outer block (ASI on `const f = () => {}\nf();`).
-               (if (or (= prev-c 0) (= prev-c 10) (>= j n) (= nxt 125)
+               (if (or (= prev-c 0) (= prev-c 10) (= prev-c 2) (>= j n) (= nxt 125)
                        (= prev-c 59) (= prev-c 123) (= prev-c 44) (= prev-c 40) (= prev-c 91) (= prev-c 63))
-                 (minify-js-loop src j prev-c prev-kw ctrl-depth after-ctrl sb)
-                 (minify-js-loop src j 10 "" ctrl-depth after-ctrl (strbuf-push-byte! sb 10)))))
+                 (minify-js-loop src j prev-c prev-kw ctrl-depth after-ctrl bstack tern pdepth expr-fn? sb)
+                 (minify-js-loop src j (nl-next-prev prev-c prev-kw) "" ctrl-depth after-ctrl bstack tern pdepth expr-fn? (strbuf-push-byte! sb 10)))))
             ((or (= c 32) (= c 9))
              (let* ((j (skip-hws src i))
                     (nxt (if (< j n) (byte src j) 10))
@@ -894,32 +969,70 @@
                                          (not (can-start-regex? prev-c prev-kw after-ctrl))))
                     (bin-div-after (and (= prev-c 47) (or (digit-byte? nxt) (= nxt 40) (= nxt 91))))
                     (drop (and (not (js-token-hazard? prev-c nxt))
-                               (or (= prev-c 0) (js-tight-punct? prev-c) (js-tight-punct? nxt)
+                               (or (= prev-c 0) (= prev-c 3) (js-tight-punct? prev-c) (js-tight-punct? nxt)
                                    (= prev-c 43) (= prev-c 45) (= nxt 43) (= nxt 45)
                                    (= prev-c 60) (= nxt 60) (= prev-c 33) (= nxt 33)
                                    bin-div-before bin-div-after))))
                (if drop
-                 (minify-js-loop src j prev-c prev-kw ctrl-depth after-ctrl sb)
-                 (minify-js-loop src j 32 "" ctrl-depth after-ctrl (strbuf-push-byte! sb 32)))))
+                 (minify-js-loop src j prev-c prev-kw ctrl-depth after-ctrl bstack tern pdepth expr-fn? sb)
+                 (minify-js-loop src j prev-c prev-kw ctrl-depth after-ctrl bstack tern pdepth expr-fn? (strbuf-push-byte! sb 32)))))
             ((ident-byte? c)
              (let* ((id (first-ident (sub src i n) 0))
                     (j (+ i (len id)))
+                    (in-obj (and (not (null bstack)) (car (car bstack))))
+                    (nefn (cond
+                            ((and (= pdepth 0) (or (equal id "function") (equal id "class")))
+                             (expr-brace-open? prev-c prev-kw after-ctrl (or in-obj (equal prev-kw ":")) nil))
+                            (t expr-fn?)))
                     ((s1 !strbuf) (strbuf-push-str! sb id)))
-               (minify-js-loop src j (byte id (- (len id) 1)) id ctrl-depth nil s1)))
+               (minify-js-loop src j (byte id (- (len id) 1)) id ctrl-depth nil bstack tern pdepth nefn s1)))
             ((= c 40)
              (let ((nd (cond ((> ctrl-depth 0) (+ ctrl-depth 1))
                              ((ctrl-paren-kw? prev-kw) 1)
                              (t 0))))
-               (minify-js-loop src (+ i 1) c "" nd nil (strbuf-push-byte! sb c))))
+               (minify-js-loop src (+ i 1) c "" nd nil bstack tern (+ pdepth 1) expr-fn? (strbuf-push-byte! sb c))))
             ((= c 41)
              (let ((nd (if (> ctrl-depth 0) (- ctrl-depth 1) 0))
-                   (ac (= ctrl-depth 1)))
-               (minify-js-loop src (+ i 1) c "" nd ac (strbuf-push-byte! sb c))))
+                   (ac (= ctrl-depth 1))
+                   (npd (if (> pdepth 0) (- pdepth 1) 0)))
+               (minify-js-loop src (+ i 1) c "" nd ac bstack tern npd expr-fn? (strbuf-push-byte! sb c))))
+            ((= c 63)
+             ;; Consume '??' (and '??=' via next '=') and '?.' (when not followed by a decimal digit) atomically without bumping tern.
+             (let ((nxt (if (< (+ i 1) n) (byte src (+ i 1)) 0))
+                   (nxt2 (if (< (+ i 2) n) (byte src (+ i 2)) 0))
+                   (nefn (if (= pdepth 0) nil expr-fn?)))
+               (cond
+                 ((= nxt 63)
+                  (minify-js-loop src (+ i 2) 63 "" ctrl-depth nil bstack tern pdepth nefn (strbuf-push-str! sb "??")))
+                 ((and (= nxt 46) (not (digit-byte? nxt2)))
+                  (minify-js-loop src (+ i 2) 46 "" ctrl-depth nil bstack tern pdepth nefn (strbuf-push-str! sb "?.")))
+                 (t
+                  (minify-js-loop src (+ i 1) 63 "" ctrl-depth nil bstack (+ tern 1) pdepth nefn (strbuf-push-byte! sb 63))))))
+            ((= c 58)
+             ;; Test tern > 0 BEFORE in-obj so a ternary inside an object literal consumes its '?'.
+             (let* ((in-obj (and (not (null bstack)) (car (car bstack))))
+                    (is-tern (> tern 0))
+                    (nt (if is-tern (- tern 1) 0))
+                    (lkw (if (or is-tern in-obj) ":" "")))
+               (minify-js-loop src (+ i 1) c lkw ctrl-depth nil bstack nt pdepth (if (= pdepth 0) nil expr-fn?) (strbuf-push-byte! sb c))))
+            ((= c 123)
+             (let* ((use-efn (and (= pdepth 0) expr-fn?))
+                    (is-expr (expr-brace-open? prev-c prev-kw after-ctrl (equal prev-kw ":") use-efn))
+                    (nefn (if (= pdepth 0) nil expr-fn?)))
+               (minify-js-loop src (+ i 1) c "" ctrl-depth nil (cons (cons is-expr tern) bstack) 0 pdepth nefn (strbuf-push-byte! sb c))))
+            ((= c 125)
+             (let ((was-expr (if (null bstack) nil (car (car bstack))))
+                   (saved-t (if (null bstack) 0 (cdr (car bstack))))
+                   (rest-bs (if (null bstack) nil (cdr bstack))))
+               ;; Value-producing '}' emits value-end sentinel 1 (next '/' is division); block '}' emits 125 (regex ok).
+               (minify-js-loop src (+ i 1) (if was-expr 1 125) "" ctrl-depth nil rest-bs saved-t pdepth (if (= pdepth 0) nil expr-fn?) (strbuf-push-byte! sb c))))
+            ((= c 59)
+             (minify-js-loop src (+ i 1) c "" ctrl-depth nil bstack tern pdepth (if (= pdepth 0) nil expr-fn?) (strbuf-push-byte! sb c)))
             (t
-             (minify-js-loop src (+ i 1) c "" ctrl-depth nil (strbuf-push-byte! sb c))))))))
+             (minify-js-loop src (+ i 1) c "" ctrl-depth nil bstack tern pdepth expr-fn? (strbuf-push-byte! sb c))))))))
 
   (def minify-glue-js ((src str)) -> str
-    (let ((m (minify-js-loop src 0 0 "" 0 nil (strbuf-new 256))))
+    (let ((m (minify-js-loop src 0 0 "" 0 nil nil 0 0 nil (strbuf-new 256))))
       (if (and (> (len m) 0) (= (byte m (- (len m) 1)) 10)) m (cat m "\n"))))
 
   ;; Pure comment/whitespace CSS minifier (preserves strings, unquoted url(...) including escaped \), and calc() spaces).
@@ -948,6 +1061,9 @@
         (strbuf-to-str sb)
         (let ((c (byte src i)))
           (cond
+            ((and (= c 92) (< (+ i 1) n))
+             ;; Preserve CSS escape pair (e.g. `.foo\{ .bar`) as identifier atom so following descendant space stays.
+             (minify-css-loop src (+ i 2) 97 (strbuf-push-str! sb (sub src i (+ i 2)))))
             ((or (= c 34) (= c 39))
              (let* ((j (scan-quoted-end src (+ i 1) c))
                     ((s1 !strbuf) (strbuf-push-str! sb (sub src i j))))
@@ -1053,7 +1169,7 @@
             ;; Reject ambiguous '}' followed by '/' (even across newlines/comments).
             ((and (= c 47) after-brace?) -1)
             ((and (= c 47) (can-start-regex? prev-c prev-kw after-ctrl))
-             (find-js-block-close src (scan-regex-end src (+ i 1) nil) depth 47 "" ctrl-depth nil nil))
+             (find-js-block-close src (scan-regex-end src (+ i 1) nil) depth 1 "" ctrl-depth nil nil))
             ((= c 123)
              (find-js-block-close src (+ i 1) (+ depth 1) c "" ctrl-depth nil nil))
             ((= c 125)
@@ -1189,9 +1305,176 @@
       ((res/Ok bs) bs)
       ((res/Err msg) (error msg))))
 
-  ;; Rewrite app/playground imports of ./am_web_{host,native,measure}.mjs to ./alien_touch_web.mjs.
+  ;; Rewrite a static import specifier string token if it targets am_web_{host,native,measure}.mjs.
+  (def- rewrite-core-spec-tok ((tok str)) -> str
+    (if (or (equal tok "\"./am_web_host.mjs\"") (equal tok "'./am_web_host.mjs'")
+            (equal tok "\"./am_web_native.mjs\"") (equal tok "'./am_web_native.mjs'")
+            (equal tok "\"./am_web_measure.mjs\"") (equal tok "'./am_web_measure.mjs'"))
+      "\"./alien_touch_web.mjs\""
+      tok))
+
+  ;; True iff a line terminator after prev-c can legally terminate a statement via ASI (not after '.', '=>', ',', '(', etc.).
+  (def- asi-stmt-end-ok? ((prev-c i64)) -> bool
+    (not (or (= prev-c 3) (= prev-c 46) (= prev-c 44) (= prev-c 61) (= prev-c 58) (= prev-c 63)
+             (= prev-c 40) (= prev-c 91) (= prev-c 123) (= prev-c 43) (= prev-c 45)
+             (= prev-c 42) (= prev-c 47) (= prev-c 37) (= prev-c 38) (= prev-c 124)
+             (= prev-c 94) (= prev-c 60) (= prev-c 62) (= prev-c 33) (= prev-c 126))))
+
+  ;; Return UTF-8 byte length (2 or 3) if src[i..] begins with ECMAScript non-ASCII whitespace (NBSP, BOM, Zs), else 0.
+  (def- unicode-ws-len ((src str) (i i64)) -> i64
+    (let ((n (len src)) (b0 (byte src i)))
+      (cond
+        ((and (= b0 194) (< (+ i 1) n) (= (byte src (+ i 1)) 160)) 2) ; U+00A0 NBSP
+        ((and (= b0 239) (< (+ i 2) n) (= (byte src (+ i 1)) 187) (= (byte src (+ i 2)) 191)) 3) ; U+FEFF BOM
+        ((and (= b0 225) (< (+ i 2) n) (= (byte src (+ i 1)) 154) (= (byte src (+ i 2)) 128)) 3) ; U+1680
+        ((and (= b0 226) (< (+ i 2) n) (= (byte src (+ i 1)) 128)
+              (let ((b2 (byte src (+ i 2)))) (or (and (>= b2 128) (<= b2 138)) (= b2 175)))) 3) ; U+2000..200A, 202F
+        ((and (= b0 226) (< (+ i 2) n) (= (byte src (+ i 1)) 129) (= (byte src (+ i 2)) 159)) 3) ; U+205F
+        ((and (= b0 227) (< (+ i 2) n) (= (byte src (+ i 1)) 128) (= (byte src (+ i 2)) 128)) 3) ; U+3000
+        (t 0))))
+
+  ;; JS-lexical scanner that rewrites top-level static `import ... from` and `export ... from` specifiers
+  ;; targeting "./am_web_{host,native,measure}.mjs", leaving strings, templates, comments, regexes, class/block
+  ;; bodies, and ES2022 string import/export names untouched.
+  ;; imp-st: 0=outside, 1=in static import (or after `export ... from`) expecting specifier,
+  ;;         2=inside named-import braces {...}, 3=in top-level `export` before `from`, 4=inside `export {...}`.
+  ;; bstack tracks ((is-expr . saved-tern) per '{').
+  (def- rewrite-imports-lex ((src str) (i i64) (imp-st i64) (bstack (list (pair bool i64))) (tern i64)
+                             (pdepth i64) (expr-fn? bool) (prev-c i64) (prev-kw str)
+                             (ctrl-depth i64) (after-ctrl bool) (sb !strbuf)) -> str
+    (let ((n (len src)))
+      (if (>= i n)
+        (strbuf-to-str sb)
+        (let ((c (byte src i)))
+          (cond
+            ((or (= c 34) (= c 39))
+             (let* ((j (scan-quoted-end src (+ i 1) c))
+                    (tok (sub src i j))
+                    ;; Only rewrite the module specifier (imp-st==1); preserve ES2022 string names inside {...} (2/4).
+                    (rep (if (= imp-st 1) (rewrite-core-spec-tok tok) tok))
+                    (nimp (if (or (= imp-st 2) (= imp-st 4)) imp-st 0))
+                    ((s1 !strbuf) (strbuf-push-str! sb rep)))
+               (rewrite-imports-lex src j nimp bstack tern pdepth expr-fn? c "" ctrl-depth nil s1)))
+            ((= c 96)
+             (let* ((j (scan-template-end src (+ i 1) 0))
+                    ((s1 !strbuf) (strbuf-push-str! sb (sub src i j))))
+               (rewrite-imports-lex src j 0 bstack tern pdepth expr-fn? c "" ctrl-depth nil s1)))
+            ((and (= c 47) (< (+ i 1) n) (= (byte src (+ i 1)) 47))
+             (let* ((j (skip-line-cmt src (+ i 2)))
+                    ((s1 !strbuf) (strbuf-push-str! sb (sub src i j))))
+               (rewrite-imports-lex src j imp-st bstack tern pdepth expr-fn? prev-c prev-kw ctrl-depth after-ctrl s1)))
+            ((and (= c 47) (< (+ i 1) n) (= (byte src (+ i 1)) 42))
+             (let* ((info (skip-blk-cmt-info src (+ i 2) nil))
+                    (j (car info))
+                    (ends (and (cdr info) (= imp-st 0)))
+                    (np (if ends (nl-next-prev prev-c prev-kw) prev-c))
+                    (nk (if (and ends (asi-stmt-end-ok? prev-c)) "" prev-kw))
+                    ((s1 !strbuf) (strbuf-push-str! sb (sub src i j))))
+               (rewrite-imports-lex src j imp-st bstack tern pdepth expr-fn? np nk ctrl-depth after-ctrl s1)))
+            ((and (= c 47) (can-start-regex? prev-c prev-kw after-ctrl))
+             (let* ((j (scan-regex-end src (+ i 1) nil))
+                    ((s1 !strbuf) (strbuf-push-str! sb (sub src i j))))
+               (rewrite-imports-lex src j 0 bstack tern pdepth (if (= pdepth 0) nil expr-fn?) 4 "" ctrl-depth nil s1)))
+            ((and (= c 61) (< (+ i 1) n) (= (byte src (+ i 1)) 62))
+             ;; Arrow '=>' uses sentinel 3 so arrow block body `()=>{}` pushes nil (block), not object.
+             (rewrite-imports-lex src (+ i 2) 0 bstack tern pdepth (if (= pdepth 0) nil expr-fn?) 3 "" ctrl-depth nil (strbuf-push-str! sb "=>")))
+            ((ident-byte? c)
+             (let* ((id (first-ident (sub src i n) 0))
+                    (j (+ i (len id)))
+                    (stmt-start (or (= prev-c 0) (= prev-c 10) (= prev-c 2) (= prev-c 59) (= prev-c 125)))
+                    (id-end-ok (or (>= j n)
+                                   (let ((b (byte src j)))
+                                     (and (not (= b 92))
+                                          (or (< b 128)
+                                              (> (unicode-ws-len src j) 0)
+                                              (and (= b 226) (< (+ j 2) n) (= (byte src (+ j 1)) 128)
+                                                   (or (= (byte src (+ j 2)) 168) (= (byte src (+ j 2)) 169))))))))
+                    (nimp (cond
+                            ((and (= imp-st 0) (null bstack) stmt-start id-end-ok (equal id "import"))
+                             (let ((k (skip-hws src j)))
+                               (if (and (< k n) (let ((b (byte src k))) (or (= b 40) (= b 46) (= b 58)))) 0 1)))
+                            ((and (= imp-st 0) (null bstack) stmt-start id-end-ok (equal id "export"))
+                             (let ((k (skip-hws src j)))
+                               (if (and (< k n) (let ((b (byte src k))) (or (= b 40) (= b 46) (= b 58)))) 0 3)))
+                            ((and (= imp-st 3) id-end-ok (equal id "from")) 1)
+                            ((and (= imp-st 3) (not (or (equal id "as") (equal prev-kw "as")))) 0)
+                            (t imp-st)))
+                    (in-obj (and (not (null bstack)) (car (car bstack))))
+                    (nefn (cond
+                            ((and (= pdepth 0) (or (equal id "function") (equal id "class")))
+                             (expr-brace-open? prev-c prev-kw after-ctrl (or in-obj (equal prev-kw ":")) nil))
+                            (t expr-fn?)))
+                    ((s1 !strbuf) (strbuf-push-str! sb id)))
+               (rewrite-imports-lex src j nimp bstack tern pdepth nefn (byte id (- (len id) 1)) id ctrl-depth nil s1)))
+            ((or (= c 32) (= c 9) (= c 11) (= c 12))
+             (rewrite-imports-lex src (+ i 1) imp-st bstack tern pdepth expr-fn? prev-c prev-kw ctrl-depth after-ctrl (strbuf-push-byte! sb c)))
+            ((or (= c 10) (= c 13))
+             (let ((np (if (= imp-st 0) (nl-next-prev prev-c prev-kw) prev-c)))
+               (rewrite-imports-lex src (+ i 1) imp-st bstack tern pdepth expr-fn? np "" ctrl-depth after-ctrl (strbuf-push-byte! sb c))))
+            ((and (= c 226) (< (+ i 2) n) (= (byte src (+ i 1)) 128)
+                  (or (= (byte src (+ i 2)) 168) (= (byte src (+ i 2)) 169)))
+             (let* ((np (if (= imp-st 0) (nl-next-prev prev-c prev-kw) prev-c))
+                    ((s1 !strbuf) (strbuf-push-str! sb (sub src i (+ i 3)))))
+               (rewrite-imports-lex src (+ i 3) imp-st bstack tern pdepth expr-fn? np "" ctrl-depth after-ctrl s1)))
+            ((>= c 128)
+             (let ((wsl (unicode-ws-len src i)))
+               (if (> wsl 0)
+                 (rewrite-imports-lex src (+ i wsl) imp-st bstack tern pdepth expr-fn? prev-c prev-kw ctrl-depth after-ctrl
+                                      (strbuf-push-str! sb (sub src i (+ i wsl))))
+                 (rewrite-imports-lex src (+ i 1) imp-st bstack tern pdepth expr-fn? 97 "" ctrl-depth nil (strbuf-push-byte! sb c)))))
+            ((and (or (= c 43) (= c 45)) (< (+ i 1) n) (= (byte src (+ i 1)) c))
+             (rewrite-imports-lex src (+ i 2) 0 bstack tern pdepth (if (= pdepth 0) nil expr-fn?) 1 "" ctrl-depth nil (strbuf-push-str! sb (sub src i (+ i 2)))))
+            ((= c 59)
+             (rewrite-imports-lex src (+ i 1) 0 bstack tern pdepth (if (= pdepth 0) nil expr-fn?) c "" ctrl-depth nil (strbuf-push-byte! sb c)))
+            ((= c 40)
+             (let ((nd (cond ((> ctrl-depth 0) (+ ctrl-depth 1)) ((ctrl-paren-kw? prev-kw) 1) (t 0))))
+               (rewrite-imports-lex src (+ i 1) 0 bstack tern (+ pdepth 1) expr-fn? c "" nd nil (strbuf-push-byte! sb c))))
+            ((= c 41)
+             (let ((nd (if (> ctrl-depth 0) (- ctrl-depth 1) 0))
+                   (ac (= ctrl-depth 1))
+                   (npd (if (> pdepth 0) (- pdepth 1) 0)))
+               (rewrite-imports-lex src (+ i 1) 0 bstack tern npd expr-fn? c "" nd ac (strbuf-push-byte! sb c))))
+            ((= c 63)
+             ;; Consume '??' and '?.' (not followed by decimal digit) atomically without bumping tern.
+             (let ((nxt (if (< (+ i 1) n) (byte src (+ i 1)) 0))
+                   (nxt2 (if (< (+ i 2) n) (byte src (+ i 2)) 0))
+                   (nefn (if (= pdepth 0) nil expr-fn?)))
+               (cond
+                 ((= nxt 63)
+                  (rewrite-imports-lex src (+ i 2) 0 bstack tern pdepth nefn 63 "" ctrl-depth nil (strbuf-push-str! sb "??")))
+                 ((and (= nxt 46) (not (digit-byte? nxt2)))
+                  (rewrite-imports-lex src (+ i 2) 0 bstack tern pdepth nefn 46 "" ctrl-depth nil (strbuf-push-str! sb "?.")))
+                 (t
+                  (rewrite-imports-lex src (+ i 1) 0 bstack (+ tern 1) pdepth nefn 63 "" ctrl-depth nil (strbuf-push-byte! sb 63))))))
+            ((= c 58)
+             ;; Test tern > 0 BEFORE in-obj so a ternary inside an object literal consumes its '?'.
+             (let* ((in-obj (and (not (null bstack)) (car (car bstack))))
+                    (is-tern (> tern 0))
+                    (nt (if is-tern (- tern 1) 0))
+                    (lkw (if (or is-tern in-obj) ":" "")))
+               (rewrite-imports-lex src (+ i 1) 0 bstack nt pdepth (if (= pdepth 0) nil expr-fn?) c lkw ctrl-depth nil (strbuf-push-byte! sb c))))
+            ((= c 123)
+             (let* ((use-efn (and (= pdepth 0) expr-fn?))
+                    (is-expr (and (= imp-st 0) (expr-brace-open? prev-c prev-kw after-ctrl (equal prev-kw ":") use-efn)))
+                    (nefn (if (= pdepth 0) nil expr-fn?))
+                    (nimp (cond ((= imp-st 1) 2) ((= imp-st 3) 4) (t 0))))
+               (rewrite-imports-lex src (+ i 1) nimp (cons (cons is-expr tern) bstack) 0 pdepth nefn c "" ctrl-depth nil (strbuf-push-byte! sb c))))
+            ((= c 125)
+             (let ((was-expr (if (null bstack) nil (car (car bstack))))
+                   (saved-t (if (null bstack) 0 (cdr (car bstack))))
+                   (rest-bs (if (null bstack) nil (cdr bstack)))
+                   (nimp (cond ((= imp-st 2) 1) ((= imp-st 4) 3) (t 0))))
+               ;; Value-producing '}' emits value-end sentinel 1 (next '/' is division); block '}' emits 125 (regex ok).
+               (rewrite-imports-lex src (+ i 1) nimp rest-bs saved-t pdepth (if (= pdepth 0) nil expr-fn?) (if was-expr 1 125) "" ctrl-depth nil (strbuf-push-byte! sb c))))
+            (t
+             (let ((nimp (cond
+                           ((and (= imp-st 2) (= c 44)) 2)
+                           ((and (= imp-st 4) (= c 44)) 4)
+                           ((and (= imp-st 1) (or (= c 44) (= c 42))) 1)
+                           ((and (= imp-st 3) (= c 42)) 3)
+                           (t 0))))
+               (rewrite-imports-lex src (+ i 1) nimp bstack tern pdepth expr-fn? c "" ctrl-depth nil (strbuf-push-byte! sb c)))))))))
+
+  ;; Rewrite app/playground imports & re-exports of ./am_web_{host,native,measure}.mjs to ./alien_touch_web.mjs.
   (def rewrite-core-imports ((src str)) -> str
-    (let* ((s1 (str-replace-all src "\"./am_web_host.mjs\"" "\"./alien_touch_web.mjs\""))
-           (s2 (str-replace-all s1 "\"./am_web_native.mjs\"" "\"./alien_touch_web.mjs\""))
-           (s3 (str-replace-all s2 "\"./am_web_measure.mjs\"" "\"./alien_touch_web.mjs\"")))
-      (minify-glue-js s3))))
+    (minify-glue-js (rewrite-imports-lex src 0 0 nil 0 0 nil 0 "" 0 nil (strbuf-new 256)))))

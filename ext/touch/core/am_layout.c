@@ -1138,8 +1138,10 @@ static int lay_assign_h(Lay *L, uint32_t idx, int32_t H) {
             int64_t x = s->pad_left_q4 + lay_cross_pos(s, cs, iw, L->nodes[c].w);
             if ((rc = lay_set_xy(&L->nodes[c], x, y)) != AM_OK) return rc;
             if (y + ch > max_bottom) max_bottom = y + ch;
-            y += ch + s->gap_q4;
-            if (y > AM_Q4_COORD_MAX) return AM_ERR_OVERFLOW;
+            if (i + 1U < cn) {
+                y += ch + s->gap_q4;
+                if (y > AM_Q4_COORD_MAX) return AM_ERR_OVERFLOW;
+            }
         }
         int64_t pads = (int64_t)s->pad_top_q4 + s->pad_bot_q4;
         int64_t content = (cn == 0U) ? pads : (max_bottom + s->pad_bot_q4 > pads ? max_bottom + s->pad_bot_q4 : pads);
@@ -1561,9 +1563,15 @@ static int lay_rows(Lay *L, uint32_t main_count) {
         AmTNode *n = &L->nodes[i];
         if (n->kind != AM_VIEW_LAZY_LIST) continue;
         for (uint32_t r = 0; r < n->child_count; ++r) {
+            int64_t ry = (int64_t)r * n->item_h;
+            int rrc = lay_check_q4(ry);
+            if (rrc != AM_OK) {
+                L->app->scratch.used = mark;
+                return rrc;
+            }
             roots[k].idx = n->first_child + r;
             roots[k].x = 0;
-            roots[k].y = (int32_t)((int64_t)r * n->item_h);
+            roots[k].y = (int32_t)ry;
             roots[k].w = n->w;
             roots[k].h = n->item_h;
             k += 1U;
