@@ -513,6 +513,37 @@
                       (has-sub out "unlocked=0"))))
         (progn (sh/exec-timeout 10 nil (list "rm" "-rf" "--" d) "") ok)))))
 
+;; Verify --blk-image pins no-symlink parent dirfd and rejects symlinked parent dir, symlinked file, and '..' traversal.
+(def- test-blk-dirfd-symlink-guards ((work str)) -> bool (!fs-ro !fs !exec)
+  (let* ((rt (sh/exec-timeout 10 nil (list "mktemp" "-d" "/tmp/alien-blk-sym-XXXXXX") ""))
+         (d (s/trim (at rt 1))))
+    (if (or (not (fx= (at rt 0) 0)) (fx= (len d) 0))
+      nil
+      (let* ((_ch (sh/exec-timeout 10 nil (list "chmod" "0700" "--" d) ""))
+             (real-d (cat d "/real"))
+             (link-d (cat d "/link_dir"))
+             (real-f (cat real-d "/real.img"))
+             (link-f (cat real-d "/link.img"))
+             (_1 (sh/mkdir-p real-d))
+             (_2 (write-file real-f (make-zeros (bytes-byte 0) 512)))
+             (_3 (sh/exec-timeout 10 nil (list "ln" "-s" real-d link-d) ""))
+             (_4 (sh/exec-timeout 10 nil (list "ln" "-s" real-f link-f) ""))
+             (vmm (cat work "/desktop_hw_vmm"))
+             (kern (cat work "/desktop_hw_guest.elf"))
+             (r-pdir (sh/exec-timeout 15 nil
+                       (list vmm "--kernel" kern "--scenario" "h" "--blk-op" "verify"
+                             "--blk-image" (cat link-d "/real.img")) ""))
+             (r-file (sh/exec-timeout 15 nil
+                       (list vmm "--kernel" kern "--scenario" "h" "--blk-op" "verify"
+                             "--blk-image" link-f) ""))
+             (r-dot (sh/exec-timeout 15 nil
+                      (list vmm "--kernel" kern "--scenario" "h" "--blk-op" "verify"
+                            "--blk-image" (cat real-d "/../real.img")) ""))
+             (ok (and (not (fx= (at r-pdir 0) 0))
+                      (not (fx= (at r-file 0) 0))
+                      (not (fx= (at r-dot 0) 0)))))
+        (progn (sh/exec-timeout 10 nil (list "rm" "-rf" "--" d) "") ok)))))
+
 ;; Run live /dev/kvm Groups 7..10 (Scenarios E, F, G freestanding Alien leaves, H VirtIO-Blk persistence).
 (def- test-groups78-live-kvm ((work str) (ppm-dir str) (pin-args (list str)) (ppm-a str)) -> (list sym) (!io !fs-ro !fs !exec)
   (let* ((re (sh/exec-timeout 60 nil
@@ -585,14 +616,16 @@
                ""))
          (ppm-h (if (sh/file-p (cat ppm-dir "/scenario_h_blk_verified_1280x800.ppm"))
                   (read-file (cat ppm-dir "/scenario_h_blk_verified_1280x800.ppm")) ""))
+         (blk-sym-ok (test-blk-dirfd-symlink-guards work))
          (ok-h (and (fx= (at rh 0) 0)
                     (has-sub (at rh 1) "[PASS] Scenario H [KVM-GUEST: bare_metal_t3_hw_1280x800]")
-                    (has-sub (at rh 1) "write(epoch=2,1024B,fsync)->reboot-verify=OK tamper=BLK_TAMPER rollback(2<3)=BLK_ROLLBACK")
+                    (has-sub (at rh 1) "write(epoch=2,1024B,fsync)->reboot-verify=OK crash_recover=OK tamper=BLK_TAMPER relabel=BLK_DIGEST_MISMATCH rollback(2<3)=BLK_ROLLBACK")
                     (has-sub (at rh 1) "strip_fnv=1170699308421657")
-                    (fx= (len ppm-h) 3072016) (equal ppm-h ppm-a)))
-         (st-h (report ok-h "Group 10 (KVM Scenario H): VirtIO-Blk reboot persistence, tamper/rollback fail-closed & golden scanout"
-                       (if ok-h "write(epoch=2,1024B)->reboot-verify=OK tamper=BLK_TAMPER rollback=BLK_ROLLBACK golden_fb=100%"
-                         (cat "rc=" (str (at rh 0)) " " (s/trim (cat (at rh 1) (at rh 2))))))))
+                    (fx= (len ppm-h) 3072016) (equal ppm-h ppm-a)
+                    blk-sym-ok))
+         (st-h (report ok-h "Group 10 (KVM Scenario H): VirtIO-Blk A/B persistence, TPM NV digest+epoch, crash recovery, relabel & dirfd guards"
+                       (if ok-h "write(epoch=2)->verify=OK crash_recover=OK tamper=BLK_TAMPER relabel=BLK_DIGEST_MISMATCH rollback=BLK_ROLLBACK dirfd_sym=OK"
+                         (cat "rc=" (str (at rh 0)) " blk_sym=" (str blk-sym-ok) " " (s/trim (cat (at rh 1) (at rh 2))))))))
     (list st-e st-f st-g st-h)))
 
 ;; Build bare-metal 1280x800 KVM target into work and run live Scenarios A..H + regressions (Groups 3..10).
