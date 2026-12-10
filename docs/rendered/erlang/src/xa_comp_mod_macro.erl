@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 215 fns, 0 structs | 19 effectful]
+% [Alien pure view (erlang) | 220 fns, 0 structs | 19 effectful]
 % effects: xa-jit-call=2
 -module(alien_mod).
--export([xa_umac_form_is_defmacro_p/1, xa_umac_has_defmacro_loop/1, xa_umac_has_defmacro_p/1, xa_umac_push_vec/4, xa_umac_xam_pfx_p/1, xa_umac_xam_pre_digits_p/3, xa_umac_xam_pre_p/1, xa_umac_xam_bad_p/2, xa_umac_chk_no_xam_in/2, xa_umac_chk_no_xam_pre_only/1, xa_umac_cap_atom_p/1, xa_umac_cap_spec_p/1, xa_umac_reserved_p/1, xa_umac_parse_params_loop/4, xa_umac_gs_prefix/1, xa_umac_rw_gs_vec/3, xa_umac_rw_gs_eval/4, xa_umac_rw_gs_cont/2, xa_umac_parse_mg_id_loop/4, xa_umac_max_mg_loop/2, xa_umac_mg_uniq_loop/3, xa_umac_list_to_avl/2, xa_umac_mg_ids_loop/2, xa_umac_add_struct_ops/4, xa_umac_add_data_ops/3, xa_umac_index_helpers_in/4, xa_umac_bind_one_avl/2, xa_umac_bind_ps_avl/2, xa_umac_pat_lex_avl/2, xa_umac_clause_pat_lex_avl/2, xa_umac_push_lex_list/3, xa_umac_push_qq_unq/3, xa_umac_scan_let_bnds/5, xa_umac_scan_case_cls/3, xa_umac_push_pat_ctors/3, xa_umac_scan_match_cls/4, xa_umac_scan_eval_syms/2, xa_umac_all_syms_loop/2, xa_umac_tag_type_syms/2, xa_umac_tag_val_syms/2, xa_umac_struct_field_type_syms/2, xa_umac_data_var_type_syms/2, xa_umac_param_type_syms/2, xa_umac_param_ref_evals/3, xa_umac_ret_ref_p/1, xa_umac_ret_type_syms/2, xa_umac_ret_ref_evals/3, xa_umac_filter_data_syms/3, xa_umac_helper_extra_syms/2, xa_umac_reach_loop/7, xa_umac_merge_helpers/3, xa_umac_collect_macros/3, xa_umac_filter_type_syms/3, xa_umac_split_ready/8, xa_umac_build_bnds/4, xa_umac_compile_one/2, xa_umac_priv_pairs/3, xa_umac_line_ok_p/1, xa_umac_pack_tab/3, xa_xao_before_sep_macs/2, xa_mod_update_privmeta/3, xa_umac_tbl_fns/3, xa_umac_compile_ready/12, xa_mres_split/1, xa_mres_member/1, xa_mres_field_names/3, xa_mres_vfield_names/3, xa_mres_variant_names/2, xa_mres_form_names/3, xa_mres_put_all/2, xa_mres_index/2, xa_mres_owners/3, xa_mres_pack_names/3, xa_mres_pack/3, xa_umac_mres_table/3, xa_umac_walker_src/0, xa_umac_digits_p/3, xa_umac_mac_fn_name_p/1, xa_umac_shd_head_p/2, xa_umac_shd_syms_p/1, xa_umac_shd_bind/2, xa_umac_shd_bind_bs/2, xa_umac_shd_bnds_ok_p/1, xa_umac_shd_cls_ok_p/1, xa_umac_shd_revon/2, xa_umac_shd_seq/3, xa_umac_shd_seq_rev/3, xa_umac_shd_bwk/5, xa_umac_shd_cls/4, xa_umac_shd_ex/4, xa_umac_shd_run/3, xa_umac_shd_exprs/3, xa_umac_shd_argbs_p/1, xa_umac_shd_argbs/4, xa_umac_shd_macfn/3, xa_umac_shd_top/2, xa_umac_shield_forms/2, xa_umac_shd_top_loop/3, xa_umac_ready_set/2, xa_umac_mentions_spine/3, xa_umac_mentions_any/2, xa_umac_partition/5, xa_umac_take_n/3, xa_umac_put_batch/2, xa_umac_splice_skel/3, xa_umac_is_oom_err_p/1, xa_umac_batch_fuel/0, xa_umac_total_fuel/0, xa_umac_site_fuel/0, xa_umac_fuel_cap/0, xa_umac_pair_fuel/0, xa_umac_fuel_err_p/1, xa_umac_unq_forms/2, xa_umac_count_sites/4, xa_umac_allow/2, xa_umac_stage0_host_p/0, xa_umac_scratch_caps/0, xa_umac_run_batch/5, xa_umac_res_used/1, xa_umac_depth_err_p/1, xa_umac_unflat_pop/3, xa_umac_unflat_loop/2, xa_umac_exec_batches/10, xa_umac_chk_no_xam_defs_loop/1, xa_umac_chk_no_xam_defs/1, xa_umac_tag_forms/3, xa_umac_chk_progn_defmacro_loop/1, xa_umac_prep_opts/3, xa_umac_prep/1, xa_umac_top_macro_names/2, xa_umac_chk_fn_macro_clash/2, xa_umac_priv_def_name/1, xa_umac_any_def_name/1, xa_umac_mh_orig_name/1, xa_umac_record_priv_helpers/2, xa_umac_params_have_ref_p/1, xa_umac_def_has_spec_p/1, xa_umac_index_prune_cands/4, xa_umac_is_prunable_cand_p/3, xa_umac_all_syms_in_loop/3, xa_umac_collect_noncand_syms/4, xa_umac_live_priv_loop/4, xa_umac_filter_live_privs/5, xa_umac_prune_dead_helpers/2, xa_umac_plan_pass_if/3, xa_umac_plan_pass_in/2, xa_umac_plan_pass/1, xa_umac_run_pass_core/9, xa_umac_run_pass_if/7, xa_umac_run_pass_h/6, xa_umac_run_pass_try_mpm/8, xa_umac_run_pass_try_core/7, xa_umac_run_pass_try_h/5, xa_mh_copy_form_p/1, xa_mh_strip_loop/2, xa_mh_strip/1, xa_umac_out_privmap/2, xa_mod_localize_gen_privs/2, xa_expand_user_macros_safe_opts/3, xa_expand_user_macros_try/1, xa_expand_user_macros_try_core/1, xa_expand_user_macros_opts/2, xa_expand_user_macros_pm/3, xa_expand_user_macros_if/3, xa_expand_user_macros/1, xa_expand_program/1, xa_fmt_f64_has_dot_exp_p/3, xa_fmt_src_f64/1, xa_fmt_src_is_veclit_p/1, xa_fmt_src_is_qq_form_p/1, xa_fmt_src_vec_mode/1, xa_fmt_src_push_rev_modes/6, xa_fmt_src_push_rev_elems/3, xa_fmt_src_push_vec_elems/4, xa_fmt_src_pair_tail/3, xa_fmt_src_collect_list/4, xa_fmt_src_list_modes/2, xa_fmt_src_pair/6, xa_fmt_src_loop/4, xa_fmt_src_prog_loop/4]).
+-export([xa_umac_form_is_defmacro_p/1, xa_umac_has_defmacro_loop/1, xa_umac_has_defmacro_p/1, xa_umac_push_vec/4, xa_umac_xam_pfx_p/1, xa_umac_xam_pre_digits_p/3, xa_umac_xam_pre_p/1, xa_umac_xam_bad_p/2, xa_umac_chk_no_xam_in/2, xa_umac_chk_no_xam_pre_only/1, xa_umac_cap_atom_p/1, xa_umac_cap_spec_p/1, xa_umac_reserved_p/1, xa_umac_parse_params_loop/4, xa_umac_gs_prefix/1, xa_umac_rw_gs_vec/3, xa_umac_rw_gs_eval/4, xa_umac_rw_gs_cont/2, xa_umac_parse_mg_id_loop/4, xa_umac_max_mg_loop/2, xa_umac_mg_uniq_loop/3, xa_umac_list_to_avl/2, xa_umac_mg_ids_loop/2, xa_umac_add_struct_ops/4, xa_umac_add_data_ops/3, xa_umac_fev_add_tdecl/3, xa_umac_index_helpers_in/4, xa_umac_bind_one_avl/2, xa_umac_bind_ps_avl/2, xa_umac_pat_lex_avl/2, xa_umac_clause_pat_lex_avl/2, xa_umac_push_lex_list/3, xa_umac_push_qq_unq/3, xa_umac_scan_let_bnds/5, xa_umac_scan_case_cls/3, xa_umac_push_pat_ctors/3, xa_umac_scan_match_cls/4, xa_umac_scan_eval_syms/2, xa_umac_all_syms_loop/2, xa_umac_tag_type_syms/2, xa_umac_tag_val_syms/2, xa_umac_struct_field_type_syms/2, xa_umac_data_var_type_syms/2, xa_umac_param_type_syms/2, xa_umac_param_ref_evals/3, xa_umac_ret_ref_p/1, xa_umac_ret_type_syms/2, xa_umac_ret_ref_evals/3, xa_umac_filter_data_syms/3, xa_umac_helper_extra_syms/2, xa_umac_reach_loop/7, xa_umac_merge_helpers/3, xa_umac_collect_macros/3, xa_umac_filter_type_syms/3, xa_umac_split_ready/8, xa_umac_build_bnds/4, xa_umac_compile_one/2, xa_umac_priv_pairs/3, xa_umac_line_ok_p/1, xa_umac_pack_tab/3, xa_xao_before_sep_macs/2, xa_mod_update_privmeta/3, xa_umac_tbl_fns/3, xa_umac_compile_ready/12, xa_mres_split/1, xa_mres_member/1, xa_mres_field_names/3, xa_mres_vfield_names/3, xa_mres_variant_names/2, xa_mres_form_names/3, xa_mres_put_all/2, xa_mres_index/2, xa_mres_owners/3, xa_mres_pack_names/3, xa_mres_pack/3, xa_umac_mres_table/3, xa_umac_walker_src/0, xa_umac_digits_p/3, xa_umac_mac_fn_name_p/1, xa_umac_shd_head_p/2, xa_umac_shd_syms_p/1, xa_umac_shd_bind/2, xa_umac_shd_bind_bs/2, xa_umac_shd_bnds_ok_p/1, xa_umac_shd_cls_ok_p/1, xa_umac_shd_revon/2, xa_umac_shd_seq/3, xa_umac_shd_seq_rev/3, xa_umac_shd_bwk/5, xa_umac_shd_cls/4, xa_umac_shd_ex/4, xa_umac_shd_run/3, xa_umac_shd_exprs/3, xa_umac_shd_argbs_p/1, xa_umac_shd_argbs/4, xa_umac_shd_macfn/3, xa_umac_shd_top/2, xa_umac_shield_forms/2, xa_umac_shd_top_loop/3, xa_umac_ready_set/2, xa_umac_mentions_spine/3, xa_umac_mentions_any/2, xa_umac_partition/5, xa_umac_take_n/3, xa_umac_put_batch/2, xa_umac_splice_skel/3, xa_umac_is_oom_err_p/1, xa_umac_batch_fuel/0, xa_umac_total_fuel/0, xa_umac_site_fuel/0, xa_umac_fuel_cap/0, xa_umac_pair_fuel/0, xa_umac_fuel_err_p/1, xa_umac_unq_forms/2, xa_umac_count_sites/4, xa_umac_allow/2, xa_umac_stage0_host_p/0, xa_umac_scratch_caps/0, xa_umac_run_batch/5, xa_umac_res_used/1, xa_umac_depth_err_p/1, xa_umac_unflat_pop/3, xa_umac_unflat_loop/2, xa_umac_exec_batches/10, xa_umac_chk_no_xam_defs_loop/1, xa_umac_chk_no_xam_defs/1, xa_umac_tag_forms/3, xa_umac_chk_progn_defmacro_loop/1, xa_umac_prep_opts/3, xa_umac_prep/1, xa_umac_top_macro_names/2, xa_umac_chk_fn_macro_clash/2, xa_umac_priv_def_name/1, xa_umac_any_def_name/1, xa_umac_mh_orig_name/1, xa_umac_record_priv_helpers/2, xa_umac_params_have_ref_p/1, xa_umac_def_has_spec_p/1, xa_umac_index_prune_cands/4, xa_umac_is_prunable_cand_p/3, xa_umac_all_syms_in_loop/3, xa_umac_collect_noncand_syms/4, xa_umac_live_priv_loop/4, xa_umac_filter_live_privs/5, xa_umac_prune_dead_helpers/2, xa_umac_plan_pass_if/3, xa_umac_plan_pass_in/2, xa_umac_plan_pass/1, xa_umac_run_pass_core/9, xa_umac_run_pass_if/7, xa_umac_run_pass_h/6, xa_umac_run_pass_try_mpm/8, xa_umac_run_pass_try_core/7, xa_umac_run_pass_try_h/5, xa_mh_copy_form_p/1, xa_mh_strip_loop/2, xa_mh_strip/1, xa_umac_out_privmap/2, xa_mod_localize_gen_privs/2, xa_expand_user_macros_safe_opts/3, xa_expand_user_macros_try/1, xa_expand_user_macros_try_core/1, xa_expand_user_macros_opts/2, xa_expand_user_macros_pm/3, xa_expand_user_macros_if/3, xa_expand_user_macros/1, xa_expand_program/1, xa_fmt_f64_has_dot_exp_p/3, xa_fmt_src_f64/1, xa_fmt_src_is_veclit_p/1, xa_fmt_src_is_qq_form_p/1, xa_fmt_src_vec_mode/1, xa_fmt_src_push_rev_modes/6, xa_fmt_src_push_rev_elems/3, xa_fmt_src_push_vec_elems/4, xa_fmt_src_pair_tail/3, xa_fmt_src_collect_list/4, xa_fmt_src_list_modes/2, xa_fmt_src_pair/6, xa_fmt_src_loop/4, xa_fmt_src_prog_loop/4]).
 
 %% Check whether an S-expression form is a `(defmacro ...)` definition.
 xa_umac_form_is_defmacro_p(F) ->
@@ -659,6 +659,130 @@ end)),
             xa_umac_add_data_ops(al_cdr(Vars), F, H1)
     end.
 
+%% Record a struct/data generated op name in `harity` as `-1` (idempotent on existing `-1`, nil on helper collision).
+% local
+xa_umac_fev_put_op(Harity, Nm) ->
+    case (Harity =:= nil orelse Harity =:= []) of
+        true -> nil;
+        false -> case maps:is_key(Nm, Harity) of
+            true -> case (maps:get(Nm, Harity, nil) =:= -1) of
+                true -> Harity;
+                false -> nil
+            end;
+            false -> al_put(Harity, Nm, -1)
+        end
+    end.
+
+%% Collect lowercase symbol names of proper list `xs`, returning `(t . names)` or `nil` on non-symbol or dotted input.
+% local
+xa_umac_fev_sym_list(Xs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> al_cons(true, lists:reverse(Acc));
+        false -> case ((is_list(Xs) andalso Xs =/= []) andalso is_atom(al_car(Xs)) andalso (not al_null(al_car(Xs)))) of
+            true -> xa_umac_fev_sym_list(al_cdr(Xs), al_cons(string:lowercase(al_str(al_car(Xs))), Acc));
+            false -> nil
+        end
+    end.
+
+%% Record generated `<pfx>-<field>` (and `<pfx>-with-<field>` when `with-p`) op names from field list `fs` as `-1`.
+% local
+xa_umac_fev_add_fops(Pfx, Fs, WithP, Harity) ->
+    case ((Harity =:= nil orelse Harity =:= []) orelse (Fs =:= nil orelse Fs =:= [])) of
+        true -> Harity;
+        false -> case (not (is_list(Fs) andalso Fs =/= [])) of
+            true -> nil;
+            false -> Fl = al_car(Fs),
+            Fsym = case (is_list(Fl) andalso Fl =/= []) of
+                true -> al_car(Fl);
+                false -> Fl
+            end,
+            case ((not is_atom(Fsym)) orelse (Fsym =:= nil orelse Fsym =:= [])) of
+                true -> nil;
+                false ->
+                    Fn = string:lowercase(al_str(Fsym)),
+                    H1 = xa_umac_fev_put_op(Harity, (Pfx ++ ("-" ++ Fn))),
+                    xa_umac_fev_add_fops(
+                        Pfx,
+                        al_cdr(Fs),
+                        WithP,
+                        case al_truthy(WithP) of
+                            true -> xa_umac_fev_put_op(H1, (Pfx ++ ("-with-" ++ Fn)));
+                            false -> H1
+                        end
+                    )
+            end
+        end
+    end.
+
+%% Record generated `<variant>`, `<variant>-p`, and `<variant>-<field>` op names for ADT variants `vs` as `-1`.
+% local
+xa_umac_fev_add_dvars(Vs, Harity) ->
+    case ((Harity =:= nil orelse Harity =:= []) orelse (Vs =:= nil orelse Vs =:= [])) of
+        true -> Harity;
+        false -> case (not (is_list(Vs) andalso Vs =/= [])) of
+            true -> nil;
+            false -> V = al_car(Vs),
+            Vsym = case (is_list(V) andalso V =/= []) of
+                true -> al_car(V);
+                false -> V
+            end,
+            case ((not is_atom(Vsym)) orelse (Vsym =:= nil orelse Vsym =:= [])) of
+                true -> nil;
+                false ->
+                    Vn = string:lowercase(al_str(Vsym)),
+                    H1 = xa_umac_fev_put_op(xa_umac_fev_put_op(Harity, Vn), (Vn ++ "-p")),
+                    xa_umac_fev_add_dvars(
+                        al_cdr(Vs),
+                        case (is_list(V) andalso V =/= []) of
+                            true -> xa_umac_fev_add_fops(Vn, al_cdr(V), nil, H1);
+                            false -> H1
+                        end
+                    )
+            end
+        end
+    end.
+
+%% Record generated op names of a `struct`/`defstruct`/`data`/`type` helper declaration into `harity` as `-1`,
+%% ensuring direct host macro evaluation fails closed to the sandbox whenever a macro calls or shadows them.
+xa_umac_fev_add_tdecl(Hhd, Hf, Harity) ->
+    case (Hhd =:= "type") of
+        true -> Harity;
+        false -> case (not (al_pairp(al_cdr(Hf)) andalso al_truthy(xa_proper_list_p(Hf)))) of
+            true -> nil;
+            false -> Hdr = al_nth(1, Hf),
+            Tsym = case (is_list(Hdr) andalso Hdr =/= []) of
+                true -> al_car(Hdr);
+                false -> Hdr
+            end,
+            case ((not is_atom(Tsym)) orelse (Tsym =:= nil orelse Tsym =:= [])) of
+                true -> nil;
+                false ->
+                    Tn = string:lowercase(al_str(Tsym)),
+                    case (Hhd =:= "data") of
+                        true ->
+                            case al_pairp(al_cdr(al_cdr(Hf))) of
+                                true -> xa_umac_fev_add_dvars(al_cdr(al_cdr(Hf)), xa_umac_fev_put_op(Harity, (Tn ++ "-p")));
+                                false -> nil
+                            end;
+                        false ->
+                            Tps = case (is_list(Hdr) andalso Hdr =/= []) of
+                                true -> xa_umac_fev_sym_list(al_cdr(Hdr), nil);
+                                false -> [true]
+                            end,
+                            case (Tps =:= nil orelse Tps =:= []) of
+                                true -> nil;
+                                false ->
+                                    Fs = xa_mac_struct_fields_in_with(Hf, nil, xa_str_list_to_avl(al_cdr(Tps), nil)),
+                                    Mp = xa_split_mod_prefix(Tn),
+                                    Mknm = (al_car(Mp) ++ ("make-" ++ al_cdr(Mp))),
+                                    H1 = xa_umac_fev_put_op(xa_umac_fev_put_op(Harity, Mknm), (Tn ++ "-p")),
+                                    xa_umac_fev_add_fops(Tn, Fs, true, H1)
+                            end
+                    end
+            end
+        end
+    end.
+
 %% Index pure top-level `def`/`struct`/`data` definitions into value and type maps so macro waves pull only needed helpers.
 xa_umac_index_helpers_in(Forms, Vmap, Tmap, AllowPre) ->
     case (Forms =:= nil orelse Forms =:= []) of
@@ -698,7 +822,9 @@ xa_umac_index_helpers_in(Forms, Vmap, Tmap, AllowPre) ->
                                     false ->
                                         Tpset = xa_str_list_to_avl(al_nth(2, Hinfo_1), nil),
                                         Fields = xa_mac_struct_fields_in_with(F, nil, Tpset),
-                                        V1 = xa_avl_put(("make-" ++ Sn), F, xa_avl_put((Sn ++ "-p"), F, Vmap)),
+                                        Mp = xa_split_mod_prefix(Sn),
+                                        Mknm = (al_car(Mp) ++ ("make-" ++ al_cdr(Mp))),
+                                        V1 = xa_avl_put(Mknm, F, xa_avl_put((Sn ++ "-p"), F, Vmap)),
                                         V2 = xa_umac_add_struct_ops(Sn, Fields, F, V1),
                                         T1 = xa_avl_put(Sn, F, Tmap),
                                         xa_umac_index_helpers_in(al_cdr(Forms), V2, T1, AllowPre)

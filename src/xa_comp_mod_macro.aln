@@ -406,6 +406,74 @@
            (h1 (xa-avl-put vn f hmap)))
       (xa-umac-add-data-ops (cdr vars) f h1))))
 
+;; Record a struct/data generated op name in `harity` as `-1` (idempotent on existing `-1`, nil on helper collision).
+(def- xa-umac-fev-put-op (harity nm)
+  (cond
+    ((null harity) nil)
+    ((has harity nm) (if (equal (get harity nm) -1) harity nil))
+    (t (put harity nm -1))))
+
+;; Collect lowercase symbol names of proper list `xs`, returning `(t . names)` or `nil` on non-symbol or dotted input.
+(def- xa-umac-fev-sym-list (xs acc)
+  (cond
+    ((null xs) (cons t (reverse acc)))
+    ((and (pairp xs) (symbolp (car xs)) (not (null (car xs))))
+     (xa-umac-fev-sym-list (cdr xs) (cons (string-downcase (str (car xs))) acc)))
+    (t nil)))
+
+;; Record generated `<pfx>-<field>` (and `<pfx>-with-<field>` when `with-p`) op names from field list `fs` as `-1`.
+(def- xa-umac-fev-add-fops (pfx fs with-p harity)
+  (cond
+    ((or (null harity) (null fs)) harity)
+    ((not (pairp fs)) nil)
+    (t
+     (let* ((fl (car fs))
+            (fsym (if (pairp fl) (car fl) fl)))
+       (if (or (not (symbolp fsym)) (null fsym))
+         nil
+         (let* ((fn (string-downcase (str fsym)))
+                (h1 (xa-umac-fev-put-op harity (cat pfx (cat "-" fn)))))
+           (xa-umac-fev-add-fops pfx (cdr fs) with-p (if with-p (xa-umac-fev-put-op h1 (cat pfx (cat "-with-" fn))) h1))))))))
+
+;; Record generated `<variant>`, `<variant>-p`, and `<variant>-<field>` op names for ADT variants `vs` as `-1`.
+(def- xa-umac-fev-add-dvars (vs harity)
+  (cond
+    ((or (null harity) (null vs)) harity)
+    ((not (pairp vs)) nil)
+    (t
+     (let* ((v (car vs))
+            (vsym (if (pairp v) (car v) v)))
+       (if (or (not (symbolp vsym)) (null vsym))
+         nil
+         (let* ((vn (string-downcase (str vsym)))
+                (h1 (xa-umac-fev-put-op (xa-umac-fev-put-op harity vn) (cat vn "-p"))))
+           (xa-umac-fev-add-dvars (cdr vs) (if (pairp v) (xa-umac-fev-add-fops vn (cdr v) nil h1) h1))))))))
+
+;; Record generated op names of a `struct`/`defstruct`/`data`/`type` helper declaration into `harity` as `-1`,
+;; ensuring direct host macro evaluation fails closed to the sandbox whenever a macro calls or shadows them.
+(def xa-umac-fev-add-tdecl (hhd hf harity)
+  (cond
+    ((equal hhd "type") harity)
+    ((not (and (pairp (cdr hf)) (xa-proper-list-p hf))) nil)
+    (t
+     (let* ((hdr (nth 1 hf))
+            (tsym (if (pairp hdr) (car hdr) hdr)))
+       (if (or (not (symbolp tsym)) (null tsym))
+         nil
+         (let ((tn (string-downcase (str tsym))))
+           (if (equal hhd "data")
+             (if (pairp (cdr (cdr hf)))
+               (xa-umac-fev-add-dvars (cdr (cdr hf)) (xa-umac-fev-put-op harity (cat tn "-p")))
+               nil)
+             (let ((tps (if (pairp hdr) (xa-umac-fev-sym-list (cdr hdr) nil) (cons t nil))))
+               (if (null tps)
+                 nil
+                 (let* ((fs (xa-mac-struct-fields-in-with hf nil (xa-str-list-to-avl (cdr tps) nil)))
+                        (mp (xa-split-mod-prefix tn))
+                        (mknm (cat (car mp) (cat "make-" (cdr mp))))
+                        (h1 (xa-umac-fev-put-op (xa-umac-fev-put-op harity mknm) (cat tn "-p"))))
+                   (xa-umac-fev-add-fops tn fs t h1)))))))))))
+
 ;; Index pure top-level `def`/`struct`/`data` definitions into value and type maps so macro waves pull only needed helpers.
 (def xa-umac-index-helpers-in (forms vmap tmap allow-pre)
   (if (null forms)
@@ -438,7 +506,9 @@
                  (xa-umac-index-helpers-in (cdr forms) vmap tmap allow-pre)
                  (let* ((tpset (xa-str-list-to-avl (nth 2 hinfo) nil))
                         (fields (xa-mac-struct-fields-in-with f nil tpset))
-                        (v1 (xa-avl-put (cat "make-" sn) f (xa-avl-put (cat sn "-p") f vmap)))
+                        (mp (xa-split-mod-prefix sn))
+                        (mknm (cat (car mp) (cat "make-" (cdr mp))))
+                        (v1 (xa-avl-put mknm f (xa-avl-put (cat sn "-p") f vmap)))
                         (v2 (xa-umac-add-struct-ops sn fields f v1))
                         (t1 (xa-avl-put sn f tmap)))
                    (xa-umac-index-helpers-in (cdr forms) v2 t1 allow-pre)))))

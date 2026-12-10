@@ -4255,6 +4255,34 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       ),
       "catch record installed outside an active x29 frame"
     ),
+    al_list(
+      "a64-neg-w6-paired-catch-enter-alias",
+      true,
+      xav_a64_dump(
+        "xfn_w6e15",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_w6e15"),
+          sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+          sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+          sexp(al_sym("ldr-x"), int64_t{1}, int64_t{28}, int64_t{208}),
+          sexp(al_sym("add-i"), int64_t{2}, int64_t{1}, int64_t{32}),
+          sexp(al_sym("add-i12"), int64_t{0}, int64_t{28}, int64_t{15}),
+          sexp(al_sym("add-i"), int64_t{0}, int64_t{0}, int64_t{1952}),
+          sexp(al_sym("cmp-r"), int64_t{2}, int64_t{0}),
+          sexp(al_sym("bcond"), "cs", ".Lh"),
+          sexp(al_sym("stp-off"), int64_t{1}, int64_t{29}, int64_t{2}, int64_t{0}),
+          sexp(al_sym("mov-rr"), int64_t{0}, int64_t{31}),
+          sexp(al_sym("adr-lbl"), int64_t{0}, ".Lh"),
+          sexp(al_sym("stp-off"), int64_t{0}, int64_t{0}, int64_t{2}, int64_t{2}),
+          sexp(al_sym("str-x"), int64_t{2}, int64_t{28}, int64_t{208}),
+          sexp(al_sym("lbl"), ".Lh"),
+          sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+          sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "catch record field store outside the verified catch-enter sequence"
+    ),
   };
 }
 
@@ -4931,6 +4959,62 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
           sexp(al_sym("mov-rr"), int64_t{31}, int64_t{16}),
           sexp(al_sym("ldr-x"), int64_t{16}, int64_t{9}, int64_t{24}),
           sexp(al_sym("br"), int64_t{16})
+        )
+      )
+    ),
+    al_list(
+      "a64-pos-w6-catch-enter-paired-5",
+      true,
+      xav_a64_dump(
+        "xfn_w6p19",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_w6p19"),
+          sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+          sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+          sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{144}),
+          sexp(al_sym("stp-off"), int64_t{20}, int64_t{19}, int64_t{29}, int64_t{-3}),
+          sexp(al_sym("stp-off"), int64_t{22}, int64_t{21}, int64_t{29}, int64_t{-5}),
+          sexp(al_sym("stp-off"), int64_t{24}, int64_t{23}, int64_t{29}, int64_t{-7}),
+          sexp(al_sym("stur-x"), int64_t{25}, int64_t{29}, int64_t{-72}),
+          sexp(al_sym("stp-d-off"), int64_t{9}, int64_t{8}, int64_t{29}, int64_t{-11}),
+          sexp(al_sym("stp-d-off"), int64_t{11}, int64_t{10}, int64_t{29}, int64_t{-13}),
+          sexp(al_sym("stp-d-off"), int64_t{13}, int64_t{12}, int64_t{29}, int64_t{-15}),
+          sexp(al_sym("stp-d-off"), int64_t{15}, int64_t{14}, int64_t{29}, int64_t{-17}),
+          sexp(al_sym("ldr-x"), int64_t{1}, int64_t{28}, int64_t{208}),
+          sexp(al_sym("cbz"), int64_t{1}, ".Lz"),
+          sexp(al_sym("add-i"), int64_t{2}, int64_t{1}, int64_t{32}),
+          sexp(al_sym("add-i12"), int64_t{0}, int64_t{28}, int64_t{15}),
+          sexp(al_sym("add-i"), int64_t{0}, int64_t{0}, int64_t{1952}),
+          sexp(al_sym("cmp-r"), int64_t{2}, int64_t{0}),
+          sexp(al_sym("bcond"), "cs", "rt_err_catch_depth"),
+          sexp(al_sym("b"), ".Lg"),
+          sexp(al_sym("lbl"), ".Lz"),
+          sexp(al_sym("add-i12"), int64_t{2}, int64_t{28}, int64_t{2}),
+          sexp(al_sym("add-i"), int64_t{2}, int64_t{2}, int64_t{512}),
+          sexp(al_sym("lbl"), ".Lg"),
+          sexp(al_sym("stp-off"), int64_t{1}, int64_t{29}, int64_t{2}, int64_t{0}),
+          sexp(al_sym("mov-rr"), int64_t{0}, int64_t{31}),
+          sexp(al_sym("adr-lbl"), int64_t{16}, ".Lh"),
+          sexp(al_sym("stp-off"), int64_t{0}, int64_t{16}, int64_t{2}, int64_t{2}),
+          sexp(al_sym("str-x"), int64_t{2}, int64_t{28}, int64_t{208}),
+          sexp(al_sym("bl"), "rt_b_car"),
+          sexp(al_sym("ldr-x"), int64_t{16}, int64_t{28}, int64_t{208}),
+          sexp(al_sym("ldr-x"), int64_t{16}, int64_t{16}, int64_t{0}),
+          sexp(al_sym("str-x"), int64_t{16}, int64_t{28}, int64_t{208}),
+          sexp(al_sym("b"), ".Ld"),
+          sexp(al_sym("lbl"), ".Lh"),
+          sexp(al_sym("ldp-off"), int64_t{20}, int64_t{19}, int64_t{29}, int64_t{-3}),
+          sexp(al_sym("ldp-off"), int64_t{22}, int64_t{21}, int64_t{29}, int64_t{-5}),
+          sexp(al_sym("ldp-off"), int64_t{24}, int64_t{23}, int64_t{29}, int64_t{-7}),
+          sexp(al_sym("ldur-x"), int64_t{25}, int64_t{29}, int64_t{-72}),
+          sexp(al_sym("ldp-d-off"), int64_t{9}, int64_t{8}, int64_t{29}, int64_t{-11}),
+          sexp(al_sym("ldp-d-off"), int64_t{11}, int64_t{10}, int64_t{29}, int64_t{-13}),
+          sexp(al_sym("ldp-d-off"), int64_t{13}, int64_t{12}, int64_t{29}, int64_t{-15}),
+          sexp(al_sym("ldp-d-off"), int64_t{15}, int64_t{14}, int64_t{29}, int64_t{-17}),
+          sexp(al_sym("lbl"), ".Ld"),
+          sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+          sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+          sexp(al_sym("ret"))
         )
       )
     ),
