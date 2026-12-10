@@ -3,8 +3,9 @@
 ;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 5.3, 5.4, 9.1 and 9.4).
 ;;;
 ;;; Pure (--caps none --strict-types). The header is an 8-byte little-endian length N (2 <= N <= 100,000,000)
-;;; followed by N bytes of strict UTF-8 JSON: one object whose `__metadata__` member maps strings to strings and
-;;; whose every other member is a tensor object holding exactly `dtype`, `shape` and `data_offsets`. Offsets are
+;;; followed by N bytes of strict UTF-8 JSON whose first byte is `{`: one object whose `__metadata__` member maps
+;;; strings to strings and whose every other member is a tensor object holding exactly `dtype`, `shape` (rank <= 8)
+;;; and `data_offsets` (exactly 2 integers), both array bounds enforced while scanning. Offsets are
 ;;; relative to the data start 8 + N; sorted by (begin, end) they must tile [0, data length) with no hole and no
 ;;; overlap, and each tensor's byte length must equal its element count times its dtype size (all in 48-bit
 ;;; checked arithmetic). Duplicate keys, unknown fields, signed or fractional numbers, leading zeros and trailing
@@ -21,7 +22,7 @@
           stwritetensor-raw
           st-dtype-size st-numel st-buf-reader st-stream-header st-parse-header st-find-tensor
           st-read-f32 st-write st-write-header-only
-          f32-bytes-to-f16 q8-0-quantize-row q8-0-quantize)
+          f32-bytes-to-f16 q8-0-quantize-row q8-0-quantize q8-0-scales-finite-p)
 
   ;; One tensor of a parsed header: name, dtype string, shape, absolute file offset and byte length.
   (struct StTensor (name str) (dtype str) (shape (list i64)) (offset i64) (nbytes i64))
@@ -159,23 +160,24 @@
        (cons -1 0))
       (t (cons i acc))))
 
-  ;; A JSON array of non-negative integers at i: (position . values), position -1 malformed / -2 too large.
-  (def- parse-uint-array ((s str) (i i64) (n i64)) -> (pair i64 (list i64))
+  ;; A JSON array of at most cap non-negative integers at i: (position . values), position -1 malformed, -2 too
+  ;; large and -3 when a (cap + 1)-th element starts, so an oversized array is refused while it is scanned.
+  (def- parse-uint-array ((s str) (i i64) (n i64) (cap i64)) -> (pair i64 (list i64))
     (if (or (fx>= i n) (not (fx= (byte s i) 91)))
       (cons -1 nil)
       (let ((j (skip-ws s (fx+ i 1) n)))
-        (if (and (fx< j n) (fx= (byte s j) 93)) (cons (fx+ j 1) nil) (uint-array-loop s j n nil)))))
+        (if (and (fx< j n) (fx= (byte s j) 93)) (cons (fx+ j 1) nil) (uint-array-loop s j n cap 0 nil)))))
 
-  ;; Element loop of parse-uint-array.
-  (def- uint-array-loop ((s str) (i i64) (n i64) (acc (list i64))) -> (pair i64 (list i64))
-    (let ((u (parse-uint s i n)))
+  ;; Element loop of parse-uint-array (k elements read so far).
+  (def- uint-array-loop ((s str) (i i64) (n i64) (cap i64) (k i64) (acc (list i64))) -> (pair i64 (list i64))
+    (let ((u (if (fx>= k cap) (cons -3 0) (parse-uint s i n))))
       (if (fx< (car u) 0)
         (cons (car u) nil)
         (let ((j (skip-ws s (car u) n)) (acc1 (cons (cdr u) acc)))
           (cond
             ((fx>= j n) (cons -1 nil))
             ((fx= (byte s j) 93) (cons (fx+ j 1) (reverse acc1)))
-            ((fx= (byte s j) 44) (uint-array-loop s (skip-ws s (fx+ j 1) n) n acc1))
+            ((fx= (byte s j) 44) (uint-array-loop s (skip-ws s (fx+ j 1) n) n cap (fx+ k 1) acc1))
             (t (cons -1 nil)))))))
 
   ;; ---- Header object parsing ----
@@ -230,16 +232,19 @@
          (cons -1 (cons (cat "duplicate safetensors tensor field " (cat (cdr k) (cat " in tensor: " name))) (bad-ent))))
         (t (tensor-field-value s (skip-ws s (fx+ c 1) n) n name tf bit)))))
 
-  ;; Parse one tensor field's value and continue with the next field or the closing brace.
+  ;; Parse one tensor field's value and continue with the next field or the closing brace. The shape array is capped
+  ;; at rank 8 and data_offsets at 2 integers while scanning, before any element count is computed.
   (def- tensor-field-value ((s str) (i i64) (n i64) (name str) (tf TFields) (bit i64)) -> (pair i64 (pair str RawEnt))
     (let* ((sv (if (fx= bit 1) (parse-str s i n) (cons 0 "")))
-           (av (if (fx= bit 1) (cons 0 nil) (parse-uint-array s i n)))
+           (av (if (fx= bit 1) (cons 0 nil) (parse-uint-array s i n (if (fx= bit 2) 8 2))))
            (p (if (fx= bit 1) (car sv) (car av)))
            (tf1 (make-tfields (if (fx= bit 1) (cdr sv) (tfields-dtype tf)) (if (fx= bit 2) (cdr av) (tfields-shape tf))
                               (if (fx= bit 4) (cdr av) (tfields-offs tf)) (fxor (tfields-seen tf) bit)))
            (d (skip-ws s (if (fx< p 0) n p) n)))
       (cond
         ((fx= p -2) (cons -1 (cons (cat "safetensors integer >= 2^48 in tensor: " name) (bad-ent))))
+        ((and (fx= p -3) (fx= bit 2)) (cons -1 (cons (cat "safetensors tensor rank > 8: " name) (bad-ent))))
+        ((fx= p -3) (cons -1 (cons (cat "safetensors data_offsets must hold 2 integers: " name) (bad-ent))))
         ((or (fx< p 0) (fx>= d n)) (cons -1 (cons (cat "malformed safetensors tensor field value in tensor: " name) (bad-ent))))
         ((fx= (byte s d) 44) (tensor-fields s (skip-ws s (fx+ d 1) n) n name tf1))
         ((not (fx= (byte s d) 125)) (cons -1 (cons (cat "malformed safetensors tensor object: " name) (bad-ent))))
@@ -289,13 +294,15 @@
   (def- utf8-ok-p ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n) t (let ((l (utf8-len s i n))) (if (fx= l 0) nil (utf8-ok-p s (fx+ i l) n)))))
 
-  ;; Parse the header JSON text: (ok . (err . (entries . metadata))), entries in key order.
+  ;; Parse the header JSON text: (ok . (err . (entries . metadata))), entries in key order. The safetensors format
+  ;; puts `{` at the first header byte, so leading whitespace is refused.
   (def- parse-json-header ((s str)) -> (pair bool (pair str (pair (list RawEnt) (list (pair str str)))))
-    (let* ((n (len s)) (i (skip-ws s 0 n)))
+    (let ((n (len s)))
       (cond
         ((not (utf8-ok-p s 0 n)) (cons nil (cons "safetensors header is not valid UTF-8" (cons nil nil))))
-        ((or (fx>= i n) (not (fx= (byte s i) 123))) (cons nil (cons "safetensors header must be a JSON object" (cons nil nil))))
-        (t (let* ((j (skip-ws s (fx+ i 1) n))
+        ((or (fx< n 1) (not (fx= (byte s 0) 123)))
+         (cons nil (cons "safetensors header must be a JSON object starting at its first byte" (cons nil nil))))
+        (t (let* ((j (skip-ws s 1 n))
                   (st (if (and (fx< j n) (fx= (byte s j) 125))
                         (make-ps (fx+ j 1) "" nil nil (map))
                         (top-members s j n (make-ps j "" nil nil (map))))))
@@ -339,7 +346,6 @@
              (sz (st-dtype-size (rawent-dtype e))) (ne (st-numel (rawent-shape e))))
         (cond
           ((fx= sz 0) (cons nil (cons (cat "unknown safetensors dtype " (cat (rawent-dtype e) (cat " in tensor: " nm))) nil)))
-          ((fx> (len (rawent-shape e)) 8) (cons nil (cons (cat "safetensors tensor rank > 8: " nm) nil)))
           ((or (fx< en b) (not (fx= b start)))
            (cons nil (cons (cat "safetensors data_offsets overlap, leave a hole or run backwards at tensor: " nm) nil)))
           ((or (fx< ne 0) (not (fx= (ad/mul48 ne sz) (fx- en b))))
@@ -410,16 +416,29 @@
 
   ;; ---- Writer ----
 
-  ;; JSON string literal of s (quotes and backslashes escaped; other bytes copied).
+  ;; JSON string literal of s: quotes, backslashes and every control byte below 0x20 escaped (RFC 8259), other bytes
+  ;; copied, so st-parse-header reads back exactly what st-write wrote.
   (def- json-str ((s str)) -> str
     (cat "\"" (cat (json-esc s 0 (len s) 0 nil) "\"")))
 
+  ;; The escape sequence of byte c, or "" when c is copied verbatim.
+  (def- json-esc-of ((c i64)) -> str
+    (cond ((fx= c 34) "\\\"")
+          ((fx= c 92) "\\\\")
+          ((fx= c 8) "\\b")
+          ((fx= c 9) "\\t")
+          ((fx= c 10) "\\n")
+          ((fx= c 12) "\\f")
+          ((fx= c 13) "\\r")
+          ((fx< c 32) (cat "\\u00" (cat (sub "0123456789abcdef" (fxshr c 4) (fx+ (fxshr c 4) 1)) (sub "0123456789abcdef" (fxand c 15) (fx+ (fxand c 15) 1)))))
+          (t "")))
+
   ;; Escape loop of json-str.
   (def- json-esc ((s str) (i i64) (n i64) (run i64) (acc (list str))) -> str
-    (cond ((fx>= i n) (bytes-concat (reverse (cons (sub s run n) acc))))
-          ((or (fx= (byte s i) 34) (fx= (byte s i) 92))
-           (json-esc s (fx+ i 1) n (fx+ i 1) (cons (cat "\\" (bytes-byte (byte s i))) (cons (sub s run i) acc))))
-          (t (json-esc s (fx+ i 1) n run acc))))
+    (if (fx>= i n)
+      (bytes-concat (reverse (cons (sub s run n) acc)))
+      (let ((e (json-esc-of (byte s i))))
+        (if (equal e "") (json-esc s (fx+ i 1) n run acc) (json-esc s (fx+ i 1) n (fx+ i 1) (cons e (cons (sub s run i) acc)))))))
 
   ;; JSON array of integers.
   (def- json-ints ((xs (list i64))) -> str
@@ -530,6 +549,16 @@
       (let* ((amax (amax32 s off 0 0.0)) (d (rn/r32-div amax 127.0))
              (id (if (f64= d 0.0) 0.0 (rn/r32-div 1.0 d))))
         (q8-blocks s (fx+ off 128) (fx- nb 1) (cons (cat (ad/le16 (rn/f32-to-f16-bits d)) (q8-quants s off 0 id nil)) acc)))))
+
+  ;; True when every block scale of layout-0 Q8_0 bytes is finite binary16: a finite F32 block whose amax / 127
+  ;; exceeds 65,504 narrows to an infinite scale (0x7C00), which the packer must refuse naming the tensor.
+  (def q8-0-scales-finite-p ((q str)) -> bool (q8-scales-loop q 0 (len q)))
+
+  ;; Loop of q8-0-scales-finite-p over 34-byte blocks.
+  (def- q8-scales-loop ((q str) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) t)
+          ((fx= (fxand (ad/u16 q i) 31744) 31744) nil)
+          (t (q8-scales-loop q (fx+ i 34) n))))
 
   ;; Quantize a whole [k, rows] F32 matrix (k a multiple of 32) to layout-0 Q8_0 blocks, row by row.
   (def q8-0-quantize ((s str) (k i64) (rows i64)) -> str

@@ -592,11 +592,54 @@ static int cmd_vision_fault(const char *fault, const char *good) {
     return 0;
 }
 
+/* The FFI hex entry points (ampk_ffi.c exports them for language bindings, outside the public header). */
+extern int32_t ampk_ffi_open(const char *path, uint32_t weights_mode, uint32_t max_ctx, uint32_t threads,
+                             uint64_t memory_ceiling, uint32_t disable_avail);
+extern int32_t ampk_ffi_close(int32_t handle);
+extern int32_t ampk_ffi_image_embed_hex(int32_t handle, const char *hex, int32_t w, int32_t h);
+extern int64_t ampk_ffi_embed_bits(int32_t handle, int32_t idx);
+
+/* vision-ffi PKG NON_VISION_PKG: a rejected ampk_ffi_image_embed_hex (zero, negative or oversized size, NULL,
+ * non-hex, short or long hex) returns -AMPK_ERR_ARG and keeps the previous embedding readable bit for bit; a
+ * non-vision handle returns -AMPK_ERR_UNSUPPORTED before any argument check and exposes no embedding. */
+static int cmd_vision_ffi(const char *pkg, const char *other) {
+    int32_t hv = ampk_ffi_open(pkg, 0u, 0u, 1u, 512ull << 20, 1u), ho = ampk_ffi_open(other, 0u, 0u, 1u, 512ull << 20, 1u);
+    if (hv < 0 || ho < 0) { fprintf(stderr, "[FAIL] vision-ffi: open rc=%d/%d\n", hv, ho); return 1; }
+    int32_t dim = ampk_ffi_image_embed_hex(hv, "112233", 1, 1);
+    int64_t b0 = dim > 0 ? ampk_ffi_embed_bits(hv, 0) : -1, bl = dim > 0 ? ampk_ffi_embed_bits(hv, dim - 1) : -1;
+    static const struct { const char *hex; int32_t w, h; } bad[] = {
+        {"112233", 0, 1}, {"112233", 1, 0}, {"112233", -1, 1}, {"112233", 4097, 1}, {NULL, 1, 1},
+        {"11223g", 1, 1}, {"11223", 1, 1}, {"1122334", 1, 1}, {"112233", 2, 1},
+    };
+    int ok = dim > 0 && b0 >= 0 && bl >= 0;
+    for (size_t i = 0u; ok && i < sizeof(bad) / sizeof(bad[0]); i++) {
+        int32_t rc = ampk_ffi_image_embed_hex(hv, bad[i].hex, bad[i].w, bad[i].h);
+        if (rc != -AMPK_ERR_ARG || ampk_ffi_embed_bits(hv, 0) != b0 || ampk_ffi_embed_bits(hv, dim - 1) != bl) {
+            fprintf(stderr, "[FAIL] vision-ffi ARG case %zu: rc=%d or the previous embedding changed\n", i, rc);
+            ok = 0;
+        }
+    }
+    int32_t u1 = ampk_ffi_image_embed_hex(ho, "112233", 1, 1), u2 = ampk_ffi_image_embed_hex(ho, "112233", 0, 1);
+    int32_t u3 = ampk_ffi_image_embed_hex(ho, NULL, 0, 0);
+    int64_t ub = ampk_ffi_embed_bits(ho, 0);
+    if (ok && (u1 != -AMPK_ERR_UNSUPPORTED || u2 != -AMPK_ERR_UNSUPPORTED || u3 != -AMPK_ERR_UNSUPPORTED || ub != -AMPK_ERR_ARG)) {
+        fprintf(stderr, "[FAIL] vision-ffi wrong kind: rc=%d/%d/%d bits=%lld\n", u1, u2, u3, (long long)ub);
+        ok = 0;
+    }
+    ampk_ffi_close(hv);
+    ampk_ffi_close(ho);
+    if (!ok) return 1;
+    printf("[PASS] vision-ffi: %zu rejected requests -> ARG with the previous embedding intact (bits %08llx), "
+           "non-vision -> UNSUPPORTED before argument checks\n", sizeof(bad) / sizeof(bad[0]), (unsigned long long)b0);
+    return 0;
+}
+
 int main(int argc, char **argv) {
-    if (argc < 2) { fprintf(stderr, "usage: vision_harness <diff-ops|vision-e2e|vision-fault> ...\n"); return 2; }
+    if (argc < 2) { fprintf(stderr, "usage: vision_harness <diff-ops|vision-e2e|vision-fault|vision-ffi> ...\n"); return 2; }
     if (strcmp(argv[1], "diff-ops") == 0 && argc == 3) return cmd_diff_ops(argv[2]);
     if (strcmp(argv[1], "vision-e2e") == 0 && (argc == 4 || argc == 5)) return cmd_vision_e2e(argc, argv);
     if (strcmp(argv[1], "vision-fault") == 0 && argc == 4) return cmd_vision_fault(argv[2], argv[3]);
+    if (strcmp(argv[1], "vision-ffi") == 0 && argc == 4) return cmd_vision_ffi(argv[2], argv[3]);
     fprintf(stderr, "unknown or malformed subcommand\n");
     return 2;
 }

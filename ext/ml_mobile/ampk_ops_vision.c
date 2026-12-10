@@ -385,9 +385,11 @@ int ampk_exec_image_embed(ampk_model *m, const uint8_t *rgb8, size_t len, int32_
     uint64_t extent = (uint64_t)(uint32_t)(h - 1) * (uint32_t)stride + 3ull * (uint32_t)w;
     if ((uint64_t)len < extent) return ampk_set_err(e, AMPK_ERR_ARG, "image buffer shorter than its extent");
 #if defined(__wasm__)
-    const uint8_t *ing = m->wasm_ingress_ptr;
-    if (!ing || rgb8 < ing || (uint64_t)(rgb8 - ing) > m->wasm_ingress_cap ||
-        extent > m->wasm_ingress_cap - (uint64_t)(rgb8 - ing)) {
+    /* Compare addresses as integers: relational comparison or subtraction of pointers into distinct objects
+     * (a caller buffer outside the slab) is undefined in C11 (6.5.8p5, 6.5.6p9). */
+    uintptr_t pa = (uintptr_t)rgb8, pb = (uintptr_t)m->wasm_ingress_ptr;
+    uint64_t cap = m->wasm_ingress_cap;
+    if (pb == 0u || pa < pb || (uint64_t)(pa - pb) > cap || extent > cap - (uint64_t)(pa - pb)) {
         return ampk_set_err(e, AMPK_ERR_ARG, "image span outside the WebAssembly ingress buffer");
     }
 #endif

@@ -47,12 +47,16 @@
           (list (list "ext/ml_mobile/ampk_sample.c" "-Os" "-march=armv8-a")
                 (list "ext/ml_mobile/ampk_tok.c" "-Os" "-march=armv8-a")))))
 
+;; Freestanding AArch64 shared full-mode attention (linked into the speech, vision and full profiles, never text).
+(def- a64-attn-units () -> (list (list str))
+  (list (list "ext/ml_mobile/ampk_ops_full_attn.c" "-O2" "-march=armv8-a")))
+
 ;; Freestanding AArch64 speech & Whisper component (linked into speech and full profiles only).
 (def- a64-speech-units () -> (list (list str))
   (list (list "ext/ml_mobile/ampk_ops_speech.c" "-O2" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_whisper.c" "-Os" "-march=armv8-a")))
 
-;; Freestanding AArch64 vision component (linked into the full profile only).
+;; Freestanding AArch64 vision component (linked into the vision and full profiles only).
 (def- a64-vision-units () -> (list (list str))
   (list (list "ext/ml_mobile/ampk_ops_vision.c" "-O2" "-march=armv8-a")))
 
@@ -77,12 +81,16 @@
           (list (cons "ext/ml_mobile/ampk_sample.c" "-Os")
                 (cons "ext/ml_mobile/ampk_tok.c" "-Os")))))
 
+;; Freestanding wasm32 shared full-mode attention (linked into the speech, vision and full profiles, never text).
+(def- wasm-attn-units () -> (list (pair str str))
+  (list (cons "ext/ml_mobile/ampk_ops_full_attn.c" "-O2")))
+
 ;; Freestanding wasm32 speech & Whisper units (linked into speech and full profiles only).
 (def- wasm-speech-units () -> (list (pair str str))
   (list (cons "ext/ml_mobile/ampk_ops_speech.c" "-O2")
         (cons "ext/ml_mobile/ampk_whisper.c" "-Os")))
 
-;; Freestanding wasm32 vision unit (linked into the full profile only).
+;; Freestanding wasm32 vision unit (linked into the vision and full profiles only).
 (def- wasm-vision-units () -> (list (pair str str))
   (list (cons "ext/ml_mobile/ampk_ops_vision.c" "-O2")))
 
@@ -101,6 +109,10 @@
   (append (wasm-exports)
           (list "--export=ampk_audio_encode" "--export=ampk_vad_step" "--export=ampk_vad_reset")))
 
+;; Exported entry points for standalone vision WebAssembly modules (text plus ampk_image_embed).
+(def- wasm-vision-exports () -> (list str)
+  (append (wasm-exports) (list "--export=ampk_image_embed")))
+
 ;; Exported entry points for full WebAssembly modules (speech plus ampk_image_embed).
 (def- wasm-full-exports () -> (list str)
   (append (wasm-speech-exports) (list "--export=ampk_image_embed")))
@@ -112,6 +124,10 @@
 ;; Additional exports for the shipped WASI speech module (Section 7.11).
 (def- wasi-speech-exports () -> (list str)
   (append (wasm-speech-exports) (list "--export=ampk_wasi_open_fd" "--export=ampk_wasi_load_image_rgb8")))
+
+;; Additional exports for the shipped WASI vision module (Section 7.11).
+(def- wasi-vision-exports () -> (list str)
+  (append (wasm-vision-exports) (list "--export=ampk_wasi_open_fd" "--export=ampk_wasi_load_image_rgb8")))
 
 ;; Additional exports for the shipped WASI full module (Section 7.11).
 (def- wasi-full-exports () -> (list str)
@@ -244,51 +260,67 @@
       (progn (print-err (cat "[FAIL] size_report wasm32 link " (cat out (cat ": " (at l 2))))) -1))))
 
 ;; Section 7.11 real WebAssembly browser (SIMD128 & Relaxed-SIMD + loader) and WASI footprint gates across text
-;; (zero speech or vision bytes), speech (landed W5 speech + Whisper) and full (+ landed W6 vision), every module
-;; measured with nothing reserved.
+;; (zero speech or vision bytes), speech (W5 speech + Whisper), the standalone vision profile (W6 vision, zero speech
+;; bytes) and full, every module measured with nothing reserved; the shared full attention rides speech, vision, full.
 (def- run-wasm-report ((cl str) (wld (? str)) (dir str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (cond
     ((null wld) (print "[SKIP] size_report wasm32: wasm-ld not found (set WASM_LD)") (cons 0 1))
     ((not (target-probe-p cl "wasm32" dir))
      (print "[SKIP] size_report wasm32: clang lacks wasm32 target") (cons 0 1))
-    (t (let* ((all-comps (append (wasm-components) (list (cons "speech-ops-whisper" (wasm-speech-units)) (cons "vision-ops" (wasm-vision-units)))))
+    (t (let* ((all-comps (append (wasm-components) (list (cons "full-attn" (wasm-attn-units)) (cons "speech-ops-whisper" (wasm-speech-units))
+                                                         (cons "vision-ops" (wasm-vision-units)))))
               (fc (report-wasm-comps cl wld all-comps dir 300))
               (base-us (flatten-wasm (wasm-components)))
-              (sp-us (append base-us (wasm-speech-units)))
+              (at-us (append base-us (wasm-attn-units)))
+              (sp-us (append at-us (wasm-speech-units)))
+              (vi-us (append at-us (wasm-vision-units)))
               (fu-us (append sp-us (wasm-vision-units)))
               (rel (cons "ext/ml_mobile/ampk_tier_wasm_relaxed.c" "-O2"))
               (wasi (list (cons "ext/ml_mobile/ampk_wasi.c" "-Os")))
               (szs (wasm-profile-sizes cl wld dir (list (make-wspec base-us nil (wasm-exports) "text_simd128" 200)
                                                          (make-wspec sp-us nil (wasm-speech-exports) "speech_simd128" 400)
+                                                         (make-wspec vi-us nil (wasm-vision-exports) "vision_simd128" 500)
                                                          (make-wspec fu-us nil (wasm-full-exports) "full_simd128" 600)
                                                          (make-wspec (cons rel base-us) t (wasm-exports) "text_relaxed" 240)
                                                          (make-wspec (cons rel sp-us) t (wasm-speech-exports) "speech_relaxed" 440)
+                                                         (make-wspec (cons rel vi-us) t (wasm-vision-exports) "vision_relaxed" 540)
                                                          (make-wspec (cons rel fu-us) t (wasm-full-exports) "full_relaxed" 640)
                                                          (make-wspec (append base-us wasi) nil (wasi-exports) "wasi_text" 280)
                                                          (make-wspec (append sp-us wasi) nil (wasi-speech-exports) "wasi_speech" 480)
+                                                         (make-wspec (append vi-us wasi) nil (wasi-vision-exports) "wasi_vision" 580)
                                                          (make-wspec (append fu-us wasi) nil (wasi-full-exports) "wasi_full" 680))
                                        nil))
               (sz-js (if (sh/file-p "ext/ml_mobile/ampk_wasm_loader.js") (len (read-file "ext/ml_mobile/ampk_wasm_loader.js")) 0)))
          (if (or (fx> fc 0) (fx< (min-list szs 1) 1) (fx= sz-js 0))
            (cons 1 0)
-           (let* ((b (list (fx+ (at-i szs 0) sz-js) (fx+ (at-i szs 1) sz-js) (fx+ (at-i szs 2) sz-js)
-                           (fx+ (at-i szs 3) sz-js) (fx+ (at-i szs 4) sz-js) (fx+ (at-i szs 5) sz-js)
-                           (at-i szs 6) (at-i szs 7) (at-i szs 8)))
-                  (b-dist (fx+ (fx+ (at-i szs 2) (at-i szs 5)) sz-js)))
+           (let* ((b (append (add-each (take-n szs 8) sz-js nil) (drop-n szs 8)))
+                  (b-dist (fx+ (fx+ (at-i szs 3) (at-i szs 7)) sz-js)))
              (if (fx< (max-list b 0) 200000)
                (progn
                  (print (bytes-concat
                           (list "[PASS] size_report wasm32-browser (Section 7.11): simd128 text=" (str (at-i b 0))
-                                " B, speech=" (str (at-i b 1)) " B, full=" (str (at-i b 2)) " B; relaxed text=" (str (at-i b 3))
-                                " B, speech=" (str (at-i b 4)) " B, full=" (str (at-i b 5)) " B (loader=" (str sz-js)
-                                " B, full dist=" (str b-dist) " B)")))
+                                " B, speech=" (str (at-i b 1)) " B, vision=" (str (at-i b 2)) " B, full=" (str (at-i b 3))
+                                " B; relaxed text=" (str (at-i b 4)) " B, speech=" (str (at-i b 5)) " B, vision=" (str (at-i b 6))
+                                " B, full=" (str (at-i b 7)) " B (loader=" (str sz-js) " B, full dist=" (str b-dist) " B)")))
                  (print (bytes-concat
-                          (list "[PASS] size_report wasm32-wasi (Section 7.11): text=" (str (at-i b 6))
-                                " B, speech=" (str (at-i b 7)) " B, full=" (str (at-i b 8)) " B (< 200000)")))
+                          (list "[PASS] size_report wasm32-wasi (Section 7.11): text=" (str (at-i b 8)) " B, speech=" (str (at-i b 9))
+                                " B, vision=" (str (at-i b 10)) " B, full=" (str (at-i b 11)) " B (< 200000)")))
                  (cons 0 0))
                (progn
-                 (print-err (cat "[FAIL] size_report wasm32 profile sizes (simd t/s/f, relaxed t/s/f, wasi t/s/f): " (string-join (map-str b nil) " ")))
+                 (print-err (cat "[FAIL] size_report wasm32 profile sizes (simd t/s/v/f, relaxed t/s/v/f, wasi t/s/v/f): " (string-join (map-str b nil) " ")))
                  (cons 1 0)))))))))
+
+;; The first n elements of a fixnum list.
+(def- take-n ((xs (list i64)) (n i64)) -> (list i64)
+  (if (or (null xs) (fx<= n 0)) nil (cons (car xs) (take-n (cdr xs) (fx- n 1)))))
+
+;; A fixnum list without its first n elements.
+(def- drop-n ((xs (list i64)) (n i64)) -> (list i64)
+  (if (or (null xs) (fx<= n 0)) xs (drop-n (cdr xs) (fx- n 1))))
+
+;; Each element plus k.
+(def- add-each ((xs (list i64)) (k i64) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc) (add-each (cdr xs) k (cons (fx+ (car xs) k) acc))))
 
 ;; One wasm32 profile module: its units, whether it is the relaxed-SIMD build, exports, name and object index.
 (struct WSpec (us (list (pair str str))) (rel bool) (exps (list str)) (name str) (idx i64))
@@ -322,7 +354,8 @@
     ((null lld) (print "[SKIP] size_report linux-aarch64: ld.lld not found (set LLD)") (cons 0 1))
     ((not (target-probe-p cl "aarch64-linux-gnu" dir))
      (print "[SKIP] size_report linux-aarch64: clang lacks aarch64-linux-gnu target") (cons 0 1))
-    (t (let* ((all-comps (append (a64-components) (list (cons "speech-ops-whisper" (a64-speech-units)) (cons "vision-ops" (a64-vision-units)))))
+    (t (let* ((all-comps (append (a64-components) (list (cons "full-attn" (a64-attn-units)) (cons "speech-ops-whisper" (a64-speech-units))
+                                                        (cons "vision-ops" (a64-vision-units)))))
               (f1 (report-a64-comps cl lld all-comps dir 0))
               (hm (measure-hosted-open-pool-ffi cl dir))
               (f2 (if (car hm) 0 1))
@@ -330,26 +363,34 @@
               (hosted-cal (fx/ (fx* (cdr hm) 125) 100))
               (hosted-res (if (fx> hosted-cal 22000) hosted-cal 22000))
               (text-us (flatten-a64 (a64-components)))
-              (speech-us (append text-us (a64-speech-units)))
+              (attn-us (append text-us (a64-attn-units)))
+              (speech-us (append attn-us (a64-speech-units)))
+              (vision-us (append attn-us (a64-vision-units)))
               (full-us (append speech-us (a64-vision-units)))
               (text-objs (compile-a64-units cl text-us dir 100 nil))
               (speech-objs (compile-a64-units cl speech-us dir 150 nil))
               (full-objs (compile-a64-units cl full-us dir 200 nil))
+              (vision-objs (compile-a64-units cl vision-us dir 250 nil))
               (landed-text (if (null text-objs) -1 (link-a64-so lld text-objs (cat dir "/all_text.so"))))
               (landed-speech (if (null speech-objs) -1 (link-a64-so lld speech-objs (cat dir "/all_speech.so"))))
               (landed-full (if (null full-objs) -1 (link-a64-so lld full-objs (cat dir "/all_full.so"))))
+              (landed-vision (if (null vision-objs) -1 (link-a64-so lld vision-objs (cat dir "/all_vision.so"))))
               ;; Honest reserves: measured hosted open+pool+ffi + glue (4K); speech, Whisper and vision are landed and measured.
               (text-tot (fx+ landed-text (fx+ hosted-res 4000)))
               (speech-tot (fx+ landed-speech (fx+ hosted-res 4000)))
+              (vision-tot (fx+ landed-vision (fx+ hosted-res 4000)))
               (full-tot (fx+ landed-full (fx+ hosted-res 4000))))
          (if (and (fx= f1 0) (fx= f2 0) (fx> landed-text 0) (fx> landed-speech 0) (fx> landed-full landed-speech)
-                  (fx< text-tot 200000) (fx< speech-tot 200000) (fx< full-tot 200000))
+                  (fx> landed-vision landed-text) (fx< landed-vision landed-full)
+                  (fx< text-tot 200000) (fx< speech-tot 200000) (fx< vision-tot 200000) (fx< full-tot 200000))
            (progn (print (bytes-concat (list "[PASS] size_report linux-aarch64: text=" (str text-tot) " B (landed=" (str landed-text)
-                                             "), speech=" (str speech-tot) " B (landed=" (str landed-speech) "), full=" (str full-tot)
-                                             " B (landed=" (str landed-full) ", vision=" (str (fx- landed-full landed-speech))
+                                             "), speech=" (str speech-tot) " B (landed=" (str landed-speech) "), vision=" (str vision-tot)
+                                             " B (landed=" (str landed-vision) "), full=" (str full-tot)
+                                             " B (landed=" (str landed-full) ", vision ops=" (str (fx- landed-full landed-speech))
                                              " B; < 200000 incl. hosted+glue reserve)")))
                   (cons 0 sk-sz))
-           (progn (print-err (bytes-concat (list "[FAIL] size_report linux-aarch64: text=" (str text-tot) " speech=" (str speech-tot) " full=" (str full-tot))))
+           (progn (print-err (bytes-concat (list "[FAIL] size_report linux-aarch64: text=" (str text-tot) " speech=" (str speech-tot)
+                                                 " vision=" (str vision-tot) " full=" (str full-tot))))
                   (cons 1 sk-sz)))))))
 
 ;; All C11 runtime source files linked into Apple & Android text profile (zero speech bloat).
@@ -374,7 +415,11 @@
 
 ;; All C11 runtime source files linked into Apple & Android speech profiles.
 (def- shipping-speech-c-units () -> (list (list str))
-  (append (shipping-c-units) (a64-speech-units)))
+  (append (shipping-c-units) (append (a64-attn-units) (a64-speech-units))))
+
+;; All C11 runtime source files linked into Apple & Android standalone vision profiles (zero speech bytes).
+(def- shipping-vision-c-units () -> (list (list str))
+  (append (shipping-c-units) (append (a64-attn-units) (a64-vision-units))))
 
 ;; All C11 runtime source files linked into Apple & Android full profiles (speech + vision).
 (def- shipping-full-c-units () -> (list (list str))
@@ -453,12 +498,13 @@
       (progn (print-err (cat "[FAIL] size_report apple link " (cat exe (cat ": " (at l1 2))))) -1)
       (fx+ (fx- (car (cdr m1)) (car m0)) (fx- (cdr (cdr m1)) (cdr m0))))))
 
-;; Gate one Apple target (`tag`: "macos" or "ios") across text, speech, and full -dead_strip profiles.
+;; Gate one Apple target (`tag`: "macos" or "ios") across text, speech, vision and full -dead_strip profiles.
 (def- gate-apple-target ((cl str) (sz-bin str) (ot-bin str) (st-bin str) (ar-bin str)
                          (tag str) (sdk-flags (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((t-objs (compile-apple-units cl sdk-flags (shipping-c-units) t nil nil dir (cat tag "t") 0 nil))
          (s-objs (compile-apple-units cl sdk-flags (shipping-speech-c-units) nil t nil dir (cat tag "s") 0 nil))
          (f-objs (compile-apple-units cl sdk-flags (shipping-full-c-units) t t t dir (cat tag "f") 0 nil))
+         (v-objs (compile-apple-units cl sdk-flags (shipping-vision-c-units) nil nil t dir (cat tag "v") 0 nil))
          (ap-obj (cat dir (cat "/ampk_apple_" (cat tag ".o"))))
          (mtl-obj (cat dir (cat "/ampk_metal_" (cat tag ".o"))))
          (ca (sh/exec-cmd (cons cl (append sdk-flags
@@ -473,13 +519,17 @@
          (lib-t (cat dir (cat "/libampk_text_" (cat tag ".a"))))
          (lib-s (cat dir (cat "/libampk_speech_" (cat tag ".a"))))
          (lib-f (cat dir (cat "/libampk_full_" (cat tag ".a"))))
+         (lib-v (cat dir (cat "/libampk_vision_" (cat tag ".a"))))
          (ar-t (if (and (not (null t-objs)) (fx= (at cm 0) 0))
                  (sh/exec-cmd (cons ar-bin (append (list "rcs" lib-t ap-obj mtl-obj) t-objs)) "")
                  (vec 1 "" "apple text compile fail")))
          (ar-s (if (and (not (null s-objs)) (fx= (at ar-t 0) 0))
                  (sh/exec-cmd (cons ar-bin (append (list "rcs" lib-s ap-obj) s-objs)) "")
                  (vec 1 "" "apple speech compile fail")))
-         (ar-f (if (and (not (null f-objs)) (fx= (at ar-s 0) 0))
+         (ar-v (if (and (not (null v-objs)) (fx= (at ar-s 0) 0))
+                 (sh/exec-cmd (cons ar-bin (append (list "rcs" lib-v ap-obj) v-objs)) "")
+                 (vec 1 "" "apple vision compile fail")))
+         (ar-f (if (and (not (null f-objs)) (fx= (at ar-v 0) 0))
                  (sh/exec-cmd (cons ar-bin (append (list "rcs" lib-f ap-obj mtl-obj) f-objs)) "")
                  (vec 1 "" "apple full ar fail")))
          (e-empty (cat dir (cat "/gate_empty_" tag)))
@@ -491,6 +541,7 @@
          (m0 (if (fx= (at s0 0) 0) (measure-apple-exe sz-bin ot-bin e-empty) (cons nil (cons -1 -1))))
          (g-text (if (car m0) (link-apple-gate cl sz-bin ot-bin st-bin sdk-flags (list "-DAMPK_GATE_TEXT") lib-t t (cdr m0) (cat dir (cat "/gate_text_" tag))) -1))
          (g-speech (if (car m0) (link-apple-gate cl sz-bin ot-bin st-bin sdk-flags (list "-DAMPK_GATE_SPEECH") lib-s nil (cdr m0) (cat dir (cat "/gate_speech_" tag))) -1))
+         (g-vision (if (car m0) (link-apple-gate cl sz-bin ot-bin st-bin sdk-flags (list "-DAMPK_GATE_VISION") lib-v nil (cdr m0) (cat dir (cat "/gate_vision_" tag))) -1))
          (g-full (if (car m0) (link-apple-gate cl sz-bin ot-bin st-bin sdk-flags nil lib-f t (cdr m0) (cat dir (cat "/gate_full_" tag))) -1))
          (ios-probe-ok
            (if (not (equal tag "ios"))
@@ -504,15 +555,15 @@
                     (nr (if (and (fx= (at lp 0) 0) (not (null nm))) (sh/exec-cmd (list nm pbin) "") (vec 1 "" ""))))
                (and (fx= (at lp 0) 0) (fx= (at nr 0) 0) (s/contains (at nr 1) "ampk_apple_is_ios_on_mac"))))))
     (cond
-      ((not (and (car m0) (fx> g-text 0) (fx> g-speech 0) (fx> g-full 0) ios-probe-ok))
+      ((not (and (car m0) (fx> g-text 0) (fx> g-speech 0) (fx> g-vision 0) (fx> g-full 0) ios-probe-ok))
        (progn (print-err (cat "[FAIL] size_report apple-" (cat tag (cat " build/measure: " (at cm 2))))) 1))
-      ((and (fx< g-text 200000) (fx< g-speech 200000) (fx< g-full 200000))
-       (progn (print (cat "[PASS] size_report apple-" (cat tag
-                          (cat " (-dead_strip): text=" (cat (str g-text) (cat " B, speech=" (cat (str g-speech)
-                               (cat " B, full=" (cat (str g-full) " B (< 200000, every profile landed and measured)")))))))))
+      ((and (fx< g-text 200000) (fx< g-speech 200000) (fx< g-vision 200000) (fx< g-full 200000))
+       (progn (print (bytes-concat (list "[PASS] size_report apple-" tag " (-dead_strip): text=" (str g-text) " B, speech=" (str g-speech)
+                                         " B, vision=" (str g-vision) " B, full=" (str g-full) " B (< 200000, every profile landed and measured)")))
               0))
       (t
-       (progn (print-err (cat "[FAIL] size_report apple-" (cat tag (cat ": text=" (cat (str g-text) (cat " speech=" (cat (str g-speech) (cat " full=" (str g-full)))))))))
+       (progn (print-err (bytes-concat (list "[FAIL] size_report apple-" tag ": text=" (str g-text) " speech=" (str g-speech)
+                                             " vision=" (str g-vision) " full=" (str g-full))))
               1)))))
 
 ;; Run Section 7.11 Apple -dead_strip footprint gates on macOS arm64 AND iOS arm64 (iphoneos SDK); [SKIP] off macOS.
@@ -611,7 +662,7 @@
       (len (read-file so))
       (progn (print-err (cat "[FAIL] size_report android-arm64 " (cat so (cat ": " (at lk 2))))) -1))))
 
-;; Run Section 7.11 Android NDK stripped libampk.so (+ ampk_jni.c, 16 KiB aligned) gate across text, speech, full.
+;; Run Section 7.11 Android NDK stripped libampk.so (+ ampk_jni.c, 16 KiB aligned) gate across text, speech, vision, full.
 (def- run-android-report ((dir str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (let ((acc-cc (find-ndk-bin "aarch64-linux-android35-clang"))
         (strip-bin (find-ndk-bin "llvm-strip"))
@@ -623,6 +674,7 @@
       (t (let* ((t-objs (compile-android-units acc-cc (shipping-c-units) dir 0 nil))
                 (s-objs (compile-android-units acc-cc (shipping-speech-c-units) dir 40 nil))
                 (f-objs (compile-android-units acc-cc (shipping-full-c-units) dir 80 nil))
+                (v-objs (compile-android-units acc-cc (shipping-vision-c-units) dir 120 nil))
                 (jni-obj (cat dir "/ampk_jni.o"))
                 (cj (sh/exec-cmd (cons acc-cc (append (base-flags)
                                                       (list "-mcpu=generic" "-march=armv8-a" "-Os" "-fPIC"
@@ -631,13 +683,14 @@
                 (sz-t (if (fx= (at cj 0) 0) (link-android-so acc-cc strip-bin ro-bin jni-obj t-objs (cat dir "/libampk_text.so")) -1))
                 (sz-s (if (fx= (at cj 0) 0) (link-android-so acc-cc strip-bin ro-bin jni-obj s-objs (cat dir "/libampk_speech.so")) -1))
                 ;; The full Android profile links the landed W6 vision unit too (no Metal on Android).
-                (sz-f (if (fx= (at cj 0) 0) (link-android-so acc-cc strip-bin ro-bin jni-obj f-objs (cat dir "/libampk_full.so")) -1)))
-           (if (and (fx> sz-t 0) (fx> sz-s 0) (fx> sz-f 0) (fx< sz-t 200000) (fx< sz-s 200000) (fx< sz-f 200000))
-             (progn (print (cat "[PASS] size_report android-arm64 (libampk.so + JNI, all LOAD >= 16KiB): text="
-                                (cat (str sz-t) (cat " B, speech=" (cat (str sz-s) (cat " B, full=" (cat (str sz-f) " B (< 200000)")))))))
+                (sz-f (if (fx= (at cj 0) 0) (link-android-so acc-cc strip-bin ro-bin jni-obj f-objs (cat dir "/libampk_full.so")) -1))
+                (sz-v (if (fx= (at cj 0) 0) (link-android-so acc-cc strip-bin ro-bin jni-obj v-objs (cat dir "/libampk_vision.so")) -1)))
+           (if (and (fx> sz-t 0) (fx> sz-s 0) (fx> sz-v 0) (fx> sz-f 0) (fx< sz-t 200000) (fx< sz-s 200000) (fx< sz-v 200000) (fx< sz-f 200000))
+             (progn (print (bytes-concat (list "[PASS] size_report android-arm64 (libampk.so + JNI, all LOAD >= 16KiB): text=" (str sz-t)
+                                               " B, speech=" (str sz-s) " B, vision=" (str sz-v) " B, full=" (str sz-f) " B (< 200000)")))
                     (cons 0 0))
-             (progn (print-err (cat "[FAIL] size_report android-arm64: text=" (cat (str sz-t)
-                                    (cat " speech=" (cat (str sz-s) (cat " full=" (str sz-f)))))))
+             (progn (print-err (bytes-concat (list "[FAIL] size_report android-arm64: text=" (str sz-t) " speech=" (str sz-s)
+                                                   " vision=" (str sz-v) " full=" (str sz-f))))
                     (cons 1 0))))))))
 
 ;; Parse CLI args (only optional `--check` allowed).

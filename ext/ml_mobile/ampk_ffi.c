@@ -541,35 +541,44 @@ static const uint8_t *ffi_hex_row(void *ctx, uint32_t y, uint8_t *scratch) {
     return scratch;
 }
 
+/* Validate an image-embed request before anything changes (Section 7.2): a non-vision model is
+ * AMPK_ERR_UNSUPPORTED, then the size, the hex digits and the exact length are AMPK_ERR_ARG. */
+static int32_t ffi_image_precheck(const ampk_model *m, const char *hex, int32_t w, int32_t h) {
+    if (ampk_meta32(&m->pi, AMPK_M_MODEL_KIND) != AMPK_KIND_VISION || m->image_op_count == 0u ||
+        !m->role_ptr[AMPK_ROLE_RGB_IN] || !m->role_ptr[AMPK_ROLE_EMBEDDING_OUT] || m->lay.vis_ws_size == 0u) {
+        return ffi_record_msg(AMPK_ERR_UNSUPPORTED, "model lacks vision IMAGE_ENCODE program");
+    }
+    if (!hex || w < 1 || h < 1 || w > (int32_t)AMPK_VIS_MAX_EDGE || h > (int32_t)AMPK_VIS_MAX_EDGE) {
+        return ffi_record_msg(AMPK_ERR_ARG, "invalid image size or null hex");
+    }
+    uint64_t nch = 6ull * (uint32_t)w * (uint32_t)h;
+    for (uint64_t i = 0u; i < nch; i++) {
+        if (hex_nibble((uint8_t)hex[i]) < 0) return ffi_record_msg(AMPK_ERR_ARG, "invalid or short hex image");
+    }
+    if (hex[nch] != '\0') return ffi_record_msg(AMPK_ERR_ARG, "image hex length mismatch");
+    return AMPK_OK;
+}
+
 /* Embed a tightly packed w x h RGB8 image supplied as 6 * w * h hex chars (validated upfront, exact length);
- * returns the embedding dimension (read it with ampk_ffi_embed_bits) or -err_code < 0. */
+ * returns the embedding dimension (read it with ampk_ffi_embed_bits) or -err_code < 0. A rejected request
+ * (UNSUPPORTED or ARG) keeps the previous embedding readable; only a failure after execution starts, which zeroes
+ * EMBEDDING_OUT, invalidates it. */
 int32_t ampk_ffi_image_embed_hex(int32_t handle, const char *hex, int32_t w, int32_t h) {
     ampk_model *m = NULL;
     int32_t slot = 0;
     int32_t acq = acquire_handle(handle, &m, &slot);
     if (acq != AMPK_OK) return acq;
-    m->ffi_emb_dim = 0;
-    if (!hex || w < 1 || h < 1 || w > (int32_t)AMPK_VIS_MAX_EDGE || h > (int32_t)AMPK_VIS_MAX_EDGE) {
+    int32_t pre = ffi_image_precheck(m, hex, w, h);
+    if (pre != AMPK_OK) {
         release_handle(slot);
-        return ffi_record_msg(AMPK_ERR_ARG, "invalid image size or null hex");
-    }
-    uint64_t nch = 6ull * (uint32_t)w * (uint32_t)h;
-    for (uint64_t i = 0u; i < nch; i++) {
-        if (hex_nibble((uint8_t)hex[i]) < 0) {
-            release_handle(slot);
-            return ffi_record_msg(AMPK_ERR_ARG, "invalid or short hex image");
-        }
-    }
-    if (hex[nch] != '\0') {
-        release_handle(slot);
-        return ffi_record_msg(AMPK_ERR_ARG, "image hex length mismatch");
+        return pre;
     }
     ffi_hex_rows rows = {hex, (uint32_t)w};
     const float *emb = NULL;
     int32_t dim = 0;
     ampk_err e = {0, NULL};
     int rc = ampk_image_embed_rows(m, ffi_hex_row, &rows, w, h, &emb, &dim, &e);
-    if (rc == AMPK_OK) m->ffi_emb_dim = dim;
+    m->ffi_emb_dim = (rc == AMPK_OK) ? dim : 0;
     release_handle(slot);
     if (rc != AMPK_OK) return ffi_record_err(rc, &e);
     ffi_clear_err();

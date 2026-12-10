@@ -118,7 +118,7 @@
 (def- mlm-rt-common-srcs () -> (list str)
   (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c"
         "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
-        "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_speech.c" "ext/ml_mobile/ampk_ops_vision.c"
+        "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c" "ext/ml_mobile/ampk_ops_speech.c" "ext/ml_mobile/ampk_ops_vision.c"
         "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
         "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_sample.c"
         "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c" "ext/ml_mobile/ampk_ffi.c"

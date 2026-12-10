@@ -459,14 +459,10 @@ int ampk_exec_vad_step(ampk_model *m) {
     (void)m;
     return AMPK_ERR_UNSUPPORTED;
 }
-
-__attribute__((weak, noinline))
-int ampk_full_attn(const ampk_model *m, uint32_t v_q, const float *q_fixed, uint32_t v_k, uint32_t v_v,
-                   uint32_t v_out, uint32_t rows, float scale) {
-    (void)m; (void)v_q; (void)q_fixed; (void)v_k; (void)v_v; (void)v_out; (void)rows; (void)scale;
-    return AMPK_ERR_UNSUPPORTED;
-}
 #endif
+/* ampk_full_attn (ampk_ops_full_attn.c) deliberately has no weak fallback: only ampk_ops_speech.c and
+ * ampk_ops_vision.c reference it, so the text profile links 0 bytes of it, and a build linking either without the
+ * shared unit fails at link time rather than reporting AMPK_ERR_UNSUPPORTED from every encoder. */
 
 /* ---- Text & Whisper decoder state machine (Section 7.2), wrapped in ampk_fenv_call ---- */
 
