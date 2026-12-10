@@ -2,9 +2,9 @@ import MediaExtracted
 
 /-
   Formal safety and correctness proofs directly over shipped mobile-media geometry
-  and predictor code extracted by `alien-lean` from `lib/png_geom.aln` and
-  `lib/media_geom.aln` (design `docs/ALIEN-MOBILE-MEDIA-DESIGN.md` Section 8.2
-  and `docs/ALIEN-MOBILE-MEDIA-W5-ADDENDUM.md` Section 8, obligations P1-P8):
+  and predictor code extracted by `alien-lean` from `lib/png_geom.aln`,
+  `lib/media_geom.aln`, `lib/jpeg_enc_geom.aln`, `lib/media_exif_geom.aln`, and
+  `lib/webp_vp8_enc_geom.aln` (obligations P1-P16):
     - P1: PNG filtered scanline byte count (`png-expected-bytes`, plain + Adam7 + error cases)
     - P2: Adam7 pass partition, coordinate round-trip, contiguous scatter bounds,
           strided row-step equivalence, and disjoint pixel-span injectivity
@@ -14,6 +14,10 @@ import MediaExtracted
     - P6: Frame plane byte-span bounds and interval disjointness
     - P7: Alien Q14 reference YUV -> RGB (BT.601/BT.709 x limited/full) within 1 of exact clamped rational ITU specs
     - P8: 3D tetrahedral LUT positions, weights, identity exactness, unclipped affine bound, and premultiply
+    - P9-P11: WebP VP8 macroblock dims, partition end bounds, and ANMF canvas rectangle bounds
+    - P12-P14: JPEG MCU geometry, scan spec, AC step bounds, and encoder DQT/DHT Kraft bounds
+    - P15: EXIF TIFF IFD0 slice/header/entry bounds and D4 dihedral orientation bijection
+    - P16: VP8 lossy WebP encoder dimensions, quality-to-qindex curve, bool-coder step range, and final RIFF caps
 -/
 
 set_option maxRecDepth 4096
@@ -4063,6 +4067,609 @@ theorem p14_jpeg_enc_huff_kraft_ok_sound
     omega
 
 -- ===========================================================================
+-- P15: EXIF TIFF IFD0 bounds and D4 dihedral orientation geometry
+-- ===========================================================================
+
+theorem p15_exif_tiff_slice_safe (buf_len off slen : Int)
+    (hb0 : -1152921504606846976 ≤ buf_len) (hb1 : buf_len < 1152921504606846976)
+    (ho0 : -1152921504606846976 ≤ off) (ho1 : off < 1152921504606846976)
+    (hl0 : -1152921504606846976 ≤ slen) (hl1 : slen < 1152921504606846976) :
+    media_exif_geom_exif_tiff_slice_ok_typed buf_len off slen = true ↔
+      (0 ≤ buf_len ∧ 0 ≤ off ∧ off ≤ buf_len ∧ 8 ≤ slen ∧ off + slen ≤ buf_len) := by
+  unfold media_exif_geom_exif_tiff_slice_ok_typed
+  rw [wrap_id buf_len hb0 hb1, wrap_id off ho0 ho1, wrap_id slen hl0 hl1, wrap_c 0, wrap_c 8]
+  constructor
+  · intro h
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    rcases h with ⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩
+    rw [sub_id buf_len off hb0 hb1 ho0 ho1 (by omega) (by omega),
+        wrap_id (buf_len - off) (by omega) (by omega)] at h5
+    omega
+  · intro ⟨h1, h2, h3, h4, h5⟩
+    rw [sub_id buf_len off hb0 hb1 ho0 ho1 (by omega) (by omega),
+        wrap_id (buf_len - off) (by omega) (by omega)]
+    simp only [Bool.and_eq_true, decide_eq_true_eq]
+    omega
+
+theorem p15_exif_ifd_hdr_safe (buf_len off eff_len ifd0_off : Int)
+    (hb0 : -1152921504606846976 ≤ buf_len) (hb1 : buf_len < 1152921504606846976)
+    (ho0 : -1152921504606846976 ≤ off) (ho1 : off < 1152921504606846976)
+    (he0 : -1152921504606846976 ≤ eff_len) (he1 : eff_len < 1152921504606846976)
+    (hi0 : -1152921504606846976 ≤ ifd0_off) (hi1 : ifd0_off < 1152921504606846976) :
+    media_exif_geom_exif_ifd_hdr_ok_typed buf_len off eff_len ifd0_off = true →
+      (0 ≤ off ∧ 8 ≤ eff_len ∧ eff_len ≤ 65536 ∧ off + eff_len ≤ buf_len ∧
+       8 ≤ ifd0_off ∧ ifd0_off + 2 ≤ eff_len ∧ off + ifd0_off + 2 ≤ buf_len) := by
+  intro h
+  unfold media_exif_geom_exif_ifd_hdr_ok_typed at h
+  rw [wrap_id buf_len hb0 hb1, wrap_id off ho0 ho1, wrap_id eff_len he0 he1, wrap_id ifd0_off hi0 hi1,
+      wrap_c 0, wrap_c 8, wrap_c 65536] at h
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+  rcases h with ⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩
+  rw [sub_id buf_len off hb0 hb1 ho0 ho1 (by omega) (by omega),
+      wrap_id (buf_len - off) (by omega) (by omega)] at h6
+  rw [sub_id eff_len 2 he0 he1 (by decide) (by decide) (by omega) (by omega),
+      wrap_id (eff_len - 2) (by omega) (by omega)] at h8
+  omega
+
+theorem p15_exif_ifd_entries_safe (buf_len off eff_len ifd0_off count i : Int)
+    (hb0 : -1152921504606846976 ≤ buf_len) (hb1 : buf_len < 1152921504606846976)
+    (ho0 : -1152921504606846976 ≤ off) (ho1 : off < 1152921504606846976)
+    (he0 : -1152921504606846976 ≤ eff_len) (he1 : eff_len < 1152921504606846976)
+    (hi0 : -1152921504606846976 ≤ ifd0_off) (hi1 : ifd0_off < 1152921504606846976)
+    (hc0 : -1152921504606846976 ≤ count) (hc1 : count < 1152921504606846976) :
+    media_exif_geom_exif_ifd_entries_ok_typed buf_len off eff_len ifd0_off count = true →
+      (0 ≤ count ∧ count ≤ 256 ∧
+       ifd0_off + 2 + 12 * count + 4 ≤ eff_len ∧
+       off + ifd0_off + 2 + 12 * count + 4 ≤ buf_len ∧
+       (0 ≤ i → i < count →
+         off ≤ off + ifd0_off + 2 + 12 * i ∧
+         off + ifd0_off + 2 + 12 * i + 12 ≤ off + eff_len ∧
+         off + ifd0_off + 2 + 12 * i + 12 ≤ buf_len)) := by
+  intro h
+  unfold media_exif_geom_exif_ifd_entries_ok_typed at h
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+  rcases h with ⟨⟨⟨hhdr, hc_ge⟩, hc_le⟩, hfit⟩
+  have hh := p15_exif_ifd_hdr_safe buf_len off eff_len ifd0_off hb0 hb1 ho0 ho1 he0 he1 hi0 hi1 hhdr
+  rw [wrap_id count hc0 hc1, wrap_c 0] at hc_ge
+  rw [wrap_id count hc0 hc1, wrap_c 256] at hc_le
+  rw [add_id ifd0_off 6 hi0 hi1 (by decide) (by decide) (by omega) (by omega),
+      mul_id 12 count (by decide) (by decide) hc0 hc1 (by omega) (by omega),
+      add_id (ifd0_off + 6) (12 * count) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      wrap_id (ifd0_off + 6 + 12 * count) (by omega) (by omega),
+      wrap_id eff_len he0 he1] at hfit
+  refine ⟨by omega, by omega, by omega, by omega, fun hi_ge hi_lt => ?_⟩
+  omega
+
+theorem p15_d4_dst_dims_preserve_pixels (w h o : Int)
+    (hw0 : 1 ≤ w) (hw1 : w < 1152921504606846976)
+    (hh0 : 1 ≤ h) (hh1 : h < 1152921504606846976)
+    (ho0 : 1 ≤ o) (ho1 : o ≤ 8) :
+    let dw := media_exif_geom_d4_dst_w_typed w h o
+    let dh := media_exif_geom_d4_dst_h_typed w h o
+    1 ≤ dw ∧ 1 ≤ dh ∧ dw * dh = w * h ∧
+    (o ≤ 4 → dw = w ∧ dh = h) ∧
+    (5 ≤ o → dw = h ∧ dh = w) := by
+  dsimp only []
+  have _ := hw1; have _ := hh1
+  unfold media_exif_geom_d4_dst_w_typed media_exif_geom_d4_dst_h_typed
+  rw [wrap_id o (by omega) (by omega), wrap_c 5, wrap_c 8]
+  by_cases h5 : 5 ≤ o
+  · have hcond : ((decide (o ≥ 5) && decide (o ≤ 8)) = true) := by
+      simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
+    rw [dite_eq_left hcond, dite_eq_left hcond]
+    exact ⟨hh0, hw0, Int.mul_comm h w, fun h4 => by omega, fun _ => ⟨rfl, rfl⟩⟩
+  · have hcond : ¬((decide (o ≥ 5) && decide (o ≤ 8)) = true) := by
+      simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
+    rw [dite_eq_right hcond, dite_eq_right hcond]
+    exact ⟨hw0, hh0, rfl, fun _ => ⟨rfl, rfl⟩, fun h5' => by omega⟩
+
+private theorem d4_map_x_cases (w h dx dy : Int) :
+    media_exif_geom_d4_map_x_typed w h 1 dx dy = dx ∧
+    media_exif_geom_d4_map_x_typed w h 2 dx dy = aFxSubInt (aFxSubInt w 1) dx ∧
+    media_exif_geom_d4_map_x_typed w h 3 dx dy = aFxSubInt (aFxSubInt w 1) dx ∧
+    media_exif_geom_d4_map_x_typed w h 4 dx dy = dx ∧
+    media_exif_geom_d4_map_x_typed w h 5 dx dy = dy ∧
+    media_exif_geom_d4_map_x_typed w h 6 dx dy = dy ∧
+    media_exif_geom_d4_map_x_typed w h 7 dx dy = aFxSubInt (aFxSubInt w 1) dy ∧
+    media_exif_geom_d4_map_x_typed w h 8 dx dy = aFxSubInt (aFxSubInt w 1) dy := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · unfold media_exif_geom_d4_map_x_typed; rw [wrap_c 1, wrap_c 2, wrap_c 3, wrap_c 5, wrap_c 6, wrap_c 7, wrap_c 8]; rfl
+  · unfold media_exif_geom_d4_map_x_typed; rw [wrap_c 2, wrap_c 3]; rfl
+  · unfold media_exif_geom_d4_map_x_typed; rw [wrap_c 2, wrap_c 3]; rfl
+  · unfold media_exif_geom_d4_map_x_typed; rw [wrap_c 4, wrap_c 2, wrap_c 3, wrap_c 5, wrap_c 6, wrap_c 7, wrap_c 8]; rfl
+  · unfold media_exif_geom_d4_map_x_typed; rw [wrap_c 5, wrap_c 2, wrap_c 3, wrap_c 6]; rfl
+  · unfold media_exif_geom_d4_map_x_typed; rw [wrap_c 6, wrap_c 2, wrap_c 3, wrap_c 5]; rfl
+  · unfold media_exif_geom_d4_map_x_typed; rw [wrap_c 7, wrap_c 2, wrap_c 3, wrap_c 5, wrap_c 6, wrap_c 8]; rfl
+  · unfold media_exif_geom_d4_map_x_typed; rw [wrap_c 8, wrap_c 2, wrap_c 3, wrap_c 5, wrap_c 6, wrap_c 7]; rfl
+
+private theorem d4_map_y_cases (w h dx dy : Int) :
+    media_exif_geom_d4_map_y_typed w h 1 dx dy = dy ∧
+    media_exif_geom_d4_map_y_typed w h 2 dx dy = dy ∧
+    media_exif_geom_d4_map_y_typed w h 3 dx dy = aFxSubInt (aFxSubInt h 1) dy ∧
+    media_exif_geom_d4_map_y_typed w h 4 dx dy = aFxSubInt (aFxSubInt h 1) dy ∧
+    media_exif_geom_d4_map_y_typed w h 5 dx dy = dx ∧
+    media_exif_geom_d4_map_y_typed w h 6 dx dy = aFxSubInt (aFxSubInt h 1) dx ∧
+    media_exif_geom_d4_map_y_typed w h 7 dx dy = aFxSubInt (aFxSubInt h 1) dx ∧
+    media_exif_geom_d4_map_y_typed w h 8 dx dy = dx := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · unfold media_exif_geom_d4_map_y_typed; rw [wrap_c 1, wrap_c 3, wrap_c 4, wrap_c 5, wrap_c 8, wrap_c 6, wrap_c 7]; rfl
+  · unfold media_exif_geom_d4_map_y_typed; rw [wrap_c 2, wrap_c 3, wrap_c 4, wrap_c 5, wrap_c 8, wrap_c 6, wrap_c 7]; rfl
+  · unfold media_exif_geom_d4_map_y_typed; rw [wrap_c 3, wrap_c 4]; rfl
+  · unfold media_exif_geom_d4_map_y_typed; rw [wrap_c 4, wrap_c 3]; rfl
+  · unfold media_exif_geom_d4_map_y_typed; rw [wrap_c 5, wrap_c 3, wrap_c 4, wrap_c 8]; rfl
+  · unfold media_exif_geom_d4_map_y_typed; rw [wrap_c 6, wrap_c 3, wrap_c 4, wrap_c 5, wrap_c 8, wrap_c 7]; rfl
+  · unfold media_exif_geom_d4_map_y_typed; rw [wrap_c 7, wrap_c 3, wrap_c 4, wrap_c 5, wrap_c 8, wrap_c 6]; rfl
+  · unfold media_exif_geom_d4_map_y_typed; rw [wrap_c 8, wrap_c 3, wrap_c 4, wrap_c 5]; rfl
+
+theorem p15_d4_map_in_bounds (w h o dx dy : Int)
+    (hw0 : 1 ≤ w) (hw1 : w < 1152921504606846976)
+    (hh0 : 1 ≤ h) (hh1 : h < 1152921504606846976)
+    (ho0 : 1 ≤ o) (ho1 : o ≤ 8)
+    (hdx0 : 0 ≤ dx) (hdx1 : dx < media_exif_geom_d4_dst_w_typed w h o)
+    (hdy0 : 0 ≤ dy) (hdy1 : dy < media_exif_geom_d4_dst_h_typed w h o) :
+    let sx := media_exif_geom_d4_map_x_typed w h o dx dy
+    let sy := media_exif_geom_d4_map_y_typed w h o dx dy
+    0 ≤ sx ∧ sx < w ∧ 0 ≤ sy ∧ sy < h := by
+  dsimp only []
+  have hd := p15_d4_dst_dims_preserve_pixels w h o hw0 hw1 hh0 hh1 ho0 ho1
+  dsimp only [] at hd
+  have hx := d4_map_x_cases w h dx dy
+  have hy := d4_map_y_cases w h dx dy
+  have hcase : o = 1 ∨ o = 2 ∨ o = 3 ∨ o = 4 ∨ o = 5 ∨ o = 6 ∨ o = 7 ∨ o = 8 := by omega
+  rcases hcase with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  · rw [(hd.2.2.2.1 (by omega)).1] at hdx1; rw [(hd.2.2.2.1 (by omega)).2] at hdy1
+    rw [hx.1, hy.1]; omega
+  · rw [(hd.2.2.2.1 (by omega)).1] at hdx1; rw [(hd.2.2.2.1 (by omega)).2] at hdy1
+    rw [hx.2.1, hy.2.1,
+        sub_id w 1 (by omega) hw1 (by decide) (by decide) (by omega) (by omega),
+        sub_id (w - 1) dx (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    omega
+  · rw [(hd.2.2.2.1 (by omega)).1] at hdx1; rw [(hd.2.2.2.1 (by omega)).2] at hdy1
+    rw [hx.2.2.1, hy.2.2.1,
+        sub_id w 1 (by omega) hw1 (by decide) (by decide) (by omega) (by omega),
+        sub_id (w - 1) dx (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+        sub_id h 1 (by omega) hh1 (by decide) (by decide) (by omega) (by omega),
+        sub_id (h - 1) dy (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    omega
+  · rw [(hd.2.2.2.1 (by omega)).1] at hdx1; rw [(hd.2.2.2.1 (by omega)).2] at hdy1
+    rw [hx.2.2.2.1, hy.2.2.2.1,
+        sub_id h 1 (by omega) hh1 (by decide) (by decide) (by omega) (by omega),
+        sub_id (h - 1) dy (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    omega
+  · rw [(hd.2.2.2.2 (by omega)).1] at hdx1; rw [(hd.2.2.2.2 (by omega)).2] at hdy1
+    rw [hx.2.2.2.2.1, hy.2.2.2.2.1]; omega
+  · rw [(hd.2.2.2.2 (by omega)).1] at hdx1; rw [(hd.2.2.2.2 (by omega)).2] at hdy1
+    rw [hx.2.2.2.2.2.1, hy.2.2.2.2.2.1,
+        sub_id h 1 (by omega) hh1 (by decide) (by decide) (by omega) (by omega),
+        sub_id (h - 1) dx (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    omega
+  · rw [(hd.2.2.2.2 (by omega)).1] at hdx1; rw [(hd.2.2.2.2 (by omega)).2] at hdy1
+    rw [hx.2.2.2.2.2.2.1, hy.2.2.2.2.2.2.1,
+        sub_id w 1 (by omega) hw1 (by decide) (by decide) (by omega) (by omega),
+        sub_id (w - 1) dy (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+        sub_id h 1 (by omega) hh1 (by decide) (by decide) (by omega) (by omega),
+        sub_id (h - 1) dx (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    omega
+  · rw [(hd.2.2.2.2 (by omega)).1] at hdx1; rw [(hd.2.2.2.2 (by omega)).2] at hdy1
+    rw [hx.2.2.2.2.2.2.2, hy.2.2.2.2.2.2.2,
+        sub_id w 1 (by omega) hw1 (by decide) (by decide) (by omega) (by omega),
+        sub_id (w - 1) dy (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    omega
+
+private theorem d4_roundtrip_fwd (w h o dx dy : Int)
+    (hw0 : 1 ≤ w) (hw1 : w < 1152921504606846976)
+    (hh0 : 1 ≤ h) (hh1 : h < 1152921504606846976)
+    (ho0 : 1 ≤ o) (ho1 : o ≤ 8)
+    (hdx0 : 0 ≤ dx) (hdx1 : dx < media_exif_geom_d4_dst_w_typed w h o)
+    (hdy0 : 0 ≤ dy) (hdy1 : dy < media_exif_geom_d4_dst_h_typed w h o) :
+    let dw := media_exif_geom_d4_dst_w_typed w h o
+    let dh := media_exif_geom_d4_dst_h_typed w h o
+    let inv := media_exif_geom_d4_inv_typed o
+    let sx := media_exif_geom_d4_map_x_typed w h o dx dy
+    let sy := media_exif_geom_d4_map_y_typed w h o dx dy
+    media_exif_geom_d4_map_x_typed dw dh inv sx sy = dx ∧
+    media_exif_geom_d4_map_y_typed dw dh inv sx sy = dy := by
+  dsimp only []
+  have hd := p15_d4_dst_dims_preserve_pixels w h o hw0 hw1 hh0 hh1 ho0 ho1
+  dsimp only [] at hd
+  have hcase : o = 1 ∨ o = 2 ∨ o = 3 ∨ o = 4 ∨ o = 5 ∨ o = 6 ∨ o = 7 ∨ o = 8 := by omega
+  rcases hcase with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  · have hdw : media_exif_geom_d4_dst_w_typed w h 1 = w := (hd.2.2.2.1 (by omega)).1
+    have hdh : media_exif_geom_d4_dst_h_typed w h 1 = h := (hd.2.2.2.1 (by omega)).2
+    have hinv : media_exif_geom_d4_inv_typed 1 = 1 := by decide
+    rw [hdw, hdh, hinv, (d4_map_x_cases w h dx dy).1, (d4_map_y_cases w h dx dy).1,
+        (d4_map_x_cases w h dx dy).1, (d4_map_y_cases w h dx dy).1]
+    exact ⟨rfl, rfl⟩
+  · have hdw : media_exif_geom_d4_dst_w_typed w h 2 = w := (hd.2.2.2.1 (by omega)).1
+    have hdh : media_exif_geom_d4_dst_h_typed w h 2 = h := (hd.2.2.2.1 (by omega)).2
+    have hinv : media_exif_geom_d4_inv_typed 2 = 2 := by decide
+    rw [hdw, hdh, hinv]; rw [hdw] at hdx1; rw [hdh] at hdy1
+    rw [(d4_map_x_cases w h dx dy).2.1, (d4_map_y_cases w h dx dy).2.1]
+    rw [sub_id w 1 (by omega) hw1 (by decide) (by decide) (by omega) (by omega),
+        sub_id (w - 1) dx (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    rw [(d4_map_x_cases w h (w - 1 - dx) dy).2.1, (d4_map_y_cases w h (w - 1 - dx) dy).2.1,
+        sub_id w 1 (by omega) hw1 (by decide) (by decide) (by omega) (by omega),
+        sub_id (w - 1) (w - 1 - dx) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    omega
+  · have hdw : media_exif_geom_d4_dst_w_typed w h 3 = w := (hd.2.2.2.1 (by omega)).1
+    have hdh : media_exif_geom_d4_dst_h_typed w h 3 = h := (hd.2.2.2.1 (by omega)).2
+    have hinv : media_exif_geom_d4_inv_typed 3 = 3 := by decide
+    rw [hdw, hdh, hinv]; rw [hdw] at hdx1; rw [hdh] at hdy1
+    rw [(d4_map_x_cases w h dx dy).2.2.1, (d4_map_y_cases w h dx dy).2.2.1]
+    rw [sub_id w 1 (by omega) hw1 (by decide) (by decide) (by omega) (by omega),
+        sub_id (w - 1) dx (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+        sub_id h 1 (by omega) hh1 (by decide) (by decide) (by omega) (by omega),
+        sub_id (h - 1) dy (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    rw [(d4_map_x_cases w h (w - 1 - dx) (h - 1 - dy)).2.2.1, (d4_map_y_cases w h (w - 1 - dx) (h - 1 - dy)).2.2.1,
+        sub_id w 1 (by omega) hw1 (by decide) (by decide) (by omega) (by omega),
+        sub_id (w - 1) (w - 1 - dx) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+        sub_id h 1 (by omega) hh1 (by decide) (by decide) (by omega) (by omega),
+        sub_id (h - 1) (h - 1 - dy) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    omega
+  · have hdw : media_exif_geom_d4_dst_w_typed w h 4 = w := (hd.2.2.2.1 (by omega)).1
+    have hdh : media_exif_geom_d4_dst_h_typed w h 4 = h := (hd.2.2.2.1 (by omega)).2
+    have hinv : media_exif_geom_d4_inv_typed 4 = 4 := by decide
+    rw [hdw, hdh, hinv]; rw [hdw] at hdx1; rw [hdh] at hdy1
+    rw [(d4_map_x_cases w h dx dy).2.2.2.1, (d4_map_y_cases w h dx dy).2.2.2.1]
+    rw [sub_id h 1 (by omega) hh1 (by decide) (by decide) (by omega) (by omega),
+        sub_id (h - 1) dy (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    rw [(d4_map_x_cases w h dx (h - 1 - dy)).2.2.2.1, (d4_map_y_cases w h dx (h - 1 - dy)).2.2.2.1,
+        sub_id h 1 (by omega) hh1 (by decide) (by decide) (by omega) (by omega),
+        sub_id (h - 1) (h - 1 - dy) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    omega
+  · have hdw : media_exif_geom_d4_dst_w_typed w h 5 = h := (hd.2.2.2.2 (by omega)).1
+    have hdh : media_exif_geom_d4_dst_h_typed w h 5 = w := (hd.2.2.2.2 (by omega)).2
+    have hinv : media_exif_geom_d4_inv_typed 5 = 5 := by decide
+    rw [hdw, hdh, hinv, (d4_map_x_cases w h dx dy).2.2.2.2.1, (d4_map_y_cases w h dx dy).2.2.2.2.1,
+        (d4_map_x_cases h w dy dx).2.2.2.2.1, (d4_map_y_cases h w dy dx).2.2.2.2.1]
+    exact ⟨rfl, rfl⟩
+  · have hdw : media_exif_geom_d4_dst_w_typed w h 6 = h := (hd.2.2.2.2 (by omega)).1
+    have hdh : media_exif_geom_d4_dst_h_typed w h 6 = w := (hd.2.2.2.2 (by omega)).2
+    have hinv : media_exif_geom_d4_inv_typed 6 = 8 := by decide
+    rw [hdw, hdh, hinv]; rw [hdw] at hdx1; rw [hdh] at hdy1
+    rw [(d4_map_x_cases w h dx dy).2.2.2.2.2.1, (d4_map_y_cases w h dx dy).2.2.2.2.2.1]
+    rw [sub_id h 1 (by omega) hh1 (by decide) (by decide) (by omega) (by omega),
+        sub_id (h - 1) dx (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    rw [(d4_map_x_cases h w dy (h - 1 - dx)).2.2.2.2.2.2.2, (d4_map_y_cases h w dy (h - 1 - dx)).2.2.2.2.2.2.2,
+        sub_id h 1 (by omega) hh1 (by decide) (by decide) (by omega) (by omega),
+        sub_id (h - 1) (h - 1 - dx) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    omega
+  · have hdw : media_exif_geom_d4_dst_w_typed w h 7 = h := (hd.2.2.2.2 (by omega)).1
+    have hdh : media_exif_geom_d4_dst_h_typed w h 7 = w := (hd.2.2.2.2 (by omega)).2
+    have hinv : media_exif_geom_d4_inv_typed 7 = 7 := by decide
+    rw [hdw, hdh, hinv]; rw [hdw] at hdx1; rw [hdh] at hdy1
+    rw [(d4_map_x_cases w h dx dy).2.2.2.2.2.2.1, (d4_map_y_cases w h dx dy).2.2.2.2.2.2.1]
+    rw [sub_id w 1 (by omega) hw1 (by decide) (by decide) (by omega) (by omega),
+        sub_id (w - 1) dy (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+        sub_id h 1 (by omega) hh1 (by decide) (by decide) (by omega) (by omega),
+        sub_id (h - 1) dx (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    rw [(d4_map_x_cases h w (w - 1 - dy) (h - 1 - dx)).2.2.2.2.2.2.1,
+        (d4_map_y_cases h w (w - 1 - dy) (h - 1 - dx)).2.2.2.2.2.2.1,
+        sub_id h 1 (by omega) hh1 (by decide) (by decide) (by omega) (by omega),
+        sub_id (h - 1) (h - 1 - dx) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+        sub_id w 1 (by omega) hw1 (by decide) (by decide) (by omega) (by omega),
+        sub_id (w - 1) (w - 1 - dy) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    omega
+  · have hdw : media_exif_geom_d4_dst_w_typed w h 8 = h := (hd.2.2.2.2 (by omega)).1
+    have hdh : media_exif_geom_d4_dst_h_typed w h 8 = w := (hd.2.2.2.2 (by omega)).2
+    have hinv : media_exif_geom_d4_inv_typed 8 = 6 := by decide
+    rw [hdw, hdh, hinv]; rw [hdw] at hdx1; rw [hdh] at hdy1
+    rw [(d4_map_x_cases w h dx dy).2.2.2.2.2.2.2, (d4_map_y_cases w h dx dy).2.2.2.2.2.2.2]
+    rw [sub_id w 1 (by omega) hw1 (by decide) (by decide) (by omega) (by omega),
+        sub_id (w - 1) dy (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    rw [(d4_map_x_cases h w (w - 1 - dy) dx).2.2.2.2.2.1, (d4_map_y_cases h w (w - 1 - dy) dx).2.2.2.2.2.1,
+        sub_id w 1 (by omega) hw1 (by decide) (by decide) (by omega) (by omega),
+        sub_id (w - 1) (w - 1 - dy) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    omega
+
+theorem p15_d4_bijection (w h o : Int)
+    (hw0 : 1 ≤ w) (hw1 : w < 1152921504606846976)
+    (hh0 : 1 ≤ h) (hh1 : h < 1152921504606846976)
+    (ho0 : 1 ≤ o) (ho1 : o ≤ 8) :
+    let dw := media_exif_geom_d4_dst_w_typed w h o
+    let dh := media_exif_geom_d4_dst_h_typed w h o
+    let inv := media_exif_geom_d4_inv_typed o
+    1 ≤ inv ∧ inv ≤ 8 ∧
+    media_exif_geom_d4_inv_typed inv = o ∧
+    media_exif_geom_d4_dst_w_typed dw dh inv = w ∧
+    media_exif_geom_d4_dst_h_typed dw dh inv = h ∧
+    (∀ dx dy : Int, 0 ≤ dx → dx < dw → 0 ≤ dy → dy < dh →
+      let sx := media_exif_geom_d4_map_x_typed w h o dx dy
+      let sy := media_exif_geom_d4_map_y_typed w h o dx dy
+      media_exif_geom_d4_map_x_typed dw dh inv sx sy = dx ∧
+      media_exif_geom_d4_map_y_typed dw dh inv sx sy = dy) ∧
+    (∀ sx sy : Int, 0 ≤ sx → sx < w → 0 ≤ sy → sy < h →
+      let dx := media_exif_geom_d4_map_x_typed dw dh inv sx sy
+      let dy := media_exif_geom_d4_map_y_typed dw dh inv sx sy
+      0 ≤ dx ∧ dx < dw ∧ 0 ≤ dy ∧ dy < dh ∧
+      media_exif_geom_d4_map_x_typed w h o dx dy = sx ∧
+      media_exif_geom_d4_map_y_typed w h o dx dy = sy) := by
+  dsimp only []
+  have hinv_props :
+      1 ≤ media_exif_geom_d4_inv_typed o ∧
+      media_exif_geom_d4_inv_typed o ≤ 8 ∧
+      media_exif_geom_d4_inv_typed (media_exif_geom_d4_inv_typed o) = o ∧
+      media_exif_geom_d4_dst_w_typed (media_exif_geom_d4_dst_w_typed w h o)
+        (media_exif_geom_d4_dst_h_typed w h o) (media_exif_geom_d4_inv_typed o) = w ∧
+      media_exif_geom_d4_dst_h_typed (media_exif_geom_d4_dst_w_typed w h o)
+        (media_exif_geom_d4_dst_h_typed w h o) (media_exif_geom_d4_inv_typed o) = h := by
+    have hd := p15_d4_dst_dims_preserve_pixels w h o hw0 hw1 hh0 hh1 ho0 ho1
+    dsimp only [] at hd
+    have hcase : o = 1 ∨ o = 2 ∨ o = 3 ∨ o = 4 ∨ o = 5 ∨ o = 6 ∨ o = 7 ∨ o = 8 := by omega
+    rcases hcase with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+    · have h1 : media_exif_geom_d4_inv_typed 1 = 1 := by decide
+      rw [h1, (hd.2.2.2.1 (by omega)).1, (hd.2.2.2.1 (by omega)).2]
+      exact ⟨by omega, by omega, h1, (hd.2.2.2.1 (by omega)).1, (hd.2.2.2.1 (by omega)).2⟩
+    · have h1 : media_exif_geom_d4_inv_typed 2 = 2 := by decide
+      rw [h1, (hd.2.2.2.1 (by omega)).1, (hd.2.2.2.1 (by omega)).2]
+      exact ⟨by omega, by omega, h1, (hd.2.2.2.1 (by omega)).1, (hd.2.2.2.1 (by omega)).2⟩
+    · have h1 : media_exif_geom_d4_inv_typed 3 = 3 := by decide
+      rw [h1, (hd.2.2.2.1 (by omega)).1, (hd.2.2.2.1 (by omega)).2]
+      exact ⟨by omega, by omega, h1, (hd.2.2.2.1 (by omega)).1, (hd.2.2.2.1 (by omega)).2⟩
+    · have h1 : media_exif_geom_d4_inv_typed 4 = 4 := by decide
+      rw [h1, (hd.2.2.2.1 (by omega)).1, (hd.2.2.2.1 (by omega)).2]
+      exact ⟨by omega, by omega, h1, (hd.2.2.2.1 (by omega)).1, (hd.2.2.2.1 (by omega)).2⟩
+    · have h1 : media_exif_geom_d4_inv_typed 5 = 5 := by decide
+      have hd' := p15_d4_dst_dims_preserve_pixels h w 5 hh0 hh1 hw0 hw1 (by omega) (by omega)
+      dsimp only [] at hd'
+      rw [h1, (hd.2.2.2.2 (by omega)).1, (hd.2.2.2.2 (by omega)).2]
+      exact ⟨by omega, by omega, h1, (hd'.2.2.2.2 (by omega)).1, (hd'.2.2.2.2 (by omega)).2⟩
+    · have h1 : media_exif_geom_d4_inv_typed 6 = 8 := by decide
+      have h2 : media_exif_geom_d4_inv_typed 8 = 6 := by decide
+      have hd' := p15_d4_dst_dims_preserve_pixels h w 8 hh0 hh1 hw0 hw1 (by omega) (by omega)
+      dsimp only [] at hd'
+      rw [h1, (hd.2.2.2.2 (by omega)).1, (hd.2.2.2.2 (by omega)).2]
+      exact ⟨by omega, by omega, h2, (hd'.2.2.2.2 (by omega)).1, (hd'.2.2.2.2 (by omega)).2⟩
+    · have h1 : media_exif_geom_d4_inv_typed 7 = 7 := by decide
+      have hd' := p15_d4_dst_dims_preserve_pixels h w 7 hh0 hh1 hw0 hw1 (by omega) (by omega)
+      dsimp only [] at hd'
+      rw [h1, (hd.2.2.2.2 (by omega)).1, (hd.2.2.2.2 (by omega)).2]
+      exact ⟨by omega, by omega, h1, (hd'.2.2.2.2 (by omega)).1, (hd'.2.2.2.2 (by omega)).2⟩
+    · have h1 : media_exif_geom_d4_inv_typed 8 = 6 := by decide
+      have h2 : media_exif_geom_d4_inv_typed 6 = 8 := by decide
+      have hd' := p15_d4_dst_dims_preserve_pixels h w 6 hh0 hh1 hw0 hw1 (by omega) (by omega)
+      dsimp only [] at hd'
+      rw [h1, (hd.2.2.2.2 (by omega)).1, (hd.2.2.2.2 (by omega)).2]
+      exact ⟨by omega, by omega, h2, (hd'.2.2.2.2 (by omega)).1, (hd'.2.2.2.2 (by omega)).2⟩
+  rcases hinv_props with ⟨hi0, hi1, hinv_inv, hdw_inv, hdh_inv⟩
+  have hdims := p15_d4_dst_dims_preserve_pixels w h o hw0 hw1 hh0 hh1 ho0 ho1
+  dsimp only [] at hdims
+  have hdw_lt : media_exif_geom_d4_dst_w_typed w h o < 1152921504606846976 := by
+    by_cases h5 : 5 ≤ o
+    · rw [(hdims.2.2.2.2 h5).1]; exact hh1
+    · rw [(hdims.2.2.2.1 (by omega)).1]; exact hw1
+  have hdh_lt : media_exif_geom_d4_dst_h_typed w h o < 1152921504606846976 := by
+    by_cases h5 : 5 ≤ o
+    · rw [(hdims.2.2.2.2 h5).2]; exact hw1
+    · rw [(hdims.2.2.2.1 (by omega)).2]; exact hh1
+  refine ⟨hi0, hi1, hinv_inv, hdw_inv, hdh_inv, ?_, ?_⟩
+  · intro dx dy hdx0 hdx1 hdy0 hdy1
+    exact d4_roundtrip_fwd w h o dx dy hw0 hw1 hh0 hh1 ho0 ho1 hdx0 hdx1 hdy0 hdy1
+  · intro sx sy hsx0 hsx1 hsy0 hsy1
+    have hbounds := p15_d4_map_in_bounds
+      (media_exif_geom_d4_dst_w_typed w h o) (media_exif_geom_d4_dst_h_typed w h o)
+      (media_exif_geom_d4_inv_typed o) sx sy
+      hdims.1 hdw_lt hdims.2.1 hdh_lt hi0 hi1 hsx0 (by rw [hdw_inv]; exact hsx1) hsy0 (by rw [hdh_inv]; exact hsy1)
+    have hrev := d4_roundtrip_fwd
+      (media_exif_geom_d4_dst_w_typed w h o) (media_exif_geom_d4_dst_h_typed w h o)
+      (media_exif_geom_d4_inv_typed o) sx sy
+      hdims.1 hdw_lt hdims.2.1 hdh_lt hi0 hi1 hsx0 (by rw [hdw_inv]; exact hsx1) hsy0 (by rw [hdh_inv]; exact hsy1)
+    dsimp only [] at hbounds hrev
+    rw [hdw_inv, hdh_inv, hinv_inv] at hrev
+    exact ⟨hbounds.1, hbounds.2.1, hbounds.2.2.1, hbounds.2.2.2, hrev.1, hrev.2⟩
+
+-- ===========================================================================
+-- P16: VP8 lossy WebP encoder dimensions, quality curve, bool coder, and caps
+-- ===========================================================================
+
+private theorem and_one_nonneg (x : Int) (h0 : 0 ≤ x) (h1 : x < 1152921504606846976) :
+    aFxAndInt x 1 = x % 2 := by
+  unfold aFxAndInt
+  have e1 : (Int.emod 1 aFxModVal).toNat = 1 := by decide
+  rw [e1]
+  have hm : Int.emod x aFxModVal = x := Int.emod_eq_of_lt h0 (by
+    have hmod : aFxModVal = 2305843009213693952 := by decide
+    omega)
+  rw [hm]
+  have hmod2 : (x.toNat &&& 1) = x.toNat % 2 := by
+    have h1eq : (1 : Nat) = 2 ^ 1 - 1 := rfl
+    rw [h1eq, Nat.and_two_pow_sub_one_eq_mod]
+  rw [hmod2]
+  have hof : Int.ofNat (x.toNat % 2) = x % 2 := by
+    have h2 : Int.ofNat (x.toNat % 2) = Int.ofNat x.toNat % 2 := rfl
+    have hxn : Int.ofNat x.toNat = x := Int.toNat_of_nonneg h0
+    rw [h2, hxn]
+  rw [hof]
+  exact wrap_id (x % 2) (by omega) (by omega)
+
+theorem p16_vp8_enc_dims_ok (w h : Int)
+    (hw0 : -1152921504606846976 ≤ w) (hw1 : w < 1152921504606846976)
+    (hh0 : -1152921504606846976 ≤ h) (hh1 : h < 1152921504606846976) :
+    webp_vp8_enc_geom_vp8_enc_dims_ok_typed w h = true ↔
+      (1 ≤ w ∧ w ≤ 16383 ∧ 1 ≤ h ∧ h ≤ 16383) := by
+  unfold webp_vp8_enc_geom_vp8_enc_dims_ok_typed
+  rw [wrap_id w hw0 hw1, wrap_id h hh0 hh1, wrap_c 1, wrap_c 16383]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  omega
+
+private theorem qindex_eval (q : Int) (hq0 : -1152921504606846976 ≤ q) (hq1 : q < 1152921504606846976) :
+    let cq := if q < 0 then 0 else if q > 100 then 100 else q
+    let qi := if cq ≥ 50 then ((100 - cq) * 64) / 50 else 127 - (cq * 63) / 50
+    webp_vp8_enc_geom_vp8_enc_quality_to_qindex (AVal.int q) = AVal.int qi ∧
+    0 ≤ qi ∧ qi ≤ 127 := by
+  intro cq qi
+  have hcq_lo : 0 ≤ cq := by
+    dsimp only [cq]; split
+    · omega
+    · split <;> omega
+  have hcq_hi : cq ≤ 100 := by
+    dsimp only [cq]; split
+    · omega
+    · split <;> omega
+  have hqi_lo : 0 ≤ qi := by dsimp only [qi]; split <;> omega
+  have hqi_hi : qi ≤ 127 := by dsimp only [qi]; split <;> omega
+  refine ⟨?_, hqi_lo, hqi_hi⟩
+  unfold webp_vp8_enc_geom_vp8_enc_quality_to_qindex
+  have hq_fix : aIsFix q = true := isFix_of_bounds q hq0 hq1
+  have hcq_fix : aIsFix cq = true := isFix_of_bounds cq (by omega) (by omega)
+  have hgq : aIn61 (AVal.int q) = true := in61_of_bounds q hq0 hq1
+  simp only [aGuard, hgq, ite_true]
+  have hcq_eval :
+      (if aTruth (aFxLt (AVal.int q) (AVal.int 0)) then AVal.int 0
+       else if aTruth (aFxGt (AVal.int q) (AVal.int 100)) then AVal.int 100 else AVal.int q) = AVal.int cq := by
+    dsimp only [cq]
+    simp only [aFxLt, aFxGt, hq_fix, isFix_c 0, isFix_c 100, Bool.and_self, ite_true, aBool, aTruth]
+    by_cases hlt : q < 0
+    · simp [hlt]
+    · by_cases hgt : q > 100
+      · simp [hlt, hgt]
+      · simp [hlt, hgt]
+  rw [hcq_eval]
+  have h50ne : ((50 : Int) == 0) = false := by decide
+  have hbody :
+      (if aTruth (aFxGe (AVal.int cq) (AVal.int 50)) then
+        aFxDiv (aFxMul (aFxSub (AVal.int 100) (AVal.int cq)) (AVal.int 64)) (AVal.int 50)
+       else
+        aFxSub (AVal.int 127) (aFxDiv (aFxMul (AVal.int cq) (AVal.int 63)) (AVal.int 50))) = AVal.int qi := by
+    dsimp only [qi]
+    simp only [aFxGe, hcq_fix, isFix_c 50, Bool.and_self, ite_true, aBool, aTruth]
+    by_cases h50 : cq ≥ 50
+    · simp only [h50, decide_true, ite_true, aTrue]
+      simp only [aFxSub, isFix_c 100, hcq_fix, Bool.and_self, ite_true]
+      rw [sub_id 100 cq (by decide) (by decide) (by omega) (by omega) (by omega) (by omega)]
+      have hd_fix : aIsFix (100 - cq) = true := isFix_of_bounds _ (by omega) (by omega)
+      simp only [aFxMul, hd_fix, isFix_c 64, Bool.and_self, ite_true]
+      rw [mul_id (100 - cq) 64 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)]
+      have hm_fix : aIsFix ((100 - cq) * 64) = true := isFix_of_bounds _ (by omega) (by omega)
+      simp only [aFxDiv, hm_fix, isFix_c 50, h50ne, Bool.and_self, Bool.not_true, Bool.false_eq_true, ite_false]
+      congr 1
+      rw [Int.fdiv_eq_ediv_of_nonneg _ (by omega)]
+      exact wrap_id (((100 - cq) * 64) / 50) (by omega) (by omega)
+    · simp only [h50, decide_false, Bool.false_eq_true, ite_false]
+      simp only [aFxMul, hcq_fix, isFix_c 63, Bool.and_self, ite_true]
+      rw [mul_id cq 63 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)]
+      have hm_fix : aIsFix (cq * 63) = true := isFix_of_bounds _ (by omega) (by omega)
+      simp only [aFxDiv, hm_fix, isFix_c 50, h50ne, Bool.and_self, Bool.not_true, Bool.false_eq_true, ite_false]
+      rw [Int.fdiv_eq_ediv_of_nonneg _ (by omega), wrap_id ((cq * 63) / 50) (by omega) (by omega)]
+      have hq2_fix : aIsFix ((cq * 63) / 50) = true := isFix_of_bounds _ (by omega) (by omega)
+      simp only [aFxSub, isFix_c 127, hq2_fix, Bool.and_self, ite_true]
+      congr 1
+      exact sub_id 127 ((cq * 63) / 50) (by decide) (by decide) (by omega) (by omega) (by omega) (by omega)
+  rw [hbody]
+  exact ret61_of_bounds qi (by omega) (by omega)
+
+theorem p16_vp8_enc_qindex_range (q : Int)
+    (hq0 : -1152921504606846976 ≤ q) (hq1 : q < 1152921504606846976) :
+    (∃ qi : Int, webp_vp8_enc_geom_vp8_enc_quality_to_qindex (AVal.int q) = AVal.int qi ∧
+      0 ≤ qi ∧ qi ≤ 127) ∧
+    webp_vp8_enc_geom_vp8_enc_quality_to_qindex (AVal.int 100) = AVal.int 0 ∧
+    webp_vp8_enc_geom_vp8_enc_quality_to_qindex (AVal.int 75) = AVal.int 32 ∧
+    webp_vp8_enc_geom_vp8_enc_quality_to_qindex (AVal.int 50) = AVal.int 64 ∧
+    webp_vp8_enc_geom_vp8_enc_quality_to_qindex (AVal.int 0) = AVal.int 127 := by
+  have h := qindex_eval q hq0 hq1
+  refine ⟨⟨_, h.1, h.2.1, h.2.2⟩, ?_, ?_, ?_, ?_⟩
+  · have h100 := (qindex_eval 100 (by decide) (by decide)).1; exact h100
+  · have h75 := (qindex_eval 75 (by decide) (by decide)).1; exact h75
+  · have h50 := (qindex_eval 50 (by decide) (by decide)).1; exact h50
+  · have h0 := (qindex_eval 0 (by decide) (by decide)).1; exact h0
+
+theorem p16_vp8_enc_bool_step_range (rng prob bit : Int)
+    (hr0 : 128 ≤ rng) (hr1 : rng ≤ 255)
+    (hp0 : 1 ≤ prob) (hp1 : prob ≤ 255)
+    (hb0 : -1152921504606846976 ≤ bit) (hb1 : bit < 1152921504606846976) :
+    let sp := webp_vp8_enc_geom_vp8_enc_bool_split_typed rng prob
+    let nr := webp_vp8_enc_geom_vp8_enc_bool_step_range_typed rng prob bit
+    1 ≤ sp ∧ sp < rng ∧
+    1 ≤ nr ∧ nr < rng ∧ nr ≤ 254 ∧
+    (bit = 0 → nr = sp) ∧
+    (bit ≠ 0 → nr = rng - sp) := by
+  dsimp only []
+  have hsp_eq : webp_vp8_enc_geom_vp8_enc_bool_split_typed rng prob = 1 + ((rng - 1) * prob) / 256 := by
+    unfold webp_vp8_enc_geom_vp8_enc_bool_split_typed
+    have hprod_lo : 0 ≤ (rng - 1) * prob := Int.mul_nonneg (by omega) (by omega)
+    have hprod_hi : (rng - 1) * prob ≤ 64770 := by
+      have h1 : (rng - 1) * prob ≤ 254 * prob := Int.mul_le_mul_of_nonneg_right (by omega) (by omega)
+      have h2 : 254 * prob ≤ 254 * 255 := Int.mul_le_mul_of_nonneg_left (by omega) (by omega)
+      omega
+    rw [sub_id rng 1 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        mul_id (rng - 1) prob (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+        shr_id ((rng - 1) * prob) 8 256 hprod_lo (by omega) (by decide) (by decide) (by decide) (by decide),
+        add_id 1 (((rng - 1) * prob) / 256) (by decide) (by decide) (by omega) (by omega) (by omega) (by omega)]
+  have hsp_lo : 1 ≤ webp_vp8_enc_geom_vp8_enc_bool_split_typed rng prob := by
+    rw [hsp_eq]
+    have hprod_lo : 0 ≤ (rng - 1) * prob := Int.mul_nonneg (by omega) (by omega)
+    omega
+  have hsp_hi : webp_vp8_enc_geom_vp8_enc_bool_split_typed rng prob < rng := by
+    rw [hsp_eq]
+    have hmul_le : (rng - 1) * prob ≤ (rng - 1) * 255 := Int.mul_le_mul_of_nonneg_left (by omega) (by omega)
+    omega
+  unfold webp_vp8_enc_geom_vp8_enc_bool_step_range_typed
+  rw [wrap_id bit hb0 hb1, wrap_c 0]
+  by_cases hbit : bit = 0
+  · rw [dite_eq_left hbit]
+    exact ⟨hsp_lo, hsp_hi, hsp_lo, hsp_hi, by omega, fun _ => rfl, fun hne => absurd hbit hne⟩
+  · rw [dite_eq_right hbit]
+    rw [sub_id rng (webp_vp8_enc_geom_vp8_enc_bool_split_typed rng prob)
+        (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    exact ⟨hsp_lo, hsp_hi, by omega, by omega, by omega, fun hz => absurd hz hbit, fun _ => rfl⟩
+
+theorem p16_vp8_enc_final_caps_safe (w h part0_len part1_len max_out : Int)
+    (hw0 : -1152921504606846976 ≤ w) (hw1 : w < 1152921504606846976)
+    (hh0 : -1152921504606846976 ≤ h) (hh1 : h < 1152921504606846976)
+    (hp00 : -1152921504606846976 ≤ part0_len) (hp01 : part0_len < 1152921504606846976)
+    (hp10 : -1152921504606846976 ≤ part1_len) (hp11 : part1_len < 1152921504606846976)
+    (hm0 : -1152921504606846976 ≤ max_out) (hm1 : max_out < 1152921504606846976) :
+    webp_vp8_enc_geom_vp8_enc_final_caps_ok_typed w h part0_len part1_len max_out = true →
+      let payload := 10 + part0_len + part1_len
+      let padded := webp_vp8_enc_geom_vp8_enc_riff_padded_len_typed payload
+      1 ≤ w ∧ w ≤ 16383 ∧ 1 ≤ h ∧ h ≤ 16383 ∧
+      0 ≤ part0_len ∧ part0_len ≤ 524287 ∧
+      0 ≤ part1_len ∧
+      1024 ≤ max_out ∧ max_out ≤ 67108864 ∧
+      padded = payload + payload % 2 ∧
+      padded % 2 = 0 ∧
+      12 + 8 + padded ≤ max_out := by
+  intro hok
+  dsimp only []
+  unfold webp_vp8_enc_geom_vp8_enc_final_caps_ok_typed at hok
+  split at hok
+  · rename_i hpre
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hpre
+    rcases hpre with ⟨⟨⟨⟨⟨⟨hdims, hp0_ge⟩, hp0_le⟩, hp1_ge⟩, hmo_ge⟩, hmo_le⟩, hp1_le⟩
+    have hd := (p16_vp8_enc_dims_ok w h hw0 hw1 hh0 hh1).mp hdims
+    rw [wrap_id part0_len hp00 hp01, wrap_c 0] at hp0_ge
+    rw [wrap_id part0_len hp00 hp01, wrap_c 524287] at hp0_le
+    rw [wrap_id part1_len hp10 hp11, wrap_c 0] at hp1_ge
+    rw [wrap_id max_out hm0 hm1, wrap_c 1024] at hmo_ge
+    rw [wrap_id max_out hm0 hm1, wrap_c 67108864] at hmo_le
+    rw [wrap_id part1_len hp10 hp11, wrap_id max_out hm0 hm1] at hp1_le
+    have hpay_eq : aFxAddInt 10 (aFxAddInt part0_len part1_len) = 10 + part0_len + part1_len := by
+      rw [add_id part0_len part1_len hp00 hp01 hp10 hp11 (by omega) (by omega),
+          add_id 10 (part0_len + part1_len) (by decide) (by decide) (by omega) (by omega) (by omega) (by omega)]
+      omega
+    have hpad_eq :
+        webp_vp8_enc_geom_vp8_enc_riff_padded_len_typed (10 + part0_len + part1_len) =
+        (10 + part0_len + part1_len) + (10 + part0_len + part1_len) % 2 := by
+      unfold webp_vp8_enc_geom_vp8_enc_riff_padded_len_typed
+      rw [wrap_id (10 + part0_len + part1_len) (by omega) (by omega), wrap_c 0]
+      have hnotlt : ¬ (10 + part0_len + part1_len < 0) := by omega
+      simp only [hnotlt, dite_false]
+      rw [and_one_nonneg (10 + part0_len + part1_len) (by omega) (by omega),
+          add_id (10 + part0_len + part1_len) ((10 + part0_len + part1_len) % 2)
+            (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    dsimp only [] at hok
+    rw [hpay_eq, hpad_eq] at hok
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
+    rcases hok with ⟨_, htot⟩
+    rw [add_id 20 ((10 + part0_len + part1_len) + (10 + part0_len + part1_len) % 2)
+          (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+        wrap_id (20 + ((10 + part0_len + part1_len) + (10 + part0_len + part1_len) % 2)) (by omega) (by omega),
+        wrap_id max_out hm0 hm1] at htot
+    rw [hpad_eq]
+    omega
+  · cases hok
+
+-- ===========================================================================
 -- Axiom audits (100% of public theorems; Init-only, 0 sorry, 0 custom axioms)
 -- ===========================================================================
 
@@ -4115,5 +4722,15 @@ theorem p14_jpeg_enc_huff_kraft_ok_sound
 #print axioms p13_jpeg_ac_step_ok_bounds
 #print axioms p14_jpeg_enc_qscale_bounds
 #print axioms p14_jpeg_enc_huff_kraft_ok_sound
+#print axioms p15_exif_tiff_slice_safe
+#print axioms p15_exif_ifd_hdr_safe
+#print axioms p15_exif_ifd_entries_safe
+#print axioms p15_d4_dst_dims_preserve_pixels
+#print axioms p15_d4_map_in_bounds
+#print axioms p15_d4_bijection
+#print axioms p16_vp8_enc_dims_ok
+#print axioms p16_vp8_enc_qindex_range
+#print axioms p16_vp8_enc_bool_step_range
+#print axioms p16_vp8_enc_final_caps_safe
 
 end MediaProofs
