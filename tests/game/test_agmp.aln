@@ -1,0 +1,79 @@
+;;; tests/game/test_agmp.aln -- Pure (--caps none --strict-types) tests for AGMP v1
+;;; AST parser, 64-bit reference oracle (agmp_eval), direct Wasm 1.0 compiler (agmp_compile),
+;;; and independent fail-closed Wasm 1.0 auditor (agmp_audit).
+
+(import result :as r)
+(import game.core :as gcore)
+(import game.agmp_ast :as gast)
+(import game.agmp_eval :as geval)
+(import game.agmp_compile :as gcomp)
+(import game.agmp_audit :as gaud)
+
+(def- make-test-tel () -> f64-vec
+  (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 64 0.0) 0 10.0) 1 1200.0) 4 4.0))
+
+(def- make-test-params () -> f64-vec
+  (f64-vec-set (f64-vec-set (f64-vec-make 64 0.0) 0 265.0) 1 86.0))
+
+(def- test-eval-and-compile () -> i64
+  (let* ((src "(mutate (let ((score (tel 1)) (combo (tel 4))) (set-param 0 (clamp (+ 265.0 (* combo 28.0)) 180.0 460.0)) (set-param 4 (* (sin (* (tel 0) 0.1)) 55.0)) (fx 1 1592448255 180.0 540.0 16.0)))")
+         (tel (make-test-tel))
+         (params (make-test-params)))
+    (match (geval/agmp-eval-source src tel params 9)
+      ((r/Err _) 101)
+      ((r/Ok agov)
+       (cond
+         ((not (fx= (len agov) 560)) 102)
+         ((not (fx= (bytes-u32-at agov 0) 1448036161)) 103)
+         ((not (fx= (bytes-u32-at agov 8) 9)) 104)
+         ((not (fx= (bytes-u16-at agov 12) 0)) 105)
+         ((not (fx= (bytes-u16-at agov 14) 1)) 106)
+         ((not (f64= (bytes-f64-at agov 16) 377.0)) 107)
+         (t
+          (match (gcomp/agmp-compile-source src)
+            ((r/Err _) 108)
+            ((r/Ok wasm)
+             (cond
+               ((fx< (len wasm) 64) 109)
+               ((not (fx= (gaud/agmp-audit-wasm wasm) 0)) 110)
+               (t 0))))))))))
+
+(def- test-audit-rejections () -> i64
+  ;; 1. Corrupt magic -> -7
+  ;; 2. Module containing Import section (id=2) -> -2
+  ;; 3. Bad syntax -> parse None -> compile Err(-2)
+  ;; 4. Unbound variable -> compile Err(-2)
+  (let* (((bad-imp !strbuf) (strbuf-new 24))
+         ((bad-imp !strbuf) (strbuf-push-u32! (strbuf-push-u32! bad-imp 1836278016) 1))
+         ((bad-imp !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! bad-imp 2) 1) 0))
+         ((bad-imp !strbuf) (strbuf-push-u32! (strbuf-push-u32! bad-imp 0) 0))
+         (imp-wasm (strbuf-to-str bad-imp)))
+    (cond
+      ((not (fx= (gaud/agmp-audit-wasm "not-a-wasm-binary-at-all") -7)) 201)
+      ((not (fx= (gaud/agmp-audit-wasm imp-wasm) -2)) 202)
+      ((match (gcomp/agmp-compile-source "(mutate (unknown-op 1 2))") ((r/Err rc) (not (fx= rc -2))) ((r/Ok _) t)) 203)
+      ((match (gcomp/agmp-compile-source "(mutate (+ unbound_x 1.0))") ((r/Err rc) (not (fx= rc -2))) ((r/Ok _) t)) 204)
+      ((match (gcomp/agmp-compile-source "(repeat 9999 1.0)") ((r/Err rc) (not (fx= rc -2))) ((r/Ok _) t)) 205)
+      (t 0))))
+
+(def- test-safe-math-and-repeat () -> i64
+  (let* ((src "(mutate (set-param 2 (/ 10.0 0.0)) (set-param 3 (sqrt -9.0)) (repeat 5 (fx 1 255 10.0 20.0 4.0)))")
+         (tel (make-test-tel))
+         (params (make-test-params)))
+    (match (geval/agmp-eval-source src tel params 3)
+      ((r/Err _) 301)
+      ((r/Ok agov)
+       (cond
+         ((not (fx= (bytes-u16-at agov 14) 5)) 302)
+         ((not (f64= (bytes-f64-at agov 32) 0.0)) 303)
+         ((not (f64= (bytes-f64-at agov 40) 0.0)) 304)
+         (t
+          (match (gcomp/agmp-compile-source src)
+            ((r/Err _) 305)
+            ((r/Ok wasm) (if (fx= (gaud/agmp-audit-wasm wasm) 0) 0 306)))))))))
+
+(def main () -> i64
+  (let ((r1 (test-eval-and-compile)))
+    (if (not (fx= r1 0)) r1
+      (let ((r2 (test-audit-rejections)))
+        (if (not (fx= r2 0)) r2 (test-safe-math-and-repeat))))))
