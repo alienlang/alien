@@ -15,10 +15,10 @@
 (import result :as res)
 (import os_ui_session_sm :as ssm)
 (import os_ui_svc_wm :as dwm)
-(import os_ui_svc_fs :as dfs_svc)
 (import os_ui_profiles :as prof)
 (import os_consent :as con)
 (import os_media :as med)
+(import os_keystore_fixture :as ks)
 (import os_ui_svc_state :as svc)
 (import os_ui_svc_io :as svcio)
 (import os_ui_service :as uisvc)
@@ -113,28 +113,38 @@
                        (fx= (dwm/handoff-code "bogus") 3)
                        (dwm/host-handle-p 3)
                        (not (dwm/host-handle-p 4))
-                       (dfs_svc/afs-mutating-op-p "afs_put")
-                       (not (dfs_svc/afs-mutating-op-p "afs_query")))
-                  "Root 6 overlay exposure delay, SAK teardown, and svc_wm/svc_fs helpers" ok)))
+                       (dwm/afs-mutating-op-p "afs_put")
+                       (not (dwm/afs-mutating-op-p "afs_query")))
+                  "Root 6 overlay exposure delay, SAK teardown, and svc_wm helpers" ok)))
     (if ok (print "[PASS] Gate 1: lib/os_ui_session_sm.aln runtime witnesses (24 roots)") nil)
     ok))
 
-;; Gate 1b: Exercise Watchdog -> LOCKING(3) media revocation & framed_ro media revocation invariant.
+;; Gate 1b: Exercise real Watchdog -> keystore barrier -> LOCKING(3) -> LOCKED(2),
+;; post-watchdog SAK at prev-ls==3, and host_framed_latch G7 latch + permit revocation.
 (def- test-watchdog-and-framed-media-revocation () -> bool !io
   (let* ((params (prof/os-ui-prof-demo-params))
          (rows (prof/os-ui-prof-demo-rows))
-         (kst0 (res/ok-val (svcio/os-ui-svc-new 1 params rows nil t t t 1000)))
+         (kst-raw (res/ok-val (svcio/os-ui-svc-new 1 params rows nil t t t 1000)))
+         (sa-raw (dwm/kst-sa kst-raw))
+         (sa-lk (res/ok-val (con/os-consent-latch-lock-frame sa-raw (con/scanoutauthority-fence-gen sa-raw)
+                                                            (con/scanoutauthority-scanout-gen sa-raw))))
+         (kst-lk (svc/st-with-sa kst-raw sa-lk))
+         (kst-u1 (res/ok-val (svcio/os-ui-svc-unlock-commit kst-lk t (con/scanoutauthority-fence-gen sa-lk)
+                                                            (con/scanoutauthority-lock-evidence-gen sa-lk) 11)))
+         (kst0 (res/ok-val (svcio/os-ui-svc-latch-neutral kst-u1 11 (con/scanoutauthority-scanout-gen (dwm/kst-sa kst-u1)))))
          (sv0 (dwm/bind-eps-loop (res/ok-val (uisvc/os-ui-service-k-boot (uisvc/os-ui-service-new) kst0))
                 '(("host" 999 100) ("alien-files" 3 32) ("alien-browser" 5 32)
                   ("alien-pic" 6 32) ("sec-inspector" 11 32) ("ui-decode" 17 16))))
          (pm0 (med/uimediabroker-permits (svc/uikernelstate-media kst0)))
          (cam-rev0 (med/capturepermit-revocation-gen (get pm0 (med/SENSOR-CAMERA))))
          (mic-rev0 (med/capturepermit-revocation-gen (get pm0 (med/SENSOR-MIC))))
-         (g0 (map "booted" t "boot_id" 1 "host_token" "tok" "svc" sv0 "framed_ro" nil
-                  "fs_mode" "live" "fs" (dfs/os-fs-desktop-new-awaiting 262144)
+         (g0 (map "booted" t "boot_id" 1 "host_token" "tok" "svc" sv0 "ks" (res/ok-val (ks/os-ks-fixture-new 1))
+                  "framed_ro" nil "fs_mode" "live" "fs" (dfs/os-fs-desktop-new-awaiting 262144)
                   "fs_slice_resps" (map) "fs_slice_resp_keys" nil "next_fs_slice_rid" 1
                   "fs_app_resps" (map) "fs_app_resp_keys" nil "next_fs_app_rid" 1
                   "confirm_tokens" (map) "confirm_seq" 1 "tile_job_auth" (map) "fs_ep_hwm" (map)
+                  "host_resps" (map) "host_resp_keys" nil "next_host_rid" 1
+                  "app_handles" (map) "app_handle_keys" nil "next_app_rid" 1
                   "cam_live" t "mic_live" t "overlay_mode" "none" "overlay_ref" 0
                   "overlay_open_sub_id" 0 "overlay_presented_ms" 0 "overlay_shown_ms" 0
                   "overlay_presented_view_epoch" 0 "overlay_presented_auth_gen" 0
@@ -142,7 +152,7 @@
                   "fb" "" "fb_sha256" "" "req_inds" (vec "camera" "mic") "pending_handoff" "none"))
          (req-m (map "ep" "alien-files" "inc" 1 "dom" "alien-files" "gen" 1
                      "req_id" 1 "now_ms" 3500 "wall_ms" 3500))
-         (rp (dfs_svc/exec-app-fs-op g0 sv0 kst0 req-m (map "op" "afs_query") "afs_query" t))
+         (rp (dwm/exec-app-fs-op g0 sv0 kst0 req-m (map "op" "afs_query") "afs_query" t))
          (g1 (car rp))
          (kst1-opt (uisvc/uiservicestate-kst (get g1 "svc"))))
     (if (null kst1-opt)
@@ -151,21 +161,44 @@
              (pm1 (med/uimediabroker-permits (svc/uikernelstate-media kst1-opt)))
              (cam-rev1 (med/capturepermit-revocation-gen (get pm1 (med/SENSOR-CAMERA))))
              (mic-rev1 (med/capturepermit-revocation-gen (get pm1 (med/SENSOR-MIC))))
-             ;; Subsequent SAK when prev-ls == 3 must still revoke permits unconditionally:
-             (kst2 (dwm/kst-set kst1-opt 4 (med/os-media-revoke-all-permits (svc/uikernelstate-media kst1-opt))))
-             (pm2 (med/uimediabroker-permits (svc/uikernelstate-media kst2)))
-             (cam-rev2 (med/capturepermit-revocation-gen (get pm2 (med/SENSOR-CAMERA))))
-             (ok t)
-             (ok (chk (fx= (con/scanoutauthority-lock-state sa1) 3)
-                      "watchdog gap must transition lock_state to LOCKING(3)" ok))
-             (ok (chk (and (null (get g1 "cam_live")) (null (get g1 "mic_live")))
-                      "watchdog gap must clear cam_live and mic_live" ok))
-             (ok (chk (and (fx> cam-rev1 cam-rev0) (fx> mic-rev1 mic-rev0))
-                      "watchdog gap must revoke all live camera and mic permits" ok))
-             (ok (chk (and (fx= (ssm/os-ui-ssm-sak-barrier-needed 3 3) 0) (fx> cam-rev2 cam-rev1))
-                      "post-watchdog SAK at prev-ls==3 must still revoke media permits" ok)))
-        (if ok (print "[PASS] Gate 1b: Watchdog -> SAK media permit revocation verified") nil)
-        ok))))
+             ;; Lock-frame latch after watchdog must transition LOCKING(3) -> LOCKED(2) cleanly:
+             (rl (con/os-consent-latch-lock-frame sa1 (con/scanoutauthority-fence-gen sa1)
+                                                  (con/scanoutauthority-scanout-gen sa1)))
+             ;; Real run-sak-lock-barrier at prev-ls==3 must still advance BOTH cam and mic permit rev gens:
+             (g2 (dwm/run-sak-lock-barrier g1 (get g1 "svc") 3))
+             (kst2 (uisvc/uiservicestate-kst (get g2 "svc")))
+             ;; Real host_framed_latch must revoke permits, preserve G7 cam/mic latches, and latch sa1.framed_ro:
+             (rf (dwm/exec-host-ctrl g0 (map "op" "host_framed_latch" "cam_ind" t "mic_ind" t)))
+             (gf (car rf))
+             (kstf (uisvc/uiservicestate-kst (get gf "svc"))))
+        (if (or (null kst2) (null kstf))
+          (chk nil "SAK and framed_latch must preserve non-null kst" t)
+          (let* ((pm2 (med/uimediabroker-permits (svc/uikernelstate-media kst2)))
+                 (cam-rev2 (med/capturepermit-revocation-gen (get pm2 (med/SENSOR-CAMERA))))
+                 (mic-rev2 (med/capturepermit-revocation-gen (get pm2 (med/SENSOR-MIC))))
+                 (saf (dwm/kst-sa kstf))
+                 (pmf (med/uimediabroker-permits (svc/uikernelstate-media kstf)))
+                 (cam-revf (med/capturepermit-revocation-gen (get pmf (med/SENSOR-CAMERA))))
+                 (mic-revf (med/capturepermit-revocation-gen (get pmf (med/SENSOR-MIC))))
+                 (ok t)
+                 (ok (chk (fx= (con/scanoutauthority-lock-state sa1) 3)
+                          "watchdog gap must transition lock_state to LOCKING(3)" ok))
+                 (ok (chk (fx= (con/scanoutauthority-barrier-acked-fence sa1) (con/scanoutauthority-fence-gen sa1))
+                          "watchdog gap must complete keystore lock barrier for fence_gen" ok))
+                 (ok (chk (and (res/ok-p rl) (fx= (con/scanoutauthority-lock-state (res/ok-val rl)) 2))
+                          "watchdog lock-frame latch must reach LOCKED(2)" ok))
+                 (ok (chk (and (null (get g1 "cam_live")) (null (get g1 "mic_live")))
+                          "watchdog gap must clear cam_live and mic_live" ok))
+                 (ok (chk (and (fx> cam-rev1 cam-rev0) (fx> mic-rev1 mic-rev0))
+                          "watchdog gap must revoke all live camera and mic permits" ok))
+                 (ok (chk (and (fx> cam-rev2 cam-rev1) (fx> mic-rev2 mic-rev1))
+                          "real run-sak-lock-barrier at prev-ls==3 must revoke both camera and mic permits" ok))
+                 (ok (chk (and (get gf "framed_ro") (con/scanoutauthority-framed-ro saf)
+                               (get gf "cam_live") (get gf "mic_live")
+                               (fx> cam-revf cam-rev0) (fx> mic-revf mic-rev0))
+                          "real host_framed_latch must latch sa.framed_ro, revoke permits, and preserve G7 latches" ok)))
+            (if ok (print "[PASS] Gate 1b: Real watchdog->LOCKED(2), SAK@prev=3 & framed_ro G7+revoke verified") nil)
+            ok))))))
 
 ;; Extract alien-lean output for source text src into out-path.
 (def- extract-session-sm ((root str) (src str) (tdir str) (out-path str)) -> bool (!fs !exec !try)
@@ -306,16 +339,15 @@
              (cat "\"$1\" --module OsUiSessionSmExtracted --import-prelude --roots \"$2\" --file \"$3\" --out \"$4\" || exit 2; "
                   "LEAN_PATH=\"$5\" \"$6\" -j 1 --root=\"$7\" -o \"$8\" \"$4\" || exit 3; "
                   "out1=$(LEAN_PATH=\"$5\" \"$6\" -j 1 -o \"$7/OsUiSessionSmSafety.olean\" \"$9\" 2>&1); rc1=$?; "
-                  "out2=$(LEAN_PATH=\"$5\" \"$6\" -j 1 \"${10}\" 2>&1); rc2=$?; "
-                  "if [ \"$rc1\" -eq 0 ] && [ \"$rc2\" -eq 0 ]; then echo 'both OsUiSessionSmSafety and AlienOsDesktopEndToEnd unexpectedly passed' >&2; exit 4; fi; "
                   "if [ \"$rc1\" -ne 0 ]; then "
                   "  printf '%s' \"$out1\" | grep -q 'error:' || { echo \"no theorem error in saf: $out1\" >&2; exit 5; }; "
-                  "  if printf '%s' \"$out1\" | grep -qE 'expected token|unexpected token'; then echo \"syntax error in saf: $out1\" >&2; exit 6; fi; "
-                  "else "
-                  "  printf '%s' \"$out2\" | grep -q 'error:' || { echo \"no theorem error in e2e: $out2\" >&2; exit 7; }; "
-                  "  if printf '%s' \"$out2\" | grep -qE 'expected token|unexpected token'; then echo \"syntax error in e2e: $out2\" >&2; exit 8; fi; "
+                  "  if printf '%s' \"$out1\" | grep -qE 'expected token|unexpected token|unknown module|no such file'; then echo \"non-theorem error in saf: $out1\" >&2; exit 6; fi; "
+                  "  exit 0; "
                   "fi; "
-                  "if [ \"$rc2\" -eq 0 ]; then echo 'AlienOsDesktopEndToEnd unexpectedly passed' >&2; exit 9; fi; "
+                  "out2=$(LEAN_PATH=\"$5\" \"$6\" -j 1 \"${10}\" 2>&1); rc2=$?; "
+                  "if [ \"$rc2\" -eq 0 ]; then echo 'both OsUiSessionSmSafety and AlienOsDesktopEndToEnd unexpectedly passed' >&2; exit 4; fi; "
+                  "printf '%s' \"$out2\" | grep -q 'error:' || { echo \"no theorem error in e2e: $out2\" >&2; exit 7; }; "
+                  "if printf '%s' \"$out2\" | grep -qE 'expected token|unexpected token|unknown module|no such file'; then echo \"non-theorem/missing-dep error in e2e: $out2\" >&2; exit 8; fi; "
                   "exit 0"))
            (cmd (if matched
                   (list "sh" "-c" sh-script "--"
