@@ -1,11 +1,12 @@
 #!/usr/bin/env alien-run
 ;;; tools/scripts/gen-recsys-svgs.aln -- Generates mobile Light/Dark A100 RecSys/Tabular/GBDT/FP8/LN/HSTU SVGs.
 ;;;
-;;; Emits up to 56 responsive Light/Dark panel SVGs under docs/assets/bench/:
+;;; Emits up to 60 responsive Light/Dark panel SVGs under docs/assets/bench/:
 ;;;   - ml-recsys-{1..4} (8, 386x416) from bench/ml/results_a100_recsys.json
 ;;;   - ml-tabular-{1..2} (4, 386x330) from bench/ml/results_a100_tabular.json
 ;;;   - ml-tabular-{3..4} (4, 386x330) from bench/ml/results_a100_recsys_cross.json
 ;;;   - ml-tabular-{5..6} (4, 386x330) from bench/ml/results_a100_gbdt_oblivious.json
+;;;   - ml-tabular-{7..8} (4, 386x330) from bench/ml/results_a100_gbdt_hist_leafwise.json
 ;;;   - ml-recsys-loss-{1..2} (4, 386x330) from bench/ml/results_a100_recsys_loss.json
 ;;;   - ml-recsys-attn-{1..2} (4, 386x330) from bench/ml/results_a100_listwise_attn.json
 ;;;   - ml-recsys-e2e-{1..2} (4, 386x330) from bench/ml/results_a100_recsys_e2e.json
@@ -518,6 +519,49 @@
         (append (bresp/emit-pair bdir "ml-tabular-5" tp5)
                 (bresp/emit-pair bdir "ml-tabular-6" tp6))))))
 
+;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results_a100_gbdt_hist_leafwise.json when present.
+(def- build-gbdt-lw-pairs ((root str) (bdir str)) -> (list (pair str str)) (!fs-ro)
+  (let ((lpath (sh/path-join root "bench/ml/results_a100_gbdt_hist_leafwise.json")))
+    (if (not (sh/file-p lpath))
+      nil
+      (let* ((src "results_a100_gbdt_hist_leafwise.json")
+             (lm (load-cell-map lpath src))
+             (trn-cg (list (pick-cell lm src "lw_train_n100k_f128_b32_l31" "N100K B32 L31" "alien_ms" "pt_cudagraph_ms")
+                           (pick-cell lm src "lw_train_n500k_f128_b32_l31" "N500K B32 L31" "alien_ms" "pt_cudagraph_ms")
+                           (pick-cell lm src "lw_train_n1m_f128_b64_l31" "N1M B64 L31" "alien_ms" "pt_cudagraph_ms")
+                           (pick-cell lm src "lw_train_n5m_f128_b32_l31" "N5M B32 L31" "alien_ms" "pt_cudagraph_ms")))
+             (trn-all-cg (cons (pick-cell lm src "lw_train_n1m_f128_b32_l31" "m" "alien_ms" "pt_cudagraph_ms") trn-cg))
+             (trn-all-eg (list (pick-cell lm src "lw_train_n100k_f128_b32_l31" "a" "alien_ms" "pt_eager_ms")
+                               (pick-cell lm src "lw_train_n500k_f128_b32_l31" "b" "alien_ms" "pt_eager_ms")
+                               (pick-cell lm src "lw_train_n1m_f128_b32_l31" "c" "alien_ms" "pt_eager_ms")
+                               (pick-cell lm src "lw_train_n1m_f128_b64_l31" "d" "alien_ms" "pt_eager_ms")
+                               (pick-cell lm src "lw_train_n5m_f128_b32_l31" "e" "alien_ms" "pt_eager_ms")))
+             (inf-cg (list (pick-cell lm src "lw_infer_n100k_f128_t100_l31" "N100K 100T L31" "alien_us" "pt_cudagraph_us")
+                           (pick-cell lm src "lw_infer_n1m_f128_t100_l31" "N1M 100T L31" "alien_us" "pt_cudagraph_us")))
+             (inf-eg (list (pick-cell lm src "lw_infer_n100k_f128_t100_l31" "a" "alien_us" "pt_eager_us")
+                           (pick-cell lm src "lw_infer_n1m_f128_t100_l31" "b" "alien_us" "pt_eager_us")))
+             (st-cg (rows-stats trn-all-cg 0.0 0.0 0 0 0))
+             (st-eg (rows-stats trn-all-eg 0.0 0.0 0 0 0))
+             (si-cg (rows-stats inf-cg 0.0 0.0 0 0 0))
+             (si-eg (rows-stats inf-eg 0.0 0.0 0 0 0))
+             (leg "Teal: Alien-ML · Amber: PyTorch 2.8 CG")
+             (tp7 (render-panel-u
+                    "A100-40GB: Leaf GBDT Train (ms)"
+                    "Alien-ML 1-CUDA-Graph 31-leaf histogram GBDT training vs PyTorch 2.8 Manual CUDAGraph."
+                    leg "Lower is better (median ms; 5 configs)" "ms" trn-cg
+                    (cat (fmt-x (at st-cg 0)) "-" (fmt-x (at st-cg 1)) " vs PT CG (" (fmt-wtl st-cg) ")")
+                    (cat (fmt-x (at st-eg 0)) "-" (fmt-x (at st-eg 1)) " vs PT Eager (" (fmt-wtl st-eg) ")")
+                    330 44.5))
+             (tp8 (render-panel-h
+                    "A100-40GB: Leaf GBDT Infer (us)"
+                    "Alien-ML 100-tree 31-leaf GBDT inference vs PyTorch 2.8 Manual CUDAGraph."
+                    leg inf-cg
+                    (cat (fmt-x (at si-cg 0)) "-" (fmt-x (at si-cg 1)) " vs PT CG (" (fmt-wtl si-cg) ")")
+                    (cat (fmt-x (at si-eg 0)) "-" (fmt-x (at si-eg 1)) " vs PT Eager (" (fmt-wtl si-eg) ")")
+                    330 44.5)))
+        (append (bresp/emit-pair bdir "ml-tabular-7" tp7)
+                (bresp/emit-pair bdir "ml-tabular-8" tp8))))))
+
 ;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results_a100_recsys_fullstack.json when present.
 (def- build-fullstack-pairs ((root str) (bdir str)) -> (list (pair str str)) (!fs-ro)
   (let ((fpath (sh/path-join root "bench/ml/results_a100_recsys_fullstack.json")))
@@ -844,7 +888,7 @@
                         (append (bresp/emit-pair bdir "ml-recsys-3" p3)
                                 (bresp/emit-pair bdir "ml-recsys-4" p4))))))))
 
-;; Reads A100 RecSys/Tabular/GBDT/FP8/LN/HSTU JSONs and writes (or --check verifies) up to 56 SVGs.
+;; Reads A100 RecSys/Tabular/GBDT/FP8/LN/HSTU JSONs and writes (or --check verifies) up to 60 SVGs.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro)
   (let* ((argv (sys-argv))
          (check-p (has-flag-p "--check" argv))
@@ -854,15 +898,16 @@
                         (append (build-tabular-pairs root bdir)
                                 (append (build-cross-pairs root bdir)
                                         (append (build-gbdt-pairs root bdir)
-                                                (append (build-loss-pairs root bdir)
-                                                        (append (build-attn-pairs root bdir)
-                                                                (append (build-e2e-pairs root bdir)
-                                                                        (append (build-emb-pairs root bdir)
-                                                                                (append (build-mmoe-pairs root bdir)
-                                                                                        (append (build-fullstack-pairs root bdir)
-                                                                                                (append (build-fp8-pairs root bdir)
-                                                                                                        (append (build-ln-pairs root bdir)
-                                                                                                                (build-hstu-pairs root bdir))))))))))))))
+                                                (append (build-gbdt-lw-pairs root bdir)
+                                                        (append (build-loss-pairs root bdir)
+                                                                (append (build-attn-pairs root bdir)
+                                                                        (append (build-e2e-pairs root bdir)
+                                                                                (append (build-emb-pairs root bdir)
+                                                                                        (append (build-mmoe-pairs root bdir)
+                                                                                                (append (build-fullstack-pairs root bdir)
+                                                                                                        (append (build-fp8-pairs root bdir)
+                                                                                                                (append (build-ln-pairs root bdir)
+                                                                                                                        (build-hstu-pairs root bdir)))))))))))))))
          (ntot (len pairs)))
     (sync-all! pairs check-p)
     (print (if check-p
