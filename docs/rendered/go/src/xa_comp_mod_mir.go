@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 145 fns, 0 structs | 8 effectful]
+// [Alien pure view (go) | 172 fns, 0 structs | 8 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -817,8 +817,52 @@ func xaCompTmplPieces(lut any, s any, i any, end any, acc any) any {
 	}
 }
 
-// Fast template shard decoder with the same record and feature metadata as the reference decoder.
-func xaCompTmplShard(lut any, text any, shard any, o1 any, o2 any, fpre any) any {
+// Fast two-character base64 dictionary/pool index decoder with inline LUT checks.
+// local
+func xaCompTmplIdx2(lut any, s any, i any) any {
+	a := alAt(lut, alAt(s, i))
+	b := alAt(lut, alAt(s, alWrap((i + 1))))
+	if ((a | b) > 63) {
+		return xaAirM4bTmplCorrupt()
+	} else {
+		return (a | alWrap(alShl(b, 6)))
+	}
+}
+
+// Map each routine name in shard `shard` to its packed start, skipping `*` -O2 variant lines when `o2-p` is nil.
+// local
+func xaCompTmplRecords(lut any, s any, i any, n any, dict any, shard any, o2P any, acc any, acc2 any) any {
+	if (i >= n) {
+		return alCons(acc, acc2)
+	} else {
+		eol := stringFind(s, "\n", i)
+		o2 := (alAt(s, i) == 42)
+		if (alTruthy(o2) && (!alTruthy(o2P))) {
+			if (eol < alWrap((i + 4))) {
+				return xaAirM4bTmplCorrupt()
+			} else {
+				return xaCompTmplRecords(lut, s, alWrap((eol + 1)), n, dict, shard, o2P, acc, acc2)
+			}
+		} else {
+			st := func() any { if alTruthy(o2) { return alWrap((i + 1)) }; return i }()
+			if (eol < alWrap((st + 3))) {
+				return xaAirM4bTmplCorrupt()
+			} else {
+				name := alAt(dict, xaCompTmplIdx2(lut, s, st))
+				start := alWrap((alWrap(alShl(st, 4)) + shard))
+				if alTruthy(o2) {
+					return xaCompTmplRecords(lut, s, alWrap((eol + 1)), n, dict, shard, o2P, acc, alPut(acc2, name, start))
+				} else {
+					return xaCompTmplRecords(lut, s, alWrap((eol + 1)), n, dict, shard, o2P, alPut(acc, name, start), acc2)
+				}
+			}
+		}
+	}
+}
+
+// Fast template shard decoder supporting optional -O2 skipping (`o2-p`) and deferred pool decoding (`lazy-p`).
+// local
+func xaCompTmplShardOpts(lut any, text any, shard any, o1 any, o2 any, fpre any, o2P any, lazyP any) any {
 	n := alLen(text)
 	if (n == 0) {
 		return []any{[]any{text, []any{}, []any{}, -1}, o1, o2, fpre}
@@ -832,26 +876,28 @@ func xaCompTmplShard(lut any, text any, shard any, o1 any, o2 any, fpre any) any
 			r0 := func() any { if (lk < 0) { return alWrap((e2 + 1)) }; return alWrap((stringFind(text, "\n", lk) + 1)) }()
 			dict := xaCompTmplWords(text, 0, e1, nil)
 			features := xaAirM4bTmplReadFpre(text, r0, n, fpre)
-			recs := xaAirM4bTmplRecords(lut, text, alHead(features), n, dict, shard, o1, o2)
-			return []any{
-				[]any{text, dict, xaCompTmplPieces(lut, text, alWrap((e1 + 1)), e2, nil), lk},
-				alHead(recs),
-				alTail(recs),
-				alTail(features),
-			}
+			recs := xaCompTmplRecords(lut, text, alHead(features), n, dict, shard, o2P, o1, o2)
+			pcs := func() any { if alTruthy(lazyP) { return alCons(alWrap((e1 + 1)), e2) }; return xaCompTmplPieces(lut, text, alWrap((e1 + 1)), e2, nil) }()
+			return []any{[]any{text, dict, pcs, lk}, alHead(recs), alTail(recs), alTail(features)}
 		}
 	}
 }
 
-// Parse the shard tables in order with the single-pass decoders, numbering them as the record starts encode them.
-func xaCompTmplIndexLoop(lut any, texts any, shard any, subs any, o1 any, o2 any, fpre any) any {
+// Fast template shard decoder with the same record and feature metadata as the reference decoder.
+func xaCompTmplShard(lut any, text any, shard any, o1 any, o2 any, fpre any) any {
+	return xaCompTmplShardOpts(lut, text, shard, o1, o2, fpre, true, nil)
+}
+
+// Parse shard tables in order using `o2-p` and `lazy-p` flags.
+// local
+func xaCompTmplIndexOpts(lut any, texts any, shard any, subs any, o1 any, o2 any, fpre any, o2P any, lazyP any) any {
 	if (texts == nil) {
 		return []any{xaAirListToVec(reverse(subs)), nil, nil, o1, lut, o2, fpre}
 	} else if (shard >= xaAirM4bTmplMaxShards()) {
 		return xaAirM4bTmplCorrupt()
 	} else {
-		r := xaCompTmplShard(lut, alHead(texts), shard, o1, o2, fpre)
-		return xaCompTmplIndexLoop(
+		r := xaCompTmplShardOpts(lut, alHead(texts), shard, o1, o2, fpre, o2P, lazyP)
+		return xaCompTmplIndexOpts(
 			lut,
 			alTail(texts),
 			alWrap((shard + 1)),
@@ -859,13 +905,20 @@ func xaCompTmplIndexLoop(lut any, texts any, shard any, subs any, o1 any, o2 any
 			nth(1, r),
 			nth(2, r),
 			nth(3, r),
+			o2P,
+			lazyP,
 		)
 	}
 }
 
+// Parse the shard tables in order with the single-pass decoders, numbering them as the record starts encode them.
+func xaCompTmplIndexLoop(lut any, texts any, shard any, subs any, o1 any, o2 any, fpre any) any {
+	return xaCompTmplIndexOpts(lut, texts, shard, subs, o1, o2, fpre, true, nil)
+}
+
 // Fast drop-in replacement for `xa-air-m4b-tmpl-index`, including the computed feature precondition set.
 func xaCompTmplIndex(texts any) any {
-	return xaCompTmplIndexLoop(
+	return xaCompTmplIndexOpts(
 		xaAirM4bTmplLut(255, nil),
 		texts,
 		0,
@@ -873,7 +926,436 @@ func xaCompTmplIndex(texts any) any {
 		map[any]any{},
 		map[any]any{},
 		map[any]any{},
+		true,
+		nil,
 	)
+}
+
+// Lazy template index skipping -O2 variant indexing when `o2-p` is nil and deferring pool decoding until link time.
+func xaCompTmplIndexFast(texts any, o2P any) any {
+	return xaCompTmplIndexOpts(
+		xaAirM4bTmplLut(255, nil),
+		texts,
+		0,
+		nil,
+		map[any]any{},
+		map[any]any{},
+		map[any]any{},
+		o2P,
+		true,
+	)
+}
+
+// Collect `#XX` pool piece indices referenced in one template record `[i, end)` into `need` (or `'all` on malformed token).
+// local
+func xaCompTmplScanRecPieces(lut any, s any, i any, end any, need any) any {
+	if (alEq(need, alSym("all")) || (i >= end)) {
+		return need
+	} else {
+		p := stringFind(s, " #", i)
+		if ((p < 0) || (p >= end)) {
+			return need
+		} else {
+			j := alWrap((p + 4))
+			if ((j <= end) && ((j == end) || (alAt(s, j) == 32))) {
+				a := alAt(lut, alAt(s, alWrap((p + 2))))
+				b := alAt(lut, alAt(s, alWrap((p + 3))))
+				if ((a | b) > 63) {
+					return alSym("all")
+				} else {
+					return xaCompTmplScanRecPieces(lut, s, j, end, alPut(need, (a | alWrap(alShl(b, 6))), true))
+				}
+			} else {
+				return alSym("all")
+			}
+		}
+	}
+}
+
+// Scan all selected routine starts to build `shard -> piece-idx-set` of pool pieces actually referenced by this link.
+// local
+func xaCompTmplScanStartsPieces(starts any, subs any, lut any, needM any) any {
+	if (starts == nil) {
+		return needM
+	} else {
+		st := alHead(starts)
+		sh := (st & 15)
+		sub := alAt(subs, sh)
+		pcs := alAt(sub, 2)
+		if vecp(pcs) {
+			return xaCompTmplScanStartsPieces(alTail(starts), subs, lut, needM)
+		} else {
+			s := alAt(sub, 0)
+			off := alShr(st, 4)
+			end := stringFind(s, "\n", off)
+			cur0 := alGet(needM, sh)
+			cur := func() any { if (cur0 == nil) { return map[any]any{} }; return cur0 }()
+			nxt := xaCompTmplScanRecPieces(lut, s, off, end, cur)
+			return xaCompTmplScanStartsPieces(alTail(starts), subs, lut, alPut(needM, sh, nxt))
+		}
+	}
+}
+
+// Decode only pool pieces whose indices appear in `need` (or all when `need` is `'all`), skipping unused tokens in place.
+// local
+func xaCompTmplPiecesSel(lut any, s any, i any, end any, need any, idx any, acc any) any {
+	if (i >= end) {
+		return xaAirListToVec(reverse(acc))
+	} else if (alEq(need, alSym("all")) || alHas(need, idx)) {
+		r := xaCompTmplRunDirect(lut, s, i, end, 0, nil)
+		return xaCompTmplPiecesSel(
+			lut,
+			s,
+			nth(0, r),
+			end,
+			need,
+			alWrap((idx + 1)),
+			alCons(alCons(nth(1, r), reverse(nth(2, r))), acc),
+		)
+	} else {
+		j := xaCompTmplSkipToSp(s, i, end)
+		return xaCompTmplPiecesSel(lut, s, alWrap((j + 1)), end, need, alWrap((idx + 1)), alCons(nil, acc))
+	}
+}
+
+// Materialize deferred pool vectors across shards `k..n-1`, decoding only pieces needed by `need-m` (or all pieces when `need-m` is `'all`).
+// local
+func xaCompTmplMatSubs(subs any, k any, n any, lut any, needM any, acc any) any {
+	if (k >= n) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		sub := alAt(subs, k)
+		pcs := alAt(sub, 2)
+		if vecp(pcs) {
+			return xaCompTmplMatSubs(subs, alWrap((k + 1)), n, lut, needM, alCons(sub, acc))
+		} else {
+			need := func() any { if alEq(needM, alSym("all")) { return alSym("all") }; return alGet(needM, k) }()
+			pv := func() any { if ((need == nil) || ((!(alEq(need, alSym("all")))) && (alLen(need) == 0))) { return []any{} }; return xaCompTmplPiecesSel(lut, alAt(sub, 0), alHead(pcs), alTail(pcs), need, 0, nil) }()
+			return xaCompTmplMatSubs(
+				subs,
+				alWrap((k + 1)),
+				n,
+				lut,
+				needM,
+				alCons([]any{alAt(sub, 0), alAt(sub, 1), pv, alAt(sub, 3)}, acc),
+			)
+		}
+	}
+}
+
+// Materialize every deferred pool shard eagerly so fallback paths calling `xa-air-m4b-tmpl-code` always see pool vectors.
+// local
+func xaCompTmplMaterializeAll(index any) any {
+	subs := alAt(index, 0)
+	n := alLen(subs)
+	lut := alAt(index, 4)
+	if ((n > 0) && vecp(alAt(alAt(subs, 0), 2))) {
+		return index
+	} else {
+		return []any{
+			xaCompTmplMatSubs(subs, 0, n, lut, alSym("all"), nil),
+			alAt(index, 1),
+			alAt(index, 2),
+			alAt(index, 3),
+			lut,
+			alAt(index, 5),
+			alAt(index, 6),
+		}
+	}
+}
+
+// Materialize only the pool pieces referenced by `starts` into `index`, returning `index` unchanged when already eager.
+func xaCompTmplMaterializePieces(index any, starts any) any {
+	subs := alAt(index, 0)
+	n := alLen(subs)
+	lut := alAt(index, 4)
+	needM := xaCompTmplScanStartsPieces(starts, subs, lut, map[any]any{})
+	if (alLen(needM) == 0) {
+		if ((n > 0) && vecp(alAt(alAt(subs, 0), 2))) {
+			return index
+		} else {
+			return []any{
+				xaCompTmplMatSubs(subs, 0, n, lut, needM, nil),
+				alAt(index, 1),
+				alAt(index, 2),
+				alAt(index, 3),
+				lut,
+				alAt(index, 5),
+				alAt(index, 6),
+			}
+		}
+	} else {
+		return []any{
+			xaCompTmplMatSubs(subs, 0, n, lut, needM, nil),
+			alAt(index, 1),
+			alAt(index, 2),
+			alAt(index, 3),
+			lut,
+			alAt(index, 5),
+			alAt(index, 6),
+		}
+	}
+}
+
+// Direct-streaming template label decoder inserting `(label -> vbase + pos + off)` straight into `gtbl`
+// (preserving first-definition precedence identically to `xa-par-shift-defs`).
+// local
+func xaCompTmplDefsDirect(lut any, s any, i any, end any, dict any, labels any, vbase any, pos any, gtbl any) any {
+	if ((i >= end) || (!(alAt(s, i) == 33))) {
+		return alCons(i, gtbl)
+	} else if (alWrap((i + 3)) > end) {
+		return xaAirM4bTmplCorrupt()
+	} else {
+		j := xaCompTmplSkipToSp(s, alWrap((i + 3)), end)
+		g := alAt(dict, xaCompTmplIdx2(lut, s, alWrap((i + 1))))
+		label := func() any {
+			if (labels == nil) {
+				return g
+			} else {
+				h := xaSbGetVal(g, labels)
+				if (h == nil) {
+					return g
+				} else {
+					return h
+				}
+			}
+		}()
+		addr := alWrap((vbase + alWrap((pos + xaAirM4bTmplNum(s, alWrap((i + 3)), j)))))
+		gtbl1 := func() any { if (xaLblGetVal(label, gtbl) == nil) { return xaLblPut(label, addr, gtbl) }; return gtbl }()
+		return xaCompTmplDefsDirect(lut, s, alWrap((j + 1)), end, dict, labels, vbase, pos, gtbl1)
+	}
+}
+
+// Direct-streaming template code decoder emitting relocations `(label . vbase + next)` and packed bytes straight onto `acc`.
+// local
+func xaCompTmplCodeDirect(lut any, s any, i any, end any, sdict any, pieces any, vbase any, pos any, labels any, acc any) any {
+	if (i >= end) {
+		return alCons(pos, acc)
+	} else {
+		c := alAt(s, i)
+		if (c == 64) {
+			j := alWrap((i + 3))
+			if ((j <= end) && ((j == end) || (alAt(s, j) == 32))) {
+				g := alAt(sdict, xaCompTmplIdx2(lut, s, alWrap((i + 1))))
+				label := func() any {
+					if (labels == nil) {
+						return g
+					} else {
+						h := xaSbGetVal(g, labels)
+						if (h == nil) {
+							return g
+						} else {
+							return h
+						}
+					}
+				}()
+				next := alWrap((pos + 4))
+				return xaCompTmplCodeDirect(
+					lut,
+					s,
+					alWrap((j + 1)),
+					end,
+					sdict,
+					pieces,
+					vbase,
+					next,
+					labels,
+					alCons(alCons(label, alWrap((vbase + next))), acc),
+				)
+			} else {
+				return xaAirM4bTmplCorrupt()
+			}
+		} else if (c == 35) {
+			j := alWrap((i + 3))
+			if ((j <= end) && ((j == end) || (alAt(s, j) == 32))) {
+				piece := alAt(pieces, xaCompTmplIdx2(lut, s, alWrap((i + 1))))
+				return xaCompTmplCodeDirect(
+					lut,
+					s,
+					alWrap((j + 1)),
+					end,
+					sdict,
+					pieces,
+					vbase,
+					alWrap((pos + alHead(piece))),
+					labels,
+					xaRevPrepend(alTail(piece), acc),
+				)
+			} else {
+				return xaAirM4bTmplCorrupt()
+			}
+		} else {
+			r := xaCompTmplRunDirect(lut, s, i, end, pos, acc)
+			return xaCompTmplCodeDirect(lut, s, nth(0, r), end, sdict, pieces, vbase, nth(1, r), labels, nth(2, r))
+		}
+	}
+}
+
+// Direct-streaming template linker writing labels into `gtbl` and code directly onto `acc` (zero `xa-par-pack-cacc`).
+// local
+func xaCompTmplLinkDirect(index any, start any, curId any, mod any, vbase any, pos any, acc any, gtbl any) any {
+	sub := alAt(alAt(index, 0), (start & 15))
+	s := alAt(sub, 0)
+	dict := alAt(sub, 1)
+	pieces := alAt(sub, 2)
+	lut := alAt(index, 4)
+	off := alShr(start, 4)
+	end := stringFind(s, "\n", off)
+	h := alWrap((off + 3))
+	hend := xaCompTmplSkipToSp(s, h, end)
+	kind := alAt(s, h)
+	i0 := xaAirM4bTmplSkipDeps(s, alWrap((hend + 1)), end)
+	c0 := func() any { if (i0 < end) { return alAt(s, i0) }; return 0 }()
+	hasEv := ((c0 == 36) || (c0 == 39) || (c0 == 38))
+	ev := func() any { if alTruthy(hasEv) { return xaAirM4bTmplEvents(lut, s, i0, end, dict, 1, xaAirM4bCmodSetId(mod, curId), nil) }; return nil }()
+	i1 := func() any { if alTruthy(hasEv) { return alHead(ev) }; return i0 }()
+	m0 := func() any { if alTruthy(hasEv) { return nth(1, ev) }; return mod }()
+	id1 := func() any { if alTruthy(hasEv) { return xaCmodXcmid(m0) }; return curId }()
+	labels := func() any { if alTruthy(hasEv) { return nth(2, ev) }; return nil }()
+	nextId := func() any { if alTruthy(hasEv) { return nth(3, ev) }; return 1 }()
+	hasBc := ((i1 < end) && (alAt(s, i1) == 37))
+	bc := func() any { if alTruthy(hasBc) { return xaAirM4bTmplBclos(lut, s, i1, end, dict, nil) }; return nil }()
+	i2 := func() any { if alTruthy(hasBc) { return alHead(bc) }; return i1 }()
+	bclos := func() any { if alTruthy(hasBc) { return alTail(bc) }; return nil }()
+	pad := func() any {
+		if (kind == 65) {
+			return xaAlign16Pad(pos)
+		} else if (kind == 85) {
+			return 0
+		} else {
+			return xaAirM4bTmplCorrupt()
+		}
+	}()
+	pos1 := alWrap((pos + pad))
+	acc1 := func() any { if (pad == 0) { return acc }; return xaPushNopsRaw(pad, acc) }()
+	df := xaCompTmplDefsDirect(lut, s, i2, end, dict, labels, vbase, pos1, gtbl)
+	i3 := alHead(df)
+	hasDt := ((i3 < end) && (alAt(s, i3) == 46))
+	dt := func() any { if alTruthy(hasDt) { return xaAirM4bTmplData(lut, s, i3, end, dict, labels, m0) }; return nil }()
+	i4 := func() any { if alTruthy(hasDt) { return alHead(dt) }; return i3 }()
+	m1 := func() any { if alTruthy(hasDt) { return alTail(dt) }; return m0 }()
+	code := xaCompTmplCodeDirect(lut, s, i4, end, dict, pieces, vbase, pos1, labels, acc1)
+	gap := alWrap((xaAirM4bTmplNum(s, alWrap((h + 1)), hend) - nextId))
+	if (gap < 0) {
+		return xaAirM4bTmplCorrupt()
+	} else {
+		return []any{alWrap((id1 + gap)), m1, alHead(code), alTail(code), alTail(df), bclos}
+	}
+}
+
+// Link one bucket of template start offsets straight into `(pos acc gtbl)` without intermediate packing.
+// local
+func xaCompRtStreamChunkLoop(starts any, curId any, mod any, vbase any, pos any, acc any, gtbl any, collectBcP any, bacc any, tmpl any) any {
+	if (starts == nil) {
+		return []any{
+			mod,
+			pos,
+			acc,
+			gtbl,
+			func() any { if alTruthy(collectBcP) { return xaAirListToVec(reverse(bacc)) }; return nil }(),
+		}
+	} else {
+		res := xaCompTmplLinkDirect(tmpl, alHead(starts), curId, mod, vbase, pos, acc, gtbl)
+		return xaCompRtStreamChunkLoop(
+			alTail(starts),
+			nth(0, res),
+			nth(1, res),
+			vbase,
+			nth(2, res),
+			nth(3, res),
+			nth(4, res),
+			collectBcP,
+			func() any { if alTruthy(collectBcP) { return alCons(nth(5, res), bacc) }; return bacc }(),
+			tmpl,
+		)
+	}
+}
+
+// Stream all `nworkers` round-robin template buckets directly into `(cmodp sst0)` in exact chunk order `0..nworkers-1`,
+// preserving bit-identical 16-byte chunk padding, label IDs, and module metadata with zero `xa-par-pack-cacc` copies.
+// local
+func xaCompRtStreamBuckets(bmap any, k any, nworkers any, id0 any, cmodp any, cmodEmpty any, tmpl any, vbase any, pos any, gtbl any, acc any, cold any, syms any, symord any, strs any, strord any, bigs any, bigord any, quos any, data any, collectBcP any, bvecs any) any {
+	if (k >= nworkers) {
+		mod2 := xaCmodUpd(
+			cmodp,
+			_code,
+			nil,
+			_cold,
+			cold,
+			_id,
+			(id0 + ((nworkers + 1) * 10000000)),
+			_lams,
+			nil,
+			_syms,
+			syms,
+			_symord,
+			symord,
+			_strs,
+			strs,
+			_strord,
+			strord,
+			_bigs,
+			bigs,
+			_bigord,
+			bigord,
+			_quos,
+			quos,
+			_data,
+			data,
+		)
+		return []any{
+			mod2,
+			[]any{pos, gtbl, acc},
+			func() any { if alTruthy(collectBcP) { return xaAirListToVec(reverse(bvecs)) }; return nil }(),
+		}
+	} else {
+		baseId := (id0 + ((k + 1) * 10000000))
+		st := reverse(xaSbGetVal(k, bmap))
+		r := xaCompRtStreamChunkLoop(
+			st,
+			baseId,
+			xaAirM4bCmodSetId(cmodEmpty, baseId),
+			vbase,
+			pos,
+			acc,
+			gtbl,
+			collectBcP,
+			nil,
+			tmpl,
+		)
+		mf := nth(0, r)
+		pos1 := nth(1, r)
+		cpad := xaAlign16Pad(pos1)
+		pos2 := alWrap((pos1 + cpad))
+		acc2 := xaPushNops(cpad, nth(2, r))
+		csyms := xaCmodXcmsymord(mf)
+		cstrs := xaCmodXcmstrord(mf)
+		cbigs := xaCmodXcmbigord(mf)
+		return xaCompRtStreamBuckets(
+			bmap,
+			alWrap((k + 1)),
+			nworkers,
+			id0,
+			cmodp,
+			cmodEmpty,
+			tmpl,
+			vbase,
+			pos2,
+			nth(3, r),
+			acc2,
+			xaAppendFast(xaCmodXcmcold(mf), cold),
+			func() any { if (csyms == nil) { return syms }; return xaParMergeInternMap(csyms, syms) }(),
+			xaAppendFast(csyms, symord),
+			func() any { if (cstrs == nil) { return strs }; return xaParMergeInternMap(cstrs, strs) }(),
+			xaAppendFast(cstrs, strord),
+			func() any { if (cbigs == nil) { return bigs }; return xaParMergeInternMap(cbigs, bigs) }(),
+			xaAppendFast(cbigs, bigord),
+			xaAppendFast(xaCmodXcmquos(mf), quos),
+			xaAppendFast(xaCmodXcmdata(mf), data),
+			collectBcP,
+			func() any { if alTruthy(collectBcP) { return alCons(nth(4, r), bvecs) }; return bvecs }(),
+		)
+	}
 }
 
 // Fast template string-label definition decoder appending `(label . addr)` directly to `sdefs` (workers do not use `gtbl`).
@@ -884,7 +1366,7 @@ func xaCompTmplDefs(lut any, s any, i any, end any, dict any, labels any, pos an
 		return xaAirM4bTmplCorrupt()
 	} else {
 		j := xaCompTmplSkipToSp(s, alWrap((i + 3)), end)
-		g := alAt(dict, xaAirM4bTmplIdx(lut, s, alWrap((i + 1))))
+		g := alAt(dict, xaCompTmplIdx2(lut, s, alWrap((i + 1))))
 		label := func() any {
 			if (labels == nil) {
 				return g
@@ -920,7 +1402,7 @@ func xaCompTmplCode(lut any, s any, i any, end any, sdict any, pieces any, pos a
 		if (c == 64) {
 			j := alWrap((i + 3))
 			if ((j <= end) && ((j == end) || (alAt(s, j) == 32))) {
-				g := alAt(sdict, xaAirM4bTmplIdx(lut, s, alWrap((i + 1))))
+				g := alAt(sdict, xaCompTmplIdx2(lut, s, alWrap((i + 1))))
 				label := func() any {
 					if (labels == nil) {
 						return g
@@ -951,7 +1433,7 @@ func xaCompTmplCode(lut any, s any, i any, end any, sdict any, pieces any, pos a
 		} else if (c == 35) {
 			j := alWrap((i + 3))
 			if ((j <= end) && ((j == end) || (alAt(s, j) == 32))) {
-				piece := alAt(pieces, xaAirM4bTmplIdx(lut, s, alWrap((i + 1))))
+				piece := alAt(pieces, xaCompTmplIdx2(lut, s, alWrap((i + 1))))
 				return xaCompTmplCode(
 					lut,
 					s,
@@ -1174,6 +1656,732 @@ func xaCompRtParTmplChunk(task any) any {
 	}
 }
 
+// Filter raw `(data lbl kind payload)` forms against `visited` (and optional `pal-m`), parsing only live records.
+// local
+func xaCompRtLiveFromForms(forms any, palM any, visited any, checkFfiP any, acc any, em any) any {
+	if (forms == nil) {
+		return alCons(acc, em)
+	} else {
+		f := alHead(forms)
+		lbl := func() any { if (pairp(f) && pairp(alTail(f))) { return alHead(alTail(f)) }; return nil }()
+		if (stringp(lbl) &&
+			alHas(visited, lbl) &&
+			((palM == nil) || (!(alHas(palM, lbl)))) &&
+			((!alTruthy(checkFfiP)) ||
+				(!alTruthy(xaAirRtPalFfiStrP(lbl))) ||
+				alHas(visited, "rt_ffi_trap_msg"))) {
+			dr := xaAirParseData(f)
+			if alTruthy(xaAirErrP(dr)) {
+				panic(alTail(dr))
+			} else {
+				return xaCompRtLiveFromForms(
+					alTail(forms),
+					palM,
+					visited,
+					checkFfiP,
+					alCons(alTail(dr), acc),
+					alPut(em, lbl, true),
+				)
+			}
+		} else {
+			return xaCompRtLiveFromForms(alTail(forms), palM, visited, checkFfiP, acc, em)
+		}
+	}
+}
+
+// Append a parsed `(lbl kind payload)` record onto `(acc . em)` when `lbl` is live in `visited`.
+// local
+func xaCompRtAddRaw(lbl any, payload any, visited any, acc any, em any) any {
+	if alHas(visited, lbl) {
+		dr := xaAirParseData([]any{alSym("data"), lbl, "raw", payload})
+		if alTruthy(xaAirErrP(dr)) {
+			panic(alTail(dr))
+		} else {
+			return alCons(alCons(alTail(dr), acc), alPut(em, lbl, true))
+		}
+	} else {
+		return alCons(acc, em)
+	}
+}
+
+// Scan `visited` keys once to collect `rt_d_*` labels and compute a bitmask of active optional runtime data groups.
+// local
+func xaCompRtScanVisited(ks any, gmask any, rtds any) any {
+	if (ks == nil) {
+		return alCons(gmask, rtds)
+	} else {
+		k := alHead(ks)
+		if (!stringp(k)) {
+			return xaCompRtScanVisited(alTail(ks), gmask, rtds)
+		} else if alEqual(k, "rt_ffi_trap_msg") {
+			return xaCompRtScanVisited(alTail(ks), (gmask | 32), rtds)
+		} else if alTruthy(stringEqAt(k, 0, "rt_d_")) {
+			m1 := func() any {
+				if (alTruthy(stringEqAt(k, 5, "w1n_")) ||
+					alTruthy(stringEqAt(k, 5, "ryu_")) ||
+					alEqual(k, "rt_d_digits100") ||
+					alEqual(k, "rt_d_f64_pow10") ||
+					alEqual(k, "rt_d_zero_str") ||
+					alEqual(k, "rt_d_nan") ||
+					alEqual(k, "rt_d_inf") ||
+					alEqual(k, "rt_d_neg_inf") ||
+					alEqual(k, "rt_d_pos_zero") ||
+					alEqual(k, "rt_d_neg_zero") ||
+					alEqual(k, "rt_d_msg_f64_int") ||
+					alEqual(k, "rt_d_msg_bits_f64")) {
+					return (gmask | 1)
+				} else if alTruthy(stringEqAt(k, 5, "w1s_")) {
+					return (gmask | 2)
+				} else if alTruthy(stringEqAt(k, 5, "w1f_")) {
+					return (gmask | 4)
+				} else if alTruthy(stringEqAt(k, 5, "w1u_")) {
+					return (gmask | 8)
+				} else if alTruthy(stringEqAt(k, 5, "w2p_")) {
+					return (gmask | 16)
+				} else {
+					return gmask
+				}
+			}()
+			return xaCompRtScanVisited(alTail(ks), m1, alCons(k, rtds))
+		} else {
+			return xaCompRtScanVisited(alTail(ks), gmask, rtds)
+		}
+	}
+}
+
+// Materialize only the live `w1n` numeric runtime data records in exact `xa-air-rt-w1n-data` order.
+// local
+func xaCompRtLiveW1n(visited any, acc any, em any) any {
+	s0 := xaCompRtLiveFromForms(
+		[]any{
+			[]any{
+				alSym("data"),
+				"rt_d_msg_f64_int",
+				"string",
+				"f64->int: value is NaN, infinite, or outside the 64-bit integer range\n",
+			},
+			[]any{
+				alSym("data"),
+				"rt_d_msg_bits_f64",
+				"string",
+				"bits->f64 expects an integer from 0 to 18446744073709551615\n",
+			},
+			[]any{alSym("data"), "rt_d_nan", "string", "nan"},
+			[]any{alSym("data"), "rt_d_inf", "string", "inf"},
+			[]any{alSym("data"), "rt_d_neg_inf", "string", "-inf"},
+			[]any{alSym("data"), "rt_d_pos_zero", "string", "0.0"},
+			[]any{alSym("data"), "rt_d_neg_zero", "string", "-0.0"},
+			[]any{alSym("data"), "rt_d_zero_str", "string", "0"},
+			[]any{alSym("data"), "rt_d_w1n_sb_mem", "string", "Sandbox memory limit exceeded"},
+			[]any{
+				alSym("data"),
+				"rt_d_digits100",
+				"string",
+				"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899",
+			},
+		},
+		nil,
+		visited,
+		nil,
+		acc,
+		em,
+	)
+	s1 := func() any {
+		if alHas(visited, "rt_d_w1n_i100_strs") {
+			return xaCompRtAddRaw(
+				"rt_d_w1n_i100_strs",
+				xaAirRtW1nI100StrsRev(99, nil),
+				visited,
+				alHead(s0),
+				alTail(s0),
+			)
+		} else {
+			return s0
+		}
+	}()
+	s2 := func() any {
+		if alHas(visited, "rt_d_f64_pow10") {
+			return xaCompRtAddRaw(
+				"rt_d_f64_pow10",
+				xaAirRtW1nU64sBytes(xaAirRtW1nF64Pow10List(), nil),
+				visited,
+				alHead(s1),
+				alTail(s1),
+			)
+		} else {
+			return s1
+		}
+	}()
+	s3 := func() any {
+		if alHas(visited, "rt_d_w1n_ryu_hot_pos") {
+			return xaCompRtAddRaw(
+				"rt_d_w1n_ryu_hot_pos",
+				xaAirRtW1nU64sBytes(xaAirRtW1nRyuHot(0, 1, 1, nil, nil), nil),
+				visited,
+				alHead(s2),
+				alTail(s2),
+			)
+		} else {
+			return s2
+		}
+	}()
+	s4 := func() any {
+		if alHas(visited, "rt_d_w1n_ryu_hot_inv") {
+			return xaCompRtAddRaw(
+				"rt_d_w1n_ryu_hot_inv",
+				xaAirRtW1nU64sBytes(xaAirRtW1nRyuHot(0, 1, 1, true, nil), nil),
+				visited,
+				alHead(s3),
+				alTail(s3),
+			)
+		} else {
+			return s3
+		}
+	}()
+	s5 := func() any {
+		if alHas(visited, "rt_d_ryu_pow10_u64") {
+			return xaCompRtAddRaw(
+				"rt_d_ryu_pow10_u64",
+				xaAirRtW1nU64sBytes(xaAirRtW1nPow10U64List(), nil),
+				visited,
+				alHead(s4),
+				alTail(s4),
+			)
+		} else {
+			return s4
+		}
+	}()
+	s6 := func() any {
+		if alHas(visited, "rt_d_w1n_p5div") {
+			return xaCompRtAddRaw(
+				"rt_d_w1n_p5div",
+				xaAirRtW1nU64sBytes(xaAirRtW1nP5divList(0, 1, 1, nil), nil),
+				visited,
+				alHead(s5),
+				alTail(s5),
+			)
+		} else {
+			return s5
+		}
+	}()
+	s7 := func() any {
+		if alHas(visited, "rt_d_ryu_p5") {
+			return xaCompRtAddRaw(
+				"rt_d_ryu_p5",
+				xaAirRtW1nU64sBytes(xaAirRtW1nP5ListLoop(26, 1, nil), nil),
+				visited,
+				alHead(s6),
+				alTail(s6),
+			)
+		} else {
+			return s6
+		}
+	}()
+	s8 := func() any {
+		if alHas(visited, "rt_d_ryu_bsp") {
+			return xaCompRtAddRaw(
+				"rt_d_ryu_bsp",
+				xaAirRtW1nU64sBytes(xaAirRtW1nRyuBspList(), nil),
+				visited,
+				alHead(s7),
+				alTail(s7),
+			)
+		} else {
+			return s7
+		}
+	}()
+	s9 := func() any {
+		if alHas(visited, "rt_d_ryu_binv") {
+			return xaCompRtAddRaw(
+				"rt_d_ryu_binv",
+				xaAirRtW1nU64sBytes(xaAirRtW1nRyuBinvList(), nil),
+				visited,
+				alHead(s8),
+				alTail(s8),
+			)
+		} else {
+			return s8
+		}
+	}()
+	s10 := func() any {
+		if alHas(visited, "rt_d_ryu_csp") {
+			return xaCompRtAddRaw(
+				"rt_d_ryu_csp",
+				xaAirRtW1nU64sBytes(xaAirRtW1nRyuCspList(), nil),
+				visited,
+				alHead(s9),
+				alTail(s9),
+			)
+		} else {
+			return s9
+		}
+	}()
+	if alHas(visited, "rt_d_ryu_cinv") {
+		return xaCompRtAddRaw(
+			"rt_d_ryu_cinv",
+			xaAirRtW1nU64sBytes(xaAirRtW1nRyuCinvList(), nil),
+			visited,
+			alHead(s10),
+			alTail(s10),
+		)
+	} else {
+		return s10
+	}
+}
+
+// Materialize only the live `w1d` primary raw tables in exact `xa-air-rt-w1d-data` order.
+// local
+func xaCompRtLiveW1dRaws(visited any, acc any, em any) any {
+	s0 := func() any {
+		if alHas(visited, "rt_d_empty_map_raw") {
+			return xaCompRtAddRaw(
+				"rt_d_empty_map_raw",
+				[]any{168, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0},
+				visited,
+				acc,
+				em,
+			)
+		} else {
+			return alCons(acc, em)
+		}
+	}()
+	s1 := func() any {
+		if alHas(visited, "rt_d_byte_strs") {
+			return xaCompRtAddRaw(
+				"rt_d_byte_strs",
+				xaAirRtW1dByteStrsRev(255, nil),
+				visited,
+				alHead(s0),
+				alTail(s0),
+			)
+		} else {
+			return s0
+		}
+	}()
+	s2 := func() any {
+		if alHas(visited, "rt_d_sha_h0") {
+			return xaCompRtAddRaw(
+				"rt_d_sha_h0",
+				xaAirRtW1dU32sToLe(
+					[]any{
+						1779033703,
+						3144134277,
+						1013904242,
+						2773480762,
+						1359893119,
+						2600822924,
+						528734635,
+						1541459225,
+					},
+				),
+				visited,
+				alHead(s1),
+				alTail(s1),
+			)
+		} else {
+			return s1
+		}
+	}()
+	s3 := func() any {
+		if alHas(visited, "rt_d_sha_k") {
+			return xaCompRtAddRaw(
+				"rt_d_sha_k",
+				xaAirRtW1dU32sToLe(xaRtActShaKList()),
+				visited,
+				alHead(s2),
+				alTail(s2),
+			)
+		} else {
+			return s2
+		}
+	}()
+	s4 := func() any {
+		if alHas(visited, "rt_d_sha_k64") {
+			return xaCompRtAddRaw(
+				"rt_d_sha_k64",
+				xaAirRtW1dU32sToU64Le(xaRtActShaKList()),
+				visited,
+				alHead(s3),
+				alTail(s3),
+			)
+		} else {
+			return s3
+		}
+	}()
+	s5 := func() any {
+		if alHas(visited, "rt_d_lut_ws") {
+			return xaCompRtAddRaw(
+				"rt_d_lut_ws",
+				xaAirRtW1dLut256Rev(255, []any{9, 10, 13, 32}, nil),
+				visited,
+				alHead(s4),
+				alTail(s4),
+			)
+		} else {
+			return s4
+		}
+	}()
+	s6 := func() any {
+		if alHas(visited, "rt_d_lut_delim") {
+			return xaCompRtAddRaw(
+				"rt_d_lut_delim",
+				xaAirRtW1dLut256Rev(255, []any{9, 10, 13, 32, 34, 39, 40, 41, 44, 59, 96}, nil),
+				visited,
+				alHead(s5),
+				alTail(s5),
+			)
+		} else {
+			return s5
+		}
+	}()
+	s7 := func() any {
+		if alHas(visited, "rt_d_simd_ws") {
+			return xaCompRtAddRaw(
+				"rt_d_simd_ws",
+				xaAirRtW1dSplats32Rev([]any{32, 13, 10, 9}, nil),
+				visited,
+				alHead(s6),
+				alTail(s6),
+			)
+		} else {
+			return s6
+		}
+	}()
+	s8 := func() any { if alHas(visited, "rt_d_simd_hmask") { return xaCompRtAddRaw("rt_d_simd_hmask", xaAirRtW1dHmaskRev(32, nil), visited, alHead(s7), alTail(s7)) }; return s7 }()
+	s9 := func() any {
+		if alHas(visited, "rt_d_simd_delim") {
+			return xaCompRtAddRaw(
+				"rt_d_simd_delim",
+				xaAirRtW1dSplats32Rev([]any{96, 59, 44, 41, 40, 39, 34, 32, 13, 10, 9}, nil),
+				visited,
+				alHead(s8),
+				alTail(s8),
+			)
+		} else {
+			return s8
+		}
+	}()
+	s10 := func() any {
+		if alHas(visited, "rt_d_simd_atom_k") {
+			return xaCompRtAddRaw(
+				"rt_d_simd_atom_k",
+				xaAirRtW1dSplats32Rev([]any{96, 59, 211}, nil),
+				visited,
+				alHead(s9),
+				alTail(s9),
+			)
+		} else {
+			return s9
+		}
+	}()
+	s11 := func() any {
+		if alHas(visited, "rt_d_bit32") {
+			return xaCompRtAddRaw(
+				"rt_d_bit32",
+				xaAirRtW1dU32sToLe(
+					[]any{
+						1,
+						2,
+						4,
+						8,
+						16,
+						32,
+						64,
+						128,
+						256,
+						512,
+						1024,
+						2048,
+						4096,
+						8192,
+						16384,
+						32768,
+						65536,
+						131072,
+						262144,
+						524288,
+						1048576,
+						2097152,
+						4194304,
+						8388608,
+						16777216,
+						33554432,
+						67108864,
+						134217728,
+						268435456,
+						536870912,
+						1073741824,
+						2147483648,
+					},
+				),
+				visited,
+				alHead(s10),
+				alTail(s10),
+			)
+		} else {
+			return s10
+		}
+	}()
+	s12 := func() any {
+		if alHas(visited, "rt_d_hmac_consts") {
+			return xaCompRtAddRaw(
+				"rt_d_hmac_consts",
+				[]any{
+					54,
+					54,
+					54,
+					54,
+					54,
+					54,
+					54,
+					54,
+					54,
+					54,
+					54,
+					54,
+					54,
+					54,
+					54,
+					54,
+					92,
+					92,
+					92,
+					92,
+					92,
+					92,
+					92,
+					92,
+					92,
+					92,
+					92,
+					92,
+					92,
+					92,
+					92,
+					92,
+					128,
+					0,
+					0,
+					0,
+					0,
+					0,
+					0,
+					0,
+					0,
+					0,
+					0,
+					0,
+					0,
+					0,
+					0,
+					0,
+					0,
+					0,
+					0,
+					0,
+					0,
+					0,
+					0,
+					0,
+					0,
+					0,
+					0,
+					0,
+					0,
+					0,
+					3,
+					0,
+				},
+				visited,
+				alHead(s11),
+				alTail(s11),
+			)
+		} else {
+			return s11
+		}
+	}()
+	s13 := func() any { if alHas(visited, "rt_d_crc32c_s8") { return xaCompRtAddRaw("rt_d_crc32c_s8", xaAirRtW1dCrc32cS8Bytes(), visited, alHead(s12), alTail(s12)) }; return s12 }()
+	if alHas(visited, "rt_d_mask8_idx") {
+		return xaCompRtAddRaw("rt_d_mask8_idx", xaAirRtW1dMask8Bytes(), visited, alHead(s13), alTail(s13))
+	} else {
+		return s13
+	}
+}
+
+// Materialize only the live `w1d` crypto/html sub-group data records in exact `xa-air-rt-w1d-data` order.
+// local
+func xaCompRtLiveW1dSubs(visited any, acc any, em any) any {
+	s0 := func() any { if alHas(visited, "rt_d_simd_html") { return xaCompRtLiveFromForms(xaAirRtW1dHtmlData(), nil, visited, nil, acc, em) }; return alCons(acc, em) }()
+	s1 := xaCompRtLiveFromForms(
+		[]any{
+			[]any{alSym("data"), "rt_d_aead_hw_flags", "raw", []any{0, 0, 0, 0, 0, 0, 0, 0}},
+			[]any{alSym("data"), "rt_d_aead_bad_key", "string", "AEAD: invalid key length\n"},
+			[]any{alSym("data"), "rt_d_aead_bad_nonce", "string", "AEAD: invalid nonce length\n"},
+			[]any{alSym("data"), "rt_d_aead_bad_blk", "string", "AES-128-ECB: block must be 16 bytes\n"},
+			[]any{
+				alSym("data"),
+				"rt_d_aead_too_long",
+				"string",
+				"AEAD: plaintext exceeds the per-nonce length limit\n",
+			},
+			[]any{
+				alSym("data"),
+				"rt_d_aes_rcon",
+				"raw",
+				[]any{1, 2, 4, 8, 16, 32, 64, 128, 27, 54, 0, 0, 0, 0, 0, 0},
+			},
+		},
+		nil,
+		visited,
+		nil,
+		alHead(s0),
+		alTail(s0),
+	)
+	s2 := func() any {
+		if (alHas(visited, "rt_d_keccak_rc") ||
+			alHas(visited, "rt_d_keccak_bad") ||
+			alHas(visited, "rt_d_pqc_hw_flags")) {
+			return xaCompRtLiveFromForms(xaAirRtW1dKeccakData(), nil, visited, nil, alHead(s1), alTail(s1))
+		} else {
+			return s1
+		}
+	}()
+	s3 := func() any {
+		if (alHas(visited, "rt_d_mldsa_zeta") ||
+			alHas(visited, "rt_d_mlkem_zeta") ||
+			alHas(visited, "rt_d_pq_ntt_aux") ||
+			alHas(visited, "rt_d_pq_mul_zeta") ||
+			alHas(visited, "rt_d_pq_ntt_bad") ||
+			alHas(visited, "rt_d_pq_mul_bad")) {
+			return xaCompRtLiveFromForms(xaAirRtW1dPqData(), nil, visited, nil, alHead(s2), alTail(s2))
+		} else {
+			return s2
+		}
+	}()
+	s4 := func() any {
+		if (alHas(visited, "rt_d_sha512_k") ||
+			alHas(visited, "rt_d_sha512_iv") ||
+			alHas(visited, "rt_d_sha384_iv") ||
+			alHas(visited, "rt_d_sha512_hw_flags")) {
+			return xaCompRtLiveFromForms(xaAirRtW1dSha512Data(), nil, visited, nil, alHead(s3), alTail(s3))
+		} else {
+			return s3
+		}
+	}()
+	s5 := func() any { if (alHas(visited, "rt_d_ecc_hw_flags") || alHas(visited, "rt_d_ecc_bad")) { return xaCompRtLiveFromForms(xaAirRtW1dEccData(), nil, visited, nil, alHead(s4), alTail(s4)) }; return s4 }()
+	s6 := func() any { if (alHas(visited, "rt_d_blake2b_iv") || alHas(visited, "rt_d_blake2b_bad")) { return xaCompRtLiveFromForms(xaAirRtW1dBlake2bData(), nil, visited, nil, alHead(s5), alTail(s5)) }; return s5 }()
+	s7 := func() any { if alHas(visited, "rt_d_sha1_iv") { return xaCompRtLiveFromForms(xaAirRtW1dSha1Data(), nil, visited, nil, alHead(s6), alTail(s6)) }; return s6 }()
+	s8 := func() any { if alHas(visited, "rt_d_hmac_sha256_bad_st") { return xaCompRtLiveFromForms(xaAirRtW1dHmacData(), nil, visited, nil, alHead(s7), alTail(s7)) }; return s7 }()
+	s9 := func() any { if (alHas(visited, "rt_d_modexp_hw_flags") || alHas(visited, "rt_d_modexp_bad")) { return xaCompRtLiveFromForms(xaAirRtW1dModexpData(), nil, visited, nil, alHead(s8), alTail(s8)) }; return s8 }()
+	if (alHas(visited, "rt_d_sslot_hdr") || alHas(visited, "rt_d_sslot_bad")) {
+		return xaCompRtLiveFromForms(xaAirRtW1dSivData(), nil, visited, nil, alHead(s9), alTail(s9))
+	} else {
+		return s9
+	}
+}
+
+// Materialize only the live `w1d` data records in exact `xa-air-rt-w1d-data` order.
+// local
+func xaCompRtLiveW1d(visited any, acc any, em any) any {
+	s0 := xaCompRtLiveW1dRaws(visited, acc, em)
+	s1 := xaCompRtLiveFromForms(
+		[]any{
+			[]any{alSym("data"), "rt_d_msg_not_map", "string", "Expected map\n"},
+			[]any{alSym("data"), "rt_d_msg_not_slice", "string", "Expected slice\n"},
+			[]any{alSym("data"), "rt_d_msg_depth", "string", "Maximum recursion depth exceeded\n"},
+			[]any{
+				alSym("data"),
+				"rt_d_msg_i32_rng",
+				"string",
+				"i32 element out of range (expected -2147483648..2147483647)\n",
+			},
+			[]any{alSym("data"), "rt_d_msg_u8_rng", "string", "u8 element out of range (expected 0..255)\n"},
+			[]any{alSym("data"), "rt_d_msg_f32add_len", "string", "f32-vec-add length mismatch\n"},
+			[]any{alSym("data"), "rt_d_msg_i32add_len", "string", "i32-vec-add length mismatch\n"},
+			[]any{alSym("data"), "rt_d_msg_nul", "string", "Path contains interior NUL byte\n"},
+			[]any{
+				alSym("data"),
+				"rt_d_msg_map_odd",
+				"string",
+				"map expects even number of key/value arguments\n",
+			},
+			[]any{alSym("data"), "rt_d_fmt_map_pfx", "string", "#<map:"},
+			[]any{alSym("data"), "rt_d_fmt_pid_pfx", "string", "#<pid:"},
+			[]any{alSym("data"), "rt_d_fmt_fut", "string", "#<future>"},
+			[]any{alSym("data"), "rt_d_fmt_f64v_pfx", "string", "#<f64-vec:"},
+			[]any{alSym("data"), "rt_d_fmt_i64v_pfx", "string", "#<i64-vec:"},
+			[]any{alSym("data"), "rt_d_fmt_f32v_pfx", "string", "#<f32-vec:"},
+			[]any{alSym("data"), "rt_d_fmt_i32v_pfx", "string", "#<i32-vec:"},
+			[]any{alSym("data"), "rt_d_fmt_u8v_pfx", "string", "#<u8-vec:"},
+			[]any{alSym("data"), "rt_d_ef_strbuf", "string", "strbuf: expected builder, got "},
+			[]any{alSym("data"), "rt_d_fmt_gt", "string", ">"},
+			[]any{alSym("data"), "rt_d_fmt_squote", "string", "'"},
+			[]any{alSym("data"), "rt_d_fmt_dotch", "string", "."},
+			[]any{alSym("data"), "rt_d_fmt_bar", "string", "|"},
+			[]any{alSym("data"), "rt_d_fmt_esc_nl", "string", "\\n"},
+			[]any{alSym("data"), "rt_d_fmt_esc_tab", "string", "\\t"},
+			[]any{alSym("data"), "rt_d_fmt_esc_cr", "string", "\\r"},
+			[]any{alSym("data"), "rt_d_w1d_io", "string", "File I/O error\n"},
+		},
+		nil,
+		visited,
+		nil,
+		alHead(s0),
+		alTail(s0),
+	)
+	return xaCompRtLiveW1dSubs(visited, alHead(s1), alTail(s1))
+}
+
+// Verify every visited `rt_d_*` label (excluding static-dropped PAL labels) was accounted for by the lazy selector.
+// local
+func xaCompRtRtdsCompleteP(rtds any, em any, hasFfiP any) any {
+	if (rtds == nil) {
+		return true
+	} else {
+		lbl := alHead(rtds)
+		if (alHas(em, lbl) ||
+			alEqual(lbl, "rt_d_sym_t") ||
+			alTruthy(stringEqAt(lbl, 0, "rt_d_lib_")) ||
+			((!alTruthy(hasFfiP)) && alTruthy(xaAirRtPalFfiStrP(lbl)))) {
+			return xaCompRtRtdsCompleteP(alTail(rtds), em, hasFfiP)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Lazily materialize live static x86-64 portable data records in exact merged order, skipping dead Ryu/PQ/AEAD/CRC/PAL
+// table generators and falling back automatically to the full walk if any unrecognized `rt_d_*` label appears.
+func xaCompRtLiveDataSelect(visited any) any {
+	sc := xaCompRtScanVisited(mapKeys(visited), 0, nil)
+	gm := alHead(sc)
+	rtds := alTail(sc)
+	s0 := xaCompRtLiveFromForms(xaAirRtCoreData(), nil, visited, nil, nil, map[any]any{})
+	s1 := func() any { if ((gm & 1) == 0) { return s0 }; return xaCompRtLiveW1n(visited, alHead(s0), alTail(s0)) }()
+	s2 := xaCompRtLiveW1d(visited, alHead(s1), alTail(s1))
+	s3 := func() any { if ((gm & 2) == 0) { return s2 }; return xaCompRtLiveFromForms(xaAirRtW1sData(), nil, visited, nil, alHead(s2), alTail(s2)) }()
+	s4 := func() any { if ((gm & 4) == 0) { return s3 }; return xaCompRtLiveFromForms(xaAirRtW1fData(), nil, visited, nil, alHead(s3), alTail(s3)) }()
+	s5 := func() any { if ((gm & 8) == 0) { return s4 }; return xaCompRtLiveFromForms(xaAirRtW1uData(), nil, visited, nil, alHead(s4), alTail(s4)) }()
+	s6 := xaCompRtLiveFromForms(xaAirRtW2sData(), nil, visited, nil, alHead(s5), alTail(s5))
+	s7 := func() any { if ((gm & 16) == 0) { return s6 }; return xaCompRtLiveFromForms(xaAirRtW2pData(), nil, visited, nil, alHead(s6), alTail(s6)) }()
+	hasFfiP := (!((gm & 32) == 0))
+	s8 := func() any {
+		if alTruthy(hasFfiP) {
+			pal := xaAirRtPalData()
+			palM := xaAirM4bStaticPalLabels(pal)
+			return xaCompRtLiveFromForms(pal, palM, visited, true, alHead(s7), alTail(s7))
+		} else {
+			return s7
+		}
+	}()
+	if alTruthy(xaCompRtRtdsCompleteP(rtds, alTail(s8), hasFfiP)) {
+		return reverse(alHead(s8))
+	} else {
+		pal := xaAirRtPalData()
+		return xaAirRtLiveDataForms(xaAirRtFullDataFormsPal(pal), xaAirM4bStaticPalLabels(pal), visited, nil)
+	}
+}
+
 // Build a vector of lean template-only RT worker tasks from round-robin buckets of start offsets.
 func xaCompRtBuildTmplTasks(bmap any, k any, nworkers any, id0 any, idStep any, cmodw any, tmpl any, collectBcP any, acc any) any {
 	if (k >= nworkers) {
@@ -1202,69 +2410,112 @@ func xaAirParLowerCompileRt(rforms any, targetS any, sigs any, bcloTbl any, modD
 	n := xaListLen(rforms)
 	if ((n >= 1) && (xaCmodSandboxP(cmod) == nil)) {
 		cmodp := xaAirPreinternDataLoop(modData, cmod)
-		cmodw := xaAirStripCmodWorker(cmodp, xaCmodXcmprof(cmodp))
 		nworkers := func() any { if (n >= 48) { return 8 }; return 1 }()
 		id0 := xaCmodXcmid(cmodp)
 		starts := xaCompRtTmplStarts(rforms, tmpl, cmodp, nil)
-		resVec := func() any {
-			if (!(starts == nil)) {
-				bmap := xaAirRrDealLoop(starts, 0, nworkers, map[any]any{})
-				tasks := xaCompRtBuildTmplTasks(bmap, 0, nworkers, id0, 10000000, cmodw, tmpl, (!(bcloTbl == nil)), nil)
-				if (nworkers == 1) {
-					return []any{xaCompRtParTmplChunk(alAt(tasks, 0))}
-				} else {
-					return pmapVec(xaCompRtParTmplChunk, tasks)
-				}
-			} else {
-				fullForms := xaAirRtFullMergedForms()
-				sigs1 := func() any { if (sigs == nil) { return xaAirRtScanModSigs(fullForms, xaAirRtDefaultSigs()) }; return sigs }()
-				flm1 := func() any { if (sigs == nil) { return xaAirRtAddTrampLbls(xaAirRtHdrLblLoop(fullForms, map[any]any{})) }; return fnLblMap }()
-				dm1 := func() any { if (dataMap == nil) { return xaBeX64BuildDataMapLoop(modData, map[any]any{}) }; return dataMap }()
-				tasks := xaAirSplitChunksRr(
-					xaAirRtNamedForms(rforms),
-					nworkers,
-					id0,
-					10000000,
-					cmodw,
-					flm1,
-					dm1,
-					sigs1,
-					[]any{targetS, bcloTbl, tmpl, xaAirRtFpreTable()},
-				)
-				if (nworkers == 1) {
-					return []any{xaAirParRtLowerCompileChunk(alAt(tasks, 0))}
-				} else {
-					return pmapVec(xaAirParRtLowerCompileChunk, tasks)
-				}
+		if (!(starts == nil)) {
+			tmpl1 := xaCompTmplMaterializePieces(tmpl, starts)
+			bmap := xaAirRrDealLoop(starts, 0, nworkers, map[any]any{})
+			pos0 := alHead(sst0)
+			pad0 := xaAlign16Pad(pos0)
+			pos0a := alWrap((pos0 + pad0))
+			acc0a := xaPushNops(pad0, nth(2, sst0))
+			cmodEmpty := xaCmodUpd(
+				cmodp,
+				_code,
+				nil,
+				_cold,
+				nil,
+				_lams,
+				nil,
+				_symord,
+				nil,
+				_strord,
+				nil,
+				_bigord,
+				nil,
+				_quos,
+				nil,
+				_data,
+				nil,
+			)
+			collectBcP := (!(bcloTbl == nil))
+			sr := xaCompRtStreamBuckets(
+				bmap,
+				0,
+				nworkers,
+				id0,
+				cmodp,
+				cmodEmpty,
+				tmpl1,
+				4194304,
+				pos0a,
+				nth(1, sst0),
+				acc0a,
+				xaCmodXcmcold(cmodp),
+				xaCmodXcmsyms(cmodp),
+				xaCmodXcmsymord(cmodp),
+				xaCmodXcmstrs(cmodp),
+				xaCmodXcmstrord(cmodp),
+				xaCmodXcmbigs(cmodp),
+				xaCmodXcmbigord(cmodp),
+				xaCmodXcmquos(cmodp),
+				xaCmodXcmdata(cmodp),
+				collectBcP,
+				nil,
+			)
+			return []any{
+				nth(0, sr),
+				nth(1, sr),
+				func() any { if alTruthy(collectBcP) { return xaAirRrUnchunkLoop(nth(2, sr), 0, n, nworkers, nil) }; return nil }(),
 			}
-		}()
-		pos0 := alHead(sst0)
-		pad0 := xaAlign16Pad(pos0)
-		pos0a := alWrap((pos0 + pad0))
-		acc0a := xaPushNops(pad0, nth(2, sst0))
-		mpr := xaParMergeChunksOpts(
-			resVec,
-			0,
-			cmodp,
-			4194304,
-			pos0a,
-			nth(1, sst0),
-			acc0a,
-			xaCmodXcmcold(cmodp),
-			xaCmodXcmsyms(cmodp),
-			xaCmodXcmsymord(cmodp),
-			xaCmodXcmstrs(cmodp),
-			xaCmodXcmstrord(cmodp),
-			xaCmodXcmbigs(cmodp),
-			xaCmodXcmbigord(cmodp),
-			xaCmodXcmquos(cmodp),
-			xaCmodXcmdata(cmodp),
-			true,
-		)
-		return []any{
-			alHead(mpr),
-			alTail(mpr),
-			func() any { if (bcloTbl == nil) { return nil }; return xaAirRrUnchunkLoop(xaAirRrChunkVecsLoop(resVec, 0, nil), 0, n, nworkers, nil) }(),
+		} else {
+			cmodw := xaAirStripCmodWorker(cmodp, xaCmodXcmprof(cmodp))
+			tmplFull := func() any { if (tmpl == nil) { return nil }; return xaCompTmplMaterializeAll(tmpl) }()
+			fullForms := xaAirRtFullMergedForms()
+			sigs1 := func() any { if (sigs == nil) { return xaAirRtScanModSigs(fullForms, xaAirRtDefaultSigs()) }; return sigs }()
+			flm1 := func() any { if (sigs == nil) { return xaAirRtAddTrampLbls(xaAirRtHdrLblLoop(fullForms, map[any]any{})) }; return fnLblMap }()
+			dm1 := func() any { if (dataMap == nil) { return xaBeX64BuildDataMapLoop(modData, map[any]any{}) }; return dataMap }()
+			tasks := xaAirSplitChunksRr(
+				xaAirRtNamedForms(rforms),
+				nworkers,
+				id0,
+				10000000,
+				cmodw,
+				flm1,
+				dm1,
+				sigs1,
+				[]any{targetS, bcloTbl, tmplFull, xaAirRtFpreTable()},
+			)
+			resVec := func() any { if (nworkers == 1) { return []any{xaAirParRtLowerCompileChunk(alAt(tasks, 0))} }; return pmapVec(xaAirParRtLowerCompileChunk, tasks) }()
+			pos0 := alHead(sst0)
+			pad0 := xaAlign16Pad(pos0)
+			pos0a := alWrap((pos0 + pad0))
+			acc0a := xaPushNops(pad0, nth(2, sst0))
+			mpr := xaParMergeChunksOpts(
+				resVec,
+				0,
+				cmodp,
+				4194304,
+				pos0a,
+				nth(1, sst0),
+				acc0a,
+				xaCmodXcmcold(cmodp),
+				xaCmodXcmsyms(cmodp),
+				xaCmodXcmsymord(cmodp),
+				xaCmodXcmstrs(cmodp),
+				xaCmodXcmstrord(cmodp),
+				xaCmodXcmbigs(cmodp),
+				xaCmodXcmbigord(cmodp),
+				xaCmodXcmquos(cmodp),
+				xaCmodXcmdata(cmodp),
+				true,
+			)
+			return []any{
+				alHead(mpr),
+				alTail(mpr),
+				func() any { if (bcloTbl == nil) { return nil }; return xaAirRrUnchunkLoop(xaAirRrChunkVecsLoop(resVec, 0, nil), 0, n, nworkers, nil) }(),
+			}
 		}
 	} else {
 		fullForms := func() any { if (sigs == nil) { return xaAirRtFullMergedForms() }; return nil }()
@@ -1601,72 +2852,71 @@ func xaAirM4bRtDataScalars(acc any) any {
 	__th_14 := xaRtDataQ("rt_weak_swept", 0, __th_13)
 	__th_15 := xaRtDataQ("rt_node_id", 0, __th_14)
 	__th_16 := xaRtDataQ("rt_next_local_id", 2, __th_15)
-	__th_17 := xaRtDataQ("rt_ffi_handle_next_gen", 0, __th_16)
-	__th_18 := xaRtDataQ("rt_actor_lock", 0, __th_17)
-	__th_19 := xaRtDataQ("rt_mon_fl_lock", 0, __th_18)
-	__th_20 := xaRtDataQ("rt_mon_freelist", 0, __th_19)
-	__th_21 := xaRtDataQ("rt_msg_slab_lock", 0, __th_20)
-	__th_22 := xaRtDataQ("rt_msg_slab_head", 0, __th_21)
-	__th_23 := xaRtDataQ("rt_msg_slab_cnt", 0, __th_22)
-	__th_24 := xaRtDataQ("rt_xf_blk_lock", 0, __th_23)
-	__th_25 := xaAirM4bDataZ("rt_xf_blk_head", 40, __th_24)
-	__th_26 := xaAirM4bDataZ("rt_xf_blk_cnt", 40, __th_25)
-	__th_27 := xaRtDataQ("rt_dead_thr_lock", 0, __th_26)
-	__th_28 := xaRtDataQ("rt_dead_thr_head", 0, __th_27)
-	__th_29 := xaRtDataQ("rt_pool_lock", 0, __th_28)
-	__th_30 := xaRtDataQ("rt_pool_inited", 0, __th_29)
-	__th_31 := xaRtDataQ("rt_pool_nworkers", 0, __th_30)
-	__th_32 := xaRtDataQ("rt_pool_wake_seq", 0, __th_31)
-	__th_33 := xaRtDataQ("rt_pool_l0_lock", 0, __th_32)
-	__th_34 := xaRtDataQ("rt_pool_l0_job", 0, __th_33)
-	__th_35 := xaRtDataQ("rt_pool_l0_gen", 0, __th_34)
-	__th_36 := xaRtDataQ("rt_pool_l0_done", 0, __th_35)
-	__th_37 := xaRtDataQ("rt_pool_l0_scratch", 0, __th_36)
-	__th_38 := xaRtDataQ("rt_pool_l1_lock", 0, __th_37)
-	__th_39 := xaRtDataQ("rt_pool_l1_job", 0, __th_38)
-	__th_40 := xaRtDataQ("rt_pool_l1_done", 0, __th_39)
-	__th_41 := xaRtDataQ("rt_pool_l1_helpers", 0, __th_40)
-	__th_42 := xaRtDataQ("rt_pool_fut_lock", 0, __th_41)
-	__th_43 := xaRtDataQ("rt_pool_fut_ring", 0, __th_42)
-	__th_44 := xaRtDataQ("rt_pool_fut_head", 0, __th_43)
-	__th_45 := xaRtDataQ("rt_pool_fut_tail", 0, __th_44)
-	__th_46 := xaRtDataQ("rt_peer_lock", 0, __th_45)
-	__th_47 := xaRtDataQ("rt_listen_fd", -1, __th_46)
-	__th_48 := xaRtDataQ("rt_listen_port", 0, __th_47)
-	__th_49 := xaRtDataQ("rt_tcp_conn_cnt", 0, __th_48)
-	__th_50 := xaRtDataQ("rt_remote_pend", 0, __th_49)
-	__th_51 := xaRtDataQ("rt_cpend_next", 0, __th_50)
-	__th_52 := xaRtDataQ("rt_hs_next", 0, __th_51)
-	__th_53 := xaRtDataQ("rt_ux_fd_lock", 0, __th_52)
-	__th_54 := xaRtDataQ("rt_ux_fd_generation", 0, __th_53)
-	__th_55 := xaRtDataQ("rt_shm_generation", 0, __th_54)
-	__th_56 := xaRtDataQ("rt_proc_lock", 0, __th_55)
-	__th_57 := xaRtDataQ("rt_proc_generation", 0, __th_56)
-	__th_58 := xaRtDataQ("rt_rl_stdin_poison", 0, __th_57)
-	__th_59 := xaRtDataQ("rt_opt_sbworker", 0, __th_58)
-	__th_60 := xaRtDataQ("m4b_opt_call_cstr", 0, __th_59)
-	__th_61 := xaRtDataQ("m4b_opt_out_cstr", 0, __th_60)
-	__th_62 := xaRtDataQ("m4b_opt_outelf_cstr", 0, __th_61)
-	__th_63 := xaRtDataQ("m4b_opt_outelfhex_cstr", 0, __th_62)
-	__th_64 := xaRtDataQ("m4b_opt_jit_cstr", 0, __th_63)
-	__th_65 := xaRtDataQ("m4b_opt_bench", 0, __th_64)
-	__th_66 := xaRtDataQ("m4b_opt_gcstats", 0, __th_65)
-	__th_67 := xaRtDataQ("m4b_opt_raw", 0, __th_66)
-	__th_68 := xaRtDataQ("m4b_opt_fmtprog", 0, __th_67)
-	__th_69 := xaRtDataQ("m4b_opt_profile", 0, __th_68)
-	__th_70 := xaRtDataQ("m4b_opt_profjson", 0, __th_69)
-	__th_71 := xaRtDataQ("m4b_opt_compd", 0, __th_70)
-	__th_72 := xaRtDataQ("m4b_opt_rinit", 0, __th_71)
-	__th_73 := xaRtDataQ("m4b_opt_rstep", 0, __th_72)
-	__th_74 := xaRtDataQ("m4b_opt_rreply", 0, __th_73)
-	__th_75 := xaRtDataQ("m4b_opt_tsep", 0, __th_74)
-	__th_76 := xaRtDataQ("m4b_opt_sfile", 0, __th_75)
-	__th_77 := xaAirM4bRtDataFpxFlags(__th_76)
-	__th_78 := xaRtDataQ("rt_has_sha_ni", 0, __th_77)
-	__th_79 := xaRtDataQ("rt_has_sse42", 0, __th_78)
-	__th_80 := xaRtDataQ("rt_nur_rsv_base", 0, __th_79)
-	__th_81 := xaRtDataQ("rt_nur_rsv_end", 0, __th_80)
-	return xaRtDataQ("rt_arena_epoch_gen", 0, __th_81)
+	__th_17 := xaRtDataQ("rt_actor_lock", 0, __th_16)
+	__th_18 := xaRtDataQ("rt_mon_fl_lock", 0, __th_17)
+	__th_19 := xaRtDataQ("rt_mon_freelist", 0, __th_18)
+	__th_20 := xaRtDataQ("rt_msg_slab_lock", 0, __th_19)
+	__th_21 := xaRtDataQ("rt_msg_slab_head", 0, __th_20)
+	__th_22 := xaRtDataQ("rt_msg_slab_cnt", 0, __th_21)
+	__th_23 := xaRtDataQ("rt_xf_blk_lock", 0, __th_22)
+	__th_24 := xaAirM4bDataZ("rt_xf_blk_head", 40, __th_23)
+	__th_25 := xaAirM4bDataZ("rt_xf_blk_cnt", 40, __th_24)
+	__th_26 := xaRtDataQ("rt_dead_thr_lock", 0, __th_25)
+	__th_27 := xaRtDataQ("rt_dead_thr_head", 0, __th_26)
+	__th_28 := xaRtDataQ("rt_pool_lock", 0, __th_27)
+	__th_29 := xaRtDataQ("rt_pool_inited", 0, __th_28)
+	__th_30 := xaRtDataQ("rt_pool_nworkers", 0, __th_29)
+	__th_31 := xaRtDataQ("rt_pool_wake_seq", 0, __th_30)
+	__th_32 := xaRtDataQ("rt_pool_l0_lock", 0, __th_31)
+	__th_33 := xaRtDataQ("rt_pool_l0_job", 0, __th_32)
+	__th_34 := xaRtDataQ("rt_pool_l0_gen", 0, __th_33)
+	__th_35 := xaRtDataQ("rt_pool_l0_done", 0, __th_34)
+	__th_36 := xaRtDataQ("rt_pool_l0_scratch", 0, __th_35)
+	__th_37 := xaRtDataQ("rt_pool_l1_lock", 0, __th_36)
+	__th_38 := xaRtDataQ("rt_pool_l1_job", 0, __th_37)
+	__th_39 := xaRtDataQ("rt_pool_l1_done", 0, __th_38)
+	__th_40 := xaRtDataQ("rt_pool_l1_helpers", 0, __th_39)
+	__th_41 := xaRtDataQ("rt_pool_fut_lock", 0, __th_40)
+	__th_42 := xaRtDataQ("rt_pool_fut_ring", 0, __th_41)
+	__th_43 := xaRtDataQ("rt_pool_fut_head", 0, __th_42)
+	__th_44 := xaRtDataQ("rt_pool_fut_tail", 0, __th_43)
+	__th_45 := xaRtDataQ("rt_peer_lock", 0, __th_44)
+	__th_46 := xaRtDataQ("rt_listen_fd", -1, __th_45)
+	__th_47 := xaRtDataQ("rt_listen_port", 0, __th_46)
+	__th_48 := xaRtDataQ("rt_tcp_conn_cnt", 0, __th_47)
+	__th_49 := xaRtDataQ("rt_remote_pend", 0, __th_48)
+	__th_50 := xaRtDataQ("rt_cpend_next", 0, __th_49)
+	__th_51 := xaRtDataQ("rt_hs_next", 0, __th_50)
+	__th_52 := xaRtDataQ("rt_ux_fd_lock", 0, __th_51)
+	__th_53 := xaRtDataQ("rt_ux_fd_generation", 0, __th_52)
+	__th_54 := xaRtDataQ("rt_shm_generation", 0, __th_53)
+	__th_55 := xaRtDataQ("rt_proc_lock", 0, __th_54)
+	__th_56 := xaRtDataQ("rt_proc_generation", 0, __th_55)
+	__th_57 := xaRtDataQ("rt_rl_stdin_poison", 0, __th_56)
+	__th_58 := xaRtDataQ("rt_opt_sbworker", 0, __th_57)
+	__th_59 := xaRtDataQ("m4b_opt_call_cstr", 0, __th_58)
+	__th_60 := xaRtDataQ("m4b_opt_out_cstr", 0, __th_59)
+	__th_61 := xaRtDataQ("m4b_opt_outelf_cstr", 0, __th_60)
+	__th_62 := xaRtDataQ("m4b_opt_outelfhex_cstr", 0, __th_61)
+	__th_63 := xaRtDataQ("m4b_opt_jit_cstr", 0, __th_62)
+	__th_64 := xaRtDataQ("m4b_opt_bench", 0, __th_63)
+	__th_65 := xaRtDataQ("m4b_opt_gcstats", 0, __th_64)
+	__th_66 := xaRtDataQ("m4b_opt_raw", 0, __th_65)
+	__th_67 := xaRtDataQ("m4b_opt_fmtprog", 0, __th_66)
+	__th_68 := xaRtDataQ("m4b_opt_profile", 0, __th_67)
+	__th_69 := xaRtDataQ("m4b_opt_profjson", 0, __th_68)
+	__th_70 := xaRtDataQ("m4b_opt_compd", 0, __th_69)
+	__th_71 := xaRtDataQ("m4b_opt_rinit", 0, __th_70)
+	__th_72 := xaRtDataQ("m4b_opt_rstep", 0, __th_71)
+	__th_73 := xaRtDataQ("m4b_opt_rreply", 0, __th_72)
+	__th_74 := xaRtDataQ("m4b_opt_tsep", 0, __th_73)
+	__th_75 := xaRtDataQ("m4b_opt_sfile", 0, __th_74)
+	__th_76 := xaAirM4bRtDataFpxFlags(__th_75)
+	__th_77 := xaRtDataQ("rt_has_sha_ni", 0, __th_76)
+	__th_78 := xaRtDataQ("rt_has_sse42", 0, __th_77)
+	__th_79 := xaRtDataQ("rt_nur_rsv_base", 0, __th_78)
+	__th_80 := xaRtDataQ("rt_nur_rsv_end", 0, __th_79)
+	return xaRtDataQ("rt_arena_epoch_gen", 0, __th_80)
 }
 
 // Pack byte-addressed CLI C strings without inter-string padding; tagged diagnostics still self-align.
@@ -1921,8 +3171,8 @@ func xaAirM4bShakeRtDataLoop(xs any, liveLbls any, pin any, keep any, pendAlign 
 	}
 }
 
-// Assemble the complete M4b runtime `.data` section: GC root ranges, hash buckets, scalars, strings, builtin closures, and JIT symtab.
-func xaAirM4bRtDataOpts(bcloRefs any, jitSyms any) any {
+// Assemble the complete M4b runtime `.data` section using a pre-built `bclo-tbl` (avoids rebuilding the closure table).
+func xaAirM4bRtDataOptsTbl(bcloRefs any, jitSyms any, bcloTbl any) any {
 	__th_1 := xaAsm(
 		nil,
 		align8(),
@@ -1980,20 +3230,34 @@ func xaAirM4bRtDataOpts(bcloRefs any, jitSyms any) any {
 	)
 	__th_2 := xaAirM4bRtDataScalars(__th_1)
 	__th_3 := xaAirM4bRtDataCstrs(__th_2)
-	__th_4 := xaAirM4bDataBclos(bcloRefs, xaAirRtBcloTable(), __th_3)
+	__th_4 := xaAirM4bDataBclos(
+		bcloRefs,
+		func() any { if (bcloTbl == nil) { return xaAirRtBcloTable() }; return bcloTbl }(),
+		__th_3,
+	)
 	__th_5 := xaAirM4bRtSymtabOnto(jitSyms, __th_4)
 	return reverse(__th_5)
 }
 
-// Assemble M4b runtime `.data` shaken directly by referenced label map `live-lbls` (full unshaken layout for JIT
-// hosts or when `live-lbls` is nil). Both the ELF linker and `xa-m4b-verify-grounding` feed identical label sets.
-func xaAirM4bRtDataShaken(bcloRefs any, jitSyms any, liveLbls any) any {
-	base := xaAirM4bRtDataOpts(bcloRefs, jitSyms)
+// Assemble the complete M4b runtime `.data` section: GC root ranges, hash buckets, scalars, strings, builtin closures, and JIT symtab.
+func xaAirM4bRtDataOpts(bcloRefs any, jitSyms any) any {
+	return xaAirM4bRtDataOptsTbl(bcloRefs, jitSyms, nil)
+}
+
+// Assemble M4b runtime `.data` shaken directly by `live-lbls` using a pre-built `bclo-tbl`.
+func xaAirM4bRtDataShakenTbl(bcloRefs any, jitSyms any, liveLbls any, bcloTbl any) any {
+	base := xaAirM4bRtDataOptsTbl(bcloRefs, jitSyms, bcloTbl)
 	if ((!(jitSyms == nil)) || (liveLbls == nil)) {
 		return base
 	} else {
 		return xaAirM4bShakeRtDataLoop(base, liveLbls, nil, nil, nil, nil)
 	}
+}
+
+// Assemble M4b runtime `.data` shaken directly by referenced label map `live-lbls` (full unshaken layout for JIT
+// hosts or when `live-lbls` is nil). Both the ELF linker and `xa-m4b-verify-grounding` feed identical label sets.
+func xaAirM4bRtDataShaken(bcloRefs any, jitSyms any, liveLbls any) any {
+	return xaAirM4bRtDataShakenTbl(bcloRefs, jitSyms, liveLbls, nil)
 }
 
 // Emit the PAL-only `.data` globals (tracked perm slabs, --lib lifecycle and library-thread state, pool worker

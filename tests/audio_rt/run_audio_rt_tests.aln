@@ -529,6 +529,94 @@
                   t)
            (gate-fail (cat "emitted zero-step/SIf/deep-150 certificate failed Lean verification:\n" (at r0 1)))))))))
 
+;; Expected `#print axioms AdspWave345.<name>` lines in order.
+(def- w345-axioms-lines ((names (list str)) (acc str)) -> str
+  (if (null names)
+    acc
+    (w345-axioms-lines (cdr names) (cat acc "#print axioms AdspWave345." (car names) "\n"))))
+
+;; True when a copy of AdspWave345.lean violates its static rules, axiom tail, or frozen statement contract.
+(def- wave345-rejected-p ((w345 str) (contract str)) -> bool
+  (let* ((body-end (string-find w345 "\n-- Axiom audit:" 0))
+         (body (if (fx< body-end 0) "" (sub w345 0 body-end)))
+         (tail (if (fx< body-end 0) "" (sub w345 (fx+ body-end 1) (len w345))))
+         (names (cert/cert-theorem-names body))
+         (want-tail (w345-axioms-lines names "-- Axiom audit: one report for every public theorem above.\n"))
+         (norm (replace-once (replace-once body "namespace AdspWave345\n" "namespace AdspCertificates\n")
+                             "end AdspWave345" "end AdspCertificates")))
+    (or (fx< body-end 0)
+        (s/starts-with w345 "import ")
+        (s/contains w345 "\nimport ")
+        (not (s/contains body "namespace AdspWave345\n"))
+        (not (s/contains body "end AdspWave345"))
+        (equal norm "")
+        (not (null (cert/cert-source-violations norm)))
+        (not (fx= (len names) 27))
+        (not (equal tail want-tail))
+        (not (equal (cert/cert-spec body) contract)))))
+
+;; Static source-rule, frozen-contract, axiom-block, and 4 negative controls on AdspWave345.lean.
+(def- gate-wave345-fresh ((w345 (? str)) (wcontract (? str))) -> bool !io
+  (cond
+    ((null w345) (gate-fail "cannot read bench/verify/audio_rt/AdspWave345.lean"))
+    ((null wcontract) (gate-fail "cannot read bench/verify/audio_rt/AdspWave345Contract.txt"))
+    ((wave345-rejected-p w345 wcontract)
+     (gate-fail "AdspWave345.lean breaks a source rule, axiom-block check, or frozen AdspWave345Contract.txt"))
+    (t
+     (let* ((weak (replace-once w345 "aecDtNext rawCnt capOk farAct dtRaw divP ≤ 24 := by" "True := by"))
+            (gone (replace-once w345 "theorem fifo_trace_preserves_inv " "theorem fifo_trace_preserves_inv_gone "))
+            (redef (replace-once w345 "  let c0 := Nat.min rawCnt 24\n" "  let c0 := 0\n"))
+            (imp0 (cat "import Std\n" w345)))
+       (cond
+         ((or (equal weak "") (equal gone "") (equal redef ""))
+          (gate-fail "wave345 negative test setup: a mutation target is missing from AdspWave345.lean"))
+         ((not (wave345-rejected-p weak wcontract))
+          (gate-fail "AdspWave345.lean: a weakened aec_dt_cnt_bounded statement was accepted"))
+         ((not (wave345-rejected-p gone wcontract))
+          (gate-fail "AdspWave345.lean: a renamed fifo_trace_preserves_inv theorem was accepted"))
+         ((not (wave345-rejected-p redef wcontract))
+          (gate-fail "AdspWave345.lean: a redefined aecDtNext model was accepted"))
+         ((not (wave345-rejected-p imp0 wcontract))
+          (gate-fail "AdspWave345.lean: a line-1 import Std was accepted"))
+         (t (progn (print (cat "[OK] verify-audio-rt: bench/verify/audio_rt/AdspWave345.lean "
+                               "source rules, axiom block, and frozen AdspWave345Contract.txt are fresh; 4 negatives rejected"))
+                   t)))))))
+
+;; Verify bench/verify/audio_rt/AdspWave345.lean on a private snapshot with negative controls (injected sorry,
+;; dropped axiom report, and broken proof).
+(def- gate-wave345-lean ((root str) (lean-bin str) (w345-opt (? str))) -> bool (!io !fs !exec !try)
+  (let ((tdir (sh/mktemp-dir "audio_rt_w345_gate"))
+        (w345 (if (null w345-opt) "" w345-opt)))
+    (cond
+      ((null w345-opt) (gate-fail "cannot read bench/verify/audio_rt/AdspWave345.lean"))
+      ((null tdir) (gate-fail "cannot create a temporary directory for AdspWave345"))
+      (t
+       (let* ((n (len (cert/cert-theorem-names w345)))
+              (ok-line (cat "[OK] AdspWave345.lean: " (str n) " public theorem(s), " (str n) " axiom report(s) verified"))
+              (r0 (verify-copy-as root lean-bin tdir "AdspWave345.lean" w345))
+              (sorry-copy (replace-once w345 "  unfold clearBit setBit; omega\n" "  sorry\n"))
+              (drop-copy (replace-once w345 "#print axioms AdspWave345.clearBit_setBit\n" ""))
+              (broken-copy (replace-once w345 "  unfold clearBit setBit; omega\n" "  rfl\n"))
+              (r1 (verify-copy-as root lean-bin tdir "AdspWave345.lean" sorry-copy))
+              (r2 (verify-copy-as root lean-bin tdir "AdspWave345.lean" drop-copy))
+              (r3 (verify-copy-as root lean-bin tdir "AdspWave345.lean" broken-copy))
+              (_ (sh/rm-rf tdir)))
+         (cond
+           ((not (and (equal (at r0 0) "0") (s/contains (at r0 1) ok-line)))
+            (gate-fail (cat "run_verify rejected AdspWave345.lean:\n" (at r0 1))))
+           ((or (equal sorry-copy "") (equal drop-copy "") (equal broken-copy ""))
+            (gate-fail "negative test setup: a mutation target is missing from AdspWave345.lean"))
+           ((not (rejected-file-for r1 "AdspWave345.lean" "forbidden token(s) [sorry]"))
+            (gate-fail "AdspWave345.lean: an injected sorry was not rejected as such"))
+           ((not (rejected-file-for r2 "AdspWave345.lean" "without a '#print axioms' command: AdspWave345.clearBit_setBit"))
+            (gate-fail "AdspWave345.lean: a dropped axiom report was not rejected as such"))
+           ((not (and (rejected-file-for r3 "AdspWave345.lean" "lean exited") (lean-exit1-p (at r3 1) 0)
+                      (not (s/contains (at r3 1) "timed out"))))
+            (gate-fail "AdspWave345.lean: a broken proof was not rejected by a Lean error"))
+           (t (progn (print (cat "[OK] verify-audio-rt: AdspWave345.lean " (str n)
+                                 " theorems verified on a private snapshot; negative controls rejected"))
+                     t))))))))
+
 ;; Run the Lean gate; returns 1 when the proofs ran, 0 when they were skipped, -1 on failure.
 (def- run-gate ((root str) (require-lean bool)) -> i64 (!io !fs !fs-ro !exec !try)
   (let ((model (read-opt root (cert/cert-model-path)))
@@ -536,9 +624,12 @@
         (contract (read-opt root (cert/cert-contract-path)))
         (helpers (read-opt root (cert/cert-helpers-file-path)))
         (hcontract (read-opt root (cert/cert-helpers-contract-path)))
+        (w345 (read-opt root "bench/verify/audio_rt/AdspWave345.lean"))
+        (wcontract (read-opt root "bench/verify/audio_rt/AdspWave345Contract.txt"))
         (extracted (extract-voice-alloc root)))
     (if (not (and (gate-fresh model committed contract)
                   (gate-helpers-fresh helpers hcontract extracted)
+                  (gate-wave345-fresh w345 wcontract)
                   (gen-check-ok root)))
       -1
       (let ((lean-bin (sh/find-lean)))
@@ -551,6 +642,7 @@
            (progn (print-err "[FAIL] verify-audio-rt: expected exact Lean 4.36.0") -1))
           ((and (gate-lean root lean-bin committed)
                 (gate-helpers-lean root lean-bin helpers)
+                (gate-wave345-lean root lean-bin w345)
                 (gate-emit-lean root lean-bin model)) 1)
           (t -1))))))
 

@@ -3971,14 +3971,17 @@ xa_be_x64_list_longer_p(Xs, N) ->
         end
     end.
 
-%% True when inverted loop body starting at `xs` reaches back-edge `(7 h)` within `k` ops without indirect jumps.
+%% True when inverted loop body starting at `xs` reaches back-edge `(7 h)` within `k` ops without calls or indirect jumps.
 % local
 xa_be_x64_tight_b1_p(Xs, H, K) ->
     case ((Xs =:= nil orelse Xs =:= []) orelse (K =< 0)) of
         true -> nil;
         false -> case ((al_car(al_car(Xs)) =:= 7) andalso (al_nth(1, al_car(Xs)) =:= H)) of
             true -> true;
-            false -> case (al_car(al_car(Xs)) =:= 60) of
+            false -> case al_truthy(begin
+                Op = al_car(al_car(Xs)),
+                ((Op =:= 9) orelse (Op =:= 59) orelse (Op =:= 60))
+            end) of
                 true -> nil;
                 false -> xa_be_x64_tight_b1_p(al_cdr(Xs), H, al_wrap((K - 1)))
             end

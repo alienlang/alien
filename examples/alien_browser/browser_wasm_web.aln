@@ -212,13 +212,19 @@
   (cons (clampi (fx/ (fx* (clampi vw 1 4096) dq) 16) 1 2560)
         (clampi (fx/ (fx* (clampi vh 1 4096) dq) 16) 1 1600)))
 
+;; Decode hex nibble ASCII code (0..15).
+(def- hex-nib ((b i64)) -> i64 (if (fx<= b 57) (fx- b 48) (fx- b 87)))
+
+;; Decode lowercase hex string `h` into raw bytes inside `sb`.
+(def- hex-to-str ((h str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (hex-to-str h (fx+ i 2) n (strbuf-push-byte! sb (fxor (fxshl (hex-nib (byte h i)) 4) (hex-nib (byte h (fx+ i 1))))))))
+
 ;; Common web typography punctuation (en/em dash, curly quotes, bullet, ellipsis, (c), middle dot, arrows),
-;; built from UTF-8 bytes so the source stays ASCII-only.
+;; built from UTF-8 hex so the source stays ASCII-only and compact.
 (def- extra-punct-str () -> str
-  (let ((u (u8-vec-from-list (list 226 128 147 226 128 148 226 128 152 226 128 153 226 128 156
-                                   226 128 157 226 128 162 226 128 166 194 169 194 183
-                                   226 134 144 226 134 146))))
-    (bytes-from-tvec u 0 (u8-vec-len u))))
+  (hex-to-str "e28093e28094e28098e28099e2809ce2809de280a2e280a6c2a9c2b7e28690e28692" 0 68 (strbuf-new 34)))
 
 ;; Parse TrueType bytes into slot 0=sans, 1=bold or 2=mono, build its layout-metrics atlas and an empty paint atlas
 ;; (glyphs are rasterized lazily, per character, at the exact physical sizes a page draws), then persist them in
@@ -236,25 +242,10 @@
           (ffi-state-set (bw-with-font (bw-state) slot font atlas mets))
           0))))))
 
-;; Boxes of `bs[i, n)` that `web-paint-page!` would paint for CSS rows `[s0, s1)` (same 8 px cull margin and
-;; opacity test), in display order, prepended to `acc` in reverse.
-(def- vis-boxes ((bs (vec we/WebBox)) (i i64) (n i64) (s0 i64) (s1 i64) (acc (list we/WebBox))) -> (list we/WebBox)
-  (if (fx>= i n)
-    acc
-    (let ((b (at bs i)))
-      (vis-boxes bs (fx+ i 1) n s0 s1 (if (box-visible? b s0 s1) (cons b acc) acc)))))
-
-;; `pg` restricted to the boxes visible in CSS rows `[s0, s1)`, so each paint strip scans only on-screen boxes
-;; (decoded images and controls are kept: the engine culls images itself).
+;; `pg` restricted to the boxes visible in CSS rows `[s0, s1)` with remapped overflow clips, so each paint strip
+;; scans only on-screen boxes and clips (decoded images and controls are kept: the engine culls images itself).
 (def- visible-page ((pg we/WebPage) (s0 i64) (s1 i64)) -> we/WebPage
-  (if (or (fx> (len (we/webpage-stickies pg)) 0) (fx> (len (we/webpage-fixeds pg)) 0))
-    pg
-    (let ((bs (we/webpage-boxes pg)))
-      (we/make-webpage-v9 (we/webpage-url pg) (we/webpage-title pg) (we/webpage-bg-rgba pg) (we/webpage-content-h pg)
-        (we/webpage-vw pg) (we/webpage-vh pg) (apply vec (reverse (vis-boxes bs 0 (len bs) s0 s1 nil)))
-        (we/webpage-scripts-ran pg) (we/webpage-scripts-skipped pg) (we/webpage-ignored-tags pg)
-        (we/webpage-console-logs pg) (we/webpage-js-state pg) (we/webpage-raw-html pg)
-        (we/webpage-imgs pg) (we/webpage-controls pg)))))
+  (we/web-page-visible-view pg s0 s1))
 
 ;; Effective font slot of a box (mirrors the page engine: bold and mono fall back to sans when not loaded).
 (def- eff-slot ((st BwState) (slot i64)) -> i64
@@ -543,20 +534,20 @@
       (if (null pg) -1 (paint-page-out (bw-state) pg vw vh dpr-q4 scroll-y out-buf out-cap)))))
 
 ;; Index of the topmost form control of `cs[0, i]` containing page point `(x, y)`, or -1.
-(def- ctl-at ((cs (vec we/WebControl)) (i i64) (x i64) (y i64)) -> i64
+(def- hit-ctl-rev ((cs (vec we/WebControl)) (i i64) (x i64) (y i64)) -> i64
   (cond
     ((fx< i 0) -1)
     ((let ((c (at cs i)))
        (and (fx>= x (we/webcontrol-x c)) (fx< x (fx+ (we/webcontrol-x c) (we/webcontrol-w c)))
             (fx>= y (we/webcontrol-y c)) (fx< y (fx+ (we/webcontrol-y c) (we/webcontrol-h c)))))
      i)
-    (t (ctl-at cs (fx- i 1) x y))))
+    (t (hit-ctl-rev cs (fx- i 1) x y))))
 
 ;; Click kind for the host: the control kind (`input`, `textarea`, `checkbox`, `submit`, `button`) under the
 ;; point, else `link` when a link was followed, `js` when a script handler changed the DOM, or `none`.
 (def- click-kind ((pg we/WebPage) (x i64) (y i64) (nav str) (changed bool)) -> str
   (let* ((cs (we/webpage-controls pg))
-         (ci (ctl-at cs (fx- (len cs) 1) x y)))
+         (ci (hit-ctl-rev cs (fx- (len cs) 1) x y)))
     (cond ((fx>= ci 0) (we/webcontrol-kind (at cs ci))) ((fx> (len nav) 0) "link") (changed "js") (t "none"))))
 
 ;; Strip stale restored keys for a clicked `<summary>` or `<select>` so the engine's toggle/cycle takes effect cleanly.
@@ -999,16 +990,6 @@
 ;; Stub redirecting WAV/FLAC PCM decoding to the lazy on-demand alien_browser_media.wasm module; always returns -1.
 (def browser-web-decode-audio-wav-pcm ((wav-ptr any) (wav-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
   -1)
-
-;; Index of topmost WebControl containing page coords (x, y), or -1.
-(def- hit-ctl-rev ((cs (vec we/WebControl)) (i i64) (x i64) (y i64)) -> i64
-  (if (fx< i 0)
-    -1
-    (let ((c (at cs i)))
-      (if (and (fx>= x (we/webcontrol-x c)) (fx< x (fx+ (we/webcontrol-x c) (we/webcontrol-w c)))
-               (fx>= y (we/webcontrol-y c)) (fx< y (fx+ (we/webcontrol-y c) (we/webcontrol-h c))))
-        i
-        (hit-ctl-rev cs (fx- i 1) x y)))))
 
 ;; Index of topmost WebBox containing page coords (x, y), or -1.
 (def- hit-box-rev ((bs (vec we/WebBox)) (i i64) (x i64) (y i64)) -> i64

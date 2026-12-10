@@ -133,7 +133,8 @@
            (write-out j out-buf out-cap)))))))
 
 ;; Decode untrusted WAV or FLAC bytes into contiguous little-endian signed 16-bit interleaved PCM bytes;
-;; enforces V15 decoded PCM cap (<= 15,360,000 B / 3,840,000 frames), real `"rate"`, & exact packed length BEFORE returning!
+;; enforces V15 decoded PCM cap (<= 15,360,000 B / 3,840,000 frames), real `"rate"`, & exact packed length BEFORE returning,
+;; and returns byte length (>= 0), (-1 - need) if out-cap is too small, or -1 on decode/validation error.
 (def browser-media-decode-audio-pcm ((raw-ptr any) (raw-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
   (cond
     ((or (fx< raw-len 0) (fx> raw-len (max-media-bytes)) (fx< out-cap 0) (ffi-ptr-null? raw-ptr)) -1)
@@ -157,9 +158,7 @@
                      (match (audrt/audio-rt-validate-buffer sp n)
                        ((res/Err _) -1)
                        ((res/Ok _)
-                        (if (or (fx> n (audrt/AUDIO-RT-MAX-PCM-BYTES)) (ffi-ptr-null? out-buf) (fx< out-cap n))
-                          -1
-                          (progn (ffi-write-bytes out-buf out-cap pcm) n))))))))))))))))
+                        (if (fx> n (audrt/AUDIO-RT-MAX-PCM-BYTES)) -1 (write-out pcm out-buf out-cap))))))))))))))))
 
 ;; Decode untrusted RFC 8878 Zstandard bytes under strict bomb/window/sequence budgets into out-buf;
 ;; returns decompressed byte length (>= 0), (-1 - need) if out-cap is too small, or -1 on error.
@@ -479,7 +478,11 @@
   (if (and (mapp m) (has m k)) (if (get m k) t nil) def-v))
 
 (def- json-int-or ((m any) (k str) (def-v i64)) -> i64
-  (let ((v (get-or m k nil))) (cond ((fixnump v) v) ((f64p v) (int v)) (t def-v))))
+  (let ((v (get-or m k nil)))
+    (cond
+      ((fixnump v) v)
+      ((and (f64p v) (f64= v v) (f64> v -1000000000000.0) (f64< v 1000000000000.0)) (int v))
+      (t def-v))))
 (def- json-str-or ((m any) (k str) (def-v str)) -> str
   (let ((v (get-or m k nil))) (if (stringp v) v def-v)))
 
@@ -492,7 +495,8 @@
                (title (json-str-or it "title" "")) (vis0 (json-int-or it "visits" 1))
                (vis (if (fx< vis0 0) 0 vis0)))
           (parse-omnibox-docs arr (fx+ i 1) n
-            (if (and (fx> (len url) 0) (or (equal kind "bookmark") (equal kind "history") (equal kind "tab")))
+            (if (and (fx> (len url) 0) (fx<= (len url) 2048) (fx<= (len title) 512)
+                     (or (equal kind "bookmark") (equal kind "history") (equal kind "tab")))
               (cons (omni/make-omniboxdoc id kind url title vis) acc) acc)))))))
 
 ;; Pure BM25 Omnibox search over bookmarks/history/tabs JSON array (moved off cold boot in Diet Wave 5).

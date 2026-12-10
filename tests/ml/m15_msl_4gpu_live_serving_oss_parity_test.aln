@@ -138,6 +138,36 @@
         (print "  [PASS] Pure-host OpenAI SSE + mb=2 split + zero-starvation mixed sched + radix dedup + 0-leak OK")
         t))))
 
+;; Verifies lockstep LRPF equalization on concurrent bounded-suffix bursts (zero premature decode
+;; interrupts on C=8) and adaptive decode-aware mixed budget capping when arrivals overlap decodes.
+(def- test-host-adaptive-tail () -> bool (!io)
+  (let* ((sc0 (srv/tp4-sched-new 8 128 128 128 nil (list 128001)))
+         (sc1 (srv/tp4-sched-submit sc0 1 (iota 10 64 nil) 4 t))
+         (sc2 (srv/tp4-sched-submit sc1 2 (iota 20 64 nil) 4 t))
+         (sc3 (srv/tp4-sched-submit sc2 3 (iota 30 64 nil) 4 t))
+         (sc4 (srv/tp4-sched-submit sc3 4 (iota 40 64 nil) 4 t))
+         ;; Step 1: 4 concurrent 64-tok requests equalize 32 toks each (0 premature decodes!)
+         (pl1 (srv/tp4-sched-plan sc4))
+         (sc5 (nth 0 pl1)) (segs1 (nth 1 pl1)) (lr1 (nth 2 pl1)) (pi1 (nth 3 pl1)))
+    (check "lockstep step 1 schedules all 4 equalized slices" (fx= (length segs1) 4))
+    (check "lockstep step 1 emits 0 premature decodes" (null lr1))
+    (let* ((ar1 (srv/tp4-sched-apply-outs sc5 lr1 nil pi1))
+           ;; Step 2: all 4 finish remaining 32 tokens simultaneously (4 logits emitted together!)
+           (pl2 (srv/tp4-sched-plan (car ar1)))
+           (sc6 (nth 0 pl2)) (lr2 (nth 2 pl2)) (pi2 (nth 3 pl2)))
+      (check "lockstep step 2 finishes all 4 requests together" (fx= (length lr2) 4))
+      (let* ((ar2 (srv/tp4-sched-apply-outs sc6 lr2 (list 50 51 52 53) pi2))
+             ;; Dynamic arrival while 4 streams decode: mixed step capped at mix-budget=64 (4 dec + 60 pf)
+             (sc7 (srv/tp4-sched-submit (car ar2) 5 (iota 100 100 nil) 2 t))
+             (pl3 (srv/tp4-sched-plan sc7))
+             (segs3 (nth 1 pl3))
+             (pf-seg (nth 4 segs3)))
+        (check "adaptive mixed step mixes 4 decodes + 1 capped prefill" (fx= (length segs3) 5))
+        (check "adaptive mixed budget caps piggybacked prefill to 60 tokens (T<=64)"
+               (fx= (length (nth 2 pf-seg)) 60))
+        (print "  [PASS] Pure-host lockstep LRPF equalization + adaptive decode-aware mixed budget OK")
+        t))))
+
 ;; ---------------------------------------------------------------------------
 ;; 2. Fail-Closed MSL-13 JSON Schema, 3-Trial Medians & 3/3 SHA-256 Verification
 ;; ---------------------------------------------------------------------------
@@ -513,6 +543,7 @@
   (test-host-oai)
   (test-host-buckets)
   (test-host-scheduler)
+  (test-host-adaptive-tail)
   (test-json "bench/ml/results_msl_4gpu_live_serving_oss.json")
   (let ((ngpus (count-cuda-gpus)))
     (if (fx< ngpus 4)
