@@ -1258,6 +1258,7 @@ def xav_a64_neg_b4_cases_a() -> list[Any]:
                 [sym("mov-rr"), 29, 31],
                 [sym("sub-i"), 31, 31, 16],
                 [sym("stur-x"), 19, 29, -16],
+                [sym("stur-x"), 0, 29, -8],
                 [sym("movz"), 19, 1, 0],
                 [sym("ldur-x"), 19, 29, -8],
                 [sym("mov-rr"), 31, 29],
@@ -1659,6 +1660,9 @@ def xav_a64_w6_clo_call(fname: str, pre: list[Any]) -> list[Any]:
                 [sym("and-bm"), 17, 0, 0, 2],
                 [sym("cmp-i"), 17, 4],
                 [sym("bcond"), "ne", ".Lx"],
+                [sym("ldur-x"), 17, 0, 12],
+                [sym("cmp-i"), 17, 1],
+                [sym("bcond"), "ne", ".Lx"],
                 [sym("mov-rr"), 9, 0],
                 [sym("ldur-x"), 16, 0, 4],
                 [sym("blr"), 16],
@@ -1774,7 +1778,7 @@ def xav_a64_neg_w6_a7_cases_a() -> list[Any]:
             "a64-neg-w6-a7-stack-uninit",
             True,
             xav_a64_w6_clo_call("xfn_w6a9", [[sym("ldur-x"), 0, 29, -16]]),
-            "unvalidated indirect call blr x16"
+            "read of unwritten stack bytes"
         ],
         [
             "a64-neg-w6-a7-stack-partial",
@@ -2181,6 +2185,7 @@ def xav_a64_neg_w6_a6_cases() -> list[Any]:
                 [sym("stp-pre"), 29, 30, 31, -2],
                 [sym("mov-rr"), 29, 31],
                 [sym("sub-i"), 31, 31, 16],
+                [sym("stp-off"), 0, 1, 29, -2],
                 [sym("ldp-d-off"), 10, 11, 29, -2],
                 [sym("mov-rr"), 31, 29],
                 [sym("ldp-post"), 29, 30, 31, 2],
@@ -2197,6 +2202,7 @@ def xav_a64_neg_w6_a6_cases() -> list[Any]:
                 [sym("mov-rr"), 29, 31],
                 [sym("sub-i"), 31, 31, 16],
                 [sym("stur-d"), 8, 29, -16],
+                [sym("stur-x"), 0, 29, -8],
                 [sym("fmov-dx"), 8, 0],
                 [sym("ldur-d"), 8, 29, -8],
                 [sym("mov-rr"), 31, 29],
@@ -3202,6 +3208,7 @@ def xav_a64_w6_pos_cases() -> list[Any]:
                 [sym("stur-x"), 0, 29, -16],
                 [sym("bl"), "rt_b_car"],
                 [sym("ldur-x"), 0, 29, -16],
+                [sym("movz"), 1, 7, 0],
                 [sym("bl"), "rt_b_cons"]
             ])
         ],
@@ -3288,6 +3295,7 @@ def xav_a64_w6_pos_cases() -> list[Any]:
                 [sym("adr-lbl"), 16, ".Lh"],
                 [sym("stp-off"), 0, 16, 2, 2],
                 [sym("str-x"), 2, 28, 208],
+                [sym("movz"), 0, 7, 0],
                 [sym("bl"), "rt_b_car"],
                 [sym("ldr-x"), 16, 28, 208],
                 [sym("ldr-x"), 16, 16, 0],
@@ -3507,10 +3515,12 @@ def xav_a64_neg_w7_fuel_cases() -> list[Any]:
                 [sym("stp-pre"), 29, 30, 31, -2],
                 [sym("mov-rr"), 29, 31],
                 [sym("sub-i"), 31, 31, 32],
-                [sym("ldr-x"), 12, 28, 328],
-                [sym("subs-i"), 12, 12, 1],
+                [sym("stur-x"), 19, 29, -16],
+                [sym("ldr-x"), 19, 28, 328],
+                [sym("subs-i"), 19, 19, 1],
                 [sym("bl"), "rt_b_cons"],
-                [sym("str-x"), 12, 28, 328],
+                [sym("str-x"), 19, 28, 328],
+                [sym("ldur-x"), 19, 29, -16],
                 [sym("mov-rr"), 31, 29],
                 [sym("ldp-post"), 29, 30, 31, 2],
                 [sym("ret")]
@@ -4675,6 +4685,9 @@ def xav_a64_w87_call(fname: str, pre: list[Any], more: list[Any]) -> list[Any]:
                             [sym("and-bm"), 17, 0, 0, 2],
                             [sym("cmp-i"), 17, 4],
                             [sym("bcond"), "ne", ".Lx"],
+                            [sym("ldur-x"), 17, 0, 12],
+                            [sym("cmp-i"), 17, 1],
+                            [sym("bcond"), "ne", ".Lx"],
                             [sym("mov-rr"), 9, 0],
                             [sym("ldur-x"), 16, 0, 4],
                             [sym("blr"), 16],
@@ -5456,7 +5469,13 @@ def xav_a64_w93_clo_reader(fname: str, k: int) -> list[Any]:
 # The closure call through x0's own code word (x9 its closure) that ends most W9-3 capture-count fixtures.
 # local
 def xav_a64_w93_own_call() -> list[Any]:
-    return [[sym("ldur-x"), 16, 0, 4], [sym("blr"), 16]]
+    return [
+        [sym("ldur-x"), 17, 0, 12],
+        [sym("cmp-i"), 17, 1],
+        [sym("bcond"), "ne", ".Lw93x"],
+        [sym("ldur-x"), 16, 0, 4],
+        [sym("blr"), 16]
+    ]
 
 # Negative W9-3 fixtures (direct entry): a function that reads x9 on entry is entered only through the code word of
 # its own closure or by itself with its unmodified entry x9, so another function's guarded heap closure (a direct,
@@ -5539,7 +5558,7 @@ def xav_a64_neg_w93_entry_cases() -> list[Any]:
                 xav_a64_w93_fn("xfn_w93a6r", [[sym("adr-lbl-add"), 0, "xclo_w93a6r", 4], [sym("ret")]]),
                 xav_a64_w87_reader("xfn_lam_9386")
             ]),
-            ("xfn_w93a6@8: function xfn_lam_9386 " + rd)
+            "xfn_w93a6@8: function xfn_lam_9386 reads x9 as its closure environment but is entered with a static closure record in x9 (no captured slots)"
         ],
         [
             "a64-neg-w93-launder-heap-store",
@@ -6649,7 +6668,21 @@ def xav_a64_neg_tc_link_cases() -> list[Any]:
                 [sym("movz"), 0, 4096, 0],
                 [sym("str-x"), 0, 9, 8]
             ]),
-            ("xfn_tcla06@7: " + fp)
+            "xfn_tcla06@6: forbidden MV count/marker store through non-x28 TC copy [x28 + 224]"
+        ],
+        [
+            "a64-neg-tcl-fp-tc-alias-load",
+            True,
+            xav_a64_w6_framed("xfn_tcla06b", [
+                [sym("ldr-x"), 16, 29, 0],
+                [sym("str-x"), 16, 28, 224],
+                [sym("add-i"), 11, 28, 224],
+                [sym("ldr-d"), 0, 11, 0],
+                [sym("fmov-xd"), 9, 0],
+                [sym("movz"), 0, 4096, 0],
+                [sym("str-x"), 0, 9, 8]
+            ]),
+            ("xfn_tcla06b@7: " + fp)
         ],
         [
             "a64-neg-tcl-fp-own-x29",
@@ -7904,7 +7937,58 @@ def xav_run_a64_selftest(comp: str, td: str, rt_a: list[Any], verbose) -> list[A
                                                                                                                                     xav_a64_neg_r159c_cases(),
                                                                                                                                     append(
                                                                                                                                         xav_a64_neg_r159c_cases_b(),
-                                                                                                                                        append(xav_a64_neg_r181b_cases(), append(xav_a64_w2_d4a_neg_cases(), xav_a64_neg_csp_cases()))
+                                                                                                                                        append(
+                                                                                                                                            xav_a64_neg_r181b_cases(),
+                                                                                                                                            append(
+                                                                                                                                                xav_a64_w2_d4a_neg_cases(),
+                                                                                                                                                append(
+                                                                                                                                                    xav_a64_neg_r191_staged_cases(),
+                                                                                                                                                    append(
+                                                                                                                                                        xav_a64_neg_r191_unwritten_cases(),
+                                                                                                                                                        append(
+                                                                                                                                                            xav_a64_neg_r191b_cd_cases(),
+                                                                                                                                                            append(
+                                                                                                                                                                xav_a64_neg_r191c_cases_a(),
+                                                                                                                                                                append(
+                                                                                                                                                                    xav_a64_neg_r191c_cases_b(),
+                                                                                                                                                                    append(
+                                                                                                                                                                        xav_a64_neg_r191d_cases_a(),
+                                                                                                                                                                        append(
+                                                                                                                                                                            xav_a64_neg_r191d_cases_b(),
+                                                                                                                                                                            append(
+                                                                                                                                                                                xav_a64_neg_r191e_cases_a(),
+                                                                                                                                                                                append(
+                                                                                                                                                                                    xav_a64_neg_r191e_cases_b(),
+                                                                                                                                                                                    append(
+                                                                                                                                                                                        xav_a64_neg_r191f_cases_a(),
+                                                                                                                                                                                        append(
+                                                                                                                                                                                            xav_a64_neg_r191f_cases_b(),
+                                                                                                                                                                                            append(
+                                                                                                                                                                                                xav_a64_neg_r191g_cases_a(),
+                                                                                                                                                                                                append(
+                                                                                                                                                                                                    xav_a64_neg_r191g_cases_b(),
+                                                                                                                                                                                                    append(
+                                                                                                                                                                                                        xav_a64_neg_r191h_cases_a(),
+                                                                                                                                                                                                        append(
+                                                                                                                                                                                                            xav_a64_neg_r191h_cases_b(),
+                                                                                                                                                                                                            append(xav_a64_neg_r191h_cases_c(), append(xav_a64_neg_r191i_cases(), xav_a64_neg_csp_cases()))
+                                                                                                                                                                                                        )
+                                                                                                                                                                                                    )
+                                                                                                                                                                                                )
+                                                                                                                                                                                            )
+                                                                                                                                                                                        )
+                                                                                                                                                                                    )
+                                                                                                                                                                                )
+                                                                                                                                                                            )
+                                                                                                                                                                        )
+                                                                                                                                                                    )
+                                                                                                                                                                )
+                                                                                                                                                            )
+                                                                                                                                                        )
+                                                                                                                                                    )
+                                                                                                                                                )
+                                                                                                                                            )
+                                                                                                                                        )
                                                                                                                                     )
                                                                                                                                 )
                                                                                                                             )
@@ -7966,7 +8050,25 @@ def xav_run_a64_selftest(comp: str, td: str, rt_a: list[Any], verbose) -> list[A
                                                         xav_a64_r159b_pos_cases(),
                                                         append(
                                                             xav_a64_r159c_pos_cases(),
-                                                            append(xav_a64_r181b_pos_cases(), append(xav_a64_w2_d4a_pos_cases(), xav_a64_csp_pos_cases()))
+                                                            append(
+                                                                xav_a64_r181b_pos_cases(),
+                                                                append(
+                                                                    xav_a64_w2_d4a_pos_cases(),
+                                                                    append(
+                                                                        xav_a64_r191_pos_cases(),
+                                                                        append(
+                                                                            xav_a64_r191d_pos_cases(),
+                                                                            append(
+                                                                                xav_a64_r191e_pos_cases(),
+                                                                                append(
+                                                                                    xav_a64_r191f_pos_cases(),
+                                                                                    append(xav_a64_r191g_pos_cases(), append(xav_a64_r191h_pos_cases(), xav_a64_csp_pos_cases()))
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
                                                         )
                                                     )
                                                 )

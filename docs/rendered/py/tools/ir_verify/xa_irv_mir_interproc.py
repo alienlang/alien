@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 177 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 222 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -40,6 +40,12 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
 def al_map_get_or(m, k, d):  # preserves nil values when key is present
     if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
     return m[k] if k in m else d
+def al_map_fold(fn, init, m):  # unordered fold calling fn(acc, k, v) for each entry
+    if not callable(fn): raise TypeError("map-fold: expected function")
+    if not isinstance(m, dict): raise TypeError("map-fold: expected map")
+    acc = init
+    for k, v in m.items(): acc = fn(acc, k, v)
+    return acc
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # SysV GPR argument mask for a fixed arity `n` (rdi, rsi, rdx, rcx, r8, r9 in order; 6 or more means all six).
@@ -2328,6 +2334,8 @@ def xav_env_a_mem(ins: list[Any]) -> tuple[int, int, int, int]:
 def xav_env_a_use_mask(tgt) -> int:
     if (not (stringp(tgt) and al_truthy(string_eq_at(tgt, 0, "rt_")))):
         return 255
+    elif al_equal(tgt, "rt_tail_guard_chk"):
+        return 1
     else:
         m = xav_amir_rt_use_mask(tgt)
         if (not al_num_eq((m & 2049), 0)):
@@ -2340,7 +2348,6 @@ def xav_env_a_use_mask(tgt) -> int:
 # `mov-rr` copies) past the arity guard `ldur-x t c 12; cmp-i t K; bcond ne` (K 0..8) or the zero-arity guard
 # `ldur-x t c 12; cbnz t` proves K arguments; a label, call, other write or the scan limit `rem` first leaves all
 # eight (255).
-# local
 def xav_env_a_clo_use(imap: list[Any], i: int, rem: int, r: int, code: bool) -> int:
     if ((i < 0) or (rem < 0)):
         return 255
@@ -2523,7 +2530,6 @@ def xav_a64_env_extents(cfgs: list[Any], env: XaiStrSet, acc: XaiStrIntMap) -> X
 # The value the last same-block write of GPR `r` before `imap[i]` gave it (scanning back at most `rem` instructions,
 # following `mov-rr` copies): the label of an `adr-lbl` (`want-lbl`) or the constant of a `movz`, else nil (a label,
 # branch, call, any other write or the limit first).
-# local
 def xav_a64_blk_reg_src(imap: list[Any], i: int, r: int, rem: int, want_lbl: bool):
     if ((i < 0) or (rem < 0)):
         return None
@@ -2556,10 +2562,73 @@ def xav_a64_arg_read_mask(ins: list[Any]) -> int:
     di = xav_a64_dyn_index(ins)
     return (xav_a64_gpr_val_read_mask(ins) | ((xav_bit(base) if ((base >= 0) and (base < 31)) else 0) | (xav_bit(di) if ((di >= 0) and (di < 31)) else 0)))
 
+# True when `imap[i..i+13)` (inside `[i, e)`) is the exact AArch64 `h.catch-ret` save/restore bracket around
+# `rt_arena_unwind_to` (`stp-pre` x0..x7 + x9/x30, `ldr-x 0 9 8; mov-rr 1 9; bl rt_arena_unwind_to`, `ldp-post` back),
+# which preserves `x0..x7` identically without consuming dead argument lanes.
+# local
+def xav_a64_arena_uw_bracket_p(imap: list[Any], i: int, e: int) -> bool:
+    return (
+        al_bool((al_wrap((i + 13)) <= e)) and
+        (
+            al_equal(al_at(imap, i), [sym("stp-pre"), 0, 1, 31, -2]) and
+            (
+                al_equal(al_at(imap, al_wrap((i + 1))), [sym("stp-pre"), 2, 3, 31, -2]) and
+                (
+                    al_equal(al_at(imap, al_wrap((i + 2))), [sym("stp-pre"), 4, 5, 31, -2]) and
+                    (
+                        al_equal(al_at(imap, al_wrap((i + 3))), [sym("stp-pre"), 6, 7, 31, -2]) and
+                        (
+                            al_equal(al_at(imap, al_wrap((i + 4))), [sym("stp-pre"), 9, 30, 31, -2]) and
+                            (
+                                al_equal(al_at(imap, al_wrap((i + 5))), [sym("ldr-x"), 0, 9, 8]) and
+                                (
+                                    al_equal(al_at(imap, al_wrap((i + 6))), [sym("mov-rr"), 1, 9]) and
+                                    (
+                                        al_equal(al_at(imap, al_wrap((i + 7))), [sym("bl"), "rt_arena_unwind_to"]) and
+                                        (
+                                            al_equal(al_at(imap, al_wrap((i + 8))), [sym("ldp-post"), 9, 30, 31, 2]) and
+                                            (
+                                                al_equal(al_at(imap, al_wrap((i + 9))), [sym("ldp-post"), 6, 7, 31, 2]) and
+                                                (
+                                                    al_equal(al_at(imap, al_wrap((i + 10))), [sym("ldp-post"), 4, 5, 31, 2]) and
+                                                    (
+                                                        al_equal(al_at(imap, al_wrap((i + 11))), [sym("ldp-post"), 2, 3, 31, 2]) and
+                                                        al_equal(al_at(imap, al_wrap((i + 12))), [sym("ldp-post"), 0, 1, 31, 2])
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# True when `imap[s..i)` contains a multi-value count store `[x28 + 216]` (whose delivered lanes `x1..x(K-1)` were
+# already recorded by `xav-a64-arg-xfer-use`).
+# local
+def xav_a64_blk_has_mv_cnt_store_p(imap: list[Any], s: int, i: int) -> bool:
+    if (s >= i):
+        return None
+    else:
+        ins = al_at(imap, s)
+        if (pairp(ins) and
+            (al_eq(head(ins), sym("str-x")) or al_eq(head(ins), sym("stur-x"))) and
+            al_equal(xav_i2(ins), 28) and
+            al_equal(xav_i3(ins), 216)):
+            return True
+        else:
+            return xav_a64_blk_has_mv_cnt_store_p(imap, al_wrap((s + 1)), i)
+
 # Argument registers (x0..x7 mask) the transfer `ins` = `imap[i]` of the block starting at `s` passes beyond its value
 # operands to a non-user target: a runtime routine's arguments (rt_tail_guard: the arity guard of the code word in
-# x10), a closure call or tail its guarded arity (a verified jump-table `br` none), `ret` x0, a multi-value count
-# store [x28 + 216] of an adjacent `movz` count K x1..x(K-1) (else x1..x7); 0 for anything else.
+# x10), a closure call or tail its guarded arity (a verified jump-table `br` none; an inline catch unwind tail `x0`
+# once `[x28 + 216]` was stored in the block, else all eight), `ret` x0, a multi-value count store [x28 + 216] of an
+# adjacent `movz` count K x1..x(K-1) (else x1..x7); 0 for anything else.
 # local
 def xav_a64_arg_xfer_use(imap: list[Any], s: int, i: int, ins: list[Any], op: Any, tgt: Any, rt: bool) -> int:
     if (al_truthy(rt) and al_equal(tgt, "rt_tail_guard")):
@@ -2575,6 +2644,11 @@ def xav_a64_arg_xfer_use(imap: list[Any], s: int, i: int, ins: list[Any], op: An
         jt, _l, _r = xav_a64_match_jtbl_br(imap, s, i, xav_i1(ins))
         if al_truthy(jt):
             return 0
+        elif (xav_a64_catch_unwind_len(imap, s, al_wrap((i + 1))) > 0):
+            if al_truthy(xav_a64_blk_has_mv_cnt_store_p(imap, s, i)):
+                return 1
+            else:
+                return 255
         elif al_truthy(fixnump(xav_i1(ins))):
             return xav_env_a_clo_use(imap, al_wrap((i - 1)), 32, xav_i1(ins), True)
         else:
@@ -2584,15 +2658,9 @@ def xav_a64_arg_xfer_use(imap: list[Any], s: int, i: int, ins: list[Any], op: An
     elif ((al_eq(op, sym("str-x")) or al_eq(op, sym("stur-x"))) and
         al_equal(xav_i2(ins), 28) and
         al_equal(xav_i3(ins), 216)):
-        pv = (al_at(imap, al_wrap((i - 1))) if (i > 0) else None)
-        if (pairp(pv) and
-            al_eq(head(pv), sym("movz")) and
-            al_equal(xav_i1(pv), xav_i1(ins)) and
-            al_equal(xav_i3(pv), 0) and
-            al_truthy(fixnump(xav_i2(pv))) and
-            (xav_i2(pv) >= 1) and
-            (xav_i2(pv) <= 8)):
-            return al_wrap((xav_bit(xav_i2(pv)) - 2))
+        k = (xav_a64_blk_reg_src(imap, al_wrap((i - 1)), xav_i1(ins), 64, None) if (i > 0) else None)
+        if (al_truthy(fixnump(k)) and (k >= 1) and (k <= 8)):
+            return al_wrap((xav_bit(k) - 2))
         else:
             return 254
     else:
@@ -2600,7 +2668,8 @@ def xav_a64_arg_xfer_use(imap: list[Any], s: int, i: int, ins: list[Any], op: An
 
 # Argument summary of AArch64 block `imap[i..e)` (start `s`): (values use def callees), `use` the x0..x7 it reads before
 # writing them, `def` those it writes (a call all eight) and `callees` its `(user-target . available-mask)` calls and
-# tail transfers (an `rt_tail_guard` to a same-block `adr-lbl x10` of a user function counts as one).
+# tail transfers (an `rt_tail_guard` to a same-block `adr-lbl x10` of a user function counts as one; a verified
+# `rt_arena_unwind_to` save/restore bracket is a transparent identity on `x0..x7`).
 # local
 def xav_a64_arg_blk(imap: list[Any], s: int, i: int, e: int, l2b: XaiStrIntMap, use: int, def__2: int, cs: list[Any]) -> tuple[int, int, list[Any]]:
     if (i >= e):
@@ -2608,23 +2677,26 @@ def xav_a64_arg_blk(imap: list[Any], s: int, i: int, e: int, l2b: XaiStrIntMap, 
     else:
         ins = al_at(imap, i)
         op = head(ins)
-        avail = (255 & (def__2 ^ -1))
-        tgt = (lambda __xar_k: (xav_i1(ins) if al_equal(__xar_k, sym("b")) or al_equal(__xar_k, sym("bl")) else (xav_i2(ins) if al_equal(__xar_k, sym("bcond")) or al_equal(__xar_k, sym("cbz")) or al_equal(__xar_k, sym("cbnz")) else (xav_i3(ins) if al_equal(__xar_k, sym("tbz")) or al_equal(__xar_k, sym("tbnz")) else None))))(op)
-        far = (stringp(tgt) and al_bool((not (xav_lbl_key(tgt) in l2b))))
-        rt = (string_eq_at(tgt, 0, "rt_") if al_truthy(far) else None)
-        tg = (
-            xav_a64_blk_reg_src(imap, al_wrap((i - 1)), 10, 256, True)
-            if (al_truthy(rt) and al_equal(tgt, "rt_tail_guard"))
-            else None
-        )
-        tgu = (stringp(tg) and al_bool((not al_truthy(string_eq_at(tg, 0, "rt_")))))
-        xu = (0 if al_truthy(tgu) else xav_a64_arg_xfer_use(imap, s, i, ins, op, tgt, rt))
-        u1 = (use | (((xav_a64_arg_read_mask(ins) & 255) | xu) & avail))
-        return xav_a64_arg_blk(imap, s, al_wrap((i + 1)), e, l2b, u1, (
-            (def__2 | 255)
-            if (al_eq(op, sym("bl")) or al_eq(op, sym("blr")))
-            else (def__2 | (xav_a64_gpr_write_mask(ins) & 255))
-        ), (cons(cons(tg, avail), cs) if al_truthy(tgu) else (cons(cons(tgt, avail), cs) if (al_truthy(far) and (not al_truthy(rt))) else cs)))
+        if (al_eq(op, sym("stp-pre")) and al_truthy(xav_a64_arena_uw_bracket_p(imap, i, e))):
+            return xav_a64_arg_blk(imap, s, al_wrap((i + 13)), e, l2b, use, def__2, cs)
+        else:
+            avail = (255 & (def__2 ^ -1))
+            tgt = (lambda __xar_k: (xav_i1(ins) if al_equal(__xar_k, sym("b")) or al_equal(__xar_k, sym("bl")) else (xav_i2(ins) if al_equal(__xar_k, sym("bcond")) or al_equal(__xar_k, sym("cbz")) or al_equal(__xar_k, sym("cbnz")) else (xav_i3(ins) if al_equal(__xar_k, sym("tbz")) or al_equal(__xar_k, sym("tbnz")) else None))))(op)
+            far = (stringp(tgt) and al_bool((not (xav_lbl_key(tgt) in l2b))))
+            rt = (string_eq_at(tgt, 0, "rt_") if al_truthy(far) else None)
+            tg = (
+                xav_a64_blk_reg_src(imap, al_wrap((i - 1)), 10, 256, True)
+                if (al_truthy(rt) and al_equal(tgt, "rt_tail_guard"))
+                else None
+            )
+            tgu = (stringp(tg) and al_bool((not al_truthy(string_eq_at(tg, 0, "rt_")))))
+            xu = (0 if al_truthy(tgu) else xav_a64_arg_xfer_use(imap, s, i, ins, op, tgt, rt))
+            u1 = (use | (((xav_a64_arg_read_mask(ins) & 255) | xu) & avail))
+            return xav_a64_arg_blk(imap, s, al_wrap((i + 1)), e, l2b, u1, (
+                (def__2 | 255)
+                if (al_eq(op, sym("bl")) or al_eq(op, sym("blr")))
+                else (def__2 | (xav_a64_gpr_write_mask(ins) & 255))
+            ), (cons(cons(tg, avail), cs) if al_truthy(tgu) else (cons(cons(tgt, avail), cs) if (al_truthy(far) and (not al_truthy(rt))) else cs)))
 
 # Block summaries `(vec use def succs callees)` of liveness CFG `cfg` (xav-a64-x9-cfg) from block `b` up, consed onto
 # `acc` in reverse block order.
@@ -2682,43 +2754,139 @@ def xav_a64_arg_fn(bs: list[Any], addr: list[Any], masks: XaiStrIntMap, lin: dic
     else:
         return 255
 
-# One round of the dump's argument masks over `sums` (`(name bs addr)`): (values masks changed).
+# Add unique valid in-module callees from `tgts` of caller `nm` into `callers` map and count them into `deg`.
 # local
-def xav_a64_arg_round(sums: list[Any], masks: XaiStrIntMap, chg: bool) -> tuple[XaiStrIntMap, bool]:
-    if (sums is None):
-        return (masks, chg)
+def xav_a64_cg_add_edges(nm: str, tgts: list[Any], cfgm: dict[Any, Any], seen: XaiStrSet, callers: dict[Any, Any], deg: int) -> tuple[dict[Any, Any], int]:
+    if (tgts is None):
+        return (callers, deg)
     else:
-        e = head(sums)
-        ov = al_map_get_or(masks, nth(0, e), 0)
-        nv = (ov | xav_a64_arg_fn(nth(1, e), nth(2, e), masks, {}, al_wrap((2 + al_len(nth(1, e))))))
-        if al_num_eq(nv, ov):
-            return xav_a64_arg_round(tail(sums), masks, chg)
+        t0 = head(tgts)
+        if ((not stringp(t0)) or al_equal(t0, nm) or (t0 in seen) or (not (t0 in cfgm))):
+            return xav_a64_cg_add_edges(nm, tail(tgts), cfgm, seen, callers, deg)
         else:
-            return xav_a64_arg_round(tail(sums), map_put(masks, nth(0, e), nv), True)
+            return xav_a64_cg_add_edges(nm, tail(tgts), cfgm, map_put(seen, t0, True), map_put(callers, t0, cons(nm, al_map_get_or(callers, t0, None))), al_wrap((deg + 1)))
 
-# Iterate xav-a64-arg-round to the least fixed point; unconverged after `k` rounds, every function reads all eight.
+# Build `(values callers outdeg)` across `cfgs` over in-module direct/address-taken edges (`nth 6 cfg`).
 # local
-def xav_a64_arg_fix(sums: list[Any], masks: XaiStrIntMap, k: int) -> XaiStrIntMap:
-    m2, chg = xav_a64_arg_round(sums, masks, None)
-    if (not al_truthy(chg)):
-        return m2
-    elif (k > 0):
-        return xav_a64_arg_fix(sums, m2, al_wrap((k - 1)))
+def xav_a64_cg_build(cfgs: list[Any], cfgm: dict[Any, Any], callers: dict[Any, Any], outdeg: XaiStrIntMap) -> tuple[dict[Any, Any], XaiStrIntMap]:
+    if (cfgs is None):
+        return (callers, outdeg)
     else:
-        return xav_list_fold((lambda acc, e: map_put(acc, nth(0, e), 255)), m2, sums)
+        c = head(cfgs)
+        nm = head(c)
+        cfg = tail(c)
+        if (not pairp(cfg)):
+            return xav_a64_cg_build(tail(cfgs), cfgm, callers, outdeg)
+        else:
+            c1, d = xav_a64_cg_add_edges(nm, nth(6, cfg), cfgm, {}, callers, 0)
+            return xav_a64_cg_build(tail(cfgs), cfgm, c1, map_put(outdeg, nm, d))
 
-# Entry argument masks (x0..x7) of every function of the liveness CFGs `cfgs` (`(name . cfg)` pairs).
-def xav_a64_arg_masks(cfgs: list[Any]) -> XaiStrIntMap:
-    sums = xav_list_fold(
+# Decrement Kahn out-degrees for `cs` (callers of a finished callee), pushing newly zero-degree callers onto `qb`.
+# local
+def xav_a64_cg_kahn_dec(cs: list[Any], outdeg: XaiStrIntMap, qb: list[Any]) -> tuple[XaiStrIntMap, list[Any]]:
+    if (cs is None):
+        return (outdeg, qb)
+    else:
+        c = head(cs)
+        d = al_wrap((al_map_get_or(outdeg, c, 1) - 1))
+        return xav_a64_cg_kahn_dec(tail(cs), map_put(outdeg, c, d), (cons(c, qb) if al_num_eq(d, 0) else qb))
+
+# Kahn callee-first topological sort loop over FIFO queue `(qf, qb)`, returning `(values ord-rev done)`.
+# local
+def xav_a64_cg_kahn_loop(qf: list[Any], qb: list[Any], callers: dict[Any, Any], outdeg: XaiStrIntMap, ord_rev: list[Any], done: XaiStrSet) -> tuple[list[Any], XaiStrSet]:
+    if ((qf is None) and (qb is None)):
+        return (ord_rev, done)
+    elif (qf is None):
+        return xav_a64_cg_kahn_loop(reverse(qb), None, callers, outdeg, ord_rev, done)
+    else:
+        u = head(qf)
+        if (u in done):
+            return xav_a64_cg_kahn_loop(tail(qf), qb, callers, outdeg, ord_rev, done)
+        else:
+            od1, qb1 = xav_a64_cg_kahn_dec(al_map_get_or(callers, u, None), outdeg, qb)
+            return xav_a64_cg_kahn_loop(tail(qf), qb1, callers, od1, cons(u, ord_rev), map_put(done, u, True))
+
+# Append any cyclic functions of `cfgs` not yet in `done` to `ord-rev` and return callee-first list.
+# local
+def xav_a64_cg_append_rem(cfgs: list[Any], done: XaiStrSet, ord_rev: list[Any]) -> list[Any]:
+    if (cfgs is None):
+        return reverse(ord_rev)
+    else:
+        c = head(cfgs)
+        nm = head(c)
+        return xav_a64_cg_append_rem(tail(cfgs), done, (cons(nm, ord_rev) if (pairp(tail(c)) and (not (nm in done))) else ord_rev))
+
+# Compute `(values order callers)` in O(V + E): `order` lists functions callee-before-caller via Kahn's algorithm
+# (appending cycle members last), and `callers` maps each callee name to its unique in-module callers.
+def xav_a64_cg_order_callers(cfgs: list[Any], cfgm: dict[Any, Any]) -> tuple[list[Any], dict[Any, Any]]:
+    callers, outdeg = xav_a64_cg_build(cfgs, cfgm, {}, {})
+    q0 = xav_list_fold(
         (lambda acc, c: (
-            cons([head(c), vec(*(reverse(xav_a64_arg_sums(tail(c), 0, None)))), nth(4, tail(c))], acc)
-            if pairp(tail(c))
+            cons(head(c), acc)
+            if (pairp(tail(c)) and al_num_eq(al_map_get_or(outdeg, head(c), 1), 0))
             else acc
         )),
         None,
         cfgs
     )
-    return xav_a64_arg_fix(sums, xav_list_fold((lambda acc, e: map_put(acc, nth(0, e), 0)), {}, sums), al_wrap((2 + al_wrap((8 * xav_list_len(sums))))))
+    ord_rev, done = xav_a64_cg_kahn_loop(q0, None, callers, outdeg, None, {})
+    return (xav_a64_cg_append_rem(cfgs, done, ord_rev), callers)
+
+# Enqueue callers `cs` that exist in `smap` and are not yet in `inq` onto FIFO tail `qb`.
+# local
+def xav_a64_wl_push_names(cs: list[Any], smap: dict[Any, Any], qb: list[Any], inq: XaiStrSet) -> tuple[list[Any], XaiStrSet]:
+    if (cs is None):
+        return (qb, inq)
+    else:
+        c = head(cs)
+        if ((c in inq) or (not (c in smap))):
+            return xav_a64_wl_push_names(tail(cs), smap, qb, inq)
+        else:
+            return xav_a64_wl_push_names(tail(cs), smap, cons(c, qb), map_put(inq, c, True))
+
+# Amortized-O(1) FIFO worklist computing entry argument masks (x0..x7) in callee-first order; fails closed to 255 on
+# fuel exhaustion.
+# local
+def xav_a64_arg_wl(qf: list[Any], qb: list[Any], inq: XaiStrSet, smap: dict[Any, Any], callers: dict[Any, Any], masks: XaiStrIntMap, order: list[Any], fuel: int) -> XaiStrIntMap:
+    if ((qf is None) and (qb is None)):
+        return masks
+    elif (fuel <= 0):
+        return xav_list_fold((lambda acc, nm: map_put(acc, nm, 255)), masks, order)
+    elif (qf is None):
+        return xav_a64_arg_wl(reverse(qb), None, inq, smap, callers, masks, order, fuel)
+    else:
+        nm = head(qf)
+        qf1 = tail(qf)
+        inq1 = map_del(inq, nm)
+        e = smap.get(nm)
+        ov = al_map_get_or(masks, nm, 0)
+        nv = (ov | xav_a64_arg_fn(head(e), tail(e), masks, {}, al_wrap((2 + al_len(head(e))))))
+        if al_num_eq(nv, ov):
+            return xav_a64_arg_wl(qf1, qb, inq1, smap, callers, masks, order, al_wrap((fuel - 1)))
+        else:
+            qb1, inq2 = xav_a64_wl_push_names(al_map_get_or(callers, nm, None), smap, qb, inq1)
+            return xav_a64_arg_wl(qf1, qb1, inq2, smap, callers, map_put(masks, nm, nv), order, al_wrap((fuel - 1)))
+
+# Entry argument masks (x0..x7) of every function of the liveness CFGs `cfgs` (`(name . cfg)` pairs) in linear time.
+def xav_a64_arg_masks(cfgs: list[Any]) -> XaiStrIntMap:
+    cfgm = xav_list_fold(
+        (lambda acc, c: (map_put(acc, head(c), tail(c)) if pairp(tail(c)) else acc)),
+        {},
+        cfgs
+    )
+    smap = xav_list_fold(
+        (lambda acc, c: (
+            map_put(acc, head(c), cons(vec(*(reverse(xav_a64_arg_sums(tail(c), 0, None)))), nth(4, tail(c))))
+            if pairp(tail(c))
+            else acc
+        )),
+        {},
+        cfgs
+    )
+    order, callers = xav_a64_cg_order_callers(cfgs, cfgm)
+    inq0 = xav_list_fold((lambda acc, nm: map_put(acc, nm, True)), {}, order)
+    m0 = xav_list_fold((lambda acc, nm: map_put(acc, nm, 0)), {}, order)
+    return xav_a64_arg_wl(order, None, inq0, smap, callers, m0, order, al_wrap((64 + al_wrap((16 * xav_list_len(order))))))
 
 # Number of argument registers x0..x(K-1) up to the last one x0..x7 mask `m` holds.
 # local
@@ -2796,9 +2964,9 @@ def xav_a64_alloc_roots_loop(cfgs: list[Any], env: XaiStrSet, ext: XaiStrIntMap,
 
 # Environment roots `roots` (xav-a64-env-roots) plus every function of `cfgs` whose rt_alloc_clo under-declares the
 # arity or the captured slots of its closure body (xav-a64-alloc-first-err), mapped to the diagnostic suffix; reported
-# like a root once the function's own body verifies (xav-a64-verify-fns-loop). The argument masks are computed only
-# for a dump with an rt_alloc_clo site.
-def xav_a64_alloc_roots(cfgs: list[Any], env: XaiStrSet, ext: XaiStrIntMap, strict_p: bool, roots) -> dict[Any, Any]:
+# like a root once the function's own body verifies (xav-a64-verify-fns-loop). Reuses precomputed argument masks `am`
+# when non-nil, else computes them only for a dump with an rt_alloc_clo site.
+def xav_a64_alloc_roots_with_am(cfgs: list[Any], env: XaiStrSet, ext: XaiStrIntMap, am: Any, strict_p: bool, roots) -> dict[Any, Any]:
     if (not al_truthy(xav_list_fold(
         (lambda acc, c: (
             acc
@@ -2814,7 +2982,54 @@ def xav_a64_alloc_roots(cfgs: list[Any], env: XaiStrSet, ext: XaiStrIntMap, stri
     ))):
         return roots
     else:
-        return xav_a64_alloc_roots_loop(cfgs, env, ext, xav_a64_arg_masks(cfgs), strict_p, roots)
+        return xav_a64_alloc_roots_loop(cfgs, env, ext, (xav_a64_arg_masks(cfgs) if (am is None) else am), strict_p, roots)
+
+# Compatibility wrapper for `xav-a64-alloc-roots-with-am` computing argument masks lazily only when `rt_alloc_clo` is present.
+def xav_a64_alloc_roots(cfgs: list[Any], env: XaiStrSet, ext: XaiStrIntMap, strict_p: bool, roots) -> dict[Any, Any]:
+    return xav_a64_alloc_roots_with_am(cfgs, env, ext, None, strict_p, roots)
+
+# Compute `(values roots am)` where `am` is the dump's entry argument-mask map when `rt_alloc_clo` is present, else nil.
+def xav_a64_alloc_roots_am(cfgs: list[Any], env: XaiStrSet, ext: XaiStrIntMap, strict_p: bool, roots) -> tuple[dict[Any, Any], Any]:
+    if (not al_truthy(xav_list_fold(
+        (lambda acc, c: (
+            acc
+            if al_truthy(acc)
+            else (
+                xav_list_fold((lambda a, x: (a if al_truthy(a) else fixnump(x))), None, nth(8, tail(c)))
+                if pairp(tail(c))
+                else None
+            )
+        )),
+        None,
+        cfgs
+    ))):
+        return (roots, None)
+    else:
+        am = xav_a64_arg_masks(cfgs)
+        return (xav_a64_alloc_roots_loop(cfgs, env, ext, am, strict_p, roots), am)
+
+# Collect the `(name . cfg)` subgraph of `cfgm` reachable from worklist `wl` via each CFG's `tgts` (slot 6).
+# local
+def xav_a64_reach_cfgs(wl: list[Any], cfgm: dict[Any, Any], seen: XaiStrSet, acc: list[Any]) -> list[Any]:
+    if (wl is None):
+        return acc
+    else:
+        nm = head(wl)
+        if ((not stringp(nm)) or (nm in seen) or (not (nm in cfgm))):
+            return xav_a64_reach_cfgs(tail(wl), cfgm, seen, acc)
+        else:
+            cfg = cfgm.get(nm)
+            if (not pairp(cfg)):
+                return xav_a64_reach_cfgs(tail(wl), cfgm, map_put(seen, nm, True), acc)
+            else:
+                return xav_a64_reach_cfgs(append(nth(6, cfg), tail(wl)), cfgm, map_put(seen, nm, True), cons(cons(nm, cfg), acc))
+
+# Exact entry `x0..x7` live-in bitmask of `tgt` on demand over the reachable subgraph of `cfgm` (255 if absent).
+def xav_a64_arg_mask_for(tgt: str, cfgm: dict[Any, Any]) -> int:
+    if (not (tgt in cfgm)):
+        return 255
+    else:
+        return al_map_get_or(xav_a64_arg_masks(xav_a64_reach_cfgs([tgt], cfgm, {}, None)), tgt, 255)
 
 # True when function label `lbl` must name a function of the dump itself: a lifted lambda (`xfn_lam_*`, private to
 # its unit behind any object prefix) or an unprefixed `xfn_*` function; only another unit's exports may be missing.
@@ -2844,7 +3059,7 @@ def xav_a64_env_en_p(st: list[Any]) -> bool:
 def xav_a64_env_entry_why(st: list[Any], self_p: bool) -> str:
     if al_num_eq((al_at(st, 11) & 512), 0):
         return "with an x9 that is not a guarded closure"
-    elif (not al_num_eq((al_at(st, 25) & 512), 0)):
+    elif (not al_num_eq((al_at(st, 25) & 549755814400), 0)):
         return "with a static closure record in x9 (no captured slots)"
     elif al_truthy(self_p):
         return "again with an x9 other than its unmodified entry closure"
@@ -3610,4 +3825,415 @@ def xav_amir_compute_ipra(fents: list[Any], mir_nhr: XaiStrIntMap, icache: dict[
                 return w1
             else:
                 return xav_amir_ipra_lfp_fix(edges1, w1, al_wrap((2 + al_wrap((16 * al_len(w1))))))
+
+# True when TC byte span `[lo, hi)` overlaps any user-writable data TC slot (`extra-argc` 200, `mv-count` 216,
+# `mv-roots` [232, 264), `extra-args` [512, 8704), or FFI scratch [70016, 70064)).
+def xav_a64_tc_wr_overlap_p(lo: int, hi: int) -> bool:
+    return (
+        (al_bool((lo < 208)) and al_bool((hi > 200))) or
+        (
+            (al_bool((lo < 224)) and al_bool((hi > 216))) or
+            (
+                (al_bool((lo < 264)) and al_bool((hi > 232))) or
+                (
+                    (al_bool((lo < 8704)) and al_bool((hi > 512))) or
+                    (al_bool((lo < 70064)) and al_bool((hi > 70016)))
+                )
+            )
+        )
+    )
+
+# True when TC word map `tcf` holds static-label taint in any writable TC slot (or callee sentinel `-16`).
+def xav_a64_tcf_has_sa_p(tcf: XaiIntIntMap) -> bool:
+    return (
+        (
+            True
+            if (-16 in tcf)
+            else al_map_fold((lambda acc, k, v: (acc if al_truthy(acc) else (al_bool((k >= 0)) and al_bool((not al_num_eq((v & 2), 0)))))), None, tcf)
+        )
+        if (al_len(tcf) > 0)
+        else None
+    )
+
+# Format diagnostic when static-label-tainted input mask `hit` (bits 0..7 GPR, bit 8 FP, bit 9 TC) enters `who`.
+def xav_a64_sa_sink_msg(hit: int, who: str, fn_name: str, idx: int) -> str:
+    return (fn_name + "@" + str(idx) + ": forbidden static code/data label address passed in " + (("x" + str(xav_a64_first_bit((hit & 255), 0))) if (not al_num_eq((hit & 255), 0)) else ("fp" if (not al_num_eq((hit & 256), 0)) else "tc")) + " to " + who + " (stores through parameter)")
+
+# Clear clean-overwrite bit 16 on every key in `tcf` when a callee sets sentinel `-16` (`tc-out`).
+def xav_a64_tcf_clr_ovr(tcf: XaiIntIntMap) -> XaiIntIntMap:
+    if al_num_eq(al_len(tcf), 0):
+        return tcf
+    else:
+        return al_map_fold((lambda m, k, v: (
+            m
+            if al_num_eq((v & 16), 0)
+            else (lambda nv: (map_del(m, k) if al_num_eq(nv, 0) else map_put(m, k, nv)))((v & 15))
+        )), tcf, tcf)
+
+# True when `tcf` has static-label taint on any TC slot read by mask `tcrd` (bits 0..31 = `[512+8k]`, bit 32 = any other);
+# respects bit 16 clean overwrites performed after a callee set sentinel `-16`.
+def xav_a64_tcf_hits_rd_p(tcf: XaiIntIntMap, tcrd: int) -> bool:
+    if (al_num_eq(tcrd, 0) or al_num_eq(al_len(tcf), 0)):
+        return None
+    elif (not al_num_eq((tcrd & 4294967296), 0)):
+        return xav_a64_tcf_has_sa_p(tcf)
+    else:
+        k = xav_a64_first_bit(tcrd, 0)
+        lo = al_wrap((512 + al_wrap((k * 8))))
+        v = al_map_get_or(tcf, lo, 0)
+        if ((not al_num_eq((v & 2), 0)) or ((-16 in tcf) and al_num_eq((v & 16), 0))):
+            return True
+        else:
+            return xav_a64_tcf_hits_rd_p(tcf, (tcrd & al_wrap((tcrd - 1))))
+
+# Read the 12-bit provenance mask of GPR `r` (0..29) from packed 60-bit words `p0..p5` (5 regs per word).
+# Extract 12-bit provenance of GPR `r` (0..29) from packed 60-bit words `p0..p5` (5 lanes per word) via balanced split.
+def xav_a64_p_get(r: int, p0: int, p1: int, p2: int, p3: int, p4: int, p5: int) -> int:
+    if (r < 15):
+        if (r < 5):
+            if ((r < 0) or al_num_eq(p0, 0)):
+                return 0
+            else:
+                return ((p0 >> (al_wrap((r * 12)) & 63)) & 4095)
+        elif (r < 10):
+            if al_num_eq(p1, 0):
+                return 0
+            else:
+                return ((p1 >> (al_wrap((al_wrap((r - 5)) * 12)) & 63)) & 4095)
+        else:
+            if al_num_eq(p2, 0):
+                return 0
+            else:
+                return ((p2 >> (al_wrap((al_wrap((r - 10)) * 12)) & 63)) & 4095)
+    elif (r < 20):
+        if al_num_eq(p3, 0):
+            return 0
+        else:
+            return ((p3 >> (al_wrap((al_wrap((r - 15)) * 12)) & 63)) & 4095)
+    elif (r < 25):
+        if al_num_eq(p4, 0):
+            return 0
+        else:
+            return ((p4 >> (al_wrap((al_wrap((r - 20)) * 12)) & 63)) & 4095)
+    elif (r < 30):
+        if al_num_eq(p5, 0):
+            return 0
+        else:
+            return ((p5 >> (al_wrap((al_wrap((r - 25)) * 12)) & 63)) & 4095)
+    else:
+        return 0
+
+# Replace 12-bit slot `idx` (0..4) in packed 60-bit word `w` with `v`.
+def xav_a64_p_put_w(w: int, idx: int, v: int) -> int:
+    sh = al_wrap((idx * 12))
+    clr = (al_wrap((4095 << (sh & 63))) ^ 1152921504606846975)
+    return ((w & clr) | al_wrap(((v & 4095) << (sh & 63))))
+
+# Return updated `(p0..p5)` with GPR `r` (0..29) set to 12-bit provenance `v`.
+def xav_a64_p_set(r: int, v: int, p0: int, p1: int, p2: int, p3: int, p4: int, p5: int) -> tuple[int, int, int, int, int, int]:
+    if ((r < 0) or (r >= 30)):
+        return (p0, p1, p2, p3, p4, p5)
+    elif (r < 5):
+        return (xav_a64_p_put_w(p0, r, v), p1, p2, p3, p4, p5)
+    elif (r < 10):
+        return (p0, xav_a64_p_put_w(p1, al_wrap((r - 5)), v), p2, p3, p4, p5)
+    elif (r < 15):
+        return (p0, p1, xav_a64_p_put_w(p2, al_wrap((r - 10)), v), p3, p4, p5)
+    elif (r < 20):
+        return (p0, p1, p2, xav_a64_p_put_w(p3, al_wrap((r - 15)), v), p4, p5)
+    elif (r < 25):
+        return (p0, p1, p2, p3, xav_a64_p_put_w(p4, al_wrap((r - 20)), v), p5)
+    else:
+        return (p0, p1, p2, p3, p4, xav_a64_p_put_w(p5, al_wrap((r - 25)), v))
+
+# Union of 12-bit provenances across all GPRs set in 30-bit mask `rm`.
+def xav_a64_p_read_mask(rm: int, p0: int, p1: int, p2: int, p3: int, p4: int, p5: int, acc: int) -> int:
+    if al_num_eq(rm, 0):
+        return acc
+    else:
+        r = xav_a64_first_bit(rm, 0)
+        return xav_a64_p_read_mask((rm & al_wrap((rm - 1))), p0, p1, p2, p3, p4, p5, (acc | xav_a64_p_get(r, p0, p1, p2, p3, p4, p5)))
+
+# Write 12-bit provenance `v` into every GPR set in 30-bit mask `wm`.
+def xav_a64_p_set_mask(wm: int, v: int, p0: int, p1: int, p2: int, p3: int, p4: int, p5: int) -> tuple[int, int, int, int, int, int]:
+    if al_num_eq(wm, 0):
+        return (p0, p1, p2, p3, p4, p5)
+    else:
+        r = xav_a64_first_bit(wm, 0)
+        q0, q1, q2, q3, q4, q5 = xav_a64_p_set(r, v, p0, p1, p2, p3, p4, p5)
+        return xav_a64_p_set_mask((wm & al_wrap((wm - 1))), v, q0, q1, q2, q3, q4, q5)
+
+# Read 12-bit provenance of FP register `d` (0..31) from `(fp0, fp1, fph)`.
+def xav_a64_fp_get(d: int, fp0: int, fp1: int, fph: int) -> int:
+    if ((d < 0) or (d >= 32)):
+        return 0
+    elif (d < 5):
+        return ((fp0 >> (al_wrap((d * 12)) & 63)) & 4095)
+    elif (d < 8):
+        return ((fp1 >> (al_wrap((al_wrap((d - 5)) * 12)) & 63)) & 4095)
+    elif (d < 16):
+        return ((fp1 >> 48) & 4095)
+    else:
+        return ((0 if al_num_eq((fph & xav_bit(al_wrap((d - 16)))), 0) else ((fp1 >> 36) & 4095)) | (0 if al_num_eq((fph & xav_bit(d)), 0) else 256))
+
+# Union of 12-bit provenances across all FP registers set in 32-bit mask `fm`.
+def xav_a64_fp_read_mask(fm: int, fp0: int, fp1: int, fph: int, acc: int) -> int:
+    if al_num_eq(fm, 0):
+        return acc
+    else:
+        d = xav_a64_first_bit(fm, 0)
+        return xav_a64_fp_read_mask((fm & al_wrap((fm - 1))), fp0, fp1, fph, (acc | xav_a64_fp_get(d, fp0, fp1, fph)))
+
+# Write 12-bit provenance `v` into FP register `d` (0..31) in `(fp0, fp1, fph)`.
+def xav_a64_fp_set(d: int, v: int, fp0: int, fp1: int, fph: int) -> tuple[int, int, int]:
+    if ((d < 0) or (d >= 32)):
+        return (fp0, fp1, fph)
+    elif (d < 5):
+        return (xav_a64_p_put_w(fp0, d, v), fp1, fph)
+    elif (d < 8):
+        return (fp0, xav_a64_p_put_w(fp1, al_wrap((d - 5)), v), fph)
+    elif (d < 16):
+        return (fp0, (fp1 | al_wrap(((v & 4095) << 48))), fph)
+    else:
+        gb = xav_bit(al_wrap((d - 16)))
+        ib = xav_bit(d)
+        h0 = (fph & (ib ^ 4294967295))
+        if al_num_eq(v, 0):
+            return (fp0, fp1, (h0 & (gb ^ 4294967295)))
+        else:
+            return (fp0, (fp1 | al_wrap(((v & 4095) << 36))), (h0 | gb))
+
+# Write 12-bit provenance `v` into every FP register set in 32-bit mask `dm`.
+def xav_a64_fp_set_mask(dm: int, v: int, fp0: int, fp1: int, fph: int) -> tuple[int, int, int]:
+    if al_num_eq(dm, 0):
+        return (fp0, fp1, fph)
+    else:
+        d = xav_a64_first_bit(dm, 0)
+        q0, q1, qh = xav_a64_fp_set(d, v, fp0, fp1, fph)
+        return xav_a64_fp_set_mask((dm & al_wrap((dm - 1))), v, q0, q1, qh)
+
+# Union of all caller-saved FP provenances (`d0..d7` and active `d16..d31`) for passing `fp-in` into a callee.
+def xav_a64_fp_caller_union(fp0: int, fp1: int, fph: int) -> int:
+    return ((fp0 & 4095) | (((fp0 >> 12) & 4095) | (((fp0 >> 24) & 4095) | (((fp0 >> 36) & 4095) | (((fp0 >> 48) & 4095) | ((fp1 & 4095) | (((fp1 >> 12) & 4095) | (((fp1 >> 24) & 4095) | ((0 if al_num_eq((fph & 65535), 0) else ((fp1 >> 36) & 4095)) | (0 if al_num_eq((fph >> 16), 0) else 256))))))))))
+
+# Apply a 10-bit callee input dependency mask `dep` to caller's current `(p0, p1, afp, atc)` -> 12-bit provenance.
+def xav_a64_sa_apply_dep(dep: int, p0: int, p1: int, afp: int, atc: int) -> int:
+    if al_num_eq(dep, 0):
+        return 0
+    else:
+        return (((0 if al_num_eq((dep & 1), 0) else (p0 & 4095)) | ((0 if al_num_eq((dep & 2), 0) else ((p0 >> 12) & 4095)) | ((0 if al_num_eq((dep & 4), 0) else ((p0 >> 24) & 4095)) | ((0 if al_num_eq((dep & 8), 0) else ((p0 >> 36) & 4095)) | (0 if al_num_eq((dep & 16), 0) else ((p0 >> 48) & 4095)))))) | ((0 if al_num_eq((dep & 32), 0) else (p1 & 4095)) | ((0 if al_num_eq((dep & 64), 0) else ((p1 >> 12) & 4095)) | ((0 if al_num_eq((dep & 128), 0) else ((p1 >> 24) & 4095)) | ((0 if al_num_eq((dep & 256), 0) else afp) | (0 if al_num_eq((dep & 512), 0) else atc))))))
+
+# Union of 12-bit provenances in `x29`-slot map `sp-sa` whose 8-byte word overlaps `[lo, lo + w)`, plus `sp-unk`.
+def xav_a64_sa_stk_read(sp_sa, sp_unk: int, lo: int, w: int) -> int:
+    if (sp_sa is None):
+        return sp_unk
+    else:
+        hi = al_wrap((lo + w))
+        return al_map_fold((lambda acc, k, v: ((acc | v) if ((k < hi) and (al_wrap((k + 8)) > lo)) else acc)), sp_unk, sp_sa)
+
+# Union of all 12-bit provenances stored anywhere in `sp-sa` plus `sp-unk` (for unknown-offset `sp`/`spm` loads).
+def xav_a64_sa_stk_all(sp_sa, sp_unk: int) -> int:
+    if (sp_sa is None):
+        return sp_unk
+    else:
+        return al_map_fold((lambda acc, _k, v: (acc | v)), sp_unk, sp_sa)
+
+# Update one exact 8-byte `x29` stack slot `lo` in `sp-sa` to 12-bit provenance `v` (dropping 0 entries).
+def xav_a64_sa_stk_put(sp_sa, lo: int, v: int):
+    if al_num_eq(v, 0):
+        if ((not (sp_sa is None)) and (lo in sp_sa)):
+            m1 = map_del(sp_sa, lo)
+            if al_num_eq(al_len(m1), 0):
+                return None
+            else:
+                return m1
+        else:
+            return sp_sa
+    elif (sp_sa is None):
+        return map_put({}, lo, v)
+    else:
+        return map_put(sp_sa, lo, v)
+
+# Join two `x29`-slot provenance maps by pointwise bitwise OR of 12-bit masks.
+def xav_a64_sa_stk_join(a, b):
+    if (a is None):
+        return b
+    elif (b is None):
+        return a
+    elif al_eq(a, b):
+        return a
+    else:
+        return al_map_fold((lambda acc, k, v: (
+            lambda ov:
+                (acc if al_num_eq((ov | v), ov) else map_put(acc, k, (ov | v)))
+        )(al_map_get_or(acc, k, 0))), a, b)
+
+# Exact equality of two `x29`-slot provenance maps.
+def xav_a64_sa_stk_eq_p(a, b) -> bool:
+    if al_eq(a, b):
+        return True
+    elif ((a is None) or (b is None)):
+        return None
+    elif (not al_num_eq(al_len(a), al_len(b))):
+        return None
+    else:
+        return al_map_fold((lambda acc, k, v: (al_bool(al_num_eq(al_map_get_or(b, k, -1), v)) if al_truthy(acc) else None)), True, a)
+
+# Accumulate a single 12-bit provenance `v` for return GPR lane `r` (0..7) into `(gen, g0, g1)`.
+def xav_a64_sa_acc_gpr(r: int, v: int, gen: int, g0: int, g1: int) -> tuple[int, int, int]:
+    if al_num_eq(v, 0):
+        return (gen, g0, g1)
+    else:
+        ng = (gen if al_num_eq((v & 1024), 0) else (gen | xav_bit(r)))
+        d = ((v & 1023) | (0 if al_num_eq((v & 2048), 0) else 512))
+        if (r < 4):
+            return (ng, (g0 | al_wrap((d << (al_wrap((r * 10)) & 63)))), g1)
+        else:
+            return (ng, g0, (g1 | al_wrap((d << (al_wrap((al_wrap((r - 4)) * 10)) & 63)))))
+
+# Accumulate a single 12-bit provenance `v` for return FP lane `d` (0..7) into `(gen, f0, f1)`.
+def xav_a64_sa_acc_fp(d: int, v: int, gen: int, f0: int, f1: int) -> tuple[int, int, int]:
+    if al_num_eq(v, 0):
+        return (gen, f0, f1)
+    else:
+        ng = (gen if al_num_eq((v & 1024), 0) else (gen | xav_bit(al_wrap((d + 8)))))
+        dep = ((v & 1023) | (0 if al_num_eq((v & 2048), 0) else 512))
+        if (d < 4):
+            return (ng, (f0 | al_wrap((dep << (al_wrap((d * 10)) & 63)))), f1)
+        else:
+            return (ng, f0, (f1 | al_wrap((dep << (al_wrap((al_wrap((d - 4)) * 10)) & 63)))))
+
+# Union of all 12-bit provenances written to TC slots in `tc` (`nil` or `(cons tc-map tc-unk)`).
+def xav_a64_sa_tc_out(tc) -> int:
+    if (tc is None):
+        return 0
+    else:
+        return al_map_fold((lambda acc, _k, v: (acc | v)), tail(tc), head(tc))
+
+# Convert TC read `[lo, lo + w)` to a 33-bit read mask (bits 0..31 = exact 8B slots `[512..768)`, bit 32 = any other);
+# `[216, 224)` (`mv-count`) is tracked lazily via provenance bit 11 (`2048`) and promotes to bit 32 only if it reaches
+# a store, call argument, or return.
+def xav_a64_sa_tc_rd_bit(lo: int, w: int) -> int:
+    if (not al_truthy(xav_a64_tc_wr_overlap_p(lo, al_wrap((lo + w))))):
+        return 0
+    elif (al_num_eq(lo, 216) and al_num_eq(w, 8)):
+        return 0
+    elif (al_num_eq(w, 8) and (lo >= 512) and (lo < 768) and al_num_eq((lo & 7), 0)):
+        return xav_bit((al_wrap((lo - 512)) >> 3))
+    else:
+        return 4294967296
+
+# Compute `(values atc pass-tcrd)` for a callee reading TC slot mask `tcrd` under caller TC state `tc`: slots
+# overwritten in `tc` pass their stored provenance (not `tc-in`), while unwritten slots pass `512` (or exact slot bit
+# `1 << k` when `tc-probe` is set for `k < 8`) and propagate upward.
+def xav_a64_sa_tc_arg_for(tc, tcrd: int, acc_v: int, acc_r: int, tc_probe: int) -> tuple[int, int]:
+    if al_num_eq(tcrd, 0):
+        return (acc_v, acc_r)
+    elif (not al_num_eq((tcrd & 4294967296), 0)):
+        return ((acc_v | (512 | xav_a64_sa_tc_out(tc))), (acc_r | 4294967296))
+    else:
+        k = xav_a64_first_bit(tcrd, 0)
+        lo = al_wrap((512 + al_wrap((k * 8))))
+        rest = (tcrd & al_wrap((tcrd - 1)))
+        ib = (xav_bit(k) if (al_num_eq(tc_probe, 1) and (k < 8)) else (xav_bit(al_wrap((k - 8))) if (al_num_eq(tc_probe, 2) and (k >= 8) and (k < 16)) else 512))
+        if ((not (tc is None)) and (lo in head(tc))):
+            return xav_a64_sa_tc_arg_for(tc, rest, (acc_v | (head(tc).get(lo) | tail(tc))), acc_r, tc_probe)
+        else:
+            return xav_a64_sa_tc_arg_for(tc, rest, (acc_v | (ib | (0 if (tc is None) else tail(tc)))), (acc_r | xav_bit(k)), tc_probe)
+
+# Read `(values prov rd-bit)` for TC bytes `[lo, lo + w)` under `tc`: overwritten exact slots yield their stored
+# provenance and `rd-bit = 0`, `[216, 224)` yields lazy bit 11 (`2048`), and other untouched writable slots yield `512`
+# (or exact slot bit `1 << (k - 8*(tc-probe - 1))` when `tc-probe` is `1` for `0..7` or `2` for `8..15`).
+def xav_a64_sa_tc_read_info(tc, lo: int, w: int, tc_probe: int) -> tuple[int, int]:
+    is_mv = (al_bool(al_num_eq(lo, 216)) and al_bool(al_num_eq(w, 8)))
+    in_ea = xav_a64_tc_wr_overlap_p(lo, al_wrap((lo + w)))
+    in_bit = (2048 if al_truthy(is_mv) else (xav_bit((al_wrap((lo - 512)) >> 3)) if (al_num_eq(tc_probe, 1) and
+        al_num_eq(w, 8) and
+        (lo >= 512) and
+        (lo < 576) and
+        al_num_eq((lo & 7), 0)) else (xav_bit(al_wrap(((al_wrap((lo - 512)) >> 3) - 8))) if (al_num_eq(tc_probe, 2) and
+        al_num_eq(w, 8) and
+        (lo >= 576) and
+        (lo < 640) and
+        al_num_eq((lo & 7), 0)) else (512 if al_truthy(in_ea) else 0))))
+    if (tc is None):
+        if al_num_eq(in_bit, 0):
+            return (0, 0)
+        else:
+            return (in_bit, xav_a64_sa_tc_rd_bit(lo, w))
+    elif (al_num_eq(w, 8) and (lo in head(tc))):
+        return ((head(tc).get(lo) | tail(tc)), 0)
+    else:
+        return ((in_bit | tail(tc)), (0 if al_num_eq(in_bit, 0) else xav_a64_sa_tc_rd_bit(lo, w)))
+
+# Record an exact 8-byte TC extra-arg store at `lo` with provenance `v` (preserving 0 to clear `tc-in` at `lo`).
+def xav_a64_sa_tc_put(tc, lo: int, v: int):
+    if (tc is None):
+        return cons(map_put({}, lo, v), 0)
+    else:
+        return cons(map_put(head(tc), lo, v), tail(tc))
+
+# Record an unknown-offset or callee-returned TC taint `v` into `tc`.
+def xav_a64_sa_tc_or_unk(tc, v: int):
+    if al_num_eq(v, 0):
+        return tc
+    elif (tc is None):
+        return cons({}, v)
+    else:
+        return cons(head(tc), (tail(tc) | v))
+
+# Sound join of two TC state representations `a` and `b` (an extra-arg slot overwritten on only one edge keeps `512`).
+def xav_a64_sa_tc_join(a, b):
+    if al_eq(a, b):
+        return a
+    elif (a is None):
+        return cons(al_map_fold((lambda m, k, v: map_put(m, k, (v | 512))), {}, head(b)), tail(b))
+    elif (b is None):
+        return cons(al_map_fold((lambda m, k, v: map_put(m, k, (v | 512))), {}, head(a)), tail(a))
+    else:
+        ma = head(a)
+        mb = head(b)
+        m1 = al_map_fold((lambda m, k, va: map_put(m, k, (va | (mb.get(k) if (k in mb) else 512)))), {}, ma)
+        m2 = al_map_fold((lambda m, k, vb: (m if (k in m) else map_put(m, k, (vb | 512)))), m1, mb)
+        return cons(m2, (tail(a) | tail(b)))
+
+# Exact equality of two TC state representations `a` and `b`.
+def xav_a64_sa_tc_eq_p(a, b) -> bool:
+    if al_eq(a, b):
+        return True
+    elif ((a is None) or (b is None)):
+        return None
+    elif (not al_num_eq(tail(a), tail(b))):
+        return None
+    else:
+        return xav_a64_sa_stk_eq_p(head(a), head(b))
+
+# Flat-lattice join for `err-k` (slot 6 of 7-vec summary): `-281474976710658` = empty (no tainted-`x1` return yet),
+# any 48-bit constant (`xav-a64-k48-p`) = single proven `x0` discriminant, `-281474976710657` = multiple/unknown.
+def xav_a64_sa_errk_join(a: int, b: int) -> int:
+    if al_num_eq(a, -281474976710658):
+        return b
+    elif al_num_eq(b, -281474976710658):
+        return a
+    elif al_num_eq(a, b):
+        return a
+    else:
+        return -281474976710657
+
+# Update tracked exact 48-bit `x0` constant `x0k` (`-281474976710657` = unknown) across `movz`/`movk` on `x0`.
+def xav_a64_sa_step_x0k(op: str, ins: list[Any], x0k: int) -> int:
+    if (not al_equal(xav_i1(ins), 0)):
+        return x0k
+    elif (al_eq(op, sym("movz")) and (xav_i3(ins) <= 2)):
+        return al_wrap((xav_i2(ins) << (al_wrap((xav_i3(ins) * 16)) & 63)))
+    elif (al_eq(op, sym("movk")) and al_truthy(xav_a64_k48_p(x0k)) and (xav_i3(ins) <= 2)):
+        hw = xav_i3(ins)
+        lo = (x0k & 281474976710655)
+        nlo = ((lo & (al_wrap((65535 << (al_wrap((hw * 16)) & 63))) ^ 281474976710655)) | al_wrap((xav_i2(ins) << (al_wrap((hw * 16)) & 63))))
+        if (x0k < 0):
+            return al_wrap((nlo - 281474976710656))
+        else:
+            return nlo
+    else:
+        return -281474976710657
 
