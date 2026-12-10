@@ -377,9 +377,10 @@
     acc
     (let* ((id (car ord))
            (c (get cohorts id))
-           (m (put (put (put (put (put (put (map)
+           (m (put (put (put (put (put (put (put (map)
                  "status" (bj/JStr (bc/cohortstate-status c)))
                  "repair_invalidated" (bj/JBool (bc/cohortstate-repair-inv c)))
+                 "stale_pins" (bj/JBool (bc/cohortstate-stale-pins c)))
                  "active_headline" (bj/JBool (bc/cohortstate-active-headline c)))
                  "registration_seq" (bj/JInt (bc/cohortstate-reg-seq c)))
                  "j_at_reg" (bj/JInt (bc/cohortstate-j-at-reg c)))
