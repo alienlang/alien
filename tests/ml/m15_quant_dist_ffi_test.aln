@@ -375,6 +375,113 @@
                          nil nil)))
     (and ok1 (run-step! "run SHM-DMA/Flux/Pretrain C11 guard probe" (list bpath) nil nil))))
 
+;; Part 1 of C11 probe source exercising rt_cublaslt_fp4.h, rt_cuda_flash_b128.h, and wide RMSNorm guards.
+(def- fp4-b128-c-src-p1 () -> str
+  (cat "#define _GNU_SOURCE\n"
+       "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <stdint.h>\n#include <math.h>\n#include <limits.h>\n"
+       "#include \"alien_ml_rt_lib.c\"\n"
+       "static CUresult fk_attr(int *p,int a,CUdevice d){(void)d; *p=(a==75)?10:(a==76?3:65536); return CUDA_SUCCESS;}\n"
+       "static CUresult fk_mod(CUmodule *m,const void *i,unsigned n,CUjit_option *o,void **v){(void)i;(void)n;(void)o;(void)v; *m=(CUmodule)(uintptr_t)0x1234; return CUDA_SUCCESS;}\n"
+       "static CUresult fk_fn(CUfunction *f,CUmodule m,const char *nm){(void)m; *f=(CUfunction)(uintptr_t)nm; return CUDA_SUCCESS;}\n"
+       "static CUresult fk_un(CUmodule m){(void)m; return CUDA_SUCCESS;}\n"
+       "static CUresult fk_launch(CUfunction f,unsigned gx,unsigned gy,unsigned gz,unsigned bx,unsigned by,unsigned bz,unsigned sm,CUstream s,void **p,void **e){(void)f;(void)gx;(void)gy;(void)gz;(void)bx;(void)by;(void)bz;(void)sm;(void)s;(void)p;(void)e; return CUDA_SUCCESS;}\n"
+       "static CUresult fk_alloc(CUdeviceptr *p,size_t n){void *m=NULL; if(posix_memalign(&m,256,n?n:256)!=0) return 2; *p=(CUdeviceptr)(uintptr_t)m; return CUDA_SUCCESS;}\n"
+       "static CUresult fk_free(CUdeviceptr p){free((void*)(uintptr_t)p); return CUDA_SUCCESS;}\n"
+       "static CUresult fk_sync(CUstream s){(void)s; return CUDA_SUCCESS;}\n"
+       "static uint64_t mk_slot(RtState *st,int idx,int dt,int64_t n,CUdeviceptr p,size_t nb){\n"
+       "  RtSlot *s=&st->slots[idx]; memset(s,0,sizeof(*s)); s->in_use=true; s->gen=1; s->is_cuda=true;\n"
+       "  s->dtype=dt; s->numel=n; s->nbytes=nb; s->alloc_bytes=nb; s->dev_ptr=p; return rt_make_handle(idx,1);\n}\n"))
+
+;; Part 2 of C11 probe source verifying FP4 overflow/alias/align, Br=128 BF16/FP8 scale guards, and wide RMSNorm eps.
+(def- fp4-b128-c-src-p2 () -> str
+  (cat "int main(void){\n"
+       "  RtState *st=(RtState*)calloc(1,sizeof(RtState));\n"
+       "  st->is_cuda=true; st->cu.loaded=true; st->cu.max_smem_per_block_optin=227328;\n"
+       "  st->cu.cuDeviceGetAttribute=fk_attr; st->cu.cuModuleLoadDataEx=fk_mod; st->cu.cuModuleGetFunction=fk_fn;\n"
+       "  st->cu.cuModuleUnload=fk_un; st->cu.cuLaunchKernel=fk_launch; st->cu.cuMemAlloc_v2=fk_alloc;\n"
+       "  st->cu.cuMemFree_v2=fk_free; st->cu.cuStreamSynchronize=fk_sync;\n"
+       "  char ec[64]={0}, eb[256]={0};\n"
+       "  if(!rt_fp4_lt_ensure_ptx(st,ec,eb,sizeof(eb))) return 1;\n"
+       "  if(!rt_flash_b128_ensure_fp8(st,ec,eb,sizeof(eb))) return 2;\n"
+       "  CUdeviceptr px=0,pq=0,psf=0,ps2=0,fq=0,fk=0,fv=0,fo=0,fl=0,wx=0,wy=0,wr=0,ww=0;\n"
+       "  fk_alloc(&px,16*32*2); fk_alloc(&pq,16*16); fk_alloc(&psf,128*4); fk_alloc(&ps2,16);\n"
+       "  fk_alloc(&fq,128*128); fk_alloc(&fk,128*128); fk_alloc(&fv,128*128); fk_alloc(&fo,128*128*2); fk_alloc(&fl,128*4+8);\n"
+       "  fk_alloc(&wx,16384*2); fk_alloc(&wy,16384*2); fk_alloc(&wr,16384*2); fk_alloc(&ww,4096*2);\n"
+       "  uint64_t h[18]; char hs[18][32];\n"
+       "  h[1]=mk_slot(st,1,DT_BF16,512,px,1024); h[2]=mk_slot(st,2,DT_U8,256,pq,256); h[3]=mk_slot(st,3,DT_U8,512,psf,512);\n"
+       "  h[4]=mk_slot(st,4,DT_F32,1,pq+16,4); h[5]=mk_slot(st,5,DT_F32,1,psf+16,4); h[6]=mk_slot(st,6,DT_F32,1,ps2+2,4);\n"
+       "  h[7]=mk_slot(st,7,DT_F32,1,ps2,4); h[8]=mk_slot(st,8,DT_U8,16384,fq,16384); h[9]=mk_slot(st,9,DT_U8,16384,fk,16384);\n"
+       "  h[10]=mk_slot(st,10,DT_U8,16384,fv,16384); h[11]=mk_slot(st,11,DT_BF16,16384,fo,32768); h[12]=mk_slot(st,12,DT_F32,128,fl,512);\n"
+       "  h[13]=mk_slot(st,13,DT_F32,128,fl+2,512); h[14]=mk_slot(st,14,DT_BF16,16384,wx,32768); h[15]=mk_slot(st,15,DT_BF16,16384,wy,32768);\n"
+       "  h[16]=mk_slot(st,16,DT_BF16,16384,wr,32768); h[17]=mk_slot(st,17,DT_BF16,4096,ww,8192);\n"
+       "  for(int i=1;i<=17;++i) snprintf(hs[i],32,\"%llu\",(unsigned long long)h[i]);\n"
+       "  char *q_aq[6]={hs[1],hs[2],hs[3],hs[4],\"16\",\"32\"}; char *q_as[6]={hs[1],hs[2],hs[3],hs[5],\"16\",\"32\"};\n"
+       "  char *q_ma[6]={hs[1],hs[2],hs[3],hs[6],\"16\",\"32\"}; char *q_ok[6]={hs[1],hs[2],hs[3],hs[7],\"16\",\"32\"};\n"
+       "  char *q_go[6]={hs[1],hs[2],hs[3],hs[7],\"2000000000\",\"16384\"};\n"
+       "  if(rt_fp4_quant_nvfp4_verb(st,q_aq,ec,eb,sizeof(eb))!=-1 || strcmp(ec,\"ERR_INVALID_ARG\")!=0) return 10;\n"
+       "  if(rt_fp4_quant_nvfp4_verb(st,q_as,ec,eb,sizeof(eb))!=-1 || strcmp(ec,\"ERR_INVALID_ARG\")!=0) return 11;\n"
+       "  if(rt_fp4_quant_nvfp4_verb(st,q_ma,ec,eb,sizeof(eb))!=-1 || strcmp(ec,\"ERR_INVALID_ARG\")!=0) return 12;\n"
+       "  if(rt_fp4_quant_nvfp4_verb(st,q_go,ec,eb,sizeof(eb))!=-1 || strcmp(ec,\"ERR_INVALID_ARG\")!=0) return 13;\n"
+       "  if(rt_fp4_quant_nvfp4_verb(st,q_ok,ec,eb,sizeof(eb))!=1) return 14;\n"
+       "  char *sw_go[5]={\"nvfp4\",hs[2],hs[3],\"2000000000\",\"16384\"};\n"
+       "  if(rt_fp4_swizzle_sf_verb(st,sw_go,5,ec,eb,sizeof(eb))!=-1 || strcmp(ec,\"ERR_INVALID_ARG\")!=0) return 15;\n"
+       "  char *gm_m[12]={\"nvfp4\",hs[2],hs[2],hs[3],hs[3],\"0\",hs[1],\"2147483640\",\"16\",\"32\",\"1.0\",\"0.0\"};\n"
+       "  char *gm_a[12]={\"nvfp4\",hs[2],hs[2],hs[3],hs[3],\"0\",hs[1],\"16\",\"16\",\"32\",\"1e39\",\"0.0\"};\n"
+       "  char *gm_b[12]={\"nvfp4\",hs[2],hs[2],hs[3],hs[3],\"0\",hs[1],\"16\",\"16\",\"32\",\"1.0\",\"1e39\"};\n"
+       "  if(rt_fp4_lt_gemm_verb(st,gm_m,ec,eb,sizeof(eb))!=-1 || strcmp(ec,\"ERR_INVALID_ARG\")!=0 || !strstr(eb,\"bad args\")) return 16;\n"
+       "  if(rt_fp4_lt_gemm_verb(st,gm_a,ec,eb,sizeof(eb))!=-1 || strcmp(ec,\"ERR_INVALID_ARG\")!=0) return 17;\n"
+       "  if(rt_fp4_lt_gemm_verb(st,gm_b,ec,eb,sizeof(eb))!=-1 || strcmp(ec,\"ERR_INVALID_ARG\")!=0) return 18;\n"
+       "  const char *bad_qks[5]={\"0.0\",\"-0.1\",\"1e-300\",\"3e38\",\"1e39\"};\n"
+       "  for(int i=0;i<5;++i){\n"
+       "    char *fa[14]={hs[8],hs[9],hs[10],hs[11],hs[12],\"1\",\"1\",\"1\",\"128\",\"128\",\"128\",(char*)bad_qks[i],\"1.0\",\"1\"};\n"
+       "    if(rt_flash_b128_fp8_fwd_verb(st,fa,14,ec,eb,sizeof(eb))!=-1 || strcmp(ec,\"ERR_INVALID_ARG\")!=0) return 20+i;\n"
+       "  }\n"
+       "  char *fa_vinf[14]={hs[8],hs[9],hs[10],hs[11],hs[12],\"1\",\"1\",\"1\",\"128\",\"128\",\"128\",\"0.088388\",\"1e39\",\"1\"};\n"
+       "  char *fa_lse2[14]={hs[8],hs[9],hs[10],hs[11],hs[13],\"1\",\"1\",\"1\",\"128\",\"128\",\"128\",\"0.088388\",\"1.0\",\"1\"};\n"
+       "  char *fa_ok[14]={hs[8],hs[9],hs[10],hs[11],hs[12],\"1\",\"1\",\"1\",\"128\",\"128\",\"128\",\"0.088388\",\"1.0\",\"1\"};\n"
+       "  if(rt_flash_b128_fp8_fwd_verb(st,fa_vinf,14,ec,eb,sizeof(eb))!=-1 || strcmp(ec,\"ERR_INVALID_ARG\")!=0) return 25;\n"
+       "  if(rt_flash_b128_fp8_fwd_verb(st,fa_lse2,14,ec,eb,sizeof(eb))!=-1 || strcmp(ec,\"ERR_INVALID_ARG\")!=0) return 26;\n"
+       "  if(rt_flash_b128_fp8_fwd_verb(st,fa_ok,14,ec,eb,sizeof(eb))!=1) return 27;\n"
+       "  RtFlashB128State *bs=(RtFlashB128State*)st->flash_b128_state;\n"
+       "  bs->bf16_mod=(CUmodule)(uintptr_t)0x5678; bs->fn_bf16_bhsd=(CUfunction)(uintptr_t)\"f0\"; bs->fn_bf16_bshd=(CUfunction)(uintptr_t)\"f1\";\n"
+       "  bs->fn_decode_gqa8=(CUfunction)(uintptr_t)\"g8\"; bs->fn_decode_gqa16=(CUfunction)(uintptr_t)\"g16\"; bs->cc_major=10;\n"
+       "  if(rt_flash_b128_try_bf16_fwd(st,fq,fk,fv,fo,fl,0,1,1,1,128,128,128,0.0f,1,0,ec,eb,sizeof(eb))!=0) return 30;\n"
+       "  if(rt_flash_b128_try_bf16_fwd(st,fq,fk,fv,fo,fl,0,1,1,1,128,128,128,-0.1f,1,0,ec,eb,sizeof(eb))!=0) return 31;\n"
+       "  if(rt_flash_b128_try_bf16_fwd(st,fq,fk,fv,fo,fl,0,1,1,1,128,128,128,3.0e38f,1,0,ec,eb,sizeof(eb))!=0) return 32;\n"
+       "  if(rt_flash_b128_try_bf16_fwd(st,fq,fk,fv,fo,fl,0,1,1,1,128,128,128,0.088388f,1,0,ec,eb,sizeof(eb))!=1) return 33;\n"
+       "  if(rt_flash_b128_try_gqa_decode(st,fq,fk,fv,fo,fl,1000000,4096,512,64,128,0.088388f,0,0,ec,eb,sizeof(eb))!=0) return 34;\n"
+       "  if(rt_flash_b128_try_gqa_decode(st,fq,fk,fv,fo,fl,4,64,8,64,128,0.088388f,0,0,ec,eb,sizeof(eb))!=1) return 35;\n"
+       "  char *wn_bad[10]={\"V1\",\"1\",\"RMSNORM_FWD\",hs[14],\"0\",hs[15],\"0\",\"1\",\"16384\",\"1e39\"};\n"
+       "  char *wn_ok[10]={\"V1\",\"2\",\"RMSNORM_FWD\",hs[14],\"0\",hs[15],\"0\",\"1\",\"16384\",\"1e-6\"};\n"
+       "  if(rt_xf_norm_fwd(st,0,wn_bad,10,ec,eb,sizeof(eb)) || strcmp(ec,\"ERR_INVALID_ARG\")!=0) return 36;\n"
+       "  if(!rt_xf_norm_fwd(st,0,wn_ok,10,ec,eb,sizeof(eb))) return 37;\n"
+       "  char *wn_nar[10]={\"V1\",\"3\",\"RMSNORM_FWD\",hs[14],\"0\",hs[15],\"0\",\"4\",\"4096\",\"1e39\"};\n"
+       "  char *wn_inf[10]={\"V1\",\"4\",\"RMSNORM_FWD\",hs[14],\"0\",hs[15],\"0\",\"4\",\"4096\",\"inf\"};\n"
+       "  char *ln_nar[13]={\"V1\",\"5\",\"LN_FWD\",hs[14],\"0\",\"0\",\"0\",\"0\",\"0\",hs[15],\"4\",\"4096\",\"1e39\"};\n"
+       "  char *rs_fast[13]={\"V1\",\"6\",\"RMS_RES\",hs[14],hs[16],\"0\",hs[17],\"0\",hs[15],\"0\",\"4\",\"4096\",\"1e39\"};\n"
+       "  char *wn_max[10]={\"V1\",\"7\",\"RMSNORM_FWD\",hs[14],\"0\",hs[15],\"0\",\"4\",\"4096\",\"3.4e38\"};\n"
+       "  if(rt_xf_norm_fwd(st,0,wn_nar,10,ec,eb,sizeof(eb)) || strcmp(ec,\"ERR_INVALID_ARG\")!=0) return 38;\n"
+       "  if(rt_xf_norm_fwd(st,0,wn_inf,10,ec,eb,sizeof(eb)) || strcmp(ec,\"ERR_INVALID_ARG\")!=0) return 39;\n"
+       "  if(rt_xf_norm_fwd(st,2,ln_nar,13,ec,eb,sizeof(eb)) || strcmp(ec,\"ERR_INVALID_ARG\")!=0) return 40;\n"
+       "  if(rt_xf_norm_fwd(st,1,rs_fast,13,ec,eb,sizeof(eb)) || strcmp(ec,\"ERR_INVALID_ARG\")!=0) return 41;\n"
+       "  if(!rt_xf_norm_fwd(st,0,wn_max,10,ec,eb,sizeof(eb))) return 42;\n"
+       "  rt_flash_b128_shutdown(st); rt_fp4_lt_shutdown(st); rt_cublaslt_shutdown(st);\n"
+       "  fk_free(px); fk_free(pq); fk_free(psf); fk_free(ps2); fk_free(fq); fk_free(fk); fk_free(fv); fk_free(fo); fk_free(fl); fk_free(wx); fk_free(wy); fk_free(wr); fk_free(ww);\n"
+       "  free(st); return 0;\n}\n"))
+
+;; Compiles and runs a C11 probe verifying FP4/Br=128/wide-RMSNorm overflow, alias, alignment, and scale guards.
+(def- run-fp4-b128-c-guards! ((cc str) (tmp str)) -> bool (!io !fs !exec !try)
+  (let* ((cpath (sh/path-join tmp "fp4_b128_guards.c"))
+         (bpath (sh/path-join tmp "fp4_b128_guards"))
+         (_w (write-file cpath (cat (fp4-b128-c-src-p1) (fp4-b128-c-src-p2))))
+         (ok1 (run-step! "compile FP4/Br=128/wide-RMSNorm C11 guard probe"
+                         (list cc "-std=c11" "-O1" "-ffp-contract=off" "-fno-fast-math"
+                               "-Wall" "-Wextra" "-Werror" "-Iext/ml"
+                               cpath "ext/ml/rt_vulkan_dispatch.c" "ext/ml/rt_vulkan_ops.c"
+                               "-o" bpath "-lpthread" "-ldl" "-lm")
+                         nil nil)))
+    (and ok1 (run-step! "run FP4/Br=128/wide-RMSNorm C11 guard probe" (list bpath) nil nil))))
+
 ;; Runs C + mock CUDA/NCCL + Alien FFI suites in an isolated temp directory.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
@@ -403,7 +510,8 @@
                                         t)))
                   (ok-aln (and ok-c (run-alien-driver! alien-bin lib-dir tmp)))
                   (ok-fp4 (and ok-aln (run-nvfp4-mxfp4-c-guards! cc tmp)))
-                  (ok-dma (and ok-fp4 (run-shm-dma-flux-pt-c-guards! cc tmp))))
-             (check! "m15_quant_dist_ffi_test failed" ok-dma)
+                  (ok-dma (and ok-fp4 (run-shm-dma-flux-pt-c-guards! cc tmp)))
+                  (ok-b128 (and ok-dma (run-fp4-b128-c-guards! cc tmp))))
+             (check! "m15_quant_dist_ffi_test failed" ok-b128)
              (print "M15_QUANT_DIST_FFI_OK")
              0)))))))
