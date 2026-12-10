@@ -1169,8 +1169,6 @@
       (let ((pv (vec-ref (searchseg-postings sg) ti)))
         (add-seg-range-pks sg (fx+ ti 1) hi (add-pvec-pks pv 0 (vec-len pv) sg acc)))))
 
-  ;; Look up cached `(lo . hi)` range for seg-id in `seg-ranges`, or full `(0 . nt)` if absent (tail-rec).
-
   ;; Compute narrowed `(seg-id . (lo . hi))` ranges for prefix `pref` across segs without materializing PKs (tail-rec).
   (def- compute-seg-prefix-ranges ((segs (list SearchSeg)) (pref str) (prev-sr (list (pair i64 (pair i64 i64))))
                                    (acc (list (pair i64 (pair i64 i64))))) -> (list (pair i64 (pair i64 i64)))
@@ -1916,9 +1914,11 @@
            (scores (taat-seg-range idx sg (car rng) (cdr rng) (searchdef-fields sd) nf avglens (map)))
            (sds (taat-scores-to-sds (map-keys scores) scores (searchseg-docs sg) nil))
            (hits (take-hits (topk-scored-docs sds rk k) k nil))
-           (nc (make-searchcache (searchdef-tid sd) (searchdef-def-version sd) snap-id
-                                 (searchindex-index-gen idx) (searchindex-mut-seq idx) k all-pref nil nil
-                                 lpref nil sr1 nil)))
+           (nc (if (fx<= (fx+ 224 (len lpref)) (SEARCH-CACHE-MAX-BYTES))
+                 (make-searchcache (searchdef-tid sd) (searchdef-def-version sd) snap-id
+                                   (searchindex-index-gen idx) (searchindex-mut-seq idx) k all-pref nil nil
+                                   lpref nil sr1 nil)
+                 nil)))
       (make-searchqueryresult hits nc use-c)))
 
   ;; Unranked matches (section 7.4): returns the first k matching primary keys in ascending order, no scoring.
