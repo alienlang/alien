@@ -3609,7 +3609,10 @@
     (vec "OsNetAccessSafety" 'proof "bench/verify/os/OsNetAccessSafety.lean" nil nil)
     (vec "OsNetAccessObligations" 'proof "bench/verify/os/OsNetAccessObligations.lean" nil nil)
     (vec "AlienOsNetCert" 'proof "bench/verify/os/AlienOsNetCert.lean" nil nil)
-    (vec "OsNetAccessBridge" 'proof "bench/verify/os/OsNetAccessBridge.lean" nil nil)))
+    (vec "OsNetAccessBridge" 'proof "bench/verify/os/OsNetAccessBridge.lean" nil nil)
+    (vec "OsNetTcpExtracted" 'extracted "bench/verify/os/OsNetTcpExtracted.lean" "lib/os_net_tcp_access.aln"
+         (rv-os-net-tcp-access-roots))
+    (vec "OsNetTcpSafety" 'proof "bench/verify/os/OsNetTcpSafety.lean" nil nil)))
 
 ;; alien-lean roots of OsDevAccessExtracted: the 28 pure HW-HAL Proven Device Access decision roots in
 ;; lib/os_dev_access.aln (the whole module is pure, so it is extracted without slicing).
@@ -3699,6 +3702,23 @@
        "os-net-listen-allowed-core,os-net-accept-allowed-core,os-net-flow-pair-ok,os-net-flow-allowed-core,"
        "os-net-redirect-step,os-net-derive-allowed-core,os-net-revoke-allowed-core,os-net-quota-admit,"
        "os-net-admin-allowed-core"))
+
+;; alien-lean roots of OsNetTcpExtracted: all 47 pure functions of the zero-import AlienNet v2 TCP decision kernel
+;; lib/os_net_tcp_access.aln (docs/ALIEN-OS-NETWORKING-V2-DESIGN.md Section 2.5), extracted from the whole module.
+(def rv-os-net-tcp-access-roots ()
+  (cat "os-net-tcp-valid-id-p,os-net-tcp-valid-ts-p,os-net-tcp-flag-p,os-net-tcp-lease-ok,"
+       "os-net-tcp-u32,os-net-tcp-seq-diff,os-net-tcp-seq-lt,os-net-tcp-seq-le,os-net-tcp-seq-ge,"
+       "os-net-tcp-seq-in-wnd,os-net-tcp-rst-action,os-net-tcp-ack-plausible,os-net-tcp-ack-valid,"
+       "os-net-tcp-ack-advances,os-net-tcp-wnd-update-ok,os-net-tcp-open-admit,os-net-tcp-state-step,"
+       "os-net-tcp-release-bump-gen-p,os-net-tcp-gen-next,os-net-tcp-gen-saturated-p,"
+       "os-net-tcp-tx-admit,os-net-tcp-rx-admit,os-net-tcp-rcv-right-edge-next,os-net-tcp-rcv-wnd,"
+       "os-net-tcp-ooo-admit,os-net-tcp-min2,os-net-tcp-iw,os-net-tcp-dup-ack-p,"
+       "os-net-tcp-new-seq-admit,os-net-tcp-cc-ssthresh-loss,os-net-tcp-ca-inc,os-net-tcp-cc-step,"
+       "os-net-tcp-rto-backoff,os-net-tcp-retx-ok,os-net-tcp-eff-mtu,os-net-tcp-mss-clamp,"
+       "os-net-tcp-live-auth-ok,os-net-tcp-normal-cut-ok,os-net-tcp-orderly-close-ok,"
+       "os-net-tcp-setup-ctrl-ok,os-net-tcp-tls-hs-ok,os-net-tcp-claimed-tx-ok,"
+       "os-net-tcp-ctrl-emit-ok,os-net-tcp-session-ctl-ok,os-net-tcp-tw-ack-ok,"
+       "os-net-tcp-reachable-tuple-p,os-net-tcp-classify-permit"))
 
 ;; alien-lean roots of PrivacyPolicyExtracted: the pure lib/privacy/policy.aln decision core that PrivacySafety.lean
 ;; and the AlienPic certificate (bench/verify/privacy/AlienPicPrivacyCert.lean) prove facts about.
@@ -9003,6 +9023,8 @@
     ((equal label "OsNetAccessObligations.lean") (list "Init" "AlienPrelude" "OsNetAccessExtracted" "OsNetAccessSafety"))
     ((equal label "AlienOsNetCert.lean") (list "Init" "AlienPrelude" "OsNetAccessExtracted"))
     ((equal label "OsNetAccessBridge.lean") (list "Init" "AlienPrelude" "OsAccessExtracted" "OsNetAccessExtracted"))
+    ((equal label "OsNetTcpExtracted.lean") (list "Init" "AlienPrelude"))
+    ((equal label "OsNetTcpSafety.lean") (list "Init" "AlienPrelude" "OsNetTcpExtracted"))
     (t nil)))
 
 ;; The proof family named in an import-allowlist rejection (AlienOS boot, HW-HAL, AlienOS desktop, AlienNet or AlienFS).
@@ -10019,6 +10041,19 @@
     ((equal label "OsNetAccessObligations.lean") (rv-aliennet-obligations-required))
     ((equal label "AlienOsNetCert.lean") (rv-aliennet-cert-required))
     ((equal label "OsNetAccessBridge.lean") (rv-aliennet-bridge-required))
+    ((equal label "OsNetTcpSafety.lean")
+     (rv-prefix-names "OsNetTcpSafety."
+       (list "NT1_valid_client_transitions_and_gen_bump"
+             "NT2_isn_entropy_and_tombstone_reservation"
+             "NT3_conserved_ledger_and_single_window"
+             "NT4_Active_disjoint_permits"
+             "NT4_Tombstone_tw_ack"
+             "NT4_Total_reachable_permit_coverage"
+             "NT5_rfc5961_exact_match_rst"
+             "NT6_ooo_reassembly_cap"
+             "NT7_rto_monotonic_bounded_backoff"
+             "NT8_mss_clamping_and_small_mss_rejection"
+             "NT_cc_step_rfc5681_witness")))
     (t nil)))
 
 ;; Check that every required headline theorem of label is among the public theorems pub: ('ok) or ('err . msg).
