@@ -800,6 +800,7 @@ function xaBeA64PeepFoldRangeCm(r, lo, r1, refM, flagM, x16OkP, copyM) {
       al_eq(head(nth(1n, r1)), sym("b")) &&
       al_eq(head(nth(2n, r1)), sym("lbl")) &&
       al_equal(nth(1n, nth(2n, r1)), nth(2n, b1)) &&
+      (!(refM === null)) &&
       al_equal((refM.get(nth(2n, b1)) ?? null), 1n) &&
       (al_equal(nth(1n, b1), "ge") || (lo < 4095n))) ? [
       (al_equal(nth(1n, b1), "ge") ? lo : al_wrap((lo + 1n))),
@@ -877,6 +878,7 @@ function xaBeA64PeepFoldTbnz63Range(ins, r1, refM, flagM, copyM) {
       al_eq(head(head(r1)), sym("b")) &&
       al_eq(head(nth(1n, r1)), sym("lbl")) &&
       al_equal(nth(1n, nth(1n, r1)), nth(3n, ins)) &&
+      (!(refM === null)) &&
       al_equal((refM.get(nth(3n, ins)) ?? null), 1n)) ? cons(nth(1n, head(r1)), tail(tail(r1))) : null));
     if (((s1 === null) || (!(pairp(tail(s1)) && pairp(tail(tail(s1))))))) {
       return null;

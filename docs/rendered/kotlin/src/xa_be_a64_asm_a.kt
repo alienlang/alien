@@ -2359,6 +2359,7 @@ private fun xaBeA64PeepMidCanCrossP(mem: Any?, mid: Any?): Any? {
                 val ld0 = nth(1L, mem)
                 val rt0 = nth(2L, mem)
                 return (((o0 + sz0) <= mo || (mo + mw) <= o0) &&
+                    (!(ld0 != null) || !(k0 == "x") || !(rt0 == 29L)) &&
                     (!(mld != null) || !(mk == "x") || (!(mr1 == 29L) && !(mr2 == 29L))) &&
                     (!(k0 == mk) ||
                         if (ld0 != null) (!(rt0 == mr1) && !(rt0 == mr2)) else (!(mld != null) || (!(rt0 == mr1) && !(rt0 == mr2)))))
@@ -2740,17 +2741,31 @@ private fun xaBeA64PeepFpinitCrossP(ins: Any?, off: Any?): Any? {
             return (nth(3L, ins) == 29L &&
                 run {
                     val o = nth(4L, ins) * 8L
-                    (!(o == off) && !((o + 8L) == off))
+                    ((o + 16L) <= off || (off + 8L) <= o)
                 })
         }
-        (op == "stur-x" || op == "str-x" || op == "ldur-x" || op == "ldr-x") -> {
-            return (nth(2L, ins) == 29L && !(nth(3L, ins) == off))
+        (op == "stur-x" || op == "str-x") -> {
+            return (nth(2L, ins) == 29L &&
+                run {
+                    val o = nth(3L, ins)
+                    ((o + 8L) <= off || (off + 8L) <= o)
+                })
+        }
+        (op == "ldur-x" || op == "ldr-x") -> {
+            return (nth(2L, ins) == 29L &&
+                !(nth(1L, ins) == 29L) &&
+                run {
+                    val o = nth(3L, ins)
+                    ((o + 8L) <= off || (off + 8L) <= o)
+                })
         }
         op == "ldp-off" -> {
             return (nth(3L, ins) == 29L &&
+                !(nth(1L, ins) == 29L) &&
+                !(nth(2L, ins) == 29L) &&
                 run {
                     val o = nth(4L, ins) * 8L
-                    (!(o == off) && !((o + 8L) == off))
+                    ((o + 16L) <= off || (off + 8L) <= o)
                 })
         }
         xaBeA64PeepPureRegMidP(ins) != null -> {

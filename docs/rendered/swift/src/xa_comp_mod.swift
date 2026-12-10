@@ -3758,11 +3758,22 @@ private func xaFevBiNum(_ hn: Any?, _ args: Any?, _ fuel: Any?, _ mem: Any?) -> 
                 } else {
                     return nil
                 }
-            } else if (hn == "fx/" || hn == "/") {
+            } else if hn == "fx/" {
                 if b == 0 {
                     return nil
                 } else {
                     return [true, a / b, fuel, mem]
+                }
+            } else if hn == "/" {
+                if b == 0 {
+                    return nil
+                } else {
+                    let r = a / b
+                    if xaFixnumFits(r) != nil {
+                        return [true, r, fuel, mem]
+                    } else {
+                        return nil
+                    }
                 }
             } else if (hn == "fxmod" || hn == "mod") {
                 if b == 0 {
@@ -4063,7 +4074,17 @@ func xaFevApplyBi(_ hn: Any?, _ args: Any?, _ fuel: Any?, _ mem: Any?) -> Any? {
             }
         } else if hn == "eq" {
             if n == 2 {
-                return [true, args.0 == nth(1, args), f1, mem]
+                let a = args.0
+                let b = nth(1, args)
+                if a == b {
+                    return [true, true, f1, mem]
+                } else if ((stringp(a) && stringp(b)) ||
+                    (f64p(a) && f64p(b)) ||
+                    (numberp(a) && numberp(b) && !(xaFevFixp(a) != nil) && !(xaFevFixp(b) != nil))) {
+                    return nil
+                } else {
+                    return [true, nil, f1, mem]
+                }
             } else {
                 return nil
             }

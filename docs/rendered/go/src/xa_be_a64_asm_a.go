@@ -2278,12 +2278,17 @@ func xaBeA64PeepMidCanCrossP(mem any, mid any) any {
 				((alWrap((o0 + sz0)) <= mo) || (alWrap((mo + mw)) <= o0)),
 				func() any {
 					return alAnd(
-						((!alTruthy(mld)) || (!(alEq(mk, alSym("x")))) || ((!(mr1 == 29)) && (!(mr2 == 29)))),
+						((!alTruthy(ld0)) || (!(alEq(k0, alSym("x")))) || (!(rt0 == 29))),
 						func() any {
-							return alOr(
-								(!(alEq(k0, mk))),
+							return alAnd(
+								((!alTruthy(mld)) || (!(alEq(mk, alSym("x")))) || ((!(mr1 == 29)) && (!(mr2 == 29)))),
 								func() any {
-									return func() any { if alTruthy(ld0) { return ((!(rt0 == mr1)) && (!(rt0 == mr2))) }; return ((!alTruthy(mld)) || ((!(rt0 == mr1)) && (!(rt0 == mr2)))) }()
+									return alOr(
+										(!(alEq(k0, mk))),
+										func() any {
+											return func() any { if alTruthy(ld0) { return ((!(rt0 == mr1)) && (!(rt0 == mr2))) }; return ((!alTruthy(mld)) || ((!(rt0 == mr1)) && (!(rt0 == mr2)))) }()
+										},
+									)
 								},
 							)
 						},
@@ -2709,23 +2714,53 @@ func xaBeA64PeepFpinitCrossP(ins any, off any) any {
 			func() any {
 				return func() any {
 					o := alWrap((nth(4, ins) * 8))
-					return ((!(o == off)) && (!(alWrap((o + 8)) == off)))
+					return ((alWrap((o + 16)) <= off) || (alWrap((off + 8)) <= o))
 				}()
 			},
 		)
-	} else if (alEq(op, alSym("stur-x")) ||
-		alEq(op, alSym("str-x")) ||
-		alEq(op, alSym("ldur-x")) ||
-		alEq(op, alSym("ldr-x"))) {
-		return ((nth(2, ins) == 29) && (!(nth(3, ins) == off)))
+	} else if (alEq(op, alSym("stur-x")) || alEq(op, alSym("str-x"))) {
+		return alAnd(
+			(nth(2, ins) == 29),
+			func() any {
+				return func() any {
+					o := nth(3, ins)
+					return ((alWrap((o + 8)) <= off) || (alWrap((off + 8)) <= o))
+				}()
+			},
+		)
+	} else if (alEq(op, alSym("ldur-x")) || alEq(op, alSym("ldr-x"))) {
+		return alAnd(
+			(nth(2, ins) == 29),
+			func() any {
+				return alAnd(
+					(!(nth(1, ins) == 29)),
+					func() any {
+						return func() any {
+							o := nth(3, ins)
+							return ((alWrap((o + 8)) <= off) || (alWrap((off + 8)) <= o))
+						}()
+					},
+				)
+			},
+		)
 	} else if alEq(op, alSym("ldp-off")) {
 		return alAnd(
 			(nth(3, ins) == 29),
 			func() any {
-				return func() any {
-					o := alWrap((nth(4, ins) * 8))
-					return ((!(o == off)) && (!(alWrap((o + 8)) == off)))
-				}()
+				return alAnd(
+					(!(nth(1, ins) == 29)),
+					func() any {
+						return alAnd(
+							(!(nth(2, ins) == 29)),
+							func() any {
+								return func() any {
+									o := alWrap((nth(4, ins) * 8))
+									return ((alWrap((o + 16)) <= off) || (alWrap((off + 8)) <= o))
+								}()
+							},
+						)
+					},
+				)
 			},
 		)
 	} else if alTruthy(xaBeA64PeepPureRegMidP(ins)) {

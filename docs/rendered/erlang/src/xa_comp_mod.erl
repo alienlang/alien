@@ -3953,27 +3953,38 @@ xa_fev_bi_num(Hn, Args, Fuel, Mem) ->
                                     true -> [true, al_wrap((A * B)), Fuel, Mem];
                                     false -> nil
                                 end;
-                                false -> case ((Hn =:= "fx/") orelse (Hn =:= "/")) of
+                                false -> case (Hn =:= "fx/") of
                                     true -> case (B =:= 0) of
                                         true -> nil;
-                                        false -> [true, al_div(A, B), Fuel, Mem]
+                                        false -> [true, al_wrap(al_div(A, B)), Fuel, Mem]
                                     end;
-                                    false -> case ((Hn =:= "fxmod") orelse (Hn =:= "mod")) of
+                                    false -> case (Hn =:= "/") of
                                         true -> case (B =:= 0) of
                                             true -> nil;
-                                            false -> [true, al_mod(A, B), Fuel, Mem]
+                                            false ->
+                                                R_2 = al_div(A, B),
+                                                case al_truthy(xa_fixnum_fits(R_2)) of
+                                                    true -> [true, R_2, Fuel, Mem];
+                                                    false -> nil
+                                                end
                                         end;
-                                        false -> case ((Hn =:= "fx=") orelse (Hn =:= "=")) of
-                                            true -> [true, (A =:= B), Fuel, Mem];
-                                            false -> case ((Hn =:= "fx<") orelse (Hn =:= "<")) of
-                                                true -> [true, (A < B), Fuel, Mem];
-                                                false -> case ((Hn =:= "fx>") orelse (Hn =:= ">")) of
-                                                    true -> [true, (A > B), Fuel, Mem];
-                                                    false -> case ((Hn =:= "fx<=") orelse (Hn =:= "<=")) of
-                                                        true -> [true, (A =< B), Fuel, Mem];
-                                                        false -> case ((Hn =:= "fx>=") orelse (Hn =:= ">=")) of
-                                                            true -> [true, (A >= B), Fuel, Mem];
-                                                            false -> nil
+                                        false -> case ((Hn =:= "fxmod") orelse (Hn =:= "mod")) of
+                                            true -> case (B =:= 0) of
+                                                true -> nil;
+                                                false -> [true, al_mod(A, B), Fuel, Mem]
+                                            end;
+                                            false -> case ((Hn =:= "fx=") orelse (Hn =:= "=")) of
+                                                true -> [true, (A =:= B), Fuel, Mem];
+                                                false -> case ((Hn =:= "fx<") orelse (Hn =:= "<")) of
+                                                    true -> [true, (A < B), Fuel, Mem];
+                                                    false -> case ((Hn =:= "fx>") orelse (Hn =:= ">")) of
+                                                        true -> [true, (A > B), Fuel, Mem];
+                                                        false -> case ((Hn =:= "fx<=") orelse (Hn =:= "<=")) of
+                                                            true -> [true, (A =< B), Fuel, Mem];
+                                                            false -> case ((Hn =:= "fx>=") orelse (Hn =:= ">=")) of
+                                                                true -> [true, (A >= B), Fuel, Mem];
+                                                                false -> nil
+                                                            end
                                                         end
                                                     end
                                                 end
@@ -4266,7 +4277,21 @@ xa_fev_apply_bi(Hn, Args, Fuel, Mem) ->
                                                                                         end;
                                                                                         false -> case (Hn =:= "eq") of
                                                                                             true -> case (N =:= 2) of
-                                                                                                true -> [true, (al_car(Args) =:= al_nth(1, Args)), F1, Mem];
+                                                                                                true ->
+                                                                                                    A = al_car(Args),
+                                                                                                    B = al_nth(1, Args),
+                                                                                                    case (A =:= B) of
+                                                                                                        true -> [true, true, F1, Mem];
+                                                                                                        false -> case ((is_list(A) andalso is_list(B)) orelse
+                                                                                                            (is_float(A) andalso is_float(B)) orelse
+                                                                                                            (is_number(A) andalso
+                                                                                                                is_number(B) andalso
+                                                                                                                (not al_truthy(xa_fev_fixp(A))) andalso
+                                                                                                                (not al_truthy(xa_fev_fixp(B))))) of
+                                                                                                            true -> nil;
+                                                                                                            false -> [true, nil, F1, Mem]
+                                                                                                        end
+                                                                                                    end;
                                                                                                 false -> nil
                                                                                             end;
                                                                                             false -> case (Hn =:= "equal") of

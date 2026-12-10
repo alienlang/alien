@@ -4186,11 +4186,22 @@ func xaFevBiNum(hn any, args any, fuel any, mem any) any {
 				} else {
 					return nil
 				}
-			} else if (alEqual(hn, "fx/") || alEqual(hn, "/")) {
+			} else if alEqual(hn, "fx/") {
 				if (b == 0) {
 					return nil
 				} else {
-					return []any{true, alDiv(a, b), fuel, mem}
+					return []any{true, alWrap(alDiv(a, b)), fuel, mem}
+				}
+			} else if alEqual(hn, "/") {
+				if (b == 0) {
+					return nil
+				} else {
+					r := alDiv(a, b)
+					if alTruthy(xaFixnumFits(r)) {
+						return []any{true, r, fuel, mem}
+					} else {
+						return nil
+					}
 				}
 			} else if (alEqual(hn, "fxmod") || alEqual(hn, "mod")) {
 				if (b == 0) {
@@ -4501,7 +4512,17 @@ func xaFevApplyBi(hn any, args any, fuel any, mem any) any {
 			}
 		} else if alEqual(hn, "eq") {
 			if (n == 2) {
-				return []any{true, alEq(alHead(args), nth(1, args)), f1, mem}
+				a := alHead(args)
+				b := nth(1, args)
+				if alEq(a, b) {
+					return []any{true, true, f1, mem}
+				} else if ((stringp(a) && stringp(b)) ||
+					(f64p(a) && f64p(b)) ||
+					(numberp(a) && numberp(b) && (!alTruthy(xaFevFixp(a))) && (!alTruthy(xaFevFixp(b))))) {
+					return nil
+				} else {
+					return []any{true, nil, f1, mem}
+				}
 			} else {
 				return nil
 			}

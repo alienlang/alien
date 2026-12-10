@@ -2122,6 +2122,28 @@ function xaBeA64ScalarPeepAdvSelftest() {
     new Map(),
     null
   );
+  const irFpLdp = xaBeA64PeepPairLdst(
+    xaBeA64ParseIr("((ldr-x 30 29 8) (str-x 30 29 16) (ldr-x 29 29 0) (ret))"),
+    null
+  );
+  const irFpInit1 = xaBeA64PeepPairLdst(
+    xaBeA64ParseIr("((stp-off 16 16 29 -4) (ldr-x 29 29 0) (stur-x 0 29 -32) (ret))"),
+    null
+  );
+  const irFpInit2 = xaBeA64PeepPairLdst(
+    xaBeA64ParseIr("((stp-off 16 16 29 -4) (str-x 5 29 -28) (stur-x 0 29 -32) (ret))"),
+    null
+  );
+  const irFpInit3 = xaBeA64PeepPairLdst(
+    xaBeA64ParseIr("((stp-off 16 16 29 -4) (ldur-x 5 29 -28) (stur-x 0 29 -32) (ret))"),
+    null
+  );
+  const irFpInit4 = xaBeA64PeepPairLdst(
+    xaBeA64ParseIr("((stp-off 16 16 29 -4) (ldp-off 29 5 29 -2) (stur-x 0 29 -32) (ret))"),
+    null
+  );
+  const irNilRef1 = xaBeA64PeepPostLoop(xaBeA64ParseIr("((tbz 0 63 10) (b 20) (lbl 10) (cmp-i 0 100) (bcond \"gt\" 20) (ret) (lbl 20) (ret))"), new Map(), null);
+  const irNilRef2 = xaBeA64PeepPostLoop(xaBeA64ParseIr("((cmp-i 0 5) (bcond \"ge\" 10) (b 20) (lbl 10) (cmp-i 0 100) (bcond \"gt\" 20) (ret) (lbl 20) (ret))"), new Map(), null);
   return (
     al_truthy(xaBeA64IrHasExactOpP(irJtb, [sym("add-i"), 16n, 0n, 16n]))
       ? (
@@ -2142,7 +2164,35 @@ function xaBeA64ScalarPeepAdvSelftest() {
                                     al_truthy(xaBeA64IrHasExactOpP(irRl, [sym("mov-rr"), 5n, 2n]))
                                       ? (
                                         al_truthy(xaBeA64IrHasExactOpP(irRl, [sym("mov-rr"), 5n, 1n]))
-                                          ? xaBeA64IrHasExactOpP(irMv, [sym("movz"), 1n, 336n, 0n])
+                                          ? (
+                                            al_truthy(xaBeA64IrHasExactOpP(irMv, [sym("movz"), 1n, 336n, 0n]))
+                                              ? (
+                                                (!(al_truthy(xaBeA64IrHasOpP(irFpLdp, sym("ldp-off")))))
+                                                  ? (
+                                                    al_truthy(xaBeA64IrHasExactOpP(irFpInit1, [sym("stp-off"), 16n, 16n, 29n, -4n]))
+                                                      ? (
+                                                        al_truthy(xaBeA64IrHasExactOpP(irFpInit2, [sym("stp-off"), 16n, 16n, 29n, -4n]))
+                                                          ? (
+                                                            al_truthy(xaBeA64IrHasExactOpP(irFpInit3, [sym("stp-off"), 16n, 16n, 29n, -4n]))
+                                                              ? (
+                                                                al_truthy(xaBeA64IrHasExactOpP(irFpInit4, [sym("stp-off"), 16n, 16n, 29n, -4n]))
+                                                                  ? (
+                                                                    al_truthy(xaBeA64IrHasOpP(irNilRef1, sym("tbnz")))
+                                                                      ? xaBeA64IrHasOpP(irNilRef2, sym("cmp-i"))
+                                                                      : null
+                                                                  )
+                                                                  : null
+                                                              )
+                                                              : null
+                                                          )
+                                                          : null
+                                                      )
+                                                      : null
+                                                  )
+                                                  : null
+                                              )
+                                              : null
+                                          )
                                           : null
                                       )
                                       : null

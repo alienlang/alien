@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 177 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 180 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3808,14 +3808,27 @@ function xaFevParseHparams(ps: unknown, nacc: unknown, tacc: unknown): unknown {
     return null;
   } else {
     const p = head(ps);
-    if ((symbolp(p) && (!(p === null)) && (!(al_equal(stringDowncase(al_str(p)), "&rest"))))) {
-      return xaFevParseHparams(tail(ps), cons(stringDowncase(al_str(p)), nacc), cons(null, tacc));
-    } else if ((pairp(p) && (xaFevPlen(p, 0n) === 2n) && symbolp(head(p)) && (!(head(p) === null)))) {
-      const ty = xaFevScalarTy(nth(1n, p));
-      if ((ty === null)) {
+    if ((symbolp(p) &&
+      (!(p === null)) &&
+      (!(al_eq(p, true))) &&
+      (!(al_equal(stringDowncase(al_str(p)), "&rest"))))) {
+      const bn = stringDowncase(al_str(p));
+      if (al_truthy(xaChkBadBindP(bn, null))) {
         return null;
       } else {
-        return xaFevParseHparams(tail(ps), cons(stringDowncase(al_str(head(p))), nacc), cons(ty, tacc));
+        return xaFevParseHparams(tail(ps), cons(bn, nacc), cons(null, tacc));
+      }
+    } else if ((pairp(p) &&
+      (xaFevPlen(p, 0n) === 2n) &&
+      symbolp(head(p)) &&
+      (!(head(p) === null)) &&
+      (!(al_eq(head(p), true))))) {
+      const bn = stringDowncase(al_str(head(p)));
+      const ty = xaFevScalarTy(nth(1n, p));
+      if (((ty === null) || al_truthy(xaChkBadBindP(bn, null)))) {
+        return null;
+      } else {
+        return xaFevParseHparams(tail(ps), cons(bn, nacc), cons(ty, tacc));
       }
     } else {
       return null;
@@ -3975,6 +3988,8 @@ function xaFevTyCompatP(act: unknown, exp: unknown): unknown {
     return true;
   } else if ((al_equal(act, "nil") && (al_equal(exp, "bool") || al_equal(exp, "list")))) {
     return true;
+  } else if ((al_equal(act, "pair") && al_equal(exp, "list"))) {
+    return true;
   } else {
     return null;
   }
@@ -3989,12 +4004,27 @@ function xaFevTyJoin(t1: unknown, t2: unknown): unknown {
     return t1;
   } else if (al_equal(t1, t2)) {
     return t1;
+  } else if ((al_equal(t1, "unk") || al_equal(t2, "unk"))) {
+    return "unk";
+  } else if (((al_equal(t1, "pair") || al_equal(t1, "list")) &&
+    (al_equal(t2, "pair") || al_equal(t2, "list")))) {
+    return "list";
   } else if ((al_equal(t1, "nil") && (al_equal(t2, "bool") || al_equal(t2, "list")))) {
     return t2;
   } else if ((al_equal(t2, "nil") && (al_equal(t1, "bool") || al_equal(t1, "list")))) {
     return t1;
   } else {
     return "any";
+  }
+}
+
+/** Join a list of branch static types conservatively into `acc`. */
+// local
+function xaFevTyJoinAll(ts: unknown, acc: unknown): unknown {
+  if ((ts === null)) {
+    return acc;
+  } else {
+    return xaFevTyJoinAll(tail(ts), xaFevTyJoin(acc, head(ts)));
   }
 }
 
@@ -4071,6 +4101,8 @@ function xaFevBiTchk(hn: unknown, atys: unknown): unknown {
     if (al_truthy(xaFevTyCompatP(nth(1n, atys), "i64"))) {
       if (al_equal(head(atys), "str")) {
         return "i64";
+      } else if (al_equal(head(atys), "unk")) {
+        return "unk";
       } else {
         return "any";
       }
@@ -4134,6 +4166,8 @@ function xaFevBiTchk(hn: unknown, atys: unknown): unknown {
     }
   } else if (al_truthy(xaStrIn(hn, "list", "reverse"))) {
     return "list";
+  } else if (al_equal(hn, "cons")) {
+    return "pair";
   } else {
     return "any";
   }
@@ -4150,9 +4184,18 @@ function xaFevTchkEv(e: unknown, tenv: unknown, fnMap: unknown, req: unknown, ks
   } else if (al_eq(e, true)) {
     return xaFevTchkCo("bool", fnMap, req, kstk);
   } else if (f64p(e)) {
-    return xaFevTchkCo("any", fnMap, req, kstk);
+    return xaFevTchkCo("f64", fnMap, req, kstk);
   } else if (numberp(e)) {
-    return xaFevTchkCo("i64", fnMap, req, kstk);
+    return xaFevTchkCo((() => {
+      const d = xaTypIntLitType(e);
+      if (al_equal(d, 1n)) {
+        return "i64";
+      } else if (al_equal(d, 0n)) {
+        return "any";
+      } else {
+        return "int";
+      }
+    })(), fnMap, req, kstk);
   } else if (stringp(e)) {
     return xaFevTchkCo("str", fnMap, req, kstk);
   } else if (symbolp(e)) {
@@ -4169,7 +4212,16 @@ function xaFevTchkEv(e: unknown, tenv: unknown, fnMap: unknown, req: unknown, ks
     const args = tail(e);
     if (al_equal(hn, "quote")) {
       const q = head(args);
-      return xaFevTchkCo(((q === null) ? "nil" : (al_eq(q, true) ? "bool" : (symbolp(q) ? "sym" : (stringp(q) ? "str" : (f64p(q) ? "any" : (numberp(q) ? "i64" : (pairp(q) ? "list" : "any"))))))), fnMap, req, kstk);
+      return xaFevTchkCo(((q === null) ? "nil" : (al_eq(q, true) ? "bool" : (symbolp(q) ? "sym" : (stringp(q) ? "str" : (f64p(q) ? "f64" : (numberp(q) ? (() => {
+        const d = xaTypIntLitType(q);
+        if (al_equal(d, 1n)) {
+          return "i64";
+        } else if (al_equal(d, 0n)) {
+          return "any";
+        } else {
+          return "int";
+        }
+      })() : (pairp(q) ? "list" : "any"))))))), fnMap, req, kstk);
     } else if (al_equal(hn, "if")) {
       return xaFevTchkEv(head(args), tenv, fnMap, null, cons([0n, nth(1n, args), (pairp(tail(tail(args))) ? nth(2n, args) : null), tenv, req], kstk));
     } else if (al_equal(hn, "progn")) {
@@ -4178,7 +4230,7 @@ function xaFevTchkEv(e: unknown, tenv: unknown, fnMap: unknown, req: unknown, ks
       if ((args === null)) {
         return xaFevTchkCo("bool", fnMap, req, kstk);
       } else {
-        return xaFevTchkList(args, tenv, fnMap, cons([7n, req], kstk));
+        return xaFevTchkList(args, tenv, fnMap, cons([7n, al_equal(hn, "or"), req], kstk));
       }
     } else if ((al_equal(hn, "let") || al_equal(hn, "let*"))) {
       const bs = head(args);
@@ -4195,7 +4247,7 @@ function xaFevTchkEv(e: unknown, tenv: unknown, fnMap: unknown, req: unknown, ks
       if ((args === null)) {
         return xaFevTchkCo("nil", fnMap, req, kstk);
       } else {
-        return xaFevTchkCond(args, "bot", tenv, fnMap, req, kstk);
+        return xaFevTchkCond(args, "bot", null, tenv, fnMap, req, kstk);
       }
     } else if (al_equal(hn, "case")) {
       return xaFevTchkEv(head(args), tenv, fnMap, null, cons([4n, tail(args), tenv, req], kstk));
@@ -4229,30 +4281,45 @@ function xaFevTchkList(xs: unknown, tenv: unknown, fnMap: unknown, kstk: unknown
   }
 }
 
-/** Type-check `cond` clauses, checking each clause body against `req`. */
+/** Type-check `cond` clauses, checking each clause body against `req` and accounting for implicit nil fallthrough. */
 // local
-function xaFevTchkCond(cls: unknown, accTy: unknown, tenv: unknown, fnMap: unknown, req: unknown, kstk: unknown): unknown {
+function xaFevTchkCond(cls: unknown, accTy: unknown, hasDef: unknown, tenv: unknown, fnMap: unknown, req: unknown, kstk: unknown): unknown {
   if ((cls === null)) {
-    return xaFevTchkCo((al_equal(accTy, "bot") ? "nil" : accTy), fnMap, req, kstk);
+    if (((!al_truthy(hasDef)) && (!(req === null)) && (!(al_truthy(xaFevTyCompatP("nil", req)))))) {
+      return null;
+    } else {
+      return xaFevTchkCo((al_truthy(hasDef) ? (al_equal(accTy, "bot") ? "nil" : accTy) : xaFevTyJoin(accTy, "nil")), fnMap, req, kstk);
+    }
   } else {
     const cl = head(cls);
     const ct = head(cl);
     const cb = tail(cl);
     if ((symbolp(ct) && al_equal(stringDowncase(al_str(ct)), "else") && (!tenv.has("else")))) {
-      return xaFevTchkSeq(cb, tenv, fnMap, req, cons([3n, tail(cls), accTy, tenv, req], kstk));
+      return xaFevTchkSeq(cb, tenv, fnMap, req, cons([3n, tail(cls), accTy, true, tenv, req], kstk));
     } else {
-      return xaFevTchkEv(ct, tenv, fnMap, null, cons([9n, cb, tail(cls), accTy, tenv, req], kstk));
+      return xaFevTchkEv(ct, tenv, fnMap, null, cons([9n, cb, tail(cls), accTy, (al_truthy(hasDef) ? hasDef : al_eq(ct, true)), tenv, req], kstk));
     }
   }
 }
 
-/** Type-check `case` clause bodies against `req`. */
+/** Type-check `case` clause bodies against `req` and account for implicit nil fallthrough when no default clause exists. */
 // local
-function xaFevTchkCase(cls: unknown, accTy: unknown, tenv: unknown, fnMap: unknown, req: unknown, kstk: unknown): unknown {
+function xaFevTchkCase(cls: unknown, accTy: unknown, hasDef: unknown, tenv: unknown, fnMap: unknown, req: unknown, kstk: unknown): unknown {
   if ((cls === null)) {
-    return xaFevTchkCo((al_equal(accTy, "bot") ? "nil" : accTy), fnMap, req, kstk);
+    if (((!al_truthy(hasDef)) && (!(req === null)) && (!(al_truthy(xaFevTyCompatP("nil", req)))))) {
+      return null;
+    } else {
+      return xaFevTchkCo((al_truthy(hasDef) ? (al_equal(accTy, "bot") ? "nil" : accTy) : xaFevTyJoin(accTy, "nil")), fnMap, req, kstk);
+    }
   } else {
-    return xaFevTchkSeq(tail(head(cls)), tenv, fnMap, req, cons([10n, tail(cls), accTy, tenv, req], kstk));
+    const cl = head(cls);
+    const ck = head(cl);
+    const defP = (
+      al_truthy(hasDef)
+        ? hasDef
+        : (symbolp(ck) && (al_eq(ck, true) || al_equal(stringDowncase(al_str(ck)), "else")))
+    );
+    return xaFevTchkSeq(tail(cl), tenv, fnMap, req, cons([10n, tail(cls), accTy, defP, tenv, req], kstk));
   }
 }
 
@@ -4265,7 +4332,12 @@ function xaFevTchkCall(hn: unknown, atys: unknown, fnMap: unknown, req: unknown,
       return xaFevTchkCo((() => {
         const rt = nth(2n, hf);
         if ((rt === null)) {
-          return "any";
+          const it = nth(4n, hf);
+          if ((it === null)) {
+            return "bot";
+          } else {
+            return it;
+          }
         } else {
           return rt;
         }
@@ -4320,9 +4392,9 @@ function xaFevTchkCo(ty: unknown, fnMap: unknown, req: unknown, kstk: unknown): 
         ));
       }
     } else if ((k === 3n)) {
-      return xaFevTchkCond(nth(1n, fr), xaFevTyJoin(nth(2n, fr), ty), nth(3n, fr), fnMap, nth(4n, fr), rem);
+      return xaFevTchkCond(nth(1n, fr), xaFevTyJoin(nth(2n, fr), ty), nth(3n, fr), nth(4n, fr), fnMap, nth(5n, fr), rem);
     } else if ((k === 4n)) {
-      return xaFevTchkCase(nth(1n, fr), "bot", nth(2n, fr), fnMap, nth(3n, fr), rem);
+      return xaFevTchkCase(nth(1n, fr), "bot", null, nth(2n, fr), fnMap, nth(3n, fr), rem);
     } else if ((k === 5n)) {
       const nd = cons(ty, nth(1n, fr));
       const td = nth(2n, fr);
@@ -4334,17 +4406,17 @@ function xaFevTchkCo(ty: unknown, fnMap: unknown, req: unknown, kstk: unknown): 
     } else if ((k === 6n)) {
       return xaFevTchkCall(nth(1n, fr), ty, fnMap, nth(2n, fr), rem);
     } else if ((k === 7n)) {
-      return xaFevTchkCo("any", fnMap, nth(1n, fr), rem);
+      return xaFevTchkCo((al_truthy(nth(1n, fr)) ? xaFevTyJoinAll(ty, "bot") : (al_equal(head(reverse(ty)), "bool") ? "bool" : "any")), fnMap, nth(2n, fr), rem);
     } else if ((k === 8n)) {
       return xaFevTchkSeq(nth(1n, fr), nth(2n, fr), fnMap, nth(3n, fr), rem);
     } else if ((k === 9n)) {
       if ((nth(1n, fr) === null)) {
-        return xaFevTchkCond(nth(2n, fr), xaFevTyJoin(nth(3n, fr), ty), nth(4n, fr), fnMap, nth(5n, fr), rem);
+        return xaFevTchkCond(nth(2n, fr), xaFevTyJoin(nth(3n, fr), ty), nth(4n, fr), nth(5n, fr), fnMap, nth(6n, fr), rem);
       } else {
-        return xaFevTchkSeq(nth(1n, fr), nth(4n, fr), fnMap, nth(5n, fr), cons([3n, nth(2n, fr), nth(3n, fr), nth(4n, fr), nth(5n, fr)], rem));
+        return xaFevTchkSeq(nth(1n, fr), nth(5n, fr), fnMap, nth(6n, fr), cons([3n, nth(2n, fr), nth(3n, fr), nth(4n, fr), nth(5n, fr), nth(6n, fr)], rem));
       }
     } else if ((k === 10n)) {
-      return xaFevTchkCase(nth(1n, fr), xaFevTyJoin(nth(2n, fr), ty), nth(3n, fr), fnMap, nth(4n, fr), rem);
+      return xaFevTchkCase(nth(1n, fr), xaFevTyJoin(nth(2n, fr), ty), nth(3n, fr), nth(4n, fr), fnMap, nth(5n, fr), rem);
     } else {
       return xaFevTchkCo(xaFevTyJoin(nth(1n, fr), ty), fnMap, nth(2n, fr), rem);
     }
@@ -4395,6 +4467,40 @@ function xaFevTchkMacros(ks: unknown, macMap: unknown, fnMap: unknown): unknown 
   }
 }
 
+/** One untyped-helper inference pass: slot 4 := body type under `src` (`unk` on error; uninferred callees read `bot`). */
+// local
+function xaFevInferPass(ks: unknown, src: unknown, fm: unknown, chg: unknown): unknown {
+  if ((ks === null)) {
+    return cons(fm, chg);
+  } else {
+    const hf = (src.get(head(ks)) ?? null);
+    const ty = (
+      (nth(2n, hf) === null)
+        ? xaFevTchkEv(nth(3n, hf), xaFevTchkPenv(nth(0n, hf), nth(1n, hf), new Map()), src, null, null)
+        : true
+    );
+    const it = ((ty === null) ? "unk" : ty);
+    if (al_eq(ty, true)) {
+      return xaFevInferPass(tail(ks), src, fm, chg);
+    } else {
+      return xaFevInferPass(tail(ks), src, mapPut(fm, head(ks), [nth(0n, hf), nth(1n, hf), null, nth(3n, hf), it]), (al_truthy(chg) ? chg : al_bool((!(al_equal(it, nth(4n, hf)))))));
+    }
+  }
+}
+
+/** Infer untyped helper result types (the sandbox compiler infers them) to a fixpoint within `n` passes, else `nil`. */
+// local
+function xaFevInferRtys(fm: unknown, n: unknown): unknown {
+  const r = xaFevInferPass(mapKeys(fm), fm, fm, null);
+  if ((!al_truthy(tail(r)))) {
+    return head(r);
+  } else if ((n > 0n)) {
+    return xaFevInferRtys(head(r), al_wrap((n - 1n)));
+  } else {
+    return null;
+  }
+}
+
 /**
  * Build `(fn-map . mac-map)` for direct host macro evaluation when no builtins are shadowed, all ready macros and
  * helpers lie inside the pure Stage-0 subset, and static checks pass; returns `nil` to fall back to sandbox JIT.
@@ -4411,10 +4517,10 @@ export function xaFevBuildEnv(ready: unknown, helpers: unknown, forms: unknown):
       if ((hres === null)) {
         return null;
       } else {
-        const fnMap = head(hres);
         const typedP = tail(hres);
+        const fnMap = (al_truthy(typedP) ? xaFevInferRtys(head(hres), 6n) : head(hres));
         const macMap = xaFevIndexMacros(ready, hset, new Map());
-        if ((macMap === null)) {
+        if (((fnMap === null) || (macMap === null))) {
           return null;
         } else if ((al_truthy(typedP) &&
           ((xaFevTchkHelpers(mapKeys(fnMap), fnMap) === null) ||

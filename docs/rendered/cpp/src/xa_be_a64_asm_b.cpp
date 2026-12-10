@@ -1225,6 +1225,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         al_eq(al_head(al_nth(int64_t{1}, r1)), al_sym("b")) &&
         al_eq(al_head(al_nth(int64_t{2}, r1)), al_sym("lbl")) &&
         al_equal(al_nth(int64_t{1}, al_nth(int64_t{2}, r1)), al_nth(int64_t{2}, b1)) &&
+        (!al_is_null(ref_m)) &&
         al_equal(al_get(ref_m, al_nth(int64_t{2}, b1)), int64_t{1}) &&
         (al_equal(al_nth(int64_t{1}, b1), "ge") || (lo < int64_t{4095}))) {
         return al_list(
@@ -1313,6 +1314,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         al_eq(al_head(al_head(r1)), al_sym("b")) &&
         al_eq(al_head(al_nth(int64_t{1}, r1)), al_sym("lbl")) &&
         al_equal(al_nth(int64_t{1}, al_nth(int64_t{1}, r1)), al_nth(int64_t{3}, ins)) &&
+        (!al_is_null(ref_m)) &&
         al_equal(al_get(ref_m, al_nth(int64_t{3}, ins)), int64_t{1})) {
         return al_cons(al_nth(int64_t{1}, al_head(r1)), al_tail(al_tail(r1)));
       } else {

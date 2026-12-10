@@ -4105,11 +4105,23 @@ private fun xaFevBiNum(hn: Any?, args: Any?, fuel: Any?, mem: Any?): Any? {
                         return null
                     }
                 }
-                (hn == "fx/" || hn == "/") -> {
+                hn == "fx/" -> {
                     if (b == 0L) {
                         return null
                     } else {
                         return listOf(true, a / b, fuel, mem)
+                    }
+                }
+                hn == "/" -> {
+                    if (b == 0L) {
+                        return null
+                    } else {
+                        val r = a / b
+                        if (xaFixnumFits(r) != null) {
+                            return listOf(true, r, fuel, mem)
+                        } else {
+                            return null
+                        }
                     }
                 }
                 (hn == "fxmod" || hn == "mod") -> {
@@ -4467,7 +4479,21 @@ fun xaFevApplyBi(hn: Any?, args: Any?, fuel: Any?, mem: Any?): Any? {
             }
             hn == "eq" -> {
                 if (n == 2L) {
-                    return listOf(true, args.first == nth(1L, args), f1, mem)
+                    val a = args.first
+                    val b = nth(1L, args)
+                    when {
+                        a == b -> {
+                            return listOf(true, true, f1, mem)
+                        }
+                        ((stringp(a) && stringp(b)) ||
+                            (f64p(a) && f64p(b)) ||
+                            (numberp(a) && numberp(b) && !(xaFevFixp(a) != null) && !(xaFevFixp(b) != null))) -> {
+                            return null
+                        }
+                        else -> {
+                            return listOf(true, null, f1, mem)
+                        }
+                    }
                 } else {
                     return null
                 }

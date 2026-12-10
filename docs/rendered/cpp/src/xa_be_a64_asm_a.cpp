@@ -2853,14 +2853,19 @@ template <typename V = AlVal>
         ((al_fx_add(o0, sz0) <= mo) || (al_fx_add(mo, mw) <= o0)),
         [&]() -> AlVal {
           return al_and(
-            ((!al_truthy(mld)) ||
-              (!(al_eq(mk, al_sym("x")))) ||
-              ((!(mr1 == int64_t{29})) && (!(mr2 == int64_t{29})))),
+            ((!al_truthy(ld0)) || (!(al_eq(k0, al_sym("x")))) || (!(rt0 == int64_t{29}))),
             [&]() -> AlVal {
-              return al_or(
-                (!(al_eq(k0, mk))),
+              return al_and(
+                ((!al_truthy(mld)) ||
+                  (!(al_eq(mk, al_sym("x")))) ||
+                  ((!(mr1 == int64_t{29})) && (!(mr2 == int64_t{29})))),
                 [&]() -> AlVal {
-                  return (al_truthy(ld0) ? ((!(rt0 == mr1)) && (!(rt0 == mr2))) : ((!al_truthy(mld)) || ((!(rt0 == mr1)) && (!(rt0 == mr2)))));
+                  return al_or(
+                    (!(al_eq(k0, mk))),
+                    [&]() -> AlVal {
+                      return (al_truthy(ld0) ? ((!(rt0 == mr1)) && (!(rt0 == mr2))) : ((!al_truthy(mld)) || ((!(rt0 == mr1)) && (!(rt0 == mr2)))));
+                    }
+                  );
                 }
               );
             }
@@ -3288,23 +3293,53 @@ template <typename V = AlVal>
       [&]() -> AlVal {
         return [&]() -> AlVal {
           const auto o = al_fx_mul(al_nth(int64_t{4}, ins), int64_t{8});
-          return ((!(o == off)) && (!(al_fx_add(o, int64_t{8}) == off)));
+          return ((al_fx_add(o, int64_t{16}) <= off) || (al_fx_add(off, int64_t{8}) <= o));
         }();
       }
     );
-  } else if (al_eq(op, al_sym("stur-x")) ||
-    al_eq(op, al_sym("str-x")) ||
-    al_eq(op, al_sym("ldur-x")) ||
-    al_eq(op, al_sym("ldr-x"))) {
-    return ((al_nth(int64_t{2}, ins) == int64_t{29}) && (!(al_nth(int64_t{3}, ins) == off)));
+  } else if (al_eq(op, al_sym("stur-x")) || al_eq(op, al_sym("str-x"))) {
+    return al_and(
+      (al_nth(int64_t{2}, ins) == int64_t{29}),
+      [&]() -> AlVal {
+        return [&]() -> AlVal {
+          const auto o = al_nth(int64_t{3}, ins);
+          return ((al_fx_add(o, int64_t{8}) <= off) || (al_fx_add(off, int64_t{8}) <= o));
+        }();
+      }
+    );
+  } else if (al_eq(op, al_sym("ldur-x")) || al_eq(op, al_sym("ldr-x"))) {
+    return al_and(
+      (al_nth(int64_t{2}, ins) == int64_t{29}),
+      [&]() -> AlVal {
+        return al_and(
+          (!(al_nth(int64_t{1}, ins) == int64_t{29})),
+          [&]() -> AlVal {
+            return [&]() -> AlVal {
+              const auto o = al_nth(int64_t{3}, ins);
+              return ((al_fx_add(o, int64_t{8}) <= off) || (al_fx_add(off, int64_t{8}) <= o));
+            }();
+          }
+        );
+      }
+    );
   } else if (al_eq(op, al_sym("ldp-off"))) {
     return al_and(
       (al_nth(int64_t{3}, ins) == int64_t{29}),
       [&]() -> AlVal {
-        return [&]() -> AlVal {
-          const auto o = al_fx_mul(al_nth(int64_t{4}, ins), int64_t{8});
-          return ((!(o == off)) && (!(al_fx_add(o, int64_t{8}) == off)));
-        }();
+        return al_and(
+          (!(al_nth(int64_t{1}, ins) == int64_t{29})),
+          [&]() -> AlVal {
+            return al_and(
+              (!(al_nth(int64_t{2}, ins) == int64_t{29})),
+              [&]() -> AlVal {
+                return [&]() -> AlVal {
+                  const auto o = al_fx_mul(al_nth(int64_t{4}, ins), int64_t{8});
+                  return ((al_fx_add(o, int64_t{16}) <= off) || (al_fx_add(off, int64_t{8}) <= o));
+                }();
+              }
+            );
+          }
+        );
       }
     );
   } else if (al_truthy(xa_be_a64_peep_pure_reg_mid_p(ins))) {

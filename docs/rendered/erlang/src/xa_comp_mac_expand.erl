@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 177 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 180 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_qq_const_p/1, xa_qq_const_val/1, xa_qq_mk_cons/2, xa_qq_one_arg_p/1, xa_qq_vec_to_list/3, xa_qq_vec_eval/3, xa_qq_eval/3, xa_qq_cont/2, xa_qq_splice_chk/1, xa_qq_expand_args/1, xa_mac_rw_qq/4, xa_mac_rw_eval/4, xa_mac_rw_cont/4, xa_mac_rw_param_preds/4, xa_mac_rw_gen_preds/5, xa_mac_rw_gen_defun/3, xa_mac_rw_ret_pred/4, xa_mac_param_names_avl/2, xa_mac_bnd_names_avl/2, xa_mac_pat_syms_avl/2, xa_mac_cls_pat_syms_avl/2, xa_mac_body_binders/2, xa_mac_typed_params/3, xa_mac_def_scope_stbl/3, xa_mac_top_count_new/4, xa_mac_mod_top_stbl/2, xa_mac_top_next/7, xa_mac_expand_top_counted/6, xa_mac_expand_top_loop/4, xa_internal_op_name_p/1, xa_chk_licm_pfx_p/1, xa_chk_bad_bind_p/2, xa_chk_bad_val_sym_p/1, xa_mtp_shielded_bi_p/1, xa_chk_bad_op_head_opts/2, xa_chk_push_list/2, xa_chk_push_exprs/3, xa_chk_push_proper_list/2, xa_chk_push_proper_exprs/3, xa_chk_decl_loop/1, xa_chk_let_bnds/2, xa_chk_cond_cls/2, xa_chk_case_cls/2, xa_chk_pat_loop/1, xa_chk_match_cls/2, xa_chk_recv_cls/2, xa_chk_syms_or_exprs/3, xa_chk_param_list_p/1, xa_rest_marker_p/1, xa_rest_marker_idx/2, xa_rest_list_type_p/1, xa_chk_rest_type/1, xa_chk_rest_tail_type/1, xa_chk_rest_tail/1, xa_chk_typed_params/1, xa_chk_binder_name/1, xa_chk_dup_binders/4, xa_chk_dup_let_bnds/3, xa_chk_case_key_tag/1, xa_chk_case_keys/2, xa_chk_case_dups/2, xa_chk_dup_form/2, xa_chk_plen/2, xa_chk_shape_special_p/1, xa_chk_shape_let_bnds/2, xa_chk_shape_params/1, xa_chk_shape_lam_bind_params/1, xa_chk_shape_case_cls/2, xa_chk_shape_cond_cls/1, xa_chk_shape_match_cls/1, xa_chk_shape_form_b/3, xa_lam_ret_has_uniq_list_p/1, xa_lam_ret_has_uniq_p/1, xa_chk_shape_form_a/3, xa_chk_shape_form/2, xa_chk_internal_form/6, xa_chk_push_qq_list/3, xa_chk_push_qq_unq/2, xa_chk_push_qq_unq_raw/2, xa_chk_defmacro_params_bad/1, xa_chk_internal_form_b/6, xa_check_internal_loop/2, xa_check_no_internal_ops_opts/2, xa_check_no_internal_ops/1, xa_chk_int_syms_loop/2, xa_check_no_internal_syms_only_opts/2, xa_check_no_internal_syms_only/1, xa_sb_std_or_int_name_p/1, xa_sb_check_no_std_redef/1, xa_sb_check_proper_list/2, xa_sb_check_quoted_loop/2, xa_sb_check_quoted/3, xa_sb_check_qq_vec/7, xa_sb_check_qq_loop/4, xa_sb_push_list_checked/4, xa_sb_check_decl_loop/2, xa_sb_check_let_bnds/4, xa_sb_check_cond_cls/4, xa_sb_check_case_cls/4, xa_sb_push_pat_args/6, xa_sb_check_pat_loop/3, xa_sb_check_match_cls/5, xa_sb_check_recv_cls/5, xa_sb_check_lam_params/3, xa_sb_check_typed_params/3, xa_sb_check_data_vars/1, xa_sb_ast_form/7, xa_sb_ast_loop/3, xa_sb_validate_ast/1, xa_pure_push_items/4, xa_pure_param_names/2, xa_pure_push_param_preds/3, xa_pure_push_let/5, xa_pure_push_letstar/4, xa_pure_push_cond/3, xa_pure_push_case/3, xa_pure_push_match/4, xa_pure_top_skip_p/1, xa_pure_syntax_loop/1, xa_pure_typed_binder_p/1, xa_pure_id_chk_loop/1, xa_pure_id_chk/1, xa_chk_binder_uniq_loop/1, xa_chk_binder_not_values_loop/1, xa_chk_lam_hdr_types/1, xa_check_pure_syntax/1, xa_fev_build_env/3, xa_fev_call_macro/6]).
 
@@ -3904,21 +3904,23 @@ xa_fev_parse_hparams(Ps, Nacc, Tacc) ->
             false -> P = al_car(Ps),
             case (is_atom(P) andalso
                 (not (P =:= nil orelse P =:= [])) andalso
+                (not (P =:= true)) andalso
                 (not (string:lowercase(al_str(P)) =:= "&rest"))) of
-                true -> xa_fev_parse_hparams(al_cdr(Ps), al_cons(string:lowercase(al_str(P)), Nacc), al_cons(nil, Tacc));
+                true -> Bn = string:lowercase(al_str(P)),
+                case al_truthy(xa_chk_bad_bind_p(Bn, nil)) of
+                    true -> nil;
+                    false -> xa_fev_parse_hparams(al_cdr(Ps), al_cons(Bn, Nacc), al_cons(nil, Tacc))
+                end;
                 false -> case ((is_list(P) andalso P =/= []) andalso
                     (xa_fev_plen(P, 0) =:= 2) andalso
                     is_atom(al_car(P)) andalso
-                    (not al_null(al_car(P)))) of
-                    true -> Ty = xa_fev_scalar_ty(al_nth(1, P)),
-                    case (Ty =:= nil orelse Ty =:= []) of
+                    (not al_null(al_car(P))) andalso
+                    (not (al_car(P) =:= true))) of
+                    true -> Bn_1 = string:lowercase(al_str(al_car(P))),
+                    Ty = xa_fev_scalar_ty(al_nth(1, P)),
+                    case ((Ty =:= nil orelse Ty =:= []) orelse al_truthy(xa_chk_bad_bind_p(Bn_1, nil))) of
                         true -> nil;
-                        false ->
-                            xa_fev_parse_hparams(
-                                al_cdr(Ps),
-                                al_cons(string:lowercase(al_str(al_car(P))), Nacc),
-                                al_cons(Ty, Tacc)
-                            )
+                        false -> xa_fev_parse_hparams(al_cdr(Ps), al_cons(Bn_1, Nacc), al_cons(Ty, Tacc))
                     end;
                     false -> nil
                 end
@@ -4106,7 +4108,10 @@ xa_fev_ty_compat_p(Act, Exp) ->
         true -> true;
         false -> case ((Act =:= "nil") andalso ((Exp =:= "bool") orelse (Exp =:= "list"))) of
             true -> true;
-            false -> nil
+            false -> case ((Act =:= "pair") andalso (Exp =:= "list")) of
+                true -> true;
+                false -> nil
+            end
         end
     end.
 
@@ -4119,15 +4124,29 @@ xa_fev_ty_join(T1, T2) ->
             true -> T1;
             false -> case (T1 =:= T2) of
                 true -> T1;
-                false -> case ((T1 =:= "nil") andalso ((T2 =:= "bool") orelse (T2 =:= "list"))) of
-                    true -> T2;
-                    false -> case ((T2 =:= "nil") andalso ((T1 =:= "bool") orelse (T1 =:= "list"))) of
-                        true -> T1;
-                        false -> "any"
+                false -> case ((T1 =:= "unk") orelse (T2 =:= "unk")) of
+                    true -> "unk";
+                    false -> case (((T1 =:= "pair") orelse (T1 =:= "list")) andalso ((T2 =:= "pair") orelse (T2 =:= "list"))) of
+                        true -> "list";
+                        false -> case ((T1 =:= "nil") andalso ((T2 =:= "bool") orelse (T2 =:= "list"))) of
+                            true -> T2;
+                            false -> case ((T2 =:= "nil") andalso ((T1 =:= "bool") orelse (T1 =:= "list"))) of
+                                true -> T1;
+                                false -> "any"
+                            end
+                        end
                     end
                 end
             end
         end
+    end.
+
+%% Join a list of branch static types conservatively into `acc`.
+% local
+xa_fev_ty_join_all(Ts, Acc) ->
+    case (Ts =:= nil orelse Ts =:= []) of
+        true -> Acc;
+        false -> xa_fev_ty_join_all(al_cdr(Ts), xa_fev_ty_join(Acc, al_car(Ts)))
     end.
 
 %% Check every argument type in `atys` against helper parameter types `ptys`.
@@ -4197,7 +4216,10 @@ xa_fev_bi_tchk(Hn, Atys) ->
                                             true ->
                                                 case (al_car(Atys) =:= "str") of
                                                     true -> "i64";
-                                                    false -> "any"
+                                                    false -> case (al_car(Atys) =:= "unk") of
+                                                        true -> "unk";
+                                                        false -> "any"
+                                                    end
                                                 end;
                                             false -> nil
                                         end;
@@ -4252,7 +4274,10 @@ xa_fev_bi_tchk(Hn, Atys) ->
                                                                             end;
                                                                             false -> case al_truthy(xa_str_in(Hn, "list", "reverse")) of
                                                                                 true -> "list";
-                                                                                false -> "any"
+                                                                                false -> case (Hn =:= "cons") of
+                                                                                    true -> "pair";
+                                                                                    false -> "any"
+                                                                                end
                                                                             end
                                                                         end
                                                                     end
@@ -4282,9 +4307,23 @@ xa_fev_tchk_ev(E, Tenv, FnMap, Req, Kstk) ->
         false -> case (E =:= true) of
             true -> xa_fev_tchk_co("bool", FnMap, Req, Kstk);
             false -> case is_float(E) of
-                true -> xa_fev_tchk_co("any", FnMap, Req, Kstk);
+                true -> xa_fev_tchk_co("f64", FnMap, Req, Kstk);
                 false -> case is_number(E) of
-                    true -> xa_fev_tchk_co("i64", FnMap, Req, Kstk);
+                    true -> xa_fev_tchk_co(
+                        begin
+                            D = xa_typ_int_lit_type(E),
+                            case (D =:= 1) of
+                                true -> "i64";
+                                false -> case (D =:= 0) of
+                                    true -> "any";
+                                    false -> "int"
+                                end
+                            end
+                        end,
+                        FnMap,
+                        Req,
+                        Kstk
+                    );
                     false -> case is_list(E) of
                         true -> xa_fev_tchk_co("str", FnMap, Req, Kstk);
                         false -> case is_atom(E) of
@@ -4314,9 +4353,16 @@ xa_fev_tchk_ev(E, Tenv, FnMap, Req, Kstk) ->
                                                 false -> case is_list(Q) of
                                                     true -> "str";
                                                     false -> case is_float(Q) of
-                                                        true -> "any";
+                                                        true -> "f64";
                                                         false -> case is_number(Q) of
-                                                            true -> "i64";
+                                                            true -> D_1 = xa_typ_int_lit_type(Q),
+                                                            case (D_1 =:= 1) of
+                                                                true -> "i64";
+                                                                false -> case (D_1 =:= 0) of
+                                                                    true -> "any";
+                                                                    false -> "int"
+                                                                end
+                                                            end;
                                                             false -> case (is_list(Q) andalso Q =/= []) of
                                                                 true -> "list";
                                                                 false -> "any"
@@ -4353,7 +4399,7 @@ xa_fev_tchk_ev(E, Tenv, FnMap, Req, Kstk) ->
                                         false -> case ((Hn =:= "and") orelse (Hn =:= "or")) of
                                             true -> case (Args =:= nil orelse Args =:= []) of
                                                 true -> xa_fev_tchk_co("bool", FnMap, Req, Kstk);
-                                                false -> xa_fev_tchk_list(Args, Tenv, FnMap, al_cons([7, Req], Kstk))
+                                                false -> xa_fev_tchk_list(Args, Tenv, FnMap, al_cons([7, (Hn =:= "or"), Req], Kstk))
                                             end;
                                             false -> case ((Hn =:= "let") orelse (Hn =:= "let*")) of
                                                 true -> Bs = al_car(Args),
@@ -4381,7 +4427,7 @@ xa_fev_tchk_ev(E, Tenv, FnMap, Req, Kstk) ->
                                                 false -> case (Hn =:= "cond") of
                                                     true -> case (Args =:= nil orelse Args =:= []) of
                                                         true -> xa_fev_tchk_co("nil", FnMap, Req, Kstk);
-                                                        false -> xa_fev_tchk_cond(Args, "bot", Tenv, FnMap, Req, Kstk)
+                                                        false -> xa_fev_tchk_cond(Args, "bot", nil, Tenv, FnMap, Req, Kstk)
                                                     end;
                                                     false -> case (Hn =:= "case") of
                                                         true -> xa_fev_tchk_ev(al_car(Args), Tenv, FnMap, nil, al_cons([4, al_cdr(Args), Tenv, Req], Kstk));
@@ -4422,20 +4468,30 @@ xa_fev_tchk_list(Xs, Tenv, FnMap, Kstk) ->
         false -> xa_fev_tchk_ev(al_car(Xs), Tenv, FnMap, nil, al_cons([5, nil, al_cdr(Xs), Tenv], Kstk))
     end.
 
-%% Type-check `cond` clauses, checking each clause body against `req`.
+%% Type-check `cond` clauses, checking each clause body against `req` and accounting for implicit nil fallthrough.
 % local
-xa_fev_tchk_cond(Cls, AccTy, Tenv, FnMap, Req, Kstk) ->
+xa_fev_tchk_cond(Cls, AccTy, HasDef, Tenv, FnMap, Req, Kstk) ->
     case (Cls =:= nil orelse Cls =:= []) of
         true ->
-            xa_fev_tchk_co(
-                case (AccTy =:= "bot") of
-                    true -> "nil";
-                    false -> AccTy
-                end,
-                FnMap,
-                Req,
-                Kstk
-            );
+            case ((not al_truthy(HasDef)) andalso
+                (not (Req =:= nil orelse Req =:= [])) andalso
+                (not al_truthy(xa_fev_ty_compat_p("nil", Req)))) of
+                true -> nil;
+                false ->
+                    xa_fev_tchk_co(
+                        case al_truthy(HasDef) of
+                            true ->
+                                case (AccTy =:= "bot") of
+                                    true -> "nil";
+                                    false -> AccTy
+                                end;
+                            false -> xa_fev_ty_join(AccTy, "nil")
+                        end,
+                        FnMap,
+                        Req,
+                        Kstk
+                    )
+            end;
         false ->
             Cl = al_car(Cls),
             Ct = al_car(Cl),
@@ -4443,32 +4499,64 @@ xa_fev_tchk_cond(Cls, AccTy, Tenv, FnMap, Req, Kstk) ->
             case (is_atom(Ct) andalso
                 (string:lowercase(al_str(Ct)) =:= "else") andalso
                 (not maps:is_key("else", Tenv))) of
-                true -> xa_fev_tchk_seq(Cb, Tenv, FnMap, Req, al_cons([3, al_cdr(Cls), AccTy, Tenv, Req], Kstk));
-                false -> xa_fev_tchk_ev(Ct, Tenv, FnMap, nil, al_cons([9, Cb, al_cdr(Cls), AccTy, Tenv, Req], Kstk))
+                true -> xa_fev_tchk_seq(Cb, Tenv, FnMap, Req, al_cons([3, al_cdr(Cls), AccTy, true, Tenv, Req], Kstk));
+                false ->
+                    xa_fev_tchk_ev(
+                        Ct,
+                        Tenv,
+                        FnMap,
+                        nil,
+                        al_cons([
+                            9,
+                            Cb,
+                            al_cdr(Cls),
+                            AccTy,
+                            case HasDef of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> (Ct =:= true) end,
+                            Tenv,
+                            Req
+                        ], Kstk)
+                    )
             end
     end.
 
-%% Type-check `case` clause bodies against `req`.
+%% Type-check `case` clause bodies against `req` and account for implicit nil fallthrough when no default clause exists.
 % local
-xa_fev_tchk_case(Cls, AccTy, Tenv, FnMap, Req, Kstk) ->
+xa_fev_tchk_case(Cls, AccTy, HasDef, Tenv, FnMap, Req, Kstk) ->
     case (Cls =:= nil orelse Cls =:= []) of
         true ->
-            xa_fev_tchk_co(
-                case (AccTy =:= "bot") of
-                    true -> "nil";
-                    false -> AccTy
-                end,
-                FnMap,
-                Req,
-                Kstk
-            );
+            case ((not al_truthy(HasDef)) andalso
+                (not (Req =:= nil orelse Req =:= [])) andalso
+                (not al_truthy(xa_fev_ty_compat_p("nil", Req)))) of
+                true -> nil;
+                false ->
+                    xa_fev_tchk_co(
+                        case al_truthy(HasDef) of
+                            true ->
+                                case (AccTy =:= "bot") of
+                                    true -> "nil";
+                                    false -> AccTy
+                                end;
+                            false -> xa_fev_ty_join(AccTy, "nil")
+                        end,
+                        FnMap,
+                        Req,
+                        Kstk
+                    )
+            end;
         false ->
+            Cl = al_car(Cls),
+            Ck = al_car(Cl),
+            DefP = case HasDef of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    (is_atom(Ck) andalso ((Ck =:= true) orelse (string:lowercase(al_str(Ck)) =:= "else")))
+            end,
             xa_fev_tchk_seq(
-                al_cdr(al_car(Cls)),
+                al_cdr(Cl),
                 Tenv,
                 FnMap,
                 Req,
-                al_cons([10, al_cdr(Cls), AccTy, Tenv, Req], Kstk)
+                al_cons([10, al_cdr(Cls), AccTy, DefP, Tenv, Req], Kstk)
             )
     end.
 
@@ -4484,7 +4572,12 @@ xa_fev_tchk_call(Hn, Atys, FnMap, Req, Kstk) ->
                         begin
                             Rt = al_nth(2, Hf),
                             case (Rt =:= nil orelse Rt =:= []) of
-                                true -> "any";
+                                true ->
+                                    It = al_nth(4, Hf),
+                                    case (It =:= nil orelse It =:= []) of
+                                        true -> "bot";
+                                        false -> It
+                                    end;
                                 false -> Rt
                             end
                         end,
@@ -4560,12 +4653,13 @@ xa_fev_tchk_co(Ty, FnMap, Req, Kstk) ->
                                 al_nth(1, Fr),
                                 xa_fev_ty_join(al_nth(2, Fr), Ty),
                                 al_nth(3, Fr),
-                                FnMap,
                                 al_nth(4, Fr),
+                                FnMap,
+                                al_nth(5, Fr),
                                 Rem
                             );
                             false -> case (K =:= 4) of
-                                true -> xa_fev_tchk_case(al_nth(1, Fr), "bot", al_nth(2, Fr), FnMap, al_nth(3, Fr), Rem);
+                                true -> xa_fev_tchk_case(al_nth(1, Fr), "bot", nil, al_nth(2, Fr), FnMap, al_nth(3, Fr), Rem);
                                 false -> case (K =:= 5) of
                                     true -> Nd = al_cons(Ty, al_nth(1, Fr)),
                                     Td_1 = al_nth(2, Fr),
@@ -4583,7 +4677,18 @@ xa_fev_tchk_co(Ty, FnMap, Req, Kstk) ->
                                     false -> case (K =:= 6) of
                                         true -> xa_fev_tchk_call(al_nth(1, Fr), Ty, FnMap, al_nth(2, Fr), Rem);
                                         false -> case (K =:= 7) of
-                                            true -> xa_fev_tchk_co("any", FnMap, al_nth(1, Fr), Rem);
+                                            true -> xa_fev_tchk_co(
+                                                case al_truthy(al_nth(1, Fr)) of
+                                                    true -> xa_fev_ty_join_all(Ty, "bot");
+                                                    false -> case (al_car(lists:reverse(Ty)) =:= "bool") of
+                                                        true -> "bool";
+                                                        false -> "any"
+                                                    end
+                                                end,
+                                                FnMap,
+                                                al_nth(2, Fr),
+                                                Rem
+                                            );
                                             false -> case (K =:= 8) of
                                                 true -> xa_fev_tchk_seq(al_nth(1, Fr), al_nth(2, Fr), FnMap, al_nth(3, Fr), Rem);
                                                 false -> case (K =:= 9) of
@@ -4593,17 +4698,18 @@ xa_fev_tchk_co(Ty, FnMap, Req, Kstk) ->
                                                                 al_nth(2, Fr),
                                                                 xa_fev_ty_join(al_nth(3, Fr), Ty),
                                                                 al_nth(4, Fr),
-                                                                FnMap,
                                                                 al_nth(5, Fr),
+                                                                FnMap,
+                                                                al_nth(6, Fr),
                                                                 Rem
                                                             );
                                                         false ->
                                                             xa_fev_tchk_seq(
                                                                 al_nth(1, Fr),
-                                                                al_nth(4, Fr),
-                                                                FnMap,
                                                                 al_nth(5, Fr),
-                                                                al_cons([3, al_nth(2, Fr), al_nth(3, Fr), al_nth(4, Fr), al_nth(5, Fr)], Rem)
+                                                                FnMap,
+                                                                al_nth(6, Fr),
+                                                                al_cons([3, al_nth(2, Fr), al_nth(3, Fr), al_nth(4, Fr), al_nth(5, Fr), al_nth(6, Fr)], Rem)
                                                             )
                                                     end;
                                                     false -> case (K =:= 10) of
@@ -4611,8 +4717,9 @@ xa_fev_tchk_co(Ty, FnMap, Req, Kstk) ->
                                                             al_nth(1, Fr),
                                                             xa_fev_ty_join(al_nth(2, Fr), Ty),
                                                             al_nth(3, Fr),
-                                                            FnMap,
                                                             al_nth(4, Fr),
+                                                            FnMap,
+                                                            al_nth(5, Fr),
                                                             Rem
                                                         );
                                                         false -> xa_fev_tchk_co(xa_fev_ty_join(al_nth(1, Fr), Ty), FnMap, al_nth(2, Fr), Rem)
@@ -4682,6 +4789,49 @@ xa_fev_tchk_macros(Ks, MacMap, FnMap) ->
             end
     end.
 
+%% One untyped-helper inference pass: slot 4 := body type under `src` (`unk` on error; uninferred callees read `bot`).
+% local
+xa_fev_infer_pass(Ks, Src, Fm, Chg) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> al_cons(Fm, Chg);
+        false ->
+            Hf = maps:get(al_car(Ks), Src, nil),
+            Ty = case al_null(al_nth(2, Hf)) of
+                true -> xa_fev_tchk_ev(al_nth(3, Hf), xa_fev_tchk_penv(al_nth(0, Hf), al_nth(1, Hf), #{}), Src, nil, nil);
+                false -> true
+            end,
+            It = case (Ty =:= nil orelse Ty =:= []) of
+                true -> "unk";
+                false -> Ty
+            end,
+            case (Ty =:= true) of
+                true -> xa_fev_infer_pass(al_cdr(Ks), Src, Fm, Chg);
+                false ->
+                    xa_fev_infer_pass(
+                        al_cdr(Ks),
+                        Src,
+                        al_put(Fm, al_car(Ks), [al_nth(0, Hf), al_nth(1, Hf), nil, al_nth(3, Hf), It]),
+                        case Chg of
+                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                            _ ->
+                                (not (It =:= al_nth(4, Hf)))
+                        end
+                    )
+            end
+    end.
+
+%% Infer untyped helper result types (the sandbox compiler infers them) to a fixpoint within `n` passes, else `nil`.
+% local
+xa_fev_infer_rtys(Fm, N) ->
+    R = xa_fev_infer_pass(maps:keys(Fm), Fm, Fm, nil),
+    case (not al_truthy(al_cdr(R))) of
+        true -> al_car(R);
+        false -> case (N > 0) of
+            true -> xa_fev_infer_rtys(al_car(R), al_wrap((N - 1)));
+            false -> nil
+        end
+    end.
+
 %% Build `(fn-map . mac-map)` for direct host macro evaluation when no builtins are shadowed, all ready macros and
 %% helpers lie inside the pure Stage-0 subset, and static checks pass; returns `nil` to fall back to sandbox JIT.
 xa_fev_build_env(Ready, Helpers, Forms) ->
@@ -4696,10 +4846,13 @@ xa_fev_build_env(Ready, Helpers, Forms) ->
                     case (Hres =:= nil orelse Hres =:= []) of
                         true -> nil;
                         false ->
-                            FnMap = al_car(Hres),
                             TypedP = al_cdr(Hres),
+                            FnMap = case al_truthy(TypedP) of
+                                true -> xa_fev_infer_rtys(al_car(Hres), 6);
+                                false -> al_car(Hres)
+                            end,
                             MacMap = xa_fev_index_macros(Ready, Hset, #{}),
-                            case (MacMap =:= nil orelse MacMap =:= []) of
+                            case ((FnMap =:= nil orelse FnMap =:= []) orelse (MacMap =:= nil orelse MacMap =:= [])) of
                                 true -> nil;
                                 false -> case (al_truthy(TypedP) andalso
                                     (al_null(xa_fev_tchk_helpers(maps:keys(FnMap), FnMap)) orelse

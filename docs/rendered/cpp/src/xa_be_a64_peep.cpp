@@ -2679,6 +2679,36 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     AlMap{},
     nullptr
   );
+  const auto ir_fp_ldp = xa_be_a64_peep_pair_ldst(
+    xa_be_a64_parse_ir("((ldr-x 30 29 8) (str-x 30 29 16) (ldr-x 29 29 0) (ret))"),
+    nullptr
+  );
+  const auto ir_fp_init1 = xa_be_a64_peep_pair_ldst(
+    xa_be_a64_parse_ir("((stp-off 16 16 29 -4) (ldr-x 29 29 0) (stur-x 0 29 -32) (ret))"),
+    nullptr
+  );
+  const auto ir_fp_init2 = xa_be_a64_peep_pair_ldst(
+    xa_be_a64_parse_ir("((stp-off 16 16 29 -4) (str-x 5 29 -28) (stur-x 0 29 -32) (ret))"),
+    nullptr
+  );
+  const auto ir_fp_init3 = xa_be_a64_peep_pair_ldst(
+    xa_be_a64_parse_ir("((stp-off 16 16 29 -4) (ldur-x 5 29 -28) (stur-x 0 29 -32) (ret))"),
+    nullptr
+  );
+  const auto ir_fp_init4 = xa_be_a64_peep_pair_ldst(
+    xa_be_a64_parse_ir("((stp-off 16 16 29 -4) (ldp-off 29 5 29 -2) (stur-x 0 29 -32) (ret))"),
+    nullptr
+  );
+  const auto ir_nil_ref1 = xa_be_a64_peep_post_loop(
+    xa_be_a64_parse_ir("((tbz 0 63 10) (b 20) (lbl 10) (cmp-i 0 100) (bcond \"gt\" 20) (ret) (lbl 20) (ret))"),
+    AlMap{},
+    nullptr
+  );
+  const auto ir_nil_ref2 = xa_be_a64_peep_post_loop(
+    xa_be_a64_parse_ir("((cmp-i 0 5) (bcond \"ge\" 10) (b 20) (lbl 10) (cmp-i 0 100) (bcond \"gt\" 20) (ret) (lbl 20) (ret))"),
+    AlMap{},
+    nullptr
+  );
   return al_and(
     xa_be_a64_ir_has_exact_op_p(
       ir_jtb,
@@ -2721,9 +2751,56 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
                                       return al_and(
                                         xa_be_a64_ir_has_exact_op_p(ir_rl, al_list(al_sym("mov-rr"), int64_t{5}, int64_t{1})),
                                         [&]() -> AlVal {
-                                          return xa_be_a64_ir_has_exact_op_p(
-                                            ir_mv,
-                                            al_list(al_sym("movz"), int64_t{1}, int64_t{336}, int64_t{0})
+                                          return al_and(
+                                            xa_be_a64_ir_has_exact_op_p(
+                                              ir_mv,
+                                              al_list(al_sym("movz"), int64_t{1}, int64_t{336}, int64_t{0})
+                                            ),
+                                            [&]() -> AlVal {
+                                              return al_and(
+                                                (!(al_truthy(xa_be_a64_ir_has_op_p(ir_fp_ldp, al_sym("ldp-off"))))),
+                                                [&]() -> AlVal {
+                                                  return al_and(
+                                                    xa_be_a64_ir_has_exact_op_p(
+                                                      ir_fp_init1,
+                                                      al_list(al_sym("stp-off"), int64_t{16}, int64_t{16}, int64_t{29}, int64_t{-4})
+                                                    ),
+                                                    [&]() -> AlVal {
+                                                      return al_and(
+                                                        xa_be_a64_ir_has_exact_op_p(
+                                                          ir_fp_init2,
+                                                          al_list(al_sym("stp-off"), int64_t{16}, int64_t{16}, int64_t{29}, int64_t{-4})
+                                                        ),
+                                                        [&]() -> AlVal {
+                                                          return al_and(
+                                                            xa_be_a64_ir_has_exact_op_p(
+                                                              ir_fp_init3,
+                                                              al_list(al_sym("stp-off"), int64_t{16}, int64_t{16}, int64_t{29}, int64_t{-4})
+                                                            ),
+                                                            [&]() -> AlVal {
+                                                              return al_and(
+                                                                xa_be_a64_ir_has_exact_op_p(
+                                                                  ir_fp_init4,
+                                                                  al_list(al_sym("stp-off"), int64_t{16}, int64_t{16}, int64_t{29}, int64_t{-4})
+                                                                ),
+                                                                [&]() -> AlVal {
+                                                                  return al_and(
+                                                                    xa_be_a64_ir_has_op_p(ir_nil_ref1, al_sym("tbnz")),
+                                                                    [&]() -> AlVal {
+                                                                      return xa_be_a64_ir_has_op_p(ir_nil_ref2, al_sym("cmp-i"));
+                                                                    }
+                                                                  );
+                                                                }
+                                                              );
+                                                            }
+                                                          );
+                                                        }
+                                                      );
+                                                    }
+                                                  );
+                                                }
+                                              );
+                                            }
                                           );
                                         }
                                       );
