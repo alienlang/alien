@@ -374,9 +374,35 @@
           (ret (xor (and crc 4294967295) 4294967295)))))
    ))
 
-;; Compact Wasm32 `rt_b_error` formatting multi-argument user errors without native actor/JIT sandbox hooks.
+;; Compact Wasm32 `rt_b_error` formatting multi-argument user errors without native actor/JIT sandbox hooks,
+;; plus `rt_wasm_error_str` for specialized single-string `(error msg)` sites without pulling `rt_b_format_sexp`.
 (def- xa-be-wasm-diet-error-routines ()
   '(
+    (routine "rt_wasm_error_str" ((msg val)) -> ()
+      (attrs noguard noreturn)
+      (call-void "rt_restore_heap_regs")
+      (call-void "rt_write_cstr" 2 (data "rt_d_err_pfx"))
+      (call-void "rt_write_cstr" 2 msg)
+      (call-void "rt_write_cstr" 2 (data "rt_d_nl"))
+      (sys-void exit_group 1)
+      (ret))
+
+    (routine "rt_wasm_f64_from_num" ((x val)) -> (val)
+      (attrs noguard)
+      (let* ((w i64 (val->i64 x))
+             (tg i64 (and w 7)))
+        (if (== tg 0) (tailcall "rt_f64_box" (i64->f64 (sar w 3))))
+        (if (== tg 5)
+          (progn
+            (if (!= (and (load i64 (i64->ptr (- w 5)) 0) 248) 216)
+              (progn (call-void "rt_err_not_num") (ret (nil))))
+            (ret x)))
+        (if (== tg 6)
+          (let ((f f64 (call "rt_f64_unbox" x)))
+            (tailcall "rt_f64_box" f)))
+        (call-void "rt_err_not_num")
+        (ret (nil))))
+
     (routine "rt_b_error" ((argc i64) (argv ptr)) -> ()
       (attrs noguard noreturn)
       (let ((av i64 (ptr->i64 argv)) (i i64 0))
@@ -734,6 +760,117 @@
                nil)))
     (xa-append-fast p0 g0)))
 
+;; Subtype-pruned `rt_w1d_key_cmp_atom` omitting unconstructible vector/slice/float/symbol arms and avoiding `rt_b_str`
+;; on rank-10 atoms when `has-pid` is false (`#<closure>` < `#<future>` < `#<object>` matches `rt_b_str` order exactly).
+(def- xa-be-wasm-diet-key-cmp-atom-routine (caps)
+  (let* ((noop '(set! ra ra))
+         (r1 (if (get caps "has-f64")
+               '(if (== ra 1)
+                  (tailcall "rt_w1d_cmp_f64"
+                    (load f64 (i64->ptr (- (val->i64 a) 5)) 8)
+                    (load f64 (i64->ptr (- (val->i64 b) 5)) 8)))
+               noop))
+         (r3 (if (get caps "uses-syms")
+               '(if (== ra 3)
+                  (let ((sa val (call "rt_b_symbol_to_string" a))
+                        (sb val (call "rt_b_symbol_to_string" b)))
+                    (tailcall "rt_w1d_cmp_str" sa sb)))
+               noop))
+         (r8 (if (get caps "has-slice")
+               '(if (== ra 8)
+                  (let* ((oa ptr (i64->ptr (- (val->i64 a) 5)))
+                         (ob ptr (i64->ptr (- (val->i64 b) 5)))
+                         (sa val (load val oa 8))
+                         (sb val (load val ob 8)))
+                    (tailcall "rt_w1d_cmp_bytes"
+                      (+ (- (val->i64 sa) 2) (+ 16 (load i64 oa 16))) (load i64 oa 24)
+                      (+ (- (val->i64 sb) 2) (+ 16 (load i64 ob 16))) (load i64 ob 24))))
+               noop))
+         (r9 (if (get caps "has-i64v")
+               '(if (== ra 9)
+                  (let* ((oa ptr (i64->ptr (- (val->i64 a) 5))) (ob ptr (i64->ptr (- (val->i64 b) 5)))
+                         (la i64 (load i64 oa 8)) (lb i64 (load i64 ob 8)))
+                    (if (< la lb) (ret -1))
+                    (if (> la lb) (ret 1))
+                    (let ((i i64 0))
+                      (while (< i la)
+                        (let ((va i64 (loadx i64 oa i 8 16)) (vb i64 (loadx i64 ob i 8 16)))
+                          (if (< va vb) (ret -1))
+                          (if (> va vb) (ret 1)))
+                        (set! i (+ i 1))))
+                    (ret 0)))
+               noop))
+         (r11 (if (get caps "has-f64v")
+                '(if (== ra 11)
+                   (let* ((oa ptr (i64->ptr (- (val->i64 a) 5))) (ob ptr (i64->ptr (- (val->i64 b) 5)))
+                          (la i64 (load i64 oa 8)) (lb i64 (load i64 ob 8)))
+                     (if (< la lb) (ret -1))
+                     (if (> la lb) (ret 1))
+                     (let ((i i64 0))
+                       (while (< i la)
+                         (let ((cf i64 (call "rt_w1d_cmp_f64" (loadx f64 oa i 8 16) (loadx f64 ob i 8 16))))
+                           (if (!= cf 0) (ret cf)))
+                         (set! i (+ i 1))))
+                     (ret 0)))
+                noop))
+         (r12 (if (get caps "has-f32v")
+                '(if (== ra 12)
+                   (let* ((oa ptr (i64->ptr (- (val->i64 a) 5))) (ob ptr (i64->ptr (- (val->i64 b) 5)))
+                          (la i64 (load i64 oa 8)) (lb i64 (load i64 ob 8)))
+                     (if (< la lb) (ret -1))
+                     (if (> la lb) (ret 1))
+                     (let ((i i64 0))
+                       (while (< i la)
+                         (let ((cf i64 (call "rt_w1d_cmp_f64" (f32->f64 (loadx f32 oa i 4 16))
+                                         (f32->f64 (loadx f32 ob i 4 16)))))
+                           (if (!= cf 0) (ret cf)))
+                         (set! i (+ i 1))))
+                     (ret 0)))
+                noop))
+         (r13 (if (get caps "has-i32v")
+                '(if (== ra 13)
+                   (let* ((oa ptr (i64->ptr (- (val->i64 a) 5))) (ob ptr (i64->ptr (- (val->i64 b) 5)))
+                          (la i64 (load i64 oa 8)) (lb i64 (load i64 ob 8)))
+                     (if (< la lb) (ret -1))
+                     (if (> la lb) (ret 1))
+                     (let ((i i64 0))
+                       (while (< i la)
+                         (let ((va i64 (sext i64 (loadx i32 oa i 4 16))) (vb i64 (sext i64 (loadx i32 ob i 4 16))))
+                           (if (< va vb) (ret -1))
+                           (if (> va vb) (ret 1)))
+                         (set! i (+ i 1))))
+                     (ret 0)))
+                noop))
+         (r14 (if (get caps "has-u8v")
+                '(if (== ra 14)
+                   (let* ((oa ptr (i64->ptr (- (val->i64 a) 5))) (ob ptr (i64->ptr (- (val->i64 b) 5)))
+                          (la i64 (load i64 oa 8)) (lb i64 (load i64 ob 8)))
+                     (if (< la lb) (ret -1))
+                     (if (> la lb) (ret 1))
+                     (let ((i i64 0))
+                       (while (< i la)
+                         (let ((va i64 (zext i64 (loadx i8 oa i 1 16))) (vb i64 (zext i64 (loadx i8 ob i 1 16))))
+                           (if (< va vb) (ret -1))
+                           (if (> va vb) (ret 1)))
+                         (set! i (+ i 1))))
+                     (ret 0)))
+                noop))
+         (r10 (if (get caps "has-pid")
+                '(let* ((sa val (call "rt_b_str" a)) (sb val (call "rt_b_str" b)))
+                   (tailcall "rt_w1d_cmp_str" sa sb))
+                '(let* ((wa i64 (val->i64 a)) (wb i64 (val->i64 b))
+                        (ta i64 (and wa 7)) (tb i64 (and wb 7))
+                        (ka i64 (if (== ta 4) 0 (if (and (== ta 5) (== (and (load i64 (i64->ptr (- wa 5)) 0) 248) 176)) 1 2)))
+                        (kb i64 (if (== tb 4) 0 (if (and (== tb 5) (== (and (load i64 (i64->ptr (- wb 5)) 0) 248) 176)) 1 2))))
+                   (ret (if (< ka kb) -1 (if (> ka kb) 1 0)))))))
+    (list 'routine "rt_w1d_key_cmp_atom" '((a val) (b val) (ra i64)) '-> '(i64)
+      '(if (== ra 0) (tailcall "rt_w1d_cmp_num" a b))
+      r1
+      '(if (== ra 2) (tailcall "rt_w1d_cmp_str" a b))
+      r3
+      '(if (== ra 4) (ret 0))
+      r8 r9 r11 r12 r13 r14 r10)))
+
 ;; Assemble all compact Wasm32 runtime overrides for raw-level overlay (pruned by closed-world `caps`).
 (def- xa-be-wasm-rt-diet-overrides-for (caps rt-set compact-p)
   (let* ((uses-syms (not (null (get caps "uses-syms"))))
@@ -758,7 +895,8 @@
     (cons (xa-be-wasm-diet-put-routine caps rt-set)
       (cons (xa-be-wasm-diet-at-routine caps rt-set)
         (cons (xa-be-wasm-diet-str-routine caps rt-set)
-          (cons (xa-be-wasm-diet-fmt-inner-routine caps rt-set) r3))))))
+          (cons (xa-be-wasm-diet-fmt-inner-routine caps rt-set)
+            (cons (xa-be-wasm-diet-key-cmp-atom-routine caps) r3)))))))
 
 
 ;;; ============================================================================
@@ -1152,16 +1290,18 @@
      t)
     (else nil)))
 
-;; True when `fn` mentions any `rt_b_print`, `rt_b_print_err`, or `rt_b_str` direct call or tail call.
+;; True when `fn` mentions any `rt_b_print`, `rt_b_print_err`, `rt_b_str`, or single-arg `trap user`.
 (def- xa-be-wasm-fn-has-ps-p (blks bi nb)
   (if (fx>= bi nb)
     nil
     (let* ((b (xa-air-v-blk-at blks bi))
            (tm (xa-air-blk-term b))
-           (tn (if (and (not (null tm)) (equal (str (xa-air-term-op tm)) "tailcall.rt"))
-                 (xa-air-v-callee-name (xa-air-term-args tm))
-                 nil)))
-      (if (or (equal tn "rt_b_print") (equal tn "rt_b_print_err") (equal tn "rt_b_str")
+           (top (if (null tm) "" (str (xa-air-term-op tm))))
+           (targs (if (null tm) nil (xa-air-term-args tm)))
+           (tn (if (equal top "tailcall.rt") (xa-air-v-callee-name targs) nil))
+           (is-uerr (and (equal top "trap") (fx= (xa-list-len targs) 2)
+                         (equal (str (xa-air-v-op-arg1 (car targs))) "user"))))
+      (if (or (equal tn "rt_b_print") (equal tn "rt_b_print_err") (equal tn "rt_b_str") is-uerr
               (xa-be-wasm-insts-has-ps-p (xa-air-blk-insts b) 0 (xa-air-v-ninsts (xa-air-blk-insts b))))
         t
         (xa-be-wasm-fn-has-ps-p blks (fx+ bi 1) nb)))))
@@ -1480,6 +1620,13 @@
            (tat (if (null tm) nil (xa-air-term-attrs tm)))
            (tsrc (if (null tm) nil (xa-air-term-src tm)))
            (pair (cond
+                   ((and (equal top "trap") (fx= (xa-list-len targs) 2)
+                         (equal (str (xa-air-v-op-arg1 (car targs))) "user")
+                         (xa-be-wasm-all-str-ops-p (cdr targs) sm gm))
+                    (cons (cons (xa-air-mk-inst nil "call.rt"
+                                  (list (list 'imm-sym "rt_wasm_error_str") (nth 1 targs)) nil tsrc nil)
+                                irev)
+                          (xa-air-mk-term "unreachable" nil tsrc tat)))
                    ((and (equal tnm "rt_b_str") (fx= (xa-list-len tcargs) 1)
                          (eq (xa-air-v-op-tag (car tcargs)) 'var) (get fm (xa-air-v-op-arg1 (car tcargs))))
                     (cons irev (xa-air-mk-term "tailcall.rt" (cons (list 'imm-sym "rt_b_number_to_string") tcargs) tsrc tat)))
@@ -1526,3 +1673,430 @@
   (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod)
     (xa-be-wasm-spec-print-fns (xa-air-mod-funcs lmod) dm nil)
     (xa-air-mod-attrs lmod)))
+
+;;; ============================================================================
+;;; 4. Flow-Sensitive Numeric `(f64 x)` Specialization (Prunes `rt_f64_parse_str`)
+;;; ============================================================================
+
+;; True when `fn` mentions any `rt_b_f64` direct call or tail call.
+(def- xa-be-wasm-fn-has-f64-p (blks bi nb)
+  (if (fx>= bi nb)
+    nil
+    (let* ((b (xa-air-v-blk-at blks bi))
+           (tm (xa-air-blk-term b))
+           (tn (if (and (not (null tm)) (equal (str (xa-air-term-op tm)) "tailcall.rt"))
+                 (xa-air-v-callee-name (xa-air-term-args tm)) nil)))
+      (if (or (equal tn "rt_b_f64")
+              (xa-be-wasm-insts-has-f64-p (xa-air-blk-insts b) 0 (xa-air-v-ninsts (xa-air-blk-insts b))))
+        t
+        (xa-be-wasm-fn-has-f64-p blks (fx+ bi 1) nb)))))
+
+;; Helper for `xa-be-wasm-fn-has-f64-p` over block instructions `i..n-1`.
+(def- xa-be-wasm-insts-has-f64-p (insts i n)
+  (if (fx>= i n)
+    nil
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (cn (if (equal (str (xa-air-inst-op ins)) "call.rt") (xa-air-v-callee-name (xa-air-inst-args ins)) nil)))
+      (if (equal cn "rt_b_f64") t (xa-be-wasm-insts-has-f64-p insts (fx+ i 1) n)))))
+
+;; True when a normalized or raw type descriptor denotes a non-string numeric type (`i64`/`int`/`f64`/`num`).
+(def- xa-be-wasm-num-ty-p (t0)
+  (cond
+    ((equal t0 1) t)
+    ((stringp t0) (xa-str-in (string-downcase t0) "i64" "int" "integer" "f64" "float" "num" "fix" "fixnum"))
+    ((and (symbolp t0) (not (null t0)))
+     (xa-str-in (string-downcase (str t0)) "i64" "int" "integer" "f64" "float" "num" "fix" "fixnum"))
+    (t nil)))
+
+;; Collect AIR parameter names declared as `(vec T)` with numeric `T` under `--strict-types`.
+(def- xa-be-wasm-num-vec-params-loop (aps rts acc)
+  (if (or (null aps) (null rts))
+    acc
+    (let* ((ap (xa-air-v-param-name (car aps)))
+           (rt (car rts))
+           (is-nv (and (pairp rt) (pairp (cdr rt)) (null (cdr (cdr rt)))
+                       (symbolp (car rt)) (equal (string-downcase (str (car rt))) "vec")
+                       (xa-be-wasm-num-ty-p (nth 1 rt)))))
+      (xa-be-wasm-num-vec-params-loop (cdr aps) (cdr rts) (if is-nv (put acc ap t) acc)))))
+
+;; Return map of parameter names in `fn` statically declared `(vec <num>)` under `--strict-types`.
+(def- xa-be-wasm-num-vec-params (fn cmod)
+  (let* ((tt (if (null cmod) nil (xa-cmod-typtbl cmod)))
+         (st0 (if (null tt) nil (car (cdr tt))))
+         (grec (if (and (not (null st0)) (xa-cmod-strict-types-p cmod))
+                 (xa-sb-get-val (cat " ?gfn:" (string-downcase (xa-air-fn-name fn))) st0) nil)))
+    (if (and (pairp grec) (pairp (car grec)))
+      (xa-be-wasm-num-vec-params-loop (xa-air-fn-params fn) (car grec) (map))
+      (map))))
+
+;; Look up ADT variant field-type list for tagged fixnum `tag-w` (`tagk = tag-w >> 3`) in `st0`, else nil.
+(def- xa-be-wasm-adt-ftypes (tag-w st0)
+  (if (or (null st0) (not (fx= (fxand tag-w 7) 0)))
+    nil
+    (let* ((tagk (fxshr tag-w 3))
+           (dstr (xa-sb-get-val (cat "datatag:" (str tagk)) st0)))
+      (if (null dstr)
+        nil
+        (let ((dhit (xa-sb-get-val (cat "data:" (sub dstr 7 (len dstr))) st0)))
+          (if (null dhit)
+            nil
+            (let* ((idx (fx- tagk (car dhit)))
+                   (vmeta (nth 1 dhit)))
+              (if (and (fx>= idx 0) (fx< idx (xa-list-len vmeta)))
+                (nth 3 (nth idx vmeta))
+                nil))))))))
+
+;; Collect `(val -> src-vec)` map for `l.load val src 11` / `l.load val src 3` and block params whose every incoming edge
+;; carries the same slot-0 load of `src`, plus `(val -> imm-i)` map for `h.const (i k)` constants.
+(def- xa-be-wasm-collect-tag-loads-insts (insts i n lm km)
+  (if (fx>= i n)
+    (cons lm km)
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (ds (xa-air-inst-dsts ins)))
+      (if (or (null ds) (pairp (cdr ds)))
+        (xa-be-wasm-collect-tag-loads-insts insts (fx+ i 1) n lm km)
+        (let* ((dn (xa-air-v-dst-name (car ds)))
+               (op (str (xa-air-inst-op ins)))
+               (args (xa-air-inst-args ins))
+               (lm1 (if (and (equal op "l.load") (fx>= (xa-list-len args) 3)
+                             (eq (xa-air-v-op-tag (nth 1 args)) 'var)
+                             (eq (xa-air-v-op-tag (nth 2 args)) 'imm-i)
+                             (let ((off (xa-air-v-op-arg1 (nth 2 args))))
+                               (or (equal off 11) (equal off 3))))
+                      (put lm dn (xa-air-v-op-arg1 (nth 1 args))) lm))
+               (km1 (if (and (equal op "h.const") (pairp args)
+                             (eq (xa-air-v-op-tag (car args)) 'imm-i)
+                             (numberp (xa-air-v-op-arg1 (car args))) (not (f64p (xa-air-v-op-arg1 (car args)))))
+                      (put km dn (xa-air-v-op-arg1 (car args))) km)))
+          (xa-be-wasm-collect-tag-loads-insts insts (fx+ i 1) n lm1 km1))))))
+
+;; Collect slot-0 load map `lm` and integer constant map `km` across all reachable blocks.
+(def- xa-be-wasm-collect-tag-loads-blks (blks bi nb reach lm km)
+  (if (fx>= bi nb)
+    (cons lm km)
+    (let* ((b (xa-air-v-blk-at blks bi))
+           (pr (if (null (get reach (xa-air-blk-name b)))
+                 (cons lm km)
+                 (xa-be-wasm-collect-tag-loads-insts (xa-air-blk-insts b) 0
+                   (xa-air-v-ninsts (xa-air-blk-insts b)) lm km))))
+      (xa-be-wasm-collect-tag-loads-blks blks (fx+ bi 1) nb reach (car pr) (cdr pr)))))
+
+;; Return common source var `src` if every incoming edge in `iedges` passes a slot-0 load of `src` at index `k`, else nil.
+(def- xa-be-wasm-common-tag-src (iedges k lm acc)
+  (if (null iedges)
+    acc
+    (let* ((op (nth k (cdr (car iedges))))
+           (src (if (and (pairp op) (eq (xa-air-v-op-tag op) 'var)) (get lm (xa-air-v-op-arg1 op)) nil)))
+      (cond
+        ((null src) nil)
+        ((null acc) (xa-be-wasm-common-tag-src (cdr iedges) k lm src))
+        ((equal acc src) (xa-be-wasm-common-tag-src (cdr iedges) k lm acc))
+        (t nil)))))
+
+;; Extend slot-0 load map `lm` with block parameters whose every incoming edge carries a slot-0 load of the same var.
+(def- xa-be-wasm-bparam-tag-loads (blks bi nb reach rincs lm)
+  (if (fx>= bi nb)
+    lm
+    (let* ((b (xa-air-v-blk-at blks bi))
+           (bn (xa-air-blk-name b))
+           (ps (xa-air-blk-params b))
+           (iedges (if (or (fx= bi 0) (null ps) (null (get reach bn))) nil (get rincs bn)))
+           (lm1 (if (and (not (null iedges)) (null (cdr ps)))
+                  (let ((src (xa-be-wasm-common-tag-src iedges 0 lm nil)))
+                    (if (null src) lm (put lm (xa-air-v-param-name (car ps)) src)))
+                  lm)))
+      (xa-be-wasm-bparam-tag-loads blks (fx+ bi 1) nb reach rincs lm1))))
+
+;; Scan block instructions for tag-0 fixnum guard (`(l.eq (l.and (l.val.bits v) 7) 0)`) or ADT variant tag check
+;; (`(l.eq (l.val.bits tag_v) tag-w)` where `tag_v` is a slot-0 load of `sv` in `lm`), returning `(cons 'fix v)` or
+;; `(cons 'adt (cons sv ftypes))` or nil.
+(def- xa-be-wasm-blk-num-guard (insts i n cond-nm st0 lm bm am em)
+  (if (fx>= i n)
+    (get em cond-nm)
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (ds (xa-air-inst-dsts ins))
+           (dn (if (and (pairp ds) (null (cdr ds))) (xa-air-v-dst-name (car ds)) nil))
+           (op (str (xa-air-inst-op ins)))
+           (args (xa-air-inst-args ins))
+           (bm1 (if (and dn (equal op "l.val.bits") (pairp args) (eq (xa-air-v-op-tag (car args)) 'var))
+                  (put bm dn (xa-air-v-op-arg1 (car args))) bm))
+           (am1 (if (and dn (equal op "l.and") (pairp (cdr args)) (eq (xa-air-v-op-tag (car args)) 'var)
+                         (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i) (equal (xa-air-v-op-arg1 (nth 1 args)) 7)
+                         (get bm1 (xa-air-v-op-arg1 (car args))))
+                  (put am dn (get bm1 (xa-air-v-op-arg1 (car args)))) am))
+           (em1 (cond
+                  ((and dn (equal op "l.eq") (pairp (cdr args)) (eq (xa-air-v-op-tag (car args)) 'var)
+                        (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i) (equal (xa-air-v-op-arg1 (nth 1 args)) 0)
+                        (get am1 (xa-air-v-op-arg1 (car args))))
+                   (put em dn (cons 'fix (get am1 (xa-air-v-op-arg1 (car args))))))
+                  ((and dn (not (null st0)) (equal op "l.eq") (pairp (cdr args)) (eq (xa-air-v-op-tag (car args)) 'var)
+                        (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i)
+                        (let ((bv (get bm1 (xa-air-v-op-arg1 (car args)))))
+                          (and (not (null bv)) (not (null (get lm bv))))))
+                   (let* ((bv (get bm1 (xa-air-v-op-arg1 (car args))))
+                          (sv (get lm bv))
+                          (fts (xa-be-wasm-adt-ftypes (xa-air-v-op-arg1 (nth 1 args)) st0)))
+                     (if (null fts) em (put em dn (cons 'adt (cons sv fts))))))
+                  (t em))))
+      (xa-be-wasm-blk-num-guard insts (fx+ i 1) n cond-nm st0 lm bm1 am1 em1))))
+
+;; Scan block instructions for a `call.rt rt_b_fx_eq/lt/gt/le/ge` whose argument `v` is proven fixnum on normal return.
+(def- xa-be-wasm-blk-fxcall-var (insts i n)
+  (if (fx>= i n)
+    nil
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (op (str (xa-air-inst-op ins)))
+           (args (xa-air-inst-args ins))
+           (cn (if (equal op "call.rt") (xa-air-v-callee-name args) nil)))
+      (if (and (not (null cn)) (xa-str-in cn "rt_b_fx_eq" "rt_b_fx_lt" "rt_b_fx_gt" "rt_b_fx_le" "rt_b_fx_ge")
+               (fx>= (xa-list-len args) 2) (eq (xa-air-v-op-tag (nth 1 args)) 'var))
+        (xa-air-v-op-arg1 (nth 1 args))
+        (xa-be-wasm-blk-fxcall-var insts (fx+ i 1) n)))))
+
+;; Seed single-predecessor true-branch targets with tag-0 fixnum guards (`fg`) and ADT variant guards (`ag`),
+;; plus blocks calling trapping `rt_b_fx_*` comparisons (whose first arg is proven fixnum on normal exit).
+(def- xa-be-wasm-seed-num-guards (blks bi nb entry reach in-cnt st0 lm fg ag)
+  (if (fx>= bi nb)
+    (cons fg ag)
+    (let* ((b (xa-air-v-blk-at blks bi))
+           (bn (xa-air-blk-name b)))
+      (if (null (get reach bn))
+        (xa-be-wasm-seed-num-guards blks (fx+ bi 1) nb entry reach in-cnt st0 lm fg ag)
+        (let* ((insts (xa-air-blk-insts b))
+               (ni (xa-air-v-ninsts insts))
+               (fxv (xa-be-wasm-blk-fxcall-var insts 0 ni))
+               (fg0 (if (null fxv) fg (put fg bn fxv)))
+               (tm (xa-air-blk-term b))
+               (top (if (null tm) "" (str (xa-air-term-op tm))))
+               (targs (if (null tm) nil (xa-air-term-args tm)))
+               (res (if (and (equal top "br") (fx>= (xa-list-len targs) 3)
+                             (eq (xa-air-v-op-tag (car targs)) 'var)
+                             (eq (car (nth 1 targs)) 'blk-ref) (eq (car (nth 2 targs)) 'blk-ref))
+                      (let* ((tn (nth 1 (nth 1 targs))) (fn (nth 1 (nth 2 targs)))
+                             (ic (let ((v (get in-cnt tn))) (if (null v) 0 v))))
+                        (if (and (not (equal tn entry)) (not (equal tn bn)) (not (equal tn fn)) (fx= ic 1))
+                          (let ((g (xa-be-wasm-blk-num-guard insts 0 ni
+                                     (xa-air-v-op-arg1 (car targs)) st0 lm (map) (map) (map))))
+                            (cond
+                              ((null g) (cons fg0 ag))
+                              ((eq (car g) 'fix) (cons (put fg0 tn (cdr g)) ag))
+                              (t (cons fg0 (put ag tn (cdr g))))))
+                          (cons fg0 ag)))
+                      (cons fg0 ag))))
+          (xa-be-wasm-seed-num-guards blks (fx+ bi 1) nb entry reach in-cnt st0 lm (car res) (cdr res)))))))
+
+;; Collect numeric-proven SSA defs in block `bn` (given `nvp`, `km`, and dominating ADT variant guard map `agm`) into `nm`.
+(def- xa-be-wasm-nm-insts (insts i n nvp km agm nm)
+  (if (fx>= i n)
+    (cons nm nvp)
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (ds (xa-air-inst-dsts ins)))
+      (if (or (null ds) (pairp (cdr ds)))
+        (xa-be-wasm-nm-insts insts (fx+ i 1) n nvp km agm nm)
+        (let* ((dn (xa-air-v-dst-name (car ds)))
+               (op (str (xa-air-inst-op ins)))
+               (args (xa-air-inst-args ins))
+               (nvp1 (if (and (equal op "h.refine") (pairp args) (eq (xa-air-v-op-tag (car args)) 'var)
+                              (not (null (get nvp (xa-air-v-op-arg1 (car args))))))
+                       (put nvp dn t) nvp))
+               (fk (xa-air-h2l-extract-fact-kind (xa-air-inst-facts ins)))
+               (is-n (or (equal fk "fix") (equal fk "bigint") (equal fk "f64") (equal op "l.fix.word")
+                         (and (equal op "l.load") (fx>= (xa-list-len args) 3)
+                              (eq (xa-air-v-op-tag (nth 1 args)) 'var)
+                              (eq (xa-air-v-op-tag (nth 2 args)) 'imm-i)
+                              (let ((srcv (xa-air-v-op-arg1 (nth 1 args)))
+                                    (off (xa-air-v-op-arg1 (nth 2 args))))
+                                (or (and (not (null (get nvp1 srcv))) (fx>= off 3))
+                                    (and (not (null agm)) (not (null (get agm srcv)))
+                                         (fx>= off 19) (fx= (fxand (fx- off 19) 7) 0)
+                                         (let* ((fts (get agm srcv))
+                                                (k (fxshr (fx- off 19) 3)))
+                                           (and (fx>= k 0) (fx< k (xa-list-len fts))
+                                                (xa-be-wasm-num-ty-p (nth k fts))))))))
+                         (and (equal op "l.loadx") (fx>= (xa-list-len args) 2)
+                              (eq (xa-air-v-op-tag (nth 1 args)) 'var)
+                              (not (null (get nvp1 (xa-air-v-op-arg1 (nth 1 args))))))
+                         (and (equal op "call.rt") (fx>= (xa-list-len args) 3)
+                              (equal (xa-air-v-callee-name args) "rt_b_vec_ref")
+                              (eq (xa-air-v-op-tag (nth 1 args)) 'var)
+                              (let ((srcv (xa-air-v-op-arg1 (nth 1 args))))
+                                (or (not (null (get nvp1 srcv)))
+                                    (and (not (null agm)) (not (null (get agm srcv)))
+                                         (eq (xa-air-v-op-tag (nth 2 args)) 'var)
+                                         (let ((iv (get km (xa-air-v-op-arg1 (nth 2 args)))))
+                                           (and (numberp iv) (fx>= iv 1)
+                                                (let ((fts (get agm srcv)) (k (fx- iv 1)))
+                                                  (and (fx< k (xa-list-len fts))
+                                                       (xa-be-wasm-num-ty-p (nth k fts)))))))))))))
+          (xa-be-wasm-nm-insts insts (fx+ i 1) n nvp1 km agm (if is-n (put nm dn t) nm)))))))
+
+;; Compute dominating ADT variant maps `ag-eff` (map bn -> map var -> ftypes) via forward must-analysis.
+(def- xa-be-wasm-ag-inter (ks m2 acc)
+  (if (null ks)
+    acc
+    (let* ((k (car ks)) (v2 (get m2 k)))
+      (xa-be-wasm-ag-inter (cdr ks) m2 (if (null v2) acc (put acc k v2))))))
+
+;; Intersect predecessor ADT maps across `preds` in `eff` (missing entry = `'top`).
+(def- xa-be-wasm-ag-pred-inter (preds eff acc)
+  (if (null preds)
+    acc
+    (let ((pv (get eff (car preds))))
+      (cond
+        ((null pv) (xa-be-wasm-ag-pred-inter (cdr preds) eff acc))
+        ((eq acc 'top) (xa-be-wasm-ag-pred-inter (cdr preds) eff pv))
+        (t (xa-be-wasm-ag-pred-inter (cdr preds) eff (xa-be-wasm-ag-inter (map-keys acc) pv (map))))))))
+
+;; One forward pass for per-block dominating ADT variant maps.
+(def- xa-be-wasm-ag-pass (blks bi nb entry reach rpreds ag eff changed)
+  (if (fx>= bi nb)
+    (cons eff changed)
+    (let ((bn (xa-air-blk-name (xa-air-v-blk-at blks bi))))
+      (if (or (equal bn entry) (null (get reach bn)))
+        (xa-be-wasm-ag-pass blks (fx+ bi 1) nb entry reach rpreds ag eff changed)
+        (let ((inter (xa-be-wasm-ag-pred-inter (get rpreds bn) eff 'top)))
+          (if (eq inter 'top)
+            (xa-be-wasm-ag-pass blks (fx+ bi 1) nb entry reach rpreds ag eff changed)
+            (let* ((gv (get ag bn))
+                   (nxt (if (null gv) inter (put inter (car gv) (cdr gv))))
+                   (old (get eff bn))
+                   (diff (or (null old) (not (xa-be-wasm-map-eq-p old nxt)))))
+              (xa-be-wasm-ag-pass blks (fx+ bi 1) nb entry reach rpreds ag
+                (if diff (put eff bn nxt) eff) (or changed diff)))))))))
+
+;; Iterate ADT variant must-analysis to fixed point.
+(def- xa-be-wasm-ag-loop (blks nb entry reach rpreds ag eff)
+  (let ((pr (xa-be-wasm-ag-pass blks 0 nb entry reach rpreds ag eff nil)))
+    (if (cdr pr) (xa-be-wasm-ag-loop blks nb entry reach rpreds ag (car pr)) (car pr))))
+
+;; Collect numeric-proven SSA defs across all reachable blocks into `nm`.
+(def- xa-be-wasm-nm-blks (blks bi nb reach nvp km ag-eff nm)
+  (if (fx>= bi nb)
+    nm
+    (let* ((b (xa-air-v-blk-at blks bi))
+           (bn (xa-air-blk-name b))
+           (pr (if (null (get reach bn))
+                 (cons nm nvp)
+                 (xa-be-wasm-nm-insts (xa-air-blk-insts b) 0 (xa-air-v-ninsts (xa-air-blk-insts b))
+                   nvp km (xa-be-wasm-blk-gm bn ag-eff) nm))))
+      (xa-be-wasm-nm-blks blks (fx+ bi 1) nb reach (cdr pr) km ag-eff (car pr)))))
+
+;; Rewrite `call.rt rt_b_f64 v` -> `call.rt rt_wasm_f64_from_num v` in instructions `i..n-1` when `v` is proven numeric.
+(def- xa-be-wasm-spec-f64-insts (insts i n nm fgm acc)
+  (if (fx>= i n)
+    acc
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (op (str (xa-air-inst-op ins)))
+           (args (xa-air-inst-args ins))
+           (cn (if (equal op "call.rt") (xa-air-v-callee-name args) nil))
+           (cargs (if (null cn) nil (cdr args))))
+      (if (and (equal cn "rt_b_f64") (fx= (xa-list-len cargs) 1)
+               (eq (xa-air-v-op-tag (car cargs)) 'var)
+               (xa-be-wasm-is-str-var-p (xa-air-v-op-arg1 (car cargs)) nm fgm))
+        (xa-be-wasm-spec-f64-insts insts (fx+ i 1) n nm fgm
+          (cons (xa-air-mk-inst (xa-air-inst-dsts ins) "call.rt"
+                  (cons (list 'imm-sym "rt_wasm_f64_from_num") cargs)
+                  (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))
+                acc))
+        (xa-be-wasm-spec-f64-insts insts (fx+ i 1) n nm fgm (cons ins acc))))))
+
+;; Rewrite all blocks of one function for numeric `(f64 x)` specialization.
+(def- xa-be-wasm-spec-f64-blks (blks bi nb reach fg-eff nm acc)
+  (if (fx>= bi nb)
+    (xa-air-list-to-vec (reverse acc))
+    (let* ((b (xa-air-v-blk-at blks bi))
+           (bn (xa-air-blk-name b))
+           (fgm (if (null (get reach bn)) nil (xa-be-wasm-blk-gm bn fg-eff)))
+           (insts (xa-air-blk-insts b))
+           (irev (xa-be-wasm-spec-f64-insts insts 0 (xa-air-v-ninsts insts) nm fgm nil))
+           (tm (xa-air-blk-term b))
+           (top (if (null tm) "" (str (xa-air-term-op tm))))
+           (targs (if (null tm) nil (xa-air-term-args tm)))
+           (tnm (if (equal top "tailcall.rt") (xa-air-v-callee-name targs) nil))
+           (tcargs (if (null tnm) nil (cdr targs)))
+           (tm1 (if (and (equal tnm "rt_b_f64") (fx= (xa-list-len tcargs) 1)
+                         (eq (xa-air-v-op-tag (car tcargs)) 'var)
+                         (xa-be-wasm-is-str-var-p (xa-air-v-op-arg1 (car tcargs)) nm fgm))
+                  (xa-air-mk-term "tailcall.rt" (cons (list 'imm-sym "rt_wasm_f64_from_num") tcargs)
+                    (xa-air-term-src tm) (xa-air-term-attrs tm))
+                  tm)))
+      (xa-be-wasm-spec-f64-blks blks (fx+ bi 1) nb reach fg-eff nm
+        (cons (xa-air-mk-blk (xa-air-blk-id b) bn (xa-air-blk-params b)
+                (xa-air-list-to-vec (reverse irev)) tm1 (xa-air-blk-attrs b))
+              acc)))))
+
+;; True when every reachable incoming `(pred . args)` edge passes a var in `nvp` (or `pn` itself on a back-edge).
+(def- xa-be-wasm-all-inc-nvp-p (iedges k pn nvp)
+  (cond
+    ((null iedges) t)
+    ((let ((op (nth k (cdr (car iedges)))))
+       (and (pairp op) (eq (xa-air-v-op-tag op) 'var)
+            (let ((vn (xa-air-v-op-arg1 op)))
+              (or (equal vn pn) (not (null (get nvp vn)))))))
+     (xa-be-wasm-all-inc-nvp-p (cdr iedges) k pn nvp))
+    (t nil)))
+
+;; Check block parameters `ps` from index `k` against incoming edges and add invariant `nvp` params (handles self-loops).
+(def- xa-be-wasm-bparam-nvp-loop (ps k iedges nvp)
+  (if (null ps)
+    nvp
+    (let ((pn (xa-air-v-param-name (car ps))))
+      (xa-be-wasm-bparam-nvp-loop (cdr ps) (fx+ k 1) iedges
+        (if (and (null (get nvp pn)) (xa-be-wasm-all-inc-nvp-p iedges k pn nvp)) (put nvp pn t) nvp)))))
+
+;; One pass propagating loop-invariant `(vec <num>)` block params across reachable blocks.
+(def- xa-be-wasm-bparam-nvp-pass (blks bi nb reach rincs nvp)
+  (if (fx>= bi nb)
+    nvp
+    (let* ((b (xa-air-v-blk-at blks bi))
+           (bn (xa-air-blk-name b))
+           (ps (xa-air-blk-params b))
+           (iedges (if (or (fx= bi 0) (null ps) (null (get reach bn))) nil (get rincs bn))))
+      (xa-be-wasm-bparam-nvp-pass blks (fx+ bi 1) nb reach rincs
+        (if (null iedges) nvp (xa-be-wasm-bparam-nvp-loop ps 0 iedges nvp))))))
+
+;; Propagate `(vec <num>)` block params to fixed point (including tail-recursive loop headers).
+(def- xa-be-wasm-bparam-nvps (blks nb reach rincs nvp)
+  (let ((nvp1 (xa-be-wasm-bparam-nvp-pass blks 0 nb reach rincs nvp)))
+    (if (fx> (map-len nvp1) (map-len nvp)) (xa-be-wasm-bparam-nvps blks nb reach rincs nvp1) nvp1)))
+
+;; Apply flow-sensitive numeric `(f64 x)` specialization across function list `fns`.
+(def- xa-be-wasm-spec-f64-fns (fns cmod st0 acc)
+  (if (null fns)
+    (reverse acc)
+    (let* ((fn (car fns))
+           (blks (xa-air-fn-blocks fn))
+           (nb (xa-air-v-nblks blks)))
+      (xa-be-wasm-spec-f64-fns (cdr fns) cmod st0
+        (cons (if (or (fx<= nb 0) (not (xa-be-wasm-fn-has-f64-p blks 0 nb)))
+                fn
+                (let* ((entry (xa-air-blk-name (xa-air-v-blk-at blks 0)))
+                       (st (xa-be-wasm-sf-blks blks 0 nb nil (map) (map) (map) (map)))
+                       (reach (xa-be-wasm-cfg-reach (list entry) (map) (nth 3 st)))
+                       (rcfg (xa-be-wasm-build-reach-cfg blks 0 nb reach (nth 3 st) (map) (map) (map)))
+                       (tl (xa-be-wasm-collect-tag-loads-blks blks 0 nb reach (map) (map)))
+                       (lm (xa-be-wasm-bparam-tag-loads blks 0 nb reach (nth 2 rcfg) (car tl)))
+                       (km (cdr tl))
+                       (gs (xa-be-wasm-seed-num-guards blks 0 nb entry reach (nth 0 rcfg) st0 lm (map) (map)))
+                       (fg-eff (xa-be-wasm-compute-eff blks nb entry reach (nth 1 rcfg) (car gs)))
+                       (ag-eff (if (fx= (map-len (cdr gs)) 0)
+                                 (map)
+                                 (xa-be-wasm-ag-loop blks nb entry reach (nth 1 rcfg) (cdr gs) (put (map) entry (map)))))
+                       (nvp0 (xa-be-wasm-num-vec-params fn cmod))
+                       (nvp (if (fx= (map-len nvp0) 0) nvp0
+                              (xa-be-wasm-bparam-nvps blks nb reach (nth 2 rcfg) nvp0)))
+                       (nm0 (xa-be-wasm-nm-blks blks 0 nb reach nvp km ag-eff (nth 1 st)))
+                       (nm (xa-be-wasm-bparam-strs blks nb reach (nth 2 rcfg) fg-eff nm0)))
+                  (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
+                    (xa-air-fn-effects fn) (xa-air-fn-caps fn)
+                    (xa-be-wasm-spec-f64-blks blks 0 nb reach fg-eff nm nil)
+                    (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn) (xa-air-fn-attrs fn))))
+              acc)))))
+
+;; Apply flow-sensitive numeric `(f64 x)` specialization across module `lmod`.
+(def xa-be-wasm-spec-f64-mod (lmod cmod)
+  (let* ((tt (if (null cmod) nil (xa-cmod-typtbl cmod)))
+         (st0 (if (and (not (null tt)) (xa-cmod-strict-types-p cmod)) (car (cdr tt)) nil)))
+    (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod)
+      (xa-be-wasm-spec-f64-fns (xa-air-mod-funcs lmod) cmod st0 nil)
+      (xa-air-mod-attrs lmod))))
