@@ -143,6 +143,52 @@
   (let ((p (if (fx< from 0) -1 (string-find s old from))))
     (if (fx< p 0) s (cat (sub s 0 p) (cat new (sub s (fx+ p (len old)) (len s)))))))
 
+;; Index of the rightmost `(` at or before `i` in `s`, or -1.
+(def- rfind-lparen ((s str) (i i64)) -> i64
+  (cond ((fx< i 0) -1) ((fx= (byte s i) 40) i) (t (rfind-lparen s (fx- i 1)))))
+
+;; Text of `s` with every `old` inside `[from, lim)` replaced by `new`.
+(def- replace-range ((s str) (from i64) (lim i64) (old str) (new str)) -> str
+  (let ((p (if (or (fx< from 0) (fx>= from lim)) -1 (string-find s old from))))
+    (if (or (fx< p 0) (fx> (fx+ p (len old)) lim))
+      s
+      (let ((s1 (cat (sub s 0 p) (cat new (sub s (fx+ p (len old)) (len s)))))
+            (dlen (fx- (len new) (len old))))
+        (replace-range s1 (fx+ p (len new)) (fx+ lim dlen) old new)))))
+
+;; Text of `s` with the end index `E` of the first `pfx S E)` entry at or after `from` bumped by `delta`,
+;; also shifting any trailing empty `main E E)` entries inside the same `(imap ...)` to `E + delta`.
+(def- bump-imap-end ((s str) (from i64) (pfx str) (delta i64)) -> str
+  (let ((p (if (fx< from 0) -1 (string-find s pfx from))))
+    (if (fx< p 0)
+      s
+      (let* ((a (fx+ p (len pfx)))
+             (sp (string-find s " " a))
+             (ep (if (fx< sp 0) -1 (string-find s ")" sp))))
+        (if (fx< ep 0)
+          s
+          (let* ((e-old (sub s (fx+ sp 1) ep))
+                 (e-new (str (fx+ (int e-old) delta)))
+                 (s1 (cat (sub s 0 (fx+ sp 1)) (cat e-new (sub s ep (len s)))))
+                 (ep1 (fx+ (fx+ sp 1) (len e-new)))
+                 (iend (string-find s1 "))" ep1))
+                 (tail-old (cat " main " (cat e-old (cat " " (cat e-old ")")))))
+                 (tail-new (cat " main " (cat e-new (cat " " (cat e-new ")"))))))
+            (if (fx< iend 0) s1 (replace-range s1 ep1 (fx+ iend 1) tail-old tail-new))))))))
+
+;; Text of `s` with the first `(<K><tag>` call record and matching `(site <K> ` at or after `from` shifted by `delta`.
+(def- bump-call-site ((s str) (from i64) (tag str) (delta i64)) -> str
+  (let ((p (if (fx< from 0) -1 (string-find s tag from))))
+    (if (fx< p 0)
+      s
+      (let ((lp (rfind-lparen s (fx- p 1))))
+        (if (fx< lp from)
+          s
+          (let* ((k-old (sub s (fx+ lp 1) p))
+                 (k-new (str (fx+ (int k-old) delta)))
+                 (s1 (replace-from s from (cat "(" (cat k-old tag)) (cat "(" (cat k-new tag)))))
+            (replace-from s1 from (cat "(site " (cat k-old " ")) (cat "(site " (cat k-new " ")))))))))
+
 ;; Text of `d` with `(site K ...)` for `rt_alloc` (the first site) deleted AND its nil scrub replaced by a nop.
 (def- drop-alloc-scrub ((d str) (site str)) -> str
   (replace1 (replace1 d site "") "(stur-x 16 29 -56)" "(mov-rr 16 16)"))
@@ -152,7 +198,7 @@
   (let* ((p (string-find d "(\"xfn___air_top_init\"" 0))
          (d1 (replace-from d p "(b \"xfn_4\")"
                "(movz 16 1 0)\n(lbl \".L_adv_x16\")\n(mov-rr 0 16)\n(b \"xfn_4\")")))
-    (replace-from d1 p "(0 0 main 4 5)" "(0 0 main 4 8)")))
+    (bump-imap-end d1 p "(0 0 main " 3)))
 
 ;; Text of `d` with `xfn_2`'s `site 95` saving `val`s `x0`/`x3` to raw slots [x29, #-80]/#-72 and claiming them `raw`.
 (def- mutate-raw-val-save ((d str)) -> str
@@ -235,22 +281,22 @@
          (ok (irv-file irv comp (join-path work "sel_r4_ok.dump") d))
          (f0 (ck (fx= (car ok) 0) "R4 baseline csel + cold-alloc dump verifies in default mode" (cdr ok)))
          (p2 (string-find d "(\"xfn_2\"" 0))
-         (d-k9 (replace-from
+         (d-k9 (bump-imap-end
                  (replace-from d p2 "(ldur-x 1 29 -16)\n(movz 16 7 0)\n(stur-x 16 29 -16)"
                    "(ldur-x 1 29 -16)\n(add-i 1 1 16)\n(movz 16 7 0)\n(stur-x 16 29 -16)")
-                 p2 "(1 0 (rt-cold 0) 24 42)" "(1 0 (rt-cold 0) 24 43)"))
-         (d-k8 (replace-from
+                 p2 "(1 0 (rt-cold 0) " 1))
+         (d-k8 (bump-imap-end
                  (replace-from d p2 "(ldur-x 1 29 -16)\n(movz 16 7 0)\n(stur-x 16 29 -16)"
                    "(ldur-x 1 29 -16)\n(movz 1 7 0)\n(movz 16 7 0)\n(stur-x 16 29 -16)")
-                 p2 "(1 0 (rt-cold 0) 24 42)" "(1 0 (rt-cold 0) 24 43)"))
-         (d-k10 (replace-from
+                 p2 "(1 0 (rt-cold 0) " 1))
+         (d-k10 (bump-imap-end
                   (replace-from d p2 "(ldp-post 29 30 31 2)\n(b 10)"
                     "(ldp-post 29 30 31 2)\n(tbnz 27 3 10)\n(add-i 1 1 16)\n(b 10)")
-                  p2 "(1 0 (rt-cold 0) 24 42)" "(1 0 (rt-cold 0) 24 44)"))
-         (d-k16 (replace-from
+                  p2 "(1 0 (rt-cold 0) " 2))
+         (d-k16 (bump-imap-end
                   (replace-from d p2 "(ldp-post 29 30 31 2)\n(b 10)"
                     "(ldp-post 29 30 31 2)\n(b 901)\n(lbl 902)\n(add-i 1 1 16)\n(b 10)\n(lbl 901)\n(b 902)\n(b 10)")
-                  p2 "(1 0 (rt-cold 0) 24 42)" "(1 0 (rt-cold 0) 24 48)"))
+                  p2 "(1 0 (rt-cold 0) " 6))
          (cases
            (list
              (list "R4-K9: cold-tail add-i 1 1 16 after reload before rejoin rejected (default mode)"
@@ -347,15 +393,13 @@
                   (replace-from (replace-from (replace-from d p2 blk pre-t) p2 "(tst-bm 2 0 2)" "(add-i 10 28 512)")
                     p2 "(cmp-r 22 0)" "(ldar-x 9 10)")
                   p2 "(bcond \"le\" 40)" "(ldur-x 9 9 7)"))
-         (d-pp (replace-from
-                 (replace-from
-                   (replace-from
-                     (replace-from d p2
-                       "(lbl 43)\n(stp-off 0 3 29 -7)\n(movz 0 72 0)\n(bl \"rt_alloc\")\n(add-i 27 0 24)"
-                       "(lbl 43)\n(stp-off 0 3 29 -7)\n(stp-pre 0 3 31 -2)\n(movz 0 72 0)\n(bl \"rt_alloc\")\n(add-i 27 0 24)\n(ldp-post 9 10 31 2)\n(ldur-x 9 9 7)")
-                     p2 "(1 1 (rt-cold 0) 141 151)" "(1 1 (rt-cold 0) 141 154)")
-                   p2 "(144 (rt alloc) 1)" "(145 (rt alloc) 1)")
-                 p2 "(site 144 " "(site 145 "))
+         (d-pp (bump-call-site
+                 (bump-imap-end
+                   (replace-from d p2
+                     "(lbl 43)\n(stp-off 0 3 29 -7)\n(movz 0 72 0)\n(bl \"rt_alloc\")\n(add-i 27 0 24)"
+                     "(lbl 43)\n(stp-off 0 3 29 -7)\n(stp-pre 0 3 31 -2)\n(movz 0 72 0)\n(bl \"rt_alloc\")\n(add-i 27 0 24)\n(ldp-post 9 10 31 2)\n(ldur-x 9 9 7)")
+                   p2 "(1 1 (rt-cold 0) " 3)
+                 p2 " (rt alloc) 1)" 1))
          (cases
            (list
              (list "R7-B4: register-offset ldr-rx from x29 frame rejected (default mode)"
