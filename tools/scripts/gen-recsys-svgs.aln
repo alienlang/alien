@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/gen-recsys-svgs.aln -- Generates mobile Light/Dark A100 RecSys/Tabular/GBDT/Full-Stack SVGs.
+;;; tools/scripts/gen-recsys-svgs.aln -- Generates mobile Light/Dark A100 RecSys/Tabular/GBDT/FP8/LN SVGs.
 ;;;
-;;; Emits up to 44 responsive Light/Dark panel SVGs under docs/assets/bench/:
+;;; Emits up to 52 responsive Light/Dark panel SVGs under docs/assets/bench/:
 ;;;   - ml-recsys-{1..4} (8, 386x416) from bench/ml/results_a100_recsys.json
 ;;;   - ml-tabular-{1..2} (4, 386x330) from bench/ml/results_a100_tabular.json
 ;;;   - ml-tabular-{3..4} (4, 386x330) from bench/ml/results_a100_recsys_cross.json
@@ -12,6 +12,8 @@
 ;;;   - ml-recsys-emb-{1..2} (4, 386x330) from bench/ml/results_a100_recsys_sparse_emb.json
 ;;;   - ml-recsys-mmoe-{1..2} (4, 386x330) from bench/ml/results_a100_recsys_mmoe.json
 ;;;   - ml-recsys-full-{1..2} (4, 386x330) from bench/ml/results_a100_recsys_fullstack.json
+;;;   - ml-fp8-quant-{1..2} (4, 386x330) from bench/ml/results_a100_fp8_quant_fused.json
+;;;   - ml-recsys-ln-{1..2} (4, 386x330) from bench/ml/results_a100_recsys_fused_ln.json
 ;;; All badge ratios, win/tie/loss counts, and parity labels are derived dynamically from the JSONs.
 
 (import str :as s)
@@ -554,6 +556,94 @@
         (append (bresp/emit-pair bdir "ml-recsys-full-1" fp1)
                 (bresp/emit-pair bdir "ml-recsys-full-2" fp2))))))
 
+;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results_a100_fp8_quant_fused.json when present.
+(def- build-fp8-pairs ((root str) (bdir str)) -> (list (pair str str)) (!fs-ro)
+  (let ((qpath (sh/path-join root "bench/ml/results_a100_fp8_quant_fused.json")))
+    (if (not (sh/file-p qpath))
+      nil
+      (let* ((src "results_a100_fp8_quant_fused.json")
+             (qm (load-cell-map qpath src))
+             (dual-cg (list (pick-cell qm src "fp8_quant_dual_bf16_e4m3_4096x4096" "Dual 4Kx4K" "alien_us" "pt_cudagraph_us")
+                            (pick-cell qm src "fp8_quant_dual_bf16_e4m3_8192x4096" "Dual 8Kx4K" "alien_us" "pt_cudagraph_us")
+                            (pick-cell qm src "fp8_quant_dual_bf16_e4m3_4096x11008" "Dual 4Kx11K" "alien_us" "pt_cudagraph_us")
+                            (pick-cell qm src "fp8_quant_transpose_bf16_e4m3_4096x4096" "Trans 4Kx4K" "alien_us" "pt_cudagraph_us")))
+             (dual-eg (list (pick-cell qm src "fp8_quant_dual_bf16_e4m3_4096x4096" "a" "alien_us" "pt_eager_us")
+                            (pick-cell qm src "fp8_quant_dual_bf16_e4m3_8192x4096" "b" "alien_us" "pt_eager_us")
+                            (pick-cell qm src "fp8_quant_dual_bf16_e4m3_4096x11008" "c" "alien_us" "pt_eager_us")
+                            (pick-cell qm src "fp8_quant_transpose_bf16_e4m3_4096x4096" "d" "alien_us" "pt_eager_us")))
+             (row-cg (list (pick-cell qm src "fp8_quant_rowwise_bf16_e4m3_4096x4096" "Row 4Kx4K" "alien_us" "pt_cudagraph_us")
+                           (pick-cell qm src "fp8_quant_rowwise_bf16_e4m3_16384x1024" "Row 16Kx1K" "alien_us" "pt_cudagraph_us")
+                           (pick-cell qm src "fp8_quant_tensor_bf16_e4m3_4096x4096" "Tensor 4Kx4K" "alien_us" "pt_cudagraph_us")
+                           (pick-cell qm src "fp8_dequant_e4m3_bf16_4096x4096" "Dequant 4Kx4K" "alien_us" "pt_cudagraph_us")))
+             (row-eg (list (pick-cell qm src "fp8_quant_rowwise_bf16_e4m3_4096x4096" "a" "alien_us" "pt_eager_us")
+                           (pick-cell qm src "fp8_quant_rowwise_bf16_e4m3_16384x1024" "b" "alien_us" "pt_eager_us")
+                           (pick-cell qm src "fp8_quant_tensor_bf16_e4m3_4096x4096" "c" "alien_us" "pt_eager_us")
+                           (pick-cell qm src "fp8_dequant_e4m3_bf16_4096x4096" "d" "alien_us" "pt_eager_us")))
+             (sd-cg (rows-stats dual-cg 0.0 0.0 0 0 0))
+             (sd-eg (rows-stats dual-eg 0.0 0.0 0 0 0))
+             (sr-cg (rows-stats row-cg 0.0 0.0 0 0 0))
+             (sr-eg (rows-stats row-eg 0.0 0.0 0 0 0))
+             (leg "Teal: Alien-ML · Amber: PyTorch 2.8 CG")
+             (qp1 (render-panel-h
+                    "A100-40GB: FP8 Dual Quant (us)"
+                    "Alien-ML fused FP8 E4M3FN dual quant+transpose vs PyTorch 2.8 Manual CUDAGraph."
+                    leg dual-cg
+                    (cat (fmt-x (at sd-cg 0)) "-" (fmt-x (at sd-cg 1)) " vs PT CG (" (fmt-wtl sd-cg) ")")
+                    (cat (fmt-x (at sd-eg 0)) "-" (fmt-x (at sd-eg 1)) " vs PT Eager (" (fmt-wtl sd-eg) ")")
+                    330 44.5))
+             (qp2 (render-panel-h
+                    "A100-40GB: FP8 Quant/Deq (us)"
+                    "Alien-ML fused FP8 E4M3FN rowwise/tensor quant and dequant vs PyTorch 2.8 Manual CUDAGraph."
+                    leg row-cg
+                    (cat (fmt-x (at sr-cg 0)) "-" (fmt-x (at sr-cg 1)) " vs PT CG (" (fmt-wtl sr-cg) ")")
+                    (cat (fmt-x (at sr-eg 0)) "-" (fmt-x (at sr-eg 1)) " vs PT Eager (" (fmt-wtl sr-eg) ")")
+                    330 44.5)))
+        (append (bresp/emit-pair bdir "ml-fp8-quant-1" qp1)
+                (bresp/emit-pair bdir "ml-fp8-quant-2" qp2))))))
+
+;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results_a100_recsys_fused_ln.json when present.
+(def- build-ln-pairs ((root str) (bdir str)) -> (list (pair str str)) (!fs-ro)
+  (let ((lpath (sh/path-join root "bench/ml/results_a100_recsys_fused_ln.json")))
+    (if (not (sh/file-p lpath))
+      nil
+      (let* ((src "results_a100_recsys_fused_ln.json")
+             (lm (load-cell-map lpath src))
+             (nar-cg (list (pick-cell lm src "fln_ln_silu_bf16_65536x128_fwd" "LN 64Kx128 Fwd" "alien_us" "pt_cudagraph_us")
+                           (pick-cell lm src "fln_ln_silu_bf16_65536x128_train" "LN 64Kx128 Trn" "alien_us" "pt_cudagraph_us")
+                           (pick-cell lm src "fln_ln_silu_bf16_32768x256_train" "LN 32Kx256 Trn" "alien_us" "pt_cudagraph_us")
+                           (pick-cell lm src "fln_ln_silu_bf16_16384x512_train" "LN 16Kx512 Trn" "alien_us" "pt_cudagraph_us")))
+             (nar-eg (list (pick-cell lm src "fln_ln_silu_bf16_65536x128_fwd" "a" "alien_us" "pt_eager_us")
+                           (pick-cell lm src "fln_ln_silu_bf16_65536x128_train" "b" "alien_us" "pt_eager_us")
+                           (pick-cell lm src "fln_ln_silu_bf16_32768x256_train" "c" "alien_us" "pt_eager_us")
+                           (pick-cell lm src "fln_ln_silu_bf16_16384x512_train" "d" "alien_us" "pt_eager_us")))
+             (wid-cg (list (pick-cell lm src "fln_ln_silu_bf16_8192x1024_train" "LN 8Kx1K Trn" "alien_us" "pt_cudagraph_us")
+                           (pick-cell lm src "fln_ln_silu_bf16_4096x2048_train" "LN 4Kx2K Trn" "alien_us" "pt_cudagraph_us")
+                           (pick-cell lm src "fln_rms_silu_bf16_16384x512_train" "RMS 16Kx512 Trn" "alien_us" "pt_cudagraph_us")))
+             (wid-eg (list (pick-cell lm src "fln_ln_silu_bf16_8192x1024_train" "a" "alien_us" "pt_eager_us")
+                           (pick-cell lm src "fln_ln_silu_bf16_4096x2048_train" "b" "alien_us" "pt_eager_us")
+                           (pick-cell lm src "fln_rms_silu_bf16_16384x512_train" "c" "alien_us" "pt_eager_us")))
+             (sn-cg (rows-stats nar-cg 0.0 0.0 0 0 0))
+             (sn-eg (rows-stats nar-eg 0.0 0.0 0 0 0))
+             (sw-cg (rows-stats wid-cg 0.0 0.0 0 0 0))
+             (sw-eg (rows-stats wid-eg 0.0 0.0 0 0 0))
+             (leg "Teal: Alien-ML · Amber: PyTorch 2.8 CG")
+             (np1 (render-panel-h
+                    "A100-40GB: Fused LN Narrow (us)"
+                    "Alien-ML fused Residual+Bias+LayerNorm+SiLU vs PyTorch 2.8 Manual CUDAGraph."
+                    leg nar-cg
+                    (cat (fmt-x (at sn-cg 0)) "-" (fmt-x (at sn-cg 1)) " vs PT CG (" (fmt-wtl sn-cg) ")")
+                    (cat (fmt-x (at sn-eg 0)) "-" (fmt-x (at sn-eg 1)) " vs PT Eager (" (fmt-wtl sn-eg) ")")
+                    330 44.5))
+             (np2 (render-panel-h
+                    "A100-40GB: Fused LN/RMS (us)"
+                    "Alien-ML fused Residual+Bias+LN/RMSNorm+SiLU wide training vs PyTorch 2.8 Manual CUDAGraph."
+                    leg wid-cg
+                    (cat (fmt-x (at sw-cg 0)) "-" (fmt-x (at sw-cg 1)) " vs PT CG (" (fmt-wtl sw-cg) ")")
+                    (cat (fmt-x (at sw-eg 0)) "-" (fmt-x (at sw-eg 1)) " vs PT Eager (" (fmt-wtl sw-eg) ")")
+                    330 44.5)))
+        (append (bresp/emit-pair bdir "ml-recsys-ln-1" np1)
+                (bresp/emit-pair bdir "ml-recsys-ln-2" np2))))))
+
 ;; Converts a JSON array of result objects into a name -> object map.
 (def- index-rows ((arr any) (i i64) (n i64) (acc (map str any))) -> (map str any)
   (index-by arr "name" i n acc))
@@ -708,7 +798,7 @@
                         (append (bresp/emit-pair bdir "ml-recsys-3" p3)
                                 (bresp/emit-pair bdir "ml-recsys-4" p4))))))))
 
-;; Reads A100 RecSys/Tabular/GBDT/Full-Stack JSONs and writes (or --check verifies) up to 44 SVGs.
+;; Reads A100 RecSys/Tabular/GBDT/FP8/LN JSONs and writes (or --check verifies) up to 52 SVGs.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro)
   (let* ((argv (sys-argv))
          (check-p (has-flag-p "--check" argv))
@@ -723,10 +813,12 @@
                                                                 (append (build-e2e-pairs root bdir)
                                                                         (append (build-emb-pairs root bdir)
                                                                                 (append (build-mmoe-pairs root bdir)
-                                                                                        (build-fullstack-pairs root bdir)))))))))))
+                                                                                        (append (build-fullstack-pairs root bdir)
+                                                                                                (append (build-fp8-pairs root bdir)
+                                                                                                        (build-ln-pairs root bdir)))))))))))))
          (ntot (len pairs)))
     (sync-all! pairs check-p)
     (print (if check-p
-             (cat "[OK] All " (str ntot) " A100 RecSys/Tabular/Cross/Loss/Attn/E2E/Emb/MMoE/GBDT/FullStack SVG charts are up to date.")
-             (cat "[OK] Generated " (str ntot) " A100 RecSys/Tabular/Cross/Loss/Attn/E2E/Emb/MMoE/GBDT/FullStack Light/Dark SVG charts under docs/assets/bench/.")))
+             (cat "[OK] All " (str ntot) " A100 RecSys/Tabular/GBDT/FullStack/FP8/LN SVG charts are up to date.")
+             (cat "[OK] Generated " (str ntot) " A100 RecSys/Tabular/GBDT/FullStack/FP8/LN Light/Dark SVG charts under docs/assets/bench/.")))
     0))
