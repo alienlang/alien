@@ -83,6 +83,7 @@
      ("os_net_virtio" "os_net_native_loop" "os_net_dns" "dns" "os_net_flow*"
       "os_net_timed" "os_time" "os_net_ws*" "os_net_alnr*" "os_net_h3"
       "os_net_quic_host" "os_net_host_*" "acr_*" "os_net_wasm*" "os_net_mock"
+      "os_net_tls_native_stub"
       "crypto*" "web.*" "web/*" "browser.*" "browser/*"))
     ("T2-host-flow"
      "examples/alien_os/net/net_t2_host_flow.aln"
@@ -99,7 +100,7 @@
 
 ;; All pure AlienNet modules that must compile with --caps none --strict-types and never reach os_sys.
 (def- net-pure-modules () -> (list str)
-  (list "os_net_access" "os_net_tcp_access" "os_net_tcp" "os_net_tls_native" "os_net_timed" "os_net_url"
+  (list "os_net_access" "os_net_tcp_access" "os_net_tcp" "os_net_tls_native" "os_net_tls_native_stub" "os_net_timed" "os_net_url"
         "os_net_abi" "os_net_profiles" "os_net_dns" "os_net_ipv6"
         "os_net_ws_codec" "os_net_alnr_codec" "os_net_h3"
         "os_net_l2l3" "os_net_client" "os_net_core_state" "os_net_core" "os_net_core_route"
@@ -112,7 +113,8 @@
     ("os_net_tcp_access" ())
     ("os_net_tcp" ("os_net_abi" "os_net_access" "os_net_tcp_access" "os_net_l2l3" "result"))
     ("os_net_tls_native" ("os_net_abi" "os_net_access" "os_net_tcp" "os_dev_access" "result"))
-    ("os_net_t1_tls_loop" ("os_net_abi" "os_net_core_state" "os_net_core" "os_net_core_v2" "os_net_core_pipe" "os_net_core_route" "os_net_tcp" "os_net_tls_native" "os_net_http1_codec" "os_net_native_core" "os_net_hal_link" "os_net_entropy_hal" "result"))
+    ("os_net_tls_native_stub" ("os_net_tls_native" "result"))
+    ("os_net_t1_tls_loop" ("os_net_abi" "os_net_profiles" "os_net_url" "os_net_core_state" "os_net_core" "os_net_core_v2" "os_net_core_pipe" "os_net_core_route" "os_net_tcp" "os_net_tls_native" "os_net_http1_codec" "os_net_hal_link" "os_net_entropy_hal" "result"))
     ("os_net_freestanding" ())
     ("os_net_timed" ("os_net_abi" "crypto" "result"))
     ("os_net_hal_link" ("os_sys" "os_net_abi" "os_access" "os_hal_types" "os_hal_core" "os_net_l2l3" "os_net_core_state" "os_net_core" "os_net_core_v2" "os_net_core_ifc" "os_net_core_t1" "os_net_native_core" "os_fs_store" "os_fs_core" "result"))

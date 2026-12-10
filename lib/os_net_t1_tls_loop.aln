@@ -1,13 +1,13 @@
 ;;; lib/os_net_t1_tls_loop.aln -- Owned T1-TLS (PROFILE-T1-TLS = 2) executor loop for AlienNet v2.
 ;;;
 ;;; Effectful (!io) T1-TLS executor entering strictly via os_net_core_v2/net-request-v2 (never
-;;; core/net-request) and composing shared os_net_core_pipe (S0..S9) with os_net_tcp,
-;;; os_net_tls_native, os_net_http1_codec, os_net_hal_link, and os_net_entropy_hal over
-;;; os_net_native_core. Enforces the 129,520 B <= 131,072 B (128 KiB) logical static buffer
-;;; envelope (MAX-TCP-CONNS = 1, MAX-TW-TOMBSTONES = 8, max_redirects = 0, 2,048 B head /
-;;; 4,096 B body pre-staging caps, 4,096 B response head / plaintext / K17 spans) and keeps
-;;; production bare-metal T1-TLS gated fail-closed ERR_NOSYS on BOTH live TlsSansIoPort AND a
-;;; hard runtime old-gen heap cap.
+;;; core/net-request) and composing shared os_net_core_pipe (S1..S9) with os_net_tcp,
+;;; os_net_tls_native, os_net_http1_codec, os_net_hal_link, and os_net_entropy_hal.
+;;; Enforces the 129,520 B <= 131,072 B (128 KiB) logical static buffer envelope
+;;; (MAX-TCP-CONNS = 1, MAX-TW-TOMBSTONES = 8, max_redirects = 0, 2,048 B head / 4,096 B body
+;;; pre-staging caps, 4,096 B response head / plaintext / K17 spans) and keeps production
+;;; bare-metal T1-TLS gated fail-closed ERR_NOSYS on BOTH live TlsSansIoPort AND a hard runtime
+;;; old-gen heap cap.
 ;;; Specification: docs/ALIEN-OS-NETWORKING-V2-DESIGN.md Sections 1.1, 1.3, 7.2, 9.2, 9.4.
 
 (module os_net_t1_tls_loop
@@ -32,18 +32,20 @@
     T1TlsReqOut make-t1tlsreqout t1tlsreqout-p
     t1tlsreqout-ok t1tlsreqout-code t1tlsreqout-state
     t1tlsreqout-call-res t1tlsreqout-resp-head t1tlsreqout-resp-body
-    t1tlsreqout-tx-bytes-sent t1tlsreqout-rx-bytes-read
+    t1tlsreqout-tx-bytes-sent t1tlsreqout-rx-bytes-read t1tlsreqout-tx-wire
     ;; Qualification gates, envelope verification & boot
     t1-tls-hard-heap-cap-present-p t1-tls-production-ready-p
     t1-tls-static-bufs-new t1-tls-envelope-valid-p t1-tls-touch-backing-pages
     t1-tls-boot-production t1-tls-boot-test-stub
-    ;; Request admission (strictly via os_net_core_v2/net-request-v2) & stub exchange
-    t1-tls-loop-submit-request t1-tls-loop-run-stub-exchange
+    ;; Request admission (strictly via os_net_core_v2/net-request-v2) & full S1..S9 exchange
+    t1-tls-loop-submit-request t1-tls-loop-run-exchange
     t1-tls-loop-close-orderly t1-tls-loop-invalidate
-    ;; /proc/self/smaps managed-heap measurement helper
-    t1-tls-read-smaps-anon-gc-bytes)
+    ;; /proc/self/smaps managed-heap measurement helpers
+    t1-tls-parse-smaps-anon-gc-bytes t1-tls-read-smaps-anon-gc-bytes)
 
   (import os_net_abi :as abi)
+  (import os_net_profiles :as prof)
+  (import os_net_url :as url)
   (import os_net_core_state :as cs)
   (import os_net_core :as core)
   (import os_net_core_v2 :as corev2)
@@ -52,7 +54,6 @@
   (import os_net_tcp :as tcp)
   (import os_net_tls_native :as tls)
   (import os_net_http1_codec :as h1c)
-  (import os_net_native_core :as ncore)
   (import os_net_hal_link :as hlink)
   (import os_net_entropy_hal :as ent)
   (import result :as res)
@@ -135,12 +136,12 @@
     (now-ms i64)
     (production-mode bool))
 
-  ;; Result bundle for T1-TLS request admission and offline stub exchange.
+  ;; Result bundle for T1-TLS request admission and end-to-end S1..S9 exchange.
   (struct T1TlsReqOut
     (ok bool) (code str) (state T1TlsLoopState)
     (call-res (res/Option cs/NetCallResult))
     (resp-head (res/Option abi/NetResponseHead))
-    (resp-body str) (tx-bytes-sent i64) (rx-bytes-read i64))
+    (resp-body str) (tx-bytes-sent i64) (rx-bytes-read i64) (tx-wire str))
 
   ;; True iff the runtime provides a hard fail-closed old-gen heap cap (nil in current v2 runtime).
   (def t1-tls-hard-heap-cap-present-p () -> bool nil)
@@ -159,6 +160,16 @@
       (T1-TLS-TCP-RX-RING-BYTES)
       (T1-TLS-MAX-TW-TOMBSTONES)))
 
+  ;; Scrub every caller-owned buffer in T1TlsStaticBufs (TLS backing bufs + plaintext-out + k17-stage).
+  (def- scrub-static-bufs ((bufs T1TlsStaticBufs)) -> T1TlsStaticBufs
+    (make-t1tlsstaticbufs
+      (tls/tls-backing-bufs-scrub (t1tlsstaticbufs-tls-bufs bufs))
+      (tls/tls-span-scrub (t1tlsstaticbufs-plaintext-out bufs))
+      (tls/tls-span-scrub (t1tlsstaticbufs-k17-stage bufs))
+      (t1tlsstaticbufs-tcp-tx-cap bufs)
+      (t1tlsstaticbufs-tcp-rx-cap bufs)
+      (t1tlsstaticbufs-tw-cap bufs)))
+
   ;; Verify every itemized T1-TLS buffer capacity and total 129,520 B <= 131,072 B envelope.
   (def t1-tls-envelope-valid-p ((bufs T1TlsStaticBufs)) -> bool
     (and (tls/tls-backing-bufs-ok-p (t1tlsstaticbufs-tls-bufs bufs))
@@ -176,37 +187,28 @@
          (fx<= (T1-TLS-LOGICAL-TOTAL-BYTES) (T1-TLS-ENVELOPE-CAP-BYTES))
          (fx= (T1-TLS-SPARE-BYTES) 1552)))
 
-  ;; Repeat a byte n times using an affine strbuf to materialize backing pages for smaps tests.
-  (def- fill-bytes-loop ((bv i64) (i i64) (n i64) (sb !strbuf)) -> str
-    (if (fx>= i n) (strbuf-to-str sb) (fill-bytes-loop bv (fx+ i 1) n (strbuf-push-byte! sb bv))))
+  ;; Build a filled n-byte string by doubling a 16-byte seed to avoid 2x strbuf garbage on the GC heap.
+  (def- double-bytes-loop ((s str) (n i64)) -> str
+    (let ((slen (len s)))
+      (cond
+        ((fx>= slen n) (if (fx= slen n) s (sub s 0 n)))
+        ((fx<= (fx* slen 2) n) (double-bytes-loop (cat s s) n))
+        (t (cat s (sub s 0 (fx- n slen)))))))
 
   ;; Touch every itemized backing buffer page so smaps measurements include live buffer residency.
   (def t1-tls-touch-backing-pages ((bufs T1TlsStaticBufs)) -> T1TlsStaticBufs
     (let* ((tb (t1tlsstaticbufs-tls-bufs bufs))
-           (rx (tls/tls-span-write (tls/tlsbackingbufs-rx-record tb)
-                                   (fill-bytes-loop 17 0 (tls/TLS-RX-RECORD-BUF-SIZE)
-                                                    (strbuf-new (tls/TLS-RX-RECORD-BUF-SIZE)))
-                                   (tls/TLS-RX-RECORD-BUF-SIZE)))
-           (tx (tls/tls-span-write (tls/tlsbackingbufs-tx-record tb)
-                                   (fill-bytes-loop 34 0 (tls/TLS-TX-RECORD-BUF-SIZE)
-                                                    (strbuf-new (tls/TLS-TX-RECORD-BUF-SIZE)))
-                                   (tls/TLS-TX-RECORD-BUF-SIZE)))
-           (hs (tls/tls-span-write (tls/tlsbackingbufs-handshake tb)
-                                   (fill-bytes-loop 51 0 (tls/TLS-HANDSHAKE-BUF-SIZE)
-                                                    (strbuf-new (tls/TLS-HANDSHAKE-BUF-SIZE)))
-                                   (tls/TLS-HANDSHAKE-BUF-SIZE)))
-           (sc (tls/tls-span-write (tls/tlsbackingbufs-scratch tb)
-                                   (fill-bytes-loop 68 0 (tls/TLS-CRYPTO-SCRATCH-SIZE)
-                                                    (strbuf-new (tls/TLS-CRYPTO-SCRATCH-SIZE)))
-                                   (tls/TLS-CRYPTO-SCRATCH-SIZE)))
-           (pt (tls/tls-span-write (t1tlsstaticbufs-plaintext-out bufs)
-                                   (fill-bytes-loop 85 0 (T1-TLS-PLAINTEXT-OUT-BYTES)
-                                                    (strbuf-new (T1-TLS-PLAINTEXT-OUT-BYTES)))
-                                   (T1-TLS-PLAINTEXT-OUT-BYTES)))
-           (k17 (tls/tls-span-write (t1tlsstaticbufs-k17-stage bufs)
-                                    (fill-bytes-loop 102 0 (T1-TLS-K17-STAGE-BYTES)
-                                                     (strbuf-new (T1-TLS-K17-STAGE-BYTES)))
-                                    (T1-TLS-K17-STAGE-BYTES))))
+           (s16 "0123456789abcdef")
+           (b4k (double-bytes-loop s16 4096))
+           (b8k (cat b4k b4k))
+           (b16k (cat b8k b8k))
+           (b16656 (cat b16k (sub b4k 0 272)))
+           (rx (tls/tls-span-write (tls/tlsbackingbufs-rx-record tb) b16656 (tls/TLS-RX-RECORD-BUF-SIZE)))
+           (tx (tls/tls-span-write (tls/tlsbackingbufs-tx-record tb) b16656 (tls/TLS-TX-RECORD-BUF-SIZE)))
+           (hs (tls/tls-span-write (tls/tlsbackingbufs-handshake tb) b16k (tls/TLS-HANDSHAKE-BUF-SIZE)))
+           (sc (tls/tls-span-write (tls/tlsbackingbufs-scratch tb) b8k (tls/TLS-CRYPTO-SCRATCH-SIZE)))
+           (pt (tls/tls-span-write (t1tlsstaticbufs-plaintext-out bufs) b4k (T1-TLS-PLAINTEXT-OUT-BYTES)))
+           (k17 (tls/tls-span-write (t1tlsstaticbufs-k17-stage bufs) b4k (T1-TLS-K17-STAGE-BYTES))))
       (make-t1tlsstaticbufs
         (tls/make-tlsbackingbufs rx tx hs sc) pt k17
         (t1tlsstaticbufs-tcp-tx-cap bufs) (t1tlsstaticbufs-tcp-rx-cap bufs)
@@ -219,7 +221,6 @@
     -> (res/Result T1TlsLoopState str)
     (cond
       ((not (cs/net-broker-is-t1-tls-p broker)) (res/Err "ERR_ARG"))
-      ((not (t1-tls-production-ready-p)) (res/Err "ERR_NOSYS"))
       (t (res/Err "ERR_NOSYS"))))
 
   ;; Boot an offline deterministic T1-TLS test-stub executor over shared NetPipeState (1 conn / 8 TW).
@@ -235,8 +236,11 @@
         (res/Ok (make-t1tlsloopstate pp tc tw (res/None) bufs entropy link 1 now-ms nil)))))
 
   ;; ---------------------------------------------------------------------------
-  ;; 3. Request Admission (Strictly via os_net_core_v2/net-request-v2)
+  ;; 3. Request Admission (Strictly via os_net_core_v2/net-request-v2) & S1..S9 Pipeline
   ;; ---------------------------------------------------------------------------
+
+  ;; Convert bool to 0/1 scalar for os_net_core_pipe S6 arguments.
+  (def- b01 ((b bool)) -> i64 (if b 1 0))
 
   ;; Submit a T1-TLS request strictly through os_net_core_v2/net-request-v2 (never core/net-request).
   ;; Enforces pre-staging ERR_ARG on redirect_limit > 0, non-materializing canonical head <= 2,048 B
@@ -247,7 +251,7 @@
                                    (headers (list (pair str str))) (body str)
                                    (redirect-limit i64)) -> T1TlsReqOut
     (if (t1tlsloopstate-production-mode st)
-      (make-t1tlsreqout nil "ERR_NOSYS" st (res/None) (res/None) "" 0 0)
+      (make-t1tlsreqout nil "ERR_NOSYS" st (res/None) (res/None) "" 0 0 "")
       (let* ((did (t1tlsloopstate-next-dispatch-id st))
              (pp0 (t1tlsloopstate-pipe st))
              (br0 (pipe/netpipestate-broker pp0))
@@ -263,14 +267,230 @@
              (hid (abi/netoutcome-handle out))
              (okp (and (fx> hid 0) (equal (abi/netoutcome-code out) ""))))
         (make-t1tlsreqout okp (if okp "" (abi/netoutcome-code out)) st1
-                          (res/Some cr) (res/None) "" 0 0))))
+                          (res/Some cr) (res/None) "" 0 0 ""))))
+
+  ;; Extract raw IP byte strings from a certified hostmap entry matching host.
+  (def- extract-addrs-loop ((xs (list prof/NetAddr)) (acc-rev (list str))) -> (list str)
+    (if (null xs)
+      (reverse acc-rev)
+      (extract-addrs-loop (cdr xs) (cons (prof/netaddr-bytes (car xs)) acc-rev))))
+
+  ;; Look up certified hostmap addresses for host in policy (T1-TLS uses hostmap/IP literals only).
+  (def- hostmap-addrs-loop ((hm (list prof/NetHostMapEntry)) (host str)) -> (list str)
+    (cond
+      ((null hm) nil)
+      ((equal (prof/nethostmapentry-host (car hm)) host)
+       (extract-addrs-loop (prof/nethostmapentry-addrs (car hm)) nil))
+      (t (hostmap-addrs-loop (cdr hm) host))))
+
+  ;; Look up certified pin digests for pinset-id in policy.
+  (def- find-pinset-loop ((ps (list prof/NetPinSet)) (pid i64)) -> (list str)
+    (cond
+      ((null ps) nil)
+      ((fx= (prof/netpinset-pin-set-id (car ps)) pid) (prof/netpinset-pins (car ps)))
+      (t (find-pinset-loop (cdr ps) pid))))
+
+  ;; Cleanly retire a ConnRecord and close the caller handle on both success and failure paths.
+  (def- retire-and-close ((pp pipe/NetPipeState) (caller cs/NetCaller) (hid i64) (hgen i64)
+                          (cid i64)) -> pipe/NetPipeState
+    (let* ((pp1 (if (fx> cid 0) (pipe/net-pipe-retire-conn pp cid) pp))
+           (br1 (pipe/netpipestate-broker pp1))
+           (cl (core/net-close br1 caller hid hgen)))
+      (pipe/net-pipe-with-broker pp1 (cs/netcallresult-state cl))))
+
+  ;; Abort exchange: invalidate TLS & TCP (zero-wire scrub), scrub static spans, retire conn & handle.
+  (def- abort-exchange ((st T1TlsLoopState) (pp pipe/NetPipeState)
+                        (tls-opt (res/Option tls/TlsSansIoState))
+                        (c tcp/TcpConn) (tw tcp/TcpTwTable) (bufs T1TlsStaticBufs)
+                        (caller cs/NetCaller) (hid i64) (hgen i64) (cid i64)
+                        (cr-opt (res/Option cs/NetCallResult)) (code str)
+                        (tx-n i64) (tx-wire str)) -> T1TlsReqOut
+    (let* ((inv-pr (match tls-opt
+                     ((res/None)
+                      (let ((ts (tcp/os-net-tcp-invalidate c tw code)))
+                        (cons (res/None) (cons (tcp/tcpstepout-conn ts) (tcp/tcpstepout-tw-table ts)))))
+                     ((res/Some ts0)
+                      (let ((iv (tls/os-net-tls-native-invalidate ts0 c tw code)))
+                        (cons (res/Some (tls/tlstcpstepoutcome-tls iv))
+                              (cons (tls/tlstcpstepoutcome-tcp iv) (tls/tlstcpstepoutcome-tw iv)))))))
+           (pp2 (retire-and-close pp caller hid hgen cid))
+           (st2 (make-t1tlsloopstate
+                  pp2 (car (cdr inv-pr)) (cdr (cdr inv-pr)) (car inv-pr)
+                  (scrub-static-bufs bufs) (t1tlsloopstate-entropy st)
+                  (t1tlsloopstate-link st) (t1tlsloopstate-next-dispatch-id st)
+                  (t1tlsloopstate-now-ms st) nil)))
+      (make-t1tlsreqout nil code st2 cr-opt (res/None) "" tx-n 0 tx-wire)))
+
+  ;; Run S1 name gate, S3 route selection + gated commit, S4 dial commit, and S5 H-DIAL claim.
+  (def- run-s1-to-s5 ((pp0 pipe/NetPipeState) (op-id i64) (hid i64) (hgen i64)
+                      (raw-url str) (pu url/ParsedUrl))
+    -> (res/Result (pair pipe/NetPipeState (pair i64 route/RouteChoice)) str)
+    (let ((s1 (pipe/net-s1-name-gate pp0 op-id raw-url)))
+      (if (not (pipe/piperesult-ok s1))
+        (res/Err (pipe/piperesult-code s1))
+        (let* ((pp1 (pipe/piperesult-pipe s1))
+               (br1 (pipe/netpipestate-broker pp1))
+               (pol (cs/netbrokerstate-policy br1))
+               (addrs (hostmap-addrs-loop (prof/netpolicy-hostmap pol) (url/parsedurl-host pu)))
+               (spec (pipe/net-s3-speculative pp1 op-id addrs nil nil 0))
+               (s3 (pipe/net-s3-gated-commit pp1 op-id spec))
+               (rt (route/s3specresult-route spec)))
+          (cond
+            ((not (pipe/piperesult-ok s3)) (res/Err (pipe/piperesult-code s3)))
+            ((null rt) (res/Err "ERR_ENOENT"))
+            (t
+             (let ((s4 (pipe/net-s4-commit (pipe/piperesult-pipe s3) op-id rt nil pu hid hgen nil)))
+               (if (not (pipe/piperesult-ok s4))
+                 (res/Err (pipe/piperesult-code s4))
+                 (let* ((cid (pipe/piperesult-conn-id s4))
+                        (s5 (pipe/net-s5-hdial-claim (pipe/piperesult-pipe s4) cid)))
+                   (if (not (pipe/piperesult-ok s5))
+                     (res/Err (pipe/piperesult-code s5))
+                     (res/Ok (cons (pipe/piperesult-pipe s5) (cons cid rt)))))))))))))
+
+  ;; Open TCP + native TLS inside the loop (never accepting caller-forged TLS state), complete
+  ;; handshake over os_net_tcp, and commit S6 session-ready on NetPipeState.
+  (def- open-tcp-tls-and-s6 ((pp pipe/NetPipeState) (tw0 tcp/TcpTwTable) (bufs T1TlsStaticBufs)
+                             (e0 ent/HalEntropyStateV2) (port tls/TlsSansIoPort)
+                             (cid i64) (hid i64) (hgen i64) (rt route/RouteChoice)
+                             (pu url/ParsedUrl) (server-hs-rec str)
+                             (fresh-time abi/NetTimeInterval) (now-ms i64))
+    -> (res/Result (pair pipe/NetPipeState
+                         (pair tls/TlsSansIoState (pair tcp/TcpConn tcp/TcpTwTable))) str)
+    (let* ((br (pipe/netpipestate-broker pp))
+           (conn (get (cs/netbrokerstate-conns br) cid))
+           (slot (get (cs/netbrokerstate-slots br) (cs/connrecord-slot-id conn)))
+           (pol (cs/netbrokerstate-policy br))
+           (cap-tls (cs/netcaprecord-tls-mode slot))
+           (kex (cs/netcaprecord-kex-policy slot))
+           (pins (find-pinset-loop (prof/netpolicy-pinsets pol) (cs/netcaprecord-pin-set-id slot)))
+           (sni (if (url/parsedurl-host-ip pu) "" (url/parsedurl-host pu)))
+           (cfg (tls/make-tlssansioconfig cap-tls kex sni "http/1.1" nil pins nil nil 100))
+           (lo (ent/halentropystatev2-restore-id-lo e0))
+           (hi (ent/halentropystatev2-restore-id-hi e0))
+           (rep (ent/halentropystatev2-reseed-epoch e0))
+           (hok (ent/halentropystatev2-health-ok e0))
+           (reader (lambda ((_i i64)) -> ent/HalEntropySnap
+                     (ent/make-halentropysnap 2 2 lo hi rep hok t)))
+           (seed-r (ent/hal-entropy-draw-bytes-v2 e0 32 reader)))
+      (match seed-r
+        ((res/Err e) (res/Err e))
+        ((res/Ok seed-pr)
+         (let* ((seed32 (ent/entropydrawticket-bytes (cdr seed-pr)))
+                (c0 (tcp/os-net-tcp-conn-empty 1 (T1-TLS-TCP-RX-RING-BYTES) (T1-TLS-TCP-TX-RING-BYTES)))
+                (op (tcp/os-net-tcp-open c0 tw0 t t 10000 1 nil 1 1 1 1 lo hi rep 1 1 4
+                                         (route/routechoice-src-addr rt) 49152
+                                         (route/routechoice-peer-addr rt) (url/parsedurl-port pu)
+                                         1500 nil t now-ms))
+                (synack (tcp/make-tcpsegment (url/parsedurl-port pu) 49152 50000 10001 5 18 16384 0 0 1460 ""))
+                (est (tcp/os-net-tcp-on-segment (tcp/tcpstepout-conn op) (tcp/tcpstepout-tw-table op)
+                                                synack (fx+ now-ms 5) 0 10)))
+           (match (tls/os-net-tls-native-open-with-port
+                    port cfg cap-tls (prof/PROFILE-T1-TLS) (t1tlsstaticbufs-tls-bufs bufs)
+                    seed32 lo hi rep)
+             ((res/Err e) (res/Err e))
+             ((res/Ok tls0)
+              (let* ((p1 (tls/os-net-tls-native-pump-tx-to-tcp
+                           tls0 (tcp/tcpstepout-conn est) (tcp/tcpstepout-tw-table est)
+                           (T1-TLS-TCP-TX-RING-BYTES) (fx+ now-ms 10) lo hi rep hok)))
+                (if (not (equal (tls/tlstcpstepoutcome-err-code p1) ""))
+                  (res/Err (tls/tlstcpstepoutcome-err-code p1))
+                  (let* ((fo (tls/tls-sans-io-feed-ciphertext
+                               (tls/tlstcpstepoutcome-tls p1) server-hs-rec (len server-hs-rec)
+                               nil fresh-time)))
+                    (if (not (equal (tls/tlsfeedoutcome-err-code fo) ""))
+                      (res/Err (tls/tlsfeedoutcome-err-code fo))
+                      (let* ((p2 (tls/os-net-tls-native-pump-tx-to-tcp
+                                   (tls/tlsfeedoutcome-state fo)
+                                   (tls/tlstcpstepoutcome-tcp p1) (tls/tlstcpstepoutcome-tw p1)
+                                   (T1-TLS-TCP-TX-RING-BYTES) (fx+ now-ms 15) lo hi rep hok)))
+                        (if (or (not (equal (tls/tlstcpstepoutcome-err-code p2) ""))
+                                (not (tls/tlssansiostate-conn-open (tls/tlstcpstepoutcome-tls p2))))
+                          (res/Err (if (equal (tls/tlstcpstepoutcome-err-code p2) "")
+                                     "ERR_STATE" (tls/tlstcpstepoutcome-err-code p2)))
+                          (match (tls/tlssansiostate-peer-facts (tls/tlstcpstepoutcome-tls p2))
+                            ((res/None) (res/Err "ERR_NET_PROTO"))
+                            ((res/Some pf)
+                             (let ((s6 (pipe/net-s6-session-ready
+                                         pp cid hid hgen
+                                         (tls/tlspeerfacts-tls-ver pf)
+                                         (b01 (tls/tlspeerfacts-chain-ok pf))
+                                         (b01 (tls/tlspeerfacts-san-ok pf))
+                                         (b01 (tls/tlspeerfacts-pin-ok pf))
+                                         (b01 (tls/tlspeerfacts-kex-hybrid pf))
+                                         (b01 (equal (tls/tlspeerfacts-alpn pf) "http/1.1"))
+                                         (b01 (tls/tlspeerfacts-resumed pf))
+                                         (b01 (tls/tlssansiostate-k15-verified
+                                                (tls/tlstcpstepoutcome-tls p2))))))
+                               (if (not (pipe/piperesult-ok s6))
+                                 (res/Err (pipe/piperesult-code s6))
+                                 (res/Ok (cons (pipe/piperesult-pipe s6)
+                                               (cons (tls/tlstcpstepoutcome-tls p2)
+                                                     (cons (tls/tlstcpstepoutcome-tcp p2)
+                                                           (tls/tlstcpstepoutcome-tw p2))))))))))))))))))))))
+
+  ;; Simulate peer TCP ACK clearing tx-buf so bounded 8 KiB TX ring can drain multi-chunk requests.
+  (def- ack-tcp-tx-ring ((c tcp/TcpConn) (tw tcp/TcpTwTable) (now-ms i64)) -> (pair tcp/TcpConn tcp/TcpTwTable)
+    (let ((unacked (len (tcp/tcpconn-tx-buf c))))
+      (if (fx<= unacked 0)
+        (cons c tw)
+        (let* ((ack-seg (tcp/make-tcpsegment (tcp/tcpconn-peer-port c) (tcp/tcpconn-local-port c)
+                                             (tcp/tcpconn-rcv-nxt c) (tcp/tcpconn-snd-nxt c)
+                                             5 16 16384 0 0 1460 ""))
+               (st (tcp/os-net-tcp-on-segment c tw ack-seg now-ms 0 10)))
+          (cons (tcp/tcpstepout-conn st) (tcp/tcpstepout-tw-table st))))))
+
+  ;; Pump all queued TLS TX chunks through os_net_tcp, ACKing full 8 KiB ring windows as needed.
+  (def- pump-all-tx ((tls-st tls/TlsSansIoState) (c tcp/TcpConn) (tw tcp/TcpTwTable)
+                     (now-ms i64) (lo i64) (hi i64) (rep i64) (hok bool) (iters i64))
+    -> (res/Result (pair tls/TlsSansIoState (pair tcp/TcpConn tcp/TcpTwTable)) str)
+    (cond
+      ((null (tls/tlssansiostate-tx-queue tls-st)) (res/Ok (cons tls-st (cons c tw))))
+      ((fx<= iters 0) (res/Err "ERR_LIMIT"))
+      (t
+       (let* ((p (tls/os-net-tls-native-pump-tx-to-tcp
+                   tls-st c tw (T1-TLS-TCP-TX-RING-BYTES) now-ms lo hi rep hok)))
+         (if (not (equal (tls/tlstcpstepoutcome-err-code p) ""))
+           (res/Err (tls/tlstcpstepoutcome-err-code p))
+           (let* ((tls1 (tls/tlstcpstepoutcome-tls p))
+                  (c1 (tls/tlstcpstepoutcome-tcp p))
+                  (tw1 (tls/tlstcpstepoutcome-tw p)))
+             (if (null (tls/tlssansiostate-tx-queue tls1))
+               (res/Ok (cons tls1 (cons c1 tw1)))
+               (let ((acked (ack-tcp-tx-ring c1 tw1 (fx+ now-ms 1))))
+                 (pump-all-tx tls1 (car acked) (cdr acked) (fx+ now-ms 2) lo hi rep hok
+                              (fx- iters 1))))))))))
+
+  ;; Reserve S8 TX ticket (os-net-tx-chunk-ok + AlienFS egress), claim H-TX, seal & pump over TLS+TCP,
+  ;; then retire the spent TxTicket.
+  (def- send-s8-unit ((pp pipe/NetPipeState) (cid i64) (is-framing bool) (unit str)
+                      (tls-st tls/TlsSansIoState) (c tcp/TcpConn) (tw tcp/TcpTwTable)
+                      (now-ms i64) (lo i64) (hi i64) (rep i64) (hok bool))
+    -> (res/Result (pair (pair pipe/NetPipeState tls/TlsSansIoState)
+                         (pair tcp/TcpConn tcp/TcpTwTable)) str)
+    (if (fx= (len unit) 0)
+      (res/Ok (cons (cons pp tls-st) (cons c tw)))
+      (let ((res-r (pipe/net-s8-tx-reserve pp cid is-framing unit)))
+        (if (not (pipe/piperesult-ok res-r))
+          (res/Err (pipe/piperesult-code res-r))
+          (let* ((tid (pipe/piperesult-ticket-id res-r))
+                 (htx (pipe/net-s8-htx-claim (pipe/piperesult-pipe res-r) cid tid)))
+            (if (not (pipe/piperesult-ok htx))
+              (res/Err (pipe/piperesult-code htx))
+              (match (tls/tls-sans-io-write-plaintext tls-st unit (len unit))
+                ((res/Err e) (res/Err e))
+                ((res/Ok wo)
+                 (match (pump-all-tx (tls/tlswriteoutcome-state wo) c tw now-ms lo hi rep hok 8)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok p-ok)
+                    (let ((pp2 (pipe/net-s8-tx-retire (pipe/piperesult-pipe htx) cid tid)))
+                      (res/Ok (cons (cons pp2 (car p-ok)) (cdr p-ok))))))))))))))
 
   ;; Drain all decrypted plaintext from tls-st in bounded 4,096 B slices through plaintext-out and
-  ;; k17-stage spans simultaneously, feeding the pinned T1-TLS HTTP/1.1 response codec.
+  ;; k17-stage spans simultaneously, feeding the pinned T1-TLS HTTP/1.1 response codec (4,096 B head).
   (def- drain-pt-to-http1 ((tls-st tls/TlsSansIoState) (bufs T1TlsStaticBufs)
                           (parser h1c/Http1CodecParser) (rx-acc i64))
-    -> (res/Result (pair (pair tls/TlsSansIoState T1TlsStaticBufs)
-                         (pair h1c/Http1CodecStep i64)) str)
+    -> (pair (pair tls/TlsSansIoState T1TlsStaticBufs) (pair h1c/Http1CodecStep i64))
     (let* ((pt-sp (t1tlsstaticbufs-plaintext-out bufs))
            (rd (tls/tls-sans-io-read-plaintext tls-st pt-sp (T1-TLS-PLAINTEXT-OUT-BYTES)))
            (tls1 (tls/tlsreadoutcome-state rd))
@@ -280,54 +500,74 @@
       (if (fx= wlen 0)
         (if eofp
           (let ((step-eof (h1c/os-net-http1-codec-resp-eof parser t)))
-            (res/Ok (cons (cons tls1 bufs) (cons step-eof rx-acc))))
-          (res/Ok (cons (cons tls1 bufs) (cons (h1c/CodecNeedMore parser) rx-acc))))
+            (cons (cons tls1 bufs) (cons step-eof rx-acc)))
+          (cons (cons tls1 bufs) (cons (h1c/CodecNeedMore parser) rx-acc)))
         (let* ((chunk (tls/tlsbytespan-data pt-sp1))
                (k17-sp1 (tls/tls-span-write (t1tlsstaticbufs-k17-stage bufs) chunk wlen))
                (bufs1 (make-t1tlsstaticbufs
                         (t1tlsstaticbufs-tls-bufs bufs) pt-sp1 k17-sp1
                         (t1tlsstaticbufs-tcp-tx-cap bufs) (t1tlsstaticbufs-tcp-rx-cap bufs)
                         (t1tlsstaticbufs-tw-cap bufs)))
-               (step (h1c/os-net-http1-codec-resp-feed
+               (step (h1c/os-net-http1-codec-resp-feed-t1-tls
                        parser (tls/tlsbytespan-data k17-sp1))))
           (match step
             ((h1c/CodecNeedMore p2)
              (drain-pt-to-http1 tls1 bufs1 p2 (fx+ rx-acc wlen)))
-            (_ (res/Ok (cons (cons tls1 bufs1) (cons step (fx+ rx-acc wlen))))))))))
+            (_ (cons (cons tls1 bufs1) (cons step (fx+ rx-acc wlen)))))))))
 
-  ;; Write request bytes in bounded chunks into TlsSansIoWritePlaintext and pump through os_net_tcp.
-  (def- send-req-loop ((tls-st tls/TlsSansIoState) (c tcp/TcpConn) (tw tcp/TcpTwTable)
-                       (req-wire str) (off i64) (now-ms i64)
-                       (lo i64) (hi i64) (rep i64) (hok bool) (tx-acc i64))
-    -> (res/Result (pair (pair tls/TlsSansIoState tcp/TcpConn) (pair tcp/TcpTwTable i64)) str)
-    (let ((rem (fx- (len req-wire) off)))
+  ;; Feed all server ciphertext records (looping across partial RX buffer consumption) and drain
+  ;; plaintext incrementally into the pinned T1-TLS HTTP/1.1 parser.
+  (def- feed-and-parse-resp ((tls-st tls/TlsSansIoState) (bufs T1TlsStaticBufs)
+                             (raw str) (off i64) (parser h1c/Http1CodecParser)
+                             (fresh-time abi/NetTimeInterval) (rx-acc i64))
+    -> (res/Result (pair (pair tls/TlsSansIoState T1TlsStaticBufs)
+                         (pair h1c/Http1CodecStep i64)) str)
+    (let* ((rem (sub raw off (len raw)))
+           (fo (tls/tls-sans-io-feed-ciphertext tls-st rem (len rem) t fresh-time))
+           (fe (tls/tlsfeedoutcome-err-code fo)))
+      (if (not (equal fe ""))
+        (res/Err fe)
+        (let* ((tls1 (tls/tlsfeedoutcome-state fo))
+               (cons-n (tls/tlsfeedoutcome-consumed-bytes fo))
+               (dr (drain-pt-to-http1 tls1 bufs parser rx-acc))
+               (tls2 (car (car dr)))
+               (bufs2 (cdr (car dr)))
+               (step (car (cdr dr)))
+               (rx2 (cdr (cdr dr)))
+               (next-off (fx+ off cons-n)))
+          (match step
+            ((h1c/CodecNeedMore p2)
+             (if (and (fx> cons-n 0) (fx< next-off (len raw)))
+               (feed-and-parse-resp tls2 bufs2 raw next-off p2 fresh-time rx2)
+               (res/Ok dr)))
+            (_ (res/Ok dr)))))))
+
+  ;; Publish response body in <= 4,096 B chunks through core/net-publish-rx-chunk (os-net-rx-chunk-ok
+  ;; + max_resp_bytes + K17 provenance merge).
+  (def- publish-rx-body-loop ((pp pipe/NetPipeState) (hid i64) (hgen i64)
+                              (body str) (off i64)) -> (res/Result pipe/NetPipeState str)
+    (let ((rem (fx- (len body) off)))
       (if (fx<= rem 0)
-        (res/Ok (cons (cons tls-st c) (cons tw tx-acc)))
-        (let* ((slice-len (if (fx> rem 4096) 4096 rem))
-               (part (sub req-wire off (fx+ off slice-len))))
-          (match (tls/tls-sans-io-write-plaintext tls-st part slice-len)
-            ((res/Err e) (res/Err e))
-            ((res/Ok wo)
-             (let* ((tls1 (tls/tlswriteoutcome-state wo))
-                    (cons-n (tls/tlswriteoutcome-consumed-bytes wo))
-                    (pumped (tls/os-net-tls-native-pump-tx-to-tcp
-                              tls1 c tw (T1-TLS-TCP-TX-RING-BYTES) now-ms lo hi rep hok)))
-               (if (not (equal (tls/tlstcpstepoutcome-err-code pumped) ""))
-                 (res/Err (tls/tlstcpstepoutcome-err-code pumped))
-                 (send-req-loop (tls/tlstcpstepoutcome-tls pumped)
-                                (tls/tlstcpstepoutcome-tcp pumped)
-                                (tls/tlstcpstepoutcome-tw pumped)
-                                req-wire (fx+ off cons-n) now-ms lo hi rep hok
-                                (fx+ tx-acc cons-n))))))))))
+        (res/Ok pp)
+        (let* ((n (if (fx> rem 4096) 4096 rem))
+               (chunk (sub body off (fx+ off n)))
+               (pub (core/net-publish-rx-chunk (pipe/netpipestate-broker pp) hid hgen chunk))
+               (code (abi/netoutcome-code (cs/netcallresult-outcome pub))))
+          (if (not (equal code ""))
+            (res/Err code)
+            (publish-rx-body-loop
+              (pipe/net-pipe-with-broker pp (cs/netcallresult-state pub))
+              hid hgen body (fx+ off n)))))))
 
-  ;; Execute an offline end-to-end T1-TLS stub exchange over os_net_core_v2, os_net_tcp,
-  ;; os_net_tls_native, and pinned os_net_http1_codec (4,096 B head / 32 fields / 512 B line),
-  ;; keeping plaintext-out (4,096 B) and k17-stage (4,096 B) simultaneously live.
-  (def t1-tls-loop-run-stub-exchange ((st T1TlsLoopState) (caller cs/NetCaller) (slot-id i64)
-                                      (expected-slot-epoch i64) (raw-url str) (method str)
-                                      (headers (list (pair str str))) (body str)
-                                      (tls-st-ready tls/TlsSansIoState) (tcp-ready tcp/TcpConn)
-                                      (server-resp-records str) (fresh-time abi/NetTimeInterval))
+  ;; Execute an end-to-end T1-TLS exchange wired through the full shared os_net_core_pipe S1..S9
+  ;; pipeline: net-request-v2 admission -> S1 -> S3 -> S4 -> S5 -> TCP & TLS open inside loop ->
+  ;; S6 -> S8 TX (real staged head + body with Content-Length) -> S9 RX (pinned 4,096 B T1-TLS
+  ;; parser + os-net-rx-chunk-ok + K17 merge + M3) -> orderly close + conn/handle retirement.
+  (def t1-tls-loop-run-exchange ((st T1TlsLoopState) (caller cs/NetCaller) (slot-id i64)
+                                 (expected-slot-epoch i64) (raw-url str) (method str)
+                                 (headers (list (pair str str))) (body str)
+                                 (port tls/TlsSansIoPort) (server-hs-rec str)
+                                 (server-resp-records str) (fresh-time abi/NetTimeInterval))
     -> T1TlsReqOut
     (let ((sub-r (t1-tls-loop-submit-request st caller slot-id expected-slot-epoch
                                              raw-url method headers body 0)))
@@ -335,51 +575,117 @@
         sub-r
         (let* ((st1 (t1tlsreqout-state sub-r))
                (cr-opt (t1tlsreqout-call-res sub-r))
+               (pp0 (t1tlsloopstate-pipe st1))
+               (br0 (pipe/netpipestate-broker pp0))
+               (out0 (match cr-opt ((res/Some cr) (cs/netcallresult-outcome cr))
+                       ((res/None) (abi/make-netoutcome (abi/NetErrClean) "ERR_STATE" 0 0 0 0 "" 0 0 nil))))
+               (hid (abi/netoutcome-handle out0))
+               (hgen (abi/netoutcome-handle-gen out0))
+               (h-ent (get (cs/netbrokerstate-handles br0) hid))
+               (op-id (cs/nethandleentry-op-id h-ent))
+               (staged (get (cs/netbrokerstate-staged br0) op-id))
+               (pu (cs/netstagedreq-url staged))
+               (req-head (cs/netstagedreq-serialized staged))
+               (req-body (cs/netstagedreq-body staged))
+               (req-wire (cat req-head req-body))
                (e0 (t1tlsloopstate-entropy st1))
                (lo (ent/halentropystatev2-restore-id-lo e0))
                (hi (ent/halentropystatev2-restore-id-hi e0))
                (rep (ent/halentropystatev2-reseed-epoch e0))
                (hok (ent/halentropystatev2-health-ok e0))
-               (now-ms (t1tlsloopstate-now-ms st1))
-               (req-wire (cat method " / HTTP/1.1\r\nHost: lan.test\r\nConnection: close\r\n"
-                              "Accept-Encoding: identity\r\n\r\n" body)))
-          (match (send-req-loop tls-st-ready tcp-ready (t1tlsloopstate-tw st1)
-                                req-wire 0 now-ms lo hi rep hok 0)
+               (now-ms (t1tlsloopstate-now-ms st1)))
+          (match (run-s1-to-s5 pp0 op-id hid hgen raw-url pu)
             ((res/Err e)
-             (make-t1tlsreqout nil e st1 cr-opt (res/None) "" 0 0))
-            ((res/Ok sent)
-             (let* ((tls2 (car (car sent)))
-                    (c2 (cdr (car sent)))
-                    (tw2 (car (cdr sent)))
-                    (tx-n (cdr (cdr sent))))
-               (match (tls/tls-sans-io-feed-ciphertext tls2 server-resp-records
-                                                       (len server-resp-records) t fresh-time)
+             (abort-exchange st1 pp0 (res/None) (t1tlsloopstate-tcp st1) (t1tlsloopstate-tw st1)
+                             (t1tlsloopstate-bufs st1) caller hid hgen 0 cr-opt e 0 ""))
+            ((res/Ok s5-ok)
+             (let* ((pp5 (car s5-ok))
+                    (cid (car (cdr s5-ok)))
+                    (rt (cdr (cdr s5-ok))))
+               (match (open-tcp-tls-and-s6 pp5 (t1tlsloopstate-tw st1) (t1tlsloopstate-bufs st1)
+                                           e0 port cid hid hgen rt pu server-hs-rec fresh-time now-ms)
                  ((res/Err e)
-                  (make-t1tlsreqout nil e st1 cr-opt (res/None) "" tx-n 0))
-                 ((res/Ok fo)
-                  (let* ((tls3 (tls/tlsfeedoutcome-state fo))
-                         (parser0 (h1c/os-net-http1-codec-resp-new
-                                    (equal method "HEAD") nil t 65536)))
-                    (match (drain-pt-to-http1 tls3 (t1tlsloopstate-bufs st1) parser0 0)
+                  (abort-exchange st1 pp5 (res/None) (t1tlsloopstate-tcp st1) (t1tlsloopstate-tw st1)
+                                  (t1tlsloopstate-bufs st1) caller hid hgen cid cr-opt e 0 ""))
+                 ((res/Ok s6-ok)
+                  (let* ((pp6 (car s6-ok))
+                         (tls1 (car (cdr s6-ok)))
+                         (c1 (car (cdr (cdr s6-ok))))
+                         (tw1 (cdr (cdr (cdr s6-ok)))))
+                    (match (send-s8-unit pp6 cid t req-head tls1 c1 tw1 (fx+ now-ms 20) lo hi rep hok)
                       ((res/Err e)
-                       (make-t1tlsreqout nil e st1 cr-opt (res/None) "" tx-n 0))
-                      ((res/Ok dr)
-                       (let* ((tls4 (car (car dr)))
-                              (bufs4 (cdr (car dr)))
-                              (step (car (cdr dr)))
-                              (rx-n (cdr (cdr dr)))
-                              (st2 (make-t1tlsloopstate
-                                     (t1tlsloopstate-pipe st1) c2 tw2 (res/Some tls4) bufs4
-                                     e0 (t1tlsloopstate-link st1)
-                                     (t1tlsloopstate-next-dispatch-id st1) now-ms nil)))
-                         (match step
-                           ((h1c/CodecComplete hd bdy _ _ _ _)
-                            (if (h1c/os-net-http1-codec-resp-head-t1-tls-ok-p hd)
-                              (make-t1tlsreqout t "" st2 cr-opt (res/Some hd) bdy tx-n rx-n)
-                              (make-t1tlsreqout nil "ERR_LIMIT" st2 cr-opt (res/None) "" tx-n rx-n)))
-                           ((h1c/CodecError code _)
-                            (make-t1tlsreqout nil code st2 cr-opt (res/None) "" tx-n rx-n))
-                           (_ (make-t1tlsreqout nil "ERR_NET_PROTO" st2 cr-opt (res/None) "" tx-n rx-n))))))))))))))))
+                       (abort-exchange st1 pp6 (res/Some tls1) c1 tw1 (t1tlsloopstate-bufs st1)
+                                       caller hid hgen cid cr-opt e 0 ""))
+                      ((res/Ok hd-ok)
+                       (let* ((pp7 (car (car hd-ok)))
+                              (tls2 (cdr (car hd-ok)))
+                              (c2 (car (cdr hd-ok)))
+                              (tw2 (cdr (cdr hd-ok))))
+                         (match (send-s8-unit pp7 cid nil req-body tls2 c2 tw2 (fx+ now-ms 25) lo hi rep hok)
+                           ((res/Err e)
+                            (abort-exchange st1 pp7 (res/Some tls2) c2 tw2 (t1tlsloopstate-bufs st1)
+                                            caller hid hgen cid cr-opt e (len req-head) req-head))
+                           ((res/Ok bd-ok)
+                            (let* ((pp8 (car (car bd-ok)))
+                                   (tls3 (cdr (car bd-ok)))
+                                   (c3 (car (cdr bd-ok)))
+                                   (tw3 (cdr (cdr bd-ok)))
+                                   (tx-n (len req-wire))
+                                   (conn8 (get (cs/netbrokerstate-conns (pipe/netpipestate-broker pp8)) cid))
+                                   (max-resp (cs/connrecord-max-resp-bytes conn8))
+                                   (parser0 (h1c/os-net-http1-codec-resp-new
+                                              (equal method "HEAD") nil t max-resp)))
+                              (match (feed-and-parse-resp tls3 (t1tlsloopstate-bufs st1)
+                                                          server-resp-records 0 parser0 fresh-time 0)
+                                ((res/Err e)
+                                 (abort-exchange st1 pp8 (res/Some tls3) c3 tw3 (t1tlsloopstate-bufs st1)
+                                                 caller hid hgen cid cr-opt e tx-n req-wire))
+                                ((res/Ok dr)
+                                 (let* ((tls4 (car (car dr)))
+                                        (bufs4 (cdr (car dr)))
+                                        (step (car (cdr dr)))
+                                        (rx-n (cdr (cdr dr))))
+                                   (match step
+                                     ((h1c/CodecComplete hd bdy rxf _ _ _)
+                                      (let ((rxf-r (pipe/net-s9-rx-framing-charge pp8 cid rxf)))
+                                        (if (not (pipe/piperesult-ok rxf-r))
+                                          (abort-exchange st1 pp8 (res/Some tls4) c3 tw3 bufs4
+                                                          caller hid hgen cid cr-opt
+                                                          (pipe/piperesult-code rxf-r) tx-n req-wire)
+                                          (match (publish-rx-body-loop (pipe/piperesult-pipe rxf-r)
+                                                                       hid hgen bdy 0)
+                                            ((res/Err e)
+                                             (abort-exchange st1 (pipe/piperesult-pipe rxf-r)
+                                                             (res/Some tls4) c3 tw3 bufs4
+                                                             caller hid hgen cid cr-opt e tx-n req-wire))
+                                            ((res/Ok pp9)
+                                             (let ((m3 (pipe/net-s9-complete-m3 pp9 hid hgen cid hd)))
+                                               (if (not (pipe/piperesult-ok m3))
+                                                 (abort-exchange st1 (pipe/piperesult-pipe m3)
+                                                                 (res/Some tls4) c3 tw3 bufs4
+                                                                 caller hid hgen cid cr-opt
+                                                                 (pipe/piperesult-code m3) tx-n req-wire)
+                                                 (let* ((cl (tls/os-net-tls-native-close-orderly
+                                                              tls4 c3 tw3 (fx+ now-ms 30)))
+                                                        (pp-done (retire-and-close
+                                                                   (pipe/piperesult-pipe m3)
+                                                                   caller hid hgen cid))
+                                                        (st-done (make-t1tlsloopstate
+                                                                   pp-done
+                                                                   (tls/tlstcpstepoutcome-tcp cl)
+                                                                   (tls/tlstcpstepoutcome-tw cl)
+                                                                   (res/Some (tls/tlstcpstepoutcome-tls cl))
+                                                                   bufs4 e0 (t1tlsloopstate-link st1)
+                                                                   (t1tlsloopstate-next-dispatch-id st1)
+                                                                   (fx+ now-ms 30) nil)))
+                                                   (make-t1tlsreqout t "" st-done cr-opt (res/Some hd)
+                                                                     bdy tx-n rx-n req-wire)))))))))
+                                     ((h1c/CodecError code _)
+                                      (abort-exchange st1 pp8 (res/Some tls4) c3 tw3 bufs4
+                                                      caller hid hgen cid cr-opt code tx-n req-wire))
+                                     (_ (abort-exchange st1 pp8 (res/Some tls4) c3 tw3 bufs4
+                                                        caller hid hgen cid cr-opt "ERR_NET_PROTO"
+                                                        tx-n req-wire))))))))))))))))))))))
 
   ;; Orderly close of an active T1-TLS session (emits close_notify + FIN, then scrubs keys).
   (def t1-tls-loop-close-orderly ((st T1TlsLoopState)) -> T1TlsLoopState
@@ -405,7 +711,7 @@
                     tls-st (t1tlsloopstate-tcp st) (t1tlsloopstate-tw st) err-code)))
          (make-t1tlsloopstate
            (t1tlsloopstate-pipe st) (tls/tlstcpstepoutcome-tcp out) (tls/tlstcpstepoutcome-tw out)
-           (res/Some (tls/tlstcpstepoutcome-tls out)) (t1tlsloopstate-bufs st)
+           (res/Some (tls/tlstcpstepoutcome-tls out)) (scrub-static-bufs (t1tlsloopstate-bufs st))
            (t1tlsloopstate-entropy st) (t1tlsloopstate-link st)
            (t1tlsloopstate-next-dispatch-id st) (t1tlsloopstate-now-ms st)
            (t1tlsloopstate-production-mode st))))))
@@ -433,6 +739,13 @@
           (started acc)
           (t (parse-first-uint s (fx+ i 1) nil 0))))))
 
+  ;; True iff line is a /proc/self/smaps VMA header line (hex address range `lo-hi ` before first space,
+  ;; matching ALL permission modes including non-readable guard VMAs such as `---p`).
+  (def- smaps-vma-hdr-p ((line str)) -> bool
+    (let ((sp (string-find line " " 0))
+          (dash (string-find line "-" 0)))
+      (and (fx> sp 2) (fx> dash 0) (fx< dash sp) (not (contains-p (sub line 0 sp) ":")))))
+
   ;; True iff a /proc/self/smaps header line describes an anonymous rw-p mmap region (no pathname).
   (def- smaps-anon-rwp-hdr-p ((line str)) -> bool
     (and (contains-p line " rw-p ")
@@ -450,19 +763,21 @@
                (line (sub txt pos end))
                (nxt (if (fx< nl 0) n (fx+ nl 1))))
           (cond
-            ((contains-p line " 00:00 ")
-             (smaps-sum-loop txt nxt (smaps-anon-rwp-hdr-p line) rss-kb))
-            ((and (contains-p line "-") (contains-p line ":") (not (starts-with-p line "Rss:"))
-                  (not (starts-with-p line "Anonymous:")) (not (starts-with-p line "Size:"))
-                  (contains-p line " r"))
+            ((smaps-vma-hdr-p line)
              (smaps-sum-loop txt nxt (smaps-anon-rwp-hdr-p line) rss-kb))
             ((and in-anon (starts-with-p line "Rss:"))
              (smaps-sum-loop txt nxt in-anon (fx+ rss-kb (parse-first-uint line 4 nil 0))))
             (t (smaps-sum-loop txt nxt in-anon rss-kb)))))))
 
+  ;; Pure helper: sum anonymous rw-p GC mmap resident bytes from a /proc/self/smaps text snippet.
+  (def t1-tls-parse-smaps-anon-gc-bytes ((txt str)) -> i64
+    (smaps-sum-loop txt 0 nil 0))
+
   ;; Measure attributed anonymous rw-p GC mmap resident bytes directly from /proc/self/smaps.
+  ;; Uses with-arena so reading /proc/self/smaps itself does not inflate the managed GC heap.
   (def t1-tls-read-smaps-anon-gc-bytes () -> i64 (!fs-ro !try)
-    (let ((tr (xa-try (lambda () -> str (read-file "/proc/self/smaps")))))
-      (if (at tr 0)
-        (smaps-sum-loop (at tr 1) 0 nil 0)
-        -1))))
+    (with-arena
+      (let ((tr (xa-try (lambda () -> str (read-file "/proc/self/smaps")))))
+        (if (at tr 0)
+          (t1-tls-parse-smaps-anon-gc-bytes (at tr 1))
+          -1)))))
