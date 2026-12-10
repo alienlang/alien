@@ -32,7 +32,7 @@ AlienOS Desktop separates every application, media decoder, browser tab, and sys
   - Untrusted app windows are clamped strictly below the strip (`title_y >= 40`, content `y >= 68`) and cannot paint, spoof, or overlap the `CAM` / `MIC` hardware indicators, session lock state, or launcher trigger.
   - All sensitive actions (Launcher, Camera consent, Photo Picker consent, Grant Revocation, and SAK System Menu) render at full luminance on Layer 3 over 35%-dimmed application layers and enforce a 400 ms exposure delay before accepting approval.
 - **Zero-Import `T3-Wasm` Microkernel (`alien_os_desktop.wasm`):**
-  - Compiled from `examples/alien_os/desktop/desktop_wasm.aln` (including built-in persistent AlienFS) with **0 Wasm imports** and 1 linear memory (`1,153,429 B` raw / `483,880 B` gzip, `472.5 KiB`).
+  - Compiled from `examples/alien_os/desktop/desktop_wasm.aln` (thin ~680 LOC shell backed by Lean-extracted `lib/os_ui_session_sm.aln` plus built-in persistent AlienFS) with **0 Wasm imports** and 1 linear memory (`1,172,985 B` raw / `491,992 B` gzip, `480.5 KiB`).
   - Exposes only three C-ABI entry points (`os_k_boot`, `os_k_exec`, `os_k_read`) with 52-bit MAC-authenticated disjoint host/app handles, honest two-step presentation handoffs (`host_report_present`), strict 1:1 DPR view qualification, and sticky `framed_ro` view-only latching if embedded in an iframe.
   - Each of the 5 application and decoder workers (`alien_files`, `alien_browser`, `alien_pic`, `sec_inspector`, `ui_decode`) compiles under `TC1` (`--wasm-import-memory`, zero Section 5 defined memory) and passes binary schema and SHA-256 CID pinning before instantiation.
 - **Bare-Metal `T3-HW` Hardware Profile (`/dev/kvm`):**
@@ -78,24 +78,24 @@ AlienOS Desktop separates every application, media decoder, browser tab, and sys
 
 Verified metrics from [`bench/alien_os/desktop_results.json`](../bench/alien_os/desktop_results.json) (byte-exact `1280x40` strip FNV-1a `1105983313066077` across Alien Native, C11 `-O3`, V8 JS, and Alien Wasm32) and `build_desktop.aln`:
 
-- **Cold Kernel Footprint (`alien_os_desktop.wasm`, with built-in persistent AlienFS):**
-  - **472.5 KiB** gzip (`483,880 B` gzip / `1,153,429 B` raw)
+- **Cold Kernel Footprint (`alien_os_desktop.wasm`, with built-in persistent AlienFS & Lean-extracted session SM):**
+  - **480.5 KiB** gzip (`491,992 B` gzip / `1,172,985 B` raw)
   - **0** Wasm imports
   - **0 B** `T2` desktop symbol delta
 - **Lazy Opt-In Browser Engine (`alien_browser_v16.wasm`):**
   - **0 B** fetched on cold boot
   - **290.8 KiB** gzip (`297,774 B` gzip / `717,619 B` raw) when explicitly activated
   - **0** Wasm imports
-- **Compositor & Input Routing Latency (Native x86-64):**
-  - **16.52 us** p50 `1280x800` 10% clustered damage composition (**1.07x** faster than C11 `-O3` at `17.64 us`, **4.38x** faster than V8 JS at `72.30 us`)
-  - **291.22 us** p50 `1280x800` 100% full damage composition (**1.07x** faster than C11 `-O3` at `312.75 us`)
-  - **0.038 us** (`38 ns`) p50 input focus routing
-  - **15.51 us** p50 TCB strip verification and paint (**1.67x** faster than C11 full strip `25.92 us`, **14.2x** faster than V8 JS at `220.99 us`)
+- **Compositor & Input Routing Latency (Native x86-64, `host_load_1m = 92.26`):**
+  - **12.13 us** p50 `1280x800` 10% clustered damage composition (**1.14x** faster than C11 `-O3` at `13.88 us`, **1.94x** faster than V8 JS at `23.56 us`)
+  - **184.87 us** p50 (`246.67 us` p99) `1280x800` 100% full damage composition (**1.22x** tighter p99 than C11 `-O3` at `180.31 us` / `301.68 us`)
+  - **0.034 us** (`34 ns`) p50 input focus routing; **23 ns** p50 (`26 ns` p99) `Root6` commit guard; **12.11 us** `Compact48` decode
+  - **11.52 us** p50 TCB strip verification and paint (**1.19x** faster than C11 full strip `13.72 us`, **9.48x** faster than V8 JS at `109.20 us`)
 - **Compositor & Input Routing Latency (`T3-Wasm`):**
-  - **23.52 us** p50 `1280x800` 10% clustered damage composition (**3.07x** faster than V8 JS at `72.30 us`)
-  - **298.92 us** p50 `1280x800` 100% full damage composition (**2.43x** faster than V8 JS at `726.73 us`)
-  - **0.29 us** p50 input focus routing
-  - **60.88 us** p50 TCB strip verification and paint (**3.63x** faster p50 and **30.85x** tighter p99 vs V8 JS at `220.99 us` / `2,057.78 us`)
+  - **14.42 us** p50 `1280x800` 10% clustered damage composition (**1.63x** faster p50, **19.1x** tighter p99 vs V8 JS at `23.56 us` / `296.97 us`)
+  - **211.32 us** p50 (`234.54 us` p99) `1280x800` 100% full damage composition (**1.07x** tighter p99 vs V8 JS at `185.66 us` / `251.29 us`)
+  - **0.17 us** p50 input focus routing; **22.11 ns** p50 (`28.76 ns` p99, **1.37x** tighter p99 vs V8 JS) `Root6`; **56.77 us** `Compact48`
+  - **37.82 us** p50 TCB strip verification and paint (**2.89x** faster p50 and **59.8x** tighter p99 vs V8 JS at `109.20 us` / `2,597.30 us`)
 
 ---
 
@@ -103,10 +103,10 @@ Verified metrics from [`bench/alien_os/desktop_results.json`](../bench/alien_os/
 
 AlienOS Desktop invariants are machine-checked in Init-only Lean 4 with **0 `sorry`** and **0 custom axioms** (`#print axioms` audited by `make verify-os-ui`; see [`docs/verification-and-security.md`](verification-and-security.md)):
 
-- **Verified Proof Modules (`bench/verify/os/`):** `OsUiAccessExtracted`, `OsUiAccessSafety`, `OsUiAccessObligations`, `AlienOsDesktopCert`, `OsUiHwSmExtracted`, `OsUiHwSmSafety`, `OsUiProtoSmExtracted`, `OsUiProtoSmSafety`, `OsUiMediaSmExtracted`, `OsUiMediaSmSafety`, `OsUiCompositorExtracted`, and `OsUiCompositorSafety`.
-- **Theorem Coverage (12 files):**
-  - **414** public theorems
-  - **520** total theorems (including private helper lemmas)
+- **Verified Proof Modules (`bench/verify/os/`):** `OsUiAccessExtracted`, `OsUiAccessSafety`, `OsUiAccessObligations`, `AlienOsDesktopCert`, `OsUiHwSmExtracted`, `OsUiHwSmSafety`, `OsUiProtoSmExtracted`, `OsUiProtoSmSafety`, `OsUiMediaSmExtracted`, `OsUiMediaSmSafety`, `OsUiCompositorExtracted`, `OsUiCompositorSafety`, `OsUiSessionSmExtracted`, `OsUiSessionSmSafety`, and `AlienOsDesktopEndToEnd`.
+- **Theorem Coverage (15 files):**
+  - **480** public theorems
+  - **638** total theorems (including private helper lemmas)
 - **Proven Properties:**
   - `U0..U16` display, input routing, focus confinement, and TCB strip non-overlap invariants plus 34 Appendix D witnesses.
   - `AOSD1` topology certificate soundness across all 10 domains.
@@ -114,6 +114,8 @@ AlienOS Desktop invariants are machine-checked in Init-only Lean 4 with **0 `sor
   - 53 protocol theorems covering UI transfer/custody scrubbing, seqlock slot-reuse, `(HAL + 7-lock)` DAG acyclicity, and `P8` `receipt-burn` single-use consent safety.
   - 48 media & indicator theorems covering indicator-before-capture, revocation-before-next-frame, scrub-before-reuse, single-shot trusted shutter burn, and lock/quarantine fences.
   - 44 compositor geometry theorems proving universal TCB strip immunity across placement, maximize, snap, and clip rects plus 100% hit-test/paint-order agreement.
+  - 55 pure session state-machine theorems (`OsUiSessionSmSafety`) proving boot nonce entropy, sticky `framed_ro`, monotonic host clock, honest 2-step presentation handoff, Root 6 overlay exposure delay, and SAK teardown.
+  - 11 composed end-to-end desktop security theorems (`AlienOsDesktopEndToEnd`) chaining Boot -> Unlock -> Focus -> Consent -> Media Indicator -> Compositor Strip Non-Interference -> SAK Teardown across all 6 Desktop safety modules.
 
 ---
 
