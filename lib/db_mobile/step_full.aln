@@ -98,6 +98,26 @@
   ;; Vector Maintenance Actions (20..27) & OP-VECTOR-SEARCH
   ;; ---------------------------------------------------------------------------
 
+  ;; Build a vector-error FullStepOut from a VecErr.
+  (def- vec-err-out ((st FullState) (ve vc/VecErr)) -> FullStepOut
+    (fail-out st (sc/status-from-vec (vc/vec-err-code ve)) (vc/vec-err-msg ve)))
+
+  ;; Encode VecHit list as a success FullStepOut.
+  (def- vec-hits-ok ((st FullState) (hs (list vc/VecHit))) -> FullStepOut
+    (let* ((nh (len hs))
+           (hmv (if (fx= nh 0) (sc/mv-list-0) (pr/MvList (vec-hits-mv-loop hs 0 (vec-make nh (pr/MvNull)))))))
+      (ok-out st (pr/MvList (vec hmv)))))
+
+  ;; Register a vector sidecar struct in core state and return updated FullStepOut with body.
+  (def- register-vec-sidecar ((st FullState) (sid i64) (tid i64) (vs vc/VecSidecar) (body pr/Mv)) -> FullStepOut
+    (let* ((ss0 (fullstate-search st)) (c (sstep/searchstate-core ss0)))
+      (match (core/core-state-register-struct c (sg/make-structentry sid 1 (sg/STRUCT-KIND-VECTOR) t))
+        ((res/Err e) (fail-out st e "adms: struct id collision or too many local structures"))
+        ((res/Ok c1)
+         (ok-out (make-fullstate (sstep/search-state-with-core ss0 c1) (put (fullstate-vectors st) sid vs)
+                                 (put (fullstate-vec-tids st) sid tid) (fullstate-inc-seq st))
+                 body)))))
+
   ;; Handle vector OP-MAINTAIN actions 20..27 (requires READY & writable handle):
   ;; 20=register [20, sid, metric, dim, max-bytes, tid?]; 21=put [21, sid, pk, [f64...], tok-a, tok-b];
   ;; 22=delete [22, sid, pk]; 23=promote [23, sid]; 24=rebuild [24, sid];
@@ -126,14 +146,10 @@
                  (if (null m0)
                    (fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid vector metric")
                    (match (vc/vec-sidecar-new m0 dim mb)
-                     ((res/Err ve) (fail-out st (sc/status-from-vec (vc/vec-err-code ve)) (vc/vec-err-msg ve)))
+                     ((res/Err ve) (vec-err-out st ve))
                      ((res/Ok vs)
-                      (match (core/core-state-register-struct c (sg/make-structentry sid 1 (sg/STRUCT-KIND-VECTOR) t))
-                        ((res/Err e) (fail-out st e "adms: struct id collision or too many local structures"))
-                        ((res/Ok c1)
-                         (ok-out (make-fullstate (sstep/search-state-with-core ss0 c1) (put vecs sid vs)
-                                                 (put vtids sid tid) (fullstate-inc-seq st))
-                                 (pr/MvList (vec (pr/MvInt sid) (pr/MvInt (vc/vec-sidecar-dim vs)))))))))))))))
+                      (register-vec-sidecar st sid tid vs
+                                            (pr/MvList (vec (pr/MvInt sid) (pr/MvInt (vc/vec-sidecar-dim vs)))))))))))))
         ((and (fx= act 21) (fx= (vec-len xs) 6))
          (let ((sid (sc/mv-as-int (vec-ref xs 1))) (pk (sc/mv-as-int (vec-ref xs 2)))
                (fv (sc/mv-as-list (vec-ref xs 3))) (ta (sc/mv-as-int (vec-ref xs 4)))
@@ -155,8 +171,7 @@
                           ((res/Ok vraw)
                            (let ((iseq (fullstate-inc-seq st)))
                              (match (vc/vec-put (get vecs sid) pk vraw (vc/make-vectoken iseq 0))
-                               ((res/Err ve) (fail-out st (sc/status-from-vec (vc/vec-err-code ve))
-                                                       (vc/vec-err-msg ve)))
+                               ((res/Err ve) (vec-err-out st ve))
                                ((res/Ok vs1)
                                 (ok-out (make-fullstate ss0 (put vecs sid vs1) vtids (fx+ iseq 1))
                                         (pr/MvList (vec (pr/MvInt (vc/vec-sidecar-live-count vs1))
@@ -194,19 +209,15 @@
              (if (or (null sid) (null mb) (null raw) (null tid) (fx< sid 1) (fx< tid 1))
                (fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid vec-reopen args")
                (match (vc/vec-seg-decode raw)
-                 ((res/Err ve) (fail-out st (sc/status-from-vec (vc/vec-err-code ve)) (vc/vec-err-msg ve)))
+                 ((res/Err ve) (vec-err-out st ve))
                  ((res/Ok dec)
                   (let ((m0 (car dec)) (dim (car (cdr dec))) (ents (cdr (cdr dec))))
                     (match (vc/vec-sidecar-from-entries m0 dim mb ents)
-                      ((res/Err ve) (fail-out st (sc/status-from-vec (vc/vec-err-code ve)) (vc/vec-err-msg ve)))
+                      ((res/Err ve) (vec-err-out st ve))
                       ((res/Ok vs1)
-                       (match (core/core-state-register-struct c (sg/make-structentry sid 1 (sg/STRUCT-KIND-VECTOR) t))
-                         ((res/Err e) (fail-out st e "adms: struct id collision or too many local structures"))
-                         ((res/Ok c1)
-                          (ok-out (make-fullstate (sstep/search-state-with-core ss0 c1) (put vecs sid vs1)
-                                                  (put vtids sid tid) (fullstate-inc-seq st))
-                                  (pr/MvList (vec (pr/MvInt (vc/vec-sidecar-live-count vs1))
-                                                (pr/MvInt (vc/vec-sidecar-shard-count vs1))))))))))))))))
+                       (register-vec-sidecar st sid tid vs1
+                                             (pr/MvList (vec (pr/MvInt (vc/vec-sidecar-live-count vs1))
+                                                           (pr/MvInt (vc/vec-sidecar-shard-count vs1))))))))))))))
         ((and (fx= act 27) (fx= (vec-len xs) 2))
          (if (not (core/core-state-quiescent-p c))
            (fail-out st (sc/status-from-eng (en/EngInvalidState))
@@ -256,31 +267,18 @@
                             ((res/Ok alw-l)
                              (let ((alw-m (match (vec-ref xs 5) ((pr/MvNull) nil) (_ (pks-to-map alw-l (map))))))
                                (match (vc/vec-search (get vecs sid) qvec k ef (fx= ex 1) alw-m)
-                                 ((res/Err ve)
-                                  (fail-out st (sc/status-from-vec (vc/vec-err-code ve)) (vc/vec-err-msg ve)))
+                                 ((res/Err ve) (vec-err-out st ve))
                                  ((res/Ok hs)
                                   (match (vec-ref xs 6)
-                                    ((pr/MvNull)
-                                     (let* ((nh (len hs))
-                                            (hmv (if (fx= nh 0)
-                                                   (sc/mv-list-0)
-                                                   (pr/MvList (vec-hits-mv-loop hs 0 (vec-make nh (pr/MvNull)))))))
-                                       (ok-out st (pr/MvList (vec hmv)))))
+                                    ((pr/MvNull) (vec-hits-ok st hs))
                                     (bmv
                                      (match (sc/mv-to-i64-list bmv)
                                        ((res/Err e) (fail-out st e "adms: invalid hybrid bm25 pk list"))
                                        ((res/Ok bpks)
                                         (let ((vpks (extract-vec-pks hs nil)))
                                           (match (vc/vec-hybrid-rrf bpks vpks k rrfk)
-                                            ((res/Err ve)
-                                             (fail-out st (sc/status-from-vec (vc/vec-err-code ve)) (vc/vec-err-msg ve)))
-                                            ((res/Ok fused)
-                                             (let* ((nf (len fused))
-                                                    (fmv (if (fx= nf 0)
-                                                           (sc/mv-list-0)
-                                                           (pr/MvList (vec-hits-mv-loop fused 0
-                                                                                        (vec-make nf (pr/MvNull)))))))
-                                               (ok-out st (pr/MvList (vec fmv)))))))))))))))))))))))))))))
+                                            ((res/Err ve) (vec-err-out st ve))
+                                            ((res/Ok fused) (vec-hits-ok st fused))))))))))))))))))))))))))
 
   ;; Wrap SearchStepOut, dropping vectors ONLY for incarnation-ending published rows (never re-applying stale ops!).
   (def- wrap-search-out ((st FullState) (so sstep/SearchStepOut)) -> FullStepOut
