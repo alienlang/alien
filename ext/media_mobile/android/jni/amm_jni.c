@@ -14,7 +14,7 @@
 
 #define AMM_JNI_MAX_BYTES ((size_t)(64u * 1024u * 1024u))
 
-static void amm_jni_throw(JNIEnv *env, AmmError code) {
+static void amm_jni_throw(JNIEnv *env, AmmError code, const char *local_msg) {
     if ((*env)->ExceptionCheck(env)) {
         return;
     }
@@ -22,7 +22,7 @@ static void amm_jni_throw(JNIEnv *env, AmmError code) {
     if (ex_cls == NULL) {
         return;
     }
-    const char *msg = amm_last_error();
+    const char *msg = (local_msg != NULL) ? local_msg : amm_last_error();
     char buf[600];
     if (msg != NULL && msg[0] != '\0') {
         size_t mlen = strlen(msg);
@@ -43,17 +43,24 @@ static void amm_jni_throw(JNIEnv *env, AmmError code) {
     (*env)->DeleteLocalRef(env, ex_cls);
 }
 
-static uint8_t *amm_jni_copy_in(JNIEnv *env, jbyteArray arr, size_t *out_len) {
+static uint8_t *amm_jni_copy_in(JNIEnv *env, jbyteArray arr, size_t *out_len, AmmError *out_err) {
     *out_len = 0u;
+    *out_err = AMM_OK;
     if (arr == NULL) {
+        *out_err = AMM_ERR_INVALID_ARG;
         return NULL;
     }
     jsize n = (*env)->GetArrayLength(env, arr);
-    if ((*env)->ExceptionCheck(env) || n <= 0 || (size_t)n > AMM_JNI_MAX_BYTES) {
+    if ((*env)->ExceptionCheck(env)) {
+        return NULL;
+    }
+    if (n <= 0 || (size_t)n > AMM_JNI_MAX_BYTES) {
+        *out_err = AMM_ERR_INVALID_ARG;
         return NULL;
     }
     uint8_t *buf = (uint8_t *)malloc((size_t)n);
     if (buf == NULL) {
+        *out_err = AMM_ERR_OOM;
         return NULL;
     }
     (*env)->GetByteArrayRegion(env, arr, 0, n, (jbyte *)buf);
@@ -94,16 +101,21 @@ JNIEXPORT jint JNICALL
 Java_dev_alien_media_AlienMedia_nativeExifOrientation(JNIEnv *env, jclass cls, jbyteArray data) {
     (void)cls;
     size_t in_len = 0u;
-    uint8_t *in_buf = amm_jni_copy_in(env, data, &in_len);
+    AmmError copy_err = AMM_OK;
+    uint8_t *in_buf = amm_jni_copy_in(env, data, &in_len, &copy_err);
     if (in_buf == NULL) {
-        amm_jni_throw(env, AMM_ERR_INVALID_ARG);
+        if (copy_err != AMM_OK) {
+            amm_jni_throw(env, copy_err,
+                          (copy_err == AMM_ERR_OOM) ? "amm_jni: input allocation failed"
+                                                    : "amm_jni: invalid input byte array");
+        }
         return 1;
     }
     uint8_t ori = 1u;
     AmmError rc = amm_exif_orientation(in_buf, in_len, &ori);
     free(in_buf);
     if (rc != AMM_OK) {
-        amm_jni_throw(env, rc);
+        amm_jni_throw(env, rc, NULL);
         return 1;
     }
     return (jint)ori;
@@ -114,13 +126,18 @@ Java_dev_alien_media_AlienMedia_nativeDecode(JNIEnv *env, jclass cls, jbyteArray
                                              jboolean autoOrient, jintArray outMeta6) {
     (void)cls;
     if (outMeta6 == NULL || (*env)->GetArrayLength(env, outMeta6) < 6 || (*env)->ExceptionCheck(env)) {
-        amm_jni_throw(env, AMM_ERR_INVALID_ARG);
+        amm_jni_throw(env, AMM_ERR_INVALID_ARG, "amm_jni: outMeta6 must have length >= 6");
         return NULL;
     }
     size_t in_len = 0u;
-    uint8_t *in_buf = amm_jni_copy_in(env, data, &in_len);
+    AmmError copy_err = AMM_OK;
+    uint8_t *in_buf = amm_jni_copy_in(env, data, &in_len, &copy_err);
     if (in_buf == NULL) {
-        amm_jni_throw(env, AMM_ERR_INVALID_ARG);
+        if (copy_err != AMM_OK) {
+            amm_jni_throw(env, copy_err,
+                          (copy_err == AMM_ERR_OOM) ? "amm_jni: input allocation failed"
+                                                    : "amm_jni: invalid input byte array");
+        }
         return NULL;
     }
     AmmLimits lim = amm_limits_default();
@@ -132,7 +149,7 @@ Java_dev_alien_media_AlienMedia_nativeDecode(JNIEnv *env, jclass cls, jbyteArray
     free(in_buf);
     if (rc != AMM_OK) {
         amm_image_free(&img);
-        amm_jni_throw(env, rc);
+        amm_jni_throw(env, rc, NULL);
         return NULL;
     }
 
@@ -159,13 +176,18 @@ Java_dev_alien_media_AlienMedia_nativeEncode(JNIEnv *env, jclass cls, jbyteArray
                                              jint w, jint h, jint pixFmt, jint dstFmt, jint quality) {
     (void)cls;
     if (w <= 0 || h <= 0 || quality < 0 || quality > 100) {
-        amm_jni_throw(env, AMM_ERR_INVALID_ARG);
+        amm_jni_throw(env, AMM_ERR_INVALID_ARG, "amm_jni: invalid encode dimensions or quality");
         return NULL;
     }
     size_t pix_len = 0u;
-    uint8_t *pix_buf = amm_jni_copy_in(env, pixels, &pix_len);
+    AmmError copy_err = AMM_OK;
+    uint8_t *pix_buf = amm_jni_copy_in(env, pixels, &pix_len, &copy_err);
     if (pix_buf == NULL) {
-        amm_jni_throw(env, AMM_ERR_INVALID_ARG);
+        if (copy_err != AMM_OK) {
+            amm_jni_throw(env, copy_err,
+                          (copy_err == AMM_ERR_OOM) ? "amm_jni: pixel allocation failed"
+                                                    : "amm_jni: invalid pixel byte array");
+        }
         return NULL;
     }
     uint8_t *enc_buf = NULL;
@@ -176,7 +198,7 @@ Java_dev_alien_media_AlienMedia_nativeEncode(JNIEnv *env, jclass cls, jbyteArray
     free(pix_buf);
     if (rc != AMM_OK) {
         amm_buffer_free(enc_buf);
-        amm_jni_throw(env, rc);
+        amm_jni_throw(env, rc, NULL);
         return NULL;
     }
     jbyteArray out = amm_jni_copy_out(env, enc_buf, enc_len);
