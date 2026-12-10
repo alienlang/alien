@@ -10,7 +10,7 @@
 
 ;; Pinned SHA-256 hex digest of examples/alien_os/unified_a64/leaf_vectors.bin (updated on vector spec changes).
 (def pinned-vectors-sha256 () -> str
-  "ce667a036f310ca511725e476d45223c625ad604f1439042c7b2211ac975143c")
+  "75bf8da77b79232901faad02de8ce146efb3e605dafab80fbe2f513af572138c")
 
 ;; Encodes a 32-bit little-endian integer as 4 bytes.
 (def- u32le ((v i64)) -> str
@@ -189,13 +189,18 @@
          (ph-ov (make-phdr 1 6 176 1073742000 64 4096))
          (ph-oob (make-phdr 1 5 0 2147483648 64 4096))
          (ph-misalign (make-phdr 1 5 64 1073741824 64 4096))
+         ;; H1 regression: PT_LOAD with vaddr=0xFFFF000000000000, filesz=64, memsz=2^63 (must reject -5, not skip!)
+         (ph-huge-memsz (cat (u32le 1) (u32le 6) (u64le 0)
+                             (u32le 0) (u32le 4294901760) (u32le 0) (u32le 4294901760)
+                             (u64le 64) (u32le 0) (u32le 2147483648) (u64le 4096)))
          (elf-x64 (make-elf64 62 1073741824 (list ph-rx)))
          (elf-a64-ok (make-elf64 183 1073741824 (list ph-rx ph-rw)))
          (elf-a64-wx (make-elf64 183 1073741824 (list ph-wx)))
          (elf-a64-ov (make-elf64 183 1073741824 (list ph-rx ph-ov)))
          (elf-a64-oob (make-elf64 183 2147483648 (list ph-oob)))
          (elf-a64-badent (make-elf64 183 1073745920 (list ph-rx ph-rw)))
-         (elf-a64-misalign (make-elf64 183 1073741824 (list ph-misalign))))
+         (elf-a64-misalign (make-elf64 183 1073741824 (list ph-misalign)))
+         (elf-a64-hugememsz (make-elf64 183 1073741824 (list ph-rx ph-huge-memsz))))
     (list
       (vec-rec 18 1 "" "" 127 0 0 1)
       (vec-rec 18 2 "" "" 8 8 8 8)
@@ -218,6 +223,7 @@
       (vec-rec 27 5 elf-a64-oob "" 0 0 0 0)
       (vec-rec 27 6 elf-a64-badent "" 0 0 0 0)
       (vec-rec 27 7 elf-a64-misalign "" 0 0 0 0)
+      (vec-rec 27 8 elf-a64-hugememsz "" 0 0 0 0)
       (vec-rec 28 1 "" "" 1073741824 6 0 0)
       (vec-rec 28 2 "" "" 1073741824 7 0 0)
       (vec-rec 28 3 "" "" 281474976710656 6 0 0)
@@ -347,13 +353,16 @@
       1
       (let* ((re (sh/exec-timeout 300 nil (list exe "--call" "xa-a64-emit-all" "--args" (str (list work))) ""))
              (va (sh/exec-timeout 120 nil (list "build/alien-ir-verify" "--air-file" (cat work "/leaves.a64.airdump") "--strict-unpriv") ""))
+             (vt2 (sh/exec-timeout 120 nil (list "build/alien-ir-verify" "--air-file" (cat work "/tier2_leaves.a64.airdump") "--strict-unpriv") ""))
              (vx (sh/exec-timeout 120 nil (list "build/alien-ir-verify" "--air-file" (cat work "/leaves.x64.airdump") "--strict-unpriv") "")))
-        (if (or (not (fx= (at re 0) 0)) (not (fx= (at va 0) 0)) (not (fx= (at vx 0) 0)))
+        (if (or (not (fx= (at re 0) 0)) (not (fx= (at va 0) 0)) (not (fx= (at vt2 0) 0)) (not (fx= (at vx 0) 0)))
           (progn
-            (print-err (cat "emit=" (at re 1) (at re 2) "\na64-irv=" (at va 1) (at va 2) "\nx64-irv=" (at vx 1) (at vx 2)))
+            (print-err (cat "emit=" (at re 1) (at re 2) "\na64-irv=" (at va 1) (at va 2)
+                            "\na64-t2-irv=" (at vt2 1) (at vt2 2) "\nx64-irv=" (at vx 1) (at vx 2)))
             1)
           (progn
-            (print (cat "AArch64 MIR verify: " (s/trim (at va 1))))
+            (print (cat "AArch64 Tier-1 MIR verify: " (s/trim (at va 1))))
+            (print (cat "AArch64 Tier-2 MIR verify: " (s/trim (at vt2 1))))
             (print (cat "x86-64 MIR verify: " (s/trim (at vx 1))))
             (run-ok (list "chmod" "+x" a64-bin) 10)
             (write-file c-src (x64-c-wrapper))

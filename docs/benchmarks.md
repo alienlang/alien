@@ -876,7 +876,7 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
   - **AlienFS (`-O2` native & Wasm32 persistence; [`alienfs_results.json`](../bench/alien_os/alienfs_results.json)):**
     - Access & reads: `op1` scalar decision **30.8 ns** native / **61.5 ns** Wasm32; `op3` hot 4 KiB blob read **165.3 ns** native / **1.73 us** Wasm32 (`op6` cold 4 KiB **3.37 us** native).
     - Durability & wear: **1.56x** write amplification on 1 KiB dirty log flush (`184.9 us` p50; `0 B` clean no-op); zero-import `t3_wasm` footprint **478 KiB** (`489,186 B` gz).
-  - **Formal proofs:** **215** public (`389` total) Init-only Lean 4.36.0 microkernel proofs ([Formal guide](ALIEN-OS-FORMAL.md)), plus **49** public (`80` total) `unified_x64` extracted proofs and **51** public (`63` total) Capstone bridge proofs.
+  - **Formal proofs:** **215** public (`389` total) Init-only Lean 4.36.0 microkernel proofs ([Formal guide](ALIEN-OS-FORMAL.md)), plus **49** public (`80` total) `unified_x64` extracted proofs and **59** public (`78` total) Capstone bridge proofs.
   - **Reports:**
     - IPC & KVM: [`bench/alien_os/README.md`](../bench/alien_os/README.md) ([`results.json`](../bench/alien_os/results.json)), [`bench/alien_os/kvm/README.md`](../bench/alien_os/kvm/README.md) ([`results.json`](../bench/alien_os/kvm/results.json)).
     - Multi-domain & density: [`bench/alien_os/kvm_md/README.md`](../bench/alien_os/kvm_md/README.md) ([`kvm_md_results.json`](../bench/alien_os/kvm_md_results.json)), [`bench/alien_os/density/README.md`](../bench/alien_os/density/README.md) ([`density_results.json`](../bench/alien_os/density_results.json)).

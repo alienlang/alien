@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 66 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 68 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -7433,6 +7433,184 @@ def xav_a64_run_ct_simd_loop(cases: list[Any], rt_a: list[Any], cnt: int) -> tup
         else:
             return xav_a64_run_ct_simd_loop(tail(cases), rt_a, al_wrap((cnt + 1)))
 
+# Positive A64-W2 D4a fixtures: fixed-op TTBR0_EL1, TLBI ASIDE1IS/VAE1IS, DAIFSet/Clr #2, SGI, CNTVCT in non-strict mode.
+# local
+def xav_a64_w2_d4a_pos_cases() -> list[Any]:
+    return [
+        [
+            "a64-pos-d4a-ttbr0",
+            None,
+            xav_a64_dump("xfn_a64w2p1", [
+                [sym("lbl"), "xfn_a64w2p1"],
+                [sym("mrs-sysreg"), 1, 16640],
+                [sym("msr-sysreg"), 0, 16640],
+                [sym("isb")],
+                [sym("ret")]
+            ])
+        ],
+        [
+            "a64-pos-d4a-tlbi-asid",
+            None,
+            xav_a64_dump("xfn_a64w2p2", [
+                [sym("lbl"), "xfn_a64w2p2"],
+                [sym("dsb-ishst")],
+                [sym("tlbi-aside1is"), 0],
+                [sym("dsb-ish")],
+                [sym("isb")],
+                [sym("ret")]
+            ])
+        ],
+        [
+            "a64-pos-d4a-tlbi-va",
+            None,
+            xav_a64_dump("xfn_a64w2p3", [
+                [sym("lbl"), "xfn_a64w2p3"],
+                [sym("dsb-ishst")],
+                [sym("tlbi-vae1is"), 0],
+                [sym("dsb-ish")],
+                [sym("isb")],
+                [sym("ret")]
+            ])
+        ],
+        [
+            "a64-pos-d4a-daif-irq",
+            None,
+            xav_a64_dump("xfn_a64w2p4", [[sym("lbl"), "xfn_a64w2p4"], [sym("msr-daifset"), 2], [sym("msr-daifclr"), 2], [sym("ret")]])
+        ],
+        [
+            "a64-pos-d4a-sgi-cntvct",
+            None,
+            xav_a64_dump("xfn_a64w2p5", [
+                [sym("lbl"), "xfn_a64w2p5"],
+                [sym("mrs-sysreg"), 0, 24322],
+                [sym("dsb-ishst")],
+                [sym("msr-sysreg"), 1, 18013],
+                [sym("isb")],
+                [sym("ret")]
+            ])
+        ]
+    ]
+
+# Negative A64-W2 D4a fixtures: operand/allowlist checks in non-strict mode and strict rejection (reachable + dead).
+# local
+def xav_a64_w2_d4a_neg_cases() -> list[Any]:
+    sp = "forbidden privileged/system instruction under --strict-unpriv: "
+    return [
+        [
+            "a64-neg-d4a-strict-tlbi-asid",
+            True,
+            xav_a64_dump("xfn_a64w2n1", [[sym("lbl"), "xfn_a64w2n1"], [sym("tlbi-aside1is"), 0], [sym("ret")]]),
+            ("xfn_a64w2n1@1: " + sp + "tlbi-aside1is")
+        ],
+        [
+            "a64-neg-d4a-strict-tlbi-va",
+            True,
+            xav_a64_dump("xfn_a64w2n2", [[sym("lbl"), "xfn_a64w2n2"], [sym("tlbi-vae1is"), 0], [sym("ret")]]),
+            ("xfn_a64w2n2@1: " + sp + "tlbi-vae1is")
+        ],
+        [
+            "a64-neg-d4a-strict-daifset",
+            True,
+            xav_a64_dump("xfn_a64w2n3", [[sym("lbl"), "xfn_a64w2n3"], [sym("msr-daifset"), 2], [sym("ret")]]),
+            ("xfn_a64w2n3@1: " + sp + "msr-daifset")
+        ],
+        [
+            "a64-neg-d4a-strict-daifclr",
+            True,
+            xav_a64_dump("xfn_a64w2n4", [[sym("lbl"), "xfn_a64w2n4"], [sym("msr-daifclr"), 2], [sym("ret")]]),
+            ("xfn_a64w2n4@1: " + sp + "msr-daifclr")
+        ],
+        [
+            "a64-neg-d4a-strict-dead-tlbi",
+            True,
+            xav_a64_dump("xfn_a64w2n5", [[sym("lbl"), "xfn_a64w2n5"], [sym("movz"), 0, 1, 0], [sym("ret")], [sym("tlbi-aside1is"), 0]]),
+            ("xfn_a64w2n5@3: " + sp + "tlbi-aside1is")
+        ],
+        [
+            "a64-neg-d4a-strict-dead-daif",
+            True,
+            xav_a64_dump("xfn_a64w2n6", [[sym("lbl"), "xfn_a64w2n6"], [sym("movz"), 0, 1, 0], [sym("ret")], [sym("msr-daifclr"), 2]]),
+            ("xfn_a64w2n6@3: " + sp + "msr-daifclr")
+        ],
+        [
+            "a64-neg-d4a-strict-ttbr0",
+            True,
+            xav_a64_dump("xfn_a64w2n7", [[sym("lbl"), "xfn_a64w2n7"], [sym("msr-sysreg"), 0, 16640], [sym("ret")]]),
+            ("xfn_a64w2n7@1: " + sp + "msr-sysreg")
+        ],
+        [
+            "a64-neg-d4a-tlbi-asid-x28",
+            None,
+            xav_a64_dump("xfn_a64w2n8", [[sym("lbl"), "xfn_a64w2n8"], [sym("tlbi-aside1is"), 28], [sym("ret")]]),
+            "forbidden tlbi-aside1is from x28"
+        ],
+        [
+            "a64-neg-d4a-tlbi-asid-badreg",
+            None,
+            xav_a64_dump("xfn_a64w2n9", [[sym("lbl"), "xfn_a64w2n9"], [sym("tlbi-aside1is"), 31], [sym("ret")]]),
+            "invalid tlbi-aside1is register operand"
+        ],
+        [
+            "a64-neg-d4a-tlbi-va-x28",
+            None,
+            xav_a64_dump("xfn_a64w2n10", [[sym("lbl"), "xfn_a64w2n10"], [sym("tlbi-vae1is"), 28], [sym("ret")]]),
+            "forbidden tlbi-vae1is from x28"
+        ],
+        [
+            "a64-neg-d4a-daifset-imm15",
+            None,
+            xav_a64_dump("xfn_a64w2n11", [[sym("lbl"), "xfn_a64w2n11"], [sym("msr-daifset"), 15], [sym("ret")]]),
+            "disallowed msr-daifset immediate (only #2 IRQ mask allowed): 15"
+        ],
+        [
+            "a64-neg-d4a-daifclr-imm0",
+            None,
+            xav_a64_dump("xfn_a64w2n12", [[sym("lbl"), "xfn_a64w2n12"], [sym("msr-daifclr"), 0], [sym("ret")]]),
+            "disallowed msr-daifclr immediate (only #2 IRQ mask allowed): 0"
+        ],
+        [
+            "a64-neg-d4a-daifset-oob",
+            None,
+            xav_a64_dump("xfn_a64w2n13", [[sym("lbl"), "xfn_a64w2n13"], [sym("msr-daifset"), 16], [sym("ret")]]),
+            "invalid msr-daifset immediate"
+        ],
+        [
+            "a64-neg-d4a-ttbr0-x28",
+            None,
+            xav_a64_dump("xfn_a64w2n14", [[sym("lbl"), "xfn_a64w2n14"], [sym("msr-sysreg"), 28, 16640], [sym("ret")]]),
+            "forbidden msr-sysreg from x28"
+        ],
+        [
+            "a64-neg-d4a-tlbi-asid-tc-derived",
+            None,
+            xav_a64_dump("xfn_a64w2n15", [[sym("lbl"), "xfn_a64w2n15"], [sym("mov-rr"), 0, 28], [sym("tlbi-aside1is"), 0], [sym("ret")]]),
+            "forbidden tlbi-aside1is from TC/unknown pointer x0"
+        ],
+        [
+            "a64-neg-d4a-tlbi-va-tc-derived",
+            None,
+            xav_a64_dump("xfn_a64w2n16", [[sym("lbl"), "xfn_a64w2n16"], [sym("add-i"), 0, 28, 16], [sym("tlbi-vae1is"), 0], [sym("ret")]]),
+            "forbidden tlbi-vae1is from TC/unknown pointer x0"
+        ],
+        [
+            "a64-neg-d4a-ttbr0-tc-derived",
+            None,
+            xav_a64_dump("xfn_a64w2n17", [[sym("lbl"), "xfn_a64w2n17"], [sym("mov-rr"), 0, 28], [sym("msr-sysreg"), 0, 16640], [sym("ret")]]),
+            "forbidden msr-sysreg from TC/unknown pointer x0"
+        ],
+        [
+            "a64-neg-d4a-ttbr0-unk-derived",
+            None,
+            xav_a64_dump("xfn_a64w2n18", [
+                [sym("lbl"), "xfn_a64w2n18"],
+                [sym("add-r"), 0, 28, 1],
+                [sym("msr-sysreg"), 0, 16640],
+                [sym("ret")]
+            ]),
+            "forbidden msr-sysreg from TC/unknown pointer x0"
+        ]
+    ]
+
 # Positive R181b fixtures: valid 32-bit unsigned division `udiv32` accepted under both Tier A and `--strict-unpriv`.
 # local
 def xav_a64_r181b_pos_cases() -> list[Any]:
@@ -7646,7 +7824,10 @@ def xav_run_a64_selftest(comp: str, td: str, rt_a: list[Any], verbose) -> list[A
                                                                                                                                 xav_a64_neg_r159b_cases_b(),
                                                                                                                                 append(
                                                                                                                                     xav_a64_neg_r159c_cases(),
-                                                                                                                                    append(xav_a64_neg_r159c_cases_b(), append(xav_a64_neg_r181b_cases(), xav_a64_neg_csp_cases()))
+                                                                                                                                    append(
+                                                                                                                                        xav_a64_neg_r159c_cases_b(),
+                                                                                                                                        append(xav_a64_neg_r181b_cases(), append(xav_a64_w2_d4a_neg_cases(), xav_a64_neg_csp_cases()))
+                                                                                                                                    )
                                                                                                                                 )
                                                                                                                             )
                                                                                                                         )
@@ -7705,7 +7886,10 @@ def xav_run_a64_selftest(comp: str, td: str, rt_a: list[Any], verbose) -> list[A
                                                     xav_a64_r159_pos_cases(),
                                                     append(
                                                         xav_a64_r159b_pos_cases(),
-                                                        append(xav_a64_r159c_pos_cases(), append(xav_a64_r181b_pos_cases(), xav_a64_csp_pos_cases()))
+                                                        append(
+                                                            xav_a64_r159c_pos_cases(),
+                                                            append(xav_a64_r181b_pos_cases(), append(xav_a64_w2_d4a_pos_cases(), xav_a64_csp_pos_cases()))
+                                                        )
                                                     )
                                                 )
                                             )

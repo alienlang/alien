@@ -224,25 +224,25 @@ def xav_a64_fp_load_op_p(op) -> bool:
 # Return true when `op` is a D4a privileged AArch64 ISA instruction allowed in non-strict MIR and rejected under `--strict-unpriv`.
 def xav_a64_d4a_priv_op_p(op) -> bool:
     __xar_case_k = op
-    if al_equal(__xar_case_k, sym("mrs-sysreg")) or al_equal(__xar_case_k, sym("msr-sysreg")) or al_equal(__xar_case_k, sym("hvc")) or al_equal(__xar_case_k, sym("smc")) or al_equal(__xar_case_k, sym("wfi")) or al_equal(__xar_case_k, sym("dc-cvac")) or al_equal(__xar_case_k, sym("dc-civac")) or al_equal(__xar_case_k, sym("dc-ivac")) or al_equal(__xar_case_k, sym("ic-ivau")):
+    if al_equal(__xar_case_k, sym("mrs-sysreg")) or al_equal(__xar_case_k, sym("msr-sysreg")) or al_equal(__xar_case_k, sym("hvc")) or al_equal(__xar_case_k, sym("smc")) or al_equal(__xar_case_k, sym("wfi")) or al_equal(__xar_case_k, sym("dc-cvac")) or al_equal(__xar_case_k, sym("dc-civac")) or al_equal(__xar_case_k, sym("dc-ivac")) or al_equal(__xar_case_k, sym("ic-ivau")) or al_equal(__xar_case_k, sym("tlbi-aside1is")) or al_equal(__xar_case_k, sym("tlbi-vae1is")) or al_equal(__xar_case_k, sym("msr-daifset")) or al_equal(__xar_case_k, sym("msr-daifclr")):
         return True
     else:
         return None
 
-# True when 15-bit AArch64 sysreg encoding `enc` is in the 27-entry D4a allowlist with read (`ro` or `rw`) access.
+# True when 15-bit AArch64 sysreg encoding `enc` is in the 28-entry D4a allowlist with read (`ro` or `rw`) access.
 # local
 def xav_a64_sysreg_readable_p(enc: int) -> bool:
     __xar_case_k = enc
-    if al_equal(__xar_case_k, 16389) or al_equal(__xar_case_k, 16432) or al_equal(__xar_case_k, 16944) or al_equal(__xar_case_k, 17984) or al_equal(__xar_case_k, 17986) or al_equal(__xar_case_k, 17987) or al_equal(__xar_case_k, 18011) or al_equal(__xar_case_k, 18016) or al_equal(__xar_case_k, 18018) or al_equal(__xar_case_k, 18019) or al_equal(__xar_case_k, 18020) or al_equal(__xar_case_k, 18021) or al_equal(__xar_case_k, 18022) or al_equal(__xar_case_k, 18023) or al_equal(__xar_case_k, 22816) or al_equal(__xar_case_k, 22817) or al_equal(__xar_case_k, 24320) or al_equal(__xar_case_k, 24322) or al_equal(__xar_case_k, 24344) or al_equal(__xar_case_k, 24345) or al_equal(__xar_case_k, 24346):
+    if al_equal(__xar_case_k, 16389) or al_equal(__xar_case_k, 16432) or al_equal(__xar_case_k, 16640) or al_equal(__xar_case_k, 16944) or al_equal(__xar_case_k, 17984) or al_equal(__xar_case_k, 17986) or al_equal(__xar_case_k, 17987) or al_equal(__xar_case_k, 18011) or al_equal(__xar_case_k, 18016) or al_equal(__xar_case_k, 18018) or al_equal(__xar_case_k, 18019) or al_equal(__xar_case_k, 18020) or al_equal(__xar_case_k, 18021) or al_equal(__xar_case_k, 18022) or al_equal(__xar_case_k, 18023) or al_equal(__xar_case_k, 22816) or al_equal(__xar_case_k, 22817) or al_equal(__xar_case_k, 24320) or al_equal(__xar_case_k, 24322) or al_equal(__xar_case_k, 24344) or al_equal(__xar_case_k, 24345) or al_equal(__xar_case_k, 24346):
         return True
     else:
         return None
 
-# True when 15-bit AArch64 sysreg encoding `enc` is in the 27-entry D4a allowlist with write (`wo` or `rw`) access.
+# True when 15-bit AArch64 sysreg encoding `enc` is in the 28-entry D4a allowlist with write (`wo` or `rw`) access.
 # local
 def xav_a64_sysreg_writable_p(enc: int) -> bool:
     __xar_case_k = enc
-    if al_equal(__xar_case_k, 16944) or al_equal(__xar_case_k, 17985) or al_equal(__xar_case_k, 17987) or al_equal(__xar_case_k, 18009) or al_equal(__xar_case_k, 18013) or al_equal(__xar_case_k, 18014) or al_equal(__xar_case_k, 18015) or al_equal(__xar_case_k, 18017) or al_equal(__xar_case_k, 18019) or al_equal(__xar_case_k, 18020) or al_equal(__xar_case_k, 18021) or al_equal(__xar_case_k, 18022) or al_equal(__xar_case_k, 18023) or al_equal(__xar_case_k, 24344) or al_equal(__xar_case_k, 24345) or al_equal(__xar_case_k, 24346):
+    if al_equal(__xar_case_k, 16640) or al_equal(__xar_case_k, 16944) or al_equal(__xar_case_k, 17985) or al_equal(__xar_case_k, 17987) or al_equal(__xar_case_k, 18009) or al_equal(__xar_case_k, 18013) or al_equal(__xar_case_k, 18014) or al_equal(__xar_case_k, 18015) or al_equal(__xar_case_k, 18017) or al_equal(__xar_case_k, 18019) or al_equal(__xar_case_k, 18020) or al_equal(__xar_case_k, 18021) or al_equal(__xar_case_k, 18022) or al_equal(__xar_case_k, 18023) or al_equal(__xar_case_k, 24344) or al_equal(__xar_case_k, 24345) or al_equal(__xar_case_k, 24346):
         return True
     else:
         return None
@@ -298,6 +298,23 @@ def xav_a64_chk_d4a_op(ins: list[Any], fn_name: str, idx: int, strict_p: bool) -
                 return ""
             else:
                 return (fn_name + "@" + str(idx) + ": invalid " + str(op) + " register operand")
+        elif al_equal(__xar_case_k, sym("tlbi-aside1is")) or al_equal(__xar_case_k, sym("tlbi-vae1is")):
+            if (not (al_num_eq(n, 2) and al_truthy(xav_a64_gpr30_p(xav_i1(ins))))):
+                return (fn_name + "@" + str(idx) + ": invalid " + str(op) + " register operand")
+            elif al_num_eq(xav_i1(ins), 28):
+                return (fn_name + "@" + str(idx) + ": forbidden " + str(op) + " from x28")
+            else:
+                return ""
+        elif al_equal(__xar_case_k, sym("msr-daifset")) or al_equal(__xar_case_k, sym("msr-daifclr")):
+            if (not (al_num_eq(n, 2) and
+                al_truthy(xav_a64_fx_p(xav_i1(ins))) and
+                (xav_i1(ins) >= 0) and
+                (xav_i1(ins) <= 15))):
+                return (fn_name + "@" + str(idx) + ": invalid " + str(op) + " immediate")
+            elif (not al_num_eq(xav_i1(ins), 2)):
+                return (fn_name + "@" + str(idx) + ": disallowed " + str(op) + " immediate (only #2 IRQ mask allowed): " + str(xav_i1(ins)))
+            else:
+                return ""
         else:
             return (fn_name + "@" + str(idx) + ": unknown D4a privileged opcode: " + str(op))
 
@@ -426,12 +443,19 @@ def xav_a64_check_reserved_writes(ins: list[Any], st: list[Any], wmask: int, str
         else:
             return ("", hp_rem)
 
-# Per-instruction policy of the AArch64 step: reject D4a privileged ops under `--strict-unpriv`, refuse any FP/SIMD
-# load that may read a saved frame link or a private TC word, then run `xav-a64-check-inst-policy`. "" or why.
+# Per-instruction policy of the AArch64 step: reject D4a privileged ops under `--strict-unpriv`, reject TC/frame-derived
+# pointers passed to `msr-sysreg`/`tlbi-*`, refuse any FP/SIMD load that may read a saved frame link or a private TC word,
+# then run `xav-a64-check-inst-policy`. "" or why.
 def xav_a64_inst_policy_err(ins: list[Any], st: list[Any], fn_entries: XaiStrSet, local_lbls: XaiStrSet, strict_p: bool, fn_name: str, idx: int, t2_in_b: int) -> str:
     k = (xav_a64_link_load_kind(ins, st, t2_in_b) if al_truthy(xav_a64_fp_load_op_p(head(ins))) else 0)
     if (al_truthy(strict_p) and al_truthy(xav_a64_d4a_priv_op_p(head(ins)))):
         return (fn_name + "@" + str(idx) + ": forbidden privileged/system instruction under --strict-unpriv: " + str(head(ins)))
+    elif ((al_eq(head(ins), sym("msr-sysreg")) or
+            al_eq(head(ins), sym("tlbi-aside1is")) or
+            al_eq(head(ins), sym("tlbi-vae1is"))) and
+        (al_truthy(xav_a64_tc_reg_p(xav_i1(ins), st)) or
+            al_truthy(xav_a64_unk_ptr_reg_p(xav_i1(ins), st)))):
+        return (fn_name + "@" + str(idx) + ": forbidden " + str(head(ins)) + " from TC/unknown pointer x" + str(xav_i1(ins)))
     elif al_num_eq(k, 1):
         return (fn_name + "@" + str(idx) + ": saved frame link escapes into an FP/SIMD register")
     elif al_num_eq(k, 2):

@@ -169,27 +169,27 @@ private func xavA64FpLoadOpP(_ op: Any?) -> Bool {
 /// Return true when `op` is a D4a privileged AArch64 ISA instruction allowed in non-strict MIR and rejected under `--strict-unpriv`.
 func xavA64D4aPrivOpP(_ op: Any?) -> Bool {
     switch op {
-    case "mrs-sysreg", "msr-sysreg", "hvc", "smc", "wfi", "dc-cvac", "dc-civac", "dc-ivac", "ic-ivau":
+    case "mrs-sysreg", "msr-sysreg", "hvc", "smc", "wfi", "dc-cvac", "dc-civac", "dc-ivac", "ic-ivau", "tlbi-aside1is", "tlbi-vae1is", "msr-daifset", "msr-daifclr":
         return true
     default:
         return nil
     }
 }
 
-/// True when 15-bit AArch64 sysreg encoding `enc` is in the 27-entry D4a allowlist with read (`ro` or `rw`) access.
+/// True when 15-bit AArch64 sysreg encoding `enc` is in the 28-entry D4a allowlist with read (`ro` or `rw`) access.
 private func xavA64SysregReadableP(_ enc: Int64) -> Bool {
     switch enc {
-    case 16389, 16432, 16944, 17984, 17986, 17987, 18011, 18016, 18018, 18019, 18020, 18021, 18022, 18023, 22816, 22817, 24320, 24322, 24344, 24345, 24346:
+    case 16389, 16432, 16640, 16944, 17984, 17986, 17987, 18011, 18016, 18018, 18019, 18020, 18021, 18022, 18023, 22816, 22817, 24320, 24322, 24344, 24345, 24346:
         return true
     default:
         return nil
     }
 }
 
-/// True when 15-bit AArch64 sysreg encoding `enc` is in the 27-entry D4a allowlist with write (`wo` or `rw`) access.
+/// True when 15-bit AArch64 sysreg encoding `enc` is in the 28-entry D4a allowlist with write (`wo` or `rw`) access.
 private func xavA64SysregWritableP(_ enc: Int64) -> Bool {
     switch enc {
-    case 16944, 17985, 17987, 18009, 18013, 18014, 18015, 18017, 18019, 18020, 18021, 18022, 18023, 24344, 24345, 24346:
+    case 16640, 16944, 17985, 17987, 18009, 18013, 18014, 18015, 18017, 18019, 18020, 18021, 18022, 18023, 24344, 24345, 24346:
         return true
     default:
         return nil
@@ -248,6 +248,22 @@ func xavA64ChkD4aOp(_ ins: [Any], _ fnName: String, _ idx: Int64, _ strictP: Boo
                 return ""
             } else {
                 return fnName + "@" + String(idx) + ": invalid " + String(op) + " register operand"
+            }
+        case "tlbi-aside1is", "tlbi-vae1is":
+            if !(n == 2 && xavA64Gpr30P(xavI1(ins)) != nil) {
+                return fnName + "@" + String(idx) + ": invalid " + String(op) + " register operand"
+            } else if xavI1(ins) == 28 {
+                return fnName + "@" + String(idx) + ": forbidden " + String(op) + " from x28"
+            } else {
+                return ""
+            }
+        case "msr-daifset", "msr-daifclr":
+            if !(n == 2 && xavA64FxP(xavI1(ins)) != nil && xavI1(ins) >= 0 && xavI1(ins) <= 15) {
+                return fnName + "@" + String(idx) + ": invalid " + String(op) + " immediate"
+            } else if !(xavI1(ins) == 2) {
+                return fnName + "@" + String(idx) + ": disallowed " + String(op) + " immediate (only #2 IRQ mask allowed): " + String(xavI1(ins))
+            } else {
+                return ""
             }
         default:
             return fnName + "@" + String(idx) + ": unknown D4a privileged opcode: " + String(op)
@@ -383,12 +399,16 @@ private func xavA64CheckReservedWrites(_ ins: [Any], _ st: [Any], _ wmask: Int64
     }
 }
 
-/// Per-instruction policy of the AArch64 step: reject D4a privileged ops under `--strict-unpriv`, refuse any FP/SIMD
-/// load that may read a saved frame link or a private TC word, then run `xav-a64-check-inst-policy`. "" or why.
+/// Per-instruction policy of the AArch64 step: reject D4a privileged ops under `--strict-unpriv`, reject TC/frame-derived
+/// pointers passed to `msr-sysreg`/`tlbi-*`, refuse any FP/SIMD load that may read a saved frame link or a private TC word,
+/// then run `xav-a64-check-inst-policy`. "" or why.
 func xavA64InstPolicyErr(_ ins: [Any], _ st: [Any], _ fnEntries: XaiStrSet, _ localLbls: XaiStrSet, _ strictP: Bool, _ fnName: String, _ idx: Int64, _ t2InB: Int64) -> String {
     let k = (xavA64FpLoadOpP(ins.0) ? xavA64LinkLoadKind(ins, st, t2InB) : 0)
     if (strictP && xavA64D4aPrivOpP(ins.0)) {
         return fnName + "@" + String(idx) + ": forbidden privileged/system instruction under --strict-unpriv: " + String(ins.0)
+    } else if ((ins.0 == "msr-sysreg" || ins.0 == "tlbi-aside1is" || ins.0 == "tlbi-vae1is") &&
+        (xavA64TcRegP(xavI1(ins), st) || xavA64UnkPtrRegP(xavI1(ins), st))) {
+        return fnName + "@" + String(idx) + ": forbidden " + String(ins.0) + " from TC/unknown pointer x" + String(xavI1(ins))
     } else if k == 1 {
         return fnName + "@" + String(idx) + ": saved frame link escapes into an FP/SIMD register"
     } else if k == 2 {

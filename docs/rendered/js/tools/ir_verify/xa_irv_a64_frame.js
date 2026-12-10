@@ -300,6 +300,10 @@ function xavA64D4aPrivOpP(op) {
     case sym("dc-civac"):
     case sym("dc-ivac"):
     case sym("ic-ivau"):
+    case sym("tlbi-aside1is"):
+    case sym("tlbi-vae1is"):
+    case sym("msr-daifset"):
+    case sym("msr-daifclr"):
     {
       return true;
     }
@@ -310,13 +314,14 @@ function xavA64D4aPrivOpP(op) {
   }
 }
 
-/** True when 15-bit AArch64 sysreg encoding `enc` is in the 27-entry D4a allowlist with read (`ro` or `rw`) access. */
+/** True when 15-bit AArch64 sysreg encoding `enc` is in the 28-entry D4a allowlist with read (`ro` or `rw`) access. */
 // local
 /** @param {bigint} enc @returns {boolean} */
 function xavA64SysregReadableP(enc) {
   switch (enc) {
     case 16389n:
     case 16432n:
+    case 16640n:
     case 16944n:
     case 17984n:
     case 17986n:
@@ -346,11 +351,12 @@ function xavA64SysregReadableP(enc) {
   }
 }
 
-/** True when 15-bit AArch64 sysreg encoding `enc` is in the 27-entry D4a allowlist with write (`wo` or `rw`) access. */
+/** True when 15-bit AArch64 sysreg encoding `enc` is in the 28-entry D4a allowlist with write (`wo` or `rw`) access. */
 // local
 /** @param {bigint} enc @returns {boolean} */
 function xavA64SysregWritableP(enc) {
   switch (enc) {
+    case 16640n:
     case 16944n:
     case 17985n:
     case 17987n:
@@ -445,6 +451,28 @@ function xavA64ChkD4aOp(ins, fnName, idx, strictP) {
           return "";
         } else {
           return (fnName + "@" + al_str(idx) + ": invalid " + al_str(op) + " register operand");
+        }
+      }
+      case sym("tlbi-aside1is"):
+      case sym("tlbi-vae1is"):
+      {
+        if ((!((n === 2n) && al_truthy(xavA64Gpr30P(xavI1(ins)))))) {
+          return (fnName + "@" + al_str(idx) + ": invalid " + al_str(op) + " register operand");
+        } else if ((xavI1(ins) === 28n)) {
+          return (fnName + "@" + al_str(idx) + ": forbidden " + al_str(op) + " from x28");
+        } else {
+          return "";
+        }
+      }
+      case sym("msr-daifset"):
+      case sym("msr-daifclr"):
+      {
+        if ((!((n === 2n) && al_truthy(xavA64FxP(xavI1(ins))) && (xavI1(ins) >= 0n) && (xavI1(ins) <= 15n)))) {
+          return (fnName + "@" + al_str(idx) + ": invalid " + al_str(op) + " immediate");
+        } else if ((!(xavI1(ins) === 2n))) {
+          return (fnName + "@" + al_str(idx) + ": disallowed " + al_str(op) + " immediate (only #2 IRQ mask allowed): " + al_str(xavI1(ins)));
+        } else {
+          return "";
         }
       }
       default:
@@ -606,14 +634,20 @@ function xavA64CheckReservedWrites(ins, st, wmask, strictP, fnName, idx) {
 }
 
 /**
- * Per-instruction policy of the AArch64 step: reject D4a privileged ops under `--strict-unpriv`, refuse any FP/SIMD
- * load that may read a saved frame link or a private TC word, then run `xav-a64-check-inst-policy`. "" or why.
+ * Per-instruction policy of the AArch64 step: reject D4a privileged ops under `--strict-unpriv`, reject TC/frame-derived
+ * pointers passed to `msr-sysreg`/`tlbi-*`, refuse any FP/SIMD load that may read a saved frame link or a private TC word,
+ * then run `xav-a64-check-inst-policy`. "" or why.
  */
 /** @param {readonly unknown[]} ins @param {readonly unknown[]} st @param {XaiStrSet} fnEntries @param {XaiStrSet} localLbls @param {boolean} strictP @param {string} fnName @param {bigint} idx @param {bigint} t2InB @returns {string} */
 function xavA64InstPolicyErr(ins, st, fnEntries, localLbls, strictP, fnName, idx, t2InB) {
   const k = (al_truthy(xavA64FpLoadOpP(head(ins))) ? xavA64LinkLoadKind(ins, st, t2InB) : 0n);
   if ((al_truthy(strictP) && al_truthy(xavA64D4aPrivOpP(head(ins))))) {
     return (fnName + "@" + al_str(idx) + ": forbidden privileged/system instruction under --strict-unpriv: " + al_str(head(ins)));
+  } else if (((al_eq(head(ins), sym("msr-sysreg")) ||
+      al_eq(head(ins), sym("tlbi-aside1is")) ||
+      al_eq(head(ins), sym("tlbi-vae1is"))) &&
+    (al_truthy(xavA64TcRegP(xavI1(ins), st)) || al_truthy(xavA64UnkPtrRegP(xavI1(ins), st))))) {
+    return (fnName + "@" + al_str(idx) + ": forbidden " + al_str(head(ins)) + " from TC/unknown pointer x" + al_str(xavI1(ins)));
   } else if ((k === 1n)) {
     return (fnName + "@" + al_str(idx) + ": saved frame link escapes into an FP/SIMD register");
   } else if ((k === 2n)) {

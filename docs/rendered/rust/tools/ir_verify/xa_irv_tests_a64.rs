@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 66 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 68 fns, 0 structs | 2 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -7859,6 +7859,216 @@ fn xav_a64_run_ct_simd_loop(cases: Vec<Val>, rt_a: Vec<Val>, cnt: i64) -> (bool,
     }
 }
 
+/// Positive A64-W2 D4a fixtures: fixed-op TTBR0_EL1, TLBI ASIDE1IS/VAE1IS, DAIFSet/Clr #2, SGI, CNTVCT in non-strict mode.
+// local
+fn xav_a64_w2_d4a_pos_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-pos-d4a-ttbr0",
+            None,
+            xav_a64_dump("xfn_a64w2p1", vec![
+                vec![sym("lbl"), "xfn_a64w2p1"],
+                vec![sym("mrs-sysreg"), 1, 16640],
+                vec![sym("msr-sysreg"), 0, 16640],
+                vec![sym("isb")],
+                vec![sym("ret")]
+            ])
+        ],
+        vec![
+            "a64-pos-d4a-tlbi-asid",
+            None,
+            xav_a64_dump("xfn_a64w2p2", vec![
+                vec![sym("lbl"), "xfn_a64w2p2"],
+                vec![sym("dsb-ishst")],
+                vec![sym("tlbi-aside1is"), 0],
+                vec![sym("dsb-ish")],
+                vec![sym("isb")],
+                vec![sym("ret")]
+            ])
+        ],
+        vec![
+            "a64-pos-d4a-tlbi-va",
+            None,
+            xav_a64_dump("xfn_a64w2p3", vec![
+                vec![sym("lbl"), "xfn_a64w2p3"],
+                vec![sym("dsb-ishst")],
+                vec![sym("tlbi-vae1is"), 0],
+                vec![sym("dsb-ish")],
+                vec![sym("isb")],
+                vec![sym("ret")]
+            ])
+        ],
+        vec![
+            "a64-pos-d4a-daif-irq",
+            None,
+            xav_a64_dump("xfn_a64w2p4", vec![
+                vec![sym("lbl"), "xfn_a64w2p4"],
+                vec![sym("msr-daifset"), 2],
+                vec![sym("msr-daifclr"), 2],
+                vec![sym("ret")]
+            ])
+        ],
+        vec![
+            "a64-pos-d4a-sgi-cntvct",
+            None,
+            xav_a64_dump("xfn_a64w2p5", vec![
+                vec![sym("lbl"), "xfn_a64w2p5"],
+                vec![sym("mrs-sysreg"), 0, 24322],
+                vec![sym("dsb-ishst")],
+                vec![sym("msr-sysreg"), 1, 18013],
+                vec![sym("isb")],
+                vec![sym("ret")]
+            ])
+        ]
+    ]
+}
+
+/// Negative A64-W2 D4a fixtures: operand/allowlist checks in non-strict mode and strict rejection (reachable + dead).
+// local
+fn xav_a64_w2_d4a_neg_cases() -> Vec<Val> {
+    let sp = "forbidden privileged/system instruction under --strict-unpriv: ";
+    vec![
+        vec![
+            "a64-neg-d4a-strict-tlbi-asid",
+            true,
+            xav_a64_dump("xfn_a64w2n1", vec![vec![sym("lbl"), "xfn_a64w2n1"], vec![sym("tlbi-aside1is"), 0], vec![sym("ret")]]),
+            concat("xfn_a64w2n1@1: ", sp, "tlbi-aside1is")
+        ],
+        vec![
+            "a64-neg-d4a-strict-tlbi-va",
+            true,
+            xav_a64_dump("xfn_a64w2n2", vec![vec![sym("lbl"), "xfn_a64w2n2"], vec![sym("tlbi-vae1is"), 0], vec![sym("ret")]]),
+            concat("xfn_a64w2n2@1: ", sp, "tlbi-vae1is")
+        ],
+        vec![
+            "a64-neg-d4a-strict-daifset",
+            true,
+            xav_a64_dump("xfn_a64w2n3", vec![vec![sym("lbl"), "xfn_a64w2n3"], vec![sym("msr-daifset"), 2], vec![sym("ret")]]),
+            concat("xfn_a64w2n3@1: ", sp, "msr-daifset")
+        ],
+        vec![
+            "a64-neg-d4a-strict-daifclr",
+            true,
+            xav_a64_dump("xfn_a64w2n4", vec![vec![sym("lbl"), "xfn_a64w2n4"], vec![sym("msr-daifclr"), 2], vec![sym("ret")]]),
+            concat("xfn_a64w2n4@1: ", sp, "msr-daifclr")
+        ],
+        vec![
+            "a64-neg-d4a-strict-dead-tlbi",
+            true,
+            xav_a64_dump("xfn_a64w2n5", vec![
+                vec![sym("lbl"), "xfn_a64w2n5"],
+                vec![sym("movz"), 0, 1, 0],
+                vec![sym("ret")],
+                vec![sym("tlbi-aside1is"), 0]
+            ]),
+            concat("xfn_a64w2n5@3: ", sp, "tlbi-aside1is")
+        ],
+        vec![
+            "a64-neg-d4a-strict-dead-daif",
+            true,
+            xav_a64_dump("xfn_a64w2n6", vec![
+                vec![sym("lbl"), "xfn_a64w2n6"],
+                vec![sym("movz"), 0, 1, 0],
+                vec![sym("ret")],
+                vec![sym("msr-daifclr"), 2]
+            ]),
+            concat("xfn_a64w2n6@3: ", sp, "msr-daifclr")
+        ],
+        vec![
+            "a64-neg-d4a-strict-ttbr0",
+            true,
+            xav_a64_dump("xfn_a64w2n7", vec![vec![sym("lbl"), "xfn_a64w2n7"], vec![sym("msr-sysreg"), 0, 16640], vec![sym("ret")]]),
+            concat("xfn_a64w2n7@1: ", sp, "msr-sysreg")
+        ],
+        vec![
+            "a64-neg-d4a-tlbi-asid-x28",
+            None,
+            xav_a64_dump("xfn_a64w2n8", vec![vec![sym("lbl"), "xfn_a64w2n8"], vec![sym("tlbi-aside1is"), 28], vec![sym("ret")]]),
+            "forbidden tlbi-aside1is from x28"
+        ],
+        vec![
+            "a64-neg-d4a-tlbi-asid-badreg",
+            None,
+            xav_a64_dump("xfn_a64w2n9", vec![vec![sym("lbl"), "xfn_a64w2n9"], vec![sym("tlbi-aside1is"), 31], vec![sym("ret")]]),
+            "invalid tlbi-aside1is register operand"
+        ],
+        vec![
+            "a64-neg-d4a-tlbi-va-x28",
+            None,
+            xav_a64_dump("xfn_a64w2n10", vec![vec![sym("lbl"), "xfn_a64w2n10"], vec![sym("tlbi-vae1is"), 28], vec![sym("ret")]]),
+            "forbidden tlbi-vae1is from x28"
+        ],
+        vec![
+            "a64-neg-d4a-daifset-imm15",
+            None,
+            xav_a64_dump("xfn_a64w2n11", vec![vec![sym("lbl"), "xfn_a64w2n11"], vec![sym("msr-daifset"), 15], vec![sym("ret")]]),
+            "disallowed msr-daifset immediate (only #2 IRQ mask allowed): 15"
+        ],
+        vec![
+            "a64-neg-d4a-daifclr-imm0",
+            None,
+            xav_a64_dump("xfn_a64w2n12", vec![vec![sym("lbl"), "xfn_a64w2n12"], vec![sym("msr-daifclr"), 0], vec![sym("ret")]]),
+            "disallowed msr-daifclr immediate (only #2 IRQ mask allowed): 0"
+        ],
+        vec![
+            "a64-neg-d4a-daifset-oob",
+            None,
+            xav_a64_dump("xfn_a64w2n13", vec![vec![sym("lbl"), "xfn_a64w2n13"], vec![sym("msr-daifset"), 16], vec![sym("ret")]]),
+            "invalid msr-daifset immediate"
+        ],
+        vec![
+            "a64-neg-d4a-ttbr0-x28",
+            None,
+            xav_a64_dump("xfn_a64w2n14", vec![vec![sym("lbl"), "xfn_a64w2n14"], vec![sym("msr-sysreg"), 28, 16640], vec![sym("ret")]]),
+            "forbidden msr-sysreg from x28"
+        ],
+        vec![
+            "a64-neg-d4a-tlbi-asid-tc-derived",
+            None,
+            xav_a64_dump("xfn_a64w2n15", vec![
+                vec![sym("lbl"), "xfn_a64w2n15"],
+                vec![sym("mov-rr"), 0, 28],
+                vec![sym("tlbi-aside1is"), 0],
+                vec![sym("ret")]
+            ]),
+            "forbidden tlbi-aside1is from TC/unknown pointer x0"
+        ],
+        vec![
+            "a64-neg-d4a-tlbi-va-tc-derived",
+            None,
+            xav_a64_dump("xfn_a64w2n16", vec![
+                vec![sym("lbl"), "xfn_a64w2n16"],
+                vec![sym("add-i"), 0, 28, 16],
+                vec![sym("tlbi-vae1is"), 0],
+                vec![sym("ret")]
+            ]),
+            "forbidden tlbi-vae1is from TC/unknown pointer x0"
+        ],
+        vec![
+            "a64-neg-d4a-ttbr0-tc-derived",
+            None,
+            xav_a64_dump("xfn_a64w2n17", vec![
+                vec![sym("lbl"), "xfn_a64w2n17"],
+                vec![sym("mov-rr"), 0, 28],
+                vec![sym("msr-sysreg"), 0, 16640],
+                vec![sym("ret")]
+            ]),
+            "forbidden msr-sysreg from TC/unknown pointer x0"
+        ],
+        vec![
+            "a64-neg-d4a-ttbr0-unk-derived",
+            None,
+            xav_a64_dump("xfn_a64w2n18", vec![
+                vec![sym("lbl"), "xfn_a64w2n18"],
+                vec![sym("add-r"), 0, 28, 1],
+                vec![sym("msr-sysreg"), 0, 16640],
+                vec![sym("ret")]
+            ]),
+            "forbidden msr-sysreg from TC/unknown pointer x0"
+        ]
+    ]
+}
+
 /// Positive R181b fixtures: valid 32-bit unsigned division `udiv32` accepted under both Tier A and `--strict-unpriv`.
 // local
 fn xav_a64_r181b_pos_cases() -> Vec<Val> {
@@ -8140,7 +8350,10 @@ pub fn xav_run_a64_selftest(comp: String, td: String, rt_a: Vec<Val>, verbose: V
                                                                                                                                 xav_a64_neg_r159b_cases_b(),
                                                                                                                                 append(
                                                                                                                                     xav_a64_neg_r159c_cases(),
-                                                                                                                                    append(xav_a64_neg_r159c_cases_b(), append(xav_a64_neg_r181b_cases(), xav_a64_neg_csp_cases()))
+                                                                                                                                    append(
+                                                                                                                                        xav_a64_neg_r159c_cases_b(),
+                                                                                                                                        append(xav_a64_neg_r181b_cases(), append(xav_a64_w2_d4a_neg_cases(), xav_a64_neg_csp_cases()))
+                                                                                                                                    )
                                                                                                                                 )
                                                                                                                             )
                                                                                                                         )
@@ -8199,7 +8412,10 @@ pub fn xav_run_a64_selftest(comp: String, td: String, rt_a: Vec<Val>, verbose: V
                                                     xav_a64_r159_pos_cases(),
                                                     append(
                                                         xav_a64_r159b_pos_cases(),
-                                                        append(xav_a64_r159c_pos_cases(), append(xav_a64_r181b_pos_cases(), xav_a64_csp_pos_cases()))
+                                                        append(
+                                                            xav_a64_r159c_pos_cases(),
+                                                            append(xav_a64_r181b_pos_cases(), append(xav_a64_w2_d4a_pos_cases(), xav_a64_csp_pos_cases()))
+                                                        )
                                                     )
                                                 )
                                             )
