@@ -40,6 +40,9 @@ export class AgmpLiveEngine {
 
   async compileSource(source) {
     if (!this.ex) throw new Error('AgmpLiveEngine not initialized');
+    if (typeof source !== 'string') {
+      return { ok: false, code: -2, error: 'Source must be a string' };
+    }
     const mySeq = ++this.compileSeq;
     const t0 = performance.now();
     const srcBytes = TE.encode(source);
@@ -54,16 +57,21 @@ export class AgmpLiveEngine {
       await this._spawnLivec();
       return { ok: false, code: -1, error: `livec trapped & respawned: ${err.message || err}` };
     }
-    if (n <= 0) {
-      return { ok: false, code: n, error: `AGMP compile/audit rejected (rc=${n})` };
+    if (n <= 0 || n > this.outCap) {
+      return { ok: false, code: n > 0 ? -4 : n, error: `AGMP compile/audit rejected (rc=${n})` };
     }
     const wasmBytes = new Uint8Array(this.ex.memory.buffer, this.outPtr, n).slice();
     const tCompileMs = performance.now() - t0;
-    const mod = await WebAssembly.compile(wasmBytes);
-    if (WebAssembly.Module.imports(mod).length !== 0) {
-      return { ok: false, code: -2, error: 'Compiled mutator must have zero imports' };
+    let mod, inst;
+    try {
+      mod = await WebAssembly.compile(wasmBytes);
+      if (WebAssembly.Module.imports(mod).length !== 0) {
+        return { ok: false, code: -2, error: 'Compiled mutator must have zero imports' };
+      }
+      inst = await WebAssembly.instantiate(mod, {});
+    } catch (err) {
+      return { ok: false, code: -7, error: `Wasm compile/instantiate failed: ${err.message || err}` };
     }
-    const inst = await WebAssembly.instantiate(mod, {});
     const tTotalMs = performance.now() - t0;
     if (mySeq !== this.compileSeq) {
       return { ok: false, code: -2, superseded: true, error: 'Superseded by newer compile' };
@@ -75,26 +83,46 @@ export class AgmpLiveEngine {
 
   runActive(telemetry64, params64, gen) {
     if (!this.activeMutInst) return { ok: false, code: -3, agov: null };
+    if (!telemetry64 || telemetry64.length < 64 || !params64 || params64.length < 64) {
+      return { ok: false, code: -2, agov: null };
+    }
     const t0 = performance.now();
     const ex = this.activeMutInst.exports;
+    if (!ex || !ex.memory || typeof ex.agmp_mutate !== 'function' || ex.memory.buffer.byteLength < 6144) {
+      return { ok: false, code: -7, agov: null };
+    }
     const dv = new DataView(ex.memory.buffer);
     for (let i = 0; i < 64; i++) {
       dv.setFloat64(i * 8, Number.isFinite(telemetry64[i]) ? telemetry64[i] : 0, true);
       dv.setFloat64(512 + i * 8, Number.isFinite(params64[i]) ? params64[i] : 0, true);
     }
-    const n = ex.agmp_mutate(gen >>> 0);
-    if (n <= 0 || n > 2320) {
-      return { ok: false, code: n, agov: null, runMs: performance.now() - t0 };
+    let n;
+    try {
+      n = ex.agmp_mutate(gen >>> 0);
+    } catch (_) {
+      return { ok: false, code: -1, agov: null, runMs: performance.now() - t0 };
+    }
+    if (n < 528 || n > 2320 || 1024 + n > ex.memory.buffer.byteLength) {
+      return { ok: false, code: n <= 0 ? n : -7, agov: null, runMs: performance.now() - t0 };
     }
     const agov = new Uint8Array(ex.memory.buffer, 1024, n).slice();
+    const adv = new DataView(agov.buffer, agov.byteOffset, agov.byteLength);
+    if (adv.getUint32(0, true) !== 0x564f4741 || adv.getUint16(4, true) !== 1) {
+      return { ok: false, code: -7, agov: null, runMs: performance.now() - t0 };
+    }
     return { ok: true, code: n, agov, runMs: performance.now() - t0 };
   }
 
   auditRawWasm(wasmBytes) {
     if (!this.ex) return -3;
+    if (!(wasmBytes instanceof Uint8Array) || wasmBytes.byteLength === 0) return -2;
     if (wasmBytes.byteLength > this.outCap) return -4;
-    new Uint8Array(this.ex.memory.buffer, this.outPtr, wasmBytes.byteLength).set(wasmBytes);
-    return this.ex.agmp_livec_audit(this.outPtr, wasmBytes.byteLength);
+    try {
+      new Uint8Array(this.ex.memory.buffer, this.outPtr, wasmBytes.byteLength).set(wasmBytes);
+      return this.ex.agmp_livec_audit(this.outPtr, wasmBytes.byteLength);
+    } catch (_) {
+      return -1;
+    }
   }
 }
 

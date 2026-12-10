@@ -163,9 +163,11 @@ export function validateAgdl(bytes) {
       totalStars += stars;
       if (totalStars > 2048 || !f32ok(off + 8) || !f32ok(off + 12)) return null;
     } else if (op === 8) {
-      if (!f32ok(off + 4) || !f32ok(off + 8) || !f32ok(off + 12) || !f32ok(off + 16)) return null;
+      if (!f32ok(off + 4) || !f32ok(off + 8) || !f32ok(off + 12) || !f32ok(off + 16) ||
+          dv.getFloat32(off + 12, true) < 0 || dv.getFloat32(off + 16, true) < 0) return null;
     } else if (op === 9) {
-      if (!f32ok(off + 4) || !f32ok(off + 8) || !f32ok(off + 12) || !f32ok(off + 16) || !f32ok(off + 20)) return null;
+      if (!f32ok(off + 4) || !f32ok(off + 8) || !f32ok(off + 12) || !f32ok(off + 16) || !f32ok(off + 20) ||
+          dv.getFloat32(off + 12, true) < 0 || dv.getFloat32(off + 16, true) < 0) return null;
     } else if (op === 10) {
       if (!f32ok(off + 4) || !f32ok(off + 8) || !f32ok(off + 12)) return null;
     } else if (op === 11) {
@@ -637,7 +639,13 @@ export class AlienGameHost {
       // Pin checkpoint's execCid independently (R14-3 / Section 4.1)
       if (this.checkpoint) this._cacheRelease(this.checkpoint.execCid);
       this._cacheAcquire(execCid, wasmBytes);
-      this.checkpoint = { bytes: snap0.bytes, tick: frame0.tick, execCid, logCursor: 0 };
+      this.checkpoint = {
+        bytes: snap0.bytes,
+        tick: frame0.tick,
+        execCid,
+        logCursor: 0,
+        params: new Float64Array(this.params),
+      };
       if (this.replayEnabled) {
         this.replayInitialAgst = snap0.bytes;
         this.replayRecords = [];
@@ -667,7 +675,7 @@ export class AlienGameHost {
   }
 
   readTelemetry() {
-    if (this.lifecycleState !== 'running' || !this.ex) return null;
+    if ((this.lifecycleState !== 'running' && this.lifecycleState !== 'probation') || !this.ex) return null;
     const res = this._readExportBytes(this.ex, this.slabs, 'meta', this.ex.ag_telemetry, 512);
     if (res.rc !== 512) return null;
     const dv = new DataView(res.bytes.buffer, res.bytes.byteOffset, 512);
@@ -677,7 +685,7 @@ export class AlienGameHost {
   }
 
   snapshot() {
-    if (this.lifecycleState !== 'running' || !this.ex) return null;
+    if ((this.lifecycleState !== 'running' && this.lifecycleState !== 'probation') || !this.ex) return null;
     const res = this._readExportBytes(this.ex, this.slabs, 'snap', this.ex.ag_snapshot, AG_MAX_AGST_BYTES);
     return res.rc > 0 ? res.bytes : null;
   }
@@ -702,7 +710,13 @@ export class AlienGameHost {
       if (oldCid) this._cacheRelease(oldCid);
     }
     const copy = new Uint8Array(agstBytes);
-    this.checkpoint = { bytes: copy, tick: frame.tick, execCid: this.activeExecCid, logCursor: 0 };
+    this.checkpoint = {
+      bytes: copy,
+      tick: frame.tick,
+      execCid: this.activeExecCid,
+      logCursor: 0,
+      params: new Float64Array(this.params),
+    };
     if (this.replayEnabled) {
       this.replayInitialAgst = copy;
       this.replayRecords = [];
@@ -727,7 +741,7 @@ export class AlienGameHost {
       // During probation, keep prevLogCursor aligned or defer trim until commit/rollback.
       const cut = this.checkpoint ? this.checkpoint.logCursor : 0;
       const safeCut = this.probation ? Math.min(cut, this.probation.prevLogCursor) : cut;
-      if (safeCut > 0 && safeCut <= this.replayRecords.length) {
+      if (safeCut > 0 && safeCut === cut && safeCut <= this.replayRecords.length) {
         let freed = 0;
         for (let i = 0; i < safeCut; i++) {
           const r = this.replayRecords[i];
@@ -802,6 +816,8 @@ export class AlienGameHost {
       this.ex = fresh.ex;
       this.slabs = fresh.slabs;
       this.contract = contract;
+      if (cp.params) this.params.set(cp.params);
+      this.paramsDirty = false;
       this.lastFrame = frame;
       this.lastTick = frame.tick;
       this.mutatorGen = frame.mutatorGen;
@@ -835,6 +851,9 @@ export class AlienGameHost {
       return { ok: false, code: AG_ERR_LIMIT, reason: `Candidate size ${wasmBytes.byteLength} exceeds 2 MiB limit` };
     }
     const alreadyCached = this.wasmCache.has(execCid);
+    if (alreadyCached && !this._bytesEqual(this.wasmCache.get(execCid).bytes, wasmBytes)) {
+      return { ok: false, code: AG_ERR_BAD_INPUT, reason: `wasmCache execCid collision for ${execCid}: content differs` };
+    }
     if (!alreadyCached && (this._cacheBytes() + wasmBytes.byteLength > AG_WASM_CACHE_MAX_BYTES ||
                            this.wasmCache.size >= AG_WASM_CACHE_MAX_SEGMENTS)) {
       return { ok: false, code: AG_ERR_LIMIT, reason: 'Candidate + active pinned bytes exceed wasmCache 16 MiB / 8-segment budget' };
@@ -909,8 +928,10 @@ export class AlienGameHost {
       this.lastTick = frame.tick;
       this.probation = {
         startTick: frame.tick,
+        healthyTicks: 0,
         prevExecCid,
         prevSnapshot: preSnap.bytes,
+        prevParams: new Float64Array(this.params),
         prevLogCursor: this.replayRecords.length,
         candExecCid: execCid,
       };
@@ -955,6 +976,8 @@ export class AlienGameHost {
       this.slabs = fresh.slabs;
       this.activeExecCid = prob.prevExecCid;
       this.contract = contract;
+      if (prob.prevParams) this.params.set(prob.prevParams);
+      this.paramsDirty = false;
       this.lastFrame = frame;
       this.lastTick = frame.tick;
       this.mutatorGen = frame.mutatorGen;
@@ -968,6 +991,8 @@ export class AlienGameHost {
       return frame;
     } catch (err) {
       this._cacheRelease(prob.candExecCid);
+      this._cacheRelease(prob.prevExecCid);
+      this.activeExecCid = null;
       this.lifecycleState = 'halted';
       if (this.onFatal) this.onFatal(`Probation rollback failed: ${err}`);
       return null;
@@ -1010,12 +1035,24 @@ export class AlienGameHost {
       const frame = validateAgdl(rdl.bytes);
       if (!frame) return await onFault('ag_render emitted invalid AGDL v1');
 
+      const prevTick = this.lastTick;
+      if (inProbation && this.probation) {
+        const stepDelta = u32Delta(frame.tick, prevTick);
+        if (stepDelta >= 0x80000000) {
+          return await this._revertProbation('Candidate tick regressed during probation');
+        }
+        this.probation.healthyTicks++;
+      }
+
       this.lastFrame = frame;
       this.lastTick = frame.tick;
       this._recordReplay(aginBytes, ovrBytes, dtUs | 0);
 
-      // Probation completion after AG_PROBATION_TICKS (120) healthy ticks
-      if (inProbation && this.probation && u32Delta(frame.tick, this.probation.startTick) >= AG_PROBATION_TICKS) {
+      // Probation completion requires BOTH AG_PROBATION_TICKS (120) healthy steps AND monotonic tick progress
+      const probTickDelta = (inProbation && this.probation) ? u32Delta(frame.tick, this.probation.startTick) : 0;
+      if (inProbation && this.probation &&
+          this.probation.healthyTicks >= AG_PROBATION_TICKS &&
+          probTickDelta >= AG_PROBATION_TICKS && probTickDelta < 0x80000000) {
         const snap = this._readExportBytes(this.ex, this.slabs, 'snap', this.ex.ag_snapshot, AG_MAX_AGST_BYTES);
         if (snap.rc <= 0) return await this._revertProbation(`Probation commit snapshot failed (${snap.rc})`);
         const oldProb = this.probation;
@@ -1031,6 +1068,7 @@ export class AlienGameHost {
           tick: frame.tick,
           execCid: this.activeExecCid,
           logCursor: this.replayRecords.length,
+          params: new Float64Array(this.params),
         };
         this._cacheRelease(oldProb.prevExecCid);
         this.consecutiveRecoveries = 0;
@@ -1040,21 +1078,25 @@ export class AlienGameHost {
           await this.hotReload(next.wasmBytes, next.execCid);
         }
         return this.lastFrame;
-      } else if (!inProbation && this.checkpoint && u32Delta(frame.tick, this.checkpoint.tick) >= AG_CHECKPOINT_INTERVAL_TICKS) {
-        const snap = this._readExportBytes(this.ex, this.slabs, 'snap', this.ex.ag_snapshot, AG_MAX_AGST_BYTES);
-        if (snap.rc > 0) {
-          const oldCid = this.checkpoint.execCid;
-          if (oldCid !== this.activeExecCid) {
-            this._cacheAcquire(this.activeExecCid, this.wasmCache.get(this.activeExecCid).bytes);
-            this._cacheRelease(oldCid);
+      } else if (!inProbation && this.checkpoint) {
+        const cpDelta = u32Delta(frame.tick, this.checkpoint.tick);
+        if (cpDelta >= AG_CHECKPOINT_INTERVAL_TICKS && cpDelta < 0x80000000) {
+          const snap = this._readExportBytes(this.ex, this.slabs, 'snap', this.ex.ag_snapshot, AG_MAX_AGST_BYTES);
+          if (snap.rc > 0) {
+            const oldCid = this.checkpoint.execCid;
+            if (oldCid !== this.activeExecCid) {
+              this._cacheAcquire(this.activeExecCid, this.wasmCache.get(this.activeExecCid).bytes);
+              this._cacheRelease(oldCid);
+            }
+            this.checkpoint = {
+              bytes: snap.bytes,
+              tick: frame.tick,
+              execCid: this.activeExecCid,
+              logCursor: this.replayRecords.length,
+              params: new Float64Array(this.params),
+            };
+            this.consecutiveRecoveries = 0;
           }
-          this.checkpoint = {
-            bytes: snap.bytes,
-            tick: frame.tick,
-            execCid: this.activeExecCid,
-            logCursor: this.replayRecords.length,
-          };
-          this.consecutiveRecoveries = 0;
         }
       }
       return frame;

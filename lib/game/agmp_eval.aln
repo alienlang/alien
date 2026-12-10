@@ -42,9 +42,11 @@
         ((r/Err rc) (r/Err rc))
         ((r/Ok st1) (eval-seq (cdr es) env st1 depth)))))
 
+  ;; Executes a repeat loop `k` times and returns 0.0 (matching Wasm compiler semantics).
   (def- eval-repeat ((k i64) (body gast/AgmpExpr) (env (list (pair str f64))) (st EvalState) (depth i64)) -> (r/Result EvalState i64)
     (if (fx<= k 0)
-      (r/Ok st)
+      (r/Ok (make-evalstate (evalstate-fuel st) (evalstate-tel st) (evalstate-params st)
+                            (evalstate-spawns st) (evalstate-fxs st) 0.0))
       (match (step-fuel st 2)
         ((r/Err rc) (r/Err rc))
         ((r/Ok st0)
@@ -225,7 +227,21 @@
   (def- clone-f64-64 ((src f64-vec) (dst f64-vec) (i i64)) -> f64-vec
     (if (fx>= i 64) dst (clone-f64-64 src (f64-vec-set dst i (gcore/ag-clean-f64 (at src i))) (fx+ i 1))))
 
+  ;; Evaluates a pre-parsed AGMP AST with strict node-count, index, and buffer-length bounds, emitting AGOV v1 bytes.
   (def agmp-eval-ast ((ast gast/AgmpExpr) (tel f64-vec) (params f64-vec) (gen i64)) -> (r/Result str i64)
+    (cond
+      ((not (gast/agmp-ast-bounds-ok? ast)) (r/Err (gcore/ag-err-bad-input)))
+      ((fx> (gast/agmp-expr-nodes ast) 512) (r/Err (gcore/ag-err-limit)))
+      (t (eval-ast-body ast tel params gen))))
+
+  ;; Parses and evaluates AGMP v1 source text into canonical AGOV v1 bytes.
+  (def agmp-eval-source ((src str) (tel f64-vec) (params f64-vec) (gen i64)) -> (r/Result str i64)
+    (match (gast/agmp-parse-source src)
+      ((r/None) (r/Err (gcore/ag-err-bad-input)))
+      ((r/Some ast) (eval-ast-body ast tel params gen))))
+
+  ;; Evaluates a node-count-validated AGMP AST into AGOV v1 bytes.
+  (def- eval-ast-body ((ast gast/AgmpExpr) (tel f64-vec) (params f64-vec) (gen i64)) -> (r/Result str i64)
     (if (or (not (fx= (f64-vec-len tel) 64)) (not (fx= (f64-vec-len params) 64)))
       (r/Err (gcore/ag-err-bad-input))
       (let ((st0 (make-evalstate (gguard/agmp-max-fuel) tel (clone-f64-64 params (f64-vec-make 64 0.0) 0) nil nil 0.0)))
@@ -233,9 +249,4 @@
           ((r/Err rc) (r/Err rc))
           ((r/Ok st1)
            (r/Ok (encode-agov-full gen (evalstate-params st1) (evalstate-spawns st1) (evalstate-fxs st1))))))))
-
-  (def agmp-eval-source ((src str) (tel f64-vec) (params f64-vec) (gen i64)) -> (r/Result str i64)
-    (match (gast/agmp-parse-source src)
-      ((r/None) (r/Err (gcore/ag-err-bad-input)))
-      ((r/Some ast) (agmp-eval-ast ast tel params gen))))
 )
