@@ -597,6 +597,7 @@ i64 blk_kernel_rw4k_timeout(u64 sector, u8 *buf4k, int is_write, u64 timeout_ms)
     i64 rc = blk_submit(BLKQ, VQ_LEN, (i64)G_DMA_BLKQ, (i64)sector,
                         (i64)(G_DMA_STAGE | (is_write ? 1ULL : 0ULL)), 4096);
     if (rc == 0) vdev_notify(VBLK, VDEV_LEN, 0);
+    u64 orig_rf = rf;
     spin_unlock_irqrestore(&frame_lock, rf);
     u64 t0 = rdtsc(), lim = timeout_ms * tsc_khz;
     int timed_out = 0;
@@ -607,12 +608,13 @@ i64 blk_kernel_rw4k_timeout(u64 sector, u8 *buf4k, int is_write, u64 timeout_ms)
         }
         __asm__ volatile("sti; pause; cli" ::: "memory");
     }
-    rf = spin_lock_irqsave(&frame_lock);
+    u64 rf2 = spin_lock_irqsave(&frame_lock);
+    (void)rf2;
     i64 done = (rc == 0 && !timed_out) ? blk_done(BLKQ, VQ_LEN) : -2;
     if (done == 1 && !is_write) memcpy(buf4k, (const void *)(uintptr_t)G_DMA_STAGE, 4096);
     blk_busy = 0;
     pin_kernel(0, 0);
-    spin_unlock_irqrestore(&frame_lock, rf);
+    spin_unlock_irqrestore(&frame_lock, orig_rf);
     return done == 1 ? 0 : AOS_EIO;
 }
 
