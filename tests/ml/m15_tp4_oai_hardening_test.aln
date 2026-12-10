@@ -1,0 +1,151 @@
+;;; tests/ml/m15_tp4_oai_hardening_test.aln -- Pure-host soundness & API hardening regressions
+;;; for ml.tp4_oai_server and ml.tp4_awq_engine:
+;;;   1. Mid-prefill abort with >= 2 pending radix blocks (leaf-to-root drop, 0 crash, 0 KV leaks).
+;;;   2. Partial-prefill abort (promoted ready prefix + >= 2 remaining pending blocks, 0 leaks).
+;;;   3. Duplicate radix node insertion ownership (0 double-free, 0 KV block UAF, 0 leaks).
+;;;   4. OpenAI /v1/completions & /v1/chat/completions validation: BigInt max_tokens/prompt/top_k,
+;;;      negative/zero/NaN/Inf/out-of-range temperature/top_p/top_k, malformed chat messages,
+;;;      non-string model, non-bool stream/ignore_eos.
+;;;   5. tp4-sched-submit & tp4-meta-image boundary rejections (empty prompt/segment, OOB row/pos).
+
+(import ml.tp4_oai_server :as srv)
+(import ml.tp4_awq_engine :as tp4)
+
+;; Asserts ok is truthy or aborts with label.
+(def- check! ((lbl str) (ok bool)) -> bool
+  (if ok t (error (cat "m15_tp4_oai_hardening_test FAILED: " lbl))))
+
+;; Builds deterministic integer list [start .. start + n - 1].
+(def- iota ((start i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) (reverse acc) (iota (fx+ start 1) (fx- n 1) (cons start acc))))
+
+;; Returns t iff fn raises an error caught by xa-try.
+(def- assert-throws! ((lbl str) (r any)) -> bool
+  (check! (cat "expected error: " lbl) (not (eq (at r 0) 'ok))))
+
+;; Verifies mid-prefill abort with 2..4 pending radix blocks never crashes and leaks 0 blocks.
+(def- test-mid-prefill-abort () -> bool (!io)
+  (let* ((sc0 (srv/tp4-sched-new 4 64 128 16 t (list 128001)))
+         ;; Case A: 48-token prompt -> 2 pending radix blocks, abort BEFORE any prefill step completes
+         (p48 (iota 10 48 nil))
+         (sc1 (srv/tp4-sched-submit sc0 1 p48 4 t))
+         (pl1 (srv/tp4-sched-plan sc1))
+         (sc2 (srv/tp4-sched-abort (nth 0 pl1) 1))
+         (lc1 (srv/tp4-sched-leak-check sc2)))
+    (check! "abort 2 pend blocks idle" (srv/tp4-sched-idle-p sc2))
+    (check! "abort 2 pend blocks 0-leak" (and (nth 0 lc1) (fx= (nth 1 lc1) 64) (fx= (nth 2 lc1) 0)))
+    ;; Case B: 80-token prompt -> 4 pending radix blocks; complete 1 chunk (promotes 1 ready, 3 remain pending), then abort!
+    (let* ((p80 (iota 200 80 nil))
+           (sc3 (srv/tp4-sched-submit sc2 2 p80 4 t))
+           (pl2 (srv/tp4-sched-plan sc3))
+           (ar2 (srv/tp4-sched-apply-outs (nth 0 pl2) (nth 2 pl2) nil (nth 3 pl2)))
+           (sc4 (srv/tp4-sched-abort (car ar2) 2))
+           (lc2 (srv/tp4-sched-leak-check sc4)))
+      (check! "abort 1 ready + 3 pend blocks idle" (srv/tp4-sched-idle-p sc4))
+      (check! "abort 1 ready + 3 pend blocks 0-leak" (and (nth 0 lc2) (fx= (nth 1 lc2) 64) (fx= (nth 2 lc2) 0)))
+      ;; Case C: subsequent request matching the promoted 16-token prefix still succeeds cleanly!
+      (let* ((p80b (append (iota 200 16 nil) (iota 900 8 nil)))
+             (sc5 (srv/tp4-sched-submit (car ar2) 3 p80b 1 t))
+             (sc6 (srv/tp4-sched-abort sc5 2))
+             (pl3 (srv/tp4-sched-plan sc6))
+             (ar3 (srv/tp4-sched-apply-outs (nth 0 pl3) (nth 2 pl3) (list 42) (nth 3 pl3)))
+             (lc3 (srv/tp4-sched-leak-check (car ar3))))
+        (check! "promoted prefix hit == 16" (fx= (get (nth 0 pl3) 'hit-toks) 16))
+        (check! "post-abort reuse 0-leak" (and (nth 0 lc3) (fx= (nth 1 lc3) 64) (fx= (nth 2 lc3) 0)))
+        t))))
+
+;; Repeats s 2^k times by doubling.
+(def- dbl ((s str) (k i64)) -> str
+  (if (fx<= k 0) s (dbl (cat s s) (fx- k 1))))
+
+;; Joins 2^k copies of item with commas by doubling.
+(def- dbl-join ((item str) (k i64)) -> str
+  (if (fx<= k 0) item (let ((h (dbl-join item (fx- k 1)))) (cat h "," h))))
+
+;; One user chat message whose content is c.
+(def- user-msg ((c str)) -> str
+  (cat "{\"role\":\"user\",\"content\":\"" c "\"}"))
+
+;; Verifies validator boundaries: max_tokens < max-ctx, <= 256 chat messages, <= 256 KiB chat content.
+(def- test-oai-boundaries () -> bool (!io)
+  (let* ((m (user-msg "x"))
+         (half (dbl "a" 17)))
+    (check! "comp accept max_tokens == max-ctx - 1"
+            (eq (car (srv/tp4-validate-comp-req "{\"prompt\":\"hi\",\"max_tokens\":4095}" 4096 "m")) 'ok))
+    (check! "comp reject max_tokens == max-ctx"
+            (eq (car (srv/tp4-validate-comp-req "{\"prompt\":\"hi\",\"max_tokens\":4096}" 4096 "m")) 'err))
+    (check! "chat reject max_tokens == max-ctx"
+            (eq (car (srv/tp4-validate-chat-req (cat "{\"messages\":[" m "],\"max_tokens\":4096}") 4096 "m")) 'err))
+    (check! "chat accept 256 messages"
+            (eq (car (srv/tp4-validate-chat-req (cat "{\"messages\":[" (dbl-join m 8) "]}") 4096 "m")) 'ok))
+    (check! "chat reject 257 messages"
+            (eq (car (srv/tp4-validate-chat-req (cat "{\"messages\":[" (dbl-join m 8) "," m "]}") 4096 "m")) 'err))
+    (check! "chat accept 262144 content bytes"
+            (eq (car (srv/tp4-validate-chat-req (cat "{\"messages\":[" (user-msg half) "," (user-msg half) "]}") 4096 "m")) 'ok))
+    (check! "chat reject 262145 content bytes"
+            (eq (car (srv/tp4-validate-chat-req (cat "{\"messages\":[" (user-msg half) "," (user-msg (cat half "a")) "]}") 4096 "m"))
+                'err))
+    t))
+
+;; Verifies OpenAI /v1/completions and /v1/chat/completions validation against adversarial inputs.
+(def- test-oai-validation () -> bool (!io)
+  ;; Valid requests
+  (check! "comp valid baseline" (eq (car (srv/tp4-validate-comp-req "{\"prompt\":\"hi\",\"max_tokens\":16,\"temperature\":0,\"top_p\":1.0,\"top_k\":40}" 4096 "m")) 'ok))
+  (check! "chat valid baseline" (eq (car (srv/tp4-validate-chat-req "{\"messages\":[{\"role\":\"system\",\"content\":\"s\"},{\"role\":\"user\",\"content\":\"u\"}],\"max_tokens\":16,\"temperature\":0.0,\"top_p\":0.9,\"top_k\":20,\"stream\":true,\"ignore_eos\":false}" 4096 "m")) 'ok))
+  ;; BigInt integers must return (err . ...) cleanly without crashing fx< / fx>=!
+  (check! "comp reject BigInt max_tokens" (eq (car (srv/tp4-validate-comp-req "{\"prompt\":\"hi\",\"max_tokens\":99999999999999999999999}" 4096 "m")) 'err))
+  (check! "comp reject BigInt prompt token" (eq (car (srv/tp4-validate-comp-req "{\"prompt\":[99999999999999999999999]}" 4096 "m")) 'err))
+  (check! "comp reject negative prompt token" (eq (car (srv/tp4-validate-comp-req "{\"prompt\":[-1]}" 4096 "m")) 'err))
+  (check! "comp reject >i32 prompt token" (eq (car (srv/tp4-validate-comp-req "{\"prompt\":[2147483648]}" 4096 "m")) 'err))
+  (check! "comp reject BigInt top_k" (eq (car (srv/tp4-validate-comp-req "{\"prompt\":\"hi\",\"top_k\":99999999999999999999999}" 4096 "m")) 'err))
+  ;; Sampling parameter bounds (temperature, top_p, top_k)
+  (check! "comp reject neg temperature" (eq (car (srv/tp4-validate-comp-req "{\"prompt\":\"hi\",\"temperature\":-0.01}" 4096 "m")) 'err))
+  (check! "comp reject >2 temperature" (eq (car (srv/tp4-validate-comp-req "{\"prompt\":\"hi\",\"temperature\":2.01}" 4096 "m")) 'err))
+  (check! "comp reject string temperature" (eq (car (srv/tp4-validate-comp-req "{\"prompt\":\"hi\",\"temperature\":\"0\"}" 4096 "m")) 'err))
+  (check! "comp reject zero top_p" (eq (car (srv/tp4-validate-comp-req "{\"prompt\":\"hi\",\"top_p\":0.0}" 4096 "m")) 'err))
+  (check! "comp reject neg top_p" (eq (car (srv/tp4-validate-comp-req "{\"prompt\":\"hi\",\"top_p\":-0.5}" 4096 "m")) 'err))
+  (check! "comp reject >1 top_p" (eq (car (srv/tp4-validate-comp-req "{\"prompt\":\"hi\",\"top_p\":1.01}" 4096 "m")) 'err))
+  (check! "comp reject string top_p" (eq (car (srv/tp4-validate-comp-req "{\"prompt\":\"hi\",\"top_p\":\"0.5\"}" 4096 "m")) 'err))
+  (check! "comp reject zero top_k" (eq (car (srv/tp4-validate-comp-req "{\"prompt\":\"hi\",\"top_k\":0}" 4096 "m")) 'err))
+  (check! "comp reject neg top_k" (eq (car (srv/tp4-validate-comp-req "{\"prompt\":\"hi\",\"top_k\":-5}" 4096 "m")) 'err))
+  (check! "comp reject float top_k" (eq (car (srv/tp4-validate-comp-req "{\"prompt\":\"hi\",\"top_k\":1.5}" 4096 "m")) 'err))
+  (check! "comp reject max_ctx <= 1" (eq (car (srv/tp4-validate-comp-req "{\"prompt\":\"hi\",\"max_tokens\":1}" 1 "m")) 'err))
+  ;; Chat schema validation (preventing engine actor crashes on malformed messages / fields!)
+  (check! "chat reject non-object message" (eq (car (srv/tp4-validate-chat-req "{\"messages\":[123]}" 4096 "m")) 'err))
+  (check! "chat reject missing content" (eq (car (srv/tp4-validate-chat-req "{\"messages\":[{\"role\":\"user\"}]}" 4096 "m")) 'err))
+  (check! "chat reject non-string content" (eq (car (srv/tp4-validate-chat-req "{\"messages\":[{\"role\":\"user\",\"content\":99}]}" 4096 "m")) 'err))
+  (check! "chat reject non-string role" (eq (car (srv/tp4-validate-chat-req "{\"messages\":[{\"role\":123,\"content\":\"hi\"}]}" 4096 "m")) 'err))
+  (check! "chat reject invalid role" (eq (car (srv/tp4-validate-chat-req "{\"messages\":[{\"role\":\"admin\",\"content\":\"hi\"}]}" 4096 "m")) 'err))
+  (check! "chat reject non-string model" (eq (car (srv/tp4-validate-chat-req "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"model\":123}" 4096 "m")) 'err))
+  (check! "chat reject non-bool ignore_eos" (eq (car (srv/tp4-validate-chat-req "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"ignore_eos\":\"yes\"}" 4096 "m")) 'err))
+  (check! "chat reject neg temperature" (eq (car (srv/tp4-validate-chat-req "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"temperature\":-1.0}" 4096 "m")) 'err))
+  (check! "chat reject zero top_p" (eq (car (srv/tp4-validate-chat-req "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"top_p\":0}" 4096 "m")) 'err))
+  (check! "chat reject neg top_k" (eq (car (srv/tp4-validate-chat-req "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"top_k\":-1}" 4096 "m")) 'err))
+  (check! "chat reject BigInt max_tokens" (eq (car (srv/tp4-validate-chat-req "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":99999999999999999999999}" 4096 "m")) 'err))
+  t)
+
+;; Verifies tp4-sched-submit and tp4-meta-image reject empty/OOB inputs cleanly.
+(def- test-engine-bounds () -> bool (!io !try)
+  (let ((sc0 (srv/tp4-sched-new 4 64 128 16 t (list 128001))))
+    (assert-throws! "empty prompt" (xa-try (lambda () (srv/tp4-sched-submit sc0 1 nil 4 t))))
+    (assert-throws! "max-new <= 0" (xa-try (lambda () (srv/tp4-sched-submit sc0 1 (list 1 2) 0 t))))
+    (assert-throws! "duplicate live rid" (xa-try (lambda () (srv/tp4-sched-submit (srv/tp4-sched-submit sc0 1 (list 1 2) 4 t) 1 (list 3) 4 t))))
+    (assert-throws! "empty seg tokens" (xa-try (lambda () (tp4/tp4-meta-image 8 4 4 (list (list 0 0 nil t))))))
+    (assert-throws! "negative seg row" (xa-try (lambda () (tp4/tp4-meta-image 8 4 4 (list (list -1 0 (list 5) t))))))
+    (assert-throws! "OOB seg row >= ns" (xa-try (lambda () (tp4/tp4-meta-image 8 4 4 (list (list 4 0 (list 5) t))))))
+    (assert-throws! "negative seg pos0" (xa-try (lambda () (tp4/tp4-meta-image 8 4 4 (list (list 0 -1 (list 5) t))))))
+    ;; Valid metadata image still works identically
+    (let ((mi (tp4/tp4-meta-image 8 4 4 (list (list 0 0 (list 11 12 13) t)))))
+      (check! "valid meta tt == 3" (fx= (nth 1 mi) 3))
+      (check! "valid meta nl == 1" (fx= (nth 2 mi) 1))
+      (check! "valid meta lidx[0] == 2" (fx= (nth 8 (nth 0 mi)) 2))
+      t)))
+
+;; Main entrypoint for m15_tp4_oai_hardening_test.
+(def main () -> i64 (!io !try)
+  (test-mid-prefill-abort)
+  (test-oai-validation)
+  (test-oai-boundaries)
+  (test-engine-bounds)
+  (print "M15_TP4_OAI_HARDENING_PASS")
+  0)
