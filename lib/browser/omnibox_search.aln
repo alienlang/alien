@@ -5,7 +5,7 @@
 
 (module browser.omnibox_search
   (export
-    OMNIBOX-MAX-RESULTS OMNIBOX-MAX-DOCS
+    OMNIBOX-MAX-RESULTS OMNIBOX-MAX-DOCS OMNIBOX-MAX-QUERY-BYTES
     OmniboxDoc make-omniboxdoc omniboxdoc-p
     omniboxdoc-id omniboxdoc-kind omniboxdoc-url omniboxdoc-title omniboxdoc-visits
     OmniboxHit make-omniboxhit omniboxhit-p omniboxhit-doc omniboxhit-score
@@ -23,6 +23,9 @@
 
   ;; Maximum documents retained in one in-memory omnibox index.
   (def OMNIBOX-MAX-DOCS () -> i64 4096)
+
+  ;; Maximum query length in bytes accepted by omnibox-search (prevents unbounded tokenization DoS).
+  (def OMNIBOX-MAX-QUERY-BYTES () -> i64 256)
 
   ;; Maximum URL length accepted by the omnibox index.
   (def- OMNIBOX-MAX-URL-BYTES () -> i64 2048)
@@ -157,20 +160,22 @@
   ;; Execute an instant prefix/BM25 search query returning hits and updated index with keystroke SearchCache.
   (def omnibox-search ((idx OmniboxIndex) (query str) (limit i64))
       -> (res/Result (pair (list OmniboxHit) OmniboxIndex) str)
-    (let* ((k (cond
-                ((fx<= limit 0) (OMNIBOX-MAX-RESULTS))
-                ((fx> limit (OMNIBOX-MAX-RESULTS)) (OMNIBOX-MAX-RESULTS))
-                (t limit)))
-           (opts (sr/make-searchopts k nil (omniboxindex-snap-id idx))))
-      (match (sr/search-query (omniboxindex-sidx idx) query opts (omniboxindex-cache idx))
-        ((res/Err e) (res/Err (sr/search-err-msg e)))
-        ((res/Ok qr)
-         (let* ((hits (resolve-hits-loop (sr/searchqueryresult-hits qr) (omniboxindex-docs idx) nil))
-                (idx1 (make-omniboxindex (omniboxindex-sidx idx) (omniboxindex-docs idx)
-                                         (omniboxindex-snap-id idx)
-                                         (sr/searchqueryresult-next-cache qr)
-                                         (sr/searchqueryresult-cache-hit qr))))
-           (res/Ok (cons hits idx1)))))))
+    (if (fx> (len query) (OMNIBOX-MAX-QUERY-BYTES))
+      (res/Err "ERR_OMNIBOX_LIMIT: query exceeds 256 bytes")
+      (let* ((k (cond
+                  ((fx<= limit 0) (OMNIBOX-MAX-RESULTS))
+                  ((fx> limit (OMNIBOX-MAX-RESULTS)) (OMNIBOX-MAX-RESULTS))
+                  (t limit)))
+             (opts (sr/make-searchopts k nil (omniboxindex-snap-id idx))))
+        (match (sr/search-query (omniboxindex-sidx idx) query opts (omniboxindex-cache idx))
+          ((res/Err e) (res/Err (sr/search-err-msg e)))
+          ((res/Ok qr)
+           (let* ((hits (resolve-hits-loop (sr/searchqueryresult-hits qr) (omniboxindex-docs idx) nil))
+                  (idx1 (make-omniboxindex (omniboxindex-sidx idx) (omniboxindex-docs idx)
+                                           (omniboxindex-snap-id idx)
+                                           (sr/searchqueryresult-next-cache qr)
+                                           (sr/searchqueryresult-cache-hit qr))))
+             (res/Ok (cons hits idx1))))))))
 
   ;; Hex digit ASCII code for nibble n in [0, 15].
   (def- hex-nibble ((n i64)) -> i64
