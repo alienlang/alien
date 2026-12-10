@@ -405,6 +405,8 @@ func xaAirParCompileChunk(task any) any {
 		nil,
 		_data,
 		nil,
+		_dbg,
+		xaDwsDbgWorker(xaCmodXcmdbg(mod1b), baseId),
 	)
 	target := xaAirRaTargetX64()
 	res := xaAirParCompileChunkLoop(
@@ -439,6 +441,7 @@ func xaAirParCompileChunk(task any) any {
 		xaCmodXcmbigord(mf),
 		xaCmodXcmquos(mf),
 		xaCmodXcmdata(mf),
+		xaCmodXcmdbg(mf),
 	}
 }
 
@@ -2739,6 +2742,11 @@ func xaAirMergeChunkCmod(cres any, mod any) any {
 		xaAppendFast(nth(9, cres), xaCmodXcmquos(mod)),
 		_data,
 		xaAppendFast(nth(10, cres), xaCmodXcmdata(mod)),
+		_dbg,
+		xaDwsMergeDbg(
+			xaCmodXcmdbg(mod),
+			func() any { if (xaListLen(cres) > 11) { return nth(11, cres) }; return nil }(),
+		),
 	)
 }
 
@@ -2873,39 +2881,39 @@ func xaAirM4bRtDataScalars(acc any) any {
 	__th_15 := xaRtDataQ("rt_node_id", 0, __th_14)
 	__th_16 := xaRtDataQ("rt_next_local_id", 2, __th_15)
 	__th_17 := xaRtDataQ("rt_ffi_handle_next_gen", 0, __th_16)
-	__th_18 := xaAirM4bDataEbReg(__th_17)
-	__th_19 := xaRtDataQ("rt_ext_bytes_reg_ptr", 0, __th_18)
-	__th_20 := xaRtDataQ("rt_ext_bytes_state", 0, __th_19)
-	__th_21 := xaRtDataQ("rt_actor_lock", 0, __th_20)
-	__th_22 := xaRtDataQ("rt_mon_fl_lock", 0, __th_21)
-	__th_23 := xaRtDataQ("rt_mon_freelist", 0, __th_22)
-	__th_24 := xaRtDataQ("rt_msg_slab_lock", 0, __th_23)
-	__th_25 := xaRtDataQ("rt_msg_slab_head", 0, __th_24)
-	__th_26 := xaRtDataQ("rt_msg_slab_cnt", 0, __th_25)
-	__th_27 := xaRtDataQ("rt_xf_blk_lock", 0, __th_26)
-	__th_28 := xaAirM4bDataZ("rt_xf_blk_head", 40, __th_27)
-	__th_29 := xaAirM4bDataZ("rt_xf_blk_cnt", 40, __th_28)
-	__th_30 := xaRtDataQ("rt_dead_thr_lock", 0, __th_29)
-	__th_31 := xaRtDataQ("rt_dead_thr_head", 0, __th_30)
-	__th_32 := xaRtDataQ("rt_pool_lock", 0, __th_31)
-	__th_33 := xaRtDataQ("rt_pool_inited", 0, __th_32)
-	__th_34 := xaRtDataQ("rt_pool_nworkers", 0, __th_33)
-	__th_35 := xaRtDataQ("rt_pool_wake_seq", 0, __th_34)
-	__th_36 := xaRtDataQ("rt_pool_l0_lock", 0, __th_35)
-	__th_37 := xaRtDataQ("rt_pool_l0_job", 0, __th_36)
-	__th_38 := xaRtDataQ("rt_pool_l0_gen", 0, __th_37)
-	__th_39 := xaRtDataQ("rt_pool_l0_done", 0, __th_38)
-	__th_40 := xaRtDataQ("rt_pool_l0_scratch", 0, __th_39)
-	__th_41 := xaRtDataQ("rt_pool_l1_lock", 0, __th_40)
-	__th_42 := xaRtDataQ("rt_pool_l1_job", 0, __th_41)
-	__th_43 := xaRtDataQ("rt_pool_l1_done", 0, __th_42)
-	__th_44 := xaRtDataQ("rt_pool_l1_helpers", 0, __th_43)
-	__th_45 := xaRtDataQ("rt_pool_fut_lock", 0, __th_44)
-	__th_46 := xaRtDataQ("rt_pool_fut_ring", 0, __th_45)
-	__th_47 := xaRtDataQ("rt_pool_fut_head", 0, __th_46)
-	__th_48 := xaRtDataQ("rt_pool_fut_tail", 0, __th_47)
-	__th_49 := xaRtDataQ("rt_peer_lock", 0, __th_48)
-	__th_50 := xaRtDataQ("rt_listen_fd", -1, __th_49)
+	__th_18 := xaRtDataQ("rt_actor_lock", 0, __th_17)
+	__th_19 := xaRtDataQ("rt_mon_fl_lock", 0, __th_18)
+	__th_20 := xaRtDataQ("rt_mon_freelist", 0, __th_19)
+	__th_21 := xaRtDataQ("rt_msg_slab_lock", 0, __th_20)
+	__th_22 := xaRtDataQ("rt_msg_slab_head", 0, __th_21)
+	__th_23 := xaRtDataQ("rt_msg_slab_cnt", 0, __th_22)
+	__th_24 := xaRtDataQ("rt_xf_blk_lock", 0, __th_23)
+	__th_25 := xaAirM4bDataZ("rt_xf_blk_head", 40, __th_24)
+	__th_26 := xaAirM4bDataZ("rt_xf_blk_cnt", 40, __th_25)
+	__th_27 := xaRtDataQ("rt_dead_thr_lock", 0, __th_26)
+	__th_28 := xaRtDataQ("rt_dead_thr_head", 0, __th_27)
+	__th_29 := xaRtDataQ("rt_pool_lock", 0, __th_28)
+	__th_30 := xaRtDataQ("rt_pool_inited", 0, __th_29)
+	__th_31 := xaRtDataQ("rt_pool_nworkers", 0, __th_30)
+	__th_32 := xaRtDataQ("rt_pool_wake_seq", 0, __th_31)
+	__th_33 := xaRtDataQ("rt_pool_l0_lock", 0, __th_32)
+	__th_34 := xaRtDataQ("rt_pool_l0_job", 0, __th_33)
+	__th_35 := xaRtDataQ("rt_pool_l0_gen", 0, __th_34)
+	__th_36 := xaRtDataQ("rt_pool_l0_done", 0, __th_35)
+	__th_37 := xaRtDataQ("rt_pool_l0_scratch", 0, __th_36)
+	__th_38 := xaRtDataQ("rt_pool_l1_lock", 0, __th_37)
+	__th_39 := xaRtDataQ("rt_pool_l1_job", 0, __th_38)
+	__th_40 := xaRtDataQ("rt_pool_l1_done", 0, __th_39)
+	__th_41 := xaRtDataQ("rt_pool_l1_helpers", 0, __th_40)
+	__th_42 := xaRtDataQ("rt_pool_fut_lock", 0, __th_41)
+	__th_43 := xaRtDataQ("rt_pool_fut_ring", 0, __th_42)
+	__th_44 := xaRtDataQ("rt_pool_fut_head", 0, __th_43)
+	__th_45 := xaRtDataQ("rt_pool_fut_tail", 0, __th_44)
+	__th_46 := xaRtDataQ("rt_peer_lock", 0, __th_45)
+	__th_47 := xaRtDataQ("rt_listen_fd", -1, __th_46)
+	__th_48 := xaAirM4bDataEbReg(__th_47)
+	__th_49 := xaRtDataQ("rt_ext_bytes_reg_ptr", 0, __th_48)
+	__th_50 := xaRtDataQ("rt_ext_bytes_state", 0, __th_49)
 	__th_51 := xaRtDataQ("rt_listen_port", 0, __th_50)
 	__th_52 := xaRtDataQ("rt_tcp_conn_cnt", 0, __th_51)
 	__th_53 := xaRtDataQ("rt_remote_pend", 0, __th_52)

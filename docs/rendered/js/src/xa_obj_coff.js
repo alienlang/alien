@@ -886,9 +886,9 @@ function xaObjCoffBuildDwarf(textS, dataS, locals, globals, dbg, funs, ftypes) {
   );
   const pm = head(ppr);
   const locS = tail(ppr);
-  const l1 = xaDwoLine(ufs, al_at(disp, 1n), 0n);
+  const l1 = xaDwoLine(ufs, al_at(disp, 1n), null, 0n);
   const l1b = xaDwoBytes(l1);
-  const l2 = xaDwoLine(rfs, append(al_at(disp, 3n), ["<alien-runtime>"]), al_len(l1b));
+  const l2 = xaDwoLine(rfs, append(al_at(disp, 3n), ["<alien-runtime>"]), null, al_len(l1b));
   const rg1 = xaDwRanges(xaDwoRelRuns(ufs), null);
   const rgS = (rg1 + xaDwRanges(xaDwoRelRuns(rfs), null));
   const i1 = xaDwoCuInfoPm(

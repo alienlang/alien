@@ -2306,7 +2306,7 @@ function xaParMergeChunksRange(resVec, idx, endIdx, mod1b, vbase, pos, gtbl, acc
     const bigord1 = xaAppendFast(cbigs, bigord);
     const quos1 = xaAppendFast(nth(9n, cres), quos);
     const data1 = xaAppendFast(nth(10n, cres), data);
-    return xaParMergeChunksRange(resVec, al_wrap((idx + 1n)), endIdx, mod1b, vbase, al_wrap((pos + cpos)), gtbl1, acc1, cold1, syms1, symord1, strs1, strord1, bigs1, bigord1, quos1, data1, keepVecP);
+    return xaParMergeChunksRange(resVec, al_wrap((idx + 1n)), endIdx, xaDwsMergeDbgCmod(mod1b, cres, 11n), vbase, al_wrap((pos + cpos)), gtbl1, acc1, cold1, syms1, symord1, strs1, strord1, bigs1, bigord1, quos1, data1, keepVecP);
   }
 }
 

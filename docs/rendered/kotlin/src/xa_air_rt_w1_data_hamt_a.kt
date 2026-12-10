@@ -303,7 +303,18 @@ private fun xaAirRtW1dHamtPart01(): Any? {
                     listOf(
                         "let*",
                         listOf(
-                            listOf("el", "val", listOf("loadx", "val", "op", "i", 8L, 16L)),
+                            listOf(
+                                "el",
+                                "val",
+                                listOf(
+                                    "loadx",
+                                    "val",
+                                    listOf("i64->ptr", listOf("-", listOf("val->i64", "hn"), 5L)),
+                                    "i",
+                                    8L,
+                                    16L
+                                )
+                            ),
                             listOf("ew", "i64", listOf("val->i64", "el"))
                         ),
                         listOf(
@@ -313,8 +324,10 @@ private fun xaAirRtW1dHamtPart01(): Any? {
                                 "let*",
                                 listOf(
                                     listOf("ep", "ptr", listOf("i64->ptr", listOf("-", "ew", 1L))),
-                                    listOf("hk", "i64", listOf("call", "rt_w1d_hash_d", listOf("load", "val", "ep", 8L), "d")),
-                                    listOf("hv", "i64", listOf("call", "rt_w1d_hash_d", listOf("load", "val", "ep", 16L), "d")),
+                                    listOf("ek", "val", listOf("load", "val", "ep", 8L)),
+                                    listOf("ev", "val", listOf("load", "val", "ep", 16L)),
+                                    listOf("hk", "i64", listOf("call", "rt_w1d_hash_d", "ek", "d")),
+                                    listOf("hv", "i64", listOf("call", "rt_w1d_hash_d", "ev", "d")),
                                     listOf(
                                         "p",
                                         "i64",
@@ -689,16 +702,10 @@ private fun xaAirRtW1dHashDPiece1(): Any? {
                     "let*",
                     listOf(
                         listOf("pp", "ptr", listOf("i64->ptr", listOf("-", "w", 1L))),
-                        listOf(
-                            "h1",
-                            "i64",
-                            listOf("call", "rt_w1d_hash_d", listOf("load", "val", "pp", 8L), listOf("-", "d", 1L))
-                        ),
-                        listOf(
-                            "h2",
-                            "i64",
-                            listOf("call", "rt_w1d_hash_d", listOf("load", "val", "pp", 16L), listOf("-", "d", 1L))
-                        ),
+                        listOf("a", "val", listOf("load", "val", "pp", 8L)),
+                        listOf("b", "val", listOf("load", "val", "pp", 16L)),
+                        listOf("h1", "i64", listOf("call", "rt_w1d_hash_d", "a", listOf("-", "d", 1L))),
+                        listOf("h2", "i64", listOf("call", "rt_w1d_hash_d", "b", listOf("-", "d", 1L))),
                         listOf("m", "i64", listOf("*", listOf("xor", "h1", -7046029254386353131L), 1099511628211L))
                     ),
                     listOf("ret", listOf("*", listOf("xor", "h2", "m"), 1099511628211L))
@@ -828,7 +835,14 @@ private fun xaAirRtW1dHashDPiece2(): Any? {
                                             listOf(
                                                 "call",
                                                 "rt_w1d_hash_d",
-                                                listOf("loadx", "val", "op", "i", 8L, 16L),
+                                                listOf(
+                                                    "loadx",
+                                                    "val",
+                                                    listOf("i64->ptr", listOf("-", listOf("val->i64", "x"), 5L)),
+                                                    "i",
+                                                    8L,
+                                                    16L
+                                                ),
                                                 listOf("-", "d", 1L)
                                             )
                                         )

@@ -3708,7 +3708,10 @@ fun xaAirLLowerDef(defItem: Any?, st: Any?): Any? {
                     nth(1L, bi),
                     nth(2L, bi),
                     nth(3L, bi),
-                    xaAirW13bDefAttrs(fname, xaAirLStFnsigs(st), xaAirLDefFnAttrs(defItem, retcnt))
+                    xaDwsLAttachLocals(
+                        st2,
+                        xaAirW13bDefAttrs(fname, xaAirLStFnsigs(st), xaAirLDefFnAttrs(defItem, retcnt))
+                    )
                 )
                 return Pair(xaAirOk(fn), st2)
             }

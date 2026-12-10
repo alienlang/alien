@@ -2614,7 +2614,18 @@ end, al_nth(1, ColdFirst), true);
         true -> IrDead;
         false -> xa_be_x64_compact_raw_frame(IrDead, AirLFn, Fr, NoguardP, HasFpGet)
     end,
-    al_cons(xa_dws_x64_label(xa_be_x64_guard_sink(IrClean, al_cdr(FxRes)), DbgM, FnLbl), xa_dws_x64_reset(al_cdr(FxRes))).
+    xa_dws_x64_finish_fn(
+        xa_be_x64_guard_sink(IrClean, al_cdr(FxRes)),
+        DbgM,
+        FnLbl,
+        AirLFn,
+        LocMap,
+        Vmap,
+        Fr,
+        (not (IrRcs =:= IrPeep)),
+        (not (IrClean =:= IrDead)),
+        al_cdr(FxRes)
+    ).
 
 %% Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list with optional `sv-m`.
 xa_be_x64_emit_fn_body_sv(AirLFn, RaRes, LocMap, Vmap, Fr, FnLblMap, DataMap, FnLbl, EntryAliases, NoguardP, BlkLblMap, Bmap, UseCntM, BjoinM, EmitOrd, Target, CloSelfVids, Cmod1, SvM) ->

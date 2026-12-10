@@ -3856,6 +3856,18 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
     ),
     xrt_mk_job(
       al_sym("temp-cmd"),
+      "p4-dwarf-locals-inlined (-g)",
+      "",
+      std::vector<AlVal>{
+        repo,
+        need_cd,
+        "p4dwarf",
+        xrt_aln_script(repo, "tests/compiler/p4_dwarf_locals_inlined_test.aln", nullptr),
+        env_s,
+      }
+    ),
+    xrt_mk_job(
+      al_sym("temp-cmd"),
       "alien-s-selftest",
       "",
       std::vector<AlVal>{

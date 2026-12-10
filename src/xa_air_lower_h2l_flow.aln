@@ -2939,7 +2939,7 @@
       (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-wproof-strip-ps fparams) (xa-air-fn-rets fn)
         (xa-air-fn-effects fn) (xa-air-fn-caps fn)
         (xa-air-list-to-vec (nth 0 bi))
-        (nth 1 bi) (nth 2 bi) (nth 3 bi) (xa-air-fn-attrs fn)))))
+        (nth 1 bi) (nth 2 bi) (nth 3 bi) (xa-dws-h2l-remap-locals (xa-air-fn-attrs fn) (xa-air-h2l-st-f64map st2))))))
 
 ;; Legalize a standalone AIR-H function into AIR-L with an empty module data-kind map.
 (def xa-air-h2l-fn (fn)

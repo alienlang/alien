@@ -1,10 +1,11 @@
-// [Alien pure view (js) | 20 fns, 0 structs | 1 effectful]
+// [Alien pure view (js) | 23 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -130,31 +131,99 @@ function xaDwaLdstWbP(w, pair) {
 }
 
 /**
- * Classify a load/store word: the frame-record pair forms, any load or write-back into x29 (kind 14), any
- * write-back to sp (kind 13), or nil (plain).
+ * True when AArch64 load/store word `w` (`pair` for paired forms) writes GPR `x29` (excludes FP/SIMD `V=1`
+ * accesses, covers unsigned/signed single-reg loads, PC-relative literals, `ldraa`/`ldrab`, and exclusive/atomic ops).
+ */
+function xaDwaLdstWritesX29P(w, pair) {
+  const rt = (w & 31n);
+  const rt2 = ((w >> 10n) & 31n);
+  const rs = ((w >> 16n) & 31n);
+  const v = al_bool((!((w & 67108864n) === 0n)));
+  const load = al_bool((!((w & 4194304n) === 0n)));
+  if (al_truthy(v)) {
+    return null;
+  } else if (al_truthy(pair)) {
+    return (al_truthy(load) ? (al_bool((rt === 29n)) || al_bool((rt2 === 29n))) : null);
+  } else if (((w & 1056964608n) === 134217728n)) {
+    if (((w & 10485760n) === 10485760n)) {
+      return al_bool((rs === 29n));
+    } else if (((w & 2157969408n) === 2097152n)) {
+      return al_bool(((rs & 30n) === 28n));
+    } else if (al_truthy(load)) {
+      return (al_bool((rt === 29n)) || (al_bool((!((w & 2097152n) === 0n))) && al_bool((rt2 === 29n))));
+    } else {
+      return al_bool((rs === 29n));
+    }
+  } else if ((!(rt === 29n))) {
+    return null;
+  } else if (((w & 1006632960n) === 939524096n)) {
+    return (
+      al_bool((!((w & 12582912n) === 0n))) ||
+      (al_bool(((w & 991955968n) === 941621248n)) || al_bool(((w & 991953920n) === 941622272n)))
+    );
+  } else if (((w & 1056964608n) === 419430400n)) {
+    return al_bool((!((w & 12582912n) === 0n)));
+  } else if (((w & 1006632960n) === 402653184n)) {
+    return al_bool((!((w >> 30n) === 3n)));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * True when FP/SIMD data-processing word `w` writes a general register: FP-to-integer and FP-to-fixed-point
+ * conversions, `fmov` to a general register, `fjcvtzs`, and Advanced SIMD `smov`/`umov` (all other forms write V regs).
+ */
+function xaDwaFpWritesGprP(w) {
+  const opc = ((w >> 16n) & 7n);
+  if (((w & 1595997184n) === 505413632n)) {
+    return (
+      al_bool((opc < 2n)) ||
+      (al_bool((opc === 4n)) || (al_bool((opc === 5n)) || al_bool((opc === 6n))))
+    );
+  } else if (((w & 1595932672n) === 503316480n)) {
+    return al_bool((opc < 2n));
+  } else {
+    return (al_bool(((w & 3219192832n) === 234892288n)) || al_bool(((w & 3219192832n) === 234896384n)));
+  }
+}
+
+/**
+ * Classify a load/store word: the frame-record pair forms, simultaneous x29 + sp writes (kind 15), any load or
+ * write-back into x29 (kind 14), any write-back to sp (kind 13), or nil (plain).
  */
 function xaDwaClsLdst(w) {
   const rt = (w & 31n);
   const rn = ((w >> 5n) & 31n);
   const rt2 = ((w >> 10n) & 31n);
-  const pair = al_bool(((w & 973078528n) === 671088640n));
-  const load = al_bool((!((w & 4194304n) === 0n)));
-  if (((w & 4290805759n) === 2843769853n)) {
-    return xaDwcPk(4n, 19n, al_wrap((-8n * xaDwaSext(((w >> 15n) & 127n), 7n))));
-  } else if (((w & 4290805759n) === 2831186941n)) {
-    return xaDwcPk(4n, 20n, al_wrap((8n * xaDwaSext(((w >> 15n) & 127n), 7n))));
-  } else if ((al_truthy(pair) && al_truthy(load) && ((rt === 29n) || (rt2 === 29n)))) {
-    return xaDwcPk(4n, 14n, 0n);
-  } else if (((!al_truthy(pair)) &&
-    (rt === 29n) &&
-    ((al_truthy(load) && ((w & 1006632960n) === 939524096n)) || ((w & 991953920n) === 941622272n)))) {
-    return xaDwcPk(4n, 14n, 0n);
-  } else if (((rn === 29n) && al_truthy(xaDwaLdstWbP(w, pair)))) {
-    return xaDwcPk(4n, 14n, 0n);
-  } else if (((rn === 31n) && al_truthy(xaDwaLdstWbP(w, pair)))) {
-    return xaDwcPk(4n, 13n, 0n);
-  } else {
+  const rs = ((w >> 16n) & 31n);
+  if (((!(rn === 31n)) &&
+    (!(rn === 29n)) &&
+    (!(rt === 29n)) &&
+    (!(rt2 === 29n)) &&
+    (!((rs & 30n) === 28n)))) {
     return null;
+  } else {
+    const pair = al_bool(((w & 973078528n) === 671088640n));
+    const wb = (((rn === 29n) || (rn === 31n)) ? xaDwaLdstWbP(w, pair) : null);
+    const wFp = al_or(
+      ((rn === 29n) ? wb : null),
+      () => (((rt === 29n) || (rt2 === 29n) || ((rs & 30n) === 28n)) ? xaDwaLdstWritesX29P(w, pair) : null)
+    );
+    const wSp = ((rn === 31n) ? wb : null);
+    if (((w & 4290805759n) === 2843769853n)) {
+      return xaDwcPk(4n, 19n, al_wrap((-8n * xaDwaSext(((w >> 15n) & 127n), 7n))));
+    } else if (((w & 4290805759n) === 2831186941n)) {
+      return xaDwcPk(4n, 20n, al_wrap((8n * xaDwaSext(((w >> 15n) & 127n), 7n))));
+    } else if ((al_truthy(wFp) && al_truthy(wSp))) {
+      return xaDwcPk(4n, 15n, 0n);
+    } else if (al_truthy(wFp)) {
+      return xaDwcPk(4n, 14n, 0n);
+    } else if (al_truthy(wSp)) {
+      return xaDwcPk(4n, 13n, 0n);
+    } else {
+      return null;
+    }
   }
 }
 
@@ -188,12 +257,49 @@ function xaDwaDecode(s, i, end) {
       }
     } else if ((((op0 & 7n) === 5n) && ((w & 31n) === 29n))) {
       return xaDwcPk(4n, 14n, 0n);
+    } else if ((((op0 & 7n) === 7n) && ((w & 31n) === 29n) && al_truthy(xaDwaFpWritesGprP(w)))) {
+      return xaDwcPk(4n, 14n, 0n);
     } else {
       if (((w >> 16n) === 0n)) {
         return xaDwcPk(4n, 12n, 0n);
       } else {
         return xaDwcPk(4n, 0n, 0n);
       }
+    }
+  }
+}
+
+/**
+ * Rewrite `ldp x29, x30, [sp], #16` (kind 20) to kind 22 when it immediately closes a straight-line
+ * `stp x29, x30, [sp, #-16]!; bl <ext>; ldp x29, x30, [sp], #16` call bracket (such as `qs-chk`) with no internal
+ * branch landing on the `bl` or `ldp`.
+ */
+function xaDwaMarkCallBrackets(evs, fnlen, tgts, acc) {
+  if ((evs === null)) {
+    return reverse(acc);
+  } else {
+    const e0 = head(evs);
+    const r1 = tail(evs);
+    const e1 = (pairp(r1) ? head(r1) : null);
+    const r2 = (pairp(r1) ? tail(r1) : null);
+    const e2 = (pairp(r2) ? head(r2) : null);
+    const p0 = head(e0);
+    const pk0 = tail(e0);
+    if ((pairp(e1) &&
+      pairp(e2) &&
+      (xaDwcPkKind(pk0) === 19n) &&
+      (xaDwcPkArg(pk0) === 16n) &&
+      (head(e1) === al_wrap((p0 + 4n))) &&
+      (xaDwcPkKind(tail(e1)) === 18n) &&
+      (xaDwcEvTarget(e1, fnlen, true) < 0n) &&
+      (!(al_truthy(xaDwcCsTargetInP(tgts, al_wrap((p0 + 4n)))))) &&
+      (head(e2) === al_wrap((p0 + 8n))) &&
+      (xaDwcPkKind(tail(e2)) === 20n) &&
+      (xaDwcPkArg(tail(e2)) === 16n) &&
+      (!(al_truthy(xaDwcCsTargetInP(tgts, al_wrap((p0 + 8n)))))))) {
+      return xaDwaMarkCallBrackets(tail(r2), fnlen, tgts, cons(cons(head(e2), xaDwcPk(4n, 22n, 16n)), cons(e1, cons(e0, acc))));
+    } else {
+      return xaDwaMarkCallBrackets(r1, fnlen, tgts, cons(e0, acc));
     }
   }
 }
@@ -225,7 +331,10 @@ function xaDwaPreCleanP(s, off, i, end) {
   }
 }
 
-/** First `stp x29, x30, [sp, #-N]!` event in `evs` with positive 8-byte-aligned frame push `N`, or nil. */
+/**
+ * First prologue `stp x29, x30, [sp, #-N]!` event in `evs` with positive 8-byte-aligned frame push `N`
+ * (skipping closed `stp; bl; ldp` call brackets marked with kind 22), or nil.
+ */
 function xaDwaFindStp(evs) {
   if ((evs === null)) {
     return null;
@@ -236,7 +345,15 @@ function xaDwaFindStp(evs) {
       (al_bool((xaDwcPkArg(pk) > 0n)) && al_bool(((xaDwcPkArg(pk) & 7n) === 0n)))
     );
   })())) {
-    return head(evs);
+    const r1 = tail(evs);
+    const r2 = (pairp(r1) ? tail(r1) : null);
+    if ((pairp(r2) &&
+      (xaDwcPkKind(tail(head(r2))) === 22n) &&
+      (head(head(r2)) === al_wrap((head(head(evs)) + 8n))))) {
+      return xaDwaFindStp(tail(r2));
+    } else {
+      return head(evs);
+    }
   } else {
     return xaDwaFindStp(tail(evs));
   }
@@ -396,7 +513,7 @@ function xaDwaCsMark(evs, p, acc) {
 
 /**
  * Final link of every AArch64 static ELF: an ordinary build gets `xa-be-a64-link-runtime-packed` unchanged; a module
- * flagged `:dbg` gets `#(xa-dwarf-capture parts funs ftypes)` instead, matching the x86-64 finisher's shape.
+ * flagged `:dbg` gets `#(xa-dwarf-capture parts funs ftypes dbg-ctx)` instead, matching the x86-64 finisher's shape.
  */
 function xaDwarfA64Link(cmod, codeChunks, rtData, udata, jitNoteP) {
   if ((xaCmodXcmdbg(cmod) === null)) {
@@ -413,7 +530,8 @@ function xaDwarfA64Link(cmod, codeChunks, rtData, udata, jitNoteP) {
         } else {
           return null;
         }
-      })()
+      })(),
+      xaCmodXcmdbg(cmod)
     ];
   }
 }

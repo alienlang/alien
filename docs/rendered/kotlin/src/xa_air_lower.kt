@@ -4098,7 +4098,8 @@ fun xaAirLLookupVar(vh: Any?, st: Any?): Any? {
 // Bind a lexical variable in the environment, allocating a threaded `(mut key)` slot when the name is
 // mutated by `__xa_setq`.
 fun xaAirLBindLex(nm: Any?, ssaVar: Any?, env: Any?, st0: Any?): Any? {
-    val st = if (xaAirLStFbip(st0) == null) st0 else xaAirLUniqBind(st0, nm, ssaVar)
+    val stD = if (xaAirLStDbg(st0) == null) st0 else xaDwsLRecordLocal(st0, nm, ssaVar)
+    val st = if (xaAirLStFbip(stD) == null) stD else xaAirLUniqBind(stD, nm, ssaVar)
     val sq = xaAirLStSetqnames(st)
     if (sq == null || (xaSbHasP(nm, sq)) == null) {
         return Pair(xaSbPut(nm, ssaVar, env), st)

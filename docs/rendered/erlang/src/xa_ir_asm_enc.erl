@@ -4044,7 +4044,19 @@ xa_obj_chunks_str(Xs) ->
 
 %% Return true when label string starts with '.' (compiler-internal basic-block label).
 xa_obj_dot_lbl_p(S) ->
-    (is_list(S) andalso (al_len(S) > 0) andalso (al_at(S, 0) =:= 46)).
+    case is_list(S) of
+        true ->
+            case (al_len(S) > 0) of
+                true ->
+                    case (al_at(S, 0) =:= 46) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            case (al_len(S) >= 5) of true -> string_eq_at(S, 0, "xdbg_"); false -> nil end
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
 
 %% Pass 1 for relocatable .text/.data: compute section size, label map (name -> off), and ordered (name . off) list;
 %% a label defined twice is a hard error (it would silently alias two symbols, e.g. an export and a trampoline).

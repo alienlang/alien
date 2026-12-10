@@ -4187,17 +4187,27 @@ xa_be_a64_compile_air_fn_sv_ipra(AirLFn0, FnLblMap, DataMap, Cmod, FastRaP, Chec
                 true -> xa_be_a64_check_ir_full(IrList, xa_be_a64_fr_counted_p(Fr), NGcSlots, NoguardP, MinGuard);
                 false -> [true]
             end,
+            Dfin = xa_dws_a64_finish_fn(
+                IrList,
+                al_cdr(Em),
+                xa_be_a64_fn_lbl(Fname, FnLblMap),
+                AirLFn,
+                LocMap,
+                Vmap,
+                Fr,
+                (not (IrRcs =:= IrTco)),
+                (not (IrList =:= IrPp)),
+                NewCmod,
+                EvP
+            ),
             case al_null(al_car(Chk)) of
                 true -> xa_air_err(("Post-emission A64 IR check failed in " ++ (Fname ++ (": " ++ xa_be_a64_join_errs(al_cdr(Chk))))));
                 false ->
                     xa_air_ok(
                         xa_be_a64_ev_payload(
                             EvP,
-                            case al_truthy(EvP) of
-                                true -> IrList;
-                                false -> xa_dws_a64_label(IrList, al_cdr(Em), xa_be_a64_fn_lbl(Fname, FnLblMap))
-                            end,
-                            xa_dws_x64_reset(NewCmod),
+                            al_car(Dfin),
+                            al_cdr(Dfin),
                             [NVregs, NGcSlots, TotBytes, xa_air_ra_res_mode(RaRes)],
                             al_vec([
                                 AirLFn,
@@ -4353,7 +4363,7 @@ xa_be_a64_compile_mod_loop(Funcs, FnLblMap, DataMap, Cmod, FastRaP, Acc) ->
 %% Fork a clean per-worker `cmod` with a disjoint label-id base and empty local intern logs for parallel compilation.
 xa_be_a64_cmod_chunk_init(Mod, BaseId) ->
     V = al_cdr(al_cdr(al_cdr(Mod))),
-    Nv = al_put(al_put(al_put(al_put(al_put(al_put(V, 5, nil), 7, nil), 9, nil), 11, nil), 12, nil), 13, nil),
+    Nv = al_put(al_put(al_put(al_put(al_put(al_put(al_put(V, 5, nil), 7, nil), 9, nil), 11, nil), 12, nil), 13, nil), 23, xa_dws_dbg_worker(al_at(V, 23), BaseId)),
     [nil | [nil | al_cons(BaseId, Nv)]].
 
 %% Write merged symbol/string/bigint/quote/data intern tables and advanced id counter back into `cmod`.
@@ -4473,7 +4483,7 @@ xa_be_a64_par_merge_res(ResVec, Idx, Nchunks, Cmod, NewId, IrsRev, Syms, Symord,
                         ResVec,
                         al_wrap((Idx + 1)),
                         Nchunks,
-                        Cmod,
+                        xa_dws_merge_dbg_cm(Cmod, Cm),
                         NewId,
                         xa_rev_prepend(Cirs, IrsRev),
                         xa_be_a64_par_merge_intern(Csymord, Syms),
@@ -4663,7 +4673,7 @@ xa_be_a64_par_merge_packed_res(ResVec, Idx, Nchunks, Cmod, NewId, ChunksRev, Sym
                         ResVec,
                         al_wrap((Idx + 1)),
                         Nchunks,
-                        Cmod,
+                        xa_dws_merge_dbg_cm(Cmod, Cm),
                         NewId,
                         al_cons(Ch, ChunksRev),
                         xa_be_a64_par_merge_intern(Csymord, Syms),
@@ -5581,7 +5591,7 @@ xa_be_a64_par_merge_fused_res(ResVec, Idx, Nchunks, Cmod, NewId, ChunksRev, Uref
                         ResVec,
                         al_wrap((Idx + 1)),
                         Nchunks,
-                        Cmod,
+                        xa_dws_merge_dbg_cm(Cmod, Cm),
                         NewId,
                         al_cons(Ch, ChunksRev),
                         xa_rev_prepend(Curefs, UrefsRev),

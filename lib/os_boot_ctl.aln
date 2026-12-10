@@ -15,6 +15,7 @@
   (import result :as res)
   (import os_sys :as sys)
   (import os_boot_access :as ba)
+  (import os_boot_sm :as sm)
   (export
     ;; record
     BootControl make-bootcontrol bootcontrol-flags bootcontrol-bcb-seq bootcontrol-boot-seq bootcontrol-active
@@ -327,15 +328,17 @@
                          (cond (v0 0) (v1 1) (t -1)) h hb nil))
         ((or (and (fx= c0 (BPK-BK-CONFLICT)) (fx= (blockscan-high b0) h)) (and (fx= c1 (BPK-BK-CONFLICT)) (fx= (blockscan-high b1) h)))
          (make-selection 2 (BPK-SEL-RESET-CONFLICT) (bpk-no-record) -1 h hb t))
-        ((and v0 v1 (equal (bpk-aosc-encode (blockscan-record b0)) (bpk-aosc-encode (blockscan-record b1))))
-         (with-bit2 (make-selection 3 (BPK-SEL-DURABLE-DUAL) (blockscan-record b0) 2 h hb nil)))
-        ((and v0 v1 (fx= (blockscan-high b0) (blockscan-high b1))) (make-selection 4 (BPK-SEL-RESET-CONFLICT) (bpk-no-record) -1 h hb t))
-        ((and v0 v1 (fx> (blockscan-high b0) (blockscan-high b1)))
-         (with-bit2 (make-selection 5 (BPK-SEL-DURABLE-SINGLE) (blockscan-record b0) 0 h hb nil)))
-        ((and v0 v1) (with-bit2 (make-selection 5 (BPK-SEL-DURABLE-SINGLE) (blockscan-record b1) 1 h hb nil)))
-        (v0 (with-bit2 (make-selection 6 (BPK-SEL-DURABLE-SINGLE) (blockscan-record b0) 0 h hb nil)))
-        (v1 (with-bit2 (make-selection 6 (BPK-SEL-DURABLE-SINGLE) (blockscan-record b1) 1 h hb nil)))
-        (t (make-selection 7 (BPK-SEL-RESET-NO-SELECTION) (bpk-no-record) -1 h hb t)))))
+        (t
+         (let* ((eq-rec (and v0 v1 (equal (bpk-aosc-encode (blockscan-record b0)) (bpk-aosc-encode (blockscan-record b1)))))
+                (w (sm/sm-ctl-mirror-winner (if v0 1 0) (blockscan-high b0) (if v1 1 0) (blockscan-high b1) (if eq-rec 1 0))))
+           (cond
+             (eq-rec (with-bit2 (make-selection 3 (BPK-SEL-DURABLE-DUAL) (blockscan-record b0) 2 h hb nil)))
+             ((fx= w -1) (make-selection 4 (BPK-SEL-RESET-CONFLICT) (bpk-no-record) -1 h hb t))
+             ((and v0 v1 (fx= w 1)) (with-bit2 (make-selection 5 (BPK-SEL-DURABLE-SINGLE) (blockscan-record b0) 0 h hb nil)))
+             ((and v0 v1 (fx= w 2)) (with-bit2 (make-selection 5 (BPK-SEL-DURABLE-SINGLE) (blockscan-record b1) 1 h hb nil)))
+             ((fx= w 1) (with-bit2 (make-selection 6 (BPK-SEL-DURABLE-SINGLE) (blockscan-record b0) 0 h hb nil)))
+             ((fx= w 2) (with-bit2 (make-selection 6 (BPK-SEL-DURABLE-SINGLE) (blockscan-record b1) 1 h hb nil)))
+             (t (make-selection 7 (BPK-SEL-RESET-NO-SELECTION) (bpk-no-record) -1 h hb t))))))))
 
   ;; A selection whose record has flags bit 2 (reset_requested) also runs BCB-RESET.
   (def- with-bit2 ((s0 Selection)) -> Selection
@@ -1185,11 +1188,11 @@
              (m (BPK-ANC-MATCH)) (f (BPK-ANC-FREE)) (rv (BPK-ANC-RESERVED))
              (r0 (cond
                    ((fx< hw-epoch 2) nil)
-                   ((and (fx= sa m) (fx= sb f)) (list 1))
-                   ((and (fx= sa f) (fx= sb m)) (list 0))
-                   ((and (fx= sa f) (fx= sb f)) (list 0 1))
-                   ((and (fx= sa rv) (fx= sb f)) (list 1))
-                   ((and (fx= sa f) (fx= sb rv)) (list 0))
+                   ((and (fx= sa m) (fx= (sm/sm-ctl-anchor-copy-safe sb) 1)) (list 1))
+                   ((and (fx= (sm/sm-ctl-anchor-copy-safe sa) 1) (fx= sb m)) (list 0))
+                   ((and (fx= (sm/sm-ctl-anchor-copy-safe sa) 1) (fx= (sm/sm-ctl-anchor-copy-safe sb) 1)) (list 0 1))
+                   ((and (fx= sa rv) (fx= (sm/sm-ctl-anchor-copy-safe sb) 1)) (list 1))
+                   ((and (fx= (sm/sm-ctl-anchor-copy-safe sa) 1) (fx= sb rv)) (list 0))
                    (t nil)))
              (w0 (cond
                    ((not want-w0) (BPK-ANC-NONE))

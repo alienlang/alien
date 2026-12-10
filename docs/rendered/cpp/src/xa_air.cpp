@@ -2774,7 +2774,16 @@ template <typename A = AlVal, typename B = AlVal>
 [[nodiscard]] std::string xa_air_v_err_fmt(auto fn_name, auto blk_name, auto src, std::string msg) {
   const auto p0 = al_cat("[AIR verify] ", al_str(fn_name));
   const auto p1 = al_if(al_is_null(blk_name), [&]() { return p0; }, [&]() { return xa_cat4(p0, " (", al_str(blk_name), ")"); });
-  const auto p2 = al_if(al_is_null(src), [&]() { return p1; }, [&]() { return xa_cat4(p1, " (src ", al_str(src), ")"); });
+  const auto spos = [&]() -> AlVal {
+    if (al_is_int(src)) {
+      return src;
+    } else if (al_is_vec(src) && (al_len(src) >= int64_t{2}) && al_eq(al_at_c<0>(src), al_sym("inl"))) {
+      return al_at_c<1>(src);
+    } else {
+      return src;
+    }
+  }();
+  const auto p2 = al_if(al_is_null(spos), [&]() { return p1; }, [&]() { return xa_cat4(p1, " (src ", al_str(spos), ")"); });
   return xa_cat3(p2, ": ", msg);
 }
 

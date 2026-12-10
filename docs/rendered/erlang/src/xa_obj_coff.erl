@@ -921,9 +921,9 @@ xa_obj_coff_build_dwarf(TextS, DataS, Locals, Globals, Dbg, Funs, Ftypes) ->
     end,
     Pm = al_car(Ppr),
     LocS = al_cdr(Ppr),
-    L1 = xa_dwo_line(Ufs, al_at(Disp, 1), 0),
+    L1 = xa_dwo_line(Ufs, al_at(Disp, 1), nil, 0),
     L1b = xa_dwo_bytes(L1),
-    L2 = xa_dwo_line(Rfs, (al_at(Disp, 3) ++ ["<alien-runtime>"]), al_len(L1b)),
+    L2 = xa_dwo_line(Rfs, (al_at(Disp, 3) ++ ["<alien-runtime>"]), nil, al_len(L1b)),
     Rg1 = xa_dw_ranges(xa_dwo_rel_runs(Ufs), nil),
     RgS = (Rg1 ++ xa_dw_ranges(xa_dwo_rel_runs(Rfs), nil)),
     I1 = xa_dwo_cu_info_pm(

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 168 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 169 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2330,6 +2330,17 @@ pub fn xa_air_fmt_attrs_clauses(attrs: Val, acc: Val) -> Val {
     }
 }
 
+/// Extracts the integer source position from a plain fixnum or an inlined `#(inl pos chain)` tag.
+pub fn xa_air_fmt_src_pos(src: Val) -> Val {
+    if numberp(src) {
+        src
+    } else if (vecp(src) && (src.len() >= 2) && al_eq(src[0], sym("inl"))) {
+        src[1]
+    } else {
+        None
+    }
+}
+
 /// Assembles trailing (facts ...), (src ...), and attribute clauses for canonical printing.
 pub fn xa_air_fmt_tail_clauses(facts: Val, src: Val, attrs: Val) -> Val {
     let c1 = if facts.is_none() {
@@ -2337,10 +2348,11 @@ pub fn xa_air_fmt_tail_clauses(facts: Val, src: Val, attrs: Val) -> Val {
     } else {
         vec![xa_cat3("(facts ", xa_air_join_sp(xa_air_fmt_facts_loop(facts, None)), ")")]
     };
-    let c2 = if src.is_none() {
+    let spos = xa_air_fmt_src_pos(src);
+    let c2 = if spos.is_none() {
         c1
     } else {
-        xa_append_fast(c1, vec![xa_cat3("(src ", number_to_string(src), ")")])
+        xa_append_fast(c1, vec![xa_cat3("(src ", number_to_string(spos), ")")])
     };
     let c3 = (if attrs.is_none() { c2 } else { xa_append_fast(c2, xa_air_fmt_attrs_clauses(attrs, None)) });
     c3
