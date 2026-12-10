@@ -780,7 +780,9 @@ static bool rt_dma_setup(RtState *st, RtDistGroup *pg, RtDmaChan *c,
     rt_hr_resolve(st);
     const char *mc_env = getenv("CUDA_DEVICE_MAX_CONNECTIONS");
     bool single_hw_q = (mc_env && *mc_env && atoi(mc_env) <= 1);
-    if (single_hw_q || !g_hrg.wait64 || !g_hrg.write64 || !g_osg.cuMemHostRegister || !g_osg.cuMemHostUnregister ||
+    const char *force_dma = getenv("ALIEN_ML_SHM_DMA_FORCE");
+    bool skip_nvlink = !(force_dma && strcmp(force_dma, "1") == 0) && rt_os_prefer_p2p(st);
+    if (single_hw_q || skip_nvlink || !g_hrg.wait64 || !g_hrg.write64 || !g_osg.cuMemHostRegister || !g_osg.cuMemHostUnregister ||
         !g_osg.cuMemHostGetDevicePointer || !g_osg.cuMemHostAlloc || !g_osg.cuMemFreeHost ||
         pg->world_size < 2 || pg->world_size > RT_DMA_MAX_W) {
         c->state = RT_DMA_FAILED;

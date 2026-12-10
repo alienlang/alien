@@ -22,6 +22,7 @@
 /* CR1-W2 end */
 #include "rt_dist.h"
 #include "rt_cuda_sm90a_wgmma.h"
+#include "rt_cuda_flash_b128.h"
 #include "rt_cuda_flash_attn.h"
 #include "rt_cuda_graph.h"
 #include "rt_cuda_recsys.h"
@@ -1267,6 +1268,7 @@ static void send_ok_u64(int fd, uint64_t req_id, uint64_t val) {
 #include "rt_cuda_deepseek_mla.h"
 #include "rt_cuda_deltanet.h"
 #include "rt_cuda_mxfp4.h"
+#include "rt_cublaslt_fp4.h"
 #include "rt_cuda_nvfp4.h"
 #include "rt_cuda_quant_suite.h"
 #include "rt_cuda_recsys_quant.h"
@@ -4211,8 +4213,19 @@ static int rt_try_ext_dispatch(RtState *st, const char *verb, char **toks, int n
         if (dr < 0 && st->cu.is_capturing) rt_cgraph_mark_failed(st);
     }
     if (dr == 0) dr = rt_cuda_w4_turbo_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, errsz);
+    if (dr == 0) {
+        dr = rt_flash_b128_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, errsz);
+        if (dr < 0 && st->cu.is_capturing) rt_cgraph_mark_failed(st);
+    }
     if (dr == 0) dr = rt_cuda_flash_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_cuda_fp8_rpc_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, errsz);
+    if (dr == 0) {
+        dr = rt_cuda_fp8_rpc_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, errsz);
+        if (dr < 0 && st->cu.is_capturing) rt_cgraph_mark_failed(st);
+    }
+    if (dr == 0) {
+        dr = rt_fp4_lt_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, errsz);
+        if (dr < 0 && st->cu.is_capturing) rt_cgraph_mark_failed(st);
+    }
     if (dr == 0) dr = rt_cuda_vit_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_sp24_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_w8a8_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);

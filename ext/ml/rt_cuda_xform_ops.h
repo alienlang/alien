@@ -23032,6 +23032,11 @@ static bool rt_xf_norm_geom(int D, int M, unsigned *tpr, unsigned *rpb) {
 
 /* kind: 0 = RMSNORM_FWD, 1 = RESIDUAL_RMSNORM_FWD, 2 = LAYERNORM_FWD.
  * CUDA_RMS_NORM_RESIDUAL is an alias of kind 1 (pass x for xsum to update in place). */
+/* Forward declaration for wide BF16 RMSNorm (D > 8192, rt_cublaslt_fp4.h). */
+static bool rt_fp4_rmsnorm_wide_bf16(RtState *st, CUdeviceptr px, CUdeviceptr pr, CUdeviceptr pw,
+                                     CUdeviceptr pxs, CUdeviceptr py, int M, int D, float eps,
+                                     char *errcode, char *errbuf, size_t errsz);
+
 static bool rt_xf_norm_fwd(RtState *st, int kind, char **toks, int ntoks,
                            char *errcode, char *errbuf, size_t errsz) {
     int np = kind == 0 ? 4 : 7; /* pointer args */
@@ -23057,7 +23062,8 @@ static bool rt_xf_norm_fwd(RtState *st, int kind, char **toks, int ntoks,
     }
     int64_t MD = 0;
     unsigned tpr = 0, rpb = 0;
-    if (!rt_xf_mul(M, D, &MD) || !rt_xf_norm_geom(D, M, &tpr, &rpb)) {
+    bool wide_rms = (kind != 2 && D > 8192 && D <= 65536 && (D & 7) == 0);
+    if (!rt_xf_mul(M, D, &MD) || (!wide_rms && !rt_xf_norm_geom(D, M, &tpr, &rpb))) {
         XF_ERR("ERR_INVALID_ARG", "norm fwd: unsupported shape M=%d D=%d (D <= 8192)", M, D);
         return false;
     }
@@ -23077,6 +23083,17 @@ static bool rt_xf_norm_fwd(RtState *st, int kind, char **toks, int ntoks,
             if (!rt_xf_check_exact_alias("XFORM_NORM_FWD", args[i], sizes[i], args[j], sizes[j],
                                          i < 7 && j < 2, errcode, errbuf, errsz)) return false;
         }
+    }
+    if (wide_rms) {
+        if (x.dt != DT_BF16 || y.dt != DT_BF16 || rb.present || inv.present ||
+            (r.present && r.dt != DT_BF16) || (w.present && w.dt != DT_BF16) ||
+            (xs.present && xs.dt != DT_BF16) ||
+            ((x.ptr | rt_xf_p(&r) | rt_xf_p(&w) | rt_xf_p(&xs) | y.ptr) & 15u) != 0) {
+            XF_ERR("ERR_INVALID_ARG", "norm fwd: D > 8192 requires 16B-aligned bf16 RMSNorm without bias/inv");
+            return false;
+        }
+        return rt_fp4_rmsnorm_wide_bf16(st, x.ptr, rt_xf_p(&r), rt_xf_p(&w), rt_xf_p(&xs), y.ptr,
+                                        M, D, (float)eps, errcode, errbuf, errsz);
     }
     unsigned pack = x.dt == DT_BF16 ? 8u : 4u;
     unsigned width = (unsigned)D / pack;
@@ -24320,7 +24337,11 @@ static bool rt_xf_gemm(RtState *st, char **toks, int ntoks, char *errcode, char 
         sk = rt_sk_gemm_f32(st, A[0].ptr, A[1].ptr, A[2].ptr, (int)M, (int)N, (int)K, tb, (int)lda, (int)ldb,
                             (int)ldc, (float)alpha, (float)beta, true, errcode, errbuf, errsz);
     }
-    if (sk == 0 && packed && !ta && tb) {
+    /* On Blackwell (sm_100+), native cuBLASLt 13+ tcgen05 beats legacy sm_80 skinny/prefill PTX for M >= 2 BF16. */
+    bool is_blackwell_bf16 = (dab == DT_BF16 && dc == DT_BF16 && M >= 2 &&
+                              st->sm_arch[0] == 's' && st->sm_arch[1] == 'm' && st->sm_arch[2] == '_' &&
+                              strtoul(st->sm_arch + 3, NULL, 10) >= 100u);
+    if (sk == 0 && packed && !ta && tb && !is_blackwell_bf16) {
         if (M <= 8)
             sk = rt_sk_gemm(st, dab, dc, A[0].ptr, A[1].ptr, A[2].ptr, (int)M, (int)N, (int)K, errcode, errbuf, errsz);
         else if (M > 8 && dab == dc)

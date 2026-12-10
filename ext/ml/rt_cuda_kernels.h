@@ -359,6 +359,9 @@ static void rt_cuda_shutdown(RtState *st) {
         if (st->cu.qm_teardown) st->cu.qm_teardown(st);
         if (st->cu.fp8_lt_teardown) st->cu.fp8_lt_teardown(st);
         rt_cublas_shutdown(st);
+        /* L2: Tear down FP4/FP8 cuBLASLt engines BEFORE rt_cublaslt_shutdown destroys st->cublaslt->handle. */
+        if (st->fp4_lt_teardown) st->fp4_lt_teardown(st);
+        if (st->flash_b128_teardown) st->flash_b128_teardown(st);
         rt_cublaslt_shutdown(st);
         /* 4. Built-in PTX modules and engine state. */
         rt_cuda_cast_unbind(st); /* CR9-W1 */

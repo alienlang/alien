@@ -810,6 +810,9 @@ static bool rt_hr_shm_preflight(RtHrChan *c, RtDistGroup *pg, const DistPrefligh
  * verifies agreement via lock-free SHM preflight so any rank-local DIST_HOSTRED mismatch fails immediately. */
 static int rt_hr_allreduce(RtState *st, RtDistGroup *pg, DistPreflight *npf, RtSlot *in, RtSlot *out, int red_op,
                            char *errcode, char *errbuf, size_t errsz) {
+    /* On Blackwell NVLink-5 (cc >= 10 with native peer atomics), NCCL NVLink outperforms PCIe host-reduce. */
+    const char *force_hr = getenv("ALIEN_ML_DIST_HOSTRED_FORCE");
+    if (!(force_hr && strcmp(force_hr, "1") == 0) && rt_os_prefer_p2p(st)) return 0;
     RtHrChan *c = &g_hr[pg->pg_id];
     bool ready = (c->state == RT_HR_READY && c->gen == g_dist_close_gen[pg->pg_id]);
     bool elig = rt_hr_eligible(st, pg, in, out, red_op);
