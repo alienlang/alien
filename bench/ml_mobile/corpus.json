@@ -1,7 +1,7 @@
 {
   "claim_boundary": "fixed-suite noninferiority only; zero population confidence claim",
   "corpus_id": "ml_mobile_gate_v1",
-  "corpus_sha256": "99425699e01083a6dfe643e6371c7e157e4d15176a518793d66310e3e7bae5a3",
+  "corpus_sha256": "1025c22ae89793cfa79cebf35fb595c4a5fd9e5865f3f7ebf25e64b9fecf85c4",
   "decode_excerpt_count": 64,
   "decode_excerpts": [
     {
@@ -391,7 +391,7 @@
   ],
   "decode_positions_per_excerpt": 126,
   "decode_scored_positions": 8064,
-  "license": "public-domain and permissively licensed multi-domain excerpts plus held-out recent-text slice",
+  "license": "PLACEHOLDER synthetic corpus for schema/protocol testing only; real public-domain, LibriSpeech, and per-tokenizer FP32 reference assets are populated in the live-benchmark wave (gen_charts.aln --check refuses to publish verdicts while status == placeholder)",
   "llm_margins": {
     "calibration_status": "provisional-defaults",
     "delegate": {
@@ -523,6 +523,7 @@
   "parity_prompts_sha256": "58b41544be84c6bea3770cada9e45908e2a347501f4a8aa13f7b580bcfe7f081",
   "prefill_prompt_count": 512,
   "schema": "ampk-corpus-v1",
+  "status": "placeholder",
   "vision": {
     "comparator_mean_min": 0.95,
     "comparator_min_min": 0.9,

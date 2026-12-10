@@ -368,12 +368,15 @@
               (let ((pair-s (cat ke ":" ve)))
                 (jcs-obj-loop m (cdr ks) nil (if first (cons pair-s acc) (cons pair-s (cons "," acc))))))))))))
 
-  ;; Canonicalize a JVal into RFC 8785 JCS UTF-8 JSON bytes.
+  ;; Canonicalize a JVal into RFC 8785 JCS UTF-8 JSON bytes (integers > 2^53-1 serialized via IEEE-754 binary64).
   (def jcs-encode ((v JVal)) -> (res/Result str str)
     (match v
       ((JNull) (res/Ok "null"))
       ((JBool b) (res/Ok (if b "true" "false")))
-      ((JInt n) (res/Ok (str n)))
+      ((JInt n)
+       (if (and (>= n -9007199254740991) (<= n 9007199254740991))
+         (res/Ok (str n))
+         (jcs-fmt-f64 (f64 n))))
       ((JF64 x) (jcs-fmt-f64 x))
       ((JStr s) (jcs-fmt-str s))
       ((JArr arr) (jcs-arr-loop arr 0 (len arr) nil))
@@ -515,9 +518,13 @@
           ((res/Err e) (res/Err e))
           ((res/Ok _) (validate-obj-suffix m (cdr ks)))))))
 
-  ;; Enforce Doc B v19 decidable field-suffix 64-bit integer string encoding recursively on a JVal tree.
+  ;; Enforce Doc B v19 decidable field-suffix 64-bit integer string encoding and <= 2^53-1 safe JSON integers.
   (def validate-suffix-ints ((v JVal)) -> (res/Result bool str)
     (match v
+      ((JInt n)
+       (if (and (>= n -9007199254740991) (<= n 9007199254740991))
+         (res/Ok t)
+         (res/Err "jcs: raw JSON integer exceeds binary64 safe range (2^53 - 1)")))
       ((JArr arr) (validate-arr-suffix arr 0 (len arr)))
       ((JObj m) (validate-obj-suffix m (map-keys m)))
       (_ (res/Ok t))))
@@ -753,43 +760,98 @@
           (hi (bytes-u32-at s (fx+ off 4))))
       (if (fx>= hi 268435456) -1 (fxor (fxshl hi 32) lo))))
 
-  ;; Extract execution-consumed META bytes: 512-byte fixed prefix plus u32 token-ID tail (excluding UTF-8 display strings).
+  ;; Strict RFC 3629 UTF-8 validator over raw[i..end) for Appendix A.7 META tail string keys 1..2.
+  (def- valid-utf8-slice? ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end)
+      t
+      (let ((p (utf8-next-cp s i end)))
+        (if (fx< (car p) 0) nil (valid-utf8-slice? s (cdr p) end)))))
+
+  ;; Insert (key . bytes) into ascending-key sorted list.
+  (def- insert-keyed-bytes ((item (pair i64 str)) (xs (list (pair i64 str)))) -> (list (pair i64 str))
+    (cond
+      ((null xs) (list item))
+      ((fx<= (car item) (car (car xs))) (cons item xs))
+      (t (cons (car xs) (insert-keyed-bytes item (cdr xs))))))
+
+  ;; Parse Appendix A.7 META variable tail: u32 count + count * (u32 key, u32 off, u32 len).
+  ;; Excludes display UTF-8 keys 1..2 (model_name, chat_template) and collects key-sorted token-ID keys 3..16.
+  (def- parse-meta-tail-recs ((raw str) (tail-off i64) (tl i64) (cnt i64) (blob-start i64) (i i64)
+                              (seen (map str bool)) (acc (list (pair i64 str)))) -> (res/Result (list (pair i64 str)) str)
+    (if (fx>= i cnt)
+      (res/Ok acc)
+      (let* ((rec (fx+ (fx+ tail-off 4) (fx* i 12)))
+             (key (bytes-u32-at raw rec))
+             (roff (bytes-u32-at raw (fx+ rec 4)))
+             (rlen (bytes-u32-at raw (fx+ rec 8)))
+             (ks (str key))
+             (p (fx+ tail-off roff)))
+        (cond
+          ((or (fx< key 1) (fx> key 16)) (res/Err "ampk: unknown META tail key"))
+          ((has seen ks) (res/Err "ampk: duplicate META tail key"))
+          ((or (fx< roff blob-start) (fx> roff tl) (fx> rlen (fx- tl roff)))
+           (res/Err "ampk: META tail entry out of bounds"))
+          ((fx<= key 2)
+           (if (not (valid-utf8-slice? raw p (fx+ p rlen)))
+             (res/Err "ampk: invalid UTF-8 in META display tail")
+             (parse-meta-tail-recs raw tail-off tl cnt blob-start (fx+ i 1) (put seen ks t) acc)))
+          ((not (fx= (fxand rlen 3) 0)) (res/Err "ampk: invalid token-id array length in META tail"))
+          (t (let ((chunk (cat (bytes-u32 key) (bytes-u32 rlen) (sub raw p (fx+ p rlen)))))
+               (parse-meta-tail-recs raw tail-off tl cnt blob-start (fx+ i 1)
+                                     (put seen ks t) (insert-keyed-bytes (cons key chunk) acc))))))))
+
+  ;; Concatenate payload values from sorted (key . bytes) list.
+  (def- join-keyed-bytes ((xs (list (pair i64 str))) (acc (list str))) -> str
+    (if (null xs) (bytes-concat (reverse acc)) (join-keyed-bytes (cdr xs) (cons (cdr (car xs)) acc))))
+
+  ;; Extract execution-consumed META bytes: 512-byte fixed prefix plus key-sorted A.7 token-ID records (keys 3..16).
   (def- ampk-meta-exec ((raw str) (off i64) (sz i64)) -> (res/Result str str)
     (if (or (fx< sz 512) (fx> (fx+ off sz) (len raw)))
       (res/Err "ampk: truncated META section")
       (let* ((fixed (sub raw off (fx+ off 512)))
-             ;; META fixed prefix offsets (v38 Appendix A.7): u32 display name len at 496, chat_template len at 500,
-             ;; token-ID tail offset/len follow after those UTF-8 display bytes when tail > 0.
-             (name-len (bytes-u32-at raw (fx+ off 496)))
-             (tmpl-len (bytes-u32-at raw (fx+ off 500)))
-             (disp-end (fx+ (fx+ off 512) (fx+ name-len tmpl-len)))
-             (sec-end (fx+ off sz)))
-        (if (fx> disp-end sec-end)
-          (res/Err "ampk: META display string lengths exceed section")
-          (res/Ok (cat fixed (sub raw disp-end sec-end)))))))
+             (tl (fx- sz 512)))
+        (cond
+          ((fx= tl 0) (res/Ok (cat fixed (bytes-u32 0))))
+          ((fx< tl 4) (res/Err "ampk: META variable tail truncated"))
+          (t (let* ((tail-off (fx+ off 512))
+                    (cnt (bytes-u32-at raw tail-off))
+                    (blob-start (fx+ 4 (fx* 12 cnt))))
+               (if (or (fx> cnt 64) (fx> blob-start tl))
+                 (res/Err "ampk: META variable tail count exceeds section")
+                 (match (parse-meta-tail-recs raw tail-off tl cnt blob-start 0 (map) nil)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok recs)
+                    (res/Ok (cat fixed (bytes-u32 (len recs)) (join-keyed-bytes recs nil))))))))))))
 
-  ;; Collect execution-consumed sections from AMPK's 16-slot section table, ignoring unknown optional sections.
-  (def- ampk-sec-loop ((raw str) (i i64) (scnt i64) (acc (list str))) -> (res/Result (list str) str)
+  ;; Collect execution-consumed sections from AMPK's 16-slot section table, rejecting duplicate kinds & ignoring optional unknowns.
+  (def- ampk-sec-loop ((raw str) (i i64) (scnt i64) (seen (map str bool)) (acc (list (pair i64 str))))
+    -> (res/Result (list (pair i64 str)) str)
     (if (fx>= i scnt)
-      (res/Ok (reverse acc))
+      (if (and (has seen "1") (has seen "2") (has seen "3") (has seen "4") (has seen "5"))
+        (res/Ok acc)
+        (res/Err "ampk: missing required section kind (1..5)"))
       (let* ((slot (fx+ 128 (fx* i 32)))
              (kind (bytes-u32-at raw slot))
              (flags (bytes-u32-at raw (fx+ slot 4)))
              (off (rd-u64-fx raw (fx+ slot 8)))
-             (sz (rd-u64-fx raw (fx+ slot 16))))
+             (sz (rd-u64-fx raw (fx+ slot 16)))
+             (ks (str kind)))
         (cond
           ((or (fx< off 0) (fx< sz 0) (fx> (fx+ off sz) (len raw)))
            (res/Err "ampk: section out of bounds"))
+          ((has seen ks) (res/Err (cat "ampk: duplicate section kind " ks)))
           ;; Known execution-consumed kinds: 1=META, 2=TENSORS, 3=WEIGHTS, 4=PLAN, 5=MEMPLAN, 6=TOKENIZER.
           ((fx= kind 1)
            (match (ampk-meta-exec raw off sz)
              ((res/Err e) (res/Err e))
-             ((res/Ok mb) (ampk-sec-loop raw (fx+ i 1) scnt (cons (cat (bytes-u32 kind) (bytes-u32 flags) mb) acc)))))
+             ((res/Ok mb)
+              (let ((chunk (cat (bytes-u32 kind) (bytes-u32 flags) (bytes-u32 (len mb)) mb)))
+                (ampk-sec-loop raw (fx+ i 1) scnt (put seen ks t) (insert-keyed-bytes (cons kind chunk) acc))))))
           ((and (fx>= kind 2) (fx<= kind 6))
-           (ampk-sec-loop raw (fx+ i 1) scnt
-                          (cons (cat (bytes-u32 kind) (bytes-u32 flags) (sub raw off (fx+ off sz))) acc)))
+           (let ((chunk (cat (bytes-u32 kind) (bytes-u32 flags) (bytes-u32 sz) (sub raw off (fx+ off sz)))))
+             (ampk-sec-loop raw (fx+ i 1) scnt (put seen ks t) (insert-keyed-bytes (cons kind chunk) acc))))
           ;; Unknown optional section (flags bit 0): excluded from exec_artifact_sha256.
-          ((fx= (fxand flags 1) 1) (ampk-sec-loop raw (fx+ i 1) scnt acc))
+          ((fx= (fxand flags 1) 1) (ampk-sec-loop raw (fx+ i 1) scnt (put seen ks t) acc))
           (t (res/Err "ampk: unknown required section kind"))))))
 
   ;; Compute canonical exec_artifact_sha256 for an .ampk binary (excluding packer_id, XXH64, display strings, unknown optional sections).
@@ -800,10 +862,10 @@
             (hdr-flags (bytes-u32-at raw 24)))
         (if (or (fx< scnt 5) (fx> scnt 16))
           (res/Err "ampk: invalid section count")
-          (match (ampk-sec-loop raw 0 scnt nil)
+          (match (ampk-sec-loop raw 0 scnt (map) nil)
             ((res/Err e) (res/Err e))
             ((res/Ok parts)
-             (res/Ok (cr/sha256-hex (bytes-concat (cons (bytes-u32 hdr-flags) parts))))))))))
+             (res/Ok (cr/sha256-hex (cat (bytes-u32 hdr-flags) (join-keyed-bytes parts nil))))))))))
 
   ;; True when a GGUF KV key belongs to Section 3.5's exact execution-consumed key-family allowlist.
   (def- gguf-exec-key? ((k str) (arch-pfx str)) -> bool
@@ -840,28 +902,64 @@
             (jcs-sha256 (JObj canon))))))
       (_ (res/Err "gguf: expected JSON object"))))
 
-  ;; True when filename is an excluded display-only file in a directory-format model.
-  (def- dir-display-file? ((name str)) -> bool
-    (or (str-starts-with name "README")
-        (str-starts-with name "LICENSE")
-        (str-starts-with name ".git")
-        (str-starts-with name ".huggingface")))
+  ;; Return basename after final '/' in path.
+  (def- path-basename ((p str) (i i64) (last-sl i64)) -> str
+    (if (fx>= i (len p))
+      (if (fx< last-sl 0) p (sub p (fx+ last-sl 1) (len p)))
+      (path-basename p (fx+ i 1) (if (fx= (byte p i) 47) i last-sl))))
 
-  ;; Canonicalize one .npz archive entry list (sorted by UTF-8 name, preserving numpy_descr, shape, fortran_order, raw_array_sha256).
-  (def- canon-npz-entries ((arr JArrVec) (i i64) (n i64) (acc JObjMap)) -> (res/Result JObjMap str)
+  ;; True when filename matches an exact display-only file excluded in directory-format models (Section 3.5).
+  (def- dir-display-file? ((name str)) -> bool
+    (let ((base (path-basename name 0 -1)))
+      (or (equal base "README")
+          (equal base "README.md")
+          (equal base "README.txt")
+          (equal base "README.rst")
+          (equal base "README.markdown")
+          (equal base "LICENSE")
+          (equal base "LICENSE.md")
+          (equal base "LICENSE.txt")
+          (equal base "LICENSE.rst")
+          (equal base "LICENSE-APACHE")
+          (equal base "LICENSE-MIT")
+          (equal name ".git")
+          (str-starts-with name ".git/")
+          (equal base ".gitignore")
+          (equal base ".gitattributes")
+          (equal base ".gitmodules")
+          (equal name ".huggingface")
+          (str-starts-with name ".huggingface/"))))
+
+  ;; Build a JArr of JVals ordered strictly by UTF-8 byte-sorted key list ks.
+  (def- map-to-utf8-arr ((m JObjMap) (ks (list str)) (i i64) (acc (!vec JVal))) -> JArrVec
+    (if (null ks)
+      (let ((done acc)) done)
+      (map-to-utf8-arr m (cdr ks) (fx+ i 1) (put acc i (get m (car ks))))))
+
+  ;; Build a JArr of [JStr key, val] pairs ordered strictly by UTF-8 byte-sorted key list ks.
+  (def- map-to-utf8-pairs ((m JObjMap) (ks (list str)) (i i64) (acc (!vec JVal))) -> JArrVec
+    (if (null ks)
+      (let ((done acc)) done)
+      (let ((k (car ks)))
+        (map-to-utf8-pairs m (cdr ks) (fx+ i 1) (put acc i (JArr (vec (JStr k) (get m k))))))))
+
+  ;; Canonicalize one .npz archive entry list (rejecting duplicate entry_name, sorted strictly by UTF-8 byte order).
+  (def- canon-npz-entries ((arr JArrVec) (i i64) (n i64) (acc JObjMap)) -> (res/Result JVal str)
     (if (fx>= i n)
-      (res/Ok acc)
+      (let ((ks (sort-str-list (map-keys acc))))
+        (res/Ok (JArr (map-to-utf8-arr acc ks 0 (vec-make (len ks) (JNull))))))
       (match (at arr i)
         ((JObj em)
          (let ((nm (obj-str em "entry_name" "")))
-           (if (fx= (len nm) 0)
-             (res/Err "npz: empty entry_name")
-             (let ((norm (put (put (put (put (put (map) "entry_name" (JStr nm))
-                                             "numpy_descr" (obj-get em "numpy_descr"))
-                                        "shape" (obj-get em "shape"))
-                                   "fortran_order" (obj-get em "fortran_order"))
-                              "raw_array_sha256" (obj-get em "raw_array_sha256"))))
-               (canon-npz-entries arr (fx+ i 1) n (put acc nm (JObj norm)))))))
+           (cond
+             ((fx= (len nm) 0) (res/Err "npz: empty entry_name"))
+             ((has acc nm) (res/Err (cat "npz: duplicate entry_name: " nm)))
+             (t (let ((norm (put (put (put (put (put (map) "entry_name" (JStr nm))
+                                                 "numpy_descr" (obj-get em "numpy_descr"))
+                                            "shape" (obj-get em "shape"))
+                                       "fortran_order" (obj-get em "fortran_order"))
+                                  "raw_array_sha256" (obj-get em "raw_array_sha256"))))
+                  (canon-npz-entries arr (fx+ i 1) n (put acc nm (JObj norm))))))))
         (_ (res/Err "npz: entry must be object")))))
 
   ;; Strip display-only keys from one directory-model file entry per Section 3.5.
@@ -884,10 +982,7 @@
          ((JObj m)
           (match (obj-arr m "entries")
             ((res/None) (res/Err "npz: missing entries array"))
-            ((res/Some earr)
-             (match (canon-npz-entries earr 0 (len earr) (map))
-               ((res/Err e) (res/Err e))
-               ((res/Ok emap) (res/Ok (JObj emap)))))))
+            ((res/Some earr) (canon-npz-entries earr 0 (len earr) (map)))))
          (_ (res/Err "npz: expected object with entries"))))
       (t (res/Ok val))))
 
@@ -902,13 +997,15 @@
             ((res/Err e) (res/Err e))
             ((res/Ok cv) (canon-dir-loop m (cdr ks) (put acc k cv))))))))
 
-  ;; Compute canonical exec_artifact_sha256 for a directory-format model (MLX/mlx-whisper/SigLIP).
+  ;; Compute canonical exec_artifact_sha256 for a directory-format model (UTF-8 byte-ordered manifest).
   (def hash-dir-model-exec ((manifest JVal)) -> (res/Result str str)
     (match manifest
       ((JObj m)
        (match (canon-dir-loop m (map-keys m) (map))
          ((res/Err e) (res/Err e))
-         ((res/Ok cm) (jcs-sha256 (JObj cm)))))
+         ((res/Ok cm)
+          (let ((ks (sort-str-list (map-keys cm))))
+            (jcs-sha256 (JArr (map-to-utf8-pairs cm ks 0 (vec-make (len ks) (JNull)))))))))
       (_ (res/Err "dir-model: expected JSON object"))))
 
   ;; Strip only explicitly enumerated non-execution ELF sections (.debug_*, .comment, .note.gnu.build-id).
@@ -966,26 +1063,46 @@
   (def- path-set ((xs (list str)) (acc (map str bool))) -> (map str bool)
     (if (null xs) acc (path-set (cdr xs) (put acc (car xs) t))))
 
-  ;; Validate Section 4 Python-hosted comparator isolation, preflight zero-.pyc, audit hook, and OS native read confinement.
+  ;; True when pycache_prefix collides with or sits inside any manifest path.
+  (def- prefix-in-manifest? ((pfx str) (mpaths (list str))) -> bool
+    (cond
+      ((null mpaths) nil)
+      ((or (equal pfx (car mpaths)) (str-starts-with (car mpaths) (cat pfx "/"))) t)
+      (t (prefix-in-manifest? pfx (cdr mpaths)))))
+
+  ;; True when scratch_dir_mode encodes strict owner-only 0700 (string "0700" or int 448).
+  (def- scratch-mode-0700? ((m JObjMap)) -> bool
+    (match (obj-get m "scratch_dir_mode")
+      ((JStr s) (equal s "0700"))
+      ((JInt n) (= n 448))
+      (_ nil)))
+
+  ;; Validate Section 4 Python-hosted comparator isolation, 0700 scratch mode, -X pycache_prefix,
+  ;; preflight zero-.pyc, audit hook, and OS native read confinement.
   (def verify-python-engine-audit ((audit JVal)) -> (res/Result bool str)
     (match audit
       ((JObj m)
-       (let ((flags-ok (and (obj-bool m "flag_I" nil) (obj-bool m "flag_S" nil) (obj-bool m "flag_B" nil)
-                            (obj-bool m "pycache_prefix_empty" nil)))
+       (let* ((py-pfx (obj-str m "pycache_prefix" ""))
+             (flags-ok (and (obj-bool m "flag_I" nil) (obj-bool m "flag_S" nil) (obj-bool m "flag_B" nil)
+                            (fx> (len py-pfx) 0) (obj-bool m "pycache_prefix_empty" nil)))
              (preflight-ok (obj-bool m "preflight_zero_pyc" nil))
              (syspath-ok (obj-bool m "sys_path_closed" nil))
-             (scratch-ok (and (obj-bool m "fresh_empty_scratch_dir" nil) (not (obj-bool m "scratch_read_detected" t))))
+             (scratch-ok (and (obj-bool m "fresh_empty_scratch_dir" nil)
+                              (scratch-mode-0700? m)
+                              (not (obj-bool m "scratch_read_detected" t))))
              (native-ok (and (obj-bool m "os_native_confined" nil) (not (obj-bool m "native_unmanifested_read" t)))))
          (cond
-           ((not flags-ok) (res/Err "python-audit: missing -I -S -B -X pycache_prefix isolation"))
+           ((not flags-ok) (res/Err "python-audit: missing -I -S -B or valid -X pycache_prefix isolation"))
            ((not preflight-ok) (res/Err "python-audit: preflight found .pyc/.pyo in stdlib/venv"))
            ((not syspath-ok) (res/Err "python-audit: sys.path contains unpinned search path"))
-           ((not scratch-ok) (res/Err "python-audit: pre-existing scratch file or scratch read detected"))
+           ((not scratch-ok) (res/Err "python-audit: missing 0700 per-run scratch dir or scratch read detected"))
            ((not native-ok) (res/Err "python-audit: OS-level native read confinement/observation failed or unavailable"))
            (t (match (obj-str-arr m "manifest_paths")
                 ((res/Err e) (res/Err e))
                 ((res/Ok mpaths)
-                 (match (obj-arr m "audit_events")
-                   ((res/None) (res/Err "python-audit: missing audit_events"))
-                   ((res/Some evs) (check-py-events evs 0 (len evs) (path-set mpaths (map)))))))))))
+                 (if (prefix-in-manifest? py-pfx mpaths)
+                   (res/Err "python-audit: pycache_prefix must not overlap stdlib/venv manifest paths")
+                   (match (obj-arr m "audit_events")
+                     ((res/None) (res/Err "python-audit: missing audit_events"))
+                     ((res/Some evs) (check-py-events evs 0 (len evs) (path-set mpaths (map))))))))))))
       (_ (res/Err "python-audit: expected JSON object")))))

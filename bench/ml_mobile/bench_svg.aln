@@ -2,32 +2,34 @@
 ;;; renderer and validator for Alien-ML Mobile benchmark results (ampk-bench-v13).
 ;;; (docs/ALIEN-ML-MOBILE-BENCH-DESIGN.md Section 4, docs/ALIEN-ML-MOBILE-DESIGN.md Section 11.6,
 ;;; and docs/WRITING-STYLE-GUIDE.md Section 5).
-;;; 100% pure (`--caps none --strict-types`), XML-escaping all text, enforcing effective_px >= 12.0/13.0/15.0px
-;;; on a 358px GitHub Mobile column, and labeling bands strictly as "order-statistic band".
+;;; 100% pure (`--caps none --strict-types`), XML-escaping all text, rendering strictly from replayed
+;;; verdicts with verdict-selected ratio/band and real measured bar values, enforcing per-role iPhone 13
+;;; effective_px floors (>= 15.0px headings, >= 13.0px labels, >= 12.0px notes/badges) and badge fit,
+;;; and labeling bands strictly as "order-statistic band".
 
 (module bench_svg
   (import bench_jcs :as bj)
   (import result :as res)
   (export SvgRow make-svgrow svgrow-title svgrow-arm-a svgrow-val-a svgrow-arm-c svgrow-val-c
           svgrow-unit svgrow-ratio svgrow-band-lo svgrow-band-hi svgrow-verdict
-          xml-esc render-platform-card render-card-from-results validate-svg-card)
+          xml-esc render-platform-card render-card-from-replayed render-card-from-results validate-svg-card)
 
   ;; Color palette for Light (`dark-p = nil`) or Dark (`dark-p = t`) SVG cards.
   (struct Theme
     (bg str) (card str) (border str) (fg str) (muted str)
     (bar-a str) (bar-c str) (track str) (badge-bg str) (badge-fg str))
 
-  ;; One metric comparison row rendered inside a 386-wide SVG card.
+  ;; One metric comparison row rendered inside a 386-wide SVG card (honest Option values for insufficient rows).
   (struct SvgRow
     (title str)
     (arm-a str)
-    (val-a f64)
+    (val-a (res/Option f64))
     (arm-c str)
-    (val-c f64)
+    (val-c (res/Option f64))
     (unit str)
-    (ratio f64)
-    (band-lo f64)
-    (band-hi f64)
+    (ratio (res/Option f64))
+    (band-lo (res/Option f64))
+    (band-hi (res/Option f64))
     (verdict str))
 
   ;; Build Light or Dark GitHub-harmonized color palette.
@@ -71,92 +73,143 @@
       (cond ((fx< w 10) 10) ((fx> w max-w) max-w) (t w))))
 
   ;; Render one two-bar metric group at vertical offset y inside a 386-wide viewBox.
-  ;; Font sizes at 358/386 scale: title 16.5 -> 15.3px, labels 14.5 -> 13.45px, badge/band 13.5 -> 12.52px.
+  ;; Effective CSS px on 358px iPhone 13 column: heading 16.5 -> 15.30px, label 14.5 -> 13.45px, note/badge 13.5 -> 12.52px.
   (def- render-row ((th Theme) (y i64) (row SvgRow)) -> str
-    (let* ((va (svgrow-val-a row))
-           (vc (svgrow-val-c row))
+    (let* ((has-vals (and (match (svgrow-val-a row) ((res/Some x) (f64> x 0.0)) ((res/None) nil))
+                          (match (svgrow-val-c row) ((res/Some x) (f64> x 0.0)) ((res/None) nil))))
+           (va (match (svgrow-val-a row) ((res/Some x) x) ((res/None) 0.0)))
+           (vc (match (svgrow-val-c row) ((res/Some x) x) ((res/None) 0.0)))
            (vmax (f64* (if (f64> va vc) va vc) 1.08))
-           (bw-a (bar-w va vmax 192))
-           (bw-c (bar-w vc vmax 192))
-           (y1 (fx+ y 24))
-           (y2 (fx+ y 47))
-           (y3 (fx+ y 79))
-           (badge (cat (fmt2 (svgrow-ratio row)) "x " (svgrow-verdict row)))
-           (band-txt (cat "order-statistic band: [" (fmt2 (svgrow-band-lo row)) "x, " (fmt2 (svgrow-band-hi row)) "x]")))
+           (bw-a (if has-vals (bar-w va vmax 168) 0))
+           (bw-c (if has-vals (bar-w vc vmax 168) 0))
+           (y-bdg (fx+ y 24))
+           (y1 (fx+ y 52))
+           (y2 (fx+ y 75))
+           (y3 (fx+ y 106))
+           (badge (match (svgrow-ratio row)
+                    ((res/Some r) (cat (fmt2 r) "x " (svgrow-verdict row)))
+                    ((res/None) (svgrow-verdict row))))
+           (band-txt (match (svgrow-band-lo row)
+                       ((res/Some lo)
+                        (match (svgrow-band-hi row)
+                          ((res/Some hi) (cat "order-statistic band: [" (fmt2 lo) "x, " (fmt2 hi) "x]"))
+                          ((res/None) "order-statistic band: n/a")))
+                       ((res/None) "order-statistic band: n/a")))
+           (lbl-a (if has-vals (cat (svgrow-arm-a row) ": " (fmt2 va) " " (svgrow-unit row))
+                    (cat (svgrow-arm-a row) ": n/a")))
+           (lbl-c (if has-vals (cat (svgrow-arm-c row) ": " (fmt2 vc) " " (svgrow-unit row))
+                    (cat (svgrow-arm-c row) ": n/a"))))
       (cat
-        "  <text x=\"14\" y=\"" (str (fx+ y 15)) "\" font-size=\"15.0\" font-weight=\"700\" fill=\"" (theme-fg th) "\">"
+        "  <text x=\"14\" y=\"" (str (fx+ y 16)) "\" data-role=\"heading\" font-size=\"16.5\" font-weight=\"700\" fill=\"" (theme-fg th) "\">"
         (xml-esc (svgrow-title row)) "</text>\n"
-        "  <rect x=\"246\" y=\"" (str (fx- y 2)) "\" width=\"126\" height=\"22\" rx=\"11\" fill=\"" (theme-badge-bg th) "\"/>\n"
-        "  <text x=\"309\" y=\"" (str (fx+ y 14)) "\" text-anchor=\"middle\" font-size=\"13.5\" font-weight=\"700\" fill=\""
+        "  <rect x=\"14\" y=\"" (str y-bdg) "\" width=\"196\" height=\"22\" rx=\"11\" data-role=\"badge\" fill=\"" (theme-badge-bg th) "\"/>\n"
+        "  <text x=\"112\" y=\"" (str (fx+ y-bdg 16)) "\" text-anchor=\"middle\" data-role=\"note\" font-size=\"13.5\" font-weight=\"700\" fill=\""
         (theme-badge-fg th) "\">" (xml-esc badge) "</text>\n"
-        "  <rect x=\"14\" y=\"" (str y1) "\" width=\"192\" height=\"18\" rx=\"4\" fill=\"" (theme-track th) "\"/>\n"
-        "  <rect x=\"14\" y=\"" (str y1) "\" width=\"" (str bw-a) "\" height=\"18\" rx=\"4\" fill=\"" (theme-bar-a th) "\"/>\n"
-        "  <text x=\"214\" y=\"" (str (fx+ y1 14)) "\" font-size=\"14.5\" font-weight=\"700\" fill=\"" (theme-fg th) "\">"
-        (xml-esc (svgrow-arm-a row)) ": " (fmt2 va) " " (xml-esc (svgrow-unit row)) "</text>\n"
-        "  <rect x=\"14\" y=\"" (str y2) "\" width=\"192\" height=\"16\" rx=\"4\" fill=\"" (theme-track th) "\"/>\n"
-        "  <rect x=\"14\" y=\"" (str y2) "\" width=\"" (str bw-c) "\" height=\"16\" rx=\"4\" fill=\"" (theme-bar-c th) "\"/>\n"
-        "  <text x=\"214\" y=\"" (str (fx+ y2 13)) "\" font-size=\"14.5\" fill=\"" (theme-muted th) "\">"
-        (xml-esc (svgrow-arm-c row)) ": " (fmt2 vc) " " (xml-esc (svgrow-unit row)) "</text>\n"
-        "  <text x=\"14\" y=\"" (str y3) "\" font-size=\"13.5\" fill=\"" (theme-muted th) "\">"
+        "  <rect x=\"14\" y=\"" (str y1) "\" width=\"168\" height=\"18\" rx=\"4\" fill=\"" (theme-track th) "\"/>\n"
+        (if (fx> bw-a 0)
+          (cat "  <rect x=\"14\" y=\"" (str y1) "\" width=\"" (str bw-a) "\" height=\"18\" rx=\"4\" fill=\"" (theme-bar-a th) "\"/>\n")
+          "")
+        "  <text x=\"190\" y=\"" (str (fx+ y1 14)) "\" data-role=\"label\" font-size=\"14.5\" font-weight=\"700\" fill=\"" (theme-fg th) "\">"
+        (xml-esc lbl-a) "</text>\n"
+        "  <rect x=\"14\" y=\"" (str y2) "\" width=\"168\" height=\"16\" rx=\"4\" fill=\"" (theme-track th) "\"/>\n"
+        (if (fx> bw-c 0)
+          (cat "  <rect x=\"14\" y=\"" (str y2) "\" width=\"" (str bw-c) "\" height=\"16\" rx=\"4\" fill=\"" (theme-bar-c th) "\"/>\n")
+          "")
+        "  <text x=\"190\" y=\"" (str (fx+ y2 13)) "\" data-role=\"label\" font-size=\"14.5\" fill=\"" (theme-muted th) "\">"
+        (xml-esc lbl-c) "</text>\n"
+        "  <text x=\"14\" y=\"" (str y3) "\" data-role=\"note\" font-size=\"13.5\" fill=\"" (theme-muted th) "\">"
         (xml-esc band-txt) "</text>\n")))
 
-  ;; Render all rows sequentially with uniform 96px row spacing.
+  ;; Render all rows sequentially with uniform 120px row spacing.
   (def- render-rows-loop ((th Theme) (rows (list SvgRow)) (y i64) (acc (list str))) -> str
     (if (null rows)
       (bytes-concat (reverse acc))
-      (render-rows-loop th (cdr rows) (fx+ y 96) (cons (render-row th y (car rows)) acc))))
+      (render-rows-loop th (cdr rows) (fx+ y 120) (cons (render-row th y (car rows)) acc))))
 
-  ;; Render one 386-wide Light or Dark responsive SVG benchmark card meeting iPhone 13 readability floors.
+  ;; Render one 386-wide Light or Dark responsive SVG benchmark card meeting iPhone 13 per-role readability floors.
   (def render-platform-card ((dark-p bool) (title str) (subtitle str) (source str) (rows (list SvgRow))) -> str
     (let* ((th (mk-theme dark-p))
            (nrows (len rows))
-           (h (fx+ 112 (fx* nrows 96)))
+           (h (fx+ 112 (fx* nrows 120)))
            (body (render-rows-loop th rows 84 nil)))
       (cat
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 " (str h)
         "\" width=\"390\" height=\"" (str h) "\" role=\"img\" aria-label=\"" (xml-esc title) "\">\n"
         "  <rect x=\"0\" y=\"0\" width=\"386\" height=\"" (str h) "\" rx=\"12\" fill=\""
         (theme-bg th) "\" stroke=\"" (theme-border th) "\"/>\n"
-        "  <text x=\"14\" y=\"28\" font-size=\"16.5\" font-weight=\"700\" fill=\"" (theme-fg th) "\">"
+        "  <text x=\"14\" y=\"28\" data-role=\"heading\" font-size=\"16.5\" font-weight=\"700\" fill=\"" (theme-fg th) "\">"
         (xml-esc title) "</text>\n"
-        "  <text x=\"14\" y=\"48\" font-size=\"13.5\" fill=\"" (theme-muted th) "\">"
+        "  <text x=\"14\" y=\"48\" data-role=\"note\" font-size=\"13.5\" fill=\"" (theme-muted th) "\">"
         (xml-esc subtitle) "</text>\n"
-        "  <text x=\"14\" y=\"66\" font-size=\"13.5\" fill=\"" (theme-muted th)
+        "  <text x=\"14\" y=\"66\" data-role=\"note\" font-size=\"13.5\" fill=\"" (theme-muted th)
         "\">Exact finite-sample order-statistic band (ampk-bench-v13)</text>\n"
         body
-        "  <text x=\"14\" y=\"" (str (fx- h 14)) "\" font-size=\"13.5\" fill=\"" (theme-muted th) "\">Source: "
+        "  <text x=\"14\" y=\"" (str (fx- h 14)) "\" data-role=\"note\" font-size=\"13.5\" fill=\"" (theme-muted th) "\">Source: "
         (xml-esc source) "</text>\n"
         "</svg>\n")))
 
-  ;; Build SvgRow list from decoded ampk-bench-v13 results verdicts[] array (if non-empty).
-  (def- verdicts-to-svgrows ((vs bj/JArrVec) (i i64) (n i64) (acc (list SvgRow))) -> (list SvgRow)
+  ;; Extract optional (lo . hi) band pair from a verdict object map at key bk.
+  (def- verdict-band-opt ((v bj/JObjMap) (bk str)) -> (pair (res/Option f64) (res/Option f64))
+    (match (bj/obj-arr v bk)
+      ((res/None) (cons (res/None) (res/None)))
+      ((res/Some a)
+       (if (fx< (len a) 2)
+         (cons (res/None) (res/None))
+         (cons (bj/jf64-val (at a 0)) (bj/jf64-val (at a 1)))))))
+
+  ;; Convert one replayed verdict object into an SvgRow selecting ratio/band strictly by verdict and using real values.
+  (def- verdict-obj-to-svgrow ((v bj/JObjMap)) -> SvgRow
+    (let* ((met (bj/obj-str v "metric" "metric"))
+           (verd (bj/obj-str v "verdict" "insufficient"))
+           (rat (cond
+                  ((equal verd "loss") (bj/obj-f64-opt v "loss_ratio"))
+                  ((equal verd "win") (bj/obj-f64-opt v "win_ratio"))
+                  ((equal verd "tie")
+                   (match (bj/obj-f64-opt v "unadjusted_ratio")
+                     ((res/Some x) (res/Some x))
+                     ((res/None) (bj/obj-f64-opt v "win_ratio"))))
+                  (t (res/None))))
+           (band (cond
+                   ((equal verd "loss") (verdict-band-opt v "loss_band"))
+                   ((or (equal verd "win") (equal verd "tie")) (verdict-band-opt v "win_band"))
+                   (t (cons (res/None) (res/None)))))
+           (va (bj/obj-f64-opt v "val_a"))
+           (vc (bj/obj-f64-opt v "val_c"))
+           (unit (bj/obj-str v "unit" "ms")))
+      (make-svgrow met "AMPK" va "Ref" vc unit rat (car band) (cdr band) verd)))
+
+  ;; Build SvgRow list from a list of deterministically replayed verdict JObjMaps.
+  (def- replayed-to-svgrows ((vs (list bj/JObjMap)) (acc (list SvgRow))) -> (list SvgRow)
+    (if (null vs)
+      (reverse acc)
+      (replayed-to-svgrows (cdr vs) (cons (verdict-obj-to-svgrow (car vs)) acc))))
+
+  ;; Convert JArrVec of verdict objects into a list of JObjMaps.
+  (def- jarr-to-vlist ((vs bj/JArrVec) (i i64) (n i64) (acc (list bj/JObjMap))) -> (list bj/JObjMap)
     (if (fx>= i n)
       (reverse acc)
       (match (at vs i)
-        ((bj/JObj v)
-         (let* ((met (bj/obj-str v "metric" "metric"))
-                (verd (bj/obj-str v "verdict" "insufficient"))
-                (wrat (bj/obj-f64 v "win_ratio" 1.0))
-                (unadj (bj/obj-f64 v "unadjusted_ratio" wrat))
-                (wb (bj/obj-arr v "win_band"))
-                (blo (match wb ((res/Some a) (if (fx>= (len a) 2) (match (bj/jf64-val (at a 0)) ((res/Some x) x) ((res/None) wrat)) wrat)) ((res/None) wrat)))
-                (bhi (match wb ((res/Some a) (if (fx>= (len a) 2) (match (bj/jf64-val (at a 1)) ((res/Some x) x) ((res/None) wrat)) wrat)) ((res/None) wrat)))
-                (row (make-svgrow met "AMPK" 1.0 "Ref" unadj "rel" wrat blo bhi verd)))
-           (verdicts-to-svgrows vs (fx+ i 1) n (cons row acc))))
-        (_ (verdicts-to-svgrows vs (fx+ i 1) n acc)))))
+        ((bj/JObj v) (jarr-to-vlist vs (fx+ i 1) n (cons v acc)))
+        (_ (jarr-to-vlist vs (fx+ i 1) n acc)))))
 
-  ;; Render Light or Dark 386-wide SVG card directly from a verified ampk-bench-v13 results object.
-  (def render-card-from-results ((dark-p bool) (res-doc bj/JObjMap) (platform str) (src-path str)) -> str
+  ;; Render Light or Dark 386-wide SVG card strictly from deterministically replayed verdicts (BP-02).
+  (def render-card-from-replayed ((dark-p bool) (res-doc bj/JObjMap) (replayed (list bj/JObjMap))
+                                  (platform str) (src-path str)) -> str
     (let* ((dev (match (bj/obj-obj res-doc "device") ((res/Some m) m) ((res/None) (map))))
            (dname (bj/obj-str dev "name" platform))
            (chip (bj/obj-str dev "chip" "mobile"))
-           (vs (match (bj/obj-arr res-doc "verdicts") ((res/Some a) a) ((res/None) (vec))))
-           (rows (verdicts-to-svgrows vs 0 (len vs) nil))
+           (rows (replayed-to-svgrows replayed nil))
            (title (cat "Alien-ML Mobile: " dname))
            (sub (cat chip " (" platform ") - ampk-bench-v13")))
       (render-platform-card dark-p title sub src-path rows)))
 
-  ;; ---- Pure SVG Validator (iPhone 13 effective_px floor + order-statistic band label + ASCII) ----
+  ;; Render Light or Dark 386-wide SVG card from a results object (used by standalone svg fixtures).
+  (def render-card-from-results ((dark-p bool) (res-doc bj/JObjMap) (platform str) (src-path str)) -> str
+    (let* ((vs (match (bj/obj-arr res-doc "verdicts") ((res/Some a) a) ((res/None) (vec))))
+           (vlist (jarr-to-vlist vs 0 (len vs) nil)))
+      (render-card-from-replayed dark-p res-doc vlist platform src-path)))
+
+  ;; ---- Pure SVG Validator (per-role iPhone 13 effective_px floors + badge width + order-statistic band + ASCII) ----
 
   ;; True iff every byte in s is strictly 7-bit ASCII (<= 127).
   (def- ascii-only? ((s str) (i i64) (n i64)) -> bool
@@ -176,23 +229,69 @@
                (parse-simple-f64 s (fx+ i 1) n (fx+ (fx* ip 10) d) fp fdiv nil))))
           (t -1.0)))))
 
-  ;; Scan every font-size="..." attribute in svg verifying effective_px = fs * (358 / 386) >= 12.0.
-  (def- check-fonts-loop ((svg str) (pos i64) (scale f64)) -> (res/Result bool str)
-    (let ((hit (string-find svg "font-size=\"" pos)))
+  ;; Extract string attribute value for attr="val" inside tag substring tag, or "" if absent.
+  (def- extract-attr ((tag str) (attr str)) -> str
+    (let* ((pat (cat attr "=\""))
+           (hit (string-find tag pat 0)))
+      (if (fx< hit 0)
+        ""
+        (let* ((st (fx+ hit (len pat)))
+               (en (bytes-find-byte tag st 34)))
+          (if (fx< en 0) "" (sub tag st en))))))
+
+  ;; Return required iPhone 13 effective CSS pixel floor by text role (heading >= 15.0, label >= 13.0, note >= 12.0).
+  (def- role-floor-px ((role str)) -> f64
+    (cond
+      ((equal role "heading") 15.0)
+      ((equal role "label") 13.0)
+      (t 12.0)))
+
+  ;; Scan every <text ...> element enforcing per-role iPhone 13 effective_px floors!
+  (def- check-text-elements ((svg str) (pos i64) (scale f64)) -> (res/Result bool str)
+    (let ((hit (string-find svg "<text " pos)))
       (if (fx< hit 0)
         (res/Ok t)
-        (let* ((st (fx+ hit 11))
-               (en (bytes-find-byte svg st 34)))
-          (if (fx< en 0)
-            (res/Err "svg: unterminated font-size attribute")
-            (let* ((fs (parse-simple-f64 svg st en 0 0 1.0 nil))
-                   (eff (f64* fs scale)))
-              (if (or (f64< fs 0.0) (f64< eff 12.0))
-                (res/Err (cat "svg: font-size " (sub svg st en) " violates iPhone 13 12.0px effective floor"))
-                (check-fonts-loop svg (fx+ en 1) scale))))))))
+        (let ((gt (bytes-find-byte svg hit 62)))
+          (if (fx< gt 0)
+            (res/Err "svg: unterminated <text> tag")
+            (let* ((tag (sub svg hit (fx+ gt 1)))
+                   (fstr (extract-attr tag "font-size"))
+                   (role (extract-attr tag "data-role"))
+                   (flr (role-floor-px role)))
+              (if (fx= (len fstr) 0)
+                (res/Err "svg: <text> missing font-size attribute")
+                (let* ((fs (parse-simple-f64 fstr 0 (len fstr) 0 0 1.0 nil))
+                       (eff (f64* fs scale)))
+                  (if (or (f64< fs 0.0) (f64< eff flr))
+                    (res/Err (cat "svg: font-size " fstr " (role=" (if (fx= (len role) 0) "note" role)
+                                  ") violates iPhone 13 effective_px floor"))
+                    (check-text-elements svg (fx+ gt 1) scale))))))))))
 
-  ;; Validate generated SVG card: 386-wide viewBox, iPhone-13 >= 12px effective font floor, ASCII-only,
-  ;; labeled "order-statistic band", and zero forbidden "95% CI" / "confidence interval" text.
+  ;; Verify every badge rect (data-role="badge") is wide enough for the immediately following <text> badge string.
+  (def- check-badge-fit ((svg str) (pos i64)) -> (res/Result bool str)
+    (let ((hit (string-find svg "data-role=\"badge\"" pos)))
+      (if (fx< hit 0)
+        (res/Ok t)
+        (let* ((ls (string-find svg "<rect " (if (fx> hit 120) (fx- hit 120) 0)))
+               (gt (bytes-find-byte svg hit 62)))
+          (if (or (fx< ls 0) (fx< gt 0))
+            (res/Err "svg: malformed badge rect")
+            (let* ((rtag (sub svg ls (fx+ gt 1)))
+                   (wstr (extract-attr rtag "width"))
+                   (w (parse-simple-f64 wstr 0 (len wstr) 0 0 1.0 nil))
+                   (ts (string-find svg "<text " (fx+ gt 1)))
+                   (tgt (if (fx>= ts 0) (bytes-find-byte svg ts 62) -1))
+                   (tend (if (fx>= tgt 0) (string-find svg "</text>" (fx+ tgt 1)) -1)))
+              (if (or (bj/f64-le? w 0.0) (fx< tgt 0) (fx< tend 0))
+                (res/Err "svg: missing badge text")
+                (let* ((btxt (sub svg (fx+ tgt 1) tend))
+                       (need (f64+ (f64* (f64 (len btxt)) 8.0) 16.0)))
+                  (if (f64> need w)
+                    (res/Err (cat "svg: badge text overflows pill width: " btxt))
+                    (check-badge-fit svg (fx+ tend 7)))))))))))
+
+  ;; Validate generated SVG card: 386-wide viewBox, per-role iPhone 13 effective_px floors (15/13/12px),
+  ;; badge pill fit, ASCII-only, labeled "order-statistic band", and zero forbidden "95% CI" / "confidence interval" text.
   (def validate-svg-card ((svg str)) -> (res/Result bool str)
     (let ((low (bj/str-lower-ascii svg)))
       (cond
@@ -203,4 +302,6 @@
         ((not (bj/str-contains low "order-statistic band")) (res/Err "svg: must label order-statistic band"))
         ((or (bj/str-contains low "95% ci") (bj/str-contains low "confidence interval"))
          (res/Err "svg: forbidden 95% CI / confidence interval label"))
-        (t (check-fonts-loop svg 0 (f64/ 358.0 386.0)))))))
+        (t (match (check-text-elements svg 0 (f64/ 358.0 386.0))
+             ((res/Err e) (res/Err e))
+             ((res/Ok _) (check-badge-fit svg 0))))))))

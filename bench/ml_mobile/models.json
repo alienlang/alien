@@ -1,6 +1,18 @@
 {
   "schema_version": 1,
   "policy": "docs/ALIEN-ML-MOBILE-DESIGN.md Sections 9.1, 9.2, 9.4, 9.5 and 11.3: every entry stays status=proposed with null digests until packed, checked and traced on a physical reference device; zero model weights are committed to git.",
+  "ampk_bench_v13_pins_status": "proposed",
+  "workload_pins": {},
+  "kv_capacity_pins": {},
+  "comparator_runtime_params": {},
+  "whisper_audio_ctx_pin": 1500,
+  "whisper_system_settings": {},
+  "sanity_nll_caps": {},
+  "control_pins": {},
+  "xnnpack_export_pins": {},
+  "xnnpack_control_pins": {},
+  "exec_artifact_quant_pins": {},
+  "freshness_pins": {},
   "models": [
     {
       "id": "llama-3.2-1b-instruct-q4_0-pure",
