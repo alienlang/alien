@@ -18,6 +18,8 @@ This directory contains pure Alien ADSP IR ports of selected WebRTC voice-proces
   - `webrtc/common_audio/signal_processing/splitting_filter.c`
 - `lib/audio_rt/nodes_ns_model.aln` and `lib/audio_rt/nodes_ns.aln`:
   - `webrtc/modules/audio_processing/ns/fast_math.cc`, `histograms.h`, `histograms.cc`, `noise_estimator.cc`, `noise_suppressor.h`, `noise_suppressor.cc`, `ns_common.h`, `prior_signal_model.h`, `prior_signal_model.cc`, `prior_signal_model_estimator.cc`, `quantile_noise_estimator.h`, `quantile_noise_estimator.cc`, `signal_model.cc`, `signal_model_estimator.h`, `signal_model_estimator.cc`, `speech_probability_estimator.h`, `speech_probability_estimator.cc`, `suppression_params.cc`, `wiener_filter.cc`
+- `lib/audio_rt/nodes_agc.aln`:
+  - `webrtc/modules/audio_processing/agc2/adaptive_agc.cc`, `adaptive_digital_gain_applier.cc`, `adaptive_mode_level_estimator.cc`, `agc2_common.h`, `biquad_filter.cc`, `down_sampler.cc`, `fixed_digital_level_estimator.cc`, `gain_applier.cc`, `interpolated_gain_curve.h`, `interpolated_gain_curve.cc`, `limiter.cc`, `noise_level_estimator.cc`, `noise_spectrum_estimator.cc`, `saturation_protector.cc`, `signal_classifier.cc`
 
 ## Upstream License (BSD-3-Clause)
 
