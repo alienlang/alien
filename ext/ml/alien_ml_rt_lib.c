@@ -428,7 +428,10 @@ static void ffi_run_ext_defers(RtExtDefer *arr, int n) {
  * Graph capture, as send_err and the SHM binary frames do (the graph would silently lack its work). */
 static int32_t ffi_leave(int32_t rc) {
     RtState *st = g_ffi_active_slot != NULL ? g_ffi_active_slot->st : NULL;
-    if (rc < 0 && st != NULL) (void)rt_cgraph_abort_capture(st);
+    if (rc < 0 && st != NULL) {
+        (void)rt_cgraph_abort_capture(st);
+        rt_cu_aux_force_join(st);
+    }
     RtExtDefer *defers = NULL;
     int n_defers = 0;
     ffi_take_ext_defers(st, &defers, &n_defers);
@@ -903,6 +906,7 @@ RT_FFI_API int32_t alien_ml_ffi_destroy(RtFfiState *handle) {
     if (rc != RT_FFI_OK) return rc;
     FfiCtxSlot *slot = g_ffi_active_slot;
     (void)rt_cgraph_abort_capture(st); /* a departed client cannot finish its capture, as in main() */
+    rt_cu_aux_force_join(st);
     ffi_dw_destroy_session_locked(st, slot);
     if (st->is_cuda && st->dlpack_stream_active) {
         if (st->cu.loaded && st->cu.cuStreamSynchronize) (void)st->cu.cuStreamSynchronize(st->cu.stream);
