@@ -806,7 +806,17 @@
            (px (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl 255 24))))))
       (w9-mk-cc-edge (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) px)))))
 
-;; Tests 1-symbol Normal (s=256), gapped {l[0]=1, l[260]=1}, and equal-length-with-repeats (256x8) Huffman trees.
+;; Sums scaled Kraft weights (target = 128) and active symbol count of the CL header in a Normal VP8L tree stream.
+(def- cl-tree-kraft-go ((bi wh/BitInput) (pos i64) (i i64) (ncl i64) (ksum i64) (act i64)) -> (pair i64 i64)
+  (if (fx>= i ncl)
+    (cons ksum act)
+    (let ((l (wh/read-bits bi pos 3)))
+      (cl-tree-kraft-go bi (fx+ pos 3) (fx+ i 1) ncl
+                        (if (fx> l 0) (fx+ ksum (fxshl 1 (fx- 7 l))) ksum)
+                        (if (fx> l 0) (fx+ act 1) act)))))
+
+;; Tests 1-symbol Normal (s=256), gapped {l[0]=1, l[260]=1}, equal-length-with-repeats (256x8) CL Kraft completeness,
+;; 61-bit log2-q8 overflow bounds, and unsatisfiable build-code-lengths termination.
 (def- w9-huff-oracle-tests () -> bool
   (let* (;; (a) Normal singleton at symbol 256 (RLE needs 18+1 -> 2 CL symbols, zero-bit target singleton)
          (l-sing (u8-vec-set (u8-vec-make 280 0) 256 1))
@@ -825,13 +835,32 @@
                       (and (fx= (fxand (wh/read-symbol bi0 0 h) 4095) 0)
                            (fx= (fxand (wh/read-symbol bi1 0 h) 4095) 260))))
                    ((res/Err _) nil)))
-         ;; (c) Equal-length-with-repeats: all 256 symbols length 8 (singleton CL sym 16 + 2-bit repeat extras!)
+         ;; (c) Equal-length-with-repeats: all 256 symbols length 8 must emit a Kraft-complete (>= 2-sym) CL tree
          (l-eq8 (u8-vec-make 256 8))
          (s-eq8 (weh/bitw-finish (weh/write-huff-tree (weh/bitw-new 1024) l-eq8 256)))
-         (ok-eq8 (match (wh/read-tree (wh/make-bitinput s-eq8 (fxshl (len s-eq8) 3)) 0 256)
-                   ((res/Ok pr) (fx= (wh/huff-root-bits (car pr)) 8))
-                   ((res/Err _) nil))))
-    (and ok-sing ok-gap ok-eq8)))
+         (bi-eq8 (wh/make-bitinput s-eq8 (fxshl (len s-eq8) 3)))
+         (ncl-eq8 (fx+ 4 (wh/read-bits bi-eq8 1 4)))
+         (cl-st (cl-tree-kraft-go bi-eq8 5 0 ncl-eq8 0 0))
+         (ok-eq8 (and (fx= (wh/read-bits bi-eq8 0 1) 0)
+                      (fx= (car cl-st) 128)
+                      (fx>= (cdr cl-st) 2)
+                      (match (wh/read-tree bi-eq8 0 256)
+                        ((res/Ok pr) (fx= (wh/huff-root-bits (car pr)) 8))
+                        ((res/Err _) nil))))
+         ;; (d) log2-q8 high-bit 61-bit fixnum bounds (x >= 2^52 must not wrap or trap)
+         (lut (weh/log2-mant-lut))
+         (ok-log2 (and (fx= (weh/log2-q8 lut 4503599627370496) 13312)
+                       (fx= (weh/log2-q8 lut 576460752303423488) 15104)
+                       (fx= (weh/log2-q8 lut 1152921504606846975) 15359)))
+         ;; (e) build-code-lengths must fail closed without hanging when m > 2^max-bits or max-bits out of 1..15
+         (f5 (i32-vec-make 5 1))
+         (b-unsat (weh/build-code-lengths f5 0 5 2))
+         (b-badmb (weh/build-code-lengths f5 0 5 0))
+         (b-hi-mb (weh/build-code-lengths f5 0 5 16))
+         (ok-bcl (and (fx= (u8-vec-len b-unsat) 5) (fx= (u8-vec-ref b-unsat 0) 0)
+                      (fx= (u8-vec-len b-badmb) 5) (fx= (u8-vec-ref b-badmb 0) 0)
+                      (fx= (u8-vec-len b-hi-mb) 5) (fx= (u8-vec-ref b-hi-mb 0) 0))))
+    (and ok-sing ok-gap ok-eq8 ok-log2 ok-bcl)))
 
 ;; Builds a 15-bit canonical code table with MSB=1 on target symbol(s) for bit-buffer overflow testing.
 (def- w9-mk-15bit-codes ((sz i64) (s0 i64) (s1 i64)) -> i32-vec
@@ -998,7 +1027,12 @@
                       (not (we/peak-mem-ok? 16384 1025 16793600 67174400 0 0 67108864 lim16))
                       (not (we/peak-mem-ok? 16384 1024 16777216 67108864 0 0 67108865 lim16))
                       (not (we/peak-mem-ok? 16384 4097 67125248 268500992 0 0 67108864 lim16))
-                      (not (we/peak-mem-ok? 16384 8192 134217728 536870912 0 6 67108864 lim16))))
+                      (not (we/peak-mem-ok? 16384 8192 134217728 536870912 0 6 67108864 lim16))
+                      (not (we/peak-mem-ok? 16 16 256 1024 0 0 1152921504606846975 lim16))
+                      (not (we/peak-mem-ok? 16 16 256 1024 1152921504606846975 0 65536 lim16))
+                      (not (we/peak-mem-ok? 0 0 0 0 0 0 0 lim16))
+                      (not (we/peak-mem-ok? -1 -1 -1 -1 -1 0 -1 lim16))
+                      (not (we/peak-mem-ok? 16 16 100 1024 0 0 65536 lim16))))
          ;; 4096x4096 default budget (max-work = 0) under 16 MP limits
          (im-4k (ok (img/image-make 4096 4096 4 8 (u8-vec-make (fx* 16777216 4) 55))))
          (ok-4k (match (webp/webp-lossless-encode-opts im-4k t lim16)
