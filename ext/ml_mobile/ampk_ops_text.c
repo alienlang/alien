@@ -758,6 +758,9 @@ static int attn_worker(void *p, uint32_t tid, uint32_t begin, uint32_t end) {
         for (uint32_t qi0 = 0u; qi0 < qpk; qi0 += 4u) {
             uint32_t qc = (qpk - qi0 < 4u) ? (qpk - qi0) : 4u;
             uint8_t q_a8[4u][8u * AMPK_A8_32_BYTES]; /* 1,152 B bounded stack for up to 4 GQA heads */
+            /* Within a <=4-head GQA chunk, Q8_0 query quantization (AMPK_ERR_RANGE / AMPK_ERR_NONFINITE)
+             * runs for all qc heads before per-tile K/V scoring; both failure codes are permitted by
+             * Section 5.7 (bit identity is a property of successful calls). */
             for (uint32_t ci = 0u; ci < qc; ci++) {
                 uint32_t qi = qi0 + ci;
                 if (kv_fmt == AMPK_DT_Q8_0) {

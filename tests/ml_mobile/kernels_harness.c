@@ -11,6 +11,7 @@
 
 #include "ampk_fenv.h"
 #include "ampk_kernels.h"
+#include "ampk_math.h"
 
 /* Upper bounds of one record, so every buffer is static (no allocator in freestanding builds). */
 #define MAX_FLOATS (1u << 16)
@@ -343,6 +344,68 @@ static int run_dot_f32(cursor *c, const ampk_tier *tier, long idx) {
     return 1;
 }
 
+/* DF16 n off w_hex x_0..x_{n-1} want: binary16 x binary32 8-partial dot at byte alignment offset 0..3. */
+static int run_dot_f16(cursor *c, long idx) {
+    size_t n, off;
+    uint32_t want;
+    if (!parse_dec(next_token(c), &n) || n > MAX_FLOATS) return 0;
+    if (!parse_dec(next_token(c), &off) || off > 3u) return 0;
+    if (2u * n + off > sizeof g_w_static) return 0;
+    const char *wtok = next_token(c);
+    if (wtok == 0) return 0;
+    g_w = g_wb + (sizeof g_w_static - 2u * n - off);
+    g_x = g_xb + (MAX_FLOATS - n);
+    if (n == 0u) {
+        if (!hx_streq(wtok, "-")) return 0;
+    } else if (!parse_bytes(wtok, g_w, 2u * n)) {
+        return 0;
+    }
+    if (!parse_floats(c, g_x, n) || !parse_u32(next_token(c), &want)) return 0;
+    float r = ampk_dot_f16_f32(g_w, g_x, n);
+    if (ampk_f32_bits(r) != want) report("DF16", idx, ampk_f32_bits(r), want);
+    return 1;
+}
+
+/* SF32 (mode 0), SSQ (mode 1) and SSQD (mode 2): 8-partial sum, sum-of-squares and sum-of-squared-diffs. */
+static int run_sum_f32(cursor *c, long idx, int mode) {
+    size_t n;
+    uint32_t mean_u = 0u, want;
+    if (!parse_dec(next_token(c), &n) || n > MAX_FLOATS) return 0;
+    if (mode == 2 && !parse_u32(next_token(c), &mean_u)) return 0;
+    g_x = g_xb + (MAX_FLOATS - n);
+    if (!parse_floats(c, g_x, n) || !parse_u32(next_token(c), &want)) return 0;
+    float r = (mode == 0) ? ampk_sum_f32(g_x, n)
+            : (mode == 1) ? ampk_sum_sq_f32(g_x, n)
+                          : ampk_sum_sq_diff_f32(g_x, ampk_bits_f32(mean_u), n);
+    const char *tag = (mode == 0) ? "SF32" : (mode == 1) ? "SSQ" : "SSQD";
+    if (ampk_f32_bits(r) != want) report(tag, idx, ampk_f32_bits(r), want);
+    return 1;
+}
+
+/* ARSC n a b o_0..o_{n-1} ot_0..ot_{n-1} want_0..want_{n-1}: online-softmax rescale O = O*a + ot*b. */
+static int run_attn_rescale(cursor *c, long idx) {
+    size_t n;
+    uint32_t au, bu;
+    if (!parse_dec(next_token(c), &n) || n > MAX_FLOATS) return 0;
+    if (!parse_u32(next_token(c), &au) || !parse_u32(next_token(c), &bu)) return 0;
+    g_x = g_xb + (MAX_FLOATS - n);
+    g_y = g_yb + (MAX_FLOATS - n);
+    if (!parse_floats(c, g_x, n) || !parse_floats(c, g_y, n)) return 0;
+    ampk_attn_rescale_f32(g_x, g_y, ampk_bits_f32(au), ampk_bits_f32(bu), (uint32_t)n);
+    for (size_t i = 0; i < n; i++) {
+        uint32_t want;
+        if (!parse_u32(next_token(c), &want)) return 0;
+        if (ampk_f32_bits(g_x[i]) != want) {
+            report("ARSC", idx, ampk_f32_bits(g_x[i]), want);
+            for (size_t j = i + 1u; j < n; j++) {
+                if (!parse_u32(next_token(c), &want)) return 0;
+            }
+            break;
+        }
+    }
+    return 1;
+}
+
 /* MAX a b r, MIN a b r and RELU a r: the comparison helpers' exact bits, signed zeros included. */
 static int run_cmp(cursor *c, const char *kind, long idx) {
     uint32_t a, b = 0, want;
@@ -388,6 +451,11 @@ static int run_record(cursor *c, const ampk_tier *tier, const char *kind, long i
     if (hx_streq(kind, "DL28")) return run_dot_l2(c, tier, idx, 0);
     if (hx_streq(kind, "DL24")) return run_dot_l2(c, tier, idx, 1);
     if (hx_streq(kind, "DF32")) return run_dot_f32(c, tier, idx);
+    if (hx_streq(kind, "DF16")) return run_dot_f16(c, idx);
+    if (hx_streq(kind, "SF32")) return run_sum_f32(c, idx, 0);
+    if (hx_streq(kind, "SSQ")) return run_sum_f32(c, idx, 1);
+    if (hx_streq(kind, "SSQD")) return run_sum_f32(c, idx, 2);
+    if (hx_streq(kind, "ARSC")) return run_attn_rescale(c, idx);
     if (hx_streq(kind, "MAX") || hx_streq(kind, "MIN") || hx_streq(kind, "RELU")) return run_cmp(c, kind, idx);
     return 0;
 }

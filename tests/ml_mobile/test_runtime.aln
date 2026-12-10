@@ -25,6 +25,7 @@
 (import ml_mobile.ref_layout :as rl)
 (import ml_mobile.ref_numerics :as rn)
 (import ml_mobile.ref_sample :as rs)
+(import ml_mobile.ref_speech :as rsp)
 (import ml_mobile.tok_unicode :as tu)
 (import mlm_test_common :as tc)
 
@@ -510,6 +511,125 @@
          (pkg (af/pack-ampk-full (af/make-ampkspec "test-q8kv-w1" meta tspecs plan mp tok-sec nil))))
     (if (car pkg) (cdr pkg) (error (cat "failed to pack q8kv pkg: " (cdr pkg))))))
 
+;; Decode row `r` of an F16 matrix byte string (cols elements) into exact binary32 floats.
+(def- f16-mat-row ((bs str) (r i64) (cols i64) (c i64) (acc (list f64))) -> (list f64)
+  (if (fx>= c cols)
+    (reverse acc)
+    (let* ((off (fx* 2 (fx+ (fx* r cols) c)))
+           (h (fxor (byte bs off) (fxshl (byte bs (fx+ off 1)) 8))))
+      (f16-mat-row bs r cols (fx+ c 1) (cons (rn/f16-bits-to-f32 h) acc)))))
+
+;; Decode row `r` of an F32 matrix byte string (cols elements) into binary32 floats.
+(def- f32-mat-row ((bs str) (r i64) (cols i64) (c i64) (acc (list f64))) -> (list f64)
+  (if (fx>= c cols)
+    (reverse acc)
+    (let ((off (fx* 4 (fx+ (fx* r cols) c))))
+      (f32-mat-row bs r cols (fx+ c 1) (cons (rn/f32-from-bits (ad/u32 bs off)) acc)))))
+
+;; Compute mat @ x for rows x cols F16 (is-f16=t) or F32 (is-f16=nil) weight matrix via rn/dot-f32.
+(def- ref-mv-rows ((bs str) (is-f16 bool) (rows i64) (cols i64) (x (list f64)) (r i64) (acc (list f64))) -> (list f64)
+  (if (fx>= r rows)
+    (reverse acc)
+    (let ((row (if is-f16 (f16-mat-row bs r cols 0 nil) (f32-mat-row bs r cols 0 nil))))
+      (ref-mv-rows bs is-f16 rows cols x (fx+ r 1) (cons (rn/dot-f32 row x) acc)))))
+
+;; Collect K and V projected rows for the 68 prompt tokens (i*17 + 3) % 256, plus final x[67].
+(def- gqa5-ref-kv ((emb str) (wk str) (wv str) (i i64) (ks (list (list f64))) (vs (list (list f64))) (xlast (list f64)))
+  -> (pair (list f64) (pair (list (list f64)) (list (list f64))))
+  (if (fx>= i 68)
+    (cons xlast (cons (reverse ks) (reverse vs)))
+    (let* ((tok (fxmod (fx+ (fx* i 17) 3) 256))
+           (xi (f16-mat-row emb tok 32 0 nil))
+           (ki (ref-mv-rows wk t 64 32 xi 0 nil))
+           (vi (ref-mv-rows wv t 64 32 xi 0 nil)))
+      (gqa5-ref-kv emb wk wv (fx+ i 1) (cons ki ks) (cons vi vs) xi))))
+
+;; Pack float list as little-endian f32 bytes.
+(def- fs->le32-bytes ((xs (list f64)) (acc (list str))) -> str
+  (if (null xs) (bytes-concat (reverse acc)) (fs->le32-bytes (cdr xs) (cons (ad/le32 (rn/f32-bits (car xs))) acc))))
+
+;; Format 32-bit unsigned integer as 8 lowercase hex characters.
+(def- gqa5-hex8 ((u i64) (sh i64) (acc (list str))) -> str
+  (if (fx< sh 0)
+    (bytes-concat (reverse acc))
+    (let ((d (fxand (fxshr u sh) 15)))
+      (gqa5-hex8 u (fx- sh 4) (cons (sub "0123456789abcdef" d (fx+ d 1)) acc)))))
+
+;; Compute 16-hex-digit XXH64 of float list matching runtime_harness.c hash_f32_bits.
+(def- ref-logits-hash ((xs (list f64))) -> str
+  (let* ((bs (fs->le32-bytes xs nil))
+         (d (bytes-xxh64 bs 0 (len bs) 0))
+         (lo (mod d 4294967296))
+         (hi (/ (- d lo) 4294967296)))
+    (cat (gqa5-hex8 hi 28 nil) (gqa5-hex8 lo 28 nil))))
+
+;; ---- Package GQA5: 1-layer multi-chunk GQA (heads=10, kv_heads=2 -> qpk=5, hd=32, vis=68 across 2 tiles) ----
+;; Exercises full 4-head chunk (qi0=0..3) AND partial 2nd chunk (qi0=4) for kv-fmt=1 (F16) or 8 (Q8_0).
+;; Returns (pkg-bytes . pure-alien-ref-prefill68-logits-hash).
+(def- build-gqa5-pkg ((kv-fmt i64)) -> (pair str str)
+  (let* ((seed (if (fx= kv-fmt 1) 701 809))
+         (emb-p (gen-f16-bytes (fx* 256 32) 0.01 seed nil))
+         (wq (gen-f16-bytes (fx* 320 32) 0.01 (cdr emb-p) nil))
+         (wk (gen-f16-bytes (fx* 64 32) 0.01 (cdr wq) nil))
+         (wv (gen-f16-bytes (fx* 64 32) 0.01 (cdr wk) nil))
+         (wo (gen-f16-bytes (fx* 32 320) 0.01 (cdr wv) nil))
+         (wlog (gen-f32-bytes (fx* 256 32) 0.01 (cdr wo) nil))
+         (tspecs
+          (list
+            (af/make-ampktensor 1 0 (list 32 256) 0 (car emb-p) "")
+            (af/make-ampktensor 1 0 (list 32 320) 0 (car wq) "")
+            (af/make-ampktensor 1 0 (list 32 64) 0 (car wk) "")
+            (af/make-ampktensor 1 0 (list 32 64) 0 (car wv) "")
+            (af/make-ampktensor 1 0 (list 320 32) 0 (car wo) "")
+            (af/make-ampktensor 0 0 (list 32 256) 0 (car wlog) "")))
+         (bufs
+          (list
+            (af/make-ampkbuffer t 0 32 6) (af/make-ampkbuffer t 64 1024 6) (af/make-ampkbuffer t 1088 320 6)
+            (af/make-ampkbuffer t 1408 3104 6) (af/make-ampkbuffer t 4544 1572864 6)
+            (af/make-ampkbuffer nil 1577408 1024 6) (af/make-ampkbuffer nil 1578432 10240 6)
+            (af/make-ampkbuffer nil 1588672 2048 6) (af/make-ampkbuffer nil 1590720 2048 6)
+            (af/make-ampkbuffer nil 1592768 1024 6)))
+         (reg-sz 1593792)
+         (roles (list (af/make-ampkrole 1 0) (af/make-ampkrole 4 1) (af/make-ampkrole 7 2)
+                      (af/make-ampkrole 11 3) (af/make-ampkrole 12 4)))
+         (views
+          (list
+            (tview 0 64 64 256) (tview 1 64 64 320) (tview 2 64 64 64)
+            (tview 3 64 64 64) (tview 4 640 640 32) (tview 5 128 128 256)
+            (bview 0 4) (bview 5 128) (bview 6 1280) (bview 7 256) (bview 8 256) (bview 9 128)))
+         (sc-val 0.17677669529663687)
+         (sc-bits (rn/f32-bits sc-val))
+         (ops
+          (list
+            (af/make-ampkop 1 0 (list 0 6 7) nil 0 0)
+            (af/make-ampkop 6 0 (list 1 7 8) nil 0 0)
+            (af/make-ampkop 6 0 (list 2 7 9) nil 0 0)
+            (af/make-ampkop 6 0 (list 3 7 10) nil 0 0)
+            (af/make-ampkop 19 0 (list 9 10) (list 0) 0 0)
+            (af/make-ampkop 20 0 (list 8 8) (list 0 0) sc-bits 0)
+            (af/make-ampkop 6 0 (list 4 8 11) nil 0 0)
+            (af/make-ampkop 21 0 (list 11 5) nil 0 0)))
+         (plan (af/plan-section (list (af/make-ampkprogram 1 0 (len ops))) views ops))
+         (mp (af/memplan-section reg-sz bufs roles))
+         (meta (af/meta-section
+                 (list (cons 0 1) (cons 4 1) (cons 16 (len bufs)) (cons 20 (len roles))
+                       (cons 24 1) (cons 28 (len ops)) (cons 32 (len views))
+                       (cons 36 1) (cons 44 32) (cons 48 64) (cons 52 10) (cons 56 2) (cons 60 32)
+                       (cons 64 256) (cons 68 80) (cons 72 8) (cons 76 kv-fmt) (cons 80 1)
+                       (cons 84 (rn/f32-bits 500000.0)) (cons 172 8) (cons 176 (rn/f32-bits 1.0e-5)))
+                 reg-sz ""))
+         (tok-sec (build-byte-tokenizer 1))
+         (pkg (af/pack-ampk-full (af/make-ampkspec "test-gqa5-w2" meta tspecs plan mp tok-sec nil)))
+         (kvp (gqa5-ref-kv (car emb-p) (car wk) (car wv) 0 nil nil nil))
+         (q67 (ref-mv-rows (car wq) t 320 32 (car kvp) 0 nil))
+         (kvc (rsp/ref-cross-kv (car (cdr kvp)) (cdr (cdr kvp)) 2 32 kv-fmt))
+         (ar (rsp/ref-cross-attn (list q67) (car (cdr kvc)) (cdr (cdr kvc)) 10 2 32 kv-fmt sc-val))
+         (op67 (ref-mv-rows (car wo) t 32 320 (car (cdr ar)) 0 nil))
+         (lg67 (ref-mv-rows (car wlog) nil 256 32 op67 0 nil)))
+    (if (and (car pkg) (fx= (car kvc) 0) (fx= (car ar) 0))
+      (cons (cdr pkg) (ref-logits-hash lg67))
+      (error (cat "failed to pack/ref gqa5 pkg: " (if (car pkg) "ref error" (cdr pkg)))))))
+
 ;; ---- Package C: NaN injection package (row 0 of EMBED holds qNaN; row 1 is finite) ----
 (def- build-nan-pkg () -> str
   (let* ((nan-row (cat (ad/le32 2143289344) (const-f32-bytes 31 0.1 nil)))
@@ -893,8 +1013,48 @@
           (progn (print-err (cat "[FAIL] " (cat label (cat ": signature mismatch (" (cat sig (cat " != " (cat ref-sig ")")))))))
                  1))))))
 
+;; Extract the 16-hex `hash=...` field from an E2E signature string.
+(def- extract-hash-hex ((sig str)) -> str
+  (if (s/starts-with sig "hash=")
+    (let ((sp (string-find sig " " 5))) (if (fx> sp 5) (sub sig 5 sp) (sub sig 5 (len sig))))
+    ""))
+
+;; Verify multi-chunk GQA (qpk=5, heads=10, kv_heads=2, vis=68..71 across 2 tiles) for BOTH F16 and Q8_0 KV
+;; bit-exact against the pure Alien reference and across x86-64 (t=1/2/4, gcc, UBSan). Returns (fails . (sig-f16 . sig-q8)).
+(def- run-gqa5-native ((bin str) (ubin str) (gcc-bin str) (g5f-p str) (g5q-p str) (ref-f16 str) (ref-q8 str))
+  -> (pair i64 (pair str str)) (!io !exec)
+  (let* ((rf (run-expect-pass "e2e gqa5 f16 t=1" (list bin "e2e" g5f-p "1" "0" "path")))
+         (rq (run-expect-pass "e2e gqa5 q8 t=1" (list bin "e2e" g5q-p "1" "0" "path")))
+         (sf (if (car rf) (extract-sig (cdr rf)) ""))
+         (sq (if (car rq) (extract-sig (cdr rq)) ""))
+         (hf (extract-hash-hex sf))
+         (hq (extract-hash-hex sq))
+         (f-ref (fx+ (if (and (car rf) (equal hf ref-f16))
+                       0
+                       (progn (print-err (cat "[FAIL] gqa5 F16 KV logits hash " (cat hf (cat " != pure Alien ref " ref-f16)))) 1))
+                     (if (and (car rq) (equal hq ref-q8))
+                       0
+                       (progn (print-err (cat "[FAIL] gqa5 Q8_0 KV logits hash " (cat hq (cat " != pure Alien ref " ref-q8)))) 1))))
+         (f-mt (fx+ (fx+ (check-e2e-sig "gqa5 f16 t=2" (list bin "e2e" g5f-p "2" "0" "path") sf)
+                         (check-e2e-sig "gqa5 f16 t=4" (list bin "e2e" g5f-p "4" "0" "path") sf))
+                    (fx+ (check-e2e-sig "gqa5 q8 t=2" (list bin "e2e" g5q-p "2" "0" "path") sq)
+                         (check-e2e-sig "gqa5 q8 t=4" (list bin "e2e" g5q-p "4" "0" "path") sq))))
+         (f-ub (fx+ (check-e2e-sig "gqa5 f16 ubsan" (list ubin "e2e" g5f-p "2" "0" "path") sf)
+                    (check-e2e-sig "gqa5 q8 ubsan" (list ubin "e2e" g5q-p "2" "0" "path") sq)))
+         (f-gc (if (equal gcc-bin "")
+                 0
+                 (fx+ (check-e2e-sig "gqa5 f16 gcc-O2" (list gcc-bin "e2e" g5f-p "4" "0" "path") sf)
+                      (check-e2e-sig "gqa5 q8 gcc-O2" (list gcc-bin "e2e" g5q-p "4" "0" "path") sq))))
+         (tot (fx+ f-ref (fx+ f-mt (fx+ f-ub f-gc)))))
+    (if (fx= tot 0)
+      (print (cat "[PASS] gqa5 (qpk=5, vis=68..71) pure-Alien ref + MT parity: F16=" (cat hf (cat " Q8_0=" (cat hq " (t=1/2/4, clang/gcc/UBSan)")))))
+      nil)
+    (cons tot (cons sf sq))))
+
 ;; Run AArch64 freestanding E2E parity across scalar, neon, dotprod and i8mm under qemu-aarch64.
-(def- run-a64-e2e ((llama-p str) (llama2-p str) (q8kv-p str) (kq3-p str) (ref-a str) (ref-b str) (ref-k str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+(def- run-a64-e2e ((llama-p str) (llama2-p str) (q8kv-p str) (kq3-p str) (g5f-p str) (g5q-p str)
+                   (ref-a str) (ref-b str) (ref-k str) (ref-g5f str) (ref-g5q str) (dir str))
+  -> i64 (!io !fs !fs-ro !exec)
   (let ((cl (sh/sys-which "clang")) (lld (tc/find-lld)) (qemu (sh/find-qemu-aarch64)))
     (cond
       ((null cl) (tc/skip "runtime AArch64 E2E parity: clang not found"))
@@ -923,16 +1083,24 @@
                     c2b)))
          (if (not (fx= (at c3 0) 0))
            (progn (print-err (cat "[FAIL] runtime AArch64 build: " (at c3 2))) 1)
-           (let ((f (fx+ (fx+ (check-e2e-sig "a64 llama scalar" (list qemu "-cpu" "max" bin llama-p "scalar") ref-a)
-                              (check-e2e-sig "a64 llama neon" (list qemu "-cpu" "max" bin llama-p "neon") ref-a))
-                         (fx+ (check-e2e-sig "a64 llama dotprod" (list qemu "-cpu" "max" bin llama-p "dotprod") ref-a)
-                              (fx+ (check-e2e-sig "a64 llama-l2 i8mm" (list qemu "-cpu" "max" bin llama2-p "i8mm") ref-a)
-                                   (fx+ (check-e2e-sig "a64 q8kv scalar" (list qemu "-cpu" "max" bin q8kv-p "scalar") ref-b)
-                                        (fx+ (check-e2e-sig "a64 q8kv dotprod" (list qemu "-cpu" "max" bin q8kv-p "dotprod") ref-b)
-                                             (fx+ (check-e2e-sig "a64 kquant-l3 neon" (list qemu "-cpu" "max" bin kq3-p "neon") ref-k)
-                                                  (check-e2e-sig "a64 kquant-l3 i8mm" (list qemu "-cpu" "max" bin kq3-p "i8mm") ref-k)))))))))
+           (let* ((f1 (fx+ (fx+ (check-e2e-sig "a64 llama scalar" (list qemu "-cpu" "max" bin llama-p "scalar") ref-a)
+                                (check-e2e-sig "a64 llama neon" (list qemu "-cpu" "max" bin llama-p "neon") ref-a))
+                           (fx+ (check-e2e-sig "a64 llama dotprod" (list qemu "-cpu" "max" bin llama-p "dotprod") ref-a)
+                                (fx+ (check-e2e-sig "a64 llama-l2 i8mm" (list qemu "-cpu" "max" bin llama2-p "i8mm") ref-a)
+                                     (fx+ (check-e2e-sig "a64 q8kv scalar" (list qemu "-cpu" "max" bin q8kv-p "scalar") ref-b)
+                                          (fx+ (check-e2e-sig "a64 q8kv dotprod" (list qemu "-cpu" "max" bin q8kv-p "dotprod") ref-b)
+                                               (fx+ (check-e2e-sig "a64 kquant-l3 neon" (list qemu "-cpu" "max" bin kq3-p "neon") ref-k)
+                                                    (check-e2e-sig "a64 kquant-l3 i8mm" (list qemu "-cpu" "max" bin kq3-p "i8mm") ref-k))))))))
+                  (f2 (fx+ (fx+ (check-e2e-sig "a64 gqa5 f16 scalar" (list qemu "-cpu" "max" bin g5f-p "scalar") ref-g5f)
+                                (check-e2e-sig "a64 gqa5 f16 neon" (list qemu "-cpu" "max" bin g5f-p "neon") ref-g5f))
+                           (fx+ (check-e2e-sig "a64 gqa5 f16 dotprod" (list qemu "-cpu" "max" bin g5f-p "dotprod") ref-g5f)
+                                (fx+ (check-e2e-sig "a64 gqa5 q8 scalar" (list qemu "-cpu" "max" bin g5q-p "scalar") ref-g5q)
+                                     (fx+ (check-e2e-sig "a64 gqa5 q8 neon" (list qemu "-cpu" "max" bin g5q-p "neon") ref-g5q)
+                                          (fx+ (check-e2e-sig "a64 gqa5 q8 dotprod" (list qemu "-cpu" "max" bin g5q-p "dotprod") ref-g5q)
+                                               (check-e2e-sig "a64 gqa5 q8 i8mm" (list qemu "-cpu" "max" bin g5q-p "i8mm") ref-g5q)))))))
+                  (f (fx+ f1 f2)))
              (if (fx= f 0)
-               (print "[PASS] runtime AArch64 E2E parity: scalar, neon, dotprod and i8mm match x86-64 bit for bit on Llama L1/L2 (smmla prefill + sdot decode), Q8_0 KV, and Q4_K/Q6_K L3 models")
+               (print "[PASS] runtime AArch64 E2E parity: scalar, neon, dotprod and i8mm match x86-64 bit for bit on Llama L1/L2 (smmla prefill + sdot decode), Q8_0 KV, Q4_K/Q6_K L3, and GQA5 (qpk=5) F16/Q8_0 models")
                nil)
              f)))))))
 
@@ -959,6 +1127,8 @@
          (q6e-bytes (build-kquant-embed-pkg t))
          (p0-bytes (build-pad261-pkg 0))
          (p2-bytes (build-pad261-pkg 2))
+         (g5f-res (build-gqa5-pkg 1))
+         (g5q-res (build-gqa5-pkg 8))
          (nan-bytes (build-nan-pkg))
          (btok-bytes (build-bad-tok-pkg))
          (btail-bytes (build-bad-tail-pkg 3 256))
@@ -974,6 +1144,9 @@
          (_w2e (write-file (cat dir "/oracle_q6k_emb.ampk") q6e-bytes))
          (_w2f (write-file (cat dir "/pad261_l0.ampk") p0-bytes))
          (_w2g (write-file (cat dir "/pad261_l2.ampk") p2-bytes))
+         (_w2h (write-file (cat dir "/synth_gqa5_f16.ampk") (car g5f-res)))
+         (_w2i (write-file (cat dir "/synth_gqa5_q8.ampk") (car g5q-res)))
+         (_w2j (write-file (cat dir "/gqa5_ref.txt") (cat (cdr g5f-res) (cat "\n" (cat (cdr g5q-res) "\n")))))
          (_w3 (write-file (cat dir "/synth_nan.ampk") nan-bytes))
          (_w4 (write-file (cat dir "/bad_tok.ampk") btok-bytes))
          (_w5 (write-file (cat dir "/bad_tail.ampk") btail-bytes))
@@ -990,6 +1163,8 @@
                   (ac/v-ok-p (ac/check-package q6e-bytes nil))
                   (ac/v-ok-p (ac/check-package p0-bytes nil))
                   (ac/v-ok-p (ac/check-package p2-bytes nil))
+                  (ac/v-ok-p (ac/check-package (car g5f-res) nil))
+                  (ac/v-ok-p (ac/check-package (car g5q-res) nil))
                   (ac/v-ok-p (ac/check-package nan-bytes nil)))))
     (cons ok nv)))
 
@@ -1104,9 +1279,15 @@
                                 fo)
                               1))
                           0))
-                  (fa64 (run-a64-e2e llama-p llama2-p q8kv-p kq3-p sig-a sig-b sig-k dir))
+                  (g5-refs (s/split-lines (read-file (cat dir "/gqa5_ref.txt"))))
+                  (g5f-p (cat dir "/synth_gqa5_f16.ampk"))
+                  (g5q-p (cat dir "/synth_gqa5_q8.ampk"))
+                  (rg5 (run-gqa5-native bin ubin (if (car b-gcc) (cdr b-gcc) "") g5f-p g5q-p (car g5-refs) (cadr g5-refs)))
+                  (fa64 (run-a64-e2e llama-p llama2-p q8kv-p kq3-p g5f-p g5q-p
+                                     sig-a sig-b sig-k (car (cdr rg5)) (cdr (cdr rg5)) dir))
                   (fcg (run-cgroup-evidence bin llama-p))
-                  (base-fails (fx+ (if (car r-samp) 0 1)
+                  (base-fails (fx+ (car rg5)
+                                   (fx+ (if (car r-samp) 0 1)
                                    (fx+ (if (car r-l1) 0 1)
                                         (fx+ (if (car r-w2) 0 1)
                                              (fx+ (if (car r-st) 0 1)
@@ -1114,7 +1295,7 @@
                                                        (fx+ (if (car r-adm) 0 1)
                                                             (fx+ (if (car r-hot) 0 1)
                                                                  (fx+ (if (car r-ev) 0 1)
-                                                                      (fx+ (if (car r-ea) 0 1) (fx+ (if (car r-eb) 0 1) (if (car r-ek) 0 1))))))))))))
+                                                                      (fx+ (if (car r-ea) 0 1) (fx+ (if (car r-eb) 0 1) (if (car r-ek) 0 1)))))))))))))
                   (tot-f (fx+ (fx+ base-fails f-tail) (fx+ fe (fx+ fopt (fx+ (tc/fails-of fa64) (tc/fails-of fcg))))))
                   (tot-s (fx+ (tc/skips-of f-hot-skip) (fx+ (tc/skips-of f-gcc-skip) (fx+ (tc/skips-of fa64) (tc/skips-of fcg))))))
              (if (fx= tot-f 0)
