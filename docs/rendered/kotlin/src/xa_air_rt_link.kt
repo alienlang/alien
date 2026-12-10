@@ -2527,6 +2527,8 @@ private fun xaAirRtDietRefBitsLo(nm: Any?, bits: Any?): Any? {
             xaAirRtDietHasSubP(nm, "u8_set") != null ||
             xaAirRtDietHasSubP(nm, "beam_") != null ||
             xaAirRtDietHasSubP(nm, "code_rows") != null ||
+            xaAirRtDietHasSubP(nm, "pread_u8") != null ||
+            xaAirRtDietHasSubP(nm, "mmap_read_u8") != null ||
             nm == "rt_b_f64_vec_mask_filter" ||
             nm == "rt_b_i32_vec_mask_range" ||
             nm == "rt_b_i64_vec_count_distinct_sel" ||

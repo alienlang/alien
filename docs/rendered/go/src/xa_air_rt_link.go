@@ -2613,6 +2613,8 @@ func xaAirRtDietRefBitsLo(nm any, bits any) any {
 			alTruthy(xaAirRtDietHasSubP(nm, "u8_set")) ||
 			alTruthy(xaAirRtDietHasSubP(nm, "beam_")) ||
 			alTruthy(xaAirRtDietHasSubP(nm, "code_rows")) ||
+			alTruthy(xaAirRtDietHasSubP(nm, "pread_u8")) ||
+			alTruthy(xaAirRtDietHasSubP(nm, "mmap_read_u8")) ||
 			alEqual(nm, "rt_b_f64_vec_mask_filter") ||
 			alEqual(nm, "rt_b_i32_vec_mask_range") ||
 			alEqual(nm, "rt_b_i64_vec_count_distinct_sel") ||
