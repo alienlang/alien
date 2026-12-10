@@ -311,8 +311,13 @@ function handleAppContentClick(shim, w, ws, rx, ry) {
       if (rx < third) {
         if (shim.filesEditActive) shim.saveSelectedFileEdit(shim.filesEditDraft).catch(() => {});
         else shim.startEditSelectedFile();
-      } else if (rx < third * 2) shim.deleteFilesEntry(shim.selectedFileIdx).catch(() => {});
-      else shim.openFileInPic(shim.selectedFileIdx);
+      } else if (rx < third * 2) {
+        const item = shim.opfs.list()[shim.selectedFileIdx];
+        if (item) shim.deleteFilesEntryById(item.id).catch(() => {});
+      } else {
+        const item = shim.opfs.list()[shim.selectedFileIdx];
+        if (item) shim.openFileInPicById(item.id);
+      }
     } else if (ry >= 48 && ry < w.h - 58) {
       const len = shim.opfs.list().length, halfY = 48 + Math.floor(Math.max(24, w.h - 110) / 2);
       shim.selectedFileIdx = Math.min(Math.max(0, len - 1), (ry < halfY ? 0 : 2) + (rx < Math.floor(w.w / 2) ? 0 : 1));
