@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 125 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 128 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_rt_strict_unpriv_p/1, xav_make_rt_tables_opts/1, xav_make_rt_tables_image/0, xav_rt_image_fpx_p/1, xav_amir_build_jspan_map/2, xav_ubnd_del_reg/3, xav_ubnd_del_mask/3, xav_ubnd_tighten/4, xav_ubnd_eq_p/4, xav_ubnd_merge/4, xav_ubnd_step_inst/3, xav_ubnd_branch_edge/5, xav_ubnd_mark_edges/5, xav_amir_jtbl_load_site/5, xav_amir_jtbl_bounds_err/6, xav_amir_rt_callable_p/1, xav_amir_rt_strict_unpriv_p/1, xav_amir_clo_strict_unpriv_p/1, xav_amir_strict_cross_unit_lbl_p/2, xav_amir_rt_variadic_p/1, xav_amir_check_mask_regs/10, xav_amir_vec_scratch_size/1, xav_amir_vec_scratch_err/5, xav_amir_call_prov_err/6, xav_amir_ret_prov_err/3, xav_amir_mv_need_mask/1, xav_amir_clob_spill_p/5, xav_amir_clob_dead_step/11, xav_amir_clob_slot_err/9, xav_amir_clob_dead_err/7, xav_amir_tg_clob_err/5, xav_cfi_has_p/3, xav_cfa_put/5, xav_cfb_put/6, xav_cfm_get/2, xav_cfm_put/3, xav_cfm_merge/2, xav_cfm_eq_p/2, xav_amir_st_cfie/5, xav_amir_st_cfi/4, xav_cfe_en_p/1, xav_amir_st_cfi_of/2, xav_amir_cfi_join/2, xav_amir_cfi_elig_p/2, xav_amir_cfi_mem_key/3, xav_amir_cfi_load_bits/3, xav_amir_cfi_store_map/3, xav_amir_cfi_regs/9, xav_amir_cfi_call/2, xav_amir_cfi_words/8, xav_amir_cfi_env_step/4, xav_amir_cfi_rt_kind/1, xav_amir_cfi_sink_err/3, xav_amir_clo_guard_info/7, xav_amir_mark_clo_edges/3, xav_amir_cfi_env_err/6, xav_amir_arity_need/1, xav_amir_fuel_tick_err/3, xav_amir_entry_edges_err/1]).
 
@@ -432,7 +432,6 @@ xav_amir_rt_core_allow_p(Lbl) ->
                 100 -> ((Lbl =:= "rt_div_zero") orelse (Lbl =:= "rt_div2"));
                 101 -> (Lbl =:= "rt_equal_bool");
                 102 -> ((Lbl =:= "rt_fx_ovf") orelse
-                    (Lbl =:= "rt_fatal_str") orelse
                     (Lbl =:= "rt_f64_both") orelse
                     (Lbl =:= "rt_f64_box") orelse
                     (Lbl =:= "rt_f64_box_slow") orelse
@@ -567,12 +566,37 @@ xav_amir_rt_ffi_allow_p(Lbl) ->
             end
     end.
 
+%% True when `lbl` is a runtime-internal argument-taking `rt_err_*` helper that compiled user MIR never calls directly
+%% (user MIR only emits `rt_err_i64_val` and 0-argument error traps).
+% local
+% -spec xav_amir_rt_internal_err_p(string()) -> boolean().
+xav_amir_rt_internal_err_p(Lbl) ->
+    case (al_len(Lbl) >= 10) of
+        true ->
+            case al_truthy(string_eq_at(Lbl, 0, "rt_err_")) of
+                true ->
+                    ((Lbl =:= "rt_err_i64_msg") orelse
+                        (Lbl =:= "rt_err_arity_clo") orelse
+                        (Lbl =:= "rt_err_vsz") orelse
+                        (Lbl =:= "rt_err_expects") orelse
+                        (Lbl =:= "rt_err_len_type") orelse
+                        (Lbl =:= "rt_err_not_f64") orelse
+                        (Lbl =:= "rt_err_not_i64v") orelse
+                        (Lbl =:= "rt_err_not_f64v") orelse
+                        (Lbl =:= "rt_err_not_f32v") orelse
+                        (Lbl =:= "rt_err_not_i32v") orelse
+                        (Lbl =:= "rt_err_not_u8v"));
+                false -> nil
+            end;
+        false -> nil
+    end.
+
 %% Tier A fast path for an `rt_*` string already cleared by `internal-unwind-p` and `rt-data-lbl-p`.
-%% Explicitly excludes `rt_err_i64_msg`, an internal returning helper matched by `rt_err_*` in `xav-trap-label-p`.
+%% Explicitly excludes runtime-internal argument-taking `rt_err_*` helpers matched by `xav-trap-label-p`.
 % local
 % -spec xav_amir_rt_callable_fast_p(string()) -> boolean().
 xav_amir_rt_callable_fast_p(Lbl) ->
-    case (Lbl =:= "rt_err_i64_msg") of
+    case al_truthy(xav_amir_rt_internal_err_p(Lbl)) of
         true -> nil;
         false -> case al_truthy(string_eq_at(Lbl, 0, "rt_b_")) of
             true -> true;
@@ -2191,10 +2215,203 @@ xav_amir_vec_scratch_err(St, Sz, Tgt, FnName, Idx) ->
         end
     end.
 
+%% Count of leading SysV argument registers (`rdi`, `rsi`, `rdx`) that MUST hold tagged Alien values (never `vk == 2`
+%% `'raw`, such as a forged tag-2/tag-5 immediate) for runtime routine `tgt`, or 0 when arguments may be raw.
+% local
+% -spec xav_amir_rt_val_arg_n(string()) -> integer().
+xav_amir_rt_val_arg_n(Tgt) ->
+    case ((Tgt =:= "rt_err_i64_val") orelse
+        (Tgt =:= "rt_neg") orelse
+        (Tgt =:= "rt_f64_unbox") orelse
+        (Tgt =:= "rt_val_to_i64") orelse
+        (Tgt =:= "rt_val_to_raw_i64") orelse
+        (Tgt =:= "rt_fbip_reverse")) of
+        true -> 1;
+        false -> case ((Tgt =:= "rt_str_append2") orelse
+            (Tgt =:= "rt_add2") orelse
+            (Tgt =:= "rt_add2_fold") orelse
+            (Tgt =:= "rt_sub2") orelse
+            (Tgt =:= "rt_sub2_fold") orelse
+            (Tgt =:= "rt_mul2") orelse
+            (Tgt =:= "rt_mul2_fold") orelse
+            (Tgt =:= "rt_div2") orelse
+            (Tgt =:= "rt_mod2") orelse
+            (Tgt =:= "rt_cmp") orelse
+            (Tgt =:= "rt_cmp_i") orelse
+            (Tgt =:= "rt_equal_bool")) of
+            true -> 2;
+            false -> case ((Tgt =:= "rt_fbip_vec_set") orelse (Tgt =:= "rt_fbip_map_put")) of
+                true -> 3;
+                false -> case (not ((al_len(Tgt) >= 6) andalso al_truthy(string_eq_at(Tgt, 0, "rt_b_")))) of
+                    true -> 0;
+                    false -> case al_at(Tgt, 5) of
+                        97 -> case ((Tgt =:= "rt_b_at") orelse (Tgt =:= "rt_b_assoc")) of
+                            true -> 2;
+                            false -> 0
+                        end;
+                        99 -> case ((Tgt =:= "rt_b_car") orelse
+                            (Tgt =:= "rt_b_cdr") orelse
+                            (Tgt =:= "rt_b_cadr") orelse
+                            (Tgt =:= "rt_b_cddr") orelse
+                            (Tgt =:= "rt_b_caar") orelse
+                            (Tgt =:= "rt_b_cdar") orelse
+                            (Tgt =:= "rt_b_char_code")) of
+                            true -> 1;
+                            false -> case ((Tgt =:= "rt_b_cons") orelse (Tgt =:= "rt_b_char_code_at")) of
+                                true -> 2;
+                                false -> 0
+                            end
+                        end;
+                        101 -> case ((Tgt =:= "rt_b_eq") orelse (Tgt =:= "rt_b_equal")) of
+                            true -> 2;
+                            false -> 0
+                        end;
+                        102 -> case ((Tgt =:= "rt_b_format_sexp") orelse
+                            (Tgt =:= "rt_b_f64p") orelse
+                            (Tgt =:= "rt_b_functionp") orelse
+                            (Tgt =:= "rt_b_f64_to_int") orelse
+                            (Tgt =:= "rt_b_f64_to_str") orelse
+                            (Tgt =:= "rt_b_f64_vecp") orelse
+                            (Tgt =:= "rt_b_f64_vec_len") orelse
+                            (Tgt =:= "rt_b_f32_vecp") orelse
+                            (Tgt =:= "rt_b_f32_vec_len")) of
+                            true -> 1;
+                            false -> 0
+                        end;
+                        103 -> case ((Tgt =:= "rt_b_gt") orelse (Tgt =:= "rt_b_ge")) of
+                            true -> 2;
+                            false -> 0
+                        end;
+                        105 -> case ((Tgt =:= "rt_b_int") orelse
+                            (Tgt =:= "rt_b_i64_vecp") orelse
+                            (Tgt =:= "rt_b_i64_vec_len") orelse
+                            (Tgt =:= "rt_b_i32_vecp") orelse
+                            (Tgt =:= "rt_b_i32_vec_len")) of
+                            true -> 1;
+                            false -> 0
+                        end;
+                        108 -> case ((Tgt =:= "rt_b_len") orelse (Tgt =:= "rt_b_length") orelse (Tgt =:= "rt_b_list_to_vec")) of
+                            true -> 1;
+                            false -> case ((Tgt =:= "rt_b_lt") orelse (Tgt =:= "rt_b_le")) of
+                                true -> 2;
+                                false -> 0
+                            end
+                        end;
+                        109 -> case ((Tgt =:= "rt_b_mapp") orelse
+                            (Tgt =:= "rt_b_map_len") orelse
+                            (Tgt =:= "rt_b_map_keys") orelse
+                            (Tgt =:= "rt_b_map_from_pairs")) of
+                            true -> 1;
+                            false -> case ((Tgt =:= "rt_b_map_get") orelse
+                                (Tgt =:= "rt_b_map_has") orelse
+                                (Tgt =:= "rt_b_map_del") orelse
+                                (Tgt =:= "rt_b_map_merge") orelse
+                                (Tgt =:= "rt_b_member")) of
+                                true -> 2;
+                                false -> case (Tgt =:= "rt_b_map_put") of
+                                    true -> 3;
+                                    false -> 0
+                                end
+                            end
+                        end;
+                        110 -> case ((Tgt =:= "rt_b_null") orelse
+                            (Tgt =:= "rt_b_not") orelse
+                            (Tgt =:= "rt_b_numberp") orelse
+                            (Tgt =:= "rt_b_number_to_string")) of
+                            true -> 1;
+                            false -> case ((Tgt =:= "rt_b_nth") orelse (Tgt =:= "rt_b_num_eq")) of
+                                true -> 2;
+                                false -> 0
+                            end
+                        end;
+                        112 -> case ((Tgt =:= "rt_b_pairp") orelse
+                            (Tgt =:= "rt_b_pidp") orelse
+                            (Tgt =:= "rt_b_pvecp") orelse
+                            (Tgt =:= "rt_b_pvec_len")) of
+                            true -> 1;
+                            false -> case ((Tgt =:= "rt_b_pvec_ref") orelse (Tgt =:= "rt_b_pvec_push")) of
+                                true -> 2;
+                                false -> case (Tgt =:= "rt_b_put") of
+                                    true -> 3;
+                                    false -> 0
+                                end
+                            end
+                        end;
+                        114 -> case (Tgt =:= "rt_b_reverse") of
+                            true -> 1;
+                            false -> 0
+                        end;
+                        115 -> case ((Tgt =:= "rt_b_str") orelse
+                            (Tgt =:= "rt_b_sym") orelse
+                            (Tgt =:= "rt_b_symbolp") orelse
+                            (Tgt =:= "rt_b_stringp") orelse
+                            (Tgt =:= "rt_b_slicep") orelse
+                            (Tgt =:= "rt_b_string_length") orelse
+                            (Tgt =:= "rt_b_slice_len") orelse
+                            (Tgt =:= "rt_b_string_to_symbol") orelse
+                            (Tgt =:= "rt_b_symbol_to_string") orelse
+                            (Tgt =:= "rt_b_string_to_number") orelse
+                            (Tgt =:= "rt_b_slice_to_string") orelse
+                            (Tgt =:= "rt_b_slice_to_symbol")) of
+                            true -> 1;
+                            false -> case ((Tgt =:= "rt_b_string_ref") orelse
+                                (Tgt =:= "rt_b_string_join") orelse
+                                (Tgt =:= "rt_b_slice_ref") orelse
+                                (Tgt =:= "rt_b_slice_eq")) of
+                                true -> 2;
+                                false -> case ((Tgt =:= "rt_b_substring") orelse
+                                    (Tgt =:= "rt_b_string_eq_at") orelse
+                                    (Tgt =:= "rt_b_string_find") orelse
+                                    (Tgt =:= "rt_b_slice")) of
+                                    true -> 3;
+                                    false -> 0
+                                end
+                            end
+                        end;
+                        117 -> case ((Tgt =:= "rt_b_u8_vecp") orelse (Tgt =:= "rt_b_u8_vec_len")) of
+                            true -> 1;
+                            false -> 0
+                        end;
+                        118 -> case ((Tgt =:= "rt_b_vecp") orelse (Tgt =:= "rt_b_vec_len")) of
+                            true -> 1;
+                            false -> case ((Tgt =:= "rt_b_vec_ref") orelse (Tgt =:= "rt_b_vec_make")) of
+                                true -> 2;
+                                false -> case (Tgt =:= "rt_b_vec_set") of
+                                    true -> 3;
+                                    false -> 0
+                                end
+                            end
+                        end;
+                        _ -> 0
+                    end
+                end
+            end
+        end
+    end.
+
+%% Reject raw (`vk == 2`) values passed into guaranteed tagged-`val` SysV argument registers of runtime routine `tgt`.
+% local
+% -spec xav_amir_rt_val_arg_err(string(), integer(), string(), integer()) -> string().
+xav_amir_rt_val_arg_err(Tgt, Vk, FnName, Idx) ->
+    N = xav_amir_rt_val_arg_n(Tgt),
+    case (N =< 0) of
+        true -> "";
+        false -> case (xav_vk_get(Vk, 7) =:= 2) of
+            true -> (FnName ++ "@" ++ al_str(Idx) ++ ": raw/unboxed value passed in rdi to " ++ Tgt);
+            false -> case ((N >= 2) andalso (xav_vk_get(Vk, 6) =:= 2)) of
+                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": raw/unboxed value passed in rsi to " ++ Tgt);
+                false -> case ((N >= 3) andalso (xav_vk_get(Vk, 2) =:= 2)) of
+                    true -> (FnName ++ "@" ++ al_str(Idx) ++ ": raw/unboxed value passed in rdx to " ++ Tgt);
+                    false -> ""
+                end
+            end
+        end
+    end.
+
 %% Intra-procedural argument provenance check for direct `rt_*` calls/jumps, direct user calls/tail-jumps (against the
 %% callee's live-on-entry mask) and indirect `call-r`/`jmp-r`. Enforces TC, local-code-label, exact-label,
-%% frame-pointer and call-clobbered-dead rules (with audited exceptions for `rt_alloc_clo`, `rt_tail_guard`,
-%% `rt_call_clo`, variadic staged arrays, and stack-scratch vector soft helpers; a trap label is exempt only after those).
+%% frame-pointer, call-clobbered-dead and raw-in-val-arg rules (with audited exceptions for `rt_alloc_clo`,
+%% `rt_tail_guard`, `rt_call_clo`, variadic staged arrays, and stack-scratch vector soft helpers).
 % -spec xav_amir_call_prov_err(integer(), any(), xai_amir_st(), list(), string(), integer()) -> string().
 xav_amir_call_prov_err(Op, Tgt, St, RtTbls, FnName, Idx) ->
     Fpm = al_at(St, 10),
@@ -2276,23 +2493,50 @@ xav_amir_call_prov_err(Op, Tgt, St, RtTbls, FnName, Idx) ->
                             end;
                             false -> case (xav_amir_vec_scratch_size(Tgt) > 0) of
                                 true -> xav_amir_vec_scratch_err(St, xav_amir_vec_scratch_size(Tgt), Tgt, FnName, Idx);
-                                false -> case al_truthy(xav_trap_label_p(Tgt)) of
-                                    true -> "";
-                                    false -> case al_truthy(Clean) of
+                                false -> case (Tgt =:= "rt_err_i64_val") of
+                                    true -> Pe = case al_truthy(Clean) of
+                                        true -> "";
+                                        false -> xav_amir_check_sysv_n(1, Fpm, Dm, Tgt, -1, -1, -1, FnName, Idx)
+                                    end,
+                                    case (not (Pe =:= "")) of
+                                        true -> Pe;
+                                        false -> xav_amir_rt_val_arg_err(Tgt, al_at(St, 5), FnName, Idx)
+                                    end;
+                                    false -> case al_truthy(xav_trap_label_p(Tgt)) of
                                         true -> "";
                                         false -> case (Tgt =:= "rt_alloc_clo") of
-                                            true -> xav_amir_check_sysv_n(4, Fpm, Dm, Tgt, -1, 7, -1, FnName, Idx);
+                                            true -> case al_truthy(Clean) of
+                                                true -> "";
+                                                false -> xav_amir_check_sysv_n(4, Fpm, Dm, Tgt, -1, 7, -1, FnName, Idx)
+                                            end;
                                             false -> case (Tgt =:= "rt_tail_guard") of
-                                                true -> xav_amir_check_tg_regs(Fpm, Dm, Tgt, FnName, Idx);
+                                                true -> case al_truthy(Clean) of
+                                                    true -> "";
+                                                    false -> xav_amir_check_tg_regs(Fpm, Dm, Tgt, FnName, Idx)
+                                                end;
                                                 false -> case (Tgt =:= "rt_tail_guard_chk") of
-                                                    true -> E0 = xav_amir_check_arg_reg(0, Fpm, Dm, Tgt, -1, -1, -1, FnName, Idx),
-                                                    case (not (E0 =:= "")) of
-                                                        true -> E0;
-                                                        false -> xav_amir_check_arg_reg(11, Fpm, Dm, Tgt, -1, -1, -1, FnName, Idx)
+                                                    true -> case al_truthy(Clean) of
+                                                        true -> "";
+                                                        false ->
+                                                            E0 = xav_amir_check_arg_reg(0, Fpm, Dm, Tgt, -1, -1, -1, FnName, Idx),
+                                                            case (not (E0 =:= "")) of
+                                                                true -> E0;
+                                                                false -> xav_amir_check_arg_reg(11, Fpm, Dm, Tgt, -1, -1, -1, FnName, Idx)
+                                                            end
                                                     end;
                                                     false -> case (Tgt =:= "rt_call_clo_vec") of
-                                                        true -> xav_amir_check_clo_regs(Fpm, Dm, Tgt, -1, FnName, Idx);
-                                                        false -> xav_amir_check_sysv_n(xav_amir_rt_arity(Tgt), Fpm, Dm, Tgt, -1, -1, -1, FnName, Idx)
+                                                        true -> case al_truthy(Clean) of
+                                                            true -> "";
+                                                            false -> xav_amir_check_clo_regs(Fpm, Dm, Tgt, -1, FnName, Idx)
+                                                        end;
+                                                        false -> Pe_1 = case al_truthy(Clean) of
+                                                            true -> "";
+                                                            false -> xav_amir_check_sysv_n(xav_amir_rt_arity(Tgt), Fpm, Dm, Tgt, -1, -1, -1, FnName, Idx)
+                                                        end,
+                                                        case (not (Pe_1 =:= "")) of
+                                                            true -> Pe_1;
+                                                            false -> xav_amir_rt_val_arg_err(Tgt, al_at(St, 5), FnName, Idx)
+                                                        end
                                                     end
                                                 end
                                             end

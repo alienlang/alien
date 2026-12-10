@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 125 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 128 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -429,35 +429,32 @@ def xav_amir_rt_core_allow_p(lbl: str) -> bool:
             return (
                 al_equal(lbl, "rt_fx_ovf") or
                 (
-                    al_equal(lbl, "rt_fatal_str") or
+                    al_equal(lbl, "rt_f64_both") or
                     (
-                        al_equal(lbl, "rt_f64_both") or
+                        al_equal(lbl, "rt_f64_box") or
                         (
-                            al_equal(lbl, "rt_f64_box") or
+                            al_equal(lbl, "rt_f64_box_slow") or
                             (
-                                al_equal(lbl, "rt_f64_box_slow") or
+                                al_equal(lbl, "rt_f64_to_str_raw") or
                                 (
-                                    al_equal(lbl, "rt_f64_to_str_raw") or
+                                    al_equal(lbl, "rt_f64_unbox") or
                                     (
-                                        al_equal(lbl, "rt_f64_unbox") or
+                                        al_equal(lbl, "rt_fma_soft_f64") or
                                         (
-                                            al_equal(lbl, "rt_fma_soft_f64") or
+                                            al_equal(lbl, "rt_fma_soft_f32") or
                                             (
-                                                al_equal(lbl, "rt_fma_soft_f32") or
+                                                al_equal(lbl, "rt_fmsub_soft_f64") or
                                                 (
-                                                    al_equal(lbl, "rt_fmsub_soft_f64") or
+                                                    al_equal(lbl, "rt_fmsub_soft_f32") or
                                                     (
-                                                        al_equal(lbl, "rt_fmsub_soft_f32") or
+                                                        al_equal(lbl, "rt_fma_soft_v2f64") or
                                                         (
-                                                            al_equal(lbl, "rt_fma_soft_v2f64") or
+                                                            al_equal(lbl, "rt_fma_soft_v4f32") or
                                                             (
-                                                                al_equal(lbl, "rt_fma_soft_v4f32") or
+                                                                al_equal(lbl, "rt_f16_to_f32") or
                                                                 (
-                                                                    al_equal(lbl, "rt_f16_to_f32") or
-                                                                    (
-                                                                        al_equal(lbl, "rt_f32_to_f16") or
-                                                                        (al_equal(lbl, "rt_f16_widen_v") or al_equal(lbl, "rt_f16_narrow_v"))
-                                                                    )
+                                                                    al_equal(lbl, "rt_f32_to_f16") or
+                                                                    (al_equal(lbl, "rt_f16_widen_v") or al_equal(lbl, "rt_f16_narrow_v"))
                                                                 )
                                                             )
                                                         )
@@ -729,11 +726,52 @@ def xav_amir_rt_ffi_allow_p(lbl: str) -> bool:
         else:
             return None
 
+# True when `lbl` is a runtime-internal argument-taking `rt_err_*` helper that compiled user MIR never calls directly
+# (user MIR only emits `rt_err_i64_val` and 0-argument error traps).
+# local
+def xav_amir_rt_internal_err_p(lbl: str) -> bool:
+    return (
+        (
+            (
+                al_equal(lbl, "rt_err_i64_msg") or
+                (
+                    al_equal(lbl, "rt_err_arity_clo") or
+                    (
+                        al_equal(lbl, "rt_err_vsz") or
+                        (
+                            al_equal(lbl, "rt_err_expects") or
+                            (
+                                al_equal(lbl, "rt_err_len_type") or
+                                (
+                                    al_equal(lbl, "rt_err_not_f64") or
+                                    (
+                                        al_equal(lbl, "rt_err_not_i64v") or
+                                        (
+                                            al_equal(lbl, "rt_err_not_f64v") or
+                                            (
+                                                al_equal(lbl, "rt_err_not_f32v") or
+                                                (al_equal(lbl, "rt_err_not_i32v") or al_equal(lbl, "rt_err_not_u8v"))
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+            if al_truthy(string_eq_at(lbl, 0, "rt_err_"))
+            else None
+        )
+        if (al_len(lbl) >= 10)
+        else None
+    )
+
 # Tier A fast path for an `rt_*` string already cleared by `internal-unwind-p` and `rt-data-lbl-p`.
-# Explicitly excludes `rt_err_i64_msg`, an internal returning helper matched by `rt_err_*` in `xav-trap-label-p`.
+# Explicitly excludes runtime-internal argument-taking `rt_err_*` helpers matched by `xav-trap-label-p`.
 # local
 def xav_amir_rt_callable_fast_p(lbl: str) -> bool:
-    if al_equal(lbl, "rt_err_i64_msg"):
+    if al_truthy(xav_amir_rt_internal_err_p(lbl)):
         return None
     elif al_truthy(string_eq_at(lbl, 0, "rt_b_")):
         return True
@@ -2101,10 +2139,198 @@ def xav_amir_vec_scratch_err(st: XaiAmirSt, sz: int, tgt: str, fn_name: str, idx
         else:
             return ""
 
+# Count of leading SysV argument registers (`rdi`, `rsi`, `rdx`) that MUST hold tagged Alien values (never `vk == 2`
+# `'raw`, such as a forged tag-2/tag-5 immediate) for runtime routine `tgt`, or 0 when arguments may be raw.
+# local
+def xav_amir_rt_val_arg_n(tgt: str) -> int:
+    if (al_equal(tgt, "rt_err_i64_val") or
+        al_equal(tgt, "rt_neg") or
+        al_equal(tgt, "rt_f64_unbox") or
+        al_equal(tgt, "rt_val_to_i64") or
+        al_equal(tgt, "rt_val_to_raw_i64") or
+        al_equal(tgt, "rt_fbip_reverse")):
+        return 1
+    elif (al_equal(tgt, "rt_str_append2") or
+        al_equal(tgt, "rt_add2") or
+        al_equal(tgt, "rt_add2_fold") or
+        al_equal(tgt, "rt_sub2") or
+        al_equal(tgt, "rt_sub2_fold") or
+        al_equal(tgt, "rt_mul2") or
+        al_equal(tgt, "rt_mul2_fold") or
+        al_equal(tgt, "rt_div2") or
+        al_equal(tgt, "rt_mod2") or
+        al_equal(tgt, "rt_cmp") or
+        al_equal(tgt, "rt_cmp_i") or
+        al_equal(tgt, "rt_equal_bool")):
+        return 2
+    elif (al_equal(tgt, "rt_fbip_vec_set") or al_equal(tgt, "rt_fbip_map_put")):
+        return 3
+    elif (not ((al_len(tgt) >= 6) and al_truthy(string_eq_at(tgt, 0, "rt_b_")))):
+        return 0
+    else:
+        __xar_case_k = al_at(tgt, 5)
+        if al_equal(__xar_case_k, 97):
+            if (al_equal(tgt, "rt_b_at") or al_equal(tgt, "rt_b_assoc")):
+                return 2
+            else:
+                return 0
+        elif al_equal(__xar_case_k, 99):
+            if (al_equal(tgt, "rt_b_car") or
+                al_equal(tgt, "rt_b_cdr") or
+                al_equal(tgt, "rt_b_cadr") or
+                al_equal(tgt, "rt_b_cddr") or
+                al_equal(tgt, "rt_b_caar") or
+                al_equal(tgt, "rt_b_cdar") or
+                al_equal(tgt, "rt_b_char_code")):
+                return 1
+            elif (al_equal(tgt, "rt_b_cons") or al_equal(tgt, "rt_b_char_code_at")):
+                return 2
+            else:
+                return 0
+        elif al_equal(__xar_case_k, 101):
+            if (al_equal(tgt, "rt_b_eq") or al_equal(tgt, "rt_b_equal")):
+                return 2
+            else:
+                return 0
+        elif al_equal(__xar_case_k, 102):
+            if (al_equal(tgt, "rt_b_format_sexp") or
+                al_equal(tgt, "rt_b_f64p") or
+                al_equal(tgt, "rt_b_functionp") or
+                al_equal(tgt, "rt_b_f64_to_int") or
+                al_equal(tgt, "rt_b_f64_to_str") or
+                al_equal(tgt, "rt_b_f64_vecp") or
+                al_equal(tgt, "rt_b_f64_vec_len") or
+                al_equal(tgt, "rt_b_f32_vecp") or
+                al_equal(tgt, "rt_b_f32_vec_len")):
+                return 1
+            else:
+                return 0
+        elif al_equal(__xar_case_k, 103):
+            if (al_equal(tgt, "rt_b_gt") or al_equal(tgt, "rt_b_ge")):
+                return 2
+            else:
+                return 0
+        elif al_equal(__xar_case_k, 105):
+            if (al_equal(tgt, "rt_b_int") or
+                al_equal(tgt, "rt_b_i64_vecp") or
+                al_equal(tgt, "rt_b_i64_vec_len") or
+                al_equal(tgt, "rt_b_i32_vecp") or
+                al_equal(tgt, "rt_b_i32_vec_len")):
+                return 1
+            else:
+                return 0
+        elif al_equal(__xar_case_k, 108):
+            if (al_equal(tgt, "rt_b_len") or al_equal(tgt, "rt_b_length") or al_equal(tgt, "rt_b_list_to_vec")):
+                return 1
+            elif (al_equal(tgt, "rt_b_lt") or al_equal(tgt, "rt_b_le")):
+                return 2
+            else:
+                return 0
+        elif al_equal(__xar_case_k, 109):
+            if (al_equal(tgt, "rt_b_mapp") or
+                al_equal(tgt, "rt_b_map_len") or
+                al_equal(tgt, "rt_b_map_keys") or
+                al_equal(tgt, "rt_b_map_from_pairs")):
+                return 1
+            elif (al_equal(tgt, "rt_b_map_get") or
+                al_equal(tgt, "rt_b_map_has") or
+                al_equal(tgt, "rt_b_map_del") or
+                al_equal(tgt, "rt_b_map_merge") or
+                al_equal(tgt, "rt_b_member")):
+                return 2
+            elif al_equal(tgt, "rt_b_map_put"):
+                return 3
+            else:
+                return 0
+        elif al_equal(__xar_case_k, 110):
+            if (al_equal(tgt, "rt_b_null") or
+                al_equal(tgt, "rt_b_not") or
+                al_equal(tgt, "rt_b_numberp") or
+                al_equal(tgt, "rt_b_number_to_string")):
+                return 1
+            elif (al_equal(tgt, "rt_b_nth") or al_equal(tgt, "rt_b_num_eq")):
+                return 2
+            else:
+                return 0
+        elif al_equal(__xar_case_k, 112):
+            if (al_equal(tgt, "rt_b_pairp") or
+                al_equal(tgt, "rt_b_pidp") or
+                al_equal(tgt, "rt_b_pvecp") or
+                al_equal(tgt, "rt_b_pvec_len")):
+                return 1
+            elif (al_equal(tgt, "rt_b_pvec_ref") or al_equal(tgt, "rt_b_pvec_push")):
+                return 2
+            elif al_equal(tgt, "rt_b_put"):
+                return 3
+            else:
+                return 0
+        elif al_equal(__xar_case_k, 114):
+            if al_equal(tgt, "rt_b_reverse"):
+                return 1
+            else:
+                return 0
+        elif al_equal(__xar_case_k, 115):
+            if (al_equal(tgt, "rt_b_str") or
+                al_equal(tgt, "rt_b_sym") or
+                al_equal(tgt, "rt_b_symbolp") or
+                al_equal(tgt, "rt_b_stringp") or
+                al_equal(tgt, "rt_b_slicep") or
+                al_equal(tgt, "rt_b_string_length") or
+                al_equal(tgt, "rt_b_slice_len") or
+                al_equal(tgt, "rt_b_string_to_symbol") or
+                al_equal(tgt, "rt_b_symbol_to_string") or
+                al_equal(tgt, "rt_b_string_to_number") or
+                al_equal(tgt, "rt_b_slice_to_string") or
+                al_equal(tgt, "rt_b_slice_to_symbol")):
+                return 1
+            elif (al_equal(tgt, "rt_b_string_ref") or
+                al_equal(tgt, "rt_b_string_join") or
+                al_equal(tgt, "rt_b_slice_ref") or
+                al_equal(tgt, "rt_b_slice_eq")):
+                return 2
+            elif (al_equal(tgt, "rt_b_substring") or
+                al_equal(tgt, "rt_b_string_eq_at") or
+                al_equal(tgt, "rt_b_string_find") or
+                al_equal(tgt, "rt_b_slice")):
+                return 3
+            else:
+                return 0
+        elif al_equal(__xar_case_k, 117):
+            if (al_equal(tgt, "rt_b_u8_vecp") or al_equal(tgt, "rt_b_u8_vec_len")):
+                return 1
+            else:
+                return 0
+        elif al_equal(__xar_case_k, 118):
+            if (al_equal(tgt, "rt_b_vecp") or al_equal(tgt, "rt_b_vec_len")):
+                return 1
+            elif (al_equal(tgt, "rt_b_vec_ref") or al_equal(tgt, "rt_b_vec_make")):
+                return 2
+            elif al_equal(tgt, "rt_b_vec_set"):
+                return 3
+            else:
+                return 0
+        else:
+            return 0
+
+# Reject raw (`vk == 2`) values passed into guaranteed tagged-`val` SysV argument registers of runtime routine `tgt`.
+# local
+def xav_amir_rt_val_arg_err(tgt: str, vk: int, fn_name: str, idx: int) -> str:
+    n = xav_amir_rt_val_arg_n(tgt)
+    if (n <= 0):
+        return ""
+    elif al_num_eq(xav_vk_get(vk, 7), 2):
+        return (fn_name + "@" + str(idx) + ": raw/unboxed value passed in rdi to " + tgt)
+    elif ((n >= 2) and al_num_eq(xav_vk_get(vk, 6), 2)):
+        return (fn_name + "@" + str(idx) + ": raw/unboxed value passed in rsi to " + tgt)
+    elif ((n >= 3) and al_num_eq(xav_vk_get(vk, 2), 2)):
+        return (fn_name + "@" + str(idx) + ": raw/unboxed value passed in rdx to " + tgt)
+    else:
+        return ""
+
 # Intra-procedural argument provenance check for direct `rt_*` calls/jumps, direct user calls/tail-jumps (against the
 # callee's live-on-entry mask) and indirect `call-r`/`jmp-r`. Enforces TC, local-code-label, exact-label,
-# frame-pointer and call-clobbered-dead rules (with audited exceptions for `rt_alloc_clo`, `rt_tail_guard`,
-# `rt_call_clo`, variadic staged arrays, and stack-scratch vector soft helpers; a trap label is exempt only after those).
+# frame-pointer, call-clobbered-dead and raw-in-val-arg rules (with audited exceptions for `rt_alloc_clo`,
+# `rt_tail_guard`, `rt_call_clo`, variadic staged arrays, and stack-scratch vector soft helpers).
 def xav_amir_call_prov_err(op: int, tgt, st: XaiAmirSt, rt_tbls: list[Any], fn_name: str, idx: int) -> str:
     fpm = al_at(st, 10)
     dm = xav_cd_dead(al_at(st, 13))
@@ -2147,24 +2373,48 @@ def xav_amir_call_prov_err(op: int, tgt, st: XaiAmirSt, rt_tbls: list[Any], fn_n
             return xav_amir_check_sysv_n(2, fpm, dm, tgt, (6 if al_truthy(xav_amir_staged_cnt_pos_p(st, 7)) else -1), -1, -1, fn_name, idx)
     elif (xav_amir_vec_scratch_size(tgt) > 0):
         return xav_amir_vec_scratch_err(st, xav_amir_vec_scratch_size(tgt), tgt, fn_name, idx)
+    elif al_equal(tgt, "rt_err_i64_val"):
+        pe = ("" if al_truthy(clean) else xav_amir_check_sysv_n(1, fpm, dm, tgt, -1, -1, -1, fn_name, idx))
+        if (not al_equal(pe, "")):
+            return pe
+        else:
+            return xav_amir_rt_val_arg_err(tgt, al_at(st, 5), fn_name, idx)
     elif al_truthy(xav_trap_label_p(tgt)):
         return ""
-    elif al_truthy(clean):
-        return ""
     elif al_equal(tgt, "rt_alloc_clo"):
-        return xav_amir_check_sysv_n(4, fpm, dm, tgt, -1, 7, -1, fn_name, idx)
-    elif al_equal(tgt, "rt_tail_guard"):
-        return xav_amir_check_tg_regs(fpm, dm, tgt, fn_name, idx)
-    elif al_equal(tgt, "rt_tail_guard_chk"):
-        e0 = xav_amir_check_arg_reg(0, fpm, dm, tgt, -1, -1, -1, fn_name, idx)
-        if (not al_equal(e0, "")):
-            return e0
+        if al_truthy(clean):
+            return ""
         else:
-            return xav_amir_check_arg_reg(11, fpm, dm, tgt, -1, -1, -1, fn_name, idx)
+            return xav_amir_check_sysv_n(4, fpm, dm, tgt, -1, 7, -1, fn_name, idx)
+    elif al_equal(tgt, "rt_tail_guard"):
+        if al_truthy(clean):
+            return ""
+        else:
+            return xav_amir_check_tg_regs(fpm, dm, tgt, fn_name, idx)
+    elif al_equal(tgt, "rt_tail_guard_chk"):
+        if al_truthy(clean):
+            return ""
+        else:
+            e0 = xav_amir_check_arg_reg(0, fpm, dm, tgt, -1, -1, -1, fn_name, idx)
+            if (not al_equal(e0, "")):
+                return e0
+            else:
+                return xav_amir_check_arg_reg(11, fpm, dm, tgt, -1, -1, -1, fn_name, idx)
     elif al_equal(tgt, "rt_call_clo_vec"):
-        return xav_amir_check_clo_regs(fpm, dm, tgt, -1, fn_name, idx)
+        if al_truthy(clean):
+            return ""
+        else:
+            return xav_amir_check_clo_regs(fpm, dm, tgt, -1, fn_name, idx)
     else:
-        return xav_amir_check_sysv_n(xav_amir_rt_arity(tgt), fpm, dm, tgt, -1, -1, -1, fn_name, idx)
+        pe = (
+            ""
+            if al_truthy(clean)
+            else xav_amir_check_sysv_n(xav_amir_rt_arity(tgt), fpm, dm, tgt, -1, -1, -1, fn_name, idx)
+        )
+        if (not al_equal(pe, "")):
+            return pe
+        else:
+            return xav_amir_rt_val_arg_err(tgt, al_at(st, 5), fn_name, idx)
 
 # Check return registers at `ret` (`op 21`) so a callee cannot launder TC, frame, code-label or dead call-clobbered
 # provenance back to its caller in `rax` (non-`$f64`) or in the multi-value registers published in state slot 13.

@@ -2102,13 +2102,15 @@ def xav_a64_csp_tok_add(x, nm) -> Any:
 def xav_a64_csp_same_val_p(a, b) -> bool:
     return pairp(xav_a64_csp_tinter(xav_a64_csp_tnames(a), xav_a64_csp_tnames(b)))
 
-# `st` with every register token [r, 64) mapped through `f`.
+# `st` with every register token [r, 64) mapped through `f`, skipping vector copy when unchanged.
 # local
 def xav_a64_csp_st_map_regs(st: list[Any], r: int, f: Callable[[Any], Any]) -> list[Any]:
     if (r >= 64):
         return st
     else:
-        return xav_a64_csp_st_map_regs(map_put(st, r, f(al_at(st, r))), al_wrap((r + 1)), f)
+        v = al_at(st, r)
+        nv = f(v)
+        return xav_a64_csp_st_map_regs((st if al_eq(nv, v) else map_put(st, r, nv)), al_wrap((r + 1)), f)
 
 # Token of GPR operand `r` (`sp-p`: register 31 is sp, else the zero register).
 # local
@@ -2587,7 +2589,13 @@ def xav_a64_csp_kill(st: list[Any], nm, gcs: dict[Any, Any]) -> list[Any]:
         if al_truthy(xav_a64_csp_tok_has_p(x, nm))
         else x
     ))
-    return map_put(xav_a64_csp_st_map_regs(st, 0, rn), 64, al_map_fold((lambda m, k, t1: map_put(m, k, rn(t1))), {}, al_at(st, 64)))
+    s1 = xav_a64_csp_st_map_regs(st, 0, rn)
+    m0 = al_at(s1, 64)
+    m1 = al_map_fold((lambda m, k, t1: (lambda t2: (m if al_eq(t2, t1) else map_put(m, k, t2)))(rn(t1))), m0, m0)
+    if al_eq(m1, m0):
+        return s1
+    else:
+        return map_put(s1, 64, m1)
 
 # `st` with `nm` dropped (xav-a64-csp-kill) when `kill-p` (an anchor of the identity class's root itself; a copy's
 # anchor names the same bits).
@@ -2602,7 +2610,13 @@ def xav_a64_csp_kill_if(st: list[Any], nm, kill_p, gcs: dict[Any, Any]) -> list[
 # local
 def xav_a64_csp_subst_tok(st: list[Any], from_, to) -> list[Any]:
     rn = (lambda x: (to if al_equal(x, from_) else x))
-    return map_put(xav_a64_csp_st_map_regs(st, 0, rn), 64, al_map_fold((lambda m, k, t1: map_put(m, k, rn(t1))), {}, al_at(st, 64)))
+    s1 = xav_a64_csp_st_map_regs(st, 0, rn)
+    m0 = al_at(s1, 64)
+    m1 = al_map_fold((lambda m, k, t1: (lambda t2: (m if al_eq(t2, t1) else map_put(m, k, t2)))(rn(t1))), m0, m0)
+    if al_eq(m1, m0):
+        return s1
+    else:
+        return map_put(s1, 64, m1)
 
 # Token a copying instruction `ins` copies in state `st`: the source of a register move, or the frame word of an 8-byte
 # load through a frame address (a reload); nil for any other instruction.

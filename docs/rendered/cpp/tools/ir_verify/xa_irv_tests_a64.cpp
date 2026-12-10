@@ -2218,6 +2218,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
           sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
           sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{16}),
           sexp(al_sym("stur-x"), int64_t{19}, int64_t{29}, int64_t{-16}),
+          sexp(al_sym("stur-x"), int64_t{0}, int64_t{29}, int64_t{-8}),
           sexp(al_sym("movz"), int64_t{19}, int64_t{1}, int64_t{0}),
           sexp(al_sym("ldur-x"), int64_t{19}, int64_t{29}, int64_t{-8}),
           sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
@@ -2797,6 +2798,9 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       sexp(al_sym("and-bm"), int64_t{17}, int64_t{0}, int64_t{0}, int64_t{2}),
       sexp(al_sym("cmp-i"), int64_t{17}, int64_t{4}),
       sexp(al_sym("bcond"), "ne", ".Lx"),
+      sexp(al_sym("ldur-x"), int64_t{17}, int64_t{0}, int64_t{12}),
+      sexp(al_sym("cmp-i"), int64_t{17}, int64_t{1}),
+      sexp(al_sym("bcond"), "ne", ".Lx"),
       sexp(al_sym("mov-rr"), int64_t{9}, int64_t{0}),
       sexp(al_sym("ldur-x"), int64_t{16}, int64_t{0}, int64_t{4}),
       sexp(al_sym("blr"), int64_t{16}),
@@ -2949,7 +2953,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
         "xfn_w6a9",
         sexp(sexp(al_sym("ldur-x"), int64_t{0}, int64_t{29}, int64_t{-16}))
       ),
-      "unvalidated indirect call blr x16"
+      "read of unwritten stack bytes"
     ),
     al_list(
       "a64-neg-w6-a7-stack-partial",
@@ -3548,6 +3552,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
           sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
           sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
           sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{16}),
+          sexp(al_sym("stp-off"), int64_t{0}, int64_t{1}, int64_t{29}, int64_t{-2}),
           sexp(al_sym("ldp-d-off"), int64_t{10}, int64_t{11}, int64_t{29}, int64_t{-2}),
           sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
           sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
@@ -3567,6 +3572,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
           sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
           sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{16}),
           sexp(al_sym("stur-d"), int64_t{8}, int64_t{29}, int64_t{-16}),
+          sexp(al_sym("stur-x"), int64_t{0}, int64_t{29}, int64_t{-8}),
           sexp(al_sym("fmov-dx"), int64_t{8}, int64_t{0}),
           sexp(al_sym("ldur-d"), int64_t{8}, int64_t{29}, int64_t{-8}),
           sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
@@ -4880,6 +4886,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
           sexp(al_sym("stur-x"), int64_t{0}, int64_t{29}, int64_t{-16}),
           sexp(al_sym("bl"), "rt_b_car"),
           sexp(al_sym("ldur-x"), int64_t{0}, int64_t{29}, int64_t{-16}),
+          sexp(al_sym("movz"), int64_t{1}, int64_t{7}, int64_t{0}),
           sexp(al_sym("bl"), "rt_b_cons")
         )
       )
@@ -4997,6 +5004,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
           sexp(al_sym("adr-lbl"), int64_t{16}, ".Lh"),
           sexp(al_sym("stp-off"), int64_t{0}, int64_t{16}, int64_t{2}, int64_t{2}),
           sexp(al_sym("str-x"), int64_t{2}, int64_t{28}, int64_t{208}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
           sexp(al_sym("bl"), "rt_b_car"),
           sexp(al_sym("ldr-x"), int64_t{16}, int64_t{28}, int64_t{208}),
           sexp(al_sym("ldr-x"), int64_t{16}, int64_t{16}, int64_t{0}),
@@ -5335,10 +5343,12 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
           sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
           sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
           sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{32}),
-          sexp(al_sym("ldr-x"), int64_t{12}, int64_t{28}, int64_t{328}),
-          sexp(al_sym("subs-i"), int64_t{12}, int64_t{12}, int64_t{1}),
+          sexp(al_sym("stur-x"), int64_t{19}, int64_t{29}, int64_t{-16}),
+          sexp(al_sym("ldr-x"), int64_t{19}, int64_t{28}, int64_t{328}),
+          sexp(al_sym("subs-i"), int64_t{19}, int64_t{19}, int64_t{1}),
           sexp(al_sym("bl"), "rt_b_cons"),
-          sexp(al_sym("str-x"), int64_t{12}, int64_t{28}, int64_t{328}),
+          sexp(al_sym("str-x"), int64_t{19}, int64_t{28}, int64_t{328}),
+          sexp(al_sym("ldur-x"), int64_t{19}, int64_t{29}, int64_t{-16}),
           sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
           sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
           sexp(al_sym("ret"))
@@ -6677,6 +6687,9 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
         sexp(al_sym("and-bm"), int64_t{17}, int64_t{0}, int64_t{0}, int64_t{2}),
         sexp(al_sym("cmp-i"), int64_t{17}, int64_t{4}),
         sexp(al_sym("bcond"), "ne", ".Lx"),
+        sexp(al_sym("ldur-x"), int64_t{17}, int64_t{0}, int64_t{12}),
+        sexp(al_sym("cmp-i"), int64_t{17}, int64_t{1}),
+        sexp(al_sym("bcond"), "ne", ".Lx"),
         sexp(al_sym("mov-rr"), int64_t{9}, int64_t{0}),
         sexp(al_sym("ldur-x"), int64_t{16}, int64_t{0}, int64_t{4}),
         sexp(al_sym("blr"), int64_t{16}),
@@ -7686,6 +7699,9 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
 // local
 [[nodiscard]] std::vector<AlVal> xav_a64_w93_own_call() {
   return sexp(
+    sexp(al_sym("ldur-x"), int64_t{17}, int64_t{0}, int64_t{12}),
+    sexp(al_sym("cmp-i"), int64_t{17}, int64_t{1}),
+    sexp(al_sym("bcond"), "ne", ".Lw93x"),
     sexp(al_sym("ldur-x"), int64_t{16}, int64_t{0}, int64_t{4}),
     sexp(al_sym("blr"), int64_t{16})
   );
@@ -7818,7 +7834,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
           xav_a64_w87_reader("xfn_lam_9386"),
         }
       ),
-      al_cat("xfn_w93a6@8: function xfn_lam_9386 ", rd)
+      "xfn_w93a6@8: function xfn_lam_9386 reads x9 as its closure environment but is entered with a static closure record in x9 (no captured slots)"
     ),
     al_list(
       "a64-neg-w93-launder-heap-store",
@@ -9322,7 +9338,24 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
           sexp(al_sym("str-x"), int64_t{0}, int64_t{9}, int64_t{8})
         )
       ),
-      al_cat("xfn_tcla06@7: ", fp)
+      "xfn_tcla06@6: forbidden MV count/marker store through non-x28 TC copy [x28 + 224]"
+    ),
+    al_list(
+      "a64-neg-tcl-fp-tc-alias-load",
+      true,
+      xav_a64_w6_framed(
+        "xfn_tcla06b",
+        sexp(
+          sexp(al_sym("ldr-x"), int64_t{16}, int64_t{29}, int64_t{0}),
+          sexp(al_sym("str-x"), int64_t{16}, int64_t{28}, int64_t{224}),
+          sexp(al_sym("add-i"), int64_t{11}, int64_t{28}, int64_t{224}),
+          sexp(al_sym("ldr-d"), int64_t{0}, int64_t{11}, int64_t{0}),
+          sexp(al_sym("fmov-xd"), int64_t{9}, int64_t{0}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{4096}, int64_t{0}),
+          sexp(al_sym("str-x"), int64_t{0}, int64_t{9}, int64_t{8})
+        )
+      ),
+      al_cat("xfn_tcla06b@7: ", fp)
     ),
     al_list(
       "a64-neg-tcl-fp-own-x29",
@@ -11042,11 +11075,11 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   const auto rt_b = xav_make_rt_tables_opts(true);
   const auto negs = xav_a64_acr_neg(
     xav_pol_acr_internal(),
-    al_append(xav_a64_neg_priv_cases(), al_append(xav_a64_neg_frame_cases(), al_append(xav_a64_neg_policy_cases(), al_append(xav_a64_neg_hardening_cases(), al_append(xav_a64_neg_round2_cases(), al_append(xav_a64_neg_b4_cases_a(), al_append(xav_a64_neg_b4_cases_b(), al_append(xav_a64_neg_w6_a7_cases_a(), al_append(xav_a64_neg_w6_a7_cases_b(), al_append(xav_a64_neg_w6_a6_cases(), al_append(xav_a64_neg_w6_b_cases(), al_append(xav_a64_neg_w6_catch_cases(), al_append(xav_a64_neg_w6_review_cases(), al_append(xav_a64_neg_vec_cases(), al_append(xav_a64_neg_w7_fuel_cases(), al_append(xav_a64_neg_w7_env_cases(), al_append(xav_a64_neg_w8_cases(), al_append(xav_a64_neg_w8r2_cases(), al_append(xav_a64_neg_w87_cases(), al_append(xav_a64_neg_r85b_cases(), al_append(xav_a64_neg_w93_entry_cases(), al_append(xav_a64_neg_w93_alloc_cases(), al_append(xav_a64_isr_x9_neg_cases(), al_append(xav_a64_neg_frame_link_cases(), al_append(xav_a64_neg_tc_link_cases(), al_append(xav_a64_neg_r141c_cases(), al_append(xav_a64_neg_vscr_cases(), al_append(xav_a64_neg_r159_cases(), al_append(xav_a64_neg_r159_cases_b(), al_append(xav_a64_neg_r159b_cases(), al_append(xav_a64_neg_r159b_cases_b(), al_append(xav_a64_neg_r159c_cases(), al_append(xav_a64_neg_r159c_cases_b(), al_append(xav_a64_neg_r181b_cases(), al_append(xav_a64_w2_d4a_neg_cases(), xav_a64_neg_csp_cases())))))))))))))))))))))))))))))))))))
+    al_append(xav_a64_neg_priv_cases(), al_append(xav_a64_neg_frame_cases(), al_append(xav_a64_neg_policy_cases(), al_append(xav_a64_neg_hardening_cases(), al_append(xav_a64_neg_round2_cases(), al_append(xav_a64_neg_b4_cases_a(), al_append(xav_a64_neg_b4_cases_b(), al_append(xav_a64_neg_w6_a7_cases_a(), al_append(xav_a64_neg_w6_a7_cases_b(), al_append(xav_a64_neg_w6_a6_cases(), al_append(xav_a64_neg_w6_b_cases(), al_append(xav_a64_neg_w6_catch_cases(), al_append(xav_a64_neg_w6_review_cases(), al_append(xav_a64_neg_vec_cases(), al_append(xav_a64_neg_w7_fuel_cases(), al_append(xav_a64_neg_w7_env_cases(), al_append(xav_a64_neg_w8_cases(), al_append(xav_a64_neg_w8r2_cases(), al_append(xav_a64_neg_w87_cases(), al_append(xav_a64_neg_r85b_cases(), al_append(xav_a64_neg_w93_entry_cases(), al_append(xav_a64_neg_w93_alloc_cases(), al_append(xav_a64_isr_x9_neg_cases(), al_append(xav_a64_neg_frame_link_cases(), al_append(xav_a64_neg_tc_link_cases(), al_append(xav_a64_neg_r141c_cases(), al_append(xav_a64_neg_vscr_cases(), al_append(xav_a64_neg_r159_cases(), al_append(xav_a64_neg_r159_cases_b(), al_append(xav_a64_neg_r159b_cases(), al_append(xav_a64_neg_r159b_cases_b(), al_append(xav_a64_neg_r159c_cases(), al_append(xav_a64_neg_r159c_cases_b(), al_append(xav_a64_neg_r181b_cases(), al_append(xav_a64_w2_d4a_neg_cases(), al_append(xav_a64_neg_r191_staged_cases(), al_append(xav_a64_neg_r191_unwritten_cases(), al_append(xav_a64_neg_r191b_cd_cases(), al_append(xav_a64_neg_r191c_cases_a(), al_append(xav_a64_neg_r191c_cases_b(), al_append(xav_a64_neg_r191d_cases_a(), al_append(xav_a64_neg_r191d_cases_b(), al_append(xav_a64_neg_r191e_cases_a(), al_append(xav_a64_neg_r191e_cases_b(), al_append(xav_a64_neg_r191f_cases_a(), al_append(xav_a64_neg_r191f_cases_b(), al_append(xav_a64_neg_r191g_cases_a(), al_append(xav_a64_neg_r191g_cases_b(), al_append(xav_a64_neg_r191h_cases_a(), al_append(xav_a64_neg_r191h_cases_b(), al_append(xav_a64_neg_r191h_cases_c(), al_append(xav_a64_neg_r191i_cases(), xav_a64_neg_csp_cases()))))))))))))))))))))))))))))))))))))))))))))))))))))
   );
   const auto poss = xav_a64_acr_pos(
     xav_pol_acr_public(),
-    al_append(xav_a64_pos_cases(), al_append(xav_a64_b4_pos_cases(), al_append(xav_a64_w6_pos_cases(), al_append(xav_a64_w7_fuel_pos_cases(), al_append(xav_a64_w8_pos_cases(), al_append(xav_a64_w87_pos_cases(), al_append(xav_a64_w93_pos_cases(), al_append(xav_a64_isr_x9_pos_cases(), al_append(xav_a64_frame_link_pos_cases(), al_append(xav_a64_tc_link_pos_cases(), al_append(xav_a64_r141c_pos_cases(), al_append(xav_a64_r159_pos_cases(), al_append(xav_a64_r159b_pos_cases(), al_append(xav_a64_r159c_pos_cases(), al_append(xav_a64_r181b_pos_cases(), al_append(xav_a64_w2_d4a_pos_cases(), xav_a64_csp_pos_cases()))))))))))))))))
+    al_append(xav_a64_pos_cases(), al_append(xav_a64_b4_pos_cases(), al_append(xav_a64_w6_pos_cases(), al_append(xav_a64_w7_fuel_pos_cases(), al_append(xav_a64_w8_pos_cases(), al_append(xav_a64_w87_pos_cases(), al_append(xav_a64_w93_pos_cases(), al_append(xav_a64_isr_x9_pos_cases(), al_append(xav_a64_frame_link_pos_cases(), al_append(xav_a64_tc_link_pos_cases(), al_append(xav_a64_r141c_pos_cases(), al_append(xav_a64_r159_pos_cases(), al_append(xav_a64_r159b_pos_cases(), al_append(xav_a64_r159c_pos_cases(), al_append(xav_a64_r181b_pos_cases(), al_append(xav_a64_w2_d4a_pos_cases(), al_append(xav_a64_r191_pos_cases(), al_append(xav_a64_r191d_pos_cases(), al_append(xav_a64_r191e_pos_cases(), al_append(xav_a64_r191f_pos_cases(), al_append(xav_a64_r191g_pos_cases(), al_append(xav_a64_r191h_pos_cases(), xav_a64_csp_pos_cases()))))))))))))))))))))))
   );
   const auto [okp, np, errp] = xav_a64_run_pos_loop(
     poss,

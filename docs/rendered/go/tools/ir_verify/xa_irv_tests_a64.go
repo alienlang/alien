@@ -1819,6 +1819,7 @@ func xavA64NegB4CasesA() []any {
 					[]any{alSym("mov-rr"), 29, 31},
 					[]any{alSym("sub-i"), 31, 31, 16},
 					[]any{alSym("stur-x"), 19, 29, -16},
+					[]any{alSym("stur-x"), 0, 29, -8},
 					[]any{alSym("movz"), 19, 1, 0},
 					[]any{alSym("ldur-x"), 19, 29, -8},
 					[]any{alSym("mov-rr"), 31, 29},
@@ -2383,6 +2384,9 @@ func xavA64W6CloCall(fname string, pre []any) []any {
 					[]any{alSym("and-bm"), 17, 0, 0, 2},
 					[]any{alSym("cmp-i"), 17, 4},
 					[]any{alSym("bcond"), "ne", ".Lx"},
+					[]any{alSym("ldur-x"), 17, 0, 12},
+					[]any{alSym("cmp-i"), 17, 1},
+					[]any{alSym("bcond"), "ne", ".Lx"},
 					[]any{alSym("mov-rr"), 9, 0},
 					[]any{alSym("ldur-x"), 16, 0, 4},
 					[]any{alSym("blr"), 16},
@@ -2522,7 +2526,7 @@ func xavA64NegW6A7CasesA() []any {
 			"a64-neg-w6-a7-stack-uninit",
 			true,
 			xavA64W6CloCall("xfn_w6a9", []any{[]any{alSym("ldur-x"), 0, 29, -16}}),
-			"unvalidated indirect call blr x16",
+			"read of unwritten stack bytes",
 		},
 		[]any{
 			"a64-neg-w6-a7-stack-partial",
@@ -3077,6 +3081,7 @@ func xavA64NegW6A6Cases() []any {
 					[]any{alSym("stp-pre"), 29, 30, 31, -2},
 					[]any{alSym("mov-rr"), 29, 31},
 					[]any{alSym("sub-i"), 31, 31, 16},
+					[]any{alSym("stp-off"), 0, 1, 29, -2},
 					[]any{alSym("ldp-d-off"), 10, 11, 29, -2},
 					[]any{alSym("mov-rr"), 31, 29},
 					[]any{alSym("ldp-post"), 29, 30, 31, 2},
@@ -3096,6 +3101,7 @@ func xavA64NegW6A6Cases() []any {
 					[]any{alSym("mov-rr"), 29, 31},
 					[]any{alSym("sub-i"), 31, 31, 16},
 					[]any{alSym("stur-d"), 8, 29, -16},
+					[]any{alSym("stur-x"), 0, 29, -8},
 					[]any{alSym("fmov-dx"), 8, 0},
 					[]any{alSym("ldur-d"), 8, 29, -8},
 					[]any{alSym("mov-rr"), 31, 29},
@@ -4418,6 +4424,7 @@ func xavA64W6PosCases() []any {
 					[]any{alSym("stur-x"), 0, 29, -16},
 					[]any{alSym("bl"), "rt_b_car"},
 					[]any{alSym("ldur-x"), 0, 29, -16},
+					[]any{alSym("movz"), 1, 7, 0},
 					[]any{alSym("bl"), "rt_b_cons"},
 				},
 			),
@@ -4528,6 +4535,7 @@ func xavA64W6PosCases() []any {
 					[]any{alSym("adr-lbl"), 16, ".Lh"},
 					[]any{alSym("stp-off"), 0, 16, 2, 2},
 					[]any{alSym("str-x"), 2, 28, 208},
+					[]any{alSym("movz"), 0, 7, 0},
 					[]any{alSym("bl"), "rt_b_car"},
 					[]any{alSym("ldr-x"), 16, 28, 208},
 					[]any{alSym("ldr-x"), 16, 16, 0},
@@ -4854,10 +4862,12 @@ func xavA64NegW7FuelCases() []any {
 					[]any{alSym("stp-pre"), 29, 30, 31, -2},
 					[]any{alSym("mov-rr"), 29, 31},
 					[]any{alSym("sub-i"), 31, 31, 32},
-					[]any{alSym("ldr-x"), 12, 28, 328},
-					[]any{alSym("subs-i"), 12, 12, 1},
+					[]any{alSym("stur-x"), 19, 29, -16},
+					[]any{alSym("ldr-x"), 19, 28, 328},
+					[]any{alSym("subs-i"), 19, 19, 1},
 					[]any{alSym("bl"), "rt_b_cons"},
-					[]any{alSym("str-x"), 12, 28, 328},
+					[]any{alSym("str-x"), 19, 28, 328},
+					[]any{alSym("ldur-x"), 19, 29, -16},
 					[]any{alSym("mov-rr"), 31, 29},
 					[]any{alSym("ldp-post"), 29, 30, 31, 2},
 					[]any{alSym("ret")},
@@ -6192,6 +6202,9 @@ func xavA64W87Call(fname string, pre []any, more []any) []any {
 						[]any{alSym("and-bm"), 17, 0, 0, 2},
 						[]any{alSym("cmp-i"), 17, 4},
 						[]any{alSym("bcond"), "ne", ".Lx"},
+						[]any{alSym("ldur-x"), 17, 0, 12},
+						[]any{alSym("cmp-i"), 17, 1},
+						[]any{alSym("bcond"), "ne", ".Lx"},
 						[]any{alSym("mov-rr"), 9, 0},
 						[]any{alSym("ldur-x"), 16, 0, 4},
 						[]any{alSym("blr"), 16},
@@ -7178,7 +7191,13 @@ func xavA64W93CloReader(fname string, k int64) []any {
 // The closure call through x0's own code word (x9 its closure) that ends most W9-3 capture-count fixtures.
 // local
 func xavA64W93OwnCall() []any {
-	return []any{[]any{alSym("ldur-x"), 16, 0, 4}, []any{alSym("blr"), 16}}
+	return []any{
+		[]any{alSym("ldur-x"), 17, 0, 12},
+		[]any{alSym("cmp-i"), 17, 1},
+		[]any{alSym("bcond"), "ne", ".Lw93x"},
+		[]any{alSym("ldur-x"), 16, 0, 4},
+		[]any{alSym("blr"), 16},
+	}
 }
 
 // Negative W9-3 fixtures (direct entry): a function that reads x9 on entry is entered only through the code word of
@@ -7302,7 +7321,7 @@ func xavA64NegW93EntryCases() []any {
 					xavA64W87Reader("xfn_lam_9386"),
 				},
 			),
-			alCat("xfn_w93a6@8: function xfn_lam_9386 ", rd),
+			"xfn_w93a6@8: function xfn_lam_9386 reads x9 as its closure environment but is entered with a static closure record in x9 (no captured slots)",
 		},
 		[]any{
 			"a64-neg-w93-launder-heap-store",
@@ -8741,7 +8760,24 @@ func xavA64NegTcLinkCases() []any {
 					[]any{alSym("str-x"), 0, 9, 8},
 				},
 			),
-			alCat("xfn_tcla06@7: ", fp),
+			"xfn_tcla06@6: forbidden MV count/marker store through non-x28 TC copy [x28 + 224]",
+		},
+		[]any{
+			"a64-neg-tcl-fp-tc-alias-load",
+			true,
+			xavA64W6Framed(
+				"xfn_tcla06b",
+				[]any{
+					[]any{alSym("ldr-x"), 16, 29, 0},
+					[]any{alSym("str-x"), 16, 28, 224},
+					[]any{alSym("add-i"), 11, 28, 224},
+					[]any{alSym("ldr-d"), 0, 11, 0},
+					[]any{alSym("fmov-xd"), 9, 0},
+					[]any{alSym("movz"), 0, 4096, 0},
+					[]any{alSym("str-x"), 0, 9, 8},
+				},
+			),
+			alCat("xfn_tcla06b@7: ", fp),
 		},
 		[]any{
 			"a64-neg-tcl-fp-own-x29",
@@ -10484,7 +10520,58 @@ func xavRunA64Selftest(comp string, td string, rtA []any, verbose any) []any {
 																																		xavA64NegR159cCases(),
 																																		append(
 																																			xavA64NegR159cCasesB(),
-																																			append(xavA64NegR181bCases(), append(xavA64W2D4aNegCases(), xavA64NegCspCases())),
+																																			append(
+																																				xavA64NegR181bCases(),
+																																				append(
+																																					xavA64W2D4aNegCases(),
+																																					append(
+																																						xavA64NegR191StagedCases(),
+																																						append(
+																																							xavA64NegR191UnwrittenCases(),
+																																							append(
+																																								xavA64NegR191bCdCases(),
+																																								append(
+																																									xavA64NegR191cCasesA(),
+																																									append(
+																																										xavA64NegR191cCasesB(),
+																																										append(
+																																											xavA64NegR191dCasesA(),
+																																											append(
+																																												xavA64NegR191dCasesB(),
+																																												append(
+																																													xavA64NegR191eCasesA(),
+																																													append(
+																																														xavA64NegR191eCasesB(),
+																																														append(
+																																															xavA64NegR191fCasesA(),
+																																															append(
+																																																xavA64NegR191fCasesB(),
+																																																append(
+																																																	xavA64NegR191gCasesA(),
+																																																	append(
+																																																		xavA64NegR191gCasesB(),
+																																																		append(
+																																																			xavA64NegR191hCasesA(),
+																																																			append(
+																																																				xavA64NegR191hCasesB(),
+																																																				append(xavA64NegR191hCasesC(), append(xavA64NegR191iCases(), xavA64NegCspCases())),
+																																																			),
+																																																		),
+																																																	),
+																																																),
+																																															),
+																																														),
+																																													),
+																																												),
+																																											),
+																																										),
+																																									),
+																																								),
+																																							),
+																																						),
+																																					),
+																																				),
+																																			),
 																																		),
 																																	),
 																																),
@@ -10549,7 +10636,25 @@ func xavRunA64Selftest(comp string, td string, rtA []any, verbose any) []any {
 															xavA64R159bPosCases(),
 															append(
 																xavA64R159cPosCases(),
-																append(xavA64R181bPosCases(), append(xavA64W2D4aPosCases(), xavA64CspPosCases())),
+																append(
+																	xavA64R181bPosCases(),
+																	append(
+																		xavA64W2D4aPosCases(),
+																		append(
+																			xavA64R191PosCases(),
+																			append(
+																				xavA64R191dPosCases(),
+																				append(
+																					xavA64R191ePosCases(),
+																					append(
+																						xavA64R191fPosCases(),
+																						append(xavA64R191gPosCases(), append(xavA64R191hPosCases(), xavA64CspPosCases())),
+																					),
+																				),
+																			),
+																		),
+																	),
+																),
 															),
 														),
 													),

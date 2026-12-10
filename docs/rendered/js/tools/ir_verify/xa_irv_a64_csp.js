@@ -2910,14 +2910,16 @@ function xavA64CspSameValP(a, b) {
   return pairp(xavA64CspTinter(xavA64CspTnames(a), xavA64CspTnames(b)));
 }
 
-/** `st` with every register token [r, 64) mapped through `f`. */
+/** `st` with every register token [r, 64) mapped through `f`, skipping vector copy when unchanged. */
 // local
 /** @param {readonly unknown[]} st @param {bigint} r @param {((a0: unknown) => unknown)} f @returns {readonly unknown[]} */
 function xavA64CspStMapRegs(st, r, f) {
   if ((r >= 64n)) {
     return st;
   } else {
-    return xavA64CspStMapRegs(mapPut(st, r, f(al_at(st, r))), al_wrap((r + 1n)), f);
+    const v = al_at(st, r);
+    const nv = f(v);
+    return xavA64CspStMapRegs((al_eq(nv, v) ? st : mapPut(st, r, nv)), al_wrap((r + 1n)), f);
   }
 }
 
@@ -3649,9 +3651,21 @@ function xavA64CspKill(st, nm, gcs) {
       return x;
     }
   });
-  return mapPut(xavA64CspStMapRegs(st, 0n, rn), 64n, al_map_fold(((m, k, t1) => {
-    return mapPut(m, k, rn(t1));
-  }), new Map(), al_at(st, 64n)));
+  const s1 = xavA64CspStMapRegs(st, 0n, rn);
+  const m0 = al_at(s1, 64n);
+  const m1 = al_map_fold(((m, k, t1) => {
+    const t2 = rn(t1);
+    if (al_eq(t2, t1)) {
+      return m;
+    } else {
+      return mapPut(m, k, t2);
+    }
+  }), m0, m0);
+  if (al_eq(m1, m0)) {
+    return s1;
+  } else {
+    return mapPut(s1, 64n, m1);
+  }
 }
 
 /**
@@ -3679,9 +3693,21 @@ function xavA64CspSubstTok(st, from, to_2) {
       return x;
     }
   });
-  return mapPut(xavA64CspStMapRegs(st, 0n, rn), 64n, al_map_fold(((m, k, t1) => {
-    return mapPut(m, k, rn(t1));
-  }), new Map(), al_at(st, 64n)));
+  const s1 = xavA64CspStMapRegs(st, 0n, rn);
+  const m0 = al_at(s1, 64n);
+  const m1 = al_map_fold(((m, k, t1) => {
+    const t2 = rn(t1);
+    if (al_eq(t2, t1)) {
+      return m;
+    } else {
+      return mapPut(m, k, t2);
+    }
+  }), m0, m0);
+  if (al_eq(m1, m0)) {
+    return s1;
+  } else {
+    return mapPut(s1, 64n, m1);
+  }
 }
 
 /**

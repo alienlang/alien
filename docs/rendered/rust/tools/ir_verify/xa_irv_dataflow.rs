@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 124 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 166 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1528,6 +1528,17 @@ pub fn xav_first_bit_loop(mask: i64, i: i64) -> i64 {
         i
     } else {
         xav_first_bit_loop(mask, al_wrap((i + 1)))
+    }
+}
+
+/// Return the lowest set bit index in `[i, 32)` of 32-bit mask `mask`, or `-1` (for AArch64 32-register/32-slot masks).
+pub fn xav_a64_first_bit(mask: i64, i: i64) -> i64 {
+    if (i >= 32) {
+        -1
+    } else if (!((mask & al_wrap((1 << (i & 63)))) == 0)) {
+        i
+    } else {
+        xav_a64_first_bit(mask, al_wrap((i + 1)))
     }
 }
 
@@ -3149,5 +3160,1097 @@ pub fn xav_nonnil_guard_edge(imap: XaiInstVec, s: i64, e: i64, l2b: XaiStrIntMap
             }
         }
     }
+}
+
+/// True when `consts`/`sp-off` value `c` is a static- or heap-closure exact sink marker `[-281474976712023, -281474976711000]`.
+pub fn xav_a64_sclo_mark_p(c: i64) -> bool {
+    ((c <= -281474976711000) && (c >= -281474976712023))
+}
+
+/// Byte length encoded by a bounded `xstr_*` tagged-base marker `[-281474993497215, -281474976720001]`, or -1.
+pub fn xav_a64_xstr_base_len(c: i64) -> i64 {
+    if ((c <= -281474976720001) && (c >= -281474993497215)) {
+        al_wrap((-281474976720000 - c))
+    } else {
+        -1
+    }
+}
+
+/// Remaining readable payload bytes encoded by an `xstr_*` payload marker `[-281475011777215, -281474995000001]`, or -1.
+pub fn xav_a64_xstr_pay_rem(c: i64) -> i64 {
+    if ((c <= -281474995000001) && (c >= -281475011777215)) {
+        al_wrap((-281474995000000 - c))
+    } else {
+        -1
+    }
+}
+
+/// True when `v` is a spillable closure, `xba_dfk_*`, or bounded `xstr_*` marker for `4000+off` frame slots.
+pub fn xav_a64_ro_mark_p(v: i64) -> bool {
+    if (v == -281474976710667) {
+        true
+    } else {
+        al_or(
+            xav_a64_sclo_mark_p(v),
+            || ((xav_a64_xstr_base_len(v) > 0) || (xav_a64_xstr_pay_rem(v) > 0))
+        )
+    }
+}
+
+/// Advance a bounded `xstr_*` base or payload marker `sc` across `(add-i d s k)` or `(add-i12 d s k12)`, returning the new
+/// payload marker `-281474995000000 - rem` when `rem > 0`, else 0.
+pub fn xav_a64_xstr_step_add(op: Symbol, ins: Vec<Val>, sc: i64) -> i64 {
+    let delta = (if (al_eq(op, sym("add-i")) && al_truthy(&(fixnump(xav_i3(ins)))) && (xav_i3(ins) >= 0)) { xav_i3(ins) } else { (if (al_eq(op, sym("add-i12")) && al_truthy(&(fixnump(xav_i3(ins)))) && (xav_i3(ins) >= 1)) { al_wrap((4096 * xav_i3(ins))) } else { -1 }) });
+    let blen = xav_a64_xstr_base_len(sc);
+    let rem0 = xav_a64_xstr_pay_rem(sc);
+    if (delta < 0) {
+        0
+    } else if ((blen > 0) && (delta >= 14)) {
+        let rem = al_wrap((blen - al_wrap((delta - 14))));
+        if (rem > 0) {
+            al_wrap((-281474995000000 - rem))
+        } else {
+            0
+        }
+    } else if (rem0 > 0) {
+        let rem = al_wrap((rem0 - delta));
+        if (rem > 0) {
+            al_wrap((-281474995000000 - rem))
+        } else {
+            0
+        }
+    } else {
+        0
+    }
+}
+
+/// True when load `ins` from base marker `bc` stays strictly within its proven read-only `xba_dfk_*` or `xstr_*` payload
+/// using unsigned index upper-bound `ub0` (low 31 bits = `< ub`, bit 31 = arithmetic-derived flag, `0` = unknown).
+pub fn xav_a64_ro_load_bounded_p(ins: Vec<Val>, bc: i64, ub0: i64) -> bool {
+    let op = head(ins);
+    let ub = (ub0 & 2147483647);
+    if (al_eq(op, sym("ldur-d")) || al_eq(op, sym("ldr-d"))) {
+        let off = xav_i3(ins);
+        let blen = xav_a64_xstr_base_len(bc);
+        let rem = xav_a64_xstr_pay_rem(bc);
+        if al_truthy(&(fixnump(off))) {
+            (
+                ((off == 0) && (bc == -281474976710667)) ||
+                (
+                    ((blen > 0) && ((off >= 14) && (al_wrap((off - 6)) <= blen))) ||
+                    ((rem > 0) && ((off >= 0) && (al_wrap((off + 8)) <= rem)))
+                )
+            )
+        } else {
+            None
+        }
+    } else if (al_eq(op, sym("ldr-rd")) ||
+        al_eq(op, sym("ldr-rb")) ||
+        al_eq(op, sym("ldr-rx")) ||
+        al_eq(op, sym("ldr-rw")) ||
+        al_eq(op, sym("ldr-rh"))) {
+        let rem = xav_a64_xstr_pay_rem(bc);
+        let sh = xav_i4(ins);
+        let w = {
+            let __xar_case_k = op;
+            if __xar_case_k == sym("ldr-rd") || __xar_case_k == sym("ldr-rx") {
+                8
+            } else if __xar_case_k == sym("ldr-rw") {
+                4
+            } else if __xar_case_k == sym("ldr-rh") {
+                2
+            } else {
+                1
+            }
+        };
+        if (rem > 0) {
+            if (ub > 0) {
+                if al_truthy(&(fixnump(sh))) {
+                    (if (sh == 0) { (al_wrap((al_wrap((ub - 1)) + w)) <= rem) } else { (if (sh == 1) { (al_wrap((ub * w)) <= rem) } else { None }) })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Main-pass bounded read-only literal check reading index upper bound from `(ubnds, um)`.
+pub fn xav_a64_ro_load_ok_p(ins: Vec<Val>, bc: i64, ubnds: XaiIntIntMap, um: i64) -> bool {
+    if (bc >= -281474976710666) {
+        None
+    } else {
+        let op = head(ins);
+        let ub = if (al_eq(op, sym("ldr-rd")) ||
+                al_eq(op, sym("ldr-rb")) ||
+                al_eq(op, sym("ldr-rx")) ||
+                al_eq(op, sym("ldr-rw")) ||
+                al_eq(op, sym("ldr-rh"))) {
+            {
+                let di = xav_i3(ins);
+                if (al_truthy(&(fixnump(di))) && (di >= 0) && (di < 31) && (!((um & xav_bit(di)) == 0))) {
+                    ubnds.get(di)
+                } else {
+                    0
+                }
+            }
+        } else {
+            0
+        };
+        xav_a64_ro_load_bounded_p(ins, bc, ub)
+    }
+}
+
+/// Summary-pass bounded read-only literal check reading base marker `300+b` and upper bound `500+di` from `sp-off`.
+pub fn xav_a64_ro_sa_load_ok_p(ins: Vec<Val>, sp_off: Val) -> bool {
+    if sp_off.is_none() {
+        None
+    } else {
+        let op = head(ins);
+        let b = xav_i2(ins);
+        let bc = (if al_truthy(&(fixnump(b))) { al_map_get_or(sp_off, al_wrap((300 + b)), 0) } else { 0 });
+        if (bc >= -281474976710666) {
+            None
+        } else {
+            let ub = if (al_eq(op, sym("ldr-rd")) ||
+                    al_eq(op, sym("ldr-rb")) ||
+                    al_eq(op, sym("ldr-rx")) ||
+                    al_eq(op, sym("ldr-rw")) ||
+                    al_eq(op, sym("ldr-rh"))) {
+                {
+                    let di = xav_i3(ins);
+                    if al_truthy(&(fixnump(di))) {
+                        al_map_get_or(sp_off, al_wrap((500 + di)), 0)
+                    } else {
+                        0
+                    }
+                }
+            } else {
+                0
+            };
+            xav_a64_ro_load_bounded_p(ins, bc, ub)
+        }
+    }
+}
+
+/// Compute the exact strict unsigned upper bound (`> 0`, or `0` if unknown; bit 31 flags growing arithmetic-derived bounds
+/// so loop merges widen immediately in 1 iteration) of `and-bm`, `ubfm`, `sbfm`, or `add-i` from source bound `sub0`.
+pub fn xav_a64_ubnd_alu_val(op: Symbol, ins: Vec<Val>, sub0: i64) -> i64 {
+    let sub = (sub0 & 2147483647);
+    let hi = (sub0 & 2147483648);
+    let __xar_case_k = op;
+    if __xar_case_k == sym("and-bm") {
+        let immr = xav_i3(ins);
+        let imms = xav_i4(ins);
+        if ((immr == 0) && (imms >= 0) && (imms <= 30)) {
+            al_wrap((1 << (al_wrap((imms + 1)) & 63)))
+        } else if ((immr > 0) &&
+            (immr < 64) &&
+            (imms >= 0) &&
+            (imms < immr) &&
+            (al_wrap((al_wrap((64 - immr)) + al_wrap((imms + 1)))) <= 31)) {
+            al_wrap((al_wrap((al_wrap((al_wrap((1 << (al_wrap((imms + 1)) & 63))) - 1)) << (al_wrap((64 - immr)) & 63))) + 1))
+        } else {
+            0
+        }
+    } else if __xar_case_k == sym("ubfm") {
+        let immr = xav_i3(ins);
+        let imms = xav_i4(ins);
+        if ((imms == 63) && (immr >= 33)) {
+            al_wrap((1 << (al_wrap((64 - immr)) & 63)))
+        } else if ((imms >= immr) && (al_wrap((imms - immr)) <= 30)) {
+            al_wrap((1 << (al_wrap((al_wrap((imms - immr)) + 1)) & 63)))
+        } else if ((sub > 0) && (immr == al_wrap((imms + 1))) && (immr >= 34) && (immr <= 63)) {
+            let sh = al_wrap((64 - immr));
+            let mx = al_wrap((sub - 1));
+            if (mx <= (2147483646 >> (sh & 63))) {
+                (2147483648 | al_wrap((al_wrap((mx << (sh & 63))) + 1)))
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    } else if __xar_case_k == sym("sbfm") {
+        let immr = xav_i3(ins);
+        let imms = xav_i4(ins);
+        if ((sub > 0) && (imms == 63) && (immr >= 1) && (immr <= 31)) {
+            (hi | al_wrap(((al_wrap((sub - 1)) >> (immr & 63)) + 1)))
+        } else {
+            0
+        }
+    } else if __xar_case_k == sym("add-i") {
+        let k = xav_i3(ins);
+        if ((sub > 0) && al_truthy(&(fixnump(k))) && (k >= 0) && (k <= al_wrap((2147483647 - sub)))) {
+            (2147483648 | al_wrap((sub + k)))
+        } else {
+            0
+        }
+    } else {
+        0
+    }
+}
+
+/// Drop tracked `cset` unsigned-bound keys `5000+d` from `consts` when `wmask` writes `d` or source `r` (O(1) skip via `5030`).
+pub fn xav_a64_consts_inval_cset(consts: XaiIntIntMap, wmask: i64) -> XaiIntIntMap {
+    if ((wmask == 0) || (!consts.contains_key(5030))) {
+        consts
+    } else {
+        let c1 = al_map_fold((|m: XaiIntIntMap, k: i64, v: i64| -> XaiIntIntMap {
+            if ((k >= 5000) &&
+                (k < 5030) &&
+                (!((wmask & (xav_bit(al_wrap((k - 5000))) | xav_bit(((v >> 12) & 31)))) == 0))) {
+                map_del(m, k)
+            } else {
+                m
+            }
+        }), consts, consts);
+        if al_truthy(&(al_map_fold((|a: bool, k: i64, _v| -> bool {
+            (if al_truthy(&(a)) { a } else { ((k >= 5000) && (k < 5030)) })
+        }), None, c1))) {
+            c1
+        } else {
+            map_del(c1, 5030)
+        }
+    }
+}
+
+/// Extract `(data NAME kind payload)` byte lengths and `(func NAME ...)` forms from AIR-L module `lmod`.
+// local
+fn xav_a64_lmod_data_fns(items: Vec<Val>, dmap: XaiStrIntMap, fmap: HashMap<Val, Val>) -> (XaiStrIntMap, HashMap<Val, Val>) {
+    if items.is_none() {
+        (dmap, fmap)
+    } else {
+        let it = head(items);
+        let h = (if pairp(it) { xav_air_id(head(it)) } else { "" });
+        if ((h == "data") && (xav_list_len(it) >= 4)) {
+            let dn = xav_air_id(nth(1, it));
+            let dk = xav_air_id(nth(2, it));
+            let p = nth(3, it);
+            let bl = if ((dk == "string") || (dk == "bytes")) {
+                (if stringp(p) { p.len() } else { (if vecp(p) { p.len() } else { (if pairp(p) { xav_list_len(p) } else { -1 }) }) })
+            } else {
+                -1
+            };
+            xav_a64_lmod_data_fns(tail(items), (if (bl >= 0) { map_put(dmap, dn, bl) } else { dmap }), fmap)
+        } else if ((h == "func") && pairp(tail(it))) {
+            xav_a64_lmod_data_fns(tail(items), dmap, map_put(fmap, xav_air_id(nth(1, it)), it))
+        } else {
+            xav_a64_lmod_data_fns(tail(items), dmap, fmap)
+        }
+    }
+}
+
+/// Extract `(data DNAME)` name from an AIR-L `(= _ (h.const/l.const (data DNAME)) ...)` form, or "".
+// local
+fn xav_a64_air_const_data_nm(ains: Val) -> String {
+    if (pairp(ains) && (xav_air_id(head(ains)) == "=") && pairp(tail(tail(ains)))) {
+        let rhs = nth(2, ains);
+        if (pairp(rhs) &&
+            ((xav_air_id(head(rhs)) == "h.const") || (xav_air_id(head(rhs)) == "l.const")) &&
+            pairp(tail(rhs)) &&
+            pairp(nth(1, rhs)) &&
+            (xav_air_id(head(nth(1, rhs))) == "data") &&
+            pairp(tail(nth(1, rhs)))) {
+            xav_air_id(nth(1, nth(1, rhs)))
+        } else {
+            ""
+        }
+    } else {
+        ""
+    }
+}
+
+/// Build a vector of per-block instruction vectors for raw AIR-L `(func ...)` form `afn`.
+// local
+fn xav_a64_air_fn_bvecs(afn: Val) -> Vec<Val> {
+    let b0 = if (pairp(afn) && (xav_list_len(afn) >= 5)) {
+        tail(tail(tail(tail(tail(afn)))))
+    } else {
+        None
+    };
+    let blks = if (pairp(b0) && pairp(head(b0)) && (xav_air_id(head(head(b0))) == "attrs")) {
+        tail(b0)
+    } else {
+        b0
+    };
+    apply(vec, reverse(
+        xav_list_fold(
+            (|acc: Vec<Val>, bf| -> Vec<Val> {
+                if (pairp(bf) && (xav_air_id(head(bf)) == "block") && (xav_list_len(bf) >= 3)) {
+                    let i0 = tail(tail(tail(bf)));
+                    let is = if (pairp(i0) && pairp(head(i0)) && (xav_air_id(head(head(i0))) == "attrs")) {
+                        tail(i0)
+                    } else {
+                        i0
+                    };
+                    cons(apply(vec, is), acc)
+                } else {
+                    acc
+                }
+            }),
+            None,
+            blks
+        )
+    ))
+}
+
+/// Locate the `(bid aidx path lo hi)` entry in `entries` covering MIR index `idx`, returning `(cons bid aidx)` or nil.
+// local
+fn xav_a64_imap_find(entries: Vec<Val>, idx: i64) -> Val {
+    if entries.is_none() {
+        None
+    } else {
+        let e = head(entries);
+        if (pairp(e) &&
+            (xav_list_len(e) >= 5) &&
+            al_truthy(&(fixnump(nth(3, e)))) &&
+            al_truthy(&(fixnump(nth(4, e)))) &&
+            (nth(3, e) <= idx) &&
+            (idx < nth(4, e))) {
+            cons(nth(0, e), nth(1, e))
+        } else {
+            xav_a64_imap_find(tail(entries), idx)
+        }
+    }
+}
+
+/// Scan MIR `insts` of one `ro-set` function, binding each `(adr-lbl-add _ "xstr_*" 2)` via `imap` + AIR `bvecs` to its
+/// exact `(data ...)` byte length in `xlens` (recording `-1` on any missing or conflicting length to fail closed).
+// local
+fn xav_a64_scan_xstr_fn(insts: Vec<Val>, idx: i64, entries: Vec<Val>, bvecs: Vec<Val>, dmap: XaiStrIntMap, xlens: XaiStrIntMap) -> XaiStrIntMap {
+    if insts.is_none() {
+        xlens
+    } else {
+        let ins = head(insts);
+        if (pairp(ins) &&
+            al_eq(head(ins), sym("adr-lbl-add")) &&
+            (xav_i3(ins) == 2) &&
+            stringp(xav_i2(ins)) &&
+            al_truthy(&(xav_amir_user_ns_p(xav_i2(ins), "xstr_")))) {
+            let lbl = xav_i2(ins);
+            let loc = xav_a64_imap_find(entries, idx);
+            let bl = if (pairp(loc) &&
+                    al_truthy(&(fixnump(head(loc)))) &&
+                    al_truthy(&(fixnump(tail(loc)))) &&
+                    (head(loc) >= 0) &&
+                    (head(loc) < bvecs.len())) {
+                {
+                    let iv = al_at(bvecs, head(loc));
+                    if ((tail(loc) >= 0) && (tail(loc) < iv.len())) {
+                        let dn = xav_a64_air_const_data_nm(al_at(iv, tail(loc)));
+                        if (dn == "") {
+                            -1
+                        } else {
+                            al_map_get_or(dmap, dn, -1)
+                        }
+                    } else {
+                        -1
+                    }
+                }
+            } else {
+                -1
+            };
+            let nv = (if (bl < 0) { -1 } else { (if xlens.contains_key(lbl) { (if (xlens.get(lbl) == bl) { bl } else { -1 }) } else { bl }) });
+            xav_a64_scan_xstr_fn(tail(insts), al_wrap((idx + 1)), entries, bvecs, dmap, map_put(xlens, lbl, nv))
+        } else {
+            xav_a64_scan_xstr_fn(tail(insts), al_wrap((idx + 1)), entries, bvecs, dmap, xlens)
+        }
+    }
+}
+
+/// True when MIR instruction list `insts` contains both `(adr-lbl-add _ "xstr_*" 2)` and a potential offset/payload access.
+// local
+fn xav_a64_insts_has_xstr_p(insts: Vec<Val>, fl: i64) -> bool {
+    if (fl == 3) {
+        true
+    } else if insts.is_none() {
+        None
+    } else {
+        let ins = head(insts);
+        let op = (if pairp(ins) { head(ins) } else { None });
+        let f1 = (if (al_eq(op, sym("adr-lbl-add")) &&
+            (xav_i3(ins) == 2) &&
+            stringp(xav_i2(ins)) &&
+            al_truthy(&(xav_amir_user_ns_p(xav_i2(ins), "xstr_")))) { (fl | 1) } else { (if ((al_eq(op, sym("add-i")) && al_truthy(&(fixnump(xav_i3(ins)))) && (xav_i3(ins) >= 14)) ||
+            al_eq(op, sym("add-i12")) ||
+            ((al_eq(op, sym("ldur-d")) || al_eq(op, sym("ldr-d"))) &&
+                al_truthy(&(fixnump(xav_i3(ins)))) &&
+                (xav_i3(ins) >= 14))) { (fl | 2) } else { fl }) });
+        xav_a64_insts_has_xstr_p(tail(insts), f1)
+    }
+}
+
+/// Walk `mir-fns` for `ro-set` functions, populating `xstr_* -> byte_len` from `-v2` `imap` + `lmod` `(data ...)`.
+// local
+fn xav_a64_xstr_lens_loop(fents: Vec<Val>, ro_set: XaiStrSet, dmap: XaiStrIntMap, fmap: HashMap<Val, Val>, xlens: XaiStrIntMap) -> XaiStrIntMap {
+    if fents.is_none() {
+        xlens
+    } else {
+        let fe = head(fents);
+        let nm = (if (pairp(fe) && stringp(nth(0, fe))) { nth(0, fe) } else { "" });
+        if ((nm == "") ||
+            (!ro_set.contains_key(nm)) ||
+            (!(xav_list_len(fe) == 7)) ||
+            (!(pairp(nth(4, fe)))) ||
+            (!(al_truthy(&(xav_a64_insts_has_xstr_p(nth(4, fe), 0)))))) {
+            xav_a64_xstr_lens_loop(tail(fents), ro_set, dmap, fmap, xlens)
+        } else {
+            let ev = nth(6, fe);
+            let sec = if (pairp(ev) && pairp(tail(ev)) && pairp(tail(tail(ev)))) {
+                xav_list_fold(
+                    (|acc: Val, x| -> Val {
+                        if (acc.is_none() && pairp(x) && (xav_air_id(head(x)) == "csp-v1")) {
+                            x
+                        } else {
+                            acc
+                        }
+                    }),
+                    None,
+                    tail(tail(ev))
+                )
+            } else {
+                None
+            };
+            let im = (if (pairp(sec) && (xav_list_len(sec) >= 4)) { nth(3, sec) } else { None });
+            let fnf = (if (pairp(im) && pairp(tail(im))) { nth(1, im) } else { None });
+            let afn = if (pairp(fnf) && (xav_air_id(head(fnf)) == "fn") && pairp(tail(fnf))) {
+                al_map_get_or(fmap, xav_air_id(nth(1, fnf)), None)
+            } else {
+                None
+            };
+            if afn.is_none() {
+                xav_a64_xstr_lens_loop(tail(fents), ro_set, dmap, fmap, xlens)
+            } else {
+                xav_a64_xstr_lens_loop(tail(fents), ro_set, dmap, fmap, xav_a64_scan_xstr_fn(nth(4, fe), 0, tail(tail(im)), xav_a64_air_fn_bvecs(afn), dmap, xlens))
+            }
+        }
+    }
+}
+
+/// Build `xstr_* -> byte_len` map from AIR-L module `lmod` and `-v2` `imap` evidence (empty map when `lmod` is absent,
+/// so literal exemptions fail closed without AIR data).
+pub fn xav_a64_build_xstr_lens(mir_fns: Vec<Val>, lmod: Val, ro_set: XaiStrSet) -> XaiStrIntMap {
+    if (lmod.is_none() || (!pairp(lmod)) || (!pairp(tail(lmod))) || (ro_set.len() == 0)) {
+        HashMap::new()
+    } else {
+        let (dmap, fmap) = xav_a64_lmod_data_fns(tail(tail(lmod)), HashMap::new(), HashMap::new());
+        if (dmap.len() == 0) {
+            HashMap::new()
+        } else {
+            xav_a64_xstr_lens_loop(mir_fns, ro_set, dmap, fmap, HashMap::new())
+        }
+    }
+}
+
+/// Update `sp-off` summary upper bounds `500+d` and `cset` flag-bound `5000` for an `is-ro` function, reading source
+/// bounds from pre-write `old-so` and writing into post-delete `new-so`.
+pub fn xav_a64_sa_step_ro_ubnd(op: Symbol, ins: Vec<Val>, imap: Vec<Val>, i: i64, old_so: Val, new_so: Val) -> Val {
+    let d = (if (pairp(tail(ins)) && al_truthy(&(fixnump(xav_i1(ins))))) { xav_i1(ins) } else { -1 });
+    if ((d < 0) || (d >= 30)) {
+        new_so
+    } else {
+        let __xar_case_k = op;
+        if __xar_case_k == sym("movz") {
+            if (xav_i3(ins) == 0) {
+                map_put((if new_so.is_none() { HashMap::new() } else { new_so }), al_wrap((500 + d)), al_wrap((xav_i2(ins) + 1)))
+            } else {
+                new_so
+            }
+        } else if __xar_case_k == sym("mov-rr") {
+            let sr = xav_i2(ins);
+            if ((!old_so.is_none()) &&
+                al_truthy(&(fixnump(sr))) &&
+                (sr >= 0) &&
+                (sr < 30) &&
+                old_so.contains_key(al_wrap((500 + sr)))) {
+                map_put((if new_so.is_none() { HashMap::new() } else { new_so }), al_wrap((500 + d)), old_so.get(al_wrap((500 + sr))))
+            } else {
+                new_so
+            }
+        } else if __xar_case_k == sym("and-bm") || __xar_case_k == sym("ubfm") || __xar_case_k == sym("sbfm") || __xar_case_k == sym("add-i") {
+            let sr = xav_i2(ins);
+            let sub = if ((!old_so.is_none()) && al_truthy(&(fixnump(sr))) && (sr >= 0) && (sr < 30)) {
+                al_map_get_or(old_so, al_wrap((500 + sr)), 0)
+            } else {
+                0
+            };
+            let ub = xav_a64_ubnd_alu_val(op, ins, sub);
+            if (ub > 0) {
+                map_put((if new_so.is_none() { HashMap::new() } else { new_so }), al_wrap((500 + d)), ub)
+            } else {
+                new_so
+            }
+        } else if __xar_case_k == sym("ldr-b") || __xar_case_k == sym("ldur-b") || __xar_case_k == sym("ldr-rb") {
+            map_put((if new_so.is_none() { HashMap::new() } else { new_so }), al_wrap((500 + d)), 256)
+        } else if __xar_case_k == sym("ldr-h") || __xar_case_k == sym("ldur-h") || __xar_case_k == sym("ldr-rh") {
+            map_put((if new_so.is_none() { HashMap::new() } else { new_so }), al_wrap((500 + d)), 65536)
+        } else if __xar_case_k == sym("cset") {
+            let s1 = map_put((if new_so.is_none() { HashMap::new() } else { new_so }), al_wrap((500 + d)), 2);
+            let cc = xav_i2(ins);
+            if (((cc == "cc") || (cc == "lo") || (cc == "b")) && (i > 0)) {
+                let p1 = al_at(imap, al_wrap((i - 1)));
+                if (al_eq(head(p1), sym("cmp-i")) &&
+                    al_truthy(&(fixnump(xav_i1(p1)))) &&
+                    (xav_i1(p1) >= 0) &&
+                    (xav_i1(p1) < 30) &&
+                    (!(xav_i1(p1) == d)) &&
+                    al_truthy(&(fixnump(xav_i2(p1)))) &&
+                    (xav_i2(p1) >= 1) &&
+                    (xav_i2(p1) < 4096)) {
+                    map_put(map_put(s1, al_wrap((5000 + d)), (al_wrap((xav_i1(p1) << 12)) | xav_i2(p1))), 5030, 1)
+                } else {
+                    s1
+                }
+            } else {
+                s1
+            }
+        } else {
+            new_so
+        }
+    }
+}
+
+/// Refine `sp-off[500+r]` upper bound on the outgoing edge of `bcond` (including `(add-i t r c) (cmp-i t k)` when `r`
+/// already has a non-wrapping bound) or `cbz` (via `5000+d`) for an `is-ro` summary function.
+pub fn xav_a64_sa_refine_ro_ubnd(sv: Vec<Val>, imap: Vec<Val>, s: i64, i0: i64, taken: bool) -> Vec<Val> {
+    let ins0 = al_at(imap, i0);
+    let op0 = head(ins0);
+    let so = al_at(sv, 15);
+    if (al_eq(op0, sym("cbz")) &&
+        (!al_truthy(&(taken))) &&
+        (!so.is_none()) &&
+        so.contains_key(al_wrap((5000 + xav_i1(ins0))))) {
+        let pv = so.get(al_wrap((5000 + xav_i1(ins0))));
+        let sr = ((pv >> 12) & 31);
+        let k = (pv & 4095);
+        let ov = al_map_get_or(so, al_wrap((500 + sr)), 0);
+        if ((ov > 0) && ((ov & 2147483647) <= k)) {
+            sv
+        } else {
+            map_put(sv, 15, map_put(so, al_wrap((500 + sr)), k))
+        }
+    } else if (al_eq(op0, sym("bcond")) && (i0 >= al_wrap((s + 1)))) {
+        let p1 = al_at(imap, al_wrap((i0 - 1)));
+        let cc = xav_i1(ins0);
+        if (al_eq(head(p1), sym("cmp-i")) &&
+            al_truthy(&(fixnump(xav_i1(p1)))) &&
+            (xav_i1(p1) >= 0) &&
+            (xav_i1(p1) < 30) &&
+            al_truthy(&(fixnump(xav_i2(p1))))) {
+            let r = xav_i1(p1);
+            let k = xav_i2(p1);
+            let nb = (if ((!al_truthy(&(taken))) && ((cc == "cs") || (cc == "hs") || (cc == "ae")) && (k >= 1)) { k } else { (if ((!al_truthy(&(taken))) && ((cc == "hi") || (cc == "a")) && (k >= 0)) { al_wrap((k + 1)) } else { (if (al_truthy(&(taken)) && ((cc == "cc") || (cc == "lo") || (cc == "b")) && (k >= 1)) { k } else { (if (al_truthy(&(taken)) && ((cc == "ls") || (cc == "be")) && (k >= 0)) { al_wrap((k + 1)) } else { 0 }) }) }) });
+            if (nb <= 0) {
+                sv
+            } else {
+                let ov = (if so.is_none() { 0 } else { al_map_get_or(so, al_wrap((500 + r)), 0) });
+                let so1 = if ((ov > 0) && ((ov & 2147483647) <= nb)) {
+                    so
+                } else {
+                    map_put((if so.is_none() { HashMap::new() } else { so }), al_wrap((500 + r)), nb)
+                };
+                let so2 = if (i0 >= al_wrap((s + 2))) {
+                    {
+                        let p2 = al_at(imap, al_wrap((i0 - 2)));
+                        if (al_eq(head(p2), sym("add-i")) &&
+                            (xav_i1(p2) == r) &&
+                            al_truthy(&(fixnump(xav_i2(p2)))) &&
+                            (xav_i2(p2) >= 0) &&
+                            (xav_i2(p2) < 30) &&
+                            (!(xav_i2(p2) == r)) &&
+                            al_truthy(&(fixnump(xav_i3(p2)))) &&
+                            (xav_i3(p2) >= 1) &&
+                            (xav_i3(p2) < nb)) {
+                            let sr = xav_i2(p2);
+                            let c = xav_i3(p2);
+                            let sub = (if so.is_none() { 0 } else { (al_map_get_or(so, al_wrap((500 + sr)), 0) & 2147483647) });
+                            let nb2 = al_wrap((nb - c));
+                            if ((sub > 0) && (nb2 < sub)) {
+                                map_put(so1, al_wrap((500 + sr)), nb2)
+                            } else {
+                                so1
+                            }
+                        } else {
+                            so1
+                        }
+                    }
+                } else {
+                    so1
+                };
+                if al_eq(so2, so) {
+                    sv
+                } else {
+                    map_put(sv, 15, so2)
+                }
+            }
+        } else {
+            sv
+        }
+    } else {
+        sv
+    }
+}
+
+/// Update `sp-off` across a store instruction `ins`: drop overwritten `x29` alias slots and `4000+off` markers across any
+/// overlapping store (via `x29`, `sp`, known alias, or unknown frame alias), and track/invalidate key `380` and `4000+off`.
+pub fn xav_a64_sa_spoff_store(op: Symbol, ins: Vec<Val>, sp_rel: i64, sp_off: Val, spm: i64, tcm: i64, p0: i64, p1: i64, p2: i64, p3: i64, p4: i64, p5: i64) -> Val {
+    let so1a = if sp_off.is_none() {
+        None
+    } else {
+        {
+            let (is_st, b, lo, hi) = xav_a64_store_span(ins);
+            if (!al_truthy(&(is_st))) {
+                sp_off
+            } else if (b == 29) {
+                xav_a64_spoff_inval_slot(sp_off, lo, hi, None)
+            } else if ((b == 31) && (sp_rel <= 0)) {
+                xav_a64_spoff_inval_slot(sp_off, al_wrap((sp_rel + lo)), al_wrap((sp_rel + hi)), None)
+            } else if ((b >= 0) && (b < 30) && sp_off.contains_key(b)) {
+                let xo = sp_off.get(b);
+                xav_a64_spoff_inval_slot(sp_off, al_wrap((xo + lo)), al_wrap((xo + hi)), None)
+            } else if ((b == 31) || ((b >= 0) && (b < 30) && (!((spm & xav_bit(b)) == 0)))) {
+                xav_a64_spoff_inval_slot(sp_off, 0, 0, true)
+            } else {
+                sp_off
+            }
+        }
+    };
+    let so1b = (if ((al_eq(op, sym("stur-x")) || al_eq(op, sym("str-x"))) &&
+        (xav_i2(ins) == 29) &&
+        (xav_i3(ins) < 0) &&
+        al_truthy(&(fixnump(xav_i1(ins)))) &&
+        al_truthy(&(xav_a64_tcm_nt5_p(tcm, xav_i1(ins)))) &&
+        (!((xav_a64_p_get(xav_i1(ins), p0, p1, p2, p3, p4, p5) & 1024) == 0))) { map_put((if so1a.is_none() { HashMap::new() } else { so1a }), 380, xav_i3(ins)) } else { (if (al_eq(op, sym("stp-off")) &&
+        (xav_i3(ins) == 29) &&
+        al_truthy(&(fixnump(xav_i4(ins)))) &&
+        (xav_i4(ins) < 0)) { xav_a64_sa_generic_spoff(op, ins, so1a, tcm, p0, p1, p2, p3, p4, p5) } else { (if ((!so1a.is_none()) &&
+        so1a.contains_key(380) &&
+        al_truthy(&({
+            let (is_st, b, lo, hi) = xav_a64_store_span(ins);
+            if al_truthy(&(is_st)) {
+                ((b == 29) && ((lo < al_wrap((so1a.get(380) + 8))) && (hi > so1a.get(380))))
+            } else {
+                None
+            }
+        }))) { map_del(so1a, 380) } else { so1a }) }) });
+    if ((al_eq(op, sym("stur-x")) || al_eq(op, sym("str-x"))) &&
+        (xav_i2(ins) == 29) &&
+        (xav_i3(ins) < 0) &&
+        (xav_i3(ins) >= -1000) &&
+        al_truthy(&(fixnump(xav_i1(ins)))) &&
+        (!sp_off.is_none())) {
+        let k = al_wrap((4000 + xav_i3(ins)));
+        let v = al_map_get_or(sp_off, al_wrap((300 + xav_i1(ins))), 0);
+        if al_truthy(&(xav_a64_ro_mark_p(v))) {
+            map_put(map_put((if so1b.is_none() { HashMap::new() } else { so1b }), k, v), 4000, 1)
+        } else if ((!so1b.is_none()) && so1b.contains_key(k)) {
+            map_del(so1b, k)
+        } else {
+            so1b
+        }
+    } else if (al_eq(op, sym("stp-off")) &&
+        (xav_i3(ins) == 29) &&
+        al_truthy(&(fixnump(xav_i4(ins)))) &&
+        (xav_i4(ins) < 0) &&
+        (xav_i4(ins) >= -125) &&
+        (!sp_off.is_none())) {
+        let o1 = al_wrap((8 * xav_i4(ins)));
+        let o2 = al_wrap((o1 + 8));
+        let k1 = al_wrap((4000 + o1));
+        let k2 = al_wrap((4000 + o2));
+        let r1 = xav_i1(ins);
+        let r2 = xav_i2(ins);
+        let v1 = (if al_truthy(&(fixnump(r1))) { al_map_get_or(sp_off, al_wrap((300 + r1)), 0) } else { 0 });
+        let v2 = (if al_truthy(&(fixnump(r2))) { al_map_get_or(sp_off, al_wrap((300 + r2)), 0) } else { 0 });
+        let s1 = (if al_truthy(&(xav_a64_ro_mark_p(v1))) { map_put(map_put((if so1b.is_none() { HashMap::new() } else { so1b }), k1, v1), 4000, 1) } else { (if ((!so1b.is_none()) && so1b.contains_key(k1)) { map_del(so1b, k1) } else { so1b }) });
+        if al_truthy(&(xav_a64_ro_mark_p(v2))) {
+            map_put(map_put((if s1.is_none() { HashMap::new() } else { s1 }), k2, v2), 4000, 1)
+        } else if ((!s1.is_none()) && s1.contains_key(k2)) {
+            map_del(s1, k2)
+        } else {
+            s1
+        }
+    } else {
+        so1b
+    }
+}
+
+/// Push unvisited names `ns` present in `cfgm` onto FIFO tail `qb` and `seen`.
+// local
+fn xav_a64_sa_bfs_enq(ns: Vec<Val>, cfgm: HashMap<Val, Val>, qb: Vec<Val>, seen: XaiStrSet) -> (Vec<Val>, XaiStrSet) {
+    if ns.is_none() {
+        (qb, seen)
+    } else {
+        let c = head(ns);
+        if ((!stringp(c)) || seen.contains_key(c) || (!cfgm.contains_key(c))) {
+            xav_a64_sa_bfs_enq(tail(ns), cfgm, qb, seen)
+        } else {
+            xav_a64_sa_bfs_enq(tail(ns), cfgm, cons(c, qb), map_put(seen, c, true))
+        }
+    }
+}
+
+/// Upward call-graph BFS computing every function that can generate or transitively return static-label taint (`can-gen`),
+/// propagating through `icall-ls` once any `ataken` closure (or external closure) can generate taint.
+// local
+fn xav_a64_sa_cangen_bfs(qf: Vec<Val>, qb: Vec<Val>, callers: HashMap<Val, Val>, cfgm: HashMap<Val, Val>, ataken: HashMap<Val, Val>, icall_ls: Vec<Val>, ic_done: bool, seen: XaiStrSet) -> XaiStrSet {
+    if (qf.is_none() && qb.is_none()) {
+        seen
+    } else if qf.is_none() {
+        xav_a64_sa_cangen_bfs(reverse(qb), None, callers, cfgm, ataken, icall_ls, ic_done, seen)
+    } else {
+        let u = head(qf);
+        let trig = ((!al_truthy(&(ic_done))) && ((ataken.len() == 0) || ataken.contains_key(u)));
+        let (qb1, s1) = xav_a64_sa_bfs_enq(al_map_get_or(callers, u, None), cfgm, qb, seen);
+        let (qb2, s2) = if (al_truthy(&(trig)) && pairp(icall_ls)) {
+    xav_a64_sa_bfs_enq(icall_ls, cfgm, qb1, s1)
+} else {
+    (qb1, s1)
+};
+        xav_a64_sa_cangen_bfs(tail(qf), qb2, callers, cfgm, ataken, icall_ls, (if al_truthy(&(ic_done)) { ic_done } else { trig }), s2)
+    }
+}
+
+/// Downward call-graph BFS from `can-gen` computing every function reachable from a taint generator (`can-gen U can-recv`),
+/// including all `ataken` closures when an indirect call site is reachable.
+// local
+fn xav_a64_sa_need_bfs(qf: Vec<Val>, qb: Vec<Val>, cfgm: HashMap<Val, Val>, icalls: XaiStrSet, at_ls: Vec<Val>, at_done: bool, seen: XaiStrSet) -> XaiStrSet {
+    if (qf.is_none() && qb.is_none()) {
+        seen
+    } else if qf.is_none() {
+        xav_a64_sa_need_bfs(reverse(qb), None, cfgm, icalls, at_ls, at_done, seen)
+    } else {
+        let u = head(qf);
+        let cfg = al_map_get_or(cfgm, u, None);
+        let trig = ((!al_truthy(&(at_done))) && icalls.contains_key(u));
+        let (qb1, s1) = (if pairp(cfg) { xav_a64_sa_bfs_enq(nth(6, cfg), cfgm, qb, seen) } else { (qb, seen) });
+        let (qb2, s2) = if (al_truthy(&(trig)) && pairp(at_ls)) {
+    xav_a64_sa_bfs_enq(at_ls, cfgm, qb1, s1)
+} else {
+    (qb1, s1)
+};
+        xav_a64_sa_need_bfs(tail(qf), qb2, cfgm, icalls, at_ls, (if al_truthy(&(at_done)) { at_done } else { trig }), s2)
+    }
+}
+
+/// Filter callee-first `order` to only functions that can generate or receive static-label taint (`can-gen U can-recv`),
+/// returning `(values pruned-order need-set)`.
+pub fn xav_a64_sa_prune_order(order: Vec<Val>, adr_fns: Vec<Val>, callers: HashMap<Val, Val>, cfgm: HashMap<Val, Val>, icalls: XaiStrSet, icall_ls: Vec<Val>, ataken: HashMap<Val, Val>, ext_clo: bool) -> (Vec<Val>, XaiStrSet) {
+    let seeds0 = (if al_truthy(&(ext_clo)) { append(icall_ls, adr_fns) } else { adr_fns });
+    let cg0 = xav_list_fold(
+        (|m: XaiStrSet, nm| -> XaiStrSet {
+            map_put(m, nm, true)
+        }),
+        HashMap::new(),
+        seeds0
+    );
+    let cangen = xav_a64_sa_cangen_bfs(map_keys(cg0), None, callers, cfgm, ataken, icall_ls, ext_clo, cg0);
+    let need = xav_a64_sa_need_bfs(map_keys(cangen), None, cfgm, icalls, map_keys(ataken), None, cangen);
+    (reverse(
+        xav_list_fold(
+            (|acc: Vec<Val>, nm| -> Vec<Val> {
+                if need.contains_key(nm) {
+                    cons(nm, acc)
+                } else {
+                    acc
+                }
+            }),
+            None,
+            order
+        )
+    ), need)
+}
+
+/// Extract exact 48-bit constant materialized into register `rc` immediately before `imap[cmp-i]` (`movz` or `movz`+`movk`),
+/// or `-281474976710657` if absent.
+pub fn xav_a64_sa_imm_before(imap: Vec<Val>, s: i64, cmp_i: i64, rc: i64) -> i64 {
+    if (cmp_i <= s) {
+        -281474976710657
+    } else {
+        let p1 = al_at(imap, al_wrap((cmp_i - 1)));
+        if (al_eq(head(p1), sym("movz")) && (xav_i1(p1) == rc) && (xav_i3(p1) <= 2)) {
+            al_wrap((xav_i2(p1) << (al_wrap((xav_i3(p1) * 16)) & 63)))
+        } else if (al_eq(head(p1), sym("movk")) &&
+            (xav_i1(p1) == rc) &&
+            (xav_i3(p1) <= 2) &&
+            (cmp_i >= al_wrap((s + 2)))) {
+            let p2 = al_at(imap, al_wrap((cmp_i - 2)));
+            if (al_eq(head(p2), sym("movz")) && (xav_i1(p2) == rc) && (xav_i3(p2) <= 2)) {
+                let lo = al_wrap((xav_i2(p2) << (al_wrap((xav_i3(p2) * 16)) & 63)));
+                let hw = xav_i3(p1);
+                ((lo & (al_wrap((65535 << (al_wrap((hw * 16)) & 63))) ^ 281474976710655)) | al_wrap((xav_i2(p1) << (al_wrap((hw * 16)) & 63))))
+            } else {
+                -281474976710657
+            }
+        } else {
+            -281474976710657
+        }
+    }
+}
+
+/// Extract the 8-bit union of input bits `0..7` that reached any return lane, TC-out, or store sink in summary `sv`.
+pub fn xav_a64_sa_sum_used8(sv: Vec<Val>) -> i64 {
+    let g0 = al_at(sv, 1);
+    let g1 = al_at(sv, 2);
+    let f0 = al_at(sv, 3);
+    let f1 = al_at(sv, 4);
+    let m = al_at(sv, 5);
+    let u = ((m & 255) | (((m >> 10) & 255) | ((m >> 20) & 255)));
+    let u1 = (u | ((g0 & 255) | (((g0 >> 10) & 255) | (((g0 >> 20) & 255) | ((g0 >> 30) & 255)))));
+    let u2 = (u1 | ((g1 & 255) | (((g1 >> 10) & 255) | (((g1 >> 20) & 255) | ((g1 >> 30) & 255)))));
+    let u3 = (u2 | ((f0 & 255) | (((f0 >> 10) & 255) | (((f0 >> 20) & 255) | ((f0 >> 30) & 255)))));
+    (u3 | ((f1 & 255) | (((f1 >> 10) & 255) | (((f1 >> 20) & 255) | ((f1 >> 30) & 255)))))
+}
+
+/// Exact equality of two 8-element function summaries.
+pub fn xav_a64_sa_sum_eq_p(a: Vec<Val>, b: Vec<Val>) -> bool {
+    (
+        (al_at(a, 0) == al_at(b, 0)) &&
+        (
+            (al_at(a, 1) == al_at(b, 1)) &&
+            (
+                (al_at(a, 2) == al_at(b, 2)) &&
+                (
+                    (al_at(a, 3) == al_at(b, 3)) &&
+                    (
+                        (al_at(a, 4) == al_at(b, 4)) &&
+                        ((al_at(a, 5) == al_at(b, 5)) && ((al_at(a, 6) == al_at(b, 6)) && (al_at(a, 7) == al_at(b, 7))))
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// True when an 8-element function summary is completely empty (all provenance & TC-read words zero).
+pub fn xav_a64_sa_sum_zero_p(s: Vec<Val>) -> bool {
+    (
+        (al_at(s, 0) == 0) &&
+        (
+            (al_at(s, 1) == 0) &&
+            (
+                (al_at(s, 2) == 0) &&
+                ((al_at(s, 3) == 0) && ((al_at(s, 4) == 0) && ((al_at(s, 5) == 0) && (al_at(s, 7) == 0))))
+            )
+        )
+    )
+}
+
+/// Enqueue callers `cs` not yet in `fpfns` onto FIFO tail `qb`.
+// local
+fn xav_a64_sa_fp_enq(cs: Vec<Val>, qb: Vec<Val>, fpfns: XaiStrSet) -> (Vec<Val>, XaiStrSet) {
+    if cs.is_none() {
+        (qb, fpfns)
+    } else {
+        let c = head(cs);
+        if fpfns.contains_key(c) {
+            xav_a64_sa_fp_enq(tail(cs), qb, fpfns)
+        } else {
+            xav_a64_sa_fp_enq(tail(cs), cons(c, qb), map_put(fpfns, c, true))
+        }
+    }
+}
+
+/// Transitive backward BFS along `callers` expanding `fpfns` to every function that directly or transitively touches FP.
+pub fn xav_a64_sa_fp_bfs(qf: Vec<Val>, qb: Vec<Val>, callers: HashMap<Val, Val>, fpfns: XaiStrSet) -> XaiStrSet {
+    if (qf.is_none() && qb.is_none()) {
+        fpfns
+    } else if qf.is_none() {
+        xav_a64_sa_fp_bfs(reverse(qb), None, callers, fpfns)
+    } else {
+        let (qb1, fp1) = xav_a64_sa_fp_enq(al_map_get_or(callers, head(qf), None), qb, fpfns);
+        xav_a64_sa_fp_bfs(tail(qf), qb1, callers, fp1)
+    }
+}
+
+/// Enqueue every name in `ns` that is in `cfgm` and not yet in `inq` onto FIFO tail `qb`.
+pub fn xav_a64_sa_wl_enq(ns: Vec<Val>, cfgm: HashMap<Val, Val>, qb: Vec<Val>, inq: XaiStrSet) -> (Vec<Val>, XaiStrSet) {
+    if ns.is_none() {
+        (qb, inq)
+    } else {
+        let c = head(ns);
+        if (inq.contains_key(c) || (!cfgm.contains_key(c))) {
+            xav_a64_sa_wl_enq(tail(ns), cfgm, qb, inq)
+        } else {
+            xav_a64_sa_wl_enq(tail(ns), cfgm, cons(c, qb), map_put(inq, c, true))
+        }
+    }
+}
+
+/// True when `xav-a64-step-mv-flags` must run for `ins` given `f0b`, `is-call`, and `ctx`.
+pub fn xav_a64_mv_flags_active_p(op: Val, ins: Vec<Val>, f0b: i64, is_call: bool, ctx: Vec<Val>) -> bool {
+    if (!((f0b & 65536) == 0)) {
+        true
+    } else {
+        al_or(
+            if al_truthy(&(al_at(ctx, 7))) {
+                if al_truthy(&(is_call)) {
+                    is_call
+                } else {
+                    ((al_eq(op, sym("str-x")) || al_eq(op, sym("stur-x"))) && (xav_i2(ins) == 28))
+                }
+            } else {
+                None
+            },
+            || if al_truthy(&(al_at(ctx, 8))) {
+                if al_truthy(&(is_call)) {
+                    is_call
+                } else {
+                    (
+                        al_eq(op, sym("ldp-post")) ||
+                        (
+                            ((al_eq(op, sym("str-x")) || al_eq(op, sym("stur-x"))) && (xav_i2(ins) == 28)) ||
+                            (
+                                (
+                                    (al_eq(op, sym("ldr-x")) || al_eq(op, sym("ldur-x"))) &&
+                                    ((xav_i2(ins) == 29) && (xav_i3(ins) == 0))
+                                ) ||
+                                (((f0b >> 10) & 31) < 30)
+                            )
+                        )
+                    )
+                }
+            } else {
+                None
+            }
+        )
+    }
+}
+
+/// True when a key `k` of word map `m` with a bit of `bit` set overlaps the byte span `[lo, hi)` (an unordered map-fold).
+pub fn xav_a64_word_bit_overlap_p(m: XaiIntIntMap, lo: i64, hi: i64, bit: i64) -> bool {
+    if (m.len() > 0) {
+        al_map_fold((|acc: bool, k: i64, v| -> bool {
+            if al_truthy(&(acc)) {
+                acc
+            } else {
+                ((k < hi) && ((al_wrap((k + 8)) > lo) && (!((v & bit) == 0))))
+            }
+        }), None, m)
+    } else {
+        None
+    }
+}
+
+/// Return the byte width read by GPR or FP/SIMD load `op` (a pair counts both registers), or 0 for any other op.
+pub fn xav_a64_load_width(op: Val) -> i64 {
+    let __xar_case_k = op;
+    if __xar_case_k == sym("ldr-x") || __xar_case_k == sym("ldur-x") || __xar_case_k == sym("ldar-x") || __xar_case_k == sym("ldaxr-x") || __xar_case_k == sym("ldr-d") || __xar_case_k == sym("ldur-d") || __xar_case_k == sym("ldr-rx") || __xar_case_k == sym("ldr-rd") {
+        8
+    } else if __xar_case_k == sym("ldr-w") || __xar_case_k == sym("ldur-w") || __xar_case_k == sym("ldrsw-x") || __xar_case_k == sym("ldursw-x") || __xar_case_k == sym("ldar-w") || __xar_case_k == sym("ldaxr-w") || __xar_case_k == sym("ldr-s") || __xar_case_k == sym("ldur-s") || __xar_case_k == sym("ldr-rw") || __xar_case_k == sym("ldrsw-rx") || __xar_case_k == sym("ldr-rs") {
+        4
+    } else if __xar_case_k == sym("ldr-h") || __xar_case_k == sym("ldur-h") || __xar_case_k == sym("ldrsh-x") || __xar_case_k == sym("ldursh-x") || __xar_case_k == sym("ldar-h") || __xar_case_k == sym("ldaxr-h") || __xar_case_k == sym("ldr-rh") || __xar_case_k == sym("ldrsh-rx") {
+        2
+    } else if __xar_case_k == sym("ldr-b") || __xar_case_k == sym("ldur-b") || __xar_case_k == sym("ldrsb-x") || __xar_case_k == sym("ldursb-x") || __xar_case_k == sym("ldar-b") || __xar_case_k == sym("ldaxr-b") || __xar_case_k == sym("ldr-rb") || __xar_case_k == sym("ldrsb-rx") {
+        1
+    } else if __xar_case_k == sym("ldr-q") || __xar_case_k == sym("ldur-q") || __xar_case_k == sym("ldr-rq") || __xar_case_k == sym("ldp-off") || __xar_case_k == sym("ldp-post") || __xar_case_k == sym("ldp-d-off") {
+        16
+    } else if __xar_case_k == sym("ldp-q-off") {
+        32
+    } else {
+        0
+    }
+}
+
+/// Return the immediate byte offset of a non-register-offset load `ins` (0 for `ldar`/`ldaxr`/`ldp-post`).
+pub fn xav_a64_load_off(ins: Vec<Val>) -> i64 {
+    let __xar_case_k = head(ins);
+    if __xar_case_k == sym("ldp-off") || __xar_case_k == sym("ldp-d-off") {
+        al_wrap((8 * xav_i4(ins)))
+    } else if __xar_case_k == sym("ldp-q-off") {
+        al_wrap((16 * xav_i4(ins)))
+    } else if __xar_case_k == sym("ldp-post") || __xar_case_k == sym("ldar-x") || __xar_case_k == sym("ldar-w") || __xar_case_k == sym("ldar-h") || __xar_case_k == sym("ldar-b") || __xar_case_k == sym("ldaxr-x") || __xar_case_k == sym("ldaxr-w") || __xar_case_k == sym("ldaxr-h") || __xar_case_k == sym("ldaxr-b") {
+        0
+    } else {
+        xav_i3(ins)
+    }
+}
+
+/// Marker value in `consts` (slot 13) of a register holding a local code label address from `adr-lbl` (a catch
+/// handler); a far-negative fixnum, so arithmetic with it never yields an accepted offset or size.
+pub fn xav_a64_code_lbl_mark() -> i64 {
+    -1152921504606846975
+}
+
+/// True when register rt may be stored into catch record field f (byte offset): 0 the previous catch top (catch-top
+/// provenance), 8 the frame pointer x29, 16 a stack pointer, 24 a local code label (the handler).
+pub fn xav_a64_crec_field_ok_p(rt: i64, f: i64, st: Vec<Val>) -> bool {
+    if (f == 0) {
+        ((rt < 31) && (!((al_at(st, 17) & xav_bit(rt)) == 0)))
+    } else if (f == 8) {
+        (rt == 29)
+    } else if (f == 16) {
+        (al_at(st, 15)).contains_key(rt)
+    } else if (f == 24) {
+        ((al_at(st, 13)).contains_key(rt) && ((al_at(st, 13)).get(rt) == xav_a64_code_lbl_mark()))
+    } else {
+        None
+    }
+}
+
+/// True when store ins writes catch record fields from field offset f only with verified values: one `str-x` field,
+/// or an `stp-off` pair ({previous top, x29} at field 0 or {sp, handler} at field 16).
+pub fn xav_a64_crec_store_ok_p(ins: Vec<Val>, f: i64, st: Vec<Val>) -> bool {
+    if al_eq(head(ins), sym("str-x")) {
+        xav_a64_crec_field_ok_p(xav_i1(ins), f, st)
+    } else if al_eq(head(ins), sym("stp-off")) {
+        al_or(
+            if (f == 0) {
+                if al_truthy(&(xav_a64_crec_field_ok_p(xav_i1(ins), 0, st))) {
+                    xav_a64_crec_field_ok_p(xav_i2(ins), 8, st)
+                } else {
+                    None
+                }
+            } else {
+                None
+            },
+            || if (f == 16) {
+                if al_truthy(&(xav_a64_crec_field_ok_p(xav_i1(ins), 16, st))) {
+                    xav_a64_crec_field_ok_p(xav_i2(ins), 24, st)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        )
+    } else {
+        None
+    }
+}
+
+/// True when a store to the catch top [x28 + 208] installs a verified catch record, restores a previous catch top or
+/// installs the TC initial catch frame (x28 + 8704).
+pub fn xav_a64_catch_top_src_ok_p(ins: Vec<Val>, st: Vec<Val>) -> bool {
+    let rt = xav_i1(ins);
+    (
+        al_eq(head(ins), sym("str-x")) &&
+        (
+            (rt < 31) &&
+            (
+                (!(((al_at(st, 17) | al_at(st, 19)) & xav_bit(rt)) == 0)) ||
+                ((al_at(st, 14)).contains_key(rt) && ((al_at(st, 14)).get(rt) == 8704))
+            )
+        )
+    )
+}
+
+/// True when storing GPR `rt` to the catch top would install a new record (a verified record or the TC initial catch
+/// frame), as opposed to restoring a previous catch top.
+pub fn xav_a64_crec_install_src_p(rt: i64, st: Vec<Val>) -> bool {
+    (
+        (rt < 31) &&
+        (
+            (!((al_at(st, 19) & xav_bit(rt)) == 0)) ||
+            ((al_at(st, 14)).contains_key(rt) && ((al_at(st, 14)).get(rt) == 8704))
+        )
+    )
 }
 

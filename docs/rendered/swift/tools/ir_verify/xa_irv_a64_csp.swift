@@ -2192,12 +2192,14 @@ private func xavA64CspSameValP(_ a: Any?, _ b: Any?) -> Bool {
     return pairp(xavA64CspTinter(xavA64CspTnames(a), xavA64CspTnames(b)))
 }
 
-/// `st` with every register token [r, 64) mapped through `f`.
+/// `st` with every register token [r, 64) mapped through `f`, skipping vector copy when unchanged.
 private func xavA64CspStMapRegs(_ st: [Any], _ r: Int64, _ f: (Any) -> Any) -> [Any] {
     if r >= 64 {
         return st
     } else {
-        return xavA64CspStMapRegs(st.merging([r: f(st[r])]) { _, new in new }, r + 1, f)
+        let v = st[r]
+        let nv = f(v)
+        return xavA64CspStMapRegs((nv == v ? st : st.merging([r: nv]) { _, new in new }), r + 1, f)
     }
 }
 
@@ -2823,9 +2825,21 @@ private func xavA64CspKill(_ st: [Any], _ nm: Any?, _ gcs: [AnyHashable: Any]) -
             return x
         }
     }
-    return (xavA64CspStMapRegs(st, 0, rn)).merging([64: ({ let mf_fn = { (m: [AnyHashable: Any], k: Int64, t1) -> [AnyHashable: Any] in
-        return m.merging([k: rn(t1)]) { _, new in new }
-    }; let mf_init = [:]; let mf_map = st[64]; return mf_map.reduce(mf_init) { mf_acc, mf_kv in mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }())]) { _, new in new }
+    let s1 = xavA64CspStMapRegs(st, 0, rn)
+    let m0 = s1[64]
+    let m1 = ({ let mf_fn = { (m: [AnyHashable: Any], k: Int64, t1) -> [AnyHashable: Any] in
+        let t2 = rn(t1)
+        if t2 == t1 {
+            return m
+        } else {
+            return m.merging([k: t2]) { _, new in new }
+        }
+    }; let mf_init = m0; let mf_map = m0; return mf_map.reduce(mf_init) { mf_acc, mf_kv in mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }())
+    if m1 == m0 {
+        return s1
+    } else {
+        return s1.merging([64: m1]) { _, new in new }
+    }
 }
 
 /// `st` with `nm` dropped (xav-a64-csp-kill) when `kill-p` (an anchor of the identity class's root itself; a copy's
@@ -2847,9 +2861,21 @@ private func xavA64CspSubstTok(_ st: [Any], _ from: Any?, _ to_2: Any?) -> [Any]
             return x
         }
     }
-    return (xavA64CspStMapRegs(st, 0, rn)).merging([64: ({ let mf_fn = { (m: [AnyHashable: Any], k: Int64, t1) -> [AnyHashable: Any] in
-        return m.merging([k: rn(t1)]) { _, new in new }
-    }; let mf_init = [:]; let mf_map = st[64]; return mf_map.reduce(mf_init) { mf_acc, mf_kv in mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }())]) { _, new in new }
+    let s1 = xavA64CspStMapRegs(st, 0, rn)
+    let m0 = s1[64]
+    let m1 = ({ let mf_fn = { (m: [AnyHashable: Any], k: Int64, t1) -> [AnyHashable: Any] in
+        let t2 = rn(t1)
+        if t2 == t1 {
+            return m
+        } else {
+            return m.merging([k: t2]) { _, new in new }
+        }
+    }; let mf_init = m0; let mf_map = m0; return mf_map.reduce(mf_init) { mf_acc, mf_kv in mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }())
+    if m1 == m0 {
+        return s1
+    } else {
+        return s1.merging([64: m1]) { _, new in new }
+    }
 }
 
 /// Token a copying instruction `ins` copies in state `st`: the source of a register move, or the frame word of an 8-byte

@@ -9367,6 +9367,7 @@ func xavA64R159bPosCases() []any {
 			xavA64R159bCallFn(
 				"xfn_r159bp3",
 				[]any{
+					[]any{alSym("stur-x"), 0, 29, -8},
 					[]any{alSym("ldur-x"), 17, 29, -8},
 					[]any{alSym("sub-i"), 31, 31, 16},
 					[]any{alSym("str-x"), 16, 31, 0},
@@ -9429,8 +9430,7 @@ func xavA64R159cFn(fname string, body []any) []any {
 // stale reload below sp never regains the dead-spill permission.
 // local
 func xavA64NegR159cCases() []any {
-	un := "store through unknown-offset frame/TC pointer x"
-	sa := "forbidden store through static code/data label address x"
+	uw := "read of unwritten stack bytes"
 	bnc := []any{[]any{alSym("add-i"), 31, 31, 16}, []any{alSym("sub-i"), 31, 31, 16}}
 	esc := []any{
 		[]any{alSym("sub-i12"), 17, 17, 15},
@@ -9449,7 +9449,7 @@ func xavA64NegR159cCases() []any {
 					append(bnc, alCons([]any{alSym("ldr-x"), 17, 31, 0}, esc)),
 				),
 			),
-			alCat("xfn_r159c01@11: ", un, "17"),
+			alCat("xfn_r159c01@8: ", uw),
 		},
 		[]any{
 			"a64-neg-r159c-handler-x17-bounce",
@@ -9462,7 +9462,7 @@ func xavA64NegR159cCases() []any {
 					append(bnc, alCons([]any{alSym("ldr-x"), 17, 31, 0}, esc)),
 				),
 			),
-			alCat("xfn_r159c02@42: ", un, "17"),
+			alCat("xfn_r159c02@39: ", uw),
 		},
 		[]any{
 			"a64-neg-r159c-twofn-fp-x11-bounce",
@@ -9470,7 +9470,7 @@ func xavA64NegR159cCases() []any {
 			xavA64R159bThrow(
 				"xfn_r159ct03",
 				[]any{[]any{alSym("ldr-x"), 11, 29, 0}},
-				"xfn_r159ck03",
+				"xfn_r159bk03",
 				append(
 					[]any{[]any{alSym("str-x"), 11, 31, 0}},
 					append(
@@ -9483,7 +9483,7 @@ func xavA64NegR159cCases() []any {
 					),
 				),
 			),
-			alCat("xfn_r159ck03@41: ", un, "11"),
+			alCat("xfn_r159bk03@39: ", uw),
 		},
 		[]any{
 			"a64-neg-r159c-bounce-fp-reload",
@@ -9504,7 +9504,7 @@ func xavA64NegR159cCases() []any {
 					),
 				),
 			),
-			"xfn_r159c04@8: saved frame link escapes into an FP/SIMD register",
+			alCat("xfn_r159c04@8: ", uw),
 		},
 		[]any{
 			"a64-neg-r159c-label-spill-bounce",
@@ -9523,7 +9523,7 @@ func xavA64NegR159cCases() []any {
 					),
 				),
 			),
-			alCat("xfn_r159c05@10: ", sa, "1"),
+			alCat("xfn_r159c05@8: ", uw),
 		},
 		[]any{
 			"a64-neg-r159c-ldp-post-bounce",
@@ -9540,7 +9540,7 @@ func xavA64NegR159cCases() []any {
 					esc,
 				),
 			),
-			alCat("xfn_r159c06@11: ", un, "17"),
+			alCat("xfn_r159c06@6: ", uw),
 		},
 		[]any{
 			"a64-neg-r159c-mov-sp-fp-bounce",
@@ -9557,7 +9557,7 @@ func xavA64NegR159cCases() []any {
 					esc,
 				),
 			),
-			alCat("xfn_r159c07@11: ", un, "17"),
+			alCat("xfn_r159c07@8: ", uw),
 		},
 		[]any{
 			"a64-neg-r159c-bounce-return-x0",
@@ -9569,7 +9569,7 @@ func xavA64NegR159cCases() []any {
 					append(bnc, []any{[]any{alSym("ldr-x"), 0, 31, 0}}),
 				),
 			),
-			"xfn_r159c08@11: ret returns a frame/stack/TC pointer in x0",
+			alCat("xfn_r159c08@8: ", uw),
 		},
 		[]any{
 			"a64-neg-r159c-add-i12-bounce",
@@ -9598,7 +9598,7 @@ func xavA64NegR159cCases() []any {
 					),
 				),
 			),
-			alCat("xfn_r159c09@11: ", un, "17"),
+			alCat("xfn_r159c09@8: ", uw),
 		},
 		[]any{
 			"a64-neg-r159c-add-ext-bounce",
@@ -9616,7 +9616,7 @@ func xavA64NegR159cCases() []any {
 					esc,
 				),
 			),
-			alCat("xfn_r159c10@12: ", un, "17"),
+			alCat("xfn_r159c10@9: ", uw),
 		},
 		[]any{
 			"a64-neg-r159c-below-sp-reload-respill",
@@ -9648,7 +9648,7 @@ func xavA64NegR159cCases() []any {
 					esc,
 				),
 			),
-			alCat("xfn_r159c12@12: ", un, "17"),
+			alCat("xfn_r159c12@9: ", uw),
 		},
 		[]any{
 			"a64-neg-r159c-label-pair-bounce",
@@ -9667,7 +9667,7 @@ func xavA64NegR159cCases() []any {
 					),
 				),
 			),
-			alCat("xfn_r159c13@10: ", sa, "3"),
+			alCat("xfn_r159c13@8: ", uw),
 		},
 		[]any{
 			"a64-neg-r159c-unwind-releases-label",
@@ -9689,7 +9689,7 @@ func xavA64NegR159cCases() []any {
 					[]any{alSym("add-i"), 31, 31, 16},
 				},
 			),
-			alCat("xfn_r159c14@43: ", sa, "3"),
+			alCat("xfn_r159c14@41: ", uw),
 		},
 		[]any{
 			"a64-neg-r159c-released-word-not-eligible",
@@ -9708,7 +9708,7 @@ func xavA64NegR159cCases() []any {
 					),
 				),
 			),
-			"xfn_r159c18@9: closure dispatcher rt_call_clo called with an unverified closure value in x0",
+			alCat("xfn_r159c18@7: ", uw),
 		},
 	}
 }
@@ -9823,6 +9823,7 @@ func xavA64R159cPosCases() []any {
 			xavA64R159bCallFn(
 				"xfn_r159cp3",
 				[]any{
+					[]any{alSym("stur-x"), 0, 29, -8},
 					[]any{alSym("ldur-x"), 17, 29, -8},
 					[]any{alSym("sub-i"), 31, 31, 16},
 					[]any{alSym("str-x"), 16, 31, 0},

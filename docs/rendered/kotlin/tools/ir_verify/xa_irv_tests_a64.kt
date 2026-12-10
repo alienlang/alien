@@ -1648,6 +1648,7 @@ private fun xavA64NegB4CasesA(): List<Any?> {
                     listOf("mov-rr", 29L, 31L),
                     listOf("sub-i", 31L, 31L, 16L),
                     listOf("stur-x", 19L, 29L, -16L),
+                    listOf("stur-x", 0L, 29L, -8L),
                     listOf("movz", 19L, 1L, 0L),
                     listOf("ldur-x", 19L, 29L, -8L),
                     listOf("mov-rr", 31L, 29L),
@@ -2189,6 +2190,9 @@ private fun xavA64W6CloCall(fname: String, pre: List<Any?>): List<Any?> {
                     listOf("and-bm", 17L, 0L, 0L, 2L),
                     listOf("cmp-i", 17L, 4L),
                     listOf("bcond", "ne", ".Lx"),
+                    listOf("ldur-x", 17L, 0L, 12L),
+                    listOf("cmp-i", 17L, 1L),
+                    listOf("bcond", "ne", ".Lx"),
                     listOf("mov-rr", 9L, 0L),
                     listOf("ldur-x", 16L, 0L, 4L),
                     listOf("blr", 16L),
@@ -2323,7 +2327,7 @@ private fun xavA64NegW6A7CasesA(): List<Any?> {
             "a64-neg-w6-a7-stack-uninit",
             true,
             xavA64W6CloCall("xfn_w6a9", listOf(listOf("ldur-x", 0L, 29L, -16L))),
-            "unvalidated indirect call blr x16"
+            "read of unwritten stack bytes"
         ),
         listOf(
             "a64-neg-w6-a7-stack-partial",
@@ -2852,6 +2856,7 @@ private fun xavA64NegW6A6Cases(): List<Any?> {
                     listOf("stp-pre", 29L, 30L, 31L, -2L),
                     listOf("mov-rr", 29L, 31L),
                     listOf("sub-i", 31L, 31L, 16L),
+                    listOf("stp-off", 0L, 1L, 29L, -2L),
                     listOf("ldp-d-off", 10L, 11L, 29L, -2L),
                     listOf("mov-rr", 31L, 29L),
                     listOf("ldp-post", 29L, 30L, 31L, 2L),
@@ -2871,6 +2876,7 @@ private fun xavA64NegW6A6Cases(): List<Any?> {
                     listOf("mov-rr", 29L, 31L),
                     listOf("sub-i", 31L, 31L, 16L),
                     listOf("stur-d", 8L, 29L, -16L),
+                    listOf("stur-x", 0L, 29L, -8L),
                     listOf("fmov-dx", 8L, 0L),
                     listOf("ldur-d", 8L, 29L, -8L),
                     listOf("mov-rr", 31L, 29L),
@@ -4146,6 +4152,7 @@ private fun xavA64W6PosCases(): List<Any?> {
                     listOf("stur-x", 0L, 29L, -16L),
                     listOf("bl", "rt_b_car"),
                     listOf("ldur-x", 0L, 29L, -16L),
+                    listOf("movz", 1L, 7L, 0L),
                     listOf("bl", "rt_b_cons")
                 )
             )
@@ -4252,6 +4259,7 @@ private fun xavA64W6PosCases(): List<Any?> {
                     listOf("adr-lbl", 16L, ".Lh"),
                     listOf("stp-off", 0L, 16L, 2L, 2L),
                     listOf("str-x", 2L, 28L, 208L),
+                    listOf("movz", 0L, 7L, 0L),
                     listOf("bl", "rt_b_car"),
                     listOf("ldr-x", 16L, 28L, 208L),
                     listOf("ldr-x", 16L, 16L, 0L),
@@ -4544,10 +4552,12 @@ private fun xavA64NegW7FuelCases(): List<Any?> {
                     listOf("stp-pre", 29L, 30L, 31L, -2L),
                     listOf("mov-rr", 29L, 31L),
                     listOf("sub-i", 31L, 31L, 32L),
-                    listOf("ldr-x", 12L, 28L, 328L),
-                    listOf("subs-i", 12L, 12L, 1L),
+                    listOf("stur-x", 19L, 29L, -16L),
+                    listOf("ldr-x", 19L, 28L, 328L),
+                    listOf("subs-i", 19L, 19L, 1L),
                     listOf("bl", "rt_b_cons"),
-                    listOf("str-x", 12L, 28L, 328L),
+                    listOf("str-x", 19L, 28L, 328L),
+                    listOf("ldur-x", 19L, 29L, -16L),
                     listOf("mov-rr", 31L, 29L),
                     listOf("ldp-post", 29L, 30L, 31L, 2L),
                     listOf("ret")
@@ -5828,6 +5838,9 @@ private fun xavA64W87Call(fname: String, pre: List<Any?>, more: List<Any?>): Lis
                         listOf("and-bm", 17L, 0L, 0L, 2L),
                         listOf("cmp-i", 17L, 4L),
                         listOf("bcond", "ne", ".Lx"),
+                        listOf("ldur-x", 17L, 0L, 12L),
+                        listOf("cmp-i", 17L, 1L),
+                        listOf("bcond", "ne", ".Lx"),
                         listOf("mov-rr", 9L, 0L),
                         listOf("ldur-x", 16L, 0L, 4L),
                         listOf("blr", 16L),
@@ -6738,7 +6751,13 @@ private fun xavA64W93CloReader(fname: String, k: Long): List<Any?> {
 
 // The closure call through x0's own code word (x9 its closure) that ends most W9-3 capture-count fixtures.
 private fun xavA64W93OwnCall(): List<Any?> {
-    return listOf(listOf("ldur-x", 16L, 0L, 4L), listOf("blr", 16L))
+    return listOf(
+        listOf("ldur-x", 17L, 0L, 12L),
+        listOf("cmp-i", 17L, 1L),
+        listOf("bcond", "ne", ".Lw93x"),
+        listOf("ldur-x", 16L, 0L, 4L),
+        listOf("blr", 16L)
+    )
 }
 
 // Negative W9-3 fixtures (direct entry): a function that reads x9 on entry is entered only through the code word of
@@ -6856,7 +6875,7 @@ private fun xavA64NegW93EntryCases(): List<Any?> {
                     xavA64W87Reader("xfn_lam_9386")
                 )
             ),
-            "xfn_w93a6@8: function xfn_lam_9386 " + rd
+            "xfn_w93a6@8: function xfn_lam_9386 reads x9 as its closure environment but is entered with a static closure record in x9 (no captured slots)"
         ),
         listOf(
             "a64-neg-w93-launder-heap-store",
@@ -8265,7 +8284,24 @@ private fun xavA64NegTcLinkCases(): List<Any?> {
                     listOf("str-x", 0L, 9L, 8L)
                 )
             ),
-            "xfn_tcla06@7: " + fp
+            "xfn_tcla06@6: forbidden MV count/marker store through non-x28 TC copy [x28 + 224]"
+        ),
+        listOf(
+            "a64-neg-tcl-fp-tc-alias-load",
+            true,
+            xavA64W6Framed(
+                "xfn_tcla06b",
+                listOf(
+                    listOf("ldr-x", 16L, 29L, 0L),
+                    listOf("str-x", 16L, 28L, 224L),
+                    listOf("add-i", 11L, 28L, 224L),
+                    listOf("ldr-d", 0L, 11L, 0L),
+                    listOf("fmov-xd", 9L, 0L),
+                    listOf("movz", 0L, 4096L, 0L),
+                    listOf("str-x", 0L, 9L, 8L)
+                )
+            ),
+            "xfn_tcla06b@7: " + fp
         ),
         listOf(
             "a64-neg-tcl-fp-own-x29",
@@ -9974,7 +10010,58 @@ fun xavRunA64Selftest(comp: String, td: String, rtA: List<Any?>, verbose: Any?):
                                                                                                                                         xavA64NegR159cCases(),
                                                                                                                                         append(
                                                                                                                                             xavA64NegR159cCasesB(),
-                                                                                                                                            append(xavA64NegR181bCases(), append(xavA64W2D4aNegCases(), xavA64NegCspCases()))
+                                                                                                                                            append(
+                                                                                                                                                xavA64NegR181bCases(),
+                                                                                                                                                append(
+                                                                                                                                                    xavA64W2D4aNegCases(),
+                                                                                                                                                    append(
+                                                                                                                                                        xavA64NegR191StagedCases(),
+                                                                                                                                                        append(
+                                                                                                                                                            xavA64NegR191UnwrittenCases(),
+                                                                                                                                                            append(
+                                                                                                                                                                xavA64NegR191bCdCases(),
+                                                                                                                                                                append(
+                                                                                                                                                                    xavA64NegR191cCasesA(),
+                                                                                                                                                                    append(
+                                                                                                                                                                        xavA64NegR191cCasesB(),
+                                                                                                                                                                        append(
+                                                                                                                                                                            xavA64NegR191dCasesA(),
+                                                                                                                                                                            append(
+                                                                                                                                                                                xavA64NegR191dCasesB(),
+                                                                                                                                                                                append(
+                                                                                                                                                                                    xavA64NegR191eCasesA(),
+                                                                                                                                                                                    append(
+                                                                                                                                                                                        xavA64NegR191eCasesB(),
+                                                                                                                                                                                        append(
+                                                                                                                                                                                            xavA64NegR191fCasesA(),
+                                                                                                                                                                                            append(
+                                                                                                                                                                                                xavA64NegR191fCasesB(),
+                                                                                                                                                                                                append(
+                                                                                                                                                                                                    xavA64NegR191gCasesA(),
+                                                                                                                                                                                                    append(
+                                                                                                                                                                                                        xavA64NegR191gCasesB(),
+                                                                                                                                                                                                        append(
+                                                                                                                                                                                                            xavA64NegR191hCasesA(),
+                                                                                                                                                                                                            append(
+                                                                                                                                                                                                                xavA64NegR191hCasesB(),
+                                                                                                                                                                                                                append(xavA64NegR191hCasesC(), append(xavA64NegR191iCases(), xavA64NegCspCases()))
+                                                                                                                                                                                                            )
+                                                                                                                                                                                                        )
+                                                                                                                                                                                                    )
+                                                                                                                                                                                                )
+                                                                                                                                                                                            )
+                                                                                                                                                                                        )
+                                                                                                                                                                                    )
+                                                                                                                                                                                )
+                                                                                                                                                                            )
+                                                                                                                                                                        )
+                                                                                                                                                                    )
+                                                                                                                                                                )
+                                                                                                                                                            )
+                                                                                                                                                        )
+                                                                                                                                                    )
+                                                                                                                                                )
+                                                                                                                                            )
                                                                                                                                         )
                                                                                                                                     )
                                                                                                                                 )
@@ -10039,7 +10126,25 @@ fun xavRunA64Selftest(comp: String, td: String, rtA: List<Any?>, verbose: Any?):
                                                             xavA64R159bPosCases(),
                                                             append(
                                                                 xavA64R159cPosCases(),
-                                                                append(xavA64R181bPosCases(), append(xavA64W2D4aPosCases(), xavA64CspPosCases()))
+                                                                append(
+                                                                    xavA64R181bPosCases(),
+                                                                    append(
+                                                                        xavA64W2D4aPosCases(),
+                                                                        append(
+                                                                            xavA64R191PosCases(),
+                                                                            append(
+                                                                                xavA64R191dPosCases(),
+                                                                                append(
+                                                                                    xavA64R191ePosCases(),
+                                                                                    append(
+                                                                                        xavA64R191fPosCases(),
+                                                                                        append(xavA64R191gPosCases(), append(xavA64R191hPosCases(), xavA64CspPosCases()))
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
                                                             )
                                                         )
                                                     )

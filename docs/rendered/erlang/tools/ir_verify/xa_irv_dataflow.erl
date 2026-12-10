@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 124 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 166 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_fp_base_ea/4, xav_fp_mask/1, xav_fp_mask_loop/3, xav_fpm_del_reg/2, xav_fpm_del_mask_loop/3, xav_fpm_del_mask/2, xav_fpm_taint_mask/3, xav_fpm_tc_prov/2, xav_fpm_tc_kind/2, xav_tc_canon/1, xav_tc_canon_fpm/2, xav_fpm_drop_catch_facts/1, xav_tc_prov_add/2, xav_tc_join/2, xav_tc_any_p/3, xav_fpm_tc_taint_mask/3, xav_tc_clean_p/2, xav_tc_load_taint/3, xav_tc_gs_load_prov/2, xav_tc_gs_stack_load_p/2, xav_fpm_add_off/2, xav_step_fpm_core/6, xav_step_fpm/6, xav_fpm_catch_changed/1, xav_fpm_catch_changed_loop/2, xav_fpm_us/1, xav_fpm_us_put/2, xav_fpm_bare_p/1, xav_fpm_hp/1, xav_fpm_hp_put/2, xav_hp_join/2, xav_amir_hp_r12_ok_p/3, xav_amir_hp_step/6, xav_amir_hp_step_call/3, xav_amir_hp_prove_edge/6, xav_amir_mark_hp_edges/5, xav_us_add/4, xav_us_sub/4, xav_us_cut/3, xav_us_hit_p/3, xav_us_first_hit/3, xav_us_drop_below/2, xav_us_union/2, xav_fpm_merge/2, xav_fpm_eq_p/2, xav_flag_p/2, xav_flag_set/2, xav_flag_clr/2, xav_vk_get/2, xav_vk_set/3, xav_vk_rank/1, xav_vk_join1/2, xav_vk_join/2, xav_inst_rw_masks/1, xav_first_bit_loop/2, xav_is_gc_slot_p/3, xav_align_down_8/1, xav_taint_gc_loop/3, xav_taint_store_loop/5, xav_taint_store_range/3, xav_uninit_range_loop/4, xav_frame_load_kind/4, xav_hi/1, xav_hi_set/2, xav_vsib_width/1, xav_mem_access_info/1, xav_static_data_tag_p/3, xav_rrip_nonfx_lbl_p/1, xav_rt_nonfx_ret_p/1, xav_update_vkind/13, xav_imm_mov_p/3, xav_imul_imm_kind/1, xav_gpr_write_superset/1, xav_vid_kill_mask/4, xav_vid_sim_loop/5, xav_vid_match_mask_loop/5, xav_eq_identity/0, xav_eq_to_vids/3, xav_eq_canon/4, xav_eq_meet_loop/5, xav_eq_meet/2, xav_impl_kill/3, xav_impl_add/4, xav_impl_get/2, xav_impl_meet/3, xav_impl_idiom_w/4, xav_slot_eq_match_list/2, xav_eqi_sim_loop/8, xav_slot_eq_sim/5, xav_eqi_identity/0, xav_eqi_meet/2, xav_eqi_transfer/4, xav_impl_guard_edge/6, xav_eq_addr_blks/5, xav_eq_has_fx_test_p/3, xav_eq_prop/5, xav_eq_wl/12, xav_eq_seed_roots/2, xav_amir_copy_eq/9, xav_fx_guard_slot/3, xav_fx_guard_edge/6, xav_zero_guard_edge/6, xav_nonnil_guard_edge/5]).
+-export([xav_fp_base_ea/4, xav_fp_mask/1, xav_fp_mask_loop/3, xav_fpm_del_reg/2, xav_fpm_del_mask_loop/3, xav_fpm_del_mask/2, xav_fpm_taint_mask/3, xav_fpm_tc_prov/2, xav_fpm_tc_kind/2, xav_tc_canon/1, xav_tc_canon_fpm/2, xav_fpm_drop_catch_facts/1, xav_tc_prov_add/2, xav_tc_join/2, xav_tc_any_p/3, xav_fpm_tc_taint_mask/3, xav_tc_clean_p/2, xav_tc_load_taint/3, xav_tc_gs_load_prov/2, xav_tc_gs_stack_load_p/2, xav_fpm_add_off/2, xav_step_fpm_core/6, xav_step_fpm/6, xav_fpm_catch_changed/1, xav_fpm_catch_changed_loop/2, xav_fpm_us/1, xav_fpm_us_put/2, xav_fpm_bare_p/1, xav_fpm_hp/1, xav_fpm_hp_put/2, xav_hp_join/2, xav_amir_hp_r12_ok_p/3, xav_amir_hp_step/6, xav_amir_hp_step_call/3, xav_amir_hp_prove_edge/6, xav_amir_mark_hp_edges/5, xav_us_add/4, xav_us_sub/4, xav_us_cut/3, xav_us_hit_p/3, xav_us_first_hit/3, xav_us_drop_below/2, xav_us_union/2, xav_fpm_merge/2, xav_fpm_eq_p/2, xav_flag_p/2, xav_flag_set/2, xav_flag_clr/2, xav_vk_get/2, xav_vk_set/3, xav_vk_rank/1, xav_vk_join1/2, xav_vk_join/2, xav_inst_rw_masks/1, xav_first_bit_loop/2, xav_a64_first_bit/2, xav_is_gc_slot_p/3, xav_align_down_8/1, xav_taint_gc_loop/3, xav_taint_store_loop/5, xav_taint_store_range/3, xav_uninit_range_loop/4, xav_frame_load_kind/4, xav_hi/1, xav_hi_set/2, xav_vsib_width/1, xav_mem_access_info/1, xav_static_data_tag_p/3, xav_rrip_nonfx_lbl_p/1, xav_rt_nonfx_ret_p/1, xav_update_vkind/13, xav_imm_mov_p/3, xav_imul_imm_kind/1, xav_gpr_write_superset/1, xav_vid_kill_mask/4, xav_vid_sim_loop/5, xav_vid_match_mask_loop/5, xav_eq_identity/0, xav_eq_to_vids/3, xav_eq_canon/4, xav_eq_meet_loop/5, xav_eq_meet/2, xav_impl_kill/3, xav_impl_add/4, xav_impl_get/2, xav_impl_meet/3, xav_impl_idiom_w/4, xav_slot_eq_match_list/2, xav_eqi_sim_loop/8, xav_slot_eq_sim/5, xav_eqi_identity/0, xav_eqi_meet/2, xav_eqi_transfer/4, xav_impl_guard_edge/6, xav_eq_addr_blks/5, xav_eq_has_fx_test_p/3, xav_eq_prop/5, xav_eq_wl/12, xav_eq_seed_roots/2, xav_amir_copy_eq/9, xav_fx_guard_slot/3, xav_fx_guard_edge/6, xav_zero_guard_edge/6, xav_nonnil_guard_edge/5, xav_a64_sclo_mark_p/1, xav_a64_xstr_base_len/1, xav_a64_xstr_pay_rem/1, xav_a64_ro_mark_p/1, xav_a64_xstr_step_add/3, xav_a64_ro_load_bounded_p/3, xav_a64_ro_load_ok_p/4, xav_a64_ro_sa_load_ok_p/2, xav_a64_ubnd_alu_val/3, xav_a64_consts_inval_cset/2, xav_a64_build_xstr_lens/3, xav_a64_sa_step_ro_ubnd/6, xav_a64_sa_refine_ro_ubnd/5, xav_a64_sa_spoff_store/12, xav_a64_sa_prune_order/8, xav_a64_sa_imm_before/4, xav_a64_sa_sum_used8/1, xav_a64_sa_sum_eq_p/2, xav_a64_sa_sum_zero_p/1, xav_a64_sa_fp_bfs/4, xav_a64_sa_wl_enq/4, xav_a64_mv_flags_active_p/5, xav_a64_word_bit_overlap_p/4, xav_a64_load_width/1, xav_a64_load_off/1, xav_a64_code_lbl_mark/0, xav_a64_crec_field_ok_p/3, xav_a64_crec_store_ok_p/3, xav_a64_catch_top_src_ok_p/2, xav_a64_crec_install_src_p/2]).
 
 %% Resolve a memory-access base register to its entry_rsp-relative offset (`i64`), `'raw` (unframed rbp or
 %% unknown stack offset), or `nil` when the register is not known to be rbp/rsp-derived (R2-03).
@@ -1491,6 +1491,17 @@ xav_first_bit_loop(Mask, I) ->
         false -> case (not ((Mask band al_wrap((1 bsl (I band 63)))) =:= 0)) of
             true -> I;
             false -> xav_first_bit_loop(Mask, al_wrap((I + 1)))
+        end
+    end.
+
+%% Return the lowest set bit index in `[i, 32)` of 32-bit mask `mask`, or `-1` (for AArch64 32-register/32-slot masks).
+% -spec xav_a64_first_bit(integer(), integer()) -> integer().
+xav_a64_first_bit(Mask, I) ->
+    case (I >= 32) of
+        true -> -1;
+        false -> case (not ((Mask band al_wrap((1 bsl (I band 63)))) =:= 0)) of
+            true -> I;
+            false -> xav_a64_first_bit(Mask, al_wrap((I + 1)))
         end
     end.
 
@@ -3311,6 +3322,1196 @@ xav_nonnil_guard_edge(Imap, S, E, L2b, FallBlk) ->
             end
     end.
 
+%% True when `consts`/`sp-off` value `c` is a static- or heap-closure exact sink marker `[-281474976712023, -281474976711000]`.
+% -spec xav_a64_sclo_mark_p(integer()) -> boolean().
+xav_a64_sclo_mark_p(C) ->
+    ((C =< -281474976711000) andalso (C >= -281474976712023)).
+
+%% Byte length encoded by a bounded `xstr_*` tagged-base marker `[-281474993497215, -281474976720001]`, or -1.
+% -spec xav_a64_xstr_base_len(integer()) -> integer().
+xav_a64_xstr_base_len(C) ->
+    case ((C =< -281474976720001) andalso (C >= -281474993497215)) of
+        true -> al_wrap((-281474976720000 - C));
+        false -> -1
+    end.
+
+%% Remaining readable payload bytes encoded by an `xstr_*` payload marker `[-281475011777215, -281474995000001]`, or -1.
+% -spec xav_a64_xstr_pay_rem(integer()) -> integer().
+xav_a64_xstr_pay_rem(C) ->
+    case ((C =< -281474995000001) andalso (C >= -281475011777215)) of
+        true -> al_wrap((-281474995000000 - C));
+        false -> -1
+    end.
+
+%% True when `v` is a spillable closure, `xba_dfk_*`, or bounded `xstr_*` marker for `4000+off` frame slots.
+% -spec xav_a64_ro_mark_p(integer()) -> boolean().
+xav_a64_ro_mark_p(V) ->
+    case (V =:= -281474976710667) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case xav_a64_sclo_mark_p(V) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    ((xav_a64_xstr_base_len(V) > 0) orelse (xav_a64_xstr_pay_rem(V) > 0))
+            end
+    end.
+
+%% Advance a bounded `xstr_*` base or payload marker `sc` across `(add-i d s k)` or `(add-i12 d s k12)`, returning the new
+%% payload marker `-281474995000000 - rem` when `rem > 0`, else 0.
+% -spec xav_a64_xstr_step_add(atom(), list(), integer()) -> integer().
+xav_a64_xstr_step_add(Op, Ins, Sc) ->
+    Delta = case ((Op =:= 'add-i') andalso al_truthy(fixnump(xav_i3(Ins))) andalso (xav_i3(Ins) >= 0)) of
+        true -> xav_i3(Ins);
+        false -> case ((Op =:= 'add-i12') andalso al_truthy(fixnump(xav_i3(Ins))) andalso (xav_i3(Ins) >= 1)) of
+            true -> al_wrap((4096 * xav_i3(Ins)));
+            false -> -1
+        end
+    end,
+    Blen = xav_a64_xstr_base_len(Sc),
+    Rem0 = xav_a64_xstr_pay_rem(Sc),
+    case (Delta < 0) of
+        true -> 0;
+        false -> case ((Blen > 0) andalso (Delta >= 14)) of
+            true -> Rem = al_wrap((Blen - al_wrap((Delta - 14)))),
+            case (Rem > 0) of
+                true -> al_wrap((-281474995000000 - Rem));
+                false -> 0
+            end;
+            false -> case (Rem0 > 0) of
+                true -> Rem_1 = al_wrap((Rem0 - Delta)),
+                case (Rem_1 > 0) of
+                    true -> al_wrap((-281474995000000 - Rem_1));
+                    false -> 0
+                end;
+                false -> 0
+            end
+        end
+    end.
+
+%% True when load `ins` from base marker `bc` stays strictly within its proven read-only `xba_dfk_*` or `xstr_*` payload
+%% using unsigned index upper-bound `ub0` (low 31 bits = `< ub`, bit 31 = arithmetic-derived flag, `0` = unknown).
+% -spec xav_a64_ro_load_bounded_p(list(), integer(), integer()) -> boolean().
+xav_a64_ro_load_bounded_p(Ins, Bc, Ub0) ->
+    Op = al_car(Ins),
+    Ub = (Ub0 band 2147483647),
+    case ((Op =:= 'ldur-d') orelse (Op =:= 'ldr-d')) of
+        true -> Off = xav_i3(Ins),
+        Blen = xav_a64_xstr_base_len(Bc),
+        Rem = xav_a64_xstr_pay_rem(Bc),
+        case al_truthy(fixnump(Off)) of
+            true ->
+                (((Off =:= 0) andalso (Bc =:= -281474976710667)) orelse
+                    ((Blen > 0) andalso (Off >= 14) andalso (al_wrap((Off - 6)) =< Blen)) orelse
+                    ((Rem > 0) andalso (Off >= 0) andalso (al_wrap((Off + 8)) =< Rem)));
+            false -> nil
+        end;
+        false -> case ((Op =:= 'ldr-rd') orelse
+            (Op =:= 'ldr-rb') orelse
+            (Op =:= 'ldr-rx') orelse
+            (Op =:= 'ldr-rw') orelse
+            (Op =:= 'ldr-rh')) of
+            true -> Rem_1 = xav_a64_xstr_pay_rem(Bc),
+            Sh = xav_i4(Ins),
+            W = case Op of
+                AlCase_1 when AlCase_1 =:= 'ldr-rd'; AlCase_1 =:= 'ldr-rx' -> 8;
+                'ldr-rw' -> 4;
+                'ldr-rh' -> 2;
+                _ -> 1
+            end,
+            case (Rem_1 > 0) of
+                true ->
+                    case (Ub > 0) of
+                        true ->
+                            case al_truthy(fixnump(Sh)) of
+                                true ->
+                                    case (Sh =:= 0) of
+                                        true -> (al_wrap((al_wrap((Ub - 1)) + W)) =< Rem_1);
+                                        false -> case (Sh =:= 1) of
+                                            true -> (al_wrap((Ub * W)) =< Rem_1);
+                                            false -> nil
+                                        end
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+            false -> nil
+        end
+    end.
+
+%% Main-pass bounded read-only literal check reading index upper bound from `(ubnds, um)`.
+% -spec xav_a64_ro_load_ok_p(list(), integer(), xai_int_int_map(), integer()) -> boolean().
+xav_a64_ro_load_ok_p(Ins, Bc, Ubnds, Um) ->
+    case (Bc >= -281474976710666) of
+        true -> nil;
+        false ->
+            Op = al_car(Ins),
+            Ub = case ((Op =:= 'ldr-rd') orelse
+                (Op =:= 'ldr-rb') orelse
+                (Op =:= 'ldr-rx') orelse
+                (Op =:= 'ldr-rw') orelse
+                (Op =:= 'ldr-rh')) of
+                true ->
+                    Di = xav_i3(Ins),
+                    case (al_truthy(fixnump(Di)) andalso
+                        (Di >= 0) andalso
+                        (Di < 31) andalso
+                        (not ((Um band xav_bit(Di)) =:= 0))) of
+                        true -> maps:get(Di, Ubnds, nil);
+                        false -> 0
+                    end;
+                false -> 0
+            end,
+            xav_a64_ro_load_bounded_p(Ins, Bc, Ub)
+    end.
+
+%% Summary-pass bounded read-only literal check reading base marker `300+b` and upper bound `500+di` from `sp-off`.
+% -spec xav_a64_ro_sa_load_ok_p(list(), any()) -> boolean().
+xav_a64_ro_sa_load_ok_p(Ins, SpOff) ->
+    case (SpOff =:= nil orelse SpOff =:= []) of
+        true -> nil;
+        false ->
+            Op = al_car(Ins),
+            B = xav_i2(Ins),
+            Bc = case al_truthy(fixnump(B)) of
+                true -> al_map_get_or(SpOff, al_wrap((300 + B)), 0);
+                false -> 0
+            end,
+            case (Bc >= -281474976710666) of
+                true -> nil;
+                false ->
+                    Ub = case ((Op =:= 'ldr-rd') orelse
+                        (Op =:= 'ldr-rb') orelse
+                        (Op =:= 'ldr-rx') orelse
+                        (Op =:= 'ldr-rw') orelse
+                        (Op =:= 'ldr-rh')) of
+                        true ->
+                            Di = xav_i3(Ins),
+                            case al_truthy(fixnump(Di)) of
+                                true -> al_map_get_or(SpOff, al_wrap((500 + Di)), 0);
+                                false -> 0
+                            end;
+                        false -> 0
+                    end,
+                    xav_a64_ro_load_bounded_p(Ins, Bc, Ub)
+            end
+    end.
+
+%% Compute the exact strict unsigned upper bound (`> 0`, or `0` if unknown; bit 31 flags growing arithmetic-derived bounds
+%% so loop merges widen immediately in 1 iteration) of `and-bm`, `ubfm`, `sbfm`, or `add-i` from source bound `sub0`.
+% -spec xav_a64_ubnd_alu_val(atom(), list(), integer()) -> integer().
+xav_a64_ubnd_alu_val(Op, Ins, Sub0) ->
+    Sub = (Sub0 band 2147483647),
+    Hi = (Sub0 band 2147483648),
+    case Op of
+        'and-bm' -> Immr = xav_i3(Ins),
+        Imms = xav_i4(Ins),
+        case ((Immr =:= 0) andalso (Imms >= 0) andalso (Imms =< 30)) of
+            true -> al_wrap((1 bsl (al_wrap((Imms + 1)) band 63)));
+            false -> case ((Immr > 0) andalso
+                (Immr < 64) andalso
+                (Imms >= 0) andalso
+                (Imms < Immr) andalso
+                (al_wrap((al_wrap((64 - Immr)) + al_wrap((Imms + 1)))) =< 31)) of
+                true -> al_wrap((al_wrap((al_wrap((al_wrap((1 bsl (al_wrap((Imms + 1)) band 63))) - 1)) bsl (al_wrap((64 - Immr)) band 63))) + 1));
+                false -> 0
+            end
+        end;
+        ubfm -> Immr_1 = xav_i3(Ins),
+        Imms_1 = xav_i4(Ins),
+        case ((Imms_1 =:= 63) andalso (Immr_1 >= 33)) of
+            true -> al_wrap((1 bsl (al_wrap((64 - Immr_1)) band 63)));
+            false -> case ((Imms_1 >= Immr_1) andalso (al_wrap((Imms_1 - Immr_1)) =< 30)) of
+                true -> al_wrap((1 bsl (al_wrap((al_wrap((Imms_1 - Immr_1)) + 1)) band 63)));
+                false -> case ((Sub > 0) andalso
+                    (Immr_1 =:= al_wrap((Imms_1 + 1))) andalso
+                    (Immr_1 >= 34) andalso
+                    (Immr_1 =< 63)) of
+                    true -> Sh = al_wrap((64 - Immr_1)),
+                    Mx = al_wrap((Sub - 1)),
+                    case (Mx =< (2147483646 bsr (Sh band 63))) of
+                        true -> (2147483648 bor al_wrap((al_wrap((Mx bsl (Sh band 63))) + 1)));
+                        false -> 0
+                    end;
+                    false -> 0
+                end
+            end
+        end;
+        sbfm -> Immr_2 = xav_i3(Ins),
+        Imms_2 = xav_i4(Ins),
+        case ((Sub > 0) andalso (Imms_2 =:= 63) andalso (Immr_2 >= 1) andalso (Immr_2 =< 31)) of
+            true -> (Hi bor al_wrap(((al_wrap((Sub - 1)) bsr (Immr_2 band 63)) + 1)));
+            false -> 0
+        end;
+        'add-i' -> K = xav_i3(Ins),
+        case ((Sub > 0) andalso
+            al_truthy(fixnump(K)) andalso
+            (K >= 0) andalso
+            (K =< al_wrap((2147483647 - Sub)))) of
+            true -> (2147483648 bor al_wrap((Sub + K)));
+            false -> 0
+        end;
+        _ -> 0
+    end.
+
+%% Drop tracked `cset` unsigned-bound keys `5000+d` from `consts` when `wmask` writes `d` or source `r` (O(1) skip via `5030`).
+% -spec xav_a64_consts_inval_cset(xai_int_int_map(), integer()) -> xai_int_int_map().
+xav_a64_consts_inval_cset(Consts, Wmask) ->
+    case ((Wmask =:= 0) orelse (not maps:is_key(5030, Consts))) of
+        true -> Consts;
+        false ->
+            C1 = al_map_fold(fun(M, K, V) -> case ((K >= 5000) andalso
+        (K < 5030) andalso
+        (not ((Wmask band (xav_bit(al_wrap((K - 5000))) bor xav_bit(((V bsr 12) band 31)))) =:= 0))) of
+        true -> maps:remove(K, M);
+        false -> M
+    end end, Consts, Consts),
+            case al_truthy(al_map_fold(fun(A, K_1, _V) -> case A of
+                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                    _ ->
+                        ((K_1 >= 5000) andalso (K_1 < 5030))
+                end end, nil, C1)) of
+                true -> C1;
+                false -> maps:remove(5030, C1)
+            end
+    end.
+
+%% Extract `(data NAME kind payload)` byte lengths and `(func NAME ...)` forms from AIR-L module `lmod`.
+% local
+% -spec xav_a64_lmod_data_fns(list(), xai_str_int_map(), map()) -> {xai_str_int_map(), map()}.
+xav_a64_lmod_data_fns(Items, Dmap, Fmap) ->
+    case (Items =:= nil orelse Items =:= []) of
+        true -> {values, Dmap, Fmap};
+        false ->
+            It = al_car(Items),
+            H = case (is_list(It) andalso It =/= []) of
+                true -> xav_air_id(al_car(It));
+                false -> ""
+            end,
+            case ((H =:= "data") andalso (xav_list_len(It) >= 4)) of
+                true -> Dn = xav_air_id(al_nth(1, It)),
+                Dk = xav_air_id(al_nth(2, It)),
+                P = al_nth(3, It),
+                Bl = case ((Dk =:= "string") orelse (Dk =:= "bytes")) of
+                    true ->
+                        case is_list(P) of
+                            true -> al_len(P);
+                            false -> case (is_tuple(P) andalso element(1, P) =:= al_vec) of
+                                true -> al_len(P);
+                                false -> case (is_list(P) andalso P =/= []) of
+                                    true -> xav_list_len(P);
+                                    false -> -1
+                                end
+                            end
+                        end;
+                    false -> -1
+                end,
+                xav_a64_lmod_data_fns(
+                    al_cdr(Items),
+                    case (Bl >= 0) of
+                        true -> al_put(Dmap, Dn, Bl);
+                        false -> Dmap
+                    end,
+                    Fmap
+                );
+                false -> case ((H =:= "func") andalso al_pairp(al_cdr(It))) of
+                    true -> xav_a64_lmod_data_fns(al_cdr(Items), Dmap, al_put(Fmap, xav_air_id(al_nth(1, It)), It));
+                    false -> xav_a64_lmod_data_fns(al_cdr(Items), Dmap, Fmap)
+                end
+            end
+    end.
+
+%% Extract `(data DNAME)` name from an AIR-L `(= _ (h.const/l.const (data DNAME)) ...)` form, or "".
+% local
+% -spec xav_a64_air_const_data_nm(any()) -> string().
+xav_a64_air_const_data_nm(Ains) ->
+    case ((is_list(Ains) andalso Ains =/= []) andalso
+        (xav_air_id(al_car(Ains)) =:= "=") andalso
+        al_pairp(al_cdr(al_cdr(Ains)))) of
+        true ->
+            Rhs = al_nth(2, Ains),
+            case ((is_list(Rhs) andalso Rhs =/= []) andalso
+                ((xav_air_id(al_car(Rhs)) =:= "h.const") orelse (xav_air_id(al_car(Rhs)) =:= "l.const")) andalso
+                al_pairp(al_cdr(Rhs)) andalso
+                al_pairp(al_nth(1, Rhs)) andalso
+                (xav_air_id(al_car(al_nth(1, Rhs))) =:= "data") andalso
+                al_pairp(al_cdr(al_nth(1, Rhs)))) of
+                true -> xav_air_id(al_nth(1, al_nth(1, Rhs)));
+                false -> ""
+            end;
+        false -> ""
+    end.
+
+%% Build a vector of per-block instruction vectors for raw AIR-L `(func ...)` form `afn`.
+% local
+% -spec xav_a64_air_fn_bvecs(any()) -> list().
+xav_a64_air_fn_bvecs(Afn) ->
+    B0 = case ((is_list(Afn) andalso Afn =/= []) andalso (xav_list_len(Afn) >= 5)) of
+        true -> al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(Afn)))));
+        false -> nil
+    end,
+    Blks = case ((is_list(B0) andalso B0 =/= []) andalso
+        al_pairp(al_car(B0)) andalso
+        (xav_air_id(al_car(al_car(B0))) =:= "attrs")) of
+        true -> al_cdr(B0);
+        false -> B0
+    end,
+    al_apply(vec, lists:reverse(xav_list_fold(
+    fun(Acc, Bf) -> case ((is_list(Bf) andalso Bf =/= []) andalso
+            (xav_air_id(al_car(Bf)) =:= "block") andalso
+            (xav_list_len(Bf) >= 3)) of
+            true ->
+                I0 = al_cdr(al_cdr(al_cdr(Bf))),
+                Is = case ((is_list(I0) andalso I0 =/= []) andalso
+                    al_pairp(al_car(I0)) andalso
+                    (xav_air_id(al_car(al_car(I0))) =:= "attrs")) of
+                    true -> al_cdr(I0);
+                    false -> I0
+                end,
+                al_cons(al_apply(vec, Is), Acc);
+            false -> Acc
+        end end,
+    nil,
+    Blks
+))).
+
+%% Locate the `(bid aidx path lo hi)` entry in `entries` covering MIR index `idx`, returning `(cons bid aidx)` or nil.
+% local
+% -spec xav_a64_imap_find(list(), integer()) -> any().
+xav_a64_imap_find(Entries, Idx) ->
+    case (Entries =:= nil orelse Entries =:= []) of
+        true -> nil;
+        false ->
+            E = al_car(Entries),
+            case ((is_list(E) andalso E =/= []) andalso
+                (xav_list_len(E) >= 5) andalso
+                al_truthy(fixnump(al_nth(3, E))) andalso
+                al_truthy(fixnump(al_nth(4, E))) andalso
+                (al_nth(3, E) =< Idx) andalso
+                (Idx < al_nth(4, E))) of
+                true -> al_cons(al_nth(0, E), al_nth(1, E));
+                false -> xav_a64_imap_find(al_cdr(Entries), Idx)
+            end
+    end.
+
+%% Scan MIR `insts` of one `ro-set` function, binding each `(adr-lbl-add _ "xstr_*" 2)` via `imap` + AIR `bvecs` to its
+%% exact `(data ...)` byte length in `xlens` (recording `-1` on any missing or conflicting length to fail closed).
+% local
+% -spec xav_a64_scan_xstr_fn(list(), integer(), list(), list(), xai_str_int_map(), xai_str_int_map()) -> xai_str_int_map().
+xav_a64_scan_xstr_fn(Insts, Idx, Entries, Bvecs, Dmap, Xlens) ->
+    case (Insts =:= nil orelse Insts =:= []) of
+        true -> Xlens;
+        false ->
+            Ins = al_car(Insts),
+            case ((is_list(Ins) andalso Ins =/= []) andalso
+                (al_car(Ins) =:= 'adr-lbl-add') andalso
+                (xav_i3(Ins) =:= 2) andalso
+                is_list(xav_i2(Ins)) andalso
+                al_truthy(xav_amir_user_ns_p(xav_i2(Ins), "xstr_"))) of
+                true ->
+                    Lbl = xav_i2(Ins),
+                    Loc = xav_a64_imap_find(Entries, Idx),
+                    Bl = case ((is_list(Loc) andalso Loc =/= []) andalso
+                        al_truthy(fixnump(al_car(Loc))) andalso
+                        al_truthy(fixnump(al_cdr(Loc))) andalso
+                        (al_car(Loc) >= 0) andalso
+                        (al_car(Loc) < al_len(Bvecs))) of
+                        true ->
+                            Iv = al_at(Bvecs, al_car(Loc)),
+                            case ((al_cdr(Loc) >= 0) andalso (al_cdr(Loc) < al_len(Iv))) of
+                                true ->
+                                    Dn = xav_a64_air_const_data_nm(al_at(Iv, al_cdr(Loc))),
+                                    case (Dn =:= "") of
+                                        true -> -1;
+                                        false -> al_map_get_or(Dmap, Dn, -1)
+                                    end;
+                                false -> -1
+                            end;
+                        false -> -1
+                    end,
+                    Nv = case (Bl < 0) of
+                        true -> -1;
+                        false -> case maps:is_key(Lbl, Xlens) of
+                            true -> case (maps:get(Lbl, Xlens, nil) =:= Bl) of
+                                true -> Bl;
+                                false -> -1
+                            end;
+                            false -> Bl
+                        end
+                    end,
+                    xav_a64_scan_xstr_fn(
+                        al_cdr(Insts),
+                        al_wrap((Idx + 1)),
+                        Entries,
+                        Bvecs,
+                        Dmap,
+                        al_put(Xlens, Lbl, Nv)
+                    );
+                false -> xav_a64_scan_xstr_fn(al_cdr(Insts), al_wrap((Idx + 1)), Entries, Bvecs, Dmap, Xlens)
+            end
+    end.
+
+%% True when MIR instruction list `insts` contains both `(adr-lbl-add _ "xstr_*" 2)` and a potential offset/payload access.
+% local
+% -spec xav_a64_insts_has_xstr_p(list(), integer()) -> boolean().
+xav_a64_insts_has_xstr_p(Insts, Fl) ->
+    case (Fl =:= 3) of
+        true -> true;
+        false -> case (Insts =:= nil orelse Insts =:= []) of
+            true -> nil;
+            false -> Ins = al_car(Insts),
+            Op = case (is_list(Ins) andalso Ins =/= []) of
+                true -> al_car(Ins);
+                false -> nil
+            end,
+            F1 = case ((Op =:= 'adr-lbl-add') andalso
+                (xav_i3(Ins) =:= 2) andalso
+                is_list(xav_i2(Ins)) andalso
+                al_truthy(xav_amir_user_ns_p(xav_i2(Ins), "xstr_"))) of
+                true -> (Fl bor 1);
+                false -> case (((Op =:= 'add-i') andalso al_truthy(fixnump(xav_i3(Ins))) andalso (xav_i3(Ins) >= 14)) orelse
+                    (Op =:= 'add-i12') orelse
+                    (((Op =:= 'ldur-d') orelse (Op =:= 'ldr-d')) andalso
+                        al_truthy(fixnump(xav_i3(Ins))) andalso
+                        (xav_i3(Ins) >= 14))) of
+                    true -> (Fl bor 2);
+                    false -> Fl
+                end
+            end,
+            xav_a64_insts_has_xstr_p(al_cdr(Insts), F1)
+        end
+    end.
+
+%% Walk `mir-fns` for `ro-set` functions, populating `xstr_* -> byte_len` from `-v2` `imap` + `lmod` `(data ...)`.
+% local
+% -spec xav_a64_xstr_lens_loop(list(), xai_str_set(), xai_str_int_map(), map(), xai_str_int_map()) -> xai_str_int_map().
+xav_a64_xstr_lens_loop(Fents, RoSet, Dmap, Fmap, Xlens) ->
+    case (Fents =:= nil orelse Fents =:= []) of
+        true -> Xlens;
+        false ->
+            Fe = al_car(Fents),
+            Nm = case ((is_list(Fe) andalso Fe =/= []) andalso is_list(al_nth(0, Fe))) of
+                true -> al_nth(0, Fe);
+                false -> ""
+            end,
+            case ((Nm =:= "") orelse
+                (not maps:is_key(Nm, RoSet)) orelse
+                (not (xav_list_len(Fe) =:= 7)) orelse
+                (not al_pairp(al_nth(4, Fe))) orelse
+                (not al_truthy(xav_a64_insts_has_xstr_p(al_nth(4, Fe), 0)))) of
+                true -> xav_a64_xstr_lens_loop(al_cdr(Fents), RoSet, Dmap, Fmap, Xlens);
+                false ->
+                    Ev = al_nth(6, Fe),
+                    Sec = case ((is_list(Ev) andalso Ev =/= []) andalso
+                        al_pairp(al_cdr(Ev)) andalso
+                        al_pairp(al_cdr(al_cdr(Ev)))) of
+                        true ->
+                            xav_list_fold(
+                                fun(Acc, X) -> case ((Acc =:= nil orelse Acc =:= []) andalso
+                                        (is_list(X) andalso X =/= []) andalso
+                                        (xav_air_id(al_car(X)) =:= "csp-v1")) of
+                                        true -> X;
+                                        false -> Acc
+                                    end end,
+                                nil,
+                                al_cdr(al_cdr(Ev))
+                            );
+                        false -> nil
+                    end,
+                    Im = case ((is_list(Sec) andalso Sec =/= []) andalso (xav_list_len(Sec) >= 4)) of
+                        true -> al_nth(3, Sec);
+                        false -> nil
+                    end,
+                    Fnf = case ((is_list(Im) andalso Im =/= []) andalso al_pairp(al_cdr(Im))) of
+                        true -> al_nth(1, Im);
+                        false -> nil
+                    end,
+                    Afn = case ((is_list(Fnf) andalso Fnf =/= []) andalso
+                        (xav_air_id(al_car(Fnf)) =:= "fn") andalso
+                        al_pairp(al_cdr(Fnf))) of
+                        true -> al_map_get_or(Fmap, xav_air_id(al_nth(1, Fnf)), nil);
+                        false -> nil
+                    end,
+                    case (Afn =:= nil orelse Afn =:= []) of
+                        true -> xav_a64_xstr_lens_loop(al_cdr(Fents), RoSet, Dmap, Fmap, Xlens);
+                        false ->
+                            xav_a64_xstr_lens_loop(
+                                al_cdr(Fents),
+                                RoSet,
+                                Dmap,
+                                Fmap,
+                                xav_a64_scan_xstr_fn(al_nth(4, Fe), 0, al_cdr(al_cdr(Im)), xav_a64_air_fn_bvecs(Afn), Dmap, Xlens)
+                            )
+                    end
+            end
+    end.
+
+%% Build `xstr_* -> byte_len` map from AIR-L module `lmod` and `-v2` `imap` evidence (empty map when `lmod` is absent,
+%% so literal exemptions fail closed without AIR data).
+% -spec xav_a64_build_xstr_lens(list(), any(), xai_str_set()) -> xai_str_int_map().
+xav_a64_build_xstr_lens(MirFns, Lmod, RoSet) ->
+    case ((Lmod =:= nil orelse Lmod =:= []) orelse
+        (not (is_list(Lmod) andalso Lmod =/= [])) orelse
+        (not al_pairp(al_cdr(Lmod))) orelse
+        (al_len(RoSet) =:= 0)) of
+        true -> #{};
+        false ->
+            {values, Dmap, Fmap} = xav_a64_lmod_data_fns(al_cdr(al_cdr(Lmod)), #{}, #{}),
+            case (al_len(Dmap) =:= 0) of
+                true -> #{};
+                false -> xav_a64_xstr_lens_loop(MirFns, RoSet, Dmap, Fmap, #{})
+            end
+    end.
+
+%% Update `sp-off` summary upper bounds `500+d` and `cset` flag-bound `5000` for an `is-ro` function, reading source
+%% bounds from pre-write `old-so` and writing into post-delete `new-so`.
+% -spec xav_a64_sa_step_ro_ubnd(atom(), list(), list(), integer(), any(), any()) -> any().
+xav_a64_sa_step_ro_ubnd(Op, Ins, Imap, I, OldSo, NewSo) ->
+    D = case (al_pairp(al_cdr(Ins)) andalso al_truthy(fixnump(xav_i1(Ins)))) of
+        true -> xav_i1(Ins);
+        false -> -1
+    end,
+    case ((D < 0) orelse (D >= 30)) of
+        true -> NewSo;
+        false ->
+            case Op of
+                movz -> case (xav_i3(Ins) =:= 0) of
+                    true ->
+                        al_put(case (NewSo =:= nil orelse NewSo =:= []) of
+    true -> #{};
+    false -> NewSo
+end, al_wrap((500 + D)), al_wrap((xav_i2(Ins) + 1)));
+                    false -> NewSo
+                end;
+                'mov-rr' -> Sr = xav_i2(Ins),
+                case ((not (OldSo =:= nil orelse OldSo =:= [])) andalso
+                    al_truthy(fixnump(Sr)) andalso
+                    (Sr >= 0) andalso
+                    (Sr < 30) andalso
+                    maps:is_key(al_wrap((500 + Sr)), OldSo)) of
+                    true ->
+                        al_put(case (NewSo =:= nil orelse NewSo =:= []) of
+    true -> #{};
+    false -> NewSo
+end, al_wrap((500 + D)), maps:get(al_wrap((500 + Sr)), OldSo, nil));
+                    false -> NewSo
+                end;
+                AlCase_1 when AlCase_1 =:= 'and-bm'; AlCase_1 =:= ubfm; AlCase_1 =:= sbfm; AlCase_1 =:= 'add-i' -> Sr_1 = xav_i2(Ins),
+                Sub = case ((not (OldSo =:= nil orelse OldSo =:= [])) andalso
+                    al_truthy(fixnump(Sr_1)) andalso
+                    (Sr_1 >= 0) andalso
+                    (Sr_1 < 30)) of
+                    true -> al_map_get_or(OldSo, al_wrap((500 + Sr_1)), 0);
+                    false -> 0
+                end,
+                Ub = xav_a64_ubnd_alu_val(Op, Ins, Sub),
+                case (Ub > 0) of
+                    true ->
+                        al_put(case (NewSo =:= nil orelse NewSo =:= []) of
+    true -> #{};
+    false -> NewSo
+end, al_wrap((500 + D)), Ub);
+                    false -> NewSo
+                end;
+                AlCase_2 when AlCase_2 =:= 'ldr-b'; AlCase_2 =:= 'ldur-b'; AlCase_2 =:= 'ldr-rb' -> al_put(case (NewSo =:= nil orelse NewSo =:= []) of
+    true -> #{};
+    false -> NewSo
+end, al_wrap((500 + D)), 256);
+                AlCase_3 when AlCase_3 =:= 'ldr-h'; AlCase_3 =:= 'ldur-h'; AlCase_3 =:= 'ldr-rh' -> al_put(case (NewSo =:= nil orelse NewSo =:= []) of
+    true -> #{};
+    false -> NewSo
+end, al_wrap((500 + D)), 65536);
+                cset -> S1 = al_put(case (NewSo =:= nil orelse NewSo =:= []) of
+    true -> #{};
+    false -> NewSo
+end, al_wrap((500 + D)), 2),
+                Cc = xav_i2(Ins),
+                case (((Cc =:= "cc") orelse (Cc =:= "lo") orelse (Cc =:= "b")) andalso (I > 0)) of
+                    true ->
+                        P1 = al_at(Imap, al_wrap((I - 1))),
+                        case ((al_car(P1) =:= 'cmp-i') andalso
+                            al_truthy(fixnump(xav_i1(P1))) andalso
+                            (xav_i1(P1) >= 0) andalso
+                            (xav_i1(P1) < 30) andalso
+                            (not (xav_i1(P1) =:= D)) andalso
+                            al_truthy(fixnump(xav_i2(P1))) andalso
+                            (xav_i2(P1) >= 1) andalso
+                            (xav_i2(P1) < 4096)) of
+                            true -> al_put(al_put(S1, al_wrap((5000 + D)), (al_wrap((xav_i1(P1) bsl 12)) bor xav_i2(P1))), 5030, 1);
+                            false -> S1
+                        end;
+                    false -> S1
+                end;
+                _ -> NewSo
+            end
+    end.
+
+%% Refine `sp-off[500+r]` upper bound on the outgoing edge of `bcond` (including `(add-i t r c) (cmp-i t k)` when `r`
+%% already has a non-wrapping bound) or `cbz` (via `5000+d`) for an `is-ro` summary function.
+% -spec xav_a64_sa_refine_ro_ubnd(list(), list(), integer(), integer(), boolean()) -> list().
+xav_a64_sa_refine_ro_ubnd(Sv, Imap, S, I0, Taken) ->
+    Ins0 = al_at(Imap, I0),
+    Op0 = al_car(Ins0),
+    So = al_at(Sv, 15),
+    case ((Op0 =:= cbz) andalso
+        (not al_truthy(Taken)) andalso
+        (not (So =:= nil orelse So =:= [])) andalso
+        maps:is_key(al_wrap((5000 + xav_i1(Ins0))), So)) of
+        true -> Pv = maps:get(al_wrap((5000 + xav_i1(Ins0))), So, nil),
+        Sr = ((Pv bsr 12) band 31),
+        K = (Pv band 4095),
+        Ov = al_map_get_or(So, al_wrap((500 + Sr)), 0),
+        case ((Ov > 0) andalso ((Ov band 2147483647) =< K)) of
+            true -> Sv;
+            false -> al_put(Sv, 15, al_put(So, al_wrap((500 + Sr)), K))
+        end;
+        false -> case ((Op0 =:= bcond) andalso (I0 >= al_wrap((S + 1)))) of
+            true -> P1 = al_at(Imap, al_wrap((I0 - 1))),
+            Cc = xav_i1(Ins0),
+            case ((al_car(P1) =:= 'cmp-i') andalso
+                al_truthy(fixnump(xav_i1(P1))) andalso
+                (xav_i1(P1) >= 0) andalso
+                (xav_i1(P1) < 30) andalso
+                al_truthy(fixnump(xav_i2(P1)))) of
+                true ->
+                    R = xav_i1(P1),
+                    K_1 = xav_i2(P1),
+                    Nb = case ((not al_truthy(Taken)) andalso
+                        ((Cc =:= "cs") orelse (Cc =:= "hs") orelse (Cc =:= "ae")) andalso
+                        (K_1 >= 1)) of
+                        true -> K_1;
+                        false -> case ((not al_truthy(Taken)) andalso ((Cc =:= "hi") orelse (Cc =:= "a")) andalso (K_1 >= 0)) of
+                            true -> al_wrap((K_1 + 1));
+                            false -> case (al_truthy(Taken) andalso
+                                ((Cc =:= "cc") orelse (Cc =:= "lo") orelse (Cc =:= "b")) andalso
+                                (K_1 >= 1)) of
+                                true -> K_1;
+                                false -> case (al_truthy(Taken) andalso ((Cc =:= "ls") orelse (Cc =:= "be")) andalso (K_1 >= 0)) of
+                                    true -> al_wrap((K_1 + 1));
+                                    false -> 0
+                                end
+                            end
+                        end
+                    end,
+                    case (Nb =< 0) of
+                        true -> Sv;
+                        false ->
+                            Ov_1 = case (So =:= nil orelse So =:= []) of
+                                true -> 0;
+                                false -> al_map_get_or(So, al_wrap((500 + R)), 0)
+                            end,
+                            So1 = case ((Ov_1 > 0) andalso ((Ov_1 band 2147483647) =< Nb)) of
+                                true -> So;
+                                false ->
+                                    al_put(case (So =:= nil orelse So =:= []) of
+    true -> #{};
+    false -> So
+end, al_wrap((500 + R)), Nb)
+                            end,
+                            So2 = case (I0 >= al_wrap((S + 2))) of
+                                true ->
+                                    P2 = al_at(Imap, al_wrap((I0 - 2))),
+                                    case ((al_car(P2) =:= 'add-i') andalso
+                                        (xav_i1(P2) =:= R) andalso
+                                        al_truthy(fixnump(xav_i2(P2))) andalso
+                                        (xav_i2(P2) >= 0) andalso
+                                        (xav_i2(P2) < 30) andalso
+                                        (not (xav_i2(P2) =:= R)) andalso
+                                        al_truthy(fixnump(xav_i3(P2))) andalso
+                                        (xav_i3(P2) >= 1) andalso
+                                        (xav_i3(P2) < Nb)) of
+                                        true ->
+                                            Sr_1 = xav_i2(P2),
+                                            C = xav_i3(P2),
+                                            Sub = case (So =:= nil orelse So =:= []) of
+                                                true -> 0;
+                                                false -> (al_map_get_or(So, al_wrap((500 + Sr_1)), 0) band 2147483647)
+                                            end,
+                                            Nb2 = al_wrap((Nb - C)),
+                                            case ((Sub > 0) andalso (Nb2 < Sub)) of
+                                                true -> al_put(So1, al_wrap((500 + Sr_1)), Nb2);
+                                                false -> So1
+                                            end;
+                                        false -> So1
+                                    end;
+                                false -> So1
+                            end,
+                            case (So2 =:= So) of
+                                true -> Sv;
+                                false -> al_put(Sv, 15, So2)
+                            end
+                    end;
+                false -> Sv
+            end;
+            false -> Sv
+        end
+    end.
+
+%% Update `sp-off` across a store instruction `ins`: drop overwritten `x29` alias slots and `4000+off` markers across any
+%% overlapping store (via `x29`, `sp`, known alias, or unknown frame alias), and track/invalidate key `380` and `4000+off`.
+% -spec xav_a64_sa_spoff_store(atom(), list(), integer(), any(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer()) -> any().
+xav_a64_sa_spoff_store(Op, Ins, SpRel, SpOff, Spm, Tcm, P0, P1, P2, P3, P4, P5) ->
+    So1a = case (SpOff =:= nil orelse SpOff =:= []) of
+        true -> nil;
+        false ->
+            {values, IsSt, B, Lo, Hi} = xav_a64_store_span(Ins),
+            case (not al_truthy(IsSt)) of
+                true -> SpOff;
+                false -> case (B =:= 29) of
+                    true -> xav_a64_spoff_inval_slot(SpOff, Lo, Hi, nil);
+                    false -> case ((B =:= 31) andalso (SpRel =< 0)) of
+                        true -> xav_a64_spoff_inval_slot(SpOff, al_wrap((SpRel + Lo)), al_wrap((SpRel + Hi)), nil);
+                        false -> case ((B >= 0) andalso (B < 30) andalso maps:is_key(B, SpOff)) of
+                            true -> Xo = maps:get(B, SpOff, nil),
+                            xav_a64_spoff_inval_slot(SpOff, al_wrap((Xo + Lo)), al_wrap((Xo + Hi)), nil);
+                            false -> case ((B =:= 31) orelse ((B >= 0) andalso (B < 30) andalso (not ((Spm band xav_bit(B)) =:= 0)))) of
+                                true -> xav_a64_spoff_inval_slot(SpOff, 0, 0, true);
+                                false -> SpOff
+                            end
+                        end
+                    end
+                end
+            end
+    end,
+    So1b = case (((Op =:= 'stur-x') orelse (Op =:= 'str-x')) andalso
+        (xav_i2(Ins) =:= 29) andalso
+        (xav_i3(Ins) < 0) andalso
+        al_truthy(fixnump(xav_i1(Ins))) andalso
+        al_truthy(xav_a64_tcm_nt5_p(Tcm, xav_i1(Ins))) andalso
+        (not ((xav_a64_p_get(xav_i1(Ins), P0, P1, P2, P3, P4, P5) band 1024) =:= 0))) of
+        true -> al_put(case (So1a =:= nil orelse So1a =:= []) of
+    true -> #{};
+    false -> So1a
+end, 380, xav_i3(Ins));
+        false -> case ((Op =:= 'stp-off') andalso
+            (xav_i3(Ins) =:= 29) andalso
+            al_truthy(fixnump(xav_i4(Ins))) andalso
+            (xav_i4(Ins) < 0)) of
+            true -> xav_a64_sa_generic_spoff(Op, Ins, So1a, Tcm, P0, P1, P2, P3, P4, P5);
+            false -> case ((not (So1a =:= nil orelse So1a =:= [])) andalso
+                maps:is_key(380, So1a) andalso
+                al_truthy(begin
+                    {values, IsSt_1, B_1, Lo_1, Hi_1} = xav_a64_store_span(Ins),
+                    case al_truthy(IsSt_1) of
+                        true ->
+                            ((B_1 =:= 29) andalso
+                                (Lo_1 < al_wrap((maps:get(380, So1a, nil) + 8))) andalso
+                                (Hi_1 > maps:get(380, So1a, nil)));
+                        false -> nil
+                    end
+                end)) of
+                true -> maps:remove(380, So1a);
+                false -> So1a
+            end
+        end
+    end,
+    case (((Op =:= 'stur-x') orelse (Op =:= 'str-x')) andalso
+        (xav_i2(Ins) =:= 29) andalso
+        (xav_i3(Ins) < 0) andalso
+        (xav_i3(Ins) >= -1000) andalso
+        al_truthy(fixnump(xav_i1(Ins))) andalso
+        (not (SpOff =:= nil orelse SpOff =:= []))) of
+        true -> K = al_wrap((4000 + xav_i3(Ins))),
+        V = al_map_get_or(SpOff, al_wrap((300 + xav_i1(Ins))), 0),
+        case al_truthy(xav_a64_ro_mark_p(V)) of
+            true -> al_put(al_put(case (So1b =:= nil orelse So1b =:= []) of
+    true -> #{};
+    false -> So1b
+end, K, V), 4000, 1);
+            false -> case ((not (So1b =:= nil orelse So1b =:= [])) andalso maps:is_key(K, So1b)) of
+                true -> maps:remove(K, So1b);
+                false -> So1b
+            end
+        end;
+        false -> case ((Op =:= 'stp-off') andalso
+            (xav_i3(Ins) =:= 29) andalso
+            al_truthy(fixnump(xav_i4(Ins))) andalso
+            (xav_i4(Ins) < 0) andalso
+            (xav_i4(Ins) >= -125) andalso
+            (not (SpOff =:= nil orelse SpOff =:= []))) of
+            true -> O1 = al_wrap((8 * xav_i4(Ins))),
+            O2 = al_wrap((O1 + 8)),
+            K1 = al_wrap((4000 + O1)),
+            K2 = al_wrap((4000 + O2)),
+            R1 = xav_i1(Ins),
+            R2 = xav_i2(Ins),
+            V1 = case al_truthy(fixnump(R1)) of
+                true -> al_map_get_or(SpOff, al_wrap((300 + R1)), 0);
+                false -> 0
+            end,
+            V2 = case al_truthy(fixnump(R2)) of
+                true -> al_map_get_or(SpOff, al_wrap((300 + R2)), 0);
+                false -> 0
+            end,
+            S1 = case al_truthy(xav_a64_ro_mark_p(V1)) of
+                true -> al_put(al_put(case (So1b =:= nil orelse So1b =:= []) of
+    true -> #{};
+    false -> So1b
+end, K1, V1), 4000, 1);
+                false -> case ((not (So1b =:= nil orelse So1b =:= [])) andalso maps:is_key(K1, So1b)) of
+                    true -> maps:remove(K1, So1b);
+                    false -> So1b
+                end
+            end,
+            case al_truthy(xav_a64_ro_mark_p(V2)) of
+                true -> al_put(al_put(case (S1 =:= nil orelse S1 =:= []) of
+    true -> #{};
+    false -> S1
+end, K2, V2), 4000, 1);
+                false -> case ((not (S1 =:= nil orelse S1 =:= [])) andalso maps:is_key(K2, S1)) of
+                    true -> maps:remove(K2, S1);
+                    false -> S1
+                end
+            end;
+            false -> So1b
+        end
+    end.
+
+%% Push unvisited names `ns` present in `cfgm` onto FIFO tail `qb` and `seen`.
+% local
+% -spec xav_a64_sa_bfs_enq(list(), map(), list(), xai_str_set()) -> {list(), xai_str_set()}.
+xav_a64_sa_bfs_enq(Ns, Cfgm, Qb, Seen) ->
+    case (Ns =:= nil orelse Ns =:= []) of
+        true -> {values, Qb, Seen};
+        false ->
+            C = al_car(Ns),
+            case ((not is_list(C)) orelse maps:is_key(C, Seen) orelse (not maps:is_key(C, Cfgm))) of
+                true -> xav_a64_sa_bfs_enq(al_cdr(Ns), Cfgm, Qb, Seen);
+                false -> xav_a64_sa_bfs_enq(al_cdr(Ns), Cfgm, al_cons(C, Qb), al_put(Seen, C, true))
+            end
+    end.
+
+%% Upward call-graph BFS computing every function that can generate or transitively return static-label taint (`can-gen`),
+%% propagating through `icall-ls` once any `ataken` closure (or external closure) can generate taint.
+% local
+% -spec xav_a64_sa_cangen_bfs(list(), list(), map(), map(), map(), list(), boolean(), xai_str_set()) -> xai_str_set().
+xav_a64_sa_cangen_bfs(Qf, Qb, Callers, Cfgm, Ataken, IcallLs, IcDone, Seen) ->
+    case ((Qf =:= nil orelse Qf =:= []) andalso (Qb =:= nil orelse Qb =:= [])) of
+        true -> Seen;
+        false -> case (Qf =:= nil orelse Qf =:= []) of
+            true -> xav_a64_sa_cangen_bfs(lists:reverse(Qb), nil, Callers, Cfgm, Ataken, IcallLs, IcDone, Seen);
+            false -> U = al_car(Qf),
+            Trig = ((not al_truthy(IcDone)) andalso ((al_len(Ataken) =:= 0) orelse maps:is_key(U, Ataken))),
+            {values, Qb1, S1} = xav_a64_sa_bfs_enq(al_map_get_or(Callers, U, nil), Cfgm, Qb, Seen),
+            {values, Qb2, S2} = case (al_truthy(Trig) andalso (is_list(IcallLs) andalso IcallLs =/= [])) of
+                true -> xav_a64_sa_bfs_enq(IcallLs, Cfgm, Qb1, S1);
+                false -> {values, Qb1, S1}
+            end,
+            xav_a64_sa_cangen_bfs(
+                al_cdr(Qf),
+                Qb2,
+                Callers,
+                Cfgm,
+                Ataken,
+                IcallLs,
+                case IcDone of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Trig end,
+                S2
+            )
+        end
+    end.
+
+%% Downward call-graph BFS from `can-gen` computing every function reachable from a taint generator (`can-gen U can-recv`),
+%% including all `ataken` closures when an indirect call site is reachable.
+% local
+% -spec xav_a64_sa_need_bfs(list(), list(), map(), xai_str_set(), list(), boolean(), xai_str_set()) -> xai_str_set().
+xav_a64_sa_need_bfs(Qf, Qb, Cfgm, Icalls, AtLs, AtDone, Seen) ->
+    case ((Qf =:= nil orelse Qf =:= []) andalso (Qb =:= nil orelse Qb =:= [])) of
+        true -> Seen;
+        false -> case (Qf =:= nil orelse Qf =:= []) of
+            true -> xav_a64_sa_need_bfs(lists:reverse(Qb), nil, Cfgm, Icalls, AtLs, AtDone, Seen);
+            false -> U = al_car(Qf),
+            Cfg = al_map_get_or(Cfgm, U, nil),
+            Trig = ((not al_truthy(AtDone)) andalso maps:is_key(U, Icalls)),
+            {values, Qb1, S1} = case (is_list(Cfg) andalso Cfg =/= []) of
+                true -> xav_a64_sa_bfs_enq(al_nth(6, Cfg), Cfgm, Qb, Seen);
+                false -> {values, Qb, Seen}
+            end,
+            {values, Qb2, S2} = case (al_truthy(Trig) andalso (is_list(AtLs) andalso AtLs =/= [])) of
+                true -> xav_a64_sa_bfs_enq(AtLs, Cfgm, Qb1, S1);
+                false -> {values, Qb1, S1}
+            end,
+            xav_a64_sa_need_bfs(
+                al_cdr(Qf),
+                Qb2,
+                Cfgm,
+                Icalls,
+                AtLs,
+                case AtDone of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Trig end,
+                S2
+            )
+        end
+    end.
+
+%% Filter callee-first `order` to only functions that can generate or receive static-label taint (`can-gen U can-recv`),
+%% returning `(values pruned-order need-set)`.
+% -spec xav_a64_sa_prune_order(list(), list(), map(), map(), xai_str_set(), list(), map(), boolean()) -> {list(), xai_str_set()}.
+xav_a64_sa_prune_order(Order, AdrFns, Callers, Cfgm, Icalls, IcallLs, Ataken, ExtClo) ->
+    Seeds0 = case al_truthy(ExtClo) of
+        true -> (IcallLs ++ AdrFns);
+        false -> AdrFns
+    end,
+    Cg0 = xav_list_fold(fun(M, Nm) -> al_put(M, Nm, true) end, #{}, Seeds0),
+    Cangen = xav_a64_sa_cangen_bfs(maps:keys(Cg0), nil, Callers, Cfgm, Ataken, IcallLs, ExtClo, Cg0),
+    Need = xav_a64_sa_need_bfs(maps:keys(Cangen), nil, Cfgm, Icalls, maps:keys(Ataken), nil, Cangen),
+    {values, lists:reverse(xav_list_fold(
+    fun(Acc, Nm_1) -> case maps:is_key(Nm_1, Need) of
+            true -> al_cons(Nm_1, Acc);
+            false -> Acc
+        end end,
+    nil,
+    Order
+)), Need}.
+
+%% Extract exact 48-bit constant materialized into register `rc` immediately before `imap[cmp-i]` (`movz` or `movz`+`movk`),
+%% or `-281474976710657` if absent.
+% -spec xav_a64_sa_imm_before(list(), integer(), integer(), integer()) -> integer().
+xav_a64_sa_imm_before(Imap, S, CmpI, Rc) ->
+    case (CmpI =< S) of
+        true -> -281474976710657;
+        false ->
+            P1 = al_at(Imap, al_wrap((CmpI - 1))),
+            case ((al_car(P1) =:= movz) andalso (xav_i1(P1) =:= Rc) andalso (xav_i3(P1) =< 2)) of
+                true -> al_wrap((xav_i2(P1) bsl (al_wrap((xav_i3(P1) * 16)) band 63)));
+                false -> case ((al_car(P1) =:= movk) andalso
+                    (xav_i1(P1) =:= Rc) andalso
+                    (xav_i3(P1) =< 2) andalso
+                    (CmpI >= al_wrap((S + 2)))) of
+                    true -> P2 = al_at(Imap, al_wrap((CmpI - 2))),
+                    case ((al_car(P2) =:= movz) andalso (xav_i1(P2) =:= Rc) andalso (xav_i3(P2) =< 2)) of
+                        true ->
+                            Lo = al_wrap((xav_i2(P2) bsl (al_wrap((xav_i3(P2) * 16)) band 63))),
+                            Hw = xav_i3(P1),
+                            ((Lo band (al_wrap((65535 bsl (al_wrap((Hw * 16)) band 63))) bxor 281474976710655)) bor al_wrap((xav_i2(P1) bsl (al_wrap((Hw * 16)) band 63))));
+                        false -> -281474976710657
+                    end;
+                    false -> -281474976710657
+                end
+            end
+    end.
+
+%% Extract the 8-bit union of input bits `0..7` that reached any return lane, TC-out, or store sink in summary `sv`.
+% -spec xav_a64_sa_sum_used8(list()) -> integer().
+xav_a64_sa_sum_used8(Sv) ->
+    G0 = al_at(Sv, 1),
+    G1 = al_at(Sv, 2),
+    F0 = al_at(Sv, 3),
+    F1 = al_at(Sv, 4),
+    M = al_at(Sv, 5),
+    U = ((M band 255) bor (((M bsr 10) band 255) bor ((M bsr 20) band 255))),
+    U1 = (U bor ((G0 band 255) bor (((G0 bsr 10) band 255) bor (((G0 bsr 20) band 255) bor ((G0 bsr 30) band 255))))),
+    U2 = (U1 bor ((G1 band 255) bor (((G1 bsr 10) band 255) bor (((G1 bsr 20) band 255) bor ((G1 bsr 30) band 255))))),
+    U3 = (U2 bor ((F0 band 255) bor (((F0 bsr 10) band 255) bor (((F0 bsr 20) band 255) bor ((F0 bsr 30) band 255))))),
+    (U3 bor ((F1 band 255) bor (((F1 bsr 10) band 255) bor (((F1 bsr 20) band 255) bor ((F1 bsr 30) band 255))))).
+
+%% Exact equality of two 8-element function summaries.
+% -spec xav_a64_sa_sum_eq_p(list(), list()) -> boolean().
+xav_a64_sa_sum_eq_p(A, B) ->
+    ((al_at(A, 0) =:= al_at(B, 0)) andalso
+        (al_at(A, 1) =:= al_at(B, 1)) andalso
+        (al_at(A, 2) =:= al_at(B, 2)) andalso
+        (al_at(A, 3) =:= al_at(B, 3)) andalso
+        (al_at(A, 4) =:= al_at(B, 4)) andalso
+        (al_at(A, 5) =:= al_at(B, 5)) andalso
+        (al_at(A, 6) =:= al_at(B, 6)) andalso
+        (al_at(A, 7) =:= al_at(B, 7))).
+
+%% True when an 8-element function summary is completely empty (all provenance & TC-read words zero).
+% -spec xav_a64_sa_sum_zero_p(list()) -> boolean().
+xav_a64_sa_sum_zero_p(S) ->
+    ((al_at(S, 0) =:= 0) andalso
+        (al_at(S, 1) =:= 0) andalso
+        (al_at(S, 2) =:= 0) andalso
+        (al_at(S, 3) =:= 0) andalso
+        (al_at(S, 4) =:= 0) andalso
+        (al_at(S, 5) =:= 0) andalso
+        (al_at(S, 7) =:= 0)).
+
+%% Enqueue callers `cs` not yet in `fpfns` onto FIFO tail `qb`.
+% local
+% -spec xav_a64_sa_fp_enq(list(), list(), xai_str_set()) -> {list(), xai_str_set()}.
+xav_a64_sa_fp_enq(Cs, Qb, Fpfns) ->
+    case (Cs =:= nil orelse Cs =:= []) of
+        true -> {values, Qb, Fpfns};
+        false ->
+            C = al_car(Cs),
+            case maps:is_key(C, Fpfns) of
+                true -> xav_a64_sa_fp_enq(al_cdr(Cs), Qb, Fpfns);
+                false -> xav_a64_sa_fp_enq(al_cdr(Cs), al_cons(C, Qb), al_put(Fpfns, C, true))
+            end
+    end.
+
+%% Transitive backward BFS along `callers` expanding `fpfns` to every function that directly or transitively touches FP.
+% -spec xav_a64_sa_fp_bfs(list(), list(), map(), xai_str_set()) -> xai_str_set().
+xav_a64_sa_fp_bfs(Qf, Qb, Callers, Fpfns) ->
+    case ((Qf =:= nil orelse Qf =:= []) andalso (Qb =:= nil orelse Qb =:= [])) of
+        true -> Fpfns;
+        false -> case (Qf =:= nil orelse Qf =:= []) of
+            true -> xav_a64_sa_fp_bfs(lists:reverse(Qb), nil, Callers, Fpfns);
+            false -> {values, Qb1, Fp1} = xav_a64_sa_fp_enq(al_map_get_or(Callers, al_car(Qf), nil), Qb, Fpfns),
+            xav_a64_sa_fp_bfs(al_cdr(Qf), Qb1, Callers, Fp1)
+        end
+    end.
+
+%% Enqueue every name in `ns` that is in `cfgm` and not yet in `inq` onto FIFO tail `qb`.
+% -spec xav_a64_sa_wl_enq(list(), map(), list(), xai_str_set()) -> {list(), xai_str_set()}.
+xav_a64_sa_wl_enq(Ns, Cfgm, Qb, Inq) ->
+    case (Ns =:= nil orelse Ns =:= []) of
+        true -> {values, Qb, Inq};
+        false ->
+            C = al_car(Ns),
+            case (maps:is_key(C, Inq) orelse (not maps:is_key(C, Cfgm))) of
+                true -> xav_a64_sa_wl_enq(al_cdr(Ns), Cfgm, Qb, Inq);
+                false -> xav_a64_sa_wl_enq(al_cdr(Ns), Cfgm, al_cons(C, Qb), al_put(Inq, C, true))
+            end
+    end.
+
+%% True when `xav-a64-step-mv-flags` must run for `ins` given `f0b`, `is-call`, and `ctx`.
+% -spec xav_a64_mv_flags_active_p(any(), list(), integer(), boolean(), list()) -> boolean().
+xav_a64_mv_flags_active_p(Op, Ins, F0b, IsCall, Ctx) ->
+    case (not ((F0b band 65536) =:= 0)) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case case al_truthy(al_at(Ctx, 7)) of
+                true ->
+                    case IsCall of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            (((Op =:= 'str-x') orelse (Op =:= 'stur-x')) andalso (xav_i2(Ins) =:= 28))
+                    end;
+                false -> nil
+            end of
+                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                _ ->
+                    case al_truthy(al_at(Ctx, 8)) of
+                        true ->
+                            case IsCall of
+                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                _ ->
+                                    ((Op =:= 'ldp-post') orelse
+                                        (((Op =:= 'str-x') orelse (Op =:= 'stur-x')) andalso (xav_i2(Ins) =:= 28)) orelse
+                                        (((Op =:= 'ldr-x') orelse (Op =:= 'ldur-x')) andalso
+                                            (xav_i2(Ins) =:= 29) andalso
+                                            (xav_i3(Ins) =:= 0)) orelse
+                                        (((F0b bsr 10) band 31) < 30))
+                            end;
+                        false -> nil
+                    end
+            end
+    end.
+
+%% True when a key `k` of word map `m` with a bit of `bit` set overlaps the byte span `[lo, hi)` (an unordered map-fold).
+% -spec xav_a64_word_bit_overlap_p(xai_int_int_map(), integer(), integer(), integer()) -> boolean().
+xav_a64_word_bit_overlap_p(M, Lo, Hi, Bit) ->
+    case (al_len(M) > 0) of
+        true ->
+            al_map_fold(fun(Acc, K, V) -> case Acc of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            ((K < Hi) andalso (al_wrap((K + 8)) > Lo) andalso (not ((V band Bit) =:= 0)))
+    end end, nil, M);
+        false -> nil
+    end.
+
+%% Return the byte width read by GPR or FP/SIMD load `op` (a pair counts both registers), or 0 for any other op.
+% -spec xav_a64_load_width(any()) -> integer().
+xav_a64_load_width(Op) ->
+    case Op of
+        AlCase_1 when AlCase_1 =:= 'ldr-x'; AlCase_1 =:= 'ldur-x'; AlCase_1 =:= 'ldar-x'; AlCase_1 =:= 'ldaxr-x'; AlCase_1 =:= 'ldr-d'; AlCase_1 =:= 'ldur-d'; AlCase_1 =:= 'ldr-rx'; AlCase_1 =:= 'ldr-rd' -> 8;
+        AlCase_2 when AlCase_2 =:= 'ldr-w'; AlCase_2 =:= 'ldur-w'; AlCase_2 =:= 'ldrsw-x'; AlCase_2 =:= 'ldursw-x'; AlCase_2 =:= 'ldar-w'; AlCase_2 =:= 'ldaxr-w'; AlCase_2 =:= 'ldr-s'; AlCase_2 =:= 'ldur-s'; AlCase_2 =:= 'ldr-rw'; AlCase_2 =:= 'ldrsw-rx'; AlCase_2 =:= 'ldr-rs' -> 4;
+        AlCase_3 when AlCase_3 =:= 'ldr-h'; AlCase_3 =:= 'ldur-h'; AlCase_3 =:= 'ldrsh-x'; AlCase_3 =:= 'ldursh-x'; AlCase_3 =:= 'ldar-h'; AlCase_3 =:= 'ldaxr-h'; AlCase_3 =:= 'ldr-rh'; AlCase_3 =:= 'ldrsh-rx' -> 2;
+        AlCase_4 when AlCase_4 =:= 'ldr-b'; AlCase_4 =:= 'ldur-b'; AlCase_4 =:= 'ldrsb-x'; AlCase_4 =:= 'ldursb-x'; AlCase_4 =:= 'ldar-b'; AlCase_4 =:= 'ldaxr-b'; AlCase_4 =:= 'ldr-rb'; AlCase_4 =:= 'ldrsb-rx' -> 1;
+        AlCase_5 when AlCase_5 =:= 'ldr-q'; AlCase_5 =:= 'ldur-q'; AlCase_5 =:= 'ldr-rq'; AlCase_5 =:= 'ldp-off'; AlCase_5 =:= 'ldp-post'; AlCase_5 =:= 'ldp-d-off' -> 16;
+        'ldp-q-off' -> 32;
+        _ -> 0
+    end.
+
+%% Return the immediate byte offset of a non-register-offset load `ins` (0 for `ldar`/`ldaxr`/`ldp-post`).
+% -spec xav_a64_load_off(list()) -> integer().
+xav_a64_load_off(Ins) ->
+    case al_car(Ins) of
+        AlCase_1 when AlCase_1 =:= 'ldp-off'; AlCase_1 =:= 'ldp-d-off' -> al_wrap((8 * xav_i4(Ins)));
+        'ldp-q-off' -> al_wrap((16 * xav_i4(Ins)));
+        AlCase_2 when AlCase_2 =:= 'ldp-post'; AlCase_2 =:= 'ldar-x'; AlCase_2 =:= 'ldar-w'; AlCase_2 =:= 'ldar-h'; AlCase_2 =:= 'ldar-b'; AlCase_2 =:= 'ldaxr-x'; AlCase_2 =:= 'ldaxr-w'; AlCase_2 =:= 'ldaxr-h'; AlCase_2 =:= 'ldaxr-b' -> 0;
+        _ -> xav_i3(Ins)
+    end.
+
+%% Marker value in `consts` (slot 13) of a register holding a local code label address from `adr-lbl` (a catch
+%% handler); a far-negative fixnum, so arithmetic with it never yields an accepted offset or size.
+% -spec xav_a64_code_lbl_mark() -> integer().
+xav_a64_code_lbl_mark() ->
+    -1152921504606846975.
+
+%% True when register rt may be stored into catch record field f (byte offset): 0 the previous catch top (catch-top
+%% provenance), 8 the frame pointer x29, 16 a stack pointer, 24 a local code label (the handler).
+% -spec xav_a64_crec_field_ok_p(integer(), integer(), list()) -> boolean().
+xav_a64_crec_field_ok_p(Rt, F, St) ->
+    case (F =:= 0) of
+        true -> ((Rt < 31) andalso (not ((al_at(St, 17) band xav_bit(Rt)) =:= 0)));
+        false -> case (F =:= 8) of
+            true -> (Rt =:= 29);
+            false -> case (F =:= 16) of
+                true -> maps:is_key(Rt, al_at(St, 15));
+                false -> case (F =:= 24) of
+                    true -> (maps:is_key(Rt, al_at(St, 13)) andalso
+                        (maps:get(Rt, al_at(St, 13), nil) =:= xav_a64_code_lbl_mark()));
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% True when store ins writes catch record fields from field offset f only with verified values: one `str-x` field,
+%% or an `stp-off` pair ({previous top, x29} at field 0 or {sp, handler} at field 16).
+% -spec xav_a64_crec_store_ok_p(list(), integer(), list()) -> boolean().
+xav_a64_crec_store_ok_p(Ins, F, St) ->
+    case (al_car(Ins) =:= 'str-x') of
+        true -> xav_a64_crec_field_ok_p(xav_i1(Ins), F, St);
+        false -> case (al_car(Ins) =:= 'stp-off') of
+            true -> case case (F =:= 0) of
+                true ->
+                    case al_truthy(xav_a64_crec_field_ok_p(xav_i1(Ins), 0, St)) of
+                        true ->
+                            xav_a64_crec_field_ok_p(xav_i2(Ins), 8, St);
+                        false -> nil
+                    end;
+                false -> nil
+            end of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case (F =:= 16) of
+                        true ->
+                            case al_truthy(xav_a64_crec_field_ok_p(xav_i1(Ins), 16, St)) of
+                                true ->
+                                    xav_a64_crec_field_ok_p(xav_i2(Ins), 24, St);
+                                false -> nil
+                            end;
+                        false -> nil
+                    end
+            end;
+            false -> nil
+        end
+    end.
+
+%% True when a store to the catch top [x28 + 208] installs a verified catch record, restores a previous catch top or
+%% installs the TC initial catch frame (x28 + 8704).
+% -spec xav_a64_catch_top_src_ok_p(list(), list()) -> boolean().
+xav_a64_catch_top_src_ok_p(Ins, St) ->
+    Rt = xav_i1(Ins),
+    ((al_car(Ins) =:= 'str-x') andalso
+        (Rt < 31) andalso
+        ((not (((al_at(St, 17) bor al_at(St, 19)) band xav_bit(Rt)) =:= 0)) orelse
+            (maps:is_key(Rt, al_at(St, 14)) andalso (maps:get(Rt, al_at(St, 14), nil) =:= 8704)))).
+
+%% True when storing GPR `rt` to the catch top would install a new record (a verified record or the TC initial catch
+%% frame), as opposed to restoring a previous catch top.
+% -spec xav_a64_crec_install_src_p(integer(), list()) -> boolean().
+xav_a64_crec_install_src_p(Rt, St) ->
+    ((Rt < 31) andalso
+        ((not ((al_at(St, 19) band xav_bit(Rt)) =:= 0)) orelse
+            (maps:is_key(Rt, al_at(St, 14)) andalso (maps:get(Rt, al_at(St, 14), nil) =:= 8704)))).
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
@@ -3376,6 +4577,11 @@ al_car(_) -> nil.
 
 al_cdr([_ | T]) -> T;
 al_cdr(_) -> nil.
+
+al_apply(F, Args) when is_function(F) -> erlang:apply(F, Args).
+
+al_pairp([_ | _]) -> true;
+al_pairp(_) -> false.
 
 al_null(nil) -> true;
 al_null([]) -> true;

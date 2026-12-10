@@ -7784,7 +7784,10 @@ function xavRunV1PolicyTests(rtA) {
                               xavPolNegBsxCases(),
                               append(
                                 append(xavPolNegLinkCasesA(), xavPolNegLinkCasesB()),
-                                append(xavPolNegLinkAdrCases(), append(xavPolNegVscrCases(), xavPolNegVscrExtCases()))
+                                append(
+                                  xavPolNegLinkAdrCases(),
+                                  append(xavPolNegVscrCases(), append(xavPolNegVscrExtCases(), xavPolNegR191Low4Cases()))
+                                )
                               )
                             )
                           )

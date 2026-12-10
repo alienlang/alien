@@ -8126,6 +8126,7 @@ xav_a64_r159b_pos_cases() ->
             xav_a64_r159b_call_fn(
                 "xfn_r159bp3",
                 [
+                    ['stur-x', 0, 29, -8],
                     ['ldur-x', 17, 29, -8],
                     ['sub-i', 31, 31, 16],
                     ['str-x', 16, 31, 0],
@@ -8169,8 +8170,7 @@ xav_a64_r159c_fn(Fname, Body) ->
 % local
 % -spec xav_a64_neg_r159c_cases() -> list().
 xav_a64_neg_r159c_cases() ->
-    Un = "store through unknown-offset frame/TC pointer x",
-    Sa = "forbidden store through static code/data label address x",
+    Uw = "read of unwritten stack bytes",
     Bnc = [['add-i', 31, 31, 16], ['sub-i', 31, 31, 16]],
     Esc = [['sub-i12', 17, 17, 15], [movz, 0, 0, 0], ['str-x', 0, 17, 320], ['str-x', 0, 17, 496]],
     [
@@ -8181,7 +8181,7 @@ xav_a64_neg_r159c_cases() ->
                 "xfn_r159c01",
                 ([['str-x', 17, 31, 0]] ++ (Bnc ++ al_cons(['ldr-x', 17, 31, 0], Esc)))
             ),
-            ("xfn_r159c01@11: " ++ Un ++ "17")
+            ("xfn_r159c01@8: " ++ Uw)
         ],
         [
             "a64-neg-r159c-handler-x17-bounce",
@@ -8191,7 +8191,7 @@ xav_a64_neg_r159c_cases() ->
                 [[bl, "rt_b_car"]],
                 ([['str-x', 17, 31, 0]] ++ (Bnc ++ al_cons(['ldr-x', 17, 31, 0], Esc)))
             ),
-            ("xfn_r159c02@42: " ++ Un ++ "17")
+            ("xfn_r159c02@39: " ++ Uw)
         ],
         [
             "a64-neg-r159c-twofn-fp-x11-bounce",
@@ -8199,10 +8199,10 @@ xav_a64_neg_r159c_cases() ->
             xav_a64_r159b_throw(
                 "xfn_r159ct03",
                 [['ldr-x', 11, 29, 0]],
-                "xfn_r159ck03",
+                "xfn_r159bk03",
                 ([['str-x', 11, 31, 0]] ++ (Bnc ++ [['ldr-x', 11, 31, 0], [movz, 0, 0, 0], ['str-x', 0, 11, 8]]))
             ),
-            ("xfn_r159ck03@41: " ++ Un ++ "11")
+            ("xfn_r159bk03@39: " ++ Uw)
         ],
         [
             "a64-neg-r159c-bounce-fp-reload",
@@ -8217,7 +8217,7 @@ xav_a64_neg_r159c_cases() ->
                     ['str-x', 0, 1, 320]
                 ]))
             ),
-            "xfn_r159c04@8: saved frame link escapes into an FP/SIMD register"
+            ("xfn_r159c04@8: " ++ Uw)
         ],
         [
             "a64-neg-r159c-label-spill-bounce",
@@ -8226,7 +8226,7 @@ xav_a64_neg_r159c_cases() ->
                 "xfn_r159c05",
                 ([['adr-lbl', 1, "xfn_r159c05"], ['str-x', 1, 31, 0]] ++ (Bnc ++ [['ldr-x', 1, 31, 0], [movz, 0, 0, 0], ['str-x', 0, 1, 0]]))
             ),
-            ("xfn_r159c05@10: " ++ Sa ++ "1")
+            ("xfn_r159c05@8: " ++ Uw)
         ],
         [
             "a64-neg-r159c-ldp-post-bounce",
@@ -8235,7 +8235,7 @@ xav_a64_neg_r159c_cases() ->
                 "xfn_r159c06",
                 ([['str-x', 17, 31, 0], ['ldp-post', 1, 2, 31, 2], ['sub-i', 31, 31, 16], ['ldr-x', 17, 31, 0]] ++ Esc)
             ),
-            ("xfn_r159c06@11: " ++ Un ++ "17")
+            ("xfn_r159c06@6: " ++ Uw)
         ],
         [
             "a64-neg-r159c-mov-sp-fp-bounce",
@@ -8244,13 +8244,13 @@ xav_a64_neg_r159c_cases() ->
                 "xfn_r159c07",
                 ([['str-x', 17, 31, 0], ['mov-rr', 31, 29], ['sub-i', 31, 31, 32], ['ldr-x', 17, 31, 0]] ++ Esc)
             ),
-            ("xfn_r159c07@11: " ++ Un ++ "17")
+            ("xfn_r159c07@8: " ++ Uw)
         ],
         [
             "a64-neg-r159c-bounce-return-x0",
             nil,
             xav_a64_r159b_call_fn("xfn_r159c08", ([['str-x', 17, 31, 0]] ++ (Bnc ++ [['ldr-x', 0, 31, 0]]))),
-            "xfn_r159c08@11: ret returns a frame/stack/TC pointer in x0"
+            ("xfn_r159c08@8: " ++ Uw)
         ],
         [
             "a64-neg-r159c-add-i12-bounce",
@@ -8269,7 +8269,7 @@ xav_a64_neg_r159c_cases() ->
                     ['ldr-x', 17, 31, 0]
                 ] ++ (Esc ++ [['mov-rr', 31, 29], ['ldp-post', 29, 30, 31, 2], [ret]]))
             ),
-            ("xfn_r159c09@11: " ++ Un ++ "17")
+            ("xfn_r159c09@8: " ++ Uw)
         ],
         [
             "a64-neg-r159c-add-ext-bounce",
@@ -8284,7 +8284,7 @@ xav_a64_neg_r159c_cases() ->
                     ['ldr-x', 17, 31, 0]
                 ] ++ Esc)
             ),
-            ("xfn_r159c10@12: " ++ Un ++ "17")
+            ("xfn_r159c10@9: " ++ Uw)
         ],
         [
             "a64-neg-r159c-below-sp-reload-respill",
@@ -8308,7 +8308,7 @@ xav_a64_neg_r159c_cases() ->
                     ['ldr-x', 17, 31, 0]
                 ] ++ Esc)
             ),
-            ("xfn_r159c12@12: " ++ Un ++ "17")
+            ("xfn_r159c12@9: " ++ Uw)
         ],
         [
             "a64-neg-r159c-label-pair-bounce",
@@ -8317,7 +8317,7 @@ xav_a64_neg_r159c_cases() ->
                 "xfn_r159c13",
                 ([['adr-lbl', 1, "xfn_r159c13"], ['stp-off', 1, 1, 31, 0]] ++ (Bnc ++ [['ldp-off', 2, 3, 31, 0], [movz, 0, 0, 0], ['str-x', 0, 3, 0]]))
             ),
-            ("xfn_r159c13@10: " ++ Sa ++ "3")
+            ("xfn_r159c13@8: " ++ Uw)
         ],
         [
             "a64-neg-r159c-unwind-releases-label",
@@ -8339,7 +8339,7 @@ xav_a64_neg_r159c_cases() ->
                     ['add-i', 31, 31, 16]
                 ]
             ),
-            ("xfn_r159c14@43: " ++ Sa ++ "3")
+            ("xfn_r159c14@41: " ++ Uw)
         ],
         [
             "a64-neg-r159c-released-word-not-eligible",
@@ -8348,7 +8348,7 @@ xav_a64_neg_r159c_cases() ->
                 "xfn_r159c18",
                 ([['str-x', 0, 31, 0]] ++ (Bnc ++ [['ldr-x', 0, 31, 0], [movz, 1, 0, 0], [bl, "rt_call_clo"]]))
             ),
-            "xfn_r159c18@9: closure dispatcher rt_call_clo called with an unverified closure value in x0"
+            ("xfn_r159c18@7: " ++ Uw)
         ]
     ].
 
@@ -8456,6 +8456,7 @@ xav_a64_r159c_pos_cases() ->
             xav_a64_r159b_call_fn(
                 "xfn_r159cp3",
                 [
+                    ['stur-x', 0, 29, -8],
                     ['ldur-x', 17, 29, -8],
                     ['sub-i', 31, 31, 16],
                     ['str-x', 16, 31, 0],

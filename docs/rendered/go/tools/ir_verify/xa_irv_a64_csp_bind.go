@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 131 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 191 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -201,6 +201,7 @@ func alDel(m any, k any) map[any]any {
 	return out
 }
 func alApply(fn any, args any) any { _ = args; return fn }
+func alValues(xs ...any) []any { return xs }
 func alNarrow[T any](x any) T {
 	var zero T
 	if x == nil { return zero }
@@ -3818,6 +3819,2213 @@ func xavA64CspPpErr(st []any, ins []any, j int64, nn int64) *string {
 		}
 	} else {
 		return nil
+	}
+}
+
+// Scan `imap[i+1..min(n,i+6))` for `(movz 1 K 0) ... (bl "rt_alloc_clo")` with no intervening write to `x0`/`x1`;
+// returns exact closure arity `K >= 0`, or `-1` (wildcard) if the allocation arity is not statically known.
+func xavA64SaAllocCloArity(imap []any, i int64, n int64, ar int64) int64 {
+	if (i >= n) {
+		return -1
+	} else {
+		ins := alAt(imap, i)
+		op := alHead(ins)
+		if (alEq(op, alSym("bl")) && alEqual(xavI1(ins), "rt_alloc_clo")) {
+			return ar
+		} else if (alEq(op, alSym("movz")) &&
+			alEqual(xavI1(ins), 1) &&
+			alEqual(xavI3(ins), 0) &&
+			alTruthy(fixnump(xavI2(ins)))) {
+			return xavA64SaAllocCloArity(imap, alWrap((i + 1)), n, xavI2(ins))
+		} else if (alEq(op, alSym("bl")) ||
+			alEq(op, alSym("blr")) ||
+			alEq(op, alSym("b")) ||
+			alEq(op, alSym("bcond")) ||
+			alEq(op, alSym("cbz")) ||
+			alEq(op, alSym("cbnz")) ||
+			alEq(op, alSym("ret")) ||
+			(!((xavA64GprWriteMask(ins) & 3) == 0))) {
+			return -1
+		} else {
+			return xavA64SaAllocCloArity(imap, alWrap((i + 1)), n, ar)
+		}
+	}
+}
+
+// Scan backward up to 16 instructions before an indirect call (`blr`, closure tail `br`, or closure `rt_tail_guard`)
+// for the compiler's arity guard `(ldur-x 17 _ 12) (cmp-i 17 K) (bcond "ne" _)` (stopping on any label or call);
+// returns exact arity `K >= 0`, or `-1` (unknown -> full `clo-stin` union).
+func xavA64SaIndCallArity(imap []any, j int64, lim int64) int64 {
+	if (j < alWrap((lim + 2))) {
+		return -1
+	} else {
+		ins := alAt(imap, j)
+		if (alEq(alHead(ins), alSym("bcond")) && alEqual(xavI1(ins), "ne")) {
+			p1 := alAt(imap, alWrap((j - 1)))
+			p2 := alAt(imap, alWrap((j - 2)))
+			if (alEq(alHead(p1), alSym("cmp-i")) &&
+				alEqual(xavI1(p1), 17) &&
+				alTruthy(fixnump(xavI2(p1))) &&
+				(xavI2(p1) >= 0) &&
+				alEq(alHead(p2), alSym("ldur-x")) &&
+				alEqual(xavI1(p2), 17) &&
+				alEqual(xavI3(p2), 12)) {
+				return xavI2(p1)
+			} else {
+				return xavA64SaIndCallArity(imap, alWrap((j - 1)), lim)
+			}
+		} else if (alEq(alHead(ins), alSym("lbl")) ||
+			alEq(alHead(ins), alSym("bl")) ||
+			alEq(alHead(ins), alSym("blr"))) {
+			return -1
+		} else {
+			return xavA64SaIndCallArity(imap, alWrap((j - 1)), lim)
+		}
+	}
+}
+
+// Return the effective `clo-stin` mask for an indirect call of proven arity `ar` (`>= 0`: exact arity `ar` plus wildcard
+// `-1` closures; `< 0`: fail-closed union `clo-stin` across all arities).
+func xavA64SaCstinFor(cloStin int64, cloAstin XaiIntIntMap, ar int64) int64 {
+	if (ar < 0) {
+		return cloStin
+	} else {
+		return (alMapGetOr(cloAstin, ar, 0) | alMapGetOr(cloAstin, -1, 0))
+	}
+}
+
+// Merge closure arity `ar` into `ataken[fn]` (`-1` on conflict / wildcard).
+func xavA64SaAtakenPut(ataken map[any]any, fn string, ar int64) map[any]any {
+	if (!(alHas(ataken, fn))) {
+		return alNarrow[map[any]any](alPut(ataken, fn, ar))
+	} else if (alGet(ataken, fn) == ar) {
+		return ataken
+	} else {
+		return alNarrow[map[any]any](alPut(ataken, fn, -1))
+	}
+}
+
+// Return 2 if block `b` traps (`brk` / `rt_err_*` / `rt_b_error`), 1 if it returns constant `7` (`nil`), else 0.
+// local
+func xavA64SaBlkRet7Kind(imap []any, i int64, e int64, has7 bool) int64 {
+	if (i >= e) {
+		return 0
+	} else {
+		ins := alAt(imap, i)
+		op := alHead(ins)
+		if alEq(op, alSym("ret")) {
+			if alTruthy(has7) {
+				return 1
+			} else {
+				return 0
+			}
+		} else if (alEq(op, alSym("brk")) ||
+			(alEq(op, alSym("bl")) && stringp(xavI1(ins)) && alTruthy(xavA64TrapLblP(xavI1(ins))))) {
+			return 2
+		} else if (alEq(op, alSym("movz")) &&
+			alEqual(xavI1(ins), 0) &&
+			alEqual(xavI2(ins), 7) &&
+			alEqual(xavI3(ins), 0)) {
+			return xavA64SaBlkRet7Kind(imap, alWrap((i + 1)), e, true)
+		} else if (alEq(op, alSym("bl")) ||
+			alEq(op, alSym("blr")) ||
+			alEq(op, alSym("b")) ||
+			alEq(op, alSym("bcond")) ||
+			alEq(op, alSym("cbz")) ||
+			alEq(op, alSym("cbnz"))) {
+			return 0
+		} else {
+			return xavA64SaBlkRet7Kind(
+				imap,
+				alWrap((i + 1)),
+				e,
+				func() any { if ((xavA64GprWriteMask(ins) & 1) == 0) { return has7 }; return nil }(),
+			)
+		}
+	}
+}
+
+// Scan `imap[j..lim]` backward for `(movz sr lo 0)` / `(movz sr lo 0) + (movk sr hi 1)` defining register `sr` with no
+// intervening write to `sr` or call; returns the exact 48-bit constant or `-281474976710657`.
+func xavA64SaFindK48(imap []any, j int64, lim int64, sr int64) int64 {
+	if (j < lim) {
+		return -281474976710657
+	} else {
+		ins := alAt(imap, j)
+		op := alHead(ins)
+		if (alEq(op, alSym("movz")) && alEqual(xavI1(ins), sr) && (xavI3(ins) <= 2)) {
+			return alWrap(alShl(xavI2(ins), alWrap((xavI3(ins) * 16))))
+		} else if (alEq(op, alSym("movk")) && alEqual(xavI1(ins), sr) && (xavI3(ins) <= 2) && (j > lim)) {
+			p := alAt(imap, alWrap((j - 1)))
+			if (alEq(alHead(p), alSym("movz")) && alEqual(xavI1(p), sr) && (xavI3(p) <= 2)) {
+				lo := alWrap(alShl(xavI2(p), alWrap((xavI3(p) * 16))))
+				hw := xavI3(ins)
+				return ((lo & (alWrap(alShl(65535, alWrap((hw * 16)))) ^ 281474976710655)) | alWrap(alShl(xavI2(ins), alWrap((hw * 16)))))
+			} else {
+				return -281474976710657
+			}
+		} else if (alEq(op, alSym("lbl")) ||
+			alEq(op, alSym("bl")) ||
+			alEq(op, alSym("blr")) ||
+			(!((xavA64GprWriteMask(ins) & xavA64RegBit(sr, nil)) == 0))) {
+			return -281474976710657
+		} else {
+			return xavA64SaFindK48(imap, alWrap((j - 1)), lim, sr)
+		}
+	}
+}
+
+// Return 2 if block `b` traps on `(x0 & 7) != 5`, 1 if it returns `7` (`nil`), else 0.
+// local
+func xavA64SaT5PredBlkKind(imap []any, bmap []any, l2b map[any]any, b int64) int64 {
+	br := alAt(bmap, b)
+	s := alHead(br)
+	e := alTail(br)
+	i0 := alWrap((e - 1))
+	if (i0 < alWrap((s + 2))) {
+		return 0
+	} else {
+		b0 := alAt(imap, i0)
+		p1 := alAt(imap, alWrap((i0 - 1)))
+		p2 := alAt(imap, alWrap((i0 - 2)))
+		if (alEq(alHead(b0), alSym("bcond")) &&
+			alEqual(xavI1(b0), "ne") &&
+			alEq(alHead(p1), alSym("cmp-i")) &&
+			alEqual(xavI2(p1), 5) &&
+			alEq(alHead(p2), alSym("and-bm")) &&
+			alEqual(xavI1(p2), xavI1(p1)) &&
+			alEqual(xavI2(p2), 0) &&
+			alEqual(xavI3(p2), 0) &&
+			alEqual(xavI4(p2), 2) &&
+			alTruthy(xavA64SaNoX0WrP(imap, s, alWrap((i0 - 2))))) {
+			k := xavLblKey(xavI2(b0))
+			if alHas(l2b, k) {
+				nbr := alAt(bmap, alGet(l2b, k))
+				return xavA64SaBlkRet7Kind(imap, alHead(nbr), alTail(nbr), nil)
+			} else {
+				return 0
+			}
+		} else {
+			return 0
+		}
+	}
+}
+
+// Return 2 if `cfg` unconditionally traps when `(x0 & 7) != 5`, 1 if it returns `7` (`nil`), else 0.
+func xavA64SaT5PredKind(cfg []any) int64 {
+	if ((!pairp(cfg)) || (nth(2, cfg) < 2)) {
+		return 0
+	} else {
+		imap := nth(0, cfg)
+		bmap := nth(1, cfg)
+		l2b := nth(3, cfg)
+		k0 := xavA64SaT5PredBlkKind(imap, bmap, l2b, 0)
+		if (!(k0 == 0)) {
+			return k0
+		} else {
+			br0 := alAt(bmap, 0)
+			e0 := alTail(br0)
+			l0 := alAt(imap, alWrap((e0 - 1)))
+			if ((nth(2, cfg) >= 3) &&
+				alEq(alHead(l0), alSym("bcond")) &&
+				alEqual(xavI2(l0), "rt_sb_stack_err") &&
+				alTruthy(xavA64SaNoX0WrP(imap, alHead(br0), e0))) {
+				return xavA64SaT5PredBlkKind(imap, bmap, l2b, 1)
+			} else {
+				return 0
+			}
+		}
+	}
+}
+
+// True when `imap[i..e)` contains no write to `x0` and no call.
+// local
+func xavA64SaNoX0WrP(imap []any, i int64, e int64) bool {
+	if (i >= e) {
+		return true
+	} else {
+		ins := alAt(imap, i)
+		if (alEq(alHead(ins), alSym("bl")) ||
+			alEq(alHead(ins), alSym("blr")) ||
+			(!((xavA64GprWriteMask(ins) & 1) == 0))) {
+			return nil
+		} else {
+			return xavA64SaNoX0WrP(imap, alWrap((i + 1)), e)
+		}
+	}
+}
+
+// Scan `imap[j..lim]` backward before `(bl pred)` to find the register `r` copied into `x0` (`mov-rr 0 r`) or from
+// `x0` (`mov-rr r 0`) with no intervening write to `x0` or `r`, or `-1`.
+func xavA64T5PredArgReg(imap []any, j int64, lim int64, wrM int64) int64 {
+	if (j < lim) {
+		return -1
+	} else {
+		ins := alAt(imap, j)
+		op := alHead(ins)
+		if (alEq(op, alSym("mov-rr")) &&
+			alEqual(xavI1(ins), 0) &&
+			alTruthy(fixnump(xavI2(ins))) &&
+			(xavI2(ins) >= 0) &&
+			(xavI2(ins) < 30) &&
+			((wrM & xavBit(xavI2(ins))) == 0)) {
+			return xavI2(ins)
+		} else if (alEq(op, alSym("mov-rr")) &&
+			alEqual(xavI2(ins), 0) &&
+			alTruthy(fixnump(xavI1(ins))) &&
+			(xavI1(ins) >= 0) &&
+			(xavI1(ins) < 30) &&
+			((wrM & xavBit(xavI1(ins))) == 0)) {
+			return xavI1(ins)
+		} else if (alEq(op, alSym("bl")) || alEq(op, alSym("blr")) || (!((xavA64GprWriteMask(ins) & 1) == 0))) {
+			return -1
+		} else {
+			return xavA64T5PredArgReg(imap, alWrap((j - 1)), lim, (wrM | (xavA64GprWriteMask(ins) & 1073741823)))
+		}
+	}
+}
+
+// True when a stack load `ins` overlaps a stack word carrying `hi`-only static taint (`eslots` bit 16).
+func xavA64LoadReadsHiP(ins []any, st []any) bool {
+	op := alHead(ins)
+	w := xavA64LoadWidth(op)
+	if ((w == 0) || (alLen(alAt(st, 23)) == 0) || (xavA64DynIndex(ins) >= 0)) {
+		return nil
+	} else {
+		b := func() any {
+			if (alEq(op, alSym("ldp-off")) ||
+				alEq(op, alSym("ldp-post")) ||
+				alEq(op, alSym("ldp-d-off")) ||
+				alEq(op, alSym("ldp-q-off"))) {
+				return xavI3(ins)
+			} else {
+				return xavI2(ins)
+			}
+		}()
+		isStk, boff := xavA64StkBaseOff(b, st)
+		return (alTruthy(isStk) &&
+			alTruthy(func() any {
+				lo := alWrap((boff + xavA64LoadOff(ins)))
+				return xavA64WordBitOverlapP(alAt(st, 23), lo, alWrap((lo + w)), 16)
+			}()))
+	}
+}
+
+// Fold the keys of word map `src` (one of `a`/`b`) into `acc` at a CFG join: a bit in `and-m` holds only when it holds
+// on both edges (a missing key reads 0), every other bit when it holds on either edge; zero values are dropped. Each
+// key's result depends on that key alone, so the unordered zero-allocation map-fold replaces a sorted key list.
+func xavA64WordMerge(src XaiIntIntMap, a XaiIntIntMap, b XaiIntIntMap, andM int64, acc XaiIntIntMap) XaiIntIntMap {
+	return alMapFold(func(m XaiIntIntMap, k int64, _v any) XaiIntIntMap {
+		va := alMapGetOr(a, k, 0)
+		vb := alMapGetOr(b, k, 0)
+		v := (((va & vb) & andM) | ((va | vb) & (andM ^ 31)))
+		if (v == 0) {
+			if alHas(m, k) {
+				return alNarrow[XaiIntIntMap](alDel(m, k))
+			} else {
+				return m
+			}
+		} else if (alMapGetOr(m, k, -1) == v) {
+			return m
+		} else {
+			return alNarrow[XaiIntIntMap](alPut(m, k, v))
+		}
+	}, acc, src)
+}
+
+// Merge closure provenance at a CFG join: eligible registers and eligible stack words must hold on both edges, while a
+// forged or static-address-tainted word on either edge stays so.
+func xavA64EligMerge(a []any, b []any) (int64, XaiIntIntMap, XaiIntIntMap) {
+	ea := alAt(a, 23)
+	eb := alAt(b, 23)
+	ta := alAt(a, 24)
+	tb := alAt(b, 24)
+	return (alAt(a, 22) & alAt(b, 22)), func() any { if alEq(ea, eb) { return ea }; return xavA64WordMerge(eb, ea, eb, 1, xavA64WordMerge(ea, ea, eb, 1, ea)) }(), func() any { if alEq(ta, tb) { return ta }; return xavA64WordMerge(tb, ta, tb, 16, xavA64WordMerge(ta, ta, tb, 16, ta)) }()
+}
+
+// Re-mark each 8-byte word in `[w, ehi)` overwritten by a store spanning `[elo, ehi)` (`m` has the overlapped keys
+// removed, `old` is the map before the store, `dsa` whether the stored data is tainted): a whole word written by GPR
+// `src` takes its eligibility and taint (preserving `hi`-only taint in bit 16 on `es-p` stack words), a whole FP/SIMD
+// word only `dsa`, and a partial write keeps old taint + `dsa` + old stack-word bits 4,8,16.
+func xavA64WordMarkLoop(ins []any, m XaiIntIntMap, old XaiIntIntMap, w int64, elo int64, ehi int64, em int64, saRaw int64, dsa bool, esP bool) XaiIntIntMap {
+	if (w >= ehi) {
+		return m
+	} else {
+		whole := ((elo <= w) && (ehi >= alWrap((w + 8))))
+		src := func() any { if alTruthy(whole) { return xavA64WordSrc(ins, w, elo) }; return -1 }()
+		fpw := alAnd(whole, func() any { return xavA64FpStoreOpP(alHead(ins)) })
+		e := xavA64EligRegP(src, em)
+		saLo := (saRaw & 1073741823)
+		saHi := alShr(saRaw, 30)
+		saAll := (saLo | saHi)
+		sLo := func() any {
+			if (src >= 0) {
+				return ((src < 30) &&
+					(!((func() any { if alTruthy(esP) { return saLo }; return saAll }() & xavBit(src)) == 0)))
+			} else if alTruthy(fpw) {
+				return dsa
+			} else {
+				return alOr(((alMapGetOr(old, w, 0) & 2) == 2), func() any { return dsa })
+			}
+		}()
+		sHi := alAnd(
+			esP,
+			func() any {
+				return func() any {
+					if (src >= 0) {
+						return ((src < 30) && (!((saHi & xavBit(src)) == 0)))
+					} else if alTruthy(fpw) {
+						return nil
+					} else {
+						return (!((alMapGetOr(old, w, 0) & 16) == 0))
+					}
+				}()
+			},
+		)
+		v := ((func() any { if alEq(e, esP) { return 1 }; return 0 }() | (func() any { if alTruthy(sLo) { return 2 }; return 0 }() | func() any { if alTruthy(sHi) { return 16 }; return 0 }())) | func() any { if alTruthy(whole) { return 0 }; return (alMapGetOr(old, w, 0) & 12) }())
+		return xavA64WordMarkLoop(
+			ins,
+			func() any { if (v == 0) { return m }; return alPut(m, w, v) }(),
+			old,
+			alWrap((w + 8)),
+			elo,
+			ehi,
+			em,
+			saRaw,
+			dsa,
+			esP,
+		)
+	}
+}
+
+// True when `op` stores an FP/SIMD register (its words are never eligible; their taint comes from `fsa-m`).
+func xavA64FpStoreOpP(op any) bool {
+	__xar_case_k := op
+	switch __xar_case_k {
+	case alSym("str-d"), alSym("stur-d"), alSym("str-s"), alSym("stur-s"), alSym("str-q"), alSym("stur-q"), alSym("stp-d-off"), alSym("stp-q-off"):
+		return true
+	default:
+		return nil
+	}
+}
+
+// Advance the eligible stack-slot set `eslots` and the forged TC-word set `tcf` across one store, call or sp change:
+// stores re-mark every word they overlap (xav-a64-word-mark-loop), while a call (the callee's frame) and raising sp
+// release the stack words below sp (xav-a64-del-below: no longer eligible, still tainted); a call with `csa` bit 40
+// (`tc-out`) marks sentinel `-16` in `tcf` so subsequent reloads from TC extra-arg words stay static-address tainted.
+func xavA64StepWords(ins []any, st []any, nsp int64, csa int64, tcoP bool) (XaiIntIntMap, XaiIntIntMap) {
+	op := alHead(ins)
+	es := alAt(st, 23)
+	tcf := alAt(st, 24)
+	__xar_case_k := op
+	switch __xar_case_k {
+	case alSym("movz"), alSym("mov-rr"), alSym("add-i"), alSym("sub-i"), alSym("cmp-i"), alSym("cmp-r"), alSym("ldur-x"), alSym("ldr-x"), alSym("ldp-off"), alSym("lbl"), alSym("tst-bm"), alSym("and-bm"), alSym("cset"), alSym("movk"), alSym("ubfm"), alSym("sbfm"):
+		if ((nsp > alAt(st, 0)) && (alLen(es) > 0)) {
+			return xavA64DelBelow(es, nsp), tcf
+		} else {
+			return es, tcf
+		}
+	default:
+		em := alAt(st, 22)
+		isSt, base, lo, hi := xavA64StoreSpan(ins)
+		isStk, boff := func() any { if alTruthy(isSt) { return xavA64StkBaseOff(base, st) }; return alValues(nil, 0) }()
+		isTc, toff := func() any { if (alTruthy(isSt) && (!alTruthy(isStk))) { return xavA64TcBaseOff(base, alAt(st, 14)) }; return alValues(nil, 0) }()
+		saRaw := alAt(st, 25)
+		sa := ((saRaw & 1073741823) | alShr(saRaw, 30))
+		dsa := func() any { if alTruthy(xavA64FpStoreOpP(op)) { return (!((alAt(st, 28) & (xavA64Vbit(xavI1(ins)) | func() any { if (alEq(op, alSym("stp-d-off")) || alEq(op, alSym("stp-q-off"))) { return xavA64Vbit(xavI2(ins)) }; return 0 }())) == 0)) }; return xavA64StoreDataSaP(ins, sa) }()
+		es1 := func() any {
+			if alTruthy(isStk) {
+				elo := alWrap((boff + lo))
+				ehi := alWrap((boff + hi))
+				return xavA64WordMarkLoop(
+					ins,
+					xavA64DelOverlap(es, elo, ehi),
+					es,
+					(elo & -8),
+					elo,
+					ehi,
+					em,
+					saRaw,
+					dsa,
+					true,
+				)
+			} else {
+				return es
+			}
+		}()
+		tcf0 := func() any {
+			if alTruthy(isTc) {
+				elo := alWrap((toff + lo))
+				ehi := alWrap((toff + hi))
+				m0 := xavA64WordMarkLoop(
+					ins,
+					xavA64DelOverlap(tcf, elo, ehi),
+					tcf,
+					(elo & -8),
+					elo,
+					ehi,
+					em,
+					saRaw,
+					dsa,
+					nil,
+				)
+				if (alTruthy(tcoP) &&
+					(!alTruthy(dsa)) &&
+					(elo >= 512) &&
+					(elo < 768) &&
+					((elo & 7) == 0) &&
+					(ehi == alWrap((elo + 8)))) {
+					return alPut(m0, elo, (alMapGetOr(m0, elo, 0) | 16))
+				} else {
+					return m0
+				}
+			} else {
+				return tcf
+			}
+		}()
+		tcf1 := func() any { if ((alEq(op, alSym("bl")) || alEq(op, alSym("blr"))) && (!((csa & 1099511627776) == 0))) { return alPut(xavA64TcfClrOvr(tcf0), -16, 2) }; return tcf0 }()
+		lim := func() any {
+			if (alEq(op, alSym("bl")) || alEq(op, alSym("blr"))) {
+				return alAt(st, 0)
+			} else if (nsp > alAt(st, 0)) {
+				return nsp
+			} else {
+				return 1
+			}
+		}()
+		return func() any { if ((lim > 0) || (alLen(es1) == 0)) { return es1 }; return xavA64DelBelow(es1, lim) }(), tcf1
+	}
+}
+
+// Accumulate return summary at `ret` from `(p0, p1, fp0, fp1, fph, tc, x0k, x0-nt5, x1-nt5)` for GPR lanes in `ret-m`
+// into 8-vec `acc`; sets `gen` bit 41 (`may-t5`) / bit 42 (`x1-may-t5`) when `x0`/`x1` carries generated static taint
+// not proven `(x & 7) != 5`.
+func xavA64SaAccRet(p0 int64, p1 int64, fp0 int64, fp1 int64, fph int64, tc any, x0k int64, x0Nt5 bool, x1Nt5 bool, retM int64, acc []any) []any {
+	gen0a := alAt(acc, 0)
+	gen0b := func() any { if ((!((retM & 1) == 0)) && (!((p0 & 1024) == 0)) && (!alTruthy(x0Nt5))) { return (gen0a | 2199023255552) }; return gen0a }()
+	gen0 := func() any { if ((!((retM & 2) == 0)) && (!((alShr(p0, 12) & 1024) == 0)) && (!alTruthy(x1Nt5))) { return (gen0b | 4398046511104) }; return gen0b }()
+	g00 := alAt(acc, 1)
+	g10 := alAt(acc, 2)
+	f00 := alAt(acc, 3)
+	f10 := alAt(acc, 4)
+	meta0 := alAt(acc, 5)
+	ek0 := alAt(acc, 6)
+	tco := xavA64SaTcOut(tc)
+	mvUsed := ((!((tco & 2048) == 0)) ||
+		(!((p0 & 576601524159907840) == 0)) ||
+		(!((p1 & 34368129024) == 0)) ||
+		(!((fp0 & 576601524159907840) == 0)) ||
+		(!((fp1 & 140771856484352) == 0)))
+	tcr0 := func() any { if alTruthy(mvUsed) { return (alAt(acc, 7) | 4294967296) }; return alAt(acc, 7) }()
+	ek1 := func() any { if ((!((retM & 2) == 0)) && (!((alShr(p0, 12) & 1024) == 0))) { return xavA64SaErrkJoin(ek0, x0k) }; return ek0 }()
+	gn1, g01, g11 := func() any { if ((retM & 1) == 0) { return alValues(gen0, g00, g10) }; return xavA64SaAccGpr(0, (p0 & 4095), gen0, g00, g10) }()
+	gn2, g02, g12 := func() any { if ((retM & 2) == 0) { return alValues(gn1, g01, g11) }; return xavA64SaAccGpr(1, (alShr(p0, 12) & 4095), gn1, g01, g11) }()
+	gn3, g03, g13 := func() any { if ((retM & 4) == 0) { return alValues(gn2, g02, g12) }; return xavA64SaAccGpr(2, (alShr(p0, 24) & 4095), gn2, g02, g12) }()
+	gn4, g04, g14 := func() any { if ((retM & 8) == 0) { return alValues(gn3, g03, g13) }; return xavA64SaAccGpr(3, (alShr(p0, 36) & 4095), gn3, g03, g13) }()
+	gn5, g05, g15 := func() any { if ((retM & 16) == 0) { return alValues(gn4, g04, g14) }; return xavA64SaAccGpr(4, (alShr(p0, 48) & 4095), gn4, g04, g14) }()
+	gn6, g06, g16 := func() any { if ((retM & 32) == 0) { return alValues(gn5, g05, g15) }; return xavA64SaAccGpr(5, (p1 & 4095), gn5, g05, g15) }()
+	gn7, g07, g17 := func() any { if ((retM & 64) == 0) { return alValues(gn6, g06, g16) }; return xavA64SaAccGpr(6, (alShr(p1, 12) & 4095), gn6, g06, g16) }()
+	gn8, g08, g18 := func() any { if ((retM & 128) == 0) { return alValues(gn7, g07, g17) }; return xavA64SaAccGpr(7, (alShr(p1, 24) & 4095), gn7, g07, g17) }()
+	if ((fp0 == 0) && (fp1 == 0) && (fph == 0)) {
+		gn18 := func() any { if ((tco & 1024) == 0) { return gn8 }; return (gn8 | 1099511627776) }()
+		meta1 := func() any { if ((tco & 1023) == 0) { return meta0 }; return (meta0 | alWrap(alShl((tco & 1023), 10))) }()
+		return []any{gn18, g08, g18, f00, f10, meta1, ek1, tcr0}
+	} else {
+		gn9, f01, f11 := xavA64SaAccFp(0, (fp0 & 4095), gn8, f00, f10)
+		gn10, f02, f12 := xavA64SaAccFp(1, (alShr(fp0, 12) & 4095), gn9, f01, f11)
+		gn11, f03, f13 := xavA64SaAccFp(2, (alShr(fp0, 24) & 4095), gn10, f02, f12)
+		gn12, f04, f14 := xavA64SaAccFp(3, (alShr(fp0, 36) & 4095), gn11, f03, f13)
+		gn13, f05, f15 := xavA64SaAccFp(4, (alShr(fp0, 48) & 4095), gn12, f04, f14)
+		gn14, f06, f16 := xavA64SaAccFp(5, (fp1 & 4095), gn13, f05, f15)
+		gn15, f07, f17 := xavA64SaAccFp(6, (alShr(fp1, 12) & 4095), gn14, f06, f16)
+		gn16, f08, f18 := xavA64SaAccFp(7, (alShr(fp1, 24) & 4095), gn15, f07, f17)
+		fg := (fph & 65535)
+		fi := alShr(fph, 16)
+		up := (alShr(fp1, 36) & 4095)
+		gn17 := func() any { if ((!(fg == 0)) && (!((up & 1024) == 0))) { return (gn16 | alWrap(alShl(fg, 24))) }; return gn16 }()
+		gn18 := func() any { if ((tco & 1024) == 0) { return gn17 }; return (gn17 | 1099511627776) }()
+		fhiPt := (func() any { if (fg == 0) { return 0 }; return (up & 1023) }() | func() any { if (fi == 0) { return 0 }; return 256 }())
+		fhiM := (func() any { if ((up & 1023) == 0) { return 0 }; return fg }() | fi)
+		meta1 := (meta0 | (alWrap(alShl((tco & 1023), 10)) | (alWrap(alShl(fhiPt, 20)) | alWrap(alShl(fhiM, 30)))))
+		return []any{gn18, g08, g18, f08, f18, meta1, ek1, tcr0}
+	}
+}
+
+// Resolve summary `(values is-user sv rt-pm)` for direct target `tgt` (handling `rt_tail_guard`, `rt_*`, and arity-scoped
+// `clo-gen`/`clo-stin`).
+func xavA64SaResolveTgt(tgt any, sums map[any]any, cloGen int64, cloStin int64, cloAstin XaiIntIntMap, imap any, idx int64) (bool, any, int64) {
+	ar := func() any {
+		if (vecp(imap) && alEqual(tgt, "rt_call_clo")) {
+			k := xavA64SaFindMovz(
+				imap,
+				alWrap((idx - 1)),
+				func() any { if (alWrap((idx - 8)) > 0) { return alWrap((idx - 8)) }; return 0 }(),
+				1,
+			)
+			if (k >= 0) {
+				return k
+			} else {
+				return -1
+			}
+		} else if (vecp(imap) && alEqual(tgt, "rt_b_funcall")) {
+			k := xavA64SaFindMovz(
+				imap,
+				alWrap((idx - 1)),
+				func() any { if (alWrap((idx - 8)) > 0) { return alWrap((idx - 8)) }; return 0 }(),
+				0,
+			)
+			if (k >= 1) {
+				return alWrap((k - 1))
+			} else {
+				return -1
+			}
+		} else if (vecp(imap) && alEqual(tgt, "rt_tail_guard")) {
+			return xavA64SaIndCallArity(
+				imap,
+				alWrap((idx - 1)),
+				func() any { if (alWrap((idx - 16)) > 0) { return alWrap((idx - 16)) }; return 0 }(),
+			)
+		} else {
+			return -1
+		}
+	}()
+	cs := xavA64SaCstinFor(cloStin, cloAstin, ar)
+	indSv := []any{
+		cloGen,
+		0,
+		0,
+		0,
+		0,
+		cs,
+		-281474976710657,
+		func() any { if ((cs & 512) == 0) { return 0 }; return 8589934591 }(),
+	}
+	if (!stringp(tgt)) {
+		return nil, indSv, 0
+	} else if (alEqual(tgt, "rt_call_clo") || alEqual(tgt, "rt_b_funcall") || alEqual(tgt, "rt_b_apply")) {
+		return nil, indSv, 0
+	} else if alEqual(tgt, "rt_tail_guard") {
+		tg := func() any { if (vecp(imap) && (idx > 0)) { return xavA64BlkRegSrc(imap, alWrap((idx - 1)), 10, 256, true) }; return nil }()
+		if stringp(tg) {
+			if alTruthy(xavStrStartsWithP(tg, "rt_")) {
+				if (alEqual(tg, "rt_call_clo") || alEqual(tg, "rt_b_funcall") || alEqual(tg, "rt_b_apply")) {
+					return nil, indSv, 0
+				} else {
+					return nil, nil, xavA64RtSaPassMask(tg)
+				}
+			} else {
+				return true, alMapGetOr(sums, tg, nil), 0
+			}
+		} else {
+			return nil, indSv, 0
+		}
+	} else if alTruthy(xavStrStartsWithP(tgt, "rt_")) {
+		return nil, nil, xavA64RtSaPassMask(tgt)
+	} else {
+		return true, alMapGetOr(sums, tgt, nil), 0
+	}
+}
+
+// Pick the first register in `(0..7)` that carries a 48-bit constant on the side(s) required by `want-a`/`want-b` and
+// differs from the other edge (when `both-p`, require both edges to hold distinct 48-bit constants).
+// local
+func xavA64DiscPickReg(ca XaiIntIntMap, cb XaiIntIntMap, r int64, wantA bool, wantB bool, bothP bool) (int64, bool, bool) {
+	if (r > 7) {
+		return -1, nil, nil
+	} else {
+		ha := alAnd(alHas(ca, r), func() any { return xavA64K48P(alGet(ca, r)) })
+		hb := alAnd(alHas(cb, r), func() any { return xavA64K48P(alGet(cb, r)) })
+		if (alTruthy(func() any {
+				if alTruthy(bothP) {
+					return alAnd(ha, func() any { return hb })
+				} else {
+					return alOr(
+						alAnd(wantA, func() any { return ha }),
+						func() any {
+							return alAnd(wantB, func() any { return hb })
+						},
+					)
+				}
+			}()) &&
+			(!(alTruthy(ha) && alTruthy(hb) && (alGet(ca, r) == alGet(cb, r))))) {
+			return r, ha, hb
+		} else {
+			return xavA64DiscPickReg(ca, cb, alWrap((r + 1)), wantA, wantB, bothP)
+		}
+	}
+}
+
+// Record or preserve diamond discriminant correlation `(100 -> k-err, 101 -> tgt, 102 -> dreg, optional 103 -> sw)` in
+// `consts`: `tgt < 0` or `sw < 0` names a unique `eslots` word and `tgt > 0` names a 30-bit GPR `sa-m` mask whose taint
+// holds only when `dreg == k-err`.
+func xavA64MergeDiscConsts(c0 XaiIntIntMap, ca XaiIntIntMap, cb XaiIntIntMap, ea XaiIntIntMap, eb XaiIntIntMap, saa int64, sab int64) XaiIntIntMap {
+	if ((alLen(ca) == 0) && (alLen(cb) == 0)) {
+		return c0
+	} else {
+		c1a := func() any { if alHas(c0, 100) { return alDel(alDel(func() any { if alHas(c0, 102) { return alDel(c0, 102) }; return c0 }(), 100), 101) }; return c0 }()
+		c1 := func() any { if alHas(c1a, 103) { return alDel(c1a, 103) }; return c1a }()
+		saA := ((saa & 1073741823) | alShr(saa, 30))
+		saB := ((sab & 1073741823) | alShr(sab, 30))
+		if (alHas(ca, 100) &&
+			alHas(ca, 101) &&
+			alTruthy(func() any {
+				k := alGet(ca, 100)
+				w := alGet(ca, 101)
+				dr := alMapGetOr(ca, 102, 0)
+				hbd := alAnd(alHas(cb, dr), func() any { return xavA64K48P(alGet(cb, dr)) })
+				return alOr(
+					(alHas(cb, 100) &&
+						alHas(cb, 101) &&
+						(alGet(cb, 100) == k) &&
+						(alGet(cb, 101) == w) &&
+						(alMapGetOr(cb, 102, 0) == dr)),
+					func() any {
+						return alOr(
+							func() any { if (w < 0) { return ((alMapGetOr(eb, w, 0) & 18) == 0) }; return ((saB & w) == 0) }(),
+							func() any {
+								return alAnd(hbd, func() any { return (alGet(cb, dr) == k) })
+							},
+						)
+					},
+				)
+			}())) {
+			k := alGet(ca, 100)
+			dr := alMapGetOr(ca, 102, 0)
+			m := alPut(alPut(alPut(c1, 100, k), 101, alGet(ca, 101)), 102, dr)
+			if (alHas(ca, 103) &&
+				alTruthy(func() any {
+					sw := alGet(ca, 103)
+					return alOr(
+						(alHas(cb, 103) && (alGet(cb, 103) == sw)),
+						func() any {
+							return alOr(
+								((alMapGetOr(eb, sw, 0) & 18) == 0),
+								func() any {
+									return alAnd(
+										alHas(cb, dr),
+										func() any {
+											return alAnd(xavA64K48P(alGet(cb, dr)), func() any { return (alGet(cb, dr) == k) })
+										},
+									)
+								},
+							)
+						},
+					)
+				}())) {
+				return alNarrow[XaiIntIntMap](alPut(m, 103, alGet(ca, 103)))
+			} else {
+				return m
+			}
+		} else if (alHas(cb, 100) &&
+			alHas(cb, 101) &&
+			alTruthy(func() any {
+				k := alGet(cb, 100)
+				w := alGet(cb, 101)
+				dr := alMapGetOr(cb, 102, 0)
+				had := alAnd(alHas(ca, dr), func() any { return xavA64K48P(alGet(ca, dr)) })
+				return alOr(
+					func() any { if (w < 0) { return ((alMapGetOr(ea, w, 0) & 18) == 0) }; return ((saA & w) == 0) }(),
+					func() any {
+						return alAnd(had, func() any { return (alGet(ca, dr) == k) })
+					},
+				)
+			}())) {
+			k := alGet(cb, 100)
+			dr := alMapGetOr(cb, 102, 0)
+			m := alPut(alPut(alPut(c1, 100, k), 101, alGet(cb, 101)), 102, dr)
+			if (alHas(cb, 103) &&
+				alTruthy(func() any {
+					sw := alGet(cb, 103)
+					return alOr(
+						((alMapGetOr(ea, sw, 0) & 18) == 0),
+						func() any {
+							return alAnd(
+								alHas(ca, dr),
+								func() any {
+									return alAnd(xavA64K48P(alGet(ca, dr)), func() any { return (alGet(ca, dr) == k) })
+								},
+							)
+						},
+					)
+				}())) {
+				return alNarrow[XaiIntIntMap](alPut(m, 103, alGet(cb, 103)))
+			} else {
+				return m
+			}
+		} else {
+			wa := xavA64DiscUniqSlot(ea, eb)
+			wb := xavA64DiscUniqSlot(eb, ea)
+			ra := (saA & (saB ^ 1073741823))
+			rb := (saB & (saA ^ 1073741823))
+			needA := (((wa < 0) && (wb == 0)) || ((ra > 0) && (rb == 0)))
+			needB := (((wb < 0) && (wa == 0)) || ((rb > 0) && (ra == 0)))
+			if ((!alTruthy(needA)) && (!alTruthy(needB))) {
+				return c1
+			} else {
+				dr0, ha0, hb0 := xavA64DiscPickReg(ca, cb, 0, needA, needB, true)
+				dr, ha, hb := func() any { if (dr0 >= 0) { return alValues(dr0, ha0, hb0) }; return xavA64DiscPickReg(ca, cb, 0, needA, needB, nil) }()
+				if (dr < 0) {
+					return c1
+				} else if (alTruthy(ha) && (wa < 0) && (wb == 0)) {
+					return alNarrow[XaiIntIntMap](alPut(alPut(alPut(c1, 100, alGet(ca, dr)), 101, wa), 102, dr))
+				} else if (alTruthy(hb) && (wb < 0) && (wa == 0)) {
+					return alNarrow[XaiIntIntMap](alPut(alPut(alPut(c1, 100, alGet(cb, dr)), 101, wb), 102, dr))
+				} else if (alTruthy(ha) && (ra > 0) && (rb == 0)) {
+					return alNarrow[XaiIntIntMap](alPut(alPut(alPut(c1, 100, alGet(ca, dr)), 101, ra), 102, dr))
+				} else if (alTruthy(hb) && (rb > 0) && (ra == 0)) {
+					return alNarrow[XaiIntIntMap](alPut(alPut(alPut(c1, 100, alGet(cb, dr)), 101, rb), 102, dr))
+				} else {
+					return c1
+				}
+			}
+		}
+	}
+}
+
+// Invalidate `(100 -> k-err, 101 -> tgt, 102 -> dreg, 103 -> sw)` in `consts` when `dreg` is written, a tracked GPR in
+// `tgt > 0` is written (preserving `mov-rr`/`csel` aliases and recording frame spills into `103`), or `sp`/a store
+// invalidates `tgt < 0` or `103`.
+func xavA64InvalDiscConsts(c XaiIntIntMap, ins []any, st []any, wmask int64, nsp int64) XaiIntIntMap {
+	w := alGet(c, 101)
+	dr := alMapGetOr(c, 102, 0)
+	drb := xavBit(dr)
+	op := alHead(ins)
+	c1 := func() any {
+		if (alHas(c, 103) &&
+			alTruthy(func() any {
+				sw := alGet(c, 103)
+				return alOr(
+					(nsp > sw),
+					func() any {
+						return func() any {
+							isSt, base, lo, hi := xavA64StoreSpan(ins)
+							return alAnd(
+								isSt,
+								func() any {
+									return func() any {
+										isStk, boff := xavA64StkBaseOff(base, st)
+										return alAnd(
+											isStk,
+											func() any {
+												return ((alWrap((boff + lo)) < alWrap((sw + 8))) && (alWrap((boff + hi)) > sw))
+											},
+										)
+									}()
+								},
+							)
+						}()
+					},
+				)
+			}())) {
+			return alDel(c, 103)
+		} else {
+			return c
+		}
+	}()
+	c2 := func() any {
+		if ((alEq(op, alSym("stur-x")) || alEq(op, alSym("str-x"))) &&
+			(w > 0) &&
+			alTruthy(alAt(st, 1)) &&
+			alEqual(xavI2(ins), 29) &&
+			alTruthy(fixnump(xavI3(ins))) &&
+			(xavI3(ins) < 0) &&
+			alTruthy(fixnump(xavI1(ins))) &&
+			(xavI1(ins) >= 0) &&
+			(xavI1(ins) < 30) &&
+			(!((w & xavBit(xavI1(ins))) == 0))) {
+			return alPut(c1, 103, alWrap((alAt(st, 3) + xavI3(ins))))
+		} else {
+			return c1
+		}
+	}()
+	if (alEq(op, alSym("mov-rr")) &&
+		(w > 0) &&
+		((wmask & drb) == 0) &&
+		alTruthy(fixnump(xavI1(ins))) &&
+		alTruthy(fixnump(xavI2(ins))) &&
+		(xavI1(ins) >= 0) &&
+		(xavI1(ins) < 30) &&
+		(xavI2(ins) >= 0) &&
+		(xavI2(ins) < 30) &&
+		(!((w & xavBit(xavI2(ins))) == 0))) {
+		return alNarrow[XaiIntIntMap](alPut(c2, 101, (w | xavBit(xavI1(ins)))))
+	} else if (alEq(op, alSym("csel")) &&
+		(w > 0) &&
+		((wmask & drb) == 0) &&
+		alTruthy(fixnump(xavI1(ins))) &&
+		alTruthy(fixnump(xavI2(ins))) &&
+		alTruthy(fixnump(xavI3(ins))) &&
+		(xavI1(ins) >= 0) &&
+		(xavI1(ins) < 30) &&
+		(xavI2(ins) >= 0) &&
+		(xavI2(ins) < 30) &&
+		(xavI3(ins) >= 0) &&
+		(xavI3(ins) < 30) &&
+		alTruthy(func() any {
+			sa := ((alAt(st, 25) & 1073741823) | alShr(alAt(st, 25), 30))
+			return (((!((w & xavBit(xavI2(ins))) == 0)) && ((sa & xavBit(xavI3(ins))) == 0)) ||
+				((!((w & xavBit(xavI3(ins))) == 0)) && ((sa & xavBit(xavI2(ins))) == 0)))
+		}())) {
+		return alNarrow[XaiIntIntMap](alPut(c2, 101, (w | xavBit(xavI1(ins)))))
+	} else if (!((wmask & drb) == 0)) {
+		d0 := alDel(alDel(func() any { if alHas(c2, 102) { return alDel(c2, 102) }; return c2 }(), 100), 101)
+		if alHas(d0, 103) {
+			return alNarrow[XaiIntIntMap](alDel(d0, 103))
+		} else {
+			return d0
+		}
+	} else if (w > 0) {
+		if ((wmask & w) == 0) {
+			return c2
+		} else {
+			nw := (w & (wmask ^ 1073741823))
+			if (nw > 0) {
+				return alNarrow[XaiIntIntMap](alPut(c2, 101, nw))
+			} else if alHas(c2, 103) {
+				return alNarrow[XaiIntIntMap](alPut(alDel(c2, 103), 101, alGet(c2, 103)))
+			} else {
+				return alNarrow[XaiIntIntMap](alDel(alDel(func() any { if alHas(c2, 102) { return alDel(c2, 102) }; return c2 }(), 100), 101))
+			}
+		}
+	} else if ((nsp > w) ||
+		alTruthy(func() any {
+			isSt, base, lo, hi := xavA64StoreSpan(ins)
+			return alAnd(
+				isSt,
+				func() any {
+					return func() any {
+						isStk, boff := xavA64StkBaseOff(base, st)
+						return alAnd(
+							isStk,
+							func() any {
+								return ((alWrap((boff + lo)) < alWrap((w + 8))) && (alWrap((boff + hi)) > w))
+							},
+						)
+					}()
+				},
+			)
+		}())) {
+		d0 := alDel(alDel(func() any { if alHas(c2, 102) { return alDel(c2, 102) }; return c2 }(), 100), 101)
+		if alHas(d0, 103) {
+			return alNarrow[XaiIntIntMap](alDel(d0, 103))
+		} else {
+			return d0
+		}
+	} else {
+		return c2
+	}
+}
+
+// Drop both `sa-m` halves for every register in `rm` and clear `eslots` bit 2 on `slot-w` (when `< 0`) on `st`.
+func xavA64StDropSaMask(st []any, rm int64, slotW int64) []any {
+	sa := alAt(st, 25)
+	m := (rm & 1073741823)
+	k := (m ^ 1073741823)
+	ns := func() any { if ((sa == 0) || (m == 0)) { return sa }; return ((sa & k) | alWrap(alShl((alShr(sa, 30) & k), 30))) }()
+	es := alAt(st, 23)
+	ov := func() any { if (slotW < 0) { return alMapGetOr(es, slotW, 0) }; return 0 }()
+	clrEs := (!((ov & 18) == 0))
+	if ((ns == sa) && (!alTruthy(clrEs))) {
+		return st
+	} else {
+		st1 := alPut(xavA64StClone(st), 25, ns)
+		nv := (ov & 13)
+		es1 := func() any { if alTruthy(clrEs) { return func() any { if (nv == 0) { return alDel(es, slotW) }; return alPut(es, slotW, nv) }() }; return es }()
+		return alNarrow[[]any](alPut(st1, 23, es1))
+	}
+}
+
+// Scan backwards from `j` down to `lim` for the last `(bl tgt)` before a `cmp-r 0 rc` branch without any intervening
+// write to `x0` or `blr`; returns the `bl` index or -1.
+// local
+func xavA64SaDiscFindBl(imap []any, j int64, lim int64) int64 {
+	if (j < lim) {
+		return -1
+	} else {
+		ins := alAt(imap, j)
+		op := alHead(ins)
+		if alEq(op, alSym("bl")) {
+			return j
+		} else if (alEq(op, alSym("blr")) || (!((xavA64GprWriteMask(ins) & 1) == 0))) {
+			return -1
+		} else {
+			return xavA64SaDiscFindBl(imap, alWrap((j - 1)), lim)
+		}
+	}
+}
+
+// Walk forward `imap[p..end)` after a discriminant-checked `(bl tgt)`, tracking `smask` (registers holding only `tgt`'s
+// `x1` return lane or clean constants), `cmask` (clean constants), and optional `x29` spill offset `soff < 0`.
+func xavA64SaDiscFwd(imap []any, p int64, end int64, smask int64, cmask int64, soff int64) (int64, int64) {
+	if ((p >= end) || ((smask == 0) && (soff == 0))) {
+		return smask, soff
+	} else {
+		ins := alAt(imap, p)
+		op := alHead(ins)
+		__xar_case_k := op
+		switch __xar_case_k {
+		case alSym("movz"), alSym("movn"):
+			d := xavI1(ins)
+			b := func() any { if (alTruthy(fixnump(d)) && (d >= 0) && (d < 30)) { return xavBit(d) }; return 0 }()
+			return xavA64SaDiscFwd(imap, alWrap((p + 1)), end, (smask & (b ^ 1073741823)), (cmask | b), soff)
+		case alSym("mov-rr"):
+			d := xavI1(ins)
+			sr := xavI2(ins)
+			b := func() any { if (alTruthy(fixnump(d)) && (d >= 0) && (d < 30)) { return xavBit(d) }; return 0 }()
+			sb := func() any { if (alTruthy(fixnump(sr)) && (sr >= 0) && (sr < 30)) { return xavBit(sr) }; return 0 }()
+			k := (b ^ 1073741823)
+			if (!((smask & sb) == 0)) {
+				return xavA64SaDiscFwd(imap, alWrap((p + 1)), end, (smask | b), (cmask & k), soff)
+			} else if (!((cmask & sb) == 0)) {
+				return xavA64SaDiscFwd(imap, alWrap((p + 1)), end, (smask & k), (cmask | b), soff)
+			} else {
+				return xavA64SaDiscFwd(imap, alWrap((p + 1)), end, (smask & k), (cmask & k), soff)
+			}
+		case alSym("csel"):
+			d := xavI1(ins)
+			a := xavI2(ins)
+			c := xavI3(ins)
+			b := func() any { if (alTruthy(fixnump(d)) && (d >= 0) && (d < 30)) { return xavBit(d) }; return 0 }()
+			ab := func() any { if (alTruthy(fixnump(a)) && (a >= 0) && (a < 30)) { return xavBit(a) }; return 0 }()
+			cb := func() any { if (alTruthy(fixnump(c)) && (c >= 0) && (c < 30)) { return xavBit(c) }; return 0 }()
+			k := (b ^ 1073741823)
+			as := (!((smask & ab) == 0))
+			ac := (!((cmask & ab) == 0))
+			cs := (!((smask & cb) == 0))
+			cc := (!((cmask & cb) == 0))
+			if ((alTruthy(as) && alTruthy(cs)) ||
+				(alTruthy(as) && alTruthy(cc)) ||
+				(alTruthy(cs) && alTruthy(ac))) {
+				return xavA64SaDiscFwd(imap, alWrap((p + 1)), end, (smask | b), (cmask & k), soff)
+			} else if (alTruthy(ac) && alTruthy(cc)) {
+				return xavA64SaDiscFwd(imap, alWrap((p + 1)), end, (smask & k), (cmask | b), soff)
+			} else {
+				return xavA64SaDiscFwd(imap, alWrap((p + 1)), end, (smask & k), (cmask & k), soff)
+			}
+		case alSym("stur-x"), alSym("str-x"):
+			r := xavI1(ins)
+			b := xavI2(ins)
+			o := xavI3(ins)
+			rb := func() any { if (alTruthy(fixnump(r)) && (r >= 0) && (r < 30)) { return xavBit(r) }; return 0 }()
+			ns := func() any {
+				if (alEqual(b, 29) && (o < 0) && (!((smask & rb) == 0))) {
+					return o
+				} else if (alEqual(b, 29) && (o == soff)) {
+					return 0
+				} else {
+					return soff
+				}
+			}()
+			return xavA64SaDiscFwd(imap, alWrap((p + 1)), end, smask, cmask, ns)
+		default:
+			k := ((xavA64GprWriteMask(ins) & 1073741823) ^ 1073741823)
+			return xavA64SaDiscFwd(imap, alWrap((p + 1)), end, (smask & k), (cmask & k), soff)
+		}
+	}
+}
+
+// When `imap[s..e)` ends in `(cmp-r 0 rc) (bcond "eq"/"ne" _)` testing `x0 == k-test` against either a diamond
+// discriminant `(100 -> k-err, 101 -> w)` or a same-block `(bl tgt)` whose summary proves `x1` has generated static
+// taint only at `x0 == k-err != k-test` (with bit 25 `x1-gen-only` set), return `(values reg-mask slot-w)` to clear.
+func xavA64SaDiscClear(imap []any, s int64, i0 int64, st []any, sums map[any]any) (int64, int64) {
+	if (i0 < alWrap((s + 2))) {
+		return 0, 0
+	} else {
+		ins1 := alAt(imap, alWrap((i0 - 1)))
+		if (!(alEq(alHead(ins1), alSym("cmp-r")))) {
+			return 0, 0
+		} else {
+			a := xavI1(ins1)
+			b := xavI2(ins1)
+			consts := alAt(st, 13)
+			dr := func() any { if (alHas(consts, 100) && alHas(consts, 101)) { return alMapGetOr(consts, 102, 0) }; return 0 }()
+			rc := func() any {
+				if alEqual(a, dr) {
+					return b
+				} else if alEqual(b, dr) {
+					return a
+				} else if alEqual(a, 0) {
+					return b
+				} else if alEqual(b, 0) {
+					return a
+				} else {
+					return -1
+				}
+			}()
+			if ((rc < 0) || (!(alHas(consts, rc))) || (!(alTruthy(xavA64K48P(alGet(consts, rc)))))) {
+				return 0, 0
+			} else {
+				kTest := alGet(consts, rc)
+				fromC := (alHas(consts, 100) &&
+					alHas(consts, 101) &&
+					(alEqual(a, dr) || alEqual(b, dr)) &&
+					(!(alGet(consts, 100) == kTest)))
+				t1 := func() any { if alTruthy(fromC) { return alGet(consts, 101) }; return 0 }()
+				rm0 := func() any { if (alTruthy(fromC) && (t1 > 0)) { return t1 }; return 0 }()
+				so0 := func() any {
+					if (alTruthy(fromC) && (t1 < 0)) {
+						return t1
+					} else if (alTruthy(fromC) && alHas(consts, 103)) {
+						return alGet(consts, 103)
+					} else {
+						return 0
+					}
+				}()
+				if ((alAt(st, 25) == 0) && (alLen(alAt(st, 23)) == 0)) {
+					return 0, 0
+				} else {
+					lim := func() any { if (alWrap((i0 - 18)) > s) { return alWrap((i0 - 18)) }; return s }()
+					bi := xavA64SaDiscFindBl(imap, alWrap((i0 - 2)), lim)
+					tgt := func() any { if (bi >= 0) { return xavI1(alAt(imap, bi)) }; return nil }()
+					sv := func() any { if stringp(tgt) { return alMapGetOr(sums, tgt, nil) }; return nil }()
+					if (vecp(sv) &&
+						(alLen(sv) >= 7) &&
+						alTruthy(xavA64K48P(alAt(sv, 6))) &&
+						(!(alAt(sv, 6) == kTest)) &&
+						(!((alAt(st, 20) & 33554432) == 0))) {
+						rm, soff := xavA64SaDiscFwd(imap, alWrap((bi + 1)), alWrap((i0 - 1)), 2, 0, 0)
+						return (rm0 | rm), func() any { if (alTruthy(alAt(st, 1)) && (soff < 0)) { return alWrap((alAt(st, 3) + soff)) }; return so0 }()
+					} else {
+						return rm0, so0
+					}
+				}
+			}
+		}
+	}
+}
+
+// If `imap[j]` (or `imap[j-2]` across a single `cmp-i`/`bcond` guard with no intervening write to `r` or `[x29+off]`)
+// is `(ldur-x r 29 off)` / `(ldr-x r 29 off)` with `off < 0` and `st` is framed, drop `hi`-only taint (bit 16) -- or
+// both bits (`18`) when `both-p` -- from the corresponding `eslots` word `fpo + off`.
+func xavA64StDropSlotFromLd(st []any, imap []any, j int64, r int64, bothP bool) []any {
+	if ((!(alTruthy(alAt(st, 1)))) || (j < 0) || (r < 0) || (r >= 30)) {
+		return st
+	} else {
+		ins0 := alAt(imap, j)
+		ins := func() any {
+			if ((alEq(alHead(ins0), alSym("ldur-x")) || alEq(alHead(ins0), alSym("ldr-x"))) &&
+				alEqual(xavI1(ins0), r) &&
+				alEqual(xavI2(ins0), 29)) {
+				return ins0
+			} else if ((j >= 2) &&
+				alEq(alHead(ins0), alSym("bcond")) &&
+				alEq(alHead(alAt(imap, alWrap((j - 1)))), alSym("cmp-i"))) {
+				return alAt(imap, alWrap((j - 2)))
+			} else {
+				return ins0
+			}
+		}()
+		if ((alEq(alHead(ins), alSym("ldur-x")) || alEq(alHead(ins), alSym("ldr-x"))) &&
+			alEqual(xavI1(ins), r) &&
+			alEqual(xavI2(ins), 29) &&
+			alTruthy(fixnump(xavI3(ins))) &&
+			(xavI3(ins) < 0)) {
+			w := alWrap((alAt(st, 3) + xavI3(ins)))
+			es := alAt(st, 23)
+			ov := alMapGetOr(es, w, 0)
+			clr := func() any { if alTruthy(bothP) { return 18 }; return 16 }()
+			if ((ov & clr) == 0) {
+				return st
+			} else {
+				nv := (ov & (clr ^ 31))
+				return alNarrow[[]any](alPut(xavA64StClone(st), 23, func() any { if (nv == 0) { return alDel(es, w) }; return alPut(es, w, nv) }()))
+			}
+		} else {
+			return st
+		}
+	}
+}
+
+// Drop each spilled `4000+off` consts marker whose `x29` word `[off, off + 8)` store `ins` may overwrite (any span on a
+// stack base, every key on a frame pointer of unknown offset), skipping in O(1) when no `4000` spill sentinel is present.
+func xavA64ConstsSlotInval(c XaiIntIntMap, ins []any, st []any) XaiIntIntMap {
+	if (!(alHas(c, 4000))) {
+		return c
+	} else {
+		isSt, base, lo, hi := xavA64StoreSpan(ins)
+		if (!alTruthy(isSt)) {
+			return c
+		} else {
+			isStk, boff := xavA64StkBaseOff(base, st)
+			fpo := alAt(st, 3)
+			alo := alWrap((boff + lo))
+			ahi := alWrap((boff + hi))
+			all := alAnd(
+				(!alTruthy(isStk)),
+				func() any {
+					return alAnd((base < 31), func() any { return xavA64FramePtrRegP(base, st) })
+				},
+			)
+			if ((!alTruthy(isStk)) && (!alTruthy(all))) {
+				return c
+			} else {
+				return alMapFold(func(m XaiIntIntMap, k int64, _v any) XaiIntIntMap {
+					if ((k >= 3000) &&
+						(k < 4000) &&
+						(alTruthy(all) ||
+							((alWrap((fpo + alWrap((k - 4000)))) < ahi) && (alWrap((fpo + alWrap((k - 3992)))) > alo)))) {
+						return alNarrow[XaiIntIntMap](alDel(m, k))
+					} else {
+						return m
+					}
+				}, c, c)
+			}
+		}
+	}
+}
+
+// Track MV `:ok`/`:err` discriminant keys (`100..101`) and `rt_alloc_clo` exact target markers after `bl`, `cset`
+// unsigned-bound flags (`5000`), static-closure markers on `adr-lbl-add`, and `4000+off` frame spills/reloads.
+func xavA64StepConstsExtra(op AlSym, ins []any, st []any, ctx []any, csa int64, nconsts1 XaiIntIntMap, idx int64) XaiIntIntMap {
+	__xar_case_k := op
+	switch __xar_case_k {
+	case alSym("bl"):
+		if (alEqual(xavI1(ins), "rt_alloc_clo") && (idx > 0) && vecp(alAt(ctx, 3))) {
+			cl := xavA64BlkRegSrc(alAt(ctx, 3), alWrap((idx - 1)), 0, 256, true)
+			if (stringp(cl) && alHas(alAt(ctx, 2), cl)) {
+				sv := alMapGetOr(alAt(alAt(ctx, 9), 0), cl, nil)
+				sm := func() any { if (sv == nil) { return 0 }; return (alAt(sv, 5) & 1023) }()
+				return alNarrow[XaiIntIntMap](alPut(nconsts1, 0, alWrap((-281474976711000 - sm))))
+			} else {
+				return nconsts1
+			}
+		} else if (stringp(xavI1(ins)) && (!((csa & 2199023255552) == 0))) {
+			sv := alMapGetOr(alAt(alAt(ctx, 9), 0), xavI1(ins), nil)
+			if (vecp(sv) && (alLen(sv) >= 7) && alTruthy(xavA64K48P(alAt(sv, 6)))) {
+				return alNarrow[XaiIntIntMap](alPut(alPut(nconsts1, 100, alAt(sv, 6)), 101, 2))
+			} else {
+				return nconsts1
+			}
+		} else {
+			return nconsts1
+		}
+	case alSym("cset"):
+		d := xavI1(ins)
+		cc := xavI2(ins)
+		if (alTruthy(fixnump(d)) &&
+			(d >= 0) &&
+			(d < 30) &&
+			(alEqual(cc, "cc") || alEqual(cc, "lo") || alEqual(cc, "b")) &&
+			(idx > 0) &&
+			vecp(alAt(ctx, 3))) {
+			p1 := alAt(alAt(ctx, 3), alWrap((idx - 1)))
+			if (alEq(alHead(p1), alSym("cmp-i")) &&
+				alTruthy(fixnump(xavI1(p1))) &&
+				(xavI1(p1) >= 0) &&
+				(xavI1(p1) < 30) &&
+				(!(xavI1(p1) == d)) &&
+				alTruthy(fixnump(xavI2(p1))) &&
+				(xavI2(p1) >= 1) &&
+				(xavI2(p1) < 4096)) {
+				return alNarrow[XaiIntIntMap](alPut(alPut(nconsts1, alWrap((5000 + d)), (alWrap(alShl(xavI1(p1), 12)) | xavI2(p1))), 5030, 1))
+			} else {
+				return nconsts1
+			}
+		} else {
+			return nconsts1
+		}
+	case alSym("stur-x"), alSym("str-x"):
+		if ((alLen(alAt(st, 13)) > 0) &&
+			alEqual(xavI2(ins), 29) &&
+			alTruthy(fixnump(xavI3(ins))) &&
+			(xavI3(ins) < 0) &&
+			(xavI3(ins) >= -1000) &&
+			alTruthy(fixnump(xavI1(ins))) &&
+			(xavI1(ins) >= 0) &&
+			(xavI1(ins) < 30)) {
+			k := alWrap((4000 + xavI3(ins)))
+			v := alMapGetOr(alAt(st, 13), xavI1(ins), 0)
+			if alTruthy(xavA64RoMarkP(v)) {
+				return alNarrow[XaiIntIntMap](alPut(alPut(nconsts1, k, v), 4000, 1))
+			} else if alHas(nconsts1, k) {
+				return alNarrow[XaiIntIntMap](alDel(nconsts1, k))
+			} else {
+				return nconsts1
+			}
+		} else {
+			return nconsts1
+		}
+	case alSym("ldur-x"), alSym("ldr-x"):
+		if (alHas(nconsts1, 4000) &&
+			alEqual(xavI2(ins), 29) &&
+			alTruthy(fixnump(xavI3(ins))) &&
+			(xavI3(ins) < 0) &&
+			(xavI3(ins) >= -1000) &&
+			alTruthy(fixnump(xavI1(ins))) &&
+			(xavI1(ins) >= 0) &&
+			(xavI1(ins) < 30) &&
+			alHas(nconsts1, alWrap((4000 + xavI3(ins))))) {
+			return alNarrow[XaiIntIntMap](alPut(nconsts1, xavI1(ins), alGet(nconsts1, alWrap((4000 + xavI3(ins))))))
+		} else {
+			return nconsts1
+		}
+	case alSym("stp-off"):
+		if ((alLen(alAt(st, 13)) > 0) &&
+			alEqual(xavI3(ins), 29) &&
+			alTruthy(fixnump(xavI4(ins))) &&
+			(xavI4(ins) < 0) &&
+			(xavI4(ins) >= -125)) {
+			o1 := alWrap((8 * xavI4(ins)))
+			o2 := alWrap((o1 + 8))
+			k1 := alWrap((4000 + o1))
+			k2 := alWrap((4000 + o2))
+			r1 := xavI1(ins)
+			r2 := xavI2(ins)
+			v1 := func() any { if (alTruthy(fixnump(r1)) && (r1 >= 0) && (r1 < 30)) { return alMapGetOr(alAt(st, 13), r1, 0) }; return 0 }()
+			v2 := func() any { if (alTruthy(fixnump(r2)) && (r2 >= 0) && (r2 < 30)) { return alMapGetOr(alAt(st, 13), r2, 0) }; return 0 }()
+			m1 := func() any {
+				if alTruthy(xavA64RoMarkP(v1)) {
+					return alPut(alPut(nconsts1, k1, v1), 4000, 1)
+				} else if alHas(nconsts1, k1) {
+					return alDel(nconsts1, k1)
+				} else {
+					return nconsts1
+				}
+			}()
+			if alTruthy(xavA64RoMarkP(v2)) {
+				return alNarrow[XaiIntIntMap](alPut(alPut(m1, k2, v2), 4000, 1))
+			} else if alHas(m1, k2) {
+				return alNarrow[XaiIntIntMap](alDel(m1, k2))
+			} else {
+				return m1
+			}
+		} else {
+			return nconsts1
+		}
+	case alSym("ldp-off"):
+		if ((alLen(nconsts1) > 0) &&
+			alEqual(xavI3(ins), 29) &&
+			alTruthy(fixnump(xavI4(ins))) &&
+			(xavI4(ins) < 0) &&
+			(xavI4(ins) >= -125)) {
+			o1 := alWrap((8 * xavI4(ins)))
+			o2 := alWrap((o1 + 8))
+			k1 := alWrap((4000 + o1))
+			k2 := alWrap((4000 + o2))
+			r1 := xavI1(ins)
+			r2 := xavI2(ins)
+			m1 := func() any { if (alTruthy(fixnump(r1)) && (r1 >= 0) && (r1 < 30) && alHas(nconsts1, k1)) { return alPut(nconsts1, r1, alGet(nconsts1, k1)) }; return nconsts1 }()
+			if (alTruthy(fixnump(r2)) && (r2 >= 0) && (r2 < 30) && alHas(m1, k2)) {
+				return alNarrow[XaiIntIntMap](alPut(m1, r2, alGet(m1, k2)))
+			} else {
+				return m1
+			}
+		} else {
+			return nconsts1
+		}
+	case alSym("adr-lbl-add"):
+		if (alEqual(xavI3(ins), 4) &&
+			alTruthy(fixnump(xavI1(ins))) &&
+			(xavI1(ins) >= 0) &&
+			(xavI1(ins) < 30) &&
+			stringp(xavI2(ins)) &&
+			alTruthy(xavScloLblP(xavI2(ins)))) {
+			ls := xavScloCodeLbls(xavI2(ins))
+			fe := alAt(ctx, 5)
+			sums := alAt(alAt(ctx, 9), 0)
+			ok := alAnd(
+				pairp(ls),
+				func() any {
+					return xavListFold(
+						func(a bool, f string) bool {
+							return (alTruthy(a) || alHas(fe, f))
+						},
+						nil,
+						ls,
+					)
+				},
+			)
+			if (!alTruthy(ok)) {
+				return nconsts1
+			} else {
+				sm := xavListFold(
+					func(m int64, f string) int64 {
+						sv := alMapGetOr(sums, f, nil)
+						if (sv == nil) {
+							return m
+						} else {
+							return (m | (alAt(sv, 5) & 1023))
+						}
+					},
+					0,
+					ls,
+				)
+				return alNarrow[XaiIntIntMap](alPut(nconsts1, xavI1(ins), alWrap((-281474976711000 - sm))))
+			}
+		} else {
+			return nconsts1
+		}
+	default:
+		return nconsts1
+	}
+}
+
+// Insert block id `b` into ascending deduplicated list `q` (O(1) on 1-2 element diamond frontiers, zero HAMT overhead).
+func xavA64SaInsBlk(b int64, q []any) []any {
+	if (q == nil) {
+		return []any{b}
+	} else if (b == alHead(q)) {
+		return q
+	} else if (b < alHead(q)) {
+		return alCons(b, q)
+	} else {
+		return alCons(alHead(q), xavA64SaInsBlk(b, alTail(q)))
+	}
+}
+
+// Test whether GPR `r` (`0..28`) has its unboxed `nt5` bit (bits `30..58` of `tcm`) set.
+func xavA64TcmNt5P(tcm int64, r int64) bool {
+	return ((r >= 0) && (r < 29) && (!((alShr(tcm, 30) & xavBit(r)) == 0)))
+}
+
+// Set or clear GPR `r`'s `nt5` bit (`30+r`) in packed `tcm` without altering low 30 TC-derived bits.
+func xavA64TcmSetNt5(tcm int64, r int64, on bool) int64 {
+	if ((r < 0) || (r >= 29)) {
+		return tcm
+	} else {
+		b := alWrap(alShl(1, alWrap((30 + r))))
+		if alTruthy(on) {
+			return (tcm | b)
+		} else {
+			return (tcm & (b ^ 576460752303423487))
+		}
+	}
+}
+
+// Compute 5-bit non-zero lane mask of a 60-bit packed 5x12-bit provenance word `w` in O(1) without loops.
+// local
+func xavA64P5Nz(w int64) int64 {
+	if (w == 0) {
+		return 0
+	} else {
+		return (func() any { if ((w & 4095) == 0) { return 0 }; return 1 }() | (func() any { if ((w & 16773120) == 0) { return 0 }; return 2 }() | (func() any { if ((w & 68702699520) == 0) { return 0 }; return 4 }() | (func() any { if ((w & 281406257233920) == 0) { return 0 }; return 8 }() | func() any { if ((w & 1152640029630136320) == 0) { return 0 }; return 16 }()))))
+	}
+}
+
+// Compute 29-bit mask of GPRs `0..28` with non-zero provenance in packed summary state `sv` in O(1).
+// local
+func xavA64SaNz29(sv []any, _r int64, _acc int64) int64 {
+	return (xavA64P5Nz(alAt(sv, 0)) | (alWrap(alShl(xavA64P5Nz(alAt(sv, 1)), 5)) | (alWrap(alShl(xavA64P5Nz(alAt(sv, 2)), 10)) | (alWrap(alShl(xavA64P5Nz(alAt(sv, 3)), 15)) | (alWrap(alShl(xavA64P5Nz(alAt(sv, 4)), 20)) | alWrap(alShl((xavA64P5Nz(alAt(sv, 5)) & 15), 25)))))))
+}
+
+// Join packed `tcm` (`bits 0..29` = OR of TC-derived GPRs; `bits 30..58` = `nt5` intersection with clean-reg vacuity).
+func xavA64TcmJoin(ov []any, sv []any) int64 {
+	ta := alAt(ov, 10)
+	tb := alAt(sv, 10)
+	tlo := ((ta & 1073741823) | (tb & 1073741823))
+	na := alShr(ta, 30)
+	nb := alShr(tb, 30)
+	if (na == nb) {
+		return (tlo | alWrap(alShl(na, 30)))
+	} else {
+		nza := xavA64SaNz29(ov, 0, 0)
+		nzb := xavA64SaNz29(sv, 0, 0)
+		nj := ((na | (nza ^ 536870911)) & (nb | (nzb ^ 536870911)))
+		return (tlo | alWrap(alShl(nj, 30)))
+	}
+}
+
+// Update `sp-off` across `movk d imm hw` (maintaining 48-bit `x1` constant in key `390`).
+func xavA64SaMovkSpoff(ins []any, d any, spOff any) any {
+	so0 := func() any { if (spOff == nil) { return nil }; return xavA64SpoffDel(spOff, d) }()
+	if (alEqual(d, 1) && (!(spOff == nil)) && alHas(spOff, 390) && (xavI3(ins) <= 2)) {
+		ok := alGet(spOff, 390)
+		hw := xavI3(ins)
+		lo := (ok & 281474976710655)
+		nk := ((lo & (alWrap(alShl(65535, alWrap((hw * 16)))) ^ 281474976710655)) | alWrap(alShl(xavI2(ins), alWrap((hw * 16)))))
+		return alPut(func() any { if (so0 == nil) { return map[any]any{} }; return so0 }(), 390, nk)
+	} else {
+		return so0
+	}
+}
+
+// Compute updated `nt5` bit for `d` on a 2-source ALU/csel op (preserving `nt5` on `csel` when both operands are clean
+// or `nt5`), returning updated packed `tcm`.
+func xavA64SaCselTcm(op AlSym, d int64, s1 any, s2 any, p0 int64, p1 int64, p2 int64, p3 int64, p4 int64, p5 int64, nt int64) int64 {
+	on := alAnd(
+		alEq(op, alSym("csel")),
+		func() any {
+			return alAnd(
+				alOr(
+					(xavA64PGet(s1, p0, p1, p2, p3, p4, p5) == 0),
+					func() any {
+						return alAnd(fixnump(s1), func() any { return xavA64TcmNt5P(nt, s1) })
+					},
+				),
+				func() any {
+					return alOr(
+						(xavA64PGet(s2, p0, p1, p2, p3, p4, p5) == 0),
+						func() any {
+							return alAnd(fixnump(s2), func() any { return xavA64TcmNt5P(nt, s2) })
+						},
+					)
+				},
+			)
+		},
+	)
+	return xavA64TcmSetNt5(nt, d, on)
+}
+
+// Update `tcm` across a 1-source ALU op (`mov-rr`, `and-bm`, `add-i`, etc.), preserving low TC bits and high `nt5` bits.
+func xavA64SaAlu1Tcm(op AlSym, ins []any, d int64, sr any, v int64, isBm bool, tcm int64) int64 {
+	db := xavBit(d)
+	k := (db ^ 2147483647)
+	sb := func() any { if (alTruthy(fixnump(sr)) && (sr >= 0) && (sr < 31)) { return xavBit(sr) }; return 0 }()
+	nt0 := (((tcm & 1073741823) & k) | (268435456 | (tcm & 576460751229681664)))
+	nt1 := func() any { if ((!(((tcm & 1073741823) & sb) == 0)) && (!alTruthy(isBm))) { return (nt0 | db) }; return nt0 }()
+	return xavA64TcmSetNt5(
+		nt1,
+		d,
+		alOr(
+			alAnd(
+				alEq(op, alSym("mov-rr")),
+				func() any {
+					return alAnd(fixnump(sr), func() any { return xavA64TcmNt5P(tcm, sr) })
+				},
+			),
+			func() any {
+				return ((alEq(op, alSym("and-bm")) && alEqual(xavI3(ins), 61) && alEqual(xavI4(ins), 60)) || (v == 0))
+			},
+		),
+	)
+}
+
+// Refine `sp-off` after a 1-source ALU op: record 48-bit `x1` constant on `mov-rr 1 sr`.
+func xavA64SaAlu1Spoff(op AlSym, imap []any, i int64, d any, sr any, so1a any) any {
+	if (alEq(op, alSym("mov-rr")) && alEqual(d, 1) && alTruthy(fixnump(sr)) && (sr >= 0) && (sr < 30)) {
+		k1 := xavA64SaFindK48(
+			imap,
+			alWrap((i - 1)),
+			func() any { if (alWrap((i - 12)) > 0) { return alWrap((i - 12)) }; return 0 }(),
+			sr,
+		)
+		if alTruthy(xavA64K48P(k1)) {
+			return alPut(func() any { if (so1a == nil) { return map[any]any{} }; return so1a }(), 390, k1)
+		} else {
+			return so1a
+		}
+	} else {
+		return so1a
+	}
+}
+
+// Advance the AArch64 unwritten stack byte set (state slot 32, entry-SP-relative ascending disjoint ranges via `xav-us-*`):
+// lowering sp adds newly allocated bytes as unwritten, raising sp drops freed bytes, `stp-pre` writes `[nsp, nsp+16)`
+// (except the frame-record and catch-top spills, which stay protected separately) and any own-frame store cuts its span.
+func xavA64StepUs(ins []any, st []any, nsp int64) any {
+	op := alHead(ins)
+	oldSp := alAt(st, 0)
+	u0 := alAt(st, 32)
+	if (alEq(op, alSym("stp-pre")) && (xavI3(ins) == 31)) {
+		u1 := func() any { if (alWrap((nsp + 16)) < oldSp) { return xavUsAdd(u0, alWrap((nsp + 16)), oldSp, nil) }; return u0 }()
+		if (alEqual(ins, []any{alSym("stp-pre"), 29, 30, 31, -2}) ||
+			alEqual(ins, []any{alSym("stp-pre"), 9, 30, 31, -2})) {
+			return u1
+		} else {
+			return xavUsCut(u1, nsp, alWrap((nsp + 16)))
+		}
+	} else if (nsp < oldSp) {
+		return xavUsAdd(u0, nsp, oldSp, nil)
+	} else if (nsp > oldSp) {
+		return xavUsDropBelow(u0, nsp)
+	} else if (u0 == nil) {
+		return nil
+	} else {
+		__xar_case_k := op
+		switch __xar_case_k {
+		case alSym("stur-x"), alSym("str-x"), alSym("stur-d"), alSym("str-d"), alSym("stur-w"), alSym("str-w"), alSym("stur-s"), alSym("str-s"), alSym("stur-h"), alSym("str-h"), alSym("stur-b"), alSym("str-b"), alSym("stur-q"), alSym("str-q"), alSym("stp-off"), alSym("stp-d-off"), alSym("stp-q-off"):
+			_, base, lo, hi := xavA64StoreSpan(ins)
+			isStk, boff := xavA64StkBaseOff(base, st)
+			if alTruthy(isStk) {
+				return xavUsCut(u0, alWrap((boff + lo)), alWrap((boff + hi)))
+			} else {
+				return u0
+			}
+		default:
+			return u0
+		}
+	}
+}
+
+// Update `sp-off` across `ldp-off r1 r2 29 off` for spilled `4000+off` (`xstr_*` / `xba_dfk_*`) markers.
+func xavA64SaLdpSpoff(op AlSym, ins []any, so0 any, spOff any) any {
+	if (alEq(op, alSym("ldp-off")) &&
+		(!(spOff == nil)) &&
+		alEqual(xavI3(ins), 29) &&
+		alTruthy(fixnump(xavI4(ins))) &&
+		(xavI4(ins) < 0) &&
+		(xavI4(ins) >= -125)) {
+		o1 := alWrap((8 * xavI4(ins)))
+		o2 := alWrap((o1 + 8))
+		k1 := alWrap((4000 + o1))
+		k2 := alWrap((4000 + o2))
+		r1 := xavI1(ins)
+		r2 := xavI2(ins)
+		s1 := func() any { if (alTruthy(fixnump(r1)) && (r1 >= 0) && (r1 < 30) && alHas(spOff, k1)) { return alPut(func() any { if (so0 == nil) { return map[any]any{} }; return so0 }(), alWrap((300 + r1)), alGet(spOff, k1)) }; return so0 }()
+		if (alTruthy(fixnump(r2)) && (r2 >= 0) && (r2 < 30) && alHas(spOff, k2)) {
+			return alPut(func() any { if (s1 == nil) { return map[any]any{} }; return s1 }(), alWrap((300 + r2)), alGet(spOff, k2))
+		} else {
+			return s1
+		}
+	} else {
+		return so0
+	}
+}
+
+// Update `(values sp-off spm tcm)` across a single-register load `(ldur-x/ldr-x/...)` into `d` from `(b, off)`,
+// preserving `100+d` alias slots (only when `has-wr`), `4000+off` `xstr_*` spills, and `380` `may-t5 == 0` spills.
+func xavA64SaLdSpoff(op AlSym, ins []any, d int64, off int64, spOff any, spm1a int64, tcm1a int64, hasWr bool) (any, int64, int64) {
+	isX := ((alEq(op, alSym("ldur-x")) || alEq(op, alSym("ldr-x"))) && alEqual(xavI2(ins), 29))
+	so0 := func() any { if (spOff == nil) { return nil }; return xavA64SpoffDel(spOff, d) }()
+	so1a := func() any { if (alTruthy(hasWr) && alTruthy(isX) && (d < 19) && (off < 0)) { return alPut(func() any { if (so0 == nil) { return map[any]any{} }; return so0 }(), alWrap((100 + d)), off) }; return so0 }()
+	so1 := func() any {
+		if (alTruthy(isX) &&
+			(off < 0) &&
+			(off >= -1000) &&
+			(!(spOff == nil)) &&
+			alHas(spOff, alWrap((4000 + off)))) {
+			return alPut(func() any { if (so1a == nil) { return map[any]any{} }; return so1a }(), alWrap((300 + d)), alGet(spOff, alWrap((4000 + off))))
+		} else {
+			return so1a
+		}
+	}()
+	hit380 := alAnd(
+		isX,
+		func() any {
+			return ((!(spOff == nil)) && alHas(spOff, 380) && (off == alGet(spOff, 380)))
+		},
+	)
+	tcm1 := xavA64TcmSetNt5(tcm1a, d, hit380)
+	spm1 := func() any {
+		if (alTruthy(hit380) && (d == 0)) {
+			return (spm1a | 8796093022208)
+		} else if (alTruthy(hit380) && (d == 1)) {
+			return (spm1a | 17592186044416)
+		} else {
+			return spm1a
+		}
+	}()
+	return so1, spm1, tcm1
+}
+
+// Update `tcm[30..58]` across `(ldp-off/ldp-post r1 r2 b imm)`, clearing overwritten `r1`/`r2` bits and restoring `380`.
+func xavA64SaLdpTcm(op AlSym, r1 int64, r2 int64, b int64, off int64, spOff any, tcm0 int64) int64 {
+	t1 := xavA64TcmSetNt5(xavA64TcmSetNt5(tcm0, r1, nil), r2, nil)
+	if (alEq(op, alSym("ldp-off")) && alEqual(b, 29) && (!(spOff == nil)) && alHas(spOff, 380)) {
+		if (alGet(spOff, 380) == off) {
+			return xavA64TcmSetNt5(t1, r1, true)
+		} else if (alGet(spOff, 380) == alWrap((off + 8))) {
+			return xavA64TcmSetNt5(t1, r2, true)
+		} else {
+			return t1
+		}
+	} else {
+		return t1
+	}
+}
+
+// Scan backward from `j` down to `s` (stopping at any label, call, or write to `x1`) to find a spill `(stur-x 1 29 off)`
+// matching `off < 0` so a `:ok`/`:err` MV-discriminant clearing `x1` also clears its spilled frame copy.
+func xavA64SaFindX1Spill(imap []any, s int64, j int64) int64 {
+	if (j < s) {
+		return 0
+	} else {
+		ins := alAt(imap, j)
+		op := alHead(ins)
+		if ((alEq(op, alSym("stur-x")) || alEq(op, alSym("str-x"))) &&
+			alEqual(xavI1(ins), 1) &&
+			alEqual(xavI2(ins), 29) &&
+			alTruthy(fixnump(xavI3(ins))) &&
+			(xavI3(ins) < 0)) {
+			return xavI3(ins)
+		} else if (alEq(op, alSym("lbl")) ||
+			alEq(op, alSym("bl")) ||
+			alEq(op, alSym("blr")) ||
+			alEq(op, alSym("b")) ||
+			alEq(op, alSym("br")) ||
+			alEq(op, alSym("ret"))) {
+			return 0
+		} else if (!((xavA64GprWriteMask(ins) & 2) == 0)) {
+			return 0
+		} else {
+			return xavA64SaFindX1Spill(imap, s, alWrap((j - 1)))
+		}
+	}
+}
+
+// Apply callee summary `sv` (returns, FP, TC-out, store sinks) to caller's provenance state, or runtime field-reader mask
+// `rt-pm`; when `staged-p` holds (`rt_call_clo`, `rt_b_funcall`, `rt_b_apply`), GPR args come from `sp-staged`.
+func xavA64SaCallEffect(sv any, rtPm int64, p0 int64, p1 int64, fp0 int64, fp1 int64, fph int64, tc any, stagedP bool, spStaged int64, tcProbe int64) (int64, int64, int64, int64, int64, any, int64, int64) {
+	d815 := (fp1 & 1152640029630136320)
+	if (!(rtPm == 0)) {
+		return xavA64SaApplyDep(rtPm, p0, p1, 0, 0), 0, 0, d815, 0, tc, 0, 0
+	} else if (sv == nil) {
+		return 0, 0, 0, d815, 0, tc, 0, 0
+	} else {
+		afp := xavA64FpCallerUnion(fp0, fp1, fph)
+		trRaw := func() any { if (alLen(sv) >= 8) { return alAt(sv, 7) }; return 8589934591 }()
+		tcrd := (trRaw & 8589934591)
+		tsink := xavA64SaTsinkMask(trRaw)
+		atc, ptcr := xavA64SaTcArgFor(tc, tcrd, 0, 0, tcProbe)
+		atcSt, _ := func() any { if (tsink == tcrd) { return alValues(atc, ptcr) }; return xavA64SaTcArgFor(tc, tsink, 0, 0, tcProbe) }()
+		gen := alAt(sv, 0)
+		g0 := alAt(sv, 1)
+		g1 := alAt(sv, 2)
+		f0 := alAt(sv, 3)
+		f1 := alAt(sv, 4)
+		meta := alAt(sv, 5)
+		r0 := (func() any { if ((gen & 1) == 0) { return 0 }; return 1024 }() | xavA64SaApplyDep((g0 & 1023), p0, p1, afp, atc))
+		r1 := (func() any { if ((gen & 2) == 0) { return 0 }; return 1024 }() | xavA64SaApplyDep((alShr(g0, 10) & 1023), p0, p1, afp, atc))
+		r2 := (func() any { if ((gen & 4) == 0) { return 0 }; return 1024 }() | xavA64SaApplyDep((alShr(g0, 20) & 1023), p0, p1, afp, atc))
+		r3 := (func() any { if ((gen & 8) == 0) { return 0 }; return 1024 }() | xavA64SaApplyDep((alShr(g0, 30) & 1023), p0, p1, afp, atc))
+		r4 := (func() any { if ((gen & 16) == 0) { return 0 }; return 1024 }() | xavA64SaApplyDep((g1 & 1023), p0, p1, afp, atc))
+		r5 := (func() any { if ((gen & 32) == 0) { return 0 }; return 1024 }() | xavA64SaApplyDep((alShr(g1, 10) & 1023), p0, p1, afp, atc))
+		r6 := (func() any { if ((gen & 64) == 0) { return 0 }; return 1024 }() | xavA64SaApplyDep((alShr(g1, 20) & 1023), p0, p1, afp, atc))
+		r7 := (func() any { if ((gen & 128) == 0) { return 0 }; return 1024 }() | xavA64SaApplyDep((alShr(g1, 30) & 1023), p0, p1, afp, atc))
+		np0 := (r0 | (alWrap(alShl(r1, 12)) | (alWrap(alShl(r2, 24)) | (alWrap(alShl(r3, 36)) | alWrap(alShl(r4, 48))))))
+		np1 := (r5 | (alWrap(alShl(r6, 12)) | alWrap(alShl(r7, 24))))
+		d0 := (func() any { if ((gen & 256) == 0) { return 0 }; return 1024 }() | xavA64SaApplyDep((f0 & 1023), p0, p1, afp, atc))
+		d1 := (func() any { if ((gen & 512) == 0) { return 0 }; return 1024 }() | xavA64SaApplyDep((alShr(f0, 10) & 1023), p0, p1, afp, atc))
+		d2 := (func() any { if ((gen & 1024) == 0) { return 0 }; return 1024 }() | xavA64SaApplyDep((alShr(f0, 20) & 1023), p0, p1, afp, atc))
+		d3 := (func() any { if ((gen & 2048) == 0) { return 0 }; return 1024 }() | xavA64SaApplyDep((alShr(f0, 30) & 1023), p0, p1, afp, atc))
+		d4 := (func() any { if ((gen & 4096) == 0) { return 0 }; return 1024 }() | xavA64SaApplyDep((f1 & 1023), p0, p1, afp, atc))
+		d5 := (func() any { if ((gen & 8192) == 0) { return 0 }; return 1024 }() | xavA64SaApplyDep((alShr(f1, 10) & 1023), p0, p1, afp, atc))
+		d6 := (func() any { if ((gen & 16384) == 0) { return 0 }; return 1024 }() | xavA64SaApplyDep((alShr(f1, 20) & 1023), p0, p1, afp, atc))
+		d7 := (func() any { if ((gen & 32768) == 0) { return 0 }; return 1024 }() | xavA64SaApplyDep((alShr(f1, 30) & 1023), p0, p1, afp, atc))
+		nfp0 := (d0 | (alWrap(alShl(d1, 12)) | (alWrap(alShl(d2, 24)) | (alWrap(alShl(d3, 36)) | alWrap(alShl(d4, 48))))))
+		fhiG := (alShr(gen, 24) & 65535)
+		fhiM := (alShr(meta, 30) & 65535)
+		fhiP := xavA64SaApplyDep((alShr(meta, 20) & 1023), p0, p1, afp, atc)
+		fhiV := (func() any { if (fhiG == 0) { return 0 }; return 1024 }() | fhiP)
+		nfph := (fhiG | func() any { if (fhiP == 0) { return 0 }; return fhiM }())
+		nfp1 := (d5 | (alWrap(alShl(d6, 12)) | (alWrap(alShl(d7, 24)) | (alWrap(alShl(fhiV, 36)) | d815))))
+		tcv := (func() any { if ((gen & 1099511627776) == 0) { return 0 }; return 1024 }() | xavA64SaApplyDep((alShr(meta, 10) & 1023), p0, p1, afp, atc))
+		ntc := xavA64SaTcOrUnk(tc, tcv)
+		m10 := (meta & 1023)
+		nstin0 := func() any { if alTruthy(stagedP) { return (spStaged | xavA64SaApplyDep((m10 & 768), 0, 0, afp, atcSt)) }; return xavA64SaApplyDep(m10, p0, p1, afp, atcSt) }()
+		nstin := ((nstin0 & 1023) | func() any { if ((nstin0 & 2048) == 0) { return 0 }; return 512 }())
+		ptcr1 := func() any { if ((nstin0 & 2048) == 0) { return ptcr }; return (ptcr | 4294967296) }()
+		return np0, np1, nfp0, nfp1, nfph, ntc, nstin, ptcr1
+	}
+}
+
+// Remove `r` (its literal marker `300+r`, upper bound `500+r`, `cset` flag `5000`, and any `100+r` / `100+k -> r` alias)
+// from `sp-off`.
+func xavA64SpoffDel(so any, r int64) any {
+	if (so == nil) {
+		return nil
+	} else {
+		s0a := func() any { if alHas(so, alWrap((300 + r))) { return alDel(so, alWrap((300 + r))) }; return so }()
+		s0b0 := func() any { if alHas(s0a, alWrap((500 + r))) { return alDel(s0a, alWrap((500 + r))) }; return s0a }()
+		s0b1 := func() any {
+			if (!(alHas(s0b0, 5030))) {
+				return s0b0
+			} else {
+				return alMapFold(func(m map[any]any, k int64, v int64) map[any]any {
+					if ((k >= 5000) && (k < 5030) && ((r == alWrap((k - 5000))) || (r == (alShr(v, 12) & 31)))) {
+						return alNarrow[map[any]any](alDel(m, k))
+					} else {
+						return m
+					}
+				}, s0b0, s0b0)
+			}
+		}()
+		s0b := func() any { if (r == 1) { return func() any { if alHas(s0b1, 390) { return alDel(s0b1, 390) }; return s0b1 }() }; return s0b1 }()
+		s0c := func() any {
+			if (alHas(s0b, 391) && alHas(s0b, 392)) {
+				rm := alGet(s0b, 392)
+				rb := xavBit(r)
+				if (r == alMapGetOr(s0b, 393, 1)) {
+					return alDel(alDel(func() any { if alHas(s0b, 393) { return alDel(s0b, 393) }; return s0b }(), 391), 392)
+				} else if (!((rm & rb) == 0)) {
+					rm1 := (rm & (rb ^ 1073741823))
+					if (rm1 == 0) {
+						return alDel(alDel(func() any { if alHas(s0b, 393) { return alDel(s0b, 393) }; return s0b }(), 391), 392)
+					} else {
+						return alPut(s0b, 392, rm1)
+					}
+				} else {
+					return s0b
+				}
+			} else {
+				return s0b
+			}
+		}()
+		s1 := func() any { if alHas(s0c, r) { return alDel(s0c, r) }; return s0c }()
+		s2 := func() any { if ((r < 19) && alHas(s1, alWrap((100 + r)))) { return alDel(s1, alWrap((100 + r))) }; return s1 }()
+		s3 := func() any { if (r == 0) { return alDel(func() any { if alHas(s2, 200) { return alDel(s2, 200) }; return s2 }(), 201) }; return s2 }()
+		s4 := func() any {
+			if ((r >= 19) && (r <= 25)) {
+				return alMapFold(func(m map[any]any, k int64, v int64) map[any]any {
+					if ((k >= 100) && (k < 119) && (v == r)) {
+						return alNarrow[map[any]any](alDel(m, k))
+					} else {
+						return m
+					}
+				}, s3, s3)
+			} else {
+				return s3
+			}
+		}()
+		if (alLen(s4) == 0) {
+			return nil
+		} else {
+			return s4
+		}
+	}
+}
+
+// Drop `sp-off` alias keys (`100..200`) and spilled-marker keys (`3000..3999`, encoding `4000+off`) whose `x29` word
+// overlaps `[lo, hi)` (or every such key when `drop-all` is set for an unknown-offset frame alias).
+func xavA64SpoffInvalSlot(so any, lo int64, hi int64, dropAll bool) any {
+	if (so == nil) {
+		return nil
+	} else {
+		s1 := alMapFold(func(m map[any]any, k int64, v int64) map[any]any {
+			if ((k >= 3000) &&
+				(k < 4000) &&
+				(alTruthy(dropAll) || ((alWrap((k - 4000)) < hi) && (alWrap((k - 3992)) > lo)))) {
+				return alNarrow[map[any]any](alDel(m, k))
+			} else if ((k >= 100) &&
+				(k < 210) &&
+				(v < 0) &&
+				(alTruthy(dropAll) || ((v < hi) && (alWrap((v + 8)) > lo)))) {
+				return alNarrow[map[any]any](alDel(m, k))
+			} else {
+				return m
+			}
+		}, so, so)
+		if (alLen(s1) == 0) {
+			return nil
+		} else {
+			return s1
+		}
+	}
+}
+
+// Remove all registers in 30-bit mask `wm` (and caller-saved `100..118`/`200` on calls) from `sp-off`.
+func xavA64SpoffDelMask(so any, wm int64) any {
+	if ((so == nil) || (wm == 0)) {
+		return so
+	} else {
+		r := xavA64FirstBit(wm, 0)
+		return xavA64SpoffDelMask(xavA64SpoffDel(so, r), (wm & alWrap((wm - 1))))
+	}
+}
+
+// Join two `sp-off` maps: exact agreement on offsets/markers and `max` on `500..529` unsigned upper bounds.
+func xavA64SpoffJoin(a any, b any) any {
+	if alEq(a, b) {
+		return a
+	} else if ((a == nil) || (b == nil)) {
+		return nil
+	} else {
+		m := alMapFold(func(acc map[any]any, k int64, v int64) map[any]any {
+			if (!(alHas(b, k))) {
+				return acc
+			} else {
+				vb := alGet(b, k)
+				if (vb == v) {
+					return alNarrow[map[any]any](alPut(acc, k, v))
+				} else if ((k >= 500) && (k < 530) && (v < 2147483648) && (vb < 2147483648)) {
+					return alNarrow[map[any]any](alPut(acc, k, func() any { if (v > vb) { return v }; return vb }()))
+				} else {
+					return acc
+				}
+			}
+		}, map[any]any{}, a)
+		if (alLen(m) == 0) {
+			return nil
+		} else {
+			return m
+		}
+	}
+}
+
+// Extract the effective 33-bit TC store-sink mask from summary slot `tr` (using probed `tsink[0..7]` when bit 41 is set
+// and probed `tsink[8..15]` when bit 50 is set, falling back to raw `tcrd` bits otherwise).
+func xavA64SaTsinkMask(tr int64) int64 {
+	lo := func() any { if (!((tr & 2199023255552) == 0)) { return (alShr(tr, 33) & 255) }; return (tr & 255) }()
+	hi := func() any { if (!((tr & 1125899906842624) == 0)) { return alWrap(alShl((alShr(tr, 42) & 255), 8)) }; return (tr & 65280) }()
+	return (lo | (hi | (tr & 8589869056)))
+}
+
+// Update `sp-off` across generic `stp-off` frame-slot spills for `380` (`may-t5 == 0` slot), only recording `380` when
+// the spilled register actually carries `gen` (bit 10) AND `nt5` in `tcm`.
+func xavA64SaGenericSpoff(op AlSym, ins []any, spOff any, tcm int64, p0 int64, p1 int64, p2 int64, p3 int64, p4 int64, p5 int64) any {
+	if (alEq(op, alSym("stp-off")) &&
+		alEqual(xavI3(ins), 29) &&
+		alTruthy(fixnump(xavI4(ins))) &&
+		(xavI4(ins) < 0)) {
+		o1 := alWrap((8 * xavI4(ins)))
+		o2 := alWrap((o1 + 8))
+		r1 := xavI1(ins)
+		r2 := xavI2(ins)
+		k2 := alAnd(
+			fixnump(r2),
+			func() any {
+				return alAnd(
+					xavA64TcmNt5P(tcm, r2),
+					func() any {
+						return (!((xavA64PGet(r2, p0, p1, p2, p3, p4, p5) & 1024) == 0))
+					},
+				)
+			},
+		)
+		k1 := alAnd(
+			fixnump(r1),
+			func() any {
+				return alAnd(
+					xavA64TcmNt5P(tcm, r1),
+					func() any {
+						return (!((xavA64PGet(r1, p0, p1, p2, p3, p4, p5) & 1024) == 0))
+					},
+				)
+			},
+		)
+		if alTruthy(k2) {
+			return alPut(func() any { if (spOff == nil) { return map[any]any{} }; return spOff }(), 380, o2)
+		} else if alTruthy(k1) {
+			return alPut(func() any { if (spOff == nil) { return map[any]any{} }; return spOff }(), 380, o1)
+		} else if ((!(spOff == nil)) &&
+			alHas(spOff, 380) &&
+			((alGet(spOff, 380) == o1) || (alGet(spOff, 380) == o2))) {
+			return alDel(spOff, 380)
+		} else {
+			return spOff
+		}
+	} else {
+		return spOff
+	}
+}
+
+// When `eq-p` holds after `(cmp-i r k)` with `0 <= r < 30` and `0 <= k < 4096`, `r` equals small integer `k` and cannot
+// hold any static label or pointer: clear `r`'s provenance and set `tcm`'s unboxed `nt5` bit `30+r`.
+func xavA64SaEqSmallClear(st []any, imap []any, s int64, i0 int64, eqP bool) []any {
+	if ((!alTruthy(eqP)) || (i0 < alWrap((s + 1)))) {
+		return st
+	} else {
+		p1 := alAt(imap, alWrap((i0 - 1)))
+		if (alEq(alHead(p1), alSym("cmp-i")) &&
+			alTruthy(fixnump(xavI1(p1))) &&
+			(xavI1(p1) >= 0) &&
+			(xavI1(p1) < 30) &&
+			alTruthy(fixnump(xavI2(p1))) &&
+			(xavI2(p1) >= 0) &&
+			(xavI2(p1) < 4096)) {
+			r := xavI1(p1)
+			if ((xavA64PGet(r, alAt(st, 0), alAt(st, 1), alAt(st, 2), alAt(st, 3), alAt(st, 4), alAt(st, 5)) == 0) &&
+				alTruthy(xavA64TcmNt5P(alAt(st, 10), r))) {
+				return st
+			} else {
+				q0, q1, q2, q3, q4, q5 := xavA64PSet(r, 0, alAt(st, 0), alAt(st, 1), alAt(st, 2), alAt(st, 3), alAt(st, 4), alAt(st, 5))
+				return []any{
+					q0,
+					q1,
+					q2,
+					q3,
+					q4,
+					q5,
+					alAt(st, 6),
+					alAt(st, 7),
+					alAt(st, 8),
+					alAt(st, 9),
+					xavA64TcmSetNt5(alAt(st, 10), r, true),
+					alAt(st, 11),
+					alAt(st, 12),
+					alAt(st, 13),
+					alAt(st, 14),
+					alAt(st, 15),
+					alAt(st, 16),
+				}
+			}
+		} else {
+			return st
+		}
+	}
+}
+
+// Check whether every caller GPR `0..7` carrying `gen` (bit 10) into callee `dep0` (`0..1023`) has `nt5` set in `tcm`
+// (and neither FP nor TC `gen` enters `dep0`), so a callee with `may-t15 == 0` preserves `may-t15 == 0` on its result.
+func xavA64SaInNt5P(dep0 int64, p0 int64, p1 int64, fp0 int64, fp1 int64, fph int64, tc any, tcm int64) bool {
+	if (((!((dep0 & 256) == 0)) && (!((xavA64FpCallerUnion(fp0, fp1, fph) & 1024) == 0))) ||
+		((!((dep0 & 512) == 0)) && (!((xavA64SaTcOut(tc) & 1024) == 0)))) {
+		return nil
+	} else {
+		d8 := (dep0 & 255)
+		nm := alShr(tcm, 30)
+		if (d8 == 0) {
+			return true
+		} else {
+			return ((((d8 & 1) == 0) || ((p0 & 1024) == 0) || (!((nm & 1) == 0))) &&
+				(((d8 & 2) == 0) || ((alShr(p0, 12) & 1024) == 0) || (!((nm & 2) == 0))) &&
+				(((d8 & 4) == 0) || ((alShr(p0, 24) & 1024) == 0) || (!((nm & 4) == 0))) &&
+				(((d8 & 8) == 0) || ((alShr(p0, 36) & 1024) == 0) || (!((nm & 8) == 0))) &&
+				(((d8 & 16) == 0) || ((alShr(p0, 48) & 1024) == 0) || (!((nm & 16) == 0))) &&
+				(((d8 & 32) == 0) || ((p1 & 1024) == 0) || (!((nm & 32) == 0))) &&
+				(((d8 & 64) == 0) || ((alShr(p1, 12) & 1024) == 0) || (!((nm & 64) == 0))) &&
+				(((d8 & 128) == 0) || ((alShr(p1, 24) & 1024) == 0) || (!((nm & 128) == 0))))
+		}
+	}
+}
+
+// Compute 30-bit mask of GPRs `0..29` whose bit 10 (`gen`) is set in packed summary state `sv`.
+// local
+func xavA64SaGen30(sv []any, r int64, acc int64) int64 {
+	if (r >= 30) {
+		return acc
+	} else {
+		v := xavA64PGet(r, alAt(sv, 0), alAt(sv, 1), alAt(sv, 2), alAt(sv, 3), alAt(sv, 4), alAt(sv, 5))
+		return xavA64SaGen30(
+			sv,
+			alWrap((r + 1)),
+			func() any { if ((v & 1024) == 0) { return acc }; return (acc | xavBit(r)) }(),
+		)
+	}
+}
+
+// Compute preserved `392` mask for `(k, rm, dr)` from one side against the other side's `(g-oth, h0-oth, x0-oth, h1-oth, x1-oth, p1-oth, so-oth)`.
+// local
+func xavA64SaX1dKeep(k int64, rm int64, dr int64, gOth int64, h0Oth bool, x0Oth int64, h1Oth bool, p1Oth bool, soOth any) int64 {
+	if alTruthy(func() any { if (dr == 0) { return alAnd(h0Oth, func() any { return (x0Oth == k) }) }; return alAnd(h1Oth, func() any { return (alGet(soOth, 390) == k) }) }()) {
+		return rm
+	} else if (alTruthy(p1Oth) && (alGet(soOth, 391) == k) && (alMapGetOr(soOth, 393, 1) == dr)) {
+		return (rm & (alGet(soOth, 392) | (gOth ^ 1073741823)))
+	} else {
+		return (rm & (gOth ^ 1073741823))
+	}
+}
+
+// Preserve or create `x0`/`x1`-discriminant diamond correlation `(391 -> k-err, 392 -> gen-rm, 393 -> dreg)` in
+// `sp-off` across a summary CFG join of `ov` and `sv` (`soj` = key-wise join; a triple whose `393` disagreed is dropped).
+func xavA64SaMergeX1d(soj any, soa any, sob any, ov []any, sv []any) any {
+	so0 := func() any {
+		if ((!(soj == nil)) && alHas(soj, 392) && (!(alHas(soj, 393)))) {
+			m := alDel(func() any { if alHas(soj, 391) { return alDel(soj, 391) }; return soj }(), 392)
+			if (alLen(m) == 0) {
+				return nil
+			} else {
+				return m
+			}
+		} else {
+			return soj
+		}
+	}()
+	h0a := xavA64K48P(alAt(ov, 16))
+	h0b := xavA64K48P(alAt(sv, 16))
+	h1a := ((!(soa == nil)) && alHas(soa, 390))
+	h1b := ((!(sob == nil)) && alHas(sob, 390))
+	p1a := ((!(soa == nil)) && alHas(soa, 391) && alHas(soa, 392))
+	p1b := ((!(sob == nil)) && alHas(sob, 391) && alHas(sob, 392))
+	if ((!(alTruthy(h0a) ||
+			alTruthy(h0b) ||
+			alTruthy(h1a) ||
+			alTruthy(h1b) ||
+			alTruthy(p1a) ||
+			alTruthy(p1b))) ||
+		(alTruthy(h0a) && alTruthy(h0b) && (alAt(ov, 16) == alAt(sv, 16)))) {
+		return so0
+	} else {
+		ga := xavA64SaGen30(ov, 0, 0)
+		gb := xavA64SaGen30(sv, 0, 0)
+		ra := (ga & (gb ^ 1073741823))
+		rb := (gb & (ga ^ 1073741823))
+		ka := func() any {
+			if alTruthy(p1a) {
+				k := alGet(soa, 391)
+				dr := alMapGetOr(soa, 393, 1)
+				rm := func() any { if ((dr == 0) && alTruthy(h0a) && (alAt(ov, 16) == k)) { return (alGet(soa, 392) | ga) }; return alGet(soa, 392) }()
+				return xavA64SaX1dKeep(k, rm, dr, gb, h0b, alAt(sv, 16), h1b, p1b, sob)
+			} else {
+				return 0
+			}
+		}()
+		kb := func() any {
+			if (alTruthy(p1b) && (ka == 0)) {
+				k := alGet(sob, 391)
+				dr := alMapGetOr(sob, 393, 1)
+				rm := func() any { if ((dr == 0) && alTruthy(h0b) && (alAt(sv, 16) == k)) { return (alGet(sob, 392) | gb) }; return alGet(sob, 392) }()
+				return xavA64SaX1dKeep(k, rm, dr, ga, h0a, alAt(ov, 16), h1a, p1a, soa)
+			} else {
+				return 0
+			}
+		}()
+		base := func() any { if (so0 == nil) { return map[any]any{} }; return so0 }()
+		if (ka > 0) {
+			return alPut(alPut(alPut(base, 391, alGet(soa, 391)), 392, ka), 393, alMapGetOr(soa, 393, 1))
+		} else if (kb > 0) {
+			return alPut(alPut(alPut(base, 391, alGet(sob, 391)), 392, kb), 393, alMapGetOr(sob, 393, 1))
+		} else if (alTruthy(h0a) && (ra > 0) && ((!alTruthy(h0b)) || (rb == 0) || (!((ra & 2) == 0)))) {
+			return alPut(alPut(alPut(base, 391, alAt(ov, 16)), 392, ra), 393, 0)
+		} else if (alTruthy(h0b) && (rb > 0)) {
+			return alPut(alPut(alPut(base, 391, alAt(sv, 16)), 392, rb), 393, 0)
+		} else if (alTruthy(h0a) && (ra > 0)) {
+			return alPut(alPut(alPut(base, 391, alAt(ov, 16)), 392, ra), 393, 0)
+		} else if (alTruthy(h1a) && (ra > 0) && (rb == 0)) {
+			return alPut(alPut(alPut(base, 391, alGet(soa, 390)), 392, ra), 393, 1)
+		} else if (alTruthy(h1b) && (rb > 0) && (ra == 0)) {
+			return alPut(alPut(alPut(base, 391, alGet(sob, 390)), 392, rb), 393, 1)
+		} else {
+			return so0
+		}
+	}
+}
+
+// Drop ONLY the high half (`clo-gen`, bits 30..59) of `sa-m` for register `r` (0..29) on `st`, keeping low `sa-m` intact.
+func xavA64StDropHi(st []any, r int64) []any {
+	if ((r < 0) || (r >= 30)) {
+		return st
+	} else {
+		sa := alAt(st, 25)
+		b := xavBit(alWrap((r + 30)))
+		if ((sa & b) == 0) {
+			return st
+		} else {
+			return alNarrow[[]any](alPut(xavA64StClone(st), 25, (sa & (b ^ 1152921504606846975))))
+		}
+	}
+}
+
+// When `imap[s..i0]` ends in `(and-bm t r 0 2) (cmp-i t k) (bcond "eq"/"ne" _)` testing `(r & 7) == k`, return
+// `(values r k)`; else `(values -1 -1)`.
+// Scan backward up to 4 instructions from `j` (stopping at any label, call, or write to `tr`/`src`) to find
+// `(and-bm tr src 0 2)` feeding `(cmp-i tr k) (bcond ...)`.
+// local
+func xavA64FindTagAnd(imap []any, s int64, j int64, tr int64, rem int64) int64 {
+	if ((j < s) || (rem < 0)) {
+		return -1
+	} else {
+		ins := alAt(imap, j)
+		op := alHead(ins)
+		if (alEq(op, alSym("and-bm")) &&
+			alEqual(xavI1(ins), tr) &&
+			alEqual(xavI3(ins), 0) &&
+			alEqual(xavI4(ins), 2) &&
+			alTruthy(fixnump(xavI2(ins)))) {
+			return xavI2(ins)
+		} else if (alEq(op, alSym("lbl")) ||
+			alEq(op, alSym("bl")) ||
+			alEq(op, alSym("blr")) ||
+			alEq(op, alSym("b")) ||
+			alEq(op, alSym("br")) ||
+			alEq(op, alSym("ret"))) {
+			return -1
+		} else if (!((xavA64GprWriteMask(ins) & xavBit(tr)) == 0)) {
+			return -1
+		} else {
+			sr := xavA64FindTagAnd(imap, s, alWrap((j - 1)), tr, alWrap((rem - 1)))
+			if ((sr >= 0) && ((xavA64GprWriteMask(ins) & xavBit(sr)) == 0)) {
+				return sr
+			} else {
+				return -1
+			}
+		}
+	}
+}
+
+// If `(at imap i0)` is a `bcond` preceded by `(cmp-i tr k)` whose `tr` comes from `(and-bm tr src 0 2)` within 4
+// straight-line instructions (allowing fallthrough `bcond` with no intervening `lbl`, call, or write to `tr`/`src`),
+// return `(values src k)`, else `(values -1 -1)`.
+func xavA64TagTestInfo(imap []any, s int64, i0 int64) (int64, int64) {
+	if (i0 < alWrap((s + 1))) {
+		return -1, -1
+	} else {
+		p1 := alAt(imap, alWrap((i0 - 1)))
+		if (alEq(alHead(p1), alSym("cmp-i")) &&
+			alTruthy(fixnump(xavI1(p1))) &&
+			(xavI1(p1) >= 0) &&
+			(xavI1(p1) < 30) &&
+			alTruthy(fixnump(xavI2(p1)))) {
+			sr := xavA64FindTagAnd(imap, 0, alWrap((i0 - 2)), xavI1(p1), 4)
+			if (sr >= 0) {
+				return sr, xavI2(p1)
+			} else {
+				return -1, -1
+			}
+		} else {
+			return -1, -1
+		}
+	}
+}
+
+// Per-register `sa-m` (both halves) reload transfer for `ldp-off` / `ldp-post` so taint on one 8-byte stack/TC word
+// never smears onto its pair neighbor and `eslots` bit 16 restores into `hi` half.
+func xavA64StepSaLdp(ins []any, st []any, sa0 int64, sa int64, hi0 int64, hi int64, w30 int64) int64 {
+	op := alHead(ins)
+	b := xavI3(ins)
+	bb := func() any { if ((b >= 0) && (b < 30)) { return xavBit(b) }; return 0 }()
+	nhiB := func() any { if (!((bb & hi) == 0)) { return (hi0 | w30) }; return hi0 }()
+	if (!((bb & sa) == 0)) {
+		return ((sa0 | w30) | alWrap(alShl(nhiB, 30)))
+	} else {
+		r1 := xavI1(ins)
+		r2 := xavI2(ins)
+		m1 := func() any { if ((r1 >= 0) && (r1 < 30)) { return xavBit(r1) }; return 0 }()
+		m2 := func() any { if ((r2 >= 0) && (r2 < 30)) { return xavBit(r2) }; return 0 }()
+		off := func() any { if alEq(op, alSym("ldp-off")) { return alWrap((8 * xavI4(ins))) }; return 0 }()
+		isStk, boff := xavA64StkBaseOff(b, st)
+		if alTruthy(isStk) {
+			lo := alWrap((boff + off))
+			es := alAt(st, 23)
+			s1 := alOr(
+				(lo < alAt(st, 0)),
+				func() any {
+					return xavA64WordBitOverlapP(es, lo, alWrap((lo + 8)), 2)
+				},
+			)
+			s2 := alOr(
+				(alWrap((lo + 8)) < alAt(st, 0)),
+				func() any {
+					return xavA64WordBitOverlapP(es, alWrap((lo + 8)), alWrap((lo + 16)), 2)
+				},
+			)
+			h1 := xavA64WordBitOverlapP(es, lo, alWrap((lo + 8)), 16)
+			h2 := xavA64WordBitOverlapP(es, alWrap((lo + 8)), alWrap((lo + 16)), 16)
+			return ((sa0 | (func() any { if alTruthy(s1) { return m1 }; return 0 }() | func() any { if alTruthy(s2) { return m2 }; return 0 }())) | alWrap(alShl((nhiB | (func() any { if alTruthy(h1) { return m1 }; return 0 }() | func() any { if alTruthy(h2) { return m2 }; return 0 }())), 30)))
+		} else {
+			isTc, toff := xavA64TcBaseOff(b, alAt(st, 14))
+			if alTruthy(isTc) {
+				lo := alWrap((toff + off))
+				tcf := alAt(st, 24)
+				sent := alHas(tcf, -16)
+				s1 := alOr(
+					xavA64WordBitOverlapP(tcf, lo, alWrap((lo + 8)), 2),
+					func() any {
+						return alAnd(sent, func() any { return xavA64TcWrOverlapP(lo, alWrap((lo + 8))) })
+					},
+				)
+				s2 := alOr(
+					xavA64WordBitOverlapP(tcf, alWrap((lo + 8)), alWrap((lo + 16)), 2),
+					func() any {
+						return alAnd(sent, func() any { return xavA64TcWrOverlapP(alWrap((lo + 8)), alWrap((lo + 16))) })
+					},
+				)
+				return ((sa0 | (func() any { if alTruthy(s1) { return m1 }; return 0 }() | func() any { if alTruthy(s2) { return m2 }; return 0 }())) | alWrap(alShl(nhiB, 30)))
+			} else {
+				return (sa0 | alWrap(alShl(nhiB, 30)))
+			}
+		}
+	}
+}
+
+// Evaluate a precomputed 6-element summary `sv` at a call site with caller's 10-bit `sa` input mask `in10` in O(1),
+// returning packed 41-bit `(g-ret-8 | (f-ret-32 << 8) | (tc-out << 40))`.
+// local
+func xavA64SaEvalSum(sv []any, in10 int64) int64 {
+	gen := alAt(sv, 0)
+	if (in10 == 0) {
+		return gen
+	} else {
+		g0 := alAt(sv, 1)
+		g1 := alAt(sv, 2)
+		f0 := alAt(sv, 3)
+		f1 := alAt(sv, 4)
+		meta := alAt(sv, 5)
+		gr := (func() any { if (((g0 & 1023) & in10) == 0) { return 0 }; return 1 }() | (func() any { if (((alShr(g0, 10) & 1023) & in10) == 0) { return 0 }; return 2 }() | (func() any { if (((alShr(g0, 20) & 1023) & in10) == 0) { return 0 }; return 4 }() | (func() any { if (((alShr(g0, 30) & 1023) & in10) == 0) { return 0 }; return 8 }() | (func() any { if (((g1 & 1023) & in10) == 0) { return 0 }; return 16 }() | (func() any { if (((alShr(g1, 10) & 1023) & in10) == 0) { return 0 }; return 32 }() | (func() any { if (((alShr(g1, 20) & 1023) & in10) == 0) { return 0 }; return 64 }() | func() any { if (((alShr(g1, 30) & 1023) & in10) == 0) { return 0 }; return 128 }())))))))
+		fr0 := (func() any { if (((f0 & 1023) & in10) == 0) { return 0 }; return 1 }() | (func() any { if (((alShr(f0, 10) & 1023) & in10) == 0) { return 0 }; return 2 }() | (func() any { if (((alShr(f0, 20) & 1023) & in10) == 0) { return 0 }; return 4 }() | (func() any { if (((alShr(f0, 30) & 1023) & in10) == 0) { return 0 }; return 8 }() | (func() any { if (((f1 & 1023) & in10) == 0) { return 0 }; return 16 }() | (func() any { if (((alShr(f1, 10) & 1023) & in10) == 0) { return 0 }; return 32 }() | (func() any { if (((alShr(f1, 20) & 1023) & in10) == 0) { return 0 }; return 64 }() | func() any { if (((alShr(f1, 30) & 1023) & in10) == 0) { return 0 }; return 128 }())))))))
+		fhi := func() any { if (((alShr(meta, 20) & 1023) & in10) == 0) { return 0 }; return alWrap(alShl((alShr(meta, 30) & 65535), 16)) }()
+		tco := func() any { if (((alShr(meta, 10) & 1023) & in10) == 0) { return 0 }; return 1099511627776 }()
+		return (gen | (gr | (alWrap(alShl((fr0 | fhi), 8)) | tco)))
 	}
 }
 

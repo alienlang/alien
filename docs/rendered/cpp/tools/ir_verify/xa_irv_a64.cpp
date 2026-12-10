@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 150 fns, 0 structs | 4 effectful]
+// [Alien pure view (cpp) | 134 fns, 0 structs | 4 effectful]
 
 #include <any>
 #include <cstddef>
@@ -522,17 +522,16 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 [[nodiscard]] std::string xav_a64_chk_inst_g2(std::vector<AlVal> ins, std::string fn_name, int64_t idx, auto op, int64_t n);
 [[nodiscard]] bool xav_a64_local_lbl_p(auto lbl);
-[[nodiscard]] int64_t xav_a64_code_lbl_mark();
 [[nodiscard]] int64_t xav_a64_skip_lbl_idx(std::vector<AlVal> imap, int64_t i, int64_t n);
 [[nodiscard]] int64_t xav_a64_env_entry_mark();
 [[nodiscard]] int64_t xav_a64_code_addr_mark(auto lbl, XaiStrSet fn_entries, bool strict_p);
 [[nodiscard]] bool xav_a64_fp_to_gpr_op_p(auto op);
 [[nodiscard]] bool xav_a64_load_reads_sa_p(std::vector<AlVal> ins, std::vector<AlVal> st);
-[[nodiscard]] bool xav_a64_fp_store_op_p(auto op);
 [[nodiscard]] bool xav_a64_env_wr_p(std::vector<AlVal> st, auto r);
+[[nodiscard]] std::vector<AlVal> xav_a64_st_with_ubnd(std::vector<AlVal> st, int64_t r, int64_t u);
 [[nodiscard]] std::vector<AlVal> xav_a64_top_store_clear(std::vector<AlVal> nst);
 [[nodiscard]] bool xav_a64_top_store_p(std::vector<AlVal> ins, std::vector<AlVal> st);
-[[nodiscard]] std::tuple<bool, std::string, int64_t> xav_a64_verify_fn_cfg(std::vector<AlVal> fent, XaiStrSet fn_entries, bool strict_p, auto cfg, auto lmod);
+[[nodiscard]] std::tuple<bool, std::string, int64_t> xav_a64_verify_fn_cfg(std::vector<AlVal> fent, XaiStrSet fn_entries, bool strict_p, auto cfg, auto lmod, std::vector<AlVal> ctx);
 
 /// Return true when `x` is a fixnum integer (not a float or BigInt).
 // local
@@ -1364,21 +1363,21 @@ inline std::string al_read_file(const std::string&) { return {}; }
 [[nodiscard]] int64_t xav_a64_gpr_write_mask(std::vector<AlVal> ins) {
   const auto op = al_head(ins);
   const auto xar_case_k = op;
-  if (al_equal(xar_case_k, al_sym("add-i")) || al_equal(xar_case_k, al_sym("mov-rr")) || al_equal(xar_case_k, al_sym("movz")) || al_equal(xar_case_k, al_sym("adr-lbl-add")) || al_equal(xar_case_k, al_sym("sub-i")) || al_equal(xar_case_k, al_sym("ldur-x")) || al_equal(xar_case_k, al_sym("ldr-x")) || al_equal(xar_case_k, al_sym("and-bm")) || al_equal(xar_case_k, al_sym("adr-ldr-x")) || al_equal(xar_case_k, al_sym("movk")) || al_equal(xar_case_k, al_sym("csel"))) {
+  if (al_equal(xar_case_k, al_sym("add-i")) || al_equal(xar_case_k, al_sym("mov-rr")) || al_equal(xar_case_k, al_sym("movz")) || al_equal(xar_case_k, al_sym("adr-lbl-add")) || al_equal(xar_case_k, al_sym("sub-i")) || al_equal(xar_case_k, al_sym("ldur-x")) || al_equal(xar_case_k, al_sym("ldr-x")) || al_equal(xar_case_k, al_sym("and-bm")) || al_equal(xar_case_k, al_sym("ubfm")) || al_equal(xar_case_k, al_sym("sbfm")) || al_equal(xar_case_k, al_sym("add-r")) || al_equal(xar_case_k, al_sym("sub-r")) || al_equal(xar_case_k, al_sym("cset")) || al_equal(xar_case_k, al_sym("adr-ldr-x")) || al_equal(xar_case_k, al_sym("movk")) || al_equal(xar_case_k, al_sym("csel")) || al_equal(xar_case_k, al_sym("orr-r")) || al_equal(xar_case_k, al_sym("eor-r")) || al_equal(xar_case_k, al_sym("and-r")) || al_equal(xar_case_k, al_sym("mul")) || al_equal(xar_case_k, al_sym("adr-lbl")) || al_equal(xar_case_k, al_sym("add-i12")) || al_equal(xar_case_k, al_sym("sub-i12")) || al_equal(xar_case_k, al_sym("movn")) || al_equal(xar_case_k, al_sym("neg-r")) || al_equal(xar_case_k, al_sym("mvn-r")) || al_equal(xar_case_k, al_sym("bic-r")) || al_equal(xar_case_k, al_sym("orr-bm")) || al_equal(xar_case_k, al_sym("eor-bm")) || al_equal(xar_case_k, al_sym("adds-i")) || al_equal(xar_case_k, al_sym("subs-i")) || al_equal(xar_case_k, al_sym("adds-r")) || al_equal(xar_case_k, al_sym("subs-r")) || al_equal(xar_case_k, al_sym("sdiv")) || al_equal(xar_case_k, al_sym("udiv"))) {
     const auto r1 = xav_i1(ins);
     if (al_truthy(fixnump(r1)) && (r1 >= int64_t{0}) && (r1 < int64_t{31})) {
       return xav_bit(r1);
     } else {
       return int64_t{0};
     }
-  } else if (al_equal(xar_case_k, al_sym("stp-off")) || al_equal(xar_case_k, al_sym("stur-x")) || al_equal(xar_case_k, al_sym("str-x")) || al_equal(xar_case_k, al_sym("lbl")) || al_equal(xar_case_k, al_sym("bcond")) || al_equal(xar_case_k, al_sym("cmp-i")) || al_equal(xar_case_k, al_sym("b")) || al_equal(xar_case_k, al_sym("cmp-r"))) {
-    return int64_t{0};
-  } else if (al_equal(xar_case_k, al_sym("cbz")) || al_equal(xar_case_k, al_sym("cbnz")) || al_equal(xar_case_k, al_sym("tbz")) || al_equal(xar_case_k, al_sym("tbnz")) || al_equal(xar_case_k, al_sym("br")) || al_equal(xar_case_k, al_sym("ret")) || al_equal(xar_case_k, al_sym("nop")) || al_equal(xar_case_k, al_sym("align32")) || al_equal(xar_case_k, al_sym("dmb-ish")) || al_equal(xar_case_k, al_sym("dmb-ishld")) || al_equal(xar_case_k, al_sym("dmb-oshld")) || al_equal(xar_case_k, al_sym("dmb-osh")) || al_equal(xar_case_k, al_sym("dsb-ish")) || al_equal(xar_case_k, al_sym("dsb-ishst")) || al_equal(xar_case_k, al_sym("dsb-sy")) || al_equal(xar_case_k, al_sym("isb")) || al_equal(xar_case_k, al_sym("wfi")) || al_equal(xar_case_k, al_sym("yield")) || al_equal(xar_case_k, al_sym("clrex")) || al_equal(xar_case_k, al_sym("brk")) || al_equal(xar_case_k, al_sym("msr-sysreg")) || al_equal(xar_case_k, al_sym("dc-cvac")) || al_equal(xar_case_k, al_sym("dc-civac")) || al_equal(xar_case_k, al_sym("dc-ivac")) || al_equal(xar_case_k, al_sym("ic-ivau")) || al_equal(xar_case_k, al_sym("tlbi-aside1is")) || al_equal(xar_case_k, al_sym("tlbi-vae1is")) || al_equal(xar_case_k, al_sym("msr-daifset")) || al_equal(xar_case_k, al_sym("msr-daifclr")) || al_equal(xar_case_k, al_sym("cmp-sp")) || al_equal(xar_case_k, al_sym("cmp-r-asr63")) || al_equal(xar_case_k, al_sym("cmp-r-lsl")) || al_equal(xar_case_k, al_sym("cmp-r-lsr")) || al_equal(xar_case_k, al_sym("cmp-r-asr")) || al_equal(xar_case_k, al_sym("cmp-i12")) || al_equal(xar_case_k, al_sym("cmn-i")) || al_equal(xar_case_k, al_sym("cmn-i12")) || al_equal(xar_case_k, al_sym("ccmp-i")) || al_equal(xar_case_k, al_sym("tst-r")) || al_equal(xar_case_k, al_sym("tst-r-lsl")) || al_equal(xar_case_k, al_sym("tst-r-lsr")) || al_equal(xar_case_k, al_sym("tst-r-asr")) || al_equal(xar_case_k, al_sym("tst-bm")) || al_equal(xar_case_k, al_sym("tst-bm0")) || al_equal(xar_case_k, al_sym("str-w")) || al_equal(xar_case_k, al_sym("str-h")) || al_equal(xar_case_k, al_sym("str-b")) || al_equal(xar_case_k, al_sym("str-d")) || al_equal(xar_case_k, al_sym("str-s")) || al_equal(xar_case_k, al_sym("str-q")) || al_equal(xar_case_k, al_sym("stur-w")) || al_equal(xar_case_k, al_sym("stur-h")) || al_equal(xar_case_k, al_sym("stur-b")) || al_equal(xar_case_k, al_sym("stur-d")) || al_equal(xar_case_k, al_sym("stur-s")) || al_equal(xar_case_k, al_sym("stur-q")) || al_equal(xar_case_k, al_sym("str-rx")) || al_equal(xar_case_k, al_sym("str-rw")) || al_equal(xar_case_k, al_sym("str-rh")) || al_equal(xar_case_k, al_sym("str-rb")) || al_equal(xar_case_k, al_sym("str-rd")) || al_equal(xar_case_k, al_sym("str-rs")) || al_equal(xar_case_k, al_sym("str-rq")) || al_equal(xar_case_k, al_sym("stp-d-off")) || al_equal(xar_case_k, al_sym("stp-q-off")) || al_equal(xar_case_k, al_sym("stlr-x")) || al_equal(xar_case_k, al_sym("stlr-w")) || al_equal(xar_case_k, al_sym("stlr-h")) || al_equal(xar_case_k, al_sym("stlr-b")) || al_equal(xar_case_k, al_sym("ldr-d")) || al_equal(xar_case_k, al_sym("ldr-s")) || al_equal(xar_case_k, al_sym("ldr-q")) || al_equal(xar_case_k, al_sym("ldur-d")) || al_equal(xar_case_k, al_sym("ldur-s")) || al_equal(xar_case_k, al_sym("ldur-q")) || al_equal(xar_case_k, al_sym("ldr-rd")) || al_equal(xar_case_k, al_sym("ldr-rs")) || al_equal(xar_case_k, al_sym("ldr-rq")) || al_equal(xar_case_k, al_sym("ldp-d-off")) || al_equal(xar_case_k, al_sym("ldp-q-off")) || al_equal(xar_case_k, al_sym("fadd-d")) || al_equal(xar_case_k, al_sym("fsub-d")) || al_equal(xar_case_k, al_sym("fmul-d")) || al_equal(xar_case_k, al_sym("fdiv-d")) || al_equal(xar_case_k, al_sym("fsqrt-d")) || al_equal(xar_case_k, al_sym("fmadd-d")) || al_equal(xar_case_k, al_sym("fmsub-d")) || al_equal(xar_case_k, al_sym("fcmp-d")) || al_equal(xar_case_k, al_sym("fcsel-d")) || al_equal(xar_case_k, al_sym("fmov-dd")) || al_equal(xar_case_k, al_sym("fmov-dx")) || al_equal(xar_case_k, al_sym("scvtf-dx")) || al_equal(xar_case_k, al_sym("fadd-s")) || al_equal(xar_case_k, al_sym("fsub-s")) || al_equal(xar_case_k, al_sym("fmul-s")) || al_equal(xar_case_k, al_sym("fdiv-s")) || al_equal(xar_case_k, al_sym("fsqrt-s")) || al_equal(xar_case_k, al_sym("fmadd-s")) || al_equal(xar_case_k, al_sym("fmsub-s")) || al_equal(xar_case_k, al_sym("fcmp-s")) || al_equal(xar_case_k, al_sym("fmov-ss")) || al_equal(xar_case_k, al_sym("fmov-sx")) || al_equal(xar_case_k, al_sym("fcvt-ds")) || al_equal(xar_case_k, al_sym("fcvt-sd")) || al_equal(xar_case_k, al_sym("fcvt-sh")) || al_equal(xar_case_k, al_sym("fcvt-hs")) || al_equal(xar_case_k, al_sym("cnt-8b")) || al_equal(xar_case_k, al_sym("addv-8b")) || al_equal(xar_case_k, al_sym("v-add")) || al_equal(xar_case_k, al_sym("v-sub")) || al_equal(xar_case_k, al_sym("v-mul")) || al_equal(xar_case_k, al_sym("v-mla")) || al_equal(xar_case_k, al_sym("v-smin")) || al_equal(xar_case_k, al_sym("v-smax")) || al_equal(xar_case_k, al_sym("v-cmeq")) || al_equal(xar_case_k, al_sym("v-cmgt")) || al_equal(xar_case_k, al_sym("v-fadd")) || al_equal(xar_case_k, al_sym("v-fsub")) || al_equal(xar_case_k, al_sym("v-fmul")) || al_equal(xar_case_k, al_sym("v-fdiv")) || al_equal(xar_case_k, al_sym("v-fsqrt")) || al_equal(xar_case_k, al_sym("v-fmla")) || al_equal(xar_case_k, al_sym("v-fmls")) || al_equal(xar_case_k, al_sym("v-fcmeq")) || al_equal(xar_case_k, al_sym("v-fcmgt")) || al_equal(xar_case_k, al_sym("v-orr")) || al_equal(xar_case_k, al_sym("v-and")) || al_equal(xar_case_k, al_sym("v-eor")) || al_equal(xar_case_k, al_sym("v-bsl")) || al_equal(xar_case_k, al_sym("v-mov")) || al_equal(xar_case_k, al_sym("v-fcvtl")) || al_equal(xar_case_k, al_sym("v-fcvtl2")) || al_equal(xar_case_k, al_sym("v-sxtl")) || al_equal(xar_case_k, al_sym("v-ushr")) || al_equal(xar_case_k, al_sym("v-usra")) || al_equal(xar_case_k, al_sym("v-addv")) || al_equal(xar_case_k, al_sym("v-sminv")) || al_equal(xar_case_k, al_sym("v-smaxv")) || al_equal(xar_case_k, al_sym("v-addp-d")) || al_equal(xar_case_k, al_sym("v-faddp-d")) || al_equal(xar_case_k, al_sym("v-dup-gpr")) || al_equal(xar_case_k, al_sym("v-dup-elt")) || al_equal(xar_case_k, al_sym("v-dup-s")) || al_equal(xar_case_k, al_sym("v-dup-d")) || al_equal(xar_case_k, al_sym("v-movi0")) || al_equal(xar_case_k, al_sym("fmov-di")) || al_equal(xar_case_k, al_sym("v-smull-h8")) || al_equal(xar_case_k, al_sym("v-smull2-h8")) || al_equal(xar_case_k, al_sym("v-smull-s4")) || al_equal(xar_case_k, al_sym("v-smull2-s4")) || al_equal(xar_case_k, al_sym("v-addp-s4")) || al_equal(xar_case_k, al_sym("v-saddlp-s4")) || al_equal(xar_case_k, al_sym("v-fcvtl-h")) || al_equal(xar_case_k, al_sym("v-fcvtl2-h")) || al_equal(xar_case_k, al_sym("v-fcvtn-h")) || al_equal(xar_case_k, al_sym("v-fcvtn2-h")) || al_equal(xar_case_k, al_sym("v-rev32")) || al_equal(xar_case_k, al_sym("v-sha1c")) || al_equal(xar_case_k, al_sym("v-sha1p")) || al_equal(xar_case_k, al_sym("v-sha1m")) || al_equal(xar_case_k, al_sym("v-sha1su0")) || al_equal(xar_case_k, al_sym("v-sha1h")) || al_equal(xar_case_k, al_sym("v-sha1su1")) || al_equal(xar_case_k, al_sym("v-sha256h")) || al_equal(xar_case_k, al_sym("v-sha256h2")) || al_equal(xar_case_k, al_sym("v-sha256su0")) || al_equal(xar_case_k, al_sym("v-sha256su1"))) {
+  } else if (al_equal(xar_case_k, al_sym("stp-off")) || al_equal(xar_case_k, al_sym("stur-x")) || al_equal(xar_case_k, al_sym("str-x")) || al_equal(xar_case_k, al_sym("lbl")) || al_equal(xar_case_k, al_sym("bcond")) || al_equal(xar_case_k, al_sym("cmp-i")) || al_equal(xar_case_k, al_sym("b")) || al_equal(xar_case_k, al_sym("cmp-r")) || al_equal(xar_case_k, al_sym("cbz")) || al_equal(xar_case_k, al_sym("cbnz")) || al_equal(xar_case_k, al_sym("tst-bm")) || al_equal(xar_case_k, al_sym("ret")) || al_equal(xar_case_k, al_sym("brk"))) {
     return int64_t{0};
   } else if (al_equal(xar_case_k, al_sym("bl")) || al_equal(xar_case_k, al_sym("blr"))) {
     return (int64_t{262143} | xav_bit(int64_t{30}));
-  } else if (al_equal(xar_case_k, al_sym("hvc")) || al_equal(xar_case_k, al_sym("smc"))) {
-    return int64_t{262143};
+  } else if (al_equal(xar_case_k, al_sym("ldp-off"))) {
+    const auto r1 = xav_i1(ins);
+    const auto r2 = xav_i2(ins);
+    return (al_if((r1 < int64_t{31}), [&]() { return xav_bit(r1); }, [&]() { return int64_t{0}; }) | al_if((r2 < int64_t{31}), [&]() { return xav_bit(r2); }, [&]() { return int64_t{0}; }));
   } else if (al_equal(xar_case_k, al_sym("stp-pre"))) {
     const auto rb = xav_i3(ins);
     if (rb < int64_t{31}) {
@@ -1391,10 +1390,10 @@ inline std::string al_read_file(const std::string&) { return {}; }
     const auto r2 = xav_i2(ins);
     const auto rb = xav_i3(ins);
     return (al_if((r1 < int64_t{31}), [&]() { return xav_bit(r1); }, [&]() { return int64_t{0}; }) | (al_if((r2 < int64_t{31}), [&]() { return xav_bit(r2); }, [&]() { return int64_t{0}; }) | al_if((rb < int64_t{31}), [&]() { return xav_bit(rb); }, [&]() { return int64_t{0}; })));
-  } else if (al_equal(xar_case_k, al_sym("ldp-off"))) {
-    const auto r1 = xav_i1(ins);
-    const auto r2 = xav_i2(ins);
-    return (al_if((r1 < int64_t{31}), [&]() { return xav_bit(r1); }, [&]() { return int64_t{0}; }) | al_if((r2 < int64_t{31}), [&]() { return xav_bit(r2); }, [&]() { return int64_t{0}; }));
+  } else if (al_equal(xar_case_k, al_sym("tbz")) || al_equal(xar_case_k, al_sym("tbnz")) || al_equal(xar_case_k, al_sym("br")) || al_equal(xar_case_k, al_sym("nop")) || al_equal(xar_case_k, al_sym("align32")) || al_equal(xar_case_k, al_sym("dmb-ish")) || al_equal(xar_case_k, al_sym("dmb-ishld")) || al_equal(xar_case_k, al_sym("dmb-oshld")) || al_equal(xar_case_k, al_sym("dmb-osh")) || al_equal(xar_case_k, al_sym("dsb-ish")) || al_equal(xar_case_k, al_sym("dsb-ishst")) || al_equal(xar_case_k, al_sym("dsb-sy")) || al_equal(xar_case_k, al_sym("isb")) || al_equal(xar_case_k, al_sym("wfi")) || al_equal(xar_case_k, al_sym("yield")) || al_equal(xar_case_k, al_sym("clrex")) || al_equal(xar_case_k, al_sym("msr-sysreg")) || al_equal(xar_case_k, al_sym("dc-cvac")) || al_equal(xar_case_k, al_sym("dc-civac")) || al_equal(xar_case_k, al_sym("dc-ivac")) || al_equal(xar_case_k, al_sym("ic-ivau")) || al_equal(xar_case_k, al_sym("tlbi-aside1is")) || al_equal(xar_case_k, al_sym("tlbi-vae1is")) || al_equal(xar_case_k, al_sym("msr-daifset")) || al_equal(xar_case_k, al_sym("msr-daifclr")) || al_equal(xar_case_k, al_sym("cmp-sp")) || al_equal(xar_case_k, al_sym("cmp-r-asr63")) || al_equal(xar_case_k, al_sym("cmp-r-lsl")) || al_equal(xar_case_k, al_sym("cmp-r-lsr")) || al_equal(xar_case_k, al_sym("cmp-r-asr")) || al_equal(xar_case_k, al_sym("cmp-i12")) || al_equal(xar_case_k, al_sym("cmn-i")) || al_equal(xar_case_k, al_sym("cmn-i12")) || al_equal(xar_case_k, al_sym("ccmp-i")) || al_equal(xar_case_k, al_sym("tst-r")) || al_equal(xar_case_k, al_sym("tst-r-lsl")) || al_equal(xar_case_k, al_sym("tst-r-lsr")) || al_equal(xar_case_k, al_sym("tst-r-asr")) || al_equal(xar_case_k, al_sym("tst-bm0")) || al_equal(xar_case_k, al_sym("str-w")) || al_equal(xar_case_k, al_sym("str-h")) || al_equal(xar_case_k, al_sym("str-b")) || al_equal(xar_case_k, al_sym("str-d")) || al_equal(xar_case_k, al_sym("str-s")) || al_equal(xar_case_k, al_sym("str-q")) || al_equal(xar_case_k, al_sym("stur-w")) || al_equal(xar_case_k, al_sym("stur-h")) || al_equal(xar_case_k, al_sym("stur-b")) || al_equal(xar_case_k, al_sym("stur-d")) || al_equal(xar_case_k, al_sym("stur-s")) || al_equal(xar_case_k, al_sym("stur-q")) || al_equal(xar_case_k, al_sym("str-rx")) || al_equal(xar_case_k, al_sym("str-rw")) || al_equal(xar_case_k, al_sym("str-rh")) || al_equal(xar_case_k, al_sym("str-rb")) || al_equal(xar_case_k, al_sym("str-rd")) || al_equal(xar_case_k, al_sym("str-rs")) || al_equal(xar_case_k, al_sym("str-rq")) || al_equal(xar_case_k, al_sym("stp-d-off")) || al_equal(xar_case_k, al_sym("stp-q-off")) || al_equal(xar_case_k, al_sym("stlr-x")) || al_equal(xar_case_k, al_sym("stlr-w")) || al_equal(xar_case_k, al_sym("stlr-h")) || al_equal(xar_case_k, al_sym("stlr-b")) || al_equal(xar_case_k, al_sym("ldr-d")) || al_equal(xar_case_k, al_sym("ldr-s")) || al_equal(xar_case_k, al_sym("ldr-q")) || al_equal(xar_case_k, al_sym("ldur-d")) || al_equal(xar_case_k, al_sym("ldur-s")) || al_equal(xar_case_k, al_sym("ldur-q")) || al_equal(xar_case_k, al_sym("ldr-rd")) || al_equal(xar_case_k, al_sym("ldr-rs")) || al_equal(xar_case_k, al_sym("ldr-rq")) || al_equal(xar_case_k, al_sym("ldp-d-off")) || al_equal(xar_case_k, al_sym("ldp-q-off")) || al_equal(xar_case_k, al_sym("fadd-d")) || al_equal(xar_case_k, al_sym("fsub-d")) || al_equal(xar_case_k, al_sym("fmul-d")) || al_equal(xar_case_k, al_sym("fdiv-d")) || al_equal(xar_case_k, al_sym("fsqrt-d")) || al_equal(xar_case_k, al_sym("fmadd-d")) || al_equal(xar_case_k, al_sym("fmsub-d")) || al_equal(xar_case_k, al_sym("fcmp-d")) || al_equal(xar_case_k, al_sym("fcsel-d")) || al_equal(xar_case_k, al_sym("fmov-dd")) || al_equal(xar_case_k, al_sym("fmov-dx")) || al_equal(xar_case_k, al_sym("scvtf-dx")) || al_equal(xar_case_k, al_sym("fadd-s")) || al_equal(xar_case_k, al_sym("fsub-s")) || al_equal(xar_case_k, al_sym("fmul-s")) || al_equal(xar_case_k, al_sym("fdiv-s")) || al_equal(xar_case_k, al_sym("fsqrt-s")) || al_equal(xar_case_k, al_sym("fmadd-s")) || al_equal(xar_case_k, al_sym("fmsub-s")) || al_equal(xar_case_k, al_sym("fcmp-s")) || al_equal(xar_case_k, al_sym("fmov-ss")) || al_equal(xar_case_k, al_sym("fmov-sx")) || al_equal(xar_case_k, al_sym("fcvt-ds")) || al_equal(xar_case_k, al_sym("fcvt-sd")) || al_equal(xar_case_k, al_sym("fcvt-sh")) || al_equal(xar_case_k, al_sym("fcvt-hs")) || al_equal(xar_case_k, al_sym("cnt-8b")) || al_equal(xar_case_k, al_sym("addv-8b")) || al_equal(xar_case_k, al_sym("v-add")) || al_equal(xar_case_k, al_sym("v-sub")) || al_equal(xar_case_k, al_sym("v-mul")) || al_equal(xar_case_k, al_sym("v-mla")) || al_equal(xar_case_k, al_sym("v-smin")) || al_equal(xar_case_k, al_sym("v-smax")) || al_equal(xar_case_k, al_sym("v-cmeq")) || al_equal(xar_case_k, al_sym("v-cmgt")) || al_equal(xar_case_k, al_sym("v-fadd")) || al_equal(xar_case_k, al_sym("v-fsub")) || al_equal(xar_case_k, al_sym("v-fmul")) || al_equal(xar_case_k, al_sym("v-fdiv")) || al_equal(xar_case_k, al_sym("v-fsqrt")) || al_equal(xar_case_k, al_sym("v-fmla")) || al_equal(xar_case_k, al_sym("v-fmls")) || al_equal(xar_case_k, al_sym("v-fcmeq")) || al_equal(xar_case_k, al_sym("v-fcmgt")) || al_equal(xar_case_k, al_sym("v-orr")) || al_equal(xar_case_k, al_sym("v-and")) || al_equal(xar_case_k, al_sym("v-eor")) || al_equal(xar_case_k, al_sym("v-bsl")) || al_equal(xar_case_k, al_sym("v-mov")) || al_equal(xar_case_k, al_sym("v-fcvtl")) || al_equal(xar_case_k, al_sym("v-fcvtl2")) || al_equal(xar_case_k, al_sym("v-sxtl")) || al_equal(xar_case_k, al_sym("v-ushr")) || al_equal(xar_case_k, al_sym("v-usra")) || al_equal(xar_case_k, al_sym("v-addv")) || al_equal(xar_case_k, al_sym("v-sminv")) || al_equal(xar_case_k, al_sym("v-smaxv")) || al_equal(xar_case_k, al_sym("v-addp-d")) || al_equal(xar_case_k, al_sym("v-faddp-d")) || al_equal(xar_case_k, al_sym("v-dup-gpr")) || al_equal(xar_case_k, al_sym("v-dup-elt")) || al_equal(xar_case_k, al_sym("v-dup-s")) || al_equal(xar_case_k, al_sym("v-dup-d")) || al_equal(xar_case_k, al_sym("v-movi0")) || al_equal(xar_case_k, al_sym("fmov-di")) || al_equal(xar_case_k, al_sym("v-smull-h8")) || al_equal(xar_case_k, al_sym("v-smull2-h8")) || al_equal(xar_case_k, al_sym("v-smull-s4")) || al_equal(xar_case_k, al_sym("v-smull2-s4")) || al_equal(xar_case_k, al_sym("v-addp-s4")) || al_equal(xar_case_k, al_sym("v-saddlp-s4")) || al_equal(xar_case_k, al_sym("v-fcvtl-h")) || al_equal(xar_case_k, al_sym("v-fcvtl2-h")) || al_equal(xar_case_k, al_sym("v-fcvtn-h")) || al_equal(xar_case_k, al_sym("v-fcvtn2-h")) || al_equal(xar_case_k, al_sym("v-rev32")) || al_equal(xar_case_k, al_sym("v-sha1c")) || al_equal(xar_case_k, al_sym("v-sha1p")) || al_equal(xar_case_k, al_sym("v-sha1m")) || al_equal(xar_case_k, al_sym("v-sha1su0")) || al_equal(xar_case_k, al_sym("v-sha1h")) || al_equal(xar_case_k, al_sym("v-sha1su1")) || al_equal(xar_case_k, al_sym("v-sha256h")) || al_equal(xar_case_k, al_sym("v-sha256h2")) || al_equal(xar_case_k, al_sym("v-sha256su0")) || al_equal(xar_case_k, al_sym("v-sha256su1"))) {
+    return int64_t{0};
+  } else if (al_equal(xar_case_k, al_sym("hvc")) || al_equal(xar_case_k, al_sym("smc"))) {
+    return int64_t{262143};
   } else if (al_equal(xar_case_k, al_sym("adr-str-x"))) {
     const auto r2 = xav_i2(ins);
     if (r2 < int64_t{31}) {
@@ -1448,10 +1447,14 @@ inline std::string al_read_file(const std::string&) { return {}; }
 [[nodiscard]] int64_t xav_a64_gpr_val_read_mask(std::vector<AlVal> ins) {
   const auto op = al_head(ins);
   const auto xar_case_k = op;
-  if (al_equal(xar_case_k, al_sym("movz")) || al_equal(xar_case_k, al_sym("adr-lbl-add")) || al_equal(xar_case_k, al_sym("lbl")) || al_equal(xar_case_k, al_sym("bl")) || al_equal(xar_case_k, al_sym("bcond")) || al_equal(xar_case_k, al_sym("ldur-x")) || al_equal(xar_case_k, al_sym("ldr-x")) || al_equal(xar_case_k, al_sym("ldp-off")) || al_equal(xar_case_k, al_sym("b"))) {
+  if (al_equal(xar_case_k, al_sym("movz")) || al_equal(xar_case_k, al_sym("adr-lbl-add")) || al_equal(xar_case_k, al_sym("lbl")) || al_equal(xar_case_k, al_sym("bl")) || al_equal(xar_case_k, al_sym("bcond")) || al_equal(xar_case_k, al_sym("ldur-x")) || al_equal(xar_case_k, al_sym("ldr-x")) || al_equal(xar_case_k, al_sym("ldp-off")) || al_equal(xar_case_k, al_sym("b")) || al_equal(xar_case_k, al_sym("ret")) || al_equal(xar_case_k, al_sym("cset")) || al_equal(xar_case_k, al_sym("adr-lbl")) || al_equal(xar_case_k, al_sym("adr-ldr-x")) || al_equal(xar_case_k, al_sym("ldp-post")) || al_equal(xar_case_k, al_sym("brk"))) {
     return int64_t{0};
   } else if (al_equal(xar_case_k, al_sym("add-i")) || al_equal(xar_case_k, al_sym("mov-rr")) || al_equal(xar_case_k, al_sym("sub-i"))) {
     return xav_a64_reg_bit(xav_i2(ins), true);
+  } else if (al_equal(xar_case_k, al_sym("and-bm")) || al_equal(xar_case_k, al_sym("ubfm")) || al_equal(xar_case_k, al_sym("sbfm")) || al_equal(xar_case_k, al_sym("orr-bm")) || al_equal(xar_case_k, al_sym("eor-bm")) || al_equal(xar_case_k, al_sym("mvn-r")) || al_equal(xar_case_k, al_sym("neg-r"))) {
+    return xav_a64_reg_bit(xav_i2(ins), false);
+  } else if (al_equal(xar_case_k, al_sym("add-r")) || al_equal(xar_case_k, al_sym("sub-r")) || al_equal(xar_case_k, al_sym("orr-r")) || al_equal(xar_case_k, al_sym("eor-r")) || al_equal(xar_case_k, al_sym("and-r")) || al_equal(xar_case_k, al_sym("bic-r")) || al_equal(xar_case_k, al_sym("mul")) || al_equal(xar_case_k, al_sym("csel")) || al_equal(xar_case_k, al_sym("adds-r")) || al_equal(xar_case_k, al_sym("subs-r"))) {
+    return (xav_a64_reg_bit(xav_i2(ins), false) | xav_a64_reg_bit(xav_i3(ins), false));
   } else if (al_equal(xar_case_k, al_sym("stp-off"))) {
     return (xav_a64_reg_bit(xav_i1(ins), false) | xav_a64_reg_bit(xav_i2(ins), false));
   } else if (al_equal(xar_case_k, al_sym("stur-x")) || al_equal(xar_case_k, al_sym("str-x")) || al_equal(xar_case_k, al_sym("msr-sysreg")) || al_equal(xar_case_k, al_sym("dc-cvac")) || al_equal(xar_case_k, al_sym("dc-civac")) || al_equal(xar_case_k, al_sym("dc-ivac")) || al_equal(xar_case_k, al_sym("ic-ivau")) || al_equal(xar_case_k, al_sym("tlbi-aside1is")) || al_equal(xar_case_k, al_sym("tlbi-vae1is"))) {
@@ -1460,7 +1463,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
     return xav_a64_reg_bit(xav_i1(ins), true);
   } else if (al_equal(xar_case_k, al_sym("hvc")) || al_equal(xar_case_k, al_sym("smc"))) {
     return int64_t{15};
-  } else if (al_equal(xar_case_k, al_sym("ret")) || al_equal(xar_case_k, al_sym("nop")) || al_equal(xar_case_k, al_sym("align32")) || al_equal(xar_case_k, al_sym("dmb-ish")) || al_equal(xar_case_k, al_sym("dmb-ishld")) || al_equal(xar_case_k, al_sym("dmb-oshld")) || al_equal(xar_case_k, al_sym("dmb-osh")) || al_equal(xar_case_k, al_sym("dsb-ish")) || al_equal(xar_case_k, al_sym("dsb-ishst")) || al_equal(xar_case_k, al_sym("dsb-sy")) || al_equal(xar_case_k, al_sym("isb")) || al_equal(xar_case_k, al_sym("wfi")) || al_equal(xar_case_k, al_sym("yield")) || al_equal(xar_case_k, al_sym("clrex")) || al_equal(xar_case_k, al_sym("brk")) || al_equal(xar_case_k, al_sym("movn")) || al_equal(xar_case_k, al_sym("cset")) || al_equal(xar_case_k, al_sym("mrs-sysreg")) || al_equal(xar_case_k, al_sym("msr-daifset")) || al_equal(xar_case_k, al_sym("msr-daifclr")) || al_equal(xar_case_k, al_sym("adr-lbl")) || al_equal(xar_case_k, al_sym("adr-ldr-x")) || al_equal(xar_case_k, al_sym("ldr-w")) || al_equal(xar_case_k, al_sym("ldrsw-x")) || al_equal(xar_case_k, al_sym("ldr-h")) || al_equal(xar_case_k, al_sym("ldrsh-x")) || al_equal(xar_case_k, al_sym("ldr-b")) || al_equal(xar_case_k, al_sym("ldrsb-x")) || al_equal(xar_case_k, al_sym("ldr-d")) || al_equal(xar_case_k, al_sym("ldr-s")) || al_equal(xar_case_k, al_sym("ldr-q")) || al_equal(xar_case_k, al_sym("ldur-w")) || al_equal(xar_case_k, al_sym("ldursw-x")) || al_equal(xar_case_k, al_sym("ldur-h")) || al_equal(xar_case_k, al_sym("ldursh-x")) || al_equal(xar_case_k, al_sym("ldur-b")) || al_equal(xar_case_k, al_sym("ldursb-x")) || al_equal(xar_case_k, al_sym("ldur-d")) || al_equal(xar_case_k, al_sym("ldur-s")) || al_equal(xar_case_k, al_sym("ldur-q")) || al_equal(xar_case_k, al_sym("ldp-post")) || al_equal(xar_case_k, al_sym("ldp-d-off")) || al_equal(xar_case_k, al_sym("ldp-q-off")) || al_equal(xar_case_k, al_sym("ldar-x")) || al_equal(xar_case_k, al_sym("ldar-w")) || al_equal(xar_case_k, al_sym("ldar-h")) || al_equal(xar_case_k, al_sym("ldar-b")) || al_equal(xar_case_k, al_sym("ldaxr-x")) || al_equal(xar_case_k, al_sym("ldaxr-w")) || al_equal(xar_case_k, al_sym("ldaxr-h")) || al_equal(xar_case_k, al_sym("ldaxr-b")) || al_equal(xar_case_k, al_sym("ldr-rx")) || al_equal(xar_case_k, al_sym("ldr-rw")) || al_equal(xar_case_k, al_sym("ldrsw-rx")) || al_equal(xar_case_k, al_sym("ldr-rh")) || al_equal(xar_case_k, al_sym("ldrsh-rx")) || al_equal(xar_case_k, al_sym("ldr-rb")) || al_equal(xar_case_k, al_sym("ldrsb-rx")) || al_equal(xar_case_k, al_sym("ldr-rd")) || al_equal(xar_case_k, al_sym("ldr-rs")) || al_equal(xar_case_k, al_sym("ldr-rq")) || al_equal(xar_case_k, al_sym("fadd-d")) || al_equal(xar_case_k, al_sym("fsub-d")) || al_equal(xar_case_k, al_sym("fmul-d")) || al_equal(xar_case_k, al_sym("fdiv-d")) || al_equal(xar_case_k, al_sym("fsqrt-d")) || al_equal(xar_case_k, al_sym("fmadd-d")) || al_equal(xar_case_k, al_sym("fmsub-d")) || al_equal(xar_case_k, al_sym("fcmp-d")) || al_equal(xar_case_k, al_sym("fcsel-d")) || al_equal(xar_case_k, al_sym("fmov-dd")) || al_equal(xar_case_k, al_sym("fmov-xd")) || al_equal(xar_case_k, al_sym("fcvtzs-xd")) || al_equal(xar_case_k, al_sym("fadd-s")) || al_equal(xar_case_k, al_sym("fsub-s")) || al_equal(xar_case_k, al_sym("fmul-s")) || al_equal(xar_case_k, al_sym("fdiv-s")) || al_equal(xar_case_k, al_sym("fsqrt-s")) || al_equal(xar_case_k, al_sym("fmadd-s")) || al_equal(xar_case_k, al_sym("fmsub-s")) || al_equal(xar_case_k, al_sym("fcmp-s")) || al_equal(xar_case_k, al_sym("fmov-ss")) || al_equal(xar_case_k, al_sym("fmov-xs")) || al_equal(xar_case_k, al_sym("fcvt-ds")) || al_equal(xar_case_k, al_sym("fcvt-sd")) || al_equal(xar_case_k, al_sym("fcvt-sh")) || al_equal(xar_case_k, al_sym("fcvt-hs")) || al_equal(xar_case_k, al_sym("cnt-8b")) || al_equal(xar_case_k, al_sym("addv-8b")) || al_equal(xar_case_k, al_sym("v-add")) || al_equal(xar_case_k, al_sym("v-sub")) || al_equal(xar_case_k, al_sym("v-mul")) || al_equal(xar_case_k, al_sym("v-mla")) || al_equal(xar_case_k, al_sym("v-smin")) || al_equal(xar_case_k, al_sym("v-smax")) || al_equal(xar_case_k, al_sym("v-cmeq")) || al_equal(xar_case_k, al_sym("v-cmgt")) || al_equal(xar_case_k, al_sym("v-fadd")) || al_equal(xar_case_k, al_sym("v-fsub")) || al_equal(xar_case_k, al_sym("v-fmul")) || al_equal(xar_case_k, al_sym("v-fdiv")) || al_equal(xar_case_k, al_sym("v-fsqrt")) || al_equal(xar_case_k, al_sym("v-fmla")) || al_equal(xar_case_k, al_sym("v-fmls")) || al_equal(xar_case_k, al_sym("v-fcmeq")) || al_equal(xar_case_k, al_sym("v-fcmgt")) || al_equal(xar_case_k, al_sym("v-orr")) || al_equal(xar_case_k, al_sym("v-and")) || al_equal(xar_case_k, al_sym("v-eor")) || al_equal(xar_case_k, al_sym("v-bsl")) || al_equal(xar_case_k, al_sym("v-mov")) || al_equal(xar_case_k, al_sym("v-fcvtl")) || al_equal(xar_case_k, al_sym("v-fcvtl2")) || al_equal(xar_case_k, al_sym("v-sxtl")) || al_equal(xar_case_k, al_sym("v-ushr")) || al_equal(xar_case_k, al_sym("v-usra")) || al_equal(xar_case_k, al_sym("v-addv")) || al_equal(xar_case_k, al_sym("v-sminv")) || al_equal(xar_case_k, al_sym("v-smaxv")) || al_equal(xar_case_k, al_sym("v-addp-d")) || al_equal(xar_case_k, al_sym("v-faddp-d")) || al_equal(xar_case_k, al_sym("v-dup-elt")) || al_equal(xar_case_k, al_sym("v-dup-s")) || al_equal(xar_case_k, al_sym("v-dup-d")) || al_equal(xar_case_k, al_sym("v-movi0")) || al_equal(xar_case_k, al_sym("fmov-di")) || al_equal(xar_case_k, al_sym("v-smull-h8")) || al_equal(xar_case_k, al_sym("v-smull2-h8")) || al_equal(xar_case_k, al_sym("v-smull-s4")) || al_equal(xar_case_k, al_sym("v-smull2-s4")) || al_equal(xar_case_k, al_sym("v-addp-s4")) || al_equal(xar_case_k, al_sym("v-saddlp-s4")) || al_equal(xar_case_k, al_sym("v-umov-b")) || al_equal(xar_case_k, al_sym("v-umov-h")) || al_equal(xar_case_k, al_sym("v-umov-s")) || al_equal(xar_case_k, al_sym("v-umov-d")) || al_equal(xar_case_k, al_sym("v-smov-b")) || al_equal(xar_case_k, al_sym("v-smov-h")) || al_equal(xar_case_k, al_sym("v-smov-s")) || al_equal(xar_case_k, al_sym("v-fcvtl-h")) || al_equal(xar_case_k, al_sym("v-fcvtl2-h")) || al_equal(xar_case_k, al_sym("v-fcvtn-h")) || al_equal(xar_case_k, al_sym("v-fcvtn2-h")) || al_equal(xar_case_k, al_sym("v-rev32")) || al_equal(xar_case_k, al_sym("v-sha1c")) || al_equal(xar_case_k, al_sym("v-sha1p")) || al_equal(xar_case_k, al_sym("v-sha1m")) || al_equal(xar_case_k, al_sym("v-sha1su0")) || al_equal(xar_case_k, al_sym("v-sha1h")) || al_equal(xar_case_k, al_sym("v-sha1su1")) || al_equal(xar_case_k, al_sym("v-sha256h")) || al_equal(xar_case_k, al_sym("v-sha256h2")) || al_equal(xar_case_k, al_sym("v-sha256su0")) || al_equal(xar_case_k, al_sym("v-sha256su1"))) {
+  } else if (al_equal(xar_case_k, al_sym("nop")) || al_equal(xar_case_k, al_sym("align32")) || al_equal(xar_case_k, al_sym("dmb-ish")) || al_equal(xar_case_k, al_sym("dmb-ishld")) || al_equal(xar_case_k, al_sym("dmb-oshld")) || al_equal(xar_case_k, al_sym("dmb-osh")) || al_equal(xar_case_k, al_sym("dsb-ish")) || al_equal(xar_case_k, al_sym("dsb-ishst")) || al_equal(xar_case_k, al_sym("dsb-sy")) || al_equal(xar_case_k, al_sym("isb")) || al_equal(xar_case_k, al_sym("wfi")) || al_equal(xar_case_k, al_sym("yield")) || al_equal(xar_case_k, al_sym("clrex")) || al_equal(xar_case_k, al_sym("movn")) || al_equal(xar_case_k, al_sym("mrs-sysreg")) || al_equal(xar_case_k, al_sym("msr-daifset")) || al_equal(xar_case_k, al_sym("msr-daifclr")) || al_equal(xar_case_k, al_sym("ldr-w")) || al_equal(xar_case_k, al_sym("ldrsw-x")) || al_equal(xar_case_k, al_sym("ldr-h")) || al_equal(xar_case_k, al_sym("ldrsh-x")) || al_equal(xar_case_k, al_sym("ldr-b")) || al_equal(xar_case_k, al_sym("ldrsb-x")) || al_equal(xar_case_k, al_sym("ldr-d")) || al_equal(xar_case_k, al_sym("ldr-s")) || al_equal(xar_case_k, al_sym("ldr-q")) || al_equal(xar_case_k, al_sym("ldur-w")) || al_equal(xar_case_k, al_sym("ldursw-x")) || al_equal(xar_case_k, al_sym("ldur-h")) || al_equal(xar_case_k, al_sym("ldursh-x")) || al_equal(xar_case_k, al_sym("ldur-b")) || al_equal(xar_case_k, al_sym("ldursb-x")) || al_equal(xar_case_k, al_sym("ldur-d")) || al_equal(xar_case_k, al_sym("ldur-s")) || al_equal(xar_case_k, al_sym("ldur-q")) || al_equal(xar_case_k, al_sym("ldp-d-off")) || al_equal(xar_case_k, al_sym("ldp-q-off")) || al_equal(xar_case_k, al_sym("ldar-x")) || al_equal(xar_case_k, al_sym("ldar-w")) || al_equal(xar_case_k, al_sym("ldar-h")) || al_equal(xar_case_k, al_sym("ldar-b")) || al_equal(xar_case_k, al_sym("ldaxr-x")) || al_equal(xar_case_k, al_sym("ldaxr-w")) || al_equal(xar_case_k, al_sym("ldaxr-h")) || al_equal(xar_case_k, al_sym("ldaxr-b")) || al_equal(xar_case_k, al_sym("ldr-rx")) || al_equal(xar_case_k, al_sym("ldr-rw")) || al_equal(xar_case_k, al_sym("ldrsw-rx")) || al_equal(xar_case_k, al_sym("ldr-rh")) || al_equal(xar_case_k, al_sym("ldrsh-rx")) || al_equal(xar_case_k, al_sym("ldr-rb")) || al_equal(xar_case_k, al_sym("ldrsb-rx")) || al_equal(xar_case_k, al_sym("ldr-rd")) || al_equal(xar_case_k, al_sym("ldr-rs")) || al_equal(xar_case_k, al_sym("ldr-rq")) || al_equal(xar_case_k, al_sym("fadd-d")) || al_equal(xar_case_k, al_sym("fsub-d")) || al_equal(xar_case_k, al_sym("fmul-d")) || al_equal(xar_case_k, al_sym("fdiv-d")) || al_equal(xar_case_k, al_sym("fsqrt-d")) || al_equal(xar_case_k, al_sym("fmadd-d")) || al_equal(xar_case_k, al_sym("fmsub-d")) || al_equal(xar_case_k, al_sym("fcmp-d")) || al_equal(xar_case_k, al_sym("fcsel-d")) || al_equal(xar_case_k, al_sym("fmov-dd")) || al_equal(xar_case_k, al_sym("fmov-xd")) || al_equal(xar_case_k, al_sym("fcvtzs-xd")) || al_equal(xar_case_k, al_sym("fadd-s")) || al_equal(xar_case_k, al_sym("fsub-s")) || al_equal(xar_case_k, al_sym("fmul-s")) || al_equal(xar_case_k, al_sym("fdiv-s")) || al_equal(xar_case_k, al_sym("fsqrt-s")) || al_equal(xar_case_k, al_sym("fmadd-s")) || al_equal(xar_case_k, al_sym("fmsub-s")) || al_equal(xar_case_k, al_sym("fcmp-s")) || al_equal(xar_case_k, al_sym("fmov-ss")) || al_equal(xar_case_k, al_sym("fmov-xs")) || al_equal(xar_case_k, al_sym("fcvt-ds")) || al_equal(xar_case_k, al_sym("fcvt-sd")) || al_equal(xar_case_k, al_sym("fcvt-sh")) || al_equal(xar_case_k, al_sym("fcvt-hs")) || al_equal(xar_case_k, al_sym("cnt-8b")) || al_equal(xar_case_k, al_sym("addv-8b")) || al_equal(xar_case_k, al_sym("v-add")) || al_equal(xar_case_k, al_sym("v-sub")) || al_equal(xar_case_k, al_sym("v-mul")) || al_equal(xar_case_k, al_sym("v-mla")) || al_equal(xar_case_k, al_sym("v-smin")) || al_equal(xar_case_k, al_sym("v-smax")) || al_equal(xar_case_k, al_sym("v-cmeq")) || al_equal(xar_case_k, al_sym("v-cmgt")) || al_equal(xar_case_k, al_sym("v-fadd")) || al_equal(xar_case_k, al_sym("v-fsub")) || al_equal(xar_case_k, al_sym("v-fmul")) || al_equal(xar_case_k, al_sym("v-fdiv")) || al_equal(xar_case_k, al_sym("v-fsqrt")) || al_equal(xar_case_k, al_sym("v-fmla")) || al_equal(xar_case_k, al_sym("v-fmls")) || al_equal(xar_case_k, al_sym("v-fcmeq")) || al_equal(xar_case_k, al_sym("v-fcmgt")) || al_equal(xar_case_k, al_sym("v-orr")) || al_equal(xar_case_k, al_sym("v-and")) || al_equal(xar_case_k, al_sym("v-eor")) || al_equal(xar_case_k, al_sym("v-bsl")) || al_equal(xar_case_k, al_sym("v-mov")) || al_equal(xar_case_k, al_sym("v-fcvtl")) || al_equal(xar_case_k, al_sym("v-fcvtl2")) || al_equal(xar_case_k, al_sym("v-sxtl")) || al_equal(xar_case_k, al_sym("v-ushr")) || al_equal(xar_case_k, al_sym("v-usra")) || al_equal(xar_case_k, al_sym("v-addv")) || al_equal(xar_case_k, al_sym("v-sminv")) || al_equal(xar_case_k, al_sym("v-smaxv")) || al_equal(xar_case_k, al_sym("v-addp-d")) || al_equal(xar_case_k, al_sym("v-faddp-d")) || al_equal(xar_case_k, al_sym("v-dup-elt")) || al_equal(xar_case_k, al_sym("v-dup-s")) || al_equal(xar_case_k, al_sym("v-dup-d")) || al_equal(xar_case_k, al_sym("v-movi0")) || al_equal(xar_case_k, al_sym("fmov-di")) || al_equal(xar_case_k, al_sym("v-smull-h8")) || al_equal(xar_case_k, al_sym("v-smull2-h8")) || al_equal(xar_case_k, al_sym("v-smull-s4")) || al_equal(xar_case_k, al_sym("v-smull2-s4")) || al_equal(xar_case_k, al_sym("v-addp-s4")) || al_equal(xar_case_k, al_sym("v-saddlp-s4")) || al_equal(xar_case_k, al_sym("v-umov-b")) || al_equal(xar_case_k, al_sym("v-umov-h")) || al_equal(xar_case_k, al_sym("v-umov-s")) || al_equal(xar_case_k, al_sym("v-umov-d")) || al_equal(xar_case_k, al_sym("v-smov-b")) || al_equal(xar_case_k, al_sym("v-smov-h")) || al_equal(xar_case_k, al_sym("v-smov-s")) || al_equal(xar_case_k, al_sym("v-fcvtl-h")) || al_equal(xar_case_k, al_sym("v-fcvtl2-h")) || al_equal(xar_case_k, al_sym("v-fcvtn-h")) || al_equal(xar_case_k, al_sym("v-fcvtn2-h")) || al_equal(xar_case_k, al_sym("v-rev32")) || al_equal(xar_case_k, al_sym("v-sha1c")) || al_equal(xar_case_k, al_sym("v-sha1p")) || al_equal(xar_case_k, al_sym("v-sha1m")) || al_equal(xar_case_k, al_sym("v-sha1su0")) || al_equal(xar_case_k, al_sym("v-sha1h")) || al_equal(xar_case_k, al_sym("v-sha1su1")) || al_equal(xar_case_k, al_sym("v-sha256h")) || al_equal(xar_case_k, al_sym("v-sha256h2")) || al_equal(xar_case_k, al_sym("v-sha256su0")) || al_equal(xar_case_k, al_sym("v-sha256su1"))) {
     return int64_t{0};
   } else if (al_equal(xar_case_k, al_sym("movk"))) {
     return xav_a64_reg_bit(xav_i1(ins), false);
@@ -1472,11 +1475,11 @@ inline std::string al_read_file(const std::string&) { return {}; }
     return xav_a64_reg_bit(xav_i1(ins), true);
   } else if (al_equal(xar_case_k, al_sym("cmp-sp"))) {
     return (xav_a64_reg_bit(xav_i1(ins), true) | xav_a64_reg_bit(xav_i2(ins), false));
-  } else if (al_equal(xar_case_k, al_sym("mvn-r")) || al_equal(xar_case_k, al_sym("neg-r")) || al_equal(xar_case_k, al_sym("clz")) || al_equal(xar_case_k, al_sym("rbit")) || al_equal(xar_case_k, al_sym("rev")) || al_equal(xar_case_k, al_sym("rev32")) || al_equal(xar_case_k, al_sym("fmov-dx")) || al_equal(xar_case_k, al_sym("fmov-sx")) || al_equal(xar_case_k, al_sym("scvtf-dx")) || al_equal(xar_case_k, al_sym("ror-i32")) || al_equal(xar_case_k, al_sym("ror-i64")) || al_equal(xar_case_k, al_sym("and-bm")) || al_equal(xar_case_k, al_sym("orr-bm")) || al_equal(xar_case_k, al_sym("eor-bm")) || al_equal(xar_case_k, al_sym("and-bm0")) || al_equal(xar_case_k, al_sym("orr-bm0")) || al_equal(xar_case_k, al_sym("eor-bm0")) || al_equal(xar_case_k, al_sym("ubfm")) || al_equal(xar_case_k, al_sym("sbfm"))) {
+  } else if (al_equal(xar_case_k, al_sym("clz")) || al_equal(xar_case_k, al_sym("rbit")) || al_equal(xar_case_k, al_sym("rev")) || al_equal(xar_case_k, al_sym("rev32")) || al_equal(xar_case_k, al_sym("fmov-dx")) || al_equal(xar_case_k, al_sym("fmov-sx")) || al_equal(xar_case_k, al_sym("scvtf-dx")) || al_equal(xar_case_k, al_sym("ror-i32")) || al_equal(xar_case_k, al_sym("ror-i64")) || al_equal(xar_case_k, al_sym("and-bm0")) || al_equal(xar_case_k, al_sym("orr-bm0")) || al_equal(xar_case_k, al_sym("eor-bm0"))) {
     return xav_a64_reg_bit(xav_i2(ins), false);
   } else if (al_equal(xar_case_k, al_sym("v-dup-gpr"))) {
     return xav_a64_reg_bit(xav_i3(ins), false);
-  } else if (al_equal(xar_case_k, al_sym("add-r")) || al_equal(xar_case_k, al_sym("adds-r")) || al_equal(xar_case_k, al_sym("sub-r")) || al_equal(xar_case_k, al_sym("subs-r")) || al_equal(xar_case_k, al_sym("add-r-lsl")) || al_equal(xar_case_k, al_sym("add-r-lsr")) || al_equal(xar_case_k, al_sym("add-r-asr")) || al_equal(xar_case_k, al_sym("sub-r-lsl")) || al_equal(xar_case_k, al_sym("sub-r-lsr")) || al_equal(xar_case_k, al_sym("sub-r-asr")) || al_equal(xar_case_k, al_sym("and-r")) || al_equal(xar_case_k, al_sym("bic-r")) || al_equal(xar_case_k, al_sym("orr-r")) || al_equal(xar_case_k, al_sym("eor-r")) || al_equal(xar_case_k, al_sym("orn-r")) || al_equal(xar_case_k, al_sym("and-r-lsl")) || al_equal(xar_case_k, al_sym("and-r-lsr")) || al_equal(xar_case_k, al_sym("and-r-asr")) || al_equal(xar_case_k, al_sym("orr-r-lsl")) || al_equal(xar_case_k, al_sym("orr-r-lsr")) || al_equal(xar_case_k, al_sym("orr-r-asr")) || al_equal(xar_case_k, al_sym("eor-r-lsl")) || al_equal(xar_case_k, al_sym("eor-r-lsr")) || al_equal(xar_case_k, al_sym("eor-r-asr")) || al_equal(xar_case_k, al_sym("mul")) || al_equal(xar_case_k, al_sym("smulh")) || al_equal(xar_case_k, al_sym("umulh")) || al_equal(xar_case_k, al_sym("sdiv")) || al_equal(xar_case_k, al_sym("udiv")) || al_equal(xar_case_k, al_sym("udiv32")) || al_equal(xar_case_k, al_sym("lslv")) || al_equal(xar_case_k, al_sym("lsrv")) || al_equal(xar_case_k, al_sym("asrv")) || al_equal(xar_case_k, al_sym("rorv")) || al_equal(xar_case_k, al_sym("rorv32")) || al_equal(xar_case_k, al_sym("crc32cb")) || al_equal(xar_case_k, al_sym("crc32ch")) || al_equal(xar_case_k, al_sym("crc32cw")) || al_equal(xar_case_k, al_sym("crc32cx")) || al_equal(xar_case_k, al_sym("csel")) || al_equal(xar_case_k, al_sym("csinc")) || al_equal(xar_case_k, al_sym("csinv")) || al_equal(xar_case_k, al_sym("csneg"))) {
+  } else if (al_equal(xar_case_k, al_sym("add-r-lsl")) || al_equal(xar_case_k, al_sym("add-r-lsr")) || al_equal(xar_case_k, al_sym("add-r-asr")) || al_equal(xar_case_k, al_sym("sub-r-lsl")) || al_equal(xar_case_k, al_sym("sub-r-lsr")) || al_equal(xar_case_k, al_sym("sub-r-asr")) || al_equal(xar_case_k, al_sym("orn-r")) || al_equal(xar_case_k, al_sym("and-r-lsl")) || al_equal(xar_case_k, al_sym("and-r-lsr")) || al_equal(xar_case_k, al_sym("and-r-asr")) || al_equal(xar_case_k, al_sym("orr-r-lsl")) || al_equal(xar_case_k, al_sym("orr-r-lsr")) || al_equal(xar_case_k, al_sym("orr-r-asr")) || al_equal(xar_case_k, al_sym("eor-r-lsl")) || al_equal(xar_case_k, al_sym("eor-r-lsr")) || al_equal(xar_case_k, al_sym("eor-r-asr")) || al_equal(xar_case_k, al_sym("smulh")) || al_equal(xar_case_k, al_sym("umulh")) || al_equal(xar_case_k, al_sym("sdiv")) || al_equal(xar_case_k, al_sym("udiv")) || al_equal(xar_case_k, al_sym("udiv32")) || al_equal(xar_case_k, al_sym("lslv")) || al_equal(xar_case_k, al_sym("lsrv")) || al_equal(xar_case_k, al_sym("asrv")) || al_equal(xar_case_k, al_sym("rorv")) || al_equal(xar_case_k, al_sym("rorv32")) || al_equal(xar_case_k, al_sym("crc32cb")) || al_equal(xar_case_k, al_sym("crc32ch")) || al_equal(xar_case_k, al_sym("crc32cw")) || al_equal(xar_case_k, al_sym("crc32cx")) || al_equal(xar_case_k, al_sym("csinc")) || al_equal(xar_case_k, al_sym("csinv")) || al_equal(xar_case_k, al_sym("csneg"))) {
     return (xav_a64_reg_bit(xav_i2(ins), false) | xav_a64_reg_bit(xav_i3(ins), false));
   } else if (al_equal(xar_case_k, al_sym("madd")) || al_equal(xar_case_k, al_sym("msub"))) {
     return (xav_a64_reg_bit(xav_i2(ins), false) | (xav_a64_reg_bit(xav_i3(ins), false) | xav_a64_reg_bit(xav_i4(ins), false)));
@@ -1514,9 +1517,11 @@ inline std::string al_read_file(const std::string&) { return {}; }
 ///   30:env-w (closure-environment identity, xav-a64-step-env: bits 0..28 Q (x0..x28 other than x9 known bit-identical
 ///      to x9), bits 29..57 WR (clofn-m code words of a guarded closure bit-identical to the current x9), bit 58 EN (x9
 ///      still holds the closure an x9 reader was entered with, xav-a64-env-en-p)) 31:hdlv (xav-a64-hdlv-post)
-///   flags (20): 1 after rt_alloc, 2 x9 verified non-null catch top, 4 x9 spilled, 8 catch top proven null (ztop)
+///   32:us (allocated but unwritten stack bytes as ascending disjoint entry-SP-relative `(lo . hi)` ranges, xav-a64-step-us)
+///   33:cd-m (call-clobbered-dead GPR bitmask for x0..x30, mirroring x86-64 slot 13, xav-a64-step-cd)
+///   flags (20): 1 after rt_alloc, 2 x9 verified non-null catch top, 4 x9 spilled, 8 catch top proven null (ztop), 16 mv-marker cleared
 // local
-[[nodiscard]] std::vector<AlVal> xav_a64_mk_st(int64_t sp_off, auto framed, auto fp_saved, int64_t fp_off, int64_t cs_dirty, XaiIntIntMap cs_saves, XaiIntIntMap ubnds, int64_t um, XaiIntIntMap hp_pre, int64_t hp_cand, int64_t hp_rem, int64_t clo_m, int64_t clofn_m, XaiIntIntMap consts, XaiIntIntMap tc_ptrs, XaiIntIntMap stk_ptrs, int64_t unk_m, int64_t ctop_m, int64_t ccand_m, int64_t crec_m, int64_t flags, int64_t x9_save_sp, int64_t elig_m, XaiIntIntMap eslots, XaiIntIntMap tcf, int64_t sa_m, auto hstk, int64_t ftop_m, int64_t fsa_m, int64_t fuel_m, int64_t env_w, int64_t hdlv) {
+[[nodiscard]] std::vector<AlVal> xav_a64_mk_st(int64_t sp_off, auto framed, auto fp_saved, int64_t fp_off, int64_t cs_dirty, XaiIntIntMap cs_saves, XaiIntIntMap ubnds, int64_t um, XaiIntIntMap hp_pre, int64_t hp_cand, int64_t hp_rem, int64_t clo_m, int64_t clofn_m, XaiIntIntMap consts, XaiIntIntMap tc_ptrs, XaiIntIntMap stk_ptrs, int64_t unk_m, int64_t ctop_m, int64_t ccand_m, int64_t crec_m, int64_t flags, int64_t x9_save_sp, int64_t elig_m, XaiIntIntMap eslots, XaiIntIntMap tcf, int64_t sa_m, auto hstk, int64_t ftop_m, int64_t fsa_m, int64_t fuel_m, int64_t env_w, int64_t hdlv, auto us, int64_t cd_m) {
   return std::vector<AlVal>{
     sp_off,
     framed,
@@ -1550,6 +1555,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
     fuel_m,
     env_w,
     hdlv,
+    us,
+    cd_m,
   };
 }
 
@@ -1578,7 +1585,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
     int64_t{0},
     int64_t{0},
     int64_t{0},
-    int64_t{0},
+    int64_t{31744},
     int64_t{0},
     int64_t{255},
     AlMap{},
@@ -1589,6 +1596,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
     int64_t{0},
     int64_t{0},
     int64_t{0},
+    int64_t{0},
+    nullptr,
     int64_t{0}
   );
 }
@@ -1655,13 +1664,17 @@ inline std::string al_read_file(const std::string&) { return {}; }
     if (al_has(u2, r)) {
       const auto v1 = al_get(u1, r);
       const auto v2 = al_get(u2, r);
-      return xav_a64_ubnd_merge_loop(
-        al_tail(ks),
-        u1,
-        u2,
-        al_put(acc, r, al_if((v2 > v1), [&]() { return v2; }, [&]() { return v1; })),
-        (am | xav_bit(r))
-      );
+      if ((!(v1 == v2)) && ((v1 >= int64_t{2147483648LL}) || (v2 >= int64_t{2147483648LL}))) {
+        return xav_a64_ubnd_merge_loop(al_tail(ks), u1, u2, acc, am);
+      } else {
+        return xav_a64_ubnd_merge_loop(
+          al_tail(ks),
+          u1,
+          u2,
+          al_put(acc, r, al_if((v2 > v1), [&]() { return v2; }, [&]() { return v1; })),
+          (am | xav_bit(r))
+        );
+      }
     } else {
       return xav_a64_ubnd_merge_loop(al_tail(ks), u1, u2, acc, am);
     }
@@ -1713,38 +1726,41 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// Exact structural equality of two AArch64 abstract states.
 // local
 [[nodiscard]] bool xav_a64_st_eq_p(std::vector<AlVal> a, std::vector<AlVal> b) {
-  return ((al_at_c<0>(a) == al_at_c<0>(b)) &&
-    al_eq(al_at_c<1>(a), al_at_c<1>(b)) &&
-    al_eq(al_at_c<2>(a), al_at_c<2>(b)) &&
-    (al_at_c<3>(a) == al_at_c<3>(b)) &&
-    (al_at_c<4>(a) == al_at_c<4>(b)) &&
-    (al_at_c<7>(a) == al_at_c<7>(b)) &&
-    (al_at_c<9>(a) == al_at_c<9>(b)) &&
-    (al_at_c<10>(a) == al_at_c<10>(b)) &&
-    (al_at_c<11>(a) == al_at_c<11>(b)) &&
-    (al_at_c<12>(a) == al_at_c<12>(b)) &&
-    (al_at_c<16>(a) == al_at_c<16>(b)) &&
-    (al_at_c<17>(a) == al_at_c<17>(b)) &&
-    (al_at_c<18>(a) == al_at_c<18>(b)) &&
-    (al_at_c<19>(a) == al_at_c<19>(b)) &&
-    (al_at_c<20>(a) == al_at_c<20>(b)) &&
-    (al_at_c<21>(a) == al_at_c<21>(b)) &&
-    (al_at_c<22>(a) == al_at_c<22>(b)) &&
-    (al_at_c<25>(a) == al_at_c<25>(b)) &&
-    al_equal(al_at_c<26>(a), al_at_c<26>(b)) &&
-    (al_at_c<27>(a) == al_at_c<27>(b)) &&
-    (al_at_c<28>(a) == al_at_c<28>(b)) &&
-    (al_at_c<29>(a) == al_at_c<29>(b)) &&
-    (al_at_c<30>(a) == al_at_c<30>(b)) &&
-    (al_at_c<31>(a) == al_at_c<31>(b)) &&
-    xav_a64_imap_eq_p(al_at_c<23>(a), al_at_c<23>(b)) &&
-    xav_a64_imap_eq_p(al_at_c<24>(a), al_at_c<24>(b)) &&
-    xav_a64_imap_eq_p(al_at_c<5>(a), al_at_c<5>(b)) &&
-    xav_a64_imap_eq_p(al_at_c<6>(a), al_at_c<6>(b)) &&
-    xav_a64_imap_eq_p(al_at_c<8>(a), al_at_c<8>(b)) &&
-    xav_a64_imap_eq_p(al_at_c<13>(a), al_at_c<13>(b)) &&
-    xav_a64_imap_eq_p(al_at_c<14>(a), al_at_c<14>(b)) &&
-    xav_a64_imap_eq_p(al_at_c<15>(a), al_at_c<15>(b)));
+  return (al_eq(a, b) ||
+    ((al_at_c<0>(a) == al_at_c<0>(b)) &&
+      al_eq(al_at_c<1>(a), al_at_c<1>(b)) &&
+      al_eq(al_at_c<2>(a), al_at_c<2>(b)) &&
+      (al_at_c<3>(a) == al_at_c<3>(b)) &&
+      (al_at_c<4>(a) == al_at_c<4>(b)) &&
+      (al_at_c<7>(a) == al_at_c<7>(b)) &&
+      (al_at_c<9>(a) == al_at_c<9>(b)) &&
+      (al_at_c<10>(a) == al_at_c<10>(b)) &&
+      (al_at_c<11>(a) == al_at_c<11>(b)) &&
+      (al_at_c<12>(a) == al_at_c<12>(b)) &&
+      (al_at_c<16>(a) == al_at_c<16>(b)) &&
+      (al_at_c<17>(a) == al_at_c<17>(b)) &&
+      (al_at_c<18>(a) == al_at_c<18>(b)) &&
+      (al_at_c<19>(a) == al_at_c<19>(b)) &&
+      (al_at_c<20>(a) == al_at_c<20>(b)) &&
+      (al_at_c<21>(a) == al_at_c<21>(b)) &&
+      (al_at_c<22>(a) == al_at_c<22>(b)) &&
+      (al_at_c<25>(a) == al_at_c<25>(b)) &&
+      (al_eq(al_at_c<26>(a), al_at_c<26>(b)) || al_equal(al_at_c<26>(a), al_at_c<26>(b))) &&
+      (al_at_c<27>(a) == al_at_c<27>(b)) &&
+      (al_at_c<28>(a) == al_at_c<28>(b)) &&
+      (al_at_c<29>(a) == al_at_c<29>(b)) &&
+      (al_at_c<30>(a) == al_at_c<30>(b)) &&
+      (al_at_c<31>(a) == al_at_c<31>(b)) &&
+      (al_at_c<33>(a) == al_at_c<33>(b)) &&
+      (al_eq(al_at_c<32>(a), al_at_c<32>(b)) || al_equal(al_at_c<32>(a), al_at_c<32>(b))) &&
+      (al_eq(al_at_c<23>(a), al_at_c<23>(b)) || xav_a64_imap_eq_p(al_at_c<23>(a), al_at_c<23>(b))) &&
+      (al_eq(al_at_c<24>(a), al_at_c<24>(b)) || xav_a64_imap_eq_p(al_at_c<24>(a), al_at_c<24>(b))) &&
+      (al_eq(al_at_c<5>(a), al_at_c<5>(b)) || xav_a64_imap_eq_p(al_at_c<5>(a), al_at_c<5>(b))) &&
+      (al_eq(al_at_c<6>(a), al_at_c<6>(b)) || xav_a64_imap_eq_p(al_at_c<6>(a), al_at_c<6>(b))) &&
+      (al_eq(al_at_c<8>(a), al_at_c<8>(b)) || xav_a64_imap_eq_p(al_at_c<8>(a), al_at_c<8>(b))) &&
+      (al_eq(al_at_c<13>(a), al_at_c<13>(b)) || xav_a64_imap_eq_p(al_at_c<13>(a), al_at_c<13>(b))) &&
+      (al_eq(al_at_c<14>(a), al_at_c<14>(b)) || xav_a64_imap_eq_p(al_at_c<14>(a), al_at_c<14>(b))) &&
+      (al_eq(al_at_c<15>(a), al_at_c<15>(b)) || xav_a64_imap_eq_p(al_at_c<15>(a), al_at_c<15>(b)))));
 }
 
 /// Collect bitmask of keys in `ks` that are missing from `other`, for union tainting at CFG merge.
@@ -1780,46 +1796,6 @@ inline std::string al_read_file(const std::string&) { return {}; }
   }
 }
 
-/// Fold the keys of word map `src` (one of `a`/`b`) into `acc` at a CFG join: a bit in `and-m` holds only when it holds
-/// on both edges (a missing key reads 0), every other bit when it holds on either edge; zero values are dropped. Each
-/// key's result depends on that key alone, so the unordered zero-allocation map-fold replaces a sorted key list.
-// local
-[[nodiscard]] XaiIntIntMap xav_a64_word_merge(XaiIntIntMap src, XaiIntIntMap a, XaiIntIntMap b, int64_t and_m, XaiIntIntMap acc) {
-  return al_map_fold([=](XaiIntIntMap m, int64_t k, [[maybe_unused]] auto _v) -> XaiIntIntMap {
-    const auto va = al_map_get_or(a, k, int64_t{0});
-    const auto vb = al_map_get_or(b, k, int64_t{0});
-    const auto v = (((va & vb) & and_m) | ((va | vb) & (and_m ^ int64_t{7})));
-    if (v == int64_t{0}) {
-      if (al_has(m, k)) {
-        return al_del(m, k);
-      } else {
-        return m;
-      }
-    } else if (al_map_get_or(m, k, int64_t{-1}) == v) {
-      return m;
-    } else {
-      return al_put(m, k, v);
-    }
-  }, acc, src);
-}
-
-/// Merge closure provenance at a CFG join: eligible registers and eligible stack words must hold on both edges, while a
-/// forged or static-address-tainted word on either edge stays so.
-// local
-[[nodiscard]] std::tuple<int64_t, XaiIntIntMap, XaiIntIntMap> xav_a64_elig_merge(std::vector<AlVal> a, std::vector<AlVal> b) {
-  const auto ea = al_at_c<23>(a);
-  const auto eb = al_at_c<23>(b);
-  const auto ta = al_at_c<24>(a);
-  const auto tb = al_at_c<24>(b);
-  return std::make_tuple((al_at_c<22>(a) & al_at_c<22>(b)), xav_a64_word_merge(
-    eb,
-    ea,
-    eb,
-    int64_t{1},
-    xav_a64_word_merge(ea, ea, eb, int64_t{1}, ea)
-  ), al_if((al_len(tb) == int64_t{0}), [&]() { return ta; }, [&]() { return xav_a64_word_merge(tb, ta, tb, int64_t{0}, ta); }));
-}
-
 /// Collect bitmask of GPRs mapped to exact catch-record base offset `8704` in `tc-ptrs`.
 // local
 [[nodiscard]] int64_t xav_a64_tc_crec_mask(XaiIntList ks, XaiIntIntMap tc, int64_t acc) {
@@ -1849,7 +1825,9 @@ inline std::string al_read_file(const std::string&) { return {}; }
     return std::make_tuple(false, a, al_cat(fn_name, "@B", al_str(blk), ": catch handler stack mismatch at CFG merge"));
   } else {
     const auto [nu, num] = [&]() -> std::tuple<AlVal, AlVal> {
-      if ((al_at_c<7>(a) & al_at_c<7>(b)) == int64_t{0}) {
+      if (al_eq(al_at_c<6>(a), al_at_c<6>(b))) {
+        return std::make_tuple(al_at_c<6>(a), al_at_c<7>(a));
+      } else if ((al_at_c<7>(a) & al_at_c<7>(b)) == int64_t{0}) {
         return std::make_tuple(AlMap{}, int64_t{0});
       } else {
         return xav_a64_ubnd_merge_loop(
@@ -1867,26 +1845,40 @@ inline std::string al_read_file(const std::string&) { return {}; }
     const auto not_crec = (ncrec ^ int64_t{2147483647});
     const auto diff_bm = (((al_at_c<17>(a) ^ al_at_c<17>(b)) | ((al_at_c<18>(a) ^ al_at_c<18>(b)) | (crec_a ^ crec_b))) & not_crec);
     const auto unk0 = (((al_at_c<16>(a) | al_at_c<16>(b)) & not_crec) | diff_bm);
-    const auto [ntc, unk1] = xav_a64_ptr_merge_a(
-      al_map_keys(al_at_c<14>(a)),
-      al_at_c<14>(a),
-      al_at_c<14>(b),
-      ncrec,
-      AlMap{},
-      unk0
-    );
-    const auto unk1b = (xav_a64_ptr_only_b_loop(al_map_keys(al_at_c<14>(b)), al_at_c<14>(a), unk1) & not_crec);
-    const auto [nstk, unk2] = xav_a64_ptr_merge_a(
-      al_map_keys(al_at_c<15>(a)),
-      al_at_c<15>(a),
-      al_at_c<15>(b),
-      int64_t{0},
-      AlMap{},
-      unk1b
-    );
-    const auto unk3 = xav_a64_ptr_only_b_loop(al_map_keys(al_at_c<15>(b)), al_at_c<15>(a), unk2);
+    const auto [ntc, unk1b] = [&]() -> std::tuple<AlVal, AlVal> {
+      if (al_eq(al_at_c<14>(a), al_at_c<14>(b))) {
+        return std::make_tuple(al_at_c<14>(a), (unk0 & not_crec));
+      } else {
+        const auto [ntc0, unk1] = xav_a64_ptr_merge_a(
+          al_map_keys(al_at_c<14>(a)),
+          al_at_c<14>(a),
+          al_at_c<14>(b),
+          ncrec,
+          AlMap{},
+          unk0
+        );
+        return std::make_tuple(ntc0, (xav_a64_ptr_only_b_loop(al_map_keys(al_at_c<14>(b)), al_at_c<14>(a), unk1) & not_crec));
+      }
+    }();
+    const auto [nstk, unk3] = [&]() -> std::tuple<AlVal, AlVal> {
+      if (al_eq(al_at_c<15>(a), al_at_c<15>(b))) {
+        return std::make_tuple(al_at_c<15>(a), unk1b);
+      } else {
+        const auto [nstk0, unk2] = xav_a64_ptr_merge_a(
+          al_map_keys(al_at_c<15>(a)),
+          al_at_c<15>(a),
+          al_at_c<15>(b),
+          int64_t{0},
+          AlMap{},
+          unk1b
+        );
+        return std::make_tuple(nstk0, xav_a64_ptr_only_b_loop(al_map_keys(al_at_c<15>(b)), al_at_c<15>(a), unk2));
+      }
+    }();
     const auto cs_saves = [&]() -> AlVal {
-      if ((al_len(al_at_c<5>(a)) == int64_t{0}) || (al_len(al_at_c<5>(b)) == int64_t{0})) {
+      if (al_eq(al_at_c<5>(a), al_at_c<5>(b))) {
+        return al_at_c<5>(a);
+      } else if ((al_len(al_at_c<5>(a)) == int64_t{0}) || (al_len(al_at_c<5>(b)) == int64_t{0})) {
         return AlMap{};
       } else {
         return xav_a64_map_eq_inter_loop(
@@ -1898,7 +1890,9 @@ inline std::string al_read_file(const std::string&) { return {}; }
       }
     }();
     const auto hp_pre = [&]() -> AlVal {
-      if ((al_len(al_at_c<8>(a)) == int64_t{0}) || (al_len(al_at_c<8>(b)) == int64_t{0})) {
+      if (al_eq(al_at_c<8>(a), al_at_c<8>(b))) {
+        return al_at_c<8>(a);
+      } else if ((al_len(al_at_c<8>(a)) == int64_t{0}) || (al_len(al_at_c<8>(b)) == int64_t{0})) {
         return AlMap{};
       } else {
         return xav_a64_map_eq_inter_loop(
@@ -1909,8 +1903,10 @@ inline std::string al_read_file(const std::string&) { return {}; }
         );
       }
     }();
-    const auto consts = [&]() -> AlVal {
-      if ((al_len(al_at_c<13>(a)) == int64_t{0}) || (al_len(al_at_c<13>(b)) == int64_t{0})) {
+    const auto consts0 = [&]() -> AlVal {
+      if (al_eq(al_at_c<13>(a), al_at_c<13>(b))) {
+        return al_at_c<13>(a);
+      } else if ((al_len(al_at_c<13>(a)) == int64_t{0}) || (al_len(al_at_c<13>(b)) == int64_t{0})) {
         return AlMap{};
       } else {
         return xav_a64_map_eq_inter_loop(
@@ -1921,17 +1917,19 @@ inline std::string al_read_file(const std::string&) { return {}; }
         );
       }
     }();
+    const auto consts = xav_a64_merge_disc_consts(
+      consts0,
+      al_at_c<13>(a),
+      al_at_c<13>(b),
+      al_at_c<23>(a),
+      al_at_c<23>(b),
+      al_at_c<25>(a),
+      al_at_c<25>(b)
+    );
     const auto hp_rem = al_if((al_at_c<10>(a) < al_at_c<10>(b)), [&]() { return al_at_c<10>(a); }, [&]() { return al_at_c<10>(b); });
     const auto same_x9s = ((al_at_c<21>(a) < int64_t{0}) && (al_at_c<21>(a) == al_at_c<21>(b)));
     const auto nx9s = al_if(al_truthy(same_x9s), [&]() { return al_at_c<21>(a); }, [&]() { return int64_t{0}; });
-    const auto nflags = [&]() -> AlVal {
-      const auto fm = (al_at_c<20>(a) & al_at_c<20>(b));
-      if (al_truthy(same_x9s)) {
-        return fm;
-      } else {
-        return (fm & (int64_t{4} ^ int64_t{63}));
-      }
-    }();
+    const auto nflags = xav_a64_flags_merge(al_at_c<20>(a), al_at_c<20>(b), same_x9s);
     const auto [nelig, neslots, ntcf] = xav_a64_elig_merge(a, b);
     return std::make_tuple(true, xav_a64_mk_st(
       al_at_c<0>(a),
@@ -1965,7 +1963,9 @@ inline std::string al_read_file(const std::string&) { return {}; }
       (al_at_c<28>(a) | al_at_c<28>(b)),
       (al_at_c<29>(a) & al_at_c<29>(b)),
       (al_at_c<30>(a) & al_at_c<30>(b)),
-      xav_a64_hdlv_merge(a, b)
+      xav_a64_hdlv_merge(a, b),
+      xav_us_union(al_at_c<32>(a), al_at_c<32>(b)),
+      (al_at_c<33>(a) | al_at_c<33>(b))
     ), "");
   }
 }
@@ -2042,6 +2042,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 [[nodiscard]] bool xav_a64_frame_ptr_reg_p(int64_t r, std::vector<AlVal> st) {
   return ((r == int64_t{28}) ||
     (r == int64_t{29}) ||
+    (r == int64_t{30}) ||
     al_has(al_at_c<14>(st), r) ||
     al_has(al_at_c<15>(st), r) ||
     ((r < int64_t{31}) &&
@@ -2081,84 +2082,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// Return the bitmask of all GPRs (0..30) holding tracked or unknown TC/frame/stack/catch pointer provenance.
 // local
 [[nodiscard]] int64_t xav_a64_all_ptr_mask(std::vector<AlVal> st) {
-  return (xav_bit(int64_t{28}) | (xav_bit(int64_t{29}) | (al_at_c<16>(st) | (al_at_c<17>(st) | (al_at_c<18>(st) | (al_at_c<19>(st) | (xav_a64_map_bitmask(al_at_c<14>(st)) | xav_a64_map_bitmask(al_at_c<15>(st)))))))));
-}
-
-/// Check whether a memory store attempts to leak a tracked TC/frame/stack/catch pointer into unchecked memory (a dead
-/// scratch register may only be spilled whole to an own stack word, xav-a64-dead-spill-p).
-// local
-[[nodiscard]] std::string xav_a64_check_ptr_escape(std::vector<AlVal> ins, std::vector<AlVal> st, int64_t base, int64_t lo, std::string fn_name, int64_t idx) {
-  const auto op = al_head(ins);
-  const auto vrm = [&]() -> AlVal {
-    const auto xar_case_k = op;
-    if (al_equal(xar_case_k, al_sym("casal-x")) || al_equal(xar_case_k, al_sym("casal-w")) || al_equal(xar_case_k, al_sym("casal-h")) || al_equal(xar_case_k, al_sym("casal-b"))) {
-      return xav_a64_reg_bit(xav_i2(ins), false);
-    } else {
-      return xav_a64_gpr_val_read_mask(ins);
-    }
-  }();
-  const auto pm = xav_a64_all_ptr_mask(st);
-  const auto esc = (vrm & pm);
-  if (esc == int64_t{0}) {
-    return "";
-  } else {
-    const auto tc_ptrs = al_at_c<14>(st);
-    const auto crec_m = al_at_c<19>(st);
-    const auto is_tc = ((base == int64_t{28}) || al_has(tc_ptrs, base));
-    const auto tc_off = al_if(al_truthy(is_tc), [&]() { return al_fx_add(al_if((base == int64_t{28}), [&]() { return int64_t{0}; }, [&]() { return al_get(tc_ptrs, base); }), lo); }, [&]() { return int64_t{-1}; });
-    const auto is_crec = al_or(
-      ((base < int64_t{31}) && (!((crec_m & xav_bit(base)) == int64_t{0}))),
-      [&]() -> AlVal {
-        return al_and(
-          is_tc,
-          [&]() -> AlVal {
-            return ((tc_off >= int64_t{8704}) && (tc_off <= int64_t{8728}));
-          }
-        );
-      }
-    );
-    if (al_eq(al_head(ins), al_sym("stp-pre")) &&
-      al_equal(ins, sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}))) {
-      return "";
-    } else if (al_eq(al_head(ins), al_sym("stp-pre")) &&
-      al_equal(ins, sexp(al_sym("stp-pre"), int64_t{9}, int64_t{30}, int64_t{31}, int64_t{-2})) &&
-      (!((al_at_c<20>(st) & int64_t{2}) == int64_t{0}))) {
-      return "";
-    } else if (al_eq(op, al_sym("str-x")) &&
-      al_truthy(is_tc) &&
-      (tc_off == int64_t{224}) &&
-      (al_has(al_at_c<15>(st), xav_i1(ins)) ||
-        (xav_i1(ins) == int64_t{29}) ||
-        al_truthy(xav_a64_unk_ptr_reg_p(xav_i1(ins), st)))) {
-      return "";
-    } else if (al_eq(op, al_sym("str-x")) &&
-      al_truthy(is_tc) &&
-      (tc_off == int64_t{208}) &&
-      ((!(((crec_m | al_at_c<17>(st)) & xav_bit(xav_i1(ins))) == int64_t{0})) ||
-        (al_has(tc_ptrs, xav_i1(ins)) && (al_get(tc_ptrs, xav_i1(ins)) == int64_t{8704})))) {
-      return "";
-    } else if (al_eq(op, al_sym("str-x")) &&
-      al_truthy(is_crec) &&
-      (((lo == int64_t{0}) && (!((al_at_c<17>(st) & xav_bit(xav_i1(ins))) == int64_t{0}))) ||
-        ((lo == int64_t{8}) && (xav_i1(ins) == int64_t{29})) ||
-        ((lo == int64_t{16}) && al_has(al_at_c<15>(st), xav_i1(ins))))) {
-      return "";
-    } else if (al_truthy(xav_a64_dead_spill_p(ins, st))) {
-      return "";
-    } else if (al_eq(op, al_sym("stp-off")) &&
-      al_truthy(is_crec) &&
-      (((lo == int64_t{0}) &&
-          (xav_i2(ins) == int64_t{29}) &&
-          (!((al_at_c<17>(st) & xav_bit(xav_i1(ins))) == int64_t{0}))) ||
-        ((lo == int64_t{16}) &&
-          al_has(al_at_c<15>(st), xav_i1(ins)) &&
-          al_has(al_at_c<13>(st), xav_i2(ins)) &&
-          (al_get(al_at_c<13>(st), xav_i2(ins)) == xav_a64_code_lbl_mark())))) {
-      return "";
-    } else {
-      return al_cat(fn_name, "@", al_str(idx), ": forbidden store escaping TC/frame/stack pointer to memory");
-    }
-  }
+  return (int64_t{1879048192} | (al_at_c<16>(st) | (al_at_c<17>(st) | (al_at_c<18>(st) | (al_at_c<19>(st) | (al_if((al_len(al_at_c<14>(st)) <= int64_t{1}), [&]() { return int64_t{0}; }, [&]() { return xav_a64_map_bitmask(al_at_c<14>(st)); }) | xav_a64_map_bitmask(al_at_c<15>(st))))))));
 }
 
 /// Resolve a stack base register (`31`=SP, `29`=FP when framed, or `stk-ptrs`) to its entry-SP-relative offset.
@@ -2173,68 +2097,6 @@ inline std::string al_read_file(const std::string&) { return {}; }
   } else {
     return std::make_tuple(false, int64_t{0});
   }
-}
-
-/// Marker value in `consts` (slot 13) of a register holding a local code label address from `adr-lbl` (a catch
-/// handler); a far-negative fixnum, so arithmetic with it never yields an accepted offset or size.
-// local
-[[nodiscard]] int64_t xav_a64_code_lbl_mark() {
-  return int64_t{-1152921504606846975LL};
-}
-
-/// True when register rt may be stored into catch record field f (byte offset): 0 the previous catch top (catch-top
-/// provenance), 8 the frame pointer x29, 16 a stack pointer, 24 a local code label (the handler).
-// local
-[[nodiscard]] bool xav_a64_crec_field_ok_p(int64_t rt, int64_t f, std::vector<AlVal> st) {
-  if (f == int64_t{0}) {
-    return ((rt < int64_t{31}) && (!((al_at_c<17>(st) & xav_bit(rt)) == int64_t{0})));
-  } else if (f == int64_t{8}) {
-    return (rt == int64_t{29});
-  } else if (f == int64_t{16}) {
-    return al_has(al_at_c<15>(st), rt);
-  } else if (f == int64_t{24}) {
-    return (al_has(al_at_c<13>(st), rt) && (al_get(al_at_c<13>(st), rt) == xav_a64_code_lbl_mark()));
-  } else {
-    return false;
-  }
-}
-
-/// True when store ins writes catch record fields from field offset f only with verified values: one `str-x` field,
-/// or the `stp-off` {previous top, x29} head at field 0.
-// local
-[[nodiscard]] bool xav_a64_crec_store_ok_p(std::vector<AlVal> ins, int64_t f, std::vector<AlVal> st) {
-  if (al_eq(al_head(ins), al_sym("str-x"))) {
-    return xav_a64_crec_field_ok_p(xav_i1(ins), f, st);
-  } else if (al_eq(al_head(ins), al_sym("stp-off"))) {
-    return (((f == int64_t{0}) &&
-        xav_a64_crec_field_ok_p(xav_i1(ins), int64_t{0}, st) &&
-        xav_a64_crec_field_ok_p(xav_i2(ins), int64_t{8}, st)) ||
-      ((f == int64_t{16}) &&
-        xav_a64_crec_field_ok_p(xav_i1(ins), int64_t{16}, st) &&
-        xav_a64_crec_field_ok_p(xav_i2(ins), int64_t{24}, st)));
-  } else {
-    return false;
-  }
-}
-
-/// True when a store to the catch top [x28 + 208] installs a verified catch record, restores a previous catch top or
-/// installs the TC initial catch frame (x28 + 8704).
-// local
-[[nodiscard]] bool xav_a64_catch_top_src_ok_p(std::vector<AlVal> ins, std::vector<AlVal> st) {
-  const auto rt = xav_i1(ins);
-  return (al_eq(al_head(ins), al_sym("str-x")) &&
-    (rt < int64_t{31}) &&
-    ((!(((al_at_c<17>(st) | al_at_c<19>(st)) & xav_bit(rt)) == int64_t{0})) ||
-      (al_has(al_at_c<14>(st), rt) && (al_get(al_at_c<14>(st), rt) == int64_t{8704}))));
-}
-
-/// True when storing GPR `rt` to the catch top would install a new record (a verified record or the TC initial catch
-/// frame), as opposed to restoring a previous catch top.
-// local
-[[nodiscard]] bool xav_a64_crec_install_src_p(int64_t rt, std::vector<AlVal> st) {
-  return ((rt < int64_t{31}) &&
-    ((!((al_at_c<19>(st) & xav_bit(rt)) == int64_t{0})) ||
-      (al_has(al_at_c<14>(st), rt) && (al_get(al_at_c<14>(st), rt) == int64_t{8704}))));
 }
 
 /// True when `[base + disp]` is the thread-context word at byte offset `off` in state `st` (through x28 or an exact
@@ -2378,107 +2240,6 @@ inline std::string al_read_file(const std::string&) { return {}; }
   }
 }
 
-/// Check a store through `sp` (31), `x29` (29), `x28` (28), `stk-ptrs`, `tc-ptrs`, `crec-m`, or `unk-m`
-/// for below-SP writes, saved FP/LR/caller-frame clobber, private TC writes, and pointer escape.
-// local
-[[nodiscard]] std::string xav_a64_check_store(std::vector<AlVal> ins, std::vector<AlVal> st, bool strict_p, std::string fn_name, int64_t idx, bool in_pat) {
-  const auto op = al_head(ins);
-  const auto tc_ptrs = al_at_c<14>(st);
-  const auto stk_ptrs = al_at_c<15>(st);
-  const auto unk_m = al_at_c<16>(st);
-  const auto crec_m = al_at_c<19>(st);
-  const auto dbase = xav_a64_dyn_store_base(ins);
-  const auto didx = al_if((dbase >= int64_t{0}), [&]() { return xav_a64_dyn_index(ins); }, [&]() { return int64_t{-1}; });
-  if ((didx >= int64_t{0}) && (didx < int64_t{31}) && xav_a64_frame_ptr_reg_p(didx, st)) {
-    return al_cat(fn_name, "@", al_str(idx), ": forbidden indexed store with frame/stack/TC index x", al_str(didx));
-  } else if (dbase >= int64_t{0}) {
-    if ((dbase == int64_t{31}) || xav_a64_frame_ptr_reg_p(dbase, st)) {
-      return al_cat(fn_name, "@", al_str(idx), ": forbidden indexed/atomic store through frame/stack/TC base x", al_str(dbase));
-    } else {
-      return xav_a64_check_ptr_escape(ins, st, dbase, int64_t{0}, fn_name, idx);
-    }
-  } else {
-    const auto [is_st, base, lo, hi] = xav_a64_store_span(ins);
-    if (!al_truthy(is_st)) {
-      return "";
-    } else {
-      const auto e_esc = xav_a64_check_ptr_escape(ins, st, base, lo, fn_name, idx);
-      if (!(al_equal(e_esc, ""))) {
-        return e_esc;
-      } else if (al_eq(al_head(ins), al_sym("stp-pre")) &&
-        al_equal(ins, sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}))) {
-        return "";
-      } else if (al_eq(op, al_sym("stp-pre")) && (base == int64_t{31})) {
-        const auto nsp = al_fx_add(al_at_c<0>(st), lo);
-        const auto lim = al_if((al_truthy(al_at_c<1>(st)) || al_truthy(al_at_c<2>(st))), [&]() { return al_at_c<3>(st); }, [&]() { return int64_t{0}; });
-        if ((lo < int64_t{0}) &&
-          ((nsp & int64_t{15}) == int64_t{0}) &&
-          (al_fx_add(nsp, int64_t{16}) <= lim)) {
-          return "";
-        } else {
-          return al_cat(fn_name, "@", al_str(idx), ": unbalanced or out-of-frame stp-pre on sp");
-        }
-      } else if ((base == int64_t{31}) || (base == int64_t{29}) || al_has(stk_ptrs, base)) {
-        if ((base == int64_t{29}) && (!al_truthy(al_at_c<1>(st)))) {
-          return al_cat(fn_name, "@", al_str(idx), ": store through x29 in unframed function");
-        } else {
-          const auto [okb, boff] = xav_a64_stk_base_off(base, st);
-          const auto elo = al_fx_add(boff, lo);
-          const auto ehi = al_fx_add(boff, hi);
-          const auto lim = al_if((al_truthy(al_at_c<1>(st)) || al_truthy(al_at_c<2>(st))), [&]() { return al_at_c<3>(st); }, [&]() { return int64_t{0}; });
-          if ((base == int64_t{31}) && (!((al_at_c<0>(st) & int64_t{15}) == int64_t{0}))) {
-            return al_cat(fn_name, "@", al_str(idx), ": unaligned stack pointer sp on sp-relative store");
-          } else if (elo < al_at_c<0>(st)) {
-            return al_cat(fn_name, "@", al_str(idx), ": write below stack pointer sp at offset ", al_str(elo));
-          } else if (ehi > lim) {
-            return al_cat(fn_name, "@", al_str(idx), ": store overwrites saved x29/x30 or caller frame");
-          } else {
-            return "";
-          }
-        }
-      } else if ((base == int64_t{28}) || al_has(tc_ptrs, base)) {
-        const auto boff = al_if((base == int64_t{28}), [&]() { return int64_t{0}; }, [&]() { return al_get(tc_ptrs, base); });
-        const auto elo = al_fx_add(boff, lo);
-        const auto ehi = al_fx_add(boff, hi);
-        if (!(xav_a64_tc_store_span_ok_p(elo, ehi, strict_p))) {
-          return al_cat(fn_name, "@", al_str(idx), ": forbidden write to private TC slot [x28 + ", al_str(elo), "]");
-        } else if ((elo < int64_t{336}) && (ehi > int64_t{328}) && (!(xav_a64_fuel_store_ok_p(ins, st, elo)))) {
-          return al_cat(fn_name, "@", al_str(idx), ": sandbox fuel [x28 + 328] written with a value that is not the current", " fuel minus a positive immediate");
-        } else if ((elo < int64_t{8736}) &&
-          (ehi > int64_t{8704}) &&
-          (!(xav_a64_crec_store_ok_p(ins, al_fx_sub(elo, int64_t{8704}), st)))) {
-          return al_cat(fn_name, "@", al_str(idx), ": unverified catch record field store at [x28 + ", al_str(elo), "]");
-        } else if ((elo < int64_t{8736}) && (ehi > int64_t{8704}) && (!in_pat)) {
-          return al_cat(fn_name, "@", al_str(idx), ": catch record field store outside the verified catch-enter sequence");
-        } else if ((elo < int64_t{216}) &&
-          (ehi > int64_t{208}) &&
-          ((!(elo == int64_t{208})) ||
-            (!(ehi == int64_t{216})) ||
-            (!(xav_a64_catch_top_src_ok_p(ins, st))))) {
-          return al_cat(fn_name, "@", al_str(idx), ": catch top [x28 + 208] set to an unverified catch record");
-        } else if ((elo == int64_t{208}) && (!in_pat) && xav_a64_crec_install_src_p(xav_i1(ins), st)) {
-          return al_cat(fn_name, "@", al_str(idx), ": catch record installed outside the verified catch-enter sequence");
-        } else {
-          return "";
-        }
-      } else if ((base < int64_t{31}) && (!((crec_m & xav_bit(base)) == int64_t{0}))) {
-        if (!(xav_a64_crec_store_ok_p(ins, lo, st))) {
-          return al_cat(fn_name, "@", al_str(idx), ": unverified catch record field store at offset ", al_str(lo));
-        } else if (!in_pat) {
-          return al_cat(fn_name, "@", al_str(idx), ": catch record field store outside the verified catch-enter sequence");
-        } else {
-          return "";
-        }
-      } else if ((base < int64_t{31}) &&
-        (!(((unk_m | (al_at_c<17>(st) | al_at_c<18>(st))) & xav_bit(base)) == int64_t{0}))) {
-        return al_cat(fn_name, "@", al_str(idx), ": store through unknown-offset frame/TC pointer x", al_str(base));
-      } else {
-        return "";
-      }
-    }
-  }
-}
-
 /// Invalidate any callee-saved slot entry in `cs-saves` whose 8-byte slot overlaps `[lo, hi)` (except `keep1`/`keep2`).
 // local
 [[nodiscard]] XaiIntIntMap xav_a64_inval_cs_slots(XaiIntList ks, XaiIntIntMap cs, int64_t lo, int64_t hi, int64_t keep1, int64_t keep2) {
@@ -2596,6 +2357,22 @@ inline std::string al_read_file(const std::string&) { return {}; }
       }();
       return std::make_tuple(d2, saves);
     }
+  } else if (al_eq(op, al_sym("movz")) ||
+    al_eq(op, al_sym("mov-rr")) ||
+    al_eq(op, al_sym("add-i")) ||
+    al_eq(op, al_sym("sub-i")) ||
+    al_eq(op, al_sym("cmp-i")) ||
+    al_eq(op, al_sym("cmp-r")) ||
+    al_eq(op, al_sym("lbl")) ||
+    al_eq(op, al_sym("bl")) ||
+    al_eq(op, al_sym("blr")) ||
+    al_eq(op, al_sym("tst-bm")) ||
+    al_eq(op, al_sym("and-bm")) ||
+    al_eq(op, al_sym("cset")) ||
+    al_eq(op, al_sym("movk")) ||
+    al_eq(op, al_sym("ubfm")) ||
+    al_eq(op, al_sym("sbfm"))) {
+    return std::make_tuple((dirty | (al_shr(wmask, int64_t{19}) & int64_t{127})), saves);
   } else {
     const auto [is_st, base, lo, hi] = xav_a64_store_span(ins);
     const auto [is_stk, boff] = [&]() -> std::tuple<AlVal, AlVal> {
@@ -2705,39 +2482,71 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Advance `fsa-m` (FP/SIMD registers holding bits of a static label address): a GPR-to-FP move or conversion of a
-/// `sa-m` register, an FP load through a tainted address or of a tainted own stack/TC word, and any FP compute op with a
-/// tainted source taint their destination; other writes clean it, and calls keep only the preserved v8..v15.
+/// `sa-m` register, an FP load of a tainted own stack/TC word, and any FP compute op with a tainted source taint their
+/// destination; other writes clean it, and calls keep v8..v15 plus any callee-returned `fsa`.
 // local
-[[nodiscard]] int64_t xav_a64_step_fsa(std::vector<AlVal> ins, std::vector<AlVal> st) {
+[[nodiscard]] int64_t xav_a64_step_fsa(std::vector<AlVal> ins, std::vector<AlVal> st, int64_t csa) {
   const auto op = al_head(ins);
   const auto f = al_at_c<28>(st);
-  const auto dm = xav_a64_fp_dest_mask(ins);
-  if (al_eq(op, al_sym("bl")) || al_eq(op, al_sym("blr"))) {
-    return (f & int64_t{65280});
-  } else if (dm == int64_t{0}) {
+  const auto xar_case_k = op;
+  if (al_equal(xar_case_k, al_sym("movz")) || al_equal(xar_case_k, al_sym("mov-rr")) || al_equal(xar_case_k, al_sym("add-i")) || al_equal(xar_case_k, al_sym("sub-i")) || al_equal(xar_case_k, al_sym("cmp-i")) || al_equal(xar_case_k, al_sym("cmp-r")) || al_equal(xar_case_k, al_sym("ldur-x")) || al_equal(xar_case_k, al_sym("ldr-x")) || al_equal(xar_case_k, al_sym("ldp-off")) || al_equal(xar_case_k, al_sym("stur-x")) || al_equal(xar_case_k, al_sym("str-x")) || al_equal(xar_case_k, al_sym("stp-off")) || al_equal(xar_case_k, al_sym("lbl")) || al_equal(xar_case_k, al_sym("tst-bm")) || al_equal(xar_case_k, al_sym("and-bm")) || al_equal(xar_case_k, al_sym("cset")) || al_equal(xar_case_k, al_sym("movk")) || al_equal(xar_case_k, al_sym("ubfm")) || al_equal(xar_case_k, al_sym("sbfm"))) {
     return f;
+  } else if (al_equal(xar_case_k, al_sym("bl")) || al_equal(xar_case_k, al_sym("blr"))) {
+    return ((f & int64_t{65280}) | (al_shr(csa, int64_t{8}) & int64_t{4294902015LL}));
   } else {
-    const auto f0 = (f & (dm ^ int64_t{4294967295LL}));
-    const auto taint = [&]() -> AlVal {
-      const auto xar_case_k = op;
-      if (al_equal(xar_case_k, al_sym("fmov-dx")) || al_equal(xar_case_k, al_sym("fmov-sx")) || al_equal(xar_case_k, al_sym("scvtf-dx"))) {
-        return (!((al_at_c<25>(st) & xav_a64_reg_bit(xav_i2(ins), false)) == int64_t{0}));
-      } else if (al_equal(xar_case_k, al_sym("v-dup-gpr"))) {
-        return (!((al_at_c<25>(st) & xav_a64_reg_bit(xav_i3(ins), false)) == int64_t{0}));
-      } else if (al_equal(xar_case_k, al_sym("ldr-d")) || al_equal(xar_case_k, al_sym("ldur-d")) || al_equal(xar_case_k, al_sym("ldr-s")) || al_equal(xar_case_k, al_sym("ldur-s")) || al_equal(xar_case_k, al_sym("ldr-q")) || al_equal(xar_case_k, al_sym("ldur-q")) || al_equal(xar_case_k, al_sym("ldr-rd")) || al_equal(xar_case_k, al_sym("ldr-rs")) || al_equal(xar_case_k, al_sym("ldr-rq")) || al_equal(xar_case_k, al_sym("ldp-d-off")) || al_equal(xar_case_k, al_sym("ldp-q-off"))) {
-        return (xav_a64_load_reads_sa_p(ins, st) ||
-          (!((al_at_c<25>(st) & (xav_a64_reg_bit(
-            al_nth(((al_eq(op, al_sym("ldp-d-off")) || al_eq(op, al_sym("ldp-q-off"))) ? int64_t{3} : int64_t{2}), ins),
-            false
-          ) | al_if((xav_a64_dyn_index(ins) >= int64_t{0}), [&]() { return xav_a64_reg_bit(xav_i3(ins), false); }, [&]() { return int64_t{0}; }))) == int64_t{0})));
-      } else {
-        return (!((f & xav_a64_fp_src_mask(ins)) == int64_t{0}));
-      }
-    }();
-    if (al_truthy(taint)) {
-      return (f0 | dm);
+    const auto dm = xav_a64_fp_dest_mask(ins);
+    if (dm == int64_t{0}) {
+      return f;
     } else {
-      return f0;
+      const auto f0 = (f & (dm ^ int64_t{4294967295LL}));
+      const auto sa_raw = al_at_c<25>(st);
+      const auto sa_all = ((sa_raw & int64_t{1073741823}) | al_shr(sa_raw, int64_t{30}));
+      const auto taint = [&]() -> AlVal {
+        const auto xar_case_k_2 = op;
+        if (al_equal(xar_case_k_2, al_sym("fmov-dx")) || al_equal(xar_case_k_2, al_sym("fmov-sx")) || al_equal(xar_case_k_2, al_sym("scvtf-dx"))) {
+          return (!((sa_all & xav_a64_reg_bit(xav_i2(ins), false)) == int64_t{0}));
+        } else if (al_equal(xar_case_k_2, al_sym("v-dup-gpr"))) {
+          return (!((sa_all & xav_a64_reg_bit(xav_i3(ins), false)) == int64_t{0}));
+        } else if (al_equal(xar_case_k_2, al_sym("ldr-d")) || al_equal(xar_case_k_2, al_sym("ldur-d")) || al_equal(xar_case_k_2, al_sym("ldr-s")) || al_equal(xar_case_k_2, al_sym("ldur-s")) || al_equal(xar_case_k_2, al_sym("ldr-q")) || al_equal(xar_case_k_2, al_sym("ldur-q")) || al_equal(xar_case_k_2, al_sym("ldr-rd")) || al_equal(xar_case_k_2, al_sym("ldr-rs")) || al_equal(xar_case_k_2, al_sym("ldr-rq")) || al_equal(xar_case_k_2, al_sym("ldp-d-off")) || al_equal(xar_case_k_2, al_sym("ldp-q-off"))) {
+          const auto b = al_nth(((al_eq(op, al_sym("ldp-d-off")) || al_eq(op, al_sym("ldp-q-off"))) ? int64_t{3} : int64_t{2}), ins);
+          const auto ro_f64 = xav_a64_ro_load_ok_p(
+            ins,
+            al_map_get_or(al_at_c<13>(st), b, int64_t{0}),
+            al_at_c<6>(st),
+            al_at_c<7>(st)
+          );
+          const auto b_t = al_if(al_truthy(ro_f64), [&]() { return int64_t{0}; }, [&]() { return xav_a64_reg_bit(b, false); });
+          const auto i_t = al_if((xav_a64_dyn_index(ins) >= int64_t{0}), [&]() { return xav_a64_reg_bit(xav_i3(ins), false); }, [&]() { return int64_t{0}; });
+          return al_or(
+            al_and(
+              (!al_truthy(ro_f64)),
+              [&]() -> AlVal {
+                return al_or(
+                  xav_a64_load_reads_sa_p(ins, st),
+                  [&]() -> AlVal {
+                    return al_and(
+                      (al_len(al_at_c<23>(st)) > int64_t{0}),
+                      [&]() -> AlVal {
+                        return xav_a64_load_reads_hi_p(ins, st);
+                      }
+                    );
+                  }
+                );
+              }
+            ),
+            [&]() -> AlVal {
+              return (!((sa_all & (b_t | i_t)) == int64_t{0}));
+            }
+          );
+        } else {
+          return (!((f & xav_a64_fp_src_mask(ins)) == int64_t{0}));
+        }
+      }();
+      if (al_truthy(taint)) {
+        return (f0 | dm);
+      } else {
+        return f0;
+      }
     }
   }
 }
@@ -2772,7 +2581,9 @@ inline std::string al_read_file(const std::string&) { return {}; }
 [[nodiscard]] std::tuple<int64_t, XaiIntIntMap> xav_a64_step_cs_fp(std::vector<AlVal> ins, std::vector<AlVal> st, int64_t dirty, XaiIntIntMap saves) {
   const auto op = al_head(ins);
   const auto xar_case_k = op;
-  if (al_equal(xar_case_k, al_sym("str-d")) || al_equal(xar_case_k, al_sym("stur-d")) || al_equal(xar_case_k, al_sym("str-q")) || al_equal(xar_case_k, al_sym("stur-q"))) {
+  if (al_equal(xar_case_k, al_sym("movz")) || al_equal(xar_case_k, al_sym("mov-rr")) || al_equal(xar_case_k, al_sym("add-i")) || al_equal(xar_case_k, al_sym("sub-i")) || al_equal(xar_case_k, al_sym("cmp-i")) || al_equal(xar_case_k, al_sym("cmp-r")) || al_equal(xar_case_k, al_sym("ldur-x")) || al_equal(xar_case_k, al_sym("ldr-x")) || al_equal(xar_case_k, al_sym("ldp-off")) || al_equal(xar_case_k, al_sym("stur-x")) || al_equal(xar_case_k, al_sym("str-x")) || al_equal(xar_case_k, al_sym("stp-off")) || al_equal(xar_case_k, al_sym("lbl")) || al_equal(xar_case_k, al_sym("bl")) || al_equal(xar_case_k, al_sym("blr")) || al_equal(xar_case_k, al_sym("tst-bm")) || al_equal(xar_case_k, al_sym("and-bm")) || al_equal(xar_case_k, al_sym("cset")) || al_equal(xar_case_k, al_sym("movk")) || al_equal(xar_case_k, al_sym("ubfm")) || al_equal(xar_case_k, al_sym("sbfm"))) {
+    return std::make_tuple(dirty, saves);
+  } else if (al_equal(xar_case_k, al_sym("str-d")) || al_equal(xar_case_k, al_sym("stur-d")) || al_equal(xar_case_k, al_sym("str-q")) || al_equal(xar_case_k, al_sym("stur-q"))) {
     const auto [is_stk, boff] = xav_a64_stk_base_off(xav_i2(ins), st);
     if (al_truthy(is_stk) && xav_a64_fp_cs_clean_p(xav_i1(ins), dirty)) {
       return std::make_tuple(dirty, al_put(saves, al_fx_add(int64_t{100}, xav_i1(ins)), al_fx_add(boff, xav_i3(ins))));
@@ -2833,26 +2644,26 @@ inline std::string al_read_file(const std::string&) { return {}; }
     } else {
       return xav_a64_ubnd_kill(ubnds, um, wmask);
     }
-  } else if (al_equal(xar_case_k, al_sym("and-bm"))) {
+  } else if (al_equal(xar_case_k, al_sym("and-bm")) || al_equal(xar_case_k, al_sym("ubfm"))) {
     const auto rd = xav_i1(ins);
-    const auto immr = xav_i3(ins);
-    const auto imms = xav_i4(ins);
-    if ((rd < int64_t{31}) &&
-      (immr == int64_t{0}) &&
-      (imms >= int64_t{0}) &&
-      (imms <= int64_t{30})) {
-      return std::make_tuple(al_put(ubnds, rd, al_shl(int64_t{1}, al_fx_add(imms, int64_t{1}))), (um | xav_bit(rd)));
+    const auto rn = xav_i2(ins);
+    const auto sub = al_if(((rn < int64_t{31}) && (!((um & xav_bit(rn)) == int64_t{0}))), [&]() { return al_get(ubnds, rn); }, [&]() { return int64_t{0}; });
+    const auto ub = al_if((rd < int64_t{31}), [&]() { return xav_a64_ubnd_alu_val(op, ins, sub); }, [&]() { return int64_t{0}; });
+    if (ub > int64_t{0}) {
+      return std::make_tuple(al_put(ubnds, rd, ub), (um | xav_bit(rd)));
     } else {
       return xav_a64_ubnd_kill(ubnds, um, wmask);
     }
-  } else if (al_equal(xar_case_k, al_sym("ubfm"))) {
+  } else if (al_equal(xar_case_k, al_sym("sbfm")) || al_equal(xar_case_k, al_sym("add-i"))) {
     const auto rd = xav_i1(ins);
-    const auto immr = xav_i3(ins);
-    const auto imms = xav_i4(ins);
-    if ((rd < int64_t{31}) && (imms == int64_t{63}) && (immr >= int64_t{33})) {
-      return std::make_tuple(al_put(ubnds, rd, al_shl(int64_t{1}, al_fx_sub(int64_t{64}, immr))), (um | xav_bit(rd)));
-    } else if ((rd < int64_t{31}) && (imms >= immr) && (al_fx_sub(imms, immr) <= int64_t{30})) {
-      return std::make_tuple(al_put(ubnds, rd, al_shl(int64_t{1}, al_fx_add(al_fx_sub(imms, immr), int64_t{1}))), (um | xav_bit(rd)));
+    const auto rn = xav_i2(ins);
+    if ((rd < int64_t{31}) && (rn < int64_t{31}) && (!((um & xav_bit(rn)) == int64_t{0}))) {
+      const auto ub = xav_a64_ubnd_alu_val(op, ins, al_get(ubnds, rn));
+      if (ub > int64_t{0}) {
+        return std::make_tuple(al_put(ubnds, rd, ub), (um | xav_bit(rd)));
+      } else {
+        return xav_a64_ubnd_kill(ubnds, um, wmask);
+      }
     } else {
       return xav_a64_ubnd_kill(ubnds, um, wmask);
     }
@@ -2888,49 +2699,73 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// (xav-a64-put-k48); a `movk` on a far-negative marker would drop its high bits and turn a code address into a small
 /// exact constant (W9-3), so it untracks the register.
 // local
-[[nodiscard]] XaiIntIntMap xav_a64_step_consts(std::vector<AlVal> ins, XaiIntIntMap consts, int64_t wmask, XaiStrSet fn_entries, bool strict_p, std::string fn_name) {
+[[nodiscard]] XaiIntIntMap xav_a64_step_consts(std::vector<AlVal> ins, XaiIntIntMap consts, int64_t wmask, XaiStrSet fn_entries, bool strict_p, std::string fn_name, bool ro_p, XaiStrIntMap xlens) {
   const auto op = al_head(ins);
+  const auto c0 = xav_a64_consts_inval_cset(consts, wmask);
   if (al_eq(op, al_sym("adr-lbl")) &&
     (xav_i1(ins) < int64_t{31}) &&
     xav_a64_local_lbl_p(xav_i2(ins))) {
-    return al_put(consts, xav_i1(ins), xav_a64_code_lbl_mark());
+    return al_put(c0, xav_i1(ins), xav_a64_code_lbl_mark());
   } else if (al_eq(op, al_sym("adr-lbl")) &&
     (xav_i1(ins) < int64_t{31}) &&
     (!(xav_a64_code_addr_mark(xav_i2(ins), fn_entries, strict_p) == int64_t{0}))) {
     const auto mk = xav_a64_code_addr_mark(xav_i2(ins), fn_entries, strict_p);
-    return al_put(consts, xav_i1(ins), al_if(((mk == xav_a64_env_entry_mark()) && al_equal(xav_i2(ins), fn_name)), [&]() { return xav_a64_self_entry_mark(); }, [&]() { return mk; }));
+    return al_put(c0, xav_i1(ins), al_if(((mk == xav_a64_env_entry_mark()) && al_equal(xav_i2(ins), fn_name)), [&]() { return xav_a64_self_entry_mark(); }, [&]() { return mk; }));
+  } else if (ro_p &&
+    al_eq(op, al_sym("adr-lbl")) &&
+    (xav_i1(ins) < int64_t{31}) &&
+    al_is_str(xav_i2(ins)) &&
+    al_truthy(xav_amir_user_ns_p(xav_i2(ins), "xba_dfk_"))) {
+    return al_put(c0, xav_i1(ins), int64_t{-281474976710667LL});
+  } else if (ro_p &&
+    al_eq(op, al_sym("adr-lbl-add")) &&
+    (xav_i1(ins) < int64_t{31}) &&
+    al_equal(xav_i3(ins), int64_t{2}) &&
+    al_is_str(xav_i2(ins)) &&
+    al_truthy(xav_amir_user_ns_p(xav_i2(ins), "xstr_"))) {
+    const auto bl = al_map_get_or(xlens, xav_i2(ins), int64_t{-1});
+    if ((bl > int64_t{0}) && (bl <= int64_t{16777215})) {
+      return al_put(c0, xav_i1(ins), al_fx_sub(int64_t{-281474976720000LL}, bl));
+    } else {
+      return xav_a64_del_mask_loop(c0, wmask, int64_t{0});
+    }
+  } else if ((al_eq(op, al_sym("add-i")) || al_eq(op, al_sym("add-i12"))) &&
+    (xav_i1(ins) < int64_t{31}) &&
+    (xav_i2(ins) < int64_t{31}) &&
+    (!(xav_a64_xstr_step_add(op, ins, al_map_get_or(c0, xav_i2(ins), int64_t{0})) == int64_t{0}))) {
+    return al_put(c0, xav_i1(ins), xav_a64_xstr_step_add(op, ins, al_map_get_or(c0, xav_i2(ins), int64_t{0})));
   } else if ((al_eq(op, al_sym("movz")) || al_eq(op, al_sym("movn"))) && (xav_i1(ins) < int64_t{31})) {
     return xav_a64_put_k48(
-      consts,
+      c0,
       xav_i1(ins),
       xav_a64_movw_lo(op, xav_i2(ins), xav_i3(ins)),
       xav_a64_movw_hi(op, xav_i2(ins), xav_i3(ins))
     );
   } else if (al_eq(op, al_sym("movk")) &&
     (xav_i1(ins) < int64_t{31}) &&
-    al_has(consts, xav_i1(ins)) &&
-    al_truthy(xav_a64_k48_p(al_get(consts, xav_i1(ins))))) {
+    al_has(c0, xav_i1(ins)) &&
+    al_truthy(xav_a64_k48_p(al_get(c0, xav_i1(ins))))) {
     const auto rd = xav_i1(ins);
-    const auto old = al_get(consts, rd);
+    const auto old = al_get(c0, rd);
     const auto hw = xav_i3(ins);
     const auto lo = (old & int64_t{281474976710655LL});
     if (hw <= int64_t{2}) {
       return xav_a64_put_k48(
-        consts,
+        c0,
         rd,
         ((lo & (al_shl(int64_t{65535}, al_fx_mul(hw, int64_t{16})) ^ int64_t{281474976710655LL})) | al_shl(xav_i2(ins), al_fx_mul(hw, int64_t{16}))),
         ((old < int64_t{0}) ? int64_t{65535} : int64_t{0})
       );
     } else {
-      return xav_a64_put_k48(consts, rd, lo, xav_i2(ins));
+      return xav_a64_put_k48(c0, rd, lo, xav_i2(ins));
     }
   } else if (al_eq(op, al_sym("mov-rr")) &&
     (xav_i1(ins) < int64_t{31}) &&
     (xav_i2(ins) < int64_t{31}) &&
-    al_has(consts, xav_i2(ins))) {
-    return al_put(consts, xav_i1(ins), al_get(consts, xav_i2(ins)));
+    al_has(c0, xav_i2(ins))) {
+    return al_put(c0, xav_i1(ins), al_get(c0, xav_i2(ins)));
   } else {
-    return xav_a64_del_mask_loop(consts, wmask, int64_t{0});
+    return xav_a64_del_mask_loop(c0, wmask, int64_t{0});
   }
 }
 
@@ -3043,6 +2878,10 @@ inline std::string al_read_file(const std::string&) { return {}; }
       return std::make_tuple(false, sp, al_truthy(fr), al_truthy(fps), fpo, al_cat(fn_name, "@", al_str(idx), ": unaligned stack pointer sp at call"));
     } else if ((!al_truthy(fps)) && (!al_truthy(noreturn_trap))) {
       return std::make_tuple(false, sp, al_truthy(fr), al_truthy(fps), fpo, al_cat(fn_name, "@", al_str(idx), ": call clobbers unsaved link register x30"));
+    } else if ((!al_truthy(fr)) &&
+      (!al_truthy(noreturn_trap)) &&
+      (!(al_eq(op, al_sym("bl")) && al_truthy(xav_a64_rt_mv_clr_p(xav_i1(ins)))))) {
+      return std::make_tuple(false, sp, al_truthy(fr), al_truthy(fps), fpo, al_cat(fn_name, "@", al_str(idx), ": call before frame pointer x29 is set up"));
     } else {
       return std::make_tuple(true, sp, al_truthy(fr), al_truthy(fps), fpo, "");
     }
@@ -3055,7 +2894,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 /// Check function exit invariants at `ret`, non-trap tail-`b`, or closure tail-`br`.
 // local
-[[nodiscard]] std::string xav_a64_check_exit(std::vector<AlVal> st, std::string fn_name, int64_t idx, std::string what) {
+[[nodiscard]] std::string xav_a64_check_exit(std::vector<AlVal> st, std::string fn_name, int64_t idx, std::string what, int64_t ret_m) {
   if (al_truthy(al_at_c<1>(st)) || al_truthy(al_at_c<2>(st))) {
     return al_cat(fn_name, "@", al_str(idx), ": ", what, " with unbalanced x29/x30 frame still active");
   } else if (!(al_at_c<0>(st) == int64_t{0})) {
@@ -3064,8 +2903,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
     return al_cat(fn_name, "@", al_str(idx), ": ", what, " with unrestored callee-saved register(s) mask=", al_str(al_at_c<4>(st)));
   } else if (xav_a64_hstk_live_p(al_at_c<26>(st))) {
     return al_cat(fn_name, "@", al_str(idx), ": ", what, " with own catch record still installed");
-  } else if (!(al_equal(xav_a64_exit_ptr_err(st, what), ""))) {
-    return al_cat(fn_name, "@", al_str(idx), ": ", xav_a64_exit_ptr_err(st, what));
+  } else if (!(al_equal(xav_a64_exit_ptr_err(st, what, ret_m), ""))) {
+    return al_cat(fn_name, "@", al_str(idx), ": ", xav_a64_exit_ptr_err(st, what, ret_m));
   } else {
     return "";
   }
@@ -3076,156 +2915,104 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// taints its written GPRs into `unk-m`, and non-plain TC loads taint their destination into `unk-m`.
 // local
 [[nodiscard]] std::tuple<XaiIntIntMap, XaiIntIntMap, int64_t, int64_t, int64_t, int64_t> xav_a64_step_ptrs(std::vector<AlVal> ins, std::vector<AlVal> st, int64_t wmask, bool framed, int64_t sp_off, int64_t fp_off, int64_t t2_in_b) {
-  const auto op = al_head(ins);
-  const auto keep = (wmask ^ int64_t{2147483647});
-  const auto tc_in = al_at_c<14>(st);
-  const auto stk_in = al_at_c<15>(st);
-  const auto unk_in = al_at_c<16>(st);
-  const auto ctop_in = al_at_c<17>(st);
-  const auto ccand_in = al_at_c<18>(st);
-  const auto crec_in = al_at_c<19>(st);
-  const auto tc0 = al_put(xav_a64_del_mask_loop(tc_in, wmask, int64_t{0}), int64_t{28}, int64_t{0});
-  const auto stk0 = xav_a64_del_mask_loop(stk_in, wmask, int64_t{0});
-  const auto unk0 = (unk_in & keep);
-  const auto ctop0 = (ctop_in & keep);
-  const auto ccand0 = (ccand_in & keep);
-  const auto crec0 = (crec_in & keep);
-  const auto consts = al_at_c<13>(st);
-  const auto rd = al_if((al_is_pair(al_tail(ins)) && al_truthy(fixnump(xav_i1(ins)))), [&]() { return xav_i1(ins); }, [&]() { return int64_t{-1}; });
-  const auto rbit = al_if(((rd >= int64_t{0}) && (rd < int64_t{31})), [&]() { return xav_bit(rd); }, [&]() { return int64_t{0}; });
-  if (al_eq(al_head(ins), al_sym("ldp-post")) &&
-    al_equal(ins, sexp(al_sym("ldp-post"), int64_t{9}, int64_t{30}, int64_t{31}, int64_t{2})) &&
-    (!((al_at_c<20>(st) & int64_t{4}) == int64_t{0})) &&
-    (al_at_c<21>(st) < int64_t{0}) &&
-    (al_at_c<0>(st) == al_at_c<21>(st))) {
-    return std::make_tuple(tc0, stk0, (unk0 | xav_bit(int64_t{9})), (ctop0 | xav_bit(int64_t{9})), ccand0, crec0);
-  } else if ((al_eq(op, al_sym("ldr-x")) ||
-      al_eq(op, al_sym("ldur-x")) ||
-      al_eq(op, al_sym("ldr-w")) ||
-      al_eq(op, al_sym("ldur-w")) ||
-      al_eq(op, al_sym("ldrsw-x")) ||
-      al_eq(op, al_sym("ldursw-x")) ||
-      al_eq(op, al_sym("ldr-h")) ||
-      al_eq(op, al_sym("ldur-h")) ||
-      al_eq(op, al_sym("ldrsh-x")) ||
-      al_eq(op, al_sym("ldursh-x")) ||
-      al_eq(op, al_sym("ldr-b")) ||
-      al_eq(op, al_sym("ldur-b")) ||
-      al_eq(op, al_sym("ldrsb-x")) ||
-      al_eq(op, al_sym("ldursb-x"))) &&
-    (rbit > int64_t{0})) {
-    const auto [is_tc, toff] = xav_a64_tc_base_off(xav_i2(ins), tc_in);
-    if ((!al_truthy(is_tc)) &&
-      al_eq(op, al_sym("ldr-x")) &&
-      (xav_i3(ins) == int64_t{0}) &&
-      (xav_i2(ins) < int64_t{31}) &&
-      (!(((ctop_in | crec_in) & xav_bit(xav_i2(ins))) == int64_t{0}))) {
-      return std::make_tuple(tc0, stk0, (unk0 | rbit), (ctop0 | rbit), ccand0, crec0);
-    } else if (!al_truthy(is_tc)) {
-      return std::make_tuple(tc0, stk0, (unk0 | xav_a64_link_taint_mask(ins, st, wmask, t2_in_b)), ctop0, ccand0, crec0);
-    } else if (al_eq(op, al_sym("ldr-x")) && (al_fx_add(toff, xav_i3(ins)) == int64_t{208})) {
-      return std::make_tuple(tc0, stk0, (unk0 | rbit), (ctop0 | rbit), ccand0, crec0);
-    } else if (al_truthy(xav_a64_tc_plain_load_p(ins, toff))) {
-      return std::make_tuple(tc0, stk0, unk0, ctop0, ccand0, crec0);
-    } else {
-      return std::make_tuple(tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0);
-    }
-  } else if ((al_eq(op, al_sym("ldp-off")) || al_eq(op, al_sym("ldp-post"))) &&
-    ((xav_i3(ins) == int64_t{28}) || al_has(tc_in, xav_i3(ins)))) {
-    return std::make_tuple(tc0, stk0, (unk0 | wmask), ctop0, ccand0, crec0);
-  } else if ((wmask & int64_t{2147483647}) == int64_t{0}) {
-    return std::make_tuple(tc0, stk0, unk0, ctop0, ccand0, crec0);
-  } else if (al_eq(op, al_sym("mov-rr")) && (rbit > int64_t{0})) {
-    const auto rn = xav_i2(ins);
-    if (rn == int64_t{28}) {
-      return std::make_tuple(al_put(tc0, rd, int64_t{0}), stk0, unk0, ctop0, ccand0, crec0);
-    } else if (al_has(tc_in, rn)) {
-      return std::make_tuple(al_put(tc0, rd, al_get(tc_in, rn)), stk0, unk0, ctop0, ccand0, crec0);
-    } else if (framed && (rn == int64_t{29})) {
-      return std::make_tuple(tc0, al_put(stk0, rd, fp_off), unk0, ctop0, ccand0, crec0);
-    } else if (rn == int64_t{29}) {
-      return std::make_tuple(tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0);
-    } else if (rn == int64_t{31}) {
-      return std::make_tuple(tc0, al_put(stk0, rd, sp_off), unk0, ctop0, ccand0, crec0);
-    } else if (al_has(stk_in, rn)) {
-      return std::make_tuple(tc0, al_put(stk0, rd, al_get(stk_in, rn)), unk0, ctop0, ccand0, crec0);
-    } else if ((rn < int64_t{31}) && (!((crec_in & xav_bit(rn)) == int64_t{0}))) {
-      return std::make_tuple(tc0, stk0, unk0, ctop0, ccand0, (crec0 | rbit));
-    } else if ((rn < int64_t{31}) && (!((ctop_in & xav_bit(rn)) == int64_t{0}))) {
-      return std::make_tuple(tc0, stk0, (unk0 | rbit), (ctop0 | rbit), ccand0, crec0);
-    } else if ((rn < int64_t{31}) && (!((ccand_in & xav_bit(rn)) == int64_t{0}))) {
-      return std::make_tuple(tc0, stk0, (unk0 | rbit), ctop0, (ccand0 | rbit), crec0);
-    } else if ((rn < int64_t{31}) && (!((unk_in & xav_bit(rn)) == int64_t{0}))) {
-      return std::make_tuple(tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0);
-    } else {
-      return std::make_tuple(tc0, stk0, unk0, ctop0, ccand0, crec0);
-    }
-  } else if ((al_eq(op, al_sym("add-i")) ||
-      al_eq(op, al_sym("add-i12")) ||
-      al_eq(op, al_sym("sub-i")) ||
-      al_eq(op, al_sym("sub-i12"))) &&
-    (rbit > int64_t{0})) {
-    const auto rn = xav_i2(ins);
-    const auto mag = al_if((al_eq(op, al_sym("add-i12")) || al_eq(op, al_sym("sub-i12"))), [&]() { return al_fx_mul(xav_i3(ins), int64_t{4096}); }, [&]() { return xav_i3(ins); });
-    const auto delta = al_if((al_eq(op, al_sym("sub-i")) || al_eq(op, al_sym("sub-i12"))), [&]() { return al_fx_sub(int64_t{0}, mag); }, [&]() { return mag; });
-    if ((rn == int64_t{28}) || al_has(tc_in, rn)) {
-      return std::make_tuple(al_put(tc0, rd, al_fx_add(al_if((rn == int64_t{28}), [&]() { return int64_t{0}; }, [&]() { return al_get(tc_in, rn); }), delta)), stk0, unk0, ctop0, ccand0, crec0);
-    } else if ((framed && (rn == int64_t{29})) || (rn == int64_t{31}) || al_has(stk_in, rn)) {
-      const auto bo = [&]() -> AlVal {
-        if (rn == int64_t{29}) {
-          return fp_off;
-        } else if (rn == int64_t{31}) {
-          return sp_off;
-        } else {
-          return al_get(stk_in, rn);
-        }
-      }();
-      return std::make_tuple(tc0, al_put(stk0, rd, al_fx_add(bo, delta)), unk0, ctop0, ccand0, crec0);
-    } else if (al_eq(op, al_sym("add-i")) &&
-      (delta == int64_t{32}) &&
-      (rn < int64_t{31}) &&
-      (!((al_at_c<27>(st) & xav_bit(rn)) == int64_t{0}))) {
-      return std::make_tuple(tc0, stk0, (unk0 | rbit), ctop0, (ccand0 | rbit), crec0);
-    } else if ((rn == int64_t{29}) ||
-      ((rn < int64_t{31}) &&
-        (!(((unk_in | (ctop_in | (ccand_in | crec_in))) & xav_bit(rn)) == int64_t{0})))) {
-      return std::make_tuple(tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0);
-    } else {
-      return std::make_tuple(tc0, stk0, unk0, ctop0, ccand0, crec0);
-    }
-  } else if ((al_eq(op, al_sym("add-r")) ||
-      al_eq(op, al_sym("sub-r")) ||
-      al_eq(op, al_sym("add-ext")) ||
-      al_eq(op, al_sym("sub-ext"))) &&
-    (rbit > int64_t{0})) {
-    const auto rn = xav_i2(ins);
-    const auto rm = xav_i3(ins);
-    const auto is_sub = (al_eq(op, al_sym("sub-r")) || al_eq(op, al_sym("sub-ext")));
-    const auto has_c = (al_has(consts, rm) && (al_get(consts, rm) >= int64_t{0}));
-    const auto delta = [&]() -> AlVal {
-      if (al_truthy(has_c)) {
-        if (al_truthy(is_sub)) {
-          return al_fx_sub(int64_t{0}, al_get(consts, rm));
-        } else {
-          return al_get(consts, rm);
-        }
-      } else {
-        return int64_t{0};
-      }
-    }();
-    const auto pm = (xav_a64_all_ptr_mask(st) | al_if((al_eq(op, al_sym("add-ext")) || al_eq(op, al_sym("sub-ext"))), [&]() { return xav_bit(int64_t{31}); }, [&]() { return int64_t{0}; }));
-    const auto rm_ptr = ((rm < int64_t{31}) && (!((pm & xav_bit(rm)) == int64_t{0})));
-    if ((!al_truthy(rm_ptr)) && ((rn == int64_t{28}) || al_has(tc_in, rn))) {
-      if (al_truthy(has_c)) {
-        return std::make_tuple(al_put(tc0, rd, al_fx_add(al_if((rn == int64_t{28}), [&]() { return int64_t{0}; }, [&]() { return al_get(tc_in, rn); }), delta)), stk0, unk0, ctop0, ccand0, crec0);
+  if ((wmask & int64_t{2147483647}) == int64_t{0}) {
+    return std::make_tuple(al_at_c<14>(st), al_at_c<15>(st), al_at_c<16>(st), al_at_c<17>(st), al_at_c<18>(st), al_at_c<19>(st));
+  } else {
+    const auto op = al_head(ins);
+    const auto keep = (wmask ^ int64_t{2147483647});
+    const auto tc_in = al_at_c<14>(st);
+    const auto stk_in = al_at_c<15>(st);
+    const auto unk_in = al_at_c<16>(st);
+    const auto ctop_in = al_at_c<17>(st);
+    const auto ccand_in = al_at_c<18>(st);
+    const auto crec_in = al_at_c<19>(st);
+    const auto tc0 = al_if((al_len(tc_in) <= int64_t{1}), [&]() { return tc_in; }, [&]() { return al_put(xav_a64_del_mask_loop(tc_in, wmask, int64_t{0}), int64_t{28}, int64_t{0}); });
+    const auto stk0 = xav_a64_del_mask_loop(stk_in, wmask, int64_t{0});
+    const auto unk0 = (unk_in & keep);
+    const auto ctop0 = (ctop_in & keep);
+    const auto ccand0 = (ccand_in & keep);
+    const auto crec0 = (crec_in & keep);
+    const auto consts = al_at_c<13>(st);
+    const auto rd = al_if((al_is_pair(al_tail(ins)) && al_truthy(fixnump(xav_i1(ins)))), [&]() { return xav_i1(ins); }, [&]() { return int64_t{-1}; });
+    const auto rbit = al_if(((rd >= int64_t{0}) && (rd < int64_t{31})), [&]() { return xav_bit(rd); }, [&]() { return int64_t{0}; });
+    if (al_eq(al_head(ins), al_sym("ldp-post")) &&
+      al_equal(ins, sexp(al_sym("ldp-post"), int64_t{9}, int64_t{30}, int64_t{31}, int64_t{2})) &&
+      (!((al_at_c<20>(st) & int64_t{4}) == int64_t{0})) &&
+      (al_at_c<21>(st) < int64_t{0}) &&
+      (al_at_c<0>(st) == al_at_c<21>(st))) {
+      return std::make_tuple(tc0, stk0, (unk0 | xav_bit(int64_t{9})), (ctop0 | xav_bit(int64_t{9})), ccand0, crec0);
+    } else if ((al_eq(op, al_sym("ldr-x")) ||
+        al_eq(op, al_sym("ldur-x")) ||
+        al_eq(op, al_sym("ldr-w")) ||
+        al_eq(op, al_sym("ldur-w")) ||
+        al_eq(op, al_sym("ldrsw-x")) ||
+        al_eq(op, al_sym("ldursw-x")) ||
+        al_eq(op, al_sym("ldr-h")) ||
+        al_eq(op, al_sym("ldur-h")) ||
+        al_eq(op, al_sym("ldrsh-x")) ||
+        al_eq(op, al_sym("ldursh-x")) ||
+        al_eq(op, al_sym("ldr-b")) ||
+        al_eq(op, al_sym("ldur-b")) ||
+        al_eq(op, al_sym("ldrsb-x")) ||
+        al_eq(op, al_sym("ldursb-x"))) &&
+      (rbit > int64_t{0})) {
+      const auto [is_tc, toff] = xav_a64_tc_base_off(xav_i2(ins), tc_in);
+      if ((!al_truthy(is_tc)) &&
+        al_eq(op, al_sym("ldr-x")) &&
+        (xav_i3(ins) == int64_t{0}) &&
+        (xav_i2(ins) < int64_t{31}) &&
+        (!(((ctop_in | crec_in) & xav_bit(xav_i2(ins))) == int64_t{0}))) {
+        return std::make_tuple(tc0, stk0, (unk0 | rbit), (ctop0 | rbit), ccand0, crec0);
+      } else if (!al_truthy(is_tc)) {
+        return std::make_tuple(tc0, stk0, (unk0 | xav_a64_link_taint_mask(ins, st, wmask, t2_in_b)), ctop0, ccand0, crec0);
+      } else if (al_eq(op, al_sym("ldr-x")) && (al_fx_add(toff, xav_i3(ins)) == int64_t{208})) {
+        return std::make_tuple(tc0, stk0, (unk0 | rbit), (ctop0 | rbit), ccand0, crec0);
+      } else if (al_truthy(xav_a64_tc_plain_load_p(ins, toff))) {
+        return std::make_tuple(tc0, stk0, unk0, ctop0, ccand0, crec0);
       } else {
         return std::make_tuple(tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0);
       }
-    } else if ((!al_truthy(rm_ptr)) &&
-      ((framed && (rn == int64_t{29})) ||
-        ((al_eq(op, al_sym("add-ext")) || al_eq(op, al_sym("sub-ext"))) && (rn == int64_t{31})) ||
-        al_has(stk_in, rn))) {
-      if (al_truthy(has_c)) {
+    } else if ((al_eq(op, al_sym("ldp-off")) || al_eq(op, al_sym("ldp-post"))) &&
+      ((xav_i3(ins) == int64_t{28}) || al_has(tc_in, xav_i3(ins)))) {
+      return std::make_tuple(tc0, stk0, (unk0 | wmask), ctop0, ccand0, crec0);
+    } else if ((wmask & int64_t{2147483647}) == int64_t{0}) {
+      return std::make_tuple(tc0, stk0, unk0, ctop0, ccand0, crec0);
+    } else if (al_eq(op, al_sym("mov-rr")) && (rbit > int64_t{0})) {
+      const auto rn = xav_i2(ins);
+      if (rn == int64_t{28}) {
+        return std::make_tuple(al_put(tc0, rd, int64_t{0}), stk0, unk0, ctop0, ccand0, crec0);
+      } else if (al_has(tc_in, rn)) {
+        return std::make_tuple(al_put(tc0, rd, al_get(tc_in, rn)), stk0, unk0, ctop0, ccand0, crec0);
+      } else if (framed && (rn == int64_t{29})) {
+        return std::make_tuple(tc0, al_put(stk0, rd, fp_off), unk0, ctop0, ccand0, crec0);
+      } else if ((rn == int64_t{29}) || (rn == int64_t{30})) {
+        return std::make_tuple(tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0);
+      } else if (rn == int64_t{31}) {
+        return std::make_tuple(tc0, al_put(stk0, rd, sp_off), unk0, ctop0, ccand0, crec0);
+      } else if (al_has(stk_in, rn)) {
+        return std::make_tuple(tc0, al_put(stk0, rd, al_get(stk_in, rn)), unk0, ctop0, ccand0, crec0);
+      } else if ((rn < int64_t{31}) && (!((crec_in & xav_bit(rn)) == int64_t{0}))) {
+        return std::make_tuple(tc0, stk0, unk0, ctop0, ccand0, (crec0 | rbit));
+      } else if ((rn < int64_t{31}) && (!((ctop_in & xav_bit(rn)) == int64_t{0}))) {
+        return std::make_tuple(tc0, stk0, (unk0 | rbit), (ctop0 | rbit), ccand0, crec0);
+      } else if ((rn < int64_t{31}) && (!((ccand_in & xav_bit(rn)) == int64_t{0}))) {
+        return std::make_tuple(tc0, stk0, (unk0 | rbit), ctop0, (ccand0 | rbit), crec0);
+      } else if ((rn < int64_t{31}) && (!((unk_in & xav_bit(rn)) == int64_t{0}))) {
+        return std::make_tuple(tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0);
+      } else {
+        return std::make_tuple(tc0, stk0, unk0, ctop0, ccand0, crec0);
+      }
+    } else if ((al_eq(op, al_sym("add-i")) ||
+        al_eq(op, al_sym("add-i12")) ||
+        al_eq(op, al_sym("sub-i")) ||
+        al_eq(op, al_sym("sub-i12"))) &&
+      (rbit > int64_t{0})) {
+      const auto rn = xav_i2(ins);
+      const auto mag = al_if((al_eq(op, al_sym("add-i12")) || al_eq(op, al_sym("sub-i12"))), [&]() { return al_fx_mul(xav_i3(ins), int64_t{4096}); }, [&]() { return xav_i3(ins); });
+      const auto delta = al_if((al_eq(op, al_sym("sub-i")) || al_eq(op, al_sym("sub-i12"))), [&]() { return al_fx_sub(int64_t{0}, mag); }, [&]() { return mag; });
+      if ((rn == int64_t{28}) || al_has(tc_in, rn)) {
+        return std::make_tuple(al_put(tc0, rd, al_fx_add(al_if((rn == int64_t{28}), [&]() { return int64_t{0}; }, [&]() { return al_get(tc_in, rn); }), delta)), stk0, unk0, ctop0, ccand0, crec0);
+      } else if ((framed && (rn == int64_t{29})) || (rn == int64_t{31}) || al_has(stk_in, rn)) {
         const auto bo = [&]() -> AlVal {
           if (rn == int64_t{29}) {
             return fp_off;
@@ -3236,18 +3023,75 @@ inline std::string al_read_file(const std::string&) { return {}; }
           }
         }();
         return std::make_tuple(tc0, al_put(stk0, rd, al_fx_add(bo, delta)), unk0, ctop0, ccand0, crec0);
-      } else {
+      } else if (al_eq(op, al_sym("add-i")) &&
+        (delta == int64_t{32}) &&
+        (rn < int64_t{31}) &&
+        (!((al_at_c<27>(st) & xav_bit(rn)) == int64_t{0}))) {
+        return std::make_tuple(tc0, stk0, (unk0 | rbit), ctop0, (ccand0 | rbit), crec0);
+      } else if ((rn == int64_t{29}) ||
+        (rn == int64_t{30}) ||
+        ((rn < int64_t{31}) &&
+          (!(((unk_in | (ctop_in | (ccand_in | crec_in))) & xav_bit(rn)) == int64_t{0})))) {
         return std::make_tuple(tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0);
+      } else {
+        return std::make_tuple(tc0, stk0, unk0, ctop0, ccand0, crec0);
       }
-    } else if (!((xav_a64_gpr_val_read_mask(ins) & pm) == int64_t{0})) {
-      return std::make_tuple(tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0);
+    } else if ((al_eq(op, al_sym("add-r")) ||
+        al_eq(op, al_sym("sub-r")) ||
+        al_eq(op, al_sym("add-ext")) ||
+        al_eq(op, al_sym("sub-ext"))) &&
+      (rbit > int64_t{0})) {
+      const auto rn = xav_i2(ins);
+      const auto rm = xav_i3(ins);
+      const auto is_sub = (al_eq(op, al_sym("sub-r")) || al_eq(op, al_sym("sub-ext")));
+      const auto has_c = (al_has(consts, rm) && (al_get(consts, rm) >= int64_t{0}));
+      const auto delta = [&]() -> AlVal {
+        if (al_truthy(has_c)) {
+          if (al_truthy(is_sub)) {
+            return al_fx_sub(int64_t{0}, al_get(consts, rm));
+          } else {
+            return al_get(consts, rm);
+          }
+        } else {
+          return int64_t{0};
+        }
+      }();
+      const auto pm = (xav_a64_all_ptr_mask(st) | al_if((al_eq(op, al_sym("add-ext")) || al_eq(op, al_sym("sub-ext"))), [&]() { return xav_bit(int64_t{31}); }, [&]() { return int64_t{0}; }));
+      const auto rm_ptr = ((rm < int64_t{31}) && (!((pm & xav_bit(rm)) == int64_t{0})));
+      if ((!al_truthy(rm_ptr)) && ((rn == int64_t{28}) || al_has(tc_in, rn))) {
+        if (al_truthy(has_c)) {
+          return std::make_tuple(al_put(tc0, rd, al_fx_add(al_if((rn == int64_t{28}), [&]() { return int64_t{0}; }, [&]() { return al_get(tc_in, rn); }), delta)), stk0, unk0, ctop0, ccand0, crec0);
+        } else {
+          return std::make_tuple(tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0);
+        }
+      } else if ((!al_truthy(rm_ptr)) &&
+        ((framed && (rn == int64_t{29})) ||
+          ((al_eq(op, al_sym("add-ext")) || al_eq(op, al_sym("sub-ext"))) && (rn == int64_t{31})) ||
+          al_has(stk_in, rn))) {
+        if (al_truthy(has_c)) {
+          const auto bo = [&]() -> AlVal {
+            if (rn == int64_t{29}) {
+              return fp_off;
+            } else if (rn == int64_t{31}) {
+              return sp_off;
+            } else {
+              return al_get(stk_in, rn);
+            }
+          }();
+          return std::make_tuple(tc0, al_put(stk0, rd, al_fx_add(bo, delta)), unk0, ctop0, ccand0, crec0);
+        } else {
+          return std::make_tuple(tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0);
+        }
+      } else if (!((xav_a64_gpr_val_read_mask(ins) & pm) == int64_t{0})) {
+        return std::make_tuple(tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0);
+      } else {
+        return std::make_tuple(tc0, stk0, unk0, ctop0, ccand0, crec0);
+      }
     } else {
-      return std::make_tuple(tc0, stk0, unk0, ctop0, ccand0, crec0);
+      const auto pm = (xav_a64_all_ptr_mask(st) | xav_bit(int64_t{31}));
+      const auto reads_ptr = (!((xav_a64_gpr_val_read_mask(ins) & pm) == int64_t{0}));
+      return std::make_tuple(tc0, stk0, (unk0 | al_if(al_truthy(reads_ptr), [&]() { return (wmask & int64_t{2147483647}); }, [&]() { return xav_a64_link_taint_mask(ins, st, wmask, t2_in_b); })), ctop0, ccand0, crec0);
     }
-  } else {
-    const auto pm = (xav_a64_all_ptr_mask(st) | xav_bit(int64_t{31}));
-    const auto reads_ptr = (!((xav_a64_gpr_val_read_mask(ins) & pm) == int64_t{0}));
-    return std::make_tuple(tc0, stk0, (unk0 | al_if(al_truthy(reads_ptr), [&]() { return (wmask & int64_t{2147483647}); }, [&]() { return xav_a64_link_taint_mask(ins, st, wmask, t2_in_b); })), ctop0, ccand0, crec0);
   }
 }
 
@@ -3354,12 +3198,15 @@ inline std::string al_read_file(const std::string&) { return {}; }
     return int64_t{0};
   } else if (xav_a64_trap_lbl_p(lbl) ||
     al_truthy(xav_str_starts_with_p(lbl, "rt_tail_guard")) ||
-    al_equal(lbl, "rt_alloc_clo")) {
+    al_equal(lbl, "rt_alloc_clo") ||
+    al_equal(lbl, "rt_arena_unwind_to")) {
     return int64_t{0};
   } else if (!(al_equal(xav_a64_target_policy_err(lbl, fn_entries, strict_p, "", int64_t{0}), ""))) {
     return int64_t{0};
   } else if (xav_a64_clo_disp_kind(lbl) > int64_t{0}) {
     return xav_a64_disp_mark(xav_a64_clo_disp_kind(lbl));
+  } else if (al_truthy(xav_rt_variadic_name_p(lbl))) {
+    return int64_t{0};
   } else if (al_truthy(xav_a64_env_fn_p(lbl, fn_entries))) {
     return xav_a64_env_entry_mark();
   } else {
@@ -3426,13 +3273,16 @@ inline std::string al_read_file(const std::string&) { return {}; }
       const auto w = al_fx_add(toff, off);
       return (((w & int64_t{7}) == int64_t{0}) &&
         ((al_map_get_or(al_at_c<24>(st), w, int64_t{0}) & int64_t{1}) == int64_t{0}) &&
+        (!(al_has(al_at_c<24>(st), int64_t{-16}))) &&
         (((w >= int64_t{232}) && (w < int64_t{264})) ||
           ((w >= int64_t{512}) && (w < int64_t{8704}))));
     } else {
+      const auto sa_raw = al_at_c<25>(st);
+      const auto sa_all = ((sa_raw & int64_t{1073741823}) | al_shr(sa_raw, int64_t{30}));
       return ((base < int64_t{31}) &&
         (!(base == int64_t{26})) &&
         (!(base == int64_t{27})) &&
-        (((al_at_c<25>(st) | xav_a64_all_ptr_mask(st)) & xav_bit(base)) == int64_t{0}));
+        (((sa_all | xav_a64_all_ptr_mask(st)) & xav_bit(base)) == int64_t{0}));
     }
   }
 }
@@ -3442,10 +3292,14 @@ inline std::string al_read_file(const std::string&) { return {}; }
 // local
 [[nodiscard]] bool xav_a64_heap_index_p(int64_t x, std::vector<AlVal> st) {
   return ((x == int64_t{31}) ||
-    ((!(x == int64_t{26})) &&
-      (!(x == int64_t{27})) &&
-      (!(xav_a64_frame_ptr_reg_p(x, st))) &&
-      ((al_at_c<25>(st) & xav_bit(x)) == int64_t{0})));
+    al_truthy([&]() -> AlVal {
+      const auto sa_raw = al_at_c<25>(st);
+      const auto sa_all = ((sa_raw & int64_t{1073741823}) | al_shr(sa_raw, int64_t{30}));
+      return ((!(x == int64_t{26})) &&
+        (!(x == int64_t{27})) &&
+        (!(xav_a64_frame_ptr_reg_p(x, st))) &&
+        ((sa_all & xav_bit(x)) == int64_t{0}));
+    }()));
 }
 
 /// Return the closure-eligibility bits a GPR-writing `ins` generates (A7). A register is eligible when, if its low 3
@@ -3574,39 +3428,123 @@ inline std::string al_read_file(const std::string&) { return {}; }
   }
 }
 
-/// Advance the static-label-address taint `sa-m`: `adr-lbl`/`adr-lbl-add` results (code, jump tables, static closures
-/// and literals all live in the writable data or code image), words loaded through a tainted address, and every
-/// non-call result computed from a tainted register. Stores through `sa-m` are rejected (xav-a64-sa-store-err) and
-/// loads through it never yield closure-eligible words (xav-a64-load-elig-p).
+/// Advance the static-label-address taint `sa-m` (bits 0..29 intra-procedural and direct-call static addresses; bits
+/// 30..59 imprecise `clo-gen` union from indirect `blr`/`rt_call_clo`/`rt_b_funcall`/`rt_b_apply` calls): stores through
+/// either half are rejected (xav-a64-check-store), and loads through low `sa-m` propagate taint and block closure
+/// eligibility (xav-a64-load-elig-p).
 // local
-[[nodiscard]] int64_t xav_a64_step_sa(std::vector<AlVal> ins, std::vector<AlVal> st, int64_t wmask) {
+[[nodiscard]] int64_t xav_a64_step_sa(std::vector<AlVal> ins, std::vector<AlVal> st, int64_t wmask, int64_t csa, bool xstr_b) {
   const auto op = al_head(ins);
-  const auto sa = al_at_c<25>(st);
-  const auto w31 = (wmask & int64_t{2147483647});
-  const auto sa0 = (sa & (w31 ^ int64_t{2147483647}));
-  const auto lm = xav_a64_load_addr_mask(ins);
-  if (w31 == int64_t{0}) {
-    return sa0;
-  } else if (al_eq(op, al_sym("adr-lbl")) || al_eq(op, al_sym("adr-lbl-add"))) {
-    return (sa0 | w31);
+  const auto sa_raw = al_at_c<25>(st);
+  const auto w30 = (wmask & int64_t{1073741823});
+  if (w30 == int64_t{0}) {
+    return sa_raw;
   } else if (al_eq(op, al_sym("bl")) || al_eq(op, al_sym("blr"))) {
-    return sa0;
-  } else if (xav_a64_fp_to_gpr_op_p(op)) {
-    if ((al_at_c<28>(st) & xav_a64_fp_src_mask(ins)) == int64_t{0}) {
-      return sa0;
-    } else {
-      return (sa0 | w31);
-    }
-  } else if (lm >= int64_t{0}) {
-    if (((lm & sa) == int64_t{0}) && (!(xav_a64_load_reads_sa_p(ins, st)))) {
-      return sa0;
-    } else {
-      return (sa0 | w31);
-    }
-  } else if (!((xav_a64_gpr_val_read_mask(ins) & sa) == int64_t{0})) {
-    return (sa0 | w31);
+    const auto keep = (w30 ^ int64_t{1073741823});
+    const auto is_ind = (al_eq(op, al_sym("blr")) ||
+      al_equal(xav_i1(ins), "rt_call_clo") ||
+      al_equal(xav_i1(ins), "rt_b_funcall") ||
+      al_equal(xav_i1(ins), "rt_b_apply"));
+    const auto ind_hi = al_and(is_ind, [&]() -> AlVal { return ((csa & int64_t{2199023255552LL}) == int64_t{0}); });
+    const auto g8 = (csa & int64_t{255});
+    const auto x0_hi = (!((csa & int64_t{8796093022208LL}) == int64_t{0}));
+    const auto x1_hi = (!((csa & int64_t{4398046511104LL}) == int64_t{0}));
+    const auto hi_m = ((al_truthy(x0_hi) ? int64_t{1} : int64_t{0}) | (al_truthy(x1_hi) ? int64_t{2} : int64_t{0}));
+    const auto lo = ((sa_raw & keep) | [&]() -> AlVal {
+      if (al_truthy(ind_hi)) {
+        return int64_t{0};
+      } else if (al_truthy(is_ind)) {
+        return g8;
+      } else {
+        return (g8 & (hi_m ^ int64_t{255}));
+      }
+    }());
+    const auto hi = ((al_shr(sa_raw, int64_t{30}) & keep) | [&]() -> AlVal {
+      if (al_truthy(ind_hi)) {
+        return g8;
+      } else if (al_truthy(is_ind)) {
+        return int64_t{0};
+      } else {
+        return hi_m;
+      }
+    }());
+    return (lo | al_shl(hi, int64_t{30}));
+  } else if (al_eq(op, al_sym("adr-lbl")) || al_eq(op, al_sym("adr-lbl-add"))) {
+    const auto keep = (w30 ^ int64_t{1073741823});
+    const auto lo = ((sa_raw & keep) | w30);
+    const auto hi = (al_shr(sa_raw, int64_t{30}) & keep);
+    return (lo | al_shl(hi, int64_t{30}));
+  } else if ((sa_raw == int64_t{0}) &&
+    (al_at_c<28>(st) == int64_t{0}) &&
+    al_truthy([&]() -> AlVal {
+      const auto xar_case_k = op;
+      if (al_equal(xar_case_k, al_sym("movz")) || al_equal(xar_case_k, al_sym("movn")) || al_equal(xar_case_k, al_sym("mov-rr")) || al_equal(xar_case_k, al_sym("add-i")) || al_equal(xar_case_k, al_sym("sub-i")) || al_equal(xar_case_k, al_sym("add-i12")) || al_equal(xar_case_k, al_sym("sub-i12")) || al_equal(xar_case_k, al_sym("add-r")) || al_equal(xar_case_k, al_sym("sub-r")) || al_equal(xar_case_k, al_sym("orr-r")) || al_equal(xar_case_k, al_sym("eor-r")) || al_equal(xar_case_k, al_sym("and-r")) || al_equal(xar_case_k, al_sym("and-bm")) || al_equal(xar_case_k, al_sym("orr-bm")) || al_equal(xar_case_k, al_sym("eor-bm")) || al_equal(xar_case_k, al_sym("ubfm")) || al_equal(xar_case_k, al_sym("sbfm")) || al_equal(xar_case_k, al_sym("cset")) || al_equal(xar_case_k, al_sym("movk")) || al_equal(xar_case_k, al_sym("csel")) || al_equal(xar_case_k, al_sym("neg-r")) || al_equal(xar_case_k, al_sym("mvn-r")) || al_equal(xar_case_k, al_sym("mul")) || al_equal(xar_case_k, al_sym("adds-i")) || al_equal(xar_case_k, al_sym("subs-i"))) {
+        return true;
+      } else {
+        return (xav_a64_load_addr_mask(ins) < int64_t{0});
+      }
+    }())) {
+    return int64_t{0};
   } else {
-    return sa0;
+    const auto keep = (w30 ^ int64_t{1073741823});
+    const auto sa = (sa_raw & int64_t{1073741823});
+    const auto hi = al_shr(sa_raw, int64_t{30});
+    const auto sa0 = (sa & keep);
+    const auto hi0 = (hi & keep);
+    const auto lm = xav_a64_load_addr_mask(ins);
+    if (xav_a64_fp_to_gpr_op_p(op)) {
+      if ((al_at_c<28>(st) & xav_a64_fp_src_mask(ins)) == int64_t{0}) {
+        return (sa0 | al_shl(hi0, int64_t{30}));
+      } else {
+        return ((sa0 | w30) | al_shl(hi0, int64_t{30}));
+      }
+    } else if (al_eq(op, al_sym("ldp-off")) || al_eq(op, al_sym("ldp-post"))) {
+      if ((sa_raw == int64_t{0}) &&
+        (al_len(al_at_c<23>(st)) == int64_t{0}) &&
+        (al_len(al_at_c<24>(st)) == int64_t{0}) &&
+        al_eq(op, al_sym("ldp-off")) &&
+        al_equal(xav_i3(ins), int64_t{29}) &&
+        al_truthy(al_at_c<1>(st)) &&
+        (al_fx_add(al_at_c<3>(st), al_fx_mul(int64_t{8}, xav_i4(ins))) >= al_at_c<0>(st))) {
+        return int64_t{0};
+      } else {
+        return xav_a64_step_sa_ldp(ins, st, sa0, sa, hi0, hi, w30);
+      }
+    } else if (lm >= int64_t{0}) {
+      const auto lm1 = al_if(xstr_b, [&]() { return (lm & (xav_a64_reg_bit(xav_i2(ins), false) ^ int64_t{2147483647})); }, [&]() { return lm; });
+      const auto l_sa = al_or(
+        (!((lm1 & sa) == int64_t{0})),
+        [&]() -> AlVal {
+          return ((!xstr_b) && xav_a64_load_reads_sa_p(ins, st));
+        }
+      );
+      const auto l_hi = al_or(
+        (!((lm1 & hi) == int64_t{0})),
+        [&]() -> AlVal {
+          return al_and(
+            (!xstr_b),
+            [&]() -> AlVal {
+              return al_and(
+                (al_len(al_at_c<23>(st)) > int64_t{0}),
+                [&]() -> AlVal {
+                  return xav_a64_load_reads_hi_p(ins, st);
+                }
+              );
+            }
+          );
+        }
+      );
+      return (al_if(al_truthy(l_sa), [&]() { return (sa0 | w30); }, [&]() { return sa0; }) | al_shl(al_if(al_truthy(l_hi), [&]() { return (hi0 | w30); }, [&]() { return hi0; }), int64_t{30}));
+    } else if (al_eq(op, al_sym("and-bm")) &&
+      (xav_i4(ins) <= int64_t{7}) &&
+      (al_fx_add(xav_i4(ins), (al_fx_sub(int64_t{64}, xav_i3(ins)) & int64_t{63})) < int64_t{12})) {
+      return (sa0 | al_shl(hi0, int64_t{30}));
+    } else {
+      const auto rm = xav_a64_gpr_val_read_mask(ins);
+      const auto nlo = al_if(((rm & sa) == int64_t{0}), [&]() { return sa0; }, [&]() { return (sa0 | w30); });
+      const auto nhi = al_if(((rm & hi) == int64_t{0}), [&]() { return hi0; }, [&]() { return (hi0 | w30); });
+      return (nlo | al_shl(nhi, int64_t{30}));
+    }
   }
 }
 
@@ -3618,51 +3556,6 @@ inline std::string al_read_file(const std::string&) { return {}; }
     return true;
   } else {
     return false;
-  }
-}
-
-/// True when a key `k` of word map `m` with a bit of `bit` set overlaps the byte span `[lo, hi)` (an unordered map-fold).
-// local
-[[nodiscard]] bool xav_a64_word_bit_overlap_p(XaiIntIntMap m, int64_t lo, int64_t hi, int64_t bit) {
-  return ((al_len(m) > int64_t{0}) &&
-    al_truthy(al_map_fold([=](bool acc, int64_t k, auto v) -> bool {
-      return (acc || ((k < hi) && (al_fx_add(k, int64_t{8}) > lo) && (!((v & bit) == int64_t{0}))));
-    }, nullptr, m)));
-}
-
-/// Return the byte width read by GPR or FP/SIMD load `op` (a pair counts both registers), or 0 for any other op.
-// local
-[[nodiscard]] int64_t xav_a64_load_width(auto op) {
-  const auto xar_case_k = op;
-  if (al_equal(xar_case_k, al_sym("ldr-x")) || al_equal(xar_case_k, al_sym("ldur-x")) || al_equal(xar_case_k, al_sym("ldar-x")) || al_equal(xar_case_k, al_sym("ldaxr-x")) || al_equal(xar_case_k, al_sym("ldr-d")) || al_equal(xar_case_k, al_sym("ldur-d")) || al_equal(xar_case_k, al_sym("ldr-rx")) || al_equal(xar_case_k, al_sym("ldr-rd"))) {
-    return int64_t{8};
-  } else if (al_equal(xar_case_k, al_sym("ldr-w")) || al_equal(xar_case_k, al_sym("ldur-w")) || al_equal(xar_case_k, al_sym("ldrsw-x")) || al_equal(xar_case_k, al_sym("ldursw-x")) || al_equal(xar_case_k, al_sym("ldar-w")) || al_equal(xar_case_k, al_sym("ldaxr-w")) || al_equal(xar_case_k, al_sym("ldr-s")) || al_equal(xar_case_k, al_sym("ldur-s")) || al_equal(xar_case_k, al_sym("ldr-rw")) || al_equal(xar_case_k, al_sym("ldrsw-rx")) || al_equal(xar_case_k, al_sym("ldr-rs"))) {
-    return int64_t{4};
-  } else if (al_equal(xar_case_k, al_sym("ldr-h")) || al_equal(xar_case_k, al_sym("ldur-h")) || al_equal(xar_case_k, al_sym("ldrsh-x")) || al_equal(xar_case_k, al_sym("ldursh-x")) || al_equal(xar_case_k, al_sym("ldar-h")) || al_equal(xar_case_k, al_sym("ldaxr-h")) || al_equal(xar_case_k, al_sym("ldr-rh")) || al_equal(xar_case_k, al_sym("ldrsh-rx"))) {
-    return int64_t{2};
-  } else if (al_equal(xar_case_k, al_sym("ldr-b")) || al_equal(xar_case_k, al_sym("ldur-b")) || al_equal(xar_case_k, al_sym("ldrsb-x")) || al_equal(xar_case_k, al_sym("ldursb-x")) || al_equal(xar_case_k, al_sym("ldar-b")) || al_equal(xar_case_k, al_sym("ldaxr-b")) || al_equal(xar_case_k, al_sym("ldr-rb")) || al_equal(xar_case_k, al_sym("ldrsb-rx"))) {
-    return int64_t{1};
-  } else if (al_equal(xar_case_k, al_sym("ldr-q")) || al_equal(xar_case_k, al_sym("ldur-q")) || al_equal(xar_case_k, al_sym("ldr-rq")) || al_equal(xar_case_k, al_sym("ldp-off")) || al_equal(xar_case_k, al_sym("ldp-post")) || al_equal(xar_case_k, al_sym("ldp-d-off"))) {
-    return int64_t{16};
-  } else if (al_equal(xar_case_k, al_sym("ldp-q-off"))) {
-    return int64_t{32};
-  } else {
-    return int64_t{0};
-  }
-}
-
-/// Return the immediate byte offset of a non-register-offset load `ins` (0 for `ldar`/`ldaxr`/`ldp-post`).
-// local
-[[nodiscard]] int64_t xav_a64_load_off(std::vector<AlVal> ins) {
-  const auto xar_case_k = al_head(ins);
-  if (al_equal(xar_case_k, al_sym("ldp-off")) || al_equal(xar_case_k, al_sym("ldp-d-off"))) {
-    return al_fx_mul(int64_t{8}, xav_i4(ins));
-  } else if (al_equal(xar_case_k, al_sym("ldp-q-off"))) {
-    return al_fx_mul(int64_t{16}, xav_i4(ins));
-  } else if (al_equal(xar_case_k, al_sym("ldp-post")) || al_equal(xar_case_k, al_sym("ldar-x")) || al_equal(xar_case_k, al_sym("ldar-w")) || al_equal(xar_case_k, al_sym("ldar-h")) || al_equal(xar_case_k, al_sym("ldar-b")) || al_equal(xar_case_k, al_sym("ldaxr-x")) || al_equal(xar_case_k, al_sym("ldaxr-w")) || al_equal(xar_case_k, al_sym("ldaxr-h")) || al_equal(xar_case_k, al_sym("ldaxr-b"))) {
-    return int64_t{0};
-  } else {
-    return xav_i3(ins);
   }
 }
 
@@ -3697,44 +3590,25 @@ inline std::string al_read_file(const std::string&) { return {}; }
     if (al_truthy(is_stk)) {
       const auto lo = al_fx_add(boff, off);
       return ((lo < al_at_c<0>(st)) ||
-        xav_a64_word_bit_overlap_p(al_at_c<23>(st), lo, al_fx_add(lo, w), int64_t{2}));
+        al_truthy(xav_a64_word_bit_overlap_p(al_at_c<23>(st), lo, al_fx_add(lo, w), int64_t{2})));
     } else {
       const auto [is_tc, toff] = xav_a64_tc_base_off(b, al_at_c<14>(st));
       return (al_truthy(is_tc) &&
-        xav_a64_word_bit_overlap_p(
-          al_at_c<24>(st),
-          al_fx_add(toff, off),
-          al_fx_add(toff, al_fx_add(off, w)),
-          int64_t{2}
-        ));
+        al_truthy([&]() -> AlVal {
+          const auto lo = al_fx_add(toff, off);
+          return al_or(
+            xav_a64_word_bit_overlap_p(al_at_c<24>(st), lo, al_fx_add(lo, w), int64_t{2}),
+            [&]() -> AlVal {
+              return al_and(
+                al_has(al_at_c<24>(st), int64_t{-16}),
+                [&]() -> AlVal {
+                  return xav_a64_tc_wr_overlap_p(lo, al_fx_add(lo, w));
+                }
+              );
+            }
+          );
+        }()));
     }
-  }
-}
-
-/// Reject any store (plain, pair, indexed, exclusive or atomic) whose base register holds a static label address: the
-/// compiler never writes through one, and the writable image holds jump tables and static closures whose words the
-/// branch and closure CFI trust.
-// local
-[[nodiscard]] std::string xav_a64_sa_store_err(std::vector<AlVal> ins, std::vector<AlVal> st, std::string fn_name, int64_t idx) {
-  const auto db = xav_a64_dyn_store_base(ins);
-  const auto di = al_if((db >= int64_t{0}), [&]() { return xav_a64_dyn_index(ins); }, [&]() { return int64_t{-1}; });
-  const auto sa = al_at_c<25>(st);
-  const auto [is_st, sb, _lo, _hi] = xav_a64_store_span(ins);
-  const auto b = [&]() -> AlVal {
-    if (db >= int64_t{0}) {
-      return db;
-    } else if (al_truthy(is_st)) {
-      return sb;
-    } else {
-      return int64_t{-1};
-    }
-  }();
-  if ((b >= int64_t{0}) && (b < int64_t{31}) && (!((sa & xav_bit(b)) == int64_t{0}))) {
-    return al_cat(fn_name, "@", al_str(idx), ": forbidden store through static code/data label address x", al_str(b));
-  } else if ((di >= int64_t{0}) && (di < int64_t{31}) && (!((sa & xav_bit(di)) == int64_t{0}))) {
-    return al_cat(fn_name, "@", al_str(idx), ": forbidden store through static code/data label address x", al_str(di));
-  } else {
-    return "";
   }
 }
 
@@ -3770,236 +3644,52 @@ inline std::string al_read_file(const std::string&) { return {}; }
   }
 }
 
-/// Re-mark each 8-byte word in `[w, ehi)` overwritten by a store spanning `[elo, ehi)` (`m` has the overlapped keys
-/// removed, `old` is the map before the store, `dsa` whether the stored data is tainted): a whole word written by GPR
-/// `src` takes its eligibility and taint, a whole FP/SIMD word only `dsa`, and a partial write is never eligible and keeps
-/// the old taint plus `dsa` and the old stack-word bit 4. Word values: `es-p` (stack) bit 1 eligible, otherwise (TC)
-/// bit 1 forged; bit 2 tainted; bit 4 a spilled dead scratch register (marked by xav-a64-step-post).
-// local
-[[nodiscard]] XaiIntIntMap xav_a64_word_mark_loop(std::vector<AlVal> ins, XaiIntIntMap m, XaiIntIntMap old, int64_t w, int64_t elo, int64_t ehi, int64_t em, int64_t sa, bool dsa, bool es_p) {
-  if (w >= ehi) {
-    return m;
-  } else {
-    const auto whole = ((elo <= w) && (ehi >= al_fx_add(w, int64_t{8})));
-    const auto src = al_if(al_truthy(whole), [&]() { return xav_a64_word_src(ins, w, elo); }, [&]() { return int64_t{-1}; });
-    const auto fpw = al_and(whole, [&]() -> AlVal { return xav_a64_fp_store_op_p(al_head(ins)); });
-    const auto e = xav_a64_elig_reg_p(src, em);
-    const auto s = [&]() -> AlVal {
-      if (src >= int64_t{0}) {
-        return ((src < int64_t{31}) && (!((sa & xav_bit(src)) == int64_t{0})));
-      } else if (al_truthy(fpw)) {
-        return dsa;
-      } else {
-        return al_or(
-          ((al_map_get_or(old, w, int64_t{0}) & int64_t{2}) == int64_t{2}),
-          [&]() -> AlVal {
-            return dsa;
-          }
-        );
-      }
-    }();
-    const auto v = (((al_eq(e, es_p) ? int64_t{1} : int64_t{0}) | (al_truthy(s) ? int64_t{2} : int64_t{0})) | al_if(al_truthy(whole), [&]() { return int64_t{0}; }, [&]() { return (al_map_get_or(old, w, int64_t{0}) & int64_t{4}); }));
-    return xav_a64_word_mark_loop(
-      ins,
-      al_if((v == int64_t{0}), [&]() { return m; }, [&]() { return al_put(m, w, v); }),
-      old,
-      al_fx_add(w, int64_t{8}),
-      elo,
-      ehi,
-      em,
-      sa,
-      dsa,
-      es_p
-    );
-  }
-}
-
-/// True when `op` stores an FP/SIMD register (its words are never eligible; their taint comes from `fsa-m`).
-// local
-[[nodiscard]] bool xav_a64_fp_store_op_p(auto op) {
-  const auto xar_case_k = op;
-  if (al_equal(xar_case_k, al_sym("str-d")) || al_equal(xar_case_k, al_sym("stur-d")) || al_equal(xar_case_k, al_sym("str-s")) || al_equal(xar_case_k, al_sym("stur-s")) || al_equal(xar_case_k, al_sym("str-q")) || al_equal(xar_case_k, al_sym("stur-q")) || al_equal(xar_case_k, al_sym("stp-d-off")) || al_equal(xar_case_k, al_sym("stp-q-off"))) {
-    return true;
-  } else {
-    return false;
-  }
-}
-
-/// Advance the eligible stack-slot set `eslots` and the forged TC-word set `tcf` across one store, call or sp change:
-/// stores re-mark every word they overlap (xav-a64-word-mark-loop), while a call (the callee's frame) and raising sp
-/// release the stack words below sp (xav-a64-del-below: no longer eligible, still tainted).
-// local
-[[nodiscard]] std::tuple<XaiIntIntMap, XaiIntIntMap> xav_a64_step_words(std::vector<AlVal> ins, std::vector<AlVal> st, int64_t nsp) {
-  const auto op = al_head(ins);
-  const auto em = al_at_c<22>(st);
-  const auto es = al_at_c<23>(st);
-  const auto tcf = al_at_c<24>(st);
-  const auto [is_st, base, lo, hi] = xav_a64_store_span(ins);
-  const auto [is_stk, boff] = [&]() -> std::tuple<AlVal, AlVal> {
-    if (al_truthy(is_st)) {
-      return xav_a64_stk_base_off(base, st);
-    } else {
-      return std::make_tuple(nullptr, int64_t{0});
-    }
-  }();
-  const auto [is_tc, toff] = [&]() -> std::tuple<AlVal, AlVal> {
-    if (al_truthy(is_st) && (!al_truthy(is_stk))) {
-      return xav_a64_tc_base_off(base, al_at_c<14>(st));
-    } else {
-      return std::make_tuple(nullptr, int64_t{0});
-    }
-  }();
-  const auto sa = al_at_c<25>(st);
-  const auto dsa = (xav_a64_fp_store_op_p(op) ? (!((al_at_c<28>(st) & (xav_a64_vbit(xav_i1(ins)) | al_if((al_eq(op, al_sym("stp-d-off")) || al_eq(op, al_sym("stp-q-off"))), [&]() { return xav_a64_vbit(xav_i2(ins)); }, [&]() { return int64_t{0}; }))) == int64_t{0})) : xav_a64_store_data_sa_p(ins, sa));
-  const auto es1 = [&]() -> AlVal {
-    if (al_truthy(is_stk)) {
-      const auto elo = al_fx_add(boff, lo);
-      const auto ehi = al_fx_add(boff, hi);
-      return xav_a64_word_mark_loop(
-        ins,
-        xav_a64_del_overlap(es, elo, ehi),
-        es,
-        (elo & int64_t{-8}),
-        elo,
-        ehi,
-        em,
-        sa,
-        al_truthy(dsa),
-        true
-      );
-    } else {
-      return es;
-    }
-  }();
-  const auto tcf1 = [&]() -> AlVal {
-    if (al_truthy(is_tc)) {
-      const auto elo = al_fx_add(toff, lo);
-      const auto ehi = al_fx_add(toff, hi);
-      return xav_a64_word_mark_loop(
-        ins,
-        xav_a64_del_overlap(tcf, elo, ehi),
-        tcf,
-        (elo & int64_t{-8}),
-        elo,
-        ehi,
-        em,
-        sa,
-        al_truthy(dsa),
-        false
-      );
-    } else {
-      return tcf;
-    }
-  }();
-  const auto lim = [&]() -> AlVal {
-    if (al_eq(op, al_sym("bl")) || al_eq(op, al_sym("blr"))) {
-      return al_at_c<0>(st);
-    } else if (nsp > al_at_c<0>(st)) {
-      return nsp;
-    } else {
-      return int64_t{1};
-    }
-  }();
-  return std::make_tuple(al_if(((lim > int64_t{0}) || (al_len(es1) == int64_t{0})), [&]() { return es1; }, [&]() { return xav_a64_del_below(es1, lim); }), tcf1);
-}
-
-/// True when a closure dispatcher of kind `k` (xav-a64-clo-disp-kind) receives a verified closure: x0 eligible (kind 1),
-/// or for the variadic kind 2 either argc x0 = 0 or `argv[0]` (x1 an exact stack pointer) an eligible stack word.
-// local
-[[nodiscard]] bool xav_a64_clo_disp_ok_p(int64_t k, std::vector<AlVal> st) {
-  if (k == int64_t{1}) {
-    return xav_a64_elig_reg_p(int64_t{0}, al_at_c<22>(st));
-  } else {
-    return ((al_has(al_at_c<13>(st), int64_t{0}) && (al_get(al_at_c<13>(st), int64_t{0}) == int64_t{0})) ||
-      (al_has(al_at_c<15>(st), int64_t{1}) &&
-        ((al_map_get_or(al_at_c<23>(st), al_get(al_at_c<15>(st), int64_t{1}), int64_t{0}) & int64_t{1}) == int64_t{1})));
-  }
-}
-
 /// True when x9 of `st` is a guarded closure that is no static closure record: no static-label-address taint (sa-m),
 /// which every `adr-lbl` / `adr-lbl-add` result carries, so a 40-byte record without captured slots never becomes the
 /// environment of a function that reads x9 (xav-sclo-err).
 // local
 [[nodiscard]] bool xav_a64_env_x9_ok_p(std::vector<AlVal> st) {
   return ((!((al_at_c<11>(st) & int64_t{512}) == int64_t{0})) &&
-    ((al_at_c<25>(st) & int64_t{512}) == int64_t{0}));
-}
-
-/// Check a direct call or tail branch to a runtime routine that transfers to a register-supplied closure or code address
-/// (A7): the closure dispatchers need a verified x0, rt_alloc_clo a verified function-entry code pointer in x0, and
-/// rt_tail_guard either a guarded closure's code word in x10 (with its environment x9 guarded) or a verified entry; a
-/// function that reads x9 on entry may be entered directly (or through rt_tail_guard) only by itself with its own
-/// unmodified entry x9 (EN), its own closure's code word being the one other way in (xav-amir-cfi-env-err's analog).
-// local
-[[nodiscard]] std::string xav_a64_sink_err(auto tgt, std::vector<AlVal> st, XaiStrSet fn_entries, std::string fn_name, int64_t idx) {
-  const auto consts = al_at_c<13>(st);
-  if (!al_is_str(tgt)) {
-    return "";
-  } else if (al_truthy(xav_a64_env_fn_p(tgt, fn_entries)) &&
-    (!(al_equal(tgt, fn_name) && al_truthy(xav_a64_env_en_p(st))))) {
-    return al_cat(fn_name, "@", al_str(idx), ": function ", tgt, " reads x9 as its closure environment but is entered ", xav_a64_env_entry_why(st, al_equal(tgt, fn_name)));
-  } else if (al_equal(tgt, "rt_tail_guard") &&
-    (al_map_get_or(consts, int64_t{10}, int64_t{0}) == xav_a64_env_entry_mark()) &&
-    xav_a64_env_x9_ok_p(st)) {
-    return al_cat(fn_name, "@", al_str(idx), ": rt_tail_guard target x10 is the entry of another function that reads x9 as its closure", " environment, entered directly, not through the code word of its own closure");
-  } else if (xav_a64_clo_disp_kind(tgt) > int64_t{0}) {
-    if (xav_a64_clo_disp_ok_p(xav_a64_clo_disp_kind(tgt), st)) {
-      return "";
-    } else {
-      return al_cat(fn_name, "@", al_str(idx), ": closure dispatcher ", tgt, " called with an unverified closure value in ", ((xav_a64_clo_disp_kind(tgt) == int64_t{1}) ? "x0" : "argv[0]"));
-    }
-  } else if (al_equal(tgt, "rt_alloc_clo")) {
-    if (al_has(consts, int64_t{0}) &&
-      ((al_get(consts, int64_t{0}) == xav_a64_fn_entry_mark()) ||
-        (al_get(consts, int64_t{0}) == xav_a64_env_entry_mark()) ||
-        (al_get(consts, int64_t{0}) == xav_a64_self_entry_mark()))) {
-      return "";
-    } else {
-      return al_cat(fn_name, "@", al_str(idx), ": rt_alloc_clo code pointer x0 is not a verified function entry");
-    }
-  } else if (al_equal(tgt, "rt_tail_guard") &&
-    (!((al_at_c<12>(st) & xav_bit(int64_t{10})) == int64_t{0})) &&
-    (!((al_at_c<11>(st) & xav_bit(int64_t{9})) == int64_t{0})) &&
-    (!(xav_a64_env_wr_p(st, int64_t{10})))) {
-    return al_cat(fn_name, "@", al_str(idx), ": rt_tail_guard through x10 with the code word of a guarded closure other than the", " closure environment x9 (mixed closure code word and environment)");
-  } else if (al_equal(tgt, "rt_tail_guard")) {
-    const auto m10 = al_map_get_or(consts, int64_t{10}, int64_t{0});
-    if (((!((al_at_c<12>(st) & xav_bit(int64_t{10})) == int64_t{0})) &&
-        (!((al_at_c<11>(st) & xav_bit(int64_t{9})) == int64_t{0})) &&
-        xav_a64_env_wr_p(st, int64_t{10})) ||
-      (m10 == xav_a64_fn_entry_mark()) ||
-      ((m10 == xav_a64_self_entry_mark()) && al_truthy(xav_a64_env_en_p(st))) ||
-      ((m10 == xav_a64_disp_mark(int64_t{1})) && xav_a64_clo_disp_ok_p(int64_t{1}, st)) ||
-      ((m10 == xav_a64_disp_mark(int64_t{2})) && xav_a64_clo_disp_ok_p(int64_t{2}, st))) {
-      return "";
-    } else {
-      return al_cat(fn_name, "@", al_str(idx), ": rt_tail_guard target x10 is not a verified closure code word or function entry");
-    }
-  } else {
-    return "";
-  }
+    ((al_at_c<25>(st) & int64_t{549755814400LL}) == int64_t{0}));
 }
 
 /// Check per-instruction policy rules (calls, indirect calls, `adr-lbl`/`adr-str-x`, and FP/SIMD pointer escape).
 // local
-[[nodiscard]] std::string xav_a64_check_inst_policy(std::vector<AlVal> ins, std::vector<AlVal> st, XaiStrSet fn_entries, XaiStrSet local_lbls, bool strict_p, std::string fn_name, int64_t idx) {
+[[nodiscard]] std::string xav_a64_check_inst_policy(std::vector<AlVal> ins, std::vector<AlVal> st, XaiStrSet fn_entries, XaiStrSet local_lbls, bool strict_p, std::string fn_name, int64_t idx, std::vector<AlVal> ctx) {
   const auto op = al_head(ins);
   if (al_eq(op, al_sym("bl"))) {
     const auto pe = xav_a64_target_policy_err(xav_i1(ins), fn_entries, strict_p, fn_name, idx);
     if (al_equal(pe, "")) {
-      return xav_a64_sink_err(xav_i1(ins), st, fn_entries, fn_name, idx);
+      return xav_a64_sink_err(xav_i1(ins), st, fn_entries, ctx, fn_name, idx);
     } else {
       return pe;
     }
   } else if (al_eq(op, al_sym("blr"))) {
+    const auto bad0 = (int64_t{255} & (xav_a64_all_ptr_mask(st) | al_at_c<33>(st)));
+    const auto am = [&]() -> AlVal {
+      if ((!(bad0 == int64_t{0})) || (!(al_at_c<4>(al_at_c<9>(ctx)) == int64_t{0}))) {
+        return xav_env_a_clo_use(
+          al_at_c<3>(ctx),
+          al_fx_sub(idx, int64_t{1}),
+          int64_t{32},
+          xav_i1(ins),
+          true
+        );
+      } else {
+        return int64_t{0};
+      }
+    }();
+    const auto bad = (bad0 & am);
     if ((al_at_c<12>(st) & xav_bit(xav_i1(ins))) == int64_t{0}) {
       return al_cat(fn_name, "@", al_str(idx), ": unvalidated indirect call blr x", al_str(xav_i1(ins)));
     } else if ((al_at_c<11>(st) & xav_bit(int64_t{9})) == int64_t{0}) {
       return al_cat(fn_name, "@", al_str(idx), ": closure call blr x", al_str(xav_i1(ins)), " without a guarded closure environment in x9");
     } else if (!(xav_a64_env_wr_p(st, xav_i1(ins)))) {
       return al_cat(fn_name, "@", al_str(idx), ": closure call blr x", al_str(xav_i1(ins)), " with the code word of a guarded closure", " other than the closure environment x9 (mixed closure code word and environment)");
+    } else if (!(bad == int64_t{0})) {
+      return al_cat(fn_name, "@", al_str(idx), ": frame/stack/TC pointer passed in x", al_str(xav_first_bit_loop(bad, int64_t{0})), " to closure call blr");
     } else {
-      return "";
+      return xav_a64_sa_ind_store_err(st, ctx, am, fn_name, idx, "closure call blr");
     }
   } else if (al_eq(op, al_sym("adr-lbl")) || al_eq(op, al_sym("adr-lbl-add"))) {
     return xav_a64_adr_policy_err(xav_i2(ins), fn_entries, local_lbls, strict_p, fn_name, idx);
@@ -4011,7 +3701,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
       (al_truthy(xav_str_starts_with_p(glbl, "xglb_")) ||
         al_truthy(xav_str_starts_with_p(glbl, "xpc_"))))) {
       return al_cat(fn_name, "@", al_str(idx), ": forbidden adr-str-x to non-global/counter label: ", al_str(glbl));
-    } else if (!((xav_a64_gpr_val_read_mask(ins) & xav_a64_all_ptr_mask(st)) == int64_t{0})) {
+    } else if (!((xav_a64_gpr_val_read_mask(ins) & (xav_a64_all_ptr_mask(st) | al_at_c<33>(st))) == int64_t{0})) {
       return al_cat(fn_name, "@", al_str(idx), ": forbidden adr-str-x escaping TC/frame/stack pointer to global: ", glbl);
     } else {
       return "";
@@ -4020,7 +3710,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
     al_eq(op, al_sym("fmov-sx")) ||
     al_eq(op, al_sym("scvtf-dx")) ||
     al_eq(op, al_sym("v-dup-gpr"))) {
-    if (!((xav_a64_gpr_val_read_mask(ins) & xav_a64_all_ptr_mask(st)) == int64_t{0})) {
+    if (!((xav_a64_gpr_val_read_mask(ins) & (xav_a64_all_ptr_mask(st) | al_at_c<33>(st))) == int64_t{0})) {
       return al_cat(fn_name, "@", al_str(idx), ": forbidden move of TC/frame/stack pointer into FP/SIMD register");
     } else {
       return "";
@@ -4044,9 +3734,9 @@ inline std::string al_read_file(const std::string&) { return {}; }
     (!((f1 & int64_t{4}) == int64_t{0})) &&
     (x9s < int64_t{0}) &&
     (al_at_c<0>(st) == x9s)) {
-    return std::make_tuple(((f1 & (int64_t{4} ^ int64_t{63})) | int64_t{2}), int64_t{0});
+    return std::make_tuple(((f1 & (int64_t{4} ^ int64_t{67108863})) | int64_t{2}), int64_t{0});
   } else {
-    const auto f_w9 = al_if((!((wmask & xav_bit(int64_t{9})) == int64_t{0})), [&]() { return (f1 & (int64_t{2} ^ int64_t{63})); }, [&]() { return f1; });
+    const auto f_w9 = al_if((!((wmask & xav_bit(int64_t{9})) == int64_t{0})), [&]() { return (f1 & (int64_t{2} ^ int64_t{67108863})); }, [&]() { return f1; });
     const auto clob = [&]() -> AlVal {
       if (x9s >= int64_t{0}) {
         return nullptr;
@@ -4073,7 +3763,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
       }
     }();
     if (al_truthy(clob)) {
-      return std::make_tuple((f_w9 & (int64_t{4} ^ int64_t{63})), int64_t{0});
+      return std::make_tuple((f_w9 & (int64_t{4} ^ int64_t{67108863})), int64_t{0});
     } else {
       return std::make_tuple(f_w9, x9s);
     }
@@ -4104,7 +3794,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
       (rbit > int64_t{0}) &&
       (xav_i3(ins) == int64_t{4}) &&
       (!((al_at_c<11>(st) & xav_bit(xav_i2(ins))) == int64_t{0})) &&
-      ((xav_a64_all_ptr_mask(st) & xav_bit(xav_i2(ins))) == int64_t{0})) {
+      (((xav_a64_all_ptr_mask(st) | al_at_c<33>(st)) & xav_bit(xav_i2(ins))) == int64_t{0})) {
       return (clofn0 | rbit);
     } else {
       return clofn0;
@@ -4186,17 +3876,51 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 /// Step one non-branch AArch64 instruction (including `bl`/`blr`), returning `(values ok next-st err)`.
 // local
-[[nodiscard]] std::tuple<bool, std::vector<AlVal>, std::string> xav_a64_step_inst(std::vector<AlVal> ins, std::vector<AlVal> st, XaiStrSet fn_entries, XaiStrSet local_lbls, bool strict_p, std::string fn_name, int64_t idx, bool next_brk, bool in_pat, int64_t t2_in_b) {
+[[nodiscard]] std::tuple<bool, std::vector<AlVal>, std::string> xav_a64_step_inst(std::vector<AlVal> ins, std::vector<AlVal> st, XaiStrSet fn_entries, XaiStrSet local_lbls, bool strict_p, std::string fn_name, int64_t idx, bool next_brk, bool in_pat, int64_t t2_in_b, std::vector<AlVal> ctx) {
   const auto op = al_head(ins);
   const auto wmask = xav_a64_gpr_write_mask(ins);
-  const auto e_sa = xav_a64_sa_store_err(ins, st, fn_name, idx);
-  const auto e_st = al_if(al_equal(e_sa, ""), [&]() { return xav_a64_check_store(ins, st, strict_p, fn_name, idx, in_pat); }, [&]() { return e_sa; });
+  const auto w30 = (wmask & int64_t{1073741823});
+  const auto is_call = (al_eq(op, al_sym("bl")) || al_eq(op, al_sym("blr")));
+  const auto nonst_gpr = ((!(w30 == int64_t{0})) &&
+    (!al_truthy(is_call)) &&
+    (!(al_truthy([&]() -> AlVal {
+      const auto xar_case_k = op;
+      if (al_equal(xar_case_k, al_sym("stlxr-x")) || al_equal(xar_case_k, al_sym("stlxr-w")) || al_equal(xar_case_k, al_sym("stlxr-h")) || al_equal(xar_case_k, al_sym("stlxr-b")) || al_equal(xar_case_k, al_sym("casal-x")) || al_equal(xar_case_k, al_sym("casal-w")) || al_equal(xar_case_k, al_sym("casal-h")) || al_equal(xar_case_k, al_sym("casal-b")) || al_equal(xar_case_k, al_sym("swpal-x")) || al_equal(xar_case_k, al_sym("swpal-w")) || al_equal(xar_case_k, al_sym("swpal-h")) || al_equal(xar_case_k, al_sym("swpal-b")) || al_equal(xar_case_k, al_sym("ldaddal-x")) || al_equal(xar_case_k, al_sym("ldaddal-w")) || al_equal(xar_case_k, al_sym("ldaddal-h")) || al_equal(xar_case_k, al_sym("ldaddal-b")) || al_equal(xar_case_k, al_sym("ldsetal-x")) || al_equal(xar_case_k, al_sym("ldsetal-w")) || al_equal(xar_case_k, al_sym("ldclral-x")) || al_equal(xar_case_k, al_sym("ldclral-w")) || al_equal(xar_case_k, al_sym("stp-pre")) || al_equal(xar_case_k, al_sym("adr-str-x"))) {
+        return true;
+      } else {
+        return nullptr;
+      }
+    }()))));
+  const auto pure_alu = al_and(
+    nonst_gpr,
+    [&]() -> AlVal {
+      return [&]() -> AlVal {
+        const auto xar_case_k = op;
+        if (al_equal(xar_case_k, al_sym("movn")) || al_equal(xar_case_k, al_sym("and-bm")) || al_equal(xar_case_k, al_sym("orr-bm")) || al_equal(xar_case_k, al_sym("eor-bm")) || al_equal(xar_case_k, al_sym("ubfm")) || al_equal(xar_case_k, al_sym("sbfm")) || al_equal(xar_case_k, al_sym("sub-i")) || al_equal(xar_case_k, al_sym("add-i12")) || al_equal(xar_case_k, al_sym("sub-i12")) || al_equal(xar_case_k, al_sym("adds-i")) || al_equal(xar_case_k, al_sym("subs-i")) || al_equal(xar_case_k, al_sym("neg-r")) || al_equal(xar_case_k, al_sym("mvn-r")) || al_equal(xar_case_k, al_sym("add-r")) || al_equal(xar_case_k, al_sym("sub-r")) || al_equal(xar_case_k, al_sym("orr-r")) || al_equal(xar_case_k, al_sym("eor-r")) || al_equal(xar_case_k, al_sym("and-r")) || al_equal(xar_case_k, al_sym("bic-r")) || al_equal(xar_case_k, al_sym("mul")) || al_equal(xar_case_k, al_sym("sdiv")) || al_equal(xar_case_k, al_sym("udiv"))) {
+          return true;
+        } else {
+          return nullptr;
+        }
+      }();
+    }
+  );
+  const auto e_st = al_if(al_truthy(nonst_gpr), [&]() { return ""; }, [&]() { return xav_a64_check_store(ins, st, strict_p, fn_name, idx, in_pat); });
   if (!(al_equal(e_st, ""))) {
     return std::make_tuple(false, st, e_st);
   } else {
-    const auto [e_res, nhp_rem] = xav_a64_check_reserved_writes(ins, st, wmask, strict_p, fn_name, idx);
+    const auto [e_res, nhp_rem] = [&]() -> std::tuple<AlVal, AlVal> {
+      if (((wmask & int64_t{470024192}) == int64_t{0}) && (!al_truthy(is_call))) {
+        return std::make_tuple("", al_at_c<10>(st));
+      } else {
+        return xav_a64_check_reserved_writes(ins, st, wmask, strict_p, fn_name, idx);
+      }
+    }();
     const auto e_pol = [&]() -> AlVal {
-      if (al_equal(e_res, "")) {
+      if (!(al_equal(e_res, ""))) {
+        return e_res;
+      } else if (al_truthy(pure_alu)) {
+        return "";
+      } else {
         return xav_a64_inst_policy_err(
           ins,
           st,
@@ -4205,71 +3929,292 @@ inline std::string al_read_file(const std::string&) { return {}; }
           strict_p,
           fn_name,
           idx,
-          t2_in_b
+          t2_in_b,
+          ctx
         );
-      } else {
-        return e_res;
       }
     }();
     if (!(al_equal(e_pol, ""))) {
       return std::make_tuple(false, st, e_pol);
     } else {
-      const auto [okf, nsp, nfr, nfps, nfpo, ef] = xav_a64_step_frame(ins, st, wmask, fn_name, idx, next_brk);
+      const auto [okf, nsp, nfr, nfps, nfpo, ef] = [&]() -> std::tuple<AlVal, AlVal, AlVal, AlVal, AlVal, AlVal> {
+        if (((wmask & int64_t{1610612736}) == int64_t{0}) &&
+          (!(al_eq(op, al_sym("stp-pre")) || al_eq(op, al_sym("ldp-post")) || al_truthy(is_call))) &&
+          (!(al_is_pair(al_tail(ins)) && al_equal(xav_i1(ins), int64_t{31})))) {
+          return std::make_tuple(true, al_at_c<0>(st), al_at_c<1>(st), al_at_c<2>(st), al_at_c<3>(st), "");
+        } else {
+          return xav_a64_step_frame(ins, st, wmask, fn_name, idx, next_brk);
+        }
+      }();
       if (!al_truthy(okf)) {
         return std::make_tuple(false, st, ef);
       } else {
-        const auto [ndirty0, nsaves0] = xav_a64_step_cs(ins, st, wmask);
-        const auto [ndirty, nsaves1] = xav_a64_step_cs_fp(ins, st, ndirty0, nsaves0);
+        const auto [ndirty0, nsaves0] = [&]() -> std::tuple<AlVal, AlVal> {
+          if (al_truthy(nonst_gpr) && ((wmask & int64_t{66584576}) == int64_t{0})) {
+            return std::make_tuple(al_at_c<4>(st), al_at_c<5>(st));
+          } else {
+            return xav_a64_step_cs(ins, st, wmask);
+          }
+        }();
+        const auto [ndirty, nsaves1] = [&]() -> std::tuple<AlVal, AlVal> {
+          if (!(w30 == int64_t{0})) {
+            return std::make_tuple(ndirty0, nsaves0);
+          } else {
+            return xav_a64_step_cs_fp(ins, st, ndirty0, nsaves0);
+          }
+        }();
         const auto nsaves = al_if((al_truthy(al_at_c<2>(st)) && (!al_truthy(nfps))), [&]() { return AlMap{}; }, [&]() { return nsaves1; });
-        const auto [nub, num] = xav_a64_step_ubnds(ins, al_at_c<6>(st), al_at_c<7>(st), wmask);
-        const auto [ntc, nstk, nunk, nctop, nccand, ncrec] = xav_a64_step_ptrs(ins, st, wmask, al_truthy(nfr), nsp, nfpo, t2_in_b);
-        const auto nconsts = xav_a64_step_consts(ins, al_at_c<13>(st), wmask, fn_entries, strict_p, fn_name);
-        const auto nhp_pre = xav_a64_step_hp_pre(ins, al_at_c<8>(st), al_at_c<13>(st), wmask);
+        const auto [nub, num] = [&]() -> std::tuple<AlVal, AlVal> {
+          if (((wmask & int64_t{2147483647}) == int64_t{0}) ||
+            ((al_at_c<7>(st) == int64_t{0}) &&
+              al_truthy([&]() -> AlVal {
+                const auto xar_case_k = op;
+                if (al_equal(xar_case_k, al_sym("mov-rr")) || al_equal(xar_case_k, al_sym("movn")) || al_equal(xar_case_k, al_sym("movk")) || al_equal(xar_case_k, al_sym("add-i")) || al_equal(xar_case_k, al_sym("sub-i")) || al_equal(xar_case_k, al_sym("add-i12")) || al_equal(xar_case_k, al_sym("sub-i12")) || al_equal(xar_case_k, al_sym("adds-i")) || al_equal(xar_case_k, al_sym("subs-i")) || al_equal(xar_case_k, al_sym("orr-bm")) || al_equal(xar_case_k, al_sym("eor-bm")) || al_equal(xar_case_k, al_sym("sbfm")) || al_equal(xar_case_k, al_sym("neg-r")) || al_equal(xar_case_k, al_sym("mvn-r")) || al_equal(xar_case_k, al_sym("add-r")) || al_equal(xar_case_k, al_sym("sub-r")) || al_equal(xar_case_k, al_sym("orr-r")) || al_equal(xar_case_k, al_sym("eor-r")) || al_equal(xar_case_k, al_sym("and-r")) || al_equal(xar_case_k, al_sym("bic-r")) || al_equal(xar_case_k, al_sym("mul")) || al_equal(xar_case_k, al_sym("sdiv")) || al_equal(xar_case_k, al_sym("udiv")) || al_equal(xar_case_k, al_sym("csel")) || al_equal(xar_case_k, al_sym("ldur-x")) || al_equal(xar_case_k, al_sym("ldr-x")) || al_equal(xar_case_k, al_sym("ldp-off")) || al_equal(xar_case_k, al_sym("adr-lbl")) || al_equal(xar_case_k, al_sym("adr-lbl-add"))) {
+                  return true;
+                } else {
+                  return nullptr;
+                }
+              }()))) {
+            return std::make_tuple(al_at_c<6>(st), al_at_c<7>(st));
+          } else {
+            return xav_a64_step_ubnds(ins, al_at_c<6>(st), al_at_c<7>(st), wmask);
+          }
+        }();
+        const auto [ntc, nstk, nunk, nctop, nccand, ncrec] = [&]() -> std::tuple<AlVal, AlVal, AlVal, AlVal, AlVal, AlVal> {
+          if ((nsp == al_at_c<0>(st)) &&
+            al_eq(nfr, al_at_c<1>(st)) &&
+            (nfpo == al_at_c<3>(st)) &&
+            (((wmask & int64_t{2147483647}) == int64_t{0}) ||
+              ((al_len(al_at_c<14>(st)) == int64_t{0}) &&
+                (al_len(al_at_c<15>(st)) == int64_t{0}) &&
+                (al_at_c<16>(st) == int64_t{0}) &&
+                (al_at_c<17>(st) == int64_t{0}) &&
+                (al_at_c<18>(st) == int64_t{0}) &&
+                (al_at_c<19>(st) == int64_t{0}) &&
+                al_truthy([&]() -> AlVal {
+                  const auto xar_case_k = op;
+                  if (al_equal(xar_case_k, al_sym("movz")) || al_equal(xar_case_k, al_sym("movn")) || al_equal(xar_case_k, al_sym("cset")) || al_equal(xar_case_k, al_sym("movk")) || al_equal(xar_case_k, al_sym("and-bm")) || al_equal(xar_case_k, al_sym("orr-bm")) || al_equal(xar_case_k, al_sym("eor-bm")) || al_equal(xar_case_k, al_sym("ubfm")) || al_equal(xar_case_k, al_sym("sbfm")) || al_equal(xar_case_k, al_sym("neg-r")) || al_equal(xar_case_k, al_sym("mvn-r")) || al_equal(xar_case_k, al_sym("mul")) || al_equal(xar_case_k, al_sym("sdiv")) || al_equal(xar_case_k, al_sym("udiv")) || al_equal(xar_case_k, al_sym("adr-lbl")) || al_equal(xar_case_k, al_sym("adr-lbl-add"))) {
+                    return true;
+                  } else {
+                    return nullptr;
+                  }
+                }())))) {
+            return std::make_tuple(al_at_c<14>(st), al_at_c<15>(st), al_at_c<16>(st), al_at_c<17>(st), al_at_c<18>(st), al_at_c<19>(st));
+          } else {
+            return xav_a64_step_ptrs(ins, st, wmask, al_truthy(nfr), nsp, nfpo, t2_in_b);
+          }
+        }();
+        const auto nconsts0 = [&]() -> AlVal {
+          if (((wmask & int64_t{2147483647}) == int64_t{0}) ||
+            ((al_len(al_at_c<13>(st)) == int64_t{0}) &&
+              (!(al_eq(op, al_sym("movz")) ||
+                al_eq(op, al_sym("movn")) ||
+                al_eq(op, al_sym("adr-lbl")) ||
+                al_eq(op, al_sym("adr-lbl-add")))))) {
+            return al_at_c<13>(st);
+          } else {
+            return xav_a64_step_consts(
+              ins,
+              al_at_c<13>(st),
+              wmask,
+              fn_entries,
+              strict_p,
+              fn_name,
+              al_has(al_at_c<7>(al_at_c<9>(ctx)), fn_name),
+              al_at_c<9>(al_at_c<9>(ctx))
+            );
+          }
+        }();
+        const auto nconsts1 = al_if((!(al_has(nconsts0, int64_t{101}))), [&]() { return nconsts0; }, [&]() { return xav_a64_inval_disc_consts(nconsts0, ins, st, wmask, nsp); });
+        const auto nhp_pre = [&]() -> AlVal {
+          if ((al_len(al_at_c<8>(st)) == int64_t{0}) &&
+            (!(al_eq(op, al_sym("add-i")) ||
+              al_eq(op, al_sym("add-i12")) ||
+              al_eq(op, al_sym("add-r")) ||
+              al_eq(op, al_sym("add-ext"))))) {
+            return al_at_c<8>(st);
+          } else {
+            return xav_a64_step_hp_pre(ins, al_at_c<8>(st), al_at_c<13>(st), wmask);
+          }
+        }();
         const auto keep = (wmask ^ int64_t{2147483647});
         const auto hp_cand = al_if((!((wmask & (xav_bit(int64_t{27}) | xav_bit(int64_t{26}))) == int64_t{0})), [&]() { return int64_t{0}; }, [&]() { return (al_at_c<9>(st) & keep); });
-        const auto f0 = (al_at_c<20>(st) & al_if((al_eq(op, al_sym("bl")) || al_eq(op, al_sym("blr")) || xav_a64_top_store_p(ins, st)), [&]() { return (int64_t{9} ^ int64_t{63}); }, [&]() { return (int64_t{1} ^ int64_t{63}); }));
-        const auto f1 = al_if((al_eq(op, al_sym("bl")) && al_equal(xav_i1(ins), "rt_alloc")), [&]() { return (f0 | int64_t{1}); }, [&]() { return f0; });
-        const auto [clo_m, clofn_m, nelig] = xav_a64_step_clo(ins, st, wmask, nconsts);
-        const auto [neslots, ntcf] = xav_a64_step_words(ins, st, nsp);
-        const auto [f2, nx9s] = xav_a64_step_x9_save(ins, st, wmask, nsp, f1);
-        return std::make_tuple(true, xav_a64_step_post(
-          ins,
-          st,
-          xav_a64_mk_st(
-            nsp,
-            nfr,
-            nfps,
-            nfpo,
-            ndirty,
-            nsaves,
-            nub,
-            num,
-            nhp_pre,
-            hp_cand,
-            nhp_rem,
-            clo_m,
-            clofn_m,
-            nconsts,
-            ntc,
-            nstk,
-            nunk,
-            nctop,
-            nccand,
-            ncrec,
-            f2,
-            nx9s,
-            nelig,
-            neslots,
-            ntcf,
-            xav_a64_step_sa(ins, st, wmask),
-            al_at_c<26>(st),
-            xav_a64_step_ftop(ins, st, wmask),
-            xav_a64_step_fsa(ins, st),
-            xav_a64_step_fuel(ins, st, wmask),
-            xav_a64_step_env(ins, st, wmask, clofn_m),
-            al_at_c<31>(st)
-          )
-        ), "");
+        const auto f0 = (al_at_c<20>(st) & [&]() -> AlVal {
+          if (al_truthy(is_call) ||
+            ((al_eq(op, al_sym("str-x")) ||
+                al_eq(op, al_sym("stur-x")) ||
+                al_eq(op, al_sym("stp-off")) ||
+                al_eq(op, al_sym("stp-pre"))) &&
+              xav_a64_top_store_p(ins, st))) {
+            return (int64_t{9} ^ int64_t{67108863});
+          } else {
+            return (int64_t{1} ^ int64_t{67108863});
+          }
+        }());
+        const auto f0b = al_if((al_eq(op, al_sym("bl")) && al_equal(xav_i1(ins), "rt_alloc")), [&]() { return (f0 | int64_t{1}); }, [&]() { return f0; });
+        const auto f1 = al_if(al_truthy(xav_a64_mv_flags_active_p(op, ins, f0b, is_call, ctx)), [&]() { return xav_a64_step_mv_flags(ins, st, f0b, wmask, al_at_c<4>(ctx), al_at_c<2>(ctx)); }, [&]() { return f0b; });
+        const auto ncd = [&]() -> AlVal {
+          if (al_truthy(is_call)) {
+            return xav_a64_step_cd(ins, st, wmask, al_at_c<1>(ctx));
+          } else if ((al_at_c<33>(st) == int64_t{0}) || ((wmask & int64_t{2147483647}) == int64_t{0})) {
+            return al_at_c<33>(st);
+          } else {
+            return xav_a64_step_cd(ins, st, wmask, al_at_c<1>(ctx));
+          }
+        }();
+        const auto nus = al_if((al_is_null(al_at_c<32>(st)) && (nsp == al_at_c<0>(st))), [&]() { return nullptr; }, [&]() { return xav_a64_step_us(ins, st, nsp); });
+        const auto [clo_m, clofn_m, nelig] = [&]() -> std::tuple<AlVal, AlVal, AlVal> {
+          if ((wmask & int64_t{2147483647}) == int64_t{0}) {
+            return std::make_tuple(al_at_c<11>(st), al_at_c<12>(st), al_at_c<22>(st));
+          } else if (al_truthy(pure_alu)) {
+            return std::make_tuple((al_at_c<11>(st) & keep), (al_at_c<12>(st) & keep), (al_at_c<22>(st) & keep));
+          } else {
+            return xav_a64_step_clo(ins, st, wmask, nconsts1);
+          }
+        }();
+        const auto csa = al_if(al_truthy(is_call), [&]() { return xav_a64_call_sa_pack(ins, st, ctx); }, [&]() { return int64_t{0}; });
+        const auto [neslots, ntcf] = [&]() -> std::tuple<AlVal, AlVal> {
+          if (al_truthy(nonst_gpr) && (nsp == al_at_c<0>(st))) {
+            return std::make_tuple(al_at_c<23>(st), al_at_c<24>(st));
+          } else {
+            return xav_a64_step_words(ins, st, nsp, csa, al_at_c<8>(al_at_c<9>(ctx)));
+          }
+        }();
+        const auto [f2, nx9s] = [&]() -> std::tuple<AlVal, AlVal> {
+          if ((al_at_c<21>(st) >= int64_t{0}) &&
+            ((wmask & int64_t{512}) == int64_t{0}) &&
+            (!(al_eq(op, al_sym("stp-pre"))))) {
+            return std::make_tuple(f1, al_at_c<21>(st));
+          } else {
+            return xav_a64_step_x9_save(ins, st, wmask, nsp, f1);
+          }
+        }();
+        const auto f2b = al_if(al_truthy(is_call), [&]() { return ((f2 & (int64_t{33554432} ^ int64_t{67108863})) | ((!((csa & int64_t{2199023255552LL}) == int64_t{0})) ? int64_t{33554432} : int64_t{0})); }, [&]() { return f2; });
+        const auto nconsts = [&]() -> AlVal {
+          const auto nc1 = al_if(((!al_truthy(nonst_gpr)) && al_has(nconsts1, int64_t{4000})), [&]() { return xav_a64_consts_slot_inval(nconsts1, ins, st); }, [&]() { return nconsts1; });
+          const auto xar_case_k = op;
+          if (al_equal(xar_case_k, al_sym("bl")) || al_equal(xar_case_k, al_sym("cset")) || al_equal(xar_case_k, al_sym("stur-x")) || al_equal(xar_case_k, al_sym("str-x")) || al_equal(xar_case_k, al_sym("stp-off")) || al_equal(xar_case_k, al_sym("ldur-x")) || al_equal(xar_case_k, al_sym("ldr-x")) || al_equal(xar_case_k, al_sym("ldp-off")) || al_equal(xar_case_k, al_sym("adr-lbl-add"))) {
+            return xav_a64_step_consts_extra(op, ins, st, ctx, csa, nc1, idx);
+          } else {
+            return nc1;
+          }
+        }();
+        const auto sa_zero = ((al_at_c<25>(st) == int64_t{0}) && (csa == int64_t{0}) && (al_at_c<28>(st) == int64_t{0}));
+        const auto lw = [&]() -> AlVal {
+          if (al_truthy(sa_zero) &&
+            (!al_truthy(pure_alu)) &&
+            (!(al_eq(op, al_sym("mov-rr")))) &&
+            (!(al_eq(op, al_sym("add-i"))))) {
+            return xav_a64_load_width(op);
+          } else {
+            return int64_t{0};
+          }
+        }();
+        const auto nsa = [&]() -> AlVal {
+          if (w30 == int64_t{0}) {
+            return al_at_c<25>(st);
+          } else if (al_truthy(sa_zero) &&
+            (lw == int64_t{0}) &&
+            (!(al_eq(op, al_sym("adr-lbl")))) &&
+            (!(al_eq(op, al_sym("adr-lbl-add"))))) {
+            return int64_t{0};
+          } else {
+            return xav_a64_step_sa(
+              ins,
+              st,
+              wmask,
+              csa,
+              ((al_eq(op, al_sym("ldr-rb")) ||
+                  al_eq(op, al_sym("ldr-rx")) ||
+                  al_eq(op, al_sym("ldr-rw")) ||
+                  al_eq(op, al_sym("ldr-rh"))) &&
+                al_truthy(xav_a64_ro_load_ok_p(
+                  ins,
+                  al_map_get_or(al_at_c<13>(st), xav_i2(ins), int64_t{0}),
+                  al_at_c<6>(st),
+                  al_at_c<7>(st)
+                )))
+            );
+          }
+        }();
+        const auto nfsa = al_if((al_truthy(sa_zero) && ((!(w30 == int64_t{0})) || (lw == int64_t{0}))), [&]() { return int64_t{0}; }, [&]() { return xav_a64_step_fsa(ins, st, csa); });
+        const auto nst0 = xav_a64_mk_st(
+          nsp,
+          nfr,
+          nfps,
+          nfpo,
+          ndirty,
+          nsaves,
+          nub,
+          num,
+          nhp_pre,
+          hp_cand,
+          nhp_rem,
+          clo_m,
+          clofn_m,
+          nconsts,
+          ntc,
+          nstk,
+          nunk,
+          nctop,
+          nccand,
+          ncrec,
+          f2b,
+          nx9s,
+          al_if((ncd == int64_t{0}), [&]() { return nelig; }, [&]() { return (nelig & (ncd ^ int64_t{2147483647})); }),
+          neslots,
+          ntcf,
+          nsa,
+          al_at_c<26>(st),
+          [&]() -> AlVal {
+            if ((al_at_c<27>(st) == int64_t{0}) &&
+              (!(al_eq(op, al_sym("ldr-x")))) &&
+              (!(al_eq(op, al_sym("ldur-x"))))) {
+              return int64_t{0};
+            } else {
+              return xav_a64_step_ftop(ins, st, wmask);
+            }
+          }(),
+          nfsa,
+          [&]() -> AlVal {
+            if ((al_at_c<29>(st) == int64_t{0}) &&
+              (!(al_eq(op, al_sym("ldr-x")))) &&
+              (!(al_eq(op, al_sym("ldur-x"))))) {
+              return int64_t{0};
+            } else {
+              return xav_a64_step_fuel(ins, st, wmask);
+            }
+          }(),
+          [&]() -> AlVal {
+            if ((al_at_c<30>(st) == int64_t{0}) &&
+              (!(al_eq(op, al_sym("mov-rr")))) &&
+              (!(al_eq(op, al_sym("ldur-x"))))) {
+              return int64_t{0};
+            } else {
+              return xav_a64_step_env(ins, st, wmask, clofn_m);
+            }
+          }(),
+          al_at_c<31>(st),
+          nus,
+          ncd
+        );
+        return std::make_tuple(true, [&]() -> AlVal {
+          if ((al_at_c<31>(st) == int64_t{0}) &&
+            ((al_truthy(nonst_gpr) &&
+                ((al_len(al_at_c<23>(st)) == int64_t{0}) ||
+                  (!(al_eq(op, al_sym("ldr-x")) || al_eq(op, al_sym("ldur-x")))))) ||
+              (!(al_truthy(is_call) ||
+                al_eq(op, al_sym("str-x")) ||
+                al_eq(op, al_sym("stur-x")) ||
+                al_eq(op, al_sym("stp-off")) ||
+                al_eq(op, al_sym("stp-pre")) ||
+                ((al_eq(op, al_sym("ldr-x")) || al_eq(op, al_sym("ldur-x"))) &&
+                  (al_len(al_at_c<23>(st)) > int64_t{0})))))) {
+            return nst0;
+          } else {
+            return xav_a64_step_post(ins, st, nst0, al_at_c<7>(ctx));
+          }
+        }(), "");
       }
     }
   }
@@ -4345,7 +4290,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
   }
 }
 
-/// Clone an AArch64 32-slot abstract state vector for an edge refinement.
+/// Clone an AArch64 34-slot abstract state vector for an edge refinement.
 // local
 [[nodiscard]] std::vector<AlVal> xav_a64_st_clone(std::vector<AlVal> st) {
   return std::vector<AlVal>{
@@ -4381,15 +4326,58 @@ inline std::string al_read_file(const std::string&) { return {}; }
     al_at_c<29>(st),
     al_at_c<30>(st),
     al_at_c<31>(st),
+    al_at_c<32>(st),
+    al_at_c<33>(st),
   };
+}
+
+/// Apply `(r < u)` to `st`, also tightening `sr` to `u - c` when `imap[i0 - 2]` is `(add-i r sr c)` on non-wrapping `sr`.
+// local
+[[nodiscard]] std::vector<AlVal> xav_a64_st_with_ubnd_add(std::vector<AlVal> st, std::vector<AlVal> imap, int64_t s, int64_t i0, int64_t r, int64_t u) {
+  const auto st1 = xav_a64_st_with_ubnd(st, r, u);
+  if (i0 < al_fx_add(s, int64_t{2})) {
+    return st1;
+  } else {
+    const auto p2 = al_at(imap, al_fx_sub(i0, int64_t{2}));
+    if (al_eq(al_head(p2), al_sym("add-i")) &&
+      al_equal(xav_i1(p2), r) &&
+      al_truthy(fixnump(xav_i2(p2))) &&
+      (xav_i2(p2) >= int64_t{0}) &&
+      (xav_i2(p2) < int64_t{30}) &&
+      (!(xav_i2(p2) == r)) &&
+      al_truthy(fixnump(xav_i3(p2))) &&
+      (xav_i3(p2) >= int64_t{1}) &&
+      (xav_i3(p2) < u) &&
+      (!((al_at_c<7>(st) & xav_bit(xav_i2(p2))) == int64_t{0}))) {
+      return xav_a64_st_with_ubnd(st1, xav_i2(p2), al_fx_sub(u, xav_i3(p2)));
+    } else {
+      return st1;
+    }
+  }
 }
 
 /// Apply an unsigned upper-bound refinement `(r < u)` onto an AArch64 abstract state.
 // local
 [[nodiscard]] std::vector<AlVal> xav_a64_st_with_ubnd(std::vector<AlVal> st, int64_t r, int64_t u) {
   const auto [nu, nm] = xav_a64_ubnd_tighten(al_at_c<6>(st), al_at_c<7>(st), r, u);
-  const auto nv = xav_a64_st_clone(st);
-  return al_put(al_put(nv, int64_t{6}, nu), int64_t{7}, nm);
+  return al_put(al_put(xav_a64_st_clone(st), int64_t{6}, nu), int64_t{7}, nm);
+}
+
+/// `st` with the static-label taint (both `sa-m` halves) of `r` dropped: used only on edges that prove `r` equals a
+/// small constant (`cbz` taken, `cmp-i r k` + `eq` taken / `ne` fallthrough), never on range bounds, since a value in
+/// `[0, 4096)` may still carry bits of a label address (e.g. its low 12 bits).
+// local
+[[nodiscard]] std::vector<AlVal> xav_a64_st_drop_sa(std::vector<AlVal> st, int64_t r) {
+  const auto sa = al_at_c<25>(st);
+  if ((!(sa == int64_t{0})) &&
+    (r >= int64_t{0}) &&
+    (r < int64_t{30}) &&
+    (!((((sa & int64_t{1073741823}) | al_shr(sa, int64_t{30})) & xav_bit(r)) == int64_t{0}))) {
+    const auto k = (xav_bit(r) ^ int64_t{1073741823});
+    return al_put(xav_a64_st_clone(st), int64_t{25}, ((sa & k) | al_shl((al_shr(sa, int64_t{30}) & k), int64_t{30})));
+  } else {
+    return st;
+  }
 }
 
 /// Set bit `bit` on slot `slot` of an AArch64 abstract state (for `hp-cand`, `clo-m`, `flags` edge refinements).
@@ -4428,10 +4416,38 @@ inline std::string al_read_file(const std::string&) { return {}; }
   const auto op0 = al_head(ins0);
   if (al_eq(op0, al_sym("cbz"))) {
     const auto r = xav_i1(ins0);
-    const auto st_t0 = xav_a64_st_with_ubnd(st, r, int64_t{1});
+    const auto st_t0 = xav_a64_st_drop_sa(xav_a64_st_with_ubnd(st, r, int64_t{1}), r);
     const auto st_t = al_if(((r < int64_t{31}) && (!((al_at_c<27>(st) & xav_bit(r)) == int64_t{0}))), [&]() { return al_put(st_t0, int64_t{20}, (al_at_c<20>(st_t0) | int64_t{8})); }, [&]() { return st_t0; });
     const auto is_catch = ((r == int64_t{9}) && (!((al_at_c<17>(st) & xav_bit(int64_t{9})) == int64_t{0})));
-    const auto st_f = al_if(al_truthy(is_catch), [&]() { return xav_a64_st_set_bit(st, int64_t{20}, int64_t{2}); }, [&]() { return st; });
+    const auto st_f0 = al_if(al_truthy(is_catch), [&]() { return xav_a64_st_set_bit(st, int64_t{20}, int64_t{2}); }, [&]() { return st; });
+    const auto wr = [&]() -> AlVal {
+      if ((r == int64_t{0}) &&
+        (i0 >= al_fx_add(s, int64_t{2})) &&
+        al_eq(al_head(al_at(imap, al_fx_sub(i0, int64_t{1}))), al_sym("bl"))) {
+        return xav_a64_sa_bl_wr_reg(
+          xav_i1(al_at(imap, al_fx_sub(i0, int64_t{1}))),
+          imap,
+          s,
+          al_fx_sub(i0, int64_t{1})
+        );
+      } else {
+        return int64_t{31};
+      }
+    }();
+    const auto st_f1 = al_if((wr < int64_t{31}), [&]() { return xav_a64_st_drop_sa(st_f0, wr); }, [&]() { return st_f0; });
+    const auto st_f = [&]() -> AlVal {
+      if (al_has(al_at_c<13>(st), int64_t{5030}) &&
+        al_has(al_at_c<13>(st), al_fx_add(int64_t{5000}, r))) {
+        const auto pv = al_get(al_at_c<13>(st), al_fx_add(int64_t{5000}, r));
+        return xav_a64_st_with_ubnd(
+          st_f1,
+          (al_shr(pv, int64_t{12}) & int64_t{31}),
+          (pv & int64_t{4095})
+        );
+      } else {
+        return st_f1;
+      }
+    }();
     return std::make_tuple(st_t, st_f);
   } else if (al_eq(op0, al_sym("bcond"))) {
     const auto cc = xav_i1(ins0);
@@ -4462,18 +4478,43 @@ inline std::string al_read_file(const std::string&) { return {}; }
           }
         }();
         if ((al_equal(cc, "cs") || al_equal(cc, "hs") || al_equal(cc, "ae")) && (k >= int64_t{1})) {
-          return std::make_tuple(st, xav_a64_st_with_ubnd(st, r, k));
+          return std::make_tuple(st, xav_a64_st_with_ubnd_add(st, imap, s, i0, r, k));
         } else if (al_equal(cc, "hi") || al_equal(cc, "a")) {
-          return std::make_tuple(st, xav_a64_st_with_ubnd(st, r, al_fx_add(k, int64_t{1})));
+          return std::make_tuple(st, xav_a64_st_with_ubnd_add(st, imap, s, i0, r, al_fx_add(k, int64_t{1})));
         } else if ((al_equal(cc, "cc") || al_equal(cc, "lo") || al_equal(cc, "b")) && (k >= int64_t{1})) {
-          return std::make_tuple(xav_a64_st_with_ubnd(st, r, k), st);
+          return std::make_tuple(xav_a64_st_with_ubnd_add(st, imap, s, i0, r, k), st);
         } else if (al_equal(cc, "ls") || al_equal(cc, "be")) {
-          return std::make_tuple(xav_a64_st_with_ubnd(st, r, al_fx_add(k, int64_t{1})), st);
+          return std::make_tuple(xav_a64_st_with_ubnd_add(st, imap, s, i0, r, al_fx_add(k, int64_t{1})), st);
         } else if (al_equal(cc, "eq") || al_equal(cc, "e")) {
-          const auto st_t1 = xav_a64_st_with_ubnd(st, r, al_fx_add(k, int64_t{1}));
+          const auto st_t1 = [&]() -> AlVal {
+            if ((k >= int64_t{0}) && (k < int64_t{4096})) {
+              return xav_a64_st_drop_slot_from_ld(
+                xav_a64_st_drop_sa(xav_a64_st_with_ubnd(st, r, al_fx_add(k, int64_t{1})), r),
+                imap,
+                al_fx_sub(i0, int64_t{2}),
+                r,
+                true
+              );
+            } else {
+              return xav_a64_st_with_ubnd(st, r, al_fx_add(k, int64_t{1}));
+            }
+          }();
           return std::make_tuple(al_if((clo_src >= int64_t{0}), [&]() { return xav_a64_st_set_bit(st_t1, int64_t{11}, xav_bit(clo_src)); }, [&]() { return st_t1; }), st);
-        } else if (al_equal(cc, "ne") && (clo_src >= int64_t{0})) {
-          return std::make_tuple(st, xav_a64_st_set_bit(st, int64_t{11}, xav_bit(clo_src)));
+        } else if (al_equal(cc, "ne")) {
+          const auto st_f0 = [&]() -> AlVal {
+            if ((k >= int64_t{0}) && (k < int64_t{4096})) {
+              return xav_a64_st_drop_slot_from_ld(
+                xav_a64_st_drop_sa(st, r),
+                imap,
+                al_fx_sub(i0, int64_t{2}),
+                r,
+                true
+              );
+            } else {
+              return st;
+            }
+          }();
+          return std::make_tuple(st, al_if((clo_src >= int64_t{0}), [&]() { return xav_a64_st_set_bit(st_f0, int64_t{11}, xav_bit(clo_src)); }, [&]() { return st_f0; }));
         } else {
           return std::make_tuple(st, st);
         }
@@ -4804,7 +4845,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
           int64_t{0},
           int64_t{0},
           int64_t{0},
-          int64_t{0},
+          int64_t{31744},
           int64_t{0},
           xav_a64_hdl_elig_m(st, trap_p),
           al_if((al_len(al_at_c<23>(st)) == int64_t{0}), [&]() { return al_at_c<23>(st); }, [&]() { return xav_a64_del_below(al_at_c<23>(st), hsp); }),
@@ -4815,7 +4856,9 @@ inline std::string al_read_file(const std::string&) { return {}; }
           al_at_c<28>(st),
           int64_t{0},
           int64_t{0},
-          xav_a64_hdl_hdlv(st)
+          xav_a64_hdl_hdlv(st),
+          xav_us_drop_below(al_at_c<32>(st), hsp),
+          (al_at_c<33>(st) & (trap_p ? int64_t{2415918849LL} : int64_t{2415918848LL}))
         )),
       }, "");
     }
@@ -4874,23 +4917,45 @@ inline std::string al_read_file(const std::string&) { return {}; }
 // local
 [[nodiscard]] std::vector<AlVal> xav_a64_top_store_clear(std::vector<AlVal> nst) {
   const auto n2 = xav_a64_st_clone(nst);
-  return al_put(al_put(al_put(al_put(al_put(n2, int64_t{16}, (al_at_c<16>(nst) | (al_at_c<18>(nst) | al_at_c<19>(nst)))), int64_t{18}, int64_t{0}), int64_t{19}, int64_t{0}), int64_t{27}, int64_t{0}), int64_t{20}, (al_at_c<20>(nst) & (int64_t{8} ^ int64_t{63})));
+  return al_put(al_put(al_put(al_put(al_put(n2, int64_t{16}, (al_at_c<16>(nst) | (al_at_c<18>(nst) | al_at_c<19>(nst)))), int64_t{18}, int64_t{0}), int64_t{19}, int64_t{0}), int64_t{27}, int64_t{0}), int64_t{20}, (al_at_c<20>(nst) & (int64_t{8} ^ int64_t{67108863})));
 }
 
 /// True when `ins` stores to the catch top word [x28 + 208] (directly or through an exact TC pointer).
 // local
 [[nodiscard]] bool xav_a64_top_store_p(std::vector<AlVal> ins, std::vector<AlVal> st) {
-  const auto [is_st, base, lo, hi] = xav_a64_store_span(ins);
-  return (al_truthy(is_st) &&
-    al_truthy([&]() -> AlVal {
-      const auto [is_tc, toff] = xav_a64_tc_base_off(base, al_at_c<14>(st));
-      return al_and(
-        is_tc,
-        [&]() -> AlVal {
-          return ((al_fx_add(toff, lo) < int64_t{216}) && (al_fx_add(toff, hi) > int64_t{208}));
-        }
-      );
-    }()));
+  const auto op = al_head(ins);
+  if (al_eq(op, al_sym("str-x")) ||
+    al_eq(op, al_sym("stur-x")) ||
+    al_eq(op, al_sym("stp-off")) ||
+    al_eq(op, al_sym("stp-pre")) ||
+    al_eq(op, al_sym("str-w")) ||
+    al_eq(op, al_sym("stur-w")) ||
+    al_eq(op, al_sym("str-h")) ||
+    al_eq(op, al_sym("stur-h")) ||
+    al_eq(op, al_sym("str-b")) ||
+    al_eq(op, al_sym("stur-b")) ||
+    al_eq(op, al_sym("str-d")) ||
+    al_eq(op, al_sym("stur-d")) ||
+    al_eq(op, al_sym("str-s")) ||
+    al_eq(op, al_sym("stur-s")) ||
+    al_eq(op, al_sym("str-q")) ||
+    al_eq(op, al_sym("stur-q")) ||
+    al_eq(op, al_sym("stp-d-off")) ||
+    al_eq(op, al_sym("stp-q-off"))) {
+    const auto [is_st, base, lo, hi] = xav_a64_store_span(ins);
+    return (al_truthy(is_st) &&
+      al_truthy([&]() -> AlVal {
+        const auto [is_tc, toff] = xav_a64_tc_base_off(base, al_at_c<14>(st));
+        return al_and(
+          is_tc,
+          [&]() -> AlVal {
+            return ((al_fx_add(toff, lo) < int64_t{216}) && (al_fx_add(toff, hi) > int64_t{208}));
+          }
+        );
+      }()));
+  } else {
+    return false;
+  }
 }
 
 /// Return the unwind edges of a block terminator that is a potential throw (a direct or conditional branch to a
@@ -4921,50 +4986,107 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// extra edges lead from potential throw points to the function's own catch handlers and `dead` marks a block cut short
 /// by a call to a noreturn trap / unwind label (xav-a64-trap-lbl-p), whose fallthrough never executes.
 // local
-[[nodiscard]] std::tuple<bool, std::vector<AlVal>, std::string, std::vector<AlVal>, bool> xav_a64_step_blk_body(std::vector<AlVal> imap, int64_t s, int64_t i, int64_t lim, std::vector<AlVal> st, XaiStrSet fn_entries, XaiStrSet local_lbls, XaiStrIntMap l2b, bool strict_p, std::string fn_name, std::vector<AlVal> acc, int64_t t2_in_b) {
+[[nodiscard]] std::tuple<bool, std::vector<AlVal>, std::string, std::vector<AlVal>, bool> xav_a64_step_blk_body(std::vector<AlVal> imap, int64_t s, int64_t i, int64_t lim, std::vector<AlVal> st, XaiStrSet fn_entries, XaiStrSet local_lbls, XaiStrIntMap l2b, bool strict_p, std::string fn_name, std::vector<AlVal> acc, int64_t t2_in_b, std::vector<AlVal> ctx) {
   if (i >= lim) {
     return std::make_tuple(true, st, "", acc, false);
   } else {
     const auto ins = al_at(imap, i);
-    const auto next_brk = ((al_fx_add(i, int64_t{1}) < al_len(imap)) &&
-      al_equal(al_at(imap, al_fx_add(i, int64_t{1})), sexp(al_sym("brk"), int64_t{0})));
-    const auto k = xav_a64_catch_enter_k(imap, s, lim, i);
-    const auto [ok, nst, err] = xav_a64_step_inst(
-      ins,
-      st,
-      fn_entries,
-      local_lbls,
-      strict_p,
-      fn_name,
-      i,
-      al_truthy(next_brk),
-      (k >= int64_t{0}),
-      t2_in_b
-    );
-    if ((!al_truthy(ok)) || (!(al_equal(xav_a64_fuel_tick_err(imap, s, i, st, fn_name), "")))) {
-      return std::make_tuple(false, st, ((!al_truthy(ok)) ? al_str(err) : al_str(xav_a64_fuel_tick_err(imap, s, i, st, fn_name))), acc, false);
+    const auto op = al_head(ins);
+    if (al_truthy([&]() -> AlVal {
+        const auto xar_case_k = op;
+        if (al_equal(xar_case_k, al_sym("lbl")) || al_equal(xar_case_k, al_sym("nop")) || al_equal(xar_case_k, al_sym("align32")) || al_equal(xar_case_k, al_sym("cmp-i")) || al_equal(xar_case_k, al_sym("cmp-r")) || al_equal(xar_case_k, al_sym("cmp-r-lsl")) || al_equal(xar_case_k, al_sym("tst-bm")) || al_equal(xar_case_k, al_sym("tst-r")) || al_equal(xar_case_k, al_sym("ccmp-i")) || al_equal(xar_case_k, al_sym("cmp-sp")) || al_equal(xar_case_k, al_sym("fcmp-d")) || al_equal(xar_case_k, al_sym("fcmp-s")) || al_equal(xar_case_k, al_sym("cmn-i")) || al_equal(xar_case_k, al_sym("cmn-r"))) {
+          return true;
+        } else {
+          return nullptr;
+        }
+      }()) &&
+      ((al_at_c<20>(st) & int64_t{65537}) == int64_t{0}) &&
+      (al_at_c<31>(st) == int64_t{0}) &&
+      ((!al_truthy(al_at_c<8>(ctx))) ||
+        ((al_shr(al_at_c<20>(st), int64_t{10}) & int64_t{31}) >= int64_t{30}))) {
+      return xav_a64_step_blk_body(
+        imap,
+        s,
+        al_fx_add(i, int64_t{1}),
+        lim,
+        st,
+        fn_entries,
+        local_lbls,
+        l2b,
+        strict_p,
+        fn_name,
+        acc,
+        t2_in_b,
+        ctx
+      );
     } else {
-      const auto [okc, nst2, errc, edges] = xav_a64_catch_step(ins, st, nst, imap, s, lim, k, i, l2b, fn_name);
-      const auto acc1 = al_if(al_is_null(edges), [&]() { return acc; }, [&]() { return al_append(edges, acc); });
-      if (!al_truthy(okc)) {
-        return std::make_tuple(false, st, errc, acc, false);
-      } else if (al_eq(al_head(ins), al_sym("bl")) && xav_a64_trap_lbl_p(xav_i1(ins))) {
-        return std::make_tuple(true, nst2, "", acc1, true);
-      } else {
+      const auto next_brk = (al_eq(op, al_sym("bl")) &&
+        (al_fx_add(i, int64_t{1}) < al_len(imap)) &&
+        al_equal(al_at(imap, al_fx_add(i, int64_t{1})), sexp(al_sym("brk"), int64_t{0})));
+      const auto k = al_if((al_eq(op, al_sym("str-x")) || al_eq(op, al_sym("stp-off"))), [&]() { return xav_a64_catch_enter_k(imap, s, lim, i); }, [&]() { return int64_t{-1}; });
+      const auto [ok, nst, err] = xav_a64_step_inst(
+        ins,
+        st,
+        fn_entries,
+        local_lbls,
+        strict_p,
+        fn_name,
+        i,
+        al_truthy(next_brk),
+        (k >= int64_t{0}),
+        t2_in_b,
+        ctx
+      );
+      const auto fe = al_if((al_truthy(ok) && (al_eq(op, al_sym("str-x")) || al_eq(op, al_sym("stur-x")))), [&]() { return xav_a64_fuel_tick_err(imap, s, i, st, fn_name); }, [&]() { return ""; });
+      if ((!al_truthy(ok)) || (!(al_equal(fe, "")))) {
+        return std::make_tuple(false, st, ((!al_truthy(ok)) ? al_str(err) : al_str(fe)), acc, false);
+      } else if (!(al_truthy([&]() -> AlVal {
+        const auto xar_case_k = op;
+        if (al_equal(xar_case_k, al_sym("bl")) || al_equal(xar_case_k, al_sym("blr")) || al_equal(xar_case_k, al_sym("str-x")) || al_equal(xar_case_k, al_sym("stur-x")) || al_equal(xar_case_k, al_sym("stp-off")) || al_equal(xar_case_k, al_sym("stp-pre")) || al_equal(xar_case_k, al_sym("str-w")) || al_equal(xar_case_k, al_sym("stur-w")) || al_equal(xar_case_k, al_sym("str-h")) || al_equal(xar_case_k, al_sym("stur-h")) || al_equal(xar_case_k, al_sym("str-b")) || al_equal(xar_case_k, al_sym("stur-b")) || al_equal(xar_case_k, al_sym("str-d")) || al_equal(xar_case_k, al_sym("stur-d")) || al_equal(xar_case_k, al_sym("str-s")) || al_equal(xar_case_k, al_sym("stur-s")) || al_equal(xar_case_k, al_sym("str-q")) || al_equal(xar_case_k, al_sym("stur-q")) || al_equal(xar_case_k, al_sym("stp-d-off")) || al_equal(xar_case_k, al_sym("stp-q-off"))) {
+          return true;
+        } else {
+          return nullptr;
+        }
+      }()))) {
         return xav_a64_step_blk_body(
           imap,
           s,
           al_fx_add(i, int64_t{1}),
           lim,
-          nst2,
+          nst,
           fn_entries,
           local_lbls,
           l2b,
           strict_p,
           fn_name,
-          acc1,
-          t2_in_b
+          acc,
+          t2_in_b,
+          ctx
         );
+      } else {
+        const auto [okc, nst2, errc, edges] = xav_a64_catch_step(ins, st, nst, imap, s, lim, k, i, l2b, fn_name);
+        const auto acc1 = al_if(al_is_null(edges), [&]() { return acc; }, [&]() { return al_append(edges, acc); });
+        if (!al_truthy(okc)) {
+          return std::make_tuple(false, st, errc, acc, false);
+        } else if (al_eq(op, al_sym("bl")) && xav_a64_trap_lbl_p(xav_i1(ins))) {
+          return std::make_tuple(true, nst2, "", acc1, true);
+        } else {
+          return xav_a64_step_blk_body(
+            imap,
+            s,
+            al_fx_add(i, int64_t{1}),
+            lim,
+            nst2,
+            fn_entries,
+            local_lbls,
+            l2b,
+            strict_p,
+            fn_name,
+            acc1,
+            t2_in_b,
+            ctx
+          );
+        }
       }
     }
   }
@@ -4972,13 +5094,13 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 /// Validate a block terminator and return its outgoing `(dst-blk . dst-st)` edge list.
 // local
-[[nodiscard]] std::tuple<bool, std::vector<AlVal>, std::string> xav_a64_step_term(std::vector<AlVal> imap, int64_t b, int64_t nb, int64_t s, int64_t e, std::vector<AlVal> st, XaiStrIntMap l2b, std::unordered_map<std::string, std::vector<AlVal>> jtbl_m, XaiStrSet fn_entries, bool strict_p, std::string fn_name) {
+[[nodiscard]] std::tuple<bool, std::vector<AlVal>, std::string> xav_a64_step_term(std::vector<AlVal> imap, int64_t b, int64_t nb, int64_t s, int64_t e, std::vector<AlVal> st, XaiStrIntMap l2b, std::unordered_map<std::string, std::vector<AlVal>> jtbl_m, XaiStrSet fn_entries, bool strict_p, std::string fn_name, std::vector<AlVal> ctx) {
   const auto i0 = al_fx_sub(e, int64_t{1});
   const auto ins0 = al_at(imap, i0);
   const auto op0 = al_head(ins0);
   const auto xar_case_k = op0;
   if (al_equal(xar_case_k, al_sym("ret"))) {
-    const auto ee = xav_a64_check_exit(st, fn_name, i0, "ret");
+    const auto ee = xav_a64_check_exit(st, fn_name, i0, "ret", al_at_c<6>(ctx));
     if (al_equal(ee, "")) {
       return std::make_tuple(true, {}, "");
     } else {
@@ -4995,20 +5117,37 @@ inline std::string al_read_file(const std::string&) { return {}; }
       return std::make_tuple(false, {}, al_cat(fn_name, "@", al_str(i0), ": branch to undefined local label: ", al_str(tgt)));
     } else {
       const auto pe = xav_a64_target_policy_err(tgt, fn_entries, strict_p, fn_name, i0);
-      const auto se = xav_a64_sink_err(tgt, st, fn_entries, fn_name, i0);
+      const auto ee = [&]() -> AlVal {
+        if (xav_a64_trap_lbl_p(tgt)) {
+          return "";
+        } else {
+          return xav_a64_check_exit(
+            st,
+            fn_name,
+            i0,
+            al_cat("tail branch to ", al_str(tgt)),
+            al_at_c<6>(ctx)
+          );
+        }
+      }();
+      const auto se = xav_a64_sink_err(tgt, st, fn_entries, ctx, fn_name, i0);
+      const auto re = xav_a64_rmv_tail_err(tgt, al_at_c<1>(ctx), al_at_c<6>(ctx), fn_name, i0);
       if (!(al_equal(pe, ""))) {
         return std::make_tuple(false, {}, pe);
+      } else if ((!(al_equal(ee, ""))) &&
+        (!(al_truthy(xav_str_starts_with_p(tgt, "rt_")))) &&
+        (!(al_truthy(xav_a64_env_fn_p(tgt, fn_entries))))) {
+        return std::make_tuple(false, {}, ee);
       } else if (!(al_equal(se, ""))) {
         return std::make_tuple(false, {}, se);
       } else if (xav_a64_trap_lbl_p(tgt)) {
         return std::make_tuple(true, {}, "");
+      } else if (!(al_equal(ee, ""))) {
+        return std::make_tuple(false, {}, ee);
+      } else if (!(al_equal(re, ""))) {
+        return std::make_tuple(false, {}, re);
       } else {
-        const auto ee = xav_a64_check_exit(st, fn_name, i0, al_cat("tail branch to ", al_str(tgt)));
-        if (al_equal(ee, "")) {
-          return std::make_tuple(true, {}, "");
-        } else {
-          return std::make_tuple(false, {}, ee);
-        }
+        return std::make_tuple(true, {}, "");
       }
     }
   } else if (al_equal(xar_case_k, al_sym("bcond")) || al_equal(xar_case_k, al_sym("cbz")) || al_equal(xar_case_k, al_sym("cbnz")) || al_equal(xar_case_k, al_sym("tbz")) || al_equal(xar_case_k, al_sym("tbnz"))) {
@@ -5017,35 +5156,78 @@ inline std::string al_read_file(const std::string&) { return {}; }
     } else {
       const auto tgt = al_if((al_eq(op0, al_sym("tbz")) || al_eq(op0, al_sym("tbnz"))), [&]() { return xav_i3(ins0); }, [&]() { return xav_i2(ins0); });
       const auto tk = xav_lbl_key(tgt);
-      const auto [st_t, st_f] = xav_a64_refine_branch_mv(imap, s, e, st);
+      const auto [st_t, st_f] = xav_a64_refine_branch_mv(imap, s, e, st, al_at_c<9>(ctx));
       if (al_has(l2b, tk)) {
-        return std::make_tuple(true, std::vector<AlVal>{
-          al_cons(al_get(l2b, tk), st_t),
-          al_cons(al_fx_add(b, int64_t{1}), st_f),
-        }, "");
+        const auto ck = [&]() -> AlVal {
+          if (al_eq(op0, al_sym("bcond")) && (i0 >= al_fx_add(s, int64_t{1}))) {
+            const auto ins1 = al_at(imap, al_fx_sub(i0, int64_t{1}));
+            const auto cs = al_at_c<13>(st);
+            if (al_eq(al_head(ins1), al_sym("cmp-r")) &&
+              al_has(cs, xav_i1(ins1)) &&
+              al_has(cs, xav_i2(ins1)) &&
+              al_truthy(xav_a64_k48_p(al_get(cs, xav_i1(ins1)))) &&
+              al_truthy(xav_a64_k48_p(al_get(cs, xav_i2(ins1))))) {
+              const auto eqp = (al_get(cs, xav_i1(ins1)) == al_get(cs, xav_i2(ins1)));
+              const auto cc = xav_i1(ins0);
+              if ((al_equal(cc, "eq") && al_truthy(eqp)) || (al_equal(cc, "ne") && (!al_truthy(eqp)))) {
+                return int64_t{1};
+              } else if ((al_equal(cc, "eq") && (!al_truthy(eqp))) || (al_equal(cc, "ne") && al_truthy(eqp))) {
+                return int64_t{2};
+              } else {
+                return int64_t{0};
+              }
+            } else {
+              return int64_t{0};
+            }
+          } else {
+            return int64_t{0};
+          }
+        }();
+        if (ck == int64_t{1}) {
+          return std::make_tuple(true, std::vector<AlVal>{al_cons(al_get(l2b, tk), st_t)}, "");
+        } else if (ck == int64_t{2}) {
+          return std::make_tuple(true, std::vector<AlVal>{al_cons(al_fx_add(b, int64_t{1}), st_f)}, "");
+        } else {
+          return std::make_tuple(true, std::vector<AlVal>{
+            al_cons(al_get(l2b, tk), st_t),
+            al_cons(al_fx_add(b, int64_t{1}), st_f),
+          }, "");
+        }
       } else if (xav_a64_local_lbl_p(tgt)) {
         return std::make_tuple(false, {}, al_cat(fn_name, "@", al_str(i0), ": conditional branch to undefined local label: ", al_str(tgt)));
       } else {
         const auto pe = xav_a64_target_policy_err(tgt, fn_entries, strict_p, fn_name, i0);
-        const auto se = xav_a64_sink_err(tgt, st_t, fn_entries, fn_name, i0);
+        const auto ee = [&]() -> AlVal {
+          if (xav_a64_trap_lbl_p(tgt)) {
+            return "";
+          } else {
+            return xav_a64_check_exit(
+              st_t,
+              fn_name,
+              i0,
+              al_cat("conditional tail branch to ", al_str(tgt)),
+              al_at_c<6>(ctx)
+            );
+          }
+        }();
+        const auto se = xav_a64_sink_err(tgt, st_t, fn_entries, ctx, fn_name, i0);
+        const auto re = xav_a64_rmv_tail_err(tgt, al_at_c<1>(ctx), al_at_c<6>(ctx), fn_name, i0);
         if (!(al_equal(pe, ""))) {
           return std::make_tuple(false, {}, pe);
+        } else if ((!(al_equal(ee, ""))) &&
+          (!(al_truthy(xav_str_starts_with_p(tgt, "rt_")))) &&
+          (!(al_truthy(xav_a64_env_fn_p(tgt, fn_entries))))) {
+          return std::make_tuple(false, {}, ee);
         } else if (!(al_equal(se, ""))) {
           return std::make_tuple(false, {}, se);
         } else if (xav_a64_trap_lbl_p(tgt)) {
           return std::make_tuple(true, std::vector<AlVal>{al_cons(al_fx_add(b, int64_t{1}), st_f)}, "");
+        } else if (!(al_equal(ee, ""))) {
+          return std::make_tuple(false, {}, ee);
+        } else if (!(al_equal(re, ""))) {
+          return std::make_tuple(false, {}, re);
         } else {
-          const auto ee = xav_a64_check_exit(
-            st_t,
-            fn_name,
-            i0,
-            al_cat("conditional tail branch to ", al_str(tgt))
-          );
-          if (al_equal(ee, "")) {
-            return std::make_tuple(true, std::vector<AlVal>{al_cons(al_fx_add(b, int64_t{1}), st_f)}, "");
-          } else {
-            return std::make_tuple(false, {}, ee);
-          }
+          return std::make_tuple(true, std::vector<AlVal>{al_cons(al_fx_add(b, int64_t{1}), st_f)}, "");
         }
       }
     }
@@ -5074,11 +5256,22 @@ inline std::string al_read_file(const std::string&) { return {}; }
     } else if ((!((al_at_c<12>(st) & xav_bit(r)) == int64_t{0})) && (!(xav_a64_env_wr_p(st, r)))) {
       return std::make_tuple(false, {}, al_cat(fn_name, "@", al_str(i0), ": closure tail br x", al_str(r), " with the code word of a guarded", " closure other than the closure environment x9 (mixed closure code word and environment)"));
     } else if (!((al_at_c<12>(st) & xav_bit(r)) == int64_t{0})) {
-      const auto ee = xav_a64_check_exit(st, fn_name, i0, "closure tail br");
-      if (al_equal(ee, "")) {
-        return std::make_tuple(true, {}, "");
-      } else {
+      const auto ee = xav_a64_check_exit(st, fn_name, i0, "closure tail br", al_at_c<6>(ctx));
+      const auto re = xav_a64_rmv_tail_err("closure", al_at_c<1>(ctx), al_at_c<6>(ctx), fn_name, i0);
+      const auto bad0 = (int64_t{255} & (xav_a64_all_ptr_mask(st) | al_at_c<33>(st)));
+      const auto am = al_if(((!(bad0 == int64_t{0})) || (!(al_at_c<4>(al_at_c<9>(ctx)) == int64_t{0}))), [&]() { return xav_env_a_clo_use(imap, al_fx_sub(i0, int64_t{1}), int64_t{32}, r, true); }, [&]() { return int64_t{0}; });
+      const auto bad = (bad0 & am);
+      const auto ie = xav_a64_sa_ind_store_err(st, ctx, am, fn_name, i0, "closure tail br");
+      if (!(al_equal(ee, ""))) {
         return std::make_tuple(false, {}, ee);
+      } else if (!(al_equal(re, ""))) {
+        return std::make_tuple(false, {}, re);
+      } else if (!(bad == int64_t{0})) {
+        return std::make_tuple(false, {}, al_cat(fn_name, "@", al_str(i0), ": frame/stack/TC pointer passed in x", al_str(xav_first_bit_loop(bad, int64_t{0})), " to closure tail br"));
+      } else if (!(al_equal(ie, ""))) {
+        return std::make_tuple(false, {}, ie);
+      } else {
+        return std::make_tuple(true, {}, "");
       }
     } else {
       return std::make_tuple(false, {}, al_cat(fn_name, "@", al_str(i0), ": unvalidated indirect branch br x", al_str(r)));
@@ -5146,7 +5339,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 /// Run worklist fixpoint dataflow verification over all reachable AArch64 basic blocks.
 // local
-[[nodiscard]] std::tuple<bool, std::string> xav_a64_wl_loop(std::vector<AlVal> wl, std::unordered_map<int64_t, std::vector<AlVal>> in_map, std::vector<AlVal> bmap, std::vector<AlVal> imap, XaiStrIntMap l2b, XaiStrSet llbls, std::unordered_map<std::string, std::vector<AlVal>> jtbl_m, XaiStrSet fn_entries, bool strict_p, std::string fn_name, int64_t steps, int64_t max_steps, int64_t t2_in_b) {
+[[nodiscard]] std::tuple<bool, std::string> xav_a64_wl_loop(std::vector<AlVal> wl, std::unordered_map<int64_t, std::vector<AlVal>> in_map, std::vector<AlVal> bmap, std::vector<AlVal> imap, XaiStrIntMap l2b, XaiStrSet llbls, std::unordered_map<std::string, std::vector<AlVal>> jtbl_m, XaiStrSet fn_entries, bool strict_p, std::string fn_name, int64_t steps, int64_t max_steps, int64_t t2_in_b, std::vector<AlVal> ctx) {
   if (al_list_empty(wl)) {
     return std::make_tuple(true, "OK");
   } else if (steps > max_steps) {
@@ -5182,7 +5375,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
       strict_p,
       fn_name,
       {},
-      t2_in_b
+      t2_in_b,
+      ctx
     );
     if (!al_truthy(okb)) {
       return std::make_tuple(false, eb);
@@ -5211,12 +5405,14 @@ inline std::string al_read_file(const std::string&) { return {}; }
           fn_name,
           al_fx_add(steps, int64_t{1}),
           max_steps,
-          t2_in_b
+          t2_in_b,
+          ctx
         );
       }
     } else if (al_truthy(is_catch_tail)) {
-      if (!(al_equal(xav_a64_catch_tail_err(st1), ""))) {
-        return std::make_tuple(false, al_cat(fn_name, "@", al_str(al_fx_sub(e, tail_n)), ": ", xav_a64_catch_tail_err(st1)));
+      const auto ce = xav_a64_catch_tail_err(st1, imap, s, body_end);
+      if (!(al_equal(ce, ""))) {
+        return std::make_tuple(false, al_cat(fn_name, "@", al_str(al_fx_sub(e, tail_n)), ": ", ce));
       } else {
         const auto [okp, nim, nwl, ep] = xav_a64_push_edges_env(
           xedges,
@@ -5242,12 +5438,26 @@ inline std::string al_read_file(const std::string&) { return {}; }
             fn_name,
             al_fx_add(steps, int64_t{1}),
             max_steps,
-            t2_in_b
+            t2_in_b,
+            ctx
           );
         }
       }
     } else {
-      const auto [okt, edges, et] = xav_a64_step_term(imap, b, nb, s, e, st1, l2b, jtbl_m, fn_entries, strict_p, fn_name);
+      const auto [okt, edges, et] = xav_a64_step_term(
+        imap,
+        b,
+        nb,
+        s,
+        e,
+        st1,
+        l2b,
+        jtbl_m,
+        fn_entries,
+        strict_p,
+        fn_name,
+        ctx
+      );
       const auto [okw, wedges, ew] = [&]() -> std::tuple<AlVal, AlVal, AlVal> {
         if (al_truthy(okt)) {
           return xav_a64_term_throw_edges(
@@ -5289,7 +5499,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
             fn_name,
             al_fx_add(steps, int64_t{1}),
             max_steps,
-            t2_in_b
+            t2_in_b,
+            ctx
           );
         }
       }
@@ -5348,14 +5559,42 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 /// Verify one AArch64 MIR function entry `(fn-lbl n-gc tot-bytes noguard insts [jtbls])`.
 [[nodiscard]] std::tuple<bool, std::string, int64_t> xav_a64_verify_fn(std::vector<AlVal> fent, XaiStrSet fn_entries, bool strict_p) {
-  return xav_a64_verify_fn_cfg(fent, fn_entries, strict_p, nullptr, nullptr);
+  return xav_a64_verify_fn_cfg(
+    fent,
+    fn_entries,
+    strict_p,
+    nullptr,
+    nullptr,
+    std::vector<AlVal>{
+      nullptr,
+      AlMap{},
+      nullptr,
+      nullptr,
+      std::vector<AlVal>{AlMap{}, AlMap{}, AlMap{}},
+      AlMap{},
+      int64_t{1},
+      nullptr,
+      true,
+      std::vector<AlVal>{
+        AlMap{},
+        int64_t{0},
+        AlMap{},
+        AlMap{},
+        int64_t{0},
+        AlMap{},
+        AlMap{},
+        AlMap{},
+        nullptr,
+      },
+    }
+  );
 }
 
 /// xav-a64-verify-fn with the function's liveness CFG `cfg` (xav-a64-x9-cfg, nil when absent): a CFG that exists already
 /// passed the operand pre-check over the same instruction vector, so its vector, blocks and label maps are reused.
 /// A verified body is then handed to the W13 cold-safepoint and Tier-2 shards with the dump's AIR-L module `lmod`.
 // local
-[[nodiscard]] std::tuple<bool, std::string, int64_t> xav_a64_verify_fn_cfg(std::vector<AlVal> fent, XaiStrSet fn_entries, bool strict_p, auto cfg, auto lmod) {
+[[nodiscard]] std::tuple<bool, std::string, int64_t> xav_a64_verify_fn_cfg(std::vector<AlVal> fent, XaiStrSet fn_entries, bool strict_p, auto cfg, auto lmod, std::vector<AlVal> ctx) {
   const auto flen = xav_list_len(fent);
   if (!(((flen == int64_t{5}) ||
       (flen == int64_t{6}) ||
@@ -5407,8 +5646,11 @@ inline std::string al_read_file(const std::string&) { return {}; }
           const auto llbls = al_if(al_is_pair(cfg), [&]() { return al_nth(int64_t{7}, cfg); }, [&]() { return al_nth(int64_t{2}, ix); });
           const auto nb = al_len(bmap);
           const auto jtbl_m = xav_a64_build_jtbl_map(jtbls, {});
-          const auto in_map = al_put(AlMap{}, int64_t{0}, [&]() -> AlVal {
-            if (al_truthy(xav_a64_env_fn_p(fn_name, fn_entries))) {
+          const auto env_p = xav_a64_env_fn_p(fn_name, fn_entries);
+          const auto t2_pm = al_at_c<5>(ctx);
+          const auto ecd = ((al_truthy(env_p) ? int64_t{523520} : int64_t{524032}) | al_if(((!al_is_null(t2_pm)) && al_has(t2_pm, fn_name)), [&]() { return (int64_t{255} & (al_get(t2_pm, fn_name) ^ int64_t{255})); }, [&]() { return int64_t{0}; }));
+          const auto est0 = [&]() -> AlVal {
+            if (al_truthy(env_p)) {
               return xav_a64_st_set_bit(
                 xav_a64_st_set_bit(xav_a64_entry_st(), int64_t{11}, xav_bit(int64_t{9})),
                 int64_t{30},
@@ -5417,7 +5659,10 @@ inline std::string al_read_file(const std::string&) { return {}; }
             } else {
               return xav_a64_entry_st();
             }
-          }());
+          }();
+          const auto in_map = al_put(AlMap{}, int64_t{0}, xav_a64_st_set_bit(est0, int64_t{33}, ecd));
+          const auto mv_en = al_if(al_is_pair(cfg), [&]() { return al_has(al_at_c<2>(al_at_c<4>(ctx)), fn_name); }, [&]() { return xav_a64_fn_reads_mv_p(imap, int64_t{0}, n); });
+          const auto mv_wr = (al_is_pair(cfg) ? al_has(al_at_c<0>(al_at_c<4>(ctx)), fn_name) : true);
           const auto [ok, msg] = xav_a64_wl_loop(
             std::vector<AlVal>{int64_t{0}},
             in_map,
@@ -5431,7 +5676,19 @@ inline std::string al_read_file(const std::string&) { return {}; }
             fn_name,
             int64_t{0},
             al_fx_add(int64_t{256}, al_fx_mul(nb, int64_t{32})),
-            xav_t2_fn_in_bytes(fent, lmod)
+            xav_t2_fn_in_bytes(fent, lmod),
+            std::vector<AlVal>{
+              al_at_c<0>(ctx),
+              al_at_c<1>(ctx),
+              al_at_c<2>(ctx),
+              imap,
+              al_at_c<4>(ctx),
+              t2_pm,
+              al_map_get_or(al_at_c<1>(ctx), fn_name, int64_t{1}),
+              mv_en,
+              mv_wr,
+              al_at_c<9>(ctx),
+            }
           );
           const auto [ok1, msg1] = [&]() -> std::tuple<AlVal, AlVal> {
             if (al_truthy(ok)) {
@@ -5450,9 +5707,9 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// Verify all AArch64 MIR functions in a dump sequentially, totaling verified instruction count; a root entrypoint
 /// that reads x9 on entry (`roots` value t, xav-a64-env-roots) or a function materializing a refused static closure
 /// record (`roots` value its diagnostic) is rejected once its body verifies. `cfgm` maps each function to its liveness
-/// CFG (xav-a64-env-cfgs) for xav-a64-verify-fn-cfg.
+/// CFG (xav-a64-env-cfgs) and `ctx` holds `(vec arg-masks raw-mv-map)`.
 // local
-[[nodiscard]] std::tuple<bool, std::string, int64_t, int64_t> xav_a64_verify_fns_loop(auto fents, XaiStrSet fn_entries, bool strict_p, AlMap roots, AlMap cfgm, int64_t nf, int64_t ni, auto lmod) {
+[[nodiscard]] std::tuple<bool, std::string, int64_t, int64_t> xav_a64_verify_fns_loop(auto fents, XaiStrSet fn_entries, bool strict_p, AlMap roots, AlMap cfgm, std::vector<AlVal> ctx, int64_t nf, int64_t ni, auto lmod) {
   if (al_is_null(fents)) {
     return std::make_tuple(true, "OK", nf, ni);
   } else {
@@ -5461,7 +5718,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
       fn_entries,
       strict_p,
       al_if((al_is_pair(al_head(fents)) && al_is_str(al_nth(int64_t{0}, al_head(fents)))), [&]() { return al_map_get_or(cfgm, al_nth(int64_t{0}, al_head(fents)), nullptr); }, [&]() { return nullptr; }),
-      lmod
+      lmod,
+      ctx
     );
     if (!al_truthy(ok)) {
       return std::make_tuple(false, msg, nf, ni);
@@ -5487,6 +5745,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
         strict_p,
         roots,
         cfgm,
+        ctx,
         al_fx_add(nf, int64_t{1}),
         al_fx_add(ni, cnt),
         lmod
@@ -5551,37 +5810,70 @@ inline std::string al_read_file(const std::string&) { return {}; }
         } else {
           const auto [cfgs, env1, added] = xav_a64_env_cfgs(mir_fns, xav_a64_collect_entries(mir_fns, AlMap{}), strict_p);
           const auto entries = al_if((al_len(added) == int64_t{0}), [&]() { return env1; }, [&]() { return xav_a64_env_fix_rounds(cfgs, env1, added, int64_t{63}); });
-          const auto roots = xav_a64_alloc_roots(
+          const auto [roots, am] = xav_a64_alloc_roots_am(
             cfgs,
             entries,
             xav_a64_env_extents(cfgs, entries, AlMap{}),
             strict_p,
             xav_a64_env_roots(cfgs, entries, strict_p)
           );
+          const auto cfgm = xav_list_fold(
+            [=](AlMap acc, auto c) -> AlMap {
+              if (al_is_pair(al_tail(c))) {
+                return al_put(acc, al_head(c), al_tail(c));
+              } else {
+                return acc;
+              }
+            },
+            AlMap{},
+            cfgs
+          );
+          const auto am1 = [&]() -> AlVal {
+            if (al_is_null(am) &&
+              al_truthy(xav_list_fold(
+                [=](bool acc, auto c) -> bool {
+                  return (acc ||
+                    (al_is_pair(al_tail(c)) &&
+                      al_truthy(xav_a64_any_in_set_p(al_nth(int64_t{6}, al_tail(c)), cfgm))));
+                },
+                nullptr,
+                cfgs
+              ))) {
+              return xav_a64_arg_masks(cfgs);
+            } else {
+              return am;
+            }
+          }();
+          const auto mv_sets = xav_a64_build_mv_sets(cfgs, cfgm);
+          const auto v2_p = al_equal(al_nth(int64_t{1}, xav_mir_dump_root_of(form, "a64")), int64_t{2});
+          const auto [rmv_m, t2_pm] = xav_t2_a64_air_maps(mir_fns, lmod);
+          const auto sa_info = xav_a64_build_sa_ret(cfgs, cfgm, mv_sets, rmv_m, mir_fns, lmod);
+          const auto ctx = std::vector<AlVal>{
+            am1,
+            rmv_m,
+            cfgm,
+            nullptr,
+            mv_sets,
+            t2_pm,
+            int64_t{1},
+            nullptr,
+            nullptr,
+            sa_info,
+          };
           const auto [ok_m, msg_m, mf, mi] = xav_a64_verify_fns_loop(
             mir_fns,
             entries,
             al_truthy(strict_p),
             roots,
-            xav_list_fold(
-              [=](AlMap acc, auto c) -> AlMap {
-                if (al_is_pair(al_tail(c))) {
-                  return al_put(acc, al_head(c), al_tail(c));
-                } else {
-                  return acc;
-                }
-              },
-              AlMap{},
-              cfgs
-            ),
+            cfgm,
+            ctx,
             int64_t{0},
             int64_t{0},
             xav_a64_csp_prep_form(form, lmod, mir_fns, rt_tbls)
           );
           if (!al_truthy(ok_m)) {
-            return std::make_tuple(false, al_cat("[", mode, " A64-MIR] ", msg_m), al_fx_add(nf_h, nf_l), mf, mi);
+            return std::make_tuple(false, xav_a64_mir_fail_msg(mir_fns, lmod, v2_p, mode, msg_m), al_fx_add(nf_h, nf_l), mf, mi);
           } else {
-            const auto v2_p = al_equal(al_nth(int64_t{1}, xav_mir_dump_root_of(form, "a64")), int64_t{2});
             const auto [ok_t2, msg_t2] = xav_a64_tier2_verify_mod(mir_fns, lmod, v2_p);
             if (!al_truthy(ok_t2)) {
               return std::make_tuple(false, al_cat("[", mode, " A64-MIR-T2] ", msg_t2), al_fx_add(nf_h, nf_l), mf, mi);

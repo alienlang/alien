@@ -1316,6 +1316,7 @@ function xavA64NegB4CasesA() {
         [sym("mov-rr"), 29n, 31n],
         [sym("sub-i"), 31n, 31n, 16n],
         [sym("stur-x"), 19n, 29n, -16n],
+        [sym("stur-x"), 0n, 29n, -8n],
         [sym("movz"), 19n, 1n, 0n],
         [sym("ldur-x"), 19n, 29n, -8n],
         [sym("mov-rr"), 31n, 29n],
@@ -1744,6 +1745,9 @@ function xavA64W6CloCall(fname, pre) {
         [sym("and-bm"), 17n, 0n, 0n, 2n],
         [sym("cmp-i"), 17n, 4n],
         [sym("bcond"), "ne", ".Lx"],
+        [sym("ldur-x"), 17n, 0n, 12n],
+        [sym("cmp-i"), 17n, 1n],
+        [sym("bcond"), "ne", ".Lx"],
         [sym("mov-rr"), 9n, 0n],
         [sym("ldur-x"), 16n, 0n, 4n],
         [sym("blr"), 16n],
@@ -1868,7 +1872,7 @@ function xavA64NegW6A7CasesA() {
       "a64-neg-w6-a7-stack-uninit",
       true,
       xavA64W6CloCall("xfn_w6a9", [[sym("ldur-x"), 0n, 29n, -16n]]),
-      "unvalidated indirect call blr x16"
+      "read of unwritten stack bytes"
     ],
     [
       "a64-neg-w6-a7-stack-partial",
@@ -2297,6 +2301,7 @@ function xavA64NegW6A6Cases() {
         [sym("stp-pre"), 29n, 30n, 31n, -2n],
         [sym("mov-rr"), 29n, 31n],
         [sym("sub-i"), 31n, 31n, 16n],
+        [sym("stp-off"), 0n, 1n, 29n, -2n],
         [sym("ldp-d-off"), 10n, 11n, 29n, -2n],
         [sym("mov-rr"), 31n, 29n],
         [sym("ldp-post"), 29n, 30n, 31n, 2n],
@@ -2313,6 +2318,7 @@ function xavA64NegW6A6Cases() {
         [sym("mov-rr"), 29n, 31n],
         [sym("sub-i"), 31n, 31n, 16n],
         [sym("stur-d"), 8n, 29n, -16n],
+        [sym("stur-x"), 0n, 29n, -8n],
         [sym("fmov-dx"), 8n, 0n],
         [sym("ldur-d"), 8n, 29n, -8n],
         [sym("mov-rr"), 31n, 29n],
@@ -3352,6 +3358,7 @@ function xavA64W6PosCases() {
         [sym("stur-x"), 0n, 29n, -16n],
         [sym("bl"), "rt_b_car"],
         [sym("ldur-x"), 0n, 29n, -16n],
+        [sym("movz"), 1n, 7n, 0n],
         [sym("bl"), "rt_b_cons"]
       ])
     ],
@@ -3434,6 +3441,7 @@ function xavA64W6PosCases() {
         [sym("adr-lbl"), 16n, ".Lh"],
         [sym("stp-off"), 0n, 16n, 2n, 2n],
         [sym("str-x"), 2n, 28n, 208n],
+        [sym("movz"), 0n, 7n, 0n],
         [sym("bl"), "rt_b_car"],
         [sym("ldr-x"), 16n, 28n, 208n],
         [sym("ldr-x"), 16n, 16n, 0n],
@@ -3669,10 +3677,12 @@ function xavA64NegW7FuelCases() {
         [sym("stp-pre"), 29n, 30n, 31n, -2n],
         [sym("mov-rr"), 29n, 31n],
         [sym("sub-i"), 31n, 31n, 32n],
-        [sym("ldr-x"), 12n, 28n, 328n],
-        [sym("subs-i"), 12n, 12n, 1n],
+        [sym("stur-x"), 19n, 29n, -16n],
+        [sym("ldr-x"), 19n, 28n, 328n],
+        [sym("subs-i"), 19n, 19n, 1n],
         [sym("bl"), "rt_b_cons"],
-        [sym("str-x"), 12n, 28n, 328n],
+        [sym("str-x"), 19n, 28n, 328n],
+        [sym("ldur-x"), 19n, 29n, -16n],
         [sym("mov-rr"), 31n, 29n],
         [sym("ldp-post"), 29n, 30n, 31n, 2n],
         [sym("ret")]
@@ -4867,6 +4877,9 @@ function xavA64W87Call(fname, pre, more) {
               [sym("and-bm"), 17n, 0n, 0n, 2n],
               [sym("cmp-i"), 17n, 4n],
               [sym("bcond"), "ne", ".Lx"],
+              [sym("ldur-x"), 17n, 0n, 12n],
+              [sym("cmp-i"), 17n, 1n],
+              [sym("bcond"), "ne", ".Lx"],
               [sym("mov-rr"), 9n, 0n],
               [sym("ldur-x"), 16n, 0n, 4n],
               [sym("blr"), 16n],
@@ -5703,7 +5716,13 @@ function xavA64W93CloReader(fname, k) {
 // local
 /** @returns {readonly unknown[]} */
 function xavA64W93OwnCall() {
-  return [[sym("ldur-x"), 16n, 0n, 4n], [sym("blr"), 16n]];
+  return [
+    [sym("ldur-x"), 17n, 0n, 12n],
+    [sym("cmp-i"), 17n, 1n],
+    [sym("bcond"), "ne", ".Lw93x"],
+    [sym("ldur-x"), 16n, 0n, 4n],
+    [sym("blr"), 16n]
+  ];
 }
 
 /**
@@ -5792,7 +5811,7 @@ function xavA64NegW93EntryCases() {
         xavA64W93Fn("xfn_w93a6r", [[sym("adr-lbl-add"), 0n, "xclo_w93a6r", 4n], [sym("ret")]]),
         xavA64W87Reader("xfn_lam_9386")
       ]),
-      ("xfn_w93a6@8: function xfn_lam_9386 " + rd)
+      "xfn_w93a6@8: function xfn_lam_9386 reads x9 as its closure environment but is entered with a static closure record in x9 (no captured slots)"
     ],
     [
       "a64-neg-w93-launder-heap-store",
@@ -6944,7 +6963,21 @@ function xavA64NegTcLinkCases() {
         [sym("movz"), 0n, 4096n, 0n],
         [sym("str-x"), 0n, 9n, 8n]
       ]),
-      ("xfn_tcla06@7: " + fp)
+      "xfn_tcla06@6: forbidden MV count/marker store through non-x28 TC copy [x28 + 224]"
+    ],
+    [
+      "a64-neg-tcl-fp-tc-alias-load",
+      true,
+      xavA64W6Framed("xfn_tcla06b", [
+        [sym("ldr-x"), 16n, 29n, 0n],
+        [sym("str-x"), 16n, 28n, 224n],
+        [sym("add-i"), 11n, 28n, 224n],
+        [sym("ldr-d"), 0n, 11n, 0n],
+        [sym("fmov-xd"), 9n, 0n],
+        [sym("movz"), 0n, 4096n, 0n],
+        [sym("str-x"), 0n, 9n, 8n]
+      ]),
+      ("xfn_tcla06b@7: " + fp)
     ],
     [
       "a64-neg-tcl-fp-own-x29",
@@ -8308,7 +8341,58 @@ function xavRunA64Selftest(comp, td, rtA, verbose) {
                                                                   xavA64NegR159cCases(),
                                                                   append(
                                                                     xavA64NegR159cCasesB(),
-                                                                    append(xavA64NegR181bCases(), append(xavA64W2D4aNegCases(), xavA64NegCspCases()))
+                                                                    append(
+                                                                      xavA64NegR181bCases(),
+                                                                      append(
+                                                                        xavA64W2D4aNegCases(),
+                                                                        append(
+                                                                          xavA64NegR191StagedCases(),
+                                                                          append(
+                                                                            xavA64NegR191UnwrittenCases(),
+                                                                            append(
+                                                                              xavA64NegR191bCdCases(),
+                                                                              append(
+                                                                                xavA64NegR191cCasesA(),
+                                                                                append(
+                                                                                  xavA64NegR191cCasesB(),
+                                                                                  append(
+                                                                                    xavA64NegR191dCasesA(),
+                                                                                    append(
+                                                                                      xavA64NegR191dCasesB(),
+                                                                                      append(
+                                                                                        xavA64NegR191eCasesA(),
+                                                                                        append(
+                                                                                          xavA64NegR191eCasesB(),
+                                                                                          append(
+                                                                                            xavA64NegR191fCasesA(),
+                                                                                            append(
+                                                                                              xavA64NegR191fCasesB(),
+                                                                                              append(
+                                                                                                xavA64NegR191gCasesA(),
+                                                                                                append(
+                                                                                                  xavA64NegR191gCasesB(),
+                                                                                                  append(
+                                                                                                    xavA64NegR191hCasesA(),
+                                                                                                    append(
+                                                                                                      xavA64NegR191hCasesB(),
+                                                                                                      append(xavA64NegR191hCasesC(), append(xavA64NegR191iCases(), xavA64NegCspCases()))
+                                                                                                    )
+                                                                                                  )
+                                                                                                )
+                                                                                              )
+                                                                                            )
+                                                                                          )
+                                                                                        )
+                                                                                      )
+                                                                                    )
+                                                                                  )
+                                                                                )
+                                                                              )
+                                                                            )
+                                                                          )
+                                                                        )
+                                                                      )
+                                                                    )
                                                                   )
                                                                 )
                                                               )
@@ -8370,7 +8454,25 @@ function xavRunA64Selftest(comp, td, rtA, verbose) {
                             xavA64R159bPosCases(),
                             append(
                               xavA64R159cPosCases(),
-                              append(xavA64R181bPosCases(), append(xavA64W2D4aPosCases(), xavA64CspPosCases()))
+                              append(
+                                xavA64R181bPosCases(),
+                                append(
+                                  xavA64W2D4aPosCases(),
+                                  append(
+                                    xavA64R191PosCases(),
+                                    append(
+                                      xavA64R191dPosCases(),
+                                      append(
+                                        xavA64R191ePosCases(),
+                                        append(
+                                          xavA64R191fPosCases(),
+                                          append(xavA64R191gPosCases(), append(xavA64R191hPosCases(), xavA64CspPosCases()))
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
                             )
                           )
                         )

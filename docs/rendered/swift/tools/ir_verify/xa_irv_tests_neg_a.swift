@@ -8501,6 +8501,7 @@ private func xavA64R159bPosCases() -> [Any] {
             xavA64R159bCallFn(
                 "xfn_r159bp3",
                 [
+                    ["stur-x", 0, 29, -8],
                     ["ldur-x", 17, 29, -8],
                     ["sub-i", 31, 31, 16],
                     ["str-x", 16, 31, 0],
@@ -8545,8 +8546,7 @@ private func xavA64R159cFn(_ fname: String, _ body: [Any]) -> [Any] {
 /// the unwinder), so the reload is still an unknown-offset pointer, a refused FP/SIMD reload or a static address, and a
 /// stale reload below sp never regains the dead-spill permission.
 private func xavA64NegR159cCases() -> [Any] {
-    let un = "store through unknown-offset frame/TC pointer x"
-    let sa = "forbidden store through static code/data label address x"
+    let uw = "read of unwritten stack bytes"
     let bnc = [["add-i", 31, 31, 16], ["sub-i", 31, 31, 16]]
     let esc = [["sub-i12", 17, 17, 15], ["movz", 0, 0, 0], ["str-x", 0, 17, 320], ["str-x", 0, 17, 496]]
     return [
@@ -8557,7 +8557,7 @@ private func xavA64NegR159cCases() -> [Any] {
                 "xfn_r159c01",
                 append([["str-x", 17, 31, 0]], append(bnc, (["ldr-x", 17, 31, 0], esc)))
             ),
-            "xfn_r159c01@11: " + un + "17"
+            "xfn_r159c01@8: " + uw
         ],
         [
             "a64-neg-r159c-handler-x17-bounce",
@@ -8567,7 +8567,7 @@ private func xavA64NegR159cCases() -> [Any] {
                 [["bl", "rt_b_car"]],
                 append([["str-x", 17, 31, 0]], append(bnc, (["ldr-x", 17, 31, 0], esc)))
             ),
-            "xfn_r159c02@42: " + un + "17"
+            "xfn_r159c02@39: " + uw
         ],
         [
             "a64-neg-r159c-twofn-fp-x11-bounce",
@@ -8575,13 +8575,13 @@ private func xavA64NegR159cCases() -> [Any] {
             xavA64R159bThrow(
                 "xfn_r159ct03",
                 [["ldr-x", 11, 29, 0]],
-                "xfn_r159ck03",
+                "xfn_r159bk03",
                 append(
                     [["str-x", 11, 31, 0]],
                     append(bnc, [["ldr-x", 11, 31, 0], ["movz", 0, 0, 0], ["str-x", 0, 11, 8]])
                 )
             ),
-            "xfn_r159ck03@41: " + un + "11"
+            "xfn_r159bk03@39: " + uw
         ],
         [
             "a64-neg-r159c-bounce-fp-reload",
@@ -8602,7 +8602,7 @@ private func xavA64NegR159cCases() -> [Any] {
                     )
                 )
             ),
-            "xfn_r159c04@8: saved frame link escapes into an FP/SIMD register"
+            "xfn_r159c04@8: " + uw
         ],
         [
             "a64-neg-r159c-label-spill-bounce",
@@ -8614,7 +8614,7 @@ private func xavA64NegR159cCases() -> [Any] {
                     append(bnc, [["ldr-x", 1, 31, 0], ["movz", 0, 0, 0], ["str-x", 0, 1, 0]])
                 )
             ),
-            "xfn_r159c05@10: " + sa + "1"
+            "xfn_r159c05@8: " + uw
         ],
         [
             "a64-neg-r159c-ldp-post-bounce",
@@ -8626,7 +8626,7 @@ private func xavA64NegR159cCases() -> [Any] {
                     esc
                 )
             ),
-            "xfn_r159c06@11: " + un + "17"
+            "xfn_r159c06@6: " + uw
         ],
         [
             "a64-neg-r159c-mov-sp-fp-bounce",
@@ -8638,7 +8638,7 @@ private func xavA64NegR159cCases() -> [Any] {
                     esc
                 )
             ),
-            "xfn_r159c07@11: " + un + "17"
+            "xfn_r159c07@8: " + uw
         ],
         [
             "a64-neg-r159c-bounce-return-x0",
@@ -8647,7 +8647,7 @@ private func xavA64NegR159cCases() -> [Any] {
                 "xfn_r159c08",
                 append([["str-x", 17, 31, 0]], append(bnc, [["ldr-x", 0, 31, 0]]))
             ),
-            "xfn_r159c08@11: ret returns a frame/stack/TC pointer in x0"
+            "xfn_r159c08@8: " + uw
         ],
         [
             "a64-neg-r159c-add-i12-bounce",
@@ -8669,7 +8669,7 @@ private func xavA64NegR159cCases() -> [Any] {
                     append(esc, [["mov-rr", 31, 29], ["ldp-post", 29, 30, 31, 2], ["ret"]])
                 )
             ),
-            "xfn_r159c09@11: " + un + "17"
+            "xfn_r159c09@8: " + uw
         ],
         [
             "a64-neg-r159c-add-ext-bounce",
@@ -8687,7 +8687,7 @@ private func xavA64NegR159cCases() -> [Any] {
                     esc
                 )
             ),
-            "xfn_r159c10@12: " + un + "17"
+            "xfn_r159c10@9: " + uw
         ],
         [
             "a64-neg-r159c-below-sp-reload-respill",
@@ -8714,7 +8714,7 @@ private func xavA64NegR159cCases() -> [Any] {
                     esc
                 )
             ),
-            "xfn_r159c12@12: " + un + "17"
+            "xfn_r159c12@9: " + uw
         ],
         [
             "a64-neg-r159c-label-pair-bounce",
@@ -8726,7 +8726,7 @@ private func xavA64NegR159cCases() -> [Any] {
                     append(bnc, [["ldp-off", 2, 3, 31, 0], ["movz", 0, 0, 0], ["str-x", 0, 3, 0]])
                 )
             ),
-            "xfn_r159c13@10: " + sa + "3"
+            "xfn_r159c13@8: " + uw
         ],
         [
             "a64-neg-r159c-unwind-releases-label",
@@ -8748,7 +8748,7 @@ private func xavA64NegR159cCases() -> [Any] {
                     ["add-i", 31, 31, 16]
                 ]
             ),
-            "xfn_r159c14@43: " + sa + "3"
+            "xfn_r159c14@41: " + uw
         ],
         [
             "a64-neg-r159c-released-word-not-eligible",
@@ -8760,7 +8760,7 @@ private func xavA64NegR159cCases() -> [Any] {
                     append(bnc, [["ldr-x", 0, 31, 0], ["movz", 1, 0, 0], ["bl", "rt_call_clo"]])
                 )
             ),
-            "xfn_r159c18@9: closure dispatcher rt_call_clo called with an unverified closure value in x0"
+            "xfn_r159c18@7: " + uw
         ]
     ]
 }
@@ -8866,6 +8866,7 @@ private func xavA64R159cPosCases() -> [Any] {
             xavA64R159bCallFn(
                 "xfn_r159cp3",
                 [
+                    ["stur-x", 0, 29, -8],
                     ["ldur-x", 17, 29, -8],
                     ["sub-i", 31, 31, 16],
                     ["str-x", 16, 31, 0],

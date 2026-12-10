@@ -3195,13 +3195,19 @@ template <typename C> inline auto al_reverse(const C& xs) {
   return al_is_pair(xav_a64_csp_tinter(xav_a64_csp_tnames(a), xav_a64_csp_tnames(b)));
 }
 
-/// `st` with every register token [r, 64) mapped through `f`.
+/// `st` with every register token [r, 64) mapped through `f`, skipping vector copy when unchanged.
 // local
 [[nodiscard]] std::vector<AlVal> xav_a64_csp_st_map_regs(std::vector<AlVal> st, int64_t r, std::function<AlVal(AlVal)> f) {
   if (r >= int64_t{64}) {
     return st;
   } else {
-    return xav_a64_csp_st_map_regs(al_put(st, r, f(al_at(st, r))), al_fx_add(r, int64_t{1}), f);
+    const auto v = al_at(st, r);
+    const auto nv = f(v);
+    return xav_a64_csp_st_map_regs(
+      al_if(al_eq(nv, v), [&]() { return st; }, [&]() { return al_put(st, r, nv); }),
+      al_fx_add(r, int64_t{1}),
+      f
+    );
   }
 }
 
@@ -3953,9 +3959,21 @@ template <typename C> inline auto al_reverse(const C& xs) {
       return x;
     }
   };
-  return al_put(xav_a64_csp_st_map_regs(st, int64_t{0}, rn), int64_t{64}, al_map_fold([=](AlMap m, int64_t k, auto t1) -> AlMap {
-    return al_put(m, k, rn(t1));
-  }, AlMap{}, al_at_c<64>(st)));
+  const auto s1 = xav_a64_csp_st_map_regs(st, int64_t{0}, rn);
+  const auto m0 = al_at_c<64>(s1);
+  const auto m1 = al_map_fold([=](AlMap m, int64_t k, auto t1) -> AlMap {
+    const auto t2 = rn(t1);
+    if (al_eq(t2, t1)) {
+      return m;
+    } else {
+      return al_put(m, k, t2);
+    }
+  }, m0, m0);
+  if (al_eq(m1, m0)) {
+    return s1;
+  } else {
+    return al_put(s1, int64_t{64}, m1);
+  }
 }
 
 /// `st` with `nm` dropped (xav-a64-csp-kill) when `kill-p` (an anchor of the identity class's root itself; a copy's
@@ -3979,9 +3997,21 @@ template <typename C> inline auto al_reverse(const C& xs) {
       return x;
     }
   };
-  return al_put(xav_a64_csp_st_map_regs(st, int64_t{0}, rn), int64_t{64}, al_map_fold([=](AlMap m, int64_t k, auto t1) -> AlMap {
-    return al_put(m, k, rn(t1));
-  }, AlMap{}, al_at_c<64>(st)));
+  const auto s1 = xav_a64_csp_st_map_regs(st, int64_t{0}, rn);
+  const auto m0 = al_at_c<64>(s1);
+  const auto m1 = al_map_fold([=](AlMap m, int64_t k, auto t1) -> AlMap {
+    const auto t2 = rn(t1);
+    if (al_eq(t2, t1)) {
+      return m;
+    } else {
+      return al_put(m, k, t2);
+    }
+  }, m0, m0);
+  if (al_eq(m1, m0)) {
+    return s1;
+  } else {
+    return al_put(s1, int64_t{64}, m1);
+  }
 }
 
 /// Token a copying instruction `ins` copies in state `st`: the source of a register move, or the frame word of an 8-byte

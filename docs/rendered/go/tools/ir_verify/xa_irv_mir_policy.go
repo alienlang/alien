@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 125 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 128 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -641,7 +641,6 @@ func xavAmirRtCoreAllowP(lbl string) bool {
 			return alEqual(lbl, "rt_equal_bool")
 		case 102:
 			return (alEqual(lbl, "rt_fx_ovf") ||
-				alEqual(lbl, "rt_fatal_str") ||
 				alEqual(lbl, "rt_f64_both") ||
 				alEqual(lbl, "rt_f64_box") ||
 				alEqual(lbl, "rt_f64_box_slow") ||
@@ -806,11 +805,30 @@ func xavAmirRtFfiAllowP(lbl string) bool {
 	}
 }
 
+// True when `lbl` is a runtime-internal argument-taking `rt_err_*` helper that compiled user MIR never calls directly
+// (user MIR only emits `rt_err_i64_val` and 0-argument error traps).
+// local
+func xavAmirRtInternalErrP(lbl string) bool {
+	return ((alLen(lbl) >= 10) &&
+		alTruthy(stringEqAt(lbl, 0, "rt_err_")) &&
+		(alEqual(lbl, "rt_err_i64_msg") ||
+			alEqual(lbl, "rt_err_arity_clo") ||
+			alEqual(lbl, "rt_err_vsz") ||
+			alEqual(lbl, "rt_err_expects") ||
+			alEqual(lbl, "rt_err_len_type") ||
+			alEqual(lbl, "rt_err_not_f64") ||
+			alEqual(lbl, "rt_err_not_i64v") ||
+			alEqual(lbl, "rt_err_not_f64v") ||
+			alEqual(lbl, "rt_err_not_f32v") ||
+			alEqual(lbl, "rt_err_not_i32v") ||
+			alEqual(lbl, "rt_err_not_u8v")))
+}
+
 // Tier A fast path for an `rt_*` string already cleared by `internal-unwind-p` and `rt-data-lbl-p`.
-// Explicitly excludes `rt_err_i64_msg`, an internal returning helper matched by `rt_err_*` in `xav-trap-label-p`.
+// Explicitly excludes runtime-internal argument-taking `rt_err_*` helpers matched by `xav-trap-label-p`.
 // local
 func xavAmirRtCallableFastP(lbl string) bool {
-	if alEqual(lbl, "rt_err_i64_msg") {
+	if alTruthy(xavAmirRtInternalErrP(lbl)) {
 		return nil
 	} else if alTruthy(stringEqAt(lbl, 0, "rt_b_")) {
 		return true
@@ -2287,10 +2305,218 @@ func xavAmirVecScratchErr(st XaiAmirSt, sz int64, tgt string, fnName string, idx
 	}
 }
 
+// Count of leading SysV argument registers (`rdi`, `rsi`, `rdx`) that MUST hold tagged Alien values (never `vk == 2`
+// `'raw`, such as a forged tag-2/tag-5 immediate) for runtime routine `tgt`, or 0 when arguments may be raw.
+// local
+func xavAmirRtValArgN(tgt string) int64 {
+	if (alEqual(tgt, "rt_err_i64_val") ||
+		alEqual(tgt, "rt_neg") ||
+		alEqual(tgt, "rt_f64_unbox") ||
+		alEqual(tgt, "rt_val_to_i64") ||
+		alEqual(tgt, "rt_val_to_raw_i64") ||
+		alEqual(tgt, "rt_fbip_reverse")) {
+		return 1
+	} else if (alEqual(tgt, "rt_str_append2") ||
+		alEqual(tgt, "rt_add2") ||
+		alEqual(tgt, "rt_add2_fold") ||
+		alEqual(tgt, "rt_sub2") ||
+		alEqual(tgt, "rt_sub2_fold") ||
+		alEqual(tgt, "rt_mul2") ||
+		alEqual(tgt, "rt_mul2_fold") ||
+		alEqual(tgt, "rt_div2") ||
+		alEqual(tgt, "rt_mod2") ||
+		alEqual(tgt, "rt_cmp") ||
+		alEqual(tgt, "rt_cmp_i") ||
+		alEqual(tgt, "rt_equal_bool")) {
+		return 2
+	} else if (alEqual(tgt, "rt_fbip_vec_set") || alEqual(tgt, "rt_fbip_map_put")) {
+		return 3
+	} else if (!((alLen(tgt) >= 6) && alTruthy(stringEqAt(tgt, 0, "rt_b_")))) {
+		return 0
+	} else {
+		__xar_case_k := alAt(tgt, 5)
+		switch __xar_case_k {
+		case 97:
+			if (alEqual(tgt, "rt_b_at") || alEqual(tgt, "rt_b_assoc")) {
+				return 2
+			} else {
+				return 0
+			}
+		case 99:
+			if (alEqual(tgt, "rt_b_car") ||
+				alEqual(tgt, "rt_b_cdr") ||
+				alEqual(tgt, "rt_b_cadr") ||
+				alEqual(tgt, "rt_b_cddr") ||
+				alEqual(tgt, "rt_b_caar") ||
+				alEqual(tgt, "rt_b_cdar") ||
+				alEqual(tgt, "rt_b_char_code")) {
+				return 1
+			} else if (alEqual(tgt, "rt_b_cons") || alEqual(tgt, "rt_b_char_code_at")) {
+				return 2
+			} else {
+				return 0
+			}
+		case 101:
+			if (alEqual(tgt, "rt_b_eq") || alEqual(tgt, "rt_b_equal")) {
+				return 2
+			} else {
+				return 0
+			}
+		case 102:
+			if (alEqual(tgt, "rt_b_format_sexp") ||
+				alEqual(tgt, "rt_b_f64p") ||
+				alEqual(tgt, "rt_b_functionp") ||
+				alEqual(tgt, "rt_b_f64_to_int") ||
+				alEqual(tgt, "rt_b_f64_to_str") ||
+				alEqual(tgt, "rt_b_f64_vecp") ||
+				alEqual(tgt, "rt_b_f64_vec_len") ||
+				alEqual(tgt, "rt_b_f32_vecp") ||
+				alEqual(tgt, "rt_b_f32_vec_len")) {
+				return 1
+			} else {
+				return 0
+			}
+		case 103:
+			if (alEqual(tgt, "rt_b_gt") || alEqual(tgt, "rt_b_ge")) {
+				return 2
+			} else {
+				return 0
+			}
+		case 105:
+			if (alEqual(tgt, "rt_b_int") ||
+				alEqual(tgt, "rt_b_i64_vecp") ||
+				alEqual(tgt, "rt_b_i64_vec_len") ||
+				alEqual(tgt, "rt_b_i32_vecp") ||
+				alEqual(tgt, "rt_b_i32_vec_len")) {
+				return 1
+			} else {
+				return 0
+			}
+		case 108:
+			if (alEqual(tgt, "rt_b_len") || alEqual(tgt, "rt_b_length") || alEqual(tgt, "rt_b_list_to_vec")) {
+				return 1
+			} else if (alEqual(tgt, "rt_b_lt") || alEqual(tgt, "rt_b_le")) {
+				return 2
+			} else {
+				return 0
+			}
+		case 109:
+			if (alEqual(tgt, "rt_b_mapp") ||
+				alEqual(tgt, "rt_b_map_len") ||
+				alEqual(tgt, "rt_b_map_keys") ||
+				alEqual(tgt, "rt_b_map_from_pairs")) {
+				return 1
+			} else if (alEqual(tgt, "rt_b_map_get") ||
+				alEqual(tgt, "rt_b_map_has") ||
+				alEqual(tgt, "rt_b_map_del") ||
+				alEqual(tgt, "rt_b_map_merge") ||
+				alEqual(tgt, "rt_b_member")) {
+				return 2
+			} else if alEqual(tgt, "rt_b_map_put") {
+				return 3
+			} else {
+				return 0
+			}
+		case 110:
+			if (alEqual(tgt, "rt_b_null") ||
+				alEqual(tgt, "rt_b_not") ||
+				alEqual(tgt, "rt_b_numberp") ||
+				alEqual(tgt, "rt_b_number_to_string")) {
+				return 1
+			} else if (alEqual(tgt, "rt_b_nth") || alEqual(tgt, "rt_b_num_eq")) {
+				return 2
+			} else {
+				return 0
+			}
+		case 112:
+			if (alEqual(tgt, "rt_b_pairp") ||
+				alEqual(tgt, "rt_b_pidp") ||
+				alEqual(tgt, "rt_b_pvecp") ||
+				alEqual(tgt, "rt_b_pvec_len")) {
+				return 1
+			} else if (alEqual(tgt, "rt_b_pvec_ref") || alEqual(tgt, "rt_b_pvec_push")) {
+				return 2
+			} else if alEqual(tgt, "rt_b_put") {
+				return 3
+			} else {
+				return 0
+			}
+		case 114:
+			if alEqual(tgt, "rt_b_reverse") {
+				return 1
+			} else {
+				return 0
+			}
+		case 115:
+			if (alEqual(tgt, "rt_b_str") ||
+				alEqual(tgt, "rt_b_sym") ||
+				alEqual(tgt, "rt_b_symbolp") ||
+				alEqual(tgt, "rt_b_stringp") ||
+				alEqual(tgt, "rt_b_slicep") ||
+				alEqual(tgt, "rt_b_string_length") ||
+				alEqual(tgt, "rt_b_slice_len") ||
+				alEqual(tgt, "rt_b_string_to_symbol") ||
+				alEqual(tgt, "rt_b_symbol_to_string") ||
+				alEqual(tgt, "rt_b_string_to_number") ||
+				alEqual(tgt, "rt_b_slice_to_string") ||
+				alEqual(tgt, "rt_b_slice_to_symbol")) {
+				return 1
+			} else if (alEqual(tgt, "rt_b_string_ref") ||
+				alEqual(tgt, "rt_b_string_join") ||
+				alEqual(tgt, "rt_b_slice_ref") ||
+				alEqual(tgt, "rt_b_slice_eq")) {
+				return 2
+			} else if (alEqual(tgt, "rt_b_substring") ||
+				alEqual(tgt, "rt_b_string_eq_at") ||
+				alEqual(tgt, "rt_b_string_find") ||
+				alEqual(tgt, "rt_b_slice")) {
+				return 3
+			} else {
+				return 0
+			}
+		case 117:
+			if (alEqual(tgt, "rt_b_u8_vecp") || alEqual(tgt, "rt_b_u8_vec_len")) {
+				return 1
+			} else {
+				return 0
+			}
+		case 118:
+			if (alEqual(tgt, "rt_b_vecp") || alEqual(tgt, "rt_b_vec_len")) {
+				return 1
+			} else if (alEqual(tgt, "rt_b_vec_ref") || alEqual(tgt, "rt_b_vec_make")) {
+				return 2
+			} else if alEqual(tgt, "rt_b_vec_set") {
+				return 3
+			} else {
+				return 0
+			}
+		default:
+			return 0
+		}
+	}
+}
+
+// Reject raw (`vk == 2`) values passed into guaranteed tagged-`val` SysV argument registers of runtime routine `tgt`.
+// local
+func xavAmirRtValArgErr(tgt string, vk int64, fnName string, idx int64) string {
+	n := xavAmirRtValArgN(tgt)
+	if (n <= 0) {
+		return ""
+	} else if (xavVkGet(vk, 7) == 2) {
+		return alCat(fnName, "@", alStr(idx), ": raw/unboxed value passed in rdi to ", tgt)
+	} else if ((n >= 2) && (xavVkGet(vk, 6) == 2)) {
+		return alCat(fnName, "@", alStr(idx), ": raw/unboxed value passed in rsi to ", tgt)
+	} else if ((n >= 3) && (xavVkGet(vk, 2) == 2)) {
+		return alCat(fnName, "@", alStr(idx), ": raw/unboxed value passed in rdx to ", tgt)
+	} else {
+		return ""
+	}
+}
+
 // Intra-procedural argument provenance check for direct `rt_*` calls/jumps, direct user calls/tail-jumps (against the
 // callee's live-on-entry mask) and indirect `call-r`/`jmp-r`. Enforces TC, local-code-label, exact-label,
-// frame-pointer and call-clobbered-dead rules (with audited exceptions for `rt_alloc_clo`, `rt_tail_guard`,
-// `rt_call_clo`, variadic staged arrays, and stack-scratch vector soft helpers; a trap label is exempt only after those).
+// frame-pointer, call-clobbered-dead and raw-in-val-arg rules (with audited exceptions for `rt_alloc_clo`,
+// `rt_tail_guard`, `rt_call_clo`, variadic staged arrays, and stack-scratch vector soft helpers).
 func xavAmirCallProvErr(op int64, tgt any, st XaiAmirSt, rtTbls []any, fnName string, idx int64) string {
 	fpm := alAt(st, 10)
 	dm := xavCdDead(alAt(st, 13))
@@ -2366,25 +2592,51 @@ func xavAmirCallProvErr(op int64, tgt any, st XaiAmirSt, rtTbls []any, fnName st
 		}
 	} else if (xavAmirVecScratchSize(tgt) > 0) {
 		return xavAmirVecScratchErr(st, xavAmirVecScratchSize(tgt), tgt, fnName, idx)
+	} else if alEqual(tgt, "rt_err_i64_val") {
+		pe := func() any { if alTruthy(clean) { return "" }; return xavAmirCheckSysvN(1, fpm, dm, tgt, -1, -1, -1, fnName, idx) }()
+		if (!(alEqual(pe, ""))) {
+			return pe
+		} else {
+			return xavAmirRtValArgErr(tgt, alAt(st, 5), fnName, idx)
+		}
 	} else if alTruthy(xavTrapLabelP(tgt)) {
 		return ""
-	} else if alTruthy(clean) {
-		return ""
 	} else if alEqual(tgt, "rt_alloc_clo") {
-		return xavAmirCheckSysvN(4, fpm, dm, tgt, -1, 7, -1, fnName, idx)
-	} else if alEqual(tgt, "rt_tail_guard") {
-		return xavAmirCheckTgRegs(fpm, dm, tgt, fnName, idx)
-	} else if alEqual(tgt, "rt_tail_guard_chk") {
-		e0 := xavAmirCheckArgReg(0, fpm, dm, tgt, -1, -1, -1, fnName, idx)
-		if (!(alEqual(e0, ""))) {
-			return e0
+		if alTruthy(clean) {
+			return ""
 		} else {
-			return xavAmirCheckArgReg(11, fpm, dm, tgt, -1, -1, -1, fnName, idx)
+			return xavAmirCheckSysvN(4, fpm, dm, tgt, -1, 7, -1, fnName, idx)
+		}
+	} else if alEqual(tgt, "rt_tail_guard") {
+		if alTruthy(clean) {
+			return ""
+		} else {
+			return xavAmirCheckTgRegs(fpm, dm, tgt, fnName, idx)
+		}
+	} else if alEqual(tgt, "rt_tail_guard_chk") {
+		if alTruthy(clean) {
+			return ""
+		} else {
+			e0 := xavAmirCheckArgReg(0, fpm, dm, tgt, -1, -1, -1, fnName, idx)
+			if (!(alEqual(e0, ""))) {
+				return e0
+			} else {
+				return xavAmirCheckArgReg(11, fpm, dm, tgt, -1, -1, -1, fnName, idx)
+			}
 		}
 	} else if alEqual(tgt, "rt_call_clo_vec") {
-		return xavAmirCheckCloRegs(fpm, dm, tgt, -1, fnName, idx)
+		if alTruthy(clean) {
+			return ""
+		} else {
+			return xavAmirCheckCloRegs(fpm, dm, tgt, -1, fnName, idx)
+		}
 	} else {
-		return xavAmirCheckSysvN(xavAmirRtArity(tgt), fpm, dm, tgt, -1, -1, -1, fnName, idx)
+		pe := func() any { if alTruthy(clean) { return "" }; return xavAmirCheckSysvN(xavAmirRtArity(tgt), fpm, dm, tgt, -1, -1, -1, fnName, idx) }()
+		if (!(alEqual(pe, ""))) {
+			return pe
+		} else {
+			return xavAmirRtValArgErr(tgt, alAt(st, 5), fnName, idx)
+		}
 	}
 }
 

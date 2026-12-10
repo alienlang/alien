@@ -2540,13 +2540,23 @@ xav_a64_csp_tok_add(X, Nm) ->
 xav_a64_csp_same_val_p(A, B) ->
     al_pairp(xav_a64_csp_tinter(xav_a64_csp_tnames(A), xav_a64_csp_tnames(B))).
 
-%% `st` with every register token [r, 64) mapped through `f`.
+%% `st` with every register token [r, 64) mapped through `f`, skipping vector copy when unchanged.
 % local
 % -spec xav_a64_csp_st_map_regs(list(), integer(), fun((any()) -> any())) -> list().
 xav_a64_csp_st_map_regs(St, R, F) ->
     case (R >= 64) of
         true -> St;
-        false -> xav_a64_csp_st_map_regs(al_put(St, R, F(al_at(St, R))), al_wrap((R + 1)), F)
+        false ->
+            V = al_at(St, R),
+            Nv = F(V),
+            xav_a64_csp_st_map_regs(
+                case (Nv =:= V) of
+                    true -> St;
+                    false -> al_put(St, R, Nv)
+                end,
+                al_wrap((R + 1)),
+                F
+            )
     end.
 
 %% Token of GPR operand `r` (`sp-p`: register 31 is sp, else the zero register).
@@ -3219,7 +3229,17 @@ xav_a64_csp_kill(St, Nm, Gcs) ->
                 end;
             false -> X
         end end,
-    al_put(xav_a64_csp_st_map_regs(St, 0, Rn), 64, al_map_fold(fun(M, K, T1) -> al_put(M, K, Rn(T1)) end, #{}, al_at(St, 64))).
+    S1 = xav_a64_csp_st_map_regs(St, 0, Rn),
+    M0 = al_at(S1, 64),
+    M1 = al_map_fold(fun(M, K, T1) -> T2 = Rn(T1),
+    case (T2 =:= T1) of
+        true -> M;
+        false -> al_put(M, K, T2)
+    end end, M0, M0),
+    case (M1 =:= M0) of
+        true -> S1;
+        false -> al_put(S1, 64, M1)
+    end.
 
 %% `st` with `nm` dropped (xav-a64-csp-kill) when `kill-p` (an anchor of the identity class's root itself; a copy's
 %% anchor names the same bits).
@@ -3239,7 +3259,17 @@ xav_a64_csp_subst_tok(St, From, To) ->
             true -> To;
             false -> X
         end end,
-    al_put(xav_a64_csp_st_map_regs(St, 0, Rn), 64, al_map_fold(fun(M, K, T1) -> al_put(M, K, Rn(T1)) end, #{}, al_at(St, 64))).
+    S1 = xav_a64_csp_st_map_regs(St, 0, Rn),
+    M0 = al_at(S1, 64),
+    M1 = al_map_fold(fun(M, K, T1) -> T2 = Rn(T1),
+    case (T2 =:= T1) of
+        true -> M;
+        false -> al_put(M, K, T2)
+    end end, M0, M0),
+    case (M1 =:= M0) of
+        true -> S1;
+        false -> al_put(S1, 64, M1)
+    end.
 
 %% Token a copying instruction `ins` copies in state `st`: the source of a register move, or the frame word of an 8-byte
 %% load through a frame address (a reload); nil for any other instruction.
