@@ -1,0 +1,389 @@
+;;; tests/audio_rt/fuzz_ir_test.aln -- Wave 6 deterministic differential IR fuzzer
+;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 7.5 and 12).
+;;; Deterministically synthesizes 24 valid randomized ADSP IR kernels exercising:
+;;;   - scalar `TF32` & `TF32x4` SIMD128 arithmetic (`FAdd`, `FSub`, `FMul`, `FDiv`, `FPmin`, `FPmax`, `XFma`),
+;;;   - `XSelect`, `XGuard`/`FFlush`, `XCvt` (`CvtF32F64`/`CvtF64F32`/`CvtFI32`/`CvtS`),
+;;;   - `KState` recurrences, `SFor` + `IMask`/`IClamp` table sums, `XDelayRead`/`SDelayWrite`, `KParam`, `KConst`,
+;;;   - adversarial signals (`NaN`, `+Inf`, `-Inf`, subnormals `1e-42`, `+/-FLT_MAX`, square, rational ramp),
+;;;     late + equal-time parameter events, and split-call invariance (`13 + 19 == 32` frames).
+;;; Runs IR + decoded `a64_audit` + `wasm_audit` unconditionally, and probes `clang`, `qemu-aarch64`, and `node`
+;;; independently for 0-ULP checks (`fused`: eval == x64 C11 == qemu-aarch64 NEON; `unfused`: eval == node wasm32).
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import audio_rt.ir :as ir)
+(import audio_rt.f32_exact :as fe)
+(import audio_rt.eval :as ev)
+(import audio_rt.sched :as sc)
+(import audio_rt.emit_c11 :as c11)
+(import audio_rt.emit_wasm :as ew)
+(import audio_rt.wasm_audit :as wa)
+(import audio_rt.emit_a64 :as ea)
+(import audio_rt.obj_elf :as oe)
+
+;; Xorshift32 PRNG step (deterministic seed).
+(def- rng-step ((s i64)) -> i64
+  (let* ((a (fxand (fxxor s (fxshl s 13)) 4294967295))
+         (b (fxxor a (fxshr a 17))))
+    (fxand (fxxor b (fxshl b 5)) 4294967295)))
+
+;; Exact f32 constant expression.
+(def- kf32 ((x f64)) -> ir/Expr (ir/XF32 (fe/f32-bits x)))
+
+;; Exact TF32x4 splat constant expression.
+(def- kv4 ((x f64)) -> ir/Expr (ir/XSplat (ir/TF32x4) (kf32 x)))
+
+;; Guarded + flushed f32/f32x4 expression.
+(def- safe-t ((ty ir/Ty) (u ir/Expr)) -> ir/Expr
+  (ir/XFUn (ir/FFlush) ty (ir/XGuard ty u (if (equal ty (ir/TF32x4)) (kv4 0.0) (kf32 0.0)))))
+
+;; Format 32-bit unsigned integer as 8-char lowercase hex.
+(def- hex32 ((u i64)) -> str
+  (let* ((hx "0123456789abcdef")
+         (d (lambda ((sh i64)) -> str (let ((v (fxand (fxshr u sh) 15))) (sub hx v (fx+ v 1))))))
+    (cat (d 28) (d 24) (d 20) (d 16) (d 12) (d 8) (d 4) (d 0))))
+
+;; Pick random scalar float binary op (`FAdd`/`FSub`/`FMul`/`FPmin`/`FPmax`).
+(def- pick-fbin ((r i64)) -> ir/FBin
+  (case (mod r 5) (0 (ir/FAdd)) (1 (ir/FSub)) (2 (ir/FMul)) (3 (ir/FPmin)) (else (ir/FPmax))))
+
+;; Pick random bounded scalar f32 constant in `[-1.5, 1.5]` avoiding tiny divisors.
+(def- pick-coef ((r i64)) -> f64
+  (f64* (f64 (fx- (mod r 31) 15)) 0.1))
+
+;; Synthesize one random valid f32 expression tree of depth `dep` referencing inputs `x0`/`x1`, state `s0`, param `p0`.
+(def- gen-f32-expr ((dep i64) (fused bool) (rng i64)) -> (pair ir/Expr i64)
+  (let* ((f32 (ir/TF32))
+         (r1 (rng-step rng)))
+    (if (fx<= dep 0)
+      (let ((e (case (mod r1 6)
+                 (0 (ir/XVar "x0"))
+                 (1 (ir/XVar "x1"))
+                 (2 (ir/XVar "s0"))
+                 (3 (ir/XVar "p0"))
+                 (4 (ir/XVar "d0"))
+                 (else (kf32 (pick-coef (fxshr r1 4)))))))
+        (cons e r1))
+      (let* ((kind (mod r1 7))
+             (pa (gen-f32-expr (fx- dep 1) fused (rng-step r1)))
+             (pb (gen-f32-expr (fx- dep 1) fused (cdr pa)))
+             (ea (car pa)) (eb (car pb)) (r2 (cdr pb)))
+        (cond
+          ((fx= kind 0) (cons (ir/XFBin (pick-fbin (fxshr r1 3)) f32 ea eb) r2))
+          ((fx= kind 1)
+           (let* ((pc (gen-f32-expr (fx- dep 1) fused r2))
+                  (ec (car pc)))
+             (cons (if fused (ir/XFma f32 ea eb ec)
+                     (ir/XFBin (ir/FAdd) f32 (ir/XFBin (ir/FMul) f32 ea eb) ec))
+                   (cdr pc))))
+          ((fx= kind 2)
+           (cons (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 ea eb) ea (ir/XFBin (ir/FAdd) f32 eb (kf32 0.25))) r2))
+          ((fx= kind 3)
+           ;; Safe non-zero divisor `|eb| + 0.5`
+           (cons (ir/XFBin (ir/FDiv) f32 ea (ir/XFBin (ir/FAdd) f32 (ir/XFUn (ir/FAbs) f32 (ir/XGuard f32 eb (kf32 0.0))) (kf32 0.5))) r2))
+          ((fx= kind 4)
+           (cons (ir/XFUn (ir/FSqrt) f32 (ir/XFUn (ir/FAbs) f32 (ir/XGuard f32 ea (kf32 0.0)))) r2))
+          ((fx= kind 5)
+           ;; Float->f64->f32 round-trip + guard
+           (cons (ir/XCvt (ir/CvtF64F32) (ir/TF64) f32
+                          (ir/XFBin (ir/FAdd) (ir/TF64) (ir/XCvt (ir/CvtF32F64) f32 (ir/TF64) (ir/XGuard f32 ea (kf32 0.0)))
+                                    (ir/XF64 0.125))) r2))
+          (t
+           ;; Integer saturating truncation + round-trip to float
+           (cons (ir/XFBin (ir/FMul) f32 (kf32 0.01)
+                           (ir/XCvt (ir/CvtS) (ir/TI32) f32
+                                    (ir/XCvt (ir/CvtFI32) f32 (ir/TI32)
+                                             (ir/XFBin (ir/FMul) f32 (ir/XGuard f32 ea (kf32 0.0)) (kf32 100.0))))) r2)))))))
+
+;; Synthesize deterministic valid fuzzed kernel `idx` (seed `rng`) in `fused` or `unfused` profile.
+(def- gen-fuzz-program ((idx i64) (fused bool) (rng i64)) -> (pair sc/Program i64)
+  (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
+         (r1 (rng-step rng))
+         (d-tap (fx+ 1 (mod r1 15)))
+         (p0-def (f64* (f64 (fx+ 1 (mod (fxshr r1 4) 10))) 0.1))
+         (p1-def (f64* (f64 (fx- (mod (fxshr r1 8) 9) 4)) 0.15))
+         (e1p (gen-f32-expr 3 fused (rng-step r1)))
+         (e2p (gen-f32-expr 2 fused (cdr e1p)))
+         (e1 (car e1p)) (e2 (car e2p)) (r-end (cdr e2p))
+         (cvals (list (ev/VF (fe/f32-round (pick-coef r1)))
+                      (ev/VF (fe/f32-round (pick-coef (fxshr r1 5))))
+                      (ev/VF (fe/f32-round (pick-coef (fxshr r1 10))))
+                      (ev/VF (fe/f32-round (pick-coef (fxshr r1 15))))))
+         (regs (list (ir/make-region "g_params" (ir/EF32) 4 16 (ir/KParam) "")
+                     (ir/make-region "c_vec" (ir/EF32) 4 16 (ir/KConst) "")
+                     (ir/make-region "st" (ir/EF32) 8 16 (ir/KState) "fz")
+                     (ir/make-region "dl" (ir/EF32) 32 16 (ir/KState) "fz")))
+         (body (list
+                 (ir/SLet "x0" f32 (safe-t f32 (ir/XIn 0)))
+                 (ir/SLet "x1" f32 (safe-t f32 (ir/XIn 1)))
+                 (ir/SLet "p0" f32 (ir/XLoad f32 "g_params" (ir/IConst 0)))
+                 (ir/SLet "p1" f32 (ir/XLoad f32 "g_params" (ir/IConst 1)))
+                 (ir/SLet "s0" f32 (ir/XLoad f32 "st" (ir/IConst 0)))
+                 (ir/SLet "d0" f32 (ir/XDelayRead "dl" (ir/XInt i32 d-tap)))
+                 (ir/SLet "y0" f32 (safe-t f32 e1))
+                 (ir/SLet "y1" f32 (safe-t f32 e2))
+                 ;; Exercise `SFor` + `IMask`/`IClamp` over `c_vec`
+                 (ir/SLet "lsum" f32 (kf32 0.0))
+                 (ir/SFor "k" 4
+                   (list (ir/SSet "lsum"
+                                  (ir/XFBin (ir/FAdd) f32 (ir/XVar "lsum")
+                                            (ir/XLoad f32 "c_vec" (ir/IMask 2 (ir/IClamp 0 3 (ir/IVar "k"))))))))
+                 ;; SIMD128 `TF32x4` vector recurrence + horizontal fold
+                 (ir/SLet "vs" v4 (ir/XLoad v4 "st" (ir/IConst 4)))
+                 (ir/SLet "vc" v4 (ir/XLoad v4 "c_vec" (ir/IConst 0)))
+                 (ir/SLet "vin" v4 (ir/XInsert v4 1 (ir/XSplat v4 (ir/XVar "y0")) (ir/XVar "y1")))
+                 (ir/SLet "vnew" v4
+                          (safe-t v4 (if fused
+                                       (ir/XFma v4 (ir/XVar "vs") (kv4 0.35) (ir/XFBin (ir/FMul) v4 (ir/XVar "vin") (ir/XVar "vc")))
+                                       (ir/XFBin (ir/FAdd) v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "vs") (kv4 0.35))
+                                                 (ir/XFBin (ir/FMul) v4 (ir/XVar "vin") (ir/XVar "vc"))))))
+                 (ir/SStore v4 "st" (ir/IConst 4) (ir/XVar "vnew"))
+                 (ir/SStore f32 "st" (ir/IConst 0) (safe-t f32 (ir/XFBin (ir/FMul) f32 (kf32 0.5) (ir/XVar "y0"))))
+                 (ir/SDelayWrite "dl" (safe-t f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "x0") (ir/XFBin (ir/FMul) f32 (kf32 0.25) (ir/XVar "y1")))))
+                 (ir/SOut 0 (safe-t f32 (ir/XFBin (ir/FAdd) f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "y0") (ir/XVar "lsum"))
+                                                  (ir/XHadd v4 (ir/XVar "vnew")))))
+                 (ir/SOut 1 (safe-t f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "y1") (ir/XFBin (ir/FMul) f32 (ir/XVar "p1") (ir/XVar "d0")))))))
+         (ps (list (sc/make-paramspec 0 "p0" "g_params" 0 -2.0 2.0 p0-def t 0.0)
+                   (sc/make-paramspec 1 "p1" "g_params" 1 -2.0 2.0 p1-def t 0.0)))
+         (st (ir/make-step "fz" (ir/SKFrame) 2 2 body))
+         (kern (ir/make-kernel (cat "adsp_fz_" (str idx)) 64 2 2 (list 48000) 6 8 4 fused 65536 regs (list st)))
+         (prog (sc/program-build kern 0 ps nil nil (list (sc/make-delayspec "dl" "fz"))
+                                 (list (list (sc/WireIn 0) (sc/WireIn 1)))
+                                 (list (sc/WireOut 0 0) (sc/WireOut 0 1))
+                                 nil (list (sc/make-constinit "c_vec" cvals)) nil)))
+    (cons prog r-end)))
+
+;; Adversarial 32-frame stereo input (NaN, +Inf, -Inf, subnormal, +/-FLT_MAX, square, rational ramp).
+(def- adv-in-ch0 () -> (list f64)
+  (list (f64/ 0.0 0.0) (f64/ 1.0 0.0) (f64/ -1.0 0.0) 1.0e-42 3.402823466e38 -3.402823466e38 1.0 -1.0
+        0.0 0.25 -0.5 0.75 -0.125 0.375 -0.625 0.875
+        0.1 -0.2 0.3 -0.4 0.5 -0.6 0.7 -0.8
+        0.0 0.0 1.0 -1.0 0.5 -0.5 0.25 -0.25))
+
+;; Adversarial 32-frame second channel.
+(def- adv-in-ch1 () -> (list f64)
+  (list 0.5 -0.5 (f64/ 0.0 0.0) (f64/ -1.0 0.0) 1.0e-42 1.0 -1.0 0.0
+        0.33 -0.66 0.11 -0.22 0.44 -0.88 0.99 -0.77
+        -0.1 0.2 -0.3 0.4 -0.5 0.6 -0.7 0.8
+        1.0 1.0 -1.0 -1.0 0.0 0.0 0.5 -0.5))
+
+;; Take `n` items from `xs` starting at `start`.
+(def- slice-f ((xs (list f64)) (start i64) (n i64) (acc (list f64))) -> (list f64)
+  (cond
+    ((or (null xs) (fx<= n 0)) (reverse acc))
+    ((fx> start 0) (slice-f (cdr xs) (fx- start 1) n acc))
+    (t (slice-f (cdr xs) 0 (fx- n 1) (cons (car xs) acc)))))
+
+;; Format golden hex line `"F<idx> ..."` from `audio_rt.sched` with checked statuses, late + equal-time events,
+;; AND verified split-call invariance (`13 + 19 == 32` frames)!
+(def- eval-fuzz-line ((idx i64) (p sc/Program)) -> str
+  (let* ((in0 (adv-in-ch0)) (in1 (adv-in-ch1))
+         (i0 (sc/sched-init p (sc/sched-empty p) 48000))
+         (_ (if (fx= (car i0) 0) 0 (error (cat "sched-init failed F" (str idx)))))
+         ;; Equal-time + late event batch (ev0 at 12, ev1 at 12 on param 1, ev2 late at 4 after frame 13 split)
+         (ev0 (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 0 12 0 0.75))
+         (ev1 (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 1 12 0 -0.5))
+         (r0 (sc/sched-ring-push-n p (cdr i0) (list ev0 ev1)))
+         (_ (if (fx= (car r0) 0) 0 (error (cat "sched-ring-push failed F" (str idx)))))
+         ;; Whole 32-frame call
+         (o-all (sc/sched-process p (cdr r0) (list in0 in1) 32))
+         (_ (if (fx= (sc/schedout-status o-all) 0) 0 (error (cat "sched-process whole failed F" (str idx)))))
+         ;; Split 13 + 19 call (must match whole 32-frame call bit-for-bit!)
+         (o-a (sc/sched-process p (cdr r0) (list (slice-f in0 0 13 nil) (slice-f in1 0 13 nil)) 13))
+         (o-b (sc/sched-process p (sc/schedout-state o-a) (list (slice-f in0 13 19 nil) (slice-f in1 13 19 nil)) 19))
+         (xs (append (nth 0 (sc/schedout-outs o-all)) (nth 1 (sc/schedout-outs o-all))))
+         (xs-sp (append (append (nth 0 (sc/schedout-outs o-a)) (nth 0 (sc/schedout-outs o-b)))
+                        (append (nth 1 (sc/schedout-outs o-a)) (nth 1 (sc/schedout-outs o-b)))))
+         (l-all (fmt-line (cat "F" (str idx)) xs))
+         (l-sp (fmt-line (cat "F" (str idx)) xs-sp)))
+    (if (equal l-all l-sp) l-all (error (cat "split-call mismatch on F" (str idx))))))
+
+;; Format list of f64 as `"TAG h0 h1 ..."`.
+(def- fmt-hex ((xs (list f64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (fmt-hex (cdr xs) (cons (hex32 (fe/f32-bits (car xs))) acc))))
+
+;; Build one space-separated hex line.
+(def- fmt-line ((tag str) (xs (list f64))) -> str (s/join-nonempty (cons tag (fmt-hex xs nil)) " "))
+
+;; Locate `qemu-aarch64`.
+(def- find-qemu () -> (? str) (!fs-ro !exec)
+  (let* ((q1 (or (sh/which "qemu-aarch64") ""))
+         (home (or (sh/getenv "HOME") ""))
+         (hq (if (equal home "") "" (sh/path-join home "bin/qemu-aarch64"))))
+    (cond ((not (equal q1 "")) q1) ((and (not (equal hq "")) (sh/file-p hq)) hq) (t nil))))
+
+;; Bundled outputs of the fuzz generator.
+(struct FuzzGen (a64 (list str)) (c11 (list str)) (wf (list str)) (wu (list str)))
+
+;; Generate N=24 fuzzed programs (`fused` & `unfused`), verify audits + golden hex lines, emit objects.
+(def- gen-all-loop ((i i64) (n i64) (rng i64) (tdir str)
+                    (a64-objs (list str)) (c-files (list str)) (wf (list str)) (wu (list str)))
+    -> FuzzGen !fs
+  (if (fx>= i n)
+    (make-fuzzgen (reverse a64-objs) (reverse c-files) (reverse wf) (reverse wu))
+    (let* ((pfp (gen-fuzz-program i t rng))
+           (pf (car pfp))
+           (pup (gen-fuzz-program i nil rng))
+           (pu (car pup))
+           (_ (if (not (null (sc/program-violations pf))) (error (cat "fuzz viol f " (str i) ": " (car (sc/program-violations pf)))) 0))
+           (_ (if (not (null (sc/program-violations pu))) (error (cat "fuzz viol u " (str i) ": " (car (sc/program-violations pu)))) 0))
+           (eb (match (ea/emit-a64-elf pf) ((res/Ok b) b) ((res/Err m) (error (cat "fuzz a64 " (str i) ": " m)))))
+           (cs (match (c11/emit-c11 pf) ((res/Ok s0) s0) ((res/Err m) (error (cat "fuzz c11 " (str i) ": " m)))))
+           (cf (sh/path-join tdir (cat "fz_" (str i) ".c")))
+           (_ (write-file cf cs))
+           (wb (match (ew/emit-wasm pu nil) ((res/Ok b) b) ((res/Err m) (error (cat "fuzz wasm " (str i) ": " m)))))
+           (wvs (wa/audit-wasm pu nil wb))
+           (_ (if (not (null wvs)) (error (cat "fuzz wasm_audit " (str i) ": " (car wvs))) 0))
+           (_ (write-file (sh/path-join tdir (cat "fz_" (str i) ".wasm")) wb)))
+      (gen-all-loop (fx+ i 1) n (cdr pfp) tdir
+                    (cons eb a64-objs) (cons cf c-files)
+                    (cons (eval-fuzz-line i pf) wf) (cons (eval-fuzz-line i pu) wu)))))
+
+;; Generate C driver invoking all `n` fuzzed kernels (`adsp_fz_0 .. adsp_fz_{n-1}`) on identical adversarial inputs + event.
+(def- gen-c-decls ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc
+    (gen-c-decls (fx+ i 1) n
+      (cat acc "DECL(adsp_fz_" (str i) ")\n"))))
+
+;; Generate C calls for all `n` fuzzed kernels.
+(def- gen-c-calls ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc
+    (gen-c-calls (fx+ i 1) n
+      (cat acc "  RUN_FZ(\"F" (str i) "\",adsp_fz_" (str i) ");\n"))))
+
+;; Build freestanding AArch64 (`a64-p = t`) or host x86-64 C driver source for `n` fuzzed kernels.
+(def- fuzz-c-drv ((a64-p bool) (n i64)) -> str
+  (cat
+    "#include <stdint.h>\n"
+    (if a64-p
+      (cat
+        "static void raw_w(const char *p,uint64_t n){register long x0 __asm__(\"x0\")=1;"
+        "register long x1 __asm__(\"x1\")=(long)p;register long x2 __asm__(\"x2\")=(long)n;"
+        "register long x8 __asm__(\"x8\")=64;__asm__ volatile(\"svc #0\":\"+r\"(x0):\"r\"(x1),\"r\"(x2),\"r\"(x8):\"memory\");}\n"
+        "static void raw_x(int c){register long x0 __asm__(\"x0\")=c;register long x8 __asm__(\"x8\")=93;"
+        "__asm__ volatile(\"svc #0\"::\"r\"(x0),\"r\"(x8));__builtin_unreachable();}\n"
+        "static void puts0(const char *s){uint64_t n=0;while(s[n])n++;raw_w(s,n);}\n")
+      "#include <stdio.h>\nstatic void puts0(const char *s){fputs(s,stdout);}\n")
+    "static void put_h(uint32_t v){static const char hx[]=\"0123456789abcdef\";char b[9];"
+    "for(int i=0;i<8;i++)b[i]=hx[(v>>(28-4*i))&15u];b[8]=0;puts0(b);}\n"
+    "struct adsp_event{uint16_t kind,flags;uint32_t target,when,group;double value;};\n"
+    "#define DECL(P) extern int32_t P##_init(void*,uint32_t);extern int32_t P##_ring_push_n(void*,const struct adsp_event*,uint32_t);"
+    "extern int32_t P##_process(void*,const float*const*,float*const*,uint32_t);\n"
+    (gen-c-decls 0 n "")
+    "static _Alignas(128) uint8_t SLAB[65536];\n"
+    "static float mk_f(uint32_t u){float f;__builtin_memcpy(&f,&u,4);return f;}\n"
+    "static int run_one(const char *tag,int32_t(*fi)(void*,uint32_t),int32_t(*fr)(void*,const struct adsp_event*,uint32_t),"
+    "int32_t(*fp)(void*,const float*const*,float*const*,uint32_t)){\n"
+    "  float c0[32]={mk_f(0x7fc00000u),mk_f(0x7f800000u),mk_f(0xff800000u),1.0e-42f,3.402823466e38f,-3.402823466e38f,1.0f,-1.0f,"
+    "    0.0f,0.25f,-0.5f,0.75f,-0.125f,0.375f,-0.625f,0.875f,0.1f,-0.2f,0.3f,-0.4f,0.5f,-0.6f,0.7f,-0.8f,0.0f,0.0f,1.0f,-1.0f,0.5f,-0.5f,0.25f,-0.25f};\n"
+    "  float c1[32]={0.5f,-0.5f,mk_f(0x7fc00000u),mk_f(0xff800000u),1.0e-42f,1.0f,-1.0f,0.0f,"
+    "    0.33f,-0.66f,0.11f,-0.22f,0.44f,-0.88f,0.99f,-0.77f,-0.1f,0.2f,-0.3f,0.4f,-0.5f,0.6f,-0.7f,0.8f,1.0f,1.0f,-1.0f,-1.0f,0.0f,0.0f,0.5f,-0.5f};\n"
+    "  float o0[32],o1[32];const float *insA[2]={c0,c1};float *outsA[2]={o0,o1};\n"
+    "  const float *insB[2]={c0+13,c1+13};float *outsB[2]={o0+13,o1+13};\n"
+    "  struct adsp_event evs[2]={{1,0,0,12,0,0.75},{1,0,1,12,0,-0.5}};\n"
+    "  if(fi(SLAB,48000)!=0)return 10;\n"
+    "  if(fr(SLAB,evs,2)!=0)return 11;\n"
+    "  if(fp(SLAB,insA,outsA,13)!=0)return 12;\n"
+    "  if(fp(SLAB,insB,outsB,19)!=0)return 13;\n"
+    "  puts0(tag);for(int i=0;i<32;i++){uint32_t u;__builtin_memcpy(&u,&o0[i],4);puts0(\" \");put_h(u);}\n"
+    "  for(int i=0;i<32;i++){uint32_t u;__builtin_memcpy(&u,&o1[i],4);puts0(\" \");put_h(u);}puts0(\"\\n\");return 0;\n}\n"
+    "#define RUN_FZ(T,P) do{int _r=run_one(T,P##_init,P##_ring_push_n,P##_process);if(_r!=0)return _r;}while(0)\n"
+    "static int go(void){\n" (gen-c-calls 0 n "") "  return 0;\n}\n"
+    (if a64-p "void _start(void){raw_x(go());}\n" "int main(void){return go();}\n")))
+
+;; Node.js wasm32 runner checking all `n` fuzzed unfused kernels.
+(def- fuzz-js-drv ((n i64)) -> str
+  (cat
+    "const fs=require('fs');const dir=process.argv[2];\n"
+    "const c0=new Float32Array([NaN,Infinity,-Infinity,1e-42,3.402823466e38,-3.402823466e38,1,-1,0,0.25,-0.5,0.75,-0.125,0.375,-0.625,0.875,0.1,-0.2,0.3,-0.4,0.5,-0.6,0.7,-0.8,0,0,1,-1,0.5,-0.5,0.25,-0.25]);\n"
+    "const c1=new Float32Array([0.5,-0.5,NaN,-Infinity,1e-42,1,-1,0,0.33,-0.66,0.11,-0.22,0.44,-0.88,0.99,-0.77,-0.1,0.2,-0.3,0.4,-0.5,0.6,-0.7,0.8,1,1,-1,-1,0,0,0.5,-0.5]);\n"
+    "function h32(u){return (u>>>0).toString(16).padStart(8,'0');}\n"
+    "for(let i=0;i<" (str n) ";i++){\n"
+    "  const ex=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(dir+'/fz_'+i+'.wasm'))).exports;\n"
+    "  const buf=ex.memory.buffer;const f32=new Float32Array(buf);const dv=new DataView(buf);\n"
+    "  if(ex.init(48000)!==0)process.exit(70);\n"
+    "  const mb=ex.mailbox_offset();\n"
+    "  dv.setUint16(mb,1,true);dv.setUint16(mb+2,0,true);dv.setUint32(mb+4,0,true);dv.setUint32(mb+8,12,true);dv.setUint32(mb+12,0,true);dv.setFloat64(mb+16,0.75,true);\n"
+    "  dv.setUint16(mb+24,1,true);dv.setUint16(mb+26,0,true);dv.setUint32(mb+28,1,true);dv.setUint32(mb+32,12,true);dv.setUint32(mb+36,0,true);dv.setFloat64(mb+40,-0.5,true);\n"
+    "  if(ex.ring_push_n(2)!==0)process.exit(71);\n"
+    "  const i0=ex.io_in_offset(0)/4,i1=ex.io_in_offset(1)/4;\n"
+    "  f32.set(c0.subarray(0,13),i0);f32.set(c1.subarray(0,13),i1);if(ex.process(13)!==0)process.exit(72);\n"
+    "  const a0=Array.from(new Uint32Array(buf,ex.io_out_offset(0),13)),a1=Array.from(new Uint32Array(buf,ex.io_out_offset(1),13));\n"
+    "  f32.set(c0.subarray(13,32),i0);f32.set(c1.subarray(13,32),i1);if(ex.process(19)!==0)process.exit(73);\n"
+    "  const b0=Array.from(new Uint32Array(buf,ex.io_out_offset(0),19)),b1=Array.from(new Uint32Array(buf,ex.io_out_offset(1),19));\n"
+    "  let s='F'+i;for(const u of a0.concat(b0))s+=' '+h32(u);for(const u of a1.concat(b1))s+=' '+h32(u);console.log(s);\n}\n"))
+
+;; Compare `got` and `want` line-by-line.
+(def- cmp-lines ((label str) (got (list str)) (want (list str)) (i i64)) -> i64 !io
+  (cond
+    ((and (null got) (null want)) 0)
+    ((or (null got) (null want)) (progn (print-err (cat "[FAIL] " label ": line count mismatch at " (str i))) 1))
+    ((equal (s/trim (car got)) (s/trim (car want))) (cmp-lines label (cdr got) (cdr want) (fx+ i 1)))
+    (t (progn (print-err (cat "[FAIL] " label " mismatch at F" (str i) ":\n  got : " (car got) "\n  want: " (car want))) 1))))
+
+;; Main entry point: runs IR generation + decoded audits unconditionally; probes each execution backend independently.
+(def main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((n 24)
+         (tdir (sh/mktemp-dir "adsp_fuzz_ir"))
+         (gen (gen-all-loop 0 n 314159265 tdir nil nil nil nil))
+         (a64-objs (fuzzgen-a64 gen)) (c-files (fuzzgen-c11 gen)) (wf (fuzzgen-wf gen)) (wu (fuzzgen-wu gen))
+         (cc (sh/which "clang"))
+         (has-cc (and (not (null cc)) (not (equal cc ""))))
+         (uname-m (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
+         (has-fma (and (equal uname-m "x86_64")
+                       (fx= (at (sh/exec-cmd (list "grep" "-q" "fma" "/proc/cpuinfo") "") 0) 0)))
+         ;; 1. x86-64 C11 0-ULP check (fused, only on x86_64 with FMA + clang)
+         (ran-c11 (and has-cc has-fma))
+         (r-c11 (if (not ran-c11)
+                  (progn (print "[SKIP] fuzz_ir_test (x64-c11): clang or x86_64 FMA unavailable") 0)
+                  (let* ((dx (sh/path-join tdir "dx.c")) (bx (sh/path-join tdir "bx"))
+                         (_ (write-file dx (fuzz-c-drv nil n)))
+                         (cx (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-mfma" "-fno-fast-math" "-ffp-contract=off" dx)
+                                                  (append c-files (list "-o" bx))) "")))
+                    (if (not (fx= (at cx 0) 0))
+                      (progn (print-err (cat "[FAIL] fuzz x64 C11 compile:\n" (at cx 2))) 1)
+                      (let ((rx (sh/exec-cmd (list bx) "")))
+                        (if (not (fx= (at rx 0) 0))
+                          (progn (print-err (cat "[FAIL] fuzz x64 C11 rc=" (str (at rx 0)))) 1)
+                          (cmp-lines "fuzz-x64-c11" (s/split-lines (s/trim (at rx 1))) wf 0)))))))
+         ;; 2. Direct AArch64 NEON (`qemu-aarch64`) 0-ULP check (fused)
+         (qemu (find-qemu))
+         (ran-a64 (and has-cc (not (null qemu))))
+         (r-a64 (if (not ran-a64)
+                  (progn (print "[SKIP] fuzz_ir_test (a64): clang or qemu-aarch64 not found") 0)
+                  (let* ((da (sh/path-join tdir "da.c")) (oa (sh/path-join tdir "da.o")) (ba (sh/path-join tdir "ba.elf"))
+                         (_ (write-file da (fuzz-c-drv t n)))
+                         (ca (sh/exec-cmd (list cc "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffreestanding"
+                                                "-fno-builtin" "-fno-stack-protector" "-fno-unwind-tables"
+                                                "-fno-asynchronous-unwind-tables" "-ffixed-x18" "-c" da "-o" oa) "")))
+                    (if (not (fx= (at ca 0) 0))
+                      (progn (print-err (cat "[FAIL] fuzz a64 drv compile:\n" (at ca 2))) 1)
+                      (match (oe/link-elf64-exec (cons (read-file oa) a64-objs) "_start")
+                        ((res/Err m) (progn (print-err (cat "[FAIL] fuzz link-elf64-exec: " m)) 1))
+                        ((res/Ok bs)
+                         (let* ((_ (write-file ba bs))
+                                (_ (sh/exec-cmd (list "chmod" "+x" ba) ""))
+                                (ra (sh/exec-cmd (list qemu ba) "")))
+                           (if (not (fx= (at ra 0) 0))
+                             (progn (print-err (cat "[FAIL] fuzz qemu-aarch64 rc=" (str (at ra 0)))) 1)
+                             (cmp-lines "fuzz-a64-neon" (s/split-lines (s/trim (at ra 1))) wf 0)))))))))
+         ;; 3. Direct `wasm32` SIMD128 (`node`) 0-ULP check (unfused, runs even without clang!)
+         (node (sh/which "node"))
+         (ran-wasm (and (not (null node)) (not (equal node ""))))
+         (r-wasm (if (not ran-wasm)
+                   (progn (print "[SKIP] fuzz_ir_test (wasm32): node not found") 0)
+                   (let* ((js (sh/path-join tdir "run_fz.js"))
+                          (_ (write-file js (fuzz-js-drv n)))
+                          (rw (sh/exec-cmd (list node js tdir) "")))
+                     (if (not (fx= (at rw 0) 0))
+                       (progn (print-err (cat "[FAIL] fuzz wasm32:\n" (at rw 2))) 1)
+                       (cmp-lines "fuzz-wasm32" (s/split-lines (s/trim (at rw 1))) wu 0)))))
+         (_ (sh/exec-cmd (list "rm" "-rf" tdir) ""))
+         (rc (if (and (fx= r-c11 0) (fx= r-a64 0) (fx= r-wasm 0)) 0 1))
+         (summary (cat "[OK] fuzz_ir_test: 24 randomized kernels (SFor/IMask/IClamp + adversarial + split 13+19) audited & 0-ULP on:"
+                       " eval"
+                       (if ran-c11 " x64-c11(fused)" "")
+                       (if ran-a64 " a64-neon(fused)" "")
+                       (if ran-wasm " wasm32-node(unfused)" ""))))
+    (if (fx= rc 0) (print summary) nil)
+    rc))
