@@ -101,7 +101,10 @@
       ((fx>= (hexv (byte s i)) 0)
        (bind (v e) (hex-run s i n 0 0)
          (let ((cp (if (or (fx= v 0) (and (fx>= v 55296) (fx<= v 57343)) (fx> v 1114111)) 65533 v))
-               (e2 (if (and (fx< e n) (ws? (byte s e))) (fx+ e 1) e)))
+               (e2 (cond
+                     ((and (fx< (fx+ e 1) n) (fx= (byte s e) 13) (fx= (byte s (fx+ e 1)) 10)) (fx+ e 2))
+                     ((and (fx< e n) (ws? (byte s e))) (fx+ e 1))
+                     (t e))))
            (values cp e2))))
       (t (values -1 (fx+ i 1)))))
 
