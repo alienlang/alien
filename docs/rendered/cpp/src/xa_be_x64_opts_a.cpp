@@ -6637,14 +6637,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// True when inverted loop body starting at `xs` reaches back-edge `(7 h)` within `k` ops without indirect jumps.
+/// True when inverted loop body starting at `xs` reaches back-edge `(7 h)` within `k` ops without calls or indirect jumps.
 // local
 [[nodiscard]] AlVal xa_be_x64_tight_b1_p(auto xs, auto h, auto k) {
   if (al_is_null(xs) || (k <= int64_t{0})) {
     return nullptr;
   } else if ((al_head(al_head(xs)) == int64_t{7}) && al_equal(al_nth(int64_t{1}, al_head(xs)), h)) {
     return true;
-  } else if (al_head(al_head(xs)) == int64_t{60}) {
+  } else if (al_truthy([&]() -> AlVal {
+    const auto op = al_head(al_head(xs));
+    return ((op == int64_t{9}) || (op == int64_t{59}) || (op == int64_t{60}));
+  }())) {
     return nullptr;
   } else {
     return xa_be_x64_tight_b1_p(al_tail(xs), h, al_fx_sub(k, int64_t{1}));
