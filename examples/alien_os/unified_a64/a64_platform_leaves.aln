@@ -5,7 +5,7 @@
 ;; Class (c) AArch64 platform leaves: EM_AARCH64 ELF64 admission and strict W^X L3 PTE codec.
 (def xa-a64-platform-mod-src ()
   '(;; Validates a static EM_AARCH64 (183) ET_EXEC ELF64 image with strict W^X, checked page-rounded
-    ;; PT_LOAD span/overlap/bounds in [0x40000000, 0x40100000), and file-backed PF_X e_entry.
+    ;; PT_LOAD span/overlap/bounds in [0x00400000, 0x00500000), and file-backed PF_X e_entry.
     ;; Returns phnum (1..16) on success, or negative error: -1 bad header, -2 W+X, -3 filesz>memsz,
     ;; -4 truncated, -5 out-of-window, -6 overlapping rounded PT_LOAD, -7 bad e_entry, -9 not ET_EXEC.
     (def elf_hdr_check_a64 ((img (slice u8))) -> i64
@@ -44,7 +44,7 @@
                            (end i64 (+ vaddr memsz))
                            (hi i64 (bit-and (+ end 4095) -4096)))
                       (if (or (u< end vaddr) (u< hi end) (u<= hi lo)
-                              (u< lo 1073741824) (u> hi 1074790400))
+                              (u< lo 4194304) (u> hi 5242880))
                         (return -5))
                       (let ((j i64 0))
                         (while (< j i)
