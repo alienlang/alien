@@ -61,7 +61,7 @@ Platform builds that ship tuned forks (for example Android's Chromium-derived SI
 - **G6 Safety (merge gate):** totality, resource budgets, fuzzing, and proofs as defined in Sections 7 and 8.
 - **G7 Portability (merge gate):** identical results on the release matrix of Section 9.5.
 
-Non-goals: GIF codec changes, lossy WebP encoding, AVIF and HEIC, GPU shaders, and video. (Wave 10 extends the original scope to add pure-Alien JPEG encoding, R4 SIMD JPEG decode acceleration, Lean proofs P12..P14, Wasm32 promotion, and a pinned `libjpeg-turbo` oracle per [W10 Addendum](ALIEN-MOBILE-MEDIA-JPEG-ADDENDUM.md).)
+Non-goals: GIF codec changes (other than decode-only module extraction in Wave 11), AVIF and HEIC, GPU shaders, and video. (Wave 10 extends the original scope to add pure-Alien JPEG encoding, R4 SIMD JPEG decode acceleration, Lean proofs P12..P14, Wasm32 promotion, and a pinned `libjpeg-turbo` oracle per [W10 Addendum](ALIEN-MOBILE-MEDIA-JPEG-ADDENDUM.md). Wave 11 extends scope to unified EXIF orientation & packed-frame `D4` auto-orient, opt-in pure-Alien RFC 6386 VP8 lossy WebP keyframe encoding, Lean proofs P15..P16, and the modular `ext/media_mobile/` C11/iOS/Android/Web SDK per [W11 Addendum](ALIEN-MOBILE-MEDIA-W11-ADDENDUM.md).)
 
 ## 2. Measured Baseline (x86-64, directional)
 
@@ -771,6 +771,7 @@ These are directional estimates from the scratch phase loops of Section 2.3. W1 
 8. **W8 VP8 lossy, container, and animation** (addenda first). Target: G4 stage 1.
 9. **W9 encoders** (VP8L and PNG; addenda first, after profiles). Targets: G2 and G3 encode.
 10. **W10 JPEG** ([W10 Addendum](ALIEN-MOBILE-MEDIA-JPEG-ADDENDUM.md)): opt-in pure-Alien Baseline DCT JPEG encoder (`lib/jpeg_enc*.aln`, `lib/jpeg_fdct.aln`), R4 SIMD YCbCr-to-RGB decode acceleration, Lean proofs P12..P14, Wasm32 promotion, 2,000-mutant fuzzing, and 4 scored JPEG rows against pinned `libjpeg-turbo 3.1.0` (migrating the scored set from 19 to 23 rows).
+11. **W11 EXIF Auto-Orient, VP8 Lossy Encode & Mobile/Web SDK** ([W11 Addendum](ALIEN-MOBILE-MEDIA-W11-ADDENDUM.md)): decode-only splits (`lib/png_decode.aln`, `lib/gif_decode.aln`, `lib/bmp_decode.aln`, `lib/media_decode_core.aln`), unified TIFF IFD0 EXIF orientation & packed-frame `D4` auto-orient (`lib/media_exif*.aln`, `frame-orient`), opt-in pure-Alien RFC 6386 VP8 lossy WebP keyframe encoder (`lib/webp_vp8_enc*.aln`), Lean proofs P15..P16, and modular `ext/media_mobile/` C11/iOS/Android/Web embeddable SDK.
 
 ### 10.3 Planned new files
 
