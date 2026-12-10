@@ -134,18 +134,28 @@
   (check "unpack short qb raises" (raises-p (lambda () (q/quant-mlp-unpack-f32 (q/make-quantmlppack 8 2 4 4 (u8-vec-make 7 0) (f32-vec-make 4 0.0))))))
   (check "unpack short qp raises" (raises-p (lambda () (q/quant-mlp-unpack-f32 (q/make-quantmlppack 8 2 4 4 (u8-vec-make 8 0) (f32-vec-make 3 0.0))))))
   (let* ((nan-v (f64/ 0.0 0.0)) (pinf (f64/ 1.0 0.0)) (ninf (f64/ -1.0 0.0))
-         (w-nan0 (put (f32-vec-make 8 0.5) 0 nan-v))
-         (w-nan5 (put (f32-vec-make 8 0.5) 5 nan-v))
-         (w-pinf (put (f32-vec-make 8 0.5) 3 pinf))
-         (w-ninf (put (f32-vec-make 8 0.5) 7 ninf)))
-    (check "int8 NaN@0 raises" (raises-p (lambda () (q/quant-mlp-int8-pack-f32 w-nan0 2 4))))
-    (check "int8 NaN@5 raises" (raises-p (lambda () (q/quant-mlp-int8-pack-f32 w-nan5 2 4))))
-    (check "int8 +Inf raises" (raises-p (lambda () (q/quant-mlp-int8-pack-f32 w-pinf 2 4))))
-    (check "int8 -Inf raises" (raises-p (lambda () (q/quant-mlp-int8-pack-f32 w-ninf 2 4))))
-    (check "int4 NaN@0 raises" (raises-p (lambda () (q/quant-mlp-int4-pack-f32 w-nan0 2 4))))
-    (check "int4 NaN@5 raises" (raises-p (lambda () (q/quant-mlp-int4-pack-f32 w-nan5 2 4))))
-    (check "int4 +Inf raises" (raises-p (lambda () (q/quant-mlp-int4-pack-f32 w-pinf 2 4))))
-    (check "int4 -Inf raises" (raises-p (lambda () (q/quant-mlp-int4-pack-f32 w-ninf 2 4)))))
+         (qp-nan-s (put (f32-vec-make 4 0.1) 0 nan-v))
+         (qp-inf-s (put (f32-vec-make 4 0.1) 2 pinf))
+         (qp-neg-s (put (f32-vec-make 4 0.1) 0 -0.01))
+         (qp-nan-b (put (f32-vec-make 4 0.1) 1 nan-v))
+         (qp-inf-b (put (f32-vec-make 4 0.1) 3 ninf)))
+    (check "unpack NaN scale raises" (raises-p (lambda () (q/quant-mlp-unpack-f32 (q/make-quantmlppack 8 2 4 4 (u8-vec-make 8 0) qp-nan-s)))))
+    (check "unpack +Inf scale raises" (raises-p (lambda () (q/quant-mlp-unpack-f32 (q/make-quantmlppack 8 2 4 4 (u8-vec-make 8 0) qp-inf-s)))))
+    (check "unpack neg scale raises" (raises-p (lambda () (q/quant-mlp-unpack-f32 (q/make-quantmlppack 8 2 4 4 (u8-vec-make 8 0) qp-neg-s)))))
+    (check "unpack NaN bias raises" (raises-p (lambda () (q/quant-mlp-unpack-f32 (q/make-quantmlppack 8 2 4 4 (u8-vec-make 8 0) qp-nan-b)))))
+    (check "unpack -Inf bias raises" (raises-p (lambda () (q/quant-mlp-unpack-f32 (q/make-quantmlppack 8 2 4 4 (u8-vec-make 8 0) qp-inf-b)))))
+    (let* ((w-nan0 (put (f32-vec-make 8 0.5) 0 nan-v))
+           (w-nan5 (put (f32-vec-make 8 0.5) 5 nan-v))
+           (w-pinf (put (f32-vec-make 8 0.5) 3 pinf))
+           (w-ninf (put (f32-vec-make 8 0.5) 7 ninf)))
+      (check "int8 NaN@0 raises" (raises-p (lambda () (q/quant-mlp-int8-pack-f32 w-nan0 2 4))))
+      (check "int8 NaN@5 raises" (raises-p (lambda () (q/quant-mlp-int8-pack-f32 w-nan5 2 4))))
+      (check "int8 +Inf raises" (raises-p (lambda () (q/quant-mlp-int8-pack-f32 w-pinf 2 4))))
+      (check "int8 -Inf raises" (raises-p (lambda () (q/quant-mlp-int8-pack-f32 w-ninf 2 4))))
+      (check "int4 NaN@0 raises" (raises-p (lambda () (q/quant-mlp-int4-pack-f32 w-nan0 2 4))))
+      (check "int4 NaN@5 raises" (raises-p (lambda () (q/quant-mlp-int4-pack-f32 w-nan5 2 4))))
+      (check "int4 +Inf raises" (raises-p (lambda () (q/quant-mlp-int4-pack-f32 w-pinf 2 4))))
+      (check "int4 -Inf raises" (raises-p (lambda () (q/quant-mlp-int4-pack-f32 w-ninf 2 4))))))
   (let* ((nr 8) (k 13) (tot (fx* nr k))
          (w (make-quant-src tot k 12345))
          (p8 (q/quant-mlp-int8-pack-f32 w nr k))
@@ -171,7 +181,25 @@
                 (str (int ms)) " ms)")))
   t)
 
-;; Runs ptxas -v on every kernel in ks for arch, asserting 0 stack / 0 spill / 0 warnings / 0 bra.uni.
+;; Parses `Used N registers` from ptxas -v stderr, returning -1 if absent.
+(def- parse-ptxas-regs ((err str)) -> i64
+  (let ((i (string-find err "Used " 0)))
+    (if (fx< i 0) -1
+      (let* ((rest (sub err (fx+ i 5) (len err)))
+             (sp (string-find rest " " 0)))
+        (if (fx<= sp 0) -1 (or (int (sub rest 0 sp)) -1))))))
+
+;; Returns register ceiling for kernel `nm` on target `arch` (preserving occupancy across ptxas 12.8 & 13.3).
+(def- ptxas-reg-cap ((nm str) (arch str)) -> i64
+  (cond
+    ((s/contains nm "_q8_gemv_") 40)
+    ((and (equal nm "alien_qmlp_q4_gemv_f32") (or (equal arch "sm_86") (equal arch "sm_89"))) 54)
+    ((s/contains nm "_gemv_") 48)
+    ((s/contains nm "_q4_tc_") 96)
+    ((or (equal arch "sm_100") (equal arch "sm_120")) 96)
+    (t 98)))
+
+;; Runs ptxas -v on every kernel in ks for arch, asserting 0 stack / 0 spill / 0 warnings / reg ceiling.
 (def- ptxas-check-list! ((ptxas str) (dir str) (arch str) (ks (list q/QuantMlpKSpec)) (acc i64)) -> i64 (!fs !exec !try)
   (if (null ks) acc
     (let* ((k (car ks))
@@ -182,25 +210,211 @@
            (ofile (cat dir "/" arch "_" nm ".cubin"))
            (_w (write-file pfile ptx))
            (r (sh/exec-cmd (list ptxas "-v" (cat "--gpu-name=" arch) pfile "-o" ofile) ""))
-           (err (at r 2)))
+           (err (at r 2))
+           (regs (parse-ptxas-regs err))
+           (cap (ptxas-reg-cap nm arch)))
       (check (cat "ptxas " arch " " nm ": " err) (fx= (at r 0) 0))
       (check (cat "ptxas 0 stack/spill " arch " " nm ": " err)
              (s/contains err "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads"))
       (check (cat "ptxas 0 warnings " arch " " nm ": " err) (not (s/contains err "warning")))
+      (check (cat "ptxas regs " arch " " nm " got=" (str regs) " cap=" (str cap))
+             (and (fx> regs 0) (fx<= regs cap)))
       (ptxas-check-list! ptxas dir arch (cdr ks) (fx+ acc 1)))))
 
-;; Verifies all 10 kernels across sm_80/sm_86/sm_90/sm_100 via ptxas -v (40 compiles).
+;; Verifies all 10 kernels across sm_80/86/89/90/100/120 via ptxas -v (60 compiles).
 (def- gate-ptx-matrix! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let ((ptxas (find-cuda-tool "ptxas")))
     (if (equal ptxas "")
       (progn (print "[SKIP] cr19_quant_mlp_ptxas: ptxas not found") t)
-      (let* ((n1 (ptxas-check-list! ptxas dir "sm_80" (q/quant-mlp-all-kernels-for "sm_80") 0))
+      (let* ((k80 (q/quant-mlp-all-kernels-for "sm_80"))
+             (n1 (ptxas-check-list! ptxas dir "sm_80" k80 0))
              (n2 (ptxas-check-list! ptxas dir "sm_86" (q/quant-mlp-all-kernels-for "sm_86") n1))
-             (n3 (ptxas-check-list! ptxas dir "sm_90" (q/quant-mlp-all-kernels-for "sm_90") n2))
-             (n4 (ptxas-check-list! ptxas dir "sm_100" (q/quant-mlp-all-kernels-for "sm_100") n3)))
-        (check "40 ptxas compiles" (fx= n4 40))
-        (print "[OK] cr19_quant_mlp_ptxas (40/40 kernels x sm_80/86/90/100: 0 stack, 0 spill, 0 warnings, 0 bra.uni)")
+             (n3 (ptxas-check-list! ptxas dir "sm_89" k80 n2))
+             (n4 (ptxas-check-list! ptxas dir "sm_90" (q/quant-mlp-all-kernels-for "sm_90") n3))
+             (n5 (ptxas-check-list! ptxas dir "sm_100" (q/quant-mlp-all-kernels-for "sm_100") n4))
+             (n6 (ptxas-check-list! ptxas dir "sm_120" k80 n5)))
+        (check "60 ptxas compiles" (fx= n6 60))
+        (print "[OK] cr19_quant_mlp_ptxas (60/60 kernels x sm_80/86/89/90/100/120: 0 stack, 0 spill, 0 warnings, reg caps)")
         t))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1b: CPU-Only Semantic PTX Prologue Guard Interpreter & NaN-ReLU Pins
+;; ---------------------------------------------------------------------------
+
+;; Splits PTX prologue statements (up to L_CHK_DONE:) into individual semicolon-delimited instructions.
+(def- split-ptx-stmts ((ls (list str)) (acc (list str))) -> (list str)
+  (if (null ls) (reverse acc)
+    (let ((tr (s/trim (car ls))))
+      (cond
+        ((equal tr "L_CHK_DONE:") (reverse (cons tr acc)))
+        ((or (equal tr "") (s/starts-with tr ".") (s/starts-with tr "{") (s/starts-with tr ")"))
+         (split-ptx-stmts (cdr ls) acc))
+        ((s/ends-with tr ":") (split-ptx-stmts (cdr ls) (cons tr acc)))
+        (t (split-ptx-stmts (cdr ls) (append (reverse (s/split-char tr ";")) acc)))))))
+
+;; Resolves a PTX register name or integer literal against `regs`.
+(def- ptx-val ((regs (map str i64)) (tok str)) -> i64
+  (let ((t0 (s/trim tok)))
+    (if (s/starts-with t0 "%") (or (get regs t0) 0) (or (int t0) 0))))
+
+;; Finds label index `lbl` in instruction vector `ins`.
+(def- find-lbl ((ins (vec str)) (lbl str) (i i64)) -> i64
+  (cond
+    ((fx>= i (len ins)) (error (cat "ptx-guard-emu: missing label " lbl)))
+    ((equal (at ins i) lbl) i)
+    (t (find-lbl ins lbl (fx+ i 1)))))
+
+;; Interprets one PTX prologue instruction stream, returning 'trap or 'ok.
+(def- eval-prologue ((ins (vec str)) (pc i64) (regs (map str i64)) (params (map str i64)) (steps i64)) -> sym
+  (cond
+    ((fx> steps 2000) (error "ptx-guard-emu: step budget exceeded"))
+    ((fx>= pc (len ins)) 'ok)
+    (t
+     (let ((st (s/trim (at ins pc))))
+       (cond
+         ((or (equal st "") (s/ends-with st ":")) (eval-prologue ins (fx+ pc 1) regs params (fx+ steps 1)))
+         ((s/starts-with st "@!%")
+          (let* ((sp (string-find st " " 0))
+                 (pr (sub st 2 sp))
+                 (rest (s/trim (sub st (fx+ sp 1) (len st)))))
+            (if (fx= (or (get regs pr) 0) 0)
+              (cond
+                ((s/starts-with rest "bra ")
+                 (eval-prologue ins (find-lbl ins (cat (s/trim (sub rest 4 (len rest))) ":") 0) regs params (fx+ steps 1)))
+                ((equal rest "trap") 'trap)
+                (t (error (cat "ptx-guard-emu: bad @! op " rest))))
+              (eval-prologue ins (fx+ pc 1) regs params (fx+ steps 1)))))
+         ((s/starts-with st "@%")
+          (let* ((sp (string-find st " " 0))
+                 (pr (sub st 1 sp))
+                 (rest (s/trim (sub st (fx+ sp 1) (len st)))))
+            (if (not (fx= (or (get regs pr) 0) 0))
+              (cond
+                ((equal rest "trap") 'trap)
+                ((s/starts-with rest "bra ")
+                 (eval-prologue ins (find-lbl ins (cat (s/trim (sub rest 4 (len rest))) ":") 0) regs params (fx+ steps 1)))
+                (t (error (cat "ptx-guard-emu: bad @ op " rest))))
+              (eval-prologue ins (fx+ pc 1) regs params (fx+ steps 1)))))
+         (t
+          (let* ((sp (string-find st " " 0))
+                 (op (sub st 0 sp))
+                 (args (s/split-char (sub st (fx+ sp 1) (len st)) ","))
+                 (a0 (s/trim (at args 0)))
+                 (a1 (s/trim (at args 1)))
+                 (a2 (if (fx> (length args) 2) (s/trim (at args 2)) "")))
+            (cond
+              ((or (equal op "mov.u32") (equal op "cvt.u64.u32"))
+               (eval-prologue ins (fx+ pc 1) (put regs a0 (ptx-val regs a1)) params (fx+ steps 1)))
+              ((or (equal op "ld.param.u64") (equal op "ld.param.u32"))
+               (let ((pn (sub a1 1 (fx- (len a1) 1))))
+                 (eval-prologue ins (fx+ pc 1) (put regs a0 (or (get params pn) 0)) params (fx+ steps 1))))
+              ((equal op "add.u32")
+               (eval-prologue ins (fx+ pc 1) (put regs a0 (fxand (fx+ (ptx-val regs a1) (ptx-val regs a2)) 4294967295)) params (fx+ steps 1)))
+              ((equal op "shr.u32")
+               (eval-prologue ins (fx+ pc 1) (put regs a0 (fxshr (fxand (ptx-val regs a1) 4294967295) (ptx-val regs a2))) params (fx+ steps 1)))
+              ((equal op "mul.wide.u32")
+               (eval-prologue ins (fx+ pc 1) (put regs a0 (fx* (fxand (ptx-val regs a1) 4294967295) (fxand (ptx-val regs a2) 4294967295))) params (fx+ steps 1)))
+              ((or (equal op "and.b64") (equal op "and.b32"))
+               (eval-prologue ins (fx+ pc 1) (put regs a0 (fxand (ptx-val regs a1) (ptx-val regs a2))) params (fx+ steps 1)))
+              ((s/starts-with op "setp.")
+               (let* ((v1 (ptx-val regs a1)) (v2 (ptx-val regs a2))
+                      (res (cond
+                             ((s/starts-with op "setp.eq.") (fx= v1 v2))
+                             ((s/starts-with op "setp.ne.") (not (fx= v1 v2)))
+                             ((s/starts-with op "setp.gt.") (fx> v1 v2))
+                             ((s/starts-with op "setp.lt.") (fx< v1 v2))
+                             (t (error (cat "ptx-guard-emu: unsupported setp " op))))))
+                 (eval-prologue ins (fx+ pc 1) (put regs a0 (if res 1 0)) params (fx+ steps 1))))
+              (t (error (cat "ptx-guard-emu: unsupported op " op)))))))))))
+
+;; Builds a valid baseline launch state for kernel `(tc-p, bits, dt)` with flags `fl`.
+(def- base-launch ((tc-p bool) (bits i64) (fl i64)) -> (pair (map str i64) (map str i64))
+  (let* ((m 16) (n 32) (k 64)
+         (rb (if (fx= bits 4) 32 64))
+         (gx (if tc-p 1 4)) (gy (if tc-p 1 16))
+         (regs (put (put (put (put (put (put (map) "%ntid.x" 128) "%ntid.y" 1) "%ntid.z" 1)
+                              "%nctaid.x" gx) "%nctaid.y" gy) "%nctaid.z" 1))
+         (ps (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
+               "p_x" 4096) "p_x_len" (fx* m k))
+               "p_w" 8192) "p_w_len" (fx* n rb))
+               "p_qp" 16384) "p_qp_len" (fx* n 2))
+               "p_bias" (if (not (fx= (fxand fl 1) 0)) 20480 0)) "p_bias_len" (if (not (fx= (fxand fl 1) 0)) n 0))
+               "p_res" (if (not (fx= (fxand fl 2) 0)) 24576 0)) "p_res_len" (if (not (fx= (fxand fl 2) 0)) (fx* m n) 0))
+               "p_out" 32768) "p_out_len" (fx* m n))
+               "p_M" m) "p_N" n) "p_K" k) "p_act" 1) "p_flags" fl)))
+    (cons regs ps)))
+
+;; Copies a list of strings into a vector for O(1) PC indexing.
+(def- strs->vec ((ls (list str)) (v (vec str)) (i i64)) -> (vec str)
+  (if (null ls) v (strs->vec (cdr ls) (put v i (car ls)) (fx+ i 1))))
+
+;; Runs full CPU-only guard matrix (controls + 6 NULL traps + dims/grid/lens/align + NaN-ReLU + TC move pin) on one kernel.
+(def- check-kernel-guards! ((k q/QuantMlpKSpec)) -> bool
+  (let* ((nm (q/quantmlpkspec-name k))
+         (ptx (q/quantmlpkspec-ptx k))
+         (tc-p (s/contains nm "_tc_"))
+         (bits (if (s/contains nm "_q4_") 4 8))
+         (st-ls (split-ptx-stmts (s/split-lines ptx) nil))
+         (ins (strs->vec st-ls (vec-make (length st-ls) "") 0))
+         (run (lambda ((r (map str i64)) (p (map str i64))) -> sym (eval-prologue ins 0 r p 0)))
+         (b3 (base-launch tc-p bits 3)) (r3 (car b3)) (p3 (cdr b3))
+         (b0 (base-launch tc-p bits 0)) (b1 (base-launch tc-p bits 1)) (b2 (base-launch tc-p bits 2)))
+    ;; Valid controls (flags 0/1/2/3: NULL bias/res permitted only when disabled!)
+    (check (cat nm " ctrl fl=3") (eq (funcall run r3 p3) 'ok))
+    (check (cat nm " ctrl fl=0 NULL b/r") (eq (funcall run (car b0) (cdr b0)) 'ok))
+    (check (cat nm " ctrl fl=1 NULL r") (eq (funcall run (car b1) (cdr b1)) 'ok))
+    (check (cat nm " ctrl fl=2 NULL b") (eq (funcall run (car b2) (cdr b2)) 'ok))
+    ;; All 6 NULL pointer traps
+    (check (cat nm " NULL p_x") (eq (funcall run r3 (put p3 "p_x" 0)) 'trap))
+    (check (cat nm " NULL p_w") (eq (funcall run r3 (put p3 "p_w" 0)) 'trap))
+    (check (cat nm " NULL p_qp") (eq (funcall run r3 (put p3 "p_qp" 0)) 'trap))
+    (check (cat nm " NULL p_out") (eq (funcall run r3 (put p3 "p_out" 0)) 'trap))
+    (check (cat nm " NULL p_bias (fl=3)") (eq (funcall run r3 (put p3 "p_bias" 0)) 'trap))
+    (check (cat nm " NULL p_res (fl=3)") (eq (funcall run r3 (put p3 "p_res" 0)) 'trap))
+    ;; Dimension, act, flags, grid, block, length, alignment traps
+    (check (cat nm " M=0") (eq (funcall run r3 (put p3 "p_M" 0)) 'trap))
+    (check (cat nm " M=65536") (eq (funcall run r3 (put p3 "p_M" 65536)) 'trap))
+    (check (cat nm " N=0") (eq (funcall run r3 (put p3 "p_N" 0)) 'trap))
+    (check (cat nm " N=65537") (eq (funcall run r3 (put p3 "p_N" 65537)) 'trap))
+    (check (cat nm " K=0") (eq (funcall run r3 (put p3 "p_K" 0)) 'trap))
+    (check (cat nm " K=65537") (eq (funcall run r3 (put p3 "p_K" 65537)) 'trap))
+    (check (cat nm " act=3") (eq (funcall run r3 (put p3 "p_act" 3)) 'trap))
+    (check (cat nm " flags=4") (eq (funcall run r3 (put p3 "p_flags" 4)) 'trap))
+    (check (cat nm " ntid.x=64") (eq (funcall run (put r3 "%ntid.x" 64) p3) 'trap))
+    (check (cat nm " nctaid.x+1") (eq (funcall run (put r3 "%nctaid.x" (fx+ (or (get r3 "%nctaid.x") 0) 1)) p3) 'trap))
+    (check (cat nm " nctaid.y+1") (eq (funcall run (put r3 "%nctaid.y" (fx+ (or (get r3 "%nctaid.y") 0) 1)) p3) 'trap))
+    (check (cat nm " nctaid.z=2") (eq (funcall run (put r3 "%nctaid.z" 2) p3) 'trap))
+    (check (cat nm " short x_len") (eq (funcall run r3 (put p3 "p_x_len" 1023)) 'trap))
+    (check (cat nm " short w_len") (eq (funcall run r3 (put p3 "p_w_len" (fx- (or (get p3 "p_w_len") 0) 1))) 'trap))
+    (check (cat nm " short qp_len") (eq (funcall run r3 (put p3 "p_qp_len" 63)) 'trap))
+    (check (cat nm " short bias_len") (eq (funcall run r3 (put p3 "p_bias_len" 31)) 'trap))
+    (check (cat nm " short res_len") (eq (funcall run r3 (put p3 "p_res_len" 511)) 'trap))
+    (check (cat nm " short out_len") (eq (funcall run r3 (put p3 "p_out_len" 511)) 'trap))
+    (check (cat nm " align p_qp+4") (eq (funcall run r3 (put p3 "p_qp" 16388)) 'trap))
+    (check (cat nm " align p_x+1") (eq (funcall run r3 (put p3 "p_x" 4097)) 'trap))
+    (check (cat nm " align p_out+1") (eq (funcall run r3 (put p3 "p_out" 32769)) 'trap))
+    (check (cat nm " align p_bias+1") (eq (funcall run r3 (put p3 "p_bias" 20481)) 'trap))
+    (check (cat nm " align p_res+1") (eq (funcall run r3 (put p3 "p_res" 24577)) 'trap))
+    ;; Whitelist NaN-propagating ReLU pin (zero NaN-dropping max.f32 anywhere)
+    (check (cat nm " uses max.NaN.f32") (s/contains ptx "max.NaN.f32 "))
+    (check (cat nm " 0 NaN-dropping max.f32") (not (s/contains ptx "max.f32 ")))
+    ;; TC last-tile uninitialized prefetch move guard pin
+    (if tc-p
+      (let ((i-done (string-find ptx "@!%p_has_nx bra L_K_DONE;" 0))
+            (i-mov (string-find ptx "mov.u32 %w0, %p0;" 0)))
+        (check (cat nm " @!%p_has_nx precedes mov %w0, %p0") (and (fx> i-done 0) (fx> i-mov i-done))))
+      t)
+    t))
+
+;; Walks kernel specs, running semantic guard + NaN-ReLU verification on each.
+(def- check-kernel-guards-list! ((ks (list q/QuantMlpKSpec))) -> bool
+  (if (null ks) t (progn (check-kernel-guards! (car ks)) (check-kernel-guards-list! (cdr ks)))))
+
+;; Runs semantic guard + NaN-ReLU verification across all 10 kernels on CPU.
+(def- gate-ptx-guards! () -> bool !io
+  (check-kernel-guards-list! (q/quant-mlp-all-kernels-for "sm_80"))
+  (print "[OK] cr19_quant_mlp_ptx_guards (10/10 kernels x 33 semantic guard/NULL/align/NaN-ReLU checks)")
+  t)
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 2a: Live GPU 1 Exact-Size Parity, 719 Trap Matrix & cuBLASLt Benchmark
@@ -389,6 +603,8 @@
       "  else if(mode==22) dx+=1; else if(mode==23) dout+=1; else if(mode==24) db+=1; else if(mode==25) dr+=1;"
       "  else if(mode==26){ uN=0xffffffffu; lx=lw=lqp=lb=lr=lo=~0ULL; }"
       "  else if(mode==27){ uK=0xffffffffu; lx=lw=lqp=lb=lr=lo=~0ULL; }"
+      "  else if(mode==28) dx=0; else if(mode==29) dw=0; else if(mode==30) dqp=0;"
+      "  else if(mode==31) dout=0; else if(mode==32) db=0; else if(mode==33) dr=0;"
       "  void *args[17]={&dx,&lx,&dw,&lw,&dqp,&lqp,&db,&lb,&dr,&lr,&dout,&lo,&uM,&uN,&uK,&uA,&uF};"
       "  CUresult rc=p_cuLaunchKernel(fn,gx,gy,gz,bx,by,bz,0,NULL,args,NULL);"
       "  CUresult src=p_cuCtxSynchronize();"
@@ -515,9 +731,9 @@
       "  if(!san && !err) err |= run_bench(dir);"
       "  p_cuCtxDestroy(ctx);"
       "  if(!san && !err) {"
-      "    for(int m=0;m<=27;m++) err |= exec_trap(argv[0],dir,\"alien_qmlp_q4_tc_f16\",1,4,2,m);"
-      "    int gm[10]={0,1,2,3,10,16,19,21,26,27};"
-      "    for(int i=0;i<10;i++) err |= exec_trap(argv[0],dir,\"alien_qmlp_q8_gemv_bf16\",0,8,1,gm[i]);"
+      "    for(int m=0;m<=33;m++) err |= exec_trap(argv[0],dir,\"alien_qmlp_q4_tc_f16\",1,4,2,m);"
+      "    int gm[16]={0,1,2,3,10,16,19,21,26,27,28,29,30,31,32,33};"
+      "    for(int i=0;i<16;i++) err |= exec_trap(argv[0],dir,\"alien_qmlp_q8_gemv_bf16\",0,8,1,gm[i]);"
       "  }"
       "  if(!err) printf(\"[OK] cr19_quant_mlp_driver (%dx NaN-prefill parity + partial-tile TC + %s)\\n\", san?18:19, san?\"exact-size sanitize\":\"M=65535 + guard-bands + 36x 719 traps + 2x OK controls + cuBLASLt bench\");"
       "  return err;"
@@ -710,6 +926,7 @@
     (lambda ((dir str))
       (gate-caps! dir)
       (gate-contracts!)
+      (gate-ptx-guards!)
       (gate-ptx-matrix! dir)
       (if (cuda-enabled-p)
         (if (gate-gpu-driver! dir) (gate-gpu-aba!) nil)
