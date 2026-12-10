@@ -224,7 +224,7 @@
            (p3 (xa-be-x64-post-lv-br-clean p2o ref0 cold-first (xa-be-x64-fr-counted-p fr)))
            (p3h (xa-be-x64-steady-peep p3 fr has-fp-get-p call-arity-m safe-slot-min cmod-out))
            (p4 (xa-be-x64-dead-mv-clear p3h fr sv-m))
-           (p4x (xa-be-x64-xs-peep p4 fr has-fp-get-p safe-slot-min)))
+           (p4x (xa-be-x64-fwd-imm-ovf-stores (xa-be-x64-xs-peep p4 fr has-fp-get-p safe-slot-min) safe-slot-min)))
       (xa-be-x64-dead-slot-stores p4x fr safe-slot-min has-fp-get-p))))
 
 ;; Backwards-compatible 9-argument peephole entry point (`mv-ret-p` inferred from TC ops only).
@@ -624,22 +624,22 @@
 ;; explicit `mv-ret-p` keeping `rdx`/`rcx`/`r8` live at `ret` for `raw-mv` and multi-return `no-tc` functions) to remap
 ;; callee-saved GPRs into free caller-saved GPRs, drops their saves/restores (updating any no-heap-regs header tag),
 ;; and recovers a 100% frameless leaf whenever all callee-saved regs, calls, and frame accesses vanish.
-(def xa-be-x64-remap-callee-saved-ex (ir fr clo-self-vids has-fp-get-p call-arity-m mv-ret-p)
+(def xa-be-x64-remap-callee-saved-ex (ir0 fr clo-self-vids has-fp-get-p call-arity-m mv-ret-p)
   (cond
-    ((or (null ir)
+    ((or (null ir0)
          (xa-be-x64-fr-frameless-p fr)
          (xa-be-x64-fr-counted-p fr)
          (not (null (xa-be-x64-fr-prof-fid fr)))
          (xa-be-x64-fr-has-simd fr)
          (fx< (xa-be-x64-fr-alloca-base fr) 0)
          has-fp-get-p)
-     ir)
+     ir0)
     ((null (xa-be-x64-fr-saved-raw-offs fr))
-     (if (xa-be-x64-rcs-can-strip-frame-p ir nil)
-       (xa-be-x64-rcs-strip-frame ir nil nil)
-       ir))
+     (let ((ir (xa-be-x64-tc-ovf-leaf-fwd ir0)))
+       (if (xa-be-x64-rcs-can-strip-frame-p ir nil) (xa-be-x64-rcs-strip-frame ir nil nil) ir)))
     (t
-     (let* ((sraw (xa-be-x64-fr-saved-raw-offs fr))
+     (let* ((ir (xa-be-x64-tc-ovf-leaf-fwd ir0))
+            (sraw (xa-be-x64-fr-saved-raw-offs fr))
           (sb (xa-be-x64-rcs-build-saved sraw nil (map) 0))
           (cs-list (nth 0 sb))
           (cs-off-m (nth 1 sb))
