@@ -15,7 +15,7 @@
 
 (module touch.aot_wasm32_stubs
   (import touch.aot_wasm32_enc :as we)
-  (export build-local-trap-fn build-local-err-fn build-local-obj-ptr-fn build-local-mk-pair-fn
+  (export build-local-trap-fn build-local-err-fn build-local-leave-fn build-local-store4-fn build-local-store1-fn build-local-obj-ptr-fn build-local-mk-pair-fn
           build-local-mk-vec-fn build-local-mk-vec-n-fn build-local-mk-struct-n-fn build-local-car-fn build-local-cdr-fn
           build-local-vec-get-fn build-local-vec-len-fn build-local-struct-get-fn
           build-local-vec-push-fn build-local-vec-set-fn build-local-mk-struct-fn
@@ -49,6 +49,34 @@
   (def build-local-err-fn () -> str
     (let* (((s0 !strbuf) (strbuf-new 16))
            ((s1 !strbuf) (op! (mem! (opu! s0 (we/OP-GLOBAL-GET) 4) (we/OP-I32-LOAD) 2 0) (we/OP-END))))
+      (wrap-fn (we/u32-leb 0) (strbuf-to-str s1))))
+
+  ;; Shared 15B non-leaf epilogue helper: () -> void (ctx->depth -= 1 via global 3).
+  (def build-local-leave-fn () -> str
+    (let* (((s0 !strbuf) (opu! (opu! (strbuf-new 32) (we/OP-GLOBAL-GET) 3) (we/OP-GLOBAL-GET) 3))
+           ((s1 !strbuf) (op! (ops! (mem! s0 (we/OP-I32-LOAD) 2 44) (we/OP-I32-CONST) 1) (we/OP-I32-SUB)))
+           ((s2 !strbuf) (op! (mem! s1 (we/OP-I32-STORE) 2 44) (we/OP-END))))
+      (wrap-fn (we/u32-leb 0) (strbuf-to-str s2))))
+
+  ;; Batch 4-slot scratch stager: (a:i64, b:i64, c:i64, d:i64, off:i32) -> void.
+  ;; Writes [a,b,c,d] into linear memory at (global 1 aot_sp) + off + {0,8,16,24}.
+  (def build-local-store4-fn () -> str
+    (let* ((locs (cat (we/u32-leb 1) (we/u32-leb 1) (bytes-byte (we/VAL-I32))))
+           ((s0 !strbuf) (opu! (op! (opu! (opu! (strbuf-new 64) (we/OP-GLOBAL-GET) 1)
+                                          (we/OP-LOCAL-GET) 4) (we/OP-I32-ADD)) (we/OP-LOCAL-TEE) 5))
+           ((s1 !strbuf) (mem! (opu! s0 (we/OP-LOCAL-GET) 0) (we/OP-I64-STORE) 3 0))
+           ((s2 !strbuf) (mem! (opu! (opu! s1 (we/OP-LOCAL-GET) 5) (we/OP-LOCAL-GET) 1) (we/OP-I64-STORE) 3 8))
+           ((s3 !strbuf) (mem! (opu! (opu! s2 (we/OP-LOCAL-GET) 5) (we/OP-LOCAL-GET) 2) (we/OP-I64-STORE) 3 16))
+           ((s4 !strbuf) (op! (mem! (opu! (opu! s3 (we/OP-LOCAL-GET) 5) (we/OP-LOCAL-GET) 3) (we/OP-I64-STORE) 3 24)
+                              (we/OP-END))))
+      (wrap-fn locs (strbuf-to-str s4))))
+
+  ;; Single-slot scratch stager: (a:i64, off:i32) -> void.
+  ;; Writes a into linear memory at (global 1 aot_sp) + off.
+  (def build-local-store1-fn () -> str
+    (let* (((s0 !strbuf) (op! (opu! (opu! (strbuf-new 32) (we/OP-GLOBAL-GET) 1)
+                                    (we/OP-LOCAL-GET) 1) (we/OP-I32-ADD)))
+           ((s1 !strbuf) (op! (mem! (opu! s0 (we/OP-LOCAL-GET) 0) (we/OP-I64-STORE) 3 0) (we/OP-END))))
       (wrap-fn (we/u32-leb 0) (strbuf-to-str s1))))
 
   ;; Helper 26: __w_obj_ptr(v:i64, tag:i32) -> i32 (0 on provenance miss); reads cur_ctx=global 3.
@@ -597,11 +625,17 @@
       (wrap-fn locs (strbuf-to-str s11))))
 
   ;; Inline __w_mk_struct(tag:i32, fields:i32, count:i32) -> i64 (reads cur_ctx=global 3, cur_err=global 4).
+  ;; Plain structs (cid==0) pass compact (tidx+1) < 65536; normalized to (tidx+1)<<16 before fast & slow paths.
   ;; Locals: 3=arena, 4=base, 5=cap, 6=used, 7=dst, 8=fbytes, 9=plen, 10=tot, 11=i (9 i32), 12=work (1 i64).
   (def build-local-mk-struct-fn ((fn-mk-struct i64)) -> str
     (let* ((locs (cat (we/u32-leb 2) (we/u32-leb 9) (bytes-byte (we/VAL-I32))
                       (we/u32-leb 1) (bytes-byte (we/VAL-I64))))
-           ((s0 !strbuf) (opu! (strbuf-new 320) (we/OP-BLOCK) 64))
+           ((s0a !strbuf) (opu! (op! (ops! (opu! (strbuf-new 352) (we/OP-LOCAL-GET) 0)
+                                           (we/OP-I32-CONST) 65536) (we/OP-I32-LT-U)) (we/OP-IF) 64))
+           ((s0b !strbuf) (op! (opu! (op! (ops! (opu! s0a (we/OP-LOCAL-GET) 0)
+                                                (we/OP-I32-CONST) 16) (we/OP-I32-SHL))
+                                     (we/OP-LOCAL-SET) 0) (we/OP-END)))
+           ((s0 !strbuf) (opu! s0b (we/OP-BLOCK) 64))
            ((s1 !strbuf) (opu! (op! (ops! (opu! s0 (we/OP-LOCAL-GET) 2) (we/OP-I32-CONST) 65535) (we/OP-I32-GT-U)) (we/OP-BR-IF) 0))
            ((s2 !strbuf) (opu! (op! (op! (opu! s1 (we/OP-LOCAL-GET) 2) (we/OP-I32-EQZ)) (we/OP-I32-EQZ)) (we/OP-IF) 64))
            ((s3 !strbuf) (op! (opu! (op! (opu! s2 (we/OP-LOCAL-GET) 1) (we/OP-I32-EQZ)) (we/OP-BR-IF) 1) (we/OP-END)))
