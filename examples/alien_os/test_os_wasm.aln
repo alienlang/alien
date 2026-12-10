@@ -10,6 +10,7 @@
 (import os_kernel :as k)
 (import os_shell :as shell)
 (import os_snapshot :as snap)
+(import os_capstone_demo :as cap)
 
 ;; Find a usable `node` executable on PATH or standard directories, or return nil.
 (def- find-node () -> (? str) !exec
@@ -462,14 +463,17 @@
     "  assert.strictEqual(st.capstone.v21.write_ctr, preWctr, 'reset must never decrease write_ctr');\n"
     "  assert.strictEqual(st.capstone.v21.sealed_blocks.length, preBlks, 'reset must preserve sealed_blocks');\n"
     "  assert(step('cap consent sunset 450').out.includes('Capstone V2 not booted'), 'consent must fail before cap boot after reset');\n"
-    "  assert(step('cap vtpm-boot').out.includes('AOS_EAOSK_STALE') && st.capstone.v21.fresh_gen === preGen, 'vtpm-boot after reset must deny rollback');\n"
+    "  assert(step('cap ks-mint').out.includes('ERR_STATE: Capstone not booted'), 'M4: ks-mint after reset must fail closed');\n"
+    "  assert(step('cap vtpm-lab').out.includes('ERR_STATE: Capstone not booted'), 'M4: vtpm-lab after reset must fail closed');\n"
     "  const postRstStatus = step('cap status').out;\n"
     "  assert(postRstStatus.includes('pre-boot') && postRstStatus.includes('stage=S6') && postRstStatus.includes('fresh_gen=' + preGen), postRstStatus);\n"
     "  // Forged V2.1 state with booted=null must fail closed with ERR_STATE.\n"
     "  const preBootForged = JSON.parse(JSON.stringify(st));\n"
     "  preBootForged.capstone.v21.pcr12_closed = 0;\n"
     "  rejectState(request(preBootForged, 'cap status'), 'forged v21 with booted=null');\n"
-    "  assert(step('cap boot').out.includes('TPM NV preserved') && st.capstone.booted === 1 && st.capstone.v21.fresh_gen === preGen, 'cap boot after reset restores V2 while keeping NV');\n"
+    "  assert(step('cap vtpm-boot').out.includes('vTPM REBOOT OK') && st.capstone.booted === 1 && st.capstone.v21.fresh_gen === preGen, 'M4: vtpm-boot after reset restores booted=1 while keeping monotonic NV');\n"
+    "  assert(step('cap vtpm-boot').out.includes('AOS_EAOSK_STALE') && st.capstone.v21.fresh_gen === preGen, 'second vtpm-boot after resume must deny rollback');\n"
+    "  assert(step('cap boot').out.includes('TPM NV preserved') && st.capstone.booted === 1 && st.capstone.v21.fresh_gen === preGen, 'cap boot preserves S6 monotonic NV');\n"
     "  // L4/N4: Live predicate evaluation for neg-rollback [gen] (incl. out-of-range) and neg-unseal [caller].\n"
     "  const nr = step('cap neg-rollback').out;\n"
     "  assert(nr.includes('AOS_EAOSK_STALE') && nr.includes('NEG-11') && nr.includes('rollback to gen=2 <'), nr);\n"
@@ -481,6 +485,19 @@
     "  assert(nu.includes('AOS_EKEY_SEALED') && nu.includes('AOS_EPERM') && nu.includes('NEG-12'), nu);\n"
     "  const nuInit = step('cap neg-unseal init').out;\n"
     "  assert(nuInit.includes('AOS_EKEY_SEALED') && !nuInit.includes('AOS_EPERM'), 'init hits PCR12-only denial');\n"
+    "  const denBeforeLab = st.capstone.denials.length;\n"
+    "  const vlab = step('cap vtpm-lab').out;\n"
+    "  assert(vlab.includes('3/3 attacks blocked') && vlab.includes('TPM_RC_INITIALIZE') && vlab.includes('TPM_RC_POLICY_FAIL') && vlab.includes('pcr12_closed=1') && vlab.includes('NEG-11b') && vlab.includes('AOS_EAOSK_STALE') && vlab.includes('hw_frozen=1') && vlab.includes('AOS_EAOSK_FROZEN') && vlab.includes('NEG-10a') && vlab.includes('ERR_TPM_FAULT') && vlab.includes('ERR_CORRUPT'), vlab);\n"
+    "  assert.strictEqual(st.capstone.denials.length - denBeforeLab, 3, 'L5: vtpm-lab must record exactly 3 concise denials (1 per probe)');\n"
+    "  assert.deepStrictEqual(st.capstone.v21.lab_results, {pcr12: 'blocked', replay: 'blocked', downgrade: 'blocked'}, 'L4: structured lab_results populated');\n"
+    "  assert.strictEqual(st.capstone.v21.hw_frozen, 1, 'H1: replay probe must latch real hw_frozen=1 in state');\n"
+    "  assert(step('cap ks-seal frozen.log').out.includes('AOS_EAOSK_FROZEN'), 'H1: writes must reject while hw_frozen=1');\n"
+    "  assert(step('cap ks-recover').out.includes('AOSKBLK1 RECOVER OK') && st.capstone.v21.hw_frozen === 0, 'ks-recover must cleanly restore hw_frozen=0');\n"
+    "  assert(step('cap vtpm-lab pcr12').out.includes('TPM_RC_POLICY_FAIL'));\n"
+    "  assert(step('cap vtpm-lab replay').out.includes('hw_frozen=1') && st.capstone.v21.hw_frozen === 1);\n"
+    "  assert(step('cap vtpm-lab downgrade').out.includes('ERR_TPM_FAULT'));\n"
+    "  assert(step('cap vtpm-lab bogus').out.includes('ERR_ARG:'));\n"
+    "  assert(step('cap ks-recover').out.includes('AOSKBLK1 RECOVER OK') && st.capstone.v21.hw_frozen === 0);\n"
     "  const stV21 = step('cap status').out;\n"
     "  assert(stV21.includes('stage=S6') && stV21.includes('pcr12=CLOSED') && stV21.includes('ks_cap=ks1') && stV21.includes('AOSKBLK1 gen=3'), stV21);\n"
     "  // M2/N3: Hostile V2.1 snapshot mutations must fail closed with ERR_STATE.\n"
@@ -491,7 +508,14 @@
     "    rejectState(request(h, 'cap status'), 'hostile v21: ' + label);\n"
     "  };\n"
     "  v21Bad('S6 with open PCR 12', (v) => { v.pcr12_closed = 0; });\n"
-    "  v21Bad('S0 with forged ks_cap', (v) => { v.vtpm_stage = 'S0'; v.pcr12_closed = 0; v.fresh_gen = 0; v.write_ctr = 0; v.sealed_blocks = []; });\n"
+    "  v21Bad('S6 with tpm_started=0', (v) => { v.tpm_started = 0; });\n"
+    "  v21Bad('S6 with tpm_mode=0', (v) => { v.tpm_mode = 0; });\n"
+    "  v21Bad('S6 with r3_format=AOSB', (v) => { v.r3_format = 'AOSB'; });\n"
+    "  v21Bad('S6 with hw_frozen=2', (v) => { v.hw_frozen = 2; });\n"
+    "  v21Bad('mismatched write_ctr_floor', (v) => { v.write_ctr_floor = v.write_ctr - 1; });\n"
+    "  v21Bad('forged merkle_root', (v) => { v.merkle_root = 'sha256:00000000..'; });\n"
+    "  v21Bad('forged lab_results value', (v) => { v.lab_results.pcr12 = 'forged'; });\n"
+    "  v21Bad('S0 with forged ks_cap', (v) => { v.vtpm_stage = 'S0'; v.pcr12_closed = 0; v.tpm_started = 0; v.hw_frozen = 0; v.tpm_mode = 0; v.r3_format = 'AOSB'; v.fresh_gen = 0; v.write_ctr = 0; v.write_ctr_floor = 0; v.merkle_root = ''; v.sealed_blocks = []; v.lab_results = {pcr12: '', replay: '', downgrade: ''}; });\n"
     "  v21Bad('rewound write_ctr below fresh_gen+2', (v) => { v.write_ctr = 2; });\n"
     "  v21Bad('IDLE write_ctr inflated (+500)', (v) => { v.write_ctr = v.fresh_gen + 500; });\n"
     "  v21Bad('fresh_gen=5 with empty sealed_blocks', (v) => { v.fresh_gen = 5; v.write_ctr = 7; v.sealed_blocks = []; });\n"
@@ -569,7 +593,7 @@
     "  assert.strictEqual(WebAssembly.Module.customSections(mod, 'name').length, 0, 'name section must be stripped');\n"
     "  const instance = await WebAssembly.instantiate(mod);\n"
     "  const exp = instance.exports;\n"
-    "  assert.ok(raw.length <= 409600, 'alien_os.wasm raw size must stay <= 400 KiB, got ' + raw.length);\n"
+    "  assert.ok(raw.length <= 327680, 'alien_os.wasm raw size must stay <= 320 KiB, got ' + raw.length);\n"
     "  assert.ok(exp.memory.buffer.byteLength <= 16 * 65536, 'initial linear memory must stay <= 16 pages (1 MiB)');\n"
     "  assert.strictEqual(exp.alien_lib_init(), 0);\n"
     "  // 1. Force resize retry on os_boot_json (initCap=32) to prove idempotent resize protocol\n"
@@ -618,13 +642,14 @@
     "  assert(step('read-frame shell f2').out.includes('TRAP ERR_MOVED'));\n"
     "  assert(step('read-frame ramfs f2').out.includes('TRAP ERR_MOVED'));\n"
     (node-wire-cases)
-    "  // 7. SDK apps written only against os, run inside the compiled Wasm over the AlienOS driver\n"
+    "  // 7. Built-in capability-checked shell apps (app-cat, app-pipe, app-monitor) run inside compiled Wasm over os_kernel + os_vfs\n"
     "  assert(step('run app-cat').out.includes('LAUNCH DENIED: ERR_STALE'), 'revoke-obj o1 earlier must deny the launch');\n"
     "  step('reset');\n"
     "  const ap = step('apps').out;\n"
     "  assert(ap.includes('app-cat') && ap.includes('app-pipe') && ap.includes('app-monitor'), ap);\n"
     "  const ca = step('run app-cat').out;\n"
     "  assert(ca.includes('[exit 0]') && ca.includes('ERR_RIGHTS') && ca.includes('ERR_PATH') && ca.includes('Welcome'), ca);\n"
+    "  assert(step('run app-cat missing/file').out.includes('ERR_ENOENT: /missing/file'), 'L1: missing file must return ERR_ENOENT');\n"
     "  const pp = step('run app-pipe wasm-msg').out;\n"
     "  assert(pp.includes('[exit 0]') && pp.includes('received') && pp.includes('wasm-msg') && pp.includes('ERR_MOVED'), pp);\n"
     "  const mo = step('run app-monitor 7').out;\n"
@@ -804,17 +829,125 @@
                 "cap ks-commit wrong.log" "cap ks-commit export.log" "cap ks-commit export.log"
                 "cap vtpm-boot" "cap boot" "cap neg-rollback 1" "cap neg-rollback 3"
                 "cap neg-rollback 99" "cap neg-rollback 1000001" "cap neg-unseal init"
-                "cap neg-unseal sandbox" "cap status" "reset" "cap status" "cap vtpm-boot"
+                "cap neg-unseal sandbox" "cap vtpm-lab" "cap status" "reset" "cap status" "cap vtpm-boot"
                 "cap consent sunset 450" "cap boot" "cap status")))
     (check-parse-parity cases)
     (check-esc-bytes 0)
     (check-json-lite-contracts)
     (check-live-state-parity (k/os-boot) cmds 0)))
 
+;; True when `hay` contains `needle`.
+(def- has-sub-p ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Unit-test BOTH positive and negative paths of the real V2.1 vTPM & AOSKBLK1 state-machine checks.
+(def- check-vtpm-state-machine () -> bool
+  (let* ((st-s6 (at (shell/os-exec-cmd (k/os-boot) "cap vtpm-boot") 0))
+         (v6 (get (get st-s6 "capstone") "v21"))
+         (v0 (put (put v6 "tpm_started" 0) "pcr12_closed" 0))
+         ;; 1. vtpm-startup-check: positive (0 -> 1 OK) and negative (1 -> TPM_RC_INITIALIZE)
+         (su-ok (cap/vtpm-startup-check v0))
+         (su-no (cap/vtpm-startup-check v6))
+         (_ (need (and (at su-ok 0) (fx= (get (at su-ok 1) "tpm_started") 1)) "vtpm-startup-check positive"))
+         (_ (need (and (not (at su-no 0)) (has-sub-p (at su-no 2) "TPM_RC_INITIALIZE")
+                       (fx= (get (at su-no 1) "pcr12_closed") 1)) "vtpm-startup-check negative"))
+         ;; 2. vtpm-unseal-check: positive (pcr12=0 -> OK) and negative (pcr12=1 -> TPM_RC_POLICY_FAIL)
+         (un-ok (cap/vtpm-unseal-check v0))
+         (un-no (cap/vtpm-unseal-check v6))
+         (_ (need (and (at un-ok 0) (has-sub-p (at un-ok 1) "OK:")) "vtpm-unseal-check positive"))
+         (_ (need (and (not (at un-no 0)) (has-sub-p (at un-no 1) "TPM_RC_POLICY_FAIL")) "vtpm-unseal-check negative"))
+         ;; 3. aosk-verify-sector-check + aosk-write-check: positive & stale/future gen, stale wctr, Merkle mismatch -> hw_frozen=1
+         (fg (get v6 "fresh_gen")) (wf (get v6 "write_ctr_floor")) (mr (get v6 "merkle_root"))
+         (sc-ok (cap/aosk-verify-sector-check v6 fg wf mr))
+         (sc-oldg (cap/aosk-verify-sector-check v6 (fx- fg 1) wf mr))
+         (sc-futg (cap/aosk-verify-sector-check v6 (fx+ fg 1) wf mr))
+         (sc-stale (cap/aosk-verify-sector-check v6 fg (fx- wf 1) mr))
+         (sc-merk (cap/aosk-verify-sector-check v6 fg wf "sha256:00000000.."))
+         (wr-ok (cap/aosk-write-check v6))
+         (wr-frz (cap/aosk-write-check (at sc-stale 1)))
+         (_ (need (and (at sc-ok 0) (fx= (get (at sc-ok 1) "hw_frozen") 0) (at wr-ok 0)) "aosk sector/write positive"))
+         (_ (need (and (not (at sc-oldg 0)) (has-sub-p (at sc-oldg 2) "AOS_EAOSK_STALE")
+                       (fx= (get (at sc-oldg 1) "hw_frozen") 1)) "M1: stale gen-1 rejected and latches hw_frozen=1"))
+         (_ (need (and (not (at sc-futg 0)) (has-sub-p (at sc-futg 2) "AOS_EAOSK_STALE")
+                       (fx= (get (at sc-futg 1) "hw_frozen") 1)) "M1: future gen+1 rejected and latches hw_frozen=1"))
+         (_ (need (and (not (at sc-stale 0)) (has-sub-p (at sc-stale 2) "AOS_EAOSK_STALE")
+                       (fx= (get (at sc-stale 1) "hw_frozen") 1)) "aosk stale wctr latches hw_frozen=1"))
+         (_ (need (and (not (at sc-merk 0)) (has-sub-p (at sc-merk 2) "AOS_EAOSK_STALE")
+                       (fx= (get (at sc-merk 1) "hw_frozen") 1)) "aosk Merkle mismatch latches hw_frozen=1"))
+         (_ (need (and (not (at wr-frz 0)) (has-sub-p (at wr-frz 1) "AOS_EAOSK_FROZEN")) "write rejected while hw_frozen=1"))
+         ;; L1: ks-recover rejects tampered merkle_root independently of self-comparison
+         (st-tamp (put st-s6 "capstone" (put (get st-s6 "capstone") "v21" (put (put v6 "hw_frozen" 1) "merkle_root" "sha256:deadbeef.."))))
+         (r-trec (shell/os-exec-cmd st-tamp "cap ks-recover"))
+         (_ (need (and (has-sub-p (at r-trec 1) "ERR_STATE: recovery anchor verification failed")
+                       (fx= (get (get (get (at r-trec 0) "capstone") "v21") "hw_frozen") 1)) "L1: ks-recover rejects tampered anchor"))
+         ;; 4. aosk-mount-format-check: both valid and both invalid directions
+         (m1 (cap/aosk-mount-format-check 1 "AOSKBLK1"))
+         (m2 (cap/aosk-mount-format-check 0 "AOSB"))
+         (m3 (cap/aosk-mount-format-check 1 "AOSB"))
+         (m4 (cap/aosk-mount-format-check 0 "AOSKBLK1")))
+    (need (and (at m1 0) (at m2 0)
+               (not (at m3 0)) (has-sub-p (at m3 1) "ERR_TPM_FAULT")
+               (not (at m4 0)) (has-sub-p (at m4 1) "ERR_CORRUPT"))
+          "aosk-mount-format-check all 4 directions")))
+
+;; Unit-test Neon M4 (`s6-cap` post-reset deny) + Opus M2/M3/L1/L2 (`os_shell` apps, 52-bit timer, rollback, ERR_ENOENT/ERR_STALE).
+(def- check-shell-and-m4-contracts () -> bool
+  (let* ((st0 (k/os-boot))
+         ;; Neon M4 + Opus L2: cap vtpm-boot -> cap vtpm-lab -> reset clears lab_results & denies ks-mint/vtpm-lab
+         (s1 (at (shell/os-exec-cmd (at (shell/os-exec-cmd st0 "cap vtpm-boot") 0) "cap vtpm-lab") 0))
+         (s2 (at (shell/os-exec-cmd s1 "reset") 0))
+         (lr-rst (get (get (get s2 "capstone") "v21") "lab_results"))
+         (_ (need (and (equal (get lr-rst "pcr12") "") (equal (get lr-rst "replay") "") (equal (get lr-rst "downgrade") ""))
+                  "L2: reset clears session-local lab_results"))
+         (r-mint-rst (shell/os-exec-cmd s2 "cap ks-mint"))
+         (r-lab-rst (shell/os-exec-cmd s2 "cap vtpm-lab"))
+         (_ (need (has-sub-p (at r-mint-rst 1) "ERR_STATE: Capstone not booted") "M4: ks-mint denied after reset"))
+         (_ (need (has-sub-p (at r-lab-rst 1) "ERR_STATE: Capstone not booted") "M4: vtpm-lab denied after reset"))
+         (r-res (shell/os-exec-cmd s2 "cap vtpm-boot"))
+         (_ (need (and (has-sub-p (at r-res 1) "vTPM REBOOT OK")
+                       (fx= (get (get (at r-res 0) "capstone") "booted") 1)) "M4: vtpm-boot resumes booted=1"))
+         (_ (need (has-sub-p (at (shell/os-exec-cmd (at r-res 0) "cap ks-mint") 1) "KEYSTORECAP MINT OK") "M4: ks-mint works after resume"))
+         ;; Opus L3: ERR_KIND when c1 is bound to wrong object (o2 instead of o1)
+         (c1-bad (put (get (get st0 "caps") "c1") "obj_id" "o2"))
+         (st-kind (put st0 "caps" (put (get st0 "caps") "c1" c1-bad)))
+         (_ (need (has-sub-p (at (shell/os-exec-cmd st-kind "run app-cat") 1) "ERR_KIND:") "L3: ERR_KIND on wrong object"))
+         ;; Opus M2: app-monitor 52-bit timer deadline overflow
+         (st-hi (put st0 "tick" 4503599620))
+         (r-mon (shell/os-exec-cmd st-hi "run app-monitor 10"))
+         (_ (need (has-sub-p (at r-mon 1) "[exit 1] ERR_LIMIT: timer deadline exceeds 52-bit counter limit") "M2: 52-bit timer limit"))
+         ;; Opus L1: ERR_ENOENT on missing file & ERR_STALE on retired object
+         (r-noent (shell/os-exec-cmd st0 "run app-cat no/such/file"))
+         (_ (need (has-sub-p (at r-noent 1) "[exit 1] ERR_ENOENT: /no/such/file") "L1: ERR_ENOENT"))
+         (o1-ret (put (put (get (get st0 "objects") "o1") "active" (json/json-false)) "epoch" 1000000000000))
+         (st-ret (put st0 "objects" (put (get st0 "objects") "o1" o1-ret)))
+         (r-ret (shell/os-exec-cmd st-ret "run app-cat"))
+         (_ (need (has-sub-p (at r-ret 1) "LAUNCH DENIED: ERR_STALE:") "L1: retired obj maps to ERR_STALE"))
+         ;; Opus L2: denied launch rolls back untouched state (zero burned next_cap)
+         (st-noc7 (at (shell/os-exec-cmd st0 "revoke-slot c7") 0))
+         (nc7 (get st-noc7 "next_cap"))
+         (r-d7 (shell/os-exec-cmd st-noc7 "run app-cat"))
+         (_ (need (and (has-sub-p (at r-d7 1) "LAUNCH DENIED: ERR_REVOKED:")
+                       (fx= (get (at r-d7 0) "next_cap") nc7) (equal (at r-d7 0) st-noc7)) "L2: c7 deny leaves next_cap untouched"))
+         (st-noc4 (at (shell/os-exec-cmd st0 "revoke-slot c4") 0))
+         (nc4 (get st-noc4 "next_cap"))
+         (r-d4 (shell/os-exec-cmd st-noc4 "run app-pipe hi"))
+         (_ (need (and (has-sub-p (at r-d4 1) "LAUNCH DENIED: ERR_REVOKED:")
+                       (fx= (get (at r-d4 0) "next_cap") nc4) (equal (at r-d4 0) st-noc4)) "L2: c4 deny leaves next_cap untouched"))
+         ;; Opus M3: derive-launch verifies owner=="shell" and app-pipe reads actual received frame payload
+         (c1-sb (put (get (get st0 "caps") "c1") "owner" "sandbox"))
+         (st-own (put st0 "caps" (put (get st0 "caps") "c1" c1-sb)))
+         (r-own (shell/os-exec-cmd st-own "run app-cat"))
+         (_ (need (has-sub-p (at r-own 1) "LAUNCH DENIED: ERR_PERM: slot c1 not owned by shell") "M3: owner check"))
+         (r-pipe (shell/os-exec-cmd st0 "run app-pipe live-ipc-payload-99")))
+    (need (and (has-sub-p (at r-pipe 1) "[exit 0]") (has-sub-p (at r-pipe 1) "worker[worker] received f8@1: live-ipc-payload-99")
+               (has-sub-p (at r-pipe 1) "ERR_MOVED")) "M3: app-pipe real IPC receive")))
+
 ;; Build the Wasm bundle into a temp scratch dir and run the Node.js E2E test against the live `.wasm`.
 (def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
   (run-json-lite-diff-suite)
-  (print "[PASS] os_json_lite vs lib/json differential suite (surrogates, escaped dup keys, leading zeros/-0, 10^15 saturation, float sentinel, 0x00..0x1f escapes, fail-closed stringify, 30 live OS state byte-parity & strict NV monotonicity checks incl. reset)")
+  (check-vtpm-state-machine)
+  (check-shell-and-m4-contracts)
+  (print "[PASS] os_json_lite diff + V2.1 vTPM state-machine (pos/neg) + Neon M4 + shell capability/timer/rollback contracts")
   (let* ((script (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))
          (root (if (equal script "") "." (sh/dirname (sh/dirname (sh/dirname (sh/abs-path script))))))
          (work (sh/mktemp-dir "alien-os-wasm-test"))
