@@ -3093,6 +3093,14 @@ int capstone_syscall_dispatch(unsigned d, unsigned c, u64 *f) {
             f[F_RDX] = BOOT_ERR_CLEAN;
             break;
         }
+        if (doms[d].dom_id == DOM_FILES) {
+            i64 ksg = afs_keystore_gate(d, f[F_RSI]);
+            if (ksg != 0) {
+                f[F_RAX] = (u64)ksg;
+                f[F_RDX] = BOOT_ERR_CLEAN;
+                break;
+            }
+        }
 #ifdef CAPSTONE_W1_TESTS
         if (g_test_v21_ks_cut_op != 0u && doms[d].dom_id == DOM_FILES && f[F_RSI] == (u64)g_test_v21_ks_cut_op) {
             g_test_v21_ks_cut_op = 0u;
