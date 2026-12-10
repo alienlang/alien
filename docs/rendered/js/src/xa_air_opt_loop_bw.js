@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 234 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 236 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1604,13 +1604,14 @@ function xaAirOptBwPlanRegion(h, hs, inc, m, mems, ilim, cx) {
   const dm = (al_truthy(wOk) ? xaAirOptBwDefs(wk, cx, new Map()) : null);
   const ab = (al_truthy(wOk) ? xaAirOptBwAbsorb(mapKeys(tail(w)), cx, head(w), dm, null) : null);
   const rset = ((ab === null) ? null : head(ab));
-  const rl = ((ab === null) ? null : ((tail(ab) === null) ? wk : mapKeys(rset)));
+  const sameRset = (al_bool((!(ab === null))) && al_bool((al_len(rset) === al_len(head(w)))));
+  const rl = ((ab === null) ? null : (al_truthy(sameRset) ? wk : mapKeys(rset)));
   const ok = (
     (!(ab === null))
       ? (
         al_truthy(xaAirOptBwPredsInP(((al_vec_ref(cx, 3n)).get(m) ?? null), rset))
           ? (
-            ((tail(ab) === null) || (xaAirOptBwNinsts(rl, cx, 0n) <= ilim))
+            al_truthy((al_truthy(sameRset) ? sameRset : al_bool((xaAirOptBwNinsts(rl, cx, 0n) <= ilim))))
               ? (
                 al_truthy(xaAirOptBwMemsInP(mems, rset, h))
                   ? (
@@ -1631,7 +1632,7 @@ function xaAirOptBwPlanRegion(h, hs, inc, m, mems, ilim, cx) {
       ? xaAirOptBwAfter(xaAirOptBwSuccs(m, cx), h, cx, rset, mapPut(new Map(), m, true), new Map(), al_len(al_vec_ref(cx, 0n)))
       : null
   );
-  const dr = ((af === null) ? null : ((tail(ab) === null) ? dm : xaAirOptBwDefs(rl, cx, new Map())));
+  const dr = ((af === null) ? null : (al_truthy(sameRset) ? dm : xaAirOptBwDefs(rl, cx, new Map())));
   const lo = (
     (af === null)
       ? null
@@ -2500,6 +2501,26 @@ function xaAirOptBwStSrc3() {
   return ("  (func bw_ent ((v val ((kind f64-vec))) (u val ((kind f64-vec))) (b val (fix))) -> (f64)\n" + "    (attrs (effects read trap div noreturn) loop-opt)\n" + "    (block entry ((v val ((kind f64-vec))) (u val ((kind f64-vec))) (b val (fix)))\n" + "      (= (w i64) (l.val.bits b))\n      (= (n i64) (l.load (type i64) v (i 3)))\n      (= (l i64) (l.shl n (i 3)))\n" + xaAirOptBwStRd("entry", "w", "c0", "ld0", "p0", "x0", "      (= (w1 i64) (l.add w (i 8)))\n") + xaAirOptBwStRd("ld0", "w1", "c1", "ld1", "p1", "x1", "      (= (w2 i64) (l.add w (i 16)))\n") + "      (= (m i64) (l.load (type i64) u (i 3)))\n      (= (k i64) (l.shl m (i 3)))\n" + "      (= (c2 b1) (l.ult w2 k))\n      (br c2 (ld2 w2) urb))\n" + "    (block urb () (attrs cold)\n      (= (urbr i64) (l.sar w2 (i 3)))\n      (= (urbs i64) (l.add urbr m))\n" + "      (= (urbk b1) (l.ult urbs m))\n      (= (urbo i64) (l.shl urbs (i 3)))\n      (br urbk (ld2 urbo) oob))\n" + "    (block ld2 ((p2 i64))\n      (= (x2 f64) (l.loadx (type f64) u p2 (i 1) (i 11)))\n" + "      (= (t0 f64) (l.fadd x1 x2))\n      (= (t1 f64) (l.fadd x0 t0))\n      (= (c3 b1) (l.lt w (i 0)))\n" + "      (br c3 back done))\n    (block back ()\n      (jump entry v v b))\n    (block done ()\n      (ret t1))\n" + "    (block oob () (attrs cold)\n      (trap (sym bounds))))\n");
 }
 
+/** Diamond string float load steps `i`..7 at constant offsets 1+8*i (cold arms join with no shared trap block). */
+/** @param {bigint} i */
+function xaAirOptBwStAbsRds(i, acc) {
+  if ((i >= 8n)) {
+    return acc;
+  } else {
+    const k = al_str(i);
+    return xaAirOptBwStAbsRds(al_wrap((i + 1n)), (acc + "      (= (c" + k + " b1) (l.ult (i " + al_str(al_wrap((1n + al_wrap((i * 8n))))) + ") n))\n" + "      (br c" + k + " ld" + k + " sl" + k + "))\n" + "    (block ld" + k + " ()\n      (= (x" + k + " f64) (l.load (type f64) s (i " + al_str(al_wrap((15n + al_wrap((i * 8n))))) + ")))\n      (jump jn" + k + " x" + k + "))\n" + "    (block sl" + k + " () (attrs cold)\n      (= (z" + k + " f64) (l.bitcast (type f64) (i 0)))\n      (jump jn" + k + " z" + k + "))\n" + "    (block jn" + k + " ((v" + k + " f64))\n"));
+  }
+}
+
+/**
+ * Fixture `bw_abs`: 8 diamond string float loads with no shared trap block before a branch into an absorbed return
+ * block reading 7 live-out f64 values; `m = ld7` is the recheck fallback once `jn7` and `done` fail f64 crowding, so
+ * `same-rset` must keep the absorbed block in `rl` for `zcheck-blks` to reject it before `jn0` versions the tail.
+ */
+function xaAirOptBwStSrc4() {
+  return ("  (func bw_abs ((s val ((kind string)))) -> (f64)\n" + "    (attrs (effects read) loop-opt)\n" + "    (block entry ((s val ((kind string))))\n      (= (n i64) (l.load (type i64) s (i 6)))\n" + xaAirOptBwStAbsRds(0n, "") + "      (= (eq7 b1) (l.fcmp (sym oeq) v7 v7))\n      (br eq7 (done v7) alt))\n" + "    (block alt ()\n      (= (za f64) (l.bitcast (type f64) (i 0)))\n      (jump done za))\n" + "    (block done ((vy f64))\n" + "      (= (s0 f64) (l.fadd v0 v1))\n      (= (s1 f64) (l.fadd s0 v2))\n      (= (s2 f64) (l.fadd s1 v3))\n" + "      (= (s3 f64) (l.fadd s2 v4))\n      (= (s4 f64) (l.fadd s3 v5))\n      (= (s5 f64) (l.fadd s4 v6))\n" + "      (= (s6 f64) (l.fadd s5 vy))\n      (ret s6)))\n");
+}
+
 /** Blocks reading lane words `w0`, `w`+8 and `w`+16 of `v` from the entry block on and returning their sum. */
 function xaAirOptBwStLanes(w0, w) {
   return (xaAirOptBwStRd("entry", w0, "c0", "ld0", "p0", "x0", ("      (= (w1 i64) (l.add " + w + " (i 8)))\n")) + xaAirOptBwStRd("ld0", "w1", "c1", "ld1", "p1", "x1", ("      (= (w2 i64) (l.add " + w + " (i 16)))\n")) + xaAirOptBwStRd("ld1", "w2", "c2", "ld2", "p2", "x2", "      (= (t0 f64) (l.fadd x1 x2))\n      (= (t1 f64) (l.fadd x0 t0))\n      (ret t1))\n"));
@@ -2593,11 +2614,12 @@ function xaAirOptBwStFns(fns, acc) {
  * Window self-test (part of xa-air-opt-lv-selftest): the fixtures verify before and after the pass, three reads keep
  * two hot checks (the head's and one guard), two reads stay as they were, a descending window adds a sign test, a
  * window whose slow arm joins later still verifies, the soundness fixtures (xa-air-opt-bw-st-src2) keep all three
- * checks but `bw_ft0`, `bw_ent` keeps all three (xa-air-opt-bw-st-src3), and the unit checks hold
+ * checks but `bw_ft0`, `bw_ent` keeps all three (xa-air-opt-bw-st-src3), `bw_abs` rejects the invalid absorbed-exit
+ * fallback and versions its 7-load tail to 3 hot checks (xa-air-opt-bw-st-src4), and the unit checks hold
  * (xa-air-opt-bw-st-units). Returns the failing check names.
  */
 function xaAirOptBwSelftest() {
-  const pr = xaAirParseStr(("(air-module bw_st (attrs privileged)\n" + xaAirOptBwStSrc() + xaAirOptBwStSrc2() + xaAirOptBwStSrc3() + ")\n"));
+  const pr = xaAirParseStr(("(air-module bw_st (attrs privileged)\n" + xaAirOptBwStSrc() + xaAirOptBwStSrc2() + xaAirOptBwStSrc3() + xaAirOptBwStSrc4() + ")\n"));
   if (al_truthy(xaAirErrP(pr))) {
     return [("bw-parse: " + al_str(tail(pr)))];
   } else {
@@ -2632,6 +2654,10 @@ function xaAirOptBwSelftest() {
         xaAirOptLicmStCheck(
           al_bool((xaAirOptBwStHot(m, "bw_ent", "l.ult") === 3n)),
           "bw-ent-entry-param-own-root"
+        ),
+        xaAirOptLicmStCheck(
+          al_bool((xaAirOptBwStHot(m, "bw_abs", "l.ult") === 3n)),
+          "bw-abs-safe-tail-versioned"
         )
       ],
       xaAirOptLicmStFails(xaAirOptBwStUnits(), null)
