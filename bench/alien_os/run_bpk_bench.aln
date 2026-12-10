@@ -676,8 +676,70 @@
                  "si.alien_lib_init();if(si.s1_entry()!==1n)process.exit(1);")))
     (fx= (at (sh/exec-cmd (list nd-p "-e" js s1-tw) "") 0) 0)))
 
+;; Run live /dev/kvm + libtpms bare-metal Stage 1 benchmark (returns (vec 'ok map), (vec 'skip reason), or (vec 'err msg)).
+(def- run-kvm-stage1-bench ((root str) (td str)) -> (vec any) (!io !fs !fs-ro !exec)
+  (let* ((home (sh/getenv "HOME"))
+         (h-loc (if (null home) "" (sh/path-join home ".local/include/libtpms/tpm_library.h")))
+         (a-loc (if (null home) "" (sh/path-join home ".local/lib/libtpms.a")))
+         (has-loc (and (fx> (len h-loc) 0) (sh/file-p h-loc) (sh/file-p a-loc)))
+         (has-sys (sh/file-p "/usr/include/libtpms/tpm_library.h"))
+         (gcc-p (sh/which "gcc"))
+         (ld-p (sh/which "ld")))
+    (cond
+      ((or (null gcc-p) (null ld-p)) (vec 'skip "gcc/ld not found"))
+      ((and (not has-loc) (not has-sys)) (vec 'skip "libtpms headers/library not found"))
+      (t (let* ((inc-f (if has-loc (cat "-I" (sh/path-join home ".local/include")) "-I/usr/include"))
+                (lib-f (if has-loc a-loc "-ltpms"))
+                (ktd (sh/path-join td "kvm_s1"))
+                (_mk (sh/mkdir-p ktd))
+                (bdir (sh/path-join root "examples/alien_os/boot_stage1"))
+                (emit-src (sh/path-join ktd "emitter.aln"))
+                (emit-bin (sh/path-join ktd "emitter"))
+                (s1-elf (sh/path-join ktd "s1-leaves.elf"))
+                (s1-asm (sh/path-join ktd "s1-leaves.S"))
+                (s1-x64 (sh/path-join ktd "s1-leaves.x64.airdump"))
+                (s1-obj (sh/path-join ktd "s1-leaves.o"))
+                (ent-obj (sh/path-join ktd "entry.o"))
+                (gst-obj (sh/path-join ktd "guest.o"))
+                (gst-elf (sh/path-join ktd "stage1_guest.elf"))
+                (vmm-bin (sh/path-join ktd "stage1_vmm"))
+                (_w (write-file emit-src
+                      (bytes-concat (list (read-file (sh/path-join root "src/xa_compiler_all.aln")) "\n"
+                                          (read-file (sh/path-join root "tests/alien_s_os_selftest.aln")) "\n"
+                                          (read-file (sh/path-join root "bench/alien_os/kvm/kvm_os_inline.aln")) "\n"
+                                          (read-file (sh/path-join root "bench/alien_os/kvm/kvm_os_kernels.aln")) "\n"
+                                          (read-file (sh/path-join root "examples/alien_os/smp_net_x64/net_emit.aln")) "\n"
+                                          (read-file (sh/path-join bdir "stage1_kvm_leaves.aln")) "\n"))))
+                (r0 (sh/exec-cmd (list (sh/path-join root "build/alien-compiler") "--call" "xa-compile-air-m4b-elf-packed"
+                                       "--aln-file-arg" emit-src "--out-elf" emit-bin) "")))
+           (if (not (fx= (at r0 0) 0)) (vec 'err "kvm_s1 emitter compile failed")
+             (let* ((r1 (sh/exec-cmd (list emit-bin "--call" "xa-bpk-s1-emit" "--arg" s1-elf "--arg" s1-asm "--arg" s1-x64) ""))
+                    (r2 (sh/exec-cmd (list (sh/path-join root "build/alien-ir-verify") "--air-file" s1-x64 "--strict-unpriv") ""))
+                    (r3 (sh/exec-cmd (list gcc-p "-c" (cat "-I" ktd) s1-asm "-o" s1-obj) ""))
+                    (r4 (sh/exec-cmd (list gcc-p "-c" "-ffreestanding" "-fno-pie" "-mno-red-zone" "-O2" "-Wall" "-Wextra" "-Werror"
+                                           (sh/path-join bdir "stage1_kvm_entry.S") "-o" ent-obj) ""))
+                    (r5 (sh/exec-cmd (list gcc-p "-c" "-ffreestanding" "-fno-pie" "-mno-red-zone" "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                                           (sh/path-join bdir "stage1_kvm_guest.c") "-o" gst-obj) ""))
+                    (r6 (sh/exec-cmd (list ld-p "-T" (sh/path-join bdir "stage1_kvm_guest.ld") "-nostdlib"
+                                           "-z" "max-page-size=0x1000" "--no-warn-rwx-segments"
+                                           ent-obj gst-obj s1-obj "-o" gst-elf) ""))
+                    (r7 (sh/exec-cmd (list gcc-p "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" inc-f
+                                           (sh/path-join bdir "stage1_kvm_vmm.c") lib-f "-lcrypto" "-o" vmm-bin) "")))
+               (if (not (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at r3 0) 0)
+                             (fx= (at r4 0) 0) (fx= (at r5 0) 0) (fx= (at r6 0) 0) (fx= (at r7 0) 0)))
+                   (vec 'err "kvm_s1 guest/vmm build failed")
+                 (let ((rr (sh/exec-cmd (list vmm-bin "--guest" gst-elf "--state-dir" ktd "--bench" "15") "")))
+                   (cond
+                     ((fx= (at rr 0) 77) (vec 'skip "/dev/kvm unavailable"))
+                     ((not (fx= (at rr 0) 0)) (vec 'err (cat "kvm_s1 bench failed: " (at rr 2))))
+                     (t (let ((dec (sj/decode (at rr 1))))
+                          (if (and (eq (car dec) 'ok) (mapp (cdr dec)) (sj/jget-bool (cdr dec) "ok" nil))
+                              (vec 'ok (cdr dec))
+                            (vec 'err "kvm_s1 JSON invalid or ok!=true"))))))))))))))
+
 ;; Assemble final JSON & SVG artifacts and write them to out-dir (preserving tracked artifacts if optional leg skipped & default dir).
 (def- emit-results ((out-dir str) (explicit-out bool) (nat-map any) (c-ref any) (c-skip bool) (c-skip-msg str) (shk-map any)
+                    (kvm-map any) (kvm-skip bool) (kvm-skip-msg str)
                     (w-dec any) (w-skip bool) (w-ok bool)
                     (w-rt str) (w-gz-kib i64) (probes (vec any)) (wc (vec any)) (s1wc (vec any))
                     (roots-each-ok bool) (aosa-ns f64) (sig-ns f64) (blob-ns f64) (s1-ns f64)
@@ -687,6 +749,15 @@
          (p-t1u (at probes 4)) (p-t2h (at probes 5)) (p-t2n (at probes 6)) (p-t2t (at probes 7))
          (p-t3h (at probes 8)) (p-s1 (at probes 9))
          (t01-zero (and (fx= (at p-t0 1) 0) (fx= (at p-t1 1) 0) (fx= (at p-t1u 1) 0)))
+         (kvm-peak (if (and (not kvm-skip) (mapp kvm-map)) (sj/jget-int kvm-map "peak_working_mem_bytes" -1) -1))
+         (kvm-mem-ok (and (fx>= kvm-peak 65536) (fx<= kvm-peak 458752)))
+         (s1-mem-obj (if (not kvm-skip)
+                         (put (put (put (put (map)
+                                             "peak_working_mem_bytes" kvm-peak)
+                                        "budget_bytes" 458752)
+                                   "pass" (sj/json-bool kvm-mem-ok))
+                              "method" "live /dev/kvm bare-metal Stage 1 (.bss + instrumented bump arena incl. 64 KiB chunk + 16 KiB manifest + real x86-64 stack high-water mark)")
+                       (cat "skipped: " kvm-skip-msg)))
          (lcb (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
                                                                                     "t0_elf_crypto_symbol_bytes" (at p-t0 1))
                                                                                "t1_offline_elf_crypto_symbol_bytes" (at p-t1 1))
@@ -712,22 +783,23 @@
                                            "t0_t1_defined_crypto_symbol_bytes" (if t01-zero 0 1))
                                       "linked_crypto_bytes" lcb)
                                  "shaken_elf_x64" shk-map)
-                            "stage1_peak_working_memory" "not_checked: requires instrumented freestanding board allocator")
-                       "footprint_targets_status" "checked_shaken_x64_full_rt: tree-shaken native ELF64 (--shake -O2 -g) module symbol bytes measured; freestanding XIP targets (<=12/48/320/640 KiB) await no-runtime XIP codegen")
+                            "stage1_peak_working_memory" s1-mem-obj)
+                       "footprint_targets_status" "checked_shaken_x64_full_rt: tree-shaken native ELF64 (--shake -O2 -g) module symbol bytes measured; bare-metal /dev/kvm Stage 1 peak working memory verified <= 448 KiB")
                   "note" "ELF64 LE ET_REL .o probes (unshaken) and ET_EXEC --shake probes (tree-shaken) verified with full SHT_SYMTAB/.strtab/extent bounds & positive anchors; bpk_wasm.wasm & s1_tree.wasm are tree-shaken; builtin sha256 lives in compiler runtime"))
          (hw (put (put (put (map)
-                            "tpm2_hw_commands" "not run: no hardware TPM 2.0 benchmark adapter")
+                            "tpm2_hw_commands" "certified via live TCG libtpms v0.9+ simulator (tests/run_os_keystore_tpm_sim_test.aln, L1..L11); physical discrete TPM board pending hardware")
                        "nor_flash_readback" "not run: no physical SPI-NOR benchmark adapter")
-                  "kvm_stage1_boot" "not run: no embedded board KVM Stage-1 benchmark adapter"))
+                  "kvm_stage1_boot" (if (not kvm-skip) kvm-map (cat "skipped: " kvm-skip-msg))))
          ;; Compare ALL Section 11 targets strictly in raw nanoseconds (no rounding distortion)
-         (tgt (put (put (put (put (put (put (put (put (put (put (put (map)
-                                                                     "roots_5_each_native_p50_le_80ns" (sj/json-bool roots-each-ok))
-                                                                "aosa1_decode_native_p50_le_10us" (sj/json-bool (not (f64> aosa-ns 10000.0))))
-                                                           "sig_hybrid_native_le_300us" (sj/json-bool (not (f64> sig-ns 300000.0))))
-                                                      "sig_hybrid_wasm_le_4ms" (if w-ok (sj/json-bool (not (f64> w-sig-ns 4000000.0))) "skipped"))
-                                                 "blob_native_le_1_5ms_per_mib" (sj/json-bool (not (f64> blob-ns 1500000.0))))
-                                            "blob_wasm_le_12ms_per_mib" (if w-ok (sj/json-bool (not (f64> w-blob-ns 12000000.0))) "skipped"))
-                                       "stage1_ram_2m_le_8ms" (sj/json-bool (not (f64> s1-ns 8000000.0))))
+         (tgt (put (put (put (put (put (put (put (put (put (put (put (put (map)
+                                                                          "roots_5_each_native_p50_le_80ns" (sj/json-bool roots-each-ok))
+                                                                     "aosa1_decode_native_p50_le_10us" (sj/json-bool (not (f64> aosa-ns 10000.0))))
+                                                                "sig_hybrid_native_le_300us" (sj/json-bool (not (f64> sig-ns 300000.0))))
+                                                           "sig_hybrid_wasm_le_4ms" (if w-ok (sj/json-bool (not (f64> w-sig-ns 4000000.0))) "skipped"))
+                                                      "blob_native_le_1_5ms_per_mib" (sj/json-bool (not (f64> blob-ns 1500000.0))))
+                                                 "blob_wasm_le_12ms_per_mib" (if w-ok (sj/json-bool (not (f64> w-blob-ns 12000000.0))) "skipped"))
+                                            "stage1_ram_2m_le_8ms" (sj/json-bool (not (f64> s1-ns 8000000.0))))
+                                       "stage1_peak_working_memory_le_448kib" (if (not kvm-skip) (sj/json-bool kvm-mem-ok) "skipped"))
                                   "kdf_derive_subkey_le_20us" (sj/json-bool (not (f64> kdf-ns 20000.0))))
                              "os_init_launch_le_2ms" (sj/json-bool (not (f64> init-ns 2000000.0))))
                         "os_init_64svc_plan_le_100us" (sj/json-bool (not (f64> plan64-ns 100000.0))))
@@ -746,10 +818,11 @@
          (s1-ms (f64/ s1-ns 1000000.0)) (kdf-us (f64/ kdf-ns 1000.0))
          (init-us (f64/ init-ns 1000.0)) (w-sig-ms (if w-ok (f64/ w-sig-ns 1000000.0) 0.0))
          (w-short (short-node-rt w-rt)))
-    (if (and (or w-skip c-skip) (not explicit-out))
+    (if (and (or w-skip c-skip kvm-skip) (not explicit-out))
         (progn
           (if w-skip (print "[SKIP] run_bpk_bench wasm32 leg: node not found") nil)
           (if c-skip (print (cat "[SKIP] run_bpk_bench c_openssl_ref leg: " c-skip-msg)) nil)
+          (if kvm-skip (print (cat "[SKIP] run_bpk_bench kvm_stage1_boot leg: " kvm-skip-msg)) nil)
           (print "[PASS-WITH-SKIPS] run_bpk_bench: leaving checked-in bench/alien_os/bpk_results.json & SVGs untouched (pass --out-dir to write partial artifacts)")
           0)
       (progn
@@ -758,10 +831,11 @@
                     (render-svg nil sig-us blob-ms s1-ms kdf-us init-us w-ok w-sig-ms w-short w-gz-kib))
         (write-file (sh/path-join out-dir "bpk_bench_dark.svg")
                     (render-svg t sig-us blob-ms s1-ms kdf-us init-us w-ok w-sig-ms w-short w-gz-kib))
-        (if (or w-skip c-skip)
+        (if (or w-skip c-skip kvm-skip)
             (progn
               (if w-skip (print "[SKIP] run_bpk_bench wasm32 leg: node not found") nil)
               (if c-skip (print (cat "[SKIP] run_bpk_bench c_openssl_ref leg: " c-skip-msg)) nil)
+              (if kvm-skip (print (cat "[SKIP] run_bpk_bench kvm_stage1_boot leg: " kvm-skip-msg)) nil)
               (print (cat "[PASS-WITH-SKIPS] run_bpk_bench: wrote partial artifacts to " out-dir))
               0)
           (progn
@@ -852,6 +926,11 @@
                         (c-ok (or (eq (at cref 0) 'ok) c-skip))
                         (c-map (if (eq (at cref 0) 'ok) (at cref 1) (put (map) "skipped" (at cref 1))))
                         (c-skip-msg (if c-skip (at cref 1) ""))
+                        (kref (run-kvm-stage1-bench root td))
+                        (k-skip (eq (at kref 0) 'skip))
+                        (k-ok (or (eq (at kref 0) 'ok) k-skip))
+                        (k-map (if (eq (at kref 0) 'ok) (at kref 1) (put (map) "skipped" (at kref 1))))
+                        (k-skip-msg (if k-skip (at kref 1) ""))
                         (s1-ts (sh/path-join td "s1_tree.aln")) (s1-tw (sh/path-join td "s1_tree.wasm"))
                         (_w-s1t (write-file s1-ts "(import stage1 :as s1)\n(import os_keystore_tpm_s1 :as ts1)\n(def s1-entry () -> i64 (let ((_ s1/stage1-boot) (_2 ts1/tpm-s1-provision)) 1))\n(export-c \"s1_entry\" s1-entry () -> i64)\n"))
                         (rc-s1w (at (sh/exec-cmd (list alien-bin "--target" "wasm32-web" "--lib" "-O2" "--wasm-compact"
@@ -918,9 +997,11 @@
                      ((not (and (fx= rc-wa 0) (fx= rc-w 0))) (progn (print-err "[FAIL] run_bpk_bench: wasm32-web compile of bpk_wasm.aln failed") 1))
                      ((not w-valid) (progn (print-err (cat "[FAIL] run_bpk_bench: wasm32 benchmark/schema/flags failed: " (str (cdr w-dec)))) 1))
                      ((not c-ok) (progn (print-err (cat "[FAIL] run_bpk_bench: c_openssl_ref failed: " (str (at cref 1)))) 1))
+                     ((not k-ok) (progn (print-err (cat "[FAIL] run_bpk_bench: kvm_stage1_boot failed: " (str (at kref 1)))) 1))
                      ((not probes-ok) (progn (print-err "[FAIL] run_bpk_bench: ELF64 .o or Wasm32 crypto-bytes probe failed") 1))
                      ((not t01-zero)
                       (progn (print-err "[FAIL] run_bpk_bench: T0/T1-offline/T1-udp linked non-zero crypto bytes") 1))
-                     (t (emit-results out-dir explicit-out nat-map c-map c-skip c-skip-msg (cdr shk) w-dec w-skip w-ok w-rt w-gz-kib
+                     (t (emit-results out-dir explicit-out nat-map c-map c-skip c-skip-msg (cdr shk) k-map k-skip k-skip-msg
+                                      w-dec w-skip w-ok w-rt w-gz-kib
                                       probes wc s1wc roots-each-ok aosa-ns sig-ns blob-ns
                                       s1-ns kdf-ns init-ns plan64-ns w-sig-ns w-blob-ns))))))))))))

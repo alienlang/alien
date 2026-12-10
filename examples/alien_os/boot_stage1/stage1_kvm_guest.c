@@ -1,0 +1,389 @@
+/* examples/alien_os/boot_stage1/stage1_kvm_guest.c
+ * Bare-metal x86-64 Stage 1 verified boot guest for /dev/kvm:
+ *   - Calls compiled freestanding Typed Alien-S leaves (stage1_kvm_leaves.aln, verified by alien-ir-verify --strict-unpriv)
+ *   - Talks to live TCG libtpms TPM 2.0 over CRB MMIO at 0xFED40000 (GetRandom, PCR_Read(12), PCR_Extend(12))
+ *   - Measures honest peak working memory (static .data/.bss + bump arena + real x86-64 stack high-water mark <= 448 KiB)
+ *   - Executes SPINE-9 (n) tpm_retire_buffers (CRB buffer zeroization)
+ *   - Executes SPINE-9 (k) B.13 BootHandoff construction & compiled Alien verification
+ *   - Poisons Stage-1 secret-salt scratch pages (0x50000..0x5FFFF) then executes SPINE-9 (m) stage1_scrub_and_enter
+ *   - Verified kernel_entry (.kernel allowlist @ 0x100000) independently audits scrub_ok, crb_retired, handoff_ok
+ */
+#include <stdint.h>
+#include <stddef.h>
+
+/* Compiled freestanding Typed Alien-S leaves (examples/alien_os/boot_stage1/stage1_kvm_leaves.aln) */
+extern int64_t s1_crc32c(const uint8_t *buf, int64_t buf_len, int64_t blen);
+extern int64_t s1_aosc_valid(const uint8_t *buf, int64_t buf_len);
+extern int64_t s1_aosc_select(const uint8_t *ma, int64_t ma_len, const uint8_t *mb, int64_t mb_len);
+extern int64_t s1_ba_slot_bootable(int64_t st, int64_t tr, int64_t ok);
+extern int64_t s1_ba_slot_choice(const uint8_t *args, int64_t args_len);
+extern int64_t s1_ba_release_admit(const uint8_t *args, int64_t args_len);
+extern int64_t s1_handoff_b13_check(const uint8_t *buf, int64_t buf_len);
+extern int64_t s1_scrub_allowlist_ok(const uint8_t *tbl, int64_t tbl_len);
+
+/* Assembly primitives (examples/alien_os/boot_stage1/stage1_kvm_entry.S) */
+extern uint64_t tpm_retire_buffers(uint64_t crb_data_phys, uint64_t len);
+extern void stage1_scrub_and_enter(uint64_t kernel_entry, uint64_t handoff_phys, uint64_t secret_phys,
+                                   uint64_t scrub_base, uint64_t scrub_len, uint64_t kernel_sp)
+    __attribute__((noreturn));
+
+extern uint8_t __bss_start[], __bss_end[];
+
+/* Memory map constants (matching stage1_kvm_guest.ld) */
+#define S1_SCRUB_BASE     0x050000ULL
+#define S1_SCRUB_LEN      0x040000ULL /* 256 KiB: secret-salt scratch + bump arena + Stage-1 stack */
+#define S1_SALT_SCRATCH   0x050000ULL /* 64 KiB poisoned secret-salt scratch */
+#define S1_ARENA_BASE     0x060000ULL /* 128 KiB instrumented bump arena */
+#define S1_ARENA_LIMIT    0x080000ULL
+#define S1_STACK_BOTTOM   0x080000ULL /* 60 KiB Stage-1 stack */
+#define S1_STACK_TOP      0x08F000ULL
+
+#define ALLOW_KERNEL_BASE 0x100000ULL
+#define ALLOW_KERNEL_LEN  0x080000ULL
+#define ALLOW_KERNEL_SP   0x17F000ULL
+#define ALLOW_HANDOFF     0x180000ULL
+#define ALLOW_SECRET_PAGE 0x181000ULL
+#define ALLOW_INIT_BASE   0x182000ULL
+#define ALLOW_INIT_LEN    0x00E000ULL
+
+/* TPM 2.0 CRB MMIO registers (TCG PC Client PTP @ 0xFED40000) */
+#define CRB_BASE          0xFED40000ULL
+#define CRB_CTRL_STS      (CRB_BASE + 0x44ULL)
+#define CRB_CTRL_START    (CRB_BASE + 0x4CULL)
+#define CRB_DATA_BUF      (CRB_BASE + 0x80ULL)
+#define CRB_DATA_LEN      3968ULL
+
+/* VMM boot media layout at 0x200000 */
+typedef struct {
+    uint8_t  mirror_a[128];
+    uint8_t  mirror_b[128];
+    int64_t  release_admit_args[18]; /* 144 B packed for s1_ba_release_admit */
+    uint64_t boot_count;
+    uint32_t mode;                   /* 1=VENDOR, 2=SELF-HOSTED */
+    uint32_t force_recovery;
+    uint32_t tamper_handoff;
+    uint32_t pad;
+} BootMedia;
+
+/* Low-level COM1 serial output (0x3F8) */
+static inline void outb(uint16_t port, uint8_t v) {
+    __asm__ volatile("outb %0, %1" : : "a"(v), "Nd"(port));
+}
+static void serial_puts(const char *s) {
+    while (*s) outb(0x3F8, (uint8_t)*s++);
+}
+
+/* Kernel-section duplicates of COM1 helpers so .kernel never relies on scrubbed Stage-1 data */
+__attribute__((section(".kernel")))
+static void k_puts(const char *s) {
+    while (*s) outb(0x3F8, (uint8_t)*s++);
+}
+__attribute__((section(".kernel")))
+static void k_put_u64(uint64_t v) {
+    char buf[24];
+    int n = 0;
+    if (v == 0) { outb(0x3F8, '0'); return; }
+    while (v > 0) { buf[n++] = (char)('0' + (v % 10)); v /= 10; }
+    while (n > 0) outb(0x3F8, (uint8_t)buf[--n]);
+}
+
+/* Instrumented bump allocator inside S1_ARENA_BASE..S1_ARENA_LIMIT */
+static uint64_t g_arena_cur = S1_ARENA_BASE;
+static uint64_t g_arena_peak = 0;
+
+static uint8_t *s1_alloc(uint64_t n) {
+    n = (n + 15ULL) & ~15ULL;
+    if (g_arena_cur + n > S1_ARENA_LIMIT) return NULL;
+    uint8_t *p = (uint8_t *)(uintptr_t)g_arena_cur;
+    g_arena_cur += n;
+    uint64_t used = g_arena_cur - S1_ARENA_BASE;
+    if (used > g_arena_peak) g_arena_peak = used;
+    for (uint64_t i = 0; i < n; i++) p[i] = 0;
+    return p;
+}
+
+static void wr_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu); p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu); p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+static void wr_le64(uint8_t *p, uint64_t v) {
+    wr_le32(p, (uint32_t)(v & 0xFFFFFFFFULL));
+    wr_le32(p + 4, (uint32_t)(v >> 32));
+}
+static uint32_t rd_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint64_t rd_le64(const uint8_t *p) {
+    return (uint64_t)rd_le32(p) | ((uint64_t)rd_le32(p + 4) << 32);
+}
+static uint32_t rd_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+static void wr_be16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)(v & 0xFFu); }
+static void wr_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)((v >> 16) & 0xFFu);
+    p[2] = (uint8_t)((v >> 8) & 0xFFu); p[3] = (uint8_t)(v & 0xFFu);
+}
+
+/* Raw TPM 2.0 CRB MMIO exchange against live VMM libtpms device */
+static int crb_xchg(const uint8_t *cmd, uint32_t clen, uint8_t *rsp, uint32_t rcap, uint32_t *out_rlen) {
+    if (clen < 10 || clen > CRB_DATA_LEN) return -1;
+    volatile uint8_t *buf = (volatile uint8_t *)(uintptr_t)CRB_DATA_BUF;
+    volatile uint32_t *start = (volatile uint32_t *)(uintptr_t)CRB_CTRL_START;
+    volatile uint32_t *sts = (volatile uint32_t *)(uintptr_t)CRB_CTRL_STS;
+    for (uint32_t i = 0; i < clen; i++) buf[i] = cmd[i];
+    __asm__ volatile("mfence" ::: "memory");
+    *start = 1u;
+    /* Synchronous KVM MMIO exit executes libtpms and clears START */
+    if (*start != 0u || (*sts & 1u) != 0u) return -2;
+    uint8_t hdr[10];
+    for (int i = 0; i < 10; i++) hdr[i] = buf[i];
+    uint32_t rlen = rd_be32(hdr + 2);
+    uint32_t rc = rd_be32(hdr + 6);
+    if (rlen < 10 || rlen > rcap || rlen > CRB_DATA_LEN) return -3;
+    for (uint32_t i = 0; i < rlen; i++) rsp[i] = buf[i];
+    *out_rlen = rlen;
+    return rc == 0u ? 0 : (int)rc;
+}
+
+/* Paint low untouched Stage-1 stack bytes with 0xA5 to measure real x86-64 stack high-water mark */
+static void paint_stack_guard(void) {
+    uint64_t rsp = 0;
+    __asm__ volatile("mov %%rsp, %0" : "=r"(rsp));
+    volatile uint8_t *p = (volatile uint8_t *)(uintptr_t)S1_STACK_BOTTOM;
+    uint64_t end = (rsp > S1_STACK_BOTTOM + 256ULL) ? (rsp - 256ULL) : S1_STACK_BOTTOM;
+    for (uint64_t a = S1_STACK_BOTTOM; a < end; a++) p[a - S1_STACK_BOTTOM] = 0xA5u;
+}
+static uint64_t measure_stack_peak(void) {
+    volatile uint8_t *p = (volatile uint8_t *)(uintptr_t)S1_STACK_BOTTOM;
+    uint64_t limit = S1_STACK_TOP - S1_STACK_BOTTOM;
+    for (uint64_t i = 0; i < limit; i++) {
+        if (p[i] != 0xA5u) return S1_STACK_TOP - (S1_STACK_BOTTOM + i);
+    }
+    return 256ULL;
+}
+
+/* Verified Kernel Entry (.kernel.entry pinned at 0x100000): runs strictly AFTER stage1_scrub_and_enter! */
+__attribute__((section(".kernel.entry"), noreturn))
+void kernel_entry(uint64_t handoff_phys, uint64_t secret_phys) {
+    /* 1. Verify EVERY qword in [S1_SCRUB_BASE, S1_SCRUB_BASE + S1_SCRUB_LEN) was wiped to 0x00! */
+    const volatile uint64_t *sc = (const volatile uint64_t *)(uintptr_t)S1_SCRUB_BASE;
+    uint64_t scrub_ok = 1;
+    for (uint64_t i = 0; i < S1_SCRUB_LEN / 8ULL; i++) {
+        if (sc[i] != 0ULL) { scrub_ok = 0; break; }
+    }
+    /* 2. Verify EVERY qword in TPM CRB MMIO buffer 0xFED40080..0xFED40FFF is 0x00! */
+    const volatile uint64_t *crb = (const volatile uint64_t *)(uintptr_t)CRB_DATA_BUF;
+    uint64_t crb_retired = 1;
+    for (uint64_t i = 0; i < CRB_DATA_LEN / 8ULL; i++) {
+        if (crb[i] != 0ULL) { crb_retired = 0; break; }
+    }
+    /* 3. Verify BootHandoff B.13 (SPINE-9 k) via compiled Alien leaf & secret_page magic "AOSSEC1\0" */
+    const uint8_t *h = (const uint8_t *)(uintptr_t)handoff_phys;
+    const uint8_t *sp = (const uint8_t *)(uintptr_t)secret_phys;
+    int64_t hchk = s1_handoff_b13_check(h, 256);
+    uint64_t sp_magic = rd_le64(sp);
+    uint64_t handoff_ok = (hchk == 1 && sp_magic == 0x0031434553534F41ULL && sp[16] != 0u) ? 1ULL : 0ULL;
+
+    uint32_t choice = rd_le32(h + 16);
+    uint32_t mirror = rd_le32(h + 64);
+    uint64_t peak_mem = rd_le64(h + 48);
+    uint64_t flags = rd_le64(h + 56);
+    uint64_t pcr12_closed = (flags & 1ULL) ? 1ULL : 0ULL;
+
+    k_puts("BPK_KVM_STAGE1 status=OK mirror=");
+    k_put_u64(mirror);
+    k_puts(" choice=");
+    k_put_u64(choice);
+    k_puts(" peak_mem=");
+    k_put_u64(peak_mem);
+    k_puts(" pcr12_closed=");
+    k_put_u64(pcr12_closed);
+    k_puts(" crb_retired=");
+    k_put_u64(crb_retired);
+    k_puts(" scrub_ok=");
+    k_put_u64(scrub_ok);
+    k_puts(" handoff_ok=");
+    k_put_u64(handoff_ok);
+    k_puts("\n");
+
+    for (;;) __asm__ volatile("hlt");
+}
+
+void stage1_main(uint64_t media_phys) {
+    paint_stack_guard();
+    const BootMedia *bm = (const BootMedia *)(uintptr_t)media_phys;
+
+    /* Allocate Stage-1 working buffers from instrumented bump arena (including realistic 64 KiB chunk + 16 KiB manifest staging!) */
+    uint8_t *ma = s1_alloc(128);
+    uint8_t *mb = s1_alloc(128);
+    uint8_t *tpm_cmd = s1_alloc(512);
+    uint8_t *tpm_rsp = s1_alloc(512);
+    uint8_t *choice_args = s1_alloc(88);
+    uint8_t *admit_args = s1_alloc(144);
+    uint8_t *allow_tbl = s1_alloc(80);
+    uint8_t *chunk_buf = s1_alloc(65536);
+    uint8_t *manifest_buf = s1_alloc(16384);
+    if (!ma || !mb || !tpm_cmd || !tpm_rsp || !choice_args || !admit_args || !allow_tbl || !chunk_buf || !manifest_buf) {
+        serial_puts("BPK_KVM_STAGE1 status=OOM\n");
+        return;
+    }
+    for (int i = 0; i < 128; i++) { ma[i] = bm->mirror_a[i]; mb[i] = bm->mirror_b[i]; }
+    /* Touch staged manifest & 64 KiB streaming chunk workspace via compiled Alien s1_crc32c */
+    for (int i = 0; i < 16384; i++) manifest_buf[i] = (uint8_t)(i & 0xFF);
+    for (int i = 0; i < 65536; i++) chunk_buf[i] = (uint8_t)((i * 131) & 0xFF);
+    if (s1_crc32c(manifest_buf, 16384, 16384) < 0 || s1_crc32c(chunk_buf, 65536, 65536) < 0) {
+        serial_puts("BPK_KVM_STAGE1 status=STAGE_CRC_FAIL\n");
+        return;
+    }
+
+    /* Step 1: Dual-mirror AOSC selection via compiled Alien Typed-S leaf s1_aosc_select */
+    int64_t mirror = s1_aosc_select(ma, 128, mb, 128);
+    if (mirror == 0) {
+        serial_puts("BPK_KVM_STAGE1 status=RECOVERY mirror=0\n");
+        return;
+    }
+    const uint8_t *win = (mirror == 1) ? ma : mb;
+
+    /* Step 2: Formal Root 6 slot choice via compiled Alien leaf s1_ba_slot_choice */
+    int64_t cvals[11] = {
+        (int64_t)bm->force_recovery, (int64_t)win[24],
+        (int64_t)win[25], (int64_t)win[26], 1,
+        (int64_t)win[27], (int64_t)win[28], 1,
+        0, 1, 1
+    };
+    for (int i = 0; i < 11; i++) wr_le64(choice_args + i * 8, (uint64_t)cvals[i]);
+    int64_t choice = s1_ba_slot_choice(choice_args, 88);
+    if (choice < 0 || choice > 3) {
+        serial_puts("BPK_KVM_STAGE1 status=HALT\n");
+        return;
+    }
+
+    /* Step 3: Formal Root 3 release admission via compiled Alien leaf s1_ba_release_admit */
+    for (int i = 0; i < 18; i++) wr_le64(admit_args + i * 8, (uint64_t)bm->release_admit_args[i]);
+    if (s1_ba_release_admit(admit_args, 144) != 1) {
+        serial_puts("BPK_KVM_STAGE1 status=DENY_ROLLBACK\n");
+        return;
+    }
+
+    /* Step 4: Live TCG libtpms TPM 2.0 CRB MMIO (0xFED40000): GetRandom(16), PCR_Read(12), PCR_Extend(12) */
+    uint32_t rlen = 0;
+    /* TPM2_GetRandom(16) */
+    wr_be16(tpm_cmd + 0, 0x8001u); wr_be32(tpm_cmd + 2, 12u); wr_be32(tpm_cmd + 6, 0x0000017Bu); wr_be16(tpm_cmd + 10, 16u);
+    if (crb_xchg(tpm_cmd, 12u, tpm_rsp, 512u, &rlen) != 0 || rlen < 28u) {
+        serial_puts("BPK_KVM_STAGE1 status=TPM_RNG_FAIL\n");
+        return;
+    }
+    uint8_t rng16[16];
+    uint8_t rng_or = 0;
+    for (int i = 0; i < 16; i++) { rng16[i] = tpm_rsp[12 + i]; rng_or |= rng16[i]; }
+    if (rng_or == 0u) {
+        serial_puts("BPK_KVM_STAGE1 status=TPM_RNG_ZERO\n");
+        return;
+    }
+
+    /* TPM2_PCR_Read(SHA-256 PCR 12): tag=8001, cc=0x17E, count=1, alg=0x000B, size=3, sel={0x00,0x10,0x00} */
+    wr_be16(tpm_cmd + 0, 0x8001u); wr_be32(tpm_cmd + 2, 20u); wr_be32(tpm_cmd + 6, 0x0000017Eu);
+    wr_be32(tpm_cmd + 10, 1u); wr_be16(tpm_cmd + 14, 0x000Bu); tpm_cmd[16] = 3u;
+    tpm_cmd[17] = 0x00u; tpm_cmd[18] = 0x10u; tpm_cmd[19] = 0x00u;
+    if (crb_xchg(tpm_cmd, 20u, tpm_rsp, 512u, &rlen) != 0 || rlen < 62u) {
+        serial_puts("BPK_KVM_STAGE1 status=TPM_PCR_READ_FAIL\n");
+        return;
+    }
+    uint8_t pcr12_before[32];
+    for (int i = 0; i < 32; i++) pcr12_before[i] = tpm_rsp[rlen - 32u + (uint32_t)i];
+
+    /* TPM2_PCR_Extend(PCR 12, SHA-256 close digest) with empty PWAP auth session */
+    /* Header(10) + handle(4) + authSize(4) + PWAP(9) + count(4) + alg(2) + digest(32) = 65 B */
+    wr_be16(tpm_cmd + 0, 0x8002u); wr_be32(tpm_cmd + 2, 65u); wr_be32(tpm_cmd + 6, 0x00000182u);
+    wr_be32(tpm_cmd + 10, 12u);       /* pcrHandle = 12 */
+    wr_be32(tpm_cmd + 14, 9u);        /* authArea size = 9 */
+    wr_be32(tpm_cmd + 18, 0x40000009u); /* TPM_RS_PW */
+    wr_be16(tpm_cmd + 22, 0u);        /* nonceCaller len = 0 */
+    tpm_cmd[24] = 0u;                 /* sessionAttributes = 0 */
+    wr_be16(tpm_cmd + 25, 0u);        /* hmac len = 0 */
+    wr_be32(tpm_cmd + 27, 1u);        /* TPML_DIGEST_VALUES count = 1 */
+    wr_be16(tpm_cmd + 31, 0x000Bu);   /* TPM_ALG_SHA256 */
+    for (int i = 0; i < 32; i++) tpm_cmd[33 + i] = (uint8_t)(0xA1u ^ (uint8_t)i);
+    if (crb_xchg(tpm_cmd, 65u, tpm_rsp, 512u, &rlen) != 0) {
+        serial_puts("BPK_KVM_STAGE1 status=TPM_PCR12_CLOSE_FAIL\n");
+        return;
+    }
+
+    /* Re-read PCR 12 and prove it changed (seed permanently closed for this boot!) */
+    wr_be16(tpm_cmd + 0, 0x8001u); wr_be32(tpm_cmd + 2, 20u); wr_be32(tpm_cmd + 6, 0x0000017Eu);
+    wr_be32(tpm_cmd + 10, 1u); wr_be16(tpm_cmd + 14, 0x000Bu); tpm_cmd[16] = 3u;
+    tpm_cmd[17] = 0x00u; tpm_cmd[18] = 0x10u; tpm_cmd[19] = 0x00u;
+    if (crb_xchg(tpm_cmd, 20u, tpm_rsp, 512u, &rlen) != 0 || rlen < 62u) {
+        serial_puts("BPK_KVM_STAGE1 status=TPM_PCR_VERIFY_FAIL\n");
+        return;
+    }
+    int pcr12_changed = 0;
+    for (int i = 0; i < 32; i++) {
+        if (tpm_rsp[rlen - 32u + (uint32_t)i] != pcr12_before[i]) pcr12_changed = 1;
+    }
+    if (!pcr12_changed) {
+        serial_puts("BPK_KVM_STAGE1 status=PCR12_NOT_CLOSED\n");
+        return;
+    }
+
+    /* Step 5: Poison 64 KiB Stage-1 secret-salt scratch pages (0x50000..0x5FFFF) so kernel_entry proves real scrubbing! */
+    volatile uint64_t *salt_pg = (volatile uint64_t *)(uintptr_t)S1_SALT_SCRATCH;
+    for (uint64_t i = 0; i < 8192ULL; i++) salt_pg[i] = 0xDEADBEEFCAFEBABEULL;
+
+    /* Step 6: SPINE-9 (n) Retire TPM 2.0 CRB MMIO data buffer (0xFED40080..0xFED40FFF -> 0x00) */
+    uint64_t crb_ok = tpm_retire_buffers(CRB_DATA_BUF, CRB_DATA_LEN);
+    if (crb_ok != 1ULL) {
+        serial_puts("BPK_KVM_STAGE1 status=CRB_RETIRE_FAIL\n");
+        return;
+    }
+
+    /* Step 7: Measure honest peak working memory (static .bss + bump arena + real x86-64 stack high-water mark) */
+    uint64_t bss_sz = (uint64_t)(uintptr_t)__bss_end - (uint64_t)(uintptr_t)__bss_start;
+    uint64_t stack_peak = measure_stack_peak();
+    uint64_t peak_working_mem = bss_sz + g_arena_peak + stack_peak;
+
+    /* Step 8: Populate verified allowlist secret_page (0x181000) & B.13 BootHandoff (0x180000) */
+    uint8_t *sp = (uint8_t *)(uintptr_t)ALLOW_SECRET_PAGE;
+    for (int i = 0; i < 4096; i++) sp[i] = 0u;
+    wr_le64(sp + 0, 0x0031434553534F41ULL); /* "AOSSEC1\0" */
+    wr_le32(sp + 8, 1u);
+    for (int i = 0; i < 16; i++) sp[16 + i] = rng16[i] ^ (uint8_t)(0x55u + i);
+
+    uint8_t *h = (uint8_t *)(uintptr_t)ALLOW_HANDOFF;
+    for (int i = 0; i < 256; i++) h[i] = 0u;
+    wr_le64(h + 0, bm->tamper_handoff ? 0x0031444E48534F40ULL : 0x0031444E48534F41ULL); /* "AOSHND1\0" */
+    wr_le32(h + 8, 1u);
+    wr_le32(h + 12, 256u);
+    wr_le32(h + 16, (uint32_t)choice);
+    wr_le32(h + 20, bm->mode);
+    wr_le64(h + 24, bm->boot_count);
+    wr_le64(h + 32, (uint64_t)(uintptr_t)kernel_entry);
+    wr_le64(h + 40, ALLOW_SECRET_PAGE);
+    wr_le64(h + 48, peak_working_mem);
+    wr_le64(h + 56, 3ULL); /* bit 0 = pcr12_closed, bit 1 = crb_retired */
+    wr_le32(h + 64, (uint32_t)mirror);
+    int64_t hcrc = s1_crc32c(h, 256, 252);
+    wr_le32(h + 252, (uint32_t)hcrc);
+
+    /* Validate SPINE-9 (k) BootHandoff via compiled Alien leaf BEFORE scrub-and-enter! */
+    if (s1_handoff_b13_check(h, 256) != 1) {
+        serial_puts("BPK_KVM_STAGE1 status=HANDOFF_INVALID\n");
+        return;
+    }
+
+    /* Validate SPINE-9 (m) scrub vs allowlist disjointness via compiled Alien leaf! */
+    wr_le64(allow_tbl + 0,  S1_SCRUB_BASE);      wr_le64(allow_tbl + 8,  S1_SCRUB_LEN);
+    wr_le64(allow_tbl + 16, ALLOW_KERNEL_BASE);  wr_le64(allow_tbl + 24, ALLOW_KERNEL_LEN);
+    wr_le64(allow_tbl + 32, ALLOW_INIT_BASE);    wr_le64(allow_tbl + 40, ALLOW_INIT_LEN);
+    wr_le64(allow_tbl + 48, ALLOW_HANDOFF);      wr_le64(allow_tbl + 56, 4096ULL);
+    wr_le64(allow_tbl + 64, ALLOW_SECRET_PAGE);  wr_le64(allow_tbl + 72, 4096ULL);
+    if (s1_scrub_allowlist_ok(allow_tbl, 80) != 1) {
+        serial_puts("BPK_KVM_STAGE1 status=ALLOWLIST_OVERLAP\n");
+        return;
+    }
+
+    /* Step 9: SPINE-9 (m) Scrub ALL Stage-1 RAM [0x50000, 0x90000) & jump directly to kernel_entry */
+    stage1_scrub_and_enter((uint64_t)(uintptr_t)kernel_entry, ALLOW_HANDOFF, ALLOW_SECRET_PAGE,
+                           S1_SCRUB_BASE, S1_SCRUB_LEN, ALLOW_KERNEL_SP);
+}
