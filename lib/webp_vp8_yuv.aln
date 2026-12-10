@@ -1,0 +1,191 @@
+;;; Pinned libwebp 1.6.0 portable-C YUV420 to RGBA8 converter (fancy upsampling and nearest mode).
+
+(module webp_vp8_yuv
+  (export vp8-yuv-to-rgba vp8-yuv-to-rgba-nearest)
+
+  ;; Clamps fixed-point Q6 value v to [0, 255] matching libwebp VP8Clip8 verbatim.
+  (def- clip8 ((v i64)) -> i64
+    (cond ((fx< v 0) 0) ((fx>= v 16384) 255) (t (fxshr v 6))))
+
+  ;; Converts one (y, u, v, a) sample to packed little-endian RGBA32 using libwebp VP8YuvToRgb_C.
+  (def- yuva->u32 ((y i64) (u i64) (v i64) (a i64)) -> i64
+    (let* ((y1 (fxshr (fx* y 19077) 8))
+           (r (clip8 (fx- (fx+ y1 (fxshr (fx* v 26149) 8)) 14234)))
+           (g (clip8 (fx+ (fx- (fx- y1 (fxshr (fx* u 6419) 8)) (fxshr (fx* v 13320) 8)) 8708)))
+           (b (clip8 (fx- (fx+ y1 (fxshr (fx* u 33050) 8)) 17685))))
+      (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl a 24))))))
+
+  ;; Reads alpha byte at pixel index idx if alpha plane is non-empty, else 255.
+  (def- alpha-at ((alpha u8-vec) (has-a bool) (idx i64)) -> i64
+    (if has-a (u8-vec-ref alpha idx) 255))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Fancy upsampler (libwebp 1.6.0 UpsampleRgbaLinePair_C verbatim)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Interior horizontal loop for one single-row fancy upsample (row 0 or even-height last row).
+  (def- fancy-single-x! ((y-pl u8-vec) (u-pl u8-vec) (v-pl u8-vec) (alpha u8-vec) (has-a bool)
+                         (y-off i64) (uv-off i64) (px-base i64) (x i64) (last-pair i64)
+                         (tl-uv i64) (out !u8-vec)) -> !u8-vec
+    (if (fx> x last-pair)
+      out
+      (let* ((t-uv (fxor (u8-vec-ref u-pl (fx+ uv-off x)) (fxshl (u8-vec-ref v-pl (fx+ uv-off x)) 16)))
+             (avg (fx+ (fxshl (fx+ tl-uv t-uv) 1) 524296))
+             (diag12 (fxshr (fx+ avg (fxshl (fx+ t-uv tl-uv) 1)) 3))
+             (uv0 (fxshr (fx+ diag12 tl-uv) 1))
+             (uv1 (fxshr (fx+ diag12 t-uv) 1))
+             (x1 (fx- (fxshl x 1) 1))
+             (x2 (fxshl x 1))
+             (i1 (fx+ px-base x1))
+             (i2 (fx+ px-base x2))
+             (p1 (yuva->u32 (u8-vec-ref y-pl (fx+ y-off x1)) (fxand uv0 255) (fxand (fxshr uv0 16) 255)
+                            (alpha-at alpha has-a i1)))
+             (p2 (yuva->u32 (u8-vec-ref y-pl (fx+ y-off x2)) (fxand uv1 255) (fxand (fxshr uv1 16) 255)
+                            (alpha-at alpha has-a i2)))
+             ((o1 !u8-vec) (u8-vec-set-u32 out (fxshl i1 2) p1)))
+        (fancy-single-x! y-pl u-pl v-pl alpha has-a y-off uv-off px-base (fx+ x 1) last-pair
+                         t-uv (u8-vec-set-u32 o1 (fxshl i2 2) p2)))))
+
+  ;; Upsamples one unpaired luma row (row 0 or even-height row h - 1) duplicating top_u = cur_u.
+  (def- fancy-single-row! ((y-pl u8-vec) (u-pl u8-vec) (v-pl u8-vec) (alpha u8-vec) (has-a bool)
+                           (w i64) (y-off i64) (uv-off i64) (px-base i64) (out !u8-vec)) -> !u8-vec
+    (let* ((u0 (u8-vec-ref u-pl uv-off))
+           (v0 (u8-vec-ref v-pl uv-off))
+           (tl0 (fxor u0 (fxshl v0 16)))
+           (p0 (yuva->u32 (u8-vec-ref y-pl y-off) u0 v0 (alpha-at alpha has-a px-base)))
+           ((o1 !u8-vec) (u8-vec-set-u32 out (fxshl px-base 2) p0))
+           (last-pair (fxshr (fx- w 1) 1))
+           ((o2 !u8-vec) (fancy-single-x! y-pl u-pl v-pl alpha has-a y-off uv-off px-base 1 last-pair tl0 o1)))
+      (if (fx= (fxand w 1) 0)
+        (let* ((ul (u8-vec-ref u-pl (fx+ uv-off last-pair)))
+               (vl (u8-vec-ref v-pl (fx+ uv-off last-pair)))
+               (il (fx+ px-base (fx- w 1)))
+               (pl (yuva->u32 (u8-vec-ref y-pl (fx+ y-off (fx- w 1))) ul vl (alpha-at alpha has-a il))))
+          (u8-vec-set-u32 o2 (fxshl il 2) pl))
+        o2)))
+
+  ;; Interior horizontal loop for a fancy-upsampled pair of luma rows (top_y, bot_y).
+  (def- fancy-pair-x! ((y-pl u8-vec) (u-pl u8-vec) (v-pl u8-vec) (alpha u8-vec) (has-a bool)
+                       (ty-off i64) (by-off i64) (tu-off i64) (bu-off i64)
+                       (tp-base i64) (bp-base i64) (x i64) (last-pair i64)
+                       (tl-uv i64) (l-uv i64) (out !u8-vec)) -> !u8-vec
+    (if (fx> x last-pair)
+      out
+      (let* ((t-uv (fxor (u8-vec-ref u-pl (fx+ tu-off x)) (fxshl (u8-vec-ref v-pl (fx+ tu-off x)) 16)))
+             (c-uv (fxor (u8-vec-ref u-pl (fx+ bu-off x)) (fxshl (u8-vec-ref v-pl (fx+ bu-off x)) 16)))
+             (avg (fx+ (fx+ (fx+ tl-uv t-uv) (fx+ l-uv c-uv)) 524296))
+             (d12 (fxshr (fx+ avg (fxshl (fx+ t-uv l-uv) 1)) 3))
+             (d03 (fxshr (fx+ avg (fxshl (fx+ tl-uv c-uv) 1)) 3))
+             (tuv0 (fxshr (fx+ d12 tl-uv) 1))
+             (tuv1 (fxshr (fx+ d03 t-uv) 1))
+             (buv0 (fxshr (fx+ d03 l-uv) 1))
+             (buv1 (fxshr (fx+ d12 c-uv) 1))
+             (x1 (fx- (fxshl x 1) 1))
+             (x2 (fxshl x 1))
+             (ti1 (fx+ tp-base x1)) (ti2 (fx+ tp-base x2))
+             (bi1 (fx+ bp-base x1)) (bi2 (fx+ bp-base x2))
+             (tp1 (yuva->u32 (u8-vec-ref y-pl (fx+ ty-off x1)) (fxand tuv0 255) (fxand (fxshr tuv0 16) 255)
+                             (alpha-at alpha has-a ti1)))
+             (tp2 (yuva->u32 (u8-vec-ref y-pl (fx+ ty-off x2)) (fxand tuv1 255) (fxand (fxshr tuv1 16) 255)
+                             (alpha-at alpha has-a ti2)))
+             (bp1 (yuva->u32 (u8-vec-ref y-pl (fx+ by-off x1)) (fxand buv0 255) (fxand (fxshr buv0 16) 255)
+                             (alpha-at alpha has-a bi1)))
+             (bp2 (yuva->u32 (u8-vec-ref y-pl (fx+ by-off x2)) (fxand buv1 255) (fxand (fxshr buv1 16) 255)
+                             (alpha-at alpha has-a bi2)))
+             ((o1 !u8-vec) (u8-vec-set-u32 out (fxshl ti1 2) tp1))
+             ((o2 !u8-vec) (u8-vec-set-u32 o1 (fxshl ti2 2) tp2))
+             ((o3 !u8-vec) (u8-vec-set-u32 o2 (fxshl bi1 2) bp1)))
+        (fancy-pair-x! y-pl u-pl v-pl alpha has-a ty-off by-off tu-off bu-off tp-base bp-base
+                       (fx+ x 1) last-pair t-uv c-uv (u8-vec-set-u32 o3 (fxshl bi2 2) bp2)))))
+
+  ;; Upsamples one interior line pair (row y and row y + 1) using chroma rows (top_u, cur_u).
+  (def- fancy-pair-rows! ((y-pl u8-vec) (u-pl u8-vec) (v-pl u8-vec) (alpha u8-vec) (has-a bool)
+                          (w i64) (ty-off i64) (by-off i64) (tu-off i64) (bu-off i64)
+                          (tp-base i64) (bp-base i64) (out !u8-vec)) -> !u8-vec
+    (let* ((tl0 (fxor (u8-vec-ref u-pl tu-off) (fxshl (u8-vec-ref v-pl tu-off) 16)))
+           (l0 (fxor (u8-vec-ref u-pl bu-off) (fxshl (u8-vec-ref v-pl bu-off) 16)))
+           (tuv0 (fxshr (fx+ (fx+ (fx* 3 tl0) l0) 131074) 2))
+           (buv0 (fxshr (fx+ (fx+ (fx* 3 l0) tl0) 131074) 2))
+           (tp0 (yuva->u32 (u8-vec-ref y-pl ty-off) (fxand tuv0 255) (fxand (fxshr tuv0 16) 255)
+                           (alpha-at alpha has-a tp-base)))
+           (bp0 (yuva->u32 (u8-vec-ref y-pl by-off) (fxand buv0 255) (fxand (fxshr buv0 16) 255)
+                           (alpha-at alpha has-a bp-base)))
+           ((o1 !u8-vec) (u8-vec-set-u32 out (fxshl tp-base 2) tp0))
+           ((o2 !u8-vec) (u8-vec-set-u32 o1 (fxshl bp-base 2) bp0))
+           (last-pair (fxshr (fx- w 1) 1))
+           ((o3 !u8-vec) (fancy-pair-x! y-pl u-pl v-pl alpha has-a ty-off by-off tu-off bu-off
+                                        tp-base bp-base 1 last-pair tl0 l0 o2)))
+      (if (fx= (fxand w 1) 0)
+        (let* ((tll (fxor (u8-vec-ref u-pl (fx+ tu-off last-pair))
+                          (fxshl (u8-vec-ref v-pl (fx+ tu-off last-pair)) 16)))
+               (ll (fxor (u8-vec-ref u-pl (fx+ bu-off last-pair))
+                         (fxshl (u8-vec-ref v-pl (fx+ bu-off last-pair)) 16)))
+               (tuvl (fxshr (fx+ (fx+ (fx* 3 tll) ll) 131074) 2))
+               (buvl (fxshr (fx+ (fx+ (fx* 3 ll) tll) 131074) 2))
+               (w1 (fx- w 1))
+               (til (fx+ tp-base w1)) (bil (fx+ bp-base w1))
+               (tpl (yuva->u32 (u8-vec-ref y-pl (fx+ ty-off w1)) (fxand tuvl 255) (fxand (fxshr tuvl 16) 255)
+                               (alpha-at alpha has-a til)))
+               (bpl (yuva->u32 (u8-vec-ref y-pl (fx+ by-off w1)) (fxand buvl 255) (fxand (fxshr buvl 16) 255)
+                               (alpha-at alpha has-a bil)))
+               ((o4 !u8-vec) (u8-vec-set-u32 o3 (fxshl til 2) tpl)))
+          (u8-vec-set-u32 o4 (fxshl bil 2) bpl))
+        o3)))
+
+  ;; Iterates over interior line pairs (y = 1, 3, ...) and final unpaired row when h is even.
+  (def- fancy-rows-loop! ((y-pl u8-vec) (u-pl u8-vec) (v-pl u8-vec) (alpha u8-vec) (has-a bool)
+                          (w i64) (h i64) (y-st i64) (uv-st i64) (row i64) (out !u8-vec)) -> !u8-vec
+    (cond
+      ((fx>= row h) out)
+      ((fx< (fx+ row 1) h)
+       (let* ((cy0 (fxshr (fx- row 1) 1))
+              (cy1 (fxshr (fx+ row 1) 1))
+              ((o1 !u8-vec) (fancy-pair-rows! y-pl u-pl v-pl alpha has-a w
+                                              (fx* row y-st) (fx* (fx+ row 1) y-st)
+                                              (fx* cy0 uv-st) (fx* cy1 uv-st)
+                                              (fx* row w) (fx* (fx+ row 1) w) out)))
+         (fancy-rows-loop! y-pl u-pl v-pl alpha has-a w h y-st uv-st (fx+ row 2) o1)))
+      (t (let ((cy (fxshr (fx- row 1) 1)))
+           (fancy-single-row! y-pl u-pl v-pl alpha has-a w (fx* row y-st) (fx* cy uv-st) (fx* row w) out)))))
+
+  ;; Converts YUV420 planes to packed RGBA8 using libwebp 1.6.0 fancy upsampling (0-diff vs portable C).
+  ;; Pass an empty u8-vec for alpha when opaque (A = 255), or a w*h u8-vec to merge ALPH.
+  (def vp8-yuv-to-rgba ((y-pl u8-vec) (u-pl u8-vec) (v-pl u8-vec) (alpha u8-vec)
+                        (w i64) (h i64) (y-st i64) (uv-st i64)) -> u8-vec
+    (let* ((has-a (fx> (u8-vec-len alpha) 0))
+           ((o0 !u8-vec) (u8-vec-make (fxshl (fx* w h) 2) 0))
+           ((o1 !u8-vec) (fancy-single-row! y-pl u-pl v-pl alpha has-a w 0 0 0 o0)))
+      (fancy-rows-loop! y-pl u-pl v-pl alpha has-a w h y-st uv-st 1 o1)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Optional fast nearest-chroma YUV420 -> RGBA8 mode
+  ;; ---------------------------------------------------------------------------
+
+  ;; Inner horizontal loop for nearest-chroma row conversion.
+  (def- nearest-x! ((y-pl u8-vec) (u-pl u8-vec) (v-pl u8-vec) (alpha u8-vec) (has-a bool)
+                    (y-off i64) (uv-off i64) (px-base i64) (x i64) (w i64) (out !u8-vec)) -> !u8-vec
+    (if (fx>= x w)
+      out
+      (let* ((cx (fxshr x 1))
+             (idx (fx+ px-base x))
+             (px (yuva->u32 (u8-vec-ref y-pl (fx+ y-off x))
+                            (u8-vec-ref u-pl (fx+ uv-off cx))
+                            (u8-vec-ref v-pl (fx+ uv-off cx))
+                            (alpha-at alpha has-a idx))))
+        (nearest-x! y-pl u-pl v-pl alpha has-a y-off uv-off px-base (fx+ x 1) w
+                    (u8-vec-set-u32 out (fxshl idx 2) px)))))
+
+  ;; Row loop for nearest-chroma YUV420 -> RGBA8 conversion.
+  (def- nearest-rows! ((y-pl u8-vec) (u-pl u8-vec) (v-pl u8-vec) (alpha u8-vec) (has-a bool)
+                       (w i64) (h i64) (y-st i64) (uv-st i64) (row i64) (out !u8-vec)) -> !u8-vec
+    (if (fx>= row h)
+      out
+      (let (((o1 !u8-vec) (nearest-x! y-pl u-pl v-pl alpha has-a
+                                      (fx* row y-st) (fx* (fxshr row 1) uv-st) (fx* row w) 0 w out)))
+        (nearest-rows! y-pl u-pl v-pl alpha has-a w h y-st uv-st (fx+ row 1) o1))))
+
+  ;; Converts YUV420 planes to packed RGBA8 using nearest-neighbor chroma replication.
+  (def vp8-yuv-to-rgba-nearest ((y-pl u8-vec) (u-pl u8-vec) (v-pl u8-vec) (alpha u8-vec)
+                                (w i64) (h i64) (y-st i64) (uv-st i64)) -> u8-vec
+    (let ((has-a (fx> (u8-vec-len alpha) 0)))
+      (nearest-rows! y-pl u-pl v-pl alpha has-a w h y-st uv-st 0 (u8-vec-make (fxshl (fx* w h) 2) 0)))))

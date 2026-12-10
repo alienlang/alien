@@ -1,0 +1,144 @@
+;;; RFC 6386 VP8 Boolean arithmetic decoder matching libwebp 1.6.0 VP8BitReader on-demand refill.
+
+(module webp_vp8_bool
+  (export BoolDec booldec-pos booldec-end booldec-eof
+          bool-init bool-get-bit bool-get-flag bool-get-value bool-get-signed
+          bool-st-make bool-st-bit! bool-st-flag! bool-st-value! bool-st-signed!
+          bool-st-out bool-st-eof? bool-st-pos)
+  (import result :as res)
+
+  ;; Immutable VP8 Boolean decoder state (raw constructor kept private).
+  (struct BoolDec (src str) (pos i64) (end i64) (value i64) (range i64) (bits i64) (eof bool))
+
+  ;; Initializes an immutable BoolDec over src[start..end) with zero preloaded bytes.
+  (def bool-init ((src str) (start i64) (end i64)) -> (res/Result BoolDec str)
+    (let ((n (len src)))
+      (if (or (fx< start 0) (fx< end start) (fx> end n))
+        (res/Err "webp: invalid VP8 partition span")
+        (res/Ok (make-booldec src start end 0 255 -8 nil)))))
+
+  ;; Decodes one Boolean-coded bit with probability prob in 0..255 using 128-entry kNormShift.
+  (def bool-get-bit ((bd BoolDec) (prob i64) (norm u8-vec)) -> (pair i64 BoolDec)
+    (let* ((src (booldec-src bd))
+           (pos0 (booldec-pos bd))
+           (end (booldec-end bd))
+           (val0 (booldec-value bd))
+           (rng0 (booldec-range bd))
+           (bits0 (booldec-bits bd))
+           (eof0 (booldec-eof bd))
+           (need (fx< bits0 0))
+           (have (and need (fx< pos0 end)))
+           (b (if have (byte src pos0) 0))
+           (pos1 (if have (fx+ pos0 1) pos0))
+           (eof1 (if (and need (not have)) t eof0))
+           (val1 (if need (fxor (fxshl (fxand val0 16777215) 8) b) val0))
+           (bits1 (if need (fx+ bits0 8) bits0))
+           (split (fx+ 1 (fxshr (fx* (fx- rng0 1) prob) 8)))
+           (bigsplit (fxshl split bits1))
+           (bit (if (fx>= val1 bigsplit) 1 0))
+           (rng1 (if (fx= bit 1) (fx- rng0 split) split))
+           (val2 (if (fx= bit 1) (fx- val1 bigsplit) val1))
+           (sh (if (fx< rng1 128) (u8-vec-ref norm rng1) 0))
+           (rng2 (fxshl rng1 sh))
+           (bits2 (fx- bits1 sh)))
+      (cons bit (make-booldec src pos1 end val2 rng2 bits2 eof1))))
+
+  ;; Decodes one uniform bit (prob = 128).
+  (def bool-get-flag ((bd BoolDec) (norm u8-vec)) -> (pair i64 BoolDec)
+    (bool-get-bit bd 128 norm))
+
+  ;; Accumulates n uniform MSB-first bits (n in 0..24) into acc.
+  (def- get-value-loop ((bd BoolDec) (n i64) (acc i64) (norm u8-vec)) -> (pair i64 BoolDec)
+    (if (fx<= n 0)
+      (cons acc bd)
+      (let ((r (bool-get-bit bd 128 norm)))
+        (get-value-loop (cdr r) (fx- n 1) (fxor (fxshl acc 1) (car r)) norm))))
+
+  ;; Decodes an unsigned n-bit integer MSB-first with prob = 128.
+  (def bool-get-value ((bd BoolDec) (n i64) (norm u8-vec)) -> (pair i64 BoolDec)
+    (get-value-loop bd n 0 norm))
+
+  ;; Decodes an n-bit magnitude followed by a sign bit, negating when sign == 1.
+  (def bool-get-signed ((bd BoolDec) (n i64) (norm u8-vec)) -> (pair i64 BoolDec)
+    (let* ((r (get-value-loop bd n 0 norm))
+           (mag (car r))
+           (s (bool-get-bit (cdr r) 128 norm)))
+      (cons (if (fx= (car s) 1) (fx- 0 mag) mag) (cdr s))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Zero-allocation affine state [pos, end, value, range, bits, eof, out] for hot loops
+  ;; ---------------------------------------------------------------------------
+
+  ;; Initializes a 7-slot affine !i64-vec Boolean state for a caller-validated span [start, end).
+  (def bool-st-make ((start i64) (end i64)) -> !i64-vec
+    (let* (((s0 !i64-vec) (i64-vec-make 7 0))
+           ((s1 !i64-vec) (i64-vec-set s0 0 start))
+           ((s2 !i64-vec) (i64-vec-set s1 1 end))
+           ((s3 !i64-vec) (i64-vec-set s2 3 255)))
+      (i64-vec-set s3 4 -8)))
+
+  ;; Reads the last decoded bit or value from affine state slot 6.
+  (def bool-st-out ((st i64-vec)) -> i64
+    (i64-vec-ref st 6))
+
+  ;; Returns true iff affine state has latched EOF (slot 5 != 0).
+  (def bool-st-eof? ((st i64-vec)) -> bool
+    (not (fx= (i64-vec-ref st 5) 0)))
+
+  ;; Returns current byte position of affine state (slot 0).
+  (def bool-st-pos ((st i64-vec)) -> i64
+    (i64-vec-ref st 0))
+
+  ;; Decodes one Boolean-coded bit in place into st[6] with zero heap allocation.
+  (def bool-st-bit! ((src str) (st !i64-vec) (prob i64) (norm u8-vec)) -> !i64-vec
+    (let* ((pos0 (i64-vec-ref st 0))
+           (end (i64-vec-ref st 1))
+           (val0 (i64-vec-ref st 2))
+           (rng0 (i64-vec-ref st 3))
+           (bits0 (i64-vec-ref st 4))
+           (eof0 (i64-vec-ref st 5))
+           (need (fx< bits0 0))
+           (have (and need (fx< pos0 end)))
+           (b (if have (byte src pos0) 0))
+           (pos1 (if have (fx+ pos0 1) pos0))
+           (eof1 (if (and need (not have)) 1 eof0))
+           (val1 (if need (fxor (fxshl (fxand val0 16777215) 8) b) val0))
+           (bits1 (if need (fx+ bits0 8) bits0))
+           (split (fx+ 1 (fxshr (fx* (fx- rng0 1) prob) 8)))
+           (bigsplit (fxshl split bits1))
+           (bit (if (fx>= val1 bigsplit) 1 0))
+           (rng1 (if (fx= bit 1) (fx- rng0 split) split))
+           (val2 (if (fx= bit 1) (fx- val1 bigsplit) val1))
+           (sh (if (fx< rng1 128) (u8-vec-ref norm rng1) 0))
+           (rng2 (fxshl rng1 sh))
+           (bits2 (fx- bits1 sh))
+           ((s1 !i64-vec) (i64-vec-set st 0 pos1))
+           ((s2 !i64-vec) (i64-vec-set s1 2 val2))
+           ((s3 !i64-vec) (i64-vec-set s2 3 rng2))
+           ((s4 !i64-vec) (i64-vec-set s3 4 bits2))
+           ((s5 !i64-vec) (i64-vec-set s4 5 eof1)))
+      (i64-vec-set s5 6 bit)))
+
+  ;; Decodes one uniform bit (prob = 128) in place into st[6].
+  (def bool-st-flag! ((src str) (st !i64-vec) (norm u8-vec)) -> !i64-vec
+    (bool-st-bit! src st 128 norm))
+
+  ;; Accumulates n uniform MSB-first bits in place into st[6].
+  (def- st-value-loop! ((src str) (st !i64-vec) (n i64) (acc i64) (norm u8-vec)) -> !i64-vec
+    (if (fx<= n 0)
+      (i64-vec-set st 6 acc)
+      (let* (((s1 !i64-vec) (bool-st-bit! src st 128 norm))
+             (b (i64-vec-ref s1 6)))
+        (st-value-loop! src s1 (fx- n 1) (fxor (fxshl acc 1) b) norm))))
+
+  ;; Decodes an unsigned n-bit integer MSB-first with prob = 128 into st[6].
+  (def bool-st-value! ((src str) (st !i64-vec) (n i64) (norm u8-vec)) -> !i64-vec
+    (st-value-loop! src st n 0 norm))
+
+  ;; Decodes an n-bit magnitude followed by a sign bit into st[6].
+  (def bool-st-signed! ((src str) (st !i64-vec) (n i64) (norm u8-vec)) -> !i64-vec
+    (let* (((s1 !i64-vec) (st-value-loop! src st n 0 norm))
+           (mag (i64-vec-ref s1 6))
+           ((s2 !i64-vec) (bool-st-bit! src s1 128 norm))
+           (sgn (i64-vec-ref s2 6)))
+      (i64-vec-set s2 6 (if (fx= sgn 1) (fx- 0 mag) mag)))))
