@@ -1,0 +1,195 @@
+{
+  "schema": "alien_games_benchmarks_v1",
+  "timestamp_utc": "2026-12-10T06:42:43.933Z",
+  "comparators_skipped": {
+    "c11_wasm32": "[SKIP] wasm-ld not installed on host",
+    "rust_wasm32": "[SKIP] rust wasm32-unknown-unknown std target not installed on host",
+    "real_browser_raf": "[SKIP] playwright-core / Chromium not installed on host"
+  },
+  "g1_swarm_5k_kernel": {
+    "entities_per_tick": {
+      "enemies": 5000,
+      "xp_gems": 1000,
+      "projectiles": 512,
+      "total": 6512
+    },
+    "node_v8": {
+      "alien_wasm_o2": {
+        "ticks": 300,
+        "runs": 7,
+        "median_ms": 10.61,
+        "us_per_tick": 35.37,
+        "min_ms": 10.491,
+        "max_ms": 12.535,
+        "checksum": 6801931.0691
+      },
+      "js_float64array": {
+        "ticks": 300,
+        "runs": 7,
+        "median_ms": 11.43,
+        "us_per_tick": 38.1,
+        "min_ms": 11.252,
+        "max_ms": 13.634,
+        "checksum": 6801931.0691
+      },
+      "speedup_alien_vs_js": 1.08
+    },
+    "bun_jsc": {
+      "alien_wasm_o2": {
+        "ticks": 300,
+        "runs": 7,
+        "median_ms": 13.855,
+        "us_per_tick": 46.18,
+        "min_ms": 13.637,
+        "max_ms": 32.695,
+        "checksum": 6801931.0691
+      },
+      "js_float64array": {
+        "ticks": 300,
+        "runs": 7,
+        "median_ms": 12.495,
+        "us_per_tick": 41.65,
+        "min_ms": 11.951,
+        "max_ms": 16.156,
+        "checksum": 6801931.0691
+      },
+      "speedup_alien_vs_js": 0.9
+    },
+    "go_wasm_gc_divider": {
+      "ticks": 300,
+      "runs": 7,
+      "median_ms": 17.058,
+      "us_per_tick": 56.86,
+      "checksum": 6801931.0691
+    }
+  },
+  "g2a_collide_200": {
+    "circles": 200,
+    "node_v8": {
+      "alien_wasm_o2": {
+        "ticks": 300,
+        "runs": 7,
+        "median_ms": 26.723,
+        "us_per_tick": 89.08,
+        "min_ms": 26.125,
+        "max_ms": 29.135,
+        "checksum": 335502.0419
+      },
+      "js_float64array": {
+        "ticks": 300,
+        "runs": 7,
+        "median_ms": 15.546,
+        "us_per_tick": 51.82,
+        "min_ms": 15.013,
+        "max_ms": 32.87,
+        "checksum": 335502.0419
+      },
+      "speedup_alien_vs_js": 0.58
+    },
+    "bun_jsc": {
+      "alien_wasm_o2": {
+        "ticks": 300,
+        "runs": 7,
+        "median_ms": 54.099,
+        "us_per_tick": 180.33,
+        "min_ms": 40.239,
+        "max_ms": 73.971,
+        "checksum": 335502.0419
+      },
+      "js_float64array": {
+        "ticks": 300,
+        "runs": 7,
+        "median_ms": 17.592,
+        "us_per_tick": 58.64,
+        "min_ms": 15.078,
+        "max_ms": 24.514,
+        "checksum": 335502.0419
+      },
+      "speedup_alien_vs_js": 0.33
+    },
+    "go_wasm_gc_divider": {
+      "ticks": 300,
+      "runs": 7,
+      "median_ms": 21.176,
+      "us_per_tick": 70.59,
+      "checksum": 335502.0419
+    },
+    "compiler_ceiling_note": "In O(n^2) pairwise scan with conditional f64-vec-set writes, current Wasm32 backend emits 11 rt_w1d_vec_writable + 28 __wasm_chk8 checks per inner loop (~104 us/tick, 159x under 16.67 ms 60 Hz budget)."
+  },
+  "g3_payload_footprint": {
+    "saucer_breaker_wasm": {
+      "raw_bytes": 207792,
+      "gzip9_bytes": 89651
+    },
+    "nebula_drop_wasm": {
+      "raw_bytes": 187017,
+      "gzip9_bytes": 82379
+    },
+    "swarm_gliese_wasm": {
+      "raw_bytes": 190343,
+      "gzip9_bytes": 82526
+    },
+    "web_host_mjs": {
+      "raw_bytes": 46341,
+      "gzip9_bytes": 10588
+    },
+    "webgl2_renderer_mjs": {
+      "raw_bytes": 10236,
+      "gzip9_bytes": 3013
+    },
+    "lazy_audio_rt_synth64_wasm": {
+      "raw_bytes": 13018,
+      "gzip9_bytes": 4340
+    },
+    "lazy_agmp_livec_wasm": {
+      "raw_bytes": 130636,
+      "gzip9_bytes": 54570
+    },
+    "alien_bench_kernels_wasm": {
+      "raw_bytes": 64016,
+      "gzip9_bytes": 28208
+    },
+    "go_wasm_comparator": {
+      "raw_bytes": 2024575,
+      "gzip9_bytes": 597156
+    },
+    "size_ratio_go_vs_alien_kernel_gz9": 21.17
+  },
+  "g4_compile_and_live_mutation": {
+    "g4a_saucer_breaker_o1": {
+      "opt": "-O1",
+      "runs": 5,
+      "median_ms": 574.85,
+      "min_ms": 533.04,
+      "max_ms": 591.27,
+      "raw_bytes": 186394,
+      "gzip9_bytes": 79220
+    },
+    "g4a_saucer_breaker_o2": {
+      "opt": "-O2",
+      "runs": 5,
+      "median_ms": 656.25,
+      "min_ms": 627.68,
+      "max_ms": 744.11,
+      "raw_bytes": 207792,
+      "gzip9_bytes": 89651
+    },
+    "g4b_agmp_live_mutation": {
+      "obs_window_ms": 250,
+      "submitted_edits": 100,
+      "applied_within_250ms": 100,
+      "never_applied_count": 0,
+      "applied_fraction_16_67ms_all_submitted": 1,
+      "applied_fraction_16_67ms_cutoff_cohort": 1,
+      "applied_fraction_25ms_all_submitted": 1,
+      "applied_fraction_250ms_all_submitted": 1,
+      "p50_ms": 1.878,
+      "p95_ms": 2.711,
+      "p99_ms": 3.489,
+      "max_applied_ms": 6.808,
+      "livec_compile_p50_ms": 0.189,
+      "livec_wasm_bytes": 130636,
+      "livec_wasm_gzip9_bytes": 54570
+    }
+  }
+}
