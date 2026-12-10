@@ -1,4 +1,4 @@
-# bench/verify/ml_mobile/theorems.txt -- Wave 1 + Wave 2 + Wave 3 formal-verification manifest (Appendix B W1 + W2 + W3)
+# bench/verify/ml_mobile/theorems.txt -- Wave 1 + Wave 2 + Wave 3 + Wave 4 formal-verification manifest (Appendix B W1 + W2 + W3 + W4)
 # Verified by bench/verify/ml_mobile/check_manifest.aln (make verify-ml-mobile).
 # Format: <file> <fully_qualified_lean_name> <obligation_closure_sha256>
 
@@ -31,12 +31,13 @@ bench/verify/ml_mobile/MlMobileQuantProofs.lean MlMobileQuantProofs.smmla_lane_b
 bench/verify/ml_mobile/MlMobileQuantProofs.lean MlMobileQuantProofs.a8_bsum_bound c9c3dc839c20040e6bb90dc9c28c2d6d252a91c8e63789b812f1b5cf7ed62868
 bench/verify/ml_mobile/MlMobileQuantProofs.lean MlMobileQuantProofs.relaxed_dot_correction ac8fec0cb266272cc625096e2cf030153f37b2e5d60c15398c4d7c1a10c37122
 
-# B14..B16 [M] W1 + B18..B19 [M] W2
+# B14..B16 [M] W1 + B18..B19 [M] W2 + B20 [M] W4
 bench/verify/ml_mobile/MlMobileLayoutProofs.lean MlMobileLayoutProofs.interleave_injective fd8aa29c29b0915744f9691a03cc74bdb72f0357e7bb782ea008611a3f8bce76
 bench/verify/ml_mobile/MlMobileLayoutProofs.lean MlMobileLayoutProofs.interleave_extent b5e4cda670786d62359f1584e5719e2fe4569a9c311043aaf40e92962ade57fb
 bench/verify/ml_mobile/MlMobileLayoutProofs.lean MlMobileLayoutProofs.interleave_inverse e4a03a71e416c5812b62ecfd597b80109f63f158ef27b077494a6c04102822ba
 bench/verify/ml_mobile/MlMobileLayoutProofs.lean MlMobileLayoutProofs.layout_size_formula 9fd7d58ffb8a01a8444f386936e7579c4033bd57406742568236344c12a1ad04
 bench/verify/ml_mobile/MlMobileLayoutProofs.lean MlMobileLayoutProofs.row_partition_cover 9f1686211e9f729ca22bb4ba396cbdb3a17a0bd331b0918ac92f19e558962fe3
+bench/verify/ml_mobile/MlMobileLayoutProofs.lean MlMobileLayoutProofs.span_cover c1d8d2bf7615f05a20ecd79f61b03d9a123087b7a09960686aa09cfb7929e0f2
 
 # B21..B26, B30, B32, B33 [M] W1
 bench/verify/ml_mobile/MlMobilePlanProofs.lean MlMobilePlanProofs.range_disjoint_correct 2e96ec8f1e504448c2f41c60b36338016706c897215509206d43d8ae6eb29ab6

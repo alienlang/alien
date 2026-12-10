@@ -1346,6 +1346,7 @@
                                  "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_ops_text.c"
                                  "ext/ml_mobile/ampk_sample.c" "ext/ml_mobile/ampk_tok.c"
                                  "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_ffi.c"
+                                 "ext/ml_mobile/ampk_metal_meta.c"
                                  aud-c lim-c bq-c dfb-c
                                  "examples/alienpic/studio/studio_ml_host.c")))
              (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"

@@ -39,7 +39,7 @@ static void sort_cands(double *vals, uint32_t *ids, uint32_t n) {
     }
 }
 
-static int validate_sampling_params(const ampk_sampling *s, uint32_t vocab) {
+int ampk_validate_sampling_params(const ampk_sampling *s, uint32_t vocab) {
     if (!s || vocab == 0u) return 0;
     if (!ampk_f64_is_finite(s->temperature)) return 0;
     if (!(s->temperature == 0.0 || (s->temperature >= 0.001 && s->temperature <= 100.0))) return 0;
@@ -55,7 +55,7 @@ int ampk_sample_core(const float *logits, uint32_t vocab, const uint8_t *mask,
                      const int32_t *hist, uint32_t hist_len, uint64_t philox_pos,
                      uint8_t *scratch, uint64_t scratch_size,
                      const ampk_sampling *s, int32_t *out_token, ampk_err *e) {
-    if (!logits || !scratch || !out_token || !validate_sampling_params(s, vocab)) {
+    if (!logits || !scratch || !out_token || !ampk_validate_sampling_params(s, vocab)) {
         return ampk_set_err(e, AMPK_ERR_ARG, "invalid sampling arguments");
     }
     uint64_t bmp_bytes = ((uint64_t)vocab + 7u) / 8u;

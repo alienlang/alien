@@ -177,7 +177,7 @@
         "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c"
         "ext/ml_mobile/ampk_plan_ops.c" "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_sample.c"
         "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c"
-        "ext/ml_mobile/ampk_fenv.c"))
+        "ext/ml_mobile/ampk_metal_meta.c" "ext/ml_mobile/ampk_fenv.c"))
 
 ;; Compute native C scalar oracle hash for wasm_llama.ampk from fresh sources in dir (forces scalar tier).
 (def- compute-native-hash ((dir str) (llama-p str)) -> (pair bool str) (!io !fs !fs-ro !exec)
