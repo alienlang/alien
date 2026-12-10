@@ -19,6 +19,7 @@
     corestate-decode-budget corestate-last-staged-lsn corestate-last-published-ops corestate-last-dropped-pks
     StepOut make-stepout stepout-state stepout-resp stepout-poisoned
     core-state-new core-state-with-eng core-state-with-live core-state-with-sync core-state-with-reg-segs
+    core-state-with-ready-step core-state-with-pending-flush
     core-state-invalidate-struct core-state-poison core-state-clear-step-meta
     core-state-quiescent-p core-state-register-struct core-state-drop-struct
     core-profile-allows-struct-p core-profile-allows-seg-p core-structs-supported-p core-segs-supported-p
@@ -190,6 +191,26 @@
                     (corestate-staged-tids st) (corestate-sub-specs st) (corestate-decode-budget st)
                     (corestate-last-staged-lsn st) (corestate-last-published-ops st)
                     (corestate-last-dropped-pks st)))
+
+  ;; Update READY-phase engine, live registry, sync state, flush/group LSNs, staged map, and ephemeral step metadata.
+  (def (core-state-with-ready-step r m) ((st (CoreState r m)) (eng (? en/Engine)) (reg lv/LiveRegistry)
+                                         (rep r) (srep r) (pglsn i64) (pfl i64)
+                                         (stm (map i64 (StagedWriteInfo r))) (last-lsn i64)
+                                         (ops (list cd/WriteOp)) (drops (list (pair i64 i64)))) -> (CoreState r m)
+    (make-corestate (corestate-profile st) (corestate-handle-id st) (PHASE-READY) eng reg rep srep
+                    (corestate-sync-mgr st) pglsn pfl (corestate-sel-slot st) (corestate-sel-manifest st)
+                    (corestate-require-writable st) (corestate-read-only-req st) (corestate-dur-degraded st)
+                    (corestate-open-free-bytes st) (corestate-gc-headroom st) (corestate-max-seen-log-seq st)
+                    (corestate-max-seen-ckpt-id st) (corestate-has-more-obsolete st) (corestate-obsolete-files st)
+                    nil (map) (map) 0 nil (map) 0 (corestate-active-structs st) (corestate-active-reg-seg st)
+                    (corestate-pending-reg-seg st) stm (corestate-sub-specs st) (corestate-decode-budget st)
+                    last-lsn ops drops))
+
+  ;; Update held pending-flush-lsn on a READY CoreState without altering other fields.
+  (def (core-state-with-pending-flush r m) ((st (CoreState r m)) (npfl i64)) -> (CoreState r m)
+    (core-state-with-ready-step st (corestate-eng st) (corestate-live st) (corestate-sync-rep st)
+                                (corestate-staged-sync-rep st) (corestate-pending-group-lsn st) npfl
+                                (corestate-staged-tids st) 0 nil nil))
 
   ;; Clear ephemeral per-step publication metadata (called at the start of every local, core, search, and full step!).
   (def (core-state-clear-step-meta r m) ((st (CoreState r m))) -> (CoreState r m)
