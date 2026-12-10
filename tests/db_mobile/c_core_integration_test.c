@@ -1,15 +1,24 @@
 /*
- * AlienDB Mobile Native C11 Core: End-to-End Engine Integration & Multi-Process
+ * AlienDB Mobile Native C11 Core: End-to-End Multi-Profile Engine Integration
+ * (profile_core_native, profile_search_native, profile_full_native) & Multi-Process
  * fork()/SIGKILL flock Exclusion + Crash-Recovery Test.
  *
  * Links ext/db_mobile/core/{adm_crc32c,adm_store_posix,adm_core}.c directly with
- * compiled lib/db_mobile/profile_core_native.o.
+ * compiled lib/db_mobile/profile_{core,search,full}_native.o.
  *
- * Verifies that public adm_db_create and adm_db_open perform the FULL engine
- * OP-CREATE and bounded OP-OPEN-SELECT..OP-OPEN-END..OP-MANIFEST-PUBLISHED
- * recovery protocols internally (zero manual handshake in caller code), plus
- * undersized-buffer adm_db_exec_raw -> adm_db_read_response recovery and
- * fork()/SIGKILL cross-process flock exclusion.
+ * Modes:
+ *   - Default (profile 1 = core): full core E2E, undersized-buffer drain, close/reopen,
+ *     fork()/SIGKILL cross-process flock exclusion + recovery, destroy.
+ *   - Default (profile 2 = search): create DB, insert docs, register search index, live
+ *     OP-SEARCH (ranked + keystroke cache hit) & OP-SEARCH-MATCHES (unranked), flush &
+ *     encode ADMF/ADMD segments, checkpoint STRUCT-KIND-SEARCH to manifest, close, reopen,
+ *     verify persisted search results survive reopen!
+ *   - Default (profile 3 = full): create DB, insert docs, register search + vector sidecar,
+ *     vec-put, live OP-SEARCH & OP-VECTOR-SEARCH, checkpoint, close, reopen cleanly, destroy.
+ *   - `--keep-root <dir>`: (profile 2) keep the search-indexed DB under <dir> for cross-profile
+ *     rejection testing.
+ *   - `--expect-reject <dir> <db_name>`: (profile 1) open <db_name> under <dir> and assert
+ *     adm_db_open fails closed with ADM_ERR_UNSUPPORTED_PLATFORM (STATUS-UNSUPPORTED-PROFILE).
  */
 #if !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
@@ -47,15 +56,15 @@ typedef struct Buf {
 
 static void buf_init(Buf *b, size_t cap) {
     b->data = (uint8_t *)malloc(cap);
-    b->len = 0;
+    b->len = 0u;
     b->cap = cap;
 }
 
 static void buf_free(Buf *b) {
     free(b->data);
     b->data = NULL;
-    b->len = 0;
-    b->cap = 0;
+    b->len = 0u;
+    b->cap = 0u;
 }
 
 static void buf_reserve(Buf *b, size_t add) {
@@ -85,8 +94,17 @@ static void buf_i64(Buf *b, int64_t v) {
     buf_put(b, t, 8u);
 }
 
+static void mv_null(Buf *b) { buf_u8(b, 0u); }
 static void mv_bool(Buf *b, bool v) { buf_u8(b, v ? 2u : 1u); }
 static void mv_int(Buf *b, int64_t v) { buf_u8(b, 3u); buf_i64(b, v); }
+static void mv_real(Buf *b, double v) {
+    uint64_t bits = 0u;
+    memcpy(&bits, &v, sizeof(bits));
+    buf_u8(b, 4u);
+    uint8_t t[8];
+    adm_put_le64(t, bits);
+    buf_put(b, t, 8u);
+}
 static void mv_str(Buf *b, const char *s) {
     uint32_t n = (uint32_t)strlen(s);
     buf_u8(b, 5u);
@@ -101,7 +119,7 @@ static void mv_bytes(Buf *b, const uint8_t *p, size_t n) {
 static void mv_list(Buf *b, uint32_t cnt) { buf_u8(b, 7u); buf_u32(b, cnt); }
 
 static void finish_admq(Buf *msg, uint32_t op, const Buf *body) {
-    msg->len = 0;
+    msg->len = 0u;
     uint32_t total = (uint32_t)(16u + body->len + 4u);
     buf_put(msg, "ADMQ", 4u);
     buf_u32(msg, 1u);
@@ -125,7 +143,7 @@ static bool admr_header_ok(const uint8_t *resp, size_t len, uint32_t *out_status
     *out_status = adm_get_le32(resp + 12);
     cur->p = resp + 16;
     cur->len = len - 20u;
-    cur->pos = 0;
+    cur->pos = 0u;
     return true;
 }
 
@@ -146,6 +164,14 @@ static bool mv_rd_bool(MvCur *c, bool *v) {
 static bool mv_rd_int(MvCur *c, int64_t *v) {
     if (c->pos + 9u > c->len || c->p[c->pos] != 3u) return false;
     *v = (int64_t)adm_get_le64(c->p + c->pos + 1u);
+    c->pos += 9u;
+    return true;
+}
+
+static bool mv_rd_real(MvCur *c, double *v) {
+    if (c->pos + 9u > c->len || c->p[c->pos] != 4u) return false;
+    uint64_t bits = adm_get_le64(c->p + c->pos + 1u);
+    memcpy(v, &bits, sizeof(*v));
     c->pos += 9u;
     return true;
 }
@@ -178,6 +204,122 @@ static bool exec_ok(AdmDbHandle *db, uint32_t op, const Buf *body, uint8_t *resp
     return true;
 }
 
+static void build_create_3col_table(Buf *msg, const char *tbl_name, const uint8_t salt[8]) {
+    Buf body;
+    buf_init(&body, 2048u);
+    mv_list(&body, 9u);
+    mv_list(&body, 1u);
+      mv_list(&body, 7u);
+      mv_int(&body, 1);
+      mv_str(&body, tbl_name);
+      mv_int(&body, 1);
+      mv_str(&body, "id");
+      mv_int(&body, 0);
+      mv_int(&body, 0);
+      mv_list(&body, 3u);
+        mv_list(&body, 9u); mv_int(&body, 1); mv_str(&body, "id"); mv_int(&body, 0);
+        mv_bool(&body, false); mv_bool(&body, false); mv_int(&body, 0);
+        mv_bool(&body, false); mv_int(&body, 0); mv_int(&body, 0);
+        mv_list(&body, 9u); mv_int(&body, 2); mv_str(&body, "title"); mv_int(&body, 3);
+        mv_bool(&body, false); mv_bool(&body, false); mv_int(&body, 0);
+        mv_bool(&body, false); mv_int(&body, 0); mv_int(&body, 0);
+        mv_list(&body, 9u); mv_int(&body, 3); mv_str(&body, "rank"); mv_int(&body, 0);
+        mv_bool(&body, false); mv_bool(&body, false); mv_int(&body, 0);
+        mv_bool(&body, false); mv_int(&body, 0); mv_int(&body, 0);
+    mv_int(&body, 1);
+    mv_int(&body, ADM_DUR_MODE_FULL);
+    mv_int(&body, ADM_DUR_CLASS_POWER);
+    mv_int(&body, INT64_C(8) * 1024 * 1024);
+    mv_int(&body, 0);
+    mv_int(&body, 1);
+    mv_bytes(&body, salt, 8u);
+    mv_int(&body, 1);
+    finish_admq(msg, 1u, &body);
+    buf_free(&body);
+}
+
+static bool append_flush_and_confirm(AdmDbHandle *db, uint64_t lseq, int64_t lsn, const uint8_t *frame_p,
+                                     size_t frame_n, uint8_t *resp, size_t rcap) {
+    AdmStoreHandle *dh = adm_db_store_handle(db);
+    uint64_t fl_lsn = 0u;
+    if (adm_store_handle_append_log(dh, lseq, (uint64_t)lsn, frame_p, frame_n) != ADM_OK) return false;
+    if (adm_store_handle_flush_log(dh, lseq, &fl_lsn) != ADM_OK || fl_lsn != (uint64_t)lsn) return false;
+
+    Buf body;
+    buf_init(&body, 64u);
+    size_t rlen = 0u;
+    MvCur cur;
+    mv_list(&body, 1u);
+    mv_int(&body, lsn);
+    bool ok = exec_ok(db, 64u, &body, resp, rcap, &rlen, &cur) &&
+              exec_ok(db, 65u, &body, resp, rcap, &rlen, &cur);
+    buf_free(&body);
+    return ok;
+}
+
+static bool do_checkpoint(AdmDbHandle *db, int64_t ckpt_id, uint8_t *resp, size_t rcap) {
+    Buf body;
+    buf_init(&body, 128u);
+    size_t rlen = 0u;
+    MvCur cur;
+    mv_list(&body, 3u);
+    mv_int(&body, 1); /* action 1 = ckpt-start */
+    mv_int(&body, ckpt_id);
+    mv_int(&body, INT64_C(100) * 1024 * 1024);
+    if (!exec_ok(db, 70u, &body, resp, rcap, &rlen, &cur)) {
+        buf_free(&body);
+        return false;
+    }
+
+    uint32_t cnt = 0u;
+    const uint8_t *seg_name_p = NULL, *seg_bytes_p = NULL, *man_bytes_p = NULL;
+    size_t seg_name_n = 0u, seg_bytes_n = 0u, man_bytes_n = 0u;
+    int64_t tslot = -1, mgen = 0;
+    bool ok = mv_rd_list(&cur, &cnt) && cnt == 7u &&
+              mv_rd_bytes_or_str(&cur, 5u, &seg_name_p, &seg_name_n) &&
+              mv_rd_bytes_or_str(&cur, 6u, &seg_bytes_p, &seg_bytes_n) &&
+              mv_rd_int(&cur, &tslot) && mv_rd_int(&cur, &mgen) &&
+              mv_rd_bytes_or_str(&cur, 6u, &man_bytes_p, &man_bytes_n) &&
+              seg_name_n > 0u && seg_name_n < 64u && (tslot == 0 || tslot == 1);
+    if (!ok) {
+        buf_free(&body);
+        return false;
+    }
+
+    char seg_name[64];
+    memcpy(seg_name, seg_name_p, seg_name_n);
+    seg_name[seg_name_n] = '\0';
+
+    /* Copy manifest bytes before resp buffer is overwritten by OP-WRITTEN. */
+    uint8_t *man_copy = (uint8_t *)malloc(man_bytes_n);
+    if (man_copy == NULL) {
+        buf_free(&body);
+        return false;
+    }
+    memcpy(man_copy, man_bytes_p, man_bytes_n);
+
+    AdmStoreHandle *dh = adm_db_store_handle(db);
+    ok = (adm_store_handle_write_file(dh, seg_name, 0u, seg_bytes_p, seg_bytes_n, true) == ADM_OK) &&
+         (adm_store_handle_flush_file(dh, seg_name) == ADM_OK);
+    if (ok) {
+        body.len = 0u;
+        mv_null(&body);
+        ok = exec_ok(db, 67u, &body, resp, rcap, &rlen, &cur); /* OP-WRITTEN */
+    }
+    if (ok) {
+        ok = (adm_store_handle_write_manifest_slot(dh, (int)tslot, man_copy, man_bytes_n) == ADM_OK);
+    }
+    free(man_copy);
+    if (ok) {
+        body.len = 0u;
+        mv_list(&body, 1u);
+        mv_int(&body, mgen);
+        ok = exec_ok(db, 68u, &body, resp, rcap, &rlen, &cur); /* OP-MANIFEST-PUBLISHED */
+    }
+    buf_free(&body);
+    return ok;
+}
+
 static void rm_rf_dir(const char *path) {
     char cmd[1200];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", path);
@@ -185,43 +327,28 @@ static void rm_rf_dir(const char *path) {
     (void)r;
 }
 
-int main(void) {
-    char tmpdir[] = "/tmp/adm_int_XXXXXX";
-    if (mkdtemp(tmpdir) == NULL) {
-        fprintf(stderr, "[FAIL] mkdtemp failed\n");
-        return 1;
-    }
-    char root[512];
-    snprintf(root, sizeof(root), "%s/AlienDB-Mobile-v1", tmpdir);
-
-    AdmConfig cfg;
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.root_dir = root;
-    cfg.container_dir = tmpdir;
-    AdmShell *sh = NULL;
-    CHECK(adm_shell_create(&cfg, &sh) == ADM_OK, "real native shell_create");
-    CHECK(adm_db_profile_level(sh) == 1, "real profile_core_native level == 1");
-    adm_shell_store(sh)->faults.override_class = ADM_DUR_CLASS_POWER;
-
+/* --------------------------------------------------------------------------
+ * Profile 1 (core) end-to-end + fork()/SIGKILL flock recovery
+ * -------------------------------------------------------------------------- */
+static void run_core_tests(AdmShell *sh, const char *root, const char *tmpdir) {
     uint8_t *resp = (uint8_t *)malloc(262144u);
-    size_t rlen = 0;
+    size_t rlen = 0u;
     Buf body, msg;
     buf_init(&body, 4096u);
     buf_init(&msg, 4096u);
 
-    /* Build OP-CREATE (op=1) request and call public adm_db_create directly (no scratch DB!). */
     uint8_t salt1[8];
     CHECK(adm_shell_random_bytes(salt1, sizeof(salt1)) == ADM_OK, "random salt");
     mv_list(&body, 9u);
-    mv_list(&body, 1u); /* 1 table: items */
+    mv_list(&body, 1u);
       mv_list(&body, 7u);
-      mv_int(&body, 1);         /* tid=1 */
-      mv_str(&body, "items");   /* name */
-      mv_int(&body, 1);         /* version */
-      mv_str(&body, "id");      /* pk_col */
-      mv_int(&body, 0);         /* sync_gran = local */
-      mv_int(&body, 0);         /* extra_local_structs */
-      mv_list(&body, 2u);       /* 2 columns: id(i64), title(str) */
+      mv_int(&body, 1);
+      mv_str(&body, "items");
+      mv_int(&body, 1);
+      mv_str(&body, "id");
+      mv_int(&body, 0);
+      mv_int(&body, 0);
+      mv_list(&body, 2u);
         mv_list(&body, 9u); mv_int(&body, 1); mv_str(&body, "id"); mv_int(&body, 0);
         mv_bool(&body, false); mv_bool(&body, false); mv_int(&body, 0);
         mv_bool(&body, false); mv_int(&body, 0); mv_int(&body, 0);
@@ -245,23 +372,19 @@ int main(void) {
     CHECK(adm_shell_reserved_slots(sh) == 0u && adm_shell_reserved_bytes(sh) == 0u,
           "adm_db_create released reservations");
 
-    /* Open real_e2e_db via public adm_db_open ONLY (no manual handshake!). */
     AdmDbHandle *db = NULL;
     int32_t writable = 0, degraded = 0;
     CHECK(adm_db_open(sh, "real_e2e_db", 1, &db, &writable, &degraded) == ADM_OK,
           "public adm_db_open completes full recovery internally");
     CHECK(db != NULL && writable == 1 && degraded == 0, "opened handle is writable and not degraded");
-
-    /* Shell destruction MUST fail with ADM_ERR_LOCKED while db is still open (M3). */
     CHECK(adm_shell_destroy(sh) == ADM_ERR_LOCKED, "adm_shell_destroy rejects while DB open");
 
-    /* Immediately issue OP-WRITE (op=16): [[[1(insert), tid=1, [pk=42, [42, "hello-native-core"]]]], free=100MiB] */
-    body.len = 0;
+    body.len = 0u;
     mv_list(&body, 2u);
     mv_list(&body, 1u);
       mv_list(&body, 3u);
-      mv_int(&body, 1); /* insert */
-      mv_int(&body, 1); /* tid */
+      mv_int(&body, 1);
+      mv_int(&body, 1);
       mv_list(&body, 2u);
         mv_int(&body, 42);
         mv_list(&body, 2u);
@@ -270,36 +393,28 @@ int main(void) {
     mv_int(&body, INT64_C(100) * 1024 * 1024);
 
     MvCur cur;
-    uint32_t cnt = 0;
+    uint32_t cnt = 0u;
     CHECK(exec_ok(db, 16u, &body, resp, 262144u, &rlen, &cur), "real engine OP-WRITE immediately after adm_db_open");
 
     int64_t lsn = 0;
     const uint8_t *frame_p = NULL;
-    size_t frame_n = 0;
+    size_t frame_n = 0u;
     CHECK(mv_rd_list(&cur, &cnt) && cnt == 4u && mv_rd_int(&cur, &lsn) &&
               mv_rd_bytes_or_str(&cur, 6u, &frame_p, &frame_n) && lsn >= 1 && frame_n > 0u,
           "decode OP-WRITE lsn & frame");
 
-    /* Append frame to log-2.adml (active log after open #1) and flush! */
-    AdmStoreHandle *dh = adm_db_store_handle(db);
-    uint64_t fl_lsn = 0;
-    CHECK(adm_store_handle_append_log(dh, 2u, (uint64_t)lsn, frame_p, frame_n) == ADM_OK, "append log-2");
-    CHECK(adm_store_handle_flush_log(dh, 2u, &fl_lsn) == ADM_OK && fl_lsn == (uint64_t)lsn, "flush log-2");
-
-    /* OP-PERSISTED (op=64) & OP-FLUSHED (op=65). */
-    body.len = 0; mv_list(&body, 1u); mv_int(&body, lsn);
-    CHECK(exec_ok(db, 64u, &body, resp, 262144u, &rlen, &cur), "real engine OP-PERSISTED");
-    CHECK(exec_ok(db, 65u, &body, resp, 262144u, &rlen, &cur), "real engine OP-FLUSHED");
+    CHECK(append_flush_and_confirm(db, 2u, lsn, frame_p, frame_n, resp, 262144u),
+          "append, flush, OP-PERSISTED, OP-FLUSHED");
 
     /* Test undersized response buffer on OP-GET -> CAPACITY_EXCEEDED -> adm_db_read_response drains cleanly! */
-    body.len = 0; mv_list(&body, 2u); mv_int(&body, 1); mv_int(&body, 42);
+    body.len = 0u; mv_list(&body, 2u); mv_int(&body, 1); mv_int(&body, 42);
     finish_admq(&msg, 18u, &body);
     uint8_t tiny[8];
-    size_t need_len = 0;
+    size_t need_len = 0u;
     CHECK(adm_db_exec_raw(db, msg.data, msg.len, tiny, sizeof(tiny), &need_len) == ADM_ERR_CAPACITY_EXCEEDED &&
               need_len >= ADM_ADMP_MIN_BYTES,
           "undersized resp_cap returns CAPACITY_EXCEEDED with exact needed length");
-    size_t drained_len = 0;
+    size_t drained_len = 0u;
     CHECK(adm_db_read_response(db, resp, 262144u, &drained_len) == ADM_OK && drained_len == need_len,
           "adm_db_read_response drains pending response cleanly without wedging slot");
     uint32_t st_code = 999u;
@@ -308,14 +423,13 @@ int main(void) {
               mv_rd_list(&cur, &cnt) && cnt == 2u && mv_rd_bool(&cur, &found) && found,
           "row 42 decoded from drained response");
 
-    /* Close and reopen real_e2e_db from disk via public adm_db_open ONLY! */
     CHECK(adm_db_close(db) == ADM_OK, "close real_e2e_db");
     db = NULL;
     CHECK(adm_db_open(sh, "real_e2e_db", 1, &db, &writable, &degraded) == ADM_OK,
           "reopen real_e2e_db completes log-2 replay internally");
     CHECK(writable == 1 && degraded == 0, "reopened handle writable");
 
-    body.len = 0; mv_list(&body, 2u); mv_int(&body, 1); mv_int(&body, 42);
+    body.len = 0u; mv_list(&body, 2u); mv_int(&body, 1); mv_int(&body, 42);
     CHECK(exec_ok(db, 18u, &body, resp, 262144u, &rlen, &cur), "real engine OP-GET #2 after reopen");
     found = false;
     CHECK(mv_rd_list(&cur, &cnt) && cnt == 2u && mv_rd_bool(&cur, &found) && found,
@@ -346,12 +460,10 @@ int main(void) {
     CHECK(read(pfd[0], &ready, 1u) == 1 && ready == 'R', "child acquired cross-process flock");
     close(pfd[0]);
 
-    /* Parent MUST receive ADM_ERR_LOCKED while child holds flock! */
     AdmDbHandle *locked_db = NULL;
     CHECK(adm_db_open(sh, "real_e2e_db", 1, &locked_db, &writable, &degraded) == ADM_ERR_LOCKED,
           "cross-process flock blocks parent open with ADM_ERR_LOCKED");
 
-    /* SIGKILL child -> kernel releases flock -> parent opens & recovers cleanly via public adm_db_open! */
     CHECK(kill(pid, SIGKILL) == 0, "SIGKILL child");
     int wstatus = 0;
     CHECK(waitpid(pid, &wstatus, 0) == pid && WIFSIGNALED(wstatus) && WTERMSIG(wstatus) == SIGKILL,
@@ -359,11 +471,10 @@ int main(void) {
 
     CHECK(adm_db_open(sh, "real_e2e_db", 1, &db, &writable, &degraded) == ADM_OK,
           "parent opens & recovers after SIGKILL");
-    body.len = 0; mv_list(&body, 2u); mv_int(&body, 1); mv_int(&body, 42);
+    body.len = 0u; mv_list(&body, 2u); mv_int(&body, 1); mv_int(&body, 42);
     CHECK(exec_ok(db, 18u, &body, resp, 262144u, &rlen, &cur), "row 42 readable after SIGKILL recovery");
     CHECK(adm_db_close(db) == ADM_OK, "close after SIGKILL recovery");
 
-    /* Destroy real_e2e_db -> subsequent open returns ADM_ERR_NOT_FOUND. */
     CHECK(adm_db_destroy(sh, "real_e2e_db") == ADM_OK, "destroy real_e2e_db");
     CHECK(adm_db_open(sh, "real_e2e_db", 1, &db, &writable, &degraded) == ADM_ERR_NOT_FOUND,
           "open after destroy -> NOT_FOUND");
@@ -371,13 +482,373 @@ int main(void) {
     buf_free(&body);
     buf_free(&msg);
     free(resp);
+}
+
+/* --------------------------------------------------------------------------
+ * Profile 2 (search) end-to-end: OP-SEARCH + OP-SEARCH-MATCHES + persist/reopen
+ * -------------------------------------------------------------------------- */
+static void run_search_tests(AdmShell *sh, const char *db_name, bool keep_db) {
+    uint8_t *resp = (uint8_t *)malloc(262144u);
+    size_t rlen = 0u;
+    Buf body, msg;
+    buf_init(&body, 4096u);
+    buf_init(&msg, 4096u);
+
+    uint8_t salt[8];
+    CHECK(adm_shell_random_bytes(salt, sizeof(salt)) == ADM_OK, "search: random salt");
+    build_create_3col_table(&msg, "docs", salt);
+
+    CHECK(adm_db_create(sh, db_name, ADM_DUR_MODE_FULL, UINT64_C(8) * 1024u * 1024u,
+                        msg.data, msg.len, resp, 262144u, &rlen) == ADM_OK,
+          "search: adm_db_create");
+
+    AdmDbHandle *db = NULL;
+    int32_t writable = 0, degraded = 0;
+    CHECK(adm_db_open(sh, db_name, 1, &db, &writable, &degraded) == ADM_OK, "search: adm_db_open");
+    CHECK(db != NULL && writable == 1 && degraded == 0, "search: writable & not degraded");
+
+    /* Insert 3 docs in one transaction via OP-WRITE. */
+    body.len = 0u;
+    mv_list(&body, 2u);
+    mv_list(&body, 3u);
+      mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+      mv_list(&body, 2u); mv_int(&body, 1);
+        mv_list(&body, 3u); mv_int(&body, 1); mv_str(&body, "alpine database engine"); mv_int(&body, 100);
+      mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+      mv_list(&body, 2u); mv_int(&body, 2);
+        mv_list(&body, 3u); mv_int(&body, 2); mv_str(&body, "alpha search index"); mv_int(&body, 50);
+      mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+      mv_list(&body, 2u); mv_int(&body, 3);
+        mv_list(&body, 3u); mv_int(&body, 3); mv_str(&body, "zebra mobile storage"); mv_int(&body, 200);
+    mv_int(&body, INT64_C(100) * 1024 * 1024);
+
+    MvCur cur;
+    uint32_t cnt = 0u;
+    CHECK(exec_ok(db, 16u, &body, resp, 262144u, &rlen, &cur), "search: OP-WRITE 3 docs");
+    int64_t lsn = 0;
+    const uint8_t *frame_p = NULL;
+    size_t frame_n = 0u;
+    CHECK(mv_rd_list(&cur, &cnt) && cnt == 4u && mv_rd_int(&cur, &lsn) &&
+              mv_rd_bytes_or_str(&cur, 6u, &frame_p, &frame_n) && lsn >= 1 && frame_n > 0u,
+          "search: decode OP-WRITE");
+    CHECK(append_flush_and_confirm(db, 2u, lsn, frame_p, frame_n, resp, 262144u),
+          "search: append+flush+confirm docs");
+
+    /* Register search index via OP-MAINTAIN action 10: [10, tid=1, def_ver=1, [[1, 2.0]], true, 2, true]. */
+    body.len = 0u;
+    mv_list(&body, 7u);
+    mv_int(&body, 10);
+    mv_int(&body, 1);
+    mv_int(&body, 1);
+    mv_list(&body, 1u);
+      mv_list(&body, 2u); mv_int(&body, 1); mv_real(&body, 2.0);
+    mv_bool(&body, true);
+    mv_int(&body, 2);
+    mv_bool(&body, true);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "search: register search index");
+    int64_t live_n = 0, sgen = 0;
+    CHECK(mv_rd_list(&cur, &cnt) && cnt == 2u && mv_rd_int(&cur, &live_n) && mv_rd_int(&cur, &sgen) &&
+              live_n == 3,
+          "search: register backfilled 3 docs");
+
+    /* Live OP-SEARCH (ranked, unr=false) for "alp" -> 2 hits (pk 1 & pk 2). */
+    body.len = 0u;
+    mv_list(&body, 5u);
+    mv_int(&body, 1); mv_str(&body, "alp"); mv_int(&body, 10); mv_bool(&body, false); mv_bool(&body, false);
+    CHECK(exec_ok(db, 20u, &body, resp, 262144u, &rlen, &cur), "search: OP-SEARCH ranked 'alp'");
+    int64_t hid = 0, slsn = 0;
+    uint32_t hcnt = 0u;
+    CHECK(mv_rd_list(&cur, &cnt) && cnt == 5u && mv_rd_int(&cur, &hid) && mv_rd_int(&cur, &slsn) &&
+              mv_rd_list(&cur, &hcnt) && hcnt == 2u,
+          "search: ranked 'alp' returns 2 hits");
+
+    /* Live OP-SEARCH keystroke continuation "alpi" -> 1 hit (pk=1) + cache_hit=true! */
+    body.len = 0u;
+    mv_list(&body, 5u);
+    mv_int(&body, 1); mv_str(&body, "alpi"); mv_int(&body, 10); mv_bool(&body, false); mv_bool(&body, false);
+    CHECK(exec_ok(db, 20u, &body, resp, 262144u, &rlen, &cur), "search: OP-SEARCH ranked 'alpi'");
+    uint32_t hit_pair_cnt = 0u;
+    int64_t top_pk = 0;
+    double top_score = 0.0;
+    bool cache_hit = false;
+    CHECK(mv_rd_list(&cur, &cnt) && cnt == 5u && mv_rd_int(&cur, &hid) && mv_rd_int(&cur, &slsn) &&
+              mv_rd_list(&cur, &hcnt) && hcnt == 1u &&
+              mv_rd_list(&cur, &hit_pair_cnt) && hit_pair_cnt == 2u &&
+              mv_rd_int(&cur, &top_pk) && top_pk == 1 && mv_rd_real(&cur, &top_score) &&
+              mv_rd_bool(&cur, &cache_hit) && cache_hit,
+          "search: ranked 'alpi' returns pk=1 with cache_hit=true");
+
+    /* Live OP-SEARCH-MATCHES (unranked, unr=true) for "alp" -> 2 PKs (1 and 2). */
+    body.len = 0u;
+    mv_list(&body, 5u);
+    mv_int(&body, 1); mv_str(&body, "alp"); mv_int(&body, 10); mv_bool(&body, false); mv_bool(&body, true);
+    CHECK(exec_ok(db, 20u, &body, resp, 262144u, &rlen, &cur), "search: OP-SEARCH-MATCHES 'alp'");
+    int64_t pk_a = 0, pk_b = 0;
+    CHECK(mv_rd_list(&cur, &cnt) && cnt == 5u && mv_rd_int(&cur, &hid) && mv_rd_int(&cur, &slsn) &&
+              mv_rd_list(&cur, &hcnt) && hcnt == 2u && mv_rd_int(&cur, &pk_a) && mv_rd_int(&cur, &pk_b) &&
+              ((pk_a == 1 && pk_b == 2) || (pk_a == 2 && pk_b == 1)),
+          "search: OP-SEARCH-MATCHES returns exact PKs {1, 2}");
+
+    /* Flush search delta (act 11) + checkpoint (persists STRUCT-KIND-SEARCH in manifest!). */
+    body.len = 0u; mv_list(&body, 2u); mv_int(&body, 11); mv_int(&body, 1);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "search: flush delta segment");
+    CHECK(do_checkpoint(db, 1, resp, 262144u), "search: checkpoint persists STRUCT-KIND-SEARCH in manifest");
+
+    /* Close and reopen via public adm_db_open! */
+    CHECK(adm_db_close(db) == ADM_OK, "search: close before reopen");
+    db = NULL;
+    CHECK(adm_db_open(sh, db_name, 1, &db, &writable, &degraded) == ADM_OK,
+          "search: reopen after checkpoint");
+    CHECK(db != NULL && writable == 1 && degraded == 0, "search: reopened handle writable");
+
+    /* Re-register search index on reopened DB (backfills from persisted checkpoint+logs!). */
+    body.len = 0u;
+    mv_list(&body, 7u);
+    mv_int(&body, 10);
+    mv_int(&body, 1);
+    mv_int(&body, 1);
+    mv_list(&body, 1u);
+      mv_list(&body, 2u); mv_int(&body, 1); mv_real(&body, 2.0);
+    mv_bool(&body, true);
+    mv_int(&body, 2);
+    mv_bool(&body, true);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "search: register after reopen");
+    live_n = 0;
+    CHECK(mv_rd_list(&cur, &cnt) && cnt == 2u && mv_rd_int(&cur, &live_n) && live_n == 3,
+          "search: reopened index has all 3 persisted docs");
+
+    /* Verify persisted search results survive reopen via both OP-SEARCH and OP-SEARCH-MATCHES! */
+    body.len = 0u;
+    mv_list(&body, 5u);
+    mv_int(&body, 1); mv_str(&body, "alpi"); mv_int(&body, 10); mv_bool(&body, false); mv_bool(&body, false);
+    CHECK(exec_ok(db, 20u, &body, resp, 262144u, &rlen, &cur), "search: OP-SEARCH after reopen");
+    top_pk = 0;
+    CHECK(mv_rd_list(&cur, &cnt) && cnt == 5u && mv_rd_int(&cur, &hid) && mv_rd_int(&cur, &slsn) &&
+              mv_rd_list(&cur, &hcnt) && hcnt == 1u &&
+              mv_rd_list(&cur, &hit_pair_cnt) && hit_pair_cnt == 2u &&
+              mv_rd_int(&cur, &top_pk) && top_pk == 1,
+          "search: persisted ranked hit pk=1 survived reopen");
+
+    body.len = 0u;
+    mv_list(&body, 5u);
+    mv_int(&body, 1); mv_str(&body, "alp"); mv_int(&body, 10); mv_bool(&body, false); mv_bool(&body, true);
+    CHECK(exec_ok(db, 20u, &body, resp, 262144u, &rlen, &cur), "search: OP-SEARCH-MATCHES after reopen");
+    pk_a = 0; pk_b = 0;
+    CHECK(mv_rd_list(&cur, &cnt) && cnt == 5u && mv_rd_int(&cur, &hid) && mv_rd_int(&cur, &slsn) &&
+              mv_rd_list(&cur, &hcnt) && hcnt == 2u && mv_rd_int(&cur, &pk_a) && mv_rd_int(&cur, &pk_b) &&
+              ((pk_a == 1 && pk_b == 2) || (pk_a == 2 && pk_b == 1)),
+          "search: persisted OP-SEARCH-MATCHES {1, 2} survived reopen");
+
+    CHECK(adm_db_close(db) == ADM_OK, "search: final close");
+    if (!keep_db) {
+        CHECK(adm_db_destroy(sh, db_name) == ADM_OK, "search: destroy");
+    }
+
+    buf_free(&body);
+    buf_free(&msg);
+    free(resp);
+}
+
+/* --------------------------------------------------------------------------
+ * Profile 3 (full) end-to-end: search + vector sidecar + checkpoint + reopen
+ * -------------------------------------------------------------------------- */
+static void run_full_tests(AdmShell *sh) {
+    uint8_t *resp = (uint8_t *)malloc(262144u);
+    size_t rlen = 0u;
+    Buf body, msg;
+    buf_init(&body, 4096u);
+    buf_init(&msg, 4096u);
+
+    uint8_t salt[8];
+    CHECK(adm_shell_random_bytes(salt, sizeof(salt)) == ADM_OK, "full: random salt");
+    build_create_3col_table(&msg, "items", salt);
+
+    CHECK(adm_db_create(sh, "full_e2e_db", ADM_DUR_MODE_FULL, UINT64_C(8) * 1024u * 1024u,
+                        msg.data, msg.len, resp, 262144u, &rlen) == ADM_OK,
+          "full: adm_db_create");
+
+    AdmDbHandle *db = NULL;
+    int32_t writable = 0, degraded = 0;
+    CHECK(adm_db_open(sh, "full_e2e_db", 1, &db, &writable, &degraded) == ADM_OK, "full: adm_db_open");
+    CHECK(db != NULL && writable == 1 && degraded == 0, "full: writable & not degraded");
+
+    /* Insert 2 rows (pk=10 and pk=20). */
+    body.len = 0u;
+    mv_list(&body, 2u);
+    mv_list(&body, 2u);
+      mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+      mv_list(&body, 2u); mv_int(&body, 10);
+        mv_list(&body, 3u); mv_int(&body, 10); mv_str(&body, "quantum vector engine"); mv_int(&body, 10);
+      mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+      mv_list(&body, 2u); mv_int(&body, 20);
+        mv_list(&body, 3u); mv_int(&body, 20); mv_str(&body, "solar wind turbine"); mv_int(&body, 20);
+    mv_int(&body, INT64_C(100) * 1024 * 1024);
+
+    MvCur cur;
+    uint32_t cnt = 0u;
+    CHECK(exec_ok(db, 16u, &body, resp, 262144u, &rlen, &cur), "full: OP-WRITE 2 rows");
+    int64_t lsn = 0;
+    const uint8_t *frame_p = NULL;
+    size_t frame_n = 0u;
+    CHECK(mv_rd_list(&cur, &cnt) && cnt == 4u && mv_rd_int(&cur, &lsn) &&
+              mv_rd_bytes_or_str(&cur, 6u, &frame_p, &frame_n),
+          "full: decode OP-WRITE");
+    CHECK(append_flush_and_confirm(db, 2u, lsn, frame_p, frame_n, resp, 262144u),
+          "full: append+flush+confirm");
+
+    /* Register search index (sid=1 on tid=1). */
+    body.len = 0u;
+    mv_list(&body, 7u);
+    mv_int(&body, 10); mv_int(&body, 1); mv_int(&body, 1);
+    mv_list(&body, 1u); mv_list(&body, 2u); mv_int(&body, 1); mv_real(&body, 1.0);
+    mv_bool(&body, false); mv_int(&body, 0); mv_bool(&body, false);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "full: register search index");
+
+    /* Register vector sidecar (act 20: [20, sid=2, metric=2(Cosine), dim=4, max_bytes=4MiB, tid=1]). */
+    body.len = 0u;
+    mv_list(&body, 6u);
+    mv_int(&body, 20); mv_int(&body, 2); mv_int(&body, 2); mv_int(&body, 4);
+    mv_int(&body, INT64_C(4) * 1024 * 1024); mv_int(&body, 1);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "full: register vector sidecar");
+
+    /* Put vectors for pk=10 and pk=20 (act 21). */
+    body.len = 0u;
+    mv_list(&body, 6u);
+    mv_int(&body, 21); mv_int(&body, 2); mv_int(&body, 10);
+    mv_list(&body, 4u); mv_real(&body, 1.0); mv_real(&body, 0.0); mv_real(&body, 0.0); mv_real(&body, 0.0);
+    mv_int(&body, 1); mv_int(&body, 0);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "full: vec-put pk=10");
+
+    body.len = 0u;
+    mv_list(&body, 6u);
+    mv_int(&body, 21); mv_int(&body, 2); mv_int(&body, 20);
+    mv_list(&body, 4u); mv_real(&body, 0.0); mv_real(&body, 1.0); mv_real(&body, 0.0); mv_real(&body, 0.0);
+    mv_int(&body, 2); mv_int(&body, 0);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "full: vec-put pk=20");
+
+    /* Execute OP-SEARCH for "quant" -> pk=10. */
+    body.len = 0u;
+    mv_list(&body, 5u);
+    mv_int(&body, 1); mv_str(&body, "quant"); mv_int(&body, 5); mv_bool(&body, false); mv_bool(&body, false);
+    CHECK(exec_ok(db, 20u, &body, resp, 262144u, &rlen, &cur), "full: OP-SEARCH 'quant'");
+
+    /* Execute OP-VECTOR-SEARCH (op=21) near [0.95, 0.05, 0, 0] -> top hit pk=10. */
+    body.len = 0u;
+    mv_list(&body, 8u);
+    mv_int(&body, 2);
+    mv_list(&body, 4u); mv_real(&body, 0.95); mv_real(&body, 0.05); mv_real(&body, 0.0); mv_real(&body, 0.0);
+    mv_int(&body, 2); mv_int(&body, 16); mv_bool(&body, true);
+    mv_null(&body); mv_null(&body); mv_real(&body, 60.0);
+    CHECK(exec_ok(db, 21u, &body, resp, 262144u, &rlen, &cur), "full: OP-VECTOR-SEARCH");
+    uint32_t outer_c = 0u, hits_c = 0u, pair_c = 0u;
+    int64_t v_pk = 0;
+    double v_sc = 0.0;
+    CHECK(mv_rd_list(&cur, &outer_c) && outer_c == 1u &&
+              mv_rd_list(&cur, &hits_c) && hits_c == 2u &&
+              mv_rd_list(&cur, &pair_c) && pair_c == 2u &&
+              mv_rd_int(&cur, &v_pk) && v_pk == 10 && mv_rd_real(&cur, &v_sc),
+          "full: OP-VECTOR-SEARCH top hit is pk=10");
+
+    /* Checkpoint both STRUCT-KIND-SEARCH + STRUCT-KIND-VECTOR, close, and reopen cleanly! */
+    CHECK(do_checkpoint(db, 1, resp, 262144u), "full: checkpoint with search + vector structs");
+    CHECK(adm_db_close(db) == ADM_OK, "full: close before reopen");
+    db = NULL;
+    CHECK(adm_db_open(sh, "full_e2e_db", 1, &db, &writable, &degraded) == ADM_OK,
+          "full: reopen with search + vector manifest succeeds");
+    CHECK(db != NULL && writable == 1 && degraded == 0, "full: reopened handle writable");
+
+    body.len = 0u; mv_list(&body, 2u); mv_int(&body, 1); mv_int(&body, 10);
+    CHECK(exec_ok(db, 18u, &body, resp, 262144u, &rlen, &cur), "full: OP-GET pk=10 after reopen");
+    bool found = false;
+    CHECK(mv_rd_list(&cur, &cnt) && cnt == 2u && mv_rd_bool(&cur, &found) && found,
+          "full: pk=10 survived reopen");
+
+    CHECK(adm_db_close(db) == ADM_OK, "full: final close");
+    CHECK(adm_db_destroy(sh, "full_e2e_db") == ADM_OK, "full: destroy");
+
+    buf_free(&body);
+    buf_free(&msg);
+    free(resp);
+}
+
+int main(int argc, char **argv) {
+    /* Optional mode: --expect-reject <container_dir> <db_name> */
+    if (argc == 4 && strcmp(argv[1], "--expect-reject") == 0) {
+        const char *cdir = argv[2];
+        const char *dbname = argv[3];
+        char root[512];
+        snprintf(root, sizeof(root), "%s/AlienDB-Mobile-v1", cdir);
+
+        AdmConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.root_dir = root;
+        cfg.container_dir = cdir;
+        AdmShell *sh = NULL;
+        CHECK(adm_shell_create(&cfg, &sh) == ADM_OK, "reject-check: shell_create");
+        CHECK(adm_db_profile_level(sh) == 1, "reject-check: profile_core_native level == 1");
+        adm_shell_store(sh)->faults.override_class = ADM_DUR_CLASS_POWER;
+
+        AdmDbHandle *db = NULL;
+        int32_t w = 0, d = 0;
+        int32_t rc = adm_db_open(sh, dbname, 1, &db, &w, &d);
+        CHECK(rc == ADM_ERR_UNSUPPORTED_PLATFORM && db == NULL,
+              "profile_core_native fails closed with unsupported-profile on search-indexed DB");
+        CHECK(adm_shell_reserved_slots(sh) == 0u && adm_shell_reserved_bytes(sh) == 0u,
+              "reject-check: open failure released all reservations");
+        CHECK(adm_shell_destroy(sh) == ADM_OK, "reject-check: shell_destroy");
+
+        if (g_fails != 0) {
+            fprintf(stderr, "[FAIL] c_core_integration_test(reject): %d/%d checks failed\n", g_fails, g_checks);
+            return 1;
+        }
+        printf("[PASS] c_core_integration_test(profile_core_rejects_search) (%d checks, 0 failures)\n", g_checks);
+        return 0;
+    }
+
+    bool keep_root = (argc == 3 && strcmp(argv[1], "--keep-root") == 0);
+    char tmpdir_buf[] = "/tmp/adm_int_XXXXXX";
+    const char *tmpdir = NULL;
+    if (keep_root) {
+        tmpdir = argv[2];
+    } else {
+        if (mkdtemp(tmpdir_buf) == NULL) {
+            fprintf(stderr, "[FAIL] mkdtemp failed\n");
+            return 1;
+        }
+        tmpdir = tmpdir_buf;
+    }
+
+    char root[512];
+    snprintf(root, sizeof(root), "%s/AlienDB-Mobile-v1", tmpdir);
+
+    AdmConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.root_dir = root;
+    cfg.container_dir = tmpdir;
+    AdmShell *sh = NULL;
+    CHECK(adm_shell_create(&cfg, &sh) == ADM_OK, "real native shell_create");
+    int32_t prof = adm_db_profile_level(sh);
+    CHECK(prof >= 1 && prof <= 3, "valid profile level 1..3");
+    adm_shell_store(sh)->faults.override_class = ADM_DUR_CLASS_POWER;
+
+    const char *prof_name = (prof == 1) ? "core" : ((prof == 2) ? "search" : "full");
+    if (prof == 1) {
+        run_core_tests(sh, root, tmpdir);
+    } else if (prof == 2) {
+        run_search_tests(sh, "search_e2e_db", keep_root);
+    } else {
+        run_full_tests(sh);
+    }
+
     CHECK(adm_shell_destroy(sh) == ADM_OK, "adm_shell_destroy ok after all DBs closed");
-    rm_rf_dir(tmpdir);
+    if (!keep_root) {
+        rm_rf_dir(tmpdir);
+    }
 
     if (g_fails != 0) {
-        fprintf(stderr, "[FAIL] c_core_integration_test: %d/%d checks failed\n", g_fails, g_checks);
+        fprintf(stderr, "[FAIL] c_core_integration_test(%s): %d/%d checks failed\n", prof_name, g_fails, g_checks);
         return 1;
     }
-    printf("[PASS] c_core_integration_test (%d checks, 0 failures)\n", g_checks);
+    printf("[PASS] c_core_integration_test(%s) (%d checks, 0 failures)\n", prof_name, g_checks);
     return 0;
 }
