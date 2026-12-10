@@ -2019,8 +2019,11 @@ On `4x NVIDIA A100-SXM4-40GB` PCIe Gen4 x16 (`PHB`, `BF16`, 3 runs, PyTorch `2.1
 ### Measured Multi-GPU 70B Live Serving, RL, Speculative Decoding, Sparse MoE (EP=4/EP=8) & Multimodal Benchmarks
 
 - **4xA100-SXM4-80GB Live OpenAI HTTP/SSE Serving (`Llama-3.3-70B-Instruct` AWQ vs vLLM `0.34.0` & SGLang `1.0.0`; [`results_msl_4gpu_live_serving_oss.json`](../bench/ml/results_msl_4gpu_live_serving_oss.json)):**
-  - **19.1 s** cold start (**4.82x** vLLM `92.14 s`, **6.46x** SGLang `123.37 s`) at **49.45 GiB/GPU** peak VRAM (`-30.7%` vs vLLM, `-29.7%` vs SGLang).
-  - Beats both vLLM and SGLang on throughput across all 3 concurrency tiers (`C=1` **50.94 tok/s** [`1.10x`/`1.05x`], `C=8` prefix cache **256.57 tok/s** [`1.16x`/`1.07x`] with **2.01x / 1.54x** faster TTFT, `C=32` **231.27 tok/s** [`1.03x`/`1.02x`] with **16.95x / 22.42x** lower worst-request max ITL stall at `125.8 ms`; `C=8` ITL p99 `64.51 ms` vs `31.25`/`29.59 ms`).
+  - **19.33 s** cold start (**4.69x** vLLM `90.63 s`, **6.49x** SGLang `125.53 s`) at **49.45 GiB/GPU** peak VRAM (`-30.7%` vs vLLM, `-29.7%` vs SGLang).
+  - Beats both vLLM and SGLang on throughput across all 3 concurrency tiers (`C=1` **50.60 tok/s** [`1.10x`/`1.05x`], `C=8` prefix cache **259.42 tok/s** [`1.18x`/`1.08x`] with **1.51x / 1.15x** faster TTFT [`512.1 ms`] and **27.25 ms** ITL p99 [#1 vs `31.37`/`29.64 ms`], `C=32` **232.07 tok/s** [`1.03x`/`1.02x`] with **16.70x / 22.09x** lower worst-request max ITL stall at `127.53 ms`).
+- **4xA100-SXM4-80GB Live OpenAI HTTP/SSE Serving (`Qwen3-235B-A22B-GPTQ-Int4` MoE vs vLLM `0.34.0` & SGLang `1.0.0`; [`results_msl_4gpu_235b_live_serving_oss.json`](../bench/ml/results_msl_4gpu_235b_live_serving_oss.json)):**
+  - **43.93 s** cold start (**4.36x** vLLM `191.65 s`, **3.71x** SGLang `163.10 s`) at **38.39 GiB/GPU** peak VRAM (`-46.1%` vs vLLM `71.26 GiB`, `-45.9%` vs SGLang `71.02 GiB`).
+  - #1 throughput across all 3 concurrency tiers (`C=1` **64.40 tok/s** [`1.24x`/`1.14x`], `C=8` **288.00 tok/s** [`1.15x`/`1.07x`] with **25.85 ms** ITL p99 [#1] and **1.36x / 1.09x** faster TTFT, `C=32` **314.16 tok/s** with **3.94x / 5.42x** lower worst-request max ITL stall at `308.87 ms`; SGLang leads `C=32` TPOT p50 `66.45` vs `69.04 ms`).
 - **8xA100-40GB TP8 70B, FSDP8 Pre-Training & 16K-128K Ring FA2 (`16/16` wins vs PyTorch `2.8.0+cu128` + NCCL `2.32.7`):**
   - TP8 Llama-3 70B ([`results_8gpu_70b_oss.json`](../bench/ml/results_8gpu_70b_oss.json)): **1.49x** average speedup (**1.41x-1.61x**, `51.1 tok/s` `B=1` / `500.1 tok/s` `B=32`, **0** PyTorch wins across all 5 configs).
   - `BF16` FSDP8 pre-training ([`results_8gpu_train_oss.json`](../bench/ml/results_8gpu_train_oss.json)): **1.46x** average speedup (**1.41x-1.50x**, **0** PyTorch FSDP2 wins across all 6 Llama-3 1B/3B/8B configs).
@@ -2038,7 +2041,7 @@ On `4x NVIDIA A100-SXM4-40GB` PCIe Gen4 x16 (`PHB`, `BF16`, 3 runs, PyTorch `2.1
   - 8xA100 EP=8 ([`results_msl_8gpu_ep8_moe_train_oss.json`](../bench/ml/results_msl_8gpu_ep8_moe_train_oss.json)): **1.65x-1.67x** faster than PyTorch `2.8.0+cu128` across all 6 configs (`291.4` to `3,093.7 ms` vs `482.2` to `5,166.7 ms`, **0** PyTorch wins).
   - 4xA100 EP=4 ([`results_msl_4gpu_ep_moe_train_oss.json`](../bench/ml/results_msl_4gpu_ep_moe_train_oss.json)): **1.46x-1.68x** faster than PyTorch across all 6 configs (**0** PyTorch wins).
 - **4xA100-80GB TP4 Llama-3.3-70B Online RL & Lossless Speculative Decoding:**
-  - Zero-copy DPO & GRPO ([`results_msl_4gpu_70b_grpo_oss.json`](../bench/ml/results_msl_4gpu_70b_grpo_oss.json)): **1.33x** avg speedup across all 5 configs at **2.79x** less VRAM (**0** PyTorch wins).
+  - Zero-copy DPO & GRPO ([`results_msl_4gpu_70b_grpo_oss.json`](../bench/ml/results_msl_4gpu_70b_grpo_oss.json)): precision-matched BF16+LoRA vs PyTorch BF16+LoRA (no activation checkpointing) wins all 5 configs (**1.29x** GRPO avg, **1.21x** 5-cell avg, **1.45x** lower peak VRAM `52.70` vs `76.65 GiB/GPU`; model VRAM `0.97x`); companion AWQ W4A16 QLoRA mode delivers **1.39x** GRPO avg at **2.81x** less model VRAM (**0** PyTorch wins).
   - Long-CoT Reasoning RL ([`results_msl_4gpu_70b_reasoning_rl_oss.json`](../bench/ml/results_msl_4gpu_70b_reasoning_rl_oss.json)): **1.52x** avg (**1.63x** peak, **1.78x** rollout) across all 4 configs at **2.79x** less VRAM (**0** PyTorch wins).
   - Lossless speculative decoding ([`results_msl_4gpu_70b_spec_oss.json`](../bench/ml/results_msl_4gpu_70b_spec_oss.json)): **1.54x** geomean faster than PyTorch (**113.9 tok/s** peak, **1.59x** over AR, **0** PyTorch wins).
 - **Single-GPU A100-80GB Real Pretrained `Llama-3.1-8B` W4A16 & 500-Step Real-Corpus `BF16` Training ([`results_msl_real_weights_convergence_oss.json`](../bench/ml/results_msl_real_weights_convergence_oss.json)):**
@@ -2252,7 +2255,7 @@ Run `./tests/ml/run_ml_tests.aln m14` (also included in `./tests/ml/run_ml_tests
   - [`examples/ml/train_minigpt.aln`](../examples/ml/train_minigpt.aln), [`examples/ml/train_ddp_minigpt.aln`](../examples/ml/train_ddp_minigpt.aln), [`examples/ml/gpt2_lora_demo.aln`](../examples/ml/gpt2_lora_demo.aln), [`examples/ml/train_dlrm.aln`](../examples/ml/train_dlrm.aln).
   - [`serve_llm.aln` HTTP/SSE self-test](../examples/ml/serve_llm.aln): runs via `./build/alien --acr -O1 --lib-dir lib --file examples/ml/serve_llm.aln --run xa-cli-main`.
 - **Standalone Test, Benchmark & Utility Runners**: [`tests/ml/run_ml_tests.aln`](../tests/ml/run_ml_tests.aln), [`bench/ml/run_bench.aln`](../bench/ml/run_bench.aln), and the opt-in native checkpoint/scorecard/recommender CLIs and batching model server in [`tools/aln/`](../tools/aln/README.md) (`make build-aln-tools`).
-- **Library Modules (`lib/ml/`, 288 `.aln` modules total; 179 primary domain modules highlighted below)**:
+- **Library Modules (`lib/ml/`, 292 `.aln` modules total; 179 primary domain modules highlighted below)**:
   - **Numeric substrate & formal proofs (14)**:
     - Core: `num.aln`, `math_pure.aln`, `bin_codec.aln`, `philox.aln`, `shape.aln`.
     - Extracted proofs: `verify_num.aln`, `verify_pytree.aln`, `verify_gpu.aln`, `verify_fusion_laws.aln`, `verify_paged_kv.aln`, `verify_infer.aln`, `verify_mem_plan.aln`, `verify_checkpoint.aln`, `verify_tbe_hstu.aln` (209 extracted + 143 hand-modeled in `bench/verify/ml/*.lean` = 352 total, `0 sorry`).
