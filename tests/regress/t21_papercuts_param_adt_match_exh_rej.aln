@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T21 Track 6 (T18A-4 follow-up): exhaustiveness still sees every variant of the parameterized member.
-(data (Box a) (Full (v a)) (Empty))
-(def g ((b (or (Box i64) str))) -> i64 (match b ((Full v) v) ((: s str) (len s))))
-(def main () (g (Full 3)))

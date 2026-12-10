@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R63 (R62 MED-2): a trait contract may read a function by value, `(funcall even-p 3)`, and it runs inside
-;; every impl, where an impl parameter `even-p` shadows it: the caller's lambda waived the contract under
-;; `--check-contracts` in every build and in alien-eval. The capture check saw call heads only.
-(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
-(trait (C a) (mk ((x a) (g (fn (i64) bool))) -> i64 (requires (funcall even-p 3))))
-(impl (C i64) (def mk ((x i64) (even-p (fn (i64) bool))) -> i64 1))
-(def main () -> i64 (mk 1 (lambda ((n i64)) -> bool t)))

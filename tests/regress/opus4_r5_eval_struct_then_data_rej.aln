@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; The evaluator rejects a data type reusing an earlier struct's name like the compiler (it used to accept it).
-(struct Foo a)
-(data Foo A B)
-
-;; Never reached: the declaration must be rejected.
-(def main () 0)

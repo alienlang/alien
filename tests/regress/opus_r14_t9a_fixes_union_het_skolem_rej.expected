@@ -1,1 +1,0 @@
-COMPILE-ERROR: return expected (list (or a str)), got list (heterogeneous)

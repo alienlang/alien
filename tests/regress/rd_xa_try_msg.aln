@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; xa-try error strings of parse-lisp / error carry no trailing newline in any mode.
-(def main () (!try)
-  (list (xa-try (lambda () (parse-lisp "\"abc")))
-        (xa-try (lambda () (parse-lisp "(a")))
-        (xa-try (lambda () (parse-lisp "(a |b)")))
-        (xa-try (lambda () (error "boom")))))

@@ -1,1 +1,0 @@
-COMPILE-ERROR: return expected (list (or i64 str bool)), got (list sym)

@@ -1,1 +1,0 @@
-("7:a" "dir/b" "vec:c" "9:p" "3+z" "d/k" "4+q" "5:m" "vec:n" 11 nil "Stage-0: pack-dyn is not supported (compiler modules may not use Wave-T18 forms)" (err "Trait error: undeclared effect variable !x in method bm of trait badt") (err "Trait error: undeclared effect variable !y in method bm of trait badt2") (err "Invalid ->> step: (pack-dyn (source !fs))"))

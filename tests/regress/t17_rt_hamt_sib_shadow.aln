@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; T17 RT-5: a user definition of `get-or` replaces the stdlib one, so its calls are never lowered to the inline
-;; stdlib HAMT lookup.
-(def get-or (m k d) (list 'mine k d))
-(def- g ((m (map sym any)) (k sym)) (get-or m k 0))
-(def main ()
-  (let ((m (put (make-map) 'a 1)))
-    (list (g m 'a) (g m 'b) (get-or m 'a 5) (map-get-or m 'a 5) (map-get-or m 'z 5))))

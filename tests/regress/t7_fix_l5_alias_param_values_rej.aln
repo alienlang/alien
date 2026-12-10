@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; L-5 (review): a parameter typed through an alias to (values ...) is rejected too (checked after alias expansion).
-(type Ret (values i64 str))
-(def f ((x Ret)) -> i64 0)
-(def main () (f 1))

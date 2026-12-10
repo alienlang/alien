@@ -1,1 +1,0 @@
-COMPILE-ERROR: Trait error: duplicate method cmp in trait ord

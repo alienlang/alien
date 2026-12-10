@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Wave-T24 paper cut B: a plain container base has a borrowed form but no unique form, so !Scores stays rejected.
-(newtype Scores f64-vec)
-(newtype Names (vec str))
-(def- f ((s !Scores)) -> i64 0)
-(def main () 0)

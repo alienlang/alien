@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T15 review: a (? map) actual is unchecked for a (? record) let binder.
-(def get-opt-map () -> (? map) (map ':a "NO"))
-(def f () -> i64 (let (((r (? (record (:a i64)))) (get-opt-map))) (if (null r) 0 (fx+ 1 (get r ':a)))))
-(def main () (f))

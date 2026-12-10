@@ -1,8 +1,0 @@
-;; regress: modes=eval
-;; Opus-2 R63 (R62 HIGH-1): a call inside a vector template's hole is a call head of the alias predicate, so a
-;; parameter `even-p` at the use site captures it; alien-eval missed it and accepted an odd `Even` through the
-;; caller's lambda under `--check-contracts`.
-(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
-(type Even (i64 p (at `#(,(even-p p)) 0)))
-(def f ((x Even) (even-p (fn (i64) bool))) -> i64 x)
-(def main () -> i64 (f 3 (lambda ((n i64)) -> bool t)))

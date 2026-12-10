@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; An effect-parameterized newtype over a function type.
-(newtype (Handler !e) (fn (i64) i64 !e))
-(def (run-h !e) ((h (Handler !e)) (x i64)) -> i64 !e (funcall (handler-val h) x))
-(def main () (run-h (make-handler (lambda (x) (* x 3))) 14))

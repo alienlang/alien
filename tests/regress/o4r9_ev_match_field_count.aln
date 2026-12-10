@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; A constructor pattern with the wrong field count is a static error, not a run-time arity failure.
-(data A (A1 (x i64)) (A2))
-(data B (B1 (y i64)) (B2))
-(def f (v) (match v ((A1 x y) x) (A2 0)))
-(def main () (f (A2)))

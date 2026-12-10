@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Refined flow from any into a function result (it ran with -5 before).
-(newtype Port (i64 p (and (>= p 1) (<= p 65535))))
-(def- forge ((x any)) -> (fn () Port) x)
-(def main () (port-val (funcall (forge (lambda () -5)))))

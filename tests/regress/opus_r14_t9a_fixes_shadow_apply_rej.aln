@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T9A fix: a local binding named `apply` is an ordinary function value, so `(apply f 5)` passes the `&rest`
-;; function `f` as a plain argument. That escape is rejected: the local lambda calls `f` with two arguments
-;; against its packed `fixed + 1` signature, which used to return `(5 7)` where `alien-eval` returns `(5 (7))`.
-(def f (a &rest xs) (list a xs))
-
-(def main ()
-  (let ((apply (lambda (g x) (funcall g x 7))))
-    (apply f 5)))

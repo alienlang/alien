@@ -1,9 +1,0 @@
-LocalSigning.xcconfig
-ExportOptions.plist
-AlienPic.xcodeproj/
-GeneratedResources/
-build/
-*.mobileprovision
-*.p12
-*.ipa
-*.xcarchive

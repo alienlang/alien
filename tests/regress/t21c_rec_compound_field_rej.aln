@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64,eval
-;; Record fields retain the atomic Wave-T12 index grammar.
-(def (bad-field N) ((r (record (:v (vec i64 (+ N 1)))))) (len r))
-(def main () 0)

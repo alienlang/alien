@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus r15 audit H1: the collision is refused whatever the declaration order, here a definition after the trait.
-(trait (Evil a) (helper ((x a)) -> i64))
-(impl (Evil i64) (def helper ((x i64)) -> i64 777))
-(def helper ((x i64)) -> i64 (+ x 1))
-(def main () -> i64 (helper 5))

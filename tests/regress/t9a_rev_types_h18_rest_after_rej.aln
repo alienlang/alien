@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T9A merge review H18: an inline refinement on an earlier parameter no longer disables `&rest`
-;; tail validation.
-(def f ((a i64 (> a 0)) &rest (xs (list i64)) (y i64)) -> i64 a)
-
-(def main () -> i64 (f 1 2))

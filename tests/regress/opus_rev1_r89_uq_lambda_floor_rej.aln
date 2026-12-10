@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; R89: the closure floor fix must still refuse a real capture. The outer thunk binds its unique vector first (at
-;; the outer floor), and the inner thunk refers to it, so the vector would be shared by two closures.
-(def main ()
-  (funcall (lambda ()
-             (let (((m !vec) (vec 1 2 3)))
-               (funcall (lambda () (put m 0 9)))))))

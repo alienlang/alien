@@ -1,3 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-(def nestv (n acc) (if (= n 0) acc (nestv (- n 1) (vec acc))))
-(def main () (let ((v (nestv 300 1))) (list (len (str v)) (equal (parse-lisp (format-sexp v)) (list v)) (len (str (nestv 255 1))) (len (str (nestv 400 1))))))

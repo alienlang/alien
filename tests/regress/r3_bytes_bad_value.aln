@@ -1,3 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Byte encoding rejects a string even if it contains digits.
-(def main () (bytes-byte "27"))

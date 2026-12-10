@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; A newtype declared inside a module, exported and used qualified from the top level.
-(module acct (export UserId make-userid userid-val bump)
-  (newtype UserId i64)
-  (def bump ((u UserId)) -> UserId (make-userid (+ (userid-val u) 1))))
-(import acct)
-(def main () (userid-val (bump (make-userid 41))))

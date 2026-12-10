@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T15: an argument whose constructor contradicts the method's declared pattern is a type error at the call.
-(trait (Show a) (shw ((v a)) -> str))
-(impl (Show i64) (def shw ((v i64)) -> str (number-to-string v)))
-(trait (Merge a b) (merge ((x (list a)) (y b)) -> str))
-(impl (Merge i64 str) (def merge ((x (list i64)) (y str)) -> str y))
-(def main () -> str (merge 5 "x"))

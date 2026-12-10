@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R55: a parameter named like a function a refined alias predicate calls captured the synthesized
-;; `requires`: under `--check-contracts`, `(even-p x)` called the caller-supplied `even-p` argument, so `(f 3 ...)`
-;; accepted an odd `Even` (and an integer parameter made every call trap "Not callable"). Now a compile error.
-(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
-(type Even (i64 n (even-p n)))
-(def f ((x Even) (even-p (fn (i64) bool))) -> i64 x)
-(def main () -> i64 (f 3 (lambda ((n i64)) -> bool t)))

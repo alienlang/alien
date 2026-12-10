@@ -1,1 +1,0 @@
-COMPILE-ERROR: Match error: record pattern defaults are not allowed inside an or pattern

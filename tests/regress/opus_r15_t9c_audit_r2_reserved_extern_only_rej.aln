@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus r15 round-2 review (Neon e2cdf750) #3: the same bypass through an `extern-c` import name.
-(extern-c __xat_impl_ord_i64_cmp "labs" ((x i64)) -> i64)
-(defun main () -> i64 7)

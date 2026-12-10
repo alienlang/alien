@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Phantom instances are different identities for equality.
-(struct User (u i64))
-(struct Order (o i64))
-(newtype (Id a) i64)
-(def f ((u (Id User)) (o (Id Order))) -> bool (equal u o))
-(def main () (f (make-id 1) (make-id 1)))

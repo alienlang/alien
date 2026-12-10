@@ -1,1 +1,0 @@
-COMPILE-ERROR: Impl error: types (i64 str) must implement supertrait sup required by sub

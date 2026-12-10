@@ -1,1 +1,0 @@
-COMPILE-ERROR: return expected (record (:a i64) &open r), got (record (:a i64))

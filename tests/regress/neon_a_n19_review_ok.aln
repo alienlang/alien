@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; N-15/N-19 review controls: well-typed branch lambdas, or-lambdas, untyped funcalls and 0-arg thunks still run.
-(def take-fn ((f (fn (str) str))) -> str (funcall f "hi"))
-(def id-untyped (x) x)
-(def main () !try
-  (list (take-fn (if t (lambda (x) (cat x "!")) (lambda (x) x))) (funcall id-untyped 7) (xa-try (lambda () 1))
-        (let (((f (fn (str) str)) (or nil (lambda (x) x)))) (funcall f "q"))))

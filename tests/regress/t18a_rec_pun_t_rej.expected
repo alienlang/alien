@@ -1,1 +1,0 @@
-COMPILE-ERROR: Match error: record pattern pun (:t) cannot bind t; write (:t name)

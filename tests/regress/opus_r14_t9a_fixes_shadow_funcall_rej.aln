@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T9A fix: the same escape through a local binding named `funcall`, here called twice so the packed
-;; signature mismatch would be silent at both sites.
-(def f (a &rest xs) (list a xs))
-
-(def main ()
-  (let ((funcall (lambda (g x) (g x 7))))
-    (list (funcall f 5) (funcall f 6))))

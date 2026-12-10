@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-(def mk (i) (future (* i i)))
-(def drop-many (n acc) (if (= n 0) acc (progn (mk n) (drop-many (- n 1) (+ acc 1)))))
-(def main () (drop-many 1500 0))

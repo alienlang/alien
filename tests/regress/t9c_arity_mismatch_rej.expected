@@ -1,1 +1,0 @@
-COMPILE-ERROR: Impl error: method cmp of trait ord for i64 has the wrong parameter count

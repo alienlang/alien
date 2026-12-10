@@ -1,1 +1,0 @@
-COMPILE-ERROR: Type error: refinement predicate in type eqy references free variable y

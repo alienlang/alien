@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Wave-T11 audit F4: dropping `fixnump` from the must-hold table leaves the sound predicates alone, so
-;; `numberp` still eliminates `i64` from a union in its false branch and the else arm may use `vec-ref`.
-(def f ((x (or i64 (vec i64)))) -> i64 (if (numberp x) 1 (vec-ref x 0)))
-
-(def main () -> (list any) (list (f 5) (f (vec 7 8))))

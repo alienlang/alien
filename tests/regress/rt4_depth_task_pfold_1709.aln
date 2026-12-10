@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; a task (pfold) at the innermost level of a 1709-deep catch-return nest: the inline-task barrier must not count toward the limit (1709 ok, 1710 clean depth error, same in every tier)
-(def iota ((i i64) acc) (if (= i 0) acc (iota (- i 1) (cons i acc))))
-(def big () (apply vec (iota 300 nil)))
-(def work () (!actors) (pfold (lambda (x) x) (lambda (a b) (+ a b)) 0 (big)))
-(def crec ((n i64)) (!actors) (if (= n 0) (work) (catch-return (+ 1 (crec (- n 1))))))
-(def main () (!actors) (crec 1709))

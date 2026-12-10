@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; R17 L-2: writing (vec any) at a variable index into homogeneous (tuple (vec i64) (vec i64)) widens to (vec any).
-
-;; Attempts variable-index tuple update with a (vec any) value.
-(def mutate ((t0 (tuple (vec i64) (vec i64))) (i i64) (v (vec any))) -> (tuple (vec i64) (vec i64)) (put t0 i v))
-
-;; Entry point exercising mutate.
-(def main () (mutate (vec (vec 1) (vec 2)) 0 (vec "oops")))

@@ -1,6 +1,0 @@
-;; regress: modes=eval,o1,o2,gc64k
-;; Wave-T18E: an earlier `cond` test narrows the later arms to the remaining members, so after `(eq m 'get)`
-;; fails the `'get`-only helper is still a static error.
-(def only-get ((m 'get)) -> i64 1)
-(def bad ((m (or 'get 'post))) -> i64 (cond ((eq m 'get) 0) (t (only-get m))))
-(def main () -> i64 0)

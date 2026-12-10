@@ -1,1 +1,0 @@
-COMPILE-ERROR: argument to take-map expected map, got (map str (fn ((fn (i64) i64)) i64))

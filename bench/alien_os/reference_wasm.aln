@@ -1,8 +1,0 @@
-;;; Wasm32 wrapper for the same workload and checksum as reference.aln.
-(import ref_workload :as ref)
-
-;; Execute a batch on private linear memory and return the checked generation delta.
-(def- recover-batch ((n i64)) -> i64
-  (ref/ref-recover n))
-
-(export-c "recover_batch" recover-batch ((n i64)) -> i64)

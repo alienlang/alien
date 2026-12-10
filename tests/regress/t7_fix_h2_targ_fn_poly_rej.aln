@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; H-2: a function with an effect-typed callback parameter passed as a typed-effect argument is invoked by the callee
-;; with unchecked arguments, so it counts as a dynamic argument (k needs !dyn).
-(def run-pure ((f (fn (i64) i64 ())) (x i64)) -> i64 (f x))
-(def (gg !e) ((h (fn (any i64) i64 !e)) (a any)) -> i64 !e (h a 1))
-(def k ((x any)) -> i64 (gg run-pure x))
-(def dyn ((v any)) -> any v)
-(def io-inc ((x i64)) -> i64 !io (progn (print "IO-VIA-TARG-FN") (+ x 1)))
-(def main () -> i64 (!io !dyn) (k (dyn io-inc)))

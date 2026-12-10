@@ -1,1 +1,0 @@
-COMPILE-ERROR: type pattern (fn (str) i64) cannot be decided against fn

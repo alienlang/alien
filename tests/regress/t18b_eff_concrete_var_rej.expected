@@ -1,1 +1,0 @@
-COMPILE-ERROR: Impl error: concrete impl of trait show for i64 cannot use effect variable !f

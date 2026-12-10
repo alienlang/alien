@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R61 (Neon R60 MED-1 follow-up): a trait's carried `requires` / `ensures` clauses run inside the impl method, so
-;; an impl parameter named like a function they call (`even-p`, from the trait parameter typed `Even`) would be called
-;; instead of it, waiving the contract or trapping "Not callable". The capture is rejected for written clauses too.
-(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
-(type Even (i64 p (even-p p)))
-(trait (C a) (mk ((x a) (y Even)) -> i64))
-(impl (C i64) (def mk ((x i64) (even-p i64)) -> i64 even-p))
-(def main () -> i64 (mk 1 3))

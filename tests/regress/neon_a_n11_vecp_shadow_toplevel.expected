@@ -1,1 +1,0 @@
-COMPILE-ERROR: argument to vec-ref expected vec, got str

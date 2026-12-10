@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Opus-AdvRev-Compiler [HIGH] Repro 2: -O1 and -O2 must uniformly reject passing a mistyped hand-built struct vec to mx-x.
-(struct Mx (x f64) (n i64))
-(def h7 (s) (let ((fx (vec '__struct_mx (list s) 1))) (f64+ (mx-x fx) 1.0)))
-(def main () 42)

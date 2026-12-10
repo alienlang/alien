@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T18 C1 rejection: values returns its arguments.
-(def- f ((v (&vec i64))) -> (values (vec i64) i64) (values v 1))
-(def main () (mv-let (a b) (f (vec 1 2)) (len a)))

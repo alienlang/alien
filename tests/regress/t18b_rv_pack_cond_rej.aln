@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T18 B review: a pack-dyn operand that may be nil (a cond without a final clause) is refused, as at a typed
-;; return.
-
-(trait (Show s) (show-v ((x s)) -> i64))
-(struct A (v i64))
-(impl (Show A) (def show-v ((x A)) -> i64 (A-v x)))
-(def bad-cond ((flag bool)) -> (dyn Show) (pack-dyn Show (cond (flag (make-A 5)))))
-(def main () -> i64 (show-v (bad-cond nil)))

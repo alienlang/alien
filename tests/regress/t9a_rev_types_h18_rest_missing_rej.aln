@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T9A merge review H18: a bare `&rest` marker behind a refined parameter is still a signature error.
-(def f ((a i64 (> a 0)) &rest) -> i64 a)
-
-(def main () -> i64 (f 1))

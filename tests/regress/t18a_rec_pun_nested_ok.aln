@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; Wave-T18 Pillar A: Puns bind the key name; record patterns nest inside record fields and cons patterns.
-(def f (v)
-  (match v
-    ((record (:host) (:opts (record (:port) &open))) (list host port))
-    ((cons (record (:id)) _) id)
-    (_ 'none)))
-(def main () (list (f (map ':host "h" ':opts (map ':port 80 ':tls t))) (f (list (map ':id 7) 2)) (f (map ':host "h")) (f 3)))

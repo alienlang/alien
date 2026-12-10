@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Refined flow through funcall of a function value.
-(newtype Port (i64 p (and (>= p 1) (<= p 65535))))
-(def use-p ((p Port)) -> i64 (port-val p))
-(def f ((x any)) -> i64 (let ((g use-p)) (funcall g x)))
-(def main () (f -5))

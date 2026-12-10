@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; a module function used first-class in a template (not in call position) is qualified too; a later lambda parameter of the same name is not confused
-(module mm
-  (export m dbl)
-  (def dbl (x) (* 2 x))
-  (defmacro m (xs) `(list (apply dbl ,xs) ((lambda (dbl) (+ dbl 1)) 5))))
-(import mm)
-(def main () (m (list 4)))

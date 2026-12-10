@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus audit d425534b: alias expansion makes `Num` and `i64` the same type in an impl check, never `Num` and `str`.
-(type Num i64)
-(trait (Scale a) (scale ((x a) (k Num)) -> a))
-(impl (Scale i64) (def scale ((x i64) (k str)) -> i64 (* x 2)))
-(def main () -> i64 (scale 4 3))

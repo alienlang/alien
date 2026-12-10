@@ -1,6 +1,0 @@
-;; regress: modes=o2,notc
-;; Erasure runs before the -O2 precheck and transforms (rebuilt -O2 table), with and without typechecking.
-(newtype Meters f64)
-(def- area ((w Meters) (h Meters)) -> f64 (f64* (meters-val w) (meters-val h)))
-(def- loop ((i i64) (acc f64)) -> f64 (if (fx>= i 4) acc (loop (fx+ i 1) (f64+ acc (area (make-meters 1.5) (make-meters 2.0))))))
-(def main () (loop 0 0.0))

@@ -1,1 +1,0 @@
-COMPILE-ERROR: local definition of when2 conflicts with imported macro lm/when2

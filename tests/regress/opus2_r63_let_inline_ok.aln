@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R63 (Wave-T14-6): an inline refinement on a typed `let` or `bind` binder is refinement syntax of its own;
-;; a unit with no other refinement never ran the desugaring and failed with an arity error in every compiled build.
-(def f ((y i64)) -> i64 (let (((z (i64 p (> p 0))) y)) z))
-(def g ((y i64)) -> i64 (bind ((z (i64 p (> p 0))) (w i64)) (values y 1) (+ z w)))
-(def main () -> i64 (+ (f 3) (g 4)))

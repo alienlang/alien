@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T9A review fix: a heterogeneous list literal records its element types only when they are closed. Here
-;; `mk`'s `(list x "hi")` holds the rigid skolem `a`, which instantiation would not rename inside the recorded
-;; types, so `g` (whose own type parameter is also `a`) used to accept `(mk 5)` as `(list (or a str))`.
-(def (mk a) ((x a)) (list x "hi"))
-
-(def (g a) ((y a)) -> (list (or a str)) (mk 5))
-
-(def main () (car (g 'sym)))

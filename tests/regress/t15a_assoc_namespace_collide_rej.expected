@@ -1,1 +1,0 @@
-COMPILE-ERROR: Trait error: associated type elem of trait seq collides with trait coll

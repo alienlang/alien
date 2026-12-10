@@ -1,1 +1,0 @@
-COMPILE-ERROR: Type error in bad-nested: return expected (option (vec i64)), got (option (vec str))

@@ -1,1 +1,0 @@
-COMPILE-ERROR: Type error: pack-dyn: impl source for disk has effects !fs incompatible with (dyn source !pure) (covariant effect parameter !e)

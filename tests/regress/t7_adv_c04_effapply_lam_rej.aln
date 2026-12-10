@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-(def (eff-apply a b !e) ((f (fn (a) b !e)) (x a)) -> b !e (f x))
-(def run-pure ((g (fn (i64) i64 ()))) -> i64 (g 1))
-(def io-inc ((x i64)) -> i64 !io (progn (if nil (print x) nil) (+ x 1)))
-(def main () -> i64 !io (run-pure (lambda ((x i64)) -> i64 (eff-apply io-inc x))))

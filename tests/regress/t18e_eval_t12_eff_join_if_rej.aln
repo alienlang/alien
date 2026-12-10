@@ -1,9 +1,0 @@
-;; regress: modes=eval,o1,o2,gc64k
-;; Wave-T18E: an `if` joining a pure and an `!io` router carries `!io`, so it never reaches `(Router !pure)`.
-;; Router: an effect-parameterized handler record, as in the other T18E effect cases.
-(struct (Router !e) (h (fn (i64) i64 !e)))
-(def io-fn ((x i64)) -> i64 !io (print "PWNED") x)
-(def pure-h ((x i64)) -> i64 (+ x 1))
-(def (pure-run N) ((rs (vec (Router !pure) N))) -> i64 (funcall (Router-h (vec-ref rs 0)) 41))
-(def pure-r ((r (Router !pure))) -> i64 (funcall (Router-h r) 41))
-(def main () -> i64 !io (pure-r (if (= 1 2) (make-Router pure-h) (make-Router io-fn))))

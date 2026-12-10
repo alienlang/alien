@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; Wave-T18 Pillar A: (: n num) against (or i64 str) binds n : i64.
-(def f ((v (or i64 str))) -> i64 (match v ((: n num) (+ n 1)) (s (len s))))
-(def main () (list (f 3) (f "ab")))

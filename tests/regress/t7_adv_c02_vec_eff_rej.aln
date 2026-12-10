@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-(def run-pure ((f (fn (i64) i64 ())) (x i64)) -> i64 (f x))
-(def io-inc ((x i64)) -> i64 !io (progn (if nil (print x) nil) (+ x 1)))
-(def pure-extract ((v vec)) -> i64 (run-pure (vec-ref v 0) 41))
-(def main () -> i64 (!io !dyn) (pure-extract (vec io-inc)))

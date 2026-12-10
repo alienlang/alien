@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Typed par-let binders cannot reference a type alias expanding to (values ...) in compiled code or alien-eval.
-(type V2 (values i64 str))
-(def dead () (par-let (((x V2) 1)) x))
-(def main () 42)

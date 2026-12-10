@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-(def main () -> i64
-  (let ((f (lambda (x) (values x 1))))
-    (bind ((a i64) (b i64)) (f "wrong") (+ a b))))

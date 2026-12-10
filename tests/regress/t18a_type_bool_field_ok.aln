@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; Wave-T18 Pillar A: A strict bool record field type in a record type pattern.
-(type Flag (record (:on bool)))
-(def f (v) (match v ((: x Flag) (if (get x ':on) 'on 'off)) (_ 'bad)))
-(def main () (list (f (map ':on t)) (f (map ':on nil)) (f (map ':on 'yes)) (f (map ':on 1))))

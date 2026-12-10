@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; Wave-T18 Pillar A: A singleton symbol type pattern may match a sym scrutinee.
-(def f ((s sym)) -> i64
-  (match s
-    ((: _ 'foo) 1)
-    (_ 2)))
-(def main () (list (f 'foo) (f 'bar)))

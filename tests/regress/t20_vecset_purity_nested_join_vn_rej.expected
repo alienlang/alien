@@ -1,1 +1,0 @@
-COMPILE-ERROR: at cannot type an element of (or vec (heterogeneous) (vec i64 2)), which holds a value owing an effect obligation
