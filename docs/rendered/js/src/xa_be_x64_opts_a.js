@@ -3106,8 +3106,6 @@ function xaBeX64LvMovOvwP(o0, o0Op, r) {
     case 56n:
     case 69n:
     case 77n:
-    case 78n:
-    case 139n:
     case 189n:
     {
       return al_bool((nth(1n, o0) === r));
@@ -3353,11 +3351,18 @@ function xaBeX64LvRwMovSubst(o0, o0Op, r, s, rDeadP) {
     }
     case 56n:
     case 69n:
-    case 78n:
     case 189n:
-    case 139n:
     {
       if (((nth(2n, o0) === r) && (al_truthy(rDeadP) || (nth(1n, o0) === r)))) {
+        return [o0Op, nth(1n, o0), s];
+      } else {
+        return null;
+      }
+    }
+    case 78n:
+    case 139n:
+    {
+      if ((al_truthy(rDeadP) && (nth(2n, o0) === r) && (!(nth(1n, o0) === r)))) {
         return [o0Op, nth(1n, o0), s];
       } else {
         return null;

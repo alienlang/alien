@@ -4295,8 +4295,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       case int64_t{56}:
       case int64_t{69}:
       case int64_t{77}:
-      case int64_t{78}:
-      case int64_t{139}:
       case int64_t{189}:
       {
         return (al_nth(int64_t{1}, o0) == r);
@@ -4585,11 +4583,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }
       case int64_t{56}:
       case int64_t{69}:
-      case int64_t{78}:
       case int64_t{189}:
-      case int64_t{139}:
       {
         if ((al_nth(int64_t{2}, o0) == r) && (al_truthy(r_dead_p) || (al_nth(int64_t{1}, o0) == r))) {
+          return al_list(o0_op, al_nth(int64_t{1}, o0), s);
+        } else {
+          return nullptr;
+        }
+      }
+      case int64_t{78}:
+      case int64_t{139}:
+      {
+        if (al_truthy(r_dead_p) && (al_nth(int64_t{2}, o0) == r) && (!(al_nth(int64_t{1}, o0) == r))) {
           return al_list(o0_op, al_nth(int64_t{1}, o0), s);
         } else {
           return nullptr;

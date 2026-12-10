@@ -2177,7 +2177,7 @@ pub fn xa_be_x64_lv_rw_setcc(ins: Val, rem: Val, o0: Val, out: Val, out_lives: V
 // local
 fn xa_be_x64_lv_mov_ovw_p(o0: Val, o0_op: Val, r: Val) -> Val {
     match o0_op {
-        2 | 14 | 38 | 135 | 143 | 40 | 42 | 44 | 120 | 148 | 187 | 56 | 69 | 77 | 78 | 139 | 189 => {
+        2 | 14 | 38 | 135 | 143 | 40 | 42 | 44 | 120 | 148 | 187 | 56 | 69 | 77 | 189 => {
             (nth(1, o0) == r)
         }
         145 => {
@@ -2403,8 +2403,15 @@ pub fn xa_be_x64_lv_rw_mov_subst(o0: Val, o0_op: Val, r: Val, s: Val, r_dead_p: 
                 None
             }
         }
-        56 | 69 | 78 | 189 | 139 => {
+        56 | 69 | 189 => {
             if ((nth(2, o0) == r) && (al_truthy(&(r_dead_p)) || (nth(1, o0) == r))) {
+                vec![o0_op, nth(1, o0), s]
+            } else {
+                None
+            }
+        }
+        78 | 139 => {
+            if (al_truthy(&(r_dead_p)) && (nth(2, o0) == r) && (!(nth(1, o0) == r))) {
                 vec![o0_op, nth(1, o0), s]
             } else {
                 None
