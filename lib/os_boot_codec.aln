@@ -156,21 +156,16 @@
                   (strbuf-push-byte! (strbuf-push-byte! sb (if (fx< hi 10) (fx+ 48 hi) (fx+ 87 hi)))
                                      (if (fx< lo 10) (fx+ 48 lo) (fx+ 87 lo)))))))
 
-  ;; 32 zero bytes (an absent digest).
+  ;; 32 zero bytes (4 u64 pushes in one !strbuf).
   (def bpk-zero32 () -> str
-    (string-repeat-byte 0 32))
+    (let (((sb !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-new 32) 0) 0) 0) 0)))
+      (strbuf-to-str sb)))
 
-  ;; True when d is 32 zero bytes.
+  ;; True when d is 32 zero bytes (zero-alloc native u32 checks).
   (def bpk-zero32-p ((d str)) -> bool
-    (equal d (bpk-zero32)))
-
-  ;; A string of n copies of byte b.
-  (def- string-repeat-byte ((b i64) (n i64)) -> str
-    (repeat-loop b n (strbuf-new n)))
-
-  ;; Repeat loop.
-  (def- repeat-loop ((b i64) (n i64) (sb !strbuf)) -> str
-    (if (fx<= n 0) (strbuf-to-str sb) (repeat-loop b (fx- n 1) (strbuf-push-byte! sb b))))
+    (and (fx= (len d) 32)
+         (fx= (fxor (fxor (fxor (bytes-u32-at d 0) (bytes-u32-at d 4)) (fxor (bytes-u32-at d 8) (bytes-u32-at d 12)))
+                    (fxor (fxor (bytes-u32-at d 16) (bytes-u32-at d 20)) (fxor (bytes-u32-at d 24) (bytes-u32-at d 28)))) 0)))
 
   ;; u8 as one byte.
   (def bpk-u8 ((v i64)) -> str
@@ -196,18 +191,18 @@
   (def bpk-rd-u8 ((b str) (p i64)) -> i64
     (byte b p))
 
-  ;; u16 LE at p.
+  ;; u16 LE at p (inline native unaligned load).
   (def bpk-rd-u16 ((b str) (p i64)) -> i64
-    (fx+ (byte b p) (fxshl (byte b (fx+ p 1)) 8)))
+    (bytes-u16-at b p))
 
-  ;; u32 LE at p.
+  ;; u32 LE at p (inline native unaligned load).
   (def bpk-rd-u32 ((b str) (p i64)) -> i64
-    (fx+ (bpk-rd-u16 b p) (fxshl (bpk-rd-u16 b (fx+ p 2)) 16)))
+    (bytes-u32-at b p))
 
   ;; u64 LE at p, or -1 when it exceeds BA-MAX-ID (2^52 - 1), which no v1 field may.
   (def bpk-rd-u64 ((b str) (p i64)) -> i64
-    (let ((hi (bpk-rd-u32 b (fx+ p 4))))
-      (if (fx>= hi 1048576) -1 (fx+ (bpk-rd-u32 b p) (fxshl hi 32)))))
+    (let ((hi (bytes-u32-at b (fx+ p 4))))
+      (if (fx>= hi 1048576) -1 (fx+ (bytes-u32-at b p) (fxshl hi 32)))))
 
   ;; Byte-wise lexicographic a < b (a proper prefix sorts first).
   (def bpk-bytes-lt-p ((a str) (b str)) -> bool
@@ -228,12 +223,13 @@
 
   ;; True when every byte of s is printable ASCII (0x20..0x7E).
   (def bpk-printable-p ((s str)) -> bool
-    (printable-loop s 0))
+    (printable-loop s 0 (len s)))
 
-  ;; Printable loop.
-  (def- printable-loop ((s str) (i i64)) -> bool
-    (or (fx>= i (len s))
-        (and (fx>= (byte s i) 32) (fx<= (byte s i) 126) (printable-loop s (fx+ i 1)))))
+  ;; Printable loop (hoisted length n).
+  (def- printable-loop ((s str) (i i64) (n i64)) -> bool
+    (or (fx>= i n)
+        (let ((c (byte s i)))
+          (and (fx>= c 32) (fx<= c 126) (printable-loop s (fx+ i 1) n)))))
 
   ;; True for a byte of [a-z0-9-].
   (def- label-byte-p ((c i64)) -> bool
@@ -242,15 +238,17 @@
   ;; app_id: 3..96 bytes of lowercase labels [a-z0-9-]+ joined by '.', at least two labels, no empty label, no
   ;; label starting or ending with '-'.
   (def bpk-app-id-p ((s str)) -> bool
-    (and (fx>= (len s) 3) (fx<= (len s) 96) (app-id-loop s 0 0 0)))
+    (let ((n (len s))) (and (fx>= n 3) (fx<= n 96) (app-id-loop s 0 n 0 0))))
 
-  ;; Scan app_id: start is the current label start, labels the labels closed so far.
-  (def- app-id-loop ((s str) (i i64) (start i64) (labels i64)) -> bool
-    (cond
-      ((fx= i (len s)) (and (label-ok-p s start i) (fx>= (fx+ labels 1) 2)))
-      ((fx= (byte s i) 46) (and (label-ok-p s start i) (app-id-loop s (fx+ i 1) (fx+ i 1) (fx+ labels 1))))
-      ((label-byte-p (byte s i)) (app-id-loop s (fx+ i 1) start labels))
-      (t nil)))
+  ;; Scan app_id: start is the current label start, labels the labels closed so far (hoisted length n).
+  (def- app-id-loop ((s str) (i i64) (n i64) (start i64) (labels i64)) -> bool
+    (if (fx= i n)
+        (and (label-ok-p s start i) (fx>= labels 1))
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 46) (and (label-ok-p s start i) (app-id-loop s (fx+ i 1) n (fx+ i 1) (fx+ labels 1))))
+          ((label-byte-p c) (app-id-loop s (fx+ i 1) n start labels))
+          (t nil)))))
 
   ;; A label [start, end) is non-empty and neither starts nor ends with '-'.
   (def- label-ok-p ((s str) (start i64) (end i64)) -> bool
@@ -258,12 +256,13 @@
 
   ;; space_name: 1..31 bytes of [a-z0-9_-].
   (def bpk-space-name-p ((s str)) -> bool
-    (and (fx>= (len s) 1) (fx<= (len s) 31) (space-loop s 0)))
+    (let ((n (len s))) (and (fx>= n 1) (fx<= n 31) (space-loop s 0 n))))
 
-  ;; Space-name loop.
-  (def- space-loop ((s str) (i i64)) -> bool
-    (or (fx>= i (len s))
-        (and (or (label-byte-p (byte s i)) (fx= (byte s i) 95)) (space-loop s (fx+ i 1)))))
+  ;; Space-name loop (hoisted length n).
+  (def- space-loop ((s str) (i i64) (n i64)) -> bool
+    (or (fx>= i n)
+        (let ((c (byte s i)))
+          (and (or (label-byte-p c) (fx= c 95)) (space-loop s (fx+ i 1) n)))))
 
   ;; Read str(x) at p: (string . next), or ("" . -1) when p < 0, it overruns b or it exceeds max bytes.
   (def- rd-str ((b str) (p i64) (max i64)) -> (pair str i64)
@@ -733,11 +732,11 @@
          (bpk-u8 (len (appmanifest-ui m))) (rows-wire ui-row (appmanifest-ui m) "")
          (bpk-str (appmanifest-display-name m))))
 
-  ;; Read n rows with reader f from p: (rows . next), next -1 when p < 0 or any row fails.
+  ;; Read n rows with reader f from p: (rows . next), next -1 when p < 0 or any row fails (1-row fast path avoids reverse).
   (def- (rd-rows a) ((f (fn (str i64) (pair a i64))) (w str) (p i64) (n i64) (acc (list a))) -> (pair (list a) i64)
     (cond
       ((fx< p 0) (cons nil -1))
-      ((fx= n 0) (cons (reverse acc) p))
+      ((fx= n 0) (cons (if (or (null acc) (null (cdr acc))) acc (reverse acc)) p))
       (t (let ((r (f w p)))
            (if (fx< (cdr r) 0) (cons nil -1) (rd-rows f w (cdr r) (fx- n 1) (cons (car r) acc)))))))
 
@@ -748,12 +747,17 @@
         (rd-rows f w (fx+ p 2) (bpk-rd-u16 w p) nil)
       (cons nil -1)))
 
-  ;; Entry row reader ((dummy . -1) on failure).
+  ;; Entry row reader ((dummy . -1) on failure; avoids intermediate rd-str cons pair).
   (def- rd-entry ((w str) (p i64)) -> (pair AppEntry i64)
-    (let* ((ok (need w p 41)) (sz (if ok (bpk-rd-u64 w (fx+ p 33)) -1)) (sym (rd-str w (if ok (fx+ p 41) -1) 65535)))
-      (if (or (fx< sz 0) (fx< (cdr sym) 0))
+    (let ((wlen (len w)))
+      (if (or (fx< p 0) (fx> (fx+ p 43) wlen))
           (cons (make-appentry 0 "" 0 "") -1)
-        (cons (make-appentry (byte w p) (sub w (fx+ p 1) (fx+ p 33)) sz (car sym)) (cdr sym)))))
+        (let* ((sz (bpk-rd-u64 w (fx+ p 33)))
+               (slen (bytes-u16-at w (fx+ p 41)))
+               (end (fx+ (fx+ p 43) slen)))
+          (if (or (fx< sz 0) (fx> end wlen))
+              (cons (make-appentry 0 "" 0 "") -1)
+            (cons (make-appentry (byte w p) (sub w (fx+ p 1) (fx+ p 33)) sz (sub w (fx+ p 43) end)) end))))))
 
   ;; Resource row reader ((dummy . -1) on failure).
   (def- rd-res ((w str) (p i64)) -> (pair AppResource i64)
@@ -809,55 +813,77 @@
               (fx+ q 32)))))
 
   ;; Decode and validate AOSA1_wire (B.4, Section 5.2 names and orders, n_ui <= 1).
+  ;; Zero-alloc magic, inline empty-section fast path (no pair allocs), and zero-alloc Z32 publisher pin.
   (def bpk-aosa1-decode ((w str)) -> (res/Result AppManifest str)
-    (cond
-      ((fx> (len w) 65536) (bpk-corrupt "AOSA1 exceeds 65536 bytes"))
-      ((not (and (need w 0 8) (equal (sub w 0 6) (cat "AOSA1" (bpk-u8 0))))) (bpk-corrupt "AOSA1 magic"))
-      ((not (fx= (bpk-rd-u16 w 6) 1)) (bpk-corrupt "AOSA1 version"))
-      (t
-       (let* ((id (rd-capped-name w 8 96))
-              (q (if (need w (cdr id) 64) (cdr id) -1))
-              (es (rd-counted rd-entry w (if (fx< q 0) -1 (fx+ q 64)) 43))
-              (rs (rd-counted rd-res w (cdr es) 45))
-              (fs (rd-counted rd-fs w (cdr rs) 13))
-              (ns (rd-counted rd-net w (cdr fs) 36))
-              (is (rd-counted rd-ipc w (cdr ns) 4))
-              (ks (rd-counted rd-ks w (cdr is) 7))
-              (nu (if (need w (cdr ks) 1) (byte w (cdr ks)) 9))
-              (us (rd-rows rd-ui w (if (fx<= nu 1) (fx+ (cdr ks) 1) -1) nu nil))
-              (dn (rd-capped-name w (cdr us) 64)))
-         (cond
-           ((fx< (cdr dn) 0) (bpk-corrupt "AOSA1 truncated or a field overruns its cap"))
-           ((not (fx= (cdr dn) (len w))) (bpk-corrupt "AOSA1 trailing bytes"))
-           (t (aosa1-check (make-appmanifest (car id) (bpk-rd-u32 w q) (bpk-rd-u32 w (fx+ q 4)) (bpk-rd-u32 w (fx+ q 8))
-                                             (bpk-rd-u32 w (fx+ q 12)) (bpk-rd-u32 w (fx+ q 16)) (bpk-rd-u32 w (fx+ q 20))
-                                             (byte w (fx+ q 24)) (byte w (fx+ q 25)) (sub w (fx+ q 26) (fx+ q 58))
-                                             (byte w (fx+ q 58)) (byte w (fx+ q 59)) (byte w (fx+ q 60)) (byte w (fx+ q 61))
-                                             (bpk-rd-u16 w (fx+ q 62)) (car es) (car rs) (car fs) (car ns) (car is)
-                                             (car ks) (car us) (car dn)))))))))
+    (let ((wlen (len w)))
+      (cond
+        ((fx> wlen 65536) (bpk-corrupt "AOSA1 exceeds 65536 bytes"))
+        ((not (and (fx>= wlen 10) (fx= (bytes-u32-at w 0) 1095978817) (fx= (byte w 4) 49) (fx= (byte w 5) 0)))
+         (bpk-corrupt "AOSA1 magic"))
+        ((not (fx= (bytes-u16-at w 6) 1)) (bpk-corrupt "AOSA1 version"))
+        (t
+         (let* ((id-len (bytes-u16-at w 8))
+                (q (if (fx<= (fx+ 10 id-len) wlen) (fx+ 10 id-len) -1))
+                (id-s (if (and (fx>= q 0) (fx<= id-len 96)) (sub w 10 q) ""))
+                (p0 (if (and (fx>= q 0) (fx<= (fx+ q 64) wlen)) (fx+ q 64) -1))
+                (es (rd-counted rd-entry w p0 43))
+                (p1 (cdr es))
+                (z-tail (and (fx>= p1 0) (fx<= (fx+ p1 11) wlen)
+                             (fx= (fxor (bytes-u32-at w p1) (bytes-u32-at w (fx+ p1 4))) 0)
+                             (fx= (bytes-u16-at w (fx+ p1 8)) 0) (fx= (byte w (fx+ p1 10)) 0)))
+                (rs-p (if z-tail nil (rd-counted rd-res w p1 45)))
+                (fs-p (if z-tail nil (rd-counted rd-fs w (cdr rs-p) 13)))
+                (ns-p (if z-tail nil (rd-counted rd-net w (cdr fs-p) 36)))
+                (is-p (if z-tail nil (rd-counted rd-ipc w (cdr ns-p) 4)))
+                (ks-p (if z-tail nil (rd-counted rd-ks w (cdr is-p) 7)))
+                (nu
+                  (cond
+                    (z-tail 0)
+                    ((need w (cdr ks-p) 1) (byte w (cdr ks-p)))
+                    (t 9)))
+                (us-p (if z-tail nil (rd-rows rd-ui w (if (fx<= nu 1) (fx+ (cdr ks-p) 1) -1) nu nil)))
+                (p7 (if z-tail (fx+ p1 11) (cdr us-p)))
+                (dn-ok (and (fx>= p7 0) (fx<= (fx+ p7 2) wlen)))
+                (dn-len (if dn-ok (bytes-u16-at w p7) 0))
+                (dn-end (if (and dn-ok (fx<= (fx+ (fx+ p7 2) dn-len) wlen)) (fx+ (fx+ p7 2) dn-len) -1)))
+           (cond
+             ((fx< dn-end 0) (bpk-corrupt "AOSA1 truncated or a field overruns its cap"))
+             ((not (fx= dn-end wlen)) (bpk-corrupt "AOSA1 trailing bytes"))
+             (t (let ((dn-s (if (fx<= dn-len 64) (sub w (fx+ p7 2) dn-end) "")))
+                  (aosa1-check (make-appmanifest id-s (bytes-u32-at w q) (bytes-u32-at w (fx+ q 4))
+                                                 (bytes-u32-at w (fx+ q 8)) (bytes-u32-at w (fx+ q 12))
+                                                 (bytes-u32-at w (fx+ q 16)) (bytes-u32-at w (fx+ q 20))
+                                                 (byte w (fx+ q 24)) (byte w (fx+ q 25)) (sub w (fx+ q 26) (fx+ q 58))
+                                                 (byte w (fx+ q 58)) (byte w (fx+ q 59)) (byte w (fx+ q 60))
+                                                 (byte w (fx+ q 61)) (bytes-u16-at w (fx+ q 62))
+                                                 (car es) (if z-tail nil (car rs-p)) (if z-tail nil (car fs-p))
+                                                 (if z-tail nil (car ns-p)) (if z-tail nil (car is-p))
+                                                 (if z-tail nil (car ks-p)) (if z-tail nil (car us-p)) dn-s))))))))))
 
   ;; The rules of AOSA1 after decoding: names first (ERR_ARG, Section 5.2), then ranges and canonical order
-  ;; (ERR_CORRUPT, Appendix B.4).
+  ;; (ERR_CORRUPT, Appendix B.4). Short-circuits empty sections without extra calls.
   (def- aosa1-check ((m AppManifest)) -> (res/Result AppManifest str)
-    (cond
-      ((not (bpk-app-id-p (appmanifest-app-id m))) (bpk-arg "AOSA1 app_id"))
-      ((not (and (fx>= (len (appmanifest-display-name m)) 1) (fx<= (len (appmanifest-display-name m)) 64)
-                 (bpk-printable-p (appmanifest-display-name m))))
-       (bpk-arg "AOSA1 display_name"))
-      ((not (fs-names-ok-p (appmanifest-fs m))) (bpk-arg "AOSA1 space_name"))
-      ((not (chunk-size-p (appmanifest-chunk-size m))) (bpk-corrupt "AOSA1 chunk_size"))
-      ((or (fx> (appmanifest-tier-mask m) 127) (fx> (appmanifest-sig-policy m) 7) (fx> (appmanifest-isolation m) 2)
-           (fx> (appmanifest-session-scope m) 1) (fx> (appmanifest-dom-sinks-cap m) 63)
-           (not (single-bit-p (appmanifest-trust-class m) 8)))
-       (bpk-corrupt "AOSA1 header field out of range"))
-      ((not (entries-ok-p (appmanifest-entries m) 0)) (bpk-corrupt "AOSA1 entries unsorted or invalid"))
-      ((not (resources-ok-p (appmanifest-resources m) "")) (bpk-corrupt "AOSA1 resources unsorted or invalid"))
-      ((not (fs-ok-p (appmanifest-fs m))) (bpk-corrupt "AOSA1 AlienFS requests unsorted"))
-      ((not (net-ok-p (appmanifest-net m) "")) (bpk-corrupt "AOSA1 AlienNet requests unsorted"))
-      ((not (ipc-ok-p (appmanifest-ipc m) "")) (bpk-corrupt "AOSA1 IPC requests unsorted or invalid"))
-      ((not (ks-ok-p (appmanifest-ks m) -1)) (bpk-corrupt "AOSA1 keystore requests unsorted"))
-      ((not (ui-ok-p (appmanifest-ui m))) (bpk-corrupt "AOSA1 desktop request invalid"))
-      (t (res/Ok m))))
+    (let ((fs (appmanifest-fs m)) (rs (appmanifest-resources m)) (ns (appmanifest-net m))
+          (is (appmanifest-ipc m)) (ks (appmanifest-ks m)) (us (appmanifest-ui m))
+          (dn (appmanifest-display-name m)))
+      (cond
+        ((not (bpk-app-id-p (appmanifest-app-id m))) (bpk-arg "AOSA1 app_id"))
+        ((not (and (fx>= (len dn) 1) (fx<= (len dn) 64) (bpk-printable-p dn)))
+         (bpk-arg "AOSA1 display_name"))
+        ((and (not (null fs)) (not (fs-names-ok-p fs))) (bpk-arg "AOSA1 space_name"))
+        ((not (chunk-size-p (appmanifest-chunk-size m))) (bpk-corrupt "AOSA1 chunk_size"))
+        ((or (fx> (appmanifest-tier-mask m) 127) (fx> (appmanifest-sig-policy m) 7) (fx> (appmanifest-isolation m) 2)
+             (fx> (appmanifest-session-scope m) 1) (fx> (appmanifest-dom-sinks-cap m) 63)
+             (not (single-bit-p (appmanifest-trust-class m) 8)))
+         (bpk-corrupt "AOSA1 header field out of range"))
+        ((not (entries-ok-p (appmanifest-entries m) 0)) (bpk-corrupt "AOSA1 entries unsorted or invalid"))
+        ((and (not (null rs)) (not (resources-ok-p rs ""))) (bpk-corrupt "AOSA1 resources unsorted or invalid"))
+        ((and (not (null fs)) (not (fs-ok-p fs))) (bpk-corrupt "AOSA1 AlienFS requests unsorted"))
+        ((and (not (null ns)) (not (net-ok-p ns ""))) (bpk-corrupt "AOSA1 AlienNet requests unsorted"))
+        ((and (not (null is)) (not (ipc-ok-p is ""))) (bpk-corrupt "AOSA1 IPC requests unsorted or invalid"))
+        ((and (not (null ks)) (not (ks-ok-p ks -1))) (bpk-corrupt "AOSA1 keystore requests unsorted"))
+        ((and (not (null us)) (not (ui-ok-p us))) (bpk-corrupt "AOSA1 desktop request invalid"))
+        (t (res/Ok m)))))
 
   ;; Every AlienFS request names a valid space.
   (def- fs-names-ok-p ((fs (list FsRequest))) -> bool

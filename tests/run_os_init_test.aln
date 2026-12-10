@@ -2298,7 +2298,35 @@
          (cyc (ini/init-topo-order (list (funcall mk 3 (list 4)) (funcall mk 4 (list 3)))))
          ;; 64-service DAG must produce exact element-by-element ascending order 3..66
          (s64 (ini/init-topo-order (mk-m1-64-svcs 0 nil)))
-         (s64-ok (and (res/ok-p s64) (exact-seq-p (res/ok-val s64) 3 64))))
+         (s64-ok (and (res/ok-p s64) (exact-seq-p (res/ok-val s64) 3 64)))
+         ;; Sparse/64-bit fallback coverage (Wave M6):
+         ;; 1) span == 4096 (dense boundary) vs span == 4097 (sparse boundary)
+         (sp4096 (ini/init-topo-order (list (funcall mk 4105 (list 10)) (funcall mk 10 nil))))
+         (sp4097 (ini/init-topo-order (list (funcall mk 4106 (list 10)) (funcall mk 10 nil))))
+         ;; 2) High 64-bit dom_ids (> 2^26, up to 2^52-1 = 4503599627370495) with wide tie-break
+         (b40 1099511627776)
+         (b52 4503599627370495)
+         (hi64 (ini/init-topo-order
+                 (list (funcall mk b52 (list (fx+ b40 7) (fx+ b40 5)))
+                       (funcall mk (fx+ b40 7) (list (fx+ b40 3)))
+                       (funcall mk (fx+ b40 3) nil)
+                       (funcall mk (fx+ b40 5) (list (fx+ b40 3))))))
+         ;; 3) Zero & negative dom_ids force sparse fallback cleanly
+         (negd (ini/init-topo-order (list (funcall mk 0 (list -5)) (funcall mk -5 nil) (funcall mk 7 (list 0)))))
+         ;; 4) Dense-vs-sparse exact equivalence: shift wide 12-service graph by +2^40
+         (wide-sp (ini/init-topo-order
+                    (list (funcall mk (fx+ b40 24) nil) (funcall mk (fx+ b40 2) (list (fx+ b40 14)))
+                          (funcall mk (fx+ b40 18) nil) (funcall mk (fx+ b40 5) (list (fx+ b40 12)))
+                          (funcall mk (fx+ b40 14) nil) (funcall mk (fx+ b40 22) nil)
+                          (funcall mk (fx+ b40 6) (list (fx+ b40 10))) (funcall mk (fx+ b40 10) nil)
+                          (funcall mk (fx+ b40 20) nil) (funcall mk (fx+ b40 4) (list (fx+ b40 10)))
+                          (funcall mk (fx+ b40 16) nil) (funcall mk (fx+ b40 12) nil))))
+         (wide-sp-exp (list (fx+ b40 10) (fx+ b40 4) (fx+ b40 6) (fx+ b40 12) (fx+ b40 5) (fx+ b40 14)
+                            (fx+ b40 2) (fx+ b40 16) (fx+ b40 18) (fx+ b40 20) (fx+ b40 22) (fx+ b40 24)))
+         ;; 5) Duplicate requires, missing dep & cycle on sparse path
+         (sp-dupr (ini/init-topo-order (list (funcall mk (fx+ b40 5) (list (fx+ b40 3) (fx+ b40 3))) (funcall mk (fx+ b40 3) nil))))
+         (sp-mis (ini/init-topo-order (list (funcall mk (fx+ b40 3) (list (fx+ b40 99))))))
+         (sp-cyc (ini/init-topo-order (list (funcall mk (fx+ b40 3) (list (fx+ b40 4))) (funcall mk (fx+ b40 4) (list (fx+ b40 3)))))))
     (and (chk (and (res/ok-p emp) (null (res/ok-val emp))) "M1 Kahn empty graph" t)
          (chk (and (res/ok-p sng) (equal (res/ok-val sng) (list 42))) "M1 Kahn singleton graph" t)
          (chk (and (res/ok-p uns) (equal (res/ok-val uns) (list 3 5 7 10))) "M1 Kahn unsorted diamond tie-break" t)
@@ -2308,7 +2336,15 @@
          (chk (res/err-p mis) "M1 Kahn rejects missing requirement" t)
          (chk (res/err-p slf) "M1 Kahn rejects self-loop" t)
          (chk (res/err-p cyc) "M1 Kahn rejects 2-cycle" t)
-         (chk s64-ok "M1 Kahn 64-service DAG exact element-by-element order" t))))
+         (chk s64-ok "M1 Kahn 64-service DAG exact element-by-element order" t)
+         (chk (and (res/ok-p sp4096) (equal (res/ok-val sp4096) (list 10 4105))) "M6 Kahn span=4096 dense boundary" t)
+         (chk (and (res/ok-p sp4097) (equal (res/ok-val sp4097) (list 10 4106))) "M6 Kahn span=4097 sparse boundary" t)
+         (chk (and (res/ok-p hi64) (equal (res/ok-val hi64) (list (fx+ b40 3) (fx+ b40 5) (fx+ b40 7) b52))) "M6 Kahn 2^40..2^52-1 sparse dom_ids" t)
+         (chk (and (res/ok-p negd) (equal (res/ok-val negd) (list -5 0 7))) "M6 Kahn negative & zero dom_ids sparse path" t)
+         (chk (and (res/ok-p wide-sp) (equal (res/ok-val wide-sp) wide-sp-exp)) "M6 Kahn dense vs sparse +2^40 order equivalence" t)
+         (chk (and (res/ok-p sp-dupr) (equal (res/ok-val sp-dupr) (list (fx+ b40 3) (fx+ b40 5)))) "M6 Kahn sparse duplicate requires" t)
+         (chk (res/err-p sp-mis) "M6 Kahn sparse rejects missing requirement" t)
+         (chk (res/err-p sp-cyc) "M6 Kahn sparse rejects 2-cycle" t))))
 
 ;; Run all 25 bpk-5/M1 conformance & adversarial test groups.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
