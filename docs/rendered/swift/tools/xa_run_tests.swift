@@ -3157,6 +3157,18 @@ private func xrtWave1CoreJobs(_ repo: Any?, _ needCd: Any?, _ wd: Any?, _ selfEx
         ),
         xrtMkJob(
             "temp-cmd",
+            "p3-a64-static-quote",
+            "",
+            [
+                repo,
+                needCd,
+                "p3a64qs",
+                xrtAlnScript(repo, "tests/compiler/p3_a64_static_quote_test.aln", nil),
+                envS
+            ]
+        ),
+        xrtMkJob(
+            "temp-cmd",
             "w13b-layout-sites",
             "",
             [

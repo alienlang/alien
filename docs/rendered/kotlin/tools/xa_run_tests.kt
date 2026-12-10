@@ -3446,6 +3446,18 @@ private fun xrtWave1CoreJobs(repo: Any?, needCd: Any?, wd: Any?, selfExe: Any?, 
         ),
         xrtMkJob(
             "temp-cmd",
+            "p3-a64-static-quote",
+            "",
+            listOf(
+                repo,
+                needCd,
+                "p3a64qs",
+                xrtAlnScript(repo, "tests/compiler/p3_a64_static_quote_test.aln", null),
+                envS
+            )
+        ),
+        xrtMkJob(
+            "temp-cmd",
             "w13b-layout-sites",
             "",
             listOf(

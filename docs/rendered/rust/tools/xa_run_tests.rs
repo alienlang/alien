@@ -2996,6 +2996,13 @@ fn xrt_wave1_core_jobs(repo: Val, need_cd: Val, wd: Val, self_exe: Val, script_p
             xrt_aln_script(repo, "tests/compiler/p2b_native_diet_test.aln", None),
             env_s
         ]),
+        xrt_mk_job(sym("temp-cmd"), "p3-a64-static-quote", "", vec![
+            repo,
+            need_cd,
+            "p3a64qs",
+            xrt_aln_script(repo, "tests/compiler/p3_a64_static_quote_test.aln", None),
+            env_s
+        ]),
         xrt_mk_job(sym("temp-cmd"), "w13b-layout-sites", "", vec![
             repo,
             need_cd,

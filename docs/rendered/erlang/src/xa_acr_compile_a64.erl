@@ -1158,7 +1158,7 @@ xa_acr_a64_compile_user_loop(Funcs, FnLblMap, DataMap, Cmod, PreemptP, Target, S
                         xa_be_a64_cmod_reset_code(NewCmod),
                         PreemptP,
                         Target,
-                        xa_be_a64_stream_add_fn_ir(IrList, 0, Sst),
+                        xa_be_a64_stream_add_fn_ir(xa_be_a64_qs_guard_fn_ir(IrList, NewCmod, Cmod), 0, Sst),
                         xa_acr_a64_max_frame(Mf, IrList),
                         SvM
                     )

@@ -6083,8 +6083,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       return res;
     } else {
       const auto payload = al_tail(res);
-      const auto fn_ir = al_nth(int64_t{0}, payload);
       const auto cmod1 = al_nth(int64_t{1}, payload);
+      const auto fn_ir = xa_be_a64_qs_guard_fn_ir(al_nth(int64_t{0}, payload), cmod1, cmod);
       const auto sst1 = xa_be_a64_stream_add_fn_ir(fn_ir, int64_t{0}, sst);
       return xa_be_a64_compile_fns_packed_loop_nhr(
         al_tail(funcs),
@@ -6969,8 +6969,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       throw std::runtime_error(al_str(al_tail(res)));
     } else {
       const auto payload = al_tail(res);
-      const auto fn_ir = al_nth(int64_t{0}, payload);
       const auto new_mod = al_nth(int64_t{1}, payload);
+      const auto fn_ir = xa_be_a64_qs_guard_fn_ir(al_nth(int64_t{0}, payload), new_mod, mod);
       const auto nsst = xa_be_a64_stream_add_fn_ir(fn_ir, int64_t{0}, sst);
       return xa_be_a64_par_fused_chunk_loop(
         al_tail(hfuncs),

@@ -1898,6 +1898,8 @@
       (vec repo need-cd "p2bcsq" (xrt-aln-script repo "tests/compiler/p2b_compile_speed_quote_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p2b-native-diet" ""
       (vec repo need-cd "p2bdiet" (xrt-aln-script repo "tests/compiler/p2b_native_diet_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "p3-a64-static-quote" ""
+      (vec repo need-cd "p3a64qs" (xrt-aln-script repo "tests/compiler/p3_a64_static_quote_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "w13b-layout-sites" ""
       (vec repo need-cd "w13bsite" (xrt-aln-script repo "tests/compiler/w13b_layout_sites_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "w13b-mv-f64-abi" ""

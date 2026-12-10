@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 121 fns, 0 structs | 13 effectful]
+// [Alien pure view (js) | 122 fns, 0 structs | 13 effectful]
 // effects: sys-exec=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2073,14 +2073,22 @@ function xatPhase0InitPrefixBudget() {
 }
 
 /**
+ * True on host OS/arch combinations whose native ELF `_start` prints `ALLOC_BYTES=` under `--gc-stats`
+ * and whose compiler emits global static-quote DAG images.
+ */
+function xatPhase0InitPrefixHostP(sm) {
+  return (al_equal(sm, "Linux x86_64\n") || al_equal(sm, "Linux aarch64\n"));
+}
+
+/**
  * Phase 0 init-prefix gate: run the compiler's allocation-free `--gc-stats --call xa-qs-min-cells` and check its
  * ALLOC_BYTES against the budget. Returns the byte count, -1 where it does not apply (no compiler binary, or a host
- * other than Linux x86-64, whose compilers have no static quote images), or a failure string.
+ * outside Linux x86_64 / Linux aarch64), or a failure string.
  */
 /** @caps (!fs-ro !exec) */
 function xatPhase0InitPrefix(comp) {
   if (((!al_truthy(xatStatExists(comp))) ||
-    (!(al_equal(head(tail(sysExec(["uname", "-sm"], ""))), "Linux x86_64\n"))))) {
+    (!(al_truthy(xatPhase0InitPrefixHostP(head(tail(sysExec(["uname", "-sm"], ""))))))))) {
     return -1n;
   } else {
     const res = sysExec([comp, "--gc-stats", "--call", "xa-qs-min-cells"], "");
@@ -2325,7 +2333,7 @@ function xatRunPhase0(cfg) {
             print(
               ("  [PASS] Phase 0 (" + al_str(ms) + " ms): " + al_str(ndefs) + " defuns (" + al_str(al_len(assembled)) + " B), " + al_str(xatListLen(xatCompilerModules())) + "-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " + al_str(al_len(sibMap)) + " tool defuns (" + al_str(fcnt) + " tools/*.aln + tools/<subdir>/*.aln files), tests/regress headers OK, " + (
                 (ip < 0n)
-                  ? "init prefix skipped (Linux x86-64 compiler only), "
+                  ? "init prefix skipped (unsupported host), "
                   : ("init prefix " + al_str(ip) + " B <= " + al_str(xatPhase0InitPrefixBudget()) + " B, ")
               ) + (
                 al_truthy(xatStatExists(xatPathJoin(root, "tools/size_ratchet.sexp")))

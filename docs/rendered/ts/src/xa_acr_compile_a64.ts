@@ -995,7 +995,7 @@ function xaAcrA64CompileUserLoop(funcs: unknown, fnLblMap: unknown, dataMap: unk
           : null
       );
       xaAcrA64VerifyUserIr(fname, irList, jtblMap, preemptP);
-      return xaAcrA64CompileUserLoop(tail(funcs), fnLblMap, dataMap, xaBeA64CmodResetCode(newCmod), preemptP, target, xaBeA64StreamAddFnIr(irList, 0n, sst), xaAcrA64MaxFrame(mf, irList), svM);
+      return xaAcrA64CompileUserLoop(tail(funcs), fnLblMap, dataMap, xaBeA64CmodResetCode(newCmod), preemptP, target, xaBeA64StreamAddFnIr(xaBeA64QsGuardFnIr(irList, newCmod, cmod), 0n, sst), xaAcrA64MaxFrame(mf, irList), svM);
     }
   }
 }

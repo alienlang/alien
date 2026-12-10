@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 123 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 133 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -196,6 +196,30 @@ template <typename T> inline bool al_list_empty(const T& x) {
   else return al_is_null(x);
 }
 template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
+template <typename R, typename T> inline R al_narrow(T&& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_same_v<D, R>) return static_cast<T&&>(x);
+  else if constexpr (std::is_same_v<D, std::nullptr_t>) { (void)x; return R{}; }
+  else if constexpr (requires { typename R::value_type; std::declval<const R&>().has_value(); *std::declval<const R&>(); }) {
+    if constexpr (requires { x.is_null(); }) return x.is_null() ? R{} : R(al_narrow<typename R::value_type>(static_cast<T&&>(x)));
+    else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? R(al_narrow<typename R::value_type>(*x)) : R{};
+    else return R(al_narrow<typename R::value_type>(static_cast<T&&>(x)));
+  } else if constexpr (requires { x.template try_as<R>(); }) {
+    if (const auto* p = x.template try_as<R>()) return *p;
+    if constexpr (requires { R(static_cast<T&&>(x)); }) return R(static_cast<T&&>(x));
+    else return R{};
+  } else if constexpr (requires { R(static_cast<T&&>(x)); }) return R(static_cast<T&&>(x));
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_narrow<R>(*x) : R{};
+  else if constexpr (!std::is_pointer_v<D> && requires { static_cast<bool>(x); *x; }) return static_cast<bool>(x) ? al_narrow<R>(*x) : R{};
+  else if constexpr (!std::is_same_v<R, std::string> && !std::is_same_v<D, std::string> &&
+                     requires { typename R::value_type; std::declval<R&>().push_back(std::declval<typename R::value_type>()); } &&
+                     requires { x.begin(); x.end(); x.size(); }) {
+    R out;
+    if constexpr (requires { out.reserve(x.size()); }) out.reserve(x.size());
+    for (const auto& e : x) out.push_back(al_narrow<typename R::value_type>(e));
+    return out;
+  } else { (void)x; return R{}; }
+}
 template <typename A, typename F> inline AlVal al_and(const A& a, F&& b) { return al_truthy(a) ? AlVal(b()) : AlVal(nullptr); }
 template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   using R1 = std::decay_t<std::invoke_result_t<F1>>;
@@ -507,6 +531,11 @@ inline std::string al_string_downcase(std::string s) {
   for (char& c : s) { if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32); }
   return s;
 }
+template <typename C> inline std::string al_bytes_concat(const C& xs) {
+  if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {
+    std::string out; for (const auto& s : xs) out += al_str(s); return out;
+  } else { (void)xs; return {}; }
+}
 
 /// List of AArch64 register names, labels, or symbol strings.
 using XaBeA64StrList = std::vector<std::string>;
@@ -535,6 +564,7 @@ using XaBeA64Alist = std::vector<std::pair<K, V>>;
 [[nodiscard]] AlVal xa_be_a64_inst_word_g3(auto op, auto a1, auto a2, auto a3, auto a4);
 [[nodiscard]] AlVal xa_be_a64_inst_word_pq(auto op, auto a1, auto a2, auto a3, auto a4);
 [[nodiscard]] AlVal xa_be_a64_encode_bitmask(auto val);
+[[nodiscard]] AlVal xa_be_a64_init_program_qs(auto cmod, auto sq, auto top_fn, auto fn_lbl_map);
 
 /// Check whether a signed integer fits in Alien's 61-bit tagged fixnum range
 /// ([-2^60, 2^60 - 1]) so immediate constants avoid heap bigint boxing.
@@ -3215,6 +3245,8 @@ template <typename A = AlVal>
     }
   } else if (al_equal(xar_case_k, al_sym("adr-lbl")) || al_equal(xar_case_k, al_sym("adr-lbl-add")) || al_equal(xar_case_k, al_sym("adr-ldr-x")) || al_equal(xar_case_k, al_sym("adr-str-x")) || al_equal(xar_case_k, al_sym("adrp-lbl")) || al_equal(xar_case_k, al_sym("adrp-add-lbl")) || al_equal(xar_case_k, al_sym("adrp-ldr-lbl")) || al_equal(xar_case_k, al_sym("adrp-str-lbl")) || al_equal(xar_case_k, al_sym("adr-ldr-w")) || al_equal(xar_case_k, al_sym("adr-ldr-h")) || al_equal(xar_case_k, al_sym("adr-ldr-b")) || al_equal(xar_case_k, al_sym("adr-str-w")) || al_equal(xar_case_k, al_sym("adr-str-h")) || al_equal(xar_case_k, al_sym("adr-str-b")) || al_equal(xar_case_k, al_sym("bcond-far")) || al_equal(xar_case_k, al_sym("cbz-far")) || al_equal(xar_case_k, al_sym("cbnz-far")) || al_equal(xar_case_k, al_sym("tbz-far")) || al_equal(xar_case_k, al_sym("tbnz-far"))) {
     return int64_t{8};
+  } else if (al_equal(xar_case_k, al_sym("qs-chk"))) {
+    return int64_t{12};
   } else {
     return int64_t{4};
   }
@@ -4343,14 +4375,319 @@ template <typename A = AlVal>
   }
 }
 
+/// Build a map of static quote IDs from `(qid . datum)` list `sq` for O(1) filtering.
+// local
+[[nodiscard]] AlVal xa_be_a64_qs_qid_set(auto sq, auto m) {
+  if (al_is_null(sq)) {
+    return m;
+  } else {
+    return xa_be_a64_qs_qid_set(al_tail(sq), al_put(m, al_head(al_head(sq)), true));
+  }
+}
+
+/// Append one field unpack of AArch64 `xa_qs_fix` onto reversed IR `acc`: load u32 `[x7+src-off]`,
+/// decode tag 1 (DAG cell), 2 (source slot deref), 4 (static string), or sign-extended small fixnum / nil (7),
+/// and store the 64-bit value at `[x2+dst-off]`.
+// local
+[[nodiscard]] AlVal xa_be_a64_qs_fix_field_ir(auto src_off, auto dst_off, auto sfx, auto acc) {
+  const auto la = al_cat(".Lxa_qs_fa", sfx);
+  const auto lb = al_cat(".Lxa_qs_fb", sfx);
+  const auto lc = al_cat(".Lxa_qs_fc", sfx);
+  const auto le = al_cat(".Lxa_qs_fe", sfx);
+  return xa_rev_prepend(
+    al_list(
+      al_list(al_sym("ldr-w"), int64_t{0}, int64_t{7}, src_off),
+      al_list(al_sym("and-bm"), int64_t{9}, int64_t{0}, int64_t{0}, int64_t{2}),
+      al_list(al_sym("cmp-i"), int64_t{9}, int64_t{1}),
+      al_list(al_sym("bcond"), "ne", la),
+      al_list(al_sym("ubfm"), int64_t{0}, int64_t{0}, int64_t{3}, int64_t{63}),
+      al_list(al_sym("add-r-lsl"), int64_t{0}, int64_t{0}, int64_t{0}, int64_t{1}),
+      al_list(al_sym("add-r-lsl"), int64_t{0}, int64_t{6}, int64_t{0}, int64_t{3}),
+      al_list(al_sym("add-i"), int64_t{0}, int64_t{0}, int64_t{1}),
+      al_list(al_sym("b"), le),
+      al_list(al_sym("lbl"), la),
+      al_list(al_sym("cmp-i"), int64_t{9}, int64_t{2}),
+      al_list(al_sym("bcond"), "ne", lb),
+      al_list(al_sym("ubfm"), int64_t{0}, int64_t{0}, int64_t{3}, int64_t{63}),
+      al_list(al_sym("ldr-rx"), int64_t{0}, int64_t{8}, int64_t{0}, int64_t{1}),
+      al_list(al_sym("ldr-x"), int64_t{0}, int64_t{0}, int64_t{0}),
+      al_list(al_sym("b"), le),
+      al_list(al_sym("lbl"), lb),
+      al_list(al_sym("cmp-i"), int64_t{9}, int64_t{4}),
+      al_list(al_sym("bcond"), "ne", lc),
+      al_list(al_sym("ubfm"), int64_t{0}, int64_t{0}, int64_t{3}, int64_t{63}),
+      al_list(al_sym("ldr-rx"), int64_t{0}, int64_t{8}, int64_t{0}, int64_t{1}),
+      al_list(al_sym("add-i"), int64_t{0}, int64_t{0}, int64_t{2}),
+      al_list(al_sym("b"), le),
+      al_list(al_sym("lbl"), lc),
+      al_list(al_sym("sbfm"), int64_t{0}, int64_t{0}, int64_t{0}, int64_t{31}),
+      al_list(al_sym("lbl"), le),
+      al_list(al_sym("str-x"), int64_t{0}, int64_t{2}, dst_off)
+    ),
+    acc
+  );
+}
+
+/// Self-contained AArch64 `xa_qs_chk` / `xa_qs_fix` routines (forward IR). Fast path uses acquire `ldar` on
+/// `[xa_qs_state]` without touching NZCV; slow path preserves x0..x10, x16..x17, x29..x30, and NZCV, takes the
+/// ARMv8.0 LL/SC spin lock at `[xa_qs_state+8]`, unpacks `xqp_all` into `.bss` `xa_qs_cells`, fills every `xq_*`
+/// root slot, and publishes `[xa_qs_state] = 1` with release `stlr`.
+[[nodiscard]] AlVal xa_be_a64_qs_routines_ir() {
+  [[maybe_unused]] const auto _x_th_1 = nullptr;
+  [[maybe_unused]] const auto _x_th_2 = xa_rev_prepend(
+    al_list(
+      al_list(al_sym("lbl"), "xa_qs_chk"),
+      al_list(al_sym("stp-pre"), int64_t{16}, int64_t{17}, int64_t{31}, int64_t{-2}),
+      al_list(al_sym("adr-lbl"), int64_t{16}, "xa_qs_state"),
+      al_list(al_sym("ldar-x"), int64_t{17}, int64_t{16}),
+      al_list(al_sym("cbz"), int64_t{17}, ".Lxa_qs_slow"),
+      al_list(al_sym("ldp-post"), int64_t{16}, int64_t{17}, int64_t{31}, int64_t{2}),
+      al_list(al_sym("ret")),
+      al_list(al_sym("lbl"), ".Lxa_qs_slow"),
+      al_list(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{112}),
+      al_list(al_sym("stp-off"), int64_t{0}, int64_t{1}, int64_t{31}, int64_t{0}),
+      al_list(al_sym("stp-off"), int64_t{2}, int64_t{3}, int64_t{31}, int64_t{2}),
+      al_list(al_sym("stp-off"), int64_t{4}, int64_t{5}, int64_t{31}, int64_t{4}),
+      al_list(al_sym("stp-off"), int64_t{6}, int64_t{7}, int64_t{31}, int64_t{6}),
+      al_list(al_sym("stp-off"), int64_t{8}, int64_t{9}, int64_t{31}, int64_t{8}),
+      al_list(al_sym("mrs-sysreg"), int64_t{17}, int64_t{23056}),
+      al_list(al_sym("stp-off"), int64_t{10}, int64_t{17}, int64_t{31}, int64_t{10}),
+      al_list(al_sym("stp-off"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{12}),
+      al_list(al_sym("mov-rr"), int64_t{3}, int64_t{16}),
+      al_list(al_sym("add-i"), int64_t{4}, int64_t{3}, int64_t{8}),
+      al_list(al_sym("movz"), int64_t{5}, int64_t{1}, int64_t{0}),
+      al_list(al_sym("lbl"), ".Lxa_qs_retry"),
+      al_list(al_sym("ldar-x"), int64_t{0}, int64_t{3}),
+      al_list(al_sym("cbnz"), int64_t{0}, ".Lxa_qs_out"),
+      al_list(al_sym("ldaxr-x"), int64_t{0}, int64_t{4}),
+      al_list(al_sym("cbnz"), int64_t{0}, ".Lxa_qs_spin"),
+      al_list(al_sym("stlxr-x"), int64_t{1}, int64_t{5}, int64_t{4}),
+      al_list(al_sym("cbnz"), int64_t{1}, ".Lxa_qs_spin"),
+      al_list(al_sym("ldar-x"), int64_t{0}, int64_t{3}),
+      al_list(al_sym("cbnz"), int64_t{0}, ".Lxa_qs_unlock"),
+      al_list(al_sym("bl"), "xa_qs_fix"),
+      al_list(al_sym("stlr-x"), int64_t{5}, int64_t{3}),
+      al_list(al_sym("lbl"), ".Lxa_qs_unlock"),
+      al_list(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+      al_list(al_sym("stlr-x"), int64_t{0}, int64_t{4}),
+      al_list(al_sym("b"), ".Lxa_qs_out"),
+      al_list(al_sym("lbl"), ".Lxa_qs_spin"),
+      al_list(al_sym("clrex")),
+      al_list(al_sym("yield")),
+      al_list(al_sym("b"), ".Lxa_qs_retry"),
+      al_list(al_sym("lbl"), ".Lxa_qs_out"),
+      al_list(al_sym("ldp-off"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{12}),
+      al_list(al_sym("ldp-off"), int64_t{10}, int64_t{17}, int64_t{31}, int64_t{10}),
+      al_list(al_sym("msr-sysreg"), int64_t{17}, int64_t{23056}),
+      al_list(al_sym("ldp-off"), int64_t{8}, int64_t{9}, int64_t{31}, int64_t{8}),
+      al_list(al_sym("ldp-off"), int64_t{6}, int64_t{7}, int64_t{31}, int64_t{6}),
+      al_list(al_sym("ldp-off"), int64_t{4}, int64_t{5}, int64_t{31}, int64_t{4}),
+      al_list(al_sym("ldp-off"), int64_t{2}, int64_t{3}, int64_t{31}, int64_t{2}),
+      al_list(al_sym("ldp-off"), int64_t{0}, int64_t{1}, int64_t{31}, int64_t{0}),
+      al_list(al_sym("add-i"), int64_t{31}, int64_t{31}, int64_t{112}),
+      al_list(al_sym("ldp-post"), int64_t{16}, int64_t{17}, int64_t{31}, int64_t{2}),
+      al_list(al_sym("ret")),
+      al_list(al_sym("lbl"), "xa_qs_fix"),
+      al_list(al_sym("adr-lbl"), int64_t{6}, "xa_qs_cells"),
+      al_list(al_sym("mov-rr"), int64_t{2}, int64_t{6}),
+      al_list(al_sym("adr-lbl"), int64_t{7}, "xqp_all"),
+      al_list(al_sym("ldr-x"), int64_t{1}, int64_t{3}, int64_t{24}),
+      al_list(al_sym("adr-lbl"), int64_t{8}, "xa_qs_src"),
+      al_list(al_sym("movz"), int64_t{10}, int64_t{6152}, int64_t{0}),
+      al_list(al_sym("lbl"), ".Lxa_qs_cell"),
+      al_list(al_sym("cbz"), int64_t{1}, ".Lxa_qs_roots"),
+      al_list(al_sym("str-x"), int64_t{10}, int64_t{2}, int64_t{0})
+    ),
+    _x_th_1
+  );
+  [[maybe_unused]] const auto _x_th_3 = xa_be_a64_qs_fix_field_ir(int64_t{0}, int64_t{8}, "a", _x_th_2);
+  [[maybe_unused]] const auto _x_th_4 = xa_be_a64_qs_fix_field_ir(int64_t{4}, int64_t{16}, "d", _x_th_3);
+  [[maybe_unused]] const auto _x_th_5 = xa_rev_prepend(
+    al_list(
+      al_list(al_sym("add-i"), int64_t{7}, int64_t{7}, int64_t{8}),
+      al_list(al_sym("add-i"), int64_t{2}, int64_t{2}, int64_t{24}),
+      al_list(al_sym("sub-i"), int64_t{1}, int64_t{1}, int64_t{1}),
+      al_list(al_sym("b"), ".Lxa_qs_cell"),
+      al_list(al_sym("lbl"), ".Lxa_qs_roots"),
+      al_list(al_sym("adr-lbl"), int64_t{7}, "xa_qs_roots"),
+      al_list(al_sym("ldr-x"), int64_t{1}, int64_t{3}, int64_t{32}),
+      al_list(al_sym("lbl"), ".Lxa_qs_rloop"),
+      al_list(al_sym("cbz"), int64_t{1}, ".Lxa_qs_done"),
+      al_list(al_sym("ldr-x"), int64_t{0}, int64_t{7}, int64_t{0}),
+      al_list(al_sym("add-r"), int64_t{0}, int64_t{0}, int64_t{6}),
+      al_list(al_sym("ldr-x"), int64_t{9}, int64_t{7}, int64_t{8}),
+      al_list(al_sym("str-x"), int64_t{0}, int64_t{9}, int64_t{0}),
+      al_list(al_sym("add-i"), int64_t{7}, int64_t{7}, int64_t{16}),
+      al_list(al_sym("sub-i"), int64_t{1}, int64_t{1}, int64_t{1}),
+      al_list(al_sym("b"), ".Lxa_qs_rloop"),
+      al_list(al_sym("lbl"), ".Lxa_qs_done"),
+      al_list(al_sym("ret"))
+    ),
+    _x_th_4
+  );
+  return al_reverse(_x_th_5);
+}
+
+/// Collect the set of static quote slot labels (`xq_<qid>`) listed in `xa_qs_roots` of AArch64 `data-forms`.
+[[nodiscard]] AlVal xa_be_a64_qs_roots_set(auto data_forms, auto in_roots, auto m) {
+  if (al_is_null(data_forms)) {
+    return m;
+  } else {
+    const auto f = al_head(data_forms);
+    const auto op = al_if(al_is_pair(f), [&]() { return al_head(f); }, [&]() { return nullptr; });
+    if (al_eq(op, al_sym("lbl"))) {
+      const auto nm = al_nth(int64_t{1}, f);
+      if (al_equal(nm, "xa_qs_roots")) {
+        return xa_be_a64_qs_roots_set(al_tail(data_forms), true, m);
+      } else if (al_truthy(in_roots)) {
+        return m;
+      } else {
+        return xa_be_a64_qs_roots_set(al_tail(data_forms), nullptr, m);
+      }
+    } else if (al_truthy(in_roots) &&
+      (al_eq(op, al_sym("addr")) || al_eq(op, al_sym("u64-lbl"))) &&
+      al_is_str(al_nth(int64_t{1}, f))) {
+      return xa_be_a64_qs_roots_set(
+        al_tail(data_forms),
+        true,
+        al_put(m, al_nth(int64_t{1}, f), true)
+      );
+    } else {
+      return xa_be_a64_qs_roots_set(al_tail(data_forms), in_roots, m);
+    }
+  }
+}
+
+/// Shift `(label . offset)` BSS pairs by `base`, prepending onto `acc`.
+[[nodiscard]] AlVal xa_be_a64_qs_shift_bss_pairs(auto pairs, auto base, auto acc) {
+  if (al_is_null(pairs)) {
+    return acc;
+  } else {
+    const auto p = al_head(pairs);
+    return xa_be_a64_qs_shift_bss_pairs(
+      al_tail(pairs),
+      base,
+      al_cons(al_cons(al_head(p), al_fx_add(base, al_tail(p))), acc)
+    );
+  }
+}
+
+/// True when any string operand in `ops` is a static quote slot in `qs-set`.
+// local
+[[nodiscard]] AlVal xa_be_a64_qs_ops_in_set_p(auto ops, auto qs_set) {
+  if (!al_is_pair(ops)) {
+    return nullptr;
+  } else if (al_is_str(al_head(ops)) && al_has(qs_set, al_head(ops))) {
+    return true;
+  } else {
+    return xa_be_a64_qs_ops_in_set_p(al_tail(ops), qs_set);
+  }
+}
+
+/// Guard every `(adr-ldr-x reg lbl)` targeting a static quote slot in `qs-set` with a register/flag-preserving
+/// `stp x29, x30; bl xa_qs_chk; ldp x29, x30` prefix for relocatable object bundles; fail closed on other refs.
+// local
+[[nodiscard]] AlVal xa_be_a64_qs_rewrite_obj_code(auto forms, auto qs_set, auto acc) {
+  if (al_is_null(forms)) {
+    return al_reverse(acc);
+  } else {
+    const auto f = al_head(forms);
+    if (al_is_pair(f) &&
+      al_eq(al_head(f), al_sym("adr-ldr-x")) &&
+      al_has(qs_set, al_nth(int64_t{2}, f))) {
+      return xa_be_a64_qs_rewrite_obj_code(
+        al_tail(forms),
+        qs_set,
+        al_cons(f, al_cons(al_list(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}), al_cons(al_list(al_sym("bl"), "xa_qs_chk"), al_cons(al_list(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}), acc))))
+      );
+    } else if (al_is_pair(f) &&
+      (!(al_eq(al_head(f), al_sym("lbl")))) &&
+      al_truthy(xa_be_a64_qs_ops_in_set_p(al_tail(f), qs_set))) {
+      throw std::runtime_error(al_str(al_cat("xa-be-a64-qs-rewrite-obj-code: unguarded static quote op: ", al_str(al_head(f)))));
+    } else {
+      return xa_be_a64_qs_rewrite_obj_code(al_tail(forms), qs_set, al_cons(f, acc));
+    }
+  }
+}
+
+/// Synthesize module init IR under `initlbl` building all quotes eagerly (used by XAO, JIT, and sandbox builds).
+[[nodiscard]] AlVal xa_be_a64_init_program_ir_as(auto initlbl, auto allowskip, auto cmod, auto top_fn, auto fn_lbl_map) {
+  return xa_be_a64_init_program_core(
+    initlbl,
+    allowskip,
+    cmod,
+    al_reverse(xa_cmod_xcmquos(cmod)),
+    top_fn,
+    fn_lbl_map
+  );
+}
+
+/// Dispatch `xa_init_program` to the lazy global static-quote DAG builder when non-sandbox static quotes exist.
+[[nodiscard]] AlVal xa_be_a64_init_program_qs_dispatch(auto cmod, auto top_fn, auto fn_lbl_map) {
+  const auto sq = al_if(al_truthy(xa_cmod_sandbox_p(cmod)), [&]() { return nullptr; }, [&]() { return xa_qs_static_quos(al_reverse(xa_cmod_xcmquos(cmod)), nullptr); });
+  if (al_is_null(sq)) {
+    return xa_be_a64_init_program_ir_as("xa_init_program", true, cmod, top_fn, fn_lbl_map);
+  } else {
+    return xa_be_a64_init_program_qs(cmod, sq, top_fn, fn_lbl_map);
+  }
+}
+
+/// Build `xa_init_program` plus lazy global-DAG static quote data (`xqp_all`, `.bss` `xa_qs_cells`) and AArch64
+/// unpack routines (`xa_qs_chk`, `xa_qs_fix`), keeping only eager quotes in `xa_init_program`.
+[[nodiscard]] AlVal xa_be_a64_init_program_qs(auto cmod, auto sq, auto top_fn, auto fn_lbl_map) {
+  const auto st0 = std::vector<AlVal>{
+    cmod,
+    AlMap{},
+    nullptr,
+    int64_t{0},
+    AlMap{},
+    nullptr,
+    int64_t{0},
+    AlMap{},
+    AlMap{},
+    nullptr,
+    int64_t{0},
+  };
+  const auto ir = xa_qs_images_loop(sq, nullptr, st0);
+  const auto st1 = al_at_c<1>(ir);
+  const auto qmod1 = al_at_c<0>(st1);
+  const auto ncells = al_at_c<10>(st1);
+  const auto packed = al_bytes_concat(al_reverse(al_at_c<9>(st1)));
+  const auto eager = xa_qs_eager_quos(
+    al_reverse(xa_cmod_xcmquos(qmod1)),
+    xa_be_a64_qs_qid_set(sq, AlMap{}),
+    nullptr
+  );
+  const auto ipr = xa_be_a64_init_program_core("xa_init_program", true, qmod1, eager, top_fn, fn_lbl_map);
+  const auto mod1 = al_head(ipr);
+  const auto qs_data = xa_qs_data(
+    al_at_c<0>(ir),
+    al_at_c<5>(st1),
+    al_reverse(al_at_c<2>(st1)),
+    packed,
+    ncells,
+    mod1
+  );
+  const auto mod2 = xa_be_a64_cmod_set_data(mod1, xa_rev_prepend(qs_data, xa_cmod_xcmdata(mod1)));
+  return al_cons(mod2, xa_append_fast(al_tail(ipr), xa_be_a64_qs_routines_ir()));
+}
+
 /// Collect relocatable AArch64 code/data/bss forms into a unified ObjBundle feeding both ELF64 and Mach-O emitters.
-[[nodiscard]] AlVal xa_be_a64_emit_obj_bundle(auto code_forms, auto data_forms, auto bss_size, auto global_defs, auto ext_syms, auto tgt_desc, auto opts) {
+[[nodiscard]] AlVal xa_be_a64_emit_obj_bundle(auto code_forms0, auto data_forms0, auto bss_size0, auto global_defs, auto ext_syms, auto tgt_desc, auto opts) {
+  const auto dsplit = xa_rt_bss_split(data_forms0, al_sym("lbl"), al_sym("zeros"));
+  const auto data_forms = al_head(dsplit);
+  const auto ubss_sz = al_head(al_tail(dsplit));
+  const auto ubss_base = al_if((ubss_sz > int64_t{0}), [&]() { return xa_be_a64_align_up(al_narrow<int64_t>(bss_size0), int64_t{16}); }, [&]() { return bss_size0; });
+  const auto bss_size = al_fx_add(ubss_base, ubss_sz);
+  const auto qs_set = xa_be_a64_qs_roots_set(data_forms, nullptr, AlMap{});
+  const auto code_forms = al_if((al_len(qs_set) > int64_t{0}), [&]() { return xa_be_a64_qs_rewrite_obj_code(code_forms0, qs_set, nullptr); }, [&]() { return code_forms0; });
   const auto cinfo = xa_be_a64_layout_code_fixpoint(code_forms, int64_t{0}, int64_t{0});
   const auto text_lbls = al_nth(int64_t{1}, cinfo);
   const auto wcode = al_nth(int64_t{2}, cinfo);
   const auto dlay = xa_be_a64_layout_loop(data_forms, int64_t{0}, int64_t{0}, nullptr, AlMap{});
   const auto data_lbls = al_tail(dlay);
-  const auto extra_bss = xa_be_a64_obj_opt(opts, al_sym("bss-lbls"), nullptr);
+  const auto extra_bss0 = xa_be_a64_obj_opt(opts, al_sym("bss-lbls"), nullptr);
+  const auto extra_bss = al_if((ubss_sz > int64_t{0}), [&]() { return xa_be_a64_qs_shift_bss_pairs(al_tail(al_tail(dsplit)), ubss_base, extra_bss0); }, [&]() { return extra_bss0; });
   const auto bss_pairs = al_cons(al_cons("xa_bss_base", int64_t{0}), extra_bss);
   const auto bss_lbls = xa_be_a64_obj_bss_map(bss_pairs, AlMap{});
   const auto ext_set0 = xa_be_a64_obj_ext_set(ext_syms, AlMap{});
