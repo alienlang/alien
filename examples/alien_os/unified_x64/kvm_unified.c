@@ -60,6 +60,7 @@ typedef struct {
     const char *floor_file, *capstone_test;
     const char *tpm_file, *tpm_seed;
     int inject_tpm_timeout, inject_tpm_tamper, inject_tpm_dirsync_fail, inject_tpm_stall_ms;
+    int afs_sector_model;
     InpEv inp_evs[MAX_INP_EVENTS];
     int inp_ev_cnt;
 } Opts;
@@ -272,6 +273,20 @@ static uint64_t capstone_test_id(const char *name) {
     if (!strcmp(name, "neg9")) return 109;
     if (!strcmp(name, "neg9_smp")) return 191;
     if (!strcmp(name, "bench_b3")) return 192;
+    if (!strcmp(name, "afs_ops")) return 193;
+    if (!strcmp(name, "afs_cut")) return 194;
+    if (!strcmp(name, "afs_compact")) return 195;
+    if (!strcmp(name, "afs_reboot")) return 196;
+    if (!strcmp(name, "afs_sector")) return 197;
+    if (!strcmp(name, "afs_sector2")) return 198;
+    if (!strcmp(name, "afs_auth")) return 199;
+    if (!strcmp(name, "afs_picker")) return 200;
+    if (!strcmp(name, "afs_picker_live")) return 207;
+    if (!strcmp(name, "afs_pcut_a")) return 208;
+    if (!strcmp(name, "afs_pcut_b")) return 209;
+    if (!strcmp(name, "afs_pcut_rec")) return 210;
+    if (!strcmp(name, "afs_pcut_verify")) return 211;
+    if (!strcmp(name, "afs_cut1_smp")) return 212;
     if (!strcmp(name, "neg10a_spike")) return 201;
     if (!strcmp(name, "neg10a_crb")) return 202;
     if (!strcmp(name, "neg10a_pcr12")) return 203;
@@ -565,6 +580,52 @@ static int com1_io(uint16_t port, int out, uint8_t *data, uint32_t size, uint32_
     return eof ? -1 : 0;
 }
 
+/* ---- Test-only AlienFS volatile/durable 512 B sector model (--afs-sector-model, --capstone-test only) ----
+ * Every Region-3 write keeps the pre-image of its block until the next completed flush; a second write submitted
+ * before that flush is counted as a frontier violation. A guest OUT of (0x100 | mask) to G_AFS_CUT_PORT models a
+ * power cut of the single unflushed block: sectors whose mask bit is clear revert to their pre-image (arbitrary
+ * durability subset of atomic 512 B sectors), the flushed prefix stays, and the frontier becomes empty. An IN returns
+ * the violation count. */
+#define G_AFS_CUT_PORT 0x5f0
+static pthread_mutex_t afs_cut_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t afs_cut_pre[4096];
+static uint64_t afs_cut_off, afs_cut_len;
+static int afs_cut_pending;
+static uint32_t afs_cut_violations, afs_cut_applied;
+
+static void afs_cut_note_write(int fd, uint64_t off, uint64_t len) {
+    pthread_mutex_lock(&afs_cut_lock);
+    if (afs_cut_pending) ++afs_cut_violations;
+    if (len <= sizeof afs_cut_pre && pread(fd, afs_cut_pre, (size_t)len, (off_t)off) == (ssize_t)len) {
+        afs_cut_off = off;
+        afs_cut_len = len;
+        afs_cut_pending = 1;
+    } else {
+        ++afs_cut_violations;
+    }
+    pthread_mutex_unlock(&afs_cut_lock);
+}
+
+static void afs_cut_note_flush(void) {
+    pthread_mutex_lock(&afs_cut_lock);
+    afs_cut_pending = 0;
+    pthread_mutex_unlock(&afs_cut_lock);
+}
+
+static void afs_cut_apply(int fd, uint32_t mask) {
+    pthread_mutex_lock(&afs_cut_lock);
+    if (afs_cut_pending) {
+        for (uint64_t s = 0; s * 512u < afs_cut_len; ++s)
+            if (!(mask & (1u << s)) &&
+                pwrite(fd, afs_cut_pre + s * 512u, 512, (off_t)(afs_cut_off + s * 512u)) != 512)
+                ++afs_cut_violations;
+        if (fdatasync(fd) != 0) ++afs_cut_violations;
+        afs_cut_pending = 0;
+        ++afs_cut_applied;
+    }
+    pthread_mutex_unlock(&afs_cut_lock);
+}
+
 /* ---- Block device: private host staging buffers + unlocked disk I/O + VIRTIO_BLK_T_FLUSH ---- */
 static void blk_reset(Vdev *v) {
     Blk *b = (Blk *)v;
@@ -651,13 +712,17 @@ static void blk_exec_one_locked(BlkReq *req) {
         st = 1;
     } else if (req->type == 0 || req->type == 1) {
         uint64_t off = req->sector * 512ull;
-        if (req->sector > blk.sectors || req->total > blk.sectors * 512ull - off) st = 1;
+        int in_range = req->sector <= blk.sectors && req->total <= blk.sectors * 512ull - off;
+        if (in_range && req->type == 1 && opt.afs_sector_model && req->sector >= 8208ull)
+            afs_cut_note_write(blk.fd, off, req->total);
+        if (!in_range) st = 1;
         else if ((req->type == 0 ? pread(blk.fd, req->buf, (size_t)req->total, (off_t)off)
                                  : pwrite(blk.fd, req->buf, (size_t)req->total, (off_t)off)) !=
                  (ssize_t)req->total)
             st = 1;
     } else if (req->type == VIRTIO_BLK_T_FLUSH) {
         if (fdatasync(blk.fd) != 0) st = 1;
+        if (opt.afs_sector_model && st == 0) afs_cut_note_flush();
     } else {
         st = 2;
     }
@@ -1620,6 +1685,19 @@ static int handle_io(int i) {
         else vm_finish(1, v == G_SHUTDOWN_NMI ? "guest halted on NMI" : "guest reported failure");
         return 0;
     }
+    if (opt.afs_sector_model && port == G_AFS_CUT_PORT && count == 1) {
+        if (out && size == 2) {
+            uint16_t v;
+            memcpy(&v, data, 2);
+            if (v & 0x100u) afs_cut_apply(blk.fd, v & 0xffu);
+        } else if (!out && size == 4) {
+            pthread_mutex_lock(&afs_cut_lock);
+            uint32_t r = afs_cut_violations | (afs_cut_applied << 16);
+            pthread_mutex_unlock(&afs_cut_lock);
+            memcpy(data, &r, 4);
+        }
+        return 0;
+    }
     if (port >= 0x3f8 && port <= 0x3ff) {
         if (com1_io(port, out, data, size, count) != 0) vm_finish(1, "script ended while the guest waited for input");
         return 0;
@@ -2006,7 +2084,7 @@ static void usage(void) {
             "       [--inject-blk-stall-ms MS] [--inject-stale-blk-worker]\n"
             "       [--inject-gpu-stall-ms MS] [--inject-inp-overflow]\n"
             "       [--tpm-file PATH] [--tpm-seed HEX64] [--inject-tpm-timeout] [--inject-tpm-tamper]\n"
-            "       [--inject-tpm-dirsync-fail] [--inject-tpm-stall-ms MS]\n");
+            "       [--inject-tpm-dirsync-fail] [--inject-tpm-stall-ms MS] [--afs-sector-model]\n");
     exit(2);
 }
 static int parse_hex32(const char *s, uint8_t out[32]) {
@@ -2066,6 +2144,7 @@ static void parse_args(int argc, char **argv) {
         else if (!strcmp(a, "--inject-pq-reject")) opt.capstone_test = "v21_pq_reject";
         else if (!strcmp(a, "--inject-tpm-tamper")) opt_flag(&opt.inject_tpm_tamper);
         else if (!strcmp(a, "--inject-tpm-dirsync-fail")) opt_flag(&opt.inject_tpm_dirsync_fail);
+        else if (!strcmp(a, "--afs-sector-model")) opt_flag(&opt.afs_sector_model);
         else if (slot < 0 || !v || (slot != S_INP && seen[slot]++)) usage();
         else {
             ++i;
@@ -2104,6 +2183,7 @@ static void parse_args(int argc, char **argv) {
          seen[S_TPMFILE] || seen[S_TPMSEED] || opt.inject_tpm_timeout || opt.inject_tpm_tamper ||
          opt.inject_tpm_dirsync_fail || seen[S_TPMSTALL]))
         usage();
+    if (opt.afs_sector_model && !opt.capstone_test) usage(); /* test-only cut model */
     if (opt.tpm_seed) {
         uint8_t tmp_seed[32];
         if (!opt.tpm_file || parse_hex32(opt.tpm_seed, tmp_seed) != 0) usage();

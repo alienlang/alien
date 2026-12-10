@@ -40,6 +40,9 @@ static volatile u64 blk_closed_gen, blk_owner_gen;
 static volatile int dma_quarantined;
 static int blk_saw_needs_reset;
 static int blk_saw_cfg_irq;
+/* The in-flight submission (frame_lock): the Files request token and reservation its used-ring completion is
+ * attributed to, and its operation. */
+static u64 blk_cur_tok, blk_cur_resv, blk_cur_op;
 
 /* ---- Capstone Wave-2 GPU & Input kernel state ---- */
 static volatile u32 gpu_busy_flag;
@@ -628,6 +631,9 @@ i64 capstone_blk_reset_sync(u64 timeout_ms) {
             u64 rf = spin_lock_irqsave(&frame_lock);
             blk_up = 0;
             blk_busy = 0;
+            /* A submission the reset retired never completed: no success evidence for its request. */
+            capstone_afs_dev_complete_locked(blk_cur_tok, blk_cur_resv, blk_cur_op, blk_owner_gen, 0, 1);
+            blk_cur_tok = blk_cur_resv = blk_cur_op = 0;
             spin_unlock_irqrestore(&frame_lock, rf);
             return 0;
         }
@@ -730,7 +736,7 @@ i64 capstone_blk_init(u64 caller_dom_gen) {
     return 0;
 }
 
-i64 capstone_blk_io(unsigned d, u64 caller_dom_gen, u64 op, u64 sector, u64 phys) {
+i64 capstone_blk_io(unsigned d, u64 caller_dom_gen, u64 op, u64 sector, u64 phys, u64 rtok) {
     u64 rf = spin_lock_irqsave(&frame_lock);
     if (dma_quarantined) {
         spin_unlock_irqrestore(&frame_lock, rf);
@@ -751,6 +757,8 @@ i64 capstone_blk_io(unsigned d, u64 caller_dom_gen, u64 op, u64 sector, u64 phys
             return AOS_EAGAIN;
         }
         blk_busy = 0;
+        capstone_afs_dev_complete_locked(blk_cur_tok, blk_cur_resv, blk_cur_op, blk_owner_gen, r == 1, 1);
+        blk_cur_tok = blk_cur_resv = blk_cur_op = 0;
         spin_unlock_irqrestore(&frame_lock, rf);
         return r == 1 ? 1 : AOS_EIO;
     }
@@ -763,17 +771,39 @@ i64 capstone_blk_io(unsigned d, u64 caller_dom_gen, u64 op, u64 sector, u64 phys
         spin_unlock_irqrestore(&frame_lock, rf);
         return AOS_EPERM;
     }
-    i64 rc = AOS_EINVAL;
-    if (op == BLK_OP_FLUSH) rc = blk_submit_flush();
-    else if (op == BLK_OP_READ || op == BLK_OP_WRITE)
-        rc = blk_submit(BLKQ, VQ_LEN, (i64)G_DMA_BLKQ, (i64)sector, (i64)(phys | op), 4096) == 0 ? 0 : AOS_EINVAL;
-    if (rc == 0) {
-        blk_busy = (int)d + 1;
-        vdev_notify(VBLK, VDEV_LEN, 0);
+    if (op != BLK_OP_FLUSH && op != BLK_OP_READ && op != BLK_OP_WRITE) {
+        spin_unlock_irqrestore(&frame_lock, rf);
+        return AOS_EINVAL;
     }
+    /* The submission binds the exact Files request the driver serves (its reply token) and is serialized with Cut 1
+     * under sched_lock up to the device notification: a Files / blk_drv death is ordered entirely before it (refused)
+     * or after it (issued work the device frontier drains). A Region-3 write reaches the device only for a live,
+     * reservation-admitted Files write of this exact block, never an orphan of a dead Files generation, never twice. */
+    u64 srf = spin_lock_irqsave(&sched_lock);
+    u64 tok = 0, resv = 0;
+    int resv_lost = 0;
+    i64 rc = capstone_afs_dev_submit_locked(caller_dom_gen, op, sector, rtok, &tok, &resv, &resv_lost);
+    if (rc == 0) {
+        if (op == BLK_OP_FLUSH) rc = blk_submit_flush();
+        else rc = blk_submit(BLKQ, VQ_LEN, (i64)G_DMA_BLKQ, (i64)sector, (i64)(phys | op), 4096) == 0 ? 0 : AOS_EINVAL;
+        if (rc == 0) {
+            blk_busy = (int)d + 1;
+            blk_cur_tok = tok;
+            blk_cur_resv = resv;
+            blk_cur_op = op;
+            vdev_notify(VBLK, VDEV_LEN, 0);
+        } else {
+            capstone_afs_dev_complete_locked(tok, resv, op, caller_dom_gen, 0, 0); /* never reached the device */
+        }
+    }
+    spin_unlock_irqrestore(&sched_lock, srf);
+    if (resv_lost) capstone_afs_resv_authority_lost_framelocked();
     spin_unlock_irqrestore(&frame_lock, rf);
     return rc;
 }
+
+/* The device is up on driver generation drv_gen with nothing in flight (frame_lock held). */
+int capstone_blk_idle_locked(u64 drv_gen) { return blk_up && !blk_busy && blk_owner_gen == drv_gen && !dma_quarantined; }
 
 i64 capstone_blk_irq_gate(unsigned which, unsigned d, u64 caller_dom_gen, int is_ack) {
     if (which != 0) return AOS_EPERM;
