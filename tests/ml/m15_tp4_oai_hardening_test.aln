@@ -10,6 +10,9 @@
 
 (import ml.tp4_oai_server :as srv)
 (import ml.tp4_awq_engine :as tp4)
+(import ml.tp4_70b_grpo :as gr)
+(import ml.tp4_70b_grpo_model :as gm)
+(import ml.tp4_70b_grpo_rollout :as gro)
 
 ;; Asserts ok is truthy or aborts with label.
 (def- check! ((lbl str) (ok bool)) -> bool
@@ -141,11 +144,52 @@
       (check! "valid meta lidx[0] == 2" (fx= (nth 8 (nth 0 mi)) 2))
       t)))
 
+;; Fills an affine !f32-vec from an f64 list.
+(def- fill-f32v ((xs (list f64)) (v !f32-vec) (i i64)) -> f32-vec
+  (if (null xs) v (let (((v1 !f32-vec) (put v i (car xs)))) (fill-f32v (cdr xs) v1 (fx+ i 1)))))
+
+;; Absolute value of f64.
+(def- abs-f64 ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Verifies GRPO/DPO advantage overflow/NaN safety, negative-target masking, pack-batch, and LoRA/rollout guards.
+(def- test-grpo-hardening () -> bool (!io !fs-ro !net !try)
+  (let* ((nan (f64/ 0.0 0.0))
+         (inf (f64/ 1.0 0.0))
+         (abig (gr/grpo70-advantages (list 1.0e200 2.0e200 1.0e200 2.0e200) 4))
+         (ahuge (gr/grpo70-advantages (list 1.0e308 1.0e308) 2))
+         (lpt (fill-f32v '(-1.0 -0.5 -2.0 -0.5) (f32-vec-make 4 0.0) 0))
+         (lpr (fill-f32v '(-1.0 -0.5 -2.0 -0.5) (f32-vec-make 4 0.0) 0))
+         (lpt-nan (fill-f32v (list -1.0 nan -2.0 -0.5) (f32-vec-make 4 0.0) 0))
+         (dpo-neg (gr/grpo70-dpo-weights lpt lpr '(-1 5 -1 6) 2 1 0.2))
+         (wv-neg (nth 5 dpo-neg)))
+    (check! "adv 1e200/2e200 [0] == -1.0" (f64< (abs-f64 (f64+ (nth 0 abig) 1.0)) 0.0001))
+    (check! "adv 1e200/2e200 [1] == +1.0" (f64< (abs-f64 (f64- (nth 1 abig) 1.0)) 0.0001))
+    (check! "adv 1e308/1e308 finite 0.0" (and (f64= (nth 0 ahuge) 0.0) (f64= (nth 1 ahuge) 0.0)))
+    (assert-throws! "adv rejects NaN" (xa-try (lambda () (gr/grpo70-advantages (list nan 1.0) 2))))
+    (assert-throws! "adv rejects +Inf" (xa-try (lambda () (gr/grpo70-advantages (list inf 1.0) 2))))
+    (check! "DPO masks y=-1 weight == 0.0" (and (f64= (f64 (at wv-neg 0)) 0.0) (f64= (f64 (at wv-neg 2)) 0.0)))
+    (check! "DPO valid y=5 weight > 0" (f64> (f64 (at wv-neg 1)) 0.0))
+    (assert-throws! "DPO rejects n-pairs=0" (xa-try (lambda () (gr/grpo70-dpo-weights lpt lpr '(-100 5 -100 6) 2 0 0.2))))
+    (assert-throws! "DPO rejects seq=0" (xa-try (lambda () (gr/grpo70-dpo-weights lpt lpr '(-100 5 -100 6) 0 1 0.2))))
+    (assert-throws! "DPO rejects neg beta" (xa-try (lambda () (gr/grpo70-dpo-weights lpt lpr '(-100 5 -100 6) 2 1 -0.1))))
+    (assert-throws! "DPO rejects NaN beta" (xa-try (lambda () (gr/grpo70-dpo-weights lpt lpr '(-100 5 -100 6) 2 1 nan))))
+    (assert-throws! "DPO rejects NaN lpt" (xa-try (lambda () (gr/grpo70-dpo-weights lpt-nan lpr '(-100 5 -100 6) 2 1 0.2))))
+    (assert-throws! "DPO rejects short targets" (xa-try (lambda () (gr/grpo70-dpo-weights lpt lpr '(-100 5) 2 1 0.2))))
+    (assert-throws! "pack-batch rejects empty prompt" (xa-try (lambda () (gr/grpo70-pack-batch (list nil) (list '(10 20)) 1 4 0))))
+    (assert-throws! "pack-batch rejects comps!=P*G" (xa-try (lambda () (gr/grpo70-pack-batch (list '(1 2)) (list '(10 20)) 2 4 0))))
+    (assert-throws! "load-awq rejects r=0" (xa-try (lambda () (gm/grpo70-load-awq! nil "/nonexistent" 0 16.0))))
+    (assert-throws! "load-awq rejects NaN alpha" (xa-try (lambda () (gm/grpo70-load-awq! nil "/nonexistent" 16 nan))))
+    (assert-throws! "rollout-new rejects p=0" (xa-try (lambda () (gro/grpo70-rollout-new! nil nil 0 4 64))))
+    (assert-throws! "rollout-new rejects g=0" (xa-try (lambda () (gro/grpo70-rollout-new! nil nil 2 0 64))))
+    (assert-throws! "rollout-new rejects max-seq=0" (xa-try (lambda () (gro/grpo70-rollout-new! nil nil 2 4 0))))
+    t))
+
 ;; Main entrypoint for m15_tp4_oai_hardening_test.
-(def main () -> i64 (!io !try)
+(def main () -> i64 (!io !fs-ro !net !try)
   (test-mid-prefill-abort)
   (test-oai-validation)
   (test-oai-boundaries)
   (test-engine-bounds)
+  (test-grpo-hardening)
   (print "M15_TP4_OAI_HARDENING_PASS")
   0)

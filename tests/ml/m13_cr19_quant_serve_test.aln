@@ -315,11 +315,65 @@
                                      (stfile-to-entries sf2 "" "bot.0.b"
                                                         (rm/make-stentry "bot.0.b" "F32" '(32) big-b))
                                      meta2))))
+    (check "hostile 15: leading-zero B metadata"
+           (decode-err-p (ok "h15" (rm/st-encode ents1 (put meta1 "B" "04")))))
+    (check "hostile 16: non-UTF8/NUL metadata rejected by st-encode"
+           (eq (car (rm/st-encode (list (rm/make-stentry "t" "U8" '(1) "a"))
+                                  (put (map) "bad" (bytes-u32 65535)))) 'err))
+    (check "hostile 17: raw U8 overlapping offsets rejected"
+           (let ((h "{\"a\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[0,4]},\"b\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[2,6]}}"))
+             (decode-err-p (cat (bytes-u32 (len h)) (bytes-u32 0) h "123456"))))
+    (check "hostile 18: raw U8 truncated payload rejected"
+           (let ((h "{\"a\":{\"dtype\":\"U8\",\"shape\":[8],\"data_offsets\":[0,8]}}"))
+             (decode-err-p (cat (bytes-u32 (len h)) (bytes-u32 0) h "1234"))))
     (check "encode rejects wrong layer count" (encode-err-p m-bad-ly))
     (check "encode rejects wrong emb_q length" (encode-err-p m-bad-eq))
     (check "encode rejects overflowing f16 emb_qp" (encode-err-p m-bad-qp))
     (check "encode rejects overflowing f16 bias" (encode-err-p m-bad-bi))
-    (print "[OK] cr19_quant_serve_safetensors (f32+f16+inline bit-exact roundtrip + 14x hostile decode + 4x malformed encode)")
+    (print "[OK] cr19_quant_serve_safetensors (f32+f16+inline bit-exact roundtrip + 18x hostile decode + 4x malformed encode)")
+    t))
+
+;; Builds an i32-vec directly from an integer list.
+(def- list->i32v ((xs (list i64))) -> i32-vec
+  (list->i32v-go xs 0 (i32-vec-make (length xs) 0)))
+
+;; Tail filler for list->i32v.
+(def- list->i32v-go ((xs (list i64)) (i i64) (dst !i32-vec)) -> !i32-vec
+  (if (null xs) dst
+    (let (((d1 !i32-vec) (put dst i (car xs))))
+      (list->i32v-go (cdr xs) (fx+ i 1) d1))))
+
+;; Verifies quant-dlrm-cpu-fp64-ref fails closed on reversed offsets, OOB/cross-table indices, bad lengths, and NaN/Inf.
+(def- gate-ref-validation! () -> bool (!io !try)
+  (let* ((cfg (qs/make-quantdlrmcfg 2 2 16 8 '(16) '(16 1) 4 'f16 4 'bf16))
+         (m (build-model cfg 4 77))
+         (x-ok (make-f32 16 88 0.2))
+         (x-short (make-f32 15 88 0.2))
+         (x-nan (put (make-f32 16 88 0.2) 3 (f64/ 0.0 0.0)))
+         (idx-ok (list->i32v '(0 1 2 3)))
+         (idx-neg (list->i32v '(-1 1 2 3)))
+         (idx-xtab (list->i32v '(5 1 2 3)))
+         (off-ok (list->i32v '(0 1 2 3 4)))
+         (off-rev (list->i32v '(2 1 2 3 4)))
+         (off-oob-empty (list->i32v '(99 99 99 99 99)))
+         (off-short (list->i32v '(0 1 2 3)))
+         (toff-ok (list->i32v '(0 4)))
+         (toff-oob (list->i32v '(0 5)))
+         (m-bad (qs/make-quantdlrmmodel cfg '(4 4) 8 (qs/quantdlrmmodel-emb-row-bytes m)
+                                        (u8-vec-make 1 0) (qs/quantdlrmmodel-emb-qp m)
+                                        (qs/quantdlrmmodel-bot-layers m) (qs/quantdlrmmodel-top-layers m)
+                                        (qs/quantdlrmmodel-stats m))))
+    (check "ref accepts valid batch" (fx= (len (qs/quant-dlrm-cpu-fp64-ref m x-ok idx-ok off-ok toff-ok)) 2))
+    (check "ref rejects reversed offsets (st>en)" (raises-p (lambda () (qs/quant-dlrm-cpu-fp64-ref m x-ok idx-ok off-rev toff-ok))))
+    (check "ref rejects st==en>nnz" (raises-p (lambda () (qs/quant-dlrm-cpu-fp64-ref m x-ok idx-ok off-oob-empty toff-ok))))
+    (check "ref rejects short offsets" (raises-p (lambda () (qs/quant-dlrm-cpu-fp64-ref m x-ok idx-ok off-short toff-ok))))
+    (check "ref rejects negative index" (raises-p (lambda () (qs/quant-dlrm-cpu-fp64-ref m x-ok idx-neg off-ok toff-ok))))
+    (check "ref rejects cross-table OOB index" (raises-p (lambda () (qs/quant-dlrm-cpu-fp64-ref m x-ok idx-xtab off-ok toff-ok))))
+    (check "ref rejects OOB table-row-offsets" (raises-p (lambda () (qs/quant-dlrm-cpu-fp64-ref m x-ok idx-ok off-ok toff-oob))))
+    (check "ref rejects short x-f32" (raises-p (lambda () (qs/quant-dlrm-cpu-fp64-ref m x-short idx-ok off-ok toff-ok))))
+    (check "ref rejects NaN x-f32" (raises-p (lambda () (qs/quant-dlrm-cpu-fp64-ref m x-nan idx-ok off-ok toff-ok))))
+    (check "ref rejects malformed model" (raises-p (lambda () (qs/quant-dlrm-cpu-fp64-ref m-bad x-ok idx-ok off-ok toff-ok))))
+    (print "[OK] cr19_quant_serve_ref_validation (9x fail-closed serving/model checks)")
     t))
 
 ;; ---------------------------------------------------------------------------
@@ -638,6 +692,7 @@
       (gate-caps! dir)
       (gate-cfg-and-pack!)
       (gate-safetensors!)
+      (gate-ref-validation!)
       (if (cuda-enabled-p)
         (if (gate-gpu-e2e!) (gate-sanitizer! dir) nil)
         (if (cuda-required-p)
