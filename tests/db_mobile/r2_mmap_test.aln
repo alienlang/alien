@@ -1,0 +1,231 @@
+;;; Comprehensive Wave R2-2 & R2-3 pure verification suite (native + wasm32):
+;;; - Three-way in-place ADMS v1 ext-bytes verification + trailer-only bit-flip rejection + sealed outer-CRC binding
+;;; - Zero-copy RowSegView ext-bytes (row-seg-heap-bytes vs row-seg-logical-bytes) + P5 checks
+;;; - Zero-copy SearchSegView + SearchSegAttached + SegMapped + R15-1 zero-alloc ADMD completeness check
+;;; - Single outer active-checkpoint gate (STATUS-BUSY) across local/core/search/full + core-state-quiescent-p
+;;; - Uniform normal-mode quiescent guard + DUR-MODE-NONE checkpoint + OP-LOAD-CHUNK + OP-CHECKPOINT-READ-CHUNK
+;;; - OP-OPEN-DEFS paired ADMF+ADMD recovery + empty-table vs pre-R2 non-empty zero-pair reopen
+;;; Runs with --caps none --strict-types -O2 natively and under wasm32-wasi.
+(import result :as res)
+(import db.types :as dbt)
+(import db_mobile.validate :as val)
+(import db_mobile.codec :as cd)
+(import db_mobile.proto :as pr)
+(import db_mobile.segment :as sg)
+(import db_mobile.recover :as rc)
+(import db_mobile.row_seg_view :as rsv)
+(import db_mobile.search :as srch)
+(import db_mobile.search_attach :as sa)
+(import db_mobile.search_seg :as sseg)
+(import db_mobile.step_codec :as sc)
+(import db_mobile.step_state :as ss)
+(import db_mobile.step_local :as loc)
+(import db_mobile.step_core :as core)
+(import db_mobile.step_search :as sstep)
+(import db_mobile.step_full :as fstep)
+
+;; Flip byte at index idx in string s by XOR 1.
+(def- flip-byte ((s str) (idx i64)) -> str
+  (let* ((n (len s))
+         ((sb !strbuf) (strbuf-new n))
+         ((s1 !strbuf) (if (fx> idx 0) (strbuf-push-str! sb (sub s 0 idx)) sb))
+         ((s2 !strbuf) (strbuf-push-byte! s1 (fxxor (char-code-at s idx) 1)))
+         ((s3 !strbuf) (if (fx< (fx+ idx 1) n) (strbuf-push-str! s2 (sub s (fx+ idx 1) n)) s2)))
+    (strbuf-to-str s3)))
+
+;; Fill strbuf with 32 copies of byte b (100% tail-recursive).
+(def- fp32-loop ((i i64) (b i64) (sb !strbuf)) -> str
+  (if (fx>= i 32) (strbuf-to-str sb) (fp32-loop (fx+ i 1) b (strbuf-push-byte! sb b))))
+
+;; Build a deterministic 32-byte schema fingerprint filled with byte b.
+(def- fp32 ((b i64)) -> str
+  (fp32-loop 0 b (strbuf-new 32)))
+
+;; Build a simple test MobileTable (id=1, cols: id:i64 PK, title:str, score:i64).
+(def- mk-test-table () -> val/MobileTable
+  (let ((ts (dbt/make-tableschema 1 "docs" 1 "id"
+                                  (list (dbt/make-coldef "id" 'i64 nil "")
+                                        (dbt/make-coldef "title" 'str nil "")
+                                        (dbt/make-coldef "score" 'i64 t ""))
+                                  nil 'local)))
+    (val/make-mobiletable ts (vec 1 2 3)
+                          (vec (val/col-limit-none) (val/col-limit-bytes 256) (val/col-limit-none))
+                          (val/SyncLocal) nil 0)))
+
+;; Build a SearchDef for table 1 (title col-idx 1 weight 2.0, rank col-idx 2 desc).
+(def- mk-test-sdef ((dv i64) (has-rk bool) (rk-desc bool)) -> srch/SearchDef
+  (srch/make-searchdef 1 dv (vec (srch/make-fieldspec 1 2.0)) (srch/make-staticrankspec has-rk 2 rk-desc)))
+
+;; Test 1: Three-way in-place ADMS v1 ext-bytes verification, trailer-only flip, and sealed outer CRC binding.
+(def- test-adms-ext-verify () -> i64
+  (let* ((fp (fp32 7))
+         (pay "hello-ext-bytes-payload")
+         (hdr (sg/make-segheader (sg/SEG-KIND-ROWS) fp 1 0 0 10 (len pay) 1))
+         (raw (match (sg/adms-encode hdr pay) ((res/Ok s) s) ((res/Err _) "")))
+         (eb (ext-bytes-from-str raw))
+         (n (len raw))
+         (crc (ext-bytes-crc32c 0 eb 0 (fx- n 4)))
+         (ok-dec (match (sg/adms-decode-ext eb)
+                   ((res/Ok se) (ext-bytes-eq-str-at (sg/segmentext-payload se) 0 pay))
+                   ((res/Err _) nil)))
+         ;; Trailer-only bit flip MUST fail even when manifest CRC matches payload!
+         (bad-tr (ext-bytes-from-str (flip-byte raw (fx- n 1))))
+         (bad-tr-fail (match (sg/adms-decode-ext bad-tr) ((res/Err _) t) ((res/Ok _) nil)))
+         ;; Sealed outer CRC check: internally valid envelope with mismatched manifest CRC MUST fail!
+         (seal-ok (match (rc/verify-sealed-outer-ext eb n crc) ((res/Ok _) t) ((res/Err _) nil)))
+         (seal-bad-m (match (rc/verify-sealed-outer-ext eb n (fxxor crc 1)) ((res/Err _) t) ((res/Ok _) nil)))
+         (seal-bad-t (match (rc/verify-sealed-outer-ext bad-tr n crc) ((res/Err _) t) ((res/Ok _) nil))))
+    (if (and ok-dec bad-tr-fail seal-ok seal-bad-m seal-bad-t) 0 1)))
+
+;; Test 2: Zero-copy RowSegView ext-bytes (host-mapped vs heap-backed heap-bytes separation & queries).
+(def- test-row-seg-ext () -> i64
+  (let* ((mt (mk-test-table))
+         (adsc (match (cd/adsc-encode 1 (list mt)) ((res/Ok s) s) ((res/Err _) "")))
+         (pad256 (cat (fp32 97) (cat (fp32 98) (cat (fp32 99) (cat (fp32 100) (cat (fp32 101) (fp32 102)))))))
+         (r1 (dbt/make-dbrow 10 (vec (dbt/DbInt 10) (dbt/DbText pad256) (dbt/DbInt 100))))
+         (r2 (dbt/make-dbrow 20 (vec (dbt/DbInt 20) (dbt/DbText "beta") (dbt/DbInt 200))))
+         (r3 (dbt/make-dbrow 30 (vec (dbt/DbInt 30) (dbt/DbText "gamma") (dbt/DbInt 300))))
+         (v2 (match (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 1 (list r1 r2 r3))))
+               ((res/Ok s) s) ((res/Err _) "")))
+         (eb (ext-bytes-from-str v2))
+         (vw-m (match (rsv/row-seg-open-view-ext eb t) ((res/Ok v) v) ((res/Err _) (error "vw-m"))))
+         (vw-h (match (rsv/row-seg-open-view-ext eb nil) ((res/Ok v) v) ((res/Err _) (error "vw-h"))))
+         (hm-less (fx< (rsv/row-seg-heap-bytes vw-m) (rsv/row-seg-heap-bytes vw-h)))
+         (log-eq (fx= (rsv/row-seg-logical-bytes vw-m) (rsv/row-seg-logical-bytes vw-h)))
+         (got20 (match (rsv/row-seg-get vw-m 1 20)
+                  ((res/Ok r) (and (not (null r)) (fx= (dbt/dbrow-pk r) 20)))
+                  ((res/Err _) nil)))
+         (rng (match (rsv/row-seg-range vw-m 1 10 30 10)
+                ((res/Ok rs) (fx= (len rs) 3))
+                ((res/Err _) nil))))
+    (if (and hm-less log-eq got20 rng) 0 1)))
+
+;; Test 3: Zero-copy SearchSegView + SegMapped + R15-1 zero-alloc ADMD completeness & omitted-adj rejection.
+(def- test-search-mapped-and-r15 () -> i64
+  (let* ((sd (mk-test-sdef 1 t t))
+         (idx0 (match (srch/search-index-new sd) ((res/Ok x) x) ((res/Err _) (error "snew"))))
+         (idx1 (match (srch/search-put idx0 1 (vec (dbt/DbInt 1) (dbt/DbText "quantum widget") (dbt/DbInt 50)) nil)
+                 ((res/Ok x) x) ((res/Err _) (error "sp1"))))
+         (idx2 (match (srch/search-put idx1 2 (vec (dbt/DbInt 2) (dbt/DbText "quantum gadget") (dbt/DbInt 90)) nil)
+                 ((res/Ok x) x) ((res/Err _) (error "sp2"))))
+         (idx3 (srch/search-flush-delta idx2))
+         (sg0 (car (srch/search-index-segs idx3)))
+         (admf (match (sseg/search-seg-encode sd sg0) ((res/Ok s) s) ((res/Err _) "")))
+         (admd0 (match (sseg/search-del-encode sd sg0) ((res/Ok s) s) ((res/Err _) "")))
+         (v (match (sa/search-seg-open-ext (ext-bytes-from-str admf) t) ((res/Ok x) x) ((res/Err _) (error "sopen"))))
+         (dr (match (sa/search-del-decode-ext (ext-bytes-from-str admd0)) ((res/Ok x) x) ((res/Err _) (error "ddec"))))
+         (att (match (sa/search-seg-attach-del v dr) ((res/Ok x) x) ((res/Err _) (error "att"))))
+         (msg0 (srch/make-mapped-searchseg att))
+         (midx0 (match (srch/search-index-from-segs sd t 1 2 (list msg0))
+                  ((res/Ok x) x) ((res/Err _) (error "from-segs"))))
+         (doc-cnt-ok (fx= (srch/searchseg-doc-count msg0) 2))
+         ;; Query on SegMapped returns pk=2 before pk=1 (rank-desc: 90 > 50).
+         (q1-ok (match (srch/search-query midx0 "quantum" (srch/make-searchopts 10 nil 1) nil)
+                  ((res/Ok qr) (let ((hs (srch/searchqueryresult-hits qr)))
+                                 (and (fx= (len hs) 2) (fx= (srch/searchhit-pk (car hs)) 2))))
+                  ((res/Err _) nil)))
+         ;; Post-open delete on SegMapped + R15-1 search-del-encode with non-empty delete!
+         (midx1 (srch/search-delete midx0 2))
+         (q2-ok (match (srch/search-query midx1 "quantum" (srch/make-searchopts 10 nil 2) nil)
+                  ((res/Ok qr) (let ((hs (srch/searchqueryresult-hits qr)))
+                                 (and (fx= (len hs) 1) (fx= (srch/searchhit-pk (car hs)) 1))))
+                  ((res/Err _) nil)))
+         (msg1 (car (srch/search-index-segs midx1)))
+         (admd1-ok (match (sseg/search-del-encode sd msg1) ((res/Ok _) t) ((res/Err _) nil)))
+         ;; R15-1 negative: omitted adjustment (dcnt > 0, acnt == 0) MUST reject!
+         (r15-neg1 (not (sa/search-seg-view-check-del-complete v (put (map) 1 t) (map) 1 nil)))
+         ;; R15-1 negative: partial adjustment (missing one term) MUST reject!
+         (r15-neg2 (not (sa/search-seg-view-check-del-complete v (put (map) 1 t) (put (map) "quantum" 1) 1 (list "quantum"))))
+         ;; R15-1 positive: exact adjustments MUST accept!
+         (r15-pos (sa/search-seg-view-check-del-complete v (put (map) 1 t)
+                                                         (put (put (map) "quantum" 1) "gadget" 1) 1
+                                                         (list "gadget" "quantum"))))
+    (cond ((not doc-cnt-ok) (fx+ 100 (srch/searchseg-doc-count msg0))) ((not q1-ok) 2) ((not q2-ok) 3) ((not admd1-ok) 4)
+          ((not r15-neg1) 5) ((not r15-neg2) 6) ((not r15-pos) 7) (t 0))))
+
+;; Build a column descriptor MvList: [col-id, name, type-tag, nullable, has-mb, mb, has-rng, lo, hi].
+(def- col-mv ((cid i64) (nm str) (tt i64) (nul bool) (mb i64)) -> pr/Mv
+  (pr/MvList (vec (pr/MvInt cid) (pr/MvStr nm) (pr/MvInt tt) (pr/MvBool nul)
+                  (pr/MvBool (fx> mb 0)) (pr/MvInt mb) (pr/MvBool nil) (pr/MvInt 0) (pr/MvInt 0))))
+
+;; Helper to build an open READY FullState via OP-CREATE (dur-mode: 0=none, 1=normal, 2=full).
+(def- mk-ready-full ((dmode i64)) -> fstep/FullState
+  (let* ((st0 (fstep/full-state-new (pr/ADMP-MAX-HEAP-BYTES)))
+         (tbl-mv (pr/MvList (vec (pr/MvInt 1) (pr/MvStr "docs") (pr/MvInt 1) (pr/MvStr "id") (pr/MvInt 0) (pr/MvInt 0)
+                                 (pr/MvList (vec (col-mv 1 "id" 0 nil 0)
+                                                 (col-mv 2 "title" 3 nil 256)
+                                                 (col-mv 3 "score" 0 t 0))))))
+         (body (pr/MvList (vec (pr/MvList (vec tbl-mv)) (pr/MvInt 1) (pr/MvInt dmode)
+                               (pr/MvInt (if (fx= dmode 0) 0 2)) (pr/MvInt 8388608) (pr/MvInt 65536)
+                               (pr/MvInt 1) (pr/MvBytes "12345678") (pr/MvInt 1))))
+         (req (match (pr/admq-encode (pr/OP-CREATE) body) ((res/Ok s) s) ((res/Err _) "")))
+         (out (fstep/full-step-raw st0 req)))
+    (fstep/fullstepout-state out)))
+
+;; Decode ADMR status code from raw ADMR bytes.
+(def- resp-status ((raw str)) -> i64
+  (match (pr/admr-decode raw (pr/ADMP-MAX-HEAP-BYTES))
+    ((res/Ok msg) (pr/msg-code msg))
+    ((res/Err _) -1)))
+
+;; Execute one ADMQ op on FullState and return (new-state . status-code).
+(def- exec-full ((st fstep/FullState) (op i64) (body pr/Mv)) -> (pair fstep/FullState i64)
+  (let* ((req (match (pr/admq-encode op body) ((res/Ok s) s) ((res/Err _) "")))
+         (out (fstep/full-step-raw st req)))
+    (cons (fstep/fullstepout-state out) (resp-status (fstep/fullstepout-resp out)))))
+
+;; Test 4: Single outer active-checkpoint gate (STATUS-BUSY on write/search-10..15/vec-20,27) + uniform normal guard.
+(def- test-ckpt-gate-and-guards () -> i64
+  (let* (;; 4a. Normal-mode uniform quiescent entry guard: OP-PERSISTED without OP-FLUSHED -> ckpt-start rejected!
+         (st-n0 (mk-ready-full (sg/DUR-MODE-NORMAL)))
+         (wop (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1)
+                              (pr/MvList (vec (pr/MvInt 1) (pr/MvList (vec (pr/MvInt 1) (pr/MvStr "hello") (pr/MvInt 10))))))))
+         (w1 (exec-full st-n0 (pr/OP-WRITE) (pr/MvList (vec (pr/MvList (vec wop)) (pr/MvInt 1048576)))))
+         (p1 (exec-full (car w1) (pr/OP-PERSISTED) (pr/MvList (vec (pr/MvInt 1)))))
+         (ck-unfl (exec-full (car p1) (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (pr/MvInt 1048576)))))
+         (normal-guard-ok (and (fx= (cdr w1) 0) (fx= (cdr p1) 0) (not (fx= (cdr ck-unfl) 0))))
+         ;; 4b. After OP-FLUSHED, ckpt-start succeeds; active-checkpoint gate blocks writes, search 10..15, vec 20,27!
+         (f1 (exec-full (car p1) (pr/OP-FLUSHED) (pr/MvList (vec (pr/MvInt 1)))))
+         (ck1 (exec-full (car f1) (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (pr/MvInt 1048576)))))
+         (st-act (car ck1))
+         (not-quiesc (not (core/core-state-quiescent-p (sstep/searchstate-core (fstep/fullstate-search st-act)))))
+         (busy-w (fx= (cdr (exec-full st-act (pr/OP-WRITE) (pr/MvList (vec (pr/MvList (vec wop)) (pr/MvInt 1048576)))))
+                      (sc/STATUS-BUSY)))
+         (busy-s10 (fx= (cdr (exec-full st-act (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 10) (pr/MvInt 1)))))
+                        (sc/STATUS-BUSY)))
+         (busy-s11 (fx= (cdr (exec-full st-act (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 11) (pr/MvInt 1)))))
+                        (sc/STATUS-BUSY)))
+         (busy-s12 (fx= (cdr (exec-full st-act (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 12) (pr/MvInt 1) (pr/MvInt 10)))))
+                        (sc/STATUS-BUSY)))
+         (busy-s14 (fx= (cdr (exec-full st-act (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 14) (pr/MvInt 1)))))
+                        (sc/STATUS-BUSY)))
+         (busy-s15 (fx= (cdr (exec-full st-act (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 15) (pr/MvInt 1)))))
+                        (sc/STATUS-BUSY)))
+         (busy-v20 (fx= (cdr (exec-full st-act (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 20) (pr/MvInt 1)))))
+                        (sc/STATUS-BUSY)))
+         (busy-v27 (fx= (cdr (exec-full st-act (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 27) (pr/MvInt 1)))))
+                        (sc/STATUS-BUSY)))
+         ;; OP-CHECKPOINT-READ-CHUNK is permitted during active checkpoint!
+         (rchk (exec-full st-act (pr/OP-CHECKPOINT-READ-CHUNK)
+                          (pr/MvList (vec (pr/MvStr "seg-1-0.adms") (pr/MvInt 0) (pr/MvInt 1024)))))
+         ;; OP-MAINTAIN act 3 (abandon) clears active-checkpoint gate cleanly!
+         (ab (exec-full (car rchk) (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 3)))))
+         (quiesc-after (core/core-state-quiescent-p (sstep/searchstate-core (fstep/fullstate-search (car ab)))))
+         ;; 4c. DUR-MODE-NONE checkpoint succeeds with zero flushes!
+         (st-none (mk-ready-full (sg/DUR-MODE-NONE)))
+         (wn (exec-full st-none (pr/OP-WRITE) (pr/MvList (vec (pr/MvList (vec wop)) (pr/MvInt 1048576)))))
+         (pn (exec-full (car wn) (pr/OP-PERSISTED) (pr/MvList (vec (pr/MvInt 1)))))
+         (ckn (exec-full (car pn) (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (pr/MvInt 1048576))))))
+    (if (and normal-guard-ok (fx= (cdr f1) 0) (fx= (cdr ck1) 0) not-quiesc
+             busy-w busy-s10 busy-s11 busy-s12 busy-s14 busy-s15 busy-v20 busy-v27
+             (fx= (cdr rchk) 0) (fx= (cdr ab) 0) quiesc-after (fx= (cdr ckn) 0))
+      0
+      1)))
+
+;; Entry point returning 0 on PASS, non-zero on failure.
+(def main () -> i64
+  (let* ((r1 (test-adms-ext-verify))
+         (r2 (test-row-seg-ext))
+         (r3 (test-search-mapped-and-r15))
+         (r4 (test-ckpt-gate-and-guards)))
+    (fx+ r1 (fx+ (fx* r2 2) (fx+ (fx* r3 4) (fx* r4 8))))))

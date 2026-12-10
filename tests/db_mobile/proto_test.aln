@@ -154,12 +154,12 @@
                                                        (big)))
                                  "admp: unsupported version"))
          (chk "crc" (equal (err-of (p/admq-decode (flip g 67) (big))) "admp: CRC32C mismatch"))
-         (chk "unknown op" (equal (err-of (p/admq-decode (seal "ADMQ" 9 (bytes-byte 0)) (big))) (m-code)))
+         (chk "unknown op" (equal (err-of (p/admq-decode (seal "ADMQ" 11 (bytes-byte 0)) (big))) (m-code)))
          (chk "op 0" (equal (err-of (p/admq-decode (seal "ADMQ" 0 (bytes-byte 0)) (big))) (m-code)))
          (chk "status range" (equal (err-of (p/admr-decode (seal "ADMR" 65536 (bytes-byte 0)) (big))) (m-code)))
          (chk "trailing" (equal (err-of (p/admq-decode (seal "ADMQ" 16 (cat (bytes-byte 0) (bytes-byte 0))) (big)))
                                 "admp: trailing bytes after the body"))
-         (chk "encode unknown op" (equal (enc-err (p/admq-encode 9 (p/MvNull))) (m-code)))
+         (chk "encode unknown op" (equal (enc-err (p/admq-encode 11 (p/MvNull))) (m-code)))
          (chk "encode status 65536" (equal (enc-err (p/admr-encode 65536 (p/MvNull))) (m-code)))
          (chk "response read as a request"
               (equal (err-of (p/admq-decode (ok-raw (p/admr-encode 0 (p/MvNull))) (big))) "admp: bad magic"))
@@ -170,27 +170,29 @@
          (chk "operation codes" (ops-ok 0))
          (chk "operation code table" (op-table-ok (op-table)))
          (chk "error code table" (err-table-ok (err-table)))
-         (chk "gap codes rejected" (gaps-rejected (list 9 15 22 31 35 47 53 63 71)))
+         (chk "gap codes rejected" (gaps-rejected (list 11 15 22 31 35 47 53 63 73)))
          (chk "encode bad status" (equal (enc-err (p/admr-encode -1 (p/MvNull))) (m-code))))))
 
 ;; True iff admq-op-valid-p accepts exactly the v1 operation codes among 0..100, from op on.
 (def- ops-ok ((op i64)) -> bool
   (or (fx> op 100)
       (and (equal (p/admq-op-valid-p op)
-                  (or (and (fx>= op 1) (fx<= op 8)) (and (fx>= op 16) (fx<= op 21)) (and (fx>= op 32) (fx<= op 34))
-                      (and (fx>= op 48) (fx<= op 52)) (and (fx>= op 64) (fx<= op 70))))
+                  (or (and (fx>= op 1) (fx<= op 10)) (and (fx>= op 16) (fx<= op 21)) (and (fx>= op 32) (fx<= op 34))
+                      (and (fx>= op 48) (fx<= op 52)) (and (fx>= op 64) (fx<= op 72))))
            (ops-ok (fx+ op 1)))))
 
 ;; Every exported operation constant with its literal v1 code (an independent fixture, not the implementation's ranges).
 (def- op-table () -> (list (pair i64 i64))
   (list (cons (p/OP-CREATE) 1) (cons (p/OP-OPEN-SELECT) 2) (cons (p/OP-OPEN-BEGIN) 3) (cons (p/OP-INSPECT) 4)
         (cons (p/OP-LOAD) 5) (cons (p/OP-OPEN-END) 6) (cons (p/OP-STATS) 7) (cons (p/OP-POLL) 8)
+        (cons (p/OP-LOAD-CHUNK) 9) (cons (p/OP-OPEN-DEFS) 10)
         (cons (p/OP-WRITE) 16) (cons (p/OP-NEW-ID) 17) (cons (p/OP-GET) 18) (cons (p/OP-QUERY) 19)
         (cons (p/OP-SEARCH) 20) (cons (p/OP-VECTOR-SEARCH) 21) (cons (p/OP-SUBSCRIBE) 32)
         (cons (p/OP-UNSUBSCRIBE) 33) (cons (p/OP-SUBSCRIPTION-RESULT) 34) (cons (p/OP-SYNC-CREATE-GROUP) 48)
         (cons (p/OP-SYNC-JOIN) 49) (cons (p/OP-SYNC-PASS) 50) (cons (p/OP-SYNC-STEP) 51) (cons (p/OP-SYNC-ABORT) 52)
         (cons (p/OP-PERSISTED) 64) (cons (p/OP-FLUSHED) 65) (cons (p/OP-PERSIST-FAILED) 66) (cons (p/OP-WRITTEN) 67)
-        (cons (p/OP-MANIFEST-PUBLISHED) 68) (cons (p/OP-MANIFEST-FAILED) 69) (cons (p/OP-MAINTAIN) 70)))
+        (cons (p/OP-MANIFEST-PUBLISHED) 68) (cons (p/OP-MANIFEST-FAILED) 69) (cons (p/OP-MAINTAIN) 70)
+        (cons (p/OP-CHECKPOINT-READ-CHUNK) 71) (cons (p/OP-CHECKPOINT-ATTACH-EXT) 72)))
 
 ;; True iff each operation constant has its literal code and an encoded request carries that code in bytes 12..16.
 (def- op-table-ok ((rows (list (pair i64 i64)))) -> bool
