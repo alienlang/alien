@@ -26,6 +26,7 @@
 
 #include "adm_core.h"
 
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -979,6 +980,47 @@ static void run_search_tests(AdmShell *sh, const char *db_name, bool keep_db) {
 /* --------------------------------------------------------------------------
  * Profile 3 (full) end-to-end: search + vector sidecar + checkpoint + reopen
  * -------------------------------------------------------------------------- */
+typedef struct ConcurrentReaderArg {
+    AdmDbHandle *db;
+    int iters;
+    int errors;
+} ConcurrentReaderArg;
+
+static void *concurrent_reader_thread(void *varg) {
+    ConcurrentReaderArg *a = (ConcurrentReaderArg *)varg;
+    uint8_t *rbuf = (uint8_t *)malloc(65536u);
+    Buf body, msg;
+    buf_init(&body, 64u);
+    buf_init(&msg, 128u);
+    if (rbuf == NULL) {
+        a->errors++;
+        return NULL;
+    }
+    for (int i = 0; i < a->iters; i++) {
+        body.len = 0u;
+        mv_list(&body, 2u);
+        mv_int(&body, 1);
+        mv_int(&body, 10);
+        finish_admq(&msg, 18u, &body);
+        size_t rlen = 0u;
+        int32_t st = adm_db_exec_raw(a->db, msg.data, msg.len, rbuf, 65536u, &rlen);
+        uint32_t ast = 999u;
+        MvCur cur;
+        if (st != ADM_OK || !admr_header_ok(rbuf, rlen, &ast, &cur) || ast != 0u) {
+            a->errors++;
+        }
+        if ((i % 4) == 0) {
+            if (adm_db_flush(a->db, NULL) != ADM_OK) {
+                a->errors++;
+            }
+        }
+    }
+    buf_free(&msg);
+    buf_free(&body);
+    free(rbuf);
+    return NULL;
+}
+
 static void run_full_tests(AdmShell *sh) {
     uint8_t *resp = (uint8_t *)malloc(262144u);
     size_t rlen = 0u;
@@ -1072,6 +1114,40 @@ static void run_full_tests(AdmShell *sh) {
               mv_rd_int(&cur, &v_pk) && v_pk == 10 && mv_rd_real(&cur, &v_sc),
           "full: OP-VECTOR-SEARCH top hit is pk=10");
 
+    /* Flush & encode search segments (act 11 + 13) and vector sidecar (act 25) before checkpoint! */
+    body.len = 0u; mv_list(&body, 2u); mv_int(&body, 11); mv_int(&body, 1);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "full: search flush-delta");
+
+    body.len = 0u; mv_list(&body, 2u); mv_int(&body, 13); mv_int(&body, 1);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "full: search encode-segs");
+    uint32_t enc_c = 0u, pairs_c = 0u, sp_c = 0u;
+    int64_t s_gen = 0, s_next_id = 0, s_seg_id = 0;
+    const uint8_t *admf_p = NULL, *admd_p = NULL;
+    size_t admf_n = 0u, admd_n = 0u;
+    CHECK(mv_rd_list(&cur, &enc_c) && enc_c == 3u &&
+              mv_rd_int(&cur, &s_gen) && mv_rd_int(&cur, &s_next_id) &&
+              mv_rd_list(&cur, &pairs_c) && pairs_c == 1u &&
+              mv_rd_list(&cur, &sp_c) && sp_c == 3u &&
+              mv_rd_int(&cur, &s_seg_id) &&
+              mv_rd_bytes_or_str(&cur, 6u, &admf_p, &admf_n) && admf_n > 0u &&
+              mv_rd_bytes_or_str(&cur, 6u, &admd_p, &admd_n) && admd_n > 0u,
+          "full: parsed encoded ADMF/ADMD search segment");
+    uint8_t *admf_copy = (uint8_t *)malloc(admf_n > 0u ? admf_n : 1u);
+    uint8_t *admd_copy = (uint8_t *)malloc(admd_n > 0u ? admd_n : 1u);
+    if (admf_copy != NULL && admf_n > 0u) memcpy(admf_copy, admf_p, admf_n);
+    if (admd_copy != NULL && admd_n > 0u) memcpy(admd_copy, admd_p, admd_n);
+
+    body.len = 0u; mv_list(&body, 2u); mv_int(&body, 25); mv_int(&body, 2);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "full: vector encode-seg (ADMV)");
+    uint32_t venc_c = 0u;
+    const uint8_t *admv_p = NULL;
+    size_t admv_n = 0u;
+    CHECK(mv_rd_list(&cur, &venc_c) && venc_c == 1u &&
+              mv_rd_bytes_or_str(&cur, 6u, &admv_p, &admv_n) && admv_n > 0u,
+          "full: parsed encoded ADMV vector segment");
+    uint8_t *admv_copy = (uint8_t *)malloc(admv_n > 0u ? admv_n : 1u);
+    if (admv_copy != NULL && admv_n > 0u) memcpy(admv_copy, admv_p, admv_n);
+
     /* Checkpoint both STRUCT-KIND-SEARCH + STRUCT-KIND-VECTOR via adm_db_maintain_checkpoint! */
     CHECK(adm_db_maintain_checkpoint(db, resp, 262144u, &rlen) == ADM_OK,
           "full: adm_db_maintain_checkpoint with search + vector structs");
@@ -1086,6 +1162,98 @@ static void run_full_tests(AdmShell *sh) {
     bool found = false;
     CHECK(mv_rd_list(&cur, &cnt) && cnt == 2u && mv_rd_bool(&cur, &found) && found,
           "full: pk=10 survived reopen");
+
+    /* Restore search (act 10 + act 14) and vector (act 26) sidecars and assert LIVE queries after reopen! */
+    body.len = 0u;
+    mv_list(&body, 7u);
+    mv_int(&body, 10); mv_int(&body, 1); mv_int(&body, 1);
+    mv_list(&body, 1u); mv_list(&body, 2u); mv_int(&body, 1); mv_real(&body, 1.0);
+    mv_bool(&body, false); mv_int(&body, 0); mv_bool(&body, false);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "full: re-register search def after reopen");
+
+    body.len = 0u;
+    mv_list(&body, 5u);
+    mv_int(&body, 14); mv_int(&body, 1); mv_int(&body, s_gen); mv_int(&body, s_next_id);
+    mv_list(&body, 1u); mv_list(&body, 3u); mv_int(&body, s_seg_id);
+    mv_bytes(&body, admf_copy, admf_n); mv_bytes(&body, admd_copy, admd_n);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "full: search reopen-segs after reopen");
+
+    body.len = 0u;
+    mv_list(&body, 5u);
+    mv_int(&body, 26); mv_int(&body, 2); mv_int(&body, INT64_C(4) * 1024 * 1024);
+    mv_bytes(&body, admv_copy, admv_n); mv_int(&body, 1);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "full: vector reopen-seg (ADMV) after reopen");
+
+    free(admf_copy);
+    free(admd_copy);
+    free(admv_copy);
+
+    /* Assert LIVE OP-SEARCH after checkpoint -> close -> reopen! */
+    body.len = 0u;
+    mv_list(&body, 5u);
+    mv_int(&body, 1); mv_str(&body, "quant"); mv_int(&body, 5); mv_bool(&body, false); mv_bool(&body, false);
+    CHECK(exec_ok(db, 20u, &body, resp, 262144u, &rlen, &cur), "full: LIVE OP-SEARCH 'quant' after reopen");
+    uint32_t sr_c = 0u, sh_c = 0u, shp_c = 0u;
+    int64_t sr_hid = 0, sr_lsn = 0, sr_pk = 0;
+    double sr_sc = 0.0;
+    CHECK(mv_rd_list(&cur, &sr_c) && sr_c == 5u &&
+              mv_rd_int(&cur, &sr_hid) && mv_rd_int(&cur, &sr_lsn) &&
+              mv_rd_list(&cur, &sh_c) && sh_c == 1u &&
+              mv_rd_list(&cur, &shp_c) && shp_c == 2u &&
+              mv_rd_int(&cur, &sr_pk) && sr_pk == 10 && mv_rd_real(&cur, &sr_sc),
+          "full: LIVE OP-SEARCH after reopen returns pk=10");
+
+    /* Assert LIVE OP-VECTOR-SEARCH after checkpoint -> close -> reopen! */
+    body.len = 0u;
+    mv_list(&body, 8u);
+    mv_int(&body, 2);
+    mv_list(&body, 4u); mv_real(&body, 0.95); mv_real(&body, 0.05); mv_real(&body, 0.0); mv_real(&body, 0.0);
+    mv_int(&body, 2); mv_int(&body, 16); mv_bool(&body, true);
+    mv_null(&body); mv_null(&body); mv_real(&body, 60.0);
+    CHECK(exec_ok(db, 21u, &body, resp, 262144u, &rlen, &cur), "full: LIVE OP-VECTOR-SEARCH after reopen");
+    outer_c = 0u; hits_c = 0u; pair_c = 0u; v_pk = 0; v_sc = 0.0;
+    CHECK(mv_rd_list(&cur, &outer_c) && outer_c == 1u &&
+              mv_rd_list(&cur, &hits_c) && hits_c == 2u &&
+              mv_rd_list(&cur, &pair_c) && pair_c == 2u &&
+              mv_rd_int(&cur, &v_pk) && v_pk == 10 && mv_rd_real(&cur, &v_sc),
+          "full: LIVE OP-VECTOR-SEARCH after reopen returns top hit pk=10");
+
+    /* Regression (Item 7): undersized resp_cap on adm_db_write_raw preserves committed ADMR for adm_db_read_response! */
+    body.len = 0u;
+    mv_list(&body, 2u);
+    mv_list(&body, 1u);
+      mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+      mv_list(&body, 2u); mv_int(&body, 30);
+        mv_list(&body, 3u); mv_int(&body, 30); mv_str(&body, "small-buffer-pump-recovery"); mv_int(&body, 30);
+    mv_int(&body, INT64_C(100) * 1024 * 1024);
+    finish_admq(&msg, 16u, &body);
+    uint8_t tiny[4];
+    size_t need_len = 0u;
+    CHECK(adm_db_write_raw(db, msg.data, msg.len, 1, tiny, sizeof(tiny), &need_len) == ADM_ERR_CAPACITY_EXCEEDED &&
+              need_len >= 16u,
+          "full: undersized adm_db_write_raw returns CAPACITY_EXCEEDED with need_len");
+    size_t need_len2 = 0u;
+    CHECK(adm_db_read_response(db, tiny, sizeof(tiny), &need_len2) == ADM_ERR_CAPACITY_EXCEEDED &&
+              need_len2 == need_len,
+          "full: undersized adm_db_read_response keeps preserved pump response");
+    CHECK(adm_db_read_response(db, resp, 262144u, &rlen) == ADM_OK && rlen == need_len &&
+              admr_header_ok(resp, rlen, &fst, &cur) && fst == 0u,
+          "full: adm_db_read_response drains preserved committed pump response cleanly");
+    body.len = 0u; mv_list(&body, 2u); mv_int(&body, 1); mv_int(&body, 30);
+    CHECK(exec_ok(db, 18u, &body, resp, 262144u, &rlen, &cur), "full: OP-GET pk=30 after pump recovery");
+    found = false;
+    CHECK(mv_rd_list(&cur, &cnt) && cnt == 2u && mv_rd_bool(&cur, &found) && found,
+          "full: pk=30 committed once and readable");
+
+    /* Regression (Item 1): concurrent per-handle serialization across threads (op_mu). */
+    ConcurrentReaderArg ra1 = { db, 12, 0 };
+    ConcurrentReaderArg ra2 = { db, 12, 0 };
+    pthread_t th1, th2;
+    CHECK(pthread_create(&th1, NULL, concurrent_reader_thread, &ra1) == 0, "full: spawn concurrent worker 1");
+    CHECK(pthread_create(&th2, NULL, concurrent_reader_thread, &ra2) == 0, "full: spawn concurrent worker 2");
+    pthread_join(th1, NULL);
+    pthread_join(th2, NULL);
+    CHECK(ra1.errors == 0 && ra2.errors == 0, "full: concurrent per-handle ops had 0 errors");
 
     CHECK(adm_db_close(db) == ADM_OK, "full: final close");
     CHECK(adm_db_destroy(sh, "full_e2e_db") == ADM_OK, "full: destroy");

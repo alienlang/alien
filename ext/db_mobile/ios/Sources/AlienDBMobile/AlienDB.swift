@@ -24,6 +24,8 @@ public indirect enum ADMQValue: Sendable, Equatable {
 
     /// Maximum nesting depth permitted by ADMQ v1 (body is level 1).
     public static let maxDepth = 8
+    /// Maximum items permitted in an ADMQ v1 list.
+    public static let maxListItems = 65_536
 
     /// Encode an ADMQ v1 request envelope (magic, version, length, opcode, body, CRC32C).
     public static func encodeRequest(opCode: UInt32, body: ADMQValue) throws -> Data {
@@ -67,14 +69,23 @@ public indirect enum ADMQValue: Sendable, Equatable {
             appendLE64(&out, canonical.bitPattern)
         case let .string(str):
             let utf8 = Array(str.utf8)
+            guard utf8.count <= AlienDB.maxRequestBytes else {
+                throw AlienDBError.requestTooLarge(utf8.count)
+            }
             out.append(5)
             appendLE32(&out, UInt32(utf8.count))
             out.append(contentsOf: utf8)
         case let .bytes(raw):
+            guard raw.count <= AlienDB.maxRequestBytes else {
+                throw AlienDBError.requestTooLarge(raw.count)
+            }
             out.append(6)
             appendLE32(&out, UInt32(raw.count))
             out.append(raw)
         case let .list(items):
+            guard items.count <= maxListItems else {
+                throw AlienDBError.badArg
+            }
             out.append(7)
             appendLE32(&out, UInt32(items.count))
             for item in items {
@@ -436,11 +447,22 @@ public actor AlienDB {
     }
 
     /// Execute one framed ADMQ request on the open database handle and return the ADMR response.
+    /// Rejects raw storage-pump / storage-report opcodes (16, 48..51, 64..69); use write/sync/maintainCheckpoint.
     public func execRaw(_ request: Data) async throws -> Data {
         guard !isShutdown else { throw AlienDBError.poisoned }
         guard let h = handle else { throw AlienDBError.notOpen }
         guard !request.isEmpty && request.count <= Self.maxRequestBytes else {
             throw AlienDBError.requestTooLarge(request.count)
+        }
+        if request.count >= 16 {
+            let op: UInt32 =
+                UInt32(request[12])
+                | (UInt32(request[13]) << 8)
+                | (UInt32(request[14]) << 16)
+                | (UInt32(request[15]) << 24)
+            if op == 16 || (op >= 48 && op <= 51) || (op >= 64 && op <= 69) {
+                throw AlienDBError.badArg
+            }
         }
 
         ensureResponseBuffer()
