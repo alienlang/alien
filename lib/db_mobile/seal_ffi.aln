@@ -1,6 +1,11 @@
 ;;; Bounds-checked C-ABI and Wasm32 FFI bridge over ADME v1 (`lib/db_mobile/seal.aln`).
 ;;; Supports both per-thread native R1 handles (SecretSlot) and Wasm32 FFI state slots (Option 6A).
 ;;; Never imported by unsealed profiles (local/core/search/full); opt-in via profile_seal*.aln only.
+;;; Key-boundary note: native `open-keyring-common` reads the 32-byte input DEKs across the C-ABI boundary
+;;; via `ffi-read-str` before importing derived PRKs into non-moving wipeable SecretSlots (the caller wipes
+;;; its own C/Swift/Kotlin buffers; derived PRKs and ephemeral per-object keys live in SecretSlots and are
+;;; wiped on close). Under Wasm32 Option 6A, key wipe is logical inside the Wasm heap and physical key
+;;; erasure requires terminating the dedicated Worker on close/trap.
 (module db_mobile.seal_ffi
   (export
     SEAL-FFI-ERR-BAD-HANDLE SEAL-FFI-ERR-SPAN SEAL-FFI-ERR-RANGE SEAL-FFI-ERR-FULL
@@ -43,8 +48,8 @@
   ;; Maximum simultaneous Wasm32 keyring slots per instance.
   (def- SEAL-MAX-SLOTS () -> i64 16)
 
-  ;; Maximum request buffer accepted across the seal FFI boundary (32 MiB).
-  (def- SEAL-MAX-REQ-BYTES () -> i64 33554432)
+  ;; Maximum request buffer accepted across the seal FFI boundary (68 MiB >= ADME-MAX-SEG-BYTES + 256).
+  (def- SEAL-MAX-REQ-BYTES () -> i64 71303168)
 
   ;; Wasm32 keyring slot table stored in the GC-rooted FFI state slot.
   (struct SealSlotTable
@@ -69,13 +74,17 @@
               (hi (bytes-u32-at s (fx+ off 4))))
           (fx+ lo (fx* hi 4294967296))))))
 
-  ;; Validate a C-ABI byte span (ptr, len) within [min-n, max-n]; returns len or negative error.
+  ;; Validate a C-ABI byte span (ptr, len) within [min-n, max-n]; rejects NULL pointers even when n = 0.
   (def- check-span ((ptr int) (n int) (min-n i64) (max-n i64)) -> i64 !ffi
     (cond
       ((not (fixnump n)) (SEAL-FFI-ERR-RANGE))
       ((or (fx< n min-n) (fx> n max-n)) (SEAL-FFI-ERR-SPAN))
-      ((and (fx> n 0) (ffi-ptr-null? ptr)) (SEAL-FFI-ERR-SPAN))
+      ((ffi-ptr-null? ptr) (SEAL-FFI-ERR-SPAN))
       (t n)))
+
+  ;; Read n bytes from a validated non-null C-ABI span without invoking ffi-read-str on zero length.
+  (def- read-span-str ((ptr int) (n i64)) -> str !ffi
+    (if (fx<= n 0) "" (ffi-read-str ptr n)))
 
   ;; Validate an optional key buffer (0 length allowed for absent key, else exact 32 bytes).
   (def- read-opt-key32 ((ptr int) (n int)) -> (pair i64 (? str)) !ffi
@@ -102,7 +111,7 @@
           (ar-r (read-opt-key32 ar-ptr ar-len))
           (sy-r (read-opt-key32 sy-ptr sy-len)))
       (cond
-        ((not (fixnump gid)) (cons (SEAL-FFI-ERR-RANGE) nil))
+        ((or (not (fixnump gid)) (fx< gid 0)) (cons (SEAL-FFI-ERR-RANGE) nil))
         ((fx< (car did-r) 0) (cons -6 nil))
         ((fx< (car ar-r) 0) (cons (car ar-r) nil))
         ((fx< (car sy-r) 0) (cons (car sy-r) nil))
@@ -328,6 +337,8 @@
 
   ;; Core full sealed log unseal via scan-sealed-log, emitting unsealed ADML bytes for OP-LOAD.
   ;; req = LE64(seq) || salt[24] || LE64(first) || LE64(cut) || LE64(req_lsn) || LE64(end_p1) || LE32(end_rec) || LE32(max_f) || raw.
+  ;; Special mode end_rec == 2: run strict check-sealed-higher-unlisted-log against seq and raw, returning a
+  ;; 36-byte empty unsealed ADML header iff the unlisted higher log contains ZERO authentic frames.
   (def- do-log-unseal ((kr sl/SealKeyRing) (req str)) -> (pair sl/SealKeyRing (pair i64 str))
     (if (fx< (len req) 72)
       (cons kr (cons (SEAL-FFI-ERR-SPAN) ""))
@@ -337,23 +348,32 @@
              (cut-lsn (read-u60 req 40))
              (req-lsn (read-u60 req 48))
              (end-p1 (read-u60 req 56))
-             (end-rec (not (fx= (bytes-u32-at req 64) 0)))
+             (end-rec-raw (bytes-u32-at req 64))
              (max-f (bytes-u32-at req 68))
-             (raw (sub req 72 (len req)))
-             (end-lsn (if (fx<= end-p1 0) -1 (fx- end-p1 1)))
-             (eff-req (if (fx> req-lsn cut-lsn) req-lsn 0)))
-        (match (sl/scan-sealed-log kr raw seq salt first-lsn 0 eff-req end-lsn end-rec max-f)
-          ((res/Err e) (cons kr (cons (neg-seal-err e) "")))
-          ((res/Ok sc)
-           (let ((salt8 (sub salt 0 8)))
-             (match (lg/adml-header-encode seq salt8 first-lsn)
-               ((res/Err _) (cons kr (cons (SEAL-FFI-ERR-BAD-INNER) "")))
-               ((res/Ok hdr36)
-                (let* (((sb !strbuf) (strbuf-push-str! (strbuf-new (fx+ 36 (len raw))) hdr36))
-                       (full (reencode-frames! sb salt8 (sl/sealedlogscan-frames sc))))
-                  (if (null full)
-                    (cons kr (cons (SEAL-FFI-ERR-BAD-INNER) ""))
-                    (cons kr (cons (len full) full))))))))))))
+             (raw (sub req 72 (len req))))
+        (if (fx= end-rec-raw 2)
+          (match (sl/check-sealed-higher-unlisted-log kr seq raw)
+            ((res/Err e) (cons kr (cons (neg-seal-err e) "")))
+            ((res/Ok _)
+             (let ((s8 (sub salt 0 8)))
+               (match (lg/adml-header-encode seq (if (fx= (len s8) 8) s8 "00000000") 1)
+                 ((res/Err _) (cons kr (cons (SEAL-FFI-ERR-BAD-INNER) "")))
+                 ((res/Ok hdr36) (cons kr (cons (len hdr36) hdr36)))))))
+          (let ((end-rec (not (fx= end-rec-raw 0)))
+                (end-lsn (if (fx<= end-p1 0) -1 (fx- end-p1 1)))
+                (eff-req (if (fx> req-lsn cut-lsn) req-lsn 0)))
+            (match (sl/scan-sealed-log kr raw seq salt first-lsn 0 eff-req end-lsn end-rec max-f)
+              ((res/Err e) (cons kr (cons (neg-seal-err e) "")))
+              ((res/Ok sc)
+               (let ((salt8 (sub salt 0 8)))
+                 (match (lg/adml-header-encode seq salt8 first-lsn)
+                   ((res/Err _) (cons kr (cons (SEAL-FFI-ERR-BAD-INNER) "")))
+                   ((res/Ok hdr36)
+                    (let* (((sb !strbuf) (strbuf-push-str! (strbuf-new (fx+ 36 (len raw))) hdr36))
+                           (full (reencode-frames! sb salt8 (sl/sealedlogscan-frames sc))))
+                      (if (null full)
+                        (cons kr (cons (SEAL-FFI-ERR-BAD-INNER) ""))
+                        (cons kr (cons (len full) full))))))))))))))
 
   ;; Core ADMC sync envelope seal: req = msg_salt[24] || raw_admc.
   (def- do-sync-seal ((kr sl/SealKeyRing) (direction i64) (req str)) -> (pair sl/SealKeyRing (pair i64 str))
@@ -476,9 +496,9 @@
                                        (dst int) (cap int)) -> i64 !ffi
     (let ((n (check-span req-ptr req-len 8 (SEAL-MAX-REQ-BYTES))))
       (cond
-        ((not (fixnump min-gen)) (SEAL-FFI-ERR-RANGE))
+        ((or (not (fixnump min-gen)) (fx< min-gen 0)) (SEAL-FFI-ERR-RANGE))
         ((fx< n 0) n)
-        (t (let ((req (ffi-read-str req-ptr n)))
+        (t (let ((req (read-span-str req-ptr n)))
              (wasm-with-kr h dst cap
                            (lambda ((kr sl/SealKeyRing)) (do-manifest-select-open kr min-gen req))))))))
 
@@ -517,7 +537,7 @@
   (def wasm-seal-log-header-open ((h int) (raw-ptr int) (raw-len int) (dst int) (cap int)) -> i64 !ffi
     (let ((n (check-span raw-ptr raw-len 0 (SEAL-MAX-REQ-BYTES))))
       (if (fx< n 0) n
-        (let ((raw (ffi-read-str raw-ptr n)))
+        (let ((raw (read-span-str raw-ptr n)))
           (wasm-with-kr h dst cap (lambda ((kr sl/SealKeyRing)) (do-log-header-open kr raw)))))))
 
   ;; Seal one ADML log frame over a Wasm32 keyring handle.
@@ -557,7 +577,7 @@
       (cond
         ((not (fixnump expected-dir)) (SEAL-FFI-ERR-RANGE))
         ((fx< n 0) n)
-        (t (let ((env (ffi-read-str env-ptr n)))
+        (t (let ((env (read-span-str env-ptr n)))
              (wasm-with-kr h dst cap (lambda ((kr sl/SealKeyRing)) (do-sync-open kr expected-dir env))))))))
 
   ;; Seal a manifest slot over a native R1 keyring handle.
@@ -572,9 +592,9 @@
                                      (dst int) (cap int)) -> i64 !ffi
     (let ((n (check-span req-ptr req-len 8 (SEAL-MAX-REQ-BYTES))))
       (cond
-        ((not (fixnump min-gen)) (SEAL-FFI-ERR-RANGE))
+        ((or (not (fixnump min-gen)) (fx< min-gen 0)) (SEAL-FFI-ERR-RANGE))
         ((fx< n 0) n)
-        (t (let ((req (ffi-read-str req-ptr n)))
+        (t (let ((req (read-span-str req-ptr n)))
              (r1-with-kr h dst cap
                          (lambda ((kr sl/SealKeyRing)) (do-manifest-select-open kr min-gen req))))))))
 
@@ -612,7 +632,7 @@
   (def r1-seal-log-header-open ((h int) (raw-ptr int) (raw-len int) (dst int) (cap int)) -> i64 !ffi
     (let ((n (check-span raw-ptr raw-len 0 (SEAL-MAX-REQ-BYTES))))
       (if (fx< n 0) n
-        (let ((raw (ffi-read-str raw-ptr n)))
+        (let ((raw (read-span-str raw-ptr n)))
           (r1-with-kr h dst cap (lambda ((kr sl/SealKeyRing)) (do-log-header-open kr raw)))))))
 
   ;; Seal one ADML log frame over a native R1 keyring handle.
@@ -652,5 +672,5 @@
       (cond
         ((not (fixnump expected-dir)) (SEAL-FFI-ERR-RANGE))
         ((fx< n 0) n)
-        (t (let ((env (ffi-read-str env-ptr n)))
+        (t (let ((env (read-span-str env-ptr n)))
              (r1-with-kr h dst cap (lambda ((kr sl/SealKeyRing)) (do-sync-open kr expected-dir env)))))))))
