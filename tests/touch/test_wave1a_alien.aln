@@ -1015,32 +1015,45 @@
 (def- rep-vnode ((n i64) (x ui/VNode) (acc (list ui/VNode))) -> (list ui/VNode)
   (if (<= n 0) acc (rep-vnode (- n 1) x (cons x acc))))
 
+;; Builds n childless boxes keyed from k sharing style st (deep-and-wide admission budget pins).
+(def- leaf-boxes ((n i64) (k i64) (st ui/Style) (acc (list ui/VNode))) -> (list ui/VNode)
+  (if (<= n 0) acc (leaf-boxes (- n 1) (+ k 1) st (cons (ui/v-box k st nil) acc))))
+
+;; Builds a linear chain of n VNodes ending at leaf sharing style st to verify O(AM-ADMIT-MAX-NODES) admission bounds.
+(def- build-chain-vnode ((n i64) (st ui/Style) (leaf ui/VNode)) -> ui/VNode
+  (if (<= n 1) leaf
+    (build-chain-vnode (- n 1) st (ui/v-box n st (list leaf)))))
+
+;; Evaluates admission error of root under legacy profile in its own scope so trees can be reclaimed between checks.
+(def- admit-legacy ((root ui/VNode)) -> i64
+  (lay/view-admit-err (p/AM-PROFILE-LEGACY-V1) (ui/make-viewtree (res/Some root) nil)))
+
 (def- test-w23c-dag-admit-budget () -> i64
-  (let* ((leaf (ui/v-box 1 (ui/default-style) nil))
-         (dag (build-dag-vnode 30 leaf))
-         (e-dag (lay/view-admit-err (p/AM-PROFILE-LEGACY-V1) (ui/make-viewtree (res/Some dag) nil)))
-         ;; Wide 2-parent tree (2*40000 + 3 = 80,003 <= 131,072 AM-ADMIT-MAX-NODES) admits cleanly (0).
-         (c40k (rep-vnode 40000 leaf nil))
-         (wide-ok (ui/v-vstack 2000 (ui/default-style)
-                               (list (ui/v-box 2001 (ui/default-style) c40k)
-                                     (ui/v-box 2002 (ui/default-style) c40k))))
-         (e-ok (lay/view-admit-err (p/AM-PROFILE-LEGACY-V1) (ui/make-viewtree (res/Some wide-ok) nil)))
-         ;; Single parent with 65,537 children (> AM_MAX_CHILDREN=65,536, total 65,538 <= 131,072) hits AM_ERR_INVALID.
-         (c65537 (rep-vnode 65537 leaf nil))
-         (over-kids (ui/v-hstack 2050 (ui/default-style) c65537))
-         (e-inv (lay/view-admit-err (p/AM-PROFILE-LEGACY-V1) (ui/make-viewtree (res/Some over-kids) nil)))
-         ;; Wide 3-parent tree (3*50000 + 4 = 150,004 > 131,072) fails closed with AM_ERR_OOM.
-         (c50k (rep-vnode 50000 leaf nil))
-         (wide-oom (ui/v-vstack 2100 (ui/default-style)
-                                (list (ui/v-box 2101 (ui/default-style) c50k)
-                                      (ui/v-box 2102 (ui/default-style) c50k)
-                                      (ui/v-box 2103 (ui/default-style) c50k))))
-         (e-oom (lay/view-admit-err (p/AM-PROFILE-LEGACY-V1) (ui/make-viewtree (res/Some wide-oom) nil))))
+  (let* ((st (ui/default-style))
+         (leaf (ui/v-box 1 st nil)))
     (progn
-      (assert-eq e-dag (p/AM-ERR-OOM) "shared 30-level VNode DAG fails closed with AM_ERR_OOM")
-      (assert-eq e-ok 0 "2-parent 80,003-node tree stays within AM-ADMIT-MAX-NODES=131072")
-      (assert-eq e-inv (p/AM-ERR-INVALID) "65,537-child parent hits AM_ERR_INVALID before visit cap (R60 parity)")
-      (assert-eq e-oom (p/AM-ERR-OOM) "3-parent 150,004-node tree fails closed with AM_ERR_OOM")
+      (assert-eq (admit-legacy (build-dag-vnode 30 leaf)) (p/AM-ERR-OOM)
+                 "shared 30-level VNode DAG fails closed with AM_ERR_OOM")
+      ;; Wide 2-parent tree (2*40000 + 3 = 80,003 <= 131,072 AM-ADMIT-MAX-NODES) admits cleanly (0).
+      (assert-eq (let ((c40k (rep-vnode 40000 leaf nil)))
+                   (admit-legacy (ui/v-vstack 2000 st (list (ui/v-box 2001 st c40k) (ui/v-box 2002 st c40k)))))
+                 0 "2-parent 80,003-node tree stays within AM-ADMIT-MAX-NODES=131072")
+      ;; Single parent with 65,537 children (> AM_MAX_CHILDREN=65,536, total 65,538 <= 131,072) hits AM_ERR_INVALID.
+      (assert-eq (admit-legacy (ui/v-hstack 2050 st (rep-vnode 65537 leaf nil))) (p/AM-ERR-INVALID)
+                 "65,537-child parent hits AM_ERR_INVALID before visit cap (R60 parity)")
+      ;; Wide 3-parent tree (3*50000 + 4 = 150,004 > 131,072) fails closed with AM_ERR_OOM.
+      (assert-eq (let ((c50k (rep-vnode 50000 leaf nil)))
+                   (admit-legacy (ui/v-vstack 2100 st (list (ui/v-box 2101 st c50k) (ui/v-box 2102 st c50k) (ui/v-box 2103 st c50k)))))
+                 (p/AM-ERR-OOM) "3-parent 150,004-node tree fails closed with AM_ERR_OOM")
+      (assert-eq (admit-legacy (build-chain-vnode 131072 st leaf)) (p/AM-ERR-INVALID)
+                 "131072-node chain passes admit budget and hits AM_MAX_TREE_DEPTH")
+      (assert-eq (admit-legacy (build-chain-vnode 131073 st (ui/v-text 1 st (cat (bytes-byte 255))))) (p/AM-ERR-OOM)
+                 "131073-node deep chain fails closed on push with AM_ERR_OOM before leaf")
+      ;; 200-deep chain over two boxes of 65,435 + 65,434 / 65,435 leaves: 131,072 / 131,073 nodes, depth 203, via admit-frames.
+      (assert-eq (admit-legacy (build-chain-vnode 201 st (ui/v-box 2 st (list (ui/v-box 3 st (leaf-boxes 65435 10 st nil)) (ui/v-box 4 st (leaf-boxes 65434 100000 st nil))))))
+                 0 "131072-node 200-deep, 2 x 65.4k-wide tree is admitted")
+      (assert-eq (admit-legacy (build-chain-vnode 201 st (ui/v-box 2 st (list (ui/v-box 3 st (leaf-boxes 65435 10 st nil)) (ui/v-box 4 st (leaf-boxes 65435 100000 st nil))))))
+                 (p/AM-ERR-OOM) "131073-node 200-deep tree charges admit-frames leaves and fails closed")
       0)))
 
 ;; Execute all Wave 1A Alien test suites.
