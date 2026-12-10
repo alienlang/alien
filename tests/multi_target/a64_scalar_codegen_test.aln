@@ -351,8 +351,9 @@
                             "(((cbz 0 10) (cbz 1 11) (ret) (lbl 10) (bl \"xfn_foo\") (brk 0) (lbl 11) (bl \"xfn_foo\") (brk 0)))") "")))
     (fx+ (ck (and (fx= (vec-ref c1 0) 0) (fx< (string-find (vec-ref c1 1) "stp-off" 0) 0))
            "copy16 refuses TC control-slot stp-off (< 232)" (vec-ref c1 1))
-      (fx+ (ck (and (fx= (vec-ref c2 0) 0) (fx>= (string-find (vec-ref c2 1) "(stp-off 16 16 29 -4)" 0) 0))
-             "fpinit-cross-p refuses partial-overlap [x29, -28] vs [x29, -32]" (vec-ref c2 1))
+      (fx+ (ck (and (fx= (vec-ref c2 0) 0) (fx>= (string-find (vec-ref c2 1) "(stp-off 16 16 29 -4)" 0) 0)
+                    (fp-fold-refused-p comp "(stp-off 5 6 29 -5)") (fp-fold-refused-p comp "(ldp-off 5 6 29 -5)"))
+             "fpinit-cross-p refuses partial-overlap [x29, -28] vs [x29, -32] (8B load, 16B stp-off/ldp-off)" (vec-ref c2 1))
         (fx+ (ck (and (fx= (vec-ref c3 0) 0) (equal (s/trim (vec-ref c3 1)) "nil"))
                "fold-csel-op refuses add-i d==31 (SP vs XZR)" (vec-ref c3 1))
           (fx+ (ck (and (fx= (vec-ref c4 0) 0) (equal (s/trim (vec-ref c4 1)) "nil"))
@@ -362,6 +363,25 @@
               (fx+ (ck (and (fx= (vec-ref c6 0) 0) (fx>= (string-find (vec-ref c6 1) "(lbl 11)" 0) 0))
                      "dedup-traps refuses non-trap bl stub" (vec-ref c6 1))
                    (check-compiler-guards-ext2 comp)))))))))
+
+;; True when `xa-be-a64-peep-pair-ldst` keeps `(stur-x 0 29 -32)` after `(stp-off 16 16 29 -4) mid`, i.e. the dead-init fold
+;; refuses to cross `mid`.
+(def- fp-fold-refused-p ((comp str) (mid str)) -> bool !exec
+  (let ((r (sh/exec-cmd (list comp "--call" "xa-be-a64-peep-pair-ldst" "--args"
+                          (cat "(((stp-off 16 16 29 -4) " (cat mid " (stur-x 0 29 -32) (ret)) nil)"))) "")))
+    (and (fx= (vec-ref r 0) 0) (fx>= (string-find (vec-ref r 1) "(stur-x 0 29 -32)" 0) 0))))
+
+;; Stores of `sts` whose `dedup-traps` verdict on two identical `rt_prim_oob` stubs is not `off` (t: the store meets the
+;; catch-record top `[x28 + 208, x28 + 216)`, so both stubs stay; nil: the stubs merge), space-joined onto `acc`.
+(def- ctop-dedup-mismatches ((comp str) (sts (list str)) (off bool) (acc str)) -> str !exec
+  (if (null sts)
+    acc
+    (let* ((r (sh/exec-cmd (list comp "--call" "xa-be-a64-peep-dedup-traps" "--args"
+                             (cat "((" (cat (car sts) " (cbz 0 10) (cbz 1 11) (ret) (lbl 10) (bl \"rt_prim_oob\") (brk 0) (lbl 11) (bl \"rt_prim_oob\") (brk 0)))"))) ""))
+           (out (vec-ref r 1))
+           (ok (and (fx= (vec-ref r 0) 0)
+                    (fx>= (string-find out (if off "(lbl 11)" "(cbz 1 10)") 0) 0))))
+      (ctop-dedup-mismatches comp (cdr sts) off (if ok acc (cat acc (cat " " (car sts))))))))
 
 ;; Pin x29 redefinition, copy16 224/232 and fp-init off >= -8 / 1-byte overlap boundaries, and catch-top store widths.
 (def- check-compiler-guards-ext2 ((comp str)) -> i64 (!io !exec)
@@ -386,11 +406,23 @@
          (g9 (sh/exec-cmd (list comp "--call" "xa-be-a64-peep-dedup-traps" "--args"
                             "(((str-x 2 28 208) (cbz 0 10) (cbz 1 11) (ret) (lbl 10) (bl \"rt_prim_oob\") (brk 0) (lbl 11) (bl \"rt_prim_oob\") (brk 0)))") ""))
          (g10 (sh/exec-cmd (list comp "--call" "xa-be-a64-peep-dedup-traps" "--args"
-                             "(((stp-off 2 3 28 26) (cbz 0 10) (cbz 1 11) (ret) (lbl 10) (bl \"rt_prim_oob\") (brk 0) (lbl 11) (bl \"rt_prim_oob\") (brk 0)))") "")))
+                             "(((stp-off 2 3 28 26) (cbz 0 10) (cbz 1 11) (ret) (lbl 10) (bl \"rt_prim_oob\") (brk 0) (lbl 11) (bl \"rt_prim_oob\") (brk 0)))") ""))
+         (m10 (cat (ctop-dedup-mismatches
+                     comp (list "(stur-x 2 28 201)" "(str-d 2 28 208)" "(stur-d 2 28 215)" "(str-w 2 28 212)" "(stur-w 2 28 205)"
+                                "(str-s 2 28 208)" "(stur-s 2 28 215)" "(str-h 2 28 214)" "(stur-h 2 28 207)" "(str-b 2 28 208)"
+                                "(stur-b 2 28 215)" "(str-q 2 28 208)" "(stur-q 2 28 193)" "(stp-off 2 3 28 25)"
+                                "(stp-d-off 2 3 28 25)" "(stp-q-off 2 3 28 12)" "(stp-q-off 2 3 28 13)")
+                     t "")
+                   (ctop-dedup-mismatches
+                     comp (list "(stur-x 2 28 200)" "(stur-x 2 28 216)" "(stur-w 2 28 204)" "(stur-h 2 28 206)" "(stur-b 2 28 207)"
+                                "(stur-b 2 28 216)" "(stur-q 2 28 192)" "(stp-off 2 3 28 24)" "(stp-off 16 17 28 27)"
+                                "(stp-d-off 2 3 28 27)" "(stp-q-off 2 3 28 11)" "(stp-q-off 2 3 28 14)" "(str-x 2 27 208)")
+                     nil ""))))
     (fx+ (ck (and (fx= (vec-ref g1 0) 0) (fx>= (string-find (vec-ref g1 1) "(stur-x 0 29 -32)" 0) 0))
            "fpinit-cross-p refuses crossing ldr x29 (frame base redefined)" (vec-ref g1 1))
-      (fx+ (ck (and (fx= (vec-ref g2 0) 0) (fx>= (string-find (vec-ref g2 1) "(stur-x 0 29 -32)" 0) 0))
-             "fpinit-cross-p refuses crossing ldp-off into x29" (vec-ref g2 1))
+      (fx+ (ck (and (fx= (vec-ref g2 0) 0) (fx>= (string-find (vec-ref g2 1) "(stur-x 0 29 -32)" 0) 0)
+                    (fp-fold-refused-p comp "(ldp-off 29 5 29 -2)"))
+             "fpinit-cross-p refuses crossing ldp-off into x29 (either destination)" (vec-ref g2 1))
         (fx+ (ck (and (fx= (vec-ref g3 0) 0) (fx< (string-find (vec-ref g3 1) "ldp-off" 0) 0))
                "ldp pairing refuses hoisting ldr x29 over an [x29] store" (vec-ref g3 1))
           (fx+ (ck (and (fx= (vec-ref g4 0) 0) (fx< (string-find (vec-ref g4 1) "stp-off" 0) 0))
@@ -400,14 +432,17 @@
               (fx+ (ck (and (fx= (vec-ref g6 0) 0) (fx>= (string-find (vec-ref g6 1) "(stur-x 0 29 0)" 0) 0)
                             (fx= (vec-ref g6b 0) 0) (fx>= (string-find (vec-ref g6b 1) "(stur-x 0 29 -8)" 0) 0))
                      "fold-dead-fp-init refuses off >= -8 (slots 0 and -8)" (cat (vec-ref g6 1) (vec-ref g6b 1)))
-                (fx+ (ck (and (fx= (vec-ref g7 0) 0) (fx>= (string-find (vec-ref g7 1) "(stur-x 0 29 -32)" 0) 0))
-                       "fpinit-cross-p refuses a 1-byte load overlap" (vec-ref g7 1))
-                  (fx+ (ck (and (fx= (vec-ref g8 0) 0) (fx>= (string-find (vec-ref g8 1) "(stur-x 0 29 -32)" 0) 0))
-                         "fpinit-cross-p refuses a 1-byte store overlap" (vec-ref g8 1))
+                (fx+ (ck (and (fx= (vec-ref g7 0) 0) (fx>= (string-find (vec-ref g7 1) "(stur-x 0 29 -32)" 0) 0)
+                              (fp-fold-refused-p comp "(ldur-x 5 29 -39)"))
+                       "fpinit-cross-p refuses a 1-byte load overlap (both ends)" (vec-ref g7 1))
+                  (fx+ (ck (and (fx= (vec-ref g8 0) 0) (fx>= (string-find (vec-ref g8 1) "(stur-x 0 29 -32)" 0) 0)
+                                (fp-fold-refused-p comp "(stur-x 5 29 -25)"))
+                         "fpinit-cross-p refuses a 1-byte store overlap (both ends)" (vec-ref g8 1))
                     (fx+ (ck (and (fx= (vec-ref g9 0) 0) (fx>= (string-find (vec-ref g9 1) "(lbl 11)" 0) 0))
                            "dedup-traps off when str-x writes catch-top [x28 + 208]" (vec-ref g9 1))
-                         (ck (and (fx= (vec-ref g10 0) 0) (fx>= (string-find (vec-ref g10 1) "(lbl 11)" 0) 0))
-                           "dedup-traps off when stp-off covers catch-top [x28 + 208]" (vec-ref g10 1)))))))))))))
+                         (ck (and (fx= (vec-ref g10 0) 0) (fx>= (string-find (vec-ref g10 1) "(lbl 11)" 0) 0) (fx= (len m10) 0))
+                           "dedup-traps off when stp-off covers catch-top [x28 + 208] (and exactly when any store width meets it)"
+                           (cat (cat "store-width mismatches:" m10) (cat " | " (vec-ref g10 1)))))))))))))))
 
 ;; Verify compiler-level ldp guards (xA==xBase, xA==xB, out-of-range >504) and exact +/-32 KiB tbz & +/-1 MiB cbz layout boundaries.
 (def- check-compiler-guards ((comp str)) -> i64 (!io !exec)
