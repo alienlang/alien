@@ -2,7 +2,8 @@
 
 (module webp_transform
   (export RgbaReady rgbaready-data rgbaready-defer-green rgbaready-defer-pal
-          decode-transforms decode-transforms-for-rgba decode-transforms-for-rgba-lim bundle-bits)
+          decode-transforms decode-transforms-for-rgba decode-transforms-for-rgba-lim
+          decode-transforms-for-rgba-budget bundle-bits)
   (import result :as res)
   (import webp_huffman :as h)
   (import webp_pixels :as p)
@@ -425,6 +426,92 @@
                             (cons (make-transform 2 w 0 (i32-vec-make 0 0)) trs)
                             limit max-pixels rem-huff defer-last?))
                (t (read-spatial in advance w height m trs kind limit max-pixels rem-huff defer-last?))))))))
+
+  ;; Decodes the color index table sub-image threading dual (rem-lut, rem-work) budgets.
+  (def- read-palette-budget ((in h/BitInput) (bit0 i64) (w i64) (height i64) (seen i64) (trs (list Transform))
+                              (limit i64) (max-pixels i64) (rem-lut i64) (rem-work i64))
+                              -> (res/Result (pair RgbaReady (pair i64 i64)) str)
+    (let ((v (h/read-bits in bit0 8)))
+      (if (fx< v 0)
+        (res/Err "webp: truncated color index table")
+        (let* ((pal-n (fx+ v 1))
+               (shift (bundle-bits pal-n))
+               (pad-sz (if (fx= shift 0) 256 (fxshl 1 (fxshr 8 shift))))
+               (ppix (p/decode-pixels-owned-budget in (fx+ bit0 8) pal-n 1 nil limit 256 rem-lut rem-work))
+               (plen (i32-vec-len ppix))
+               (pst (i32-vec-ref ppix (fx- plen 5)))
+               (pnext (i32-vec-ref ppix (fx- plen 4)))
+               (plut (i32-vec-ref ppix (fx- plen 3)))
+               (pwork (fxor (i32-vec-ref ppix (fx- plen 2)) (fxshl (i32-vec-ref ppix (fx- plen 1)) 31))))
+          (if (fx< pst 0)
+            (res/Err (p/code-err-msg pst))
+            (let ((tab (palette-undo ppix 0 pal-n 0 (i32-vec-make pad-sz 0))))
+              (transforms-budget in pnext (p/ceil-shift w shift) height seen
+                                 (cons (make-transform 3 w shift tab) trs) limit max-pixels plut pwork)))))))
+
+  ;; Decodes predictor or cross-color tile sub-image threading dual (rem-lut, rem-work) budgets.
+  (def- read-spatial-budget ((in h/BitInput) (bit0 i64) (w i64) (height i64) (seen i64) (trs (list Transform))
+                              (kind i64) (limit i64) (max-pixels i64) (rem-lut i64) (rem-work i64))
+                              -> (res/Result (pair RgbaReady (pair i64 i64)) str)
+    (let ((v (h/read-bits in bit0 3)))
+      (if (fx< v 0)
+        (res/Err "webp: truncated spatial transform")
+        (let* ((shift (fx+ v 2))
+               (sw (p/ceil-shift w shift))
+               (sh (p/ceil-shift height shift))
+               (spix (p/decode-pixels-owned-budget in (fx+ bit0 3) sw sh nil limit max-pixels rem-lut rem-work))
+               (slen (i32-vec-len spix))
+               (sst (i32-vec-ref spix (fx- slen 5)))
+               (snext (i32-vec-ref spix (fx- slen 4)))
+               (slut (i32-vec-ref spix (fx- slen 3)))
+               (swork (fxor (i32-vec-ref spix (fx- slen 2)) (fxshl (i32-vec-ref spix (fx- slen 1)) 31))))
+          (cond
+            ((fx< sst 0) (res/Err (p/code-err-msg sst)))
+            ((and (fx= kind 0) (not (valid-modes spix 0 (fx* sw sh))))
+             (res/Err "webp: invalid predictor mode"))
+            (t
+             (transforms-budget in snext w height seen
+                                (cons (make-transform kind w shift spix) trs) limit max-pixels slut swork)))))))
+
+  ;; Decodes VP8L transforms and main raster threading dual (rem-lut, rem-work) budgets.
+  (def- transforms-budget ((in h/BitInput) (bit0 i64) (w i64) (height i64) (seen i64) (trs (list Transform))
+                           (limit i64) (max-pixels i64) (rem-lut i64) (rem-work i64))
+                           -> (res/Result (pair RgbaReady (pair i64 i64)) str)
+    (let* ((flag (h/read-bits in bit0 1)) (q (fx+ bit0 1)))
+      (cond
+        ((fx< flag 0) (res/Err "webp: truncated transform list"))
+        ((fx= flag 0)
+         (let* (((out !i32-vec) (p/decode-pixels-owned-budget in q w height t limit max-pixels rem-lut rem-work))
+                (blen (i32-vec-len out))
+                (st (i32-vec-ref out (fx- blen 5)))
+                (rlut (i32-vec-ref out (fx- blen 3)))
+                (rwork (fxor (i32-vec-ref out (fx- blen 2)) (fxshl (i32-vec-ref out (fx- blen 1)) 31))))
+           (if (fx< st 0)
+             (res/Err (p/code-err-msg st))
+             (res/Ok (cons (inverses! out trs height t) (cons rlut rwork))))))
+        (t (let* ((kind (h/read-bits in q 2))
+                  (bit (if (fx< kind 0) 0 (fxshl 1 kind)))
+                  (advance (fx+ q 2))
+                  (m (fxor seen bit)))
+             (cond
+               ((or (fx= bit 0) (not (fx= (fxand seen bit) 0))) (res/Err "webp: duplicate or truncated transform"))
+               ((fx= kind 3) (read-palette-budget in advance w height m trs limit max-pixels rem-lut rem-work))
+               ((fx= kind 2)
+                (transforms-budget in advance w height m
+                                   (cons (make-transform 2 w 0 (i32-vec-make 0 0)) trs)
+                                   limit max-pixels rem-lut rem-work))
+               (t (read-spatial-budget in advance w height m trs kind limit max-pixels rem-lut rem-work))))))))
+
+  ;; Dual-budget VP8L decoder entry point threading (rem-lut <= 8,388,608, rem-work <= 1<<36).
+  (def decode-transforms-for-rgba-budget ((in h/BitInput) (bit0 i64) (w i64) (height i64)
+                                          (limit i64) (max-pixels i64) (rem-lut i64) (rem-work i64))
+                                          -> (res/Result (pair RgbaReady (pair i64 i64)) str)
+    (let ((cap (cond ((fx< max-pixels 0) 0) ((fx> max-pixels 16777216) 16777216) (t max-pixels))))
+      (cond
+        ((or (fx<= w 0) (fx<= height 0) (fx<= cap 0) (fx> w (fx/ cap height)))
+         (res/Err "webp: invalid image stream"))
+        ((fx< rem-work 0) (res/Err "webp: animation work limit exceeded"))
+        (t (transforms-budget in bit0 w height 0 nil limit cap rem-lut rem-work)))))
 
   ;; Decodes VP8L under explicit max-pixels (<= 16,777,216) for RGBA packing; validates original (w, height) first.
   ;; Returned RgbaReady.data has length >= w*height; RGBA packer iterates strictly 0..w*height-1.

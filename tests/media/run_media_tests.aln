@@ -27,7 +27,8 @@
         (list "tests/media/png_mutants_test.aln" "MEDIA_PNG_MUTANTS_OK")
         (list "tests/media/vp8l_mutants_test.aln" "MEDIA_VP8L_MUTANTS_OK")
         (list "tests/media/w5_camera_test.aln" "MEDIA_W5_CAMERA_OK")
-        (list "tests/media/w5_admission_test.aln" "MEDIA_W5_ADMISSION_OK")))
+        (list "tests/media/w5_admission_test.aln" "MEDIA_W5_ADMISSION_OK")
+        (list "tests/media/webp_vp8_test.aln" "MEDIA_WEBP_VP8_OK")))
 
 ;; Per-process caps for every suite binary: wall-clock seconds and virtual memory in KiB.
 (def- timeout-s () -> str "600")
@@ -168,7 +169,7 @@
              (t "")))
       ((equal marker "MEDIA_CHARTS_OK")
        (if (and (fx= (length ws) 6) (uint? (nth 1 ws)) (equal (nth 2 ws) "generated")) "" "malformed chart record"))
-      ((or (equal marker "MEDIA_W5_CAMERA_OK") (equal marker "MEDIA_W5_ADMISSION_OK"))
+      ((or (equal marker "MEDIA_W5_CAMERA_OK") (equal marker "MEDIA_W5_ADMISSION_OK") (equal marker "MEDIA_WEBP_VP8_OK"))
        (if (fx= (length ws) 1) "" (cat "malformed " marker " record")))
       ((equal marker "MEDIA_ORACLES_OK")
        (if (and (keys-exact? (cdr ws) (list "groups" "fault_tests" "telemetry")) (equal (field rec "groups") "8")

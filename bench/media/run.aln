@@ -346,7 +346,7 @@
 ;; The SHA-256 of each built archive of a prefix (the fault prefix has only the libwebp archives) and of its installed
 ;; header tree, which the arms compile against.
 (def- libs-digest ((prefix str)) -> str (!fs-ro !exec !try)
-  (cat (s/join-nonempty (lib-digests prefix (list "libz.a" "libpng16.a" "libwebp.a" "libwebpdecoder.a" "libsharpyuv.a") nil) ",")
+  (cat (s/join-nonempty (lib-digests prefix (list "libz.a" "libpng16.a" "libwebp.a" "libwebpdecoder.a" "libwebpdemux.a" "libsharpyuv.a") nil) ",")
        ",include:" (tree-digest prefix "include")))
 
 ;; name:sha for each archive present.
@@ -418,7 +418,7 @@
 ;; Builds one flavor of the pinned libraries ("plain", "san", or "fault") into its prefix unless already stamped.
 (def- build-flavor ((t0 Tools) (deps str) (cc str) (flavor str) (prebuilt-only bool)) -> str (!io !fs !fs-ro !exec !try)
   (let ((prefix (build-flavor-raw t0 deps cc flavor prebuilt-only)))
-    (if (instrumented-ok t0 prefix (equal flavor "san") (list "libz.a" "libpng16.a" "libwebp.a" "libwebpdecoder.a" "libsharpyuv.a"))
+    (if (instrumented-ok t0 prefix (equal flavor "san") (list "libz.a" "libpng16.a" "libwebp.a" "libwebpdecoder.a" "libwebpdemux.a" "libsharpyuv.a"))
       prefix
       (error (cat "bench/media: " prefix (if (equal flavor "san") " has an archive without sanitizer instrumentation" " has an instrumented archive"))))))
 
@@ -504,9 +504,11 @@
 (def- check-allocators ((t0 Tools) (prefix str)) -> str (!fs-ro !exec !try)
   (let* ((dec (undefined t0 (sh/path-join prefix "lib/libwebpdecoder.a")))
          (enc (undefined t0 (sh/path-join prefix "lib/libwebp.a")))
+         (demux (if (sh/file-p (sh/path-join prefix "lib/libwebpdemux.a")) (undefined t0 (sh/path-join prefix "lib/libwebpdemux.a")) nil))
          (sharp (undefined t0 (sh/path-join prefix "lib/libsharpyuv.a")))
          (direct (append (append (refs dec "malloc" nil) (refs dec "calloc" nil)) (append (refs dec "realloc" nil)
-                         (append (append (refs enc "malloc" nil) (refs enc "calloc" nil)) (refs enc "realloc" nil)))))
+                         (append (append (refs enc "malloc" nil) (refs enc "calloc" nil)) (append (refs enc "realloc" nil)
+                                 (append (refs demux "malloc" nil) (append (refs demux "calloc" nil) (refs demux "realloc" nil))))))))
          (hooks-ok (and (all-utils (refs dec "media_rec_malloc" nil)) (all-utils (refs dec "media_rec_calloc" nil))
                         (all-utils (refs dec "media_cap_refusal" nil)) (all-utils (refs enc "media_rec_malloc" nil))
                         (all-utils (refs enc "media_rec_calloc" nil)) (all-utils (refs enc "media_cap_refusal" nil))))
