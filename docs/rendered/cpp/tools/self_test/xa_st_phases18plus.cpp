@@ -1477,12 +1477,12 @@ inline AlVal al_monitor(const AlVal&) { return nullptr; }
         "--auto-xao",
         "--target",
         "aarch64-linux",
-        "-O2",
+        "--acr",
         "--bin",
         bad_out
       ),
-      ("does not support -O2")(),
-      "Phase17D-rej-autoxao-a64-o2"
+      "--acr"("x86-64-linux only"),
+      "Phase17D-rej-autoxao-a64-acr"
     ),
     _fail(
       cli_bin(

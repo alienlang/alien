@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 109 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 110 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -834,6 +834,18 @@ pub fn xa_dwc_st_pair_pop(sp: Val, fp: Val, sv: Val, n: Val) -> Val {
     }
 }
 
+/// AArch64 nested call-bracket pop `ldp x29, x30, [sp], #n` closing a verified `stp x29, x30, [sp, #-n]!; bl; ldp`:
+/// when it closes the outermost frame push (`sv == sp`), restore as a normal epilogue pop; inside an existing frame
+/// (`sv != sp`), pop `sp` back by `n` while preserving `fp` and `sv` (the pushed `x29` was restored unchanged).
+pub fn xa_dwc_st_pair_pop_nested(sp: Val, fp: Val, sv: Val, n: Val) -> Val {
+    let sp2 = (if (sp < n) { -1 } else { al_wrap((sp - n)) });
+    if ((sp >= n) && (sv == sp)) {
+        xa_dwc_st(sp2, -1, 0)
+    } else {
+        xa_dwc_st(sp2, fp, sv)
+    }
+}
+
 /// Transfer one decoded instruction `pk` over a strong state: the frame fields, then the saved bit, which the
 /// instruction completing the callee-saved set (kind 21) sets and any frame teardown or other write to fp clears.
 pub fn xa_dwc_step_strong(st: Val, pk: Val, a64: Val) -> Val {
@@ -846,6 +858,7 @@ pub fn xa_dwc_step_strong(st: Val, pk: Val, a64: Val) -> Val {
         (k == 14) ||
         (k == 15) ||
         (k == 20) ||
+        ((k == 22) && (xa_dwc_st_sv(r) == 0)) ||
         ((k == 2) && (xa_dwc_pk_arg(pk) == 5))) {
         xa_dwc_st_with_cs(r, None)
     } else {
@@ -917,6 +930,9 @@ pub fn xa_dwc_step_frame(st: Val, pk: Val, a64: Val) -> Val {
         }
         20 => {
             xa_dwc_st_pair_pop(sp, fp, sv, a)
+        }
+        22 => {
+            xa_dwc_st_pair_pop_nested(sp, fp, sv, a)
         }
         _ => {
             st
@@ -1325,8 +1341,13 @@ pub fn xa_dwc_fn_rows(s: Val, off: Val, fnlen: Val, seed: Val, a64: Val) -> Val 
     } else {
         None
     };
-    let csr = (if (!al_truthy(&(head(dec)))) { None } else { (if al_truthy(&(a64)) { (if (seed == xa_dwc_st_entry_a64()) { xa_dwa_cs_scan(s, off, fnlen, evs0, tgts) } else { None }) } else { xa_dwc_cs_scan(evs0, 0, 0, -1, None, tgts) }) });
-    let evs = (if csr.is_none() { evs0 } else { (if al_truthy(&(a64)) { xa_dwa_cs_mark(evs0, tail(csr), None) } else { xa_dwc_cs_mark(evs0, tail(csr), None) }) });
+    let evs1 = if (al_truthy(&(a64)) && al_truthy(&(head(dec)))) {
+        xa_dwa_mark_call_brackets(evs0, fnlen, tgts, None)
+    } else {
+        evs0
+    };
+    let csr = (if (!al_truthy(&(head(dec)))) { None } else { (if al_truthy(&(a64)) { (if (seed == xa_dwc_st_entry_a64()) { xa_dwa_cs_scan(s, off, fnlen, evs1, tgts) } else { None }) } else { xa_dwc_cs_scan(evs1, 0, 0, -1, None, tgts) }) });
+    let evs = (if csr.is_none() { evs1 } else { (if al_truthy(&(a64)) { xa_dwa_cs_mark(evs1, tail(csr), None) } else { xa_dwc_cs_mark(evs1, tail(csr), None) }) });
     if ((!al_truthy(&(head(dec)))) ||
         (!(al_truthy(&(xa_dwc_fn_check_targets(s, off, al_wrap((off + fnlen)), off, tgts, a64)))))) {
         None

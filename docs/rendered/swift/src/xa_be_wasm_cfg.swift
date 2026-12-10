@@ -1076,7 +1076,12 @@ func xaBeWasmMayGrowP(_ ins: Any?, _ ng: Any?) -> Any? {
     let op = String(xaAirInstOp(ins))
     if xaBeWasmSafepointP(ins, ng) != nil {
         return true
-    } else if (op == "call.ext.raw" || op == "l.sys" || op == "call" || op == "call.u" || op == "call.clo") {
+    } else if (op == "call.ext.raw" ||
+        op == "l.sys" ||
+        op == "l.store.wb" ||
+        op == "call" ||
+        op == "call.u" ||
+        op == "call.clo") {
         return true
     } else if op == "call.rt" {
         let nm = xaAirVCalleeName(xaAirInstArgs(ins))
