@@ -203,10 +203,15 @@
          ((res/Ok im)
            (cond
              ((fx= dst-fmt 2)
-              (let ((clim (ic/codec-limits (wirelimits-mw wl) (wirelimits-mh wl)
-                                           (wirelimits-mpx wl) (wirelimits-mb wl)
-                                           max-out (wirelimits-mfr wl) 524288))
-                    (wopts (wenc/webp-encode-opts 0 t t max-out 0)))
+              (let* ((emout
+                       (cond
+                         ((fx< max-out 1024) 1024)
+                         ((fx> max-out 67108864) 67108864)
+                         (t max-out)))
+                     (clim (ic/codec-limits (wirelimits-mw wl) (wirelimits-mh wl)
+                                            (wirelimits-mpx wl) (wirelimits-mb wl)
+                                            emout (wirelimits-mfr wl) 524288))
+                     (wopts (wenc/webp-encode-opts 0 t t emout 0)))
                 (wenc/encode-with-opts im wopts clim)))
              ((fx= dst-fmt 3)
               (let* ((emout

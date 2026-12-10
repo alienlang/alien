@@ -247,11 +247,19 @@
   (def wpan-peer-ctr-new ((peer-id i64)) -> WpanPeerCtrState
     (make-wpanpeerctrstate peer-id 0 0 nil nil 0 nil))
 
-  ;; Restore persisted TX reservation end and RX replay floor after reboot, forcing a fresh TX reserve.
+  ;; Restore persisted TX reservation end and RX replay floor after reboot, failing closed on corrupt negative/overflow inputs.
   (def wpan-peer-ctr-restore ((peer-id i64) (persisted-reserved-end i64)
                               (has-rx-fc bool) (persisted-rx-floor i64)) -> WpanPeerCtrState
-    (let ((end-clamped (if (fx< persisted-reserved-end 0) 0 persisted-reserved-end))
-          (rx-clamped (if (or (not has-rx-fc) (fx< persisted-rx-floor 0)) 0 persisted-rx-floor)))
+    (let ((end-clamped (if (or (fx< persisted-reserved-end 0)
+                               (fx> persisted-reserved-end (WPAN-TX-FC-MAX)))
+                         (WPAN-TX-FC-MAX)
+                         persisted-reserved-end))
+          (rx-clamped (cond
+                        ((not has-rx-fc) 0)
+                        ((or (fx< persisted-rx-floor 0)
+                             (fx>= persisted-rx-floor (WPAN-RX-FC-MAX)))
+                         (WPAN-RX-FC-MAX))
+                        (t persisted-rx-floor))))
       (make-wpanpeerctrstate peer-id end-clamped end-clamped nil has-rx-fc rx-clamped has-rx-fc)))
 
   ;; Durably reserve the next +256 TX frame-counter stride, clamped at WPAN-TX-FC-MAX.
@@ -261,8 +269,8 @@
       (cond
         ((not durable-ok)
          (res/Err "ERR_NOSYS: persistent_tx_ctr_unconfirmed"))
-        ((fx< next-fc 0)
-         (res/Err "ERR_ARG: negative tx_fc_next"))
+        ((or (fx< next-fc 0) (fx< cur-end 0) (fx> cur-end (WPAN-TX-FC-MAX)))
+         (res/Err "ERR_ARG: invalid tx_fc counter bounds"))
         ((fx>= next-fc (WPAN-TX-FC-MAX))
          (res/Err "ERR_LIMIT: tx_fc_max_exhausted"))
         (t
@@ -345,6 +353,8 @@
          (res/Err "ERR_ARG: peer_id mismatch"))
         ((not (fx= f-sec req-sec))
          (res/Err "ERR_RIGHTS: WPAN sec_level mismatch"))
+        ((not (fx= (len (wpanmacframe-dst-ext frame)) 8))
+         (res/Err "ERR_ARG: WPAN dst_ext must be 8 bytes"))
         ((not (equal (wpanmacframe-src-ext frame) (wpanpeerconfig-ext-addr peer)))
          (res/Err "ERR_RIGHTS: WPAN src_ext mismatch"))
         ((not (fx= (wpanmacframe-pan-id frame) (wpanpeerconfig-pan-id peer)))
@@ -842,10 +852,14 @@
                  ((not (wla/os-wl-6lo-frag-ok 1 scount dgram-size 0 flen 1 0 1 udp-elided-i
                                               now-ms exp-ms rfkill quarantined))
                   (res/Err "ERR_STATE: os-wl-6lo-frag-ok refused FRAG1"))
+                 ((not (equal (sub patched 8 24) (wpanpeerconfig-peer-ipv6 peer)))
+                  (res/Err "ERR_RIGHTS: peer_src_ipv6_mismatch"))
                  ((fx= flen dgram-size)
                   (match (validate-completed-ipv6 patched dgram-size peer)
                     ((res/Err e) (res/Err e))
                     ((res/Ok pkt) (res/Ok (cons tbl pkt)))))
+                 ((not (fx= (fxand flen 7) 0))
+                  (res/Err "ERR_NET_PROTO: non-final FRAG1 uncompressed length must be 8-byte aligned"))
                  (t
                   (let* ((chunks (put (map) 0 patched))
                          (slot (make-sixlofragslot
