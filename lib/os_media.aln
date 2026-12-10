@@ -1,90 +1,75 @@
-;;; lib/os_media.aln -- Media brokers (CameraCap, MicCap, SpeakerCap), HW-HAL AOSCP1 capture permits,
-;;; session/sensor FSM, protected preview, trusted shutter, PNG still capture, atomic publication,
-;;; microphone PCM blocks and speaker mixing/fencing.
+;;; lib/os_media.aln -- Public facade for media brokers (CameraCap, MicCap, SpeakerCap),
+;;; HW-HAL AOSCP1 capture permits, session/sensor FSM, capture/delivery and speaker mixing.
 ;;;
-;;; 100% pure (--caps none --strict-types); imports result, os_access, os_ui_access, os_ui_caps,
-;;; os_display, png_enc and audio_pcm (subset of Section 2.2 item 12; errors use os_sys registry tokens).
-;;; Specification: docs/ALIEN-OS-DESKTOP-SHELL-DESIGN.md Sections 4.1-4.3, 8.1-8.5, Appendices A, C.
+;;; Re-exports 100% of the public API (constants, structs, constructors/predicates/accessors,
+;;; and broker/session/speaker operations) from cohesive submodules os_media_state,
+;;; os_media_session, and os_media_ops. 100% pure (--caps none --strict-types).
 
 (module os_media
   (export
-    ;; Session, sensor, LED, power-loss and speaker states (Sections 4.1, 8.1-8.5)
-    MEDIA-CLOSED MEDIA-PENDING-INDICATOR MEDIA-ACTIVE MEDIA-LINGER
-    SENSOR-OFF SENSOR-ON-REQUESTED SENSOR-ON SENSOR-OFF-REQUESTED
-    LED-NONE LED-SOFTWARE LED-HARDWIRED
-    SENSOR-CAMERA SENSOR-MIC
+    MEDIA-CLOSED MEDIA-PENDING-INDICATOR MEDIA-ACTIVE MEDIA-LINGER SENSOR-OFF SENSOR-ON-REQUESTED
+    SENSOR-ON SENSOR-OFF-REQUESTED LED-NONE LED-SOFTWARE LED-HARDWIRED SENSOR-CAMERA SENSOR-MIC
     POWER-LOST-DEADMAN POWER-LOST-EXPIRED POWER-LOST-FAULT POWER-LOST-RAIL-OFF
-    SPEAKER-FLUSH-FLUSHED SPEAKER-FLUSH-FAILED SPEAKER-FLUSH-UNKNOWN
-    ;; Fixed media constants (Section 4.1)
-    SENSOR-PERMIT-MS INDICATOR-LINGER-MS SENSOR-OFF-ACK-MS UI-MAX-STILLS UI-STILL-QUEUE
-    UI-STILL-MAX-BYTES UI-PCM-QUEUE UI-PCM-RATE UI-PCM-BLOCK-FRAMES UI-SPEAKER-MAX-FRAMES
-    UI-SPEAKER-SOURCE-QUEUE UI-PERMIT-SEQLOCK-RETRIES
-    ;; Structs (Appendix A + broker containers)
-    MediaSession make-mediasession mediasession-p
-    mediasession-sess-id mediasession-sess-epoch mediasession-kind mediasession-display-epoch
-    mediasession-owner-boot mediasession-owner-dom mediasession-owner-gen mediasession-cap-slot
+    SPEAKER-FLUSH-FLUSHED SPEAKER-FLUSH-FAILED SPEAKER-FLUSH-UNKNOWN SENSOR-PERMIT-MS
+    INDICATOR-LINGER-MS SENSOR-OFF-ACK-MS UI-MAX-STILLS UI-STILL-QUEUE UI-STILL-MAX-BYTES
+    UI-PCM-QUEUE UI-PCM-RATE UI-PCM-BLOCK-FRAMES UI-SPEAKER-MAX-FRAMES UI-SPEAKER-SOURCE-QUEUE
+    UI-PERMIT-SEQLOCK-RETRIES MediaSession make-mediasession mediasession-p mediasession-sess-id
+    mediasession-sess-epoch mediasession-kind mediasession-display-epoch mediasession-owner-boot
+    mediasession-owner-dom mediasession-owner-gen mediasession-cap-slot
     mediasession-req-surface-id mediasession-req-surf-epoch mediasession-egress-epoch
     mediasession-sink-mask mediasession-lease-exp mediasession-state mediasession-sensor-state
     mediasession-power-epoch mediasession-outstanding-cmd-id mediasession-ind-seq
     mediasession-last-capture-ms mediasession-off-ack-ms mediasession-stills-reservable
     mediasession-still-reservations mediasession-blocks-left mediasession-preview-surface-id
     mediasession-delivery-enabled mediasession-last-renewal-fseq mediasession-last-heartbeat-ms
-    mediasession-expiry-rail-off
-    SampleIdentity make-sampleidentity sampleidentity-p
+    mediasession-expiry-rail-off SampleIdentity make-sampleidentity sampleidentity-p
     sampleidentity-boot-id sampleidentity-display-epoch sampleidentity-attach-epoch
     sampleidentity-sess-id sampleidentity-sess-epoch sampleidentity-power-epoch
     sampleidentity-acq-id sampleidentity-item-id sampleidentity-capture-ms
-    sampleidentity-producer-incarnation
-    CapturePermit make-capturepermit capturepermit-p
+    sampleidentity-producer-incarnation CapturePermit make-capturepermit capturepermit-p
     capturepermit-boot-id capturepermit-sensor capturepermit-sess-id capturepermit-sess-epoch
     capturepermit-power-epoch capturepermit-display-epoch capturepermit-expires-ms
     capturepermit-revocation-gen capturepermit-renewal-enable capturepermit-enable-epoch
-    capturepermit-fence-gen capturepermit-seqlock
-    SensorHwState make-sensorhwstate sensorhwstate-p
-    sensorhwstate-sensor sensorhwstate-state sensorhwstate-power-epoch
+    capturepermit-fence-gen capturepermit-seqlock SensorHwState make-sensorhwstate
+    sensorhwstate-p sensorhwstate-sensor sensorhwstate-state sensorhwstate-power-epoch
     sensorhwstate-outstanding-cmd-id sensorhwstate-last-capture-ms sensorhwstate-off-ack-ms
     sensorhwstate-quarantined sensorhwstate-boot-off-observed sensorhwstate-lane-seq
     sensorhwstate-lane-gap sensorhwstate-resync-gen sensorhwstate-led-class sensorhwstate-led-on
     sensorhwstate-producer-incarnation sensorhwstate-capture-cut-qualified
-    sensorhwstate-pending-acqs
-    UiMediaSample make-uimediasample uimediasample-p
-    uimediasample-identity uimediasample-payload uimediasample-pcm
-    UiSpeakerState make-uispeakerstate uispeakerstate-p
-    uispeakerstate-gen uispeakerstate-incarnation uispeakerstate-confined-qualified
-    uispeakerstate-quarantined uispeakerstate-active-period-id uispeakerstate-flush-cmd-id
-    uispeakerstate-flush-gen uispeakerstate-next-cmd-id uispeakerstate-queues
-    uispeakerstate-offsets uispeakerstate-last-dom uispeakerstate-last-sound-ms
-    UiMediaBroker make-uimediabroker uimediabroker-p
+    sensorhwstate-pending-acqs UiMediaSample make-uimediasample uimediasample-p
+    uimediasample-identity uimediasample-payload uimediasample-pcm UiSpeakerState
+    make-uispeakerstate uispeakerstate-p uispeakerstate-gen uispeakerstate-incarnation
+    uispeakerstate-confined-qualified uispeakerstate-quarantined uispeakerstate-active-period-id
+    uispeakerstate-flush-cmd-id uispeakerstate-flush-gen uispeakerstate-next-cmd-id
+    uispeakerstate-queues uispeakerstate-offsets uispeakerstate-last-dom
+    uispeakerstate-last-sound-ms UiMediaBroker make-uimediabroker uimediabroker-p
     uimediabroker-boot-id uimediabroker-display-epoch uimediabroker-next-sess-id
     uimediabroker-next-cmd-id uimediabroker-next-item-id uimediabroker-next-enable-ep
-    uimediabroker-sessions uimediabroker-sensors uimediabroker-permits
-    uimediabroker-queues uimediabroker-dma-frozen uimediabroker-speaker
-    UiMediaSessionStep make-uimediasessionstep uimediasessionstep-p
-    uimediasessionstep-broker uimediasessionstep-sess-id uimediasessionstep-cmd-id
-    UiMediaOpOut make-uimediaopout uimediaopout-p
-    uimediaopout-broker uimediaopout-ok uimediaopout-code uimediaopout-detail
-    UiMediaDeliverOut make-uimediadeliverout uimediadeliverout-p
-    uimediadeliverout-broker uimediadeliverout-sample uimediadeliverout-dom-state
-    uimediadeliverout-delivered uimediadeliverout-code uimediadeliverout-detail
-    UiPowerLostNotice make-uipowerlostnotice uipowerlostnotice-p
+    uimediabroker-sessions uimediabroker-sensors uimediabroker-permits uimediabroker-queues
+    uimediabroker-dma-frozen uimediabroker-speaker UiMediaSessionStep make-uimediasessionstep
+    uimediasessionstep-p uimediasessionstep-broker uimediasessionstep-sess-id
+    uimediasessionstep-cmd-id UiMediaOpOut make-uimediaopout uimediaopout-p uimediaopout-broker
+    uimediaopout-ok uimediaopout-code uimediaopout-detail UiMediaDeliverOut
+    make-uimediadeliverout uimediadeliverout-p uimediadeliverout-broker uimediadeliverout-sample
+    uimediadeliverout-dom-state uimediadeliverout-delivered uimediadeliverout-code
+    uimediadeliverout-detail UiPowerLostNotice make-uipowerlostnotice uipowerlostnotice-p
     uipowerlostnotice-broker uipowerlostnotice-prior-epoch uipowerlostnotice-new-epoch
-    uipowerlostnotice-cause uipowerlostnotice-terminal
-    UiSpeakerMixOut make-uispeakermixout uispeakermixout-p
-    uispeakermixout-broker uispeakermixout-period-id uispeakermixout-pcm
-    ;; AOSCP1 permit wire & seqlock reader (Section 8.1)
-    os-media-permit-read-valid-p os-media-permit-encode-aoscp1
-    ;; Broker lifecycle, enable/delivery FSM & indicators (Sections 8.1-8.5)
-    os-media-broker-new os-media-indicator-on-p os-media-required-indicators
-    os-media-session-open os-media-heartbeat os-media-prepare os-media-enable-and-renew
-    os-media-place-preview os-media-power-on-request os-media-on-power-ack
-    os-media-on-power-off-observed os-media-on-power-state-resync os-media-on-off-timeout
-    os-media-pause os-media-stop os-media-tick-linger os-media-mark-dma-frozen
-    os-media-shutter-trigger os-media-ingest-still os-media-ingest-pcm
+    uipowerlostnotice-cause uipowerlostnotice-terminal UiSpeakerMixOut make-uispeakermixout
+    uispeakermixout-p uispeakermixout-broker uispeakermixout-period-id uispeakermixout-pcm
+    os-media-permit-read-valid-p os-media-permit-encode-aoscp1 os-media-broker-new
+    os-media-indicator-on-p os-media-required-indicators os-media-session-open os-media-heartbeat
+    os-media-prepare os-media-enable-and-renew os-media-place-preview os-media-power-on-request
+    os-media-on-power-ack os-media-on-power-off-observed os-media-on-power-state-resync
+    os-media-on-off-timeout os-media-pause os-media-stop os-media-tick-linger
+    os-media-mark-dma-frozen os-media-shutter-trigger os-media-ingest-still os-media-ingest-pcm
     os-media-deliver os-media-revoke-all-permits os-media-on-display-restart
     os-media-on-producer-replace os-media-speaker-enqueue os-media-speaker-mix-period
     os-media-speaker-period-retired os-media-speaker-flush-begin os-media-speaker-flush-ack
     os-media-speaker-flush-timeout)
 
+  (import os_media_state :as st)
+  (import os_media_session :as ses)
+  (import os_media_ops :as op)
   (import result :as res)
   (import os_access :as acc)
   (import os_ui_access :as ui)
@@ -93,1639 +78,492 @@
   (import png_enc :as png)
   (import audio_pcm :as pcm)
 
+  (type MediaSession st/MediaSession)
+  (type SampleIdentity st/SampleIdentity)
+  (type CapturePermit st/CapturePermit)
+  (type SensorHwState st/SensorHwState)
+  (type UiMediaSample st/UiMediaSample)
+  (type UiSpeakerState st/UiSpeakerState)
+  (type UiMediaBroker st/UiMediaBroker)
+  (type UiMediaSessionStep st/UiMediaSessionStep)
+  (type UiMediaOpOut st/UiMediaOpOut)
+  (type UiMediaDeliverOut st/UiMediaDeliverOut)
+  (type UiPowerLostNotice st/UiPowerLostNotice)
+  (type UiSpeakerMixOut st/UiSpeakerMixOut)
+  ;; Construct MediaSession.
+  (def make-mediasession ((sess-id i64) (sess-epoch i64) (kind i64) (display-epoch i64) (owner-boot i64) (owner-dom i64) (owner-gen i64) (cap-slot i64) (req-surface-id i64) (req-surf-epoch i64) (egress-epoch i64) (sink-mask i64) (lease-exp i64) (state i64) (sensor-state i64) (power-epoch i64) (outstanding-cmd-id i64) (ind-seq i64) (last-capture-ms i64) (off-ack-ms i64) (stills-reservable i64) (still-reservations (vec i64)) (blocks-left i64) (preview-surface-id i64) (delivery-enabled bool) (last-renewal-fseq i64) (last-heartbeat-ms i64) (expiry-rail-off bool)) -> MediaSession
+    (st/make-mediasession sess-id sess-epoch kind display-epoch owner-boot owner-dom owner-gen cap-slot req-surface-id req-surf-epoch egress-epoch sink-mask lease-exp state sensor-state power-epoch outstanding-cmd-id ind-seq last-capture-ms off-ack-ms stills-reservable still-reservations blocks-left preview-surface-id delivery-enabled last-renewal-fseq last-heartbeat-ms expiry-rail-off))
+  ;; Predicate for MediaSession.
+  (def (mediasession-p a) ((x a)) -> bool (st/mediasession-p x))
+  ;; Accessor sess-id of MediaSession.
+  (def mediasession-sess-id ((x MediaSession)) -> i64 (st/mediasession-sess-id x))
+  ;; Accessor sess-epoch of MediaSession.
+  (def mediasession-sess-epoch ((x MediaSession)) -> i64 (st/mediasession-sess-epoch x))
+  ;; Accessor kind of MediaSession.
+  (def mediasession-kind ((x MediaSession)) -> i64 (st/mediasession-kind x))
+  ;; Accessor display-epoch of MediaSession.
+  (def mediasession-display-epoch ((x MediaSession)) -> i64 (st/mediasession-display-epoch x))
+  ;; Accessor owner-boot of MediaSession.
+  (def mediasession-owner-boot ((x MediaSession)) -> i64 (st/mediasession-owner-boot x))
+  ;; Accessor owner-dom of MediaSession.
+  (def mediasession-owner-dom ((x MediaSession)) -> i64 (st/mediasession-owner-dom x))
+  ;; Accessor owner-gen of MediaSession.
+  (def mediasession-owner-gen ((x MediaSession)) -> i64 (st/mediasession-owner-gen x))
+  ;; Accessor cap-slot of MediaSession.
+  (def mediasession-cap-slot ((x MediaSession)) -> i64 (st/mediasession-cap-slot x))
+  ;; Accessor req-surface-id of MediaSession.
+  (def mediasession-req-surface-id ((x MediaSession)) -> i64 (st/mediasession-req-surface-id x))
+  ;; Accessor req-surf-epoch of MediaSession.
+  (def mediasession-req-surf-epoch ((x MediaSession)) -> i64 (st/mediasession-req-surf-epoch x))
+  ;; Accessor egress-epoch of MediaSession.
+  (def mediasession-egress-epoch ((x MediaSession)) -> i64 (st/mediasession-egress-epoch x))
+  ;; Accessor sink-mask of MediaSession.
+  (def mediasession-sink-mask ((x MediaSession)) -> i64 (st/mediasession-sink-mask x))
+  ;; Accessor lease-exp of MediaSession.
+  (def mediasession-lease-exp ((x MediaSession)) -> i64 (st/mediasession-lease-exp x))
+  ;; Accessor state of MediaSession.
+  (def mediasession-state ((x MediaSession)) -> i64 (st/mediasession-state x))
+  ;; Accessor sensor-state of MediaSession.
+  (def mediasession-sensor-state ((x MediaSession)) -> i64 (st/mediasession-sensor-state x))
+  ;; Accessor power-epoch of MediaSession.
+  (def mediasession-power-epoch ((x MediaSession)) -> i64 (st/mediasession-power-epoch x))
+  ;; Accessor outstanding-cmd-id of MediaSession.
+  (def mediasession-outstanding-cmd-id ((x MediaSession)) -> i64 (st/mediasession-outstanding-cmd-id x))
+  ;; Accessor ind-seq of MediaSession.
+  (def mediasession-ind-seq ((x MediaSession)) -> i64 (st/mediasession-ind-seq x))
+  ;; Accessor last-capture-ms of MediaSession.
+  (def mediasession-last-capture-ms ((x MediaSession)) -> i64 (st/mediasession-last-capture-ms x))
+  ;; Accessor off-ack-ms of MediaSession.
+  (def mediasession-off-ack-ms ((x MediaSession)) -> i64 (st/mediasession-off-ack-ms x))
+  ;; Accessor stills-reservable of MediaSession.
+  (def mediasession-stills-reservable ((x MediaSession)) -> i64 (st/mediasession-stills-reservable x))
+  ;; Accessor still-reservations of MediaSession.
+  (def mediasession-still-reservations ((x MediaSession)) -> (vec i64) (st/mediasession-still-reservations x))
+  ;; Accessor blocks-left of MediaSession.
+  (def mediasession-blocks-left ((x MediaSession)) -> i64 (st/mediasession-blocks-left x))
+  ;; Accessor preview-surface-id of MediaSession.
+  (def mediasession-preview-surface-id ((x MediaSession)) -> i64 (st/mediasession-preview-surface-id x))
+  ;; Accessor delivery-enabled of MediaSession.
+  (def mediasession-delivery-enabled ((x MediaSession)) -> bool (st/mediasession-delivery-enabled x))
+  ;; Accessor last-renewal-fseq of MediaSession.
+  (def mediasession-last-renewal-fseq ((x MediaSession)) -> i64 (st/mediasession-last-renewal-fseq x))
+  ;; Accessor last-heartbeat-ms of MediaSession.
+  (def mediasession-last-heartbeat-ms ((x MediaSession)) -> i64 (st/mediasession-last-heartbeat-ms x))
+  ;; Accessor expiry-rail-off of MediaSession.
+  (def mediasession-expiry-rail-off ((x MediaSession)) -> bool (st/mediasession-expiry-rail-off x))
+  ;; Construct SampleIdentity.
+  (def make-sampleidentity ((boot-id i64) (display-epoch i64) (attach-epoch i64) (sess-id i64) (sess-epoch i64) (power-epoch i64) (acq-id i64) (item-id i64) (capture-ms i64) (producer-incarnation i64)) -> SampleIdentity
+    (st/make-sampleidentity boot-id display-epoch attach-epoch sess-id sess-epoch power-epoch acq-id item-id capture-ms producer-incarnation))
+  ;; Predicate for SampleIdentity.
+  (def (sampleidentity-p a) ((x a)) -> bool (st/sampleidentity-p x))
+  ;; Accessor boot-id of SampleIdentity.
+  (def sampleidentity-boot-id ((x SampleIdentity)) -> i64 (st/sampleidentity-boot-id x))
+  ;; Accessor display-epoch of SampleIdentity.
+  (def sampleidentity-display-epoch ((x SampleIdentity)) -> i64 (st/sampleidentity-display-epoch x))
+  ;; Accessor attach-epoch of SampleIdentity.
+  (def sampleidentity-attach-epoch ((x SampleIdentity)) -> i64 (st/sampleidentity-attach-epoch x))
+  ;; Accessor sess-id of SampleIdentity.
+  (def sampleidentity-sess-id ((x SampleIdentity)) -> i64 (st/sampleidentity-sess-id x))
+  ;; Accessor sess-epoch of SampleIdentity.
+  (def sampleidentity-sess-epoch ((x SampleIdentity)) -> i64 (st/sampleidentity-sess-epoch x))
+  ;; Accessor power-epoch of SampleIdentity.
+  (def sampleidentity-power-epoch ((x SampleIdentity)) -> i64 (st/sampleidentity-power-epoch x))
+  ;; Accessor acq-id of SampleIdentity.
+  (def sampleidentity-acq-id ((x SampleIdentity)) -> i64 (st/sampleidentity-acq-id x))
+  ;; Accessor item-id of SampleIdentity.
+  (def sampleidentity-item-id ((x SampleIdentity)) -> i64 (st/sampleidentity-item-id x))
+  ;; Accessor capture-ms of SampleIdentity.
+  (def sampleidentity-capture-ms ((x SampleIdentity)) -> i64 (st/sampleidentity-capture-ms x))
+  ;; Accessor producer-incarnation of SampleIdentity.
+  (def sampleidentity-producer-incarnation ((x SampleIdentity)) -> i64 (st/sampleidentity-producer-incarnation x))
+  ;; Construct CapturePermit.
+  (def make-capturepermit ((boot-id i64) (sensor i64) (sess-id i64) (sess-epoch i64) (power-epoch i64) (display-epoch i64) (expires-ms i64) (revocation-gen i64) (renewal-enable bool) (enable-epoch i64) (fence-gen i64) (seqlock i64)) -> CapturePermit
+    (st/make-capturepermit boot-id sensor sess-id sess-epoch power-epoch display-epoch expires-ms revocation-gen renewal-enable enable-epoch fence-gen seqlock))
+  ;; Predicate for CapturePermit.
+  (def (capturepermit-p a) ((x a)) -> bool (st/capturepermit-p x))
+  ;; Accessor boot-id of CapturePermit.
+  (def capturepermit-boot-id ((x CapturePermit)) -> i64 (st/capturepermit-boot-id x))
+  ;; Accessor sensor of CapturePermit.
+  (def capturepermit-sensor ((x CapturePermit)) -> i64 (st/capturepermit-sensor x))
+  ;; Accessor sess-id of CapturePermit.
+  (def capturepermit-sess-id ((x CapturePermit)) -> i64 (st/capturepermit-sess-id x))
+  ;; Accessor sess-epoch of CapturePermit.
+  (def capturepermit-sess-epoch ((x CapturePermit)) -> i64 (st/capturepermit-sess-epoch x))
+  ;; Accessor power-epoch of CapturePermit.
+  (def capturepermit-power-epoch ((x CapturePermit)) -> i64 (st/capturepermit-power-epoch x))
+  ;; Accessor display-epoch of CapturePermit.
+  (def capturepermit-display-epoch ((x CapturePermit)) -> i64 (st/capturepermit-display-epoch x))
+  ;; Accessor expires-ms of CapturePermit.
+  (def capturepermit-expires-ms ((x CapturePermit)) -> i64 (st/capturepermit-expires-ms x))
+  ;; Accessor revocation-gen of CapturePermit.
+  (def capturepermit-revocation-gen ((x CapturePermit)) -> i64 (st/capturepermit-revocation-gen x))
+  ;; Accessor renewal-enable of CapturePermit.
+  (def capturepermit-renewal-enable ((x CapturePermit)) -> bool (st/capturepermit-renewal-enable x))
+  ;; Accessor enable-epoch of CapturePermit.
+  (def capturepermit-enable-epoch ((x CapturePermit)) -> i64 (st/capturepermit-enable-epoch x))
+  ;; Accessor fence-gen of CapturePermit.
+  (def capturepermit-fence-gen ((x CapturePermit)) -> i64 (st/capturepermit-fence-gen x))
+  ;; Accessor seqlock of CapturePermit.
+  (def capturepermit-seqlock ((x CapturePermit)) -> i64 (st/capturepermit-seqlock x))
+  ;; Construct SensorHwState.
+  (def make-sensorhwstate ((sensor i64) (state i64) (power-epoch i64) (outstanding-cmd-id i64) (last-capture-ms i64) (off-ack-ms i64) (quarantined bool) (boot-off-observed bool) (lane-seq i64) (lane-gap bool) (resync-gen i64) (led-class i64) (led-on bool) (producer-incarnation i64) (capture-cut-qualified bool) (pending-acqs i64)) -> SensorHwState
+    (st/make-sensorhwstate sensor state power-epoch outstanding-cmd-id last-capture-ms off-ack-ms quarantined boot-off-observed lane-seq lane-gap resync-gen led-class led-on producer-incarnation capture-cut-qualified pending-acqs))
+  ;; Predicate for SensorHwState.
+  (def (sensorhwstate-p a) ((x a)) -> bool (st/sensorhwstate-p x))
+  ;; Accessor sensor of SensorHwState.
+  (def sensorhwstate-sensor ((x SensorHwState)) -> i64 (st/sensorhwstate-sensor x))
+  ;; Accessor state of SensorHwState.
+  (def sensorhwstate-state ((x SensorHwState)) -> i64 (st/sensorhwstate-state x))
+  ;; Accessor power-epoch of SensorHwState.
+  (def sensorhwstate-power-epoch ((x SensorHwState)) -> i64 (st/sensorhwstate-power-epoch x))
+  ;; Accessor outstanding-cmd-id of SensorHwState.
+  (def sensorhwstate-outstanding-cmd-id ((x SensorHwState)) -> i64 (st/sensorhwstate-outstanding-cmd-id x))
+  ;; Accessor last-capture-ms of SensorHwState.
+  (def sensorhwstate-last-capture-ms ((x SensorHwState)) -> i64 (st/sensorhwstate-last-capture-ms x))
+  ;; Accessor off-ack-ms of SensorHwState.
+  (def sensorhwstate-off-ack-ms ((x SensorHwState)) -> i64 (st/sensorhwstate-off-ack-ms x))
+  ;; Accessor quarantined of SensorHwState.
+  (def sensorhwstate-quarantined ((x SensorHwState)) -> bool (st/sensorhwstate-quarantined x))
+  ;; Accessor boot-off-observed of SensorHwState.
+  (def sensorhwstate-boot-off-observed ((x SensorHwState)) -> bool (st/sensorhwstate-boot-off-observed x))
+  ;; Accessor lane-seq of SensorHwState.
+  (def sensorhwstate-lane-seq ((x SensorHwState)) -> i64 (st/sensorhwstate-lane-seq x))
+  ;; Accessor lane-gap of SensorHwState.
+  (def sensorhwstate-lane-gap ((x SensorHwState)) -> bool (st/sensorhwstate-lane-gap x))
+  ;; Accessor resync-gen of SensorHwState.
+  (def sensorhwstate-resync-gen ((x SensorHwState)) -> i64 (st/sensorhwstate-resync-gen x))
+  ;; Accessor led-class of SensorHwState.
+  (def sensorhwstate-led-class ((x SensorHwState)) -> i64 (st/sensorhwstate-led-class x))
+  ;; Accessor led-on of SensorHwState.
+  (def sensorhwstate-led-on ((x SensorHwState)) -> bool (st/sensorhwstate-led-on x))
+  ;; Accessor producer-incarnation of SensorHwState.
+  (def sensorhwstate-producer-incarnation ((x SensorHwState)) -> i64 (st/sensorhwstate-producer-incarnation x))
+  ;; Accessor capture-cut-qualified of SensorHwState.
+  (def sensorhwstate-capture-cut-qualified ((x SensorHwState)) -> bool (st/sensorhwstate-capture-cut-qualified x))
+  ;; Accessor pending-acqs of SensorHwState.
+  (def sensorhwstate-pending-acqs ((x SensorHwState)) -> i64 (st/sensorhwstate-pending-acqs x))
+  ;; Construct UiMediaSample.
+  (def make-uimediasample ((identity SampleIdentity) (payload str) (pcm (? pcm/Pcm))) -> UiMediaSample
+    (st/make-uimediasample identity payload pcm))
+  ;; Predicate for UiMediaSample.
+  (def (uimediasample-p a) ((x a)) -> bool (st/uimediasample-p x))
+  ;; Accessor identity of UiMediaSample.
+  (def uimediasample-identity ((x UiMediaSample)) -> SampleIdentity (st/uimediasample-identity x))
+  ;; Accessor payload of UiMediaSample.
+  (def uimediasample-payload ((x UiMediaSample)) -> str (st/uimediasample-payload x))
+  ;; Accessor pcm of UiMediaSample.
+  (def uimediasample-pcm ((x UiMediaSample)) -> (? pcm/Pcm) (st/uimediasample-pcm x))
+  ;; Construct UiSpeakerState.
+  (def make-uispeakerstate ((gen i64) (incarnation i64) (confined-qualified bool) (quarantined bool) (active-period-id i64) (flush-cmd-id i64) (flush-gen i64) (next-cmd-id i64) (queues (map i64 (list pcm/Pcm))) (offsets (map i64 i64)) (last-dom i64) (last-sound-ms i64)) -> UiSpeakerState
+    (st/make-uispeakerstate gen incarnation confined-qualified quarantined active-period-id flush-cmd-id flush-gen next-cmd-id queues offsets last-dom last-sound-ms))
+  ;; Predicate for UiSpeakerState.
+  (def (uispeakerstate-p a) ((x a)) -> bool (st/uispeakerstate-p x))
+  ;; Accessor gen of UiSpeakerState.
+  (def uispeakerstate-gen ((x UiSpeakerState)) -> i64 (st/uispeakerstate-gen x))
+  ;; Accessor incarnation of UiSpeakerState.
+  (def uispeakerstate-incarnation ((x UiSpeakerState)) -> i64 (st/uispeakerstate-incarnation x))
+  ;; Accessor confined-qualified of UiSpeakerState.
+  (def uispeakerstate-confined-qualified ((x UiSpeakerState)) -> bool (st/uispeakerstate-confined-qualified x))
+  ;; Accessor quarantined of UiSpeakerState.
+  (def uispeakerstate-quarantined ((x UiSpeakerState)) -> bool (st/uispeakerstate-quarantined x))
+  ;; Accessor active-period-id of UiSpeakerState.
+  (def uispeakerstate-active-period-id ((x UiSpeakerState)) -> i64 (st/uispeakerstate-active-period-id x))
+  ;; Accessor flush-cmd-id of UiSpeakerState.
+  (def uispeakerstate-flush-cmd-id ((x UiSpeakerState)) -> i64 (st/uispeakerstate-flush-cmd-id x))
+  ;; Accessor flush-gen of UiSpeakerState.
+  (def uispeakerstate-flush-gen ((x UiSpeakerState)) -> i64 (st/uispeakerstate-flush-gen x))
+  ;; Accessor next-cmd-id of UiSpeakerState.
+  (def uispeakerstate-next-cmd-id ((x UiSpeakerState)) -> i64 (st/uispeakerstate-next-cmd-id x))
+  ;; Accessor queues of UiSpeakerState.
+  (def uispeakerstate-queues ((x UiSpeakerState)) -> (map i64 (list pcm/Pcm)) (st/uispeakerstate-queues x))
+  ;; Accessor offsets of UiSpeakerState.
+  (def uispeakerstate-offsets ((x UiSpeakerState)) -> (map i64 i64) (st/uispeakerstate-offsets x))
+  ;; Accessor last-dom of UiSpeakerState.
+  (def uispeakerstate-last-dom ((x UiSpeakerState)) -> i64 (st/uispeakerstate-last-dom x))
+  ;; Accessor last-sound-ms of UiSpeakerState.
+  (def uispeakerstate-last-sound-ms ((x UiSpeakerState)) -> i64 (st/uispeakerstate-last-sound-ms x))
+  ;; Construct UiMediaBroker.
+  (def make-uimediabroker ((boot-id i64) (display-epoch i64) (next-sess-id i64) (next-cmd-id i64) (next-item-id i64) (next-enable-ep i64) (sessions (map i64 MediaSession)) (sensors (map i64 SensorHwState)) (permits (map i64 CapturePermit)) (queues (map i64 (list UiMediaSample))) (dma-frozen (map str bool)) (speaker UiSpeakerState)) -> UiMediaBroker
+    (st/make-uimediabroker boot-id display-epoch next-sess-id next-cmd-id next-item-id next-enable-ep sessions sensors permits queues dma-frozen speaker))
+  ;; Predicate for UiMediaBroker.
+  (def (uimediabroker-p a) ((x a)) -> bool (st/uimediabroker-p x))
+  ;; Accessor boot-id of UiMediaBroker.
+  (def uimediabroker-boot-id ((x UiMediaBroker)) -> i64 (st/uimediabroker-boot-id x))
+  ;; Accessor display-epoch of UiMediaBroker.
+  (def uimediabroker-display-epoch ((x UiMediaBroker)) -> i64 (st/uimediabroker-display-epoch x))
+  ;; Accessor next-sess-id of UiMediaBroker.
+  (def uimediabroker-next-sess-id ((x UiMediaBroker)) -> i64 (st/uimediabroker-next-sess-id x))
+  ;; Accessor next-cmd-id of UiMediaBroker.
+  (def uimediabroker-next-cmd-id ((x UiMediaBroker)) -> i64 (st/uimediabroker-next-cmd-id x))
+  ;; Accessor next-item-id of UiMediaBroker.
+  (def uimediabroker-next-item-id ((x UiMediaBroker)) -> i64 (st/uimediabroker-next-item-id x))
+  ;; Accessor next-enable-ep of UiMediaBroker.
+  (def uimediabroker-next-enable-ep ((x UiMediaBroker)) -> i64 (st/uimediabroker-next-enable-ep x))
+  ;; Accessor sessions of UiMediaBroker.
+  (def uimediabroker-sessions ((x UiMediaBroker)) -> (map i64 MediaSession) (st/uimediabroker-sessions x))
+  ;; Accessor sensors of UiMediaBroker.
+  (def uimediabroker-sensors ((x UiMediaBroker)) -> (map i64 SensorHwState) (st/uimediabroker-sensors x))
+  ;; Accessor permits of UiMediaBroker.
+  (def uimediabroker-permits ((x UiMediaBroker)) -> (map i64 CapturePermit) (st/uimediabroker-permits x))
+  ;; Accessor queues of UiMediaBroker.
+  (def uimediabroker-queues ((x UiMediaBroker)) -> (map i64 (list UiMediaSample)) (st/uimediabroker-queues x))
+  ;; Accessor dma-frozen of UiMediaBroker.
+  (def uimediabroker-dma-frozen ((x UiMediaBroker)) -> (map str bool) (st/uimediabroker-dma-frozen x))
+  ;; Accessor speaker of UiMediaBroker.
+  (def uimediabroker-speaker ((x UiMediaBroker)) -> UiSpeakerState (st/uimediabroker-speaker x))
+  ;; Construct UiMediaSessionStep.
+  (def make-uimediasessionstep ((broker UiMediaBroker) (sess-id i64) (cmd-id i64)) -> UiMediaSessionStep
+    (st/make-uimediasessionstep broker sess-id cmd-id))
+  ;; Predicate for UiMediaSessionStep.
+  (def (uimediasessionstep-p a) ((x a)) -> bool (st/uimediasessionstep-p x))
+  ;; Accessor broker of UiMediaSessionStep.
+  (def uimediasessionstep-broker ((x UiMediaSessionStep)) -> UiMediaBroker (st/uimediasessionstep-broker x))
+  ;; Accessor sess-id of UiMediaSessionStep.
+  (def uimediasessionstep-sess-id ((x UiMediaSessionStep)) -> i64 (st/uimediasessionstep-sess-id x))
+  ;; Accessor cmd-id of UiMediaSessionStep.
+  (def uimediasessionstep-cmd-id ((x UiMediaSessionStep)) -> i64 (st/uimediasessionstep-cmd-id x))
+  ;; Construct UiMediaOpOut.
+  (def make-uimediaopout ((broker UiMediaBroker) (ok bool) (code str) (detail str)) -> UiMediaOpOut
+    (st/make-uimediaopout broker ok code detail))
+  ;; Predicate for UiMediaOpOut.
+  (def (uimediaopout-p a) ((x a)) -> bool (st/uimediaopout-p x))
+  ;; Accessor broker of UiMediaOpOut.
+  (def uimediaopout-broker ((x UiMediaOpOut)) -> UiMediaBroker (st/uimediaopout-broker x))
+  ;; Accessor ok of UiMediaOpOut.
+  (def uimediaopout-ok ((x UiMediaOpOut)) -> bool (st/uimediaopout-ok x))
+  ;; Accessor code of UiMediaOpOut.
+  (def uimediaopout-code ((x UiMediaOpOut)) -> str (st/uimediaopout-code x))
+  ;; Accessor detail of UiMediaOpOut.
+  (def uimediaopout-detail ((x UiMediaOpOut)) -> str (st/uimediaopout-detail x))
+  ;; Construct UiMediaDeliverOut.
+  (def make-uimediadeliverout ((broker UiMediaBroker) (sample (? UiMediaSample)) (dom-state acc/DomainState) (delivered bool) (code str) (detail str)) -> UiMediaDeliverOut
+    (st/make-uimediadeliverout broker sample dom-state delivered code detail))
+  ;; Predicate for UiMediaDeliverOut.
+  (def (uimediadeliverout-p a) ((x a)) -> bool (st/uimediadeliverout-p x))
+  ;; Accessor broker of UiMediaDeliverOut.
+  (def uimediadeliverout-broker ((x UiMediaDeliverOut)) -> UiMediaBroker (st/uimediadeliverout-broker x))
+  ;; Accessor sample of UiMediaDeliverOut.
+  (def uimediadeliverout-sample ((x UiMediaDeliverOut)) -> (? UiMediaSample) (st/uimediadeliverout-sample x))
+  ;; Accessor dom-state of UiMediaDeliverOut.
+  (def uimediadeliverout-dom-state ((x UiMediaDeliverOut)) -> acc/DomainState (st/uimediadeliverout-dom-state x))
+  ;; Accessor delivered of UiMediaDeliverOut.
+  (def uimediadeliverout-delivered ((x UiMediaDeliverOut)) -> bool (st/uimediadeliverout-delivered x))
+  ;; Accessor code of UiMediaDeliverOut.
+  (def uimediadeliverout-code ((x UiMediaDeliverOut)) -> str (st/uimediadeliverout-code x))
+  ;; Accessor detail of UiMediaDeliverOut.
+  (def uimediadeliverout-detail ((x UiMediaDeliverOut)) -> str (st/uimediadeliverout-detail x))
+  ;; Construct UiPowerLostNotice.
+  (def make-uipowerlostnotice ((broker UiMediaBroker) (prior-epoch i64) (new-epoch i64) (cause i64) (terminal bool)) -> UiPowerLostNotice
+    (st/make-uipowerlostnotice broker prior-epoch new-epoch cause terminal))
+  ;; Predicate for UiPowerLostNotice.
+  (def (uipowerlostnotice-p a) ((x a)) -> bool (st/uipowerlostnotice-p x))
+  ;; Accessor broker of UiPowerLostNotice.
+  (def uipowerlostnotice-broker ((x UiPowerLostNotice)) -> UiMediaBroker (st/uipowerlostnotice-broker x))
+  ;; Accessor prior-epoch of UiPowerLostNotice.
+  (def uipowerlostnotice-prior-epoch ((x UiPowerLostNotice)) -> i64 (st/uipowerlostnotice-prior-epoch x))
+  ;; Accessor new-epoch of UiPowerLostNotice.
+  (def uipowerlostnotice-new-epoch ((x UiPowerLostNotice)) -> i64 (st/uipowerlostnotice-new-epoch x))
+  ;; Accessor cause of UiPowerLostNotice.
+  (def uipowerlostnotice-cause ((x UiPowerLostNotice)) -> i64 (st/uipowerlostnotice-cause x))
+  ;; Accessor terminal of UiPowerLostNotice.
+  (def uipowerlostnotice-terminal ((x UiPowerLostNotice)) -> bool (st/uipowerlostnotice-terminal x))
+  ;; Construct UiSpeakerMixOut.
+  (def make-uispeakermixout ((broker UiMediaBroker) (period-id i64) (pcm pcm/Pcm)) -> UiSpeakerMixOut
+    (st/make-uispeakermixout broker period-id pcm))
+  ;; Predicate for UiSpeakerMixOut.
+  (def (uispeakermixout-p a) ((x a)) -> bool (st/uispeakermixout-p x))
+  ;; Accessor broker of UiSpeakerMixOut.
+  (def uispeakermixout-broker ((x UiSpeakerMixOut)) -> UiMediaBroker (st/uispeakermixout-broker x))
+  ;; Accessor period-id of UiSpeakerMixOut.
+  (def uispeakermixout-period-id ((x UiSpeakerMixOut)) -> i64 (st/uispeakermixout-period-id x))
+  ;; Accessor pcm of UiSpeakerMixOut.
+  (def uispeakermixout-pcm ((x UiSpeakerMixOut)) -> pcm/Pcm (st/uispeakermixout-pcm x))
   ;; Session states (Section 4.1).
-  (def MEDIA-CLOSED () -> i64 0)
+  (def MEDIA-CLOSED () -> i64 (st/MEDIA-CLOSED))
   ;; Mint completed; awaits first qualifying presentation with indicator.
-  (def MEDIA-PENDING-INDICATOR () -> i64 1)
+  (def MEDIA-PENDING-INDICATOR () -> i64 (st/MEDIA-PENDING-INDICATOR))
   ;; Indicator verified; capture permits may be renewed and power requested.
-  (def MEDIA-ACTIVE () -> i64 2)
+  (def MEDIA-ACTIVE () -> i64 (st/MEDIA-ACTIVE))
   ;; Stopped; indicator lingers until Root 16 becomes false.
-  (def MEDIA-LINGER () -> i64 3)
-
+  (def MEDIA-LINGER () -> i64 (st/MEDIA-LINGER))
   ;; Sensor hardware states (Section 4.1).
-  (def SENSOR-OFF () -> i64 0)
+  (def SENSOR-OFF () -> i64 (st/SENSOR-OFF))
   ;; Power-on requested or browser getUserMedia acquisition pending.
-  (def SENSOR-ON-REQUESTED () -> i64 1)
+  (def SENSOR-ON-REQUESTED () -> i64 (st/SENSOR-ON-REQUESTED))
   ;; Sensor acknowledged powered on.
-  (def SENSOR-ON () -> i64 2)
+  (def SENSOR-ON () -> i64 (st/SENSOR-ON))
   ;; Power-off requested; awaiting acknowledgment within SENSOR-OFF-ACK-MS.
-  (def SENSOR-OFF-REQUESTED () -> i64 3)
-
+  (def SENSOR-OFF-REQUESTED () -> i64 (st/SENSOR-OFF-REQUESTED))
   ;; LED hardware classes (Section 4.1, 8.3).
-  (def LED-NONE () -> i64 0)
+  (def LED-NONE () -> i64 (st/LED-NONE))
   ;; Software-controlled privacy LED (turned on & read back before power-on).
-  (def LED-SOFTWARE () -> i64 1)
+  (def LED-SOFTWARE () -> i64 (st/LED-SOFTWARE))
   ;; Hardware-wired LED following sensor power rail.
-  (def LED-HARDWIRED () -> i64 2)
-
+  (def LED-HARDWIRED () -> i64 (st/LED-HARDWIRED))
   ;; Sensor kinds (matching CAP-CAMERA=3 / CAP-MIC=4).
-  (def SENSOR-CAMERA () -> i64 3)
+  (def SENSOR-CAMERA () -> i64 (st/SENSOR-CAMERA))
   ;; Microphone sensor kind.
-  (def SENSOR-MIC () -> i64 4)
-
+  (def SENSOR-MIC () -> i64 (st/SENSOR-MIC))
   ;; Autonomous power-loss causes (Section 8.1).
-  (def POWER-LOST-DEADMAN () -> i64 1)
+  (def POWER-LOST-DEADMAN () -> i64 (st/POWER-LOST-DEADMAN))
   ;; Permit expired autonomously in sensor driver (resumable PAUSE).
-  (def POWER-LOST-EXPIRED () -> i64 2)
+  (def POWER-LOST-EXPIRED () -> i64 (st/POWER-LOST-EXPIRED))
   ;; Hardware fault (terminal STOP).
-  (def POWER-LOST-FAULT () -> i64 3)
+  (def POWER-LOST-FAULT () -> i64 (st/POWER-LOST-FAULT))
   ;; Kernel power-rail cut (resumable only when correlated with expiry rail-off).
-  (def POWER-LOST-RAIL-OFF () -> i64 4)
-
+  (def POWER-LOST-RAIL-OFF () -> i64 (st/POWER-LOST-RAIL-OFF))
   ;; Speaker flush acknowledgment outcomes (Appendix C).
-  (def SPEAKER-FLUSH-FLUSHED () -> i64 1)
+  (def SPEAKER-FLUSH-FLUSHED () -> i64 (st/SPEAKER-FLUSH-FLUSHED))
   ;; Speaker flush failed -> quarantine speaker.
-  (def SPEAKER-FLUSH-FAILED () -> i64 2)
+  (def SPEAKER-FLUSH-FAILED () -> i64 (st/SPEAKER-FLUSH-FAILED))
   ;; Speaker flush state unknown -> quarantine speaker.
-  (def SPEAKER-FLUSH-UNKNOWN () -> i64 3)
-
+  (def SPEAKER-FLUSH-UNKNOWN () -> i64 (st/SPEAKER-FLUSH-UNKNOWN))
   ;; Capture permit duration (ms, Section 4.1).
-  (def SENSOR-PERMIT-MS () -> i64 250)
+  (def SENSOR-PERMIT-MS () -> i64 (st/SENSOR-PERMIT-MS))
   ;; Minimum indicator linger duration (ms, Section 4.1).
-  (def INDICATOR-LINGER-MS () -> i64 3000)
+  (def INDICATOR-LINGER-MS () -> i64 (st/INDICATOR-LINGER-MS))
   ;; Maximum time to wait for sensor power-off acknowledgment before device quarantine (ms).
-  (def SENSOR-OFF-ACK-MS () -> i64 500)
+  (def SENSOR-OFF-ACK-MS () -> i64 (st/SENSOR-OFF-ACK-MS))
   ;; Maximum stills per camera session.
-  (def UI-MAX-STILLS () -> i64 64)
+  (def UI-MAX-STILLS () -> i64 (st/UI-MAX-STILLS))
   ;; Maximum queued still reservations in flight.
-  (def UI-STILL-QUEUE () -> i64 4)
+  (def UI-STILL-QUEUE () -> i64 (st/UI-STILL-QUEUE))
   ;; Maximum encoded still size in bytes (8 MiB).
-  (def UI-STILL-MAX-BYTES () -> i64 8388608)
+  (def UI-STILL-MAX-BYTES () -> i64 (st/UI-STILL-MAX-BYTES))
   ;; Maximum queued microphone PCM blocks (oldest dropped).
-  (def UI-PCM-QUEUE () -> i64 64)
+  (def UI-PCM-QUEUE () -> i64 (st/UI-PCM-QUEUE))
   ;; Fixed microphone & speaker sample rate (Hz).
-  (def UI-PCM-RATE () -> i64 48000)
+  (def UI-PCM-RATE () -> i64 (st/UI-PCM-RATE))
   ;; Fixed 20 ms block length at 48 kHz (960 frames).
-  (def UI-PCM-BLOCK-FRAMES () -> i64 960)
+  (def UI-PCM-BLOCK-FRAMES () -> i64 (st/UI-PCM-BLOCK-FRAMES))
   ;; Maximum frames per ui_audio_play call (Section 8.5).
-  (def UI-SPEAKER-MAX-FRAMES () -> i64 4096)
+  (def UI-SPEAKER-MAX-FRAMES () -> i64 (st/UI-SPEAKER-MAX-FRAMES))
   ;; Per-source speaker queue cap (blocks).
-  (def UI-SPEAKER-SOURCE-QUEUE () -> i64 4)
+  (def UI-SPEAKER-SOURCE-QUEUE () -> i64 (st/UI-SPEAKER-SOURCE-QUEUE))
   ;; Maximum seqlock retries when reading AOSCP1 capture permit page.
-  (def UI-PERMIT-SEQLOCK-RETRIES () -> i64 64)
-
-  ;; Minimum of two i64 values.
-  (def- min2 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
-
-  ;; Maximum of two i64 values.
-  (def- max2 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
-
-  ;; Checked timestamp addition clamped to UI-MAX-ID.
-  (def- add-ts ((a i64) (b i64)) -> i64
-    (if (fx> b (fx- (ui/UI-MAX-ID) a)) (ui/UI-MAX-ID) (fx+ a b)))
-
-  ;; Clamp integer x into [lo, hi].
-  (def- clamp-i64 ((x i64) (lo i64) (hi i64)) -> i64
-    (cond ((fx< x lo) lo) ((fx> x hi) hi) (t x)))
-
-  ;; Append 4 little-endian bytes of v into string buffer sb.
-  (def- push-u32-le ((sb !strbuf) (v i64) (i i64)) -> !strbuf
-    (if (fx>= i 4) sb
-      (push-u32-le (strbuf-push-byte! sb (fxand v 255)) (fxshr v 8) (fx+ i 1))))
-
-  ;; Append 8 little-endian bytes of v into string buffer sb.
-  (def- push-u64-le ((sb !strbuf) (v i64) (i i64)) -> !strbuf
-    (if (fx>= i 8) sb
-      (push-u64-le (strbuf-push-byte! sb (fxand v 255)) (fxshr v 8) (fx+ i 1))))
-
-  ;; Media session record (Appendix A + kernel delivery mirror fields).
-  (struct MediaSession
-    (sess-id i64) (sess-epoch i64) (kind i64) (display-epoch i64)
-    (owner-boot i64) (owner-dom i64) (owner-gen i64) (cap-slot i64)
-    (req-surface-id i64) (req-surf-epoch i64) (egress-epoch i64)
-    (sink-mask i64) (lease-exp i64)
-    (state i64) (sensor-state i64) (power-epoch i64) (outstanding-cmd-id i64) (ind-seq i64)
-    (last-capture-ms i64) (off-ack-ms i64)
-    (stills-reservable i64) (still-reservations (vec i64))
-    (blocks-left i64) (preview-surface-id i64)
-    (delivery-enabled bool) (last-renewal-fseq i64) (last-heartbeat-ms i64)
-    (expiry-rail-off bool))
-
-  ;; Sample identity bound at trusted capture or ingestion (Appendix A, C).
-  (struct SampleIdentity
-    (boot-id i64) (display-epoch i64) (attach-epoch i64)
-    (sess-id i64) (sess-epoch i64) (power-epoch i64)
-    (acq-id i64) (item-id i64) (capture-ms i64) (producer-incarnation i64))
-
-  ;; HW-HAL AOSCP1 capture permit page + kernel-side revocation/enable/fence words (Appendix A, HAL B.4).
-  (struct CapturePermit
-    (boot-id i64) (sensor i64) (sess-id i64) (sess-epoch i64)
-    (power-epoch i64) (display-epoch i64) (expires-ms i64)
-    (revocation-gen i64) (renewal-enable bool) (enable-epoch i64) (fence-gen i64) (seqlock i64))
-
-  ;; Kernel authoritative per-sensor hardware state (survives display restarts; Section 5.5, 8.1).
-  (struct SensorHwState
-    (sensor i64) (state i64) (power-epoch i64) (outstanding-cmd-id i64)
-    (last-capture-ms i64) (off-ack-ms i64) (quarantined bool) (boot-off-observed bool)
-    (lane-seq i64) (lane-gap bool) (resync-gen i64) (led-class i64) (led-on bool)
-    (producer-incarnation i64) (capture-cut-qualified bool) (pending-acqs i64))
-
-  ;; One queued still (PNG bytes in payload) or microphone PCM block.
-  (struct UiMediaSample
-    (identity SampleIdentity)
-    (payload str)
-    (pcm (? pcm/Pcm)))
-
-  ;; Speaker mixing, per-source sample offsets, generation fence and flush state (Section 8.5).
-  (struct UiSpeakerState
-    (gen i64) (incarnation i64) (confined-qualified bool) (quarantined bool)
-    (active-period-id i64) (flush-cmd-id i64) (flush-gen i64) (next-cmd-id i64)
-    (queues (map i64 (list pcm/Pcm))) (offsets (map i64 i64)) (last-dom i64) (last-sound-ms i64))
-
-  ;; Complete media broker and kernel delivery-record state.
-  (struct UiMediaBroker
-    (boot-id i64) (display-epoch i64)
-    (next-sess-id i64) (next-cmd-id i64) (next-item-id i64) (next-enable-ep i64)
-    (sessions (map i64 MediaSession))
-    (sensors (map i64 SensorHwState))
-    (permits (map i64 CapturePermit))
-    (queues (map i64 (list UiMediaSample)))
-    (dma-frozen (map str bool))
-    (speaker UiSpeakerState))
-
-  ;; Output of session open or power command request.
-  (struct UiMediaSessionStep
-    (broker UiMediaBroker)
-    (sess-id i64)
-    (cmd-id i64))
-
-  ;; Committed broker result carrying post-state even on fail-closed errors (Opus H5 / Neon #3 / Codex #16).
-  (struct UiMediaOpOut
-    (broker UiMediaBroker)
-    (ok bool)
-    (code str)
-    (detail str))
-
-  ;; Output of atomic media sample publication (always carries post-state broker on scrub; Opus H5).
-  (struct UiMediaDeliverOut
-    (broker UiMediaBroker)
-    (sample (? UiMediaSample))
-    (dom-state acc/DomainState)
-    (delivered bool)
-    (code str)
-    (detail str))
-
-  ;; Output of kernel power-loss transition (Section 8.1).
-  (struct UiPowerLostNotice
-    (broker UiMediaBroker)
-    (prior-epoch i64)
-    (new-epoch i64)
-    (cause i64)
-    (terminal bool))
-
-  ;; Output of mixing one 20 ms speaker period.
-  (struct UiSpeakerMixOut
-    (broker UiMediaBroker)
-    (period-id i64)
-    (pcm pcm/Pcm))
-
-  ;; ---------------------------------------------------------------------------
-  ;; 1. HW-HAL AOSCP1 Capture Permit Wire & Seqlock Reader (Section 8.1)
-  ;; ---------------------------------------------------------------------------
-
+  (def UI-PERMIT-SEQLOCK-RETRIES () -> i64 (st/UI-PERMIT-SEQLOCK-RETRIES))
+  ;; HW-HAL AOSCP1 B.3/B.4 seqlock reader predicate: requires unchanged even (seq-before == seq-after == p.seq),
+  ;; retries <= 64, matching 6-tuple identities, and strictly now_ms < expires_ms (HAL Root 27, Codex #15).
+  (def os-media-permit-read-valid-p ((p CapturePermit) (seq-before i64) (seq-after i64) (retries-used i64) (boot-id i64) (sensor i64) (sess-id i64) (sess-epoch i64) (power-epoch i64) (display-epoch i64) (now-ms i64)) -> bool
+    (st/os-media-permit-read-valid-p p seq-before seq-after retries-used boot-id sensor sess-id sess-epoch power-epoch display-epoch now-ms))
   ;; Encode exact 72-byte HW-HAL B.4 AOSCP1 populated prefix:
   ;; 0:"AOCP"(4B) || 4:u32_le(1) || 8:u64_le(seq) || 16..71: 7 x u64_le fields (Codex #15).
   (def os-media-permit-encode-aoscp1 ((p CapturePermit)) -> str
-    (strbuf-to-str
-      (push-u64-le
-        (push-u64-le
-          (push-u64-le
-            (push-u64-le
-              (push-u64-le
-                (push-u64-le
-                  (push-u64-le
-                    (push-u64-le
-                      (push-u32-le (strbuf-push-str! (strbuf-new 72) "AOCP") 1 0)
-                      (capturepermit-seqlock p) 0)
-                    (capturepermit-boot-id p) 0)
-                  (capturepermit-sensor p) 0)
-                (capturepermit-sess-id p) 0)
-              (capturepermit-sess-epoch p) 0)
-            (capturepermit-power-epoch p) 0)
-          (capturepermit-display-epoch p) 0)
-        (capturepermit-expires-ms p) 0)))
-
-  ;; HW-HAL AOSCP1 B.3/B.4 seqlock reader predicate: requires unchanged even (seq-before == seq-after == p.seq),
-  ;; retries <= 64, matching 6-tuple identities, and strictly now_ms < expires_ms (HAL Root 27, Codex #15).
-  (def os-media-permit-read-valid-p ((p CapturePermit) (seq-before i64) (seq-after i64) (retries-used i64)
-                                     (boot-id i64) (sensor i64) (sess-id i64) (sess-epoch i64)
-                                     (power-epoch i64) (display-epoch i64) (now-ms i64)) -> bool
-    (and (fx= (fxand seq-before 1) 0)
-         (fx= seq-before seq-after)
-         (fx= seq-before (capturepermit-seqlock p))
-         (fx>= retries-used 0) (fx<= retries-used (UI-PERMIT-SEQLOCK-RETRIES))
-         (fx= (capturepermit-boot-id p) boot-id)
-         (fx= (capturepermit-sensor p) sensor)
-         (fx= (capturepermit-sess-id p) sess-id)
-         (fx= (capturepermit-sess-epoch p) sess-epoch)
-         (fx= (capturepermit-power-epoch p) power-epoch)
-         (fx= (capturepermit-display-epoch p) display-epoch)
-         (fx> (capturepermit-expires-ms p) 0)
-         (ui/os-ui-valid-ts-p now-ms)
-         (fx< now-ms (capturepermit-expires-ms p))))
-
-  ;; ---------------------------------------------------------------------------
-  ;; 2. Broker Construction & Indicator Queries (Sections 8.1-8.3)
-  ;; ---------------------------------------------------------------------------
-
-  ;; Build an initial zeroed CapturePermit page for sensor kind.
-  (def- blank-permit ((boot-id i64) (sensor i64) (display-epoch i64)) -> CapturePermit
-    (make-capturepermit boot-id sensor 0 0 1 display-epoch 0 1 nil 0 1 2))
-
+    (st/os-media-permit-encode-aoscp1 p))
   ;; Construct a fresh media broker at boot.
-  (def os-media-broker-new ((boot-id i64) (display-epoch i64) (led-class i64)
-                            (cam-boot-off bool) (mic-boot-off bool)
-                            (cam-prod i64) (mic-prod i64) (capture-cut-qual bool)
-                            (spk-incarnation i64) (spk-confined-qual bool))
-      -> (res/Result UiMediaBroker str)
-    (cond
-      ((or (not (ui/os-ui-valid-id-p boot-id)) (not (ui/os-ui-valid-id-p display-epoch))
-           (fx< led-class 0) (fx> led-class 2)
-           (fx< cam-prod 0) (fx< mic-prod 0) (fx< spk-incarnation 0))
-       (res/Err "ERR_ARG: invalid media broker boot parameters"))
-      (t
-       (let* ((cam-hw (make-sensorhwstate (SENSOR-CAMERA) (if cam-boot-off (SENSOR-OFF) (SENSOR-ON-REQUESTED))
-                                          1 0 0 0 nil cam-boot-off 0 nil 0 led-class nil cam-prod capture-cut-qual 0))
-              (mic-hw (make-sensorhwstate (SENSOR-MIC) (if mic-boot-off (SENSOR-OFF) (SENSOR-ON-REQUESTED))
-                                          1 0 0 0 nil mic-boot-off 0 nil 0 led-class nil mic-prod capture-cut-qual 0))
-              (sensors (put (put (map) (SENSOR-CAMERA) cam-hw) (SENSOR-MIC) mic-hw))
-              (permits (put (put (map) (SENSOR-CAMERA) (blank-permit boot-id (SENSOR-CAMERA) display-epoch))
-                            (SENSOR-MIC) (blank-permit boot-id (SENSOR-MIC) display-epoch)))
-              (spk (make-uispeakerstate 1 spk-incarnation spk-confined-qual nil 0 0 0 1 (map) (map) 0 0)))
-         (res/Ok (make-uimediabroker boot-id display-epoch 1 1 1 1
-                                     (map) sensors permits (map) (map) spk))))))
-
-  ;; Find the live non-CLOSED session for sensor kind, or nil.
-  (def- find-sensor-session ((ks (list i64)) (sm (map i64 MediaSession)) (sensor i64)) -> (? MediaSession)
-    (if (null ks) nil
-      (let ((s (get sm (car ks))))
-        (if (and (fx= (mediasession-kind s) sensor) (not (fx= (mediasession-state s) (MEDIA-CLOSED))))
-          s
-          (find-sensor-session (cdr ks) sm sensor)))))
-
+  (def os-media-broker-new ((boot-id i64) (display-epoch i64) (led-class i64) (cam-boot-off bool) (mic-boot-off bool) (cam-prod i64) (mic-prod i64) (capture-cut-qual bool) (spk-incarnation i64) (spk-confined-qual bool)) -> (res/Result UiMediaBroker str)
+    (st/os-media-broker-new boot-id display-epoch led-class cam-boot-off mic-boot-off cam-prod mic-prod capture-cut-qual spk-incarnation spk-confined-qual))
   ;; Evaluate Root 16 for sensor kind against authoritative kernel sensor state and live session.
   ;; Fail-safe: unknown boot-off, quarantined device, or pending acquisitions always return true.
   (def os-media-indicator-on-p ((mb UiMediaBroker) (sensor i64) (now-ms i64) (linger-ms i64)) -> bool
-    (if (not (has (uimediabroker-sensors mb) sensor)) t
-      (let* ((hw (get (uimediabroker-sensors mb) sensor))
-             (sess (find-sensor-session (map-keys (uimediabroker-sessions mb)) (uimediabroker-sessions mb) sensor))
-             (sstate (if (null sess) (MEDIA-CLOSED) (mediasession-state sess)))
-             (hstate (if (or (sensorhwstate-quarantined hw) (not (sensorhwstate-boot-off-observed hw))
-                             (fx> (sensorhwstate-pending-acqs hw) 0))
-                       (SENSOR-ON-REQUESTED)
-                       (sensorhwstate-state hw)))
-             (lc (max2 (sensorhwstate-last-capture-ms hw) (if (null sess) 0 (mediasession-last-capture-ms sess))))
-             (oa (max2 (sensorhwstate-off-ack-ms hw) (if (null sess) 0 (mediasession-off-ack-ms sess)))))
-        ;; Never ran at boot and confirmed OFF with zero captures -> no spurious linger at boot.
-        (if (and (fx= hstate (SENSOR-OFF)) (fx= sstate (MEDIA-CLOSED))
-                 (fx= lc 0) (fx= oa 0))
-          nil
-          (ui/os-ui-indicator-on-core hstate sstate now-ms lc oa linger-ms)))))
-
+    (st/os-media-indicator-on-p mb sensor now-ms linger-ms))
   ;; List of sensor kinds (3 CAMERA, 4 MIC) whose indicator Root 16 currently requires on screen.
   (def os-media-required-indicators ((mb UiMediaBroker) (now-ms i64) (linger-ms i64)) -> (list i64)
-    (let* ((c (if (os-media-indicator-on-p mb (SENSOR-CAMERA) now-ms linger-ms) (list (SENSOR-CAMERA)) nil))
-           (m (if (os-media-indicator-on-p mb (SENSOR-MIC) now-ms linger-ms) (list (SENSOR-MIC)) nil)))
-      (append c m)))
-
-  ;; Internal helper: revoke a single sensor's capture permit (bumps revocation_gen, clears renewal & enable_epoch, expires_ms=0).
-  (def- revoke-permit ((p CapturePermit)) -> CapturePermit
-    (make-capturepermit (capturepermit-boot-id p) (capturepermit-sensor p)
-                        (capturepermit-sess-id p) (capturepermit-sess-epoch p)
-                        (capturepermit-power-epoch p) (capturepermit-display-epoch p)
-                        0 (fx+ (capturepermit-revocation-gen p) 1) nil 0 (capturepermit-fence-gen p)
-                        (fx+ (capturepermit-seqlock p) 2)))
-
-  ;; Revoke all capture permits synchronously under PermitLock (election, LOCKING, display restart).
-  (def os-media-revoke-all-permits ((mb UiMediaBroker)) -> UiMediaBroker
-    (let* ((pm (uimediabroker-permits mb))
-           (pm1 (put pm (SENSOR-CAMERA) (revoke-permit (get pm (SENSOR-CAMERA)))))
-           (pm2 (put pm1 (SENSOR-MIC) (revoke-permit (get pm1 (SENSOR-MIC))))))
-      (make-uimediabroker (uimediabroker-boot-id mb) (uimediabroker-display-epoch mb)
-                          (uimediabroker-next-sess-id mb) (uimediabroker-next-cmd-id mb)
-                          (uimediabroker-next-item-id mb) (uimediabroker-next-enable-ep mb)
-                          (uimediabroker-sessions mb) (uimediabroker-sensors mb) pm2
-                          (uimediabroker-queues mb) (uimediabroker-dma-frozen mb)
-                          (uimediabroker-speaker mb))))
-
-  ;; ---------------------------------------------------------------------------
-  ;; 3. Session Open, PREPARE, ENABLE/Renew, Preview & Power FSM (Sections 8.1-8.4)
-  ;; ---------------------------------------------------------------------------
-
+    (st/os-media-required-indicators mb now-ms linger-ms))
   ;; Open a new CAMERA or MIC session at consent mint (CLOSED -> PENDING-INDICATOR) and run PREPARE.
   ;; Enforces one live session per sensor kind system-wide, non-quarantined sensor, and SINK-LOCAL in sink-mask.
-  (def os-media-session-open ((mb UiMediaBroker) (kind i64) (owner-dom i64) (owner-gen i64)
-                              (cap-slot i64) (req-surf-id i64) (req-surf-ep i64)
-                              (egress-epoch i64) (sink-mask i64) (lease-exp i64)
-                              (duration-ms i64) (stills i64) (fence-gen i64) (now-ms i64))
-      -> (res/Result UiMediaSessionStep str)
-    (cond
-      ((and (not (fx= kind (SENSOR-CAMERA))) (not (fx= kind (SENSOR-MIC))))
-       (res/Err "ERR_ARG: invalid sensor kind"))
-      ((or (not (ui/os-ui-valid-id-p owner-dom)) (not (ui/os-ui-valid-id-p owner-gen))
-           (not (ui/os-ui-valid-id-p cap-slot)) (not (ui/os-ui-valid-id-p req-surf-id))
-           (not (ui/os-ui-valid-id-p req-surf-ep)) (not (ui/os-ui-valid-id-p egress-epoch))
-           (not (ui/os-ui-valid-id-p fence-gen)) (not (ui/os-ui-valid-ts-p now-ms))
-           (fx< stills 0) (fx> stills (UI-MAX-STILLS))
-           (fx< duration-ms 1) (fx> duration-ms 300000))
-       (res/Err "ERR_ARG: invalid media session parameters"))
-      ;; Every app-deliverable media session requires SINK-LOCAL (bit 1) within MEDIA-SINK-CEILING (27).
-      ((or (not (fx= (fxand sink-mask (acc/SINK-LOCAL)) (acc/SINK-LOCAL)))
-           (not (fx= (fxand sink-mask 27) sink-mask)))
-       (res/Err "ERR_RIGHTS: invalid media sink_mask"))
-      ((sensorhwstate-quarantined (get (uimediabroker-sensors mb) kind))
-       (res/Err "ERR_STATE: sensor device is quarantined"))
-      ((not (null (find-sensor-session (map-keys (uimediabroker-sessions mb)) (uimediabroker-sessions mb) kind)))
-       (res/Err "ERR_STATE: sensor already busy"))
-      (t
-       (let* ((sid (uimediabroker-next-sess-id mb))
-              (eep (uimediabroker-next-enable-ep mb))
-              (hw (get (uimediabroker-sensors mb) kind))
-              (blocks (if (fx= kind (SENSOR-MIC)) (fx/ duration-ms 20) 0))
-              (sess (make-mediasession sid 1 kind (uimediabroker-display-epoch mb)
-                                       (uimediabroker-boot-id mb) owner-dom owner-gen cap-slot
-                                       req-surf-id req-surf-ep egress-epoch sink-mask lease-exp
-                                       (MEDIA-PENDING-INDICATOR) (sensorhwstate-state hw)
-                                       (sensorhwstate-power-epoch hw) 0 0 0 0
-                                       (if (fx= kind (SENSOR-CAMERA)) stills 0) (vec)
-                                       blocks 0 nil 0 now-ms nil))
-              (p0 (get (uimediabroker-permits mb) kind))
-              (p1 (make-capturepermit (uimediabroker-boot-id mb) kind sid 1
-                                      (sensorhwstate-power-epoch hw) (uimediabroker-display-epoch mb)
-                                      0 (fx+ (capturepermit-revocation-gen p0) 1) nil eep fence-gen
-                                      (fx+ (capturepermit-seqlock p0) 2)))
-              (mb1 (make-uimediabroker (uimediabroker-boot-id mb) (uimediabroker-display-epoch mb)
-                                       (fx+ sid 1) (uimediabroker-next-cmd-id mb)
-                                       (uimediabroker-next-item-id mb) (fx+ eep 1)
-                                       (put (uimediabroker-sessions mb) sid sess)
-                                       (uimediabroker-sensors mb)
-                                       (put (uimediabroker-permits mb) kind p1)
-                                       (put (uimediabroker-queues mb) sid nil)
-                                       (uimediabroker-dma-frozen mb) (uimediabroker-speaker mb))))
-         (res/Ok (make-uimediasessionstep mb1 sid 0))))))
-
+  (def os-media-session-open ((mb UiMediaBroker) (kind i64) (owner-dom i64) (owner-gen i64) (cap-slot i64) (req-surf-id i64) (req-surf-ep i64) (egress-epoch i64) (sink-mask i64) (lease-exp i64) (duration-ms i64) (stills i64) (fence-gen i64) (now-ms i64)) -> (res/Result UiMediaSessionStep str)
+    (ses/os-media-session-open mb kind owner-dom owner-gen cap-slot req-surf-id req-surf-ep egress-epoch sink-mask lease-exp duration-ms stills fence-gen now-ms))
   ;; Record dom=16 liveness heartbeat for a live session (required within SENSOR-PERMIT-MS for renewal).
   (def os-media-heartbeat ((mb UiMediaBroker) (sess-id i64) (now-ms i64)) -> (res/Result UiMediaBroker str)
-    (cond
-      ((not (has (uimediabroker-sessions mb) sess-id)) (res/Err "ERR_PERM: unknown media session"))
-      ((not (ui/os-ui-valid-ts-p now-ms)) (res/Err "ERR_ARG: invalid heartbeat timestamp"))
-      (t
-       (let* ((s (get (uimediabroker-sessions mb) sess-id))
-              (s1 (make-mediasession
-                    (mediasession-sess-id s) (mediasession-sess-epoch s) (mediasession-kind s)
-                    (mediasession-display-epoch s) (mediasession-owner-boot s) (mediasession-owner-dom s)
-                    (mediasession-owner-gen s) (mediasession-cap-slot s) (mediasession-req-surface-id s)
-                    (mediasession-req-surf-epoch s) (mediasession-egress-epoch s) (mediasession-sink-mask s)
-                    (mediasession-lease-exp s) (mediasession-state s) (mediasession-sensor-state s)
-                    (mediasession-power-epoch s) (mediasession-outstanding-cmd-id s) (mediasession-ind-seq s)
-                    (mediasession-last-capture-ms s) (mediasession-off-ack-ms s)
-                    (mediasession-stills-reservable s) (mediasession-still-reservations s)
-                    (mediasession-blocks-left s) (mediasession-preview-surface-id s)
-                    (mediasession-delivery-enabled s) (mediasession-last-renewal-fseq s)
-                    (max2 (mediasession-last-heartbeat-ms s) now-ms) (mediasession-expiry-rail-off s))))
-         (res/Ok (make-uimediabroker (uimediabroker-boot-id mb) (uimediabroker-display-epoch mb)
-                                     (uimediabroker-next-sess-id mb) (uimediabroker-next-cmd-id mb)
-                                     (uimediabroker-next-item-id mb) (uimediabroker-next-enable-ep mb)
-                                     (put (uimediabroker-sessions mb) sess-id s1)
-                                     (uimediabroker-sensors mb) (uimediabroker-permits mb)
-                                     (uimediabroker-queues mb) (uimediabroker-dma-frozen mb)
-                                     (uimediabroker-speaker mb)))))))
-
+    (ses/os-media-heartbeat mb sess-id now-ms))
   ;; Re-prepare a PENDING-INDICATOR or ACTIVE session after a resumable PAUSE (Section 8.2 PREPARE).
   ;; Requires paused cycle's authoritative OFF, non-quarantined sensor, fresh heartbeat and qualifying view;
   ;; binds fresh enable_epoch to the resulting post-OFF power_epoch with renewal_enable=nil, expires_ms=0.
-  (def os-media-prepare ((mb UiMediaBroker) (sess-id i64) (qualifying-view bool)
-                         (fence-gen i64) (now-ms i64)) -> (res/Result UiMediaBroker str)
-    (cond
-      ((not (has (uimediabroker-sessions mb) sess-id)) (res/Err "ERR_PERM: unknown media session"))
-      ((or (not (ui/os-ui-valid-id-p fence-gen)) (not (ui/os-ui-valid-ts-p now-ms)))
-       (res/Err "ERR_ARG: invalid fence_gen or timestamp"))
-      (t
-       (let* ((s (get (uimediabroker-sessions mb) sess-id))
-              (hw (get (uimediabroker-sensors mb) (mediasession-kind s))))
-         (cond
-           ((and (not (fx= (mediasession-state s) (MEDIA-PENDING-INDICATOR)))
-                 (not (fx= (mediasession-state s) (MEDIA-ACTIVE))))
-            (res/Err "ERR_STATE: session stopped or closed; cannot re-prepare"))
-           ((or (sensorhwstate-quarantined hw) (not (sensorhwstate-boot-off-observed hw))
-                (not (fx= (sensorhwstate-state hw) (SENSOR-OFF)))
-                (sensorhwstate-lane-gap hw))
-            (res/Err "ERR_STATE: sensor not authoritatively OFF"))
-           ((or (not qualifying-view)
-                (fx> (fx- now-ms (mediasession-last-heartbeat-ms s)) (SENSOR-PERMIT-MS)))
-            (res/Err "ERR_STATE: view not qualifying or media heartbeat stale"))
-           (t
-            (let* ((eep (uimediabroker-next-enable-ep mb))
-                   (p0 (get (uimediabroker-permits mb) (mediasession-kind s)))
-                   (p1 (make-capturepermit (uimediabroker-boot-id mb) (mediasession-kind s)
-                                           sess-id (mediasession-sess-epoch s)
-                                           (sensorhwstate-power-epoch hw) (uimediabroker-display-epoch mb)
-                                           0 (fx+ (capturepermit-revocation-gen p0) 1) nil eep fence-gen
-                                           (fx+ (capturepermit-seqlock p0) 2)))
-                   (s1 (make-mediasession
-                         (mediasession-sess-id s) (mediasession-sess-epoch s) (mediasession-kind s)
-                         (uimediabroker-display-epoch mb) (mediasession-owner-boot s) (mediasession-owner-dom s)
-                         (mediasession-owner-gen s) (mediasession-cap-slot s) (mediasession-req-surface-id s)
-                         (mediasession-req-surf-epoch s) (mediasession-egress-epoch s) (mediasession-sink-mask s)
-                         (mediasession-lease-exp s) (mediasession-state s) (SENSOR-OFF)
-                         (sensorhwstate-power-epoch hw) 0 (mediasession-ind-seq s)
-                         (mediasession-last-capture-ms s) (mediasession-off-ack-ms s)
-                         (mediasession-stills-reservable s) (mediasession-still-reservations s)
-                         (mediasession-blocks-left s) (mediasession-preview-surface-id s)
-                         nil (mediasession-last-renewal-fseq s) (mediasession-last-heartbeat-ms s) nil)))
-              (res/Ok (make-uimediabroker (uimediabroker-boot-id mb) (uimediabroker-display-epoch mb)
-                                          (uimediabroker-next-sess-id mb) (uimediabroker-next-cmd-id mb)
-                                          (uimediabroker-next-item-id mb) (fx+ eep 1)
-                                          (put (uimediabroker-sessions mb) sess-id s1)
-                                          (uimediabroker-sensors mb)
-                                          (put (uimediabroker-permits mb) (mediasession-kind s) p1)
-                                          (uimediabroker-queues mb) (uimediabroker-dma-frozen mb)
-                                          (uimediabroker-speaker mb))))))))))
-
+  (def os-media-prepare ((mb UiMediaBroker) (sess-id i64) (qualifying-view bool) (fence-gen i64) (now-ms i64)) -> (res/Result UiMediaBroker str)
+    (ses/os-media-prepare mb sess-id qualifying-view fence-gen now-ms))
   ;; ENABLE or renew an ACTIVE session's AOSCP1 permit under the PermitLock fence (Sections 4.2, 8.1-8.2).
   ;; Enforces UNLOCKED, RUNNING, not framed_ro, matching fence_gen, no lane_gap, Root 15 and fresh heartbeat;
   ;; returns UiMediaOpOut so a lapsed permit commits PAUSE immediately instead of discarding state (Opus H4/H5, Codex #16).
-  (def os-media-enable-and-renew ((mb UiMediaBroker) (sess-id i64) (cap-active bool) (anc-alive bool)
-                                  (live-owner-gen i64) (live-slot-ep i64) (cap-slot-ep i64)
-                                  (presented-fseq i64) (presented-ms i64) (frame-enable-ep i64)
-                                  (frame-power-ep i64) (strip-has-indicator bool) (win-shown bool)
-                                  (page-visible bool) (evidence-ok bool) (quarantined bool)
-                                  (locked bool) (framed-ro bool) (live-fence-gen i64)
-                                  (stall-ms i64) (now-ms i64)) -> UiMediaOpOut
-    (cond
-      ((not (has (uimediabroker-sessions mb) sess-id))
-       (make-uimediaopout mb nil "ERR_PERM" "ERR_PERM: unknown media session"))
-      ((or quarantined locked framed-ro (not strip-has-indicator) (not evidence-ok)
-           (not win-shown) (not page-visible))
-       (make-uimediaopout mb nil "ERR_STATE" "ERR_STATE: fence or presentation blocks Root 15"))
-      (t
-       (let* ((s (get (uimediabroker-sessions mb) sess-id))
-              (kind (mediasession-kind s))
-              (p0 (get (uimediabroker-permits mb) kind))
-              (hw (get (uimediabroker-sensors mb) kind))
-              (st (mediasession-state s))
-              (first-enable (not (capturepermit-renewal-enable p0)))
-              (cand-ind-seq (if (fx> (mediasession-ind-seq s) 0) (mediasession-ind-seq s) presented-fseq)))
-         (cond
-           ((and (not (fx= st (MEDIA-PENDING-INDICATOR))) (not (fx= st (MEDIA-ACTIVE))))
-            (make-uimediaopout mb nil "ERR_STATE" "ERR_STATE: stopped or closed session cannot enable or renew"))
-           ((sensorhwstate-lane-gap hw)
-            (make-uimediaopout mb nil "ERR_STATE" "ERR_STATE: sensor lane gap active; resync required"))
-           ((or (fx<= (capturepermit-enable-epoch p0) 0)
-                (not (fx= frame-enable-ep (capturepermit-enable-epoch p0)))
-                (not (fx= frame-power-ep (capturepermit-power-epoch p0)))
-                (not (fx= (capturepermit-fence-gen p0) live-fence-gen))
-                (not (fx= (capturepermit-power-epoch p0) (sensorhwstate-power-epoch hw)))
-                (not (fx= (capturepermit-display-epoch p0) (uimediabroker-display-epoch mb))))
-            (make-uimediaopout mb nil "ERR_STALE" "ERR_STALE: enable_epoch, power_epoch or fence_gen mismatch"))
-           ((fx<= presented-fseq (mediasession-last-renewal-fseq s))
-            (make-uimediaopout mb nil "ERR_STALE" "ERR_STALE: presentation frame_seq not strictly newer"))
-           ;; If renewal-enabled and previous permit already expired -> commit PAUSE immediately!
-           ((and (not first-enable) (fx> (capturepermit-expires-ms p0) 0)
-                 (fx>= now-ms (capturepermit-expires-ms p0)))
-            (let ((ps (os-media-pause mb sess-id t)))
-              (make-uimediaopout (uimediasessionstep-broker ps) nil "ERR_STATE"
-                                 "ERR_STATE: permit lapsed; session paused")))
-           ((not (ui/os-ui-sensor-power-ok-core
-                   (if cap-active 1 0) 0 (if anc-alive 1 0)
-                   (mediasession-owner-boot s) (uimediabroker-boot-id mb)
-                   (mediasession-owner-dom s) (mediasession-owner-dom s)
-                   (mediasession-owner-gen s) live-owner-gen
-                   (mediasession-sess-epoch s) (mediasession-sess-epoch s)
-                   cap-slot-ep live-slot-ep kind (MEDIA-ACTIVE) 1
-                   cand-ind-seq presented-fseq (mediasession-sess-epoch s) (mediasession-sess-epoch s)
-                   presented-ms now-ms stall-ms 1 1 1 0 (mediasession-lease-exp s)))
-            (make-uimediaopout mb nil "ERR_RIGHTS" "ERR_RIGHTS: Root 15 denied permit enable/renewal"))
-           (t
-            (let* ((exp1 (min2 (add-ts presented-ms (SENSOR-PERMIT-MS)) (add-ts presented-ms stall-ms)))
-                   (exp2 (min2 exp1 (add-ts (mediasession-last-heartbeat-ms s) (SENSOR-PERMIT-MS))))
-                   (exp3 (if (fx> (mediasession-lease-exp s) 0) (min2 exp2 (mediasession-lease-exp s)) exp2)))
-              (if (fx<= exp3 now-ms)
-                (make-uimediaopout mb nil "ERR_STATE" "ERR_STATE: computed permit already expired")
-                (let* ((p1 (make-capturepermit
-                             (uimediabroker-boot-id mb) kind sess-id (mediasession-sess-epoch s)
-                             (sensorhwstate-power-epoch hw) (uimediabroker-display-epoch mb)
-                             exp3 (capturepermit-revocation-gen p0) t (capturepermit-enable-epoch p0)
-                             live-fence-gen (fx+ (capturepermit-seqlock p0) 2)))
-                       (s1 (make-mediasession
-                             (mediasession-sess-id s) (mediasession-sess-epoch s) kind
-                             (uimediabroker-display-epoch mb) (mediasession-owner-boot s)
-                             (mediasession-owner-dom s) (mediasession-owner-gen s) (mediasession-cap-slot s)
-                             (mediasession-req-surface-id s) (mediasession-req-surf-epoch s)
-                             (mediasession-egress-epoch s) (mediasession-sink-mask s) (mediasession-lease-exp s)
-                             (MEDIA-ACTIVE) (mediasession-sensor-state s) (sensorhwstate-power-epoch hw)
-                             (mediasession-outstanding-cmd-id s) cand-ind-seq
-                             (mediasession-last-capture-ms s) (mediasession-off-ack-ms s)
-                             (mediasession-stills-reservable s) (mediasession-still-reservations s)
-                             (mediasession-blocks-left s) (mediasession-preview-surface-id s)
-                             (mediasession-delivery-enabled s) presented-fseq
-                             (mediasession-last-heartbeat-ms s) nil))
-                       (mb1 (make-uimediabroker (uimediabroker-boot-id mb) (uimediabroker-display-epoch mb)
-                                                (uimediabroker-next-sess-id mb) (uimediabroker-next-cmd-id mb)
-                                                (uimediabroker-next-item-id mb) (uimediabroker-next-enable-ep mb)
-                                                (put (uimediabroker-sessions mb) sess-id s1)
-                                                (uimediabroker-sensors mb)
-                                                (put (uimediabroker-permits mb) kind p1)
-                                                (uimediabroker-queues mb) (uimediabroker-dma-frozen mb)
-                                                (uimediabroker-speaker mb))))
-                  (make-uimediaopout mb1 t "OK" "OK"))))))))))
-
+  (def os-media-enable-and-renew ((mb UiMediaBroker) (sess-id i64) (cap-active bool) (anc-alive bool) (live-owner-gen i64) (live-slot-ep i64) (cap-slot-ep i64) (presented-fseq i64) (presented-ms i64) (frame-enable-ep i64) (frame-power-ep i64) (strip-has-indicator bool) (win-shown bool) (page-visible bool) (evidence-ok bool) (quarantined bool) (locked bool) (framed-ro bool) (live-fence-gen i64) (stall-ms i64) (now-ms i64)) -> UiMediaOpOut
+    (ses/os-media-enable-and-renew mb sess-id cap-active anc-alive live-owner-gen live-slot-ep cap-slot-ep presented-fseq presented-ms frame-enable-ep frame-power-ep strip-has-indicator win-shown page-visible evidence-ok quarantined locked framed-ro live-fence-gen stall-ms now-ms))
   ;; Place protected preview for a CAMERA session inside its bound requester window (ui_media_place, Section 8.4).
-  (def os-media-place-preview ((mb UiMediaBroker) (sess-id i64) (win-surf-id i64) (win-surf-ep i64)
-                               (preview-surf-id i64)) -> (res/Result UiMediaBroker str)
-    (cond
-      ((not (has (uimediabroker-sessions mb) sess-id)) (res/Err "ERR_PERM: unknown media session"))
-      ((not (ui/os-ui-valid-id-p preview-surf-id)) (res/Err "ERR_ARG: invalid preview surface id"))
-      (t
-       (let ((s (get (uimediabroker-sessions mb) sess-id)))
-         (cond
-           ((not (fx= (mediasession-kind s) (SENSOR-CAMERA)))
-            (res/Err "ERR_KIND: preview placement is CAMERA only"))
-           ((and (not (fx= (mediasession-state s) (MEDIA-PENDING-INDICATOR)))
-                 (not (fx= (mediasession-state s) (MEDIA-ACTIVE))))
-            (res/Err "ERR_STATE: camera session closed or lingering"))
-           ((or (not (fx= win-surf-id (mediasession-req-surface-id s)))
-                (not (fx= win-surf-ep (mediasession-req-surf-epoch s))))
-            (res/Err "ERR_RIGHTS: preview must be placed in the session's bound window"))
-           (t
-            (let ((s1 (make-mediasession
-                        (mediasession-sess-id s) (mediasession-sess-epoch s) (mediasession-kind s)
-                        (mediasession-display-epoch s) (mediasession-owner-boot s) (mediasession-owner-dom s)
-                        (mediasession-owner-gen s) (mediasession-cap-slot s) (mediasession-req-surface-id s)
-                        (mediasession-req-surf-epoch s) (mediasession-egress-epoch s) (mediasession-sink-mask s)
-                        (mediasession-lease-exp s) (mediasession-state s) (mediasession-sensor-state s)
-                        (mediasession-power-epoch s) (mediasession-outstanding-cmd-id s) (mediasession-ind-seq s)
-                        (mediasession-last-capture-ms s) (mediasession-off-ack-ms s)
-                        (mediasession-stills-reservable s) (mediasession-still-reservations s)
-                        (mediasession-blocks-left s) preview-surf-id
-                        (mediasession-delivery-enabled s) (mediasession-last-renewal-fseq s)
-                        (mediasession-last-heartbeat-ms s) (mediasession-expiry-rail-off s))))
-              (res/Ok (make-uimediabroker (uimediabroker-boot-id mb) (uimediabroker-display-epoch mb)
-                                          (uimediabroker-next-sess-id mb) (uimediabroker-next-cmd-id mb)
-                                          (uimediabroker-next-item-id mb) (uimediabroker-next-enable-ep mb)
-                                          (put (uimediabroker-sessions mb) sess-id s1)
-                                          (uimediabroker-sensors mb) (uimediabroker-permits mb)
-                                          (uimediabroker-queues mb) (uimediabroker-dma-frozen mb)
-                                          (uimediabroker-speaker mb))))))))))
-
+  (def os-media-place-preview ((mb UiMediaBroker) (sess-id i64) (win-surf-id i64) (win-surf-ep i64) (preview-surf-id i64)) -> (res/Result UiMediaBroker str)
+    (ses/os-media-place-preview mb sess-id win-surf-id win-surf-ep preview-surf-id))
   ;; Issue sensor POWER-ON command under PermitLock fence (Sections 4.2, 8.2 POWER-ON; Opus H4).
-  (def os-media-power-on-request ((mb UiMediaBroker) (sess-id i64) (led-readback-on bool)
-                                  (locked bool) (framed-ro bool) (quarantined bool)
-                                  (live-fence-gen i64) (now-ms i64)) -> (res/Result UiMediaSessionStep str)
-    (cond
-      ((or locked framed-ro quarantined) (res/Err "ERR_STATE: POWER-ON blocked by lock, framed_ro or quarantine"))
-      ((not (has (uimediabroker-sessions mb) sess-id)) (res/Err "ERR_PERM: unknown media session"))
-      (t
-       (let* ((s (get (uimediabroker-sessions mb) sess-id))
-              (kind (mediasession-kind s))
-              (hw (get (uimediabroker-sensors mb) kind))
-              (p (get (uimediabroker-permits mb) kind))
-              (sq (capturepermit-seqlock p)))
-         (cond
-           ((not (fx= (mediasession-state s) (MEDIA-ACTIVE))) (res/Err "ERR_STATE: session not ACTIVE"))
-           ((and (fx= kind (SENSOR-CAMERA)) (fx<= (mediasession-preview-surface-id s) 0))
-            (res/Err "ERR_STATE: camera preview not placed"))
-           ((or (sensorhwstate-quarantined hw) (not (sensorhwstate-boot-off-observed hw))
-                (not (fx= (sensorhwstate-state hw) (SENSOR-OFF))) (sensorhwstate-lane-gap hw))
-            (res/Err "ERR_STATE: sensor not authoritatively OFF"))
-           ((and (fx= (sensorhwstate-led-class hw) (LED-SOFTWARE)) (not led-readback-on))
-            (res/Err "ERR_STATE: SOFTWARE privacy LED readback failed"))
-           ((or (not (capturepermit-renewal-enable p))
-                (not (fx= (capturepermit-fence-gen p) live-fence-gen))
-                (not (os-media-permit-read-valid-p p sq sq 0 (uimediabroker-boot-id mb) kind
-                                                   sess-id (mediasession-sess-epoch s)
-                                                   (sensorhwstate-power-epoch hw)
-                                                   (uimediabroker-display-epoch mb) now-ms)))
-            (res/Err "ERR_STATE: no valid current capture permit"))
-           (t
-            (let* ((cid (uimediabroker-next-cmd-id mb))
-                   (hw1 (make-sensorhwstate
-                          kind (SENSOR-ON-REQUESTED) (sensorhwstate-power-epoch hw) cid
-                          (sensorhwstate-last-capture-ms hw) (sensorhwstate-off-ack-ms hw) nil t
-                          (sensorhwstate-lane-seq hw) nil (sensorhwstate-resync-gen hw)
-                          (sensorhwstate-led-class hw)
-                          (or (sensorhwstate-led-on hw) (fx= (sensorhwstate-led-class hw) (LED-SOFTWARE)))
-                          (sensorhwstate-producer-incarnation hw)
-                          (sensorhwstate-capture-cut-qualified hw) (sensorhwstate-pending-acqs hw)))
-                   (s1 (make-mediasession
-                         (mediasession-sess-id s) (mediasession-sess-epoch s) kind
-                         (mediasession-display-epoch s) (mediasession-owner-boot s) (mediasession-owner-dom s)
-                         (mediasession-owner-gen s) (mediasession-cap-slot s) (mediasession-req-surface-id s)
-                         (mediasession-req-surf-epoch s) (mediasession-egress-epoch s) (mediasession-sink-mask s)
-                         (mediasession-lease-exp s) (MEDIA-ACTIVE) (SENSOR-ON-REQUESTED)
-                         (sensorhwstate-power-epoch hw) cid (mediasession-ind-seq s)
-                         (mediasession-last-capture-ms s) (mediasession-off-ack-ms s)
-                         (mediasession-stills-reservable s) (mediasession-still-reservations s)
-                         (mediasession-blocks-left s) (mediasession-preview-surface-id s)
-                         nil (mediasession-last-renewal-fseq s) (mediasession-last-heartbeat-ms s) nil)))
-              (res/Ok (make-uimediasessionstep
-                        (make-uimediabroker (uimediabroker-boot-id mb) (uimediabroker-display-epoch mb)
-                                            (uimediabroker-next-sess-id mb) (fx+ cid 1)
-                                            (uimediabroker-next-item-id mb) (uimediabroker-next-enable-ep mb)
-                                            (put (uimediabroker-sessions mb) sess-id s1)
-                                            (put (uimediabroker-sensors mb) kind hw1)
-                                            (uimediabroker-permits mb) (uimediabroker-queues mb)
-                                            (uimediabroker-dma-frozen mb) (uimediabroker-speaker mb))
-                        sess-id cid)))))))))
-
+  (def os-media-power-on-request ((mb UiMediaBroker) (sess-id i64) (led-readback-on bool) (locked bool) (framed-ro bool) (quarantined bool) (live-fence-gen i64) (now-ms i64)) -> (res/Result UiMediaSessionStep str)
+    (ses/os-media-power-on-request mb sess-id led-readback-on locked framed-ro quarantined live-fence-gen now-ms))
   ;; Handle HAL power-ack (Section 8.1, 8.2 DELIVER-ON / OFF): returns committed UiMediaOpOut so
   ;; lane_seq gap commits lane-gap=t, resync_gen+1, delivery-enabled=nil and permit revocation (Opus H5/Neon #3/Codex #16).
   ;; Enforces exact producer_incarnation, outstanding cmd_id, prior power_epoch and command direction!
-  (def os-media-on-power-ack ((mb UiMediaBroker) (sensor i64) (producer-inc i64) (sess-id i64)
-                              (cmd-id i64) (prior-pe i64) (new-pe i64) (ack-state i64)
-                              (lane-seq i64) (now-ms i64)) -> UiMediaOpOut
-    (cond
-      ((not (has (uimediabroker-sensors mb) sensor))
-       (make-uimediaopout mb nil "ERR_ARG" "ERR_ARG: unknown sensor"))
-      ((and (not (fx= ack-state (SENSOR-ON))) (not (fx= ack-state (SENSOR-OFF))))
-       (make-uimediaopout mb nil "ERR_ARG" "ERR_ARG: invalid power-ack target state"))
-      (t
-       (let* ((hw (get (uimediabroker-sensors mb) sensor))
-              (p (get (uimediabroker-permits mb) sensor))
-              (sq (capturepermit-seqlock p))
-              (has-s (has (uimediabroker-sessions mb) sess-id))
-              (s (if has-s (get (uimediabroker-sessions mb) sess-id) nil)))
-         (cond
-           ((not (fx= producer-inc (sensorhwstate-producer-incarnation hw)))
-            (make-uimediaopout mb nil "ERR_STALE" "ERR_STALE: wrong sensor producer incarnation"))
-           ;; Sticky lane gap: ordinary power-ack NEVER clears an open gap; resync required (Codex #9).
-           ((sensorhwstate-lane-gap hw)
-            (make-uimediaopout mb nil "ERR_STATE" "ERR_STATE: lane gap sticky until power-state resync"))
-           ;; Exact duplicate retry of last accepted lane_seq: re-ack cleanly with zero mutation (Codex #9).
-           ((and (fx> lane-seq 0) (fx= lane-seq (sensorhwstate-lane-seq hw)))
-            (make-uimediaopout mb t "OK" "duplicate ack re-acknowledged"))
-           ;; Ordered control lane gap commits lane_gap=t, resync_gen+1, delivery disabled & permit revoked!
-           ((and (fx> lane-seq 0) (fx> (sensorhwstate-lane-seq hw) 0)
-                 (not (fx= lane-seq (fx+ (sensorhwstate-lane-seq hw) 1))))
-            (let* ((hwg (make-sensorhwstate
-                          sensor (sensorhwstate-state hw) (sensorhwstate-power-epoch hw)
-                          (sensorhwstate-outstanding-cmd-id hw) (sensorhwstate-last-capture-ms hw)
-                          (sensorhwstate-off-ack-ms hw) (sensorhwstate-quarantined hw)
-                          (sensorhwstate-boot-off-observed hw) (sensorhwstate-lane-seq hw) t
-                          (fx+ (sensorhwstate-resync-gen hw) 1) (sensorhwstate-led-class hw)
-                          (sensorhwstate-led-on hw) (sensorhwstate-producer-incarnation hw)
-                          (sensorhwstate-capture-cut-qualified hw) (sensorhwstate-pending-acqs hw)))
-                   (smg (if (null s) (uimediabroker-sessions mb)
-                          (put (uimediabroker-sessions mb) sess-id
-                               (make-mediasession
-                                 (mediasession-sess-id s) (mediasession-sess-epoch s) (mediasession-kind s)
-                                 (mediasession-display-epoch s) (mediasession-owner-boot s)
-                                 (mediasession-owner-dom s) (mediasession-owner-gen s) (mediasession-cap-slot s)
-                                 (mediasession-req-surface-id s) (mediasession-req-surf-epoch s)
-                                 (mediasession-egress-epoch s) (mediasession-sink-mask s)
-                                 (mediasession-lease-exp s) (mediasession-state s) (mediasession-sensor-state s)
-                                 (mediasession-power-epoch s) (mediasession-outstanding-cmd-id s)
-                                 (mediasession-ind-seq s) (mediasession-last-capture-ms s)
-                                 (mediasession-off-ack-ms s) (mediasession-stills-reservable s)
-                                 (mediasession-still-reservations s) (mediasession-blocks-left s)
-                                 (mediasession-preview-surface-id s) nil
-                                 (mediasession-last-renewal-fseq s) (mediasession-last-heartbeat-ms s) nil))))
-                   (mb1 (make-uimediabroker (uimediabroker-boot-id mb) (uimediabroker-display-epoch mb)
-                                            (uimediabroker-next-sess-id mb) (uimediabroker-next-cmd-id mb)
-                                            (uimediabroker-next-item-id mb) (uimediabroker-next-enable-ep mb)
-                                            smg (put (uimediabroker-sensors mb) sensor hwg)
-                                            (put (uimediabroker-permits mb) sensor (revoke-permit p))
-                                            (uimediabroker-queues mb) (uimediabroker-dma-frozen mb)
-                                            (uimediabroker-speaker mb))))
-              (make-uimediaopout mb1 nil "ERR_STATE" "ERR_STATE: sensor lane_seq gap detected; permit revoked")))
-           ((or (fx<= cmd-id 0) (not (fx= cmd-id (sensorhwstate-outstanding-cmd-id hw)))
-                (not (fx= prior-pe (sensorhwstate-power-epoch hw))))
-            (make-uimediaopout mb nil "ERR_STALE" "ERR_STALE: power-ack cmd_id or prior power_epoch mismatch"))
-           ((and (fx= ack-state (SENSOR-ON)) (not (fx= (sensorhwstate-state hw) (SENSOR-ON-REQUESTED))))
-            (make-uimediaopout mb nil "ERR_STATE" "ERR_STATE: ON ack does not match command direction"))
-           ((and (fx= ack-state (SENSOR-OFF)) (not (fx= (sensorhwstate-state hw) (SENSOR-OFF-REQUESTED))))
-            (make-uimediaopout mb nil "ERR_STATE" "ERR_STATE: OFF ack does not match command direction"))
-           ((fx= ack-state (SENSOR-ON))
-            (let* ((can-deliver (and (not (null s))
-                                     (fx= (mediasession-state s) (MEDIA-ACTIVE))
-                                     (os-media-permit-read-valid-p p sq sq 0 (uimediabroker-boot-id mb) sensor
-                                                                   sess-id (mediasession-sess-epoch s)
-                                                                   prior-pe (uimediabroker-display-epoch mb) now-ms)))
-                   (hw1 (make-sensorhwstate
-                          sensor (SENSOR-ON) prior-pe 0 (sensorhwstate-last-capture-ms hw)
-                          (sensorhwstate-off-ack-ms hw) (sensorhwstate-quarantined hw) t
-                          (if (fx> lane-seq 0) lane-seq (sensorhwstate-lane-seq hw)) nil
-                          (sensorhwstate-resync-gen hw) (sensorhwstate-led-class hw) (sensorhwstate-led-on hw)
-                          (sensorhwstate-producer-incarnation hw) (sensorhwstate-capture-cut-qualified hw)
-                          (sensorhwstate-pending-acqs hw)))
-                   (sm1 (if (null s) (uimediabroker-sessions mb)
-                          (put (uimediabroker-sessions mb) sess-id
-                               (make-mediasession
-                                 (mediasession-sess-id s) (mediasession-sess-epoch s) (mediasession-kind s)
-                                 (mediasession-display-epoch s) (mediasession-owner-boot s)
-                                 (mediasession-owner-dom s) (mediasession-owner-gen s) (mediasession-cap-slot s)
-                                 (mediasession-req-surface-id s) (mediasession-req-surf-epoch s)
-                                 (mediasession-egress-epoch s) (mediasession-sink-mask s)
-                                 (mediasession-lease-exp s) (mediasession-state s) (SENSOR-ON)
-                                 prior-pe 0 (mediasession-ind-seq s) (mediasession-last-capture-ms s)
-                                 (mediasession-off-ack-ms s) (mediasession-stills-reservable s)
-                                 (mediasession-still-reservations s) (mediasession-blocks-left s)
-                                 (mediasession-preview-surface-id s) can-deliver
-                                 (mediasession-last-renewal-fseq s) (mediasession-last-heartbeat-ms s) nil))))
-                   (mb1 (make-uimediabroker (uimediabroker-boot-id mb) (uimediabroker-display-epoch mb)
-                                            (uimediabroker-next-sess-id mb) (uimediabroker-next-cmd-id mb)
-                                            (uimediabroker-next-item-id mb) (uimediabroker-next-enable-ep mb)
-                                            sm1 (put (uimediabroker-sensors mb) sensor hw1)
-                                            (uimediabroker-permits mb) (uimediabroker-queues mb)
-                                            (uimediabroker-dma-frozen mb) (uimediabroker-speaker mb))))
-              (make-uimediaopout mb1 t "OK" "OK")))
-           (t
-            (let* ((pe1 (if (fx> new-pe prior-pe) new-pe (fx+ prior-pe 1)))
-                   (hw1 (make-sensorhwstate
-                          sensor (SENSOR-OFF) pe1 0 (sensorhwstate-last-capture-ms hw) now-ms
-                          (sensorhwstate-quarantined hw) t
-                          (if (fx> lane-seq 0) lane-seq (sensorhwstate-lane-seq hw)) nil
-                          (sensorhwstate-resync-gen hw) (sensorhwstate-led-class hw) (sensorhwstate-led-on hw)
-                          (sensorhwstate-producer-incarnation hw) (sensorhwstate-capture-cut-qualified hw)
-                          (sensorhwstate-pending-acqs hw)))
-                   (sm1 (if (null s) (uimediabroker-sessions mb)
-                          (put (uimediabroker-sessions mb) sess-id
-                               (make-mediasession
-                                 (mediasession-sess-id s) (mediasession-sess-epoch s) (mediasession-kind s)
-                                 (mediasession-display-epoch s) (mediasession-owner-boot s)
-                                 (mediasession-owner-dom s) (mediasession-owner-gen s) (mediasession-cap-slot s)
-                                 (mediasession-req-surface-id s) (mediasession-req-surf-epoch s)
-                                 (mediasession-egress-epoch s) (mediasession-sink-mask s)
-                                 (mediasession-lease-exp s) (mediasession-state s) (SENSOR-OFF)
-                                 pe1 0 (mediasession-ind-seq s) (mediasession-last-capture-ms s) now-ms
-                                 (mediasession-stills-reservable s) (vec)
-                                 (mediasession-blocks-left s) (mediasession-preview-surface-id s) nil
-                                 (mediasession-last-renewal-fseq s) (mediasession-last-heartbeat-ms s) nil))))
-                   (qm1 (if (null s) (uimediabroker-queues mb) (put (uimediabroker-queues mb) sess-id nil)))
-                   (mb1 (make-uimediabroker (uimediabroker-boot-id mb) (uimediabroker-display-epoch mb)
-                                            (uimediabroker-next-sess-id mb) (uimediabroker-next-cmd-id mb)
-                                            (uimediabroker-next-item-id mb) (uimediabroker-next-enable-ep mb)
-                                            sm1 (put (uimediabroker-sensors mb) sensor hw1)
-                                            (put (uimediabroker-permits mb) sensor (revoke-permit p))
-                                            qm1 (uimediabroker-dma-frozen mb) (uimediabroker-speaker mb))))
-              (make-uimediaopout mb1 t "OK" "OK"))))))))
-
+  (def os-media-on-power-ack ((mb UiMediaBroker) (sensor i64) (producer-inc i64) (sess-id i64) (cmd-id i64) (prior-pe i64) (new-pe i64) (ack-state i64) (lane-seq i64) (now-ms i64)) -> UiMediaOpOut
+    (ses/os-media-on-power-ack mb sensor producer-inc sess-id cmd-id prior-pe new-pe ack-state lane-seq now-ms))
   ;; Single owning kernel power-loss transition (Section 8.1): handles raw power-off-observed or rail-off.
   ;; Repeated/delayed reports matching an older power_epoch or other session mutate nothing.
   ;; Cause 2 (EXPIRED) and cause 4 correlated with expiry-rail-off are resumable PAUSE; 1/3/uncorrelated 4 are terminal STOP.
-  (def os-media-on-power-off-observed ((mb UiMediaBroker) (sensor i64) (sess-id i64) (prior-pe i64)
-                                       (cause i64) (now-ms i64)) -> (res/Result UiPowerLostNotice str)
-    (cond
-      ((not (has (uimediabroker-sensors mb) sensor)) (res/Err "ERR_ARG: unknown sensor"))
-      ((or (fx< cause 1) (fx> cause 4)) (res/Err "ERR_ARG: invalid power-loss cause"))
-      (t
-       (let* ((hw (get (uimediabroker-sensors mb) sensor))
-              (cur-pe (sensorhwstate-power-epoch hw))
-              (s (if (has (uimediabroker-sessions mb) sess-id) (get (uimediabroker-sessions mb) sess-id) nil)))
-         (if (or (not (fx= prior-pe cur-pe))
-                 (and (not (null s)) (not (fx= (mediasession-power-epoch s) prior-pe))))
-           ;; Delayed or duplicate report of an earlier cycle: no mutation.
-           (res/Ok (make-uipowerlostnotice mb prior-pe cur-pe cause nil))
-           (let* ((pe1 (fx+ cur-pe 1))
-                  (resumable (and (not (null s))
-                                  (not (fx= (mediasession-state s) (MEDIA-LINGER)))
-                                  (or (fx= cause (POWER-LOST-EXPIRED))
-                                      (and (fx= cause (POWER-LOST-RAIL-OFF))
-                                           (mediasession-expiry-rail-off s)))))
-                  (term (not resumable))
-                  (hw1 (make-sensorhwstate
-                         sensor (SENSOR-OFF) pe1 0 (sensorhwstate-last-capture-ms hw) now-ms
-                         (sensorhwstate-quarantined hw) t (sensorhwstate-lane-seq hw) nil
-                         (sensorhwstate-resync-gen hw) (sensorhwstate-led-class hw) (sensorhwstate-led-on hw)
-                         (sensorhwstate-producer-incarnation hw) (sensorhwstate-capture-cut-qualified hw)
-                         (sensorhwstate-pending-acqs hw)))
-                  (sm1 (if (null s) (uimediabroker-sessions mb)
-                         (put (uimediabroker-sessions mb) sess-id
-                              (make-mediasession
-                                (mediasession-sess-id s) (mediasession-sess-epoch s) (mediasession-kind s)
-                                (mediasession-display-epoch s) (mediasession-owner-boot s)
-                                (mediasession-owner-dom s) (mediasession-owner-gen s) (mediasession-cap-slot s)
-                                (mediasession-req-surface-id s) (mediasession-req-surf-epoch s)
-                                (mediasession-egress-epoch s) (mediasession-sink-mask s)
-                                (mediasession-lease-exp s)
-                                (if term (MEDIA-LINGER) (mediasession-state s))
-                                (SENSOR-OFF) pe1 0 (mediasession-ind-seq s)
-                                (mediasession-last-capture-ms s) now-ms
-                                (mediasession-stills-reservable s) (vec)
-                                (mediasession-blocks-left s) (if term 0 (mediasession-preview-surface-id s)) nil
-                                (mediasession-last-renewal-fseq s) (mediasession-last-heartbeat-ms s) nil))))
-                  (qm1 (if (null s) (uimediabroker-queues mb) (put (uimediabroker-queues mb) sess-id nil)))
-                  (mb1 (make-uimediabroker (uimediabroker-boot-id mb) (uimediabroker-display-epoch mb)
-                                           (uimediabroker-next-sess-id mb) (uimediabroker-next-cmd-id mb)
-                                           (uimediabroker-next-item-id mb) (uimediabroker-next-enable-ep mb)
-                                           sm1 (put (uimediabroker-sensors mb) sensor hw1)
-                                           (put (uimediabroker-permits mb) sensor
-                                                (revoke-permit (get (uimediabroker-permits mb) sensor)))
-                                           qm1 (uimediabroker-dma-frozen mb) (uimediabroker-speaker mb))))
-             (res/Ok (make-uipowerlostnotice mb1 prior-pe pe1 cause term))))))))
-
-  ;; Disable delivery-enabled, mirror unresolved sensor state/cmd_id, and scrub queued samples for sensor.
-  (def- disable-sensor-sessions ((ks (list i64)) (sm (map i64 MediaSession)) (qm (map i64 (list UiMediaSample)))
-                                 (sensor i64) (new-st i64) (new-pe i64) (new-cid i64))
-      -> (pair (map i64 MediaSession) (map i64 (list UiMediaSample)))
-    (if (null ks) (cons sm qm)
-      (let* ((sid (car ks)) (s (get sm sid)))
-        (if (not (fx= (mediasession-kind s) sensor))
-          (disable-sensor-sessions (cdr ks) sm qm sensor new-st new-pe new-cid)
-          (let ((s1 (make-mediasession
-                      (mediasession-sess-id s) (mediasession-sess-epoch s) (mediasession-kind s)
-                      (mediasession-display-epoch s) (mediasession-owner-boot s)
-                      (mediasession-owner-dom s) (mediasession-owner-gen s) (mediasession-cap-slot s)
-                      (mediasession-req-surface-id s) (mediasession-req-surf-epoch s)
-                      (mediasession-egress-epoch s) (mediasession-sink-mask s)
-                      (mediasession-lease-exp s) (mediasession-state s) new-st
-                      new-pe new-cid
-                      (mediasession-ind-seq s) (mediasession-last-capture-ms s)
-                      (mediasession-off-ack-ms s) (mediasession-stills-reservable s)
-                      (mediasession-still-reservations s) (mediasession-blocks-left s)
-                      (mediasession-preview-surface-id s) nil
-                      (mediasession-last-renewal-fseq s) (mediasession-last-heartbeat-ms s)
-                      (mediasession-expiry-rail-off s))))
-            (disable-sensor-sessions (cdr ks) (put sm sid s1) (put qm sid nil) sensor new-st new-pe new-cid))))))
-
+  (def os-media-on-power-off-observed ((mb UiMediaBroker) (sensor i64) (sess-id i64) (prior-pe i64) (cause i64) (now-ms i64)) -> (res/Result UiPowerLostNotice str)
+    (ses/os-media-on-power-off-observed mb sensor sess-id prior-pe cause now-ms))
   ;; Out-of-band power-state resync reply (Appendix C, P6, Sections 8.1-8.3): validates reported-state in 0..3
   ;; and non-negative 52-bit fields, requires outstanding resync (lane_gap or unconfirmed boot-off), exact
   ;; producer_incarnation & resync_gen, non-regressing coverage/power-epoch, and cmd_frontier >= outstanding_cmd_id.
   ;; NEVER sets boot-off-observed or off-ack-ms; keeps state unresolved (SENSOR-OFF-REQUESTED), allocates a fresh
   ;; tracked OFF cmd_id, revokes live permit, disables delivery, and scrubs queues until real OFF power-ack.
-  (def os-media-on-power-state-resync ((mb UiMediaBroker) (sensor i64) (producer-inc i64) (resync-gen i64)
-                                       (covers-lane-seq i64) (cmd-frontier i64) (reported-pe i64)
-                                       (reported-state i64) (now-ms i64))
-      -> (res/Result UiMediaBroker str)
-    (cond
-      ((not (has (uimediabroker-sensors mb) sensor)) (res/Err "ERR_ARG: unknown sensor"))
-      ((or (fx< reported-state (SENSOR-OFF)) (fx> reported-state (SENSOR-OFF-REQUESTED))
-           (not (ui/os-ui-valid-ts-p covers-lane-seq)) (not (ui/os-ui-valid-ts-p cmd-frontier))
-           (not (ui/os-ui-valid-ts-p reported-pe)) (not (ui/os-ui-valid-ts-p now-ms)))
-       (res/Err "ERR_ARG: invalid resync parameters"))
-      (t
-       (let ((hw (get (uimediabroker-sensors mb) sensor)))
-         (cond
-           ((not (fx= producer-inc (sensorhwstate-producer-incarnation hw)))
-            (res/Err "ERR_STALE: wrong sensor producer incarnation"))
-           ((and (not (sensorhwstate-lane-gap hw)) (sensorhwstate-boot-off-observed hw))
-            (res/Err "ERR_STATE: no outstanding power-state resync"))
-           ((not (fx= resync-gen (sensorhwstate-resync-gen hw)))
-            (res/Err "ERR_STALE: stale resync_gen dropped"))
-           ((fx< covers-lane-seq (sensorhwstate-lane-seq hw))
-            (res/Err "ERR_STALE: resync covers_lane_seq regressed"))
-           ((fx< reported-pe (sensorhwstate-power-epoch hw))
-            (res/Err "ERR_STALE: resync reported power_epoch regressed"))
-           ((fx< cmd-frontier (sensorhwstate-outstanding-cmd-id hw))
-            (res/Err "ERR_STATE: cmd_frontier below outstanding command; sensor power unknown"))
-           (t
-            (let* ((is-off (fx= reported-state (SENSOR-OFF)))
-                   (need-fresh-off (or is-off (sensorhwstate-lane-gap hw) (not (sensorhwstate-boot-off-observed hw))))
-                   (new-st (if need-fresh-off (SENSOR-OFF-REQUESTED) reported-state))
-                   (new-pe reported-pe)
-                   (cid (if need-fresh-off (uimediabroker-next-cmd-id mb) (sensorhwstate-outstanding-cmd-id hw)))
-                   (ncid (if need-fresh-off (fx+ cid 1) (uimediabroker-next-cmd-id mb)))
-                   (hw1 (make-sensorhwstate
-                          sensor new-st new-pe cid
-                          (sensorhwstate-last-capture-ms hw)
-                          (sensorhwstate-off-ack-ms hw)
-                          (sensorhwstate-quarantined hw) nil
-                          covers-lane-seq nil (fx+ resync-gen 1)
-                          (sensorhwstate-led-class hw) (sensorhwstate-led-on hw)
-                          (sensorhwstate-producer-incarnation hw) (sensorhwstate-capture-cut-qualified hw)
-                          (sensorhwstate-pending-acqs hw)))
-                   (pm1 (if need-fresh-off
-                          (put (uimediabroker-permits mb) sensor
-                               (revoke-permit (get (uimediabroker-permits mb) sensor)))
-                          (uimediabroker-permits mb)))
-                   (sq (if need-fresh-off
-                         (disable-sensor-sessions (map-keys (uimediabroker-sessions mb))
-                                                  (uimediabroker-sessions mb) (uimediabroker-queues mb)
-                                                  sensor new-st new-pe cid)
-                         (cons (uimediabroker-sessions mb) (uimediabroker-queues mb)))))
-              (res/Ok (make-uimediabroker (uimediabroker-boot-id mb) (uimediabroker-display-epoch mb)
-                                          (uimediabroker-next-sess-id mb) ncid
-                                          (uimediabroker-next-item-id mb) (uimediabroker-next-enable-ep mb)
-                                          (car sq) (put (uimediabroker-sensors mb) sensor hw1)
-                                          pm1 (cdr sq)
-                                          (uimediabroker-dma-frozen mb) (uimediabroker-speaker mb))))))))))
-
+  (def os-media-on-power-state-resync ((mb UiMediaBroker) (sensor i64) (producer-inc i64) (resync-gen i64) (covers-lane-seq i64) (cmd-frontier i64) (reported-pe i64) (reported-state i64) (now-ms i64)) -> (res/Result UiMediaBroker str)
+    (ses/os-media-on-power-state-resync mb sensor producer-inc resync-gen covers-lane-seq cmd-frontier reported-pe reported-state now-ms))
   ;; Quarantine a started sensor that failed to acknowledge OFF within SENSOR-OFF-ACK-MS (Section 8.2).
   (def os-media-on-off-timeout ((mb UiMediaBroker) (sensor i64)) -> UiMediaBroker
-    (if (not (has (uimediabroker-sensors mb) sensor)) mb
-      (let* ((hw (get (uimediabroker-sensors mb) sensor))
-             (hw1 (make-sensorhwstate
-                    sensor (sensorhwstate-state hw) (sensorhwstate-power-epoch hw)
-                    (sensorhwstate-outstanding-cmd-id hw) (sensorhwstate-last-capture-ms hw)
-                    (sensorhwstate-off-ack-ms hw) t (sensorhwstate-boot-off-observed hw)
-                    (sensorhwstate-lane-seq hw) (sensorhwstate-lane-gap hw)
-                    (sensorhwstate-resync-gen hw) (sensorhwstate-led-class hw)
-                    (sensorhwstate-led-on hw) (sensorhwstate-producer-incarnation hw)
-                    (sensorhwstate-capture-cut-qualified hw) (sensorhwstate-pending-acqs hw))))
-        (make-uimediabroker (uimediabroker-boot-id mb) (uimediabroker-display-epoch mb)
-                            (uimediabroker-next-sess-id mb) (uimediabroker-next-cmd-id mb)
-                            (uimediabroker-next-item-id mb) (uimediabroker-next-enable-ep mb)
-                            (uimediabroker-sessions mb) (put (uimediabroker-sensors mb) sensor hw1)
-                            (put (uimediabroker-permits mb) sensor
-                                 (revoke-permit (get (uimediabroker-permits mb) sensor)))
-                            (uimediabroker-queues mb) (uimediabroker-dma-frozen mb)
-                            (uimediabroker-speaker mb)))))
-
+    (ses/os-media-on-off-timeout mb sensor))
   ;; Resumable PAUSE (Section 8.2): disables delivery, revokes permit, issues OFF-REQUESTED if powered,
   ;; discards queued samples of the closing cycle; keeps session state PENDING-INDICATOR or ACTIVE.
   (def os-media-pause ((mb UiMediaBroker) (sess-id i64) (expiry-rail-off bool)) -> UiMediaSessionStep
-    (if (not (has (uimediabroker-sessions mb) sess-id)) (make-uimediasessionstep mb sess-id 0)
-      (let* ((s (get (uimediabroker-sessions mb) sess-id))
-             (kind (mediasession-kind s))
-             (hw (get (uimediabroker-sensors mb) kind))
-             (need-off (or (fx= (sensorhwstate-state hw) (SENSOR-ON))
-                           (fx= (sensorhwstate-state hw) (SENSOR-ON-REQUESTED))))
-             (cid (if need-off (uimediabroker-next-cmd-id mb) (sensorhwstate-outstanding-cmd-id hw)))
-             (ncid (if need-off (fx+ cid 1) (uimediabroker-next-cmd-id mb)))
-             (nst (if need-off (SENSOR-OFF-REQUESTED) (sensorhwstate-state hw)))
-             (hw1 (make-sensorhwstate
-                    kind nst (sensorhwstate-power-epoch hw) cid
-                    (sensorhwstate-last-capture-ms hw) (sensorhwstate-off-ack-ms hw)
-                    (sensorhwstate-quarantined hw) (sensorhwstate-boot-off-observed hw)
-                    (sensorhwstate-lane-seq hw) (sensorhwstate-lane-gap hw)
-                    (sensorhwstate-resync-gen hw) (sensorhwstate-led-class hw) (sensorhwstate-led-on hw)
-                    (sensorhwstate-producer-incarnation hw) (sensorhwstate-capture-cut-qualified hw)
-                    (sensorhwstate-pending-acqs hw)))
-             (s1 (make-mediasession
-                   (mediasession-sess-id s) (mediasession-sess-epoch s) kind
-                   (mediasession-display-epoch s) (mediasession-owner-boot s) (mediasession-owner-dom s)
-                   (mediasession-owner-gen s) (mediasession-cap-slot s) (mediasession-req-surface-id s)
-                   (mediasession-req-surf-epoch s) (mediasession-egress-epoch s) (mediasession-sink-mask s)
-                   (mediasession-lease-exp s) (mediasession-state s) nst
-                   (sensorhwstate-power-epoch hw) cid (mediasession-ind-seq s)
-                   (mediasession-last-capture-ms s) (mediasession-off-ack-ms s)
-                   (mediasession-stills-reservable s) (vec)
-                   (mediasession-blocks-left s) (mediasession-preview-surface-id s) nil
-                   (mediasession-last-renewal-fseq s) (mediasession-last-heartbeat-ms s) expiry-rail-off)))
-        (make-uimediasessionstep
-          (make-uimediabroker (uimediabroker-boot-id mb) (uimediabroker-display-epoch mb)
-                              (uimediabroker-next-sess-id mb) ncid
-                              (uimediabroker-next-item-id mb) (uimediabroker-next-enable-ep mb)
-                              (put (uimediabroker-sessions mb) sess-id s1)
-                              (put (uimediabroker-sensors mb) kind hw1)
-                              (put (uimediabroker-permits mb) kind
-                                   (revoke-permit (get (uimediabroker-permits mb) kind)))
-                              (put (uimediabroker-queues mb) sess-id nil)
-                              (uimediabroker-dma-frozen mb) (uimediabroker-speaker mb))
-          sess-id (if need-off cid 0)))))
-
+    (ses/os-media-pause mb sess-id expiry-rail-off))
   ;; Terminal STOP (Section 8.2): disables delivery, revokes permit, requests OFF if powered,
   ;; discards queued samples, and moves session to LINGER (dominates every later resume or ON ack).
   (def os-media-stop ((mb UiMediaBroker) (sess-id i64)) -> UiMediaSessionStep
-    (let* ((st (os-media-pause mb sess-id nil))
-           (mb1 (uimediasessionstep-broker st)))
-      (if (not (has (uimediabroker-sessions mb1) sess-id)) st
-        (let* ((s (get (uimediabroker-sessions mb1) sess-id))
-               (s1 (make-mediasession
-                     (mediasession-sess-id s) (mediasession-sess-epoch s) (mediasession-kind s)
-                     (mediasession-display-epoch s) (mediasession-owner-boot s) (mediasession-owner-dom s)
-                     (mediasession-owner-gen s) (mediasession-cap-slot s) (mediasession-req-surface-id s)
-                     (mediasession-req-surf-epoch s) (mediasession-egress-epoch s) (mediasession-sink-mask s)
-                     (mediasession-lease-exp s) (MEDIA-LINGER) (mediasession-sensor-state s)
-                     (mediasession-power-epoch s) (mediasession-outstanding-cmd-id s) (mediasession-ind-seq s)
-                     (mediasession-last-capture-ms s) (mediasession-off-ack-ms s)
-                     (mediasession-stills-reservable s) (mediasession-still-reservations s)
-                     (mediasession-blocks-left s) 0 nil
-                     (mediasession-last-renewal-fseq s) (mediasession-last-heartbeat-ms s) nil)))
-          (make-uimediasessionstep
-            (make-uimediabroker (uimediabroker-boot-id mb1) (uimediabroker-display-epoch mb1)
-                                (uimediabroker-next-sess-id mb1) (uimediabroker-next-cmd-id mb1)
-                                (uimediabroker-next-item-id mb1) (uimediabroker-next-enable-ep mb1)
-                                (put (uimediabroker-sessions mb1) sess-id s1)
-                                (uimediabroker-sensors mb1) (uimediabroker-permits mb1)
-                                (uimediabroker-queues mb1) (uimediabroker-dma-frozen mb1)
-                                (uimediabroker-speaker mb1))
-            sess-id (uimediasessionstep-cmd-id st))))))
-
+    (ses/os-media-stop mb sess-id))
   ;; Transition LINGER -> CLOSED once Root 16 is false (and turn off SOFTWARE LED only then).
   (def os-media-tick-linger ((mb UiMediaBroker) (sess-id i64) (now-ms i64) (linger-ms i64)) -> UiMediaBroker
-    (if (not (has (uimediabroker-sessions mb) sess-id)) mb
-      (let* ((s (get (uimediabroker-sessions mb) sess-id))
-             (kind (mediasession-kind s)))
-        (if (or (not (fx= (mediasession-state s) (MEDIA-LINGER)))
-                (os-media-indicator-on-p mb kind now-ms linger-ms))
-          mb
-          (let* ((hw (get (uimediabroker-sensors mb) kind))
-                 (hw1 (make-sensorhwstate
-                        kind (sensorhwstate-state hw) (sensorhwstate-power-epoch hw)
-                        (sensorhwstate-outstanding-cmd-id hw) (sensorhwstate-last-capture-ms hw)
-                        (sensorhwstate-off-ack-ms hw) (sensorhwstate-quarantined hw)
-                        (sensorhwstate-boot-off-observed hw) (sensorhwstate-lane-seq hw)
-                        (sensorhwstate-lane-gap hw) (sensorhwstate-resync-gen hw)
-                        (sensorhwstate-led-class hw) nil (sensorhwstate-producer-incarnation hw)
-                        (sensorhwstate-capture-cut-qualified hw) (sensorhwstate-pending-acqs hw)))
-                 (s1 (make-mediasession
-                       (mediasession-sess-id s) (mediasession-sess-epoch s) kind
-                       (mediasession-display-epoch s) (mediasession-owner-boot s) (mediasession-owner-dom s)
-                       (mediasession-owner-gen s) (mediasession-cap-slot s) (mediasession-req-surface-id s)
-                       (mediasession-req-surf-epoch s) (mediasession-egress-epoch s) (mediasession-sink-mask s)
-                       (mediasession-lease-exp s) (MEDIA-CLOSED) (SENSOR-OFF)
-                       (mediasession-power-epoch s) 0 (mediasession-ind-seq s)
-                       (mediasession-last-capture-ms s) (mediasession-off-ack-ms s)
-                       0 (vec) 0 0 nil (mediasession-last-renewal-fseq s)
-                       (mediasession-last-heartbeat-ms s) nil)))
-            (make-uimediabroker (uimediabroker-boot-id mb) (uimediabroker-display-epoch mb)
-                                (uimediabroker-next-sess-id mb) (uimediabroker-next-cmd-id mb)
-                                (uimediabroker-next-item-id mb) (uimediabroker-next-enable-ep mb)
-                                (put (uimediabroker-sessions mb) sess-id s1)
-                                (put (uimediabroker-sensors mb) kind hw1)
-                                (uimediabroker-permits mb) (uimediabroker-queues mb)
-                                (uimediabroker-dma-frozen mb) (uimediabroker-speaker mb)))))))
-
+    (ses/os-media-tick-linger mb sess-id now-ms linger-ms))
   ;; Record that kernel dev-dma-freeze(dom, gen) completed for this domain generation (Section 8.4).
   (def os-media-mark-dma-frozen ((mb UiMediaBroker) (dom i64) (gen i64)) -> UiMediaBroker
-    (make-uimediabroker (uimediabroker-boot-id mb) (uimediabroker-display-epoch mb)
-                        (uimediabroker-next-sess-id mb) (uimediabroker-next-cmd-id mb)
-                        (uimediabroker-next-item-id mb) (uimediabroker-next-enable-ep mb)
-                        (uimediabroker-sessions mb) (uimediabroker-sensors mb)
-                        (uimediabroker-permits mb) (uimediabroker-queues mb)
-                        (put (uimediabroker-dma-frozen mb) (cat (str dom) ":" (str gen)) t)
-                        (uimediabroker-speaker mb)))
-
-  ;; ---------------------------------------------------------------------------
-  ;; 4. Trusted Shutter, Still/PCM Ingestion & Atomic Delivery (Sections 8.4, 8.5)
-  ;; ---------------------------------------------------------------------------
-
-  ;; Check whether integer id occurs inside vector v.
-  (def- vec-has-id ((v (vec i64)) (id i64) (i i64) (n i64)) -> bool
-    (cond ((fx>= i n) nil) ((fx= (vec-ref v i) id) t) (t (vec-has-id v id (fx+ i 1) n))))
-
-  ;; Remove first occurrence of id from vector v.
-  (def- vec-rem-id ((v (vec i64)) (id i64) (i i64) (n i64) (acc (vec i64))) -> (vec i64)
-    (if (fx>= i n) acc
-      (let ((x (vec-ref v i)))
-        (vec-rem-id v id (fx+ i 1) n (if (fx= x id) acc (vec-push acc x))))))
-
+    (ses/os-media-mark-dma-frozen mb dom gen))
   ;; Trigger the trusted 48x48 shutter button inside the protected preview (Section 8.4).
   ;; Enforces ACTIVE + delivery-enabled + preview placed + Root 11 activation + stills_reservable >= 1 +
   ;; queued reservations < UI-STILL-QUEUE (4), decrementing stills_reservable once and returning the still_id.
-  (def os-media-shutter-trigger ((mb UiMediaBroker) (sess-id i64) (preview-fully-visible bool)
-                                 (root11-ok bool)) -> (res/Result UiMediaSessionStep str)
-    (cond
-      ((not (has (uimediabroker-sessions mb) sess-id)) (res/Err "ERR_PERM: unknown media session"))
-      (t
-       (let* ((s (get (uimediabroker-sessions mb) sess-id))
-              (resv (mediasession-still-reservations s)))
-         (cond
-           ((not (fx= (mediasession-kind s) (SENSOR-CAMERA))) (res/Err "ERR_KIND: shutter is CAMERA only"))
-           ((or (not (fx= (mediasession-state s) (MEDIA-ACTIVE)))
-                (not (mediasession-delivery-enabled s))
-                (fx<= (mediasession-preview-surface-id s) 0))
-            (res/Err "ERR_STATE: camera not active with placed preview"))
-           ((or (not preview-fully-visible) (not root11-ok))
-            (res/Err "ERR_RIGHTS: shutter requires fully visible preview and Root 11 activation"))
-           ((or (fx<= (mediasession-stills-reservable s) 0)
-                (fx>= (vec-len resv) (UI-STILL-QUEUE)))
-            (res/Err "ERR_LIMIT: shutter budget or still queue exhausted"))
-           (t
-            (let* ((item-id (uimediabroker-next-item-id mb))
-                   (resv1 (vec-push resv item-id))
-                   (s1 (make-mediasession
-                         (mediasession-sess-id s) (mediasession-sess-epoch s) (mediasession-kind s)
-                         (mediasession-display-epoch s) (mediasession-owner-boot s) (mediasession-owner-dom s)
-                         (mediasession-owner-gen s) (mediasession-cap-slot s) (mediasession-req-surface-id s)
-                         (mediasession-req-surf-epoch s) (mediasession-egress-epoch s) (mediasession-sink-mask s)
-                         (mediasession-lease-exp s) (mediasession-state s) (mediasession-sensor-state s)
-                         (mediasession-power-epoch s) (mediasession-outstanding-cmd-id s) (mediasession-ind-seq s)
-                         (mediasession-last-capture-ms s) (mediasession-off-ack-ms s)
-                         (fx- (mediasession-stills-reservable s) 1) resv1
-                         (mediasession-blocks-left s) (mediasession-preview-surface-id s)
-                         (mediasession-delivery-enabled s) (mediasession-last-renewal-fseq s)
-                         (mediasession-last-heartbeat-ms s) (mediasession-expiry-rail-off s)))
-                   (mb1 (make-uimediabroker (uimediabroker-boot-id mb) (uimediabroker-display-epoch mb)
-                                            (uimediabroker-next-sess-id mb) (uimediabroker-next-cmd-id mb)
-                                            (fx+ item-id 1) (uimediabroker-next-enable-ep mb)
-                                            (put (uimediabroker-sessions mb) sess-id s1)
-                                            (uimediabroker-sensors mb) (uimediabroker-permits mb)
-                                            (uimediabroker-queues mb) (uimediabroker-dma-frozen mb)
-                                            (uimediabroker-speaker mb))))
-              (res/Ok (make-uimediasessionstep mb1 sess-id item-id)))))))))
-
-  ;; True if sample queue q already holds an entry with item-id (prevents duplicate still ingestion; Neon #2).
-  (def- queue-has-item-p ((q (list UiMediaSample)) (item-id i64)) -> bool
-    (cond
-      ((null q) nil)
-      ((fx= (sampleidentity-item-id (uimediasample-identity (car q))) item-id) t)
-      (t (queue-has-item-p (cdr q) item-id))))
-
+  (def os-media-shutter-trigger ((mb UiMediaBroker) (sess-id i64) (preview-fully-visible bool) (root11-ok bool)) -> (res/Result UiMediaSessionStep str)
+    (op/os-media-shutter-trigger mb sess-id preview-fully-visible root11-ok))
   ;; Ingest one raw RGBA8 camera frame for a reserved still_id, rejecting duplicates & capping at UI-STILL-QUEUE (Neon #2).
-  (def os-media-ingest-still ((mb UiMediaBroker) (ident SampleIdentity) (w i64) (h i64)
-                              (rgba u8-vec) (now-ms i64)) -> (res/Result UiMediaBroker str)
-    (let ((sid (sampleidentity-sess-id ident)))
-      (cond
-        ((not (has (uimediabroker-sessions mb) sid)) (res/Err "ERR_STALE: unknown session"))
-        ((or (fx< w 1) (fx> w 1920) (fx< h 1) (fx> h 1080)
-             (not (fx= (u8-vec-len rgba) (fx* (fx* w h) 4))))
-         (res/Err "ERR_SIZE: invalid still RGBA dimensions"))
-        (t
-         (let* ((s (get (uimediabroker-sessions mb) sid))
-                (hw (get (uimediabroker-sensors mb) (SENSOR-CAMERA)))
-                (p (get (uimediabroker-permits mb) (SENSOR-CAMERA)))
-                (sq (capturepermit-seqlock p))
-                (resv (mediasession-still-reservations s))
-                (q0 (if (has (uimediabroker-queues mb) sid) (get (uimediabroker-queues mb) sid) nil)))
-           (cond
-             ((or (not (fx= (mediasession-kind s) (SENSOR-CAMERA)))
-                  (not (fx= (mediasession-state s) (MEDIA-ACTIVE)))
-                  (not (mediasession-delivery-enabled s))
-                  (not (fx= (sampleidentity-boot-id ident) (uimediabroker-boot-id mb)))
-                  (not (fx= (sampleidentity-display-epoch ident) (uimediabroker-display-epoch mb)))
-                  (not (fx= (sampleidentity-sess-epoch ident) (mediasession-sess-epoch s)))
-                  (not (fx= (sampleidentity-power-epoch ident) (sensorhwstate-power-epoch hw)))
-                  (not (fx= (sampleidentity-producer-incarnation ident) (sensorhwstate-producer-incarnation hw))))
-              (res/Err "ERR_STALE: still sample identity or power cycle mismatch"))
-             ((or (not (vec-has-id resv (sampleidentity-item-id ident) 0 (vec-len resv)))
-                  (queue-has-item-p q0 (sampleidentity-item-id ident)))
-              (res/Err "ERR_RIGHTS: unreserved or duplicate still_id"))
-             ((fx>= (len q0) (UI-STILL-QUEUE))
-              (res/Err "ERR_LIMIT: still queue full"))
-             ((not (os-media-permit-read-valid-p p sq sq 0 (uimediabroker-boot-id mb) (SENSOR-CAMERA)
-                                                 sid (mediasession-sess-epoch s)
-                                                 (sensorhwstate-power-epoch hw)
-                                                 (uimediabroker-display-epoch mb) now-ms))
-              (res/Err "ERR_STATE: capture permit not valid at still ingestion"))
-             (t
-              (let ((rp (png/png-encode-raw w h 4 8 'rgba rgba (vec) 0 1 'none)))
-                (if (res/err-p rp) (res/Err (cat "ERR_CORRUPT: " (res/err-err rp)))
-                  (let ((bytes (res/ok-val rp)))
-                    (if (fx> (len bytes) (UI-STILL-MAX-BYTES))
-                      (res/Err "ERR_SIZE: encoded PNG exceeds UI-STILL-MAX-BYTES")
-                      (let* ((q0 (if (has (uimediabroker-queues mb) sid) (get (uimediabroker-queues mb) sid) nil))
-                             (q1 (append q0 (list (make-uimediasample ident bytes nil))))
-                             (lc (max2 (sensorhwstate-last-capture-ms hw) (sampleidentity-capture-ms ident)))
-                             (hw1 (make-sensorhwstate
-                                    (SENSOR-CAMERA) (sensorhwstate-state hw) (sensorhwstate-power-epoch hw)
-                                    (sensorhwstate-outstanding-cmd-id hw) lc (sensorhwstate-off-ack-ms hw)
-                                    (sensorhwstate-quarantined hw) (sensorhwstate-boot-off-observed hw)
-                                    (sensorhwstate-lane-seq hw) (sensorhwstate-lane-gap hw)
-                                    (sensorhwstate-resync-gen hw) (sensorhwstate-led-class hw)
-                                    (sensorhwstate-led-on hw) (sensorhwstate-producer-incarnation hw)
-                                    (sensorhwstate-capture-cut-qualified hw) (sensorhwstate-pending-acqs hw)))
-                             (s1 (make-mediasession
-                                   (mediasession-sess-id s) (mediasession-sess-epoch s) (mediasession-kind s)
-                                   (mediasession-display-epoch s) (mediasession-owner-boot s)
-                                   (mediasession-owner-dom s) (mediasession-owner-gen s)
-                                   (mediasession-cap-slot s) (mediasession-req-surface-id s)
-                                   (mediasession-req-surf-epoch s) (mediasession-egress-epoch s)
-                                   (mediasession-sink-mask s) (mediasession-lease-exp s)
-                                   (mediasession-state s) (mediasession-sensor-state s)
-                                   (mediasession-power-epoch s) (mediasession-outstanding-cmd-id s)
-                                   (mediasession-ind-seq s) lc (mediasession-off-ack-ms s)
-                                   (mediasession-stills-reservable s) resv
-                                   (mediasession-blocks-left s) (mediasession-preview-surface-id s)
-                                   (mediasession-delivery-enabled s) (mediasession-last-renewal-fseq s)
-                                   (mediasession-last-heartbeat-ms s) (mediasession-expiry-rail-off s))))
-                        (res/Ok (make-uimediabroker (uimediabroker-boot-id mb) (uimediabroker-display-epoch mb)
-                                                    (uimediabroker-next-sess-id mb) (uimediabroker-next-cmd-id mb)
-                                                    (uimediabroker-next-item-id mb) (uimediabroker-next-enable-ep mb)
-                                                    (put (uimediabroker-sessions mb) sid s1)
-                                                    (put (uimediabroker-sensors mb) (SENSOR-CAMERA) hw1)
-                                                    (uimediabroker-permits mb)
-                                                    (put (uimediabroker-queues mb) sid q1)
-                                                    (uimediabroker-dma-frozen mb)
-                                                    (uimediabroker-speaker mb)))))))))))))))
-
+  (def os-media-ingest-still ((mb UiMediaBroker) (ident SampleIdentity) (w i64) (h i64) (rgba u8-vec) (now-ms i64)) -> (res/Result UiMediaBroker str)
+    (op/os-media-ingest-still mb ident w h rgba now-ms))
   ;; Ingest one 20 ms 48 kHz mono 16-bit microphone PCM block under a current permit (Section 8.5).
   ;; Enforces UI-PCM-QUEUE (64) depth by dropping the oldest queued block when full.
-  (def os-media-ingest-pcm ((mb UiMediaBroker) (ident SampleIdentity) (block pcm/Pcm) (now-ms i64))
-      -> (res/Result UiMediaBroker str)
-    (let ((sid (sampleidentity-sess-id ident)))
-      (cond
-        ((not (has (uimediabroker-sessions mb) sid)) (res/Err "ERR_STALE: unknown session"))
-        ((or (not (pcm/pcm-valid-p block))
-             (not (fx= (pcm/pcm-rate block) (UI-PCM-RATE)))
-             (not (fx= (pcm/pcm-channels block) 1))
-             (not (fx= (pcm/pcm-bits block) 16))
-             (not (fx= (pcm/pcm-frames block) (UI-PCM-BLOCK-FRAMES))))
-         (res/Err "ERR_ARG: mic block must be 48kHz 16-bit mono 960 frames"))
-        (t
-         (let* ((s (get (uimediabroker-sessions mb) sid))
-                (hw (get (uimediabroker-sensors mb) (SENSOR-MIC)))
-                (p (get (uimediabroker-permits mb) (SENSOR-MIC))))
-           (cond
-             ((or (not (fx= (mediasession-kind s) (SENSOR-MIC)))
-                  (not (fx= (mediasession-state s) (MEDIA-ACTIVE)))
-                  (not (mediasession-delivery-enabled s))
-                  (not (fx= (sampleidentity-boot-id ident) (uimediabroker-boot-id mb)))
-                  (not (fx= (sampleidentity-display-epoch ident) (uimediabroker-display-epoch mb)))
-                  (not (fx= (sampleidentity-sess-epoch ident) (mediasession-sess-epoch s)))
-                  (not (fx= (sampleidentity-power-epoch ident) (sensorhwstate-power-epoch hw)))
-                  (not (fx= (sampleidentity-producer-incarnation ident) (sensorhwstate-producer-incarnation hw))))
-              (res/Err "ERR_STALE: mic sample identity or power cycle mismatch"))
-             ((not (os-media-permit-read-valid-p p (capturepermit-seqlock p) (capturepermit-seqlock p) 0
-                                                 (uimediabroker-boot-id mb) (SENSOR-MIC)
-                                                 sid (mediasession-sess-epoch s)
-                                                 (sensorhwstate-power-epoch hw)
-                                                 (uimediabroker-display-epoch mb) now-ms))
-              (res/Err "ERR_STATE: capture permit not valid at mic broker ingestion"))
-             (t
-              (let* ((q0 (if (has (uimediabroker-queues mb) sid) (get (uimediabroker-queues mb) sid) nil))
-                     (q-trim (if (fx>= (len q0) (UI-PCM-QUEUE)) (cdr q0) q0))
-                     (q1 (append q-trim (list (make-uimediasample ident "" block))))
-                     (lc (max2 (sensorhwstate-last-capture-ms hw) (sampleidentity-capture-ms ident)))
-                     (hw1 (make-sensorhwstate
-                            (SENSOR-MIC) (sensorhwstate-state hw) (sensorhwstate-power-epoch hw)
-                            (sensorhwstate-outstanding-cmd-id hw) lc (sensorhwstate-off-ack-ms hw)
-                            (sensorhwstate-quarantined hw) (sensorhwstate-boot-off-observed hw)
-                            (sensorhwstate-lane-seq hw) (sensorhwstate-lane-gap hw)
-                            (sensorhwstate-resync-gen hw) (sensorhwstate-led-class hw)
-                            (sensorhwstate-led-on hw) (sensorhwstate-producer-incarnation hw)
-                            (sensorhwstate-capture-cut-qualified hw) (sensorhwstate-pending-acqs hw)))
-                     (s1 (make-mediasession
-                           (mediasession-sess-id s) (mediasession-sess-epoch s) (mediasession-kind s)
-                           (mediasession-display-epoch s) (mediasession-owner-boot s)
-                           (mediasession-owner-dom s) (mediasession-owner-gen s)
-                           (mediasession-cap-slot s) (mediasession-req-surface-id s)
-                           (mediasession-req-surf-epoch s) (mediasession-egress-epoch s)
-                           (mediasession-sink-mask s) (mediasession-lease-exp s)
-                           (mediasession-state s) (mediasession-sensor-state s)
-                           (mediasession-power-epoch s) (mediasession-outstanding-cmd-id s)
-                           (mediasession-ind-seq s) lc (mediasession-off-ack-ms s)
-                           (mediasession-stills-reservable s) (mediasession-still-reservations s)
-                           (mediasession-blocks-left s) (mediasession-preview-surface-id s)
-                           (mediasession-delivery-enabled s) (mediasession-last-renewal-fseq s)
-                           (mediasession-last-heartbeat-ms s) (mediasession-expiry-rail-off s))))
-                (res/Ok (make-uimediabroker (uimediabroker-boot-id mb) (uimediabroker-display-epoch mb)
-                                            (uimediabroker-next-sess-id mb) (uimediabroker-next-cmd-id mb)
-                                            (uimediabroker-next-item-id mb) (uimediabroker-next-enable-ep mb)
-                                            (put (uimediabroker-sessions mb) sid s1)
-                                            (put (uimediabroker-sensors mb) (SENSOR-MIC) hw1)
-                                            (uimediabroker-permits mb)
-                                            (put (uimediabroker-queues mb) sid q1)
-                                            (uimediabroker-dma-frozen mb) (uimediabroker-speaker mb)))))))))))
-
+  (def os-media-ingest-pcm ((mb UiMediaBroker) (ident SampleIdentity) (block pcm/Pcm) (now-ms i64)) -> (res/Result UiMediaBroker str)
+    (op/os-media-ingest-pcm mb ident block now-ms))
   ;; Atomic ui_media_recv publication cut (Section 8.4): always returns committed UiMediaDeliverOut so
   ;; rejected/fenced head samples are scrubbed from the queue without mutating receiver provenance or budget
   ;; (Opus H5 / Neon #2 & #3 / Codex #17). Also verifies exact still reservation membership inside id-ok!
-  (def os-media-deliver ((mb UiMediaBroker) (sess-id i64) (dom-st acc/DomainState)
-                         (cap-active bool) (anc-alive bool) (cap-rights i64)
-                         (cap-slot-ep i64) (live-slot-ep i64) (live-egress-epoch i64)
-                         (latest-ind bool) (presented-fseq i64) (last-present-ms i64)
-                         (win-shown bool) (page-visible bool) (evidence-ok bool)
-                         (quarantined bool) (locked bool) (outbound-slot-free bool)
-                         (stall-ms i64) (now-ms i64)) -> UiMediaDeliverOut
-    (cond
-      ((not (has (uimediabroker-sessions mb) sess-id))
-       (make-uimediadeliverout mb nil dom-st nil "ERR_PERM" "ERR_PERM: unknown media session"))
-      ((or quarantined locked)
-       ;; Lock/quarantine scrubs queued samples of that session so pre-lock captures never deliver after unlock!
-       (let ((mb-sc (make-uimediabroker (uimediabroker-boot-id mb) (uimediabroker-display-epoch mb)
-                                        (uimediabroker-next-sess-id mb) (uimediabroker-next-cmd-id mb)
-                                        (uimediabroker-next-item-id mb) (uimediabroker-next-enable-ep mb)
-                                        (uimediabroker-sessions mb) (uimediabroker-sensors mb)
-                                        (uimediabroker-permits mb) (put (uimediabroker-queues mb) sess-id nil)
-                                        (uimediabroker-dma-frozen mb) (uimediabroker-speaker mb))))
-         (make-uimediadeliverout mb-sc nil dom-st nil "ERR_STATE" "ERR_STATE: delivery blocked by lock or quarantine")))
-      (t
-       (let* ((s (get (uimediabroker-sessions mb) sess-id))
-              (kind (mediasession-kind s))
-              (hw (get (uimediabroker-sensors mb) kind))
-              (p (get (uimediabroker-permits mb) kind))
-              (sq (capturepermit-seqlock p))
-              (q (if (has (uimediabroker-queues mb) sess-id) (get (uimediabroker-queues mb) sess-id) nil))
-              (dkey (cat (str (acc/domainstate-dom-id dom-st)) ":" (str (acc/domainstate-gen dom-st))))
-              (dma-ok (and (has (uimediabroker-dma-frozen mb) dkey) (get (uimediabroker-dma-frozen mb) dkey))))
-         (cond
-           ((null q) (make-uimediadeliverout mb nil dom-st nil "ERR_STATE" "ERR_STATE: no media sample queued"))
-           ((not outbound-slot-free)
-            (make-uimediadeliverout mb nil dom-st nil "ERR_LIMIT" "ERR_LIMIT: no outbound move slot free"))
-           ((not dma-ok)
-            ;; Uncertain DMA freeze: delivers nothing, leaves sample queued, UiCommitted(NOT-DELIVERED).
-            (make-uimediadeliverout mb nil dom-st nil "NOT-DELIVERED" "NOT-DELIVERED: DMA freeze uncertain"))
-           (t
-            (let* ((smp (car q))
-                   (rest-q (cdr q))
-                   (id (uimediasample-identity smp))
-                   (resv (mediasession-still-reservations s))
-                   (items-left (if (fx= kind (SENSOR-CAMERA)) (vec-len resv) (mediasession-blocks-left s)))
-                   (still-resv-ok (or (not (fx= kind (SENSOR-CAMERA)))
-                                      (vec-has-id resv (sampleidentity-item-id id) 0 (vec-len resv))))
-                   (perm-ok (os-media-permit-read-valid-p p sq sq 0 (uimediabroker-boot-id mb) kind
-                                                          sess-id (mediasession-sess-epoch s)
-                                                          (sensorhwstate-power-epoch hw)
-                                                          (uimediabroker-display-epoch mb) now-ms))
-                   (id-ok (and (mediasession-delivery-enabled s) still-resv-ok
-                               (fx= (sampleidentity-boot-id id) (uimediabroker-boot-id mb))
-                               (fx= (sampleidentity-display-epoch id) (uimediabroker-display-epoch mb))
-                               (fx= (sampleidentity-sess-id id) sess-id)
-                               (fx= (sampleidentity-sess-epoch id) (mediasession-sess-epoch s))
-                               (fx= (sampleidentity-power-epoch id) (sensorhwstate-power-epoch hw))
-                               (fx= (sampleidentity-producer-incarnation id) (sensorhwstate-producer-incarnation hw))
-                               (fx= live-egress-epoch (mediasession-egress-epoch s))
-                               (fx= (fxand (mediasession-sink-mask s) (acc/SINK-LOCAL)) (acc/SINK-LOCAL))))
-                   (r14 (and id-ok
-                             (ui/os-ui-media-deliver-ok-core
-                               (if cap-active 1 0) 0 (if anc-alive 1 0)
-                               (mediasession-owner-boot s) (uimediabroker-boot-id mb)
-                               (mediasession-owner-dom s) (acc/domainstate-dom-id dom-st)
-                               (mediasession-owner-gen s) (acc/domainstate-gen dom-st)
-                               (mediasession-sess-epoch s) (mediasession-sess-epoch s)
-                               cap-slot-ep live-slot-ep kind cap-rights (mediasession-state s)
-                               (if latest-ind 1 0) (mediasession-ind-seq s) presented-fseq
-                               (mediasession-sess-epoch s) (mediasession-sess-epoch s)
-                               last-present-ms now-ms stall-ms
-                               (if win-shown 1 0) (if page-visible 1 0) (if evidence-ok 1 0)
-                               (if perm-ok 1 0) items-left 0 (mediasession-lease-exp s)))))
-              (if (not r14)
-                ;; Scrub stale/rejected head sample AND return the scrubbed broker!
-                (let ((mb-drop (make-uimediabroker (uimediabroker-boot-id mb) (uimediabroker-display-epoch mb)
-                                                   (uimediabroker-next-sess-id mb) (uimediabroker-next-cmd-id mb)
-                                                   (uimediabroker-next-item-id mb) (uimediabroker-next-enable-ep mb)
-                                                   (uimediabroker-sessions mb) (uimediabroker-sensors mb)
-                                                   (uimediabroker-permits mb)
-                                                   (put (uimediabroker-queues mb) sess-id rest-q)
-                                                   (uimediabroker-dma-frozen mb) (uimediabroker-speaker mb))))
-                  (make-uimediadeliverout mb-drop nil dom-st nil "ERR_RIGHTS"
-                                          "ERR_RIGHTS: Root 14 or delivery guard denied; sample scrubbed"))
-                (let* ((merged (acc/os-acc-hwm-recv
-                                 (acc/domainstate-hwm-cls dom-st) (acc/domainstate-foreign-hwm dom-st)
-                                 (acc/domainstate-sinks-ceil dom-st)
-                                 1 0 (mediasession-sink-mask s) 16 (acc/domainstate-dom-id dom-st))))
-                  (if (fx< merged 0)
-                    (make-uimediadeliverout mb nil dom-st nil "ERR_RIGHTS" "ERR_RIGHTS: invalid provenance merge")
-                    (let* ((dom1 (acc/make-domainstate
-                                   (acc/domainstate-dom-id dom-st) (acc/domainstate-name dom-st)
-                                   (acc/domainstate-gen dom-st) (acc/domainstate-untrusted dom-st)
-                                   (fxand merged 15) (fxand (fxshr merged 4) 15) (fxand (fxshr merged 8) 63)
-                                   (acc/domainstate-slot-count dom-st)))
-                           (resv1 (if (fx= kind (SENSOR-CAMERA))
-                                    (vec-rem-id resv (sampleidentity-item-id id) 0 (vec-len resv) (vec))
-                                    resv))
-                           (blks1 (if (fx= kind (SENSOR-MIC)) (max2 0 (fx- (mediasession-blocks-left s) 1))
-                                    (mediasession-blocks-left s)))
-                           (s1 (make-mediasession
-                                 (mediasession-sess-id s) (mediasession-sess-epoch s) kind
-                                 (mediasession-display-epoch s) (mediasession-owner-boot s)
-                                 (mediasession-owner-dom s) (mediasession-owner-gen s)
-                                 (mediasession-cap-slot s) (mediasession-req-surface-id s)
-                                 (mediasession-req-surf-epoch s) (mediasession-egress-epoch s)
-                                 (mediasession-sink-mask s) (mediasession-lease-exp s)
-                                 (mediasession-state s) (mediasession-sensor-state s)
-                                 (mediasession-power-epoch s) (mediasession-outstanding-cmd-id s)
-                                 (mediasession-ind-seq s) (mediasession-last-capture-ms s)
-                                 (mediasession-off-ack-ms s) (mediasession-stills-reservable s) resv1
-                                 blks1 (mediasession-preview-surface-id s) (mediasession-delivery-enabled s)
-                                 (mediasession-last-renewal-fseq s) (mediasession-last-heartbeat-ms s)
-                                 (mediasession-expiry-rail-off s)))
-                           (mb1 (make-uimediabroker (uimediabroker-boot-id mb) (uimediabroker-display-epoch mb)
-                                                    (uimediabroker-next-sess-id mb) (uimediabroker-next-cmd-id mb)
-                                                    (uimediabroker-next-item-id mb) (uimediabroker-next-enable-ep mb)
-                                                    (put (uimediabroker-sessions mb) sess-id s1)
-                                                    (uimediabroker-sensors mb) (uimediabroker-permits mb)
-                                                    (put (uimediabroker-queues mb) sess-id rest-q)
-                                                    (uimediabroker-dma-frozen mb) (uimediabroker-speaker mb))))
-                      (make-uimediadeliverout mb1 smp dom1 t "OK" "OK"))))))))))))
-
-  ;; Stop all non-CLOSED sessions on display restart (skips historical CLOSED records; Codex #22).
-  (def- stop-all-loop ((ks (list i64)) (mb UiMediaBroker)) -> UiMediaBroker
-    (if (null ks) mb
-      (let* ((k (car ks)) (s (get (uimediabroker-sessions mb) k)))
-        (stop-all-loop (cdr ks)
-          (if (fx= (mediasession-state s) (MEDIA-CLOSED)) mb
-            (uimediasessionstep-broker (os-media-stop mb k)))))))
-
+  (def os-media-deliver ((mb UiMediaBroker) (sess-id i64) (dom-st acc/DomainState) (cap-active bool) (anc-alive bool) (cap-rights i64) (cap-slot-ep i64) (live-slot-ep i64) (live-egress-epoch i64) (latest-ind bool) (presented-fseq i64) (last-present-ms i64) (win-shown bool) (page-visible bool) (evidence-ok bool) (quarantined bool) (locked bool) (outbound-slot-free bool) (stall-ms i64) (now-ms i64)) -> UiMediaDeliverOut
+    (op/os-media-deliver mb sess-id dom-st cap-active anc-alive cap-rights cap-slot-ep live-slot-ep live-egress-epoch latest-ind presented-fseq last-present-ms win-shown page-visible evidence-ok quarantined locked outbound-slot-free stall-ms now-ms))
+  ;; Revoke all capture permits synchronously under PermitLock (election, LOCKING, display restart).
+  (def os-media-revoke-all-permits ((mb UiMediaBroker)) -> UiMediaBroker
+    (st/os-media-revoke-all-permits mb))
   ;; Display restart / quarantine teardown: revokes all permits, stops all sessions to LINGER,
   ;; updates display_epoch and preserves per-sensor last_capture_ms / off_ack_ms for Root 16 linger.
   (def os-media-on-display-restart ((mb UiMediaBroker) (new-display-epoch i64)) -> UiMediaBroker
-    (let ((mb1 (stop-all-loop (map-keys (uimediabroker-sessions mb)) (os-media-revoke-all-permits mb))))
-      (make-uimediabroker (uimediabroker-boot-id mb1) new-display-epoch
-                          (uimediabroker-next-sess-id mb1) (uimediabroker-next-cmd-id mb1)
-                          (uimediabroker-next-item-id mb1) (uimediabroker-next-enable-ep mb1)
-                          (uimediabroker-sessions mb1) (uimediabroker-sensors mb1)
-                          (uimediabroker-permits mb1) (uimediabroker-queues mb1)
-                          (uimediabroker-dma-frozen mb1) (uimediabroker-speaker mb1))))
-
+    (op/os-media-on-display-restart mb new-display-epoch))
   ;; Handle certified sensor producer retirement or replacement (Section 8.2 PAUSE, P6):
   ;; pauses any active session on that sensor, revokes permit, discards queued samples, resets lane_seq,
   ;; updates producer_incarnation and requires qualified boot-off before re-prepare.
-  (def os-media-on-producer-replace ((mb UiMediaBroker) (sensor i64) (new-prod i64)
-                                     (capture-cut-qual bool)) -> UiMediaBroker
-    (if (not (has (uimediabroker-sensors mb) sensor)) mb
-      (let* ((sess (find-sensor-session (map-keys (uimediabroker-sessions mb)) (uimediabroker-sessions mb) sensor))
-             (mb0 (if (null sess) mb (uimediasessionstep-broker (os-media-pause mb (mediasession-sess-id sess) nil))))
-             (hw (get (uimediabroker-sensors mb0) sensor))
-             (hw1 (make-sensorhwstate
-                    sensor (SENSOR-ON-REQUESTED) (fx+ (sensorhwstate-power-epoch hw) 1) 0
-                    (sensorhwstate-last-capture-ms hw) (sensorhwstate-off-ack-ms hw)
-                    (sensorhwstate-quarantined hw) nil 0 nil (fx+ (sensorhwstate-resync-gen hw) 1)
-                    (sensorhwstate-led-class hw) (sensorhwstate-led-on hw)
-                    new-prod capture-cut-qual (sensorhwstate-pending-acqs hw))))
-        (make-uimediabroker (uimediabroker-boot-id mb0) (uimediabroker-display-epoch mb0)
-                            (uimediabroker-next-sess-id mb0) (uimediabroker-next-cmd-id mb0)
-                            (uimediabroker-next-item-id mb0) (uimediabroker-next-enable-ep mb0)
-                            (uimediabroker-sessions mb0) (put (uimediabroker-sensors mb0) sensor hw1)
-                            (put (uimediabroker-permits mb0) sensor
-                                 (revoke-permit (get (uimediabroker-permits mb0) sensor)))
-                            (uimediabroker-queues mb0) (uimediabroker-dma-frozen mb0)
-                            (uimediabroker-speaker mb0)))))
-
-  ;; ---------------------------------------------------------------------------
-  ;; 5. Speaker Mixing, Period Credits & Generation Flush Fence (Section 8.5)
-  ;; ---------------------------------------------------------------------------
-
+  (def os-media-on-producer-replace ((mb UiMediaBroker) (sensor i64) (new-prod i64) (capture-cut-qual bool)) -> UiMediaBroker
+    (op/os-media-on-producer-replace mb sensor new-prod capture-cut-qual))
   ;; Enqueue one caller PCM block for ui_audio_play (<= 4096 frames, 1..2 ch, 16-bit, 48 kHz).
   ;; Enforces output_confined_qualified on T3-HW, non-quarantined speaker, unlocked/unframed state,
   ;; and per-source queue cap UI-SPEAKER-SOURCE-QUEUE (4) isolated per domain.
-  (def os-media-speaker-enqueue ((mb UiMediaBroker) (dom i64) (block pcm/Pcm) (require-confined bool)
-                                 (locked bool) (framed-ro bool) (quarantined bool) (now-ms i64)) -> (res/Result UiMediaBroker str)
-    (let ((spk (uimediabroker-speaker mb)))
-      (cond
-        ((or locked framed-ro quarantined (uispeakerstate-quarantined spk))
-         (res/Err "ERR_STATE: speaker playback blocked by lock, framed_ro or quarantine"))
-        ((fx> (uispeakerstate-flush-cmd-id spk) 0)
-         (res/Err "ERR_STATE: speaker flush in progress"))
-        ((and require-confined (not (uispeakerstate-confined-qualified spk)))
-         (res/Err "ERR_STATE: speaker backend lacks output_confined_qualified"))
-        ((or (not (ui/os-ui-valid-id-p dom))
-           (not (ui/os-ui-valid-ts-p now-ms))
-           (not (pcm/pcm-valid-p block))
-           (not (fx= (pcm/pcm-rate block) (UI-PCM-RATE)))
-           (not (fx= (pcm/pcm-bits block) 16))
-           (fx< (pcm/pcm-channels block) 1)
-           (fx> (pcm/pcm-channels block) 2)
-           (fx< (pcm/pcm-frames block) 1)
-           (fx> (pcm/pcm-frames block) (UI-SPEAKER-MAX-FRAMES)))
-         (res/Err "ERR_ARG: invalid speaker PCM parameters"))
-        (t
-         (let ((q0 (if (has (uispeakerstate-queues spk) dom) (get (uispeakerstate-queues spk) dom) nil)))
-           (if (fx>= (len q0) (UI-SPEAKER-SOURCE-QUEUE))
-             (res/Err "ERR_LIMIT: per-source speaker queue full")
-             (let* ((spk1 (make-uispeakerstate
-                            (uispeakerstate-gen spk) (uispeakerstate-incarnation spk)
-                            (uispeakerstate-confined-qualified spk) (uispeakerstate-quarantined spk)
-                            (uispeakerstate-active-period-id spk) (uispeakerstate-flush-cmd-id spk)
-                            (uispeakerstate-flush-gen spk) (uispeakerstate-next-cmd-id spk)
-                            (put (uispeakerstate-queues spk) dom (append q0 (list block)))
-                            (uispeakerstate-offsets spk) dom now-ms)))
-               (res/Ok (make-uimediabroker (uimediabroker-boot-id mb) (uimediabroker-display-epoch mb)
-                                           (uimediabroker-next-sess-id mb) (uimediabroker-next-cmd-id mb)
-                                           (uimediabroker-next-item-id mb) (uimediabroker-next-enable-ep mb)
-                                           (uimediabroker-sessions mb) (uimediabroker-sensors mb)
-                                           (uimediabroker-permits mb) (uimediabroker-queues mb)
-                                           (uimediabroker-dma-frozen mb) spk1)))))))))
-
-  ;; Sum one sample index from a source (block, start-offset) pair (duplicating mono to stereo).
-  (def- sample-at ((bp (pair pcm/Pcm i64)) (frame i64) (ch i64)) -> i64
-    (let ((b (car bp)) (idx (fx+ (cdr bp) frame)))
-      (if (fx>= idx (pcm/pcm-frames b)) 0
-        (pcm/pcm-sample b idx (if (fx= (pcm/pcm-channels b) 1) 0 ch)))))
-
-  ;; Sum across all active head slices at sample position (frame, ch).
-  (def- mix-heads-at ((bs (list (pair pcm/Pcm i64))) (frame i64) (ch i64) (acc i64)) -> i64
-    (if (null bs) (clamp-i64 acc -32768 32767)
-      (mix-heads-at (cdr bs) frame ch (fx+ acc (sample-at (car bs) frame ch)))))
-
-  ;; Fill stereo 16-bit interleaved i64-vec for nframes.
-  (def- fill-mix-loop ((bs (list (pair pcm/Pcm i64))) (f i64) (nf i64) (dst !i64-vec)) -> i64-vec
-    (if (fx>= f nf) dst
-      (let* ((l (mix-heads-at bs f 0 0))
-             (r (mix-heads-at bs f 1 0))
-             ((d1 !i64-vec) (i64-vec-set dst (fx* f 2) l))
-             ((d2 !i64-vec) (i64-vec-set d1 (fx+ (fx* f 2) 1) r)))
-        (fill-mix-loop bs (fx+ f 1) nf d2))))
-
-  ;; Advance per-source stream offsets by nf frames without truncating multi-period blocks (Codex #23).
-  (def- pop-queues-loop ((ks (list i64)) (qm (map i64 (list pcm/Pcm))) (om (map i64 i64)) (nf i64)
-                         (heads (list (pair pcm/Pcm i64))) (outq (map i64 (list pcm/Pcm))) (outo (map i64 i64)))
-      -> (pair (list (pair pcm/Pcm i64)) (pair (map i64 (list pcm/Pcm)) (map i64 i64)))
-    (if (null ks) (cons heads (cons outq outo))
-      (let* ((k (car ks)) (q (get qm k)))
-        (if (null q)
-          (pop-queues-loop (cdr ks) qm om nf heads outq (del outo k))
-          (let* ((hd (car q))
-                 (off (if (has om k) (get om k) 0))
-                 (next-off (fx+ off nf)))
-            (if (fx>= next-off (pcm/pcm-frames hd))
-              (pop-queues-loop (cdr ks) qm om nf (cons (cons hd off) heads) (put outq k (cdr q)) (put outo k 0))
-              (pop-queues-loop (cdr ks) qm om nf (cons (cons hd off) heads) (put outq k q) (put outo k next-off))))))))
-
+  (def os-media-speaker-enqueue ((mb UiMediaBroker) (dom i64) (block pcm/Pcm) (require-confined bool) (locked bool) (framed-ro bool) (quarantined bool) (now-ms i64)) -> (res/Result UiMediaBroker str)
+    (op/os-media-speaker-enqueue mb dom block require-confined locked framed-ro quarantined now-ms))
   ;; Mix one 20 ms stereo period under the PermitLock speaker fence (Section 8.5, Codex #23).
   ;; Blocks submission while an older flush is outstanding so a late flush ack never clears a newer credit!
-  (def os-media-speaker-mix-period ((mb UiMediaBroker) (expected-gen i64) (expected-incarnation i64)
-                                    (require-confined bool) (locked bool) (framed-ro bool)
-                                    (quarantined bool)) -> (res/Result UiSpeakerMixOut str)
-    (let ((spk (uimediabroker-speaker mb)))
-      (cond
-        ((or locked framed-ro quarantined (uispeakerstate-quarantined spk))
-         (res/Err "ERR_STATE: speaker submission blocked by fence"))
-        ((fx> (uispeakerstate-flush-cmd-id spk) 0)
-         (res/Err "ERR_STATE: speaker flush in progress"))
-        ((and require-confined (not (uispeakerstate-confined-qualified spk)))
-         (res/Err "ERR_STATE: speaker lacks output_confined_qualified"))
-        ((or (not (fx= expected-gen (uispeakerstate-gen spk)))
-             (not (fx= expected-incarnation (uispeakerstate-incarnation spk))))
-         (res/Err "ERR_STALE: speaker generation or incarnation mismatch"))
-        ((fx> (uispeakerstate-active-period-id spk) 0)
-         (res/Err "ERR_LIMIT: qualified speaker period credit occupied"))
-        (t
-         (let* ((nf (UI-PCM-BLOCK-FRAMES))
-                (popped (pop-queues-loop (map-keys (uispeakerstate-queues spk))
-                                         (uispeakerstate-queues spk) (uispeakerstate-offsets spk)
-                                         nf nil (map) (map)))
-                (heads (car popped))
-                (qm1 (car (cdr popped)))
-                (om1 (cdr (cdr popped))))
-           (if (null heads)
-             (res/Err "ERR_STATE: no queued speaker PCM to mix")
-             (let* (((v0 !i64-vec) (i64-vec-make (fx* nf 2) 0))
-                    (samples (fill-mix-loop heads 0 nf v0))
-                    (rp (pcm/pcm-int (UI-PCM-RATE) 2 16 samples)))
-               (if (res/err-p rp) (res/Err (res/err-err rp))
-                 (let* ((pid (uispeakerstate-next-cmd-id spk))
-                        (spk1 (make-uispeakerstate
-                                (uispeakerstate-gen spk) (uispeakerstate-incarnation spk)
-                                (uispeakerstate-confined-qualified spk) nil pid
-                                (uispeakerstate-flush-cmd-id spk) (uispeakerstate-flush-gen spk)
-                                (fx+ pid 1) qm1 om1 (uispeakerstate-last-dom spk)
-                                (uispeakerstate-last-sound-ms spk)))
-                        (mb1 (make-uimediabroker (uimediabroker-boot-id mb) (uimediabroker-display-epoch mb)
-                                                 (uimediabroker-next-sess-id mb) (uimediabroker-next-cmd-id mb)
-                                                 (uimediabroker-next-item-id mb) (uimediabroker-next-enable-ep mb)
-                                                 (uimediabroker-sessions mb) (uimediabroker-sensors mb)
-                                                 (uimediabroker-permits mb) (uimediabroker-queues mb)
-                                                 (uimediabroker-dma-frozen mb) spk1)))
-                   (res/Ok (make-uispeakermixout mb1 pid (res/ok-val rp))))))))))))
-
+  (def os-media-speaker-mix-period ((mb UiMediaBroker) (expected-gen i64) (expected-incarnation i64) (require-confined bool) (locked bool) (framed-ro bool) (quarantined bool)) -> (res/Result UiSpeakerMixOut str)
+    (op/os-media-speaker-mix-period mb expected-gen expected-incarnation require-confined locked framed-ro quarantined))
   ;; Reclaim the exact outstanding speaker period credit on period-retired.
-  (def os-media-speaker-period-retired ((mb UiMediaBroker) (incarnation i64) (period-id i64))
-      -> (res/Result UiMediaBroker str)
-    (let ((spk (uimediabroker-speaker mb)))
-      (cond
-        ((not (fx= incarnation (uispeakerstate-incarnation spk)))
-         (res/Err "ERR_STALE: wrong speaker incarnation"))
-        ((or (fx<= period-id 0) (not (fx= period-id (uispeakerstate-active-period-id spk))))
-         (res/Err "ERR_STALE: duplicate or unknown period_id"))
-        (t
-         (let ((spk1 (make-uispeakerstate
-                       (uispeakerstate-gen spk) (uispeakerstate-incarnation spk)
-                       (uispeakerstate-confined-qualified spk) (uispeakerstate-quarantined spk)
-                       0 (uispeakerstate-flush-cmd-id spk) (uispeakerstate-flush-gen spk)
-                       (uispeakerstate-next-cmd-id spk) (uispeakerstate-queues spk)
-                       (uispeakerstate-offsets spk) (uispeakerstate-last-dom spk)
-                       (uispeakerstate-last-sound-ms spk))))
-           (res/Ok (make-uimediabroker (uimediabroker-boot-id mb) (uimediabroker-display-epoch mb)
-                                       (uimediabroker-next-sess-id mb) (uimediabroker-next-cmd-id mb)
-                                       (uimediabroker-next-item-id mb) (uimediabroker-next-enable-ep mb)
-                                       (uimediabroker-sessions mb) (uimediabroker-sensors mb)
-                                       (uimediabroker-permits mb) (uimediabroker-queues mb)
-                                       (uimediabroker-dma-frozen mb) spk1)))))))
-
+  (def os-media-speaker-period-retired ((mb UiMediaBroker) (incarnation i64) (period-id i64)) -> (res/Result UiMediaBroker str)
+    (op/os-media-speaker-period-retired mb incarnation period-id))
   ;; Begin a generation-fenced speaker flush (advances speaker_gen, discards queues & offsets).
   (def os-media-speaker-flush-begin ((mb UiMediaBroker)) -> UiMediaSessionStep
-    (let* ((spk (uimediabroker-speaker mb))
-           (ngen (fx+ (uispeakerstate-gen spk) 1))
-           (cid (uispeakerstate-next-cmd-id spk))
-           (spk1 (make-uispeakerstate
-                   ngen (uispeakerstate-incarnation spk)
-                   (uispeakerstate-confined-qualified spk) (uispeakerstate-quarantined spk)
-                   (uispeakerstate-active-period-id spk) cid ngen (fx+ cid 1)
-                   (map) (map) (uispeakerstate-last-dom spk) (uispeakerstate-last-sound-ms spk)))
-           (mb1 (make-uimediabroker (uimediabroker-boot-id mb) (uimediabroker-display-epoch mb)
-                                    (uimediabroker-next-sess-id mb) (uimediabroker-next-cmd-id mb)
-                                    (uimediabroker-next-item-id mb) (uimediabroker-next-enable-ep mb)
-                                    (uimediabroker-sessions mb) (uimediabroker-sensors mb)
-                                    (uimediabroker-permits mb) (uimediabroker-queues mb)
-                                    (uimediabroker-dma-frozen mb) spk1)))
-      (make-uimediasessionstep mb1 0 cid)))
-
+    (op/os-media-speaker-flush-begin mb))
   ;; Handle ui_host_speaker flush acknowledgment (accepted once for exact cmd_id).
-  (def os-media-speaker-flush-ack ((mb UiMediaBroker) (incarnation i64) (flush-gen i64)
-                                   (cmd-id i64) (ack-state i64)) -> (res/Result UiMediaBroker str)
-    (let ((spk (uimediabroker-speaker mb)))
-      (cond
-        ((or (not (fx= incarnation (uispeakerstate-incarnation spk)))
-             (not (fx= cmd-id (uispeakerstate-flush-cmd-id spk)))
-             (fx<= cmd-id 0)
-             (not (fx= flush-gen (uispeakerstate-flush-gen spk))))
-         (res/Err "ERR_STALE: stale, duplicate or wrong-source speaker flush ack"))
-        ((and (not (fx= ack-state (SPEAKER-FLUSH-FLUSHED)))
-              (not (fx= ack-state (SPEAKER-FLUSH-FAILED)))
-              (not (fx= ack-state (SPEAKER-FLUSH-UNKNOWN))))
-         (res/Err "ERR_ARG: invalid speaker flush state"))
-        (t
-         (let* ((ok (fx= ack-state (SPEAKER-FLUSH-FLUSHED)))
-                (was-q (uispeakerstate-quarantined spk))
-                (spk1 (make-uispeakerstate
-                        (uispeakerstate-gen spk) (uispeakerstate-incarnation spk)
-                        (uispeakerstate-confined-qualified spk) (or was-q (not ok))
-                        (if (and ok (not was-q)) 0 (uispeakerstate-active-period-id spk))
-                        0 0 (uispeakerstate-next-cmd-id spk)
-                        (uispeakerstate-queues spk) (uispeakerstate-offsets spk)
-                        (uispeakerstate-last-dom spk) (uispeakerstate-last-sound-ms spk))))
-           (res/Ok (make-uimediabroker (uimediabroker-boot-id mb) (uimediabroker-display-epoch mb)
-                                       (uimediabroker-next-sess-id mb) (uimediabroker-next-cmd-id mb)
-                                       (uimediabroker-next-item-id mb) (uimediabroker-next-enable-ep mb)
-                                       (uimediabroker-sessions mb) (uimediabroker-sensors mb)
-                                       (uimediabroker-permits mb) (uimediabroker-queues mb)
-                                       (uimediabroker-dma-frozen mb) spk1)))))))
-
+  (def os-media-speaker-flush-ack ((mb UiMediaBroker) (incarnation i64) (flush-gen i64) (cmd-id i64) (ack-state i64)) -> (res/Result UiMediaBroker str)
+    (op/os-media-speaker-flush-ack mb incarnation flush-gen cmd-id ack-state))
   ;; Quarantine the speaker when an outstanding speaker-flush exceeds SENSOR-OFF-ACK-MS (Codex #23).
   (def os-media-speaker-flush-timeout ((mb UiMediaBroker)) -> UiMediaBroker
-    (let ((spk (uimediabroker-speaker mb)))
-      (if (fx<= (uispeakerstate-flush-cmd-id spk) 0) mb
-        (let ((spk1 (make-uispeakerstate
-                      (uispeakerstate-gen spk) (uispeakerstate-incarnation spk)
-                      (uispeakerstate-confined-qualified spk) t
-                      (uispeakerstate-active-period-id spk) 0 0 (uispeakerstate-next-cmd-id spk)
-                      (map) (map) (uispeakerstate-last-dom spk) (uispeakerstate-last-sound-ms spk))))
-          (make-uimediabroker (uimediabroker-boot-id mb) (uimediabroker-display-epoch mb)
-                              (uimediabroker-next-sess-id mb) (uimediabroker-next-cmd-id mb)
-                              (uimediabroker-next-item-id mb) (uimediabroker-next-enable-ep mb)
-                              (uimediabroker-sessions mb) (uimediabroker-sensors mb)
-                              (uimediabroker-permits mb) (uimediabroker-queues mb)
-                              (uimediabroker-dma-frozen mb) spk1))))))
+    (op/os-media-speaker-flush-timeout mb)))
