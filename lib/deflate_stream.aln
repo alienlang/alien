@@ -410,13 +410,13 @@
                             (empty-hist) 0 1 -1 -1 0 nil msg)))
       (wrap-stream st (make-zlibstep "" 0 0 -1 msg))))
 
-  ;; Initializes a slice-aware resumable zlib stream with explicit packed-span cap.
+  ;; Initializes a slice-aware resumable zlib stream with explicit packed-span cap (1..33,554,432).
   ;; Validates slices, limits, and 2-byte RFC 1950 header before returning; errors return terminal phase=10 stream.
   (def zlib-stream-init-slices-with-cap ((src str) (slices (list (pair i64 i64))) (max-out i64)
                                          (work-limit i64) (empty-limit i64) (large-compat? bool)
                                          (span-cap i64)) -> ZlibStream
     (cond
-      ((or (fx< max-out 0) (fx< work-limit -1) (fx< empty-limit -1) (fx< span-cap 1))
+      ((or (fx< max-out 0) (fx< work-limit -1) (fx< empty-limit -1) (fx< span-cap 1) (fx> span-cap 33554432))
        (init-err-stream "deflate-stream: invalid init bounds"))
       (t
        (match (validate-slices slices (len src) span-cap 0 0)
@@ -520,9 +520,12 @@
               (finish-step st1 sb prod cons-in 0 si pos rpos bb bc (zlibst-phase st1) 0 0 0 tot-out))
              (t (step-control st1 in-rem cons-in out-rem)))))
         ((fx<= out-rem 0)
-         (if (fx> prod 0)
-           (finish-step st sb prod cons-in 0 si pos rpos bb bc 2 rem-s 0 0 tot-out)
-           (wrap-stream st (make-zlibstep "" 0 0 2 ""))))
+         (cond
+           ((fx> prod 0)
+            (finish-step st sb prod cons-in 0 si pos rpos bb bc 2 rem-s 0 0 tot-out))
+           ((fx> cons-in 0)
+            (wrap-stream st (make-zlibstep "" 0 cons-in 0 "")))
+           (t (wrap-stream st (make-zlibstep "" 0 0 2 "")))))
         ((fx>= bc 8)
          (let (((sb1 !strbuf) (strbuf-push-byte! sb (fxand bb 255))))
            (step-stored-data st si pos rpos (fxshr bb 8) (fx- bc 8)
@@ -553,9 +556,12 @@
       ((fx= rem-l 0)
        (step-codes st si pos rpos bb bc tot-out in-rem cons-in out-rem prod sb))
       ((fx<= out-rem 0)
-       (if (fx> prod 0)
-         (finish-step st sb prod cons-in 0 si pos rpos bb bc 7 0 rem-l rem-d tot-out)
-         (wrap-stream st (make-zlibstep "" 0 0 2 ""))))
+       (cond
+         ((fx> prod 0)
+          (finish-step st sb prod cons-in 0 si pos rpos bb bc 7 0 rem-l rem-d tot-out))
+         ((fx> cons-in 0)
+          (finish-step st sb 0 cons-in 0 si pos rpos bb bc 7 0 rem-l rem-d tot-out))
+         (t (wrap-stream st (make-zlibstep "" 0 0 2 "")))))
       ((fx<= rem-d prod)
        (let* ((take (imin rem-l out-rem))
               ((sb1 !strbuf) (strbuf-push-backref! sb rem-d take)))
@@ -573,8 +579,7 @@
   ;; Enforces exact baseline error precedence before checking output cap or entering match-copy.
   (def- step-codes-match ((st ZlibSt) (si i64) (pos i64) (rpos i64) (bb i64) (bc i64)
                           (tot-out i64) (in-rem i64) (cons-in i64) (out-rem i64) (prod i64)
-                          (sb !strbuf) (e0 i64) (l0 i64)
-                          (s0-si i64) (s0-pos i64) (s0-rpos i64) (s0-bb i64) (s0-bc i64)) -> ZlibStream
+                          (sb !strbuf) (e0 i64) (l0 i64)) -> ZlibStream
     (let* ((cfg (zlibst-cfg st)) (lc (zlibcfg-large-compat cfg)) (tin (zlibcfg-tot-in cfg))
            (sym (fxand (fxshr e0 4) 511)))
       (if (fx> sym 285)
@@ -611,7 +616,9 @@
                      ((fx> dist tot-out) (fail-st st cons-in "deflate: invalid distance too far back"))
                      ((fx> ln (fx- (zlibcfg-max-out cfg) tot-out)) (fail-st st cons-in "deflate: output exceeds limit"))
                      ((and (fx<= out-rem 0) (fx= prod 0))
-                      (wrap-stream (with-phase st s0-si s0-pos s0-rpos s0-bb s0-bc 6) (make-zlibstep "" 0 0 2 "")))
+                      (if (fx> cons-in 0)
+                        (wrap-stream (with-phase st si pos rpos bb bc 6) (make-zlibstep "" 0 cons-in 0 ""))
+                        (wrap-stream st (make-zlibstep "" 0 0 2 ""))))
                      (t (step-match-copy st si pos rpos b4 c4 ln dist tot-out in-rem cons-in out-rem prod sb))))))))))))
 
   ;; Main Huffman symbol decode loop (phase 6), handling literals, EOB, matches, NeedOut, and step-in/step-out caps.
@@ -640,7 +647,10 @@
               ((fx< sym 256)
                (cond
                  ((fx>= tot-out (zlibcfg-max-out cfg)) (fail-st st ci1 "deflate: output exceeds limit"))
-                 ((fx<= out-rem 0) (wrap-stream st (make-zlibstep "" 0 0 2 "")))
+                 ((fx<= out-rem 0)
+                  (if (fx> ci1 0)
+                    (wrap-stream (with-phase st s1 p1 r1 b1 c1 6) (make-zlibstep "" 0 ci1 0 ""))
+                    (wrap-stream st (make-zlibstep "" 0 0 2 ""))))
                  (t
                   (let (((sb1 !strbuf) (strbuf-push-byte! sb sym)))
                     (step-codes st s1 p1 r1 (fxshr b1 l) (fx- c1 l)
@@ -653,7 +663,7 @@
                    ((fx> prod 0)
                     (finish-step st1 sb prod ci1 0 s1 p1 r1 (fxshr b1 l) (fx- c1 l) (zlibst-phase st1) 0 0 0 tot-out))
                    (t (step-control st1 ir1 ci1 out-rem)))))
-              (t (step-codes-match st s1 p1 r1 b1 c1 tot-out ir1 ci1 out-rem prod sb e l si pos rpos bb bc))))))))
+              (t (step-codes-match st s1 p1 r1 b1 c1 tot-out ir1 ci1 out-rem prod sb e l))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Control phases (0=block-hdr, 1=stored-hdr, 3=dyn-hdr, 4=dyn-cl, 5=dyn-sym, 8=trailer)
@@ -762,13 +772,13 @@
                                               (zlibst-blk-start st) (zlibst-blk-dynamic st) "")))
                         (wrap-stream st1 (make-zlibstep "" 0 ci1 0 "")))
                       (fail-st st ci1 (eof-msg lc))))
-                   ((and (fx= sym 16) (fx= i 0)) (fail-st st ci1 "deflate: repeat code length at start"))
+                   ((and (fx= sym 16) (fx= i 0)) (fail-st st ci1 "deflate: invalid code length repeat"))
                    (t
                     (let* ((b2 (fxshr b1 l)) (xv (fxand b2 (fx- (fxshl 1 xb) 1)))
                            (rep (cond ((fx= sym 16) (fx+ xv 3)) ((fx= sym 17) (fx+ xv 3)) (t (fx+ xv 11))))
                            (val (if (fx= sym 16) (i32-vec-ref lens (fx- i 1)) 0)))
                       (if (fx> (fx+ i rep) tot-sym)
-                        (fail-st st ci1 "deflate: code length repeat overflow")
+                        (fail-st st ci1 "deflate: invalid code length repeat")
                         (step-dyn-sym st s1 p1 r1 (fxshr b2 xb) (fx- c1 (fx+ l xb))
                                       (fx+ i rep) tot-sym (fill-i32 lens i rep val) ir1 ci1 out-rem)))))))))))))
 
@@ -925,7 +935,7 @@
         (t (wrap-stream st (make-zlibstep "" 0 0 -1 (zlibst-err-msg st)))))))
 
   ;; Advances affine ZlibStream consuming <= step-in bytes and producing <= min(step-out, 16384) bytes.
-  ;; Enforces pre-write step bounds (step-in >= 1, 0 <= step-out <= 32768) and terminal idempotency.
+  ;; Enforces pre-write step bounds (step-in >= 1, 0 <= step-out <= 32768) and terminal idempotency; on status=2 (NeedOut) pass step-out > 0.
   (def zlib-stream-step! ((s ZlibStream) (step-in i64) (step-out i64)) -> ZlibStream
     (let* ((st (get s ':st))
            (ph (zlibst-phase st)))
@@ -975,7 +985,7 @@
              (inflate-chunks-loop s1 agg1 pages np tot1)))))))
 
   ;; One-shot > 64 MiB strip driver returning canonical 32 KiB u8-vec pages and total byte count.
-  ;; Runs with work-limit=-1, empty-limit=-1, large-compat?=t matching lib/png_zlib.aln > 64 MiB policy.
+  ;; Clamps max-out to 2 GiB (matching lib/png_zlib.aln > 64 MiB policy) and runs with work-limit=-1, empty-limit=-1, large-compat?=t.
   (def zlib-stream-inflate-chunks ((src str) (slices (list (pair i64 i64))) (max-out i64)
                                    (span-cap i64)) -> (res/Result (pair (vec u8-vec) i64) str)
     (let* ((cap (if (fx> max-out 2147483648) 2147483648 max-out))

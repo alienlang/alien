@@ -1084,6 +1084,208 @@
       ((not (equal (w9-extra-regressions lim) "")) (w9-extra-regressions lim))
       (t ""))))
 
+;; Writes a normal VP8L Huffman tree of size n using 2-bit code lengths (0..3) from lookup list pairs.
+(def- w4b-sym-len ((s i64) (pairs (list (pair i64 i64)))) -> i64
+  (cond
+    ((null pairs) 0)
+    ((fx= s (car (car pairs))) (cdr (car pairs)))
+    (t (w4b-sym-len s (cdr pairs)))))
+
+;; Emits n 2-bit code lengths into out starting at bit p using cl code map (0->0, 1->2, 2->1, 3->3).
+(def- w4b-emit-lens ((out !u8-vec) (p i64) (i i64) (n i64) (pairs (list (pair i64 i64)))) -> (pair u8-vec i64)
+  (if (fx>= i n)
+    (cons out p)
+    (let* ((l (w4b-sym-len i pairs))
+           (c (cond ((fx= l 0) 0) ((fx= l 1) 2) ((fx= l 2) 1) (t 3))))
+      (w4b-emit-lens (put-bits out p c 2) (fx+ p 2) (fx+ i 1) n pairs))))
+
+;; Emits a normal VP8L Huffman tree header (cl[0..3]=2, use_max=0) + n symbol code lengths.
+(def- w4b-emit-norm-tree ((out !u8-vec) (p i64) (n i64) (pairs (list (pair i64 i64)))) -> (pair u8-vec i64)
+  (let* (;; is_simple=0(1b), k=2(4b -> 6 cl entries: 17=0,18=0,0=2,1=2,2=2,3=2), use_max=0(1b) = 24 bits total!
+         ((b1 !u8-vec) (put-bits (put-bits out p 4 5) (fx+ p 5) (fxor (fxshl 2 6) (fxor (fxshl 2 9) (fxor (fxshl 2 12) (fxshl 2 15)))) 19)))
+    (w4b-emit-lens b1 (fx+ p 24) 0 n pairs)))
+
+;; Emits a singleton simple VP8L tree for symbol sym (11 bits: simple=1, nsym=0, is8b=1, sym:8b).
+(def- w4b-emit-sing ((out !u8-vec) (p i64) (sym i64)) -> !u8-vec
+  (put-bits out p (fxor 5 (fxshl sym 3)) 11))
+
+;; Returns (lp . (eb . extra)) for VP8L match length mlen in 1..17.
+(def- w4b-len-enc ((mlen i64)) -> (pair i64 (pair i64 i64))
+  (cond
+    ((fx<= mlen 4) (cons (fx- mlen 1) (cons 0 0)))
+    ((fx<= mlen 6) (cons 4 (cons 1 (fx- mlen 5))))
+    ((fx<= mlen 8) (cons 5 (cons 1 (fx- mlen 7))))
+    ((fx<= mlen 12) (cons 6 (cons 2 (fx- mlen 9))))
+    ((fx<= mlen 16) (cons 7 (cons 2 (fx- mlen 13))))
+    (t (cons 8 (cons 3 0)))))
+
+;; Emits k copies of 2-bit literal code 0 (sym 11) into out starting at bit p.
+(def- w4b-emit-lit11 ((out !u8-vec) (p i64) (k i64)) -> (pair u8-vec i64)
+  (if (fx<= k 0) (cons out p) (w4b-emit-lit11 (put-bits out p 0 2) (fx+ p 2) (fx- k 1))))
+
+;; Verifies decoded 24-pixel output for 5 seed lits (11,22,33,44,55) + match(dist, mlen) + trailing 11s.
+(def- w4b-check-match-px ((o i32-vec) (i i64) (dist i64) (mlen i64)) -> bool
+  (if (fx>= i 24)
+    t
+    (let* ((got (i32-vec-ref o i))
+           (want (cond
+                   ((fx< i 5) (wp/signed32-pixel (wp/pack-argb 255 1 (fx* (fx+ i 1) 11) 2)))
+                   ((fx< i (fx+ 5 mlen)) (i32-vec-ref o (fx- i dist)))
+                   (t (wp/signed32-pixel (wp/pack-argb 255 1 11 2))))))
+      (and (fx= got want) (w4b-check-match-px o (fx+ i 1) dist mlen)))))
+
+;; Tests one (dist in 1..5, mlen in 1..17, use-cache in nil/t) through W4B-D 4x unrolled match copy loops.
+(def- check-w4b-match-one ((dist i64) (mlen i64) (use-cache bool)) -> bool
+  (let* ((le (w4b-len-enc mlen)) (lp (car le)) (eb (car (cdr le))) (ex (cdr (cdr le)))
+         (g-size (if use-cache 296 280))
+         (g-pairs (list (cons 11 2) (cons 22 2) (cons 33 3) (cons 44 3) (cons 55 3) (cons (fx+ 256 lp) 3)))
+         ((b0 !u8-vec) (u8-vec-make 512 0))
+         ;; Header: use_cache (1b) + [cb=4 (4b)] + use_meta=0 (1b)
+         ((b1 !u8-vec) (if use-cache (put-bits b0 0 9 6) b0))
+         (p1 (if use-cache 6 2))
+         (gt (w4b-emit-norm-tree b1 p1 g-size g-pairs))
+         (p2 (cdr gt))
+         ((b2 !u8-vec) (u8-vec-copy-str (u8-vec-make 512 0) 0 (bytes-from-tvec (car gt) 0 512)))
+         ;; R=1, B=2, A=255, D=13 (4 singletons x 11b = 44b)
+         ((b3 !u8-vec) (w4b-emit-sing (w4b-emit-sing (w4b-emit-sing (w4b-emit-sing b2 p2 1) (fx+ p2 11) 2) (fx+ p2 22) 255) (fx+ p2 33) 13))
+         (p3 (fx+ p2 44))
+         ;; 5 seed literals: 11(00:2b), 22(10:2b), 33(001:3b), 44(101:3b), 55(011:3b) = 13b
+         ((b4 !u8-vec) (put-bits (put-bits (put-bits (put-bits (put-bits b3 p3 0 2) (fx+ p3 2) 2 2) (fx+ p3 4) 1 3) (fx+ p3 7) 5 3) (fx+ p3 10) 3 3))
+         ;; Match: sym 256+lp (111:3b) + eb extra + D(0b) + 5b dist extra (23+dist)
+         (p4 (fx+ p3 13))
+         ((b5 !u8-vec) (put-bits (put-bits (put-bits b4 p4 7 3) (fx+ p4 3) ex eb) (fx+ (fx+ p4 3) eb) (fx+ 23 dist) 5))
+         (p5 (fx+ (fx+ p4 8) eb))
+         (done (w4b-emit-lit11 b5 p5 (fx- 19 mlen)))
+         (s (bytes-from-tvec (car done) 0 512))
+         (o (wp/decode-pixels-owned (wh/make-bitinput s 4096) 0 24 1 t 512 4096 8388608))
+         (tb (if use-cache 40 24)))
+    (and (fx= (i32-vec-ref o tb) 0)
+         (fx= (i32-vec-ref o (fx+ tb 1)) (cdr done))
+         (w4b-check-match-px o 0 dist mlen))))
+
+;; Sweeps mlen 1..17 for a given (dist, use-cache).
+(def- check-w4b-match-lens ((dist i64) (mlen i64) (use-cache bool)) -> bool
+  (if (fx> mlen 17)
+    t
+    (and (check-w4b-match-one dist mlen use-cache)
+         (check-w4b-match-lens dist (fx+ mlen 1) use-cache))))
+
+;; Sweeps dist 1..5 across both use-cache=nil and use-cache=t.
+(def- check-w4b-match-all ((dist i64)) -> bool
+  (if (fx> dist 5)
+    t
+    (and (check-w4b-match-lens dist 1 nil)
+         (check-w4b-match-lens dist 1 t)
+         (check-w4b-match-all (fx+ dist 1)))))
+
+;; Tests cache-hit 2-token chaining at exact tile boundary i1==i-end across kind in (0=lit, 1=match, 2=cache-hit)
+;; AND out[tb+2] bit-30 tag clearing across match-exit -> tile-end -> finish-owned.
+(def- check-w4b-cache-tile-tag ((kind i64)) -> bool
+  (let* ((px11 (wp/pack-argb 255 1 11 2))
+         (p11 (wp/signed32-pixel px11))
+         (p22 (wp/signed32-pixel (wp/pack-argb 255 1 22 2)))
+         (slot11 (fxshr (fxand (fx* px11 506832829) 4294967295) 28))
+         ((b0 !u8-vec) (u8-vec-make 512 0))
+         ;; Header: use_cache=1(1b), cb=4(4b), use_meta=1(1b), meta_bits-2=0(3b -> bits=2), entropy use_cache=0(1b) = 10b
+         ((b1 !u8-vec) (put-bits b0 0 (fxor 1 (fxor (fxshl 4 1) (fxshl 1 5))) 10))
+         ;; Entropy 2x1: G simple 2-sym(0,1) [12b: 19], R,B,A,D singletons(0) [16b: 4369], 2 px (0,1) [2b: 2]
+         ((b2 !u8-vec) (put-bits (put-bits b1 10 19 12) 22 (fxor 4369 (fxshl 2 16)) 18))
+         ;; Group 0 G (296 syms): sym 11 (len 1 -> 0), sym 280+slot11 (len 1 -> 1); R=1, B=2, A=255, D=1 (dcode=2->dist=1)
+         (g0 (w4b-emit-norm-tree b2 40 296 (list (cons 11 1) (cons (fx+ 280 slot11) 1))))
+         (p0 (cdr g0))
+         ((b3 !u8-vec) (u8-vec-copy-str (u8-vec-make 512 0) 0 (bytes-from-tvec (car g0) 0 512)))
+         ((b4 !u8-vec) (w4b-emit-sing (w4b-emit-sing (w4b-emit-sing (w4b-emit-sing b3 p0 1) (fx+ p0 11) 2) (fx+ p0 22) 255) (fx+ p0 33) 1))
+         ;; Group 1 G (296 syms): sym 22 (len 2->0), sym 257 (len=2, len 2->2), sym 259 (len=4, len 2->1), sym 280+slot11 (len 2->3)
+         (g1 (w4b-emit-norm-tree b4 (fx+ p0 44) 296 (list (cons 22 2) (cons 257 2) (cons 259 2) (cons (fx+ 280 slot11) 2))))
+         (p1 (cdr g1))
+         ((b5 !u8-vec) (u8-vec-copy-str (u8-vec-make 512 0) 0 (bytes-from-tvec (car g1) 0 512)))
+         ((b6 !u8-vec) (w4b-emit-sing (w4b-emit-sing (w4b-emit-sing (w4b-emit-sing b5 p1 1) (fx+ p1 11) 2) (fx+ p1 22) 255) (fx+ p1 33) 1))
+         (pt (fx+ p1 44))
+         ;; Row 0 tile 0 (i=0..3, Group 0): lit 11 (0), cache (1), cache (1), cache (1) -> bits 1110 = 14 (4b), ends at i1==4==i-end!
+         ((b7 !u8-vec) (put-bits b6 pt 14 4))
+         (pt1 (fx+ pt 4))
+         ;; Row 0 tile 1 (i=4..7, Group 1):
+         ;; kind=0: 4x lit 22 (00 x4 = 8b, val=0); kind=1: match len=4 (01 = 2b, val=1); kind=2: cache(11) + match2(10) + lit22(00) (6b, val=11)
+         ((b8 !u8-vec) (cond ((fx= kind 0) (put-bits b7 pt1 0 8))
+                             ((fx= kind 1) (put-bits b7 pt1 1 2))
+                             (t (put-bits b7 pt1 (fxor 3 (fxshl 2 2)) 6))))
+         (pt2 (fx+ pt1 (cond ((fx= kind 0) 8) ((fx= kind 1) 2) (t 6))))
+         ;; Row 1 tile 0 (i=8..11, Group 0): 4x cache hit (1111 = 15, 4b); Row 1 tile 1 (i=12..15, Group 1): match len=4 (01 = 1, 2b) -> ends at image end!
+         ((b9 !u8-vec) (put-bits (put-bits b8 pt2 15 4) (fx+ pt2 4) 1 2))
+         (pend (fx+ pt2 6))
+         (s (bytes-from-tvec b9 0 512))
+         (o (wp/decode-pixels-owned (wh/make-bitinput s 4096) 0 8 2 t 512 4096 8388608)))
+    (and (fx= (i32-vec-ref o 32) 0)
+         (fx= (i32-vec-ref o 33) pend)
+         (fx= (fxand (i32-vec-ref o 34) 1073741824) 0)
+         (fx<= (i32-vec-ref o 34) 8388608)
+         (fx= (i32-vec-ref o 0) p11)
+         (fx= (i32-vec-ref o 3) p11)
+         (fx= (i32-vec-ref o 4) (if (fx= kind 0) p22 p11))
+         (fx= (i32-vec-ref o 7) (if (fx= kind 1) p11 p22))
+         (fx= (i32-vec-ref o 8) p11)
+         (fx= (i32-vec-ref o 15) p11))))
+
+;; Builds residual pixel list for a w x 3 predictor width sweep (row 0 = base, rows 1..2 = constant delta (1,2,3,0)).
+(def- w4b-pred-pxs ((w i64) (i i64) (tot i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i tot)
+    (reverse acc)
+    (let ((px (if (fx< i w)
+                (wp/pack-argb 255 (fxand (fx+ 10 (fx* i 5)) 255) (fxand (fx+ 20 (fx* i 3)) 255) (fxand (fx+ 30 (fx* i 7)) 255))
+                (wp/pack-argb 0 1 2 3))))
+      (w4b-pred-pxs w (fx+ i 1) tot (cons px acc)))))
+
+;; Verifies predictor width w (1..17) for mode m (1=L 2x-unrolled, 2=T 2x-unrolled) on row 1 across all x in 0..w-1.
+(def- check-w4b-pred-row1 ((im img/Image) (w i64) (x i64) (m i64)) -> bool
+  (if (fx>= x w)
+    t
+    (let* ((r0 (img/image-sample-at im x 0 0))
+           (g0 (img/image-sample-at im x 0 1))
+           (b0 (img/image-sample-at im x 0 2))
+           (r-prev (if (fx= x 0) r0 (img/image-sample-at im (fx- x 1) 1 0)))
+           (g-prev (if (fx= x 0) g0 (img/image-sample-at im (fx- x 1) 1 1)))
+           (b-prev (if (fx= x 0) b0 (img/image-sample-at im (fx- x 1) 1 2)))
+           (wr (fxand (fx+ (if (fx= m 1) r-prev r0) 1) 255))
+           (wg (fxand (fx+ (if (fx= m 1) g-prev g0) 2) 255))
+           (wb (fxand (fx+ (if (fx= m 1) b-prev b0) 3) 255)))
+      (and (fx= (img/image-sample-at im x 1 0) wr)
+           (fx= (img/image-sample-at im x 1 1) wg)
+           (fx= (img/image-sample-at im x 1 2) wb)
+           (check-w4b-pred-row1 im w (fx+ x 1) m)))))
+
+;; Tests one width w (1..17) and mode m (1 or 2) through VP8L predictor transform decode.
+(def- check-w4b-pred-one ((w i64) (m i64)) -> bool
+  (let* (((b0 !u8-vec) (put-bits (put-bits (u8-vec-make 1024 0) 0 47 8) 8 (fxor (fx- w 1) (fxor (fxshl 2 14) (fxshl 1 28))) 32))
+         ;; Transform: has=1, kind=0 (predictor), size_bits=3 (32x32 tile -> 1x1 subimage)
+         ((b1 !u8-vec) (put-bits b0 40 (fxor 1 (fxshl 3 3)) 6))
+         (sub1 (vp8l-raw-subimage b1 46 nil (list (fxor 4278190080 (fxshl m 8)))))
+         (p0 (fx+ (cdr sub1) 1))
+         ((b2 !u8-vec) (u8-vec-copy-str (u8-vec-make 1024 0) 0 (bytes-from-tvec (car sub1) 0 1024)))
+         (done (vp8l-raw-subimage b2 p0 t (w4b-pred-pxs w 0 (fx* w 3) nil)))
+         (raw (vp8l-wrap (car done) (cdr done))))
+    (match (webp/webp-lossless-decode raw)
+      ((res/Err _) nil)
+      ((res/Ok im) (check-w4b-pred-row1 im w 0 m)))))
+
+;; Sweeps predictor widths 1..17 for both 2x-unrolled pred-m1! (mode 1) and pred-m2! (mode 2).
+(def- check-w4b-pred-widths ((w i64)) -> bool
+  (if (fx> w 17)
+    t
+    (and (check-w4b-pred-one w 1)
+         (check-w4b-pred-one w 2)
+         (check-w4b-pred-widths (fx+ w 1)))))
+
+;; Runs all W4B-D targeted regressions: 4x match copy (dist 1..5 x len 1..17 x cache), cache-hit 2-token tile boundary
+;; (kind 0/1/2) + bit-30 tag clearing, and predictor width sweep 1..17.
+(def- vp8l-w4b-d-regressions () -> str
+  (cond
+    ((not (check-w4b-match-all 1)) "match-all")
+    ((not (check-w4b-cache-tile-tag 0)) "cache-tile-0")
+    ((not (check-w4b-cache-tile-tag 1)) "cache-tile-1")
+    ((not (check-w4b-cache-tile-tag 2)) "cache-tile-2")
+    ((not (check-w4b-pred-widths 1)) "pred-widths")
+    (t "OK")))
+
 ;; Runs all self-contained cases with a deterministic encoder-byte digest for target parity.
 (def main () -> str
   (cond ((not (netpbm-cases)) "FAIL: Netpbm P1-P6")
@@ -1100,4 +1302,5 @@
         ((not (chunked-encoders)) "FAIL: chunked image encoders")
         ((not (vp8l-w7-regressions)) "FAIL: Wave 7 VP8L regressions")
         ((not (equal (vp8l-w9-encoder-tests) "")) (cat "FAIL: Wave 9 VP8L encoder: " (vp8l-w9-encoder-tests)))
+        ((not (equal (vp8l-w4b-d-regressions) "OK")) (cat "FAIL: Wave 4B-D VP8L regressions: " (vp8l-w4b-d-regressions)))
         (t (cat "ALL_TESTS_PASSED " (crypto/sha256-hex (cat (gif-encoded-fixture) (webp-encoded-fixture)))))))
