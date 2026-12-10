@@ -119,6 +119,10 @@ uint64_t ampk_per_thread_scratch(const ampk_prefix_info *pi) {
         uint64_t conv_ch = max_u64(ampk_meta32(pi, AMPK_M_EMBED), ampk_meta32(pi, AMPK_M_MEL_BINS));
         need = max_u64(need, max_u64(4u * fft, 12u * conv_ch)); /* STFT + 2 encoder conv1d (kernel 3) */
     }
+    if (kind == AMPK_KIND_VISION) {
+        uint64_t ps = ampk_meta32(pi, AMPK_M_PATCH_SIZE);
+        need = max_u64(need, 12u * ps * ps); /* PATCH_EMBED gathered 3 x ps x ps patch */
+    }
     if (kind == AMPK_KIND_VAD) {
         need = max_u64(need, 4u * max_u64(ampk_meta32(pi, AMPK_M_VAD_STFT), 256u));
         for (uint32_t j = 0; j < 4u; j++) {
@@ -632,6 +636,7 @@ static int decode_vision_op(const uint8_t *o, const uint8_t *v0, const uint8_t *
         if (im < ps || i0 < 1u || i0 > grid || (i0 != tsrc && i0 + 1u != tsrc)) return 0;
         if (!check_f32_mat_ten(v0 + 32u * v[1], ts, 3u * ps * ps, emb, 1)) return 0;
         if (bias && !check_f32_vec_ten(v0 + 32u * v[3], ts, emb)) return 0;
+        out->scratch = 12u * (uint64_t)ps * ps;
         set_slot(out, 0, v[0], ACC_R, SRC_BUF, AMPK_REP_F32, -1, 1u, 1u, 4u * 3u * im * im, 0u);
         set_slot(out, 1, v[1], ACC_R, SRC_TEN, AMPK_REP_NONE, -1, emb, emb, 0u, 0u);
         set_slot(out, 2, v[2], ACC_W, SRC_BUF, AMPK_REP_F32, -1, i0, i0, 4u * emb, 0u);
