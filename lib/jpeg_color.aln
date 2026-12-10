@@ -5,7 +5,8 @@
 
 (module jpeg_color
   (export parse-exif-orientation YccTabs make-ycc-tabs pick-color-mode
-          render-color-strip-window concat-str-strips assemble-jpeg-image)
+          render-color-strip-window render-color-strip-u8 concat-str-strips concat-u8-strips
+          assemble-jpeg-image)
 
   (import image_ops :as ops)
 
@@ -501,16 +502,236 @@
              (sl (len st)))
         (concat-str-strips (u8-vec-copy-str dst off st) strips (fx+ i 1) n (fx+ off sl)))))
 
+  ;; Concatenates u8-vec strips into one contiguous u8-vec using native u8-vec-copy (zero intermediate str).
+  (def concat-u8-strips ((dst !u8-vec) (strips (vec u8-vec)) (i i64) (n i64) (off i64)) -> u8-vec
+    (if (fx>= i n)
+      (ops/freeze-u8-local dst)
+      (let* ((st (vec-ref strips i))
+             (sl (u8-vec-len st)))
+        (concat-u8-strips (u8-vec-copy dst off st 0 sl) strips (fx+ i 1) n (fx+ off sl)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Direct-to-!u8-vec color kernels (Gray8, 4:4:4, 4:2:0)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Writes 4 RGB pixels (12 bytes) directly into affine !u8-vec dst at off via 3 inline u8-vec-set-u32 ops.
+  (defmacro put-ycc4-u8 (dst off lo hi)
+    (let ((d1 (sym "__d1")) (d2 (sym "__d2")))
+      `(let* (((,d1 !u8-vec) (u8-vec-set-u32 ,dst ,off (fxand ,lo 4294967295)))
+              ((,d2 !u8-vec) (u8-vec-set-u32 ,d1 (fx+ ,off 4) (fxor (fxshr ,lo 32) (fxshl (fxand ,hi 65535) 16)))))
+         (u8-vec-set-u32 ,d2 (fx+ ,off 8) (fxshr ,hi 16)))))
+
+  ;; Writes 2 RGB pixels (6 bytes) directly into affine !u8-vec dst at off via u8-vec-set-u32 + u8-vec-set-u16.
+  (defmacro put-ycc2-u8 (dst off word)
+    (let ((d1 (sym "__d1")))
+      `(let (((,d1 !u8-vec) (u8-vec-set-u32 ,dst ,off (fxand ,word 4294967295))))
+         (u8-vec-set-u16 ,d1 (fx+ ,off 4) (fxshr ,word 32)))))
+
+  ;; Writes 1 YCbCr pixel (3 bytes) directly into affine !u8-vec dst at off.
+  (defmacro put-ycc1-u8 (dst off yv cb cr cbt crt ctab)
+    (let ((ce (sym "__ce")) (re (sym "__re")) (d1 (sym "__d1")) (d2 (sym "__d2")))
+      `(let* ((,ce (i64-vec-ref ,cbt ,cb))
+              (,re (i64-vec-ref ,crt ,cr))
+              ((,d1 !u8-vec) (u8-vec-set ,dst ,off (byte ,ctab (fx+ ,yv (fxshr ,re 24)))))
+              ((,d2 !u8-vec) (u8-vec-set ,d1 (fx+ ,off 1)
+                                         (byte ,ctab (fx+ ,yv (fxshr (fx+ (fxand ,ce 16777215) (fxand ,re 16777215)) 16))))))
+         (u8-vec-set ,d2 (fx+ ,off 2) (byte ,ctab (fx+ ,yv (fxshr ,ce 24)))))))
+
+  ;; Fast 16px/step Gray8 scanline writer directly into affine !u8-vec (zero strbuf overhead).
+  (def- row-gray-u8 ((p0 i32-vec) (o0w i64) (dst !u8-vec) (doff i64) (x i64) (w i64)) -> !u8-vec
+    (cond
+      ((fx<= (fx+ x 16) w)
+       (let* ((wi (fx+ o0w (fxshr x 2)))
+              ((d1 !u8-vec) (u8-vec-set-u32 dst doff (fxand (i32-vec-ref p0 wi) 4294967295)))
+              ((d2 !u8-vec) (u8-vec-set-u32 d1 (fx+ doff 4) (fxand (i32-vec-ref p0 (fx+ wi 1)) 4294967295)))
+              ((d3 !u8-vec) (u8-vec-set-u32 d2 (fx+ doff 8) (fxand (i32-vec-ref p0 (fx+ wi 2)) 4294967295)))
+              ((d4 !u8-vec) (u8-vec-set-u32 d3 (fx+ doff 12) (fxand (i32-vec-ref p0 (fx+ wi 3)) 4294967295))))
+         (row-gray-u8 p0 o0w d4 (fx+ doff 16) (fx+ x 16) w)))
+      ((fx<= (fx+ x 4) w)
+       (let ((word (fxand (i32-vec-ref p0 (fx+ o0w (fxshr x 2))) 4294967295)))
+         (row-gray-u8 p0 o0w (u8-vec-set-u32 dst doff word) (fx+ doff 4) (fx+ x 4) w)))
+      ((fx< x w)
+       (let* ((word (i32-vec-ref p0 (fx+ o0w (fxshr x 2))))
+              (b (fxand (fxshr word (fxshl (fxand x 3) 3)) 255)))
+         (row-gray-u8 p0 o0w (u8-vec-set dst doff b) (fx+ doff 1) (fx+ x 1) w)))
+      (t dst)))
+
+  ;; Fast 4px/step 4:4:4 YCbCr->RGB scanline writer directly into affine !u8-vec (all params direct for AIR loop SSA).
+  (def- row-ycc-444-u8 ((dst !u8-vec) (doff i64) (py i32-vec) (pcb i32-vec) (pcr i32-vec)
+                        (oyw i64) (ocbw i64) (ocrw i64)
+                        (crt i64-vec) (cbt i64-vec) (ctab str) (x i64) (w i64)) -> !u8-vec
+    (cond
+      ((fx<= (fx+ x 4) w)
+       (let* ((wi (fxshr x 2))
+              (yw (i32-vec-ref py (fx+ oyw wi)))
+              (bw (i32-vec-ref pcb (fx+ ocbw wi)))
+              (rw (i32-vec-ref pcr (fx+ ocrw wi)))
+              (p0 (ycc2-to-w6 (fxand yw 255) (fxand (fxshr yw 8) 255)
+                              (fxand bw 255) (fxand rw 255)
+                              (fxand (fxshr bw 8) 255) (fxand (fxshr rw 8) 255)
+                              cbt crt ctab))
+              (p1 (ycc2-to-w6 (fxand (fxshr yw 16) 255) (fxand (fxshr yw 24) 255)
+                              (fxand (fxshr bw 16) 255) (fxand (fxshr rw 16) 255)
+                              (fxand (fxshr bw 24) 255) (fxand (fxshr rw 24) 255)
+                              cbt crt ctab)))
+         (row-ycc-444-u8 (put-ycc4-u8 dst doff p0 p1) (fx+ doff 12) py pcb pcr oyw ocbw ocrw crt cbt ctab (fx+ x 4) w)))
+      ((fx< x w)
+       (let* ((wi (fxshr x 2))
+              (sh (fxshl (fxand x 3) 3))
+              (yv (fxand (fxshr (i32-vec-ref py (fx+ oyw wi)) sh) 255))
+              (cb (fxand (fxshr (i32-vec-ref pcb (fx+ ocbw wi)) sh) 255))
+              (cr (fxand (fxshr (i32-vec-ref pcr (fx+ ocrw wi)) sh) 255)))
+         (row-ycc-444-u8 (put-ycc1-u8 dst doff yv cb cr cbt crt ctab) (fx+ doff 3)
+                         py pcb pcr oyw ocbw ocrw crt cbt ctab (fx+ x 1) w)))
+      (t dst)))
+
+  ;; Direct-to-!u8-vec tail loop for trailing 4:2:0 pixels when w is not a multiple of 8.
+  (def- row-ycc-420-tail-u8 ((dst !u8-vec) (doff i64) (py i32-vec) (oyw i64) (pcb i32-vec) (pcr i32-vec)
+                             (cb0w i64) (cb1w i64) (cr0w i64) (cr1w i64)
+                             (crt i64-vec) (cbt i64-vec) (ctab str)
+                             (cx i64) (cw i64) (w i64)
+                             (b-prev i64) (b-cur i64) (r-prev i64) (r-cur i64)) -> !u8-vec
+    (let ((x0 (fxshl cx 1)))
+      (if (fx>= x0 w)
+        dst
+        (let* ((nx (fx+ cx 1))
+               (nw (fxshr nx 2)) (ns (fxshl (fxand nx 3) 3))
+               (b-nxt (if (fx< nx cw)
+                        (fx+ (fx* (fxand (fxshr (i32-vec-ref pcb (fx+ cb0w nw)) ns) 255) 3)
+                             (fxand (fxshr (i32-vec-ref pcb (fx+ cb1w nw)) ns) 255))
+                        b-cur))
+               (r-nxt (if (fx< nx cw)
+                        (fx+ (fx* (fxand (fxshr (i32-vec-ref pcr (fx+ cr0w nw)) ns) 255) 3)
+                             (fxand (fxshr (i32-vec-ref pcr (fx+ cr1w nw)) ns) 255))
+                        r-cur))
+               (b3 (fx* b-cur 3)) (r3 (fx* r-cur 3))
+               (cb-e (fxshr (fx+ (fx+ b3 b-prev) 8) 4)) (cr-e (fxshr (fx+ (fx+ r3 r-prev) 8) 4))
+               (yw (i32-vec-ref py (fx+ oyw (fxshr x0 2))))
+               (ysh (fxshl (fxand x0 3) 3))
+               (y0 (fxand (fxshr yw ysh) 255))
+               (x1 (fx+ x0 1)))
+          (if (fx>= x1 w)
+            (put-ycc1-u8 dst doff y0 cb-e cr-e cbt crt ctab)
+            (let* ((cb-o (fxshr (fx+ (fx+ b3 b-nxt) 7) 4)) (cr-o (fxshr (fx+ (fx+ r3 r-nxt) 7) 4))
+                   (y1 (fxand (fxshr yw (fx+ ysh 8)) 255))
+                   (w6 (ycc2-to-w6 y0 y1 cb-e cr-e cb-o cr-o cbt crt ctab)))
+              (row-ycc-420-tail-u8 (put-ycc2-u8 dst doff w6) (fx+ doff 6)
+                                   py oyw pcb pcr cb0w cb1w cr0w cr1w crt cbt ctab
+                                   nx cw w b-cur b-nxt r-cur r-nxt)))))))
+
+  ;; Fast 8px/step 4:2:0 YCbCr->RGB fancy upsample loop carrying (b0w, b1w, r0w, r1w) directly into affine !u8-vec.
+  (def- row-ycc-420-x8-u8 ((dst !u8-vec) (doff i64) (py i32-vec) (oyw i64) (pcb i32-vec) (pcr i32-vec)
+                           (cb0w i64) (cb1w i64) (cr0w i64) (cr1w i64)
+                           (crt i64-vec) (cbt i64-vec) (ctab str)
+                           (cw4 i64) (nw4 i64) (cw i64) (w i64) (b-prev i64) (r-prev i64)
+                           (b0w i64) (b1w i64) (r0w i64) (r1w i64)) -> !u8-vec
+    (if (fx>= cw4 nw4)
+      (let ((cx (fxshl cw4 2)))
+        (if (fx>= (fxshl cx 1) w)
+          dst
+          (let ((bc (fx+ (fx* (fxand b0w 255) 3) (fxand b1w 255)))
+                (rc (fx+ (fx* (fxand r0w 255) 3) (fxand r1w 255))))
+            (row-ycc-420-tail-u8 dst doff py oyw pcb pcr cb0w cb1w cr0w cr1w crt cbt ctab cx cw w b-prev bc r-prev rc))))
+      (let* ((yw0 (i32-vec-ref py (fx+ oyw (fxshl cw4 1))))
+             (yw1 (i32-vec-ref py (fx+ (fx+ oyw (fxshl cw4 1)) 1)))
+             (bv0 (fx+ (fx* (fxand b0w 255) 3) (fxand b1w 255)))
+             (bv1 (fx+ (fx* (fxand (fxshr b0w 8) 255) 3) (fxand (fxshr b1w 8) 255)))
+             (bv2 (fx+ (fx* (fxand (fxshr b0w 16) 255) 3) (fxand (fxshr b1w 16) 255)))
+             (bv3 (fx+ (fx* (fxand (fxshr b0w 24) 255) 3) (fxand (fxshr b1w 24) 255)))
+             (rv0 (fx+ (fx* (fxand r0w 255) 3) (fxand r1w 255)))
+             (rv1 (fx+ (fx* (fxand (fxshr r0w 8) 255) 3) (fxand (fxshr r1w 8) 255)))
+             (rv2 (fx+ (fx* (fxand (fxshr r0w 16) 255) 3) (fxand (fxshr r1w 16) 255)))
+             (rv3 (fx+ (fx* (fxand (fxshr r0w 24) 255) 3) (fxand (fxshr r1w 24) 255)))
+             (nxt (fx+ cw4 1))
+             (has-nxt (fx< (fxshl nxt 2) cw))
+             (nb0 (if has-nxt (i32-vec-ref pcb (fx+ cb0w nxt)) 0))
+             (nb1 (if has-nxt (i32-vec-ref pcb (fx+ cb1w nxt)) 0))
+             (nr0 (if has-nxt (i32-vec-ref pcr (fx+ cr0w nxt)) 0))
+             (nr1 (if has-nxt (i32-vec-ref pcr (fx+ cr1w nxt)) 0))
+             (bv4 (if has-nxt (fx+ (fx* (fxand nb0 255) 3) (fxand nb1 255)) bv3))
+             (rv4 (if has-nxt (fx+ (fx* (fxand nr0 255) 3) (fxand nr1 255)) rv3))
+             (bv03 (fx* bv0 3)) (rv03 (fx* rv0 3))
+             (bv13 (fx* bv1 3)) (rv13 (fx* rv1 3))
+             (bv23 (fx* bv2 3)) (rv23 (fx* rv2 3))
+             (bv33 (fx* bv3 3)) (rv33 (fx* rv3 3))
+             (p0 (ycc2-to-w6 (fxand yw0 255) (fxand (fxshr yw0 8) 255)
+                             (fxshr (fx+ (fx+ bv03 b-prev) 8) 4) (fxshr (fx+ (fx+ rv03 r-prev) 8) 4)
+                             (fxshr (fx+ (fx+ bv03 bv1) 7) 4) (fxshr (fx+ (fx+ rv03 rv1) 7) 4)
+                             cbt crt ctab))
+             (p1 (ycc2-to-w6 (fxand (fxshr yw0 16) 255) (fxand (fxshr yw0 24) 255)
+                             (fxshr (fx+ (fx+ bv13 bv0) 8) 4) (fxshr (fx+ (fx+ rv13 rv0) 8) 4)
+                             (fxshr (fx+ (fx+ bv13 bv2) 7) 4) (fxshr (fx+ (fx+ rv13 rv2) 7) 4)
+                             cbt crt ctab))
+             (p2 (ycc2-to-w6 (fxand yw1 255) (fxand (fxshr yw1 8) 255)
+                             (fxshr (fx+ (fx+ bv23 bv1) 8) 4) (fxshr (fx+ (fx+ rv23 rv1) 8) 4)
+                             (fxshr (fx+ (fx+ bv23 bv3) 7) 4) (fxshr (fx+ (fx+ rv23 rv3) 7) 4)
+                             cbt crt ctab))
+             (p3 (ycc2-to-w6 (fxand (fxshr yw1 16) 255) (fxand (fxshr yw1 24) 255)
+                             (fxshr (fx+ (fx+ bv33 bv2) 8) 4) (fxshr (fx+ (fx+ rv33 rv2) 8) 4)
+                             (fxshr (fx+ (fx+ bv33 bv4) 7) 4) (fxshr (fx+ (fx+ rv33 rv4) 7) 4)
+                             cbt crt ctab))
+             ((d1 !u8-vec) (put-ycc4-u8 dst doff p0 p1)))
+        (row-ycc-420-x8-u8 (put-ycc4-u8 d1 (fx+ doff 12) p2 p3) (fx+ doff 24)
+                           py oyw pcb pcr cb0w cb1w cr0w cr1w crt cbt ctab nxt nw4 cw w bv3 rv3 nb0 nb1 nr0 nr1))))
+
+  ;; Renders rows [y .. ye) for fast modes 0 (gray), 1 (4:4:4), or 2 (4:2:0, cw > 2) directly into affine !u8-vec dst.
+  (def- render-fast-u8-loop ((py i32-vec) (pcb i32-vec) (pcr i32-vec)
+                             (crt i64-vec) (cbt i64-vec) (ctab str)
+                             (geom i64-vec) (ybases i64-vec) (mode i64)
+                             (w i64) (drow i64) (y i64) (ye i64) (doff i64) (dst !u8-vec)) -> u8-vec
+    (if (fx>= y ye)
+      (ops/freeze-u8-local dst)
+      (let (((d1 !u8-vec)
+             (cond
+               ((fx= mode 0)
+                (row-gray-u8 py (fx* (fx- y (i64-vec-ref ybases 0)) (i64-vec-ref geom 0)) dst doff 0 w))
+               ((fx= mode 1)
+                (row-ycc-444-u8 dst doff py pcb pcr
+                                (fx* (fx- y (i64-vec-ref ybases 0)) (i64-vec-ref geom 0))
+                                (fx* (fx- y (i64-vec-ref ybases 1)) (i64-vec-ref geom 5))
+                                (fx* (fx- y (i64-vec-ref ybases 2)) (i64-vec-ref geom 10))
+                                crt cbt ctab 0 w))
+               (t
+                (let* ((cy (fxshr y 1))
+                       (ch (i64-vec-ref geom 7))
+                       (ny (cond
+                             ((fx= (fxand y 1) 0) (if (fx> cy 0) (fx- cy 1) 0))
+                             ((fx< (fx+ cy 1) ch) (fx+ cy 1))
+                             (t cy)))
+                       (ybc (i64-vec-ref ybases 1))
+                       (oyw (fx* (fx- y (i64-vec-ref ybases 0)) (i64-vec-ref geom 0)))
+                       (cb0w (fx* (fx- cy ybc) (i64-vec-ref geom 5)))
+                       (cb1w (fx* (fx- ny ybc) (i64-vec-ref geom 5)))
+                       (cr0w (fx* (fx- cy ybc) (i64-vec-ref geom 10)))
+                       (cr1w (fx* (fx- ny ybc) (i64-vec-ref geom 10)))
+                       (b0w (i32-vec-ref pcb cb0w)) (b1w (i32-vec-ref pcb cb1w))
+                       (r0w (i32-vec-ref pcr cr0w)) (r1w (i32-vec-ref pcr cr1w))
+                       (b0 (fx+ (fx* (fxand b0w 255) 3) (fxand b1w 255)))
+                       (r0 (fx+ (fx* (fxand r0w 255) 3) (fxand r1w 255))))
+                  (row-ycc-420-x8-u8 dst doff py oyw pcb pcr cb0w cb1w cr0w cr1w crt cbt ctab
+                                     0 (fxshr w 3) (i64-vec-ref geom 6) w b0 r0 b0w b1w r0w r1w))))))
+        (render-fast-u8-loop py pcb pcr crt cbt ctab geom ybases mode w drow (fx+ y 1) ye (fx+ doff drow) d1))))
+
+  ;; Renders rows [y0 .. y1) directly into a fresh u8-vec (zero strbuf overhead for gray/4:4:4/4:2:0).
+  (def render-color-strip-u8 ((planes (vec i32-vec)) (geom i64-vec) (ybases i64-vec) (tabs YccTabs)
+                              (mode i64) (w i64) (drow i64) (y0 i64) (y1 i64)) -> u8-vec
+    (let ((nb (fx* (fx- y1 y0) drow)))
+      (if (or (fx= mode 0) (fx= mode 1) (and (fx= mode 2) (fx> (i64-vec-ref geom 6) 2)))
+        (render-fast-u8-loop (vec-ref planes 0) (vec-ref planes 1) (vec-ref planes 2)
+                             (ycctabs-crt tabs) (ycctabs-cbt tabs) (ycctabs-ctab tabs)
+                             geom ybases mode w drow y0 y1 0 (u8-vec-make nb 0))
+        (let* ((st (render-color-strip-window planes geom ybases tabs mode w y0 y1 (strbuf-new nb)))
+               ((uv !u8-vec) (u8-vec-copy-str (u8-vec-make nb 0) 0 st)))
+          (ops/freeze-u8-local uv)))))
+
   ;; Renders chunked output strips (each <= 32 MiB) for decoded JPEGs exceeding 256 MiB.
   (def- render-chunked ((planes (vec i32-vec)) (geom i64-vec) (yb0 i64-vec) (tabs YccTabs) (mode i64)
                         (w i64) (h i64) (drow i64) (crows i64) (y i64) (acc (list u8-vec))) -> (vec u8-vec)
     (if (fx>= y h)
       (let ((rev (reverse acc))) (if (null rev) (vec) (apply vec rev)))
       (let* ((ye (imin h (fx+ y crows)))
-             (nb (fx* (fx- ye y) drow))
-             (st (render-color-strip-window planes geom yb0 tabs mode w y ye (strbuf-new nb)))
-             ((uv !u8-vec) (u8-vec-copy-str (u8-vec-make nb 0) 0 st)))
-        (render-chunked planes geom yb0 tabs mode w h drow crows ye (cons (ops/freeze-u8-local uv) acc)))))
+             (uv (render-color-strip-u8 planes geom yb0 tabs mode w drow y ye)))
+        (render-chunked planes geom yb0 tabs mode w h drow crows ye (cons uv acc)))))
 
   ;; Selects the specialized color-conversion kernel mode from ncomp, colorspace, and per-component scale factors.
   (def pick-color-mode ((ncomp i64) (cs sym) (geom i64-vec)) -> i64
@@ -552,13 +773,9 @@
         (if (and (fx>= (fx* w h) 65536) (fx>= h 32))
           (let* ((step (imin max-srows (imax 16 (fx/ (fx+ h 7) 8))))
                  (ranges (make-ranges 0 h step nil))
-                 (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> str
-                                     (let ((y0 (car rg)) (y1 (cdr rg)))
-                                       (render-color-strip-window planes geom yb0 tabs mode w y0 y1
-                                                                  (strbuf-new (fx* (fx- y1 y0) drow)))))
+                 (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec
+                                     (render-color-strip-u8 planes geom yb0 tabs mode w drow (car rg) (cdr rg)))
                                    ranges)))
-            (vec (concat-str-strips (u8-vec-make tot 0) strips 0 (vec-len strips) 0) (vec) 0))
-          (let* ((st (render-color-strip-window planes geom yb0 tabs mode w 0 h (strbuf-new tot)))
-                 ((uv !u8-vec) (u8-vec-copy-str (u8-vec-make tot 0) 0 st)))
-            (vec (ops/freeze-u8-local uv) (vec) 0)))
+            (vec (concat-u8-strips (u8-vec-make tot 0) strips 0 (vec-len strips) 0) (vec) 0))
+          (vec (render-color-strip-u8 planes geom yb0 tabs mode w drow 0 h) (vec) 0))
         (vec (u8-vec-make 0 0) (render-chunked planes geom yb0 tabs mode w h drow max-srows 0 nil) max-srows)))))
