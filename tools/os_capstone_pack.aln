@@ -664,7 +664,7 @@
   (if (not (fx= (len region3) (cap-fs-len)))
     (res/Err (cat "Region 3 expected " (str (cap-fs-len)) " bytes, got " (str (len region3))))
     (let* ((be (flog/os-fs-make-ram-backend 4096 512 (cap-fs-len)))
-           (media (fwire/make-simmedia region3 (map) nil nil (map) nil "" -1 0 0 0 0 nil 1 ""))
+           (media (fwire/os-fs-sim-media-from-bytes region3))
            (r-mnt (fstore/os-fs-mount be media (fwire/FS-TIER-T1) nil 0 "capstone-verify-boot"
                                       (cap-mount-domains) (cap-aosp1-spaces) (cap-aosp1-grants)
                                       (cap-aosbs1-specs) 4096)))
