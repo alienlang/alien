@@ -31,6 +31,8 @@
 #define TICKET_FREE 0u
 #define TICKET_LIVE 1u
 #define TICKET_EXPIRED_PENDING 2u
+#define TICKET_ORPHAN 3u /* dead Files generation's issued device request still owned by the live driver frontier */
+#define TICKET_QUEUED 4u /* Files success reply enqueued to its caller: delivery is rechecked when it is received */
 
 /* Kernel ObjectTable IDs for Capstone objects (disjoint from 0..8 and OBJ_DOM(0..15) = 16..31). */
 #define OBJ_CONSENT 9u
@@ -45,7 +47,7 @@
 #define PROV_PEND_PEER 2u
 
 struct reply_ticket {
-    u8 state; /* TICKET_FREE, TICKET_LIVE, TICKET_EXPIRED_PENDING */
+    u8 state; /* TICKET_FREE, TICKET_LIVE, TICKET_EXPIRED_PENDING, TICKET_ORPHAN, TICKET_QUEUED */
     u8 err_code;
     u16 opcode;
     u16 req_tag;
@@ -66,6 +68,24 @@ struct reply_ticket {
     u8 pending_peer_cls;
     u8 pending_peer_sinks;
     u16 res_prov;
+    /* AlienFS per-ticket binding (Files requests and Files device requests). */
+    u8 afs_sid;       /* request Space ID (0 when malformed or absent) */
+    u8 afs_committed; /* mutation success bound by a successful kernel SPACE_MUT_END */
+    u8 afs_resv;      /* ticket bound to the active publication reservation */
+    u8 afs_rflush;    /* Files recovery flush that settles the device frontier */
+    u8 afs_hwm, afs_fhwm, afs_sinks, afs_res;
+    u8 afs_wadm;       /* Files device write admitted inside a publication or recovery reservation */
+    u8 afs_dev_issued; /* the request reached the device (kernel SYS_BLK_IO submission bound to this token), once */
+    u8 afs_dev_done;   /* kernel used-ring completion of that submission: 1 success, 2 failure */
+    u8 afs_fold_apply; /* queued read reply: provenance fold applied when the caller receives it */
+    u8 afs_fold_cls, afs_fold_fhwm, afs_fold_sinks, afs_fold_res;
+    u16 afs_rep_len;   /* immutable mutation success reply bound by SPACE_MUT_END */
+    u32 afs_lba;       /* Files device request LBA */
+    u64 afs_sep;       /* admission Space epoch */
+    u64 afs_sgen;      /* admission committed store generation */
+    u64 afs_resv_id;   /* reservation (or staged recovery) a Files device write / flush was admitted in, else 0 */
+    u8 afs_req_digest[32]; /* sha256 of the Files mutation request payload at admission */
+    u8 afs_rep[48];
 };
 
 #define CONSENT_TICKET_CAP 16u
@@ -138,7 +158,13 @@ void cap_wake_slot_under_framelock(unsigned s);
 void cap_merge_prov_locked(unsigned slot, u32 hwm, u32 fhwm, u32 sinks);
 void cap_merge_ticket_pending_prov_locked(unsigned slot, const struct reply_ticket *t);
 u64 cap_ticket_ttl_ns(u32 dst_dom_id, u16 opcode);
+int capstone_afs_store_open(void);
+int capstone_afs_halt_serialized(void);
+int capstone_afs_halted_schedlocked(void);
+int capstone_afs_writer_reserved_locked(unsigned slot);
+int netbroker_dom_tx_active_locked(u32 dom_id, u64 gen);
 int cap_mem_eq(const u8 *a, const u8 *b, u64 n);
+i64 cap_tlb_shoot_sync(u32 mask, u64 va);
 u16 cap_rd_u16(const u8 *p, u64 off);
 
 #ifdef CAPSTONE_W1_TESTS
@@ -170,6 +196,11 @@ int nb_test_rx_forged_dst_inject(unsigned ap_s, int bad_mac, u64 *out_tok);
 int nb_test_rx_used_len_overflow_check(void);
 int nb_test_draining_timer_wake_check(void);
 int nb_test_gated_reset_closed_nic_check(void);
+/* Marks NetBroker transaction slot idx as an in-flight (dom_id, gen) transaction or releases it (frame_lock held). */
+void nb_test_set_tx_owner_locked(unsigned idx, u32 dom_id, u64 gen, int active);
+int nb_test_consent_tx_cut1_check(void);
+int nb_test_consent_stepc_cut1_race(unsigned ap_s, u64 cap32_handle, const u8 payload[16], const u8 cid[32]);
+void afs_test_cut1_pause_wait(void);
 #endif
 
 #endif

@@ -42,6 +42,61 @@
 #define CAP32_OP_SPACE_MUT_END 5u
 #define CAP32_OP_SPACE_MUT_RECOVER 6u
 #define CAP32_OP_SNAPSHOT_SPACE_EPOCH 7u
+#define CAP32_OP_STORE_FENCE 8u /* Files only: latch the kernel store fence (all Spaces odd + needs-reconcile) */
+#define CAP32_OP_TICKET_PROV 9u   /* Files only: kernel-authenticated admission snapshot of a live client ticket */
+#define CAP32_OP_POLICY_INFO 10u  /* Files only: signed AOSP1 / AOSBS1 digests and policy version */
+#define CAP32_OP_SPACE_MUT_PLAN 11u /* Files only: BEGIN of a ticketed client publication (aux = struct afs_mut_plan VA) */
+/* SPACE_MUT_BEGIN / END / RECOVER Space-set form: arg = CAP32_SPACE_SET | (bit sid for sid in 1..3). BEGIN is the
+ * maintenance reservation (aux 0: mount repair, compaction); a client mutation reserves through SPACE_MUT_PLAN. END
+ * takes the committed AOSB.sb_seq in aux (0 = clean abort). */
+#define CAP32_SPACE_SET 0x100u
+#define CAP32_SPACES_ALL (CAP32_SPACE_SET | 14u)
+
+/* Files reply policy descriptor (R8 of a Files reply send): valid bit, opcode echo, effective class, foreign origin and
+ * object_sinks & grant_sinks folded over the whole visible projection. Zero on error replies and non-read opcodes. */
+#define AFS_DESC_VALID (1ull << 63)
+static inline uint64_t afs_desc(uint16_t op, uint32_t cls, uint32_t foreign, uint32_t sinks) {
+    return AFS_DESC_VALID | ((uint64_t)op << 32) | ((uint64_t)(sinks & 63u) << 8) | ((uint64_t)(foreign & 1u) << 2) |
+           (uint64_t)(cls & 3u);
+}
+
+struct afs_ticket_prov {
+    uint32_t caller_id;
+    uint32_t space_id;
+    uint64_t caller_gen;
+    uint64_t dom_hwm;
+    uint64_t dom_fhwm;
+    uint64_t dom_sinks_ceil;
+    uint64_t space_epoch;
+    uint64_t store_gen;
+    uint64_t grant_ver;
+};
+
+/* SPACE_MUT_PLAN request: the live mutation ticket, the request bytes and base state the plan was built on, the
+ * authorized object policy transition and the exact immutable success reply that END binds to the ticket. */
+struct afs_mut_plan {
+    uint64_t rtok;           /* live mutation ticket addressed to this Files generation */
+    uint64_t base_store_gen; /* committed AOSB.sb_seq the plan was built on (END must install base + 1) */
+    uint32_t grant_ver;      /* signed policy version Files authorized against */
+    uint16_t opcode;         /* ticket opcode */
+    uint8_t new_cls;         /* published object class (create / write), else 0 */
+    uint8_t new_fgn;         /* published foreign-origin flag (create / write), else 0 */
+    uint8_t new_sinks;       /* published object sinks (create / write), else 0 */
+    uint8_t res0;
+    uint16_t rep_len;        /* staged success reply payload length (<= 48) */
+    uint32_t res1;
+    uint8_t req_digest[32];  /* sha256 of the request payload */
+    uint8_t base_root[32];   /* committed Space-3 root the plan was built on (the kernel's retained root) */
+    uint8_t new_root[32];    /* Space-3 root END installs (equal to base_root for snapshot operations) */
+    uint8_t rep[48];         /* staged success reply payload */
+};
+
+struct afs_policy_info {
+    uint32_t version;
+    uint32_t grants;
+    uint8_t aosp1[32];
+    uint8_t aosbs1[32];
+};
 
 /* ---- Canonical 28-code wire IPC error registry (1-based index into lib/os_sys.aln err-codes) ---- */
 #define CAP_ERR_OK 0u
@@ -88,6 +143,10 @@
 #define OP_FS_LIST 0x0104u
 #define OP_FS_BROKER_FETCH 0x0105u
 #define OP_FS_PICKER_LIST 0x0106u
+#define OP_FS_DELETE 0x0107u
+#define OP_FS_SNAP_CREATE 0x0108u
+#define OP_FS_SNAP_DELETE 0x0109u
+#define OP_FS_SNAP_READ 0x010au
 #define OP_UI_SUBMIT_DL 0x0200u
 #define OP_UI_CONSENT_REQ 0x0201u
 #define OP_UI_CONSENT_TICKET_NOTIFY 0x0202u
@@ -223,6 +282,9 @@ struct cap_inp_event {
 
 _Static_assert(sizeof(struct consent_ticket_req) == 120, "consent_ticket_req must be 120 bytes");
 _Static_assert(sizeof(struct cap32_mint_req) == 96, "cap32_mint_req must be 96 bytes");
+_Static_assert(sizeof(struct afs_ticket_prov) == 64, "afs_ticket_prov must be 64 bytes");
+_Static_assert(sizeof(struct afs_policy_info) == 72, "afs_policy_info must be 72 bytes");
+_Static_assert(sizeof(struct afs_mut_plan) == 176, "afs_mut_plan must be 176 bytes");
 _Static_assert(sizeof(struct egress_snapshot) == 32, "egress_snapshot must be 32 bytes");
 _Static_assert(sizeof(struct cap_inp_event) == 32, "cap_inp_event must be 32 bytes");
 

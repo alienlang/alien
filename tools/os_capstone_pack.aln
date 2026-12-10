@@ -171,16 +171,29 @@
   (list
     (aprof/make-spacepolicy 1 "system" 1 0 nil nil 16777216 0 16 8192)
     (aprof/make-spacepolicy 2 "user_photos" 3 1 nil nil 67108864 16777216 120 14336)
-    (aprof/make-spacepolicy 3 "alienpic_logs" 6 1 nil nil 4194304 0 64 8192)))
+    (aprof/make-spacepolicy 3 "alienpic_logs" 6 1 nil nil 4194304 131072 64 8192)))
 
-;; AppGrantSpec table matching Section 2.2 (files=3, alien-pic=6, zero FS grants for drivers).
+;; AppGrantSpec table matching Section 2.2 (files=3, alien-pic=6, zero FS grants for drivers) with the signed
+;; storage delta: alien-pic Space 3 mask 63 (adds OP-SNAPSHOT) and the signed boot/workload fixture grant for init
+;; (unscoped Space-3 text operations at class <= 1, used for boot.log and the snapshot regression). Every row is part
+;; of the canonical AOSP1 bytes, so CAP_DIGEST_AOSP1 commits to the exact grant set the kernel and Files enforce.
 (def- cap-aosp1-grants () -> (list aprof/AppGrantSpec)
   (list
+    (aprof/make-appgrantspec "init" 2 nil 0 3 63 2 31 0 1 0 "")
     (aprof/make-appgrantspec "files" 3 nil 1 1 33 4095 3 0 0 0 "")
     (aprof/make-appgrantspec "files" 3 nil 0 2 63 4095 31 3 2 0 "")
     (aprof/make-appgrantspec "files" 3 nil 0 3 63 4095 31 3 1 0 "")
     (aprof/make-appgrantspec "alien-pic" 6 nil 0 2 4 32 31 0 1 0 "")
-    (aprof/make-appgrantspec "alien-pic" 6 nil 0 3 47 2 31 2 1 0 "")))
+    (aprof/make-appgrantspec "alien-pic" 6 nil 0 3 63 2 31 2 1 0 "")))
+
+;; The AOSD1 cross-certificate covers the UI manifest domains (dom_id 3..63, the only ids an AOSD1 row can name);
+;; init (dom_id 2) is the TCB boot principal with no UI row, so its signed AOSP1 grant is excluded from that check
+;; only. AOSP1 itself, provisioning, mount verification and the generated views all use the complete grant set.
+(def- ui-grants ((gs (list aprof/AppGrantSpec))) -> (list aprof/AppGrantSpec)
+  (cond
+    ((null gs) nil)
+    ((fx>= (aprof/appgrantspec-dom-id (car gs)) 3) (cons (car gs) (ui-grants (cdr gs))))
+    (t (ui-grants (cdr gs)))))
 
 ;; Boot-sealed manifest spec for Space 1 (etc/os-release).
 (def- cap-aosbs1-specs () -> (list aprof/BootSealedSpec)
@@ -334,7 +347,7 @@
          (wb (uprof/os-ui-aosd1-bytes params rows ceils plat)))
     (cond
       ((res/err-p wb) (res/Err (cat "AOSD1 validation failed: " (res/err-err wb))))
-      ((not (ucert/os-ui-cert-cross-ok-p rows spaces grants))
+      ((not (ucert/os-ui-cert-cross-ok-p rows spaces (ui-grants grants)))
        (res/Err "AOSD1 cross-check against AOSP1 failed"))
       (t (res/Ok (sha256 (res/ok-val wb)))))))
 
@@ -583,9 +596,19 @@
        6 (acc/make-domainstate 6 "alien-pic" 1 nil 0 0 63 0)
        14 (acc/make-domainstate 14 "display" 1 nil 0 0 63 0)))
 
+;; Seeds `n` more small Space-2 photos p00.ppm .. so the Display picker view spans more than one 4,024 B page while
+;; staying within the signed Space-2 checkpoint quota (AlienFS pagination test image only).
+(def- seed-picker-photos ((st fstore/FsStore) (slot i64) (i i64) (n i64)) -> fwire/FsOutcome
+  (let* ((nm (cat "p" (str (fx/ i 10)) (str (fxmod i 10)) ".ppm"))
+         (cr (fcore/os-fs-create st slot 3 (fx+ 2000 i) 2 32 1 31 0 nm nil (map) (cat "PHOTO-" nm))))
+    (if (or (fx>= (fx+ i 1) n) (not (fstore/os-fs-outcome-ok-p cr))) cr
+      (seed-picker-photos (fwire/fsoutcome-store cr) slot (fx+ i 1) n))))
+
 ;; Format and seed a 4 MiB Region-3 AlienFS volume with Space 1 (etc/os-release), Space 2 (sunset.ppm,
-;; plus secret.ppm with conf_cls=2, allowed_sinks=15 when seed-cls2 is true), and Space 3 (empty).
-(def- build-region3-fs ((seed-cls2 bool)) -> (res/Result str str)
+;; plus secret.ppm with conf_cls=2, allowed_sinks=15 when seed-cls2 is true, plus `extra` picker photos), and Space 3
+;; (empty, or with one 64 B-label text object when long-label is true: the Space-3 replay negative of the 1..63 B label
+;; profile).
+(def- build-region3-fs ((seed-cls2 bool) (extra i64) (long-label bool)) -> (res/Result str str)
   (let* ((be (flog/os-fs-make-ram-backend 4096 512 (cap-fs-len)))
          (media (flog/os-fs-make-sim-media (cap-fs-len)))
          (uuid (sub (sha256 "CAPSTONE-KVM-V1-FS-UUID") 0 16))
@@ -606,10 +629,15 @@
                                             nil (map) (cap-sunset-ppm))))
                 (if (not (fstore/os-fs-outcome-ok-p cr))
                   (res/Err (cat "os-fs-create sunset.ppm failed: " (fwire/fsoutcome-err cr)))
-                  (let ((cr2 (if seed-cls2
-                               (fcore/os-fs-create (fwire/fsoutcome-store cr) slot 3 1001 2 32 2 15 0
-                                                   "secret.ppm" nil (map) (cap-sunset-ppm))
-                               cr)))
+                  (let ((cr2 (cond
+                               (long-label
+                                (fcore/os-fs-create (fwire/fsoutcome-store cr) (find-cap-slot caps 3 3) 3 1001 3 2 1 31 0
+                                                    "LLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL" nil (map) "x"))
+                               (seed-cls2
+                                (fcore/os-fs-create (fwire/fsoutcome-store cr) slot 3 1001 2 32 2 15 0
+                                                    "secret.ppm" nil (map) (cap-sunset-ppm)))
+                               ((fx> extra 0) (seed-picker-photos (fwire/fsoutcome-store cr) slot 0 extra))
+                               (t cr))))
                     (if (not (fstore/os-fs-outcome-ok-p cr2))
                       (res/Err (cat "os-fs-create secret.ppm failed: " (fwire/fsoutcome-err cr2)))
                       (let ((raw (fwire/simmedia-bytes (fstore/fsstore-media (fwire/fsoutcome-store cr2)))))
@@ -948,11 +976,12 @@
                        "bad_frame_len" "bad_frame_unsorted" "bad_unsigned_oob" "bad_tier"
                        "bad_dev_class" "bad_trust_epoch" "bad_nonrot" "bad_overflow"
                        "bad_kernel_cid" "bad_init_cid" "bad_policy_digest" "bad_bundle_merkle"
-                       "bad_bundle_alienpic" "bad_elf_entry")))))
+                       "bad_bundle_alienpic" "bad_elf_entry" "afs_picker" "afs_longlabel")))))
 
 ;; Positive variants whose packed Slot A must round-trip through bpk-slot-split, bpk-aosu1-decode, and bpk-sig-count-doc.
 (def- positive-variant-p ((v str)) -> bool
-  (or (equal v "normal") (equal v "multi_caller") (equal v "mixed_role") (equal v "neg6c_cls2")))
+  (or (equal v "normal") (equal v "multi_caller") (equal v "mixed_role") (equal v "neg6c_cls2") (equal v "afs_picker")
+      (equal v "afs_longlabel")))
 
 ;; Verify a packed positive Slot A round-trips through AOSSLOT1 split, AOSU1 decode, and SIG-HYBRID-1 verify.
 (def- verify-packed-positive-slot ((anc CapAnchors) (slot-bytes str)) -> (res/Result bool str)
@@ -1032,7 +1061,8 @@
                   (aosu1-wire (bc/bpk-aosu1-encode m))
                   (r-sb (build-variant-sigblock anc aosu1-wire variant))
                   (r-r0 (build-region0-aosc (sha256 aosu1-wire) svn variant))
-                  (r-r3 (build-region3-fs (equal variant "neg6c_cls2"))))
+                  (r-r3 (build-region3-fs (equal variant "neg6c_cls2") (if (equal variant "afs_picker") 69 0)
+                                        (equal variant "afs_longlabel"))))
              (cond
                ((res/err-p r-sb) (res/Err (res/err-err r-sb)))
                ((res/err-p r-r0) (res/Err (res/err-err r-r0)))
@@ -1454,6 +1484,77 @@
                      (str (nprof/netgrantspec-ingress-sinks g)) "u },\n")))
       (render-net-grant-rows (cdr gs) hmap (cat acc row)))))
 
+;; Render CAP_FS_SPACES rows (space_id, owner_dom, min_cls, max_bytes, max_snap_bytes, max_objs, max_ckpt_bytes) from
+;; the signed AOSP1 SpacePolicy view.
+(def- render-fs-space-rows ((sps (list aprof/SpacePolicy)) (acc str)) -> str
+  (if (null sps) acc
+    (let ((p (car sps)))
+      (render-fs-space-rows (cdr sps)
+        (cat acc "  { " (str (aprof/spacepolicy-space-id p)) "u, " (str (aprof/spacepolicy-owner-dom p)) "u, "
+             (str (aprof/spacepolicy-min-cls p)) "u, " (str (aprof/spacepolicy-max-bytes p)) "ull, "
+             (str (aprof/spacepolicy-max-snap-bytes p)) "ull, " (str (aprof/spacepolicy-max-objs p)) "u, "
+             (str (aprof/spacepolicy-max-ckpt-bytes p)) "u },\n")))))
+
+;; Render CAP_FS_GRANTS rows (dom_id, space_id, cap_kind, op/type/sink/meta masks, max_cls, flags) from AOSP1 grants.
+(def- render-fs-grant-rows ((gs (list aprof/AppGrantSpec)) (acc str)) -> str
+  (if (null gs) acc
+    (let ((g (car gs)))
+      (render-fs-grant-rows (cdr gs)
+        (cat acc "  { " (str (aprof/appgrantspec-dom-id g)) "u, " (str (aprof/appgrantspec-space-id g)) "u, "
+             (str (aprof/appgrantspec-cap-kind g)) "u, " (str (aprof/appgrantspec-op-mask g)) "u, "
+             (str (aprof/appgrantspec-type-mask g)) "u, " (str (aprof/appgrantspec-sink-mask g)) "u, "
+             (str (aprof/appgrantspec-meta-mask g)) "u, " (str (aprof/appgrantspec-max-cls g)) "u, "
+             (str (aprof/appgrantspec-flags g)) "u },\n")))))
+
+;; C string literal of an ASCII label (labels are validated printable ASCII without `\` or `"`).
+(def- c-label-lit ((s str)) -> str
+  (cat "\"" s "\""))
+
+;; Render CAP_FS_SEALED rows (space_id, type_bit, conf_cls, size, label_len, label, cid) from the AOSBS1 BootSealedSpec
+;; view; the CID is the canonical blob CID at the pinned 4096 B chunk size, as committed by AOSBS1.
+(def- render-fs-sealed-rows ((xs (list aprof/BootSealedSpec)) (acc str)) -> str
+  (if (null xs) acc
+    (let* ((b (car xs))
+           (cid (acert/os-cert-blob-cid-raw (aprof/bootsealedspec-payload b) 4096))
+           (raw (if (res/err-p cid) "" (res/ok-val cid))))
+      (render-fs-sealed-rows (cdr xs)
+        (cat acc "  { " (str (aprof/bootsealedspec-space-id b)) "u, " (str (aprof/bootsealedspec-type-bit b)) "u, "
+             (str (aprof/bootsealedspec-conf-cls b)) "u, " (str (len (aprof/bootsealedspec-payload b))) "ull, "
+             (str (len (aprof/bootsealedspec-label b))) "u, " (c-label-lit (aprof/bootsealedspec-label b)) ", {"
+             (c-hex-bytes raw 0 (len raw) (strbuf-new 256)) "} },\n")))))
+
+;; Canonical AOSP1 and AOSBS1 bytes (empty on a validation failure, which validate-all-policies already excludes).
+(def- canonical-aosp1 () -> str
+  (let ((r (acert/os-cert-aosp1-bytes (cap-aosp1-spaces) (cap-aosp1-grants))))
+    (if (res/err-p r) "" (res/ok-val r))))
+
+;; Canonical AOSBS1 boot-sealed manifest bytes at the pinned 4096 B chunk size.
+(def- canonical-aosbs1 () -> str
+  (let ((r (acert/os-cert-aosbs1-bytes (cap-aosp1-spaces) (cap-aosbs1-specs) 4096 4096)))
+    (if (res/err-p r) "" (res/ok-val r))))
+
+;; Generated canonical AOSP1/AOSBS1 bytes plus the immutable SpacePolicy, AppGrantSpec and BootSealedSpec views
+;; shared by the kernel and the Files service (both verify the views against the canonical bytes and the bytes
+;; against the certified digests).
+(def- render-fs-policy () -> str
+  (let ((sps (cap-aosp1-spaces))
+        (gs (cap-aosp1-grants))
+        (sealed (cap-aosbs1-specs)))
+    (cat (c-u8-array "CAP_AOSP1_BYTES" (canonical-aosp1))
+         (c-u8-array "CAP_AOSBS1_BYTES" (canonical-aosbs1))
+         "struct cap_fs_space_row {\n  uint32_t space_id;\n  uint32_t owner_dom;\n  uint32_t min_cls;\n"
+         "  uint64_t max_bytes;\n  uint64_t max_snap_bytes;\n  uint32_t max_objs;\n  uint32_t max_ckpt_bytes;\n};\n\n"
+         "static const struct cap_fs_space_row CAP_FS_SPACES[] = {\n" (render-fs-space-rows sps "") "};\n"
+         "#define CAP_FS_SPACES_LEN " (str (len sps)) "u\n\n"
+         "struct cap_fs_grant_row {\n  uint32_t dom_id;\n  uint32_t space_id;\n  uint8_t cap_kind;\n"
+         "  uint8_t op_mask;\n  uint16_t type_mask;\n  uint8_t sink_mask;\n  uint8_t meta_mask;\n  uint8_t max_cls;\n  uint8_t flags;\n};\n\n"
+         "static const struct cap_fs_grant_row CAP_FS_GRANTS[] = {\n" (render-fs-grant-rows gs "") "};\n"
+         "#define CAP_FS_GRANTS_LEN " (str (len gs)) "u\n\n"
+         "struct cap_fs_sealed_row {\n  uint32_t space_id;\n  uint32_t type_bit;\n  uint32_t conf_cls;\n  uint64_t size;\n"
+         "  uint32_t label_len;\n  const char *label;\n  uint8_t cid[32];\n};\n\n"
+         "static const struct cap_fs_sealed_row CAP_FS_SEALED[] = {\n" (render-fs-sealed-rows sealed "") "};\n"
+         "#define CAP_FS_SEALED_LEN " (str (len sealed)) "u\n\n")))
+
 ;; Render capstone_policy_tables.h with pinned keys, digests, peer MAC, and AOSI1 descriptor table.
 (def- render-policy-header ((d CapDigests) (anc CapAnchors)) -> str
   (let* ((rel (capanchors-rel anc))
@@ -1548,6 +1649,7 @@
       (render-net-grant-rows (nprof/netpolicy-grants p-net) (nprof/netpolicy-hostmap p-net) "")
       "};\n"
       "#define CAP_NET_GRANTS_LEN " (str (len (nprof/netpolicy-grants p-net))) "u\n\n"
+      (render-fs-policy)
       "#endif\n")))
 
 ;; Verify generated policy header agrees with cap-aosi1-policy and cap-domain-untrusted.

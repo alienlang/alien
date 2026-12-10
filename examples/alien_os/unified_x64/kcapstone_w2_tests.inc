@@ -207,7 +207,7 @@ static _Noreturn void w2_test_neg4_gpu(void) {
     if (capstone_display_quarantined()) test_fail("neg4_quar", 1);
 
     /* Verify pre-crash ARMED ticket is now cancelled -> files MINT fails AOS_EREVOKED. */
-    u64 f_va = U_HEAP + 100ull * PG;
+    u64 f_va = U_HEAP + 120ull * PG; /* above the Files working heap (U_HEAP + 16 .. 111 pages) */
     if (sys_mem_cap((unsigned)files_s, SYS_MEM_ALLOC_PAGES, f_va, 1) != 1) test_fail("neg4_fva", -1);
     struct cap32_mint_req mreq;
     memset(&mreq, 0, sizeof mreq);
@@ -469,13 +469,32 @@ static _Noreturn void w2_test_neg5_consent(void) {
     if ((g_space_epoch[2] & 1ull) == 0 || !g_space_needs_reconcile[2]) test_fail("neg5d_crash_odd", (i64)g_space_epoch[2]);
     if (sys_cap32_op(disp_s, CAP32_OP_TICKET_CREATE, d_va, 0) != AOS_EAGAIN) test_fail("neg5d_tc_rec", -1);
 
-    /* Respawn files (parked): SPACE_MUT_END(2) fails AOS_EPERM; SPACE_MUT_RECOVER(2) advances to fresh even epoch. */
-    unsigned files2_s = w1_spawn_parked(DOM_FILES, (int)init_s);
+    /* Files death latched the kernel store fence over all three Spaces. A parked replacement that never becomes ready
+     * cannot END (not the owner) and cannot even stage RECOVER before its recovery flush settles the device frontier;
+     * only the live replacement's verified recovery flush, replay and SYS_SVC_READY reopen every Space at a fresh even
+     * epoch. */
+    unsigned files_p = w1_spawn_parked(DOM_FILES, (int)init_s);
+    if (sys_cap32_op(files_p, CAP32_OP_SPACE_MUT_END, 2ull, 0) != AOS_EPERM) test_fail("neg5d_end_eperm", -1);
+    if (sys_cap32_op(files_p, CAP32_OP_SPACE_MUT_RECOVER, CAP32_SPACES_ALL, 0) != AOS_EAGAIN)
+        test_fail("neg5d_recover_unsettled", -1);
+    if ((g_space_epoch[2] & 1ull) == 0 || !g_space_needs_reconcile[2] || !g_afs_fence) test_fail("neg5d_partial_open", -1);
+    if (sys_cap32_op(disp_s, CAP32_OP_TICKET_CREATE, d_va, 0) != AOS_EAGAIN) test_fail("neg5d_tc_staged", -1);
+    srf = spin_lock_irqsave(&sched_lock);
+    cut1_end_locked(files_p, END_KILLED, -1);
+    spin_unlock_irqrestore(&sched_lock, srf);
+    test_start_smp_timer();
+    while (capstone_reaper_step()) {
+    }
+    if (spawn_from_snapshot(DOM_FILES, (int)init_s) < 0) test_fail("neg5d_files2", -1);
+    int files2_live = test_wait_svc_ready(DOM_FILES, 5000);
+    test_stop_smp_timer();
+    if (files2_live < 0) test_fail("neg5d_files2_rdy", -1);
+    unsigned files2_s = (unsigned)files2_live;
     u64 f2_va = U_HEAP + 112ull * PG;
     if (sys_mem_cap(files2_s, SYS_MEM_ALLOC_PAGES, f2_va, 1) != 1) test_fail("neg5d_f2va", -1);
-    if (sys_cap32_op(files2_s, CAP32_OP_SPACE_MUT_END, 2ull, 0) != AOS_EPERM) test_fail("neg5d_end_eperm", -1);
-    i64 ep_rec = sys_cap32_op(files2_s, CAP32_OP_SPACE_MUT_RECOVER, 2ull, 0);
-    if (ep_rec <= ep2 || (ep_rec & 1) != 0 || g_space_needs_reconcile[2]) test_fail("neg5d_recover", ep_rec);
+    i64 ep_rec = (i64)g_space_epoch[2];
+    if (ep_rec <= ep2 || (ep_rec & 1) != 0 || g_space_needs_reconcile[2] || g_afs_fence) test_fail("neg5d_recover", ep_rec);
+    if (sys_cap32_op(files2_s, CAP32_OP_SPACE_MUT_END, 2ull, 0) != AOS_EINVAL) test_fail("neg5d_end_even", -1);
 
     /* Pre-crash picker_space_epoch (ep2) fails AOS_ESTALE; fresh ep_rec succeeds! */
     treq.picker_space_epoch = (u64)ep2;

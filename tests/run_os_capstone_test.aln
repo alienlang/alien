@@ -5,7 +5,11 @@
 ;;; persistence controls, NEG-1 (17 variants), NEG-2 (2 variants), NEG-3 (anti-rollback, lock contention
 ;;; before & after rename, Dekker SYS_SVC_READY vs Cut-1 race), NEG-7D (IpcDesc32, ReplyTicket, quotas,
 ;;; multi-caller probe_caller, Cut-2 & revocation races), NEG-8 (blk_drv extent, Cut-2 retirement,
-;;; failed-quiescence quarantine, VMM stale/stall DEVICE_NEEDS_RESET), and strict VMM CLI guards.
+;;; failed-quiescence quarantine, VMM stale/stall DEVICE_NEEDS_RESET), strict VMM CLI guards, and the ring-3 AlienFS
+;;; storage service (MIR-verified storage leaves and linked cap_files.elf audit, write/delete/snapshots/pagination/rights,
+;;; D1 cut recovery, VMM 512 B volatile/durable sector-model cuts including recovery-time and ring-wrap cuts, natural
+;;; compaction, Section 2.2 kernel authority negatives, the paginated Display picker, cold-boot replay parity and
+;;; zero-write refusal of a corrupt log).
 
 (import sh :as sh)
 (import str :as s)
@@ -248,8 +252,21 @@
                      "examples/alien_os/unified_x64/test_capstone_leaves.aln") ""))
          (st2 (report (and (fx= (at r2 0) 0) (has-sub (at r2 1) "CAPSTONE-LEAVES-DIFF: passed=309 failed=0"))
                       "offline: test_capstone_leaves.aln (60/60 x64+a64 MIR + 309/309 differential)"
-                      (if (fx= (at r2 0) 0) "" (why r2)))))
-    (list st1 st2)))
+                      (if (fx= (at r2 0) 0) "" (why r2))))
+         (r3 (sh/exec-timeout 900 nil
+               (list "build/alien-run" "--lib-dir" "lib"
+                     "examples/alien_os/unified_x64/test_capstone_fs_leaves.aln") ""))
+         (o3 (at r3 1))
+         (a64-ok (or (has-sub o3 "AFS-LEAVES-DIFF[aarch64]: AFS-LEAVES-DIFF: passed=2499 failed=0")
+                     (has-sub o3 "[SKIP] AFS-LEAVES-DIFF[aarch64]")))
+         (st3 (report (and (fx= (at r3 0) 0) (has-sub o3 "AFS-LEAVES-A64-LAYOUT: far tbz (+32 KiB) rejected")
+                           (has-sub o3 "AFS-LEAVES-DIFF[x86-64]: AFS-LEAVES-DIFF: passed=2499 failed=0") a64-ok)
+                      "offline: test_capstone_fs_leaves.aln (24/24 x64+a64 strict MIR, far-tbz reject, 2499/2499 x2 ISA)"
+                      (if (fx= (at r3 0) 0) "" (why r3))))
+         (st4 (if (has-sub o3 "[SKIP] AFS-LEAVES-DIFF[aarch64]")
+                (skip "offline: AlienFS leaf AArch64 execution parity" "clang, ld.lld or qemu-aarch64 not found")
+                (report a64-ok "offline: AlienFS leaf AArch64 execution parity under qemu-aarch64" ""))))
+    (list st1 st2 st3 st4)))
 
 ;; ---- Phase 2: Positive Controls & Cold Reboot Persistence ----
 
@@ -294,10 +311,24 @@
          (mout (at rmir 1))
          (mir-ok (and (fx= (at rmir 0) 0)
                       (has-sub mout "MIR-GATE PASS x64=60/60 a64=60/60 isa=6/6 exports=66/66 parity=ok")
-                      (has-sub mout "CAPSTONE-GATE PASS capstone=60/60 parity=ok")))
-         (st2 (report mir-ok "build: --check-mir verifies legacy (60/60+6/6) AND Capstone (60/60 + wrapper parity)"
-                      (if mir-ok "" (why rmir)))))
-    (list st1 st1b st2)))
+                      (has-sub mout "CAPSTONE-GATE PASS capstone=60/60 parity=ok")
+                      (has-sub mout "CAPSTONE-FS-GATE PASS fs=24/24 x64+a64 strict-unpriv parity=ok")
+                      (has-sub mout "CAPSTONE-FS-LINK PASS cap_files.elf rx-bytes=24/24 sized=24/24 no-wx pages<=64 file<=256KiB")))
+         (st2 (report mir-ok
+                      "build: --check-mir verifies legacy (60/60+6/6), Capstone (60/60), AlienFS (24/24) AND linked cap_files.elf"
+                      (if mir-ok "" (why rmir))))
+         (afs-clean (and (fx> (len raw-elf) 0) (not (has-sub raw-elf "CAPSTONE_AFS")) (not (has-sub raw-elf "afs_cut_"))
+                         (not (has-sub raw-elf "afs_sec_")) (not (has-sub raw-elf "afs_auth_"))
+                         (not (has-sub raw-elf "unknown_afs_mode")) (not (has-sub syms "afs_test_"))
+                         (not (has-sub raw-elf "afs_resv_rtok")) (not (has-sub raw-elf "afs_fr_"))
+                         (not (has-sub raw-elf "afs_pc_")) (not (has-sub syms "afs_check_"))
+                         (not (has-sub syms "nb_test_set_tx_owner")) (not (has-sub syms "nb_test_consent_tx_cut1"))
+                         (not (has-sub syms "afs_kstate_"))
+                         (not (has-sub syms "g_test_files")) (not (has-sub syms "g_test_afs"))
+                         (not (has-sub syms "afs_cut_cycle"))))
+         (st3 (report afs-clean "build: release unified.elf has zero AlienFS test hooks, strings or symbols"
+                      (if afs-clean "" "found AlienFS test hook in unified.elf"))))
+    (list st1 st1b st2 st3)))
 
 ;; Read little-endian u64 from byte string `raw` at offset `off` (0 <= off, off+8 <= len).
 (def- rd-u64-le ((raw str) (off i64)) -> i64
@@ -1076,6 +1107,320 @@
                       (append (check-wave3-neg789 work w3-test-img neg-probe-img w3-neg9-img)
                               (check-wave3-cli work)))))))
 
+;; ---- Phase 8: Ring-3 AlienFS storage service ----
+
+;; Scratch directory for AlienFS guest images: tmpfs when available (device tickets keep their 500 ms deadline, so a
+;; slow host fdatasync must not masquerade as a device fault), else the suite workdir.
+(def- afs-dir ((work str)) -> str (!fs-ro !exec)
+  (let ((r (if (sh/dir-p "/dev/shm") (sh/exec-timeout 10 nil (list "mktemp" "-d" "/dev/shm/alien-afs-XXXXXX") "")
+             (vec 1 "" ""))))
+    (if (fx= (at r 0) 0) (s/trim (at r 1)) work)))
+
+;; Runs one AlienFS test mode on a fresh copy of `base` with `cpus` vCPUs (up to `tries` attempts; a host-load TLB
+;; shootdown timeout can quarantine a domain) and returns #(ok attempts stdout). Durability modes (cuts, sector model,
+;; compaction) also enable the VMM 512 B volatile/durable sector model.
+(def- afs-run ((work str) (base str) (img str) (mode str) (want str) (tries i64) (n i64) (cpus str)) -> (vec any)
+  (!fs !fs-ro !exec)
+  (let* ((flp (cat img ".floor"))
+         (_ (progn (rm-floor flp) (write-floor flp 1) (write-file img (read-file base))))
+         (durable (not (null (member mode '("afs_cut" "afs_compact" "afs_sector" "afs_sector2" "afs_pcut_a" "afs_pcut_b"
+                                              "afs_pcut_rec" "afs_pcut_verify")))))
+         (r (sh/exec-timeout 300 nil
+              (append (list (cat work "/kvm_unified") "--kernel" (cat work "/unified_test.elf") "--disk" img "--cpus" cpus
+                            "--timeout" "240" "--capstone" "--floor-file" flp "--capstone-test" mode)
+                      (if durable (list "--afs-sector-model") nil))
+              ""))
+         (ok (and (fx= (at r 0) 0) (has-sub (at r 1) want))))
+    (if (or ok (fx>= n tries)) (vec ok n (cat (at r 1) (at r 2)))
+      (afs-run work base img mode want tries (fx+ n 1) cpus))))
+
+;; The ops mode on four vCPUs (SMP), falling back to one vCPU only when every SMP attempt lost a domain to the
+;; host-load TLB shootdown quarantine; the report names the vCPU count that passed.
+(def- afs-run-ops ((work str) (base str) (img str)) -> (vec any) (!fs !fs-ro !exec)
+  (let ((r (afs-run work base img "afs_ops" "CAPSTONE_AFS_OPS_OK" 4 1 "4")))
+    (cond
+      ((at r 0) (vec t (cat "smp=4 attempts=" (str (at r 1))) (at r 2)))
+      ((not (has-sub (at r 2) " why=2 ")) r)
+      (t
+       (let ((r1 (afs-run work base img "afs_ops" "CAPSTONE_AFS_OPS_OK" 2 1 "1")))
+         (vec (at r1 0) (cat "smp=1 (4-vCPU attempts failed: "
+                             (s/trim (sub (at r 2) 0 (if (fx< 160 (len (at r 2))) 160 (len (at r 2))))) ")")
+              (at r1 2)))))))
+
+;; Host-side canonical mount of an image through unmodified lib os-fs-mount; returns #(rc stdout stderr).
+(def- afs-verify ((img str)) -> (vec any) (!fs-ro !exec)
+  (sh/exec-timeout 120 nil (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln" "--verify-fs-region"
+                                 img)
+                   ""))
+
+;; Highest-sequence AOSB of Region-3 mirror 0 as #(sb_seq ckpt_seq ring_head), or #(-1 -1 -1).
+(def- afs-sb ((raw str) (slot i64) (best (vec i64))) -> (vec i64)
+  (if (fx>= slot 8) best
+    (let ((off (fx+ 4202496 (fx* slot 512))))
+      (if (and (fx<= (fx+ off 100) (len raw)) (equal (sub raw off (fx+ off 4)) "AOSB")
+               (fx> (rd-u64-le raw (fx+ off 8)) (at best 0)))
+        (afs-sb raw (fx+ slot 1) (vec (rd-u64-le raw (fx+ off 8)) (rd-u64-le raw (fx+ off 24)) (rd-u64-le raw (fx+ off 48))))
+        (afs-sb raw (fx+ slot 1) best)))))
+
+;; Ops, rights, snapshots, pagination and the A/B reply check, then canonical host mount and cold-boot replay parity.
+(def- check-afs-ops ((work str) (dir str) (base str)) -> (list sym) (!io !fs !fs-ro !exec)
+  (let* ((img (cat dir "/afs_ops.img"))
+         (r (afs-run-ops work base img))
+         (st1 (report (at r 0) "afs: write/delete/snapshots/rights/A-B reply/>24 objs/seek pages (live KVM)"
+                      (if (at r 0) (at r 1) (at r 2))))
+         (objs (parse-kv-uint (at r 2) "objs"))
+         (rv (afs-verify img))
+         (sp3 (lines-matching (s/split-lines (at rv 1)) "space=3 " nil))
+         (ok-v (and (at r 0) (fx= (at rv 0) 0) (fx= (length sp3) objs) (fx> objs 24)
+                    (has-sub (at rv 1) "label=a.txt size=4004") (not (has-sub (at rv 1) "label=b.txt"))))
+         (st2 (report ok-v "afs: host lib os-fs-mount parity after writes, deletes and snapshots (canonical AOSLOG1)"
+                      (cat "objs=" (str objs) " lines=" (str (length sp3)))))
+         (rb (if (at r 0) (afs-run work img (cat dir "/afs_ops_rb.img") "afs_reboot" "CAPSTONE_AFS_REBOOT_OK checks=1" 3 1 "1")
+               (vec nil 0 "skipped")))
+         (st3 (report (at rb 0) "afs: cold-boot ring-3 replay of written, deleted and snapshot state"
+                      (if (at rb 0) "" (at rb 2)))))
+    (list st1 st2 st3)))
+
+;; D1 frontier cuts (Files killed between write and flush at every phase) and canonical compaction plus replay.
+(def- check-afs-cut-compact ((work str) (dir str) (base str)) -> (list sym) (!io !fs !fs-ro !exec)
+  (let* ((cimg (cat dir "/afs_cut.img"))
+         (rc (afs-run work base cimg "afs_cut" "CAPSTONE_AFS_CUT_OK cuts=12" 3 1 "1"))
+         (rvc (afs-verify cimg))
+         (st1 (report (and (at rc 0) (fx= (at rvc 0) 0))
+                      "afs: kill Files at 12 D1 frontiers, fence + recover, atomic visibility, canonical host mount"
+                      (if (at rc 0) (s/trim (at rvc 2)) (at rc 2))))
+         (kimg (cat dir "/afs_compact.img"))
+         (rk (afs-run work base kimg "afs_compact" "CAPSTONE_AFS_COMPACT_OK" 3 1 "1"))
+         (sb (afs-sb (read-file kimg) 0 (vec -1 -1 -1)))
+         (rvk (afs-verify kimg))
+         (ok-k (and (at rk 0) (fx> (at sb 1) 0) (fx> (at sb 2) 16384) (fx= (at rvk 0) 0)
+                    (has-sub (at rvk 1) "label=cmp.log size=600")))
+         (st2 (report ok-k "afs: natural compaction + sector cuts across the ring wrap, accepted by lib os-fs-mount"
+                      (cat "ckpt_seq=" (str (at sb 1)) " head=" (str (at sb 2)))))
+         (rb (if ok-k (afs-run work kimg (cat dir "/afs_compact_rb.img") "afs_reboot" "CAPSTONE_AFS_REBOOT_OK checks=1" 3 1 "1")
+               (vec nil 0 "skipped")))
+         (st3 (report (at rb 0) "afs: cold-boot ring-3 Checkpoint replay after compaction" (if (at rb 0) "" (at rb 2))))
+         (forged (if ok-k (afs-forge-hist-root (read-file kimg) 4202496 0) ""))
+         (fimg (cat dir "/afs_histroot.img"))
+         (_ (if (fx> (len forged) 0) (write-file fimg forged) nil))
+         (ok-h (and (fx> (len forged) 0) (afs-refused-twice work (cat work "/unified_test.elf") fimg)))
+         (st4 (report ok-h "afs: Checkpoint snapshot of an old generation carrying the live prev_root -> mount refused, zero writes over two boots"
+                      (if (fx> (len forged) 0) "" "no Checkpoint record of snapshot base"))))
+    (list st1 st2 st3 st4)))
+
+;; VMM 512 B sector-model cuts: all 256 durable subsets at one D1 frontier (the unflushed mirror-0 AOSB block), five
+;; representative masks at each of the other 11 D1 frontiers and cuts of the recovering generation during mirror
+;; repair, each followed by a canonical host mount of the surviving image.
+(def- check-afs-sector ((work str) (dir str) (base str)) -> (list sym) (!io !fs !fs-ro !exec)
+  (let* ((i1 (cat dir "/afs_sector.img"))
+         (r1 (afs-run work base i1 "afs_sector" "CAPSTONE_AFS_SECTOR_OK subsets=256" 3 1 "1"))
+         (v1 (afs-verify i1))
+         (st1 (report (and (at r1 0) (fx= (at v1 0) 0))
+                      "afs: 256/256 durable 512 B sector subsets at one D1 frontier (unflushed mirror-0 AOSB block), all-or-nothing + host mount"
+                      (if (at r1 0) (s/trim (at v1 2)) (at r1 2))))
+         (i2 (cat dir "/afs_sector2.img"))
+         (r2 (afs-run work base i2 "afs_sector2" "CAPSTONE_AFS_SECTOR2_OK" 3 1 "1"))
+         (v2 (afs-verify i2))
+         (st2 (report (and (at r2 0) (fx= (at v2 0) 0) (not (has-sub (at r2 2) "recovery_cuts=0")))
+                      "afs: 5 representative sector subsets at each of the 11 other D1 frontiers + cuts during Row-2/Row-3 repair"
+                      (if (at r2 0) (s/trim (at v2 2)) (at r2 2)))))
+    (list st1 st2)))
+
+;; Durable-only power cuts across three separate VM boots of one image: the first boot cuts power at a D1 frontier and
+;; restarts blk_drv on the torn mirror, the second cuts the recovering Files inside its mirror repair, the third
+;; recovers with a fresh frontier; returns #(ok detail) with the all-or-nothing content the scenario must keep.
+(def- afs-pcut ((work str) (dir str) (base str) (stage1 str) (want str)) -> (vec any) (!fs !fs-ro !exec)
+  (let* ((i1 (cat dir "/" stage1 ".img"))
+         (r1 (afs-run work base i1 stage1 "CAPSTONE_AFS_PCUT1_OK" 2 1 "1"))
+         (i2 (cat dir "/" stage1 "_rec.img"))
+         (r2 (if (at r1 0) (afs-run work i1 i2 "afs_pcut_rec" "CAPSTONE_AFS_PCUT2_OK repair_cut=1" 2 1 "1")
+               (vec nil 0 (at r1 2))))
+         (i3 (cat dir "/" stage1 "_ver.img"))
+         (r3 (if (at r2 0) (afs-run work i2 i3 "afs_pcut_verify" (cat "CAPSTONE_AFS_PCUT_OK content=" want) 2 1 "1")
+               (vec nil 0 (at r2 2))))
+         (rv (if (at r3 0) (afs-verify i3) (vec 1 "" "")))
+         (ok (and (at r3 0) (fx= (at rv 0) 0) (has-sub (at rv 1) "label=pcut2.log"))))
+    (vec ok (if ok (cat stage1 " content=" want) (cat (at r3 2) (at rv 2))))))
+
+;; Section 4 restart gates on real power cuts: mirror 0 zeroed (old content survives through mirror 1) and mirror 1
+;; torn after mirror 0 committed (new content survives), each with a driver restart on the torn mirror, a second cut
+;; during repair and a durable-only third boot accepted by lib os-fs-mount.
+(def- check-afs-pcut ((work str) (dir str) (base str)) -> (list sym) (!io !fs !fs-ro !exec)
+  (let ((ra (afs-pcut work dir base "afs_pcut_a" "old"))
+        (rb (afs-pcut work dir base "afs_pcut_b" "new")))
+    (list (report (at ra 0) "afs: power cut with mirror 0 zeroed -> blk_drv restart + cold boot on it, repair cut, durable-only reboot"
+                  (at ra 1))
+          (report (at rb 0) "afs: power cut tearing mirror 1 after mirror 0 commits -> repair cut, durable-only reboot keeps new"
+                  (at rb 1)))))
+
+;; Live Display picker walk over the > 1-page afs_picker image inside the real Wave-2 consent flow: a Space-2 epoch
+;; change at the first continuation page must make Display discard its partial view, restart and still mint the
+;; consent handle (up to `tries` boots on a loaded host).
+(def- afs-picker-live ((work str) (pbase str) (img str) (tries i64)) -> (vec any) (!fs !fs-ro !exec)
+  (let* ((flp (cat img ".floor"))
+         (_ (progn (rm-floor flp) (write-floor flp 1) (write-file img (read-file pbase))))
+         (r (sh/exec-timeout 120 nil
+              (list (cat work "/kvm_unified") "--kernel" (cat work "/unified_test.elf") "--disk" img "--cpus" "4"
+                    "--timeout" "60" "--capstone" "--floor-file" flp "--capstone-test" "afs_picker_live"
+                    "--input-event" "1:18:1" "--input-event" "1:18:0" "--input-event" "1:15:1" "--input-event" "1:15:0"
+                    "--input-event" "1:28:1" "--input-event" "1:28:0" "--input-delay-ms" "450")
+              ""))
+         (reqs (parse-kv-uint (at r 1) "reqs"))
+         (ok (and (fx= (at r 0) 0) (has-sub (at r 1) "CAPSTONE_W2_OK handle=") (has-sub (at r 1) "epoch_moved=1")
+                  (fx>= reqs 4))))
+    (if (or ok (fx<= tries 1)) (vec ok (if ok (cat "reqs=" (str reqs)) (s/trim (at r 1))))
+      (afs-picker-live work pbase img (fx- tries 1)))))
+
+;; Section 2.2 kernel authority negatives, the Display picker over an on-disk Space-2 set larger than one page and the
+;; live Display walker restarting on a dependency change inside the real consent flow.
+(def- check-afs-auth-picker ((work str) (dir str) (base str)) -> (list sym) (!io !fs !fs-ro !exec)
+  (let* ((ra (afs-run work base (cat dir "/afs_auth.img") "afs_auth" "CAPSTONE_AFS_AUTH_OK gate=20 matrix=42" 3 1 "1"))
+         (st1 (report (at ra 0) (cat "afs: one-vCPU authority negatives: delivery gate / PLAN-BEGIN-END-RECOVER matrix with kernel device"
+                                     " evidence / token-bound device gate / pinned-opcode receive / Cut-1 serialization /"
+                                     " backpressure / fold / write-down / provenance race / egress freeze / receive recheck /"
+                                     " lost ack / sequential delivery vs egress / driver replacement / failed recovery flush /"
+                                     " frontier")
+                      (if (at ra 0) "" (at ra 2))))
+         (rsmp (afs-run work base (cat dir "/afs_cut1_smp.img") "afs_cut1_smp" "CAPSTONE_AFS_CUT1_SMP_OK create=1 mint=1 step_c=1 recv=1 tx_post=1 ncpu=2" 3 1 "2"))
+         (st1b (report (at rsmp 0) "afs: two-vCPU SMP deterministic Cut-1 handshake vs create/mint/Step-C/recv-upt_map & NIC TX post (zero leak)"
+                       (if (at rsmp 0) "" (at rsmp 2))))
+         (pbase (cat dir "/afs_picker_base.img"))
+         (rp (pack-disk-w2-kern work (cat work "/unified_test.elf") pbase 2 "afs_picker"))
+         (rk (if (fx= (at rp 0) 0) (afs-run work pbase (cat dir "/afs_picker.img") "afs_picker" "CAPSTONE_AFS_PICKER_OK objs=70" 3 1 "1")
+               (vec nil 0 (why rp))))
+         (st2 (report (at rk 0) "afs: Display picker 24 B seek pages over a > 1-page Space-2 set (legacy 8 B -> ERR_SIZE)"
+                      (if (at rk 0) "" (at rk 2))))
+         (rl (if (fx= (at rp 0) 0) (afs-picker-live work pbase (cat dir "/afs_picker_live.img") 3) (vec nil (why rp))))
+         (st3 (report (at rl 0) "afs: live Display walker restarts on a Space-2 change between pages, consent still minted"
+                      (at rl 1))))
+    (list st1 st1b st2 st3)))
+
+;; A corrupt committed log frame makes the release Files refuse the mount with zero Region-3 writes over two boots.
+(def- check-afs-corrupt ((work str) (dir str)) -> sym (!io !fs !fs-ro !exec)
+  (let* ((img (cat dir "/afs_corrupt.img"))
+         (flp (cat dir "/afs_corrupt.floor"))
+         (rp (pack-disk work img 2 "normal")))
+    (if (not (fx= (at rp 0) 0)) (report nil "afs: corrupt-log zero-write refusal (pack)" (why rp))
+      (let* ((raw (read-file img))
+             (pos (fx+ 4202496 18560))
+             (bad (cat (sub raw 0 pos) (bytes-byte (fxxor (byte raw pos) 1)) (sub raw (fx+ pos 1) (len raw))))
+             (_ (write-file img bad))
+             (r3a (sub bad 4202496 (len bad)))
+             (_ (progn (rm-floor flp) (write-floor flp 1)))
+             (b1 (run-vmm work img flp nil))
+             (r3b (sub (read-file img) 4202496 (len bad)))
+             (b2 (run-vmm work img flp nil))
+             (r3c (sub (read-file img) 4202496 (len bad)))
+             (ok (and (not (fx= (at b1 0) 0)) (not (fx= (at b2 0) 0)) (has-sub (at b1 1) "CAPSTONE_INIT_FAIL")
+                      (equal r3a r3b) (equal r3a r3c))))
+        (report ok "afs: corrupt committed log frame -> mount refused, zero Region-3 writes over two boots"
+                (if ok "" (cat (why b1) " / unchanged=" (if (and (equal r3a r3b) (equal r3a r3c)) "1" "0"))))))))
+
+;; Region-3 offset of the canonical 6:SNAP_OP create frame naming the 2 B snapshot `nm`, or -1.
+(def- afs-snap-frame ((raw str) (nm str) (from i64)) -> i64
+  (let ((i (string-find raw (cat (bytes-byte 2) (bytes-byte 0) nm) from)))
+    (cond
+      ((fx< i 0) -1)
+      ((and (fx>= i 85) (equal (sub raw (fx- i 85) (fx- i 79)) (cat "AOSL" (bytes-byte 1) (bytes-byte 6)))
+            (fx= (byte raw (fx- i 57)) 1))
+       (fx- i 85))
+      (t (afs-snap-frame raw nm (fx+ i 1))))))
+
+;; Renames the 6:SNAP_OP create of snapshot `old` to `new` (same length) and reseals its CRC32C trailer, so only the
+;; replay validation of the name can reject it; returns the patched image or "" when no such frame exists.
+(def- afs-rename-snap ((raw str) (old str) (new str)) -> str
+  (let ((f (afs-snap-frame raw old 4202496)))
+    (if (fx< f 0) ""
+      (let* ((pl (get-u32-le raw (fx+ f 24)))
+             (p1 (cat (sub raw 0 (fx+ f 87)) new (sub raw (fx+ f 89) (len raw))))
+             (e (fx+ f (fx+ 28 pl))))
+        (cat (sub p1 0 e) (u32-le (bytes-crc32c p1 f (fx+ 28 pl))) (sub p1 (fx+ e 4) (len p1)))))))
+
+;; Region-3 offset of the canonical AOSLOG1 frame header whose frame covers byte `pos` (scanning down from `k`), or -1.
+(def- afs-frame-at ((raw str) (pos i64) (k i64)) -> i64
+  (cond
+    ((fx< k 4202496) -1)
+    ((and (equal (sub raw k (fx+ k 5)) (cat "AOSL" (bytes-byte 1)))
+          (fx< pos (fx+ k (fx+ 28 (get-u32-le raw (fx+ k 24))))))
+     k)
+    (t (afs-frame-at raw pos (fx- k 1)))))
+
+;; Offset of the Space-3 header of a Checkpoint body inside frame bytes [lo, hi): u64 sid 3, u16 name length, the
+;; name, then the header whose chunk size at +9 is 4096; returns the header offset or -1.
+(def- afs-ckpt-sp3-hdr ((raw str) (q i64) (hi i64)) -> i64
+  (if (fx>= q hi) -1
+    (let ((nl (fx+ (byte raw (fx+ q 8)) (fxshl (byte raw (fx+ q 9)) 8))))
+      (if (and (fx= (rd-u64-le raw q) 3) (fx<= nl 63) (fx= (get-u32-le raw (fx+ q (fx+ 19 nl))) 4096))
+        (fx+ q (fx+ 10 nl))
+        (afs-ckpt-sp3-hdr raw (fx+ q 1) hi)))))
+
+;; Rewrites every Checkpoint copy of snapshot 1 `base` (taken many generations before the live one) so its retained
+;; root is the live Space's prev_root, resealing each frame's CRC32C: canonical in every byte the decoder checks, so
+;; only the historical-root rule can reject it. Returns the patched image or "" when no such record exists.
+(def- afs-forge-hist-root ((raw str) (from i64) (hits i64)) -> str
+  (let ((i (string-find raw (cat (u32-le 2) (u32-le 0) (bytes-byte 4) (bytes-byte 0) "base") from)))
+    (if (fx< i 0) (if (fx> hits 0) raw "")
+      (let* ((f (afs-frame-at raw i i))
+             (pl (if (fx< f 0) 0 (get-u32-le raw (fx+ f 24))))
+             (h (if (and (fx>= f 0) (fx= (byte raw (fx+ f 5)) 4)) (afs-ckpt-sp3-hdr raw (fx+ f 28) i) -1)))
+        (if (fx< h 0) (afs-forge-hist-root raw (fx+ i 1) hits)
+          (let* ((p1 (cat (sub raw 0 (fx+ i 22)) (sub raw (fx+ h 63) (fx+ h 95)) (sub raw (fx+ i 54) (len raw))))
+                 (e (fx+ f (fx+ 28 pl))))
+            (afs-forge-hist-root (cat (sub p1 0 e) (u32-le (bytes-crc32c p1 f (fx+ 28 pl))) (sub p1 (fx+ e 4) (len p1)))
+                                 (fx+ i 1) (fx+ hits 1))))))))
+
+;; Boots kernel `kern` (the one the image was packed for) twice on `img` and requires Files to refuse the mount both
+;; times with zero Region-3 writes.
+(def- afs-refused-twice ((work str) (kern str) (img str)) -> bool (!fs !fs-ro !exec)
+  (let* ((flp (cat img ".floor"))
+         (r3a (sub (read-file img) 4202496 8388608))
+         (_ (progn (rm-floor flp) (write-floor flp 1)))
+         (b1 (run-vmm-kern work kern img flp nil))
+         (r3b (sub (read-file img) 4202496 8388608))
+         (b2 (run-vmm-kern work kern img flp nil))
+         (r3c (sub (read-file img) 4202496 8388608)))
+    (and (not (fx= (at b1 0) 0)) (not (fx= (at b2 0) 0)) (has-sub (at b1 1) "CAPSTONE_INIT_FAIL") (equal r3a r3b)
+         (equal r3a r3c))))
+
+;; Replay validation negatives on crafted canonical logs: a snapshot create whose name duplicates a live snapshot, a
+;; snapshot name that is not UTF-8 and a Space-3 label of 64 B (above the 1..63 B profile) each refuse the mount with
+;; zero Region-3 writes over two boots, exactly like the RPC and checkpoint paths would.
+(def- check-afs-replay-neg ((work str) (dir str) (ops-img str)) -> (list sym) (!io !fs !fs-ro !exec)
+  (let* ((raw (if (sh/file-p ops-img) (read-file ops-img) ""))
+         (dup (afs-rename-snap raw "s5" "s1"))
+         (bad (afs-rename-snap raw "s5" (cat (bytes-byte 255) "5")))
+         (di (cat dir "/afs_snapdup.img"))
+         (bi (cat dir "/afs_snapbad.img"))
+         (li (cat dir "/afs_longlabel.img"))
+         (_ (progn (write-file di dup) (write-file bi bad)))
+         (tk (cat work "/unified_test.elf"))
+         (ok-d (and (fx> (len dup) 0) (afs-refused-twice work tk di)))
+         (ok-b (and (fx> (len bad) 0) (afs-refused-twice work tk bi)))
+         (rp (pack-disk work li 2 "afs_longlabel"))
+         (ok-l (and (fx= (at rp 0) 0) (afs-refused-twice work (cat work "/unified.elf") li))))
+    (list (report ok-d "afs: replayed snapshot create duplicating a live name -> mount refused, zero writes over two boots"
+                  (if (fx> (len dup) 0) "" "no 6:SNAP_OP frame for s5"))
+          (report ok-b "afs: replayed snapshot name that is not UTF-8 -> mount refused, zero writes over two boots" "")
+          (report ok-l "afs: replayed 64 B Space-3 label (profile is 1..63 B) -> mount refused, zero writes over two boots"
+                  (if (fx= (at rp 0) 0) "" (why rp))))))
+
+;; Packs the Wave-2 test image (init, blk_drv, files, display, alien-pic) and runs every AlienFS live check.
+(def- check-afs ((work str)) -> (list sym) (!io !fs !fs-ro !exec)
+  (let* ((dir (afs-dir work))
+         (base (cat dir "/afs_base.img"))
+         (rp (pack-disk-w2-kern work (cat work "/unified_test.elf") base 2 "normal")))
+    (if (not (fx= (at rp 0) 0))
+      (list (report nil "afs: pack AlienFS Wave-2 test image" (why rp)))
+      (let ((st (append (check-afs-ops work dir base)
+                        (append (check-afs-cut-compact work dir base)
+                                (append (check-afs-sector work dir base)
+                                        (append (check-afs-pcut work dir base)
+                                                (append (check-afs-auth-picker work dir base)
+                                                        (append (check-afs-replay-neg work dir (cat dir "/afs_ops.img"))
+                                                                (list (check-afs-corrupt work dir))))))))))
+        (if (not (equal dir work)) (sh/exec-timeout 20 nil (list "rm" "-rf" dir) ""))
+        st))))
+
 ;; Parse optional positional WORKDIR from argv (ignoring --require-kvm).
 (def- parse-workdir ((args (list str))) -> str
   (cond
@@ -1116,7 +1461,8 @@
                                                           (append (check-neg8 work test-img)
                                                                   (append (check-cli work)
                                                                           (append (check-wave2 work)
-                                                                                  (check-wave3 work)))))))))))))))
+                                                                                  (append (check-wave3 work)
+                                                                                          (check-afs work))))))))))))))))
 
 ;; CLI entrypoint for Wave-1 Capstone adversarial test suite.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
@@ -1138,7 +1484,10 @@
          (sh/exec-timeout 10 nil (list "mkdir" "-p" user-work) "")
          (summarize (append st-pre (append st-off (run-kvm-suite user-work))) req-kvm)))
       (t
-       (let* ((rt (sh/exec-timeout 10 nil (list "mktemp" "-d" "/tmp/alien-os-capstone-XXXXXX") ""))
+       (let* ((rt (sh/exec-timeout 10 nil
+                    (list "mktemp" "-d" (if (sh/dir-p "/dev/shm") "/dev/shm/alien-os-capstone-XXXXXX"
+                                          "/tmp/alien-os-capstone-XXXXXX"))
+                    ""))
               (work (s/trim (at rt 1)))
               (res (summarize (append st-pre (append st-off (run-kvm-suite work))) req-kvm)))
          (progn

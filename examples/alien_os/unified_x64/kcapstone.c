@@ -65,6 +65,46 @@ static int g_test_svc_ready_post_store_kill_slot = -1;
 static int g_test_revoke_before_step3 = -1;
 static int g_test_spawn_parked = 0;
 static int g_test_spawn_cut1_kill_slot = -1;
+static u32 g_test_files_cut_flush; /* AlienFS test-only: kill Files at its Nth OP_BLK_FLUSH submission */
+static u32 g_test_files_fail_flush; /* AlienFS test-only: refuse Files' Nth OP_BLK_FLUSH submission (failed flush) */
+static u32 g_test_files_cut_mask;   /* AlienFS test-only: 0x100 | durable-sector mask applied by the VMM at the cut */
+static int g_test_afs_bump_writer;  /* AlienFS test-only: raise the writer's class high-water mark inside BEGIN */
+static int g_test_afs_expire_after_end; /* AlienFS test-only: expire the mutation ticket right after END binds it */
+static int g_test_afs_picker_bump;      /* AlienFS test-only: 1 = move the Space-2 epoch at Display's 2nd picker page */
+static u32 g_test_afs_picker_reqs;     /* AlienFS test-only: Display picker requests seen */
+static volatile int g_test_afs_cut1_pause;   /* AlienFS test-only: 2-vCPU Cut-1 vs publication race barrier */
+static volatile int g_test_afs_cut1_entered; /* AlienFS test-only: incremented inside the publication pause window */
+static volatile int g_test_afs_cut1_slot = -1; /* AlienFS test-only: Files slot released on vCPU 1 once entered */
+static volatile int g_test_recv_ser_slot = -1; /* AlienFS test-only: Files slot kicked while sched_lock is held */
+static u32 g_test_recv_held_bits;              /* AlienFS test-only: gate/map/fold sched_lock & unhalted witness */
+static volatile u64 g_test_sched_lock_seq;     /* AlienFS test-only: monotonic sched_lock release counter */
+static u64 g_test_recv_seq_gate, g_test_recv_seq_map, g_test_recv_seq_fold;
+static inline void test_spin_unlock(volatile u32 *l) {
+    if (l == &sched_lock) __atomic_add_fetch(&g_test_sched_lock_seq, 1, __ATOMIC_RELAXED);
+    spin_unlock(l);
+}
+static inline void test_spin_unlock_irqrestore(volatile u32 *l, u64 rf) {
+    if (l == &sched_lock) __atomic_add_fetch(&g_test_sched_lock_seq, 1, __ATOMIC_RELAXED);
+    spin_unlock_irqrestore(l, rf);
+}
+#define spin_unlock(l) test_spin_unlock(l)
+#define spin_unlock_irqrestore(l, rf) test_spin_unlock_irqrestore((l), (rf))
+void afs_test_cut1_pause_wait(void) {
+    if (!__atomic_load_n(&g_test_afs_cut1_pause, __ATOMIC_ACQUIRE)) return;
+    __atomic_add_fetch(&g_test_afs_cut1_entered, 1, __ATOMIC_SEQ_CST);
+    int slot = __atomic_exchange_n(&g_test_afs_cut1_slot, -1, __ATOMIC_SEQ_CST);
+    if (slot >= 0) {
+        u64 srf = spin_lock_irqsave(&sched_lock);
+        u64 *ctx = (u64 *)(st + ST_DOM((unsigned)slot) + D_CTX);
+        ctx[F_RIP] = 0x401f0000ull; /* hardware #PF on sibling vCPU -> Cut-1 */
+        __atomic_store_n((u32 *)(st + ST_DOM((unsigned)slot) + D_STATE), DS_RUNNABLE, __ATOMIC_SEQ_CST);
+        spin_unlock_irqrestore(&sched_lock, srf);
+        for (unsigned k = 1; k < ncpu; ++k) kick_cpu(k);
+    }
+    u64 pt0 = rdtsc();
+    while (__atomic_load_n(&g_test_afs_cut1_pause, __ATOMIC_ACQUIRE) && rdtsc() - pt0 < 2000ull * tsc_khz)
+        __asm__ volatile("pause" ::: "memory");
+}
 static int g_test_spawn_saw_dying_before_inval = 0;
 static volatile int g_b3_pf_watch_slot = -1;
 static volatile u64 g_b3_pf_start_ns = 0;
@@ -145,6 +185,30 @@ static int mem_eq(const u8 *a, const u8 *b, u64 n) {
 
 int cap_mem_eq(const u8 *a, const u8 *b, u64 n) { return mem_eq(a, b, n); }
 
+#define CAP_SHOOT_TIMEOUT_NS 1000000000ull /* acknowledged-shootdown deadline (wall clock, survives vCPU preemption) */
+
+/* Acknowledged TLB shootdown of `va` on the sibling CPUs in `mask` (no spinlock held by the caller). Interrupts stay
+ * enabled while shoot_lock is contended and while the acknowledgements are awaited, so two CPUs shooting at once
+ * always acknowledge each other; the wait is bounded by a wall-clock deadline rather than a poll count, so a sibling
+ * vCPU preempted by the host is not mistaken for a stuck one. Returns >= 0 when every target acknowledged, else -1. */
+i64 cap_tlb_shoot_sync(u32 mask, u64 va) {
+    u64 rfl;
+    __asm__ volatile("pushfq; pop %0" : "=r"(rfl));
+    __asm__ volatile("sti" ::: "memory");
+    spin_lock(&shoot_lock);
+    i64 seq = tlb_shoot(mbox, MBOX_LEN, LAPIC, LAPIC_LEN, (i64)mask, (i64)va);
+    i64 tw = -1;
+    if (seq >= 0) {
+        u64 deadline = clock_ns() + CAP_SHOOT_TIMEOUT_NS;
+        do {
+            tw = tlb_wait(mbox, MBOX_LEN, (i64)mask, seq, 200000);
+        } while (tw < 0 && clock_ns() < deadline);
+    }
+    spin_unlock(&shoot_lock);
+    if (!(rfl & 0x200ull)) __asm__ volatile("cli" ::: "memory");
+    return tw;
+}
+
 static int mem_lt(const u8 *a, const u8 *b, u64 n) {
     for (u64 i = 0; i < n; ++i) {
         if (a[i] < b[i]) return 1;
@@ -197,8 +261,12 @@ static int find_live_slot_by_dom_id(u32 dom_id) {
 }
 int cap_find_live_slot_by_dom_id(u32 dom_id) { return find_live_slot_by_dom_id(dom_id); }
 
+#include "kcapstone_afs.inc"
+
 void cap_merge_prov_locked(unsigned slot, u32 hwm, u32 fhwm, u32 sinks) {
     if (slot >= ST_ND) return;
+    if (!afs_is_v21_tpm_mode() && afs_writer_frozen_locked((int)slot, &doms[slot], hwm, fhwm, sinks & 63u))
+        g_afs_resv.prov_broken = 1;
     if (hwm > doms[slot].dom_hwm) doms[slot].dom_hwm = hwm;
     if (fhwm > doms[slot].dom_fhwm) doms[slot].dom_fhwm = fhwm;
     doms[slot].dom_sinks_ceil &= (sinks & 63u);
@@ -414,11 +482,16 @@ static u32 svc_ep_slot_for(u32 dep_dom_id) {
     return 0;
 }
 
+/* In V1 AlienFS mode, a replacement driver is never rebound to a live Files generation: the driver death latched the
+ * store fence and revoked that generation's authority, so only a replacement Files (minted at spawn) reaches the new
+ * driver. In V2.1 TPM mode, preserve the existing rebind for DOM_FILES. */
 static void rebind_files_blk_cap_locked(unsigned blk_slot) {
-    int fs = find_live_slot_by_dom_id(DOM_FILES);
-    if (fs >= 0) {
-        cap_mint(caps_of((unsigned)fs), CAPS_DOM, objs, OBJS_LEN,
-                 (i64)(CAP_EP_BLK_DRV | ((u64)OBJ_DOM(blk_slot) << 32)), AOS_R_SEND);
+    if (afs_is_v21_tpm_mode()) {
+        int fs = find_live_slot_by_dom_id(DOM_FILES);
+        if (fs >= 0) {
+            cap_mint(caps_of((unsigned)fs), CAPS_DOM, objs, OBJS_LEN,
+                     (i64)(CAP_EP_BLK_DRV | ((u64)OBJ_DOM(blk_slot) << 32)), AOS_R_SEND);
+        }
     }
     int ps = find_live_slot_by_dom_id(DOM_PROBE);
     if (ps >= 0) {
@@ -764,7 +837,9 @@ static i64 spawn_from_snapshot(u32 dom_id, int parent_slot) {
 static u64 ticket_ttl_ns(u32 dst_dom_id, u16 opcode) {
     if (dst_dom_id == DOM_DISPLAY && opcode == OP_UI_POLL_GESTURE) return 1000000000ull;
     if (dst_dom_id == DOM_DISPLAY && opcode == OP_UI_CONSENT_REQ) return 5000000000ull;
-    if (dst_dom_id == DOM_FILES && (opcode == OP_FS_CREATE || opcode == 0x0107u)) return 2000000000ull;
+    if (dst_dom_id == DOM_FILES && (opcode == OP_FS_CREATE || opcode == OP_FS_WRITE ||
+                                    (opcode >= OP_FS_DELETE && opcode <= OP_FS_SNAP_DELETE)))
+        return 2000000000ull;
     if (dst_dom_id == DOM_KERNEL && (opcode == OP_NET_UDP_DIAL_SEND || opcode == OP_NET_CONSENT_UDP_SEND))
         return 2000000000ull;
     return 500000000ull;
@@ -801,10 +876,15 @@ void capstone_timer_tick(void) {
     for (unsigned i = 0; i < REPLY_TICKET_CAP; ++i) {
         struct reply_ticket *t = &g_tickets[i];
         if (t->state == TICKET_LIVE && now > t->expires_ns) {
+            if (!afs_is_v21_tpm_mode()) afs_ticket_expired_framelocked(t);
             t->state = TICKET_EXPIRED_PENDING;
             t->err_code = (u8)CAP_ERR_DEV_TIMEOUT;
             int rs = find_live_slot_by_dom_id(t->req_dom_id);
             if (rs >= 0 && doms[rs].dom_gen == t->req_dom_gen) wake_slot_under_framelock((unsigned)rs);
+        } else if (t->state == TICKET_ORPHAN && now > t->expires_ns) {
+            t->state = TICKET_FREE; /* no completion: the drain is unprovable until a driver reset */
+            g_ticket_slot_ep[i]++;
+            g_afs_frontier_poison = 1;
         }
     }
     spin_unlock_irqrestore(&frame_lock, rf);
@@ -846,6 +926,7 @@ static void cut1_end_locked(unsigned d, int why, int code) {
     if (((const struct boot_info_cap *)(uintptr_t)G_BOOT_INFO)->flags & G_BOOT_INFO_FLAG_TPM)
         kkeystore_on_dom_cut1(doms[d].dom_id, doms[d].dom_gen);
     invalidate_dependents_bfs(doms[d].dom_id);
+    if (!afs_is_v21_tpm_mode()) afs_cut1_halt(d, doms[d].dom_id);
     __atomic_add_fetch(&g_svc_inval_epoch, 1, __ATOMIC_SEQ_CST);
     const struct cap_svc_desc *sd = find_svc_desc(doms[d].dom_id);
     if (!sd || sd->crit || why != END_EXIT || code != 0) {
@@ -943,11 +1024,14 @@ int capstone_reaper_step(void) {
     doms[slot].ipc_closed = 1;
     for (unsigned i = 0; i < REPLY_TICKET_CAP; ++i) {
         struct reply_ticket *t = &g_tickets[i];
-        if (t->state != TICKET_FREE && t->req_dom_id == dying_id && t->req_dom_gen == dying_gen) {
+        if (t->state != TICKET_FREE && t->state != TICKET_ORPHAN && t->req_dom_id == dying_id &&
+            t->req_dom_gen == dying_gen) {
+            if (afs_reap_ticket_framelocked(t, dying_id)) continue;
             t->state = TICKET_FREE;
             g_ticket_slot_ep[i]++;
         }
     }
+    if (is_blk_drv && !afs_is_v21_tpm_mode()) afs_blk_reset_framelocked(dying_gen);
     if (is_blk_drv) capstone_blk_close_locked(dying_gen);
     if (is_nic_drv) netbroker_nic_close_locked(dying_gen);
     spin_unlock_irqrestore(&frame_lock, rf);
@@ -978,17 +1062,10 @@ int capstone_reaper_step(void) {
 
     /* TLB shootdown across sibling CPUs with interrupts enabled around tlb_wait. */
     if (quiesced && ncpu > 1) {
-        u64 rf_irq;
-        __asm__ volatile("pushfq; pop %0" : "=r"(rf_irq));
         unsigned c0 = cpu_id();
         int prev_tmr = __atomic_exchange_n(&percpu[c0].timer_on, 0, __ATOMIC_ACQ_REL);
-        __asm__ volatile("sti" ::: "memory");
         u32 mask = ((1u << ncpu) - 1u) & ~(1u << c0);
-        spin_lock(&shoot_lock);
-        i64 seq = tlb_shoot(mbox, MBOX_LEN, LAPIC, LAPIC_LEN, (i64)mask, (i64)U_LO);
-        i64 tw = seq >= 0 ? tlb_wait(mbox, MBOX_LEN, (i64)mask, seq, 50000000) : -1;
-        spin_unlock(&shoot_lock);
-        if (!(rf_irq & 0x200ull)) __asm__ volatile("cli" ::: "memory");
+        i64 tw = cap_tlb_shoot_sync(mask, U_LO);
         __atomic_store_n(&percpu[c0].timer_on, prev_tmr, __ATOMIC_RELEASE);
         if (tw < 0) {
             print("CAPSTONE_TLB_WAIT_TIMEOUT tlb_wait\n");
@@ -998,6 +1075,15 @@ int capstone_reaper_step(void) {
 
     if (!quiesced) {
         doms[slot].quarantined = 1;
+        if (!afs_is_v21_tpm_mode() && (dying_id == DOM_FILES || is_blk_drv)) {
+            u64 qrf = spin_lock_irqsave(&frame_lock);
+            u64 qprf = spin_lock_irqsave(&permit_lock);
+            int fs = find_live_slot_by_dom_id(DOM_FILES);
+            afs_fence_latch_locked(dying_id == DOM_FILES ? dying_gen : (fs >= 0 ? doms[fs].dom_gen : 0));
+            afs_cut1_latched_locked(slot);
+            spin_unlock_irqrestore(&permit_lock, qprf);
+            spin_unlock_irqrestore(&frame_lock, qrf);
+        }
         if (is_nic_drv) netbroker_nic_cut2_post(slot, dying_gen, 0);
         if (is_blk_drv) {
             int reset_ok = (capstone_blk_reset_sync(500) == 0);
@@ -1021,6 +1107,7 @@ int capstone_reaper_step(void) {
     /* Cut 2 Step 2: LifecycleLock -> fpu_scrub -> PermitLock authoritative re-clear & obj_revoke_all. */
     spin_lock(&lifecycle_lock);
     fpu_scrub(slot);
+    u64 s2rf = spin_lock_irqsave(&frame_lock); /* the store-fence latch below needs frame_lock -> permit_lock */
     u64 prf = spin_lock_irqsave(&permit_lock);
     invalidate_dependents_bfs(dying_id);
     obj_revoke_all(objs, OBJS_LEN, OBJ_DOM(slot));
@@ -1056,15 +1143,26 @@ int capstone_reaper_step(void) {
             tk->cancelled = 1;
         }
     }
-    if (dying_id == DOM_FILES) {
-        for (unsigned sid = 1; sid <= 3; ++sid) {
-            if ((g_space_epoch[sid] & 1ull) == 1ull && g_space_mut_owner_gen[sid] == dying_gen) {
-                g_space_needs_reconcile[sid] = 1;
-                g_space_mut_owner_gen[sid] = 0;
+    if (afs_is_v21_tpm_mode()) {
+        if (dying_id == DOM_FILES) {
+            for (unsigned sid = 1; sid <= 3; ++sid) {
+                if ((g_space_epoch[sid] & 1ull) == 1ull && g_space_mut_owner_gen[sid] == dying_gen) {
+                    g_space_needs_reconcile[sid] = 1;
+                    g_space_mut_owner_gen[sid] = 0;
+                }
             }
         }
+    } else {
+        /* Files death fences all three Spaces; a driver death revokes the live Files generation's store authority. */
+        if (dying_id == DOM_FILES) afs_fence_latch_locked(dying_gen);
+        if (is_blk_drv) {
+            int fs = find_live_slot_by_dom_id(DOM_FILES);
+            afs_fence_latch_locked(fs >= 0 ? doms[fs].dom_gen : 0);
+        }
+        if (dying_id == DOM_FILES || is_blk_drv) afs_cut1_latched_locked(slot);
     }
     spin_unlock_irqrestore(&permit_lock, prf);
+    spin_unlock_irqrestore(&frame_lock, s2rf);
 
     /* Cut 2 Step 3: HW driver reset / display emergency overlay takeover & callee ticket fault expiry. */
     int dma_reset_acked = 0;
@@ -1119,6 +1217,8 @@ int capstone_reaper_step(void) {
                 u32 sid = g32(ring, off + 8ull);
                 u64 sgen = g64(ring, off + 16ull);
                 if (stv == 1u && ((msg >> 62) & 1ull) == 0ull && sid == dying_id && sgen == dying_gen) {
+                    if (!afs_is_v21_tpm_mode())
+                        afs_unread_request_retired_framelocked(dying_id, dying_gen, g64(ring, off + 24ull));
                     /* Retire this ring entry & clear its move-slot index BEFORE dropping frame_lock
                      * so no subsequent batch can steal a live sender's reused move slot! */
                     u8 mk = ring[off + 14ull];
@@ -1336,14 +1436,20 @@ static i64 sys_svc_ready(unsigned d, u64 obs_va, u64 store_gen) {
     if (doms[d].dom_id == DOM_FILES && store_gen == 0) return AOS_EINVAL;
     if (doms[d].dom_id != DOM_FILES && store_gen != 0) return AOS_EINVAL;
     struct svc_ready_obs obs;
+    u8 root3[32]; /* Files (V1): the mounted Space-3 root, declared right after the observation block */
     memset(&obs, 0, sizeof obs);
+    memset(root3, 0, sizeof root3);
+    int need_root3 = (doms[d].dom_id == DOM_FILES && !afs_is_v21_tpm_mode());
     if (obs_va != 0) {
-        if (obs_va < U_HEAP || obs_va >= U_HEAP_END || sizeof obs > U_HEAP_END - obs_va) return AOS_EINVAL;
+        u64 need_len = sizeof obs + (need_root3 ? sizeof root3 : 0);
+        if (obs_va < U_HEAP || obs_va >= U_HEAP_END || need_len > U_HEAP_END - obs_va) return AOS_EINVAL;
         if (!dom_copy_from_user(d, &obs, obs_va, sizeof obs)) return AOS_EFAULT;
+        if (need_root3 && !dom_copy_from_user(d, root3, obs_va + sizeof obs, sizeof root3)) return AOS_EFAULT;
     }
     if (obs.dep_count != sd->dep_count) return AOS_EINVAL;
 
     spin_lock(&lifecycle_lock);
+    u64 frf = spin_lock_irqsave(&frame_lock); /* Files' final readiness transition reads the AlienFS store state */
     u64 prf = spin_lock_irqsave(&permit_lock);
     u64 ep0 = __atomic_load_n(&g_svc_inval_epoch, __ATOMIC_SEQ_CST);
 
@@ -1359,6 +1465,7 @@ static i64 sys_svc_ready(unsigned d, u64 obs_va, u64 store_gen) {
     if (ok && !transitive_deps_ready(doms[d].dom_id, 0)) ok = 0;
     if (!ok) {
         spin_unlock_irqrestore(&permit_lock, prf);
+        spin_unlock_irqrestore(&frame_lock, frf);
         spin_unlock(&lifecycle_lock);
         return AOS_ESTALE;
     }
@@ -1400,9 +1507,11 @@ static i64 sys_svc_ready(unsigned d, u64 obs_va, u64 store_gen) {
             post_ok = 0;
     }
     if (post_ok && !transitive_deps_ready(doms[d].dom_id, 0)) post_ok = 0;
+    if (post_ok && doms[d].dom_id == DOM_FILES && !afs_ready_commit_locked(d, store_gen, root3)) post_ok = 0;
     if (!post_ok) {
         __atomic_store_n(&doms[d].svc_ready, 0, __ATOMIC_SEQ_CST);
         spin_unlock_irqrestore(&permit_lock, prf);
+        spin_unlock_irqrestore(&frame_lock, frf);
         spin_unlock(&lifecycle_lock);
         return AOS_ESTALE;
     }
@@ -1416,6 +1525,7 @@ static i64 sys_svc_ready(unsigned d, u64 obs_va, u64 store_gen) {
         __atomic_compare_exchange_n(&g_health_state, &exp_h, HEALTH_LIVE, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
     }
     spin_unlock_irqrestore(&permit_lock, prf);
+    spin_unlock_irqrestore(&frame_lock, frf);
     spin_unlock(&lifecycle_lock);
     return (i64)rver;
 }
@@ -1423,6 +1533,7 @@ static i64 sys_svc_ready(unsigned d, u64 obs_va, u64 store_gen) {
 /* ---- Certified 3-Step SYS_IPC_SEND_MOVE & SYS_IPC_RECV/WAIT ---- */
 static void sys_ipc_send_cap(unsigned d, u64 *f) {
     u64 cap = f[F_RDI], msg = f[F_RSI], va = f[F_RDX], rtok = f[F_R10];
+    u64 afs_desc_word = (doms[d].dom_id == DOM_FILES && !afs_is_v21_tpm_mode()) ? f[F_R8] : 0; /* Files reply policy descriptor */
     f[F_RDX] = 0;
     if (msg & (1ull << 63)) {
         f[F_RAX] = (u64)AOS_EINVAL;
@@ -1482,6 +1593,20 @@ static void sys_ipc_send_cap(unsigned d, u64 *f) {
         u64 now = clock_ns();
         for (unsigned i = 0; i < REPLY_TICKET_CAP; ++i) {
             struct reply_ticket *t = &g_tickets[i];
+            if (t->state == TICKET_ORPHAN && t->reply_tok == rtok && t->dst_dom_id == doms[d].dom_id &&
+                t->dst_dom_gen == doms[d].dom_gen) {
+                /* Drained completion of a dead Files generation: retired once, never data, and only on the kernel's
+                 * own evidence that the request never reached the device or that its used-ring completion was
+                 * observed; a driver reply alone never drains an issued request. */
+                int drained = !t->afs_dev_issued || t->afs_dev_done != 0;
+                if (drained) {
+                    t->state = TICKET_FREE;
+                    g_ticket_slot_ep[i]++;
+                }
+                spin_unlock_irqrestore(&frame_lock, rf);
+                f[F_RAX] = (u64)(drained ? AOS_EREVOKED : AOS_EAGAIN);
+                return;
+            }
             if (t->state == TICKET_LIVE && t->reply_tok == rtok) {
                 if (now > t->expires_ns || t->dst_dom_id != doms[d].dom_id || t->dst_dom_gen != doms[d].dom_gen) {
                     spin_unlock_irqrestore(&frame_lock, rf);
@@ -1490,7 +1615,12 @@ static void sys_ipc_send_cap(unsigned d, u64 *f) {
                 }
                 t_idx = (int)i;
                 if (t->req_dom_id == DOM_KERNEL) {
+                    i64 kg = doms[d].dom_id == DOM_FILES ? afs_kernel_reply_gate_locked(d, msg) : 0;
                     spin_unlock_irqrestore(&frame_lock, rf);
+                    if (kg != 0) {
+                        f[F_RAX] = (u64)kg; /* fenced or unready Files: no broker fetch success */
+                        return;
+                    }
                     netbroker_handle_reply_from_files(d, f, msg, va, rtok, t_idx);
                     return;
                 }
@@ -1511,6 +1641,12 @@ static void sys_ipc_send_cap(unsigned d, u64 *f) {
         }
     } else {
         dst_gen = doms[dst_slot].dom_gen;
+        i64 ag = afs_request_gate_locked(d, &doms[dst_slot], opcode, va, 0);
+        if (ag != 0) {
+            spin_unlock_irqrestore(&frame_lock, rf);
+            f[F_RAX] = (u64)ag;
+            return;
+        }
         /* Check per-requester ReplyTicket quota headroom (<= 8 counting LIVE + EXPIRED_PENDING). */
         unsigned occ = 0;
         for (unsigned i = 0; i < REPLY_TICKET_SHARED; ++i) {
@@ -1576,14 +1712,7 @@ static void sys_ipc_send_cap(unsigned d, u64 *f) {
         if (ncpu > 1) {
             u32 mask = __atomic_load_n(&doms[d].loaded_cpu_mask, __ATOMIC_ACQUIRE) & ((1u << ncpu) - 1u) & ~(1u << cpu_id());
             if (mask != 0) {
-                u64 rf_irq;
-                __asm__ volatile("pushfq; pop %0" : "=r"(rf_irq));
-                __asm__ volatile("sti" ::: "memory");
-                spin_lock(&shoot_lock);
-                i64 seq = tlb_shoot(mbox, MBOX_LEN, LAPIC, LAPIC_LEN, (i64)mask, (i64)va);
-                i64 tw = seq >= 0 ? tlb_wait(mbox, MBOX_LEN, (i64)mask, seq, 50000000) : -1;
-                spin_unlock(&shoot_lock);
-                if (!(rf_irq & 0x200ull)) __asm__ volatile("cli" ::: "memory");
+                i64 tw = cap_tlb_shoot_sync(mask, va);
                 if (tw < 0) {
                     print("CAPSTONE_TLB_WAIT_TIMEOUT tlb_wait\n");
                     rf = spin_lock_irqsave(&frame_lock);
@@ -1693,6 +1822,18 @@ static void sys_ipc_send_cap(unsigned d, u64 *f) {
             err = AOS_EPERM;
     }
 
+    struct afs_fold afs_fo;
+    memset(&afs_fo, 0, sizeof afs_fo);
+    if (err == 0)
+        err = is_reply ? afs_reply_gate_locked(d, dst_slot, dst, &g_tickets[t_idx], msg, afs_desc_word, moved_pa, &afs_fo)
+                       : afs_request_gate_locked(d, dst, opcode, va, 1);
+    if (err == 0 && !afs_is_v21_tpm_mode() && dst->dom_id != DOM_FILES && capstone_afs_writer_reserved_locked(d))
+        err = AOS_EAGAIN; /* the reserved writer's egress is frozen until SPACE_MUT_END */
+    int carries_hint = afs_is_v21_tpm_mode() ? 1 : !(is_reply && doms[d].dom_id == DOM_FILES && dst->dom_id != DOM_BLK_DRV);
+    if (err == 0 && !afs_is_v21_tpm_mode() && carries_hint &&
+        afs_writer_frozen_locked(dst_slot, dst, doms[d].dom_hwm & 7u, doms[d].dom_fhwm & 7u, 63u))
+        err = AOS_EAGAIN; /* reserved writer's provenance is frozen until SPACE_MUT_END */
+
     u64 out_tok = is_reply ? rtok : 0;
     int alloc_ti = -1;
     if (err == 0 && !is_reply) {
@@ -1746,17 +1887,26 @@ static void sys_ipc_send_cap(unsigned d, u64 *f) {
         nt->slot_ep = ++g_ticket_slot_ep[alloc_ti];
         nt->expires_ns = exp_ns;
         nt->lease_exp_ms = exp_ms;
+        afs_ticket_admit_locked(nt, d, dst, moved_pa, msg, opcode);
+    } else if (afs_fo.queue) {
+        g_tickets[t_idx].state = TICKET_QUEUED; /* rechecked when the caller receives it */
     } else {
         g_tickets[t_idx].state = TICKET_FREE;
         g_ticket_slot_ep[t_idx]++;
     }
+    afs_commit_locked(is_reply && afs_fo.queue ? &g_tickets[t_idx] : 0, &afs_fo);
 
     u8 desc[32];
     memset(desc, 0, sizeof desc);
     p64(desc, 0, msg);
     p32(desc, 8, doms[d].dom_id);
     desc[14] = move_k >= 0 ? (u8)(move_k + 1) : 0;
-    desc[15] = (u8)((doms[d].dom_hwm & 7u) | ((doms[d].dom_fhwm & 7u) << 3));
+    /* A Files reply to a client in V1 mode carries only the kernel-checked object-policy fold above, never Files' own
+     * accumulated class hint (which aggregates every client and would taint unrelated callers). */
+    if (carries_hint) {
+        desc[15] = (u8)((doms[d].dom_hwm & 7u) | ((doms[d].dom_fhwm & 7u) << 3));
+        cap_merge_prov_locked((unsigned)dst_slot, doms[d].dom_hwm & 7u, doms[d].dom_fhwm & 7u, 63u);
+    }
     p64(desc, 16, doms[d].dom_gen);
     p64(desc, 24, out_tok);
 
@@ -1787,11 +1937,47 @@ static int ipc_wait_transition_sched_locked(unsigned d) {
     return 1;
 }
 
+/* Discards a dequeued reply the receive-time AlienFS recheck refused (prov_lock + frame_lock held on entry, both
+ * released here): its page is never mapped (scrubbed and freed) and the caller gets the kernel-synthesized page-less
+ * completion `syn`. */
+static int afs_recv_discard(unsigned d, u64 *f, const u8 *out, u64 rf, u64 syn) {
+    u8 mk = out[14];
+    u64 pa = 0, rtok = g64(out, 24);
+    if (mk >= 1 && mk <= 16) {
+        unsigned k = (unsigned)(mk - 1);
+        pa = doms[d].move_pa[k];
+        doms[d].move_pa[k] = 0;
+        doms[d].move_slot_state[k] = MOVE_SLOT_FREE;
+        doms[d].move_slots &= ~(1u << k);
+        if (pa >= G_POOL && pa < G_POOL + G_POOL_FRAMES * PG && frame_owner[(pa - G_POOL) / PG] == d + 1) {
+            frame_owner[(pa - G_POOL) / PG] = KERNEL_RECLAIM;
+            __atomic_sub_fetch(&doms[d].pages, 1, __ATOMIC_RELAXED);
+        } else {
+            pa = 0;
+        }
+    }
+    spin_unlock_irqrestore(&frame_lock, rf);
+    spin_unlock(&prov_lock);
+    if (pa) {
+        memset(pa_ptr(pa), 0, PG);
+        rf = spin_lock_irqsave(&frame_lock);
+        frame_free_locked(pa);
+        spin_unlock_irqrestore(&frame_lock, rf);
+    }
+    f[F_RAX] = syn;
+    f[F_RDX] = ((u64)DOM_KERNEL << 32) | (rtok & 0xffffu);
+    f[F_R10] = rtok;
+    f[F_R8] = 0;
+    f[F_R9] = 0;
+    return 0;
+}
+
 static int sys_ipc_recv_cap(unsigned d, unsigned c, u64 *f, int wait) {
     if (cap_obj_permit(d, f[F_RDI], AOS_R_RECV) != OBJ_DOM(d)) {
         f[F_RAX] = (u64)AOS_EPERM;
         return 0;
     }
+    spin_lock(&prov_lock);
     u64 rf = spin_lock_irqsave(&frame_lock);
     /* 1. Check retained TICKET_EXPIRED_PENDING FIRST (even when ring32 is full!). */
     for (unsigned i = 0; i < REPLY_TICKET_CAP; ++i) {
@@ -1803,15 +1989,10 @@ static int sys_ipc_recv_cap(unsigned d, unsigned c, u64 *f, int wait) {
                           ((u64)(OUTCOME_ISSUED_INDETERMINATE << 1) << 32) | ((u64)(t->req_tag & 0x3fffu) << 48);
             t->state = TICKET_FREE;
             g_ticket_slot_ep[i]++;
+            if (snap_t.req_prov_pending != 0 && dom_is_live_slot(d) && doms[d].dom_gen == snap_t.req_dom_gen)
+                cap_merge_ticket_pending_prov_locked(d, &snap_t);
             spin_unlock_irqrestore(&frame_lock, rf);
-            if (snap_t.req_prov_pending != 0) {
-                spin_lock(&prov_lock);
-                rf = spin_lock_irqsave(&frame_lock);
-                if (dom_is_live_slot(d) && doms[d].dom_gen == snap_t.req_dom_gen)
-                    cap_merge_ticket_pending_prov_locked(d, &snap_t);
-                spin_unlock_irqrestore(&frame_lock, rf);
-                spin_unlock(&prov_lock);
-            }
+            spin_unlock(&prov_lock);
             f[F_RAX] = syn_msg;
             f[F_RDX] = ((u64)DOM_KERNEL << 32) | (rtok & 0xffffu);
             f[F_R10] = rtok;
@@ -1821,19 +2002,56 @@ static int sys_ipc_recv_cap(unsigned d, unsigned c, u64 *f, int wait) {
         }
     }
 
-    /* 2. Dequeue next LIVE IpcDesc32, skipping RETIRED entries. */
+    /* 2. Dequeue next LIVE IpcDesc32, skipping RETIRED entries (final Cut-1 halt check, page map, and provenance
+     * fold are atomic under prov_lock -> frame_lock -> sched_lock so concurrent NetBroker egress never observes
+     * pre-delivery provenance after mapping AND Cut 1 can never halt Files between validation and upt_map). */
     u8 out[32];
     if (ipc_take32(doms[d].ring32, 528, out, 32) == 0) {
         u8 mk = out[14];
         u64 move_va = 0;
         u64 pa = 0;
+        int fold_ti = -1;
+#ifdef CAPSTONE_W1_TESTS
+        if ((g64(out, 0) & IPC_MSG_IS_REPLY) && g32(out, 8) == DOM_FILES) afs_test_cut1_pause_wait();
+#endif
+        u64 srf = spin_lock_irqsave(&sched_lock);
+        u64 syn = afs_recv_gate_prov_framelocked(d, out, &fold_ti);
+        if (syn != 0) {
+            spin_unlock_irqrestore(&sched_lock, srf);
+            return afs_recv_discard(d, f, out, rf, syn);
+        }
+#ifdef CAPSTONE_W1_TESTS
+        if (fold_ti >= 0) {
+            int rslot = __atomic_exchange_n(&g_test_recv_ser_slot, -1, __ATOMIC_SEQ_CST);
+            if (rslot >= 0) {
+                /* Release Files on sibling vCPU while sched_lock is still held: Cut 1 cannot interleave until
+                 * sched_lock is released after upt_map + afs_recv_fold_prov_framelocked. */
+                u64 *ctx = (u64 *)(st + ST_DOM((unsigned)rslot) + D_CTX);
+                ctx[F_RIP] = 0x401f0000ull;
+                __atomic_store_n((u32 *)(st + ST_DOM((unsigned)rslot) + D_STATE), DS_RUNNABLE, __ATOMIC_SEQ_CST);
+                for (unsigned k = 1; k < ncpu; ++k) kick_cpu(k);
+            }
+        }
+#endif
         if (mk >= 1 && mk <= 16) {
             unsigned k = (unsigned)(mk - 1);
             pa = doms[d].move_pa[k];
             doms[d].move_pa[k] = 0;
             if (pa) {
                 move_va = U_MOVE + (u64)k * PG;
+                AFS_HELD(sched_lock);
+#ifdef CAPSTONE_W1_TESTS
+                if (fold_ti >= 0) {
+                    if (__atomic_load_n(&sched_lock, __ATOMIC_RELAXED)) g_test_recv_held_bits |= 2u;
+                    if (!capstone_afs_halted_schedlocked()) g_test_recv_held_bits |= 8u;
+                    g_test_recv_seq_map = __atomic_load_n(&g_test_sched_lock_seq, __ATOMIC_RELAXED);
+                }
+#endif
                 if (upt_map(dom_pt(d), PG, (i64)move_va, (i64)pa, 1) != 0) {
+                    if (fold_ti >= 0) { /* never delivered: no fold, the queued ticket retires */
+                        g_tickets[fold_ti].state = TICKET_FREE;
+                        g_ticket_slot_ep[fold_ti]++;
+                    }
                     doms[d].move_slot_state[k] = MOVE_SLOT_FREE;
                     doms[d].move_slots &= ~(1u << k);
                     if (pa >= G_POOL && pa < G_POOL + G_POOL_FRAMES * PG &&
@@ -1843,7 +2061,9 @@ static int sys_ipc_recv_cap(unsigned d, unsigned c, u64 *f, int wait) {
                     } else {
                         pa = 0;
                     }
+                    spin_unlock_irqrestore(&sched_lock, srf);
                     spin_unlock_irqrestore(&frame_lock, rf);
+                    spin_unlock(&prov_lock);
                     if (pa) {
                         memset(pa_ptr(pa), 0, PG);
                         rf = spin_lock_irqsave(&frame_lock);
@@ -1860,14 +2080,9 @@ static int sys_ipc_recv_cap(unsigned d, unsigned c, u64 *f, int wait) {
                 doms[d].move_slots &= ~(1u << k);
             }
         }
-        u32 s_hwm = out[15] & 7u;
-        u32 s_fhwm = (out[15] >> 3) & 7u;
+        if (fold_ti >= 0) afs_recv_fold_prov_framelocked(d, fold_ti, g64(out, 24));
+        spin_unlock_irqrestore(&sched_lock, srf);
         spin_unlock_irqrestore(&frame_lock, rf);
-
-        /* Merge sender provenance before returning to user space. */
-        spin_lock(&prov_lock);
-        if (s_hwm > doms[d].dom_hwm) doms[d].dom_hwm = s_hwm;
-        if (s_fhwm > doms[d].dom_fhwm) doms[d].dom_fhwm = s_fhwm;
         spin_unlock(&prov_lock);
 
         u64 rtok = g64(out, 24);
@@ -1881,6 +2096,7 @@ static int sys_ipc_recv_cap(unsigned d, unsigned c, u64 *f, int wait) {
 
     if (!wait) {
         spin_unlock_irqrestore(&frame_lock, rf);
+        spin_unlock(&prov_lock);
         f[F_RAX] = (u64)AOS_EAGAIN;
         return 0;
     }
@@ -1891,6 +2107,7 @@ static int sys_ipc_recv_cap(unsigned d, unsigned c, u64 *f, int wait) {
     resched_locked(f, c);
     spin_unlock_irqrestore(&sched_lock, srf);
     spin_unlock_irqrestore(&frame_lock, rf);
+    spin_unlock(&prov_lock);
     stop_if_idle_now(c);
     return 1;
 }
@@ -2035,7 +2252,7 @@ static i64 sys_blk_io_cap(unsigned d, u64 *f) {
         g_blk_inflight_r3_lba = rel_lba;
         g_blk_inflight_r3_phys = G_DMA_R3_BOUNCE;
         spin_unlock_irqrestore(&frame_lock, rf);
-        i64 rc = capstone_blk_io(d, doms[d].dom_gen, op, arg, G_DMA_R3_BOUNCE);
+        i64 rc = capstone_blk_io(d, doms[d].dom_gen, op, arg, G_DMA_R3_BOUNCE, f[F_R8]);
         if (rc != 0) {
             rf = spin_lock_irqsave(&frame_lock);
             if (g_blk_inflight_r3_write) {
@@ -2053,7 +2270,7 @@ static i64 sys_blk_io_cap(unsigned d, u64 *f) {
         u64 rf = spin_lock_irqsave(&frame_lock);
         g_blk_inflight_r3_flush = 1;
         spin_unlock_irqrestore(&frame_lock, rf);
-        i64 rc = capstone_blk_io(d, doms[d].dom_gen, op, arg, phys);
+        i64 rc = capstone_blk_io(d, doms[d].dom_gen, op, arg, phys, f[F_R8]);
         if (rc != 0) {
             rf = spin_lock_irqsave(&frame_lock);
             g_blk_inflight_r3_flush = 0;
@@ -2073,7 +2290,7 @@ static i64 sys_blk_io_cap(unsigned d, u64 *f) {
         }
         spin_unlock_irqrestore(&frame_lock, rf);
     }
-    i64 rc = capstone_blk_io(d, doms[d].dom_gen, op, arg, phys);
+    i64 rc = capstone_blk_io(d, doms[d].dom_gen, op, arg, phys, f[F_R8]); /* R8: the Files request token served */
     if (armed_probe && rc != 0) {
         u64 rf = spin_lock_irqsave(&frame_lock);
         if (g_blk_probe_dom_slot == (int)d && g_blk_probe_dom_gen == doms[d].dom_gen) {
@@ -2204,7 +2421,10 @@ static i64 sys_cap32_op(unsigned d, u64 op, u64 arg, u64 aux) {
         if (req.expiry_ms <= confirm_ms || req.expiry_ms > confirm_ms + 5000ull) return AOS_EINVAL;
 
         u64 prf = spin_lock_irqsave(&permit_lock);
-        if ((g_space_epoch[req.space_id] & 1ull) != 0 || g_space_needs_reconcile[req.space_id]) {
+        /* The store halt joins the Space epochs at this final gate, serialized with Cut 1 (sched_lock) while
+         * permit_lock is held through publication, so a Files / blk_drv death closes it at the same boundary. */
+        if ((g_space_epoch[req.space_id] & 1ull) != 0 || g_space_needs_reconcile[req.space_id] ||
+            capstone_afs_halt_serialized()) {
             spin_unlock_irqrestore(&permit_lock, prf);
             return AOS_EAGAIN;
         }
@@ -2239,6 +2459,16 @@ static i64 sys_cap32_op(unsigned d, u64 op, u64 arg, u64 aux) {
             spin_unlock_irqrestore(&permit_lock, prf);
             return AOS_ENOMEM;
         }
+#ifdef CAPSTONE_W1_TESTS
+        afs_test_cut1_pause_wait();
+#endif
+        /* Hold sched_lock across the Cut-1 halt check and ticket publication (permit_lock -> sched_lock). */
+        u64 srf = spin_lock_irqsave(&sched_lock);
+        if (capstone_afs_halted_schedlocked()) {
+            spin_unlock_irqrestore(&sched_lock, srf);
+            spin_unlock_irqrestore(&permit_lock, prf);
+            return AOS_EAGAIN;
+        }
         struct consent_ticket *tk = &g_consent_tickets[free_i];
         memset(tk, 0, sizeof *tk);
         tk->state = CTICKET_ARMED;
@@ -2265,6 +2495,7 @@ static i64 sys_cap32_op(unsigned d, u64 op, u64 arg, u64 aux) {
         tk->ev_m_gen = req.ev_m_gen;
         memcpy(tk->photo_cid, req.photo_cid, 32);
         u64 tid = tk->ticket_id;
+        spin_unlock_irqrestore(&sched_lock, srf);
         spin_unlock_irqrestore(&permit_lock, prf);
         return (i64)tid;
     }
@@ -2277,7 +2508,10 @@ static i64 sys_cap32_op(unsigned d, u64 op, u64 arg, u64 aux) {
         if (req.space_id < 1 || req.space_id > 3 || req.ticket_id == 0) return AOS_EINVAL;
 
         u64 prf = spin_lock_irqsave(&permit_lock);
-        if ((g_space_epoch[req.space_id] & 1ull) != 0 || g_space_needs_reconcile[req.space_id]) {
+        /* The store halt joins the Space epochs at this final gate, serialized with Cut 1 (sched_lock) while
+         * permit_lock is held through publication, so a Files / blk_drv death closes it at the same boundary. */
+        if ((g_space_epoch[req.space_id] & 1ull) != 0 || g_space_needs_reconcile[req.space_id] ||
+            capstone_afs_halt_serialized()) {
             spin_unlock_irqrestore(&permit_lock, prf);
             return AOS_EAGAIN;
         }
@@ -2391,10 +2625,21 @@ static i64 sys_cap32_op(unsigned d, u64 op, u64 arg, u64 aux) {
             spin_unlock_irqrestore(&permit_lock, prf);
             return AOS_ESTALE;
         }
+#ifdef CAPSTONE_W1_TESTS
+        afs_test_cut1_pause_wait();
+#endif
+        /* Hold sched_lock across the Cut-1 halt check and final Cap32 mint publication (permit_lock -> sched_lock). */
+        u64 srf = spin_lock_irqsave(&sched_lock);
+        if (capstone_afs_halted_schedlocked()) {
+            spin_unlock_irqrestore(&sched_lock, srf);
+            spin_unlock_irqrestore(&permit_lock, prf);
+            return AOS_EAGAIN;
+        }
         i64 h = cap32_mint(g_cap32_tbl, CAP32_LEN, objs, OBJS_LEN,
                            (i64)((u64)free_slot | ((u64)OBJ_CONSENT << 32)),
                            (i64)((u64)AOS_R_USE | ((u64)(CAP32_FLAG_LIVE | CAP32_FLAG_ONESHOT) << 32)));
         if (h < 0) {
+            spin_unlock_irqrestore(&sched_lock, srf);
             spin_unlock_irqrestore(&permit_lock, prf);
             return AOS_ENOMEM;
         }
@@ -2416,6 +2661,7 @@ static i64 sys_cap32_op(unsigned d, u64 op, u64 arg, u64 aux) {
         cb->dest_port = tk->dest_port;
         cb->proto = tk->proto;
         memcpy(cb->photo_cid, tk->photo_cid, 32);
+        spin_unlock_irqrestore(&sched_lock, srf);
         spin_unlock_irqrestore(&permit_lock, prf);
         return h;
     }
@@ -2456,9 +2702,15 @@ static i64 sys_cap32_op(unsigned d, u64 op, u64 arg, u64 aux) {
         return dom_copy_to_user(d, arg, &snap, sizeof snap) ? 0 : AOS_EFAULT;
     }
 
-    if (op >= CAP32_OP_SPACE_MUT_BEGIN && op <= CAP32_OP_SNAPSHOT_SPACE_EPOCH) {
+    if (op == CAP32_OP_STORE_FENCE) return caller_id == DOM_FILES ? afs_store_fence_op(d) : AOS_EPERM;
+
+    if (op == CAP32_OP_TICKET_PROV) return caller_id == DOM_FILES ? afs_ticket_prov(d, arg, aux) : AOS_EPERM;
+    if (op == CAP32_OP_POLICY_INFO) return caller_id == DOM_FILES ? afs_policy_info(d, arg) : AOS_EPERM;
+
+    if ((op >= CAP32_OP_SPACE_MUT_BEGIN && op <= CAP32_OP_SNAPSHOT_SPACE_EPOCH) || op == CAP32_OP_SPACE_MUT_PLAN) {
         if (caller_id != DOM_FILES) return AOS_EPERM;
-        if (arg < 1 || arg > 3) return AOS_EINVAL;
+        if (!afs_is_v21_tpm_mode()) return afs_space_op(d, op, arg, aux);
+        if (op == CAP32_OP_SPACE_MUT_PLAN || arg < 1 || arg > 3) return AOS_EINVAL;
         u64 sid = arg;
         u64 prf = spin_lock_irqsave(&permit_lock);
         i64 ret = AOS_EINVAL;
@@ -2646,7 +2898,43 @@ int capstone_syscall_dispatch(unsigned d, unsigned c, u64 *f) {
         sw = 1;
         break;
     }
-    case SYS_IPC_SEND_MOVE: sys_ipc_send_cap(d, f); break;
+    case SYS_IPC_SEND_MOVE:
+#ifdef CAPSTONE_W1_TESTS
+        /* AlienFS cut model: kill only Files between a completed block write and its flush submission. */
+        if (g_test_files_cut_flush && doms[d].dom_id == DOM_FILES && f[F_RDI] == CAP_EP_BLK_DRV &&
+            (u16)(f[F_RSI] & 0xffffu) == OP_BLK_FLUSH && --g_test_files_cut_flush == 0) {
+            /* Volatile/durable sector model: only the masked 512 B sectors of the unflushed block survive the cut. */
+            if (g_test_files_cut_mask)
+                __asm__ volatile("outw %0, %1" ::"a"((u16)g_test_files_cut_mask), "d"((u16)0x5f0));
+            g_test_files_cut_mask = 0;
+            u64 srf = spin_lock_irqsave(&sched_lock);
+            cut1_end_locked(d, END_FAULT, -1);
+            resched_locked(f, c);
+            spin_unlock_irqrestore(&sched_lock, srf);
+            sw = 1;
+            break;
+        }
+        if (g_test_files_fail_flush && doms[d].dom_id == DOM_FILES && f[F_RDI] == CAP_EP_BLK_DRV &&
+            (u16)(f[F_RSI] & 0xffffu) == OP_BLK_FLUSH && --g_test_files_fail_flush == 0) {
+            f[F_RAX] = (u64)AOS_EIO;
+            break;
+        }
+        if (g_test_afs_picker_bump && doms[d].dom_id == DOM_DISPLAY && f[F_RDI] == CAP_EP_FILES &&
+            (u16)(f[F_RSI] & 0xffffu) == OP_FS_PICKER_LIST && f[F_RDX]) {
+            /* Live Display walker: a Space-2 dependency change between pages (the epoch moves to the next even value
+             * once, at the first continuation page) must discard the partial view and restart the walk. */
+            u8 pq[24];
+            g_test_afs_picker_reqs++;
+            if (dom_copy_from_user(d, pq, f[F_RDX] + 72, sizeof pq) && g64(pq, 8) != 0 && g_test_afs_picker_bump == 1) {
+                u64 prf = spin_lock_irqsave(&permit_lock);
+                g_space_epoch[2] += 2;
+                spin_unlock_irqrestore(&permit_lock, prf);
+                g_test_afs_picker_bump = 2;
+            }
+        }
+#endif
+        sys_ipc_send_cap(d, f);
+        break;
     case SYS_IPC_RECV: sw = sys_ipc_recv_cap(d, c, f, 0); break;
     case SYS_IPC_WAIT: sw = sys_ipc_recv_cap(d, c, f, 1); break;
     case SYS_IRQ_WAIT: sw = sys_irq_wait_cap(d, c, f); break;
@@ -2745,6 +3033,7 @@ int capstone_syscall_dispatch(unsigned d, unsigned c, u64 *f) {
 #include "kcapstone_w1_tests.inc"
 #include "kcapstone_w2_tests.inc"
 #include "kcapstone_w3_tests.inc"
+#include "kcapstone_fs_tests.inc"
 #endif
 
 /* ---- Boot Stage 1: full verified boot from AOSC -> AOSSLOT1 -> Ed25519 -> AOSU1 -> AOSB1 -> vdev_reset -> init ---- */
@@ -2919,6 +3208,7 @@ _Noreturn void capstone_boot_stage1(void) {
     if (!mem_eq(d_aosp1, CAP_DIGEST_AOSP1, 32) || !mem_eq(d_aosbs1, CAP_DIGEST_AOSBS1, 32) ||
         !mem_eq(d_aosd1, CAP_DIGEST_AOSD1, 32) || !mem_eq(d_aosh1, CAP_DIGEST_AOSH1, 32))
         boot_err("ERR_CORRUPT", "policy_digest");
+    afs_boot_verify_policy(d_aosp1, d_aosbs1);
     if (mem_eq(d_aosi1, CAP_DIGEST_AOSI1, 32) && mem_eq(d_aosn1, CAP_DIGEST_AOSN1, 32)) {
         g_multi_caller = 0;
         g_wave2_mode = 1;
@@ -3054,6 +3344,9 @@ _Noreturn void capstone_boot_stage1(void) {
         capstone_run_w3_test(bi->test_mode);
     if (bi->test_mode == 134 || (bi->test_mode >= 141 && bi->test_mode <= 153))
         capstone_run_w2_test(bi->test_mode);
+    if (bi->test_mode == 207) g_test_afs_picker_bump = 1; /* live Display walker: the normal boot runs below */
+    if ((bi->test_mode >= 193 && bi->test_mode <= 200) || (bi->test_mode >= 208 && bi->test_mode <= 212))
+        capstone_run_afs_test(bi->test_mode);
     if (bi->test_mode >= 132 && bi->test_mode <= 183) capstone_run_w1_test(bi->test_mode);
 #else
     if (bi->test_mode >= 132 && bi->test_mode <= 299) boot_err("ERR_NOSYS", "test_mode_disabled");
@@ -3325,6 +3618,14 @@ _Noreturn void capstone_boot_stage1(void) {
         snum(g_init_exit_code);
         print("\n");
     }
+#ifdef CAPSTONE_W1_TESTS
+    if (bi->test_mode == 207) {
+        print("CAPSTONE_AFS_PICKER_LIVE");
+        kv("reqs", g_test_afs_picker_reqs);
+        kv("epoch_moved", g_test_afs_picker_bump == 2 ? 1u : 0u);
+        print("\n");
+    }
+#endif
     print("CAP_TSC_SKEW max_us=");
     num(g_max_vcpu_tsc_skew_us);
     print("\n");

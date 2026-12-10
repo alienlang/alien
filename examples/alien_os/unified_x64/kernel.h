@@ -253,7 +253,12 @@ void dev_release(unsigned d);
 void cmd_irqs(void);
 i64 capstone_blk_reset_sync(u64 timeout_ms);
 i64 capstone_blk_init(u64 caller_dom_gen);
-i64 capstone_blk_io(unsigned d, u64 caller_dom_gen, u64 op, u64 sector, u64 phys);
+i64 capstone_blk_io(unsigned d, u64 caller_dom_gen, u64 op, u64 sector, u64 phys, u64 rtok);
+int capstone_blk_idle_locked(u64 drv_gen);
+i64 capstone_afs_dev_submit_locked(u64 drv_gen, u64 bop, u64 sector, u64 rtok, u64 *out_tok, u64 *out_resv,
+                                   int *out_resv_lost);
+void capstone_afs_resv_authority_lost_framelocked(void);
+void capstone_afs_dev_complete_locked(u64 tok, u64 resv_id, u64 bop, u64 drv_gen, int ok, int reached_dev);
 i64 capstone_blk_irq_gate(unsigned which, unsigned d, u64 caller_dom_gen, int is_ack);
 i64 capstone_net_irq_gate(unsigned d, u64 caller_dom_gen, int is_ack);
 void capstone_net_clear_owner(unsigned d);
