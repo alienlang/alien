@@ -2776,7 +2776,8 @@ pub fn xrt_mt_ml_jobs(cfg: Val) -> Val {
         xrt_cmd_job("rt-hamt-str-perf", "", xrt_aln_script(repo, "tests/multi_target/rt_hamt_str_perf_test.aln", None), env, wd, 180),
         xrt_cmd_job("rt-gc-num-perf", "", xrt_aln_script(repo, "tests/multi_target/rt_gc_num_perf_test.aln", None), env, wd, 180),
         xrt_cmd_job("r2-ext-bytes", "", xrt_aln_script(repo, "tests/multi_target/r2_ext_bytes_test.aln", None), env, wd, 180),
-        xrt_cmd_job("lib-bss-gc-cap", "", xrt_aln_script(repo, "tests/multi_target/lib_bss_gc_cap_test.aln", None), env, wd, 180)
+        xrt_cmd_job("lib-bss-gc-cap", "", xrt_aln_script(repo, "tests/multi_target/lib_bss_gc_cap_test.aln", None), env, wd, 180),
+        xrt_cmd_job("p5-a64-leaf-export", "", xrt_aln_script(repo, "tests/multi_target/p5_a64_leaf_export_test.aln", None), env, wd, 180)
     ]
 }
 

@@ -151,12 +151,13 @@ private func xaAirRtW1dHmacInitRawRoutine() -> Any? {
                         ],
                         [
                             "progn",
-                            ["call-void", "rt_w1d_sha256_block_scalar", "op", ["ptr->i64", "scratch"]],
+                            ["call-void", "rt_w1d_sha256_blocks_scalar", "op", ["ptr->i64", "scratch"], 1],
                             [
                                 "call-void",
-                                "rt_w1d_sha256_block_scalar",
+                                "rt_w1d_sha256_blocks_scalar",
                                 ["ptr+", "op", 32],
-                                ["+", ["ptr->i64", "scratch"], 64]
+                                ["+", ["ptr->i64", "scratch"], 64],
+                                1
                             ]
                         ]
                     ]
@@ -285,22 +286,10 @@ private func xaAirRtW1dHmacMacRawRoutine() -> Any? {
                         [
                             "if",
                             ["!=", "shani", 0],
-                            [
-                                "progn",
-                                ["call-void", "rt_sha256_blocks_shani", "scratch", "mp", "nblks"],
-                                ["set!", "pos", ["shl", "nblks", 6]]
-                            ],
-                            [
-                                "let",
-                                [["end_p", "i64", ["shl", "nblks", 6]]],
-                                [
-                                    "while",
-                                    ["<", "pos", "end_p"],
-                                    ["call-void", "rt_w1d_sha256_block_scalar", "scratch", ["+", "mp", "pos"]],
-                                    ["set!", "pos", ["+", "pos", 64]]
-                                ]
-                            ]
-                        ]
+                            ["call-void", "rt_sha256_blocks_shani", "scratch", "mp", "nblks"],
+                            ["call-void", "rt_w1d_sha256_blocks_scalar", "scratch", "mp", "nblks"]
+                        ],
+                        ["set!", "pos", ["shl", "nblks", 6]]
                     ]
                 ],
                 [
@@ -342,11 +331,7 @@ private func xaAirRtW1dHmacMacRawRoutine() -> Any? {
                                 "if",
                                 ["!=", "shani", 0],
                                 ["call-void", "rt_sha256_blocks_shani", "scratch", ["+", ["ptr->i64", "scratch"], 32], 2],
-                                [
-                                    "progn",
-                                    ["call-void", "rt_w1d_sha256_block_scalar", "scratch", ["+", ["ptr->i64", "scratch"], 32]],
-                                    ["call-void", "rt_w1d_sha256_block_scalar", "scratch", ["+", ["ptr->i64", "scratch"], 96]]
-                                ]
+                                ["call-void", "rt_w1d_sha256_blocks_scalar", "scratch", ["+", ["ptr->i64", "scratch"], 32], 2]
                             ]
                         ],
                         [
@@ -375,7 +360,7 @@ private func xaAirRtW1dHmacMacRawRoutine() -> Any? {
                                 "if",
                                 ["!=", "shani", 0],
                                 ["call-void", "rt_sha256_blocks_shani", "scratch", ["+", ["ptr->i64", "scratch"], 32], 1],
-                                ["call-void", "rt_w1d_sha256_block_scalar", "scratch", ["+", ["ptr->i64", "scratch"], 32]]
+                                ["call-void", "rt_w1d_sha256_blocks_scalar", "scratch", ["+", ["ptr->i64", "scratch"], 32], 1]
                             ]
                         ]
                     ]
@@ -400,7 +385,7 @@ private func xaAirRtW1dHmacMacRawRoutine() -> Any? {
                     "if",
                     ["!=", "shani", 0],
                     ["call-void", "rt_sha256_blocks_shani", "scratch", ["+", ["ptr->i64", "scratch"], 32], 1],
-                    ["call-void", "rt_w1d_sha256_block_scalar", "scratch", ["+", ["ptr->i64", "scratch"], 32]]
+                    ["call-void", "rt_w1d_sha256_blocks_scalar", "scratch", ["+", ["ptr->i64", "scratch"], 32], 1]
                 ],
                 [
                     "let",

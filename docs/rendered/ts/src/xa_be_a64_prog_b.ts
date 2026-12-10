@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 158 fns, 0 structs | 8 effectful]
+// [Alien pure view (ts) | 159 fns, 0 structs | 8 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2707,7 +2707,7 @@ export function xaBeA64EmitCTrampCoreLse(cSym: unknown, alienFn: unknown, params
  */
 export function xaBeA64LeafSigOkP(params: unknown, retTy: unknown, n: unknown): unknown {
   if ((params === null)) {
-    return xaBeA64InListP(retTy, ["i64", "bool", "void"]);
+    return xaBeA64InListP(retTy, ["i64", "int", "bool", "void"]);
   } else {
     const fty = xaBeX64ParamFty(head(params));
     return (
@@ -2798,31 +2798,31 @@ export function xaBeA64LeafLabels(xs: unknown, i: unknown, lm: unknown, spelling
 }
 
 /**
- * Map A64 condition codes to the NZCV bits they can observe (bits 19..16).
+ * Map A64 condition codes to the NZCV bits they can observe (bits 23..20).
  * Treat unsupported conditions as proof failures, not as flag-preserving ops.
  */
 export function xaBeA64LeafCcMask(cc: unknown): unknown {
   if ((al_equal(cc, "eq") || al_equal(cc, "ne"))) {
-    return 262144n;
+    return 4194304n;
   } else if (al_truthy(xaBeA64InListP(cc, ["cs", "hs", "cc", "lo"]))) {
-    return 131072n;
+    return 2097152n;
   } else if ((al_equal(cc, "mi") || al_equal(cc, "pl"))) {
-    return 524288n;
+    return 8388608n;
   } else if ((al_equal(cc, "vs") || al_equal(cc, "vc"))) {
-    return 65536n;
+    return 1048576n;
   } else if ((al_equal(cc, "hi") || al_equal(cc, "ls"))) {
-    return 393216n;
+    return 6291456n;
   } else if ((al_equal(cc, "ge") || al_equal(cc, "lt"))) {
-    return 589824n;
+    return 9437184n;
   } else if ((al_equal(cc, "gt") || al_equal(cc, "le"))) {
-    return 851968n;
+    return 13631488n;
   } else {
     return -1n;
   }
 }
 
 /**
- * Prove a read uses an initialized x0..x15, or the zero register only in an
+ * Prove a read uses an initialized x0..x17, or the zero register only in an
  * encoding field that cannot denote SP. A64 position 31 is not uniformly XZR.
  */
 export function xaBeA64LeafReadP(r: unknown, defs: unknown, zrP: unknown): unknown {
@@ -2832,7 +2832,7 @@ export function xaBeA64LeafReadP(r: unknown, defs: unknown, zrP: unknown): unkno
       numberp(r) &&
       (
         al_bool((r >= 0n)) &&
-        (al_bool((r <= 15n)) && al_bool((!((defs & al_wrap((1n << (r & 63n)))) === 0n))))
+        (al_bool((r <= 17n)) && al_bool((!((defs & al_wrap((1n << (r & 63n)))) === 0n))))
       )
     )
   );
@@ -2859,7 +2859,7 @@ export function xaBeA64LeafTransfer(ins: unknown, defs: unknown, arity: unknown,
   const dst = nth(1n, ins);
   const cc = (al_truthy(ccPos) ? xaBeA64LeafCcMask(nth(ccPos, ins)) : 0n);
   if (((xaListLen(ins) === arity) &&
-    ((!al_truthy(writeP)) || (numberp(dst) && (dst >= 0n) && (dst <= 15n))) &&
+    ((!al_truthy(writeP)) || (numberp(dst) && (dst >= 0n) && (dst <= 17n))) &&
     (cc >= 0n) &&
     ((cc & defs) === cc) &&
     al_truthy(xaBeA64LeafReadsP(ins, reads, defs, zrP)))) {
@@ -2871,7 +2871,7 @@ export function xaBeA64LeafTransfer(ins: unknown, defs: unknown, arity: unknown,
 
 /**
  * MIR allowlist, with explicit architectural read/write fields. No framing,
- * SP, IP0/IP1, platform register, TC, memory (except rt_val_t), FP, call,
+ * SP, platform register x18, TC, memory (except rt_val_t), FP, call,
  * indirect control flow, division, or syscall may reach the clone.
  */
 export function xaBeA64LeafMins(ins: unknown, defs: unknown): unknown {
@@ -2990,14 +2990,14 @@ export function xaBeA64LeafMins(ins: unknown, defs: unknown): unknown {
     case sym("adds-r"):
     case sym("subs-r"):
     {
-      return xaBeA64LeafTransfer(ins, defs, 4n, [2n, 3n], true, true, null, 983040n);
+      return xaBeA64LeafTransfer(ins, defs, 4n, [2n, 3n], true, true, null, 15728640n);
     }
     case sym("adds-i"):
     case sym("subs-i"):
     case sym("adds-i12"):
     case sym("subs-i12"):
     {
-      return xaBeA64LeafTransfer(ins, defs, 4n, [2n], null, true, null, 983040n);
+      return xaBeA64LeafTransfer(ins, defs, 4n, [2n], null, true, null, 15728640n);
     }
     case sym("cmp-i"):
     case sym("cmn-i"):
@@ -3006,13 +3006,13 @@ export function xaBeA64LeafMins(ins: unknown, defs: unknown): unknown {
     case sym("tst-bm"):
     case sym("tst-bm0"):
     {
-      return xaBeA64LeafTransfer(ins, defs, (al_truthy(xaBeA64InListP(head(ins), [sym("tst-bm"), sym("tst-bm0")])) ? 4n : 3n), [1n], null, null, null, 983040n);
+      return xaBeA64LeafTransfer(ins, defs, (al_truthy(xaBeA64InListP(head(ins), [sym("tst-bm"), sym("tst-bm0")])) ? 4n : 3n), [1n], null, null, null, 15728640n);
     }
     case sym("cmp-r"):
     case sym("cmp-r-asr63"):
     case sym("tst-r"):
     {
-      return xaBeA64LeafTransfer(ins, defs, 3n, [1n, 2n], true, null, null, 983040n);
+      return xaBeA64LeafTransfer(ins, defs, 3n, [1n, 2n], true, null, null, 15728640n);
     }
     case sym("cmp-r-lsl"):
     case sym("cmp-r-lsr"):
@@ -3021,11 +3021,11 @@ export function xaBeA64LeafMins(ins: unknown, defs: unknown): unknown {
     case sym("tst-r-lsr"):
     case sym("tst-r-asr"):
     {
-      return xaBeA64LeafTransfer(ins, defs, 4n, [1n, 2n], true, null, null, 983040n);
+      return xaBeA64LeafTransfer(ins, defs, 4n, [1n, 2n], true, null, null, 15728640n);
     }
     case sym("ccmp-i"):
     {
-      return xaBeA64LeafTransfer(ins, defs, 5n, [1n], true, null, 4n, 983040n);
+      return xaBeA64LeafTransfer(ins, defs, 5n, [1n], true, null, 4n, 15728640n);
     }
     case sym("csel"):
     case sym("csinc"):
@@ -3186,7 +3186,7 @@ export function xaBeA64LeafEmit(code: unknown, i: unknown, labels: unknown, seen
       acc
     ) : (al_eq(op, sym("ret")) ? cons(
       ins,
-      (al_equal(retTy, "i64") ? cons([sym("sbfm"), 0n, 0n, 3n, 63n], acc) : (al_equal(retTy, "bool") ? cons([sym("cset"), 0n, "ne"], cons([sym("cmp-i"), 0n, 7n], acc)) : acc))
+      ((al_equal(retTy, "i64") || al_equal(retTy, "int")) ? cons([sym("sbfm"), 0n, 0n, 3n, 63n], acc) : (al_equal(retTy, "bool") ? cons([sym("cset"), 0n, "ne"], cons([sym("cmp-i"), 0n, 7n], acc)) : acc))
     ) : cons(ins, acc)))))));
     return xaBeA64LeafEmit(code, al_wrap((i + 1n)), labels, seen, pfx, retTy, a);
   }
@@ -3206,10 +3206,33 @@ export function xaBeA64LeafStripMv(xs: unknown, acc: unknown): unknown {
   }
 }
 
+/**
+ * Drop zero-byte `-g` DWARF statement/marker labels (`xdbg_*`) before cloning so
+ * `-g` and non-`-g` builds produce byte-identical leaf clones (any branch to a
+ * stripped label fails closed in `xa-be-a64-leaf-mir-ok-p`).
+ */
+export function xaBeA64LeafStripDbg(xs: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else if ((pairp(head(xs)) &&
+    al_eq(head(head(xs)), sym("lbl")) &&
+    stringp(nth(1n, head(xs))) &&
+    al_truthy(xaDwPrefixP(nth(1n, head(xs)), "xdbg_")))) {
+    return xaBeA64LeafStripDbg(tail(xs), acc);
+  } else {
+    return xaBeA64LeafStripDbg(tail(xs), cons(head(xs), acc));
+  }
+}
+
 /** Verify and clone the compiled body or decline without changing the export. */
 export function xaBeA64LeafClone(ir: unknown, flbl: unknown, cSym: unknown, fixr: unknown, nargs: unknown, retTy: unknown): unknown {
-  if ((al_equal(head(ir), [sym("lbl"), flbl]) && (xaListLen(ir) <= 2048n))) {
-    const body = xaBeA64LeafStripHead(xaBeA64LeafStripMv(xaBeA64LeafStackTail(tail(ir)), null), fixr, null);
+  const rest = (
+    (pairp(ir) && al_equal(head(ir), [sym("lbl"), flbl]))
+      ? xaBeA64LeafStripDbg(tail(ir), null)
+      : sym("fail")
+  );
+  if (((!(al_eq(rest, sym("fail")))) && (xaListLen(rest) <= 2048n))) {
+    const body = xaBeA64LeafStripHead(xaBeA64LeafStripMv(xaBeA64LeafStackTail(rest), null), fixr, null);
     const labels = xaBeA64LeafLabels(body, 0n, new Map(), mapPut(new Map(), al_str(flbl), true));
     const code = xaAirListToVec(body);
     const seen = (
@@ -3316,7 +3339,7 @@ export function xaBeA64LeafTramp(d: unknown, flbl: unknown, idx: unknown, genera
   const hit = ((idx === null) ? null : (idx.get(flbl) ?? null));
   const cSym = xaFfiExpCSym(d);
   const ps = xaFfiExpParams(d);
-  const rt = xaFfiExpRet(d);
+  const rt = al_str(xaFfiExpRet(d));
   const clone = (
     (pairp(hit) &&
       al_equal(head(general), [sym("lbl"), cSym]) &&
@@ -3420,6 +3443,12 @@ export function xaBeA64LeafSelftest(): unknown {
     [sym("zr-select"), true, [[sym("cmp-i"), 0n, 0n], [sym("csel"), 0n, 1n, 31n, "ne"], [sym("ret")]]],
     [sym("stack-scratch-read"), null, [[sym("mov-rr"), 0n, 16n], [sym("ret")]]],
     [sym("ip1-read"), null, [[sym("mov-rr"), 0n, 17n], [sym("ret")]]],
+    [
+      sym("ip0-defined"),
+      true,
+      [[sym("adr-ldr-x"), 16n, "rt_val_t"], [sym("mov-rr"), 0n, 16n], [sym("ret")]]
+    ],
+    [sym("ip1-defined"), true, [[sym("movz"), 17n, 8n, 0n], [sym("add-r"), 0n, 0n, 17n], [sym("ret")]]],
     [sym("caller-scratch-read"), null, [[sym("mov-rr"), 0n, 9n], [sym("ret")]]],
     [sym("partial-write"), null, [[sym("movk"), 2n, 12n, 0n], [sym("mov-rr"), 0n, 2n], [sym("ret")]]],
     [
@@ -3607,6 +3636,29 @@ export function xaBeA64LeafSelftest(): unknown {
         [sym("lbl"), 91n],
         [sym("brk"), 0n]
       ]
+    ],
+    [
+      sym("dbg-labels-transparent"),
+      true,
+      [
+        [sym("lbl"), "f"],
+        [sym("lbl"), "xdbg_f_0"],
+        [sym("ldr-x"), 16n, 28n, 504n],
+        [sym("cmp-sp"), 31n, 16n],
+        [sym("bcond"), "ls", "rt_sb_stack_err"],
+        [sym("lbl"), "xdbg_f_1"],
+        [sym("tst-bm"), 0n, 0n, 2n],
+        [sym("bcond"), "ne", 91n],
+        [sym("add-i"), 0n, 0n, 8n],
+        [sym("ret")],
+        [sym("lbl"), 91n],
+        [sym("brk"), 0n]
+      ]
+    ],
+    [
+      sym("dbg-branch-fails"),
+      null,
+      [[sym("lbl"), "f"], [sym("lbl"), "xdbg_f_0"], [sym("b"), "xdbg_f_0"]]
     ]
   ], 0n);
   const ip = [cons("x", "i64")];

@@ -240,15 +240,17 @@ fn xa_air_rt_w1d_hmac_init_raw_routine() -> Val {
                             sym("progn"),
                             vec![
                                 sym("call-void"),
-                                "rt_w1d_sha256_block_scalar",
+                                "rt_w1d_sha256_blocks_scalar",
                                 sym("op"),
-                                vec![sym("ptr->i64"), sym("scratch")]
+                                vec![sym("ptr->i64"), sym("scratch")],
+                                1
                             ],
                             vec![
                                 sym("call-void"),
-                                "rt_w1d_sha256_block_scalar",
+                                "rt_w1d_sha256_blocks_scalar",
                                 vec![sym("ptr+"), sym("op"), 32],
-                                vec![sym("+"), vec![sym("ptr->i64"), sym("scratch")], 64]
+                                vec![sym("+"), vec![sym("ptr->i64"), sym("scratch")], 64],
+                                1
                             ]
                         ]
                     ]
@@ -442,27 +444,10 @@ fn xa_air_rt_w1d_hmac_mac_raw_routine() -> Val {
                         vec![
                             sym("if"),
                             vec![sym("!="), sym("shani"), 0],
-                            vec![
-                                sym("progn"),
-                                vec![sym("call-void"), "rt_sha256_blocks_shani", sym("scratch"), sym("mp"), sym("nblks")],
-                                vec![sym("set!"), sym("pos"), vec![sym("shl"), sym("nblks"), 6]]
-                            ],
-                            vec![
-                                sym("let"),
-                                vec![vec![sym("end_p"), sym("i64"), vec![sym("shl"), sym("nblks"), 6]]],
-                                vec![
-                                    sym("while"),
-                                    vec![sym("<"), sym("pos"), sym("end_p")],
-                                    vec![
-                                        sym("call-void"),
-                                        "rt_w1d_sha256_block_scalar",
-                                        sym("scratch"),
-                                        vec![sym("+"), sym("mp"), sym("pos")]
-                                    ],
-                                    vec![sym("set!"), sym("pos"), vec![sym("+"), sym("pos"), 64]]
-                                ]
-                            ]
-                        ]
+                            vec![sym("call-void"), "rt_sha256_blocks_shani", sym("scratch"), sym("mp"), sym("nblks")],
+                            vec![sym("call-void"), "rt_w1d_sha256_blocks_scalar", sym("scratch"), sym("mp"), sym("nblks")]
+                        ],
+                        vec![sym("set!"), sym("pos"), vec![sym("shl"), sym("nblks"), 6]]
                     ]
                 ],
                 vec![
@@ -526,19 +511,11 @@ fn xa_air_rt_w1d_hmac_mac_raw_routine() -> Val {
                                     2
                                 ],
                                 vec![
-                                    sym("progn"),
-                                    vec![
-                                        sym("call-void"),
-                                        "rt_w1d_sha256_block_scalar",
-                                        sym("scratch"),
-                                        vec![sym("+"), vec![sym("ptr->i64"), sym("scratch")], 32]
-                                    ],
-                                    vec![
-                                        sym("call-void"),
-                                        "rt_w1d_sha256_block_scalar",
-                                        sym("scratch"),
-                                        vec![sym("+"), vec![sym("ptr->i64"), sym("scratch")], 96]
-                                    ]
+                                    sym("call-void"),
+                                    "rt_w1d_sha256_blocks_scalar",
+                                    sym("scratch"),
+                                    vec![sym("+"), vec![sym("ptr->i64"), sym("scratch")], 32],
+                                    2
                                 ]
                             ]
                         ],
@@ -599,9 +576,10 @@ fn xa_air_rt_w1d_hmac_mac_raw_routine() -> Val {
                                 ],
                                 vec![
                                     sym("call-void"),
-                                    "rt_w1d_sha256_block_scalar",
+                                    "rt_w1d_sha256_blocks_scalar",
                                     sym("scratch"),
-                                    vec![sym("+"), vec![sym("ptr->i64"), sym("scratch")], 32]
+                                    vec![sym("+"), vec![sym("ptr->i64"), sym("scratch")], 32],
+                                    1
                                 ]
                             ]
                         ]
@@ -713,9 +691,10 @@ fn xa_air_rt_w1d_hmac_mac_raw_routine() -> Val {
                     ],
                     vec![
                         sym("call-void"),
-                        "rt_w1d_sha256_block_scalar",
+                        "rt_w1d_sha256_blocks_scalar",
                         sym("scratch"),
-                        vec![sym("+"), vec![sym("ptr->i64"), sym("scratch")], 32]
+                        vec![sym("+"), vec![sym("ptr->i64"), sym("scratch")], 32],
+                        1
                     ]
                 ],
                 vec![

@@ -3060,7 +3060,7 @@ private fun xaAirRtW1dCryptoPart01(): Any? {
                     0L
                 ),
                 listOf("tailcall", "rt_sha256_blocks_shani", "st", "blk", 1L),
-                listOf("tailcall", "rt_w1d_sha256_block_scalar", "st", "blk")
+                listOf("tailcall", "rt_w1d_sha256_blocks_scalar", "st", "blk", 1L)
             )
         ),
         listOf(
@@ -3130,18 +3130,10 @@ private fun xaAirRtW1dCryptoPart01(): Any? {
                                         listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_has_sha_ni")), 0L),
                                         0L
                                     ),
-                                    listOf(
-                                        "progn",
-                                        listOf("call-void", "rt_sha256_blocks_shani", "st", listOf("+", "buf", "pos"), "rem_b"),
-                                        listOf("set!", "pos", "end_p")
-                                    ),
-                                    listOf(
-                                        "while",
-                                        listOf("<", "pos", "end_p"),
-                                        listOf("call-void", "rt_w1d_sha256_block_scalar", "st", listOf("+", "buf", "pos")),
-                                        listOf("set!", "pos", listOf("+", "pos", 64L))
-                                    )
-                                )
+                                    listOf("call-void", "rt_sha256_blocks_shani", "st", listOf("+", "buf", "pos"), "rem_b"),
+                                    listOf("call-void", "rt_w1d_sha256_blocks_scalar", "st", listOf("+", "buf", "pos"), "rem_b")
+                                ),
+                                listOf("set!", "pos", "end_p")
                             )
                         )
                     )
@@ -3275,22 +3267,10 @@ private fun xaAirRtW1dCryptoPart02(): Any? {
                         listOf(
                             "if",
                             listOf("!=", "shani", 0L),
-                            listOf(
-                                "progn",
-                                listOf("call-void", "rt_sha256_blocks_shani", "st", "msg_ptr", "nblks"),
-                                listOf("set!", "pos", listOf("shl", "nblks", 6L))
-                            ),
-                            listOf(
-                                "let",
-                                listOf(listOf("end_p", "i64", listOf("shl", "nblks", 6L))),
-                                listOf(
-                                    "while",
-                                    listOf("<", "pos", "end_p"),
-                                    listOf("call-void", "rt_w1d_sha256_block_scalar", "st", listOf("+", "msg_ptr", "pos")),
-                                    listOf("set!", "pos", listOf("+", "pos", 64L))
-                                )
-                            )
-                        )
+                            listOf("call-void", "rt_sha256_blocks_shani", "st", "msg_ptr", "nblks"),
+                            listOf("call-void", "rt_w1d_sha256_blocks_scalar", "st", "msg_ptr", "nblks")
+                        ),
+                        listOf("set!", "pos", listOf("shl", "nblks", 6L))
                     )
                 ),
                 listOf(
@@ -3323,7 +3303,7 @@ private fun xaAirRtW1dCryptoPart02(): Any? {
                                 "if",
                                 listOf("!=", "shani", 0L),
                                 listOf("call-void", "rt_sha256_blocks_shani", "st", listOf("ptr->i64", "blk"), 1L),
-                                listOf("call-void", "rt_w1d_sha256_block_scalar", "st", listOf("ptr->i64", "blk"))
+                                listOf("call-void", "rt_w1d_sha256_blocks_scalar", "st", listOf("ptr->i64", "blk"), 1L)
                             ),
                             listOf("store", "i64", "blk", 0L, 0L),
                             listOf("store", "i64", "blk", 8L, 0L),
@@ -3359,7 +3339,7 @@ private fun xaAirRtW1dCryptoPart02(): Any? {
                         "if",
                         listOf("!=", "shani", 0L),
                         listOf("call-void", "rt_sha256_blocks_shani", "st", listOf("ptr->i64", "blk"), 1L),
-                        listOf("call-void", "rt_w1d_sha256_block_scalar", "st", listOf("ptr->i64", "blk"))
+                        listOf("call-void", "rt_w1d_sha256_blocks_scalar", "st", listOf("ptr->i64", "blk"), 1L)
                     )
                 ),
                 listOf(
@@ -3667,19 +3647,11 @@ private fun xaAirRtW1dHmacSha256RawPiece2(): Any? {
                         2L
                     ),
                     listOf(
-                        "progn",
-                        listOf(
-                            "call-void",
-                            "rt_w1d_sha256_block_scalar",
-                            "scratch",
-                            listOf("+", listOf("ptr->i64", "scratch"), 32L)
-                        ),
-                        listOf(
-                            "call-void",
-                            "rt_w1d_sha256_block_scalar",
-                            "scratch",
-                            listOf("+", listOf("ptr->i64", "scratch"), 96L)
-                        )
+                        "call-void",
+                        "rt_w1d_sha256_blocks_scalar",
+                        "scratch",
+                        listOf("+", listOf("ptr->i64", "scratch"), 32L),
+                        2L
                     )
                 )
             ),
@@ -3697,9 +3669,10 @@ private fun xaAirRtW1dHmacSha256RawPiece2(): Any? {
                     ),
                     listOf(
                         "call-void",
-                        "rt_w1d_sha256_block_scalar",
+                        "rt_w1d_sha256_blocks_scalar",
                         "scratch",
-                        listOf("+", listOf("ptr->i64", "scratch"), 32L)
+                        listOf("+", listOf("ptr->i64", "scratch"), 32L),
+                        1L
                     )
                 ),
                 listOf(
@@ -3714,22 +3687,10 @@ private fun xaAirRtW1dHmacSha256RawPiece2(): Any? {
                             listOf(
                                 "if",
                                 listOf("!=", "shani", 0L),
-                                listOf(
-                                    "progn",
-                                    listOf("call-void", "rt_sha256_blocks_shani", "scratch", "mp", "nblks"),
-                                    listOf("set!", "pos", listOf("shl", "nblks", 6L))
-                                ),
-                                listOf(
-                                    "let",
-                                    listOf(listOf("end_p", "i64", listOf("shl", "nblks", 6L))),
-                                    listOf(
-                                        "while",
-                                        listOf("<", "pos", "end_p"),
-                                        listOf("call-void", "rt_w1d_sha256_block_scalar", "scratch", listOf("+", "mp", "pos")),
-                                        listOf("set!", "pos", listOf("+", "pos", 64L))
-                                    )
-                                )
-                            )
+                                listOf("call-void", "rt_sha256_blocks_shani", "scratch", "mp", "nblks"),
+                                listOf("call-void", "rt_w1d_sha256_blocks_scalar", "scratch", "mp", "nblks")
+                            ),
+                            listOf("set!", "pos", listOf("shl", "nblks", 6L))
                         )
                     ),
                     listOf(
@@ -3771,9 +3732,10 @@ private fun xaAirRtW1dHmacSha256RawPiece2(): Any? {
                                     ),
                                     listOf(
                                         "call-void",
-                                        "rt_w1d_sha256_block_scalar",
+                                        "rt_w1d_sha256_blocks_scalar",
                                         "scratch",
-                                        listOf("+", listOf("ptr->i64", "scratch"), 96L)
+                                        listOf("+", listOf("ptr->i64", "scratch"), 96L),
+                                        1L
                                     )
                                 ),
                                 listOf("store", "i64", "mblk", 0L, 0L),
@@ -3824,9 +3786,10 @@ private fun xaAirRtW1dHmacSha256RawPiece2(): Any? {
                             ),
                             listOf(
                                 "call-void",
-                                "rt_w1d_sha256_block_scalar",
+                                "rt_w1d_sha256_blocks_scalar",
                                 "scratch",
-                                listOf("+", listOf("ptr->i64", "scratch"), 96L)
+                                listOf("+", listOf("ptr->i64", "scratch"), 96L),
+                                1L
                             )
                         )
                     )
@@ -3917,19 +3880,11 @@ private fun xaAirRtW1dHmacSha256RawPiece2(): Any? {
                 2L
             ),
             listOf(
-                "progn",
-                listOf(
-                    "call-void",
-                    "rt_w1d_sha256_block_scalar",
-                    "scratch",
-                    listOf("+", listOf("ptr->i64", "scratch"), 160L)
-                ),
-                listOf(
-                    "call-void",
-                    "rt_w1d_sha256_block_scalar",
-                    "scratch",
-                    listOf("+", listOf("ptr->i64", "scratch"), 224L)
-                )
+                "call-void",
+                "rt_w1d_sha256_blocks_scalar",
+                "scratch",
+                listOf("+", listOf("ptr->i64", "scratch"), 160L),
+                2L
             )
         ),
         listOf(
