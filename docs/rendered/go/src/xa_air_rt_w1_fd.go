@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 60 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 61 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3946,6 +3946,87 @@ func xaAirRtW1fFbipU8VecSetU56Routine() any {
 	}
 }
 
+// Fast 128-byte-unrolled AVX2 non-overlapping byte copy for `u8-vec-copy` when `cnt >= 128` on AVX2 x86-64 hosts.
+func xaAirRtW1fU8CopyAvxRoutine() any {
+	return []any{
+		alSym("routine"),
+		"rt_w1f_u8_copy_avx",
+		[]any{
+			[]any{alSym("d"), alSym("i64")},
+			[]any{alSym("s"), alSym("i64")},
+			[]any{alSym("n"), alSym("i64")},
+		},
+		alSym("->"),
+		nil,
+		[]any{alSym("attrs"), alSym("noguard"), alSym("noinline")},
+		[]any{
+			alSym("impl"),
+			[]any{
+				alSym("x86-64"),
+				[]any{
+					alSym("let"),
+					[]any{
+						[]any{alSym("dp"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("d")}},
+						[]any{alSym("sp"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("s")}},
+						[]any{alSym("rem"), alSym("i64"), alSym("n")},
+					},
+					[]any{
+						alSym("while"),
+						[]any{alSym("u>="), alSym("rem"), 128},
+						[]any{
+							alSym("let"),
+							[]any{
+								[]any{
+									alSym("v0"),
+									[]any{alSym("vec"), alSym("i32"), 8},
+									[]any{alSym("vload"), []any{alSym("vec"), alSym("i32"), 8}, alSym("sp"), 0},
+								},
+								[]any{
+									alSym("v1"),
+									[]any{alSym("vec"), alSym("i32"), 8},
+									[]any{alSym("vload"), []any{alSym("vec"), alSym("i32"), 8}, alSym("sp"), 32},
+								},
+								[]any{
+									alSym("v2"),
+									[]any{alSym("vec"), alSym("i32"), 8},
+									[]any{alSym("vload"), []any{alSym("vec"), alSym("i32"), 8}, alSym("sp"), 64},
+								},
+								[]any{
+									alSym("v3"),
+									[]any{alSym("vec"), alSym("i32"), 8},
+									[]any{alSym("vload"), []any{alSym("vec"), alSym("i32"), 8}, alSym("sp"), 96},
+								},
+							},
+							[]any{alSym("vstore"), []any{alSym("vec"), alSym("i32"), 8}, alSym("dp"), 0, alSym("v0")},
+							[]any{alSym("vstore"), []any{alSym("vec"), alSym("i32"), 8}, alSym("dp"), 32, alSym("v1")},
+							[]any{alSym("vstore"), []any{alSym("vec"), alSym("i32"), 8}, alSym("dp"), 64, alSym("v2")},
+							[]any{alSym("vstore"), []any{alSym("vec"), alSym("i32"), 8}, alSym("dp"), 96, alSym("v3")},
+						},
+						[]any{alSym("set!"), alSym("dp"), []any{alSym("ptr+"), alSym("dp"), 128}},
+						[]any{alSym("set!"), alSym("sp"), []any{alSym("ptr+"), alSym("sp"), 128}},
+						[]any{alSym("set!"), alSym("rem"), []any{alSym("-"), alSym("rem"), 128}},
+					},
+					[]any{alSym("vzeroupper")},
+					[]any{
+						alSym("if"),
+						[]any{alSym(">"), alSym("rem"), 0},
+						[]any{alSym("memcpy"), alSym("dp"), alSym("sp"), alSym("rem")},
+					},
+				},
+			},
+			[]any{
+				alSym("portable"),
+				[]any{
+					alSym("memcpy"),
+					[]any{alSym("i64->ptr"), alSym("d")},
+					[]any{alSym("i64->ptr"), alSym("s")},
+					alSym("n"),
+				},
+			},
+		},
+	}
+}
+
 // Checked overlap-safe memmove copy between u8-vecs: (u8-vec-copy dst dst-off src src-off count) -> u8-vec.
 // Empty span or self-identity offset returns dst; affine writable dst updates in place via rt_w1d_u8_move/memcpy.
 func xaAirRtW1fU8CopyRoutine() any {
@@ -4115,10 +4196,28 @@ func xaAirRtW1fU8CopyRoutine() any {
 							},
 							[]any{alSym("call-void"), "rt_w1d_u8_move", alSym("dp"), alSym("sp"), alSym("cnt")},
 							[]any{
-								alSym("memcpy"),
-								[]any{alSym("i64->ptr"), alSym("dp")},
-								[]any{alSym("i64->ptr"), alSym("sp")},
-								alSym("cnt"),
+								alSym("if"),
+								[]any{
+									alSym("and"),
+									[]any{alSym("u>="), alSym("cnt"), 128},
+									[]any{
+										alSym("!="),
+										[]any{
+											alSym("load"),
+											alSym("i64"),
+											[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_has_avx2_fma"}},
+											0,
+										},
+										0,
+									},
+								},
+								[]any{alSym("call-void"), "rt_w1f_u8_copy_avx", alSym("dp"), alSym("sp"), alSym("cnt")},
+								[]any{
+									alSym("memcpy"),
+									[]any{alSym("i64->ptr"), alSym("dp")},
+									[]any{alSym("i64->ptr"), alSym("sp")},
+									alSym("cnt"),
+								},
 							},
 						},
 						[]any{alSym("ret"), alSym("dst")},
@@ -4671,6 +4770,7 @@ func xaAirRtW1fRoutines() any {
 		xaAirRtW1fFbipU8VecSetU32Routine(),
 		xaAirRtW1fU8VecSetU56Routine(),
 		xaAirRtW1fFbipU8VecSetU56Routine(),
+		xaAirRtW1fU8CopyAvxRoutine(),
 		xaAirRtW1fU8CopyRoutine(),
 		xaAirRtW1fU8VecCopyRoutine(),
 		xaAirRtW1fFbipU8VecCopyRoutine(),

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 229 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 230 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1430,6 +1430,12 @@ function xctRtKind(name) {
     al_equal(name, "rt_b_bytes_chacha20_poly1305_open") ||
     al_equal(name, "rt_b_bytes_aes256_gcm_siv_open"))) {
     return "aead-open";
+  } else if ((al_equal(name, "rt_b_secret_slot_aead_seal_into") ||
+    al_equal(name, "rt_fbip_secret_slot_aead_seal_into"))) {
+    return "sslot-seal-into";
+  } else if ((al_equal(name, "rt_b_secret_slot_aead_open_into") ||
+    al_equal(name, "rt_fbip_secret_slot_aead_open_into"))) {
+    return "sslot-open-into";
   } else if (al_equal(name, "rt_b_bytes_modexp_ct")) {
     return "modexp";
   } else if (al_equal(name, "rt_b_strbuf_new")) {
@@ -1537,6 +1543,8 @@ function xctRtWrite(c, kind, name, args, site, where) {
     return xctRtBlake2b(c, name, args, site, where);
   } else if ((al_equal(kind, "aead-ecb") || al_equal(kind, "aead-seal") || al_equal(kind, "aead-open"))) {
     return xctRtAead(c, kind, name, args, site, where);
+  } else if ((al_equal(kind, "sslot-seal-into") || al_equal(kind, "sslot-open-into"))) {
+    return xctRtSslotAeadInto(c, al_equal(kind, "sslot-open-into"), name, args, site, where);
   } else if (al_equal(kind, "modexp")) {
     return xctRtModexp(c, name, args, site, where);
   } else if (al_equal(kind, "strcopy")) {
@@ -1892,6 +1900,42 @@ function xctRtAead(c, kind, name, args, site, where) {
       : xctWithLn(xctPtrAv(site, "str"), ln)
   );
   return [c3, ret];
+}
+
+/**
+ * CT summary of `secret-slot-aead-{seal,open}-into` (`rt_b_` copy, `rt_fbip_` in place): dst/src/nonce/aad pointers,
+ * alg, handle, lengths and src-len must all be public; secret SecretSlot key + src/aad/nonce content taint dst bytes
+ * (with `open-into` returning a declassified `u8-vec | nil` verdict while keeping plaintext bytes secret-tainted).
+ */
+/** @param {XaiCfgMap} c @param {boolean} opn @param {string} name @param {readonly unknown[]} args @param {string} site @param {string} where */
+function xctRtSslotAeadInto(c, opn, name, args, site, where) {
+  const a0 = xctArg(args, 0n);
+  const a1 = xctArg(args, 1n);
+  const a2 = xctArg(args, 2n);
+  const a3 = xctArg(args, 3n);
+  const a4 = xctArg(args, 4n);
+  const a5 = xctArg(args, 5n);
+  const a6 = xctArg(args, 6n);
+  const c1 = xctNeedPub(xctNeedPub(xctNeedPub(c, a0, ("dst pointer passed to " + name), where), a1, ("alg passed to " + name), where), a2, ("secret-slot handle passed to " + name), where);
+  const c2 = xctNeedPub(xctNeedPub(xctNeedPub(xctNeedPub(c1, a3, ("nonce pointer passed to " + name), where), a4, ("aad pointer passed to " + name), where), a5, ("src pointer passed to " + name), where), a6, ("src-len passed to " + name), where);
+  const dids = xctBaseIds(a0);
+  const ids = append(dids, append(xctBaseIds(a3), append(xctBaseIds(a4), xctBaseIds(a5))));
+  const fb = xavStrStartsWithP(name, "rt_fbip_");
+  const [ms, mfx] = xctRgReadMeta(c2, ids);
+  const c3 = (al_truthy(ms) ? xctViol(c2, (where + ": secret length passed to " + name)) : c2);
+  const c4 = (al_truthy(fb) ? xctRgWriteLoop(c3, dids, 16n, true, null) : c3);
+  const c5 = xctRgPut(c4, site, null, true, null, "obj");
+  const rs = (
+    al_truthy(fb)
+      ? xctRsUnion(mapPut(new Map(), site, true), xctMemRs(a0))
+      : mapPut(new Map(), site, true)
+  );
+  const ret = (
+    al_truthy(opn)
+      ? xctWithPo(xctMk(null, 0n, 0n, null, null, rs, null), 5n)
+      : xctWithRs(xctPtrAv(site, "obj"), rs, null)
+  );
+  return [c5, ret];
 }
 
 /**

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 160 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 161 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2515,6 +2515,22 @@ export function xaMacRwClauses(cls: unknown, kstk: unknown, stbl: unknown, gid: 
 /**
  * Validates a typed `let`/`let*` binder `((x T) init)` and returns `(unique-base . raw-type)` so macro
  * expansion preserves the declared type for `xa-gtyp-*` checking.
+ * Strips a leading `!` from a unique container type symbol or parameterized form (for `(? !T)` binders).
+ */
+// local
+function xaStripUniqType(typ: unknown): unknown {
+  if (symbolp(typ)) {
+    return stringToSymbol(al_sub(al_str(typ), 1n, al_len(al_str(typ))));
+  } else if ((pairp(typ) && symbolp(head(typ)))) {
+    return cons(stringToSymbol(al_sub(al_str(head(typ)), 1n, al_len(al_str(head(typ))))), tail(typ));
+  } else {
+    return typ;
+  }
+}
+
+/**
+ * Validates a typed `let`/`let*` binder `((x T) init)` and returns `(cons utyp stripped-type)` (`utyp` is the
+ * base container name for `!T` and `(? !T)`, else nil).
  */
 export function xaMacRwBndTypeIn(b: unknown, stbl: unknown): unknown {
   if ((pairp(b) && pairp(head(b)))) {
@@ -2536,10 +2552,28 @@ export function xaMacRwBndTypeIn(b: unknown, stbl: unknown): unknown {
             }
           })()
       );
-      const _chk = xaNormTypeValIn(rawt, stbl, null, fntp, true);
+      const optU = (
+        pairp(rawt)
+          ? (
+            symbolp(head(rawt))
+              ? (
+                al_equal(al_str(head(rawt)), "?")
+                  ? (
+                    pairp(tail(rawt))
+                      ? ((tail(tail(rawt)) === null) ? xaTypeIsUniqueP(nth(1n, rawt)) : null)
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      );
+      const chkT = (al_truthy(optU) ? [sym("?"), xaStripUniqType(nth(1n, rawt))] : rawt);
+      const _chk = xaNormTypeValIn(chkT, stbl, null, fntp, true);
       const _bchk = xaBorChkNotHere(rawt);
-      const utyp = (al_truthy(xaTypeIsUniqueP(rawt)) ? xaTypeUniqueBase(rawt) : null);
-      return cons(utyp, rawt);
+      const utyp = (al_truthy(optU) ? xaTypeUniqueBase(nth(1n, rawt)) : (al_truthy(xaTypeIsUniqueP(rawt)) ? xaTypeUniqueBase(rawt) : null));
+      return cons(utyp, chkT);
     }
   } else {
     return null;

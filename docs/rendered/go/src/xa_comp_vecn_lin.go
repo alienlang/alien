@@ -1288,7 +1288,9 @@ func xaVlinSvSetSubtag(rtn any) any {
 		alEqual(rtn, "rt_b_u8_vec_copy") ||
 		alEqual(rtn, "rt_fbip_u8_vec_copy") ||
 		alEqual(rtn, "rt_b_u8_vec_fill") ||
-		alEqual(rtn, "rt_fbip_u8_vec_fill")) {
+		alEqual(rtn, "rt_fbip_u8_vec_fill") ||
+		alEqual(rtn, "rt_b_secret_slot_aead_seal_into") ||
+		alEqual(rtn, "rt_fbip_secret_slot_aead_seal_into")) {
 		return 248
 	} else if (alEqual(rtn, "rt_b_vec_set") || alEqual(rtn, "rt_fbip_vec_set")) {
 		return 104

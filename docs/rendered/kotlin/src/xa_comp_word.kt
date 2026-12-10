@@ -125,6 +125,12 @@ fun xaWordBuiltinInfo(name: Any?): Any? {
         name == "secret-slot-aead-open" -> {
             return listOf(5L, "rt_b_secret_slot_aead_open", "rt_clo_secret_slot_aead_open")
         }
+        name == "secret-slot-aead-seal-into" -> {
+            return listOf(7L, "rt_b_secret_slot_aead_seal_into", "rt_clo_secret_slot_aead_seal_into")
+        }
+        name == "secret-slot-aead-open-into" -> {
+            return listOf(7L, "rt_b_secret_slot_aead_open_into", "rt_clo_secret_slot_aead_open_into")
+        }
         name == "secret-slot-hmac-into" -> {
             return listOf(3L, "rt_b_secret_slot_hmac_into", "rt_clo_secret_slot_hmac_into")
         }
@@ -404,6 +410,12 @@ fun xaWordRetType(hn: Any?, argc: Any?): Any? {
         (argc == 5L && hn == "secret-slot-aead-seal") -> {
             return "str"
         }
+        (argc == 7L && hn == "secret-slot-aead-seal-into") -> {
+            return "u8-vec"
+        }
+        (argc == 7L && hn == "secret-slot-aead-open-into") -> {
+            return "opt:u8-vec"
+        }
         (argc == 3L && hn == "secret-slot-hmac-into") -> {
             return 1L
         }
@@ -513,6 +525,19 @@ fun xaWordArgType(hn: Any?, argc: Any?, idx: Any?): Any? {
                 return 1L
             } else {
                 return "str"
+            }
+        }
+        (argc == 7L && xaStrIn(hn, "secret-slot-aead-seal-into", "secret-slot-aead-open-into") != null) -> {
+            when {
+                (idx == 0L || idx == 5L) -> {
+                    return "u8-vec"
+                }
+                (idx == 3L || idx == 4L) -> {
+                    return "str"
+                }
+                else -> {
+                    return 1L
+                }
             }
         }
         (argc == 3L && xaStrIn(hn, "secret-slot-hmac-into", "secret-slot-hkdf-iv12") != null) -> {
@@ -723,10 +748,19 @@ fun xaWordRtKind(rtn: Any?): Any? {
             return "fix"
         }
         xaStrIn(
-            rtn, "rt_b_u8_vec_set_u16", "rt_fbip_u8_vec_set_u16", "rt_b_u8_vec_set_u32",
-            "rt_fbip_u8_vec_set_u32", "rt_b_u8_vec_set_u56", "rt_fbip_u8_vec_set_u56",
-            "rt_b_u8_vec_copy", "rt_fbip_u8_vec_copy", "rt_b_u8_vec_fill",
-            "rt_fbip_u8_vec_fill"
+            rtn,
+            "rt_b_u8_vec_set_u16",
+            "rt_fbip_u8_vec_set_u16",
+            "rt_b_u8_vec_set_u32",
+            "rt_fbip_u8_vec_set_u32",
+            "rt_b_u8_vec_set_u56",
+            "rt_fbip_u8_vec_set_u56",
+            "rt_b_u8_vec_copy",
+            "rt_fbip_u8_vec_copy",
+            "rt_b_u8_vec_fill",
+            "rt_fbip_u8_vec_fill",
+            "rt_b_secret_slot_aead_seal_into",
+            "rt_fbip_secret_slot_aead_seal_into"
         ) != null -> {
             return "u8-vec"
         }
@@ -818,7 +852,8 @@ fun xaWordRtArity2P(rtn: Any?): Any? {
             "rt_b_secret_slot_ct_eq"
         ) != null ||
         rtn == "rt_keccak4x_hw" ||
-        rtn == "rt_keccak1x_hw")
+        rtn == "rt_keccak1x_hw" ||
+        rtn == "rt_keccak1x_avx512")
 }
 
 // Runtime labels taking exactly one argument for the backend ABI descriptors: the ASCII case maps, the IEEE-754 bit
@@ -899,7 +934,8 @@ fun xaWordRtArity5P(rtn: Any?): Any? {
         "rt_b_secret_slot_aead_open",
         "rt_b_u8_vec_copy",
         "rt_fbip_u8_vec_copy",
-        "rt_b_u8_vec_eq_range"
+        "rt_b_u8_vec_eq_range",
+        "rt_keccak1x_absorb_avx512"
     )
 }
 

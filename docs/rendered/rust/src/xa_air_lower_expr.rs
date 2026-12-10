@@ -834,6 +834,8 @@ pub fn xa_air_l_ro_upd_idx(bn: Val, argc: Val) -> Val {
         0
     } else if ((argc == 5) && (bn == "u8-vec-copy")) {
         0
+    } else if ((argc == 7) && ((bn == "secret-slot-aead-seal-into") || (bn == "secret-slot-aead-open-into"))) {
+        0
     } else if ((argc == 7) && (bn == "f32-vec-dot-rows")) {
         6
     } else if ((argc == 6) && ((bn == "u8-vec-hamming-rows") || (bn == "u8-vec-adc-rows"))) {
@@ -857,7 +859,10 @@ pub fn xa_air_l_ro_upd_idx(bn: Val, argc: Val) -> Val {
 pub fn xa_air_l_ro_upd_base(bn: Val) -> Val {
     if (bn == "f32-vec-rng-select") {
         "i32-vec"
-    } else if ((bn == "u8-vec-blit-2d") || (bn == "u8-vec-copy")) {
+    } else if ((bn == "u8-vec-blit-2d") ||
+        (bn == "u8-vec-copy") ||
+        (bn == "secret-slot-aead-seal-into") ||
+        (bn == "secret-slot-aead-open-into")) {
         "u8-vec"
     } else if ((bn == "i64-vec-ntt") || (bn == "i64-vec-pqmul") || (bn == "i64-vec-ecc")) {
         "i64-vec"

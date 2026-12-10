@@ -753,6 +753,8 @@
     ((or (equal name "rt_b_bytes_aes128_gcm_open") (equal name "rt_b_bytes_aes256_gcm_open")
          (equal name "rt_b_bytes_aes128_gcm_open_iv") (equal name "rt_b_bytes_aes256_gcm_open_iv")
          (equal name "rt_b_bytes_chacha20_poly1305_open") (equal name "rt_b_bytes_aes256_gcm_siv_open")) "aead-open")
+    ((or (equal name "rt_b_secret_slot_aead_seal_into") (equal name "rt_fbip_secret_slot_aead_seal_into")) "sslot-seal-into")
+    ((or (equal name "rt_b_secret_slot_aead_open_into") (equal name "rt_fbip_secret_slot_aead_open_into")) "sslot-open-into")
     ((equal name "rt_b_bytes_modexp_ct") "modexp")
     ((equal name "rt_b_strbuf_new") "sbnew")
     ((equal name "rt_alloc") "alloc")
@@ -816,6 +818,8 @@
       ((equal kind "blake2b") (xct-rt-blake2b c name args site where))
       ((or (equal kind "aead-ecb") (equal kind "aead-seal") (equal kind "aead-open"))
        (xct-rt-aead c kind name args site where))
+      ((or (equal kind "sslot-seal-into") (equal kind "sslot-open-into"))
+       (xct-rt-sslot-aead-into c (equal kind "sslot-open-into") name args site where))
       ((equal kind "modexp") (xct-rt-modexp c name args site where))
       ((equal kind "strcopy") (xct-rt-strcopy c name args site where))
       ((equal kind "vmake")
@@ -1064,6 +1068,32 @@
                      (xct-with-po (xct-mk nil 0 0 nil nil (put (map) site t) nil) 2)
                      (xct-with-ln (xct-ptr-av site "str") ln))))
           (values c3 ret))))))
+
+;; CT summary of `secret-slot-aead-{seal,open}-into` (`rt_b_` copy, `rt_fbip_` in place): dst/src/nonce/aad pointers,
+;; alg, handle, lengths and src-len must all be public; secret SecretSlot key + src/aad/nonce content taint dst bytes
+;; (with `open-into` returning a declassified `u8-vec | nil` verdict while keeping plaintext bytes secret-tainted).
+(def xct-rt-sslot-aead-into ((c xai-cfg-map) (opn bool) (name str) (args list) (site str) (where str))
+  (let* ((a0 (xct-arg args 0)) (a1 (xct-arg args 1)) (a2 (xct-arg args 2))
+         (a3 (xct-arg args 3)) (a4 (xct-arg args 4)) (a5 (xct-arg args 5)) (a6 (xct-arg args 6))
+         (c1 (xct-need-pub (xct-need-pub (xct-need-pub c a0 (cat "dst pointer passed to " name) where)
+                                         a1 (cat "alg passed to " name) where)
+                           a2 (cat "secret-slot handle passed to " name) where))
+         (c2 (xct-need-pub (xct-need-pub (xct-need-pub (xct-need-pub c1 a3 (cat "nonce pointer passed to " name) where)
+                                                       a4 (cat "aad pointer passed to " name) where)
+                                         a5 (cat "src pointer passed to " name) where)
+                           a6 (cat "src-len passed to " name) where))
+         (dids (xct-base-ids a0))
+         (ids (append dids (append (xct-base-ids a3) (append (xct-base-ids a4) (xct-base-ids a5)))))
+         (fb (xav-str-starts-with-p name "rt_fbip_")))
+    (bind (ms mfx) (xct-rg-read-meta c2 ids)
+      (let* ((c3 (if ms (xct-viol c2 (cat where ": secret length passed to " name)) c2))
+             (c4 (if fb (xct-rg-write-loop c3 dids 16 t nil) c3))
+             (c5 (xct-rg-put c4 site nil t nil "obj"))
+             (rs (if fb (xct-rs-union (put (map) site t) (xct-mem-rs a0)) (put (map) site t)))
+             (ret (if opn
+                    (xct-with-po (xct-mk nil 0 0 nil nil rs nil) 5)
+                    (xct-with-rs (xct-ptr-av site "obj") rs nil))))
+        (values c5 ret)))))
 
 ;; CT summary of `bytes-modexp-ct`: all three string pointers (`base`, `exp`, `mod`) and their lengths must be public
 ;; (lengths fix the limb count, fixed-window iterations, and allocation); Montgomery exponentiation with constant-time

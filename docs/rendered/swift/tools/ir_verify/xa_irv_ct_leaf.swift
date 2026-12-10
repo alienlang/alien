@@ -1167,6 +1167,8 @@ func xclPolicy(_ arch: String, _ name: String) -> Any? {
                 ["rt_sha512_blocks_hw", 2, 0],
                 ["rt_sha512_blocks_avx512", 2, 0],
                 ["rt_keccak1x_hw", 2, 0],
+                ["rt_keccak1x_avx512", 2, 0],
+                ["rt_keccak1x_absorb_avx512", 2, 0],
                 ["rt_keccak4x_hw", 2, 0],
                 ["rt_ntt_avx2", 2, 4],
                 ["rt_pqmul_avx2", 2, 2],
@@ -1233,6 +1235,8 @@ func xclKnownLeaves(_ arch: String) -> Any? {
                 "rt_sha512_blocks_hw",
                 "rt_sha512_blocks_avx512",
                 "rt_keccak1x_hw",
+                "rt_keccak1x_avx512",
+                "rt_keccak1x_absorb_avx512",
                 "rt_keccak4x_hw",
                 "rt_ntt_avx2",
                 "rt_pqmul_avx2",
@@ -1990,6 +1994,19 @@ func xclX861b(_ code: String, _ p0: Int64, _ q: Int64, _ end: Int64, _ addr: Int
         return xclX86Movs(code, p0, q, end, pf, rex, b)
     } else if (b == 144 && bx == 0) {
         return xclIns(n1, 14, nil, nil, nil, -1, "nop")
+    } else if (b == 46 &&
+        pf == 1 &&
+        rex == 0 &&
+        (q + 9) <= end &&
+        code[q + 1] == 15 &&
+        code[q + 2] == 31 &&
+        code[q + 3] == 132 &&
+        code[q + 4] == 0 &&
+        code[q + 5] == 0 &&
+        code[q + 6] == 0 &&
+        code[q + 7] == 0 &&
+        code[q + 8] == 0) {
+        return xclIns(n1 + 8, 14, nil, nil, nil, -1, "nop")
     } else if b == 168 {
         if (q + 1) >= end {
             return xclBad(0, "truncated")
@@ -2070,7 +2087,14 @@ func xclX860f(_ code: String, _ p0: Int64, _ q: Int64, _ end: Int64, _ addr: Int
     } else {
         let b = code[q]
         let n1 = (q - p0) + 1
-        if b == 56 {
+        if b == 31 {
+            let mr = xclModrm(code, q + 1, end, rex)
+            if (mr == nil || !((mr[2] & 7) == 0)) {
+                return xclBad(n1, "unmodeled 0x0f 0x1f")
+            } else {
+                return xclIns(n1 + mr[0], 14, nil, nil, nil, -1, "nop")
+            }
+        } else if b == 56 {
             return xclX860f38(code, p0, q + 1, end, pf, rex)
         } else if b == 58 {
             return xclX860f3a(code, p0, q + 1, end, pf, rex)
@@ -2529,11 +2553,12 @@ func xclX86Evex(_ code: String, _ p0: Int64, _ q: Int64, _ end: Int64) -> Any? {
     }
 }
 
-/// EVEX operand form of (map, pp, opcode) as in `xcl-vex-form` (1 rvm, 2 rm, 3 vmi shift, 4 mr) and the memory operand
+/// EVEX operand form of (map, pp, opcode, w) as in `xcl-vex-form` (1 rvm, 2 rm, 3 vmi shift, 4 mr) and the memory operand
 /// size for vector length ll: (pair form size), form 0 = unmodeled. Full-vector operands have size 16 << ll; the
-/// 128 / 256-bit broadcast, insert and extract forms have their fixed tuple size.
-func xclEvexForm(_ mm: Int64, _ pp: Int64, _ o: Int64, _ ll: Int64) -> (Int64, Int64) {
+/// 128 / 256-bit broadcast, insert and extract forms have their fixed tuple size, and W-sensitive T1S forms validate W.
+func xclEvexForm(_ mm: Int64, _ pp: Int64, _ o: Int64, _ ll: Int64, _ w: Int64) -> (Int64, Int64) {
     let fv = 16 << ll
+    let w1 = !(w == 0)
     if (mm == 1 && pp == 1) {
         if member(o, [239, 254, 212, 219, 235, 223, 108, 109, 98, 106, 244, 250, 251]) != nil {
             return (1, fv)
@@ -2543,20 +2568,32 @@ func xclEvexForm(_ mm: Int64, _ pp: Int64, _ o: Int64, _ ll: Int64) -> (Int64, I
             return (3, fv)
         } else if o == 127 {
             return (4, fv)
+        } else if (o == 214 && ll == 0 && w1 != nil) {
+            return (4, 8)
+        } else if (o == 110 && ll == 0) {
+            return (9, (w1 != nil ? 8 : 4))
+        } else if (o == 126 && ll == 0) {
+            return (10, (w1 != nil ? 8 : 4))
         } else {
             return (0, 0)
         }
     } else if (mm == 1 && pp == 2) {
         if o == 111 {
             return (2, fv)
+        } else if (o == 126 && ll == 0 && w1 != nil) {
+            return (2, 8)
         } else if o == 127 {
             return (4, fv)
         } else {
             return (0, 0)
         }
     } else if (mm == 2 && pp == 1) {
-        if member(o, [0, 220, 221, 222, 223, 64]) != nil {
+        if member(o, [0, 220, 221, 222, 223, 64, 180, 181]) != nil {
             return (1, fv)
+        } else if (o == 88 && !(w1 != nil)) {
+            return (2, 4)
+        } else if (o == 89 && w1 != nil) {
+            return (2, 8)
         } else if (o == 90 && ll > 0) {
             return (2, 16)
         } else {
@@ -2581,24 +2618,27 @@ func xclEvexForm(_ mm: Int64, _ pp: Int64, _ o: Int64, _ ll: Int64) -> (Int64, I
     }
 }
 
-/// EVEX instruction at opcode byte q: extend ModRM.reg by EVEX.R' and a register rm by EVEX.X, scale a disp8 by the
-/// memory operand size, build through `xcl-vex-build`, then set the exact memory width; vpternlog also reads its
-/// destination.
+/// EVEX instruction at opcode byte q: extend ModRM.reg by EVEX.R' and a register rm by EVEX.X (rejecting EVEX.X == 0
+/// on GPR rm forms 9/10), scale a disp8 by the memory operand size, build through `xcl-vex-build`, then set the exact
+/// memory width; vpternlog and vpmadd52 also read their destination.
 func xclEvexOp(_ code: String, _ p0: Int64, _ q: Int64, _ end: Int64, _ rx: Int64, _ mm: Int64, _ pp: Int64, _ ll: Int64, _ v: Int64, _ e0: Int64) -> Any? {
     let o = code[q]
     let n1 = (q - p0) + 1
-    let fs = xclEvexForm(mm, pp, o, ll)
+    let fs = xclEvexForm(mm, pp, o, ll, (rx >> 3) & 1)
     let f = fs.0
     let nm = fs.1
     let mr0 = xclModrm(code, q + 1, end, rx)
-    if (f == 0 || mr0 == nil || (mm == 2 && o == 90 && mr0[1] == 3)) {
+    if (f == 0 ||
+        mr0 == nil ||
+        (mm == 2 && o == 90 && mr0[1] == 3) ||
+        ((f == 9 || f == 10) && mr0[1] == 3 && (e0 & 64) == 0)) {
         return xclBad(n1, "unmodeled EVEX opcode map " + String(mm) + " 0x" + xclHex(o))
     } else {
         let r3 = mr0[1] == 3
         let m0 = mr0[4]
         let l = (ll > 0 ? 1 : 0)
         let g = mr0[2] | (((e0 & 16) == 0 ? 16 : 0))
-        let e = (r3 != nil ? mr0[3] | (((e0 & 64) == 0 ? 16 : 0)) : mr0[3])
+        let e = ((r3 != nil && !(f == 9 || f == 10)) ? mr0[3] | (((e0 & 64) == 0 ? 16 : 0)) : mr0[3])
         let mem = ((!(r3 != nil) && mr0[1] == 1) ? vecSet(m0, 2, m0[2] * nm) : m0)
         let isz = ((mm == 3 || (mm == 1 && o >= 112 && o <= 115)) ? 1 : 0)
         let n = n1 + (mr0[0] + isz)
@@ -2608,7 +2648,7 @@ func xclEvexOp(_ code: String, _ p0: Int64, _ q: Int64, _ end: Int64, _ rx: Int6
             let ins = xclVexBuild(n, f, [mr0[0], mr0[1], g, e, mem], o, l, v, 4, (f == 1 && mm == 1 && o == 239))
             let im = ins[4]
             let ins1 = (im == nil ? ins : vecSet(ins, 4, xclMemw(im, nm, im[4])))
-            if (mm == 3 && o == 37) {
+            if ((mm == 3 && o == 37) || (mm == 2 && (o == 180 || o == 181))) {
                 return vecSet(ins1, 3, xavAppendFast(xclVk(g, l), ins1[3]))
             } else {
                 return ins1

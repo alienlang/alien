@@ -1015,6 +1015,8 @@ func xaUqRoUpdIdx(_ hn: Any?, _ argc: Any?) -> Any? {
         return 0
     } else if (argc == 5 && hn == "u8-vec-copy") {
         return 0
+    } else if (argc == 7 && xaStrIn(hn, "secret-slot-aead-seal-into", "secret-slot-aead-open-into") != nil) {
+        return 0
     } else if (argc == 7 && hn == "f32-vec-dot-rows") {
         return 6
     } else if (argc == 6 && xaStrIn(hn, "u8-vec-hamming-rows", "u8-vec-adc-rows") != nil) {
@@ -1060,7 +1062,15 @@ func xaUqDropBorrowNm(_ bs: Any?, _ nm: Any?, _ acc: Any?) -> Any? {
 /// reads every source byte before the call's writes reach it, so that borrow is exempt from the consumed-in-sibling check.
 func xaUqRoUpdBorrows(_ hn: Any?, _ ro: Any?, _ targ: Any?, _ env: Any?) -> Any? {
     let bs = xaUqCollectRoBorrows(ro, env, nil)
-    if (xaStrIn(hn, "u8-vec-blit-2d", "u8-vec-copy") != nil && symbolp(targ) && targ != nil) {
+    if (xaStrIn(
+            hn,
+            "u8-vec-blit-2d",
+            "u8-vec-copy",
+            "secret-slot-aead-seal-into",
+            "secret-slot-aead-open-into"
+        ) != nil &&
+        symbolp(targ) &&
+        targ != nil) {
         return xaUqDropBorrowNm(bs, String(targ), nil)
     } else {
         return bs

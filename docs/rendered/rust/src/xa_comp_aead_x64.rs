@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 281 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 278 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -526,8 +526,8 @@ fn xa_aead_wipe_frame(acc: Val, off: Val, n: Val) -> Val {
 }
 
 /// Emit `rt_aead_hw_probe(rdi=dummy) -> rax=flags` (bit layout above; 1 = portable only).
-/// `ALIEN_NO_HW_AEAD=1` forces 1, `ALIEN_NO_HW_AEAD=2` clears bits 3, 4 and 6 (the 4-block AES-NI and AVX2 leaves) and
-/// `ALIEN_NO_HW_AEAD=3` clears bit 6 (the 8-block ymm loops), so tests check every leaf bit-for-bit on one host.
+/// `ALIEN_NO_HW_AEAD=1` forces 1, `=2` clears bits 3, 4, 6 and 7 (4-block AES-NI / AVX2 leaves), `=3` clears bits
+/// 6 and 7 (no 512-bit VAES/IFMA loops), and `=4` clears only bit 7 (AVX-512 vpmuludq instead of IFMA).
 // local
 fn xa_rt_aead_probe_onto(acc: Val) -> Val {
     xa_asm(
@@ -575,13 +575,16 @@ fn xa_rt_aead_probe_onto(acc: Val) -> Val {
         jcc("ne", ".Laead_env_lp"),
         cmp_ri(0, 49),
         jcc("e", ".Laead_env_sw"),
-        mov_ri(7, -65),
+        mov_ri(7, -193),
         cmp_ri(0, 51),
+        jcc("e", ".Laead_env_none"),
+        mov_ri(7, -129),
+        cmp_ri(0, 52),
         jcc("e", ".Laead_env_none"),
         mov_ri(7, -1),
         cmp_ri(0, 50),
         jcc("ne", ".Laead_env_lp"),
-        mov_ri(7, -89),
+        mov_ri(7, -217),
         jmp(".Laead_env_none"),
         label(".Laead_env_sw"),
         add_ri(4, 24),
@@ -639,6 +642,10 @@ fn xa_rt_aead_probe_onto(acc: Val) -> Val {
         cmp_ri(11, 230),
         jcc("ne", ".Laead_probe_done"),
         or_ri(8, 16),
+        test_ri(3, 2097152),
+        jcc("e", ".Laead_probe_bw"),
+        or_ri(8, 128),
+        label(".Laead_probe_bw"),
         test_ri(3, 1073741824),
         jcc("e", ".Laead_probe_done"),
         test_ri(8, 8),
@@ -1065,6 +1072,14 @@ fn xa_aead_hpair(acc: Val, lo_src: Val, hi_src: Val, dst: Val) -> Val {
     )
 }
 
+/// Fill the VAES broadcast round keys, counter steps, and byte-swap mask in `[rsp + 448..1247]`.
+// local
+fn xa_aead_vaes_frame_tail(acc: Val, nr: Val) -> Val {
+    let a6 = xa_aead_store_u32s(xa_aead_store_u32s(xa_aead_yrk_loop(acc, 0, nr), 0, 1056, vec![1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0]), 0, 1120, vec![5, 0, 0, 0, 6, 0, 0, 0, 7, 0, 0, 0, 8, 0, 0, 0]);
+    let a7 = xa_aead_store_u32s(a6, 0, 1184, vec![8, 0, 0, 0, 8, 0, 0, 0]);
+    xa_aead_store_u32s(a7, 0, 1216, vec![202182159, 134810123, 67438087, 66051, 202182159, 134810123, 67438087, 66051])
+}
+
 /// With flags bit 3 (r8 = ctx, xmm10 = H^4'), compute H^5'..H^8' and fill the VAES frame: broadcast round keys,
 /// H pairs, counter steps and the ymm byte-swap mask (label prefix `p`).
 // local
@@ -1075,12 +1090,7 @@ fn xa_aead_vaes_setup(acc: Val, nr: Val, p: Val) -> Val {
     let a3 = xa_asm(xa_aead_ghash_mul(a2), movdqu_mx(4, 1280, 10));
     let a4 = xa_asm(xa_aead_ghash_mul(a3), movdqu_mx(4, 1296, 10));
     let a5 = xa_aead_hpair(xa_aead_hpair(xa_aead_hpair(xa_aead_hpair(a4, 1296, 1280, 928), 1264, 1248, 960), 368, 352, 992), 336, 320, 1024);
-    let a6 = xa_aead_store_u32s(xa_aead_store_u32s(xa_aead_yrk_loop(a5, 0, nr), 0, 1056, vec![1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0]), 0, 1120, vec![5, 0, 0, 0, 6, 0, 0, 0, 7, 0, 0, 0, 8, 0, 0, 0]);
-    let a7 = xa_aead_store_u32s(a6, 0, 1184, vec![8, 0, 0, 0, 8, 0, 0, 0]);
-    xa_asm(
-        xa_aead_store_u32s(a7, 0, 1216, vec![202182159, 134810123, 67438087, 66051, 202182159, 134810123, 67438087, 66051]),
-        label(concat(p, "_novaes"))
-    )
+    xa_asm(xa_aead_vaes_frame_tail(a5, nr), label(concat(p, "_novaes")))
 }
 
 /// Emit the VAES CTR loops (128 bytes per iteration), entered with rsi = in, rdx = out, rcx = remaining,
@@ -1126,50 +1136,32 @@ fn xa_aead_vaes_ctr(acc: Val, nr: Val, p: Val) -> Val {
     )
 }
 
-/// Add the 4 carry-less products of the byte-swapped ciphertext zmm(4 + j) (X folded into lane 0 when `xin` and
-/// j = 0) by the H quad at `[rsp + q + 64 j]` to lo zmm8 / hi zmm9 / middle zmm14 (`first` initializes them; zmm12
-/// temporary, `c` consumed). AES-128 (`nr` = 10) keeps Q0..Q3 in zmm27..zmm30, otherwise the quad is loaded into zmm11.
-// local
-fn xa_aead_zghash_acc(acc: Val, j: Val, first: Val, nr: Val, q: Val, xin: Val) -> Val {
-    let c = (4 + j);
-    let h = (if ((nr == 10) && (q == 1344)) { (27 + j) } else { 11 });
-    let a0 = xa_aead_z3(acc, 2, 0, 0, c, c, 31, -1);
-    let a1 = (if (al_truthy(&(xin)) && (j == 0)) { xa_aead_zxor(a0, c, c, 10) } else { a0 });
-    let a2 = (if (h == 11) { xa_aead_zld(a1, 11, 4, (q + (64 * j))) } else { a1 });
-    if al_truthy(&(first)) {
-        xa_aead_zxor(xa_aead_zclmul(xa_aead_zclmul(xa_aead_zclmul(xa_aead_zclmul(a2, 8, c, h, 0), 9, c, h, 17), 14, c, h, 1), c, c, h, 16), 14, 14, c)
-    } else {
-        let a3 = xa_aead_zxor(xa_aead_zclmul(a2, 12, c, h, 0), 8, 8, 12);
-        let a4 = xa_aead_zxor(xa_aead_zclmul(a3, 12, c, h, 17), 9, 9, 12);
-        xa_aead_z3(xa_aead_zclmul(xa_aead_zclmul(a4, 12, c, h, 1), c, c, h, 16), 3, 1, 37, 14, 12, c, 150)
-    }
-}
-
 /// Fold the middle zmm `mid` into zmm `lo` / `hi` and reduce every 128-bit lane into `hi` with the constant at
-/// `[rsp + 1600]` (two folds, as in `xa-aead-ghash-reduce`; temporary `t`).
+/// `[rsp + 1472]` (two folds, as in `xa-aead-ghash-reduce`; temporary `t`).
 // local
 fn xa_aead_zreduce(acc: Val, lo: Val, hi: Val, mid: Val, t: Val) -> Val {
     let a0 = xa_aead_ev(xa_aead_ev(acc, 2, 1, 1, 0, t, 115, 7, mid, 8), 2, 1, 1, 0, mid, 115, 3, mid, 8);
-    let a1 = xa_aead_evm(xa_aead_zxor(xa_aead_zxor(a0, lo, lo, t), hi, hi, mid), 2, 1, 3, 0, lo, 68, t, 4, 1600, 64, 0);
-    let a2 = xa_aead_evm(xa_aead_zxor(xa_aead_ev(a1, 2, 1, 1, 0, 0, 112, lo, lo, 78), lo, lo, t), 2, 1, 3, 0, lo, 68, t, 4, 1600, 64, 0);
+    let a1 = xa_aead_evm(xa_aead_zxor(xa_aead_zxor(a0, lo, lo, t), hi, hi, mid), 2, 1, 3, 0, lo, 68, t, 4, 1472, 64, 0);
+    let a2 = xa_aead_evm(xa_aead_zxor(xa_aead_ev(a1, 2, 1, 1, 0, 0, 112, lo, lo, 78), lo, lo, t), 2, 1, 3, 0, lo, 68, t, 4, 1472, 64, 0);
     xa_aead_z3(xa_aead_ev(a2, 2, 1, 1, 0, 0, 112, lo, lo, 78), 3, 1, 37, hi, lo, t, 150)
 }
 
-/// zmm `dst` = zmm `a` * zmm `h` lane-wise, reduced (`a` and `h` kept; temporaries `lo`, `mid`, `t`).
+/// Emit one 16-block paired Karatsuba GHASH part over big-endian block quads zmm4..zmm7 with H quads at `[r10 + q]`
+/// and Karatsuba middles at `[r10 + qk]`: `init` starts new lo / hi / mid_k sums, `xin` folds X into the first block,
+/// and `red` finishes `mid = mid_k ^ lo ^ hi`, reduces, and folds the 4 lanes into xmm10 (X).
 // local
-fn xa_aead_zmulr(acc: Val, dst: Val, a: Val, h: Val, lo: Val, mid: Val, t: Val) -> Val {
-    let a0 = xa_aead_zclmul(xa_aead_zclmul(xa_aead_zclmul(xa_aead_zclmul(acc, lo, a, h, 0), dst, a, h, 17), mid, a, h, 1), t, a, h, 16);
-    xa_aead_zreduce(xa_aead_zxor(a0, mid, mid, t), lo, dst, mid, t)
-}
-
-/// Emit one 16-block GHASH part over the big-endian block quads zmm4..zmm7 with the H quads at `[rsp + q]`: `init`
-/// starts new lo / hi / middle sums, `xin` folds X into the first block, and `red` reduces and folds the 4 lanes into
-/// xmm10 (X).
-// local
-fn xa_aead_zghash_part(acc: Val, nr: Val, q: Val, xin: Val, init: Val, red: Val) -> Val {
-    let a0 = xa_aead_zghash_acc(xa_aead_zghash_acc(xa_aead_zghash_acc(xa_aead_zghash_acc(acc, 0, init, nr, q, xin), 1, None, nr, q, xin), 2, None, nr, q, xin), 3, None, nr, q, xin);
+fn xa_aead_zghash_part(acc: Val, nr: Val, q: Val, qk: Val, xin: Val, init: Val, red: Val) -> Val {
+    let a0 = xa_aead_gcm_zghash_k_pair(
+        xa_aead_gcm_zghash_k_pair(acc, 0, init, nr, q, qk, xin),
+        2,
+        None,
+        nr,
+        q,
+        qk,
+        xin
+    );
     if al_truthy(&(red)) {
-        xa_aead_xvpxor(xa_aead_vextracti128(xa_aead_vx(xa_aead_ev(xa_aead_zreduce(a0, 8, 9, 14, 12), 2, 1, 3, 1, 0, 59, 9, 12, 1), 1, 1, 1, 9, 239, 9, 12, -1), 12, 9, 1), 10, 9, 12)
+        xa_aead_xvpxor(xa_aead_vextracti128(xa_aead_vx(xa_aead_ev(xa_aead_zreduce(xa_aead_z3(a0, 3, 1, 37, 14, 8, 9, 150), 8, 9, 14, 12), 2, 1, 3, 1, 0, 59, 9, 12, 1), 1, 1, 1, 9, 239, 9, 12, -1), 12, 9, 1), 10, 9, 12)
     } else {
         a0
     }
@@ -1218,60 +1210,38 @@ fn xa_aead_zld4(acc: Val) -> Val {
     xa_aead_zld(xa_aead_zld(xa_aead_zld(xa_aead_zld(acc, 4, 6, 0), 5, 6, 64), 6, 6, 128), 7, 6, 192)
 }
 
-/// Broadcast round keys rk[r..nr] into zmm(16 + r).
+/// Broadcast round keys rk[r..nr] from `[base + off0 + 16*r]` into zmm(16 + r).
 // local
-fn xa_aead_zrk_loop(acc: Val, r: Val, nr: Val) -> Val {
+fn xa_aead_zrk_loop(acc: Val, base: Val, off0: Val, r: Val, nr: Val) -> Val {
     if (r > nr) {
         acc
     } else {
-        xa_aead_zrk_loop(xa_aead_zbcast(acc, (16 + r), (16 * r)), (r + 1), nr)
+        xa_aead_zrk_loop(xa_aead_evm(acc, 2, 1, 2, 0, 0, 90, (16 + r), base, (off0 + (16 * r)), 16, -1), base, off0, (r + 1), nr)
     }
 }
 
-/// Emit `vinserti32x4 zmm_dst, zmm_src, [rsp + off], imm8`.
+/// Fill the zmm state: counters xmm11 + 1..4 in zmm13, byte-swap mask, reduction constant, counter step (zmm15),
+/// round keys (directly from cache on cached calls to avoid store-to-load stalls), and base pointer r10.
 // local
-fn xa_aead_zins_m(acc: Val, dst: Val, src: Val, off: Val, imm: Val) -> Val {
-    xa_aead_evm(acc, 2, 1, 3, 0, src, 56, dst, 4, off, 16, imm)
-}
-
-/// Compute the H quads in registers and store them: Q3 (zmm0) = H^4'..H^1', Q2 (zmm2) = Q3 * H^4,
-/// Q1 (zmm4) = Q3 * H^8 and Q0 (zmm8) = Q2 * H^8, then Q4..Q7 = Q0..Q3 * H^16 (3 dependent multiply levels); AES-128
-/// also copies Q0..Q3 into zmm27..zmm30.
-// local
-fn xa_aead_zhpow(acc: Val, nr: Val) -> Val {
-    let a0 = xa_aead_zins_m(xa_aead_zins_m(xa_aead_zins_m(xa_aead_zbcast(acc, 0, 368), 0, 0, 352, 1), 0, 0, 336, 2), 0, 0, 320, 3);
-    let a1 = xa_aead_zmulr(xa_aead_zbcast(a0, 1, 368), 2, 0, 1, 3, 5, 6);
-    let a2 = xa_aead_zmulr(xa_aead_zmulr(xa_aead_z3(a1, 3, 1, 67, 3, 2, 2, 0), 4, 0, 3, 5, 6, 7), 8, 2, 3, 9, 12, 14);
-    let a3 = xa_aead_zmulr(xa_aead_zmulr(xa_aead_z3(a2, 3, 1, 67, 15, 8, 8, 0), 1, 8, 15, 3, 5, 6), 7, 4, 15, 9, 12, 14);
-    let a4 = xa_aead_zmulr(xa_aead_zmulr(a3, 3, 2, 15, 5, 6, 9), 5, 0, 15, 6, 12, 14);
-    let a5 = xa_aead_zst(xa_aead_zst(xa_aead_zst(xa_aead_zst(a4, 4, 1344, 8), 4, 1408, 4), 4, 1472, 2), 4, 1536, 0);
-    let a6 = xa_aead_zst(xa_aead_zst(xa_aead_zst(xa_aead_zst(a5, 4, 1664, 1), 4, 1728, 7), 4, 1792, 3), 4, 1856, 5);
-    if (nr == 10) {
-        xa_aead_ev(xa_aead_ev(xa_aead_ev(xa_aead_ev(a6, 2, 1, 1, 1, 0, 111, 27, 8, -1), 2, 1, 1, 1, 0, 111, 28, 4, -1), 2, 1, 1, 1, 0, 111, 29, 2, -1), 2, 1, 1, 1, 0, 111, 30, 0, -1)
-    } else {
-        a6
-    }
-}
-
-/// Fill the zmm frame: the counters xmm11 + 1..4 into the lanes of zmm13 (built in xmm0..xmm3), round keys,
-/// byte-swap mask, reduction constant, H quads and the counter step (zmm15).
-// local
-fn xa_aead_zsetup(acc: Val, nr: Val) -> Val {
+fn xa_aead_zsetup(acc: Val, nr: Val, p: Val) -> Val {
     let a0 = xa_aead_vxm(xa_aead_vxm(xa_aead_vxm(xa_aead_vxm(acc, 0, 1, 1, 11, 254, 0, 4, 304, -1), 0, 1, 1, 0, 254, 1, 4, 304, -1), 0, 1, 1, 1, 254, 2, 4, 304, -1), 0, 1, 1, 2, 254, 3, 4, 304, -1);
     let a1 = xa_aead_ev(xa_aead_ev(xa_aead_ev(a0, 2, 1, 3, 0, 0, 56, 13, 1, 1), 2, 1, 3, 0, 13, 56, 13, 2, 2), 2, 1, 3, 0, 13, 56, 13, 3, 3);
-    let a2 = xa_aead_zbcast(xa_aead_zrk_loop(xa_asm(a1, movdqu_mx(4, 1312, 6)), 0, nr), 31, 1312);
-    let a3 = xa_aead_zst(xa_aead_zbcast(xa_asm(a2, movdqu_mx(4, 256, 7)), 12, 256), 4, 1600, 12);
-    xa_aead_zbcast(xa_aead_store_u32s(xa_aead_zhpow(a3, nr), 0, 256, vec![4, 0, 0, 0]), 15, 256)
-}
-
-/// Store zmm16 (zero) over the `n` 64-byte frame slots from `[rsp + off]`.
-// local
-fn xa_aead_zwipe_slots(acc: Val, off: Val, n: Val) -> Val {
-    if (n == 0) {
-        acc
+    let a2 = xa_aead_zbcast(xa_asm(a1, movdqu_mx(4, 1536, 6)), 31, 1536);
+    let a3 = xa_aead_zst(xa_aead_zbcast(xa_asm(a2, movdqu_mx(4, 256, 7)), 12, 256), 4, 1472, 12);
+    let a4 = xa_asm(a3, mov_rm(0, 8, 96), cmp_ri(0, 0), jcc("ne", concat(p, "_z_ch")));
+    let a5 = xa_aead_gcm_zhpow_to(xa_aead_zrk_loop(a4, 4, 0, 0, nr), 4);
+    let a6 = if (nr == 10) {
+        xa_aead_ev(xa_aead_ev(xa_aead_ev(xa_aead_ev(a5, 2, 1, 1, 1, 0, 111, 27, 8, -1), 2, 1, 1, 1, 0, 111, 28, 4, -1), 2, 1, 1, 1, 0, 111, 29, 2, -1), 2, 1, 1, 1, 0, 111, 30, 0, -1)
     } else {
-        xa_aead_zwipe_slots(xa_aead_zst(acc, 4, off, 16), (off + 64), (n - 1))
-    }
+        a5
+    };
+    let a7 = xa_aead_zrk_loop(xa_asm(a6, mov_rr(10, 4), jmp(concat(p, "_z_hd")), label(concat(p, "_z_ch")), mov_rm(10, 8, 88)), 10, 64, 0, nr);
+    let a8 = if (nr == 10) {
+        xa_aead_zld(xa_aead_zld(xa_aead_zld(xa_aead_zld(a7, 27, 10, 960), 28, 10, 1024), 29, 10, 1088), 30, 10, 1152)
+    } else {
+        a7
+    };
+    xa_aead_zbcast(xa_aead_store_u32s(xa_asm(a8, label(concat(p, "_z_hd"))), 0, 256, vec![4, 0, 0, 0]), 15, 256)
 }
 
 /// Zero zmm`i`..zmm31 (vzeroupper does not reach them).
@@ -1285,19 +1255,19 @@ fn xa_aead_zwipe_regs(acc: Val, i: Val) -> Val {
 }
 
 /// Leave the zmm path: last used counter into xmm11, clear the upper register state, reload the xmm constants
-/// (mask, reduction constant, H^1' and its middle) and wipe zmm16..zmm31 and the H-derived frame slots.
+/// (mask, reduction constant, H^1' and its middle) and wipe zmm16..zmm31 (frame slots are wiped in xa-aead-gcm-wipe-any).
 // local
 fn xa_aead_zexit(acc: Val) -> Val {
     let a0 = xa_aead_vxm(xa_aead_ev(acc, 2, 1, 3, 0, 0, 57, 13, 11, 0), 0, 1, 1, 11, 250, 11, 4, 304, -1);
     let a1 = xa_asm(
         a0,
         vzeroupper(),
-        movdqu_xm(6, 4, 1312),
-        movdqu_xm(7, 4, 1600),
+        movdqu_xm(6, 4, 1536),
+        movdqu_xm(7, 4, 1472),
         movdqu_xm(8, 4, 320),
         movdqu_xm(9, 4, 384)
     );
-    xa_aead_zwipe_regs(xa_aead_zwipe_slots(xa_aead_zwipe_slots(xa_aead_zxor(a1, 16, 16, 16), 1344, 4), 1664, 4), 17)
+    xa_aead_zwipe_regs(xa_aead_zxor(a1, 16, 16, 16), 17)
 }
 
 /// Emit the 16-block CTR loops for flags bit 6 with at least 256 bytes, entered like `xa-aead-vaes-ctr` and leaving
@@ -1316,42 +1286,42 @@ fn xa_aead_zaes_ctr(acc: Val, nr: Val, p: Val) -> Val {
         vzeroupper()
     );
     let a1 = xa_asm(
-        xa_aead_zstep(xa_asm(xa_aead_zsetup(a0, nr), cmp_ri(9, 0), jcc("ne", concat(p, "_zo"))), nr, None, vec![4, 5, 6, 7]),
+        xa_aead_zstep(xa_asm(xa_aead_zsetup(a0, nr, p), cmp_ri(9, 0), jcc("ne", concat(p, "_zo"))), nr, None, vec![4, 5, 6, 7]),
         label(concat(p, "_zs1")),
         cmp_ri(1, 256),
         jcc("b", concat(p, "_zf1"))
     );
     let a2 = xa_asm(
-        xa_aead_zstep(a1, nr, xa_aead_zghash_part(None, nr, 1664, true, true, None), vec![4, 5, 6, 7]),
+        xa_aead_zstep(a1, nr, xa_aead_zghash_part(None, nr, 1216, 704, true, true, None), vec![4, 5, 6, 7]),
         cmp_ri(1, 256),
         jcc("b", concat(p, "_zf2"))
     );
     let a3 = xa_asm(
-        xa_aead_zstep(a2, nr, xa_aead_zghash_part(None, nr, 1344, None, None, true), vec![4, 5, 6, 7]),
+        xa_aead_zstep(a2, nr, xa_aead_zghash_part(None, nr, 960, 448, None, None, true), vec![4, 5, 6, 7]),
         jmp(concat(p, "_zs1")),
         label(concat(p, "_zf1"))
     );
     let a4 = xa_asm(
-        xa_aead_zghash_part(a3, nr, 1344, true, true, true),
+        xa_aead_zghash_part(a3, nr, 960, 448, true, true, true),
         jmp(concat(p, "_zx")),
         label(concat(p, "_zf2"))
     );
     let a5 = xa_asm(
-        xa_aead_zghash_part(a4, nr, 1344, None, None, true),
+        xa_aead_zghash_part(a4, nr, 960, 448, None, None, true),
         jmp(concat(p, "_zx")),
         label(concat(p, "_zo")),
         cmp_ri(1, 512),
         jcc("b", concat(p, "_zo1"))
     );
-    let a6 = xa_aead_zstep(xa_aead_zld4(a5), nr, xa_aead_zghash_part(None, nr, 1664, true, true, None), vec![0, 1, 2, 3]);
+    let a6 = xa_aead_zstep(xa_aead_zld4(a5), nr, xa_aead_zghash_part(None, nr, 1216, 704, true, true, None), vec![0, 1, 2, 3]);
     let a7 = xa_asm(
-        xa_aead_zstep(xa_aead_zld4(a6), nr, xa_aead_zghash_part(None, nr, 1344, None, None, true), vec![0, 1, 2, 3]),
+        xa_aead_zstep(xa_aead_zld4(a6), nr, xa_aead_zghash_part(None, nr, 960, 448, None, None, true), vec![0, 1, 2, 3]),
         jmp(concat(p, "_zo")),
         label(concat(p, "_zo1")),
         cmp_ri(1, 256),
         jcc("b", concat(p, "_zx"))
     );
-    let a8 = xa_aead_zstep(xa_aead_zld4(a7), nr, xa_aead_zghash_part(None, nr, 1344, true, true, true), vec![0, 1, 2, 3]);
+    let a8 = xa_aead_zstep(xa_aead_zld4(a7), nr, xa_aead_zghash_part(None, nr, 960, 448, true, true, true), vec![0, 1, 2, 3]);
     xa_asm(xa_aead_zexit(xa_asm(a8, label(concat(p, "_zx")))), label(concat(p, "_z_skip")))
 }
 
@@ -1395,10 +1365,10 @@ fn xa_aead_gcm_bulk4_onto(acc: Val, nr: Val, p: Val) -> Val {
         movdqu_mx(2, 48, 3),
         cmp_ri(9, 0),
         jcc("e", concat(p, "_bulk4_h")),
-        movdqu_xm(0, 6, 0),
-        movdqu_xm(1, 6, 16),
-        movdqu_xm(2, 6, 32),
-        movdqu_xm(3, 6, 48),
+        movdqa_xx(0, 4),
+        movdqa_xx(1, 5),
+        movdqa_xx(2, 12),
+        movdqa_xx(3, 13),
         label(concat(p, "_bulk4_h"))
     );
     let a3 = xa_aead_ghash4(a2);
@@ -1526,18 +1496,75 @@ fn xa_aead_gcm_j0_onto(acc: Val, p: Val) -> Val {
     xa_asm(a4, movdqa_xx(11, 10), pshufb_xx(11, 6), label(concat(p, "_j0_done")))
 }
 
-/// Emit GCM setup for `nr` rounds: key schedule, constants, H^1..H^4, VAES setup, J0 and E(K, J0), zero X, then GHASH AAD.
-/// Leaves r8 = ctx.
+/// Emit GCM key-schedule + H-power setup with optional pre-expanded cache (ctx[88]=cache_ptr, ctx[96]=0 uncached /
+/// 1 MISS populate / 2 HIT reuse). Leaves r8 = ctx, xmm6 = bswap, xmm7 = poly, xmm8 = H^1', xmm9 = H^1'_k.
+// local
+fn xa_aead_gcm_key_setup(acc: Val, nr: Val, p: Val) -> Val {
+    let a0 = xa_aead_load_xmm128(xa_aead_load_xmm128(xa_aead_store_u32s(acc, 0, 304, vec![1, 0, 0, 0]), 6, 0, 256, vec![202182159, 134810123, 67438087, 66051]), 7, 0, 256, vec![0, 3254779904, 0, 0]);
+    let a1 = xa_asm(
+        a0,
+        mov_rm(8, 4, 272),
+        mov_rm(0, 8, 96),
+        cmp_ri(0, 2),
+        jcc("e", concat(p, "_chit")),
+        mov_rm(7, 8, 0)
+    );
+    let a2 = xa_aead_enc1(xa_asm(xa_aead_expand_onto(a1, nr), pxor_xx(8, 8)), 8, nr);
+    let a3 = xa_aead_vaes_setup(xa_asm(
+        xa_aead_gcm_hpowers_onto(xa_aead_ghash_init_h(xa_asm(a2, pshufb_xx(8, 6)))),
+        mov_rm(8, 4, 272)
+    ), nr, p);
+    let a4 = xa_asm(a3, mov_rm(0, 8, 96), cmp_ri(0, 1), jcc("ne", concat(p, "_sj0")), mov_rm(10, 8, 88));
+    let a5 = xa_aead_gcm_copy16(xa_aead_gcm_copy16(a4, 10, 64, 4, 0, (nr + 1)), 10, 320, 4, 320, 8);
+    let a6 = xa_asm(
+        a5,
+        mov_rm(0, 8, 72),
+        test_ri(0, 64),
+        jcc("ne", concat(p, "_cmz")),
+        and_ri(0, 72),
+        cmp_ri(0, 8),
+        jcc("ne", concat(p, "_sj0"))
+    );
+    let a7 = xa_asm(
+        xa_aead_gcm_copy16(a6, 10, 1472, 4, 928, 8),
+        jmp(concat(p, "_sj0")),
+        label(concat(p, "_cmz")),
+        vzeroupper(),
+        movdqu_mx(4, 1536, 6),
+        movdqu_mx(4, 256, 7)
+    );
+    let a8 = xa_aead_gcm_zhpow_to(xa_aead_zst(xa_aead_zbcast(a7, 12, 256), 4, 1472, 12), 10);
+    let a9 = xa_asm(
+        a8,
+        vzeroupper(),
+        movdqu_xm(6, 4, 1536),
+        movdqu_xm(7, 4, 1472),
+        movdqu_xm(8, 4, 320),
+        movdqu_xm(9, 4, 384),
+        jmp(concat(p, "_sj0")),
+        label(concat(p, "_chit")),
+        mov_rm(10, 8, 88)
+    );
+    let a10 = xa_asm(
+        xa_aead_gcm_copy16(xa_aead_gcm_copy16(a9, 4, 0, 10, 64, (nr + 1)), 4, 320, 10, 320, 8),
+        movdqu_xm(8, 10, 320),
+        movdqu_xm(9, 10, 384),
+        mov_rm(0, 8, 72),
+        and_ri(0, 72),
+        cmp_ri(0, 8),
+        jcc("ne", concat(p, "_sj0"))
+    );
+    xa_asm(
+        xa_aead_vaes_frame_tail(xa_aead_gcm_copy16(a10, 4, 928, 10, 1472, 8), nr),
+        label(concat(p, "_sj0"))
+    )
+}
+
+/// Emit GCM setup for `nr` rounds: key schedule / cache load, constants, H^1..H^4, VAES setup, J0 and E(K, J0), zero X,
+/// then GHASH AAD. Leaves r8 = ctx.
 // local
 fn xa_aead_gcm_setup_onto(acc: Val, nr: Val, p: Val) -> Val {
-    let a1 = xa_aead_expand_onto(acc, nr);
-    let a1b = xa_aead_store_u32s(a1, 0, 304, vec![1, 0, 0, 0]);
-    let a1c = xa_aead_load_xmm128(a1b, 6, 0, 256, vec![202182159, 134810123, 67438087, 66051]);
-    let a1d = xa_aead_load_xmm128(a1c, 7, 0, 256, vec![0, 3254779904, 0, 0]);
-    let a3 = xa_aead_enc1(xa_asm(a1d, pxor_xx(8, 8)), 8, nr);
-    let a4 = xa_aead_gcm_hpowers_onto(xa_aead_ghash_init_h(xa_asm(a3, pshufb_xx(8, 6))));
-    let a4b = xa_aead_vaes_setup(xa_asm(a4, mov_rm(8, 4, 272)), nr, p);
-    let a5 = xa_asm(xa_aead_gcm_j0_onto(a4b, p), movdqa_xx(0, 11));
+    let a5 = xa_asm(xa_aead_gcm_j0_onto(xa_aead_gcm_key_setup(acc, nr, p), p), movdqa_xx(0, 11));
     let a6 = xa_aead_enc1(a5, 0, nr);
     let a7 = xa_asm(
         a6,
@@ -1568,22 +1595,22 @@ fn xa_aead_gcm_setup_onto(acc: Val, nr: Val, p: Val) -> Val {
     )
 }
 
-/// Zero the first 1312 bytes of the GCM frame (round keys, H powers, keystream and tag scratch) and xmm0..xmm15
+/// Zero the first 1472 bytes of the GCM frame (round keys, H powers, Q/Qk, keystream and tag scratch) and xmm0..xmm15
 /// before return (legacy SSE only, so the AES-NI path never needs AVX; the VAES loops already ran vzeroupper and the
-/// zmm loop wiped zmm16..zmm31 and its frame slots).
+/// zmm loop wiped zmm16..zmm31).
 // local
 fn xa_aead_gcm_wipe(acc: Val) -> Val {
-    xa_aead_zero_xmms(xa_aead_wipe16(xa_asm(acc, pxor_xx(1, 1)), 0, 82), 0)
+    xa_aead_zero_xmms(xa_aead_wipe16(xa_asm(acc, pxor_xx(1, 1)), 0, 92), 0)
 }
 
-/// Zero the first 1312 frame bytes with 512-bit stores, then every zmm0..zmm15 (`vzeroall`), when flags bit 6 is set
+/// Zero the first 1472 frame bytes with 23 512-bit stores, then every zmm0..zmm15 (`vzeroall`), when flags bit 6 is set
 /// (r8 = ctx), else run `xa-aead-gcm-wipe`; label prefix `p`.
 // local
 fn xa_aead_gcm_wipe_any(acc: Val, p: Val) -> Val {
     let a0 = xa_asm(acc, mov_rm(9, 8, 72), test_ri(9, 64), jcc("e", concat(p, "_wsse")));
     xa_asm(
         xa_aead_gcm_wipe(xa_asm(
-            xa_aead_vzeroall(xa_aead_yst(xa_aead_zwipe_frame(xa_aead_zxor(a0, 0, 0, 0), 0, 20), 4, 1280, 0)),
+            xa_aead_vzeroall(xa_aead_zwipe_frame(xa_aead_zxor(a0, 0, 0, 0), 0, 23)),
             jmp(concat(p, "_wdone")),
             label(concat(p, "_wsse"))
         )),
@@ -1606,7 +1633,7 @@ fn xa_aead_zwipe_frame(acc: Val, off: Val, n: Val) -> Val {
 /// on mismatch. Return 1 on success, 0 on tag mismatch.
 // local
 fn xa_rt_aead_gcm_onto(acc: Val, nr: Val, name: Val, p: Val) -> Val {
-    let a0 = xa_asm(acc, label(name), sub_ri(4, 1920), mov_mr(4, 272, 7), mov_rm(7, 7, 0));
+    let a0 = xa_asm(acc, label(name), sub_ri(4, 1600), mov_mr(4, 272, 7));
     let a11 = xa_asm(
         xa_aead_gcm_setup_onto(a0, nr, p),
         mov_rm(8, 4, 272),
@@ -1658,7 +1685,7 @@ fn xa_rt_aead_gcm_onto(acc: Val, nr: Val, name: Val, p: Val) -> Val {
         label(concat(p, "_exit")),
         mov_rm(8, 4, 272)
     );
-    xa_asm(xa_aead_gcm_wipe_any(a16, p), add_ri(4, 1920), ret())
+    xa_asm(xa_aead_gcm_wipe_any(a16, p), add_ri(4, 1600), ret())
 }
 
 /// Emit the AES-128-GCM leaf `rt_aead_aes128_gcm_hw` (10 rounds).
@@ -2999,13 +3026,15 @@ fn xa_rt_pqmul_avx2_onto(acc: Val) -> Val {
 }
 
 /// Emit an environment + CPUID capability probe at label lbl (local labels prefixed pfx): returns 1 (portable) when
-/// the 16-byte variable name with the four little-endian words envw is set to exactly "1", fail-val when AVX state
-/// (CPUID.1:ECX OSXSAVE + AVX, XCR0 bits 1-2) or any CPUID.7.0:EBX bit of ebx-mask is missing, otherwise ok-val.
+/// the 16-byte variable name with the four little-endian words envw is set to "1", fail-val when AVX state
+/// (CPUID.1:ECX OSXSAVE + AVX, XCR0 bits 1-2) or any CPUID.7.0:EBX bit of ebx-mask is missing, ok-val otherwise,
+/// and upgrades to zval when zmask > 0, the env var is not "2", XCR0 has bits 1,2,5,6,7 (0xE6) and EBX has zmask.
 // local
-fn xa_rt_env_cpuid_probe_onto(acc: Val, lbl: Val, pfx: Val, envw: Val, ebx_mask: Val, fail_val: Val, ok_val: Val) -> Val {
-    xa_asm(
+fn xa_rt_env_cpuid_probe_onto(acc: Val, lbl: Val, pfx: Val, envw: Val, ebx_mask: Val, fail_val: Val, ok_val: Val, zmask: Val, zval: Val) -> Val {
+    let a0 = xa_asm(
         acc,
         label(lbl),
+        xor_rr(11, 11),
         mov_rrip(8, "rt_cli_envp"),
         cmp_ri(8, 0),
         jcc("e", concat(pfx, "cpuid")),
@@ -3039,15 +3068,35 @@ fn xa_rt_env_cpuid_probe_onto(acc: Val, lbl: Val, pfx: Val, envw: Val, ebx_mask:
         label(concat(pfx, "env_hit")),
         movzx_rm8(0, 9, 0),
         cmp_ri(0, 49),
-        jcc("ne", concat(pfx, "env_lp")),
+        jcc("ne", (if (zmask > 0) { concat(pfx, "env_c2") } else { concat(pfx, "env_lp") })),
         movzx_rm8(0, 9, 1),
         cmp_ri(0, 0),
         jcc("ne", concat(pfx, "env_lp")),
         add_ri(4, 24),
         mov_ri(0, 1),
-        ret(),
-        label(concat(pfx, "env_none")),
-        add_ri(4, 24),
+        ret()
+    );
+    let a1 = if (zmask > 0) {
+        xa_asm(
+            a0,
+            label(concat(pfx, "env_c2")),
+            cmp_ri(0, 50),
+            jcc("ne", concat(pfx, "env_lp")),
+            movzx_rm8(0, 9, 1),
+            cmp_ri(0, 0),
+            jcc("ne", concat(pfx, "env_lp")),
+            mov_ri(11, 1),
+            jmp(concat(pfx, "env_done")),
+            label(concat(pfx, "env_none")),
+            xor_rr(11, 11),
+            label(concat(pfx, "env_done")),
+            add_ri(4, 24)
+        )
+    } else {
+        xa_asm(a0, label(concat(pfx, "env_none")), add_ri(4, 24))
+    };
+    let a2 = xa_asm(
+        a1,
         label(concat(pfx, "cpuid")),
         push(3),
         mov_ri(8, fail_val),
@@ -3059,6 +3108,7 @@ fn xa_rt_env_cpuid_probe_onto(acc: Val, lbl: Val, pfx: Val, envw: Val, ebx_mask:
         jcc("ne", concat(pfx, "done")),
         xor_rr(1, 1),
         xgetbv(),
+        mov_rr(10, 0),
         and_ri(0, 6),
         cmp_ri(0, 6),
         jcc("ne", concat(pfx, "done")),
@@ -3070,22 +3120,38 @@ fn xa_rt_env_cpuid_probe_onto(acc: Val, lbl: Val, pfx: Val, envw: Val, ebx_mask:
         mov_ri(0, 7),
         xor_rr(1, 1),
         cpuid(),
+        mov_rr(9, 3),
         and_ri(3, ebx_mask),
         cmp_ri(3, ebx_mask),
         jcc("ne", concat(pfx, "done")),
-        mov_ri(8, ok_val),
-        label(concat(pfx, "done")),
-        pop(3),
-        mov_rr(0, 8),
-        ret()
-    )
+        mov_ri(8, ok_val)
+    );
+    let a3 = if (zmask > 0) {
+        xa_asm(
+            a2,
+            test_rr(11, 11),
+            jcc("ne", concat(pfx, "done")),
+            and_ri(10, 230),
+            cmp_ri(10, 230),
+            jcc("ne", concat(pfx, "done")),
+            mov_ri(0, zmask),
+            and_rr(9, 0),
+            cmp_rr(9, 0),
+            jcc("ne", concat(pfx, "done")),
+            mov_ri(8, zval)
+        )
+    } else {
+        a2
+    };
+    xa_asm(a3, label(concat(pfx, "done")), pop(3), mov_rr(0, 8), ret())
 }
 
-/// Emit `rt_pqc_hw_probe(rdi) -> rax`: 1 (portable Keccak and NTT) when the environment has `ALIEN_NO_HW_PQC=1`,
-/// else bit 2 (scalar Keccak leaf) plus bit 1 when AVX2 (CPUID.7.0:EBX bit 5) is usable: 7 or 5.
+/// Emit `rt_pqc_hw_probe(rdi) -> rax`: 1 (portable Keccak and NTT) when `ALIEN_NO_HW_PQC=1`, else bit 2 (scalar
+/// Keccak leaf) plus bit 1 when AVX2 (EBX bit 5) is usable, plus bit 3 (AVX-512VL Keccak) when AVX512F+AVX512VL
+/// (EBX bits 16,31) and XCR0 0xE6 are usable and `ALIEN_NO_HW_PQC` is not "2": 15, 7 or 5.
 // local
 fn xa_rt_pqc_probe_onto(acc: Val) -> Val {
-    xa_rt_env_cpuid_probe_onto(acc, "rt_pqc_hw_probe", ".Lpqp_", vec![1162431553, 1330536270, 1599555679, 1027821904], 32, 5, 7)
+    xa_rt_env_cpuid_probe_onto(acc, "rt_pqc_hw_probe", ".Lpqp_", vec![1162431553, 1330536270, 1599555679, 1027821904], 32, 5, 7, 2147549184, 15)
 }
 
 /// True when any AEAD runtime entry is present in the shaken runtime routine set `rt-names`.
@@ -3121,16 +3187,28 @@ pub fn xa_rt_aead_needed_p(rt_names: Val) -> Val {
                                                             (
                                                                 (!(xa_sb_has_p("rt_b_secret_slot_aead_open", rt_names)).is_none()) ||
                                                                 (
-                                                                    (!(xa_sb_has_p("rt_b_secret_slot_aes128_ecb", rt_names)).is_none()) ||
+                                                                    (!(xa_sb_has_p("rt_b_secret_slot_aead_seal_into", rt_names)).is_none()) ||
                                                                     (
-                                                                        (!(xa_sb_has_p("rt_b_secret_slot_hmac_into", rt_names)).is_none()) ||
+                                                                        (!(xa_sb_has_p("rt_fbip_secret_slot_aead_seal_into", rt_names)).is_none()) ||
                                                                         (
-                                                                            (!(xa_sb_has_p("rt_b_secret_slot_hkdf_expand", rt_names)).is_none()) ||
+                                                                            (!(xa_sb_has_p("rt_b_secret_slot_aead_open_into", rt_names)).is_none()) ||
                                                                             (
-                                                                                (!(xa_sb_has_p("rt_b_bytes_sha512", rt_names)).is_none()) ||
+                                                                                (!(xa_sb_has_p("rt_fbip_secret_slot_aead_open_into", rt_names)).is_none()) ||
                                                                                 (
-                                                                                    (!(xa_sb_has_p("rt_b_bytes_sha384", rt_names)).is_none()) ||
-                                                                                    (!(xa_sb_has_p("rt_w1d_pqc_hw_flags", rt_names)).is_none())
+                                                                                    (!(xa_sb_has_p("rt_b_secret_slot_aes128_ecb", rt_names)).is_none()) ||
+                                                                                    (
+                                                                                        (!(xa_sb_has_p("rt_b_secret_slot_hmac_into", rt_names)).is_none()) ||
+                                                                                        (
+                                                                                            (!(xa_sb_has_p("rt_b_secret_slot_hkdf_expand", rt_names)).is_none()) ||
+                                                                                            (
+                                                                                                (!(xa_sb_has_p("rt_b_bytes_sha512", rt_names)).is_none()) ||
+                                                                                                (
+                                                                                                    (!(xa_sb_has_p("rt_b_bytes_sha384", rt_names)).is_none()) ||
+                                                                                                    (!(xa_sb_has_p("rt_w1d_pqc_hw_flags", rt_names)).is_none())
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
                                                                                 )
                                                                             )
                                                                         )
@@ -3872,7 +3950,7 @@ fn xa_rt_ecc_lookup_onto(acc: Val) -> Val {
 /// and ADX (bit 19) of CPUID.7.0:EBX are present (with OSXSAVE + AVX state), else 1.
 // local
 fn xa_rt_ecc_probe_onto(acc: Val) -> Val {
-    xa_rt_env_cpuid_probe_onto(acc, "rt_ecc_hw_probe", ".Lecp_", vec![1162431553, 1330536270, 1599555679, 1027818309], 524576, 1, 3)
+    xa_rt_env_cpuid_probe_onto(acc, "rt_ecc_hw_probe", ".Lecp_", vec![1162431553, 1330536270, 1599555679, 1027818309], 524576, 1, 3, 0, 0)
 }
 
 /// True when the field VM is present in the shaken runtime routine set `rt-names`.
@@ -4404,7 +4482,7 @@ fn xa_rt_mont_rmodn_hw_onto(acc: Val) -> Val {
 /// and ADX (bit 19) of CPUID.7.0:EBX are present (with OSXSAVE + AVX state), else 1.
 // local
 fn xa_rt_modexp_probe_onto(acc: Val) -> Val {
-    xa_rt_env_cpuid_probe_onto(acc, "rt_modexp_hw_probe", ".Lmep_", vec![1162431553, 1330536270, 1599555679, 1027886925], 524576, 1, 3)
+    xa_rt_env_cpuid_probe_onto(acc, "rt_modexp_hw_probe", ".Lmep_", vec![1162431553, 1330536270, 1599555679, 1027886925], 524576, 1, 3, 0, 0)
 }
 
 /// True when `bytes-modexp-ct` is present in the shaken runtime routine set `rt-names`.

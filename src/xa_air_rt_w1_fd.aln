@@ -876,6 +876,30 @@
   '(routine "rt_fbip_u8_vec_set_u56" ((v val) (off val) (x val)) -> (val)
      (attrs noguard) (tailcall "rt_w1f_u8_set_word" v off x 7 1)))
 
+;; Fast 128-byte-unrolled AVX2 non-overlapping byte copy for `u8-vec-copy` when `cnt >= 128` on AVX2 x86-64 hosts.
+(def xa-air-rt-w1f-u8-copy-avx-routine ()
+  '(routine "rt_w1f_u8_copy_avx" ((d i64) (s i64) (n i64)) -> ()
+     (attrs noguard noinline)
+     (impl
+       (x86-64
+         (let ((dp ptr (i64->ptr d)) (sp ptr (i64->ptr s)) (rem i64 n))
+           (while (u>= rem 128)
+             (let ((v0 (vec i32 8) (vload (vec i32 8) sp 0))
+                   (v1 (vec i32 8) (vload (vec i32 8) sp 32))
+                   (v2 (vec i32 8) (vload (vec i32 8) sp 64))
+                   (v3 (vec i32 8) (vload (vec i32 8) sp 96)))
+               (vstore (vec i32 8) dp 0 v0)
+               (vstore (vec i32 8) dp 32 v1)
+               (vstore (vec i32 8) dp 64 v2)
+               (vstore (vec i32 8) dp 96 v3))
+             (set! dp (ptr+ dp 128))
+             (set! sp (ptr+ sp 128))
+             (set! rem (- rem 128)))
+           (vzeroupper)
+           (if (> rem 0) (memcpy dp sp rem))))
+       (portable
+         (memcpy (i64->ptr d) (i64->ptr s) n)))))
+
 ;; Checked overlap-safe memmove copy between u8-vecs: (u8-vec-copy dst dst-off src src-off count) -> u8-vec.
 ;; Empty span or self-identity offset returns dst; affine writable dst updates in place via rt_w1d_u8_move/memcpy.
 (def xa-air-rt-w1f-u8-copy-routine ()
@@ -903,7 +927,9 @@
                  (sp i64 (+ (+ (val->i64 src) 11) soff)))
              (if (== (val->i64 dst) (val->i64 src))
                (call-void "rt_w1d_u8_move" dp sp cnt)
-               (memcpy (i64->ptr dp) (i64->ptr sp) cnt))
+               (if (and (u>= cnt 128) (!= (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0) 0))
+                 (call-void "rt_w1f_u8_copy_avx" dp sp cnt)
+                 (memcpy (i64->ptr dp) (i64->ptr sp) cnt)))
              (ret dst)))
          (let ((total i64 (and (+ dlen 23) -8)))
            (if (== sb 2) (call-void "rt_w1d_sb_charge" (+ 1 (+ (shr total 6) (shr cnt 6)))))
@@ -1030,6 +1056,7 @@
         (xa-air-rt-w1f-fbip-u8-vec-set-u32-routine)
         (xa-air-rt-w1f-u8-vec-set-u56-routine)
         (xa-air-rt-w1f-fbip-u8-vec-set-u56-routine)
+        (xa-air-rt-w1f-u8-copy-avx-routine)
         (xa-air-rt-w1f-u8-copy-routine)
         (xa-air-rt-w1f-u8-vec-copy-routine)
         (xa-air-rt-w1f-fbip-u8-vec-copy-routine)

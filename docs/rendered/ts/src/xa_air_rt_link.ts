@@ -220,30 +220,32 @@ export function xaAirRtAddTrampLbls(m: unknown): unknown {
   const __th_24 = xaSbPut("rt_pqc_hw_probe", ["rt_pqc_hw_probe", null, 1n], __th_23);
   const __th_25 = xaSbPut("rt_keccak4x_hw", ["rt_keccak4x_hw", null, 2n], __th_24);
   const __th_26 = xaSbPut("rt_keccak1x_hw", ["rt_keccak1x_hw", null, 2n], __th_25);
-  const __th_27 = xaSbPut("rt_pqmul_avx2", ["rt_pqmul_avx2", null, 6n], __th_26);
-  const __th_28 = xaSbPut("rt_ntt_avx2", ["rt_ntt_avx2", null, 4n], __th_27);
-  const __th_29 = xaSbPut("rt_ecc_hw_probe", ["rt_ecc_hw_probe", null, 1n], __th_28);
-  const __th_30 = xaSbPut("rt_fe25519_mul_hw", ["rt_fe25519_mul_hw", null, 3n], __th_29);
-  const __th_31 = xaSbPut("rt_fe25519_sq_hw", ["rt_fe25519_sq_hw", null, 3n], __th_30);
-  const __th_32 = xaSbPut("rt_p256_mont_mul_hw", ["rt_p256_mont_mul_hw", null, 3n], __th_31);
-  const __th_33 = xaSbPut("rt_p256_mont_sq_hw", ["rt_p256_mont_sq_hw", null, 3n], __th_32);
-  const __th_34 = xaSbPut("rt_fe25519_add_hw", ["rt_fe25519_add_hw", null, 3n], __th_33);
-  const __th_35 = xaSbPut("rt_fe25519_sub_hw", ["rt_fe25519_sub_hw", null, 3n], __th_34);
-  const __th_36 = xaSbPut("rt_p256_add_hw", ["rt_p256_add_hw", null, 3n], __th_35);
-  const __th_37 = xaSbPut("rt_p256_sub_hw", ["rt_p256_sub_hw", null, 3n], __th_36);
-  const __th_38 = xaSbPut("rt_p256_dbl_hw", ["rt_p256_dbl_hw", null, 2n], __th_37);
-  const __th_39 = xaSbPut("rt_p256_madd_hw", ["rt_p256_madd_hw", null, 4n], __th_38);
-  const __th_40 = xaSbPut("rt_fe25519_ed_dbl_hw", ["rt_fe25519_ed_dbl_hw", null, 3n], __th_39);
-  const __th_41 = xaSbPut("rt_fe25519_ed_add_hw", ["rt_fe25519_ed_add_hw", null, 4n], __th_40);
-  const __th_42 = xaSbPut("rt_ecc_lookup_hw", ["rt_ecc_lookup_hw", null, 5n], __th_41);
-  const __th_43 = xaSbPut("rt_modexp_hw_probe", ["rt_modexp_hw_probe", null, 1n], __th_42);
-  const __th_44 = xaSbPut("rt_mont_mul_hw", ["rt_mont_mul_hw", null, 6n], __th_43);
-  const __th_45 = xaSbPut("rt_mont_sqr_hw", ["rt_mont_sqr_hw", null, 6n], __th_44);
-  const __th_46 = xaSbPut("rt_mont_gather_hw", ["rt_mont_gather_hw", null, 4n], __th_45);
-  const __th_47 = xaSbPut("rt_mont_rmodn_hw", ["rt_mont_rmodn_hw", null, 4n], __th_46);
-  const __th_48 = xaSbPut("rt_ffi_bmi2_probe", ["rt_ffi_bmi2_probe", null, 1n], __th_47);
-  const __th_49 = xaSbPut("rt_ffi_leb128_dec_bmi2", ["rt_ffi_leb128_dec_bmi2", null, 5n], __th_48);
-  return xaSbPut("rt_ffi_leb128_enc_bmi2", ["rt_ffi_leb128_enc_bmi2", null, 5n], __th_49);
+  const __th_27 = xaSbPut("rt_keccak1x_avx512", ["rt_keccak1x_avx512", null, 2n], __th_26);
+  const __th_28 = xaSbPut("rt_keccak1x_absorb_avx512", ["rt_keccak1x_absorb_avx512", null, 5n], __th_27);
+  const __th_29 = xaSbPut("rt_pqmul_avx2", ["rt_pqmul_avx2", null, 6n], __th_28);
+  const __th_30 = xaSbPut("rt_ntt_avx2", ["rt_ntt_avx2", null, 4n], __th_29);
+  const __th_31 = xaSbPut("rt_ecc_hw_probe", ["rt_ecc_hw_probe", null, 1n], __th_30);
+  const __th_32 = xaSbPut("rt_fe25519_mul_hw", ["rt_fe25519_mul_hw", null, 3n], __th_31);
+  const __th_33 = xaSbPut("rt_fe25519_sq_hw", ["rt_fe25519_sq_hw", null, 3n], __th_32);
+  const __th_34 = xaSbPut("rt_p256_mont_mul_hw", ["rt_p256_mont_mul_hw", null, 3n], __th_33);
+  const __th_35 = xaSbPut("rt_p256_mont_sq_hw", ["rt_p256_mont_sq_hw", null, 3n], __th_34);
+  const __th_36 = xaSbPut("rt_fe25519_add_hw", ["rt_fe25519_add_hw", null, 3n], __th_35);
+  const __th_37 = xaSbPut("rt_fe25519_sub_hw", ["rt_fe25519_sub_hw", null, 3n], __th_36);
+  const __th_38 = xaSbPut("rt_p256_add_hw", ["rt_p256_add_hw", null, 3n], __th_37);
+  const __th_39 = xaSbPut("rt_p256_sub_hw", ["rt_p256_sub_hw", null, 3n], __th_38);
+  const __th_40 = xaSbPut("rt_p256_dbl_hw", ["rt_p256_dbl_hw", null, 2n], __th_39);
+  const __th_41 = xaSbPut("rt_p256_madd_hw", ["rt_p256_madd_hw", null, 4n], __th_40);
+  const __th_42 = xaSbPut("rt_fe25519_ed_dbl_hw", ["rt_fe25519_ed_dbl_hw", null, 3n], __th_41);
+  const __th_43 = xaSbPut("rt_fe25519_ed_add_hw", ["rt_fe25519_ed_add_hw", null, 4n], __th_42);
+  const __th_44 = xaSbPut("rt_ecc_lookup_hw", ["rt_ecc_lookup_hw", null, 5n], __th_43);
+  const __th_45 = xaSbPut("rt_modexp_hw_probe", ["rt_modexp_hw_probe", null, 1n], __th_44);
+  const __th_46 = xaSbPut("rt_mont_mul_hw", ["rt_mont_mul_hw", null, 6n], __th_45);
+  const __th_47 = xaSbPut("rt_mont_sqr_hw", ["rt_mont_sqr_hw", null, 6n], __th_46);
+  const __th_48 = xaSbPut("rt_mont_gather_hw", ["rt_mont_gather_hw", null, 4n], __th_47);
+  const __th_49 = xaSbPut("rt_mont_rmodn_hw", ["rt_mont_rmodn_hw", null, 4n], __th_48);
+  const __th_50 = xaSbPut("rt_ffi_bmi2_probe", ["rt_ffi_bmi2_probe", null, 1n], __th_49);
+  const __th_51 = xaSbPut("rt_ffi_leb128_dec_bmi2", ["rt_ffi_leb128_dec_bmi2", null, 5n], __th_50);
+  return xaSbPut("rt_ffi_leb128_enc_bmi2", ["rt_ffi_leb128_enc_bmi2", null, 5n], __th_51);
 }
 
 /** True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`). */
@@ -815,6 +817,8 @@ function xaAirRtBcloTableB(m1: unknown): unknown {
     ["bytes_aes256_gcm_open_iv", 4n],
     ["bytes_chacha20_poly1305_seal", 4n],
     ["bytes_chacha20_poly1305_open", 4n],
+    ["secret_slot_aead_seal_into", 7n],
+    ["secret_slot_aead_open_into", 7n],
     ["bytes_sha512", 1n],
     ["bytes_sha384", 1n],
     ["bytes_sha1", 1n],
@@ -3730,6 +3734,8 @@ export function xaAirRtJitSymsFrom(lmap: unknown): unknown {
     "rt_pqc_hw_probe",
     "rt_keccak4x_hw",
     "rt_keccak1x_hw",
+    "rt_keccak1x_avx512",
+    "rt_keccak1x_absorb_avx512",
     "rt_ntt_avx2",
     "rt_pqmul_avx2",
     "rt_ecc_hw_probe",
