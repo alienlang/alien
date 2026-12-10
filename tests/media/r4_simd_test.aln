@@ -76,11 +76,11 @@
       (chk (fx= (u8-vec-ref res (fx+ off i)) exp) (cat "byte-op mismatch op=" (str op)))
       (chk-byte-op-slice (fx+ i 1) n op off boff a b res))))
 
-;; Loop over all 6 byte ops for a single length n.
+;; Loop over all 6 byte ops for a single length n and explicit offset off.
 (def- test-byte-op-ops ((op i64) (n i64) (off i64) (a u8-vec) (b u8-vec) (bs str) (sb !strbuf)) -> !strbuf
   (if (fx>= op 6)
     sb
-    (let* ((boff (fxand (fx+ off 3) 15))
+    (let* ((boff (fxand (fx+ (fx* off 7) 3) 31))
            (d0 (u8-vec-make (fx+ n off) 170))
            (res (if (fx= (fxand op 1) 1)
                   (u8-vec-byte-op op d0 off a off bs boff n)
@@ -88,25 +88,38 @@
       (chk-byte-op-slice 0 n op off boff a b res)
       (test-byte-op-ops (fx+ op 1) n off a b bs (strbuf-push-str! sb (sha256 (u8->str res)))))))
 
-;; Loop over test lengths for u8-vec-byte-op.
+;; Sweep lengths lo..hi inclusive for u8-vec-byte-op.
+(def- test-byte-op-sweep ((n i64) (hi i64) (a u8-vec) (b u8-vec) (bs str) (sb !strbuf)) -> !strbuf
+  (if (fx> n hi)
+    sb
+    (test-byte-op-sweep (fx+ n 1) hi a b bs (test-byte-op-ops 0 n (fxand n 31) a b bs sb))))
+
+;; Sweep unaligned offsets lo..hi inclusive at length 65 for u8-vec-byte-op.
+(def- test-byte-op-offs ((off i64) (hi i64) (a u8-vec) (b u8-vec) (bs str) (sb !strbuf)) -> !strbuf
+  (if (fx> off hi)
+    sb
+    (test-byte-op-offs (fx+ off 1) hi a b bs (test-byte-op-ops 0 65 off a b bs sb))))
+
+;; Loop over extra test lengths for u8-vec-byte-op.
 (def- test-byte-op-lens ((ls (list i64)) (a u8-vec) (b u8-vec) (bs str) (sb !strbuf)) -> str
   (if (null ls)
     (strbuf-to-str sb)
     (let* ((n (car ls))
-           (off (fxand n 15)))
+           (off (fxand n 31)))
       (test-byte-op-lens (cdr ls) a b bs (test-byte-op-ops 0 n off a b bs sb)))))
 
-;; Test 1: u8-vec-byte-op (ops 0..5, lengths 0..65 + 127/128/129/4096, exhaustive 256x256 avg, str sources, overlap).
+;; Test 1: u8-vec-byte-op (ops 0..5, lengths 0..65 + 127/128/129/4096, offsets 0..31, 256x256 avg, str, overlap).
 (def- test-byte-op () -> str (!try)
   (let* ((av (fill-avg64k-a 0 (u8-vec-make 65536 0)))
          (bv (fill-avg64k-b 0 (u8-vec-make 65536 0)))
          (avg-out (u8-vec-byte-op 2 (u8-vec-make 65536 0) 0 av 0 bv 0 65536)))
     (chk-avg64k 0 avg-out))
-  (let* ((lens (list 0 1 2 3 7 15 16 17 31 32 33 63 64 65 127 128 129))
-         (a (make-rand-u8 200 101))
-         (b (make-rand-u8 200 202))
+  (let* ((a (make-rand-u8 256 101))
+         (b (make-rand-u8 256 202))
          (bs (u8->str b))
-         (ldig (test-byte-op-lens lens a b bs (strbuf-new 256)))
+         ((sb1 !strbuf) (test-byte-op-sweep 0 65 a b bs (strbuf-new 4096)))
+         ((sb2 !strbuf) (test-byte-op-offs 0 31 a b bs sb1))
+         (ldig (test-byte-op-lens (list 127 128 129) a b bs sb2))
          (big-a (make-rand-u8 4096 303))
          (big-b (make-rand-u8 4096 404))
          (big-o (u8-vec-byte-op 3 (u8-vec-make 4096 0) 0 big-a 0 big-b 0 4096))
@@ -266,7 +279,54 @@
       (chk (fx= (u8-vec-ref out (fx+ 3 i)) cl) (cat "macc st340 mismatch at " (str i)))
       (chk-macc-st340 (fx+ i 1) n s0 s1 s2 s3 out))))
 
-;; Test 6: u8-vec-macc-u8 (all st_k in {0,1,2,3,4,-2,-4}, narrow & wide |c_k| in 32768..65535, 2-row affine loop).
+;; Verify single-lane tight-end u8-vec-macc-u8 output (coeff=1, bias=0, shift=0).
+(def- chk-macc-tight ((i i64) (cnt i64) (stk i64) (ok i64) (src u8-vec) (out u8-vec)) -> i64
+  (if (fx>= i cnt)
+    0
+    (let* ((idx (if (fx= stk -4) (fxshl (fxshr i 1) 1) (fx* stk i)))
+           (exp (u8-vec-ref src (fx+ ok idx))))
+      (chk (fx= (u8-vec-ref out i) exp) (cat "macc tight stk=" (str stk) " i=" (str i)))
+      (chk-macc-tight (fx+ i 1) cnt stk ok src out))))
+
+;; Exact-end tight-buffer tests (zero trailing slack past validated span for stk in {-4, 2, 3, 4} and 16x1 NV21).
+(def- test-macc-tight-end () -> str
+  (let* ((dum (u8-vec-make 16 0))
+         (s-m4 (make-rand-u8 15 2101))
+         (o-m4 (u8-vec-macc-u8 (u8-vec-make 16 0) 0 s-m4 dum dum dum
+                 (i64-vec-from-list (list 0 0 0 0)) (i64-vec-from-list (list 1 16 1 0 0 0 -4 0 0 0 0 0))))
+         (s-2 (make-rand-u8 31 2102))
+         (o-2 (u8-vec-macc-u8 (u8-vec-make 16 0) 0 s-2 dum dum dum
+                (i64-vec-from-list (list 0 0 0 0)) (i64-vec-from-list (list 1 16 1 0 0 0 2 0 0 0 0 0))))
+         (s-3 (make-rand-u8 46 2103))
+         (o-3 (u8-vec-macc-u8 (u8-vec-make 16 0) 0 s-3 dum dum dum
+                (i64-vec-from-list (list 0 0 0 0)) (i64-vec-from-list (list 1 16 1 0 0 0 3 0 0 0 0 0))))
+         (s-4 (make-rand-u8 61 2104))
+         (o-4 (u8-vec-macc-u8 (u8-vec-make 16 0) 0 s-4 dum dum dum
+                (i64-vec-from-list (list 0 0 0 0)) (i64-vec-from-list (list 1 16 1 0 0 0 4 0 0 0 0 0))))
+         (s-off3 (make-rand-u8 64 2105))
+         (o-off3 (u8-vec-macc-u8 (u8-vec-make 16 0) 0 s-off3 dum dum dum
+                   (i64-vec-from-list (list 3 0 0 0)) (i64-vec-from-list (list 1 16 1 0 0 0 4 0 0 0 0 0))))
+         (uv16 (make-rand-u8 16 2106))
+         (o-nv21 (u8-vec-macc-u8 (u8-vec-make 16 0) 0 uv16 dum dum dum
+                   (i64-vec-from-list (list 1 0 0 0)) (i64-vec-from-list (list 1 16 1 0 0 0 -4 0 0 0 0 0))))
+         (s-32m4 (make-rand-u8 31 2107))
+         (o-32m4 (u8-vec-macc-u8 (u8-vec-make 32 0) 0 s-32m4 dum dum dum
+                   (i64-vec-from-list (list 0 0 0 0)) (i64-vec-from-list (list 1 32 1 0 0 0 -4 0 0 0 0 0))))
+         (s-32s4 (make-rand-u8 125 2108))
+         (o-32s4 (u8-vec-macc-u8 (u8-vec-make 32 0) 0 s-32s4 dum dum dum
+                   (i64-vec-from-list (list 0 0 0 0)) (i64-vec-from-list (list 1 32 1 0 0 0 4 0 0 0 0 0)))))
+    (chk-macc-tight 0 16 -4 0 s-m4 o-m4)
+    (chk-macc-tight 0 16 2 0 s-2 o-2)
+    (chk-macc-tight 0 16 3 0 s-3 o-3)
+    (chk-macc-tight 0 16 4 0 s-4 o-4)
+    (chk-macc-tight 0 16 4 3 s-off3 o-off3)
+    (chk-macc-tight 0 16 -4 1 uv16 o-nv21)
+    (chk-macc-tight 0 32 -4 0 s-32m4 o-32m4)
+    (chk-macc-tight 0 32 4 0 s-32s4 o-32s4)
+    (sha256 (cat (u8->str o-m4) (u8->str o-2) (u8->str o-3) (u8->str o-4)
+                 (u8->str o-off3) (u8->str o-nv21) (u8->str o-32m4) (u8->str o-32s4)))))
+
+;; Test 6: u8-vec-macc-u8 (all st_k in {0,1,2,3,4,-2,-4}, narrow & wide |c_k| in 32768..65535, tight-end, 2-row affine).
 (def- test-macc-u8 () -> str (!try)
   (let* ((s0 (make-rand-u8 300 1201))
          (s1 (make-rand-u8 300 1202))
@@ -278,13 +338,14 @@
          (spec-s (i64-vec-from-list (list 4 49 77 150 29 -10 4 4 3 0 128 8)))
          (out-s (u8-vec-macc-u8 (u8-vec-make 60 0) 3 s0 s1 s2 s3 offs spec-s))
          (ylut (make-rand-u8 256 1205))
-         (aff-out (test-macc-affine-2row 36 s0 s1 ylut)))
+         (aff-out (test-macc-affine-2row 36 s0 s1 ylut))
+         (tight-dig (test-macc-tight-end)))
     (chk-macc-wide 0 53 s0 s1 s2 s3 out-w)
     (chk-macc-st340 0 49 s0 s1 s2 s3 out-s)
     (chk-err (lambda () (u8-vec-macc-u8 (u8-vec-make 16 0) 0 s0 s1 s2 s3 offs (i64-vec-make 11 0))) "macc spec len")
     (chk-err (lambda () (u8-vec-macc-u8 (u8-vec-make 16 0) 0 s0 s1 s2 s3 offs
                           (i64-vec-from-list (list 1 10 65536 0 0 0 1 1 1 1 0 0)))) "macc coeff>65535")
-    (sha256 (cat (sha256 (u8->str out-w)) (sha256 (u8->str out-s)) (sha256 (u8->str aff-out))))))
+    (sha256 (cat (sha256 (u8->str out-w)) (sha256 (u8->str out-s)) (sha256 (u8->str aff-out)) tight-dig))))
 
 ;; Verify resample-h pixel 0 channels 0..3 for both bilinear and area modes.
 (def- chk-resample-h-px0 ((c i64) (src u8-vec) (h-bilin i32-vec) (h-area i32-vec)) -> i64

@@ -789,12 +789,18 @@
     "  if (rSmall >= -65536) { console.error('expected -65536-needed, got:', rSmall); process.exit(1); }\n"
     "  const eInfo = readErr(errPtr, 256);\n"
     "  if (eInfo.n <= 0 || -65536 - eInfo.n !== rSmall) { console.error('last_error mismatch:', eInfo, rSmall); process.exit(1); }\n"
-    "  // 5) linear-memory OOB (p = top - 1, span = 16): zero Wasm trap, zero partial writes\n"
+    "  // 5) linear-memory OOB (p = top - 1, span = 16): zero Wasm trap, exact -2, zero partial writes\n"
     "  new Uint8Array(mem.buffer, dstPtr, 64).fill(0xaa);\n"
     "  const top = mem.buffer.byteLength;\n"
     "  const rOob = Number(ex.media_wasm_process_nv21_rgba(top - 1, 4n, uvPtr, 4n, 4n, 4n, 0n, 0n, dstPtr, 64n, 4n, 4n));\n"
-    "  if (rOob > 0) { console.error('OOB ptr should not succeed:', rOob); process.exit(1); }\n"
+    "  if (rOob !== -2) { console.error('expected OOB -2, got:', rOob); process.exit(1); }\n"
     "  if (new Uint8Array(mem.buffer, dstPtr, 64).some(b => b !== 0xaa)) { console.error('OOB partial write'); process.exit(1); }\n"
+    "  const oobErr = readErr(errPtr, 256);\n"
+    "  if (oobErr.n <= 0 || !oobErr.s.includes('OOB')) { console.error('expected OOB diagnostic, got:', oobErr); process.exit(1); }\n"
+    "  const rLastOob = Number(ex.media_wasm_last_error(top - 1, 64n));\n"
+    "  if (rLastOob !== -2) { console.error('expected last_error OOB -2, got:', rLastOob); process.exit(1); }\n"
+    "  const oobErr2 = readErr(errPtr, 256);\n"
+    "  if (oobErr2.s !== oobErr.s) { console.error('last_error OOB clobbered diagnostic:', oobErr2); process.exit(1); }\n"
     "  // 6) 20-frame 1080p -> 720p G5 preset=5 soak under --wasm-max-pages 4096 + bit-exact digest check\n"
     "  const y1080 = 1920 * 1080, uv1080 = 1920 * 540, dst720 = 1280 * 720 * 4;\n"
     "  const pY = alloc(y1080), pUV = alloc(uv1080), pD = alloc(dst720);\n"
@@ -888,7 +894,67 @@
               (tot (+ (+ (run1 node-st "node" w-simd "simd" "20") (run1 node-st "node" w-nosimd "nosimd" "2"))
                       (+ (run1 bun-st "bun" w-simd "simd" "20") (run1 bun-st "bun" w-nosimd "nosimd" "2")))))
          (if (= tot 0)
-           (progn (print (cat "[PASS] H4 wasm_camera_demo: 0 imports, <=512 KiB, OOB/budget/presets/20-frame 1080p soak sha256=" want-hex)) 0)
+           (progn (print (cat "[PASS] H4 wasm_camera_demo: 0 imports, <=512 KiB, exact -1/-2/-3 OOB/budget/presets/20-frame 1080p soak sha256=" want-hex)) 0)
+           tot))))))
+
+;; JS harness verifying Wasm32 ffi-read-cstr OOB bounds at top - 1 (non-NUL returns -2, NUL returns 0, valid returns len).
+(def- ffi-cstr-oob-js-src () -> str
+  (cat
+    "const fs = require('fs');\n"
+    "const bytes = fs.readFileSync(process.argv[2]);\n"
+    "(async () => {\n"
+    "  const mod = await WebAssembly.compile(bytes);\n"
+    "  const inst = await WebAssembly.instantiate(mod, {});\n"
+    "  const ex = inst.exports;\n"
+    "  const mem = ex.memory;\n"
+    "  const p = ex.alien_wasm_alloc(8);\n"
+    "  const u8 = new Uint8Array(mem.buffer);\n"
+    "  u8[p] = 0x6f; u8[p + 1] = 0x6b; u8[p + 2] = 0;\n"
+    "  if (Number(ex.probe_cstr(p)) !== 2) { console.error('valid cstr failed'); process.exit(1); }\n"
+    "  const top = mem.buffer.byteLength;\n"
+    "  const saved = new Uint8Array(mem.buffer)[top - 1];\n"
+    "  new Uint8Array(mem.buffer)[top - 1] = 0x41;\n"
+    "  const rNonNul = Number(ex.probe_cstr(top - 1));\n"
+    "  if (rNonNul !== -2) { console.error('expected ffi-read-cstr non-NUL top-1 => -2, got:', rNonNul); process.exit(1); }\n"
+    "  new Uint8Array(mem.buffer)[top - 1] = 0;\n"
+    "  const rNul = Number(ex.probe_cstr(top - 1));\n"
+    "  new Uint8Array(mem.buffer)[top - 1] = saved;\n"
+    "  if (rNul !== 0) { console.error('expected ffi-read-cstr NUL top-1 => 0, got:', rNul); process.exit(1); }\n"
+    "  ex.alien_wasm_free(p, 8);\n"
+    "})().catch(e => { console.error(e); process.exit(1); });\n"))
+
+;; Builds and runs dedicated Wasm32 ffi-read-cstr OOB test at top - 1 on Node & Bun.
+(def- run-ffi-cstr-oob-check ((alien str) (tmp str) (node-st (pair str str)) (bun-st (pair str str))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (sh/path-join tmp "ffi_cstr_oob.aln"))
+         (_ (write-file src
+              (cat "(def probe-cstr ((p int)) -> i64 (!ffi) (len (ffi-read-cstr p 64)))\n"
+                   "(export-c \"probe_cstr\" probe-cstr ((p c-ptr)) -> i64 :on-error -2)\n"
+                   "(def main () -> i64 0)\n")))
+         (js (sh/path-join tmp "run_ffi_cstr_oob.js"))
+         (_ (write-file js (ffi-cstr-oob-js-src)))
+         (w-simd (sh/path-join tmp "ffi_cstr_oob_simd.wasm"))
+         (w-nosimd (sh/path-join tmp "ffi_cstr_oob_nosimd.wasm"))
+         (b1 (sh/exec-cmd (list alien "--target" "wasm32-web" "-O2" "--wasm-strip" "--strict-types" "--caps" "ffi"
+                                "--file" src "--out-obj" w-simd) ""))
+         (b2 (sh/exec-cmd (list alien "--target" "wasm32-web" "-O2" "--wasm-strip" "--wasm-no-simd" "--strict-types" "--caps" "ffi"
+                                "--file" src "--out-obj" w-nosimd) "")))
+    (cond
+      ((or (not (= (at b1 0) 0)) (not (= (at b2 0) 0)))
+       (progn (print (cat "[FAIL] ffi-read-cstr OOB build failed: " (at b1 2) (at b2 2))) 1))
+      ((and (not (equal (car node-st) "ok")) (not (equal (car bun-st) "ok")))
+       (progn (print "[SKIP] ffi-read-cstr OOB runtime check: no node/bun runtime found") 0))
+      (t
+       (let* ((run1 (lambda ((eng (pair str str)) (nm str) (wasm str) (lbl str))
+                      (if (not (equal (car eng) "ok"))
+                        0
+                        (let ((r (sh/exec-cmd (list (cdr eng) js wasm) "")))
+                          (if (= (at r 0) 0)
+                            0
+                            (progn (print (cat "[FAIL] ffi-read-cstr OOB " nm " " lbl ": " (s/trim (cat (at r 2) (at r 1))))) 1))))))
+              (tot (+ (+ (run1 node-st "node" w-simd "simd") (run1 node-st "node" w-nosimd "nosimd"))
+                      (+ (run1 bun-st "bun" w-simd "simd") (run1 bun-st "bun" w-nosimd "nosimd")))))
+         (if (= tot 0)
+           (progn (print "[PASS] Wasm32 ffi-read-cstr OOB check: non-NUL at top-1 => -2, NUL at top-1 => 0") 0)
            tot))))))
 
 ;; Entry point.
@@ -913,8 +979,9 @@
              (f-512 (if (= eng-fail 0) (run-deferred-512-check alien tmp js node-st bun-st) 0))
              (f-w4m (if (= eng-fail 0) (run-w4-mem-checks alien tmp js node-st bun-st) 0))
              (f-h4 (if (= eng-fail 0) (run-h4-demo-check alien tmp node-st bun-st) 0))
+             (f-cstr (if (= eng-fail 0) (run-ffi-cstr-oob-check alien tmp node-st bun-st) 0))
              (f-neg-l (if (= eng-fail 0) (run-neg-selftest alien tmp js node-st bun-st) (list 0 0)))
-             (tot (+ eng-fail (+ f-probes (+ f-512 (+ f-w4m (+ f-h4 (nth 0 f-neg-l))))))))
+             (tot (+ eng-fail (+ f-probes (+ f-512 (+ f-w4m (+ f-h4 (+ f-cstr (nth 0 f-neg-l)))))))))
         (if (= tot 0)
           (progn (print "MEDIA_WASM_PARITY_ALL_OK modules=21 cells=4 h4=1 neg=4") 0)
           (progn (print (cat "[FAIL] wasm32 parity: " (str tot) " failure(s)")) 1))))))
