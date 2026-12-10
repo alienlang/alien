@@ -119,6 +119,10 @@ xa_qs_src_word(Lbl, Tag, St) ->
     case (Hit =:= nil orelse Hit =:= []) of
         true ->
             Idx = al_at(St, 3),
+            _Chk = case (Idx >= 536870912) of
+                true -> error("xa-qs-src-word: source table index overflow");
+                false -> nil
+            end,
             St1 = al_put(al_put(al_put(St, 1, xa_sb_put(Lbl, Idx, al_at(St, 1))), 2, al_cons(Lbl, al_at(St, 2))), 3, al_wrap((Idx + 1))),
             al_cons((al_wrap((Idx bsl 3)) bor Tag), St1);
         false -> al_cons((al_wrap((Hit bsl 3)) bor Tag), St)

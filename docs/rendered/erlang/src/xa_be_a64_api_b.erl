@@ -4683,7 +4683,7 @@ xa_be_a64_compile_mod_packed_par(Funcs, FnLblMap, DataMap, Cmod, FastRaP, CheckP
 xa_be_a64_compile_mod_packed_par_nhr(Funcs, FnLblMap, DataMap, Cmod, FastRaP, CheckP, Nhr) ->
     Nfuncs = xa_list_len(Funcs),
     SvM = xa_be_a64_compute_sv_lbls(Funcs, FnLblMap),
-    case (Nfuncs < 32) of
+    case ((Nfuncs < 32) orelse (not al_null(xa_cmod_sandbox_p(Cmod)))) of
         true ->
             R = xa_be_a64_compile_fns_packed_loop_nhr(
                 Funcs,
@@ -4906,7 +4906,7 @@ xa_be_a64_compile_full_rt_packed(Rforms, Sigs, FnLblMap, DataMap, Cmod) ->
     Id0 = xa_cmod_xcmid(Cmod),
     IdStep = 10000000,
     SvM = xa_be_a64_rt_sv_init(Rforms, FnLblMap, #{}, nil),
-    case (N < 48) of
+    case ((N < 48) orelse (not al_null(xa_cmod_sandbox_p(Cmod)))) of
         true ->
             xa_be_a64_compile_mod_packed_par(
                 xa_air_rt_lower_routines(Rforms, "aarch64", Sigs),

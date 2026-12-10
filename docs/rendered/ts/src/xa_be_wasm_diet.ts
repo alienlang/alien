@@ -4232,30 +4232,42 @@ function xaBeWasmBparamLoop(ps: unknown, k: unknown, iedges: unknown, sm: unknow
   }
 }
 
-/** One pass marking block parameters of reachable non-entry blocks whose every incoming edge arg is proven string. */
+/** One pass marking block parameters of reachable non-entry, non-handler blocks whose every incoming edge carries a proven string. */
 // local
-function xaBeWasmBparamPass(blks: unknown, bi: unknown, nb: unknown, reach: unknown, rincs: unknown, eff: unknown, sm: unknown): unknown {
+function xaBeWasmBparamPass(blks: unknown, bi: unknown, nb: unknown, reach: unknown, inCnt: unknown, rincs: unknown, eff: unknown, sm: unknown): unknown {
   if ((bi >= nb)) {
     return sm;
   } else {
     const b = xaAirVBlkAt(blks, bi);
     const bn = xaAirBlkName(b);
     const ps = xaAirBlkParams(b);
+    const ic = (inCnt.get(bn) ?? null);
     const iedges = (
-      ((bi === 0n) || (ps === null) || ((reach.get(bn) ?? null) === null))
+      ((bi === 0n) ||
+        (ps === null) ||
+        ((reach.get(bn) ?? null) === null) ||
+        (ic === null) ||
+        al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(b), "handler")))
         ? null
-        : (rincs.get(bn) ?? null)
+        : (() => {
+          const es = (rincs.get(bn) ?? null);
+          if (((!(es === null)) && (xaListLen(es) === ic))) {
+            return es;
+          } else {
+            return null;
+          }
+        })()
     );
-    return xaBeWasmBparamPass(blks, al_wrap((bi + 1n)), nb, reach, rincs, eff, ((iedges === null) ? sm : xaBeWasmBparamLoop(ps, 0n, iedges, sm, eff)));
+    return xaBeWasmBparamPass(blks, al_wrap((bi + 1n)), nb, reach, inCnt, rincs, eff, ((iedges === null) ? sm : xaBeWasmBparamLoop(ps, 0n, iedges, sm, eff)));
   }
 }
 
 /** Propagate string-proven block parameters across reachable blocks to fixed point. */
 // local
-function xaBeWasmBparamStrs(blks: unknown, nb: unknown, reach: unknown, rincs: unknown, eff: unknown, sm: unknown): unknown {
-  const sm1 = xaBeWasmBparamPass(blks, 0n, nb, reach, rincs, eff, sm);
+function xaBeWasmBparamStrs(blks: unknown, nb: unknown, reach: unknown, inCnt: unknown, rincs: unknown, eff: unknown, sm: unknown): unknown {
+  const sm1 = xaBeWasmBparamPass(blks, 0n, nb, reach, inCnt, rincs, eff, sm);
   if ((al_len(sm1) > al_len(sm))) {
-    return xaBeWasmBparamStrs(blks, nb, reach, rincs, eff, sm1);
+    return xaBeWasmBparamStrs(blks, nb, reach, inCnt, rincs, eff, sm1);
   } else {
     return sm1;
   }
@@ -4436,7 +4448,7 @@ function xaBeWasmSpecPrintFns(fns: unknown, dm: unknown, acc: unknown): unknown 
             const rcfg = xaBeWasmBuildReachCfg(blks, 0n, nb, reach, nth(3n, st), new Map(), new Map(), new Map());
             const sg = xaBeWasmSeedGuards(blks, 0n, nb, entry, reach, nth(0n, rcfg), new Map());
             const eff = xaBeWasmComputeEff(blks, nb, entry, reach, nth(1n, rcfg), sg);
-            const sm = xaBeWasmBparamStrs(blks, nb, reach, nth(2n, rcfg), eff, nth(0n, st));
+            const sm = xaBeWasmBparamStrs(blks, nb, reach, nth(0n, rcfg), nth(2n, rcfg), eff, nth(0n, st));
             return xaAirMkFn(
               xaAirFnName(fn),
               xaAirFnParams(fn),
