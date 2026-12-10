@@ -38,7 +38,8 @@
          (has-loc (and (fx> (len h-loc) 0) (sh/file-p h-loc) (sh/file-p a-loc)))
          (has-sys (and (sh/file-p "/usr/include/libtpms/tpm_library.h")
                        (or (sh/file-p "/usr/lib64/libtpms.so") (sh/file-p "/usr/lib/x86_64-linux-gnu/libtpms.so")
-                           (sh/file-p "/usr/lib/libtpms.so") (sh/file-p "/usr/lib64/libtpms.a")))))
+                           (sh/file-p "/usr/lib/libtpms.so") (sh/file-p "/usr/lib64/libtpms.a")
+                           (sh/file-p "/usr/lib/x86_64-linux-gnu/libtpms.a") (sh/file-p "/usr/lib/libtpms.a")))))
     (cond
       ((or (null gcc-p) (null ld-p)) (vec nil "" "" "" "" "gcc/ld not found"))
       (has-loc (vec t (cat "-I" (sh/path-join home ".local/include")) a-loc gcc-p ld-p ""))
