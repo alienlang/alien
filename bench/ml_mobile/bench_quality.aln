@@ -1,0 +1,1524 @@
+;;; bench/ml_mobile/bench_quality.aln -- Pure Section 3.2 quality-gate replay & noninferiority evaluator
+;;; (docs/ALIEN-ML-MOBILE-BENCH-DESIGN.md, Section 3.2, 3.2.1-3.2.4).
+;;; Implements 37-field quality_key(Q) derivation, two-part R -> Q binding, offset-invariant binary64 NLL,
+;;; ascending-index reductions, pos_nll_file & pos_top1_file replay, exact-integer / exact-rational top-1,
+;;; pipelined-token-parity (Q_par) replay, Whisper NFKD->ASCII normalizer + exact Levenshtein + exact-integer
+;;; WER replay, Vision vision_scores[100] replay, pareto-*-gap routing, and Section 3.2.4 ExecuTorch delegate
+;;; qualification. 100% pure (`--caps none --strict-types`).
+
+(module bench_quality
+  (import bench_jcs :as bj)
+  (import ml.math_pure :as mp)
+  (import result :as res)
+  (import unicode :as uc)
+  (export QualOutcome make-qualoutcome qualoutcome-status qualoutcome-qualifier qualoutcome-reason
+          qualoutcome-top1-diff qualoutcome-delta-nll qualoutcome-max-exc
+          qualoutcome-max-pos qualoutcome-max-prompt
+          DecodeReplay make-decodereplay decodereplay-ok decodereplay-reason decodereplay-n-nnt decodereplay-agree-nnt decodereplay-top1-nnt
+          PrefillReplay make-prefillreplay prefillreplay-ok prefillreplay-reason prefillreplay-n-nnt prefillreplay-agree-nnt prefillreplay-top1-nnt
+          WhisperReplay make-whisperreplay whisperreplay-ok whisperreplay-reason whisperreplay-edits whisperreplay-w-ref whisperreplay-wer
+          VisionReplay make-visionreplay visionreplay-ok visionreplay-reason visionreplay-all-valid visionreplay-mean-cos visionreplay-min-cos
+          validate-corpus
+          verify-whisper-settings
+          derive-exec-id-24 derive-quality-key-fields derive-quality-key-hash expected-quality-key-for-row
+          offset-invariant-nll canonical-argmax
+          whisper-normalize levenshtein-words
+          replay-decode-quality replay-pipelined-parity replay-prefill-quality
+          replay-whisper-quality replay-vision-quality
+          eval-llm-decode-gate eval-llm-prefill-gate eval-llm-memory-gate
+          eval-whisper-gate eval-vision-gate eval-delegate-probe)
+
+  ;; Unified result of a quality gate evaluation: status is "pass", "ampk-loss", or "insufficient".
+  (struct QualOutcome
+    (status str)
+    (qualifier str)
+    (reason str)
+    (top1-diff (res/Option f64))
+    (delta-nll (res/Option f64))
+    (max-exc (res/Option f64))
+    (max-pos (res/Option f64))
+    (max-prompt (res/Option f64)))
+
+  ;; Deterministic replay summary of a decode quality row from pos_nll_file and pos_top1_file.
+  (struct DecodeReplay
+    (ok bool)
+    (reason str)
+    (nonfinite int)
+    (aborts int)
+    (mean-nll (res/Option f64))
+    (fp32-mean f64)
+    (sanity-cap f64)
+    (n-nnt int)
+    (agree-nnt int)
+    (top1-nnt f64)
+    (exc-means (vec (res/Option f64)))
+    (pos-nlls (vec f64)))
+
+  ;; Deterministic replay summary of a prefill quality row from prefill_positions[M_pre].
+  (struct PrefillReplay
+    (ok bool)
+    (reason str)
+    (nonfinite i64)
+    (aborts i64)
+    (parity-ok bool)
+    (mean-nll (res/Option f64))
+    (fp32-mean f64)
+    (sanity-cap f64)
+    (n-nnt int)
+    (agree-nnt int)
+    (top1-nnt f64)
+    (prompt-nlls (vec f64)))
+
+  ;; Deterministic replay summary of a Whisper quality row from whisper_utterances_file.
+  (struct WhisperReplay
+    (ok bool)
+    (reason str)
+    (edits int)
+    (w-ref int)
+    (wer f64))
+
+  ;; Deterministic replay summary of a Vision quality row from vision_scores[100].
+  (struct VisionReplay
+    (ok bool)
+    (reason str)
+    (all-valid bool)
+    (nonfinite i64)
+    (mean-cos f64)
+    (min-cos f64))
+
+  ;; Construct a simple QualOutcome with no numeric metrics attached.
+  (def- qo-simple ((st str) (qual str) (msg str)) -> QualOutcome
+    (make-qualoutcome st qual msg (res/None) (res/None) (res/None) (res/None) (res/None)))
+
+  ;; Compare two finite f64 values within tiny JSON decimal round-trip tolerance (1e-11).
+  (def- f64-close? ((a f64) (b f64)) -> bool
+    (let ((d (f64- a b)))
+      (and (bj/finite-f64? a) (bj/finite-f64? b) (bj/f64-le? (if (f64< d 0.0) (f64* -1.0 d) d) 1.0e-11))))
+
+  ;; ---- Corpus validation ----
+
+  ;; Validate Whisper settings object union & hashes inside corpus.json.
+  (def- validate-corpus-whisper ((wm bj/JObjMap)) -> (res/Result bool str)
+    (match (bj/obj-obj wm "whisper_gate_core_settings")
+      ((res/None) (res/Err "corpus: missing whisper_gate_core_settings"))
+      ((res/Some core)
+       (match (bj/obj-obj wm "whisper_gate_fallback_off_defaults")
+         ((res/None) (res/Err "corpus: missing whisper_gate_fallback_off_defaults"))
+         ((res/Some fbo)
+          (let* ((cid (bj/jcs-sha256-or (bj/JObj core) ""))
+                 (uni (merge-maps core fbo (map-keys fbo)))
+                 (uid (bj/jcs-sha256-or (bj/JObj uni) ""))
+                 (wrefs (bj/obj-get wm "whisper_ref_tokens"))
+                 (rsha (bj/jcs-sha256-or wrefs "")))
+            (cond
+              ((not (equal cid (bj/obj-str wm "whisper_gate_core_settings_id" "")))
+               (res/Err "corpus: whisper_gate_core_settings_id mismatch"))
+              ((not (equal uid (bj/obj-str wm "whisper_gate_fallback_off_settings_id" "")))
+               (res/Err "corpus: whisper_gate_fallback_off_settings_id mismatch"))
+              ((not (equal rsha (bj/obj-str wm "whisper_ref_tokens_sha256" "")))
+               (res/Err "corpus: whisper_ref_tokens_sha256 mismatch"))
+              ((<= (bj/obj-int wm "whisper_ref_max_edits" 0) 0)
+               (res/Err "corpus: whisper_ref_max_edits must be positive"))
+              (t (validate-rat-fields wm (list "format_matched_wer_rational" "system_wer_rational"
+                                               "comparator_sanity_wer_rational"))))))))))
+
+  ;; Insert all keys ks from src into dst.
+  (def- merge-maps ((dst bj/JObjMap) (src bj/JObjMap) (ks (list str))) -> bj/JObjMap
+    (if (null ks) dst (merge-maps (put dst (car ks) (get src (car ks))) src (cdr ks))))
+
+  ;; Validate a list of named rational fields inside object map m.
+  (def- validate-rat-fields ((m bj/JObjMap) (ks (list str))) -> (res/Result bool str)
+    (if (null ks)
+      (res/Ok t)
+      (match (bj/parse-rat (bj/obj-get m (car ks)))
+        ((res/Err e) (res/Err (cat "corpus." (car ks) ": " e)))
+        ((res/Ok _) (validate-rat-fields m (cdr ks))))))
+
+  ;; Validate top1_rational inside one LLM margin class (decode + prefill).
+  (def- validate-llm-class ((lm bj/JObjMap) (cls str)) -> (res/Result bool str)
+    (match (bj/obj-obj lm cls)
+      ((res/None) (res/Err (cat "corpus: missing llm_margins." cls)))
+      ((res/Some cm)
+       (match (bj/obj-obj cm "decode")
+         ((res/None) (res/Err (cat "corpus: missing llm_margins." cls ".decode")))
+         ((res/Some dm)
+          (match (bj/parse-rat (bj/obj-get dm "top1_rational"))
+            ((res/Err e) (res/Err e))
+            ((res/Ok _)
+             (match (bj/obj-obj cm "prefill")
+               ((res/None) (res/Err (cat "corpus: missing llm_margins." cls ".prefill")))
+               ((res/Some pm)
+                (match (bj/parse-rat (bj/obj-get pm "top1_rational"))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok _) (res/Ok t))))))))))))
+
+  ;; Self-verify bench/ml_mobile/corpus.json hashes, exact rationals, and required fields.
+  (def validate-corpus ((cobj bj/JObjMap)) -> (res/Result bool str)
+    (let* ((schema (bj/obj-str cobj "schema" ""))
+           (cid (bj/obj-str cobj "corpus_id" ""))
+           (want-sha (bj/obj-str cobj "corpus_sha256" ""))
+           (got-sha (bj/jcs-sha256-or (bj/JObj (del cobj "corpus_sha256")) ""))
+           (psha (bj/jcs-sha256-or (bj/obj-get cobj "parity_prompts") "")))
+      (cond
+        ((not (equal schema "ampk-corpus-v1")) (res/Err "corpus: schema must be ampk-corpus-v1"))
+        ((not (equal cid "ml_mobile_gate_v1")) (res/Err "corpus: corpus_id must be ml_mobile_gate_v1"))
+        ((not (equal want-sha got-sha)) (res/Err "corpus: corpus_sha256 mismatch"))
+        ((not (equal psha (bj/obj-str cobj "parity_prompts_sha256" "")))
+         (res/Err "corpus: parity_prompts_sha256 mismatch"))
+        (t (match (bj/obj-obj cobj "llm_margins")
+             ((res/None) (res/Err "corpus: missing llm_margins"))
+             ((res/Some lm)
+              (match (validate-llm-class lm "format_matched")
+                ((res/Err e) (res/Err e))
+                ((res/Ok _)
+                 (match (validate-llm-class lm "system")
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok _)
+                    (match (validate-llm-class lm "delegate")
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok _)
+                       (match (bj/obj-obj cobj "whisper")
+                         ((res/None) (res/Err "corpus: missing whisper"))
+                         ((res/Some wm) (validate-corpus-whisper wm)))))))))))))))
+
+  ;; ---- Whisper decoder_core_settings / decoder_fallback_settings validation ----
+
+  ;; Exact 18 keys required in whisper.decoder_core_settings.
+  (def- whisper-core-keys () -> (list str)
+    (list "language" "task" "timestamps_mode" "no_context" "initial_prompt_sha256" "audio_ctx"
+          "beam_size" "best_of" "temperature" "no_speech_thold" "max_initial_ts" "suppress_blank"
+          "suppress_nst" "duration_ms" "offset_ms" "max_tokens" "vad" "carry_initial_prompt"))
+
+  ;; Exact 3 keys required in whisper.decoder_fallback_settings.
+  (def- whisper-fb-keys () -> (list str)
+    (list "temperature_inc" "entropy_thold" "logprob_thold"))
+
+  ;; True iff map m has exactly the keys in req (exact count + every key present).
+  (def- has-exact-keys? ((m bj/JObjMap) (req (list str))) -> bool
+    (and (fx= (len m) (len req)) (all-keys-present? m req)))
+
+  ;; True iff every key in req exists in m.
+  (def- all-keys-present? ((m bj/JObjMap) (req (list str))) -> bool
+    (cond ((null req) t) ((has m (car req)) (all-keys-present? m (cdr req))) (t nil)))
+
+  ;; Verify Whisper decoder settings hashes and fallback=="off" <=> whisper_gate_fallback_off_defaults invariant.
+  (def verify-whisper-settings ((wobj bj/JObjMap) (corpus bj/JObjMap)) -> (res/Result str str)
+    (match (bj/obj-obj corpus "whisper")
+      ((res/None) (res/Err "whisper: corpus missing whisper section"))
+      ((res/Some cwh)
+       (let ((fb (bj/obj-str wobj "fallback" ""))
+             (core-opt (bj/obj-obj wobj "decoder_core_settings"))
+             (fbs-opt (bj/obj-obj wobj "decoder_fallback_settings"))
+             (cdef-opt (bj/obj-obj cwh "whisper_gate_fallback_off_defaults")))
+         (cond
+           ((not (or (equal fb "off") (equal fb "on"))) (res/Err "whisper: fallback must be off or on"))
+           (t (match core-opt
+                ((res/None) (res/Err "whisper: missing decoder_core_settings"))
+                ((res/Some core)
+                 (match fbs-opt
+                   ((res/None) (res/Err "whisper: missing decoder_fallback_settings"))
+                   ((res/Some fbs)
+                    (match cdef-opt
+                      ((res/None) (res/Err "whisper: corpus missing whisper_gate_fallback_off_defaults"))
+                      ((res/Some cdef)
+                       (let* ((cid (bj/jcs-sha256-or (bj/JObj core) ""))
+                              (uni (merge-maps core fbs (map-keys fbs)))
+                              (sid (bj/jcs-sha256-or (bj/JObj uni) ""))
+                              (tinc (bj/obj-f64 fbs "temperature_inc" 0.0)))
+                         (cond
+                           ((not (has-exact-keys? core (whisper-core-keys)))
+                            (res/Err "whisper: decoder_core_settings must have exact 18 keys"))
+                           ((not (has-exact-keys? fbs (whisper-fb-keys)))
+                            (res/Err "whisper: decoder_fallback_settings must have exact 3 keys"))
+                           ((not (equal cid (bj/obj-str wobj "decoder_core_settings_id" "")))
+                            (res/Err "whisper: decoder_core_settings_id mismatch"))
+                           ((not (equal sid (bj/obj-str wobj "decoder_settings_id" "")))
+                            (res/Err "whisper: decoder_settings_id mismatch"))
+                           ((and (equal fb "off") (not (bj/jcs-equal? (bj/JObj fbs) (bj/JObj cdef))))
+                            (res/Err "whisper: fallback=off must match corpus whisper_gate_fallback_off_defaults"))
+                           ((and (equal fb "on")
+                                 (or (not (f64> tinc 0.0)) (bj/obj-null? fbs "entropy_thold") (bj/obj-null? fbs "logprob_thold")))
+                            (res/Err "whisper: fallback=on requires temperature_inc>0 and non-null entropy/logprob_thold"))
+                           (t (res/Ok sid))))))))))))))))
+
+  ;; ---- 37-field quality_key(Q) & two-part R -> Q binding ----
+
+  ;; Derive and verify the 24-field execution_identity_24 map from a benchmark or quality row.
+  (def derive-exec-id-24 ((row bj/JObjMap)) -> (res/Result bj/JObjMap str)
+    (match (bj/obj-obj row "device")
+      ((res/None) (res/Err "exec_id_24: missing device"))
+      ((res/Some dev)
+       (match (bj/obj-obj row "model")
+         ((res/None) (res/Err "exec_id_24: missing model"))
+         ((res/Some mdl)
+          (match (bj/obj-obj row "runtime_params")
+            ((res/None) (res/Err "exec_id_24: missing runtime_params"))
+            ((res/Some rpar)
+             (let ((rpsha (bj/jcs-sha256-or (bj/JObj rpar) ""))
+                   (decl-rp (bj/obj-str row "runtime_params_sha256" "")))
+               (if (not (equal rpsha decl-rp))
+                 (res/Err "exec_id_24: runtime_params_sha256 mismatch")
+                 (let* ((m0 (put (put (put (put (put (put (map)
+                              "device.name" (bj/obj-get dev "name"))
+                              "device.chip" (bj/obj-get dev "chip"))
+                              "device.os" (bj/obj-get dev "os"))
+                              "device.os_build" (bj/obj-get dev "os_build"))
+                              "device.browser" (bj/obj-get dev "browser"))
+                              "device.browser_build" (bj/obj-get dev "browser_build")))
+                        (m1 (put (put (put (put (put (put m0
+                              "model.source_sha256" (bj/obj-get mdl "source_sha256"))
+                              "engine_sha256" (bj/obj-get row "engine_sha256"))
+                              "exec_artifact_sha256" (bj/obj-get row "exec_artifact_sha256"))
+                              "runtime_params_sha256" (bj/JStr rpsha))
+                              "backend" (bj/obj-get row "backend"))
+                              "metal_profile" (bj/obj-get row "metal_profile")))
+                        (m2 (put (put (put (put (put (put m1
+                              "fallback" (bj/obj-get row "fallback"))
+                              "delegate" (bj/obj-get row "delegate"))
+                              "delegate_compute_units" (bj/obj-get row "delegate_compute_units"))
+                              "delegate_exec_scope" (bj/obj-get row "delegate_exec_scope"))
+                              "weights_mode" (bj/obj-get row "weights_mode"))
+                              "repack" (bj/obj-get row "repack")))
+                        (m3 (put (put (put (put (put (put m2
+                              "tier" (bj/obj-get row "tier"))
+                              "kv_type" (bj/obj-get row "kv_type"))
+                              "threads" (bj/obj-get row "threads"))
+                              "prefill_chunk" (bj/obj-get row "prefill_chunk"))
+                              "flash_attn" (bj/obj-get row "flash_attn"))
+                              "context" (bj/obj-get row "context"))))
+                   (res/Ok m3)))))))))))
+
+  ;; True iff every listed field is null in m.
+  (def- all-null-fields? ((m bj/JObjMap) (ks (list str))) -> bool
+    (cond ((null ks) t) ((bj/obj-null? m (car ks)) (all-null-fields? m (cdr ks))) (t nil)))
+
+  ;; True iff every listed field is a non-empty string in m.
+  (def- all-nonempty-str? ((m bj/JObjMap) (ks (list str))) -> bool
+    (cond
+      ((null ks) t)
+      ((fx> (len (bj/obj-str m (car ks) "")) 0) (all-nonempty-str? m (cdr ks)))
+      (t nil)))
+
+  ;; Validate zero-DOF per-suite 13-field workload binding on quality_key map k37.
+  (def- check-qkey-13 ((k37 bj/JObjMap)) -> (res/Result bj/JObjMap str)
+    (let ((qs (bj/obj-str k37 "quality_schedule" ""))
+          (sc (bj/obj-str k37 "schedule" ""))
+          (md (bj/obj-str k37 "mode" ""))
+          (pl (bj/obj-int k37 "prompt_length" 0))
+          (gt (bj/obj-int k37 "gen_tokens" 0)))
+      (cond
+        ((equal qs "decode-noninferiority")
+         (if (and (> pl 0) (bj/obj-null? k37 "gen_tokens") (equal md "fixed-continuation")
+                  (or (equal sc "no-lookahead") (equal sc "pipelined"))
+                  (all-nonempty-str? k37 (list "corpus_sha256" "reference_sha256"))
+                  (all-null-fields? k37 (list "audio_corpus_sha256" "transcript_sha256" "image_corpus_sha256"
+                                              "preprocessing_id" "whisper.fallback" "whisper.decoder_settings_id")))
+           (res/Ok k37)
+           (res/Err "quality_key(Q_dec): invalid workload fields or non-null cross-modality field")))
+        ((equal qs "pipelined-token-parity")
+         (if (and (> pl 0) (> gt 0) (equal sc "pipelined") (equal md "free")
+                  (all-nonempty-str? k37 (list "corpus_sha256"))
+                  (all-null-fields? k37 (list "reference_sha256" "audio_corpus_sha256" "transcript_sha256"
+                                              "image_corpus_sha256" "preprocessing_id" "whisper.fallback"
+                                              "whisper.decoder_settings_id")))
+           (res/Ok k37)
+           (res/Err "quality_key(Q_par): invalid workload fields or non-null cross-modality field")))
+        ((equal qs "prefill-parity")
+         (if (and (> pl 0) (bj/obj-null? k37 "gen_tokens") (equal sc "no-lookahead")
+                  (or (equal md "free") (equal md "fixed-continuation"))
+                  (all-nonempty-str? k37 (list "corpus_sha256" "reference_sha256"))
+                  (all-null-fields? k37 (list "audio_corpus_sha256" "transcript_sha256" "image_corpus_sha256"
+                                              "preprocessing_id" "whisper.fallback" "whisper.decoder_settings_id")))
+           (res/Ok k37)
+           (res/Err "quality_key(Q_pre): invalid workload fields or non-null cross-modality field")))
+        ((equal qs "natural-stop")
+         (let ((wfb (bj/obj-str k37 "whisper.fallback" "")))
+           (if (and (equal sc "no-lookahead") (equal md "natural-stop")
+                    (or (equal wfb "off") (equal wfb "on"))
+                    (all-nonempty-str? k37 (list "whisper.decoder_settings_id" "audio_corpus_sha256" "transcript_sha256"))
+                    (all-null-fields? k37 (list "prompt_length" "gen_tokens" "corpus_sha256" "reference_sha256"
+                                                "image_corpus_sha256" "preprocessing_id")))
+             (res/Ok k37)
+             (res/Err "quality_key(Q_whisp): invalid workload fields or non-null cross-modality field"))))
+        ((equal qs "vision")
+         (if (and (equal sc "no-lookahead") (equal md "n/a")
+                  (all-nonempty-str? k37 (list "image_corpus_sha256" "preprocessing_id" "reference_sha256"))
+                  (all-null-fields? k37 (list "prompt_length" "gen_tokens" "corpus_sha256" "audio_corpus_sha256"
+                                              "transcript_sha256" "whisper.fallback" "whisper.decoder_settings_id")))
+           (res/Ok k37)
+           (res/Err "quality_key(Q_vis): invalid workload fields or non-null cross-modality field")))
+        (t (res/Err (cat "quality_key: unknown quality_schedule " qs))))))
+
+  ;; Derive all 37 canonical quality_key(Q) fields from an archived quality row Q (rejecting unused non-nulls).
+  (def derive-quality-key-fields ((qrow bj/JObjMap)) -> (res/Result bj/JObjMap str)
+    (match (derive-exec-id-24 qrow)
+      ((res/Err e) (res/Err e))
+      ((res/Ok e24)
+       (let* ((q (match (bj/obj-obj qrow "quality") ((res/Some m) m) ((res/None) (map))))
+              (wl (match (bj/obj-obj qrow "workload") ((res/Some m) m) ((res/None) (map))))
+              (wh (match (bj/obj-obj qrow "whisper") ((res/Some m) m) ((res/None) (map))))
+              (vi (match (bj/obj-obj qrow "vision") ((res/Some m) m) ((res/None) (map))))
+              (qs (bj/obj-str q "quality_schedule" ""))
+              (ref-val (if (equal qs "vision") (bj/obj-get vi "fp32_vision_ref_sha256") (bj/obj-get q "reference_sha256")))
+              (gt-val (if (equal qs "pipelined-token-parity") (bj/obj-get qrow "gen_tokens") (bj/obj-get q "gen_tokens")))
+              (k1 (put (put (put (put (put (put e24
+                    "prompt_length" (bj/obj-get q "prompt_length"))
+                    "gen_tokens" gt-val)
+                    "quality_schedule" (bj/JStr qs))
+                    "schedule" (bj/obj-get qrow "schedule"))
+                    "mode" (bj/obj-get wl "mode"))
+                    "whisper.fallback" (bj/obj-get wh "fallback")))
+              (k2 (put (put (put (put (put (put (put k1
+                    "whisper.decoder_settings_id" (bj/obj-get wh "decoder_settings_id"))
+                    "corpus_sha256" (bj/obj-get q "corpus_sha256"))
+                    "reference_sha256" ref-val)
+                    "audio_corpus_sha256" (bj/obj-get wl "audio_corpus_sha256"))
+                    "transcript_sha256" (bj/obj-get wl "transcript_sha256"))
+                    "image_corpus_sha256" (bj/obj-get wl "image_corpus_sha256"))
+                    "preprocessing_id" (bj/obj-get wl "preprocessing_id"))))
+         (check-qkey-13 k2)))))
+
+  ;; Derive canonical RFC 8785 JCS SHA-256 hash over all 37 fields of quality_key(Q).
+  (def derive-quality-key-hash ((qrow bj/JObjMap)) -> (res/Result str str)
+    (match (derive-quality-key-fields qrow)
+      ((res/Err e) (res/Err e))
+      ((res/Ok k37) (bj/jcs-sha256 (bj/JObj k37)))))
+
+  ;; Populate the 13 null cross-modality slots on e24 as base for expected quality_key(R, role).
+  (def- init-qkey-13 ((e24 bj/JObjMap)) -> bj/JObjMap
+    (put (put (put (put (put (put (put (put (put (put (put (put (put e24
+      "prompt_length" (bj/JNull))
+      "gen_tokens" (bj/JNull))
+      "quality_schedule" (bj/JNull))
+      "schedule" (bj/JNull))
+      "mode" (bj/JNull))
+      "whisper.fallback" (bj/JNull))
+      "whisper.decoder_settings_id" (bj/JNull))
+      "corpus_sha256" (bj/JNull))
+      "reference_sha256" (bj/JNull))
+      "audio_corpus_sha256" (bj/JNull))
+      "transcript_sha256" (bj/JNull))
+      "image_corpus_sha256" (bj/JNull))
+      "preprocessing_id" (bj/JNull)))
+
+  ;; Deterministically compute all 37 fields of expected quality_key(Q) for verdict row R and role
+  ;; ("decode", "pipelined_parity", "prefill", "natural_stop", "vision") per Section 3.2(a)+(b).
+  (def expected-quality-key-for-row ((rrow bj/JObjMap) (role str) (corpus bj/JObjMap) (ref-sha str))
+    -> (res/Result bj/JObjMap str)
+    (match (derive-exec-id-24 rrow)
+      ((res/Err e) (res/Err e))
+      ((res/Ok e24)
+       (let* ((base (init-qkey-13 e24))
+              (arm (bj/obj-str rrow "arm" ""))
+              (sc (bj/obj-str rrow "schedule" ""))
+              (wl (match (bj/obj-obj rrow "workload") ((res/Some m) m) ((res/None) (map))))
+              (wh (match (bj/obj-obj rrow "whisper") ((res/Some m) m) ((res/None) (map))))
+              (csha (bj/obj-str corpus "corpus_sha256" ""))
+              (psha (bj/obj-str corpus "parity_prompts_sha256" ""))
+              (cwh (match (bj/obj-obj corpus "whisper") ((res/Some m) m) ((res/None) (map))))
+              (cvi (match (bj/obj-obj corpus "vision") ((res/Some m) m) ((res/None) (map)))))
+         (cond
+           ((equal role "decode")
+            (let ((qsc (if (and (or (equal arm "mlx-lm") (equal arm "mlx-swift")) (equal sc "pipelined"))
+                         "no-lookahead" sc)))
+              (check-qkey-13
+                (put (put (put (put (put (put base
+                  "quality_schedule" (bj/JStr "decode-noninferiority"))
+                  "prompt_length" (bj/obj-get rrow "prompt_tokens"))
+                  "schedule" (bj/JStr qsc))
+                  "mode" (bj/JStr "fixed-continuation"))
+                  "corpus_sha256" (bj/JStr csha))
+                  "reference_sha256" (bj/JStr ref-sha)))))
+           ((equal role "pipelined_parity")
+            (check-qkey-13
+              (put (put (put (put (put (put base
+                "quality_schedule" (bj/JStr "pipelined-token-parity"))
+                "prompt_length" (bj/obj-get rrow "prompt_tokens"))
+                "gen_tokens" (bj/obj-get rrow "gen_tokens"))
+                "schedule" (bj/JStr "pipelined"))
+                "mode" (bj/JStr "free"))
+                "corpus_sha256" (bj/JStr psha))))
+           ((equal role "prefill")
+            (check-qkey-13
+              (put (put (put (put (put (put base
+                "quality_schedule" (bj/JStr "prefill-parity"))
+                "prompt_length" (bj/obj-get rrow "prompt_tokens"))
+                "schedule" (bj/JStr "no-lookahead"))
+                "mode" (bj/obj-get wl "mode"))
+                "corpus_sha256" (bj/JStr csha))
+                "reference_sha256" (bj/JStr ref-sha))))
+           ((equal role "natural_stop")
+            (check-qkey-13
+              (put (put (put (put (put (put (put base
+                "quality_schedule" (bj/JStr "natural-stop"))
+                "schedule" (bj/JStr "no-lookahead"))
+                "mode" (bj/JStr "natural-stop"))
+                "whisper.fallback" (bj/obj-get wh "fallback"))
+                "whisper.decoder_settings_id" (bj/obj-get wh "decoder_settings_id"))
+                "audio_corpus_sha256" (bj/obj-get cwh "natural_stop_audio_corpus_sha256"))
+                "transcript_sha256" (bj/obj-get cwh "natural_stop_transcript_sha256"))))
+           ((equal role "vision")
+            (check-qkey-13
+              (put (put (put (put (put (put base
+                "quality_schedule" (bj/JStr "vision"))
+                "schedule" (bj/JStr "no-lookahead"))
+                "mode" (bj/JStr "n/a"))
+                "image_corpus_sha256" (bj/obj-get wl "image_corpus_sha256"))
+                "preprocessing_id" (bj/obj-get wl "preprocessing_id"))
+                "reference_sha256" (bj/obj-get cvi "fp32_vision_ref_sha256"))))
+           (t (res/Err (cat "expected-quality-key: unknown role " role))))))))
+
+  ;; ---- Offset-invariant binary64 NLL & canonical argmax ----
+
+  ;; Find maximum finite logit and verify all logits are finite.
+  (def- max-logit-loop ((v (vec f64)) (i i64) (n i64) (m f64)) -> (res/Result f64 str)
+    (if (fx>= i n)
+      (res/Ok m)
+      (let ((x (at v i)))
+        (if (not (bj/finite-f64? x))
+          (res/Err "nll: non-finite logit")
+          (max-logit-loop v (fx+ i 1) n (if (f64> x m) x m))))))
+
+  ;; Accumulate sum_{t=0..vocab-1} exp(logits[t] - m) strictly in ascending token index order.
+  (def- sum-exp-loop ((v (vec f64)) (i i64) (n i64) (m f64) (acc f64)) -> f64
+    (if (fx>= i n)
+      acc
+      (sum-exp-loop v (fx+ i 1) n m (f64+ acc (mp/exp (f64- (at v i) m))))))
+
+  ;; Compute offset-invariant binary64 NLL: (m - logits[target]) + log(sum_{t=0..V-1} exp(logits[t] - m)).
+  (def offset-invariant-nll ((logits (vec f64)) (target i64)) -> (res/Result f64 str)
+    (let ((n (len logits)))
+      (cond
+        ((or (fx<= n 0) (fx< target 0) (fx>= target n)) (res/Err "nll: invalid target index"))
+        ((not (bj/finite-f64? (at logits 0))) (res/Err "nll: non-finite logit"))
+        (t (match (max-logit-loop logits 1 n (at logits 0))
+             ((res/Err e) (res/Err e))
+             ((res/Ok m)
+              (let ((se (sum-exp-loop logits 0 n m 0.0)))
+                (res/Ok (f64+ (f64- m (at logits target)) (mp/log se))))))))))
+
+  ;; Canonical argmax over logits breaking exact ties strictly by lowest token index.
+  (def- argmax-loop ((v (vec f64)) (i i64) (n i64) (best-i i64) (best-v f64)) -> i64
+    (if (fx>= i n)
+      best-i
+      (let ((x (at v i)))
+        (if (f64> x best-v)
+          (argmax-loop v (fx+ i 1) n i x)
+          (argmax-loop v (fx+ i 1) n best-i best-v)))))
+
+  ;; Compute canonical lowest-index argmax token ID over finite logits (returns -1 if empty or any NaN).
+  (def canonical-argmax ((logits (vec f64))) -> i64
+    (let ((n (len logits)))
+      (if (fx<= n 0)
+        -1
+        (match (max-logit-loop logits 0 n (at logits 0))
+          ((res/Err _) -1)
+          ((res/Ok _) (argmax-loop logits 1 n 0 (at logits 0)))))))
+
+  ;; ---- Decode sidecar replay (pos_nll_file f64[N] + pos_top1_file u32[N]) ----
+
+  ;; Compute excerpt mean NLL over pos-nlls[start..start+p) in strictly ascending index order.
+  (def- excerpt-mean-loop ((nlls (vec f64)) (i i64) (end i64) (sum f64)) -> (res/Option f64)
+    (if (fx>= i end)
+      (res/Some sum)
+      (let ((x (at nlls i)))
+        (if (not (bj/finite-f64? x))
+          (res/None)
+          (excerpt-mean-loop nlls (fx+ i 1) end (f64+ sum x))))))
+
+  ;; Build excerpt_mean_nll[0..m-1] vector from pos-nlls.
+  (def- build-exc-means ((nlls (vec f64)) (e i64) (m i64) (p i64) (acc (!vec (res/Option f64))))
+    -> (vec (res/Option f64))
+    (if (fx>= e m)
+      (let ((done acc)) done)
+      (let* ((st (fx* e p))
+             (ms (excerpt-mean-loop nlls st (fx+ st p) 0.0))
+             (mv (match ms ((res/None) (res/None)) ((res/Some s) (res/Some (f64/ s (f64 p)))))))
+        (build-exc-means nlls (fx+ e 1) m p (put acc e mv)))))
+
+  ;; Verify stored excerpt_mean_nll JSON array matches replayed exc-means.
+  (def- check-exc-means-arr ((arr bj/JArrVec) (replayed (vec (res/Option f64))) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((ok (match (at replayed i)
+                  ((res/None) (bj/jnull? (at arr i)))
+                  ((res/Some rv)
+                   (match (bj/jf64-val (at arr i))
+                     ((res/None) nil)
+                     ((res/Some sv) (f64-close? rv sv)))))))
+        (if ok (check-exc-means-arr arr replayed (fx+ i 1) n) nil))))
+
+  ;; Convert JArrVec of ints into (vec int).
+  (def- jarr-to-int-vec ((a bj/JArrVec) (i i64) (n i64) (acc (!vec int))) -> (res/Result (vec int) str)
+    (if (fx>= i n)
+      (res/Ok (let ((done acc)) done))
+      (match (bj/jint-val (at a i))
+        ((res/None) (res/Err "expected int element in fp32_argmax"))
+        ((res/Some v) (jarr-to-int-vec a (fx+ i 1) n (put acc i v))))))
+
+  ;; Convert JArrVec of bools into (vec bool).
+  (def- jarr-to-bool-vec ((a bj/JArrVec) (i i64) (n i64) (acc (!vec bool))) -> (res/Result (vec bool) str)
+    (if (fx>= i n)
+      (res/Ok (let ((done acc)) done))
+      (match (bj/jbool-val (at a i))
+        ((res/None) (res/Err "expected bool element in fp32_near_tie_mask"))
+        ((res/Some v) (jarr-to-bool-vec a (fx+ i 1) n (put acc i v))))))
+
+  ;; Build a failed DecodeReplay record.
+  (def- decode-fail ((msg str)) -> DecodeReplay
+    (make-decodereplay nil msg 0 0 (res/None) 0.0 0.0 0 0 0.0 (vec) (vec)))
+
+  ;; Internal helper: scan pos_nll + pos_top1 binary buffers using pure typed accumulator struct.
+  (struct DecScan
+    (nf i64) (sum f64) (n-nnt int) (ag-nnt int) (ag-all int) (nt-dis int) (nnt-dis int) (nlls (vec f64)))
+
+  ;; Typed ascending-index scan over pos_nll_file (LE f64[N]) and pos_top1_file (LE u32[N]).
+  (def- scan-decode-typed ((nb str) (tb str) (fp-arg (vec int)) (fp-nt (vec bool))
+                           (i i64) (n i64) (nf i64) (sum f64) (n-nnt int) (ag-nnt int)
+                           (ag-all int) (nt-dis int) (nnt-dis int) (nlls (!vec f64))) -> DecScan
+    (if (fx>= i n)
+      (make-decscan nf sum n-nnt ag-nnt ag-all nt-dis nnt-dis (let ((done nlls)) done))
+      (let* ((x (bytes-f64-at nb (fxshl i 3)))
+             (tid (bytes-u32-at tb (fxshl i 2)))
+             (bad (or (not (bj/finite-f64? x)) (fx= tid 4294967295)))
+             (is-nt (at fp-nt i))
+             (eq-fp (and (not bad) (= tid (at fp-arg i)))))
+        (scan-decode-typed nb tb fp-arg fp-nt (fx+ i 1) n
+          (if bad (fx+ nf 1) nf)
+          (if bad sum (f64+ sum x))
+          (if is-nt n-nnt (+ n-nnt 1))
+          (if (and (not is-nt) eq-fp) (+ ag-nnt 1) ag-nnt)
+          (if eq-fp (+ ag-all 1) ag-all)
+          (if (and is-nt (not eq-fp)) (+ nt-dis 1) nt-dis)
+          (if (and (not is-nt) (not eq-fp)) (+ nnt-dis 1) nnt-dis)
+          (put nlls i (if bad (bits->f64 9221120237041090560) x))))))
+
+  ;; Replay and verify a decode quality row against pos_nll_file, pos_top1_file, and pinned FP32 reference arrays.
+  (def replay-decode-quality ((qrow bj/JObjMap) (files (map str str)) (fp-ref bj/JObjMap)
+                              (m-exc i64) (p-per-exc i64)) -> DecodeReplay
+    (let ((n-tot (fx* m-exc p-per-exc)))
+      (match (bj/obj-obj qrow "quality")
+        ((res/None) (decode-fail "decode quality: missing quality object"))
+        ((res/Some q)
+         (let* ((nf-path (bj/obj-str q "pos_nll_file" ""))
+                (tf-path (bj/obj-str q "pos_top1_file" ""))
+                (nf-sha (bj/obj-str q "pos_nll_sha256" ""))
+                (tf-sha (bj/obj-str q "pos_top1_sha256" "")))
+           (cond
+             ((not (has files nf-path)) (decode-fail (cat "decode quality: missing pos_nll_file " nf-path)))
+             ((not (has files tf-path)) (decode-fail (cat "decode quality: missing pos_top1_file " tf-path)))
+             (t (let ((nb (get files nf-path)) (tb (get files tf-path)))
+                  (cond
+                    ((not (equal (bj/sha256-str nb) nf-sha)) (decode-fail "decode quality: pos_nll_sha256 mismatch"))
+                    ((not (equal (bj/sha256-str tb) tf-sha)) (decode-fail "decode quality: pos_top1_sha256 mismatch"))
+                    ((not (fx= (len nb) (fx* n-tot 8))) (decode-fail "decode quality: pos_nll_file size mismatch"))
+                    ((not (fx= (len tb) (fx* n-tot 4))) (decode-fail "decode quality: pos_top1_file size mismatch"))
+                    (t (replay-decode-with-bufs q nb tb fp-ref m-exc p-per-exc n-tot)))))))))))
+
+  ;; Finish decode sidecar replay once buffers and digests are verified.
+  (def- replay-decode-with-bufs ((q bj/JObjMap) (nb str) (tb str) (fp-ref bj/JObjMap)
+                                 (m-exc i64) (p-per-exc i64) (n-tot i64)) -> DecodeReplay
+    (match (bj/obj-arr fp-ref "fp32_argmax")
+      ((res/None) (decode-fail "decode quality: fp32 ref missing fp32_argmax"))
+      ((res/Some fpa)
+       (match (bj/obj-arr fp-ref "fp32_near_tie_mask")
+         ((res/None) (decode-fail "decode quality: fp32 ref missing fp32_near_tie_mask"))
+         ((res/Some fpn)
+          (if (or (not (fx= (len fpa) n-tot)) (not (fx= (len fpn) n-tot)))
+            (decode-fail "decode quality: fp32 ref length mismatch")
+            (match (jarr-to-int-vec fpa 0 n-tot (vec-make n-tot 0))
+              ((res/Err e) (decode-fail e))
+              ((res/Ok arg-v)
+               (match (jarr-to-bool-vec fpn 0 n-tot (vec-make n-tot nil))
+                 ((res/Err e) (decode-fail e))
+                 ((res/Ok nt-v)
+                  (verify-decode-summary q (scan-decode-typed nb tb arg-v nt-v 0 n-tot 0 0.0 0 0 0 0 0 (vec-make n-tot 0.0))
+                                         m-exc p-per-exc n-tot)))))))))))
+
+  ;; Verify stored summary fields in decode quality object q against scanned DecScan values.
+  (def- verify-decode-summary ((q bj/JObjMap) (sc DecScan) (m-exc i64) (p-per-exc i64) (n-tot i64)) -> DecodeReplay
+    (let* ((aborts (bj/obj-int q "sampler_abort_count" 0))
+           (nf (decscan-nf sc))
+           (n-nnt (decscan-n-nnt sc))
+           (ag-nnt (decscan-ag-nnt sc))
+           (mean-opt (if (and (fx= nf 0) (= aborts 0)) (res/Some (f64/ (decscan-sum sc) (f64 n-tot))) (res/None)))
+           (exc-v (build-exc-means (decscan-nlls sc) 0 m-exc p-per-exc (vec-make m-exc (res/None))))
+           (t1-all (f64/ (f64 (decscan-ag-all sc)) (f64 n-tot)))
+           (t1-nnt (if (> n-nnt 0) (f64/ (f64 ag-nnt) (f64 n-nnt)) 0.0))
+           (st-mean-ok (match mean-opt
+                         ((res/None) (bj/obj-null? q "mean_nll"))
+                         ((res/Some mv)
+                          (match (bj/obj-f64-opt q "mean_nll")
+                            ((res/None) nil)
+                            ((res/Some sv) (f64-close? mv sv))))))
+           (exc-ok (match (bj/obj-arr q "excerpt_mean_nll")
+                     ((res/None) nil)
+                     ((res/Some ea) (and (fx= (len ea) m-exc) (check-exc-means-arr ea exc-v 0 m-exc))))))
+      (cond
+        ((<= n-nnt 0) (decode-fail "decode quality: n_nnt == 0"))
+        ((not (= (bj/obj-int q "nonfinite_count" -1) nf)) (decode-fail "decode quality: nonfinite_count mismatch"))
+        ((not (= (bj/obj-int q "n_nnt" -1) n-nnt)) (decode-fail "decode quality: n_nnt mismatch"))
+        ((not (= (bj/obj-int q "near_tie_disagreements_vs_fp32" -1) (decscan-nt-dis sc)))
+         (decode-fail "decode quality: near_tie_disagreements_vs_fp32 mismatch"))
+        ((not (= (bj/obj-int q "non_near_tie_disagreements_vs_fp32" -1) (decscan-nnt-dis sc)))
+         (decode-fail "decode quality: non_near_tie_disagreements_vs_fp32 mismatch"))
+        ((not (f64-close? t1-all (bj/obj-f64 q "top1_all" -1.0))) (decode-fail "decode quality: top1_all mismatch"))
+        ((not (f64-close? t1-nnt (bj/obj-f64 q "top1_nnt" -1.0))) (decode-fail "decode quality: top1_nnt mismatch"))
+        ((not st-mean-ok) (decode-fail "decode quality: mean_nll mismatch"))
+        ((not exc-ok) (decode-fail "decode quality: excerpt_mean_nll mismatch"))
+        (t (make-decodereplay t "" nf aborts mean-opt (bj/obj-f64 q "fp32_mean_nll" 0.0)
+                               (bj/obj-f64 q "sanity_nll_cap" 0.0) n-nnt ag-nnt t1-nnt exc-v (decscan-nlls sc))))))
+
+  ;; ---- Pipelined token-sequence parity replay (Q_par) ----
+
+  ;; Replay token-for-token parity of Q_par's nolookahead_tokens_file and pipelined_tokens_file (u32[P*gen]).
+  (def replay-pipelined-parity ((qpar bj/JObjMap) (files (map str str)) (prompt-cnt i64) (gen-toks i64))
+    -> (res/Result bool str)
+    (let* ((nl-f (bj/obj-str qpar "nolookahead_tokens_file" ""))
+           (pl-f (bj/obj-str qpar "pipelined_tokens_file" ""))
+           (nl-sha (bj/obj-str qpar "nolookahead_tokens_sha256" ""))
+           (pl-sha (bj/obj-str qpar "pipelined_tokens_sha256" ""))
+           (want-bytes (fx* (fx* prompt-cnt gen-toks) 4)))
+      (cond
+        ((not (has files nl-f)) (res/Err "Q_par: missing nolookahead_tokens_file"))
+        ((not (has files pl-f)) (res/Err "Q_par: missing pipelined_tokens_file"))
+        (t (let ((nb (get files nl-f)) (pb (get files pl-f)))
+             (cond
+               ((not (equal (bj/sha256-str nb) nl-sha)) (res/Err "Q_par: nolookahead_tokens_sha256 mismatch"))
+               ((not (equal (bj/sha256-str pb) pl-sha)) (res/Err "Q_par: pipelined_tokens_sha256 mismatch"))
+               ((or (not (fx= (len nb) want-bytes)) (not (fx= (len pb) want-bytes)))
+                (res/Err "Q_par: token sidecar byte length mismatch"))
+               (t (let ((eq-toks (equal nb pb))
+                        (stored (bj/obj-bool-opt qpar "pipelined_token_parity_ok")))
+                    (match stored
+                      ((res/Some sb)
+                       (if (equal sb eq-toks)
+                         (res/Ok eq-toks)
+                         (res/Err "Q_par: stored pipelined_token_parity_ok contradicts token sidecars")))
+                      ((res/None) (res/Ok eq-toks)))))))))))
+
+  ;; ---- Prefill replay (prefill_positions[M_pre] + sampled/delivered parity) ----
+
+  ;; Build a failed PrefillReplay record.
+  (def- prefill-fail ((msg str)) -> PrefillReplay
+    (make-prefillreplay nil msg 0 0 nil (res/None) 0.0 0.0 0 0 0.0 (vec)))
+
+  ;; Internal scan accumulator for prefill_positions[M_pre].
+  (struct PreScan
+    (nf i64) (ab i64) (bad-par bool) (sum f64) (n-nnt int) (ag-nnt int) (ag-all int)
+    (nt-dis int) (nnt-dis int) (pnlls (vec f64)))
+
+  ;; Scan prefill_positions[0..n-1] verifying valid/nonfinite/abort/sampled/delivered parity and NLL/top1.
+  (def- scan-prefill ((pos bj/JArrVec) (samp bj/JArrVec) (deliv bj/JArrVec) (pinned (res/Option bj/JArrVec))
+                      (fixed-p bool) (fp-arg (vec int)) (fp-nt (vec bool)) (i i64) (n i64)
+                      (nf i64) (ab i64) (bpar bool) (sum f64) (n-nnt int) (ag-nnt int) (ag-all int)
+                      (nt-dis int) (nnt-dis int) (pnlls (!vec f64))) -> (res/Result PreScan str)
+    (if (fx>= i n)
+      (res/Ok (make-prescan nf ab bpar sum n-nnt ag-nnt ag-all nt-dis nnt-dis (let ((done pnlls)) done)))
+      (match (at pos i)
+        ((bj/JObj pm)
+         (let* ((valid (bj/obj-bool pm "valid" nil))
+                (is-nf (bj/obj-bool pm "nonfinite" nil))
+                (is-ab (bj/obj-bool pm "sampler_aborted" nil))
+                (nll-opt (bj/obj-f64-opt pm "prompt_nll"))
+                (t1-opt (bj/obj-int-opt pm "top1_id"))
+                (s-opt (bj/jint-val (at samp i)))
+                (d-opt (bj/jint-val (at deliv i)))
+                (p-opt (match pinned ((res/Some pa) (bj/jint-val (at pa i))) ((res/None) (res/None))))
+                (is-nt (at fp-nt i))
+                (bad (or (not valid) is-nf is-ab))
+                (t1-ok (match t1-opt
+                         ((res/Some tid)
+                          (match s-opt ((res/Some sid) (= tid sid)) ((res/None) nil)))
+                         ((res/None) nil)))
+                (del-ok (if fixed-p
+                          (match d-opt
+                            ((res/Some did) (match p-opt ((res/Some pid) (= did pid)) ((res/None) nil)))
+                            ((res/None) nil))
+                          (match d-opt
+                            ((res/Some did) (match s-opt ((res/Some sid) (= did sid)) ((res/None) nil)))
+                            ((res/None) nil))))
+                (eq-fp (and (not bad)
+                            (match t1-opt ((res/Some tid) (= tid (at fp-arg i))) ((res/None) nil))))
+                (nll-v (match nll-opt ((res/Some x) x) ((res/None) (bits->f64 9221120237041090560)))))
+           (if (and valid (or is-nf is-ab (match nll-opt ((res/None) t) (_ nil)) (match t1-opt ((res/None) t) (_ nil))))
+             (res/Err "prefill: valid=true requires finite prompt_nll, top1_id, nonfinite=false, sampler_aborted=false")
+             (scan-prefill pos samp deliv pinned fixed-p fp-arg fp-nt (fx+ i 1) n
+               (if is-nf (fx+ nf 1) nf)
+               (if is-ab (fx+ ab 1) ab)
+               (or bpar (and valid (or (not t1-ok) (not del-ok))))
+               (if bad sum (f64+ sum nll-v))
+               (if is-nt n-nnt (+ n-nnt 1))
+               (if (and (not is-nt) eq-fp) (+ ag-nnt 1) ag-nnt)
+               (if eq-fp (+ ag-all 1) ag-all)
+               (if (and is-nt (not eq-fp)) (+ nt-dis 1) nt-dis)
+               (if (and (not is-nt) (not eq-fp)) (+ nnt-dis 1) nnt-dis)
+               (put pnlls i nll-v)))))
+        (_ (res/Err "prefill: prefill_positions element must be object")))))
+
+  ;; Replay and verify a prefill quality row against prefill_positions[M_pre] and pinned FP32 reference arrays.
+  (def replay-prefill-quality ((qrow bj/JObjMap) (fp-ref bj/JObjMap) (m-pre i64)) -> PrefillReplay
+    (let ((wl (match (bj/obj-obj qrow "workload") ((res/Some m) m) ((res/None) (map)))))
+      (match (bj/obj-obj qrow "quality")
+        ((res/None) (prefill-fail "prefill quality: missing quality object"))
+        ((res/Some q)
+         (let ((fixed-p (equal (bj/obj-str wl "mode" "") "fixed-continuation")))
+           (match (bj/obj-arr q "prefill_positions")
+             ((res/None) (prefill-fail "prefill quality: missing prefill_positions"))
+             ((res/Some pos)
+              (match (bj/obj-arr q "prefill_sampled_tok_id")
+                ((res/None) (prefill-fail "prefill quality: missing prefill_sampled_tok_id"))
+                ((res/Some samp)
+                 (match (bj/obj-arr q "prefill_delivered_tok_id")
+                   ((res/None) (prefill-fail "prefill quality: missing prefill_delivered_tok_id"))
+                   ((res/Some deliv)
+                    (let ((pinned (bj/obj-arr q "pinned_continuation_tok_id")))
+                      (cond
+                        ((or (not (fx= (len pos) m-pre)) (not (fx= (len samp) m-pre)) (not (fx= (len deliv) m-pre)))
+                         (prefill-fail "prefill quality: array length != M_pre"))
+                        ((and fixed-p (match pinned ((res/Some pa) (not (fx= (len pa) m-pre))) ((res/None) t)))
+                         (prefill-fail "prefill quality: missing/wrong-length pinned_continuation_tok_id"))
+                        (t (replay-prefill-scan q pos samp deliv pinned fixed-p fp-ref m-pre)))))))))))))))
+
+  ;; Run typed prefill scan and verify summary fields against replayed values.
+  (def- replay-prefill-scan ((q bj/JObjMap) (pos bj/JArrVec) (samp bj/JArrVec) (deliv bj/JArrVec)
+                            (pinned (res/Option bj/JArrVec)) (fixed-p bool) (fp-ref bj/JObjMap) (m-pre i64))
+    -> PrefillReplay
+    (match (bj/obj-arr fp-ref "fp32_argmax")
+      ((res/None) (prefill-fail "prefill quality: fp32 ref missing fp32_argmax"))
+      ((res/Some fpa)
+       (match (bj/obj-arr fp-ref "fp32_near_tie_mask")
+         ((res/None) (prefill-fail "prefill quality: fp32 ref missing fp32_near_tie_mask"))
+         ((res/Some fpn)
+          (if (or (not (fx= (len fpa) m-pre)) (not (fx= (len fpn) m-pre)))
+            (prefill-fail "prefill quality: fp32 ref length mismatch")
+            (match (jarr-to-int-vec fpa 0 m-pre (vec-make m-pre 0))
+              ((res/Err e) (prefill-fail e))
+              ((res/Ok arg-v)
+               (match (jarr-to-bool-vec fpn 0 m-pre (vec-make m-pre nil))
+                 ((res/Err e) (prefill-fail e))
+                 ((res/Ok nt-v)
+                  (match (scan-prefill pos samp deliv pinned fixed-p arg-v nt-v 0 m-pre 0 0 nil 0.0 0 0 0 0 0
+                                       (vec-make m-pre 0.0))
+                    ((res/Err e) (prefill-fail e))
+                    ((res/Ok sc) (verify-prefill-summary q sc m-pre)))))))))))))
+
+  ;; Verify stored summary fields of prefill quality object q against scanned PreScan.
+  (def- verify-prefill-summary ((q bj/JObjMap) (sc PreScan) (m-pre i64)) -> PrefillReplay
+    (let* ((nf (prescan-nf sc))
+           (ab (prescan-ab sc))
+           (n-nnt (prescan-n-nnt sc))
+           (ag-nnt (prescan-ag-nnt sc))
+           (mean-opt (if (and (fx= nf 0) (fx= ab 0)) (res/Some (f64/ (prescan-sum sc) (f64 m-pre))) (res/None)))
+           (t1-nnt (if (> n-nnt 0) (f64/ (f64 ag-nnt) (f64 n-nnt)) 0.0))
+           (st-mean-ok (match mean-opt
+                         ((res/None) (bj/obj-null? q "mean_nll"))
+                         ((res/Some mv)
+                          (match (bj/obj-f64-opt q "mean_nll")
+                            ((res/None) nil)
+                            ((res/Some sv) (f64-close? mv sv)))))))
+      (cond
+        ((<= n-nnt 0) (prefill-fail "prefill quality: n_nnt == 0"))
+        ((not (= (bj/obj-int q "nonfinite_count" -1) nf)) (prefill-fail "prefill quality: nonfinite_count mismatch"))
+        ((not (= (bj/obj-int q "sampler_abort_count" -1) ab)) (prefill-fail "prefill quality: sampler_abort_count mismatch"))
+        ((not (= (bj/obj-int q "n_nnt" -1) n-nnt)) (prefill-fail "prefill quality: n_nnt mismatch"))
+        ((not (= (bj/obj-int q "non_near_tie_disagreements_vs_fp32" -1) (prescan-nnt-dis sc)))
+         (prefill-fail "prefill quality: non_near_tie_disagreements_vs_fp32 mismatch"))
+        ((not st-mean-ok) (prefill-fail "prefill quality: mean_nll mismatch"))
+        (t (make-prefillreplay t "" nf ab (not (prescan-bad-par sc)) mean-opt (bj/obj-f64 q "fp32_mean_nll" 0.0)
+                                (bj/obj-f64 q "sanity_nll_cap" 0.0) n-nnt ag-nnt t1-nnt (prescan-pnlls sc))))))
+
+  ;; ---- Whisper deterministic NFKD->ASCII normalizer + exact Levenshtein + exact-integer WER ----
+
+  ;; Deterministic ASCII fold for one Unicode code point after NFKD and Mn combining-mark stripping.
+  (def- fold-cp-ascii ((cp i64)) -> str
+    (cond
+      ((and (fx>= cp 65) (fx<= cp 90)) (bytes-byte (fx+ cp 32)))
+      ((or (and (fx>= cp 97) (fx<= cp 122)) (and (fx>= cp 48) (fx<= cp 57))) (bytes-byte cp))
+      ((fx= cp 39) "'")
+      ((or (fx= cp 223) (fx= cp 7838)) "ss")
+      ((or (fx= cp 198) (fx= cp 230)) "ae")
+      ((or (fx= cp 338) (fx= cp 339)) "oe")
+      ((or (fx= cp 216) (fx= cp 248)) "o")
+      ((or (fx= cp 272) (fx= cp 273) (fx= cp 208) (fx= cp 240)) "d")
+      ((or (fx= cp 321) (fx= cp 322)) "l")
+      ((or (fx= cp 222) (fx= cp 254)) "th")
+      ((or (fx= cp 8217) (fx= cp 8216)) "'")
+      (t " ")))
+
+  ;; Fold NFKD code points: drop Unicode category Mn combining marks, fold letters to ASCII, others to space.
+  (def- fold-cps-loop ((cps (list i64)) (acc (list str))) -> str
+    (if (null cps)
+      (bytes-concat (reverse acc))
+      (let ((cp (car cps)))
+        (if (equal (uc/general-category-name cp) "Mn")
+          (fold-cps-loop (cdr cps) acc)
+          (fold-cps-loop (cdr cps) (cons (fold-cp-ascii cp) acc))))))
+
+  ;; Expand pinned English contractions and small digit tokens per whisper-nfkd-ascii-v1.
+  (def- expand-whisper-tok ((tok str)) -> (list str)
+    (cond
+      ((equal tok "don't") (list "do" "not"))
+      ((equal tok "can't") (list "cannot"))
+      ((equal tok "won't") (list "will" "not"))
+      ((equal tok "isn't") (list "is" "not"))
+      ((equal tok "aren't") (list "are" "not"))
+      ((equal tok "wasn't") (list "was" "not"))
+      ((equal tok "weren't") (list "were" "not"))
+      ((equal tok "didn't") (list "did" "not"))
+      ((equal tok "doesn't") (list "does" "not"))
+      ((equal tok "i'm") (list "i" "am"))
+      ((equal tok "it's") (list "it" "is"))
+      ((equal tok "that's") (list "that" "is"))
+      ((equal tok "we're") (list "we" "are"))
+      ((equal tok "they're") (list "they" "are"))
+      ((equal tok "you're") (list "you" "are"))
+      ((equal tok "let's") (list "let" "us"))
+      (t (let ((clean (strip-apostrophes tok 0 (len tok) (strbuf-new (len tok)))))
+           (if (fx= (len clean) 0) nil (list clean))))))
+
+  ;; Remove residual apostrophes after contraction expansion.
+  (def- strip-apostrophes ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (byte s i)))
+        (strip-apostrophes s (fx+ i 1) n (if (fx= b 39) sb (strbuf-push-byte! sb b))))))
+
+  ;; Split ASCII space-separated words and expand contractions into canonical normalized token list.
+  (def- split-norm-words ((s str) (i i64) (n i64) (st i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i n)
+       (if (fx>= st 0)
+         (append (reverse acc) (expand-whisper-tok (sub s st n)))
+         (reverse acc)))
+      ((fx= (byte s i) 32)
+       (if (fx>= st 0)
+         (split-norm-words s (fx+ i 1) n -1 (append (reverse (expand-whisper-tok (sub s st i))) acc))
+         (split-norm-words s (fx+ i 1) n -1 acc)))
+      (t (split-norm-words s (fx+ i 1) n (if (fx< st 0) i st) acc))))
+
+  ;; Deterministic whisper-nfkd-ascii-v1 normalizer: Unicode NFKD -> strip Mn -> ASCII fold -> lowercase -> contractions.
+  (def whisper-normalize ((raw str)) -> (list str)
+    (let ((decomposed (match (uc/nfkd raw) ((res/Ok s) s) ((res/Err _) raw))))
+      (match (uc/utf8-code-points decomposed)
+        ((res/Err _) nil)
+        ((res/Ok cps)
+         (let ((folded (fold-cps-loop cps nil)))
+           (split-norm-words folded 0 (len folded) -1 nil))))))
+
+  ;; Compute one Levenshtein DP row cur[0..m] from prev[0..m] using running left cell left-c = cur[j-1].
+  (def- lev-row-loop ((a str) (bv (vec str)) (j i64) (m i64) (prev (vec i64)) (left-c i64) (cur (!vec i64))) -> (vec i64)
+    (if (fx> j m)
+      (let ((done cur)) done)
+      (let* ((cost (if (equal a (at bv (fx- j 1))) 0 1))
+             (del-c (fx+ (at prev j) 1))
+             (ins-c (fx+ left-c 1))
+             (sub-c (fx+ (at prev (fx- j 1)) cost))
+             (m1 (if (fx< del-c ins-c) del-c ins-c))
+             (best (if (fx< m1 sub-c) m1 sub-c)))
+        (lev-row-loop a bv (fx+ j 1) m prev best (put cur j best)))))
+
+  ;; Initialize first DP row [0, 1, ..., m].
+  (def- lev-init-row ((j i64) (m i64) (v (!vec i64))) -> (vec i64)
+    (if (fx> j m) (let ((done v)) done) (lev-init-row (fx+ j 1) m (put v j j))))
+
+  ;; Run Levenshtein DP rows i = 1..n.
+  (def- lev-outer ((av (vec str)) (bv (vec str)) (i i64) (n i64) (m i64) (prev (vec i64))) -> i64
+    (if (fx> i n)
+      (at prev m)
+      (let* (((c0 (!vec i64)) (put (vec-make (fx+ m 1) 0) 0 i))
+             (next (lev-row-loop (at av (fx- i 1)) bv 1 m prev i c0)))
+        (lev-outer av bv (fx+ i 1) n m next))))
+
+  ;; Convert string list into a flat vector of strings.
+  (def- list-to-str-vec ((xs (list str)) (i i64) (v (!vec str))) -> (vec str)
+    (if (null xs) (let ((done v)) done) (list-to-str-vec (cdr xs) (fx+ i 1) (put v i (car xs)))))
+
+  ;; Exact Levenshtein word edit distance between two normalized token lists.
+  (def levenshtein-words ((a (list str)) (b (list str))) -> i64
+    (let ((na (len a)) (nb (len b)))
+      (cond
+        ((fx= na 0) nb)
+        ((fx= nb 0) na)
+        (t (let ((av (list-to-str-vec a 0 (vec-make na "")))
+                 (bv (list-to-str-vec b 0 (vec-make nb "")))
+                 (r0 (lev-init-row 0 nb (vec-make (fx+ nb 1) 0))))
+             (lev-outer av bv 1 na nb r0))))))
+
+  ;; Replay all utterances in whisper_utterances_file against corpus.whisper.whisper_ref_tokens.
+  (def- replay-whisp-utts ((utts bj/JArrVec) (refs bj/JArrVec) (i i64) (n i64) (edits int) (wref int))
+    -> (res/Result (pair int int) str)
+    (if (fx>= i n)
+      (res/Ok (cons edits wref))
+      (match (at utts i)
+        ((bj/JObj u)
+         (match (at refs i)
+           ((bj/JArr rarr)
+            (let* ((idx (bj/obj-int u "utterance_index" -1))
+                   (raw (bj/obj-str u "raw_transcript" ""))
+                   (replayed-norm (whisper-normalize raw))
+                   (ref-toks (jarr-strs rarr 0 (len rarr) nil))
+                   (rwc (len ref-toks))
+                   (ed (levenshtein-words replayed-norm ref-toks)))
+              (cond
+                ((not (= idx i)) (res/Err "whisper: utterance_index out of order"))
+                ((not (= (bj/obj-int u "ref_word_count" -1) rwc))
+                 (res/Err "whisper: ref_word_count does not match corpus reference tokens"))
+                ((not (= (bj/obj-int u "edit_distance" -1) ed))
+                 (res/Err "whisper: edit_distance does not match replayed Levenshtein distance"))
+                (t (match (bj/obj-str-arr u "norm_tokens")
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok st-norm)
+                      (if (not (equal st-norm replayed-norm))
+                        (res/Err "whisper: norm_tokens does not match replayed NFKD->ASCII normalization")
+                        (replay-whisp-utts utts refs (fx+ i 1) n (+ edits ed) (+ wref rwc)))))))))
+           (_ (res/Err "whisper: corpus ref tokens entry must be array"))))
+        (_ (res/Err "whisper: utterance record must be object")))))
+
+  ;; Extract string list from JArrVec of JStr.
+  (def- jarr-strs ((a bj/JArrVec) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n)
+      (reverse acc)
+      (jarr-strs a (fx+ i 1) n (cons (match (at a i) ((bj/JStr s) s) (_ "")) acc))))
+
+  ;; Replay Whisper quality row from whisper_utterances_file, verifying hash, normalizer, Levenshtein, and WER.
+  (def replay-whisper-quality ((qrow bj/JObjMap) (files (map str str)) (corpus bj/JObjMap)) -> WhisperReplay
+    (match (bj/obj-obj qrow "whisper")
+      ((res/None) (make-whisperreplay nil "whisper quality: missing whisper object" 0 0 0.0))
+      ((res/Some wh)
+       (match (verify-whisper-settings wh corpus)
+         ((res/Err e) (make-whisperreplay nil e 0 0 0.0))
+         ((res/Ok _)
+          (match (bj/obj-obj corpus "whisper")
+            ((res/None) (make-whisperreplay nil "whisper quality: corpus missing whisper" 0 0 0.0))
+            ((res/Some cwh)
+             (let ((uf (bj/obj-str wh "whisper_utterances_file" ""))
+                   (usha (bj/obj-str wh "whisper_utterances_sha256" ""))
+                   (nid (bj/obj-str wh "whisper_norm_id" ""))
+                   (want-nid (bj/obj-str cwh "whisper_norm_id" "")))
+               (cond
+                 ((not (equal nid want-nid))
+                  (make-whisperreplay nil "whisper quality: whisper_norm_id mismatch" 0 0 0.0))
+                 ((not (has files uf))
+                  (make-whisperreplay nil (cat "whisper quality: missing " uf) 0 0 0.0))
+                 ((not (equal (bj/sha256-str (get files uf)) usha))
+                  (make-whisperreplay nil "whisper quality: whisper_utterances_sha256 mismatch" 0 0 0.0))
+                 (t (replay-whisp-json wh (get files uf) cwh)))))))))))
+
+  ;; Parse verified whisper_utterances_file JSON and check exact WER quotient.
+  (def- replay-whisp-json ((wh bj/JObjMap) (raw str) (cwh bj/JObjMap)) -> WhisperReplay
+    (match (bj/parse-jval raw)
+      ((res/Err e) (make-whisperreplay nil (cat "whisper utterances json: " e) 0 0 0.0))
+      ((res/Ok uv)
+       (match (bj/jarr-val uv)
+         ((res/None) (make-whisperreplay nil "whisper utterances: expected JSON array" 0 0 0.0))
+         ((res/Some utts)
+          (match (bj/obj-arr cwh "whisper_ref_tokens")
+            ((res/None) (make-whisperreplay nil "corpus missing whisper_ref_tokens" 0 0 0.0))
+            ((res/Some refs)
+             (if (not (fx= (len utts) (len refs)))
+               (make-whisperreplay nil "whisper utterances: count mismatch vs corpus" 0 0 0.0)
+               (match (replay-whisp-utts utts refs 0 (len utts) 0 0)
+                 ((res/Err e) (make-whisperreplay nil e 0 0 0.0))
+                 ((res/Ok ew)
+                  (let* ((ed (car ew))
+                         (wr (cdr ew))
+                         (wer (if (> wr 0) (f64/ (f64 ed) (f64 wr)) 0.0))
+                         (st-wer (bj/obj-f64 wh "wer" -1.0)))
+                    (cond
+                      ((<= wr 0) (make-whisperreplay nil "whisper: W_ref == 0" 0 0 0.0))
+                      ((not (f64-close? wer st-wer))
+                       (make-whisperreplay nil "whisper: stored wer contradicts replayed utterances" 0 0 0.0))
+                      (t (make-whisperreplay t "" ed wr wer))))))))))))))
+
+  ;; ---- Vision vision_scores[100] replay ----
+
+  ;; Scan vision_scores[0..n-1] in ascending index order verifying image_index == i, dim, norm_nonzero, cosine_sim.
+  (def- scan-vision-scores ((arr bj/JArrVec) (i i64) (n i64) (edim int) (sum f64) (mn f64) (nf i64) (all-ok bool))
+    -> (res/Result VisionReplay str)
+    (if (fx>= i n)
+      (res/Ok (make-visionreplay t "" (and all-ok (fx= nf 0)) nf (f64/ sum (f64 n)) mn))
+      (match (at arr i)
+        ((bj/JObj e)
+         (let* ((idx (bj/obj-int e "image_index" -1))
+                (val (bj/obj-bool e "valid" nil))
+                (dim (bj/obj-int e "dim" -1))
+                (nnz (bj/obj-bool e "norm_nonzero" nil))
+                (is-nf (bj/obj-bool e "nonfinite" nil))
+                (copt (bj/obj-f64-opt e "cosine_sim"))
+                (cval (match copt ((res/Some x) x) ((res/None) -2.0)))
+                (ok-i (and val (= dim edim) nnz (not is-nf) (match copt ((res/Some _) t) ((res/None) nil)))))
+           (if (not (= idx i))
+             (res/Err "vision: image_index out of order")
+             (scan-vision-scores arr (fx+ i 1) n edim
+               (if ok-i (f64+ sum cval) sum)
+               (if (and ok-i (or (fx= i 0) (f64< cval mn))) cval mn)
+               (if is-nf (fx+ nf 1) nf)
+               (and all-ok ok-i)))))
+        (_ (res/Err "vision: vision_scores element must be object")))))
+
+  ;; Replay and verify Vision quality row against vision_scores[100] and corpus FP32 reference digest.
+  (def replay-vision-quality ((qrow bj/JObjMap) (corpus bj/JObjMap)) -> VisionReplay
+    (match (bj/obj-obj corpus "vision")
+      ((res/None) (make-visionreplay nil "vision: corpus missing vision" nil 0 0.0 0.0))
+      ((res/Some cvi)
+       (match (bj/obj-obj qrow "vision")
+         ((res/None) (make-visionreplay nil "vision: missing vision object" nil 0 0.0 0.0))
+         ((res/Some vi)
+          (let ((want-ref (bj/obj-str cvi "fp32_vision_ref_sha256" ""))
+                (want-dim (bj/obj-int cvi "expected_dim" 0))
+                (want-cnt (bj/obj-int cvi "image_count" 100)))
+            (cond
+              ((not (equal (bj/obj-str vi "fp32_vision_ref_sha256" "") want-ref))
+               (make-visionreplay nil "vision: fp32_vision_ref_sha256 mismatch" nil 0 0.0 0.0))
+              ((not (= (bj/obj-int vi "expected_dim" -1) want-dim))
+               (make-visionreplay nil "vision: expected_dim mismatch" nil 0 0.0 0.0))
+              (t (match (bj/obj-arr vi "vision_scores")
+                   ((res/None) (make-visionreplay nil "vision: missing vision_scores" nil 0 0.0 0.0))
+                   ((res/Some arr)
+                    (if (not (= (len arr) want-cnt))
+                      (make-visionreplay nil "vision: vision_scores count mismatch" nil 0 0.0 0.0)
+                      (match (scan-vision-scores arr 0 (len arr) want-dim 0.0 2.0 0 t)
+                        ((res/Err e) (make-visionreplay nil e nil 0 0.0 0.0))
+                        ((res/Ok vr)
+                         (let ((st-mn (bj/obj-f64 vi "mean_cosine_sim" -9.0))
+                               (st-mi (bj/obj-f64 vi "min_cosine_sim" -9.0))
+                               (st-nf (bj/obj-int vi "nonfinite_count" -1)))
+                           (cond
+                             ((not (= st-nf (visionreplay-nonfinite vr)))
+                              (make-visionreplay nil "vision: stored nonfinite_count mismatch" nil 0 0.0 0.0))
+                             ((and (visionreplay-all-valid vr)
+                                   (or (not (f64-close? st-mn (visionreplay-mean-cos vr)))
+                                       (not (f64-close? st-mi (visionreplay-min-cos vr)))))
+                              (make-visionreplay nil "vision: stored mean/min cosine_sim contradicts vision_scores" nil 0 0.0 0.0))
+                             (t vr))))))))))))))))
+
+  ;; ---- LLM Quality Gates (Decode, Prefill, Memory) & pareto-format-gap routing ----
+
+  ;; Compute max_e (exc_A[e] - exc_C[e]) over excerpt means.
+  (def- max-exc-diff ((ea (vec (res/Option f64))) (ec (vec (res/Option f64))) (i i64) (n i64) (mx f64)) -> f64
+    (if (fx>= i n)
+      mx
+      (let* ((va (match (at ea i) ((res/Some x) x) ((res/None) 1.0e9)))
+             (vc (match (at ec i) ((res/Some x) x) ((res/None) 0.0)))
+             (d (f64- va vc)))
+        (max-exc-diff ea ec (fx+ i 1) n (if (or (fx= i 0) (f64> d mx)) d mx)))))
+
+  ;; Compute max_i (pos_A[i] - pos_C[i]) and ascending mean_i (pos_A[i] - pos_C[i]).
+  (def- pos-diff-stats ((pa (vec f64)) (pc (vec f64)) (i i64) (n i64) (sum f64) (mx f64)) -> (pair f64 f64)
+    (if (fx>= i n)
+      (cons (f64/ sum (f64 n)) mx)
+      (let ((d (f64- (at pa i) (at pc i))))
+        (pos-diff-stats pa pc (fx+ i 1) n (f64+ sum d) (if (or (fx= i 0) (f64> d mx)) d mx)))))
+
+  ;; Check FP32 sanity on a DecodeReplay (zero nonfinite, zero abort, mean_nll - fp32_mean <= sanity_cap).
+  (def- decode-sanity-ok? ((dr DecodeReplay)) -> bool
+    (and (= (decodereplay-nonfinite dr) 0)
+         (= (decodereplay-aborts dr) 0)
+         (match (decodereplay-mean-nll dr)
+           ((res/None) nil)
+           ((res/Some m) (bj/f64-le? (f64- m (decodereplay-fp32-mean dr)) (decodereplay-sanity-cap dr))))))
+
+  ;; Check FP32 sanity + sampler/delivered parity on a PrefillReplay.
+  (def- prefill-sanity-ok? ((pr PrefillReplay)) -> bool
+    (and (fx= (prefillreplay-nonfinite pr) 0)
+         (fx= (prefillreplay-aborts pr) 0)
+         (prefillreplay-parity-ok pr)
+         (match (prefillreplay-mean-nll pr)
+           ((res/None) nil)
+           ((res/Some m) (bj/f64-le? (f64- m (prefillreplay-fp32-mean pr)) (prefillreplay-sanity-cap pr))))))
+
+  ;; Evaluate one decode margin comparison between A and C under margin object marg.
+  (def- eval-decode-pair ((da DecodeReplay) (dc DecodeReplay) (marg bj/JObjMap)) -> QualOutcome
+    (cond
+      ((or (not (decodereplay-ok da)) (not (decodereplay-ok dc)))
+       (qo-simple "insufficient" "" (if (not (decodereplay-ok da)) (decodereplay-reason da) (decodereplay-reason dc))))
+      ((not (= (decodereplay-n-nnt da) (decodereplay-n-nnt dc)))
+       (qo-simple "insufficient" "" "decode gate: n_nnt mismatch between A and C"))
+      (t (let ((a-san (decode-sanity-ok? da))
+               (c-san (decode-sanity-ok? dc)))
+           (cond
+             ((not c-san) (qo-simple "insufficient" "" "decode gate: comparator C failed sanity/finiteness/abort"))
+             ((not a-san) (qo-simple "ampk-loss" "" "decode gate: AMPK failed sanity/finiteness/abort"))
+             (t (match (bj/parse-rat (bj/obj-get marg "top1_rational"))
+                  ((res/Err e) (qo-simple "insufficient" "" e))
+                  ((res/Ok rat)
+                   (let* ((ds (pos-diff-stats (decodereplay-pos-nlls da) (decodereplay-pos-nlls dc)
+                                              0 (len (decodereplay-pos-nlls da)) 0.0 -1.0e9))
+                          (dnll (car ds))
+                          (mpos (cdr ds))
+                          (mexc (max-exc-diff (decodereplay-exc-means da) (decodereplay-exc-means dc)
+                                              0 (len (decodereplay-exc-means da)) -1.0e9))
+                          (t1-ok (bj/rat-top1-pass? (decodereplay-agree-nnt da) (decodereplay-agree-nnt dc)
+                                                    (decodereplay-n-nnt da) rat))
+                          (t1-diff (f64- (decodereplay-top1-nnt da) (decodereplay-top1-nnt dc)))
+                          (nll-ok (bj/f64-le? dnll (mp/log (bj/obj-f64 marg "delta_nll_max_ratio" 1.01))))
+                          (exc-ok (bj/f64-le? mexc (mp/log (bj/obj-f64 marg "excerpt_max_ratio" 1.05))))
+                          (pos-ok (bj/f64-le? mpos (bj/obj-f64 marg "pos_max_nats" 4.0)))
+                          (pass (and t1-ok nll-ok exc-ok pos-ok)))
+                     (make-qualoutcome (if pass "pass" "ampk-loss") ""
+                       (if pass "" "decode gate: AMPK failed noninferiority margin")
+                       (res/Some t1-diff) (res/Some dnll) (res/Some mexc) (res/Some mpos) (res/None)))))))))))
+
+  ;; Evaluate one prefill margin comparison between A and C under margin object marg.
+  (def- eval-prefill-pair ((pa PrefillReplay) (pc PrefillReplay) (marg bj/JObjMap)) -> QualOutcome
+    (cond
+      ((or (not (prefillreplay-ok pa)) (not (prefillreplay-ok pc)))
+       (qo-simple "insufficient" "" (if (not (prefillreplay-ok pa)) (prefillreplay-reason pa) (prefillreplay-reason pc))))
+      ((not (= (prefillreplay-n-nnt pa) (prefillreplay-n-nnt pc)))
+       (qo-simple "insufficient" "" "prefill gate: n_nnt mismatch between A and C"))
+      (t (let ((a-san (prefill-sanity-ok? pa))
+               (c-san (prefill-sanity-ok? pc)))
+           (cond
+             ((not c-san) (qo-simple "insufficient" "" "prefill gate: comparator C failed sanity/finiteness/parity"))
+             ((not a-san) (qo-simple "ampk-loss" "" "prefill gate: AMPK failed sanity/finiteness/parity"))
+             (t (match (bj/parse-rat (bj/obj-get marg "top1_rational"))
+                  ((res/Err e) (qo-simple "insufficient" "" e))
+                  ((res/Ok rat)
+                   (let* ((ds (pos-diff-stats (prefillreplay-prompt-nlls pa) (prefillreplay-prompt-nlls pc)
+                                              0 (len (prefillreplay-prompt-nlls pa)) 0.0 -1.0e9))
+                          (dnll (car ds))
+                          (mpro (cdr ds))
+                          (t1-ok (bj/rat-top1-pass? (prefillreplay-agree-nnt pa) (prefillreplay-agree-nnt pc)
+                                                    (prefillreplay-n-nnt pa) rat))
+                          (t1-diff (f64- (prefillreplay-top1-nnt pa) (prefillreplay-top1-nnt pc)))
+                          (nll-ok (bj/f64-le? dnll (mp/log (bj/obj-f64 marg "delta_nll_max_ratio" 1.015))))
+                          (pro-ok (bj/f64-le? mpro (bj/obj-f64 marg "prompt_max_nats" 2.0)))
+                          (pass (and t1-ok nll-ok pro-ok)))
+                     (make-qualoutcome (if pass "pass" "ampk-loss") ""
+                       (if pass "" "prefill gate: AMPK failed noninferiority margin")
+                       (res/Some t1-diff) (res/Some dnll) (res/None) (res/None) (res/Some mpro)))))))))))
+
+  ;; Lookup LLM margin map (class in "format_matched"|"system"|"delegate", sched in "decode"|"prefill").
+  (def- get-llm-margin ((corpus bj/JObjMap) (cls str) (sched str)) -> (res/Option bj/JObjMap)
+    (match (bj/obj-obj corpus "llm_margins")
+      ((res/None) (res/None))
+      ((res/Some lm)
+       (match (bj/obj-obj lm cls)
+         ((res/None) (res/None))
+         ((res/Some cm) (bj/obj-obj cm sched))))))
+
+  ;; Verify designated same-backend llama.cpp format_matched_ref control matches A's device/OS/backend/artifact
+  ;; AND models.json's canonical pinned control fields (zero free degrees of freedom).
+  (def- control-row-valid? ((arow bj/JObjMap) (refrow bj/JObjMap) (pin (res/Option bj/JObjMap))) -> bool
+    (let* ((da (match (bj/obj-obj arow "device") ((res/Some m) m) ((res/None) (map))))
+           (dr (match (bj/obj-obj refrow "device") ((res/Some m) m) ((res/None) (map))))
+           (ma (match (bj/obj-obj arow "model") ((res/Some m) m) ((res/None) (map))))
+           (mr (match (bj/obj-obj refrow "model") ((res/Some m) m) ((res/None) (map))))
+           (base-ok (and (equal (bj/obj-str refrow "arm" "") "llama.cpp")
+                         (equal (bj/obj-str da "name" "") (bj/obj-str dr "name" ""))
+                         (equal (bj/obj-str da "chip" "") (bj/obj-str dr "chip" ""))
+                         (equal (bj/obj-str da "os" "") (bj/obj-str dr "os" ""))
+                         (equal (bj/obj-str da "os_build" "") (bj/obj-str dr "os_build" ""))
+                         (equal (bj/obj-str ma "source_sha256" "") (bj/obj-str mr "source_sha256" ""))
+                         (equal (bj/obj-str arow "source_artifact_sha256" "") (bj/obj-str refrow "source_artifact_sha256" ""))
+                         (equal (bj/obj-str arow "kv_type" "") (bj/obj-str refrow "kv_type" ""))
+                         (equal (bj/obj-str arow "backend" "") (bj/obj-str refrow "backend" "")))))
+      (if (not base-ok)
+        nil
+        (match pin
+          ((res/None) t)
+          ((res/Some pm) (match-pin-fields refrow pm (map-keys pm)))))))
+
+  ;; True iff every field pinned in pm equals the corresponding field in row under JCS.
+  (def- match-pin-fields ((row bj/JObjMap) (pm bj/JObjMap) (ks (list str))) -> bool
+    (cond
+      ((null ks) t)
+      ((bj/jcs-equal? (bj/obj-get row (car ks)) (get pm (car ks)))
+       (match-pin-fields row pm (cdr ks)))
+      (t nil)))
+
+  ;; Evaluate LLM decode quality gate (format-matched or system with designated pareto-format-gap control).
+  (def eval-llm-decode-gate ((arow bj/JObjMap) (da DecodeReplay) (dc DecodeReplay)
+                             (fm-class bool) (corpus bj/JObjMap)
+                             (ref-opt (res/Option (pair bj/JObjMap DecodeReplay)))
+                             (ref-pin (res/Option bj/JObjMap))) -> QualOutcome
+    (let ((cls (if fm-class "format_matched" "system")))
+      (match (get-llm-margin corpus cls "decode")
+        ((res/None) (qo-simple "insufficient" "" "decode gate: missing corpus margins"))
+        ((res/Some marg)
+         (let ((res0 (eval-decode-pair da dc marg)))
+           (if (or fm-class (not (equal (qualoutcome-status res0) "ampk-loss")) (not (decode-sanity-ok? da)))
+             res0
+             (match ref-opt
+               ((res/None) res0)
+               ((res/Some rpair)
+                (if (not (control-row-valid? arow (car rpair) ref-pin))
+                  res0
+                  (match (get-llm-margin corpus "format_matched" "decode")
+                    ((res/None) res0)
+                    ((res/Some fmm)
+                     (let ((a-vs-ref (eval-decode-pair da (cdr rpair) fmm))
+                           (ref-vs-c (eval-decode-pair (cdr rpair) dc marg)))
+                       (if (and (equal (qualoutcome-status a-vs-ref) "pass")
+                                (equal (qualoutcome-status ref-vs-c) "ampk-loss"))
+                         (make-qualoutcome "insufficient" "pareto-format-gap"
+                           "system decode failed margin due to upstream quantization format gap"
+                           (qualoutcome-top1-diff res0) (qualoutcome-delta-nll res0)
+                           (qualoutcome-max-exc res0) (qualoutcome-max-pos res0) (res/None))
+                         res0)))))))))))))
+
+  ;; Evaluate LLM prefill quality gate (format-matched or system with designated pareto-format-gap control).
+  (def eval-llm-prefill-gate ((arow bj/JObjMap) (pa PrefillReplay) (pc PrefillReplay)
+                              (fm-class bool) (corpus bj/JObjMap)
+                              (ref-opt (res/Option (pair bj/JObjMap PrefillReplay)))
+                              (ref-pin (res/Option bj/JObjMap))) -> QualOutcome
+    (let ((cls (if fm-class "format_matched" "system")))
+      (match (get-llm-margin corpus cls "prefill")
+        ((res/None) (qo-simple "insufficient" "" "prefill gate: missing corpus margins"))
+        ((res/Some marg)
+         (let ((res0 (eval-prefill-pair pa pc marg)))
+           (if (or fm-class (not (equal (qualoutcome-status res0) "ampk-loss")) (not (prefill-sanity-ok? pa)))
+             res0
+             (match ref-opt
+               ((res/None) res0)
+               ((res/Some rpair)
+                (if (not (control-row-valid? arow (car rpair) ref-pin))
+                  res0
+                  (match (get-llm-margin corpus "format_matched" "prefill")
+                    ((res/None) res0)
+                    ((res/Some fmm)
+                     (let ((a-vs-ref (eval-prefill-pair pa (cdr rpair) fmm))
+                           (ref-vs-c (eval-prefill-pair (cdr rpair) pc marg)))
+                       (if (and (equal (qualoutcome-status a-vs-ref) "pass")
+                                (equal (qualoutcome-status ref-vs-c) "ampk-loss"))
+                         (make-qualoutcome "insufficient" "pareto-format-gap"
+                           "system prefill failed margin due to upstream quantization format gap"
+                           (qualoutcome-top1-diff res0) (qualoutcome-delta-nll res0)
+                           (res/None) (res/None) (qualoutcome-max-prompt res0))
+                         res0)))))))))))))
+
+  ;; Combine decode + prefill gates for LLM memory verdicts (pareto-format-gap requires EVERY failing schedule to qualify).
+  (def eval-llm-memory-gate ((dec-out QualOutcome) (pre-out QualOutcome)) -> QualOutcome
+    (let ((ds (qualoutcome-status dec-out))
+          (ps (qualoutcome-status pre-out))
+          (dq (qualoutcome-qualifier dec-out))
+          (pq (qualoutcome-qualifier pre-out)))
+      (cond
+        ((or (equal ds "ampk-loss") (equal ps "ampk-loss"))
+         (if (equal ds "ampk-loss") dec-out pre-out))
+        ((and (equal ds "pass") (equal ps "pass"))
+         (make-qualoutcome "pass" "" "" (qualoutcome-top1-diff dec-out) (qualoutcome-delta-nll dec-out)
+                            (qualoutcome-max-exc dec-out) (qualoutcome-max-pos dec-out)
+                            (qualoutcome-max-prompt pre-out)))
+        ((and (or (equal ds "pass") (equal dq "pareto-format-gap"))
+              (or (equal ps "pass") (equal pq "pareto-format-gap")))
+         (qo-simple "insufficient" "pareto-format-gap" "LLM memory pareto-format-gap on failing schedule(s)"))
+        (t (if (not (equal ds "pass")) dec-out pre-out)))))
+
+  ;; ---- Whisper Quality Gate (Section 3.2.3) ----
+
+  ;; Verify designated Whisper reference or fallback_ref control row against A's device/backend, corpus core settings, and pin.
+  (def- whisper-ref-valid? ((arow bj/JObjMap) (rrow bj/JObjMap) (corpus bj/JObjMap)
+                             (want-fb str) (c-fb-settings (res/Option bj/JObjMap))
+                             (pin (res/Option bj/JObjMap))) -> bool
+    (let* ((da (match (bj/obj-obj arow "device") ((res/Some m) m) ((res/None) (map))))
+           (dr (match (bj/obj-obj rrow "device") ((res/Some m) m) ((res/None) (map))))
+           (wh (match (bj/obj-obj rrow "whisper") ((res/Some m) m) ((res/None) (map))))
+           (cwh (match (bj/obj-obj corpus "whisper") ((res/Some m) m) ((res/None) (map))))
+           (want-cid (bj/obj-str cwh "whisper_gate_core_settings_id" ""))
+           (base-ok (and (equal (bj/obj-str rrow "arm" "") "whisper.cpp")
+                         (equal (bj/obj-str da "name" "") (bj/obj-str dr "name" ""))
+                         (equal (bj/obj-str da "chip" "") (bj/obj-str dr "chip" ""))
+                         (equal (bj/obj-str da "os" "") (bj/obj-str dr "os" ""))
+                         (equal (bj/obj-str da "os_build" "") (bj/obj-str dr "os_build" ""))
+                         (equal (bj/obj-str arow "backend" "") (bj/obj-str rrow "backend" ""))
+                         (equal (bj/obj-str wh "fallback" "") want-fb)
+                         (equal (bj/obj-str wh "decoder_core_settings_id" "") want-cid)))
+           (fbs-ok (match c-fb-settings
+                     ((res/None) t)
+                     ((res/Some cfbs)
+                      (match (bj/obj-obj wh "decoder_fallback_settings")
+                        ((res/None) nil)
+                        ((res/Some rfbs) (bj/jcs-equal? (bj/JObj rfbs) (bj/JObj cfbs)))))))
+           (pin-ok (match pin ((res/None) t) ((res/Some pm) (match-pin-fields rrow pm (map-keys pm))))))
+      (and base-ok fbs-ok pin-ok)))
+
+  ;; Evaluate Whisper quality gate using strictly exact-integer arithmetic on (edits, W_ref).
+  (def eval-whisper-gate ((arow bj/JObjMap) (crow bj/JObjMap) (wa WhisperReplay) (wc WhisperReplay)
+                          (refrow bj/JObjMap) (wref WhisperReplay) (fm-class bool) (corpus bj/JObjMap)
+                          (fbref-opt (res/Option (pair bj/JObjMap WhisperReplay)))
+                          (ref-pin (res/Option bj/JObjMap))) -> QualOutcome
+    (let* ((cwh (match (bj/obj-obj corpus "whisper") ((res/Some m) m) ((res/None) (map))))
+           (max-ref (bj/obj-int cwh "whisper_ref_max_edits" 80))
+           (c-arm (bj/obj-str crow "arm" ""))
+           (c-wh (match (bj/obj-obj crow "whisper") ((res/Some m) m) ((res/None) (map))))
+           (c-fb (bj/obj-str c-wh "fallback" "off"))
+           (a-wh (match (bj/obj-obj arow "whisper") ((res/Some m) m) ((res/None) (map))))
+           (want-cid (bj/obj-str cwh "whisper_gate_core_settings_id" "")))
+      (cond
+        ((or (not (whisperreplay-ok wa)) (not (whisperreplay-ok wc)) (not (whisperreplay-ok wref)))
+         (qo-simple "insufficient" "" "whisper gate: invalid/missing utterance replay"))
+        ((not (whisper-ref-valid? arow refrow corpus "off" (res/None) ref-pin))
+         (qo-simple "insufficient" "" "whisper gate: invalid gate_reference_row_id binding"))
+        ((not (equal (bj/obj-str a-wh "decoder_core_settings_id" "") want-cid))
+         (qo-simple "insufficient" "" "whisper gate: AMPK core settings != corpus whisper_gate_core_settings_id"))
+        ((> (whisperreplay-edits wref) max-ref)
+         (qo-simple "insufficient" "" "whisper gate: edits_ref exceeds corpus whisper_ref_max_edits"))
+        (t
+         (let* ((ea (whisperreplay-edits wa))
+                (ec (whisperreplay-edits wc))
+                (er (whisperreplay-edits wref))
+                (wr (whisperreplay-w-ref wref))
+                (c-san (<= (* 10 (- ec er)) wr))
+                (a-vs-ref (<= (* 200 (- ea er)) wr)))
+           (cond
+             ((not c-san) (qo-simple "insufficient" "" "whisper gate: comparator C failed 10-pp sanity floor"))
+             ((not a-vs-ref) (qo-simple "ampk-loss" "" "whisper gate: AMPK failed 0.5-pp cap vs ref"))
+             (fm-class (qo-simple "pass" "" ""))
+             ((<= (* 100 (- ea ec)) wr) (qo-simple "pass" "" ""))
+             ;; System failure (> 1 pp vs C): check 100 * (edits_ref - edits_C) <= W_ref FIRST -> unconditional loss!
+             ((<= (* 100 (- er ec)) wr)
+              (qo-simple "ampk-loss" "" "whisper system gate: ref passed C within 1 pp while AMPK failed"))
+             ((and (equal c-arm "whisper.cpp") (equal c-fb "on"))
+              (match fbref-opt
+                ((res/None) (qo-simple "insufficient" "" "whisper system gate: missing fallback_ref_row_id"))
+                ((res/Some fbp)
+                  (cond
+                    ((or (not (whisperreplay-ok (cdr fbp)))
+                         (not (whisper-ref-valid? arow (car fbp) corpus "on"
+                                (bj/obj-obj c-wh "decoder_fallback_settings") ref-pin)))
+                     (qo-simple "insufficient" "" "whisper system gate: invalid fallback_ref_row_id"))
+                    ((<= (* 100 (- (whisperreplay-edits (cdr fbp)) ec)) wr)
+                     (qo-simple "insufficient" "pareto-fallback-gap" "whisper fallback closed gap to C"))
+                    (t
+                     (qo-simple "insufficient" "pareto-system-gap" "whisper gap not closed by fallback"))))))
+             ((equal c-arm "mlx-whisper")
+              (qo-simple "insufficient"
+                         (if (equal c-fb "off") "pareto-format-gap" "pareto-system-gap")
+                         "whisper system gap vs mlx-whisper"))
+             (t (qo-simple "insufficient" "pareto-system-gap" "whisper system gap"))))))))
+
+  ;; ---- Vision Quality Gate (Section 3.2.3) ----
+
+  ;; Evaluate Vision quality gate using replayed VisionReplay objects and corpus thresholds.
+  (def eval-vision-gate ((arow bj/JObjMap) (va VisionReplay) (vc VisionReplay) (corpus bj/JObjMap)) -> QualOutcome
+    (let* ((cvi (match (bj/obj-obj corpus "vision") ((res/Some m) m) ((res/None) (map))))
+           (qnt (bj/obj-str arow "quant" "Q8_0"))
+           (f16-p (equal qnt "F16"))
+           (a-mean-min (bj/obj-f64 cvi (if f16-p "f16_mean_min" "q8_0_mean_min") (if f16-p 0.9999 0.999)))
+           (a-min-min (bj/obj-f64 cvi (if f16-p "f16_min_min" "q8_0_min_min") (if f16-p 0.999 0.99)))
+           (c-mean-min (bj/obj-f64 cvi "comparator_mean_min" 0.95))
+           (c-min-min (bj/obj-f64 cvi "comparator_min_min" 0.9)))
+      (cond
+        ((or (not (visionreplay-ok va)) (not (visionreplay-ok vc)))
+         (qo-simple "insufficient" "" (if (not (visionreplay-ok va)) (visionreplay-reason va) (visionreplay-reason vc))))
+        (t (let ((c-ok (and (visionreplay-all-valid vc) (bj/f64-le? c-mean-min (visionreplay-mean-cos vc))
+                            (bj/f64-le? c-min-min (visionreplay-min-cos vc))))
+                 (a-ok (and (visionreplay-all-valid va) (bj/f64-le? a-mean-min (visionreplay-mean-cos va))
+                            (bj/f64-le? a-min-min (visionreplay-min-cos va)))))
+             (cond
+               ((not c-ok) (qo-simple "insufficient" "" "vision gate: comparator C failed cosine sanity floor"))
+               ((not a-ok) (qo-simple "ampk-loss" "" "vision gate: AMPK failed cosine similarity gate"))
+               (t (qo-simple "pass" "" ""))))))))
+
+  ;; ---- Section 3.2.4 ExecuTorch Hardware Delegate Qualification Gate ----
+
+  ;; True iff delegate_exec_scope accurately matches delegate/compute_units per Section 3.1.
+  (def- delegate-scope-valid? ((del str) (scope str) (cov (res/Option f64))) -> bool
+    (cond
+      ((or (equal del "qnn") (equal del "vulkan") (equal del "mps"))
+       (and (equal scope "delegated-subgraph-hardware")
+            (match cov ((res/Some c) (and (bj/f64-le? 0.0 c) (bj/f64-le? c 1.0))) ((res/None) nil))))
+      (t (equal scope "delegate-policy-opaque"))))
+
+  ;; Check delegate quality row matches probe's identity and execution path (binding check #2).
+  (def- del-row-matches-probe? ((qrow bj/JObjMap) (probe bj/JObjMap)) -> bool
+    (let ((dq (match (bj/obj-obj qrow "device") ((res/Some m) m) ((res/None) (map))))
+          (dp (match (bj/obj-obj probe "device") ((res/Some m) m) ((res/None) (map)))))
+      (and (equal (bj/obj-str qrow "arm" "") "executorch")
+           (equal (bj/obj-str qrow "backend" "") (bj/obj-str probe "backend" ""))
+           (equal (bj/obj-str qrow "delegate" "") (bj/obj-str probe "delegate" ""))
+           (equal (bj/obj-str qrow "delegate_compute_units" "") (bj/obj-str probe "delegate_compute_units" ""))
+           (equal (bj/obj-str qrow "delegate_exec_scope" "") (bj/obj-str probe "delegate_exec_scope" ""))
+           (equal (bj/obj-str qrow "fallback" "") (bj/obj-str probe "fallback" ""))
+           (equal (bj/obj-str qrow "version" "") (bj/obj-str probe "comparator_version" ""))
+           (equal (bj/obj-str qrow "build_flags" "") (bj/obj-str probe "comparator_build_flags" ""))
+           (equal (bj/obj-str qrow "engine_sha256" "") (bj/obj-str probe "engine_sha256" ""))
+           (equal (bj/obj-str qrow "runtime_params_sha256" "") (bj/obj-str probe "runtime_params_sha256" ""))
+           (bj/jcs-equal? (bj/obj-get qrow "threads") (bj/obj-get probe "threads"))
+           (equal (bj/obj-str qrow "artifact_sha256" "") (bj/obj-str probe "delegate_export_sha256" ""))
+           (bj/jcs-equal? (bj/JObj dq) (bj/JObj dp))
+           (equal (bj/obj-str dq "os_build" "") (bj/obj-str probe "os_build" "")))))
+
+  ;; Check XNNPACK CPU control row matches probe's build/engine and XNNPACK pin (binding check #3).
+  (def- xnn-row-matches-probe? ((qrow bj/JObjMap) (probe bj/JObjMap) (xnn-pin (res/Option bj/JObjMap))) -> bool
+    (let* ((dq (match (bj/obj-obj qrow "device") ((res/Some m) m) ((res/None) (map))))
+           (dp (match (bj/obj-obj probe "device") ((res/Some m) m) ((res/None) (map))))
+           (base (and (equal (bj/obj-str qrow "arm" "") "executorch")
+                      (equal (bj/obj-str qrow "backend" "") "cpu")
+                      (equal (bj/obj-str qrow "delegate" "") "xnnpack")
+                      (equal (bj/obj-str qrow "delegate_compute_units" "") "CPU_ONLY")
+                      (equal (bj/obj-str qrow "fallback" "") "none")
+                      (equal (bj/obj-str qrow "version" "") (bj/obj-str probe "comparator_version" ""))
+                      (equal (bj/obj-str qrow "build_flags" "") (bj/obj-str probe "comparator_build_flags" ""))
+                      (equal (bj/obj-str qrow "engine_sha256" "") (bj/obj-str probe "engine_sha256" ""))
+                      (equal (bj/obj-str qrow "artifact_sha256" "") (bj/obj-str probe "xnnpack_export_sha256" ""))
+                      (bj/jcs-equal? (bj/JObj dq) (bj/JObj dp))
+                      (equal (bj/obj-str dq "os_build" "") (bj/obj-str probe "os_build" "")))))
+      (if (not base)
+        nil
+        (match xnn-pin
+          ((res/None) t)
+          ((res/Some pm) (match-pin-fields qrow pm (map-keys pm)))))))
+
+  ;; Check two quality rows share identical model/corpus/kv/prompt/chunk/flash/context (binding check #4).
+  (def- share-probe-workload? ((a bj/JObjMap) (b bj/JObjMap)) -> bool
+    (let ((ma (match (bj/obj-obj a "model") ((res/Some m) m) ((res/None) (map))))
+          (mb (match (bj/obj-obj b "model") ((res/Some m) m) ((res/None) (map))))
+          (qa (match (bj/obj-obj a "quality") ((res/Some m) m) ((res/None) (map))))
+          (qb (match (bj/obj-obj b "quality") ((res/Some m) m) ((res/None) (map)))))
+      (and (equal (bj/obj-str ma "source_sha256" "") (bj/obj-str mb "source_sha256" ""))
+           (equal (bj/obj-str qa "corpus_sha256" "") (bj/obj-str qb "corpus_sha256" ""))
+           (equal (bj/obj-str a "kv_type" "") (bj/obj-str b "kv_type" ""))
+           (= (bj/obj-int qa "prompt_length" -1) (bj/obj-int qb "prompt_length" -2))
+           (bj/jcs-equal? (bj/obj-get a "prefill_chunk") (bj/obj-get b "prefill_chunk"))
+           (bj/jcs-equal? (bj/obj-get a "flash_attn") (bj/obj-get b "flash_attn"))
+           (bj/jcs-equal? (bj/obj-get a "context") (bj/obj-get b "context")))))
+
+  ;; Deterministically replay Section 3.2.4 ExecuTorch delegate qualification outcome.
+  (def eval-delegate-probe ((probe bj/JObjMap) (del-dec-r bj/JObjMap) (del-pre-r bj/JObjMap)
+                            (xnn-dec-r bj/JObjMap) (xnn-pre-r bj/JObjMap)
+                            (d-del DecodeReplay) (p-del PrefillReplay)
+                            (d-xnn DecodeReplay) (p-xnn PrefillReplay)
+                            (pinned-xnn-sha str) (xnn-pin (res/Option bj/JObjMap)) (corpus bj/JObjMap))
+    -> (pair str str)
+    (let* ((del (bj/obj-str probe "delegate" ""))
+           (bk (bj/obj-str probe "backend" ""))
+           (cu (bj/obj-str probe "delegate_compute_units" ""))
+           (sc (bj/obj-str probe "delegate_exec_scope" ""))
+           (cov (bj/obj-f64-opt probe "delegated_op_coverage"))
+           (run-ok (bj/obj-bool probe "run_ok" nil))
+           (exec-p (bj/obj-bool probe "executed" t))
+           (c1 (and (equal (bj/obj-str probe "xnnpack_export_sha256" "") pinned-xnn-sha)
+                    (fx> (len del) 0) (not (equal del "xnnpack"))
+                    (not (equal bk "cpu"))
+                    (fx> (len cu) 0) (not (equal cu "cpuOnly")) (not (equal cu "CPU_ONLY"))
+                    (delegate-scope-valid? del sc cov)))
+           (c2 (and (del-row-matches-probe? del-dec-r probe) (del-row-matches-probe? del-pre-r probe)))
+           (c3 (and (xnn-row-matches-probe? xnn-dec-r probe xnn-pin) (xnn-row-matches-probe? xnn-pre-r probe xnn-pin)
+                    (not (equal (bj/obj-str del-dec-r "row_id" "a") (bj/obj-str xnn-dec-r "row_id" "a")))
+                    (not (equal (bj/obj-str del-pre-r "row_id" "b") (bj/obj-str xnn-pre-r "row_id" "b")))))
+           (c4 (and (share-probe-workload? del-dec-r xnn-dec-r)
+                    (share-probe-workload? del-pre-r xnn-pre-r)
+                    (share-probe-workload? del-dec-r del-pre-r))))
+      (cond
+        ((not exec-p) (cons "not-executed" "probe not executed"))
+        ((not run-ok) (cons "rejected-run" "delegate probe run_ok == false"))
+        ((not (and c1 c2 c3 c4)) (cons "insufficient-quality-evidence" "delegate 4-part control binding failed"))
+        (t (match (get-llm-margin corpus "delegate" "decode")
+             ((res/None) (cons "insufficient-quality-evidence" "missing delegate decode margins"))
+             ((res/Some dm)
+              (match (get-llm-margin corpus "delegate" "prefill")
+                ((res/None) (cons "insufficient-quality-evidence" "missing delegate prefill margins"))
+                ((res/Some pm)
+                 (let ((do (eval-decode-pair d-del d-xnn dm))
+                       (po (eval-prefill-pair p-del p-xnn pm)))
+                   (cond
+                     ((or (equal (qualoutcome-status do) "insufficient")
+                          (equal (qualoutcome-status po) "insufficient"))
+                      (cons "insufficient-quality-evidence" "delegate or xnnpack quality evidence invalid"))
+                     ((and (equal (qualoutcome-status do) "pass")
+                           (equal (qualoutcome-status po) "pass"))
+                      (cons "qualified" ""))
+                     (t (cons "rejected-quality" "delegate failed noninferiority vs xnnpack")))))))))))))

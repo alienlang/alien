@@ -1,0 +1,488 @@
+;;; tests/ml_mobile/mlm_bench_fx_base.aln -- Shared fixture builders and batch harness helpers for the
+;;; Alien-ML Mobile Benchmark Verdict Protocol (ampk-bench-v13) Section 4 fixture suites.
+;;; Contains zero quoted test/lib tree paths so tools/scripts/check-test-hygiene.aln passes cleanly.
+
+(module mlm_bench_fx_base
+  (import crypto :as cr)
+  (import sh :as sh)
+  (import sjson :as sj)
+  (import str :as s)
+  (export jn jt jf m-of m-put v-rep-str v-rep-int v-rep-f64 v-rep-bool v-seq-int v-alt-po
+          jcs-hash-raw chain-ev write-text-hashed write-json-hashed write-f64-bin write-u32-bin
+          build-ampk-bin
+          base-dev base-model base-wl base-decode-reps base-warm-iv base-mem-tf
+          base-decode-row base-memory-row base-ttft-row base-whisper-core base-whisper-fb-off
+          base-whisper-row base-vision-row
+          run-eval-batch check-eq check-true)
+
+  ;; JSON null/true/false shorthands.
+  (def jn () -> any (sj/json-null))
+
+  ;; JSON true shorthand.
+  (def jt () -> any (sj/json-true))
+
+  ;; JSON false shorthand.
+  (def jf () -> any (sj/json-false))
+
+  ;; Build a JSON object map from a list of (key . val) pairs.
+  (def m-of ((ps (list any))) -> (map str any)
+    (m-of-loop ps (map)))
+
+  ;; Tail loop populating map from (k . v) pairs.
+  (def- m-of-loop ((ps (list any)) (acc (map str any))) -> (map str any)
+    (if (null ps) acc (m-of-loop (cdr ps) (put acc (car (car ps)) (cdr (car ps))))))
+
+  ;; Apply a list of (key . val) updates onto an existing map.
+  (def m-put ((base (map str any)) (ps (list any))) -> (map str any)
+    (m-of-loop ps base))
+
+  ;; Build a vector of n repeated string values.
+  (def v-rep-str ((n i64) (v str)) -> (vec any)
+    (v-rep-loop 0 n v (vec-make n v)))
+
+  ;; Build a vector of n repeated exact integers.
+  (def v-rep-int ((n i64) (v i64)) -> (vec any)
+    (v-rep-loop 0 n v (vec-make n v)))
+
+  ;; Build a vector of n repeated f64 values.
+  (def v-rep-f64 ((n i64) (v f64)) -> (vec any)
+    (v-rep-loop 0 n v (vec-make n v)))
+
+  ;; Build a vector of n repeated JSON booleans.
+  (def v-rep-bool ((n i64) (b bool)) -> (vec any)
+    (let ((jv (if b (jt) (jf)))) (v-rep-loop 0 n jv (vec-make n jv))))
+
+  ;; Fill vec with repeated element x.
+  (def- v-rep-loop ((i i64) (n i64) (x any) (acc (!vec any))) -> (vec any)
+    (if (fx>= i n) (let ((done acc)) done) (v-rep-loop (fx+ i 1) n x (put acc i x))))
+
+  ;; Build vector [start, start+1, ..., start+n-1].
+  (def v-seq-int ((n i64) (start i64)) -> (vec any)
+    (v-seq-loop 0 n start (vec-make n 0)))
+
+  ;; Tail loop for sequential integers.
+  (def- v-seq-loop ((i i64) (n i64) (st i64) (acc (!vec any))) -> (vec any)
+    (if (fx>= i n) (let ((done acc)) done) (v-seq-loop (fx+ i 1) n st (put acc i (fx+ st i)))))
+
+  ;; Build alternating ["AC", "CA", ...] pair_order vector of length n.
+  (def v-alt-po ((n i64)) -> (vec any)
+    (v-alt-loop 0 n (vec-make n "AC")))
+
+  ;; Tail loop for alternating AC/CA pair_order.
+  (def- v-alt-loop ((i i64) (n i64) (acc (!vec any))) -> (vec any)
+    (if (fx>= i n)
+      (let ((done acc)) done)
+      (v-alt-loop (fx+ i 1) n (put acc i (if (fx= (fxand i 1) 0) "AC" "CA")))))
+
+  ;; Compute SHA-256 of compact JCS-compatible sorted-key ASCII JSON (for integer/string/bool/null/clean-float objects).
+  (def jcs-hash-raw ((v any)) -> str
+    (cr/sha256-hex (sj/encode v)))
+
+  ;; Attach prev_entry_sha256 and exact entry_sha256 to a cohort log event map.
+  (def chain-ev ((prev any) (ev (map str any))) -> (map str any)
+    (let* ((e1 (put ev "prev_entry_sha256" prev))
+           (h (cr/sha256-hex (sj/encode e1))))
+      (put e1 "entry_sha256" h)))
+
+  ;; Write raw text/binary bytes to path and return SHA-256 hex digest.
+  (def write-text-hashed ((path str) (data str)) -> str !fs
+    (progn (write-file path data) (cr/sha256-hex data)))
+
+  ;; Encode JSON object to path and return SHA-256 hex digest.
+  (def write-json-hashed ((path str) (obj any)) -> str !fs
+    (write-text-hashed path (sj/encode obj)))
+
+  ;; Write little-endian f64 vector to path and return SHA-256 hex digest.
+  (def write-f64-bin ((path str) (vals (list f64))) -> str !fs
+    (let ((raw (f64-bin-loop vals (strbuf-new (fx* (len vals) 8)))))
+      (write-text-hashed path raw)))
+
+  ;; Pack f64 list into little-endian bytes.
+  (def- f64-bin-loop ((xs (list f64)) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (f64-bin-loop (cdr xs) (strbuf-push-u64! sb (f64->bits (car xs))))))
+
+  ;; Write little-endian u32 list to path and return SHA-256 hex digest.
+  (def write-u32-bin ((path str) (vals (list i64))) -> str !fs
+    (let ((raw (u32-bin-loop vals (strbuf-new (fx* (len vals) 4)))))
+      (write-text-hashed path raw)))
+
+  ;; Pack u32 list into little-endian bytes.
+  (def- u32-bin-loop ((xs (list i64)) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (u32-bin-loop (cdr xs) (strbuf-push-u32! sb (car xs)))))
+
+  ;; Build a minimal valid Appendix A.1/A.2/A.7 .ampk binary for exec_artifact_sha256 tests.
+  (def build-ampk-bin ((hdr-flags i64) (packer-id str) (xxh i64) (disp-name str) (chat-tmpl str)
+                       (tok-bytes str) (opt-bytes str)) -> str
+    (let* ((pid (sub (cat packer-id "                        ") 0 24))
+           (has-opt (fx> (len opt-bytes) 0))
+           (scnt (if has-opt 7 6))
+           ;; META fixed 512 bytes: u32 name_len at 496, u32 tmpl_len at 500, rest zero; followed by disp + token-ID tail
+           (mfix (cat (zero-str 496) (bytes-u32 (len disp-name)) (bytes-u32 (len chat-tmpl)) (zero-str 8)))
+           (meta (cat mfix disp-name chat-tmpl (bytes-u32 128001)))
+           (tensors "TENSORS_DATA_0123")
+           (plan "PLAN_DATA_012345")
+           (mplan "MEMPLAN_DATA_012")
+           (weights "WEIGHTS_PAYLOAD_0123456789ABCDEF")
+           (off1 640)
+           (off2 (fx+ off1 (len meta)))
+           (off3 (fx+ off2 (len tensors)))
+           (off4 (fx+ off3 (len plan)))
+           (off5 (fx+ off4 (len mplan)))
+           (off6 (fx+ off5 (len tok-bytes)))
+           (off7 (fx+ off6 (len weights)))
+           (tot (fx+ off7 (len opt-bytes)))
+           (hdr (cat "AMPK" (sub (bytes-u32 1) 0 2) (sub (bytes-u32 0) 0 2) (bytes-u32 128) (bytes-u32 scnt)
+                     (bytes-u64 tot) (bytes-u32 hdr-flags) (bytes-u32 0) pid (bytes-u64 xxh) (zero-str 64)))
+           (s1 (sec-desc 1 0 off1 (len meta) 6))
+           (s2 (sec-desc 2 0 off2 (len tensors) 6))
+           (s3 (sec-desc 4 0 off3 (len plan) 6))
+           (s4 (sec-desc 5 0 off4 (len mplan) 6))
+           (s5 (sec-desc 6 0 off5 (len tok-bytes) 6))
+           (s6 (sec-desc 3 0 off6 (len weights) 16))
+           (s7 (if has-opt (sec-desc 99 1 off7 (len opt-bytes) 6) (zero-str 32)))
+           (stbl (cat s1 s2 s3 s4 s5 s6 s7 (zero-str (fx* 9 32)))))
+      (cat hdr stbl meta tensors plan mplan tok-bytes weights opt-bytes)))
+
+  ;; Encode one 32-byte AMPK section descriptor.
+  (def- sec-desc ((kind i64) (flags i64) (off i64) (sz i64) (al i64)) -> str
+    (cat (bytes-u32 kind) (bytes-u32 flags) (bytes-u64 off) (bytes-u64 sz) (bytes-u32 al) (bytes-u32 0)))
+
+  ;; Build a string of n zero bytes.
+  (def- zero-str ((n i64)) -> str
+    (zero-str-loop n (strbuf-new n)))
+
+  ;; Tail loop pushing n zero bytes into sb.
+  (def- zero-str-loop ((n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (zero-str-loop (fx- n 1) (strbuf-push-byte! sb 0))))
+
+  ;; ---- Standard base v13 objects ----
+
+  ;; Base physical device object.
+  (def base-dev ((os str) (os-b str) (br str) (br-b str)) -> (map str any)
+    (m-of (list (cons "name" "Mac16,1") (cons "chip" "M4Pro") (cons "os" os) (cons "os_build" os-b)
+                (cons "browser" br) (cons "browser_build" br-b) (cons "physical" (jt)))))
+
+  ;; Base model identity object.
+  (def base-model ((src-sha str)) -> (map str any)
+    (m-of (list (cons "name" "llama-3.2-1b-q4_0") (cons "source_revision" "rev1") (cons "source_sha256" src-sha))))
+
+  ;; Base LLM workload object.
+  (def base-wl ((mode str)) -> (map str any)
+    (m-of (list (cons "prompt_sha256" "p128_sha") (cons "continuation_sha256" "c128_sha")
+                (cons "audio_corpus_sha256" (jn)) (cons "transcript_sha256" (jn))
+                (cons "image_corpus_sha256" (jn)) (cons "preprocessing_id" (jn))
+                (cons "mode" mode))))
+
+  ;; Build R decode repetitions with window length win-ns and displaced work disp-ns.
+  (def base-decode-reps ((r i64) (win-ns i64) (disp-ns i64)) -> (vec any)
+    (dec-reps-loop 0 r win-ns disp-ns (vec-make r (jn))))
+
+  ;; Tail loop for decode repetitions.
+  (def- dec-reps-loop ((i i64) (r i64) (win i64) (disp i64) (acc (!vec any))) -> (vec any)
+    (if (fx>= i r)
+      (let ((done acc)) done)
+      (let* ((ws 1000000000)
+             (we (fx+ ws win))
+             (p1 (m-of (list (cons "position" 3) (cons "start_ns" (str ws)) (cons "end_ns" (str we))
+                             (cons "consumed_in" "decode"))))
+             (passes (if (fx> disp 0)
+                       (vec p1 (m-of (list (cons "position" 129) (cons "start_ns" (str ws))
+                                           (cons "end_ns" (str (fx+ ws disp))) (cons "consumed_in" "after"))))
+                       (vec p1)))
+             (rep (m-of (list (cons "run" (fx+ i 1))
+                              (cons "decode_window" (m-of (list (cons "start_ns" (str ws)) (cons "end_ns" (str we)))))
+                              (cons "generation_passes" passes)))))
+        (dec-reps-loop (fx+ i 1) r win disp (put acc i rep)))))
+
+  ;; Build clean warm timing interval counters for OS ("linux"|"macos"|"android") and R repetitions.
+  (def base-warm-iv ((os str) (r i64)) -> (map str any)
+    (let* ((apple (or (s/starts-with os "macos") (s/starts-with os "ios")))
+           (base (m-of (list (cons "counter_overflow" (v-rep-bool r nil))
+                             (cons "major" (v-rep-int r 0))
+                             (cons "minor" (v-rep-int r 0))
+                             (cons "faults" (v-rep-int r 0))
+                             (cons "page_ins" (v-rep-int r 0))
+                             (cons "cow_faults" (v-rep-int r 0))
+                             (cons "inblock" (v-rep-int r 0))
+                             (cons "swap_bytes_delta" (v-rep-str r "0"))
+                             (cons "swap_ins" (if apple (jn) (v-rep-int r 0)))
+                             (cons "file_read_bytes" (v-rep-str r "0"))
+                             (cons "backend_weight_transfer_bytes" (v-rep-str r "0"))
+                             (cons "newly_resident_weight_pages" (if (s/starts-with os "linux") (v-rep-str r "0") (jn)))
+                             (cons "evicted_weight_pages" (if (s/starts-with os "linux") (v-rep-str r "0") (jn)))))))
+      (if apple
+        (m-put base (list (cons "task_vm_info_rev" (v-rep-int r 6))
+                          (cons "compressed_bytes_delta" (v-rep-str r "0"))
+                          (cons "decompressions" (v-rep-int r 0))
+                          (cons "ledger_swapins" (v-rep-int r 0))))
+        (m-put base (list (cons "compressed_bytes_delta" (jn))
+                          (cons "decompressions" (jn))
+                          (cons "ledger_swapins" (jn)))))))
+
+  ;; Build clean timed_faults.memory object {whole, post_open, post_first_pass}.
+  (def base-mem-tf ((os str) (is-ampk bool) (bk str) (wm str) (r i64)) -> (map str any)
+    (let* ((apple (or (s/starts-with os "macos") (s/starts-with os "ios")))
+           (wasm (equal wm "wasm-linear"))
+           (whole0 (base-warm-iv os r))
+           (whole (m-put whole0 (list (cons "reclaim_pgsteal_delta" (if apple (jn) (v-rep-int r 0)))
+                                      (cons "reclaim_pgscan_delta" (if apple (jn) (v-rep-int r 0)))
+                                      (cons "reclaim_refault_file_delta" (if apple (jn) (v-rep-int r 0)))
+                                      (cons "task_compressed_lifetime_delta_bytes" (if apple (v-rep-str r "0") (jn)))
+                                      (cons "host_compressions_delta" (if apple (v-rep-int r 0) (jn))))))
+           (po (m-of (list (cons "harness_evict_syscalls" (if wasm "n/a" (v-rep-int r 0)))
+                           (cons "ampk_weight_evict_syscalls" (if (or wasm (not is-ampk)) "n/a" (v-rep-int r 0)))
+                           (cons "ampk_hot_alloc_events"
+                                 (if (and is-ampk (not wasm) (equal bk "cpu")) (v-rep-int r 0) "n/a"))
+                           (cons "metal_framework_alloc_events"
+                                 (if (and is-ampk (equal bk "metal")) (v-rep-str r "12") "n/a"))
+                           (cons "endpoint_vma_unchanged" (if wasm "n/a" (v-rep-bool r t))))))
+           (pfp (m-of (list (cons "evicted_weight_pages" (if (s/starts-with os "linux") (v-rep-str r "0") (jn)))
+                            (cons "newly_resident_weight_pages" (if (s/starts-with os "linux") (v-rep-str r "0") (jn)))))))
+      (m-of (list (cons "memory" (m-of (list (cons "whole" whole) (cons "post_open" po) (cons "post_first_pass" pfp))))
+                  (cons "paging_measured" (jt))))))
+
+  ;; Build a complete valid ampk-bench-v13 decode row.
+  (def base-decode-row ((rid str) (arm str) (cfg str) (os str) (bk str) (wm str) (repack str)
+                        (r i64) (win-ns i64) (disp-ns i64)) -> (map str any)
+    (let* ((rp (m-of (list (cons "seed" 0))))
+           (rpsha (jcs-hash-raw rp))
+           (fb (and (equal wm "map") (not (equal repack "on"))))
+           (vz (not (or (equal wm "map") fb)))
+           (iv (base-warm-iv os r)))
+      (m-of (list
+        (cons "row_id" rid) (cons "metric_family" "decode") (cons "arm" arm) (cons "kind" "native")
+        (cons "session_id" "s1") (cons "status" "measured") (cons "config" cfg)
+        (cons "comparison_class" "format-matched") (cons "matched_to_row_id" (jn))
+        (cons "paired_ampk_row_id" (jn)) (cons "differing_settings_requested" (vec))
+        (cons "differing_settings" (vec))
+        (cons "device" (base-dev os "24A100" "n/a" "n/a"))
+        (cons "model" (base-model "model_src_sha1"))
+        (cons "workload" (base-wl "free"))
+        (cons "version" "v1") (cons "build_flags" "-O2")
+        (cons "engine_sha256" (cat "eng_" arm)) (cons "engine_manifest_verified" (jt))
+        (cons "artifact_sha256" "art_sha1") (cons "exec_artifact_sha256" "exec_art_sha1")
+        (cons "source_artifact_sha256" "src_art_sha1")
+        (cons "runtime_params" rp) (cons "runtime_params_sha256" rpsha)
+        (cons "backend_requested" bk) (cons "backend" bk)
+        (cons "metal_profile_requested" (if (equal bk "metal") "metal-strict-v1" (jn)))
+        (cons "metal_profile" (if (equal bk "metal") "metal-strict-v1" (jn)))
+        (cons "expected_fallback" "none") (cons "fallback" "none")
+        (cons "delegate" (jn)) (cons "delegate_compute_units" (jn)) (cons "delegate_exec_scope" "n/a")
+        (cons "delegated_op_coverage" (jn))
+        (cons "weights_mode" wm) (cons "repack" repack) (cons "tier" "i8mm") (cons "quant" "Q4_0")
+        (cons "kv_type" "F16") (cons "kv_capacity_tokens" 4096) (cons "context" 4096)
+        (cons "prefill_chunk" 128) (cons "flash_attn" (jt)) (cons "threads" 4)
+        (cons "placement" "matched-pinned") (cons "affinity_requested" "0x0f") (cons "affinity_effective" "0x0f")
+        (cons "qos_class_requested" "user-initiated") (cons "qos_class" "user-initiated")
+        (cons "prompt_tokens" 128) (cons "gen_tokens" 128)
+        (cons "logits_projected" (m-of (list (cons "prefill" 1) (cons "bridge" 1) (cons "decode" 126))))
+        (cons "logits_consumed" (m-of (list (cons "prefill" 1) (cons "bridge" 1) (cons "decode" 126))))
+        (cons "schedule" "no-lookahead") (cons "timing_class" "equal-work")
+        (cons "r_planned" r) (cons "pair_ids" (v-seq-int r 1)) (cons "pair_order" (v-alt-po r))
+        (cons "thermal_drift" (jf)) (cons "session_drift" (jf)) (cons "reset_verified" (v-rep-bool r t))
+        (cons "repetitions" (base-decode-reps r win-ns disp-ns))
+        (cons "has_file_backed_weights" (if fb (jt) (jf)))
+        (cons "verified_zero_model_file_maps" (if vz (jt) (jf)))
+        (cons "mapped_model_during_trial" (if vz (jf) (jt)))
+        (cons "unique_weight_bytes" "671088640") (cons "model_file_bytes" "671088640")
+        (cons "page_size_bytes" "4096") (cons "pmd_size_bytes" "2097152")
+        (cons "weight_vma_has_ht_flag" (jf)) (cons "weight_vma_kernel_page_size_bytes" "4096")
+        (cons "pagemap_covered_bytes" "671088640")
+        (cons "timed_faults" (m-of (list (cons "decode" iv) (cons "bridge" iv) (cons "prefill" iv)
+                                         (cons "ttft_warm" iv) (cons "paging_measured" (jt)))))
+        (cons "prefill_ns" (v-rep-str r "10000000"))
+        (cons "ttft_warm_ms" (v-rep-int r 10))
+        (cons "whisper" (jn)) (cons "vision" (jn))))))
+
+  ;; Build a complete valid dedicated memory peak row (charged_peak or rss_peak).
+  (def base-memory-row ((rid str) (arm str) (cfg str) (os str) (bk str) (wm str) (repack str)
+                        (is-ampk bool) (r i64) (peak-str str) (pre-str str)) -> (map str any)
+    (let* ((apple (or (s/starts-with os "macos") (s/starts-with os "ios")))
+           (base (base-decode-row rid arm cfg os bk wm repack r 100000000 0))
+           (rsrc (if apple "none" "proc-vmstat")))
+      (m-put base (list
+        (cons "metric_family" "memory")
+        (cons "memory_complete" (jt))
+        (cons "browser_process_scope" (if (equal wm "wasm-linear") "single-shared-process" "n/a"))
+        (cons "reclaim_source" rsrc)
+        (cons "private_model_copy_verified" (jn))
+        (cons "page_cache_probe_source" "n/a")
+        (cons "cachestat_allowed" (jn)) (cons "mincore_eligible" (jn))
+        (cons "apple_compression_screen_source" (if apple "task-compressed-lifetime" "n/a"))
+        (cons "charged_counter_kind" (if apple "ri_lifetime_max_phys_footprint" "n/a"))
+        (cons "charged_peak_bytes" (if apple (v-rep-str r peak-str) (jn)))
+        (cons "charged_peak_at_pre_open_bytes" (if apple (v-rep-str r pre-str) (jn)))
+        (cons "charged_counter_reset_ok" "n/a")
+        (cons "charged_counter_reset_ts_ns" "n/a")
+        (cons "pre_open_ts_ns" (v-rep-str r "2000"))
+        (cons "rss_counter_kind" (if apple "ru_maxrss" "vmhwm"))
+        (cons "rss_peak_bytes" (v-rep-str r peak-str))
+        (cons "rss_hwm_at_pre_open_bytes" (v-rep-str r pre-str))
+        (cons "timed_faults" (base-mem-tf os is-ampk bk wm r))))))
+
+  ;; Build one shader calibration run record matching row's identity.
+  (def- mk-calib-run ((row (map str any)) (rid str) (st str) (en str) (bms f64) (empty-p bool)) -> (map str any)
+    (m-of (list
+      (cons "run_id" rid) (cons "device" (get row "device")) (cons "os_build" (get (get row "device") "os_build"))
+      (cons "arm" (get row "arm")) (cons "version" (get row "version")) (cons "build_flags" (get row "build_flags"))
+      (cons "engine_sha256" (get row "engine_sha256")) (cons "engine_manifest_verified" (get row "engine_manifest_verified"))
+      (cons "artifact_sha256" (get row "artifact_sha256")) (cons "runtime_params_sha256" (get row "runtime_params_sha256"))
+      (cons "backend" (get row "backend")) (cons "metal_profile" (get row "metal_profile"))
+      (cons "delegate" (get row "delegate")) (cons "delegate_compute_units" (get row "delegate_compute_units"))
+      (cons "delegate_exec_scope" (get row "delegate_exec_scope")) (cons "fallback" (get row "fallback"))
+      (cons "threads" (get row "threads")) (cons "affinity_effective" (get row "affinity_effective"))
+      (cons "qos_class" (get row "qos_class")) (cons "placement" (get row "placement"))
+      (cons "weights_mode" (get row "weights_mode")) (cons "repack" (get row "repack"))
+      (cons "kv_type" (get row "kv_type")) (cons "kv_capacity_tokens" (get row "kv_capacity_tokens"))
+      (cons "prompt_tokens" (get row "prompt_tokens")) (cons "gen_tokens" (get row "gen_tokens"))
+      (cons "prefill_chunk" (get row "prefill_chunk")) (cons "flash_attn" (get row "flash_attn"))
+      (cons "start_ts_ns" st) (cons "end_ts_ns" en) (cons "build_ms" bms)
+      (cons "cache_reset_method" (if empty-p "macos-cache-dir-clear" "n/a"))
+      (cons "reset_exec_ok" (if empty-p (jt) (jf)))
+      (cons "cache_dir_empty_pre" (if empty-p (jt) (jf)))
+      (cons "cache_dir_populated_pre" (if empty-p (jf) (jt)))
+      (cons "cache_dir_populated_post" (jt))
+      (cons "all_keys_miss_verified" (if empty-p (jt) (jf)))
+      (cons "all_keys_hit_verified" (if empty-p (jf) (jt))))))
+
+  ;; Build strictly monotonic repetition start/end timestamp arrays starting at base-ts.
+  (def- rep-ts-vec ((r i64) (base i64) (off i64)) -> (vec any)
+    (rep-ts-loop 0 r base off (vec-make r "0")))
+
+  ;; Tail loop for rep timestamps.
+  (def- rep-ts-loop ((i i64) (r i64) (base i64) (off i64) (acc (!vec any))) -> (vec any)
+    (if (fx>= i r)
+      (let ((done acc)) done)
+      (rep-ts-loop (fx+ i 1) r base off (put acc i (str (fx+ base (fx+ (fx* i 100) off)))))))
+
+  ;; Build a complete valid cold-TTFT row ("empty-verified"|"warm-verified"|"n/a").
+  (def base-ttft-row ((rid str) (arm str) (cfg str) (os str) (bk str) (state str) (r i64) (ms f64)) -> (map str any)
+    (let* ((base (base-decode-row rid arm cfg os bk "copy" "offline" r 100000000 0))
+           (r0 (m-put base (list (cons "metric_family" (if (equal state "warm-verified") "ttft_open_warm" "ttft_open_empty"))
+                                 (cons "ttft_open_empty_ms" (v-rep-f64 r ms))
+                                 (cons "ttft_open_warm_ms" (v-rep-f64 r ms))
+                                 (cons "shader_cache_state" state))))
+           (wc (vec (mk-calib-run r0 "wc1" "50000" "50050" 4.0 nil)
+                    (mk-calib-run r0 "wc2" "50100" "50150" 4.0 nil)
+                    (mk-calib-run r0 "wc3" "50200" "50250" 4.0 nil)))
+           (ec (vec (mk-calib-run r0 "ec1" "1000" "1050" 25.0 t)
+                    (mk-calib-run r0 "ec2" "1100" "1150" 25.0 t)
+                    (mk-calib-run r0 "ec3" "1200" "1250" 25.0 t)))
+           (ev (if (equal state "empty-verified")
+                 (m-of (list (cons "cache_reset_method" "macos-cache-dir-clear")
+                             (cons "reset_exec_ok" (v-rep-bool r t))
+                             (cons "warmup_runs_executed" 0)
+                             (cons "prime_run_row_id" (jn))
+                             (cons "prime_run_start_ts_ns" (jn)) (cons "prime_run_end_ts_ns" (jn))
+                             (cons "run_start_timestamps_ns" (rep-ts-vec r 10000 0))
+                             (cons "run_end_timestamps_ns" (rep-ts-vec r 10000 50))
+                             (cons "build_ms" (v-rep-f64 r 25.0))
+                             (cons "warm_calib_runs" wc) (cons "empty_calib_runs" (jn))
+                             (cons "cache_dir_empty_pre" (v-rep-bool r t))
+                             (cons "cache_dir_populated_pre" (jn))
+                             (cons "cache_dir_populated_post" (v-rep-bool r t))
+                             (cons "all_keys_miss_verified" (v-rep-bool r t))
+                             (cons "all_keys_hit_verified" (jn))))
+                 (m-of (list (cons "cache_reset_method" "n/a")
+                             (cons "reset_exec_ok" (jn)) (cons "warmup_runs_executed" 1)
+                             (cons "prime_run_row_id" "prime_1")
+                             (cons "prime_run_start_ts_ns" "5000") (cons "prime_run_end_ts_ns" "5050")
+                             (cons "prime_run_record" (mk-calib-run r0 "prime_1" "5000" "5050" 25.0 nil))
+                             (cons "run_start_timestamps_ns" (rep-ts-vec r 10000 0))
+                             (cons "run_end_timestamps_ns" (rep-ts-vec r 10000 50))
+                             (cons "build_ms" (v-rep-f64 r 4.0))
+                             (cons "warm_calib_runs" wc) (cons "empty_calib_runs" ec)
+                             (cons "cache_dir_empty_pre" (jn))
+                             (cons "cache_dir_populated_pre" (v-rep-bool r t))
+                             (cons "cache_dir_populated_post" (jn))
+                             (cons "all_keys_miss_verified" (jn))
+                             (cons "all_keys_hit_verified" (v-rep-bool r t)))))))
+      (put r0 "shader_cache_evidence" (if (equal state "n/a") (jn) ev))))
+
+  ;; Canonical 18-field Whisper gate core settings matching bench/ml_mobile/corpus.json (whole floats as JCS ints).
+  (def base-whisper-core () -> (map str any)
+    (m-of (list (cons "language" "en") (cons "task" "transcribe") (cons "timestamps_mode" "none")
+                (cons "no_context" (jt)) (cons "initial_prompt_sha256" (jn)) (cons "audio_ctx" 1500)
+                (cons "beam_size" 1) (cons "best_of" 1) (cons "temperature" 0) (cons "no_speech_thold" 0.6)
+                (cons "max_initial_ts" 1) (cons "suppress_blank" (jt)) (cons "suppress_nst" (jf))
+                (cons "duration_ms" 0) (cons "offset_ms" 0) (cons "max_tokens" 0) (cons "vad" (jf))
+                (cons "carry_initial_prompt" (jf)))))
+
+  ;; Canonical Whisper fallback=off threshold defaults matching bench/ml_mobile/corpus.json.
+  (def base-whisper-fb-off () -> (map str any)
+    (m-of (list (cons "temperature_inc" 0) (cons "entropy_thold" 2.4) (cons "logprob_thold" -1))))
+
+  ;; Build a Whisper row with computed decoder_core_settings_id & decoder_settings_id.
+  (def base-whisper-row ((rid str) (arm str) (cfg str) (fb str) (core (map str any))
+                         (fbs (map str any)) (r i64) (ms f64)) -> (map str any)
+    (let* ((base (base-decode-row rid arm cfg "macos15" "cpu" "copy" "offline" r 100000000 0))
+           (cid (jcs-hash-raw core))
+           (uni (m-put core (list (cons "temperature_inc" (get fbs "temperature_inc"))
+                                  (cons "entropy_thold" (get fbs "entropy_thold"))
+                                  (cons "logprob_thold" (get fbs "logprob_thold")))))
+           (sid (jcs-hash-raw uni))
+           (wh (m-of (list (cons "fallback" fb) (cons "decoded_tokens" 64)
+                           (cons "decoder_core_settings" core) (cons "decoder_fallback_settings" fbs)
+                           (cons "decoder_core_settings_id" cid) (cons "decoder_settings_id" sid)
+                           (cons "whisper_norm_id" "whisper-nfkd-ascii-v1")
+                           (cons "encoder_ms_per_window" (v-rep-f64 r ms))
+                           (cons "decoder_ms_per_token" (v-rep-f64 r 2.0))
+                           (cons "wer" 0.0))))
+           (iv (base-warm-iv "macos15" r))
+           (wl (m-of (list (cons "prompt_sha256" (jn)) (cons "continuation_sha256" (jn))
+                           (cons "audio_corpus_sha256" "whisp_aud") (cons "transcript_sha256" "whisp_tr")
+                           (cons "image_corpus_sha256" (jn)) (cons "preprocessing_id" (jn))
+                           (cons "mode" "fixed-continuation")))))
+      (m-put base (list (cons "metric_family" "whisper") (cons "workload" wl) (cons "whisper" wh)
+                        (cons "timed_faults" (m-of (list (cons "whisper_encode" iv) (cons "whisper_decode" iv)
+                                                         (cons "paging_measured" (jt)))))))))
+
+  ;; Build a Vision row with 100 vision_scores entries.
+  (def base-vision-row ((rid str) (arm str) (quant str) (ref-sha str) (scores (vec any))
+                        (mean-c f64) (min-c f64) (nf i64) (r i64) (ms f64)) -> (map str any)
+    (let* ((base (base-decode-row rid arm "best" "macos15" "cpu" "copy" "offline" r 100000000 0))
+           (iv (base-warm-iv "macos15" r))
+           (wl (m-of (list (cons "prompt_sha256" (jn)) (cons "continuation_sha256" (jn))
+                           (cons "audio_corpus_sha256" (jn)) (cons "transcript_sha256" (jn))
+                           (cons "image_corpus_sha256" "vis_img_sha")
+                           (cons "preprocessing_id" "siglip-bicubic-224-v1") (cons "mode" "n/a"))))
+           (vi (m-of (list (cons "fp32_vision_ref_sha256" ref-sha) (cons "expected_dim" 768)
+                           (cons "vision_scores" scores) (cons "mean_cosine_sim" mean-c)
+                           (cons "min_cosine_sim" min-c) (cons "nonfinite_count" nf)
+                           (cons "image_embed_ms" (v-rep-f64 r ms))))))
+      (m-put base (list (cons "metric_family" "vision") (cons "quant" quant)
+                        (cons "kv_capacity_tokens" "n/a") (cons "workload" wl) (cons "vision" vi)
+                        (cons "timed_faults" (m-of (list (cons "vision_embed" iv) (cons "paging_measured" (jt)))))))))
+
+  ;; ---- Batch Runner & Assertion Helpers ----
+
+  ;; Run compiled gen-bin --eval-batch over specs list; returns decoded result vector or raises on error.
+  (def run-eval-batch ((gen-bin str) (scratch str) (tag str) (specs (list any))) -> (vec any) (!io !fs !exec)
+    (let* ((bpath (sh/path-join scratch (cat "batch_" tag ".json")))
+           (svec (list-to-vec specs 0 (vec-make (len specs) (jn))))
+           (_ (write-file bpath (sj/encode svec)))
+           (r (sh/exec-cmd (list gen-bin "--eval-batch" bpath) "")))
+      (if (not (fx= (at r 0) 0))
+        (error (cat "eval-batch " tag " failed (rc=" (str (at r 0)) "): " (at r 2)))
+        (let ((dec (sj/decode (s/trim (at r 1)))))
+          (if (and (eq (car dec) 'ok) (vecp (cdr dec)))
+            (cdr dec)
+            (error (cat "eval-batch " tag " bad JSON output: " (at r 1))))))))
+
+  ;; Convert list to vec.
+  (def- list-to-vec ((xs (list any)) (i i64) (acc (!vec any))) -> (vec any)
+    (if (null xs) (let ((done acc)) done) (list-to-vec (cdr xs) (fx+ i 1) (put acc i (car xs)))))
+
+  ;; Assert got == want, printing [FAIL] on mismatch and returning 0 (pass) or 1 (fail).
+  (def check-eq ((name str) (got any) (want any)) -> i64 !io
+    (if (equal got want)
+      0
+      (progn (print-err (cat "[FAIL] " name ": got=" (sj/encode got) " want=" (sj/encode want))) 1)))
+
+  ;; Assert condition cond-p is true, printing [FAIL] with detail on failure.
+  (def check-true ((name str) (cond-p bool) (detail str)) -> i64 !io
+    (if cond-p 0 (progn (print-err (cat "[FAIL] " name ": " detail)) 1))))

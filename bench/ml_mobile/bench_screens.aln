@@ -1,0 +1,1563 @@
+;;; bench/ml_mobile/bench_screens.aln -- Pure Section 3.1 pairing & exclusions, Section 3.3 paging &
+;;; memory-compression contamination screens, Section 3.4 shader-cache & R1 residue verification, and
+;;; Section 3.5 Steps 0..3 verdict precedence + exact order-statistic band evaluator.
+;;; (docs/ALIEN-ML-MOBILE-BENCH-DESIGN.md, Sections 3.1, 3.3, 3.4, and 3.5).
+;;; 100% pure (`--caps none --strict-types`).
+
+(module bench_screens
+  (import bench_jcs :as bj)
+  (import bench_quality :as bq)
+  (import result :as res)
+  (export VerdictResult make-verdictresult verdictresult-verdict verdictresult-qualifier verdictresult-reason
+          verdictresult-win-ratio verdictresult-loss-ratio verdictresult-unadj-ratio
+          verdictresult-win-band verdictresult-loss-band verdictresult-ci-k
+          verdictresult-paging-arm verdictresult-paging-measured verdictresult-placement-mismatched
+          runtime-repack? placement-mismatched? requested-placement-mismatched?
+          derive-requested-differing derive-effective-differing metric-excluded-by-diff?
+          check-row-ids-unique check-step0
+          check-weight-backing-consistency screen-warm-timing-arm screen-memory-arm
+          verify-shader-cache verify-r1-calibration
+          order-stat-k eval-verdict-steps)
+
+  ;; Deterministic single-session verdict output computed strictly from raw arrays via Steps 0..3.
+  (struct VerdictResult
+    (verdict str)
+    (qualifier str)
+    (reason str)
+    (win-ratio (res/Option f64))
+    (loss-ratio (res/Option f64))
+    (unadj-ratio (res/Option f64))
+    (win-band (res/Option (pair f64 f64)))
+    (loss-band (res/Option (pair f64 f64)))
+    (ci-k i64)
+    (paging-arm (res/Option str))
+    (paging-measured bool)
+    (placement-mismatched bool))
+
+  ;; Construct an insufficient or loss VerdictResult with null numeric band/ratio fields.
+  (def- vr-simple ((v str) (q str) (msg str) (pm bool) (plm bool)) -> VerdictResult
+    (make-verdictresult v q msg (res/None) (res/None) (res/None) (res/None) (res/None) 0 (res/None) pm plm))
+
+  ;; ---- Section 3.1 Pairing, Placement, & Derived Exclusions ----
+
+  ;; True when row performs load-time weight repacking (AMPK "offline" equals llama.cpp "off").
+  (def runtime-repack? ((row bj/JObjMap)) -> bool
+    (equal (bj/obj-str row "repack" "") "on"))
+
+  ;; True when metric is a memory peak metric (charged_peak or rss_peak).
+  (def- memory-metric? ((m str)) -> bool
+    (or (equal m "charged_peak") (equal m "rss_peak")))
+
+  ;; True when metric is a cold open TTFT metric requiring shader-cache verification.
+  (def- cold-ttft-metric? ((m str)) -> bool
+    (or (equal m "ttft_open_empty_cache") (equal m "ttft_open_warm_cache")))
+
+  ;; True when metric is a timing metric (excluded on placement_mismatched for both matched and best).
+  (def- timing-metric? ((m str)) -> bool
+    (not (memory-metric? m)))
+
+  ;; True when metric is a Whisper metric (speed or Whisper memory).
+  (def- whisper-row? ((row bj/JObjMap)) -> bool
+    (not (bj/obj-null? row "whisper")))
+
+  ;; True when arm uses Python-hosted execution requiring engine_manifest_verified == true.
+  (def- python-arm? ((arm str)) -> bool
+    (or (equal arm "mlx-lm") (equal arm "mlx-whisper")))
+
+  ;; True when arm allocates growing KV cache in 256-token increments (mlx-lm, mlx-swift).
+  (def- growing-kv-arm? ((arm str)) -> bool
+    (or (equal arm "mlx-lm") (equal arm "mlx-swift")))
+
+  ;; Independently derive placement_mismatched from effective affinity mask and QoS class on BOTH matched and best.
+  (def placement-mismatched? ((a bj/JObjMap) (c bj/JObjMap)) -> bool
+    (or (not (bj/jcs-equal? (bj/obj-get a "affinity_effective") (bj/obj-get c "affinity_effective")))
+        (not (bj/jcs-equal? (bj/obj-get a "qos_class") (bj/obj-get c "qos_class")))))
+
+  ;; Independently derive static requested placement mismatch (enforced at Step 0 for timing metrics).
+  (def requested-placement-mismatched? ((a bj/JObjMap) (c bj/JObjMap)) -> bool
+    (or (not (bj/jcs-equal? (bj/obj-get a "affinity_requested") (bj/obj-get c "affinity_requested")))
+        (not (bj/jcs-equal? (bj/obj-get a "qos_class_requested") (bj/obj-get c "qos_class_requested")))))
+
+  ;; True when threads differ (both "n/a" on GPU-only arms counts as equal).
+  (def- threads-differ? ((a bj/JObjMap) (c bj/JObjMap)) -> bool
+    (not (bj/jcs-equal? (bj/obj-get a "threads") (bj/obj-get c "threads"))))
+
+  ;; Append tag to acc when flag is true.
+  (def- push-if ((flag bool) (tag str) (acc (list str))) -> (list str)
+    (if flag (cons tag acc) acc))
+
+  ;; Derive sorted requested differing_settings list between A and C for config == "matched" (Step 0).
+  (def derive-requested-differing ((a bj/JObjMap) (c bj/JObjMap)) -> (list str)
+    (let* ((d0 nil)
+           (d1 (push-if (not (equal (bj/obj-str a "backend_requested" "") (bj/obj-str c "backend_requested" ""))) "backend" d0))
+           (d2 (push-if (not (equal (bj/obj-str a "weights_mode" "") (bj/obj-str c "weights_mode" ""))) "weights_mode" d1))
+           (d3 (push-if (not (equal (runtime-repack? a) (runtime-repack? c))) "repack" d2))
+           (d4 (push-if (not (equal (bj/obj-bool a "has_file_backed_weights" nil) (bj/obj-bool c "has_file_backed_weights" nil)))
+                        "has_file_backed_weights" d3))
+           (d5 (push-if (not (equal (bj/obj-str a "kv_type" "") (bj/obj-str c "kv_type" ""))) "kv_type" d4))
+           (d6 (push-if (threads-differ? a c) "threads" d5))
+           (d7 (push-if (not (bj/jcs-equal? (bj/obj-get a "kv_capacity_tokens") (bj/obj-get c "kv_capacity_tokens")))
+                        "kv_capacity_tokens" d6))
+           (d8 (push-if (requested-placement-mismatched? a c) "placement" d7)))
+      (bj/sort-str-list d8)))
+
+  ;; Derive sorted effective differing_settings list between A and C for config == "matched" (Step 2).
+  (def derive-effective-differing ((a bj/JObjMap) (c bj/JObjMap)) -> (list str)
+    (let* ((d0 nil)
+           (d1 (push-if (not (equal (bj/obj-str a "backend" "") (bj/obj-str c "backend" ""))) "backend" d0))
+           (d2 (push-if (not (equal (bj/obj-str a "weights_mode" "") (bj/obj-str c "weights_mode" ""))) "weights_mode" d1))
+           (d3 (push-if (not (equal (runtime-repack? a) (runtime-repack? c))) "repack" d2))
+           (d4 (push-if (not (equal (bj/obj-bool a "has_file_backed_weights" nil) (bj/obj-bool c "has_file_backed_weights" nil)))
+                        "has_file_backed_weights" d3))
+           (d5 (push-if (not (equal (bj/obj-str a "kv_type" "") (bj/obj-str c "kv_type" ""))) "kv_type" d4))
+           (d6 (push-if (threads-differ? a c) "threads" d5))
+           (d7 (push-if (not (bj/jcs-equal? (bj/obj-get a "kv_capacity_tokens") (bj/obj-get c "kv_capacity_tokens")))
+                        "kv_capacity_tokens" d6))
+           (d8 (push-if (placement-mismatched? a c) "placement" d7)))
+      (bj/sort-str-list d8)))
+
+  ;; True when string x is in list xs.
+  (def- str-in? ((x str) (xs (list str))) -> bool
+    (cond ((null xs) nil) ((equal x (car xs)) t) (t (str-in? x (cdr xs)))))
+
+  ;; True when metric is excluded by differing settings per Section 3.1's exact exclusion map.
+  (def metric-excluded-by-diff? ((metric str) (diffs (list str)) (matched-p bool)) -> bool
+    (if (not matched-p)
+      (and (timing-metric? metric) (str-in? "placement" diffs))
+      (or (str-in? "backend" diffs)
+          (str-in? "kv_type" diffs)
+          (str-in? "threads" diffs)
+          (and (timing-metric? metric) (str-in? "placement" diffs))
+          (and (memory-metric? metric) (str-in? "kv_capacity_tokens" diffs))
+          (and (or (cold-ttft-metric? metric) (memory-metric? metric))
+               (or (str-in? "weights_mode" diffs)
+                   (str-in? "repack" diffs)
+                   (str-in? "has_file_backed_weights" diffs))))))
+
+  ;; Verify all row_ids in a rows array are non-empty and unique.
+  (def- check-rids-loop ((rows bj/JArrVec) (i i64) (n i64) (seen (map str bool))) -> (res/Result bool str)
+    (if (fx>= i n)
+      (res/Ok t)
+      (match (at rows i)
+        ((bj/JObj rm)
+         (let ((rid (bj/obj-str rm "row_id" "")))
+           (cond
+             ((fx= (len rid) 0) (res/Err "row_id: empty row_id"))
+             ((has seen rid) (res/Err (cat "row_id: duplicate row_id " rid)))
+             (t (check-rids-loop rows (fx+ i 1) n (put seen rid t))))))
+        (_ (res/Err "rows: element must be object")))))
+
+  ;; Enforce canonical row_id uniqueness across all rows in a results file.
+  (def check-row-ids-unique ((rows bj/JArrVec)) -> (res/Result bool str)
+    (check-rids-loop rows 0 (len rows) (map)))
+
+  ;; True iff every element in pair_ids is unique.
+  (def- unique-ints? ((xs (list int)) (seen (map str bool))) -> bool
+    (if (null xs)
+      t
+      (let ((k (str (car xs))))
+        (if (has seen k) nil (unique-ints? (cdr xs) (put seen k t))))))
+
+  ;; Check comparator runtime_params against models.json canonical/allowlisted parameter pin (Step 0).
+  (def- check-comp-runtime-params ((crow bj/JObjMap) (models bj/JObjMap) (matched-p bool)) -> (res/Result bool str)
+    (match (bj/obj-obj crow "runtime_params")
+      ((res/None) (res/Err "step0: comparator missing runtime_params"))
+      ((res/Some crp)
+       (if (not (equal (bj/jcs-sha256-or (bj/JObj crp) "") (bj/obj-str crow "runtime_params_sha256" "")))
+         (res/Err "step0: comparator runtime_params_sha256 mismatch")
+         (match (bj/obj-obj models "comparator_runtime_params")
+           ((res/None) (res/Ok t))
+           ((res/Some pins)
+            (match (bj/obj-obj pins (bj/obj-str crow "arm" ""))
+              ((res/None) (res/Ok t))
+              ((res/Some apin)
+               (match (bj/obj-obj apin "canonical")
+                 ((res/None) (res/Ok t))
+                 ((res/Some canon)
+                  (if matched-p
+                    (if (bj/jcs-equal? (bj/JObj crp) (bj/JObj canon))
+                      (res/Ok t)
+                      (res/Err "step0: matched comparator runtime_params != canonical pin"))
+                    (let ((allow (match (bj/obj-str-arr apin "best_allowlist") ((res/Ok xs) xs) ((res/Err _) nil))))
+                      (check-rp-allowlist crp canon allow (map-keys crp))))))))))))))
+
+  ;; Verify every key in crp either matches canon or belongs to best_allowlist.
+  (def- check-rp-allowlist ((crp bj/JObjMap) (canon bj/JObjMap) (allow (list str)) (ks (list str)))
+    -> (res/Result bool str)
+    (if (null ks)
+      (res/Ok t)
+      (let ((k (car ks)))
+        (if (or (bj/jcs-equal? (get crp k) (bj/obj-get canon k)) (str-in? k allow))
+          (check-rp-allowlist crp canon allow (cdr ks))
+          (res/Err (cat "step0: comparator runtime_params key not in best allowlist: " k))))))
+
+  ;; Verify (model.source_sha256, prompt_tokens, mode) canonical workload pin in models.json (if defined).
+  (def- check-workload-pin ((arow bj/JObjMap) (crow bj/JObjMap) (models bj/JObjMap)) -> (res/Result bool str)
+    (let* ((mdl (match (bj/obj-obj arow "model") ((res/Some m) m) ((res/None) (map))))
+           (wl-a (match (bj/obj-obj arow "workload") ((res/Some m) m) ((res/None) (map))))
+           (wl-c (match (bj/obj-obj crow "workload") ((res/Some m) m) ((res/None) (map))))
+           (mode (bj/obj-str wl-a "mode" ""))
+           (pt (bj/obj-int arow "prompt_tokens" 0))
+           (key (cat (bj/obj-str mdl "source_sha256" "") "|" (str pt) "|" mode)))
+      (cond
+        ((not (bj/jcs-equal? (bj/JObj wl-a) (bj/JObj wl-c)))
+         (res/Err "step0: workload mismatch between A and C"))
+        (t
+         (match (bj/obj-obj models "workload_pins")
+           ((res/None) (res/Ok t))
+           ((res/Some wp)
+             (cond
+               ((not (has wp key)) (res/Ok t))
+               ((bj/jcs-equal? (bj/JObj wl-a) (get wp key)) (res/Ok t))
+               (t
+                (res/Err (cat "step0: workload does not match canonical pin for " key))))))))))
+
+  ;; Verify per-engine-kind kv_capacity_tokens pins (equal on memory metrics; engine-kind-specific on timing).
+  (def- check-kv-capacity-step0 ((arow bj/JObjMap) (crow bj/JObjMap) (metric str) (models bj/JObjMap))
+    -> (res/Result bool str)
+    (let* ((mdl (match (bj/obj-obj arow "model") ((res/Some m) m) ((res/None) (map))))
+           (pt (bj/obj-int arow "prompt_tokens" 0))
+           (gt (bj/obj-int arow "gen_tokens" 0))
+           (c-arm (bj/obj-str crow "arm" ""))
+           (a-cap (bj/obj-get arow "kv_capacity_tokens"))
+           (c-cap (bj/obj-get crow "kv_capacity_tokens"))
+           (grow-cap (bj/ceil-multiple-int (+ pt gt) 256))
+           (pkey (cat (bj/obj-str mdl "source_sha256" "") "|" (str pt)))
+           (fix-pin (match (bj/obj-obj models "kv_capacity_pins")
+                      ((res/None) (res/None))
+                      ((res/Some kp) (if (has kp pkey) (res/Some (get kp pkey)) (res/None))))))
+      (cond
+        ((equal (bj/obj-str arow "metric_family" "") "vision")
+         (if (and (equal (bj/obj-str arow "kv_capacity_tokens" "") "n/a")
+                  (equal (bj/obj-str crow "kv_capacity_tokens" "") "n/a"))
+           (res/Ok t)
+           (res/Err "step0: vision kv_capacity_tokens must be \"n/a\"")))
+        ((memory-metric? metric)
+         (let ((want (if (growing-kv-arm? c-arm) (res/Some (bj/JInt grow-cap)) fix-pin)))
+           (cond
+             ((not (bj/jcs-equal? a-cap c-cap))
+              (res/Err "step0: memory metric requires A.kv_capacity_tokens == C.kv_capacity_tokens"))
+             ((match want ((res/Some w) (not (bj/jcs-equal? a-cap w))) ((res/None) nil))
+              (res/Err "step0: memory kv_capacity_tokens != canonical pin"))
+             (t (res/Ok t)))))
+        ;; Timing metrics: verify A matches fixed pin and C matches its engine-kind pin (NEVER reject A != C!).
+        (t (let ((a-ok (match fix-pin ((res/Some w) (bj/jcs-equal? a-cap w)) ((res/None) t)))
+                 (c-ok (if (growing-kv-arm? c-arm)
+                         (bj/jcs-equal? c-cap (bj/JInt grow-cap))
+                         (match fix-pin ((res/Some w) (bj/jcs-equal? c-cap w)) ((res/None) t)))))
+             (cond
+               ((not a-ok) (res/Err "step0: timing A.kv_capacity_tokens != fixed-context pin"))
+               ((not c-ok) (res/Err "step0: timing C.kv_capacity_tokens != engine-kind pin"))
+               (t (res/Ok t))))))))
+
+  ;; Verify Whisper Step 0 checks (audio_ctx equality & pin on speed+memory, zero-DOF C settings pin).
+  (def- check-whisper-step0 ((arow bj/JObjMap) (crow bj/JObjMap) (metric str) (corpus bj/JObjMap) (models bj/JObjMap))
+    -> (res/Result bool str)
+    (if (and (not (whisper-row? arow)) (not (whisper-row? crow)))
+      (res/Ok t)
+      (match (bj/obj-obj arow "whisper")
+        ((res/None) (res/Err "step0: whisper mismatch between A and C"))
+        ((res/Some aw)
+         (match (bj/obj-obj crow "whisper")
+           ((res/None) (res/Err "step0: whisper mismatch between A and C"))
+           ((res/Some cw)
+            (let* ((cwh (match (bj/obj-obj corpus "whisper") ((res/Some m) m) ((res/None) (map))))
+                   (want-cid (bj/obj-str cwh "whisper_gate_core_settings_id" ""))
+                   (ac (match (bj/obj-obj aw "decoder_core_settings") ((res/Some m) m) ((res/None) (map))))
+                   (cc (match (bj/obj-obj cw "decoder_core_settings") ((res/Some m) m) ((res/None) (map))))
+                   (a-ctx (bj/obj-int ac "audio_ctx" -1))
+                   (c-ctx (bj/obj-int cc "audio_ctx" -2))
+                   (pin-ctx (bj/obj-int models "whisper_audio_ctx_pin" 1500))
+                   (c-arm (bj/obj-str crow "arm" ""))
+                   (c-fb (bj/obj-str cw "fallback" ""))
+                   (eq-work (or (equal metric "whisper_encode") (equal metric "whisper_decode_per_token"))))
+              (match (bq/verify-whisper-settings aw corpus)
+                ((res/Err e) (res/Err (cat "step0: A " e)))
+                ((res/Ok _)
+                 (match (bq/verify-whisper-settings cw corpus)
+                   ((res/Err e) (res/Err (cat "step0: C " e)))
+                   ((res/Ok _)
+                    (cond
+                      ((or (not (= a-ctx c-ctx)) (not (= a-ctx pin-ctx)))
+                       (res/Err "step0: whisper audio_ctx mismatch or != canonical pin"))
+                      ((and (equal c-arm "whisper.cpp")
+                            (not (equal (bj/obj-str cw "decoder_core_settings_id" "") want-cid)))
+                       (res/Err "step0: whisper.cpp decoder_core_settings_id != corpus whisper_gate_core_settings_id"))
+                      ((and eq-work (not (= (bj/obj-int aw "decoded_tokens" -1) (bj/obj-int cw "decoded_tokens" -2))))
+                       (res/Err "step0: whisper equal-work decoded_tokens mismatch"))
+                      ((and (equal c-fb "on") (not (whisper-sys-pin-ok? crow cw models)))
+                       (res/Err "step0: whisper fallback=on comparator settings != models.json pin"))
+                      (t (res/Ok t))))))))))))))
+
+  ;; Verify models.json canonical release-default settings for fallback=on Whisper system comparators (when pinned).
+  (def- whisper-sys-pin-ok? ((crow bj/JObjMap) (cw bj/JObjMap) (models bj/JObjMap)) -> bool
+    (match (bj/obj-obj models "whisper_system_settings")
+      ((res/None) t)
+      ((res/Some ws)
+       (match (bj/obj-obj ws (bj/obj-str crow "arm" ""))
+         ((res/None) t)
+         ((res/Some pin)
+          (and (match (bj/obj-str-opt pin "decoder_core_settings_id")
+                 ((res/None) t)
+                 ((res/Some id) (equal id (bj/obj-str cw "decoder_core_settings_id" ""))))
+               (match (bj/obj-str-opt pin "decoder_settings_id")
+                 ((res/None) t)
+                 ((res/Some id) (equal id (bj/obj-str cw "decoder_settings_id" ""))))))))))
+
+  ;; Verify matched/best pairing links, static requested differing_settings, and delegate binding.
+  (def- check-config-step0 ((arow bj/JObjMap) (crow bj/JObjMap) (metric str) (del-ok bool)) -> (res/Result bool str)
+    (let ((cfg (bj/obj-str crow "config" ""))
+          (a-id (bj/obj-str arow "row_id" ""))
+          (c-arm (bj/obj-str crow "arm" ""))
+          (c-del (bj/obj-str crow "delegate" "")))
+      (cond
+        ((equal cfg "matched")
+         (let ((req-diffs (derive-requested-differing arow crow)))
+           (match (bj/obj-str-arr crow "differing_settings_requested")
+             ((res/Err _) (res/Err "step0: matched row missing differing_settings_requested array"))
+             ((res/Ok decl)
+              (cond
+                ((not (equal (bj/obj-str crow "matched_to_row_id" "") a-id))
+                 (res/Err "step0: matched_to_row_id != A.row_id"))
+                ((not (equal (bj/sort-str-list decl) req-diffs))
+                 (res/Err "step0: differing_settings_requested != checker-derived requested differences"))
+                ((metric-excluded-by-diff? metric req-diffs t)
+                 (res/Err "step0: metric excluded by static requested differing_settings"))
+                (t (res/Ok t)))))))
+        ((equal cfg "best")
+         (cond
+           ((not (equal (bj/obj-str crow "paired_ampk_row_id" "") a-id))
+            (res/Err "step0: best row missing paired_ampk_row_id == A.row_id"))
+           ((and (timing-metric? metric) (requested-placement-mismatched? arow crow))
+            (res/Err "step0: best timing metric excluded by static requested placement mismatch"))
+           ((and (equal c-arm "executorch") (fx> (len c-del) 0) (not (equal c-del "xnnpack")) (not del-ok))
+            (res/Err "step0: delegated ExecuTorch best row lacks qualified delegate_probes[] binding"))
+           (t (res/Ok t))))
+        (t (res/Err (cat "step0: invalid config " cfg))))))
+
+  ;; Run Section 3.1 Step 0 static structural, pairing, exclusion, and delegate checks (BEFORE Step 1!).
+  (def check-step0 ((arow bj/JObjMap) (crow bj/JObjMap) (metric str) (corpus bj/JObjMap)
+                    (models bj/JObjMap) (del-qualified bool)) -> (res/Result bool str)
+    (match (bj/validate-suffix-ints (bj/JObj arow))
+      ((res/Err e) (res/Err (cat "step0(A): " e)))
+      ((res/Ok _)
+       (match (bj/validate-suffix-ints (bj/JObj crow))
+         ((res/Err e) (res/Err (cat "step0(C): " e)))
+         ((res/Ok _)
+          (let* ((da (match (bj/obj-obj arow "device") ((res/Some m) m) ((res/None) (map))))
+                 (dc (match (bj/obj-obj crow "device") ((res/Some m) m) ((res/None) (map))))
+                 (ma (match (bj/obj-obj arow "model") ((res/Some m) m) ((res/None) (map))))
+                 (mc (match (bj/obj-obj crow "model") ((res/Some m) m) ((res/None) (map))))
+                 (wl (match (bj/obj-obj arow "workload") ((res/Some m) m) ((res/None) (map))))
+                 (fm-p (equal (bj/obj-str crow "comparison_class" "format-matched") "format-matched"))
+                 (a-pids (bj/obj-int-arr arow "pair_ids"))
+                 (c-pids (bj/obj-int-arr crow "pair_ids")))
+            (cond
+              ((or (not (bj/obj-bool da "physical" nil)) (not (bj/obj-bool dc "physical" nil)))
+               (res/Err "step0: emulator/simulator rows never produce verdicts"))
+              ((not (bj/jcs-equal? (bj/JObj da) (bj/JObj dc)))
+               (res/Err "step0: device identity mismatch (name/chip/os/os_build/browser/browser_build)"))
+              ((not (equal (bj/obj-str arow "session_id" "") (bj/obj-str crow "session_id" "")))
+               (res/Err "step0: session_id mismatch"))
+              ((not (equal (bj/obj-str ma "source_sha256" "") (bj/obj-str mc "source_sha256" "")))
+               (res/Err "step0: model.source_sha256 mismatch"))
+              ((and fm-p (or (not (equal (bj/obj-str arow "source_artifact_sha256" "")
+                                         (bj/obj-str crow "source_artifact_sha256" "")))
+                             (not (equal (bj/obj-str arow "kv_type" "") (bj/obj-str crow "kv_type" "")))))
+               (res/Err "step0: format-matched pair requires identical source_artifact_sha256 and kv_type"))
+              ((or (not (= (bj/obj-int arow "prompt_tokens" -1) (bj/obj-int crow "prompt_tokens" -2)))
+                   (not (= (bj/obj-int arow "gen_tokens" -1) (bj/obj-int crow "gen_tokens" -2))))
+               (res/Err "step0: prompt_tokens or gen_tokens mismatch"))
+              ((and (equal metric "decode") (equal (bj/obj-str wl "mode" "") "free")
+                    (let ((lca (match (bj/obj-obj arow "logits_consumed") ((res/Some m) (bj/obj-int m "decode" -1)) ((res/None) -1)))
+                          (lcc (match (bj/obj-obj crow "logits_consumed") ((res/Some m) (bj/obj-int m "decode" -1)) ((res/None) -1)))
+                          (want (- (bj/obj-int arow "gen_tokens" 0) 2)))
+                      (or (not (= lca want)) (not (= lcc want)))))
+               (res/Err "step0: free-running decode requires logits_consumed.decode == gen_tokens - 2"))
+              ((and (memory-metric? metric)
+                    (not (equal (bj/obj-str arow "browser_process_scope" "n/a")
+                                (bj/obj-str crow "browser_process_scope" "n/a"))))
+               (res/Err "step0: memory metric requires matching browser_process_scope"))
+              (t (match a-pids
+                   ((res/Err e) (res/Err (cat "step0: A pair_ids: " e)))
+                   ((res/Ok ap)
+                    (match c-pids
+                      ((res/Err e) (res/Err (cat "step0: C pair_ids: " e)))
+                      ((res/Ok cp)
+                       (if (or (fx< (len ap) 1) (not (equal ap cp)) (not (unique-ints? ap (map))))
+                         (res/Err "step0: observed pair_ids must be non-empty, unique, and identical")
+                         (match (check-workload-pin arow crow models)
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok _)
+                            (match (check-kv-capacity-step0 arow crow metric models)
+                              ((res/Err e) (res/Err e))
+                              ((res/Ok _)
+                               (match (check-comp-runtime-params crow models (equal (bj/obj-str crow "config" "") "matched"))
+                                 ((res/Err e) (res/Err e))
+                                 ((res/Ok _)
+                                  (match (check-whisper-step0 arow crow metric corpus models)
+                                    ((res/Err e) (res/Err e))
+                                    ((res/Ok _) (check-config-step0 arow crow metric del-qualified))))))))))))))))))))))
+
+  ;; ---- Section 3.3 Paging & Memory-Compression Contamination Screen ----
+
+  ;; Enforce deterministic weight-backing consistency invariants (has_file_backed_weights, verified_zero_model_file_maps, mapped_model_during_trial).
+  (def check-weight-backing-consistency ((row bj/JObjMap)) -> (res/Result bool str)
+    (let ((wm (bj/obj-str row "weights_mode" ""))
+          (rp (bj/obj-str row "repack" ""))
+          (fb (bj/obj-bool row "has_file_backed_weights" t))
+          (vz (bj/obj-bool row "verified_zero_model_file_maps" nil))
+          (mm (bj/obj-bool row "mapped_model_during_trial" t)))
+      (cond
+        ((and (equal wm "map") (not (equal rp "on")) (not fb))
+         (res/Err "paging: weights_mode=map && repack!=on requires has_file_backed_weights=true"))
+        ((and (or (equal wm "copy") (equal wm "wasm-linear")) fb)
+         (res/Err "paging: copy/wasm-linear requires has_file_backed_weights=false"))
+        ((and (or (equal wm "map") fb) vz)
+         (res/Err "paging: map or has_file_backed_weights=true forces verified_zero_model_file_maps=false"))
+        ((not (equal mm (not vz)))
+         (res/Err "paging: mapped_model_during_trial must equal !verified_zero_model_file_maps"))
+        (t (res/Ok t)))))
+
+  ;; True when OS family string represents Apple (macos or ios).
+  (def- apple-os? ((os str)) -> bool
+    (or (bj/str-starts-with os "macos") (bj/str-starts-with os "ios")))
+
+  ;; True when OS family string represents Android.
+  (def- android-os? ((os str)) -> bool
+    (bj/str-starts-with os "android"))
+
+  ;; Check whether every element of optional u64/i64 array key in iv equals 0 (returns 1=ok, 0=nonzero, -1=malformed/short).
+  (def- arr-all-zero-int ((iv bj/JObjMap) (k str) (r i64) (signed bool)) -> i64
+    (if (bj/obj-null? iv k)
+      1
+      (let ((parsed (if signed (bj/obj-i64-arr iv k) (bj/obj-u64-arr iv k))))
+        (match parsed
+          ((res/Err _)
+            (match (bj/obj-int-arr iv k)
+              ((res/Err _) -1)
+              ((res/Ok xs)
+                (cond
+                  ((not (fx= (len xs) r)) -1)
+                  ((all-zero-ints? xs) 1)
+                  (t 0)))))
+          ((res/Ok xs)
+            (cond
+              ((not (fx= (len xs) r)) -1)
+              ((all-zero-ints? xs) 1)
+              (t 0)))))))
+
+  ;; True iff every int in xs is 0.
+  (def- all-zero-ints? ((xs (list int))) -> bool
+    (cond ((null xs) t) ((= (car xs) 0) (all-zero-ints? (cdr xs))) (t nil)))
+
+  ;; True iff every bool in xs equals want.
+  (def- all-bool-eq? ((xs (list bool)) (want bool)) -> bool
+    (cond ((null xs) t) ((equal (car xs) want) (all-bool-eq? (cdr xs) want)) (t nil)))
+
+  ;; Parse per-rep integer array (accepting u64 string array or JSON int array for non-suffix fields).
+  (def- get-rep-ints ((iv bj/JObjMap) (k str) (r i64) (signed bool)) -> (res/Result (list int) str)
+    (let ((res0 (if signed (bj/obj-i64-arr iv k) (bj/obj-u64-arr iv k))))
+      (match res0
+        ((res/Ok xs) (if (fx= (len xs) r) (res/Ok xs) (res/Err (cat "length mismatch on " k))))
+        ((res/Err _)
+         (match (bj/obj-int-arr iv k)
+           ((res/Err e) (res/Err (cat k ": " e)))
+           ((res/Ok xs) (if (fx= (len xs) r) (res/Ok xs) (res/Err (cat "length mismatch on " k)))))))))
+
+  ;; Check Apple task_vm_info_rev[R] (>= 5 mandatory; >= 6 requires non-null ledger_swapins).
+  (def- check-apple-vm-rev ((iv bj/JObjMap) (r i64)) -> (res/Result bool str)
+    (match (bj/obj-int-arr iv "task_vm_info_rev")
+      ((res/Err e) (res/Err (cat "apple: missing task_vm_info_rev: " e)))
+      ((res/Ok revs)
+       (if (not (fx= (len revs) r))
+         (res/Err "apple: task_vm_info_rev length != R")
+         (check-revs-loop revs iv)))))
+
+  ;; Scan task_vm_info_rev entries enforcing REV5 and REV6 mandatory field rules.
+  (def- check-revs-loop ((revs (list int)) (iv bj/JObjMap)) -> (res/Result bool str)
+    (if (null revs)
+      (res/Ok t)
+      (let ((rv (car revs)))
+        (cond
+          ((< rv 5) (res/Err "apple: task_vm_info_rev < 5 fails closed"))
+          ((or (bj/obj-null? iv "compressed_bytes_delta") (bj/obj-null? iv "decompressions"))
+           (res/Err "apple: rev >= 5 requires non-null compressed_bytes_delta and decompressions"))
+          ((and (>= rv 6) (bj/obj-null? iv "ledger_swapins"))
+           (res/Err "apple: rev >= 6 requires non-null ledger_swapins"))
+          (t (check-revs-loop (cdr revs) iv))))))
+
+  ;; Check Apple soft_faults = faults - page_ins (rejecting faults < page_ins as overflow; > 0 contaminates).
+  (def- check-apple-soft ((faults (list int)) (pins (list int))) -> str
+    (cond
+      ((null faults) "clean")
+      ((< (car faults) (car pins)) "invalid")
+      ((> (- (car faults) (car pins)) 0) "contaminated")
+      (t (check-apple-soft (cdr faults) (cdr pins)))))
+
+  ;; Check Linux/Android soft-fault screen with unconditional F_around = max(page_size, pmd_size) and HugeTLB rejection.
+  (def- check-linux-soft ((row bj/JObjMap) (iv bj/JObjMap) (r i64) (matched-res bool)) -> str
+    (let* ((pg (match (bj/obj-u64 row "page_size_bytes") ((res/Ok v) v) ((res/Err _) 4096)))
+           (arch-pmd (* (/ pg 8) pg))
+           (pmd-raw (match (bj/obj-u64 row "pmd_size_bytes") ((res/Ok v) v) ((res/Err _) arch-pmd)))
+           (pmd (if (> pmd-raw 0) pmd-raw arch-pmd))
+           (f-around (if (> pg pmd) pg pmd))
+           (w-uniq (match (bj/obj-u64 row "unique_weight_bytes") ((res/Ok v) v) ((res/Err _) 0)))
+           (ht-opt (bj/obj-bool-opt row "weight_vma_has_ht_flag"))
+           (kps-res (bj/obj-u64 row "weight_vma_kernel_page_size_bytes"))
+           (min-res (get-rep-ints iv "minor" r nil))
+           (mult (if matched-res 100 500)))
+      (cond
+        ((<= w-uniq 0) "invalid")
+        ((match ht-opt ((res/Some b) b) ((res/None) nil)) "invalid")
+        ((match kps-res ((res/Ok k) (> k pmd)) ((res/Err _) nil)) "invalid")
+        (t (match min-res
+             ((res/Err _) "invalid")
+             ((res/Ok mins)
+              (let ((any-pos (any-pos-int? mins))
+                    (smaps-missing (or (match ht-opt ((res/None) t) (_ nil)) (match kps-res ((res/Err _) t) (_ nil)))))
+                (if (and any-pos smaps-missing)
+                  "invalid"
+                  (check-linux-soft-loop mins f-around mult w-uniq)))))))))
+
+  ;; True if any element in xs > 0.
+  (def- any-pos-int? ((xs (list int))) -> bool
+    (cond ((null xs) nil) ((> (car xs) 0) t) (t (any-pos-int? (cdr xs)))))
+
+  ;; Check mult * soft_faults[i] * F_around >= W_unique across repetitions.
+  (def- check-linux-soft-loop ((mins (list int)) (f-around int) (mult int) (w-uniq int)) -> str
+    (cond
+      ((null mins) "clean")
+      ((>= (* (* mult (car mins)) f-around) w-uniq) "contaminated")
+      (t (check-linux-soft-loop (cdr mins) f-around mult w-uniq))))
+
+  ;; Screen one warm timing interval object iv for an arm; returns "clean", "contaminated", or "invalid".
+  (def- screen-warm-interval ((row bj/JObjMap) (iv bj/JObjMap) (r i64) (os str) (matched-res bool)) -> str
+    (let* ((ov-ok (match (bj/obj-bool-arr iv "counter_overflow")
+                    ((res/Err _) nil)
+                    ((res/Ok bs) (and (fx= (len bs) r) (all-bool-eq? bs nil)))))
+           (h-codes (list (arr-all-zero-int iv "major" r nil)
+                          (arr-all-zero-int iv "page_ins" r nil)
+                          (arr-all-zero-int iv "decompressions" r nil)
+                          (arr-all-zero-int iv "ledger_swapins" r nil)
+                          (arr-all-zero-int iv "swap_ins" r nil)
+                          (arr-all-zero-int iv "swap_bytes_delta" r t)
+                          (arr-all-zero-int iv "file_read_bytes" r nil)
+                          (arr-all-zero-int iv "inblock" r nil)
+                          (arr-all-zero-int iv "backend_weight_transfer_bytes" r nil)
+                          (arr-all-zero-int iv "newly_resident_weight_pages" r nil)
+                          (arr-all-zero-int iv "evicted_weight_pages" r nil)))
+           (has-inv (any-eq-i64? h-codes -1))
+           (has-nz (any-eq-i64? h-codes 0))
+           (fb (bj/obj-bool row "has_file_backed_weights" nil))
+           (pm-cov-ok (if (and (not (bj/obj-null? iv "newly_resident_weight_pages"))
+                               (not (bj/obj-null? row "pagemap_covered_bytes")))
+                        (match (bj/obj-u64 row "pagemap_covered_bytes")
+                          ((res/Err _) nil)
+                          ((res/Ok cov)
+                           (match (bj/obj-u64 row "unique_weight_bytes")
+                             ((res/Err _) nil)
+                             ((res/Ok wu) (>= cov wu)))))
+                        t)))
+      (cond
+        ((or (not ov-ok) has-inv (not pm-cov-ok)) "invalid")
+        ((and (apple-os? os) (match (check-apple-vm-rev iv r) ((res/Err _) t) ((res/Ok _) nil))) "invalid")
+        (has-nz "contaminated")
+        ((not fb) "clean")
+        ((apple-os? os)
+         (match (get-rep-ints iv "faults" r nil)
+           ((res/Err _) "invalid")
+           ((res/Ok flts)
+            (match (get-rep-ints iv "page_ins" r nil)
+              ((res/Err _) "invalid")
+              ((res/Ok pins) (check-apple-soft flts pins))))))
+        (t (check-linux-soft row iv r matched-res)))))
+
+  ;; True if target occurs in xs.
+  (def- any-eq-i64? ((xs (list i64)) (target i64)) -> bool
+    (cond ((null xs) nil) ((fx= (car xs) target) t) (t (any-eq-i64? (cdr xs) target))))
+
+  ;; Screen warm timing interval(s) for one arm (checks bridge + decode for decode); returns ("clean"|"contaminated"|"invalid" . paging_measured).
+  (def screen-warm-timing-arm ((row bj/JObjMap) (metric str) (r i64) (matched-res bool)) -> (pair str bool)
+    (let* ((dev (match (bj/obj-obj row "device") ((res/Some m) m) ((res/None) (map))))
+           (os (bj/obj-str dev "os" ""))
+           (kind (bj/obj-str row "kind" "native")))
+      (cond
+        ((cold-ttft-metric? metric) (cons "clean" t))
+        ((match (check-weight-backing-consistency row) ((res/Err _) t) ((res/Ok _) nil)) (cons "invalid" nil))
+        (t (match (bj/obj-obj row "timed_faults")
+             ((res/None) (cons "invalid" nil))
+             ((res/Some tf)
+              (let ((pm (bj/obj-bool tf "paging_measured" t)))
+                (if (and (equal kind "browser") (android-os? os) (not pm) matched-res)
+                  (cons "clean" nil)
+                  (let* ((iv-key (if (equal metric "whisper_decode_per_token") "whisper_decode" metric))
+                         (s1 (match (bj/obj-obj tf iv-key)
+                               ((res/None) "invalid")
+                               ((res/Some iv) (screen-warm-interval row iv r os matched-res))))
+                         (s2 (if (equal metric "decode")
+                               (match (bj/obj-obj tf "bridge")
+                                 ((res/None) "invalid")
+                                 ((res/Some bv) (screen-warm-interval row bv r os matched-res)))
+                               "clean")))
+                    (cond
+                      ((or (equal s1 "invalid") (equal s2 "invalid")) (cons "invalid" pm))
+                      ((or (equal s1 "contaminated") (equal s2 "contaminated")) (cons "contaminated" pm))
+                      (t (cons "clean" pm))))))))))))
+
+  ;; Check strict element-wise greater-than a[i] > b[i] on equal-length integer lists.
+  (def- all-gt-ints? ((a (list int)) (b (list int))) -> bool
+    (cond
+      ((and (null a) (null b)) t)
+      ((or (null a) (null b)) nil)
+      ((> (car a) (car b)) (all-gt-ints? (cdr a) (cdr b)))
+      (t nil)))
+
+  ;; Check strict element-wise less-than a[i] < b[i] on equal-length integer lists.
+  (def- all-lt-ints? ((a (list int)) (b (list int))) -> bool
+    (all-gt-ints? b a))
+
+  ;; Check Apple transient compression telemetry on dedicated memory trials.
+  (def- check-apple-compression ((row bj/JObjMap) (whole bj/JObjMap) (r i64) (os str)) -> (res/Result bool str)
+    (if (not (apple-os? os))
+      (res/Ok t)
+      (match (check-apple-vm-rev whole r)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (let ((src (bj/obj-str row "apple_compression_screen_source" "none")))
+           (cond
+             ((not (fx= (arr-all-zero-int whole "compressed_bytes_delta" r t) 1))
+              (res/Err "memory(apple): compressed_bytes_delta != 0"))
+             ((not (fx= (arr-all-zero-int whole "decompressions" r nil) 1))
+              (res/Err "memory(apple): decompressions != 0"))
+             ((not (fx= (arr-all-zero-int whole "ledger_swapins" r nil) 1))
+              (res/Err "memory(apple): ledger_swapins != 0"))
+             ((equal src "task-compressed-lifetime")
+              (if (and (not (bj/obj-null? whole "task_compressed_lifetime_delta_bytes"))
+                       (fx= (arr-all-zero-int whole "task_compressed_lifetime_delta_bytes" r nil) 1))
+                (res/Ok t)
+                (res/Err "memory(apple): task_compressed_lifetime_delta_bytes missing or > 0")))
+             ((equal src "host-compressions")
+              (if (and (not (bj/obj-null? whole "host_compressions_delta"))
+                       (fx= (arr-all-zero-int whole "host_compressions_delta" r nil) 1))
+                (res/Ok t)
+                (res/Err "memory(apple): host_compressions_delta missing or > 0")))
+             (t (res/Err "memory(apple): apple_compression_screen_source == none fails closed"))))))))
+
+  ;; Check two-part post-open eviction & endpoint-VMA audit (Section 3.3).
+  (def- check-post-open-eviction ((row bj/JObjMap) (po bj/JObjMap) (metric str) (is-ampk bool) (r i64))
+    -> (res/Result bool str)
+    (let ((wm (bj/obj-str row "weights_mode" ""))
+          (bk (bj/obj-str row "backend" ""))
+          (fb (bj/obj-bool row "has_file_backed_weights" nil)))
+      (if (equal wm "wasm-linear")
+        (res/Ok t)
+        (let ((h-ok (and (not (bj/obj-null? po "harness_evict_syscalls"))
+                         (fx= (arr-all-zero-int po "harness_evict_syscalls" r nil) 1)))
+              (vma-ok (match (bj/obj-bool-arr po "endpoint_vma_unchanged")
+                        ((res/Err _) nil)
+                        ((res/Ok bs) (and (fx= (len bs) r) (all-bool-eq? bs t))))))
+          (cond
+            ((not h-ok) (res/Err "memory: harness_evict_syscalls missing or > 0"))
+            (is-ampk
+             (let ((w-ok (and (not (bj/obj-null? po "ampk_weight_evict_syscalls"))
+                              (fx= (arr-all-zero-int po "ampk_weight_evict_syscalls" r nil) 1)))
+                   (alloc-ok (cond
+                               ((equal bk "cpu")
+                                (and (not (bj/obj-null? po "ampk_hot_alloc_events"))
+                                     (fx= (arr-all-zero-int po "ampk_hot_alloc_events" r nil) 1)))
+                               ((equal bk "metal")
+                                (and (equal (bj/obj-str po "ampk_hot_alloc_events" "") "n/a")
+                                     (match (bj/obj-u64-arr po "metal_framework_alloc_events")
+                                       ((res/Ok xs) (fx= (len xs) r))
+                                       ((res/Err _) nil))))
+                               (t t))))
+               (cond
+                 ((not w-ok) (res/Err "memory(ampk): ampk_weight_evict_syscalls missing or > 0"))
+                 ((not vma-ok) (res/Err "memory(ampk): endpoint_vma_unchanged missing or false"))
+                 ((not alloc-ok) (res/Err "memory(ampk): hot alloc events audit failed"))
+                 (t (res/Ok t)))))
+            (t (cond
+                 ((not (equal (bj/obj-str po "ampk_weight_evict_syscalls" "") "n/a"))
+                  (res/Err "memory(C): ampk_weight_evict_syscalls must be \"n/a\""))
+                 ((not (equal (bj/obj-str po "ampk_hot_alloc_events" "") "n/a"))
+                  (res/Err "memory(C): ampk_hot_alloc_events must be \"n/a\""))
+                 ((and (equal metric "rss_peak") fb (not vma-ok))
+                  (res/Err "memory(C MAP rss_peak): endpoint_vma_unchanged missing or false"))
+                 (t (res/Ok t)))))))))
+
+  ;; Verify private-copy cgroup-v2 per-repetition warmup & page-cache-probe invariants (Section 3.3).
+  (def- check-cgroup-reclaim-reps ((ev (list int)) (aw-pg (list int)) (bw (list int)) (aw (list int))
+                                   (pre (list int)) (need-bytes int) (need-pages int)) -> bool
+    (cond
+      ((null ev) t)
+      ((and (= (car ev) 0)
+            (= (car aw-pg) need-pages)
+            (>= (- (car aw) (car bw)) need-bytes)
+            (>= (car pre) (car aw)))
+       (check-cgroup-reclaim-reps (cdr ev) (cdr aw-pg) (cdr bw) (cdr aw) (cdr pre) need-bytes need-pages))
+      (t nil)))
+
+  ;; Verify Section 3.3 clause (c) OS file-reclaim cleanliness on mapped_model_during_trial == true rss_peak trials.
+  (def- check-mapped-reclaim ((row bj/JObjMap) (whole bj/JObjMap) (r i64) (os str)) -> (res/Result bool str)
+    (let ((rsrc (bj/obj-str row "reclaim_source" "none")))
+      (cond
+        ((apple-os? os) (res/Err "memory(apple MAP rss_peak): fail-closed in ampk-bench-v13"))
+        ((equal rsrc "proc-vmstat")
+         (if (and (not (bj/obj-null? whole "reclaim_pgsteal_delta"))
+                  (not (bj/obj-null? whole "reclaim_pgscan_delta"))
+                  (not (bj/obj-null? whole "reclaim_refault_file_delta"))
+                  (fx= (arr-all-zero-int whole "reclaim_pgsteal_delta" r nil) 1)
+                  (fx= (arr-all-zero-int whole "reclaim_pgscan_delta" r nil) 1)
+                  (fx= (arr-all-zero-int whole "reclaim_refault_file_delta" r nil) 1))
+           (res/Ok t)
+           (res/Err "memory(proc-vmstat): non-zero or missing file-reclaim deltas")))
+        ((equal rsrc "cgroup-v2")
+         (let* ((priv (bj/obj-bool row "private_model_copy_verified" nil))
+                (psrc (bj/obj-str row "page_cache_probe_source" "none"))
+                (probe-ok (or (and (equal psrc "cachestat") (bj/obj-bool row "cachestat_allowed" nil))
+                              (and (equal psrc "mincore") (bj/obj-bool row "mincore_eligible" nil))))
+                (fmod (match (bj/obj-u64 row "model_file_bytes") ((res/Ok v) v) ((res/Err _) 0)))
+                (pg (match (bj/obj-u64 row "page_size_bytes") ((res/Ok v) v) ((res/Err _) 4096)))
+                (need-b (bj/align-up-int fmod pg))
+                (need-p (bj/ceil-div-int fmod pg)))
+           (cond
+             ((not priv) (res/Err "memory(cgroup-v2): private_model_copy_verified != true"))
+             ((not probe-ok) (res/Err "memory(cgroup-v2): page_cache_probe_source not allowed/eligible"))
+             ((<= fmod 0) (res/Err "memory(cgroup-v2): invalid model_file_bytes"))
+             ((or (bj/obj-null? whole "reclaim_pgsteal_delta")
+                  (not (fx= (arr-all-zero-int whole "reclaim_pgsteal_delta" r nil) 1))
+                  (not (fx= (arr-all-zero-int whole "reclaim_pgscan_delta" r nil) 1))
+                  (not (fx= (arr-all-zero-int whole "reclaim_refault_file_delta" r nil) 1)))
+              (res/Err "memory(cgroup-v2): non-zero or missing reclaim deltas"))
+             (t (match (get-rep-ints row "model_pages_cached_after_evict_pages" r nil)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok ev)
+                   (match (get-rep-ints row "model_pages_cached_after_warm_pages" r nil)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok aw-pg)
+                      (match (get-rep-ints row "cgroup_file_bytes_before_warm_bytes" r nil)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok bw)
+                         (match (get-rep-ints row "cgroup_file_bytes_after_warm_bytes" r nil)
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok aw)
+                            (match (get-rep-ints row "cgroup_file_bytes_pre_bytes" r nil)
+                              ((res/Err e) (res/Err e))
+                              ((res/Ok pre)
+                               (if (check-cgroup-reclaim-reps ev aw-pg bw aw pre need-b need-p)
+                                 (res/Ok t)
+                                 (res/Err "memory(cgroup-v2): per-rep warm delta or cache verification failed"))))))))))))))))
+        (t (res/Err "memory(mapped rss_peak): reclaim_source == none fails closed")))))
+
+  ;; Validate counter-kind & peak > at_pre_open invariants for charged_peak or rss_peak (Section 3.5).
+  (def- check-memory-counter-kind ((row bj/JObjMap) (metric str) (r i64)) -> (res/Result bool str)
+    (cond
+      ((not (bj/obj-bool row "memory_complete" nil)) (res/Err "memory: memory_complete != true"))
+      ((equal metric "charged_peak")
+       (let ((ck (bj/obj-str row "charged_counter_kind" "")))
+         (if (not (or (equal ck "ri_interval_max_phys_footprint")
+                      (equal ck "ri_lifetime_max_phys_footprint")
+                      (equal ck "ledger_phys_footprint_peak")))
+           (res/Err (cat "memory: invalid charged_counter_kind " ck))
+           (match (bj/obj-u64-arr row "charged_peak_bytes")
+             ((res/Err e) (res/Err e))
+             ((res/Ok pks)
+              (match (bj/obj-u64-arr row "charged_peak_at_pre_open_bytes")
+                ((res/Err e) (res/Err e))
+                ((res/Ok pres)
+                 (cond
+                   ((or (not (fx= (len pks) r)) (not (fx= (len pres) r)) (not (all-gt-ints? pks pres)))
+                    (res/Err "memory: charged_peak_bytes[i] <= charged_peak_at_pre_open_bytes[i]"))
+                   ((equal ck "ri_interval_max_phys_footprint")
+                    (match (bj/obj-bool-arr row "charged_counter_reset_ok")
+                      ((res/Err _) (res/Err "memory: missing charged_counter_reset_ok"))
+                      ((res/Ok roks)
+                       (match (bj/obj-u64-arr row "charged_counter_reset_ts_ns")
+                         ((res/Err _) (res/Err "memory: missing charged_counter_reset_ts_ns"))
+                         ((res/Ok rts)
+                          (match (bj/obj-u64-arr row "pre_open_ts_ns")
+                            ((res/Err _) (res/Err "memory: missing pre_open_ts_ns"))
+                            ((res/Ok pts)
+                             (if (and (fx= (len roks) r) (all-bool-eq? roks t)
+                                      (fx= (len rts) r) (fx= (len pts) r) (all-lt-ints? rts pts))
+                               (res/Ok t)
+                               (res/Err "memory: interval reset_ok false or reset_ts_ns >= pre_open_ts_ns")))))))))
+                   (t (res/Ok t))))))))))
+      (t (let ((rk (bj/obj-str row "rss_counter_kind" ""))
+               (kind (bj/obj-str row "kind" "native"))
+               (bscope (bj/obj-str row "browser_process_scope" "n/a")))
+           (cond
+             ((not (or (equal rk "vmhwm") (equal rk "ru_maxrss")))
+              (res/Err (cat "memory: invalid rss_counter_kind " rk)))
+             ((and (equal kind "browser") (not (equal bscope "single-shared-process"))
+                   (not (bj/obj-bool row "simultaneous_rss_hwm" nil)))
+              (res/Err "memory: split-process browser lacks simultaneous resident HWM"))
+             (t (match (bj/obj-u64-arr row "rss_peak_bytes")
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok pks)
+                   (match (bj/obj-u64-arr row "rss_hwm_at_pre_open_bytes")
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok pres)
+                      (if (and (fx= (len pks) r) (fx= (len pres) r) (all-gt-ints? pks pres))
+                        (res/Ok t)
+                        (res/Err "memory: rss_peak_bytes[i] <= rss_hwm_at_pre_open_bytes[i]"))))))))))))
+
+  ;; Full Section 3.3 dedicated memory peak trial screen (strict BOTH-arms-clean) for one arm.
+  (def screen-memory-arm ((row bj/JObjMap) (metric str) (is-ampk bool) (r i64)) -> (res/Result bool str)
+    (match (check-weight-backing-consistency row)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _)
+       (match (check-memory-counter-kind row metric r)
+         ((res/Err e) (res/Err e))
+         ((res/Ok _)
+          (match (bj/obj-obj row "timed_faults")
+            ((res/None) (res/Err "memory: missing timed_faults"))
+            ((res/Some tf)
+             (match (bj/obj-obj tf "memory")
+               ((res/None) (res/Err "memory: missing timed_faults.memory"))
+               ((res/Some mem)
+                (match (bj/obj-obj mem "whole")
+                  ((res/None) (res/Err "memory: missing timed_faults.memory.whole"))
+                  ((res/Some whole)
+                   (match (bj/obj-obj mem "post_open")
+                     ((res/None) (res/Err "memory: missing timed_faults.memory.post_open"))
+                     ((res/Some po)
+                      (let* ((pfp (match (bj/obj-obj mem "post_first_pass") ((res/Some m) m) ((res/None) (map))))
+                             (dev (match (bj/obj-obj row "device") ((res/Some m) m) ((res/None) (map))))
+                             (os (bj/obj-str dev "os" ""))
+                             (mm (bj/obj-bool row "mapped_model_during_trial" t))
+                             (fb (bj/obj-bool row "has_file_backed_weights" nil))
+                             (ov-ok (match (bj/obj-bool-arr whole "counter_overflow")
+                                      ((res/Err _) nil)
+                                      ((res/Ok bs) (and (fx= (len bs) r) (all-bool-eq? bs nil))))))
+                        (cond
+                          ((not ov-ok) (res/Err "memory: counter_overflow missing or true"))
+                          ((not (fx= (arr-all-zero-int whole "swap_bytes_delta" r t) 1))
+                           (res/Err "memory: swap_bytes_delta != 0"))
+                          (t (match (check-apple-compression row whole r os)
+                               ((res/Err e) (res/Err e))
+                               ((res/Ok _)
+                                (match (check-post-open-eviction row po metric is-ampk r)
+                                  ((res/Err e) (res/Err e))
+                                  ((res/Ok _)
+                                   (if (equal metric "charged_peak")
+                                     (res/Ok t)
+                                     (check-rss-branches row whole pfp os mm fb r))))))))))))))))))))))
+
+  ;; Evaluate Section 3.3 rss_peak clauses (mapped_model_during_trial false vs true, incl. Android pagemap substitution).
+  (def- check-rss-branches ((row bj/JObjMap) (whole bj/JObjMap) (pfp bj/JObjMap) (os str)
+                            (mm bool) (fb bool) (r i64)) -> (res/Result bool str)
+    (cond
+      ((or (not (fx= (arr-all-zero-int whole "swap_ins" r nil) 1))
+           (not (fx= (arr-all-zero-int whole "major" r nil) 1)))
+       (res/Err "memory(rss_peak): swap_ins or major > 0"))
+      ((not mm)
+       (if (and (fx= (arr-all-zero-int pfp "evicted_weight_pages" r nil) 1)
+                (fx= (arr-all-zero-int pfp "newly_resident_weight_pages" r nil) 1))
+         (res/Ok t)
+         (res/Err "memory(unmapped rss_peak): post_first_pass pagemap transitions > 0")))
+      (t (cond
+           ((not (fx= (arr-all-zero-int whole "page_ins" r nil) 1))
+            (res/Err "memory(mapped rss_peak): page_ins > 0"))
+           ((and fb (not (android-os? os)) (bj/str-starts-with os "linux")
+                 (or (bj/obj-null? pfp "evicted_weight_pages")
+                     (not (fx= (arr-all-zero-int pfp "evicted_weight_pages" r nil) 1))))
+            (res/Err "memory(linux MAP rss_peak): missing or non-zero evicted_weight_pages"))
+           ;; Android SELinux-blocked pagemap (both null): clause (c) readable proc-vmstat substitutes explicitly!
+           ((and fb (android-os? os) (not (bj/obj-null? pfp "evicted_weight_pages"))
+                 (not (fx= (arr-all-zero-int pfp "evicted_weight_pages" r nil) 1)))
+            (res/Err "memory(android MAP rss_peak): evicted_weight_pages > 0"))
+           (t (check-mapped-reclaim row whole r os))))))
+
+  ;; ---- Section 3.4 Shader-Cache & R1 Residue Verification ----
+
+  ;; Exact identity fields that must match between measured row and every shader calibration/prime run.
+  (def- calib-id-fields () -> (list str)
+    (list "arm" "version" "build_flags" "engine_sha256" "artifact_sha256" "runtime_params_sha256"
+          "backend" "metal_profile" "delegate" "delegate_compute_units" "delegate_exec_scope"
+          "fallback" "threads" "affinity_effective" "qos_class" "placement" "weights_mode" "repack"
+          "kv_type" "kv_capacity_tokens" "prompt_tokens" "gen_tokens" "prefill_chunk" "flash_attn"))
+
+  ;; Check all identity fields match between measured row and a calibration/prime run record.
+  (def- calib-id-match? ((row bj/JObjMap) (cr bj/JObjMap) (ks (list str))) -> bool
+    (cond
+      ((null ks) t)
+      ((bj/jcs-equal? (bj/obj-get row (car ks)) (bj/obj-get cr (car ks)))
+       (calib-id-match? row cr (cdr ks)))
+      (t nil)))
+
+  ;; True iff intervals [s1, e1] and [s2, e2] are strictly disjoint (e1 < s2 or e2 < s1).
+  (def- iv-disjoint? ((a (pair int int)) (b (pair int int))) -> bool
+    (or (< (cdr a) (car b)) (< (cdr b) (car a))))
+
+  ;; Check interval x is strictly disjoint from all intervals in ys.
+  (def- iv-disjoint-from-all? ((x (pair int int)) (ys (list (pair int int)))) -> bool
+    (cond ((null ys) t) ((iv-disjoint? x (car ys)) (iv-disjoint-from-all? x (cdr ys))) (t nil)))
+
+  ;; Check all intervals in xs are pairwise disjoint (and each has start < end).
+  (def- pairwise-disjoint? ((xs (list (pair int int)))) -> bool
+    (cond
+      ((null xs) t)
+      ((not (< (car (car xs)) (cdr (car xs)))) nil)
+      ((iv-disjoint-from-all? (car xs) (cdr xs)) (pairwise-disjoint? (cdr xs)))
+      (t nil)))
+
+  ;; Build measured repetition interval list and verify strict monotonicity start[i] < end[i] < start[i+1].
+  (def- build-rep-ivs ((ss (list int)) (es (list int)) (prev-end int) (first bool) (acc (list (pair int int))))
+    -> (res/Result (list (pair int int)) str)
+    (cond
+      ((and (null ss) (null es)) (res/Ok (reverse acc)))
+      ((or (null ss) (null es)) (res/Err "shader: timestamp array length mismatch"))
+      ((not (< (car ss) (car es))) (res/Err "shader: start_ts_ns >= end_ts_ns"))
+      ((and (not first) (not (< prev-end (car ss)))) (res/Err "shader: repetitions overlap or out of order"))
+      (t (build-rep-ivs (cdr ss) (cdr es) (car es) nil (cons (cons (car ss) (car es)) acc)))))
+
+  ;; Verify one calibration run array (role is "empty" or "warm"), returning (intervals . build_ms list).
+  (def- check-calib-runs ((row bj/JObjMap) (arr bj/JArrVec) (role str) (i i64) (n i64)
+                          (ivs (list (pair int int))) (bms (list f64)))
+    -> (res/Result (pair (list (pair int int)) (list f64)) str)
+    (if (fx>= i n)
+      (res/Ok (cons (reverse ivs) (reverse bms)))
+      (match (at arr i)
+        ((bj/JObj cr)
+         (let* ((dev-r (match (bj/obj-obj row "device") ((res/Some m) m) ((res/None) (map))))
+                (dev-c (match (bj/obj-obj cr "device") ((res/Some m) m) ((res/None) (map))))
+                (py-ok (or (not (python-arm? (bj/obj-str row "arm" ""))) (bj/obj-bool cr "engine_manifest_verified" nil)))
+                (id-ok (and (bj/jcs-equal? (bj/JObj dev-r) (bj/JObj dev-c))
+                            (equal (bj/obj-str dev-r "os_build" "") (bj/obj-str cr "os_build" ""))
+                            (calib-id-match? row cr (calib-id-fields))
+                            py-ok))
+                (role-ok (if (equal role "empty")
+                           (and (not (equal (bj/obj-str cr "cache_reset_method" "n/a") "n/a"))
+                                (bj/obj-bool cr "reset_exec_ok" nil)
+                                (bj/obj-bool cr "all_keys_miss_verified" nil)
+                                (or (bj/obj-null? cr "cache_dir_empty_pre") (bj/obj-bool cr "cache_dir_empty_pre" nil))
+                                (or (bj/obj-null? cr "cache_dir_populated_post") (bj/obj-bool cr "cache_dir_populated_post" nil)))
+                           (and (bj/obj-bool cr "all_keys_hit_verified" nil)
+                                (or (bj/obj-null? cr "cache_dir_populated_pre") (bj/obj-bool cr "cache_dir_populated_pre" nil))))))
+           (cond
+             ((not id-ok) (res/Err (cat "shader(" role "_calib): identity/manifest mismatch")))
+             ((not role-ok) (res/Err (cat "shader(" role "_calib): role predicate failed")))
+             (t (match (bj/obj-u64 cr "start_ts_ns")
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok st)
+                   (match (bj/obj-u64 cr "end_ts_ns")
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok en)
+                      (match (bj/obj-f64-opt cr "build_ms")
+                        ((res/None) (res/Err "shader: calib missing build_ms"))
+                        ((res/Some bm)
+                         (if (not (< st en))
+                           (res/Err "shader: calib start_ts_ns >= end_ts_ns")
+                           (check-calib-runs row arr role (fx+ i 1) n (cons (cons st en) ivs) (cons bm bms)))))))))))))
+        (_ (res/Err "shader: calibration run must be object")))))
+
+  ;; Minimum start_ts_ns across non-empty interval list.
+  (def- min-iv-start ((xs (list (pair int int))) (cur int)) -> int
+    (if (null xs) cur (min-iv-start (cdr xs) (if (< (car (car xs)) cur) (car (car xs)) cur))))
+
+  ;; Maximum end_ts_ns across non-empty interval list.
+  (def- max-iv-end ((xs (list (pair int int))) (cur int)) -> int
+    (if (null xs) cur (max-iv-end (cdr xs) (if (> (cdr (car xs)) cur) (cdr (car xs)) cur))))
+
+  ;; Verify all build_ms[i] satisfy empty-verified gap vs warm_median_ms.
+  (def- all-empty-bms? ((xs (list f64)) (wmed f64)) -> bool
+    (cond
+      ((null xs) t)
+      ((and (bj/f64-ge? (car xs) (f64* 3.0 wmed)) (bj/f64-ge? (f64- (car xs) wmed) 5.0))
+       (all-empty-bms? (cdr xs) wmed))
+      (t nil)))
+
+  ;; Verify all build_ms[i] satisfy warm-verified ceiling <= 2 * warm_median_ms + 2.0.
+  (def- all-warm-bms? ((xs (list f64)) (wmed f64)) -> bool
+    (cond
+      ((null xs) t)
+      ((bj/f64-le? (car xs) (f64+ (f64* 2.0 wmed) 2.0)) (all-warm-bms? (cdr xs) wmed))
+      (t nil)))
+
+  ;; Optional bool[R] cache-dir array check: passes if null, else requires length R and all elements equal want.
+  (def- opt-bool-arr-eq? ((m bj/JObjMap) (k str) (r i64) (want bool)) -> bool
+    (if (bj/obj-null? m k)
+      t
+      (match (bj/obj-bool-arr m k)
+        ((res/Err _) nil)
+        ((res/Ok bs) (and (fx= (len bs) r) (all-bool-eq? bs want))))))
+
+  ;; Verify Section 3.4 shader-cache evidence for empty-verified or warm-verified cold TTFT rows.
+  (def verify-shader-cache ((row bj/JObjMap) (want-state str) (r i64)) -> (res/Result str str)
+    (let ((st (bj/obj-str row "shader_cache_state" "")))
+      (cond
+        ((equal st "n/a") (res/Ok "n/a"))
+        ((or (equal st "process-cold-unknown") (equal st "primed-hit-unverified"))
+         (res/Err (cat "shader: opaque cache state " st)))
+        ((not (equal st want-state)) (res/Err (cat "shader: state " st " != required " want-state)))
+        (t (match (bj/obj-obj row "shader_cache_evidence")
+             ((res/None) (res/Err "shader: missing shader_cache_evidence"))
+             ((res/Some ev)
+              (match (bj/obj-u64-arr ev "run_start_timestamps_ns")
+                ((res/Err e) (res/Err e))
+                ((res/Ok rsts)
+                 (match (bj/obj-u64-arr ev "run_end_timestamps_ns")
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok rets)
+                    (match (bj/obj-f64-arr ev "build_ms")
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok bms)
+                       (if (or (not (fx= (len rsts) r)) (not (fx= (len rets) r)) (not (fx= (len bms) r)))
+                         (res/Err "shader: evidence array length != R")
+                         (match (build-rep-ivs rsts rets 0 t nil)
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok rep-ivs)
+                            (if (equal want-state "empty-verified")
+                              (verify-shader-empty row ev rep-ivs bms r)
+                              (verify-shader-warm row ev rep-ivs bms r)))))))))))))))))
+
+  ;; Verify empty-verified evidence (warmup==0, reset_exec_ok, miss_verified, warm_calib_runs >= 3 after reps).
+  (def- verify-shader-empty ((row bj/JObjMap) (ev bj/JObjMap) (rep-ivs (list (pair int int))) (bms (list f64)) (r i64))
+    -> (res/Result str str)
+    (let ((rst-ok (match (bj/obj-bool-arr ev "reset_exec_ok")
+                    ((res/Err _) nil)
+                    ((res/Ok bs) (and (fx= (len bs) r) (all-bool-eq? bs t)))))
+          (miss-ok (match (bj/obj-bool-arr ev "all_keys_miss_verified")
+                     ((res/Err _) nil)
+                     ((res/Ok bs) (and (fx= (len bs) r) (all-bool-eq? bs t))))))
+      (cond
+        ((not (= (bj/obj-int ev "warmup_runs_executed" -1) 0)) (res/Err "shader(empty): warmup_runs_executed != 0"))
+        ((equal (bj/obj-str ev "cache_reset_method" "n/a") "n/a") (res/Err "shader(empty): cache_reset_method == n/a"))
+        ((not rst-ok) (res/Err "shader(empty): reset_exec_ok missing or false"))
+        ((not miss-ok) (res/Err "shader(empty): all_keys_miss_verified missing or false"))
+        ((not (opt-bool-arr-eq? ev "cache_dir_empty_pre" r t)) (res/Err "shader(empty): cache_dir_empty_pre false"))
+        ((not (opt-bool-arr-eq? ev "cache_dir_populated_post" r t)) (res/Err "shader(empty): cache_dir_populated_post false"))
+        (t (match (bj/obj-arr ev "warm_calib_runs")
+             ((res/None) (res/Err "shader(empty): missing warm_calib_runs"))
+             ((res/Some wc)
+              (if (fx< (len wc) 3)
+                (res/Err "shader(empty): require >= 3 warm_calib_runs")
+                (match (check-calib-runs row wc "warm" 0 (len wc) nil nil)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok wpair)
+                   (let* ((wivs (car wpair))
+                          (wbms (cdr wpair))
+                          (wmed (bj/median-f64-list wbms))
+                          (max-rep (max-iv-end rep-ivs (cdr (car rep-ivs))))
+                          (min-wc (min-iv-start wivs (car (car wivs)))))
+                     (cond
+                       ((not (pairwise-disjoint? (append rep-ivs wivs)))
+                        (res/Err "shader(empty): calibration/measured intervals overlap"))
+                       ((not (> min-wc max-rep))
+                        (res/Err "shader(empty): warm_calib_runs must run strictly after empty repetitions"))
+                       ((not (all-empty-bms? bms wmed))
+                        (res/Err "shader(empty): build_ms failed >= 3x warm_med and +5ms separation"))
+                       (t (res/Ok "empty-verified")))))))))))))
+
+  ;; Verify warm-verified evidence (prime run before reps, hit_verified, >= 3 warm & empty calib runs with chronology).
+  (def- verify-shader-warm ((row bj/JObjMap) (ev bj/JObjMap) (rep-ivs (list (pair int int))) (bms (list f64)) (r i64))
+    -> (res/Result str str)
+    (let ((hit-ok (match (bj/obj-bool-arr ev "all_keys_hit_verified")
+                    ((res/Err _) nil)
+                    ((res/Ok bs) (and (fx= (len bs) r) (all-bool-eq? bs t))))))
+      (cond
+        ((fx= (len (bj/obj-str ev "prime_run_row_id" "")) 0) (res/Err "shader(warm): missing prime_run_row_id"))
+        ((not hit-ok) (res/Err "shader(warm): all_keys_hit_verified missing or false"))
+        ((not (opt-bool-arr-eq? ev "cache_dir_populated_pre" r t)) (res/Err "shader(warm): cache_dir_populated_pre false"))
+        (t (match (bj/obj-u64 ev "prime_run_start_ts_ns")
+             ((res/Err e) (res/Err e))
+             ((res/Ok pst)
+              (match (bj/obj-u64 ev "prime_run_end_ts_ns")
+                ((res/Err e) (res/Err e))
+                ((res/Ok pen)
+                 (let ((prime-ok (match (bj/obj-obj ev "prime_run_record")
+                                   ((res/None) t)
+                                   ((res/Some pr) (and (calib-id-match? row pr (calib-id-fields))
+                                                       (or (not (python-arm? (bj/obj-str row "arm" "")))
+                                                           (bj/obj-bool pr "engine_manifest_verified" nil)))))))
+                   (cond
+                     ((not prime-ok) (res/Err "shader(warm): prime_run_record identity/manifest mismatch"))
+                     ((not (and (< pst pen) (< pen (min-iv-start rep-ivs (car (car rep-ivs))))))
+                      (res/Err "shader(warm): prime run must finish strictly before warm repetitions"))
+                     (t (verify-shader-warm-calibs row ev rep-ivs bms (cons pst pen)))))))))))))
+
+  ;; Verify warm_calib_runs[] and empty_calib_runs[] chronology, disjointness, and median separation for warm-verified.
+  (def- verify-shader-warm-calibs ((row bj/JObjMap) (ev bj/JObjMap) (rep-ivs (list (pair int int)))
+                                   (bms (list f64)) (prime-iv (pair int int))) -> (res/Result str str)
+    (match (bj/obj-arr ev "warm_calib_runs")
+      ((res/None) (res/Err "shader(warm): missing warm_calib_runs"))
+      ((res/Some wc)
+       (match (bj/obj-arr ev "empty_calib_runs")
+         ((res/None) (res/Err "shader(warm): missing empty_calib_runs"))
+         ((res/Some ec)
+          (if (or (fx< (len wc) 3) (fx< (len ec) 3))
+            (res/Err "shader(warm): require >= 3 warm and >= 3 empty calibration runs")
+            (match (check-calib-runs row wc "warm" 0 (len wc) nil nil)
+              ((res/Err e) (res/Err e))
+              ((res/Ok wpair)
+               (match (check-calib-runs row ec "empty" 0 (len ec) nil nil)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok epair)
+                  (let* ((wivs (car wpair)) (wbms (cdr wpair))
+                         (eivs (car epair)) (ebms (cdr epair))
+                         (wmed (bj/median-f64-list wbms))
+                         (emed (bj/median-f64-list ebms))
+                         (all-ivs (cons prime-iv (append rep-ivs (append wivs eivs))))
+                         (max-rep (max-iv-end rep-ivs (cdr (car rep-ivs))))
+                         (min-wc (min-iv-start wivs (car (car wivs))))
+                         (max-ec (max-iv-end eivs (cdr (car eivs))))
+                         (min-ec (min-iv-start eivs (car (car eivs))))
+                         (ec-chron (or (< max-ec (car prime-iv)) (> min-ec max-rep))))
+                    (cond
+                      ((not (pairwise-disjoint? all-ivs)) (res/Err "shader(warm): calibration/prime/rep intervals overlap"))
+                      ((not (> min-wc (cdr prime-iv))) (res/Err "shader(warm): warm_calib must start after prime run"))
+                      ((not ec-chron) (res/Err "shader(warm): empty_calib must be all-before prime OR all-after measured reps"))
+                      ((not (and (bj/f64-ge? emed (f64* 3.0 wmed)) (bj/f64-ge? (f64- emed wmed) 5.0)))
+                       (res/Err "shader(warm): empty_median_ms failed >= 3x warm_med + 5ms separation"))
+                      ((not (all-warm-bms? bms wmed))
+                       (res/Err "shader(warm): build_ms[i] exceeded 2*warm_med + 2ms"))
+                      (t (res/Ok "warm-verified"))))))))))))))
+
+  ;; Verify provenance-verified signed-delta R1 calibration samples (r1_empty_samples or r1_warm_samples).
+  (def verify-r1-calibration ((row bj/JObjMap) (which str)) -> (res/Result int str)
+    (let* ((arr-key (if (equal which "empty") "r1_empty_samples" "r1_warm_samples"))
+           (want-st (if (equal which "empty") "empty-verified" "warm-verified"))
+           (gate-id (bj/obj-str row "gate_run_id" ""))
+           (gst-r (bj/obj-u64 row "gate_start_ts_ns"))
+           (gen-r (bj/obj-u64 row "gate_end_ts_ns")))
+      (match gst-r
+        ((res/Err e) (res/Err (cat "r1: " e)))
+        ((res/Ok gst)
+         (match gen-r
+           ((res/Err e) (res/Err (cat "r1: " e)))
+           ((res/Ok gen)
+            (match (bj/obj-arr row arr-key)
+              ((res/None) (res/Err (cat "r1: missing " arr-key)))
+              ((res/Some arr)
+               (if (fx< (len arr) 5)
+                 (res/Err "r1: require >= 5 distinct calibration samples")
+                 (scan-r1-samples row arr want-st gate-id (cons gst gen) (equal which "empty")
+                                  0 (len arr) (map) nil nil))))))))))
+
+  ;; Scan R1 calibration records verifying unique run_id, identity, disjointness from gate, chronology, and signed deltas.
+  (def- scan-r1-samples ((row bj/JObjMap) (arr bj/JArrVec) (want-st str) (gate-id str) (gate-iv (pair int int))
+                         (cold-p bool) (i i64) (n i64) (seen (map str bool))
+                         (ivs (list (pair int int))) (deltas (list int))) -> (res/Result int str)
+    (if (fx>= i n)
+      (if (pairwise-disjoint? ivs)
+        (res/Ok (bj/median-int-list deltas))
+        (res/Err "r1: calibration sample intervals overlap"))
+      (match (at arr i)
+        ((bj/JObj s)
+         (let* ((rid (bj/obj-str s "run_id" ""))
+                (st-s (bj/obj-str s "shader_cache_state" ""))
+                (py-ok (or (not (python-arm? (bj/obj-str row "arm" ""))) (bj/obj-bool s "engine_manifest_verified" nil)))
+                (id-ok (and (equal (bj/obj-str s "engine_sha256" "") (bj/obj-str row "engine_sha256" ""))
+                            (equal (bj/obj-str s "runtime_params_sha256" "") (bj/obj-str row "runtime_params_sha256" ""))
+                            (equal (bj/obj-str s "artifact_sha256" "") (bj/obj-str row "artifact_sha256" ""))
+                            (equal (bj/obj-str s "backend" "") (bj/obj-str row "backend" ""))
+                            (or (equal st-s "n/a") (equal st-s want-st))
+                            py-ok)))
+           (cond
+             ((or (fx= (len rid) 0) (has seen rid)) (res/Err "r1: missing or duplicate calibration run_id"))
+             ((equal rid gate-id) (res/Err "r1: gate_run_id injected into calibration samples"))
+             ((not id-ok) (res/Err "r1: calibration sample config/manifest/cache_state mismatch"))
+             (t (match (bj/obj-u64 s "start_ts_ns")
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok st)
+                   (match (bj/obj-u64 s "end_ts_ns")
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok en)
+                      (match (bj/obj-u64 s "pre_open_bytes")
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok preb)
+                         (match (bj/obj-u64 s "post_close_bytes")
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok postb)
+                            (let ((iv (cons st en)))
+                              (cond
+                                ((not (< st en)) (res/Err "r1: sample start_ts_ns >= end_ts_ns"))
+                                ((not (iv-disjoint? iv gate-iv)) (res/Err "r1: sample overlaps gate interval"))
+                                ((and cold-p (not (< en (car gate-iv))))
+                                 (res/Err "r1(empty): cold calibration must precede gate_start_ts_ns"))
+                                (t (scan-r1-samples row arr want-st gate-id gate-iv cold-p (fx+ i 1) n
+                                                    (put seen rid t) (cons iv ivs)
+                                                    (cons (- postb preb) deltas)))))))))))))))))
+        (_ (res/Err "r1: sample must be object")))))
+
+  ;; ---- Section 3.5 Exact Order-Statistic Band & Steps 0..3 Verdict Precedence ----
+
+  ;; Compute exact integer 2^r via repeated doubling.
+  (def- pow2-int ((r i64) (acc int)) -> int
+    (if (fx<= r 0) acc (pow2-int (fx- r 1) (* acc 2))))
+
+  ;; Find largest k >= 1 such that 2 * sum_{j=0}^{k-1} C(r, j) * 100 <= 5 * 2^r using exact integer recurrence.
+  (def- osk-loop ((r i64) (j i64) (c int) (sum int) (lim int) (best i64)) -> i64
+    (let* ((s2 (+ sum c))
+           (ok (<= (* (* 2 s2) 100) lim)))
+      (if (or (not ok) (fx>= (fx+ j 1) (fxshr r 1)))
+        (if ok (fx+ j 1) best)
+        (let ((next-c (/ (* c (- r j)) (+ j 1))))
+          (osk-loop r (fx+ j 1) next-c s2 lim (fx+ j 1))))))
+
+  ;; Exact finite-sample order-statistic rank k for R pairs (R=10->2, 12->3, 14->3, 16->4).
+  (def order-stat-k ((r i64)) -> i64
+    (if (fx< r 6) 1 (osk-loop r 0 1 0 (* 5 (pow2-int r 1)) 1)))
+
+  ;; True iff pair_order strictly alternates "AC", "CA", "AC", ... across even R.
+  (def- pair-order-valid? ((po (list str)) (i i64)) -> bool
+    (if (null po)
+      t
+      (let ((want (if (fx= (fxand i 1) 0) "AC" "CA")))
+        (if (equal (car po) want) (pair-order-valid? (cdr po) (fx+ i 1)) nil))))
+
+  ;; Take first n elements of an f64 list.
+  (def- take-f64 ((xs (list f64)) (n i64) (acc (list f64))) -> (list f64)
+    (if (or (fx<= n 0) (null xs)) (reverse acc) (take-f64 (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Drop first n elements of an f64 list.
+  (def- drop-f64 ((xs (list f64)) (n i64)) -> (list f64)
+    (if (or (fx<= n 0) (null xs)) xs (drop-f64 (cdr xs) (fx- n 1))))
+
+  ;; True when every value in xs is finite and > 0.
+  (def- all-pos-f64? ((xs (list f64))) -> bool
+    (cond ((null xs) t) ((and (bj/finite-f64? (car xs)) (f64> (car xs) 0.0)) (all-pos-f64? (cdr xs))) (t nil)))
+
+  ;; Replay symmetric session_drift check: max(m1 / m2, m2 / m1) <= 1.05 on first/second half medians.
+  (def- session-drift-clean? ((xs (list f64)) (r i64)) -> bool
+    (let* ((h (fxshr r 1))
+           (m1 (bj/median-f64-list (take-f64 xs h nil)))
+           (m2 (bj/median-f64-list (drop-f64 xs h)))
+           (r1 (f64/ m1 m2))
+           (r2 (f64/ m2 m1))
+           (mx (if (f64> r1 r2) r1 r2)))
+      (bj/f64-le? mx 1.05)))
+
+  ;; Compute displaced work and window length (ns) from one decode repetition record; returns (win_ns . disp_ns) or Err.
+  (def- decode-rep-work ((rep bj/JObjMap)) -> (res/Result (pair int int) str)
+    (match (bj/obj-obj rep "decode_window")
+      ((res/None) (res/Err "decode rep: missing decode_window"))
+      ((res/Some dw)
+       (match (bj/obj-u64 dw "start_ns")
+         ((res/Err e) (res/Err e))
+         ((res/Ok ws)
+          (match (bj/obj-u64 dw "end_ns")
+            ((res/Err e) (res/Err e))
+            ((res/Ok we)
+             (if (not (< ws we))
+               (res/Err "decode rep: decode_window start_ns >= end_ns")
+               (match (bj/obj-arr rep "generation_passes")
+                 ((res/None) (res/Err "decode rep: missing generation_passes"))
+                 ((res/Some gp)
+                  (match (sum-displaced-passes gp ws we 0 (len gp) 0)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok disp) (res/Ok (cons (- we ws) disp))))))))))))))
+
+  ;; Sum displaced work ns across generation_passes: inside window when not consumed there + outside window when consumed there.
+  (def- sum-displaced-passes ((gp bj/JArrVec) (ws int) (we int) (i i64) (n i64) (acc int)) -> (res/Result int str)
+    (if (fx>= i n)
+      (res/Ok acc)
+      (match (at gp i)
+        ((bj/JObj p)
+         (match (bj/obj-u64 p "start_ns")
+           ((res/Err e) (res/Err e))
+           ((res/Ok ps)
+            (match (bj/obj-u64 p "end_ns")
+              ((res/Err e) (res/Err e))
+              ((res/Ok pe)
+               (if (< pe ps)
+                 (res/Err "decode pass: end_ns < start_ns")
+                 (let* ((cons-in (bj/obj-str p "consumed_in" ""))
+                        (ov-s (if (> ps ws) ps ws))
+                        (ov-e (if (< pe we) pe we))
+                        (in-win (if (> ov-e ov-s) (- ov-e ov-s) 0))
+                        (tot (- pe ps))
+                        (disp (if (equal cons-in "decode") (- tot in-win) in-win)))
+                   (sum-displaced-passes gp ws we (fx+ i 1) n (+ acc disp)))))))))
+        (_ (res/Err "decode pass: element must be object")))))
+
+  ;; Extract decode (win_ns . disp_ns) for all R repetitions and verify decode_uncertainty <= 0.05 on every rep.
+  (def- extract-decode-reps ((row bj/JObjMap) (r i64)) -> (res/Result (list (pair f64 f64)) str)
+    (if (not (equal (bj/obj-str row "timing_class" "") "equal-work"))
+      (res/Err "decode: timing_class != equal-work")
+      (match (bj/obj-arr row "repetitions")
+        ((res/None) (res/Err "decode: missing repetitions"))
+        ((res/Some reps)
+         (if (not (fx= (len reps) r))
+           (res/Err "decode: repetitions length != R")
+           (extract-dec-loop reps 0 r nil))))))
+
+  ;; Loop over decode repetitions verifying uncertainty <= 0.05 and returning (win_ns_f64 . disp_ns_f64) list.
+  (def- extract-dec-loop ((reps bj/JArrVec) (i i64) (n i64) (acc (list (pair f64 f64))))
+    -> (res/Result (list (pair f64 f64)) str)
+    (if (fx>= i n)
+      (res/Ok (reverse acc))
+      (match (at reps i)
+        ((bj/JObj rm)
+         (match (decode-rep-work rm)
+           ((res/Err e) (res/Err e))
+           ((res/Ok wd)
+            (let* ((w (f64 (car wd)))
+                   (d (f64 (cdr wd)))
+                   (u (f64/ d w)))
+              (if (or (not (f64> w 0.0)) (f64> u 0.05))
+                (res/Err "decode: repetition decode_uncertainty > 0.05 (system timing)")
+                (extract-dec-loop reps (fx+ i 1) n (cons (cons w d) acc)))))))
+        (_ (res/Err "decode: repetition must be object")))))
+
+  ;; Extract scalar positive observation list (oriented so smaller is better, i.e. latency ns/ms or memory bytes).
+  (def- extract-metric-obs ((row bj/JObjMap) (metric str) (r i64)) -> (res/Result (list f64) str)
+    (cond
+      ((equal metric "prefill")
+       (match (bj/obj-u64-arr row "prefill_ns")
+         ((res/Err e) (res/Err e))
+         ((res/Ok xs) (if (fx= (len xs) r) (res/Ok (ints-to-f64s xs nil)) (res/Err "prefill_ns length != R")))))
+      ((equal metric "ttft_warm") (get-f64-obs row "ttft_warm_ms" r))
+      ((equal metric "ttft_open_empty_cache") (get-f64-obs row "ttft_open_empty_ms" r))
+      ((equal metric "ttft_open_warm_cache") (get-f64-obs row "ttft_open_warm_ms" r))
+      ((equal metric "charged_peak")
+       (match (bj/obj-u64-arr row "charged_peak_bytes")
+         ((res/Err e) (res/Err e))
+         ((res/Ok xs) (if (fx= (len xs) r) (res/Ok (ints-to-f64s xs nil)) (res/Err "charged_peak_bytes length != R")))))
+      ((equal metric "rss_peak")
+       (match (bj/obj-u64-arr row "rss_peak_bytes")
+         ((res/Err e) (res/Err e))
+         ((res/Ok xs) (if (fx= (len xs) r) (res/Ok (ints-to-f64s xs nil)) (res/Err "rss_peak_bytes length != R")))))
+      ((equal metric "whisper_encode")
+       (match (bj/obj-obj row "whisper")
+         ((res/None) (res/Err "whisper_encode: missing whisper"))
+         ((res/Some w) (get-f64-obs w "encoder_ms_per_window" r))))
+      ((equal metric "whisper_decode_per_token")
+       (match (bj/obj-obj row "whisper")
+         ((res/None) (res/Err "whisper_decode_per_token: missing whisper"))
+         ((res/Some w) (get-f64-obs w "decoder_ms_per_token" r))))
+      ((equal metric "vision_embed")
+       (match (bj/obj-obj row "vision")
+         ((res/None) (res/Err "vision_embed: missing vision"))
+         ((res/Some v) (get-f64-obs v "image_embed_ms" r))))
+      (t (res/Err (cat "unsupported metric " metric)))))
+
+  ;; Convert exact integer list to f64 list.
+  (def- ints-to-f64s ((xs (list int)) (acc (list f64))) -> (list f64)
+    (if (null xs) (reverse acc) (ints-to-f64s (cdr xs) (cons (f64 (car xs)) acc))))
+
+  ;; Extract f64 array of exact length r from object map m.
+  (def- get-f64-obs ((m bj/JObjMap) (k str) (r i64)) -> (res/Result (list f64) str)
+    (match (bj/obj-f64-arr m k)
+      ((res/Err e) (res/Err e))
+      ((res/Ok xs) (if (fx= (len xs) r) (res/Ok xs) (res/Err (cat k " length != R"))))))
+
+  ;; Compute paired ratios (C_i / A_i) for non-decode latency & memory metrics.
+  (def- pair-ratios-simple ((as (list f64)) (cs (list f64)) (acc (list f64))) -> (list f64)
+    (if (null as) (reverse acc) (pair-ratios-simple (cdr as) (cdr cs) (cons (f64/ (car cs) (car as)) acc))))
+
+  ;; Compute conservative decode r_win_i = (C - dC)/(A + dA) and r_loss_i = (C + dC)/(A - dA).
+  (def- pair-ratios-decode ((as (list (pair f64 f64))) (cs (list (pair f64 f64)))
+                            (rw (list f64)) (rl (list f64))) -> (pair (list f64) (list f64))
+    (if (null as)
+      (cons (reverse rw) (reverse rl))
+      (let* ((a (car (car as))) (da (cdr (car as)))
+             (c (car (car cs))) (dc (cdr (car cs))))
+        (pair-ratios-decode (cdr as) (cdr cs)
+          (cons (f64/ (f64- c dc) (f64+ a da)) rw)
+          (cons (f64/ (f64+ c dc) (f64- a da)) rl)))))
+
+  ;; Extract first elements of pair list.
+  (def- firsts-f64 ((xs (list (pair f64 f64))) (acc (list f64))) -> (list f64)
+    (if (null xs) (reverse acc) (firsts-f64 (cdr xs) (cons (car (car xs)) acc))))
+
+  ;; Check Step 2 runtime-deviation, status, r_planned, pair_order, drift, and metric-specific validity.
+  (def- check-step2-common ((arow bj/JObjMap) (crow bj/JObjMap) (metric str) (r i64)) -> (res/Result bool str)
+    (let* ((cfg (bj/obj-str crow "config" ""))
+           (matched-p (equal cfg "matched"))
+           (eff-diffs (derive-effective-differing arow crow))
+           (wl (match (bj/obj-obj arow "workload") ((res/Some m) m) ((res/None) (map))))
+           (a-po (bj/obj-str-arr arow "pair_order"))
+           (c-po (bj/obj-str-arr crow "pair_order"))
+           (a-rp (bj/obj-int arow "r_planned" 0))
+           (c-rp (bj/obj-int crow "r_planned" 0)))
+      (cond
+        ((or (not (equal (bj/obj-str arow "status" "") "measured"))
+             (not (equal (bj/obj-str crow "status" "") "measured")))
+         (res/Err "step2: status != measured"))
+        ((and (python-arm? (bj/obj-str crow "arm" "")) (not (bj/obj-bool crow "engine_manifest_verified" nil)))
+         (res/Err "step2: Python-hosted comparator engine_manifest_verified == false"))
+        ((or (not (= a-rp c-rp)) (< a-rp 10) (not (= (mod a-rp 2) 0)) (not (= a-rp r)))
+         (res/Err "step2: r_planned must be even >= 10 and match observed pair count"))
+        ((or (not (equal (bj/obj-str arow "backend" "") (bj/obj-str arow "backend_requested" "")))
+             (not (equal (bj/obj-str crow "backend" "") (bj/obj-str crow "backend_requested" "")))
+             (not (bj/jcs-equal? (bj/obj-get arow "metal_profile") (bj/obj-get arow "metal_profile_requested")))
+             (not (bj/jcs-equal? (bj/obj-get crow "metal_profile") (bj/obj-get crow "metal_profile_requested")))
+             (not (bj/jcs-equal? (bj/obj-get arow "qos_class") (bj/obj-get arow "qos_class_requested")))
+             (not (bj/jcs-equal? (bj/obj-get crow "qos_class") (bj/obj-get crow "qos_class_requested")))
+             (not (equal (bj/obj-str arow "fallback" "") (bj/obj-str arow "expected_fallback" "")))
+             (not (equal (bj/obj-str crow "fallback" "") (bj/obj-str crow "expected_fallback" ""))))
+         (res/Err "step2: runtime deviation from requested backend/metal_profile/qos_class/fallback"))
+        ((and matched-p
+              (match (bj/obj-str-arr crow "differing_settings")
+                ((res/Err _) t)
+                ((res/Ok decl) (not (equal (bj/sort-str-list decl) eff-diffs)))))
+         (res/Err "step2: declared differing_settings != checker-derived effective_differing"))
+        ((metric-excluded-by-diff? metric eff-diffs matched-p)
+         (res/Err "step2: metric excluded by runtime effective differing_settings or placement"))
+        ((or (bj/obj-bool arow "thermal_drift" nil) (bj/obj-bool crow "thermal_drift" nil)
+             (bj/obj-bool arow "session_drift" nil) (bj/obj-bool crow "session_drift" nil))
+         (res/Err "step2: thermal_drift or session_drift flag set"))
+        ((and (equal metric "decode") (not (equal (bj/obj-str wl "mode" "") "free")))
+         (res/Err "step2: fixed-continuation decode gets no verdict"))
+        ((or (equal metric "prefill") (equal metric "ttft_warm") (cold-ttft-metric? metric))
+         (let ((lpa (match (bj/obj-obj arow "logits_projected") ((res/Some m) (bj/obj-int m "prefill" 0)) ((res/None) 0)))
+               (lca (match (bj/obj-obj arow "logits_consumed") ((res/Some m) (bj/obj-int m "prefill" 0)) ((res/None) 0)))
+               (lpc (match (bj/obj-obj crow "logits_projected") ((res/Some m) (bj/obj-int m "prefill" 0)) ((res/None) 0)))
+               (lcc (match (bj/obj-obj crow "logits_consumed") ((res/Some m) (bj/obj-int m "prefill" 0)) ((res/None) 0)))
+               (warm-p (or (equal metric "prefill") (equal metric "ttft_warm"))))
+           (cond
+             ((or (not (equal (bj/obj-str arow "schedule" "") "no-lookahead"))
+                  (not (equal (bj/obj-str crow "schedule" "") "no-lookahead"))
+                  (not (= lpa 1)) (not (= lca 1)) (not (= lpc 1)) (not (= lcc 1)))
+              (res/Err "step2: prefill/TTFT requires schedule=no-lookahead and logits_projected/consumed.prefill == 1"))
+             ((and warm-p
+                   (or (match (bj/obj-bool-arr arow "reset_verified")
+                         ((res/Err _) t) ((res/Ok bs) (not (and (fx= (len bs) r) (all-bool-eq? bs t)))))
+                       (match (bj/obj-bool-arr crow "reset_verified")
+                         ((res/Err _) t) ((res/Ok bs) (not (and (fx= (len bs) r) (all-bool-eq? bs t)))))))
+              (res/Err "step2: warm prefill/TTFT requires reset_verified[i] == true"))
+             (t (check-pair-order-step2 a-po c-po r)))))
+        (t (check-pair-order-step2 a-po c-po r)))))
+
+  ;; Verify balanced alternating pair_order on both arms.
+  (def- check-pair-order-step2 ((a-po (res/Result (list str) str)) (c-po (res/Result (list str) str)) (r i64))
+    -> (res/Result bool str)
+    (match a-po
+      ((res/Err e) (res/Err (cat "step2: A pair_order: " e)))
+      ((res/Ok ap)
+       (match c-po
+         ((res/Err e) (res/Err (cat "step2: C pair_order: " e)))
+         ((res/Ok cp)
+          (if (and (fx= (len ap) r) (equal ap cp) (pair-order-valid? ap 0))
+            (res/Ok t)
+            (res/Err "step2: pair_order unbalanced, mismatched, or wrong length")))))))
+
+  ;; Compute Step 3 exact order-statistic band and arm-aware timing contamination verdict.
+  (def- finalize-step3 ((r-wins (list f64)) (r-loss (list f64)) (as (list f64)) (cs (list f64))
+                        (r i64) (a-clean bool) (c-clean bool) (pm bool) (plm bool)) -> VerdictResult
+    (let* ((k (order-stat-k r))
+           (sw (bj/sort-f64-list r-wins))
+           (sl (bj/sort-f64-list r-loss))
+           (w-med (bj/median-f64-list r-wins))
+           (l-med (bj/median-f64-list r-loss))
+           (unadj (f64/ (bj/median-f64-list cs) (bj/median-f64-list as)))
+           (w-lo (nth (fx- k 1) sw))
+           (w-hi (nth (fx- r k) sw))
+           (l-lo (nth (fx- k 1) sl))
+           (l-hi (nth (fx- r k) sl))
+           (is-loss (and (bj/f64-le? l-med (f64/ 1.0 1.02)) (f64< l-hi 1.0)))
+           (is-win (and (bj/f64-ge? w-med 1.02) (f64> w-lo 1.0)))
+           (p-arm (cond
+                    ((and (not a-clean) (not c-clean)) (res/Some "both"))
+                    ((not a-clean) (res/Some "ampk"))
+                    ((not c-clean) (res/Some "comparator"))
+                    (t (res/None))))
+           (verdict (cond
+                      ((and is-loss (or a-clean c-clean)) "loss")
+                      ((and is-win c-clean) "win")
+                      ((and a-clean c-clean) "tie")
+                      (t "insufficient")))
+           (reason (if (equal verdict "insufficient")
+                     (if (not c-clean) "step3: comparator timing-contaminated" "step3: AMPK timing-contaminated without win/loss")
+                     "")))
+      (make-verdictresult verdict "" reason (res/Some w-med) (res/Some l-med) (res/Some unadj)
+                          (res/Some (cons w-lo w-hi)) (res/Some (cons l-lo l-hi)) k p-arm pm plm)))
+
+  ;; Full Section 3.5 Steps 0 -> 1 -> 2 -> 3 verdict evaluator combining Step 0, Step 1 QualOutcome, Step 2 screens, and Step 3 stats.
+  (def eval-verdict-steps ((arow bj/JObjMap) (crow bj/JObjMap) (metric str) (corpus bj/JObjMap)
+                           (models bj/JObjMap) (del-qualified bool) (qual bq/QualOutcome)) -> VerdictResult
+    (let ((plm (placement-mismatched? arow crow)))
+      ;; Step 0: static structural, pairing, exclusions, & delegate eligibility
+      (match (check-step0 arow crow metric corpus models del-qualified)
+        ((res/Err e) (vr-simple "insufficient" "" e t plm))
+        ((res/Ok _)
+         ;; Step 1: AMPK quality failure -> unconditional loss (overrides Step 2 screens & r_planned!)
+         (let ((qs (bq/qualoutcome-status qual))
+               (qq (bq/qualoutcome-qualifier qual))
+               (qr (bq/qualoutcome-reason qual)))
+           (cond
+             ((equal qs "ampk-loss") (vr-simple "loss" "" qr t plm))
+             ((not (equal qs "pass")) (vr-simple "insufficient" qq qr t plm))
+             (t (eval-step2-and-3 arow crow metric plm))))))))
+
+  ;; Run Step 2 (common validity, shader cache, paging/memory screen, observations, session_drift) then Step 3.
+  (def- eval-step2-and-3 ((arow bj/JObjMap) (crow bj/JObjMap) (metric str) (plm bool)) -> VerdictResult
+    (let ((r (match (bj/obj-int-arr arow "pair_ids") ((res/Ok xs) (len xs)) ((res/Err _) 0))))
+      (match (check-step2-common arow crow metric r)
+        ((res/Err e) (vr-simple "insufficient" "" e t plm))
+        ((res/Ok _)
+          ;; Shader cache check for cold TTFT metrics
+          (let ((sc-err (if (cold-ttft-metric? metric)
+                          (let ((want (if (equal metric "ttft_open_empty_cache") "empty-verified" "warm-verified")))
+                            (match (verify-shader-cache arow want r)
+                              ((res/Err e) e)
+                              ((res/Ok _)
+                               (match (verify-shader-cache crow want r) ((res/Err e) e) ((res/Ok _) "")))))
+                          "")))
+            (cond
+              ((fx> (len sc-err) 0)
+               (vr-simple "insufficient" "" sc-err t plm))
+              ((memory-metric? metric)
+               (eval-step2-3-memory arow crow metric r plm))
+              (t (eval-step2-3-timing arow crow metric r plm))))))))
+
+  ;; Step 2 + Step 3 path for dedicated memory peak verdicts (strict BOTH-arms-clean).
+  (def- eval-step2-3-memory ((arow bj/JObjMap) (crow bj/JObjMap) (metric str) (r i64) (plm bool)) -> VerdictResult
+    (match (screen-memory-arm arow metric t r)
+      ((res/Err e) (vr-simple "insufficient" "" (cat "A " e) t plm))
+      ((res/Ok _)
+       (match (screen-memory-arm crow metric nil r)
+         ((res/Err e) (vr-simple "insufficient" "" (cat "C " e) t plm))
+         ((res/Ok _)
+          (match (extract-metric-obs arow metric r)
+            ((res/Err e) (vr-simple "insufficient" "" e t plm))
+            ((res/Ok as)
+             (match (extract-metric-obs crow metric r)
+               ((res/Err e) (vr-simple "insufficient" "" e t plm))
+               ((res/Ok cs)
+                (cond
+                  ((or (not (all-pos-f64? as)) (not (all-pos-f64? cs)))
+                   (vr-simple "insufficient" "" "step2: non-positive/non-finite memory observation" t plm))
+                  ((or (not (session-drift-clean? as r)) (not (session-drift-clean? cs r)))
+                   (vr-simple "insufficient" "" "step2: replayed session_drift > 1.05" t plm))
+                  (t (let ((rs (pair-ratios-simple as cs nil)))
+                       (finalize-step3 rs rs as cs r t t t plm)))))))))))))
+
+  ;; Step 2 + Step 3 path for timing verdicts (arm-aware warm timing contamination).
+  (def- eval-step2-3-timing ((arow bj/JObjMap) (crow bj/JObjMap) (metric str) (r i64) (plm bool)) -> VerdictResult
+    (let* ((mres (equal (bj/obj-bool arow "has_file_backed_weights" nil) (bj/obj-bool crow "has_file_backed_weights" nil)))
+           (pa (screen-warm-timing-arm arow metric r mres))
+           (pc (screen-warm-timing-arm crow metric r mres))
+           (sa (car pa)) (sc (car pc))
+           (pm (and (cdr pa) (cdr pc))))
+      (cond
+        ((or (equal sa "invalid") (equal sc "invalid"))
+         (vr-simple "insufficient" "" "step2: missing/invalid paging counters, HugeTLB, or counter overflow" pm plm))
+        ((equal metric "decode")
+         (match (extract-decode-reps arow r)
+           ((res/Err e) (vr-simple "insufficient" "" (cat "A " e) pm plm))
+           ((res/Ok da)
+            (match (extract-decode-reps crow r)
+              ((res/Err e) (vr-simple "insufficient" "" (cat "C " e) pm plm))
+              ((res/Ok dc)
+               (let ((as (firsts-f64 da nil)) (cs (firsts-f64 dc nil)))
+                 (if (or (not (session-drift-clean? as r)) (not (session-drift-clean? cs r)))
+                   (vr-simple "insufficient" "" "step2: decode session_drift > 1.05" pm plm)
+                   (let ((pr (pair-ratios-decode da dc nil nil)))
+                     (finalize-step3 (car pr) (cdr pr) as cs r (equal sa "clean") (equal sc "clean") pm plm)))))))))
+        (t (match (extract-metric-obs arow metric r)
+             ((res/Err e) (vr-simple "insufficient" "" e pm plm))
+             ((res/Ok as)
+              (match (extract-metric-obs crow metric r)
+                ((res/Err e) (vr-simple "insufficient" "" e pm plm))
+                ((res/Ok cs)
+                 (cond
+                   ((or (not (all-pos-f64? as)) (not (all-pos-f64? cs)))
+                    (vr-simple "insufficient" "" "step2: non-positive/non-finite observation" pm plm))
+                   ((or (not (session-drift-clean? as r)) (not (session-drift-clean? cs r)))
+                    (vr-simple "insufficient" "" "step2: replayed session_drift > 1.05" pm plm))
+                   (t (let ((rs (pair-ratios-simple as cs nil)))
+                        (finalize-step3 rs rs as cs r (equal sa "clean") (equal sc "clean") pm plm)))))))))))))
