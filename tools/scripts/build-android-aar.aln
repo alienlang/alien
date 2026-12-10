@@ -228,22 +228,38 @@
         ((and (fx= b 47) (fx= b1 47)) (strip-comments-loop src (fx+ i 2) n 2 acc))
         (t (strip-comments-loop src (fx+ i 1) n 0 (cons (sub src i (fx+ i 1)) acc)))))))
 
+;; Return t when `ln` is a valid scalar field line inside the canonical `ExtBytesRegistry` typedef block.
+(def- eb-reg-field-line-p ((ln str)) -> bool
+  (cond
+    ((fx= (len ln) 0) t)
+    ((not (s/ends-with ln ";")) nil)
+    (t
+     (let ((toks (s/split-ws (sub ln 0 (fx- (len ln) 1)))))
+       (and (fx= (len toks) 2)
+            (or (equal (nth 0 toks) "uint64_t") (equal (nth 0 toks) "uint32_t"))
+            (c-prefix-valid-p (nth 1 toks)))))))
+
 ;; Collect non-preprocessor, non-brace declaration lines from comment-stripped header text.
-(def- filter-hdr-lines-loop ((lines (list str)) (in-eb bool) (acc (list str))) -> (list str)
+;; Skips only one canonical `typedef struct ExtBytesRegistry { ... } ExtBytesRegistry;` block with valid scalar fields.
+(def- filter-hdr-lines-loop ((lines (list str)) (in-eb bool) (seen-eb bool) (acc (list str))) -> (list str)
   (if (null lines)
     (reverse (if in-eb (cons "typedef struct ExtBytesRegistry { /* unterminated */" acc) acc))
     (let ((ln (s/trim (car lines))))
       (cond
         (in-eb
-         (filter-hdr-lines-loop (cdr lines) (not (equal ln "} ExtBytesRegistry;")) acc))
-        ((equal ln "typedef struct ExtBytesRegistry {")
-         (filter-hdr-lines-loop (cdr lines) t acc))
+         (cond
+           ((equal ln "} ExtBytesRegistry;") (filter-hdr-lines-loop (cdr lines) nil t acc))
+           ((eb-reg-field-line-p ln) (filter-hdr-lines-loop (cdr lines) t seen-eb acc))
+           (t (filter-hdr-lines-loop (cdr lines) nil t (cons ln acc)))))
+        ((and (not seen-eb) (equal ln "typedef struct ExtBytesRegistry {"))
+         (filter-hdr-lines-loop (cdr lines) t t acc))
         ((or (fx= (len ln) 0) (s/starts-with ln "#") (equal ln "extern \"C\" {") (equal ln "}") (equal ln "{"))
-         (filter-hdr-lines-loop (cdr lines) nil acc))
-        (t (filter-hdr-lines-loop (cdr lines) nil (cons ln acc)))))))
+         (filter-hdr-lines-loop (cdr lines) nil seen-eb acc))
+        (t (filter-hdr-lines-loop (cdr lines) nil seen-eb (cons ln acc)))))))
 
+;; Wrapper filtering comment-stripped C99 header lines into declaration lines for `parse-one-decl`.
 (def- filter-hdr-lines ((lines (list str)) (acc (list str))) -> (list str)
-  (filter-hdr-lines-loop lines nil acc))
+  (filter-hdr-lines-loop lines nil nil acc))
 
 ;; Normalize a C99 type spelling (collapsing whitespace and normalizing pointer spacing).
 (def- norm-c-type ((raw str)) -> str
