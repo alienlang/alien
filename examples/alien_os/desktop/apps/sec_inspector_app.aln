@@ -121,14 +121,14 @@
     (if (or (null ds) (fx>= i 6)) acc
       (let* ((d (car ds))
              (y (fx+ (ui/uirect-y pri) (fx+ 24 (fx* i 22))))
-             (col (cond ((fx<= (insp/inspdomainrow-hwm-cls d) 0) (ui/ui-rgba 46 160 67 255))
-                        ((fx= (insp/inspdomainrow-hwm-cls d) 1) (ui/ui-rgba 210 153 34 255))
-                        (t (ui/ui-rgba 218 54 51 255))))
+             (col (cond ((fx<= (insp/inspdomainrow-hwm-cls d) 0) (ui/ui-rgba 52 211 153 255))
+                        ((fx= (insp/inspdomainrow-hwm-cls d) 1) (ui/ui-rgba 245 158 11 255))
+                        (t (ui/ui-rgba 251 113 133 255))))
              (txt (cat (insp/inspdomainrow-name d) " hwm=" (str (insp/inspdomainrow-hwm-cls d))
                        " sinks=" (str (insp/inspdomainrow-sinks-ceil d)))))
         (if (fx>= y (fx+ (ui/uirect-y pri) (fx- (ui/uirect-h pri) 16))) acc
           (dom-cmds (cdr ds) pri (fx+ i 1)
-                    (cons (ui/ui-cmd-text (fx+ (ui/uirect-x pri) 22) y 11 (ui/ui-rgba 240 246 252 255) txt)
+                    (cons (ui/ui-cmd-text (fx+ (ui/uirect-x pri) 22) y 11 (ui/ui-rgba 232 250 246 255) txt)
                           (cons (ui/ui-cmd-rect (fx+ (ui/uirect-x pri) 8) (fx+ y 2) 8 10 col) acc)))))))
 
   ;; Append up to 5 redacted grant rows using exact shared 44 px touch-target rectangles.
@@ -137,7 +137,7 @@
       (let ((r (grant-row-rect sec i)))
         (if (null r) acc
           (let* ((g (car gs)) (rid (insp/inspgrantrow-ref-id g))
-                 (col (if (fx= rid sel) (ui/ui-rgba 56 139 253 255) (ui/ui-rgba 139 148 158 255)))
+                 (col (if (fx= rid sel) (ui/ui-rgba 253 230 138 255) (ui/ui-rgba 138 184 178 255)))
                  (txt (cat "ref#" (str rid) " d" (str (insp/inspgrantrow-owner-dom g))
                            " o" (str (insp/inspgrantrow-obj-id g)))))
             (grant-cmds (cdr gs) sec sel (fx+ i 1)
@@ -150,21 +150,21 @@
            (hdr (ui/uisplit-header sp)) (pri (ui/uisplit-primary sp))
            (sec (ui/uisplit-secondary sp)) (tb (ui/uisplit-toolbar sp))
            (base (list
-                   (ui/ui-cmd-rect 0 0 w (ui/uirect-h hdr) (ui/ui-rgba 22 27 34 255))
-                   (ui/ui-cmd-text 12 10 14 (ui/ui-rgba 240 246 252 255)
+                   (ui/ui-cmd-rect 0 0 w (ui/uirect-h hdr) (ui/ui-rgba 107 66 10 255))
+                   (ui/ui-cmd-text 12 10 14 (ui/ui-rgba 253 230 138 255)
                                    (cat "Inspector  d" (str (insp/inspview-focus-dom v))
                                         "  g:" (str (len (insp/inspview-grants v)))
                                         "  h:" (str (len (insp/inspview-consents v)))))
-                   (ui/ui-cmd-rrect (ui/uirect-x pri) (ui/uirect-y pri) (ui/uirect-w pri) (ui/uirect-h pri) 6 (ui/ui-rgba 22 27 34 255))
-                   (ui/ui-cmd-text (fx+ (ui/uirect-x pri) 8) (fx+ (ui/uirect-y pri) 6) 12 (ui/ui-rgba 240 246 252 255) "Domains")
-                   (ui/ui-cmd-rrect (ui/uirect-x sec) (ui/uirect-y sec) (ui/uirect-w sec) (ui/uirect-h sec) 6 (ui/ui-rgba 22 27 34 255))
-                   (ui/ui-cmd-text (fx+ (ui/uirect-x sec) 8) (fx+ (ui/uirect-y sec) 6) 12 (ui/ui-rgba 240 246 252 255) "Grants")
-                   (ui/ui-cmd-rrect (ui/uirect-x tb) (ui/uirect-y tb) (ui/uirect-w tb) (ui/uirect-h tb) 6 (ui/ui-rgba 185 45 45 255))
-                   (ui/ui-cmd-text (fx+ (ui/uirect-x tb) 14) (fx+ (ui/uirect-y tb) 14) 13 (ui/ui-rgba 255 255 255 255)
+                   (ui/ui-cmd-rrect (ui/uirect-x pri) (ui/uirect-y pri) (ui/uirect-w pri) (ui/uirect-h pri) 6 (ui/ui-rgba 13 30 39 255))
+                   (ui/ui-cmd-text (fx+ (ui/uirect-x pri) 8) (fx+ (ui/uirect-y pri) 6) 12 (ui/ui-rgba 232 250 246 255) "Domains")
+                   (ui/ui-cmd-rrect (ui/uirect-x sec) (ui/uirect-y sec) (ui/uirect-w sec) (ui/uirect-h sec) 6 (ui/ui-rgba 13 30 39 255))
+                   (ui/ui-cmd-text (fx+ (ui/uirect-x sec) 8) (fx+ (ui/uirect-y sec) 6) 12 (ui/ui-rgba 232 250 246 255) "Grants")
+                   (ui/ui-cmd-rrect (ui/uirect-x tb) (ui/uirect-y tb) (ui/uirect-w tb) (ui/uirect-h tb) 6 (ui/ui-rgba 159 18 57 255))
+                   (ui/ui-cmd-text (fx+ (ui/uirect-x tb) 14) (fx+ (ui/uirect-y tb) 14) 13 (ui/ui-rgba 240 253 250 255)
                                    (cat "Revoke ref#" (str (inspectorapp-selected-ref a))))))
            (c1 (dom-cmds (insp/inspview-domains v) pri 0 base))
            (c2 (grant-cmds (insp/inspview-grants v) sec (inspectorapp-selected-ref a) 0 c1)))
-      (ui/ui-compact-frame next-seq w h (ui/ui-rgba 13 17 23 255) (reverse c2))))
+      (ui/ui-compact-frame next-seq w h (ui/ui-rgba 7 18 25 255) (reverse c2))))
 
   ;; Commit responsive CompactDisplayFrame into dom=11's TCB-owned window.
   (def inspector-app-commit-compact ((drv y/OsDriver) (kst any) (p y/Principal) (a InspectorApp))
