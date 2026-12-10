@@ -109,6 +109,7 @@ export class DesktopHostShim {
     this.onCameraChange = typeof opts.onCameraChange === 'function' ? opts.onCameraChange : null;
     this.onTelemetryChange = typeof opts.onTelemetryChange === 'function' ? opts.onTelemetryChange : null;
     this.onHideDrawers = typeof opts.onHideDrawers === 'function' ? opts.onHideDrawers : null;
+    this.measureStageDimsFn = typeof opts.measureStageDims === 'function' ? opts.measureStageDims : null;
     this.canvas = opts.canvas || null;
     this.ctx = this.canvas ? this.canvas.getContext('2d') : null;
     this.measureViewFn = typeof opts.measureView === 'function' ? opts.measureView : () => {
@@ -269,11 +270,15 @@ export class DesktopHostShim {
   // Every v9 fence synchronously drops cached live FS rows and retires BOTH rendered FS surfaces AND framebuffer pixels.
   _onKernelFence(reason, gen) {
     this._liveRows = null; this._liveSpaces = null; this._fsArm = null;
+    if (reason === 'kernel_lock' || reason === 'watchdog' || reason === 'sak' || reason === 'quarantine') this._hideDrawers();
     if (this.fsMode === 'live' && (reason === 'kernel_lock' || reason === 'watchdog' || reason === 'sak')) this.locked = true;
     if (this.onUiFenceClear) this.onUiFenceClear(reason, gen);
     if (!this.halted && !this._inFenceRepaint && (reason === 'watchdog' || reason === 'kernel_lock' || reason === 'quarantine')) {
       this._inFenceRepaint = true;
-      try { this.recomposeViewport(this.curW, this.curH, { lockHandoff: reason === 'watchdog' || reason === 'kernel_lock' }); }
+      try {
+        const d = this.measureStageDimsFn ? this.measureStageDimsFn() : { cw: this.curW, ch: this.curH };
+        this.recomposeViewport(d.cw, d.ch, { lockHandoff: reason === 'watchdog' || reason === 'kernel_lock' });
+      }
       finally { this._inFenceRepaint = false; }
     }
     this._retireFsSurfaces();
@@ -462,7 +467,9 @@ export class DesktopHostShim {
         title: opts.title || '', body: opts.body || '', lock_handoff: Boolean(opts.lockHandoff), view_epoch_bumped: resized,
       });
       if (r.ok) {
+        const wasUnlocked = !this.locked;
         this.curW = r.fb_w; this.curH = r.fb_h; this.locked = r.lock_state !== 1;
+        if ((wasUnlocked && this.locked) || r.qstate !== 0) this._hideDrawers();
         if (this.locked || r.qstate !== 0 || this.framedRo) this._overlayOpenSubId = 0;
         else if (resized && this._overlayOpenSubId > 0) this._overlayOpenSubId = r.submission_id;
         this._notifyCamera(Array.isArray(r.indicators) && r.indicators.includes('camera'));
@@ -518,7 +525,8 @@ export class DesktopHostShim {
       const r = this.kernel.execHostOp('ui_host_sak', [1, viewEpoch], this._nextHostNowMs());
       if (r.status === 'OK') {
         this.locked = true; this._notifyCamera(false); this.deferredRender = null; this._notifyStatus('Locked (SAK)');
-        this.recomposeViewport(this.curW, this.curH, { lockHandoff: true });
+        const d = this.measureStageDimsFn ? this.measureStageDimsFn() : { cw: this.curW, ch: this.curH };
+        this.recomposeViewport(d.cw, d.ch, { lockHandoff: true });
       }
       return r;
     });
@@ -859,7 +867,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         kernelFactory: WasmDesktopKernel.fromBytes,
         w: d0.cw, h: d0.ch,
         shimOpts: {
-          framedRo, canvas, measureView: getView,
+          framedRo, canvas, measureView: getView, measureStageDims: getDims,
           fsMode: params.get('fs') === 'fixture' ? 'demo_fixture' : 'live',
           onHideDrawers: () => hideDrawersImpl(),
           onStatusChange: (txt) => { if (statusEl) statusEl.textContent = txt; },
@@ -919,8 +927,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         const d = getDims();
         if (recompose && !shim.halted && (d.cw !== shim.curW || d.ch !== shim.curH)) {
           shim.recomposeViewport(d.cw, d.ch);
-        } else if (!recompose) {
-          shim.curW = d.cw; shim.curH = d.ch;
         }
         shim.input.measureView(getView());
       };
@@ -930,7 +936,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (v16Panel) v16Panel.hidden = true;
         syncPanelBtn('btn-attack-lab', false);
         syncPanelBtn('btn-browser-v16', false);
-        if (wasOpen) syncDockedLayout(false);
+        if (wasOpen && shim._scheduleViewportSync) shim._scheduleViewportSync();
       };
       bindTrusted('btn-attack-lab', () => {
         if (!attackPanel) return;
