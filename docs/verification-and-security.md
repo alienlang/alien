@@ -488,7 +488,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **146** Lean 4 proof files prove **8,917 public / 10,888 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **151** Lean 4 proof files prove **8,985 public / 10,964 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto & MVC:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`
@@ -592,11 +592,11 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Total Theorems:** 177
   - **Make Target / Notes:** `make verify-alienfs` (also run by `make verify`; see [AlienFS & Proven Access](ALIEN-FS-PROVEN-ACCESS-DESIGN.md))
 - **AlienOS Boot, Packages & Keystore:**
-  - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/) (`OsBootAccessExtracted`, `OsBootAccessSafety`, `OsBootAccessObligations`, `AlienOsBootCert`)
-  - **Files:** 4
-  - **Public Theorems:** 501
-  - **Total Theorems:** 501
-  - **Make Target / Notes:** `make verify-alienboot` (also run by `make verify`; `B0..B22`, 161 Appendix D witnesses and 10 supplementary witnesses, each pinned again by a typed obligation, Appendix C pin certificate; see [AlienOS Boot, Packages & Keystore](ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md))
+  - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/) (`OsBootAccessExtracted`, `OsBootAccessSafety`, `OsBootAccessObligations`, `AlienOsBootCert`, `OsBootSmExtracted`, `OsBootCtlSafety`, `OsBootCommitSafety`, `OsKeystoreSafety`, `OsInitSafety`)
+  - **Files:** 9
+  - **Public Theorems:** 569
+  - **Total Theorems:** 577
+  - **Make Target / Notes:** `make verify-alienboot` (also run by `make verify`; `B0..B22`, 161 Appendix D witnesses and 10 supplementary witnesses, Appendix C pin certificate, plus stateful `lib/os_boot_sm.aln` extraction and 68 public universal/multi-step inductive theorems across `OsBootCtlSafety` (19), `OsBootCommitSafety` (17), `OsKeystoreSafety` (17), and `OsInitSafety` (15); see [AlienOS Boot, Packages & Keystore](ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md))
 - **AlienOS HW-HAL Proven Device Access:**
   - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/) (`OsDevAccessExtracted`, `OsDevAccessSafety`, `OsDevAccessObligations`, `AlienOsDevCert`)
   - **Files:** 4
@@ -673,9 +673,9 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Make Target / Notes:** `make verify-alienvault` (also run by `make verify` and `make check`; byte-exact `alien-lean` extraction of all 18 roots of `lib/os_vault_access.aln`, universal `V1..V14` blind-auth and zero-reveal safety theorems, strict lock DAG acyclicity, 60 executable witnesses, and 5 pinned `AOSVP1` policy digests; see [AlienKey Vault Design](ALIEN-OS-VAULT-DESIGN.md))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **146**
-  - **Public Theorems:** **8,917**
-  - **Total Theorems:** **10,888**
+  - **Files:** **151**
+  - **Public Theorems:** **8,985**
+  - **Total Theorems:** **10,964**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

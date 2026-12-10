@@ -679,7 +679,17 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
               sexp(
                 al_sym("el"),
                 al_sym("val"),
-                sexp(al_sym("loadx"), al_sym("val"), al_sym("op"), al_sym("i"), int64_t{8}, int64_t{16})
+                sexp(
+                  al_sym("loadx"),
+                  al_sym("val"),
+                  sexp(
+                    al_sym("i64->ptr"),
+                    sexp(al_sym("-"), sexp(al_sym("val->i64"), al_sym("hn")), int64_t{5})
+                  ),
+                  al_sym("i"),
+                  int64_t{8},
+                  int64_t{16}
+                )
               ),
               sexp(al_sym("ew"), al_sym("i64"), sexp(al_sym("val->i64"), al_sym("el")))
             ),
@@ -695,24 +705,24 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
                     sexp(al_sym("i64->ptr"), sexp(al_sym("-"), al_sym("ew"), int64_t{1}))
                   ),
                   sexp(
+                    al_sym("ek"),
+                    al_sym("val"),
+                    sexp(al_sym("load"), al_sym("val"), al_sym("ep"), int64_t{8})
+                  ),
+                  sexp(
+                    al_sym("ev"),
+                    al_sym("val"),
+                    sexp(al_sym("load"), al_sym("val"), al_sym("ep"), int64_t{16})
+                  ),
+                  sexp(
                     al_sym("hk"),
                     al_sym("i64"),
-                    sexp(
-                      al_sym("call"),
-                      "rt_w1d_hash_d",
-                      sexp(al_sym("load"), al_sym("val"), al_sym("ep"), int64_t{8}),
-                      al_sym("d")
-                    )
+                    sexp(al_sym("call"), "rt_w1d_hash_d", al_sym("ek"), al_sym("d"))
                   ),
                   sexp(
                     al_sym("hv"),
                     al_sym("i64"),
-                    sexp(
-                      al_sym("call"),
-                      "rt_w1d_hash_d",
-                      sexp(al_sym("load"), al_sym("val"), al_sym("ep"), int64_t{16}),
-                      al_sym("d")
-                    )
+                    sexp(al_sym("call"), "rt_w1d_hash_d", al_sym("ev"), al_sym("d"))
                   ),
                   sexp(
                     al_sym("p"),
@@ -1480,12 +1490,22 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
               sexp(al_sym("i64->ptr"), sexp(al_sym("-"), al_sym("w"), int64_t{1}))
             ),
             sexp(
+              al_sym("a"),
+              al_sym("val"),
+              sexp(al_sym("load"), al_sym("val"), al_sym("pp"), int64_t{8})
+            ),
+            sexp(
+              al_sym("b"),
+              al_sym("val"),
+              sexp(al_sym("load"), al_sym("val"), al_sym("pp"), int64_t{16})
+            ),
+            sexp(
               al_sym("h1"),
               al_sym("i64"),
               sexp(
                 al_sym("call"),
                 "rt_w1d_hash_d",
-                sexp(al_sym("load"), al_sym("val"), al_sym("pp"), int64_t{8}),
+                al_sym("a"),
                 sexp(al_sym("-"), al_sym("d"), int64_t{1})
               )
             ),
@@ -1495,7 +1515,7 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
               sexp(
                 al_sym("call"),
                 "rt_w1d_hash_d",
-                sexp(al_sym("load"), al_sym("val"), al_sym("pp"), int64_t{16}),
+                al_sym("b"),
                 sexp(al_sym("-"), al_sym("d"), int64_t{1})
               )
             ),
@@ -1768,7 +1788,17 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
                       sexp(
                         al_sym("call"),
                         "rt_w1d_hash_d",
-                        sexp(al_sym("loadx"), al_sym("val"), al_sym("op"), al_sym("i"), int64_t{8}, int64_t{16}),
+                        sexp(
+                          al_sym("loadx"),
+                          al_sym("val"),
+                          sexp(
+                            al_sym("i64->ptr"),
+                            sexp(al_sym("-"), sexp(al_sym("val->i64"), al_sym("x")), int64_t{5})
+                          ),
+                          al_sym("i"),
+                          int64_t{8},
+                          int64_t{16}
+                        ),
                         sexp(al_sym("-"), al_sym("d"), int64_t{1})
                       )
                     )

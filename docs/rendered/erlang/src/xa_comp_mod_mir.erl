@@ -244,7 +244,9 @@ xa_air_par_compile_chunk(Task) ->
         ':quos',
         nil,
         ':data',
-        nil
+        nil,
+        ':dbg',
+        xa_dws_dbg_worker(xa_cmod_xcmdbg(Mod1b), BaseId)
     ),
     Target = xa_air_ra_target_x64(),
     Res = xa_air_par_compile_chunk_loop(
@@ -278,7 +280,8 @@ xa_air_par_compile_chunk(Task) ->
         xa_cmod_xcmstrord(Mf),
         xa_cmod_xcmbigord(Mf),
         xa_cmod_xcmquos(Mf),
-        xa_cmod_xcmdata(Mf)
+        xa_cmod_xcmdata(Mf),
+        xa_cmod_xcmdbg(Mf)
     ].
 
 %% Deterministic round-robin bucket distributor for balanced parallel compilation chunks
@@ -2676,7 +2679,15 @@ xa_air_merge_chunk_cmod(Cres, Mod) ->
         ':quos',
         xa_append_fast(al_nth(9, Cres), xa_cmod_xcmquos(Mod)),
         ':data',
-        xa_append_fast(al_nth(10, Cres), xa_cmod_xcmdata(Mod))
+        xa_append_fast(al_nth(10, Cres), xa_cmod_xcmdata(Mod)),
+        ':dbg',
+        xa_dws_merge_dbg(
+            xa_cmod_xcmdbg(Mod),
+            case (xa_list_len(Cres) > 11) of
+                true -> al_nth(11, Cres);
+                false -> nil
+            end
+        )
     ).
 
 %% Append a compiled worker chunk's aligned machine bytes and shifted symbol definitions onto `sst`.
@@ -2802,39 +2813,39 @@ xa_air_m4b_rt_data_scalars(Acc) ->
     _Th15 = xa_rt_data_q("rt_node_id", 0, _Th14),
     _Th16 = xa_rt_data_q("rt_next_local_id", 2, _Th15),
     _Th17 = xa_rt_data_q("rt_ffi_handle_next_gen", 0, _Th16),
-    _Th18 = xa_air_m4b_data_eb_reg(_Th17),
-    _Th19 = xa_rt_data_q("rt_ext_bytes_reg_ptr", 0, _Th18),
-    _Th20 = xa_rt_data_q("rt_ext_bytes_state", 0, _Th19),
-    _Th21 = xa_rt_data_q("rt_actor_lock", 0, _Th20),
-    _Th22 = xa_rt_data_q("rt_mon_fl_lock", 0, _Th21),
-    _Th23 = xa_rt_data_q("rt_mon_freelist", 0, _Th22),
-    _Th24 = xa_rt_data_q("rt_msg_slab_lock", 0, _Th23),
-    _Th25 = xa_rt_data_q("rt_msg_slab_head", 0, _Th24),
-    _Th26 = xa_rt_data_q("rt_msg_slab_cnt", 0, _Th25),
-    _Th27 = xa_rt_data_q("rt_xf_blk_lock", 0, _Th26),
-    _Th28 = xa_air_m4b_data_z("rt_xf_blk_head", 40, _Th27),
-    _Th29 = xa_air_m4b_data_z("rt_xf_blk_cnt", 40, _Th28),
-    _Th30 = xa_rt_data_q("rt_dead_thr_lock", 0, _Th29),
-    _Th31 = xa_rt_data_q("rt_dead_thr_head", 0, _Th30),
-    _Th32 = xa_rt_data_q("rt_pool_lock", 0, _Th31),
-    _Th33 = xa_rt_data_q("rt_pool_inited", 0, _Th32),
-    _Th34 = xa_rt_data_q("rt_pool_nworkers", 0, _Th33),
-    _Th35 = xa_rt_data_q("rt_pool_wake_seq", 0, _Th34),
-    _Th36 = xa_rt_data_q("rt_pool_l0_lock", 0, _Th35),
-    _Th37 = xa_rt_data_q("rt_pool_l0_job", 0, _Th36),
-    _Th38 = xa_rt_data_q("rt_pool_l0_gen", 0, _Th37),
-    _Th39 = xa_rt_data_q("rt_pool_l0_done", 0, _Th38),
-    _Th40 = xa_rt_data_q("rt_pool_l0_scratch", 0, _Th39),
-    _Th41 = xa_rt_data_q("rt_pool_l1_lock", 0, _Th40),
-    _Th42 = xa_rt_data_q("rt_pool_l1_job", 0, _Th41),
-    _Th43 = xa_rt_data_q("rt_pool_l1_done", 0, _Th42),
-    _Th44 = xa_rt_data_q("rt_pool_l1_helpers", 0, _Th43),
-    _Th45 = xa_rt_data_q("rt_pool_fut_lock", 0, _Th44),
-    _Th46 = xa_rt_data_q("rt_pool_fut_ring", 0, _Th45),
-    _Th47 = xa_rt_data_q("rt_pool_fut_head", 0, _Th46),
-    _Th48 = xa_rt_data_q("rt_pool_fut_tail", 0, _Th47),
-    _Th49 = xa_rt_data_q("rt_peer_lock", 0, _Th48),
-    _Th50 = xa_rt_data_q("rt_listen_fd", -1, _Th49),
+    _Th18 = xa_rt_data_q("rt_actor_lock", 0, _Th17),
+    _Th19 = xa_rt_data_q("rt_mon_fl_lock", 0, _Th18),
+    _Th20 = xa_rt_data_q("rt_mon_freelist", 0, _Th19),
+    _Th21 = xa_rt_data_q("rt_msg_slab_lock", 0, _Th20),
+    _Th22 = xa_rt_data_q("rt_msg_slab_head", 0, _Th21),
+    _Th23 = xa_rt_data_q("rt_msg_slab_cnt", 0, _Th22),
+    _Th24 = xa_rt_data_q("rt_xf_blk_lock", 0, _Th23),
+    _Th25 = xa_air_m4b_data_z("rt_xf_blk_head", 40, _Th24),
+    _Th26 = xa_air_m4b_data_z("rt_xf_blk_cnt", 40, _Th25),
+    _Th27 = xa_rt_data_q("rt_dead_thr_lock", 0, _Th26),
+    _Th28 = xa_rt_data_q("rt_dead_thr_head", 0, _Th27),
+    _Th29 = xa_rt_data_q("rt_pool_lock", 0, _Th28),
+    _Th30 = xa_rt_data_q("rt_pool_inited", 0, _Th29),
+    _Th31 = xa_rt_data_q("rt_pool_nworkers", 0, _Th30),
+    _Th32 = xa_rt_data_q("rt_pool_wake_seq", 0, _Th31),
+    _Th33 = xa_rt_data_q("rt_pool_l0_lock", 0, _Th32),
+    _Th34 = xa_rt_data_q("rt_pool_l0_job", 0, _Th33),
+    _Th35 = xa_rt_data_q("rt_pool_l0_gen", 0, _Th34),
+    _Th36 = xa_rt_data_q("rt_pool_l0_done", 0, _Th35),
+    _Th37 = xa_rt_data_q("rt_pool_l0_scratch", 0, _Th36),
+    _Th38 = xa_rt_data_q("rt_pool_l1_lock", 0, _Th37),
+    _Th39 = xa_rt_data_q("rt_pool_l1_job", 0, _Th38),
+    _Th40 = xa_rt_data_q("rt_pool_l1_done", 0, _Th39),
+    _Th41 = xa_rt_data_q("rt_pool_l1_helpers", 0, _Th40),
+    _Th42 = xa_rt_data_q("rt_pool_fut_lock", 0, _Th41),
+    _Th43 = xa_rt_data_q("rt_pool_fut_ring", 0, _Th42),
+    _Th44 = xa_rt_data_q("rt_pool_fut_head", 0, _Th43),
+    _Th45 = xa_rt_data_q("rt_pool_fut_tail", 0, _Th44),
+    _Th46 = xa_rt_data_q("rt_peer_lock", 0, _Th45),
+    _Th47 = xa_rt_data_q("rt_listen_fd", -1, _Th46),
+    _Th48 = xa_air_m4b_data_eb_reg(_Th47),
+    _Th49 = xa_rt_data_q("rt_ext_bytes_reg_ptr", 0, _Th48),
+    _Th50 = xa_rt_data_q("rt_ext_bytes_state", 0, _Th49),
     _Th51 = xa_rt_data_q("rt_listen_port", 0, _Th50),
     _Th52 = xa_rt_data_q("rt_tcp_conn_cnt", 0, _Th51),
     _Th53 = xa_rt_data_q("rt_remote_pend", 0, _Th52),

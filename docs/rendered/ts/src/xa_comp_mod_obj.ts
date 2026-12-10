@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 193 fns, 0 structs | 19 effectful]
+// [Alien pure view (ts) | 194 fns, 0 structs | 21 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1595,8 +1595,28 @@ function xaObjX64TrampsShaken(tcR15P: unknown, androidP: unknown, win64P: unknow
   }
 }
 
+/**
+ * Emit ELF64 object bytes from `bundle`, enriching with DWARF 4 debug info (locals, params, statement lines,
+ * inlined subroutines) when `td` carries a `-g` source description in slot 8.
+ */
+// local
+/** @caps (!fs-ro !try) */
+function xaObjEmitElfWithDbg(bundle: unknown, cmod: unknown, td: unknown): unknown {
+  const dbg = ((pairp(td) && (!al_truthy(xaTgtWasmP(td)))) ? nth(8n, td) : null);
+  if ((dbg === null)) {
+    return xaObjElfEmit(bundle);
+  } else {
+    const sp = xaDwoSplitXdbgBundle(bundle);
+    const obj = xaObjElfEmit(head(sp));
+    const tt = xaCmodTyptbl(cmod);
+    const extra = [tail(sp), xaCmodXcmdbg(cmod), xaCmodXcmfuns(cmod), (pairp(tt) ? head(tt) : null)];
+    return xaDwarfObjAddExt(obj, dbg, extra);
+  }
+}
+
 /** Finish a Linux x86-64 ELF64 `.o` using preassembled runtime templates for all non-divergent routines. */
 // local
+/** @caps (!fs-ro !try) */
 function xaObjFinishX64Tmpl(cmod0: unknown, topFn: unknown, libP: unknown, libPfx: unknown, exps: unknown, exts: unknown, tgtDesc: unknown, raTgt: unknown, bcloTbl: unknown, bcloRefs0: unknown, hasFfi: unknown, cmod2: unknown, uIrs: unknown, expIr: unknown, cbIr: unknown, saP: unknown, cbEnterIr: unknown, entryIr: unknown, extraRoots: unknown, uRefs0: unknown, objAlts: unknown, linkMode: unknown): unknown {
   const _chkChain = (
     al_equal(xaAirRtTargetChain("x86-64"), cons("static", xaAirRtTargetChain("x86-64-linux")))
@@ -1684,7 +1704,7 @@ function xaObjFinishX64Tmpl(cmod0: unknown, topFn: unknown, libP: unknown, libPf
     cons(sym("target"), tgtDesc)
   ];
   const bundle = xaObjX64EmitBundleWithTmpl(ncode, ndata, head(tail(rtSplit)), gdefs, extSyms, bopts, rtPos, rtSdefs, rtCacc);
-  return xaObjElfEmit(bundle);
+  return xaObjEmitElfWithDbg(bundle, modf, tgtDesc);
 }
 
 /** Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options. */
@@ -1719,7 +1739,8 @@ export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
       ? null
       : xaObjX64IrsRtRefs(cons(entryIr, cons(cbEnterIr, cons(expIr, cons(cbIr, uIrs)))), new Map(), null)
   );
-  const extraRoots = xaObjRtRootsForOpts(cmod2, libP, hasFfi, exactP, true, irRefs, bcloFlbls);
+  const ebRoots = ((al_truthy(libP) && al_truthy(xaFfiTgtHasEbHostP(tgtDesc))) ? xaFfiEbRtRoots() : null);
+  const extraRoots = xaAppendFast(ebRoots, xaObjRtRootsForOpts(cmod2, libP, hasFfi, exactP, true, irRefs, bcloFlbls));
   const uRefs0 = (al_truthy(usesJitP) ? null : xaAirRtShakeScanModFns(xaAirModFuncs(lmod), null));
   const ffiFl = (al_truthy(usesJitP) ? cons(true, true) : xaObjFfiTyFlags(exps, exts, cbs));
   const objAlts = (
@@ -1855,7 +1876,7 @@ export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
         return xaObjCoffEmitDbg(bundle, dbg, xaCmodXcmfuns(cmod0), (pairp(tt) ? head(tt) : null));
       }
     } else {
-      return xaObjElfEmit(bundle);
+      return xaObjEmitElfWithDbg(bundle, modf, tgtDesc);
     }
   }
 }
@@ -2059,7 +2080,11 @@ export function xaObjA64BuildIr(cmod0: unknown, lmod: unknown, topFn: unknown, f
       ? null
       : xaObjA64IrsRtRefs(cons(entryIr, cons(expIr, cons(cbIr, uIrs))), new Map(), null)
   );
-  const extraRoots = xaObjA64JitRoots(usesJitP, xaObjA64DarwinMainRoots(appleP, libP, xaObjRtRootsForOpts(cmod2, libP, hasFfi, exactP, null, irRefs, bcloFlbls)));
+  const ebRoots = ((al_truthy(libP) && al_truthy(xaFfiTgtHasEbHostP(tgtDesc))) ? xaFfiEbRtRoots() : null);
+  const extraRoots = xaAppendFast(
+    ebRoots,
+    xaObjA64JitRoots(usesJitP, xaObjA64DarwinMainRoots(appleP, libP, xaObjRtRootsForOpts(cmod2, libP, hasFfi, exactP, null, irRefs, bcloFlbls)))
+  );
   const uRefs0 = xaAirRtShakeScanModFns(xaAirModFuncs(lmod), null);
   const ffiFl = (al_truthy(usesJitP) ? cons(true, true) : xaObjFfiTyFlags(exps, exts, cbs));
   const objAlts = (
@@ -2178,7 +2203,7 @@ export function xaObjA64BuildIr(cmod0: unknown, lmod: unknown, topFn: unknown, f
   const watch = xaObjStrSetLoop(gdefs, new Map());
   const _dup = xaObjA64CheckDupLabels(dataAll, watch, xaObjA64CheckDupLabels(codeAll, watch, new Map()));
   const _xcol = xaObjCheckExternCollisions(exts, xaObjA64LabelSet(dataAll, xaObjA64LabelSet(codeAll, xaObjPairKeySet(tail(tail(rtSplit)), new Map()))));
-  return [codeAll, dataAll, head(tail(rtSplit)), gdefs, tail(tail(rtSplit))];
+  return [codeAll, dataAll, head(tail(rtSplit)), gdefs, tail(tail(rtSplit)), xaCmodXcmdbg(modf)];
 }
 
 /** Assemble an AArch64 ObjBundle from lowered IR in its own frame so `code-all`/`data-all` die before serialization. */
@@ -2198,18 +2223,29 @@ export function xaObjA64BuildBundle(ir: unknown, libP: unknown, libPfx: unknown,
 /** Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options. */
 /** @caps (!fs-ro !try) */
 export function xaObjFinishA64(cmod0: unknown, lmod: unknown, topFn: unknown, fnLblMap: unknown, dataMap: unknown, libP: unknown, libPfx: unknown, minos: unknown, sdk: unknown, exps: unknown, exts: unknown, tgtDesc: unknown, nurseryBytes: unknown, checkP: unknown): unknown {
-  const bundle = xaObjA64BuildBundle(xaObjA64BuildIr(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, minos, exps, exts, tgtDesc, nurseryBytes, checkP), libP, libPfx, minos, sdk, exts, tgtDesc);
+  const ir = xaObjA64BuildIr(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, minos, exps, exts, tgtDesc, nurseryBytes, checkP);
+  const dctx = nth(5n, ir);
+  const bundle = xaObjA64BuildBundle(ir, libP, libPfx, minos, sdk, exts, tgtDesc);
+  const dbg = ((pairp(tgtDesc) && (!al_truthy(xaTgtWasmP(tgtDesc)))) ? nth(8n, tgtDesc) : null);
   if (al_truthy(xaTgtAppleP(tgtDesc))) {
-    const pb = xaObjPruneBssBundle(bundle);
+    const sp = ((dbg === null) ? cons(bundle, null) : xaDwoSplitXdbgBundle(bundle));
+    const pb = xaObjPruneBssBundle(head(sp));
     const obj = xaObjMachoEmit(pb);
-    const dbg = nth(8n, tgtDesc);
     if ((dbg === null)) {
       return obj;
     } else {
-      return xaDwarfObjMachoAdd(obj, dbg, cons(xaObjBLocals(pb), xaObjBGlobals(pb)));
+      const tt = xaCmodTyptbl(cmod0);
+      const extra = [tail(sp), dctx, xaCmodXcmfuns(cmod0), (pairp(tt) ? head(tt) : null)];
+      return xaDwarfObjMachoAddExt(obj, dbg, cons(xaObjBLocals(pb), xaObjBGlobals(pb)), extra);
     }
-  } else {
+  } else if ((dbg === null)) {
     return xaObjElfEmit(bundle);
+  } else {
+    const sp = xaDwoSplitXdbgBundle(bundle);
+    const obj = xaObjElfEmit(head(sp));
+    const tt = xaCmodTyptbl(cmod0);
+    const extra = [tail(sp), dctx, xaCmodXcmfuns(cmod0), (pairp(tt) ? head(tt) : null)];
+    return xaDwarfObjAddExt(obj, dbg, extra);
   }
 }
 
@@ -2479,7 +2515,9 @@ export function xaObjPrepLmodFpc(forms: unknown, td: unknown, libP: unknown, pfx
       ? ((nth(8n, td)).get("dbg") ?? null)
       : null
   );
-  const cmod0 = ((wdbg === null) ? cmod0a : xaCmodUpd(cmod0a, _dbg, xaDwsCtx(nth(1n, wdbg))));
+  const odbg = ((pairp(td) && (!al_truthy(xaTgtWasmP(td)))) ? nth(8n, td) : null);
+  const dctx = ((!(wdbg === null)) ? xaDwsCtx(nth(1n, wdbg)) : ((pairp(odbg) && (xaListLen(odbg) > 5n)) ? nth(5n, odbg) : null));
+  const cmod0 = ((dctx === null) ? cmod0a : xaCmodUpd(cmod0a, _dbg, dctx));
   const ffi = xaCmodFfi(cmod0);
   const exts = (pairp(ffi) ? head(ffi) : null);
   const exps = (pairp(ffi) ? tail(ffi) : null);
@@ -3064,12 +3102,13 @@ export function xaCompileAirObjCli(): unknown {
       })()
       : true
   );
-  const adbg = (
-    ((al_truthy(xaTgtAppleP(td0)) || al_truthy(xaTgtCoffP(td0))) &&
-      (!((opts.get("debug-comp-dir") ?? null) === null)))
-      ? xaDwarfObjCliDbg(opts)
-      : null
-  );
+  const tname = xaTgtName(td0);
+  const adbg = (((opts.get("debug-comp-dir") ?? null) === null) ? null : ((al_truthy(xaTgtAppleP(td0)) ||
+    al_equal(tname, "x86-64-linux") ||
+    al_equal(tname, "aarch64-linux")) ? (() => {
+    const d0 = xaDwarfObjCliDbg(opts);
+    return append(d0, [xaDwsCtx(nth(1n, d0))]);
+  })() : (al_truthy(xaTgtCoffP(td0)) ? xaDwarfObjCliDbg(opts) : null)));
   const wdbg = (
     (al_truthy(xaTgtWasmP(td0)) && (!((opts.get("debug-comp-dir") ?? null) === null)))
       ? xaDwarfObjCliDbg(opts)

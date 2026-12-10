@@ -473,3 +473,506 @@
         (let* ((rngs (xa-dwl-fn-locs img (fx- (at f 0) vb) (fx- (at f 1) (at f 0)) (length names) a64))
                (r (xa-dwl-fn-params names rngs (at f 0) pos loc nil a64)))
           (xa-dwl-cu-params (cdr fs) funs ftypes img vb (put m (at f 0) (car r)) (cadr r) (cddr r) a64))))))
+
+;; ---------------------------------------------------------------------------
+;; Local variables (`DW_TAG_variable` + `.debug_loc`)
+;; ---------------------------------------------------------------------------
+
+;; DWARF 4 location expression bytes for local variable type `vty` (`"val"`, `"i64"`, `"f64"`, `"b1"`) at resolved
+;; location `xloc` (`(gpr . r)`, `(xmm . r)`, `(fpr . r)`, or `(mem . fp-off)`).
+(def xa-dwl-local-expr (vty xloc a64)
+  (let ((tag (car xloc))
+        (val (cdr xloc)))
+    (cond
+      ((eq tag 'gpr)
+       (if (equal vty "val")
+         (xa-dwl-expr val a64)
+         (xa-dw-u8 (fx+ 80 (xa-dwl-dwreg val a64)))))
+      ((or (eq tag 'xmm) (eq tag 'fpr))
+       (let ((dwr (if a64 (fx+ 64 val) (fx+ 17 val))))
+         (if (fx< dwr 32)
+           (xa-dw-u8 (fx+ 80 dwr))
+           (string-append (xa-dw-u8 144) (xa-dw-uleb dwr)))))
+      ((eq tag 'mem)
+       (let ((fb (string-append (xa-dw-u8 145) (xa-dw-sleb (fx- val 16)))))
+         (if (equal vty "val")
+           (string-append fb (xa-dwc-bytes (reverse (list 6 18 55 26 40 2 0 51 38 159))))
+           fb)))
+      (t ""))))
+
+;; Sign-extend an 8-bit unsigned byte `b`.
+(def xa-dwl-s8 (b) (if (fx>= b 128) (fx- b 256) b))
+
+;; Read a signed 32-bit little-endian integer at byte offset `i` of `s`.
+(def xa-dwl-s32 (s i)
+  (let ((u (fxor (char-code-at s i)
+                 (fxor (fxshl (char-code-at s (fx+ i 1)) 8)
+                       (fxor (fxshl (char-code-at s (fx+ i 2)) 16)
+                             (fxshl (char-code-at s (fx+ i 3)) 24))))))
+    (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+;; Skip x86-64 legacy prefixes and optional REX byte: returns `#(op-idx rex has-f2f3)`.
+(def xa-dwl-x64-pfx (s i end f2f3)
+  (if (fx>= i end)
+    (vec i 0 f2f3)
+    (let ((b (char-code-at s i)))
+      (cond
+        ((xa-dwc-legacy-pfx-p b)
+         (xa-dwl-x64-pfx s (fx+ i 1) end (or f2f3 (fx= b 242) (fx= b 243))))
+        ((and (fx>= b 64) (fx<= b 79)) (vec (fx+ i 1) b f2f3))
+        (t (vec i 0 f2f3))))))
+
+;; True when x86-64 instruction `[i, end)` of `s` may store to frame slot `[rbp + val, rbp + val + 8)`.
+(def xa-dwl-x64-fp-store-p (s i end val)
+  (let* ((pf (xa-dwl-x64-pfx s i end nil))
+         (oi (at pf 0))
+         (rex (at pf 1))
+         (f2f3 (at pf 2)))
+    (if (fx>= oi end)
+      nil
+      (let ((op (char-code-at s oi)))
+        (cond
+          ((or (fx= op 196) (fx= op 197)) t)
+          ((fx= op 15)
+           (if (fx>= (fx+ oi 2) end)
+             nil
+             (let* ((op2 (char-code-at s (fx+ oi 1)))
+                    (mi (fx+ oi 2))
+                    (m (char-code-at s mi))
+                    (is-w (or (fx= op2 17) (fx= op2 41) (fx= op2 126) (fx= op2 127) (fx= op2 214)
+                              (fx= op2 171) (fx= op2 179) (fx= op2 187) (fx= op2 186)
+                              (fx= op2 164) (fx= op2 165) (fx= op2 172) (fx= op2 173)
+                              (fx= op2 176) (fx= op2 177) (and (fx>= op2 144) (fx<= op2 159))))
+                    (sz (if (and (or (fx= op2 17) (fx= op2 41) (fx= op2 127)) (not f2f3)) 16 8)))
+               (if is-w (xa-dwl-x64-rbp-hit-p s mi end m rex val sz) nil))))
+          (t
+           (if (fx>= (fx+ oi 1) end)
+             nil
+             (let* ((mi (fx+ oi 1))
+                    (m (char-code-at s mi))
+                    (g (fxand (fxshr m 3) 7))
+                    (is-w (or (and (fx< op 56) (fx< (fxand op 7) 2))
+                              (and (fx>= op 128) (fx<= op 131) (not (fx= g 7)))
+                              (fx= op 134) (fx= op 135) (fx= op 136) (fx= op 137)
+                              (fx= op 192) (fx= op 193) (fx= op 198) (fx= op 199)
+                              (and (fx>= op 208) (fx<= op 211))
+                              (and (or (fx= op 246) (fx= op 247)) (or (fx= g 2) (fx= g 3)))
+                              (and (or (fx= op 254) (fx= op 255)) (fx< g 2)))))
+               (if is-w (xa-dwl-x64-rbp-hit-p s mi end m rex val 8) nil)))))))))
+
+;; True when ModRM `m` at `mi` targets `[rbp + disp]` overlapping `[rbp + val, rbp + val + 8)` with store width `sz`.
+(def xa-dwl-x64-rbp-hit-p (s mi end m rex val sz)
+  (if (or (not (fx= (fxand rex 1) 0)) (not (fx= (fxand m 7) 5)))
+    nil
+    (let ((md (fxshr m 6)))
+      (cond
+        ((and (fx= md 1) (fx< (fx+ mi 1) end))
+         (let ((d (xa-dwl-s8 (char-code-at s (fx+ mi 1)))))
+           (and (fx< d (fx+ val 8)) (fx> (fx+ d sz) val))))
+        ((and (fx= md 2) (fx< (fx+ mi 4) end))
+         (let ((d (xa-dwl-s32 s (fx+ mi 1))))
+           (and (fx< d (fx+ val 8)) (fx> (fx+ d sz) val))))
+        (t nil)))))
+
+;; True when 32-bit AArch64 instruction `w` may store to frame slot `[x29 + val, x29 + val + 8)`.
+;; Tracks `x16`/`x17` relative to `x29` via `x16o`/`x17o`, and fails closed on untracked `x16`/`x17` stores.
+(def xa-dwl-a64-fp-store-p (w val x16o x17o)
+  (let ((op0 (fxand (fxshr w 25) 15)))
+    (if (not (fx= (fxand op0 5) 4))
+      nil
+      (let* ((rn (fxand (fxshr w 5) 31))
+             (v (not (fx= (fxand w 67108864) 0)))
+             (has-b (or (fx= rn 29) (fx= rn 16) (fx= rn 17)))
+             (boff (cond ((fx= rn 29) 0) ((fx= rn 16) x16o) ((fx= rn 17) x17o) (t nil))))
+        (cond
+          ((not has-b) nil)
+          ((fx= (fxand w 973078528) 671088640)
+           (cond
+             ((not (fx= (fxand w 4194304) 0)) nil)
+             ((null boff) t)
+             (t
+              (let* ((imm7 (fxand (fxshr w 15) 127))
+                     (si7 (if (fx>= imm7 64) (fx- imm7 128) imm7))
+                     (opc (fxand (fxshr w 30) 3))
+                     (sc (cond (v (fxshl 4 opc)) ((fx= opc 2) 8) (t 4)))
+                     (d (fx+ boff (fx* si7 sc))))
+                (and (fx< d (fx+ val 8)) (fx> (fx+ d (fx* 2 sc)) val))))))
+          ((fx= (fxand w 989855744) 939524096)
+           (let ((opc (fxand (fxshr w 22) 3)))
+             (cond
+               ((not (or (fx= opc 0) (and v (fx= opc 2)))) nil)
+               ((or (null boff) (not (fx= (fxand w 3072) 0))) t)
+               (t
+                (let* ((imm9 (fxand (fxshr w 12) 511))
+                       (d (fx+ boff (if (fx>= imm9 256) (fx- imm9 512) imm9)))
+                       (sz (if (and v (fx= opc 2)) 16 (fxshl 1 (fxand (fxshr w 30) 3)))))
+                  (and (fx< d (fx+ val 8)) (fx> (fx+ d sz) val)))))))
+          ((fx= (fxand w 989855744) 956301312)
+           (let ((opc (fxand (fxshr w 22) 3)))
+             (cond
+               ((not (or (fx= opc 0) (and v (fx= opc 2)))) nil)
+               ((null boff) t)
+               (t
+                (let* ((imm12 (fxand (fxshr w 10) 4095))
+                       (sz (if (and v (fx= opc 2)) 16 (fxshl 1 (fxand (fxshr w 30) 3))))
+                       (d (fx+ boff (fx* imm12 sz))))
+                  (and (fx< d (fx+ val 8)) (fx> (fx+ d sz) val)))))))
+          (t nil))))))
+
+;; Update tracked `(x16-off . x17-off)` offsets relative to `x29` after 32-bit AArch64 instruction `w` with `eff`.
+(def xa-dwl-a64-track-x1617 (w eff x16o x17o)
+  (let* ((k (car eff))
+         (wm (cond ((fx= k 1) (cadr eff)) ((fx= k 2) (xa-dwl-a64-bit (cadr eff))) (t -1)))
+         (n16 (if (or (fx< wm 0) (not (fx= (fxand wm 65536) 0))) nil x16o))
+         (n17 (if (or (fx< wm 0) (not (fx= (fxand wm 131072) 0))) nil x17o))
+         (hi9 (fxand w 4286578688))
+         (is-add (fx= hi9 2432696320))
+         (is-sub (fx= hi9 3506438144)))
+    (if (not (or is-add is-sub))
+      (cons n16 n17)
+      (let ((rd (fxand w 31))
+            (rn (fxand (fxshr w 5) 31)))
+        (if (not (or (fx= rd 16) (fx= rd 17)))
+          (cons n16 n17)
+          (let* ((base (cond ((fx= rn 29) 0) ((fx= rn 16) x16o) ((fx= rn 17) x17o) (t nil)))
+                 (imm12 (fxand (fxshr w 10) 4095))
+                 (sh (fxand (fxshr w 22) 1))
+                 (mag (if (fx= sh 1) (fxshl imm12 12) imm12))
+                 (nv
+                   (cond
+                     ((null base) nil)
+                     (is-add (fx+ base mag))
+                     (t (fx- base mag)))))
+            (if (fx= rd 16) (cons nv n17) (cons n16 nv))))))))
+
+;; Bitmask of XMM registers written by x86-64 instruction `[i, end)` of `s`, or -1 when unknown/VEX.
+(def xa-dwl-fp-write-mask-x64 (s i end)
+  (let* ((pf (xa-dwl-x64-pfx s i end nil))
+         (oi (at pf 0))
+         (rex (at pf 1)))
+    (if (fx>= oi end)
+      0
+      (let ((op (char-code-at s oi)))
+        (cond
+          ((or (fx= op 196) (fx= op 197)) -1)
+          ((not (fx= op 15)) 0)
+          ((fx>= (fx+ oi 2) end) 0)
+          (t
+           (let* ((op2 (char-code-at s (fx+ oi 1)))
+                  (m (char-code-at s (fx+ oi 2)))
+                  (reg (xa-dwl-reg m rex))
+                  (mod3 (fx= (fxshr m 6) 3)))
+             (cond
+               ((or (fx= op2 16) (and (fx>= op2 18) (fx<= op2 22)) (fx= op2 40) (fx= op2 42)
+                    (and (fx>= op2 81) (fx<= op2 95)) (fx= op2 110) (fx= op2 111)
+                    (fx= op2 194) (fx= op2 198) (and (fx>= op2 208) (fx<= op2 213))
+                    (and (fx>= op2 216) (fx<= op2 255)))
+                (xa-dwl-bit reg))
+               ((or (fx= op2 17) (fx= op2 41) (fx= op2 126) (fx= op2 127) (fx= op2 214))
+                (if mod3 (xa-dwl-bit (xa-dwl-rm m rex)) 0))
+               ((or (fx= op2 46) (fx= op2 47) (fx= op2 44) (fx= op2 45) (fx= op2 80) (fx= op2 197) (fx= op2 215)
+                    (fx= op2 5) (fx= op2 11) (fx= op2 31) (fx= op2 49) (fx= op2 162) (fx= op2 163)
+                    (and (fx>= op2 64) (fx<= op2 79)) (and (fx>= op2 128) (fx<= op2 159))
+                    (fx= op2 164) (fx= op2 165) (fx= op2 171) (fx= op2 172) (fx= op2 173) (fx= op2 175)
+                    (fx= op2 179) (fx= op2 182) (fx= op2 183) (fx= op2 184) (fx= op2 186) (fx= op2 187)
+                    (fx= op2 188) (fx= op2 189) (fx= op2 190) (fx= op2 191) (and (fx>= op2 200) (fx<= op2 207)))
+                0)
+               (t -1)))))))))
+
+;; Bitmask of AArch64 FP/SIMD registers `v0..v31` written by 32-bit instruction `w`, or -1 when unknown.
+(def xa-dwl-fp-write-mask-a64 (w)
+  (let ((op0 (fxand (fxshr w 25) 15)))
+    (cond
+      ((fx= (fxand op0 7) 7)
+       (if (or (fx= (fxand w 4280351751) 505421824) (fx= (fxand w 4280290304) 505414656))
+         0
+         (fxshl 1 (fxand w 31))))
+      ((fx= (fxand op0 5) 4)
+       (if (fx= (fxand w 67108864) 0)
+         0
+         (let ((rt (fxand w 31))
+               (rt2 (fxand (fxshr w 10) 31)))
+           (cond
+             ((fx= (fxand w 973078528) 671088640)
+              (if (not (fx= (fxand w 4194304) 0)) (fxor (fxshl 1 rt) (fxshl 1 rt2)) 0))
+             ((or (fx= (fxand w 989855744) 939524096) (fx= (fxand w 989855744) 956301312))
+              (let ((opc (fxand (fxshr w 22) 3)))
+                (if (or (fx= opc 0) (fx= opc 2)) 0 (fxshl 1 rt))))
+             ((fx= (fxand w 989855744) 402653184) (fxshl 1 rt))
+             (t -1)))))
+      (t 0))))
+
+;; Map each instruction's end offset `nxt` to its start offset `rel` across `[off, off + fnlen)`.
+(def xa-dwl-prev-map (s off fnlen rel m a64)
+  (if (fx>= rel fnlen)
+    m
+    (let ((pk (if a64 (xa-dwa-decode s (fx+ off rel) (fx+ off fnlen)) (xa-dwc-decode s (fx+ off rel) (fx+ off fnlen)))))
+      (if (fx= pk 0)
+        m
+        (let ((nxt (fx+ rel (xa-dwc-pk-len pk))))
+          (xa-dwl-prev-map s off fnlen nxt (put m nxt rel) a64))))))
+
+;; True when the single machine instruction `[i, end)` of `s` writes the register in `xloc` (`gpr`/`xmm`/`fpr`),
+;; or unconditionally true for `mem` locations.
+(def xa-dwl-inst-writes-loc-p (s i end xloc a64)
+  (let ((tag (car xloc)))
+    (cond
+      ((eq tag 'mem) t)
+      ((eq tag 'gpr)
+       (let* ((r (cdr xloc))
+              (bit (if a64 (xa-dwl-a64-bit r) (xa-dwl-bit r)))
+              (eff (if a64 (xa-dwl-effect-a64 (xa-dwa-word s i)) (xa-dwl-effect s i end)))
+              (k (car eff)))
+         (cond
+           ((fx= k 1) (not (fx= (fxand (cadr eff) bit) 0)))
+           ((fx= k 2) (fx= (cadr eff) r))
+           ((fx= k 3) (or (fx= r 0) (if a64 (fx= r 1) (fx= r 2))))
+           (t nil))))
+      (t
+       (let* ((r (cdr xloc))
+              (w (if a64 (xa-dwa-word s i) 0))
+              (eff (if a64 (xa-dwl-effect-a64 w) (xa-dwl-effect s i end)))
+              (fpm (if a64 (xa-dwl-fp-write-mask-a64 w) (xa-dwl-fp-write-mask-x64 s i end))))
+         (cond
+           ((fx= (car eff) 3) (fx= r 0))
+           ((fx< fpm 0) nil)
+           (t (not (fx= (fxand fpm (fxshl 1 r)) 0)))))))))
+
+;; Collect sorted addresses of jump-table landing labels (`xjta_`/`xjtd_`/`xjtb_`) in `tbl` within `[lo, hi)`.
+(def xa-dwl-jt-addrs (lbls tbl lo hi acc)
+  (if (null lbls)
+    (xa-dwc-isort acc)
+    (let ((l (car lbls)))
+      (if (and (stringp l)
+               (or (xa-dw-prefix-p l "xjta_") (xa-dw-prefix-p l "xjtd_") (xa-dw-prefix-p l "xjtb_")))
+        (let ((a (xa-dw-lbl-addr (get tbl l))))
+          (xa-dwl-jt-addrs (cdr lbls) tbl lo hi (if (and (numberp a) (fx>= a lo) (fx< a hi)) (cons a acc) acc)))
+        (xa-dwl-jt-addrs (cdr lbls) tbl lo hi acc)))))
+
+;; Mark any jump-table landing addresses in `jts` falling within `[flo, fhi)` as internal branch targets in `tcnt`.
+(def xa-dwl-add-jt-targets (jts flo fhi tcnt)
+  (cond
+    ((or (null jts) (fx>= (car jts) fhi)) tcnt)
+    ((fx< (car jts) flo) (xa-dwl-add-jt-targets (cdr jts) flo fhi tcnt))
+    (t
+     (let ((rel (fx- (car jts) flo)))
+       (xa-dwl-add-jt-targets (cdr jts) flo fhi (put tcnt rel (fx+ (if (has tcnt rel) (get tcnt rel) 0) 1)))))))
+
+;; Collect offsets immediately following no-fall-through instructions in decoded list `decs` of `[off, off+fnlen)`.
+(def xa-dwl-nofall-set (s off decs m a64)
+  (if (null decs)
+    m
+    (let* ((d (car decs))
+           (rel (car d))
+           (pk (cdr d))
+           (nxt (fx+ rel (xa-dwc-pk-len pk)))
+           (eff (if a64
+                  (xa-dwl-effect-a64 (xa-dwa-word s (fx+ off rel)))
+                  (xa-dwl-effect s (fx+ off rel) (fx+ off nxt)))))
+      (xa-dwl-nofall-set s off (cdr decs) (if (fx= (car eff) 0) (put m nxt t) m) a64))))
+
+;; Walk final machine code `[off + i, off + fnlen)` to find the sound end offset of a local variable at `xloc`,
+;; stopping at overwrites (GPR/FPR/frame-slot), calls, frame teardown, unknown ops, terminators, and branch targets.
+(def xa-dwl-local-end-off (s off fnlen i start-off tcnt xloc x16o x17o a64)
+  (if (or (fx>= i fnlen) (and (fx> i start-off) (mapp tcnt) (has tcnt i)))
+    i
+    (let ((pk (if a64 (xa-dwa-decode s (fx+ off i) (fx+ off fnlen)) (xa-dwc-decode s (fx+ off i) (fx+ off fnlen)))))
+      (if (fx= pk 0)
+        i
+        (let* ((nxt (fx+ i (xa-dwc-pk-len pk)))
+               (kind (xa-dwc-pk-kind pk))
+               (tag (car xloc))
+               (w (if a64 (xa-dwa-word s (fx+ off i)) 0))
+               (eff (if a64 (xa-dwl-effect-a64 w) (xa-dwl-effect s (fx+ off i) (fx+ off nxt))))
+               (k (car eff)))
+          (cond
+            ((eq tag 'mem)
+             (let ((td (if a64 (or (fx= kind 6) (fx= kind 20)) (or (fx= kind 5) (fx= kind 6) (fx= kind 7)))))
+               (cond
+                 ((or td (fx= k 4)) i)
+                 ((fx= k 0) nxt)
+                 ((if a64
+                    (xa-dwl-a64-fp-store-p w (cdr xloc) x16o x17o)
+                    (xa-dwl-x64-fp-store-p s (fx+ off i) (fx+ off nxt) (cdr xloc)))
+                  i)
+                 (t
+                  (let ((nx (if a64 (xa-dwl-a64-track-x1617 w eff x16o x17o) nil)))
+                    (xa-dwl-local-end-off s off fnlen nxt start-off tcnt xloc
+                      (if a64 (car nx) nil) (if a64 (cdr nx) nil) a64))))))
+            ((fx= k 4) i)
+            ((fx= k 0) nxt)
+            ((eq tag 'gpr)
+             (let* ((r (cdr xloc))
+                    (bit (if a64 (xa-dwl-a64-bit r) (xa-dwl-bit r)))
+                    (cs (xa-dws-cs-gpr-p r a64)))
+               (cond
+                 ((and (fx= k 3) (not cs)) i)
+                 ((and (fx= k 1) (not (fx= (fxand (cadr eff) bit) 0))) i)
+                 ((and (fx= k 2) (fx= (cadr eff) r)) i)
+                 (t (xa-dwl-local-end-off s off fnlen nxt start-off tcnt xloc x16o x17o a64)))))
+            (t
+             (let* ((r (cdr xloc))
+                    (cs-fp (and a64 (fx>= r 8) (fx<= r 15)))
+                    (fpm (if a64 (xa-dwl-fp-write-mask-a64 w) (xa-dwl-fp-write-mask-x64 s (fx+ off i) (fx+ off nxt)))))
+               (cond
+                 ((and (fx= k 3) (not cs-fp)) i)
+                 ((or (fx< fpm 0) (not (fx= (fxand fpm (fxshl 1 r)) 0))) i)
+                 (t (xa-dwl-local-end-off s off fnlen nxt start-off tcnt xloc x16o x17o a64)))))))))))
+
+;; Find the first label in `lbls` that has an entry in `m`, returning `(lbl . val)` or nil.
+(def xa-dwl-find-fn-entry (lbls m)
+  (cond
+    ((or (null lbls) (not (mapp m))) nil)
+    ((has m (car lbls)) (cons (car lbls) (get m (car lbls))))
+    (t (xa-dwl-find-fn-entry (cdr lbls) m))))
+
+;; Append one `.debug_loc` single-range list `(saddr, eaddr, expr)` at offset `pos`, returning `(bytes . relocs)`.
+(def xa-dwl-one-loclist (saddr eaddr expr pos rel1)
+  (let ((bytes (xa-dw-join (list (xa-dw-u64 saddr) (xa-dw-u64 eaddr) (xa-dw-u16 (string-length expr)) expr
+                                 (xa-dw-u64 0) (xa-dw-u64 0))))
+        (rels (if (null rel1) nil (list (cons (fx+ pos 8) rel1) (cons pos rel1)))))
+    (cons bytes rels)))
+
+;; Validate one local record `rec` at its `xdbg_vs_*` start address, verifying branch-target, no-fall-through, and
+;; preceding-instruction register-write checks; returns `#(nm file line vty saddr eaddr expr nil)` or nil.
+(def xa-dwl-try-one-var (rec fstarts flo fhi img vb tcnt nofall pmap a64)
+  (let* ((idx (at rec 0))
+         (saddr (if (mapp fstarts) (get fstarts idx) nil)))
+    (if (or (not (numberp saddr)) (fx< saddr flo) (fx>= saddr fhi))
+      nil
+      (let ((soff (fx- saddr flo)))
+        (if (or (and (mapp tcnt) (has tcnt soff)) (and (mapp nofall) (has nofall soff)))
+          nil
+          (let* ((xloc (at rec 5))
+                 (off (fx- flo vb))
+                 (prel (if (mapp pmap) (get pmap soff) nil))
+                 (w-ok (or (eq (car xloc) 'mem)
+                           (and (numberp prel) (xa-dwl-inst-writes-loc-p img (fx+ off prel) (fx+ off soff) xloc a64)))))
+            (if (not w-ok)
+              nil
+              (let* ((eoff (xa-dwl-local-end-off img off (fx- fhi flo) soff soff tcnt xloc nil nil a64))
+                     (eaddr (fx+ flo eoff))
+                     (expr (xa-dwl-local-expr (at rec 4) xloc a64)))
+                (if (or (fx<= eaddr saddr) (fx> eaddr fhi) (fx= (string-length expr) 0))
+                  nil
+                  (vec (at rec 1) (at rec 2) (at rec 3) (at rec 4) saddr eaddr expr nil))))))))))
+
+;; Collect raw local variable records for one function, falling back to the boxed `val` record (slot 7) if an
+;; unboxed candidate fails machine-byte verification.
+(def xa-dwl-collect-raw-vars (recs fstarts flo fhi img vb tcnt nofall pmap a64 acc)
+  (if (null recs)
+    (reverse acc)
+    (let* ((rec (car recs))
+           (hit0 (xa-dwl-try-one-var rec fstarts flo fhi img vb tcnt nofall pmap a64))
+           (fb (if (and (null hit0) (fx> (vec-len rec) 7)) (at rec 7) nil))
+           (hit
+             (cond
+               ((not (null hit0)) hit0)
+               ((vecp fb)
+                (xa-dwl-try-one-var fb fstarts flo fhi img vb tcnt nofall pmap a64))
+               (t nil))))
+      (xa-dwl-collect-raw-vars (cdr recs) fstarts flo fhi img vb tcnt nofall pmap a64
+        (if (null hit) acc (cons hit acc))))))
+
+;; Clip any earlier local record in `done` with the same name as `nm` so its range ends at or before `inner-s`.
+(def xa-dwl-clip-outer (done nm inner-s acc)
+  (if (null done)
+    (reverse acc)
+    (let ((it (car done)))
+      (if (and (equal (at it 0) nm) (fx> (at it 5) inner-s))
+        (xa-dwl-clip-outer (cdr done) nm inner-s
+          (if (fx< (at it 4) inner-s)
+            (cons (vec (at it 0) (at it 1) (at it 2) (at it 3) (at it 4) inner-s (at it 6) (at it 7)) acc)
+            acc))
+        (xa-dwl-clip-outer (cdr done) nm inner-s (cons it acc))))))
+
+;; Resolve shadowed `let` bindings in `raws`: mark each shadowed inner binding for `DW_TAG_lexical_block` and clip
+;; any earlier outer binding of the same name at the inner binding's start address.
+(def xa-dwl-resolve-shadows (raws seen done)
+  (if (null raws)
+    done
+    (let* ((it (car raws))
+           (nm (at it 0)))
+      (if (has seen nm)
+        (let ((done1 (xa-dwl-clip-outer done nm (at it 4) nil))
+              (nit (vec (at it 0) (at it 1) (at it 2) (at it 3) (at it 4) (at it 5) (at it 6) t)))
+          (xa-dwl-resolve-shadows (cdr raws) seen (append done1 (list nit))))
+        (xa-dwl-resolve-shadows (cdr raws) (put seen nm t) (append done (list it)))))))
+
+;; Emit `.debug_loc` entries for shadow-resolved local records, producing
+;; `#(nm file line vty loc-off expr-or-nil block-p saddr eaddr)`: `(entries pos loc rels)`.
+(def xa-dwl-emit-var-locs (items pos loc rels rel1 acc)
+  (if (null items)
+    (list (reverse acc) pos loc rels)
+    (let* ((it (car items))
+           (saddr (at it 4))
+           (eaddr (at it 5))
+           (ll (xa-dwl-one-loclist saddr eaddr (at it 6) pos rel1)))
+      (xa-dwl-emit-var-locs (cdr items) (fx+ pos (string-length (car ll)))
+        (cons (car ll) loc) (append (cdr ll) rels) rel1
+        (cons (vec (at it 0) (at it 1) (at it 2) (at it 3) pos nil (at it 7) saddr eaddr) acc)))))
+
+;; Build `DW_TAG_variable` entries for one function's resolved locals using branch-target, no-fall-through, and
+;; preceding-instruction write guards. Fails closed (drops locals) when instruction decoding fails.
+(def xa-dwl-fn-vars (recs fstarts flo fhi img vb pos loc rels a64 rel1 jts acc)
+  (let* ((off (fx- flo vb))
+         (fnlen (fx- fhi flo))
+         (dec (xa-dwc-fn-decode img off (fx+ off fnlen) off nil a64)))
+    (if (not (car dec))
+      (list nil pos loc rels)
+      (let* ((decs (reverse (cdr dec)))
+             (tcnt0 (xa-dwl-target-counts (xa-dwc-fn-targets decs fnlen nil a64) (map)))
+             (tcnt (xa-dwl-add-jt-targets jts flo fhi tcnt0))
+             (nofall (xa-dwl-nofall-set img off decs (map) a64))
+             (pmap (xa-dwl-prev-map img off fnlen 0 (map) a64))
+             (raws (xa-dwl-collect-raw-vars recs fstarts flo fhi img vb tcnt nofall pmap a64 nil))
+             (resolved (xa-dwl-resolve-shadows raws (map) nil)))
+        (xa-dwl-emit-var-locs resolved pos loc rels rel1 acc)))))
+
+;; Parameter location-list relocations for Mach-O 64 (`rel1` non-nil) across ranges `rs` starting at `pos`.
+(def xa-dwl-param-loc-rels (rs pos rel1 acc)
+  (if (or (null rs) (null rel1))
+    acc
+    (let* ((r (car rs))
+           (e (xa-dwl-expr (nth 2 r) t))
+           (esz (fx+ 18 (string-length e))))
+      (xa-dwl-param-loc-rels (cdr rs) (fx+ pos esz) rel1 (cons (cons (fx+ pos 8) rel1) (cons (cons pos rel1) acc))))))
+
+;; Like `xa-dwl-fn-params`, also collecting Mach-O 64 `rel1` relocations on `.debug_loc` range entries.
+(def xa-dwl-fn-params-rel (names ranges base pos loc rels acc a64 rel1)
+  (if (null names)
+    (list (reverse acc) pos loc rels)
+    (let ((rs (if (pairp ranges) (car ranges) nil)))
+      (if (null rs)
+        (xa-dwl-fn-params-rel (cdr names) (if (pairp ranges) (cdr ranges) nil) base pos loc rels
+          (cons (cons (car names) nil) acc) a64 rel1)
+        (let ((ll (xa-dwl-loclist rs base nil a64))
+              (pr (xa-dwl-param-loc-rels rs pos rel1 rels)))
+          (xa-dwl-fn-params-rel (cdr names) (cdr ranges) base (fx+ pos (string-length ll)) (cons ll loc) pr
+            (cons (cons (car names) pos) acc) a64 rel1))))))
+
+;; Compute both formal parameters and local variables for all user records `fs`:
+;; returns `#(param-map var-map debug-loc-bytes loc-rels)`.
+(def xa-dwl-cu-all (fs funs ftypes img vb fn-locals-map var-starts jts a64 rel1 pm vm pos loc rels)
+  (if (null fs)
+    (vec pm vm (xa-dw-join (reverse loc)) rels)
+    (let* ((f (car fs))
+           (flo (at f 0))
+           (fhi (at f 1))
+           (jts1 (xa-dws-skip-below jts flo))
+           (pnames (if (and (not (null funs)) (at f 3) (fx= (at f 6) 0) (not (xa-dwl-f64-fn-p (at f 2) ftypes)))
+                     (xa-dwl-params (xa-sb-get-val (at f 2) funs))
+                     nil))
+           (pr (if (null pnames)
+                 (list nil pos loc rels)
+                 (xa-dwl-fn-params-rel pnames (xa-dwl-fn-locs img (fx- flo vb) (fx- fhi flo) (length pnames) a64)
+                   flo pos loc rels nil a64 rel1)))
+           (pm1 (if (null (nth 0 pr)) pm (put pm flo (nth 0 pr))))
+           (lhit (if (and (at f 3) (mapp fn-locals-map)) (xa-dwl-find-fn-entry (at f 7) fn-locals-map) nil))
+           (vr (if (null lhit)
+                 (list nil (nth 1 pr) (nth 2 pr) (nth 3 pr))
+                 (xa-dwl-fn-vars (cdr lhit) (if (mapp var-starts) (get var-starts (car lhit)) nil)
+                   flo fhi img vb (nth 1 pr) (nth 2 pr) (nth 3 pr) a64 rel1 jts1 nil)))
+           (vm1 (if (null (nth 0 vr)) vm (put vm flo (nth 0 vr)))))
+      (xa-dwl-cu-all (cdr fs) funs ftypes img vb fn-locals-map var-starts jts1 a64 rel1
+        pm1 vm1 (nth 1 vr) (nth 2 vr) (nth 3 vr)))))

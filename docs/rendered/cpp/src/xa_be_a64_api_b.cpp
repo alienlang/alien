@@ -5622,14 +5622,27 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         return al_cons(true, nullptr);
       }
     }();
+    const auto dfin = xa_dws_a64_finish_fn(
+      ir_list,
+      al_tail(em),
+      xa_be_a64_fn_lbl(fname, fn_lbl_map),
+      air_l_fn,
+      loc_map,
+      vmap,
+      fr,
+      (!(al_eq(ir_rcs, ir_tco))),
+      (!(al_eq(ir_list, ir_pp))),
+      new_cmod,
+      ev_p
+    );
     if (al_is_null(al_head(chk))) {
       return xa_air_err(al_cat("Post-emission A64 IR check failed in ", al_cat(fname, al_cat(": ", xa_be_a64_join_errs(al_tail(chk))))));
     } else {
       return xa_air_ok(
         xa_be_a64_ev_payload(
           ev_p,
-          al_if(al_truthy(ev_p), [&]() { return ir_list; }, [&]() { return xa_dws_a64_label(ir_list, al_tail(em), xa_be_a64_fn_lbl(fname, fn_lbl_map)); }),
-          xa_dws_x64_reset(new_cmod),
+          al_head(dfin),
+          al_tail(dfin),
           al_list(n_vregs, n_gc_slots, tot_bytes, xa_air_ra_res_mode(ra_res)),
           std::vector<AlVal>{
             air_l_fn,
@@ -5825,7 +5838,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Fork a clean per-worker `cmod` with a disjoint label-id base and empty local intern logs for parallel compilation.
 [[nodiscard]] AlVal xa_be_a64_cmod_chunk_init(auto mod, auto base_id) {
   const auto v = al_tail(al_tail(al_tail(mod)));
-  const auto nv = al_put(al_put(al_put(al_put(al_put(al_put(v, int64_t{5}, nullptr), int64_t{7}, nullptr), int64_t{9}, nullptr), int64_t{11}, nullptr), int64_t{12}, nullptr), int64_t{13}, nullptr);
+  const auto nv = al_put(al_put(al_put(al_put(al_put(al_put(al_put(v, int64_t{5}, nullptr), int64_t{7}, nullptr), int64_t{9}, nullptr), int64_t{11}, nullptr), int64_t{12}, nullptr), int64_t{13}, nullptr), int64_t{23}, xa_dws_dbg_worker(al_at_c<23>(v), base_id));
   return al_cons(nullptr, al_cons(nullptr, al_cons(base_id, nv)));
 }
 
@@ -5975,7 +5988,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         res_vec,
         al_fx_add(idx, int64_t{1}),
         nchunks,
-        cmod,
+        xa_dws_merge_dbg_cm(cmod, cm),
         new_id,
         xa_rev_prepend(cirs, irs_rev),
         xa_be_a64_par_merge_intern(csymord, syms),
@@ -6180,7 +6193,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         res_vec,
         al_fx_add(idx, int64_t{1}),
         nchunks,
-        cmod,
+        xa_dws_merge_dbg_cm(cmod, cm),
         new_id,
         al_cons(ch, chunks_rev),
         xa_be_a64_par_merge_intern(csymord, syms),
@@ -7106,7 +7119,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         res_vec,
         al_fx_add(idx, int64_t{1}),
         nchunks,
-        cmod,
+        xa_dws_merge_dbg_cm(cmod, cm),
         new_id,
         al_cons(ch, chunks_rev),
         xa_rev_prepend(curefs, urefs_rev),

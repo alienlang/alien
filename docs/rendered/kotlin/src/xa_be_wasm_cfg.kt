@@ -1172,7 +1172,12 @@ fun xaBeWasmMayGrowP(ins: Any?, ng: Any?): Any? {
         xaBeWasmSafepointP(ins, ng) != null -> {
             return true
         }
-        (op == "call.ext.raw" || op == "l.sys" || op == "call" || op == "call.u" || op == "call.clo") -> {
+        (op == "call.ext.raw" ||
+            op == "l.sys" ||
+            op == "l.store.wb" ||
+            op == "call" ||
+            op == "call.u" ||
+            op == "call.clo") -> {
             return true
         }
         op == "call.rt" -> {

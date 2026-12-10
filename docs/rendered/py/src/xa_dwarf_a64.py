@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 20 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 23 fns, 0 structs | 1 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -9,6 +9,7 @@ def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -110,31 +111,101 @@ def xa_dwa_ldst_wb_p(w, pair):
             al_bool(al_num_eq((w & 991955968), 941624320))
         )
 
-# Classify a load/store word: the frame-record pair forms, any load or write-back into x29 (kind 14), any
-# write-back to sp (kind 13), or nil (plain).
+# True when AArch64 load/store word `w` (`pair` for paired forms) writes GPR `x29` (excludes FP/SIMD `V=1`
+# accesses, covers unsigned/signed single-reg loads, PC-relative literals, `ldraa`/`ldrab`, and exclusive/atomic ops).
+def xa_dwa_ldst_writes_x29_p(w, pair):
+    rt = (w & 31)
+    rt2 = ((w >> 10) & 31)
+    rs = ((w >> 16) & 31)
+    v = al_bool((not al_num_eq((w & 67108864), 0)))
+    load = al_bool((not al_num_eq((w & 4194304), 0)))
+    if al_truthy(v):
+        return None
+    elif al_truthy(pair):
+        return ((al_bool(al_num_eq(rt, 29)) or al_bool(al_num_eq(rt2, 29))) if al_truthy(load) else None)
+    elif al_num_eq((w & 1056964608), 134217728):
+        if al_num_eq((w & 10485760), 10485760):
+            return al_bool(al_num_eq(rs, 29))
+        elif al_num_eq((w & 2157969408), 2097152):
+            return al_bool(al_num_eq((rs & 30), 28))
+        elif al_truthy(load):
+            return (
+                al_bool(al_num_eq(rt, 29)) or
+                (al_bool((not al_num_eq((w & 2097152), 0))) and al_bool(al_num_eq(rt2, 29)))
+            )
+        else:
+            return al_bool(al_num_eq(rs, 29))
+    elif (not al_num_eq(rt, 29)):
+        return None
+    elif al_num_eq((w & 1006632960), 939524096):
+        return (
+            al_bool((not al_num_eq((w & 12582912), 0))) or
+            (
+                al_bool(al_num_eq((w & 991955968), 941621248)) or
+                al_bool(al_num_eq((w & 991953920), 941622272))
+            )
+        )
+    elif al_num_eq((w & 1056964608), 419430400):
+        return al_bool((not al_num_eq((w & 12582912), 0)))
+    elif al_num_eq((w & 1006632960), 402653184):
+        return al_bool((not al_num_eq((w >> 30), 3)))
+    else:
+        return None
+
+# True when FP/SIMD data-processing word `w` writes a general register: FP-to-integer and FP-to-fixed-point
+# conversions, `fmov` to a general register, `fjcvtzs`, and Advanced SIMD `smov`/`umov` (all other forms write V regs).
+def xa_dwa_fp_writes_gpr_p(w):
+    opc = ((w >> 16) & 7)
+    if al_num_eq((w & 1595997184), 505413632):
+        return (
+            al_bool((opc < 2)) or
+            (al_bool(al_num_eq(opc, 4)) or (al_bool(al_num_eq(opc, 5)) or al_bool(al_num_eq(opc, 6))))
+        )
+    elif al_num_eq((w & 1595932672), 503316480):
+        return al_bool((opc < 2))
+    else:
+        return (
+            al_bool(al_num_eq((w & 3219192832), 234892288)) or
+            al_bool(al_num_eq((w & 3219192832), 234896384))
+        )
+
+# Classify a load/store word: the frame-record pair forms, simultaneous x29 + sp writes (kind 15), any load or
+# write-back into x29 (kind 14), any write-back to sp (kind 13), or nil (plain).
 def xa_dwa_cls_ldst(w):
     rt = (w & 31)
     rn = ((w >> 5) & 31)
     rt2 = ((w >> 10) & 31)
-    pair = al_bool(al_num_eq((w & 973078528), 671088640))
-    load = al_bool((not al_num_eq((w & 4194304), 0)))
-    if al_num_eq((w & 4290805759), 2843769853):
-        return xa_dwc_pk(4, 19, al_wrap((-8 * xa_dwa_sext(((w >> 15) & 127), 7))))
-    elif al_num_eq((w & 4290805759), 2831186941):
-        return xa_dwc_pk(4, 20, al_wrap((8 * xa_dwa_sext(((w >> 15) & 127), 7))))
-    elif (al_truthy(pair) and al_truthy(load) and (al_num_eq(rt, 29) or al_num_eq(rt2, 29))):
-        return xa_dwc_pk(4, 14, 0)
-    elif ((not al_truthy(pair)) and
-        al_num_eq(rt, 29) and
-        ((al_truthy(load) and al_num_eq((w & 1006632960), 939524096)) or
-            al_num_eq((w & 991953920), 941622272))):
-        return xa_dwc_pk(4, 14, 0)
-    elif (al_num_eq(rn, 29) and al_truthy(xa_dwa_ldst_wb_p(w, pair))):
-        return xa_dwc_pk(4, 14, 0)
-    elif (al_num_eq(rn, 31) and al_truthy(xa_dwa_ldst_wb_p(w, pair))):
-        return xa_dwc_pk(4, 13, 0)
-    else:
+    rs = ((w >> 16) & 31)
+    if ((not al_num_eq(rn, 31)) and
+        (not al_num_eq(rn, 29)) and
+        (not al_num_eq(rt, 29)) and
+        (not al_num_eq(rt2, 29)) and
+        (not al_num_eq((rs & 30), 28))):
         return None
+    else:
+        pair = al_bool(al_num_eq((w & 973078528), 671088640))
+        wb = (xa_dwa_ldst_wb_p(w, pair) if (al_num_eq(rn, 29) or al_num_eq(rn, 31)) else None)
+        w_fp = al_or(
+            (wb if al_num_eq(rn, 29) else None),
+            lambda: (
+                xa_dwa_ldst_writes_x29_p(w, pair)
+                if (al_num_eq(rt, 29) or al_num_eq(rt2, 29) or al_num_eq((rs & 30), 28))
+                else None
+            )
+        )
+        w_sp = (wb if al_num_eq(rn, 31) else None)
+        if al_num_eq((w & 4290805759), 2843769853):
+            return xa_dwc_pk(4, 19, al_wrap((-8 * xa_dwa_sext(((w >> 15) & 127), 7))))
+        elif al_num_eq((w & 4290805759), 2831186941):
+            return xa_dwc_pk(4, 20, al_wrap((8 * xa_dwa_sext(((w >> 15) & 127), 7))))
+        elif (al_truthy(w_fp) and al_truthy(w_sp)):
+            return xa_dwc_pk(4, 15, 0)
+        elif al_truthy(w_fp):
+            return xa_dwc_pk(4, 14, 0)
+        elif al_truthy(w_sp):
+            return xa_dwc_pk(4, 13, 0)
+        else:
+            return None
 
 # Decode the AArch64 instruction at offset `i` of `s` into a packed record (0 when it runs past `end`).
 def xa_dwa_decode(s, i, end):
@@ -163,11 +234,43 @@ def xa_dwa_decode(s, i, end):
                 return b
         elif (al_num_eq((op0 & 7), 5) and al_num_eq((w & 31), 29)):
             return xa_dwc_pk(4, 14, 0)
+        elif (al_num_eq((op0 & 7), 7) and al_num_eq((w & 31), 29) and al_truthy(xa_dwa_fp_writes_gpr_p(w))):
+            return xa_dwc_pk(4, 14, 0)
         else:
             if al_num_eq((w >> 16), 0):
                 return xa_dwc_pk(4, 12, 0)
             else:
                 return xa_dwc_pk(4, 0, 0)
+
+# Rewrite `ldp x29, x30, [sp], #16` (kind 20) to kind 22 when it immediately closes a straight-line
+# `stp x29, x30, [sp, #-16]!; bl <ext>; ldp x29, x30, [sp], #16` call bracket (such as `qs-chk`) with no internal
+# branch landing on the `bl` or `ldp`.
+def xa_dwa_mark_call_brackets(evs, fnlen, tgts, acc):
+    if (evs is None):
+        return reverse(acc)
+    else:
+        e0 = head(evs)
+        r1 = tail(evs)
+        e1 = (head(r1) if pairp(r1) else None)
+        r2 = (tail(r1) if pairp(r1) else None)
+        e2 = (head(r2) if pairp(r2) else None)
+        p0 = head(e0)
+        pk0 = tail(e0)
+        if (pairp(e1) and
+            pairp(e2) and
+            al_num_eq(xa_dwc_pk_kind(pk0), 19) and
+            al_num_eq(xa_dwc_pk_arg(pk0), 16) and
+            al_num_eq(head(e1), al_wrap((p0 + 4))) and
+            al_num_eq(xa_dwc_pk_kind(tail(e1)), 18) and
+            (xa_dwc_ev_target(e1, fnlen, True) < 0) and
+            (not al_truthy(xa_dwc_cs_target_in_p(tgts, al_wrap((p0 + 4))))) and
+            al_num_eq(head(e2), al_wrap((p0 + 8))) and
+            al_num_eq(xa_dwc_pk_kind(tail(e2)), 20) and
+            al_num_eq(xa_dwc_pk_arg(tail(e2)), 16) and
+            (not al_truthy(xa_dwc_cs_target_in_p(tgts, al_wrap((p0 + 8)))))):
+            return xa_dwa_mark_call_brackets(tail(r2), fnlen, tgts, cons(cons(head(e2), xa_dwc_pk(4, 22, 16)), cons(e1, cons(e0, acc))))
+        else:
+            return xa_dwa_mark_call_brackets(r1, fnlen, tgts, cons(e0, acc))
 
 # True for an AArch64 callee-saved GPR tracked in `.debug_frame` (x19..x28).
 def xa_dwa_cs_reg_p(r):
@@ -190,7 +293,8 @@ def xa_dwa_pre_clean_p(s, off, i, end):
         else:
             return xa_dwa_pre_clean_p(s, off, al_wrap((i + 4)), end)
 
-# First `stp x29, x30, [sp, #-N]!` event in `evs` with positive 8-byte-aligned frame push `N`, or nil.
+# First prologue `stp x29, x30, [sp, #-N]!` event in `evs` with positive 8-byte-aligned frame push `N`
+# (skipping closed `stp; bl; ldp` call brackets marked with kind 22), or nil.
 def xa_dwa_find_stp(evs):
     if (evs is None):
         return None
@@ -201,7 +305,14 @@ def xa_dwa_find_stp(evs):
                 (al_bool((xa_dwc_pk_arg(pk) > 0)) and al_bool(al_num_eq((xa_dwc_pk_arg(pk) & 7), 0)))
             )
     )(tail(head(evs)))):
-        return head(evs)
+        r1 = tail(evs)
+        r2 = (tail(r1) if pairp(r1) else None)
+        if (pairp(r2) and
+            al_num_eq(xa_dwc_pk_kind(tail(head(r2))), 22) and
+            al_num_eq(head(head(r2)), al_wrap((head(head(evs)) + 8)))):
+            return xa_dwa_find_stp(tail(r2))
+        else:
+            return head(evs)
     else:
         return xa_dwa_find_stp(tail(evs))
 
@@ -330,7 +441,7 @@ def xa_dwa_cs_mark(evs, p, acc):
         return xa_dwa_cs_mark(tail(evs), p, cons(head(evs), acc))
 
 # Final link of every AArch64 static ELF: an ordinary build gets `xa-be-a64-link-runtime-packed` unchanged; a module
-# flagged `:dbg` gets `#(xa-dwarf-capture parts funs ftypes)` instead, matching the x86-64 finisher's shape.
+# flagged `:dbg` gets `#(xa-dwarf-capture parts funs ftypes dbg-ctx)` instead, matching the x86-64 finisher's shape.
 def xa_dwarf_a64_link(cmod, code_chunks, rt_data, udata, jit_note_p):
     if (xa_cmod_xcmdbg(cmod) is None):
         return xa_be_a64_link_runtime_packed(code_chunks, rt_data, udata, jit_note_p)
@@ -339,7 +450,8 @@ def xa_dwarf_a64_link(cmod, code_chunks, rt_data, udata, jit_note_p):
             sym("xa-dwarf-capture"),
             xa_be_a64_link_runtime_parts(code_chunks, rt_data, udata, jit_note_p),
             xa_cmod_xcmfuns(cmod),
-            (lambda tt: (head(tt) if pairp(tt) else None))(xa_cmod_typtbl(cmod))
+            (lambda tt: (head(tt) if pairp(tt) else None))(xa_cmod_typtbl(cmod)),
+            xa_cmod_xcmdbg(cmod)
         ]
 
 # `-g` twin of `xa-compile-air-a64-to-elf-full-prof`: compiles exactly as it does with the module flagged `:dbg`, then

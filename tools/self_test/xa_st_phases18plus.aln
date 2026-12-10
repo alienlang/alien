@@ -433,8 +433,8 @@
        ("Security error" "symlink") "Phase17D-rej-symlink-entrydir")
       (:fail (cli-bin "--compiler" comp "--file" (xat-path-join rentry "main.aln") "--auto-xao" "--shake" "--bin" bad-out)
        ("does not support --shake") "Phase17D-rej-autoxao-shake")
-      (:fail (cli-bin "--compiler" comp "--file" (xat-path-join rentry "main.aln") "--auto-xao" "--target" "aarch64-linux" "-O2" "--bin" bad-out)
-       ("does not support -O2") "Phase17D-rej-autoxao-a64-o2")
+      (:fail (cli-bin "--compiler" comp "--file" (xat-path-join rentry "main.aln") "--auto-xao" "--target" "aarch64-linux" "--acr" "--bin" bad-out)
+       ("--acr" "x86-64-linux only") "Phase17D-rej-autoxao-a64-acr")
       (:fail (cli-bin "--compiler" comp "--file" (xat-path-join rentry "main.aln") "--auto-xao" "--trace" "*" "--bin" bad-out)
        ("does not support --trace") "Phase17D-rej-autoxao-trace"))))
 

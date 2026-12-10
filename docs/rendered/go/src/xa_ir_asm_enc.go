@@ -12,6 +12,7 @@ type AlPair struct {
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
 func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
+func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -4422,7 +4423,22 @@ func xaObjChunksStr(xs any) any {
 
 // Return true when label string starts with '.' (compiler-internal basic-block label).
 func xaObjDotLblP(s any) any {
-	return (stringp(s) && (alLen(s) > 0) && (alAt(s, 0) == 46))
+	return alAnd(
+		stringp(s),
+		func() any {
+			return alAnd(
+				(alLen(s) > 0),
+				func() any {
+					return alOr(
+						(alAt(s, 0) == 46),
+						func() any {
+							return alAnd((alLen(s) >= 5), func() any { return stringEqAt(s, 0, "xdbg_") })
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // Pass 1 for relocatable .text/.data: compute section size, label map (name -> off), and ordered (name . off) list;

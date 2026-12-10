@@ -1971,7 +1971,16 @@ func xaAirOpInfo(_ op: Any?) -> Any? {
 func xaAirVErrFmt(_ fnName: Any?, _ blkName: Any?, _ src: Any?, _ msg: String) -> String {
     let p0 = "[AIR verify] " + String(fnName)
     let p1 = (blkName == nil ? p0 : xaCat4(p0, " (", String(blkName), ")"))
-    let p2 = (src == nil ? p1 : xaCat4(p1, " (src ", String(src), ")"))
+    let spos = ({
+        if numberp(src) {
+            return src
+        } else if (vecp(src) && Int64(src.count) >= 2 && src[0] == "inl") {
+            return src[1]
+        } else {
+            return src
+        }
+    }())
+    let p2 = (spos == nil ? p1 : xaCat4(p1, " (src ", String(spos), ")"))
     return xaCat3(p2, ": ", msg)
 }
 

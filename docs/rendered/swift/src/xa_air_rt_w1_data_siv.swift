@@ -2700,11 +2700,12 @@ private func xaAirRtW1dExtBytesCore() -> Any? {
                         "let*",
                         [["p", "i64", ["call", "rt_alloc", 48]], ["pp", "ptr", ["i64->ptr", "p"]]],
                         ["store", "i64", "pp", 0, 12352],
-                        ["call-void", "rt_rem_slot", ["+", "p", 8], ["val->i64", "s"]],
+                        ["store", "i64", "pp", 8, 7],
                         ["store", "i64", "pp", 16, 0],
                         ["store", "i64", "pp", 24, "slen"],
                         ["store", "i64", "pp", 32, 0],
                         ["store", "i64", "pp", 40, 0],
+                        ["call-void", "rt_rem_slot", ["+", "p", 8], ["val->i64", "s"]],
                         ["ret", ["i64->val", ["or", "p", 5]]]
                     ]
                 ]
@@ -2930,16 +2931,12 @@ private func xaAirRtW1dExtBytesOps() -> Any? {
                                 ["oid", "i64", ["load", "i64", "vp", 40]]
                             ],
                             ["store", "i64", "pp", 0, 12352],
-                            [
-                                "if",
-                                ["==", "bk", 7],
-                                ["store", "i64", "pp", 8, 7],
-                                ["call-void", "rt_rem_slot", ["+", "p", 8], "bk"]
-                            ],
+                            ["store", "i64", "pp", 8, 7],
                             ["store", "i64", "pp", 16, ["+", "bo", "off"]],
                             ["store", "i64", "pp", 24, "n"],
                             ["store", "i64", "pp", 32, "sg"],
                             ["store", "i64", "pp", 40, "oid"],
+                            ["if", ["!=", "bk", 7], ["call-void", "rt_rem_slot", ["+", "p", 8], "bk"]],
                             ["ret", ["i64->val", ["or", "p", 5]]]
                         ]
                     ]
@@ -3190,10 +3187,7 @@ private func xaAirRtW1dExtBytesOpsB() -> Any? {
                             "let*",
                             [
                                 ["klen", "i64", ["load", "i64", ["i64->ptr", ["-", "kw", 2]], 8]],
-                                ["mlen", "i64", ["if", ["<", "n", "klen"], "n", "klen"]],
-                                ["p1", "ptr", ["i64->ptr", ["+", "base", "off"]]],
-                                ["p2", "ptr", ["i64->ptr", ["+", ["-", "kw", 2], 16]]],
-                                ["i", "i64", 0]
+                                ["mlen", "i64", ["if", ["<", "n", "klen"], "n", "klen"]]
                             ],
                             [
                                 "if",
@@ -3201,22 +3195,30 @@ private func xaAirRtW1dExtBytesOpsB() -> Any? {
                                 ["call-void", "rt_w1d_sb_charge", ["+", ["shr", "mlen", 12], 1]]
                             ],
                             [
-                                "while",
-                                ["<", "i", "mlen"],
+                                "let",
                                 [
-                                    "let",
-                                    [
-                                        ["b1", "i64", ["zext", "i64", ["loadx", "i8", "p1", "i", 1, 0]]],
-                                        ["b2", "i64", ["zext", "i64", ["loadx", "i8", "p2", "i", 1, 0]]]
-                                    ],
-                                    ["if", ["<", "b1", "b2"], ["ret", ["i64->val", -8]]],
-                                    ["if", [">", "b1", "b2"], ["ret", ["i64->val", 8]]]
+                                    ["p1", "ptr", ["i64->ptr", ["+", "base", "off"]]],
+                                    ["p2", "ptr", ["i64->ptr", ["+", ["-", ["val->i64", "key"], 2], 16]]],
+                                    ["i", "i64", 0]
                                 ],
-                                ["set!", "i", ["+", "i", 1]]
-                            ],
-                            ["if", ["<", "n", "klen"], ["ret", ["i64->val", -8]]],
-                            ["if", [">", "n", "klen"], ["ret", ["i64->val", 8]]],
-                            ["ret", ["i64->val", 0]]
+                                [
+                                    "while",
+                                    ["<", "i", "mlen"],
+                                    [
+                                        "let",
+                                        [
+                                            ["b1", "i64", ["zext", "i64", ["loadx", "i8", "p1", "i", 1, 0]]],
+                                            ["b2", "i64", ["zext", "i64", ["loadx", "i8", "p2", "i", 1, 0]]]
+                                        ],
+                                        ["if", ["<", "b1", "b2"], ["ret", ["i64->val", -8]]],
+                                        ["if", [">", "b1", "b2"], ["ret", ["i64->val", 8]]]
+                                    ],
+                                    ["set!", "i", ["+", "i", 1]]
+                                ],
+                                ["if", ["<", "n", "klen"], ["ret", ["i64->val", -8]]],
+                                ["if", [">", "n", "klen"], ["ret", ["i64->val", 8]]],
+                                ["ret", ["i64->val", 0]]
+                            ]
                         ]
                     ]
                 ]

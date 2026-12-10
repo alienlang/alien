@@ -220,6 +220,7 @@ template <typename R, typename T> inline R al_narrow(T&& x) {
   } else { (void)x; return R{}; }
 }
 template <typename A, typename F> inline AlVal al_and(const A& a, F&& b) { return al_truthy(a) ? AlVal(b()) : AlVal(nullptr); }
+template <typename A, typename F> inline AlVal al_or(const A& a, F&& b) { return al_truthy(a) ? AlVal(a) : AlVal(b()); }
 template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   using R1 = std::decay_t<std::invoke_result_t<F1>>;
   using R2 = std::decay_t<std::invoke_result_t<F2>>;
@@ -497,6 +498,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
   else return AlVal(xs);
+}
+inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string& pat) {
+  if (pos < 0 || static_cast<std::size_t>(pos) + pat.size() > s.size()) return false;
+  return s.compare(static_cast<std::size_t>(pos), pat.size(), pat) == 0;
 }
 template <typename C> inline std::string al_bytes_concat(const C& xs) {
   if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {
@@ -7084,7 +7089,22 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Return true when label string starts with '.' (compiler-internal basic-block label).
 [[nodiscard]] AlVal xa_obj_dot_lbl_p(auto s) {
-  return (al_is_str(s) && (al_len(s) > int64_t{0}) && (al_at_c<0>(s) == int64_t{46}));
+  return al_and(
+    al_is_str(s),
+    [&]() -> AlVal {
+      return al_and(
+        (al_len(s) > int64_t{0}),
+        [&]() -> AlVal {
+          return al_or(
+            (al_at_c<0>(s) == int64_t{46}),
+            [&]() -> AlVal {
+              return ((al_len(s) >= int64_t{5}) && al_string_eq_at(s, int64_t{0}, "xdbg_"));
+            }
+          );
+        }
+      );
+    }
+  );
 }
 
 /// Pass 1 for relocatable .text/.data: compute section size, label map (name -> off), and ordered (name . off) list;

@@ -1362,8 +1362,8 @@
          (fx-res (xa-be-x64-fix-ext-jcc (car sw-res) fr (cdr sw-res) (not (eq ir-rcs ir-peep))))
          (ir-dead (xa-be-x64-drop-dead-blks (car fx-res) nil))
          (ir-clean (if isr-p ir-dead (xa-be-x64-compact-raw-frame ir-dead air-l-fn fr noguard-p has-fp-get))))
-    (cons (xa-dws-x64-label (xa-be-x64-guard-sink ir-clean (cdr fx-res)) dbg-m fn-lbl)
-          (xa-dws-x64-reset (cdr fx-res)))))
+    (xa-dws-x64-finish-fn (xa-be-x64-guard-sink ir-clean (cdr fx-res)) dbg-m fn-lbl air-l-fn loc-map vmap fr
+      (not (eq ir-rcs ir-peep)) (not (eq ir-clean ir-dead)) (cdr fx-res))))
 
 ;; Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list with optional `sv-m`.
 (def xa-be-x64-emit-fn-body-sv (air-l-fn ra-res loc-map vmap fr fn-lbl-map data-map fn-lbl entry-aliases noguard-p blk-lbl-map bmap use-cnt-m bjoin-m emit-ord target clo-self-vids cmod1 sv-m)

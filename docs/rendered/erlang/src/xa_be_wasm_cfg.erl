@@ -1253,6 +1253,7 @@ xa_be_wasm_may_grow_p(Ins, Ng) ->
         true -> true;
         false -> case ((Op =:= "call.ext.raw") orelse
             (Op =:= "l.sys") orelse
+            (Op =:= "l.store.wb") orelse
             (Op =:= "call") orelse
             (Op =:= "call.u") orelse
             (Op =:= "call.clo")) of
