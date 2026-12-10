@@ -137,6 +137,7 @@
            (fx>= cp 0) (fx<= cp tt)
            (fx<= d-gy 65535) (fx<= f-gy 65535)
            (moe-index-ok-p tt dd) (moe-index-ok-p tt ee) (moe-index-ok-p tt kk)
+           (fx<= (fx* tt kk) 4294967040)
            (moe-index-ok-p (fx* tt kk) dd)
            (moe-index-ok-p ee ec)
            (moe-index-ok-p (fx* ee ec) dd)
@@ -315,14 +316,6 @@
   (def guard-2d ((threads i64) (needs (list any)) (extra (list (list str)))) -> (list str)
     (guard-dims threads nil t needs extra))
 
-  ;; Fail-closed CTA-uniform launch guard: traps unless blockDim.x == 256, all slices meet element
-  ;; counts, all products < 2^32, and all extra scalar/grid bounds hold.
-  (def- guard ((needs (list any)) (extra (list (list str)))) -> (list str)
-    (append (list (ins "mov.u32 %r92, %ntid.x") (ins "setp.ne.u32 %p28, %r92, 256"))
-            (need-lines needs nil)
-            (extra-lines extra)
-            (list (ins "@%p28 trap"))))
-
   ;; Byte address out = base + idx32 * esz (64-bit mul.wide).
   (def addr ((out str) (base str) (idx str) (esz i64)) -> (list str)
     (list (ins (cat "mul.wide.u32 " out ", " idx ", " (str esz)))
@@ -441,12 +434,13 @@
                         '("setp.gt.u32 %p29, %r82, 8")
                         '("setp.gt.u32 %p29, %r82, %r81")
                         '("mov.u32 %r91, %nctaid.x" "mul.wide.u32 %rd30, %r91, 8"
-                          "cvt.u64.u32 %rd31, %r80" "setp.lt.u64 %p29, %rd30, %rd31"))))
+                          "cvt.u64.u32 %rd31, %r80" "setp.lt.u64 %p29, %rd30, %rd31"
+                          "setp.gt.u64 %p27, %rd30, 4294967296" "or.pred %p29, %p29, %p27"))))
       (cat-lines
         (list
           (head (moe-topk-softmax-route-name) (decl-params ps) 256 768)
           (load-params ps 1 80)
-          (guard needs extra)
+          (guard-1d 256 needs extra)
           (map-ins '("mov.u32 %r1, %tid.x" "mov.u32 %r2, %ctaid.x"
                      "setp.lt.u32 %p0, %r1, %r81"
                      "@!%p0 bra Lrt_zdone"
@@ -554,6 +548,7 @@
            ;; %rd1=counts, %rd2=topk_ids, %rd3=expert_offsets, %rd4=scatter_idx; %r80=TK, %r81=E, %r82=cap
            (needs (list '("%rd20" "%r81") '("%rd21" "%r80") '("%rd23" "%r80")))
            (extra (list '("setp.eq.u32 %p29, %r80, 0")
+                        '("setp.gt.u32 %p29, %r80, 4294967040")
                         '("setp.eq.u32 %p29, %r81, 0")
                         '("setp.gt.u32 %p29, %r81, 64")
                         '("mov.u32 %r91, %nctaid.x" "setp.ne.u32 %p29, %r91, 1")
@@ -565,7 +560,7 @@
         (list
           (head (moe-prefix-scan-slots-name) (decl-params ps) 256 2304)
           (load-params ps 1 80)
-          (guard needs extra)
+          (guard-1d 256 needs extra)
           (map-ins '("mov.u32 %r1, %tid.x"
                      "setp.ge.u32 %p0, %r1, %r81" "@%p0 bra Lsc_scan0"))
           (addr "%rd32" "%rd1" "%r1" 4)
@@ -673,12 +668,13 @@
                               "setp.eq.u32 %p27, %r90, 0"
                               (cat "mul.lo.u64 %rd31, %rd30, " (str vw))
                               "selp.u64 %rd30, %rd31, %rd30, %p27"
-                              "cvt.u64.u32 %rd31, %r81" "setp.lt.u64 %p29, %rd30, %rd31"))))
+                              "cvt.u64.u32 %rd31, %r81" "setp.lt.u64 %p29, %rd30, %rd31"
+                              "setp.gt.u64 %p27, %rd30, 4294967296" "or.pred %p29, %p29, %p27"))))
       (cat-lines
         (list
           (head (moe-permute-scatter-name dt) (decl-params ps) 256 0)
           (load-params ps 1 80)
-          (guard needs extra)
+          (guard-2d 256 needs extra)
           (map-ins '("mov.u32 %r1, %ctaid.x" "mul.lo.u32 %r2, %r80, %r82"
                      "setp.ge.u32 %p0, %r1, %r2" "@%p0 bra Lpm_end"))
           (addr "%rd32" "%rd2" "%r1" 4)
@@ -786,12 +782,13 @@
                               "setp.eq.u32 %p27, %r90, 0"
                               (cat "mul.lo.u64 %rd31, %rd30, " (str vw))
                               "selp.u64 %rd30, %rd31, %rd30, %p27"
-                              "cvt.u64.u32 %rd31, %r81" "setp.lt.u64 %p29, %rd30, %rd31"))))
+                              "cvt.u64.u32 %rd31, %r81" "setp.lt.u64 %p29, %rd30, %rd31"
+                              "setp.gt.u64 %p27, %rd30, 4294967296" "or.pred %p29, %p29, %p27"))))
       (cat-lines
         (list
           (head (moe-swiglu-elem-name dt) (decl-params ps) 256 0)
           (load-params ps 1 80)
-          (guard needs extra)
+          (guard-2d 256 needs extra)
           (map-ins '("mov.u32 %r1, %ctaid.x" "setp.ge.u32 %p0, %r1, %r80" "@%p0 bra Lsw_end"
                      "mov.u32 %r2, %ctaid.y" "mov.u32 %r3, %tid.x"
                      "mad.lo.u32 %r4, %r2, 256, %r3"
@@ -890,7 +887,7 @@
         (list
           (head (moe-relu-elem-name dt) (decl-params ps) 256 0)
           (load-params ps 1 80)
-          (guard needs extra)
+          (guard-1d 256 needs extra)
           (map-ins '("mov.u32 %r1, %ctaid.x" "mov.u32 %r2, %tid.x" "mad.lo.u32 %r3, %r1, 256, %r2"))
           (list (ins (cat "and.b32 %r4, %r80, " (str vmask)))
                 (ins "setp.ne.u32 %p1, %r4, 0") (ins "@%p1 bra Lrl_scalar1")
@@ -990,12 +987,13 @@
                               "setp.eq.u32 %p27, %r90, 0"
                               (cat "mul.lo.u64 %rd31, %rd30, " (str vw))
                               "selp.u64 %rd30, %rd31, %rd30, %p27"
-                              "cvt.u64.u32 %rd31, %r81" "setp.lt.u64 %p29, %rd30, %rd31"))))
+                              "cvt.u64.u32 %rd31, %r81" "setp.lt.u64 %p29, %rd30, %rd31"
+                              "setp.gt.u64 %p27, %rd30, 4294967296" "or.pred %p29, %p29, %p27"))))
       (cat-lines
         (list
           (head (moe-unpermute-combine-name dt) (decl-params ps) 256 64)
           (load-params ps 1 80)
-          (guard needs extra)
+          (guard-2d 256 needs extra)
           (map-ins '("mov.u32 %r1, %ctaid.x" "setp.ge.u32 %p0, %r1, %r80" "@%p0 bra Lup_end"
                      "mov.u32 %r2, %tid.x" "setp.ge.u32 %p1, %r2, %r82" "@%p1 bra Lup_sync"
                      "mad.lo.u32 %r3, %r1, %r82, %r2"))
@@ -1097,6 +1095,7 @@
                         '("%rd24" "%r83" "%r81") '("%rd25" "%r80" "%r82")))
            (extra (list '("setp.eq.u32 %p29, %r80, 0")
                         '("setp.eq.u32 %p29, %r81, 0")
+                        '("setp.gt.u32 %p29, %r81, 4294967040")
                         '("setp.eq.u32 %p29, %r82, 0")
                         '("setp.gt.u32 %p29, %r82, 8")
                         '("setp.eq.u32 %p29, %r83, 0")
@@ -1106,7 +1105,7 @@
         (list
           (head (moe-unpermute-bwd-name dt) (decl-params ps) 256 32)
           (load-params ps 1 80)
-          (guard needs extra)
+          (guard-1d 256 needs extra)
           (map-ins '("mov.u32 %r1, %ctaid.x" "mul.lo.u32 %r2, %r80, %r82"
                      "setp.ge.u32 %p0, %r1, %r2" "@%p0 bra Lub_end"
                      "mov.u32 %r3, %tid.x"))
@@ -1185,12 +1184,13 @@
                         '("setp.gt.u32 %p29, %r82, 8")
                         '("setp.gt.u32 %p29, %r82, %r81")
                         '("mov.u32 %r91, %nctaid.x" "mul.wide.u32 %rd30, %r91, 8"
-                          "cvt.u64.u32 %rd31, %r80" "setp.lt.u64 %p29, %rd30, %rd31"))))
+                          "cvt.u64.u32 %rd31, %r80" "setp.lt.u64 %p29, %rd30, %rd31"
+                          "setp.gt.u64 %p27, %rd30, 4294967296" "or.pred %p29, %p29, %p27"))))
       (cat-lines
         (list
           (head (moe-topk-softmax-bwd-name) (decl-params ps) 256 0)
           (load-params ps 1 80)
-          (guard needs extra)
+          (guard-1d 256 needs extra)
           (map-ins '("mov.u32 %r1, %tid.x" "mov.u32 %r2, %ctaid.x"
                      "shr.u32 %r3, %r1, 5" "and.b32 %r4, %r1, 31"
                      "mad.lo.u32 %r5, %r2, 8, %r3"
