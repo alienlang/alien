@@ -141,6 +141,8 @@
          (_b90 (check-no-bra-uni (packed-specs-for "sm_90") "sm_90"))
          (_g80 (check-u32-loop-guards (packed-specs-for "sm_80") "sm_80"))
          (_g90 (check-u32-loop-guards (packed-specs-for "sm_90") "sm_90"))
+         (_p80 (check-launch-contract-pins (ple/mmoe-ple-all-kernels-for "sm_80") "sm_80"))
+         (_p90 (check-launch-contract-pins (ple/mmoe-ple-all-kernels-for "sm_90") "sm_90"))
          (alien (sh/getenv-or "ALIEN_BIN" "build/alien"))
          (r1 (sh/exec-in-dir "." nil (list alien "--file" "lib/ml/cuda_mmoe_ple_packed.aln"
                                            "--caps" "none" "--lib-dir" "lib" "--check-only") ""))
@@ -200,7 +202,75 @@
            (tpos (string-find ptx "  @%p28 trap;" 0)))
       (check (cat "u32 loop-wrap guard before trap in " tag "/" nm)
              (and (fx>= gpos 0) (fx> tpos gpos)))
+      (check (cat "NULL-ptr guard before global/barrier in " tag "/" nm)
+             (let ((np (string-find ptx "  setp.eq.u64 %p29, %rd30, 0;\n  @%p29 trap;" 0))
+                   (lg (string-find ptx "ld.global" 0))
+                   (sg (string-find ptx "st.global" 0)))
+               (and (fx>= np 0)
+                    (or (fx< lg 0) (fx< np lg))
+                    (or (fx< sg 0) (fx< np sg)))))
+      (check (cat "ntid.y/z guard before trap in " tag "/" nm)
+             (let ((ny (string-find ptx "  mov.u32 %r92, %ntid.y;" 0))
+                   (nz (string-find ptx "  mov.u32 %r91, %ntid.z;" 0)))
+               (and (fx>= ny 0) (fx>= nz 0) (fx> tpos ny) (fx> tpos nz))))
+      (if (or (s/contains nm "tower1_bwd_fused") (s/contains nm "tower1_bwd_final"))
+        (check (cat "exact ceil_div(TW,256) gridDim.x guard before trap in " tag "/" nm)
+               (let ((gx (string-find ptx "  add.u64 %rd30, %rd30, 255;\n  shr.u64 %rd30, %rd30, 8;" 0)))
+                 (and (fx>= gx 0) (fx> tpos gx))))
+        t)
       (check-u32-loop-guards (cdr ks) tag))))
+
+;; Slice parameter names (p_<n> without the p_<n>_len twins) declared in a kernel entry header.
+(def- slice-names ((ptx str) (pos i64) (acc (list str))) -> (list str)
+  (let ((i (string-find ptx ".param .u64 p_" pos)))
+    (if (fx< i 0)
+      (reverse acc)
+      (let* ((st (fx+ i 14))
+             (e1 (string-find ptx "," st))
+             (e2 (string-find ptx ")" st))
+             (en (if (or (fx< e1 0) (and (fx>= e2 0) (fx< e2 e1))) e2 e1))
+             (nm (sub ptx st en)))
+        (slice-names ptx en (if (s/ends-with nm "_len") acc (cons nm acc)))))))
+
+;; First global access or barrier in a kernel (or the text length when it has none).
+(def- first-mem-pos ((ptx str)) -> i64
+  (let* ((n (len ptx)) (lg (string-find ptx "ld.global" 0)) (sg (string-find ptx "st.global" 0))
+         (bs (string-find ptx "bar.sync" 0)))
+    (imin (if (fx< lg 0) n lg) (imin (if (fx< sg 0) n sg) (if (fx< bs 0) n bs)))))
+
+;; Smaller of two integers.
+(def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+;; Every slice param has its own post-guard NULL trap placed before the first global access or barrier.
+(def- check-null-every-slice ((tag str) (nm str) (ptx str) (names (list str)) (tpos i64) (mpos i64)) -> bool
+  (if (null names) t
+    (let ((np (string-find ptx (cat "  ld.param.u64 %rd30, [p_" (car names) "];\n  setp.eq.u64 %p29, %rd30, 0;\n  @%p29 trap;") 0)))
+      (check (cat "NULL trap for p_" (car names) " after guard, before first access in " tag "/" nm)
+             (and (fx> np tpos) (fx< np mpos)))
+      (check-null-every-slice tag nm ptx (cdr names) tpos mpos))))
+
+;; Exact-block whitelist pins on every packed + fused kernel: per-slice NULL traps, the folded ntid.y/ntid.z/nctaid.z
+;; guard, and (tower1 bwd fused/final) the exact 64-bit ceil_div(TW, 256) grid equality with no one-sided form left.
+(def- check-launch-contract-pins ((ks (list ple/MmoePleKSpec)) (tag str)) -> bool
+  (if (null ks) t
+    (let* ((k (car ks)) (nm (ple/mmoeplekspec-name k)) (ptx (ple/mmoeplekspec-ptx k))
+           (tpos (string-find ptx "  @%p28 trap;" 0))
+           (mpos (first-mem-pos ptx))
+           (gblk (cat "  mov.u32 %r92, %ntid.x;\n  setp.ne.u32 %p28, %r92, 256;\n  mov.u32 %r92, %ntid.y;\n"
+                      "  xor.b32 %r92, %r92, 1;\n  mov.u32 %r91, %ntid.z;\n  xor.b32 %r91, %r91, 1;\n"
+                      "  or.b32 %r92, %r92, %r91;\n  mov.u32 %r91, %nctaid.z;\n  xor.b32 %r91, %r91, 1;\n"
+                      "  or.b32 %r92, %r92, %r91;\n  setp.ne.u32 %p29, %r92, 0;\n  or.pred %p28, %p28, %p29;"))
+           (gp (string-find ptx gblk 0)))
+      (check (cat "exact ntid.y/ntid.z/nctaid.z guard block before trap in " tag "/" nm) (and (fx>= gp 0) (fx< gp tpos)))
+      (check-null-every-slice tag nm ptx (slice-names ptx 0 nil) tpos mpos)
+      (if (or (s/contains nm "tower1_bwd_fused") (s/contains nm "tower1_bwd_final"))
+        (let ((xb (string-find ptx (cat "  cvt.u64.u32 %rd30, %r82;\n  add.u64 %rd30, %rd30, 255;\n  shr.u64 %rd30, %rd30, 8;\n"
+                                        "  mov.u32 %r91, %nctaid.x;\n  cvt.u64.u32 %rd31, %r91;\n"
+                                        "  setp.ne.u64 %p29, %rd31, %rd30;\n  or.pred %p28, %p28, %p29;") 0)))
+          (check (cat "exact ceil_div(TW,256) == nctaid.x block in " tag "/" nm)
+                 (and (fx>= xb 0) (fx< xb tpos) (fx< (string-find ptx "mul.wide.u32 %rd30, %r91, 256" 0) 0))))
+        t)
+      (check-launch-contract-pins (cdr ks) tag))))
 
 ;; Audits one packed kernel with ptxas -v across arches (0 stack, 0 spill, 0 warnings).
 (def- ptxas-one! ((ptxas str) (dir str) (k ple/MmoePleKSpec) (arches (list str))) -> bool (!fs !exec)
