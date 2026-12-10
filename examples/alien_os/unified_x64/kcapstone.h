@@ -73,6 +73,7 @@ struct reply_ticket {
     u8 afs_committed; /* mutation success bound by a successful kernel SPACE_MUT_END */
     u8 afs_resv;      /* ticket bound to the active publication reservation */
     u8 afs_rflush;    /* Files recovery flush that settles the device frontier */
+    u8 afs_attach;    /* V2.1 bootstrap OP_FS_ATTACH_KEYSTORE queued reply */
     u8 afs_hwm, afs_fhwm, afs_sinks, afs_res;
     u8 afs_wadm;       /* Files device write admitted inside a publication or recovery reservation */
     u8 afs_dev_issued; /* the request reached the device (kernel SYS_BLK_IO submission bound to this token), once */
@@ -166,8 +167,12 @@ int netbroker_dom_tx_active_locked(u32 dom_id, u64 gen);
 int cap_mem_eq(const u8 *a, const u8 *b, u64 n);
 i64 cap_tlb_shoot_sync(u32 mask, u64 va);
 u16 cap_rd_u16(const u8 *p, u64 off);
+int cap_health_begin_advance(void);
+void cap_health_finish_advance(int ok);
 
 #ifdef CAPSTONE_W1_TESTS
+u32 cap_test_set_health_state(u32 state);
+extern volatile int g_lifecycle_lock_owner;
 /* Wave-3 NetBroker test-only inspection & fault-injection helpers (defined in knetbroker.c
  * strictly under #ifdef CAPSTONE_W1_TESTS so release unified.elf has ZERO test symbols). */
 u32 nb_test_in_flight(void);
