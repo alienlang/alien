@@ -10,6 +10,7 @@
 #include <stdint.h>
 
 #include "adsp_abi.h"
+#include "adsp_fp_a64.h"
 
 extern size_t adsp_studio_delay_fb_slab_bytes(void);
 extern int32_t adsp_studio_delay_fb_init(void *slab, uint32_t sample_rate);
@@ -88,7 +89,57 @@ void _start(void) {
     dout[i] = bits_f32(0x7FC00000u);
   }
   if (adsp_studio_delay_fb_process(slab, dins, douts, 64u) != ADSP_OK) die(13);
-  for (uint32_t i = 0u; i < 64u; i++) put_hex8(f32_bits(dout[i]));
+  uint32_t golden[64];
+  for (uint32_t i = 0u; i < 64u; i++) {
+    golden[i] = f32_bits(dout[i]);
+    put_hex8(golden[i]);
+  }
+
+  /* 1b. Studio v10 (Wave 3 Slice 5): Hostile FPCR (RMode=RTZ | FZ | DN) & FPSR (sticky flags)
+   * isolation via adsp_fp_a64.h: verifies hostile bits actually arm, adsp_a64_fp_enter() clears
+   * all ADSP_A64_FPCR_CLEAR_MASK bits inside the DSP call (with a subnormal control distinguishing
+   * unguarded FZ vs guarded IEEE-754!), 64/64 frames stay 0-ULP bit-exact, and BOTH FPCR & FPSR
+   * are restored bit-for-bit on adsp_a64_fp_leave(). */
+  if (adsp_studio_delay_fb_init(slab, 48000u) != ADSP_OK) die(18);
+  for (uint32_t i = 0u; i < 64u; i++) {
+    din[i] = (i == 0u) ? 1.0f : 0.0f;
+    dout[i] = bits_f32(0x7FC00000u);
+  }
+  uint64_t orig_fpcr = adsp_a64_read_fpcr();
+  uint64_t orig_fpsr = adsp_a64_read_fpsr();
+  uint64_t hostile_bits = (3ULL << 22) | (1ULL << 24) | (1ULL << 25); /* RTZ | FZ | DN */
+  adsp_a64_write_fpcr(orig_fpcr | hostile_bits);
+  adsp_a64_write_fpsr(orig_fpsr | 0x1FULL); /* seed sticky IOC/DZC/OFC/UFC/IXC */
+  uint64_t armed_fpcr = adsp_a64_read_fpcr();
+  uint64_t armed_fpsr = adsp_a64_read_fpsr();
+  if ((armed_fpcr & hostile_bits) != hostile_bits) die(26);
+  if ((armed_fpsr & 0x1FULL) != 0x1FULL) die(27);
+  /* Positive control: under unguarded FZ, subnormal 0x00000001 * 1.0f flushes to 0.0f. */
+  volatile float sub_in = bits_f32(0x00000001u);
+  volatile float sub_one = 1.0f;
+  float unguarded_sub = sub_in * sub_one;
+  if (f32_bits(unguarded_sub) != 0x00000000u) die(28);
+  /* Snapshot exact FPCR/FPSR immediately before adsp_a64_fp_enter() (includes sticky IDC from unguarded FZ). */
+  armed_fpcr = adsp_a64_read_fpcr();
+  armed_fpsr = adsp_a64_read_fpsr();
+
+  struct adsp_a64_fp_state fps = adsp_a64_fp_enter();
+  if ((adsp_a64_read_fpcr() & ADSP_A64_FPCR_CLEAR_MASK) != 0ULL) die(29);
+  /* Guarded control: under adsp_a64_fp_enter(), subnormal 0x00000001 * 1.0f is preserved! */
+  float guarded_sub = sub_in * sub_one;
+  if (f32_bits(guarded_sub) != 0x00000001u) die(30);
+  int32_t prc = adsp_studio_delay_fb_process(slab, dins, douts, 64u);
+  adsp_a64_fp_leave(fps);
+  uint64_t after_fpcr = adsp_a64_read_fpcr();
+  uint64_t after_fpsr = adsp_a64_read_fpsr();
+  adsp_a64_write_fpcr(orig_fpcr);
+  adsp_a64_write_fpsr(orig_fpsr);
+  if (prc != ADSP_OK) die(19);
+  if (after_fpcr != armed_fpcr) die(20);
+  if (after_fpsr != armed_fpsr) die(31);
+  for (uint32_t i = 0u; i < 64u; i++) {
+    if (f32_bits(dout[i]) != golden[i]) die(25);
+  }
 
   /* 2. Exact L=8 binary32 in-loop bank crossfade verification directly on AArch64 NEON. */
   if (adsp_studio_delay_fb_init(slab, 48000u) != ADSP_OK) die(14);
