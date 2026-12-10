@@ -36,7 +36,8 @@ typedef enum AdmStatus {
     ADM_ERR_IO = -16,
     ADM_ERR_UNSUPPORTED_PROFILE = -17,
     ADM_ERR_AUTH_FAILED = -18,
-    ADM_ERR_WRONG_KEY = -19
+    ADM_ERR_WRONG_KEY = -19,
+    ADM_ERR_BUSY = -20
 } AdmStatus;
 
 /* ADME v1 sealing constants (mirroring lib/db_mobile/seal.aln). */
@@ -44,8 +45,21 @@ typedef enum AdmStatus {
 #define ADM_SEAL_DB_ID_BYTES        32u
 #define ADM_SEAL_SALT_BYTES         24u
 #define ADM_ADME_LOG_HEADER_BYTES   100u
+#define ADM_ADME_ROLE_SEGMENT       1u
+#define ADM_ADME_ROLE_LOG           2u
+#define ADM_ADME_ROLE_SYNC          3u
 #define ADM_ADME_SYNC_DIR_REQ       1
 #define ADM_ADME_SYNC_DIR_RESP      2
+#define ADM_ADME_MAX_SEG_BYTES      67371188u
+#define ADM_ADME_MAX_LOG_BYTES      28311552u
+#define ADM_ADME_MAX_SYNC_PT_BYTES  3669952u
+#define ADM_ADME_MAX_SYNC_CT_BYTES  3670016u
+#define ADM_SEG_KIND_GENESIS        1
+#define ADM_SEG_KIND_ROWS           2
+#define ADM_SEG_KIND_REGISTERS      3
+#define ADM_SEG_KIND_SEARCH         4
+#define ADM_SEG_KIND_SEARCH_DEL     5
+#define ADM_SEG_KIND_VECTOR         6
 
 /* DSE-immune volatile byte zeroization for key material and salts. */
 static inline void adm_seal_wipe_bytes(void *ptr, size_t len) {
