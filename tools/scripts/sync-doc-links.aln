@@ -2499,6 +2499,42 @@
                    "examples/alien_browser/mobile/README.md")
              metrics nil)))))))
 
+;; Checks explicit native tool counts across core docs against live Makefile `tools:` prerequisites.
+(def- check-tool-count-docs-loop ((root str) (rels StrList) (live-n i64) (errs-rev StrList)) -> StrList (!fs-ro !try)
+  (if (null rels)
+    (reverse errs-rev)
+    (let* ((rel (car rels))
+           (rr (read-non-symlink-under root rel "doc"))
+           (next-errs
+             (cond
+               ((eq (car rr) 'absent) errs-rev)
+               ((eq (car rr) 'err) (cons (cdr rr) errs-rev))
+               (t (append (reverse (sde/sde-check-tool-count-doc rel (s/split-lines (cdr rr)) live-n)) errs-rev)))))
+      (check-tool-count-docs-loop root (cdr rels) live-n next-errs))))
+
+;; Verifies explicit native tool counts in core docs against Makefile `tools:`.
+(def- check-tool-counts ((root str)) -> StrList (!fs-ro !try)
+  (let ((mr (read-non-symlink-under root "Makefile" "Makefile")))
+    (cond
+      ((eq (car mr) 'absent) nil)
+      ((eq (car mr) 'err) (list (cdr mr)))
+      (t
+       (let ((live-n (sde/sde-extract-native-tool-count (cdr mr))))
+         (cond
+           ((fx< live-n 0) nil)
+           ((fx= live-n 0)
+            (list "[TOOL-COUNT] Makefile: failed to count live native tools in tools: rule"))
+           (t
+            (check-tool-count-docs-loop root
+              (list "README.md"
+                    "AGENTS.md"
+                    "docs/README.md"
+                    "docs/cli-and-tooling.md"
+                    "docs/internals.md"
+                    "docs/language-intro.md"
+                    "docs/benchmarks.md")
+              live-n nil))))))))
+
 ;; Aggregates orphan-doc, Markdown hygiene, benchmark-JSON, code home-path, and opcode-ceiling diagnostics across root.
 (def- collect-hygiene-errors ((root str) (docs StrList) (sdocs (list any)) (extra-toks StrList)) -> StrList (!fs-ro !try)
   (let* ((idx-r (find-docs-readme-targets sdocs))
@@ -2515,8 +2551,9 @@
          (chl-errs (check-code-home-leaks root))
          (op-errs (check-x64-opcode-max root))
          (bo-errs (check-bench-output-counts root))
-         (bb-errs (check-browser-bench-sync root)))
-    (append orphan-errs (append md-errs (append json-errs (append vt-errs (append tt-errs (append ld-errs (append rl-errs (append cmc-errs (append smc-errs (append lean-errs (append chl-errs (append op-errs (append bo-errs bb-errs)))))))))))))))
+         (bb-errs (check-browser-bench-sync root))
+         (tc-errs (check-tool-counts root)))
+    (append orphan-errs (append md-errs (append json-errs (append vt-errs (append tt-errs (append ld-errs (append rl-errs (append cmc-errs (append smc-errs (append lean-errs (append chl-errs (append op-errs (append bo-errs (append bb-errs tc-errs))))))))))))))))
 
 ;; Processes all target Markdown files via 3-pass pre-scan, pure pmap-vec parallel indexing, and ordered verification.
 (def- process-all-docs ((root str) (docs StrList) (aliases AliasMap) (move-map MoveMap) (extra-toks StrList)) -> (vec any) (!fs-ro !try)
