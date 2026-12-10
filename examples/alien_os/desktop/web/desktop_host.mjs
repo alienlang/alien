@@ -36,7 +36,6 @@ export {
   ATTACK_SCENARIOS, runAttackScenario, runAllAttackScenarios, mountAttackLabPanel,
   V16_LAB_URL, V16_PRESETS, validateV16LabUrl, AlienBrowserV16Bridge, mountBrowserV16Panel,
 };
-
 const HEX64_RE = /^[0-9a-f]{64}$/;
 
 export function isLoopbackHostname(hostname) {
