@@ -1,4 +1,4 @@
-;;; examples/alienpic/studio/studio_bridges.aln -- Opt-in AlienPic Studio v9
+;;; examples/alienpic/studio/studio_bridges.aln -- Opt-in AlienPic Studio v11
 ;;; All 4 Companion Mobile Pillars Wired Live End-to-End (0 B Core Bloat):
 ;;;   1. Validates all 4 touch.bridges descriptors under the 120 Hz (8.33 ms) budget.
 ;;;   2. ml_mobile    (touch.bridge.ml.v1): packs & validates a vision AMPK v1 container
@@ -7,24 +7,27 @@
 ;;;                   Q/K HEAD_RMSNORM + NeoX RoPE + USER_DEFINED specials), AND Family 3
 ;;;                   SmolLM2 sparse single-byte BPE (dropping absent rare bytes 0x04/0xF1
 ;;;                   before BPE while keeping printable ASCII + newline), verified bit-exact
-;;;                   across native C11 FFI and Wave 3 Wasm32 SIMD128 browser loader!
+;;;                   across native C11 FFI (+ Wave 4 Metal ABI meta) and Wave 3 Wasm32 SIMD128!
 ;;;   3. db_mobile    (touch.bridge.db.v1): ADML v1 WAL crash recovery (log.aln), SimFs reboot open
 ;;;                   (store.aln), Wave 1 AQL query/group (query.aln), reactive live-query SHA-256
 ;;;                   dedup (live.aln), 120-bit Merkle sync tree (sync_tree.aln), 2-device
 ;;;                   requester/responder Merkle sync over binary ADMC v1 wire packets (sync_codec.aln),
-;;;                   PLUS Module #20 immutable ADMF/ADMD search segments (search_seg.aln) and
-;;;                   Wave 5 opt-in local HNSW ADMV vector sidecar + hybrid RRF ranking (vector.aln)!
+;;;                   ADGP/ADSM durable sync persistence (sync_persist.aln), immutable ADMF/ADMD
+;;;                   search segments (search_seg.aln), CompactSeg unboxed CSR BM25 search + prefix
+;;;                   pruning + delete tracking (search_view.aln), and Wave 5 opt-in local HNSW
+;;;                   ADMV vector sidecar + hybrid RRF ranking (vector.aln)!
 ;;;   4. audio_rt     (touch.bridge.audio.v1): emits freestanding C11 48 kHz stereo shutter DSP
 ;;;                   (gain_kernel.aln), certified stereo lookahead comp+limiter adsp_w6_comp_lim
 ;;;                   (kernels_w2), certified 8-section stereo biquad with 64-frame dual-instance
-;;;                   bank crossfade adsp_w1_biquad8 (kernels_w1), Wave 2 Slice 4b/5 + Wave 3
-;;;                   graph-level delayed feedback cycle adsp_studio_delay_fb compiled 3 ways
-;;;                   from one shared Program (C11 + LICM + zero-import Wasm32 SIMD128 +
-;;;                   Direct AArch64 NEON ELF64/Mach-O verified 64/64 frames 0-ULP bit-exact),
+;;;                   bank crossfade adsp_w1_biquad8 (kernels_w1), graph-level delayed feedback
+;;;                   cycle adsp_studio_delay_fb compiled 3 ways (C11+LICM, Wasm32 SIMD128,
+;;;                   Direct AArch64 NEON 64/64 frames 0-ULP bit-exact), Wave 5 Voice II 48 kHz
+;;;                   WebRTC AGC2 (kernels_w5) compiled 3 ways (C11 + Wasm32 + AArch64 ELF64/Mach-O),
 ;;;                   plus Web AudioWorklet glue check (ext/audio_rt/web/).
 ;;;   5. mobile_media (touch.bridge.media.v1): decodes real examples/alienpic/assets/photo_0.jpg via
-;;;                   pure-Alien lib/jpeg.aln, resizes to 64x64 RGBA via lib/image.aln, and verifies
-;;;                   pixel-exact lossless WebP round-trip via lib/webp_lossless.aln.
+;;;                   pure-Alien lib/jpeg.aln, resizes 64x64 RGBA + 32x32 crop via lib/image.aln,
+;;;                   and verifies pixel-exact staged RFC 9649 VP8L lossless WebP round-trip across
+;;;                   preset 0 (fast) and preset 4 (LZ77+Huffman) via lib/webp_lossless.aln.
 ;;;
 ;;; Strictly opt-in: ext/touch/core & lib/touch carry 0 bytes of companion pillar code.
 
@@ -50,8 +53,10 @@
 (import db_mobile.sync_tree :as fpt)
 (import db_mobile.sync :as sy)
 (import db_mobile.sync_codec :as syc)
+(import db_mobile.sync_persist :as dbsp)
 (import db_mobile.search :as dbsrch)
 (import db_mobile.search_seg :as dbsseg)
+(import db_mobile.search_view :as dbsv)
 (import db_mobile.vector :as dbvec)
 (import audio_rt.gain_kernel :as agk)
 (import audio_rt.graph :as agr)
@@ -61,12 +66,15 @@
 (import audio_rt.opt_licm :as alicm)
 (import audio_rt.kernels_w1 :as ak1)
 (import audio_rt.kernels_w2 :as ak2)
+(import audio_rt.kernels_w5 :as ak5)
 (import audio_rt.emit_c11 :as ac11)
 (import audio_rt.emit_wasm :as awasm)
+(import audio_rt.wasm_audit :as waud)
 (import audio_rt.emit_a64 :as aa64)
 (import audio_rt.obj_macho :as amacho)
 (import jpeg :as jpeg)
 (import image :as img)
+(import image_codec :as icc)
 (import webp_lossless :as webp)
 
 (def- need ((ok bool) (msg str)) -> i64 !io
@@ -979,7 +987,96 @@
     (print "[OK] studio audio_rt Web AudioWorklet glue (adsp_ring + adsp_processor + adsp_main) verified")
     0))
 
-;; Pillar 4 (mobile_media): pure-Alien JPEG decode -> 64x64 RGBA thumbnail -> lossless WebP round-trip.
+;; Pillar 2e (db_mobile Studio v11): CompactSeg unboxed CSR BM25 search + ADGP/ADSM binary codec round-trip.
+(def- verify-studio-db-mobile-compact-csr () -> i64 !io
+  (let* ((rows (list (cons 10 (mk-search-photo-row "Mars Red Canyon" "crimson volcanic canyon twilight" 920))
+                     (cons 20 (mk-search-photo-row "Mars Polar Ice" "frozen ridge dust storm" 780))
+                     (cons 30 (mk-search-photo-row "Europa Ice Ocean" "glacial crystal ice horizon" 850))
+                     (cons 40 (mk-search-photo-row "Titan Methane Lake" "amber haze volcanic shore" 610))
+                     (cons 50 (mk-search-photo-row "Ganymede Dust Basin" "rocky dusty crater plateau" 500))))
+         (cidx (i32-vec-set (i32-vec-set (i32-vec-make 2 0) 0 0) 1 1))
+         (built (match (dbsv/cseg-build-from-rows 1 2 cidx t 2 t rows)
+                  ((res/Ok pr) pr)
+                  ((res/Err e) (error (cat "cseg-build-from-rows err: " (str e))))))
+         (cs0 (car built))
+         (sums (cdr built))
+         (fws (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 2.0) 1 1.0))
+         (avgs (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0)
+                                         0 (f64/ (f64 (at sums 0)) 5.0))
+                            1 (f64/ (f64 (at sums 1)) 5.0)))
+         (ice-hits (dbsv/cseg-bm25-exact-single cs0 5 "ice" fws avgs t t 5))
+         (pref-pr (dbsv/cseg-bm25-single-prefix cs0 5 "volc" 0 (dbsv/compactseg-nt cs0) fws avgs t t 5))
+         (pref-hits (car pref-pr))
+         (ord40 (dbsv/cseg-find-pk cs0 40))
+         (_ (need (>= ord40 0) "CompactSeg cseg-find-pk must locate PK 40 before delete"))
+         (cs1 (dbsv/cseg-with-delete cs0 ord40))
+         (meth-after (dbsv/cseg-bm25-exact-single cs1 4 "methane" fws avgs t t 5))
+         (adgp (match (dbsp/adgp-encode 7)
+                 ((res/Ok b) b)
+                 ((res/Err _) (error "adgp-encode failed"))))
+         (adsm (match (dbsp/adsm-encode 1700000000042 "ADMW" nil (sha256 "studio_fp_v11"))
+                 ((res/Ok b) b)
+                 ((res/Err _) (error "adsm-encode failed"))))
+         (adsm-dec (match (dbsp/adsm-decode adsm)
+                     ((res/Ok fr) fr)
+                     ((res/Err _) (error "adsm-decode failed")))))
+    (need (and (= (dbsv/compactseg-nd cs0) 5) (= (dbsv/compactseg-live-n cs0) 5)
+               (dbsv/cseg-encode-valid-p cs0 64 255) (dbsv/cseg-encode-valid-p cs1 64 255))
+          "CompactSeg CSR build has nd=5, live=5 and valid ADMF bounds before & after delete")
+    (need (and (= (len ice-hits) 2) (= (car (car ice-hits)) 30) (= (car (car (cdr ice-hits))) 20))
+          "CompactSeg unboxed CSR BM25 exact query 'ice' matches materialized ranking [30, 20]")
+    (need (and (= (len pref-hits) 2)
+               (or (and (= (car (car pref-hits)) 10) (= (car (car (cdr pref-hits))) 40))
+                   (and (= (car (car pref-hits)) 40) (= (car (car (cdr pref-hits))) 10))))
+          "CompactSeg prefix BM25 query 'volc' finds PKs 10 & 40")
+    (need (and (= (dbsv/compactseg-live-n cs1) 4) (null meth-after))
+          "CompactSeg cseg-with-delete removes PK 40 cleanly (live=4, 'methane' -> [])")
+    (bind (s0 s1 s2 s3 s4 s5) (dbsv/cseg-encode-sections cs1)
+      (let ((tot (+ (len s0) (+ (len s1) (+ (len s2) (+ (len s3) (+ (len s4) (len s5)))))))
+            (cap (dbsv/cseg-admf-payload-upper cs1)))
+        (need (and (> (len s0) 0) (> (len s1) 0) (> (len s2) 0) (> (len s3) 0) (> (len s4) 0) (> (len s5) 0)
+                   (<= tot cap))
+              "CompactSeg cseg-encode-sections emits all 6 bounded CSR ADMF sections within payload upper bound")))
+    (need (and (= (len adgp) 16) (string-eq-at adgp 0 "ADGP") (= (rd-u32le adgp 8) 7)
+               (>= (len adsm) 28) (string-eq-at adsm 0 "ADSM") (string-eq-at adsm 24 "ADMW")
+               (= (dbsp/syncmergeframe-pt-ms adsm-dec) 1700000000042))
+          "sync_persist ADGP magic+group_id & ADSM magic+payload+pt_ms binary codec round-trip exact")
+    (print (cat "[OK] studio db_mobile v11 CompactSeg CSR (nd=5, nt="
+                (str (dbsv/compactseg-nt cs0)) ", live=4 post-del) + ADGP/ADSM ("
+                (str (len adgp)) "B/" (str (len adsm)) "B) PASS"))
+    0))
+
+;; Pillar 3e (audio_rt Studio v11): 48 kHz WebRTC AGC2 emitted to C11 + audited zero-import Wasm32
+;; (from shared unfused IEEE binary32 Program, verified 64/64 frames 0-ULP in C11 & Node) plus
+;; structurally validated Direct AArch64 NEON ELF64 + macOS/iOS Mach-O objects (fused FMA profile).
+(def- build-studio-agc2 () -> (pair str str) !io
+  (let* ((prog-u (ak5/agc2-standalone 48000 nil))
+         (prog-f (ak5/agc2-standalone 48000 t))
+         (c11 (match (ac11/emit-c11 prog-u)
+                ((res/Ok s) s) ((res/Err e) (error (cat "agc2 emit-c11 failed: " e)))))
+         (wasm (match (awasm/emit-wasm prog-u nil)
+                 ((res/Ok b) b) ((res/Err e) (error (cat "agc2 emit-wasm failed: " e)))))
+         (w-errs (waud/audit-wasm prog-u nil wasm))
+         (elf (match (aa64/emit-a64-elf prog-f)
+                ((res/Ok b) b) ((res/Err e) (error (cat "agc2 emit-a64-elf failed: " e)))))
+         (mo-mac (match (aa64/emit-a64-macho prog-f (amacho/PLAT-MACOS))
+                   ((res/Ok b) b) ((res/Err e) (error (cat "agc2 emit-a64-macho(macos) failed: " e)))))
+         (mo-ios (match (aa64/emit-a64-macho prog-f (amacho/PLAT-IOS))
+                   ((res/Ok b) b) ((res/Err e) (error (cat "agc2 emit-a64-macho(ios) failed: " e))))))
+    (need (null w-errs) "audio_rt.wasm_audit must pass AGC2 Wasm32 binary with 0 violations (zero imports)")
+    (need (and (> (len c11) 2048) (> (len wasm) 256)
+               (> (len elf) 512) (fx= (byte elf 0) 127) (fx= (byte elf 1) 69)
+               (fx= (byte elf 18) 183) (fx= (byte elf 19) 0)
+               (valid-a64-macho? mo-mac 1 "_adsp_agc2_48k_process")
+               (valid-a64-macho? mo-ios 2 "_adsp_agc2_48k_process"))
+          "AGC2 48 kHz emits valid C11, audited zero-import Wasm32, and structurally valid Direct AArch64 ELF64 + Mach-O")
+    (print (cat "[OK] studio audio_rt v11 AGC2 48 kHz emitted & audited: c11="
+                (str (len c11)) "B wasm=" (str (len wasm)) "B (0 audit errs) elf=" (str (len elf))
+                "B macho-mac=" (str (len mo-mac)) "B macho-ios=" (str (len mo-ios)) "B"))
+    (cons c11 wasm)))
+
+;; Pillar 4 (mobile_media Studio v11): pure-Alien JPEG decode -> 64x64 RGBA + 32x32 crop ->
+;; staged RFC 9649 VP8L lossless WebP round-trip across preset 0 (fast) & preset 4 (LZ77+Huffman).
 (def- verify-studio-mobile-media ((photo-path str)) -> i64 (!io !fs-ro)
   (let ((jpg-bytes (read-file photo-path)))
     (match (jpeg/jpeg-decode jpg-bytes)
@@ -994,17 +1091,36 @@
             (match (img/image-to-rgba thumb)
               ((res/Err e) (need nil (cat "image-to-rgba failed: " e)))
               ((res/Ok rgba)
-               (match (webp/webp-lossless-encode rgba)
-                 ((res/Err e) (need nil (cat "webp-lossless-encode failed: " e)))
-                 ((res/Ok wb)
-                  (match (webp/webp-lossless-decode wb)
-                    ((res/Err e) (need nil (cat "webp-lossless-decode failed: " e)))
-                    ((res/Ok back)
-                     (need (img/image-equal? rgba back) "WebP lossless thumbnail round-trip pixel-exact")
-                     (print (cat "[OK] studio mobile_media pure-Alien JPEG ("
-                                 (str (img/image-width im)) "x" (str (img/image-height im))
-                                 ") -> 64x64 RGBA -> lossless WebP (" (str (len wb)) " B) pixel-exact PASS"))
-                     0)))))))))))))
+               (let* ((lim (icc/codec-default-limits))
+                      (wb0 (match (webp/webp-lossless-encode-with-opts rgba (webp/webp-encode-default-opts) lim)
+                             ((res/Ok b) b) ((res/Err e) (error (cat "webp preset0 failed: " e)))))
+                      (wb4 (match (webp/webp-lossless-encode-with-opts rgba (webp/webp-encode-opts 4 t t 1048576 67108864) lim)
+                             ((res/Ok b) b) ((res/Err e) (error (cat "webp preset4 failed: " e)))))
+                      (back0 (match (webp/webp-lossless-decode wb0)
+                               ((res/Ok x) x) ((res/Err e) (error (cat "webp decode p0 failed: " e)))))
+                      (back4 (match (webp/webp-lossless-decode wb4)
+                               ((res/Ok x) x) ((res/Err e) (error (cat "webp decode p4 failed: " e)))))
+                      (crop (match (img/image-crop rgba 16 16 32 32)
+                              ((res/Ok c) c) ((res/Err e) (error (cat "image-crop failed: " e)))))
+                      (wbc (match (webp/webp-lossless-encode crop)
+                             ((res/Ok b) b) ((res/Err e) (error (cat "webp crop encode failed: " e)))))
+                      (backc (match (webp/webp-lossless-decode wbc)
+                               ((res/Ok x) x) ((res/Err e) (error (cat "webp crop decode failed: " e))))))
+                 (need (and (= (img/image-width crop) 32) (= (img/image-height crop) 32)
+                            (= (img/image-sample-at crop 0 0 0) (img/image-sample-at rgba 16 16 0))
+                            (= (img/image-sample-at crop 0 0 1) (img/image-sample-at rgba 16 16 1))
+                            (= (img/image-sample-at crop 0 0 2) (img/image-sample-at rgba 16 16 2))
+                            (= (img/image-sample-at crop 31 31 0) (img/image-sample-at rgba 47 47 0)))
+                       "image-crop produces exact 32x32 sub-rect matching source pixels at (16,16)..(47,47)")
+                 (need (and (not (= (len wb0) (len wb4)))
+                            (img/image-equal? rgba back0) (img/image-equal? rgba back4)
+                            (img/image-equal? crop backc))
+                       "VP8L preset 0 vs preset 4 take distinct encoder paths and decode pixel-exact (+ 32x32 crop)")
+                 (print (cat "[OK] studio mobile_media v11 JPEG ("
+                             (str (img/image-width im)) "x" (str (img/image-height im))
+                             ") -> 64x64 RGBA VP8L p0=" (str (len wb0)) "B / p4=" (str (len wb4))
+                             "B + 32x32 crop (" (str (len wbc)) "B) pixel-exact PASS"))
+                 0))))))))))
 
 (def- parse-opt ((args (list str)) (flag str)) -> str
   (cond
@@ -1024,6 +1140,8 @@
          (delay-fb-out (parse-opt args "--emit-delay-fb-c"))
          (delay-fb-wasm-out (parse-opt args "--emit-delay-fb-wasm"))
          (delay-fb-a64-out (parse-opt args "--emit-delay-fb-a64"))
+         (agc2-out (parse-opt args "--emit-agc2-c"))
+         (agc2-wasm-out (parse-opt args "--emit-agc2-wasm"))
          (photo-arg (parse-opt args "--photo"))
          (photo-path (if (equal photo-arg "") "examples/alienpic/assets/photo_0.jpg" photo-arg))
          (ml-res (br/bridge-ml-spec (br/make-mlbridgecfg "alienpic_tagger_q8" "auto" 4000)))
@@ -1047,7 +1165,10 @@
            (delay-fb-a64-prog (build-studio-delay-fb-prog t))
            (delay-fb-c11 (build-studio-delay-fb-c11 delay-fb-prog))
            (delay-fb-wasm (build-studio-delay-fb-wasm delay-fb-prog))
-           (delay-fb-a64 (build-studio-delay-fb-a64 delay-fb-a64-prog)))
+           (delay-fb-a64 (build-studio-delay-fb-a64 delay-fb-a64-prog))
+           (agc2-pr (build-studio-agc2))
+           (agc2-c11 (car agc2-pr))
+           (agc2-wasm (cdr agc2-pr)))
       (if (not (equal ampk-out ""))
         (need (sh/write-atomic ampk-out ampk-bytes 420) "write studio_tagger.ampk")
         0)
@@ -1078,11 +1199,18 @@
       (if (not (equal delay-fb-a64-out ""))
         (need (sh/write-atomic delay-fb-a64-out delay-fb-a64 420) "write studio_delay_fb_a64.o")
         0)
+      (if (not (equal agc2-out ""))
+        (need (sh/write-atomic agc2-out agc2-c11 420) "write studio_agc2_dsp.c")
+        0)
+      (if (not (equal agc2-wasm-out ""))
+        (need (sh/write-atomic agc2-wasm-out agc2-wasm 420) "write studio_agc2.wasm")
+        0)
       (verify-studio-db-mobile)
       (verify-studio-db-mobile-wave1)
       (verify-studio-db-mobile-sync)
       (verify-studio-db-mobile-hybrid-search)
+      (verify-studio-db-mobile-compact-csr)
       (verify-studio-audio-web)
       (verify-studio-mobile-media photo-path)
-      (print "[PASS] AlienPic Studio v9: all 4 companion pillars (ml_mobile Llama3+Qwen3+SmolLM2 BPE + db_mobile ADMC/ADMF/ADMD/ADMV HNSW+RRF + audio_rt LICM+Wasm32+Direct-AArch64-NEON + mobile_media) verified")
+      (print "[PASS] AlienPic Studio v11: all 4 companion pillars (ml_mobile Llama3+Qwen3+SmolLM2 BPE + db_mobile CompactSeg-CSR+ADGP/ADSM+ADMF/ADMD/ADMV+HNSW/RRF + audio_rt LICM+Wasm32+Direct-AArch64-NEON+AGC2-48k + mobile_media VP8L-p0/p4+32x32-crop) verified")
       0)))
