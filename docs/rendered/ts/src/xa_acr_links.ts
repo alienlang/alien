@@ -4038,7 +4038,9 @@ function xaAcrLinksParkDirect(): unknown {
             [sym("!="), [sym("load"), sym("i64"), sym("tp"), 65496n], 0n],
             [sym("!="), [sym("load"), sym("i64"), sym("tp"), 69648n], 0n],
             [sym("!="), [sym("load"), sym("i64"), sym("tp"), 69720n], 0n],
-            [sym("!="), [sym("load"), sym("i64"), sym("tp"), 70056n], 0n]
+            [sym("!="), [sym("load"), sym("i64"), sym("tp"), 70056n], 0n],
+            [sym("!="), [sym("load"), sym("i64"), sym("tp"), 73696n], 0n],
+            [sym("!="), [sym("load"), sym("i64"), sym("tp"), 73704n], 0n]
           ],
           [sym("ret"), 0n]
         ]

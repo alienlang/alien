@@ -150,6 +150,7 @@ private fun xaAcrRtCoreEnvAndTcCleanup(): Any? {
             listOf("call-void", "rt_acr_scrub_qwords", listOf("+", "tc", 63392L), 4L),
             listOf("call-void", "rt_acr_scrub_qwords", listOf("+", "tc", 65472L), 8L),
             listOf("call-void", "rt_acr_scrub_qwords", listOf("+", "tc", 69632L), 21L),
+            listOf("call-void", "rt_acr_scrub_qwords", listOf("+", "tc", 72704L), 126L),
             listOf("call-void", "rt_acr_scrub_qwords", listOf("+", "tc", 122880L), 16L)
         ),
         listOf(
@@ -1718,6 +1719,8 @@ private fun xaAcrRtCoreTcPoolState(): Any? {
                             listOf("!=", listOf("load", "i64", "tp", 70040L), 0L),
                             listOf("!=", listOf("load", "i64", "tp", 70056L), 0L),
                             listOf("!=", listOf("load", "i64", "tp", 70064L), 0L),
+                            listOf("!=", listOf("load", "i64", "tp", 73696L), 0L),
+                            listOf("!=", listOf("load", "i64", "tp", 73704L), 0L),
                             listOf("!=", listOf("load", "i64", "tp", 122904L), 0L),
                             listOf("!=", listOf("load", "i64", "tp", 122984L), 0L)
                         ),

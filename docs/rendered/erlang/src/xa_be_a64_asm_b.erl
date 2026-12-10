@@ -4213,7 +4213,8 @@ xa_be_a64_peep_aligned8_lbl_p(Lbl) ->
                                         _ -> nil
                                     end;
                                     100 -> ((N =:= 16) andalso ((Lbl =:= "rt_dead_thr_head") orelse (Lbl =:= "rt_dead_thr_lock")));
-                                    102 -> ((N =:= 17) andalso (Lbl =:= "rt_ffi_state_root"));
+                                    102 -> (((N =:= 17) andalso (Lbl =:= "rt_ffi_state_root")) orelse
+                                        ((N =:= 22) andalso (Lbl =:= "rt_ffi_handle_next_gen")));
                                     104 -> case N of
                                         10 -> (Lbl =:= "rt_hs_next");
                                         11 -> (Lbl =:= "rt_hs_slots");

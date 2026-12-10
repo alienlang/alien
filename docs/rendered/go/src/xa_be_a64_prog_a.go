@@ -500,6 +500,8 @@ func xaBeA64RtDataGlobalsBaseCore() any {
 		[]any{alSym("u64"), 0},
 		[]any{alSym("lbl"), "rt_next_local_id"},
 		[]any{alSym("u64"), 2},
+		[]any{alSym("lbl"), "rt_ffi_handle_next_gen"},
+		[]any{alSym("u64"), 0},
 		[]any{alSym("lbl"), "rt_actor_lock"},
 		[]any{alSym("u64"), 0},
 		[]any{alSym("lbl"), "rt_actor_buckets"},

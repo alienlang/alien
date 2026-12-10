@@ -454,6 +454,12 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
       sexp(
         al_sym("call-void"),
         "rt_acr_scrub_qwords",
+        sexp(al_sym("+"), al_sym("tc"), int64_t{72704}),
+        int64_t{126}
+      ),
+      sexp(
+        al_sym("call-void"),
+        "rt_acr_scrub_qwords",
         sexp(al_sym("+"), al_sym("tc"), int64_t{122880}),
         int64_t{16}
       )
@@ -3310,6 +3316,16 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
               sexp(
                 al_sym("!="),
                 sexp(al_sym("load"), al_sym("i64"), al_sym("tp"), int64_t{70064}),
+                int64_t{0}
+              ),
+              sexp(
+                al_sym("!="),
+                sexp(al_sym("load"), al_sym("i64"), al_sym("tp"), int64_t{73696}),
+                int64_t{0}
+              ),
+              sexp(
+                al_sym("!="),
+                sexp(al_sym("load"), al_sym("i64"), al_sym("tp"), int64_t{73704}),
                 int64_t{0}
               ),
               sexp(
