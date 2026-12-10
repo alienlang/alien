@@ -37,9 +37,9 @@
   (def TERM-MAX-STEPS () -> i64 10000)
   ;; Maximum formatted output length in bytes.
   (def TERM-MAX-OUTPUT () -> i64 512)
-  ;; Maximum representable checked signed integer (2^60 - 1, zero bignum promotion).
+  ;; Maximum representable checked signed 61-bit fixnum (2^60 - 1, exact range [-2^60, 2^60 - 1]).
   (def TERM-I64-MAX () -> i64 1152921504606846975)
-  ;; Minimum representable checked signed integer (-2^60, zero bignum promotion).
+  ;; Minimum representable checked signed 61-bit fixnum (-2^60, exact range [-2^60, 2^60 - 1]).
   (def TERM-I64-MIN () -> i64 -1152921504606846976)
 
   ;; Self-only kernel metadata projection (strictly zero global boot/gen/foreign fields).
@@ -132,7 +132,7 @@
       (make-evalres nil 0 st "ERR_OVERFLOW")
       (make-evalres t (if (fx< a 0) (fx- 0 a) a) st "")))
 
-  ;; Checked signed integer multiplication returning EvalRes with ERR_OVERFLOW on overflow.
+  ;; Checked signed 61-bit fixnum multiplication over [-2^60, 2^60 - 1], allowing exact-MIN negative products.
   (def- chk-mul ((a i64) (b i64) (st i64)) -> EvalRes
     (cond
       ((or (fx= a 0) (fx= b 0)) (make-evalres t 0 st ""))
@@ -141,8 +141,10 @@
       ((or (fx= a (TERM-I64-MIN)) (fx= b (TERM-I64-MIN))) (make-evalres nil 0 st "ERR_OVERFLOW"))
       (t
        (let* ((aa (if (fx< a 0) (fx- 0 a) a))
-              (bb (if (fx< b 0) (fx- 0 b) b)))
-         (if (fx> aa (fx/ (TERM-I64-MAX) bb))
+              (bb (if (fx< b 0) (fx- 0 b) b))
+              (same-sign (or (and (fx> a 0) (fx> b 0)) (and (fx< a 0) (fx< b 0))))
+              (lim (if same-sign (fx/ (TERM-I64-MAX) bb) (fx- 0 (fx/ (TERM-I64-MIN) bb)))))
+         (if (fx> aa lim)
            (make-evalres nil 0 st "ERR_OVERFLOW")
            (make-evalres t (fx* a b) st ""))))))
 
@@ -229,7 +231,10 @@
        (let ((tk (car toks)) (rest (cdr toks)))
          (cond
            ((equal tk ")") (make-parseres nil (SNum 0) nil cells "ERR_SYNTAX: unexpected ')'"))
-           ((equal tk "(") (parse-list rest (fx+ cells 1) (fx+ depth 1) nil))
+           ((equal tk "(")
+            (if (fx>= depth (TERM-MAX-DEPTH))
+              (make-parseres nil (SNum 0) nil cells "ERR_LIMIT: depth > 32")
+              (parse-list rest (fx+ cells 1) (fx+ depth 1) nil)))
            ((int-tok-p tk)
             (let* ((neg (fx= (byte tk 0) 45))
                    (pr (parse-uint-loop tk (if neg 1 0) (len tk) 0 neg)))
@@ -486,40 +491,56 @@
           (t
            (push-output a cmd (cat "ERR_CMD: unknown '" cmd "' (try 'help')") "err"))))))
 
+  ;; Shared quick-action toolbar rectangle guaranteeing >= 44 px touch height inside viewport (w, h).
+  (def- term-toolbar-rect ((w i64) (h i64)) -> ui/UiRect
+    (let* ((sp (ui/ui-responsive-split w h 36 220))
+           (tb (ui/uisplit-toolbar sp))
+           (bh (ui/ui-max (ui/UI-TOUCH-MIN-H) (ui/uirect-h tb)))
+           (by (ui/ui-max 0 (ui/ui-min (ui/uirect-y tb) (fx- h bh)))))
+      (ui/make-uirect (ui/uirect-x tb) by (ui/uirect-w tb) bh)))
+
+  ;; Shared button geometry for toolbar slot idx (0..3) used identically by draw and hit-test.
+  (def- term-toolbar-btn-rect ((tb ui/UiRect) (idx i64)) -> ui/UiRect
+    (let* ((gap 6)
+           (bw (ui/ui-max 44 (fx/ (fx- (ui/uirect-w tb) (fx* gap 3)) 4)))
+           (bx (fx+ (ui/uirect-x tb) (fx* idx (fx+ bw gap)))))
+      (ui/make-uirect bx (ui/uirect-y tb) bw (ui/uirect-h tb))))
+
+  ;; Hit-test toolbar buttons 0..3 using the exact shared button geometry.
+  (def- term-hit-toolbar ((tb ui/UiRect) (px i64) (py i64) (idx i64)) -> i64
+    (cond
+      ((fx>= idx 4) -1)
+      ((ui/ui-hit-rect-p px py (term-toolbar-btn-rect tb idx)) idx)
+      (t (term-hit-toolbar tb px py (fx+ idx 1)))))
+
   ;; Handle touch/pointer tap on AlienTerm quick-action toolbar buttons (help, caps, wm, clear).
   (def term-app-handle-tap ((a TermApp) (px i64) (py i64)) -> TermApp
-    (let* ((sp (ui/ui-responsive-split (termapp-w a) (termapp-h a) 36 220))
-           (tb (ui/uisplit-toolbar sp)))
-      (if (not (ui/ui-hit-rect-p px py tb))
-        a
-        (let* ((bw (ui/ui-max 44 (fx/ (ui/uirect-w tb) 4)))
-               (idx (fx/ (fx- px (ui/uirect-x tb)) bw)))
-          (cond
-            ((fx= idx 0) (term-app-exec a "help"))
-            ((fx= idx 1) (term-app-exec a "caps"))
-            ((fx= idx 2) (term-app-exec a "wm"))
-            (t (term-app-exec a "clear")))))))
+    (let* ((tb (term-toolbar-rect (termapp-w a) (termapp-h a)))
+           (idx (term-hit-toolbar tb px py 0)))
+      (cond
+        ((fx= idx 0) (term-app-exec a "help"))
+        ((fx= idx 1) (term-app-exec a "caps"))
+        ((fx= idx 2) (term-app-exec a "wm"))
+        ((fx= idx 3) (term-app-exec a "clear"))
+        (t a))))
 
-  ;; Emit console scrollback line text commands inside primary pane pri.
-  (def- line-cmds ((ls (list str)) (pri ui/UiRect) (i i64) (acc (list str))) -> (list str)
-    (if (or (null ls) (fx>= i 12)) acc
-      (let ((y (fx+ (ui/uirect-y pri) (fx+ 26 (fx* i 18)))))
-        (if (fx>= y (fx+ (ui/uirect-y pri) (fx- (ui/uirect-h pri) 14)))
-          acc
-          (let* ((ln (car ls))
-                 (col (cond ((starts-with-p ln "ERR_") (ui/ui-rgba 251 113 133 255))
-                            ((starts-with-p ln "$ ") (ui/ui-rgba 52 211 153 255))
-                            (t (ui/ui-rgba 226 244 240 255)))))
-            (line-cmds (cdr ls) pri (fx+ i 1)
-                       (cons (ui/ui-cmd-text (fx+ (ui/uirect-x pri) 10) y 12 col ln) acc)))))))
+  ;; Emit console scrollback line text commands inside primary pane pri (drawing the newest visible lines).
+  (def- line-cmds ((ls (list str)) (pri ui/UiRect) (max-vis i64) (i i64) (acc (list str))) -> (list str)
+    (if (or (null ls) (fx>= i max-vis)) acc
+      (let* ((y (fx+ (ui/uirect-y pri) (fx+ 26 (fx* i 18))))
+             (ln (car ls))
+             (col (cond ((starts-with-p ln "ERR_") (ui/ui-rgba 251 113 133 255))
+                        ((starts-with-p ln "$ ") (ui/ui-rgba 52 211 153 255))
+                        (t (ui/ui-rgba 226 244 240 255)))))
+        (line-cmds (cdr ls) pri max-vis (fx+ i 1)
+                   (cons (ui/ui-cmd-text (fx+ (ui/uirect-x pri) 10) y 12 col ln) acc)))))
 
-  ;; Emit toolbar quick-command touch button commands (4 equal cells inside tb).
+  ;; Emit toolbar quick-command touch button commands using the shared term-toolbar-btn-rect geometry.
   (def- toolbar-cmds ((tb ui/UiRect) (labels (list str)) (i i64) (acc (list str))) -> (list str)
     (if (null labels) acc
-      (let* ((bw (ui/ui-max 44 (fx/ (fx- (ui/uirect-w tb) 18) 4)))
-             (bx (fx+ (ui/uirect-x tb) (fx* i (fx+ bw 6))))
-             (by (ui/uirect-y tb))
-             (bh (ui/uirect-h tb)))
+      (let* ((rc (term-toolbar-btn-rect tb i))
+             (bx (ui/uirect-x rc)) (by (ui/uirect-y rc))
+             (bw (ui/uirect-w rc)) (bh (ui/uirect-h rc)))
         (toolbar-cmds tb (cdr labels) (fx+ i 1)
                       (cons (ui/ui-cmd-text (fx+ bx 10) (fx+ by (fx/ bh 2)) 12 (ui/ui-rgba 232 250 246 255) (car labels))
                             (cons (ui/ui-cmd-rrect bx by bw bh 6 (ui/ui-rgba 20 34 44 255)) acc))))))
@@ -529,8 +550,10 @@
     (let* ((w (termapp-w a)) (h (termapp-h a))
            (sp (ui/ui-responsive-split w h 36 220))
            (hdr (ui/uisplit-header sp)) (pri (ui/uisplit-primary sp))
-           (sec (ui/uisplit-secondary sp)) (tb (ui/uisplit-toolbar sp))
+           (sec (ui/uisplit-secondary sp)) (tb (term-toolbar-rect w h))
            (si (termapp-self-info a))
+           (max-vis (ui/ui-min 12 (ui/ui-max 1 (fx/ (fx- (ui/uirect-h pri) 40) 18))))
+           (vis-lines (trim-lines (termapp-lines a) max-vis))
            (c0 (list
                  (ui/ui-cmd-rect (ui/uirect-x hdr) (ui/uirect-y hdr) (ui/uirect-w hdr) (ui/uirect-h hdr) (ui/ui-rgba 14 22 31 255))
                  (ui/ui-cmd-text 12 22 14 (ui/ui-rgba 52 211 153 255) (cat "AlienTerm | " (termselfinfo-self-label si)))
@@ -546,6 +569,6 @@
                            (ui/ui-cmd-text (fx+ (ui/uirect-x sec) 10) (fx+ (ui/uirect-y sec) 58) 11 (ui/ui-rgba 148 196 190 255)
                                            (join-list (termselfinfo-active-caps si) " " ""))))
                  c0))
-           (c2 (append c1 (reverse (line-cmds (termapp-lines a) pri 0 nil))))
+           (c2 (append c1 (reverse (line-cmds vis-lines pri max-vis 0 nil))))
            (c3 (append c2 (reverse (toolbar-cmds tb (list "help" "caps" "wm" "clear") 0 nil)))))
       (ui/ui-compact-frame next-seq w h (ui/ui-rgba 9 14 20 255) c3))))
