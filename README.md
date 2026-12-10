@@ -515,7 +515,8 @@ fun view(s: State): Any? {
   - **1.03x-4.18x** faster Llama-3 1B/3B/8B than PyTorch `gpt-fast` across BF16, FP32, W8A16, and W4A16
   - **1.68x** faster real-weight `Gemma-4-31B` NVFP4 than PyTorch `CUDAGraph` at **1.95x** less VRAM ([results](bench/ml/results_msl_gemma4_31b_nvfp4_oss.json))
   - **1.90x** faster real-weight `GPT-OSS-120B` MXFP4 (`136.1 tok/s` `B=1`) than PyTorch + Triton ([results](bench/ml/results_msl_gpt_oss_120b_mxfp4_oss.json))
-- **Multi-GPU 70B live serving, training & RL (4x/8xA100):**
+- **Multi-GPU 70B live serving, training & RL (4x/8xA100 & 2xH100 NV18):**
+  - Live 2xH100 NV18 `sm_90a` vs PyTorch `2.11`: **1.15x-1.31x** faster 70B TP2 `B=1/8` decode (PyTorch leads `B=32`), **1.03x-1.22x** 8B FSDP2 training, and **658 TF** BF16 / **755 TF** FP8 FA3 ([results](bench/ml/results_msl_2xh100_sm90a_oss.json))
   - Live 4xA100 `Llama-3.3-70B` HTTP/SSE serving vs vLLM & SGLang ([results](bench/ml/results_msl_4gpu_live_serving_oss.json)):
     - **4.82x** faster cold start than vLLM and **6.46x** faster than SGLang (**19.1 s**) at **30%** less VRAM
     - **1.03x-1.16x** higher throughput than vLLM (**1.02x-1.07x** SGLang) and **2.01x** faster prefix-cache TTFT
@@ -527,7 +528,7 @@ fun view(s: State): Any? {
   - **2.36x** faster 8xA100 16K-128K Ring Attention context-parallel training ([results](bench/ml/results_msl_8gpu_cp_ring_oss.json))
   - **1.65x-1.67x** faster 8xA100 EP=8 Sparse MoE training ([results](bench/ml/results_msl_8gpu_ep8_moe_train_oss.json))
   - **1.33x-1.52x** faster 4xA100 70B DPO/GRPO and Reasoning RL at **2.79x** less VRAM ([results](bench/ml/results_msl_4gpu_70b_reasoning_rl_oss.json))
-- **End-to-end RecSys, tabular/GBDT & multimodal (A100 · [full 60-chart scorecard](docs/benchmarks.md#54-nvidia-a100-40gb-recsys--16-bit-sequence-op-benchmarks)):**
+- **End-to-end RecSys, tabular/GBDT & multimodal (A100/H100 · [full 64-chart scorecard](docs/benchmarks.md#54-nvidia-a100-40gb-recsys--16-bit-sequence-op-benchmarks)):**
   - **145.4 us** full-stack 6-kernel RecSys serving (**1.73x-1.98x** PyTorch CG, **605k req/s**) and **2.72x-4.23x** faster training ([results](bench/ml/results_a100_recsys_fullstack.json))
   - **3.05x-218.22x** faster GPU GBDT training (`48.2 ms/tree` leaf-wise at 5M rows) and **20.13x-73.60x** faster 100-tree inference ([oblivious](bench/ml/results_a100_gbdt_oblivious.json) · [leaf-wise](bench/ml/results_a100_gbdt_hist_leafwise.json))
   - **11.5x-22.7x** faster Whisper Large v3, **1.13x-1.77x** Qwen3-VL ViT, and **1.07x-1.20x** Flux.1-Schnell ([results](bench/ml/results_a100_multimodal_oss.json))
