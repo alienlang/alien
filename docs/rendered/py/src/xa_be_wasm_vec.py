@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 166 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 172 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1241,45 +1241,103 @@ def xa_be_wasm_rt_has_f64_producer_p(rt_fns):
         else:
             return xa_be_wasm_rt_has_f64_producer_p(tail(rt_fns))
 
+# True when any routine name in `names` is retained in shaken runtime set `rt-set`.
+# local
+def xa_be_wasm_rt_any_p(names, rt_set):
+    if (names is None):
+        return None
+    elif (not (rt_set.get(head(names)) is None)):
+        return True
+    else:
+        return xa_be_wasm_rt_any_p(tail(names), rt_set)
+
+# Set capability key `k` in `m` when already set or any runtime producer in `prods` survived in `rt-set`.
+# local
+def xa_be_wasm_cap_or_rt(m, k, prods, rt_set):
+    if ((not (m.get(k) is None)) or al_truthy(xa_be_wasm_rt_any_p(prods, rt_set))):
+        return map_put(m, k, True)
+    else:
+        return m
+
 # Refine closed-world capability flags from the shaken runtime call graph (`rt-mod` + `rt-set`), ensuring
-# runtime-constructed BigInts (e.g. `bytes-xxh64`, `i32-vec-dot`) and floats are never missed.
+# runtime-constructed BigInts (e.g. `bytes-xxh64`, `i32-vec-dot`), typed vectors (e.g. `i32-vec-mask-range`,
+# `f64-vec-mask-filter`, `f64-vec-filter-sel`, `i32-vec-hist`, `i64-vec-hash-sum`, `rt_ffi_read_bytes`),
+# slices, and floats are never missed.
 def xa_be_wasm_refine_caps_from_rt(caps0, rt_mod, rt_set):
-    has_big = (
-        al_bool((not (caps0.get("has-big") is None))) or
-        (
-            al_bool((not (rt_set.get("rt_alloc_big") is None))) or
-            (
-                al_bool((not (rt_set.get("rt_w1n_alloc_big_raw") is None))) or
-                (
-                    al_bool((not (rt_set.get("rt_i64_to_val") is None))) or
-                    (
-                        al_bool((not (rt_set.get("rt_u64_to_val") is None))) or
-                        (
-                            al_bool((not (rt_set.get("rt_w1d_i64_to_val") is None))) or
-                            (
-                                al_bool((not (rt_set.get("rt_big_norm") is None))) or
-                                al_bool((not (rt_set.get("rt_cstr_to_num") is None)))
-                            )
-                        )
-                    )
+    c1 = xa_be_wasm_cap_or_rt(caps0, "has-big", [
+        "rt_alloc_big",
+        "rt_w1n_alloc_big_raw",
+        "rt_i64_to_val",
+        "rt_u64_to_val",
+        "rt_w1d_i64_to_val",
+        "rt_big_norm",
+        "rt_cstr_to_num"
+    ], rt_set)
+    c2 = xa_be_wasm_cap_or_rt(c1, "has-u8v", [
+        "rt_b_u8_vec_make",
+        "rt_b_u8_vec_from_list",
+        "rt_w1d_u8_vec_make_slow",
+        "rt_b_f64_vec_mask_filter",
+        "rt_b_i32_vec_mask_range",
+        "rt_b_sys_fd_read_bytes",
+        "rt_ffi_read_bytes"
+    ], rt_set)
+    c3 = xa_be_wasm_cap_or_rt(c2, "has-i32v", [
+        "rt_b_i32_vec_make",
+        "rt_b_i32_vec_from_list",
+        "rt_w1d_i32_vec_make_slow",
+        "rt_b_f64_vec_filter_sel",
+        "rt_b_i32_vec_filter_range",
+        "rt_b_i32_vec_filter_sel",
+        "rt_b_i32_vec_pack_cond",
+        "rt_b_i32_vec_add"
+    ], rt_set)
+    c4 = xa_be_wasm_cap_or_rt(c3, "has-i64v", [
+        "rt_b_i64_vec_make",
+        "rt_b_i64_vec_from_list",
+        "rt_w1d_i64_vec_make_slow",
+        "rt_b_i32_vec_hist",
+        "rt_b_i64_vec_radix_part8",
+        "rt_ffi_read_i64_vec"
+    ], rt_set)
+    c5 = xa_be_wasm_cap_or_rt(c4, "has-f32v", [
+        "rt_b_f32_vec_make",
+        "rt_b_f32_vec_from_list",
+        "rt_w1d_f32_vec_make_slow",
+        "rt_b_f32_vec_add",
+        "rt_b_f32_vec_scale"
+    ], rt_set)
+    c6 = xa_be_wasm_cap_or_rt(c5, "has-f64v", [
+        "rt_b_f64_vec_make",
+        "rt_b_f64_vec_from_list",
+        "rt_w1d_f64_vec_make_slow",
+        "rt_b_i64_vec_hash_sum",
+        "rt_b_i64_vec_radix_part8",
+        "rt_ffi_read_f64_vec",
+        "rt_b_fd_mmap_read_f64_vec"
+    ], rt_set)
+    c7 = xa_be_wasm_cap_or_rt(c6, "has-slice", ["rt_b_slice", "rt_w1d_slice_alloc_slow"], rt_set)
+    has_f64 = (
+        True
+        if (not (c7.get("has-f64") is None))
+        else (
+            True
+            if (not (c7.get("has-f64v") is None))
+            else (
+                True
+                if (not (c7.get("has-f32v") is None))
+                else (
+                    xa_be_wasm_rt_has_f64_producer_p(xa_air_mod_funcs(rt_mod))
+                    if ((not (rt_set.get("rt_f64_box") is None)) or (not (rt_set.get("rt_w1d_f64_box") is None)))
+                    else None
                 )
             )
         )
     )
-    c1 = (map_put(caps0, "has-big", True) if al_truthy(has_big) else caps0)
-    has_f64 = (
-        True
-        if (not (c1.get("has-f64") is None))
-        else (
-            xa_be_wasm_rt_has_f64_producer_p(xa_air_mod_funcs(rt_mod))
-            if ((not (rt_set.get("rt_f64_box") is None)) or (not (rt_set.get("rt_w1d_f64_box") is None)))
-            else None
-        )
-    )
     if al_truthy(has_f64):
-        return map_put(c1, "has-f64", True)
+        return map_put(c7, "has-f64", True)
     else:
-        return c1
+        return c7
 
 # Update capability flags from one operand list `ops`.
 # local
@@ -4490,20 +4548,157 @@ def xa_be_wasm_rt_diet_overrides(caps, rt_set):
     else:
         return r8
 
-# Look up integer constant value of operand `op` under known-constant map `cm`, or nil.
+# Wrap integer `v` to signed two's-complement width of AIR type `ty` (`0`/`1` for `b1`), or nil for other types.
+# local
+def xa_be_wasm_pconst_wrap(v, ty):
+    if al_equal(ty, "b1"):
+        if al_num_eq((v % 2), 0):
+            return 0
+        else:
+            return 1
+    elif al_equal(ty, "i8"):
+        u = (v % 256)
+        if (u >= 128):
+            return (u - 256)
+        else:
+            return u
+    elif al_equal(ty, "i16"):
+        u = (v % 65536)
+        if (u >= 32768):
+            return (u - 65536)
+        else:
+            return u
+    elif al_equal(ty, "i32"):
+        u = (v % 4294967296)
+        if (u >= 2147483648):
+            return (u - 4294967296)
+        else:
+            return u
+    elif (al_equal(ty, "i64") or al_equal(ty, "ptr") or al_equal(ty, "val")):
+        return xa_obj_wasm_norm_i64(v)
+    else:
+        return None
+
+# AIR type name of operand `op` using function value table `valtbl`.
+# local
+def xa_be_wasm_pconst_opty(op, valtbl):
+    if al_eq(xa_air_v_op_tag(op), sym("var")):
+        return xa_be_wasm_vty(xa_air_v_op_arg1(op), valtbl)
+    else:
+        return xa_be_wasm_tyname(xa_air_v_op_type(op, None))
+
+# Look up signed 64-bit integer constant value of operand `op` under known-constant map `cm`, or nil.
 # local
 def xa_be_wasm_pconst_of(op, cm):
     tg = xa_air_v_op_tag(op)
     if al_eq(tg, sym("imm-i")):
-        return xa_air_v_op_arg1(op)
+        v = xa_air_v_op_arg1(op)
+        if numberp(v):
+            return xa_obj_wasm_norm_i64(v)
+        else:
+            return None
     elif al_eq(tg, sym("var")):
         return cm.get(xa_air_v_op_arg1(op))
     else:
         return None
 
+# Constant-fold binary integer ALU (width-wrapped) and full signed i64 compare ops under Wasm32/AIR semantics.
+# local
+def xa_be_wasm_pconst_bin(op, ins, args, cm):
+    a = xa_be_wasm_pconst_of(nth(0, args), cm)
+    b = xa_be_wasm_pconst_of(nth(1, args), cm)
+    dt = xa_be_wasm_tyname(xa_air_v_dst_type(head(xa_air_inst_dsts(ins))))
+    cmp_p = (
+        al_equal(op, "l.eq") or
+        (
+            al_equal(op, "l.ne") or
+            (
+                al_equal(op, "l.lt") or
+                (al_equal(op, "l.le") or (al_equal(op, "l.gt") or al_equal(op, "l.ge")))
+            )
+        )
+    )
+    if (al_equal(op, "l.and") and
+        ((numberp(a) and al_num_eq(a, 0)) or (numberp(b) and al_num_eq(b, 0)))):
+        return 0
+    elif (al_equal(op, "l.or") and
+        al_equal(dt, "b1") and
+        ((numberp(a) and (not al_num_eq(xa_obj_wasm_norm_i32(a), 0))) or
+            (numberp(b) and (not al_num_eq(xa_obj_wasm_norm_i32(b), 0))))):
+        return 1
+    elif ((not numberp(a)) or (not numberp(b))):
+        return None
+    elif al_truthy(cmp_p):
+        wa = xa_obj_wasm_norm_i64(a)
+        wb = xa_obj_wasm_norm_i64(b)
+        if al_equal(op, "l.eq"):
+            if al_num_eq(wa, wb):
+                return 1
+            else:
+                return 0
+        elif al_equal(op, "l.ne"):
+            if (not al_num_eq(wa, wb)):
+                return 1
+            else:
+                return 0
+        elif al_equal(op, "l.lt"):
+            if (wa < wb):
+                return 1
+            else:
+                return 0
+        elif al_equal(op, "l.le"):
+            if (wa <= wb):
+                return 1
+            else:
+                return 0
+        elif al_equal(op, "l.gt"):
+            if (wa > wb):
+                return 1
+            else:
+                return 0
+        else:
+            if (wa >= wb):
+                return 1
+            else:
+                return 0
+    elif al_equal(dt, "b1"):
+        ba = xa_obj_wasm_norm_i32(a)
+        bb = xa_obj_wasm_norm_i32(b)
+        if al_equal(op, "l.and"):
+            return xa_obj_wasm_norm_i32((ba & bb))
+        elif al_equal(op, "l.or"):
+            return xa_obj_wasm_norm_i32((ba | bb))
+        elif al_equal(op, "l.xor"):
+            return xa_obj_wasm_norm_i32((ba ^ bb))
+        else:
+            return None
+    else:
+        wa = xa_be_wasm_pconst_wrap(a, dt)
+        wb = xa_be_wasm_pconst_wrap(b, dt)
+        if ((wa is None) or (wb is None)):
+            return None
+        elif al_equal(op, "l.add"):
+            return xa_be_wasm_pconst_wrap((wa + wb), dt)
+        elif al_equal(op, "l.sub"):
+            return xa_be_wasm_pconst_wrap((wa - wb), dt)
+        elif (al_equal(op, "l.and") and
+            al_truthy(xa_be_a64_fixnum_fits(wa)) and
+            al_truthy(xa_be_a64_fixnum_fits(wb))):
+            return xa_be_wasm_pconst_wrap((wa & wb), dt)
+        elif (al_equal(op, "l.or") and
+            al_truthy(xa_be_a64_fixnum_fits(wa)) and
+            al_truthy(xa_be_a64_fixnum_fits(wb))):
+            return xa_be_wasm_pconst_wrap((wa | wb), dt)
+        elif (al_equal(op, "l.xor") and
+            al_truthy(xa_be_a64_fixnum_fits(wa)) and
+            al_truthy(xa_be_a64_fixnum_fits(wb))):
+            return xa_be_wasm_pconst_wrap((wa ^ wb), dt)
+        else:
+            return None
+
 # Evaluate a constant-foldable Wasm32 instruction under `cm` (TC[base]=4096, TC[sandbox]=0, cpu.has=0); returns int or nil.
 # local
-def xa_be_wasm_pconst_inst(ins, cm):
+def xa_be_wasm_pconst_inst(ins, cm, valtbl):
     op = str(xa_air_inst_op(ins))
     args = xa_air_inst_args(ins)
     if al_equal(op, "l.tc.load"):
@@ -4528,7 +4723,7 @@ def xa_be_wasm_pconst_inst(ins, cm):
         rem = (args if (ty is None) else tail(args))
         ba = xa_be_wasm_pconst_of(nth(0, rem), cm)
         oa = (xa_be_wasm_pconst_of(nth(1, rem), cm) if pairp(tail(rem)) else 0)
-        if (numberp(ba) and numberp(oa) and al_num_eq((ba + oa), 4416)):
+        if (numberp(ba) and numberp(oa) and al_num_eq(xa_obj_wasm_norm_i64((ba + oa)), 4416)):
             return 0
         else:
             return None
@@ -4536,9 +4731,21 @@ def xa_be_wasm_pconst_inst(ins, cm):
         return xa_be_wasm_pconst_of(head(args), cm)
     elif (al_equal(op, "l.zext") or al_equal(op, "l.sext") or al_equal(op, "l.trunc")):
         ty = xa_be_wasm_imm_type(args)
-        v = xa_be_wasm_pconst_of((head(args) if (ty is None) else nth(1, args)), cm)
-        if (numberp(v) and (al_num_eq(v, 0) or al_num_eq(v, 1))):
-            return v
+        src = (head(args) if (ty is None) else nth(1, args))
+        v = xa_be_wasm_pconst_of(src, cm)
+        dt = xa_be_wasm_tyname(xa_air_v_dst_type(head(xa_air_inst_dsts(ins))))
+        sty = xa_be_wasm_pconst_opty(src, valtbl)
+        if (not numberp(v)):
+            return None
+        elif al_num_eq(v, 0):
+            return 0
+        elif (al_equal(op, "l.sext") and al_equal(sty, "b1")):
+            if al_num_eq(v, 1):
+                return -1
+            else:
+                return None
+        elif al_num_eq(v, 1):
+            return xa_be_wasm_pconst_wrap(1, dt)
         else:
             return None
     elif al_equal(op, "l.not"):
@@ -4555,7 +4762,11 @@ def xa_be_wasm_pconst_inst(ins, cm):
     elif al_equal(op, "l.select"):
         c = xa_be_wasm_pconst_of(nth(0, args), cm)
         if numberp(c):
-            return xa_be_wasm_pconst_of((nth(2, args) if al_num_eq(c, 0) else nth(1, args)), cm)
+            v = xa_be_wasm_pconst_of((nth(2, args) if al_num_eq(c, 0) else nth(1, args)), cm)
+            if numberp(v):
+                return xa_be_wasm_pconst_wrap(v, xa_be_wasm_tyname(xa_air_v_dst_type(head(xa_air_inst_dsts(ins)))))
+            else:
+                return None
         else:
             return None
     elif (al_equal(op, "l.add") or
@@ -4569,87 +4780,29 @@ def xa_be_wasm_pconst_inst(ins, cm):
         al_equal(op, "l.le") or
         al_equal(op, "l.gt") or
         al_equal(op, "l.ge")):
-        a = xa_be_wasm_pconst_of(nth(0, args), cm)
-        b = xa_be_wasm_pconst_of(nth(1, args), cm)
-        if (al_equal(op, "l.and") and
-            ((numberp(a) and al_num_eq(a, 0)) or (numberp(b) and al_num_eq(b, 0)))):
-            return 0
-        elif (al_equal(op, "l.or") and
-            al_equal(xa_be_wasm_tyname(xa_air_v_dst_type(head(xa_air_inst_dsts(ins)))), "b1") and
-            ((numberp(a) and (not al_num_eq(a, 0))) or (numberp(b) and (not al_num_eq(b, 0))))):
-            return 1
-        elif ((not numberp(a)) or (not numberp(b))):
-            return None
-        elif al_equal(op, "l.add"):
-            return (a + b)
-        elif al_equal(op, "l.sub"):
-            return (a - b)
-        elif (al_equal(op, "l.and") and
-            al_truthy(xa_be_a64_fixnum_fits(a)) and
-            al_truthy(xa_be_a64_fixnum_fits(b))):
-            return (a & b)
-        elif (al_equal(op, "l.or") and
-            al_truthy(xa_be_a64_fixnum_fits(a)) and
-            al_truthy(xa_be_a64_fixnum_fits(b))):
-            return (a | b)
-        elif (al_equal(op, "l.xor") and
-            al_truthy(xa_be_a64_fixnum_fits(a)) and
-            al_truthy(xa_be_a64_fixnum_fits(b))):
-            return (a ^ b)
-        elif al_equal(op, "l.eq"):
-            if al_num_eq(a, b):
-                return 1
-            else:
-                return 0
-        elif al_equal(op, "l.ne"):
-            if (not al_num_eq(a, b)):
-                return 1
-            else:
-                return 0
-        elif al_equal(op, "l.lt"):
-            if (a < b):
-                return 1
-            else:
-                return 0
-        elif al_equal(op, "l.le"):
-            if (a <= b):
-                return 1
-            else:
-                return 0
-        elif al_equal(op, "l.gt"):
-            if (a > b):
-                return 1
-            else:
-                return 0
-        elif al_equal(op, "l.ge"):
-            if (a >= b):
-                return 1
-            else:
-                return 0
-        else:
-            return None
+        return xa_be_wasm_pconst_bin(op, ins, args, cm)
     else:
         return None
 
 # Scan instructions `i..n-1` of a block, recording constant results into `cm`.
 # local
-def xa_be_wasm_pconst_insts(insts, i, n, cm):
+def xa_be_wasm_pconst_insts(insts, i, n, cm, valtbl):
     if (i >= n):
         return cm
     else:
         ins = xa_air_v_inst_at(insts, i)
         ds = xa_air_inst_dsts(ins)
-        v = (xa_be_wasm_pconst_inst(ins, cm) if (pairp(ds) and (tail(ds) is None)) else None)
-        return xa_be_wasm_pconst_insts(insts, al_wrap((i + 1)), n, (cm if (v is None) else map_put(cm, xa_air_v_dst_name(head(ds)), v)))
+        v = (xa_be_wasm_pconst_inst(ins, cm, valtbl) if (pairp(ds) and (tail(ds) is None)) else None)
+        return xa_be_wasm_pconst_insts(insts, al_wrap((i + 1)), n, (cm if (v is None) else map_put(cm, xa_air_v_dst_name(head(ds)), v)), valtbl)
 
 # Collect known Wasm32 constants across all blocks of a function (instruction defs only, never block params).
 # local
-def xa_be_wasm_pconst_blks(blks, bi, nb, cm):
+def xa_be_wasm_pconst_blks(blks, bi, nb, cm, valtbl):
     if (bi >= nb):
         return cm
     else:
         insts = xa_air_blk_insts(xa_air_v_blk_at(blks, bi))
-        return xa_be_wasm_pconst_blks(blks, al_wrap((bi + 1)), nb, xa_be_wasm_pconst_insts(insts, 0, xa_air_v_ninsts(insts), cm))
+        return xa_be_wasm_pconst_blks(blks, al_wrap((bi + 1)), nb, xa_be_wasm_pconst_insts(insts, 0, xa_air_v_ninsts(insts), cm, valtbl), valtbl)
 
 # Fold constant `br` terminators to `jump` across blocks `bi..nb-1`; returns `(cons blocks-rev folded-p)`.
 # local
@@ -4710,7 +4863,7 @@ def xa_be_wasm_prune_keep_blks(blks, seen, acc):
 
 # True when an instruction is pure and safe to delete if its single result has zero uses.
 # local
-def xa_be_wasm_prune_dce_op_p(ins, cm):
+def xa_be_wasm_prune_dce_op_p(ins, cm, valtbl):
     op = str(xa_air_inst_op(ins))
     if (al_equal(op, "l.tc.load") or
         al_equal(op, "l.cpu.has") or
@@ -4747,13 +4900,13 @@ def xa_be_wasm_prune_dce_op_p(ins, cm):
         al_equal(op, "l.load.imm") or
         al_equal(op, "l.load.acq") or
         al_equal(op, "l.load.sc")):
-        return al_bool((not (xa_be_wasm_pconst_inst(ins, cm) is None)))
+        return al_bool((not (xa_be_wasm_pconst_inst(ins, cm, valtbl) is None)))
     else:
         return None
 
 # Drop dead pure instructions in one block whose single destination has zero uses in `uses`.
 # local
-def xa_be_wasm_prune_dce_insts(insts, i, n, uses, cm, acc):
+def xa_be_wasm_prune_dce_insts(insts, i, n, uses, cm, valtbl, acc):
     if (i >= n):
         return reverse(acc)
     else:
@@ -4762,7 +4915,7 @@ def xa_be_wasm_prune_dce_insts(insts, i, n, uses, cm, acc):
         drop_p = (
             (
                 (
-                    xa_be_wasm_prune_dce_op_p(ins, cm)
+                    xa_be_wasm_prune_dce_op_p(ins, cm, valtbl)
                     if (uses.get(xa_air_v_dst_name(head(ds))) is None)
                     else None
                 )
@@ -4772,17 +4925,17 @@ def xa_be_wasm_prune_dce_insts(insts, i, n, uses, cm, acc):
             if pairp(ds)
             else None
         )
-        return xa_be_wasm_prune_dce_insts(insts, al_wrap((i + 1)), n, uses, cm, (acc if al_truthy(drop_p) else cons(ins, acc)))
+        return xa_be_wasm_prune_dce_insts(insts, al_wrap((i + 1)), n, uses, cm, valtbl, (acc if al_truthy(drop_p) else cons(ins, acc)))
 
 # Run one DCE sweep across block list `blks`.
 # local
-def xa_be_wasm_prune_dce_pass(blks, uses, cm, acc):
+def xa_be_wasm_prune_dce_pass(blks, uses, cm, valtbl, acc):
     if (blks is None):
         return reverse(acc)
     else:
         b = head(blks)
         insts = xa_air_blk_insts(b)
-        ni = xa_be_wasm_prune_dce_insts(insts, 0, xa_air_v_ninsts(insts), uses, cm, None)
+        ni = xa_be_wasm_prune_dce_insts(insts, 0, xa_air_v_ninsts(insts), uses, cm, valtbl, None)
         nb1 = xa_air_mk_blk(
             xa_air_blk_id(b),
             xa_air_blk_name(b),
@@ -4791,16 +4944,17 @@ def xa_be_wasm_prune_dce_pass(blks, uses, cm, acc):
             xa_air_blk_term(b),
             xa_air_blk_attrs(b)
         )
-        return xa_be_wasm_prune_dce_pass(tail(blks), uses, cm, cons(nb1, acc))
+        return xa_be_wasm_prune_dce_pass(tail(blks), uses, cm, valtbl, cons(nb1, acc))
 
 # Prune Wasm32 dead sandbox (`TC[320] == 0`) and CPU-feature (`l.cpu.has == 0`) branches and unreachable blocks.
 def xa_be_wasm_prune_fn(fn):
     blks = xa_air_fn_blocks(fn)
     nb = xa_air_v_nblks(blks)
+    valtbl = xa_air_fn_valtbl(fn)
     if (nb <= 0):
         return fn
     else:
-        cm = xa_be_wasm_pconst_blks(blks, 0, nb, {})
+        cm = xa_be_wasm_pconst_blks(blks, 0, nb, {}, valtbl)
         fr = (
             cons(None, None)
             if al_num_eq(al_len(cm), 0)
@@ -4815,10 +4969,10 @@ def xa_be_wasm_prune_fn(fn):
             kept = xa_be_wasm_prune_keep_blks(blks1, seen, None)
             v1 = xa_air_list_to_vec(kept)
             u1 = xa_be_wasm_kconst_uses(v1, 0, xa_air_v_nblks(v1), {})
-            k2 = xa_be_wasm_prune_dce_pass(kept, u1, cm, None)
+            k2 = xa_be_wasm_prune_dce_pass(kept, u1, cm, valtbl, None)
             v2 = xa_air_list_to_vec(k2)
             u2 = xa_be_wasm_kconst_uses(v2, 0, xa_air_v_nblks(v2), {})
-            k3 = xa_be_wasm_prune_dce_pass(k2, u2, cm, None)
+            k3 = xa_be_wasm_prune_dce_pass(k2, u2, cm, valtbl, None)
             return xa_air_mk_fn(
                 xa_air_fn_name(fn),
                 xa_air_fn_params(fn),
@@ -4826,7 +4980,7 @@ def xa_be_wasm_prune_fn(fn):
                 xa_air_fn_effects(fn),
                 xa_air_fn_caps(fn),
                 xa_air_list_to_vec(k3),
-                xa_air_fn_valtbl(fn),
+                valtbl,
                 xa_air_fn_valord(fn),
                 xa_air_fn_blkidx(fn),
                 xa_air_fn_attrs(fn)
@@ -5855,6 +6009,18 @@ def xa_be_wasm_diet_stub_body(nm, mc):
         else_(raise_err(("xa-be-wasm: no stub body for " + nm)))
     )
 
+# Normalize a division/remainder operand on the Wasm stack to the signed or unsigned width of `dt`.
+def xa_be_wasm_divrem_norm(unsigned, dt, zm, acc):
+    if (al_truthy(unsigned) and al_truthy(zm)):
+        if al_num_eq(zm, 4294967295):
+            return cons(173, cons(167, acc))
+        else:
+            return cons(131, xa_obj_wasm_i64_const(zm, acc))
+    elif ((not al_truthy(unsigned)) and al_truthy(zm)):
+        return xa_be_wasm_wrap(dt, acc)
+    else:
+        return acc
+
 # Compact division/remainder lowering: inline constant non-zero divisors (3B), else call 2-byte outlined stub.
 def xa_be_wasm_divrem_diet(ins, kind, fx, mc, acc):
     args = xa_air_inst_args(ins)
@@ -5863,7 +6029,8 @@ def xa_be_wasm_divrem_diet(ins, kind, fx, mc, acc):
     zm = xa_be_wasm_zmask(dt)
     unsigned = (al_equal(kind, "udiv") or al_equal(kind, "urem"))
     bop = nth(1, args)
-    imm_k = (xa_air_v_op_arg1(bop) if al_eq(xa_air_v_op_tag(bop), sym("imm-i")) else None)
+    imm_k0 = (xa_air_v_op_arg1(bop) if al_eq(xa_air_v_op_tag(bop), sym("imm-i")) else None)
+    imm_k = (None if (not numberp(imm_k0)) else ((imm_k0 % (zm + 1)) if (al_truthy(unsigned) and al_truthy(zm)) else ((imm_k0 % 18446744073709551616) if al_truthy(unsigned) else xa_be_wasm_pconst_wrap(imm_k0, dt))))
     safe_imm = (
         (
             (unsigned if al_truthy(unsigned) else al_bool((not al_num_eq(imm_k, -1))))
@@ -5876,38 +6043,21 @@ def xa_be_wasm_divrem_diet(ins, kind, fx, mc, acc):
     stub_nm = ("__wasm_" + kind)
     stub_info = xa_be_wasm_fn_info(stub_nm, mc)
     r0 = xa_be_wasm_op(nth(0, args), 126, None, fx, mc, acc)
-    a0 = (
-        (
-            cons(173, cons(167, head(r0)))
-            if al_num_eq(zm, 4294967295)
-            else cons(131, xa_obj_wasm_i64_const(zm, head(r0)))
-        )
-        if (al_truthy(unsigned) and al_truthy(zm))
-        else head(r0)
-    )
+    a0 = xa_be_wasm_divrem_norm(unsigned, dt, zm, head(r0))
     if al_truthy(safe_imm):
-        k = ((imm_k & zm) if (al_truthy(unsigned) and al_truthy(zm)) else imm_k)
         opc = xa_be_wasm_str_case(kind, "sdiv"(127), "udiv"(128), "srem"(129), else_(130))
         return cons(
             xa_be_wasm_set(
                 xa_air_v_dst_name(d),
                 126,
                 fx,
-                xa_be_wasm_wrap(dt, cons(opc, xa_obj_wasm_i64_const(k, a0)))
+                xa_be_wasm_wrap(dt, cons(opc, xa_obj_wasm_i64_const(imm_k, a0)))
             ),
             tail(r0)
         )
     elif (not (stub_info is None)):
         r1 = xa_be_wasm_op(bop, 126, None, fx, tail(r0), a0)
-        a1 = (
-            (
-                cons(173, cons(167, head(r1)))
-                if al_num_eq(zm, 4294967295)
-                else cons(131, xa_obj_wasm_i64_const(zm, head(r1)))
-            )
-            if (al_truthy(unsigned) and al_truthy(zm))
-            else head(r1)
-        )
+        a1 = xa_be_wasm_divrem_norm(unsigned, dt, zm, head(r1))
         return cons(
             xa_be_wasm_set(
                 xa_air_v_dst_name(d),

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 166 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 172 fns, 0 structs | 3 effectful]
 -module(alien_mod).
--export([xa_be_wasm_vec_ready_p/0, xa_be_wasm_emit_fma/5, xa_be_wasm_emit_f16/5, xa_be_wasm_emit_vfma/4, xa_be_wasm_emit_vf16/5, xa_be_wasm_emit_vsdot/4, xa_be_wasm_sdot_fixture_bytes/1, xa_be_wasm_sdot_fixture_cli/0, xa_be_wasm_mem_plan/4, xa_be_wasm_init_heap_pages/1, xa_be_wasm_env_import_p/2, xa_be_wasm_scan_rec_body/5, xa_be_wasm_scan_recs/6, xa_be_wasm_split_data_blocks/6, xa_be_wasm_flatten_live_blks/3, xa_be_wasm_layout_data_shaken/5, xa_be_wasm_finish_funcs_live/8, xa_be_wasm_shake_user_lmod/6, xa_be_wasm_refine_caps_from_rt/3, xa_be_wasm_analyze_caps/5, xa_be_wasm_extra_roots/4, xa_be_wasm_gen_init_program_diet/3, xa_be_wasm_filter_present_forms/3, xa_be_wasm_rt_diet_overrides/2, xa_be_wasm_prune_fn/1, xa_be_wasm_build_trees/5, xa_be_wasm_tree_of/2, xa_be_wasm_push_alu/6, xa_be_wasm_push_cmp/6, xa_be_wasm_push_br_cond/5, xa_be_wasm_emit_tree/5, xa_be_wasm_peep_setget/2, xa_be_wasm_diet_stub_specs/0, xa_be_wasm_diet_stub_body/2, xa_be_wasm_divrem_diet/5, xa_be_wasm_emit_loadx_diet/4, xa_be_wasm_fcmp_diet/4, xa_be_wasm_emit_storex_diet/4, xa_be_wasm_w256_fn/2, xa_be_wasm_vpair_plan/7, xa_be_wasm_emit_vpair/5, xa_be_wasm_nloops/4, xa_be_wasm_emit_nloop_br/5, xa_be_wasm_emit_nloop_back/5, xa_be_wasm_w256_selftest/0, xa_be_wasm_w256_selftest_cli/0]).
+-export([xa_be_wasm_vec_ready_p/0, xa_be_wasm_emit_fma/5, xa_be_wasm_emit_f16/5, xa_be_wasm_emit_vfma/4, xa_be_wasm_emit_vf16/5, xa_be_wasm_emit_vsdot/4, xa_be_wasm_sdot_fixture_bytes/1, xa_be_wasm_sdot_fixture_cli/0, xa_be_wasm_mem_plan/4, xa_be_wasm_init_heap_pages/1, xa_be_wasm_env_import_p/2, xa_be_wasm_scan_rec_body/5, xa_be_wasm_scan_recs/6, xa_be_wasm_split_data_blocks/6, xa_be_wasm_flatten_live_blks/3, xa_be_wasm_layout_data_shaken/5, xa_be_wasm_finish_funcs_live/8, xa_be_wasm_shake_user_lmod/6, xa_be_wasm_refine_caps_from_rt/3, xa_be_wasm_analyze_caps/5, xa_be_wasm_extra_roots/4, xa_be_wasm_gen_init_program_diet/3, xa_be_wasm_filter_present_forms/3, xa_be_wasm_rt_diet_overrides/2, xa_be_wasm_prune_fn/1, xa_be_wasm_build_trees/5, xa_be_wasm_tree_of/2, xa_be_wasm_push_alu/6, xa_be_wasm_push_cmp/6, xa_be_wasm_push_br_cond/5, xa_be_wasm_emit_tree/5, xa_be_wasm_peep_setget/2, xa_be_wasm_diet_stub_specs/0, xa_be_wasm_diet_stub_body/2, xa_be_wasm_divrem_norm/4, xa_be_wasm_divrem_diet/5, xa_be_wasm_emit_loadx_diet/4, xa_be_wasm_fcmp_diet/4, xa_be_wasm_emit_storex_diet/4, xa_be_wasm_w256_fn/2, xa_be_wasm_vpair_plan/7, xa_be_wasm_emit_vpair/5, xa_be_wasm_nloops/4, xa_be_wasm_emit_nloop_br/5, xa_be_wasm_emit_nloop_back/5, xa_be_wasm_w256_selftest/0, xa_be_wasm_w256_selftest_cli/0]).
 
 %% Keep the scaffolding readiness query until all SIMD128 lowering has moved to this shard.
 xa_be_wasm_vec_ready_p() ->
@@ -1518,34 +1518,134 @@ xa_be_wasm_rt_has_f64_producer_p(RtFns) ->
             end
     end.
 
+%% True when any routine name in `names` is retained in shaken runtime set `rt-set`.
+% local
+xa_be_wasm_rt_any_p(Names, RtSet) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> nil;
+        false -> case (not al_null(maps:get(al_car(Names), RtSet, nil))) of
+            true -> true;
+            false -> xa_be_wasm_rt_any_p(al_cdr(Names), RtSet)
+        end
+    end.
+
+%% Set capability key `k` in `m` when already set or any runtime producer in `prods` survived in `rt-set`.
+% local
+xa_be_wasm_cap_or_rt(M, K, Prods, RtSet) ->
+    case ((not al_null(maps:get(K, M, nil))) orelse al_truthy(xa_be_wasm_rt_any_p(Prods, RtSet))) of
+        true -> al_put(M, K, true);
+        false -> M
+    end.
+
 %% Refine closed-world capability flags from the shaken runtime call graph (`rt-mod` + `rt-set`), ensuring
-%% runtime-constructed BigInts (e.g. `bytes-xxh64`, `i32-vec-dot`) and floats are never missed.
+%% runtime-constructed BigInts (e.g. `bytes-xxh64`, `i32-vec-dot`), typed vectors (e.g. `i32-vec-mask-range`,
+%% `f64-vec-mask-filter`, `f64-vec-filter-sel`, `i32-vec-hist`, `i64-vec-hash-sum`, `rt_ffi_read_bytes`),
+%% slices, and floats are never missed.
 xa_be_wasm_refine_caps_from_rt(Caps0, RtMod, RtSet) ->
-    HasBig = ((not al_null(maps:get("has-big", Caps0, nil))) orelse
-        (not al_null(maps:get("rt_alloc_big", RtSet, nil))) orelse
-        (not al_null(maps:get("rt_w1n_alloc_big_raw", RtSet, nil))) orelse
-        (not al_null(maps:get("rt_i64_to_val", RtSet, nil))) orelse
-        (not al_null(maps:get("rt_u64_to_val", RtSet, nil))) orelse
-        (not al_null(maps:get("rt_w1d_i64_to_val", RtSet, nil))) orelse
-        (not al_null(maps:get("rt_big_norm", RtSet, nil))) orelse
-        (not al_null(maps:get("rt_cstr_to_num", RtSet, nil)))),
-    C1 = case al_truthy(HasBig) of
-        true -> al_put(Caps0, "has-big", true);
-        false -> Caps0
-    end,
-    HasF64 = case (not al_null(maps:get("has-f64", C1, nil))) of
+    C1 = xa_be_wasm_cap_or_rt(
+        Caps0,
+        "has-big",
+        [
+            "rt_alloc_big",
+            "rt_w1n_alloc_big_raw",
+            "rt_i64_to_val",
+            "rt_u64_to_val",
+            "rt_w1d_i64_to_val",
+            "rt_big_norm",
+            "rt_cstr_to_num"
+        ],
+        RtSet
+    ),
+    C2 = xa_be_wasm_cap_or_rt(
+        C1,
+        "has-u8v",
+        [
+            "rt_b_u8_vec_make",
+            "rt_b_u8_vec_from_list",
+            "rt_w1d_u8_vec_make_slow",
+            "rt_b_f64_vec_mask_filter",
+            "rt_b_i32_vec_mask_range",
+            "rt_b_sys_fd_read_bytes",
+            "rt_ffi_read_bytes"
+        ],
+        RtSet
+    ),
+    C3 = xa_be_wasm_cap_or_rt(
+        C2,
+        "has-i32v",
+        [
+            "rt_b_i32_vec_make",
+            "rt_b_i32_vec_from_list",
+            "rt_w1d_i32_vec_make_slow",
+            "rt_b_f64_vec_filter_sel",
+            "rt_b_i32_vec_filter_range",
+            "rt_b_i32_vec_filter_sel",
+            "rt_b_i32_vec_pack_cond",
+            "rt_b_i32_vec_add"
+        ],
+        RtSet
+    ),
+    C4 = xa_be_wasm_cap_or_rt(
+        C3,
+        "has-i64v",
+        [
+            "rt_b_i64_vec_make",
+            "rt_b_i64_vec_from_list",
+            "rt_w1d_i64_vec_make_slow",
+            "rt_b_i32_vec_hist",
+            "rt_b_i64_vec_radix_part8",
+            "rt_ffi_read_i64_vec"
+        ],
+        RtSet
+    ),
+    C5 = xa_be_wasm_cap_or_rt(
+        C4,
+        "has-f32v",
+        [
+            "rt_b_f32_vec_make",
+            "rt_b_f32_vec_from_list",
+            "rt_w1d_f32_vec_make_slow",
+            "rt_b_f32_vec_add",
+            "rt_b_f32_vec_scale"
+        ],
+        RtSet
+    ),
+    C6 = xa_be_wasm_cap_or_rt(
+        C5,
+        "has-f64v",
+        [
+            "rt_b_f64_vec_make",
+            "rt_b_f64_vec_from_list",
+            "rt_w1d_f64_vec_make_slow",
+            "rt_b_i64_vec_hash_sum",
+            "rt_b_i64_vec_radix_part8",
+            "rt_ffi_read_f64_vec",
+            "rt_b_fd_mmap_read_f64_vec"
+        ],
+        RtSet
+    ),
+    C7 = xa_be_wasm_cap_or_rt(C6, "has-slice", ["rt_b_slice", "rt_w1d_slice_alloc_slow"], RtSet),
+    HasF64 = case (not al_null(maps:get("has-f64", C7, nil))) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
-            case ((not al_null(maps:get("rt_f64_box", RtSet, nil))) orelse
-                (not al_null(maps:get("rt_w1d_f64_box", RtSet, nil)))) of
-                true ->
-                    xa_be_wasm_rt_has_f64_producer_p(xa_air_mod_funcs(RtMod));
-                false -> nil
+            case (not al_null(maps:get("has-f64v", C7, nil))) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case (not al_null(maps:get("has-f32v", C7, nil))) of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            case ((not al_null(maps:get("rt_f64_box", RtSet, nil))) orelse
+                                (not al_null(maps:get("rt_w1d_f64_box", RtSet, nil)))) of
+                                true ->
+                                    xa_be_wasm_rt_has_f64_producer_p(xa_air_mod_funcs(RtMod));
+                                false -> nil
+                            end
+                    end
             end
     end,
     case al_truthy(HasF64) of
-        true -> al_put(C1, "has-f64", true);
-        false -> C1
+        true -> al_put(C7, "has-f64", true);
+        false -> C7
     end.
 
 %% Update capability flags from one operand list `ops`.
@@ -3795,21 +3895,173 @@ xa_be_wasm_rt_diet_overrides(Caps, RtSet) ->
         false -> R8
     end.
 
-%% Look up integer constant value of operand `op` under known-constant map `cm`, or nil.
+%% Wrap integer `v` to signed two's-complement width of AIR type `ty` (`0`/`1` for `b1`), or nil for other types.
+% local
+xa_be_wasm_pconst_wrap(V, Ty) ->
+    case (Ty =:= "b1") of
+        true -> case (al_mod(V, 2) == 0) of
+            true -> 0;
+            false -> 1
+        end;
+        false -> case (Ty =:= "i8") of
+            true -> U = al_mod(V, 256),
+            case (U >= 128) of
+                true -> (U - 256);
+                false -> U
+            end;
+            false -> case (Ty =:= "i16") of
+                true -> U_1 = al_mod(V, 65536),
+                case (U_1 >= 32768) of
+                    true -> (U_1 - 65536);
+                    false -> U_1
+                end;
+                false -> case (Ty =:= "i32") of
+                    true -> U_2 = al_mod(V, 4294967296),
+                    case (U_2 >= 2147483648) of
+                        true -> (U_2 - 4294967296);
+                        false -> U_2
+                    end;
+                    false -> case ((Ty =:= "i64") orelse (Ty =:= "ptr") orelse (Ty =:= "val")) of
+                        true -> xa_obj_wasm_norm_i64(V);
+                        false -> nil
+                    end
+                end
+            end
+        end
+    end.
+
+%% AIR type name of operand `op` using function value table `valtbl`.
+% local
+xa_be_wasm_pconst_opty(Op, Valtbl) ->
+    case (xa_air_v_op_tag(Op) =:= var) of
+        true -> xa_be_wasm_vty(xa_air_v_op_arg1(Op), Valtbl);
+        false -> xa_be_wasm_tyname(xa_air_v_op_type(Op, nil))
+    end.
+
+%% Look up signed 64-bit integer constant value of operand `op` under known-constant map `cm`, or nil.
 % local
 xa_be_wasm_pconst_of(Op, Cm) ->
     Tg = xa_air_v_op_tag(Op),
     case (Tg =:= 'imm-i') of
-        true -> xa_air_v_op_arg1(Op);
+        true -> V = xa_air_v_op_arg1(Op),
+        case is_number(V) of
+            true -> xa_obj_wasm_norm_i64(V);
+            false -> nil
+        end;
         false -> case (Tg =:= var) of
             true -> maps:get(xa_air_v_op_arg1(Op), Cm, nil);
             false -> nil
         end
     end.
 
+%% Constant-fold binary integer ALU (width-wrapped) and full signed i64 compare ops under Wasm32/AIR semantics.
+% local
+xa_be_wasm_pconst_bin(Op, Ins, Args, Cm) ->
+    A = xa_be_wasm_pconst_of(al_nth(0, Args), Cm),
+    B = xa_be_wasm_pconst_of(al_nth(1, Args), Cm),
+    Dt = xa_be_wasm_tyname(xa_air_v_dst_type(al_car(xa_air_inst_dsts(Ins)))),
+    CmpP = ((Op =:= "l.eq") orelse
+        (Op =:= "l.ne") orelse
+        (Op =:= "l.lt") orelse
+        (Op =:= "l.le") orelse
+        (Op =:= "l.gt") orelse
+        (Op =:= "l.ge")),
+    case ((Op =:= "l.and") andalso
+        ((is_number(A) andalso (A == 0)) orelse (is_number(B) andalso (B == 0)))) of
+        true -> 0;
+        false -> case ((Op =:= "l.or") andalso
+            (Dt =:= "b1") andalso
+            ((is_number(A) andalso (not (xa_obj_wasm_norm_i32(A) == 0))) orelse
+                (is_number(B) andalso (not (xa_obj_wasm_norm_i32(B) == 0))))) of
+            true -> 1;
+            false -> case ((not is_number(A)) orelse (not is_number(B))) of
+                true -> nil;
+                false -> case al_truthy(CmpP) of
+                    true -> Wa = xa_obj_wasm_norm_i64(A),
+                    Wb = xa_obj_wasm_norm_i64(B),
+                    case (Op =:= "l.eq") of
+                        true -> case (Wa == Wb) of
+                            true -> 1;
+                            false -> 0
+                        end;
+                        false -> case (Op =:= "l.ne") of
+                            true -> case (not (Wa == Wb)) of
+                                true -> 1;
+                                false -> 0
+                            end;
+                            false -> case (Op =:= "l.lt") of
+                                true -> case (Wa < Wb) of
+                                    true -> 1;
+                                    false -> 0
+                                end;
+                                false -> case (Op =:= "l.le") of
+                                    true -> case (Wa =< Wb) of
+                                        true -> 1;
+                                        false -> 0
+                                    end;
+                                    false -> case (Op =:= "l.gt") of
+                                        true -> case (Wa > Wb) of
+                                            true -> 1;
+                                            false -> 0
+                                        end;
+                                        false -> case (Wa >= Wb) of
+                                            true -> 1;
+                                            false -> 0
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end;
+                    false -> case (Dt =:= "b1") of
+                        true -> Ba = xa_obj_wasm_norm_i32(A),
+                        Bb = xa_obj_wasm_norm_i32(B),
+                        case (Op =:= "l.and") of
+                            true -> xa_obj_wasm_norm_i32((Ba band Bb));
+                            false -> case (Op =:= "l.or") of
+                                true -> xa_obj_wasm_norm_i32((Ba bor Bb));
+                                false -> case (Op =:= "l.xor") of
+                                    true -> xa_obj_wasm_norm_i32((Ba bxor Bb));
+                                    false -> nil
+                                end
+                            end
+                        end;
+                        false -> Wa_1 = xa_be_wasm_pconst_wrap(A, Dt),
+                        Wb_1 = xa_be_wasm_pconst_wrap(B, Dt),
+                        case ((Wa_1 =:= nil orelse Wa_1 =:= []) orelse (Wb_1 =:= nil orelse Wb_1 =:= [])) of
+                            true -> nil;
+                            false -> case (Op =:= "l.add") of
+                                true -> xa_be_wasm_pconst_wrap((Wa_1 + Wb_1), Dt);
+                                false -> case (Op =:= "l.sub") of
+                                    true -> xa_be_wasm_pconst_wrap((Wa_1 - Wb_1), Dt);
+                                    false -> case ((Op =:= "l.and") andalso
+                                        al_truthy(xa_be_a64_fixnum_fits(Wa_1)) andalso
+                                        al_truthy(xa_be_a64_fixnum_fits(Wb_1))) of
+                                        true -> xa_be_wasm_pconst_wrap((Wa_1 band Wb_1), Dt);
+                                        false -> case ((Op =:= "l.or") andalso
+                                            al_truthy(xa_be_a64_fixnum_fits(Wa_1)) andalso
+                                            al_truthy(xa_be_a64_fixnum_fits(Wb_1))) of
+                                            true -> xa_be_wasm_pconst_wrap((Wa_1 bor Wb_1), Dt);
+                                            false -> case ((Op =:= "l.xor") andalso
+                                                al_truthy(xa_be_a64_fixnum_fits(Wa_1)) andalso
+                                                al_truthy(xa_be_a64_fixnum_fits(Wb_1))) of
+                                                true -> xa_be_wasm_pconst_wrap((Wa_1 bxor Wb_1), Dt);
+                                                false -> nil
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
 %% Evaluate a constant-foldable Wasm32 instruction under `cm` (TC[base]=4096, TC[sandbox]=0, cpu.has=0); returns int or nil.
 % local
-xa_be_wasm_pconst_inst(Ins, Cm) ->
+xa_be_wasm_pconst_inst(Ins, Cm, Valtbl) ->
     Op = al_str(xa_air_inst_op(Ins)),
     Args = xa_air_inst_args(Ins),
     case (Op =:= "l.tc.load") of
@@ -3845,7 +4097,7 @@ xa_be_wasm_pconst_inst(Ins, Cm) ->
                     true -> xa_be_wasm_pconst_of(al_nth(1, Rem_1), Cm);
                     false -> 0
                 end,
-                case (is_number(Ba) andalso is_number(Oa) andalso ((Ba + Oa) == 4416)) of
+                case (is_number(Ba) andalso is_number(Oa) andalso (xa_obj_wasm_norm_i64((Ba + Oa)) == 4416)) of
                     true -> 0;
                     false -> nil
                 end;
@@ -3853,22 +4105,34 @@ xa_be_wasm_pconst_inst(Ins, Cm) ->
                     true -> xa_be_wasm_pconst_of(al_car(Args), Cm);
                     false -> case ((Op =:= "l.zext") orelse (Op =:= "l.sext") orelse (Op =:= "l.trunc")) of
                         true -> Ty_2 = xa_be_wasm_imm_type(Args),
-                        V = xa_be_wasm_pconst_of(
-                            case (Ty_2 =:= nil orelse Ty_2 =:= []) of
-                                true -> al_car(Args);
-                                false -> al_nth(1, Args)
-                            end,
-                            Cm
-                        ),
-                        case (is_number(V) andalso ((V == 0) orelse (V == 1))) of
-                            true -> V;
-                            false -> nil
+                        Src = case (Ty_2 =:= nil orelse Ty_2 =:= []) of
+                            true -> al_car(Args);
+                            false -> al_nth(1, Args)
+                        end,
+                        V = xa_be_wasm_pconst_of(Src, Cm),
+                        Dt = xa_be_wasm_tyname(xa_air_v_dst_type(al_car(xa_air_inst_dsts(Ins)))),
+                        Sty = xa_be_wasm_pconst_opty(Src, Valtbl),
+                        case (not is_number(V)) of
+                            true -> nil;
+                            false -> case (V == 0) of
+                                true -> 0;
+                                false -> case ((Op =:= "l.sext") andalso (Sty =:= "b1")) of
+                                    true -> case (V == 1) of
+                                        true -> -1;
+                                        false -> nil
+                                    end;
+                                    false -> case (V == 1) of
+                                        true -> xa_be_wasm_pconst_wrap(1, Dt);
+                                        false -> nil
+                                    end
+                                end
+                            end
                         end;
                         false -> case (Op =:= "l.not") of
                             true -> D = al_car(xa_air_inst_dsts(Ins)),
-                            Dt = xa_be_wasm_tyname(xa_air_v_dst_type(D)),
+                            Dt_1 = xa_be_wasm_tyname(xa_air_v_dst_type(D)),
                             V_1 = xa_be_wasm_pconst_of(al_car(Args), Cm),
-                            case ((Dt =:= "b1") andalso is_number(V_1)) of
+                            case ((Dt_1 =:= "b1") andalso is_number(V_1)) of
                                 true ->
                                     case (V_1 == 0) of
                                         true -> 1;
@@ -3880,13 +4144,17 @@ xa_be_wasm_pconst_inst(Ins, Cm) ->
                                 true -> C = xa_be_wasm_pconst_of(al_nth(0, Args), Cm),
                                 case is_number(C) of
                                     true ->
-                                        xa_be_wasm_pconst_of(
+                                        V_2 = xa_be_wasm_pconst_of(
                                             case (C == 0) of
                                                 true -> al_nth(2, Args);
                                                 false -> al_nth(1, Args)
                                             end,
                                             Cm
-                                        );
+                                        ),
+                                        case is_number(V_2) of
+                                            true -> xa_be_wasm_pconst_wrap(V_2, xa_be_wasm_tyname(xa_air_v_dst_type(al_car(xa_air_inst_dsts(Ins)))));
+                                            false -> nil
+                                        end;
                                     false -> nil
                                 end;
                                 false -> case ((Op =:= "l.add") orelse
@@ -3900,78 +4168,7 @@ xa_be_wasm_pconst_inst(Ins, Cm) ->
                                     (Op =:= "l.le") orelse
                                     (Op =:= "l.gt") orelse
                                     (Op =:= "l.ge")) of
-                                    true -> A = xa_be_wasm_pconst_of(al_nth(0, Args), Cm),
-                                    B = xa_be_wasm_pconst_of(al_nth(1, Args), Cm),
-                                    case ((Op =:= "l.and") andalso
-                                        ((is_number(A) andalso (A == 0)) orelse (is_number(B) andalso (B == 0)))) of
-                                        true -> 0;
-                                        false -> case ((Op =:= "l.or") andalso
-                                            (xa_be_wasm_tyname(xa_air_v_dst_type(al_car(xa_air_inst_dsts(Ins)))) =:= "b1") andalso
-                                            ((is_number(A) andalso (not (A == 0))) orelse (is_number(B) andalso (not (B == 0))))) of
-                                            true -> 1;
-                                            false -> case ((not is_number(A)) orelse (not is_number(B))) of
-                                                true -> nil;
-                                                false -> case (Op =:= "l.add") of
-                                                    true -> (A + B);
-                                                    false -> case (Op =:= "l.sub") of
-                                                        true -> (A - B);
-                                                        false -> case ((Op =:= "l.and") andalso
-                                                            al_truthy(xa_be_a64_fixnum_fits(A)) andalso
-                                                            al_truthy(xa_be_a64_fixnum_fits(B))) of
-                                                            true -> (A band B);
-                                                            false -> case ((Op =:= "l.or") andalso
-                                                                al_truthy(xa_be_a64_fixnum_fits(A)) andalso
-                                                                al_truthy(xa_be_a64_fixnum_fits(B))) of
-                                                                true -> (A bor B);
-                                                                false -> case ((Op =:= "l.xor") andalso
-                                                                    al_truthy(xa_be_a64_fixnum_fits(A)) andalso
-                                                                    al_truthy(xa_be_a64_fixnum_fits(B))) of
-                                                                    true -> (A bxor B);
-                                                                    false -> case (Op =:= "l.eq") of
-                                                                        true -> case (A == B) of
-                                                                            true -> 1;
-                                                                            false -> 0
-                                                                        end;
-                                                                        false -> case (Op =:= "l.ne") of
-                                                                            true -> case (not (A == B)) of
-                                                                                true -> 1;
-                                                                                false -> 0
-                                                                            end;
-                                                                            false -> case (Op =:= "l.lt") of
-                                                                                true -> case (A < B) of
-                                                                                    true -> 1;
-                                                                                    false -> 0
-                                                                                end;
-                                                                                false -> case (Op =:= "l.le") of
-                                                                                    true -> case (A =< B) of
-                                                                                        true -> 1;
-                                                                                        false -> 0
-                                                                                    end;
-                                                                                    false -> case (Op =:= "l.gt") of
-                                                                                        true -> case (A > B) of
-                                                                                            true -> 1;
-                                                                                            false -> 0
-                                                                                        end;
-                                                                                        false -> case (Op =:= "l.ge") of
-                                                                                            true -> case (A >= B) of
-                                                                                                true -> 1;
-                                                                                                false -> 0
-                                                                                            end;
-                                                                                            false -> nil
-                                                                                        end
-                                                                                    end
-                                                                                end
-                                                                            end
-                                                                        end
-                                                                    end
-                                                                end
-                                                            end
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end;
+                                    true -> xa_be_wasm_pconst_bin(Op, Ins, Args, Cm);
                                     false -> nil
                                 end
                             end
@@ -3984,14 +4181,14 @@ xa_be_wasm_pconst_inst(Ins, Cm) ->
 
 %% Scan instructions `i..n-1` of a block, recording constant results into `cm`.
 % local
-xa_be_wasm_pconst_insts(Insts, I, N, Cm) ->
+xa_be_wasm_pconst_insts(Insts, I, N, Cm, Valtbl) ->
     case (I >= N) of
         true -> Cm;
         false ->
             Ins = xa_air_v_inst_at(Insts, I),
             Ds = xa_air_inst_dsts(Ins),
             V = case ((is_list(Ds) andalso Ds =/= []) andalso al_null(al_cdr(Ds))) of
-                true -> xa_be_wasm_pconst_inst(Ins, Cm);
+                true -> xa_be_wasm_pconst_inst(Ins, Cm, Valtbl);
                 false -> nil
             end,
             xa_be_wasm_pconst_insts(
@@ -4001,13 +4198,14 @@ xa_be_wasm_pconst_insts(Insts, I, N, Cm) ->
                 case (V =:= nil orelse V =:= []) of
                     true -> Cm;
                     false -> al_put(Cm, xa_air_v_dst_name(al_car(Ds)), V)
-                end
+                end,
+                Valtbl
             )
     end.
 
 %% Collect known Wasm32 constants across all blocks of a function (instruction defs only, never block params).
 % local
-xa_be_wasm_pconst_blks(Blks, Bi, Nb, Cm) ->
+xa_be_wasm_pconst_blks(Blks, Bi, Nb, Cm, Valtbl) ->
     case (Bi >= Nb) of
         true -> Cm;
         false ->
@@ -4016,7 +4214,8 @@ xa_be_wasm_pconst_blks(Blks, Bi, Nb, Cm) ->
                 Blks,
                 al_wrap((Bi + 1)),
                 Nb,
-                xa_be_wasm_pconst_insts(Insts, 0, xa_air_v_ninsts(Insts), Cm)
+                xa_be_wasm_pconst_insts(Insts, 0, xa_air_v_ninsts(Insts), Cm, Valtbl),
+                Valtbl
             )
     end.
 
@@ -4097,7 +4296,7 @@ xa_be_wasm_prune_keep_blks(Blks, Seen, Acc) ->
 
 %% True when an instruction is pure and safe to delete if its single result has zero uses.
 % local
-xa_be_wasm_prune_dce_op_p(Ins, Cm) ->
+xa_be_wasm_prune_dce_op_p(Ins, Cm, Valtbl) ->
     Op = al_str(xa_air_inst_op(Ins)),
     case ((Op =:= "l.tc.load") orelse
         (Op =:= "l.cpu.has") orelse
@@ -4134,14 +4333,14 @@ xa_be_wasm_prune_dce_op_p(Ins, Cm) ->
             (Op =:= "l.load.imm") orelse
             (Op =:= "l.load.acq") orelse
             (Op =:= "l.load.sc")) of
-            true -> (not al_null(xa_be_wasm_pconst_inst(Ins, Cm)));
+            true -> (not al_null(xa_be_wasm_pconst_inst(Ins, Cm, Valtbl)));
             false -> nil
         end
     end.
 
 %% Drop dead pure instructions in one block whose single destination has zero uses in `uses`.
 % local
-xa_be_wasm_prune_dce_insts(Insts, I, N, Uses, Cm, Acc) ->
+xa_be_wasm_prune_dce_insts(Insts, I, N, Uses, Cm, Valtbl, Acc) ->
     case (I >= N) of
         true -> lists:reverse(Acc);
         false ->
@@ -4153,7 +4352,7 @@ xa_be_wasm_prune_dce_insts(Insts, I, N, Uses, Cm, Acc) ->
                         true ->
                             case al_null(maps:get(xa_air_v_dst_name(al_car(Ds)), Uses, nil)) of
                                 true ->
-                                    xa_be_wasm_prune_dce_op_p(Ins, Cm);
+                                    xa_be_wasm_prune_dce_op_p(Ins, Cm, Valtbl);
                                 false -> nil
                             end;
                         false -> nil
@@ -4166,6 +4365,7 @@ xa_be_wasm_prune_dce_insts(Insts, I, N, Uses, Cm, Acc) ->
                 N,
                 Uses,
                 Cm,
+                Valtbl,
                 case al_truthy(DropP) of
                     true -> Acc;
                     false -> al_cons(Ins, Acc)
@@ -4175,13 +4375,13 @@ xa_be_wasm_prune_dce_insts(Insts, I, N, Uses, Cm, Acc) ->
 
 %% Run one DCE sweep across block list `blks`.
 % local
-xa_be_wasm_prune_dce_pass(Blks, Uses, Cm, Acc) ->
+xa_be_wasm_prune_dce_pass(Blks, Uses, Cm, Valtbl, Acc) ->
     case (Blks =:= nil orelse Blks =:= []) of
         true -> lists:reverse(Acc);
         false ->
             B = al_car(Blks),
             Insts = xa_air_blk_insts(B),
-            Ni = xa_be_wasm_prune_dce_insts(Insts, 0, xa_air_v_ninsts(Insts), Uses, Cm, nil),
+            Ni = xa_be_wasm_prune_dce_insts(Insts, 0, xa_air_v_ninsts(Insts), Uses, Cm, Valtbl, nil),
             Nb1 = xa_air_mk_blk(
                 xa_air_blk_id(B),
                 xa_air_blk_name(B),
@@ -4190,17 +4390,18 @@ xa_be_wasm_prune_dce_pass(Blks, Uses, Cm, Acc) ->
                 xa_air_blk_term(B),
                 xa_air_blk_attrs(B)
             ),
-            xa_be_wasm_prune_dce_pass(al_cdr(Blks), Uses, Cm, al_cons(Nb1, Acc))
+            xa_be_wasm_prune_dce_pass(al_cdr(Blks), Uses, Cm, Valtbl, al_cons(Nb1, Acc))
     end.
 
 %% Prune Wasm32 dead sandbox (`TC[320] == 0`) and CPU-feature (`l.cpu.has == 0`) branches and unreachable blocks.
 xa_be_wasm_prune_fn(Fn) ->
     Blks = xa_air_fn_blocks(Fn),
     Nb = xa_air_v_nblks(Blks),
+    Valtbl = xa_air_fn_valtbl(Fn),
     case (Nb =< 0) of
         true -> Fn;
         false ->
-            Cm = xa_be_wasm_pconst_blks(Blks, 0, Nb, #{}),
+            Cm = xa_be_wasm_pconst_blks(Blks, 0, Nb, #{}, Valtbl),
             Fr = case (al_len(Cm) =:= 0) of
                 true -> [nil];
                 false -> xa_be_wasm_prune_fold_blks(Blks, 0, Nb, Cm, nil, nil)
@@ -4214,10 +4415,10 @@ xa_be_wasm_prune_fn(Fn) ->
                     Kept = xa_be_wasm_prune_keep_blks(Blks1, Seen, nil),
                     V1 = xa_air_list_to_vec(Kept),
                     U1 = xa_be_wasm_kconst_uses(V1, 0, xa_air_v_nblks(V1), #{}),
-                    K2 = xa_be_wasm_prune_dce_pass(Kept, U1, Cm, nil),
+                    K2 = xa_be_wasm_prune_dce_pass(Kept, U1, Cm, Valtbl, nil),
                     V2 = xa_air_list_to_vec(K2),
                     U2 = xa_be_wasm_kconst_uses(V2, 0, xa_air_v_nblks(V2), #{}),
-                    K3 = xa_be_wasm_prune_dce_pass(K2, U2, Cm, nil),
+                    K3 = xa_be_wasm_prune_dce_pass(K2, U2, Cm, Valtbl, nil),
                     xa_air_mk_fn(
                         xa_air_fn_name(Fn),
                         xa_air_fn_params(Fn),
@@ -4225,7 +4426,7 @@ xa_be_wasm_prune_fn(Fn) ->
                         xa_air_fn_effects(Fn),
                         xa_air_fn_caps(Fn),
                         xa_air_list_to_vec(K3),
-                        xa_air_fn_valtbl(Fn),
+                        Valtbl,
                         xa_air_fn_valord(Fn),
                         xa_air_fn_blkidx(Fn),
                         xa_air_fn_attrs(Fn)
@@ -5260,6 +5461,19 @@ xa_be_wasm_diet_stub_body(Nm, Mc) ->
         else_(error(("xa-be-wasm: no stub body for " ++ Nm)))
     ).
 
+%% Normalize a division/remainder operand on the Wasm stack to the signed or unsigned width of `dt`.
+xa_be_wasm_divrem_norm(Unsigned, Dt, Zm, Acc) ->
+    case (al_truthy(Unsigned) andalso al_truthy(Zm)) of
+        true -> case (Zm == 4294967295) of
+            true -> [173 | al_cons(167, Acc)];
+            false -> al_cons(131, xa_obj_wasm_i64_const(Zm, Acc))
+        end;
+        false -> case ((not al_truthy(Unsigned)) andalso al_truthy(Zm)) of
+            true -> xa_be_wasm_wrap(Dt, Acc);
+            false -> Acc
+        end
+    end.
+
 %% Compact division/remainder lowering: inline constant non-zero divisors (3B), else call 2-byte outlined stub.
 xa_be_wasm_divrem_diet(Ins, Kind, Fx, Mc, Acc) ->
     Args = xa_air_inst_args(Ins),
@@ -5268,9 +5482,19 @@ xa_be_wasm_divrem_diet(Ins, Kind, Fx, Mc, Acc) ->
     Zm = xa_be_wasm_zmask(Dt),
     Unsigned = ((Kind =:= "udiv") orelse (Kind =:= "urem")),
     Bop = al_nth(1, Args),
-    ImmK = case (xa_air_v_op_tag(Bop) =:= 'imm-i') of
+    ImmK0 = case (xa_air_v_op_tag(Bop) =:= 'imm-i') of
         true -> xa_air_v_op_arg1(Bop);
         false -> nil
+    end,
+    ImmK = case (not is_number(ImmK0)) of
+        true -> nil;
+        false -> case (al_truthy(Unsigned) andalso al_truthy(Zm)) of
+            true -> al_mod(ImmK0, (Zm + 1));
+            false -> case al_truthy(Unsigned) of
+                true -> al_mod(ImmK0, 18446744073709551616);
+                false -> xa_be_wasm_pconst_wrap(ImmK0, Dt)
+            end
+        end
     end,
     SafeImm = case is_number(ImmK) of
         true ->
@@ -5288,36 +5512,18 @@ xa_be_wasm_divrem_diet(Ins, Kind, Fx, Mc, Acc) ->
     StubNm = ("__wasm_" ++ Kind),
     StubInfo = xa_be_wasm_fn_info(StubNm, Mc),
     R0 = xa_be_wasm_op(al_nth(0, Args), 126, nil, Fx, Mc, Acc),
-    A0 = case (al_truthy(Unsigned) andalso al_truthy(Zm)) of
-        true ->
-            case (Zm == 4294967295) of
-                true -> [173 | al_cons(167, al_car(R0))];
-                false -> al_cons(131, xa_obj_wasm_i64_const(Zm, al_car(R0)))
-            end;
-        false -> al_car(R0)
-    end,
+    A0 = xa_be_wasm_divrem_norm(Unsigned, Dt, Zm, al_car(R0)),
     case al_truthy(SafeImm) of
-        true -> K = case (al_truthy(Unsigned) andalso al_truthy(Zm)) of
-            true -> (ImmK band Zm);
-            false -> ImmK
-        end,
-        Opc = xa_be_wasm_str_case(Kind, ("sdiv")(127), ("udiv")(128), ("srem")(129), else_(130)),
+        true -> Opc = xa_be_wasm_str_case(Kind, ("sdiv")(127), ("udiv")(128), ("srem")(129), else_(130)),
         al_cons(xa_be_wasm_set(
     xa_air_v_dst_name(D),
     126,
     Fx,
-    xa_be_wasm_wrap(Dt, al_cons(Opc, xa_obj_wasm_i64_const(K, A0)))
+    xa_be_wasm_wrap(Dt, al_cons(Opc, xa_obj_wasm_i64_const(ImmK, A0)))
 ), al_cdr(R0));
         false -> case (not (StubInfo =:= nil orelse StubInfo =:= [])) of
             true -> R1 = xa_be_wasm_op(Bop, 126, nil, Fx, al_cdr(R0), A0),
-            A1 = case (al_truthy(Unsigned) andalso al_truthy(Zm)) of
-                true ->
-                    case (Zm == 4294967295) of
-                        true -> [173 | al_cons(167, al_car(R1))];
-                        false -> al_cons(131, xa_obj_wasm_i64_const(Zm, al_car(R1)))
-                    end;
-                false -> al_car(R1)
-            end,
+            A1 = xa_be_wasm_divrem_norm(Unsigned, Dt, Zm, al_car(R1)),
             al_cons(xa_be_wasm_set(
     xa_air_v_dst_name(D),
     126,
@@ -6196,6 +6402,13 @@ al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
     end;
 al_div(A, B) when is_float(A), is_float(B) ->
     A / B.
+
+al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    M = A rem B,
+    case (M =/= 0) andalso ((M < 0) =/= (B < 0)) of
+        true -> M + B;
+        false -> M
+    end.
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
