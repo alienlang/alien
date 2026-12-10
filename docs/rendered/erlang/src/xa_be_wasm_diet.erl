@@ -2614,166 +2614,124 @@ xa_be_wasm_diet_f32_dot_routines() ->
         ]
     ].
 
-%% Compact Wasm32 64-round SHA-256 block compression loop (replaces 3.4 KiB 8x-unrolled x86-64 scalar block).
+%% Compact multi-block Wasm32 SHA-256 compressor (4x-unrolled rotr32 fused schedule, single exit wbuf wipe).
 % local
 xa_be_wasm_diet_compact_sha256_routine() ->
+    Stvars = [a, b, c, d, e, f, g, h],
+    R03 = xa_air_rt_w1d_sha_rounds_loop(0, 4, nil, Stvars, nil),
+    RSched4 = xa_air_rt_w1d_sha_rounds_loop(0, 4, true, Stvars, nil),
+    Swap4 = [
+        'let',
+        [[ta, i64, a], [tb, i64, b], [tc, i64, c], [td, i64, d]],
+        ['set!', a, e],
+        ['set!', b, f],
+        ['set!', c, g],
+        ['set!', d, h],
+        ['set!', e, ta],
+        ['set!', f, tb],
+        ['set!', g, tc],
+        ['set!', h, td]
+    ],
     [
         [
             routine,
-            "rt_w1d_sha256_block_scalar",
-            [[st, ptr], [blk, i64]],
+            "rt_w1d_sha256_blocks_scalar",
+            [[st, ptr], [blk, i64], [nblks, i64]],
             '->',
             nil,
             [attrs, noguard],
+            ['if', ['<=', nblks, 0], [ret]],
             [
-                'let*',
+                'let',
                 [
                     [wbuf, ptr, [alloca, 256]],
-                    [kp, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_sha_k64"]]]],
+                    [kbase, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_sha_k64"]]]],
                     [bp, ptr, ['i64->ptr', blk]],
-                    [m32, i64, 4294967295],
-                    [i, i64, 0]
+                    [nrem, i64, nblks],
+                    [h0, i64, [zext, i64, [load, i32, st, 0]]],
+                    [h1, i64, [zext, i64, [load, i32, st, 4]]],
+                    [h2, i64, [zext, i64, [load, i32, st, 8]]],
+                    [h3, i64, [zext, i64, [load, i32, st, 12]]],
+                    [h4, i64, [zext, i64, [load, i32, st, 16]]],
+                    [h5, i64, [zext, i64, [load, i32, st, 20]]],
+                    [h6, i64, [zext, i64, [load, i32, st, 24]]],
+                    [h7, i64, [zext, i64, [load, i32, st, 28]]]
                 ],
                 [
                     while,
-                    ['<', i, 16],
+                    ['>', nrem, 0],
                     [
                         'let',
-                        [[w, i64, [shr, [bswap64, [zext, i64, [loadx, i32, bp, i, 4, 0]]], 32]]],
-                        [storex, i32, wbuf, i, 4, 0, [trunc, i32, w]]
-                    ],
-                    ['set!', i, ['+', i, 1]]
-                ],
-                [
-                    while,
-                    ['<', i, 64],
-                    [
-                        'let*',
                         [
-                            [w15, i64, [zext, i64, [loadx, i32, wbuf, ['-', i, 15], 4, 0]]],
-                            [w2, i64, [zext, i64, [loadx, i32, wbuf, ['-', i, 2], 4, 0]]],
-                            [
-                                s0,
-                                i64,
-                                [
-                                    'xor',
-                                    [
-                                        'xor',
-                                        ['or', [shr, w15, 7], ['and', [shl, w15, 25], m32]],
-                                        ['or', [shr, w15, 18], ['and', [shl, w15, 14], m32]]
-                                    ],
-                                    [shr, w15, 3]
-                                ]
-                            ],
-                            [
-                                s1,
-                                i64,
-                                [
-                                    'xor',
-                                    [
-                                        'xor',
-                                        ['or', [shr, w2, 17], ['and', [shl, w2, 15], m32]],
-                                        ['or', [shr, w2, 19], ['and', [shl, w2, 13], m32]]
-                                    ],
-                                    [shr, w2, 10]
-                                ]
-                            ],
-                            [
-                                wi,
-                                i64,
-                                [
-                                    '+',
-                                    ['+', [zext, i64, [loadx, i32, wbuf, ['-', i, 16], 4, 0]], s0],
-                                    ['+', [zext, i64, [loadx, i32, wbuf, ['-', i, 7], 4, 0]], s1]
-                                ]
-                            ]
+                            [kptr, ptr, kbase],
+                            [wp, ptr, wbuf],
+                            [a, i64, h0],
+                            [b, i64, h1],
+                            [c, i64, h2],
+                            [d, i64, h3],
+                            [e, i64, h4],
+                            [f, i64, h5],
+                            [g, i64, h6],
+                            [h, i64, h7],
+                            ['rem', i64, 4]
                         ],
-                        [storex, i32, wbuf, i, 4, 0, [trunc, i32, wi]]
-                    ],
-                    ['set!', i, ['+', i, 1]]
+                        [
+                            progn,
+                            [
+                                while,
+                                ['>', 'rem', 0],
+                                [
+                                    progn,
+                                    ['let' | al_cons([[q01, i64, [bswap64, [load, i64, bp, 0]]], [q23, i64, [bswap64, [load, i64, bp, 8]]]], R03)],
+                                    Swap4,
+                                    ['set!', bp, ['ptr+', bp, 16]],
+                                    ['set!', wp, ['ptr+', wp, 16]],
+                                    ['set!', kptr, ['ptr+', kptr, 32]],
+                                    ['set!', 'rem', ['-', 'rem', 1]]
+                                ]
+                            ],
+                            ['set!', 'rem', 12],
+                            [
+                                while,
+                                ['>', 'rem', 0],
+                                al_cons(progn, (RSched4 ++ [
+                                    Swap4,
+                                    ['set!', wp, ['ptr+', wp, 16]],
+                                    ['set!', kptr, ['ptr+', kptr, 32]],
+                                    ['set!', 'rem', ['-', 'rem', 1]]
+                                ]))
+                            ],
+                            ['set!', h0, ['+', h0, a]],
+                            ['set!', h1, ['+', h1, b]],
+                            ['set!', h2, ['+', h2, c]],
+                            ['set!', h3, ['+', h3, d]],
+                            ['set!', h4, ['+', h4, e]],
+                            ['set!', h5, ['+', h5, f]],
+                            ['set!', h6, ['+', h6, g]],
+                            ['set!', h7, ['+', h7, h]],
+                            ['set!', nrem, ['-', nrem, 1]]
+                        ]
+                    ]
                 ],
+                [store, i32, st, 0, [trunc, i32, h0]],
+                [store, i32, st, 4, [trunc, i32, h1]],
+                [store, i32, st, 8, [trunc, i32, h2]],
+                [store, i32, st, 12, [trunc, i32, h3]],
+                [store, i32, st, 16, [trunc, i32, h4]],
+                [store, i32, st, 20, [trunc, i32, h5]],
+                [store, i32, st, 24, [trunc, i32, h6]],
+                [store, i32, st, 28, [trunc, i32, h7]],
                 [
                     'let',
-                    [
-                        [a, i64, [zext, i64, [load, i32, st, 0]]],
-                        [b, i64, [zext, i64, [load, i32, st, 4]]],
-                        [c, i64, [zext, i64, [load, i32, st, 8]]],
-                        [d, i64, [zext, i64, [load, i32, st, 12]]],
-                        [e, i64, [zext, i64, [load, i32, st, 16]]],
-                        [f, i64, [zext, i64, [load, i32, st, 20]]],
-                        [g, i64, [zext, i64, [load, i32, st, 24]]],
-                        [h, i64, [zext, i64, [load, i32, st, 28]]]
-                    ],
-                    ['set!', i, 0],
+                    [[wbase, i64, ['ptr->i64', wbuf]], [wi, i64, 0]],
                     [
                         while,
-                        ['<', i, 64],
-                        [
-                            'let*',
-                            [
-                                [
-                                    s1,
-                                    i64,
-                                    [
-                                        'xor',
-                                        [
-                                            'xor',
-                                            ['or', [shr, e, 6], ['and', [shl, e, 26], m32]],
-                                            ['or', [shr, e, 11], ['and', [shl, e, 21], m32]]
-                                        ],
-                                        ['or', [shr, e, 25], ['and', [shl, e, 7], m32]]
-                                    ]
-                                ],
-                                [ch, i64, ['xor', ['and', e, f], ['and', ['xor', e, m32], g]]],
-                                [
-                                    t1,
-                                    i64,
-                                    [
-                                        'and',
-                                        [
-                                            '+',
-                                            ['+', ['+', h, s1], ch],
-                                            ['+', [loadx, i64, kp, i, 8, 0], [zext, i64, [loadx, i32, wbuf, i, 4, 0]]]
-                                        ],
-                                        m32
-                                    ]
-                                ],
-                                [
-                                    s0,
-                                    i64,
-                                    [
-                                        'xor',
-                                        [
-                                            'xor',
-                                            ['or', [shr, a, 2], ['and', [shl, a, 30], m32]],
-                                            ['or', [shr, a, 13], ['and', [shl, a, 19], m32]]
-                                        ],
-                                        ['or', [shr, a, 22], ['and', [shl, a, 10], m32]]
-                                    ]
-                                ],
-                                [maj, i64, ['xor', ['xor', ['and', a, b], ['and', a, c]], ['and', b, c]]],
-                                [t2, i64, ['and', ['+', s0, maj], m32]]
-                            ],
-                            ['set!', h, g],
-                            ['set!', g, f],
-                            ['set!', f, e],
-                            ['set!', e, ['and', ['+', d, t1], m32]],
-                            ['set!', d, c],
-                            ['set!', c, b],
-                            ['set!', b, a],
-                            ['set!', a, ['and', ['+', t1, t2], m32]]
-                        ],
-                        ['set!', i, ['+', i, 1]]
-                    ],
-                    [store, i32, st, 0, [trunc, i32, ['+', [zext, i64, [load, i32, st, 0]], a]]],
-                    [store, i32, st, 4, [trunc, i32, ['+', [zext, i64, [load, i32, st, 4]], b]]],
-                    [store, i32, st, 8, [trunc, i32, ['+', [zext, i64, [load, i32, st, 8]], c]]],
-                    [store, i32, st, 12, [trunc, i32, ['+', [zext, i64, [load, i32, st, 12]], d]]],
-                    [store, i32, st, 16, [trunc, i32, ['+', [zext, i64, [load, i32, st, 16]], e]]],
-                    [store, i32, st, 20, [trunc, i32, ['+', [zext, i64, [load, i32, st, 20]], f]]],
-                    [store, i32, st, 24, [trunc, i32, ['+', [zext, i64, [load, i32, st, 24]], g]]],
-                    [store, i32, st, 28, [trunc, i32, ['+', [zext, i64, [load, i32, st, 28]], h]]]
+                        ['<', wi, 256],
+                        ['store-rel', i64, ['i64->ptr', ['+', wbase, wi]], 0, 0],
+                        ['set!', wi, ['+', wi, 8]]
+                    ]
                 ],
+                [fence],
                 [ret]
             ]
         ]

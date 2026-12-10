@@ -3644,7 +3644,7 @@ fn xa_air_rt_w1d_crypto_part_01() -> Val {
                     0
                 ],
                 vec![sym("tailcall"), "rt_sha256_blocks_shani", sym("st"), sym("blk"), 1],
-                vec![sym("tailcall"), "rt_w1d_sha256_block_scalar", sym("st"), sym("blk")]
+                vec![sym("tailcall"), "rt_w1d_sha256_blocks_scalar", sym("st"), sym("blk"), 1]
             ]
         ],
         vec![
@@ -3719,28 +3719,21 @@ fn xa_air_rt_w1d_crypto_part_01() -> Val {
                                         0
                                     ],
                                     vec![
-                                        sym("progn"),
-                                        vec![
-                                            sym("call-void"),
-                                            "rt_sha256_blocks_shani",
-                                            sym("st"),
-                                            vec![sym("+"), sym("buf"), sym("pos")],
-                                            sym("rem_b")
-                                        ],
-                                        vec![sym("set!"), sym("pos"), sym("end_p")]
+                                        sym("call-void"),
+                                        "rt_sha256_blocks_shani",
+                                        sym("st"),
+                                        vec![sym("+"), sym("buf"), sym("pos")],
+                                        sym("rem_b")
                                     ],
                                     vec![
-                                        sym("while"),
-                                        vec![sym("<"), sym("pos"), sym("end_p")],
-                                        vec![
-                                            sym("call-void"),
-                                            "rt_w1d_sha256_block_scalar",
-                                            sym("st"),
-                                            vec![sym("+"), sym("buf"), sym("pos")]
-                                        ],
-                                        vec![sym("set!"), sym("pos"), vec![sym("+"), sym("pos"), 64]]
+                                        sym("call-void"),
+                                        "rt_w1d_sha256_blocks_scalar",
+                                        sym("st"),
+                                        vec![sym("+"), sym("buf"), sym("pos")],
+                                        sym("rem_b")
                                     ]
-                                ]
+                                ],
+                                vec![sym("set!"), sym("pos"), sym("end_p")]
                             ]
                         ]
                     ]
@@ -3937,27 +3930,10 @@ fn xa_air_rt_w1d_crypto_part_02() -> Val {
                         vec![
                             sym("if"),
                             vec![sym("!="), sym("shani"), 0],
-                            vec![
-                                sym("progn"),
-                                vec![sym("call-void"), "rt_sha256_blocks_shani", sym("st"), sym("msg_ptr"), sym("nblks")],
-                                vec![sym("set!"), sym("pos"), vec![sym("shl"), sym("nblks"), 6]]
-                            ],
-                            vec![
-                                sym("let"),
-                                vec![vec![sym("end_p"), sym("i64"), vec![sym("shl"), sym("nblks"), 6]]],
-                                vec![
-                                    sym("while"),
-                                    vec![sym("<"), sym("pos"), sym("end_p")],
-                                    vec![
-                                        sym("call-void"),
-                                        "rt_w1d_sha256_block_scalar",
-                                        sym("st"),
-                                        vec![sym("+"), sym("msg_ptr"), sym("pos")]
-                                    ],
-                                    vec![sym("set!"), sym("pos"), vec![sym("+"), sym("pos"), 64]]
-                                ]
-                            ]
-                        ]
+                            vec![sym("call-void"), "rt_sha256_blocks_shani", sym("st"), sym("msg_ptr"), sym("nblks")],
+                            vec![sym("call-void"), "rt_w1d_sha256_blocks_scalar", sym("st"), sym("msg_ptr"), sym("nblks")]
+                        ],
+                        vec![sym("set!"), sym("pos"), vec![sym("shl"), sym("nblks"), 6]]
                     ]
                 ],
                 vec![
@@ -4002,7 +3978,13 @@ fn xa_air_rt_w1d_crypto_part_02() -> Val {
                                 sym("if"),
                                 vec![sym("!="), sym("shani"), 0],
                                 vec![sym("call-void"), "rt_sha256_blocks_shani", sym("st"), vec![sym("ptr->i64"), sym("blk")], 1],
-                                vec![sym("call-void"), "rt_w1d_sha256_block_scalar", sym("st"), vec![sym("ptr->i64"), sym("blk")]]
+                                vec![
+                                    sym("call-void"),
+                                    "rt_w1d_sha256_blocks_scalar",
+                                    sym("st"),
+                                    vec![sym("ptr->i64"), sym("blk")],
+                                    1
+                                ]
                             ],
                             vec![sym("store"), sym("i64"), sym("blk"), 0, 0],
                             vec![sym("store"), sym("i64"), sym("blk"), 8, 0],
@@ -4050,7 +4032,13 @@ fn xa_air_rt_w1d_crypto_part_02() -> Val {
                         sym("if"),
                         vec![sym("!="), sym("shani"), 0],
                         vec![sym("call-void"), "rt_sha256_blocks_shani", sym("st"), vec![sym("ptr->i64"), sym("blk")], 1],
-                        vec![sym("call-void"), "rt_w1d_sha256_block_scalar", sym("st"), vec![sym("ptr->i64"), sym("blk")]]
+                        vec![
+                            sym("call-void"),
+                            "rt_w1d_sha256_blocks_scalar",
+                            sym("st"),
+                            vec![sym("ptr->i64"), sym("blk")],
+                            1
+                        ]
                     ]
                 ],
                 vec![
@@ -4553,19 +4541,11 @@ fn xa_air_rt_w1d_hmac_sha256_raw_piece_2() -> Val {
                         2
                     ],
                     vec![
-                        sym("progn"),
-                        vec![
-                            sym("call-void"),
-                            "rt_w1d_sha256_block_scalar",
-                            sym("scratch"),
-                            vec![sym("+"), vec![sym("ptr->i64"), sym("scratch")], 32]
-                        ],
-                        vec![
-                            sym("call-void"),
-                            "rt_w1d_sha256_block_scalar",
-                            sym("scratch"),
-                            vec![sym("+"), vec![sym("ptr->i64"), sym("scratch")], 96]
-                        ]
+                        sym("call-void"),
+                        "rt_w1d_sha256_blocks_scalar",
+                        sym("scratch"),
+                        vec![sym("+"), vec![sym("ptr->i64"), sym("scratch")], 32],
+                        2
                     ]
                 ]
             ],
@@ -4583,9 +4563,10 @@ fn xa_air_rt_w1d_hmac_sha256_raw_piece_2() -> Val {
                     ],
                     vec![
                         sym("call-void"),
-                        "rt_w1d_sha256_block_scalar",
+                        "rt_w1d_sha256_blocks_scalar",
                         sym("scratch"),
-                        vec![sym("+"), vec![sym("ptr->i64"), sym("scratch")], 32]
+                        vec![sym("+"), vec![sym("ptr->i64"), sym("scratch")], 32],
+                        1
                     ]
                 ],
                 vec![
@@ -4600,27 +4581,10 @@ fn xa_air_rt_w1d_hmac_sha256_raw_piece_2() -> Val {
                             vec![
                                 sym("if"),
                                 vec![sym("!="), sym("shani"), 0],
-                                vec![
-                                    sym("progn"),
-                                    vec![sym("call-void"), "rt_sha256_blocks_shani", sym("scratch"), sym("mp"), sym("nblks")],
-                                    vec![sym("set!"), sym("pos"), vec![sym("shl"), sym("nblks"), 6]]
-                                ],
-                                vec![
-                                    sym("let"),
-                                    vec![vec![sym("end_p"), sym("i64"), vec![sym("shl"), sym("nblks"), 6]]],
-                                    vec![
-                                        sym("while"),
-                                        vec![sym("<"), sym("pos"), sym("end_p")],
-                                        vec![
-                                            sym("call-void"),
-                                            "rt_w1d_sha256_block_scalar",
-                                            sym("scratch"),
-                                            vec![sym("+"), sym("mp"), sym("pos")]
-                                        ],
-                                        vec![sym("set!"), sym("pos"), vec![sym("+"), sym("pos"), 64]]
-                                    ]
-                                ]
-                            ]
+                                vec![sym("call-void"), "rt_sha256_blocks_shani", sym("scratch"), sym("mp"), sym("nblks")],
+                                vec![sym("call-void"), "rt_w1d_sha256_blocks_scalar", sym("scratch"), sym("mp"), sym("nblks")]
+                            ],
+                            vec![sym("set!"), sym("pos"), vec![sym("shl"), sym("nblks"), 6]]
                         ]
                     ],
                     vec![
@@ -4674,9 +4638,10 @@ fn xa_air_rt_w1d_hmac_sha256_raw_piece_2() -> Val {
                                     ],
                                     vec![
                                         sym("call-void"),
-                                        "rt_w1d_sha256_block_scalar",
+                                        "rt_w1d_sha256_blocks_scalar",
                                         sym("scratch"),
-                                        vec![sym("+"), vec![sym("ptr->i64"), sym("scratch")], 96]
+                                        vec![sym("+"), vec![sym("ptr->i64"), sym("scratch")], 96],
+                                        1
                                     ]
                                 ],
                                 vec![sym("store"), sym("i64"), sym("mblk"), 0, 0],
@@ -4733,9 +4698,10 @@ fn xa_air_rt_w1d_hmac_sha256_raw_piece_2() -> Val {
                             ],
                             vec![
                                 sym("call-void"),
-                                "rt_w1d_sha256_block_scalar",
+                                "rt_w1d_sha256_blocks_scalar",
                                 sym("scratch"),
-                                vec![sym("+"), vec![sym("ptr->i64"), sym("scratch")], 96]
+                                vec![sym("+"), vec![sym("ptr->i64"), sym("scratch")], 96],
+                                1
                             ]
                         ]
                     ]
@@ -4852,19 +4818,11 @@ fn xa_air_rt_w1d_hmac_sha256_raw_piece_2() -> Val {
                 2
             ],
             vec![
-                sym("progn"),
-                vec![
-                    sym("call-void"),
-                    "rt_w1d_sha256_block_scalar",
-                    sym("scratch"),
-                    vec![sym("+"), vec![sym("ptr->i64"), sym("scratch")], 160]
-                ],
-                vec![
-                    sym("call-void"),
-                    "rt_w1d_sha256_block_scalar",
-                    sym("scratch"),
-                    vec![sym("+"), vec![sym("ptr->i64"), sym("scratch")], 224]
-                ]
+                sym("call-void"),
+                "rt_w1d_sha256_blocks_scalar",
+                sym("scratch"),
+                vec![sym("+"), vec![sym("ptr->i64"), sym("scratch")], 160],
+                2
             ]
         ],
         vec![

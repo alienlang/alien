@@ -306,8 +306,8 @@ fun xaAirRtW1dShaRoundsLoop(idx: Any?, n: Any?, isSched: Any?, stvars: Any?, acc
     }
 }
 
-// Constructs the noguard rt_w1d_sha256_block_scalar routine with 8x-unrolled 64-round compression
-// (eliminating state-rotation swaps) over a stack-allocated 264-byte message schedule scratch buffer.
+// Constructs the noguard multi-block rt_w1d_sha256_blocks_scalar(st, blk, nblks) routine with 8x-unrolled
+// 64-round compression over a stack-allocated 264-byte message schedule scratch buffer wiped once on exit.
 fun xaAirRtW1dSha256BlockRoutine(): Any? {
     val stvars = listOf("a", "b", "c", "d", "e", "f", "g", "h")
     val stvars4 = listOf("e", "f", "g", "h", "a", "b", "c", "d")
@@ -316,172 +316,182 @@ fun xaAirRtW1dSha256BlockRoutine(): Any? {
     val r_sched8 = xaAirRtW1dShaRoundsLoop(0L, 8L, true, stvars, null)
     return listOf(
         "routine",
-        "rt_w1d_sha256_block_scalar",
-        listOf(listOf("st", "ptr"), listOf("blk", "i64")),
+        "rt_w1d_sha256_blocks_scalar",
+        listOf(listOf("st", "ptr"), listOf("blk", "i64"), listOf("nblks", "i64")),
         "->",
         null,
         listOf("attrs", "noguard"),
+        listOf("if", listOf("<=", "nblks", 0L), listOf("ret")),
         listOf(
             "let",
-            listOf(listOf("wbuf", "ptr", listOf("alloca", 264L))),
+            listOf(
+                listOf("wbuf", "ptr", listOf("alloca", 264L)),
+                listOf("bp", "ptr", listOf("i64->ptr", "blk")),
+                listOf("nrem", "i64", "nblks")
+            ),
             listOf("store", "i64", "wbuf", 256L, listOf("ptr->i64", "st")),
             listOf(
-                "let",
+                "while",
+                listOf(">", "nrem", 0L),
                 listOf(
-                    listOf("kptr", "ptr", listOf("i64->ptr", listOf("val->i64", listOf("data", "rt_d_sha_k64")))),
-                    listOf("wp", "ptr", "wbuf"),
-                    listOf("bp", "ptr", listOf("i64->ptr", "blk")),
-                    listOf("a", "i64", listOf("zext", "i64", listOf("load", "i32", "st", 0L))),
-                    listOf("b", "i64", listOf("zext", "i64", listOf("load", "i32", "st", 4L))),
-                    listOf("c", "i64", listOf("zext", "i64", listOf("load", "i32", "st", 8L))),
-                    listOf("d", "i64", listOf("zext", "i64", listOf("load", "i32", "st", 12L))),
-                    listOf("e", "i64", listOf("zext", "i64", listOf("load", "i32", "st", 16L))),
-                    listOf("f", "i64", listOf("zext", "i64", listOf("load", "i32", "st", 20L))),
-                    listOf("g", "i64", listOf("zext", "i64", listOf("load", "i32", "st", 24L))),
-                    listOf("h", "i64", listOf("zext", "i64", listOf("load", "i32", "st", 28L))),
-                    listOf("rem", "i64", 2L)
-                ),
-                listOf(
-                    "progn",
+                    "let*",
                     listOf(
-                        "while",
-                        listOf(">", "rem", 0L),
-                        listOf(
-                            "progn",
-                            Pair("let", Pair(listOf(
-                                listOf("q01", "i64", listOf("bswap64", listOf("load", "i64", "bp", 0L))),
-                                listOf("q23", "i64", listOf("bswap64", listOf("load", "i64", "bp", 8L)))
-                            ), r0_3)),
-                            listOf("set!", "wp", listOf("ptr+", "wp", 16L)),
-                            listOf("set!", "kptr", listOf("ptr+", "kptr", 32L)),
-                            Pair("let", Pair(listOf(
-                                listOf("q01", "i64", listOf("bswap64", listOf("load", "i64", "bp", 16L))),
-                                listOf("q23", "i64", listOf("bswap64", listOf("load", "i64", "bp", 24L)))
-                            ), r4_7)),
-                            listOf("set!", "bp", listOf("ptr+", "bp", 32L)),
-                            listOf("set!", "wp", listOf("ptr+", "wp", 16L)),
-                            listOf("set!", "kptr", listOf("ptr+", "kptr", 32L)),
-                            listOf("set!", "rem", listOf("-", "rem", 1L))
-                        )
-                    ),
-                    listOf("set!", "rem", 6L),
-                    listOf(
-                        "while",
-                        listOf(">", "rem", 0L),
-                        Pair("progn", append(
-                            r_sched8,
-                            listOf(
-                                listOf("set!", "wp", listOf("ptr+", "wp", 32L)),
-                                listOf("set!", "kptr", listOf("ptr+", "kptr", 64L)),
-                                listOf("set!", "rem", listOf("-", "rem", 1L))
-                            )
-                        ))
+                        listOf("stp0", "ptr", listOf("i64->ptr", listOf("load", "i64", "wbuf", 256L))),
+                        listOf("kptr", "ptr", listOf("i64->ptr", listOf("val->i64", listOf("data", "rt_d_sha_k64")))),
+                        listOf("wp", "ptr", "wbuf"),
+                        listOf("a", "i64", listOf("zext", "i64", listOf("load", "i32", "stp0", 0L))),
+                        listOf("b", "i64", listOf("zext", "i64", listOf("load", "i32", "stp0", 4L))),
+                        listOf("c", "i64", listOf("zext", "i64", listOf("load", "i32", "stp0", 8L))),
+                        listOf("d", "i64", listOf("zext", "i64", listOf("load", "i32", "stp0", 12L))),
+                        listOf("e", "i64", listOf("zext", "i64", listOf("load", "i32", "stp0", 16L))),
+                        listOf("f", "i64", listOf("zext", "i64", listOf("load", "i32", "stp0", 20L))),
+                        listOf("g", "i64", listOf("zext", "i64", listOf("load", "i32", "stp0", 24L))),
+                        listOf("h", "i64", listOf("zext", "i64", listOf("load", "i32", "stp0", 28L))),
+                        listOf("rem", "i64", 2L)
                     ),
                     listOf(
-                        "let",
-                        listOf(listOf("stp", "ptr", listOf("i64->ptr", listOf("load", "i64", "wbuf", 256L)))),
-                        listOf(
-                            "store",
-                            "i32",
-                            "stp",
-                            0L,
-                            listOf(
-                                "trunc",
-                                "i32",
-                                listOf("+", listOf("zext", "i64", listOf("load", "i32", "stp", 0L)), "a")
-                            )
-                        ),
-                        listOf(
-                            "store",
-                            "i32",
-                            "stp",
-                            4L,
-                            listOf(
-                                "trunc",
-                                "i32",
-                                listOf("+", listOf("zext", "i64", listOf("load", "i32", "stp", 4L)), "b")
-                            )
-                        ),
-                        listOf(
-                            "store",
-                            "i32",
-                            "stp",
-                            8L,
-                            listOf(
-                                "trunc",
-                                "i32",
-                                listOf("+", listOf("zext", "i64", listOf("load", "i32", "stp", 8L)), "c")
-                            )
-                        ),
-                        listOf(
-                            "store",
-                            "i32",
-                            "stp",
-                            12L,
-                            listOf(
-                                "trunc",
-                                "i32",
-                                listOf("+", listOf("zext", "i64", listOf("load", "i32", "stp", 12L)), "d")
-                            )
-                        ),
-                        listOf(
-                            "store",
-                            "i32",
-                            "stp",
-                            16L,
-                            listOf(
-                                "trunc",
-                                "i32",
-                                listOf("+", listOf("zext", "i64", listOf("load", "i32", "stp", 16L)), "e")
-                            )
-                        ),
-                        listOf(
-                            "store",
-                            "i32",
-                            "stp",
-                            20L,
-                            listOf(
-                                "trunc",
-                                "i32",
-                                listOf("+", listOf("zext", "i64", listOf("load", "i32", "stp", 20L)), "f")
-                            )
-                        ),
-                        listOf(
-                            "store",
-                            "i32",
-                            "stp",
-                            24L,
-                            listOf(
-                                "trunc",
-                                "i32",
-                                listOf("+", listOf("zext", "i64", listOf("load", "i32", "stp", 24L)), "g")
-                            )
-                        ),
-                        listOf(
-                            "store",
-                            "i32",
-                            "stp",
-                            28L,
-                            listOf(
-                                "trunc",
-                                "i32",
-                                listOf("+", listOf("zext", "i64", listOf("load", "i32", "stp", 28L)), "h")
-                            )
-                        )
-                    ),
-                    listOf(
-                        "let",
-                        listOf(listOf("wbase", "i64", listOf("ptr->i64", "wbuf")), listOf("wi", "i64", 0L)),
+                        "progn",
                         listOf(
                             "while",
-                            listOf("<", "wi", 264L),
-                            listOf("store-rel", "i64", listOf("i64->ptr", listOf("+", "wbase", "wi")), 0L, 0L),
-                            listOf("set!", "wi", listOf("+", "wi", 8L))
-                        )
-                    ),
-                    listOf("fence")
+                            listOf(">", "rem", 0L),
+                            listOf(
+                                "progn",
+                                Pair("let", Pair(listOf(
+                                    listOf("q01", "i64", listOf("bswap64", listOf("load", "i64", "bp", 0L))),
+                                    listOf("q23", "i64", listOf("bswap64", listOf("load", "i64", "bp", 8L)))
+                                ), r0_3)),
+                                listOf("set!", "wp", listOf("ptr+", "wp", 16L)),
+                                listOf("set!", "kptr", listOf("ptr+", "kptr", 32L)),
+                                Pair("let", Pair(listOf(
+                                    listOf("q01", "i64", listOf("bswap64", listOf("load", "i64", "bp", 16L))),
+                                    listOf("q23", "i64", listOf("bswap64", listOf("load", "i64", "bp", 24L)))
+                                ), r4_7)),
+                                listOf("set!", "bp", listOf("ptr+", "bp", 32L)),
+                                listOf("set!", "wp", listOf("ptr+", "wp", 16L)),
+                                listOf("set!", "kptr", listOf("ptr+", "kptr", 32L)),
+                                listOf("set!", "rem", listOf("-", "rem", 1L))
+                            )
+                        ),
+                        listOf("set!", "rem", 6L),
+                        listOf(
+                            "while",
+                            listOf(">", "rem", 0L),
+                            Pair("progn", append(
+                                r_sched8,
+                                listOf(
+                                    listOf("set!", "wp", listOf("ptr+", "wp", 32L)),
+                                    listOf("set!", "kptr", listOf("ptr+", "kptr", 64L)),
+                                    listOf("set!", "rem", listOf("-", "rem", 1L))
+                                )
+                            ))
+                        ),
+                        listOf(
+                            "let",
+                            listOf(listOf("stp", "ptr", listOf("i64->ptr", listOf("load", "i64", "wbuf", 256L)))),
+                            listOf(
+                                "store",
+                                "i32",
+                                "stp",
+                                0L,
+                                listOf(
+                                    "trunc",
+                                    "i32",
+                                    listOf("+", listOf("zext", "i64", listOf("load", "i32", "stp", 0L)), "a")
+                                )
+                            ),
+                            listOf(
+                                "store",
+                                "i32",
+                                "stp",
+                                4L,
+                                listOf(
+                                    "trunc",
+                                    "i32",
+                                    listOf("+", listOf("zext", "i64", listOf("load", "i32", "stp", 4L)), "b")
+                                )
+                            ),
+                            listOf(
+                                "store",
+                                "i32",
+                                "stp",
+                                8L,
+                                listOf(
+                                    "trunc",
+                                    "i32",
+                                    listOf("+", listOf("zext", "i64", listOf("load", "i32", "stp", 8L)), "c")
+                                )
+                            ),
+                            listOf(
+                                "store",
+                                "i32",
+                                "stp",
+                                12L,
+                                listOf(
+                                    "trunc",
+                                    "i32",
+                                    listOf("+", listOf("zext", "i64", listOf("load", "i32", "stp", 12L)), "d")
+                                )
+                            ),
+                            listOf(
+                                "store",
+                                "i32",
+                                "stp",
+                                16L,
+                                listOf(
+                                    "trunc",
+                                    "i32",
+                                    listOf("+", listOf("zext", "i64", listOf("load", "i32", "stp", 16L)), "e")
+                                )
+                            ),
+                            listOf(
+                                "store",
+                                "i32",
+                                "stp",
+                                20L,
+                                listOf(
+                                    "trunc",
+                                    "i32",
+                                    listOf("+", listOf("zext", "i64", listOf("load", "i32", "stp", 20L)), "f")
+                                )
+                            ),
+                            listOf(
+                                "store",
+                                "i32",
+                                "stp",
+                                24L,
+                                listOf(
+                                    "trunc",
+                                    "i32",
+                                    listOf("+", listOf("zext", "i64", listOf("load", "i32", "stp", 24L)), "g")
+                                )
+                            ),
+                            listOf(
+                                "store",
+                                "i32",
+                                "stp",
+                                28L,
+                                listOf(
+                                    "trunc",
+                                    "i32",
+                                    listOf("+", listOf("zext", "i64", listOf("load", "i32", "stp", 28L)), "h")
+                                )
+                            )
+                        ),
+                        listOf("set!", "nrem", listOf("-", "nrem", 1L))
+                    )
                 )
-            )
+            ),
+            listOf(
+                "let",
+                listOf(listOf("wbase", "i64", listOf("ptr->i64", "wbuf")), listOf("wi", "i64", 0L)),
+                listOf(
+                    "while",
+                    listOf("<", "wi", 264L),
+                    listOf("store-rel", "i64", listOf("i64->ptr", listOf("+", "wbase", "wi")), 0L, 0L),
+                    listOf("set!", "wi", listOf("+", "wi", 8L))
+                )
+            ),
+            listOf("fence")
         )
     )
 }

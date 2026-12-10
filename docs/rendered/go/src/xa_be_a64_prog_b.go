@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 158 fns, 0 structs | 8 effectful]
+// [Alien pure view (go) | 159 fns, 0 structs | 8 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3156,7 +3156,7 @@ func xaBeA64EmitCTrampCoreLse(cSym any, alienFn any, params any, retTy any, libP
 // need the general conversion unless we can prove their range, not just their tag.
 func xaBeA64LeafSigOkP(params any, retTy any, n any) any {
 	if (params == nil) {
-		return xaBeA64InListP(retTy, []any{"i64", "bool", "void"})
+		return xaBeA64InListP(retTy, []any{"i64", "int", "bool", "void"})
 	} else {
 		fty := xaBeX64ParamFty(alHead(params))
 		return alAnd(
@@ -3253,35 +3253,35 @@ func xaBeA64LeafLabels(xs any, i any, lm any, spellings any) any {
 	}
 }
 
-// Map A64 condition codes to the NZCV bits they can observe (bits 19..16).
+// Map A64 condition codes to the NZCV bits they can observe (bits 23..20).
 // Treat unsupported conditions as proof failures, not as flag-preserving ops.
 func xaBeA64LeafCcMask(cc any) any {
 	if (alEqual(cc, "eq") || alEqual(cc, "ne")) {
-		return 262144
+		return 4194304
 	} else if alTruthy(xaBeA64InListP(cc, []any{"cs", "hs", "cc", "lo"})) {
-		return 131072
+		return 2097152
 	} else if (alEqual(cc, "mi") || alEqual(cc, "pl")) {
-		return 524288
+		return 8388608
 	} else if (alEqual(cc, "vs") || alEqual(cc, "vc")) {
-		return 65536
+		return 1048576
 	} else if (alEqual(cc, "hi") || alEqual(cc, "ls")) {
-		return 393216
+		return 6291456
 	} else if (alEqual(cc, "ge") || alEqual(cc, "lt")) {
-		return 589824
+		return 9437184
 	} else if (alEqual(cc, "gt") || alEqual(cc, "le")) {
-		return 851968
+		return 13631488
 	} else {
 		return -1
 	}
 }
 
-// Prove a read uses an initialized x0..x15, or the zero register only in an
+// Prove a read uses an initialized x0..x17, or the zero register only in an
 // encoding field that cannot denote SP. A64 position 31 is not uniformly XZR.
 func xaBeA64LeafReadP(r any, defs any, zrP any) any {
 	return alOr(
 		alAnd(zrP, func() any { return alEqual(r, 31) }),
 		func() any {
-			return (numberp(r) && (r >= 0) && (r <= 15) && (!((defs & alWrap(alShl(1, r))) == 0)))
+			return (numberp(r) && (r >= 0) && (r <= 17) && (!((defs & alWrap(alShl(1, r))) == 0)))
 		},
 	)
 }
@@ -3307,7 +3307,7 @@ func xaBeA64LeafTransfer(ins any, defs any, arity any, reads any, zrP any, write
 	dst := nth(1, ins)
 	cc := func() any { if alTruthy(ccPos) { return xaBeA64LeafCcMask(nth(ccPos, ins)) }; return 0 }()
 	if ((xaListLen(ins) == arity) &&
-		((!alTruthy(writeP)) || (numberp(dst) && (dst >= 0) && (dst <= 15))) &&
+		((!alTruthy(writeP)) || (numberp(dst) && (dst >= 0) && (dst <= 17))) &&
 		(cc >= 0) &&
 		((cc & defs) == cc) &&
 		alTruthy(xaBeA64LeafReadsP(ins, reads, defs, zrP))) {
@@ -3318,7 +3318,7 @@ func xaBeA64LeafTransfer(ins any, defs any, arity any, reads any, zrP any, write
 }
 
 // MIR allowlist, with explicit architectural read/write fields. No framing,
-// SP, IP0/IP1, platform register, TC, memory (except rt_val_t), FP, call,
+// SP, platform register x18, TC, memory (except rt_val_t), FP, call,
 // indirect control flow, division, or syscall may reach the clone.
 func xaBeA64LeafMins(ins any, defs any) any {
 	__xar_case_k := alHead(ins)
@@ -3352,9 +3352,9 @@ func xaBeA64LeafMins(ins any, defs any) any {
 	case alSym("add-r-lsl"), alSym("add-r-lsr"), alSym("add-r-asr"), alSym("sub-r-lsl"), alSym("sub-r-lsr"), alSym("sub-r-asr"), alSym("and-r-lsl"), alSym("and-r-lsr"), alSym("and-r-asr"), alSym("orr-r-lsl"), alSym("orr-r-lsr"), alSym("orr-r-asr"), alSym("eor-r-lsl"), alSym("eor-r-lsr"), alSym("eor-r-asr"):
 		return xaBeA64LeafTransfer(ins, defs, 5, []any{2, 3}, true, true, nil, 0)
 	case alSym("adds-r"), alSym("subs-r"):
-		return xaBeA64LeafTransfer(ins, defs, 4, []any{2, 3}, true, true, nil, 983040)
+		return xaBeA64LeafTransfer(ins, defs, 4, []any{2, 3}, true, true, nil, 15728640)
 	case alSym("adds-i"), alSym("subs-i"), alSym("adds-i12"), alSym("subs-i12"):
-		return xaBeA64LeafTransfer(ins, defs, 4, []any{2}, nil, true, nil, 983040)
+		return xaBeA64LeafTransfer(ins, defs, 4, []any{2}, nil, true, nil, 15728640)
 	case alSym("cmp-i"), alSym("cmn-i"), alSym("cmp-i12"), alSym("cmn-i12"), alSym("tst-bm"), alSym("tst-bm0"):
 		return xaBeA64LeafTransfer(
 			ins,
@@ -3364,14 +3364,14 @@ func xaBeA64LeafMins(ins any, defs any) any {
 			nil,
 			nil,
 			nil,
-			983040,
+			15728640,
 		)
 	case alSym("cmp-r"), alSym("cmp-r-asr63"), alSym("tst-r"):
-		return xaBeA64LeafTransfer(ins, defs, 3, []any{1, 2}, true, nil, nil, 983040)
+		return xaBeA64LeafTransfer(ins, defs, 3, []any{1, 2}, true, nil, nil, 15728640)
 	case alSym("cmp-r-lsl"), alSym("cmp-r-lsr"), alSym("cmp-r-asr"), alSym("tst-r-lsl"), alSym("tst-r-lsr"), alSym("tst-r-asr"):
-		return xaBeA64LeafTransfer(ins, defs, 4, []any{1, 2}, true, nil, nil, 983040)
+		return xaBeA64LeafTransfer(ins, defs, 4, []any{1, 2}, true, nil, nil, 15728640)
 	case alSym("ccmp-i"):
-		return xaBeA64LeafTransfer(ins, defs, 5, []any{1}, true, nil, 4, 983040)
+		return xaBeA64LeafTransfer(ins, defs, 5, []any{1}, true, nil, 4, 15728640)
 	case alSym("csel"), alSym("csinc"), alSym("csinv"), alSym("csneg"):
 		return xaBeA64LeafTransfer(ins, defs, 5, []any{2, 3}, true, true, 4, 0)
 	case alSym("cset"):
@@ -3512,7 +3512,7 @@ func xaBeA64LeafEmit(code any, i any, labels any, seen any, pfx any, retTy any, 
 				}, acc)
 			} else if alEq(op, alSym("ret")) {
 				return alCons(ins, func() any {
-					if alEqual(retTy, "i64") {
+					if (alEqual(retTy, "i64") || alEqual(retTy, "int")) {
 						return alCons([]any{alSym("sbfm"), 0, 0, 3, 63}, acc)
 					} else if alEqual(retTy, "bool") {
 						return alCons([]any{alSym("cset"), 0, "ne"}, alCons([]any{alSym("cmp-i"), 0, 7}, acc))
@@ -3540,10 +3540,27 @@ func xaBeA64LeafStripMv(xs any, acc any) any {
 	}
 }
 
+// Drop zero-byte `-g` DWARF statement/marker labels (`xdbg_*`) before cloning so
+// `-g` and non-`-g` builds produce byte-identical leaf clones (any branch to a
+// stripped label fails closed in `xa-be-a64-leaf-mir-ok-p`).
+func xaBeA64LeafStripDbg(xs any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else if (pairp(alHead(xs)) &&
+		alEq(alHead(alHead(xs)), alSym("lbl")) &&
+		stringp(nth(1, alHead(xs))) &&
+		alTruthy(xaDwPrefixP(nth(1, alHead(xs)), "xdbg_"))) {
+		return xaBeA64LeafStripDbg(alTail(xs), acc)
+	} else {
+		return xaBeA64LeafStripDbg(alTail(xs), alCons(alHead(xs), acc))
+	}
+}
+
 // Verify and clone the compiled body or decline without changing the export.
 func xaBeA64LeafClone(ir any, flbl any, cSym any, fixr any, nargs any, retTy any) any {
-	if (alEqual(alHead(ir), []any{alSym("lbl"), flbl}) && (xaListLen(ir) <= 2048)) {
-		body := xaBeA64LeafStripHead(xaBeA64LeafStripMv(xaBeA64LeafStackTail(alTail(ir)), nil), fixr, nil)
+	rest := func() any { if (pairp(ir) && alEqual(alHead(ir), []any{alSym("lbl"), flbl})) { return xaBeA64LeafStripDbg(alTail(ir), nil) }; return alSym("fail") }()
+	if ((!(alEq(rest, alSym("fail")))) && (xaListLen(rest) <= 2048)) {
+		body := xaBeA64LeafStripHead(xaBeA64LeafStripMv(xaBeA64LeafStackTail(rest), nil), fixr, nil)
 		labels := xaBeA64LeafLabels(body, 0, map[any]any{}, alPut(map[any]any{}, alStr(flbl), true))
 		code := xaAirListToVec(body)
 		seen := func() any {
@@ -3669,7 +3686,7 @@ func xaBeA64LeafTramp(d any, flbl any, idx any, general any) any {
 	hit := func() any { if (idx == nil) { return nil }; return alGet(idx, flbl) }()
 	cSym := xaFfiExpCSym(d)
 	ps := xaFfiExpParams(d)
-	rt := xaFfiExpRet(d)
+	rt := alStr(xaFfiExpRet(d))
 	clone := func() any {
 		if (pairp(hit) &&
 			alEqual(alHead(general), []any{alSym("lbl"), cSym}) &&
@@ -3798,6 +3815,20 @@ func xaBeA64LeafSelftest() any {
 				[]any{[]any{alSym("mov-rr"), 0, 16}, []any{alSym("ret")}},
 			},
 			[]any{alSym("ip1-read"), nil, []any{[]any{alSym("mov-rr"), 0, 17}, []any{alSym("ret")}}},
+			[]any{
+				alSym("ip0-defined"),
+				true,
+				[]any{
+					[]any{alSym("adr-ldr-x"), 16, "rt_val_t"},
+					[]any{alSym("mov-rr"), 0, 16},
+					[]any{alSym("ret")},
+				},
+			},
+			[]any{
+				alSym("ip1-defined"),
+				true,
+				[]any{[]any{alSym("movz"), 17, 8, 0}, []any{alSym("add-r"), 0, 0, 17}, []any{alSym("ret")}},
+			},
 			[]any{
 				alSym("caller-scratch-read"),
 				nil,
@@ -4055,6 +4086,29 @@ func xaBeA64LeafSelftest() any {
 					[]any{alSym("lbl"), 91},
 					[]any{alSym("brk"), 0},
 				},
+			},
+			[]any{
+				alSym("dbg-labels-transparent"),
+				true,
+				[]any{
+					[]any{alSym("lbl"), "f"},
+					[]any{alSym("lbl"), "xdbg_f_0"},
+					[]any{alSym("ldr-x"), 16, 28, 504},
+					[]any{alSym("cmp-sp"), 31, 16},
+					[]any{alSym("bcond"), "ls", "rt_sb_stack_err"},
+					[]any{alSym("lbl"), "xdbg_f_1"},
+					[]any{alSym("tst-bm"), 0, 0, 2},
+					[]any{alSym("bcond"), "ne", 91},
+					[]any{alSym("add-i"), 0, 0, 8},
+					[]any{alSym("ret")},
+					[]any{alSym("lbl"), 91},
+					[]any{alSym("brk"), 0},
+				},
+			},
+			[]any{
+				alSym("dbg-branch-fails"),
+				nil,
+				[]any{[]any{alSym("lbl"), "f"}, []any{alSym("lbl"), "xdbg_f_0"}, []any{alSym("b"), "xdbg_f_0"}},
 			},
 		},
 		0,

@@ -1626,6 +1626,7 @@ def xa_be_a64_selftest():
         al_truthy(xa_be_a64_cmp0_tst_selftest()) and
         al_truthy(xa_be_a64_shcmp_reuse_selftest()) and
         al_truthy(xa_be_a64_r12_selftest()) and
+        stringp(xa_be_a64_leaf_selftest()) and
         (head(bad_chk) is None) and
         (head(bad_big) is None) and
         (head(bad_stl) is None) and

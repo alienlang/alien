@@ -1426,6 +1426,7 @@ fun xaBeA64Selftest(): Any? {
         xaBeA64Cmp0TstSelftest() != null &&
         xaBeA64ShcmpReuseSelftest() != null &&
         xaBeA64R12Selftest() != null &&
+        stringp(xaBeA64LeafSelftest()) &&
         badChk.first == null &&
         badBig.first == null &&
         badStl.first == null &&

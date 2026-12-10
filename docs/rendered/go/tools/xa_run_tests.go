@@ -3151,6 +3151,14 @@ func xrtMtMlJobs(cfg any) any {
 			wd,
 			180,
 		),
+		xrtCmdJob(
+			"p5-a64-leaf-export",
+			"",
+			xrtAlnScript(repo, "tests/multi_target/p5_a64_leaf_export_test.aln", nil),
+			env,
+			wd,
+			180,
+		),
 	}
 }
 

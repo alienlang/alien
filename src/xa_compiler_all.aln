@@ -249786,7 +249786,7 @@ tF U17 ^3GdAgG !tF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
 ;; need the general conversion unless we can prove their range, not just their tag.
 (def xa-be-a64-leaf-sig-ok-p (params ret-ty n)
   (if (null params)
-    (xa-be-a64-in-list-p ret-ty '("i64" "bool" "void"))
+    (xa-be-a64-in-list-p ret-ty '("i64" "int" "bool" "void"))
     (let ((fty (xa-be-x64-param-fty (car params))))
       (and (fx< n 8) (or (xa-be-x64-leaf-int-fty-p fty) (equal fty "bool"))
            (xa-be-a64-leaf-sig-ok-p (cdr params) ret-ty (fx+ n 1))))))
@@ -249840,24 +249840,24 @@ tF U17 ^3GdAgG !tF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
          (xa-be-a64-leaf-labels (cdr xs) (fx+ i 1) (put lm l i) (put spellings s t)))))
     (t (xa-be-a64-leaf-labels (cdr xs) (fx+ i 1) lm spellings))))
 
-;; Map A64 condition codes to the NZCV bits they can observe (bits 19..16).
+;; Map A64 condition codes to the NZCV bits they can observe (bits 23..20).
 ;; Treat unsupported conditions as proof failures, not as flag-preserving ops.
 (def xa-be-a64-leaf-cc-mask (cc)
   (cond
-    ((or (equal cc "eq") (equal cc "ne")) 262144)
-    ((xa-be-a64-in-list-p cc '("cs" "hs" "cc" "lo")) 131072)
-    ((or (equal cc "mi") (equal cc "pl")) 524288)
-    ((or (equal cc "vs") (equal cc "vc")) 65536)
-    ((or (equal cc "hi") (equal cc "ls")) 393216)
-    ((or (equal cc "ge") (equal cc "lt")) 589824)
-    ((or (equal cc "gt") (equal cc "le")) 851968)
+    ((or (equal cc "eq") (equal cc "ne")) 4194304)
+    ((xa-be-a64-in-list-p cc '("cs" "hs" "cc" "lo")) 2097152)
+    ((or (equal cc "mi") (equal cc "pl")) 8388608)
+    ((or (equal cc "vs") (equal cc "vc")) 1048576)
+    ((or (equal cc "hi") (equal cc "ls")) 6291456)
+    ((or (equal cc "ge") (equal cc "lt")) 9437184)
+    ((or (equal cc "gt") (equal cc "le")) 13631488)
     (t -1)))
 
-;; Prove a read uses an initialized x0..x15, or the zero register only in an
+;; Prove a read uses an initialized x0..x17, or the zero register only in an
 ;; encoding field that cannot denote SP. A64 position 31 is not uniformly XZR.
 (def xa-be-a64-leaf-read-p (r defs zr-p)
   (or (and zr-p (equal r 31))
-      (and (numberp r) (fx>= r 0) (fx<= r 15) (not (fx= (fxand defs (fxshl 1 r)) 0)))))
+      (and (numberp r) (fx>= r 0) (fx<= r 17) (not (fx= (fxand defs (fxshl 1 r)) 0)))))
 
 ;; Check the read operands of a whitelist entry, each identified by MIR position.
 (def xa-be-a64-leaf-reads-p (ins positions defs zr-p)
@@ -249871,14 +249871,14 @@ tF U17 ^3GdAgG !tF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
   (let* ((dst (nth 1 ins))
          (cc (if cc-pos (xa-be-a64-leaf-cc-mask (nth cc-pos ins)) 0)))
     (if (and (fx= (xa-list-len ins) arity)
-             (or (not write-p) (and (numberp dst) (fx>= dst 0) (fx<= dst 15)))
+             (or (not write-p) (and (numberp dst) (fx>= dst 0) (fx<= dst 17)))
              (fx>= cc 0) (fx= (fxand cc defs) cc)
              (xa-be-a64-leaf-reads-p ins reads defs zr-p))
       (fxor defs (fx+ flags-def (if write-p (fxshl 1 dst) 0)))
       'fail)))
 
 ;; MIR allowlist, with explicit architectural read/write fields. No framing,
-;; SP, IP0/IP1, platform register, TC, memory (except rt_val_t), FP, call,
+;; SP, platform register x18, TC, memory (except rt_val_t), FP, call,
 ;; indirect control flow, division, or syscall may reach the clone.
 (def xa-be-a64-leaf-mins (ins defs)
   (case (car ins)
@@ -249903,15 +249903,15 @@ tF U17 ^3GdAgG !tF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
     ((add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr and-r-lsl and-r-lsr and-r-asr
        orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr)
      (xa-be-a64-leaf-transfer ins defs 5 '(2 3) t t nil 0))
-    ((adds-r subs-r) (xa-be-a64-leaf-transfer ins defs 4 '(2 3) t t nil 983040))
-    ((adds-i subs-i adds-i12 subs-i12) (xa-be-a64-leaf-transfer ins defs 4 '(2) nil t nil 983040))
+    ((adds-r subs-r) (xa-be-a64-leaf-transfer ins defs 4 '(2 3) t t nil 15728640))
+    ((adds-i subs-i adds-i12 subs-i12) (xa-be-a64-leaf-transfer ins defs 4 '(2) nil t nil 15728640))
     ((cmp-i cmn-i cmp-i12 cmn-i12 tst-bm tst-bm0)
      (xa-be-a64-leaf-transfer ins defs (if (xa-be-a64-in-list-p (car ins) '(tst-bm tst-bm0)) 4 3)
-       '(1) nil nil nil 983040))
-    ((cmp-r cmp-r-asr63 tst-r) (xa-be-a64-leaf-transfer ins defs 3 '(1 2) t nil nil 983040))
+       '(1) nil nil nil 15728640))
+    ((cmp-r cmp-r-asr63 tst-r) (xa-be-a64-leaf-transfer ins defs 3 '(1 2) t nil nil 15728640))
     ((cmp-r-lsl cmp-r-lsr cmp-r-asr tst-r-lsl tst-r-lsr tst-r-asr)
-     (xa-be-a64-leaf-transfer ins defs 4 '(1 2) t nil nil 983040))
-    ((ccmp-i) (xa-be-a64-leaf-transfer ins defs 5 '(1) t nil 4 983040))
+     (xa-be-a64-leaf-transfer ins defs 4 '(1 2) t nil nil 15728640))
+    ((ccmp-i) (xa-be-a64-leaf-transfer ins defs 5 '(1) t nil 4 15728640))
     ((csel csinc csinv csneg) (xa-be-a64-leaf-transfer ins defs 5 '(2 3) t t 4 0))
     ((cset) (xa-be-a64-leaf-transfer ins defs 3 nil nil t 2 0))
     ((adr-ldr-x) (if (equal (nth 2 ins) "rt_val_t") (xa-be-a64-leaf-transfer ins defs 3 nil nil t nil 0) 'fail))
@@ -249974,7 +249974,7 @@ tF U17 ^3GdAgG !tF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
                  (cons (list (if (xa-be-a64-in-list-p op '(tbz tbz-far)) 'tbz 'tbnz) (nth 1 ins) (nth 2 ins) l) acc))
                 ((eq op 'ret)
                  (cons ins (cond
-                             ((equal ret-ty "i64") (cons '(sbfm 0 0 3 63) acc))
+                             ((or (equal ret-ty "i64") (equal ret-ty "int")) (cons '(sbfm 0 0 3 63) acc))
                              ((equal ret-ty "bool") (cons '(cset 0 "ne") (cons '(cmp-i 0 7) acc)))
                              (t acc))))
                 (t (cons ins acc)))))
@@ -249988,18 +249988,32 @@ tF U17 ^3GdAgG !tF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
     ((equal (car xs) '(str-x 31 28 224)) (xa-be-a64-leaf-strip-mv (cdr xs) acc))
     (t (xa-be-a64-leaf-strip-mv (cdr xs) (cons (car xs) acc)))))
 
+;; Drop zero-byte `-g` DWARF statement/marker labels (`xdbg_*`) before cloning so
+;; `-g` and non-`-g` builds produce byte-identical leaf clones (any branch to a
+;; stripped label fails closed in `xa-be-a64-leaf-mir-ok-p`).
+(def xa-be-a64-leaf-strip-dbg (xs acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((and (pairp (car xs)) (eq (car (car xs)) 'lbl)
+          (stringp (nth 1 (car xs))) (xa-dw-prefix-p (nth 1 (car xs)) "xdbg_"))
+     (xa-be-a64-leaf-strip-dbg (cdr xs) acc))
+    (t (xa-be-a64-leaf-strip-dbg (cdr xs) (cons (car xs) acc)))))
+
 ;; Verify and clone the compiled body or decline without changing the export.
 (def xa-be-a64-leaf-clone (ir flbl c-sym fixr nargs ret-ty)
-  (if (and (equal (car ir) (list 'lbl flbl)) (fx<= (xa-list-len ir) 2048))
-    (let* ((body (xa-be-a64-leaf-strip-head (xa-be-a64-leaf-strip-mv (xa-be-a64-leaf-stack-tail (cdr ir)) nil) fixr nil))
-           (labels (xa-be-a64-leaf-labels body 0 (map) (put (map) (str flbl) t)))
-           (code (xa-air-list-to-vec body))
-           (seen (if (eq labels 'fail) 'fail
-                   (xa-be-a64-leaf-mir-ok-p code labels (list (cons 0 (fx- (fxshl 1 nargs) 1))) (map) ret-ty))))
-      (if (eq seen 'fail) nil
-        (xa-be-a64-leaf-emit code 0 labels seen (cat ".Llf_a64_" (str (len c-sym)) "_" c-sym "_") ret-ty
-          (list (list 'lbl (cat ".Lleaf_a64_" c-sym))))))
-    nil))
+  (let ((rest (if (and (pairp ir) (equal (car ir) (list 'lbl flbl)))
+                (xa-be-a64-leaf-strip-dbg (cdr ir) nil)
+                'fail)))
+    (if (and (not (eq rest 'fail)) (fx<= (xa-list-len rest) 2048))
+      (let* ((body (xa-be-a64-leaf-strip-head (xa-be-a64-leaf-strip-mv (xa-be-a64-leaf-stack-tail rest) nil) fixr nil))
+             (labels (xa-be-a64-leaf-labels body 0 (map) (put (map) (str flbl) t)))
+             (code (xa-air-list-to-vec body))
+             (seen (if (eq labels 'fail) 'fail
+                     (xa-be-a64-leaf-mir-ok-p code labels (list (cons 0 (fx- (fxshl 1 nargs) 1))) (map) ret-ty))))
+        (if (eq seen 'fail) nil
+          (xa-be-a64-leaf-emit code 0 labels seen (cat ".Llf_a64_" (str (len c-sym)) "_" c-sym "_") ret-ty
+            (list (list 'lbl (cat ".Lleaf_a64_" c-sym))))))
+      nil)))
 
 ;; Reject out-of-range integer/pointer args before touching any incoming C
 ;; register. Compare an i64 against its sign-extended low 61 bits; unsigned
@@ -250069,7 +250083,7 @@ tF U17 ^3GdAgG !tF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
 ;; --lib object callers supply an index; static callbacks never use this path.
 (def xa-be-a64-leaf-tramp (d flbl idx general)
   (let* ((hit (if (null idx) nil (get idx flbl)))
-         (c-sym (xa-ffi-exp-c-sym d)) (ps (xa-ffi-exp-params d)) (rt (xa-ffi-exp-ret d))
+         (c-sym (xa-ffi-exp-c-sym d)) (ps (xa-ffi-exp-params d)) (rt (str (xa-ffi-exp-ret d)))
          (clone (if (and (pairp hit) (equal (car general) (list 'lbl c-sym))
                          (equal (string-downcase (str (xa-air-fn-name (car hit))))
                            (string-downcase (str (xa-ffi-exp-alien-fn d))))
@@ -250139,6 +250153,8 @@ tF U17 ^3GdAgG !tF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
                  (zr-select t ((cmp-i 0 0) (csel 0 1 31 "ne") (ret)))
                  (stack-scratch-read nil ((mov-rr 0 16) (ret)))
                  (ip1-read nil ((mov-rr 0 17) (ret)))
+                 (ip0-defined t ((adr-ldr-x 16 "rt_val_t") (mov-rr 0 16) (ret)))
+                 (ip1-defined t ((movz 17 8 0) (add-r 0 0 17) (ret)))
                  (caller-scratch-read nil ((mov-rr 0 9) (ret)))
                  (partial-write nil ((movk 2 12 0) (mov-rr 0 2) (ret)))
                  (scratch-defined t ((movz 9 12 0) (movk 9 4 16) (mov-rr 0 9) (ret)))
@@ -250176,7 +250192,11 @@ tF U17 ^3GdAgG !tF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
                  (tag-copy t ((lbl "f") (mov-rr 1 0) (tst-bm 1 0 2) (bcond "ne" 91) (ret) (lbl 91) (brk 0)))
                  (tag-killed nil ((lbl "f") (mov-rr 0 1) (tst-bm 0 0 2) (bcond "ne" 91) (ret) (lbl 91) (brk 0)))
                  (tag-late nil ((lbl "f") (lbl 2) (tst-bm 0 0 2) (bcond "ne" 91) (ret) (lbl 91) (brk 0)))
-                 (tag-other-mask nil ((lbl "f") (tst-bm 0 0 3) (bcond "ne" 91) (ret) (lbl 91) (brk 0))))
+                 (tag-other-mask nil ((lbl "f") (tst-bm 0 0 3) (bcond "ne" 91) (ret) (lbl 91) (brk 0)))
+                 (dbg-labels-transparent t ((lbl "f") (lbl "xdbg_f_0") (ldr-x 16 28 504) (cmp-sp 31 16)
+                                            (bcond "ls" "rt_sb_stack_err") (lbl "xdbg_f_1") (tst-bm 0 0 2)
+                                            (bcond "ne" 91) (add-i 0 0 8) (ret) (lbl 91) (brk 0)))
+                 (dbg-branch-fails nil ((lbl "f") (lbl "xdbg_f_0") (b "xdbg_f_0"))))
                0))
          (ip '(("x" . "i64")))
          (bp '(("x" . "bool")))
@@ -253458,7 +253478,7 @@ tF U17 ^3GdAgG !tF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
          (_adversarial-audit-regressions-bjoin-vals (xa-be-a64-selftest-adversarial-audit-regressions-bjoin cmod0 sb-tr-ir))
          (r15-ok (car _adversarial-audit-regressions-bjoin-vals))
          (adv-ok (nth 1 _adversarial-audit-regressions-bjoin-vals)))
-    (if (and (xa-be-a64-far-unconditional-selftest) (xa-be-a64-neon-selftest) (xa-be-a64-w256-selftest) (xa-be-a64-p4-codegen-selftest) (xa-be-a64-r2-codegen-selftest) (xa-be-a64-r3-codegen-selftest) (xa-be-a64-cmp0-tst-selftest) (xa-be-a64-shcmp-reuse-selftest) (xa-be-a64-r12-selftest) (null (car bad-chk)) (null (car bad-big)) (null (car bad-stl)) (null (car bad-ord)) m4b-ok lim-ok gate-ok rx-ok shift-ok r3-ok r4-ok r5-ok adv-ok)
+    (if (and (xa-be-a64-far-unconditional-selftest) (xa-be-a64-neon-selftest) (xa-be-a64-w256-selftest) (xa-be-a64-p4-codegen-selftest) (xa-be-a64-r2-codegen-selftest) (xa-be-a64-r3-codegen-selftest) (xa-be-a64-cmp0-tst-selftest) (xa-be-a64-shcmp-reuse-selftest) (xa-be-a64-r12-selftest) (stringp (xa-be-a64-leaf-selftest)) (null (car bad-chk)) (null (car bad-big)) (null (car bad-stl)) (null (car bad-ord)) m4b-ok lim-ok gate-ok rx-ok shift-ok r3-ok r4-ok r5-ok adv-ok)
       t
       (error (cat "a64 selftest failed: "
                (format-sexp (list 'm4b m4b-ok 'lim lim-ok 'gate gate-ok 'rx rx-ok 'shift shift-ok 'r3 r3-ok 'r4 r4-ok 'r5 r5-ok 'r15 r15-ok

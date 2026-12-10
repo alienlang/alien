@@ -1693,6 +1693,7 @@ pub fn xa_be_a64_selftest() -> Val {
         al_truthy(&(xa_be_a64_cmp0_tst_selftest())) &&
         al_truthy(&(xa_be_a64_shcmp_reuse_selftest())) &&
         al_truthy(&(xa_be_a64_r12_selftest())) &&
+        stringp(xa_be_a64_leaf_selftest()) &&
         head(bad_chk).is_none() &&
         head(bad_big).is_none() &&
         head(bad_stl).is_none() &&

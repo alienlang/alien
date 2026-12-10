@@ -162,12 +162,13 @@ private fun xaAirRtW1dHmacInitRawRoutine(): Any? {
                         ),
                         listOf(
                             "progn",
-                            listOf("call-void", "rt_w1d_sha256_block_scalar", "op", listOf("ptr->i64", "scratch")),
+                            listOf("call-void", "rt_w1d_sha256_blocks_scalar", "op", listOf("ptr->i64", "scratch"), 1L),
                             listOf(
                                 "call-void",
-                                "rt_w1d_sha256_block_scalar",
+                                "rt_w1d_sha256_blocks_scalar",
                                 listOf("ptr+", "op", 32L),
-                                listOf("+", listOf("ptr->i64", "scratch"), 64L)
+                                listOf("+", listOf("ptr->i64", "scratch"), 64L),
+                                1L
                             )
                         )
                     )
@@ -329,22 +330,10 @@ private fun xaAirRtW1dHmacMacRawRoutine(): Any? {
                         listOf(
                             "if",
                             listOf("!=", "shani", 0L),
-                            listOf(
-                                "progn",
-                                listOf("call-void", "rt_sha256_blocks_shani", "scratch", "mp", "nblks"),
-                                listOf("set!", "pos", listOf("shl", "nblks", 6L))
-                            ),
-                            listOf(
-                                "let",
-                                listOf(listOf("end_p", "i64", listOf("shl", "nblks", 6L))),
-                                listOf(
-                                    "while",
-                                    listOf("<", "pos", "end_p"),
-                                    listOf("call-void", "rt_w1d_sha256_block_scalar", "scratch", listOf("+", "mp", "pos")),
-                                    listOf("set!", "pos", listOf("+", "pos", 64L))
-                                )
-                            )
-                        )
+                            listOf("call-void", "rt_sha256_blocks_shani", "scratch", "mp", "nblks"),
+                            listOf("call-void", "rt_w1d_sha256_blocks_scalar", "scratch", "mp", "nblks")
+                        ),
+                        listOf("set!", "pos", listOf("shl", "nblks", 6L))
                     )
                 ),
                 listOf(
@@ -402,19 +391,11 @@ private fun xaAirRtW1dHmacMacRawRoutine(): Any? {
                                     2L
                                 ),
                                 listOf(
-                                    "progn",
-                                    listOf(
-                                        "call-void",
-                                        "rt_w1d_sha256_block_scalar",
-                                        "scratch",
-                                        listOf("+", listOf("ptr->i64", "scratch"), 32L)
-                                    ),
-                                    listOf(
-                                        "call-void",
-                                        "rt_w1d_sha256_block_scalar",
-                                        "scratch",
-                                        listOf("+", listOf("ptr->i64", "scratch"), 96L)
-                                    )
+                                    "call-void",
+                                    "rt_w1d_sha256_blocks_scalar",
+                                    "scratch",
+                                    listOf("+", listOf("ptr->i64", "scratch"), 32L),
+                                    2L
                                 )
                             )
                         ),
@@ -463,9 +444,10 @@ private fun xaAirRtW1dHmacMacRawRoutine(): Any? {
                                 ),
                                 listOf(
                                     "call-void",
-                                    "rt_w1d_sha256_block_scalar",
+                                    "rt_w1d_sha256_blocks_scalar",
                                     "scratch",
-                                    listOf("+", listOf("ptr->i64", "scratch"), 32L)
+                                    listOf("+", listOf("ptr->i64", "scratch"), 32L),
+                                    1L
                                 )
                             )
                         )
@@ -523,9 +505,10 @@ private fun xaAirRtW1dHmacMacRawRoutine(): Any? {
                     ),
                     listOf(
                         "call-void",
-                        "rt_w1d_sha256_block_scalar",
+                        "rt_w1d_sha256_blocks_scalar",
                         "scratch",
-                        listOf("+", listOf("ptr->i64", "scratch"), 32L)
+                        listOf("+", listOf("ptr->i64", "scratch"), 32L),
+                        1L
                     )
                 ),
                 listOf(
