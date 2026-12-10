@@ -488,7 +488,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **151** Lean 4 proof files prove **8,985 public / 10,964 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **154** Lean 4 proof files prove **9,051 public / 11,082 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto & MVC:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`
@@ -603,12 +603,12 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Public Theorems:** 233
   - **Total Theorems:** 233
   - **Make Target / Notes:** `make verify-alienhal` (also run by `make verify`; see [AlienOS Hardware HAL](ALIEN-OS-HW-HAL-DESIGN.md))
-- **AlienOS Desktop Decision Kernel, Wrapper, Protocol, Media & Compositor State Machines:**
-  - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/) (`OsUiAccessExtracted`, `OsUiAccessSafety`, `OsUiAccessObligations`, `AlienOsDesktopCert`, `OsUiHwSmExtracted`, `OsUiHwSmSafety`, `OsUiProtoSmExtracted`, `OsUiProtoSmSafety`, `OsUiMediaSmExtracted`, `OsUiMediaSmSafety`, `OsUiCompositorExtracted`, `OsUiCompositorSafety`)
-  - **Files:** 12
-  - **Public Theorems:** 414
-  - **Total Theorems:** 520
-  - **Make Target / Notes:** `make verify-os-ui` (also run by `make verify`; `U0..U16`, 34 Appendix D witnesses, the `AOSD1` certificate, 55 wrapper state-machine & multi-step inductive trace theorems across P3/P7/P6/Lock-Fence, 53 Section 3.3/4.2/7.7 protocol theorems covering UI transfer/custody scrubbing, seqlock slot-reuse, `(HAL + 7-lock)` DAG acyclicity, and `P8` `receipt-burn` single-use safety, 48 Section 8 media & indicator theorems proving indicator-before-capture, revocation-before-next-frame, and single-shot trusted shutter burn, and 44 Section 5 compositor geometry theorems proving universal strip immunity, clip bounds, and hit-test/paint-order agreement; see [AlienOS Desktop User Guide](ALIEN-OS-DESKTOP-GUIDE.md) and [AlienOS Desktop Shell Specification](ALIEN-OS-DESKTOP-SHELL-DESIGN.md))
+- **AlienOS Desktop Decision Kernel, Wrapper, Protocol, Media, Compositor, Session & End-to-End State Machines:**
+  - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/) (`OsUiAccessExtracted`, `OsUiAccessSafety`, `OsUiAccessObligations`, `AlienOsDesktopCert`, `OsUiHwSmExtracted`, `OsUiHwSmSafety`, `OsUiProtoSmExtracted`, `OsUiProtoSmSafety`, `OsUiMediaSmExtracted`, `OsUiMediaSmSafety`, `OsUiCompositorExtracted`, `OsUiCompositorSafety`, `OsUiSessionSmExtracted`, `OsUiSessionSmSafety`, `AlienOsDesktopEndToEnd`)
+  - **Files:** 15
+  - **Public Theorems:** 480
+  - **Total Theorems:** 638
+  - **Make Target / Notes:** `make verify-os-ui` (also run by `make verify`; `U0..U16`, 34 Appendix D witnesses, the `AOSD1` certificate, 55 wrapper state-machine & multi-step inductive trace theorems across P3/P7/P6/Lock-Fence, 53 Section 3.3/4.2/7.7 protocol theorems covering UI transfer/custody scrubbing, seqlock slot-reuse, `(HAL + 7-lock)` DAG acyclicity, and `P8` `receipt-burn` single-use safety, 48 Section 8 media & indicator theorems proving indicator-before-capture, revocation-before-next-frame, and single-shot trusted shutter burn, 44 Section 5 compositor geometry theorems proving universal strip immunity, clip bounds, and hit-test/paint-order agreement, 55 pure session state-machine theorems covering boot nonce entropy, sticky `framed_ro`, monotonic host clock, 2-step handoff, Root 6 overlay delay, and SAK teardown, and 11 composed end-to-end `DesktopWorld` security theorems chaining Boot -> Unlock -> Focus -> Consent -> Media Indicator -> Strip Non-Interference -> SAK Teardown; see [AlienOS Desktop User Guide](ALIEN-OS-DESKTOP-GUIDE.md) and [AlienOS Desktop Shell Specification](ALIEN-OS-DESKTOP-SHELL-DESIGN.md))
 - **AlienNet & Wireless Decision Kernels:**
   - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/) (`OsNetAccessExtracted`, `OsNetAccessSafety`, `OsNetAccessObligations`, `AlienOsNetCert`, `OsNetAccessBridge`, `OsNetTcpExtracted`, `OsNetTcpSafety`, `OsNetWlExtracted`, `OsNetWlSafety`, `OsNetWlObligations`, `AlienOsWlCert`, `extract/ExtractedOsNetFreestanding`, `OsNetFreestandingBridge`)
   - **Files:** 13
@@ -673,9 +673,9 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Make Target / Notes:** `make verify-alienvault` (also run by `make verify` and `make check`; byte-exact `alien-lean` extraction of all 18 roots of `lib/os_vault_access.aln`, universal `V1..V14` blind-auth and zero-reveal safety theorems, strict lock DAG acyclicity, 60 executable witnesses, and 5 pinned `AOSVP1` policy digests; see [AlienKey Vault Design](ALIEN-OS-VAULT-DESIGN.md))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **151**
-  - **Public Theorems:** **8,985**
-  - **Total Theorems:** **10,964**
+  - **Files:** **154**
+  - **Public Theorems:** **9,051**
+  - **Total Theorems:** **11,082**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
