@@ -510,7 +510,7 @@ void ampk_wasm_open_abort(uint32_t generation);
 
 ### 8.2 Prefill (Matrix-Matrix)
 
-- Prefill is compute-bound. On I8MM, `smmla` over layout 2 does twice the multiply-accumulates of `sdot` per instruction, with tiles of 8 rows by 8 tokens; DotProd uses 4 by 8. Activations are quantized once per call.
+- Prefill is compute-bound. On I8MM, `smmla` over layout 2 does twice the multiply-accumulates of `sdot` per instruction, with tiles of 8 rows by 4 tokens; NEON and DotProd use 4 rows by 4 tokens, and WebAssembly uses 4 rows by 8 tokens. Activations are quantized once per call.
 - Attention in prefill follows Section 5.6 exactly, including tiles at call boundaries (for example queries at positions 63, 64 and 65 when a call starts at 64).
 
 ### 8.3 KV Cache
