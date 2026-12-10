@@ -30,6 +30,7 @@ void ktpm_hkdf_sha256_pub(const u8 *ikm, u64 ikm_len, const char *domain, u8 out
 int ktpm_go_idle_quiesce_pub(void);
 i64 ktpm_fresh_read(u8 out112[112]);
 i64 ktpm_fresh_write(const u8 in112[112]);
+i64 ktpm_fresh_write_settled(const u8 pre_anchor[112], const u8 post_anchor[112], int *settled_post_out);
 i64 ktpm_ctr_svn_increment(void);
 i64 ktpm_try_unseal_post_stage1(void);
 extern int g_tpm_pcr12_closed;
