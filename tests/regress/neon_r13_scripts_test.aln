@@ -2128,13 +2128,39 @@
                "sync-doc-extra catches hardcoded /home/<user>/ and /Users/<user>/ leaks in code/tests"
                (cat (nth 1 r-bad) e-bad)))
          (_t-ok (write-file (cat repo "/tests/ml/leak_test.aln")
-                  "(def f () (list \"/home/user/repo\" \"/Users/dev/repo\" \"/home/u/a.aln\" \"aml://home/page\" \"/home/\"))\n"))
+                  "(def f () (list \"/home/user/repo\" \"/Users/dev/repo\" \"/home/u/a.aln\" \"aml://home/page\" \"/home/\" \"/api/v1/home/jdoe/profile\" \"/users/42/posts/hello\" \"/users/:id/posts\"))\n"))
          (_s-ok (write-file (cat repo "/tools/scripts/leak.aln")
                   "(def g () \"https://example.com/home/docs\")\n"))
          (r-ok (r13-exec (list runner script "--root" repo "--check")))
          (_1 (r13-assert (fx= (nth 0 r-ok) 0)
-               "sync-doc-extra allows placeholders, URLs, and bare /home/ tokens in code/tests"
-               (cat (nth 1 r-ok) (nth 2 r-ok)))))
+               "sync-doc-extra allows placeholders, URLs, bare /home/ tokens, and relative /api/v1/home/ routes"
+               (cat (nth 1 r-ok) (nth 2 r-ok))))
+         ;; R242: case-insensitive /users/ (macOS APFS), file://localhost/, PATH=http://...:/home/..., and nested tests subdirs!
+         (_mk2 (r13-exec (list "mkdir" "-p" (cat repo "/tests/multi_target/sub"))))
+         (_t-r242 (write-file (cat repo "/tests/multi_target/sub/nested_leak_test.aln")
+                    (cat "(def n1 () \"/users/jdoe/bin/tool\")\n"
+                         "(def n2 () \"file://localhost/Users/jdoe/work\")\n"
+                         "(def n3 () \"PATH=http://proxy:/home/jdoe/bin\")\n"
+                         "(def n4 () \"https://example.com?p=/home/jdoe/x\")\n"
+                         "(def n5 () \"-I/home/jdoe/include\")\n"
+                         "(def n6 () \"-L/home/jdoe/lib\")\n"
+                         "(def n7 () \"@/home/jdoe/args.rsp\")\n"
+                         "(def n8 () \"+/home/jdoe/x\")\n"
+                         "(def n9 () \"-I/Users/jdoe/include\")\n")))
+         (r-r242 (r13-exec (list runner script "--root" repo "--check")))
+         (e-r242 (nth 2 r-r242))
+         (_2 (r13-assert (and (fx= (nth 0 r-r242) 1)
+                              (r13-contains e-r242 "[CODE-HOME-LEAK] tests/multi_target/sub/nested_leak_test.aln:1:")
+                              (r13-contains e-r242 "[CODE-HOME-LEAK] tests/multi_target/sub/nested_leak_test.aln:2:")
+                              (r13-contains e-r242 "[CODE-HOME-LEAK] tests/multi_target/sub/nested_leak_test.aln:3:")
+                              (r13-contains e-r242 "[CODE-HOME-LEAK] tests/multi_target/sub/nested_leak_test.aln:4:")
+                              (r13-contains e-r242 "[CODE-HOME-LEAK] tests/multi_target/sub/nested_leak_test.aln:5:")
+                              (r13-contains e-r242 "[CODE-HOME-LEAK] tests/multi_target/sub/nested_leak_test.aln:6:")
+                              (r13-contains e-r242 "[CODE-HOME-LEAK] tests/multi_target/sub/nested_leak_test.aln:7:")
+                              (r13-contains e-r242 "[CODE-HOME-LEAK] tests/multi_target/sub/nested_leak_test.aln:8:")
+                              (r13-contains e-r242 "[CODE-HOME-LEAK] tests/multi_target/sub/nested_leak_test.aln:9:"))
+               "sync-doc-extra catches lowercase /users/, file://localhost/, PATH=http://...:/home/, query=/home/, flag-glued paths, and nested tests subdirs"
+               (cat (nth 1 r-r242) e-r242))))
     t))
 
 ;; Verify [X64-OPCODE-MAX] and automatic docs/*-GUIDE.md [GUIDE-TIMELESS] enforcement.
