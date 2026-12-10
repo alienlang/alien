@@ -8,7 +8,7 @@
 ;;;   - `w10a-music-chain`: W10a 64-voice synth + SVF -> Freeverb -> lookahead limiter at 128 frames.
 (module audio_rt.kernels_w4
   (export
-    w4-conv-reverb w4-conv-reverb-short
+    w4-conv-reverb w4-conv-reverb-dynamic w4-conv-reverb-short
     w5-freeverb w4-stft-ola w4-logmel w10a-music-chain)
 
   (import audio_rt.sched :as sc)
@@ -19,6 +19,11 @@
   (def w4-conv-reverb ((fused bool)) -> sc/Program
     (let ((irs (nsp/make-synth-room-ir 48000 48000.0)))
       (nsp/w4-conv-reverb-program "adsp_w4_conv_reverb" (car irs) (cdr irs) 375 fused)))
+
+  ;; Compact runtime-loadable W4 (`adsp_w4_conv_dyn`): 1.0 s (375 partitions) stereo convolver with `KTable` IR
+  ;; upload (`table_id = 0..3`, zero baked IR bytes -> `< 25 KB` `.wasm` instead of `807 KB`!).
+  (def w4-conv-reverb-dynamic ((fused bool)) -> sc/Program
+    (nsp/w4-conv-reverb-table-program "adsp_w4_conv_dyn" 375 fused))
 
   ;; Short 8-partition (1024-sample) W4 variant for fast unit & cross-backend 0-ULP differential testing.
   (def w4-conv-reverb-short ((fused bool)) -> sc/Program
