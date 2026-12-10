@@ -32,7 +32,8 @@
     eng-on-append-ok eng-on-flush-ok eng-on-io-fail
     eng-rotate-start eng-ckpt-start eng-ckpt-seg-written eng-ckpt-abandon eng-on-manifest-published
     eng-on-manifest-failed eng-on-abandoned-step-done eng-on-obsolete-deleted
-    eng-migrate-add-nullable-col eng-load-row-segment eng-apply-replay-frame eng-apply-replay-frame-checked)
+    eng-migrate-add-nullable-col eng-load-row-segment eng-load-row-segment-ext eng-rebase-row-view
+    eng-apply-replay-frame eng-apply-replay-frame-checked)
 
   (import result :as res)
   (import db.types :as dbt)
@@ -249,20 +250,25 @@
     (snap-ckpt-est-parts (len (dbsnap-schema-bytes snap)) (len (map-keys (dbsnap-tables snap)))
                          (dbsnap-total-live-bytes snap)))
 
-  ;; Sum dead-but-pinned RowSegView bytes across all tables in tbls (100% tail-recursive).
-  (def- sum-pinned-seg ((tids (list i64)) (tbls (map i64 TableSnap)) (acc i64)) -> i64
+  ;; Sum heap-resident bytes across tables in tbls: host-mapped RowSegViews charge descriptor metadata rather than
+  ;; file-backed row bytes, while delta/heap-backed rows charge full live bytes (100% tail-recursive).
+  (def- sum-tables-heap-live ((tids (list i64)) (tbls (map i64 TableSnap)) (acc i64)) -> i64
     (if (null tids)
       acc
-      (let ((nxt (cd/add-u60 acc (tablesnap-pinned-seg-bytes (get tbls (car tids))))))
-        (if (fx< nxt 0) -1 (sum-pinned-seg (cdr tids) tbls nxt)))))
+      (let* ((ts (get tbls (car tids)))
+             (vw (tablesnap-seg-view ts))
+             (tb (if (and (not (null vw)) (rsv/rowsegview-host-mapped vw))
+                   (fx+ 64 (fx* (len (map-keys (tablesnap-rows ts))) (ENG-ROW-FIXED-CHARGE)))
+                   (cd/add-u60 (tablesnap-live-bytes ts) (tablesnap-pinned-seg-bytes ts))))
+             (nxt (if (fx< tb 0) -1 (cd/add-u60 acc tb))))
+        (if (fx< nxt 0) -1 (sum-tables-heap-live (cdr tids) tbls nxt)))))
 
-  ;; Base live heap bytes of snap: fixed engine overhead + schema bytes + live row bytes + pinned segment bytes.
+  ;; Base live heap bytes of snap: fixed engine overhead + schema bytes + heap-resident table bytes.
   (def- snap-heap-live ((snap DbSnap)) -> i64
     (let* ((tbls (dbsnap-tables snap))
-           (pin (sum-pinned-seg (map-keys tbls) tbls 0))
-           (b (cd/add-u60 (ENG-BASE-HEAP-BYTES) (len (dbsnap-schema-bytes snap))))
-           (c (if (or (fx< b 0) (fx< pin 0)) -1 (cd/add-u60 b pin))))
-      (if (fx< c 0) -1 (cd/add-u60 c (dbsnap-total-live-bytes snap)))))
+           (th (sum-tables-heap-live (map-keys tbls) tbls 0))
+           (b (cd/add-u60 (ENG-BASE-HEAP-BYTES) (len (dbsnap-schema-bytes snap)))))
+      (if (or (fx< b 0) (fx< th 0)) -1 (cd/add-u60 b th))))
 
   ;; Sum retained prior-version bytes across pub-unflushed queue (100% tail-recursive).
   (def- sum-unfl-retained ((xs (list PubUnflushed)) (acc i64)) -> i64
@@ -1653,9 +1659,8 @@
                                      (engine-listed-logs eng) (engine-listed-segs eng) (engine-log-sizes eng)
                                      sl1 (engine-stage-state eng) hl1))))))))))
 
-  ;; Load a verified ADMS `SEG-KIND-ROWS` checkpoint segment into an empty recovery engine (`open-phase = t`, LSN 0):
-  ;; supports ADRS v2 (O(tables) lazy RowSegView with zero row decoding) and ADRS v1 (backward-compatible full decode).
-  (def eng-load-row-segment ((eng Engine) (seg-bytes str)) -> (res/Result Engine EngErr)
+  ;; Load a verified ADMS `SEG-KIND-ROWS` checkpoint segment directly from ext-bytes into an empty recovery engine.
+  (def eng-load-row-segment-ext ((eng Engine) (seg-bytes ext-bytes) (host-mapped bool)) -> (res/Result Engine EngErr)
     (cond
       ((engine-poisoned eng) (res/Err (EngPoisoned)))
       ((or (not (engine-open-phase eng)) (not (null (engine-staged eng))) (not (null (engine-pub-unflushed eng)))
@@ -1664,18 +1669,18 @@
            (not (all-tables-empty-p (map-keys (dbsnap-tables (engine-pub-snap eng)))
                                     (dbsnap-tables (engine-pub-snap eng)))))
        (res/Err (EngInvalidState)))
-      (t (match (sg/adms-decode seg-bytes)
+      (t (match (sg/adms-decode-ext seg-bytes)
            ((res/Err _) (res/Err (EngBadPayload)))
            ((res/Ok seg)
-            (let ((h (sg/segment-header seg)) (pay (sg/segment-payload seg)))
+            (let ((h (sg/segmentext-header seg)) (pay (sg/segmentext-payload seg)))
               (cond
                 ((not (fx= (sg/segheader-kind h) (sg/SEG-KIND-ROWS))) (res/Err (EngBadPayload)))
                 ((fx>= (sg/segheader-cut-lsn h) (dbt/DB-U60-MAX)) (res/Err (EngAdmitCapacityExceeded)))
                 ((and (not (null (engine-listed-logs eng)))
                       (fx> (fx- (sg/logentry-first-lsn (car (engine-listed-logs eng))) 1) (sg/segheader-cut-lsn h)))
                  (res/Err (EngBadPayload)))
-                ((rsv/adrs-v2-payload-p pay)
-                 (match (rsv/row-seg-open-view pay)
+                ((rsv/adrs-v2-payload-ext-p pay)
+                 (match (rsv/row-seg-open-view-ext pay host-mapped)
                    ((res/Err e) (res/Err (map-codec-err e)))
                    ((res/Ok vw)
                     (let ((sc (rsv/rowsegview-schema vw)) (sb (rsv/rowsegview-schema-bytes vw)))
@@ -1690,24 +1695,54 @@
                               (finish-load-row-seg eng h sc
                                                    (make-dbsnap (cd/adscpayload-schema-version sc)
                                                                 (cd/adscpayload-schema-fp sc) sb (car pr) (cdr pr))
-                                                   (len seg-bytes))))))))))
-                (t (match (cd/adrs-decode pay)
-                     ((res/Err e) (res/Err (map-codec-err e)))
-                     ((res/Ok adrs)
-                      (let ((sc (cd/adrspayload-schema adrs)) (sb (cd/adrspayload-schema-bytes adrs)))
-                        (cond
-                          ((not (equal (sg/segheader-schema-fp h) (cd/adscpayload-schema-fp sc)))
-                           (res/Err (EngSchemaErr)))
-                          ((not (fx= (sg/segheader-schema-version h) (cd/adscpayload-schema-version sc)))
-                           (res/Err (EngSchemaErr)))
-                          (t (match (init-tables-loop (cd/adscpayload-tables sc) (map))
-                               ((res/Err e) (res/Err e))
-                               ((res/Ok tmap0)
-                                (let ((s0 (make-dbsnap (cd/adscpayload-schema-version sc)
-                                                       (cd/adscpayload-schema-fp sc) sb tmap0 0)))
-                                  (match (load-adrs-tables s0 (cd/adrspayload-table-rows adrs))
-                                    ((res/Err e) (res/Err e))
-                                    ((res/Ok s1) (finish-load-row-seg eng h sc s1 (len seg-bytes))))))))))))))))))))
+                                                   (rsv/row-seg-heap-bytes vw))))))))))
+                (t (let ((pay-s (ext-bytes-to-str pay 0 (ext-bytes-len pay))))
+                     (match (cd/adrs-decode pay-s)
+                       ((res/Err e) (res/Err (map-codec-err e)))
+                       ((res/Ok adrs)
+                        (let ((sc (cd/adrspayload-schema adrs)) (sb (cd/adrspayload-schema-bytes adrs)))
+                          (cond
+                            ((not (equal (sg/segheader-schema-fp h) (cd/adscpayload-schema-fp sc)))
+                             (res/Err (EngSchemaErr)))
+                            ((not (fx= (sg/segheader-schema-version h) (cd/adscpayload-schema-version sc)))
+                             (res/Err (EngSchemaErr)))
+                            (t (match (init-tables-loop (cd/adscpayload-tables sc) (map))
+                                 ((res/Err e) (res/Err e))
+                                 ((res/Ok tmap0)
+                                  (let ((s0 (make-dbsnap (cd/adscpayload-schema-version sc)
+                                                         (cd/adscpayload-schema-fp sc) sb tmap0 0)))
+                                    (match (load-adrs-tables s0 (cd/adrspayload-table-rows adrs))
+                                      ((res/Err e) (res/Err e))
+                                      ((res/Ok s1) (finish-load-row-seg eng h sc s1 (ext-bytes-len seg-bytes)))))))))))))))))))))
+
+  ;; Load a verified ADMS `SEG-KIND-ROWS` checkpoint segment from a heap str (delegates to eng-load-row-segment-ext).
+  (def eng-load-row-segment ((eng Engine) (seg-bytes str)) -> (res/Result Engine EngErr)
+    (eng-load-row-segment-ext eng (ext-bytes-from-str seg-bytes) nil))
+
+  ;; Atomically rebase quiescent engine snapshots onto an admitted replacement ADRS v2 RowSegView after checkpoint.
+  (def eng-rebase-row-view ((eng Engine) (seg-bytes ext-bytes) (host-mapped bool)) -> (res/Result Engine EngErr)
+    (if (or (engine-poisoned eng) (not (null (engine-staged eng))) (not (null (engine-pub-unflushed eng))))
+      (res/Err (EngInvalidState))
+      (match (rsv/row-seg-open-adms-ext seg-bytes host-mapped)
+        ((res/Err e) (res/Err (map-codec-err e)))
+        ((res/Ok pr0)
+         (let* ((vw (cdr pr0)) (sc (rsv/rowsegview-schema vw)) (sb (rsv/rowsegview-schema-bytes vw)))
+           (match (init-rsv-tables (cd/adscpayload-tables sc) vw (map) 0)
+             ((res/Err e) (res/Err e))
+             ((res/Ok pr)
+              (let* ((s1 (make-dbsnap (cd/adscpayload-schema-version sc) (cd/adscpayload-schema-fp sc) sb
+                                      (car pr) (cdr pr)))
+                     (hl1 (recompute-heap (engine-heap-ledger eng) s1 nil nil (engine-pending-pub eng))))
+                (res/Ok (make-engine (engine-dur-mode eng) (engine-dur-class eng) (engine-heap-budget eng)
+                                     (engine-replica-id eng) (engine-read-only eng) nil (engine-open-phase eng)
+                                     (engine-rebuild-fence-lsn eng) (engine-published-lsn eng)
+                                     (engine-durable-frontier eng) (engine-cut-lsn eng) (engine-cut-schema-fp eng)
+                                     (engine-cut-schema-version eng) (engine-next-lsn eng)
+                                     (engine-manifest-gen eng) (engine-selected-slot eng) (engine-last-ckpt-id eng)
+                                     (engine-last-log-seq eng) (engine-pending-pub eng) s1 s1 s1 nil nil
+                                     (engine-active-log-seq eng) (engine-active-log-salt eng)
+                                     (engine-listed-logs eng) (engine-listed-segs eng) (engine-log-sizes eng)
+                                     (engine-storage-ledger eng) (engine-stage-state eng) hl1))))))))))
 
   ;; True iff two column type symbols map to the same canonical validate ColKind (so 'int/'i64, 'real/'f64, 'text/'str match).
   (def- col-type-eq-p ((ta sym) (tb sym)) -> bool

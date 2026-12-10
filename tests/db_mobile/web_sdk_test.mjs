@@ -2839,4 +2839,83 @@ await test('ADME v1 Seal E2E: trap-drain seal teardown & large (> 4 MiB) sealed 
   await AlienDBMobile.destroy('SealedBigDb', { host });
 });
 
+await test('R2 Web SDK: AbortSignal cancellation, queue saturation, stale token & multi-chunk writeFileChunk', async () => {
+  const opfs = new MockOpfs();
+  const host = new AlienDBWorkerHost({
+    storage: opfs.storageProvider,
+    locks: opfs.locks,
+    randomBytes: makeDetRng(977),
+    wasmModules: { core: coreWasmMod },
+    reqBufBytes: 1024 * 1024,
+    respBufBytes: 1024 * 1024,
+  });
+  await AlienDBMobile.create({
+    name: 'R2WebCancelDb',
+    durabilityMode: 'full',
+    tables: NOTES_SCHEMA,
+    profile: 'core',
+    host,
+  });
+  const db = await AlienDBMobile.open({
+    name: 'R2WebCancelDb',
+    profile: 'core',
+    requireWritable: true,
+    host,
+  });
+
+  // 1. Already-aborted AbortSignal rejects locally BEFORE posting RPC or entering queue (zero attempt-ID consumption).
+  const preAborted = new AbortController();
+  preAborted.abort();
+  const dbRec = host.getDbInternalForTest(db._dbId);
+  const ckptIdBefore = dbRec.nextCkptId ?? 1n;
+  await assert.rejects(
+    db.maintainCheckpoint({ signal: preAborted.signal }),
+    (err) => err instanceof AlienDBError && err.code === 'aborted',
+  );
+  assert.equal(dbRec.nextCkptId ?? 1n, ckptIdBefore, 'already-aborted signal must not consume checkpoint attempt ID');
+
+  // 2. Queue-saturation cancellation: enqueue a write + 5 queued checkpoints, abort all 5 before queue drains.
+  await db.write([{ kind: 'insert', tableId: 1n, row: { pk: 1n, values: [1n, 'r2-web-row', 10n] } }]);
+  const blocker = db.write([{ kind: 'insert', tableId: 1n, row: { pk: 2n, values: [2n, 'r2-web-row-2', 20n] } }]);
+  const ctrls = [];
+  const ckPromises = [];
+  for (let i = 0; i < 5; i++) {
+    const ac = new AbortController();
+    ctrls.push(ac);
+    ckPromises.push(db.maintainCheckpoint({ signal: ac.signal }));
+  }
+  for (const ac of ctrls) ac.abort();
+  await blocker;
+  for (const p of ckPromises) {
+    await assert.rejects(p, (err) => err instanceof AlienDBError && err.code === 'aborted');
+  }
+
+  // 3. Stale/unmatched cancelToken is ignored and does not cancel a subsequent healthy checkpoint!
+  assert.equal(host.cancelCheckpoint(db._dbId, 999999), false, 'unmatched cancelToken must return false');
+  const ckOk = await db.maintainCheckpoint();
+  assert.ok(ckOk && ckOk.checkpointId >= 1n, 'subsequent healthy checkpoint succeeds after cancellations');
+
+  // 4. Offset-aware multi-chunk writeFileChunk + _readFileChunk verification on OPFS session!
+  const c1 = new Uint8Array(4096);
+  const c2 = new Uint8Array(2048);
+  c1.fill(0x41);
+  c2.fill(0x42);
+  const edDir = dbRec.session.edDir;
+  await dbRec.session.writeFileChunk('seg-77-0.adms', 0, c1);
+  const sz2 = await dbRec.session.writeFileChunk('seg-77-0.adms', 4096, c2);
+  assert.equal(sz2, 6144, 'writeFileChunk must accumulate size without truncating on off > 0');
+  await db.close();
+  const rd1 = await host.adapter._readFileChunk(edDir, 'seg-77-0.adms', 0, 4096);
+  const rd2 = await host.adapter._readFileChunk(edDir, 'seg-77-0.adms', 4096, 4096);
+  assert.equal(rd1.kind, 'ok');
+  assert.equal(rd1.bytes.length, 4096);
+  assert.equal(rd1.bytes[0], 0x41);
+  assert.equal(rd2.kind, 'ok');
+  assert.equal(rd2.bytes.length, 2048);
+  assert.equal(rd2.bytes[0], 0x42);
+  assert.equal(rd2.done, true);
+
+  await AlienDBMobile.destroy('R2WebCancelDb', { host });
+});
+
 console.log(`[PASS] web_sdk_test.mjs: all ${passed} test suites passed`);
