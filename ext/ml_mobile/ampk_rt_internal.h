@@ -13,6 +13,7 @@
 #include "ampk_format.h"
 #include "ampk_internal.h"
 #include "ampk_kernels.h"
+#include "ampk_metal.h"
 #include "ampk_plan.h"
 #include "ampk_validate.h"
 
@@ -43,6 +44,7 @@ typedef int (*ampk_par_run_fn)(void *pool, uint32_t total_items, ampk_par_task_f
 /* Computed 6-region slab offsets and sizes (Section 6.3). */
 typedef struct {
     uint64_t r0_off, r0_size;
+    uint64_t r0_gpu_off;
     uint64_t r1_off, r1_size;
     uint64_t r2_off, r2_size;
     uint64_t r3_off, r3_size;
@@ -145,6 +147,13 @@ struct ampk_model {
     uint32_t wasm_max_input;
     uint32_t wasm_ingress_valid;
     int32_t ffi_tok_count;
+    /* Metal backend state (Sections 6.3, 7.3 step 9, 8.4). */
+    void *metal_ctx;
+    uint32_t metal_active;
+    uint32_t metal_obj_created;
+    ampk_metal_open_stats metal_stats;
+    int (*metal_exec_step)(struct ampk_model *m, uint32_t pos, uint32_t n, int run_terminal);
+    int (*metal_sample_argmax)(struct ampk_model *m, int32_t *out_token);
 };
 
 /* Streaming XXH64 (Appendix A.1). */
@@ -211,6 +220,7 @@ AMPK_INTERNAL int ampk_prefill_iter(ampk_model *m, int32_t n, ampk_tok_iter_fn i
 int ampk_exec_step(ampk_model *m, uint32_t pos, uint32_t n, int run_terminal);
 
 /* Sampler core (ampk_sample.c), executed under ampk_fenv_call. */
+AMPK_INTERNAL int ampk_validate_sampling_params(const ampk_sampling *s, uint32_t vocab);
 int ampk_sample_core(const float *logits, uint32_t vocab, const uint8_t *mask,
                      const int32_t *hist, uint32_t hist_len, uint64_t philox_pos,
                      uint8_t *scratch, uint64_t scratch_size,

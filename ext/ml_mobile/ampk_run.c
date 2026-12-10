@@ -233,12 +233,15 @@ int ampk_compute_layout(const ampk_prefix_info *pi, const ampk_open_opts *opts, 
     lay->eff_ctx = eff_ctx;
     lay->eff_threads = eff_t;
 
-    /* Region 0: model struct + pool struct + 64 KiB bounce buffer, 64 B aligned. */
-    uint64_t r0_raw = 0u;
-    if (!ampk_add48(r0_struct_bytes, AMPK_BOUNCE_BYTES, &r0_raw) || !ampk_align_up_checked(r0_raw, 64u, &lay->r0_size)) {
+    /* Region 0: model struct + pool struct + 64 KiB bounce buffer + 64 B GPU ctrl, 64 B aligned. */
+    uint64_t r0_raw = 0u, r0_gpu = 0u;
+    if (!ampk_add48(r0_struct_bytes, AMPK_BOUNCE_BYTES, &r0_raw) ||
+        !ampk_align_up_checked(r0_raw, 64u, &r0_gpu) ||
+        !ampk_add48(r0_gpu, sizeof(ampk_mtl_gpu_ctrl), &lay->r0_size)) {
         return ampk_set_err(e, AMPK_ERR_FORMAT, "region 0 overflow");
     }
     lay->r0_off = 0u;
+    lay->r0_gpu_off = r0_gpu;
 
     /* Region 1: copies of META, TENSORS, PLAN, MEMPLAN, TOKENIZER + rank bitmap + trie + validator workspace. */
     lay->r1_off = lay->r0_size;
@@ -404,7 +407,13 @@ static int prefill_fenv_body(void *p) {
             tok_in[i] = t;
             hist[cur_pos + i] = t;
         }
+#if !defined(__wasm__)
+        int rc = (m->metal_active && m->metal_exec_step)
+                     ? m->metal_exec_step(m, cur_pos, chunk, is_last)
+                     : ampk_exec_step(m, cur_pos, chunk, is_last);
+#else
         int rc = ampk_exec_step(m, cur_pos, chunk, is_last);
+#endif
         if (rc != AMPK_OK) return rc;
         cur_pos += chunk;
         done += chunk;
@@ -464,6 +473,22 @@ static int sample_fenv_body(void *p) {
     sample_fenv_ctx *c = (sample_fenv_ctx *)p;
     ampk_model *m = c->m;
     uint32_t vocab = ampk_meta32(&m->pi, AMPK_M_VOCAB);
+#if !defined(__wasm__)
+    if (m->metal_active && m->metal_sample_argmax) {
+        if (!ampk_validate_sampling_params(c->s, vocab)) {
+            return ampk_set_err(c->e, AMPK_ERR_ARG, "invalid sampling arguments");
+        }
+        if (c->s->temperature == 0.0 && c->s->repetition_penalty == 1.0 &&
+            m->role_ptr[AMPK_ROLE_LOGIT_MASK] == NULL) {
+            int rc = m->metal_sample_argmax(m, c->out_token);
+            if (rc != AMPK_OK) {
+                return ampk_set_err(c->e, rc, rc == AMPK_ERR_BACKEND ? "Metal argmax command buffer failed"
+                                                                     : "Metal argmax failed");
+            }
+            return AMPK_OK;
+        }
+    }
+#endif
     const float *logits = (const float *)(const void *)m->role_ptr[AMPK_ROLE_LOGITS_OUT];
     const uint8_t *mask = m->role_ptr[AMPK_ROLE_LOGIT_MASK];
     const int32_t *hist = (const int32_t *)(const void *)m->role_ptr[AMPK_ROLE_TOKEN_HISTORY];

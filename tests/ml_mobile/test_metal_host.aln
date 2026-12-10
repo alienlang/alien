@@ -1,0 +1,369 @@
+#!/usr/bin/env alien-run
+;;; tests/ml_mobile/test_metal_host.aln -- Wave 4 Track 4B Metal host eligibility, envelope,
+;;; Step 4/9/10 admission/fallback, maxBufferLength, footprint retry and command-buffer error
+;;; test suite (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 6.3, 7.3, 7.4 and 8.4).
+;;; Usage: test_metal_host.aln [--fast|--full] SCRATCH_DIR
+
+(import sh :as sh)
+(import str :as s)
+(import san_probe :as sp)
+(import ml_mobile.ampk_defs :as ad)
+(import ml_mobile.ampk_format :as af)
+(import ml_mobile.ref_layout :as rl)
+(import ml_mobile.ref_numerics :as rn)
+(import ml_mobile.tok_unicode :as tu)
+(import mlm_test_common :as tc)
+
+;; Suite inputs table audited by tools/scripts/check-test-hygiene.aln.
+(def- suite-inputs () -> (list (pair str (list str)))
+  (list (cons "harness" (list "tests/ml_mobile/metal_host_test.c"))))
+
+;; Lookup single input file by group name.
+(def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
+
+;; Deterministic 32-bit LCG step for synthetic weight generation.
+(def- lcg ((st i64)) -> i64 (fxand (fx+ (fx* st 1664525) 1013904223) 4294967295))
+
+;; Emit n constant binary32 values.
+(def- const-f32-bytes ((n i64) (val f64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat (reverse acc)) (const-f32-bytes (fx- n 1) val (cons (ad/le32 (rn/f32-bits val)) acc))))
+
+;; Emit n pseudo-random binary16 values.
+(def- gen-f16-bytes ((n i64) (scale f64) (st i64) (acc (list str))) -> (pair str i64)
+  (if (fx<= n 0)
+    (cons (bytes-concat (reverse acc)) st)
+    (let* ((s1 (lcg st))
+           (v (f64* (f64 (fx- (fxand (fxshr s1 16) 255) 128)) scale))
+           (h (rn/f32-to-f16-bits v)))
+      (gen-f16-bytes (fx- n 1) scale s1 (cons (ad/le16 h) acc)))))
+
+;; Emit n pseudo-random binary32 values.
+(def- gen-f32-bytes ((n i64) (scale f64) (st i64) (acc (list str))) -> (pair str i64)
+  (if (fx<= n 0)
+    (cons (bytes-concat (reverse acc)) st)
+    (let* ((s1 (lcg st))
+           (v (f64* (f64 (fx- (fxand (fxshr s1 16) 255) 128)) scale)))
+      (gen-f32-bytes (fx- n 1) scale s1 (cons (ad/le32 (rn/f32-bits v)) acc)))))
+
+;; Emit k pseudo-random quant payload bytes.
+(def- gen-q-bytes ((k i64) (st i64) (acc (list str))) -> (pair str i64)
+  (if (fx<= k 0)
+    (cons (bytes-concat (reverse acc)) st)
+    (let ((s1 (lcg st)))
+      (gen-q-bytes (fx- k 1) s1 (cons (bytes-byte (fxand (fxshr s1 24) 255)) acc)))))
+
+;; Emit n Q8_0 blocks (34 B each).
+(def- gen-q8-blocks ((nblk i64) (st i64) (acc (list str))) -> (pair str i64)
+  (if (fx<= nblk 0)
+    (cons (bytes-concat (reverse acc)) st)
+    (let* ((s1 (lcg st))
+           (sc (f64* (f64 (fx+ (fxand (fxshr s1 16) 15) 1)) 0.002))
+           (h (rn/f32-to-f16-bits sc))
+           (qres (gen-q-bytes 32 s1 nil)))
+      (gen-q8-blocks (fx- nblk 1) (cdr qres) (cons (cat (ad/le16 h) (car qres)) acc)))))
+
+;; Emit n Q4_0 blocks (18 B each).
+(def- gen-q4-blocks ((nblk i64) (st i64) (acc (list str))) -> (pair str i64)
+  (if (fx<= nblk 0)
+    (cons (bytes-concat (reverse acc)) st)
+    (let* ((s1 (lcg st))
+           (sc (f64* (f64 (fx+ (fxand (fxshr s1 16) 15) 1)) 0.015))
+           (h (rn/f32-to-f16-bits sc))
+           (qres (gen-q-bytes 16 s1 nil)))
+      (gen-q4-blocks (fx- nblk 1) (cdr qres) (cons (cat (ad/le16 h) (car qres)) acc)))))
+
+;; Index f64 list element i.
+(def- nth-f64 ((xs (list f64)) (i i64)) -> f64
+  (if (fx<= i 0) (car xs) (nth-f64 (cdr xs) (fx- i 1))))
+
+;; Fill RoPE cos or sin table bytes.
+(def- rope-loop ((tmax i64) (half i64) (r i64) (c i64) (vals (list f64)) (acc (list str))) -> str
+  (cond
+    ((fx>= r tmax) (bytes-concat (reverse acc)))
+    ((fx>= c half) (rope-loop tmax half (fx+ r 1) 0 vals acc))
+    (t (let ((v (nth-f64 vals (fxand (fx+ r c) 7))))
+         (rope-loop tmax half r (fx+ c 1) vals (cons (ad/le32 (rn/f32-bits v)) acc))))))
+
+;; Build deterministic RoPE cos/sin tables.
+(def- build-rope-tables ((tmax i64) (half i64)) -> (pair str str)
+  (let ((c-vals (list 1.0 0.8 0.6 0.0 -0.6 -0.8 -1.0 -0.6))
+        (s-vals (list 0.0 0.6 0.8 1.0 0.8 0.6 0.0 -0.8)))
+    (cons (rope-loop tmax half 0 0 c-vals nil) (rope-loop tmax half 0 0 s-vals nil))))
+
+;; Build token table entries for byte tokens 0..255.
+(def- tok-tab-loop ((i i64) (acc (list str))) -> str
+  (if (fx>= i 256)
+    (bytes-concat (reverse acc))
+    (tok-tab-loop (fx+ i 1) (cons (cat (ad/le32 i) (cat (ad/le32 1) (ad/le32 0))) acc))))
+
+;; Build token blob bytes 0..255.
+(def- tok-blob-loop ((i i64) (acc (list str))) -> str
+  (if (fx>= i 256) (bytes-concat (reverse acc)) (tok-blob-loop (fx+ i 1) (cons (bytes-byte i) acc))))
+
+;; Build valid 256-byte Llama TOKENIZER section.
+(def- build-byte-tokenizer () -> str
+  (let* ((nr (tu/unicode-range-count))
+         (rb (tu/unicode-ranges-bytes))
+         (hdr (bytes-concat (list (ad/le32 1) (ad/le32 256) (ad/le32 0) (ad/le32 nr)
+                                  (ad/le32 256) (ad/le32 0) (ad/le32 0) (ad/le32 0)))))
+    (cat hdr (cat (tok-tab-loop 0 nil) (cat rb (tok-blob-loop 0 nil))))))
+
+;; Tensor view helper (bit 31 set).
+(def- tview ((tid i64) (stride i64) (rb i64) (rows i64)) -> af/AmpkView
+  (af/make-ampkview (fxor tid 2147483648) 0 0 stride rb rows))
+
+;; Buffer view helper (row-mode n at offset 0).
+(def- bview ((bid i64) (rb i64)) -> af/AmpkView
+  (af/make-ampkview bid 1 0 rb rb 0))
+
+;; Build a fully Metal-eligible 1-layer quantized text package (all MATMUL/LOGITS Q4_0/Q8_0).
+(def- build-metal-q-pkg () -> str
+  (let* ((emb-p (gen-q8-blocks 256 101 nil))
+         (norm1 (const-f32-bytes 32 1.0 nil))
+         (wq0 (gen-q4-blocks 128 (cdr emb-p) nil))
+         (wq1 (rl/pack-layout1-q4-0 (car wq0) 128 1))
+         (wk0 (gen-q8-blocks 64 (cdr wq0) nil))
+         (wk1 (rl/pack-layout1-q8-0 (car wk0) 64 1))
+         (wv0 (gen-q4-blocks 64 (cdr wk0) nil))
+         (qnorm (const-f32-bytes 32 1.0 nil))
+         (knorm (const-f32-bytes 32 1.0 nil))
+         (rope (build-rope-tables 80 16))
+         (wo0 (gen-q8-blocks 128 (cdr wv0) nil))
+         (wo1 (rl/pack-layout1-q8-0 (car wo0) 32 4))
+         (norm2 (const-f32-bytes 32 1.0 nil))
+         (wgu (gen-q4-blocks 128 (cdr wo0) nil))
+         (wd0 (gen-q4-blocks 64 (cdr wgu) nil))
+         (wd1 (rl/pack-layout1-q4-0 (car wd0) 32 2))
+         (normf (const-f32-bytes 32 1.0 nil))
+         (wlog (gen-q8-blocks 256 (cdr wd0) nil))
+         (tspecs
+          (list (af/make-ampktensor 8 0 (list 32 256) 0 (car emb-p) "")
+                (af/make-ampktensor 0 0 (list 32) 0 norm1 "")
+                (af/make-ampktensor 2 1 (list 32 128) 0 (car wq1) (cdr wq1))
+                (af/make-ampktensor 8 1 (list 32 64) 0 (car wk1) (cdr wk1))
+                (af/make-ampktensor 2 0 (list 32 64) 0 (car wv0) "")
+                (af/make-ampktensor 0 0 (list 32) 0 qnorm "")
+                (af/make-ampktensor 0 0 (list 32) 0 knorm "")
+                (af/make-ampktensor 0 0 (list 16 80) 0 (car rope) "")
+                (af/make-ampktensor 0 0 (list 16 80) 0 (cdr rope) "")
+                (af/make-ampktensor 8 1 (list 128 32) 0 (car wo1) (cdr wo1))
+                (af/make-ampktensor 0 0 (list 32) 0 norm2 "")
+                (af/make-ampktensor 2 0 (list 32 128) 0 (car wgu) "")
+                (af/make-ampktensor 2 1 (list 64 32) 0 (car wd1) (cdr wd1))
+                (af/make-ampktensor 0 0 (list 32) 0 normf "")
+                (af/make-ampktensor 8 0 (list 32 256) 0 (car wlog) "")))
+         (bufs
+          (list (af/make-ampkbuffer t 0 32 6) (af/make-ampkbuffer t 64 1024 6)
+                (af/make-ampkbuffer t 1088 320 6) (af/make-ampkbuffer t 1408 3104 6)
+                (af/make-ampkbuffer t 4544 1572864 6) (af/make-ampkbuffer nil 1577408 1024 6)
+                (af/make-ampkbuffer nil 1578432 320 6) (af/make-ampkbuffer nil 1578752 4096 6)
+                (af/make-ampkbuffer nil 1582848 2048 6) (af/make-ampkbuffer nil 1584896 2048 6)
+                (af/make-ampkbuffer nil 1586944 1152 6) (af/make-ampkbuffer nil 1588096 1024 6)
+                (af/make-ampkbuffer nil 1589120 4096 6) (af/make-ampkbuffer nil 1593216 576 6)))
+         (roles (list (af/make-ampkrole 1 0) (af/make-ampkrole 4 1) (af/make-ampkrole 7 2)
+                      (af/make-ampkrole 11 3) (af/make-ampkrole 12 4)))
+         (views
+          (list (tview 0 34 34 256) (tview 1 128 128 1) (tview 2 0 0 128) (tview 3 0 0 64)
+                (tview 4 18 18 64) (tview 5 128 128 1) (tview 6 128 128 1) (tview 7 64 64 80)
+                (tview 8 64 64 80) (tview 9 0 0 32) (tview 10 128 128 1) (tview 11 18 18 128)
+                (tview 12 0 0 32) (tview 13 128 128 1) (tview 14 34 34 256)
+                (bview 0 4) (bview 5 128) (bview 6 36) (bview 7 512) (bview 8 256)
+                (bview 9 256) (bview 10 144) (bview 11 128) (bview 12 512) (bview 13 72)))
+         (eps-bits (rn/f32-bits 1.0e-5))
+         (sc-bits (rn/f32-bits 0.17677669529663687))
+         (ops
+          (list (af/make-ampkop 1 0 (list 0 15 16) nil 0 0)
+                (af/make-ampkop 2 1 (list 16 1 17) (list 32) eps-bits 0)
+                (af/make-ampkop 6 0 (list 2 17 18) nil 0 0)
+                (af/make-ampkop 6 0 (list 3 17 19) nil 0 0)
+                (af/make-ampkop 6 0 (list 4 17 20) nil 0 0)
+                (af/make-ampkop 4 0 (list 18 5) (list 4) eps-bits 0)
+                (af/make-ampkop 4 0 (list 19 6) (list 2) eps-bits 0)
+                (af/make-ampkop 18 0 (list 18 7 8) (list 4 1) 0 0)
+                (af/make-ampkop 19 8 (list 19 20 7 8) (list 0) 0 0)
+                (af/make-ampkop 20 0 (list 18 18) (list 0 0) sc-bits 0)
+                (af/make-ampkop 5 1 (list 18 21) (list 128) 0 0)
+                (af/make-ampkop 6 0 (list 9 21 22) nil 0 0)
+                (af/make-ampkop 7 0 (list 16 22 16) (list 32) 0 0)
+                (af/make-ampkop 2 1 (list 16 10 17) (list 32) eps-bits 0)
+                (af/make-ampkop 6 0 (list 11 17 23) nil 0 0)
+                (af/make-ampkop 10 1 (list 23 24) (list 64) 0 0)
+                (af/make-ampkop 6 0 (list 12 24 22) nil 0 0)
+                (af/make-ampkop 7 0 (list 16 22 16) (list 32) 0 0)
+                (af/make-ampkop 2 0 (list 16 13 16) (list 32) eps-bits 0)
+                (af/make-ampkop 21 0 (list 16 14) nil 0 0)))
+         (plan (af/plan-section (list (af/make-ampkprogram 1 0 (len ops))) views ops))
+         (mp (af/memplan-section 1593792 bufs roles))
+         (meta (af/meta-section
+                 (list (cons 0 1) (cons 4 1) (cons 16 (len bufs)) (cons 20 (len roles))
+                       (cons 24 1) (cons 28 (len ops)) (cons 32 (len views))
+                       (cons 36 1) (cons 44 32) (cons 48 64) (cons 52 4) (cons 56 2) (cons 60 32)
+                       (cons 64 256) (cons 68 80) (cons 72 8) (cons 76 1) (cons 80 1)
+                       (cons 84 (rn/f32-bits 500000.0)) (cons 172 8) (cons 176 eps-bits))
+                 1593792 ""))
+         (pkg (af/pack-ampk-full (af/make-ampkspec "test-metal-q" meta tspecs plan mp (build-byte-tokenizer) nil))))
+    (if (car pkg) (cdr pkg) (error (cat "failed to pack metal_q: " (cdr pkg))))))
+
+;; Build a valid text package with an F16 MATMUL weight (must be rejected by Metal dtype check).
+(def- build-f16mat-pkg () -> str
+  (let* ((emb (gen-q8-blocks 256 202 nil))
+         (wp (gen-f16-bytes 1024 0.01 (cdr emb) nil))
+         (wlog (gen-q8-blocks 256 (cdr wp) nil))
+         (tspecs (list (af/make-ampktensor 8 0 (list 32 256) 0 (car emb) "")
+                       (af/make-ampktensor 1 0 (list 32 32) 0 (car wp) "")
+                       (af/make-ampktensor 8 0 (list 32 256) 0 (car wlog) "")))
+         (bufs (list (af/make-ampkbuffer t 0 32 6) (af/make-ampkbuffer t 64 1024 6)
+                     (af/make-ampkbuffer t 1088 64 6) (af/make-ampkbuffer t 1152 3104 6)
+                     (af/make-ampkbuffer nil 4288 1024 6) (af/make-ampkbuffer nil 5312 1024 6)
+                     (af/make-ampkbuffer nil 6336 1024 6)))
+         (roles (list (af/make-ampkrole 1 0) (af/make-ampkrole 4 1) (af/make-ampkrole 7 2) (af/make-ampkrole 11 3)))
+         (views (list (tview 0 34 34 256) (tview 1 64 64 32) (tview 2 34 34 256)
+                      (bview 0 4) (bview 4 128) (bview 5 128) (bview 6 128)))
+         (ops (list (af/make-ampkop 1 0 (list 0 3 4) nil 0 0)
+                    (af/make-ampkop 6 0 (list 1 4 5) nil 0 0)
+                    (af/make-ampkop 19 0 (list 5 5) (list 0) 0 0)
+                    (af/make-ampkop 20 0 (list 5 6) (list 0 0) (rn/f32-bits 0.17677669529663687) 0)
+                    (af/make-ampkop 21 0 (list 6 2) nil 0 0)))
+         (plan (af/plan-section (list (af/make-ampkprogram 1 0 5)) views ops))
+         (mp (af/memplan-section 7360 bufs roles))
+         (meta (af/meta-section
+                 (list (cons 0 1) (cons 4 1) (cons 16 7) (cons 20 4) (cons 24 1) (cons 28 5) (cons 32 7)
+                       (cons 36 1) (cons 44 32) (cons 48 64) (cons 52 1) (cons 56 1) (cons 60 32)
+                       (cons 64 256) (cons 68 16) (cons 72 8) (cons 76 1) (cons 80 1)
+                       (cons 84 (rn/f32-bits 500000.0)) (cons 172 4) (cons 176 (rn/f32-bits 1.0e-5)))
+                 7360 ""))
+         (pkg (af/pack-ampk-full (af/make-ampkspec "test-metal-f16m" meta tspecs plan mp "" nil))))
+    (if (car pkg) (cdr pkg) (error (cat "failed to pack f16mat: " (cdr pkg))))))
+
+;; Build a valid text package with an F32 LOGITS weight (must be rejected by Metal dtype check).
+(def- build-f32log-pkg () -> str
+  (let* ((emb (gen-q8-blocks 256 303 nil))
+         (wlog (gen-f32-bytes (fx* 256 32) 0.01 (cdr emb) nil))
+         (tspecs (list (af/make-ampktensor 8 0 (list 32 256) 0 (car emb) "")
+                       (af/make-ampktensor 0 0 (list 32 256) 0 (car wlog) "")))
+         (bufs (list (af/make-ampkbuffer t 0 32 6) (af/make-ampkbuffer t 64 1024 6)
+                     (af/make-ampkbuffer t 1088 64 6) (af/make-ampkbuffer t 1152 3104 6)
+                     (af/make-ampkbuffer nil 4288 1024 6) (af/make-ampkbuffer nil 5312 1024 6)))
+         (roles (list (af/make-ampkrole 1 0) (af/make-ampkrole 4 1) (af/make-ampkrole 7 2) (af/make-ampkrole 11 3)))
+         (views (list (tview 0 34 34 256) (tview 1 128 128 256)
+                      (bview 0 4) (bview 4 128) (bview 5 128)))
+         (ops (list (af/make-ampkop 1 0 (list 0 2 3) nil 0 0)
+                    (af/make-ampkop 19 0 (list 3 3) (list 0) 0 0)
+                    (af/make-ampkop 20 0 (list 3 4) (list 0 0) (rn/f32-bits 0.17677669529663687) 0)
+                    (af/make-ampkop 21 0 (list 4 1) nil 0 0)))
+         (plan (af/plan-section (list (af/make-ampkprogram 1 0 4)) views ops))
+         (mp (af/memplan-section 6336 bufs roles))
+         (meta (af/meta-section
+                 (list (cons 0 1) (cons 4 1) (cons 16 6) (cons 20 4) (cons 24 1) (cons 28 4) (cons 32 5)
+                       (cons 36 1) (cons 44 32) (cons 48 64) (cons 52 1) (cons 56 1) (cons 60 32)
+                       (cons 64 256) (cons 68 16) (cons 72 8) (cons 76 1) (cons 80 1)
+                       (cons 84 (rn/f32-bits 500000.0)) (cons 172 4) (cons 176 (rn/f32-bits 1.0e-5)))
+                 6336 ""))
+         (pkg (af/pack-ampk-full (af/make-ampkspec "test-metal-f32l" meta tspecs plan mp "" nil))))
+    (if (car pkg) (cdr pkg) (error (cat "failed to pack f32log: " (cdr pkg))))))
+
+;; Runtime C sources linked with metal_host_test.c.
+(def- runtime-c-units () -> (list str)
+  (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c"
+        "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
+        "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_validate.c"
+        "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
+        "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_sample.c"
+        "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c"
+        "ext/ml_mobile/ampk_open.c" "ext/ml_mobile/ampk_metal_meta.c"))
+
+;; Compile and run metal_host_test with one compiler/flag configuration; returns fails + skip marks.
+(def- build-and-run ((cc str) (label str) (opt str) (extra (list str)) (dir str) (tag str)
+                     (pq str) (pf16 str) (pf32 str)) -> i64 (!io !fs-ro !exec)
+  (let* ((h (tc/host-os-arch))
+         (is-mac (equal (car h) "Darwin"))
+         (base (append (tc/base-flags) (cons opt (append (tc/host-isa nil) extra))))
+         (fenv-o (cat dir (cat "/fenv_" (cat tag ".o"))))
+         (dp-o (cat dir (cat "/dp_" (cat tag ".o"))))
+         (i8-o (cat dir (cat "/i8_" (cat tag ".o"))))
+         (ap-o (cat dir (cat "/ap_" (cat tag ".o"))))
+         (mt-o (cat dir (cat "/mt_" (cat tag ".o"))))
+         (bin (cat dir (cat "/mtl_" tag)))
+         (c1 (sh/exec-cmd (cons cc (append base (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c" "-o" fenv-o))) ""))
+         (c2 (if (fx= (at c1 0) 0)
+               (sh/exec-cmd (cons cc (append (tc/base-flags) (cons opt (append (tc/host-isa-feat "dotprod") (append extra
+                                             (list "-c" "ext/ml_mobile/ampk_tier_dotprod.c" "-o" dp-o)))))) "")
+               c1))
+         (c3 (if (fx= (at c2 0) 0)
+               (sh/exec-cmd (cons cc (append (tc/base-flags) (cons opt (append (tc/host-isa-feat "i8mm") (append extra
+                                             (list "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8-o)))))) "")
+               c2))
+         (c4 (if (and is-mac (fx= (at c3 0) 0))
+               (sh/exec-cmd (cons cc (append extra (list opt "-fno-objc-arc" "-fobjc-abi-version=2" "-Wall" "-Wextra" "-Werror"
+                                                         "-c" "ext/ml_mobile/ampk_apple.m" "-o" ap-o))) "")
+               c3))
+         (c5 (if (and is-mac (fx= (at c4 0) 0))
+               (sh/exec-cmd (cons cc (append extra (list opt "-ffp-contract=off" "-fno-fast-math" "-fno-objc-arc"
+                                                         "-fobjc-abi-version=2" "-Iext/ml_mobile" "-Wall" "-Wextra" "-Werror"
+                                                         "-c" "ext/ml_mobile/ampk_metal.m" "-o" mt-o))) "")
+               c4))
+         (mac-objs (if is-mac (list ap-o mt-o "-framework" "Foundation" "-framework" "Metal") nil))
+         (srcs (append (runtime-c-units) (list (input-of "harness"))))
+         (c6 (if (fx= (at c5 0) 0)
+               (sh/exec-cmd (cons cc (append base (append srcs (append (list dp-o i8-o fenv-o "-pthread")
+                                                                       (append mac-objs (list "-o" bin)))))) "")
+               c5)))
+    (if (not (fx= (at c6 0) 0))
+      (progn (print-err (cat "[FAIL] " (cat label (cat " build: " (at c6 2))))) 1)
+      (let ((r (sh/exec-cmd (list bin pq pf16 pf32) "")))
+        (if (fx= (at r 0) 0)
+          (progn (print (cat "[PASS] " (cat label (cat ": " (s/trim (at r 1)))))) 0)
+          (progn (print-err (cat "[FAIL] " (cat label (cat ": " (cat (at r 1) (at r 2)))))) 1))))))
+
+;; Parse CLI args: [--fast|--full] SCRATCH_DIR -> #(ok tier scratch).
+(def- parse-args ((args (list str)) (tier str) (scratch (? str))) -> (vec any)
+  (cond
+    ((null args) (vec (not (null scratch)) tier scratch))
+    ((or (equal (car args) "--fast") (equal (car args) "--full")) (parse-args (cdr args) (car args) scratch))
+    ((or (s/starts-with (car args) "-") (not (null scratch))) (vec nil tier scratch))
+    (t (parse-args (cdr args) tier (car args)))))
+
+;; Entry point: generate fixtures and run Clang, GCC, trapping UBSan and ASan+UBSan metal host tests.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let ((p (parse-args (cdr (sys-argv)) "--fast" nil)))
+    (if (not (at p 0))
+      (progn (print-err "usage: test_metal_host.aln [--fast|--full] SCRATCH_DIR") 2)
+      (let* ((dir (at p 2))
+             (_ (sh/mkdir-p dir))
+             (pq (cat dir "/metal_q.ampk"))
+             (pf16 (cat dir "/metal_f16mat.ampk"))
+             (pf32 (cat dir "/metal_f32log.ampk"))
+             (_ (write-file pq (build-metal-q-pkg)))
+             (_ (write-file pf16 (build-f16mat-pkg)))
+             (_ (write-file pf32 (build-f32log-pkg)))
+             (cl (sh/sys-which "clang"))
+             (gc (sh/sys-which "gcc"))
+             (is-mac (equal (car (tc/host-os-arch)) "Darwin"))
+             (san (sp/probe-sanitizer-cc 'asan-ubsan nil))
+             (r1 (if (null cl)
+                   (tc/skip "metal host clang: clang not found")
+                   (build-and-run cl "metal host clang" "-O2" nil dir "clang" pq pf16 pf32)))
+             (r2 (cond
+                   (is-mac (tc/skip "metal host gcc: gcc on Darwin is clang"))
+                   ((null gc) (tc/skip "metal host gcc: gcc not found"))
+                   (t (build-and-run gc "metal host gcc" "-O2" nil dir "gcc" pq pf16 pf32))))
+             (r3 (if (null cl)
+                   (tc/skip "metal host trapping ubsan: clang not found")
+                   (build-and-run cl "metal host trapping ubsan" "-O1"
+                                  (list "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined")
+                                  dir "ubsan" pq pf16 pf32)))
+             (r4 (if (not (eq (car san) 'ok))
+                   (tc/skip (cat "metal host asan+ubsan: " (str (cdr san))))
+                   (build-and-run (cdr san) "metal host asan+ubsan" "-O1"
+                                  (list "-g" "-fsanitize=address,undefined" "-fno-omit-frame-pointer"
+                                        "-fno-sanitize-recover=all")
+                                  dir "asan" pq pf16 pf32)))
+             (tot (fx+ (fx+ r1 r2) (fx+ r3 r4)))
+             (fails (tc/fails-of tot))
+             (skips (tc/skips-of tot)))
+        (cond
+          ((fx> fails 0)
+           (print-err (cat "[FAIL] metal host: " (cat (str fails) " failure(s)"))) 1)
+          ((fx> skips 0)
+           (print (cat "[PASS-WITH-SKIPS] metal host: all executed builds passed (" (cat (str skips) " skipped)"))) 0)
+          (t (print "[PASS] metal host: clang, gcc, trapping ubsan and asan+ubsan all passed") 0))))))
