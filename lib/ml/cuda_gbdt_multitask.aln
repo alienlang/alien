@@ -14,8 +14,8 @@
 ;;;   6. gbdt_mt_infer_u8: single-traversal multi-task inference reading X_bin ONCE per (row, tree)
 ;;;      for all T tasks simultaneously (T-way traversal speedup).
 ;;;
-;;; 100% pure (--caps none, zero !dyn, zero bra.uni, 0 stack / 0 spills across sm_80..sm_100,
-;;; fail-closed 64-bit slice-length CUDA 719 traps, NON_ASCII=0).
+;;; 100% pure (--caps none, zero !dyn, zero bra.uni, 0 stack / 0 spills across sm_80..sm_120,
+;;; fail-closed 64-bit slice-length / non-NULL / grid / index CUDA 719 traps, NON_ASCII=0).
 
 (module ml.cuda_gbdt_multitask
   (import ml.cuda_moe_route_fused :as mr)
@@ -43,33 +43,62 @@
           mtgbdt-plan-free!)
 
   (defstruct MtGbdtCfg
-    loss n-rows n-feats n-tasks n-bins depth n-tiles has-missing
-    l2-bits lr-bits scale-bits inv-scale-bits)
+    (loss sym) (n-rows i64) (n-feats i64) (n-tasks i64)
+    (n-bins i64) (depth i64) (n-tiles i64) (has-missing i64)
+    (l2-bits i64) (lr-bits i64) (scale-bits i64) (inv-scale-bits i64))
 
-  (defstruct MtGbdtKSpec name ptx threads)
-  (defstruct MtGbdtPlan lines out-regs out-names regs)
-  (defstruct MtGbdtHandle pid plan kids)
+  (defstruct MtGbdtKSpec (name str) (ptx str) (threads i64))
+  (defstruct MtGbdtPlan (lines (list str)) (out-regs (list i64)) (out-names (list str)) (regs (map str i64)))
+  (defstruct MtGbdtHandle (pid i64) (plan MtGbdtPlan) (kids (map str i64)))
 
   (def- ceil-div ((a i64) (b i64)) -> i64 (fx/ (fx+ a (fx- b 1)) b))
 
+  ;; True iff arch is a supported multi-task GBDT PTX target.
   (def mtgbdt-arch-ok-p ((arch str)) -> bool
     (or (equal arch "sm_80") (equal arch "sm_90")))
 
+  ;; Slow-path check when any of (sc, isc, l2, lr) has negative/high bits (only -0.0 is valid for l2/lr).
+  (def- float-bits-slow ((sc i64) (isc i64) (l2 i64) (lr i64)) -> bool
+    (and (fx> sc 0) (fx< sc 2139095040)
+         (fx> isc 0) (fx< isc 2139095040)
+         (or (and (fx>= l2 0) (fx< l2 2139095040)) (fx= l2 2147483648))
+         (or (and (fx>= lr 0) (fx< lr 2139095040)) (fx= lr 2147483648))))
+
+  ;; True iff MtGbdtCfg satisfies all host and device dimension, overflow, and finite-hyperparameter bounds.
   (def mtgbdt-cfg-ok-p ((c MtGbdtCfg)) -> bool
-    (let ((ls (mtgbdtcfg-loss c)) (n (mtgbdtcfg-n-rows c)) (f (mtgbdtcfg-n-feats c))
-          (t-cnt (mtgbdtcfg-n-tasks c)) (b (mtgbdtcfg-n-bins c)) (d (mtgbdtcfg-depth c))
-          (nt (mtgbdtcfg-n-tiles c)) (hm (mtgbdtcfg-has-missing c)))
+    (let ((ls (mtgbdtcfg-loss c))
+          (b (mtgbdtcfg-n-bins c)))
       (and (or (eq ls 'bce) (eq ls 'mse))
-           (fx>= n 1) (fx<= n 67108864)
-           (fx>= f 1) (fx<= f 4096)
-           (fx>= t-cnt 1) (fx<= t-cnt 16)
            (or (fx= b 32) (fx= b 64))
-           (fx>= d 1) (fx<= d 8)
-           (fx>= nt 1) (fx<= nt 256)
-           (or (fx= hm 0) (fx= hm 1)))))
+           (fx= (fxor (fxor (fxand (fx- (mtgbdtcfg-n-rows c) 1) -67108864)
+                            (fxand (fx- (mtgbdtcfg-n-feats c) 1) -4096))
+                      (fxor (fxor (fxand (fx- (mtgbdtcfg-n-tasks c) 1) -16)
+                                  (fxand (fx- (mtgbdtcfg-depth c) 1) -8))
+                            (fxor (fxand (fx- (mtgbdtcfg-n-tiles c) 1) -256)
+                                  (fxand (mtgbdtcfg-has-missing c) -2))))
+                0)
+           (let ((sc (mtgbdtcfg-scale-bits c)) (isc (mtgbdtcfg-inv-scale-bits c))
+                 (l2 (mtgbdtcfg-l2-bits c)) (lr (mtgbdtcfg-lr-bits c)))
+             (if (fx>= (fxor (fxor (fxor (fx- sc 1) (fx- 2139095039 sc))
+                                   (fxor (fx- isc 1) (fx- 2139095039 isc)))
+                             (fxor (fxor l2 (fx- 2139095039 l2))
+                                   (fxor lr (fx- 2139095039 lr))))
+                       0)
+               t
+               (float-bits-slow sc isc l2 lr))))))
+
+  ;; True iff multi-task inference dimensions satisfy all host and device bounds without u32/i64 overflow.
+  (def- infer-cfg-ok-p ((nr i64) (nf i64) (ntrees i64) (depth i64) (nt i64)) -> bool
+    (and (fx>= ntrees 0) (fx<= ntrees 65536)
+         (fx= (fxor (fxor (fxand (fx- nr 1) -67108864) (fxand (fx- nf 1) -4096))
+                    (fxor (fxand (fx- depth 1) -8) (fxand (fx- nt 1) -16)))
+              0)))
 
   (def- check-cfg! ((who str) (c MtGbdtCfg)) -> bool
     (if (mtgbdt-cfg-ok-p c) t (error (cat who ": invalid MtGbdtCfg"))))
+
+  (def- check-infer-cfg! ((who str) (nr i64) (nf i64) (ntrees i64) (depth i64) (nt i64)) -> bool
+    (if (infer-cfg-ok-p nr nf ntrees depth nt) t (error (cat who ": invalid MtGbdt infer dims"))))
 
   (def- ptx-hdr ((arch str)) -> str
     (let ((ver (if (equal arch "sm_90") "8.0" "7.5")))
@@ -81,6 +110,65 @@
   (def- join-str ((xs (list str))) -> str
     (if (null xs) "" (cat (car xs) (join-str (cdr xs)))))
 
+  ;; Emits PTX blockDim == (bx, 1, 1) checks accumulating into %p1 using scratch u32 reg r.
+  (def- ptx-guard-ntid ((r str) (bx i64)) -> (list str)
+    (list
+      (cat "mov.u32 " r ", %ntid.x") (cat "setp.ne.u32 %p1, " r ", " (str bx))
+      (cat "mov.u32 " r ", %ntid.y") (cat "setp.ne.u32 %p2, " r ", 1") "or.pred %p1, %p1, %p2"
+      (cat "mov.u32 " r ", %ntid.z") (cat "setp.ne.u32 %p2, " r ", 1") "or.pred %p1, %p1, %p2"))
+
+  ;; Emits PTX 1D gridDim checks (nctaid.y==1, nctaid.z==1, nctaid.x<=max-gx) into %p1.
+  (def- ptx-guard-grid1d ((r str) (max-gx i64)) -> (list str)
+    (list
+      (cat "mov.u32 " r ", %nctaid.y") (cat "setp.ne.u32 %p2, " r ", 1") "or.pred %p1, %p1, %p2"
+      (cat "mov.u32 " r ", %nctaid.z") (cat "setp.ne.u32 %p2, " r ", 1") "or.pred %p1, %p1, %p2"
+      (cat "mov.u32 " r ", %nctaid.x") (cat "setp.gt.u32 %p2, " r ", " (str max-gx)) "or.pred %p1, %p1, %p2"))
+
+  ;; Emits post-trap non-NULL pointer checks on u64 registers (avoids extending %p1 live range).
+  (def- ptx-guard-nonnull ((regs (list str))) -> (list str)
+    (if (null regs) nil
+      (cons (cat "setp.eq.u64 %p2, " (car regs) ", 0")
+            (cons "@%p2 trap" (ptx-guard-nonnull (cdr regs))))))
+
+  ;; Emits strictly positive finite f32 bit check (0 < r < 0x7f800000) into %p1.
+  (def- ptx-guard-f32-pos ((r str)) -> (list str)
+    (list
+      (cat "setp.eq.u32 %p2, " r ", 0") "or.pred %p1, %p1, %p2"
+      (cat "setp.ge.u32 %p2, " r ", 2139095040") "or.pred %p1, %p1, %p2"))
+
+  ;; Emits non-negative finite f32 bit check (0 <= r < 0x7f800000 or r == -0.0) into %p1.
+  (def- ptx-guard-f32-nonneg ((r str)) -> (list str)
+    (list
+      (cat "setp.ge.u32 %p2, " r ", 2139095040")
+      (cat "setp.ne.u32 %p3, " r ", 2147483648")
+      "and.pred %p2, %p2, %p3" "or.pred %p1, %p1, %p2"))
+
+  ;; Emits overflow-safe 64-bit histogram size check: fb=nf*nb, lfb=nl*fb, htot=nt*lfb <= 2^31-1, len1/len2 >= 2*htot.
+  (def- ptx-guard-htot ((r-nf str) (r-nb str) (r-nl str) (r-nt str)
+                        (r-fb str) (r-lfb str) (rd-tmp str) (rd-l1 str) (rd-l2 str)) -> (list str)
+    (list
+      (cat "mul.wide.u32 " rd-tmp ", " r-nf ", " r-nb)
+      (cat "setp.gt.u64 %p2, " rd-tmp ", 2147483647") "or.pred %p1, %p1, %p2"
+      (cat "cvt.u32.u64 " r-fb ", " rd-tmp)
+      (cat "mul.wide.u32 " rd-tmp ", " r-nl ", " r-fb)
+      (cat "setp.gt.u64 %p2, " rd-tmp ", 2147483647") "or.pred %p1, %p1, %p2"
+      (cat "cvt.u32.u64 " r-lfb ", " rd-tmp)
+      (cat "mul.wide.u32 " rd-tmp ", " r-nt ", " r-lfb)
+      (cat "setp.gt.u64 %p2, " rd-tmp ", 2147483647") "or.pred %p1, %p1, %p2"
+      (cat "shl.b64 " rd-tmp ", " rd-tmp ", 1")
+      (cat "setp.lt.u64 %p2, " rd-l1 ", " rd-tmp) "or.pred %p1, %p1, %p2"
+      (cat "setp.lt.u64 %p2, " rd-l2 ", " rd-tmp) "or.pred %p1, %p1, %p2"))
+
+  ;; Branchless exact Newton term: (den-h + l2 > 0) ? (num-g^2 / (den-h + l2)) : 0.0 (avoids 0/0 NaN).
+  (def- ptx-safe-div-sq ((num-g str) (den-h str) (l2 str) (out-s str) (tmp-d str)) -> (list str)
+    (list
+      (cat "add.f64 " tmp-d ", " den-h ", " l2)
+      (cat "setp.gt.f64 %p5, " tmp-d ", 0d0000000000000000")
+      (cat "selp.f64 " tmp-d ", " tmp-d ", 0d3FF0000000000000, %p5")
+      (cat "mul.f64 " out-s ", " num-g ", " num-g)
+      (cat "div.rn.f64 " out-s ", " out-s ", " tmp-d)
+      (cat "selp.f64 " out-s ", " out-s ", 0d0000000000000000, %p5")))
+
   (def mtgbdt-grad-hess-name ((loss sym)) -> str
     (if (eq loss 'bce) "gbdt_mt_grad_hess_bce" "gbdt_mt_grad_hess_mse"))
   (def mtgbdt-hist-name () -> str "gbdt_mt_hist_u8")
@@ -91,6 +179,7 @@
   (def mtgbdt-apply-leaves-name () -> str "gbdt_mt_apply_leaves")
   (def mtgbdt-infer-name () -> str "gbdt_mt_infer_u8")
 
+  ;; Emits PTX for multi-task BCE/MSE gradient & Hessian quantization with NaN/overflow clamping.
   (def mtgbdt-grad-hess-ptx-for ((arch str) (loss sym)) -> str
     (let* ((_a (if (mtgbdt-arch-ok-p arch) t (error "mtgbdt-grad-hess: bad arch")))
            (is-bce (eq loss 'bce))
@@ -98,14 +187,52 @@
            (math-ins
              (if is-bce
                (list
-                 "max.f32 %f3, %f0, 0fC1A00000" "min.f32 %f3, %f3, 0f41A00000"
+                 "max.NaN.f32 %f3, %f0, 0fC1A00000" "min.NaN.f32 %f3, %f3, 0f41A00000"
                  "neg.f32 %f4, %f3" "mul.f32 %f4, %f4, 0f3FB8AA3B"
                  "ex2.approx.f32 %f4, %f4" "add.f32 %f4, %f4, 0f3F800000"
                  "rcp.approx.f32 %f5, %f4"
                  "sub.f32 %f6, %f5, %f1" "mul.f32 %f6, %f6, %f2"
                  "sub.f32 %f7, 0f3F800000, %f5" "mul.f32 %f7, %f5, %f7"
-                 "max.f32 %f7, %f7, 0f358637BD" "mul.f32 %f7, %f7, %f2")
-               (list "sub.f32 %f6, %f0, %f1" "mul.f32 %f6, %f6, %f2" "mov.f32 %f7, %f2"))))
+                 "max.NaN.f32 %f7, %f7, 0f358637BD" "mul.f32 %f7, %f7, %f2")
+               (list "sub.f32 %f6, %f0, %f1" "mul.f32 %f6, %f6, %f2" "mov.f32 %f7, %f2")))
+           (prol-ins
+             (append
+               (list
+                 "ld.param.u64 %rd0, [p_f]"   "cvta.to.global.u64 %rd0, %rd0"
+                 "ld.param.u64 %rd1, [p_y]"   "cvta.to.global.u64 %rd1, %rd1"
+                 "ld.param.u64 %rd2, [p_w]"   "cvta.to.global.u64 %rd2, %rd2"
+                 "ld.param.u64 %rd3, [p_gq]"  "cvta.to.global.u64 %rd3, %rd3"
+                 "ld.param.u64 %rd4, [p_hq]"  "cvta.to.global.u64 %rd4, %rd4"
+                 "ld.param.u64 %rd5, [p_f_len]" "ld.param.u64 %rd6, [p_y_len]"
+                 "ld.param.u64 %rd7, [p_w_len]" "ld.param.u64 %rd8, [p_gq_len]"
+                 "ld.param.u64 %rd9, [p_hq_len]"
+                 "ld.param.u32 %r0, [p_nr]" "ld.param.u32 %r1, [p_nt]" "ld.param.u32 %r2, [p_sbits]")
+               (append (ptx-guard-ntid "%r3" 256)
+                 (append (ptx-guard-grid1d "%r3" 16777215)
+                   (append (ptx-guard-f32-pos "%r2")
+                     (append
+                       (list
+                         "setp.eq.u32 %p2, %r0, 0" "or.pred %p1, %p1, %p2"
+                         "setp.gt.u32 %p2, %r0, 1073741823" "or.pred %p1, %p1, %p2"
+                         "setp.eq.u32 %p2, %r1, 0" "or.pred %p1, %p1, %p2"
+                         "setp.gt.u32 %p2, %r1, 65535" "or.pred %p1, %p1, %p2"
+                         "mul.wide.u32 %rd10, %r0, %r1"
+                         "setp.lt.u64 %p2, %rd5, %rd10" "or.pred %p1, %p1, %p2"
+                         "setp.lt.u64 %p2, %rd6, %rd10" "or.pred %p1, %p1, %p2"
+                         "cvt.u64.u32 %rd11, %r0"
+                         "setp.lt.u64 %p2, %rd7, %rd11" "or.pred %p1, %p1, %p2"
+                         "setp.lt.u64 %p2, %rd8, %rd10" "or.pred %p1, %p1, %p2"
+                         "setp.lt.u64 %p2, %rd9, %rd10" "or.pred %p1, %p1, %p2"
+                         "@%p1 trap")
+                       (append (ptx-guard-nonnull (list "%rd0" "%rd1" "%rd2" "%rd3" "%rd4"))
+                         (list
+                           "mov.b32 %f8, %r2"
+                           "mov.u32 %r4, %ctaid.x" "mov.u32 %r5, %tid.x"
+                           "mad.lo.u32 %r6, %r4, 256, %r5"
+                           "setp.ge.u32 %p3, %r6, %r0" "@%p3 bra L_DONE"
+                           "cvt.u64.u32 %rd12, %r6" "shl.b64 %rd13, %rd12, 2"
+                           "add.u64 %rd14, %rd2, %rd13" "ld.global.f32 %f2, [%rd14]"
+                           "mov.u32 %r7, 0")))))))))
       (join-str (list
         (ptx-hdr arch)
         ".visible .entry " nm "(\n"
@@ -116,34 +243,7 @@
         "  .param .u64 p_hq, .param .u64 p_hq_len,\n"
         "  .param .u32 p_nr, .param .u32 p_nt, .param .u32 p_sbits)\n{\n"
         "  .reg .pred %p<4>; .reg .u32 %r<10>; .reg .s32 %s<4>; .reg .u64 %rd<16>; .reg .f32 %f<10>;\n"
-        (map-ins (list
-          "ld.param.u64 %rd0, [p_f]"   "cvta.to.global.u64 %rd0, %rd0"
-          "ld.param.u64 %rd1, [p_y]"   "cvta.to.global.u64 %rd1, %rd1"
-          "ld.param.u64 %rd2, [p_w]"   "cvta.to.global.u64 %rd2, %rd2"
-          "ld.param.u64 %rd3, [p_gq]"  "cvta.to.global.u64 %rd3, %rd3"
-          "ld.param.u64 %rd4, [p_hq]"  "cvta.to.global.u64 %rd4, %rd4"
-          "ld.param.u64 %rd5, [p_f_len]" "ld.param.u64 %rd6, [p_y_len]"
-          "ld.param.u64 %rd7, [p_w_len]" "ld.param.u64 %rd8, [p_gq_len]"
-          "ld.param.u64 %rd9, [p_hq_len]"
-          "ld.param.u32 %r0, [p_nr]" "ld.param.u32 %r1, [p_nt]" "ld.param.u32 %r2, [p_sbits]"
-          "mov.u32 %r3, %ntid.x" "setp.ne.u32 %p1, %r3, 256"
-          "setp.eq.u32 %p2, %r0, 0" "or.pred %p1, %p1, %p2"
-          "setp.eq.u32 %p2, %r1, 0" "or.pred %p1, %p1, %p2"
-          "mul.wide.u32 %rd10, %r0, %r1"
-          "setp.lt.u64 %p2, %rd5, %rd10" "or.pred %p1, %p1, %p2"
-          "setp.lt.u64 %p2, %rd6, %rd10" "or.pred %p1, %p1, %p2"
-          "cvt.u64.u32 %rd11, %r0"
-          "setp.lt.u64 %p2, %rd7, %rd11" "or.pred %p1, %p1, %p2"
-          "setp.lt.u64 %p2, %rd8, %rd10" "or.pred %p1, %p1, %p2"
-          "setp.lt.u64 %p2, %rd9, %rd10" "or.pred %p1, %p1, %p2"
-          "@%p1 trap"
-          "mov.b32 %f8, %r2"
-          "mov.u32 %r4, %ctaid.x" "mov.u32 %r5, %tid.x"
-          "mad.lo.u32 %r6, %r4, 256, %r5"
-          "setp.ge.u32 %p3, %r6, %r0" "@%p3 bra L_DONE"
-          "cvt.u64.u32 %rd12, %r6" "shl.b64 %rd13, %rd12, 2"
-          "add.u64 %rd14, %rd2, %rd13" "ld.global.f32 %f2, [%rd14]"
-          "mov.u32 %r7, 0"))
+        (map-ins prol-ins)
         "L_T:\n"
         (map-ins (append (list
           "setp.ge.u32 %p3, %r7, %r1" "@%p3 bra L_DONE"
@@ -151,15 +251,74 @@
           "add.u64 %rd15, %rd0, %rd14" "ld.global.f32 %f0, [%rd15]"
           "add.u64 %rd15, %rd1, %rd14" "ld.global.f32 %f1, [%rd15]")
           (append math-ins (list
-            "mul.f32 %f6, %f6, %f8" "mul.f32 %f7, %f7, %f8"
+            "mul.f32 %f6, %f6, %f8" "max.NaN.f32 %f6, %f6, 0fCEFF0000" "min.NaN.f32 %f6, %f6, 0f4EFF0000"
+            "mul.f32 %f7, %f7, %f8" "max.NaN.f32 %f7, %f7, 0f00000000" "min.NaN.f32 %f7, %f7, 0f4EFF0000"
+            "setp.eq.f32 %p2, %f6, %f6" "setp.eq.and.f32 %p2, %f7, %f7, %p2"
+            "selp.f32 %f6, %f6, 0f00000000, %p2" "selp.f32 %f7, %f7, 0f00000000, %p2"
             "cvt.rni.s32.f32 %s0, %f6" "cvt.rni.s32.f32 %s1, %f7"
             "add.u64 %rd15, %rd3, %rd14" "st.global.s32 [%rd15], %s0"
             "add.u64 %rd15, %rd4, %rd14" "st.global.s32 [%rd15], %s1"
             "add.u32 %r7, %r7, 1" "bra L_T"))))
         "L_DONE:\n  ret;\n}\n"))))
 
+  ;; Emits PTX for 3D-grid exact s64 multi-task histogram accumulation with full slice/grid/index traps.
   (def mtgbdt-hist-ptx-for ((arch str)) -> str
-    (let ((_a (if (mtgbdt-arch-ok-p arch) t (error "mtgbdt-hist: bad arch"))))
+    (let* ((_a (if (mtgbdt-arch-ok-p arch) t (error "mtgbdt-hist: bad arch")))
+           (prol-ins
+             (append
+               (list
+                 "ld.param.u64 %rd0, [p_xb]"  "cvta.to.global.u64 %rd0, %rd0"
+                 "ld.param.u64 %rd1, [p_lid]" "cvta.to.global.u64 %rd1, %rd1"
+                 "ld.param.u64 %rd2, [p_gq]"  "cvta.to.global.u64 %rd2, %rd2"
+                 "ld.param.u64 %rd3, [p_hq]"  "cvta.to.global.u64 %rd3, %rd3"
+                 "ld.param.u64 %rd4, [p_hg]"  "cvta.to.global.u64 %rd4, %rd4"
+                 "ld.param.u64 %rd5, [p_hh]"  "cvta.to.global.u64 %rd5, %rd5"
+                 "ld.param.u64 %rd6, [p_lid_len]" "ld.param.u64 %rd7, [p_xb_len]"
+                 "ld.param.u64 %rd8, [p_gq_len]"  "ld.param.u64 %rd9, [p_hq_len]"
+                 "ld.param.u64 %rd10, [p_hg_len]" "ld.param.u64 %rd11, [p_hh_len]"
+                 "ld.param.u32 %r0, [p_nr]" "ld.param.u32 %r1, [p_nw]"
+                 "ld.param.u32 %r2, [p_nf]" "ld.param.u32 %r3, [p_nt]"
+                 "ld.param.u32 %r4, [p_nl]" "ld.param.u32 %r5, [p_nb]"
+                 "ld.param.u32 %r6, [p_ntiles]")
+               (append (ptx-guard-ntid "%r7" 256)
+                 (append
+                   (list
+                     "mov.u32 %r7, %nctaid.x" "setp.gt.u32 %p2, %r7, %r2" "or.pred %p1, %p1, %p2"
+                     "mov.u32 %r7, %nctaid.y" "setp.gt.u32 %p2, %r7, %r6" "or.pred %p1, %p1, %p2"
+                     "mov.u32 %r7, %nctaid.z" "setp.gt.u32 %p2, %r7, %r3" "or.pred %p1, %p1, %p2"
+                     "setp.eq.u32 %p2, %r0, 0" "or.pred %p1, %p1, %p2"
+                     "setp.gt.u32 %p2, %r0, 1073741823" "or.pred %p1, %p1, %p2"
+                     "setp.gt.u32 %p2, %r1, 268435456" "or.pred %p1, %p1, %p2"
+                     "cvt.u64.u32 %rd12, %r1" "shl.b64 %rd12, %rd12, 2"
+                     "cvt.u64.u32 %rd13, %r0" "setp.lt.u64 %p2, %rd12, %rd13" "or.pred %p1, %p1, %p2"
+                     "setp.eq.u32 %p2, %r2, 0" "or.pred %p1, %p1, %p2"
+                     "setp.eq.u32 %p2, %r3, 0" "or.pred %p1, %p1, %p2"
+                     "setp.eq.u32 %p2, %r4, 0" "or.pred %p1, %p1, %p2"
+                     "setp.lt.u32 %p2, %r5, 2" "or.pred %p1, %p1, %p2"
+                     "setp.gt.u32 %p2, %r5, 64" "or.pred %p1, %p1, %p2"
+                     "setp.eq.u32 %p2, %r6, 0" "or.pred %p1, %p1, %p2"
+                     "setp.gt.u32 %p2, %r6, 1073741823" "or.pred %p1, %p1, %p2"
+                     "setp.lt.u64 %p2, %rd6, %rd13" "or.pred %p1, %p1, %p2"
+                     "mul.wide.u32 %rd12, %r2, %r1" "setp.lt.u64 %p2, %rd7, %rd12" "or.pred %p1, %p1, %p2"
+                     "mul.wide.u32 %rd12, %r3, %r0"
+                     "setp.lt.u64 %p2, %rd8, %rd12" "or.pred %p1, %p1, %p2"
+                     "setp.lt.u64 %p2, %rd9, %rd12" "or.pred %p1, %p1, %p2")
+                   (append (ptx-guard-htot "%r2" "%r5" "%r4" "%r3" "%r16" "%r17" "%rd12" "%rd10" "%rd11")
+                     (append (list "@%p1 trap")
+                       (append (ptx-guard-nonnull (list "%rd0" "%rd1" "%rd2" "%rd3" "%rd4" "%rd5"))
+                         (list
+                           "mov.u32 %r8, %ctaid.x" "mov.u32 %r9, %ctaid.y"
+                           "mov.u32 %r10, %ctaid.z" "mov.u32 %r11, %tid.x"
+                           "add.u32 %r12, %r0, %r6" "sub.u32 %r12, %r12, 1" "div.u32 %r12, %r12, %r6"
+                           "mul.wide.u32 %rd12, %r9, %r12" "cvt.u64.u32 %rd13, %r0"
+                           "setp.ge.u64 %p3, %rd12, %rd13" "@%p3 bra L_DONE"
+                           "cvt.u32.u64 %r13, %rd12" "cvt.u64.u32 %rd14, %r12"
+                           "add.u64 %rd12, %rd12, %rd14" "min.u64 %rd12, %rd12, %rd13"
+                           "cvt.u32.u64 %r14, %rd12" "add.u32 %r13, %r13, %r11"
+                           "shl.b32 %r15, %r1, 2" "mul.wide.u32 %rd8, %r8, %r15" "add.u64 %rd8, %rd0, %rd8"
+                           "mul.wide.u32 %rd9, %r10, %r0" "shl.b64 %rd9, %rd9, 2"
+                           "add.u64 %rd10, %rd2, %rd9" "add.u64 %rd11, %rd3, %rd9"
+                           "mul.lo.u32 %r18, %r10, %r17" "mad.lo.u32 %r18, %r8, %r5, %r18")))))))))
       (join-str (list
         (ptx-hdr arch)
         ".visible .entry gbdt_mt_hist_u8(\n"
@@ -171,33 +330,8 @@
         "  .param .u64 p_hh, .param .u64 p_hh_len,\n"
         "  .param .u32 p_nr, .param .u32 p_nw, .param .u32 p_nf,\n"
         "  .param .u32 p_nt, .param .u32 p_nl, .param .u32 p_nb, .param .u32 p_ntiles)\n{\n"
-        "  .reg .pred %p<4>; .reg .u32 %r<20>; .reg .s32 %s<4>; .reg .u64 %rd<20>;\n"
-        (map-ins (list
-          "ld.param.u64 %rd0, [p_xb]"  "cvta.to.global.u64 %rd0, %rd0"
-          "ld.param.u64 %rd1, [p_lid]" "cvta.to.global.u64 %rd1, %rd1"
-          "ld.param.u64 %rd2, [p_gq]"  "cvta.to.global.u64 %rd2, %rd2"
-          "ld.param.u64 %rd3, [p_hq]"  "cvta.to.global.u64 %rd3, %rd3"
-          "ld.param.u64 %rd4, [p_hg]"  "cvta.to.global.u64 %rd4, %rd4"
-          "ld.param.u64 %rd5, [p_hh]"  "cvta.to.global.u64 %rd5, %rd5"
-          "ld.param.u64 %rd6, [p_lid_len]"
-          "ld.param.u32 %r0, [p_nr]" "ld.param.u32 %r1, [p_nw]"
-          "ld.param.u32 %r2, [p_nf]" "ld.param.u32 %r3, [p_nt]"
-          "ld.param.u32 %r4, [p_nl]" "ld.param.u32 %r5, [p_nb]"
-          "ld.param.u32 %r6, [p_ntiles]"
-          "mov.u32 %r7, %ntid.x" "setp.ne.u32 %p1, %r7, 256"
-          "setp.eq.u32 %p2, %r0, 0" "or.pred %p1, %p1, %p2"
-          "cvt.u64.u32 %rd7, %r0" "setp.lt.u64 %p2, %rd6, %rd7" "or.pred %p1, %p1, %p2"
-          "@%p1 trap"
-          "mov.u32 %r8, %ctaid.x" "mov.u32 %r9, %ctaid.y"
-          "mov.u32 %r10, %ctaid.z" "mov.u32 %r11, %tid.x"
-          "add.u32 %r12, %r0, %r6" "sub.u32 %r12, %r12, 1" "div.u32 %r12, %r12, %r6"
-          "mul.lo.u32 %r13, %r9, %r12" "add.u32 %r14, %r13, %r12" "min.u32 %r14, %r14, %r0"
-          "add.u32 %r13, %r13, %r11"
-          "shl.b32 %r15, %r1, 2" "mul.wide.u32 %rd8, %r8, %r15" "add.u64 %rd8, %rd0, %rd8"
-          "mul.wide.u32 %rd9, %r10, %r0" "shl.b64 %rd9, %rd9, 2"
-          "add.u64 %rd10, %rd2, %rd9" "add.u64 %rd11, %rd3, %rd9"
-          "mul.lo.u32 %r16, %r2, %r5" "mul.lo.u32 %r17, %r4, %r16"
-          "mul.lo.u32 %r18, %r10, %r17" "mad.lo.u32 %r18, %r8, %r5, %r18"))
+        "  .reg .pred %p<4>; .reg .u32 %r<20>; .reg .s32 %s<4>; .reg .u64 %rd<22>;\n"
+        (map-ins prol-ins)
         "L_ROW:\n"
         (map-ins (list
           "setp.ge.u32 %p3, %r13, %r14" "@%p3 bra L_DONE"
@@ -205,6 +339,7 @@
           "add.u64 %rd13, %rd8, %rd12" "ld.global.u8 %r19, [%rd13]"
           "shl.b64 %rd14, %rd12, 2"
           "add.u64 %rd15, %rd1, %rd14" "ld.global.u32 %r15, [%rd15]"
+          "setp.ge.u32 %p2, %r15, %r4" "setp.ge.u32 %p3, %r19, %r5" "or.pred %p2, %p2, %p3" "@%p2 trap"
           "add.u64 %rd15, %rd10, %rd14" "ld.global.s32 %s0, [%rd15]"
           "add.u64 %rd15, %rd11, %rd14" "ld.global.s32 %s1, [%rd15]"
           "mad.lo.u32 %r15, %r15, %r16, %r18" "add.u32 %r15, %r15, %r19"
@@ -215,6 +350,87 @@
           "add.u32 %r13, %r13, 256" "bra L_ROW"))
         "L_DONE:\n  ret;\n}\n"))))
 
+  ;; Emits L_GAIN body for gbdt_mt_find_split using branchless safe divisions (0/0-free).
+  (def- find-split-gain-ins () -> (list str)
+    (append
+      (list
+        "sub.u32 %r18, %r3, 1" "shl.b32 %r19, %r18, 3"
+        "mov.u32 %r26, sm_pg" "add.u32 %r26, %r26, %r19" "ld.shared.f64 %d10, [%r26]"
+        "mov.u32 %r26, sm_ph" "add.u32 %r26, %r26, %r19" "ld.shared.f64 %d11, [%r26]"
+        "ld.shared.f64 %d12, [sm_pg]" "ld.shared.f64 %d13, [sm_ph]")
+      (append (ptx-safe-div-sq "%d10" "%d11" "%d1" "%d14" "%d15")
+        (append (list "setp.lt.u32 %p4, %r9, %r18" "@!%p4 bra L_NEXT_L"
+                      "sub.f64 %d16, %d10, %d4" "sub.f64 %d17, %d11, %d5")
+          (append (ptx-safe-div-sq "%d4" "%d5" "%d1" "%d8" "%d9")
+            (append (ptx-safe-div-sq "%d16" "%d17" "%d1" "%d18" "%d19")
+              (append
+                (list
+                  "add.f64 %d8, %d8, %d18" "sub.f64 %d8, %d8, %d14" "mul.f64 %d8, %d8, %d3"
+                  "ld.shared.f64 %d9, [%r22]" "add.f64 %d9, %d9, %d8" "st.shared.f64 [%r22], %d9"
+                  "setp.eq.u32 %p4, %r4, 1" "setp.ge.u32 %p5, %r9, 1" "and.pred %p4, %p4, %p5"
+                  "@!%p4 bra L_NEXT_L"
+                  "sub.f64 %d6, %d4, %d12" "sub.f64 %d7, %d5, %d13"
+                  "sub.f64 %d16, %d10, %d6" "sub.f64 %d17, %d11, %d7")
+                (append (ptx-safe-div-sq "%d6" "%d7" "%d1" "%d8" "%d9")
+                  (append (ptx-safe-div-sq "%d16" "%d17" "%d1" "%d18" "%d19")
+                    (list
+                      "add.f64 %d8, %d8, %d18" "sub.f64 %d8, %d8, %d14" "mul.f64 %d8, %d8, %d3"
+                      "ld.shared.f64 %d9, [%r23]" "add.f64 %d9, %d9, %d8" "st.shared.f64 [%r23], %d9"))))))))))
+
+  ;; Emits prologue + fail-closed guards for gbdt_mt_find_split.
+  (def- find-split-prol-ins () -> (list str)
+    (append
+      (list
+        "ld.param.u64 %rd0, [p_hg]" "cvta.to.global.u64 %rd0, %rd0"
+        "ld.param.u64 %rd1, [p_hh]" "cvta.to.global.u64 %rd1, %rd1"
+        "ld.param.u64 %rd2, [p_tw]" "cvta.to.global.u64 %rd2, %rd2"
+        "ld.param.u64 %rd3, [p_cm]" "cvta.to.global.u64 %rd3, %rd3"
+        "ld.param.u64 %rd4, [p_bg]" "cvta.to.global.u64 %rd4, %rd4"
+        "ld.param.u64 %rd5, [p_bb]" "cvta.to.global.u64 %rd5, %rd5"
+        "ld.param.u64 %rd6, [p_tw_len]" "ld.param.u64 %rd7, [p_bg_len]"
+        "ld.param.u64 %rd8, [p_bb_len]" "ld.param.u64 %rd9, [p_cm_len]"
+        "ld.param.u64 %rd10, [p_hg_len]" "ld.param.u64 %rd11, [p_hh_len]"
+        "ld.param.u32 %r0, [p_nf]" "ld.param.u32 %r1, [p_nt]"
+        "ld.param.u32 %r2, [p_nl]" "ld.param.u32 %r3, [p_nb]"
+        "ld.param.u32 %r4, [p_hm]" "ld.param.u32 %r5, [p_l2b]"
+        "ld.param.u32 %r6, [p_isb]")
+      (append (ptx-guard-ntid "%r7" 64)
+        (append (ptx-guard-f32-nonneg "%r5")
+          (append (ptx-guard-f32-pos "%r6")
+            (append
+              (list
+                "mov.u32 %r7, %nctaid.y" "setp.ne.u32 %p2, %r7, 1" "or.pred %p1, %p1, %p2"
+                "mov.u32 %r7, %nctaid.z" "setp.ne.u32 %p2, %r7, 1" "or.pred %p1, %p1, %p2"
+                "mov.u32 %r7, %nctaid.x" "setp.gt.u32 %p2, %r7, %r0" "or.pred %p1, %p1, %p2"
+                "setp.eq.u32 %p2, %r0, 0" "or.pred %p1, %p1, %p2"
+                "setp.eq.u32 %p2, %r1, 0" "or.pred %p1, %p1, %p2"
+                "setp.eq.u32 %p2, %r2, 0" "or.pred %p1, %p1, %p2"
+                "setp.lt.u32 %p2, %r3, 2" "or.pred %p1, %p1, %p2"
+                "setp.gt.u32 %p2, %r3, 64" "or.pred %p1, %p1, %p2"
+                "setp.gt.u32 %p2, %r4, 1" "or.pred %p1, %p1, %p2"
+                "cvt.u64.u32 %rd12, %r1" "setp.lt.u64 %p2, %rd6, %rd12" "or.pred %p1, %p1, %p2"
+                "cvt.u64.u32 %rd12, %r0" "setp.lt.u64 %p2, %rd7, %rd12" "or.pred %p1, %p1, %p2"
+                "setp.lt.u64 %p2, %rd8, %rd12" "or.pred %p1, %p1, %p2"
+                "setp.lt.u64 %p2, %rd9, %rd12" "or.pred %p1, %p1, %p2")
+              (append (ptx-guard-htot "%r0" "%r3" "%r2" "%r1" "%r12" "%r13" "%rd12" "%rd10" "%rd11")
+                (append (list "@%p1 trap")
+                  (append (ptx-guard-nonnull (list "%rd0" "%rd1" "%rd2" "%rd3" "%rd4" "%rd5"))
+                    (list
+                      "mov.u32 %r8, %ctaid.x" "mov.u32 %r9, %tid.x"
+                      "cvt.u64.u32 %rd11, %r8" "shl.b64 %rd12, %rd11, 2"
+                      "add.u64 %rd13, %rd3, %rd12" "ld.global.u32 %r10, [%rd13]"
+                      "setp.eq.u32 %p3, %r10, 0" "@%p3 bra L_MASKED"
+                      "shl.b32 %r11, %r9, 3" "mov.f64 %d0, 0d0000000000000000"
+                      "mov.u32 %r22, sm_g0" "add.u32 %r22, %r22, %r11"
+                      "mov.u32 %r23, sm_g1" "add.u32 %r23, %r23, %r11"
+                      "mov.u32 %r24, sm_pg" "add.u32 %r24, %r24, %r11"
+                      "mov.u32 %r25, sm_ph" "add.u32 %r25, %r25, %r11"
+                      "st.shared.f64 [%r22], %d0" "st.shared.f64 [%r23], %d0" "bar.sync 0"
+                      "mov.b32 %f0, %r5" "cvt.f64.f32 %d1, %f0"
+                      "mov.b32 %f1, %r6" "cvt.f64.f32 %d2, %f1"
+                      "mov.u32 %r14, 0"))))))))))
+
+  ;; Emits PTX for joint multi-task Newton split search with missing-value routing and finite-gain guards.
   (def mtgbdt-find-split-ptx-for ((arch str)) -> str
     (let ((_a (if (mtgbdt-arch-ok-p arch) t (error "mtgbdt-find-split: bad arch"))))
       (join-str (list
@@ -233,41 +449,7 @@
         "  .shared .align 8 .f64 sm_pg[64]; .shared .align 8 .f64 sm_ph[64];\n"
         "  .reg .pred %p<6>; .reg .u32 %r<28>; .reg .s64 %sd<4>; .reg .u64 %rd<18>;\n"
         "  .reg .f32 %f<6>; .reg .f64 %d<20>;\n"
-        (map-ins (list
-          "ld.param.u64 %rd0, [p_hg]" "cvta.to.global.u64 %rd0, %rd0"
-          "ld.param.u64 %rd1, [p_hh]" "cvta.to.global.u64 %rd1, %rd1"
-          "ld.param.u64 %rd2, [p_tw]" "cvta.to.global.u64 %rd2, %rd2"
-          "ld.param.u64 %rd3, [p_cm]" "cvta.to.global.u64 %rd3, %rd3"
-          "ld.param.u64 %rd4, [p_bg]" "cvta.to.global.u64 %rd4, %rd4"
-          "ld.param.u64 %rd5, [p_bb]" "cvta.to.global.u64 %rd5, %rd5"
-          "ld.param.u64 %rd6, [p_tw_len]" "ld.param.u64 %rd7, [p_bg_len]"
-          "ld.param.u64 %rd8, [p_bb_len]" "ld.param.u64 %rd9, [p_cm_len]"
-          "ld.param.u32 %r0, [p_nf]" "ld.param.u32 %r1, [p_nt]"
-          "ld.param.u32 %r2, [p_nl]" "ld.param.u32 %r3, [p_nb]"
-          "ld.param.u32 %r4, [p_hm]" "ld.param.u32 %r5, [p_l2b]"
-          "ld.param.u32 %r6, [p_isb]"
-          "mov.u32 %r7, %ntid.x" "setp.ne.u32 %p1, %r7, 64"
-          "setp.eq.u32 %p2, %r0, 0" "or.pred %p1, %p1, %p2"
-          "setp.eq.u32 %p2, %r1, 0" "or.pred %p1, %p1, %p2"
-          "cvt.u64.u32 %rd10, %r1" "setp.lt.u64 %p2, %rd6, %rd10" "or.pred %p1, %p1, %p2"
-          "cvt.u64.u32 %rd10, %r0" "setp.lt.u64 %p2, %rd7, %rd10" "or.pred %p1, %p1, %p2"
-          "setp.lt.u64 %p2, %rd8, %rd10" "or.pred %p1, %p1, %p2"
-          "setp.lt.u64 %p2, %rd9, %rd10" "or.pred %p1, %p1, %p2"
-          "@%p1 trap"
-          "mov.u32 %r8, %ctaid.x" "mov.u32 %r9, %tid.x"
-          "cvt.u64.u32 %rd11, %r8" "shl.b64 %rd12, %rd11, 2"
-          "add.u64 %rd13, %rd3, %rd12" "ld.global.u32 %r10, [%rd13]"
-          "setp.eq.u32 %p3, %r10, 0" "@%p3 bra L_MASKED"
-          "shl.b32 %r11, %r9, 3" "mov.f64 %d0, 0d0000000000000000"
-          "mov.u32 %r22, sm_g0" "add.u32 %r22, %r22, %r11"
-          "mov.u32 %r23, sm_g1" "add.u32 %r23, %r23, %r11"
-          "mov.u32 %r24, sm_pg" "add.u32 %r24, %r24, %r11"
-          "mov.u32 %r25, sm_ph" "add.u32 %r25, %r25, %r11"
-          "st.shared.f64 [%r22], %d0" "st.shared.f64 [%r23], %d0" "bar.sync 0"
-          "mov.b32 %f0, %r5" "cvt.f64.f32 %d1, %f0"
-          "mov.b32 %f1, %r6" "cvt.f64.f32 %d2, %f1"
-          "mul.lo.u32 %r12, %r0, %r3" "mul.lo.u32 %r13, %r2, %r12"
-          "mov.u32 %r14, 0"))
+        (map-ins (find-split-prol-ins))
         "L_TASK:\n"
         (map-ins (list
           "setp.ge.u32 %p3, %r14, %r1" "@%p3 bra L_REDUCE"
@@ -303,25 +485,7 @@
           "st.shared.f64 [%r24], %d4" "st.shared.f64 [%r25], %d5"
           "bar.sync 0" "shl.b32 %r17, %r17, 1" "bra L_SCAN"))
         "L_GAIN:\n"
-        (map-ins (list
-          "sub.u32 %r18, %r3, 1" "shl.b32 %r19, %r18, 3"
-          "mov.u32 %r26, sm_pg" "add.u32 %r26, %r26, %r19" "ld.shared.f64 %d10, [%r26]" "mov.u32 %r26, sm_ph" "add.u32 %r26, %r26, %r19" "ld.shared.f64 %d11, [%r26]"
-          "ld.shared.f64 %d12, [sm_pg]" "ld.shared.f64 %d13, [sm_ph]"
-          "mul.f64 %d14, %d10, %d10" "add.f64 %d15, %d11, %d1" "div.rn.f64 %d14, %d14, %d15"
-          "setp.lt.u32 %p4, %r9, %r18" "@!%p4 bra L_NEXT_L"
-          "sub.f64 %d16, %d10, %d4" "sub.f64 %d17, %d11, %d5"
-          "mul.f64 %d8, %d4, %d4" "add.f64 %d9, %d5, %d1" "div.rn.f64 %d8, %d8, %d9"
-          "mul.f64 %d18, %d16, %d16" "add.f64 %d19, %d17, %d1" "div.rn.f64 %d18, %d18, %d19"
-          "add.f64 %d8, %d8, %d18" "sub.f64 %d8, %d8, %d14" "mul.f64 %d8, %d8, %d3"
-          "ld.shared.f64 %d9, [%r22]" "add.f64 %d9, %d9, %d8" "st.shared.f64 [%r22], %d9"
-          "setp.eq.u32 %p4, %r4, 1" "setp.ge.u32 %p5, %r9, 1" "and.pred %p4, %p4, %p5"
-          "@!%p4 bra L_NEXT_L"
-          "sub.f64 %d6, %d4, %d12" "sub.f64 %d7, %d5, %d13"
-          "sub.f64 %d16, %d10, %d6" "sub.f64 %d17, %d11, %d7"
-          "mul.f64 %d8, %d6, %d6" "add.f64 %d9, %d7, %d1" "div.rn.f64 %d8, %d8, %d9"
-          "mul.f64 %d18, %d16, %d16" "add.f64 %d19, %d17, %d1" "div.rn.f64 %d18, %d18, %d19"
-          "add.f64 %d8, %d8, %d18" "sub.f64 %d8, %d8, %d14" "mul.f64 %d8, %d8, %d3"
-          "ld.shared.f64 %d9, [%r23]" "add.f64 %d9, %d9, %d8" "st.shared.f64 [%r23], %d9"))
+        (map-ins (find-split-gain-ins))
         "L_NEXT_L:\n"
         (map-ins (list "bar.sync 0" "add.u32 %r15, %r15, 1" "bra L_LEAF"))
         "L_NEXT_T:\n"
@@ -335,16 +499,18 @@
         (map-ins (list
           "setp.ge.u32 %p3, %r14, %r18" "@%p3 bra L_ST_OUT"
           "shl.b32 %r19, %r14, 3" "mov.u32 %r26, sm_g0" "add.u32 %r26, %r26, %r19" "ld.shared.f64 %d4, [%r26]"
-          "setp.gt.f64 %p4, %d4, %d0" "selp.f64 %d0, %d4, %d0, %p4" "selp.u32 %r20, %r14, %r20, %p4"
+          "setp.gt.f64 %p4, %d4, %d0" "setp.lt.f64 %p5, %d4, 0d7FF0000000000000" "and.pred %p4, %p4, %p5"
+          "selp.f64 %d0, %d4, %d0, %p4" "selp.u32 %r20, %r14, %r20, %p4"
           "setp.eq.u32 %p4, %r4, 1" "setp.ge.u32 %p5, %r14, 1" "and.pred %p4, %p4, %p5"
           "@!%p4 bra L_R0_N"
-          "mov.u32 %r26, sm_g1" "add.u32 %r26, %r26, %r19" "ld.shared.f64 %d5, [%r26]" "setp.gt.f64 %p4, %d5, %d0"
+          "mov.u32 %r26, sm_g1" "add.u32 %r26, %r26, %r19" "ld.shared.f64 %d5, [%r26]"
+          "setp.gt.f64 %p4, %d5, %d0" "setp.lt.f64 %p5, %d5, 0d7FF0000000000000" "and.pred %p4, %p4, %p5"
           "or.b32 %r21, %r14, 256" "selp.f64 %d0, %d5, %d0, %p4" "selp.u32 %r20, %r21, %r20, %p4"))
         "L_R0_N:\n"
         (map-ins (list "add.u32 %r14, %r14, 1" "bra L_R0"))
         "L_ST_OUT:\n"
         (map-ins (list
-          "cvt.rn.f32.f64 %f3, %d0"
+          "min.f64 %d0, %d0, 0d47EFFFFFE0000000" "cvt.rn.f32.f64 %f3, %d0"
           "add.u64 %rd14, %rd4, %rd12" "st.global.f32 [%rd14], %f3"
           "add.u64 %rd14, %rd5, %rd12" "st.global.u32 [%rd14], %r20" "bra L_DONE"))
         "L_MASKED:\n"
@@ -355,8 +521,52 @@
           "add.u64 %rd14, %rd5, %rd12" "st.global.u32 [%rd14], %r20"))
         "L_DONE:\n  ret;\n}\n"))))
 
+  ;; Emits PTX for missing-aware oblivious leaf advance with x_bin/feature bounds traps.
   (def mtgbdt-advance-leaf-ptx-for ((arch str)) -> str
-    (let ((_a (if (mtgbdt-arch-ok-p arch) t (error "mtgbdt-advance-leaf: bad arch"))))
+    (let* ((_a (if (mtgbdt-arch-ok-p arch) t (error "mtgbdt-advance-leaf: bad arch")))
+           (body-ins
+             (append
+               (list
+                 "ld.param.u64 %rd0, [p_xb]"  "cvta.to.global.u64 %rd0, %rd0"
+                 "ld.param.u64 %rd1, [p_lid]" "cvta.to.global.u64 %rd1, %rd1"
+                 "ld.param.u64 %rd2, [p_tf]"  "cvta.to.global.u64 %rd2, %rd2"
+                 "ld.param.u64 %rd3, [p_tb]"  "cvta.to.global.u64 %rd3, %rd3"
+                 "ld.param.u64 %rd4, [p_lid_len]" "ld.param.u64 %rd5, [p_tf_len]"
+                 "ld.param.u64 %rd6, [p_tb_len]"  "ld.param.u64 %rd14, [p_xb_len]"
+                 "ld.param.u32 %r0, [p_nr]" "ld.param.u32 %r1, [p_nw]" "ld.param.u32 %r2, [p_lvl]")
+               (append (ptx-guard-ntid "%r3" 256)
+                 (append (ptx-guard-grid1d "%r3" 16777215)
+                   (append
+                     (list
+                       "setp.eq.u32 %p2, %r0, 0" "or.pred %p1, %p1, %p2"
+                       "setp.gt.u32 %p2, %r0, 1073741823" "or.pred %p1, %p1, %p2"
+                       "setp.gt.u32 %p2, %r1, 268435456" "or.pred %p1, %p1, %p2"
+                       "cvt.u64.u32 %rd7, %r1" "shl.b64 %rd7, %rd7, 2"
+                       "cvt.u64.u32 %rd8, %r0" "setp.lt.u64 %p2, %rd7, %rd8" "or.pred %p1, %p1, %p2"
+                       "setp.lt.u64 %p2, %rd4, %rd8" "or.pred %p1, %p1, %p2"
+                       "cvt.u64.u32 %rd7, %r2"
+                       "setp.le.u64 %p2, %rd5, %rd7" "or.pred %p1, %p1, %p2"
+                       "setp.le.u64 %p2, %rd6, %rd7" "or.pred %p1, %p1, %p2"
+                       "@%p1 trap")
+                     (append (ptx-guard-nonnull (list "%rd0" "%rd1" "%rd2" "%rd3"))
+                       (list
+                         "shl.b64 %rd8, %rd7, 2"
+                         "add.u64 %rd9, %rd2, %rd8" "ld.global.u32 %r7, [%rd9]"
+                         "add.u64 %rd9, %rd3, %rd8" "ld.global.u32 %r8, [%rd9]"
+                         "mul.wide.u32 %rd10, %r7, %r1" "cvt.u64.u32 %rd11, %r1" "add.u64 %rd10, %rd10, %rd11"
+                         "setp.lt.u64 %p2, %rd14, %rd10" "@%p2 trap"
+                         "mov.u32 %r4, %ctaid.x" "mov.u32 %r5, %tid.x" "mad.lo.u32 %r6, %r4, 256, %r5"
+                         "setp.ge.u32 %p3, %r6, %r0" "@%p3 bra L_DONE"
+                         "and.b32 %r9, %r8, 255" "shr.u32 %r10, %r8, 8" "and.b32 %r10, %r10, 1"
+                         "shl.b32 %r11, %r1, 2" "mul.wide.u32 %rd10, %r7, %r11"
+                         "cvt.u64.u32 %rd11, %r6" "add.u64 %rd10, %rd10, %rd11" "add.u64 %rd10, %rd0, %rd10"
+                         "ld.global.u8 %r12, [%rd10]"
+                         "setp.gt.u32 %p3, %r12, %r9"
+                         "setp.eq.u32 %p4, %r12, 0" "setp.ne.u32 %p2, %r10, 0" "and.pred %p4, %p4, %p2"
+                         "or.pred %p3, %p3, %p4" "selp.u32 %r13, 1, 0, %p3"
+                         "shl.b64 %rd12, %rd11, 2" "add.u64 %rd13, %rd1, %rd12"
+                         "ld.global.u32 %r14, [%rd13]" "shl.b32 %r14, %r14, 1" "or.b32 %r14, %r14, %r13"
+                         "st.global.u32 [%rd13], %r14"))))))))
       (join-str (list
         (ptx-hdr arch)
         ".visible .entry gbdt_mt_advance_leaf(\n"
@@ -366,39 +576,58 @@
         "  .param .u64 p_tb, .param .u64 p_tb_len,\n"
         "  .param .u32 p_nr, .param .u32 p_nw, .param .u32 p_lvl)\n{\n"
         "  .reg .pred %p<5>; .reg .u32 %r<16>; .reg .u64 %rd<16>;\n"
-        (map-ins (list
-          "ld.param.u64 %rd0, [p_xb]"  "cvta.to.global.u64 %rd0, %rd0"
-          "ld.param.u64 %rd1, [p_lid]" "cvta.to.global.u64 %rd1, %rd1"
-          "ld.param.u64 %rd2, [p_tf]"  "cvta.to.global.u64 %rd2, %rd2"
-          "ld.param.u64 %rd3, [p_tb]"  "cvta.to.global.u64 %rd3, %rd3"
-          "ld.param.u64 %rd4, [p_lid_len]" "ld.param.u64 %rd5, [p_tf_len]" "ld.param.u64 %rd6, [p_tb_len]"
-          "ld.param.u32 %r0, [p_nr]" "ld.param.u32 %r1, [p_nw]" "ld.param.u32 %r2, [p_lvl]"
-          "mov.u32 %r3, %ntid.x" "setp.ne.u32 %p1, %r3, 256"
-          "setp.eq.u32 %p2, %r0, 0" "or.pred %p1, %p1, %p2"
-          "cvt.u64.u32 %rd7, %r0" "setp.lt.u64 %p2, %rd4, %rd7" "or.pred %p1, %p1, %p2"
-          "cvt.u64.u32 %rd7, %r2"
-          "setp.le.u64 %p2, %rd5, %rd7" "or.pred %p1, %p1, %p2"
-          "setp.le.u64 %p2, %rd6, %rd7" "or.pred %p1, %p1, %p2"
-          "@%p1 trap"
-          "mov.u32 %r4, %ctaid.x" "mov.u32 %r5, %tid.x" "mad.lo.u32 %r6, %r4, 256, %r5"
-          "setp.ge.u32 %p3, %r6, %r0" "@%p3 bra L_DONE"
-          "shl.b64 %rd8, %rd7, 2"
-          "add.u64 %rd9, %rd2, %rd8" "ld.global.u32 %r7, [%rd9]"
-          "add.u64 %rd9, %rd3, %rd8" "ld.global.u32 %r8, [%rd9]"
-          "and.b32 %r9, %r8, 255" "shr.u32 %r10, %r8, 8" "and.b32 %r10, %r10, 1"
-          "shl.b32 %r11, %r1, 2" "mul.wide.u32 %rd10, %r7, %r11"
-          "cvt.u64.u32 %rd11, %r6" "add.u64 %rd10, %rd10, %rd11" "add.u64 %rd10, %rd0, %rd10"
-          "ld.global.u8 %r12, [%rd10]"
-          "setp.gt.u32 %p3, %r12, %r9"
-          "setp.eq.u32 %p4, %r12, 0" "setp.ne.u32 %p2, %r10, 0" "and.pred %p4, %p4, %p2"
-          "or.pred %p3, %p3, %p4" "selp.u32 %r13, 1, 0, %p3"
-          "shl.b64 %rd12, %rd11, 2" "add.u64 %rd13, %rd1, %rd12"
-          "ld.global.u32 %r14, [%rd13]" "shl.b32 %r14, %r14, 1" "or.b32 %r14, %r14, %r13"
-          "st.global.u32 [%rd13], %r14"))
+        (map-ins body-ins)
         "L_DONE:\n  ret;\n}\n"))))
 
+  ;; Emits PTX for multi-task leaf (G, H) totals accumulation with full slice/leaf_id traps.
   (def mtgbdt-leaf-totals-ptx-for ((arch str)) -> str
-    (let ((_a (if (mtgbdt-arch-ok-p arch) t (error "mtgbdt-leaf-totals: bad arch"))))
+    (let* ((_a (if (mtgbdt-arch-ok-p arch) t (error "mtgbdt-leaf-totals: bad arch")))
+           (body-ins
+             (append
+               (list
+                 "ld.param.u64 %rd0, [p_lid]" "cvta.to.global.u64 %rd0, %rd0"
+                 "ld.param.u64 %rd1, [p_gq]"  "cvta.to.global.u64 %rd1, %rd1"
+                 "ld.param.u64 %rd2, [p_hq]"  "cvta.to.global.u64 %rd2, %rd2"
+                 "ld.param.u64 %rd3, [p_lg]"  "cvta.to.global.u64 %rd3, %rd3"
+                 "ld.param.u64 %rd4, [p_lh]"  "cvta.to.global.u64 %rd4, %rd4"
+                 "ld.param.u64 %rd5, [p_lid_len]" "ld.param.u64 %rd6, [p_gq_len]"
+                 "ld.param.u64 %rd7, [p_hq_len]"  "ld.param.u64 %rd8, [p_lg_len]"
+                 "ld.param.u64 %rd9, [p_lh_len]"
+                 "ld.param.u32 %r0, [p_nr]" "ld.param.u32 %r1, [p_nl]")
+               (append (ptx-guard-ntid "%r2" 256)
+                 (append
+                   (list
+                     "mov.u32 %r2, %nctaid.z" "setp.ne.u32 %p2, %r2, 1" "or.pred %p1, %p1, %p2"
+                     "mov.u32 %r2, %nctaid.x" "setp.gt.u32 %p2, %r2, 16777215" "or.pred %p1, %p1, %p2"
+                     "mov.u32 %r2, %nctaid.y" "setp.eq.u32 %p2, %r2, 0" "or.pred %p1, %p1, %p2"
+                     "setp.eq.u32 %p2, %r0, 0" "or.pred %p1, %p1, %p2"
+                     "setp.gt.u32 %p2, %r0, 1073741823" "or.pred %p1, %p1, %p2"
+                     "setp.eq.u32 %p2, %r1, 0" "or.pred %p1, %p1, %p2"
+                     "cvt.u64.u32 %rd10, %r0" "setp.lt.u64 %p2, %rd5, %rd10" "or.pred %p1, %p1, %p2"
+                     "mul.wide.u32 %rd10, %r2, %r0"
+                     "setp.lt.u64 %p2, %rd6, %rd10" "or.pred %p1, %p1, %p2"
+                     "setp.lt.u64 %p2, %rd7, %rd10" "or.pred %p1, %p1, %p2"
+                     "mul.wide.u32 %rd10, %r2, %r1"
+                     "setp.gt.u64 %p2, %rd10, 2147483647" "or.pred %p1, %p1, %p2"
+                     "shl.b64 %rd10, %rd10, 1"
+                     "setp.lt.u64 %p2, %rd8, %rd10" "or.pred %p1, %p1, %p2"
+                     "setp.lt.u64 %p2, %rd9, %rd10" "or.pred %p1, %p1, %p2"
+                     "@%p1 trap")
+                   (append (ptx-guard-nonnull (list "%rd0" "%rd1" "%rd2" "%rd3" "%rd4"))
+                     (list
+                       "mov.u32 %r3, %ctaid.x" "mov.u32 %r4, %tid.x" "mad.lo.u32 %r5, %r3, 256, %r4"
+                       "setp.ge.u32 %p3, %r5, %r0" "@%p3 bra L_DONE"
+                       "mov.u32 %r6, %ctaid.y"
+                       "cvt.u64.u32 %rd7, %r5" "shl.b64 %rd8, %rd7, 2"
+                       "add.u64 %rd9, %rd0, %rd8" "ld.global.u32 %r7, [%rd9]"
+                       "setp.ge.u32 %p2, %r7, %r1" "@%p2 trap"
+                       "mul.wide.u32 %rd10, %r6, %r0" "add.u64 %rd10, %rd10, %rd7" "shl.b64 %rd10, %rd10, 2"
+                       "add.u64 %rd11, %rd1, %rd10" "ld.global.s32 %s0, [%rd11]"
+                       "add.u64 %rd11, %rd2, %rd10" "ld.global.s32 %s1, [%rd11]"
+                       "mad.lo.u32 %r8, %r6, %r1, %r7" "cvt.u64.u32 %rd12, %r8" "shl.b64 %rd12, %rd12, 3"
+                       "cvt.s64.s32 %rd13, %s0" "cvt.s64.s32 %rd14, %s1"
+                       "add.u64 %rd15, %rd3, %rd12" "red.global.add.u64 [%rd15], %rd13"
+                       "add.u64 %rd15, %rd4, %rd12" "red.global.add.u64 [%rd15], %rd14")))))))
       (join-str (list
         (ptx-hdr arch)
         ".visible .entry gbdt_mt_leaf_totals(\n"
@@ -408,35 +637,57 @@
         "  .param .u64 p_lg, .param .u64 p_lg_len,\n"
         "  .param .u64 p_lh, .param .u64 p_lh_len,\n"
         "  .param .u32 p_nr, .param .u32 p_nl)\n{\n"
-        "  .reg .pred %p<4>; .reg .u32 %r<10>; .reg .s32 %s<4>; .reg .u64 %rd<16>;\n"
-        (map-ins (list
-          "ld.param.u64 %rd0, [p_lid]" "cvta.to.global.u64 %rd0, %rd0"
-          "ld.param.u64 %rd1, [p_gq]"  "cvta.to.global.u64 %rd1, %rd1"
-          "ld.param.u64 %rd2, [p_hq]"  "cvta.to.global.u64 %rd2, %rd2"
-          "ld.param.u64 %rd3, [p_lg]"  "cvta.to.global.u64 %rd3, %rd3"
-          "ld.param.u64 %rd4, [p_lh]"  "cvta.to.global.u64 %rd4, %rd4"
-          "ld.param.u64 %rd5, [p_lid_len]"
-          "ld.param.u32 %r0, [p_nr]" "ld.param.u32 %r1, [p_nl]"
-          "mov.u32 %r2, %ntid.x" "setp.ne.u32 %p1, %r2, 256"
-          "setp.eq.u32 %p2, %r0, 0" "or.pred %p1, %p1, %p2"
-          "cvt.u64.u32 %rd6, %r0" "setp.lt.u64 %p2, %rd5, %rd6" "or.pred %p1, %p1, %p2"
-          "@%p1 trap"
-          "mov.u32 %r3, %ctaid.x" "mov.u32 %r4, %tid.x" "mad.lo.u32 %r5, %r3, 256, %r4"
-          "setp.ge.u32 %p3, %r5, %r0" "@%p3 bra L_DONE"
-          "mov.u32 %r6, %ctaid.y"
-          "cvt.u64.u32 %rd7, %r5" "shl.b64 %rd8, %rd7, 2"
-          "add.u64 %rd9, %rd0, %rd8" "ld.global.u32 %r7, [%rd9]"
-          "mul.wide.u32 %rd10, %r6, %r0" "add.u64 %rd10, %rd10, %rd7" "shl.b64 %rd10, %rd10, 2"
-          "add.u64 %rd11, %rd1, %rd10" "ld.global.s32 %s0, [%rd11]"
-          "add.u64 %rd11, %rd2, %rd10" "ld.global.s32 %s1, [%rd11]"
-          "mad.lo.u32 %r8, %r6, %r1, %r7" "cvt.u64.u32 %rd12, %r8" "shl.b64 %rd12, %rd12, 3"
-          "cvt.s64.s32 %rd13, %s0" "cvt.s64.s32 %rd14, %s1"
-          "add.u64 %rd15, %rd3, %rd12" "red.global.add.u64 [%rd15], %rd13"
-          "add.u64 %rd15, %rd4, %rd12" "red.global.add.u64 [%rd15], %rd14"))
+        "  .reg .pred %p<4>; .reg .u32 %r<10>; .reg .s32 %s<4>; .reg .u64 %rd<18>;\n"
+        (map-ins body-ins)
         "L_DONE:\n  ret;\n}\n"))))
 
+  ;; Emits PTX for multi-task Newton vector-leaf computation with 0/0 guard and full slice traps.
   (def mtgbdt-compute-leaves-ptx-for ((arch str)) -> str
-    (let ((_a (if (mtgbdt-arch-ok-p arch) t (error "mtgbdt-compute-leaves: bad arch"))))
+    (let* ((_a (if (mtgbdt-arch-ok-p arch) t (error "mtgbdt-compute-leaves: bad arch")))
+           (body-ins
+             (append
+               (list
+                 "ld.param.u64 %rd0, [p_lg]" "cvta.to.global.u64 %rd0, %rd0"
+                 "ld.param.u64 %rd1, [p_lh]" "cvta.to.global.u64 %rd1, %rd1"
+                 "ld.param.u64 %rd2, [p_lv]" "cvta.to.global.u64 %rd2, %rd2"
+                 "ld.param.u64 %rd3, [p_lv_len]" "ld.param.u64 %rd10, [p_lg_len]" "ld.param.u64 %rd11, [p_lh_len]"
+                 "ld.param.u32 %r0, [p_tot]" "ld.param.u32 %r1, [p_l2b]"
+                 "ld.param.u32 %r2, [p_lrb]" "ld.param.u32 %r3, [p_isb]")
+               (append (ptx-guard-ntid "%r4" 256)
+                 (append (ptx-guard-grid1d "%r4" 16777215)
+                   (append (ptx-guard-f32-nonneg "%r1")
+                     (append (ptx-guard-f32-nonneg "%r2")
+                       (append (ptx-guard-f32-pos "%r3")
+                         (append
+                           (list
+                             "setp.eq.u32 %p2, %r0, 0" "or.pred %p1, %p1, %p2"
+                             "setp.gt.u32 %p2, %r0, 1073741823" "or.pred %p1, %p1, %p2"
+                             "cvt.u64.u32 %rd4, %r0"
+                             "setp.lt.u64 %p2, %rd3, %rd4" "or.pred %p1, %p1, %p2"
+                             "shl.b64 %rd4, %rd4, 1"
+                             "setp.lt.u64 %p2, %rd10, %rd4" "or.pred %p1, %p1, %p2"
+                             "setp.lt.u64 %p2, %rd11, %rd4" "or.pred %p1, %p1, %p2"
+                             "@%p1 trap")
+                           (append (ptx-guard-nonnull (list "%rd0" "%rd1" "%rd2"))
+                             (list
+                               "mov.u32 %r5, %ctaid.x" "mov.u32 %r6, %tid.x" "mad.lo.u32 %r7, %r5, 256, %r6"
+                               "setp.ge.u32 %p3, %r7, %r0" "@%p3 bra L_DONE"
+                               "cvt.u64.u32 %rd5, %r7" "shl.b64 %rd6, %rd5, 3"
+                               "add.u64 %rd7, %rd0, %rd6" "ld.global.s64 %sd0, [%rd7]"
+                               "add.u64 %rd7, %rd1, %rd6" "ld.global.s64 %sd1, [%rd7]"
+                               "mov.b32 %f0, %r1" "cvt.f64.f32 %d0, %f0"
+                               "mov.b32 %f1, %r2" "cvt.f64.f32 %d1, %f1"
+                               "mov.b32 %f2, %r3" "cvt.f64.f32 %d2, %f2"
+                               "cvt.rn.f64.s64 %d3, %sd0" "mul.f64 %d3, %d3, %d2"
+                               "cvt.rn.f64.s64 %d4, %sd1" "mul.f64 %d4, %d4, %d2"
+                               "add.f64 %d4, %d4, %d0"
+                               "setp.gt.f64 %p2, %d4, 0d0000000000000000"
+                               "selp.f64 %d4, %d4, 0d3FF0000000000000, %p2"
+                               "div.rn.f64 %d5, %d3, %d4"
+                               "neg.f64 %d5, %d5" "mul.f64 %d5, %d5, %d1"
+                               "selp.f64 %d5, %d5, 0d0000000000000000, %p2"
+                               "cvt.rn.f32.f64 %f3, %d5"
+                               "shl.b64 %rd8, %rd5, 2" "add.u64 %rd9, %rd2, %rd8" "st.global.f32 [%rd9], %f3")))))))))))
       (join-str (list
         (ptx-hdr arch)
         ".visible .entry gbdt_mt_compute_leaves(\n"
@@ -444,36 +695,44 @@
         "  .param .u64 p_lh, .param .u64 p_lh_len,\n"
         "  .param .u64 p_lv, .param .u64 p_lv_len,\n"
         "  .param .u32 p_tot, .param .u32 p_l2b, .param .u32 p_lrb, .param .u32 p_isb)\n{\n"
-        "  .reg .pred %p<4>; .reg .u32 %r<8>; .reg .s64 %sd<4>; .reg .u64 %rd<10>;\n"
+        "  .reg .pred %p<4>; .reg .u32 %r<8>; .reg .s64 %sd<4>; .reg .u64 %rd<12>;\n"
         "  .reg .f32 %f<4>; .reg .f64 %d<8>;\n"
-        (map-ins (list
-          "ld.param.u64 %rd0, [p_lg]" "cvta.to.global.u64 %rd0, %rd0"
-          "ld.param.u64 %rd1, [p_lh]" "cvta.to.global.u64 %rd1, %rd1"
-          "ld.param.u64 %rd2, [p_lv]" "cvta.to.global.u64 %rd2, %rd2"
-          "ld.param.u64 %rd3, [p_lv_len]"
-          "ld.param.u32 %r0, [p_tot]" "ld.param.u32 %r1, [p_l2b]"
-          "ld.param.u32 %r2, [p_lrb]" "ld.param.u32 %r3, [p_isb]"
-          "mov.u32 %r4, %ntid.x" "setp.ne.u32 %p1, %r4, 256"
-          "cvt.u64.u32 %rd4, %r0" "setp.lt.u64 %p2, %rd3, %rd4" "or.pred %p1, %p1, %p2"
-          "@%p1 trap"
-          "mov.u32 %r5, %ctaid.x" "mov.u32 %r6, %tid.x" "mad.lo.u32 %r7, %r5, 256, %r6"
-          "setp.ge.u32 %p3, %r7, %r0" "@%p3 bra L_DONE"
-          "cvt.u64.u32 %rd5, %r7" "shl.b64 %rd6, %rd5, 3"
-          "add.u64 %rd7, %rd0, %rd6" "ld.global.s64 %sd0, [%rd7]"
-          "add.u64 %rd7, %rd1, %rd6" "ld.global.s64 %sd1, [%rd7]"
-          "mov.b32 %f0, %r1" "cvt.f64.f32 %d0, %f0"
-          "mov.b32 %f1, %r2" "cvt.f64.f32 %d1, %f1"
-          "mov.b32 %f2, %r3" "cvt.f64.f32 %d2, %f2"
-          "cvt.rn.f64.s64 %d3, %sd0" "mul.f64 %d3, %d3, %d2"
-          "cvt.rn.f64.s64 %d4, %sd1" "mul.f64 %d4, %d4, %d2"
-          "add.f64 %d4, %d4, %d0" "div.rn.f64 %d5, %d3, %d4"
-          "neg.f64 %d5, %d5" "mul.f64 %d5, %d5, %d1"
-          "cvt.rn.f32.f64 %f3, %d5"
-          "shl.b64 %rd8, %rd5, 2" "add.u64 %rd9, %rd2, %rd8" "st.global.f32 [%rd9], %f3"))
+        (map-ins body-ins)
         "L_DONE:\n  ret;\n}\n"))))
 
+  ;; Emits PTX for applying vector-leaf weights across all T tasks with full slice/leaf_id traps.
   (def mtgbdt-apply-leaves-ptx-for ((arch str)) -> str
-    (let ((_a (if (mtgbdt-arch-ok-p arch) t (error "mtgbdt-apply-leaves: bad arch"))))
+    (let* ((_a (if (mtgbdt-arch-ok-p arch) t (error "mtgbdt-apply-leaves: bad arch")))
+           (prol-ins
+             (append
+               (list
+                 "ld.param.u64 %rd0, [p_lid]" "cvta.to.global.u64 %rd0, %rd0"
+                 "ld.param.u64 %rd1, [p_lv]"  "cvta.to.global.u64 %rd1, %rd1"
+                 "ld.param.u64 %rd2, [p_f]"   "cvta.to.global.u64 %rd2, %rd2"
+                 "ld.param.u64 %rd3, [p_lid_len]" "ld.param.u64 %rd4, [p_f_len]" "ld.param.u64 %rd13, [p_lv_len]"
+                 "ld.param.u32 %r0, [p_nr]" "ld.param.u32 %r1, [p_nt]" "ld.param.u32 %r2, [p_nl]")
+               (append (ptx-guard-ntid "%r3" 256)
+                 (append (ptx-guard-grid1d "%r3" 16777215)
+                   (append
+                     (list
+                       "setp.eq.u32 %p2, %r0, 0" "or.pred %p1, %p1, %p2"
+                       "setp.gt.u32 %p2, %r0, 1073741823" "or.pred %p1, %p1, %p2"
+                       "setp.eq.u32 %p2, %r1, 0" "or.pred %p1, %p1, %p2"
+                       "setp.eq.u32 %p2, %r2, 0" "or.pred %p1, %p1, %p2"
+                       "cvt.u64.u32 %rd5, %r0" "setp.lt.u64 %p2, %rd3, %rd5" "or.pred %p1, %p1, %p2"
+                       "mul.wide.u32 %rd5, %r0, %r1" "setp.lt.u64 %p2, %rd4, %rd5" "or.pred %p1, %p1, %p2"
+                       "mul.wide.u32 %rd5, %r1, %r2"
+                       "setp.gt.u64 %p2, %rd5, 2147483647" "or.pred %p1, %p1, %p2"
+                       "setp.lt.u64 %p2, %rd13, %rd5" "or.pred %p1, %p1, %p2"
+                       "@%p1 trap")
+                     (append (ptx-guard-nonnull (list "%rd0" "%rd1" "%rd2"))
+                       (list
+                         "mov.u32 %r4, %ctaid.x" "mov.u32 %r5, %tid.x" "mad.lo.u32 %r6, %r4, 256, %r5"
+                         "setp.ge.u32 %p3, %r6, %r0" "@%p3 bra L_DONE"
+                         "cvt.u64.u32 %rd6, %r6" "shl.b64 %rd7, %rd6, 2"
+                         "add.u64 %rd8, %rd0, %rd7" "ld.global.u32 %r7, [%rd8]"
+                         "setp.ge.u32 %p2, %r7, %r2" "@%p2 trap"
+                         "mov.u32 %r8, 0"))))))))
       (join-str (list
         (ptx-hdr arch)
         ".visible .entry gbdt_mt_apply_leaves(\n"
@@ -482,21 +741,7 @@
         "  .param .u64 p_f, .param .u64 p_f_len,\n"
         "  .param .u32 p_nr, .param .u32 p_nt, .param .u32 p_nl)\n{\n"
         "  .reg .pred %p<4>; .reg .u32 %r<10>; .reg .u64 %rd<14>; .reg .f32 %f<4>;\n"
-        (map-ins (list
-          "ld.param.u64 %rd0, [p_lid]" "cvta.to.global.u64 %rd0, %rd0"
-          "ld.param.u64 %rd1, [p_lv]"  "cvta.to.global.u64 %rd1, %rd1"
-          "ld.param.u64 %rd2, [p_f]"   "cvta.to.global.u64 %rd2, %rd2"
-          "ld.param.u64 %rd3, [p_lid_len]" "ld.param.u64 %rd4, [p_f_len]"
-          "ld.param.u32 %r0, [p_nr]" "ld.param.u32 %r1, [p_nt]" "ld.param.u32 %r2, [p_nl]"
-          "mov.u32 %r3, %ntid.x" "setp.ne.u32 %p1, %r3, 256"
-          "cvt.u64.u32 %rd5, %r0" "setp.lt.u64 %p2, %rd3, %rd5" "or.pred %p1, %p1, %p2"
-          "mul.wide.u32 %rd5, %r0, %r1" "setp.lt.u64 %p2, %rd4, %rd5" "or.pred %p1, %p1, %p2"
-          "@%p1 trap"
-          "mov.u32 %r4, %ctaid.x" "mov.u32 %r5, %tid.x" "mad.lo.u32 %r6, %r4, 256, %r5"
-          "setp.ge.u32 %p3, %r6, %r0" "@%p3 bra L_DONE"
-          "cvt.u64.u32 %rd6, %r6" "shl.b64 %rd7, %rd6, 2"
-          "add.u64 %rd8, %rd0, %rd7" "ld.global.u32 %r7, [%rd8]"
-          "mov.u32 %r8, 0"))
+        (map-ins prol-ins)
         "L_T:\n"
         (map-ins (list
           "setp.ge.u32 %p3, %r8, %r1" "@%p3 bra L_DONE"
@@ -508,6 +753,55 @@
           "add.u32 %r8, %r8, 1" "bra L_T"))
         "L_DONE:\n  ret;\n}\n"))))
 
+  ;; Emits prologue + fail-closed guards for gbdt_mt_infer_u8.
+  (def- infer-prol-ins () -> (list str)
+    (append
+      (list
+        "ld.param.u64 %rd0, [p_xb]"   "cvta.to.global.u64 %rd0, %rd0"
+        "ld.param.u64 %rd1, [p_tf]"   "cvta.to.global.u64 %rd1, %rd1"
+        "ld.param.u64 %rd2, [p_tb]"   "cvta.to.global.u64 %rd2, %rd2"
+        "ld.param.u64 %rd3, [p_lv]"   "cvta.to.global.u64 %rd3, %rd3"
+        "ld.param.u64 %rd4, [p_base]" "cvta.to.global.u64 %rd4, %rd4"
+        "ld.param.u64 %rd5, [p_out]"  "cvta.to.global.u64 %rd5, %rd5"
+        "ld.param.u64 %rd6, [p_base_len]" "ld.param.u64 %rd7, [p_out_len]"
+        "ld.param.u64 %rd14, [p_xb_len]"  "ld.param.u64 %rd15, [p_tf_len]"
+        "ld.param.u64 %rd16, [p_tb_len]"  "ld.param.u64 %rd17, [p_lv_len]"
+        "ld.param.u32 %r0, [p_nr]" "ld.param.u32 %r1, [p_nw]"
+        "ld.param.u32 %r2, [p_ntrees]" "ld.param.u32 %r3, [p_depth]" "ld.param.u32 %r4, [p_nt]")
+      (append (ptx-guard-ntid "%r5" 256)
+        (append (ptx-guard-grid1d "%r5" 16777215)
+          (append
+            (list
+              "setp.eq.u32 %p2, %r0, 0" "or.pred %p1, %p1, %p2"
+              "setp.gt.u32 %p2, %r0, 1073741823" "or.pred %p1, %p1, %p2"
+              "setp.gt.u32 %p2, %r1, 268435456" "or.pred %p1, %p1, %p2"
+              "cvt.u64.u32 %rd8, %r1" "shl.b64 %rd8, %rd8, 2"
+              "cvt.u64.u32 %rd9, %r0" "setp.lt.u64 %p2, %rd8, %rd9" "or.pred %p1, %p1, %p2"
+              "setp.gt.u32 %p2, %r2, 1073741823" "or.pred %p1, %p1, %p2"
+              "setp.eq.u32 %p2, %r3, 0" "or.pred %p1, %p1, %p2"
+              "setp.gt.u32 %p2, %r3, 16" "or.pred %p1, %p1, %p2"
+              "setp.eq.u32 %p2, %r4, 0" "or.pred %p1, %p1, %p2"
+              "cvt.u64.u32 %rd8, %r4" "setp.lt.u64 %p2, %rd6, %rd8" "or.pred %p1, %p1, %p2"
+              "mul.wide.u32 %rd8, %r0, %r4" "setp.lt.u64 %p2, %rd7, %rd8" "or.pred %p1, %p1, %p2"
+              "mul.wide.u32 %rd8, %r2, %r3"
+              "setp.gt.u64 %p2, %rd8, 2147483647" "or.pred %p1, %p1, %p2"
+              "setp.lt.u64 %p2, %rd15, %rd8" "or.pred %p1, %p1, %p2"
+              "setp.lt.u64 %p2, %rd16, %rd8" "or.pred %p1, %p1, %p2"
+              "mov.u32 %r10, 1" "shl.b32 %r10, %r10, %r3"
+              "mul.wide.u32 %rd8, %r10, %r4"
+              "setp.gt.u64 %p2, %rd8, 2147483647" "or.pred %p1, %p1, %p2"
+              "cvt.u32.u64 %r11, %rd8"
+              "mul.wide.u32 %rd8, %r2, %r11"
+              "setp.gt.u64 %p2, %rd8, 2147483647" "or.pred %p1, %p1, %p2"
+              "setp.lt.u64 %p2, %rd17, %rd8" "or.pred %p1, %p1, %p2"
+              "@%p1 trap")
+            (append (ptx-guard-nonnull (list "%rd0" "%rd1" "%rd2" "%rd3" "%rd4" "%rd5"))
+              (list
+                "mov.u32 %r6, %ctaid.x" "mov.u32 %r7, %tid.x" "mad.lo.u32 %r8, %r6, 256, %r7"
+                "setp.ge.u32 %p3, %r8, %r0" "@%p3 bra L_DONE"
+                "cvt.u64.u32 %rd9, %r8" "shl.b32 %r9, %r1, 2" "mov.u32 %r12, 0")))))))
+
+  ;; Emits PTX for single-traversal multi-task vector-leaf inference with full bounds/feature traps.
   (def mtgbdt-infer-ptx-for ((arch str)) -> str
     (let ((_a (if (mtgbdt-arch-ok-p arch) t (error "mtgbdt-infer: bad arch"))))
       (join-str (list
@@ -521,28 +815,8 @@
         "  .param .u64 p_out, .param .u64 p_out_len,\n"
         "  .param .u32 p_nr, .param .u32 p_nw, .param .u32 p_ntrees,\n"
         "  .param .u32 p_depth, .param .u32 p_nt)\n{\n"
-        "  .reg .pred %p<5>; .reg .u32 %r<22>; .reg .u64 %rd<16>; .reg .f32 %f<4>;\n"
-        (map-ins (list
-          "ld.param.u64 %rd0, [p_xb]"   "cvta.to.global.u64 %rd0, %rd0"
-          "ld.param.u64 %rd1, [p_tf]"   "cvta.to.global.u64 %rd1, %rd1"
-          "ld.param.u64 %rd2, [p_tb]"   "cvta.to.global.u64 %rd2, %rd2"
-          "ld.param.u64 %rd3, [p_lv]"   "cvta.to.global.u64 %rd3, %rd3"
-          "ld.param.u64 %rd4, [p_base]" "cvta.to.global.u64 %rd4, %rd4"
-          "ld.param.u64 %rd5, [p_out]"  "cvta.to.global.u64 %rd5, %rd5"
-          "ld.param.u64 %rd6, [p_base_len]" "ld.param.u64 %rd7, [p_out_len]"
-          "ld.param.u32 %r0, [p_nr]" "ld.param.u32 %r1, [p_nw]"
-          "ld.param.u32 %r2, [p_ntrees]" "ld.param.u32 %r3, [p_depth]" "ld.param.u32 %r4, [p_nt]"
-          "mov.u32 %r5, %ntid.x" "setp.ne.u32 %p1, %r5, 256"
-          "setp.eq.u32 %p2, %r0, 0" "or.pred %p1, %p1, %p2"
-          "setp.eq.u32 %p2, %r4, 0" "or.pred %p1, %p1, %p2"
-          "cvt.u64.u32 %rd8, %r4" "setp.lt.u64 %p2, %rd6, %rd8" "or.pred %p1, %p1, %p2"
-          "mul.wide.u32 %rd8, %r0, %r4" "setp.lt.u64 %p2, %rd7, %rd8" "or.pred %p1, %p1, %p2"
-          "@%p1 trap"
-          "mov.u32 %r6, %ctaid.x" "mov.u32 %r7, %tid.x" "mad.lo.u32 %r8, %r6, 256, %r7"
-          "setp.ge.u32 %p3, %r8, %r0" "@%p3 bra L_DONE"
-          "cvt.u64.u32 %rd9, %r8" "shl.b32 %r9, %r1, 2"
-          "mov.u32 %r10, 1" "shl.b32 %r10, %r10, %r3"
-          "mul.lo.u32 %r11, %r10, %r4" "mov.u32 %r12, 0"))
+        "  .reg .pred %p<5>; .reg .u32 %r<22>; .reg .u64 %rd<20>; .reg .f32 %f<4>;\n"
+        (map-ins (infer-prol-ins))
         "L_INIT:\n"
         (map-ins (list
           "setp.ge.u32 %p3, %r12, %r4" "@%p3 bra L_TREE_S"
@@ -563,6 +837,8 @@
           "add.u32 %r17, %r16, %r15" "cvt.u64.u32 %rd10, %r17" "shl.b64 %rd10, %rd10, 2"
           "add.u64 %rd11, %rd1, %rd10" "ld.global.u32 %r18, [%rd11]"
           "add.u64 %rd11, %rd2, %rd10" "ld.global.u32 %r19, [%rd11]"
+          "mul.wide.u32 %rd12, %r18, %r1" "cvt.u64.u32 %rd13, %r1" "add.u64 %rd12, %rd12, %rd13"
+          "setp.lt.u64 %p2, %rd14, %rd12" "@%p2 trap"
           "and.b32 %r20, %r19, 255" "shr.u32 %r21, %r19, 8" "and.b32 %r21, %r21, 1"
           "mul.wide.u32 %rd12, %r18, %r9" "add.u64 %rd12, %rd12, %rd9" "add.u64 %rd12, %rd0, %rd12"
           "ld.global.u8 %r18, [%rd12]"
@@ -695,9 +971,11 @@
            (rm (put (put (put (map) "tree_feats" r-tf) "tree_bins" r-tb) "leaf_vals" r-lv)))
       (make-mtgbdtplan (reverse (mr/mpe-rev p20)) outs names rm)))
 
+  ;; Builds a validated single-traversal multi-task inference plan.
   (def mtgbdt-infer-plan-build ((nr i64) (nf i64) (ntrees i64) (depth i64) (nt i64)
                                 (refs (map str str)) (kids (map str i64))) -> MtGbdtPlan
-    (let* ((nw (go/gbdt-n-words nr))
+    (let* ((_ (check-infer-cfg! "mtgbdt-infer-plan-build" nr nf ntrees depth nt))
+           (nw (go/gbdt-n-words nr))
            (rx (mr/pe-ref-of "mt-inf" refs "x_bin"))
            (rtf (mr/pe-ref-of "mt-inf" refs "tree_feats"))
            (rtb (mr/pe-ref-of "mt-inf" refs "tree_bins"))
@@ -722,7 +1000,8 @@
     ((load-fn (fn (str str i64) (pair sym any) !e))
      (plan-fn (fn (i64 (list i64) (list str)) (pair sym any) !e))
      (c MtGbdtCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
-    (let ((kr (load-ks! load-fn (mtgbdt-all-kernels) (map))))
+    (let* ((_ (check-cfg! "mtgbdt-tree-train-plan-compile!" c))
+           (kr (load-ks! load-fn (mtgbdt-all-kernels) (map))))
       (if (eq (car kr) 'err) kr
         (let* ((kids (cdr kr))
                (pl (mtgbdt-tree-train-plan-build c refs kids))
@@ -734,7 +1013,8 @@
      (plan-fn (fn (i64 (list i64) (list str)) (pair sym any) !e))
      (nr i64) (nf i64) (ntrees i64) (depth i64) (nt i64)
      (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
-    (let ((kr (load-ks! load-fn (list (make-mtgbdtkspec (mtgbdt-infer-name) (mtgbdt-infer-ptx-for "sm_80") 256)) (map))))
+    (let* ((_ (check-infer-cfg! "mtgbdt-infer-plan-compile!" nr nf ntrees depth nt))
+           (kr (load-ks! load-fn (list (make-mtgbdtkspec (mtgbdt-infer-name) (mtgbdt-infer-ptx-for "sm_80") 256)) (map))))
       (if (eq (car kr) 'err) kr
         (let* ((kids (cdr kr))
                (pl (mtgbdt-infer-plan-build nr nf ntrees depth nt refs kids))
