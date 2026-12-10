@@ -1409,23 +1409,9 @@ def xa_be_wasm_divrem_fallback(ins, kind, fx, mc, acc):
     ta = fx.get("ta")
     tb = fx.get("tb")
     r0 = xa_be_wasm_op(nth(0, args), 126, None, fx, mc, acc)
-    a0 = xa_obj_wasm_local_set(
-        ta,
-        (
-            cons(131, xa_obj_wasm_i64_const(zm, head(r0)))
-            if (al_truthy(unsigned) and al_truthy(zm))
-            else head(r0)
-        )
-    )
+    a0 = xa_obj_wasm_local_set(ta, xa_be_wasm_divrem_norm(unsigned, dt, zm, head(r0)))
     r1 = xa_be_wasm_op(nth(1, args), 126, None, fx, tail(r0), a0)
-    a1 = xa_obj_wasm_local_set(
-        tb,
-        (
-            cons(131, xa_obj_wasm_i64_const(zm, head(r1)))
-            if (al_truthy(unsigned) and al_truthy(zm))
-            else head(r1)
-        )
-    )
+    a1 = xa_obj_wasm_local_set(tb, xa_be_wasm_divrem_norm(unsigned, dt, zm, head(r1)))
     a2 = xa_be_wasm_asm(
         a1,
         lget(tb),
