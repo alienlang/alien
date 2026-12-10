@@ -21,7 +21,7 @@
           merge-ui-keys ui-toggle-key?
           override-node-raw table-cells-go table-row-spans
           take-node-sty drop-node-sty map-flex-grow
-          diff-attrs-map merge-state-map)
+          diff-attrs-map merge-state-map walk-dom-keys-nojs keys-to-clk state-click-keys)
 
   (import result :as res)
   (import html5 :as h5)
@@ -954,4 +954,29 @@
     (cond
       ((not (null ks)) (merge-state-map (put m (car ks) (get o (car ks))) o (cdr ks) clk))
       ((not (null clk)) (merge-state-map (put m (cat "c:" (car clk)) "1") o nil (cdr clk)))
-      (t m))))
+      (t m)))
+
+  ;; Lightweight DOM key collector (node-id -> key) for applying pre-computed JS overlays without importing js_vm.
+  (def walk-dom-keys-nojs ((hdoc (? h5/HtmlDoc)) (has-oc? bool) (ns (list lh/LegacyNode)) (keys (map i64 str)) (cnt i64))
+      -> (pair (map i64 str) i64)
+    (if (null ns) (cons keys cnt)
+      (let* ((nd (car ns)) (tg (lh/legacynode-tag nd)))
+        (if (equal tg "#text") (walk-dom-keys-nojs hdoc has-oc? (cdr ns) keys cnt)
+          (let* ((attrs (lh/legacynode-attrs nd)) (nid (lh/legacynode-dom-id nd))
+                 (idv (ws/trim (get-or attrs "id" "")))
+                 (oc? (and has-oc? (not (equal (raw-attr hdoc nid "onclick") ""))))
+                 (key (cond ((>= cnt 4000) "") ((not (equal idv "")) idv) ((equal tg "body") "__body")
+                            ((or oc? (equal tg "button") (equal tg "input") (has attrs "class")) (cat "__n" (str nid))) (t "")))
+                 (k1 (if (equal key "") keys (put keys nid key))) (c1 (if (equal key "") cnt (+ cnt 1)))
+                 (subr (if (ws/skip-tag? tg) (cons k1 c1) (walk-dom-keys-nojs hdoc has-oc? (lh/legacynode-children nd) k1 c1))))
+            (walk-dom-keys-nojs hdoc has-oc? (cdr ns) (car subr) (cdr subr)))))))
+
+  ;; Build a clickable-key lookup map from a list of DOM keys registered by lazy alien_browser_js.wasm.
+  (def keys-to-clk ((ks (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null ks) acc (keys-to-clk (cdr ks) (put acc (car ks) t))))
+
+  ;; Collect registered JS click keys (`c:<key>`) stored in page state.
+  (def state-click-keys ((ks (list str)) (acc (list str))) -> (list str)
+    (if (null ks) acc
+      (let ((k (car ks)))
+        (state-click-keys (cdr ks) (if (and (> (len k) 2) (equal (sub k 0 2) "c:")) (cons (sub k 2 (len k)) acc) acc))))))
