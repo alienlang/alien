@@ -57,6 +57,8 @@ volatile u32 sched_lock, print_lock;
 volatile u64 flag_leaks;
 u64 tsc_khz, lapic_khz, ncpu, boot_tsc, xsave_mode, xcr0_val, pcid_on, cr4_prot_bits, capstone_mode;
 u64 g_max_vcpu_tsc_skew_us;
+u64 g_max_vcpu_tsc_rtt_us;
+i64 g_ap_tsc_offset_cyc[MAX_CPUS];
 static volatile u64 g_tsc_probe_cpu, g_tsc_probe_ap_tsc, g_tsc_probe_done;
 static u64 ncpu_req, fpu_size;
 static _Alignas(4096) u64 kernel_pt[3][512];
@@ -464,8 +466,8 @@ static void parse_boot(void) {
 static void lapic_calibrate(void) {
     lapic_timer(LAPIC, LAPIC_LEN, LVT_MASKED | VEC_TIMER, 0xffffffff);
     u64 t0 = rdtsc();
-    while (rdtsc() - t0 < tsc_khz * 2) pause();
-    lapic_khz = (0xffffffffu - lapic_read(0x390)) / 2;
+    while (rdtsc() - t0 < tsc_khz) pause();
+    lapic_khz = (0xffffffffu - lapic_read(0x390));
     lapic_timer(LAPIC, LAPIC_LEN, LVT_MASKED | VEC_TIMER, 0);
     if (lapic_khz < 1000) panic("LAPIC timer did not count");
 }
@@ -475,35 +477,62 @@ static int wait_online(unsigned c, u64 ms) {
         if (rdtsc() - t0 > ms * tsc_khz) return 0;
     return 1;
 }
+static inline u64 rdtsc_ser(void) {
+    __asm__ volatile("lfence" ::: "memory");
+    u64 v = rdtsc();
+    __asm__ volatile("lfence" ::: "memory");
+    return v;
+}
+#define TSC_PROBE_ROUNDS 16u
 static void smp_boot(void) {
     ncpu = 1;
     mbox[MB_APIC] = (u8)percpu[0].apic;
-    for (unsigned c = 1; c < ncpu_req; ++c) {
-        mbox[MB_APIC + c] = (u8)c;
-        if (ipi_send(LAPIC, LAPIC_LEN, c, 0x4500) != 0) panic("INIT IPI");
-        delay_us(10000);
-        u64 sipi = 0x4600 | (G_AP_TRAMP >> 12);
-        if (ipi_send(LAPIC, LAPIC_LEN, c, (i64)sipi) != 0) panic("SIPI");
-        delay_us(200);
-        if (!wait_online(c, 200)) {
-            if (ipi_send(LAPIC, LAPIC_LEN, c, (i64)sipi) != 0 || !wait_online(c, 1000)) panic("AP did not start");
+    for (unsigned c = 0; c < MAX_CPUS; ++c) g_ap_tsc_offset_cyc[c] = 0;
+    if (ncpu_req > 1) {
+        /* Issue INIT IPIs to all APs up front and wait once, then SIPI strictly one AP at a time
+         * (preserving entry.S single ap_boot_stack_top ownership during 32-bit trampoline). */
+        for (unsigned c = 1; c < ncpu_req; ++c) {
+            mbox[MB_APIC + c] = (u8)c;
+            if (ipi_send(LAPIC, LAPIC_LEN, c, 0x4500) != 0) panic("INIT IPI");
         }
-        if (percpu[c].apic != c) panic("unexpected AP APIC id");
-        ++ncpu;
+        delay_us(200);
+        u64 sipi = 0x4600 | (G_AP_TRAMP >> 12);
+        for (unsigned c = 1; c < ncpu_req; ++c) {
+            if (ipi_send(LAPIC, LAPIC_LEN, c, (i64)sipi) != 0) panic("SIPI");
+            if (!wait_online(c, 50)) {
+                if (ipi_send(LAPIC, LAPIC_LEN, c, (i64)sipi) != 0 || !wait_online(c, 1000)) panic("AP did not start");
+            }
+            if (percpu[c].apic != c) panic("unexpected AP APIC id");
+            ++ncpu;
+        }
     }
-    /* Measure pairwise |tsc_ap - tsc_bsp| across all online APs before starting the scheduler. */
-    u64 max_skew_cyc = 0;
+    /* Multi-round minimum-RTT Cristian/NTP probe per AP: isolates true vCPU TSC skew from host
+     * preemption noise and calibrates g_ap_tsc_offset_cyc[c] = (ap_tsc - bsp_mid) at min-RTT. */
+    u64 max_skew_cyc = 0, max_rtt_cyc = 0;
     for (unsigned c = 1; c < ncpu; ++c) {
-        u64 bsp_before = rdtsc();
-        __atomic_store_n(&g_tsc_probe_cpu, (u64)c, __ATOMIC_RELEASE);
-        while (__atomic_load_n(&g_tsc_probe_done, __ATOMIC_ACQUIRE) != (u64)c) pause();
-        u64 bsp_after = rdtsc();
-        u64 ap_tsc = __atomic_load_n(&g_tsc_probe_ap_tsc, __ATOMIC_ACQUIRE);
-        u64 bsp_mid = bsp_before + (bsp_after - bsp_before) / 2ull;
-        u64 diff = ap_tsc >= bsp_mid ? (ap_tsc - bsp_mid) : (bsp_mid - ap_tsc);
-        if (diff > max_skew_cyc) max_skew_cyc = diff;
+        u64 best_rtt = ~0ull, best_diff = 0;
+        i64 best_off = 0;
+        for (unsigned r = 1; r <= TSC_PROBE_ROUNDS; ++r) {
+            u64 tok = ((u64)c << 8) | (u64)r;
+            u64 bsp_before = rdtsc_ser();
+            __atomic_store_n(&g_tsc_probe_cpu, tok, __ATOMIC_RELEASE);
+            while (__atomic_load_n(&g_tsc_probe_done, __ATOMIC_ACQUIRE) != tok) pause();
+            u64 bsp_after = rdtsc_ser();
+            u64 ap_tsc = __atomic_load_n(&g_tsc_probe_ap_tsc, __ATOMIC_ACQUIRE);
+            u64 rtt = bsp_after >= bsp_before ? (bsp_after - bsp_before) : 0ull;
+            if (r == 1 || rtt < best_rtt) {
+                best_rtt = rtt;
+                u64 bsp_mid = bsp_before + rtt / 2ull;
+                best_off = (i64)(ap_tsc - bsp_mid);
+                best_diff = ap_tsc >= bsp_mid ? (ap_tsc - bsp_mid) : (bsp_mid - ap_tsc);
+            }
+        }
+        g_ap_tsc_offset_cyc[c] = best_off;
+        if (best_diff > max_skew_cyc) max_skew_cyc = best_diff;
+        if (best_rtt > max_rtt_cyc) max_rtt_cyc = best_rtt;
     }
     g_max_vcpu_tsc_skew_us = tsc_khz ? (max_skew_cyc * 1000ull) / tsc_khz : 0ull;
+    g_max_vcpu_tsc_rtt_us = tsc_khz ? (max_rtt_cyc * 1000ull) / tsc_khz : 0ull;
 }
 void kick_cpu(unsigned c) {
     if (c < ncpu && c != cpu_id()) ipi_send(LAPIC, LAPIC_LEN, c, 0x4000 | VEC_KICK);
@@ -658,9 +687,12 @@ _Noreturn void ap_main(u64 apic) {
     if (apic == 0 || apic >= MAX_CPUS) panic("AP APIC id out of range");
     cpu_init((unsigned)apic);
     __atomic_store_n(&percpu[apic].online, 1, __ATOMIC_RELEASE);
-    while (__atomic_load_n(&g_tsc_probe_cpu, __ATOMIC_ACQUIRE) != apic) pause();
-    __atomic_store_n(&g_tsc_probe_ap_tsc, rdtsc(), __ATOMIC_RELEASE);
-    __atomic_store_n(&g_tsc_probe_done, apic, __ATOMIC_RELEASE);
+    for (unsigned r = 1; r <= TSC_PROBE_ROUNDS; ++r) {
+        u64 tok = (apic << 8) | (u64)r;
+        while (__atomic_load_n(&g_tsc_probe_cpu, __ATOMIC_ACQUIRE) != tok) pause();
+        __atomic_store_n(&g_tsc_probe_ap_tsc, rdtsc_ser(), __ATOMIC_RELEASE);
+        __atomic_store_n(&g_tsc_probe_done, tok, __ATOMIC_RELEASE);
+    }
     ap_idle(&percpu[apic]);
 }
 void st_reset(void) {

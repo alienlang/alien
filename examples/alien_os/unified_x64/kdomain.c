@@ -11,8 +11,10 @@ struct dom doms[ST_ND];
 u8 objs[OBJS_LEN] __attribute__((aligned(64)));
 u8 caps_all[ST_ND * CAPS_DOM] __attribute__((aligned(64)));
 static u8 frame_bm[G_POOL_FRAMES / 8];
+static u8 frame_touched[G_POOL_FRAMES / 8];
 u8 frame_owner[G_POOL_FRAMES];
 static u8 dma_bm[G_DMA_USER_FRAMES / 8];
+static u8 dma_touched[G_DMA_USER_FRAMES / 8];
 u8 dma_owner[G_DMA_USER_FRAMES];
 volatile u32 frame_lock;
 static const u8 root_rights[8] = {AOS_R_USE | AOS_R_WRITE, AOS_R_USE | AOS_R_GRANT, AOS_R_USE | AOS_R_WRITE,
@@ -30,16 +32,34 @@ static inline u64 read_cr2(void) {
     return v;
 }
 
-/* ---- Frame pools: one bitmap per pool, scrubbed on allocation and on release ---- */
+/* ---- Frame pools: one bitmap per pool; fresh boot frames are OS-zeroed anonymous RAM,
+ * reused frames are scrubbed on allocation and on release ---- */
 u64 frame_alloc(u8 owner) {
     u64 rf = spin_lock_irqsave(&frame_lock);
     i64 f = phys_alloc_frame(frame_bm, sizeof frame_bm);
-    if (f >= 0) frame_owner[f] = owner;
+    int was_touched = 0;
+    if (f >= 0) {
+        frame_owner[f] = owner;
+        was_touched = (frame_touched[(u64)f >> 3] >> ((u64)f & 7u)) & 1;
+        frame_touched[(u64)f >> 3] |= (u8)(1u << ((u64)f & 7u));
+    }
     spin_unlock_irqrestore(&frame_lock, rf);
     if (f < 0) return 0;
     u64 pa = G_POOL + (u64)f * PG;
-    memset(pa_ptr(pa), 0, PG);
+    if (was_touched) memset(pa_ptr(pa), 0, PG);
     return pa;
+}
+/* Allocates a frame without pre-zeroing; caller MUST initialize every byte [0, PG). */
+u64 frame_alloc_raw(u8 owner) {
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    i64 f = phys_alloc_frame(frame_bm, sizeof frame_bm);
+    if (f >= 0) {
+        frame_owner[f] = owner;
+        frame_touched[(u64)f >> 3] |= (u8)(1u << ((u64)f & 7u));
+    }
+    spin_unlock_irqrestore(&frame_lock, rf);
+    if (f < 0) return 0;
+    return G_POOL + (u64)f * PG;
 }
 void frame_free_locked(u64 pa) {
     if (pa < G_POOL || pa >= G_POOL + G_POOL_FRAMES * PG) panic("frame_free outside the pool");
@@ -60,11 +80,16 @@ static int frame_owned(u64 pa, unsigned d) {
 u64 dma_alloc(unsigned d) {
     u64 rf = spin_lock_irqsave(&frame_lock);
     i64 f = phys_alloc_frame(dma_bm, sizeof dma_bm);
-    if (f >= 0) dma_owner[f] = (u8)(d + 1);
+    int was_touched = 0;
+    if (f >= 0) {
+        dma_owner[f] = (u8)(d + 1);
+        was_touched = (dma_touched[(u64)f >> 3] >> ((u64)f & 7u)) & 1;
+        dma_touched[(u64)f >> 3] |= (u8)(1u << ((u64)f & 7u));
+    }
     spin_unlock_irqrestore(&frame_lock, rf);
     if (f < 0) return 0;
     u64 pa = G_DMA_USER + (u64)f * PG;
-    memset(pa_ptr(pa), 0, PG);
+    if (was_touched) memset(pa_ptr(pa), 0, PG);
     return pa;
 }
 static int dma_owned(u64 pa, unsigned d) {

@@ -1598,6 +1598,13 @@ static void vtpm_shutdown(vtpm_dev_t *t) {
     t->present = 0;
 }
 
+/* True ONLY for the 6 CAPSTONE-VTPM-V1 commands that mutate persistent NV state and require the
+ * bounded async 3-barrier host persistence worker (fsync(tmp) -> rename -> fsync(dir)). */
+static inline int vtpm_cc_may_mutate_nv(uint32_t cc) {
+    return cc == VTPM_CC_EVICT_CONTROL || cc == VTPM_CC_NV_DEFINE_SPACE || cc == VTPM_CC_NV_UNDEFINE_SPACE ||
+           cc == VTPM_CC_NV_WRITE || cc == VTPM_CC_NV_INCREMENT || cc == VTPM_CC_NV_WRITELOCK;
+}
+
 /* ---- PTP CRB MMIO Handler (0xd0005000..0xd0005FFF) ---- */
 static int vtpm_mmio(vtpm_dev_t *t, uint64_t off, int is_write, uint8_t *data, uint32_t len) {
     if (!t->present || off >= G_TPM_CRB_SIZE) return -1;
@@ -1672,6 +1679,21 @@ static int vtpm_mmio(vtpm_dev_t *t, uint64_t off, int is_write, uint8_t *data, u
                             t->ctrl_start = 0u;
                         } else if (t->inject_timeout) {
                             t->ctrl_start = 1u; /* Leave stuck so guest hits 500ms timeout */
+                        } else if (t->inject_stall_ms == 0 && !t->worker_busy && !t->req_pending &&
+                                   !vtpm_cc_may_mutate_nv(vtpm_be32(t->data_buf + 6))) {
+                            /* Fast-path non-mutating in-memory TPM commands inline under t->lock (zero
+                             * pthread wakeup/poll overhead; all 6 mutating NV commands & stall/timeout
+                             * fault injections remain strictly on the async host persistence worker). */
+                            uint8_t local_rsp[TPM_CRB_DATA_BUFFER_SIZE];
+                            int mutated_nv = 0;
+                            uint32_t rsp_len = vtpm_exec_cmd(t, &t->durable_nv, t->data_buf, wire_len,
+                                                             local_rsp, &mutated_nv);
+                            if (mutated_nv || rsp_len > sizeof t->data_buf)
+                                rsp_len = vtpm_build_err(local_rsp, VTPM_RC_FAILURE);
+                            memset(t->data_buf, 0, sizeof t->data_buf);
+                            memcpy(t->data_buf, local_rsp, rsp_len);
+                            memset(local_rsp, 0, sizeof local_rsp);
+                            t->ctrl_start = 0u;
                         } else {
                             t->ctrl_start = 1u;
                             t->req_len = wire_len;
