@@ -327,6 +327,10 @@ static int init_tpm_state(const VmmOpts *o, TpmCrbState *tpm) {
                         tpm->nv.nv_gen, anc.anchor_nv_gen, cur_wctr, anc.anchor_wctr);
                 return -1;
             }
+        } else if (o->require_tpm_nv && !o->tpm_nv_init) {
+            fprintf(stderr, "desktop_hw_vmm: TPM_ANCHOR_MISSING: %s (pass --tpm-nv-init to initialize)\n",
+                    o->tpm_anchor_file);
+            return -1;
         }
     }
     return 0;
