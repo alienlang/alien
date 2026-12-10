@@ -139,7 +139,7 @@
     "note": "Published release runtime engine size ranges for Flutter and React Native compared against AlienTouch's measured stripped release artifacts.",
     "alientouch_ios_aot_dylib_kb": 224.3,
     "alientouch_android_arm64_so_kb": 210.8,
-    "alientouch_wasm32_aot_gz9_kib": 12.4,
+    "alientouch_wasm32_aot_gz9_kib": 11.4,
     "flutter_release_engine_mb_typical": "8.4-15.0 (libflutter.so / Flutter.framework)",
     "react_native_hermes_release_mb_typical": "11.5-20.0 (Hermes + React Native Fabric)"
   },
@@ -175,7 +175,7 @@
     },
     "lean4_formal_verification": {
       "module": "lib/touch/verify_touch_theorems.lean",
-      "theorems_verified": 400,
+      "theorems_verified": 425,
       "sorry_count": 0,
       "init_only": true
     },
@@ -225,7 +225,7 @@
     },
     "lean4_formal_verification": {
       "module": "lib/touch/verify_touch_theorems.lean",
-      "theorems_verified": 400,
+      "theorems_verified": 425,
       "sorry_count": 0,
       "init_only": true
     }
@@ -801,6 +801,64 @@
     "wave23e_lean4_milestone_400": {
       "lean4_public_theorems_verified": 400,
       "lean4_total_theorems_verified": 411
+    }
+  },
+  "wave24_arm64_vec6_sub65kib_shell_ios262_studio_v11_and_lean425": {
+    "wave24a_arm64_vec6_i59_shifts_and_core_provenance": {
+      "arm64_alienpic_ios_obj_bytes": 85743,
+      "arm64_alienpic_android_obj_bytes": 99096,
+      "apple_silicon_m4_pro_alienpic22_direct_arm64_pinch_min_us": 9.17,
+      "apple_silicon_m4_pro_alienpic22_direct_arm64_pinch_p50_us": 9.79,
+      "apple_silicon_m4_pro_alienpic22_direct_arm64_pinch_p99_us": 12.75,
+      "apple_silicon_m4_pro_alienpic22_clang_o2_pinch_min_us": 10.46,
+      "apple_silicon_m4_pro_alienpic22_clang_o2_pinch_p50_us": 12.04,
+      "apple_silicon_m4_pro_alienpic22_clang_o2_pinch_p99_us": 17.62,
+      "speedup_vs_clang_o2_pinch_p50": 1.23,
+      "speedup_vs_clang_o2_pinch_p99": 1.38,
+      "apple_silicon_m4_pro_w3_lazy10k_min_us": 1.5,
+      "apple_silicon_m4_pro_w3_lazy10k_p50_us": 1.58,
+      "apple_silicon_m4_pro_w3_lazy10k_p99_us": 4.08,
+      "speedup_vs_clang_o2_w3_lazy10k_p50": 1.1,
+      "speedup_vs_clang_o2_w3_lazy10k_p99": 1.28
+    },
+    "wave24b_sub65kib_cold_shell_wasm32_peepholes_and_const_folding": {
+      "alien_touch_core_wasm_raw_bytes": 68044,
+      "alien_touch_core_wasm_gz9_bytes": 31668,
+      "alienpic_aot_wasm_raw_bytes": 31876,
+      "alienpic_aot_wasm_gz9_bytes": 11661,
+      "alien_touch_web_mjs_raw_bytes": 43469,
+      "alien_touch_web_mjs_gz9_bytes": 17289,
+      "app_glue_css_gz9_bytes": 5883,
+      "cold_ui_shell_gz9_bytes": 66501,
+      "lazy_alienpic_db_wasm_raw_bytes": 238392,
+      "lazy_alienpic_db_wasm_gz9_bytes": 105959,
+      "node_v24_alienpic_aot_min_us": 52.1,
+      "node_v24_alienpic_aot_p50_us": 57.3,
+      "node_v24_alienpic_aot_p99_us": 99.9,
+      "wasm32_aot_adversarial_parity_cases": 54,
+      "web_host_tests_passed": 117
+    },
+    "wave24c_ios262_m4_pro_capture_and_native_hosts": {
+      "device": "Apple Silicon M4 Pro iOS Simulator (iPhone 17 Pro / iOS 26.2)",
+      "scroll_p50_us": 108.5,
+      "gesture_p50_us": 34.0,
+      "gesture_max_us": 1836.9,
+      "amdp_delta_bytes": 176,
+      "amdp_reload_ms": 8.42,
+      "swiftui_warm_total_ms": 2416.5,
+      "speedup_vs_swiftui": 287.0,
+      "android_jni_suites_passed_xcheck_jni": 14
+    },
+    "wave24d_studio_v11_all_4_pillars_zero_bloat": {
+      "db_mobile_compactseg_csr_and_adgp_adsm_verified": true,
+      "audio_rt_agc2_48k_c11_vs_wasm32_0ulp_frames": 480,
+      "mobile_media_vp8l_preset0_preset4_and_32x32_crop_verified": true,
+      "ml_mobile_metal_qual_table_and_3family_bpe_verified": true,
+      "core_bloat_bytes": 0
+    },
+    "wave24e_lean4_milestone_425": {
+      "lean4_public_theorems_verified": 425,
+      "lean4_total_theorems_verified": 444
     }
   }
 }

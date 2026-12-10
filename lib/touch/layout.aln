@@ -406,8 +406,10 @@
       ((vnode-shape-bad? n) (p/AM-ERR-INVALID))
       (t (vnode-profile-rules-err profile n))))
 
-  ;; Maximum admitted VNode visits per tree (matches finite C11 slab capacity; prevents exponential DAG hangs).
-  (def- AM-ADMIT-MAX-NODES () -> i64 65536)
+  ;; Maximum admitted VNode visits per tree: matches AM_SLAB_MAX.frame_arena_bytes / 128 B (16 MiB / 128 = 131,072),
+  ;; strictly above AM_MAX_CHILDREN+2 (65,538) so a 65,537-child parent hits AM_ERR_INVALID matching C core
+  ;; while exponential shared VNode DAGs still fail closed with AM_ERR_OOM.
+  (def- AM-ADMIT-MAX-NODES () -> i64 131072)
 
   ;; First construction error of the subtrees still pending in frames, threading remaining visit budget `rem`.
   ;; Returns (error-or-0 . rem-after). Fails closed with AM_ERR_OOM if a shared DAG exceeds AM-ADMIT-MAX-NODES.
@@ -448,11 +450,10 @@
       ((>= depth 64) (admit-frames profile (list (cons (ui/vnode-children n) n)) rem))
       (t
        (let ((r (admit-kids profile (ui/vnode-children n) (+ depth 1) rem)))
-         (if (not (= (car r) 0))
-           r
-           (if (<= (cdr r) 0)
-             (cons (p/AM-ERR-OOM) 0)
-             (cons (node-admit-err profile n) (- (cdr r) 1))))))))
+         (cond
+           ((not (= (car r) 0)) r)
+           ((<= (cdr r) 0) (cons (p/AM-ERR-OOM) 0))
+           (t (cons (node-admit-err profile n) (- (cdr r) 1))))))))
 
   ;; First am_rt_mk_str / am_rt_mk_vnode error building root's whole tree under profile, else 0.
   (def- tree-admit-err ((profile i64) (root ui/VNode)) -> i64

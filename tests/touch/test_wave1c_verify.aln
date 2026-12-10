@@ -145,7 +145,7 @@
     (check (contains-ast v2 '(p/am-clamp-i64 v 0 (p/AM-Q4-COORD-MAX))) "layout v2 length clamp matches lv2Len")))
 
 ;; Public theorem count the gate must report for lib/touch/verify_touch_theorems.lean, so a deleted proof fails.
-(def- min-touch-theorems () -> i64 400)
+(def- min-touch-theorems () -> i64 425)
 
 ;; Require both agreement lemmas and every public lazy-window safety proof to stay declared in the Lean model.
 (def- require-mobile-decls ((names (list str)) (src str)) -> i64
