@@ -67,6 +67,8 @@
 (import audio_rt.kernels_w1 :as ak1)
 (import audio_rt.kernels_w2 :as ak2)
 (import audio_rt.kernels_w5 :as ak5)
+(import audio_rt.nodes_spatial :as ansp)
+(import audio_rt.nodes_studio :as anstu)
 (import audio_rt.emit_c11 :as ac11)
 (import audio_rt.emit_wasm :as awasm)
 (import audio_rt.wasm_audit :as waud)
@@ -987,6 +989,42 @@
     (print "[OK] studio audio_rt Web AudioWorklet glue (adsp_ring + adsp_processor + adsp_main) verified")
     0))
 
+;; Verify one audio_rt Program pair (fused + unfused) across C11, audited Wasm32, and Direct AArch64 ELF64/Mach-O.
+(def- verify-one-audio-prog ((label str) (pf asch/Program) (pu asch/Program) (want-sym str)) -> i64 !io
+  (let* ((_ (need (and (null (asch/program-violations pf)) (null (asch/program-violations pu)))
+                  (cat label " program-violations clean")))
+         (c11 (match (ac11/emit-c11 pf)
+                ((res/Ok s) s)
+                ((res/Err e) (need nil (cat label " emit-c11 failed: " e)) "")))
+         (wb (match (awasm/emit-wasm pu nil)
+               ((res/Ok b) b)
+               ((res/Err e) (need nil (cat label " emit-wasm failed: " e)) "")))
+         (wa (waud/audit-wasm pu nil wb))
+         (elf (match (aa64/emit-a64-elf pf)
+                ((res/Ok b) b)
+                ((res/Err e) (need nil (cat label " emit-a64-elf failed: " e)) "")))
+         (mo (match (aa64/emit-a64-macho pf (amacho/PLAT-MACOS))
+               ((res/Ok b) b)
+               ((res/Err e) (need nil (cat label " emit-a64-macho failed: " e)) ""))))
+    (need (and (> (len c11) 2048) (> (len wb) 256) (null wa)
+               (> (len elf) 512) (valid-a64-macho? mo 1 want-sym))
+          (cat label " C11 + wasm_audit + Direct AArch64 ELF64/Mach-O verified"))
+    (print (cat "[OK] studio audio_rt " label ": c11=" (str (len c11)) "B wasm=" (str (len wb))
+                "B a64_elf=" (str (len elf)) "B a64_macho=" (str (len mo)) "B"))
+    0))
+
+;; Pillar 3g (audio_rt Phase 2): verify NBinauralHrtf and NMultibandComp3 read-only across all 3 backends.
+(def- verify-studio-audio-spatial-studio () -> i64 !io
+  (verify-one-audio-prog "adsp_binaural_hrtf_48k"
+                         (ansp/binaural-hrtf-program 48000 24 2 t)
+                         (ansp/binaural-hrtf-program 48000 24 2 nil)
+                         "_adsp_binaural_hrtf_48k_process")
+  (verify-one-audio-prog "adsp_multiband_comp3_48k"
+                         (anstu/multiband-comp3-program 48000 t)
+                         (anstu/multiband-comp3-program 48000 nil)
+                         "_adsp_multiband_comp3_48k_process")
+  0)
+
 ;; Pillar 2e (db_mobile Studio v11): CompactSeg unboxed CSR BM25 search + ADGP/ADSM binary codec round-trip.
 (def- verify-studio-db-mobile-compact-csr () -> i64 !io
   (let* ((rows (list (cons 10 (mk-search-photo-row "Mars Red Canyon" "crimson volcanic canyon twilight" 920))
@@ -1211,6 +1249,7 @@
       (verify-studio-db-mobile-hybrid-search)
       (verify-studio-db-mobile-compact-csr)
       (verify-studio-audio-web)
+      (verify-studio-audio-spatial-studio)
       (verify-studio-mobile-media photo-path)
       (print "[PASS] AlienPic Studio v11: all 4 companion pillars (ml_mobile Llama3+Qwen3+SmolLM2 BPE + db_mobile CompactSeg-CSR+ADGP/ADSM+ADMF/ADMD/ADMV+HNSW/RRF + audio_rt LICM+Wasm32+Direct-AArch64-NEON+AGC2-48k + mobile_media VP8L-p0/p4+32x32-crop) verified")
       0)))
