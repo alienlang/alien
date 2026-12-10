@@ -40,6 +40,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef MEDIA_FAULT_BUILD
+#include <jpeglib.h>
+#endif
 #include <webp/decode.h>
 #include <zlib.h>
 
@@ -661,10 +664,116 @@ static int inspect_one(const char *path) {
   return failed ? INSPECT_HARNESS : INSPECT_OK;
 }
 
+#ifndef MEDIA_FAULT_BUILD
+// ------------------------------------------------------------------------------------------------ libjpeg-turbo
+typedef struct {
+  struct jpeg_error_mgr pub;
+  jmp_buf jb;
+  unsigned long warnings;
+  int first_warn;
+  char error[96];
+} JpegOracleErr;
+
+static void jora_error(j_common_ptr cinfo) {
+  JpegOracleErr *je = (JpegOracleErr *)cinfo->err;
+  char buf[JMSG_LENGTH_MAX];
+  (*cinfo->err->format_message)(cinfo, buf);
+  field_text(buf, je->error, sizeof je->error);
+  longjmp(je->jb, 1);
+}
+
+static void jora_emit(j_common_ptr cinfo, int msg_level) {
+  if (msg_level < 0) {
+    JpegOracleErr *je = (JpegOracleErr *)cinfo->err;
+    if (!je->warnings) je->first_warn = cinfo->err->msg_code;
+    je->warnings++;
+  }
+}
+
+static void jpeg_one(const char *path) {
+  size_t n = 0;
+  unsigned char *d = read_all(path, &n);
+  if (!d) {
+    printf("path=%s jpeg=missing\n", path);
+    harness_seen = 1;
+    return;
+  }
+  struct jpeg_decompress_struct cinfo;
+  JpegOracleErr je;
+  memset(&cinfo, 0, sizeof cinfo);
+  memset(&je, 0, sizeof je);
+  strcpy(je.error, "-");
+  cinfo.err = jpeg_std_error(&je.pub);
+  je.pub.error_exit = jora_error;
+  je.pub.emit_message = jora_emit;
+  media_signals_reset();
+  volatile int over_limit = 0;
+  unsigned char *volatile pix = NULL;
+  char sha[65] = "-", meta[48] = "-";
+  int outcome = MEDIA_REJECT;
+  if (setjmp(je.jb)) {
+    jpeg_destroy_decompress(&cinfo);
+    free(pix);
+    outcome = media_outcome(0, over_limit, oom_message(je.error), media_null_returns, 0);
+  } else {
+    jpeg_create_decompress(&cinfo);
+    jpeg_mem_src(&cinfo, d, (unsigned long)n);
+    if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
+      jpeg_destroy_decompress(&cinfo);
+      outcome = media_outcome(0, 0, 0, media_null_returns, 0);
+    } else {
+      cinfo.dct_method = JDCT_ISLOW;
+      cinfo.do_fancy_upsampling = TRUE;
+      cinfo.do_block_smoothing = FALSE;
+      cinfo.scale_num = 1;
+      cinfo.scale_denom = 1;
+      if (cinfo.jpeg_color_space == JCS_GRAYSCALE) cinfo.out_color_space = JCS_GRAYSCALE;
+      else if (cinfo.jpeg_color_space == JCS_CMYK || cinfo.jpeg_color_space == JCS_YCCK) cinfo.out_color_space = JCS_CMYK;
+      else cinfo.out_color_space = JCS_RGB;
+      jpeg_calc_output_dimensions(&cinfo);
+      uint64_t w = cinfo.output_width, h = cinfo.output_height, ch = (uint64_t)cinfo.output_components;
+      if (!w || !h || w > PNG_MAX_DIM || h > PNG_MAX_DIM || w * h > PNG_MAX_PIXELS || w * h * ch > PNG_MAX_BYTES) {
+        over_limit = 1;
+        jpeg_destroy_decompress(&cinfo);
+        outcome = media_outcome(0, 1, 0, media_null_returns, 0);
+      } else {
+        jpeg_start_decompress(&cinfo);
+        size_t rb = (size_t)(w * ch);
+        size_t tot = rb * (size_t)h;
+        pix = media_rec_malloc(tot ? tot : 1);
+        if (!pix) {
+          jpeg_destroy_decompress(&cinfo);
+          outcome = media_outcome(0, 0, 1, media_null_returns, 0);
+        } else {
+          while (cinfo.output_scanline < cinfo.output_height) {
+            JSAMPROW row = pix + (size_t)cinfo.output_scanline * rb;
+            jpeg_read_scanlines(&cinfo, &row, 1);
+          }
+          if (cinfo.out_color_space == JCS_CMYK) {
+            for (size_t i = 0; i < tot; i++) pix[i] = (unsigned char)(255 - pix[i]);
+          }
+          sha256_hex(pix, tot, sha);
+          snprintf(meta, sizeof meta, "%ux%ux%dx8", (unsigned)w, (unsigned)h, (int)ch);
+          jpeg_finish_decompress(&cinfo);
+          jpeg_destroy_decompress(&cinfo);
+          free(pix);
+          pix = NULL;
+          outcome = media_outcome(1, 0, 0, media_null_returns, 0);
+        }
+      }
+    }
+  }
+  printf("path=%s jpeg=%s sha=%s meta=%s warn_n=%lu warn_code=%d error=%s\n", path, note(outcome), sha, meta,
+         je.warnings, je.first_warn, je.error);
+  free(d);
+}
+#endif
+
 #ifndef ORACLE_NO_MAIN
 int main(int argc, char **argv) {
-  if (argc != 3 || (strcmp(argv[1], "png") && strcmp(argv[1], "webp") && strcmp(argv[1], "vp8l-inspect"))) {
-    fprintf(stderr, "usage: oracle png|webp|vp8l-inspect <list-file>\n");
+  if (argc != 3 ||
+      (strcmp(argv[1], "png") && strcmp(argv[1], "webp") && strcmp(argv[1], "vp8l-inspect") && strcmp(argv[1], "jpeg"))) {
+    fprintf(stderr, "usage: oracle png|webp|vp8l-inspect|jpeg <list-file>\n");
     return 2;
   }
   FILE *l = fopen(argv[2], "r");
@@ -676,6 +785,7 @@ int main(int argc, char **argv) {
     if (!k) continue;
     if (!strcmp(argv[1], "png")) png_one(line);
     else if (!strcmp(argv[1], "webp")) webp_one(line);
+    else if (!strcmp(argv[1], "jpeg")) jpeg_one(line);
     else inspect_one(line);
   }
   fclose(l);
