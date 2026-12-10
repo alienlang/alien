@@ -21,7 +21,10 @@
 
 (import str :as s)
 (import sh :as sh)
+(import result :as res)
 (import os_boot_sm :as sm)
+(import os_boot_access :as ba)
+(import os_init :as ini)
 
 (def- chk ((ok bool) (msg str) (prev bool)) -> bool !io
   (if ok prev (progn (print-err (cat "[FAIL] boot_sm: " msg)) nil)))
@@ -142,11 +145,33 @@
                   (fx= (sm/sm-init-kahn-step-ok 5 0) 1)
                   (fx= (sm/sm-init-kahn-step-ok 5 1) 0)
                   (fx= (sm/sm-init-kahn-next-rem 5 0) 4)))
+         ;; Regression: init-health-ok-p aligns trial-deadline-ms with the 52-bit BA-MAX-ID time domain
+         ;; (accepts exact ho+dl == BA-MAX-ID, refuses ho+dl == BA-MAX-ID+1 and negative dl).
+         (sv-ov (ini/make-initsvc 10 "svc" "app.svc" 1 1 0 3 60000 100 1000 5000 0 0 1 1 nil))
+         (bm32 (s/repeat "B" 32))
+         (au32 (s/repeat "A" 32))
+         (ho-hi (fx- (ba/BA-MAX-ID) 500))
+         (pl-eq (ini/make-initplan (list sv-ov) 0 500 t nil nil nil 0))
+         (s-eq0 (res/ok-val (ini/init-sup-new pl-eq 1 "" 0 au32 ho-hi bm32 0 0 "" 1)))
+         (s-eq1 (res/ok-val (ini/init-mark-starting s-eq0 10 1 1 (fx+ ho-hi 100))))
+         (s-eq2 (res/ok-val (ini/init-on-ready s-eq1 10 1 1 1 (fx+ ho-hi 200))))
+         (pl-ov (ini/make-initplan (list sv-ov) 0 501 t nil nil nil 0))
+         (s-ov0 (res/ok-val (ini/init-sup-new pl-ov 1 "" 0 au32 ho-hi bm32 0 0 "" 1)))
+         (s-ov1 (res/ok-val (ini/init-mark-starting s-ov0 10 1 1 (fx+ ho-hi 100))))
+         (s-ov2 (res/ok-val (ini/init-on-ready s-ov1 10 1 1 1 (fx+ ho-hi 200))))
+         (pl-ng (ini/make-initplan (list sv-ov) 0 -1 t nil nil nil 0))
+         (s-ng0 (res/ok-val (ini/init-sup-new pl-ng 1 "" 0 au32 2000 bm32 0 0 "" 1)))
+         (s-ng1 (res/ok-val (ini/init-mark-starting s-ng0 10 1 1 500)))
+         (s-ng2 (res/ok-val (ini/init-on-ready s-ng1 10 1 1 1 1000)))
+         (ov-ok (and (ini/init-health-ok-p s-eq2 1 (fx- (ba/BA-MAX-ID) 1) t)
+                     (not (ini/init-health-ok-p s-ov2 1 (fx- (ba/BA-MAX-ID) 1) t))
+                     (not (ini/init-health-ok-p s-ng2 1 1500 t))))
          (ok t)
          (ok (chk f1 "Gate 1a: Family 1 (os_boot_ctl) runtime witness parity" ok))
          (ok (chk f2 "Gate 1b: Family 2 (os_boot_commit) runtime witness parity" ok))
          (ok (chk f3 "Gate 1c: Family 3 (os_keystore) runtime witness parity" ok))
-         (ok (chk f4 "Gate 1d: Family 4 (os_init) runtime witness parity" ok)))
+         (ok (chk f4 "Gate 1d: Family 4 (os_init) runtime witness parity" ok))
+         (ok (chk ov-ok "Gate 1e: init-health-ok-p enforces 52-bit BA-MAX-ID deadline boundary (exact accept, +1 & negative refuse)" ok)))
     ok))
 
 ;; ---------------------------------------------------------------------------
@@ -161,19 +186,30 @@
          (ok t)
          (ok (chk (and (s/contains ctl-src "(import os_boot_sm :as sm)")
                        (s/contains ctl-src "sm/sm-ctl-mirror-winner")
+                       (s/contains ctl-src "sm/sm-ctl-trial-next-state")
+                       (s/contains ctl-src "sm/sm-ctl-trial-next-tries")
+                       (s/contains ctl-src "sm/sm-ctl-seq-next")
                        (s/contains ctl-src "sm/sm-ctl-anchor-copy-safe"))
-                  "Gate 2a: lib/os_boot_ctl.aln imports os_boot_sm and calls mirror-winner & anchor-copy-safe" ok))
+                  "Gate 2a: lib/os_boot_ctl.aln invokes all 5 Family-1 os_boot_sm functions" ok))
          (ok (chk (and (s/contains com-src "(import os_boot_sm :as sm)")
                        (s/contains com-src "sm/sm-com-claim-admit")
-                       (s/contains com-src "sm/sm-com-c6-ram-ok"))
-                  "Gate 2b: lib/os_boot_commit.aln imports os_boot_sm and calls claim-admit & c6-ram-ok" ok))
+                       (s/contains com-src "sm/sm-com-c3-next-latch")
+                       (s/contains com-src "sm/sm-com-c6-ram-ok")
+                       (s/contains com-src "sm/sm-ctl-anchor-copy-safe"))
+                  "Gate 2b: lib/os_boot_commit.aln invokes claim-admit, c3-next-latch, c6-ram-ok & anchor-copy-safe" ok))
          (ok (chk (and (s/contains ks-src "(import os_boot_sm :as sm)")
                        (s/contains ks-src "sm/sm-ks-freeze-next")
-                       (s/contains ks-src "sm/sm-ks-abort-next-reconciled"))
-                  "Gate 2c: lib/os_keystore.aln imports os_boot_sm and calls freeze-next & abort-next-reconciled" ok))
+                       (s/contains ks-src "sm/sm-ks-prepare-ok")
+                       (s/contains ks-src "sm/sm-ks-commit-ok")
+                       (s/contains ks-src "sm/sm-ks-abort-next-reconciled")
+                       (s/contains ks-src "sm/sm-ks-oneshot-next-active")
+                       (s/contains ks-src "sm/sm-ks-cap-live"))
+                  "Gate 2c: lib/os_keystore.aln invokes all 6 Family-3 os_boot_sm functions" ok))
          (ok (chk (and (s/contains ini-src "(import os_boot_sm :as sm)")
-                       (s/contains ini-src "sm/sm-init-health-ok"))
-                  "Gate 2d: lib/os_init.aln imports os_boot_sm and calls sm/sm-init-health-ok" ok)))
+                       (s/contains ini-src "sm/sm-init-health-ok")
+                       (s/contains ini-src "sm/sm-init-kahn-step-ok")
+                       (s/contains ini-src "sm/sm-init-kahn-next-rem"))
+                  "Gate 2d: lib/os_init.aln invokes health-ok, kahn-step-ok & kahn-next-rem" ok)))
     ok))
 
 ;; ---------------------------------------------------------------------------
@@ -217,14 +253,25 @@
           (progn (print (s/trim (at r 1))) (verify-lean-mods ar ld rv root lean-bin (cdr mods)))
         (progn (print-err (cat "[FAIL] verify-alienboot: " (car mods) " failed:\n" (at r 1) (at r 2))) nil)))))
 
+;; True when needle occurs exactly once in hay.
+(def- once-p ((hay str) (needle str)) -> bool
+  (let ((i (s/index-of hay needle)))
+    (and (fx>= i 0) (fx< (s/index-of (sub hay (fx+ i 1) (len hay)) needle) 0))))
+
+;; True iff Lean --version output declares the exact version token 4.36.0.
+(def- exact-lean-4360-p ((out str)) -> bool
+  (or (s/contains out "version 4.36.0,") (s/contains out "version 4.36.0 ") (s/contains out "version 4.36.0\n")
+      (s/ends-with (s/trim out) "version 4.36.0")))
+
 ;; Negative semantic mutation test: mutate lib/os_boot_sm.aln, re-extract, compile mutated olean, verify safety module FAILS with error inside mod-name.
 (def- neg-mutant-rejected-p ((root str) (lean-bin str) (td str) (tag str) (old-s str) (new-s str) (mod-file str))
     -> bool (!io !fs !fs-ro !exec)
   (let* ((mtd (sh/path-join td (cat "mut_" tag)))
          (_mk (sh/mkdir-p mtd))
          (src (read-file (sh/path-join root "lib/os_boot_sm.aln")))
+         (hit-once (once-p src old-s))
          (mut-src (s/replace-all src old-s new-s))
-         (changed (not (equal src mut-src)))
+         (changed (and hit-once (not (equal src mut-src))))
          (m-lean (sh/path-join mtd "OsBootSmExtracted.lean"))
          (m-olean (sh/path-join mtd "OsBootSmExtracted.olean"))
          (ex-ok (and changed (extract-into root mut-src mtd m-lean)))
@@ -246,7 +293,7 @@
               " r1=" (str (at r1 0)) " r2=" (str (at r2 0)) ")") t)))
 
 (def- test-lean-gates ((root str) (td str) (req-lean bool)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((lean-bin (sh/which "lean")))
+  (let ((lean-bin (sh/find-lean)))
     (if (null lean-bin)
       (if req-lean (progn (print-err "[FAIL] run_os_boot_sm_test: --require-lean set but lean not found") -1)
         (progn (print "[SKIP] run_os_boot_sm_test: lean not found in PATH") 0))
@@ -254,7 +301,7 @@
              (ld (sh/path-join root "lib"))
              (rv (sh/path-join root "bench/verify/run_verify.aln"))
              (vr (sh/exec-cmd (list lean-bin "--version") ""))
-             (ver-ok (and (fx= (at vr 0) 0) (s/contains (at vr 1) "4.36.0")))
+             (ver-ok (and (fx= (at vr 0) 0) (exact-lean-4360-p (at vr 1))))
              (v-ok (and ver-ok (verify-lean-mods ar ld rv root lean-bin (sm-lean-modules)))))
         (cond
           ((not ver-ok)
