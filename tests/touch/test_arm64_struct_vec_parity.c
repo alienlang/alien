@@ -84,18 +84,11 @@ static int run_update_pair(int64_t wk, size_t cap, int64_t *out_acc) {
   r2 = adv_c11_vtable.fn_update(&cb, sb, AM_NIL, &ob);
   if (r1 != r2 || ca.work != cb.work || ca.trap != cb.trap || ar_a.used != ar_b.used) return 11;
   if (r1 == AM_OK) {
-    /* Extract (car oa) -> State struct, then field 1 (acc) via am_rt_struct_get on both! */
+    /* Extract (car oa) -> i59 weighted checksum directly (since init() is a frameless i64 leaf!). */
     int ea = 0, eb = 0;
-    AmVal st_a = am_rt_car(&ca, oa, &ea);
-    AmVal st_b = am_rt_car(&cb, ob, &eb);
-    if (ea != 0 || eb != 0) return 12;
-    AmVal acc_a = am_rt_struct_get(&ca, st_a, 1U, &ea);
-    AmVal acc_b = am_rt_struct_get(&cb, st_b, 1U, &eb);
+    AmVal acc_a = am_rt_car(&ca, oa, &ea);
+    AmVal acc_b = am_rt_car(&cb, ob, &eb);
     if (ea != 0 || eb != 0 || acc_a != acc_b) return 13;
-    /* Also verify type_tag of State matches identically! */
-    uint32_t ta = am_rt_struct_tag_of(&ca, st_a, &ea);
-    uint32_t tb = am_rt_struct_tag_of(&cb, st_b, &eb);
-    if (ea != 0 || eb != 0 || ta != tb) return 14;
     if ((acc_a & 7ULL) != 0ULL) return 15;
     if (out_acc != NULL) *out_acc = (int64_t)acc_a >> 3;
   }
@@ -103,18 +96,22 @@ static int run_update_pair(int64_t wk, size_t cap, int64_t *out_acc) {
 }
 
 void _start(void) {
-  /* 1. Exact weighted field-order result check on full arena. */
+  /* 1. Exact weighted field-order result check on full arena (covers BOTH spill fallback
+   *    AND zero-spill all-atom reverse-register staging for S1..S4 and v1..v5). */
   int64_t acc = 0;
   int rc = run_update_pair(10000, sizeof(g_mem_a), &acc);
   if (rc != 0) sys_exit(rc);
-  /* k=1: S1(2), S2(3,4), S3(5,6,7); v1=[2], v2=[3,4], v3=[5,6,7].
-   * Weighted check: 1*2 + 10*3 + 100*4 + 1000*5 + 10000*6 + 100000*7 = 765432. */
-  if (acc != 765432) sys_exit(20);
+  /* k=1: S1(2), S2(3,4), S3(5,6,7), S4(8,9,10,11);
+   * v1=[2], v2=[3,4], v3=[5,6,7], v4=[8,9,10,11], v5=[2,3,5,8,11].
+   * Plus all-atom S4(a0=2,a1=3,a2=5,a3=7) -> s4a and all-atom v5a=[a0,a1,a2,a3,9]:
+   *   wa = (1*2 + 2*3 + 3*5 + 4*7) + 100*(1*2 + 2*3 + 3*5 + 4*7 + 5*9) = 51 + 9600 = 9651.
+   * Total = 213100765432 + 9651 = 213100775083. */
+  if (acc != 213100775083LL) sys_exit(20);
 
-  /* 2. Exact work-budget parity across work = 0..35 (covers every fuel boundary). */
-  for (int64_t wk = 0; wk <= 35; wk++) {
+  /* 2. Exact work-budget parity across work = 0..75 (covers every fuel boundary for S1..S4 & v1..v5). */
+  for (int64_t wk = 0; wk <= 75; wk++) {
     rc = run_update_pair(wk, sizeof(g_mem_a), NULL);
-    if (rc != 0) sys_exit(30 + (int)wk);
+    if (rc != 0) sys_exit(30 + (int)(wk % 40));
   }
 
   /* 3. Exact OOM slow-path parity across small arena capacities 16..512 (step 8). */
@@ -123,6 +120,43 @@ void _start(void) {
     if (rc != 0) sys_exit(80 + rc);
   }
 
-  put_str("[PASS] test_arm64_struct_vec_parity (qemu-aarch64): STUB-MK-STRUCT1..3 & STUB-MK-VEC1..3 field-order=765432 + work(0..35) + OOM(16..512) bit-exact vs C11\n");
+  /* 4. Exact frameless-leaf cold-trap parity on init() (which returns i64 literal 1 -> leaf-no-frame=t):
+   *    verifies fuel=0 and depth=256 traps with BOTH trap=0 and pre-existing sticky trap=7,
+   *    plus exact post-trap fuel/depth/return parity vs C11! */
+  {
+    int32_t init_traps[2] = { 0, 7 };
+    for (int ti = 0; ti < 2; ti++) {
+      AmExecCtx ca, cb;
+      memset(&ca, 0, sizeof(ca)); memset(&cb, 0, sizeof(cb));
+      AmArena ar_a = { g_mem_a, sizeof(g_mem_a), 0, 1 };
+      AmArena ar_b = { g_mem_b, sizeof(g_mem_b), 0, 1 };
+      ca.arena = &ar_a; ca.spaces[0] = &ar_a; ca.nspaces = 1; ca.work = 100;
+      cb.arena = &ar_b; cb.spaces[0] = &ar_b; cb.nspaces = 1; cb.work = 100;
+      /* 4a. Normal call with both trap=0 and pre-existing sticky trap=7 (non-NIL sentinel). */
+      ca.fuel = 100; cb.fuel = 100; ca.depth = 0; cb.depth = 0;
+      ca.trap = init_traps[ti]; cb.trap = init_traps[ti];
+      AmVal oa = 0x5555ULL, ob = 0x5555ULL;
+      int r1 = adv_a64_vtable.fn_init(&ca, &oa);
+      int r2 = adv_c11_vtable.fn_init(&cb, &ob);
+      if (r1 != r2 || ca.trap != cb.trap || ca.fuel != cb.fuel || ca.depth != cb.depth || oa != ob) sys_exit(94);
+      if (init_traps[ti] == 0 && (r1 != AM_OK || ((int64_t)oa >> 3) != 1)) sys_exit(94);
+      /* 4b. Entry fuel=0 trap (non-NIL sentinel). */
+      ca.fuel = 0; cb.fuel = 0; ca.depth = 0; cb.depth = 0;
+      ca.trap = init_traps[ti]; cb.trap = init_traps[ti];
+      oa = 0x5555ULL; ob = 0x5555ULL;
+      r1 = adv_a64_vtable.fn_init(&ca, &oa);
+      r2 = adv_c11_vtable.fn_init(&cb, &ob);
+      if (r1 != r2 || r1 != AM_ERR_FUEL || ca.trap != cb.trap || ca.fuel != cb.fuel || ca.depth != cb.depth || oa != ob) sys_exit(95);
+      /* 4c. Entry depth=256 trap (non-NIL sentinel). */
+      ca.fuel = 100; cb.fuel = 100; ca.depth = 256; cb.depth = 256;
+      ca.trap = init_traps[ti]; cb.trap = init_traps[ti];
+      oa = 0x5555ULL; ob = 0x5555ULL;
+      r1 = adv_a64_vtable.fn_init(&ca, &oa);
+      r2 = adv_c11_vtable.fn_init(&cb, &ob);
+      if (r1 != r2 || r1 != AM_ERR_STACK || ca.trap != cb.trap || ca.fuel != cb.fuel || ca.depth != cb.depth || oa != ob) sys_exit(96);
+    }
+  }
+
+  put_str("[PASS] test_arm64_struct_vec_parity (qemu-aarch64): STUB-MK-STRUCT1..4 & STUB-MK-VEC1..5 (spill+all-atom=213100775083) + work(0..75) + OOM(16..512) + frameless-leaf traps bit-exact vs C11\n");
   sys_exit(0);
 }
