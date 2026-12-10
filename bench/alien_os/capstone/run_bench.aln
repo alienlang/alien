@@ -1,6 +1,7 @@
 #!/usr/bin/env alien-run
-;;; bench/alien_os/capstone/run_bench.aln -- AlienOS Capstone 4-vCPU KVM benchmark runner (CAP-B1..CAP-B4).
-;;; Runs pinned 4-vCPU KVM measurements on clean release unified.elf (CAP-B1, CAP-B2, CAP-B4 E2E V2.1)
+;;; bench/alien_os/capstone/run_bench.aln -- AlienOS Capstone 4-vCPU KVM benchmark runner (CAP-B1..CAP-B4 + CAP-B4 PQ).
+;;; Runs pinned 4-vCPU KVM measurements on clean release unified.elf (CAP-B1, CAP-B2, CAP-B4 E2E V2.1),
+;;; unified_pq.elf vs unified.elf interleaved S6 cold reboot + in-guest cap_mldsa65_verify rdtsc (CAP-B4 PQ),
 ;;; and unified_test.elf (CAP-B3, CAP-B4 in-kernel Ring-0 leaf primitives v21_w2_105, and CAP-B4 true
 ;;; Ring-3 SYS_KEYSTORE_OP SYSCALL+copyout round-trip v21_b4_ring3), with --scanout-ppm disabled during
 ;;; timed iterations, plus a separate post-run validation pass verifying V1, V2.1 first-boot (reboot=0),
@@ -9,8 +10,8 @@
 ;;; Enforces 1-minute host loadavg <= 4.0 by default unless --allow-noisy is passed.
 ;;; Usage from repo root:
 ;;;   build/alien-run --lib-dir lib bench/alien_os/capstone/run_bench.aln
-;;;     [--pin C0,C1,C2,C3] [--warmup N] [--iters N] [--allow-noisy] [--require-kvm]
-;;;     [--out-json PATH] [--out-svg-light PATH] [--out-svg-dark PATH] [--work DIR]
+;;;     [--pin C0,C1,C2,C3] [--warmup N] [--iters N] [--only-pq] [--allow-noisy] [--require-kvm]
+;;;     [--out-json PATH] [--out-svg-light PATH] [--out-svg-dark PATH] [--work DIR] [--help]
 
 (import sh :as sh)
 (import str :as s)
@@ -217,6 +218,7 @@
   (if (null args) opts
     (let ((a (car args)) (rest (cdr args)))
       (cond
+        ((or (equal a "--help") (equal a "-h")) (parse-args rest (put opts "help" "1")))
         ((and (equal a "--pin") (pairp rest)) (parse-args (cdr rest) (put opts "pin" (car rest))))
         ((and (equal a "--warmup") (pairp rest)) (parse-args (cdr rest) (put opts "warmup" (car rest))))
         ((and (equal a "--iters") (pairp rest)) (parse-args (cdr rest) (put opts "iters" (car rest))))
@@ -224,15 +226,16 @@
         ((and (equal a "--out-svg-light") (pairp rest)) (parse-args (cdr rest) (put opts "out-svg-light" (car rest))))
         ((and (equal a "--out-svg-dark") (pairp rest)) (parse-args (cdr rest) (put opts "out-svg-dark" (car rest))))
         ((and (equal a "--work") (pairp rest)) (parse-args (cdr rest) (put opts "work" (car rest))))
+        ((equal a "--only-pq") (parse-args rest (put opts "only-pq" "1")))
         ((equal a "--allow-noisy") (parse-args rest (put opts "allow-noisy" "1")))
         ((equal a "--require-kvm") (parse-args rest (put opts "require-kvm" "1")))
         (t (error (cat "unknown or incomplete argument: " a)))))))
 
-;; Build unified_x64 binaries (unified.elf, unified_test.elf, kvm_unified, cap_* ELFs) in work.
+;; Build unified_x64 binaries (including CAPSTONE_PQ_STAGE1=1 unified_pq.elf) in work.
 (def- build-unified ((work str)) -> bool (!fs-ro !exec)
-  (let ((r (sh/exec-timeout 300 nil
+  (let ((r (sh/exec-timeout 360 nil
              (list "build/alien-run" "--lib-dir" "lib"
-                   "examples/alien_os/unified_x64/build_unified.aln" work) "")))
+                   "examples/alien_os/unified_x64/build_unified.aln" "--pq-stage1" work) "")))
     (if (fx= (at r 0) 0) t (error (cat "build_unified failed: " (at r 1) (at r 2))))))
 
 ;; Pack a clean Wave-3 Capstone disk image for the given kernel ELF.
@@ -312,10 +315,10 @@
                "tsc_skew_us" sk-us
                "tsc_rtt_us" sk-rtt))))))
 
-;; Standard vertical-slice KVM invocation arguments shared by V1 and V2.1 runs.
-(def- slice-base-args ((work str) (disk str) (pin str)) -> (list str)
+;; Standard vertical-slice KVM invocation arguments for an explicit kernel ELF path.
+(def- slice-base-args-kern ((work str) (kern str) (disk str) (pin str)) -> (list str)
   (list (cat work "/kvm_unified")
-        "--kernel" (cat work "/unified.elf")
+        "--kernel" kern
         "--disk" disk
         "--cpus" "4"
         "--pin" pin
@@ -327,6 +330,10 @@
         "--input-event" "1:28:1" "--input-event" "1:28:0"
         "--tab-delay-ms" "0"
         "--input-delay-ms" "450"))
+
+;; Standard vertical-slice KVM invocation arguments shared by V1 and V2.1 release unified.elf runs.
+(def- slice-base-args ((work str) (disk str) (pin str)) -> (list str)
+  (slice-base-args-kern work (cat work "/unified.elf") disk pin))
 
 ;; True strictly when guest stdout contains an explicit host-preemption tlb_wait/tlb_shoot timeout marker.
 (def- noisy-preempt-p ((out str)) -> bool
@@ -345,20 +352,22 @@
          (out (at r 1))
          (err (at r 2))
          (fl (read-floor-svn flp)))
-    (if (and (fx= (at r 0) 0)
-             (has-sub out "CAPSTONE_STAGE1_OK svn=2")
-             (has-sub out "CAPSTONE_W3_OK handle=")
-             (has-sub out "receipt_len=48")
-             (has-sub out "space3_oid=1")
-             (has-sub err "udp_rx=1")
-             (fx= fl 2))
-      (put (parse-b1b2-metrics out err "CAP-B1/B2") "aborts" aborts)
-      (if (and allow-noisy (noisy-preempt-p out) (fx< tries 5))
-        (progn
-          (print-err (cat "  [noisy-abort] CAP-B1/B2 tlb_wait timeout, retry " (str (fx+ tries 1)) "/5"))
-          (run-b1b2-once work golden pin allow-noisy (fx+ tries 1) (fx+ aborts 1)))
-        (error (cat "CAP-B1/B2 run failed: rc=" (str (at r 0)) " floor=" (str fl)
-                    " out=" (s/trim out) " err=" (s/trim err)))))))
+    (cond
+      ((and (fx= (at r 0) 0)
+            (has-sub out "CAPSTONE_STAGE1_OK svn=2")
+            (has-sub out "CAPSTONE_W3_OK handle=")
+            (has-sub out "receipt_len=48")
+            (has-sub out "space3_oid=1")
+            (has-sub err "udp_rx=1")
+            (fx= fl 2))
+       (put (parse-b1b2-metrics out err "CAP-B1/B2") "aborts" aborts))
+      ((and allow-noisy (noisy-preempt-p out) (fx< tries 5))
+       (progn
+         (print-err (cat "  [noisy-abort] CAP-B1/B2 tlb_wait timeout, retry " (str (fx+ tries 1)) "/5"))
+         (run-b1b2-once work golden pin allow-noisy (fx+ tries 1) (fx+ aborts 1))))
+      (t
+       (error (cat "CAP-B1/B2 run failed: rc=" (str (at r 0)) " floor=" (str fl)
+                   " out=" (s/trim out) " err=" (s/trim err)))))))
 
 ;; Execute one pinned 4-vCPU CAP-B3 crash-reclaim-respawn run on unified_test.elf.
 (def- run-b3-once ((work str) (golden str) (pin str) (allow-noisy bool) (tries i64) (aborts i64)) -> map (!fs-ro !fs !exec !io)
@@ -388,40 +397,94 @@
          (rec-ns (parse-kv b3-line "recovery_ns"))
          (g1 (parse-kv b3-line "g1"))
          (g2 (parse-kv b3-line "g2")))
-    (if (and (fx= (at r 0) 0) (fx= pf-vec 14) (fx>= sk-us 0) (fx>= sk-rtt 0) (fx> rec-ns 0) (fx> g2 g1) (fx> g1 0))
-      (map "b3_recovery_us" rec-us "b3_recovery_ns" rec-ns "tsc_skew_us" sk-us "tsc_rtt_us" sk-rtt "aborts" aborts)
-      (if (and allow-noisy (noisy-preempt-p out) (fx< tries 5))
-        (progn
-          (print-err (cat "  [noisy-abort] CAP-B3 tlb_wait timeout, retry " (str (fx+ tries 1)) "/5"))
-          (run-b3-once work golden pin allow-noisy (fx+ tries 1) (fx+ aborts 1)))
-        (error (cat "CAP-B3 run failed: rc=" (str (at r 0)) " pf_vec=" (str pf-vec) " sk=" (str sk-us)
-                    " out=" (s/trim out) " err=" (s/trim err)))))))
+    (cond
+      ((and (fx= (at r 0) 0) (fx= pf-vec 14) (fx>= sk-us 0) (fx>= sk-rtt 0) (fx> rec-ns 0) (fx> g2 g1) (fx> g1 0))
+       (map "b3_recovery_us" rec-us "b3_recovery_ns" rec-ns "tsc_skew_us" sk-us "tsc_rtt_us" sk-rtt "aborts" aborts))
+      ((and allow-noisy (noisy-preempt-p out) (fx< tries 5))
+       (progn
+         (print-err (cat "  [noisy-abort] CAP-B3 tlb_wait timeout, retry " (str (fx+ tries 1)) "/5"))
+         (run-b3-once work golden pin allow-noisy (fx+ tries 1) (fx+ aborts 1))))
+      (t
+       (error (cat "CAP-B3 run failed: rc=" (str (at r 0)) " pf_vec=" (str pf-vec) " sk=" (str sk-us)
+                   " out=" (s/trim out) " err=" (s/trim err)))))))
 
-;; Provision a golden steady-state S6 snapshot (provisioned TPM + gen-1 encrypted Region-3 disk).
+;; Provision a golden steady-state S6 snapshot (provisioned TPM + gen-1 encrypted Region-3 disk) for `kern`.
 ;; Returns the number of noisy preemption retries encountered.
-(def- provision-v21-s6-golden ((work str) (blank-img str) (pin str) (out-img str) (out-tpm str)
-                               (allow-noisy bool) (tries i64) (aborts i64)) -> i64 (!fs-ro !fs !exec !io)
+(def- provision-v21-s6-golden-kern ((work str) (kern str) (blank-img str) (pin str) (out-img str) (out-tpm str)
+                                    (expect-pq bool) (allow-noisy bool) (tries i64) (aborts i64)) -> i64 (!fs-ro !fs !exec !io)
   (let* ((_ (copy-file blank-img out-img))
          (_ (rm-tpm out-tpm))
-         (args (append (slice-base-args work out-img pin)
+         (args (append (slice-base-args-kern work kern out-img pin)
                        (list "--tpm-file" out-tpm "--tpm-seed" (v21-seed-hex))))
          (r (sh/exec-timeout 60 nil args ""))
          (out (at r 1))
          (err (at r 2)))
-    (if (and (fx= (at r 0) 0)
-             (has-sub out "CAPSTONE_V21_TPM_OK")
-             (has-sub out "provisioned=1")
-             (has-sub out "CAPSTONE_W3_OK handle=")
-             (has-sub out "space3_oid=1")
-             (has-sub out "CAPSTONE_V21_R3_OK floor=2 reboot=0 export_log=ok")
-             (has-sub err "udp_rx=1"))
-      aborts
-      (if (and allow-noisy (noisy-preempt-p out) (fx< tries 5))
-        (progn
-          (print-err (cat "  [noisy-abort] V2.1 S6 provisioning tlb_wait timeout, retry " (str (fx+ tries 1)) "/5"))
-          (provision-v21-s6-golden work blank-img pin out-img out-tpm allow-noisy (fx+ tries 1) (fx+ aborts 1)))
-        (error (cat "V2.1 S6 golden provisioning failed: rc=" (str (at r 0))
-                    " out=" (s/trim out) " err=" (s/trim err)))))))
+    (cond
+      ((and (fx= (at r 0) 0)
+            (has-sub out "CAPSTONE_V21_TPM_OK")
+            (has-sub out "provisioned=1")
+            (if expect-pq (and (has-sub out "CAP_PQ1_VERIFIED cyc=") (has-sub out "pcr13_pq=1")) t)
+            (has-sub out "CAPSTONE_W3_OK handle=")
+            (has-sub out "space3_oid=1")
+            (has-sub out "CAPSTONE_V21_R3_OK floor=2 reboot=0 export_log=ok")
+            (has-sub err "udp_rx=1"))
+       aborts)
+      ((and allow-noisy (noisy-preempt-p out) (fx< tries 5))
+       (progn
+         (print-err (cat "  [noisy-abort] V2.1 S6 provisioning tlb_wait timeout, retry " (str (fx+ tries 1)) "/5"))
+         (provision-v21-s6-golden-kern work kern blank-img pin out-img out-tpm expect-pq allow-noisy
+                                       (fx+ tries 1) (fx+ aborts 1))))
+      (t
+       (error (cat "V2.1 S6 golden provisioning failed: rc=" (str (at r 0))
+                   " out=" (s/trim out) " err=" (s/trim err)))))))
+
+;; Provision a golden steady-state S6 snapshot on release unified.elf (PQ=0).
+(def- provision-v21-s6-golden ((work str) (blank-img str) (pin str) (out-img str) (out-tpm str)
+                               (allow-noisy bool) (tries i64) (aborts i64)) -> i64 (!fs-ro !fs !exec !io)
+  (provision-v21-s6-golden-kern work (cat work "/unified.elf") blank-img pin out-img out-tpm nil allow-noisy tries aborts))
+
+;; Execute one pinned 4-vCPU S6 cold reboot for CAP-B4 PQ A/B (PQ=0 unified.elf or PQ=1 unified_pq.elf).
+(def- run-b4-pq-s6-once ((work str) (kern str) (golden-img str) (golden-tpm str) (pin str) (is-pq1 bool)
+                         (tsc-khz i64) (allow-noisy bool) (tries i64) (aborts i64)) -> map (!fs-ro !fs !exec !io)
+  (let* ((disk (cat work (if is-pq1 "/iter_pq1_s6.img" "/iter_pq0_s6.img")))
+         (tpm (cat work (if is-pq1 "/iter_pq1_s6.tpm" "/iter_pq0_s6.tpm")))
+         (_ (copy-file golden-img disk))
+         (_ (rm-tpm tpm))
+         (_ (copy-file golden-tpm tpm))
+         (args (append (slice-base-args-kern work kern disk pin)
+                       (list "--tpm-file" tpm "--tpm-seed" (v21-seed-hex))))
+         (r (sh/exec-timeout 60 nil args ""))
+         (out (at r 1))
+         (err (at r 2))
+         (pq-line (if is-pq1 (line-with out "CAP_PQ1_VERIFIED") ""))
+         (pq-cyc (if is-pq1 (parse-kv pq-line "cyc") 0))
+         (pq-sigs (if is-pq1 (parse-kv pq-line "sigs") 0))
+         (pq-p13 (if is-pq1 (parse-kv pq-line "pcr13_pq") 0))
+         (pq-ok (if is-pq1 (and (fx> pq-cyc 0) (fx= pq-sigs 1) (fx= pq-p13 1)) t)))
+    (cond
+      ((and (fx= (at r 0) 0)
+            (has-sub out "CAPSTONE_V21_TPM_OK")
+            (has-sub out "eff_svn=2")
+            (has-sub out "provisioned=0")
+            (has-sub out "CAPSTONE_STAGE1_OK svn=2 floor=2")
+            pq-ok
+            (has-sub out "CAPSTONE_W3_OK handle=")
+            (has-sub out "receipt_len=48")
+            (has-sub out "space3_oid=2")
+            (has-sub out "CAPSTONE_V21_R3_OK floor=2 reboot=1 export_log=ok")
+            (has-sub err "udp_rx=1"))
+       (let* ((base (put (parse-b1b2-metrics out err (if is-pq1 "CAP-B4-PQ1" "CAP-B4-PQ0")) "aborts" aborts)))
+         (if is-pq1
+           (put (put base "pq_cyc" pq-cyc) "pq_us" (cycles-to-us pq-cyc tsc-khz))
+           base)))
+      ((and allow-noisy (noisy-preempt-p out) (fx< tries 5))
+       (progn
+         (print-err (cat "  [noisy-abort] CAP-B4-PQ (" (if is-pq1 "PQ=1" "PQ=0")
+                         ") tlb_wait timeout, retry " (str (fx+ tries 1)) "/5"))
+         (run-b4-pq-s6-once work kern golden-img golden-tpm pin is-pq1 tsc-khz allow-noisy (fx+ tries 1) (fx+ aborts 1))))
+      (t
+       (error (cat "CAP-B4-PQ (" (if is-pq1 "PQ=1" "PQ=0") ") run failed: rc=" (str (at r 0))
+                   " pq_cyc=" (str pq-cyc) " out=" (s/trim out) " err=" (s/trim err)))))))
 
 ;; Execute one pinned 4-vCPU CAP-B4 steady-state S6 cold reboot on clean release unified.elf.
 (def- run-b4-s6-once ((work str) (golden-img str) (golden-tpm str) (pin str)
@@ -436,23 +499,25 @@
          (r (sh/exec-timeout 60 nil args ""))
          (out (at r 1))
          (err (at r 2)))
-    (if (and (fx= (at r 0) 0)
-             (has-sub out "CAPSTONE_V21_TPM_OK")
-             (has-sub out "eff_svn=2")
-             (has-sub out "provisioned=0")
-             (has-sub out "CAPSTONE_STAGE1_OK svn=2 floor=2")
-             (has-sub out "CAPSTONE_W3_OK handle=")
-             (has-sub out "receipt_len=48")
-             (has-sub out "space3_oid=2")
-             (has-sub out "CAPSTONE_V21_R3_OK floor=2 reboot=1 export_log=ok")
-             (has-sub err "udp_rx=1"))
-      (put (parse-b1b2-metrics out err "CAP-B4-S6") "aborts" aborts)
-      (if (and allow-noisy (noisy-preempt-p out) (fx< tries 5))
-        (progn
-          (print-err (cat "  [noisy-abort] CAP-B4 (S6) tlb_wait timeout, retry " (str (fx+ tries 1)) "/5"))
-          (run-b4-s6-once work golden-img golden-tpm pin allow-noisy (fx+ tries 1) (fx+ aborts 1)))
-        (error (cat "CAP-B4 S6 run failed: rc=" (str (at r 0))
-                    " out=" (s/trim out) " err=" (s/trim err)))))))
+    (cond
+      ((and (fx= (at r 0) 0)
+            (has-sub out "CAPSTONE_V21_TPM_OK")
+            (has-sub out "eff_svn=2")
+            (has-sub out "provisioned=0")
+            (has-sub out "CAPSTONE_STAGE1_OK svn=2 floor=2")
+            (has-sub out "CAPSTONE_W3_OK handle=")
+            (has-sub out "receipt_len=48")
+            (has-sub out "space3_oid=2")
+            (has-sub out "CAPSTONE_V21_R3_OK floor=2 reboot=1 export_log=ok")
+            (has-sub err "udp_rx=1"))
+       (put (parse-b1b2-metrics out err "CAP-B4-S6") "aborts" aborts))
+      ((and allow-noisy (noisy-preempt-p out) (fx< tries 5))
+       (progn
+         (print-err (cat "  [noisy-abort] CAP-B4 (S6) tlb_wait timeout, retry " (str (fx+ tries 1)) "/5"))
+         (run-b4-s6-once work golden-img golden-tpm pin allow-noisy (fx+ tries 1) (fx+ aborts 1))))
+      (t
+       (error (cat "CAP-B4 S6 run failed: rc=" (str (at r 0))
+                   " out=" (s/trim out) " err=" (s/trim err)))))))
 
 ;; Execute one pinned 4-vCPU CAP-B4 first-boot (S0->S6 provisioning + genesis) on release unified.elf.
 (def- run-b4-s0-once ((work str) (blank-img str) (pin str)
@@ -466,22 +531,24 @@
          (r (sh/exec-timeout 60 nil args ""))
          (out (at r 1))
          (err (at r 2)))
-    (if (and (fx= (at r 0) 0)
-             (has-sub out "CAPSTONE_V21_TPM_OK")
-             (has-sub out "provisioned=1")
-             (has-sub out "CAPSTONE_STAGE1_OK svn=2")
-             (has-sub out "CAPSTONE_W3_OK handle=")
-             (has-sub out "receipt_len=48")
-             (has-sub out "space3_oid=1")
-             (has-sub out "CAPSTONE_V21_R3_OK floor=2 reboot=0 export_log=ok")
-             (has-sub err "udp_rx=1"))
-      (put (parse-b1b2-metrics out err "CAP-B4-S0") "aborts" aborts)
-      (if (and allow-noisy (noisy-preempt-p out) (fx< tries 5))
-        (progn
-          (print-err (cat "  [noisy-abort] CAP-B4 (S0) tlb_wait timeout, retry " (str (fx+ tries 1)) "/5"))
-          (run-b4-s0-once work blank-img pin allow-noisy (fx+ tries 1) (fx+ aborts 1)))
-        (error (cat "CAP-B4 S0->S6 run failed: rc=" (str (at r 0))
-                    " out=" (s/trim out) " err=" (s/trim err)))))))
+    (cond
+      ((and (fx= (at r 0) 0)
+            (has-sub out "CAPSTONE_V21_TPM_OK")
+            (has-sub out "provisioned=1")
+            (has-sub out "CAPSTONE_STAGE1_OK svn=2")
+            (has-sub out "CAPSTONE_W3_OK handle=")
+            (has-sub out "receipt_len=48")
+            (has-sub out "space3_oid=1")
+            (has-sub out "CAPSTONE_V21_R3_OK floor=2 reboot=0 export_log=ok")
+            (has-sub err "udp_rx=1"))
+       (put (parse-b1b2-metrics out err "CAP-B4-S0") "aborts" aborts))
+      ((and allow-noisy (noisy-preempt-p out) (fx< tries 5))
+       (progn
+         (print-err (cat "  [noisy-abort] CAP-B4 (S0) tlb_wait timeout, retry " (str (fx+ tries 1)) "/5"))
+         (run-b4-s0-once work blank-img pin allow-noisy (fx+ tries 1) (fx+ aborts 1))))
+      (t
+       (error (cat "CAP-B4 S0->S6 run failed: rc=" (str (at r 0))
+                   " out=" (s/trim out) " err=" (s/trim err)))))))
 
 ;; Execute one pinned 4-vCPU CAP-B4 in-kernel Ring-0 leaf micro-benchmark run (v21_w2_105).
 (def- run-b4-comp-once ((work str) (golden-test str) (pin str) (tsc-khz i64)) -> map (!fs-ro !fs !exec)
@@ -547,23 +614,25 @@
          (sk-rtt (parse-kv sk-line "rtt_us"))
          (ctr (parse-kv c-line "ctr_read"))
          (seal (parse-kv c-line "seal_4k")))
-    (if (and (fx= (at r 0) 0)
-             (has-sub out "CAPSTONE_V21_TEST PASS cap_b4_ring3_bench")
-             (fx>= sk-us 0) (fx>= sk-rtt 0) (fx> ctr 0) (fx> seal 0))
-      (map "r3_ctr_cyc" ctr
-           "r3_seal_cyc" seal
-           "r3_ctr_ns" (cycles-to-ns ctr tsc-khz)
-           "r3_seal_us" (cycles-to-us seal tsc-khz)
-           "tsc_skew_us" sk-us
-           "tsc_rtt_us" sk-rtt
-           "aborts" aborts)
-      (if (and allow-noisy (noisy-preempt-p out) (fx< tries 5))
-        (progn
-          (print-err (cat "  [noisy-abort] CAP-B4 Ring-3 tlb_wait timeout, retry " (str (fx+ tries 1)) "/5"))
-          (run-b4-ring3-once work golden-test pin tsc-khz allow-noisy (fx+ tries 1) (fx+ aborts 1)))
-        (error (cat "CAP-B4 Ring-3 SYS_KEYSTORE_OP run failed: rc=" (str (at r 0))
-                    " ctr=" (str ctr) " seal=" (str seal) " sk=" (str sk-us)
-                    " out=" (s/trim out) " err=" (s/trim err)))))))
+    (cond
+      ((and (fx= (at r 0) 0)
+            (has-sub out "CAPSTONE_V21_TEST PASS cap_b4_ring3_bench")
+            (fx>= sk-us 0) (fx>= sk-rtt 0) (fx> ctr 0) (fx> seal 0))
+       (map "r3_ctr_cyc" ctr
+            "r3_seal_cyc" seal
+            "r3_ctr_ns" (cycles-to-ns ctr tsc-khz)
+            "r3_seal_us" (cycles-to-us seal tsc-khz)
+            "tsc_skew_us" sk-us
+            "tsc_rtt_us" sk-rtt
+            "aborts" aborts))
+      ((and allow-noisy (noisy-preempt-p out) (fx< tries 5))
+       (progn
+         (print-err (cat "  [noisy-abort] CAP-B4 Ring-3 tlb_wait timeout, retry " (str (fx+ tries 1)) "/5"))
+         (run-b4-ring3-once work golden-test pin tsc-khz allow-noisy (fx+ tries 1) (fx+ aborts 1))))
+      (t
+       (error (cat "CAP-B4 Ring-3 SYS_KEYSTORE_OP run failed: rc=" (str (at r 0))
+                   " ctr=" (str ctr) " seal=" (str seal) " sk=" (str sk-us)
+                   " out=" (s/trim out) " err=" (s/trim err)))))))
 
 ;; Append sample value v to list stored under key in map m.
 (def- add-sample ((m map) (key str) (v i64)) -> map
@@ -1164,9 +1233,125 @@
        "rtt_b4_s0" (get (stats (get m "s0_tsc_rtt_us")) "max")
        "rtt_b4_r3" (get (stats (get m "r3_tsc_rtt_us")) "max")))
 
+;; Record one interleaved PQ=0 + PQ=1 S6 pair into sample map m.
+(def- record-pq-pair ((m map) (s0 map) (s1 map)) -> map
+  (let* ((ab (fx+ (get-or s0 "aborts" 0) (get-or s1 "aborts" 0)))
+         (m1 (add-abort m "ab_b4_pq_timed" ab))
+         (m2 (add-sample
+               (add-sample
+                 (add-sample
+                   (add-sample
+                     (add-sample
+                       (add-sample
+                         (add-sample
+                           (add-sample m1 "pq0_wall_us" (get s0 "wall_us"))
+                           "pq0_stage1_us" (get s0 "stage1_us"))
+                         "pq0_first_flush_us" (get s0 "first_flush_us"))
+                       "pq1_wall_us" (get s1 "wall_us"))
+                     "pq1_stage1_us" (get s1 "stage1_us"))
+                   "pq1_first_flush_us" (get s1 "first_flush_us"))
+                 "pq1_verify_cyc" (get s1 "pq_cyc"))
+               "pq1_verify_us" (get s1 "pq_us"))))
+    (add-sample
+      (add-sample
+        (add-sample
+          (add-sample
+            (add-sample
+              (add-sample
+                (add-sample
+                  (add-sample m2 "pq_tsc_skew_us" (get s0 "tsc_skew_us"))
+                  "pq_tsc_skew_us" (get s1 "tsc_skew_us"))
+                "tsc_skew_us" (get s0 "tsc_skew_us"))
+              "tsc_skew_us" (get s1 "tsc_skew_us"))
+            "pq_tsc_rtt_us" (get s0 "tsc_rtt_us"))
+          "pq_tsc_rtt_us" (get s1 "tsc_rtt_us"))
+        "tsc_rtt_us" (get s0 "tsc_rtt_us"))
+      "tsc_rtt_us" (get s1 "tsc_rtt_us"))))
+
+;; Run n interleaved warmup pairs of CAP-B4 PQ (PQ=0 vs PQ=1 S6 cold reboot), alternating order each iteration.
+(def- warmup-b4-pq ((m map) (work str) (g0-img str) (g0-tpm str) (g1-img str) (g1-tpm str)
+                    (pin str) (tsc-khz i64) (an bool) (k i64) (n i64)) -> map (!fs-ro !fs !exec !io)
+  (if (fx>= k n) m
+    (let* ((_ (print-err (cat "  warmup CAP-B4 PQ    " (str (fx+ k 1)) "/" (str n))))
+           (k0 (cat work "/unified.elf"))
+           (k1 (cat work "/unified_pq.elf"))
+           (s-pair (if (fx= (fxand k 1) 0)
+                     (let ((a (run-b4-pq-s6-once work k0 g0-img g0-tpm pin nil tsc-khz an 0 0))
+                           (b (run-b4-pq-s6-once work k1 g1-img g1-tpm pin t tsc-khz an 0 0)))
+                       (cons a b))
+                     (let ((b (run-b4-pq-s6-once work k1 g1-img g1-tpm pin t tsc-khz an 0 0))
+                           (a (run-b4-pq-s6-once work k0 g0-img g0-tpm pin nil tsc-khz an 0 0)))
+                       (cons a b))))
+           (ab (fx+ (get-or (car s-pair) "aborts" 0) (get-or (cdr s-pair) "aborts" 0))))
+      (warmup-b4-pq (add-abort m "ab_b4_pq_warmup" ab) work g0-img g0-tpm g1-img g1-tpm pin tsc-khz an (fx+ k 1) n))))
+
+;; Run n interleaved timed pairs of CAP-B4 PQ (PQ=0 vs PQ=1 S6 cold reboot), alternating order each iteration.
+(def- timed-b4-pq ((m map) (work str) (g0-img str) (g0-tpm str) (g1-img str) (g1-tpm str)
+                   (pin str) (tsc-khz i64) (an bool) (k i64) (n i64)) -> map (!fs-ro !fs !exec !io)
+  (if (fx>= k n) m
+    (let* ((k0 (cat work "/unified.elf"))
+           (k1 (cat work "/unified_pq.elf"))
+           (s-pair (if (fx= (fxand k 1) 0)
+                     (let ((a (run-b4-pq-s6-once work k0 g0-img g0-tpm pin nil tsc-khz an 0 0))
+                           (b (run-b4-pq-s6-once work k1 g1-img g1-tpm pin t tsc-khz an 0 0)))
+                       (cons a b))
+                     (let ((b (run-b4-pq-s6-once work k1 g1-img g1-tpm pin t tsc-khz an 0 0))
+                           (a (run-b4-pq-s6-once work k0 g0-img g0-tpm pin nil tsc-khz an 0 0)))
+                       (cons a b))))
+           (s0 (car s-pair))
+           (s1 (cdr s-pair)))
+      (print-err (cat "  timed  CAP-B4 PQ    " (str (fx+ k 1)) "/" (str n)
+                      " pq0_wall=" (str (get s0 "wall_us"))
+                      " pq1_wall=" (str (get s1 "wall_us"))
+                      " mldsa65_cyc=" (str (get s1 "pq_cyc"))
+                      " (" (str (get s1 "pq_us")) " us)"))
+      (timed-b4-pq (record-pq-pair m s0 s1) work g0-img g0-tpm g1-img g1-tpm pin tsc-khz an (fx+ k 1) n))))
+
+;; Build the structured cap_b4_pq JSON object from interleaved PQ=0 vs PQ=1 S6 samples.
+(def- build-cap-b4-pq-report ((m map) (pin str) (medium str) (tsc-khz i64) (warmup i64) (iters i64)
+                              (quiet bool) (load-before str) (load-after str)) -> map
+  (let* ((pq0-w (stats (get m "pq0_wall_us")))
+         (pq0-s1 (stats (get m "pq0_stage1_us")))
+         (pq0-ff (stats (get m "pq0_first_flush_us")))
+         (pq1-w (stats (get m "pq1_wall_us")))
+         (pq1-s1 (stats (get m "pq1_stage1_us")))
+         (pq1-ff (stats (get m "pq1_first_flush_us")))
+         (v-cyc (stats (get m "pq1_verify_cyc")))
+         (v-us (stats (get m "pq1_verify_us")))
+         (sk-max (get (stats (get m "pq_tsc_skew_us")) "max"))
+         (rtt-max (get (stats (get m "pq_tsc_rtt_us")) "max")))
+    (map "protocol" (cat "interleaved_" (str warmup) "_warmup_" (str iters) "_timed_4vcpu_s6_cold_reboot_ab")
+         "kernel_pq0" "release_unified_elf_pq0"
+         "kernel_pq1" "release_unified_pq_elf_pq1_mldsa65_zero_simd"
+         "clock_wall" "host_CLOCK_MONOTONIC"
+         "clock_leaf" "guest_serialized_lfence_rdtsc_cycles_converted_via_kvm_tsc_khz"
+         "fsync_medium" medium
+         "pinned_cpus" pin
+         "tsc_khz" tsc-khz
+         "warmup_iters" warmup
+         "timed_iters" iters
+         "quiet_window" (if quiet (json/json-true) (json/json-false))
+         "host_loadavg_before" load-before
+         "host_loadavg_after" load-after
+         "max_vcpu_tsc_skew_us" sk-max
+         "tsc_skew_rtt_us" rtt-max
+         "mldsa65_verify_label" "In-guest Ring-0 cap_mldsa65_verify (FIPS 204 ML-DSA-65 ctx=AOSTS1, 20/20 --strict-unpriv leaves, 0 SIMD/FP/x87 in leaf/.alien.leaves)"
+         "mldsa65_verify_cycles" v-cyc
+         "mldsa65_verify_us" v-us
+         "s6_pq0_wall_us" pq0-w
+         "s6_pq0_stage1_us" pq0-s1
+         "s6_pq0_first_flush_us" pq0-ff
+         "s6_pq1_wall_us" pq1-w
+         "s6_pq1_stage1_us" pq1-s1
+         "s6_pq1_first_flush_us" pq1-ff
+         "delta_median_wall_us" (fx- (get pq1-w "median") (get pq0-w "median"))
+         "delta_median_stage1_us" (fx- (get pq1-s1 "median") (get pq0-s1 "median"))
+         "delta_median_first_flush_us" (fx- (get pq1-ff "median") (get pq0-ff "median")))))
+
 ;; Build the per-suite noisy preemption aborts breakdown map across all stages.
 (def- build-aborts-by-suite ((m map)) -> map
   (map "provision_s6" (get-or m "ab_provision_s6" 0)
+       "provision_pq1_s6" (get-or m "ab_provision_pq1_s6" 0)
        "cap_b1_b2_warmup" (get-or m "ab_b1_b2_warmup" 0)
        "cap_b1_b2_timed" (get-or m "ab_b1_b2_timed" 0)
        "cap_b3_warmup" (get-or m "ab_b3_warmup" 0)
@@ -1179,10 +1364,12 @@
        "cap_b4_comp_timed" 0
        "cap_b4_ring3_warmup" (get-or m "ab_b4_ring3_warmup" 0)
        "cap_b4_ring3_timed" (get-or m "ab_b4_ring3_timed" 0)
+       "cap_b4_pq_warmup" (get-or m "ab_b4_pq_warmup" 0)
+       "cap_b4_pq_timed" (get-or m "ab_b4_pq_timed" 0)
        "validation" (get-or m "ab_validation" 0)))
 
-;; Build the structured JSON report map for CAP-B1..CAP-B4.
-(def- build-report ((st map) (sk map) (host-meta map) (val map) (warmup i64) (iters i64)
+;; Build the structured JSON report map for CAP-B1..CAP-B4 and CAP-B4 PQ.
+(def- build-report ((st map) (sk map) (host-meta map) (val map) (pq-rep map) (warmup i64) (iters i64)
                     (tsc-khz i64) (medium str)) -> map
   (map "schema" "alien-os-capstone-bench/2"
        "profile" "CAPSTONE-KVM-V21"
@@ -1270,7 +1457,27 @@
                           "seal_4k_cycles" (get st "b4_seal_cyc")
                           "seal_4k_us" (get st "b4_seal_us")
                           "fresh_commit_cycles" (get st "b4_fresh_cyc")
-                          "fresh_commit_us" (get st "b4_fresh_us")))))
+                          "fresh_commit_us" (get st "b4_fresh_us")))
+       "cap_b4_pq" pq-rep))
+
+;; Print concise CAP-B4 PQ A/B summary lines to stdout.
+(def- print-pq-summary ((pq-rep map) (out-json str)) -> bool !io
+  (let* ((vc (get pq-rep "mldsa65_verify_cycles"))
+         (vu (get pq-rep "mldsa65_verify_us"))
+         (w0 (get pq-rep "s6_pq0_wall_us"))
+         (w1 (get pq-rep "s6_pq1_wall_us"))
+         (s0 (get pq-rep "s6_pq0_stage1_us"))
+         (s1 (get pq-rep "s6_pq1_stage1_us")))
+    (progn
+      (print (cat "CAP-B4 PQ mldsa65_verify=" (fmt-int (get vc "median")) " cyc ("
+                  (fmt-us (get vu "median")) ", min=" (fmt-us (get vu "min"))
+                  ", p95=" (fmt-us (get vu "p95")) ")"))
+      (print (cat "CAP-B4 PQ S6 wall pq0=" (fmt-us (get w0 "median")) " vs pq1=" (fmt-us (get w1 "median"))
+                  " (delta=" (str (get pq-rep "delta_median_wall_us")) " us); stage1 pq0="
+                  (fmt-us (get s0 "median")) " vs pq1=" (fmt-us (get s1 "median"))
+                  " (delta=" (str (get pq-rep "delta_median_stage1_us")) " us)"))
+      (print (cat "updated cap_b4_pq in " out-json))
+      t)))
 
 ;; Print human-readable benchmark summary lines to stdout.
 (def- print-summary ((st map) (sk map) (aborts i64) (tsc-khz i64) (medium str) (quiet bool)
@@ -1366,7 +1573,50 @@
        "host_loadavg_before" load-before
        "host_loadavg_after" load-after))
 
-;; Execute the complete Capstone benchmark and validation flow inside work directory.
+;; Execute ONLY the interleaved CAP-B4 PQ A/B suite inside work directory and update cap_b4_pq in out-json.
+(def- run-pq-only-in-work ((work str) (opts map) (pin str) (warmup i64) (iters i64) (allow-noisy bool)
+                           (load-before str) (quiet-window bool)) -> i64 (!fs-ro !fs !exec !io)
+  (let* ((out-json (get-or opts "out-json" "bench/alien_os/capstone/results.json"))
+         (medium (detect-fsync-medium work)))
+    (print-err (cat "capstone bench (--only-pq): work=" work " medium=" medium " pin=" pin
+                    " warmup=" (str warmup) " iters=" (str iters)
+                    " quiet_window=" (if quiet-window "true" "false")
+                    " loadavg=" load-before))
+    (build-unified work)
+    (let* ((tsc-khz (probe-tsc-khz work pin))
+           (golden-rel (cat work "/golden_rel.img"))
+           (golden-pq-rel (cat work "/golden_pq_rel.img"))
+           (golden-blank (cat work "/golden_v21_blank.img"))
+           (golden-pq-blank (cat work "/golden_pq_blank.img"))
+           (golden-pq0-img (cat work "/golden_pq0_s6.img"))
+           (golden-pq0-tpm (cat work "/golden_pq0_s6.tpm"))
+           (golden-pq1-img (cat work "/golden_pq1_s6.img"))
+           (golden-pq1-tpm (cat work "/golden_pq1_s6.tpm"))
+           (_ (pack-w3-disk work (cat work "/unified.elf") golden-rel))
+           (_ (pack-w3-disk work (cat work "/unified_pq.elf") golden-pq-rel))
+           (_ (make-blank-r3-disk golden-rel golden-blank))
+           (_ (make-blank-r3-disk golden-pq-rel golden-pq-blank))
+           (_ (provision-v21-s6-golden-kern work (cat work "/unified.elf") golden-blank pin
+                                            golden-pq0-img golden-pq0-tpm nil allow-noisy 0 0))
+           (_ (provision-v21-s6-golden-kern work (cat work "/unified_pq.elf") golden-pq-blank pin
+                                            golden-pq1-img golden-pq1-tpm t allow-noisy 0 0))
+           (m0 (warmup-b4-pq (map) work golden-pq0-img golden-pq0-tpm golden-pq1-img golden-pq1-tpm
+                             pin tsc-khz allow-noisy 0 warmup))
+           (m1 (timed-b4-pq m0 work golden-pq0-img golden-pq0-tpm golden-pq1-img golden-pq1-tpm
+                            pin tsc-khz allow-noisy 0 iters))
+           (load-after (read-loadavg))
+           (pq-rep (build-cap-b4-pq-report m1 pin medium tsc-khz warmup iters quiet-window load-before load-after))
+           (base-obj (if (sh/file-p out-json)
+                       (let ((dec (json/decode (read-file out-json))))
+                         (if (and (eq (car dec) 'ok) (mapp (cdr dec)))
+                           (cdr dec)
+                           (map "schema" "alien-os-capstone-bench/2")))
+                       (map "schema" "alien-os-capstone-bench/2"))))
+      (write-file out-json (cat (json/encode-pretty (put base-obj "cap_b4_pq" pq-rep)) "\n"))
+      (print-pq-summary pq-rep out-json)
+      0)))
+
+;; Execute the complete Capstone benchmark (CAP-B1..CAP-B4 + CAP-B4 PQ) and validation flow inside work directory.
 (def- run-suite-in-work ((work str) (opts map) (cpuinfo (list str)) (ncpus i64) (pin str)
                          (warmup i64) (iters i64) (allow-noisy bool) (load-before str)
                          (quiet-window bool)) -> i64 (!fs-ro !fs !exec !io)
@@ -1381,15 +1631,23 @@
     (build-unified work)
     (let* ((tsc-khz (probe-tsc-khz work pin))
            (golden-rel (cat work "/golden_rel.img"))
+           (golden-pq-rel (cat work "/golden_pq_rel.img"))
            (golden-test (cat work "/golden_test.img"))
            (golden-blank (cat work "/golden_v21_blank.img"))
+           (golden-pq-blank (cat work "/golden_pq_blank.img"))
            (golden-s6-img (cat work "/golden_v21_s6.img"))
            (golden-s6-tpm (cat work "/golden_v21_s6.tpm"))
+           (golden-pq1-img (cat work "/golden_pq1_s6.img"))
+           (golden-pq1-tpm (cat work "/golden_pq1_s6.tpm"))
            (_ (pack-w3-disk work (cat work "/unified.elf") golden-rel))
+           (_ (pack-w3-disk work (cat work "/unified_pq.elf") golden-pq-rel))
            (_ (pack-w3-disk work (cat work "/unified_test.elf") golden-test))
            (_ (make-blank-r3-disk golden-rel golden-blank))
+           (_ (make-blank-r3-disk golden-pq-rel golden-pq-blank))
            (ab-prov (provision-v21-s6-golden work golden-blank pin golden-s6-img golden-s6-tpm allow-noisy 0 0))
-           (m0 (add-abort (map) "ab_provision_s6" ab-prov))
+           (ab-pq-prov (provision-v21-s6-golden-kern work (cat work "/unified_pq.elf") golden-pq-blank pin
+                                                     golden-pq1-img golden-pq1-tpm t allow-noisy 0 0))
+           (m0 (add-abort (add-abort (map) "ab_provision_s6" ab-prov) "ab_provision_pq1_s6" ab-pq-prov))
            (m1w (warmup-b1b2 m0 work golden-rel pin allow-noisy 0 warmup))
            (m1 (timed-b1b2 m1w work golden-rel pin allow-noisy 0 iters))
            (m2w (warmup-b3 m1 work golden-test pin allow-noisy 0 warmup))
@@ -1402,23 +1660,31 @@
            (m5 (timed-b4-comp m4 work golden-test pin tsc-khz 0 iters))
            (m5r (warmup-b4-ring3 m5 work golden-test pin tsc-khz allow-noisy 0 warmup))
            (m5b (timed-b4-ring3 m5r work golden-test pin tsc-khz allow-noisy 0 iters))
+           (pq-load-before (read-loadavg))
+           (m5pw (warmup-b4-pq m5b work golden-s6-img golden-s6-tpm golden-pq1-img golden-pq1-tpm
+                               pin tsc-khz allow-noisy 0 warmup))
+           (m5p (timed-b4-pq m5pw work golden-s6-img golden-s6-tpm golden-pq1-img golden-pq1-tpm
+                             pin tsc-khz allow-noisy 0 iters))
+           (pq-load-after (read-loadavg))
            (val-pair (run-validation-pass work golden-rel golden-blank golden-s6-img golden-s6-tpm pin allow-noisy))
            (val (car val-pair))
-           (m6 (add-abort m5b "ab_validation" (cdr val-pair)))
+           (m6 (add-abort m5p "ab_validation" (cdr val-pair)))
            (load-after (read-loadavg))
            (st (compute-all-stats m6))
            (sk (compute-skew-map m6))
+           (pq-rep (build-cap-b4-pq-report m6 pin medium tsc-khz warmup iters quiet-window pq-load-before pq-load-after))
            (noisy-aborts (get-or m6 "noisy_aborts" 0))
            (aborts-by-suite (build-aborts-by-suite m6))
-           (total-4vcpu-boots (fx+ 4 (fx+ (fx* 6 (fx+ warmup iters)) noisy-aborts)))
+           (total-4vcpu-boots (fx+ 5 (fx+ (fx* 8 (fx+ warmup iters)) noisy-aborts)))
            (host-meta (build-host-meta cpuinfo ncpus pin (linux-release) medium tsc-khz sk noisy-aborts aborts-by-suite
                                        total-4vcpu-boots quiet-window load-before load-after))
-           (report (build-report st sk host-meta val warmup iters tsc-khz medium)))
+           (report (build-report st sk host-meta val pq-rep warmup iters tsc-khz medium)))
       (write-file out-json (cat (json/encode-pretty report) "\n"))
       (write-file out-light (render-svg st iters pin medium quiet-window load-before nil))
       (write-file out-dark (render-svg st iters pin medium quiet-window load-before t))
       (print-summary st sk noisy-aborts tsc-khz medium quiet-window load-before load-after
                      out-json out-light out-dark)
+      (print-pq-summary pq-rep out-json)
       0)))
 
 ;; Validate numeric CLI options, enforce quiet-window policy, and dispatch into work dir with cleanup.
@@ -1426,6 +1692,7 @@
   (let* ((warmup-raw (s/parse-uint (get-or opts "warmup" "3")))
          (iters-raw (s/parse-pos-int (get-or opts "iters" "15")))
          (allow-noisy (equal (get-or opts "allow-noisy" "0") "1"))
+         (only-pq (equal (get-or opts "only-pq" "0") "1"))
          (load-before (read-loadavg))
          (load1-x100 (parse-load1-x100 load-before))
          (quiet-window (and (fx>= load1-x100 0) (fx<= load1-x100 400))))
@@ -1447,12 +1714,33 @@
          (if (fx> (len custom-work) 0)
            (progn
              (sh/exec-timeout 10 nil (list "mkdir" "-p" custom-work) "")
-             (run-suite-in-work custom-work opts cpuinfo ncpus pin warmup-raw iters-raw
-                                allow-noisy load-before quiet-window))
+             (if only-pq
+               (run-pq-only-in-work custom-work opts pin warmup-raw iters-raw allow-noisy load-before quiet-window)
+               (run-suite-in-work custom-work opts cpuinfo ncpus pin warmup-raw iters-raw
+                                  allow-noisy load-before quiet-window)))
            (sh/with-temp-dir "alien-os-cap-bench"
              (lambda ((work str)) -> i64
-               (run-suite-in-work work opts cpuinfo ncpus pin warmup-raw iters-raw
-                                  allow-noisy load-before quiet-window)))))))))
+               (if only-pq
+                 (run-pq-only-in-work work opts pin warmup-raw iters-raw allow-noisy load-before quiet-window)
+                 (run-suite-in-work work opts cpuinfo ncpus pin warmup-raw iters-raw
+                                    allow-noisy load-before quiet-window))))))))))
+
+;; Print CLI usage and options to stdout.
+(def- print-usage () -> i64 !io
+  (progn
+    (print "Usage: build/alien-run --lib-dir lib bench/alien_os/capstone/run_bench.aln [OPTIONS]")
+    (print "  --pin C0,C1,C2,C3     Pin the 4 KVM vCPUs to explicit host CPU IDs")
+    (print "  --warmup N            Warmup iterations per suite (default: 3)")
+    (print "  --iters N             Timed iterations per suite (default: 15)")
+    (print "  --only-pq             Run only the interleaved CAP-B4 PQ (PQ=0 vs PQ=1 S6) A/B suite")
+    (print "  --allow-noisy         Allow execution when host 1-minute loadavg > 4.0")
+    (print "  --require-kvm         Fail closed if host prerequisites or /dev/kvm are unavailable")
+    (print "  --out-json PATH       Output JSON path (default: bench/alien_os/capstone/results.json)")
+    (print "  --out-svg-light PATH  Output light SVG path")
+    (print "  --out-svg-dark PATH   Output dark SVG path")
+    (print "  --work DIR            Stage binaries and disk/TPM images in DIR")
+    (print "  --help, -h            Show this help message and exit")
+    0))
 
 ;; Report a missing prerequisite as [FAIL] (exit 1) under --require-kvm or [SKIP] (exit 0) otherwise.
 (def- kvm-prereq-exit ((req bool) (msg str)) -> i64 !io
@@ -1460,11 +1748,12 @@
     (progn (print-err (cat "[FAIL] capstone bench (--require-kvm): " msg)) 1)
     (progn (print (cat "[SKIP] capstone bench: " msg)) 0)))
 
-;; Entrypoint: preflight host tools and /dev/kvm, then run CAP-B1..CAP-B4.
+;; Entrypoint: preflight host tools and /dev/kvm, then run CAP-B1..CAP-B4 + CAP-B4 PQ.
 (def xa-cli-main () -> i64 (!fs-ro !fs !exec !io !try)
   (let* ((opts (parse-args (cdr (sys-argv)) (map)))
          (req-kvm (equal (get-or opts "require-kvm" "0") "1")))
     (cond
+      ((equal (get-or opts "help" "0") "1") (print-usage))
       ((not (sh/exec-p "build/alien")) (kvm-prereq-exit req-kvm "build/alien not found"))
       ((not (sh/exec-p "build/alien-compiler")) (kvm-prereq-exit req-kvm "build/alien-compiler not found"))
       ((not (sh/exec-p "build/alien-run")) (kvm-prereq-exit req-kvm "build/alien-run not found"))
