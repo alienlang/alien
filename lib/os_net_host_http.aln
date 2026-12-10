@@ -599,7 +599,8 @@
                     (match (if is-tls (ent/os-net-entropy-host-tls-seed) (res/Ok ""))
                       ((res/Err e) (handle-pre-m1-fail hst1 dom-id op-id handle handle-gen hop e))
                       ((res/Ok seed)
-                       (let ((s4 (pipe/net-s4-commit (hs/hostloopstate-pipe hst1) op-id rt tkt pu handle handle-gen nil)))
+                       (let ((s4 (pipe/net-s4-commit-at (hs/hostloopstate-pipe hst1) op-id rt tkt pu
+                                                        handle handle-gen nil (th/os-net-tls-now-ms))))
                          (if (not (pipe/piperesult-ok s4))
                            (handle-pre-m1-fail (hs/os-net-host-loop-with-pipe hst1 (pipe/piperesult-pipe s4))
                                                dom-id op-id handle handle-gen hop (pipe/piperesult-code s4))

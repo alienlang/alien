@@ -18,12 +18,18 @@
     net-close-retire net-retire-sweep net-poll-v2 net-v2-reclaim-dom-receipts
     ;; Shared normative live-authority predicate & derived cuts (Section 2.4)
     net-live-authority-p net-normal-active-cut-p net-orderly-close-auth-p
+    ;; V3 sample-ms authority adapters, ListenCap minting & scalar loopback permit helpers
+    net-slot-anc-alive-at net-live-conn-authority-at net-live-listener-authority-at
+    net-mint-listen-cap
+    os-net-loopback-admit-ok os-net-loopback-ctrl-ok os-net-loopback-data-ok os-net-loopback-term-ok
     ;; 0-byte terminal RX K17 publication helper
     net-publish-zero-byte-terminal)
 
   (import os_net_abi :as abi)
   (import os_net_access :as acc)
+  (import os_net_profiles_v6 :as v6)
   (import os_net_core_state :as cs)
+  (import os_net_core_state_v3 :as v3)
   (import os_net_core :as core)
   (import os_net_core_route :as route)
   (import result :as res)
@@ -595,4 +601,182 @@
                  (dl (cs/oprecord-payload-delivered op))
                  (out (abi/make-netoutcome res-kind code ms (cs/nethandleentry-pub-status h)
                                            cl dl "" handle handle-gen (core/net-quarantined-p st))))
-            (core/net-publish-live st handle handle-gen (cs/PUB-CLASS-PEER) t out nil t clean-end)))))))
+            (core/net-publish-live st handle handle-gen (cs/PUB-CLASS-PEER) t out nil t clean-end))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. V3 Sample-Timestamp Authority Adapters, ListenCap Mint & Loopback Permits
+  ;; ---------------------------------------------------------------------------
+
+  ;; Walk slot-id and every ancestor slot at explicit sample-ms using unmodified acc/os-net-lease-ok.
+  (def- slot-anc-alive-at-loop ((st cs/NetBrokerState) (sid i64) (expected-ep i64)
+                                (sample-ms i64) (rem i64)) -> i64
+    (cond
+      ((fx<= sid 0) 1)
+      ((fx<= rem 0) 0)
+      ((not (has (cs/netbrokerstate-slots st) sid)) 0)
+      (t
+       (let ((s (get (cs/netbrokerstate-slots st) sid)))
+         (if (and (cs/netcaprecord-active s)
+                  (or (fx<= expected-ep 0) (fx= (cs/netcaprecord-slot-epoch s) expected-ep))
+                  (fx= (cs/netcaprecord-boot-id s) (cs/netbrokerstate-boot-id st))
+                  (fx= (cs/netcaprecord-net-epoch s) (cs/netbrokerstate-net-epoch st))
+                  (cs/net-owner-gen-live-p st (cs/netcaprecord-owner-dom s) (cs/netcaprecord-owner-gen s))
+                  (acc/os-net-lease-ok sample-ms (cs/netcaprecord-lease-exp s)))
+           (let ((pid (cs/netcaprecord-parent-slot-id s)))
+             (if (fx<= pid 0)
+               1
+               (slot-anc-alive-at-loop st pid (cs/netcaprecord-parent-slot-epoch s) sample-ms (fx- rem 1))))
+           0)))))
+
+  ;; Sample-threaded ancestor walk (v3 Section 2.2): consumes sample-ms (NEVER NetBrokerState.now-ms!)
+  ;; with unmodified acc/os-net-lease-ok across slot-id and every ancestor up to depth 8.
+  (def net-slot-anc-alive-at ((st cs/NetBrokerState) (slot-id i64) (sample-ms i64)) -> i64
+    (slot-anc-alive-at-loop st slot-id 0 sample-ms 9))
+
+  ;; Connection live-authority adapter at explicit in-cut sample-ms (v3 Section 2.2).
+  (def net-live-conn-authority-at ((st cs/NetBrokerState) (op-id i64) (slot-id i64)
+                                   (expected-slot-ep i64) (conn-id i64) (conn-gen i64)
+                                   (ifc-id i64) (expected-ifc-ep i64)
+                                   (live-tcp-gen i64) (expected-tcp-gen i64)
+                                   (sample-ms i64)) -> bool
+    (if (or (core/net-quarantined-p st)
+            (fx>= expected-slot-ep (cs/NET-MAX-ID))
+            (and (fx> expected-tcp-gen 0) (not (fx= live-tcp-gen expected-tcp-gen)))
+            (not (has (cs/netbrokerstate-slots st) slot-id)))
+      nil
+      (let* ((slot (get (cs/netbrokerstate-slots st) slot-id))
+             (odom (cs/netcaprecord-owner-dom slot))
+             (ogen (cs/netcaprecord-owner-gen slot))
+             (ifc-ok (if (fx< ifc-id 0)
+                       t
+                       (let ((is (get-or (cs/netbrokerstate-ifcs st) ifc-id nil)))
+                         (and (not (null is))
+                              (cs/netinterfacestate-ifc-up is)
+                              (fx= (cs/netinterfacestate-ifc-epoch is) expected-ifc-ep)))))
+             (conn-ok (if (fx<= conn-id 0)
+                        t
+                        (let ((c (get-or (cs/netbrokerstate-conns st) conn-id nil)))
+                          (and (not (null c))
+                               (fx= (cs/connrecord-conn-gen c) conn-gen)
+                               (or (fx<= op-id 0) (fx= (cs/connrecord-op-id c) op-id))
+                               (fx= (cs/connrecord-slot-id c) slot-id)
+                               (fx= (cs/connrecord-slot-epoch c) expected-slot-ep)
+                               (fx= (cs/connrecord-boot-id c) (cs/netbrokerstate-boot-id st))
+                               (fx= (cs/connrecord-owner-dom c) odom)
+                               (fx= (cs/connrecord-owner-gen c) ogen)
+                               (fx= (cs/connrecord-net-epoch c) (cs/netbrokerstate-net-epoch st))
+                               (acc/os-net-lease-ok sample-ms (cs/connrecord-lease-exp c))
+                               (or (fx< ifc-id 0)
+                                   (and (fx= (cs/connrecord-ifc-id c) ifc-id)
+                                        (fx= (cs/connrecord-ifc-epoch c) expected-ifc-ep))))))))
+        (and ifc-ok conn-ok
+             (cs/net-owner-gen-live-p st odom ogen)
+             (fx= (core/net-k14-cap-active slot conn-id conn-gen expected-slot-ep) 1)
+             (fx= (net-slot-anc-alive-at st slot-id sample-ms) 1)
+             (fx= (cs/netcaprecord-boot-id slot) (cs/netbrokerstate-boot-id st))
+             (fx= (cs/netcaprecord-net-epoch slot) (cs/netbrokerstate-net-epoch st))
+             (fx= (cs/netcaprecord-slot-epoch slot) expected-slot-ep)
+             (acc/os-net-lease-ok sample-ms (cs/netcaprecord-lease-exp slot))))))
+
+  ;; Listener live-authority adapter at explicit in-cut sample-ms (v3 Section 2.2); missing slot is DEAD.
+  (def net-live-listener-authority-at ((st cs/NetBrokerState) (handle i64)
+                                       (expected-handle-gen i64) (sample-ms i64)) -> bool
+    (if (core/net-quarantined-p st)
+      nil
+      (let* ((ext (cs/net-broker-v3-ext-or-empty st))
+             (lsn (v3/v3-lookup-live-listener ext handle expected-handle-gen)))
+        (if (or (null lsn) (not (v3/livelistenerentry-open lsn)))
+          nil
+          (let ((cap (v3/v3-lookup-listen-cap ext (v3/livelistenerentry-slot-id lsn))))
+            (if (null cap)
+              nil
+              (let* ((sid (v3/listencap-slot-id cap))
+                     (slot (get-or (cs/netbrokerstate-slots st) sid nil)))
+                (and (v3/listencap-active cap)
+                     (not (null slot))
+                     (cs/netcaprecord-active slot)
+                     (fx= (cs/netcaprecord-slot-epoch slot) (v3/listencap-slot-epoch cap))
+                     (fx= (v3/listencap-boot-id cap) (cs/netbrokerstate-boot-id st))
+                     (fx= (v3/listencap-net-epoch cap) (cs/netbrokerstate-net-epoch st))
+                     (cs/net-owner-gen-live-p st (v3/listencap-owner-dom cap) (v3/listencap-owner-gen cap))
+                     (acc/os-net-lease-ok sample-ms (v3/listencap-lease-exp cap))
+                     (fx= (net-slot-anc-alive-at st sid sample-ms) 1)))))))))
+
+  ;; Mint a certified ListenCap bound to an existing live NetCapRecord slot and exact certified policy row;
+  ;; lease-exp is derived strictly from the backing slot (caller-supplied lease-exp is ignored).
+  (def net-mint-listen-cap ((st cs/NetBrokerState) (caller cs/NetCaller) (is-kernel-init bool)
+                            (slot-id i64) (slot-ep i64) (lease-exp i64)
+                            (row v6/ListenGrantSpec)) -> (res/Result (pair cs/NetBrokerState v3/ListenCap) str)
+    (let* ((rdom (v6/listengrantspec-dom-id row))
+           (dom-id (if is-kernel-init rdom (cs/netcaller-dom-id caller)))
+           (p (get-or (cs/netbrokerstate-principals st) dom-id nil))
+           (slot (get-or (cs/netbrokerstate-slots st) slot-id nil)))
+      (cond
+        ((core/net-quarantined-p st) (res/Err "ERR_STATE: broker quarantined"))
+        ((and (not is-kernel-init) (not (cs/net-principal-live-p st caller)))
+         (res/Err "ERR_PRINCIPAL: caller principal not live"))
+        ((not (fx= rdom dom-id))
+         (res/Err "ERR_PERM: cross-domain ListenCap mint refused"))
+        ((or (null p) (not (cs/netprincipal-live p)) (cs/netprincipal-untrusted p)
+             (not (cs/netprincipal-net-recv-ok p)))
+         (res/Err "ERR_PERM: ListenCap target domain must be live, trusted, net_recv_ok"))
+        (t
+         (let ((dgen (if is-kernel-init (cs/netprincipal-domain-gen p) (cs/netcaller-domain-gen caller))))
+           (if (or (null slot) (not (cs/netcaprecord-active slot))
+                   (not (fx= (cs/netcaprecord-owner-dom slot) dom-id))
+                   (not (fx= (cs/netcaprecord-owner-gen slot) dgen))
+                   (not (fx= (cs/netcaprecord-slot-epoch slot) slot-ep))
+                   (not (fx= (cs/netcaprecord-boot-id slot) (cs/netbrokerstate-boot-id st)))
+                   (not (fx= (cs/netcaprecord-net-epoch slot) (cs/netbrokerstate-net-epoch st))))
+             (res/Err "ERR_PERM: ListenCap requires live owned NetCapRecord slot with matching epoch")
+             (match (v3/v3-mint-listen-cap (cs/net-broker-v3-ext-or-empty st) slot-id slot-ep
+                                           (cs/netbrokerstate-boot-id st) dom-id dgen
+                                           (cs/netbrokerstate-net-epoch st)
+                                           (cs/netcaprecord-lease-exp slot) row)
+               ((res/Err ec) (res/Err ec))
+               ((res/Ok pair-ec)
+                (res/Ok (cons (cs/net-broker-with-v3-ext st (car pair-ec)) (cdr pair-ec)))))))))))
+
+  ;; Pure scalar loopback ADMISSION permit (SYN, SYN-ACK, accept readiness; SINK-NET-LOOPBACK = 8).
+  (def os-net-loopback-admit-ok ((bind-ok i64) (listen-live i64) (src-dom i64) (dst-dom i64)
+                                 (src-hwm i64) (src-fhwm i64) (src-sinks i64)
+                                 (dst-hwm i64) (dst-fhwm i64) (dst-sinks i64)) -> bool
+    (and (fx= bind-ok 1) (fx= listen-live 1)
+         (acc/os-net-prov-ok src-hwm src-fhwm src-sinks 8)
+         (acc/os-net-prov-ok dst-hwm dst-fhwm dst-sinks 8)
+         (or (fx= src-dom dst-dom) (and (fx<= src-hwm 1) (fx<= dst-hwm 1)))))
+
+  ;; Pure scalar loopback CTRL-ACK permit (final handshake ACK, 0-payload ACK/window update).
+  (def os-net-loopback-ctrl-ok ((live-auth i64) (session-ok i64) (src-dom i64) (dst-dom i64)
+                                (src-hwm i64) (src-fhwm i64) (src-sinks i64)
+                                (dst-hwm i64) (dst-fhwm i64) (dst-sinks i64)) -> bool
+    (and (fx= live-auth 1) (fx= session-ok 1)
+         (acc/os-net-prov-ok src-hwm src-fhwm src-sinks 8)
+         (acc/os-net-prov-ok dst-hwm dst-fhwm dst-sinks 8)
+         (or (fx= src-dom dst-dom) (and (fx<= src-hwm 1) (fx<= dst-hwm 1)))))
+
+  ;; Pure scalar loopback DATA permit (len >= 1): delegates directly to unmodified acc/os-net-tx-chunk-ok.
+  (def os-net-loopback-data-ok ((anc-alive i64) (s-oneshot i64) (slot-active i64)
+                                (s-slot-ep i64) (live-slot-ep i64) (s-boot i64) (live-boot i64)
+                                (s-owner i64) (caller-dom i64) (s-gen i64) (caller-gen i64)
+                                (s-net-ep i64) (live-net-ep i64) (s-ifc-ep i64) (live-ifc-ep i64)
+                                (ifc-up i64) (conn-open i64) (sample-ms i64) (s-lease i64) (quar i64)
+                                (src-dom i64) (dst-dom i64)
+                                (src-hwm i64) (src-fhwm i64) (src-sinks i64)
+                                (dst-hwm i64) (dst-fhwm i64) (dst-sinks i64)
+                                (bytes-sent i64) (chunk-len i64) (max-bytes i64)) -> bool
+    (and (acc/os-net-tx-chunk-ok anc-alive s-oneshot slot-active s-slot-ep live-slot-ep s-boot live-boot
+                                 s-owner caller-dom s-gen caller-gen s-net-ep live-net-ep s-ifc-ep live-ifc-ep
+                                 ifc-up conn-open sample-ms s-lease quar src-hwm src-fhwm src-sinks 8
+                                 bytes-sent chunk-len max-bytes)
+         (acc/os-net-prov-ok dst-hwm dst-fhwm dst-sinks 8)
+         (or (fx= src-dom dst-dom) (and (fx<= src-hwm 1) (fx<= dst-hwm 1)))))
+
+  ;; Pure scalar loopback TERMINAL permit (0-byte FIN/EOF or RST without requiring len >= 1).
+  (def os-net-loopback-term-ok ((live-auth i64) (src-dom i64) (dst-dom i64)
+                                (src-hwm i64) (src-fhwm i64) (src-sinks i64)
+                                (dst-hwm i64) (dst-fhwm i64) (dst-sinks i64)) -> bool
+    (and (fx= live-auth 1)
+         (acc/os-net-prov-ok src-hwm src-fhwm src-sinks 8)
+         (acc/os-net-prov-ok dst-hwm dst-fhwm dst-sinks 8)
+         (or (fx= src-dom dst-dom) (and (fx<= src-hwm 1) (fx<= dst-hwm 1))))))
