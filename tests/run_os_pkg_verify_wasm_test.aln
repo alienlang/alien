@@ -1,0 +1,291 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_pkg_verify_wasm_test.aln -- End-to-end verification suite for the lazy
+;;; zero-import alien_pkg_verify.wasm hybrid Ed25519 + ML-DSA-65 verifier, build_store_pkg.aln,
+;;; and examples/alien_os/desktop/web/desktop_store_bridge.mjs.
+;;;
+;;; Specification: docs/ALIEN-OS-DESKTOP-V2-DESIGN.md Sections 2.2.3 and 5 (Wave V2-1).
+
+(import sh :as sh)
+(import str :as s)
+(import result :as res)
+(import crypto :as c)
+(import crypto_mldsa :as md)
+(import os_boot_codec :as bc)
+(import os_boot_sig :as sg)
+(import os_boot_blob :as bb)
+(import os_ui_profiles :as prof)
+
+;; Abort test immediately when ok is false.
+(def- need ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "run_os_pkg_verify_wasm_test: " msg))))
+
+;; Decode unsigned LEB128 u32 at byte i in b[0..end); returns (vec val next).
+(def- leb-u32 ((b str) (i i64) (end i64) (shift i64) (acc i64)) -> (vec i64)
+  (if (or (fx>= i end) (fx> shift 28)) (vec -1 i)
+    (let* ((x (byte b i)) (v (fxor acc (fxshl (fxand x 127) shift))))
+      (if (fx< x 128) (vec v (fx+ i 1)) (leb-u32 b (fx+ i 1) end (fx+ shift 7) v)))))
+
+;; Scan Wasm sections and return (vec import-sec-count mem-sec-count).
+(def- scan-wasm-secs ((b str) (pos i64) (imp-c i64) (mem-c i64)) -> (vec i64)
+  (if (fx>= pos (len b)) (vec imp-c mem-c)
+    (let* ((id (byte b pos))
+           (sz (leb-u32 b (fx+ pos 1) (len b) 0 0))
+           (n (at sz 0)) (body (at sz 1)))
+      (need (and (fx>= n 0) (fx<= (fx+ body n) (len b))) "truncated wasm section")
+      (scan-wasm-secs b (fx+ body n)
+                      (if (fx= id 2) (fx+ imp-c 1) imp-c)
+                      (if (fx= id 5) (fx+ mem-c 1) mem-c)))))
+
+;; Measure gzip byte size of file path.
+(def- gzip-size ((path str)) -> i64 (!io !fs-ro !exec)
+  (let ((r (sh/exec-cmd (list "sh" "-c" "set -o pipefail 2>/dev/null || true; command -v gzip >/dev/null 2>&1 && gzip -c \"$1\" | wc -c" "--" path) "")))
+    (need (fx= (at r 0) 0) (cat "gzip failed for " path))
+    (int (s/trim (at r 1)))))
+
+;; Build a single-byte string from integer byte value 0..255.
+(def- b1 ((v i64)) -> str (bc/bpk-u8 v))
+
+;; Build a Wasm 1.0 section with id and payload body (body length < 128).
+(def- wasm-sec ((id i64) (body str)) -> str
+  (cat (b1 id) (b1 (len body)) body))
+
+;; Build a Wasm 1.0 length-prefixed UTF-8 name (length < 128).
+(def- wasm-nm ((s0 str)) -> str
+  (cat (b1 (len s0)) s0))
+
+;; Encode one env.<fn> function import referencing type index tidx.
+(def- wasm-fn-imp ((fn-nm str) (tidx i64)) -> str
+  (cat (wasm-nm "env") (wasm-nm fn-nm) (b1 0) (b1 tidx)))
+
+;; Encode one env.memory import with flags=0x01 and [min-p, max-p] (< 128).
+(def- wasm-mem-imp ((min-p i64) (max-p i64)) -> str
+  (cat (wasm-nm "env") (wasm-nm "memory") (b1 2) (b1 1) (b1 min-p) (b1 max-p)))
+
+;; Encode one Wasm export entry (name, kind, idx < 128).
+(def- wasm-exp ((nm str) (kind i64) (idx i64)) -> str
+  (cat (wasm-nm nm) (b1 kind) (b1 idx)))
+
+;; Craft minimal Wasm 1.0 binaries exercising each pre-instantiation TC1 + Export-ABI negative case.
+(def- craft-neg-wasm ((variant str)) -> str
+  (let* ((hdr (cat (b1 0) "asm" (b1 1) (b1 0) (b1 0) (b1 0)))
+         ;; Types: 0 = ()->i32, 1 = (i64,i64)->i64, 2 = (i32)->i32
+         (t0 (cat (b1 96) (b1 0) (b1 1) (b1 127)))
+         (t1 (cat (b1 96) (b1 2) (b1 126) (b1 126) (b1 1) (b1 126)))
+         (t2 (cat (b1 96) (b1 1) (b1 127) (b1 1) (b1 127)))
+         (sec-type (wasm-sec 1 (cat (b1 3) t0 t1 t2)))
+         (imps-ok (cat (wasm-fn-imp "port_exec" 1) (wasm-fn-imp "port_read" 1)
+                       (wasm-fn-imp "port_wait" 1) (wasm-mem-imp 16 64)))
+         (sec-imp-ok (wasm-sec 2 (cat (b1 4) imps-ok)))
+         (sec-fn-ok (wasm-sec 3 (cat (b1 2) (b1 0) (b1 1))))
+         (sec-exp-ok (wasm-sec 7 (cat (b1 2) (wasm-exp "alien_lib_init" 0 3) (wasm-exp "worker_step" 0 4)))))
+    (cond
+      ((equal variant "missing_step")
+       (cat hdr sec-type sec-imp-ok (wasm-sec 3 (cat (b1 1) (b1 0)))
+            (wasm-sec 7 (cat (b1 1) (wasm-exp "alien_lib_init" 0 3)))))
+      ((equal variant "non_func_step")
+       (cat hdr sec-type sec-imp-ok sec-fn-ok
+            (wasm-sec 7 (cat (b1 2) (wasm-exp "alien_lib_init" 0 3) (wasm-exp "worker_step" 3 0)))))
+      ((equal variant "wrong_sig_step")
+       (cat hdr sec-type sec-imp-ok (wasm-sec 3 (cat (b1 2) (b1 0) (b1 2))) sec-exp-ok))
+      ((equal variant "defined_mem")
+       (cat hdr sec-type sec-imp-ok sec-fn-ok (wasm-sec 5 (cat (b1 1) (b1 1) (b1 1) (b1 16))) sec-exp-ok))
+      ((equal variant "pages_65")
+       (let ((imps65 (cat (wasm-fn-imp "port_exec" 1) (wasm-fn-imp "port_read" 1)
+                          (wasm-fn-imp "port_wait" 1) (wasm-mem-imp 16 65))))
+         (cat hdr sec-type (wasm-sec 2 (cat (b1 4) imps65)) sec-fn-ok sec-exp-ok)))
+      (t
+       (let ((imps-bad (cat imps-ok (wasm-fn-imp "evil_fn" 0))))
+         (cat hdr sec-type (wasm-sec 2 (cat (b1 5) imps-bad))
+              (wasm-sec 3 (cat (b1 2) (b1 0) (b1 1)))
+              (wasm-sec 7 (cat (b1 2) (wasm-exp "alien_lib_init" 0 4) (wasm-exp "worker_step" 0 5)))))))))
+
+;; Sign a custom (AppManifest, wasm-bytes) pair with the deterministic demo Store hybrid keypair.
+(def- sign-store-pkg ((m bc/AppManifest) (wb str)) -> str
+  (let* ((ed-seed (sha256 "alienos-v2-demo-store-ed25519-fixture-seed-v1"))
+         (ml-xi (sha256 "alienos-v2-demo-store-mldsa65-fixture-seed-v1"))
+         (ed-pk (res/ok-val (c/ed25519-public-key ed-seed)))
+         (ml-pk (md/keypair-pk (res/ok-val (md/mldsa-keygen 65 ml-xi))))
+         (kid (bc/bpk-key-id ed-pk ml-pk))
+         (aosa1-w (bc/bpk-aosa1-encode m))
+         (doc (cat aosa1-w (sha256 wb)))
+         (stmt (bc/bpk-stmt (sg/BPK-KIND-STORE-APP) (sha256 doc)))
+         (ed-sig (res/ok-val (c/ed25519-sign ed-seed stmt)))
+         (ml-sig (res/ok-val (md/mldsa-sign-deterministic 65 ml-xi stmt (sg/bpk-sig-ctx))))
+         (sigblk (bc/bpk-sigblock-encode (list (bc/make-sigentry kid ed-sig ml-sig)))))
+    (res/ok-val (bc/bpk-aospkg2-encode aosa1-w wb sigblk))))
+
+;; Construct a Store AppManifest with customizable policy and capability fields.
+(def- mk-man ((wb str) (tier i64) (sig-pol i64) (sinks i64) (fs-l (list bc/FsRequest))
+              (media i64) (consent i64) (cam i64) (mic i64)) -> bc/AppManifest
+  (bc/make-appmanifest "org.alien.calc" 1 0 0 1 1 65536 tier sig-pol (bc/bpk-zero32) 2 2 1 sinks 0
+                       (list (bc/make-appentry 4 (bb/bpk-blob-cid wb 65536) (len wb) "worker_step"))
+                       nil fs-l nil nil nil
+                       (list (bc/make-uirequest 1 3 1 consent media cam mic 2 4096000 "AlienCalc" (bc/bpk-zero32)))
+                       "AlienCalc"))
+
+;; Write all negative AOSPKG2 fixtures and an untrusted alternate Store anchor JSON into neg-dir.
+(def- emit-neg-fixtures ((neg-dir str) (calc-wb str)) -> bool (!fs)
+  (let* ((fs1 (list (bc/make-fsrequest 1 "docs" 0 1 1 2 0 1 0)))
+         (alt-ed-pk (res/ok-val (c/ed25519-public-key (sha256 "untrusted-alt-ed25519-seed"))))
+         (alt-ml-pk (md/keypair-pk (res/ok-val (md/mldsa-keygen 65 (sha256 "untrusted-alt-mldsa65-seed")))))
+         (alt-kid (prof/os-ui-prof-bytes-to-hex (bc/bpk-key-id alt-ed-pk alt-ml-pk)))
+         (alt-anc (cat "{\"format\":\"alien-os-store-anchor-v1\",\"role\":4,\"thr_store\":1,\"key_id\":\""
+                       alt-kid "\",\"ed25519_pk_hex\":\"" (prof/os-ui-prof-bytes-to-hex alt-ed-pk)
+                       "\",\"mldsa65_pk_hex\":\"" (prof/os-ui-prof-bytes-to-hex alt-ml-pk) "\"}")))
+    (write-file (sh/path-join neg-dir "alt_anchor.json") alt-anc)
+    (write-file (sh/path-join neg-dir "bad_tier64.aospkg2")
+                (sign-store-pkg (mk-man calc-wb 64 1 2 nil 0 0 0 0) calc-wb))
+    (write-file (sh/path-join neg-dir "bad_pol0.aospkg2")
+                (sign-store-pkg (mk-man calc-wb 32 0 2 nil 0 0 0 0) calc-wb))
+    (write-file (sh/path-join neg-dir "bad_pol2.aospkg2")
+                (sign-store-pkg (mk-man calc-wb 32 2 2 nil 0 0 0 0) calc-wb))
+    (write-file (sh/path-join neg-dir "bad_cam.aospkg2")
+                (sign-store-pkg (mk-man calc-wb 32 1 2 nil 0 0 1 0) calc-wb))
+    (write-file (sh/path-join neg-dir "bad_mic.aospkg2")
+                (sign-store-pkg (mk-man calc-wb 32 1 2 nil 0 0 0 1) calc-wb))
+    (write-file (sh/path-join neg-dir "bad_media.aospkg2")
+                (sign-store-pkg (mk-man calc-wb 32 1 2 nil 1 0 0 0) calc-wb))
+    (write-file (sh/path-join neg-dir "bad_sinks6.aospkg2")
+                (sign-store-pkg (mk-man calc-wb 32 1 6 nil 0 0 0 0) calc-wb))
+    (write-file (sh/path-join neg-dir "bad_fs1.aospkg2")
+                (sign-store-pkg (mk-man calc-wb 32 1 2 fs1 0 0 0 0) calc-wb))
+    (let* ((w1 (craft-neg-wasm "missing_step")) (w2 (craft-neg-wasm "non_func_step"))
+           (w3 (craft-neg-wasm "wrong_sig_step")) (w4 (craft-neg-wasm "defined_mem"))
+           (w5 (craft-neg-wasm "pages_65")) (w6 (craft-neg-wasm "bad_import")))
+      (write-file (sh/path-join neg-dir "abi_missing_step.aospkg2") (sign-store-pkg (mk-man w1 32 1 2 nil 0 0 0 0) w1))
+      (write-file (sh/path-join neg-dir "abi_non_func_step.aospkg2") (sign-store-pkg (mk-man w2 32 1 2 nil 0 0 0 0) w2))
+      (write-file (sh/path-join neg-dir "abi_wrong_sig.aospkg2") (sign-store-pkg (mk-man w3 32 1 2 nil 0 0 0 0) w3))
+      (write-file (sh/path-join neg-dir "abi_defined_mem.aospkg2") (sign-store-pkg (mk-man w4 32 1 2 nil 0 0 0 0) w4))
+      (write-file (sh/path-join neg-dir "abi_pages_65.aospkg2") (sign-store-pkg (mk-man w5 32 1 2 nil 0 0 0 0) w5))
+      (write-file (sh/path-join neg-dir "abi_bad_import.aospkg2") (sign-store-pkg (mk-man w6 32 1 2 nil 0 0 0 0) w6)))
+    t))
+
+;; Node v24 test driver script exercising DesktopStoreBridge positive and all 10 negative categories.
+(def- node-driver-js () -> str
+  (cat "import fs from 'node:fs';\n"
+       "import assert from 'node:assert/strict';\n"
+       "const { DesktopStoreBridge, readBoundedStream, sha256Hex, MAX_AOSPKG2_BYTES } = await import("
+       "'file://' + process.argv[2] + '/examples/alien_os/desktop/web/desktop_store_bridge.mjs');\n"
+       "const pvPath = process.argv[3], storeDir = process.argv[4], negDir = process.argv[5];\n"
+       "const pvBytes = new Uint8Array(fs.readFileSync(pvPath));\n"
+       "const pvSha = await sha256Hex(pvBytes);\n"
+       "const pkgOk = new Uint8Array(fs.readFileSync(storeDir + '/alien_calc.aospkg2'));\n"
+       "const ancOk = JSON.parse(fs.readFileSync(storeDir + '/store_anchor.json', 'utf8'));\n"
+       "const cids = JSON.parse(fs.readFileSync(storeDir + '/store_cids.json', 'utf8'));\n"
+       "// Lazy load check: 0 fetch before activation.\n"
+       "const br = new DesktopStoreBridge({ expectedWasmSha256: pvSha, loadWasmBytes: async () => pvBytes });\n"
+       "assert.equal(br.isLoaded(), false); assert.equal(br.fetchCount(), 0);\n"
+       "// (9) > 2,097,152 B streaming ingress rejected BEFORE appending and before waking verifier.\n"
+       "let yielded = 0;\n"
+       "async function* bigStream() { for (let i = 0; i < 6; i++) { yielded++; yield new Uint8Array(524288); } }\n"
+       "await assert.rejects(() => readBoundedStream(bigStream(), MAX_AOSPKG2_BYTES), (e) => e.code === 'ERR_LIMIT');\n"
+       "assert.equal(yielded, 5, 'overflow must reject on 5th 512 KiB chunk before appending');\n"
+       "const rBig = await br.verifyPackageStream(bigStream(), ancOk);\n"
+       "assert.equal(rBig.ok, false); assert.equal(rBig.code, 'ERR_LIMIT');\n"
+       "assert.equal(br.isLoaded(), false, 'oversized stream must not even load verifier wasm');\n"
+       "// Positive end-to-end verification.\n"
+       "const rOk = await br.verifyPackageStream([pkgOk.subarray(0, 1024), pkgOk.subarray(1024)], ancOk);\n"
+       "assert.equal(br.isLoaded(), true); assert.equal(br.fetchCount(), 1);\n"
+       "assert.equal(rOk.ok, true, 'positive verify failed: ' + JSON.stringify(rOk));\n"
+       "assert.equal(rOk.code, 'OK');\n"
+       "assert.equal(rOk.manifest_sha256, cids.manifest_sha256);\n"
+       "assert.equal(rOk.wasm_sha256, cids.wasm_sha256);\n"
+       "assert.equal(rOk.app_id, 'org.alien.calc'); assert.equal(rOk.app_name, 'AlienCalc');\n"
+       "assert.equal(rOk.app_svn, 1); assert.equal(rOk.min_os_svn, 1);\n"
+       "assert.equal(rOk.tier_mask, 32); assert.equal(rOk.entry_mask, 4);\n"
+       "assert.equal(rOk.trust_class, 2); assert.equal(rOk.sig_policy, 1); assert.equal(rOk.pub_present, 0);\n"
+       "assert.equal(rOk.thr_store, 1); assert.equal(rOk.n_store, 1); assert.equal(rOk.anchor_id_ok, 1);\n"
+       "assert.equal(rOk.tc1_ok, 1); assert.equal(rOk.holder_req, 3);\n"
+       "assert.equal(rOk.media_mask, 0); assert.equal(rOk.consent_mask, 0);\n"
+       "assert.equal(rOk.cam_sinks, 0); assert.equal(rOk.mic_sinks, 0);\n"
+       "assert.equal(rOk.ui_len, 1); assert.equal(rOk.fs_len, 0); assert.equal(rOk.net_len, 0);\n"
+       "assert.equal(rOk.ipc_len, 0); assert.equal(rOk.ks_len, 0); assert.equal(rOk.res_len, 0);\n"
+       "assert.equal(rOk.max_surfaces, 2); assert.equal(rOk.max_frame_bytes, 4096000);\n"
+       "assert.equal(rOk.dom_sinks_cap, 2); assert.equal(rOk.wasm_len, cids.wasm_bytes);\n"
+       "// (1) 1-bit flipped alien_calc.wasm inside AOSPKG2.\n"
+       "const dv = new DataView(pkgOk.buffer, pkgOk.byteOffset, pkgOk.byteLength);\n"
+       "const sbLen = dv.getUint32(9, true); const aosaLen = dv.getUint32(13, true);\n"
+       "const wasmOff = 13 + 4 + aosaLen; const sigOff = 13 + sbLen + 4 + 12 + 1;\n"
+       "const pFlipWasm = pkgOk.slice(); pFlipWasm[wasmOff + 16] ^= 1;\n"
+       "const r1 = await br.verifyPackageBytes(pFlipWasm, ancOk);\n"
+       "assert.equal(r1.ok, false, 'flipped wasm must fail');\n"
+       "// (2) 1-bit flipped Ed25519 sig (offset +32..+96 inside SigEntry).\n"
+       "const pFlipEd = pkgOk.slice(); pFlipEd[sigOff + 40] ^= 1;\n"
+       "const r2 = await br.verifyPackageBytes(pFlipEd, ancOk);\n"
+       "assert.equal(r2.ok, false); assert.equal(r2.code, 'ERR_SIG');\n"
+       "// (3) 1-bit flipped ML-DSA-65 sig (offset +96..+3405 inside SigEntry).\n"
+       "const pFlipMl = pkgOk.slice(); pFlipMl[sigOff + 120] ^= 1;\n"
+       "const r3 = await br.verifyPackageBytes(pFlipMl, ancOk);\n"
+       "assert.equal(r3.ok, false); assert.equal(r3.code, 'ERR_SIG');\n"
+       "// (4) Untrusted / mismatched store anchor key.\n"
+       "const altAnc = JSON.parse(fs.readFileSync(negDir + '/alt_anchor.json', 'utf8'));\n"
+       "const r4a = await br.verifyPackageBytes(pkgOk, altAnc);\n"
+       "assert.equal(r4a.ok, false); assert.equal(r4a.code, 'ERR_SIG'); assert.equal(r4a.n_store, 0);\n"
+       "const badKidAnc = { ...ancOk, key_id: '0'.repeat(64) };\n"
+       "const r4b = await br.verifyPackageBytes(pkgOk, badKidAnc);\n"
+       "assert.equal(r4b.ok, false); assert.equal(r4b.code, 'ERR_ANCHOR'); assert.equal(r4b.anchor_id_ok, 0);\n"
+       "// (5) Wrong tier (tier_mask=64) & (6) sig_policy!=1 / thr_store==0 & (7) capability escalations.\n"
+       "const polCases = ['bad_tier64','bad_pol0','bad_pol2','bad_cam','bad_mic','bad_media','bad_sinks6','bad_fs1'];\n"
+       "for (const nm of polCases) {\n"
+       "  const r = await br.verifyPackageBytes(new Uint8Array(fs.readFileSync(negDir + '/' + nm + '.aospkg2')), ancOk);\n"
+       "  assert.equal(r.ok, false, nm + ' must fail'); assert.equal(r.code, 'ERR_POLICY', nm + ' code');\n"
+       "}\n"
+       "const rThr0 = await br.verifyPackageBytes(pkgOk, { ...ancOk, thr_store: 0 });\n"
+       "assert.equal(rThr0.ok, false); assert.equal(rThr0.code, 'ERR_ANCHOR');\n"
+       "// (8) Pre-instantiation Wasm export-ABI negatives.\n"
+       "const abiCases = ['abi_missing_step','abi_non_func_step','abi_wrong_sig','abi_defined_mem','abi_pages_65','abi_bad_import'];\n"
+       "for (const nm of abiCases) {\n"
+       "  const r = await br.verifyPackageBytes(new Uint8Array(fs.readFileSync(negDir + '/' + nm + '.aospkg2')), ancOk);\n"
+       "  assert.equal(r.ok, false, nm + ' must fail'); assert.equal(r.code, 'ERR_WASM_ABI', nm + ' code');\n"
+       "  assert.equal(r.tc1_ok, 0, nm + ' tc1_ok');\n"
+       "}\n"
+       "assert.equal(br.fetchCount(), 1, 'verifier wasm must be fetched once');\n"
+       "// (10) Tampered alien_pkg_verify.wasm SHA-256 rejected by DesktopStoreBridge.\n"
+       "const pvTamper = pvBytes.slice(); pvTamper[pvTamper.length - 1] ^= 1;\n"
+       "const brBad = new DesktopStoreBridge({ expectedWasmSha256: pvSha, loadWasmBytes: async () => pvTamper });\n"
+       "await assert.rejects(() => brBad.ensureLoaded(), (e) => e.code === 'ERR_INTEGRITY');\n"
+       "console.log('[PASS] desktop_store_bridge: positive + 10 negative fixture categories verified');\n"))
+
+;; Main test runner: compile pkg_verify_wasm, run build_store_pkg, and run Node v24 E2E assertions.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "alien-pkg-verify-test-"
+    (lambda ((tdir str)) -> i64
+      (let* ((pv-out (sh/path-join tdir "alien_pkg_verify.wasm"))
+             (store-dir (sh/path-join tdir "store"))
+             (neg-dir (sh/path-join tdir "neg"))
+             (_mk (sh/exec-cmd (list "mkdir" "-p" store-dir neg-dir) ""))
+             (rpv (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O1"
+                                     "--wasm-compact" "--wasm-strip" "--wasm-no-eh"
+                                     "--wasm-max-pages" "1024" "--lib-dir" "lib"
+                                     "--file" "examples/alien_os/desktop/pkg_verify_wasm.aln"
+                                     "--out-obj" pv-out) ""))
+             (_okpv (need (fx= (at rpv 0) 0) (cat "pkg_verify_wasm compile failed: " (at rpv 2))))
+             (pvb (read-file pv-out))
+             (pvsc (scan-wasm-secs pvb 8 0 0))
+             (_pvsc (need (and (fx= (at pvsc 0) 0) (fx= (at pvsc 1) 1))
+                          "alien_pkg_verify.wasm must have 0 imports and 1 defined memory"))
+             (pvgz (gzip-size pv-out))
+             (_pvcap (need (fx<= pvgz 163840) (cat "alien_pkg_verify.wasm gz exceeds 160 KiB: " (str pvgz))))
+             (rbp (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib"
+                                     "examples/alien_os/desktop/build_store_pkg.aln"
+                                     "--out-dir" store-dir) ""))
+             (_okbp (need (fx= (at rbp 0) 0) (cat "build_store_pkg failed: " (at rbp 2))))
+             (calc-path (sh/path-join store-dir "alien_calc.wasm"))
+             (calc-wb (read-file calc-path))
+             (calc-gz (gzip-size calc-path))
+             (_ccap (need (fx<= calc-gz 35840) (cat "alien_calc.wasm gz exceeds 35 KiB: " (str calc-gz))))
+             (_neg (emit-neg-fixtures neg-dir calc-wb))
+             (node (sh/which "node")))
+        (print (cat "[PASS] pkg_verify_wasm: 0 imports, 1 memory, " (str (len pvb)) " B (" (str pvgz) " B gz <= 160 KiB)\n"))
+        (print (cat "[PASS] build_store_pkg: alien_calc.wasm " (str (len calc-wb)) " B (" (str calc-gz) " B gz <= 35 KiB)\n"))
+        (if (null node)
+          (progn
+            (print "[SKIP] run_os_pkg_verify_wasm_test: node not found\n")
+            0)
+          (let* ((js-path (sh/path-join tdir "driver.mjs"))
+                 (_wj (write-file js-path (node-driver-js)))
+                 (rn (sh/exec-cmd (list node js-path (sys-getcwd) pv-out store-dir neg-dir) "")))
+            (print (at rn 1))
+            (if (not (fx= (at rn 0) 0))
+              (progn (print (at rn 2)) (need nil "node desktop_store_bridge E2E failed") 1)
+              0)))))))
