@@ -123,6 +123,12 @@ static bool check_io_span(uint64_t off, size_t len) {
     return true;
 }
 
+#ifdef ADM_TEST_FAULT_INJECT
+typedef ssize_t (*AdmTestPwriteHookFn)(int fd, const char *name, const uint8_t *buf, size_t len, uint64_t off,
+                                       int *out_errno);
+AdmTestPwriteHookFn g_adm_test_pwrite_hook = NULL;
+#endif
+
 static int pwrite_all(AdmStore *store, int fd, const char *name, const uint8_t *buf, size_t len, uint64_t off,
                       int *out_err) {
     if (!check_io_span(off, len)) {
@@ -140,7 +146,23 @@ static int pwrite_all(AdmStore *store, int fd, const char *name, const uint8_t *
     }
     size_t done = 0;
     while (done < len) {
-        ssize_t n = pwrite(fd, buf + done, len - done, (off_t)(off + (uint64_t)done));
+        ssize_t n;
+#ifdef ADM_TEST_FAULT_INJECT
+        if (g_adm_test_pwrite_hook != NULL) {
+            int herr = 0;
+            n = g_adm_test_pwrite_hook(fd, name, buf + done, len - done, off + (uint64_t)done, &herr);
+            if (n < 0) {
+                errno = (herr != 0) ? herr : EIO;
+            } else if ((size_t)n > len - done) {
+                errno = EIO;
+                n = -1;
+            }
+        } else {
+            n = pwrite(fd, buf + done, len - done, (off_t)(off + (uint64_t)done));
+        }
+#else
+        n = pwrite(fd, buf + done, len - done, (off_t)(off + (uint64_t)done));
+#endif
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
@@ -1527,25 +1549,38 @@ static AdmStatus open_root_dir_nofollow(const AdmStore *store, bool create_missi
     if (cont[0] != '\0') {
         size_t clen = strlen(cont);
         if (strncmp(root, cont, clen) == 0 && (root[clen] == '\0' || root[clen] == '/')) {
-            int base_fd = (cont[0] == '/')
-                ? open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-                : open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-            if (base_fd < 0) {
-                return ADM_ERR_PERSIST_FAILED;
-            }
-            AdmStatus cst = walk_components_nofollow(base_fd, (cont[0] == '/') ? cont + 1 : cont, false, &cur_fd);
-            if (cst != ADM_OK) {
-                if (cst == ADM_ERR_NOT_FOUND && create_missing) {
-                    return ADM_ERR_PERSIST_FAILED;
+            /* OS app containers on Apple (/var -> /private/var, /tmp -> /private/tmp) and Android (/data/data)
+             * traverse OS-owned symlinks; resolve container_path itself, then walk every component below with O_NOFOLLOW. */
+            cur_fd = open(cont, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (cur_fd < 0) {
+                if (errno == ENOENT) {
+                    return create_missing ? ADM_ERR_PERSIST_FAILED : ADM_ERR_NOT_FOUND;
                 }
-                return cst;
+                return ADM_ERR_PERSIST_FAILED;
             }
             rel = root + clen;
         }
     }
 
     if (cur_fd < 0) {
-        if (root[0] == '/') {
+        const char *last_slash = strrchr(root, '/');
+        if (last_slash != NULL && last_slash != root) {
+            size_t plen = (size_t)(last_slash - root);
+            if (plen >= 1024u) {
+                return ADM_ERR_BAD_ARG;
+            }
+            char parent[1024];
+            memcpy(parent, root, plen);
+            parent[plen] = '\0';
+            cur_fd = open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (cur_fd < 0) {
+                if (errno == ENOENT) {
+                    return create_missing ? ADM_ERR_PERSIST_FAILED : ADM_ERR_NOT_FOUND;
+                }
+                return ADM_ERR_PERSIST_FAILED;
+            }
+            rel = last_slash + 1;
+        } else if (root[0] == '/') {
             cur_fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
             rel = root + 1;
         } else {
