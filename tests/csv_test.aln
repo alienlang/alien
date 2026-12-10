@@ -272,6 +272,30 @@
               ((res/Err _) nil)
               ((res/Ok back) (equal (csv/csvtable-columns back) (vec (cat bom "k") "v")))))))))
 
+;; Reinterpret a value through a polymorphic runtime lookup to test forged struct fields under --strict-types.
+(def- (dyn-cast a b) ((x a)) -> b
+  (let ((k 1)) (vec-ref (vec 0 x) k)))
+
+;; Forged CsvOpts slots outside their declared ceilings must clamp instead of overflowing packed bit fields.
+(def- (forge-csvopts a) ((o csv/CsvOpts) (slot i64) (v a)) -> csv/CsvOpts
+  (let (((raw (vec a)) (dyn-cast o)))
+    (dyn-cast (vec-set raw slot v))))
+
+;; Verify out-of-range forged CsvOpts fields fail closed on parse and format without corrupting adjacent fields.
+(def- forged-opts-tests ((o csv/CsvOpts)) -> bool
+  (let* ((hi-rows (forge-csvopts o 6 524298))
+         (neg-cols (forge-csvopts o 7 -1))
+         (neg-field (forge-csvopts o 9 -1))
+         (big-field (forge-csvopts o 9 2097152))
+         (wide-row (cat (repeat-csv-fixture "a," 4096) "a\n")))
+    (and (err-has (csv/csv-parse-opts wide-row hi-rows) "max-cols")
+         (err-has (csv/csv-parse-opts "a,b\nc,d\n" neg-cols) "max-cols")
+         (err-has (csv/csv-parse-opts "ab\ncd\n" neg-field) "max-field-bytes")
+         (ok-is (csv/csv-parse-opts "ab,cd\nef,gh\n" big-field) (vec (vec "ab" "cd") (vec "ef" "gh")))
+         (ok-is (csv/csv-format-opts (vec (vec "ab" "cd")) big-field) "ab,cd\r\n")
+         (err-has (csv/csv-format-opts (vec (vec "ab" "cd")) neg-field) "max-field-bytes")
+         (err-has (csv/csv-format-opts (vec (vec "ab" "cd")) neg-cols) "max-cols"))))
+
 ;; Identify the failing class without requiring I/O or a throwing assertion.
 (def main () -> str
   (let ((o (csv/default-csv-opts)))
@@ -284,4 +308,5 @@
       ((not (numeric-tests)) "FAIL: numeric boundaries")
       ((not (finish-append-tests o)) "FAIL: csv-format-table-finish")
       ((not (bom-round-trip-tests o)) "FAIL: leading BOM round trip")
+      ((not (forged-opts-tests o)) "FAIL: forged CsvOpts bit-pack clamping")
       (t "ALL_TESTS_PASSED"))))

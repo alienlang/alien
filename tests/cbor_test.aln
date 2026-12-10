@@ -1066,7 +1066,37 @@
                (res/err-p (c/cbor-to-json bad-array)) (not (c/cbor-equal? bad-count bad-count))))
       (ck "forged summaries cannot bypass actual resource checks"
           (and (err-has? (c/cbor-encode-opts bad-bytes (c/cbor-opts 64 2 4)) "max-bytes")
-               (err-has? (c/cbor-encode-opts bad-items (c/cbor-opts 64 2 4)) "max-items"))))))
+               (err-has? (c/cbor-encode-opts bad-items (c/cbor-opts 64 2 4)) "max-items")))
+      (ck "forged 1-element array/map checks first item shape before trailing spine"
+          (let ((bad-arr1 (as-cbor (vec (raw-tag (arr nil)) 'cbor-record (list bad-body nilval) 1 1 1)))
+                (bad-map1 (as-cbor (vec (raw-tag (cmap nil)) 'cbor-record (list (cons bad-body nilval) (cons nilval nilval)) 1 1 1))))
+            (and (err-has? (c/cbor-encode bad-arr1) "invalid CBOR value shape")
+                 (err-has? (c/cbor-encode bad-map1) "invalid CBOR value shape"))))
+      (ck "deterministic decoder handles nested -0.0 keys linearly and rejects semantic duplicates"
+          (let* ((dup-arr (hx "a281f900000181f9800002"))
+                 (dup-map (hx "a2a2f9000001f938000201a2f9380002f980000102"))
+                 (ok-nest (hx "a281f93c000281f9800001")))
+            (and (err-has? (c/cbor-decode-deterministic dup-arr) "duplicate")
+                 (err-has? (c/cbor-decode-deterministic dup-map) "duplicate")
+                 (res/ok-p (c/cbor-decode-deterministic ok-nest)))))
+      (ck "deterministic and standard decode cache identical summary sizes and error precedence"
+          (let* ((w1 (hx "81fa47800000"))
+                 (w2 (hx "8281818101fa47800000"))
+                 (o (c/cbor-opts 2 100 9)))
+            (and (equal (c/cbor-decode w1) (c/cbor-decode-deterministic w1))
+                 (equal (c/cbor-decode w2) (c/cbor-decode-deterministic w2))
+                 (match (c/cbor-decode-deterministic w2)
+                   ((res/Ok v) (err-has? (c/cbor-encode-opts v o) "max-depth"))
+                   (_ nil)))))
+      (ck "cbor-from-json handles repeated small and wide BigInts without rebuilding power tables"
+          (let* ((b128 (* 18446744073709551616 18446744073709551616))
+                 (b256 (* b128 b128))
+                 (b512 (* b256 b256))
+                 (b600 (* b512 4294967296))
+                 (js (vec b128 (- 0 b128) b512 b600 (- 0 b600) b600)))
+            (match (c/cbor-from-json js)
+              ((res/Ok v) (match (c/cbor-to-json v) ((res/Ok back) (equal back js)) (_ nil)))
+              (_ nil)))))))
 
 ;; Exercises sequence policy and both standard/deterministic indefinite options.
 (def- t-policy ((tl Tally)) -> Tally
