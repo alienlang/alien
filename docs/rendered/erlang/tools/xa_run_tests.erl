@@ -3761,6 +3761,18 @@ xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ->
         ),
         xrt_mk_job(
             'temp-cmd',
+            "p5-diag-macro-link",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "p5t4",
+                xrt_aln_script(Repo, "tests/compiler/p5_diag_macro_link_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
             "o2-licm-loopsroa-soundness",
             "",
             al_vec([

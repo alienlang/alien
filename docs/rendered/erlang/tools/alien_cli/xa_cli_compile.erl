@@ -1,5 +1,5 @@
-% [Alien pure view (erlang) | 166 fns, 0 structs | 71 effectful]
-% effects: sys-exec=14
+% [Alien pure view (erlang) | 201 fns, 0 structs | 84 effectful]
+% effects: sys-exec=15
 -module(alien_mod).
 -export([xac_input_flags/1, xac_build_summary/4, xac_emit_build_ok/5, xac_build_staging_dir/1, xac_finish_build/6, xac_emit_build_fail/6, xac_build_xao/6, xac_air_full_prof_args/1, xac_air_dbg_args/2, xac_debug_info_err/1, xac_debug_bad_map/1, xac_debug_info_mode_err/1, xac_debug_maps/2, xac_abs_paths/3, xac_debug_import_paths/3, xac_debug_pair_paths/4, xac_str_insert/2, xac_str_lt_p/3, xac_debug_rt_names/3, xac_debug_rt_sources/3, xac_lisp_str_list/2, xac_debug_parts/2, xac_lisp_pair_list/2, xac_debug_spec/2, xac_debug_obj_flags/2, xac_debug_map_strs/2, xac_debug_push_each/3, xac_acr_opts_entry_p/1, xac_acr_opts_args/1, xac_run_elf_compile/3, xac_patch_elf_gc_size/2, xac_build_elf_as/6, xac_build_elf/5, xac_fast_eligible_p/1, xac_current_dir/0, xac_caller_path/2, xac_try_build_fast/3, xac_resolve_ext_bin/1, xac_run_built/5, xac_acr_obj_target_p/1, xac_acr_obj_kind/1, xac_apple_acr_obj_argv/3, xac_obj_compile_argv/3, xac_stock_obj_compile_argv/3, xac_prefix_link_args_loop/3, xac_find_host_bin/1, xac_android_clang_name/1, xac_ndk_env_probe/2, xac_find_android_clang/1, xac_find_win_linker/0, xac_llvm_ar_path_p/1, xac_find_apple_ar/0, xac_link_mode/1, xac_argv_quote_loop/2, xac_argv_to_cmdline/1, xac_preflight_link_tool/1, xac_wrap_link_args_loop/4, xac_build_win_link_argv/4, xac_build_host_link_argv/4, xac_link_soname/1, xac_soname_err/1, xac_staged_obj_name/1, xac_echo_cross_link_cmd/2, xac_do_compile_obj/3, xac_do_compile_with/4, xac_cleanup_opt_pair/1, xac_run_egraph_opt/3, xac_run_lean_on/5, xac_do_lean/3, xac_run_render_on/5, xac_do_render/3, xac_path_not_regular_p/1, xac_replace_all_loop/5, xac_replace_all/3, xac_do_fmt/3, xac_ensure_bundle_cached/2, xac_acr_no_needles_p/2, xac_acr_source_actor_free_p/1, xac_do_compile_file/5, xac_output_alias_st_p/3, xac_output_alias_p/2, xac_manifest_output_alias_loop/5, xac_build_output_alias_p/3, xac_dup_def_name/1, xac_dup_scan_forms/4, xac_dup_scan_files/3, xac_manifest_dup_paths/4, xac_manifest_dup_err/2, xac_top_def_name/1, xac_export_names_p/2, xac_run_shadow_scan/3, xac_run_shadowed_p/2, xac_validate_out_path/4, xac_validate_obj_outputs/2, xac_do_compile/3, xac_eval_limit_ok_p/1, xac_do_eval_fast/3, xac_probe_lean_exe/0, xac_count_byte_loop/4, xac_count_substr_loop/5, xac_count_substr/2, xac_count_lines/1, xac_lean_ident_start_p/1, xac_lean_ident_char_p/1, xac_lean_skip_char/3, xac_lean_forbidden_tok_p/1, xac_has_lean_warning_loop/3, xac_has_lean_warning_p/1, xac_lean_skip_line_comment/3, xac_lean_skip_block_comment/4, xac_lean_skip_str/3, xac_lean_skip_interp_str/3, xac_lean_count_hashes/4, xac_lean_match_hashes_p/4, xac_lean_skip_raw_str/4, xac_lean_scan_ident_end/3, xac_lc_first/1, xac_parse_lisp/1, xac_is_ws/1, xac_is_delim/1, xac_skip_comment/3, xac_skip_str_bytes/3, xac_push_wasm_flags/2]).
 
@@ -125,15 +125,761 @@ xac_finish_build_sized(Opts, Staged, Backend, Err, T0, EmitOk, KnownSz) ->
 xac_finish_build(Opts, Staged, Backend, Err, T0, EmitOk) ->
     xac_finish_build_sized(Opts, Staged, Backend, Err, T0, EmitOk, -1).
 
-%% Report a compile-stage failure via structured JSON or forwarded child stdout/stderr.
-% !caps: (!io !fs)
+%% True when rich diagnostic snippets/carets are disabled via `--diag-format=plain` or `ALIEN_DIAG_PLAIN=1`.
+% local
+% !caps: (!fs-ro !exec !try)
+% -spec xac_diag_plain_p(xac_opts()) -> boolean().
+xac_diag_plain_p(Opts) ->
+    ((maps:get("diag-format", Opts, nil) =:= "plain") orelse
+        (xac_getenv("ALIEN_DIAG_PLAIN") =:= "1")).
+
+%% Tail-recursive helper repeating single-char string `ch` `n` times.
+% local
+% -spec xac_diag_rep_loop(string(), integer(), xac_strlist()) -> string().
+xac_diag_rep_loop(Ch, N, Acc) ->
+    case (N =< 0) of
+        true -> bytes_concat(Acc);
+        false -> xac_diag_rep_loop(Ch, al_wrap((N - 1)), al_cons(Ch, Acc))
+    end.
+
+%% Repeat a single-char string `ch` `n` times (clamped to `0..256`).
+% local
+% -spec xac_diag_rep(string(), integer()) -> string().
+xac_diag_rep(Ch, N) ->
+    C = case (N < 0) of
+        true -> 0;
+        false -> case (N > 256) of
+            true -> 256;
+            false -> N
+        end
+    end,
+    xac_diag_rep_loop(Ch, C, nil).
+
+%% True for ASCII bytes that belong to a Lisp symbol token.
+% local
+% -spec xac_diag_sym_ch_p(integer()) -> boolean().
+xac_diag_sym_ch_p(C) ->
+    ((C > 32) andalso
+        (C < 127) andalso
+        (not (C =:= 40)) andalso
+        (not (C =:= 41)) andalso
+        (not (C =:= 91)) andalso
+        (not (C =:= 93)) andalso
+        (not (C =:= 34)) andalso
+        (not (C =:= 39)) andalso
+        (not (C =:= 59)) andalso
+        (not (C =:= 44)) andalso
+        (not (C =:= 96))).
+
+%% Extract 1-based line `target` from `text` (stripping trailing `\r`), or nil when out of range.
+% local
+% -spec xac_diag_line_loop(string(), integer(), integer(), integer(), integer()) -> any().
+xac_diag_line_loop(Text, I, N, Cur, Target) ->
+    case (I > N) of
+        true -> nil;
+        false ->
+            Nl = string_find(Text, "\n", I),
+            End = case (Nl < 0) of
+                true -> N;
+                false -> Nl
+            end,
+            case (Cur =:= Target) of
+                true -> E2 = case ((End > I) andalso (al_at(Text, al_wrap((End - 1))) =:= 13)) of
+                    true -> al_wrap((End - 1));
+                    false -> End
+                end,
+                al_sub(Text, I, E2);
+                false -> case (Nl < 0) of
+                    true -> nil;
+                    false -> xac_diag_line_loop(Text, al_wrap((Nl + 1)), N, al_wrap((Cur + 1)), Target)
+                end
+            end
+    end.
+
+%% First non-space/tab byte offset in `s` (or `len(s)` if blank).
+% local
+% -spec xac_diag_first_nonws(string(), integer(), integer()) -> integer().
+xac_diag_first_nonws(S, I, N) ->
+    case ((I >= N) orelse ((not (al_at(S, I) =:= 32)) andalso (not (al_at(S, I) =:= 9)))) of
+        true -> I;
+        false -> xac_diag_first_nonws(S, al_wrap((I + 1)), N)
+    end.
+
+%% Format a source-line snippet and caret underline block for `<file>:<lineno>[:<col>]`.
+% local
+% -spec xac_diag_render_span(string(), integer(), integer(), integer(), string()) -> string().
+xac_diag_render_span(File, Lineno, Col, Tlen, LineText) ->
+    Lnum = al_str(Lineno),
+    Pad = xac_diag_rep(" ", al_len(Lnum)),
+    Ln = al_len(LineText),
+    C0 = case (Col > 0) of
+        true -> al_wrap((Col - 1));
+        false -> xac_diag_first_nonws(LineText, 0, Ln)
+    end,
+    C1 = case (C0 > Ln) of
+        true -> Ln;
+        false -> C0
+    end,
+    W0 = case (Tlen > 0) of
+        true -> Tlen;
+        false -> al_wrap((Ln - C1))
+    end,
+    W = case (W0 < 1) of
+        true -> 1;
+        false -> case (W0 > 64) of
+            true -> 64;
+            false -> W0
+        end
+    end,
+    Loc = case (Col > 0) of
+        true -> (File ++ ":" ++ Lnum ++ ":" ++ al_str(Col));
+        false -> (File ++ ":" ++ Lnum)
+    end,
+    ("  --> " ++ Loc ++ "\n" ++ "  " ++ Lnum ++ " | " ++ LineText ++ "\n" ++ "  " ++ Pad ++ " | " ++ xac_diag_rep(" ", C1) ++ xac_diag_rep("^", W) ++ "\n").
+
+%% Walk backwards from `i` to find the start of a file path token in an error message.
+% local
+% -spec xac_diag_path_start(string(), integer()) -> integer().
+xac_diag_path_start(S, I) ->
+    case (I =< 0) of
+        true -> 0;
+        false ->
+            C = al_at(S, al_wrap((I - 1))),
+            case ((C =< 32) orelse
+                (C =:= 34) orelse
+                (C =:= 39) orelse
+                (C =:= 40) orelse
+                (C =:= 41) orelse
+                (C =:= 91)) of
+                true -> I;
+                false -> xac_diag_path_start(S, al_wrap((I - 1)))
+            end
+    end.
+
+%% Scan decimal digits starting at `i` in `s`, returning `(cons value next-idx)` or `nil`.
+% local
+% -spec xac_diag_scan_digits(string(), integer(), integer(), integer(), integer()) -> any().
+xac_diag_scan_digits(S, I, N, Acc, Cnt) ->
+    case ((I < N) andalso (al_at(S, I) >= 48) andalso (al_at(S, I) =< 57) andalso (Cnt < 9)) of
+        true -> xac_diag_scan_digits(
+            S,
+            al_wrap((I + 1)),
+            N,
+            al_wrap((al_wrap((Acc * 10)) + al_wrap((al_at(S, I) - 48)))),
+            al_wrap((Cnt + 1))
+        );
+        false -> case (Cnt > 0) of
+            true -> al_cons(Acc, I);
+            false -> nil
+        end
+    end.
+
+%% Parse the first `<path>.aln:<line>[:<col>]` span from `err`, returning `(vec path line col)` or `nil`.
+% local
+% -spec xac_diag_parse_span(string(), integer()) -> any().
+xac_diag_parse_span(Err, From) ->
+    Hit = string_find(Err, ".aln:", From),
+    case (Hit < 0) of
+        true -> nil;
+        false ->
+            N = al_len(Err),
+            D1 = xac_diag_scan_digits(Err, al_wrap((Hit + 5)), N, 0, 0),
+            case (D1 =:= nil orelse D1 =:= []) of
+                true -> xac_diag_parse_span(Err, al_wrap((Hit + 5)));
+                false ->
+                    Ps = xac_diag_path_start(Err, Hit),
+                    Path = al_sub(Err, Ps, al_wrap((Hit + 4))),
+                    Line = al_car(D1),
+                    P2 = al_cdr(D1),
+                    D2 = case ((P2 < N) andalso (al_at(Err, P2) =:= 58)) of
+                        true -> xac_diag_scan_digits(Err, al_wrap((P2 + 1)), N, 0, 0);
+                        false -> nil
+                    end,
+                    Col = case (D2 =:= nil orelse D2 =:= []) of
+                        true -> 0;
+                        false -> al_car(D2)
+                    end,
+                    case (Line > 0) of
+                        true -> al_vec([Path, Line, Col]);
+                        false -> xac_diag_parse_span(Err, al_wrap((Hit + 5)))
+                    end
+            end
+    end.
+
+%% Skip a string literal starting at `i` (just after opening `"`) and return `(cons next-i next-line)`.
+% local
+% -spec xac_diag_skip_str(string(), integer(), integer(), integer()) -> any().
+xac_diag_skip_str(S, I, N, Ln) ->
+    case (I >= N) of
+        true -> al_cons(I, Ln);
+        false -> case (al_at(S, I) =:= 92) of
+            true -> Nl = case ((al_wrap((I + 1)) < N) andalso (al_at(S, al_wrap((I + 1))) =:= 10)) of
+                true -> al_wrap((Ln + 1));
+                false -> Ln
+            end,
+            xac_diag_skip_str(S, al_wrap((I + 2)), N, Nl);
+            false -> case (al_at(S, I) =:= 34) of
+                true -> al_cons(al_wrap((I + 1)), Ln);
+                false -> case (al_at(S, I) =:= 10) of
+                    true -> xac_diag_skip_str(S, al_wrap((I + 1)), N, al_wrap((Ln + 1)));
+                    false -> xac_diag_skip_str(S, al_wrap((I + 1)), N, Ln)
+                end
+            end
+        end
+    end.
+
+%% Find the end of a symbol token starting at `i` in `s`.
+% local
+% -spec xac_diag_sym_end(string(), integer(), integer()) -> integer().
+xac_diag_sym_end(S, I, N) ->
+    case ((I < N) andalso al_truthy(xac_diag_sym_ch_p(al_at(S, I)))) of
+        true -> xac_diag_sym_end(S, al_wrap((I + 1)), N);
+        false -> I
+    end.
+
+%% Find the first occurrence of standalone symbol `sym` in `text` (skipping comments/strings; optionally only after `(`).
+% local
+% -spec xac_diag_find_tok(string(), integer(), integer(), integer(), integer(), string(), boolean(), boolean()) -> any().
+xac_diag_find_tok(Text, I, N, Ln, Lstart, Sym, CallOnly, PrevLp) ->
+    case (I >= N) of
+        true -> nil;
+        false ->
+            C = al_at(Text, I),
+            case (C =:= 10) of
+                true -> xac_diag_find_tok(
+                    Text,
+                    al_wrap((I + 1)),
+                    N,
+                    al_wrap((Ln + 1)),
+                    al_wrap((I + 1)),
+                    Sym,
+                    CallOnly,
+                    nil
+                );
+                false -> case (C =:= 59) of
+                    true -> Nl = string_find(Text, "\n", I),
+                    case (Nl < 0) of
+                        true -> nil;
+                        false ->
+                            xac_diag_find_tok(
+                                Text,
+                                al_wrap((Nl + 1)),
+                                N,
+                                al_wrap((Ln + 1)),
+                                al_wrap((Nl + 1)),
+                                Sym,
+                                CallOnly,
+                                nil
+                            )
+                    end;
+                    false -> case (C =:= 34) of
+                        true -> Sr = xac_diag_skip_str(Text, al_wrap((I + 1)), N, Ln),
+                        xac_diag_find_tok(
+                            Text,
+                            al_car(Sr),
+                            N,
+                            al_cdr(Sr),
+                            case (al_cdr(Sr) =:= Ln) of
+                                true -> Lstart;
+                                false -> al_car(Sr)
+                            end,
+                            Sym,
+                            CallOnly,
+                            nil
+                        );
+                        false -> case (C =:= 40) of
+                            true -> xac_diag_find_tok(Text, al_wrap((I + 1)), N, Ln, Lstart, Sym, CallOnly, true);
+                            false -> case al_truthy(xac_diag_sym_ch_p(C)) of
+                                true -> E = xac_diag_sym_end(Text, I, N),
+                                Tok = al_sub(Text, I, E),
+                                case ((Tok =:= Sym) andalso ((not al_truthy(CallOnly)) orelse al_truthy(PrevLp))) of
+                                    true -> al_vec([Ln, al_wrap((al_wrap((I - Lstart)) + 1)), al_len(Sym)]);
+                                    false -> xac_diag_find_tok(Text, E, N, Ln, Lstart, Sym, CallOnly, nil)
+                                end;
+                                false -> case ((C =:= 32) orelse (C =:= 9) orelse (C =:= 13)) of
+                                    true -> xac_diag_find_tok(Text, al_wrap((I + 1)), N, Ln, Lstart, Sym, CallOnly, PrevLp);
+                                    false -> xac_diag_find_tok(Text, al_wrap((I + 1)), N, Ln, Lstart, Sym, CallOnly, nil)
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Advance `(i, j)` past matching bytes of `a` and `b` for CLI bounded edit distance.
+% local
+% -spec xac_diag_skip_eq(string(), integer(), integer(), string(), integer(), integer()) -> any().
+xac_diag_skip_eq(A, I, Na, B, J, Nb) ->
+    case ((I < Na) andalso (J < Nb) andalso (al_at(A, I) =:= al_at(B, J))) of
+        true -> xac_diag_skip_eq(A, al_wrap((I + 1)), Na, B, al_wrap((J + 1)), Nb);
+        false -> al_cons(I, J)
+    end.
+
+%% Tail-recursive bounded Damerau-Levenshtein distance (`<= lim`, `lim <= 2`) for CLI typo hints.
+% local
+% -spec xac_diag_ed2_loop(any(), string(), integer(), string(), integer(), integer(), integer()) -> integer().
+xac_diag_ed2_loop(Stk, A, Na, B, Nb, Lim, Best) ->
+    case ((Stk =:= nil orelse Stk =:= []) orelse (Best =:= 0)) of
+        true -> Best;
+        false ->
+            It = al_car(Stk),
+            Rest = al_cdr(Stk),
+            Used = al_at(It, 2),
+            case (Used >= Best) of
+                true -> xac_diag_ed2_loop(Rest, A, Na, B, Nb, Lim, Best);
+                false ->
+                    Ij = xac_diag_skip_eq(A, al_at(It, 0), Na, B, al_at(It, 1), Nb),
+                    I = al_car(Ij),
+                    J = al_cdr(Ij),
+                    case ((I =:= Na) andalso (J =:= Nb)) of
+                        true -> xac_diag_ed2_loop(
+                            Rest,
+                            A,
+                            Na,
+                            B,
+                            Nb,
+                            Lim,
+                            case (Used < Best) of
+                                true -> Used;
+                                false -> Best
+                            end
+                        );
+                        false -> case (al_wrap((Used + 1)) >= Best) of
+                            true -> xac_diag_ed2_loop(Rest, A, Na, B, Nb, Lim, Best);
+                            false -> U1 = al_wrap((Used + 1)),
+                            S1 = case ((I < Na) andalso (J < Nb)) of
+                                true -> al_cons(al_vec([al_wrap((I + 1)), al_wrap((J + 1)), U1]), Rest);
+                                false -> Rest
+                            end,
+                            S2 = case (I < Na) of
+                                true -> al_cons(al_vec([al_wrap((I + 1)), J, U1]), S1);
+                                false -> S1
+                            end,
+                            S3 = case (J < Nb) of
+                                true -> al_cons(al_vec([I, al_wrap((J + 1)), U1]), S2);
+                                false -> S2
+                            end,
+                            S4 = case ((al_wrap((I + 1)) < Na) andalso
+                                (al_wrap((J + 1)) < Nb) andalso
+                                (al_at(A, I) =:= al_at(B, al_wrap((J + 1)))) andalso
+                                (al_at(A, al_wrap((I + 1))) =:= al_at(B, J))) of
+                                true -> al_cons(al_vec([al_wrap((I + 2)), al_wrap((J + 2)), U1]), S3);
+                                false -> S3
+                            end,
+                            xac_diag_ed2_loop(S4, A, Na, B, Nb, Lim, Best)
+                        end
+                    end
+            end
+    end.
+
+%% Lexicographical byte comparison `a < b` for deterministic CLI suggestion tie-breaking.
+% local
+% -spec xac_diag_str_lt(string(), string(), integer(), integer(), integer()) -> boolean().
+xac_diag_str_lt(A, B, I, Na, Nb) ->
+    case ((I >= Na) andalso (I >= Nb)) of
+        true -> nil;
+        false -> case (I >= Na) of
+            true -> true;
+            false -> case (I >= Nb) of
+                true -> nil;
+                false -> case (al_at(A, I) < al_at(B, I)) of
+                    true -> true;
+                    false -> case (al_at(A, I) > al_at(B, I)) of
+                        true -> nil;
+                        false -> xac_diag_str_lt(A, B, al_wrap((I + 1)), Na, Nb)
+                    end
+                end
+            end
+        end
+    end.
+
+%% True when `s` is an internal compiler-generated symbol that should never be suggested.
+% local
+% -spec xac_diag_internal_sym_p(string()) -> boolean().
+xac_diag_internal_sym_p(S) ->
+    case (al_len(S) =:= 0) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case case (al_len(S) >= 5) of true -> string_eq_at(S, 0, "__xa_"); false -> nil end of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case case (al_len(S) >= 6) of true -> string_eq_at(S, 0, "__xam_"); false -> nil end of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            case (al_len(S) >= 5) of true -> string_eq_at(S, 0, "__mg_"); false -> nil end
+                    end
+            end
+    end.
+
+%% Scan `text` for the closest distinct symbol to `sym` within edit distance `<= lim`, returning `(cons best-d best-s)`.
+% local
+% -spec xac_diag_suggest_in_src(string(), integer(), integer(), string(), integer(), integer(), any()) -> any().
+xac_diag_suggest_in_src(Text, I, N, Sym, Lim, BestD, BestS) ->
+    case (I >= N) of
+        true -> al_cons(BestD, BestS);
+        false ->
+            C = al_at(Text, I),
+            case (C =:= 59) of
+                true -> Nl = string_find(Text, "\n", I),
+                case (Nl < 0) of
+                    true -> al_cons(BestD, BestS);
+                    false -> xac_diag_suggest_in_src(Text, al_wrap((Nl + 1)), N, Sym, Lim, BestD, BestS)
+                end;
+                false -> case (C =:= 34) of
+                    true -> Sr = xac_diag_skip_str(Text, al_wrap((I + 1)), N, 1),
+                    xac_diag_suggest_in_src(Text, al_car(Sr), N, Sym, Lim, BestD, BestS);
+                    false -> case al_truthy(xac_diag_sym_ch_p(C)) of
+                        true -> E = xac_diag_sym_end(Text, I, N),
+                        Tok = al_sub(Text, I, E),
+                        Na = al_len(Sym),
+                        Nb = al_len(Tok),
+                        Df = case (Na >= Nb) of
+                            true -> al_wrap((Na - Nb));
+                            false -> al_wrap((Nb - Na))
+                        end,
+                        case ((Tok =:= Sym) orelse
+                            (Df > Lim) orelse
+                            al_truthy(xac_diag_internal_sym_p(Tok)) orelse
+                            ((Nb >= 1) andalso (al_at(Tok, 0) >= 48) andalso (al_at(Tok, 0) =< 57))) of
+                            true -> xac_diag_suggest_in_src(Text, E, N, Sym, Lim, BestD, BestS);
+                            false ->
+                                D = xac_diag_ed2_loop([al_vec([0, 0, 0])], Sym, Na, Tok, Nb, Lim, al_wrap((Lim + 1))),
+                                case ((D =< Lim) andalso
+                                    ((D < BestD) orelse
+                                        ((D =:= BestD) andalso
+                                            ((BestS =:= nil orelse BestS =:= []) orelse
+                                                al_truthy(xac_diag_str_lt(Tok, BestS, 0, Nb, al_len(BestS))))))) of
+                                    true -> xac_diag_suggest_in_src(Text, E, N, Sym, Lim, D, Tok);
+                                    false -> xac_diag_suggest_in_src(Text, E, N, Sym, Lim, BestD, BestS)
+                                end
+                        end;
+                        false -> xac_diag_suggest_in_src(Text, al_wrap((I + 1)), N, Sym, Lim, BestD, BestS)
+                    end
+                end
+            end
+    end.
+
+%% Scan a candidate list for the closest distinct symbol to `sym` within edit distance `<= lim`.
+% local
+% -spec xac_diag_best_in_list(string(), xac_strlist(), integer(), integer(), any()) -> any().
+xac_diag_best_in_list(Sym, Cands, Lim, BestD, BestS) ->
+    case (Cands =:= nil orelse Cands =:= []) of
+        true -> al_cons(BestD, BestS);
+        false ->
+            C = al_car(Cands),
+            Na = al_len(Sym),
+            Nb = al_len(C),
+            Df = case (Na >= Nb) of
+                true -> al_wrap((Na - Nb));
+                false -> al_wrap((Nb - Na))
+            end,
+            case ((C =:= Sym) orelse (Df > Lim) orelse al_truthy(xac_diag_internal_sym_p(C))) of
+                true -> xac_diag_best_in_list(Sym, al_cdr(Cands), Lim, BestD, BestS);
+                false ->
+                    D = xac_diag_ed2_loop([al_vec([0, 0, 0])], Sym, Na, C, Nb, Lim, al_wrap((Lim + 1))),
+                    case ((D =< Lim) andalso
+                        ((D < BestD) orelse
+                            ((D =:= BestD) andalso
+                                ((BestS =:= nil orelse BestS =:= []) orelse
+                                    al_truthy(xac_diag_str_lt(C, BestS, 0, Nb, al_len(BestS))))))) of
+                        true -> xac_diag_best_in_list(Sym, al_cdr(Cands), Lim, D, C);
+                        false -> xac_diag_best_in_list(Sym, al_cdr(Cands), Lim, BestD, BestS)
+                    end
+            end
+    end.
+
+%% Collect `<sname>-<field>` accessor names from a `struct`/`defstruct` field list.
+% local
+% -spec xac_diag_struct_fields(string(), any(), xac_strlist()) -> xac_strlist().
+xac_diag_struct_fields(Sname, Fields, Acc) ->
+    case (not (is_list(Fields) andalso Fields =/= [])) of
+        true -> Acc;
+        false ->
+            F = al_car(Fields),
+            Fn = case (is_atom(F) andalso (not (F =:= nil orelse F =:= []))) of
+                true -> string:lowercase(al_str(F));
+                false -> case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F)) andalso (not al_null(al_car(F)))) of
+                    true -> string:lowercase(al_str(al_car(F)));
+                    false -> nil
+                end
+            end,
+            xac_diag_struct_fields(
+                Sname,
+                al_cdr(Fields),
+                case al_truthy(Fn) of
+                    true -> al_cons((Sname ++ "-" ++ Fn), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Collect generated `make-<S>`, `<S>?`, and `<S>-<field>` names from top-level `struct`/`defstruct` forms.
+% local
+% -spec xac_diag_struct_cands_loop(any(), xac_strlist()) -> xac_strlist().
+xac_diag_struct_cands_loop(Forms, Acc) ->
+    case (not (is_list(Forms) andalso Forms =/= [])) of
+        true -> Acc;
+        false ->
+            F = al_car(Forms),
+            H = case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F)) andalso (not al_null(al_car(F)))) of
+                true -> string:lowercase(al_str(al_car(F)));
+                false -> ""
+            end,
+            case (((H =:= "struct") orelse (H =:= "defstruct")) andalso
+                al_pairp(al_cdr(F)) andalso
+                is_atom(al_car(al_cdr(F))) andalso
+                (not al_null(al_car(al_cdr(F))))) of
+                true ->
+                    Sn = string:lowercase(al_str(al_car(al_cdr(F)))),
+                    _Th1 = [("make-" ++ Sn) | al_cons((Sn ++ "?"), Acc)],
+                    _Th2 = xac_diag_struct_fields(Sn, al_cdr(al_cdr(F)), _Th1),
+                    xac_diag_struct_cands_loop(al_cdr(Forms), _Th2);
+                false -> xac_diag_struct_cands_loop(al_cdr(Forms), Acc)
+            end
+    end.
+
+%% Best-effort parse of `src` to collect generated struct accessor candidates (returns nil on parse errors).
+% local
+% !caps: !try
+% -spec xac_diag_struct_cands(string()) -> xac_strlist().
+xac_diag_struct_cands(Src) ->
+    Tr = al_try(fun() -> parse_lisp(Src) end),
+    case (al_at(Tr, 0) =:= ok) of
+        true -> xac_diag_struct_cands_loop(al_at(Tr, 1), nil);
+        false -> nil
+    end.
+
+%% Choose the closest "did you mean" candidate for `sym`: prefer user-defined / in-file symbols and struct
+%% accessors over builtins, require edit distance `<= 1` for length `<= 3`, and skip short builtin false positives.
+% local
+% !caps: !try
+% -spec xac_diag_suggest(string(), string()) -> any().
+xac_diag_suggest(Src, Sym) ->
+    N = al_len(Sym),
+    Lim = case (N =< 3) of
+        true -> 1;
+        false -> 2
+    end,
+    R1 = xac_diag_suggest_in_src(Src, 0, al_len(Src), Sym, Lim, 3, nil),
+    R2 = xac_diag_best_in_list(Sym, xac_diag_struct_cands(Src), Lim, al_car(R1), al_cdr(R1)),
+    case (not al_null(al_cdr(R2))) of
+        true -> al_cdr(R2);
+        false -> case (N < 3) of
+            true -> nil;
+            false -> al_cdr(xac_diag_best_in_list(
+    Sym,
+    [
+        "let",
+        "let*",
+        "cond",
+        "case",
+        "progn",
+        "lambda",
+        "list",
+        "vec",
+        "map",
+        "cat",
+        "str",
+        "len",
+        "put",
+        "get",
+        "has",
+        "del",
+        "sub",
+        "car",
+        "cdr",
+        "cons",
+        "null",
+        "not",
+        "and",
+        "equal",
+        "print",
+        "println",
+        "error",
+        "append",
+        "reverse",
+        "nth",
+        "vec-len",
+        "vec-ref",
+        "map-get",
+        "map-put",
+        "string-append",
+        "string-find"
+    ],
+    Lim,
+    3,
+    nil
+))
+        end
+    end.
+
+%% Extract the symbol token immediately following `needle` in `err`, or nil when absent.
+% local
+% -spec xac_diag_ident_after(string(), string()) -> any().
+xac_diag_ident_after(Err, Needle) ->
+    P = string_find(Err, Needle, 0),
+    case (P < 0) of
+        true -> nil;
+        false ->
+            S0 = al_wrap((P + al_len(Needle))),
+            E = xac_diag_sym_end(Err, S0, al_len(Err)),
+            case (E > S0) of
+                true -> al_sub(Err, S0, E);
+                false -> nil
+            end
+    end.
+
+%% Stat first and safely read a small regular source file (<= 2 MiB) for diagnostic snippet rendering, or nil.
+% local
+% !caps: (!fs-ro !try)
+% -spec xac_diag_read_src(any()) -> any().
+xac_diag_read_src(Path) ->
+    case ((Path =:= nil orelse Path =:= []) orelse (not is_list(Path))) of
+        true -> nil;
+        false ->
+            St = xac_try_stat(Path),
+            case ((St =:= nil orelse St =:= []) orelse
+                al_truthy(al_nth(3, St)) orelse
+                (not ((al_nth(2, St) band 61440) =:= 32768)) orelse
+                (al_car(St) < 0) orelse
+                (al_car(St) > 2097152)) of
+                true -> nil;
+                false ->
+                    Tr = al_try(fun() -> read_file(Path) end),
+                    case ((al_at(Tr, 0) =:= ok) andalso is_list(al_at(Tr, 1)) andalso (al_len(al_at(Tr, 1)) =< 2097152)) of
+                        true -> al_at(Tr, 1);
+                        false -> nil
+                    end
+            end
+    end.
+
+%% True when `p` looks like an internal CLI temp/staged/bundled/macro-expanded source file.
+% local
+% -spec xac_diag_temp_path_p(string()) -> boolean().
+xac_diag_temp_path_p(P) ->
+    ((string_find(P, "/.alien-build.", 0) >= 0) orelse
+        (string_find(P, "/xa_mac_", 0) >= 0) orelse
+        (string_find(P, "/xa_bundle_", 0) >= 0) orelse
+        (string_find(P, "/xa_src_", 0) >= 0)).
+
+%% True when span path `sp-path` refers to the user's original source file (never a synthetic temp file).
+% local
+% !caps: (!fs-ro !exec !try)
+% -spec xac_diag_span_user_p(string(), any()) -> boolean().
+xac_diag_span_user_p(SpPath, UserFp) ->
+    case al_truthy(xac_diag_temp_path_p(SpPath)) of
+        true -> nil;
+        false -> case ((UserFp =:= nil orelse UserFp =:= []) orelse (not is_list(UserFp))) of
+            true -> true;
+            false -> case (SpPath =:= UserFp) of
+                true -> true;
+                false -> R1 = xac_realpath(SpPath),
+                R2 = xac_realpath(UserFp),
+                (is_list(R1) andalso is_list(R2) andalso (R1 =:= R2))
+            end
+        end
+    end.
+
+%% Render caret snippet and optional "did you mean" hint by searching the user's original source file `fp`.
+% local
+% !caps: (!fs-ro !try)
+% -spec xac_enrich_diag_from_user(any(), string(), string()) -> string().
+xac_enrich_diag_from_user(Fp, Base, Err) ->
+    Src = xac_diag_read_src(Fp),
+    case ((Src =:= nil orelse Src =:= []) orelse
+        (not is_list(Fp)) orelse
+        al_truthy(xac_diag_temp_path_p(Fp))) of
+        true -> Err;
+        false ->
+            Ub = xac_diag_ident_after(Err, "Unbound variable: "),
+            Ar = case al_truthy(Ub) of
+                true -> nil;
+                false -> xac_diag_ident_after(Err, "Arity mismatch: ")
+            end,
+            Te = case (al_truthy(Ub) orelse al_truthy(Ar)) of
+                true -> nil;
+                false -> xac_diag_ident_after(Err, "Type error in ")
+            end,
+            Te2 = case (al_truthy(Te) andalso (al_len(Te) > 0) andalso (al_at(Te, al_wrap((al_len(Te) - 1))) =:= 58)) of
+                true -> al_sub(Te, 0, al_wrap((al_len(Te) - 1)));
+                false -> Te
+            end,
+            Tok = case Ub of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case Ar of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> Te2 end
+            end,
+            Loc = case al_truthy(Tok) of
+                true -> xac_diag_find_tok(Src, 0, al_len(Src), 1, 0, Tok, (not (Ar =:= nil orelse Ar =:= [])), nil);
+                false -> nil
+            end,
+            Ltxt = case al_truthy(Loc) of
+                true -> xac_diag_line_loop(Src, 0, al_len(Src), 1, al_at(Loc, 0));
+                false -> nil
+            end,
+            Snip = case al_truthy(Ltxt) of
+                true -> xac_diag_render_span(Fp, al_at(Loc, 0), al_at(Loc, 1), al_at(Loc, 2), Ltxt);
+                false -> ""
+            end,
+            Cand = case (al_truthy(Ub) andalso (string_find(Err, "did you mean", 0) < 0)) of
+                true -> xac_diag_suggest(Src, Ub);
+                false -> nil
+            end,
+            Hint = case al_truthy(Cand) of
+                true -> ("  hint: did you mean '" ++ Cand ++ "'?\n");
+                false -> ""
+            end,
+            case ((al_len(Snip) =:= 0) andalso (al_len(Hint) =:= 0)) of
+                true -> Err;
+                false -> (Base ++ Snip ++ Hint)
+            end
+    end.
+
+%% Append a source-line caret snippet and optional "did you mean" hint to `err` while preserving `err` intact.
+%% Always uses the original user `--file` path (`orig-file`) and never renders internal temp/expanded files.
+% local
+% !caps: (!fs-ro !exec !try)
+% -spec xac_enrich_diag(xac_opts(), string()) -> string().
+xac_enrich_diag(Opts, Err) ->
+    case (al_truthy(xac_diag_plain_p(Opts)) orelse (al_len(Err) =:= 0)) of
+        true -> Err;
+        false ->
+            Base = case (al_at(Err, al_wrap((al_len(Err) - 1))) =:= 10) of
+                true -> Err;
+                false -> (Err ++ "\n")
+            end,
+            UserFp = xac_orig_label(Opts, "file"),
+            Sp = xac_diag_parse_span(Err, 0),
+            case ((not (Sp =:= nil orelse Sp =:= [])) andalso
+                al_truthy(xac_diag_span_user_p(al_at(Sp, 0), UserFp))) of
+                true ->
+                    Disp = case (is_list(UserFp) andalso (not al_truthy(xac_diag_temp_path_p(UserFp)))) of
+                        true -> UserFp;
+                        false -> al_at(Sp, 0)
+                    end,
+                    Src = xac_diag_read_src(Disp),
+                    Ltxt = case al_truthy(Src) of
+                        true -> xac_diag_line_loop(Src, 0, al_len(Src), 1, al_at(Sp, 1));
+                        false -> nil
+                    end,
+                    case al_truthy(Ltxt) of
+                        true -> (Base ++ xac_diag_render_span(Disp, al_at(Sp, 1), al_at(Sp, 2), 0, Ltxt));
+                        false -> Err
+                    end;
+                false -> xac_enrich_diag_from_user(UserFp, Base, Err)
+            end
+    end.
+
+%% Report a compile-stage failure via structured JSON or forwarded child stdout/stderr (with rich carets/hints).
+% !caps: (!io !fs !exec !try)
 % -spec xac_emit_build_fail(xac_opts(), string(), string(), integer(), string(), integer()) -> integer().
 xac_emit_build_fail(Opts, Out, Err, Rc, Fallback, T0) ->
     Nrc = xac_norm_rc(Rc),
     case al_truthy(maps:get("json", Opts, nil)) of
         true -> xac_emit_json_err("compile", xac_pick_err_msg(Out, Err, Fallback), Nrc, T0);
         false ->
-            xac_forward_io(Out, Err),
+            xac_forward_io(Out, xac_enrich_diag(Opts, Err)),
             Nrc
     end.
 
@@ -335,9 +1081,46 @@ xac_air_dbg_args(Opts, Spec) ->
     Full = xac_air_full_prof_args(Opts),
     (al_sub(Full, 0, al_wrap((al_len(Full) - 1))) ++ " " ++ Spec ++ ")").
 
+%% True when `-g` is linking a Mach-O executable or shared library on an Apple target (needs `dsymutil` before `.o` removal).
+% local
+% -spec xac_apple_debug_link_p(xac_opts()) -> boolean().
+xac_apple_debug_link_p(Opts) ->
+    case (not al_null(maps:get("debug-info", Opts, nil))) of
+        true ->
+            case al_truthy(xac_apple_target_p(Opts)) of
+                true ->
+                    ((not al_null(maps:get("link-exe", Opts, nil))) orelse
+                        (not al_null(maps:get("link-shared", Opts, nil))) orelse
+                        (not al_null(maps:get("darwin-tmp-link", Opts, nil))));
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% True when Apple Mach-O linking can run on this host (native macOS, or explicit `ALIEN_APPLE_DSYM_TEST=1`
+%% test hook with both `$CC` and `$DSYMUTIL` set). Arbitrary `CC=gcc` on Linux is NOT treated as an Apple host.
+% local
+% !caps: (!fs-ro !exec !try)
+% -spec xac_apple_link_host_ok_p() -> boolean().
+xac_apple_link_host_ok_p() ->
+    case xac_host_darwin_p() of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (xac_getenv("ALIEN_APPLE_DSYM_TEST") =:= "1") of
+                true ->
+                    begin
+                        Cc = xac_getenv("CC"),
+                        Ds = xac_getenv("DSYMUTIL"),
+                        (is_list(Cc) andalso (al_len(Cc) > 0) andalso is_list(Ds) andalso (al_len(Ds) > 0))
+                    end;
+                false -> nil
+            end
+    end.
+
 %% Why `-g` cannot serve these build options (x86-64/AArch64 Linux static ELF/objects, Apple Silicon Mach-O
-%% `--out-obj` / `--link-staticlib`, and Windows x64 COFF `--out-obj` / `--link-staticlib`), or nil when it can
-%% or was not given. A `--debug-prefix-map` needs `-g` and the form OLD=NEW with a non-empty OLD.
+%% objects/archives/linked binaries on macOS, and Windows x64 COFF `--out-obj` / `--link-staticlib`), or nil when it
+%% can or was not given. A `--debug-prefix-map` needs `-g` and the form OLD=NEW with a non-empty OLD.
+% !caps: (!fs-ro !exec !try)
 % -spec xac_debug_info_err(xac_opts()) -> any().
 xac_debug_info_err(Opts) ->
     BadMap = xac_debug_bad_map(maps:get("debug-prefix-map-rev", Opts, nil)),
@@ -354,17 +1137,14 @@ xac_debug_info_err(Opts) ->
                     (not al_truthy(xac_windows_target_p(Opts))) andalso
                     (not al_truthy(xac_wasm_target_p(Opts)))) of
                     true -> ("-g is not supported for --target " ++ maps:get("target", Opts, nil) ++ " yet (x86-64/AArch64 Linux, Apple Silicon Mach-O, Windows x64 COFF, and wasm32 only, see docs/DEBUG-INFO.md)");
-                    false -> case (al_truthy(xac_apple_target_p(Opts)) andalso
-                        ((not al_null(maps:get("link-exe", Opts, nil))) orelse
-                            (not al_null(maps:get("link-shared", Opts, nil))) orelse
-                            (not al_null(maps:get("darwin-tmp-link", Opts, nil))))) of
-                        true -> ("-g is not supported with " ++ case (not al_null(maps:get("link-shared", Opts, nil))) of
+                    false -> case (al_truthy(xac_apple_debug_link_p(Opts)) andalso (not al_truthy(xac_apple_link_host_ok_p()))) of
+                        true -> ("-g with " ++ case (not al_null(maps:get("link-shared", Opts, nil))) of
     true -> "--link-shared";
     false -> case (not al_null(maps:get("link-exe", Opts, nil))) of
         true -> "--link-exe";
         false -> "temporary linking"
     end
-end ++ " on Apple targets (Mach-O debug info lives in the .o for dsymutil/lldb; use --out-obj <path.o> -g and link with clang, or --link-staticlib <path.a> -g)");
+end ++ " on Apple targets requires a macOS host with Apple clang and dsymutil (on Linux cross-compilation, use --out-obj <path.o> -g or --link-staticlib <path.a> -g)");
                         false -> case (al_truthy(xac_windows_target_p(Opts)) andalso
                             ((not al_null(maps:get("link-exe", Opts, nil))) orelse
                                 (not al_null(maps:get("link-shared", Opts, nil))))) of
@@ -2016,6 +2796,117 @@ xac_do_compile_obj(Opts, Compiler, T0) ->
         false -> xac_do_compile_obj_at(Opts, Compiler, T0)
     end.
 
+%% Host dsymutil tool for Apple `-g` links: `$DSYMUTIL` when vetted, else `dsymutil` on PATH.
+% local
+% !caps: (!fs-ro !exec !try)
+% -spec xac_find_apple_dsymutil() -> any().
+xac_find_apple_dsymutil() ->
+    Ev = xac_getenv("DSYMUTIL"),
+    Hit = case ((Ev =:= nil orelse Ev =:= []) orelse
+        (al_len(Ev) =:= 0) orelse
+        al_truthy(xac_has_bad_path_ctrl_p(Ev))) of
+        true -> nil;
+        false -> case al_truthy(xac_abs_path_p(Ev)) of
+            true -> case al_truthy(xac_jit_safe_exec_p(Ev)) of
+                true -> Ev;
+                false -> nil
+            end;
+            false -> case (string_find(Ev, "/", 0) >= 0) of
+                true -> nil;
+                false -> xac_find_host_bin(Ev)
+            end
+        end
+    end,
+    case (Hit =:= nil orelse Hit =:= []) of
+        true -> xac_find_host_bin("dsymutil");
+        false -> Hit
+    end.
+
+%% Preflight `dsymutil` when Apple `-g` linking needs `.dSYM` bundle generation before deleting the temp `.o`.
+% local
+% !caps: (!fs-ro !exec !try)
+% -spec xac_preflight_apple_dsymutil(xac_opts()) -> xac_result(any()).
+xac_preflight_apple_dsymutil(Opts) ->
+    case (not al_truthy(xac_apple_debug_link_p(Opts))) of
+        true -> [true];
+        false ->
+            Ds = xac_find_apple_dsymutil(),
+            case (Ds =:= nil orelse Ds =:= []) of
+                true ->
+                    al_cons(nil, ("-g with --" ++ case xac_link_mode(Opts) of
+    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+    _ ->
+        "link-exe"
+end ++ " on Apple targets requires 'dsymutil' to generate <out>.dSYM" ++ " (not found on PATH; install Xcode Command Line Tools or set DSYMUTIL=/abs/path/dsymutil)"));
+                false -> al_cons(true, Ds)
+            end
+    end.
+
+%% True when `path` exists as a symbolic link (via `lstat`, S_IFLNK = 0120000 = 40960).
+% local
+% !caps: (!fs-ro !try)
+% -spec xac_apple_symlink_p(string()) -> boolean().
+xac_apple_symlink_p(Path) ->
+    Lst = xac_try_lstat(Path),
+    ((not (Lst =:= nil orelse Lst =:= [])) andalso ((al_nth(2, Lst) band 61440) =:= 40960)).
+
+%% Run `dsymutil <dest> -o <dest>.dSYM.tmp.<ns>` while `staged-obj` still exists, refuse pre-existing
+%% `<dest>.dSYM` symlinks, atomically publish only on success, and clean up `dest` + partial bundle on failure.
+% local
+% !caps: (!io !fs !exec !try)
+% -spec xac_finish_apple_dsym(xac_opts(), string(), string(), string(), string(), boolean(), boolean(), boolean(), string(), string(), integer()) -> integer().
+xac_finish_apple_dsym(Opts, Dsymutil, Dest, StagedObj, TmpDir, EmitOk, WillRun, TmpLink, Bname, Lerr, T0) ->
+    DsymOut = (Dest ++ ".dSYM"),
+    StagedDsym = (DsymOut ++ ".tmp." ++ al_str(sys_time_ns())),
+    case al_truthy(xac_apple_symlink_p(DsymOut)) of
+        true ->
+            xac_safe_unlink(StagedObj),
+            xac_rm_temp_dir(TmpDir),
+            xac_safe_unlink(Dest),
+            xac_err_opts(Opts, "compile", ("refusing symlinked dSYM output: " ++ DsymOut), 1, T0);
+        false ->
+            Dex = sys_exec([Dsymutil, Dest, "-o", StagedDsym], ""),
+            Drc = al_nth(0, Dex),
+            Dout = al_nth(1, Dex),
+            Derr = al_nth(2, Dex),
+            xac_safe_unlink(StagedObj),
+            xac_rm_temp_dir(TmpDir),
+            case (not (Drc =:= 0)) of
+                true -> xac_rm_temp_dir(StagedDsym),
+                xac_safe_unlink(Dest),
+                xac_emit_build_fail(Opts, Dout, Derr, Drc, "dsymutil failed", T0);
+                false -> case al_null(xac_try_stat(StagedDsym)) of
+                    true -> xac_rm_temp_dir(StagedDsym),
+                    xac_safe_unlink(Dest),
+                    xac_err_opts(Opts, "compile", ("dsymutil did not produce expected bundle: " ++ DsymOut), 1, T0);
+                    false -> case al_truthy(xac_apple_symlink_p(DsymOut)) of
+                        true -> xac_rm_temp_dir(StagedDsym),
+                        xac_safe_unlink(Dest),
+                        xac_err_opts(Opts, "compile", ("refusing symlinked dSYM output: " ++ DsymOut), 1, T0);
+                        false -> case (not al_null(xac_try_lstat(DsymOut))) of
+                            true -> xac_rm_temp_dir(DsymOut);
+                            false -> nil
+                        end,
+                        case (not al_truthy(sys_rename(StagedDsym, DsymOut))) of
+                            true ->
+                                xac_rm_temp_dir(StagedDsym),
+                                xac_safe_unlink(Dest),
+                                xac_err_opts(Opts, "compile", ("could not publish dSYM bundle: " ++ DsymOut), 1, T0);
+                            false ->
+                                case al_truthy(EmitOk) of
+                                    true -> xac_emit_build_ok(Opts, Dest, Bname, Lerr, T0);
+                                    false -> nil
+                                end,
+                                case al_truthy(WillRun) of
+                                    true -> xac_run_built(Opts, Dest, TmpLink, Bname, T0);
+                                    false -> 0
+                                end
+                        end
+                    end
+                end
+            end
+    end.
+
 %% `xac-do-compile-obj` for a resolved destination: a temporary macOS link runs only under --run or --acr (like the
 %% Linux temporary ELF), prints no build line, and its executable is unlinked after the run.
 % local
@@ -2024,7 +2915,7 @@ xac_do_compile_obj(Opts, Compiler, T0) ->
 xac_do_compile_obj_at(Opts, Compiler, T0) ->
     xac_let_ok_with(
         e(xac_err_opts(Opts, "compile", e, 1, T0)),
-        (link_tool(xac_preflight_link_tool(Opts)))(),
+        (link_tool(xac_preflight_link_tool(Opts)))(dsymutil_tool(xac_preflight_apple_dsymutil(Opts))),
         begin
             OutObj = maps:get("out-obj", Opts, nil),
             LinkExe = maps:get("link-exe", Opts, nil),
@@ -2116,12 +3007,24 @@ xac_do_compile_obj_at(Opts, Compiler, T0) ->
                                         false -> "link-exe"
                                     end
                                 end,
-                                xac_safe_unlink(StagedObj),
+                                NeedDsym = (not ('dsymutil-tool' =:= nil orelse 'dsymutil-tool' =:= [])),
+                                case (not al_truthy(NeedDsym)) of
+                                    true -> xac_safe_unlink(StagedObj);
+                                    false -> nil
+                                end,
                                 case (not (Lrc =:= 0)) of
-                                    true -> xac_rm_temp_dir('tmp-dir'),
+                                    true -> case al_truthy(NeedDsym) of
+                                        true -> xac_safe_unlink(StagedObj);
+                                        false -> nil
+                                    end,
+                                    xac_rm_temp_dir('tmp-dir'),
                                     xac_emit_build_fail(Opts, Lout, Lerr, Lrc, (Bname ++ " failed"), T0);
                                     false -> case (not al_truthy(xac_regular_file_p(StagedLink))) of
-                                        true -> xac_rm_temp_dir('tmp-dir'),
+                                        true -> case al_truthy(NeedDsym) of
+                                            true -> xac_safe_unlink(StagedObj);
+                                            false -> nil
+                                        end,
+                                        xac_rm_temp_dir('tmp-dir'),
                                         case al_truthy(maps:get("json", Opts, nil)) of
                                             true -> xac_emit_json_err("compile", xac_pick_err_msg(Lout, Lerr, (Bname ++ " produced no output")), 1, T0);
                                             false ->
@@ -2129,16 +3032,35 @@ xac_do_compile_obj_at(Opts, Compiler, T0) ->
                                                 xac_err((Bname ++ " produced no output"))
                                         end;
                                         false -> case (not al_truthy(sys_rename(StagedLink, Dest))) of
-                                            true -> xac_rm_temp_dir('tmp-dir'),
-                                            xac_err_opts(Opts, "compile", ("could not publish output: " ++ Dest), 1, T0);
-                                            false -> xac_rm_temp_dir('tmp-dir'),
-                                            case al_truthy(EmitOk) of
-                                                true -> xac_emit_build_ok(Opts, Dest, Bname, Lerr, T0);
+                                            true -> case al_truthy(NeedDsym) of
+                                                true -> xac_safe_unlink(StagedObj);
                                                 false -> nil
                                             end,
-                                            case al_truthy(WillRun) of
-                                                true -> xac_run_built(Opts, Dest, TmpLink, Bname, T0);
-                                                false -> 0
+                                            xac_rm_temp_dir('tmp-dir'),
+                                            xac_err_opts(Opts, "compile", ("could not publish output: " ++ Dest), 1, T0);
+                                            false -> case al_truthy(NeedDsym) of
+                                                true -> xac_finish_apple_dsym(
+                                                    Opts,
+                                                    'dsymutil-tool',
+                                                    Dest,
+                                                    StagedObj,
+                                                    'tmp-dir',
+                                                    EmitOk,
+                                                    WillRun,
+                                                    TmpLink,
+                                                    Bname,
+                                                    Lerr,
+                                                    T0
+                                                );
+                                                false -> xac_rm_temp_dir('tmp-dir'),
+                                                case al_truthy(EmitOk) of
+                                                    true -> xac_emit_build_ok(Opts, Dest, Bname, Lerr, T0);
+                                                    false -> nil
+                                                end,
+                                                case al_truthy(WillRun) of
+                                                    true -> xac_run_built(Opts, Dest, TmpLink, Bname, T0);
+                                                    false -> 0
+                                                end
                                             end
                                         end
                                     end

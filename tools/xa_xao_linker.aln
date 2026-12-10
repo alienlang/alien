@@ -1,7 +1,7 @@
 
 ;; Return the single-line CLI usage string for alien-link.
 (def xal-usage-line () -> str
-  "Usage: alien-link --manifest <file> --out-elf|--out <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux|aarch64-apple-darwin] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [-O2] [--acr|--acr-coop] [--verify-ir] [--fp-contract=fast|off] [--a64-lse|--no-a64-lse] [--json] | --self-test | --help")
+  "Usage: alien-link --manifest <file> --out-elf|--out <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux|aarch64-apple-darwin|aarch64-apple-ios|aarch64-apple-ios-sim|x86_64-pc-windows-msvc] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [-O2] [--acr|--acr-coop] [--verify-ir] [--fp-contract=fast|off] [--a64-lse|--no-a64-lse] [--json] | --self-test | --help")
 
 ;; Check whether the leading CLI argument requests help (--help or -h).
 (def xal-help-arg-p ((cli-args xal-StrList)) -> bool
@@ -49,10 +49,14 @@
                           (vec-get-or opts 12 nil) (vec-get-or opts 13 "") a64-lse))
                   (target (at opts 8)))
              (cond
-               ((and (not (equal a64-lse "")) (not (or (equal target "aarch64-linux") (equal target "aarch64-apple-darwin"))))
+               ((and (not (equal a64-lse ""))
+                     (not (or (equal target "aarch64-linux")
+                              (equal target "aarch64-apple-darwin")
+                              (equal target "aarch64-apple-ios")
+                              (equal target "aarch64-apple-ios-sim"))))
                 (progn
                   (print (cat "ERROR: " (if (equal a64-lse "off") "--no-a64-lse" "--a64-lse")
-                              " is only supported on --target aarch64-linux or aarch64-apple-darwin"))
+                              " is only supported on AArch64 targets (aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim)"))
                   1))
                ((and (equal target "aarch64-apple-darwin") (not (equal (vec-get-or opts 13 "") "")))
                 (progn
