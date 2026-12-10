@@ -78,6 +78,8 @@ struct AdmDbHandle {
     AdmDbState state;
     AdmDurabilityLostFn dur_lost_cb;
     void *dur_lost_ctx;
+    uint32_t dur_cb_inflight;
+    pthread_t dur_cb_tid;
 
     /* Per-handle serialization mutex (recursive so trap drain on the trapping
      * host thread never self-deadlocks; strict order: op_mu -> adm_mu / call_mu -> q_mu). */
@@ -557,14 +559,10 @@ static void admit_release(AdmShell *sh, uint32_t slots, uint64_t bytes) {
  * Section 9 trap drain (race-free against concurrent adm_db_close, H2 / M1)
  * -------------------------------------------------------------------------- */
 
+static void invoke_dur_lost_cb(AdmDbHandle *h, uint64_t from_lsn, uint64_t to_lsn);
+
 static void drain_claimed_db(AdmDbHandle *db) {
     AdmShell *sh = db->shell;
-    AdmDurabilityLostFn cb = NULL;
-    void *cb_ctx = NULL;
-    pthread_mutex_lock(&sh->adm_mu);
-    cb = db->dur_lost_cb;
-    cb_ctx = db->dur_lost_ctx;
-    pthread_mutex_unlock(&sh->adm_mu);
 
     /* Serialize against any in-flight host-thread operation on this handle. */
     pthread_mutex_lock(&db->op_mu);
@@ -578,9 +576,7 @@ static void drain_claimed_db(AdmDbHandle *db) {
                 uint64_t seq = h->logs[i].log_seq;
                 if (h->ed_fd < 0) {
                     /* Cannot flush with closed edition dir: report unconfirmed range (M1). */
-                    if (cb != NULL) {
-                        cb(cb_ctx, prev_flushed + 1u, app_lsn);
-                    }
+                    invoke_dur_lost_cb(db, prev_flushed + 1u, app_lsn);
                 } else {
                     uint64_t new_flushed = prev_flushed;
                     if (adm_store_handle_flush_log(h, seq, &new_flushed) != ADM_OK) {
@@ -591,8 +587,8 @@ static void drain_claimed_db(AdmDbHandle *db) {
                         if (new_flushed > eff) {
                             eff = new_flushed;
                         }
-                        if (cb != NULL && eff < app_lsn) {
-                            cb(cb_ctx, eff + 1u, app_lsn);
+                        if (eff < app_lsn) {
+                            invoke_dur_lost_cb(db, eff + 1u, app_lsn);
                         }
                     }
                 }
@@ -1642,6 +1638,31 @@ int32_t adm_db_read_response(AdmDbHandle *h, uint8_t *resp_buf, size_t resp_cap,
     return st;
 }
 
+static bool adm_exec_raw_disallowed(const uint8_t *req_buf, size_t req_len) {
+    if (req_len < 16u || memcmp(req_buf, "ADMQ", 4u) != 0) {
+        return false;
+    }
+    uint32_t op = adm_get_le32(req_buf + 12u);
+    if (op == ADM_OP_WRITE || (op >= ADM_OP_SYNC_CREATE_GROUP && op <= ADM_OP_SYNC_STEP) ||
+        (op >= ADM_OP_PERSISTED && op <= ADM_OP_MANIFEST_FAILED)) {
+        return true;
+    }
+    if (op == ADM_OP_MAINTAIN && req_len >= ADM_ADMP_MIN_BYTES) {
+        AdmMvCur cur;
+        cur.p = req_buf + 16u;
+        cur.len = req_len - 20u;
+        cur.pos = 0u;
+        uint32_t cnt = 0u;
+        int64_t act = 0;
+        if (mv_rd_list(&cur, &cnt) && cnt >= 1u && mv_rd_int(&cur, &act)) {
+            if (act == 1 || act == 2) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 int32_t adm_db_exec_raw(AdmDbHandle *h, const uint8_t *req_buf, size_t req_len, uint8_t *resp_buf,
                         size_t resp_cap, size_t *out_resp_len) {
     if (h == NULL || h->shell == NULL || req_buf == NULL || req_len < ADM_ADMP_MIN_BYTES ||
@@ -1650,6 +1671,9 @@ int32_t adm_db_exec_raw(AdmDbHandle *h, const uint8_t *req_buf, size_t req_len, 
         return ADM_ERR_BAD_ARG;
     }
     *out_resp_len = 0u;
+    if (adm_exec_raw_disallowed(req_buf, req_len)) {
+        return ADM_ERR_BAD_ARG;
+    }
     AdmShell *sh = h->shell;
 
     pthread_mutex_lock(&h->op_mu);
@@ -1799,14 +1823,27 @@ static void invoke_dur_lost_cb(AdmDbHandle *h, uint64_t from_lsn, uint64_t to_ls
     if (h == NULL || h->shell == NULL || from_lsn > to_lsn) {
         return;
     }
+    AdmShell *sh = h->shell;
     AdmDurabilityLostFn cb = NULL;
     void *ctx = NULL;
-    pthread_mutex_lock(&h->shell->adm_mu);
+    pthread_mutex_lock(&sh->adm_mu);
     cb = h->dur_lost_cb;
     ctx = h->dur_lost_ctx;
-    pthread_mutex_unlock(&h->shell->adm_mu);
+    if (cb != NULL) {
+        h->dur_cb_inflight++;
+        h->dur_cb_tid = pthread_self();
+    }
+    pthread_mutex_unlock(&sh->adm_mu);
     if (cb != NULL) {
         cb(ctx, from_lsn, to_lsn);
+        pthread_mutex_lock(&sh->adm_mu);
+        if (h->dur_cb_inflight > 0u) {
+            h->dur_cb_inflight--;
+        }
+        if (h->dur_cb_inflight == 0u) {
+            pthread_cond_broadcast(&sh->adm_cv);
+        }
+        pthread_mutex_unlock(&sh->adm_mu);
     }
 }
 
@@ -2453,13 +2490,16 @@ int32_t adm_db_sync_step_durable(AdmDbHandle *h, const uint8_t *req_buf, size_t 
 }
 
 int32_t adm_db_set_durability_lost_cb(AdmDbHandle *h, AdmDurabilityLostFn cb, void *user_ctx) {
-    if (h == NULL) {
+    if (h == NULL || h->shell == NULL) {
         return ADM_ERR_BAD_ARG;
     }
     AdmShell *sh = h->shell;
     pthread_mutex_lock(&sh->adm_mu);
     h->dur_lost_cb = cb;
     h->dur_lost_ctx = user_ctx;
+    while (h->dur_cb_inflight > 0u && !pthread_equal(h->dur_cb_tid, pthread_self())) {
+        pthread_cond_wait(&sh->adm_cv, &sh->adm_mu);
+    }
     pthread_mutex_unlock(&sh->adm_mu);
     return ADM_OK;
 }
@@ -2537,6 +2577,13 @@ int32_t adm_db_close_with_loss(AdmDbHandle *h, uint64_t *out_from_lsn, uint64_t 
     h->pending_pump_len = 0u;
     h->state = ADM_DB_CLOSED;
     pthread_mutex_unlock(&h->op_mu);
+    pthread_mutex_lock(&sh->adm_mu);
+    h->dur_lost_cb = NULL;
+    h->dur_lost_ctx = NULL;
+    while (h->dur_cb_inflight > 0u && !pthread_equal(h->dur_cb_tid, pthread_self())) {
+        pthread_cond_wait(&sh->adm_cv, &sh->adm_mu);
+    }
+    pthread_mutex_unlock(&sh->adm_mu);
     pthread_mutex_destroy(&h->op_mu);
     free(h);
 
