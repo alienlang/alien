@@ -103939,20 +103939,23 @@ static bool rt_splitk_ensure_scratch(RtState *st, int ns, int B, int Hkv, int G,
         snprintf(errbuf, errsz, "splitk scratch realloc blocked (capture/graph safety)");
         return false;
     }
+    /* Floor initial allocation at 8 MiB O / 64 KiB meta so multi-batch graphs (B=1..128) share one buffer. */
+    size_t alloc_O = need_O < (8u * 1024 * 1024) ? (8u * 1024 * 1024) : need_O;
+    size_t alloc_M = need_M < (64u * 1024) ? (64u * 1024) : need_M;
     st->cu.splitk.scratch_O_bytes = 0;
     st->cu.splitk.scratch_meta_bytes = 0;
     if (st->cu.splitk.scratch_O) { st->cu.cuMemFree_v2(st->cu.splitk.scratch_O); st->cu.splitk.scratch_O = 0; }
     if (st->cu.splitk.scratch_M) { st->cu.cuMemFree_v2(st->cu.splitk.scratch_M); st->cu.splitk.scratch_M = 0; }
     if (st->cu.splitk.scratch_S) { st->cu.cuMemFree_v2(st->cu.splitk.scratch_S); st->cu.splitk.scratch_S = 0; }
     CUresult r;
-    r = st->cu.cuMemAlloc_v2(&st->cu.splitk.scratch_O, need_O);
+    r = st->cu.cuMemAlloc_v2(&st->cu.splitk.scratch_O, alloc_O);
     if (r != CUDA_SUCCESS) goto af;
-    r = st->cu.cuMemAlloc_v2(&st->cu.splitk.scratch_M, need_M);
+    r = st->cu.cuMemAlloc_v2(&st->cu.splitk.scratch_M, alloc_M);
     if (r != CUDA_SUCCESS) goto af;
-    r = st->cu.cuMemAlloc_v2(&st->cu.splitk.scratch_S, need_M);
+    r = st->cu.cuMemAlloc_v2(&st->cu.splitk.scratch_S, alloc_M);
     if (r != CUDA_SUCCESS) goto af;
-    st->cu.splitk.scratch_O_bytes = need_O;
-    st->cu.splitk.scratch_meta_bytes = need_M;
+    st->cu.splitk.scratch_O_bytes = alloc_O;
+    st->cu.splitk.scratch_meta_bytes = alloc_M;
     return true;
 af:
     if (st->cu.splitk.scratch_O) { st->cu.cuMemFree_v2(st->cu.splitk.scratch_O); st->cu.splitk.scratch_O = 0; }
@@ -103971,10 +103974,13 @@ static bool rt_cuda_flash_fwd(RtState *st, RtSlot *const *s, RtFlashShape shape,
     bool decode = shape.sq == 1 && !s[RT_FLASH_NORM];
     int groups = shape.hq / shape.hkv;
 
-    /* Tensor-Core mma.m16n8k16 GQA-8 Split-K decode: Hopper+ (sm_90+, or ALIEN_ML_FORCE_GQA8_TC=1),
+    /* Tensor-Core mma.m16n8k16 GQA-8 Split-K decode: Hopper+ (sm_90+, or cached ALIEN_ML_FORCE_GQA8_TC=1),
      * non-causal, bf16, D=128, groups=8, B*Hkv >= 16. */
-    bool gqa8_arch_ok = (strtoul(st->sm_arch + 3, NULL, 10) >= 90UL) ||
-                        (getenv("ALIEN_ML_FORCE_GQA8_TC") && strcmp(getenv("ALIEN_ML_FORCE_GQA8_TC"), "1") == 0);
+    if (st->cu.splitk.force_gqa8_tc == 0) {
+        const char *fg = getenv("ALIEN_ML_FORCE_GQA8_TC");
+        st->cu.splitk.force_gqa8_tc = (fg && strcmp(fg, "1") == 0) ? 2 : 1;
+    }
+    bool gqa8_arch_ok = (strtoul(st->sm_arch + 3, NULL, 10) >= 90UL) || (st->cu.splitk.force_gqa8_tc == 2);
     if (decode && t && gqa8_arch_ok && shape.d == 128 && groups == 8 && !shape.bshd && !shape.causal &&
         shape.b * shape.hkv >= 16 && shape.sk >= 64 &&
         ((((uint64_t)s[RT_FLASH_Q]->dev_ptr | (uint64_t)s[RT_FLASH_K]->dev_ptr |
@@ -103986,9 +103992,14 @@ static bool rt_cuda_flash_fwd(RtState *st, RtSlot *const *s, RtFlashShape shape,
         if (ns > shape.sk / 128) ns = shape.sk / 128;
         if (ns < 1) ns = 1;
         if (ns > 8) ns = 8;
+        if (ns > 1 && !rt_splitk_ensure_scratch(st, ns, shape.b, shape.hkv, 8, 128, errcode, errbuf, errsz)) {
+            /* Fall back cleanly to single-split TC decode (zero scratch needed) instead of scalar decode. */
+            if (errcode) errcode[0] = '\0';
+            if (errbuf && errsz > 0) errbuf[0] = '\0';
+            ns = 1;
+        }
         unsigned int sk_u = (unsigned int)shape.sk, ns_u = (unsigned int)ns;
-        bool sc_ok = (ns == 1) || rt_splitk_ensure_scratch(st, ns, shape.b, shape.hkv, 8, 128, errcode, errbuf, errsz);
-        if (sc_ok && (unsigned)bkv <= 65535u && (unsigned)(shape.b * shape.hq) <= 65535u) {
+        if ((unsigned)bkv <= 65535u && (unsigned)(shape.b * shape.hq) <= 65535u) {
             CUdeviceptr so = ns > 1 ? st->cu.splitk.scratch_O : 0;
             CUdeviceptr sm = ns > 1 ? st->cu.splitk.scratch_M : 0;
             CUdeviceptr sl = ns > 1 ? st->cu.splitk.scratch_S : 0;

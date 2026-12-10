@@ -698,6 +698,7 @@ typedef struct {
         CUdeviceptr scratch_O, scratch_M, scratch_S;
         size_t scratch_O_bytes, scratch_meta_bytes;
         bool used_in_cgraph;
+        int8_t force_gqa8_tc; /* 0 = unqueried, 1 = off, 2 = forced on */
     } splitk;
     /* Built-in PTX 7.0 Mixed-Precision (bf16/f16) RecSys v2 kernels */
     CUmodule recsys_v2_mod;

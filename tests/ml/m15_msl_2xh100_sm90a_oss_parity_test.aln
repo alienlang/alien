@@ -118,6 +118,7 @@
     (check! "dist_pg_info oneshot_transport=p2p" (str-has pgi "oneshot_transport=p2p"))
     (check! "software discloses alien_nccl_version" (fx> (len (str (sj/jget-str sw "alien_nccl_version" ""))) 0))
     (check! "software discloses pytorch_nccl_version" (fx> (len (str (sj/jget-str sw "pytorch_nccl_version" ""))) 0))
+    (check! "software omits duplicate nccl_version key" (equal (str (sj/jget-str sw "nccl_version" "")) ""))
     (check! "parity non-vacuous samples >= 256" (fx>= (sj/jget-int par "samples_per_check" 0) 256))
     (check! "parity 70b bf16 prefill >= 0.999" (not (f64< (jnum (sj/jget-f64 par "serving_70b_bf16_prefill_cos" 0.0)) 0.999)))
     (check! "parity 70b bf16 decode >= 0.999" (not (f64< (jnum (sj/jget-f64 par "serving_70b_bf16_decode_cos" 0.0)) 0.999)))
@@ -316,8 +317,233 @@
     (if (fx> nh 0) (rt/rt-free sess nh) nil)
     t))
 
+;; Decodes one OFP8 E4M3FN byte to f64 (exact IEEE normal and subnormal decoding).
+(def- e4m3-byte->f64 ((b i64)) -> f64
+  (let* ((s (fx/ b 128))
+         (e (fxmod (fx/ b 8) 16))
+         (m (fxmod b 8))
+         (mag (if (fx= e 0)
+                (f64/ (f64 m) 512.0)
+                (f64* (f64+ 1.0 (f64/ (f64 m) 8.0)) (mp/exp (f64* (f64 (fx- e 7)) (mp/log 2.0)))))))
+    (if (fx= s 1) (f64- 0.0 mag) mag)))
+
+;; Decodes a byte string of n E4M3FN elements into an f32-vec for cosine parity checks.
+(def- e4m3-bytes->f32-loop ((bs str) (i i64) (n i64) (out !f32-vec)) -> f32-vec
+  (if (fx>= i n) out
+    (e4m3-bytes->f32-loop bs (fx+ i 1) n (put out i (e4m3-byte->f64 (byte bs i))))))
+
+;; Downloads a GPU u8 E4M3FN handle as decoded f32-vec.
+(def- dl-e4m3-as-f32! ((sess rt/RtSession) (uh i64) (n i64)) -> f32-vec (!io !fs-ro !net !try)
+  (let* ((_s (must "e4s" (rt/rt-sync sess)))
+         (bs (str (must "e4d" (rt/rt-download-bytes sess uh))))
+         ((v0 !f32-vec) (f32-vec-make n 0.0)))
+    (e4m3-bytes->f32-loop bs 0 n v0)))
+
+;; Accumulates sum of squares for one row of (x + r) or x.
+(def- rms-row-sq ((xv f32-vec) (rv (? f32-vec)) (base i64) (c i64) (cols i64) (acc f64)) -> f64
+  (if (fx>= c cols) acc
+    (let* ((idx (fx+ base c))
+           (v (if (null rv) (at xv idx) (f64+ (at xv idx) (at rv idx)))))
+      (rms-row-sq xv rv base (fx+ c 1) cols (f64+ acc (f64* v v))))))
+
+;; Writes exact f64 reference for Residual+RMSNorm into out for one row.
+(def- rms-row-fill ((xv f32-vec) (rv (? f32-vec)) (wv f32-vec) (base i64) (c i64) (cols i64)
+                    (inv f64) (out !f32-vec)) -> !f32-vec
+  (if (fx>= c cols) out
+    (let* ((idx (fx+ base c))
+           (v (if (null rv) (at xv idx) (f64+ (at xv idx) (at rv idx)))))
+      (rms-row-fill xv rv wv base (fx+ c 1) cols inv (put out idx (f64* (f64* v inv) (at wv c)))))))
+
+;; Computes exact f64 Residual+RMSNorm reference over rows [r, rows).
+(def- ref-rms-rows ((xv f32-vec) (rv (? f32-vec)) (wv f32-vec) (r i64) (rows i64) (cols i64)
+                    (eps f64) (out !f32-vec)) -> f32-vec
+  (if (fx>= r rows) out
+    (let* ((base (fx* r cols))
+           (sq (rms-row-sq xv rv base 0 cols 0.0))
+           (inv (f64/ 1.0 (f64sqrt (f64+ (f64/ sq (f64 cols)) eps))))
+           ((o1 !f32-vec) (rms-row-fill xv rv wv base 0 cols inv out)))
+      (ref-rms-rows xv rv wv (fx+ r 1) rows cols eps o1))))
+
+;; Verifies FP8_RESIDUAL_RMSNORM_BF16 (with or without residual) vs exact f64 CPU reference.
+(def- verify-fp8-rrn-case! ((sess rt/RtSession) (rows i64) (cols i64) (with-res bool)
+                            (seed i64) (label str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((n (fx* rows cols))
+         (xh (fill-rand! sess "bf16" n seed "0.8"))
+         (rh (if with-res (fill-rand! sess "bf16" n (fx+ seed 1) "0.8") 0))
+         (wh (fill-rand! sess "bf16" cols (fx+ seed 2) "1.2"))
+         (yh (must "ry" (cg/cg-alloc! sess "u8" n)))
+         (xv (dl-bf16-as-f32! sess xh n))
+         (rv (if with-res (dl-bf16-as-f32! sess rh n) nil))
+         (wv (dl-bf16-as-f32! sess wh cols))
+         (_run (must label (rt/rt-rpc sess (cat "FP8_RESIDUAL_RMSNORM_BF16 " (str xh) " " (str rh) " "
+                                                (str wh) " " (str rh) " " (str yh) " "
+                                                (str rows) " " (str cols) " 0.00001"))))
+         (yv (dl-e4m3-as-f32! sess yh n))
+         ((ref0 !f32-vec) (f32-vec-make n 0.0))
+         (ref (ref-rms-rows xv rv wv 0 rows cols 0.00001 ref0))
+         (cs (cos-sim yv ref 0 n 0.0 0.0 0.0)))
+    (check! (cat label " E4M3 cos >= 0.995 (got " (str cs) ")") (not (f64< cs 0.995)))
+    (if with-res
+      (let* ((xsv (dl-bf16-as-f32! sess rh n))
+             (e0 (f64abs (f64- (at xsv 0) (f64+ (at xv 0) (at rv 0)))))
+             (el (f64abs (f64- (at xsv (fx- n 1)) (f64+ (at xv (fx- n 1)) (at rv (fx- n 1)))))))
+        (check! (cat label " xsum in-place exact") (and (f64< e0 0.02) (f64< el 0.02))))
+      t)
+    (rt/rt-free sess xh) (if (fx> rh 0) (rt/rt-free sess rh) nil)
+    (rt/rt-free sess wh) (rt/rt-free sess yh)
+    t))
+
+;; Computes exact f64 SwiGLU reference over rows x cols with input row stride ld-in.
+(def- ref-swiglu-loop ((fv f32-vec) (r i64) (c i64) (rows i64) (cols i64) (ld-in i64) (out !f32-vec)) -> f32-vec
+  (cond
+    ((fx>= r rows) out)
+    ((fx>= c cols) (ref-swiglu-loop fv (fx+ r 1) 0 rows cols ld-in out))
+    (t (let* ((g (at fv (fx+ (fx* r ld-in) c)))
+              (u (at fv (fx+ (fx+ (fx* r ld-in) cols) c)))
+              (silu (f64/ g (f64+ 1.0 (mp/exp (f64- 0.0 g))))))
+         (ref-swiglu-loop fv r (fx+ c 1) rows cols ld-in (put out (fx+ (fx* r cols) c) (f64* silu u)))))))
+
+;; Verifies FP8_SWIGLU_BF16 vs exact f64 CPU reference (both vectorized and scalar tail paths).
+(def- verify-fp8-swiglu-case! ((sess rt/RtSession) (rows i64) (cols i64) (seed i64) (label str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((ld-in (fx* 2 cols)) (nin (fx* rows ld-in)) (nout (fx* rows cols))
+         (ffh (fill-rand! sess "bf16" nin seed "1.5"))
+         (yh (must "sy" (cg/cg-alloc! sess "u8" nout)))
+         (fv (dl-bf16-as-f32! sess ffh nin))
+         (_run (must label (rt/rt-rpc sess (cat "FP8_SWIGLU_BF16 " (str ffh) " " (str ffh) "+" (str cols)
+                                                " " (str yh) " " (str rows) " " (str cols) " " (str ld-in)))))
+         (yv (dl-e4m3-as-f32! sess yh nout))
+         ((ref0 !f32-vec) (f32-vec-make nout 0.0))
+         (ref (ref-swiglu-loop fv 0 0 rows cols ld-in ref0))
+         (cs (cos-sim yv ref 0 nout 0.0 0.0 0.0)))
+    (check! (cat label " E4M3 cos >= 0.995 (got " (str cs) ")") (not (f64< cs 0.995)))
+    (rt/rt-free sess ffh) (rt/rt-free sess yh)
+    t))
+
+;; Accumulates scaled vector dst[doff+i] += alpha * src[soff+i] for i in [0, d).
+(def- axpy-f32! ((dst !f32-vec) (doff i64) (src f32-vec) (soff i64) (alpha f64) (i i64) (d i64)) -> !f32-vec
+  (if (fx>= i d) dst
+    (axpy-f32! (put dst (fx+ doff i) (f64+ (at dst (fx+ doff i)) (f64* alpha (at src (fx+ soff i)))))
+               doff src soff alpha (fx+ i 1) d)))
+
+;; Accumulates exact f64 causal BSHD backward gradient (kind: 0=dQ, 1=dK, 2=dV) for one (q, h) row.
+(def- ref-bwd-k-loop ((qv f32-vec) (kv f32-vec) (vv f32-vec) (dov f32-vec) (qo i64)
+                      (hk i64) (hkv i64) (d i64) (sc f64) (mx f64) (inv f64) (delta f64)
+                      (k i64) (kend i64) (kind i64) (out !f32-vec)) -> !f32-vec
+  (if (fx>= k kend) out
+    (let* ((ko (fx* (fx+ (fx* k hkv) hk) d))
+           (w (f64* (mp/exp (f64- (f64* sc (dot-f64 qv kv qo ko 0 d 0.0)) mx)) inv)))
+      (if (fx= kind 2)
+        (ref-bwd-k-loop qv kv vv dov qo hk hkv d sc mx inv delta (fx+ k 1) kend kind
+                        (axpy-f32! out ko dov qo w 0 d))
+        (let* ((dp (dot-f64 dov vv qo ko 0 d 0.0))
+               (ds (f64* sc (f64* w (f64- dp delta)))))
+          (if (fx= kind 0)
+            (ref-bwd-k-loop qv kv vv dov qo hk hkv d sc mx inv delta (fx+ k 1) kend kind
+                            (axpy-f32! out qo kv ko ds 0 d))
+            (ref-bwd-k-loop qv kv vv dov qo hk hkv d sc mx inv delta (fx+ k 1) kend kind
+                            (axpy-f32! out ko qv qo ds 0 d))))))))
+
+;; Computes exact f64 causal BSHD attention backward gradient (kind: 0=dQ, 1=dK, 2=dV) over all (q, h).
+(def- ref-bwd-qh-loop ((qv f32-vec) (kv f32-vec) (vv f32-vec) (ov f32-vec) (dov f32-vec)
+                       (q i64) (h i64) (sq i64) (hq i64) (hkv i64) (d i64) (sc f64)
+                       (kind i64) (out !f32-vec)) -> f32-vec
+  (cond
+    ((fx>= q sq) out)
+    ((fx>= h hq) (ref-bwd-qh-loop qv kv vv ov dov (fx+ q 1) 0 sq hq hkv d sc kind out))
+    (t (let* ((hk (fx/ h (fx/ hq hkv)))
+              (qo (fx* (fx+ (fx* q hq) h) d))
+              (kb (fx* hk d)) (ks (fx* hkv d)) (kend (fx+ q 1))
+              (mx (attn-row-max qv kv qo kb ks 0 kend d sc (f64- 0.0 1e30)))
+              (inv (f64/ 1.0 (attn-row-sum qv kv qo kb ks 0 kend d sc mx 0.0)))
+              (delta (dot-f64 dov ov qo qo 0 d 0.0))
+              ((o1 !f32-vec) (ref-bwd-k-loop qv kv vv dov qo hk hkv d sc mx inv delta 0 kend kind out)))
+         (ref-bwd-qh-loop qv kv vv ov dov q (fx+ h 1) sq hq hkv d sc kind o1)))))
+
+;; Verifies SM90a FLASH_ATTN_TRAIN_FWD + TRAIN_BWD numerical cosine (dQ, dK, dV >= 0.995) vs exact f64 ref.
+(def- test-train-bwd-parity! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((sq 128) (hq 4) (hkv 2) (d 128) (sc 0.08838835)
+         (qn (fx* (fx* sq hq) d)) (kvn (fx* (fx* sq hkv) d))
+         (q (fill-rand! sess "bf16" qn 9200 "0.4"))
+         (k (fill-rand! sess "bf16" kvn 9201 "0.4"))
+         (v (fill-rand! sess "bf16" kvn 9202 "0.4"))
+         (o (must "to" (cg/cg-alloc! sess "bf16" qn)))
+         (do-h (fill-rand! sess "bf16" qn 9203 "0.3"))
+         (lse (must "tl" (cg/cg-alloc! sess "f32" (fx* hq sq))))
+         (nm (must "tn" (cg/cg-alloc! sess "f32" (fx* 2 (fx* hq sq)))))
+         (dl (must "tdl" (cg/cg-alloc! sess "f32" (fx* hq sq))))
+         (dq (must "tdq" (cg/cg-alloc! sess "f32" qn)))
+         (dk (must "tdk" (cg/cg-alloc! sess "f32" kvn)))
+         (dv (must "tdv" (cg/cg-alloc! sess "f32" kvn)))
+         (_ff (must "tff" (rt/rt-rpc sess (cat "FLASH_ATTN_TRAIN_FWD " (str q) " " (str k) " " (str v) " "
+                                               (str o) " " (str lse) " " (str nm) " 1 4 2 128 128 128 0.08838835 1 bshd"))))
+         (_fb (must "tfb" (rt/rt-rpc sess (cat "FLASH_ATTN_TRAIN_BWD " (str q) " " (str k) " " (str v) " "
+                                               (str o) " " (str do-h) " " (str nm) " " (str dl) " "
+                                               (str dq) " " (str dk) " " (str dv) " 1 4 2 128 128 128 0.08838835 1 bshd"))))
+         (_sy (must "tsy" (rt/rt-sync sess)))
+         (qv (dl-bf16-as-f32! sess q qn)) (kv (dl-bf16-as-f32! sess k kvn))
+         (vv (dl-bf16-as-f32! sess v kvn)) (ov (dl-bf16-as-f32! sess o qn))
+         (dov (dl-bf16-as-f32! sess do-h qn))
+         (dqg (must "tdql" (rt/rt-download-f32 sess dq)))
+         (dkg (must "tdkl" (rt/rt-download-f32 sess dk)))
+         (dvg (must "tdvl" (rt/rt-download-f32 sess dv)))
+         (dqr (ref-bwd-qh-loop qv kv vv ov dov 0 0 sq hq hkv d sc 0 (f32-vec-make qn 0.0)))
+         (dkr (ref-bwd-qh-loop qv kv vv ov dov 0 0 sq hq hkv d sc 1 (f32-vec-make kvn 0.0)))
+         (dvr (ref-bwd-qh-loop qv kv vv ov dov 0 0 sq hq hkv d sc 2 (f32-vec-make kvn 0.0)))
+         (cq (cos-sim dqg dqr 0 qn 0.0 0.0 0.0))
+         (ck (cos-sim dkg dkr 0 kvn 0.0 0.0 0.0))
+         (cv (cos-sim dvg dvr 0 kvn 0.0 0.0 0.0)))
+    (check! (cat "FLASH_ATTN_TRAIN_BWD dQ cos >= 0.995 (got " (str cq) ")") (not (f64< cq 0.995)))
+    (check! (cat "FLASH_ATTN_TRAIN_BWD dK cos >= 0.995 (got " (str ck) ")") (not (f64< ck 0.995)))
+    (check! (cat "FLASH_ATTN_TRAIN_BWD dV cos >= 0.995 (got " (str cv) ")") (not (f64< cv 0.995)))
+    (rt/rt-free sess q) (rt/rt-free sess k) (rt/rt-free sess v) (rt/rt-free sess o)
+    (rt/rt-free sess do-h) (rt/rt-free sess lse) (rt/rt-free sess nm) (rt/rt-free sess dl)
+    (rt/rt-free sess dq) (rt/rt-free sess dk) (rt/rt-free sess dv)
+    t))
+
+;; Regression test: B=8 graph capture + free -> B=32 graph capture uses TC GQA-8 Split-K cleanly.
+(def- test-gqa8-b8-to-b32-cgraph! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((hq 32) (hkv 4) (sk 513) (d 128)
+         (q8 (fill-rand! sess "bf16" (fx* (fx* 8 hq) d) 9310 "0.5"))
+         (k8 (fill-rand! sess "bf16" (fx* (fx* 8 hkv) (fx* sk d)) 9311 "0.5"))
+         (v8 (fill-rand! sess "bf16" (fx* (fx* 8 hkv) (fx* sk d)) 9312 "0.5"))
+         (o8 (must "g8o" (cg/cg-alloc! sess "bf16" (fx* (fx* 8 hq) d))))
+         (l8 (must "g8l" (cg/cg-alloc! sess "f32" (fx* 8 hq))))
+         (c8 (cat "FLASH_ATTN_FWD " (str q8) " " (str k8) " " (str v8) " " (str o8) " " (str l8)
+                  " 0 8 32 4 1 513 128 0.08838835 0"))
+         (_w8 (must "w8" (rt/rt-rpc sess c8)))
+         (_s8 (must "s8" (rt/rt-sync sess)))
+         (_b8 (must "b8" (cg/cg-begin! sess)))
+         (_k8 (must "k8" (rt/rt-rpc sess c8)))
+         (g8 (must "e8" (cg/cg-end! sess)))
+         (_r8 (must "r8" (cg/cg-run! sess g8 t 2)))
+         (_f8 (must "f8" (cg/cg-free! sess g8)))
+         (q32 (fill-rand! sess "bf16" (fx* (fx* 32 hq) d) 9320 "0.5"))
+         (k32 (fill-rand! sess "bf16" (fx* (fx* 32 hkv) (fx* sk d)) 9321 "0.5"))
+         (v32 (fill-rand! sess "bf16" (fx* (fx* 32 hkv) (fx* sk d)) 9322 "0.5"))
+         (o32 (must "g32o" (cg/cg-alloc! sess "bf16" (fx* (fx* 32 hq) d))))
+         (l32 (must "g32l" (cg/cg-alloc! sess "f32" (fx* 32 hq))))
+         (c32 (cat "FLASH_ATTN_FWD " (str q32) " " (str k32) " " (str v32) " " (str o32) " " (str l32)
+                   " 0 32 32 4 1 513 128 0.08838835 0"))
+         (_w32 (must "w32" (rt/rt-rpc sess c32)))
+         (_s32 (must "s32" (rt/rt-sync sess)))
+         (_b32 (must "b32" (cg/cg-begin! sess)))
+         (_k32 (must "k32" (rt/rt-rpc sess c32)))
+         (g32 (must "e32" (cg/cg-end! sess)))
+         (_r32 (must "r32" (cg/cg-run! sess g32 t 2)))
+         (_f32 (must "f32" (cg/cg-free! sess g32)))
+         (qv (dl-bf16-as-f32! sess q32 (fx* (fx* 32 hq) d)))
+         (kv (dl-bf16-as-f32! sess k32 (fx* (fx* 32 hkv) (fx* sk d))))
+         (vv (dl-bf16-as-f32! sess v32 (fx* (fx* 32 hkv) (fx* sk d))))
+         (ov (dl-bf16-as-f32! sess o32 (fx* (fx* 32 hq) d)))
+         (err (check-attn-row ov qv kv vv (fx* (fx+ (fx* 31 32) 31) d)
+                              (fx* (fx+ (fx* 31 4) 3) (fx* sk d)) d sk d 0.08838835 0 0.0)))
+    (check! (cat "GQA8 B8->B32 cgraph b31h31 max_err<0.025 (got " (str err) ")") (f64< err 0.025))
+    (rt/rt-free sess q8) (rt/rt-free sess k8) (rt/rt-free sess v8) (rt/rt-free sess o8) (rt/rt-free sess l8)
+    (rt/rt-free sess q32) (rt/rt-free sess k32) (rt/rt-free sess v32) (rt/rt-free sess o32) (rt/rt-free sess l32)
+    t))
+
 ;; Verifies SM90a FA3 prefill (even & odd S, H1 Sq!=Sk causal), GQA-8 TC decode vs f64 ref, and TRAIN FWD+BWD.
-(def- test-sm90a-attn-and-gqa8! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+(def- test-sm90a-attn-and-gqa8! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
   ;; 1. SM90a Persistent 3-WG FA3 on random FILL_RAND inputs (S=256 full/causal + odd S=129 & S=255!)
   (verify-bshd-case! sess 8 2 256 256 nil nil 9100 "FA3_bshd_S256_full")
   (verify-bshd-case! sess 8 2 256 256 t nil 9110 "FA3_bshd_S256_causal")
@@ -327,31 +553,16 @@
   ;; 2. H1 regression: causal with Sq != Sk MUST match top-left causal reference (NOT bottom-right!)
   (verify-bshd-case! sess 8 2 128 256 t nil 9150 "H1_causal_Sq128_Sk256")
   (verify-bshd-case! sess 8 2 256 128 t nil 9160 "H1_causal_Sq256_Sk128")
-  ;; 3. SM90a FLASH_ATTN_TRAIN_FWD on random inputs (exact f64 O parity + norm check) + TRAIN_BWD finiteness
+  ;; 3. SM90a FLASH_ATTN_TRAIN_FWD + TRAIN_BWD numerical cosine parity vs exact f64 CPU ref (R2-L5)
   (verify-bshd-case! sess 8 2 256 256 t t 9170 "FA3_train_fwd_S256")
-  (let* ((q (fill-rand! sess "bf16" (fx* 256 (fx* 8 128)) 9200 "0.4"))
-         (k (fill-rand! sess "bf16" (fx* 256 (fx* 2 128)) 9201 "0.4"))
-         (v (fill-rand! sess "bf16" (fx* 256 (fx* 2 128)) 9202 "0.4"))
-         (o (must "to" (cg/cg-alloc! sess "bf16" (fx* 256 (fx* 8 128)))))
-         (do-h (fill-rand! sess "bf16" (fx* 256 (fx* 8 128)) 9203 "0.3"))
-         (lse (must "tl" (cg/cg-alloc! sess "f32" (fx* 8 256))))
-         (nm (must "tn" (cg/cg-alloc! sess "f32" (fx* 2 (fx* 8 256)))))
-         (dl (must "tdl" (cg/cg-alloc! sess "f32" (fx* 8 256))))
-         (dq (must "tdq" (cg/cg-alloc! sess "f32" (fx* 256 (fx* 8 128)))))
-         (dk (must "tdk" (cg/cg-alloc! sess "f32" (fx* 256 (fx* 2 128)))))
-         (dv (must "tdv" (cg/cg-alloc! sess "f32" (fx* 256 (fx* 2 128)))))
-         (_ff (must "tff" (rt/rt-rpc sess (cat "FLASH_ATTN_TRAIN_FWD " (str q) " " (str k) " " (str v) " "
-                                               (str o) " " (str lse) " " (str nm) " 1 8 2 256 256 128 0.08838835 1 bshd"))))
-         (_fb (must "tfb" (rt/rt-rpc sess (cat "FLASH_ATTN_TRAIN_BWD " (str q) " " (str k) " " (str v) " "
-                                               (str o) " " (str do-h) " " (str nm) " " (str dl) " "
-                                               (str dq) " " (str dk) " " (str dv) " 1 8 2 256 256 128 0.08838835 1 bshd"))))
-         (_sy (must "tsy" (rt/rt-sync sess)))
-         (dvv (must "tdvl" (rt/rt-download-f32 sess dv))))
-    (check-finite! dvv 0 256 nil "FLASH_ATTN_TRAIN_BWD dV")
-    (rt/rt-free sess q) (rt/rt-free sess k) (rt/rt-free sess v) (rt/rt-free sess o)
-    (rt/rt-free sess do-h) (rt/rt-free sess lse) (rt/rt-free sess nm) (rt/rt-free sess dl)
-    (rt/rt-free sess dq) (rt/rt-free sess dk) (rt/rt-free sess dv))
-  ;; 4. GQA-8 Tensor-Core Split-K decode (B=4, Hq=32, Hkv=4, Sq=1, Sk=256, D=128) on FILL_RAND inputs vs f64 ref!
+  (test-train-bwd-parity! sess)
+  ;; 4. Fused FP8_RESIDUAL_RMSNORM_BF16 & FP8_SWIGLU_BF16 numerical parity (vectorized + odd scalar tails)
+  (verify-fp8-rrn-case! sess 4 256 t 9250 "FP8_RES_RMSNORM_vec256")
+  (verify-fp8-rrn-case! sess 4 256 nil 9260 "FP8_RMSNORM_vec256")
+  (verify-fp8-rrn-case! sess 3 131 t 9270 "FP8_RES_RMSNORM_odd131")
+  (verify-fp8-swiglu-case! sess 4 256 9280 "FP8_SWIGLU_vec256")
+  (verify-fp8-swiglu-case! sess 3 131 9290 "FP8_SWIGLU_odd131")
+  ;; 5. GQA-8 Tensor-Core Split-K decode (B=4 + B=8->B=32 cgraph regression) on FILL_RAND inputs vs f64 ref!
   (let* ((b 4) (hq 32) (hkv 4) (sk 256) (d 128)
          (qn (fx* (fx* b hq) d)) (kvn (fx* (fx* b hkv) (fx* sk d)))
          (q (fill-rand! sess "bf16" qn 9300 "0.5"))
@@ -374,6 +585,7 @@
     (check! (cat "GQA8 decode b3h31 max_err<0.025 (got " (str e2) ")") (f64< e2 0.025))
     (rt/rt-free sess q) (rt/rt-free sess k) (rt/rt-free sess v)
     (rt/rt-free sess o) (rt/rt-free sess lse))
+  (test-gqa8-b8-to-b32-cgraph! sess)
   t)
 
 ;; Runs n repeated FLASH_ATTN_FWD bshd calls to verify H2 one-shot sm90a_tried memoization.
