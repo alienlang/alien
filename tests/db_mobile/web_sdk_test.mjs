@@ -85,6 +85,8 @@ if (!wasmDir) {
 const coreWasmBytes = new Uint8Array(fs.readFileSync(path.join(wasmDir, 'profile_core.wasm')));
 const searchWasmBytes = new Uint8Array(fs.readFileSync(path.join(wasmDir, 'profile_search.wasm')));
 const fullWasmBytes = new Uint8Array(fs.readFileSync(path.join(wasmDir, 'profile_full.wasm')));
+const sealWasmPath = path.join(wasmDir, 'profile_seal.wasm');
+const sealWasmBytes = fs.existsSync(sealWasmPath) ? new Uint8Array(fs.readFileSync(sealWasmPath)) : null;
 
 const coreWasmMod = new WebAssembly.Module(coreWasmBytes);
 const searchWasmMod = new WebAssembly.Module(searchWasmBytes);
@@ -2412,6 +2414,429 @@ await test('Close fences concurrent admissions & errorCodeFromStatus(207) == dat
   assert.equal(await db2.get(1n, 2n), null);
   await db2.close();
   await AlienDBMobile.destroy('CloseFenceDb', { host });
+});
+
+await test('ADME v1 Seal E2E: lazy-load, create/write/flush/checkpoint/reopen, wrong-key, crash-recovery & sync', async () => {
+  assert.ok(sealWasmBytes instanceof Uint8Array && sealWasmBytes.byteLength > 0, 'profile_seal.wasm must be built');
+  const opfs = new MockOpfs();
+  const host = new AlienDBWorkerHost({
+    storage: opfs.storageProvider,
+    locks: opfs.locks,
+    randomBytes: makeDetRng(997),
+    wasmModules: { core: coreWasmMod },
+    reqBufBytes: 1024 * 1024,
+    respBufBytes: 1024 * 1024,
+  });
+
+  // Verify profile_seal.wasm is NOT loaded when seal option is absent.
+  assert.equal(host._compiledModules.has('seal'), false, 'seal wasm must not be preloaded');
+
+  const mkKey = (seed) => {
+    const b = new Uint8Array(32);
+    for (let i = 0; i < 32; i++) b[i] = (seed + i) & 0xff;
+    return b;
+  };
+  const dbId = mkKey(17);
+  const dekAtRest = mkKey(65);
+  const dekSync = mkKey(129);
+  const wrongKey = mkKey(201);
+  const sealCfg = { dbId, dekAtRest, groupId: 42n, dekSync };
+
+  // 1. Sealed create -> write -> flush -> checkpoint -> close -> reopen -> verify exact row parity.
+  await AlienDBMobile.create({
+    name: 'SealedWebDb',
+    tables: NOTES_SCHEMA,
+    durabilityMode: 'full',
+    profile: 'core',
+    seal: sealCfg,
+    sealWasmBytes,
+    host,
+  });
+  assert.equal(host._compiledModules.has('seal'), true, 'seal wasm lazy-loaded on sealed create');
+
+  const db = await AlienDBMobile.open({
+    name: 'SealedWebDb',
+    profile: 'core',
+    requireWritable: true,
+    seal: sealCfg,
+    host,
+  });
+
+  await db.write([
+    { kind: 'insert', tableId: 1n, row: { pk: 1n, values: [1n, 'sealed-alpha', 100n] } },
+    { kind: 'insert', tableId: 1n, row: { pk: 2n, values: [2n, 'sealed-beta', 200n] } },
+  ], { flush: true });
+  await db.maintainCheckpoint();
+  await db.write([
+    { kind: 'insert', tableId: 1n, row: { pk: 3n, values: [3n, 'post-ckpt-gamma', 300n] } },
+  ], { flush: true });
+
+  // 2. Sealed ADMC sync envelope round-trip + tamper & direction separation rejection.
+  const mkDummyAdmc = (kind, gid) => {
+    const buf = new Uint8Array(68);
+    buf.set([0x41, 0x44, 0x4d, 0x43, 1, kind, 0, 0], 0); // "ADMC", v=1, kind
+    const dv = new DataView(buf.buffer);
+    dv.setBigUint64(8, gid, true);
+    for (let i = 0; i < 32; i++) buf[16 + i] = 0x30 + (i % 10);
+    dv.setBigUint64(48, 1n, true);
+    dv.setBigUint64(56, 1n, true);
+    dv.setUint32(64, crc32c(buf.subarray(0, 64)), true);
+    return buf;
+  };
+  const reqAdmc = mkDummyAdmc(1, 42n);
+  const respAdmc = mkDummyAdmc(2, 42n);
+  const sealedReq = await db.syncSeal(1, reqAdmc);
+  const sealedResp = await db.syncSeal(2, respAdmc);
+  assert.deepEqual(await db.syncOpen(1, sealedReq), reqAdmc, 'sealed ADMC SyncReq round-trip');
+  assert.deepEqual(await db.syncOpen(2, sealedResp), respAdmc, 'sealed ADMC SyncResp round-trip');
+  // Direction separation: opening Req as Resp must fail closed!
+  await assert.rejects(
+    db.syncOpen(2, sealedReq),
+    (err) => err instanceof AlienDBError && (err.code === 'auth-failed' || err.code === 'database-corrupt'),
+  );
+  // Tampered ciphertext must fail closed!
+  const tamperedReq = sealedReq.slice();
+  tamperedReq[tamperedReq.byteLength - 1] ^= 0xff;
+  await assert.rejects(
+    db.syncOpen(1, tamperedReq),
+    (err) => err instanceof AlienDBError && err.code === 'auth-failed',
+  );
+
+  await db.close();
+
+  // 3. Snapshot all MockOpfs bytes BEFORE rejected opens to prove byte-for-byte zero mutation!
+  const snapshotOpfs = (node, prefix = '') => {
+    const out = [];
+    for (const [k, child] of node.children.entries()) {
+      const p = prefix ? `${prefix}/${k}` : k;
+      if (child.kind === 'directory') {
+        out.push(...snapshotOpfs(child, p));
+      } else {
+        out.push(`${p}:p${child.pending.byteLength}:${crc32c(child.pending)}:d${child.durable.byteLength}:${crc32c(child.durable)}`);
+      }
+    }
+    return out.sort();
+  };
+  const snapBefore = snapshotOpfs(opfs.root);
+
+  // Unsealed open of sealed DB MUST fail closed with 'unsupported-profile' (zero mutation!).
+  await assert.rejects(
+    AlienDBMobile.open({ name: 'SealedWebDb', profile: 'core', host }),
+    (err) => err instanceof AlienDBError && err.code === 'unsupported-profile',
+  );
+
+  // 4. Wrong-key open MUST fail closed with 'auth-failed' (zero manifest mutation!).
+  await assert.rejects(
+    AlienDBMobile.open({
+      name: 'SealedWebDb',
+      profile: 'core',
+      seal: { dbId, dekAtRest: wrongKey },
+      host,
+    }),
+    (err) => err instanceof AlienDBError && err.code === 'auth-failed',
+  );
+
+  // All-zero key MUST fail closed with 'wrong-key'.
+  await assert.rejects(
+    AlienDBMobile.open({
+      name: 'SealedWebDb',
+      profile: 'core',
+      seal: { dbId, dekAtRest: new Uint8Array(32) },
+      host,
+    }),
+    (err) => err instanceof AlienDBError && err.code === 'wrong-key',
+  );
+
+  // Out-of-range minGeneration (-1n and 2n**64n) MUST fail closed with 'bad-argument'.
+  await assert.rejects(
+    AlienDBMobile.open({
+      name: 'SealedWebDb',
+      profile: 'core',
+      seal: { ...sealCfg, minGeneration: -1n },
+      host,
+    }),
+    (err) => err instanceof AlienDBError && err.code === 'bad-argument',
+  );
+  await assert.rejects(
+    AlienDBMobile.open({
+      name: 'SealedWebDb',
+      profile: 'core',
+      seal: { ...sealCfg, minGeneration: 1n << 64n },
+      host,
+    }),
+    (err) => err instanceof AlienDBError && err.code === 'bad-argument',
+  );
+
+  // Verify byte-for-byte storage directory parity after all rejected opens!
+  const snapAfter = snapshotOpfs(opfs.root);
+  assert.deepEqual(snapAfter, snapBefore, 'rejected opens must not mutate a single byte of storage');
+
+  // 5. Reopen with correct key and verify exact row parity + authenticated manifestGeneration!
+  const db2 = await AlienDBMobile.open({
+    name: 'SealedWebDb',
+    profile: 'core',
+    requireWritable: true,
+    seal: sealCfg,
+    host,
+  });
+  assert.ok(db2.manifestGeneration >= 3n, `expected manifestGeneration >= 3n, got ${db2.manifestGeneration}`);
+  assert.deepEqual(await db2.get(1n, 1n), { pk: 1n, values: [1n, 'sealed-alpha', 100n] });
+  assert.deepEqual(await db2.get(1n, 2n), { pk: 2n, values: [2n, 'sealed-beta', 200n] });
+  assert.deepEqual(await db2.get(1n, 3n), { pk: 3n, values: [3n, 'post-ckpt-gamma', 300n] });
+
+  // 6. Sealed crash-recovery test: write row 4, append torn/corrupted tail bytes to active log, reopen -> row 4 survives!
+  await db2.write([
+    { kind: 'insert', tableId: 1n, row: { pk: 4n, values: [4n, 'before-crash', 400n] } },
+  ], { flush: true });
+  const db2Rec = host._openDbs.get(db2._dbId);
+  const activeLog = db2Rec.activeLogName;
+  await db2Rec.session.appendLog(activeLog, new Uint8Array([0xde, 0xad, 0xbe, 0xef, 0x01, 0x02]));
+  const genBeforeReopen = db2.manifestGeneration;
+  await db2.close();
+
+  // minGeneration rollback floor above current generation MUST fail closed with 'auth-failed'!
+  await assert.rejects(
+    AlienDBMobile.open({
+      name: 'SealedWebDb',
+      profile: 'core',
+      seal: { ...sealCfg, minGeneration: genBeforeReopen + 10n },
+      host,
+    }),
+    (err) => err instanceof AlienDBError && err.code === 'auth-failed',
+  );
+
+  const db3 = await AlienDBMobile.open({
+    name: 'SealedWebDb',
+    profile: 'core',
+    requireWritable: true,
+    seal: { ...sealCfg, minGeneration: genBeforeReopen },
+    host,
+  });
+  assert.deepEqual(await db3.get(1n, 1n), { pk: 1n, values: [1n, 'sealed-alpha', 100n] });
+  assert.deepEqual(await db3.get(1n, 3n), { pk: 3n, values: [3n, 'post-ckpt-gamma', 300n] });
+  assert.deepEqual(await db3.get(1n, 4n), { pk: 4n, values: [4n, 'before-crash', 400n] });
+  await db3.close();
+  await AlienDBMobile.destroy('SealedWebDb', { host });
+
+  // 7. openSealed against an unsealed plaintext DB MUST fail closed!
+  await AlienDBMobile.create({
+    name: 'PlainWebDb',
+    tables: NOTES_SCHEMA,
+    durabilityMode: 'full',
+    profile: 'core',
+    host,
+  });
+  await assert.rejects(
+    AlienDBMobile.open({ name: 'PlainWebDb', profile: 'core', seal: sealCfg, host }),
+    (err) => err instanceof AlienDBError && (err.code === 'database-corrupt' || err.code === 'unsupported-profile' || err.code === 'auth-failed'),
+  );
+  await AlienDBMobile.destroy('PlainWebDb', { host });
+});
+
+await test('ADME v1 Seal E2E: two-replica bidirectional sealed sync & plaintext downgrade rejection', async () => {
+  const opfs = new MockOpfs();
+  const host = new AlienDBWorkerHost({
+    storage: opfs.storageProvider,
+    locks: opfs.locks,
+    randomBytes: makeDetRng(998),
+    wasmModules: { core: coreWasmMod },
+    reqBufBytes: 1024 * 1024,
+    respBufBytes: 1024 * 1024,
+  });
+
+  const SYNC_SCHEMA = [
+    {
+      id: 1n,
+      name: 'tasks',
+      version: 1n,
+      pkColumn: 'id',
+      syncGranularity: 'cell',
+      columns: [
+        { id: 1n, name: 'id', type: 'i64', nullable: false },
+        { id: 2n, name: 'title', type: 'str', nullable: false, maxBytes: 256n },
+        { id: 3n, name: 'score', type: 'i64', nullable: false },
+      ],
+    },
+  ];
+  const mkKey = (seed) => {
+    const b = new Uint8Array(32);
+    for (let i = 0; i < 32; i++) b[i] = (seed + i * 3) & 0xff;
+    return b;
+  };
+  const sharedSyncKey = mkKey(77);
+  const sealA = { dbId: mkKey(11), dekAtRest: mkKey(22), groupId: 777n, dekSync: sharedSyncKey };
+  const sealB = { dbId: mkKey(33), dekAtRest: mkKey(44), groupId: 777n, dekSync: sharedSyncKey };
+
+  await AlienDBMobile.create({
+    name: 'SealedSyncA',
+    tables: SYNC_SCHEMA,
+    durabilityMode: 'full',
+    replicaId: 101n,
+    profile: 'core',
+    seal: sealA,
+    sealWasmBytes,
+    host,
+  });
+  await AlienDBMobile.create({
+    name: 'SealedSyncB',
+    tables: SYNC_SCHEMA,
+    durabilityMode: 'full',
+    replicaId: 202n,
+    profile: 'core',
+    seal: sealB,
+    host,
+  });
+
+  const dbA = await AlienDBMobile.open({ name: 'SealedSyncA', profile: 'core', seal: sealA, host });
+  const dbB = await AlienDBMobile.open({ name: 'SealedSyncB', profile: 'core', seal: sealB, host });
+
+  await dbA.syncCreateGroup(777n);
+  await dbB.syncJoin(777n);
+  await dbA.write([{ kind: 'insert', tableId: 1n, row: { pk: 1n, values: [1n, 'sealed-A', 10n] } }], { physicalTimeMs: 1000n });
+  await dbB.write([{ kind: 'insert', tableId: 1n, row: { pk: 2n, values: [2n, 'sealed-B', 20n] } }], { physicalTimeMs: 1001n });
+
+  let stepA = await dbA.syncPass('repB', 1n, 16n);
+  assert.equal(stepA.kind, 1n);
+  assert.ok(stepA.wire instanceof Uint8Array && stepA.wire.length > 4);
+  // Outgoing wire from sealed syncPass MUST be ADME ciphertext ("ADME"), never plaintext ("ADMC")!
+  assert.equal(new TextDecoder().decode(stepA.wire.subarray(0, 4)), 'ADME', 'sealed syncPass must emit ADME envelope');
+
+  // Plaintext downgrade via sealed: false MUST fail closed with 'unsupported-profile'!
+  await assert.rejects(
+    dbB.syncStep({ role: 0n, peerId: 'repA', wire: stepA.wire, sealed: false }),
+    (err) => err instanceof AlienDBError && err.code === 'unsupported-profile',
+  );
+
+  // Bidirectional convergence with automatic direction inference from role!
+  for (let rt = 0; rt < 16 && stepA.kind === 1n && stepA.wire; rt++) {
+    const respB = await dbB.syncStep({
+      role: 0n,
+      peerId: 'repA',
+      wire: stepA.wire,
+      physicalTimeMs: BigInt(2000 + rt),
+      maxRespRows: 256n,
+    });
+    assert.equal(respB.role, 0n);
+    assert.ok(respB.responseWire instanceof Uint8Array && respB.responseWire.length > 4);
+    assert.equal(new TextDecoder().decode(respB.responseWire.subarray(0, 4)), 'ADME');
+
+    stepA = await dbA.syncStep({
+      role: 1n,
+      peerId: 'repB',
+      wire: respB.responseWire,
+      physicalTimeMs: BigInt(2100 + rt),
+      maxRespRows: 256n,
+    });
+    assert.equal(stepA.role, 1n);
+  }
+  assert.equal(stepA.kind, 2n, 'sealed two-replica CRDT sync must converge to Done (kind=2n)');
+  assert.deepEqual(await dbA.get(1n, 2n), { pk: 2n, values: [2n, 'sealed-B', 20n] });
+  assert.deepEqual(await dbB.get(1n, 1n), { pk: 1n, values: [1n, 'sealed-A', 10n] });
+
+  const ckA = await dbA.maintainCheckpoint();
+  assert.ok(ckA.manifestGeneration >= 3n);
+  await dbA.close();
+  await dbB.close();
+  await AlienDBMobile.destroy('SealedSyncA', { host });
+  await AlienDBMobile.destroy('SealedSyncB', { host });
+});
+
+await test('ADME v1 Seal E2E: trap-drain seal teardown & large (> 4 MiB) sealed log reopen', async () => {
+  const opfs = new MockOpfs();
+  const host = new AlienDBWorkerHost({
+    storage: opfs.storageProvider,
+    locks: opfs.locks,
+    randomBytes: makeDetRng(999),
+    wasmModules: { core: coreWasmMod },
+    reqBufBytes: 8 * 1024 * 1024,
+    respBufBytes: 1024 * 1024,
+  });
+  const BIG_SCHEMA = [
+    {
+      id: 1n,
+      name: 'blobs',
+      version: 1n,
+      pkColumn: 'id',
+      columns: [
+        { id: 1n, name: 'id', type: 'i64', nullable: false },
+        { id: 2n, name: 'payload', type: 'bytes', nullable: false, maxBytes: 262144n },
+      ],
+    },
+  ];
+  const mkKey = (seed) => {
+    const b = new Uint8Array(32);
+    for (let i = 0; i < 32; i++) b[i] = (seed + i * 5) & 0xff;
+    return b;
+  };
+  const sealCfg = { dbId: mkKey(51), dekAtRest: mkKey(61) };
+
+  await AlienDBMobile.create({
+    name: 'SealedBigDb',
+    tables: BIG_SCHEMA,
+    durabilityMode: 'normal',
+    heapBudget: 32n * 1024n * 1024n,
+    profile: 'core',
+    seal: sealCfg,
+    sealWasmBytes,
+    host,
+  });
+
+  // 1. Write > 4 MiB of sealed log frames (45 rows x 100 KiB = ~4.5 MiB) -> close -> reopen -> verify!
+  const db = await AlienDBMobile.open({
+    name: 'SealedBigDb',
+    profile: 'core',
+    requireWritable: true,
+    seal: sealCfg,
+    host,
+  });
+  const chunk = new Uint8Array(100 * 1024);
+  for (let i = 0; i < chunk.byteLength; i++) chunk[i] = (i * 13 + 7) & 0xff;
+  for (let r = 1; r <= 45; r++) {
+    chunk[0] = r & 0xff;
+    await db.write([{ kind: 'insert', tableId: 1n, row: { pk: BigInt(r), values: [BigInt(r), chunk] } }]);
+  }
+  await db.flush();
+  const dbRecBeforeClose = host.getDbInternalForTest(db._dbId);
+  assert.ok(dbRecBeforeClose.activeLogOffset > 4n * 1024n * 1024n, `expected > 4 MiB sealed log, got ${dbRecBeforeClose.activeLogOffset}`);
+  await db.close();
+
+  const db2 = await AlienDBMobile.open({
+    name: 'SealedBigDb',
+    profile: 'core',
+    requireWritable: true,
+    seal: sealCfg,
+    host,
+  });
+  const r1 = await db2.get(1n, 1n);
+  const r45 = await db2.get(1n, 45n);
+  assert.equal(r1.values[1].byteLength, 100 * 1024);
+  assert.equal(r1.values[1][0], 1);
+  assert.equal(r45.values[1].byteLength, 100 * 1024);
+  assert.equal(r45.values[1][0], 45);
+
+  // 2. Trap-drain seal teardown: trigger a WasmSealBridge trap and confirm full seal cleanup!
+  const rec = host.getDbInternalForTest(db2._dbId);
+  const savedSaltRef = rec.activeLogSalt;
+  assert.ok(savedSaltRef.some((b) => b !== 0), 'activeLogSalt must be non-zero before trap');
+  // Inject a trap into sealBridge.sealLogFrame via a shallow copy of its exports object.
+  rec.sealBridge._exports = {
+    ...rec.sealBridge._exports,
+    adm_seal_log_frame_seal: () => {
+      throw new WebAssembly.RuntimeError('synthetic seal trap');
+    },
+  };
+  await assert.rejects(
+    db2.write([{ kind: 'insert', tableId: 1n, row: { pk: 46n, values: [46n, new Uint8Array([1, 2, 3])] } }]),
+    (err) => err instanceof AlienDBError && err.code === 'handle-poisoned' && Boolean(err.details?.trapped),
+  );
+  await host.awaitDrain(db2._dbId);
+  assert.equal(rec.sealBridge, null, 'trap drain must dispose sealBridge');
+  assert.equal(rec.sealKr, 0n, 'trap drain must clear sealKr');
+  assert.equal(rec.sealLogs.length, 0, 'trap drain must clear sealLogs');
+  assert.equal(savedSaltRef.every((b) => b === 0), true, 'trap drain must zero activeLogSalt');
+  assert.equal(host.openDbCount, 0, 'trap drain must release DB slot');
+
+  await AlienDBMobile.destroy('SealedBigDb', { host });
 });
 
 console.log(`[PASS] web_sdk_test.mjs: all ${passed} test suites passed`);

@@ -48,10 +48,51 @@ typedef struct AdmEngineOps {
     int64_t (*serve_loop)(void *ctx);
 } AdmEngineOps;
 
+/* Opt-in ADME v1 sealing key configuration (caller should wipe copies with adm_seal_wipe_bytes). */
+typedef struct AdmSealKeyConfig {
+    const uint8_t *db_id;          /* 32 non-zero bytes */
+    size_t         db_id_len;
+    const uint8_t *dek_atrest;     /* 32 non-zero bytes */
+    size_t         dek_atrest_len;
+    uint64_t       group_id;       /* >= 1 when dek_sync != NULL, else 0 */
+    const uint8_t *dek_sync;       /* optional 32 non-zero bytes (NULL for at-rest only) */
+    size_t         dek_sync_len;
+    uint64_t       min_generation; /* optional rollback floor (0 = none) */
+} AdmSealKeyConfig;
+
+/* Pluggable ADME v1 seal vtable (defaults to linked profile_seal_native.o when built with -DADM_HAS_SEAL). */
+typedef struct AdmSealOps {
+    int32_t (*lib_init)(void);
+    int32_t (*thread_detach)(void);
+    int32_t (*lib_shutdown)(void);
+    const char *(*last_error)(void);
+    int64_t (*is_sealed_manifest)(const void *ptr, int64_t n);
+    int64_t (*is_sealed_magic)(const void *ptr, int64_t n);
+    int64_t (*keyring_open)(const void *did, int64_t did_len, const void *ar, int64_t ar_len,
+                            int64_t gid, const void *sy, int64_t sy_len);
+    int64_t (*keyring_close)(int64_t h);
+    int64_t (*manifest_seal)(int64_t h, const void *req, int64_t req_len, void *dst, int64_t cap);
+    int64_t (*manifest_select_open)(int64_t h, int64_t min_gen, const void *req, int64_t req_len,
+                                    void *dst, int64_t cap);
+    int64_t (*segment_seal)(int64_t h, int64_t seg_kind, const void *req, int64_t req_len,
+                            void *dst, int64_t cap);
+    int64_t (*segment_open)(int64_t h, int64_t exp_kind, const void *req, int64_t req_len,
+                            void *dst, int64_t cap);
+    int64_t (*log_header_seal)(int64_t h, int64_t seq, int64_t first_lsn, const void *salt,
+                               void *dst, int64_t cap);
+    int64_t (*log_header_open)(int64_t h, const void *raw, int64_t raw_len, void *dst, int64_t cap);
+    int64_t (*log_frame_seal)(int64_t h, const void *req, int64_t req_len, void *dst, int64_t cap);
+    int64_t (*log_frame_open)(int64_t h, const void *req, int64_t req_len, void *dst, int64_t cap);
+    int64_t (*log_unseal)(int64_t h, const void *req, int64_t req_len, void *dst, int64_t cap);
+    int64_t (*sync_seal)(int64_t h, int64_t dir, const void *req, int64_t req_len, void *dst, int64_t cap);
+    int64_t (*sync_open)(int64_t h, int64_t exp_dir, const void *env, int64_t env_len, void *dst, int64_t cap);
+} AdmSealOps;
+
 /* Shell lifecycle and host queries. */
 int32_t adm_shell_create(const AdmConfig *cfg, AdmShell **out_shell);
 int32_t adm_shell_create_direct(const AdmConfig *cfg, AdmShell **out_shell);
 int32_t adm_shell_create_with_ops(const AdmConfig *cfg, const AdmEngineOps *ops, AdmShell **out_shell);
+int32_t adm_shell_set_seal_ops(AdmShell *shell, const AdmSealOps *seal_ops);
 int32_t adm_shell_destroy(AdmShell *shell);
 int32_t adm_shell_detect_class(const AdmShell *shell, int32_t *out_class);
 int32_t adm_shell_free_space(const AdmShell *shell, uint64_t *out_bytes);
@@ -65,8 +106,28 @@ uint32_t adm_shell_reserved_slots(const AdmShell *shell);
 int32_t adm_db_create(AdmShell *shell, const char *db_name, int32_t dur_mode, uint64_t heap_budget,
                       const uint8_t *create_req, size_t create_req_len, uint8_t *resp_buf,
                       size_t resp_cap, size_t *out_resp_len);
+int32_t adm_db_create_sealed(AdmShell *shell, const char *db_name, int32_t dur_mode, uint64_t heap_budget,
+                             const AdmSealKeyConfig *seal_cfg, const uint8_t *create_req,
+                             size_t create_req_len, uint8_t *resp_buf, size_t resp_cap,
+                             size_t *out_resp_len);
 int32_t adm_db_open(AdmShell *shell, const char *db_name, int32_t require_writable,
                     AdmDbHandle **out_handle, int32_t *out_writable, int32_t *out_dur_degraded);
+int32_t adm_db_open_sealed(AdmShell *shell, const char *db_name, int32_t require_writable,
+                           const AdmSealKeyConfig *seal_cfg, AdmDbHandle **out_handle,
+                           int32_t *out_writable, int32_t *out_dur_degraded);
+int32_t adm_db_manifest_generation(AdmDbHandle *h, uint64_t *out_gen);
+int32_t adm_db_sync_seal(AdmDbHandle *h, int32_t direction, const uint8_t *raw_admc, size_t raw_admc_len,
+                         uint8_t *out_env, size_t out_cap, size_t *out_len);
+int32_t adm_db_sync_open(AdmDbHandle *h, int32_t expected_dir, const uint8_t *sealed_env,
+                         size_t sealed_len, uint8_t *out_admc, size_t out_cap, size_t *out_len);
+int32_t adm_db_sync_step_sealed(AdmDbHandle *h, int32_t role, const char *peer_id,
+                                const uint8_t *in_sealed_env, size_t in_sealed_len,
+                                int64_t pt_ms, int64_t max_resp_rows,
+                                uint8_t *out_sealed_buf, size_t out_sealed_cap, size_t *out_sealed_len,
+                                int32_t *out_kind_or_changed, int32_t *out_skew);
+int32_t adm_db_sync_pass_sealed(AdmDbHandle *h, const char *peer_id, int64_t pass_id, int64_t budget_rts,
+                                uint8_t *out_sealed_buf, size_t out_sealed_cap, size_t *out_sealed_len,
+                                int32_t *out_kind, int32_t *out_skew);
 int32_t adm_db_exec_raw(AdmDbHandle *h, const uint8_t *req_buf, size_t req_len, uint8_t *resp_buf,
                         size_t resp_cap, size_t *out_resp_len);
 int32_t adm_db_get_pk(AdmDbHandle *h, int64_t tid, int64_t pk, uint8_t *out_buf, size_t out_cap,
