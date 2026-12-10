@@ -4370,7 +4370,7 @@ static int rt_nccl_p2p_try_dispatch(RtState *st, const char *verb, char **toks, 
         rt_nccl_p2p_resolve(st);
         int live = 0;
         for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) live += rt_dist_group_live(i) ? 1 : 0;
-        char osb[256] = {0};
+        char osb[320] = {0};
         rt_os_pg_info(st, pg, osb, sizeof(osb));
         snprintf(payload, payload_sz, "rank=%d world=%d backend=%s aborted=%d nccl_version=%d p2p=%d live_groups=%d"
                  " comm_stream=%d graph_ok=%u%s", pg->rank, pg->world_size, pg->is_nccl ? "nccl" : "tcp",

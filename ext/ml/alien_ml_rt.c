@@ -4897,6 +4897,10 @@ static bool handle_line(RtState *st, int fd, char *line) {
         for (int g = 1; g < RT_MAX_CGRAPHS; ++g) live_graphs += st->cgraphs[g].in_use ? 1 : 0;
         int dyn_tables = rt_dyn_emb_active_count();
         size_t dyn_bytes = rt_dyn_emb_active_bytes();
+        int fa4_ready = 0;
+        uint64_t fa4_fwd_bf16 = 0, fa4_fwd_fp8 = 0, fa4_bwd_bf16 = 0;
+        rt_fa4_sm100_info(st, &fa4_ready, &fa4_fwd_bf16, &fa4_fwd_fp8, &fa4_bwd_bf16);
+        uint64_t fa4_total = fa4_fwd_bf16 + fa4_fwd_fp8 + fa4_bwd_bf16;
         /* CR11-W5: pool / patch counters go before the two trailing path fields clients parse last. */
         char cg_pool[768];
         cg_pool[0] = '\0';
@@ -4908,6 +4912,9 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  "pool_bytes=%zu cuda_allocs=%" PRIu64 " cuda_reuses=%" PRIu64 " "
                  "cuda_launches=%" PRIu64 " cuda_syncs=%" PRIu64 " "
                  "cublas_calls=%" PRIu64 " lt_tune_scratch_allocs=%" PRIu64 " last_batch_ms=%.6f fp8_qgemm=%s "
+                 "fa4_ready=%d fa4_launches=%" PRIu64 " fa4_fwd_bf16_launches=%" PRIu64 " "
+                 "fa4_fwd_fp8_launches=%" PRIu64 " fa4_bwd_bf16_launches=%" PRIu64 " "
+                 "gqa16_tc_launches=%" PRIu64 " "
                  "vram_free=%zu vram_total=%zu capturing=%d live_graphs=%d deterministic=%d cublas_workspaces=%d "
                  "dist_colls=%" PRIu64 " dist_coll_ns=%" PRIu64 " dist_fx_inline=%" PRIu64 " dist_fx_hdr=%" PRIu64
                  " dist_fx_trusted=%" PRIu64 " dist_fx_audit_notes=%" PRIu64 " dist_fx_lane_audits=%" PRIu64
@@ -4943,6 +4950,8 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  st->cuda_launches, st->cuda_syncs,
                  st->cublas_calls, st->lt_tune_scratch_allocs, st->last_batch_ms,
                  st->cu.fn_fp8_lt_pack ? "native" : st->cu.fn_fp8_qgemm ? "portable" : "none",
+                 fa4_ready, fa4_total, fa4_fwd_bf16, fa4_fwd_fp8, fa4_bwd_bf16,
+                 st->cu.splitk.gqa16_launches,
                  vram_free, vram_total, st->cu.is_capturing ? 1 : 0, live_graphs,
                  st->deterministic ? 1 : 0, st->cublas.n_ws,
                  g_fx.colls, g_fx.coll_ns, g_fx.n_inline, g_fx.n_hdr, g_fx.n_trusted, g_fx.n_audit_notes,
