@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 241 fns, 0 structs | 35 effectful]
+// [Alien pure view (rust) | 244 fns, 0 structs | 37 effectful]
 // effects: sys-exec=6, spawn=1
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -3372,6 +3372,18 @@ fn xal_macho_file_meta(src: String) -> (XalStrList, XalStrList) {
     }
 }
 
+/// Return true when `xs` is a proper list containing only strings.
+// local
+fn xal_macho_str_list_p(xs: Val) -> bool {
+    if xs.is_none() {
+        true
+    } else if (pairp(xs) && stringp(head(xs))) {
+        xal_macho_str_list_p(tail(xs))
+    } else {
+        None
+    }
+}
+
 /// Read a cached per-module metadata entry `(mod-names . import-names)` from `cache-dir`, or nil on miss/corruption.
 // local
 // !caps: (!fs-ro !try)
@@ -3394,7 +3406,12 @@ fn xal_macho_read_meta_cache(path: String, mkey: String) -> Val {
                 pairp(al_at(pr, 1)) &&
                 (tail(al_at(pr, 1))).is_none() &&
                 pairp(head(al_at(pr, 1)))) {
-                head(al_at(pr, 1))
+                let rec = head(al_at(pr, 1));
+                if (al_truthy(&(xal_macho_str_list_p(head(rec)))) && al_truthy(&(xal_macho_str_list_p(tail(rec))))) {
+                    rec
+                } else {
+                    None
+                }
             } else {
                 None
             }
@@ -3762,15 +3779,127 @@ fn xal_macho_ensure_obj(topo_idxs: Vec<i64>, fvec: Vec<Val>, ordered_hashes: Xal
                         } else {
                             let dig = xal_sha256_hex(concat("MACHO-OBJ-V2\n", okey, "\n", bs));
                             let tmp_sha = concat(sha_path, ".tmp.", tmp_tag);
-                            sys_rename(tmp_obj, obj_path);
-                            bytes_write_file(dig, tmp_sha, 384);
-                            sys_rename(tmp_sha, sha_path);
-                            (obj_path, bs, None, None)
+                            let pub_ok = if al_truthy(&(bytes_write_file(dig, tmp_sha, 384))) {
+                                (if al_truthy(&(sys_rename(tmp_obj, obj_path))) { sys_rename(tmp_sha, sha_path) } else { None })
+                            } else {
+                                None
+                            };
+                            if al_truthy(&(pub_ok)) {
+                                (obj_path, bs, None, None)
+                            } else {
+                                xa_try(
+                                    (|| {
+                                        sys_unlink(tmp_obj)
+                                    })
+                                );
+                                xa_try(
+                                    (|| {
+                                        sys_unlink(tmp_sha)
+                                    })
+                                );
+                                (None, None, None, concat("Cannot publish cached Mach-O object: ", obj_path))
+                            }
                         }
                     }
                 }
             }
         }
+    }
+}
+
+/// Validate Darwin `.darwin-link.json` sidecar path against symlinks, directories, cache aliasing, and input aliasing.
+// local
+// !caps: (!fs-ro !exec !try)
+fn xal_macho_plan_safe_err(plan_p: String, cache_dir: String, key_path: Val, staging_dir: Val, compiler_label: String, manifest_path: String, user_paths: XalStrList) -> Val {
+    if al_truthy(&(xal_lstat_symlink_p(plan_p))) {
+        concat("Refusing symlinked Darwin link plan output: ", plan_p)
+    } else if al_truthy(&({
+        let st = xal_lstat_or_err(plan_p);
+        (if pairp(st) { nth(3, st) } else { None })
+    })) {
+        concat("Darwin link plan output is a directory: ", plan_p)
+    } else {
+        let (calias, cerr) = xal_output_cache_alias(plan_p, cache_dir, key_path, None, staging_dir);
+        if al_truthy(&(cerr)) {
+            cerr
+        } else if al_truthy(&(calias)) {
+            calias
+        } else {
+            let (ialias, ierr) = xal_output_input_alias(plan_p, cons(compiler_label, cons(manifest_path, user_paths)));
+            if al_truthy(&(ierr)) {
+                ierr
+            } else if al_truthy(&(ialias)) {
+                concat("Darwin link plan output aliases a build input: ", ialias)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Publish Mach-O archive `out-path` and sidecar `plan-p` (each by rename) from a private mode-0700 staging directory, or
+/// from temp names inside the preflight-verified private output directory ('priv, zero forks, like xal-publish-elf-with-stage).
+// local
+// !caps: (!io !fs !exec !try)
+fn xal_macho_publish_pair(out_path: String, ar_bytes: String, plan_p: String, plan_json: String, stage_info: Val) -> Val {
+    let have_stage = (if al_truthy(&(stage_info)) { al_eq(al_at(stage_info, 0), sym("stage")) } else { None });
+    let priv_ = (if al_truthy(&(stage_info)) { al_eq(al_at(stage_info, 0), sym("priv")) } else { None });
+    let st_res = (if al_truthy(&(have_stage)) { cons(al_at(stage_info, 1), None) } else { (if al_truthy(&(priv_)) { cons(al_at(stage_info, 1), None) } else { {
+        let (d, e) = xal_output_staging(out_path);
+        cons(d, e)
+    } }) });
+    let staging = head(st_res);
+    let serr = tail(st_res);
+    if al_truthy(&(serr)) {
+        serr
+    } else {
+        let odir = (if al_truthy(&(priv_)) { staging } else { xal_path_dirname(staging) });
+        let ts = sys_time_ns().to_string();
+        let ar_tmp = if al_truthy(&(priv_)) {
+            xal_path_join(odir, concat(".tmp_mar_", ts, "_", (&xal_hash16(out_path)[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))
+        } else {
+            xal_path_join(staging, "archive.a")
+        };
+        let pl_tmp = if al_truthy(&(priv_)) {
+            xal_path_join(odir, concat(".tmp_mpl_", ts, "_", (&xal_hash16(plan_p)[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))
+        } else {
+            xal_path_join(staging, "plan.json")
+        };
+        let ar_dst = xal_path_join(odir, xal_path_basename(out_path));
+        let pl_dst = xal_path_join(odir, xal_path_basename(plan_p));
+        let w_ar = xa_try(
+            (|| {
+                bytes_write_file(ar_bytes, ar_tmp, 420)
+            })
+        );
+        let w_pl = if (al_eq(al_at(w_ar, 0), sym("ok")) && al_truthy(&(al_at(w_ar, 1)))) {
+            xa_try(
+                (|| {
+                    bytes_write_file(plan_json, pl_tmp, 420)
+                })
+            )
+        } else {
+            vec![sym("err"), None]
+        };
+        let err = (if (!(al_eq(al_at(w_ar, 0), sym("ok")) && al_truthy(&(al_at(w_ar, 1))))) { concat("Cannot write Mach-O archive: ", out_path) } else { (if (!(al_eq(al_at(w_pl, 0), sym("ok")) && al_truthy(&(al_at(w_pl, 1))))) { concat("Cannot write Darwin link plan: ", plan_p) } else { (if (!(al_truthy(&(sys_rename(ar_tmp, ar_dst))))) { concat("Cannot publish Mach-O archive: ", out_path) } else { (if (!(al_truthy(&(sys_rename(pl_tmp, pl_dst))))) { concat("Cannot publish Darwin link plan: ", plan_p) } else { None }) }) }) });
+        if al_truthy(&(err)) {
+            xa_try(
+                (|| {
+                    sys_unlink(ar_tmp)
+                })
+            );
+            xa_try(
+                (|| {
+                    sys_unlink(pl_tmp)
+                })
+            );
+        }
+        if (al_truthy(&(have_stage)) || al_truthy(&(priv_))) {
+            None;
+        } else {
+            xal_rm_empty_stage(staging);
+        }
+        err
     }
 }
 
@@ -3782,6 +3911,8 @@ pub fn xal_build_macho_manifest(manifest_path: String, out_path: String, compile
     let nw = (if (head(wb_pair) <= 0) { 4 } else { head(wb_pair) });
     let comp_key = al_at(compiler, 1);
     let compiler_label = al_at(compiler, 2);
+    let key_path = al_vec_get_or(compiler, 5, None);
+    let staging_dir = al_vec_get_or(compiler, 6, None);
     let stage_info = al_vec_get_or(compiler, 8, None);
     let pre_upaths = al_vec_get_or(compiler, 9, None);
     let tc_mode = al_vec_get_or(compiler, 10, "");
@@ -3797,96 +3928,91 @@ pub fn xal_build_macho_manifest(manifest_path: String, out_path: String, compile
         if al_truthy(&(merr)) {
             xal_fail_staged(stage_info, merr)
         } else {
-            let (fstats, src_map, ferr) = xal_hash_all_sources_with_srcs(user_paths, nw);
-            if al_truthy(&(ferr)) {
-                xal_fail_staged(stage_info, ferr)
+            let is_ar_out = (
+                (out_path.len() >= 2) &&
+                ((&out_path[al_wrap((out_path.len() - 2))..out_path.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == ".a")
+            );
+            let use_darwin_ld = (if al_truthy(&(xal_host_darwin_p())) { (!al_truthy(&(is_ar_out))) } else { None });
+            let plan_p = concat(out_path, ".darwin-link.json");
+            let plan_err = if al_truthy(&(use_darwin_ld)) {
+                None
             } else {
-                let fvec = apply(vec, fstats);
-                let n_user = fvec.len();
-                let (metas, mod_owner, parse_hits, parse_misses) = xal_macho_load_metas_loop(0, n_user, fvec, src_map, comp_key, cache_dir, None, HashMap::new(), 0, 0);
-                let scan_ns = al_wrap((sys_time_ns() - t_scan0));
-                let t_comp0 = sys_time_ns();
-                let topo_idxs = xal_macho_topo_all(0, n_user, metas, mod_owner, HashMap::new(), None);
-                let ord_hashes = xal_macho_idx_field(topo_idxs, fvec, 4, None);
-                let (obj_path, obj_bytes, obj_hit, oerr) = xal_macho_ensure_obj(topo_idxs, fvec, ord_hashes, src_map, compiler, tc_mode, cache_dir);
-                if al_truthy(&(oerr)) {
-                    xal_fail_staged(stage_info, oerr)
+                xal_macho_plan_safe_err(plan_p, cache_dir, key_path, staging_dir, compiler_label, manifest_path, user_paths)
+            };
+            if al_truthy(&(plan_err)) {
+                xal_fail_staged(stage_info, plan_err)
+            } else {
+                let (fstats, src_map, ferr) = xal_hash_all_sources_with_srcs(user_paths, nw);
+                if al_truthy(&(ferr)) {
+                    xal_fail_staged(stage_info, ferr)
                 } else {
-                    let comp_ns = al_wrap((sys_time_ns() - t_comp0));
-                    let t_lnk0 = sys_time_ns();
-                    let is_ar_out = (
-                        (out_path.len() >= 2) &&
-                        ((&out_path[al_wrap((out_path.len() - 2))..out_path.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == ".a")
-                    );
-                    let use_darwin_ld = (if al_truthy(&(xal_host_darwin_p())) { (!al_truthy(&(is_ar_out))) } else { None });
-                    let plan_p = concat(out_path, ".darwin-link.json");
-                    let link_err = if al_truthy(&(use_darwin_ld)) {
-                        {
-                            let lx = sys_exec(vec!["clang", "-arch", "arm64", "-Wl,-dead_strip", obj_path, "-o", out_path], "");
-                            if (head(lx) == 0) {
-                                None
-                            } else {
-                                concat("clang arm64 link failed: ", nth(2, lx))
-                            }
-                        }
+                    let fvec = apply(vec, fstats);
+                    let n_user = fvec.len();
+                    let (metas, mod_owner, parse_hits, parse_misses) = xal_macho_load_metas_loop(0, n_user, fvec, src_map, comp_key, cache_dir, None, HashMap::new(), 0, 0);
+                    let scan_ns = al_wrap((sys_time_ns() - t_scan0));
+                    let t_comp0 = sys_time_ns();
+                    let topo_idxs = xal_macho_topo_all(0, n_user, metas, mod_owner, HashMap::new(), None);
+                    let ord_hashes = xal_macho_idx_field(topo_idxs, fvec, 4, None);
+                    let (obj_path, obj_bytes, obj_hit, oerr) = xal_macho_ensure_obj(topo_idxs, fvec, ord_hashes, src_map, compiler, tc_mode, cache_dir);
+                    if al_truthy(&(oerr)) {
+                        xal_fail_staged(stage_info, oerr)
                     } else {
-                        {
-                            let ar_bytes = xal_bsd_ar_pack("app.o", obj_bytes);
-                            let tmp_ar = concat(out_path, ".tmp.", sys_time_ns().to_string());
-                            let plan_json = xal_macho_link_plan_json(out_path, obj_path, parse_hits, parse_misses, obj_hit);
-                            let tmp_pl = concat(plan_p, ".tmp.", sys_time_ns().to_string());
-                            if (al_truthy(&(bytes_write_file(ar_bytes, tmp_ar, 420))) &&
-                                al_truthy(&(sys_rename(tmp_ar, out_path)))) {
-                                if (al_truthy(&(bytes_write_file(plan_json, tmp_pl, 420))) &&
-                                    al_truthy(&(sys_rename(tmp_pl, plan_p)))) {
+                        let comp_ns = al_wrap((sys_time_ns() - t_comp0));
+                        let t_lnk0 = sys_time_ns();
+                        let link_err = if al_truthy(&(use_darwin_ld)) {
+                            {
+                                let lx = sys_exec(vec!["clang", "-arch", "arm64", "-Wl,-dead_strip", obj_path, "-o", out_path], "");
+                                if (head(lx) == 0) {
                                     None
                                 } else {
-                                    sys_unlink(tmp_pl);
-                                    concat("Cannot write Darwin link plan: ", plan_p)
+                                    concat("clang arm64 link failed: ", nth(2, lx))
                                 }
-                            } else {
-                                sys_unlink(tmp_ar);
-                                concat("Cannot write Mach-O archive: ", out_path)
                             }
+                        } else {
+                            {
+                                let ar_bytes = xal_bsd_ar_pack("app.o", obj_bytes);
+                                let plan_json = xal_macho_link_plan_json(out_path, obj_path, parse_hits, parse_misses, obj_hit);
+                                xal_macho_publish_pair(out_path, ar_bytes, plan_p, plan_json, stage_info)
+                            }
+                        };
+                        if al_truthy(&(link_err)) {
+                            xal_fail_staged(stage_info, link_err)
+                        } else {
+                            let lnk_ns = al_wrap((sys_time_ns() - t_lnk0));
+                            let tot_ns = al_wrap((sys_time_ns() - t_tot0));
+                            let out_bs = al_or(xal_read_input(out_path), || "");
+                            let out_sz = out_bs.len();
+                            xal_cleanup_stage_info(stage_info);
+                            (vec![
+                                out_path,
+                                manifest_path,
+                                compiler_label,
+                                cache_dir,
+                                n_user,
+                                n_user,
+                                None,
+                                parse_hits,
+                                parse_misses,
+                                parse_hits,
+                                parse_misses,
+                                obj_hit,
+                                None,
+                                al_wrap(al_div(al_wrap((scan_ns + 50000)), 100000)),
+                                al_wrap(al_div(al_wrap((comp_ns + 50000)), 100000)),
+                                0,
+                                al_wrap(al_div(al_wrap((lnk_ns + 50000)), 100000)),
+                                al_wrap(al_div(al_wrap((tot_ns + 50000)), 100000)),
+                                out_sz,
+                                obj_bytes.len(),
+                                0,
+                                0,
+                                0,
+                                0,
+                                0,
+                                "aarch64-apple-darwin",
+                                (if al_truthy(&(use_darwin_ld)) { "" } else { plan_p })
+                            ], None)
                         }
-                    };
-                    if al_truthy(&(link_err)) {
-                        xal_fail_staged(stage_info, link_err)
-                    } else {
-                        let lnk_ns = al_wrap((sys_time_ns() - t_lnk0));
-                        let tot_ns = al_wrap((sys_time_ns() - t_tot0));
-                        let out_bs = al_or(xal_read_input(out_path), || "");
-                        let out_sz = out_bs.len();
-                        xal_cleanup_stage_info(stage_info);
-                        (vec![
-                            out_path,
-                            manifest_path,
-                            compiler_label,
-                            cache_dir,
-                            n_user,
-                            n_user,
-                            None,
-                            parse_hits,
-                            parse_misses,
-                            parse_hits,
-                            parse_misses,
-                            obj_hit,
-                            None,
-                            al_wrap(al_div(al_wrap((scan_ns + 50000)), 100000)),
-                            al_wrap(al_div(al_wrap((comp_ns + 50000)), 100000)),
-                            0,
-                            al_wrap(al_div(al_wrap((lnk_ns + 50000)), 100000)),
-                            al_wrap(al_div(al_wrap((tot_ns + 50000)), 100000)),
-                            out_sz,
-                            obj_bytes.len(),
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                            "aarch64-apple-darwin",
-                            (if al_truthy(&(use_darwin_ld)) { "" } else { plan_p })
-                        ], None)
                     }
                 }
             }

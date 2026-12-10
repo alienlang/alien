@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 241 fns, 0 structs | 35 effectful]
+// [Alien pure view (go) | 244 fns, 0 structs | 37 effectful]
 // effects: sys-exec=6, spawn=1
 package alien
 
@@ -3781,6 +3781,18 @@ func xalMachoFileMeta(src string) struct{ Head XalStrList; Tail XalStrList } {
 	}
 }
 
+// Return true when `xs` is a proper list containing only strings.
+// local
+func xalMachoStrListP(xs any) bool {
+	if (xs == nil) {
+		return true
+	} else if (pairp(xs) && stringp(alHead(xs))) {
+		return xalMachoStrListP(alTail(xs))
+	} else {
+		return nil
+	}
+}
+
 // Read a cached per-module metadata entry `(mod-names . import-names)` from `cache-dir`, or nil on miss/corruption.
 // local
 // !caps: (!fs-ro !try)
@@ -3803,7 +3815,12 @@ func xalMachoReadMetaCache(path string, mkey string) any {
 				pairp(alAt(pr, 1)) &&
 				(alTail(alAt(pr, 1)) == nil) &&
 				pairp(alHead(alAt(pr, 1)))) {
-				return alHead(alAt(pr, 1))
+				rec := alHead(alAt(pr, 1))
+				if (alTruthy(xalMachoStrListP(alHead(rec))) && alTruthy(xalMachoStrListP(alTail(rec)))) {
+					return rec
+				} else {
+					return nil
+				}
 			} else {
 				return nil
 			}
@@ -4222,15 +4239,140 @@ func xalMachoEnsureObj(topoIdxs []int64, fvec []any, orderedHashes XalStrList, s
 						} else {
 							dig := xalSha256Hex(alCat("MACHO-OBJ-V2\n", okey, "\n", bs))
 							tmpSha := alCat(shaPath, ".tmp.", tmpTag)
-							sysRename(tmpObj, objPath)
-							bytesWriteFile(dig, tmpSha, 384)
-							sysRename(tmpSha, shaPath)
-							return objPath, bs, nil, nil
+							pubOk := alAnd(
+								bytesWriteFile(dig, tmpSha, 384),
+								func() any {
+									return alAnd(sysRename(tmpObj, objPath), func() any { return sysRename(tmpSha, shaPath) })
+								},
+							)
+							if alTruthy(pubOk) {
+								return objPath, bs, nil, nil
+							} else {
+								xaTry(
+									func() any {
+										return sysUnlink(tmpObj)
+									},
+								)
+								xaTry(
+									func() any {
+										return sysUnlink(tmpSha)
+									},
+								)
+								return nil, nil, nil, alCat("Cannot publish cached Mach-O object: ", objPath)
+							}
 						}
 					}
 				}
 			}
 		}
+	}
+}
+
+// Validate Darwin `.darwin-link.json` sidecar path against symlinks, directories, cache aliasing, and input aliasing.
+// local
+// !caps: (!fs-ro !exec !try)
+func xalMachoPlanSafeErr(planP string, cacheDir string, keyPath any, stagingDir any, compilerLabel string, manifestPath string, userPaths XalStrList) any {
+	if alTruthy(xalLstatSymlinkP(planP)) {
+		return alCat("Refusing symlinked Darwin link plan output: ", planP)
+	} else if alTruthy(func() any {
+		st := xalLstatOrErr(planP)
+		return alAnd(pairp(st), func() any { return nth(3, st) })
+	}()) {
+		return alCat("Darwin link plan output is a directory: ", planP)
+	} else {
+		calias, cerr := xalOutputCacheAlias(planP, cacheDir, keyPath, nil, stagingDir)
+		if alTruthy(cerr) {
+			return cerr
+		} else if alTruthy(calias) {
+			return calias
+		} else {
+			ialias, ierr := xalOutputInputAlias(planP, alCons(compilerLabel, alCons(manifestPath, userPaths)))
+			if alTruthy(ierr) {
+				return ierr
+			} else if alTruthy(ialias) {
+				return alCat("Darwin link plan output aliases a build input: ", ialias)
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
+// Publish Mach-O archive `out-path` and sidecar `plan-p` (each by rename) from a private mode-0700 staging directory, or
+// from temp names inside the preflight-verified private output directory ('priv, zero forks, like xal-publish-elf-with-stage).
+// local
+// !caps: (!io !fs !exec !try)
+func xalMachoPublishPair(outPath string, arBytes string, planP string, planJson string, stageInfo any) any {
+	haveStage := alAnd(stageInfo, func() any { return alEq(alAt(stageInfo, 0), alSym("stage")) })
+	priv := alAnd(stageInfo, func() any { return alEq(alAt(stageInfo, 0), alSym("priv")) })
+	stRes := func() any {
+		if alTruthy(haveStage) {
+			return alCons(alAt(stageInfo, 1), nil)
+		} else if alTruthy(priv) {
+			return alCons(alAt(stageInfo, 1), nil)
+		} else {
+			d, e := xalOutputStaging(outPath)
+			return alCons(d, e)
+		}
+	}()
+	staging := alHead(stRes)
+	serr := alTail(stRes)
+	if alTruthy(serr) {
+		return serr
+	} else {
+		odir := func() any { if alTruthy(priv) { return staging }; return xalPathDirname(staging) }()
+		ts := alStr(sysTimeNs())
+		arTmp := func() any { if alTruthy(priv) { return xalPathJoin(odir, alCat(".tmp_mar_", ts, "_", alSub(xalHash16(outPath), 0, 8))) }; return xalPathJoin(staging, "archive.a") }()
+		plTmp := func() any { if alTruthy(priv) { return xalPathJoin(odir, alCat(".tmp_mpl_", ts, "_", alSub(xalHash16(planP), 0, 8))) }; return xalPathJoin(staging, "plan.json") }()
+		arDst := xalPathJoin(odir, xalPathBasename(outPath))
+		plDst := xalPathJoin(odir, xalPathBasename(planP))
+		wAr := xaTry(
+			func() any {
+				return bytesWriteFile(arBytes, arTmp, 420)
+			},
+		)
+		wPl := func() any {
+			if (alEq(alAt(wAr, 0), alSym("ok")) && alTruthy(alAt(wAr, 1))) {
+				return xaTry(
+					func() any {
+						return bytesWriteFile(planJson, plTmp, 420)
+					},
+				)
+			} else {
+				return []any{alSym("err"), nil}
+			}
+		}()
+		err := func() any {
+			if (!(alEq(alAt(wAr, 0), alSym("ok")) && alTruthy(alAt(wAr, 1)))) {
+				return alCat("Cannot write Mach-O archive: ", outPath)
+			} else if (!(alEq(alAt(wPl, 0), alSym("ok")) && alTruthy(alAt(wPl, 1)))) {
+				return alCat("Cannot write Darwin link plan: ", planP)
+			} else if (!(alTruthy(sysRename(arTmp, arDst)))) {
+				return alCat("Cannot publish Mach-O archive: ", outPath)
+			} else if (!(alTruthy(sysRename(plTmp, plDst)))) {
+				return alCat("Cannot publish Darwin link plan: ", planP)
+			} else {
+				return nil
+			}
+		}()
+		if alTruthy(err) {
+			xaTry(
+				func() any {
+					return sysUnlink(arTmp)
+				},
+			)
+			xaTry(
+				func() any {
+					return sysUnlink(plTmp)
+				},
+			)
+		}
+		if (alTruthy(haveStage) || alTruthy(priv)) {
+			_ = nil
+		} else {
+			xalRmEmptyStage(staging)
+		}
+		return err
 	}
 }
 
@@ -4242,6 +4384,8 @@ func xalBuildMachoManifest(manifestPath string, outPath string, compiler []any, 
 	nw := func() any { if (alHead(wbPair) <= 0) { return 4 }; return alHead(wbPair) }()
 	compKey := alAt(compiler, 1)
 	compilerLabel := alAt(compiler, 2)
+	keyPath := alVecGetOr(compiler, 5, nil)
+	stagingDir := alVecGetOr(compiler, 6, nil)
 	stageInfo := alVecGetOr(compiler, 8, nil)
 	preUpaths := alVecGetOr(compiler, 9, nil)
 	tcMode := alVecGetOr(compiler, 10, "")
@@ -4257,90 +4401,97 @@ func xalBuildMachoManifest(manifestPath string, outPath string, compiler []any, 
 		if alTruthy(merr) {
 			return xalFailStaged(stageInfo, merr)
 		} else {
-			fstats, srcMap, ferr := xalHashAllSourcesWithSrcs(userPaths, nw)
-			if alTruthy(ferr) {
-				return xalFailStaged(stageInfo, ferr)
-			} else {
-				fvec := alApply(vec, fstats)
-				nUser := alLen(fvec)
-				metas, modOwner, parseHits, parseMisses := xalMachoLoadMetasLoop(0, nUser, fvec, srcMap, compKey, cacheDir, nil, map[any]any{}, 0, 0)
-				scanNs := alWrap((sysTimeNs() - tScan0))
-				tComp0 := sysTimeNs()
-				topoIdxs := xalMachoTopoAll(0, nUser, metas, modOwner, map[any]any{}, nil)
-				ordHashes := xalMachoIdxField(topoIdxs, fvec, 4, nil)
-				objPath, objBytes, objHit, oerr := xalMachoEnsureObj(topoIdxs, fvec, ordHashes, srcMap, compiler, tcMode, cacheDir)
-				if alTruthy(oerr) {
-					return xalFailStaged(stageInfo, oerr)
+			isArOut := ((alLen(outPath) >= 2) &&
+				alEqual(alSub(outPath, alWrap((alLen(outPath) - 2)), alLen(outPath)), ".a"))
+			useDarwinLd := alAnd(xalHostDarwinP(), func() any { return (!alTruthy(isArOut)) })
+			planP := alCat(outPath, ".darwin-link.json")
+			planErr := func() any {
+				if alTruthy(useDarwinLd) {
+					return nil
 				} else {
-					compNs := alWrap((sysTimeNs() - tComp0))
-					tLnk0 := sysTimeNs()
-					isArOut := ((alLen(outPath) >= 2) &&
-						alEqual(alSub(outPath, alWrap((alLen(outPath) - 2)), alLen(outPath)), ".a"))
-					useDarwinLd := alAnd(xalHostDarwinP(), func() any { return (!alTruthy(isArOut)) })
-					planP := alCat(outPath, ".darwin-link.json")
-					linkErr := func() any {
-						if alTruthy(useDarwinLd) {
-							lx := sysExec([]any{"clang", "-arch", "arm64", "-Wl,-dead_strip", objPath, "-o", outPath}, "")
-							if (alHead(lx) == 0) {
-								return nil
-							} else {
-								return alCat("clang arm64 link failed: ", nth(2, lx))
-							}
-						} else {
-							arBytes := xalBsdArPack("app.o", objBytes)
-							tmpAr := alCat(outPath, ".tmp.", alStr(sysTimeNs()))
-							planJson := xalMachoLinkPlanJson(outPath, objPath, parseHits, parseMisses, objHit)
-							tmpPl := alCat(planP, ".tmp.", alStr(sysTimeNs()))
-							if (alTruthy(bytesWriteFile(arBytes, tmpAr, 420)) && alTruthy(sysRename(tmpAr, outPath))) {
-								if (alTruthy(bytesWriteFile(planJson, tmpPl, 420)) && alTruthy(sysRename(tmpPl, planP))) {
+					return xalMachoPlanSafeErr(
+						planP,
+						cacheDir,
+						keyPath,
+						stagingDir,
+						compilerLabel,
+						manifestPath,
+						userPaths,
+					)
+				}
+			}()
+			if alTruthy(planErr) {
+				return xalFailStaged(stageInfo, planErr)
+			} else {
+				fstats, srcMap, ferr := xalHashAllSourcesWithSrcs(userPaths, nw)
+				if alTruthy(ferr) {
+					return xalFailStaged(stageInfo, ferr)
+				} else {
+					fvec := alApply(vec, fstats)
+					nUser := alLen(fvec)
+					metas, modOwner, parseHits, parseMisses := xalMachoLoadMetasLoop(0, nUser, fvec, srcMap, compKey, cacheDir, nil, map[any]any{}, 0, 0)
+					scanNs := alWrap((sysTimeNs() - tScan0))
+					tComp0 := sysTimeNs()
+					topoIdxs := xalMachoTopoAll(0, nUser, metas, modOwner, map[any]any{}, nil)
+					ordHashes := xalMachoIdxField(topoIdxs, fvec, 4, nil)
+					objPath, objBytes, objHit, oerr := xalMachoEnsureObj(topoIdxs, fvec, ordHashes, srcMap, compiler, tcMode, cacheDir)
+					if alTruthy(oerr) {
+						return xalFailStaged(stageInfo, oerr)
+					} else {
+						compNs := alWrap((sysTimeNs() - tComp0))
+						tLnk0 := sysTimeNs()
+						linkErr := func() any {
+							if alTruthy(useDarwinLd) {
+								lx := sysExec([]any{"clang", "-arch", "arm64", "-Wl,-dead_strip", objPath, "-o", outPath}, "")
+								if (alHead(lx) == 0) {
 									return nil
 								} else {
-									sysUnlink(tmpPl)
-									return alCat("Cannot write Darwin link plan: ", planP)
+									return alCat("clang arm64 link failed: ", nth(2, lx))
 								}
 							} else {
-								sysUnlink(tmpAr)
-								return alCat("Cannot write Mach-O archive: ", outPath)
+								arBytes := xalBsdArPack("app.o", objBytes)
+								planJson := xalMachoLinkPlanJson(outPath, objPath, parseHits, parseMisses, objHit)
+								return xalMachoPublishPair(outPath, arBytes, planP, planJson, stageInfo)
 							}
+						}()
+						if alTruthy(linkErr) {
+							return xalFailStaged(stageInfo, linkErr)
+						} else {
+							lnkNs := alWrap((sysTimeNs() - tLnk0))
+							totNs := alWrap((sysTimeNs() - tTot0))
+							outBs := alOr(xalReadInput(outPath), func() any { return "" })
+							outSz := alLen(outBs)
+							xalCleanupStageInfo(stageInfo)
+							return []any{
+								outPath,
+								manifestPath,
+								compilerLabel,
+								cacheDir,
+								nUser,
+								nUser,
+								nil,
+								parseHits,
+								parseMisses,
+								parseHits,
+								parseMisses,
+								objHit,
+								nil,
+								alWrap(alDiv(alWrap((scanNs + 50000)), 100000)),
+								alWrap(alDiv(alWrap((compNs + 50000)), 100000)),
+								0,
+								alWrap(alDiv(alWrap((lnkNs + 50000)), 100000)),
+								alWrap(alDiv(alWrap((totNs + 50000)), 100000)),
+								outSz,
+								alLen(objBytes),
+								0,
+								0,
+								0,
+								0,
+								0,
+								"aarch64-apple-darwin",
+								func() any { if alTruthy(useDarwinLd) { return "" }; return planP }(),
+							}, nil
 						}
-					}()
-					if alTruthy(linkErr) {
-						return xalFailStaged(stageInfo, linkErr)
-					} else {
-						lnkNs := alWrap((sysTimeNs() - tLnk0))
-						totNs := alWrap((sysTimeNs() - tTot0))
-						outBs := alOr(xalReadInput(outPath), func() any { return "" })
-						outSz := alLen(outBs)
-						xalCleanupStageInfo(stageInfo)
-						return []any{
-							outPath,
-							manifestPath,
-							compilerLabel,
-							cacheDir,
-							nUser,
-							nUser,
-							nil,
-							parseHits,
-							parseMisses,
-							parseHits,
-							parseMisses,
-							objHit,
-							nil,
-							alWrap(alDiv(alWrap((scanNs + 50000)), 100000)),
-							alWrap(alDiv(alWrap((compNs + 50000)), 100000)),
-							0,
-							alWrap(alDiv(alWrap((lnkNs + 50000)), 100000)),
-							alWrap(alDiv(alWrap((totNs + 50000)), 100000)),
-							outSz,
-							alLen(objBytes),
-							0,
-							0,
-							0,
-							0,
-							0,
-							"aarch64-apple-darwin",
-							func() any { if alTruthy(useDarwinLd) { return "" }; return planP }(),
-						}, nil
 					}
 				}
 			}

@@ -3043,7 +3043,7 @@ private func xaAirRtPalExtBytesCore() -> Any? {
                 "impl",
                 ["static", ["ret", 4096]],
                 [
-                    "portable",
+                    "apple",
                     [
                         "let",
                         [["pg", "i64", ["sext", "i64", ["trunc", "i32", ["call-ext-raw", "getpagesize", 0]]]]],
@@ -3051,6 +3051,69 @@ private func xaAirRtPalExtBytesCore() -> Any? {
                             "if",
                             ["and", [">=", "pg", 4096], ["==", ["and", "pg", ["-", "pg", 1]], 0]],
                             ["ret", "pg"],
+                            ["ret", 4096]
+                        ]
+                    ]
+                ],
+                [
+                    "android",
+                    [
+                        "let",
+                        [["pg", "i64", ["sext", "i64", ["trunc", "i32", ["call-ext-raw", "getpagesize", 0]]]]],
+                        [
+                            "if",
+                            ["and", [">=", "pg", 4096], ["==", ["and", "pg", ["-", "pg", 1]], 0]],
+                            ["ret", "pg"],
+                            ["ret", 4096]
+                        ]
+                    ]
+                ],
+                ["windows", ["ret", 4096]],
+                [
+                    "portable",
+                    [
+                        "let",
+                        [
+                            ["pth", "ptr", ["alloca", 16]],
+                            ["ent", "ptr", ["alloca", 16]],
+                            ["got", "i64", 0],
+                            ["pg", "i64", 4096]
+                        ],
+                        ["store", "i32", "pth", 0, ["trunc", "i32", 1869770799]],
+                        ["store", "i32", "pth", 4, ["trunc", "i32", 1702047587]],
+                        ["store", "i32", "pth", 8, ["trunc", "i32", 1630496364]],
+                        ["store", "i32", "pth", 12, ["trunc", "i32", 7764085]],
+                        [
+                            "let",
+                            [["afd", "i64", ["sys", "openat", -100, ["ptr->i64", "pth"], 524288, 0]]],
+                            ["if", ["<", "afd", 0], ["ret", 4096]],
+                            [
+                                "while",
+                                ["<", "got", 16],
+                                [
+                                    "let",
+                                    [["nr", "i64", ["sys", "read", "afd", ["+", ["ptr->i64", "ent"], "got"], ["-", 16, "got"]]]],
+                                    ["if", ["==", "nr", -4], ["continue"]],
+                                    ["if", ["<=", "nr", 0], ["break"]],
+                                    ["set!", "got", ["+", "got", "nr"]],
+                                    [
+                                        "if",
+                                        ["==", "got", 16],
+                                        [
+                                            "let",
+                                            [["at", "i64", ["load", "i64", "ent", 0]]],
+                                            ["if", ["==", "at", 6], ["set!", "pg", ["load", "i64", "ent", 8]]],
+                                            ["if", ["and", ["!=", "at", 0], ["!=", "at", 6]], ["set!", "got", 0]]
+                                        ]
+                                    ]
+                                ]
+                            ],
+                            ["sys-void", "close", "afd"],
+                            [
+                                "if",
+                                ["and", [">=", "pg", 4096], ["<=", "pg", 65536], ["==", ["and", "pg", ["-", "pg", 1]], 0]],
+                                ["ret", "pg"]
+                            ],
                             ["ret", 4096]
                         ]
                     ]
