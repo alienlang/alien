@@ -1981,6 +1981,7 @@
            (error (cat "Unaligned AArch64 instruction at " (str pos)))
            (let ((sz (case op
                        ((adr-lbl adr-lbl-add adr-ldr-x adr-str-x bcond-far cbz-far cbnz-far tbz-far tbnz-far) 8)
+                       (qs-chk 12)
                        ((bcond cbz cbnz)
                         (let ((lbl (nth 2 form)))
                           (if (and (stringp lbl) (not (has fn-str-lbls lbl))) 8 4)))
@@ -2018,6 +2019,7 @@
            (error (cat "Unaligned AArch64 instruction at " (str pos)))
            (let ((sz (case op
                        ((adr-lbl adr-lbl-add adr-ldr-x adr-str-x bcond-far cbz-far cbnz-far tbz-far tbnz-far) 8)
+                       (qs-chk 12)
                        (else 4))))
              (if (null pending)
                (xa-be-a64-fn-layout-loop (cdr forms) (fx+ pos sz) vbase nil ltbl fn-gtbl sdefs)
@@ -2104,6 +2106,16 @@
         (cons (cons (xa-pk-u32 w) acc) rels))
       (cons (cons (xa-pk-u32 0) acc) (cons (list 'b26 widx lbl base) rels)))))
 
+;; Encode a 2-word far conditional branch (`b.!cc +8; b lbl` or `b lbl; nop`) into `(acc . rels)`.
+(def- xa-be-a64-fn-enc-bcond-far (cc lbl pos fenv widx acc rels)
+  (if (fx>= (xa-be-a64-cc-code cc) 14)
+    (let ((pr (xa-be-a64-fn-enc-rel-br 335544320 lbl (fx+ (vec-ref fenv 0) pos) (vec-ref fenv 1) (vec-ref fenv 2) widx acc rels)))
+      (cons (cons (xa-pk-u32 3573751839) (car pr)) (cdr pr)))
+    (let* ((inv (xa-be-a64-cc-code (xa-be-a64-invert-cc cc)))
+           (w0 (xa-be-a64-u32 (fxor 1409286144 (fxor (fxshl 2 5) inv)))))
+      (xa-be-a64-fn-enc-rel-br 335544320 lbl (fx+ (fx+ (vec-ref fenv 0) pos) 4)
+        (vec-ref fenv 1) (vec-ref fenv 2) (fx+ widx 1) (cons (xa-pk-u32 w0) acc) rels))))
+
 ;; Compact 6-arg inner loop encoding one laid-out function into packed 32-bit instruction words plus deferred relocations.
 (def- xa-be-a64-fn-encode-loop-env (forms pos fenv acc rels widx)
   (if (null forms)
@@ -2160,21 +2172,16 @@
              (cons (xa-pk-u32 0) (cons (xa-pk-u32 0) acc))
              (cons arel rels)
              (fx+ widx 2))))
+        (qs-chk
+         (let ((w-stp (xa-pk-u32 (xa-be-a64-inst-word '(stp-pre 29 30 31 -2) 0 nil)))
+               (w-ldp (xa-pk-u32 (xa-be-a64-inst-word '(ldp-post 29 30 31 2) 0 nil))))
+           (xa-be-a64-fn-encode-loop-env (cdr forms) (fx+ pos 12) fenv
+             (cons w-ldp (cons (xa-pk-u32 0) (cons w-stp acc)))
+             (cons (list 'qs-chk widx (cadr form) nil) rels)
+             (fx+ widx 3))))
         (bcond-far
-         (let* ((cc (cadr form))
-                (lbl (nth 2 form))
-                (c (xa-be-a64-cc-code cc)))
-           (cond
-             ((fx>= c 14)
-              (let ((pr (xa-be-a64-fn-enc-rel-br 335544320 lbl (fx+ (vec-ref fenv 0) pos) (vec-ref fenv 1) (vec-ref fenv 2) widx acc rels)))
-                (xa-be-a64-fn-encode-loop-env (cdr forms) (fx+ pos 8) fenv
-                  (cons (xa-pk-u32 3573751839) (car pr)) (cdr pr) (fx+ widx 2))))
-             (t
-              (let* ((inv (xa-be-a64-cc-code (xa-be-a64-invert-cc cc)))
-                     (w0 (xa-be-a64-u32 (fxor 1409286144 (fxor (fxshl 2 5) inv))))
-                     (pr (xa-be-a64-fn-enc-rel-br 335544320 lbl (fx+ (fx+ (vec-ref fenv 0) pos) 4) (vec-ref fenv 1) (vec-ref fenv 2) (fx+ widx 1) (cons (xa-pk-u32 w0) acc) rels)))
-                (xa-be-a64-fn-encode-loop-env (cdr forms) (fx+ pos 8) fenv
-                  (car pr) (cdr pr) (fx+ widx 2)))))))
+         (let ((pr (xa-be-a64-fn-enc-bcond-far (cadr form) (nth 2 form) pos fenv widx acc rels)))
+           (xa-be-a64-fn-encode-loop-env (cdr forms) (fx+ pos 8) fenv (car pr) (cdr pr) (fx+ widx 2))))
         ((cbz-far cbnz-far)
          (let* ((inv-base (if (eq op 'cbnz-far) 3019898880 3036676096))
                 (r (xa-be-a64-chk-reg31 (cadr form) "cbz rt"))
@@ -2202,17 +2209,8 @@
         (bcond
          (let ((lbl (nth 2 form)))
            (if (and (not (null (vec-ref fenv 3))) (stringp lbl) (not (has (vec-ref fenv 3) lbl)))
-             (let* ((cc (cadr form))
-                    (c (xa-be-a64-cc-code cc)))
-               (if (fx>= c 14)
-                 (let ((pr (xa-be-a64-fn-enc-rel-br 335544320 lbl (fx+ (vec-ref fenv 0) pos) (vec-ref fenv 1) (vec-ref fenv 2) widx acc rels)))
-                   (xa-be-a64-fn-encode-loop-env (cdr forms) (fx+ pos 8) fenv
-                     (cons (xa-pk-u32 3573751839) (car pr)) (cdr pr) (fx+ widx 2)))
-                 (let* ((inv (xa-be-a64-cc-code (xa-be-a64-invert-cc cc)))
-                        (w0 (xa-be-a64-u32 (fxor 1409286144 (fxor (fxshl 2 5) inv))))
-                        (pr (xa-be-a64-fn-enc-rel-br 335544320 lbl (fx+ (fx+ (vec-ref fenv 0) pos) 4) (vec-ref fenv 1) (vec-ref fenv 2) (fx+ widx 1) (cons (xa-pk-u32 w0) acc) rels)))
-                   (xa-be-a64-fn-encode-loop-env (cdr forms) (fx+ pos 8) fenv
-                     (car pr) (cdr pr) (fx+ widx 2)))))
+             (let ((pr (xa-be-a64-fn-enc-bcond-far (cadr form) lbl pos fenv widx acc rels)))
+               (xa-be-a64-fn-encode-loop-env (cdr forms) (fx+ pos 8) fenv (car pr) (cdr pr) (fx+ widx 2)))
              (let* ((tbl (if (numberp lbl) (vec-ref fenv 1) (vec-ref fenv 2)))
                     (w (xa-be-a64-inst-word form (fx+ (vec-ref fenv 0) pos) tbl)))
                (xa-be-a64-fn-encode-loop-env (cdr forms) (fx+ pos 4) fenv
@@ -2261,6 +2259,27 @@
 ;; Encode one laid-out function into packed 32-bit instruction words plus deferred `'b26`/`'adrp2` relocations.
 (def xa-be-a64-fn-encode-loop (forms pos vbase ltbl gtbl acc rels widx)
   (xa-be-a64-fn-encode-loop-ext forms pos vbase ltbl gtbl nil acc rels widx))
+
+;; Insert `(qs-chk lbl)` before every `(adr-ldr-x reg lbl)` targeting an exact static quote label in `qsl`;
+;; fail closed if any other non-label instruction references a label in `qsl`.
+(def- xa-be-a64-qs-guard-lbls-loop (forms qsl acc)
+  (if (null forms)
+    (reverse acc)
+    (let ((f (car forms)))
+      (cond
+        ((and (pairp f) (eq (car f) 'adr-ldr-x) (xa-qs-lbl-in-p (nth 2 f) qsl))
+         (xa-be-a64-qs-guard-lbls-loop (cdr forms) qsl (cons f (cons (list 'qs-chk (nth 2 f)) acc))))
+        ((and (pairp f) (not (eq (car f) 'lbl)) (xa-qs-ins-has-p (cdr f) qsl))
+         (error (cat "xa-be-a64-qs-guard-fn-ir: unguarded static quote op: " (str (car f)))))
+        (t (xa-be-a64-qs-guard-lbls-loop (cdr forms) qsl (cons f acc)))))))
+
+;; Guard static quote loads in one compiled function's IR using the exact static quote labels added between
+;; `old-mod` and `new-mod` (`xa-qs-new-lbls`); returns `forms` unchanged when sandboxed or no static quotes exist.
+(def xa-be-a64-qs-guard-fn-ir (forms new-mod old-mod)
+  (if (xa-cmod-sandbox-p new-mod)
+    forms
+    (let ((qsl (xa-qs-new-lbls (xa-cmod-xcmquos new-mod) (xa-cmod-xcmquos old-mod) new-mod nil)))
+      (if (null qsl) forms (xa-be-a64-qs-guard-lbls-loop forms qsl nil)))))
 
 ;; Assemble one function's IR into a streaming chunk (on-the-fly external branch widening for <32 KiB spans, fixpoint fallback above).
 (def xa-be-a64-stream-add-fn-ir (forms vbase sst)
@@ -2324,10 +2343,18 @@
       (xa-be-a64-shift-chunks-loop (cdr chunks) (+ pos cpos) vbase gtbl1
         (cons (list pvec rels cvbase) rev-placed)))))
 
-;; Resolve a chunk's `'b26`, `'adrp2`, and `'adrp2-off` relocations into `(word-idx, patched-u32)` pairs.
-(def xa-be-a64-resolve-rels-loop (rels cvbase tbl3 racc)
+;; Fail closed when a `'qs-chk` guard relocation was not immediately paired with its static quote load.
+(def- xa-be-a64-qs-chk-unpaired (prev-qs)
+  (if (not (null prev-qs))
+    (error (cat "xa-be-a64-resolve-rels: unpaired qs-chk guard for: " (str (cdr prev-qs))))
+    nil))
+
+;; Resolve a chunk's `'b26`, `'qs-chk`, `'adrp2`, and `'adrp2-off` relocations into `(word-idx, patched-u32)` pairs.
+;; Fails closed if a `'qs-chk` targets a non-static quote or is unpaired, or if any static quote ref is unguarded.
+(def xa-be-a64-resolve-rels-loop (rels cvbase tbl3 qs-set prev-qs racc)
   (if (null rels)
-    (i64-vec-from-list (reverse racc))
+    (let ((_u (xa-be-a64-qs-chk-unpaired prev-qs)))
+      (i64-vec-from-list (reverse racc)))
     (let* ((rel (car rels))
            (kind (nth 0 rel))
            (widx (nth 1 rel))
@@ -2335,62 +2362,87 @@
            (extra (nth 3 rel))
            (pc (+ cvbase (fx* widx 4))))
       (cond
-        ((eq kind 'b26)
-         (let* ((tgt (xa-be-a64-lookup-lbl lbl tbl3 t))
-                (w (xa-be-a64-branch-delta-word extra (- tgt pc) lbl)))
-           (xa-be-a64-resolve-rels-loop (cdr rels) cvbase tbl3
-             (cons (xa-pk-u32 w) (cons widx racc)))))
-        ((eq kind 'adrp2-off)
-         (let ((ws (xa-be-a64-adrp-words-addr extra (+ cvbase lbl) pc)))
-           (xa-be-a64-resolve-rels-loop (cdr rels) cvbase tbl3
-             (cons (xa-pk-u32 (cdr ws))
-               (cons (fx+ widx 1)
-                 (cons (xa-pk-u32 (car ws)) (cons widx racc)))))))
-        ((eq kind 'adrp2-add)
-         (let ((ws (xa-be-a64-adrp-add-words (car extra) lbl (cdr extra) pc tbl3)))
-           (xa-be-a64-resolve-rels-loop (cdr rels) cvbase tbl3
-             (cons (xa-pk-u32 (cdr ws))
-               (cons (fx+ widx 1)
-                 (cons (xa-pk-u32 (car ws)) (cons widx racc)))))))
-        ((eq kind 'adrp2-add-off)
-         (let ((ws (xa-be-a64-adrp-add-words-addr (car extra) (+ cvbase lbl) (cdr extra) pc)))
-           (xa-be-a64-resolve-rels-loop (cdr rels) cvbase tbl3
-             (cons (xa-pk-u32 (cdr ws))
-               (cons (fx+ widx 1)
-                 (cons (xa-pk-u32 (car ws)) (cons widx racc)))))))
+        ((eq kind 'qs-chk)
+         (let* ((_u (xa-be-a64-qs-chk-unpaired prev-qs))
+                (_q (if (has qs-set lbl) nil
+                      (error (cat "xa-be-a64-resolve-rels: unexpected qs-chk for non-static quote: " (str lbl)))))
+                (tgt (xa-be-a64-lookup-lbl "xa_qs_chk" tbl3 t))
+                (w (xa-be-a64-branch-delta-word 2483027968 (- tgt (+ pc 4)) "xa_qs_chk")))
+           (xa-be-a64-resolve-rels-loop (cdr rels) cvbase tbl3 qs-set (cons widx lbl)
+             (cons (xa-pk-u32 w) (cons (fx+ widx 1) racc)))))
         ((eq kind 'adrp2-ldr)
-         (let ((ws (xa-be-a64-adrp-ldr-words extra lbl pc tbl3)))
-           (xa-be-a64-resolve-rels-loop (cdr rels) cvbase tbl3
-             (cons (xa-pk-u32 (cdr ws))
-               (cons (fx+ widx 1)
-                 (cons (xa-pk-u32 (car ws)) (cons widx racc)))))))
-        ((eq kind 'adrp2-ldr-off)
-         (let ((ws (xa-be-a64-adrp-ldr-words-addr extra (+ cvbase lbl) pc)))
-           (xa-be-a64-resolve-rels-loop (cdr rels) cvbase tbl3
-             (cons (xa-pk-u32 (cdr ws))
-               (cons (fx+ widx 1)
-                 (cons (xa-pk-u32 (car ws)) (cons widx racc)))))))
-        ((eq kind 'adrp2-str)
-         (let ((ws (xa-be-a64-adrp-str-words (car extra) (cdr extra) lbl pc tbl3)))
-           (xa-be-a64-resolve-rels-loop (cdr rels) cvbase tbl3
-             (cons (xa-pk-u32 (cdr ws))
-               (cons (fx+ widx 1)
-                 (cons (xa-pk-u32 (car ws)) (cons widx racc)))))))
-        ((eq kind 'adrp2-str-off)
-         (let ((ws (xa-be-a64-adrp-str-words-addr (car extra) (cdr extra) (+ cvbase lbl) pc)))
-           (xa-be-a64-resolve-rels-loop (cdr rels) cvbase tbl3
+         (let* ((_g (if (has qs-set lbl)
+                      (if (and (not (null prev-qs)) (fx= (fx+ (car prev-qs) 3) widx) (equal (cdr prev-qs) lbl))
+                        nil
+                        (error (cat "xa-be-a64-resolve-rels: unguarded static quote load: " (str lbl))))
+                      (xa-be-a64-qs-chk-unpaired prev-qs)))
+                (ws (xa-be-a64-adrp-ldr-words extra lbl pc tbl3)))
+           (xa-be-a64-resolve-rels-loop (cdr rels) cvbase tbl3 qs-set nil
              (cons (xa-pk-u32 (cdr ws))
                (cons (fx+ widx 1)
                  (cons (xa-pk-u32 (car ws)) (cons widx racc)))))))
         (t
-         (let ((ws (xa-be-a64-adrp-words extra lbl pc tbl3)))
-           (xa-be-a64-resolve-rels-loop (cdr rels) cvbase tbl3
-             (cons (xa-pk-u32 (cdr ws))
-               (cons (fx+ widx 1)
-                 (cons (xa-pk-u32 (car ws)) (cons widx racc)))))))))))
+         (let ((_u (xa-be-a64-qs-chk-unpaired prev-qs)))
+           (cond
+             ((eq kind 'b26)
+              (let* ((tgt (xa-be-a64-lookup-lbl lbl tbl3 t))
+                     (w (xa-be-a64-branch-delta-word extra (- tgt pc) lbl)))
+                (xa-be-a64-resolve-rels-loop (cdr rels) cvbase tbl3 qs-set nil
+                  (cons (xa-pk-u32 w) (cons widx racc)))))
+             ((eq kind 'adrp2-off)
+              (let ((ws (xa-be-a64-adrp-words-addr extra (+ cvbase lbl) pc)))
+                (xa-be-a64-resolve-rels-loop (cdr rels) cvbase tbl3 qs-set nil
+                  (cons (xa-pk-u32 (cdr ws))
+                    (cons (fx+ widx 1)
+                      (cons (xa-pk-u32 (car ws)) (cons widx racc)))))))
+             ((eq kind 'adrp2-add)
+              (let* ((_q (if (has qs-set lbl)
+                           (error (cat "xa-be-a64-resolve-rels: unguarded static quote ref: " (str lbl)))
+                           nil))
+                     (ws (xa-be-a64-adrp-add-words (car extra) lbl (cdr extra) pc tbl3)))
+                (xa-be-a64-resolve-rels-loop (cdr rels) cvbase tbl3 qs-set nil
+                  (cons (xa-pk-u32 (cdr ws))
+                    (cons (fx+ widx 1)
+                      (cons (xa-pk-u32 (car ws)) (cons widx racc)))))))
+             ((eq kind 'adrp2-add-off)
+              (let ((ws (xa-be-a64-adrp-add-words-addr (car extra) (+ cvbase lbl) (cdr extra) pc)))
+                (xa-be-a64-resolve-rels-loop (cdr rels) cvbase tbl3 qs-set nil
+                  (cons (xa-pk-u32 (cdr ws))
+                    (cons (fx+ widx 1)
+                      (cons (xa-pk-u32 (car ws)) (cons widx racc)))))))
+             ((eq kind 'adrp2-ldr-off)
+              (let ((ws (xa-be-a64-adrp-ldr-words-addr extra (+ cvbase lbl) pc)))
+                (xa-be-a64-resolve-rels-loop (cdr rels) cvbase tbl3 qs-set nil
+                  (cons (xa-pk-u32 (cdr ws))
+                    (cons (fx+ widx 1)
+                      (cons (xa-pk-u32 (car ws)) (cons widx racc)))))))
+             ((eq kind 'adrp2-str)
+              (let* ((_q (if (has qs-set lbl)
+                           (error (cat "xa-be-a64-resolve-rels: unguarded static quote ref: " (str lbl)))
+                           nil))
+                     (ws (xa-be-a64-adrp-str-words (car extra) (cdr extra) lbl pc tbl3)))
+                (xa-be-a64-resolve-rels-loop (cdr rels) cvbase tbl3 qs-set nil
+                  (cons (xa-pk-u32 (cdr ws))
+                    (cons (fx+ widx 1)
+                      (cons (xa-pk-u32 (car ws)) (cons widx racc)))))))
+             ((eq kind 'adrp2-str-off)
+              (let ((ws (xa-be-a64-adrp-str-words-addr (car extra) (cdr extra) (+ cvbase lbl) pc)))
+                (xa-be-a64-resolve-rels-loop (cdr rels) cvbase tbl3 qs-set nil
+                  (cons (xa-pk-u32 (cdr ws))
+                    (cons (fx+ widx 1)
+                      (cons (xa-pk-u32 (car ws)) (cons widx racc)))))))
+             (t
+              (let* ((_q (if (has qs-set lbl)
+                           (error (cat "xa-be-a64-resolve-rels: unguarded static quote ref: " (str lbl)))
+                           nil))
+                     (ws (xa-be-a64-adrp-words extra lbl pc tbl3)))
+                (xa-be-a64-resolve-rels-loop (cdr rels) cvbase tbl3 qs-set nil
+                  (cons (xa-pk-u32 (cdr ws))
+                    (cons (fx+ widx 1)
+                      (cons (xa-pk-u32 (car ws)) (cons widx racc))))))))))))))
 
 ;; Attach each placed code chunk's resolved relocation patch vector for streaming ELF emission (avoids cloning `tbl3`).
-(def xa-be-a64-push-resolved-chunks (placed tbl3 acc)
+(def xa-be-a64-push-resolved-chunks (placed tbl3 qs-set acc)
   (if (null placed)
     acc
     (let* ((pl (car placed))
@@ -2399,8 +2451,8 @@
            (cvbase (nth 2 pl))
            (acc1 (if (fx= (i64-vec-len pvec) 0)
                    acc
-                   (cons (vec pvec (xa-be-a64-resolve-rels-loop rels cvbase tbl3 nil)) acc))))
-      (xa-be-a64-push-resolved-chunks (cdr placed) tbl3 acc1))))
+                   (cons (vec pvec (xa-be-a64-resolve-rels-loop rels cvbase tbl3 qs-set nil nil)) acc))))
+      (xa-be-a64-push-resolved-chunks (cdr placed) tbl3 qs-set acc1))))
 
 ;; Bind zero-fill runtime buffer labels before resolving packed code and data relocations.
 (def- xa-be-a64-bind-bss-labels (labels base tbl)
@@ -2443,7 +2495,8 @@
          (r2 (xa-be-a64-push-phdr 6 data-off data-vaddr data-sz dmemsz 65536 r1))
          (r2b (xa-push-zeros-raw (xa-elf-hdr-pad code-off (if jit-note-p 272 176))
                 (if jit-note-p (xa-push-air-jit-note-raw vbase (cat "A64_AIR_" "JIT_V01") r2) r2)))
-         (r3 (xa-be-a64-push-resolved-chunks placed tbl3 r2b))
+         (qs-set (xa-be-a64-qs-roots-set data-forms nil (map)))
+         (r3 (xa-be-a64-push-resolved-chunks placed tbl3 qs-set r2b))
          (gap (- data-off code-end))
          (r4 (xa-push-zeros-raw gap r3))
          (r5 (xa-be-a64-encode-loop-ex data-forms 0 data-vaddr tbl3 nil r4))
@@ -2454,17 +2507,27 @@
 (def xa-be-a64-par-merge-packed-opts (code-chunks data-forms bss-size jit-note-p)
   (xa-be-a64-par-merge-packed-bss code-chunks data-forms bss-size jit-note-p 0 nil))
 
+;; Split allowlisted zero-fill buffers (runtime tables and `xa_qs_cells`) out of both runtime and user data.
+(def- xa-be-a64-link-split-data (rt-data user-data)
+  (let* ((rs (xa-rt-bss-split rt-data 'lbl 'zeros))
+         (us (xa-rt-bss-split user-data 'lbl 'zeros))
+         (r-sz (cadr rs))
+         (u-sz (cadr us))
+         (u-base (if (fx> u-sz 0) (xa-be-a64-align-up r-sz 16) r-sz))
+         (bss-lbls (if (fx> u-sz 0)
+                     (xa-be-a64-qs-shift-bss-pairs (cddr us) u-base (cddr rs))
+                     (cddr rs))))
+    (list (xa-append-fast (car rs) (car us)) (fx+ u-base u-sz) bss-lbls)))
+
 ;; Link initialized runtime and user data, moving only allowlisted zero buffers into the RW segment's NOBITS tail.
 (def xa-be-a64-link-runtime-packed (code-chunks rt-data user-data jit-note-p)
-  (let ((split (xa-rt-bss-split rt-data 'lbl 'zeros)))
-    (xa-be-a64-par-merge-packed-bss code-chunks (xa-append-fast (car split) user-data)
-      0 jit-note-p (cadr split) (cddr split))))
+  (let ((sp (xa-be-a64-link-split-data rt-data user-data)))
+    (xa-be-a64-par-merge-packed-bss code-chunks (nth 0 sp) 0 jit-note-p (nth 1 sp) (nth 2 sp))))
 
 ;; `xa-be-a64-link-runtime-packed` returning the linker parts of `xa-be-a64-par-merge-packed-parts` (`-g` builds).
 (def xa-be-a64-link-runtime-parts (code-chunks rt-data user-data jit-note-p)
-  (let ((split (xa-rt-bss-split rt-data 'lbl 'zeros)))
-    (xa-be-a64-par-merge-packed-parts code-chunks (xa-append-fast (car split) user-data)
-      0 jit-note-p (cadr split) (cddr split))))
+  (let ((sp (xa-be-a64-link-split-data rt-data user-data)))
+    (xa-be-a64-par-merge-packed-parts code-chunks (nth 0 sp) 0 jit-note-p (nth 1 sp) (nth 2 sp))))
 
 ;; Apply the same runtime-buffer layout to ACR, leaving its extra data untouched.
 (def xa-be-a64-link-acr-packed (code-chunks rt-data acr-and-user-data)
