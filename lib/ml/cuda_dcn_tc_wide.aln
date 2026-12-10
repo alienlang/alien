@@ -214,6 +214,40 @@
           (ins (cat "setp.ne.u64 " pt ", " tmp-rd ", 0"))
           (ins (cat "@ " pt " trap"))))
 
+  ;; Literal post-trap NULL-pointer checks for fwd / fwd_train (0 cat allocations, 0 register overhead).
+  (def- fwd-nonnull-lines ((train bool)) -> (list str)
+    (if train
+      '("  ld.param.u64 %rd27, [p_a];" "  setp.eq.u64 %p0, %rd27, 0;" "  @%p0 trap;"
+        "  ld.param.u64 %rd27, [p_b];" "  setp.eq.u64 %p0, %rd27, 0;" "  @%p0 trap;"
+        "  ld.param.u64 %rd27, [p_bias];" "  setp.eq.u64 %p0, %rd27, 0;" "  @%p0 trap;"
+        "  ld.param.u64 %rd27, [p_x0];" "  setp.eq.u64 %p0, %rd27, 0;" "  @%p0 trap;"
+        "  ld.param.u64 %rd27, [p_res];" "  setp.eq.u64 %p0, %rd27, 0;" "  @%p0 trap;"
+        "  ld.param.u64 %rd27, [p_out];" "  setp.eq.u64 %p0, %rd27, 0;" "  @%p0 trap;"
+        "  ld.param.u64 %rd27, [p_yb];" "  setp.eq.u64 %p0, %rd27, 0;" "  @%p0 trap;")
+      '("  ld.param.u64 %rd27, [p_a];" "  setp.eq.u64 %p0, %rd27, 0;" "  @%p0 trap;"
+        "  ld.param.u64 %rd27, [p_b];" "  setp.eq.u64 %p0, %rd27, 0;" "  @%p0 trap;"
+        "  ld.param.u64 %rd27, [p_bias];" "  setp.eq.u64 %p0, %rd27, 0;" "  @%p0 trap;"
+        "  ld.param.u64 %rd27, [p_x0];" "  setp.eq.u64 %p0, %rd27, 0;" "  @%p0 trap;"
+        "  ld.param.u64 %rd27, [p_res];" "  setp.eq.u64 %p0, %rd27, 0;" "  @%p0 trap;"
+        "  ld.param.u64 %rd27, [p_out];" "  setp.eq.u64 %p0, %rd27, 0;" "  @%p0 trap;")))
+
+  ;; Literal post-trap NULL-pointer checks for bwd_dx_prep (0 cat allocations, 0 register overhead).
+  (def- bwd-nonnull-lines ((write-gprev bool)) -> (list str)
+    (if write-gprev
+      '("  ld.param.u64 %rd27, [p_a];" "  setp.eq.u64 %p0, %rd27, 0;" "  @%p0 trap;"
+        "  ld.param.u64 %rd27, [p_b];" "  setp.eq.u64 %p0, %rd27, 0;" "  @%p0 trap;"
+        "  ld.param.u64 %rd27, [p_res];" "  setp.eq.u64 %p0, %rd27, 0;" "  @%p0 trap;"
+        "  ld.param.u64 %rd27, [p_x0];" "  setp.eq.u64 %p0, %rd27, 0;" "  @%p0 trap;"
+        "  ld.param.u64 %rd27, [p_gprev];" "  setp.eq.u64 %p0, %rd27, 0;" "  @%p0 trap;"
+        "  ld.param.u64 %rd27, [p_dyprev];" "  setp.eq.u64 %p0, %rd27, 0;" "  @%p0 trap;"
+        "  ld.param.u64 %rd27, [p_db];" "  setp.eq.u64 %p0, %rd27, 0;" "  @%p0 trap;")
+      '("  ld.param.u64 %rd27, [p_a];" "  setp.eq.u64 %p0, %rd27, 0;" "  @%p0 trap;"
+        "  ld.param.u64 %rd27, [p_b];" "  setp.eq.u64 %p0, %rd27, 0;" "  @%p0 trap;"
+        "  ld.param.u64 %rd27, [p_res];" "  setp.eq.u64 %p0, %rd27, 0;" "  @%p0 trap;"
+        "  ld.param.u64 %rd27, [p_x0];" "  setp.eq.u64 %p0, %rd27, 0;" "  @%p0 trap;"
+        "  ld.param.u64 %rd27, [p_dyprev];" "  setp.eq.u64 %p0, %rd27, 0;" "  @%p0 trap;"
+        "  ld.param.u64 %rd27, [p_db];" "  setp.eq.u64 %p0, %rd27, 0;" "  @%p0 trap;")))
+
   ;; Bitwise-ORs pointer parameters into acc-rd to test 16B fast-path alignment.
   (def- or-ptrs ((pnames (list str)) (acc-rd str) (tmp-rd str) (first bool)) -> (list str)
     (if (null pnames) nil
@@ -290,6 +324,7 @@
       (or-ptrs (half-ptrs train bdt) "%rd24" "%rd25" t)
       (list (ins "and.b64 %rd25, %rd24, 1") (ins "setp.ne.u64 %p0, %rd25, 0") (ins "@%p0 trap"))
       (if (eq bdt 'f32) (guard-align "p_bias" 3 "%p0" "%rd25") nil)
+      (fwd-nonnull-lines train)
       (list (ins "and.b64 %rd25, %rd24, 15")
             (ins "setp.ne.u64 %p15, %rd25, 0")
             (ins "or.b32 %r0, %r2, %r3") (ins "and.b32 %r0, %r0, 7")
@@ -891,6 +926,7 @@
       (or-ptrs (bwd-half-ptrs write-gprev) "%rd24" "%rd25" t)
       (list (ins "and.b64 %rd25, %rd24, 1") (ins "setp.ne.u64 %p0, %rd25, 0") (ins "@%p0 trap"))
       (guard-align "p_db" 3 "%p0" "%rd25")
+      (bwd-nonnull-lines write-gprev)
       (list (ins "and.b64 %rd25, %rd24, 15")
             (ins "setp.ne.u64 %p15, %rd25, 0")
             (ins "or.b32 %r0, %r2, %r3") (ins "and.b32 %r0, %r0, 7")
