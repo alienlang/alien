@@ -1,11 +1,14 @@
 #!/usr/bin/env alien-run
-;;; examples/alien_os/desktop_hw/desktop_hw_runner.aln -- Bare-metal Capstone W2 KVM & T3-HW bridge runner
+;;; examples/alien_os/desktop_hw/desktop_hw_runner.aln -- Bare-metal 1280x800 KVM desktop runner
 ;;;
-;;; Drives live Linux /dev/kvm VirtIO-GPU 2D + VirtIO-Input boots of the Capstone W2 320x200 dev-fixture
-;;; via authenticated kvm_unified inside a private 0700 work directory with per-invocation output subdirs,
-;;; performs full-band 32x320 P6 PPM verification, and couples real measured per-boot telemetry through
-;;; lib/os_ui_hw.aln (P3/P6/P7/P8) and lib/os_display_paint.aln TCB strip sealing and 100% blanking scans.
+;;; Drives live Linux /dev/kvm boots of the bare-metal 1280x800 VirtIO-GPU + VirtIO-Input + P8
+;;; keystore desktop guest via authenticated desktop_hw_vmm inside a private 0700 work directory
+;;; with fresh per-invocation output subdirs. Verifies byte-exact 1280x40 TCB strips against
+;;; lib/os_display_paint.aln (os-paint-strip-verify + 3-way FNV-1a lockstep), 400 ms VirtIO-Input
+;;; quiet-window consent, P8 wctr anti-rollback + 100% (972,800 px) app-region blanking on lock,
+;;; passphrase unlock restoration, and lib/os_ui_hw.aln P3/P6/P7 state-machine coupling.
 ;;; Usage: desktop_hw_runner.aln [--work-dir DIR] [--save-ppm-dir DIR] [--require-kvm]
+;;;                              [--pin-vmm-sha256 HEX] [--pin-guest-sha256 HEX]
 ;;;                              [--scenario all|a|b|c|d|offline] [--check-profile] [--check-ppm]
 ;;;                              [--verify-ppm FILE]
 
@@ -38,15 +41,15 @@
             (fx+ (fxshl (byte b (fx+ off 2)) 16)
                  (fxshl (byte b (fx+ off 3)) 24)))))
 
-;; Write a 12-byte FloorPort file ("AOSF" + u32_le(svn) + crc32c).
-(def- write-floor ((path str) (svn i64)) -> bool (!fs !exec)
-  (let* ((_rm (sh/exec-timeout 10 nil (list "rm" "-f" path (cat path ".lock")) ""))
-         (hdr (cat "AOSF" (u32-le svn)))
+;; Write a 12-byte FloorPort file ("AOSF" + u32_le(wctr) + crc32c).
+(def- write-floor ((path str) (wctr i64)) -> bool (!fs !exec)
+  (let* ((_rm (sh/exec-timeout 10 nil (list "rm" "-f" "--" path (cat path ".lock")) ""))
+         (hdr (cat "AOSF" (u32-le wctr)))
          (crc (bytes-crc32c hdr 0 8)))
     (progn (write-file path (cat hdr (u32-le crc))) t)))
 
-;; Read SVN from a 12-byte FloorPort file, or -1 if absent or corrupt.
-(def- read-floor-svn ((path str)) -> i64 !fs-ro
+;; Read monotonic wctr from a 12-byte FloorPort file, or -1 if absent or corrupt.
+(def- read-floor-wctr ((path str)) -> i64 !fs-ro
   (if (or (sh/symlink-p path) (not (sh/file-p path)))
     -1
     (let ((b (read-file path)))
@@ -102,14 +105,16 @@
   (let ((r (sh/exec-timeout 10 nil (list "id" "-u") "")))
     (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
 
-;; Verify via lstat (`stat -c`) that path p has exact file type want-type ("directory" or "regular file"),
-;; is owned by current UID, and is not world-writable (mode & 0002 == 0).
+;; Verify via lstat (`stat -c`) that path p is not a symlink, has exact file type want-type,
+;; is owned by current UID, and is neither group- nor world-writable (mode & 0022 == 0).
 (def- validate-safe-entry ((p str) (want-type str)) -> (res/Result str str) (!fs-ro !exec)
   (let* ((clean (strip-slashes p))
          (uid (current-uid)))
     (cond
       ((or (fx= (len clean) 0) (equal clean "/"))
        (res/Err (cat "invalid path: " p)))
+      ((sh/symlink-p clean)
+       (res/Err (cat "unsafe path (symlink rejected): " clean)))
       ((fx= (len uid) 0)
        (res/Err "cannot determine current UID"))
       (t
@@ -126,8 +131,8 @@
                 (res/Err (cat "unsafe path (expected " want-type ", got " ftype "): " clean)))
                ((not (equal owner uid))
                 (res/Err (cat "unsafe path (owner uid=" owner " != current uid=" uid "): " clean)))
-               ((or (fx< mode 0) (not (fx= (fxand mode 2) 0)))
-                (res/Err (cat "unsafe path (world-writable mode=" mode-s "): " clean)))
+               ((or (fx< mode 0) (not (fx= (fxand mode 18) 0)))
+                (res/Err (cat "unsafe path (group- or world-writable mode=" mode-s "): " clean)))
                (t (res/Ok clean))))))))))
 
 ;; Create a fresh private 0700 directory under template tpl via mktemp -d and verify ownership/permissions.
@@ -141,9 +146,7 @@
           (res/Err (cat "chmod 0700 failed on " d))
           (validate-safe-entry d "directory"))))))
 
-;; Resolve work directory into #(work-path owned-temp-bool): explicit --work-dir / ALIEN_DESKTOP_HW_OUT is
-;; strictly stat-validated (rejecting symlinks, non-owner, and world-writable dirs); omitted defaults to a
-;; fresh private mktemp -d (0700) cleaned up on exit.
+;; Resolve work directory into #(work-path owned-temp-bool) with strict symlink/owner/mode validation.
 (def- resolve-safe-work ((opts (map str any))) -> (res/Result (vec any) str) (!fs-ro !fs !exec)
   (let* ((w (get-or opts "--work-dir" ""))
          (e (sh/getenv "ALIEN_DESKTOP_HW_OUT"))
@@ -195,7 +198,8 @@
     (t (manifest-artifacts-list (cdr fields)))))
 
 ;; Verify every `(name size sha256)` entry in manifest artifacts exists as a safe regular file matching its SHA-256.
-(def- verify-manifest-artifacts ((work str) (es (list any)) (seen (map str str))) -> (res/Result (map str str) str) (!fs-ro !exec)
+(def- verify-manifest-artifacts ((work str) (es (list any)) (seen (map str str)))
+  -> (res/Result (map str str) str) (!fs-ro !exec)
   (if (null es)
     (res/Ok seen)
     (let ((e (car es)))
@@ -211,8 +215,10 @@
              (res/Err (cat "artifact SHA-256 mismatch for " nm " got=" got-h " want=" want-h)))
             (t (verify-manifest-artifacts work (cdr es) (put seen nm got-h)))))))))
 
-;; Authenticate desktop_hw_manifest.sexp plus kvm_unified, unified.elf, and desktop_hw_w2.img SHA-256s before exec.
-(def- authenticate-work-artifacts ((work str)) -> (res/Result (map str str) str) (!fs-ro !exec)
+;; Authenticate desktop_hw_manifest.sexp plus desktop_hw_vmm and desktop_hw_guest.elf SHA-256s
+;; (and optional external --pin-vmm-sha256 / --pin-guest-sha256 trust anchors) before exec.
+(def- authenticate-work-artifacts ((work str) (pin-vmm str) (pin-guest str))
+  -> (res/Result (map str str) str) (!fs-ro !exec)
   (let* ((man-path (cat work "/desktop_hw_manifest.sexp"))
          (vmf (validate-safe-entry man-path "regular file")))
     (if (res/err-p vmf)
@@ -228,63 +234,115 @@
                   (ik (manifest-field-str fs 'image_kind))
                   (tp (manifest-field-str fs 't3_hw_profile_aosd1))
                   (vmm-want (manifest-field-str fs 'vmm_sha256))
-                  (img-want (manifest-field-str fs 'image_sha256))
+                  (gst-want (manifest-field-str fs 'guest_sha256))
                   (arts (manifest-artifacts-list fs))
                   (va (verify-manifest-artifacts work arts (map))))
              (cond
-               ((not (equal ik "dev_fixture_capstone_w2_320x200"))
+               ((not (equal ik "bare_metal_t3_hw_1280x800"))
                 (res/Err (cat "unexpected manifest image_kind: " ik)))
                ((not (equal tp (profv/T3-HW-AOSD1-SHA256-PIN)))
                 (res/Err "manifest t3_hw_profile_aosd1 does not match Appendix B.5 pin"))
-               ((or (not (fx= (len vmm-want) 64)) (not (fx= (len img-want) 64)))
-                (res/Err "manifest missing valid 64-hex vmm_sha256 or image_sha256"))
+               ((or (not (fx= (len vmm-want) 64)) (not (fx= (len gst-want) 64)))
+                (res/Err "manifest missing valid 64-hex vmm_sha256 or guest_sha256"))
                ((res/err-p va) va)
-               ((not (and (has (res/ok-val va) "kvm_unified")
-                          (has (res/ok-val va) "unified.elf")
-                          (has (res/ok-val va) "desktop_hw_w2.img")))
-                (res/Err "manifest missing required kvm_unified / unified.elf / desktop_hw_w2.img entries"))
-               ((not (equal (get (res/ok-val va) "kvm_unified") vmm-want))
-                (res/Err "manifest vmm_sha256 disagrees with authenticated kvm_unified"))
-               ((not (equal (get (res/ok-val va) "desktop_hw_w2.img") img-want))
-                (res/Err "manifest image_sha256 disagrees with authenticated desktop_hw_w2.img"))
+               ((not (and (has (res/ok-val va) "desktop_hw_vmm")
+                          (has (res/ok-val va) "desktop_hw_guest.elf")))
+                (res/Err "manifest missing required desktop_hw_vmm / desktop_hw_guest.elf entries"))
+               ((not (equal (get (res/ok-val va) "desktop_hw_vmm") vmm-want))
+                (res/Err "manifest vmm_sha256 disagrees with authenticated desktop_hw_vmm"))
+               ((not (equal (get (res/ok-val va) "desktop_hw_guest.elf") gst-want))
+                (res/Err "manifest guest_sha256 disagrees with authenticated desktop_hw_guest.elf"))
+               ((and (fx> (len pin-vmm) 0) (not (equal (get (res/ok-val va) "desktop_hw_vmm") pin-vmm)))
+                (res/Err "external --pin-vmm-sha256 mismatch against authenticated desktop_hw_vmm"))
+               ((and (fx> (len pin-guest) 0) (not (equal (get (res/ok-val va) "desktop_hw_guest.elf") pin-guest)))
+                (res/Err "external --pin-guest-sha256 mismatch against authenticated desktop_hw_guest.elf"))
                (t va)))))))))
 
-;; Run kvm_unified in 4-vCPU Capstone graphical mode with monotonic wall-clock timing in ms.
-(def- run-kvm-w2 ((work str) (flp str) (extra (list str))) -> (vec any) (!fs-ro !io !exec)
+;; Run desktop_hw_vmm with monotonic wall-clock timing in ms.
+(def- run-kvm-vmm ((work str) (extra (list str))) -> (vec any) (!fs-ro !io !exec)
   (let* ((t0 (sys-time-ns))
-         (r (sh/exec-timeout 60 nil
+         (r (sh/exec-timeout 30 nil
               (append
-                (list (cat work "/kvm_unified")
-                      "--kernel" (cat work "/unified.elf")
-                      "--disk" (cat work "/desktop_hw_w2.img")
-                      "--cpus" "4"
-                      "--timeout" "30"
-                      "--capstone"
-                      "--floor-file" flp)
+                (list (cat work "/desktop_hw_vmm")
+                      "--kernel" (cat work "/desktop_hw_guest.elf")
+                      "--timeout" "15")
                 extra)
               ""))
          (t1 (sys-time-ns))
          (dt (if (> t1 t0) (/ (- t1 t0) 1000000) 0)))
     (vec (at r 0) (at r 1) (at r 2) dt)))
 
-;; Ensure bare-metal KVM artifacts exist and pass full manifest SHA-256 authentication before executing kvm_unified.
-(def- ensure-built ((work str)) -> (res/Result (map str str) str) (!fs-ro !io !exec)
-  (let ((any-present (or (sh/exists-p (cat work "/kvm_unified"))
-                         (sh/exists-p (cat work "/unified.elf"))
-                         (sh/exists-p (cat work "/desktop_hw_w2.img"))
+;; Ensure bare-metal KVM artifacts exist and pass full manifest + optional pin SHA-256 authentication before exec.
+(def- ensure-built ((work str) (pin-vmm str) (pin-guest str)) -> (res/Result (map str str) str) (!fs-ro !io !exec)
+  (let ((any-present (or (sh/exists-p (cat work "/desktop_hw_vmm"))
+                         (sh/exists-p (cat work "/desktop_hw_guest.elf"))
                          (sh/exists-p (cat work "/desktop_hw_manifest.sexp")))))
     (if any-present
-      (authenticate-work-artifacts work)
-      (let ((r (sh/exec-timeout 360 nil
+      (authenticate-work-artifacts work pin-vmm pin-guest)
+      (let ((r (sh/exec-timeout 120 nil
                  (list "build/alien-run" "--lib-dir" "lib"
                        "examples/alien_os/desktop_hw/build_desktop_hw.aln" work)
                  "")))
         (if (not (fx= (at r 0) 0))
           (res/Err (cat "build_desktop_hw failed rc=" (str (at r 0)) " " (s/trim (at r 2))))
-          (authenticate-work-artifacts work))))))
+          (authenticate-work-artifacts work pin-vmm pin-guest))))))
 
 ;; ---------------------------------------------------------------------------
-;; 2. Offline Profile & PPM Self-Checks (--check-profile, --check-ppm)
+;; 2. Byte-Exact 1280x40 TCB Strip & 1280x800 PPM Verifiers
+;; ---------------------------------------------------------------------------
+
+;; Canonical 3 idle indicator slots for TCB strip verification.
+(def- idle-slots () -> (list disp/UiStripSlot)
+  (list (disp/os-display-strip-idle-slot 0)
+        (disp/os-display-strip-idle-slot 1)
+        (disp/os-display-strip-idle-slot 2)))
+
+;; Canonical unlocked desktop TCB strip state (Scenario A and post-unlock Scenario D).
+(def- strip-unlocked () -> disp/UiStrip
+  (disp/os-display-strip-normal "AlienPic" "app" (idle-slots) (vec 6 1 1 1)))
+
+;; Canonical secure consent TCB strip state (Scenario B).
+(def- strip-consent () -> disp/UiStrip
+  (disp/os-display-strip-secure "Photo Picker" "AlienFiles" "system" "AlienPic" "system"
+                                (idle-slots) (vec 6 1 1 1)))
+
+;; Canonical locked TCB strip state (Scenario C and pre-unlock Scenario D).
+(def- strip-locked () -> disp/UiStrip
+  (disp/os-display-strip-secure "Unlock" "AlienOS Display" "system" "AlienOS Display" "system"
+                                (idle-slots) (vec 14 1 0 2)))
+
+;; Verify a 1280x800 guest P6 PPM top 1280x40 strip matches lib/os_display_paint.aln byte-for-byte
+;; (os-paint-strip-verify AND exact 52-bit FNV-1a match against os-paint-strip-scratch) and check app region.
+(def- verify-1280x800-ppm ((img profv/PpmImage) (st disp/UiStrip) (clk str) (want-blank bool))
+  -> (res/Result i64 str)
+  (if (or (not (fx= (profv/ppmimage-w img) 1280)) (not (fx= (profv/ppmimage-h img) 800)))
+    (res/Err (cat "ERR_PPM: expected 1280x800 got " (str (profv/ppmimage-w img)) "x" (str (profv/ppmimage-h img))))
+    (let* ((strip-rgba (profv/ppm-strip-to-rgba-u8 img 40))
+           (strip-fb (paint/make-uiframebuffer 1280 40 strip-rgba))
+           (ref-fb (paint/make-uiframebuffer 1280 40 (paint/os-paint-strip-scratch 1280 40 st clk)))
+           (got-fnv (paint/os-paint-fb-digest-fnv strip-fb))
+           (ref-fnv (paint/os-paint-fb-digest-fnv ref-fb))
+           (all-blk (profv/ppm-rows-all-black-fast-p img 40 800)))
+      (cond
+        ((not (paint/os-paint-strip-verify strip-fb 40 st clk))
+         (res/Err "ERR_STRIP: 1280x40 TCB strip failed os-paint-strip-verify"))
+        ((not (fx= got-fnv ref-fnv))
+         (res/Err (cat "ERR_STRIP: FNV-1a mismatch got=" (str got-fnv) " want=" (str ref-fnv))))
+        ((and want-blank (not all-blk))
+         (res/Err "ERR_BLANK: non-black app pixel leaked into [0,1280)x[40,800) after lock"))
+        ((and (not want-blank) all-blk)
+         (res/Err "ERR_APP: app region [0,1280)x[40,800) unexpectedly all black"))
+        (t (res/Ok got-fnv))))))
+
+;; Verify zero-striding guarantee on 1280x800 PPM blanking scan: mutating corner pixel (1279, 799) MUST fail.
+(def- verify-ppm-blank-catches-corner ((img profv/PpmImage)) -> bool
+  (let* ((rgb (profv/ppmimage-rgb img))
+         (n (len rgb))
+         (tampered (cat (sub rgb 0 (fx- n 3)) (bytes-byte 1) (bytes-byte 0) (bytes-byte 0))))
+    (not (profv/ppm-rows-all-black-fast-p (profv/make-ppmimage 1280 800 255 tampered) 40 800))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Offline Profile & PPM Self-Checks (--check-profile, --check-ppm, --verify-ppm)
 ;; ---------------------------------------------------------------------------
 
 ;; Verify Appendix B.5 T3-HW profile pin, mode-derived scaling (1024x768), and negative validation checks.
@@ -316,7 +374,7 @@
          (bytes-byte r) (bytes-byte g) (bytes-byte b)
          (sub raw (fx+ off 3) (len raw)))))
 
-;; Verify Netpbm P6 CR-terminated comments, VT (11) / FF (12) whitespace, and byte-0 raster preservation (#, ws).
+;; Verify Netpbm P6 CR-terminated comments, VT (11) / FF (12) whitespace, and byte-0 raster preservation.
 (def- check-ppm-netpbm-edge-cases () -> bool
   (let* ((raster (cat (bytes-byte 35) (bytes-byte 32) (bytes-byte 10)
                       (bytes-byte 11) (bytes-byte 12) (bytes-byte 13)))
@@ -324,7 +382,6 @@
                    "2" (bytes-byte 12) "# another cr comment" (bytes-byte 13)
                    "1" (bytes-byte 11) "255" (bytes-byte 12)))
          (p1 (profv/parse-ppm-p6 (cat hdr raster)))
-         ;; Raster byte 0 is '#' immediately after single LF delimiter following 255.
          (p2 (profv/parse-ppm-p6 (cat "P6#immediate-cr" (bytes-byte 13) "1 1\n255\n"
                                       (bytes-byte 35) (bytes-byte 9) (bytes-byte 32)))))
     (and (res/ok-p p1)
@@ -369,7 +426,7 @@
         t)
       (progn (print-err "[FAIL] ppm-verifier: unit or negative tamper check failed") nil))))
 
-;; Verify an external P6 PPM file against both full-band semantic checks and full-band SHA-256 pins.
+;; Verify an external 1280x800 bare-metal KVM PPM (unlocked/consent/locked TCB strip) or 320x200 W2 PPM.
 (def- run-verify-ppm ((path str)) -> bool (!fs-ro !io)
   (if (or (fx= (len path) 0) (not (sh/file-p path)))
     (progn (print-err (cat "[FAIL] verify-ppm: missing file " path)) nil)
@@ -377,21 +434,38 @@
            (parsed (profv/parse-ppm-p6 raw)))
       (if (res/err-p parsed)
         (progn (print-err (cat "[FAIL] verify-ppm: parse=" (res/err-err parsed))) nil)
-        (let* ((img (res/ok-val parsed))
-               (sem (profv/ppm-verify-w2-band-semantic img))
-               (full (profv/ppm-verify-w2-consent-scanout img)))
-          (if (and (res/ok-p sem) (res/ok-p full))
-            (progn
-              (print (cat "[PASS] verify-ppm: 320x200 full-band semantic & SHA-256 verified band_sha256="
-                          (sub (profv/ppm-band-sha256 img 168 200) 0 16) "..."))
-              t)
-            (progn
-              (print-err (cat "[FAIL] verify-ppm: semantic=" (if (res/err-p sem) (res/err-err sem) "ok")
-                              " scanout=" (if (res/err-p full) (res/err-err full) "ok")))
-              nil)))))))
+        (let ((img (res/ok-val parsed)))
+          (if (and (fx= (profv/ppmimage-w img) 1280) (fx= (profv/ppmimage-h img) 800))
+            (let ((v-a (verify-1280x800-ppm img (strip-unlocked) "12:00" nil))
+                  (v-b (verify-1280x800-ppm img (strip-consent) "12:00" nil))
+                  (v-c (verify-1280x800-ppm img (strip-locked) "12:01" t))
+                  (v-d (verify-1280x800-ppm img (strip-unlocked) "12:02" nil)))
+              (cond
+                ((res/ok-p v-a)
+                 (progn (print (cat "[PASS] verify-ppm: 1280x800 UNLOCKED-A strip_fnv=" (str (res/ok-val v-a)))) t))
+                ((res/ok-p v-b)
+                 (progn (print (cat "[PASS] verify-ppm: 1280x800 CONSENT-B strip_fnv=" (str (res/ok-val v-b)))) t))
+                ((res/ok-p v-c)
+                 (progn (print (cat "[PASS] verify-ppm: 1280x800 LOCKED-C (100% blank) strip_fnv=" (str (res/ok-val v-c)))) t))
+                ((res/ok-p v-d)
+                 (progn (print (cat "[PASS] verify-ppm: 1280x800 UNLOCKED-D strip_fnv=" (str (res/ok-val v-d)))) t))
+                (t
+                 (progn
+                   (print-err (cat "[FAIL] verify-ppm: 1280x800 strip/app mismatch (" (res/err-err v-a) " / " (res/err-err v-c) ")"))
+                   nil))))
+            (let ((sem (profv/ppm-verify-w2-band-semantic img))
+                  (full (profv/ppm-verify-w2-consent-scanout img)))
+              (if (and (res/ok-p sem) (res/ok-p full))
+                (progn
+                  (print (cat "[PASS] verify-ppm: 320x200 full-band verified band_sha256="
+                              (sub (profv/ppm-band-sha256 img 168 200) 0 16) "..."))
+                  t)
+                (progn
+                  (print-err (cat "[FAIL] verify-ppm: " (if (res/err-p sem) (res/err-err sem) (res/err-err full))))
+                  nil)))))))))
 
 ;; ---------------------------------------------------------------------------
-;; 3. Shared P7 Input & 100% Pixel-Scan Paint Helpers
+;; 4. Shared os_ui_hw P3 / P6 / P7 Bridge Helpers
 ;; ---------------------------------------------------------------------------
 
 ;; Ingest a list of real os_hal_inputd InputRecords into UiHwInputBridge at timestamp now-us.
@@ -443,291 +517,87 @@
       (res/Ok (hw/uihwinputstep-bridge st))
       (res/Err (cat "watermark ingest failed: " (hw/uihwinputstep-code st))))))
 
-;; Drive KEY_E down/up + KEY_TAB down/up at tab-us + KEY_ENTER down at enter-us, then evaluate P7 400 ms quiet window.
-(def- eval-p7-consent-interval ((tab-us i64) (enter-us i64)) -> (res/Result bool str)
+;; Convert a list of #(type code val time-ms) events into desktop_hw_vmm --input-event CLI arguments.
+(def- events-to-vmm-args ((evs (list (vec i64))) (acc (list str))) -> (list str)
+  (if (null evs)
+    (reverse acc)
+    (let* ((e (car evs))
+           (spec (cat (str (at e 0)) ":" (str (at e 1)) ":" (str (at e 2)) ":" (str (at e 3)))))
+      (events-to-vmm-args (cdr evs) (cons spec (cons "--input-event" acc))))))
+
+;; Step one event #(type code val time-ms) through live UiHwInputBridge, tracking focus anchor, rejects, and allows.
+(def- eval-p7-step ((b hw/UiHwInputBridge) (evs (list (vec i64))) (overlay-ms i64) (quiet-ms i64)
+                    (have-focus bool) (rejs i64) (allows i64)) -> (res/Result (vec i64) str)
+  (if (null evs)
+    (res/Ok (vec rejs allows))
+    (let* ((e (car evs))
+           (ty (at e 0))
+           (code (at e 1))
+           (val (at e 2))
+           (ms (at e 3))
+           (ev-us (fx* ms 1000)))
+      (if (not (fx= ty 1))
+        (eval-p7-step b (cdr evs) overlay-ms quiet-ms have-focus rejs allows)
+        (let* ((ek (if (fx= val 0) (hw/HW-EV-KEY-UP) (hw/HW-EV-KEY-DOWN)))
+               (pk (push-kbd-ev b ek code ev-us (fx+ ev-us 50) (fx+ ev-us 100))))
+          (if (res/err-p pk)
+            (res/Err (res/err-err pk))
+            (let* ((b1 (car (res/ok-val pk)))
+                   (seq1 (cdr (res/ok-val pk)))
+                   (nf (or have-focus (fx= code 15))))
+              (if (and (fx= code 28) (fx= val 1))
+                (let ((rwm (push-wm b1 (fx+ ev-us 1000) (fx+ ev-us 1000))))
+                  (if (res/err-p rwm)
+                    (res/Err (res/err-err rwm))
+                    (let* ((b2 (res/ok-val rwm))
+                           (act-ok (if (or (not have-focus)
+                                           (fx< ms overlay-ms)
+                                           (fx< (fx- ms overlay-ms) quiet-ms))
+                                     nil
+                                     (res/ok-p (hw/os-ui-hw-input-commit-act
+                                                 b2 1 1 seq1 ev-us (fx+ ev-us 50)
+                                                 (fx* quiet-ms 1000) (fx+ ev-us 2000))))))
+                      (if act-ok
+                        (eval-p7-step b2 (cdr evs) overlay-ms quiet-ms nf rejs
+                                      (if (fx= allows 0) 1 allows))
+                        (eval-p7-step b2 (cdr evs) overlay-ms quiet-ms nf (fx+ rejs 1) allows)))))
+                (eval-p7-step b1 (cdr evs) overlay-ms quiet-ms nf rejs allows)))))))))
+
+;; Feed the exact Scenario B event list and guest overlay-commit timestamp through live os_ui_hw P7.
+(def- eval-p7-event-sequence ((evs (list (vec i64))) (overlay-ms i64) (quiet-ms i64)) -> (res/Result (vec i64) str)
   (let ((rb0 (make-kbd-bridge)))
-    (if (res/err-p rb0) (res/Err (res/err-err rb0))
-      (let* ((e1 (push-kbd-ev (res/ok-val rb0) (hw/HW-EV-KEY-DOWN) 18 10000 10050 10100))
-             (e2 (if (res/ok-p e1) (push-kbd-ev (car (res/ok-val e1)) (hw/HW-EV-KEY-UP) 18 12000 12050 12100) e1))
-             (t1 (if (res/ok-p e2)
-                   (push-kbd-ev (car (res/ok-val e2)) (hw/HW-EV-KEY-DOWN) 15 tab-us (fx+ tab-us 50) (fx+ tab-us 100))
-                   e2))
-             (t2 (if (res/ok-p t1)
-                   (push-kbd-ev (car (res/ok-val t1)) (hw/HW-EV-KEY-UP) 15 (fx+ tab-us 2000) (fx+ tab-us 2050)
-                                (fx+ tab-us 2100))
-                   t1))
-             (k1 (if (res/ok-p t2)
-                   (push-kbd-ev (car (res/ok-val t2)) (hw/HW-EV-KEY-DOWN) 28 enter-us (fx+ enter-us 50)
-                                (fx+ enter-us 100))
-                   t2)))
-        (if (res/err-p k1)
-          (res/Err (res/err-err k1))
-          (let* ((b-ent (car (res/ok-val k1)))
-                 (ent-seq (cdr (res/ok-val k1)))
-                 (rwm (push-wm b-ent (fx+ enter-us 1000) (fx+ enter-us 1000))))
-            (if (res/err-p rwm)
-              (res/Err (res/err-err rwm))
-              (hw/os-ui-hw-input-commit-act (res/ok-val rwm) 1 1 ent-seq enter-us (fx+ enter-us 50)
-                                            400000 (fx+ enter-us 2000)))))))))
+    (if (res/err-p rb0)
+      (res/Err (res/err-err rb0))
+      (eval-p7-step (res/ok-val rb0) evs overlay-ms quiet-ms nil 0 0))))
 
-;; Double a seeded prefix of `have` bytes in buf until `want` bytes are filled in place.
-(def- fill-double-u8! ((buf !u8-vec) (have i64) (want i64)) -> !u8-vec
-  (if (fx>= have want)
-    buf
-    (let* ((rem (fx- want have))
-           (step (if (fx< have rem) have rem))
-           ((b1 !u8-vec) (u8-vec-copy buf have buf 0 step)))
-      (fill-double-u8! b1 (fx+ have step) want))))
-
-;; Allocate a 1-row opaque-black RGBA8 u8-vec of width w (4 * w bytes of [0, 0, 0, 255]).
-(def- make-opaque-black-row ((w i64)) -> u8-vec
-  (let* ((rbytes (fxshl w 2))
-         ((b0 !u8-vec) (u8-vec-make rbytes 0))
-         ((b1 !u8-vec) (u8-vec-set-u32 b0 0 (fxshl 255 24))))
-    (fill-double-u8! b1 4 rbytes)))
-
-;; Check EVERY SINGLE ROW y in [y, h) of fb against opaque-black row black-row via u8-vec-eq-range (zero striding).
-(def- fb-rows-all-black-p ((px u8-vec) (black-row u8-vec) (rbytes i64) (y i64) (h i64)) -> bool
-  (cond
-    ((fx>= y h) t)
-    ((not (u8-vec-eq-range px (fx* y rbytes) black-row 0 rbytes)) nil)
-    (t (fb-rows-all-black-p px black-row rbytes (fx+ y 1) h))))
-
-;; True iff EVERY SINGLE PIXEL in [0, w) x [strip-h, h) of fb is exact opaque black (0, 0, 0, 255).
-(def- fb-client-all-black-p ((fb paint/UiFramebuffer) (strip-h i64)) -> bool
-  (let* ((w (paint/uiframebuffer-w fb))
-         (h (paint/uiframebuffer-h fb))
-         (px (paint/uiframebuffer-pixels fb))
-         (rbytes (fxshl w 2)))
-    (if (or (fx< strip-h 0) (fx> strip-h h) (not (fx= (u8-vec-len px) (fx* rbytes h))))
-      nil
-      (fb-rows-all-black-p px (make-opaque-black-row w) rbytes strip-h h))))
-
-;; Derive a positive submission id in [100, 1000000) from the first 4 bytes of a raw SHA-256 digest.
+;; Derive a positive submission id in [100, 1000000) from the first 3 bytes of SHA-256(raw).
 (def- sub-id-from-sha256 ((raw str)) -> i64
   (let* ((d (sha256 raw))
          (v (fx+ (fxshl (byte d 0) 16) (fx+ (fxshl (byte d 1) 8) (byte d 2)))))
     (fx+ 100 (fxmod v 900000))))
 
-;; ---------------------------------------------------------------------------
-;; 4. Live KVM & Coupled Software-Bridge Scenarios A, B, C, D
-;; ---------------------------------------------------------------------------
-
-;; Couple live Scenario A KVM telemetry (measured elapsed_ms, first_flush_us, floor_after, ppm-sub-id)
-;; into the os_ui_hw P3/P7 software bridges and os_display_paint TCB strip seal.
-(def- verify-scenario-a-bridges ((el-ms i64) (first-flush-us i64) (floor-after i64) (ppm-sub-id i64))
-  -> (res/Result bool str)
-  (let* ((boot-id (if (fx> floor-after 0) floor-after 2))
-         (flush-ms (if (fx> first-flush-us 0) (fx+ 1000 (fx/ first-flush-us 1000)) 1100))
-         (ovl-ms (fx+ flush-ms (if (fx> el-ms 0) el-ms 1000)))
-         (s0 (hw/os-ui-hw-scanout-new boot-id 1))
-         (s1 (res/ok-val (hw/os-ui-hw-scanout-baseline s0 boot-id 1 1 10 100)))
+;; Verify os_ui_hw P3 scanout latch coupled to Scenario A PPM submission id and guest flush count.
+(def- verify-p3-scanout-latch ((sub-id i64) (guest-flushes i64)) -> bool
+  (let* ((vb-final (fx+ 11 guest-flushes))
+         (s0 (hw/os-ui-hw-scanout-new 7 1))
+         (s1 (res/ok-val (hw/os-ui-hw-scanout-baseline s0 7 1 1 10 100)))
          (s2 (res/ok-val (hw/os-ui-hw-scanout-set-lock s1 (hw/HW-LOCK-UNLOCKING-DISPLAY))))
          (s3 (res/ok-val (hw/os-ui-hw-scanout-submit s2 10 (hw/HW-FC-NEUTRAL) t 0 0 1000)))
          (s4 (res/ok-val (hw/os-ui-hw-scanout-vblank s3 1 11 101 10 1016)))
-         ;; Latch client frame (sub 11) at measured first_flush_us and live consent overlay frame (ppm-sub-id)
-         (s5 (res/ok-val (hw/os-ui-hw-scanout-submit s4 11 (hw/HW-FC-ORDINARY) t 0 0 flush-ms)))
-         (s6 (res/ok-val (hw/os-ui-hw-scanout-vblank s5 1 12 102 11 (fx+ flush-ms 16))))
-         (s7 (res/ok-val (hw/os-ui-hw-scanout-submit s6 ppm-sub-id (hw/HW-FC-ORDINARY) t 0 0 ovl-ms)))
-         (s8 (res/ok-val (hw/os-ui-hw-scanout-vblank s7 1 13 103 ppm-sub-id (fx+ ovl-ms 16))))
-         ;; P7 bridge driven directly by live guest elapsed_ms (tab_delay=250ms, enter at measured elapsed_ms)
-         (p7 (eval-p7-consent-interval 250000 (fx* el-ms 1000)))
-         ;; Compose T3-HW TCB secure consent strip via os_display_paint and verify bytewise self-check
-         (d (disp/os-display-new (profv/t3-hw-params)))
-         (sc (disp/os-display-scene d))
-         (slots (list (disp/os-display-strip-idle-slot 0)
-                      (disp/os-display-strip-idle-slot 1)
-                      (disp/os-display-strip-idle-slot 2)))
-         (st (disp/os-display-strip-secure "Photo Picker" "AlienFiles" "system" "AlienPic" "system"
-                                           slots (vec 6 1 1 1)))
-         (ov (paint/make-uioverlaypaint t 360 220 560 200 "EXPORT sunset.ppm -> 10.42.0.1:4242 UDP"
-                                        "Hardware-latched consent (EV-L)" "ALLOW" "DENY"))
-         (sealed (paint/os-paint-compose-and-seal d sc (paint/make-uipaintmeta (map) (map) 0 nil)
-                                                  st "12:00" ov (paint/os-paint-rgba 16 96 128) ppm-sub-id 1)))
-    (cond
-      ((not (and (fx= (hw/uihwscanout-lock-state s8) (hw/HW-LOCK-UNLOCKED))
-                 (fx= (hw/uihwscanout-vb-seq s8) 13)
-                 (fx= (hw/uihwscanout-last-trusted-ev-sub-id s8) ppm-sub-id)))
-       (res/Err "P3 scanout latch verification failed"))
-      ((res/err-p p7) (res/Err (cat "P7 live-elapsed commit rejected: " (res/err-err p7))))
-      ((res/err-p sealed) (res/Err (cat "os_display_paint seal failed: " (res/err-err sealed))))
-      ((not (and (paint/uisealedframe-strip-verified (res/ok-val sealed))
-                 (paint/os-paint-strip-verify (paint/uisealedframe-fb (res/ok-val sealed)) 40 st "12:00")))
-       (res/Err "os_display_paint TCB strip self-check failed"))
-      (t (res/Ok t)))))
+         (s5 (res/ok-val (hw/os-ui-hw-scanout-submit s4 sub-id (hw/HW-FC-ORDINARY) t 0 0 1100)))
+         (s6 (res/ok-val (hw/os-ui-hw-scanout-vblank s5 1 vb-final 102 sub-id 1116))))
+    (and (fx>= guest-flushes 1)
+         (fx= (hw/uihwscanout-lock-state s6) (hw/HW-LOCK-UNLOCKED))
+         (fx= (hw/uihwscanout-vb-seq s6) vb-final)
+         (fx= (hw/uihwscanout-last-trusted-ev-sub-id s6) sub-id))))
 
-;; Scenario A: live 4-vCPU /dev/kvm Capstone W2 dev-fixture scanout + fresh PPM + coupled P3/P7/Paint bridges.
-(def- run-scenario-a ((work str) (run-dir str) (save-ppm-dir str)) -> sym (!fs-ro !fs !io !exec)
-  (let* ((flp (cat run-dir "/floor_scen_a.bin"))
-         (ppm (cat run-dir "/scen_a_scanout.ppm"))
-         (pre-absent (not (sh/exists-p ppm)))
-         (_ (write-floor flp 1))
-         (r (if pre-absent
-              (run-kvm-w2 work flp
-                (list "--scanout-ppm" ppm
-                      "--input-event" "1:18:1" "--input-event" "1:18:0"
-                      "--input-event" "1:15:1" "--input-event" "1:15:0"
-                      "--input-event" "1:28:1" "--input-event" "1:28:0"
-                      "--tab-delay-ms" "250" "--input-delay-ms" "900"))
-              (vec 1 "" "pre-existing PPM path rejected" 0)))
-         (out (at r 1))
-         (fl1 (read-floor-svn flp))
-         (el (parse-kv-uint out "elapsed_ms"))
-         (ff-us (parse-kv-uint out "first_flush_us"))
-         (kvm-ok (and pre-absent
-                      (fx= (at r 0) 0)
-                      (has-sub out "CAPSTONE_STAGE1_OK svn=2")
-                      (has-sub out "CAPSTONE_W2_OK handle=")
-                      (fx>= el 700)
-                      (fx> ff-us 0)
-                      (fx= fl1 2)))
-         (ppm-fresh (and (not (sh/symlink-p ppm)) (sh/file-p ppm) (fx> (sh/file-size ppm) 0)))
-         (raw (if (and kvm-ok ppm-fresh) (read-file ppm) ""))
-         (parsed (if (fx> (len raw) 0) (profv/parse-ppm-p6 raw) (res/Err "fresh per-invocation scanout PPM missing or empty")))
-         (scan-ok (if (res/ok-p parsed) (profv/ppm-verify-w2-consent-scanout (res/ok-val parsed)) parsed))
-         (ppm-sha (if (fx> (len raw) 0) (prof/os-ui-prof-bytes-to-hex (sha256 raw)) ""))
-         (band-sha (if (res/ok-p parsed) (profv/ppm-band-sha256 (res/ok-val parsed) 168 200) ""))
-         (sub-id (if (fx> (len raw) 0) (sub-id-from-sha256 raw) 0))
-         (br-ok (if (res/ok-p scan-ok)
-                  (verify-scenario-a-bridges el ff-us fl1 sub-id)
-                  (res/Err "skipped due to scanout err"))))
-    (if (and kvm-ok ppm-fresh (res/ok-p scan-ok) (res/ok-p br-ok))
-      (progn
-        (if (fx> (len save-ppm-dir) 0)
-          (progn
-            (sh/mkdir-p save-ppm-dir)
-            (write-file (cat save-ppm-dir "/scenario_a_consent_scanout.ppm") raw))
-          nil)
-        (print (cat "[PASS] Scenario A [KVM-GUEST: dev_fixture_capstone_w2_320x200] CAPSTONE_W2_OK"
-                    " floor=1->" (str fl1) " elapsed_ms=" (str el)
-                    " ppm=320x200 (" (str (len raw)) " B)"
-                    " ppm_sha256=" (sub ppm-sha 0 16) "..."
-                    " band_sha256=" (sub band-sha 0 16) "..."
-                    " [BRIDGE-SW: os_ui_hw P3/P7 + os_display_paint] sub_id=" (str sub-id) " strip_sealed=1"))
-        'pass)
-      (progn
-        (print-err (cat "[FAIL] Scenario A: kvm_ok=" (str kvm-ok) " ppm_fresh=" (str ppm-fresh)
-                        " rc=" (str (at r 0))
-                        " scan=" (if (res/err-p scan-ok) (res/err-err scan-ok) "ok")
-                        " br=" (if (res/err-p br-ok) (res/err-err br-ok) "ok")
-                        " out=" (s/trim out)))
-        'fail))))
-
-;; Exact os_ui_hw P7 quiet-window rejection string required for Scenario B parity.
-(def- P7-QUIET-ERR () -> str
-  "ERR_STATE: competing event/loss/auth inside conservative quiet window")
-
-;; Scenario B: live 4-vCPU /dev/kvm premature KEY_ENTER (<400 ms) rejection + Allow-overlay proof + P7 quiet parity.
-(def- run-scenario-b ((work str) (run-dir str)) -> sym (!fs-ro !fs !io !exec)
-  (let* ((flp (cat run-dir "/floor_scen_b.bin"))
-         (ppm (cat run-dir "/scen_b_scanout.ppm"))
-         (pre-absent (not (sh/exists-p ppm)))
-         (_ (write-floor flp 1))
-         (r (if pre-absent
-              (run-kvm-w2 work flp
-                (list "--scanout-ppm" ppm
-                      "--input-event" "1:18:1" "--input-event" "1:18:0"
-                      "--input-event" "1:15:1" "--input-event" "1:15:0"
-                      "--input-event" "1:28:1" "--input-event" "1:28:0"
-                      "--input-delay-ms" "100"))
-              (vec 1 "" "pre-existing PPM path rejected" 0)))
-         (out (at r 1))
-         (wall-ms (at r 3))
-         (fl1 (read-floor-svn flp))
-         (ff-us (parse-kv-uint out "first_flush_us"))
-         (ppm-fresh (and (not (sh/symlink-p ppm)) (sh/file-p ppm) (fx> (sh/file-size ppm) 0)))
-         (raw (if ppm-fresh (read-file ppm) ""))
-         (parsed (if (fx> (len raw) 0) (profv/parse-ppm-p6 raw) (res/Err "missing Scenario B scanout PPM")))
-         ;; Allow-focused overlay band in b.ppm proves KEY_E + KEY_TAB + overlay #2 succeeded and rejection
-         ;; happened specifically on premature KEY_ENTER (<400 ms)!
-         (ovl-ok (if (res/ok-p parsed) (profv/ppm-verify-w2-consent-scanout (res/ok-val parsed)) parsed))
-         (kvm-rej (and pre-absent
-                       (fx= (at r 0) 0)
-                       (has-sub out "CAPSTONE_STAGE1_OK svn=2")
-                       (fx= fl1 2)
-                       (fx> ff-us 0)
-                       (has-sub out "CAPSTONE_W2_CONSENT_ERR src=14 err=9")
-                       (has-sub out "CAPSTONE_DOM_END dom_id=6 why=1 code=7")
-                       (not (has-sub out "CAPSTONE_W2_OK"))
-                       (not (has-sub out "CAPSTONE_W2_GESTURE_ERR"))
-                       ppm-fresh
-                       (res/ok-p ovl-ok)))
-         ;; Coupled os_ui_hw P7 check: 98 ms interval (enter at 200000 us vs KEY_TAB release at 102000 us)
-         ;; MUST reject specifically with the quiet-window error string!
-         (p7-rej (eval-p7-consent-interval 100000 200000))
-         (p7-quiet-rej (and (res/err-p p7-rej) (equal (res/err-err p7-rej) (P7-QUIET-ERR)))))
-    (if (and kvm-rej p7-quiet-rej)
-      (progn
-        (print (cat "[PASS] Scenario B [KVM-GUEST: dev_fixture_capstone_w2_320x200] premature-enter rejected"
-                    " (src=14 err=9 code=7 floor=1->" (str fl1) " wall_ms=" (str wall-ms)
-                    " allow_ovl_verified=1)"
-                    " [BRIDGE-SW: os_ui_hw P7] (" (res/err-err p7-rej) ")"))
-        'pass)
-      (progn
-        (print-err (cat "[FAIL] Scenario B: kvm_rej=" (str kvm-rej) " ovl_ok=" (str (res/ok-p ovl-ok))
-                        " p7_quiet_rej=" (str p7-quiet-rej)
-                        " p7=" (if (res/err-p p7-rej) (res/err-err p7-rej) "ok")
-                        " out=" (s/trim out)))
-        'fail))))
-
-;; Create live unlocked UiDisplay with a visible 320x160 bright-orange app surface committed in [120, 440) x [100, 260).
-(def- build-live-app-display () -> (res/Result (pair disp/UiDisplay i64) str)
-  (let* ((d0 (disp/os-display-new (profv/t3-hw-params)))
-         (r1 (disp/os-display-create-window d0 6 1 4 120 100 320 160)))
-    (if (res/err-p r1)
-      (res/Err (res/err-err r1))
-      (let* ((sid (disp/uisurfacemade-surface-id (res/ok-val r1)))
-             (d1 (disp/uisurfacemade-display (res/ok-val r1)))
-             (r2 (disp/os-display-configure d1 sid))
-             (r3 (if (res/ok-p r2) (disp/os-display-ack-configure (res/ok-val r2) sid 1) r2))
-             (px-str (s/repeat (cat (bytes-byte 240) (bytes-byte 140) (bytes-byte 30) (bytes-byte 255))
-                               (fx* 320 160)))
-             (r4 (if (res/ok-p r3)
-                   (disp/os-display-commit-pixel (res/ok-val r3) sid 1 sid 1 320 160 1280 1
-                                                 (vec 0 0 320 160) px-str 4096000 1000)
-                   r3)))
-        (if (res/err-p r4)
-          (res/Err (res/err-err r4))
-          (res/Ok (cons (res/ok-val r4) sid)))))))
-
-;; Verify zero-striding guarantee: mutating one corner pixel (1279, 799) causes fb-client-all-black-p to return nil.
-(def- verify-blank-scan-catches-corner-pixel ((fb paint/UiFramebuffer)) -> bool
-  (let* ((w (paint/uiframebuffer-w fb))
-         (h (paint/uiframebuffer-h fb))
-         (src (paint/uiframebuffer-pixels fb))
-         (n (u8-vec-len src))
-         ((cp !u8-vec) (u8-vec-copy (u8-vec-make n 0) 0 src 0 n))
-         ((tampered !u8-vec) (u8-vec-set-u32 cp (fx- n 4) (fxor 1 (fxshl 255 24)))))
-    (not (fb-client-all-black-p (paint/make-uiframebuffer w h tampered) 40))))
-
-;; Scenario C: compose visible non-black app surface, run SAK -> LOCKING -> keystore barrier -> LOCKED on that
-;; live state, and verify 100% of pixels in [0, 1280) x [40, 800) are opaque black (0 residual pixels).
-(def- run-scenario-c () -> sym !io
-  (let* ((slots (list (disp/os-display-strip-idle-slot 0)
-                      (disp/os-display-strip-idle-slot 1)
-                      (disp/os-display-strip-idle-slot 2)))
-         ;; 1. Compose live unlocked desktop with visible bright-orange AlienPic app window
-         (r-app (build-live-app-display))
-         (d-app (car (res/ok-val r-app)))
-         (sid (cdr (res/ok-val r-app)))
-         (sc-open (disp/os-display-scene d-app))
-         (st-open (disp/os-display-strip-normal "AlienPic" "app" slots (vec 6 1 1 1)))
-         (meta-open (paint/make-uipaintmeta (map sid "AlienPic") (map sid "A") sid nil))
-         (sealed-open (paint/os-paint-compose-and-seal d-app sc-open meta-open st-open "12:00"
-                                                       (paint/os-paint-overlay-none)
-                                                       (paint/os-paint-rgba 24 36 52) 10 1))
-         (fb-open (paint/uisealedframe-fb (res/ok-val sealed-open)))
-         (pre-visible-ok (and (res/ok-p sealed-open)
-                              (paint/os-paint-strip-verify fb-open 40 st-open "12:00")
-                              (fx= (paint/os-paint-pixel-rgba fb-open 200 160) (paint/os-paint-rgba 240 140 30))
-                              (not (fb-client-all-black-p fb-open 40))))
-         ;; 2. Signal-copy SAK press arrives then times out after 100 ms -> HW-SAK-LOCK
+;; Verify os_ui_hw SAK -> LOCKING -> keystore barrier (coupled to guest wctr-gen) -> LOCKED transitions.
+(def- verify-p3-p7-lock-fence ((wctr-gen i64)) -> bool
+  (let* ((gen (if (fx> wctr-gen 0) wctr-gen 1))
          (b0 (res/ok-val (make-kbd-bridge)))
          (live-ag (get (hw/uihwinputbridge-att-auth b0) "1:1"))
          (sk1 (hw/os-ui-hw-sak-handle b0 1 1 1 5000 live-ag 1 t t))
          (sk2 (hw/os-ui-hw-sak-timeout (hw/uihwinputstep-bridge sk1) 1 1 1 110000))
-         (sak-ok (and (hw/uihwinputstep-ok sk2) (fx= (hw/uihwinputstep-sak-disp sk2) (hw/HW-SAK-LOCK))))
-         ;; 3. P3 scanout: UNLOCKED -> LOCKING -> lock-frame latch (stays LOCKING) -> keystore barrier -> LOCKED
          (s0 (res/ok-val (hw/os-ui-hw-scanout-baseline (hw/os-ui-hw-scanout-new 7 1) 7 1 1 10 100)))
          (s1 (res/ok-val (hw/os-ui-hw-scanout-set-lock s0 (hw/HW-LOCK-UNLOCKING-DISPLAY))))
          (s2 (res/ok-val (hw/os-ui-hw-scanout-vblank
@@ -737,38 +607,19 @@
          (fg (hw/uihwscanout-fence-gen sl0))
          (sl1 (res/ok-val (hw/os-ui-hw-scanout-submit sl0 11 (hw/HW-FC-LOCK) t 0 0 1100)))
          (sl2 (res/ok-val (hw/os-ui-hw-scanout-vblank sl1 1 12 102 11 1116)))
-         (wait-ok (and (fx= (hw/uihwscanout-lock-state sl2) (hw/HW-LOCK-LOCKING))
-                       (not (hw/os-ui-hw-scanout-lock-fence-complete-p sl2))))
-         (kb1 (hw/os-ui-hw-ks-barrier-ack (hw/os-ui-hw-ks-barrier-new 7 fg 1 1) 7 fg 1 1))
-         (sl3 (res/ok-val (hw/os-ui-hw-scanout-ack-keystore-barrier sl2 7 fg)))
-         (locked-ok (and (res/ok-p kb1)
-                         (hw/uihwksbarrier-acked (res/ok-val kb1))
-                         (fx= (hw/uihwscanout-lock-state sl3) (hw/HW-LOCK-LOCKED))
-                         (hw/os-ui-hw-scanout-lock-fence-complete-p sl3)))
-         ;; 4. Lock live UiDisplay (hide app surface) and verify 100% of [0, 1280) x [40, 800) is opaque black
-         (d-locked (res/ok-val (disp/os-display-set-minimized d-app sid t)))
-         (sc-lock (disp/os-display-scene d-locked))
-         (st-lock (disp/os-display-strip-secure "Unlock" "AlienOS Display" "system" "AlienOS Display" "system"
-                                                slots (vec 14 1 0 2)))
-         (sealed-lock (paint/os-paint-compose-and-seal d-locked sc-lock (paint/make-uipaintmeta (map) (map) 0 nil)
-                                                       st-lock "12:01" (paint/os-paint-overlay-none)
-                                                       (paint/os-paint-rgba 0 0 0) 11 2))
-         (fb-lock (paint/uisealedframe-fb (res/ok-val sealed-lock)))
-         (fb-ok (and (res/ok-p sealed-lock)
-                     (paint/os-paint-strip-verify fb-lock 40 st-lock "12:01")
-                     (fb-client-all-black-p fb-lock 40)
-                     (verify-blank-scan-catches-corner-pixel fb-lock))))
-    (if (and pre-visible-ok sak-ok wait-ok locked-ok fb-ok)
-      (progn
-        (print "[PASS] Scenario C [BRIDGE-SW: os_ui_hw P3/P7 + os_display_paint] live app pixels cleared across SAK->LOCKING->KS->LOCKED (972800/972800 client px opaque black)")
-        'pass)
-      (progn
-        (print-err (cat "[FAIL] Scenario C: pre_vis=" (str pre-visible-ok) " sak=" (str sak-ok)
-                        " wait=" (str wait-ok) " locked=" (str locked-ok) " fb=" (str fb-ok)))
-        'fail))))
+         (kb1 (hw/os-ui-hw-ks-barrier-ack (hw/os-ui-hw-ks-barrier-new 7 fg gen 1) 7 fg gen 1))
+         (sl3 (res/ok-val (hw/os-ui-hw-scanout-ack-keystore-barrier sl2 7 fg))))
+    (and (hw/uihwinputstep-ok sk2)
+         (fx= (hw/uihwinputstep-sak-disp sk2) (hw/HW-SAK-LOCK))
+         (fx= (hw/uihwscanout-lock-state sl2) (hw/HW-LOCK-LOCKING))
+         (not (hw/os-ui-hw-scanout-lock-fence-complete-p sl2))
+         (res/ok-p kb1)
+         (hw/uihwksbarrier-acked (res/ok-val kb1))
+         (fx= (hw/uihwscanout-lock-state sl3) (hw/HW-LOCK-LOCKED))
+         (hw/os-ui-hw-scanout-lock-fence-complete-p sl3))))
 
-;; Scenario D: P3 vblank gap custody pinning + P6 sensor/LED power-off and AOSCP1 permit enforcement.
-(def- run-scenario-d () -> sym !io
+;; Verify os_ui_hw P3 vblank gap custody pinning/reconciliation and P6 sensor/LED power-off enforcement.
+(def- verify-p3-custody-and-p6-led () -> bool
   (let* ((s0 (res/ok-val (hw/os-ui-hw-scanout-baseline (hw/os-ui-hw-scanout-new 7 1) 7 1 1 10 100)))
          (s1 (res/ok-val (hw/os-ui-hw-scanout-set-lock s0 (hw/HW-LOCK-UNLOCKING-DISPLAY))))
          (s2 (res/ok-val (hw/os-ui-hw-scanout-vblank
@@ -796,29 +647,269 @@
          (poff (hw/os-ui-hw-sensor-power-off-obs (hw/uihwsensorstep-bridge pack) 7 10 1 1 1
                                                  (sens/POWER-OFF-EXPIRED) 1250000))
          (ps-off (hw/os-ui-hw-sensor-power-state (hw/uihwsensorstep-bridge pack)
-                                                 (sens/make-powerstatemsg 1 7 10 1 1 0 1 1 0)))
-         (p6-ok
-           (and (not (hw/uihwsensorstep-ok bad-r))
-                (hw/uihwsensorstep-ok pack)
-                (res/err-p tk-bad)
-                (res/ok-p tk-ok)
-                (sens/captureticket-qualified (res/ok-val tk-ok))
-                (hw/uihwsensorstep-ok poff)
-                (fx= (sens/sensorkernelstate-power-epoch
-                       (hw/uihwsensorbridge-sensor (hw/uihwsensorstep-bridge poff))) 2)
-                (hw/uihwsensorstep-ok ps-off)
-                (hw/uihwsensorstep-needs-fresh-off ps-off)
-                (res/err-p (hw/os-ui-hw-sensor-admit-and-deliver (hw/uihwsensorstep-bridge ps-off) 1030 1 t t)))))
-    (if (and pin-ok rec-ok p6-ok)
-      (progn
-        (print "[PASS] Scenario D [BRIDGE-SW: os_ui_hw P3/P6] vblank gap custody pinned/reconciled & LED power-off enforced")
-        'pass)
-      (progn
-        (print-err (cat "[FAIL] Scenario D: pin=" (str pin-ok) " rec=" (str rec-ok) " p6=" (str p6-ok)))
-        'fail))))
+                                                 (sens/make-powerstatemsg 1 7 10 1 1 0 1 1 0))))
+    (and pin-ok rec-ok
+         (not (hw/uihwsensorstep-ok bad-r))
+         (hw/uihwsensorstep-ok pack)
+         (res/err-p tk-bad)
+         (res/ok-p tk-ok)
+         (sens/captureticket-qualified (res/ok-val tk-ok))
+         (hw/uihwsensorstep-ok poff)
+         (fx= (sens/sensorkernelstate-power-epoch
+                (hw/uihwsensorbridge-sensor (hw/uihwsensorstep-bridge poff))) 2)
+         (hw/uihwsensorstep-ok ps-off)
+         (hw/uihwsensorstep-needs-fresh-off ps-off)
+         (res/err-p (hw/os-ui-hw-sensor-admit-and-deliver (hw/uihwsensorstep-bridge ps-off) 1030 1 t t)))))
 
 ;; ---------------------------------------------------------------------------
-;; 5. Strict CLI Parsing & Entrypoint
+;; 5. Live Bare-Metal 1280x800 /dev/kvm Scenarios A, B, C, D
+;; ---------------------------------------------------------------------------
+
+;; Scenario A: Live /dev/kvm 1280x800 unlocked desktop scanout + byte-exact TCB strip proof + P3 latch.
+(def- run-scenario-a ((work str) (run-dir str) (save-ppm-dir str)) -> sym (!fs-ro !fs !io !exec)
+  (let* ((ppm (cat run-dir "/scen_a_1280x800.ppm"))
+         (pre-absent (not (sh/exists-p ppm)))
+         (r (if pre-absent
+              (run-kvm-vmm work (list "--scenario" "a" "--scanout-ppm" ppm))
+              (vec 1 "" "pre-existing PPM path rejected" 0)))
+         (out (at r 1))
+         (g-fnv (parse-kv-uint out "strip_fnv"))
+         (g-nb (parse-kv-uint out "app_nonblack"))
+         (g-fl (parse-kv-uint out "flushes"))
+         (kvm-ok (and pre-absent (fx= (at r 0) 0)
+                      (has-sub out "DESKTOP_HW_BOOT mode=1280x800 scenario=1")
+                      (has-sub out "DESKTOP_HW_SCEN_A ok=1 w=1280 h=800")
+                      (has-sub out "DESKTOP_HW_OK")
+                      (fx> g-nb 0) (fx>= g-fl 1)))
+         (ppm-fresh (and (not (sh/symlink-p ppm)) (sh/file-p ppm)
+                         (fx= (sh/file-size ppm) (profv/T3-HW-KVM-PPM-BYTES))))
+         (raw (if (and kvm-ok ppm-fresh) (read-file ppm) ""))
+         (parsed (if (fx> (len raw) 0) (profv/parse-ppm-p6 raw) (res/Err "fresh 1280x800 scanout PPM missing")))
+         (v-strip (if (res/ok-p parsed)
+                    (verify-1280x800-ppm (res/ok-val parsed) (strip-unlocked) "12:00" nil)
+                    (res/Err (res/err-err parsed))))
+         (app-px-ok (and (res/ok-p parsed) (profv/ppm-pixel-eq-p (res/ok-val parsed) 200 200 240 140 30)))
+         (fnv-lockstep (and (res/ok-p v-strip) (fx= (res/ok-val v-strip) g-fnv)))
+         (sub-id (if (fx> (len raw) 0) (sub-id-from-sha256 raw) 0))
+         (p3-ok (and (fx> sub-id 0) (verify-p3-scanout-latch sub-id g-fl)))
+         (out-env (sh/getenv "ALIEN_HW_KVM_OUT_PPM")))
+    (if (and kvm-ok ppm-fresh (res/ok-p v-strip) app-px-ok fnv-lockstep p3-ok)
+      (progn
+        (if (fx> (len save-ppm-dir) 0)
+          (progn
+            (sh/mkdir-p save-ppm-dir)
+            (write-file (cat save-ppm-dir "/scenario_a_1280x800.ppm") raw))
+          nil)
+        (if (and (not (null out-env)) (fx> (len out-env) 0))
+          (write-file out-env raw)
+          nil)
+        (print (cat "[PASS] Scenario A [KVM-GUEST: bare_metal_t3_hw_1280x800] ppm=1280x800 (" (str (len raw)) " B)"
+                    " strip_fnv=" (str g-fnv) " (byte-exact os_display_paint)"
+                    " app_nonblack=" (str g-nb) " flushes=" (str g-fl) " wall_ms=" (str (at r 3))
+                    " [BRIDGE-SW: os_ui_hw P3 (telemetry-coupled)] sub_id=" (str sub-id)))
+        'pass)
+      (progn
+        (print-err (cat "[FAIL] Scenario A: kvm_ok=" (str kvm-ok) " ppm_fresh=" (str ppm-fresh)
+                        " strip=" (if (res/err-p v-strip) (res/err-err v-strip) "ok")
+                        " app_px=" (str app-px-ok) " lockstep=" (str fnv-lockstep)
+                        " p3=" (str p3-ok) " out=" (s/trim out)))
+        'fail))))
+
+;; Differential negative parity check: feed identical event list to live KVM guest and os_ui_hw P7,
+;; asserting BOTH reject with 0 allows and guest reports want-reason.
+(def- verify-scen-b-negative-parity ((work str) (evs (list (vec i64))) (want-reason str)) -> bool (!fs-ro !io !exec)
+  (let* ((r (run-kvm-vmm work (append (list "--scenario" "b" "--quiet-ms" "400") (events-to-vmm-args evs nil))))
+         (out (at r 1))
+         (g-ov (parse-kv-uint out "overlay_commit_ms"))
+         (g-rej (parse-kv-uint out "premature_rejects"))
+         (g-alw (parse-kv-uint out "allow_commits"))
+         (g-ok (and (fx= (at r 0) 0)
+                    (has-sub out (cat "DESKTOP_HW_CONSENT_REJECT reason=" want-reason))
+                    (has-sub out "DESKTOP_HW_SCEN_B ok=0")
+                    (fx= g-rej 1) (fx= g-alw 0) (fx>= g-ov 0)))
+         (p7 (if g-ok (eval-p7-event-sequence evs g-ov 400) (res/Err "guest check failed"))))
+    (and g-ok (res/ok-p p7)
+         (fx= (at (res/ok-val p7) 0) 1)
+         (fx= (at (res/ok-val p7) 1) 0))))
+
+;; Scenario B: Live /dev/kvm VirtIO-Input 400 ms quiet-window consent inside guest + exact event-list P7 parity.
+(def- run-scenario-b ((work str) (run-dir str) (save-ppm-dir str)) -> sym (!fs-ro !fs !io !exec)
+  (let* ((ppm (cat run-dir "/scen_b_1280x800.ppm"))
+         (pre-absent (not (sh/exists-p ppm)))
+         (evs (list (vec 1 15 1 100) (vec 1 15 0 110)
+                    (vec 1 28 1 250) (vec 1 28 0 260)
+                    (vec 1 28 1 700) (vec 1 28 0 710)))
+         (r (if pre-absent
+              (run-kvm-vmm work
+                (append (list "--scenario" "b" "--scanout-ppm" ppm "--quiet-ms" "400")
+                        (events-to-vmm-args evs nil)))
+              (vec 1 "" "pre-existing PPM path rejected" 0)))
+         (out (at r 1))
+         (g-fnv (parse-kv-uint out "strip_fnv"))
+         (g-ov (parse-kv-uint out "overlay_commit_ms"))
+         (g-el (parse-kv-uint out "allow_elapsed_ms"))
+         (kvm-ok (and pre-absent (fx= (at r 0) 0)
+                      (has-sub out "DESKTOP_HW_CONSENT_REJECT reason=quiet_window elapsed_ms=140")
+                      (has-sub out "DESKTOP_HW_CONSENT_ALLOW elapsed_ms=440")
+                      (has-sub out "DESKTOP_HW_SCEN_B ok=1")
+                      (has-sub out "premature_rejects=1 allow_commits=1")
+                      (has-sub out "DESKTOP_HW_OK")
+                      (fx>= g-ov 0)))
+         (ppm-fresh (and (not (sh/symlink-p ppm)) (sh/file-p ppm)
+                         (fx= (sh/file-size ppm) (profv/T3-HW-KVM-PPM-BYTES))))
+         (raw (if (and kvm-ok ppm-fresh) (read-file ppm) ""))
+         (parsed (if (fx> (len raw) 0) (profv/parse-ppm-p6 raw) (res/Err "fresh Scenario B PPM missing")))
+         (v-strip (if (res/ok-p parsed)
+                    (verify-1280x800-ppm (res/ok-val parsed) (strip-consent) "12:00" nil)
+                    (res/Err (res/err-err parsed))))
+         (fnv-lockstep (and (res/ok-p v-strip) (fx= (res/ok-val v-strip) g-fnv)))
+         ;; Verify green GRANTED button pixel inside consent overlay card (x=380, y=385).
+         (grant-px-ok (and (res/ok-p parsed) (profv/ppm-pixel-eq-p (res/ok-val parsed) 380 385 32 184 96)))
+         ;; Differential P7 parity on the EXACT same event list + guest overlay_commit_ms, plus 2 negative cases.
+         (p7-main (if kvm-ok (eval-p7-event-sequence evs g-ov 400) (res/Err "kvm failed")))
+         (p7-neg1 (if kvm-ok
+                    (verify-scen-b-negative-parity work (list (vec 1 15 1 600) (vec 1 28 1 650)) "quiet_window")
+                    nil))
+         (p7-neg2 (if kvm-ok
+                    (verify-scen-b-negative-parity work (list (vec 1 28 1 700)) "no_focus_anchor")
+                    nil))
+         (p7-parity (and (res/ok-p p7-main)
+                         (fx= (at (res/ok-val p7-main) 0) 1)
+                         (fx= (at (res/ok-val p7-main) 1) 1)
+                         p7-neg1 p7-neg2)))
+    (if (and kvm-ok ppm-fresh (res/ok-p v-strip) fnv-lockstep grant-px-ok p7-parity)
+      (progn
+        (if (fx> (len save-ppm-dir) 0)
+          (progn
+            (sh/mkdir-p save-ppm-dir)
+            (write-file (cat save-ppm-dir "/scenario_b_consent_1280x800.ppm") raw))
+          nil)
+        (print (cat "[PASS] Scenario B [KVM-GUEST: bare_metal_t3_hw_1280x800] premature-enter(140ms) rejected,"
+                    " post-400ms(" (str g-el) "ms) ALLOW committed, strip_fnv=" (str g-fnv)
+                    " [BRIDGE-DIFF: os_ui_hw P7 (exact event-list parity + tab-50ms + lone-enter)] OK"))
+        'pass)
+      (progn
+        (print-err (cat "[FAIL] Scenario B: kvm_ok=" (str kvm-ok) " ppm_fresh=" (str ppm-fresh)
+                        " strip=" (if (res/err-p v-strip) (res/err-err v-strip) "ok")
+                        " grant_px=" (str grant-px-ok) " p7=" (str p7-parity)
+                        " neg1=" (str p7-neg1) " neg2=" (str p7-neg2) " out=" (s/trim out)))
+        'fail))))
+
+;; Scenario C: Live /dev/kvm SAK -> P8 wctr anti-rollback + 100% (972,800 px) app blanking + LOCKED strip.
+(def- run-scenario-c ((work str) (run-dir str) (save-ppm-dir str)) -> sym (!fs-ro !fs !io !exec)
+  (let* ((flp (cat run-dir "/floor_scen_c.bin"))
+         (ppm (cat run-dir "/scen_c_locked_1280x800.ppm"))
+         (pre-absent (not (sh/exists-p ppm)))
+         (_ (write-floor flp 1))
+         (r (if pre-absent
+              (run-kvm-vmm work
+                (list "--scenario" "c" "--floor-file" flp "--require-floor" "--lock-ppm" ppm
+                      "--input-event" "1:99:1:200"))
+              (vec 1 "" "pre-existing PPM path rejected" 0)))
+         (out (at r 1))
+         (wctr-after (read-floor-wctr flp))
+         (g-fnv (parse-kv-uint out "strip_fnv"))
+         (g-rb (parse-kv-uint out "rollback_rejects"))
+         (kvm-ok (and pre-absent (fx= (at r 0) 0)
+                      (has-sub out "DESKTOP_HW_SCEN_C ok=1 pre_nonblack=972800 wctr_before=1 wctr_after=2")
+                      (fx>= g-rb 2)
+                      (has-sub out "blanked_px=972800")
+                      (has-sub out "DESKTOP_HW_OK")
+                      (fx= wctr-after 2)))
+         (ppm-fresh (and (not (sh/symlink-p ppm)) (sh/file-p ppm)
+                         (fx= (sh/file-size ppm) (profv/T3-HW-KVM-PPM-BYTES))))
+         (raw (if (and kvm-ok ppm-fresh) (read-file ppm) ""))
+         (parsed (if (fx> (len raw) 0) (profv/parse-ppm-p6 raw) (res/Err "fresh Scenario C locked PPM missing")))
+         (v-strip (if (res/ok-p parsed)
+                    (verify-1280x800-ppm (res/ok-val parsed) (strip-locked) "12:01" t)
+                    (res/Err (res/err-err parsed))))
+         (fnv-lockstep (and (res/ok-p v-strip) (fx= (res/ok-val v-strip) g-fnv)))
+         (corner-ok (and (res/ok-p parsed) (verify-ppm-blank-catches-corner (res/ok-val parsed))))
+         (fence-ok (verify-p3-p7-lock-fence wctr-after)))
+    (if (and kvm-ok ppm-fresh (res/ok-p v-strip) fnv-lockstep corner-ok fence-ok)
+      (progn
+        (if (fx> (len save-ppm-dir) 0)
+          (progn
+            (sh/mkdir-p save-ppm-dir)
+            (write-file (cat save-ppm-dir "/scenario_c_locked_1280x800.ppm") raw))
+          nil)
+        (print (cat "[PASS] Scenario C [KVM-GUEST: bare_metal_t3_hw_1280x800] SAK->P8 wctr=1->" (str wctr-after)
+                    " rollback_rejects=" (str g-rb) " blanked=972800/972800 px (0 leaked)"
+                    " strip_fnv=" (str g-fnv) " [BRIDGE-SW: os_ui_hw P3/P7 (wctr-coupled)] lock fence OK"))
+        'pass)
+      (progn
+        (print-err (cat "[FAIL] Scenario C: kvm_ok=" (str kvm-ok) " ppm_fresh=" (str ppm-fresh)
+                        " wctr=" (str wctr-after) " strip=" (if (res/err-p v-strip) (res/err-err v-strip) "ok")
+                        " corner=" (str corner-ok) " fence=" (str fence-ok) " out=" (s/trim out)))
+        'fail))))
+
+;; Scenario D: Live /dev/kvm passphrase unlock (wrong rejected, valid restores 1280x800 apps) + P3 custody & P6 LED.
+(def- run-scenario-d ((work str) (run-dir str) (save-ppm-dir str)) -> sym (!fs-ro !fs !io !exec)
+  (let* ((flp (cat run-dir "/floor_scen_d.bin"))
+         (lppm (cat run-dir "/scen_d_locked_1280x800.ppm"))
+         (uppm (cat run-dir "/scen_d_unlocked_1280x800.ppm"))
+         (pre-absent (and (not (sh/exists-p lppm)) (not (sh/exists-p uppm))))
+         (_ (write-floor flp 2))
+         (r (if pre-absent
+              (run-kvm-vmm work
+                (list "--scenario" "d" "--floor-file" flp "--require-floor"
+                      "--lock-ppm" lppm "--unlock-ppm" uppm
+                      "--passphrase-attempt" "wrong-pass:300"
+                      "--passphrase-attempt" "alien-hw-unlock:800"))
+              (vec 1 "" "pre-existing PPM path rejected" 0)))
+         (out (at r 1))
+         (g-fnv (parse-kv-uint out "strip_fnv"))
+         (wctr-after (read-floor-wctr flp))
+         (kvm-ok (and pre-absent (fx= (at r 0) 0)
+                      (has-sub out "DESKTOP_HW_UNLOCK_REJECT attempt=1")
+                      (has-sub out "DESKTOP_HW_SCEN_D ok=1 unlock_rejects=1 unlocked=1 post_nonblack=972800")
+                      (has-sub out "DESKTOP_HW_OK")
+                      (fx= wctr-after 3)))
+         (l-fresh (and (not (sh/symlink-p lppm)) (sh/file-p lppm)
+                       (fx= (sh/file-size lppm) (profv/T3-HW-KVM-PPM-BYTES))))
+         (u-fresh (and (not (sh/symlink-p uppm)) (sh/file-p uppm)
+                       (fx= (sh/file-size uppm) (profv/T3-HW-KVM-PPM-BYTES))))
+         (lp (if (and kvm-ok l-fresh) (profv/parse-ppm-p6 (read-file lppm)) (res/Err "locked PPM missing")))
+         (uraw (if (and kvm-ok u-fresh) (read-file uppm) ""))
+         (up (if (fx> (len uraw) 0) (profv/parse-ppm-p6 uraw) (res/Err "unlocked PPM missing")))
+         (vl (if (res/ok-p lp) (verify-1280x800-ppm (res/ok-val lp) (strip-locked) "12:01" t) (res/Err (res/err-err lp))))
+         (vu (if (res/ok-p up) (verify-1280x800-ppm (res/ok-val up) (strip-unlocked) "12:02" nil) (res/Err (res/err-err up))))
+         (app-restored (and (res/ok-p up) (profv/ppm-pixel-eq-p (res/ok-val up) 200 200 240 140 30)))
+         (fnv-lockstep (and (res/ok-p vu) (fx= (res/ok-val vu) g-fnv)))
+         (p36-ok (verify-p3-custody-and-p6-led)))
+    (if (and kvm-ok l-fresh u-fresh (res/ok-p vl) (res/ok-p vu) app-restored fnv-lockstep p36-ok)
+      (progn
+        (if (fx> (len save-ppm-dir) 0)
+          (progn
+            (sh/mkdir-p save-ppm-dir)
+            (write-file (cat save-ppm-dir "/scenario_d_unlocked_1280x800.ppm") uraw))
+          nil)
+        (print (cat "[PASS] Scenario D [KVM-GUEST: bare_metal_t3_hw_1280x800] wrong passphrase rejected,"
+                    " valid passphrase unlocked & restored 1280x800 apps, strip_fnv=" (str g-fnv)
+                    " [BRIDGE-SW-STANDALONE: os_ui_hw P3/P6] gap custody & LED power-off OK"))
+        'pass)
+      (progn
+        (print-err (cat "[FAIL] Scenario D: kvm_ok=" (str kvm-ok) " l_fresh=" (str l-fresh) " u_fresh=" (str u-fresh)
+                        " vl=" (if (res/err-p vl) (res/err-err vl) "ok")
+                        " vu=" (if (res/err-p vu) (res/err-err vu) "ok")
+                        " restored=" (str app-restored) " p36=" (str p36-ok) " out=" (s/trim out)))
+        'fail))))
+
+;; Offline software-bridge verification (no /dev/kvm required): P3/P7 lock fence, P3 gap custody & P6 LED.
+(def- run-offline-bridges () -> (list sym) !io
+  (let ((ok-c (verify-p3-p7-lock-fence 2))
+        (ok-d (verify-p3-custody-and-p6-led)))
+    (progn
+      (if ok-c
+        (print "[PASS] Offline C [BRIDGE-SW-STANDALONE: os_ui_hw P3/P7] SAK->LOCKING->KS->LOCKED fence OK")
+        (print-err "[FAIL] Offline C: P3/P7 lock fence failed"))
+      (if ok-d
+        (print "[PASS] Offline D [BRIDGE-SW-STANDALONE: os_ui_hw P3/P6] vblank gap custody & LED power-off OK")
+        (print-err "[FAIL] Offline D: P3/P6 custody/LED failed"))
+      (list (if ok-c 'pass 'fail) (if ok-d 'pass 'fail)))))
+
+;; ---------------------------------------------------------------------------
+;; 6. Strict CLI Parsing & Entrypoint
 ;; ---------------------------------------------------------------------------
 
 ;; True when scen is one of the 6 legal --scenario values.
@@ -826,9 +917,22 @@
   (or (equal scen "all") (equal scen "a") (equal scen "b")
       (equal scen "c") (equal scen "d") (equal scen "offline")))
 
-;; True when scen includes at least one live /dev/kvm scenario (A or B).
+;; True when scen executes live /dev/kvm scenarios (all, a, b, c, or d).
 (def- scenario-uses-kvm-p ((scen str)) -> bool
-  (or (equal scen "all") (equal scen "a") (equal scen "b")))
+  (or (equal scen "all") (equal scen "a") (equal scen "b") (equal scen "c") (equal scen "d")))
+
+;; True when s is a 64-character lowercase hexadecimal SHA-256 digest.
+(def- valid-sha256-hex-loop ((h str) (i i64)) -> bool
+  (if (fx>= i (len h))
+    t
+    (let ((c (byte h i)))
+      (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102)))
+        (valid-sha256-hex-loop h (fx+ i 1))
+        nil))))
+
+;; True when h is empty or a valid 64-character lowercase hex SHA-256 digest.
+(def- valid-opt-sha256-p ((h str)) -> bool
+  (or (fx= (len h) 0) (and (fx= (len h) 64) (valid-sha256-hex-loop h 0))))
 
 ;; Parse CLI flags into map of options, returning err string in key "err" on bad args.
 (def- parse-cli ((args (list str)) (opts (map str any))) -> (map str any)
@@ -839,7 +943,9 @@
     ((equal (car args) "--check-ppm") (parse-cli (cdr args) (put opts "mode" "check-ppm")))
     ((and (equal (car args) "--verify-ppm") (pairp (cdr args)))
      (parse-cli (cddr args) (put (put opts "mode" "verify-ppm") "--verify-ppm" (cadr args))))
-    ((and (or (equal (car args) "--work-dir") (equal (car args) "--save-ppm-dir") (equal (car args) "--scenario"))
+    ((and (or (equal (car args) "--work-dir") (equal (car args) "--save-ppm-dir")
+              (equal (car args) "--scenario") (equal (car args) "--pin-vmm-sha256")
+              (equal (car args) "--pin-guest-sha256"))
           (pairp (cdr args)))
      (parse-cli (cddr args) (put opts (car args) (cadr args))))
     (t (put opts "err" (cat "invalid or incomplete option: " (car args))))))
@@ -849,11 +955,17 @@
   (let ((perr (get opts "err"))
         (mode (get opts "mode"))
         (scen (get opts "--scenario"))
-        (req-kvm (get opts "require-kvm")))
+        (req-kvm (get opts "require-kvm"))
+        (pvmm (get opts "--pin-vmm-sha256"))
+        (pgst (get opts "--pin-guest-sha256")))
     (cond
       ((fx> (len perr) 0) perr)
       ((not (valid-scenario-p scen))
        (cat "invalid --scenario value '" scen "' (expected one of all|a|b|c|d|offline)"))
+      ((not (valid-opt-sha256-p pvmm))
+       "invalid --pin-vmm-sha256 (expected 64 lowercase hex chars)")
+      ((not (valid-opt-sha256-p pgst))
+       "invalid --pin-guest-sha256 (expected 64 lowercase hex chars)")
       ((and req-kvm (not (equal mode "run")))
        (cat "--require-kvm cannot be combined with --" mode))
       ((and req-kvm (not (scenario-uses-kvm-p scen)))
@@ -867,9 +979,10 @@
     ((eq (car xs) want) (fx+ 1 (tally (cdr xs) want)))
     (t (tally (cdr xs) want))))
 
-;; Execute selected KVM scenarios (A and/or B) inside a fresh per-invocation 0700 run subdirectory.
-(def- run-kvm-in-work ((scen str) (work str) (save-ppm str)) -> (list sym) (!fs-ro !fs !io !exec)
-  (let ((eb (ensure-built work)))
+;; Execute selected KVM scenarios (A, B, C, and/or D) inside a fresh per-invocation 0700 run subdirectory.
+(def- run-kvm-in-work ((scen str) (work str) (save-ppm str) (pin-vmm str) (pin-guest str))
+  -> (list sym) (!fs-ro !fs !io !exec)
+  (let ((eb (ensure-built work pin-vmm pin-guest)))
     (if (res/err-p eb)
       (progn (print-err (cat "[FAIL] desktop_hw_runner auth/build: " (res/err-err eb))) (list 'fail))
       (let ((rm (make-private-dir (cat work "/run-XXXXXX"))))
@@ -878,11 +991,17 @@
           (let* ((run-dir (res/ok-val rm))
                  (need-a (or (equal scen "all") (equal scen "a")))
                  (need-b (or (equal scen "all") (equal scen "b")))
-                 (res-list (append (if need-a (list (run-scenario-a work run-dir save-ppm)) nil)
-                                   (if need-b (list (run-scenario-b work run-dir)) nil))))
-            (progn (sh/exec-timeout 20 nil (list "rm" "-rf" "--" run-dir) "") res-list)))))))
+                 (need-c (or (equal scen "all") (equal scen "c")))
+                 (need-d (or (equal scen "all") (equal scen "d")))
+                 (res-a (if need-a (list (run-scenario-a work run-dir save-ppm)) nil))
+                 (res-b (if need-b (list (run-scenario-b work run-dir save-ppm)) nil))
+                 (res-c (if need-c (list (run-scenario-c work run-dir save-ppm)) nil))
+                 (res-d (if need-d (list (run-scenario-d work run-dir save-ppm)) nil)))
+            (progn
+              (sh/exec-timeout 20 nil (list "rm" "-rf" "--" run-dir) "")
+              (append res-a (append res-b (append res-c res-d))))))))))
 
-;; Execute selected KVM scenarios (A and/or B), validating/creating a private work dir and failing closed on --require-kvm.
+;; Execute selected KVM scenarios, validating/creating a private work dir and failing closed on --require-kvm.
 (def- run-kvm-part ((scen str) (opts (map str any)) (save-ppm str) (req-kvm bool)) -> (pair i64 (list sym)) (!fs-ro !fs !io !exec)
   (if (not (scenario-uses-kvm-p scen))
     (cons 0 nil)
@@ -900,22 +1019,17 @@
         (t
          (let* ((work (at (res/ok-val rw) 0))
                 (owned (at (res/ok-val rw) 1))
-                (st (run-kvm-in-work scen work save-ppm)))
+                (st (run-kvm-in-work scen work save-ppm (get opts "--pin-vmm-sha256")
+                                     (get opts "--pin-guest-sha256"))))
            (progn
              (if owned (sh/exec-timeout 20 nil (list "rm" "-rf" "--" work) "") nil)
              (cons 0 st))))))))
 
-;; Execute selected offline software-bridge scenarios (C and/or D).
-(def- run-offline-part ((scen str)) -> (list sym) !io
-  (let ((need-c (or (equal scen "all") (equal scen "offline") (equal scen "c")))
-        (need-d (or (equal scen "all") (equal scen "offline") (equal scen "d"))))
-    (append (if need-c (list (run-scenario-c)) nil)
-            (if need-d (list (run-scenario-d)) nil))))
-
-;; CLI entry point for the Capstone W2 KVM & T3-HW bridge runner.
+;; CLI entry point for the bare-metal 1280x800 KVM desktop runner.
 (def xa-cli-main () -> i64 (!fs-ro !fs !io !exec)
   (let* ((opts (parse-cli (cdr (sys-argv)) (map "mode" "run" "--scenario" "all" "--work-dir" ""
-                                                "--save-ppm-dir" "" "require-kvm" nil "err" "")))
+                                                "--save-ppm-dir" "" "--pin-vmm-sha256" ""
+                                                "--pin-guest-sha256" "" "require-kvm" nil "err" "")))
          (verr (validate-cli opts))
          (mode (get opts "mode")))
     (cond
@@ -931,7 +1045,7 @@
               (kv-rc (car kv)))
          (if (not (fx= kv-rc 0))
            kv-rc
-           (let* ((st (append (cdr kv) (run-offline-part scen)))
+           (let* ((st (if (equal scen "offline") (run-offline-bridges) (cdr kv)))
                   (np (tally st 'pass)) (nf (tally st 'fail)) (ns (tally st 'skip)))
              (print (cat "DESKTOP-HW-RUNNER SUMMARY: pass=" (str np) " fail=" (str nf) " skip=" (str ns)))
              (if (and (fx> np 0) (fx= nf 0) (or (not req-kvm) (fx= ns 0))) 0 1))))))))

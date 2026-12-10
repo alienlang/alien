@@ -22,17 +22,27 @@
     SM-SENSOR-OFF SM-SENSOR-ON-REQUESTED SM-SENSOR-ON SM-SENSOR-OFF-REQUESTED
     SM-HW-PWR-OFF SM-HW-PWR-ON SM-HW-PWR-UNKNOWN
     SM-REV-HANDLE-BASE SM-DOM-UI-DECODE
+    SM-RECOVERY-MAX-RETRIES SM-RESET-TERMINAL-MS SM-TAB-DOM-MIN
     ;; Family 1: P3 Scanout & Vblank-Gap Custody
     os-ui-sm-p3-can-release-sub
     os-ui-sm-p3-next-lock-latched-gen
     os-ui-sm-p3-can-complete-lock
     os-ui-sm-p3-next-quarantine-gen
     os-ui-sm-p3-recovery-allowed
+    os-ui-sm-p3-can-submit-time
+    os-ui-sm-p3-can-blank-complete
+    os-ui-sm-p3-tick-reset-retries
+    os-ui-sm-p3-tick-reset-since
+    os-ui-sm-p3-can-begin-recovery
+    os-ui-sm-p3-next-recovery-retries
+    os-ui-sm-p3-next-qstate
     ;; Family 2: P7 Input Activation & Observation-Interval Monotonicity
     os-ui-sm-p7-ev-kind-activating
     os-ui-sm-p7-can-activate
     os-ui-sm-p7-sak-reclaim-active
     os-ui-sm-p7-next-trunc-floor
+    os-ui-sm-p7-rec-event-authorized
+    os-ui-sm-p7-next-last-loss
     ;; Family 3: P6 Sensor Power-Epoch, Permit Renewal & Speaker Flush
     os-ui-sm-p6-on-power-loss-epoch
     os-ui-sm-p6-resync-valid-state
@@ -47,7 +57,9 @@
     os-ui-sm-lf-mac-app-handle
     os-ui-sm-lf-can-burn-receipt
     os-ui-sm-lf-can-materialize-outcome
-    os-ui-sm-lf-can-focus-request)
+    os-ui-sm-lf-can-focus-request
+    os-ui-sm-lf-sub-revoke-next-gen
+    os-ui-sm-lf-can-derive-sub)
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Exact bounds and state-machine encodings (matching live R1+R2 wrappers)
@@ -141,6 +153,12 @@
   (def SM-REV-HANDLE-BASE () -> i64 1099511627776)
   ;; Permanently confined image/font decode domain identifier (ui-decode).
   (def SM-DOM-UI-DECODE () -> i64 17)
+  ;; Maximum recovery retry budget before terminal quarantine (matches HW-RECOVERY-MAX-RETRIES = 3).
+  (def SM-RECOVERY-MAX-RETRIES () -> i64 3)
+  ;; Continuous RUNNING frontier window (ms) required to clear retries (matches HW-RESET-TERMINAL-MS = 2000).
+  (def SM-RESET-TERMINAL-MS () -> i64 2000)
+  ;; Minimum domain id for supervised untrusted KIND-SUB tab domains (matches os_ui_svc >= 100).
+  (def SM-TAB-DOM-MIN () -> i64 100)
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Family 1: P3 Scanout & Vblank-Gap Custody (os-ui-sm-p3-*)
@@ -186,7 +204,8 @@
       cur-qgen))
 
   ;; Necessary P3 recovery-frame gate: returns 1 iff RECOVERING (3), target-class > 0,
-  ;; latched-class == target-class, positive recovery-token == expected-token, and now-ms <= deadline-ms.
+  ;; latched-class == target-class, positive recovery-token == expected-token, valid 52-bit
+  ;; non-negative now-ms and deadline-ms, and now-ms <= deadline-ms (live os_ui_hw also checks unlock-tok).
   (def os-ui-sm-p3-recovery-allowed ((target-class i64) (latched-class i64) (qstate i64)
                                      (recovery-token i64) (expected-token i64)
                                      (now-ms i64) (deadline-ms i64)) -> i64
@@ -195,9 +214,100 @@
              (fx= latched-class target-class)
              (fx> recovery-token 0)
              (fx= recovery-token expected-token)
+             (fx>= now-ms 0) (fx<= now-ms 4503599627370495)
+             (fx>= deadline-ms 0) (fx<= deadline-ms 4503599627370495)
              (fx<= now-ms deadline-ms))
       1
       0))
+
+  ;; Necessary P3 submit/vblank timestamp and id bounds gate (matches os_ui_hw valid-id-p/valid-nat-p).
+  (def os-ui-sm-p3-can-submit-time ((sub-id i64) (now-ms i64) (baselined i64) (strip-ok i64)) -> i64
+    (if (and (fx= baselined 1)
+             (fx>= sub-id 1) (fx<= sub-id 4503599627370495)
+             (fx>= now-ms 0) (fx<= now-ms 4503599627370495)
+             (fx= strip-ok 1))
+      1
+      0))
+
+  ;; Necessary P3 blank-complete gate: requires QUARANTINED (2), matching non-zero live request id,
+  ;; positive 52-bit blank-serial, and strict monotonicity blank-serial > last-latch-serial
+  ;; (live os_ui_hw also checks blank-req-pending).
+  (def os-ui-sm-p3-can-blank-complete ((qstate i64) (req-id i64) (live-req-id i64)
+                                       (blank-serial i64) (last-latch-serial i64)) -> i64
+    (if (and (fx= qstate 2)
+             (not (fx= live-req-id 0))
+             (fx= req-id live-req-id)
+             (fx>= blank-serial 1) (fx<= blank-serial 4503599627370495)
+             (fx> blank-serial last-latch-serial))
+      1
+      0))
+
+  ;; Exact next recovery_retries for os-ui-hw-scanout-tick-reset-terminal: clears to 0 ONLY in
+  ;; RUNNING (0) with valid-id-p now-ms, frontiers-usable == 1, since-ms != 0, now-ms >= since-ms,
+  ;; and elapsed now-ms - since-ms >= 2000 ms.
+  (def os-ui-sm-p3-tick-reset-retries ((qstate i64) (retries i64) (since-ms i64)
+                                       (now-ms i64) (frontiers-usable i64)) -> i64
+    (cond
+      ((or (not (fx= qstate 0)) (fx< now-ms 1) (fx> now-ms 4503599627370495)) retries)
+      ((not (fx= frontiers-usable 1)) retries)
+      ((fx= since-ms 0) retries)
+      ((fx< now-ms since-ms) retries)
+      ((fx>= (fx- now-ms since-ms) 2000) 0)
+      (t retries)))
+
+  ;; Exact next reset_terminal_since_ms for os-ui-hw-scanout-tick-reset-terminal: arms since-ms on
+  ;; first usable tick, clears to 0 on unusable frontier or after >= 2000 ms, ignores backwards now-ms.
+  (def os-ui-sm-p3-tick-reset-since ((qstate i64) (since-ms i64) (now-ms i64)
+                                     (frontiers-usable i64)) -> i64
+    (cond
+      ((or (not (fx= qstate 0)) (fx< now-ms 1) (fx> now-ms 4503599627370495)) since-ms)
+      ((not (fx= frontiers-usable 1)) 0)
+      ((fx= since-ms 0) now-ms)
+      ((fx< now-ms since-ms) since-ms)
+      ((fx>= (fx- now-ms since-ms) 2000) 0)
+      (t since-ms)))
+
+  ;; Necessary P3 begin-recovery gate: requires QUARANTINED (2), takeover-ok == 1, retries < 3,
+  ;; positive 52-bit rec-tok, and valid 52-bit non-negative now-ms (live os_ui_hw also checks
+  ;; boot-id, scanout-gen, fence-gen, and target-class).
+  (def os-ui-sm-p3-can-begin-recovery ((qstate i64) (takeover-ok i64) (retries i64)
+                                       (rec-tok i64) (now-ms i64)) -> i64
+    (if (and (fx= qstate 2)
+             (fx= takeover-ok 1)
+             (fx< retries 3)
+             (fx>= rec-tok 1) (fx<= rec-tok 4503599627370495)
+             (fx>= now-ms 0) (fx<= now-ms 4503599627370495))
+      1
+      0))
+
+  ;; Multi-step P3 scanout retry-budget transition: step-kind 0=QUARANTINE, 1=BEGIN-RECOVERY
+  ;; (arg=takeover-ok), 2=RECOVERY-COMPLETE, 3=TICK-RESET-TERMINAL (arg=frontiers-usable).
+  (def os-ui-sm-p3-next-recovery-retries ((qstate i64) (retries i64) (since-ms i64)
+                                          (step-kind i64) (now-ms i64) (arg i64)) -> i64
+    (cond
+      ((fx= step-kind 1)
+       (if (and (fx= qstate 2) (fx= arg 1) (fx>= retries 0) (fx< retries 3)
+                (fx>= now-ms 0) (fx<= now-ms 4503599627370495))
+         (fx+ retries 1)
+         retries))
+      ((fx= step-kind 3)
+       (os-ui-sm-p3-tick-reset-retries qstate retries since-ms now-ms arg))
+      (t retries)))
+
+  ;; Multi-step P3 scanout qstate transition: step-kind 0=QUARANTINE -> 2, 1=BEGIN-RECOVERY -> 3
+  ;; (only when QUARANTINED, takeover-ok=1, 0 <= retries < 3, valid now-ms), 2=RECOVERY-COMPLETE -> 0.
+  (def os-ui-sm-p3-next-qstate ((qstate i64) (retries i64) (step-kind i64)
+                                (now-ms i64) (arg i64)) -> i64
+    (cond
+      ((fx= step-kind 0) 2)
+      ((fx= step-kind 1)
+       (if (and (fx= qstate 2) (fx= arg 1) (fx>= retries 0) (fx< retries 3)
+                (fx>= now-ms 0) (fx<= now-ms 4503599627370495))
+         3
+         qstate))
+      ((fx= step-kind 2)
+       (if (and (fx= qstate 3) (fx= arg 1)) 0 qstate))
+      (t qstate)))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Family 2: P7 Input Activation & Observation-Interval Monotonicity
@@ -241,6 +351,27 @@
   ;; Returns max(cur-floor, evicted-t-lo) matching live os_ui_hw trim-hist so the floor never decreases.
   (def os-ui-sm-p7-next-trunc-floor ((cur-floor i64) (evicted-t-lo i64)) -> i64
     (if (fx> evicted-t-lo cur-floor) evicted-t-lo cur-floor))
+
+  ;; Necessary P7 ingest-rec-event authorization and timestamp bounds gate (matches os_ui_hw
+  ;; ingest-rec-event; outer os-ui-hw-input-ingest also checks boot-id, seq-epoch, and in-seq):
+  ;; requires att-present == 1, rec-att-ep == live-att-ep, positive live-auth-gen, rec-authed == 1,
+  ;; and valid 52-bit non-negative ordered interval [t-lo, t-hi].
+  (def os-ui-sm-p7-rec-event-authorized ((att-present i64) (rec-att-ep i64) (live-att-ep i64)
+                                         (live-auth-gen i64) (rec-authed i64)
+                                         (t-lo i64) (t-hi i64)) -> i64
+    (if (and (fx= att-present 1)
+             (fx= rec-att-ep live-att-ep)
+             (fx> live-auth-gen 0)
+             (fx= rec-authed 1)
+             (fx>= t-lo 0) (fx<= t-lo 4503599627370495)
+             (fx>= t-hi 0) (fx<= t-hi 4503599627370495)
+             (fx<= t-lo t-hi))
+      1
+      0))
+
+  ;; Returns max(cur-last-loss, cut-us) matching live os_ui_hw os-ui-hw-input-seq-reset monotonicity.
+  (def os-ui-sm-p7-next-last-loss ((cur-last-loss i64) (cut-us i64)) -> i64
+    (if (fx> cut-us cur-last-loss) cut-us cur-last-loss))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Family 3: P6 Sensor Power-Epoch, Permit Renewal & Speaker Flush
@@ -337,13 +468,13 @@
       ((fx> raw52 4503599627370495) 4503599627370494)
       (t (fx* 2 (fx/ raw52 2)))))
 
-  ;; Exact preliminary fence gate for receipt burn: returns 1 iff UNLOCKED (1), RUNNING (0),
+  ;; Necessary preliminary fence gate for receipt burn: returns 1 iff UNLOCKED (1), RUNNING (0),
   ;; not framed-ro, and receipt is valid (live os_ui_hw also enforces P8 STABLE/version/value checks).
   (def os-ui-sm-lf-can-burn-receipt ((session-state i64) (qstate i64) (framed-ro i64)
                                      (receipt-valid i64)) -> i64
     (if (and (fx= session-state 1) (fx= qstate 0) (fx= framed-ro 0) (fx= receipt-valid 1)) 1 0))
 
-  ;; Exact preliminary fence gate for ui_result_read outcome materialization: returns 1 iff UNLOCKED (1),
+  ;; Necessary preliminary fence gate for ui_result_read outcome materialization: returns 1 iff UNLOCKED (1),
   ;; RUNNING (0), not framed-ro, owner matches, gen matches, and dom-id != 17 (ui-decode confined).
   ;; Live os_ui_svc dispatch also validates handle resolution and outcome entry state.
   (def os-ui-sm-lf-can-materialize-outcome ((session-state i64) (qstate i64) (framed-ro i64)
@@ -357,7 +488,7 @@
       1
       0))
 
-  ;; Exact preliminary fence gate for ui_focus_request: returns 1 iff UNLOCKED (1), RUNNING (0),
+  ;; Necessary preliminary fence gate for ui_focus_request: returns 1 iff UNLOCKED (1), RUNNING (0),
   ;; secure-mode is off (0), target-visible is 1, and gesture-ok is 1 (live os_ui_svc also enforces Root 9).
   (def os-ui-sm-lf-can-focus-request ((session-state i64) (qstate i64) (secure-mode i64)
                                       (target-visible i64) (gesture-ok i64)) -> i64
@@ -366,5 +497,40 @@
              (fx= secure-mode 0)
              (fx= target-visible 1)
              (fx= gesture-ok 1))
+      1
+      0))
+
+  ;; Checked 52-bit stale sub_rev guard (matches os_ui_svc handle-sub-revoke-op when domain state is present):
+  ;; advances live-tab-gen by 1 ONLY when revoked-tab-gen matches live-tab-gen (and < SM-MAX-ID).
+  (def os-ui-sm-lf-sub-revoke-next-gen ((live-tab-gen i64) (revoked-tab-gen i64)) -> i64
+    (if (and (fx= live-tab-gen revoked-tab-gen)
+             (fx>= live-tab-gen 0)
+             (fx< live-tab-gen 4503599627370495))
+      (fx+ live-tab-gen 1)
+      live-tab-gen))
+
+  ;; Necessary sub-surface derivation confinement gate (models live os_ui_caps + os_ui_svc_ops + Root 17):
+  ;; requires parent-live == 1, recipient to-dom >= 1 excluding confined domains 11 (sec-inspector) and
+  ;; 17 (ui-decode), 5-bit input masks 0 <= p-in-mask, c-in-mask <= 31 with subset monotonicity
+  ;; (c-in-mask & p-in-mask) == c-in-mask, and when to-untrusted == 1 (supervised tabs to-dom >= 100),
+  ;; exact supervisor binding (sup-dom == caller-dom, sup-gen == caller-gen, net-recv-ok == 0) and c-in-mask == 0.
+  (def os-ui-sm-lf-can-derive-sub ((parent-live i64) (to-dom i64) (sup-dom i64)
+                                   (caller-dom i64) (sup-gen i64) (caller-gen i64)
+                                   (net-recv-ok i64) (to-untrusted i64)
+                                   (p-in-mask i64) (c-in-mask i64)) -> i64
+    (if (and (fx= parent-live 1)
+             (fx>= to-dom 1)
+             (not (fx= to-dom 11))
+             (not (fx= to-dom 17))
+             (fx>= p-in-mask 0) (fx<= p-in-mask 31)
+             (fx>= c-in-mask 0) (fx<= c-in-mask 31)
+             (fx= (fxand c-in-mask p-in-mask) c-in-mask)
+             (if (fx= to-untrusted 1)
+               (and (fx>= to-dom 100)
+                    (fx= sup-dom caller-dom)
+                    (fx= sup-gen caller-gen)
+                    (fx= net-recv-ok 0)
+                    (fx= c-in-mask 0))
+               (fx= to-untrusted 0)))
       1
       0)))
