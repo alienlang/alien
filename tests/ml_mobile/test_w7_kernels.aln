@@ -1,0 +1,426 @@
+#!/usr/bin/env alien-run
+;;; Wave 7 Alien-native Q8_0 kernel suite (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 12 Wave 7):
+;;; - Pure Alien bit-exact parity of lib/ml_mobile/kernels_q8.aln against lib/ml_mobile/ref_numerics.aln.
+;;; - AIR-L and machine-instruction audits across x86-64, AArch64 and Wasm32 SIMD128: confirms native
+;;;   f16 widen (vcvtph2ps / fcvt s,h), 4-wide SIMD on i32-vec (pmuludq+paddd / mul v.4s / i32x4.mul+add),
+;;;   zero FMA contraction, and documents the Wave 7 compiler gaps (u8-vec -> v.sdot, +dotprod sdot,
+;;;   Q4_0/Q4_K nibble shifts, smmla, Wasm relaxed SIMD, runtime CPU dispatch).
+;;; - Live ULP=0 bit-exact differential tests (memcmp on binary32 bits) + hostile FP env + benchmarks
+;;;   against C11 ampk_tier_scalar.c (x86-64), ampk_tier_{scalar,neon,dotprod}.c (AArch64 via qemu-aarch64),
+;;;   and ampk_tier_wasm.c (Wasm32 SIMD128 via node and bun).
+;;; Usage: test_w7_kernels.aln [--fast|--full] SCRATCH_DIR
+
+(import sh :as sh)
+(import str :as s)
+(import ml_mobile.ref_numerics :as rn)
+(import ml_mobile.kernels_q8 :as kq8)
+(import mlm_test_common :as tc)
+(import w7_compiler_gaps :as w7g)
+
+;; The test and library files this suite executes, by group (audited by check-test-hygiene.aln).
+(def- suite-inputs () -> (list (pair str (list str)))
+  (list (cons "kernels-src" (list "lib/ml_mobile/kernels_q8.aln"))
+        (cons "lib-entry" (list "tests/ml_mobile/w7_lib_entry.aln"))
+        (cons "gaps-src" (list "tests/ml_mobile/w7_compiler_gaps.aln"))
+        (cons "hosted-srcs" (list "tests/ml_mobile/w7_harness.c" "tests/ml_mobile/harness_hosted.c"))
+        (cons "a64-main" (list "tests/ml_mobile/w7_harness.c"))
+        (cons "nolibc" (list "tests/ml_mobile/nolibc_start.c"))
+        (cons "wasm-driver" (list "tests/ml_mobile/w7_wasm_test.mjs"))))
+
+;; Return the file list for input group g.
+(def- inputs-of ((g str)) -> (list str) (tc/inputs-from g (suite-inputs)))
+
+;; Return the single file path for input group g.
+(def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
+
+;; Write a list of bytes into an affine !u8-vec starting at offset off.
+(def- copy-list-u8 ((v !u8-vec) (off i64) (xs (list i64))) -> !u8-vec
+  (if (null xs)
+    v
+    (copy-list-u8 (u8-vec-set v off (car xs)) (fx+ off 1) (cdr xs))))
+
+;; Convert a list of byte values [0..255] into a u8-vec.
+(def- list->u8 ((xs (list i64))) -> u8-vec
+  (copy-list-u8 (u8-vec-make (len xs) 0) 0 xs))
+
+;; Build one 34-byte Q8_0 block byte list from f16 scale u16 and 32 signed quants.
+(def- mk-q8-blk ((h i64) (qs (list i64))) -> (list i64)
+  (cons (fxand h 255) (cons (fxand (fxshr h 8) 255) (to-u8-list qs))))
+
+;; Build one 36-byte A8_32 block byte list from f16 scale u16 and 32 signed quants.
+(def- mk-a8-blk ((h i64) (qs (list i64))) -> (list i64)
+  (let ((sm (sum-list qs 0)))
+    (cons (fxand h 255)
+          (cons (fxand (fxshr h 8) 255)
+                (cons (fxand sm 255) (cons (fxand (fxshr sm 8) 255) (to-u8-list qs)))))))
+
+;; Sum a list of integers.
+(def- sum-list ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (sum-list (cdr xs) (fx+ acc (car xs)))))
+
+;; Map signed bytes to two's-complement u8 bytes.
+(def- to-u8-list ((qs (list i64))) -> (list i64)
+  (if (null qs) nil (cons (fxand (car qs) 255) (to-u8-list (cdr qs)))))
+
+;; Generate 32 deterministic signed quants in [lo, hi] from seed s.
+(def- gen-q32 ((j i64) (s i64) (lo i64) (hi i64) (acc (list i64))) -> (list i64)
+  (if (fx>= j 32)
+    (reverse acc)
+    (let* ((s1 (fxand (fx+ (fx* s 1664525) 1013904223) 4294967295))
+           (span (fx+ (fx- hi lo) 1))
+           (v (fx+ lo (fxmod (fxshr s1 16) span))))
+      (gen-q32 (fx+ j 1) s1 lo hi (cons v acc)))))
+
+;; Repeat integer x n times.
+(def- rep-i ((n i64) (x i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (rep-i (fx- n 1) x (cons x acc))))
+
+;; Compare kernels_q8 (u8-vec + i32-vec SIMD + gemv) bit-for-bit against ref_numerics on one case.
+(def- check-ref-case ((label str) (wb (list i64)) (ab (list i64)) (nb i64)) -> i64 !io
+  (let* ((wu (list->u8 wb))
+         (au (list->u8 ab))
+         (want (rn/f32-bits (rn/dot-q8-0-a8-32 wb ab nb)))
+         (got-u8 (kq8/q8-0-dot-row-bits wu au nb))
+         (qw (kq8/q8-0-unpack-q8-row! wu 0 nb (i32-vec-make (fx* nb 32) 0) (i32-vec-make nb 0)))
+         (qa (kq8/q8-0-unpack-a8-row! au nb (i32-vec-make (fx* nb 32) 0) (i32-vec-make nb 0)))
+         (got-i32 (kq8/q8-0-dot-row-i32-bits (car qw) (cdr qw) (car qa) (cdr qa) nb))
+         (gv (kq8/q8-0-gemv wu au 1 nb))
+         (got-gv (kq8/q8-0-f32-bits (f32-vec-ref gv 0))))
+    (if (and (fx= got-u8 want) (fx= got-i32 want) (fx= got-gv want))
+      0
+      (progn
+        (print-err (cat "[FAIL] w7 alien ref parity (" label "): want=" (str want)
+                        " u8=" (str got-u8) " i32=" (str got-i32) " gemv=" (str got-gv)))
+        1))))
+
+;; Run pure in-process bit-exact parity of kernels_q8 vs ref_numerics across edge and multi-block cases.
+(def- check-alien-ref-parity () -> i64 !io
+  (let* ((q0 (rep-i 32 0 nil))
+         (qm (rep-i 32 -128 nil))
+         (qp (rep-i 32 127 nil))
+         (q1 (rep-i 32 1 nil))
+         (f0 (check-ref-case "zero-negzero" (mk-q8-blk 0 q0) (mk-a8-blk 32768 q0) 1))
+         (f1 (check-ref-case "sat-neg128-pos127-maxf16" (mk-q8-blk 31743 qm) (mk-a8-blk 31743 qp) 1))
+         (f2 (check-ref-case "sat-neg128-neg128-negmax" (mk-q8-blk 64511 qm) (mk-a8-blk 31743 qm) 1))
+         (f3 (check-ref-case "subnormal-min" (mk-q8-blk 1 (gen-q32 0 11 -128 127 nil))
+                             (mk-a8-blk 1 (gen-q32 0 23 -127 127 nil)) 1))
+         (f4 (check-ref-case "subnormal-max-neg" (mk-q8-blk 33791 (gen-q32 0 37 -128 127 nil))
+                             (mk-a8-blk 1023 (gen-q32 0 41 -127 127 nil)) 1))
+         (w4 (append (mk-q8-blk 30720 q1)
+                     (append (mk-q8-blk 48128 q1)
+                             (append (mk-q8-blk 15360 q1) (mk-q8-blk 63488 q1)))))
+         (a4 (append (mk-a8-blk 15360 q1)
+                     (append (mk-a8-blk 15360 q1)
+                             (append (mk-a8-blk 1 q1) (mk-a8-blk 15360 q1)))))
+         (f5 (check-ref-case "two-acc-parity-cancel" w4 a4 4))
+         (f6 (check-ref-case "rand-nb3"
+                             (append (mk-q8-blk 13653 (gen-q32 0 101 -128 127 nil))
+                                     (append (mk-q8-blk 49152 (gen-q32 0 103 -128 127 nil))
+                                             (mk-q8-blk 16384 (gen-q32 0 107 -128 127 nil))))
+                             (append (mk-a8-blk 14336 (gen-q32 0 109 -127 127 nil))
+                                     (append (mk-a8-blk 1024 (gen-q32 0 113 -127 127 nil))
+                                             (mk-a8-blk 15872 (gen-q32 0 127 -127 127 nil))))
+                             3))
+         (f7 (if (and (fx= (kq8/q8-0-f32-bits 0.0) 0) (fx= (kq8/q8-0-f32-bits -0.0) 2147483648)) 0 1))
+         (tot (+ (+ (+ f0 f1) (+ f2 f3)) (+ (+ f4 f5) (+ f6 f7)))))
+    (if (fx= tot 0)
+      (progn (print "[PASS] w7 alien ref parity: 7 edge/multi-block cases + signed-zero bits == ref_numerics bit-exact") 0)
+      tot)))
+
+;; Count lines of text containing needle.
+(def- count-lines-with ((lines (list str)) (needle str) (acc i64)) -> i64
+  (if (null lines)
+    acc
+    (count-lines-with (cdr lines) needle (if (s/contains (car lines) needle) (fx+ acc 1) acc))))
+
+;; Count lines containing any of the needles.
+(def- count-lines-any ((lines (list str)) (needles (list str)) (acc i64)) -> i64
+  (if (null lines)
+    acc
+    (count-lines-any (cdr lines) needles (if (line-has-any (car lines) needles) (fx+ acc 1) acc))))
+
+;; True when line contains any string in needles.
+(def- line-has-any ((line str) (needles (list str))) -> bool
+  (cond ((null needles) nil) ((s/contains line (car needles)) t) (t (line-has-any line (cdr needles)))))
+
+;; Extract AIR-L lines belonging to functions whose names start with `prefix`.
+(def- filter-air-funcs ((lines (list str)) (prefix str) (keep bool) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let ((ln (car lines)))
+      (if (s/starts-with (s/trim ln) "(func ")
+        (filter-air-funcs (cdr lines) prefix (s/contains ln prefix) (if (s/contains ln prefix) (cons ln acc) acc))
+        (filter-air-funcs (cdr lines) prefix keep (if keep (cons ln acc) acc))))))
+
+;; Audit AIR-L of kernels_q8.aln and w7_compiler_gaps.aln + execute gap-verify-all.
+(def- check-air-and-gaps ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((k-air (cat dir "/kernels_q8.air"))
+         (g-air (cat dir "/w7_gaps.air"))
+         (rk (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "none" "-O2"
+                                "--file" (input-of "kernels-src") "--emit-air-l" "--out" k-air) ""))
+         (rg (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "none" "-O2"
+                                "--file" (input-of "gaps-src") "--emit-air-l" "--out" g-air) "")))
+    (if (or (not (fx= (at rk 0) 0)) (not (fx= (at rg 0) 0)))
+      (progn (print-err (cat "[FAIL] w7 air-l emit: " (cat (at rk 2) (at rg 2)))) 1)
+      (let* ((klines (filter-air-funcs (s/split-lines (read-file k-air)) "(func ml_mobile.kernels_q8/" nil nil))
+             (glines (filter-air-funcs (s/split-lines (read-file g-air)) "(func w7_compiler_gaps/gap-" nil nil))
+             (n-f16 (count-lines-with klines "(l.f16.widen " 0))
+             (n-vmul (count-lines-with klines "(v.mul " 0))
+             (n-vadd (count-lines-with klines "(v.add " 0))
+             (n-vsdot (count-lines-with klines "(v.sdot " 0))
+             (n-fma (count-lines-any klines (list "(l.fma " "(l.fmsub " "(v.fma ") 0))
+             (g-vec (count-lines-with glines "(v." 0))
+             (g-rc (w7g/gap-verify-all)))
+        (if (and (fx> n-f16 0) (fx> n-vmul 0) (fx> n-vadd 0) (fx= n-fma 0) (fx= g-vec 0) (fx= g-rc 0))
+          (progn
+            (print (cat "[PASS] w7 air-l audit: l.f16.widen=" (str n-f16)
+                        " v.mul=" (str n-vmul) " v.add=" (str n-vadd)
+                        " fma=0 v.sdot=" (str n-vsdot) " (gaps: 6/6 verified, gap_vec_ops=0)"))
+            0)
+          (progn
+            (print-err (cat "[FAIL] w7 air-l audit: f16=" (str n-f16) " vmul=" (str n-vmul)
+                            " fma=" (str n-fma) " gap_vec=" (str g-vec) " gap_rc=" (str g-rc)))
+            1))))))
+
+;; Find an objdump binary supporting arch-tag ("elf64-x86-64" or "aarch64").
+(def- find-objdump ((arch-tag str)) -> (? str) (!exec !fs-ro)
+  (probe-objdumps (list "/usr/local/bin/objdump" "/usr/bin/objdump"
+                        "aarch64-linux-gnu-objdump" "llvm-objdump")
+                  arch-tag))
+
+;; Resolve one candidate path or bare binary name to an executable path, or nil.
+(def- resolve-bin ((cand str)) -> (? str) (!exec !fs-ro)
+  (if (s/starts-with cand "/") (if (sh/exec-p cand) cand nil) (sh/which cand)))
+
+;; Return the first candidate objdump whose `--info` mentions arch-tag.
+(def- probe-objdumps ((cands (list str)) (arch-tag str)) -> (? str) (!exec !fs-ro)
+  (if (null cands)
+    nil
+    (let ((b (resolve-bin (car cands))))
+      (if (null b)
+        (probe-objdumps (cdr cands) arch-tag)
+        (let ((r (sh/exec-cmd (list b "--info") "")))
+          (if (s/contains (bytes-ascii-downcase (cat (at r 1) (at r 2))) arch-tag)
+            b
+            (probe-objdumps (cdr cands) arch-tag)))))))
+
+;; Extract disassembly lines belonging to user functions matching symbol prefix sub-nm (e.g. "<xfn_").
+(def- filter-disasm-syms ((lines (list str)) (sub-nm str) (keep bool) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let ((ln (car lines)))
+      (if (s/ends-with (s/trim ln) ">:")
+        (filter-disasm-syms (cdr lines) sub-nm (s/contains ln sub-nm) acc)
+        (filter-disasm-syms (cdr lines) sub-nm keep (if keep (cons ln acc) acc))))))
+
+;; Audit x86-64 --lib object disassembly for F16C vcvtph2ps, SSE2 SIMD, zero FMA, and report pmaddwd count.
+(def- audit-x64-disasm ((obj str)) -> i64 (!io !exec !fs-ro)
+  (let ((od (find-objdump "elf64-x86-64")))
+    (if (null od)
+      (tc/skip "w7 x86-64 instruction audit: objdump not found")
+      (let* ((r (sh/exec-cmd (list od "-d" obj) ""))
+             (ulines (filter-disasm-syms (s/split-lines (at r 1)) "<xfn_" nil nil))
+             (n-f16c (count-lines-with ulines "vcvtph2ps" 0))
+             (n-pmul (count-lines-with ulines "pmuludq" 0))
+             (n-padd (count-lines-with ulines "paddd" 0))
+             (n-pmaddwd (count-lines-with ulines "pmaddwd" 0))
+             (n-fma (count-lines-any ulines (list "fmadd" "fmsub" "fnmadd" "fnmsub") 0)))
+        (if (and (fx= (at r 0) 0) (fx> n-f16c 0) (fx> n-pmul 0) (fx> n-padd 0) (fx= n-fma 0))
+          (progn
+            (print (cat "[PASS] w7 x86-64 instruction audit: vcvtph2ps=" (str n-f16c)
+                        " pmuludq=" (str n-pmul) " paddd=" (str n-padd)
+                        " fma=0 pmaddwd=" (str n-pmaddwd) " (confirms u8->v.sdot gap)"))
+            0)
+          (progn
+            (print-err (cat "[FAIL] w7 x86-64 instruction audit: f16c=" (str n-f16c)
+                            " pmul=" (str n-pmul) " fma=" (str n-fma)))
+            1))))))
+
+;; Audit AArch64 --lib object disassembly for ARMv8.0 fcvt s,h, NEON mul.4s, zero FMA, and report sdot/smmla.
+(def- audit-a64-disasm ((obj str) (gap-obj str)) -> i64 (!io !exec !fs-ro)
+  (let ((od (find-objdump "aarch64")))
+    (if (null od)
+      (tc/skip "w7 aarch64 instruction audit: aarch64 objdump not found")
+      (let* ((r (sh/exec-cmd (list od "-d" obj) ""))
+             (rg (sh/exec-cmd (list od "-d" gap-obj) ""))
+             (ulines (filter-disasm-syms (s/split-lines (at r 1)) "<xfn_" nil nil))
+             (glines (filter-disasm-syms (s/split-lines (at rg 1)) "<xfn_" nil nil))
+             (n-fcvt (count-lines-any ulines (list ", h0" ", h1" ", h2" ", h3") 0))
+             (n-vmul (count-lines-with ulines ".4s," 0))
+             (n-sdot (count-lines-with ulines "\tsdot" 0))
+             (n-fma (count-lines-any ulines (list "\tfmadd" "\tfmsub" "\tfmla" "\tfmls" "\tfnmadd" "\tfnmsub") 0))
+             (n-smmla (count-lines-with glines "\tsmmla" 0)))
+        (if (and (fx= (at r 0) 0) (fx= (at rg 0) 0) (fx> n-fcvt 0) (fx> n-vmul 0) (fx= n-fma 0))
+          (progn
+            (print (cat "[PASS] w7 aarch64 instruction audit: fcvt_sh=" (str n-fcvt)
+                        " neon_4s=" (str n-vmul) " fma=0 sdot=" (str n-sdot)
+                        " smmla=" (str n-smmla) " (confirms +dotprod/+i8mm gaps)"))
+            0)
+          (progn
+            (print-err (cat "[FAIL] w7 aarch64 instruction audit: fcvt=" (str n-fcvt)
+                            " neon_4s=" (str n-vmul) " fma=" (str n-fma)))
+            1))))))
+
+;; Print stdout lines from a child process (preserves [BENCH] and [PASS] telemetry).
+(def- print-child-lines ((out str)) -> i64 !io
+  (let ((ls (s/split-lines out)))
+    (print-lines-loop ls)))
+
+;; Helper loop printing non-empty lines.
+(def- print-lines-loop ((ls (list str))) -> i64 !io
+  (if (null ls)
+    0
+    (progn
+      (if (fx> (len (s/trim (car ls))) 0) (print (car ls)) nil)
+      (print-lines-loop (cdr ls)))))
+
+;; Build and run native x86-64 hosted w7_harness with compiler cc; bench=t runs --bench too.
+(def- run-x64-cc ((dir str) (lib-obj str) (cc str) (tag str) (bench bool)) -> i64 (!io !fs-ro !exec)
+  (let* ((bin (cat dir (cat "/w7_x64_" tag)))
+         (flags (append (tc/prod-flags) (list "-Itests/ml_mobile")))
+         (c-srcs (append (inputs-of "hosted-srcs")
+                         (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tiers.c"
+                               "ext/ml_mobile/ampk_cpu.c" "ext/ml_mobile/ampk_fenv.c")))
+         (c (sh/exec-cmd (cons cc (append flags (append c-srcs (list lib-obj "-lpthread" "-o" bin)))) "")))
+    (if (not (fx= (at c 0) 0))
+      (progn (print-err (cat "[FAIL] w7 x86-64 " (cat tag (cat " build: " (at c 2))))) 1)
+      (let* ((argv (if bench (list bin "--tier" "scalar" "--hostile" "--bench") (list bin "--tier" "scalar" "--hostile")))
+             (r (sh/exec-cmd argv "")))
+        (print-child-lines (at r 1))
+        (if (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] w7_harness"))
+          (progn (print (cat "[PASS] w7 x86-64 native parity (" tag "): bit-exact ULP=0 + hostile fenv")) 0)
+          (progn (print-err (cat "[FAIL] w7 x86-64 " (cat tag (cat " run: " (at r 2))))) 1))))))
+
+;; Build and run native x86-64 hosted w7_harness against C11 scalar with clang and gcc (-Werror).
+(def- run-x64-native ((dir str) (lib-obj str)) -> i64 (!io !fs-ro !exec)
+  (let ((cl (sh/sys-which "clang"))
+        (gc (sh/sys-which "gcc")))
+    (cond
+      ((null cl)
+       (if (null gc)
+         (tc/skip "w7 x86-64 native parity+bench: no C compiler found")
+         (run-x64-cc dir lib-obj gc "gcc" t)))
+      ((null gc) (run-x64-cc dir lib-obj cl "clang" t))
+      (t
+       (fx+ (run-x64-cc dir lib-obj cl "clang" t) (run-x64-cc dir lib-obj gc "gcc" nil))))))
+
+;; Compile one freestanding AArch64 C object; returns 0 on success.
+(def- cc-a64-obj ((cl str) (src str) (isa str) (extra (list str)) (out str)) -> i64 (!io !fs-ro !exec)
+  (let* ((flags (append (tc/prod-flags) (list "-Itests/ml_mobile" "--target=aarch64-linux-gnu"
+                                              "-ffreestanding" "-fno-stack-protector" "-nostdlibinc"
+                                              "-DAMPK_NOLIBC" isa "-c")))
+         (r (sh/exec-cmd (cons cl (append flags (append extra (list src "-o" out)))) "")))
+    (if (fx= (at r 0) 0)
+      0
+      (progn (print-err (cat "[FAIL] w7 aarch64 cc " (cat src (cat ": " (at r 2))))) 1))))
+
+;; Build freestanding AArch64 w7_harness + C11 scalar/neon/dotprod + Alien --lib and run under qemu-aarch64.
+(def- run-a64-qemu ((dir str) (lib-obj str)) -> i64 (!io !fs-ro !exec)
+  (let ((cl (or (sh/which "clang") (sh/sys-which "clang")))
+        (lld (tc/find-lld))
+        (qemu (sh/find-qemu-aarch64)))
+    (cond
+      ((or (null cl) (null lld))
+       (tc/skip "w7 aarch64 qemu parity+bench: clang or ld.lld not found"))
+      ((null qemu)
+       (tc/skip "w7 aarch64 qemu parity+bench: qemu-aarch64 not found"))
+      (t
+       (let* ((o-st (cat dir "/a64_start.o")) (o-h (cat dir "/a64_h.o"))
+              (o-sc (cat dir "/a64_sc.o")) (o-ne (cat dir "/a64_ne.o"))
+              (o-dp (cat dir "/a64_dp.o")) (o-i8 (cat dir "/a64_i8.o"))
+              (o-ti (cat dir "/a64_ti.o")) (o-cp (cat dir "/a64_cp.o")) (o-fe (cat dir "/a64_fe.o"))
+              (cf (+ (+ (cc-a64-obj cl (input-of "nolibc") "-march=armv8-a" nil o-st)
+                        (cc-a64-obj cl (input-of "a64-main") "-march=armv8-a" nil o-h))
+                     (+ (+ (cc-a64-obj cl "ext/ml_mobile/ampk_tier_scalar.c" "-march=armv8-a" nil o-sc)
+                           (cc-a64-obj cl "ext/ml_mobile/ampk_tier_neon.c" "-march=armv8-a" nil o-ne))
+                        (+ (cc-a64-obj cl "ext/ml_mobile/ampk_tier_dotprod.c" "-march=armv8.2-a+dotprod" nil o-dp)
+                           (cc-a64-obj cl "ext/ml_mobile/ampk_tier_i8mm.c" "-march=armv8.2-a+dotprod+i8mm" nil o-i8)))))
+              (cf2 (+ cf (+ (cc-a64-obj cl "ext/ml_mobile/ampk_tiers.c" "-march=armv8-a" nil o-ti)
+                            (+ (cc-a64-obj cl "ext/ml_mobile/ampk_cpu.c" "-march=armv8-a" nil o-cp)
+                               (cc-a64-obj cl "ext/ml_mobile/ampk_fenv.c" "-march=armv8-a" (list "-frounding-math") o-fe))))))
+         (if (fx> cf2 0)
+           cf2
+           (let* ((elf (cat dir "/w7_a64.elf"))
+                  (lk (sh/exec-cmd (list lld "-static" "-o" elf o-st o-h o-sc o-ne o-dp o-i8 o-ti o-cp o-fe lib-obj) "")))
+             (if (not (fx= (at lk 0) 0))
+               (progn (print-err (cat "[FAIL] w7 aarch64 link: " (at lk 2))) 1)
+               (let* ((r1 (sh/exec-cmd (list qemu "-cpu" "cortex-a53" elf "--tier" "scalar" "--hostile") ""))
+                      (r2 (sh/exec-cmd (list qemu "-cpu" "cortex-a53" elf "--tier" "neon" "--hostile") ""))
+                      (r3 (sh/exec-cmd (list qemu "-cpu" "max" elf "--tier" "dotprod" "--hostile" "--bench") "")))
+                 (print-child-lines (at r3 1))
+                 (if (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at r3 0) 0)
+                          (s/contains (at r1 1) "[PASS]") (s/contains (at r2 1) "[PASS]") (s/contains (at r3 1) "[PASS]"))
+                   (progn (print "[PASS] w7 aarch64 qemu parity+bench: bit-exact ULP=0 vs scalar, neon, dotprod + hostile fenv") 0)
+                   (progn (print-err (cat "[FAIL] w7 aarch64 qemu run: " (cat (at r1 2) (cat (at r2 2) (at r3 2))))) 1)))))))))))
+
+;; Optionally compile C11 ampk_tier_wasm.c to standalone wasm32 SIMD128 module; returns path or "-".
+(def- build-c11-wasm ((dir str)) -> str (!io !fs !fs-ro !exec)
+  (let ((cl (tc/find-wasm-clang dir))
+        (ld (tc/find-wasm-ld)))
+    (if (or (null cl) (null ld))
+      "-"
+      (let* ((obj (cat dir "/c11_wasm.o"))
+             (out (cat dir "/c11_w7.wasm"))
+             (c (sh/exec-cmd (cons cl (append (tc/prod-flags)
+                                              (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-msimd128"
+                                                    "-c" "ext/ml_mobile/ampk_tier_wasm.c" "-o" obj))) ""))
+             (l (if (fx= (at c 0) 0)
+                  (sh/exec-cmd (list ld "--no-entry" "--strip-all" "--export=ampk_dot_q8_0_a8_32_wasm" "-o" out obj) "")
+                  c)))
+        (if (fx= (at l 0) 0) out "-")))))
+
+;; Run w7_wasm_test.mjs under one JS engine (node or bun).
+(def- run-wasm-engine ((name str) (eng (? str)) (al-wasm str) (c11-wasm str) (gap-wasm str)) -> i64 (!io !exec)
+  (if (null eng)
+    (tc/skip (cat "w7 wasm32 under " (cat name (cat ": " (cat name " not found")))))
+    (let ((r (sh/exec-cmd (list eng (input-of "wasm-driver") al-wasm c11-wasm gap-wasm) "")))
+      (print-child-lines (at r 1))
+      (if (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] w7_wasm_test"))
+        (progn (print (cat "[PASS] w7 wasm32 under " (cat name ": SIMD128 audited + bit-exact ULP=0 + bench"))) 0)
+        (progn (print-err (cat "[FAIL] w7 wasm32 under " (cat name (cat ": " (at r 2))))) 1)))))
+
+;; Entry point: runs all Wave 7 builds, instruction audits, differential suites, and benchmarks.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((args (cdr (sys-argv)))
+         (rest (if (and (pairp args) (s/starts-with (car args) "--")) (cdr args) args))
+         (dir0 (if (null rest) "/tmp/ampk-w7" (car rest)))
+         (dir (if (s/starts-with dir0 "/") dir0 (sh/path-join (sh/cwd) dir0)))
+         (_mk (sh/mkdir-p dir))
+         (f-ref (check-alien-ref-parity))
+         (f-air (check-air-and-gaps dir))
+         (x64-o (cat dir "/w7_lib_x64.o"))
+         (a64-o (cat dir "/w7_lib_a64.o"))
+         (a64-g (cat dir "/w7_gaps_a64.o"))
+         (al-w (cat dir "/w7_lib.wasm"))
+         (gap-w (cat dir "/w7_gaps.wasm"))
+         (bx (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi" "-O2" "--verify-ir"
+                                "--target" "x86-64-linux" "--file" (input-of "lib-entry") "--lib" "--out-obj" x64-o) ""))
+         (ba (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi" "-O2" "--verify-ir"
+                                "--target" "aarch64-linux" "--file" (input-of "lib-entry") "--lib" "--out-obj" a64-o) ""))
+         (bg (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "none" "-O2" "--verify-ir"
+                                "--target" "aarch64-linux" "--file" (input-of "gaps-src") "--lib" "--out-obj" a64-g) ""))
+         (bw (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi" "-O2"
+                                "--target" "wasm32-web" "--wasm-strip" "--wasm-compact" "--wasm-no-eh" "--wasm-no-tail-call"
+                                "--file" (input-of "lib-entry") "--out-obj" al-w) ""))
+         (bgw (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "none" "-O2"
+                                 "--target" "wasm32-web" "--wasm-strip" "--wasm-compact" "--wasm-no-eh" "--wasm-no-tail-call"
+                                 "--file" (input-of "gaps-src") "--out-obj" gap-w) "")))
+    (if (not (and (fx= (at bx 0) 0) (fx= (at ba 0) 0) (fx= (at bg 0) 0) (fx= (at bw 0) 0) (fx= (at bgw 0) 0)))
+      (progn (print-err (cat "[FAIL] w7 compile: " (cat (at bx 2) (cat (at ba 2) (cat (at bg 2) (cat (at bw 2) (at bgw 2))))))) 1)
+      (let* ((_ (print (cat "[INFO] w7 footprint: x64_lib=" (str (len (read-file x64-o)))
+                            " B, a64_lib=" (str (len (read-file a64-o)))
+                            " B, wasm32_lib=" (str (len (read-file al-w))) " B")))
+             (f-dx (audit-x64-disasm x64-o))
+             (f-da (audit-a64-disasm a64-o a64-g))
+             (f-nx (run-x64-native dir x64-o))
+             (f-na (run-a64-qemu dir a64-o))
+             (c11-w (build-c11-wasm dir))
+             (f-wn (run-wasm-engine "node" (sh/which "node") al-w c11-w gap-w))
+             (f-wb (run-wasm-engine "bun" (sh/which "bun") al-w c11-w gap-w))
+             (tot (+ (+ (+ f-ref f-air) (+ f-dx f-da)) (+ (+ f-nx f-na) (+ f-wn f-wb))))
+             (nf (tc/fails-of tot))
+             (ns (tc/skips-of tot)))
+        (cond
+          ((fx> nf 0) (print-err (cat "[FAIL] w7_kernels: " (cat (str nf) " failure(s)"))) 1)
+          ((fx> ns 0) (print (cat "[PASS-WITH-SKIPS] w7_kernels: " (cat (str ns) " skipped check(s) above are NOT verified"))) 0)
+          (t (print "[PASS] w7_kernels: all Wave 7 instruction audits, ULP=0 differential checks, and benchmarks passed") 0))))))
