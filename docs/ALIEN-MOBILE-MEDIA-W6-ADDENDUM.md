@@ -151,7 +151,7 @@ Every R4 builtin enforces this exact check order **before** any allocation, copy
 ### 1.4 Feature Gating and Cross-Target Dispatch
 
 - **x86-64 Linux/SysV:** reuses [`rt_w1f_media_hw_flags`](../src/xa_air_rt_w1_fd.aln#L495) and [`xa-rt-media-probe-x64-ir`](../src/xa_be_x64_leaf.aln#L2273) (bit 2 = AVX2 + OSXSAVE + XGETBV `XMM|YMM`, bit 3 = SSSE3; `ALIEN_NO_HW_MEDIA=1` forces portable scalar fallback; `ALIEN_NO_HW_MEDIA=2` clears bit 2 to force the SSSE3 path). If SSE4.1 (`pmulld`) is used on the wide-coefficient `macc` path, bit 4 (CPUID.01H:ECX bit 19) is added to `rt_media_hw_probe` (cleared by `ALIEN_NO_HW_MEDIA=1`).
-- **AArch64 (Linux, Android, Darwin):** reuses [`xa-a64md-probe-ir`](../src/xa_be_a64_prog_b.aln#L2551) (bit 2 = ARMv8-A baseline ASIMD/NEON, always available on AArch64; `ALIEN_NO_HW_MEDIA=1` forces portable scalar fallback on Linux/Android; Apple Silicon returns fixed flags `7`).
+- **AArch64 (Linux, Android, Darwin):** reuses [`xa-a64md-probe-ir`](../src/xa_be_a64_prog_b.aln#L2591) (bit 2 = ARMv8-A baseline ASIMD/NEON, always available on AArch64; `ALIEN_NO_HW_MEDIA=1` forces portable scalar fallback on Linux/Android; Apple Silicon returns fixed flags `7`).
 - **Wasm32 (`wasm32-wasi`, `wasm32-web`) and Windows:** dispatch to the portable Alien-S v2 scalar routines in `src/xa_air_rt_w1_fd.aln` with zero host imports; optional Wasm SIMD128 lowering via `be_wasm_vec` is strictly parity-preserving and never required for correctness.
 - **Compiler gates:** every R4 change regenerates x86-64 runtime templates (`make templates`, verified by `make templates-check`), passes `xa-air-verify-mod-opts`, and preserves the exact byte-for-byte **Stage-2 == Stage-3 fixed point**.
 
