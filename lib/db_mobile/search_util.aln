@@ -14,7 +14,7 @@
     QTok make-qtok qtok-text qtok-cp-len qtok-is-prefix
     build-qtoks extract-qtok-at split-last-qtok filter-prefix-terms lookup-seg-range sum-range-terms cache-est-bytes
     f64-finite-p add-pref-ord fill-terms-vec add-top200-one top200-doc-terms rev-pref-map seg-pref12-bytes-upper
-    sums-to-avgs)
+    sums-to-avgs ascii-lower-space-p scan-ascii-tok-end count-ascii-toks popcount32 bitset-count)
 
   ;; Byte-lexicographic string comparison helper (100% tail-recursive).
   (def- str-cmp-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> i64
@@ -471,4 +471,39 @@
     (if (fx>= i nf)
       out
       (let ((avg (if (fx<= live-n 0) 0.0 (f64/ (f64 (vec-ref sums i)) (f64 live-n)))))
-        (sums-to-avgs sums live-n (fx+ i 1) nf (f64-vec-set out i avg))))))
+        (sums-to-avgs sums live-n (fx+ i 1) nf (f64-vec-set out i avg)))))
+
+  ;; True iff every byte of s[i..n) is lowercase ASCII alphanumeric [a-z0-9] or space (0x20), zero-alloc.
+  (def ascii-lower-space-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (char-code-at s i)))
+        (if (or (fx= b 32) (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)))
+          (ascii-lower-space-p s (fx+ i 1) n)
+          nil))))
+
+  ;; Advance j while s[j] != 32 (space) within s[j..n) (100% tail-recursive).
+  (def scan-ascii-tok-end ((s str) (j i64) (n i64)) -> i64
+    (if (or (fx>= j n) (fx= (char-code-at s j) 32)) j (scan-ascii-tok-end s (fx+ j 1) n)))
+
+  ;; Count ASCII space-separated tokens in s[i..n) with zero allocations (100% tail-recursive).
+  (def count-ascii-toks ((s str) (i i64) (n i64) (cnt i64)) -> i64
+    (cond
+      ((fx>= i n) cnt)
+      ((fx= (char-code-at s i) 32) (count-ascii-toks s (fx+ i 1) n cnt))
+      (t
+       (count-ascii-toks s (scan-ascii-tok-end s (fx+ i 1) n) n (fx+ cnt 1)))))
+
+  ;; Count set bits in 32-bit word `w` (SWAR popcount, 0 allocations).
+  (def popcount32 ((w i64)) -> i64
+    (let* ((a (fx- w (fxand (fxshr w 1) 1431655765)))
+           (b (fx+ (fxand a 858993459) (fxand (fxshr a 2) 858993459)))
+           (c (fxand (fx+ b (fxshr b 4)) 252645135)))
+      (fxand (fxshr (fx* c 16843009) 24) 63)))
+
+  ;; Count total set bits across 32-bit-per-lane bitset `bs[i..nw)` (100% tail-recursive).
+  (def bitset-count ((bs i64-vec) (i i64) (nw i64) (acc i64)) -> i64
+    (if (fx>= i nw)
+      acc
+      (let ((w (i64-vec-ref bs i)))
+        (bitset-count bs (fx+ i 1) nw (if (fx= w 0) acc (fx+ acc (popcount32 w))))))))
