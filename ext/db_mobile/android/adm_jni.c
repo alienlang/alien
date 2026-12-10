@@ -1752,7 +1752,6 @@ Java_com_alien_dbmobile_AlienDBNative_nativeDbOpenSealed(
 
     pthread_mutex_lock(&g_adm_jni_mu);
     jlong handle = 0;
-    uint32_t slot_idx = 0u;
     for (uint32_t i = 0u; i < ADM_JNI_MAX_DBS; i++) {
         if (!g_dbs[i].in_use) {
             uint32_t gen = next_gen_locked();
@@ -1767,7 +1766,6 @@ Java_com_alien_dbmobile_AlienDBNative_nativeDbOpenSealed(
             g_dbs[i].busy = false;
             g_shells[s_idx].open_dbs++;
             handle = pack_handle(i, gen);
-            slot_idx = i;
             break;
         }
     }
@@ -1787,20 +1785,9 @@ Java_com_alien_dbmobile_AlienDBNative_nativeDbOpenSealed(
 
     write_open_flags(env, out_flags, ADM_OK, writable, degraded);
     if ((*env)->ExceptionCheck(env)) {
-        /* Roll back newly opened handle if writing output flags threw a JNI exception. */
-        pthread_mutex_lock(&g_adm_jni_mu);
-        if (g_dbs[slot_idx].in_use && g_dbs[slot_idx].handle == dbh) {
-            g_dbs[slot_idx].in_use = false;
-            g_dbs[slot_idx].handle = NULL;
-            g_dbs[slot_idx].dur_state = NULL;
-            if (g_shells[s_idx].open_dbs > 0u) {
-                g_shells[s_idx].open_dbs--;
-            }
-        }
-        pthread_mutex_unlock(&g_adm_jni_mu);
+        /* Roll back newly opened handle via close_db_impl so shell open_dbs stays counted across adm_db_close. */
         (void)adm_db_set_durability_lost_cb(dbh, NULL, NULL);
-        (void)adm_db_close(dbh);
-        free(dur_state);
+        (void)close_db_impl(NULL, handle, NULL);
         return 0;
     }
     return handle;
@@ -2267,7 +2254,6 @@ Java_com_alien_dbmobile_AlienDBNative_nativeOpenWithOpts(
 
     pthread_mutex_lock(&g_adm_jni_mu);
     jlong handle = 0;
-    uint32_t slot_idx = 0u;
     for (uint32_t i = 0u; i < ADM_JNI_MAX_DBS; i++) {
         if (!g_dbs[i].in_use) {
             uint32_t gen = next_gen_locked();
@@ -2281,7 +2267,6 @@ Java_com_alien_dbmobile_AlienDBNative_nativeOpenWithOpts(
             g_dbs[i].in_use = true;
             g_dbs[i].busy = false;
             g_shells[s_idx].open_dbs++;
-            slot_idx = i;
             handle = pack_handle(i, gen);
             break;
         }
@@ -2302,19 +2287,10 @@ Java_com_alien_dbmobile_AlienDBNative_nativeOpenWithOpts(
 
     write_open_flags(env, out_flags, ADM_OK, writable, degraded);
     if ((*env)->ExceptionCheck(env)) {
-        pthread_mutex_lock(&g_adm_jni_mu);
-        if (g_dbs[slot_idx].in_use && g_dbs[slot_idx].handle == dbh) {
-            g_dbs[slot_idx].in_use = false;
-            g_dbs[slot_idx].handle = NULL;
-            g_dbs[slot_idx].dur_state = NULL;
-            if (g_shells[s_idx].open_dbs > 0u) {
-                g_shells[s_idx].open_dbs--;
-            }
-        }
-        pthread_mutex_unlock(&g_adm_jni_mu);
+        /* Keep shell open_dbs counted across callback removal and adm_db_close so concurrent
+         * nativeShellDestroy cannot UAF the shell before teardown completes. */
         (void)adm_db_set_durability_lost_cb(dbh, NULL, NULL);
-        (void)adm_db_close(dbh);
-        free(dur_state);
+        (void)close_db_impl(NULL, handle, NULL);
         return 0;
     }
     return handle;
