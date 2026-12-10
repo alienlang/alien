@@ -36,7 +36,10 @@
           sec-alienfs-persist-ok
           sec-js-fetch-v15-ok sec-regex-compile-ok sec-regex-step-ok
           sec-css-gradient-ok sec-css-shadow-ok sec-pseudo-content-ok
-          sec-audio-rt-pcm-ok sec-event-bubble-ok)
+          sec-audio-rt-pcm-ok sec-event-bubble-ok
+          sec-css-grid-v16-ok sec-scroll-container-ok sec-css-transform-ok
+          sec-css-filter-ok sec-js-promise-v16-ok sec-js-json-ok
+          sec-dom-mutate-v16-ok sec-canvas2d-v16-ok)
 
   ;; Canonical URL scheme identifiers used by verified policy checks.
   (def SCHEME-UNKNOWN () -> i64 0)
@@ -1075,289 +1078,129 @@
                       (< tree-depth 0) (> tree-depth 32)
                       (< style-props 0) (> style-props 64)
                       (< text-bytes 0) (> text-bytes 8192))))
-    (if (and (<= 0 created-nodes) (<= created-nodes 256)
-             (<= 0 tree-depth) (<= tree-depth 32)
-             (<= 0 style-props) (<= style-props 64)
-             (<= 0 text-bytes) (<= text-bytes 8192))
-      1
-      0))
+    (if (and (<= 0 created-nodes) (<= created-nodes 256) (<= 0 tree-depth) (<= tree-depth 32) (<= 0 style-props) (<= style-props 64) (<= 0 text-bytes) (<= text-bytes 8192)) 1 0))
 
   ;; JS-DOM V14 Promise & Map/Set collection budget guard:
   ;; promises <= 64, microtasks <= 64, coll-entries <= 256, ticks <= 8.
   (def sec-promise-coll-ok ((promises i64) (microtasks i64) (coll-entries i64) (ticks i64)) -> i64
-    (requires (and (<= -1000000 promises) (<= promises 1000000)
-                   (<= -1000000 microtasks) (<= microtasks 1000000)
-                   (<= -1000000 coll-entries) (<= coll-entries 1000000)
-                   (<= -1000000 ticks) (<= ticks 1000000)))
-    (ensures (and (or (= result 0) (= result 1))
-                  (or (= result 0)
-                      (and (<= 0 promises) (<= promises 64)
-                           (<= 0 microtasks) (<= microtasks 64)
-                           (<= 0 coll-entries) (<= coll-entries 256)
-                           (<= 0 ticks) (<= ticks 8)))
-                  (or (= result 1)
-                      (< promises 0) (> promises 64)
-                      (< microtasks 0) (> microtasks 64)
-                      (< coll-entries 0) (> coll-entries 256)
-                      (< ticks 0) (> ticks 8))))
-    (if (and (<= 0 promises) (<= promises 64)
-             (<= 0 microtasks) (<= microtasks 64)
-             (<= 0 coll-entries) (<= coll-entries 256)
-             (<= 0 ticks) (<= ticks 8))
-      1
-      0))
+    (requires (and (<= -1000000 promises) (<= promises 1000000) (<= -1000000 microtasks) (<= microtasks 1000000) (<= -1000000 coll-entries) (<= coll-entries 1000000) (<= -1000000 ticks) (<= ticks 1000000)))
+    (ensures (and (or (= result 0) (= result 1)) (or (= result 0) (and (<= 0 promises) (<= promises 64) (<= 0 microtasks) (<= microtasks 64) (<= 0 coll-entries) (<= coll-entries 256) (<= 0 ticks) (<= ticks 8))) (or (= result 1) (< promises 0) (> promises 64) (< microtasks 0) (> microtasks 64) (< coll-entries 0) (> coll-entries 256) (< ticks 0) (> ticks 8))))
+    (if (and (<= 0 promises) (<= promises 64) (<= 0 microtasks) (<= microtasks 64) (<= 0 coll-entries) (<= coll-entries 256) (<= 0 ticks) (<= ticks 8)) 1 0))
 
   ;; AlienFS OPFS/IDB A/B persistence frame & origin quota guard:
   ;; has-magic == 1, crc-ok == 1, 32 <= origin-bytes <= 262144, 32 <= total-bytes <= 4194304, origin <= total.
   (def sec-alienfs-persist-ok ((has-magic i64) (crc-ok i64) (origin-bytes i64) (total-bytes i64)) -> i64
-    (requires (and (<= 0 has-magic) (<= has-magic 1)
-                   (<= 0 crc-ok) (<= crc-ok 1)
-                   (<= -100000000 origin-bytes) (<= origin-bytes 100000000)
-                   (<= -100000000 total-bytes) (<= total-bytes 100000000)))
-    (ensures (and (or (= result 0) (= result 1))
-                  (or (not (= has-magic 0)) (= result 0))
-                  (or (not (= crc-ok 0)) (= result 0))
-                  (or (= result 0)
-                      (and (= has-magic 1) (= crc-ok 1)
-                           (<= 32 origin-bytes) (<= origin-bytes 262144)
-                           (<= 32 total-bytes) (<= total-bytes 4194304)
-                           (<= origin-bytes total-bytes)))
-                  (or (= result 1)
-                      (not (= has-magic 1))
-                      (not (= crc-ok 1))
-                      (< origin-bytes 32) (> origin-bytes 262144)
-                      (< total-bytes 32) (> total-bytes 4194304)
-                      (> origin-bytes total-bytes))))
-    (if (and (= has-magic 1) (= crc-ok 1)
-             (<= 32 origin-bytes) (<= origin-bytes 262144)
-             (<= 32 total-bytes) (<= total-bytes 4194304)
-             (<= origin-bytes total-bytes))
-      1
-      0))
+    (requires (and (<= 0 has-magic) (<= has-magic 1) (<= 0 crc-ok) (<= crc-ok 1) (<= -100000000 origin-bytes) (<= origin-bytes 100000000) (<= -100000000 total-bytes) (<= total-bytes 100000000)))
+    (ensures (and (or (= result 0) (= result 1)) (or (not (= has-magic 0)) (= result 0)) (or (not (= crc-ok 0)) (= result 0)) (or (= result 0) (and (= has-magic 1) (= crc-ok 1) (<= 32 origin-bytes) (<= origin-bytes 262144) (<= 32 total-bytes) (<= total-bytes 4194304) (<= origin-bytes total-bytes))) (or (= result 1) (not (= has-magic 1)) (not (= crc-ok 1)) (< origin-bytes 32) (> origin-bytes 262144) (< total-bytes 32) (> total-bytes 4194304) (> origin-bytes total-bytes))))
+    (if (and (= has-magic 1) (= crc-ok 1) (<= 32 origin-bytes) (<= origin-bytes 262144) (<= 32 total-bytes) (<= total-bytes 4194304) (<= origin-bytes total-bytes)) 1 0))
 
   ;; V15 mediated fetch() scalar confinement guard: method in {GET=1,HEAD=2,POST=3}, url 1..2048,
   ;; req-body 0..65536 (0 for GET/HEAD), resp-body 0..262144, tab-fetches 1..32, policy+cred-omit+non-opaque == 1.
   (def sec-js-fetch-v15-ok ((method-code i64) (url-len i64) (req-body i64) (resp-body i64)
                             (tab-fetches i64) (policy-ok i64)) -> i64
-    (requires (and (<= -100 method-code) (<= method-code 100)
-                   (<= -100000 url-len) (<= url-len 100000)
-                   (<= -1000000 req-body) (<= req-body 1000000)
-                   (<= -10000000 resp-body) (<= resp-body 10000000)
-                   (<= -1000 tab-fetches) (<= tab-fetches 1000)
-                   (<= 0 policy-ok) (<= policy-ok 1)))
-    (ensures (and (or (= result 0) (= result 1))
-                  (or (not (= policy-ok 0)) (= result 0))
-                  (or (= result 0)
-                      (and (<= 1 method-code) (<= method-code 3)
-                           (<= 1 url-len) (<= url-len 2048)
-                           (<= 0 req-body) (<= req-body 65536)
-                           (or (= method-code 3) (= req-body 0))
-                           (<= 0 resp-body) (<= resp-body 262144)
-                           (<= 1 tab-fetches) (<= tab-fetches 32)
-                           (= policy-ok 1)))
-                  (or (= result 1)
-                      (< method-code 1) (> method-code 3)
-                      (< url-len 1) (> url-len 2048)
-                      (< req-body 0) (> req-body 65536)
-                      (and (not (= method-code 3)) (not (= req-body 0)))
-                      (< resp-body 0) (> resp-body 262144)
-                      (< tab-fetches 1) (> tab-fetches 32)
-                      (not (= policy-ok 1)))))
-    (if (and (<= 1 method-code) (<= method-code 3)
-             (<= 1 url-len) (<= url-len 2048)
-             (<= 0 req-body) (<= req-body 65536)
-             (or (= method-code 3) (= req-body 0))
-             (<= 0 resp-body) (<= resp-body 262144)
-             (<= 1 tab-fetches) (<= tab-fetches 32)
-             (= policy-ok 1))
-      1
-      0))
+    (requires (and (<= -100 method-code) (<= method-code 100) (<= -100000 url-len) (<= url-len 100000) (<= -1000000 req-body) (<= req-body 1000000) (<= -10000000 resp-body) (<= resp-body 10000000) (<= -1000 tab-fetches) (<= tab-fetches 1000) (<= 0 policy-ok) (<= policy-ok 1)))
+    (ensures (and (or (= result 0) (= result 1)) (or (not (= policy-ok 0)) (= result 0)) (or (= result 0) (and (<= 1 method-code) (<= method-code 3) (<= 1 url-len) (<= url-len 2048) (<= 0 req-body) (<= req-body 65536) (or (= method-code 3) (= req-body 0)) (<= 0 resp-body) (<= resp-body 262144) (<= 1 tab-fetches) (<= tab-fetches 32) (= policy-ok 1))) (or (= result 1) (< method-code 1) (> method-code 3) (< url-len 1) (> url-len 2048) (< req-body 0) (> req-body 65536) (and (not (= method-code 3)) (not (= req-body 0))) (< resp-body 0) (> resp-body 262144) (< tab-fetches 1) (> tab-fetches 32) (not (= policy-ok 1)))))
+    (if (and (<= 1 method-code) (<= method-code 3) (<= 1 url-len) (<= url-len 2048) (<= 0 req-body) (<= req-body 65536) (or (= method-code 3) (= req-body 0)) (<= 0 resp-body) (<= resp-body 262144) (<= 1 tab-fetches) (<= tab-fetches 32) (= policy-ok 1)) 1 0))
 
   ;; V15 Pike VM RegExp compile-time budget guard: pat-len 0..256, nfa-states 1..128, nest 0..8, quant 0..64, safe-flags == 1.
   (def sec-regex-compile-ok ((pat-len i64) (nfa-states i64) (nest-depth i64) (quant-max i64) (safe-flags i64)) -> i64
-    (requires (and (<= -10000 pat-len) (<= pat-len 10000)
-                   (<= -10000 nfa-states) (<= nfa-states 10000)
-                   (<= -1000 nest-depth) (<= nest-depth 1000)
-                   (<= -1000 quant-max) (<= quant-max 1000)
-                   (<= 0 safe-flags) (<= safe-flags 1)))
-    (ensures (and (or (= result 0) (= result 1))
-                  (or (not (= safe-flags 0)) (= result 0))
-                  (or (= result 0)
-                      (and (<= 0 pat-len) (<= pat-len 256)
-                           (<= 1 nfa-states) (<= nfa-states 128)
-                           (<= 0 nest-depth) (<= nest-depth 8)
-                           (<= 0 quant-max) (<= quant-max 64)
-                           (= safe-flags 1)))
-                  (or (= result 1)
-                      (< pat-len 0) (> pat-len 256)
-                      (< nfa-states 1) (> nfa-states 128)
-                      (< nest-depth 0) (> nest-depth 8)
-                      (< quant-max 0) (> quant-max 64)
-                      (not (= safe-flags 1)))))
-    (if (and (<= 0 pat-len) (<= pat-len 256)
-             (<= 1 nfa-states) (<= nfa-states 128)
-             (<= 0 nest-depth) (<= nest-depth 8)
-             (<= 0 quant-max) (<= quant-max 64)
-             (= safe-flags 1))
-      1
-      0))
+    (requires (and (<= -10000 pat-len) (<= pat-len 10000) (<= -10000 nfa-states) (<= nfa-states 10000) (<= -1000 nest-depth) (<= nest-depth 1000) (<= -1000 quant-max) (<= quant-max 1000) (<= 0 safe-flags) (<= safe-flags 1)))
+    (ensures (and (or (= result 0) (= result 1)) (or (not (= safe-flags 0)) (= result 0)) (or (= result 0) (and (<= 0 pat-len) (<= pat-len 256) (<= 1 nfa-states) (<= nfa-states 128) (<= 0 nest-depth) (<= nest-depth 8) (<= 0 quant-max) (<= quant-max 64) (= safe-flags 1))) (or (= result 1) (< pat-len 0) (> pat-len 256) (< nfa-states 1) (> nfa-states 128) (< nest-depth 0) (> nest-depth 8) (< quant-max 0) (> quant-max 64) (not (= safe-flags 1)))))
+    (if (and (<= 0 pat-len) (<= pat-len 256) (<= 1 nfa-states) (<= nfa-states 128) (<= 0 nest-depth) (<= nest-depth 8) (<= 0 quant-max) (<= quant-max 64) (= safe-flags 1)) 1 0))
 
   ;; V15 Pike VM RegExp execution step & shared /g budget guard:
   ;; nfa-states 1..128, input-len 0..65536, per-call steps 0..16777472, shared /g global-steps 0..1048576.
   (def sec-regex-step-ok ((nfa-states i64) (input-len i64) (steps i64) (global-steps i64)) -> i64
-    (requires (and (<= -10000 nfa-states) (<= nfa-states 10000)
-                   (<= -1000000 input-len) (<= input-len 1000000)
-                   (<= -100000000 steps) (<= steps 100000000)
-                   (<= -100000000 global-steps) (<= global-steps 100000000)))
-    (ensures (and (or (= result 0) (= result 1))
-                  (or (= result 0)
-                      (and (<= 1 nfa-states) (<= nfa-states 128)
-                           (<= 0 input-len) (<= input-len 65536)
-                           (<= 0 steps) (<= steps 16777472)
-                           (<= 0 global-steps) (<= global-steps 1048576)))
-                  (or (= result 1)
-                      (< nfa-states 1) (> nfa-states 128)
-                      (< input-len 0) (> input-len 65536)
-                      (< steps 0) (> steps 16777472)
-                      (< global-steps 0) (> global-steps 1048576))))
-    (if (and (<= 1 nfa-states) (<= nfa-states 128)
-             (<= 0 input-len) (<= input-len 65536)
-             (<= 0 steps) (<= steps 16777472)
-             (<= 0 global-steps) (<= global-steps 1048576))
-      1
-      0))
+    (requires (and (<= -10000 nfa-states) (<= nfa-states 10000) (<= -1000000 input-len) (<= input-len 1000000) (<= -100000000 steps) (<= steps 100000000) (<= -100000000 global-steps) (<= global-steps 100000000)))
+    (ensures (and (or (= result 0) (= result 1)) (or (= result 0) (and (<= 1 nfa-states) (<= nfa-states 128) (<= 0 input-len) (<= input-len 65536) (<= 0 steps) (<= steps 16777472) (<= 0 global-steps) (<= global-steps 1048576))) (or (= result 1) (< nfa-states 1) (> nfa-states 128) (< input-len 0) (> input-len 65536) (< steps 0) (> steps 16777472) (< global-steps 0) (> global-steps 1048576))))
+    (if (and (<= 1 nfa-states) (<= nfa-states 128) (<= 0 input-len) (<= input-len 65536) (<= 0 steps) (<= steps 16777472) (<= 0 global-steps) (<= global-steps 1048576)) 1 0))
 
   ;; V15 CSS gradient guard: kind in {1=linear,2=radial}, stops in 2..8, monotone == 1, deg-ok == 1.
   (def sec-css-gradient-ok ((kind i64) (stops i64) (monotone i64) (deg-ok i64)) -> i64
-    (requires (and (<= -100 kind) (<= kind 100)
-                   (<= -1000 stops) (<= stops 1000)
-                   (<= 0 monotone) (<= monotone 1)
-                   (<= 0 deg-ok) (<= deg-ok 1)))
-    (ensures (and (or (= result 0) (= result 1))
-                  (or (= result 0)
-                      (and (<= 1 kind) (<= kind 2)
-                           (<= 2 stops) (<= stops 8)
-                           (= monotone 1) (= deg-ok 1)))
-                  (or (= result 1)
-                      (< kind 1) (> kind 2)
-                      (< stops 2) (> stops 8)
-                      (not (= monotone 1)) (not (= deg-ok 1)))))
-    (if (and (<= 1 kind) (<= kind 2)
-             (<= 2 stops) (<= stops 8)
-             (= monotone 1) (= deg-ok 1))
-      1
-      0))
+    (requires (and (<= -100 kind) (<= kind 100) (<= -1000 stops) (<= stops 1000) (<= 0 monotone) (<= monotone 1) (<= 0 deg-ok) (<= deg-ok 1)))
+    (ensures (and (or (= result 0) (= result 1)) (or (= result 0) (and (<= 1 kind) (<= kind 2) (<= 2 stops) (<= stops 8) (= monotone 1) (= deg-ok 1))) (or (= result 1) (< kind 1) (> kind 2) (< stops 2) (> stops 8) (not (= monotone 1)) (not (= deg-ok 1)))))
+    (if (and (<= 1 kind) (<= kind 2) (<= 2 stops) (<= stops 8) (= monotone 1) (= deg-ok 1)) 1 0))
 
   ;; V15 CSS box-shadow guard: count 0..4, blur 0..16, spread -64..64, off-abs 0..128, shadowed boxes 0..64.
   (def sec-css-shadow-ok ((cnt i64) (blur i64) (spread i64) (off-abs i64) (box-cnt i64)) -> i64
-    (requires (and (<= -1000 cnt) (<= cnt 1000)
-                   (<= -1000 blur) (<= blur 1000)
-                   (<= -1000 spread) (<= spread 1000)
-                   (<= -1000 off-abs) (<= off-abs 1000)
-                   (<= -1000 box-cnt) (<= box-cnt 1000)))
-    (ensures (and (or (= result 0) (= result 1))
-                  (or (= result 0)
-                      (and (<= 0 cnt) (<= cnt 4)
-                           (<= 0 blur) (<= blur 16)
-                           (<= -64 spread) (<= spread 64)
-                           (<= 0 off-abs) (<= off-abs 128)
-                           (<= 0 box-cnt) (<= box-cnt 64)))
-                  (or (= result 1)
-                      (< cnt 0) (> cnt 4)
-                      (< blur 0) (> blur 16)
-                      (< spread -64) (> spread 64)
-                      (< off-abs 0) (> off-abs 128)
-                      (< box-cnt 0) (> box-cnt 64))))
-    (if (and (<= 0 cnt) (<= cnt 4)
-             (<= 0 blur) (<= blur 16)
-             (<= -64 spread) (<= spread 64)
-             (<= 0 off-abs) (<= off-abs 128)
-             (<= 0 box-cnt) (<= box-cnt 64))
-      1
-      0))
+    (requires (and (<= -1000 cnt) (<= cnt 1000) (<= -1000 blur) (<= blur 1000) (<= -1000 spread) (<= spread 1000) (<= -1000 off-abs) (<= off-abs 1000) (<= -1000 box-cnt) (<= box-cnt 1000)))
+    (ensures (and (or (= result 0) (= result 1)) (or (= result 0) (and (<= 0 cnt) (<= cnt 4) (<= 0 blur) (<= blur 16) (<= -64 spread) (<= spread 64) (<= 0 off-abs) (<= off-abs 128) (<= 0 box-cnt) (<= box-cnt 64))) (or (= result 1) (< cnt 0) (> cnt 4) (< blur 0) (> blur 16) (< spread -64) (> spread 64) (< off-abs 0) (> off-abs 128) (< box-cnt 0) (> box-cnt 64))))
+    (if (and (<= 0 cnt) (<= cnt 4) (<= 0 blur) (<= blur 16) (<= -64 spread) (<= spread 64) (<= 0 off-abs) (<= off-abs 128) (<= 0 box-cnt) (<= box-cnt 64)) 1 0))
 
   ;; V15 CSS ::before/::after generated content guard: depth 0..1, text-len 0..256, safe-flags (no url & non-interactive) == 1, doc count 0..256.
   (def sec-pseudo-content-ok ((depth i64) (text-len i64) (safe-flags i64) (pseudo-cnt i64)) -> i64
-    (requires (and (<= -100 depth) (<= depth 100)
-                   (<= -10000 text-len) (<= text-len 10000)
-                   (<= 0 safe-flags) (<= safe-flags 1)
-                   (<= -10000 pseudo-cnt) (<= pseudo-cnt 10000)))
-    (ensures (and (or (= result 0) (= result 1))
-                  (or (not (= safe-flags 0)) (= result 0))
-                  (or (= result 0)
-                      (and (<= 0 depth) (<= depth 1)
-                           (<= 0 text-len) (<= text-len 256)
-                           (= safe-flags 1)
-                           (<= 0 pseudo-cnt) (<= pseudo-cnt 256)))
-                  (or (= result 1)
-                      (< depth 0) (> depth 1)
-                      (< text-len 0) (> text-len 256)
-                      (not (= safe-flags 1))
-                      (< pseudo-cnt 0) (> pseudo-cnt 256))))
-    (if (and (<= 0 depth) (<= depth 1)
-             (<= 0 text-len) (<= text-len 256)
-             (= safe-flags 1)
-             (<= 0 pseudo-cnt) (<= pseudo-cnt 256))
-      1
-      0))
+    (requires (and (<= -100 depth) (<= depth 100) (<= -10000 text-len) (<= text-len 10000) (<= 0 safe-flags) (<= safe-flags 1) (<= -10000 pseudo-cnt) (<= pseudo-cnt 10000)))
+    (ensures (and (or (= result 0) (= result 1)) (or (not (= safe-flags 0)) (= result 0)) (or (= result 0) (and (<= 0 depth) (<= depth 1) (<= 0 text-len) (<= text-len 256) (= safe-flags 1) (<= 0 pseudo-cnt) (<= pseudo-cnt 256))) (or (= result 1) (< depth 0) (> depth 1) (< text-len 0) (> text-len 256) (not (= safe-flags 1)) (< pseudo-cnt 0) (> pseudo-cnt 256))))
+    (if (and (<= 0 depth) (<= depth 1) (<= 0 text-len) (<= text-len 256) (= safe-flags 1) (<= 0 pseudo-cnt) (<= pseudo-cnt 256)) 1 0))
 
   ;; V15 AlienAudio bounded PCM & power-of-two ring-wrap contract (distinct from V10 sec-audio-pcm-ok):
   ;; rate 8000..96000, channels 1..2, frames 1..3840000 (<= 15.36 MB stereo i16), block-pow2 in {128..2048},
   ;; ring-cap in {128..65536} with ring-cap >= block-pow2, finite == 1.
   (def sec-audio-rt-pcm-ok ((rate i64) (channels i64) (frames i64) (block-pow2 i64) (ring-cap i64) (finite i64)) -> i64
-    (requires (and (<= -1000000 rate) (<= rate 1000000)
-                   (<= -100 channels) (<= channels 100)
-                   (<= -10000000 frames) (<= frames 10000000)
-                   (<= -100000 block-pow2) (<= block-pow2 100000)
-                   (<= -1000000 ring-cap) (<= ring-cap 1000000)
-                   (<= 0 finite) (<= finite 1)))
-    (ensures (and (or (= result 0) (= result 1))
-                  (or (not (= finite 0)) (= result 0))
-                  (or (= result 0)
-                      (and (<= 8000 rate) (<= rate 96000)
-                           (<= 1 channels) (<= channels 2)
-                           (<= 1 frames) (<= frames 3840000)
-                           (or (= block-pow2 128) (= block-pow2 256) (= block-pow2 512)
-                               (= block-pow2 1024) (= block-pow2 2048))
-                           (or (= ring-cap 128) (= ring-cap 256) (= ring-cap 512) (= ring-cap 1024)
-                               (= ring-cap 2048) (= ring-cap 4096) (= ring-cap 8192) (= ring-cap 16384)
-                               (= ring-cap 32768) (= ring-cap 65536))
-                           (<= block-pow2 ring-cap)
-                           (= finite 1)))))
-    (if (and (<= 8000 rate) (<= rate 96000)
-             (<= 1 channels) (<= channels 2)
-             (<= 1 frames) (<= frames 3840000)
-             (or (= block-pow2 128) (= block-pow2 256) (= block-pow2 512)
-                 (= block-pow2 1024) (= block-pow2 2048))
-             (or (= ring-cap 128) (= ring-cap 256) (= ring-cap 512) (= ring-cap 1024)
-                 (= ring-cap 2048) (= ring-cap 4096) (= ring-cap 8192) (= ring-cap 16384)
-                 (= ring-cap 32768) (= ring-cap 65536))
-             (<= block-pow2 ring-cap)
-             (= finite 1))
-      1
-      0))
+    (requires (and (<= -1000000 rate) (<= rate 1000000) (<= -100 channels) (<= channels 100) (<= -10000000 frames) (<= frames 10000000) (<= -100000 block-pow2) (<= block-pow2 100000) (<= -1000000 ring-cap) (<= ring-cap 1000000) (<= 0 finite) (<= finite 1)))
+    (ensures (and (or (= result 0) (= result 1)) (or (not (= finite 0)) (= result 0)) (or (= result 0) (and (<= 8000 rate) (<= rate 96000) (<= 1 channels) (<= channels 2) (<= 1 frames) (<= frames 3840000) (or (= block-pow2 128) (= block-pow2 256) (= block-pow2 512) (= block-pow2 1024) (= block-pow2 2048)) (or (= ring-cap 128) (= ring-cap 256) (= ring-cap 512) (= ring-cap 1024) (= ring-cap 2048) (= ring-cap 4096) (= ring-cap 8192) (= ring-cap 16384) (= ring-cap 32768) (= ring-cap 65536)) (<= block-pow2 ring-cap) (= finite 1)))))
+    (if (and (<= 8000 rate) (<= rate 96000) (<= 1 channels) (<= channels 2) (<= 1 frames) (<= frames 3840000) (or (= block-pow2 128) (= block-pow2 256) (= block-pow2 512) (= block-pow2 1024) (= block-pow2 2048)) (or (= ring-cap 128) (= ring-cap 256) (= ring-cap 512) (= ring-cap 1024) (= ring-cap 2048) (= ring-cap 4096) (= ring-cap 8192) (= ring-cap 16384) (= ring-cap 32768) (= ring-cap 65536)) (<= block-pow2 ring-cap) (= finite 1)) 1 0))
 
   ;; V15 DOM event bubbling & re-entrancy guard: depth 0..32, reentry 0..4, visited-ok == 1, stopped in 0..1.
   (def sec-event-bubble-ok ((depth i64) (reentry i64) (visited-ok i64) (stopped i64)) -> i64
-    (requires (and (<= -1000 depth) (<= depth 1000)
-                   (<= -100 reentry) (<= reentry 100)
-                   (<= 0 visited-ok) (<= visited-ok 1)
-                   (<= -10 stopped) (<= stopped 10)))
-    (ensures (and (or (= result 0) (= result 1))
-                  (or (not (= visited-ok 0)) (= result 0))
-                  (or (= result 0)
-                      (and (<= 0 depth) (<= depth 32)
-                           (<= 0 reentry) (<= reentry 4)
-                           (= visited-ok 1)
-                           (<= 0 stopped) (<= stopped 1)))
-                  (or (= result 1)
-                      (< depth 0) (> depth 32)
-                      (< reentry 0) (> reentry 4)
-                      (not (= visited-ok 1))
-                      (< stopped 0) (> stopped 1))))
-    (if (and (<= 0 depth) (<= depth 32)
-             (<= 0 reentry) (<= reentry 4)
-             (= visited-ok 1)
-             (<= 0 stopped) (<= stopped 1))
-      1
-      0)))
+    (requires (and (<= -1000 depth) (<= depth 1000) (<= -100 reentry) (<= reentry 100) (<= 0 visited-ok) (<= visited-ok 1) (<= -10 stopped) (<= stopped 10)))
+    (ensures (and (or (= result 0) (= result 1)) (or (not (= visited-ok 0)) (= result 0)) (or (= result 0) (and (<= 0 depth) (<= depth 32) (<= 0 reentry) (<= reentry 4) (= visited-ok 1) (<= 0 stopped) (<= stopped 1))) (or (= result 1) (< depth 0) (> depth 32) (< reentry 0) (> reentry 4) (not (= visited-ok 1)) (< stopped 0) (> stopped 1))))
+    (if (and (<= 0 depth) (<= depth 32) (<= 0 reentry) (<= reentry 4) (= visited-ok 1) (<= 0 stopped) (<= stopped 1)) 1 0))
+
+  ;; #66 V16 2D CSS Grid placement & occupancy cap (cols*rows <= 2048 via overflow-safe division, depth <= 4).
+  (def sec-css-grid-v16-ok ((cols i64) (rows i64) (rep-n i64) (cstart i64) (cspan i64)
+                            (rstart i64) (rspan i64) (gap i64) (depth i64)) -> i64
+    (requires (and (<= -1000 cols) (<= cols 1000) (<= -1000 rows) (<= rows 1000) (<= -1000 rep-n) (<= rep-n 1000) (<= -1000 cstart) (<= cstart 1000) (<= -1000 cspan) (<= cspan 1000) (<= -1000 rstart) (<= rstart 1000) (<= -1000 rspan) (<= rspan 1000) (<= -1000 gap) (<= gap 1000) (<= -100 depth) (<= depth 100)))
+    (ensures (and (or (= result 0) (= result 1)) (or (= result 0) (and (<= 1 cols) (<= cols 64) (<= 1 rows) (<= rows 256) (<= rows (/ 2048 cols)) (<= 1 rep-n) (<= rep-n 64) (<= 1 cstart) (<= 1 cspan) (<= cspan 64) (<= (+ cstart cspan) (+ cols 1)) (<= 1 rstart) (<= 1 rspan) (<= rspan 64) (<= (+ rstart rspan) (+ rows 1)) (<= 0 gap) (<= gap 256) (<= 0 depth) (<= depth 4)))))
+    (cond
+      ((or (< cols 1) (> cols 64)) 0)
+      ((and (<= 1 rows) (<= rows 256) (<= rows (/ 2048 cols)) (<= 1 rep-n) (<= rep-n 64) (<= 1 cstart) (<= 1 cspan) (<= cspan 64) (<= (+ cstart cspan) (+ cols 1)) (<= 1 rstart) (<= 1 rspan) (<= rspan 64) (<= (+ rstart rspan) (+ rows 1)) (<= 0 gap) (<= gap 256) (<= 0 depth) (<= depth 4)) 1)
+      (t 0)))
+
+  ;; #67 V16 bounded inner scroll container offsets (<= 64 containers, clamped to [0, max(0, content - client)]).
+  (def sec-scroll-container-ok ((cnt i64) (cw i64) (ch i64) (ctw i64) (cth i64) (sx i64) (sy i64)) -> i64
+    (requires (and (<= -1000 cnt) (<= cnt 1000) (<= -100000 cw) (<= cw 100000) (<= -100000 ch) (<= ch 100000) (<= -100000 ctw) (<= ctw 100000) (<= -100000 cth) (<= cth 100000) (<= -100000 sx) (<= sx 100000) (<= -100000 sy) (<= sy 100000)))
+    (ensures (and (or (= result 0) (= result 1)) (or (= result 0) (and (<= 0 cnt) (<= cnt 64) (<= 0 cw) (<= cw 8192) (<= 0 ch) (<= ch 8192) (<= 0 ctw) (<= ctw 65536) (<= 0 cth) (<= cth 65536) (<= 0 sx) (<= 0 sy) (or (<= ctw cw) (<= sx (- ctw cw))) (or (> ctw cw) (= sx 0)) (or (<= cth ch) (<= sy (- cth ch))) (or (> cth ch) (= sy 0))))))
+    (if (and (<= 0 cnt) (<= cnt 64) (<= 0 cw) (<= cw 8192) (<= 0 ch) (<= ch 8192) (<= 0 ctw) (<= ctw 65536) (<= 0 cth) (<= cth 65536) (<= 0 sx) (<= 0 sy) (or (<= ctw cw) (<= sx (- ctw cw))) (or (> ctw cw) (= sx 0)) (or (<= cth ch) (<= sy (- cth ch))) (or (> cth ch) (= sy 0))) 1 0))
+
+  ;; #68 V16 final composed CSS-space Q16 2D transform guard (|a..d| <= 2^19, |tx,ty| <= 2^35, |a*d - b*c| >= 2^24).
+  (def sec-css-transform-ok ((ops i64) (a i64) (b i64) (c i64) (d i64) (tx i64) (ty i64)) -> i64
+    (requires (and (<= -100 ops) (<= ops 100) (<= -1048576 a) (<= a 1048576) (<= -1048576 b) (<= b 1048576) (<= -1048576 c) (<= c 1048576) (<= -1048576 d) (<= d 1048576) (<= -68719476736 tx) (<= tx 68719476736) (<= -68719476736 ty) (<= ty 68719476736)))
+    (ensures (and (or (= result 0) (= result 1)) (or (= result 0) (and (<= 0 ops) (<= ops 8) (<= -524288 a) (<= a 524288) (<= -524288 b) (<= b 524288) (<= -524288 c) (<= c 524288) (<= -524288 d) (<= d 524288) (<= -34359738368 tx) (<= tx 34359738368) (<= -34359738368 ty) (<= ty 34359738368) (or (>= (- (* a d) (* b c)) 16777216) (<= (- (* a d) (* b c)) -16777216))))))
+    (let ((det (- (* a d) (* b c))))
+      (if (and (<= 0 ops) (<= ops 8) (<= -524288 a) (<= a 524288) (<= -524288 b) (<= b 524288) (<= -524288 c) (<= c 524288) (<= -524288 d) (<= d 524288) (<= -34359738368 tx) (<= tx 34359738368) (<= -34359738368 ty) (<= ty 34359738368) (or (>= det 16777216) (<= det -16777216))) 1 0)))
+
+  ;; #69 V16 isolated offscreen CSS filter bounds (ops <= 4, blur <= 8, gray <= 100, bright/contrast <= 400, layer <= 512K, frame <= 2M).
+  (def sec-css-filter-ok ((ops i64) (blur-r i64) (gray-p i64) (bright-p i64) (cont-p i64) (lpx i64) (fpx i64)) -> i64
+    (requires (and (<= -100 ops) (<= ops 100) (<= -100 blur-r) (<= blur-r 100) (<= -1000 gray-p) (<= gray-p 1000) (<= -1000 bright-p) (<= bright-p 1000) (<= -1000 cont-p) (<= cont-p 1000) (<= -10000000 lpx) (<= lpx 10000000) (<= -10000000 fpx) (<= fpx 10000000)))
+    (ensures (and (or (= result 0) (= result 1)) (or (= result 0) (and (<= 0 ops) (<= ops 4) (<= 0 blur-r) (<= blur-r 8) (<= 0 gray-p) (<= gray-p 100) (<= 0 bright-p) (<= bright-p 400) (<= 0 cont-p) (<= cont-p 400) (<= 0 lpx) (<= lpx 524288) (<= 0 fpx) (<= fpx 2097152)))))
+    (if (and (<= 0 ops) (<= ops 4) (<= 0 blur-r) (<= blur-r 8) (<= 0 gray-p) (<= gray-p 100) (<= 0 bright-p) (<= bright-p 400) (<= 0 cont-p) (<= cont-p 400) (<= 0 lpx) (<= lpx 524288) (<= 0 fpx) (<= fpx 2097152)) 1 0))
+
+  ;; #70 V16 JS live Promise table, microtask wave, combinator & rAF queue bounds.
+  (def sec-js-promise-v16-ok ((live i64) (pend i64) (turn-p i64) (reacts i64) (waves i64) (qlen i64) (arity i64) (raf i64)) -> i64
+    (requires (and (<= -1000 live) (<= live 1000) (<= -1000 pend) (<= pend 1000) (<= -1000 turn-p) (<= turn-p 1000) (<= -1000 reacts) (<= reacts 1000) (<= -1000 waves) (<= waves 1000) (<= -1000 qlen) (<= qlen 1000) (<= -1000 arity) (<= arity 1000) (<= -1000 raf) (<= raf 1000)))
+    (ensures (and (or (= result 0) (= result 1)) (or (= result 0) (and (<= 0 live) (<= live 128) (<= 0 pend) (<= pend 64) (<= pend live) (<= 0 turn-p) (<= turn-p 64) (<= 0 reacts) (<= reacts 16) (<= 0 waves) (<= waves 16) (<= 0 qlen) (<= qlen 64) (<= 0 arity) (<= arity 32) (<= 0 raf) (<= raf 8)))))
+    (if (and (<= 0 live) (<= live 128) (<= 0 pend) (<= pend 64) (<= pend live) (<= 0 turn-p) (<= turn-p 64) (<= 0 reacts) (<= reacts 16) (<= 0 waves) (<= waves 16) (<= 0 qlen) (<= qlen 64) (<= 0 arity) (<= arity 32) (<= 0 raf) (<= raf 8)) 1 0))
+
+  ;; #71 V16 hardened JS JSON parse/stringify bounds (depth <= 32, in/out <= 256 KiB, nodes <= 8192).
+  (def sec-js-json-ok ((depth i64) (in-b i64) (out-b i64) (nodes i64)) -> i64
+    (requires (and (<= -1000 depth) (<= depth 1000) (<= -1000000 in-b) (<= in-b 1000000) (<= -1000000 out-b) (<= out-b 1000000) (<= -100000 nodes) (<= nodes 100000)))
+    (ensures (and (or (= result 0) (= result 1)) (or (= result 0) (and (<= 0 depth) (<= depth 32) (<= 0 in-b) (<= in-b 262144) (<= 0 out-b) (<= out-b 262144) (<= 0 nodes) (<= nodes 8192)))))
+    (if (and (<= 0 depth) (<= depth 32) (<= 0 in-b) (<= in-b 262144) (<= 0 out-b) (<= out-b 262144) (<= 0 nodes) (<= nodes 8192)) 1 0))
+
+  ;; #72 V16 closed 41-tag DOM mutation & conditional URL-scheme contract (parent_depth + 1 + subtree_height <= 64).
+  (def sec-dom-mutate-v16-ok ((tot i64) (pd i64) (sh i64) (muts i64) (tid i64) (attrs i64)
+                              (is-url i64) (sch i64) (is-anc i64)) -> i64
+    (requires (and (<= -10000 tot) (<= tot 10000) (<= -1000 pd) (<= pd 1000) (<= -1000 sh) (<= sh 1000) (<= -1000 muts) (<= muts 1000) (<= -1000 tid) (<= tid 1000) (<= -1000 attrs) (<= attrs 1000) (<= -10 is-url) (<= is-url 10) (<= -100 sch) (<= sch 100) (<= -10 is-anc) (<= is-anc 10)))
+    (ensures (and (or (= result 0) (= result 1)) (or (= result 0) (and (<= 0 tot) (<= tot 4096) (<= 0 pd) (<= pd 64) (<= 0 sh) (<= sh 64) (<= (+ (+ pd 1) sh) 64) (<= 0 muts) (<= muts 256) (<= 1 tid) (<= tid 41) (<= 0 attrs) (<= attrs 32) (or (= is-url 0) (= is-url 1)) (or (and (= is-url 0) (= sch 0)) (and (= is-url 1) (<= 1 sch) (<= sch 4))) (= is-anc 0)))))
+    (if (and (<= 0 tot) (<= tot 4096) (<= 0 pd) (<= pd 64) (<= 0 sh) (<= sh 64) (<= (+ (+ pd 1) sh) 64) (<= 0 muts) (<= muts 256) (<= 1 tid) (<= tid 41) (<= 0 attrs) (<= attrs 32) (or (and (= is-url 0) (= sch 0)) (and (= is-url 1) (<= 1 sch) (<= sch 4))) (= is-anc 0)) 1 0))
+
+  ;; #73 V16 capability-isolated <canvas> 2D pixel/op/path budget & readback taint gate.
+  (def sec-canvas2d-v16-ok ((cnt i64) (w i64) (h i64) (tpx i64) (ops i64) (rpx i64)
+                            (segs i64) (sd i64) (lwq4 i64) (is-rd i64) (taint i64)) -> i64
+    (requires (and (<= -100 cnt) (<= cnt 100) (<= -10000 w) (<= w 10000) (<= -10000 h) (<= h 10000) (<= -10000000 tpx) (<= tpx 10000000) (<= -10000 ops) (<= ops 10000) (<= -10000000 rpx) (<= rpx 10000000) (<= -100000 segs) (<= segs 100000) (<= -100 sd) (<= sd 100) (<= -10000 lwq4) (<= lwq4 10000) (<= 0 is-rd) (<= is-rd 1) (<= 0 taint) (<= taint 1)))
+    (ensures (and (or (= result 0) (= result 1)) (or (not (and (= is-rd 1) (= taint 1))) (= result 0)) (or (= result 0) (and (<= 0 cnt) (<= cnt 8) (<= 1 w) (<= w 1024) (<= 1 h) (<= h 1024) (<= w (/ 262144 h)) (<= 0 tpx) (<= tpx 2097152) (<= 0 ops) (<= ops 1024) (<= 0 rpx) (<= rpx 4194304) (<= 0 segs) (<= segs 4096) (<= 0 sd) (<= sd 16) (<= 8 lwq4) (<= lwq4 1024) (or (= is-rd 0) (= taint 0))))))
+    (cond
+      ((or (< h 1) (> h 1024)) 0)
+      ((and (<= 0 cnt) (<= cnt 8) (<= 1 w) (<= w 1024) (<= w (/ 262144 h)) (<= 0 tpx) (<= tpx 2097152) (<= 0 ops) (<= ops 1024) (<= 0 rpx) (<= rpx 4194304) (<= 0 segs) (<= segs 4096) (<= 0 sd) (<= sd 16) (<= 8 lwq4) (<= lwq4 1024) (or (= is-rd 0) (= taint 0))) 1)
+      (t 0))))

@@ -14,7 +14,7 @@ const MAX_WAV_BYTES = 8 * 1024 * 1024;
 const MAX_AML_BYTES = 2 * 1024 * 1024;
 const AML_MAX_SCROLL = 2400;
 const LIVE_DEBOUNCE_MS = 80;
-const ASSET_VER = "15.0";
+const ASSET_VER = "16.0";
 const WAL_STORAGE_KEY = "alien_browser_adml_wal_v1";
 const WAL_SALT = "ABRWAL11";
 const ZOOM_MIN = 0.75;
@@ -248,9 +248,9 @@ footer { color: ${c.muted}; font-size: 13px; margin-top: 40px; }
 </head>
 <body>
 <main>
-<h1>AlienBrowser V15</h1>
-<p class="lead">OS-integrated browser engine compiled to Sub-700 KiB 3-Tier Lazy WebAssembly (0 imports): cold boot loads only <code>alien_browser_web.wasm</code> (665 KiB gz9, zero JS VM, zero media codecs, zero AML/Omnibox/Reader bloat), loading <code>alien_browser_js.wasm</code>, <code>alien_browser_media.wasm</code>, AlienFS OPFS A/B persistence, and opt-in Reader AI strictly on demand.</p>
-<div style="background:linear-gradient(90deg, #0b5fff, #6d28d9, #1a7f37);color:#ffffff;padding:12px 16px;border-radius:10px;box-shadow:0 4px 12px rgba(0,0,0,0.22);margin:10px 0 14px"><b>CSS V15 Live Gradient + Box-Shadow + Exact Straight-Alpha Compositing</b></div>
+<h1>AlienBrowser V16</h1>
+<p class="lead">OS-integrated browser engine compiled to Sub-512 KiB 3-Tier Lazy WebAssembly (0 imports, universal Safari/Chrome/Firefox): cold boot loads only <code>alien_browser_web.wasm</code> (510 KiB gz9, zero JS VM, zero media codecs, zero PNG/Unicode/AML bloat), loading <code>alien_browser_js.wasm</code>, <code>alien_browser_media.wasm</code>, AlienFS OPFS A/B persistence, and opt-in Reader AI strictly on demand.</p>
+<div style="background:linear-gradient(90deg, #0b5fff, #6d28d9, #1a7f37);color:#ffffff;padding:12px 16px;border-radius:10px;box-shadow:0 4px 12px rgba(0,0,0,0.22);margin:10px 0 14px"><b>CSS V16 Live 2D Grid + Gradients + Box-Shadow + Exact Straight-Alpha Compositing</b></div>
 <form class="search" action="https://lite.duckduckgo.com/lite/">
 <input name="q" id="home-q" placeholder="Search the web (tap to type)">
 <select name="kl" id="home-preset">
@@ -260,22 +260,20 @@ footer { color: ${c.muted}; font-size: 13px; margin-top: 40px; }
 </select>
 <button type="submit">Search</button>
 </form>
-<div class="badges">
-<span style="display:inline-block;background:#1a7f37;color:#ffffff;padding:7px 14px;border-radius:10px;font-weight:bold;font-size:13px">665 KiB Cold Wasm32 &middot; 0 Imports &middot; 611 Lean 4 Proofs &middot; 1,020+ Security Checks &middot; Pike RegExp</span>
-</div>
-<p class="badges">New in V15: Sub-700 KiB Cold Wasm32 &middot; CSS Gradients + box-shadow + ::before/::after + :nth-child &middot; Two-Phase Occlusion Shield &middot; Lazy JS-DOM V15 (Live Realm, fetch(), UTF-8 Pike VM RegExp) &middot; ADMC v2 3-Table Sync &middot; AlienAudio PCM</p>
+<div style="background:#1a7f37;color:#ffffff;padding:7px 14px;border-radius:10px;font-weight:bold;font-size:13px;margin:10px 0 8px">510 KiB Cold Wasm32 &middot; 0 Imports &middot; 683 Lean 4 Proofs &middot; 1,185 Security Checks &middot; 12M Fuzz</div>
+<p class="badges">New in V16: Sub-512 KiB Cold Wasm32 &middot; 2D CSS Grid + Inner Scroll + Sticky + Transforms + Isolated Filters &middot; Async Promise JS-DOM + CAP_CANVAS 2D &middot; Live Web Audio &middot; 3.3x Faster Cold TTFR than Safari/WebKit on Apple Silicon</p>
 <details>
-<summary>AlienOS V15 Architecture (ANET-v2 60-Object Manifest + AOSN1 + AOSD1 + AlienFS OPFS A/B + 611 Lean 4 Proofs + 1,020+ Security Assertions)</summary>
-<p>20 isolated microkernel domains, 60-object / 218-cap ANET-v2 capability manifest, AOSN1 network backend #3 with CSP connect-src + BYOB safe fetch, AOSD1 tab SUB surface confinement, 1,020+ security assertions, 611 public Lean 4.36.0 0-sorry proofs, UTF-8 Pike VM RegExp, AlienFS AOSOPFS1 crash-atomic A/B CRC32C persistence, ADMC v2 3-table sync, AlienAudio PCM contract, and sub-700 KiB 3-tier zero-import lazy Wasm32.</p>
+<summary>AlienOS V16 Architecture (ANET-v2 + AlienFS A/B + 683 Lean 4 Proofs)</summary>
+<p>20 isolated microkernel domains, 60-object / 218-cap ANET-v2 capability manifest, AOSN1 network backend #3 with CSP connect-src + BYOB safe fetch, AOSD1 tab SUB surface confinement, 1,185 security assertions, 683 public (704 total) Lean 4.36.0 0-sorry proofs, 12.0M fuzz trials, UTF-8 Pike VM RegExp, Async JS-DOM + CAP_CANVAS 2D with irreversible cross-origin tainting, AlienFS AOSOPFS1 crash-atomic A/B CRC32C persistence, live Web Audio PCM playback, and sub-512 KiB 3-tier zero-import lazy Wasm32.</p>
 </details>
 <div class="v13-stage">
 <div class="v13-abs">z-index: 5</div>
-<p class="v13-tag"><b>Pure CSS V14 Gauges, Math &amp; Layering</b> (<span class="v13-ul">underlined</span>, <span class="v13-del">deprecated</span>)</p>
-<p>Diet Progress: <progress value="92" max="100"></progress> &nbsp; Shield Health: <meter value="96" min="0" max="100" low="30" high="70" optimum="98"></meter></p>
+<p class="v13-tag"><b>Pure CSS V16 Gauges, Math &amp; Layering</b> (<span class="v13-ul">underlined</span>, <span class="v13-del">deprecated</span>)</p>
+<p>Diet Progress: <progress value="98" max="100"></progress> &nbsp; Shield Health: <meter value="99" min="0" max="100" low="30" high="70" optimum="98"></meter></p>
 <p>Press <code>Tab</code> to cycle focus onto the multi-line <code>&lt;textarea&gt;</code> below and type with zero JS loaded:</p>
-<textarea id="v13-notes" name="notes">AlienBrowser V15 script-free start page (665 KiB cold Wasm32, 0 KB JS/Media Wasm loaded).</textarea>
+<textarea id="v13-notes" name="notes">AlienBrowser V16 script-free start page (510 KiB cold Wasm32, 0 KB JS/Media Wasm loaded).</textarea>
 </div>
-<h2>V15 Demos (Lazy JS &amp; Lazy Media Wasm32)</h2>
+<h2>V16 Demos (Lazy JS &amp; Lazy Media Wasm32)</h2>
 <div class="grid">
 ${link("aml://html-js-demo", "V15 Lazy JS-DOM Demo", "Live Realm, UTF-8 Pike RegExp, fetch(), Promise, Map/Set, insertBefore")}
 ${link("about:pdf", "Zero-Cap PDF Viewer", "Lazy alien_browser_media.wasm PDF viewer")}
@@ -1510,17 +1508,28 @@ async function boot() {
     `./fonts/mono.ttf?v=${ASSET_VER}`,
   ];
   const getBuf = (u) => fetch(u).then((r) => (r.ok ? r.arrayBuffer() : null)).catch(() => null);
-  const [webWasmBuf, ...fontBufs] = await Promise.all([
-    getBuf(`./alien_browser_web.wasm?v=${ASSET_VER}`),
-    ...fontFiles.map(getBuf),
-  ]);
+  const earlyBoot = (typeof window !== "undefined" && window.__alienV16Boot) || null;
   let wasmProfile = "lean-web";
   let wasmModule = null;
   let initialInst = null;
-  const leanCand = await tryCompileAndValidateWebWasm(webWasmBuf, REQUIRED_WEB_EXPORTS);
-  if (leanCand) {
-    wasmModule = leanCand.mod;
-    initialInst = leanCand.inst;
+  // Critical-path V16 boot: overlap streaming Wasm instantiate + primary sans.ttf ONLY before Frame 1;
+  // bold.ttf and mono.ttf warm asynchronously right after First Contentful Paint!
+  const [earlyWasmRes, sansBuf] = await Promise.all([
+    earlyBoot && earlyBoot.wasm ? earlyBoot.wasm : Promise.resolve(null),
+    earlyBoot && earlyBoot.sans ? earlyBoot.sans : getBuf(fontFiles[0]),
+  ]);
+  if (earlyWasmRes && earlyWasmRes.module && earlyWasmRes.instance &&
+      WebAssembly.Module.imports(earlyWasmRes.module).length === 0 &&
+      REQUIRED_WEB_EXPORTS.every((k) => typeof earlyWasmRes.instance.exports[k] === "function")) {
+    wasmModule = earlyWasmRes.module;
+    initialInst = earlyWasmRes.instance;
+  } else {
+    const webWasmBuf = await getBuf(`./alien_browser_web.wasm?v=${ASSET_VER}`);
+    const leanCand = await tryCompileAndValidateWebWasm(webWasmBuf, REQUIRED_WEB_EXPORTS);
+    if (leanCand) {
+      wasmModule = leanCand.mod;
+      initialInst = leanCand.inst;
+    }
   }
   if (!wasmModule) {
     wasmProfile = "full";
@@ -1540,7 +1549,8 @@ async function boot() {
     bootMsg.textContent = "Could not load ./alien_browser_web.wasm or ./alien_browser.wasm";
     return;
   }
-  const fontBytes = fontBufs.map((buf) => (buf ? new Uint8Array(buf) : null));
+  const sansU8 = sansBuf ? new Uint8Array(sansBuf) : null;
+  const fontBytes = [sansU8, null, null];
   let fontsLoaded = 0;
   let mediaWasm = null;
   let mediaPromise = null;
@@ -1685,23 +1695,46 @@ async function boot() {
     return null;
   }
 
-  // Instantiate the module and load the TrueType fonts (glyphs are rasterized lazily on first paint).
+  // Instantiate the module and load critical-path sans.ttf (fallback across slots 0..2 for instant Frame 1);
+  // bold.ttf and mono.ttf load asynchronously right after first paint to achieve full 3-font fidelity.
   async function startWasm() {
     const inst = initialInst || await WebAssembly.instantiate(wasmModule, {});
     initialInst = null;
     const w = new AlienWasm(inst.exports);
     let n = 0;
-    fontBytes.forEach((bytes, slot) => {
-      if (!bytes) return;
+    for (let slot = 0; slot < 3; slot++) {
+      const bytes = fontBytes[slot] || fontBytes[0];
+      if (!bytes) continue;
       const rc = w.withStrings([bytes], ([p, len]) => Number(w.e.browser_load_font(BigInt(slot), p.v, len)));
       if (rc === 0) n++;
-    });
+    }
     fontsLoaded = n;
     w.onFatal = () => scheduleRecycle(true);
     return w;
   }
 
   let W = await startWasm();
+  // Defer non-critical bold.ttf & mono.ttf until after Frame 1 paint (cuts cold font boot ~65%).
+  setTimeout(() => {
+    Promise.all([getBuf(fontFiles[1]), getBuf(fontFiles[2])]).then(([b1, b2]) => {
+      let upgraded = false;
+      if (b1 && !fontBytes[1]) {
+        fontBytes[1] = new Uint8Array(b1);
+        if (W && W.e.browser_load_font) {
+          W.withStrings([fontBytes[1]], ([p, len]) => Number(W.e.browser_load_font(1n, p.v, len)));
+          upgraded = true;
+        }
+      }
+      if (b2 && !fontBytes[2]) {
+        fontBytes[2] = new Uint8Array(b2);
+        if (W && W.e.browser_load_font) {
+          W.withStrings([fontBytes[2]], ([p, len]) => Number(W.e.browser_load_font(2n, p.v, len)));
+          upgraded = true;
+        }
+      }
+      if (upgraded && typeof window !== "undefined") window.__alienV16FidelityTs = performance.now();
+    }).catch(() => {});
+  }, 0);
   let recycling = null;
   let recycledFor = null;
 
@@ -3640,9 +3673,11 @@ async function boot() {
     const channels = Array.from({ length: ch }, () => new Float32Array(frames));
     for (let i = 0; i < frames; i++) {
       for (let c = 0; c < ch; c++) {
-        channels[c][i] = dv.getInt16((i * ch + c) * 2, true) / 32768.0;
+        const v = dv.getInt16((i * ch + c) * 2, true) / 32768.0;
+        channels[c][i] = Number.isFinite(v) ? Math.max(-1.0, Math.min(1.0, v)) : 0.0;
       }
     }
+    if (S.doc !== doc || S.audioGen !== gen) return false;
     S.audio.info = info;
     S.audio.buf = { rate: info.rate, channels, frames };
     S.audio.label = label || "WAV Audio";
@@ -3654,7 +3689,8 @@ async function boot() {
     return true;
   }
 
-  function toggleAudioPlay() {
+  async function toggleAudioPlay(ev) {
+    if (ev && ev.isTrusted === false) return;
     const a = S.audio;
     if (!a.buf) return;
     if (a.playing) {
@@ -3666,8 +3702,16 @@ async function boot() {
       showSubPill("WebAudio unavailable", 1600);
       return;
     }
+    const navAtStart = S.navSeq;
+    const genAtStart = ++S.audioGen;
+    stopAudio();
     if (!a.ctx) a.ctx = new AC();
-    if (a.ctx.state === "suspended") a.ctx.resume().catch(() => {});
+    if (a.ctx.state === "suspended") {
+      try { await a.ctx.resume(); } catch { return; }
+    }
+    // Revalidate (navSeq, audioGen) after async ctx.resume() and immediately stop any prior node before start()!
+    if (S.navSeq !== navAtStart || S.audioGen !== genAtStart || !S.audio.buf || !a.ctx) return;
+    stopAudio();
     const abuf = a.ctx.createBuffer(a.buf.channels.length, a.buf.frames, a.buf.rate);
     for (let c = 0; c < a.buf.channels.length; c++) abuf.copyToChannel(a.buf.channels[c], c);
     const src = a.ctx.createBufferSource();

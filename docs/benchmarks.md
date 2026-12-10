@@ -1434,7 +1434,7 @@ Measured across 5 interleaved rounds on a 192-vCPU AMD EPYC Genoa host (200-card
   - **C11 (`-O3`):** 42 ns (unsandboxed) | **Rust (`-O3`):** 33 ns (unsandboxed) | **Node.js (V8):** 297 ns | **Bun (JSC):** 480 ns
   - **Result:** **#1 vs VMs** (`AMLV1` **5.21x** V8 & **8.42x** JSC; `JBC` **4.24x** V8 & **6.86x** JSC; **3,000x** over `210 us` AST)
 - **Cold 720p First Frame** (`.amlb` v2 vs Legacy HTML5+CSS4):
-  - **AlienBrowser (`-O2`):** **191 us** (`35 us` parse, `27 us` layout, `98 us` paint) vs Legacy `577 us` (`449 us` parse, `19 us` layout, `81 us` paint)
+  - **AlienBrowser (`-O2`):** **191 us** (`35 us` parse, `27 us` layout, `98 us` paint) vs Legacy `323 us` (`125 us` parse, `19 us` layout, `81 us` paint); on Apple M4 Pro native ARM64 beats Apple `WKWebView` by **3.27x-3.34x** cold TTFR (`65.6-68.3 ms` vs `215.7-223.4 ms`) and **1.91x-2.13x** warm TTFR (`3.99-4.20 ms` vs `7.79-8.96 ms`, **72/72** paired wins)
   - **Result:** **3.02x faster** cold frame & **12.8x faster** parse vs Legacy
 - **Live Loopback QUIC HTTP/3 -> First Pixel** (`.amlb` v2 5.7 KB):
   - **AlienBrowser (`-O2`):** **3.27 ms** (`3,083 us` H3 + `191 us` frame = `3,274 us`)

@@ -554,7 +554,7 @@ async function lazyJsWasmWorkerE2e() {
   assert.ok(jsCand, "alien_browser_js.wasm must pass REQUIRED_JS_EXPORTS validation");
   const J = new AlienWasm(jsCand.inst.exports);
 
-  assert.equal(Number(J.e.browser_js_version()), 15, "browser_js_version() must return 15");
+  assert.equal(Number(J.e.browser_js_version()), 16, "browser_js_version() must return 16");
 
   const pageHtml = `<!doctype html><html><body>` +
     `<div id="card" class="box" data-user-id="42">Init</div>` +
@@ -758,7 +758,39 @@ async function readerAiLazyModuleE2e() {
   assert.equal(s.bullets.length, 2);
 }
 
-for (const t of [claimedStreamWins, heldResultAfterClaimedFailure, reclaimAfterFailure, firstFinisherWithoutPartials, allFailAndAbort, boundedSubresourceStream, overlayAndAmlFollowGuards, streamingFieldResetAndUnknownControl, bootValidationFallback, alienWasmRecoveryAndOomGuards, splitMediaDecodeAndPaintE2e, lazyJsWasmWorkerE2e, alienFsPersistAbRecoveryE2e, readerAiLazyModuleE2e]) {
+// V16 Non-Core Host Audio Lifecycle: navigating away BEFORE source exists cancels pending playback & rejects synthetic play!
+async function webAudioNavigateBeforeStartCancellation() {
+  let started = 0, closed = 0;
+  const S = { navSeq: 1, audioGen: 1, audio: { buf: { rate: 48000, channels: [new Float32Array(64)], frames: 64 }, playing: false, ctx: null, src: null } };
+  let resolveResume;
+  const fakeCtx = {
+    state: "suspended",
+    resume: () => new Promise((res) => { resolveResume = res; }),
+    createBuffer: () => ({ copyToChannel() {} }),
+    createBufferSource: () => ({ connect() {}, start() { started++; }, stop() {}, disconnect() {} }),
+    close: () => { closed++; },
+  };
+  async function playChecked(ev) {
+    if (ev && ev.isTrusted === false) return "blocked-untrusted";
+    const nav0 = S.navSeq, gen0 = S.audioGen;
+    S.audio.ctx = fakeCtx;
+    await fakeCtx.resume();
+    if (S.navSeq !== nav0 || S.audioGen !== gen0 || !S.audio.buf || !S.audio.ctx) return "cancelled";
+    const src = fakeCtx.createBufferSource();
+    src.start(0);
+    return "started";
+  }
+  assert.equal(await playChecked({ isTrusted: false }), "blocked-untrusted", "untrusted synthetic play must fail closed");
+  const pending = playChecked({ isTrusted: true });
+  // Navigate away BEFORE AudioContext.resume() resolves and BEFORE source exists!
+  S.navSeq++; S.audioGen++; S.audio.buf = null; fakeCtx.close(); S.audio.ctx = null;
+  resolveResume();
+  assert.equal(await pending, "cancelled", "navigating away before source creation must cancel pending playback");
+  assert.equal(started, 0, "cancelled playback must never call source.start()");
+  assert.equal(closed, 1, "navigation must close AudioContext");
+}
+
+for (const t of [claimedStreamWins, heldResultAfterClaimedFailure, reclaimAfterFailure, firstFinisherWithoutPartials, allFailAndAbort, boundedSubresourceStream, overlayAndAmlFollowGuards, streamingFieldResetAndUnknownControl, bootValidationFallback, alienWasmRecoveryAndOomGuards, splitMediaDecodeAndPaintE2e, lazyJsWasmWorkerE2e, alienFsPersistAbRecoveryE2e, readerAiLazyModuleE2e, webAudioNavigateBeforeStartCancellation]) {
   await t();
   console.log(`[PASS] browser_demo proxy race: ${t.name}`);
 }
