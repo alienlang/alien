@@ -684,6 +684,75 @@
          (tw0 (tcp/os-net-tcp-tw-table-new 16)))
     (diff-harness-loop 0 1024 424242 c0 tw0 lip pip t)))
 
+;; Group 7: TCP RFC 9293/5961 window-straddle, stale DATA+FIN, FIN window bound, RTO-over-ZWP & post-FIN OOO cleanup.
+(def- test-protocol-regressions () -> bool !io
+  (let* ((ok t)
+         ;; P1: RFC 9293 Table 5 straddling segment (seg_seq < rcv_nxt && last >= edge), incl. 32-bit wraparound.
+         (ok (chk (and (ta/os-net-tcp-seq-in-wnd 90 30 100 10)
+                       (ta/os-net-tcp-seq-in-wnd 4294967288 20 4294967292 8)
+                       (not (ta/os-net-tcp-seq-in-wnd 80 10 100 10))
+                       (not (ta/os-net-tcp-seq-in-wnd 110 10 100 10))
+                       (not (ta/os-net-tcp-seq-in-wnd 90 2147483648 100 10)))
+                  "P1: os-net-tcp-seq-in-wnd accepts window-straddling segments (incl. u32 wrap) & rejects OOB/huge" ok))
+         ;; P2: Stale retransmitted DATA + fresh FIN in FIN_WAIT_1/FIN_WAIT_2 does not trigger spurious RST abort.
+         (p2 (open-to-est nil 4294967290 4294967292 8192 1460))
+         (d2 (tcp/os-net-tcp-on-segment (car p2) (cdr p2)
+                                        (mk-seg 4294967293 4294967291 (tcp/TCP-FLAG-ACK) 8192 -1 "ABCDEF")
+                                        1005 0 100))
+         ;; rcv_nxt wrapped to 3; local close -> FIN_WAIT_1 (snd_nxt = 4294967292); peer acks FIN -> FIN_WAIT_2.
+         (cl2 (tcp/os-net-tcp-local-close (tcp/tcpstepout-conn d2) (tcp/tcpstepout-tw-table d2) 1010))
+         (fw2 (tcp/os-net-tcp-on-segment (tcp/tcpstepout-conn cl2) (tcp/tcpstepout-tw-table cl2)
+                                         (mk-seg 3 4294967292 (tcp/TCP-FLAG-ACK) 8192 -1 "")
+                                         1015 0 100))
+         ;; Retransmitted "ABCDEF" (seq 4294967293..2) + fresh FIN at seq 3: 0 unread payload bytes -> TIME_WAIT!
+         (fin2 (tcp/os-net-tcp-on-segment (tcp/tcpstepout-conn fw2) (tcp/tcpstepout-tw-table fw2)
+                                          (mk-seg 4294967293 4294967292 (fxor (tcp/TCP-FLAG-FIN) (tcp/TCP-FLAG-ACK)) 8192 -1 "ABCDEF")
+                                          1020 0 100))
+         ;; Unread byte ("ABCDEFX", 1 new byte at seq 3) in FIN_WAIT_2 STILL triggers deterministic RST+discard!
+         (rst2 (tcp/os-net-tcp-on-segment (tcp/tcpstepout-conn fw2) (tcp/tcpstepout-tw-table fw2)
+                                          (mk-seg 4294967293 4294967292 (fxor (tcp/TCP-FLAG-FIN) (tcp/TCP-FLAG-ACK)) 8192 -1 "ABCDEFX")
+                                          1020 0 100))
+         (ok (chk (and (fx= (tcp/tcpconn-state (tcp/tcpstepout-conn fw2)) (ta/TCP-FIN-WAIT-2))
+                       (equal (tcp/tcpstepout-err-code fin2) "")
+                       (fx= (tcp/tcpconn-state (tcp/tcpstepout-conn fin2)) (ta/TCP-CLOSED))
+                       (fx= (tcp/os-net-tcp-tw-active-count (tcp/tcpstepout-tw-table fin2)) 1)
+                       (equal (tcp/tcpstepout-err-code rst2) "ERR_NET_RESET"))
+                  "P2: retransmitted DATA+FIN with 0 unread bytes in FIN_WAIT_2 enters TIME_WAIT; unread byte RSTs" ok))
+         ;; P3: Queued FIN is held while data_in_flight == snd_wnd, then sent once peer ACKs/opens window.
+         (p3 (open-to-est nil 1000 2000 4 1460))
+         (s3 (tcp/os-net-tcp-app-send (car p3) (cdr p3) "ABCD" 1 1010))
+         (cl3 (tcp/os-net-tcp-local-close (tcp/tcpstepout-conn s3) (tcp/tcpstepout-tw-table s3) 1015))
+         (ack3 (tcp/os-net-tcp-on-segment (tcp/tcpstepout-conn cl3) (tcp/tcpstepout-tw-table cl3)
+                                          (mk-seg 2001 1005 (tcp/TCP-FLAG-ACK) 4 -1 "") 1020 0 100))
+         (ok (chk (and (not (tcp/tcpconn-fin-sent (tcp/tcpstepout-conn cl3)))
+                       (fx= (count-emits (tcp/tcpstepout-cmds cl3) 0) 0)
+                       (tcp/tcpconn-fin-sent (tcp/tcpstepout-conn ack3))
+                       (fx= (count-emits (tcp/tcpstepout-cmds ack3) 0) 1))
+                  "P3: queued FIN respects snd_wnd when data_in_flight == snd_wnd and sends once window opens" ok))
+         ;; P4: RTO takes precedence over ZWP when data_in_flight > 0 and peer shrinks snd_wnd to 0.
+         (p4 (open-to-est nil 3000 4000 4 1460))
+         (s4a (tcp/os-net-tcp-app-send (car p4) (cdr p4) "ABCD" 1 1010))
+         (s4b (tcp/os-net-tcp-app-send (tcp/tcpstepout-conn s4a) (tcp/tcpstepout-tw-table s4a) "EF" 2 1012))
+         (z4 (tcp/os-net-tcp-on-segment (tcp/tcpstepout-conn s4b) (tcp/tcpstepout-tw-table s4b)
+                                        (mk-seg 4001 3001 (tcp/TCP-FLAG-ACK) 0 -1 "") 1015 0 100))
+         (to4 (tcp/os-net-tcp-on-timeout (tcp/tcpstepout-conn z4) (tcp/tcpstepout-tw-table z4) 3000 0 100))
+         (ok (chk (and (fx= (tcp/tcpconn-retx-count (tcp/tcpstepout-conn to4)) 1)
+                       (fx= (tcp/tcpconn-zwp-count (tcp/tcpstepout-conn to4)) 0)
+                       (equal (emit-payload (car (tcp/tcpstepout-cmds to4))) "ABCD"))
+                  "P4: RTO retransmits in-flight data before ZWP when snd_wnd shrinks to 0 with unsent tail" ok))
+         ;; P5: Accepting in-sequence FIN clears stale post-FIN OOO segments and releases their rx_credit_used.
+         (p5 (open-to-est nil 5000 6000 8192 1460))
+         (o5 (tcp/os-net-tcp-on-segment (car p5) (cdr p5)
+                                        (mk-seg 6010 5001 (tcp/TCP-FLAG-ACK) 8192 -1 "JUNK") 1010 0 100))
+         (f5 (tcp/os-net-tcp-on-segment (tcp/tcpstepout-conn o5) (tcp/tcpstepout-tw-table o5)
+                                        (mk-seg 6001 5001 (fxor (tcp/TCP-FLAG-FIN) (tcp/TCP-FLAG-ACK)) 8192 -1 "")
+                                        1015 0 100))
+         (ok (chk (and (fx= (tcp/tcpconn-rx-credit-used (tcp/tcpstepout-conn o5)) 4)
+                       (null (tcp/tcpconn-ooo-segs (tcp/tcpstepout-conn f5)))
+                       (fx= (tcp/tcpconn-rx-credit-used (tcp/tcpstepout-conn f5)) 0))
+                  "P5: in-sequence FIN drops stale post-FIN OOO segments and releases their rx_credit_used" ok)))
+    ok))
+
 ;; CLI entry point running all AlienNet v2 native TCP & v2 entropy tests.
 (def xa-cli-main () -> i64 !io
   (let* ((ok t)
@@ -692,10 +761,11 @@
          (ok (and (test-tls-fin-rst-ooo-tw) ok))
          (ok (and (test-wire-entropy-l2l3-http) ok))
          (ok (and (test-review-regressions) ok))
-         (ok (and (test-differential-harness) ok)))
+         (ok (and (test-differential-harness) ok))
+         (ok (and (test-protocol-regressions) ok)))
     (if ok
       (progn
-        (print "[PASS] run_os_net_tcp_test: all AlienNet v2 native TCP & entropy tests passed (6 groups, 1024 diff iters)")
+        (print "[PASS] run_os_net_tcp_test: all AlienNet v2 native TCP & entropy tests passed (7 groups, 1024 diff iters)")
         0)
       (progn
         (print-err "[FAIL] run_os_net_tcp_test: one or more tests failed")
