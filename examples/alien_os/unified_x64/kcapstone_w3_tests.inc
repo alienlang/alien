@@ -1288,6 +1288,7 @@ static _Noreturn void w3_bench_b3(void) {
     test_stop_smp_timer();
     print("CAP_TSC_SKEW max_us=");
     num(g_max_vcpu_tsc_skew_us);
+    kv("rtt_us", g_max_vcpu_tsc_rtt_us);
     print("\n");
     print("CAP_B3_GUEST pf_vec=");
     num(pf_vec);
@@ -1296,6 +1297,260 @@ static _Noreturn void w3_bench_b3(void) {
     kv("g1", ap1_gen);
     kv("g2", ap2_gen);
     print("\n");
+    poweroff(0);
+}
+
+/* ---- Mode 2107: CAP-B4 True Ring-3 SYS_KEYSTORE_OP Round-Trip Micro-Benchmark (4-vCPU KVM) ----
+ * Strictly compiled under -DCAPSTONE_W1_TESTS (0 bytes in release unified.elf).
+ * Executes real Ring-3 (CPL=3) SYSCALL + pinned copyout loops for:
+ *   1) KS_OP_COUNTER_READ (DOM_INIT, 8 B copyout, 3 warmup + 15 timed ops)
+ *   2) KS_OP_AOSK_SEAL_BLOCK (DOM_FILES, 4056 B copyin + bitsliced CT AES-256-GCM-SIV + 4096 B copyout, 3+15 ops)
+ * Bracketed in Ring 3 with serialized lfence; rdtsc; lfence and fail-closed return & payload checks on every call. */
+struct r3_ks_bench_ctl {
+    u64 ks_cap;     /* +0  */
+    u64 op;         /* +8  */
+    u64 buf_va;     /* +16 */
+    u64 buf_len;    /* +24 */
+    u64 warmup;     /* +32 */
+    u64 iters;      /* +40 */
+    u64 mode;       /* +48: 0 = COUNTER_READ, 1 = SEAL_BLOCK */
+    u64 tx_token;   /* +56 */
+    u64 expect_svn; /* +64 */
+    u64 sum_cycles; /* +72 (out) */
+    u64 fail_code;  /* +80 (out) */
+    u64 iters_done; /* +88 (out) */
+};
+
+extern const u8 r3_ks_bench_start[];
+extern const u8 r3_ks_bench_end[];
+__asm__(
+    ".section .rodata\n"
+    ".balign 16\n"
+    "r3_ks_bench_start:\n"
+    "  movq %rdi, %rbx\n"          /* rbx = ctl */
+    "  movq 16(%rbx), %rbp\n"      /* rbp = buf_va */
+    "  xorl %r12d, %r12d\n"        /* r12 = i = 0 */
+    "  movq 32(%rbx), %r13\n"
+    "  addq 40(%rbx), %r13\n"      /* r13 = warmup + iters */
+    "  xorl %r14d, %r14d\n"        /* r14 = sum_cycles */
+    "1:\n"
+    "  cmpq %r13, %r12\n"
+    "  jae 5f\n"
+    "  cmpq $0, 48(%rbx)\n"        /* mode == 0 (COUNTER_READ) ? */
+    "  jne 2f\n"
+    "  movq $0, 0(%rbp)\n"         /* zero dst qword before copyout */
+    "  jmp 3f\n"
+    "2:\n"                         /* mode == 1 (SEAL_BLOCK): populate 24 B header */
+    "  movq 56(%rbx), %rax\n"
+    "  movq %rax, 0(%rbp)\n"       /* +0: tx_token */
+    "  movl %r12d, 8(%rbp)\n"      /* +8: block_seq = i */
+    "  movl $0, 12(%rbp)\n"        /* +12: flags=0, reserved=0 */
+    "  movl $4032, 16(%rbp)\n"     /* +16: payload_len = 4032 */
+    "  movl $0, 20(%rbp)\n"        /* +20: reserved2 = 0 */
+    "3:\n"
+    "  movq 0(%rbx), %rdi\n"       /* ks_cap */
+    "  movq 8(%rbx), %rsi\n"       /* op */
+    "  xorl %r10d, %r10d\n"        /* arg2 = 0 */
+    "  movq %rbp, %r8\n"           /* buf_va */
+    "  movq 24(%rbx), %r9\n"       /* buf_len */
+    "  lfence\n"
+    "  rdtsc\n"
+    "  shlq $32, %rdx\n"
+    "  orq %rdx, %rax\n"
+    "  movq %rax, %r15\n"          /* r15 = t0 */
+    "  lfence\n"
+    "  xorl %edx, %edx\n"          /* arg1 = 0 */
+    "  movl $27, %eax\n"           /* SYS_KEYSTORE_OP */
+    "  syscall\n"
+    "  movq %rax, %rcx\n"          /* save rc */
+    "  movq %rdx, %r11\n"          /* save outcome */
+    "  lfence\n"
+    "  rdtsc\n"
+    "  shlq $32, %rdx\n"
+    "  orq %rdx, %rax\n"
+    "  lfence\n"
+    "  subq %r15, %rax\n"          /* rax = delta_cycles */
+    "  testq %rcx, %rcx\n"         /* fail closed on rc != 0 */
+    "  jnz 6f\n"
+    "  testq %r11, %r11\n"         /* fail closed on outcome != BOOT_OK (0) */
+    "  jnz 7f\n"
+    "  cmpq $0, 48(%rbx)\n"
+    "  jne 4f\n"
+    "  movq 0(%rbp), %rcx\n"
+    "  cmpq 64(%rbx), %rcx\n"      /* verify copied-out effective_svn */
+    "  jne 8f\n"
+    "  jmp 9f\n"
+    "4:\n"
+    "  movabsq $0x314b4c424b534f41, %rcx\n" /* "AOSKBLK1" LE */
+    "  cmpq %rcx, 0(%rbp)\n"
+    "  jne 8f\n"
+    "  cmpl %r12d, 32(%rbp)\n"     /* verify copied-out block_seq == i */
+    "  jne 8f\n"
+    "9:\n"
+    "  cmpq 32(%rbx), %r12\n"      /* i >= warmup? */
+    "  jb 10f\n"
+    "  addq %rax, %r14\n"
+    "  incq 88(%rbx)\n"
+    "10:\n"
+    "  incq %r12\n"
+    "  jmp 1b\n"
+    "5:\n"
+    "  movq %r14, 72(%rbx)\n"
+    "  movq $0, 80(%rbx)\n"
+    "  xorl %edi, %edi\n"
+    "  movl $16, %eax\n"           /* SYS_EXIT(0) */
+    "  syscall\n"
+    "  ud2\n"
+    "6:\n"
+    "  movq $1, 80(%rbx)\n"
+    "  jmp 11f\n"
+    "7:\n"
+    "  movq $2, 80(%rbx)\n"
+    "  jmp 11f\n"
+    "8:\n"
+    "  movq $3, 80(%rbx)\n"
+    "11:\n"
+    "  movq $1, %rdi\n"
+    "  movl $16, %eax\n"           /* SYS_EXIT(1) */
+    "  syscall\n"
+    "  ud2\n"
+    "r3_ks_bench_end:\n"
+    ".previous\n"
+);
+
+static void w3_run_r3_ks_stub(unsigned slot, struct r3_ks_bench_ctl *ctl_inout) {
+    u64 code_va = U_HEAP + 0x20000ull;
+    u64 ctl_va = U_HEAP;
+    u64 buf_va = U_HEAP + PG;
+    u64 code_len = (u64)(r3_ks_bench_end - r3_ks_bench_start);
+    if (code_len == 0 || code_len > PG) test_fail("b4_r3_codelen", (i64)code_len);
+    if (dom_map_fresh(slot, code_va, 2) != 0) test_fail("b4_r3_map_code", -1); /* strict W^X RX */
+    if (dom_map_fresh(slot, ctl_va, 1) != 0) test_fail("b4_r3_map_ctl", -1);
+    if (dom_map_fresh(slot, buf_va, 1) != 0) test_fail("b4_r3_map_buf", -1);
+    i64 pa_code = upt_lookup(dom_pt(slot), PG, (i64)code_va, 0);
+    i64 pa_ctl = upt_lookup(dom_pt(slot), PG, (i64)ctl_va, 1);
+    if (pa_code < 0 || pa_ctl < 0) test_fail("b4_r3_pa", -1);
+    memcpy(pa_ptr((u64)pa_code), r3_ks_bench_start, (size_t)code_len);
+    ctl_inout->buf_va = buf_va;
+    ctl_inout->sum_cycles = 0;
+    ctl_inout->fail_code = 99;
+    ctl_inout->iters_done = 0;
+    memcpy(pa_ptr((u64)pa_ctl), ctl_inout, sizeof *ctl_inout);
+
+    {
+        u64 srf = spin_lock_irqsave(&sched_lock);
+        u64 *ctx = (u64 *)(st + ST_DOM(slot) + D_CTX);
+        ctx[F_RIP] = code_va;
+        ctx[F_RDI] = ctl_va;
+        ctx[F_RSP] = U_STACK_TOP;
+        __atomic_store_n((u32 *)(st + ST_DOM(slot) + D_STATE), DS_RUNNABLE, __ATOMIC_SEQ_CST);
+        spin_unlock_irqrestore(&sched_lock, srf);
+        for (unsigned k = 1; k < ncpu; ++k) kick_cpu(k);
+    }
+
+    /* Wait until Ring-3 invokes SYS_EXIT -> DS_DYING, then read ctl BEFORE reaping frees pa_ctl. */
+    u64 t0 = rdtsc(), lim = 5000ull * tsc_khz;
+    while (__atomic_load_n((u32 *)(st + ST_DOM(slot) + D_STATE), __ATOMIC_ACQUIRE) != DS_DYING) {
+        if (rdtsc() - t0 > lim) test_fail("b4_r3_timeout", (i64)ctl_inout->mode);
+        __asm__ volatile("sti; pause; cli" ::: "memory");
+    }
+    memcpy(ctl_inout, pa_ptr((u64)pa_ctl), sizeof *ctl_inout);
+    while (doms[slot].used) {
+        if (!capstone_reaper_step()) __asm__ volatile("sti; pause; cli" ::: "memory");
+        if (rdtsc() - t0 > lim) test_fail("b4_r3_reap_timeout", (i64)ctl_inout->mode);
+    }
+    if (ctl_inout->fail_code != 0 || ctl_inout->iters_done != ctl_inout->iters || ctl_inout->sum_cycles == 0)
+        test_fail("b4_r3_exec", (i64)ctl_inout->fail_code);
+}
+
+static _Noreturn void w3_bench_b4_ring3(void) {
+    const struct boot_info_cap *bi = (const struct boot_info_cap *)(uintptr_t)G_BOOT_INFO;
+    if (!(bi->flags & G_BOOT_INFO_FLAG_TPM)) test_fail("b4_r3_no_tpm", -1);
+
+    test_start_smp_timer();
+
+    /* 1. Spawn parked init (dom 2), blk_drv (marked ready so files dep check passes), and files (dom 3). */
+    unsigned init_s = w1_spawn_parked(DOM_INIT, -1);
+    u64 init_gen = doms[init_s].dom_gen;
+    u64 root_cap = (1ull << 32) | 0ull;
+
+    unsigned blk_s = w1_spawn_parked(DOM_BLK_DRV, (int)init_s);
+    __atomic_store_n(&doms[blk_s].svc_ready, 1u, __ATOMIC_SEQ_CST);
+    doms[blk_s].ready_ver = 1ull;
+
+    unsigned files_s = w1_spawn_parked(DOM_FILES, (int)init_s);
+    u64 files_gen = doms[files_s].dom_gen;
+
+    /* Mint files_cap + GENESIS + RESERVE(block_count=18) for DOM_FILES before init runs & exits. */
+    u8 mint_buf[32];
+    memset(mint_buf, 0, sizeof mint_buf);
+    p32(mint_buf, 0, DOM_FILES);
+    p32(mint_buf, 4, KS_OP_MASK_R3);
+    p32(mint_buf, 8, 0u);
+    p32(mint_buf, 12, 0u);
+    memcpy(mint_buf + 16, "AOSKREGION3", 11);
+    mint_buf[31] = 1u;
+    u64 rdx = 0;
+    if (kkeystore_syscall(ST_ND, DOM_INIT, init_gen, root_cap, KS_OP_CAP_MINT, 0, 0, (u64)mint_buf, 32, &rdx) != 0)
+        test_fail("b4_r3_mint", (i64)rdx);
+    u64 files_cap = g64(mint_buf, 0);
+
+    u8 rec[56];
+    memset(rec, 0, sizeof rec);
+    if (kkeystore_syscall(ST_ND, DOM_FILES, files_gen, files_cap, KS_OP_AOSK_RECONCILE, 0, 0, (u64)rec, 56, &rdx) != 0)
+        test_fail("b4_r3_reconcile", (i64)rdx);
+    u64 cur_gen = g64(rec, 0);
+    if (rec[52] == 0u) {
+        u8 gen_out[48];
+        if (kkeystore_syscall(ST_ND, DOM_FILES, files_gen, files_cap, KS_OP_AOSK_GENESIS, 0, 0, (u64)gen_out, 48, &rdx) != 0)
+            test_fail("b4_r3_genesis", (i64)rdx);
+        cur_gen = g64(gen_out, 0);
+    }
+    u8 res_buf[24];
+    memset(res_buf, 0, sizeof res_buf);
+    p64(res_buf, 0, cur_gen + 1ull);
+    p32(res_buf, 8, 18u); /* 3 warmup + 15 timed KS_OP_AOSK_SEAL_BLOCK calls */
+    p32(res_buf, 12, 0u);
+    if (kkeystore_syscall(ST_ND, DOM_FILES, files_gen, files_cap, KS_OP_AOSK_RESERVE, 0, 0, (u64)res_buf, 24, &rdx) != 0)
+        test_fail("b4_r3_reserve", (i64)rdx);
+    u64 tx_tok = g64(res_buf, 0);
+
+    /* Phase 1: Real Ring-3 SYS_KEYSTORE_OP(KS_OP_AOSK_SEAL_BLOCK) in DOM_FILES (3 warmup + 15 timed)
+     * while parent DOM_INIT is still live so files_cap ancestry is valid. */
+    struct r3_ks_bench_ctl ctl2;
+    memset(&ctl2, 0, sizeof ctl2);
+    ctl2.ks_cap = files_cap;
+    ctl2.op = KS_OP_AOSK_SEAL_BLOCK;
+    ctl2.buf_len = 4096u;
+    ctl2.warmup = 3u;
+    ctl2.iters = 15u;
+    ctl2.mode = 1u;
+    ctl2.tx_token = tx_tok;
+    w3_run_r3_ks_stub(files_s, &ctl2);
+
+    /* Phase 2: Real Ring-3 SYS_KEYSTORE_OP(KS_OP_COUNTER_READ) in DOM_INIT (3 warmup + 15 timed). */
+    struct r3_ks_bench_ctl ctl1;
+    memset(&ctl1, 0, sizeof ctl1);
+    ctl1.ks_cap = root_cap;
+    ctl1.op = KS_OP_COUNTER_READ;
+    ctl1.buf_len = 8u;
+    ctl1.warmup = 3u;
+    ctl1.iters = 15u;
+    ctl1.mode = 0u;
+    ctl1.expect_svn = g_tpm_effective_svn;
+    w3_run_r3_ks_stub(init_s, &ctl1);
+
+    test_stop_smp_timer();
+    print("CAP_TSC_SKEW max_us=");
+    num(g_max_vcpu_tsc_skew_us);
+    kv("rtt_us", g_max_vcpu_tsc_rtt_us);
+    print("\n");
+    print("CAP_B4_RING3_CYCLES ctr_read=");
+    num(ctl1.sum_cycles / 15ull);
+    print(" seal_4k=");
+    num(ctl2.sum_cycles / 15ull);
+    print("\n");
+    print("CAPSTONE_V21_TEST PASS cap_b4_ring3_bench\n");
     poweroff(0);
 }
 
@@ -1309,5 +1564,6 @@ static _Noreturn void capstone_run_w3_test(u64 mode) {
     if (mode == 184) w3_test_neg8_nic();
     if (mode == 191) w3_test_neg9_smp();
     if (mode == 192) w3_bench_b3();
+    if (mode == 2107) w3_bench_b4_ring3();
     test_fail("unknown_w3_mode", (i64)mode);
 }

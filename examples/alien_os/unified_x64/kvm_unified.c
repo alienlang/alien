@@ -108,6 +108,7 @@ typedef struct {
     uint64_t sectors;
     pthread_cond_t cond;
     BlkReq handoff;
+    uint8_t inline_read_buf[G_DMA_STAGE_LEN];
 } Blk;
 typedef struct {
     Vdev dev;
@@ -241,6 +242,7 @@ static uint64_t capstone_test_id(const char *name) {
     if (!strcmp(name, "v21_w2_104")) return 2104;
     if (!strcmp(name, "v21_w2_105")) return 2105;
     if (!strcmp(name, "v21_pq_reject")) return 2106;
+    if (!strcmp(name, "v21_b4_ring3")) return 2107;
     if (!strcmp(name, "neg1")) return 101;
     if (!strcmp(name, "neg2")) return 102;
     if (!strcmp(name, "neg3")) return 103;
@@ -636,7 +638,7 @@ static void blk_reset(Vdev *v) {
     }
 }
 
-static int blk_pop_req_locked(Blk *b, Vq *q, int head, BlkReq *r) {
+static int blk_pop_req_locked(Blk *b, Vq *q, int head, BlkReq *r, int allow_inline_read) {
     memset(r, 0, offsetof(BlkReq, stack_buf));
     r->head = head;
     uint16_t next;
@@ -660,7 +662,13 @@ static int blk_pop_req_locked(Blk *b, Vq *q, int head, BlkReq *r) {
                 return -1;
             r->total += r->len[k];
         }
-        r->buf = r->total <= sizeof r->stack_buf ? r->stack_buf : malloc((size_t)r->total);
+        if (r->total <= sizeof r->stack_buf) {
+            r->buf = r->stack_buf;
+        } else if (allow_inline_read && r->type == 0 && r->total <= sizeof b->inline_read_buf) {
+            r->buf = b->inline_read_buf;
+        } else {
+            r->buf = malloc((size_t)r->total);
+        }
         if (!r->buf) return -1;
         if (r->type == 1) {
             uint64_t pos = 0;
@@ -754,11 +762,11 @@ static void blk_exec_one_locked(BlkReq *req) {
             vd_fault(&blk.dev, "block completion out of DMA aperture");
         }
     }
-    if (req->buf && req->buf != req->stack_buf) free(req->buf);
+    if (req->buf && req->buf != req->stack_buf && req->buf != blk.inline_read_buf) free(req->buf);
 }
 
-/* True when the next queued block request is a small (<= 32 KiB) non-flush READ/WRITE safe to run inline
- * without blocking a vCPU in fdatasync or huge host I/O, and no async worker or handoff is pending. */
+/* True when the next queued block request is a non-flush READ (<= 256 KiB) or small WRITE (<= 32 KiB)
+ * safe to run inline without blocking a vCPU in fdatasync, and no async worker or handoff is pending. */
 static int blk_peek_inline_ok(Blk *b, const Vq *q) {
     if (!blk_inline_enabled() || b->dev.active_workers != 0 || b->has_handoff || !vd_live(&b->dev, 0)) return 0;
     const uint8_t *avail = b->dev.ram + q->avail;
@@ -787,7 +795,8 @@ static int blk_peek_inline_ok(Blk *b, const Vq *q) {
     if (n < 3) return 0;
     uint64_t total = 0;
     for (int k = 1; k < n - 1; ++k) total += dlen[k];
-    return total <= sizeof b->handoff.stack_buf;
+    uint64_t max_inline = (type == 0) ? sizeof b->inline_read_buf : sizeof b->handoff.stack_buf;
+    return total <= max_inline;
 }
 
 static void blk_notify(Vdev *v, unsigned q) {
@@ -797,12 +806,13 @@ static void blk_notify(Vdev *v, unsigned q) {
         int head = vd_pop(&b->dev, &b->dev.q[0]);
         if (head < 0) break;
         BlkReq req;
-        if (blk_pop_req_locked(b, &b->dev.q[0], head, &req) != 0) {
+        if (blk_pop_req_locked(b, &b->dev.q[0], head, &req, 1) != 0) {
             vd_fault(&b->dev, "malformed block request");
             return;
         }
         /* Re-check after pop against guest TOCTOU mutation of header type or descriptor length. */
-        if ((req.type != 0 && req.type != 1) || req.total > sizeof req.stack_buf) {
+        uint64_t max_inline = (req.type == 0) ? sizeof b->inline_read_buf : sizeof req.stack_buf;
+        if ((req.type != 0 && req.type != 1) || req.total > max_inline) {
             memcpy(&b->handoff, &req, offsetof(BlkReq, stack_buf));
             if (req.buf == req.stack_buf) {
                 memcpy(b->handoff.stack_buf, req.stack_buf, (size_t)req.total);
@@ -856,7 +866,7 @@ static void *blk_thread(void *arg) {
             if (!vd_live(&blk.dev, 0)) break;
             int head = vd_pop(&blk.dev, &blk.dev.q[0]);
             if (head < 0) break;
-            if (blk_pop_req_locked(&blk, &blk.dev.q[0], head, &req) != 0) {
+            if (blk_pop_req_locked(&blk, &blk.dev.q[0], head, &req, 0) != 0) {
                 vd_fault(&blk.dev, "malformed block request");
                 break;
             }
@@ -1733,9 +1743,14 @@ static int handle_mmio(int i) {
     vm_finish(1, "unhandled or invalid MMIO access");
     return -1;
 }
+static int set_cpuid_mt(int vcpu, int id);
 static void *vcpu_main(void *arg) {
     int i = (int)(intptr_t)arg;
     pin_self(opt.pin[i]);
+    if (i > 0 && set_cpuid_mt(vm.vcpu[i], i) != 0) {
+        fprintf(stderr, "kvm_unified: vcpu %d KVM_SET_CPUID2: %s\n", i, strerror(errno));
+        vm_finish(1, "KVM_SET_CPUID2 failed");
+    }
     sigset_t kicks, cur;
     sigemptyset(&kicks);
     sigaddset(&kicks, SIGUSR1);
@@ -1818,6 +1833,24 @@ static int set_cpuid(int vcpu, int id) {
         if (e->function == 0xb || e->function == 0x1f) e->edx = (uint32_t)id;
     }
     return ioctl(vcpu, KVM_SET_CPUID2, cached_cpuid);
+}
+/* Thread-safe per-AP CPUID setup using a local copy of cached_cpuid so APs run KVM_SET_CPUID2 in parallel. */
+static int set_cpuid_mt(int vcpu, int id) {
+    if (!cached_cpuid) return -1;
+    size_t bytes = sizeof(struct kvm_cpuid2) + cached_cpuid->nent * sizeof(struct kvm_cpuid_entry2);
+    struct kvm_cpuid2 *c = malloc(bytes);
+    if (!c) return -1;
+    memcpy(c, cached_cpuid, bytes);
+    for (uint32_t k = 0; k < c->nent; ++k) {
+        struct kvm_cpuid_entry2 *e = &c->entries[k];
+        if (e->function == 1) e->ebx = (e->ebx & 0x00ffffffu) | ((uint32_t)id << 24);
+        if (e->function == 0xb || e->function == 0x1f) e->edx = (uint32_t)id;
+    }
+    int r = ioctl(vcpu, KVM_SET_CPUID2, c);
+    int e = errno;
+    free(c);
+    errno = e;
+    return r;
 }
 static void flat32(struct kvm_segment *s, uint16_t sel, uint8_t type) {
     memset(s, 0, sizeof *s);
@@ -1959,8 +1992,8 @@ static int vm_create(void) {
     }
     struct kvm_userspace_memory_region region = {0, 0, 0, G_RAM_SIZE, (uint64_t)(uintptr_t)vm.ram};
     if (ioctl(vm.vm, KVM_SET_USER_MEMORY_REGION, &region) != 0) return perror("KVM_SET_USER_MEMORY_REGION"), 1;
-    for (int i = 0; i < vm.ncpu; ++i)
-        if (set_cpuid(vm.vcpu[i], i) != 0) return perror("vcpu setup"), 1;
+    /* Set CPUID on BSP here (APs 1..ncpu-1 set CPUID in parallel on their pinned threads before vm.start). */
+    if (set_cpuid(vm.vcpu[0], 0) != 0) return perror("vcpu setup"), 1;
     long khz = ioctl(vm.vcpu[0], KVM_GET_TSC_KHZ, 0);
     if (khz <= 0) return fprintf(stderr, "kvm_unified: KVM_GET_TSC_KHZ failed\n"), 1;
     vm.tsc_khz = (uint64_t)khz;
