@@ -8,7 +8,7 @@
 
 # Typed Alien-S: No-GC Systems & Runtime Leaf Subset
 
-[Docs Index](README.md) · [AIR Reference](AIR.md) · [Compiler Internals](internals.md) · [Why Alien Is Fast](WHY-ALIEN-IS-FAST.md) · [AlienOS Design](ALIEN-OS-DESIGN.md) · [All Benchmarks](benchmarks.md)
+[Docs Index](README.md) · [AIR Reference](AIR.md) · [Compiler Internals](internals.md) · [Why Alien Is Fast](WHY-ALIEN-IS-FAST.md) · [AlienOS Design](ALIEN-OS-DESIGN.md) · [Freestanding & Lean Design](ALIEN-S-FREESTANDING-LEAN-DESIGN.md) · [All Benchmarks](benchmarks.md)
 
 **Typed Alien-S** is Alien's no-GC, unboxed, bounds-checked native leaf dialect for writing runtime hot paths, freestanding Ring-0 microkernels, hardware abstraction layers (HALs), storage leaves, and interrupt handlers. It is designed to feel like Alien at the source level and like C at the memory boundary: unboxed 64-bit scalars, borrowed byte slices, automatic bounds-check elimination, zero implicit heap allocation, and zero register or instruction-encoding boilerplate.
 
@@ -34,10 +34,10 @@
 Alien separates high-level application code from low-level runtime, bare-metal, and GPU code through four cleanly layered dialects that share the same S-expression tooling and verification discipline:
 
 - **Ordinary Alien ([`language-guide.md`](language-guide.md)):**
-  - Pure, immutable, GC-managed language with tagged values, gradual-to-strict types, affine `!T` in-place reuse, scoped `(with-arena ...)`, capabilities, green actors, and 10 native/Wasm32 targets.
+  - Pure, immutable, GC-managed language with tagged values, gradual-to-strict types, affine `!T` in-place reuse, scoped `(with-arena ...)`, capabilities, green actors, and 10 hosted native/Wasm32 targets (12 canonical targets total including the two freestanding targets below).
   - Best for applications, standard libraries, compilers, databases, web services, UI, and pure decision kernels.
 - **Typed Alien-S (this page; [`xa_air_rt_expand.aln`](../src/xa_air_rt_expand.aln)):**
-  - No-GC, allocation-free, safepoint-free leaf subset over unboxed `i64` scalars and borrowed `(slice u8)` / `(slice u8 mut)` views, lowered directly through `AIR-L` to x86-64 and AArch64 machine code.
+  - No-GC, allocation-free, safepoint-free leaf subset over unboxed `i64` scalars and borrowed `(slice u8)` / `(slice u8 mut)` views, lowered directly through `AIR-L` to x86-64 and AArch64 machine code (including first-class freestanding bare-metal targets `x86-64-none` and `aarch64-none`).
   - Enforces checked memory, alignment, MMIO, and atomic access with automatic difference-constraint bounds-check elimination, verifiable under `alien-ir-verify --strict-unpriv`.
   - Best for runtime byte/string/numeric leaves, freestanding Ring-0 KVM microkernels, NVMe/ACPI/FDT/GICv3 HAL drivers, AlienFS data-plane leaves, and bare-metal verified-boot Stage-1 kernels.
 - **Alien-S v2 ([`xa_air_rt.aln`](../src/xa_air_rt.aln), [`AIR.md`](AIR.md#9-the-runtime-in-alien-s-v2)):**
@@ -378,7 +378,43 @@ Verified leaf & fuzz coverage across the repository:
   - Hardware Desktop compositor (`examples/alien_os/desktop_hw/desktop_hw_leaves.aln`): **11/11** leaves (`5` decision + `6` compositor/strip) on x86-64 and AArch64.
   - Unified Capstone & AArch64 HAL ([`a64_hal_leaves.aln`](../examples/alien_os/unified_a64/a64_hal_leaves.aln), [`ALIEN-OS-HW-HAL-DESIGN.md`](ALIEN-OS-HW-HAL-DESIGN.md)): **60/60** unprivileged + **6/6** privileged x86-64 leaves, **20/20** freestanding `cap_mldsa65_verify` PQ leaves, and **13** AArch64 GICv3/VirtIO-MMIO HAL leaves (`8` `--strict-unpriv` + `5` privileged D4a).
 
-### Open Roadmap
+### Freestanding Bare-Metal Targets & Direct Lean 4 Extraction
 
-- First-class freestanding bare-metal compiler targets (`x86_64-none` and `aarch64-none`) removing custom linker/wrapper glue.
-- Direct mechanized Lean 4 extraction over Typed Alien-S modules (extending the existing extracted OS proofs in [`ALIEN-OS-FORMAL.md`](ALIEN-OS-FORMAL.md)).
+Both freestanding bare-metal compilation and direct mechanized Lean 4 extraction are built directly into the native toolchain (full architecture and invariants in [`ALIEN-S-FREESTANDING-LEAN-DESIGN.md`](ALIEN-S-FREESTANDING-LEAN-DESIGN.md)):
+
+- **First-class freestanding targets (`x86-64-none`, alias `x86_64-none`, and `aarch64-none`):**
+  - Compile Typed Alien-S modules directly via `build/alien --target x86-64-none` or `--target aarch64-none` with zero hosted runtime, zero libc, zero TLS (`gs:` / `x28`), zero external assembler/linker, and zero per-example compiler-concatenation glue.
+  - Emit relocatable ELF64 objects (`--out-obj`), standalone W^X callable leaf containers (`--out-elf` with `--base-addr`, `--phys-addr`, `--entry`), position-independent flat machine-code binaries (`--out-bin`), freestanding C99/C++20 headers (`--emit-header`), deterministic JSON/S-exp symbol/relocation/SHA-256 manifests (`--emit-symmap`), and canonical post-RA MIR dumps (`--emit-mir`) in a single invocation.
+  - Support `--quoted-def <d1,d2,...>`, `--section <name>`, `--sym-prefix <pfx>`, `--leaf-align <1|4|16|32|64>`, `--trap-mode <inline|extern|sym:NAME>`, opt-in `--allow-priv-isa` and `--allow-fp-simd`, and full Tier-B MIR verification via `--verify-ir` (invoking `build/alien-ir-verify --target *-none --strict-unpriv [--allow-priv-isa]` before atomic publication; see [`MULTI-TARGET.md`](MULTI-TARGET.md) and [`cli-and-tooling.md`](cli-and-tooling.md)).
+- **Direct mechanized Lean 4 extraction (`build/alien --lean --alien-s` and `build/alien-lean --alien-s`):**
+  - Translates Typed Alien-S modules and standalone portable runtime leaves directly into Init-only Lean 4 (`AlienSModel.lean`, three-way `SRes` outcomes, `Flow`, unified stepped `IoEnv` device/ISA transaction traces, checked RAM/struct/MMIO/atomic semantics, and `(attrs isr)` discipline) with byte-exact `--check` drift detection and `--verify-lean` elaboration checks.
+  - Supports `--file` + `--quoted-def`, multi-source `--source <path[:defs]>`, `--standalone-leaves`, `--roots`, `--emit-prelude` / `--import-prelude` / `--prelude-module`, `--mmio-model <trace|ram>`, `--isa-oracle <x86-64|aarch64>` (auto-forwarded from `--target *-none` on `build/alien --lean --alien-s`), and `--model-unchecked-as-checked`.
+  - Backs the Init-only extracted Lean 4 proof suites under `bench/verify/alien_s/`, extending [`ALIEN-OS-FORMAL.md`](ALIEN-OS-FORMAL.md) and [`ALIEN-OS-FORMAL-EXTRACT.md`](ALIEN-OS-FORMAL-EXTRACT.md).
+
+```bash
+# Compile AArch64 HAL Typed Alien-S leaves to a relocatable ELF64 object + C header + strict MIR verification
+build/alien --target aarch64-none --allow-priv-isa \
+  --file examples/alien_os/unified_a64/a64_hal_leaves.aln \
+  --quoted-def xa-a64-hal-all-src \
+  --out-obj /tmp/a64_hal.o --emit-header /tmp/a64_hal.h \
+  --emit-symmap /tmp/a64_hal.json --verify-ir
+
+# Emit the shared Init-only AlienSModel.lean prelude and extract AArch64 HAL leaves to Lean 4
+build/alien --lean --alien-s --emit-prelude --out /tmp/AlienSModel.lean
+build/alien --lean --alien-s --target aarch64-none \
+  --file examples/alien_os/unified_a64/a64_hal_leaves.aln \
+  --quoted-def xa-a64-hal-all-src --module ExtractedA64Hal \
+  --import-prelude --mmio-model trace --out /tmp/ExtractedA64Hal.lean
+# Verify 0-byte extraction drift against the existing file
+build/alien --lean --alien-s --target aarch64-none \
+  --file examples/alien_os/unified_a64/a64_hal_leaves.aln \
+  --quoted-def xa-a64-hal-all-src --module ExtractedA64Hal \
+  --import-prelude --mmio-model trace --out /tmp/ExtractedA64Hal.lean --check
+
+# Extract standalone portable runtime leaves into Init-only Lean 4
+build/alien --lean --alien-s --standalone-leaves --import-prelude \
+  --source src/xa_air_rt_w1_data_hamt_a.aln:xa-air-rt-w1d-cmp-bytes-routine,xa-air-rt-w1d-eq-bytes-raw-portable \
+  --source src/xa_air_rt_w1_data_pvec.aln:xa-air-rt-w1d-find-byte-raw-routine \
+  --source src/xa_air_rt_w1_num.aln:xa-air-rt-w1n-scan-dec-exp-routine \
+  --module ExtractedRuntimeLeaves --out /tmp/ExtractedRuntimeLeaves.lean
+```
