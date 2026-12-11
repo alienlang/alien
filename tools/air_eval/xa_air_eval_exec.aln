@@ -365,6 +365,8 @@
 (def- xaire-call-rt-map ((rname str) (vals xaae-any-list) (st xaae-state)) !try
   (xaire-with-rt-ctx
     (case rname
+      ("rt_w1d_hash_seed"
+       (xaire-req-arity 0 "rt_w1d_hash_seed" vals (values t (list (xaire-mk-i64 0)))))
       (("rt_b_map_get" "rt_b_map_get_sym_raw" "rt_b_map_get_raw")
        (xaire-req-arity 2 rname vals
          (xaire-ok* ((dm (xaire-deref-mem (nth 0 vals) dgen mem))
@@ -734,8 +736,9 @@
        (values t (xaire-mk-i64 (i64-vec-ref dv idx))))
       ((and (f64-vecp dv) (equal mty "f64") (= scale 8) (= disp 11) (>= idx 0) (< idx (f64-vec-len dv)))
        (values t (xaire-mk-f64 (f64-vec-ref dv idx))))
-      ((and (stringp dv) (equal mty "i8") (= scale 1) (= disp 14) (>= idx 0) (<= idx (len dv)))
-       (values t (xaire-mk-int-typed (if (< idx (len dv)) (char-code-at dv idx) 0) "i8")))
+      ((and (stringp dv) (equal mty "i8") (= scale 1) (>= (+ idx (- disp 14)) 0) (<= (+ idx (- disp 14)) (len dv)))
+       (let ((p (+ idx (- disp 14))))
+         (values t (xaire-mk-int-typed (if (< p (len dv)) (char-code-at dv p) 0) "i8"))))
       ((and (stringp dv) (or (equal mty "i16") (equal mty "i32") (equal mty "i64")))
        (let ((word (xaire-host-str-load dv (+ (* idx scale) (+ disp 2)) (xaire-type-bytes mty) 0 0)))
          (if (null word)
