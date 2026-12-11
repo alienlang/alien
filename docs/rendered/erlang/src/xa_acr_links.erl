@@ -3558,6 +3558,11 @@ xa_acr_links_nur_pool_core() ->
                                         [store, i64, ['i64->ptr', p], 0, [load, i64, ['i64->ptr', mslot], 0]],
                                         [store, i64, ['i64->ptr', mslot], 0, p],
                                         [store, i64, ['i64->ptr', mslot], 8, ['+', cnt, 1]],
+                                        [
+                                            'if',
+                                            ['==', cnt, ['if', ['==', b, 0], 1, 0]],
+                                            [xadd, i64, ['i64->ptr', ['+', ['sym-addr', "acr_nur_bkt_act"], [shl, b, 3]]], 0, 1]
+                                        ],
                                         [ret]
                                     ]
                                 ]
@@ -4056,9 +4061,19 @@ xa_acr_links_slab_hyst() ->
                 'let',
                 [
                     [pcap, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_pool_cap"]], 0]],
-                    [ts, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_cap_trim_ns"]], 0]]
+                    [ts, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_cap_trim_ns"]], 0]],
+                    [ms, i64, [call, "rt_acr_mag_slot", 127520]]
                 ],
                 ['if', ['or', ['==', ts, 0], ['<=', pcap, 16]], [ret, 0]],
+                [
+                    'if',
+                    [
+                        'and',
+                        ['<=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_cap_cnt"]], 0], 4],
+                        ['or', ['==', ms, 0], ['<=', [load, i64, ['i64->ptr', ms], 8], 4]]
+                    ],
+                    [ret, 0]
+                ],
                 [
                     'let',
                     [[now, i64, [call, "rt_acr_now_ns"]], [due, i64, ['+', ts, 251000000]]],

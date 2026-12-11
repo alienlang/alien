@@ -5010,6 +5010,17 @@ def xa_acr_links_nur_pool_core():
                                         ],
                                         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("mslot")], 0, sym("p")],
                                         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("mslot")], 8, [sym("+"), sym("cnt"), 1]],
+                                        [
+                                            sym("if"),
+                                            [sym("=="), sym("cnt"), [sym("if"), [sym("=="), sym("b"), 0], 1, 0]],
+                                            [
+                                                sym("xadd"),
+                                                sym("i64"),
+                                                [sym("i64->ptr"), [sym("+"), [sym("sym-addr"), "acr_nur_bkt_act"], [sym("shl"), sym("b"), 3]]],
+                                                0,
+                                                1
+                                            ]
+                                        ],
                                         [sym("ret")]
                                     ]
                                 ]
@@ -5835,9 +5846,27 @@ def xa_acr_links_slab_hyst():
                         sym("ts"),
                         sym("i64"),
                         [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_cap_trim_ns"]], 0]
-                    ]
+                    ],
+                    [sym("ms"), sym("i64"), [sym("call"), "rt_acr_mag_slot", 127520]]
                 ],
                 [sym("if"), [sym("or"), [sym("=="), sym("ts"), 0], [sym("<="), sym("pcap"), 16]], [sym("ret"), 0]],
+                [
+                    sym("if"),
+                    [
+                        sym("and"),
+                        [
+                            sym("<="),
+                            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_cap_cnt"]], 0],
+                            4
+                        ],
+                        [
+                            sym("or"),
+                            [sym("=="), sym("ms"), 0],
+                            [sym("<="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ms")], 8], 4]
+                        ]
+                    ],
+                    [sym("ret"), 0]
+                ],
                 [
                     sym("let"),
                     [

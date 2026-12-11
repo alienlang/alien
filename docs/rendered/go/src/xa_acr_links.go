@@ -6943,6 +6943,24 @@ func xaAcrLinksNurPoolCore() any {
 											8,
 											[]any{alSym("+"), alSym("cnt"), 1},
 										},
+										[]any{
+											alSym("if"),
+											[]any{alSym("=="), alSym("cnt"), []any{alSym("if"), []any{alSym("=="), alSym("b"), 0}, 1, 0}},
+											[]any{
+												alSym("xadd"),
+												alSym("i64"),
+												[]any{
+													alSym("i64->ptr"),
+													[]any{
+														alSym("+"),
+														[]any{alSym("sym-addr"), "acr_nur_bkt_act"},
+														[]any{alSym("shl"), alSym("b"), 3},
+													},
+												},
+												0,
+												1,
+											},
+										},
 										[]any{alSym("ret")},
 									},
 								},
@@ -8113,10 +8131,37 @@ func xaAcrLinksSlabHyst() any {
 							0,
 						},
 					},
+					[]any{alSym("ms"), alSym("i64"), []any{alSym("call"), "rt_acr_mag_slot", 127520}},
 				},
 				[]any{
 					alSym("if"),
 					[]any{alSym("or"), []any{alSym("=="), alSym("ts"), 0}, []any{alSym("<="), alSym("pcap"), 16}},
+					[]any{alSym("ret"), 0},
+				},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("and"),
+						[]any{
+							alSym("<="),
+							[]any{
+								alSym("load-acq"),
+								alSym("i64"),
+								[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_cap_cnt"}},
+								0,
+							},
+							4,
+						},
+						[]any{
+							alSym("or"),
+							[]any{alSym("=="), alSym("ms"), 0},
+							[]any{
+								alSym("<="),
+								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ms")}, 8},
+								4,
+							},
+						},
+					},
 					[]any{alSym("ret"), 0},
 				},
 				[]any{
