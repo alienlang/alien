@@ -320,7 +320,7 @@ export class AlienMediaWasm {
   }
 
   _checkErrCode(rc, label) {
-    if (!Number.isSafeInteger(rc) || rc < -9) {
+    if (!Number.isSafeInteger(rc) || rc < -9 || rc === -AMM_ERR_TRAPPED || rc === -AMM_ERR_SHUTDOWN) {
       this._poison(`amm: ${label} returned invalid status ${rc}`);
     }
     if (rc < 0) {
