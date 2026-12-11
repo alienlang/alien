@@ -440,9 +440,13 @@
         (make-guardstate (guardstate-store-coord g) 0 nil (guardstate-space-barrier g) (guardstate-prov-lock g)
                          (guardstate-quarantine-calls g) (guardstate-acq-count g) (fx+ (guardstate-rel-count g) 1)))))
 
+  ;; Shared SpaceCommitBarrier conflict predicate (sid == 0 conflicts with any held Space; sid > 0 conflicts with sid or 0).
+  (def- space-barrier-busy-p ((hs (map i64 i64)) (sid i64)) -> bool
+    (and (fx> (len hs) 0) (or (fx= sid 0) (has hs sid) (has hs 0))))
+
   (def os-fs-enter-space-barrier-id ((st FsStore) (sid i64)) -> (res/Result FsStore str)
     (let ((g (fsstore-guards st)) (hs (fsstore-held-spaces st)))
-      (if (or (has hs sid) (has hs 0) (and (fx= sid 0) (not (null (map-keys hs)))))
+      (if (space-barrier-busy-p hs sid)
         (res/Err "ERR_STATE: SpaceCommitBarrier busy for Space")
         (res/Ok (store-with-barriers st
                   (make-guardstate (guardstate-store-coord g) (guardstate-delivery-shared g) (guardstate-delivery-excl g)
@@ -584,7 +588,7 @@
                         (and (res/ok-p rb) (res/ok-val rb)))
                       t))
              (rw (if bl-ok
-                   ((fsbackend-write-slice be) media (fx+ off i) (sub data i end))
+                   ((fsbackend-write-slice be) media (fx+ off i) (if (and (fx= i 0) (fx= end n)) data (sub data i end)))
                    (cons media (res/Err "ERR_NOT_ISSUED: NOR destination range not certified blank"))))
              (m1 (car rw)) (r1 (cdr rw)))
         (if (res/err-p r1)
@@ -820,47 +824,50 @@
           (res/Err "ERR_QUOTA: retained snapshot + pinned stream delta exceeds max_snap_bytes")
           (check-live-pinned-snap-quota st (cdr sids) spaces)))))
 
+  ;; Finalize a durable commit; preserves exact field parity with os-fs-store-with-durable + retire-dead-streams-after.
   (def- finish-pub-ok ((st1 FsStore) (sb1 Superblock) (sb2 Superblock) (m2 any) (sps1 (map i64 SpaceState))
                         (bls1 (map str str)) (nsid1 i64) (new-last-seq i64) (nsnap1 i64)
                         (bfrs (list str)) (mfrs (list str)) (pb-off i64) (ls i64) (le i64) (mpl i64)
-                        (ecnt1 (pair (map str bool) i64)) (wc1 (map i64 (vec any)))) -> FsStore
-    (let* ((locs-b (os-fs-index-placed-frames bfrs (superblock-ring-tail sb1) ls le mpl (fsstore-blob-locs st1)))
+                        (ecnt1 (pair (map str bool) i64)) (wc1 (map i64 (vec any))) (bump-sb bool)) -> FsStore
+    (let* ((locs0 (fsstore-blob-locs st1))
+           (locs-b (if (null bfrs) locs0 (os-fs-index-placed-frames bfrs (superblock-ring-tail sb1) ls le mpl locs0)))
            (locs-m (os-fs-index-placed-frames mfrs pb-off ls le mpl locs-b))
-           (bls-t (os-fs-trim-blobs-t1 bls1 (fsstore-tier st1))))
-      (store-with-blobs-locs-cnt (retire-dead-streams-after
-        (os-fs-store-with-durable st1 sb2 m2 sps1 bls-t nsid1 (fx+ new-last-seq 1) nsnap1 nil)) bls-t locs-m ecnt1 wc1)))
+           (bls-t (if (or (not (fx= (fsstore-tier st1) 1)) (fx<= (len bls1) 1)) bls1 (os-fs-trim-blobs-t1 bls1 1)))
+           (g0 (fsstore-guards st1))
+           (g1 (if bump-sb (make-guardstate (guardstate-store-coord g0) (guardstate-delivery-shared g0) (guardstate-delivery-excl g0)
+                                            (guardstate-space-barrier g0) (guardstate-prov-lock g0) (guardstate-quarantine-calls g0)
+                                            (fx+ (guardstate-acq-count g0) 1) (fx+ (guardstate-rel-count g0) 1)) g0))
+           (st-d (make-fsstore (fsstore-tier st1) (fsstore-boot-id st1) sb2 (fsstore-backend st1) m2 (fsstore-ro-token st1) (fsstore-ro-epoch st1)
+                               (fsstore-promoted-rw st1) sps1 bls-t locs-m (fsstore-cap-table st1) (fsstore-domains st1) (fsstore-streams st1)
+                               (fsstore-hot-segments st1) (fsstore-pending-cids st1) (fsstore-pinned-views st1) nsid1 (fsstore-next-slot-id st1)
+                               (fsstore-next-stream-id st1) (fx+ new-last-seq 1) nsnap1 (fsstore-lru-clock st1) (fsstore-enc-mode st1)
+                               (fsstore-quarantine-pending st1) (fsstore-quarantined st1) (fsstore-repair-pending st1) nil
+                               (fsstore-aosk-mirror-degraded st1) (fsstore-staged-slot-pending st1) (fsstore-pending-aosb-mirror st1)
+                               (fsstore-fallback-quarantine st1) (fsstore-emerg-q-pending st1) g1 (fsstore-locked-recs st1) (fsstore-locked-slices st1)
+                               (fsstore-locked-blob-cids st1) (fsstore-wiped-spaces st1) (fsstore-broker-resvs st1) (fsstore-next-resv-id st1)
+                               (fsstore-held-spaces st1) (fsstore-held-doms st1) (fsstore-active-handoffs st1) (fsstore-next-handoff-id st1) ecnt1 wc1)))
+      ;; retire-dead-streams-after mutates only streams & pinned-views, never blobs/locs/ecnt/wc.
+      (if (fx= (len (fsstore-pinned-views st1)) 0) st-d (retire-dead-streams-after st-d))))
 
   ;; Stage-2 wire write & dual-mirror AOSB publish under SpaceCommitBarrier (reuses pre-encoded Phase-1 frames when non-compacted).
   (def- publish-write-phase2 ((st1 FsStore) (be FsBackend) (sb1 Superblock) (b-recs (list LogRecord)) (m-recs (list LogRecord))
                               (sps1 (map i64 SpaceState)) (bls1 (map str str)) (nsid1 i64) (nsnap1 i64) (val1 any)
-                              (allow-sec-reserve bool) (esec i64) (fast-skip bool) (pre (? (vec any))) (wc1 (map i64 (vec any)))) -> (pair FsOutcome bool)
-    (let* ((ls (superblock-log-start sb1))
-           (le (fx+ ls (superblock-ring-cap sb1)))
-           (pu (superblock-prog-unit sb1))
-           (mpl (superblock-max-rec-payload sb1))
-           (eb1 (superblock-erase-block-size sb1))
-           (en-b (if (not (null pre)) (at pre 0) (encode-recs-list b-recs (fsstore-next-seq st1) nil)))
-           (bfrs (cdr en-b))
-           (en-m (if (not (null pre)) (at pre 1) (encode-recs-list m-recs (car en-b) nil)))
-           (new-last-seq (fx- (car en-m) 1))
-           (pb
-             (cond
-               ((not (null pre)) (at pre 2))
-               ((null b-recs) (cons (superblock-ring-tail sb1) ""))
-               (t
-                (os-fs-plan-records-bytes bfrs (superblock-ring-tail sb1) ls le pu mpl))))
+                              (allow-sec-reserve bool) (esec i64) (fast-skip bool) (pre (? (vec any))) (wc1 (map i64 (vec any))) (bump-sb bool)) -> (pair FsOutcome bool)
+    (let* ((ls (superblock-log-start sb1)) (le (fx+ ls (superblock-ring-cap sb1)))
+           (pu (superblock-prog-unit sb1)) (mpl (superblock-max-rec-payload sb1)) (eb1 (superblock-erase-block-size sb1))
+           (en-b (if (not (null pre)) (at pre 0) (encode-recs-list b-recs (fsstore-next-seq st1) nil))) (bfrs (cdr en-b))
+           (en-m (if (not (null pre)) (at pre 1) (encode-recs-list m-recs (car en-b) nil))) (new-last-seq (fx- (car en-m) 1))
+           (pb (cond ((not (null pre)) (at pre 2)) ((null b-recs) (cons (superblock-ring-tail sb1) ""))
+                     (t (os-fs-plan-records-bytes bfrs (superblock-ring-tail sb1) ls le pu mpl))))
            (pm (if (not (null pre)) (at pre 3) (os-fs-plan-records-bytes (cdr en-m) (car pb) ls le pu mpl)))
-           (new-rt (car pm))
-           (tot-w (fx+ (len (cdr pb)) (len (cdr pm))))
+           (new-rt (car pm)) (tot-w (fx+ (len (cdr pb)) (len (cdr pm))))
            (avail2 (fx- (superblock-ring-cap sb1) (ring-used-bytes sb1)))
            (sb-post (make-superblock 1 (superblock-flags sb1) (superblock-sb-seq sb1) new-last-seq (superblock-ckpt-seq sb1)
                                      ls (superblock-ring-cap sb1) (superblock-ring-head sb1) new-rt eb1
                                      (superblock-key-epoch sb1) (superblock-store-uuid sb1) mpl pu))
-           (occ-post1 (os-fs-active-occ-blks sb-post eb1))
-           (tot1 (fx/ (superblock-ring-cap sb1) eb1))
+           (occ-post1 (os-fs-active-occ-blks sb-post eb1)) (tot1 (fx/ (superblock-ring-cap sb1) eb1))
            (r-pc1 (if fast-skip (res/Ok 0) (prosp-compact-blks st1 sps1 bls1 nsid1 new-rt (not allow-sec-reserve))))
-           (pc1 (if (res/ok-p r-pc1) (res/ok-val r-pc1) 0))
-           (ec1 (fsstore-extent-cids st1))
+           (pc1 (if (res/ok-p r-pc1) (res/ok-val r-pc1) 0)) (ec1 (fsstore-extent-cids st1))
            (pa1 (if (not (null pre)) (at pre 4) (os-fs-count-added-cids b-recs m-recs (car ec1))))
            (ecnt1 (cons (cdr pa1) (fx+ (cdr ec1) (car pa1))))
            (rb-post (if fast-skip (res/Ok t)
@@ -878,13 +885,11 @@
          (if allow-sec-reserve (cons (os-fs-emergency-quarantine st1) nil)
            (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st1 nil "ERR_QUOTA: planned wire + prospective compaction exceeds ring capacity") nil)))
         (t
-         (let* ((va (write-ring-and-flush be (fsstore-media st1) (superblock-ring-tail sb1) ls le (cdr pb) nil))
-                (ma (at va 0)) (issa (at va 1)) (ra (at va 2)))
+         (let* ((va (write-ring-and-flush be (fsstore-media st1) (superblock-ring-tail sb1) ls le (cdr pb) nil)) (ma (at va 0)) (issa (at va 1)) (ra (at va 2)))
            (if (res/err-p ra)
              (if (not issa) (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) (store-with-media st1 ma) nil (res/err-err ra)) nil)
                (cons (make-fsoutcome (FS-OUTCOME-INDETERMINATE) (enter-quarantine (store-with-media st1 ma) (fsbackend-nor-mode be)) nil (res/err-err ra)) nil))
-             (let* ((vb (write-ring-and-flush be ma (car pb) ls le (cdr pm) issa))
-                    (mb (at vb 0)) (issb (at vb 1)) (rb2 (at vb 2)))
+             (let* ((vb (write-ring-and-flush be ma (car pb) ls le (cdr pm) issa)) (mb (at vb 0)) (issb (at vb 1)) (rb2 (at vb 2)))
                (if (res/err-p rb2)
                  (if (not issb) (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) (store-with-media st1 mb) nil (res/err-err rb2)) nil)
                    (cons (make-fsoutcome (FS-OUTCOME-INDETERMINATE) (enter-quarantine (store-with-media st1 mb) (fsbackend-nor-mode be)) nil (res/err-err rb2)) nil))
@@ -896,10 +901,39 @@
                         (wc2 (if (null ac1) (del wc1 -1) (put wc1 -1 ac1))))
                    (cond
                      ((fx= (at pa 1) (FS-AOSB-OK))
-                      (cons (make-fsoutcome (FS-OUTCOME-OK) (finish-pub-ok st1 sb1 sb2 m2 sps1 bls1 nsid1 new-last-seq nsnap1 bfrs (cdr en-m) (car pb) ls le mpl ecnt1 wc2) val1 "") nil))
+                      (cons (make-fsoutcome (FS-OUTCOME-OK) (finish-pub-ok st1 sb1 sb2 m2 sps1 bls1 nsid1 new-last-seq nsnap1 bfrs (cdr en-m) (car pb) ls le mpl ecnt1 wc2 bump-sb) val1 "") nil))
                      ((fx= (at pa 1) (FS-AOSB-FAIL-MIRROR))
                       (cons (make-fsoutcome (FS-OUTCOME-INDETERMINATE) (enter-quarantine (store-with-pending-mirror (store-with-media st1 m2) t) (fsbackend-nor-mode be)) nil (at pa 2)) nil))
                      (t (cons (make-fsoutcome (FS-OUTCOME-INDETERMINATE) (enter-quarantine (store-with-media st1 m2) (fsbackend-nor-mode be)) nil (at pa 2)) nil))))))))))))
+  ;; Cold/barrier path for os-fs-publish-atomic-tracked (post-compaction rebuild or held-spaces check).
+  (def- publish-atomic-barrier ((st-co FsStore) (be FsBackend) (tgt-sid i64) (need-compact bool)
+                                 (blob-recs (list LogRecord)) (meta-recs (list LogRecord))
+                                 (new-spaces (map i64 SpaceState)) (new-blobs (map str str))
+                                 (new-nsid i64) (new-nsnap i64) (val any) (allow-sec-reserve bool)
+                                 (esec i64) (ub-ok bool) (pre0 (? (vec any))) (wc0 (map i64 (vec any)))
+                                 (rebuild-fn (? (fn (FsStore) (res/Result (vec any) str))))) -> (pair FsOutcome bool)
+    (let ((rsb (os-fs-enter-space-barrier-id st-co tgt-sid)))
+      (if (res/err-p rsb) (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st-co nil (res/err-err rsb)) nil)
+        (let* ((st1 (res/ok-val rsb))
+               (rebuilt (if (and need-compact (not (null rebuild-fn))) (rebuild-fn st1)
+                          (res/Ok (vec blob-recs meta-recs new-spaces new-blobs new-nsid new-nsnap val))))
+               (out (if (res/err-p rebuilt) (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st1 nil (res/err-err rebuilt)) nil)
+                      (let ((rv (res/ok-val rebuilt)))
+                        (publish-write-phase2 st1 be (fsstore-sb st1) (at rv 0) (at rv 1) (at rv 2) (at rv 3) (at rv 4) (at rv 5) (at rv 6)
+                                              allow-sec-reserve esec (and (not need-compact) ub-ok) pre0 wc0 nil))))
+               (oo (car out)))
+          (cons (make-fsoutcome (fsoutcome-kind oo) (os-fs-leave-space-barrier-id (fsoutcome-store oo) tgt-sid)
+                                (fsoutcome-val oo) (fsoutcome-err oo)) (cdr out))))))
+  ;; Record balanced SpaceCommitBarrier acquire+release on non-OK fast-path phase-2 outcomes.
+  (def- bump-sb-err-out ((out (pair FsOutcome bool))) -> (pair FsOutcome bool)
+    (let* ((oo (car out)) (os (fsoutcome-store oo)) (g0 (fsstore-guards os))
+           (g1 (make-guardstate (guardstate-store-coord g0) (guardstate-delivery-shared g0) (guardstate-delivery-excl g0)
+                                (guardstate-space-barrier g0) (guardstate-prov-lock g0) (guardstate-quarantine-calls g0)
+                                (fx+ (guardstate-acq-count g0) 1) (fx+ (guardstate-rel-count g0) 1))))
+      (cons (make-fsoutcome (fsoutcome-kind oo)
+              (store-with-flags os (fsstore-quarantine-pending os) (fsstore-quarantined os) (fsstore-repair-pending os) (fsstore-nor-dirty-tail os) g1)
+              (fsoutcome-val oo) (fsoutcome-err oo)) (cdr out))))
+
   ;; Publish a batch of blob + metadata records atomically with optional prerequisite compaction.
   (def os-fs-publish-atomic-tracked ((st FsStore) (blob-recs (list LogRecord)) (meta-recs (list LogRecord))
                                      (new-spaces (map i64 SpaceState)) (new-blobs (map str str))
@@ -953,21 +987,17 @@
                    (cons (os-fs-emergency-quarantine (fsoutcome-store co-opt)) nil)
                    (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) (fsoutcome-store co-opt) nil (fsoutcome-err co-opt)) nil)))
                 (t
-                 (let* ((tgt-sid (if (not (null meta-recs)) (logrecord-space-id (car meta-recs)) 0))
-                        (rsb (os-fs-enter-space-barrier-id (fsoutcome-store co-opt) tgt-sid)))
-                   (if (res/err-p rsb)
-                     (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) (fsoutcome-store co-opt) nil (res/err-err rsb)) nil)
-                     (let* ((st1 (res/ok-val rsb))
-                            (rebuilt (if (and need-compact (not (null rebuild-fn))) (rebuild-fn st1)
-                                       (res/Ok (vec blob-recs meta-recs new-spaces new-blobs new-nsid new-nsnap val))))
-                            (out (if (res/err-p rebuilt)
-                                   (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st1 nil (res/err-err rebuilt)) nil)
-                                   (let ((rv (res/ok-val rebuilt)) (pre0 (if need-compact nil (vec eb0 em0 pb0 pm0 pa0))))
-                                     (publish-write-phase2 st1 be (fsstore-sb st1) (at rv 0) (at rv 1) (at rv 2) (at rv 3) (at rv 4) (at rv 5) (at rv 6)
-                                                           allow-sec-reserve esec (and (not need-compact) ub-ok) pre0 (if need-compact (map) (res/ok-val rwc))))))
-                            (oo (car out)))
-                       (cons (make-fsoutcome (fsoutcome-kind oo) (os-fs-leave-space-barrier-id (fsoutcome-store oo) tgt-sid)
-                                             (fsoutcome-val oo) (fsoutcome-err oo)) (cdr out))))))))))))))
+                 (let* ((st-co (fsoutcome-store co-opt))
+                        (tgt-sid (if (not (null meta-recs)) (logrecord-space-id (car meta-recs)) 0))
+                        (hs0 (fsstore-held-spaces st-co)))
+                   ;; Fast path requires non-compacted, tgt-sid > 0, and exact shared SpaceCommitBarrier free check.
+                   (if (and (not need-compact) (fx> tgt-sid 0) (not (space-barrier-busy-p hs0 tgt-sid)))
+                     (let ((out (publish-write-phase2 st-co be (fsstore-sb st-co) blob-recs meta-recs new-spaces new-blobs new-nsid new-nsnap val
+                                                      allow-sec-reserve esec ub-ok (vec eb0 em0 pb0 pm0 pa0) (res/ok-val rwc) t)))
+                       (if (os-fs-outcome-ok-p (car out)) out (bump-sb-err-out out)))
+                     (publish-atomic-barrier st-co be tgt-sid need-compact blob-recs meta-recs new-spaces new-blobs new-nsid new-nsnap val
+                                             allow-sec-reserve esec ub-ok (if need-compact nil (vec eb0 em0 pb0 pm0 pa0))
+                                             (if need-compact (map) (res/ok-val rwc)) rebuild-fn))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Format, Mount (Verify Boot Cert BEFORE promote-rw/Step C!), Provision
