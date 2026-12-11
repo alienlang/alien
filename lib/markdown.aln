@@ -1198,7 +1198,8 @@
           ((ITokHardBreak) (build-inline-level rest depth max-depth (cons (LNode (MdHardBreak)) items) m))
           ((ITokSoftBreak) (build-inline-level rest depth max-depth (cons (LNode (MdSoftBreak)) items) m))
           ((ITokSimpleLink url title lbl)
-           (build-inline-level rest depth max-depth (cons (LNode (MdLink url title (list (MdText lbl)))) items) m))
+           (if (fx>= depth max-depth) (values nil nil 2)
+             (build-inline-level rest depth max-depth (cons (LNode (MdLink url title (list (MdText lbl)))) items) m)))
           ((ITokDelim ch orig co cc)
            (build-inline-level rest depth max-depth (cons (LDelim ch orig co cc) items) (fx+ m 1)))
           ((ITokLinkOpen url title)
@@ -1239,7 +1240,8 @@
           ((ITokHardBreak) (build-inlines-nodelim rest depth max-depth (cons (MdHardBreak) acc)))
           ((ITokSoftBreak) (build-inlines-nodelim rest depth max-depth (cons (MdSoftBreak) acc)))
           ((ITokSimpleLink url title lbl)
-           (build-inlines-nodelim rest depth max-depth (cons (MdLink url title (list (MdText lbl))) acc)))
+           (if (fx>= depth max-depth) (values nil nil 2)
+             (build-inlines-nodelim rest depth max-depth (cons (MdLink url title (list (MdText lbl))) acc))))
           ((ITokLinkOpen url title)
            (cond
              ((fx>= depth max-depth) (values nil nil 2))
@@ -1295,7 +1297,7 @@
                                  -1 -1 0 sp0 0 first (strbuf-new 32) nil)
            (cond
              ((fx< dcnt 0) (values nil 4))
-             ((and (fx= dcnt 0) (not has-open)) (values (build-inlines-flat-bwd rev-toks nil nil) 0))
+             ((and (fx= dcnt 0) (not has-open) (fx< depth max-depth)) (values (build-inlines-flat-bwd rev-toks nil nil) 0))
              ((fx= dcnt 0)
               (bind (inls _rem err) (build-inlines-nodelim (rev-apply-toks rev-toks tlen patches) depth max-depth nil)
                 (values inls err)))
