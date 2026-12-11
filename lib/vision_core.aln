@@ -22,7 +22,8 @@
           pi f64-finite? f64-le f64-ge f64-abs f64-min f64-max f64-clamp f64-floor f64-ceil f64-hypot
           safe-floor-i64 safe-ceil-i64 safe-round-i64 safe-round-u8 clamp-i64 min-i64 max-i64 checked-mul-max align4
           f64-exp f64-log f64-pow f64-cbrt f64-sin f64-cos f64-atan f64-atan2
-          make-strip-ranges copy-u8-span concat-u8-strips copy-f64-span concat-f64-strips trans-cols)
+          make-strip-ranges copy-u8-span concat-u8-strips copy-f64-span concat-f64-strips trans-cols
+          pack-u8-4cols-span quant-row-u8-c)
 
   (import result :as res)
   (import image :as img)
@@ -707,21 +708,53 @@
       (let ((k (min-i64 n (clamp-i64 nb 1 1024))))
         (strip-ranges-loop 0 k n nil))))
 
-  ;; Copies cnt bytes from src[soff .. soff+cnt) into affine dst[doff .. doff+cnt): spans of 64 bytes or more as two
-  ;; bulk memcpys (bytes-from-tvec, then an in-place u8-vec-copy-str), shorter ones byte by byte.
+  ;; Copies cnt bytes from src[soff .. soff+cnt) into affine dst[doff .. doff+cnt) via zero-alloc u8-vec-copy.
   (def copy-u8-span ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (cnt i64)) -> !u8-vec
-    (cond
-      ((fx<= cnt 0) dst)
-      ((and (fx>= cnt 64) (fx>= doff 0) (fx>= soff 0) (fx<= (fx+ soff cnt) (u8-vec-len src))
-            (fx<= (fx+ doff cnt) (u8-vec-len dst)))
-       (u8-vec-copy-str dst doff (bytes-from-tvec src soff cnt)))
-      (t (copy-u8-bytes dst doff src soff cnt))))
+    (if (fx<= cnt 0) dst (u8-vec-copy dst doff src soff cnt)))
 
-  ;; Byte-by-byte span copy of copy-u8-span.
-  (def- copy-u8-bytes ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (cnt i64)) -> !u8-vec
-    (if (fx<= cnt 0)
-      dst
-      (copy-u8-bytes (u8-vec-set dst doff (u8-vec-ref src soff)) (fx+ doff 1) src (fx+ soff 1) (fx- cnt 1))))
+  ;; Packs four adjacent in-bounds u8 columns [sx, sx+4) over rows [i, iend) via one 32-bit load per row (shared across
+  ;; vision_conv and vision_geom to avoid duplicating the 4-col pack loop in Wasm32).
+  (def pack-u8-4cols-span ((src u8-vec) (w i64) (o i64) (i i64) (iend i64)
+                           (c0 !f64-vec) (c1 !f64-vec) (c2 !f64-vec) (c3 !f64-vec)) -> (tuple f64-vec f64-vec f64-vec f64-vec)
+    (if (fx>= i iend)
+      (vec c0 c1 c2 c3)
+      (let* ((word (u8-vec-u32-at src o))
+             (v0 (f64 (fxand word 255)))
+             (v1 (f64 (fxand (fxshr word 8) 255)))
+             (v2 (f64 (fxand (fxshr word 16) 255)))
+             (v3 (f64 (fxshr word 24))))
+        (pack-u8-4cols-span src w (fx+ o w) (fx+ i 1) iend
+                            (f64-vec-set c0 i v0) (f64-vec-set c1 i v1)
+                            (f64-vec-set c2 i v2) (f64-vec-set c3 i v3)))))
+
+  ;; Branchless bit-exact quantization of an f64 to u8 [0, 255] with hoisted 0.0/255.0/0.5 constants (NaN -> 0).
+  (defmacro fast-u8-c (x c0 c255 c05)
+    `(let* ((v0# ,x) (v1# (if (f64> v0# ,c0) v0# ,c0)) (v2# (if (f64< v1# ,c255) v1# ,c255)))
+       (f64->int (f64+ v2# ,c05))))
+
+  ;; Scalar tail quantization of row[x..w) into affine dst at roff.
+  (def- quant-row-u8-tail ((row &f64-vec) (dst !u8-vec) (roff i64) (x i64) (w i64)
+                            (c0 f64) (c255 f64) (c05 f64)) -> !u8-vec
+    (if (fx>= x w) dst
+      (quant-row-u8-tail row (u8-vec-set dst (fx+ roff x) (fast-u8-c (f64-vec-ref row x) c0 c255 c05))
+                         roff (fx+ x 1) w c0 c255 c05)))
+
+  ;; Quantizes four f64 pixels per iteration into one u8-vec-set-u32 store (4x fewer stores, bit-exact).
+  (def- quant-row-u8-4 ((row &f64-vec) (dst !u8-vec) (roff i64) (x i64) (w4 i64) (w i64)
+                         (c0 f64) (c255 f64) (c05 f64)) -> !u8-vec
+    (if (fx>= x w4)
+      (quant-row-u8-tail row dst roff x w c0 c255 c05)
+      (let* ((b0 (fast-u8-c (f64-vec-ref row x) c0 c255 c05))
+             (b1 (fast-u8-c (f64-vec-ref row (fx+ x 1)) c0 c255 c05))
+             (b2 (fast-u8-c (f64-vec-ref row (fx+ x 2)) c0 c255 c05))
+             (b3 (fast-u8-c (f64-vec-ref row (fx+ x 3)) c0 c255 c05))
+             (word (fxor (fxor b0 (fxshl b1 8)) (fxor (fxshl b2 16) (fxshl b3 24)))))
+        (quant-row-u8-4 row (u8-vec-set-u32 dst (fx+ roff x) word) roff (fx+ x 4) w4 w c0 c255 c05))))
+
+  ;; Quantizes one f64 row to u8 clamped to [0, 255] inside affine dst at roff (shared by vision_conv and vision_geom).
+  (def quant-row-u8-c ((row &f64-vec) (dst !u8-vec) (roff i64) (x i64) (w i64)
+                       (c0 f64) (c255 f64) (c05 f64)) -> !u8-vec
+    (quant-row-u8-4 row dst roff x (fx+ x (fxand (fx- w x) -4)) w c0 c255 c05))
 
   ;; Concatenates a vector of u8-vec strips into one contiguous u8-vec of length total.
   (def- concat-u8-loop ((strips (vec u8-vec)) (i i64) (n i64) (dst !u8-vec) (off i64)) -> u8-vec

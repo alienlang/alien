@@ -271,13 +271,15 @@
   (def- uf-union-opt ((parent !i32-vec) (a i64) (b i64)) -> !i32-vec
     (if (and (fx> b 0) (not (fx= a b))) (uf-union-pair parent a b) parent))
 
-  ;; Pass 1 raster scan assigning provisional labels and recording Union-Find equivalences in !i32-vec: pixel idx of
-  ;; n sits at column x (a running index, so no per-pixel multiply); background pixels advance in this loop.
+  ;; Pass 1 raster scan assigning provisional labels and recording Union-Find equivalences in !i32-vec: skips 4-byte
+  ;; all-zero background words in one u8-vec-u32-at load when at least 4 pixels remain on the current row.
   (def- cc-pass1 ((src u8-vec) (w i64) (n i64) (conn8 bool) (idx i64) (x i64) (next-id i64)
                   (labels !i32-vec) (parent !i32-vec)) -> (tuple i32-vec i32-vec i64)
     (cond
       ((fx>= idx n) (vec labels parent next-id))
       ((fx>= x w) (cc-pass1 src w n conn8 idx 0 next-id labels parent))
+      ((and (fx<= (fx+ x 4) w) (fx= (u8-vec-u32-at src idx) 0))
+       (cc-pass1 src w n conn8 (fx+ idx 4) (fx+ x 4) next-id labels parent))
       ((fx= (u8-vec-ref src idx) 0) (cc-pass1 src w n conn8 (fx+ idx 1) (fx+ x 1) next-id labels parent))
       (t (cc-pass1-fg src w n conn8 idx x next-id labels parent))))
 
@@ -587,16 +589,51 @@
                                       (fx- mr ml) (fx+ (fx+ ml (fxshl mc 1)) mr) c1)))
           (h3-slow src w h sx hy0 ib mh m4 c2)))))
 
-  ;; Packs combined halo columns for image columns hx0 + k .. hx0 + mw - 1 (clamped to the image, so clamped
-  ;; duplicates share the vector of the previous column ps / pc) into dst.
+  ;; Single-latch Sobel tensor loop for 2 adjacent interior columns [sx, sx+1] using one 32-bit load per row (zero
+  ;; register spills, -O2 #505 BCE, half the cache misses and compact Wasm32 codegen).
+  (def- h3-run2 ((src u8-vec) (w i64) (o i64) (i i64) (iend i64) (m4 i64) (m2 i64) (sc f64)
+                 (da0 i64) (sa0 i64) (db0 i64) (sb0 i64)
+                 (da1 i64) (sa1 i64) (db1 i64) (sb1 i64)
+                 (c0 !f64-vec) (c1 !f64-vec)) -> (pair f64-vec f64-vec)
+    (if (fx>= i iend)
+      (cons c0 c1)
+      (let* ((wd (u8-vec-u32-at src o))
+             (p0 (fxand wd 255)) (p1 (fxand (fxshr wd 8) 255))
+             (p2 (fxand (fxshr wd 16) 255)) (p3 (fxshr wd 24))
+             (dc0 (fx- p2 p0)) (sc0 (fx+ (fx+ p0 (fxshl p1 1)) p2))
+             (dc1 (fx- p3 p1)) (sc1 (fx+ (fx+ p1 (fxshl p2 1)) p3)))
+        (h3-run2 src w (fx+ o w) (fx+ i 1) iend m4 m2 sc db0 sb0 dc0 sc0 db1 sb1 dc1 sc1
+                 (h3-put-s c0 i m4 m2 sc (fx+ (fx+ da0 dc0) (fxshl db0 1)) (fx- sc0 sa0))
+                 (h3-put-s c1 i m4 m2 sc (fx+ (fx+ da1 dc1) (fxshl db1 1)) (fx- sc1 sa1))))))
+
+  ;; Packs 2 adjacent interior halo columns [sx, sx+1] over strictly interior rows [hy0, hy1) (1 <= hy0, hy1 <= h - 1).
+  (def- h3-2cols ((src u8-vec) (w i64) (sx i64) (hy0 i64) (hy1 i64) (m4 i64)) -> (pair f64-vec f64-vec)
+    (let* ((mh (fx- hy1 hy0)) (m3 (fx* 3 m4))
+           (ot (fx+ (fx* (fx- hy0 1) w) (fx- sx 1))) (om (fx+ ot w))
+           (wt (u8-vec-u32-at src ot)) (wm (u8-vec-u32-at src om))
+           (t0 (fxand wt 255)) (t1 (fxand (fxshr wt 8) 255)) (t2 (fxand (fxshr wt 16) 255)) (t3 (fxshr wt 24))
+           (n0 (fxand wm 255)) (n1 (fxand (fxshr wm 8) 255)) (n2 (fxand (fxshr wm 16) 255)) (n3 (fxshr wm 24)))
+      (h3-run2 src w (fx+ om w) 0 mh m4 (fxshl m4 1) 4.901960784313726e-4
+               (fx- t2 t0) (fx+ (fx+ t0 (fxshl t1 1)) t2) (fx- n2 n0) (fx+ (fx+ n0 (fxshl n1 1)) n2)
+               (fx- t3 t1) (fx+ (fx+ t1 (fxshl t2 1)) t3) (fx- n3 n1) (fx+ (fx+ n1 (fxshl n2 1)) n3)
+               (f64-vec-make m3 0.0) (f64-vec-make m3 0.0))))
+
+  ;; Packs combined halo columns for image columns hx0 + k .. hx0 + mw - 1, batching 2 interior columns at a time via
+  ;; h3-2cols when strictly inside [1, w - 2] x [1, h - 1].
   (def- h3-halo ((src u8-vec) (w i64) (h i64) (hx0 i64) (mw i64) (hy0 i64) (hy1 i64) (m4 i64) (k i64) (ps i64)
                  (pc f64-vec) (dst (!vec f64-vec))) -> (vec f64-vec)
-    (if (fx>= k mw)
-      dst
-      (let* ((cx (fx+ hx0 k))
-             (sx (cond ((fx< cx 0) 0) ((fx>= cx w) (fx- w 1)) (t cx)))
-             (col (if (fx= sx ps) pc (h3-col src w h sx hy0 hy1 m4))))
-        (h3-halo src w h hx0 mw hy0 hy1 m4 (fx+ k 1) sx col (vec-set dst k col)))))
+    (cond
+      ((fx>= k mw) dst)
+      ((and (fx<= (fx+ k 2) mw) (fx>= hy0 1) (fx<= hy1 (fx- h 1))
+            (fx>= (fx+ hx0 k) 1) (fx<= (fx+ (fx+ hx0 k) 3) w))
+       (let* ((sx (fx+ hx0 k))
+              (q (h3-2cols src w sx hy0 hy1 m4))
+              ((d1 (!vec f64-vec)) (vec-set dst k (car q))))
+         (h3-halo src w h hx0 mw hy0 hy1 m4 (fx+ k 2) (fx+ sx 1) (cdr q) (vec-set d1 (fx+ k 1) (cdr q)))))
+      (t (let* ((cx (fx+ hx0 k))
+                (sx (cond ((fx< cx 0) 0) ((fx>= cx w) (fx- w 1)) (t cx)))
+                (col (if (fx= sx ps) pc (h3-col src w h sx hy0 hy1 m4))))
+           (h3-halo src w h hx0 mw hy0 hy1 m4 (fx+ k 1) sx col (vec-set dst k col))))))
 
   ;; Transposes halo rows ry and ry + 1 of all three planes, loading all 6 lanes before setters to elide tag rechecks.
   (def- h3-trans2 ((hc (vec f64-vec)) (ry i64) (y2 i64) (y3 i64) (c4 i64) (c42 i64) (x i64) (cw i64)

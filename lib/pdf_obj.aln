@@ -17,10 +17,11 @@
           limits-max-pages limits-max-output limits-max-total limits-max-ops
           limits-with-max-stream limits-with-max-total limits-with-max-output limits-with-max-depth
           limits-with-max-pages limits-with-max-objects limits-with-max-xref limits-with-max-ops
-          ws? delim? regular? skip-ws parse-value parse-object parse-name-at parse-literal-at parse-hex-at
+          ws? delim? regular? skip-ws parse-value parse-content-value parse-object parse-name-at parse-literal-at parse-hex-at
           scan-regular number-token parse-number err?
           dict-get dict-get-or-null dict-has? dict-int dict-name dict-num obj-num obj-int obj-name obj-str obj-kind
-          serialize serialize-into fmt-real fmt-num escape-name escape-literal literal-len literal-byte-len hex-encode hex-val
+          serialize serialize-into fmt-real fmt-real-into! fmt-num escape-name escape-literal escape-literal-into!
+          literal-len literal-byte-len hex-encode hex-val
           kv-put kv-del)
 
   (import result :as r)
@@ -114,45 +115,37 @@
   (def number-token ((s str) (i i64) (j i64)) -> bool
     (and (fx< i j) (let ((c (byte s i))) (or (and (fx>= c 48) (fx<= c 57)) (fx= c 43) (fx= c 45) (fx= c 46)))))
 
-  ;; Counts digits and points in [i, j); returns -1 on any other byte.
-  (def- num-shape ((s str) (i i64) (j i64) (digits i64) (dots i64)) -> (values i64 i64)
-    (if (fx>= i j) (values digits dots)
+  ;; Single-pass parser for a number body [i, j) after an optional sign: validates digits/dots and accumulates integer
+  ;; value (saturated at 10^18 - 1) and decimal scale simultaneously (zero extra passes, zero multi-value closures).
+  (def- parse-num-loop ((s str) (k i64) (i i64) (j i64) (neg bool) (short bool) (digits i64) (dots i64)
+                        (val i64) (scale i64)) -> Obj
+    (if (fx>= i j)
+      (cond
+        ((or (fx< digits 1) (fx> dots 1)) (if (fx= dots 0) (PInt 0) (PReal 0.0)))
+        ((fx= dots 0) (PInt (if neg (fx- val) val)))
+        (short (let ((v (f64/ (f64 val) (f64 scale)))) (PReal (if neg (f64- 0.0 v) v))))
+        (t (let ((v (long-real s k j))) (PReal (if neg (f64- 0.0 v) v)))))
       (let ((c (byte s i)))
-        (cond ((and (fx>= c 48) (fx<= c 57)) (num-shape s (fx+ i 1) j (fx+ digits 1) dots))
-              ((fx= c 46) (num-shape s (fx+ i 1) j digits (fx+ dots 1)))
-              (t (values -1 dots))))))
-
-  ;; Accumulates decimal digits, saturating at 10^18 - 1 so the result always stays a fixnum.
-  (def- digits-val ((s str) (i i64) (j i64) (acc i64)) -> i64
-    (if (fx>= i j) acc
-      (let ((d (fx- (byte s i) 48)))
-        (if (fx>= acc 99999999999999999) (digits-val s (fx+ i 1) j 999999999999999999)
-          (digits-val s (fx+ i 1) j (fx+ (fx* acc 10) d))))))
+        (cond
+          ((and (fx>= c 48) (fx<= c 57))
+           (let ((d (fx- c 48)))
+             (if (fx= dots 0)
+               (let ((nv (if (fx>= val 99999999999999999) 999999999999999999 (fx+ (fx* val 10) d))))
+                 (parse-num-loop s k (fx+ i 1) j neg short (fx+ digits 1) 0 nv 0))
+               (let ((nv (if short (fx+ (fx* val 10) d) val))
+                     (ns (if short (fx* scale 10) scale)))
+                 (parse-num-loop s k (fx+ i 1) j neg short (fx+ digits 1) dots nv ns)))))
+          ((fx= c 46)
+           (if (fx= dots 0)
+             (parse-num-loop s k (fx+ i 1) j neg short digits 1 val 1)
+             (parse-num-loop s k (fx+ i 1) j neg nil digits (fx+ dots 1) val scale)))
+          (t (if (fx= dots 0) (PInt 0) (PReal 0.0)))))))
 
   ;; Parses a number token [i, j): PInt for integers, PReal for decimals. A malformed token (several signs or
   ;; points, no digits) yields 0, as pypdf does, rather than an error. Reals keep at most 40 significant bytes.
   (def parse-number ((s str) (i i64) (j i64)) -> Obj
     (let* ((c (byte s i)) (neg (fx= c 45)) (k (if (or (fx= c 43) (fx= c 45)) (fx+ i 1) i)))
-      (bind ((digits i64) (dots i64)) (num-shape s k j 0 0)
-        (cond
-          ((or (fx< digits 1) (fx> dots 1)) (if (fx= dots 0) (PInt 0) (PReal 0.0)))
-          ((fx= dots 0) (let ((v (digits-val s k j 0))) (PInt (if neg (fx- v) v))))
-          (t (PReal (real-of s k j neg)))))))
-
-  ;; Accumulates an exact numerator and power-of-ten divisor for short decimal tokens.
-  (def- decimal-parts ((s str) (i i64) (j i64) (v i64) (scale i64)) -> (values i64 i64)
-    (if (fx>= i j) (values v scale)
-      (let ((b (byte s i)))
-        (if (fx= b 46) (decimal-parts s (fx+ i 1) j v 1)
-          (decimal-parts s (fx+ i 1) j (fx+ (fx* v 10) (fx- b 48)) (fx* scale 10))))))
-
-  ;; Converts a validated digits-with-one-point token to a correctly rounded f64 (".5" and "4." are accepted).
-  ;; With at most 15 bytes both parts are exactly representable as doubles, so one divide gives the right rounding.
-  (def- real-of ((s str) (k i64) (j i64) (neg bool)) -> f64
-    (let ((v (if (fx<= (fx- j k) 15)
-               (bind ((num i64) (scale i64)) (decimal-parts s k j 0 0) (f64/ (f64 num) (f64 scale)))
-               (long-real s k j))))
-      (if neg (f64- 0.0 v) v)))
+      (parse-num-loop s k k j neg (fx<= (fx- j k) 15) 0 0 0 0)))
 
   ;; Long tokens keep the existing 40-byte truncation and general decimal conversion.
   (def- long-real ((s str) (k i64) (j i64)) -> f64
@@ -276,20 +269,25 @@
                 (values (PRef num g) (fx+ p 1))
                 (values (PInt num) j))))))))
 
-  ;; Parses a bare token: number (possibly the start of "N G R"), true/false/null, or a keyword (POp).
-  (def- parse-atom ((s str) (i i64) (n i64)) -> (values Obj i64)
+  ;; Parses a bare token: number (possibly "N G R" when allow-ref holds), true/false/null, or a keyword (POp).
+  (def- parse-atom-mode ((s str) (i i64) (n i64) (allow-ref bool)) -> (values Obj i64)
     (let ((j (scan-regular s i n)))
       (cond
         ((fx= j i) (values (PErr "pdf: unexpected delimiter") i))
         ((number-token s i j)
          (let ((o (parse-number s i j)))
-           (match o
-             ((PInt v) (if (and (fx>= v 0) (fx>= (byte s i) 48)) (maybe-ref s j n v nil) (values o j)))
-             (_ (values o j)))))
+           (if allow-ref
+             (match o
+               ((PInt v) (if (and (fx>= v 0) (fx>= (byte s i) 48)) (maybe-ref s j n v nil) (values o j)))
+               (_ (values o j)))
+             (values o j))))
         ((and (fx= (fx- j i) 4) (string-eq-at s i "true")) (values (PBool t) j))
         ((and (fx= (fx- j i) 5) (string-eq-at s i "false")) (values (PBool nil) j))
         ((and (fx= (fx- j i) 4) (string-eq-at s i "null")) (values (PNull) j))
         (t (values (POp (sub s i j)) j)))))
+
+  ;; Parses a bare token allowing indirect references ("N G R").
+  (def- parse-atom ((s str) (i i64) (n i64)) -> (values Obj i64) (parse-atom-mode s i n t))
 
   ;; True for objects that may not appear as array elements or dictionary values.
   (def- bad-member? ((o Obj)) -> bool (match o ((POp _) t) ((PErr _) t) (_ nil)))
@@ -347,6 +345,14 @@
   ;; Parses one object at i: nested containers are bounded by depth and element caps. Returns PErr on malformed input.
   ;; Scalars take the direct path; only containers pay for the packed element budget.
   (def parse-value ((s str) (i i64) (n i64) (depth i64) (lim Limits)) -> (values Obj i64)
+    (parse-value-mode s i n depth lim t))
+
+  ;; Parses one content-stream object at i without indirect-reference lookahead (ISO 32000-1 7.8.2).
+  (def parse-content-value ((s str) (i i64) (n i64) (depth i64) (lim Limits)) -> (values Obj i64)
+    (parse-value-mode s i n depth lim nil))
+
+  ;; Shared top-level value parser parameterized by allow-ref.
+  (def- parse-value-mode ((s str) (i i64) (n i64) (depth i64) (lim Limits) (allow-ref bool)) -> (values Obj i64)
     (let ((p (skip-ws s i n)))
       (if (fx>= p n) (values (PErr "pdf: unexpected end of data") n)
         (case (byte s p)
@@ -357,7 +363,7 @@
                   (parse-hex-at s (fx+ p 1) n)))
           ((91) (bind ((o Obj) (qr i64)) (parse-val s p n depth lim (elem-cap lim)) (values o (fxand qr 1073741823))))
           ((41 62 93 123 125) (values (PErr "pdf: unexpected delimiter") p))
-          (else (parse-atom s p n))))))
+          (else (parse-atom-mode s p n allow-ref))))))
 
   ;; Parses exactly one object from a whole string (trailing whitespace and comments allowed).
   (def parse-object ((s str)) -> (r/Result Obj str)
@@ -451,24 +457,26 @@
   ;; Serializer
   ;; ---------------------------------------------------------------------------
 
+  ;; Appends up to 4 fractional decimal digits of fp (1..9999) without trailing zeros.
+  (def- push-frac! ((sb !strbuf) (fp i64) (div i64)) -> !strbuf
+    (if (or (fx= fp 0) (fx<= div 0)) sb
+      (push-frac! (strbuf-push-byte! sb (fx+ 48 (fx/ fp div))) (fxmod fp div) (fx/ div 10))))
+
+  ;; Appends a real formatted with at most 4 decimals and no exponent ("0" for NaN/infinities, "-0" folded to "0").
+  (def fmt-real-into! ((sb !strbuf) (x f64)) -> !strbuf
+    (if (not (and (f64< x 1.0e14) (f64> x -1.0e14)))
+      (strbuf-push-byte! sb 48)
+      (let* ((neg (f64< x 0.0)) (a (if neg (f64- 0.0 x) x)) (q (f64->int (f64+ (f64* a 10000.0) 0.5))))
+        (if (fx= q 0)
+          (strbuf-push-byte! sb 48)
+          (let* ((ip (fx/ q 10000)) (fp (fxmod q 10000))
+                 ((s1 !strbuf) (if neg (strbuf-push-byte! sb 45) sb))
+                 ((s2 !strbuf) (strbuf-push-i64! s1 ip)))
+            (if (fx= fp 0) s2 (push-frac! (strbuf-push-byte! s2 46) fp 1000)))))))
+
   ;; Formats a real with at most 4 decimals and no exponent ("0" for NaN and infinities, "-0" folded to "0").
   (def fmt-real ((x f64)) -> str
-    (if (not (and (f64< x 1.0e14) (f64> x -1.0e14))) "0"
-      (let* ((neg (f64< x 0.0)) (a (if neg (f64- 0.0 x) x)) (q (f64->int (f64+ (f64* a 10000.0) 0.5)))
-             (ip (fx/ q 10000)) (fp (fxmod q 10000)))
-        (cond
-          ((fx= q 0) "0")
-          ((fx= fp 0) (cat (if neg "-" "") (str ip)))
-          (t (cat (if neg "-" "") (str ip) "." (frac-digits fp)))))))
-
-  ;; Four-digit fraction with trailing zeros removed.
-  (def- frac-digits ((fp i64)) -> str
-    (let* ((s (str (fx+ fp 10000))) (body (sub s 1 5)))
-      (trim-zeros body (len body))))
-
-  ;; Drops trailing '0' bytes.
-  (def- trim-zeros ((s str) (k i64)) -> str
-    (if (and (fx> k 1) (fx= (byte s (fx- k 1)) 48)) (trim-zeros s (fx- k 1)) (sub s 0 k)))
+    (strbuf-to-str (fmt-real-into! (strbuf-new 24) x)))
 
   ;; Formats an object's number: integers as-is, reals through fmt-real.
   (def fmt-num ((o Obj)) -> str (match o ((PInt v) (str v)) ((PReal v) (fmt-real v)) (_ "0")))
@@ -530,10 +538,14 @@
   (def- lit-len-loop ((s str) (i i64) (acc i64)) -> i64
     (if (fx>= i (len s)) acc (lit-len-loop s (fx+ i 1) (fx+ acc (literal-byte-len (byte s i))))))
 
+  ;; Appends the escaped literal-string form "(...)" directly into sb.
+  (def escape-literal-into! ((sb !strbuf) (s str)) -> !strbuf
+    (strbuf-push-byte! (lit-into (strbuf-push-byte! sb 40) s 0) 41))
+
   ;; The literal-string form "(...)" of a byte string.
   (def escape-literal ((s str)) -> str
     (if (fx= (plain-end s 0 (len s)) (len s)) (cat "(" s ")")
-      (strbuf-to-str (strbuf-push-byte! (lit-into (strbuf-push-byte! (strbuf-new (fx+ (len s) 16)) 40) s 0) 41))))
+      (strbuf-to-str (escape-literal-into! (strbuf-new (fx+ (len s) 16)) s))))
 
   ;; Hex string form "<...>" of a byte string.
   (def hex-encode ((s str)) -> str (strbuf-to-str (strbuf-push-byte! (hex-into (strbuf-push-byte! (strbuf-new (fx+ (fx* 2 (len s)) 2)) 60) s 0) 62)))
@@ -562,7 +574,7 @@
       ((PNull) (strbuf-push-str! sb "null"))
       ((PBool v) (strbuf-push-str! sb (if v "true" "false")))
       ((PInt v) (strbuf-push-i64! sb v))
-      ((PReal v) (strbuf-push-str! sb (fmt-real v)))
+      ((PReal v) (fmt-real-into! sb v))
       ((PName v) (name-into (strbuf-push-byte! sb 47) v 0))
       ((PStr v) (strbuf-push-byte! (lit-into (strbuf-push-byte! sb 40) v 0) 41))
       ((PArr xs) (strbuf-push-byte! (arr-into (strbuf-push-byte! sb 91) xs 0) 93))
