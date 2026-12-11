@@ -488,7 +488,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **179** Lean 4 proof files prove **9,502 public / 11,789 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **181** Lean 4 proof files prove **9,524 public / 11,818 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto & MVC:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`
@@ -672,16 +672,16 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Total Theorems:** 97
   - **Make Target / Notes:** `make verify-game` (fresh `alien-lean` extraction check over `lib/game/{core_step,agin_frame,agdl_frame,agst_frame,agmp_guard,rollback,math3d_guard,net_frame_guard,audio_guard,cam3d_guard,lockstep_guard,agmp_v2_guard,depth3d_guard}.aln` + 90 Init-only theorems covering fixed-timestep bounds G-P1, AGIN/AGDL binary framing G-P2, AGMP v1 fuel/depth/IEEE-754 canonicalizer G-P3, AGST v1 snapshot envelope bounds G-P4, deterministic rollback & ghost replay safety G-P5, 3D projection near-plane & budget safety G-P6, rollback P2P packet framing & horizon bounds G-P7, AudioWorklet audio_rt synth64 bounds G-P8, 6-DOF camera/ring/particle bounds G-P9, cross-ISA replay/ring lockstep invariants G-P10, AGMP v2 reactive conditional/telemetry/desugaring bounds G-P11, and WebGL2 hardware Z-buffer/point-light/boss-arena bounds G-P12; see [AlienGames Design](ALIEN-GAMES-DESIGN.md))
 - **AlienKey Credential Vault & Blind Agent Auth:**
-  - **Directory / Files:** [`bench/verify/vault/`](../bench/verify/vault/) (`OsVaultExtracted`, `OsVaultLockDag`, `AlienOsVaultCert`, `OsVaultSafety`, `OsVaultObligations`, `OsVaultSmExtracted`, `OsVaultStateSafety`, `OsVaultV2Extracted`, `OsVaultV2Safety`, `OsVaultV2SmExtracted`, `OsVaultV2StateSafety`)
-  - **Files:** 11
-  - **Public Theorems:** 147
-  - **Total Theorems:** 181
-  - **Make Target / Notes:** `make verify-alienvault` (also run by `make verify` and `make check`; byte-exact `alien-lean` extraction of all 18 v1 roots of `lib/os_vault_access.aln`, stateful `lib/os_vault_sm.aln`, 11 v2 roots of `lib/os_vault_v2_access.aln`, and stateful `lib/os_vault_v2_sm.aln`, universal `V1..V20`, multi-step inductive `S1..S6`, v2 `V2_1..V2_17` and multi-step inductive `VS1..VS8` proofs, strict lock DAG acyclicity, 60 executable witnesses, 70 mutants across v1+v2, and 5 pinned `AOSVP1` policy digests; see [AlienKey Vault Design](ALIEN-OS-VAULT-DESIGN.md) and [AlienKey v2 Amendment](ALIEN-OS-VAULT-V2-DESIGN.md))
+  - **Directory / Files:** [`bench/verify/vault/`](../bench/verify/vault/) (`OsVaultExtracted`, `OsVaultLockDag`, `AlienOsVaultCert`, `OsVaultSafety`, `OsVaultObligations`, `OsVaultSmExtracted`, `OsVaultStateSafety`, `OsVaultV2Extracted`, `OsVaultV2Safety`, `OsVaultV2SmExtracted`, `OsVaultV2StateSafety`, `OsVaultPqExtracted`, `OsVaultPqSafety`)
+  - **Files:** 13
+  - **Public Theorems:** 169
+  - **Total Theorems:** 210
+  - **Make Target / Notes:** `make verify-alienvault` (also run by `make verify` and `make check`; byte-exact `alien-lean` extraction of all 18 v1 roots of `lib/os_vault_access.aln`, stateful `lib/os_vault_sm.aln`, 11 v2 roots of `lib/os_vault_v2_access.aln`, stateful `lib/os_vault_v2_sm.aln`, and 7 PQ hybrid roots `PQ-0..PQ-6` of `lib/os_vault_pq_access.aln`, universal `V1..V20`, multi-step inductive `S1..S6`, v2 `V2_1..V2_17`, multi-step inductive `VS1..VS8`, PQ hybrid `PQ1..PQ11` incl. constructive finite-set quorum intersection & chain-wide vote-linearization unique finality, strict lock DAG acyclicity, 60 executable witnesses, 70+ mutants, byte-mutation fuzz suite, and 5 pinned `AOSVP1` policy digests; see [AlienKey Vault Design](ALIEN-OS-VAULT-DESIGN.md), [AlienKey v2 Amendment](ALIEN-OS-VAULT-V2-DESIGN.md), and [AlienKey v2.1 PQ Hybrid Amendment](ALIEN-OS-VAULT-V2-PQ-DESIGN.md))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **179**
-  - **Public Theorems:** **9,502**
-  - **Total Theorems:** **11,789**
+  - **Files:** **181**
+  - **Public Theorems:** **9,524**
+  - **Total Theorems:** **11,818**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
