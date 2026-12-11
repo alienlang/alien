@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 178 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 179 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3098,10 +3098,14 @@ def xa_air_lv_fs_match_hdr(blocks: list[Any], hbi: int, nb: int, blkidx, vt):
             (
                 lambda hi1:
                     (
-                        cons(
-                            xa_air_v_dst_name(head(xa_air_inst_dsts(hi1))),
-                            xa_air_lv_fs_pidx(hps, xa_air_v_op_arg1(head(xa_air_inst_args(hi1))), 0)
-                        )
+                        (
+                            lambda pidx:
+                                (
+                                    cons(xa_air_v_dst_name(head(xa_air_inst_dsts(hi1))), pidx)
+                                    if numberp(pidx)
+                                    else cons(xa_air_v_dst_name(head(xa_air_inst_dsts(hi1))), head(xa_air_inst_args(hi1)))
+                                )
+                        )(xa_air_lv_fs_pidx(hps, xa_air_v_op_arg1(head(xa_air_inst_args(hi1))), 0))
                         if (al_equal(str(xa_air_inst_op(hi1)), "l.val.bits") and
                             pairp(xa_air_inst_dsts(hi1)) and
                             pairp(xa_air_inst_args(hi1)) and
@@ -3319,6 +3323,18 @@ def xa_air_lv_fs_clone_ps(hps, pfx, i: int, pacc, vacc):
         pd = ([nm, xa_air_v_param_type(p)] if (fs is None) else [nm, xa_air_v_param_type(p), fs])
         return xa_air_lv_fs_clone_ps(tail(hps), pfx, al_wrap((i + 1)), cons(pd, pacc), cons([sym("var"), nm], vacc))
 
+# Check whether two AIR block-param lists share exact arity and parameter types.
+# local
+def xa_air_lv_fs_ptys_match_p(ps1, ps2):
+    if ((ps1 is None) and (ps2 is None)):
+        return True
+    elif ((ps1 is None) or (ps2 is None)):
+        return None
+    elif al_equal(xa_air_v_param_type(head(ps1)), xa_air_v_param_type(head(ps2))):
+        return xa_air_lv_fs_ptys_match_p(tail(ps1), tail(ps2))
+    else:
+        return None
+
 # Apply 2-wide `(vec f64 2)` early-exit search vectorization to matched loop `spec` in `fn`.
 # local
 def xa_air_lv_fs_apply(fn, spec):
@@ -3350,11 +3366,16 @@ def xa_air_lv_fs_apply(fn, spec):
                                         (
                                             lambda abi:
                                                 (
-                                                    anm
-                                                    if ((not (abi is None)) and
-                                                        al_num_eq(xa_list_len(xa_air_blk_params(al_vec_ref(blocks, abi))), xa_list_len(hps)))
-                                                    else hnm
-                                                )
+                                                    lambda ablk:
+                                                        (
+                                                            anm
+                                                            if ((not (ablk is None)) and
+                                                                al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(ablk), "loop-header")) and
+                                                                al_equal(xa_air_v_op_arg2(ta1), xa_air_v_op_arg2(ta2)) and
+                                                                al_truthy(xa_air_lv_fs_ptys_match_p(xa_air_blk_params(ablk), hps)))
+                                                            else hnm
+                                                        )
+                                                )((None if (abi is None) else al_vec_ref(blocks, abi)))
                                         )((None if (anm is None) else xa_air_fn_blkidx(fn).get(anm)))
                                 )((xa_air_v_op_arg1(alt) if al_eq(xa_air_v_op_tag(alt), sym("blk-ref")) else None))
                         )((ta2 if al_equal(xa_air_v_op_arg1(ta1), hnm) else ta1))
@@ -3375,12 +3396,8 @@ def xa_air_lv_fs_apply(fn, spec):
     vp = xa_air_lv_fs_clone_ps(hps, (pfx + "vp"), 0, None, None)
     lim_b_nm = (pfx + "lb")
     lim2_nm = (pfx + "l2")
-    pre_i0 = (
-        [xa_air_mk_inst([[lim_b_nm, "i64"]], "l.val.bits", [nth(lim_pidx, tail(pp))], None, None, None)]
-        if numberp(lim_pidx)
-        else None
-    )
-    lim_src = ([sym("var"), lim_b_nm] if numberp(lim_pidx) else lim_op)
+    pre_i0 = ([xa_air_mk_inst([[lim_b_nm, "i64"]], "l.val.bits", [nth(lim_pidx, tail(pp))], None, None, None)] if numberp(lim_pidx) else ([xa_air_mk_inst([[lim_b_nm, "i64"]], "l.val.bits", [lim_pidx], None, None, None)] if pairp(lim_pidx) else None))
+    lim_src = ([sym("var"), lim_b_nm] if (not (lim_pidx is None)) else lim_op)
     pre_i1 = cons(
         xa_air_mk_inst([[lim2_nm, "i64"]], "l.sub", [lim_src, [sym("imm-i"), 8]], None, None, None),
         pre_i0

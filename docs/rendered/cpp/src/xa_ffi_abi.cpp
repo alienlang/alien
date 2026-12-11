@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 207 fns, 0 structs | 1 effectful]
+// [Alien pure view (cpp) | 208 fns, 0 structs | 1 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3467,31 +3467,51 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
-/// Classify Win64 x86-64 arguments: single positional slot 0..3 in regs, 4..15 at `[rsp + 32 + (slot - 4)*8]`.
-[[nodiscard]] AlVal xa_ffi_classify_win64_loop(auto ps, auto idx, auto acc) {
+/// Classify Win64 x86-64 arguments: single positional slot 0..3 in regs, 4..15 at `[rsp + 32 + (slot - 4)*8]` (`c-bytes` takes 2 slots).
+[[nodiscard]] AlVal xa_ffi_classify_win64_at(auto ps, auto idx, auto pos, auto acc) {
   if (al_is_null(ps)) {
     return al_reverse(acc);
   } else {
     const auto ty = xa_ffi_param_ty_of(al_head(ps));
     const auto sz = xa_ffi_type_size(ty);
-    const auto cls = [&]() -> AlVal {
-      if (idx < int64_t{4}) {
-        if (al_truthy(xa_ffi_type_is_fpr_p(ty))) {
-          return "fpr";
+    if (al_equal(ty, "c-bytes")) {
+      const auto p_cls = ((pos < int64_t{4}) ? "gpr" : "stack");
+      const auto p_slot = al_if((pos < int64_t{4}), [&]() { return pos; }, [&]() { return al_fx_add(int64_t{32}, al_fx_mul(al_fx_sub(pos, int64_t{4}), int64_t{8})); });
+      const auto p1 = al_fx_add(pos, int64_t{1});
+      const auto l_cls = ((p1 < int64_t{4}) ? "gpr" : "stack");
+      const auto l_slot = al_if((p1 < int64_t{4}), [&]() { return p1; }, [&]() { return al_fx_add(int64_t{32}, al_fx_mul(al_fx_sub(p1, int64_t{4}), int64_t{8})); });
+      return xa_ffi_classify_win64_at(
+        al_tail(ps),
+        al_fx_add(idx, int64_t{1}),
+        al_fx_add(pos, int64_t{2}),
+        al_cons(al_list(idx, "cbytes", al_cons(p_cls, p_slot), al_cons(l_cls, l_slot)), acc)
+      );
+    } else {
+      const auto cls = [&]() -> AlVal {
+        if (pos < int64_t{4}) {
+          if (al_truthy(xa_ffi_type_is_fpr_p(ty))) {
+            return "fpr";
+          } else {
+            return "gpr";
+          }
         } else {
-          return "gpr";
+          return "stack";
         }
-      } else {
-        return "stack";
-      }
-    }();
-    const auto slot = al_if((idx < int64_t{4}), [&]() { return idx; }, [&]() { return al_fx_add(int64_t{32}, al_fx_mul(al_fx_sub(idx, int64_t{4}), int64_t{8})); });
-    return xa_ffi_classify_win64_loop(
-      al_tail(ps),
-      al_fx_add(idx, int64_t{1}),
-      al_cons(al_list(idx, cls, slot, sz), acc)
-    );
+      }();
+      const auto slot = al_if((pos < int64_t{4}), [&]() { return pos; }, [&]() { return al_fx_add(int64_t{32}, al_fx_mul(al_fx_sub(pos, int64_t{4}), int64_t{8})); });
+      return xa_ffi_classify_win64_at(
+        al_tail(ps),
+        al_fx_add(idx, int64_t{1}),
+        al_fx_add(pos, int64_t{1}),
+        al_cons(al_list(idx, cls, slot, sz), acc)
+      );
+    }
   }
+}
+
+/// Wrapper for Win64 argument classification starting at positional slot `idx`.
+[[nodiscard]] AlVal xa_ffi_classify_win64_loop(auto ps, auto idx, auto acc) {
+  return xa_ffi_classify_win64_at(ps, idx, idx, acc);
 }
 
 /// Classify independent-counter 8-byte-stack ABI arguments (SysV x86-64 with max-gpr=6; Linux AAPCS64 with max-gpr=8).

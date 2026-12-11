@@ -1864,7 +1864,7 @@ private fun xaFfiCstrDefsRegP(ins: Any?, r: Any?): Any? {
                 !(r == 8L) &&
                 !(r == 9L))
         }
-        op == 15L -> {
+        (op == 15L || op == 70L) -> {
             return nth(1L, ins) == r
         }
         (op == 2L || op == 38L) -> {
@@ -1879,7 +1879,7 @@ private fun xaFfiCstrDefsRegP(ins: Any?, r: Any?): Any? {
     }
 }
 
-// Worklist check proving GPR `r` is dead on every path in `wl`.
+// Worklist check proving GPR `r` is dead on every path in `wl` (fails closed at end-of-stream).
 private fun xaFfiCstrRegDeadWl(wl: Any?, r: Any?, tails: Any?, seen: Any?): Any? {
     if (wl == null) {
         return true
@@ -1887,11 +1887,11 @@ private fun xaFfiCstrRegDeadWl(wl: Any?, r: Any?, tails: Any?, seen: Any?): Any?
         val xs = wl.first
         val rest = wl.second
         when {
-            xs == null -> {
-                return xaFfiCstrRegDeadWl(rest, r, tails, seen)
-            }
-            !pairp(xs.first) -> {
+            (xs == null || !pairp(xs.first)) -> {
                 return null
+            }
+            ((r == 0L || r == 10L || r == 11L) && xaFfiCstrMirBailBlkP(xs) != null) -> {
+                return xaFfiCstrRegDeadWl(rest, r, tails, seen)
             }
             xs.first.first == 21L -> {
                 if (r == 0L) {
@@ -2381,8 +2381,8 @@ private fun xaFfiCstrEmitByteLd(dst: Any?, base: Any?, idx: Any?, disp: Any?, on
 }
 
 // Emit one reachable non-bailout MIR block's verified/rewritten instructions onto reversed `acc`.
-// `cfg` is `(lm cl-map allowed framed-p drop-frame only-bor hreg l-bail pfx tails)`. Returns `(acc cnt ub)` or `'fail`.
-private fun xaFfiCstrEmitInsts(xs: Any?, cfg: Any?, cnt: Any?, ub: Any?, dead: Any?, acc: Any?): Any? {
+// `cfg` is `(lm cl-map allowed framed-p drop-frame only-bor hreg l-bail pfx tails nxt)`. Returns `(acc cnt ub)` or `'fail`.
+private fun xaFfiCstrEmitInsts(xs: Any?, fall: Any?, cfg: Any?, cnt: Any?, ub: Any?, dead: Any?, acc: Any?): Any? {
     if (xs == null) {
         return listOf(acc, cnt, ub)
     } else {
@@ -2403,6 +2403,7 @@ private fun xaFfiCstrEmitInsts(xs: Any?, cfg: Any?, cnt: Any?, ub: Any?, dead: A
             dead != null -> {
                 return xaFfiCstrEmitInsts(
                     rest,
+                    fall,
                     cfg,
                     cnt,
                     ub,
@@ -2425,7 +2426,7 @@ private fun xaFfiCstrEmitInsts(xs: Any?, cfg: Any?, cnt: Any?, ub: Any?, dead: A
                 if (mp == null) {
                     return "fail"
                 } else {
-                    return xaFfiCstrEmitInsts(cddr(rest).second, cfg, cnt, ub, true, Pair(listOf(7L, mp), acc))
+                    return xaFfiCstrEmitInsts(cddr(rest).second, fall, cfg, cnt, ub, true, Pair(listOf(7L, mp), acc))
                 }
             }
             (framedP != null &&
@@ -2438,14 +2439,14 @@ private fun xaFfiCstrEmitInsts(xs: Any?, cfg: Any?, cnt: Any?, ub: Any?, dead: A
                 val acc1 = if (dropFr != null) acc else Pair(listOf(19L, 5L), Pair(listOf(1L, 4L, 5L), acc))
                 when {
                     eop == 21L -> {
-                        return xaFfiCstrEmitInsts(rest.second.second, cfg, cnt, ub, true, Pair(ex, acc1))
+                        return xaFfiCstrEmitInsts(rest.second.second, fall, cfg, cnt, ub, true, Pair(ex, acc1))
                     }
                     eop == 7L -> {
                         val mp = xaFfiCstrMapCallee(nth(1L, ex), clMap)
                         if (mp == null) {
                             return "fail"
                         } else {
-                            return xaFfiCstrEmitInsts(rest.second.second, cfg, cnt, ub, true, Pair(listOf(7L, mp), acc1))
+                            return xaFfiCstrEmitInsts(rest.second.second, fall, cfg, cnt, ub, true, Pair(listOf(7L, mp), acc1))
                         }
                     }
                     else -> {
@@ -2454,17 +2455,18 @@ private fun xaFfiCstrEmitInsts(xs: Any?, cfg: Any?, cnt: Any?, ub: Any?, dead: A
                 }
             }
             (!(framedP != null) && op == 21L) -> {
-                return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, true, Pair(ins, acc))
+                return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, true, Pair(ins, acc))
             }
             (op == 7L || op == 8L) -> {
                 val tg = nth(1L, ins)
                 when {
                     lm.containsKey(tg) -> {
-                        return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, true, Pair(listOf(7L, lm[tg]), acc))
+                        return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, true, Pair(listOf(7L, lm[tg]), acc))
                     }
                     (!(framedP != null) && (xaFfiCstrMapCallee(tg, clMap)) != null) -> {
                         return xaFfiCstrEmitInsts(
                             rest,
+                            fall,
                             cfg,
                             cnt,
                             ub,
@@ -2481,6 +2483,7 @@ private fun xaFfiCstrEmitInsts(xs: Any?, cfg: Any?, cnt: Any?, ub: Any?, dead: A
                 if (stringp(nth(1L, ins)) && lm.containsKey(nth(2L, ins))) {
                     return xaFfiCstrEmitInsts(
                         rest,
+                        fall,
                         cfg,
                         cnt,
                         ub,
@@ -2491,13 +2494,14 @@ private fun xaFfiCstrEmitInsts(xs: Any?, cfg: Any?, cnt: Any?, ub: Any?, dead: A
                     return "fail"
                 }
             }
-            op == 9L -> {
+            (framedP != null && !(dropFr != null) && op == 9L) -> {
                 val mp = xaFfiCstrMapCallee(nth(1L, ins), clMap)
                 if (mp == null) {
                     return "fail"
                 } else {
                     return xaFfiCstrEmitInsts(
                         rest,
+                        fall,
                         cfg,
                         cnt,
                         true,
@@ -2514,7 +2518,7 @@ private fun xaFfiCstrEmitInsts(xs: Any?, cfg: Any?, cnt: Any?, ub: Any?, dead: A
                     numberp(disp) &&
                     ((framedP != null && !(dropFr != null) && b == 5L && disp < 0L) ||
                         (xaFfiCstrRegOkP(b, allowed) != null && (disp == 6L || (d == b && b == hreg && disp == 14L))))) {
-                    return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, null, Pair(ins, acc))
+                    return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, null, Pair(ins, acc))
                 } else {
                     return "fail"
                 }
@@ -2526,7 +2530,7 @@ private fun xaFfiCstrEmitInsts(xs: Any?, cfg: Any?, cnt: Any?, ub: Any?, dead: A
                     numberp(nth(2L, ins)) &&
                     nth(2L, ins) < 0L &&
                     xaFfiCstrRegOkP(nth(3L, ins), allowed) != null) {
-                    return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, null, Pair(ins, acc))
+                    return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, null, Pair(ins, acc))
                 } else {
                     return "fail"
                 }
@@ -2538,7 +2542,7 @@ private fun xaFfiCstrEmitInsts(xs: Any?, cfg: Any?, cnt: Any?, ub: Any?, dead: A
                     numberp(nth(2L, ins)) &&
                     nth(2L, ins) < 0L &&
                     numberp(nth(3L, ins))) {
-                    return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, null, Pair(ins, acc))
+                    return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, null, Pair(ins, acc))
                 } else {
                     return "fail"
                 }
@@ -2552,11 +2556,23 @@ private fun xaFfiCstrEmitInsts(xs: Any?, cfg: Any?, cnt: Any?, ub: Any?, dead: A
                     !(b == 11L) &&
                     numberp(disp) &&
                     disp >= 14L) {
-                    val br = xaFfiCstrEmitByteLd(d, b, null, disp, onlyBor, hreg, pfx, cnt, rest, tails, acc)
+                    val br = xaFfiCstrEmitByteLd(
+                        d,
+                        b,
+                        null,
+                        disp,
+                        onlyBor,
+                        hreg,
+                        pfx,
+                        cnt,
+                        xaAppendFast(rest, fall),
+                        tails,
+                        acc
+                    )
                     if (br == "fail") {
                         return "fail"
                     } else {
-                        return xaFfiCstrEmitInsts(rest, cfg, br.first, ub, null, br.second)
+                        return xaFfiCstrEmitInsts(rest, fall, cfg, br.first, ub, null, br.second)
                     }
                 } else {
                     return "fail"
@@ -2574,18 +2590,30 @@ private fun xaFfiCstrEmitInsts(xs: Any?, cfg: Any?, cnt: Any?, ub: Any?, dead: A
                     !(ix == 11L) &&
                     numberp(disp) &&
                     disp >= 14L) {
-                    val br = xaFfiCstrEmitByteLd(d, b, ix, disp, onlyBor, hreg, pfx, cnt, rest, tails, acc)
+                    val br = xaFfiCstrEmitByteLd(
+                        d,
+                        b,
+                        ix,
+                        disp,
+                        onlyBor,
+                        hreg,
+                        pfx,
+                        cnt,
+                        xaAppendFast(rest, fall),
+                        tails,
+                        acc
+                    )
                     if (br == "fail") {
                         return "fail"
                     } else {
-                        return xaFfiCstrEmitInsts(rest, cfg, br.first, ub, null, br.second)
+                        return xaFfiCstrEmitInsts(rest, fall, cfg, br.first, ub, null, br.second)
                     }
                 } else {
                     return "fail"
                 }
             }
             xaFfiCstrAluOkP(ins, allowed) != null -> {
-                return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, null, Pair(ins, acc))
+                return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, null, Pair(ins, acc))
             }
             else -> {
                 return "fail"
@@ -2608,6 +2636,9 @@ private fun xaFfiCstrEmitBlks(blks: Any?, seen: Any?, bailBm: Any?, cfg: Any?, p
             val lbl = b.first
             val lm = nth(0L, cfg)
             val lBail = nth(7L, cfg)
+            val tails = nth(9L, cfg)
+            val nxt = nth(10L, cfg)
+            val fall = if (nxt.containsKey(lbl)) Pair(listOf(0L, nxt[lbl]), tails[nxt[lbl]]) else null
             val acc0 = Pair(listOf(0L, lm[lbl]), acc)
             val acc1 = if (lbl == entry) xaRevPrepend(proIr, acc0) else acc0
             if (bailBm[lbl] != null) {
@@ -2623,7 +2654,7 @@ private fun xaFfiCstrEmitBlks(blks: Any?, seen: Any?, bailBm: Any?, cfg: Any?, p
                     Pair(listOf(7L, lBail), acc1)
                 )
             } else {
-                val r = xaFfiCstrEmitInsts(b.second, cfg, cnt, ub, null, acc1)
+                val r = xaFfiCstrEmitInsts(b.second, fall, cfg, cnt, ub, null, acc1)
                 if (r == "fail") {
                     return "fail"
                 } else {
@@ -2719,7 +2750,19 @@ fun xaFfiCstrCloneOne(hlbl: Any?, uIr: Any?, clMap: Any?, onlyBor: Any?, cregs: 
         val blks = if (hoist == null) blks0 else Pair(Pair(hlbl, xaAppendFast(nth(1L, hoist), Pair(listOf(2L, hreg, hreg, 14L), nth(2L, hoist)))), blks0.second)
         val lBail = pfx + "bail"
         val tails = xaBeX64LeafLabelTails(rest, emptyMap())
-        val cfg = listOf((lm + (hlbl to lCl)), clMap, allowed, framedP, dropFr, onlyBor, hreg, lBail, pfx, tails)
+        val cfg = listOf(
+            (lm + (hlbl to lCl)),
+            clMap,
+            allowed,
+            framedP,
+            dropFr,
+            onlyBor,
+            hreg,
+            lBail,
+            pfx,
+            tails,
+            nxt0
+        )
         val er = if (seen == "fail") "fail" else xaFfiCstrEmitBlks(blks, seen, bailBm, cfg, proIr, hlbl, 0L, null, null)
         if (er == "fail") {
             return null

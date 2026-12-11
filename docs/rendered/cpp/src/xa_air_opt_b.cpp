@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 178 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 179 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -5012,7 +5012,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
           al_is_pair(xa_air_inst_dsts(hi1)) &&
           al_is_pair(xa_air_inst_args(hi1)) &&
           al_eq(xa_air_v_op_tag(al_head(xa_air_inst_args(hi1))), al_sym("var"))) {
-          return al_cons(xa_air_v_dst_name(al_head(xa_air_inst_dsts(hi1))), xa_air_lv_fs_pidx(hps, xa_air_v_op_arg1(al_head(xa_air_inst_args(hi1))), int64_t{0}));
+          const auto pidx = xa_air_lv_fs_pidx(hps, xa_air_v_op_arg1(al_head(xa_air_inst_args(hi1))), int64_t{0});
+          if (al_is_int(pidx)) {
+            return al_cons(xa_air_v_dst_name(al_head(xa_air_inst_dsts(hi1))), pidx);
+          } else {
+            return al_cons(xa_air_v_dst_name(al_head(xa_air_inst_dsts(hi1))), al_head(xa_air_inst_args(hi1)));
+          }
         } else {
           return nullptr;
         }
@@ -5288,6 +5293,20 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
+/// Check whether two AIR block-param lists share exact arity and parameter types.
+// local
+[[nodiscard]] AlVal xa_air_lv_fs_ptys_match_p(auto ps1, auto ps2) {
+  if (al_is_null(ps1) && al_is_null(ps2)) {
+    return true;
+  } else if (al_is_null(ps1) || al_is_null(ps2)) {
+    return nullptr;
+  } else if (al_equal(xa_air_v_param_type(al_head(ps1)), xa_air_v_param_type(al_head(ps2)))) {
+    return xa_air_lv_fs_ptys_match_p(al_tail(ps1), al_tail(ps2));
+  } else {
+    return nullptr;
+  }
+}
+
 /// Apply 2-wide `(vec f64 2)` early-exit search vectorization to matched loop `spec` in `fn`.
 // local
 [[nodiscard]] AlVal xa_air_lv_fs_apply(auto fn, auto spec) {
@@ -5316,8 +5335,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
       const auto alt = al_if(al_equal(xa_air_v_op_arg1(ta1), hnm), [&]() { return ta2; }, [&]() { return ta1; });
       const auto anm = al_if(al_eq(xa_air_v_op_tag(alt), al_sym("blk-ref")), [&]() { return xa_air_v_op_arg1(alt); }, [&]() { return nullptr; });
       const auto abi = al_if(al_is_null(anm), [&]() { return nullptr; }, [&]() { return al_get(xa_air_fn_blkidx(fn), anm); });
-      if ((!al_is_null(abi)) &&
-        (xa_list_len(xa_air_blk_params(al_vec_ref(blocks, abi))) == xa_list_len(hps))) {
+      const auto ablk = al_if(al_is_null(abi), [&]() { return nullptr; }, [&]() { return al_vec_ref(blocks, abi); });
+      if ((!al_is_null(ablk)) &&
+        al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(ablk), "loop-header")) &&
+        al_equal(xa_air_v_op_arg2(ta1), xa_air_v_op_arg2(ta2)) &&
+        al_truthy(xa_air_lv_fs_ptys_match_p(xa_air_blk_params(ablk), hps))) {
         return anm;
       } else {
         return hnm;
@@ -5348,11 +5370,22 @@ template <typename C> inline auto al_reverse(const C& xs) {
           nullptr
         )
       );
+    } else if (al_is_pair(lim_pidx)) {
+      return al_list(
+        xa_air_mk_inst(
+          al_list(al_list(lim_b_nm, "i64")),
+          "l.val.bits",
+          al_list(lim_pidx),
+          nullptr,
+          nullptr,
+          nullptr
+        )
+      );
     } else {
       return nullptr;
     }
   }();
-  const auto lim_src = al_if(al_is_int(lim_pidx), [&]() { return al_list(al_sym("var"), lim_b_nm); }, [&]() { return lim_op; });
+  const auto lim_src = al_if((!al_is_null(lim_pidx)), [&]() { return al_list(al_sym("var"), lim_b_nm); }, [&]() { return lim_op; });
   const auto pre_i1 = al_cons(xa_air_mk_inst(
     al_list(al_list(lim2_nm, "i64")),
     "l.sub",

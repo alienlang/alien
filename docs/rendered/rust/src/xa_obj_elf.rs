@@ -1899,7 +1899,7 @@ fn xa_ffi_cstr_defs_reg_p(ins: Val, r: Val) -> Val {
         } else {
             None
         }
-    } else if (op == 15) {
+    } else if ((op == 15) || (op == 70)) {
         (nth(1, ins) == r)
     } else if ((op == 2) || (op == 38)) {
         ((nth(1, ins) == r) && (!(nth(2, ins) == r)))
@@ -1910,7 +1910,7 @@ fn xa_ffi_cstr_defs_reg_p(ins: Val, r: Val) -> Val {
     }
 }
 
-/// Worklist check proving GPR `r` is dead on every path in `wl`.
+/// Worklist check proving GPR `r` is dead on every path in `wl` (fails closed at end-of-stream).
 // local
 fn xa_ffi_cstr_reg_dead_wl(wl: Val, r: Val, tails: Val, seen: Val) -> Val {
     if wl.is_none() {
@@ -1918,10 +1918,10 @@ fn xa_ffi_cstr_reg_dead_wl(wl: Val, r: Val, tails: Val, seen: Val) -> Val {
     } else {
         let xs = head(wl);
         let rest = tail(wl);
-        if xs.is_none() {
-            xa_ffi_cstr_reg_dead_wl(rest, r, tails, seen)
-        } else if (!pairp(head(xs))) {
+        if (xs.is_none() || (!pairp(head(xs)))) {
             None
+        } else if (((r == 0) || (r == 10) || (r == 11)) && al_truthy(&(xa_ffi_cstr_mir_bail_blk_p(xs)))) {
+            xa_ffi_cstr_reg_dead_wl(rest, r, tails, seen)
         } else if (head(head(xs)) == 21) {
             if (r == 0) {
                 None
@@ -2341,9 +2341,9 @@ fn xa_ffi_cstr_emit_byte_ld(dst: Val, base: Val, idx: Val, disp: Val, only_bor: 
 }
 
 /// Emit one reachable non-bailout MIR block's verified/rewritten instructions onto reversed `acc`.
-/// `cfg` is `(lm cl-map allowed framed-p drop-frame only-bor hreg l-bail pfx tails)`. Returns `(acc cnt ub)` or `'fail`.
+/// `cfg` is `(lm cl-map allowed framed-p drop-frame only-bor hreg l-bail pfx tails nxt)`. Returns `(acc cnt ub)` or `'fail`.
 // local
-fn xa_ffi_cstr_emit_insts(xs: Val, cfg: Val, cnt: Val, ub: Val, dead: Val, acc: Val) -> Val {
+fn xa_ffi_cstr_emit_insts(xs: Val, fall: Val, cfg: Val, cnt: Val, ub: Val, dead: Val, acc: Val) -> Val {
     if xs.is_none() {
         vec![acc, cnt, ub]
     } else {
@@ -2361,7 +2361,7 @@ fn xa_ffi_cstr_emit_insts(xs: Val, cfg: Val, cnt: Val, ub: Val, dead: Val, acc: 
         let rest = tail(xs);
         let op = (if pairp(ins) { head(ins) } else { None });
         if al_truthy(&(dead)) {
-            xa_ffi_cstr_emit_insts(rest, cfg, cnt, ub, true, (if ((ins == vec![51]) || (ins == vec![191])) { cons(ins, acc) } else { acc }))
+            xa_ffi_cstr_emit_insts(rest, fall, cfg, cnt, ub, true, (if ((ins == vec![51]) || (ins == vec![191])) { cons(ins, acc) } else { acc }))
         } else if al_truthy(&(xa_ffi_cstr_mir_bail_blk_p(xs))) {
             vec![cons(vec![7, l_bail], acc), cnt, true]
         } else if (al_truthy(&(drop_fr)) &&
@@ -2376,7 +2376,7 @@ fn xa_ffi_cstr_emit_insts(xs: Val, cfg: Val, cnt: Val, ub: Val, dead: Val, acc: 
             if mp.is_none() {
                 sym("fail")
             } else {
-                xa_ffi_cstr_emit_insts(tail(tail(tail(rest))), cfg, cnt, ub, true, cons(vec![7, mp], acc))
+                xa_ffi_cstr_emit_insts(tail(tail(tail(rest))), fall, cfg, cnt, ub, true, cons(vec![7, mp], acc))
             }
         } else if (al_truthy(&(framed_p)) &&
             (ins == vec![1, 4, 5]) &&
@@ -2387,40 +2387,40 @@ fn xa_ffi_cstr_emit_insts(xs: Val, cfg: Val, cnt: Val, ub: Val, dead: Val, acc: 
             let eop = (if pairp(ex) { head(ex) } else { None });
             let acc1 = (if al_truthy(&(drop_fr)) { acc } else { cons(vec![19, 5], cons(vec![1, 4, 5], acc)) });
             if (eop == 21) {
-                xa_ffi_cstr_emit_insts(tail(tail(rest)), cfg, cnt, ub, true, cons(ex, acc1))
+                xa_ffi_cstr_emit_insts(tail(tail(rest)), fall, cfg, cnt, ub, true, cons(ex, acc1))
             } else if (eop == 7) {
                 let mp = xa_ffi_cstr_map_callee(nth(1, ex), cl_map);
                 if mp.is_none() {
                     sym("fail")
                 } else {
-                    xa_ffi_cstr_emit_insts(tail(tail(rest)), cfg, cnt, ub, true, cons(vec![7, mp], acc1))
+                    xa_ffi_cstr_emit_insts(tail(tail(rest)), fall, cfg, cnt, ub, true, cons(vec![7, mp], acc1))
                 }
             } else {
                 sym("fail")
             }
         } else if ((!al_truthy(&(framed_p))) && (op == 21)) {
-            xa_ffi_cstr_emit_insts(rest, cfg, cnt, ub, true, cons(ins, acc))
+            xa_ffi_cstr_emit_insts(rest, fall, cfg, cnt, ub, true, cons(ins, acc))
         } else if ((op == 7) || (op == 8)) {
             let tg = nth(1, ins);
             if lm.contains_key(tg) {
-                xa_ffi_cstr_emit_insts(rest, cfg, cnt, ub, true, cons(vec![7, lm.get(tg)], acc))
+                xa_ffi_cstr_emit_insts(rest, fall, cfg, cnt, ub, true, cons(vec![7, lm.get(tg)], acc))
             } else if ((!al_truthy(&(framed_p))) && (!(xa_ffi_cstr_map_callee(tg, cl_map)).is_none())) {
-                xa_ffi_cstr_emit_insts(rest, cfg, cnt, ub, true, cons(vec![7, xa_ffi_cstr_map_callee(tg, cl_map)], acc))
+                xa_ffi_cstr_emit_insts(rest, fall, cfg, cnt, ub, true, cons(vec![7, xa_ffi_cstr_map_callee(tg, cl_map)], acc))
             } else {
                 sym("fail")
             }
         } else if ((op == 5) || (op == 6)) {
             if (stringp(nth(1, ins)) && lm.contains_key(nth(2, ins))) {
-                xa_ffi_cstr_emit_insts(rest, cfg, cnt, ub, None, cons(vec![5, nth(1, ins), lm.get(nth(2, ins))], acc))
+                xa_ffi_cstr_emit_insts(rest, fall, cfg, cnt, ub, None, cons(vec![5, nth(1, ins), lm.get(nth(2, ins))], acc))
             } else {
                 sym("fail")
             }
-        } else if (op == 9) {
+        } else if (al_truthy(&(framed_p)) && (!al_truthy(&(drop_fr))) && (op == 9)) {
             let mp = xa_ffi_cstr_map_callee(nth(1, ins), cl_map);
             if mp.is_none() {
                 sym("fail")
             } else {
-                xa_ffi_cstr_emit_insts(rest, cfg, cnt, true, None, cons(vec![5, "e", l_bail], cons(vec![10, 0, 15], cons(vec![9, mp], acc))))
+                xa_ffi_cstr_emit_insts(rest, fall, cfg, cnt, true, None, cons(vec![5, "e", l_bail], cons(vec![10, 0, 15], cons(vec![9, mp], acc))))
             }
         } else if (op == 2) {
             let d = nth(1, ins);
@@ -2431,7 +2431,7 @@ fn xa_ffi_cstr_emit_insts(xs: Val, cfg: Val, cnt: Val, ub: Val, dead: Val, acc: 
                 ((al_truthy(&(framed_p)) && (!al_truthy(&(drop_fr))) && (b == 5) && (disp < 0)) ||
                     (al_truthy(&(xa_ffi_cstr_reg_ok_p(b, allowed))) &&
                         ((disp == 6) || ((d == b) && (b == hreg) && (disp == 14)))))) {
-                xa_ffi_cstr_emit_insts(rest, cfg, cnt, ub, None, cons(ins, acc))
+                xa_ffi_cstr_emit_insts(rest, fall, cfg, cnt, ub, None, cons(ins, acc))
             } else {
                 sym("fail")
             }
@@ -2442,7 +2442,7 @@ fn xa_ffi_cstr_emit_insts(xs: Val, cfg: Val, cnt: Val, ub: Val, dead: Val, acc: 
                 numberp(nth(2, ins)) &&
                 (nth(2, ins) < 0) &&
                 al_truthy(&(xa_ffi_cstr_reg_ok_p(nth(3, ins), allowed)))) {
-                xa_ffi_cstr_emit_insts(rest, cfg, cnt, ub, None, cons(ins, acc))
+                xa_ffi_cstr_emit_insts(rest, fall, cfg, cnt, ub, None, cons(ins, acc))
             } else {
                 sym("fail")
             }
@@ -2453,7 +2453,7 @@ fn xa_ffi_cstr_emit_insts(xs: Val, cfg: Val, cnt: Val, ub: Val, dead: Val, acc: 
                 numberp(nth(2, ins)) &&
                 (nth(2, ins) < 0) &&
                 numberp(nth(3, ins))) {
-                xa_ffi_cstr_emit_insts(rest, cfg, cnt, ub, None, cons(ins, acc))
+                xa_ffi_cstr_emit_insts(rest, fall, cfg, cnt, ub, None, cons(ins, acc))
             } else {
                 sym("fail")
             }
@@ -2466,11 +2466,11 @@ fn xa_ffi_cstr_emit_insts(xs: Val, cfg: Val, cnt: Val, ub: Val, dead: Val, acc: 
                 (!(b == 11)) &&
                 numberp(disp) &&
                 (disp >= 14)) {
-                let br = xa_ffi_cstr_emit_byte_ld(d, b, None, disp, only_bor, hreg, pfx, cnt, rest, tails, acc);
+                let br = xa_ffi_cstr_emit_byte_ld(d, b, None, disp, only_bor, hreg, pfx, cnt, xa_append_fast(rest, fall), tails, acc);
                 if al_eq(br, sym("fail")) {
                     sym("fail")
                 } else {
-                    xa_ffi_cstr_emit_insts(rest, cfg, head(br), ub, None, tail(br))
+                    xa_ffi_cstr_emit_insts(rest, fall, cfg, head(br), ub, None, tail(br))
                 }
             } else {
                 sym("fail")
@@ -2487,17 +2487,17 @@ fn xa_ffi_cstr_emit_insts(xs: Val, cfg: Val, cnt: Val, ub: Val, dead: Val, acc: 
                 (!(ix == 11)) &&
                 numberp(disp) &&
                 (disp >= 14)) {
-                let br = xa_ffi_cstr_emit_byte_ld(d, b, ix, disp, only_bor, hreg, pfx, cnt, rest, tails, acc);
+                let br = xa_ffi_cstr_emit_byte_ld(d, b, ix, disp, only_bor, hreg, pfx, cnt, xa_append_fast(rest, fall), tails, acc);
                 if al_eq(br, sym("fail")) {
                     sym("fail")
                 } else {
-                    xa_ffi_cstr_emit_insts(rest, cfg, head(br), ub, None, tail(br))
+                    xa_ffi_cstr_emit_insts(rest, fall, cfg, head(br), ub, None, tail(br))
                 }
             } else {
                 sym("fail")
             }
         } else if al_truthy(&(xa_ffi_cstr_alu_ok_p(ins, allowed))) {
-            xa_ffi_cstr_emit_insts(rest, cfg, cnt, ub, None, cons(ins, acc))
+            xa_ffi_cstr_emit_insts(rest, fall, cfg, cnt, ub, None, cons(ins, acc))
         } else {
             sym("fail")
         }
@@ -2516,12 +2516,19 @@ fn xa_ffi_cstr_emit_blks(blks: Val, seen: Val, bail_bm: Val, cfg: Val, pro_ir: V
         let lbl = head(b);
         let lm = nth(0, cfg);
         let l_bail = nth(7, cfg);
+        let tails = nth(9, cfg);
+        let nxt = nth(10, cfg);
+        let fall = if nxt.contains_key(lbl) {
+            cons(vec![0, nxt.get(lbl)], tails.get(nxt.get(lbl)))
+        } else {
+            None
+        };
         let acc0 = cons(vec![0, lm.get(lbl)], acc);
         let acc1 = (if (lbl == entry) { xa_rev_prepend(pro_ir, acc0) } else { acc0 });
         if al_truthy(&(bail_bm.get(lbl))) {
             xa_ffi_cstr_emit_blks(tail(blks), seen, bail_bm, cfg, pro_ir, entry, cnt, true, cons(vec![7, l_bail], acc1))
         } else {
-            let r = xa_ffi_cstr_emit_insts(tail(b), cfg, cnt, ub, None, acc1);
+            let r = xa_ffi_cstr_emit_insts(tail(b), fall, cfg, cnt, ub, None, acc1);
             if al_eq(r, sym("fail")) {
                 sym("fail")
             } else {
@@ -2632,7 +2639,8 @@ pub fn xa_ffi_cstr_clone_one(hlbl: Val, u_ir: Val, cl_map: Val, only_bor: Val, c
             hreg,
             l_bail,
             pfx,
-            tails
+            tails,
+            nxt0
         ];
         let er = if al_eq(seen, sym("fail")) {
             sym("fail")
