@@ -511,19 +511,21 @@ static uint64_t run_v2_sync_once(EVP_KDF *hkdf, EVP_CIPHER *siv, int iters, doub
 }
 
 /* Fair OpenSSL 3.5.9 FIPS 203 Hybrid PQ Epoch Wrap/Unwrap twin:
- * ML-KEM-768 encaps+decaps + X25519 ephemeral DH + HKDF-SHA256 + AES-256-GCM-SIV wrap/unwrap + cleanse. */
-static uint64_t run_pq_wrap_once(EVP_KDF *hkdf, EVP_CIPHER *siv, int iters, double *dt_out) {
+ * Sender: ML-KEM-768 encaps + fresh ephemeral X25519 + SHA-256(kct) + HKDF-SHA256 + AES-256-GCM-SIV wrap;
+ * Receiver: SHA-256(kct) check + ML-KEM-768 decaps + X25519 DH + receiver HKDF-SHA256(ss_m2,ss_x2) -> wk2 + GCM-SIV open + cleanse. */
+static uint64_t run_pq_wrap_once(EVP_KDF *hkdf, EVP_CIPHER *siv, const EVP_MD *sha256, int iters, double *dt_out) {
     EVP_PKEY *kem_kp = EVP_PKEY_Q_keygen(NULL, NULL, "ML-KEM-768");
     EVP_PKEY *x_recip = EVP_PKEY_Q_keygen(NULL, NULL, "X25519");
     EVP_PKEY_CTX *ectx = kem_kp ? EVP_PKEY_CTX_new_from_pkey(NULL, kem_kp, NULL) : NULL;
     EVP_PKEY_CTX *dctx = kem_kp ? EVP_PKEY_CTX_new_from_pkey(NULL, kem_kp, NULL) : NULL;
     EVP_PKEY_CTX *dh2 = x_recip ? EVP_PKEY_CTX_new_from_pkey(NULL, x_recip, NULL) : NULL;
+    EVP_MD_CTX *hctx = EVP_MD_CTX_new();
     EVP_CIPHER_CTX *ec = EVP_CIPHER_CTX_new();
     EVP_CIPHER_CTX *dc = EVP_CIPHER_CTX_new();
-    if (!kem_kp || !x_recip || !ectx || !dctx || !dh2 || !ec || !dc) {
+    if (!kem_kp || !x_recip || !ectx || !dctx || !dh2 || !hctx || !ec || !dc) {
         fprintf(stderr, "pq_wrap setup fail\n"); exit(2);
     }
-    uint8_t kct[1088], ss_m1[32], ss_m2[32], ss_x1[32], ss_x2[32], wk[32], ek[32], wek[48], dec_ek[48], nonce[12], aad[64], tag[16];
+    uint8_t kct[1088], kct_h1[32], kct_h2[32], ss_m1[32], ss_m2[32], ss_x1[32], ss_x2[32], wk[32], wk2[32], ek[32], wek[48], dec_ek[48], nonce[12], aad[64], tag[16];
     memset(ek, 0x7E, sizeof(ek)); memset(nonce, 0x24, sizeof(nonce)); memset(aad, 0x44, sizeof(aad));
     uint64_t acc = 0;
     double t0 = now_ns();
@@ -537,6 +539,7 @@ static uint64_t run_pq_wrap_once(EVP_KDF *hkdf, EVP_CIPHER *siv, int iters, doub
             EVP_PKEY_encapsulate(ectx, kct, &kct_l, ss_m1, &ssm_l) != 1 || kct_l != 1088) {
             fprintf(stderr, "mlkem encaps fail\n"); exit(2);
         }
+        sha256_once(hctx, sha256, kct, kct_l, kct_h1);
         if (EVP_PKEY_derive_init(dh1) != 1 || EVP_PKEY_derive_set_peer(dh1, x_recip) != 1 ||
             EVP_PKEY_derive(dh1, ss_x1, &ssx_l) != 1) { fprintf(stderr, "x25519 #1 fail\n"); exit(2); }
         EVP_PKEY_CTX_free(dh1);
@@ -545,7 +548,7 @@ static uint64_t run_pq_wrap_once(EVP_KDF *hkdf, EVP_CIPHER *siv, int iters, doub
             OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_DIGEST, "SHA256", 0),
             OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_SALT, ss_m1, 32),
             OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_KEY, ss_x1, 32),
-            OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_INFO, aad, 32),
+            OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_INFO, kct_h1, 32),
             OSSL_PARAM_construct_end()
         };
         if (!kctx || EVP_KDF_derive(kctx, wk, 32, kp) != 1) { fprintf(stderr, "pq hkdf fail\n"); exit(2); }
@@ -557,6 +560,9 @@ static uint64_t run_pq_wrap_once(EVP_KDF *hkdf, EVP_CIPHER *siv, int iters, doub
             EVP_EncryptFinal_ex(ec, wek + l1, &l2) != 1) { fprintf(stderr, "pq wrap seal fail\n"); exit(2); }
         OSSL_PARAM tp[2] = { OSSL_PARAM_construct_octet_string(OSSL_CIPHER_PARAM_AEAD_TAG, tag, 16), OSSL_PARAM_construct_end() };
         if (EVP_CIPHER_CTX_get_params(ec, tp) != 1) { fprintf(stderr, "pq wrap tag fail\n"); exit(2); }
+        /* Receiver side: verify attachment SHA-256, decaps ML-KEM, DH X25519, derive own wk2, open GCM-SIV! */
+        sha256_once(hctx, sha256, kct, kct_l, kct_h2);
+        if (memcmp(kct_h1, kct_h2, 32) != 0) { fprintf(stderr, "kct hash mismatch\n"); exit(2); }
         ssm_l = sizeof(ss_m2); ssx_l = sizeof(ss_x2);
         if (EVP_PKEY_decapsulate_init(dctx, NULL) != 1 ||
             EVP_PKEY_decapsulate(dctx, ss_m2, &ssm_l, kct, kct_l) != 1 || memcmp(ss_m1, ss_m2, 32) != 0) {
@@ -567,20 +573,60 @@ static uint64_t run_pq_wrap_once(EVP_KDF *hkdf, EVP_CIPHER *siv, int iters, doub
             fprintf(stderr, "x25519 #2 fail\n"); exit(2);
         }
         EVP_PKEY_free(x_eph);
-        if (EVP_DecryptInit_ex2(dc, siv, wk, nonce, NULL) != 1 ||
+        EVP_KDF_CTX *kctx2 = EVP_KDF_CTX_new(hkdf);
+        OSSL_PARAM kp2[5] = {
+            OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_DIGEST, "SHA256", 0),
+            OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_SALT, ss_m2, 32),
+            OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_KEY, ss_x2, 32),
+            OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_INFO, kct_h2, 32),
+            OSSL_PARAM_construct_end()
+        };
+        if (!kctx2 || EVP_KDF_derive(kctx2, wk2, 32, kp2) != 1) { fprintf(stderr, "pq hkdf2 fail\n"); exit(2); }
+        EVP_KDF_CTX_free(kctx2);
+        if (EVP_DecryptInit_ex2(dc, siv, wk2, nonce, NULL) != 1 ||
             EVP_CIPHER_CTX_set_params(dc, tp) != 1 ||
             EVP_DecryptUpdate(dc, NULL, &d1, aad, (int)sizeof(aad)) != 1 ||
             EVP_DecryptUpdate(dc, dec_ek, &d1, wek, l1 + l2) != 1 ||
             EVP_DecryptFinal_ex(dc, dec_ek + d1, &d2) != 1 || memcmp(dec_ek, ek, 32) != 0) {
             fprintf(stderr, "pq wrap open fail\n"); exit(2);
         }
-        OPENSSL_cleanse(wk, sizeof(wk)); OPENSSL_cleanse(ss_m1, sizeof(ss_m1)); OPENSSL_cleanse(ss_m2, sizeof(ss_m2));
+        OPENSSL_cleanse(wk, sizeof(wk)); OPENSSL_cleanse(wk2, sizeof(wk2));
+        OPENSSL_cleanse(ss_m1, sizeof(ss_m1)); OPENSSL_cleanse(ss_m2, sizeof(ss_m2));
         acc += (uint64_t)dec_ek[0] + (uint64_t)kct[0];
     }
     *dt_out = now_ns() - t0;
-    EVP_CIPHER_CTX_free(dc); EVP_CIPHER_CTX_free(ec);
+    EVP_CIPHER_CTX_free(dc); EVP_CIPHER_CTX_free(ec); EVP_MD_CTX_free(hctx);
     EVP_PKEY_CTX_free(dh2); EVP_PKEY_CTX_free(dctx); EVP_PKEY_CTX_free(ectx);
     EVP_PKEY_free(x_recip); EVP_PKEY_free(kem_kp);
+    g_sink ^= acc;
+    return acc;
+}
+
+/* Fair OpenSSL 3.5.9 Blind SSH Agent Ed25519 twin: SHA-256 transcript + Ed25519 sign + self-verify. */
+static uint64_t run_ssh_blind_once(const EVP_MD *sha256, int iters, double *dt_out) {
+    uint8_t seed[32], chal[32], msg[96], sig[64];
+    memset(seed, 0x6B, sizeof(seed)); memset(chal, 0x33, sizeof(chal));
+    EVP_PKEY *kp = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, seed, 32);
+    EVP_MD_CTX *hc = EVP_MD_CTX_new();
+    EVP_MD_CTX *sc = EVP_MD_CTX_new();
+    EVP_MD_CTX *vc = EVP_MD_CTX_new();
+    if (!kp || !hc || !sc || !vc) { fprintf(stderr, "ssh setup fail\n"); exit(2); }
+    uint64_t acc = 0;
+    double t0 = now_ns();
+    for (int i = 0; i < iters; i++) {
+        chal[0] = (uint8_t)(i & 255);
+        memcpy(msg, "ALIEN-SSH-AGENT-V1\0prod.example.com\0ssh-userauth", 48);
+        sha256_once(hc, sha256, chal, sizeof(chal), msg + 48);
+        sha256_once(hc, sha256, msg, 80, msg + 64);
+        size_t sl = sizeof(sig);
+        if (EVP_DigestSignInit_ex(sc, NULL, NULL, NULL, NULL, kp, NULL) != 1 ||
+            EVP_DigestSign(sc, sig, &sl, msg, 80) != 1 || sl != 64) { fprintf(stderr, "ssh sign fail\n"); exit(2); }
+        if (EVP_DigestVerifyInit_ex(vc, NULL, NULL, NULL, NULL, kp, NULL) != 1 ||
+            EVP_DigestVerify(vc, sig, sl, msg, 80) != 1) { fprintf(stderr, "ssh verify fail\n"); exit(2); }
+        acc += (uint64_t)sig[0] + (uint64_t)msg[64];
+    }
+    *dt_out = now_ns() - t0;
+    EVP_MD_CTX_free(vc); EVP_MD_CTX_free(sc); EVP_MD_CTX_free(hc); EVP_PKEY_free(kp);
     g_sink ^= acc;
     return acc;
 }
@@ -694,16 +740,26 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "pq_wrap") == 0) {
         EVP_KDF *hkdf = EVP_KDF_fetch(NULL, "HKDF", NULL);
         EVP_CIPHER *siv = EVP_CIPHER_fetch(NULL, "AES-256-GCM-SIV", NULL);
-        if (!hkdf || !siv || !verify_rfc8452_kat(siv)) return 2;
-        (void)run_pq_wrap_once(hkdf, siv, 2, &dt);
-        sum = run_pq_wrap_once(hkdf, siv, 20, &dt);
-        EVP_CIPHER_free(siv); EVP_KDF_free(hkdf);
+        EVP_MD *sha256 = EVP_MD_fetch(NULL, "SHA256", NULL);
+        if (!hkdf || !siv || !sha256 || !verify_rfc8452_kat(siv)) return 2;
+        (void)run_pq_wrap_once(hkdf, siv, sha256, 2, &dt);
+        sum = run_pq_wrap_once(hkdf, siv, sha256, 20, &dt);
+        EVP_MD_free(sha256); EVP_CIPHER_free(siv); EVP_KDF_free(hkdf);
         printf("%.0f %llu\n", dt, (unsigned long long)sum);
         return 0;
     }
     if (strcmp(mode, "pq_sig") == 0) {
         (void)run_pq_sig_once(2, &dt);
         sum = run_pq_sig_once(10, &dt);
+        printf("%.0f %llu\n", dt, (unsigned long long)sum);
+        return 0;
+    }
+    if (strcmp(mode, "ssh_blind") == 0) {
+        EVP_MD *sha256 = EVP_MD_fetch(NULL, "SHA256", NULL);
+        if (!sha256) return 2;
+        (void)run_ssh_blind_once(sha256, 5, &dt);
+        sum = run_ssh_blind_once(sha256, 40, &dt);
+        EVP_MD_free(sha256);
         printf("%.0f %llu\n", dt, (unsigned long long)sum);
         return 0;
     }
