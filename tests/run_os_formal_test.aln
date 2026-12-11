@@ -55,6 +55,7 @@
   (list "OsNetAccessExtracted" "OsNetAccessSafety" "OsNetAccessObligations" "AlienOsNetCert" "OsNetAccessBridge"
         "OsNetTcpExtracted" "OsNetTcpSafety" "OsNetIpv6Extracted" "OsNetIpv6Safety"
         "OsNetTcpSrvExtracted" "OsNetTcpSrvSafety" "OsNetTlsNativeExtracted" "OsNetTlsNativeSafety"
+        "OsNetQuicExtracted" "OsNetQuicSafety" "OsNetH3Extracted" "OsNetH3Safety"
         "OsNetFreestandingBridge"))
 
 ;; The Whole-OS composed access Lean modules audited by `make verify-os-whole-access`

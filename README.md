@@ -101,7 +101,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#8-operating-system-alienos">8. Operating System (AlienOS)</a></strong> (<a href="docs/ALIEN-OS-DESKTOP-GUIDE.md">Desktop Guide</a> · <a href="docs/ALIEN-OS-WIRELESS-GUIDE.md">Wireless Guide</a> · <a href="docs/ALIEN-OS-API.md">API</a> · <a href="docs/ALIEN-OS-FORMAL.md">Formal</a> · <a href="https://alienlang.github.io/alien/desktop/">Live Desktop Demo</a> · <a href="https://alienlang.github.io/alien/os/">Live Microkernel</a> · <a href="docs/assets/alien-os-desktop-showcase.gif">Desktop GIF</a> · <a href="docs/assets/alien-os-wireless-showcase.gif">Wireless GIF</a>)<br>
       • An early-stage capability OS spanning microkernels, mobile, and desktop, aiming to be the fastest, most secure OS.<br>
-      • <strong>1,000</strong> KVM domains in 23.7 ms (6.18x Linux), <strong>10.1x</strong> faster IPC than Linux, <strong>1.15x</strong> C11 NVMe HAL leaf, <strong>3,069</strong> public Lean proofs.
+      • <strong>1,000</strong> KVM domains in 23.7 ms (6.18x Linux), <strong>10.1x</strong> faster IPC than Linux, <strong>1.15x</strong> C11 NVMe HAL leaf, <strong>3,090</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -954,7 +954,7 @@ ORDER BY region ASC;
 
 ## 8. Operating System (AlienOS)
 
-**AlienOS (`lib/os*.aln`, 242 modules)** is an early-stage, three-layer capability operating system and SDK spanning microkernels, mobile, and desktop, aiming to become the world's fastest, most secure OS.
+**AlienOS (`lib/os*.aln`, 245 modules)** is an early-stage, three-layer capability operating system and SDK spanning microkernels, mobile, and desktop, aiming to become the world's fastest, most secure OS.
 It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU domains and **Layer-2** MIR-verified SIPs under `--strict-unpriv`.
 
 - **End-to-end KVM density, IPC & Ring-0 kernel speed ([Ring-0 KVM](bench/alien_os/kvm/README.md) · [density](bench/alien_os/density/README.md)):**
@@ -971,9 +971,9 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
   - **AlienKey Credential Vault & Blind Agent Auth ([v1 Design](docs/ALIEN-OS-VAULT-DESIGN.md) · [v2 Design](docs/ALIEN-OS-VAULT-V2-DESIGN.md) · [results](bench/alien_os/alienvault_results.json)):** stateful `vaultd` (`125.4 KiB` gz9 zero-import Wasm32, `13.2 KiB` `alien_key.wasm`, iOS 26.0 Safari verified) with TCB-consented blind auth, `UV=1` (`flags=0x05`) Passkeys (**1.03x** OpenSSL), and `AOSVLTSYNC1` E2E sync (**1.66x** OpenSSL) (**2.35x** faster 19 MiB `Argon2id` at `16.83 ms` / `74.71 ms` Wasm32 and **2.83x** faster RFC 8452 `AES-256-GCM-SIV` at `1.67 us` than OpenSSL `3.5.9`, beating OpenSSL `GCM` `1.80 us`; `9.31 ns/root` across 18 roots; **147** public / **181** total Lean 4.36.0 proofs across 11 files incl. `OsVaultStateSafety` & `OsVaultV2StateSafety`, `0` secret bytes exposed to agents)
   - **AlienOS Wireless Networking ([Wireless Guide](docs/ALIEN-OS-WIRELESS-GUIDE.md) · [v3 Spec](docs/ALIEN-OS-WIRELESS-DESIGN.md) · [Wasm32 Lab](examples/alien_os/wireless_lab/wireless_lab_wasm.aln) · [results](bench/alien_os/aliennet_wireless_results.json)):** modern-only FullMAC Wi-Fi (WPA3-SAE-H2E, IPv6 OWE, PMF), BLE 5.x (LESC Numeric Comparison, GATT Robust Caching), IEEE 802.15.4 + 6LoWPAN (CCM*, RFC 6282), and LTE/5G WWAN (USB MBIM NTB16/32) with `0 B` wired/Wasm closure, `CRYPTO_HITS = 0`, **59.2 KiB** gz9 zero-import Wasm32 lab, one-way terminal RFKILL, and **102** public (**139** total) Lean 4.36.0 proofs (`65.4 ns` EAPOL-M3, `441.6 ns` 4x1500 B NTB32, `466.7 ns` BLE 10-frag, `1.56 us` 6LoWPAN 12-frag)
 - **Formally verified & hardened:**
-  - **3,069 public (3,683 total)** Init-only Lean 4.36.0 AlienOS proofs (`0 sorry`, plus **64 public / 108 total** V2 `AOSW2` composed Whole-OS proofs in `bench/verify/whole_v2/`)
+  - **3,090 public (3,760 total)** Init-only Lean 4.36.0 AlienOS proofs (`0 sorry`, plus **64 public / 108 total** V2 `AOSW2` composed Whole-OS proofs in `bench/verify/whole_v2/`)
   - **215** public (**389** total) Layer-0 microkernel proofs ([Formal Proofs](docs/ALIEN-OS-FORMAL.md)) and **227** public (**258** total) extracted S1, unified_x64, and SMP proofs ([Extracted & SMP Proofs](docs/ALIEN-OS-FORMAL-EXTRACT.md))
-  - **2,627** public decision-kernel, stateful Boot/Keystore/Init (**616** public / **631** total), wrapper, protocol, media, compositor, session, V2 shell, and end-to-end desktop (**573** public / **750** total), Capstone bridge (**92** public / **112** total), and composed whole-OS proofs across AlienFS, Boot, HW-HAL, Desktop, AlienNet & Wireless, and the Whole-OS layer
+  - **2,648** public decision-kernel, stateful Boot/Keystore/Init (**616** public / **631** total), wrapper, protocol, media, compositor, session, V2 shell, and end-to-end desktop (**573** public / **750** total), Capstone bridge (**92** public / **112** total), and composed whole-OS proofs across AlienFS, Boot, HW-HAL, Desktop, AlienNet & Wireless, and the Whole-OS layer
   - **106** extracted Layer-0 declarations (**0 `sorry`**)
   - **1,687** negative MIR exploit tests (`1,055` x86-64 + `632` AArch64)
   - **200k-step** differential fuzzer
