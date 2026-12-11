@@ -2404,21 +2404,21 @@
                  (and (fx>= sym-off 20)
                       (fx<= (fx+ sym-off (fx* nsyms 18)) n))))))))
 
-;; Scan up to `lim` bytes in `bs` starting at `i` for a NUL terminator.
-(def- xal-coff-nul-end ((bs str) (i i64) (lim i64)) -> i64
-  (if (or (fx>= i lim) (fx= (at bs i) 0)) i (xal-coff-nul-end bs (fx+ i 1) lim)))
-
-;; Decode a COFF symbol name at `pos` (8-byte inline short name or `strtab-off + offset` long name).
-(def- xal-coff-sym-name ((bs str) (pos i64) (strtab-off i64) (n i64)) -> str
+;; Decode a COFF symbol name at `pos` (8-byte inline short name or `strtab-off + offset` long name within `strtab-end`).
+(def- xal-coff-sym-name ((bs str) (pos i64) (strtab-off i64) (strtab-end i64)) -> str
   (if (fx= (xal-u32-le bs pos) 0)
-    (let* ((soff (fx+ strtab-off (xal-u32-le bs (fx+ pos 4)))))
-      (if (or (fx< soff strtab-off) (fx>= soff n))
+    (let* ((rel (xal-u32-le bs (fx+ pos 4)))
+           (soff (fx+ strtab-off rel)))
+      (if (or (fx< rel 4) (fx>= soff strtab-end))
         ""
-        (sub bs soff (xal-coff-nul-end bs soff n))))
-    (sub bs pos (xal-coff-nul-end bs pos (fx+ pos 8)))))
+        (let ((nul (bytes-find-byte-in bs soff strtab-end 0)))
+          (sub bs soff (if (fx>= nul soff) nul strtab-end)))))
+    (let* ((lim (fx+ pos 8))
+           (nul (bytes-find-byte-in bs pos lim 0)))
+      (sub bs pos (if (fx>= nul pos) nul lim)))))
 
 ;; Collect all defined external symbol names (`SectionNumber > 0`, `StorageClass == 2`) from a COFF `.obj`.
-(def- xal-coff-ext-syms-loop ((bs str) (sym-off i64) (nsyms i64) (strtab-off i64) (n i64) (idx i64) (acc xal-StrList)) -> xal-StrList
+(def- xal-coff-ext-syms-loop ((bs str) (sym-off i64) (nsyms i64) (strtab-off i64) (strtab-end i64) (idx i64) (acc xal-StrList)) -> xal-StrList
   (if (fx>= idx nsyms)
     (reverse acc)
     (let* ((pos (fx+ sym-off (fx* idx 18)))
@@ -2427,10 +2427,10 @@
            (naux (at bs (fx+ pos 17)))
            (next-idx (fx+ idx (fx+ 1 naux))))
       (if (and (fx> sec 0) (fx< sec 32768) (fx= sclass 2))
-        (let ((nm (xal-coff-sym-name bs pos strtab-off n)))
-          (xal-coff-ext-syms-loop bs sym-off nsyms strtab-off n next-idx
+        (let ((nm (xal-coff-sym-name bs pos strtab-off strtab-end)))
+          (xal-coff-ext-syms-loop bs sym-off nsyms strtab-off strtab-end next-idx
             (if (fx> (len nm) 0) (cons nm acc) acc)))
-        (xal-coff-ext-syms-loop bs sym-off nsyms strtab-off n next-idx acc)))))
+        (xal-coff-ext-syms-loop bs sym-off nsyms strtab-off strtab-end next-idx acc)))))
 
 ;; Right-pad `s` with ASCII spaces to exact width `w` (truncating if longer) for `ar` headers.
 (def- xal-coff-sp-pad ((s str) (w i64) (acc xal-StrList)) -> str
@@ -2466,8 +2466,12 @@
          (sym-off (xal-u32-le obj-bytes 8))
          (nsyms (xal-u32-le obj-bytes 12))
          (strtab-off (fx+ sym-off (fx* nsyms 18)))
+         (strtab-sz (if (fx<= (fx+ strtab-off 4) n) (xal-u32-le obj-bytes strtab-off) 0))
+         (strtab-end (if (fx< strtab-sz 4)
+                       strtab-off
+                       (let ((e (fx+ strtab-off strtab-sz))) (if (fx< e n) e n))))
          (syms (if (and (fx> sym-off 0) (fx> nsyms 0))
-                 (xal-coff-ext-syms-loop obj-bytes sym-off nsyms strtab-off n 0 nil)
+                 (xal-coff-ext-syms-loop obj-bytes sym-off nsyms strtab-off strtab-end 0 nil)
                  nil))
          (cnt (xal-list-len syms))
          (str-tbl (xal-coff-nul-join syms nil))

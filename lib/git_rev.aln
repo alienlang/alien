@@ -77,8 +77,8 @@
   ;; Priority queue entry ordered by descending committer timestamp, breaking ties FIFO by ctr.
   (struct PQItem (ts i64) (ctr i64) (meta obj/GitCommitMeta))
 
-  ;; Pure functional skew heap yielding O(log N) amortized push and pop with no array resizing.
-  (data PQHeap (PQEmpty) (PQNode (item PQItem) (left PQHeap) (right PQHeap)))
+  ;; Pure functional leftist heap guaranteeing strict O(log N) worst-case merge/push/pop depth and time.
+  (data PQHeap (PQEmpty) (PQNode (rank i64) (item PQItem) (left PQHeap) (right PQHeap)))
 
   ;; Return true iff PQItem a has strictly higher priority than b (newer timestamp, or earlier ctr).
   (def- pq-better? ((a PQItem) (b PQItem)) -> bool
@@ -86,21 +86,35 @@
           (tb (pqitem-ts b)))
       (or (fx> ta tb) (and (fx= ta tb) (fx< (pqitem-ctr a) (pqitem-ctr b))))))
 
-  ;; Merge two skew heaps in O(log N) amortized time.
+  ;; Return the right-spine rank of leftist heap h (0 for empty).
+  (def- pq-rank ((h PQHeap)) -> i64
+    (match h
+      ((PQEmpty) 0)
+      ((PQNode rk _ _ _) rk)))
+
+  ;; Construct a leftist heap node maintaining rank(left) >= rank(right).
+  (def- pq-make-node ((it PQItem) (a PQHeap) (b PQHeap)) -> PQHeap
+    (let ((ra (pq-rank a))
+          (rb (pq-rank b)))
+      (if (fx>= ra rb)
+        (PQNode (fx+ rb 1) it a b)
+        (PQNode (fx+ ra 1) it b a))))
+
+  ;; Merge two leftist heaps in strict O(log N) time and stack depth.
   (def- pq-merge ((a PQHeap) (b PQHeap)) -> PQHeap
     (match a
       ((PQEmpty) b)
-      ((PQNode ia la ra)
+      ((PQNode _ ia la ra)
        (match b
          ((PQEmpty) a)
-         ((PQNode ib lb rb)
+         ((PQNode _ ib lb rb)
           (if (pq-better? ia ib)
-            (PQNode ia (pq-merge ra b) la)
-            (PQNode ib (pq-merge rb a) lb)))))))
+            (pq-make-node ia la (pq-merge ra b))
+            (pq-make-node ib lb (pq-merge a rb))))))))
 
   ;; Insert one PQItem into heap.
   (def- pq-push ((h PQHeap) (it PQItem)) -> PQHeap
-    (pq-merge h (PQNode it (PQEmpty) (PQEmpty))))
+    (pq-merge h (PQNode 1 it (PQEmpty) (PQEmpty))))
 
   ;; ---------------------------------------------------------------------------
   ;; Generic Tag Peeling Helpers
@@ -216,7 +230,7 @@
     -> (res/Result (pair (list str) s) str) !e
     (match heap
       ((PQEmpty) (res/Ok (cons (reverse acc) st)))
-      ((PQNode top l r)
+      ((PQNode _ top l r)
        (if (fx>= cnt max-c)
          (res/Err "git: revwalk exceeds max-revwalk-commits")
          (let* ((cm (pqitem-meta top))
@@ -330,7 +344,7 @@
        (if (fx= emitted total)
          (res/Ok (reverse acc))
          (res/Err "git: cycle detected in commit graph")))
-      ((PQNode top l r)
+      ((PQNode _ top l r)
        (let* ((cm (pqitem-meta top))
               (oid (obj/gitcommitmeta-oid cm))
               (h1 (pq-merge l r))
@@ -380,7 +394,7 @@
     -> (res/Result (pair bool s) str) !e
     (match heap
       ((PQEmpty) (res/Ok (cons nil st)))
-      ((PQNode top l r)
+      ((PQNode _ top l r)
        (let ((cm (pqitem-meta top)))
          (cond
            ((equal (obj/gitcommitmeta-oid cm) target) (res/Ok (cons t st)))
@@ -466,7 +480,7 @@
       (res/Ok (vec (mb-filter-cands (reverse cands) flags (map) nil) metas st))
       (match heap
         ((PQEmpty) (res/Ok (vec (mb-filter-cands (reverse cands) flags (map) nil) metas st)))
-        ((PQNode top l r)
+        ((PQNode _ top l r)
          (if (fx>= steps max-steps)
            (res/Err "git: merge-base exceeds max-revwalk-commits")
            (let* ((cm (pqitem-meta top))
