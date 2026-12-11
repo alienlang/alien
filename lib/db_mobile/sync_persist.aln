@@ -19,6 +19,7 @@
   (import db_mobile.registers :as rg)
   (import db_mobile.sync :as sy)
   (import db_mobile.sync_codec :as syc)
+  (import db_mobile.verified_view :as vv)
   (import db_mobile.engine :as en)
   (import db_mobile.step_codec :as sc)
   (import db_mobile.step_state :as ss)
@@ -279,21 +280,33 @@
            (diff-table-keys rep tid (cdr pks) snap-rows (cons (cd/OpPut tid vis) acc)))
           (t (diff-table-keys rep tid (cdr pks) snap-rows acc))))))
 
-  ;; Diff all synced tables of rep against DbSnap to produce exact visible WriteOps for an atomic engine stage.
+  ;; Diff all synced tables of rep against DbSnap using fail-closed tablesnap-rows-checked-vcache,
+  ;; preserving partial VerifiedCache progress, dirty flag, and exact corrupt-id on failure.
   (def- diff-tables-loop ((rep sy/SyncReplica) (tids (list i64)) (dtbls (map i64 en/TableSnap))
-                          (acc (list cd/WriteOp))) -> (list cd/WriteOp)
+                          (acc (list cd/WriteOp)) (vc vv/VerifiedCache) (dirty bool))
+      -> (vv/VblkResult (res/Result (list cd/WriteOp) i64))
     (if (null tids)
-      (reverse acc)
+      (vv/make-vblkresult vc dirty nil (res/Ok (reverse acc)))
       (let* ((tid (car tids))
              (st (get (sy/syncreplica-tables rep) tid))
              (pks (cd/sort-i64 (append (map-keys (sy/synctable-cell-rows st))
-                                       (map-keys (sy/synctable-row-rows st))) nil))
-             (srows (if (has dtbls tid) (en/tablesnap-rows (get dtbls tid)) (map))))
-        (diff-tables-loop rep (cdr tids) dtbls (diff-table-keys rep tid pks srows acc)))))
+                                       (map-keys (sy/synctable-row-rows st))) nil)))
+        (if (not (has dtbls tid))
+          (diff-tables-loop rep (cdr tids) dtbls (diff-table-keys rep tid pks (map) acc) vc dirty)
+          (let* ((rm (en/tablesnap-rows-checked-vcache (get dtbls tid) vc))
+                 (d1 (or dirty (vv/vblkresult-dirty rm))))
+            (match (vv/vblkresult-val rm)
+              ((res/Err ee)
+               (vv/make-vblkresult (vv/vblkresult-vcache rm) d1 (vv/vblkresult-corrupt-id rm)
+                                   (res/Err (sc/status-from-eng ee))))
+              ((res/Ok srows)
+               (diff-tables-loop rep (cdr tids) dtbls (diff-table-keys rep tid pks srows acc)
+                                 (vv/vblkresult-vcache rm) d1))))))))
 
-  ;; Compute exact visible WriteOps needed to bring DbSnap in sync with SyncReplica rep.
-  (def sync-diff-write-ops ((rep sy/SyncReplica) (snap en/DbSnap)) -> (list cd/WriteOp)
-    (diff-tables-loop rep (sy/syncreplica-table-ids rep) (en/dbsnap-tables snap) nil))
+  ;; Compute exact visible WriteOps needed to bring DbSnap in sync with SyncReplica rep (fail-closed + VblkResult).
+  (def sync-diff-write-ops ((rep sy/SyncReplica) (snap en/DbSnap) (vc vv/VerifiedCache))
+      -> (vv/VblkResult (res/Result (list cd/WriteOp) i64))
+    (diff-tables-loop rep (sy/syncreplica-table-ids rep) (en/dbsnap-tables snap) nil vc nil))
 
   ;; Collect changed SyncRows in one table comparing new-st against old-st (100% tail-recursive).
   (def- diff-cell-rows ((tid i64) (pks (list i64)) (old-m (map i64 rg/CellRow)) (new-m (map i64 rg/CellRow))
@@ -425,19 +438,22 @@
           ((res/Err code) (res/Err code))
           ((res/Ok rep1) (seed-sync-from-snap-rows rep1 tid (cdr pks) rows))))))
 
-  ;; Seed all synced tables in rep from checkpoint DbSnap tables (before post-cut log replay).
-  (def- seed-sync-tables ((rep sy/SyncReplica) (tids (list i64)) (dtbls (map i64 en/TableSnap)))
+  ;; Seed all synced tables in rep from checkpoint DbSnap tables using fail-closed tablesnap-rows-checked-vcache.
+  (def- seed-sync-tables ((rep sy/SyncReplica) (tids (list i64)) (dtbls (map i64 en/TableSnap)) (vc vv/VerifiedCache))
       -> (res/Result sy/SyncReplica i64)
     (if (null tids)
       (res/Ok rep)
       (let ((tid (car tids)))
         (if (not (has dtbls tid))
-          (seed-sync-tables rep (cdr tids) dtbls)
-          (let* ((rows (en/tablesnap-rows (get dtbls tid)))
-                 (pks (cd/sort-i64 (map-keys rows) nil)))
-            (match (seed-sync-from-snap-rows rep tid pks rows)
-              ((res/Err code) (res/Err code))
-              ((res/Ok rep1) (seed-sync-tables rep1 (cdr tids) dtbls))))))))
+          (seed-sync-tables rep (cdr tids) dtbls vc)
+          (let ((rm (en/tablesnap-rows-checked-vcache (get dtbls tid) vc)))
+            (match (vv/vblkresult-val rm)
+              ((res/Err ee) (res/Err (sc/status-from-eng ee)))
+              ((res/Ok rows)
+               (let ((pks (cd/sort-i64 (map-keys rows) nil)))
+                 (match (seed-sync-from-snap-rows rep tid pks rows)
+                   ((res/Err code) (res/Err code))
+                   ((res/Ok rep1) (seed-sync-tables rep1 (cdr tids) dtbls (vv/vblkresult-vcache rm))))))))))))
 
   ;; Find the first SEG-KIND-REGISTERS segment payload listed in manifest m from smap (or nil if absent).
   (def- find-reg-seg-payload ((segs (list sg/SegEntry)) (smap (map str ext-bytes))) -> (res/Result (? str) i64)
@@ -478,7 +494,7 @@
                           (match (sync-restore-from-adrg rep0 rcp confirm-all)
                             ((res/Err _) (res/Err (sc/status-from-eng (en/EngBadPayload))))
                             ((res/Ok r1) (res/Ok r1)))))
-                       (seed-sync-tables rep0 (sy/syncreplica-table-ids rep0) cut-tbls))))
+                       (seed-sync-tables rep0 (sy/syncreplica-table-ids rep0) cut-tbls (en/engine-vcache eng)))))
                (match seeded
                  ((res/Err code) (res/Err code))
                  ((res/Ok rep1)

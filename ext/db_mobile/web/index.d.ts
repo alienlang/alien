@@ -162,6 +162,8 @@ export interface OpenOptions {
   seal?: SealConfig;
   sealWasmUrl?: string | URL;
   sealWasmBytes?: Uint8Array;
+  openVerify?: 'full' | 'lazy-block';
+  segFormat?: 1 | 2;
   /** Optional pre-replay SearchDef definitions delivered via OP-OPEN-DEFS before replay (Design §6.2). */
   searchDefs?: Array<{
     tableId: bigint | number;
@@ -413,6 +415,7 @@ export class AlienDBMobile {
   search(req: SearchRequest): Promise<SearchResult>;
   vectorSearch(req: VectorSearchRequest): Promise<VectorHit[]>;
   maintain(args: MvValue[]): Promise<MvValue>;
+  setSegFormat(segFormat: 1 | 2): Promise<{ segFormat: 1 | 2 }>;
   maintainCheckpoint(options?: { signal?: AbortSignal }): Promise<CheckpointResult>;
   syncCreateGroup(groupId: bigint): Promise<SyncBindResult>;
   syncJoin(groupId: bigint): Promise<SyncBindResult>;

@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -251,6 +252,105 @@ static int64_t evict_dir_recursive(const char *dir) {
     return res;
 }
 
+static int build_one_alien_db(AdmShell *sh, const char *db_name, int64_t nrows, int32_t seg_format,
+                              Buf *body, Buf *msg, uint8_t *resp) {
+    size_t rlen = 0u;
+    uint8_t salt1[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+
+    body->len = 0u;
+    mv_list(body, 9u);
+    mv_list(body, 1u);
+      mv_list(body, 7u);
+      mv_int(body, 1); mv_str(body, "bench"); mv_int(body, 1); mv_str(body, "id");
+      mv_int(body, 0); mv_int(body, 0);
+      mv_list(body, 3u);
+        mv_list(body, 9u);
+        mv_int(body, 1); mv_str(body, "id"); mv_int(body, 0);
+        mv_bool(body, false); mv_bool(body, false); mv_int(body, 0);
+        mv_bool(body, false); mv_int(body, 0); mv_int(body, 0);
+        mv_list(body, 9u);
+        mv_int(body, 2); mv_str(body, "body"); mv_int(body, 3);
+        mv_bool(body, false); mv_bool(body, true); mv_int(body, 512);
+        mv_bool(body, false); mv_int(body, 0); mv_int(body, 0);
+        mv_list(body, 9u);
+        mv_int(body, 3); mv_str(body, "score"); mv_int(body, 0);
+        mv_bool(body, false); mv_bool(body, false); mv_int(body, 0);
+        mv_bool(body, false); mv_int(body, 0); mv_int(body, 0);
+    mv_int(body, 1);
+    mv_int(body, ADM_DUR_MODE_NORMAL);
+    mv_int(body, ADM_DUR_CLASS_POWER);
+    mv_int(body, INT64_C(64) * 1024 * 1024);
+    mv_int(body, 0);
+    mv_int(body, 1);
+    mv_bytes(body, salt1, sizeof(salt1));
+    mv_int(body, 1);
+    finish_admq(msg, 1u, body);
+
+    if (adm_db_create(sh, db_name, ADM_DUR_MODE_NORMAL, UINT64_C(64) * 1024u * 1024u,
+                      msg->data, msg->len, resp, 262144u, &rlen) != ADM_OK) {
+        fprintf(stderr, "build: adm_db_create(%s) failed\n", db_name);
+        return 1;
+    }
+
+    AdmDbHandle *db = NULL;
+    int32_t w = 0, d = 0;
+    if (adm_db_open(sh, db_name, 1, &db, &w, &d) != ADM_OK) {
+        fprintf(stderr, "build: adm_db_open(%s) failed\n", db_name);
+        return 1;
+    }
+    if (seg_format == 2 && adm_db_set_seg_format(db, 2) != ADM_OK) {
+        fprintf(stderr, "build: adm_db_set_seg_format(%s, 2) failed\n", db_name);
+        return 1;
+    }
+
+    const int64_t batch = 250;
+    char text[128];
+    for (int64_t pk = 1; pk <= nrows; pk += batch) {
+        int64_t end = (pk + batch - 1 <= nrows) ? (pk + batch - 1) : nrows;
+        uint32_t cnt = (uint32_t)(end - pk + 1);
+        body->len = 0u;
+        mv_list(body, 2u);
+        mv_list(body, cnt);
+        for (int64_t k = pk; k <= end; k++) {
+            make_row_body(k, text, sizeof(text));
+            int64_t sc = (k * 37) % 100000;
+            mv_list(body, 3u);
+            mv_int(body, 1); mv_int(body, 1);
+            mv_list(body, 2u);
+              mv_int(body, k);
+              mv_list(body, 3u); mv_int(body, k); mv_str(body, text); mv_int(body, sc);
+        }
+        mv_int(body, INT64_C(256) * 1024 * 1024);
+        finish_admq(msg, 16u, body);
+        int32_t wst = adm_db_write_raw(db, msg->data, msg->len, 0, resp, 262144u, &rlen);
+        if (wst != ADM_OK) {
+            fprintf(stderr, "build: adm_db_write_raw(%s) failed at pk=%" PRId64 " st=%d\n", db_name, pk, wst);
+            return 1;
+        }
+    }
+    uint64_t fl = 0u;
+    if (adm_db_flush(db, &fl) != ADM_OK || adm_db_maintain_checkpoint(db, resp, 262144u, &rlen) != ADM_OK) {
+        fprintf(stderr, "build: flush/checkpoint(%s) failed\n", db_name);
+        return 1;
+    }
+    (void)adm_db_close(db);
+    /* Reopen once writable + checkpoint again to rotate & drop pre-checkpoint log-1.adml. */
+    db = NULL;
+    AdmOpenOptsV2 ropts;
+    memset(&ropts, 0, sizeof(ropts));
+    ropts.struct_size = (uint32_t)sizeof(AdmOpenOptsV2);
+    ropts.abi_version = ADM_OPEN_OPTS_V2_VERSION;
+    ropts.require_writable = 1;
+    ropts.seg_format_override = seg_format;
+    if (adm_db_open_with_opts2(sh, db_name, &ropts, &db, &w, &d) != ADM_OK ||
+        adm_db_maintain_checkpoint(db, resp, 262144u, &rlen) != ADM_OK) {
+        fprintf(stderr, "build: post-rotate checkpoint(%s) failed\n", db_name);
+        return 1;
+    }
+    (void)adm_db_close(db);
+    return 0;
+}
+
 static int build_databases(const char *dir, int64_t nrows) {
     char root[512];
     snprintf(root, sizeof(root), "%s/AlienDB-Mobile-v1", dir);
@@ -271,94 +371,21 @@ static int build_databases(const char *dir, int64_t nrows) {
     buf_init(&body, 65536u);
     buf_init(&msg, 131072u);
     uint8_t *resp = (uint8_t *)malloc(262144u);
-    size_t rlen = 0u;
-    uint8_t salt1[8] = {1, 2, 3, 4, 5, 6, 7, 8};
 
-    mv_list(&body, 9u);
-    mv_list(&body, 1u);
-      mv_list(&body, 7u);
-      mv_int(&body, 1); mv_str(&body, "bench"); mv_int(&body, 1); mv_str(&body, "id");
-      mv_int(&body, 0); mv_int(&body, 0);
-      mv_list(&body, 3u);
-        mv_list(&body, 9u);
-        mv_int(&body, 1); mv_str(&body, "id"); mv_int(&body, 0);
-        mv_bool(&body, false); mv_bool(&body, false); mv_int(&body, 0);
-        mv_bool(&body, false); mv_int(&body, 0); mv_int(&body, 0);
-        mv_list(&body, 9u);
-        mv_int(&body, 2); mv_str(&body, "body"); mv_int(&body, 3);
-        mv_bool(&body, false); mv_bool(&body, true); mv_int(&body, 512);
-        mv_bool(&body, false); mv_int(&body, 0); mv_int(&body, 0);
-        mv_list(&body, 9u);
-        mv_int(&body, 3); mv_str(&body, "score"); mv_int(&body, 0);
-        mv_bool(&body, false); mv_bool(&body, false); mv_int(&body, 0);
-        mv_bool(&body, false); mv_int(&body, 0); mv_int(&body, 0);
-    mv_int(&body, 1);
-    mv_int(&body, ADM_DUR_MODE_NORMAL);
-    mv_int(&body, ADM_DUR_CLASS_POWER);
-    mv_int(&body, INT64_C(64) * 1024 * 1024);
-    mv_int(&body, 0);
-    mv_int(&body, 1);
-    mv_bytes(&body, salt1, sizeof(salt1));
-    mv_int(&body, 1);
-    finish_admq(&msg, 1u, &body);
-
-    if (adm_db_create(sh, "r2bench", ADM_DUR_MODE_NORMAL, UINT64_C(64) * 1024u * 1024u,
-                      msg.data, msg.len, resp, 262144u, &rlen) != ADM_OK) {
-        fprintf(stderr, "build: adm_db_create failed\n");
+    if (build_one_alien_db(sh, "r2bench", nrows, 1, &body, &msg, resp) != 0 ||
+        build_one_alien_db(sh, "r2bench_v2", nrows, 2, &body, &msg, resp) != 0) {
+        free(resp);
+        buf_free(&body);
+        buf_free(&msg);
+        (void)adm_shell_destroy(sh);
         return 1;
     }
-
-    AdmDbHandle *db = NULL;
-    int32_t w = 0, d = 0;
-    if (adm_db_open(sh, "r2bench", 1, &db, &w, &d) != ADM_OK) {
-        fprintf(stderr, "build: adm_db_open failed\n");
-        return 1;
-    }
-
-    const int64_t batch = 250;
-    char text[128];
-    for (int64_t pk = 1; pk <= nrows; pk += batch) {
-        int64_t end = (pk + batch - 1 <= nrows) ? (pk + batch - 1) : nrows;
-        uint32_t cnt = (uint32_t)(end - pk + 1);
-        body.len = 0u;
-        mv_list(&body, 2u);
-        mv_list(&body, cnt);
-        for (int64_t k = pk; k <= end; k++) {
-            make_row_body(k, text, sizeof(text));
-            int64_t sc = (k * 37) % 100000;
-            mv_list(&body, 3u);
-            mv_int(&body, 1); mv_int(&body, 1);
-            mv_list(&body, 2u);
-              mv_int(&body, k);
-              mv_list(&body, 3u); mv_int(&body, k); mv_str(&body, text); mv_int(&body, sc);
-        }
-        mv_int(&body, INT64_C(256) * 1024 * 1024);
-        finish_admq(&msg, 16u, &body);
-        int32_t wst = adm_db_write_raw(db, msg.data, msg.len, 0, resp, 262144u, &rlen);
-        if (wst != ADM_OK) {
-            fprintf(stderr, "build: adm_db_write_raw failed at pk=%" PRId64 " st=%d\n", pk, wst);
-            return 1;
-        }
-    }
-    uint64_t fl = 0u;
-    if (adm_db_flush(db, &fl) != ADM_OK || adm_db_maintain_checkpoint(db, resp, 262144u, &rlen) != ADM_OK) {
-        fprintf(stderr, "build: flush/checkpoint failed\n");
-        return 1;
-    }
-    (void)adm_db_close(db);
-    /* Reopen once writable + checkpoint again to rotate & drop pre-checkpoint log-1.adml
-     * (matches SQLite3 PRAGMA wal_checkpoint(TRUNCATE) so reopen measures the ADRS v2 segment!). */
-    db = NULL;
-    if (adm_db_open(sh, "r2bench", 1, &db, &w, &d) != ADM_OK ||
-        adm_db_maintain_checkpoint(db, resp, 262144u, &rlen) != ADM_OK) {
-        fprintf(stderr, "build: post-rotate checkpoint failed\n");
-        return 1;
-    }
-    (void)adm_db_close(db);
     (void)adm_shell_destroy(sh);
     free(resp);
     buf_free(&body);
     buf_free(&msg);
+
+    char text[128];
 
     /* Build matched SQLite3 WAL database with identical rows. */
     char sqpath[512];
@@ -411,9 +438,15 @@ static bool sq_set_and_verify_mmap(sqlite3 *sdb, int64_t want_bytes, int64_t *ou
     return true;
 }
 
-static int run_alien_arm(const char *dir, int64_t nrows, bool mmap_on) {
+static int run_alien_arm_v2(const char *dir, int64_t nrows, const char *db_name, const char *arm_name,
+                            bool mmap_on, int32_t open_verify, bool force_random) {
     char root[512];
     snprintf(root, sizeof(root), "%s/AlienDB-Mobile-v1", dir);
+    if (force_random) {
+        (void)setenv("ADM_BENCH_MADV_RANDOM", "1", 1);
+    } else {
+        (void)unsetenv("ADM_BENCH_MADV_RANDOM");
+    }
     AdmConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.root_dir = root;
@@ -426,19 +459,25 @@ static int run_alien_arm(const char *dir, int64_t nrows, bool mmap_on) {
     adm_shell_store(sh)->faults.override_class = ADM_DUR_CLASS_NONE;
     (void)adm_shell_set_mmap_enabled(sh, mmap_on);
 
-    AdmOpenOpts opts;
+    AdmOpenOptsV2 opts;
     memset(&opts, 0, sizeof(opts));
+    opts.struct_size = (uint32_t)sizeof(AdmOpenOptsV2);
+    opts.abi_version = ADM_OPEN_OPTS_V2_VERSION;
     opts.require_writable = 0;
     opts.mmap_override = mmap_on ? 1 : 2;
+    opts.open_verify = open_verify;
 
     AdmDbHandle *db = NULL;
     int32_t w = 0, d = 0;
+    struct rusage ru0, ru_open, ru_q1, ru_q100;
+    (void)getrusage(RUSAGE_SELF, &ru0);
     double t0 = now_ms();
-    if (adm_db_open_with_opts(sh, "r2bench", &opts, &db, &w, &d) != ADM_OK) {
-        fprintf(stderr, "run_alien_arm: open failed\n");
+    if (adm_db_open_with_opts2(sh, db_name, &opts, &db, &w, &d) != ADM_OK) {
+        fprintf(stderr, "run_alien_arm_v2(%s): open failed\n", arm_name);
         return 1;
     }
     double open_ms = now_ms() - t0;
+    (void)getrusage(RUSAGE_SELF, &ru_open);
     MemSnap m_open = sample_proc_status();
     uint32_t mapped_cnt = adm_db_mapped_segment_count(db);
 
@@ -450,10 +489,11 @@ static int run_alien_arm(const char *dir, int64_t nrows, bool mmap_on) {
     double tq1 = now_ms();
     if (adm_db_get_pk(db, 1, nrows / 2, pk_buf, sizeof(pk_buf), &pk_len) != ADM_OK ||
         !parse_alien_row(pk_buf, pk_len, &rpk, &rsc, &rbody, &rblen)) {
-        fprintf(stderr, "run_alien_arm: 1st query failed\n");
+        fprintf(stderr, "run_alien_arm_v2(%s): 1st query failed\n", arm_name);
         return 1;
     }
     double q1_ms = now_ms() - tq1;
+    (void)getrusage(RUSAGE_SELF, &ru_q1);
     uint64_t q1_h = UINT64_C(14695981039346656037);
     q1_h = fnv1a_u64(q1_h, (uint64_t)rpk);
     q1_h = fnv1a_u64(q1_h, (uint64_t)rsc);
@@ -467,7 +507,7 @@ static int run_alien_arm(const char *dir, int64_t nrows, bool mmap_on) {
         int64_t qpk = 1 + ((int64_t)i * (nrows / 100)) % nrows;
         if (adm_db_get_pk(db, 1, qpk, pk_buf, sizeof(pk_buf), &pk_len) != ADM_OK ||
             !parse_alien_row(pk_buf, pk_len, &rpk, &rsc, &rbody, &rblen)) {
-            fprintf(stderr, "run_alien_arm: query %d failed\n", i);
+            fprintf(stderr, "run_alien_arm_v2(%s): query %d failed\n", arm_name, i);
             return 1;
         }
         h = fnv1a_u64(h, (uint64_t)rpk);
@@ -476,22 +516,53 @@ static int run_alien_arm(const char *dir, int64_t nrows, bool mmap_on) {
         h = fnv1a_bytes(h, rbody, rblen);
     }
     double q100_ms = now_ms() - tq100;
+    (void)getrusage(RUSAGE_SELF, &ru_q100);
     MemSnap m_q100 = sample_proc_status();
+
+    /* Warm 2nd 100-query pass (all touched blocks now verified in VerifiedCache). */
+    double tq100w = now_ms();
+    uint64_t hw = UINT64_C(14695981039346656037);
+    for (int i = 0; i < 100; i++) {
+        int64_t qpk = 1 + ((int64_t)i * (nrows / 100)) % nrows;
+        if (adm_db_get_pk(db, 1, qpk, pk_buf, sizeof(pk_buf), &pk_len) != ADM_OK ||
+            !parse_alien_row(pk_buf, pk_len, &rpk, &rsc, &rbody, &rblen)) {
+            fprintf(stderr, "run_alien_arm_v2(%s): warm query %d failed\n", arm_name, i);
+            return 1;
+        }
+        hw = fnv1a_u64(hw, (uint64_t)rpk);
+        hw = fnv1a_u64(hw, (uint64_t)rsc);
+        hw = fnv1a_u64(hw, (uint64_t)rblen);
+        hw = fnv1a_bytes(hw, rbody, rblen);
+    }
+    double q100_warm_ms = now_ms() - tq100w;
+    if (hw != h) {
+        fprintf(stderr, "run_alien_arm_v2(%s): warm hash mismatch\n", arm_name);
+        return 1;
+    }
 
     (void)adm_db_close(db);
     (void)adm_shell_destroy(sh);
 
-    printf("{\"arm\":\"%s\",\"rows\":%" PRId64 ",\"open_ms\":%.3f,\"q1_ms\":%.3f,\"open_plus_q1_ms\":%.3f,\"q100_ms\":%.3f,"
+    printf("{\"arm\":\"%s\",\"rows\":%" PRId64 ",\"open_ms\":%.3f,\"q1_ms\":%.3f,\"open_plus_q1_ms\":%.3f,"
+           "\"q100_ms\":%.3f,\"q100_warm_ms\":%.3f,\"open_plus_q1_plus_q100_ms\":%.3f,"
+           "\"open_minflt\":%ld,\"open_majflt\":%ld,\"q1_minflt\":%ld,\"q100_minflt\":%ld,"
            "\"mapped_segs\":%u,\"q1_parity_hash\":\"%016" PRIx64 "\",\"parity_hash\":\"%016" PRIx64 "\","
            "\"open_hwm_kib\":%" PRIu64 ",\"open_anon_kib\":%" PRIu64 ",\"open_file_kib\":%" PRIu64 ","
            "\"q1_hwm_kib\":%" PRIu64 ",\"q1_anon_kib\":%" PRIu64 ",\"q1_file_kib\":%" PRIu64 ","
            "\"q100_hwm_kib\":%" PRIu64 ",\"q100_anon_kib\":%" PRIu64 ",\"q100_file_kib\":%" PRIu64 "}\n",
-           mmap_on ? "alien_mmap_on" : "alien_mmap_off", nrows, open_ms, q1_ms, open_ms + q1_ms, q100_ms,
+           arm_name, nrows, open_ms, q1_ms, open_ms + q1_ms, q100_ms, q100_warm_ms, open_ms + q1_ms + q100_ms,
+           (long)(ru_open.ru_minflt - ru0.ru_minflt), (long)(ru_open.ru_majflt - ru0.ru_majflt),
+           (long)(ru_q1.ru_minflt - ru_open.ru_minflt), (long)(ru_q100.ru_minflt - ru_q1.ru_minflt),
            mapped_cnt, q1_h, h,
            m_open.vm_hwm_kib, m_open.rss_anon_kib, m_open.rss_file_kib,
            m_q1.vm_hwm_kib, m_q1.rss_anon_kib, m_q1.rss_file_kib,
            m_q100.vm_hwm_kib, m_q100.rss_anon_kib, m_q100.rss_file_kib);
     return 0;
+}
+
+static int run_alien_arm(const char *dir, int64_t nrows, bool mmap_on) {
+    return run_alien_arm_v2(dir, nrows, "r2bench", mmap_on ? "alien_mmap_on" : "alien_mmap_off",
+                            mmap_on, ADM_OPEN_VERIFY_FULL, false);
 }
 
 static int run_sqlite_arm(const char *dir, int64_t nrows, bool mmap_512m) {
@@ -500,18 +571,23 @@ static int run_sqlite_arm(const char *dir, int64_t nrows, bool mmap_512m) {
 
     sqlite3 *sdb = NULL;
     int64_t eff_mmap = -1;
+    struct rusage ru0, ru_open, ru_q1, ru_q100;
+    (void)getrusage(RUSAGE_SELF, &ru0);
     double t0 = now_ms();
     if (sqlite3_open_v2(sqpath, &sdb, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) return 1;
     if (!sq_set_and_verify_mmap(sdb, mmap_512m ? INT64_C(536870912) : INT64_C(0), &eff_mmap)) {
         sqlite3_close(sdb);
         return 1;
     }
+    double t_prep0 = now_ms();
     sqlite3_stmt *sel = NULL;
     if (sqlite3_prepare_v2(sdb, "SELECT id, body, score FROM bench WHERE id=?", -1, &sel, NULL) != SQLITE_OK) {
         sqlite3_close(sdb);
         return 1;
     }
+    double prepare_ms = now_ms() - t_prep0;
     double open_ms = now_ms() - t0;
+    (void)getrusage(RUSAGE_SELF, &ru_open);
     MemSnap m_open = sample_proc_status();
 
     double tq1 = now_ms();
@@ -523,6 +599,7 @@ static int run_sqlite_arm(const char *dir, int64_t nrows, bool mmap_512m) {
     size_t q1_blen = (size_t)sqlite3_column_bytes(sel, 1);
     int64_t q1_sc = sqlite3_column_int64(sel, 2);
     double q1_ms = now_ms() - tq1;
+    (void)getrusage(RUSAGE_SELF, &ru_q1);
     uint64_t q1_h = UINT64_C(14695981039346656037);
     q1_h = fnv1a_u64(q1_h, (uint64_t)q1_pk);
     q1_h = fnv1a_u64(q1_h, (uint64_t)q1_sc);
@@ -551,17 +628,23 @@ static int run_sqlite_arm(const char *dir, int64_t nrows, bool mmap_512m) {
         }
     }
     double q100_ms = now_ms() - tq100;
+    (void)getrusage(RUSAGE_SELF, &ru_q100);
     MemSnap m_q100 = sample_proc_status();
 
     sqlite3_finalize(sel);
     sqlite3_close(sdb);
 
-    printf("{\"arm\":\"%s\",\"rows\":%" PRId64 ",\"open_ms\":%.3f,\"q1_ms\":%.3f,\"open_plus_q1_ms\":%.3f,\"q100_ms\":%.3f,"
+    printf("{\"arm\":\"%s\",\"rows\":%" PRId64 ",\"open_ms\":%.3f,\"prepare_ms\":%.3f,\"q1_ms\":%.3f,\"open_plus_q1_ms\":%.3f,"
+           "\"q100_ms\":%.3f,\"open_plus_q1_plus_q100_ms\":%.3f,"
+           "\"open_minflt\":%ld,\"open_majflt\":%ld,\"q1_minflt\":%ld,\"q100_minflt\":%ld,"
            "\"mapped_segs\":0,\"sqlite_mmap_bytes\":%" PRId64 ",\"q1_parity_hash\":\"%016" PRIx64 "\",\"parity_hash\":\"%016" PRIx64 "\","
            "\"open_hwm_kib\":%" PRIu64 ",\"open_anon_kib\":%" PRIu64 ",\"open_file_kib\":%" PRIu64 ","
            "\"q1_hwm_kib\":%" PRIu64 ",\"q1_anon_kib\":%" PRIu64 ",\"q1_file_kib\":%" PRIu64 ","
            "\"q100_hwm_kib\":%" PRIu64 ",\"q100_anon_kib\":%" PRIu64 ",\"q100_file_kib\":%" PRIu64 "}\n",
-           mmap_512m ? "sqlite3_mmap_512m" : "sqlite3_mmap_0", nrows, open_ms, q1_ms, open_ms + q1_ms, q100_ms,
+           mmap_512m ? "sqlite3_mmap_512m" : "sqlite3_mmap_0", nrows, open_ms, prepare_ms, q1_ms, open_ms + q1_ms, q100_ms,
+           open_ms + q1_ms + q100_ms,
+           (long)(ru_open.ru_minflt - ru0.ru_minflt), (long)(ru_open.ru_majflt - ru0.ru_majflt),
+           (long)(ru_q1.ru_minflt - ru_open.ru_minflt), (long)(ru_q100.ru_minflt - ru_q1.ru_minflt),
            eff_mmap, q1_h, h,
            m_open.vm_hwm_kib, m_open.rss_anon_kib, m_open.rss_file_kib,
            m_q1.vm_hwm_kib, m_q1.rss_anon_kib, m_q1.rss_file_kib,
@@ -1033,6 +1116,14 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "run") == 0 && arm != NULL) {
         if (strcmp(arm, "alien_mmap_on") == 0) return run_alien_arm(dir, nrows, true);
         if (strcmp(arm, "alien_mmap_off") == 0) return run_alien_arm(dir, nrows, false);
+        if (strcmp(arm, "alien_v1_mmap_random") == 0)
+            return run_alien_arm_v2(dir, nrows, "r2bench", arm, true, ADM_OPEN_VERIFY_FULL, true);
+        if (strcmp(arm, "alien_v1_mmap_normal") == 0)
+            return run_alien_arm_v2(dir, nrows, "r2bench", arm, true, ADM_OPEN_VERIFY_FULL, false);
+        if (strcmp(arm, "alien_v2_full_mmap_on") == 0)
+            return run_alien_arm_v2(dir, nrows, "r2bench_v2", arm, true, ADM_OPEN_VERIFY_FULL, false);
+        if (strcmp(arm, "alien_v2_lazy_mmap_on") == 0)
+            return run_alien_arm_v2(dir, nrows, "r2bench_v2", arm, true, ADM_OPEN_VERIFY_LAZY_BLOCK, false);
         if (strcmp(arm, "sqlite3_mmap_0") == 0) return run_sqlite_arm(dir, nrows, false);
         if (strcmp(arm, "sqlite3_mmap_512m") == 0) return run_sqlite_arm(dir, nrows, true);
     }

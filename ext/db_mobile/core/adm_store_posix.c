@@ -28,6 +28,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#ifdef ADM_ENABLE_TEST_HOOKS
+#include <stdatomic.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2421,6 +2424,24 @@ AdmStatus adm_store_handle_read_file(AdmStoreHandle *h, const char *fname, uint6
     return ADM_OK;
 }
 
+#ifdef ADM_ENABLE_TEST_HOOKS
+static _Atomic uint64_t g_adm_madv_normal_calls = 0u;
+static _Atomic uint64_t g_adm_madv_random_calls = 0u;
+static _Atomic uint64_t g_adm_madv_willneed_calls = 0u;
+
+void adm_test_reset_madv_counts(void) {
+    atomic_store_explicit(&g_adm_madv_normal_calls, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_adm_madv_random_calls, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_adm_madv_willneed_calls, 0u, memory_order_relaxed);
+}
+
+void adm_test_get_madv_counts(uint64_t *normal_out, uint64_t *random_out, uint64_t *willneed_out) {
+    if (normal_out != NULL) *normal_out = atomic_load_explicit(&g_adm_madv_normal_calls, memory_order_relaxed);
+    if (random_out != NULL) *random_out = atomic_load_explicit(&g_adm_madv_random_calls, memory_order_relaxed);
+    if (willneed_out != NULL) *willneed_out = atomic_load_explicit(&g_adm_madv_willneed_calls, memory_order_relaxed);
+}
+#endif
+
 AdmStatus adm_store_handle_mmap_segment(AdmStoreHandle *h, const char *fname, uint64_t expected_len,
                                         int seg_kind, void **out_base, size_t *out_len) {
     if (h == NULL || h->ed_fd < 0 || fname == NULL || out_base == NULL || out_len == NULL ||
@@ -2429,7 +2450,11 @@ AdmStatus adm_store_handle_mmap_segment(AdmStoreHandle *h, const char *fname, ui
     }
     *out_base = NULL;
     *out_len = 0u;
-    if (expected_len < ADM_ADMS_MIN_BYTES || expected_len > ADM_ADMS_MAX_FILE_BYTES) {
+    int base_kind = seg_kind & 0xFF;
+    bool allow_v2_cap = ((seg_kind & ADM_MMAP_FLAG_V2_CAP) != 0) && (base_kind == ADM_SEG_KIND_ROWS);
+    bool use_random = ((seg_kind & ADM_MMAP_FLAG_RANDOM) != 0);
+    uint64_t max_bytes = allow_v2_cap ? (uint64_t)ADM_ADMS_V2_MAX_FILE_BYTES : (uint64_t)ADM_ADMS_MAX_FILE_BYTES;
+    if (expected_len < ADM_ADMS_MIN_BYTES || expected_len > max_bytes) {
         return ADM_ERR_CORRUPT;
     }
     /* Account for 1 transient FD against the 23-FD budget (6 pinned + 16 LRU + 1 transient). */
@@ -2452,7 +2477,7 @@ AdmStatus adm_store_handle_mmap_segment(AdmStoreHandle *h, const char *fname, ui
         return ADM_ERR_IO;
     }
     if (!S_ISREG(st.st_mode) || st.st_size < (off_t)ADM_ADMS_MIN_BYTES ||
-        (uint64_t)st.st_size > ADM_ADMS_MAX_FILE_BYTES || (uint64_t)st.st_size != expected_len) {
+        (uint64_t)st.st_size > max_bytes || (uint64_t)st.st_size != expected_len) {
         (void)close(fd);
         return ADM_ERR_CORRUPT;
     }
@@ -2465,9 +2490,18 @@ AdmStatus adm_store_handle_mmap_segment(AdmStoreHandle *h, const char *fname, ui
         return (saved_errno == ENOMEM) ? ADM_ERR_CAPACITY_EXCEEDED : ADM_ERR_IO;
     }
 #if defined(MADV_RANDOM) && defined(MADV_NORMAL)
-    (void)madvise(base, map_len, (seg_kind == ADM_SEG_KIND_ROWS) ? MADV_RANDOM : MADV_NORMAL);
+    /* Eager full-file sweeps (ADMS v1, ADMS v2 FULL, SEARCH) default to MADV_NORMAL;
+     * MADV_RANDOM is applied only when explicitly requested via ADM_MMAP_FLAG_RANDOM. */
+    (void)madvise(base, map_len, use_random ? MADV_RANDOM : MADV_NORMAL);
+#ifdef ADM_ENABLE_TEST_HOOKS
+    if (use_random) {
+        atomic_fetch_add_explicit(&g_adm_madv_random_calls, 1u, memory_order_relaxed);
+    } else {
+        atomic_fetch_add_explicit(&g_adm_madv_normal_calls, 1u, memory_order_relaxed);
+    }
+#endif
 #else
-    (void)seg_kind;
+    (void)use_random;
 #endif
     *out_base = base;
     *out_len = map_len;
