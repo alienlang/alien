@@ -231,9 +231,34 @@
          (g2 (ok! "gguf-open-rt bad heads" (gg/gguf-open-rt sess path)))
          (rl (xa-try (lambda () (gg/gguf-load-llama! sess g2))))
          (_l (check (cat "attn_q with 2 rows for 4 heads gives (err ...) from gguf-load-llama!, got " (format-sexp rl))
-                    (and (eq (at rl 0) 'ok) (pairp (at rl 1)) (eq (car (at rl 1)) 'err)))))
+                    (and (eq (at rl 0) 'ok) (pairp (at rl 1)) (eq (car (at rl 1)) 'err))))
+         ;; Empty dims in gguf-tensor-bytes raises a clean error instead of crashing on (car nil).
+         (re (xa-try (lambda () (gg/gguf-tensor-bytes 0 nil))))
+         (_e (check "gguf-tensor-bytes rejects empty dims cleanly"
+                    (and (eq (at re 0) 'err) (strx/contains (str (at re 1)) "bad tensor dims"))))
+         ;; Invalid llama hyperparams (context_length=0, eps<=0, rope.freq_base<=0) rejected by gguf-llama-config.
+         (bad-ctx (gg/gguf-encode (cons (cons "llama.context_length" 0) (llama-kvs))
+                                  (list (list "token_embd.weight" 0 (list 64 96) (f32-zeros (fx* 64 96))))))
+         (bad-eps (gg/gguf-encode (cons (cons "llama.attention.layer_norm_rms_epsilon" 0.0) (llama-kvs))
+                                  (list (list "token_embd.weight" 0 (list 64 96) (f32-zeros (fx* 64 96))))))
+         (bad-th (gg/gguf-encode (cons (cons "llama.rope.freq_base" -10.0) (llama-kvs))
+                                 (list (list "token_embd.weight" 0 (list 64 96) (f32-zeros (fx* 64 96))))))
+         (_bc (check "gguf-llama-config rejects context_length=0"
+                     (eq (car (gg/gguf-llama-config (gg/gguf-parse "c.gguf" bad-ctx (len bad-ctx)))) 'err)))
+         (_be (check "gguf-llama-config rejects rms_epsilon=0"
+                     (eq (car (gg/gguf-llama-config (gg/gguf-parse "e.gguf" bad-eps (len bad-eps)))) 'err)))
+         (_bt (check "gguf-llama-config rejects negative rope.freq_base"
+                     (eq (car (gg/gguf-llama-config (gg/gguf-parse "t.gguf" bad-th (len bad-th)))) 'err)))
+         ;; Control/whitespace bytes in path rejected by both gguf-open-rt and gguf-load-llama! (no RPC token injection).
+         (cr-path (cat dir "/bad" (bytes-byte 13) "name.gguf"))
+         (_wcr (bytes-write-file (gg/gguf-encode (llama-kvs) (list (list "token_embd.weight" 0 (list 64 96) (f32-zeros (fx* 64 96))))) cr-path 420))
+         (rcr (gg/gguf-open-rt sess cr-path))
+         (_cr (check "gguf-open-rt rejects CR in path" (eq (car rcr) 'err)))
+         (gsp (gg/gguf-parse "bad path\nINJECT.gguf" bad-ctx (len bad-ctx)))
+         (rsp (gg/gguf-load-llama! sess gsp))
+         (_sp (check "gguf-load-llama! rejects whitespace/newline in path" (eq (car rsp) 'err))))
     (header-cap! sess dir)
-    (print "[PASS] loader: 1-D token_embd and non-head-multiple permuted rows give (err ...), header prefix capped at 64 MiB")
+    (print "[PASS] loader: 1-D token_embd, bad heads, empty dims, bad llama hyperparams, path injection & 64 MiB cap")
     t))
 
 ;; A sparse 100 MiB file whose header declares an 80 MB string: gguf-open-rt stops at its prefix cap.
