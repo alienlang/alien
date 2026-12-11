@@ -1,0 +1,393 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_net_wl_v4_composition_test.aln -- Wireless v4 Composition & PREREQ-BLE-BOND Gate.
+;;;
+;;; Verifies positive and adversarial behavior across:
+;;;   1. VLT-KIND-OS-BLE-BOND = 12 & VLT-DOM-BLED = 45 (non-reveal, non-export, non-delegation, non-bled refusal).
+;;;   2. lib/os_vault_ble_bridge.aln lifecycle (save -> load -> epoch bump -> revoke -> sticky VLT-LOCK-TERMINAL).
+;;;   3. lib/os_whole_wl_v4_access.aln AOSW3 whole-OS roots (ble-slot, ble-bond, ble-revoke, ft-roam, failover, owe-v4).
+;;;   4. lib/os_boot_wl_v4_policy.aln AOSWL1 v2 + AOSN1POL v7 joint boot validation (canonical + tampered fixtures).
+
+(import result :as res)
+(import str :as s)
+(import os_vault_ui_abi :as vui)
+(import os_vault_access :as va)
+(import os_vault_ble_bridge :as bleb)
+(import os_whole_access :as wc)
+(import os_whole_wl_v4_access :as wc4)
+(import os_boot_wl_v4_policy :as bwl4)
+(import os_net_wl_abi :as wlabi)
+(import os_net_wl_abi_v4 :as v4abi)
+(import os_net_wl_profiles :as wlp1)
+(import os_net_wl_profiles_v2 :as wlp2)
+(import os_net_profiles :as nprof)
+(import os_net_profiles_v6 :as v6)
+(import os_net_profiles_v7 :as v7)
+
+;; Assert okp is true; emit failure label on stderr otherwise.
+(def- chk ((okp bool) (msg str) (acc bool)) -> bool !io
+  (if okp acc (progn (print-err (cat "[FAIL] os_net_wl_v4_composition: " msg)) nil)))
+
+;; Build 4-byte IPv4 octet string.
+(def- ip4 ((a i64) (b i64) (c i64) (d i64)) -> str
+  (cat (bytes-byte a) (cat (bytes-byte b) (cat (bytes-byte c) (bytes-byte d)))))
+
+;; Build 6-byte MAC octet string.
+(def- mac6 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> str
+  (cat (bytes-byte a) (cat (bytes-byte b) (cat (bytes-byte c)
+       (cat (bytes-byte d) (cat (bytes-byte e) (bytes-byte f)))))))
+
+;; Build repeating n-byte string of byte value b.
+(def- rep-bytes ((n i64) (b i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-bytes (fx- n 1) b (strbuf-push-byte! sb b))))
+
+;; Build base AOSN1 v6 NetPolicy envelope carrying real digests and domain row.
+(def- mk-v6-base ((gf i64) (ef i64)) -> nprof/NetPolicy
+  (let* ((aosp1 (rep-bytes 32 17 (strbuf-new 32)))
+         (ca (rep-bytes 32 34 (strbuf-new 32)))
+         (doms (list (nprof/make-netdomainspec 5 nil t)))
+         (ext (v6/make-netpolicyv6ext ef nil nil nil)))
+    (nprof/make-netpolicy-v6 (nprof/PROFILE-T3-HW) (nprof/BACKEND-NATIVE) gf aosp1 ca
+                             doms nil nil nil nil nil ext)))
+
+;; Build canonical AOSN1 v7 2-interface failover policy (Wi-Fi IPv4 primary + WWAN backup).
+(def- mk-v7-failover () -> v7/NetPolicyV7
+  (let* ((wf1 (fxor (v6/V5-IFC-FLAG-IS-WIRELESS) (v6/V5-IFC-FLAG-HAS-V4)))
+         (ifc1 (v7/make-netinterfacespecv7
+                 (v6/make-netinterfacespecv5 1 1 wf1 1500 (ip4 10 0 1 2) 24 (ip4 10 0 1 1) "" 0 "" "")
+                 0 (mac6 0 0 0 0 0 0)))
+         (wf2 (fxor (v6/V5-IFC-FLAG-IS-WIRELESS) (v6/V5-IFC-FLAG-DYNAMIC-WWAN-IP)))
+         (ifc2 (v7/make-netinterfacespecv7
+                 (v6/make-netinterfacespecv5 2 2 wf2 1400 "" 0 "" "" 0 "" "")
+                 0 (mac6 0 0 0 0 0 0))))
+    (v7/make-netpolicyv7 (mk-v6-base (fxor (v6/GFLAG-ALLOW-WIRELESS) (nprof/GFLAG-ALLOW-IPV6))
+                                     (v6/V6FLAG-ALLOW-IPV4-GATEWAY))
+                         (list ifc1 ifc2))))
+
+;; Build canonical AOSN1 v7 IPv4 OWE single-interface policy with configurable pin flag and gateway MAC.
+(def- mk-v7-owe-v4 ((pinned i64) (gw-mac str)) -> v7/NetPolicyV7
+  (let* ((wf (fxor (v6/V5-IFC-FLAG-IS-WIRELESS)
+                   (fxor (v6/V5-IFC-FLAG-HAS-V4) (v6/V5-IFC-FLAG-OWE-UNAUTH-AP))))
+         (ifc (v7/make-netinterfacespecv7
+                (v6/make-netinterfacespecv5 1 1 wf 1500 (ip4 192 168 50 10) 24 (ip4 192 168 50 1) "" 0 "" "")
+                pinned gw-mac)))
+    (v7/make-netpolicyv7 (mk-v6-base (v6/GFLAG-ALLOW-WIRELESS) (v6/V6FLAG-ALLOW-IPV4-GATEWAY))
+                         (list ifc))))
+
+;; Build canonical AOSWL1 v2 IPv4 OWE policy matching mk-v7-owe-v4.
+(def- mk-wl-v2-owe-v4 () -> wlp2/WlPolicyV2
+  (let* ((base (wlp1/os-wl-demo-policy-t3-wlan))
+         (w0 (car (wlp1/wlpolicy-wlans base)))
+         (w1 (wlp1/make-wlanprofrow (wlp1/wlanprofrow-prof-id w0) (wlp1/wlanprofrow-radio-id w0)
+                                    (wlp1/wlanprofrow-ifc-id w0) 2 (wlp1/wlanprofrow-flags w0)
+                                    (wlp1/wlanprofrow-ssid w0)))
+         (b2 (wlp1/make-wlpolicy (wlp1/wlpolicy-wl-flags base) (wlp1/wlpolicy-rfkill-default base)
+                                 (wlp1/wlpolicy-radios base) (wlp1/wlpolicy-fws base)
+                                 (list w1) nil nil nil)))
+    (wlp2/make-wlpolicyv2 b2 0 1 0 0 0 0
+                          (list (wlp2/make-wlradioext 0 0))
+                          nil
+                          (list (wlp2/make-wlanprofext 0 0 1 0)))))
+
+;; Matching AOSH1 summary for os-wl-demo-policy-v2-failover (radios 1=Wi-Fi, 2=WWAN).
+(def- mk-aosh1-failover () -> wlp1/Aosh1Summary
+  (wlp1/make-aosh1summary
+    (list (wlp1/make-aosh1devsummary 101 21 1001 42)
+          (wlp1/make-aosh1devsummary 104 24 1004 47))
+    (list (wlp1/make-aosh1gpiosummary 201 1 7 1001 t)
+          (wlp1/make-aosh1gpiosummary 204 1 10 1004 t))
+    (list (wlp1/make-aosh1ledsummary 1001 1001 t)
+          (wlp1/make-aosh1ledsummary 1004 1004 t))
+    (list 42 47) t))
+
+;; Matching AOSH1 summary for single-WLAN IPv4 OWE fixture.
+(def- mk-aosh1-wlan-only () -> wlp1/Aosh1Summary
+  (wlp1/make-aosh1summary
+    (list (wlp1/make-aosh1devsummary 101 21 1001 42))
+    (list (wlp1/make-aosh1gpiosummary 201 1 7 1001 t))
+    (list (wlp1/make-aosh1ledsummary 1001 1001 t))
+    (list 42) t))
+
+;; Group 1: VLT-KIND-OS-BLE-BOND = 12 & VLT-DOM-BLED = 45 invariants and hostile refusals.
+(def- test-ble-bond-kind-policy () -> bool !io
+  (let* ((ok t)
+         (ok (chk (and (fx= (vui/VLT-KIND-OS-UNLOCK-ROTATE) 1)
+                       (fx= (vui/VLT-KIND-SITE-API-KEY) 11)
+                       (fx= (vui/VLT-KIND-OS-BLE-BOND) 12)
+                       (fx= (v4abi/VLT-KIND-OS-BLE-BOND) 12)
+                       (fx= (vui/VLT-DOM-BLED) 45)
+                       (fx= (wlabi/DOM-BLED) 45)
+                       (equal (vui/vlt-kind-tag 12) "BLE Bond"))
+                  "G1: VLT-KIND-OS-BLE-BOND=12 (1..11 unchanged) and DOM-BLED=45" ok))
+         (ok (chk (and (vui/vlt-kind-ble-bond-p 12)
+                       (not (vui/vlt-kind-revealable-p 12))
+                       (not (vui/vlt-kind-exportable-p 12))
+                       (not (vui/vlt-kind-delegable-p 12)))
+                  "G1: VLT-KIND-OS-BLE-BOND excluded from reveal, export, and delegation predicates" ok))
+         ;; Verify frozen os_vault_access roots also reject cred_kind=12 for reveal and agent delegation.
+         (ok (chk (not (va/os-vlt-reveal-ok 19 0 1 12 1 1 1 18 7 16 1 1 1 1 1 1 100 200))
+                  "G1: os-vlt-reveal-ok refuses cred_kind=12" ok))
+         (ok (chk (not (va/os-vlt-consent-admit-ok 13 1 0 1 1 12 5 1 60000 16 1 0 0))
+                  "G1: os-vlt-consent-admit-ok refuses agent delegation of cred_kind=12" ok))
+         ;; Bridge policy gate: allow DOM-BLED(45) save/load/revoke; refuse reveal/export/delegate and non-bled.
+         (ok (chk (and (res/ok-p (bleb/vlt-ble-op-policy-check 45 12 (bleb/BLE-BOND-OP-SAVE)))
+                       (res/ok-p (bleb/vlt-ble-op-policy-check 45 12 (bleb/BLE-BOND-OP-LOAD)))
+                       (res/ok-p (bleb/vlt-ble-op-policy-check 45 12 (bleb/BLE-BOND-OP-REVOKE))))
+                  "G1: DOM-BLED(45) allowed for save/load/revoke on cred_kind=12" ok))
+         (ok (chk (and (res/err-p (bleb/vlt-ble-op-policy-check 45 12 (vui/VLT-OP-REVEAL)))
+                       (res/err-p (bleb/vlt-ble-op-policy-check 45 12 (bleb/BLE-BOND-OP-EXPORT)))
+                       (res/err-p (bleb/vlt-ble-op-policy-check 45 12 (bleb/BLE-BOND-OP-DELEGATE))))
+                  "G1: reveal, export, and agent delegation refused even for DOM-BLED(45)" ok))
+         (ok (chk (and (res/err-p (bleb/vlt-ble-op-policy-check (wlabi/DOM-BLE-DRV) 12 (bleb/BLE-BOND-OP-SAVE)))
+                       (res/err-p (bleb/vlt-ble-op-policy-check (wlabi/DOM-WLAND) 12 (bleb/BLE-BOND-OP-SAVE)))
+                       (res/err-p (bleb/vlt-ble-op-policy-check (vui/VLT-DOM-ALIEN-KEY) 12 (bleb/BLE-BOND-OP-LOAD)))
+                       (res/err-p (bleb/vlt-ble-op-policy-check (vui/VLT-DOM-ALIEN-AI) 12 (bleb/BLE-BOND-OP-LOAD)))
+                       (res/err-p (bleb/vlt-ble-op-policy-check (vui/VLT-DOM-KERNEL) 12 (bleb/BLE-BOND-OP-REVOKE)))
+                       (res/err-p (bleb/vlt-ble-op-policy-check 45 (vui/VLT-KIND-OS-WIFI) (bleb/BLE-BOND-OP-SAVE))))
+                  "G1: non-bled callers (44/43/19/13/1) and wrong cred_kind refused" ok)))
+    ok))
+
+;; Group 2: os_vault_ble_bridge full lifecycle (save -> load -> epoch bump -> revoke -> sticky terminal lock).
+(def- test-ble-bond-bridge-lifecycle () -> bool !io
+  (let* ((ok t)
+         (peer-hash "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+         (vp1 (v4abi/make-aosvp1summary t (list 1 2 64)))
+         (vp1-novault (v4abi/make-aosvp1summary nil (list 1)))
+         (g0 (bleb/vlt-ble-gate-new (vui/VLT-LOCK-UNLOCKED) 1))
+         (st0 (bleb/vlt-ble-bridge-new g0 vp1))
+         (rec1 (v4abi/make-readybondrecord 101 1 peer-hash 7 11 12 13))
+         (rec-undec (v4abi/make-readybondrecord 102 5 peer-hash 7 11 12 13))
+         (rec-oob (v4abi/make-readybondrecord 103 65 peer-hash 7 11 12 13))
+         ;; Negative pre-checks before first save.
+         (ok (chk (res/err-p (bleb/vlt-ble-bond-save st0 45 12 1 0 rec-undec t t))
+                  "G2: undeclared AOSVP1 v2 bond slot rejected" ok))
+         (ok (chk (res/err-p (bleb/vlt-ble-bond-save st0 45 12 1 0 rec-oob t t))
+                  "G2: out-of-range bond slot 65 (> MAX-BLE-BOND-SLOTS) rejected" ok))
+         (ok (chk (res/err-p (bleb/vlt-ble-bond-save (bleb/vlt-ble-bridge-new g0 vp1-novault) 45 12 1 0 rec1 t t))
+                  "G2: vault-present=nil rejected" ok))
+         (ok (chk (res/err-p (bleb/vlt-ble-bond-save st0 45 12 1 0 rec1 nil t))
+                  "G2: non-SC pairing origin rejected" ok))
+         (ok (chk (res/err-p (bleb/vlt-ble-bond-save st0 45 12 1 0 rec1 t nil))
+                  "G2: non-MITM pairing origin rejected" ok))
+         (ok (chk (res/err-p (bleb/vlt-ble-bond-save st0 45 12 2 0 rec1 t t))
+                  "G2: stale vault-epoch rejected on save" ok))
+         ;; 1. Save bond (bond-epoch 0 -> 1).
+         (sv1 (bleb/vlt-ble-bond-save st0 45 12 1 0 rec1 t t))
+         (ok (chk (res/ok-p sv1) "G2: initial save bond succeeds" ok))
+         (st1 (car (res/ok-val sv1)))
+         (d1 (cdr (res/ok-val sv1)))
+         (h1 (bleb/vaultblebonddecision-handle d1))
+         (ok (chk (and (bleb/vaultblebonddecision-allowed d1)
+                       (fx= (bleb/vaultblebonddecision-bond-epoch d1) 1)
+                       (not (null h1))
+                       (fx= (bleb/vaultblebondhandle-ltk-slot-id h1) 11)
+                       (fx= (bleb/vaultblebondhandle-owner-dom h1) 45)
+                       (fx= (bleb/vaultblebondhandle-cred-kind h1) 12))
+                  "G2: save returns redacted handle with opaque KeySlotId and epoch=1" ok))
+         ;; 2. Load bond succeeds with matching epoch, peer, grant, entropy, rfkill=0.
+         (ld1 (bleb/vlt-ble-bond-load st1 45 12 1 1 1 peer-hash 7 1 0 0))
+         (ok (chk (res/ok-p ld1) "G2: load bond at epoch=1 succeeds" ok))
+         ;; Hostile loads: wrong peer, wrong grant, wrong epoch, rfkill=1, quarantined=1.
+         (ok (chk (and (res/err-p (bleb/vlt-ble-bond-load st1 45 12 1 1 1 "deadbeefdeadbeef" 7 1 0 0))
+                       (res/err-p (bleb/vlt-ble-bond-load st1 45 12 1 1 1 peer-hash 8 1 0 0))
+                       (res/err-p (bleb/vlt-ble-bond-load st1 45 12 1 2 1 peer-hash 7 1 0 0))
+                       (res/err-p (bleb/vlt-ble-bond-load st1 45 12 1 1 1 peer-hash 7 1 1 0))
+                       (res/err-p (bleb/vlt-ble-bond-load st1 45 12 1 1 1 peer-hash 7 1 0 1)))
+                  "G2: hostile loads (peer/grant/epoch/rfkill/quarantine) refused" ok))
+         ;; 3. Re-pair / epoch bump (1 -> 2), stale epoch 1 rejected!
+         (rec2 (v4abi/make-readybondrecord 104 1 peer-hash 7 21 22 23))
+         (ok (chk (res/err-p (bleb/vlt-ble-bond-save st1 45 12 1 0 rec2 t t))
+                  "G2: stale pre-save bond-epoch=0 rejected when live=1" ok))
+         (sv2 (bleb/vlt-ble-bond-save st1 45 12 1 1 rec2 t t))
+         (ok (chk (res/ok-p sv2) "G2: epoch bump save (1 -> 2) succeeds" ok))
+         (st2 (car (res/ok-val sv2)))
+         (ok (chk (and (res/err-p (bleb/vlt-ble-bond-load st2 45 12 1 1 1 peer-hash 7 1 0 0))
+                       (res/ok-p (bleb/vlt-ble-bond-load st2 45 12 1 2 1 peer-hash 7 1 0 0)))
+                  "G2: old bond-epoch=1 rejected and new bond-epoch=2 accepted" ok))
+         ;; 4. Monotonic Lock -> Unlock advances vault-epoch (1 -> 2 -> 3); old vault-epoch rejected.
+         (st-lk (bleb/vlt-ble-bridge-lock st2))
+         (ok (chk (res/err-p (bleb/vlt-ble-bond-load st-lk 45 12 1 2 2 peer-hash 7 1 0 0))
+                  "G2: load refused while WlVaultGateLock is LOCKED" ok))
+         (st3-r (bleb/vlt-ble-bridge-unlock st-lk))
+         (ok (chk (res/ok-p st3-r) "G2: monotonic unlock from LOCKED succeeds" ok))
+         (st3 (res/ok-val st3-r))
+         (ok (chk (and (res/err-p (bleb/vlt-ble-bond-load st3 45 12 1 2 1 peer-hash 7 1 0 0))
+                       (res/ok-p (bleb/vlt-ble-bond-load st3 45 12 1 2 3 peer-hash 7 1 0 0)))
+                  "G2: stale vault-epoch=1 refused and fresh vault-epoch=3 accepted" ok))
+         ;; 5. Revoke bond (2 -> 3): WL4-R7 bad args fail; valid revoke clears slots & blocks future loads.
+         (ok (chk (res/err-p (bleb/vlt-ble-bond-revoke st3 45 12 1 2 3 0 1 1))
+                  "G2: revoke without TCB receipt refused" ok))
+         (ok (chk (res/err-p (bleb/vlt-ble-bond-revoke st3 45 12 1 2 3 1 1 0))
+                  "G2: revoke without crypto wipe refused" ok))
+         (rv1 (bleb/vlt-ble-bond-revoke st3 45 12 1 2 3 1 1 1))
+         (ok (chk (res/ok-p rv1) "G2: valid two-phase revoke (2 -> 3) succeeds" ok))
+         (st4 (car (res/ok-val rv1)))
+         (hrv (bleb/vaultblebonddecision-handle (cdr (res/ok-val rv1))))
+         (ok (chk (and (not (null hrv))
+                       (fx= (bleb/vaultblebondhandle-state hrv) (bleb/BLE-BOND-STATE-REVOKED))
+                       (fx= (bleb/vaultblebondhandle-bond-epoch hrv) 3)
+                       (fx= (bleb/vaultblebondhandle-ltk-slot-id hrv) 0))
+                  "G2: revoked handle has state=REVOKED, epoch=3, ltk-slot-id=0" ok))
+         (ok (chk (res/err-p (bleb/vlt-ble-bond-load st4 45 12 1 3 3 peer-hash 7 1 0 0))
+                  "G2: load on revoked bond slot refused" ok))
+         ;; 6. Sticky VLT-LOCK-TERMINAL & VLT-MAX-ID exhaustion block unlock AND all further bond ops!
+         (st-term (bleb/vlt-ble-bridge-enter-terminal st3))
+         (rec-s2 (v4abi/make-readybondrecord 105 2 peer-hash 7 31 32 33))
+         (rec-dup (v4abi/make-readybondrecord 106 2 peer-hash 7 31 31 33))
+         (g-max (bleb/vlt-ble-gate-new (vui/VLT-LOCK-UNLOCKED) (vui/VLT-MAX-ID)))
+         (ok (chk (and (res/err-p (bleb/vlt-ble-bridge-unlock st-term))
+                       (res/err-p (bleb/vlt-ble-bridge-unlock (bleb/vlt-ble-bridge-lock st-term)))
+                       (res/err-p (bleb/vlt-ble-bond-save st-term 45 12 3 0 rec-s2 t t))
+                       (res/err-p (bleb/vlt-ble-bond-load st-term 45 12 1 2 3 peer-hash 7 1 0 0))
+                       (res/err-p (bleb/vlt-ble-bond-revoke st-term 45 12 1 2 3 1 1 1))
+                       (res/err-p (bleb/vlt-ble-bond-save st3 45 12 3 0 rec-dup t t))
+                       (bleb/wlvaultgatelock-terminal-latched (bleb/vlt-ble-gate-lock g-max))
+                       (res/err-p (bleb/vlt-ble-gate-unlock g-max)))
+                  "G2: sticky VLT-LOCK-TERMINAL, duplicate slots & VLT-MAX-ID exhaustion refused" ok)))
+    ok))
+
+;; Group 3: AOSW3 whole-OS v4 roots (ble-slot, ble-bond, ble-revoke, ft-roam, failover, owe-v4).
+(def- test-aosw3-whole-roots () -> bool !io
+  (let* ((ok t)
+         (h-ble (wc/WC-HELD-WL-BLE-ATT))
+         (h-rad (wc/WC-HELD-WL-RADIO))
+         (h-vlt-bad (fxor h-ble (wc/WC-HELD-VAULT-SECRET)))
+         ;; 1. os-wc-wl4-ble-slot-ok (requires wireless tier >= 1!)
+         (ok (chk (wc4/os-wc-wl4-ble-slot-ok 45 h-ble 8 4 2 102 100 101 -1 103 1 0 0 0)
+                  "G3: ble-slot positive 4-slot tier=8 ok" ok))
+         (ok (chk (not (wc4/os-wc-wl4-ble-slot-ok 45 h-ble 0 1 0 102 -1 -1 -1 -1 1 0 0 0))
+                  "G3: ble-slot wired-only tier=0 refused" ok))
+         (ok (chk (not (wc4/os-wc-wl4-ble-slot-ok 45 h-ble 8 4 2 102 100 101 -1 103 1 0 1 0))
+                  "G3: ble-slot RFKILL latched refused" ok))
+         (ok (chk (not (wc4/os-wc-wl4-ble-slot-ok 44 h-ble 8 4 2 102 100 101 -1 103 1 0 0 0))
+                  "G3: ble-slot wrong domain DOM-BLE-DRV(44) refused" ok))
+         (ok (chk (not (wc4/os-wc-wl4-ble-slot-ok 45 h-ble 7 4 2 102 100 101 -1 103 1 0 0 0))
+                  "G3: ble-slot wrong tier=7 refused for multi-BLE" ok))
+         (ok (chk (not (wc4/os-wc-wl4-ble-slot-ok 45 h-vlt-bad 8 4 2 102 100 101 -1 103 1 0 0 0))
+                  "G3: ble-slot forbidden Vault held-v3 bit refused" ok))
+         ;; 2. os-wc-wl4-ble-bond-ok (pair mode=1 requires VLT-OP-CREATE, resume mode=2 requires VLT-OP-SIGN, separate vault-qstate)
+         (ok (chk (wc4/os-wc-wl4-ble-bond-ok 1 45 h-ble 8 12 (vui/VLT-OP-CREATE) 1 1 1 1 1 1 0 0
+                                             1 1 1 16 16 1 1 1 1 1 1
+                                             0 0 0 0 0 1 0 0)
+                  "G3: ble-bond pair mode=1 positive ok" ok))
+         (ok (chk (wc4/os-wc-wl4-ble-bond-ok 2 45 h-ble 8 12 (vui/VLT-OP-SIGN) 1 1 1 1 1 1 0 0
+                                             1 1 0 16 16 0 0 0 0 0 0
+                                             1 1 1 1 1 1 0 0)
+                  "G3: ble-bond resume mode=2 positive ok" ok))
+         (ok (chk (not (wc4/os-wc-wl4-ble-bond-ok 2 45 h-ble 8 12 (vui/VLT-OP-REVEAL) 1 1 1 1 1 1 0 0
+                                                  1 1 0 16 16 0 0 0 0 0 0 1 1 1 1 1 1 0 0))
+                  "G3: ble-bond VLT-OP-REVEAL refused" ok))
+         (ok (chk (not (wc4/os-wc-wl4-ble-bond-ok 2 45 h-ble 8 12 128 1 1 1 1 1 1 0 0
+                                                  1 1 0 16 16 0 0 0 0 0 0 1 1 1 1 1 1 0 0))
+                  "G3: ble-bond non-allowlisted op-bit=128 refused" ok))
+         (ok (chk (not (wc4/os-wc-wl4-ble-bond-ok 2 45 h-ble 8 12 (vui/VLT-OP-SIGN) 1 1 1 1 1 1 1 0
+                                                  1 1 0 16 16 0 0 0 0 0 0 1 1 1 1 1 1 0 0))
+                  "G3: ble-bond vault_qstate=1 refused even when radio quarantined=0" ok))
+         (ok (chk (not (wc4/os-wc-wl4-ble-bond-ok 2 45 h-ble 8 3 (vui/VLT-OP-SIGN) 1 1 1 1 1 1 0 0
+                                                  1 1 0 16 16 0 0 0 0 0 0 1 1 1 1 1 1 0 0))
+                  "G3: ble-bond wrong cred_kind=3 refused" ok))
+         (ok (chk (not (wc4/os-wc-wl4-ble-bond-ok 2 45 h-ble 8 12 (vui/VLT-OP-SIGN) 1 1 1 4 1 1 0 0
+                                                  1 1 0 16 16 0 0 0 0 0 0 1 1 1 1 1 1 0 0))
+                  "G3: ble-bond VLT-LOCK-TERMINAL(4) refused" ok))
+         (ok (chk (not (wc4/os-wc-wl4-ble-bond-ok 2 45 h-ble 8 12 (vui/VLT-OP-SIGN) 1 1 1 1 1 2 0 0
+                                                  1 1 0 16 16 0 0 0 0 0 0 1 1 1 1 1 1 0 0))
+                  "G3: ble-bond stale lock_ep refused" ok))
+         (ok (chk (not (wc4/os-wc-wl4-ble-bond-ok 2 45 h-ble 8 12 (vui/VLT-OP-SIGN) 1 1 1 1 1 1 0 0
+                                                  1 1 0 16 16 0 0 0 0 0 0 1 1 1 1 1 1 1 0))
+                  "G3: ble-bond RFKILL latched refused" ok))
+         ;; 3. os-wc-wl4-ble-revoke-ok
+         (ok (chk (wc4/os-wc-wl4-ble-revoke-ok 45 h-ble 8 12 1 1 1 1 1 1 0 0 1 1 1 1 1 1 1 1)
+                  "G3: ble-revoke positive ok" ok))
+         (ok (chk (not (wc4/os-wc-wl4-ble-revoke-ok 44 h-ble 8 12 1 1 1 1 1 1 0 0 1 1 1 1 1 1 1 1))
+                  "G3: ble-revoke wrong domain refused" ok))
+         (ok (chk (not (wc4/os-wc-wl4-ble-revoke-ok 45 h-ble 8 12 1 1 1 2 1 1 0 0 1 1 1 1 1 1 1 1))
+                  "G3: ble-revoke locked vault refused" ok))
+         ;; 4. os-wc-wl4-ft-roam-ok
+         (ok (chk (wc4/os-wc-wl4-ft-roam-ok 43 h-rad 8 9 9 4 4 6 1 1 4660 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1
+                                            1 16 1 0 1 0 0)
+                  "G3: ft-roam positive ok" ok))
+         (ok (chk (not (wc4/os-wc-wl4-ft-roam-ok 43 h-rad 8 9 9 4 4 6 1 1 4660 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1
+                                                 1 16 1 0 1 1 0))
+                  "G3: ft-roam RFKILL latched refused" ok))
+         (ok (chk (not (wc4/os-wc-wl4-ft-roam-ok 45 h-rad 8 9 9 4 4 6 1 1 4660 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1
+                                                 1 16 1 0 1 0 0))
+                  "G3: ft-roam wrong domain DOM-BLED(45) refused" ok))
+         (ok (chk (not (wc4/os-wc-wl4-ft-roam-ok 43 h-rad 7 9 9 4 4 6 1 1 4660 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1
+                                                 1 16 1 0 1 0 0))
+                  "G3: ft-roam wrong tier=7 refused" ok))
+         (ok (chk (not (wc4/os-wc-wl4-ft-roam-ok 43 h-rad 8 9 9 4 4 6 1 1 4660 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1
+                                                 1 16 1 1 1 0 0))
+                  "G3: ft-roam key already-installed=1 refused" ok))
+         ;; 5. os-wc-wl4-failover-ok
+         (ok (chk (and (wc4/os-wc-wl4-failover-ok 43 h-rad 8 1 1 1 3 1 1 0 0 1 1 1 0 0)
+                       (wc4/os-wc-wl4-failover-ok 39 h-rad 8 1 0 0 1 1 1 0 0 1 1 1 0 0))
+                  "G3: failover positive (DOM-WLAND=43 and DOM-WWAND=39) ok" ok))
+         (ok (chk (not (wc4/os-wc-wl4-failover-ok 45 h-rad 8 1 1 1 3 1 1 0 0 1 1 1 0 0))
+                  "G3: failover wrong domain DOM-BLED(45) refused" ok))
+         (ok (chk (not (wc4/os-wc-wl4-failover-ok 43 h-rad 7 1 1 1 3 1 1 0 0 1 1 1 0 0))
+                  "G3: failover wrong tier=7 refused" ok))
+         (ok (chk (not (wc4/os-wc-wl4-failover-ok 43 h-rad 8 1 1 1 3 1 1 0 0 1 0 1 0 0))
+                  "G3: failover stale failover-epoch refused" ok))
+         ;; 6. os-wc-wl4-owe-v4-ok
+         (ok (chk (wc4/os-wc-wl4-owe-v4-ok 43 h-rad 8 1 1 0 1 1 1 0 3 1 1 0 0 0 0)
+                  "G3: owe-v4 positive ok" ok))
+         (ok (chk (not (wc4/os-wc-wl4-owe-v4-ok 43 h-rad 8 1 1 0 1 1 1 0 3 1 1 0 0 1 0))
+                  "G3: owe-v4 RFKILL latched refused" ok))
+         (ok (chk (not (wc4/os-wc-wl4-owe-v4-ok 43 h-rad 8 1 1 0 1 0 1 0 3 1 1 0 0 0 0))
+                  "G3: owe-v4 unpinned gateway MAC refused" ok))
+         (ok (chk (not (wc4/os-wc-wl4-owe-v4-ok 43 h-rad 7 1 1 0 1 1 1 0 3 1 1 0 0 0 0))
+                  "G3: owe-v4 wrong tier=7 refused" ok)))
+    ok))
+
+;; Group 4: os_boot_wl_v4_policy AOSWL1 v2 + AOSN1POL v7 joint boot validation.
+(def- test-boot-wl-v4-joint () -> bool !io
+  (let* ((ok t)
+         (wl-fo (wlp2/os-wl-demo-policy-v2-failover))
+         (net-fo (mk-v7-failover))
+         (aosh-fo (mk-aosh1-failover))
+         (vp-empty (v4abi/make-aosvp1summary t nil))
+         ;; 1. Canonical v2+v7 failover struct + wire joint boot validation passes.
+         (ok (chk (res/ok-p (bwl4/os-boot-validate-wl-v4-joint wl-fo net-fo 8 aosh-fo t vp-empty))
+                  "G4: canonical AOSWL1 v2 + AOSN1POL v7 failover joint boot passes" ok))
+         (wl-fo-w (res/ok-val (wlp2/os-wl-policy-v2-encode wl-fo)))
+         (net-fo-w (res/ok-val (v7/os-net-policy-v7-encode net-fo)))
+         (ok (chk (res/ok-p (bwl4/os-boot-validate-wl-v4-joint-wire wl-fo-w net-fo-w 8 aosh-fo t vp-empty))
+                  "G4: canonical v2+v7 wire joint boot validation passes" ok))
+         ;; 2. Canonical v2+v7 IPv4 OWE passes; tampered pinned MAC (multicast / all-zero / unpinned) fails closed.
+         (wl-owe (mk-wl-v2-owe-v4))
+         (aosh-w (mk-aosh1-wlan-only))
+         (net-owe-ok (mk-v7-owe-v4 1 (mac6 2 17 34 51 68 85)))
+         (net-owe-mcast (mk-v7-owe-v4 1 (mac6 3 17 34 51 68 85)))
+         (net-owe-zero (mk-v7-owe-v4 1 (mac6 0 0 0 0 0 0)))
+         (net-owe-unpin (mk-v7-owe-v4 0 (mac6 0 0 0 0 0 0)))
+         (ok (chk (res/ok-p (bwl4/os-boot-validate-wl-v4-joint wl-owe net-owe-ok 8 aosh-w t vp-empty))
+                  "G4: canonical IPv4 OWE joint boot passes" ok))
+         (ok (chk (res/err-p (bwl4/os-boot-validate-wl-v4-joint wl-owe net-owe-mcast 8 aosh-w t vp-empty))
+                  "G4: tampered multicast pinned gateway MAC rejected fail-closed" ok))
+         (ok (chk (res/err-p (bwl4/os-boot-validate-wl-v4-joint wl-owe net-owe-zero 8 aosh-w t vp-empty))
+                  "G4: tampered all-zero pinned gateway MAC rejected fail-closed" ok))
+         (ok (chk (res/err-p (bwl4/os-boot-validate-wl-v4-joint wl-owe net-owe-unpin 8 aosh-w t vp-empty))
+                  "G4: unpinned IPv4 OWE gateway MAC rejected fail-closed" ok))
+         ;; 3. Radio mismatch (missing WWAN radio in AOSH1) rejected fail-closed.
+         (ok (chk (res/err-p (bwl4/os-boot-validate-wl-v4-joint wl-fo net-fo 8 aosh-w t vp-empty))
+                  "G4: AOSH1 radio mismatch rejected fail-closed" ok))
+         ;; 4. Invalid AOSWL1 v2 wire (corrupted magic, trailing byte, invalid tier) rejected fail-closed.
+         (bad-magic (cat "XXXX" (sub wl-fo-w 4 (len wl-fo-w))))
+         (bad-trail (cat wl-fo-w "Z"))
+         (ok (chk (res/err-p (bwl4/os-boot-validate-wl-v4-joint-wire bad-magic net-fo-w 8 aosh-fo t vp-empty))
+                  "G4: corrupted AOSWL1 v2 magic rejected fail-closed" ok))
+         (ok (chk (res/err-p (bwl4/os-boot-validate-wl-v4-joint-wire bad-trail net-fo-w 8 aosh-fo t vp-empty))
+                  "G4: AOSWL1 v2 trailing byte rejected fail-closed" ok))
+         (ok (chk (res/err-p (bwl4/os-boot-validate-wl-v4-joint wl-fo net-fo 10 aosh-fo t vp-empty))
+                  "G4: out-of-range boot tier=10 rejected fail-closed" ok)))
+    ok))
+
+;; CLI entry point for tests/run_os_net_wl_v4_composition_test.aln.
+(def xa-cli-main () -> i64 !io
+  (let* ((ok t)
+         (ok (and (test-ble-bond-kind-policy) ok))
+         (ok (and (test-ble-bond-bridge-lifecycle) ok))
+         (ok (and (test-aosw3-whole-roots) ok))
+         (ok (and (test-boot-wl-v4-joint) ok)))
+    (if ok
+      (progn (print "[PASS] run_os_net_wl_v4_composition_test: all 4 groups (PREREQ-BLE-BOND, vault BLE bridge, AOSW3 v4 roots, joint boot v2+v7)") 0)
+      (progn (print-err "[FAIL] run_os_net_wl_v4_composition_test") 1))))

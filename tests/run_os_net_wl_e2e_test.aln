@@ -1,0 +1,596 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_net_wl_e2e_test.aln -- End-to-end live-crypto + multi-daemon wireless loopback suite.
+;;;
+;;; Verifies:
+;;;   1. Live WlCryptoPort execution of ALL 14 WlCryptoOp variants on mlock'd SecretBuf slots.
+;;;   2. Live v3/v4 port helpers (derive-local-mac, ble-resolve-rpa, Group 20 PT/ECDH/KDF, AES-256-KW).
+;;;   3. WPA3-SAE-H2E Group 19 + Group 20 (AKM 24) live crypto + os_net_wl_sim_bus EAPOL loopback.
+;;;   4. BLE 5.x LESC (f4/f5/f6/g2) + RPA resolution + 4-slot concurrent reassembly + ATT 0x12 fence.
+;;;   5. 802.15.4 6LoWPAN 1,280 B fragmentation/reassembly + live AES-128-CCM* + tamper/replay faults.
+;;;   6. WWAN MBIM NTB32 + Wi-Fi <-> WWAN failover Case A + drop/RFKILL/USB-reset fault injection.
+
+(import result :as res)
+(import str :as s)
+(import crypto :as cr)
+(import crypto_aes_ct :as aes)
+(import crypto_p256 :as p256)
+(import crypto_wl :as cwl)
+(import crypto_wl_ecc :as cecc)
+(import os_net_wl_abi :as wlabi)
+(import os_net_wl_abi_v4 :as v4abi)
+(import os_net_wl_crypto_port :as wlc)
+(import os_net_wpa3 :as wpa3)
+(import os_net_wpa3_v4 :as wpa3v4)
+(import os_net_ble_v4 :as blev4)
+(import os_net_wpan :as wpan)
+(import os_net_wwan :as wwan)
+(import os_net_wl_failover :as fo)
+(import os_net_wl_sim_bus :as bus)
+
+;; ---------------------------------------------------------------------------
+;; 1. Shared Test Helpers
+;; ---------------------------------------------------------------------------
+
+;; Assert okp is true; prints [FAIL] to stderr and returns nil on failure.
+(def- chk ((okp bool) (msg str) (acc bool)) -> bool !io
+  (if okp acc (progn (print-err (cat "[FAIL] os_net_wl_e2e: " msg)) nil)))
+
+;; Return true iff r is Err and its message contains needle.
+(def- err-has-p ((r (res/Result any str)) (needle str)) -> bool
+  (match r
+    ((res/Err e) (s/contains e needle))
+    ((res/Ok _) nil)))
+
+;; Build an n-byte string filled with repeated byte b.
+(def- mk-bytes ((n i64) (b i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (mk-bytes (fx- n 1) b (strbuf-push-byte! sb b))))
+
+;; Allocate a locked slot and load raw bytes into it, returning (port2 . slot-id).
+(def- alloc-load! ((port wlc/WlCryptoPort) (sess i64) (kind i64) (raw str))
+    -> (pair wlc/WlCryptoPort wlabi/KeySlotId) (!io !ffi !fs-ro)
+  (let* ((pr (res/ok-val (wlc/wl-crypto-slot-alloc-locked port (len raw) sess kind)))
+         (p2 (car pr))
+         (kid (cdr pr))
+         (_ld (res/ok-val (wlc/wl-crypto-slot-load-bytes! p2 kid raw))))
+    (cons p2 kid)))
+
+;; Allocate an empty locked slot of n-bytes, returning (port2 . slot-id).
+(def- alloc-empty! ((port wlc/WlCryptoPort) (n-bytes i64) (sess i64) (kind i64))
+    -> (pair wlc/WlCryptoPort wlabi/KeySlotId) (!io !ffi !fs-ro)
+  (res/ok-val (wlc/wl-crypto-slot-alloc-locked port n-bytes sess kind)))
+
+;; Compute the 16-byte fingerprint of a locked slot via WlOpKeyFingerprint.
+(def- slot-fp ((port wlc/WlCryptoPort) (kid wlabi/KeySlotId)) -> str (!io !ffi !fs-ro)
+  (cdr (res/ok-val (wlc/wl-crypto-exec-op port (wlabi/WlOpKeyFingerprint kid)))))
+
+;; Encode an unsigned 16-bit big-endian integer as 2 bytes.
+(def- u16-be ((v i64)) -> str
+  (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+;; Encode an unsigned 16-bit little-endian integer as 2 bytes.
+(def- u16-le ((v i64)) -> str
+  (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+
+;; Build a 16-byte IPv6 address from prefix bytes p0, p1 and low 16-bit host ID lo.
+(def- mk-v6 ((p0 i64) (p1 i64) (lo i64)) -> str
+  (cat (bytes-byte p0) (bytes-byte p1) (mk-bytes 12 0 (strbuf-new 12)) (u16-be lo)))
+
+;; Extract payload string from a WlSimStepOut (empty string when no frame was popped).
+(def- step-payload ((pop bus/WlSimStepOut)) -> str
+  (let ((fr (bus/wlsimstepout-frame pop)))
+    (if (null fr) "" (bus/wlsimframe-payload fr))))
+
+;; Extract reassembled BLE L2CAP SDU bytes from a nullable (cid . payload) pair.
+(def- reasm-sdu ((opt (? (pair i64 str)))) -> str
+  (if (null opt) "" (cdr opt)))
+
+;; Build a minimal valid 20-byte IPv4 packet with source/dest addresses.
+(def- mk-ipv4-pkt ((src-last i64) (dst-last i64) (pay str)) -> str
+  (let ((tot (fx+ 20 (len pay))))
+    (cat (bytes-byte 69) (bytes-byte 0) (u16-be tot)
+         (u16-be 1) (u16-be 0) (bytes-byte 64) (bytes-byte 17) (u16-be 0)
+         (bytes-byte 10) (bytes-byte 0) (bytes-byte 0) (bytes-byte src-last)
+         (bytes-byte 198) (bytes-byte 51) (bytes-byte 100) (bytes-byte dst-last)
+         pay)))
+
+;; ---------------------------------------------------------------------------
+;; 2. Suite 1: Live WlCryptoPort Ops (Part 1: ECDH, SAE-H2E, CMAC, CCM*, KW)
+;; ---------------------------------------------------------------------------
+
+;; Verify live locked-SecretBuf execution of ECDH, SAE-H2E PT, CMAC, CCM* seal/open, and AES-128-KW.
+(def- test-live-crypto-ops-1 () -> bool (!io !ffi !fs-ro)
+  (let* ((ok t)
+         (p0 (wlc/wl-crypto-port-new 1 32))
+         (priv-a (cat (mk-bytes 31 0 (strbuf-new 31)) (bytes-byte 7)))
+         (priv-b (cat (mk-bytes 31 0 (strbuf-new 31)) (bytes-byte 11)))
+         (pub-a (res/ok-val (p256/p256-public-key priv-a)))
+         (pub-b (res/ok-val (p256/p256-public-key priv-b)))
+         (r1 (alloc-load! p0 1 1 priv-a)) (p1 (car r1)) (ka (cdr r1))
+         (r2 (alloc-load! p1 1 1 priv-b)) (p2 (car r2)) (kb (cdr r2))
+         (r3 (alloc-empty! p2 32 1 2)) (p3 (car r3)) (ssa (cdr r3))
+         (r4 (alloc-empty! p3 32 1 2)) (p4 (car r4)) (ssb (cdr r4))
+         (ec1 (wlc/wl-crypto-exec-op p4 (wlabi/WlOpP256Ecdh ka pub-b ssa)))
+         (ec2 (wlc/wl-crypto-exec-op p4 (wlabi/WlOpP256Ecdh kb pub-a ssb)))
+         (ok (chk (and (res/ok-p ec1) (res/ok-p ec2)
+                       (equal (slot-fp p4 ssa) (slot-fp p4 ssb))
+                       (res/ok-val (wlc/wl-crypto-slot-nonzero-p p4 ssa)))
+                  "WlOpP256Ecdh symmetric shared secret matches across locked slots" ok))
+         ;; WlOpSaeH2ePt (must keep PT strictly inside locked slot and return empty public string "")
+         (r5 (alloc-load! p4 1 3 "alien-wpa3-secret")) (p5 (car r5)) (kpw (cdr r5))
+         (r6 (alloc-empty! p5 65 1 4)) (p6 (car r6)) (kpt (cdr r6))
+         (h2e-r (wlc/wl-crypto-exec-op p6 (wlabi/WlOpSaeH2ePt kpw "AlienNet" "id1" kpt)))
+         (pt-pub (cdr (res/ok-val h2e-r)))
+         (pt-ref (res/ok-val (cecc/sae-h2e-derive-pt-p256 "alien-wpa3-secret" "AlienNet" "id1")))
+         ;; Cross-port handle isolation, cross-session denial, and slot-aliasing denial regressions!
+         (p-other (wlc/wl-crypto-port-new-with-seq 5 2 8))
+         (r-o1 (alloc-empty! p-other 32 1 1)) (p-o1 (car r-o1)) (ko1 (cdr r-o1))
+         (r-s2 (alloc-empty! p6 32 2 1)) (p6s (car r-s2)) (ks2 (cdr r-s2))
+         (ec-alias (wlc/wl-crypto-exec-op p6s (wlabi/WlOpP256Ecdh ka pub-b ka)))
+         (ec-xsess (wlc/wl-crypto-exec-op p6s (wlabi/WlOpP256Ecdh ka pub-b ks2)))
+         (ok (chk (and (equal pt-pub "")
+                       (equal (slot-fp p6 kpt) (cwl/wl-key-fingerprint pt-ref))
+                       (res/ok-val (wlc/wl-crypto-slot-nonzero-p p6 kpt))
+                       (not (wlc/wl-crypto-slot-live-p p6 ko1))
+                       (not (wlc/wl-crypto-slot-live-p p-o1 ka))
+                       (err-has-p ec-alias "ERR_ARG")
+                       (err-has-p ec-xsess "ERR_PERM"))
+                  "WlOpSaeH2ePt keeps PT opaque in locked slot + port/session/alias isolation enforced" ok))
+         ;; WlOpAes128Cmac + WlOpAes128CcmSeal + WlOpAes128CcmOpen
+         (k16 (mk-bytes 16 42 (strbuf-new 16)))
+         (r7 (alloc-load! p6 1 5 k16)) (p7 (car r7)) (kk16 (cdr r7))
+         (cmac-out (cdr (res/ok-val (wlc/wl-crypto-exec-op p7 (wlabi/WlOpAes128Cmac kk16 "hello-cmac" 16)))))
+         (cmac-ref (res/ok-val (cwl/aes128-cmac-tag k16 "hello-cmac" 16)))
+         (ok (chk (equal cmac-out cmac-ref) "WlOpAes128Cmac matches RFC 4493 reference" ok))
+         (nonce13 (mk-bytes 13 9 (strbuf-new 13)))
+         (ct (cdr (res/ok-val (wlc/wl-crypto-exec-op p7 (wlabi/WlOpAes128CcmSeal kk16 nonce13 "AAD" "SECRET-PAYLOAD" 8)))))
+         (pt-open (cdr (res/ok-val (wlc/wl-crypto-exec-op p7 (wlabi/WlOpAes128CcmOpen kk16 nonce13 "AAD" ct 8)))))
+         (ct-bad (bus/wl-sim-corrupt-payload ct))
+         (open-bad (wlc/wl-crypto-exec-op p7 (wlabi/WlOpAes128CcmOpen kk16 nonce13 "AAD" ct-bad 8)))
+         (ok (chk (and (equal pt-open "SECRET-PAYLOAD") (err-has-p open-bad "ERR_CRYPTO"))
+                  "WlOpAes128CcmSeal/Open round-trip & tamper rejection" ok))
+         ;; WlOpAes128KwUnwrap
+         (gtk16 (mk-bytes 16 119 (strbuf-new 16)))
+         (wrapped (res/ok-val (cwl/aes128-kw-wrap k16 gtk16)))
+         (r8 (alloc-empty! p7 16 1 6)) (p8 (car r8)) (kgtk (cdr r8))
+         (kw-ok (wlc/wl-crypto-exec-op p8 (wlabi/WlOpAes128KwUnwrap kk16 wrapped kgtk)))
+         (kw-bad (wlc/wl-crypto-exec-op p8 (wlabi/WlOpAes128KwUnwrap kk16 (bus/wl-sim-corrupt-payload wrapped) kgtk)))
+         (ok (chk (and (res/ok-p kw-ok) (equal (slot-fp p8 kgtk) (cwl/wl-key-fingerprint gtk16))
+                       (err-has-p kw-bad "ERR_CRYPTO"))
+                  "WlOpAes128KwUnwrap unwraps into locked slot & rejects tampered wrap" ok))
+         (p-end (wlc/wl-crypto-slot-wipe-session! p8 1))
+         (ok (chk (fx= (wlc/wl-crypto-slot-count p-end) 0) "Suite 1 session wipe zeroes slot count" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; 3. Suite 2: Live WlCryptoPort Ops (Part 2: HMAC, HKDF, KDFs, AES block, Wipe)
+;; ---------------------------------------------------------------------------
+
+;; Verify HMAC-SHA256, HKDF-Extract/Expand, KDF-SHA256-512/384, AES-128-Block, Fingerprint, and Wipe.
+(def- test-live-crypto-ops-2 () -> bool (!io !ffi !fs-ro)
+  (let* ((ok t)
+         (p0 (wlc/wl-crypto-port-new 2 32))
+         (seed32 (mk-bytes 32 23 (strbuf-new 32)))
+         (r1 (alloc-load! p0 1 1 seed32)) (p1 (car r1)) (kseed (cdr r1))
+         (r2 (alloc-empty! p1 32 1 2)) (p2 (car r2)) (khmac (cdr r2))
+         (r3 (alloc-empty! p2 32 1 3)) (p3 (car r3)) (kprk (cdr r3))
+         (r4 (alloc-empty! p3 48 1 4)) (p4 (car r4)) (kokm (cdr r4))
+         (hm-ok (wlc/wl-crypto-exec-op p4 (wlabi/WlOpHmacSha256 kseed "msg-1" khmac)))
+         (ex-ok (wlc/wl-crypto-exec-op p4 (wlabi/WlOpHkdfExtract "salt-1" kseed kprk)))
+         (xp-ok (wlc/wl-crypto-exec-op p4 (wlabi/WlOpHkdfExpand kprk "info-1" 48 kokm)))
+         (okm-ref (res/ok-val (cr/hkdf-sha256 "salt-1" seed32 "info-1" 48)))
+         (ok (chk (and (res/ok-p hm-ok)
+                       (equal (slot-fp p4 khmac) (cwl/wl-key-fingerprint (cr/hmac-sha256 seed32 "msg-1")))
+                       (res/ok-p ex-ok) (res/ok-p xp-ok)
+                       (equal (slot-fp p4 kokm) (cwl/wl-key-fingerprint okm-ref)))
+                  "WlOpHmacSha256 + WlOpHkdfExtract + WlOpHkdfExpand match reference" ok))
+         ;; WlOpKdfSha256_512 + WlOpKdfSha256_384
+         (r5 (alloc-empty! p4 32 1 5)) (p5 (car r5)) (kck32 (cdr r5))
+         (r6 (alloc-empty! p5 32 1 6)) (p6 (car r6)) (pmk32 (cdr r6))
+         (r7 (alloc-empty! p6 16 1 7)) (p7 (car r7)) (kck16 (cdr r7))
+         (r8 (alloc-empty! p7 16 1 8)) (p8 (car r8)) (kek16 (cdr r8))
+         (r9 (alloc-empty! p8 16 1 9)) (p9 (car r9)) (tk16 (cdr r9))
+         (k512 (wlc/wl-crypto-exec-op p9 (wlabi/WlOpKdfSha256_512 kseed "SAE KCK and PMK" "ctx512" kck32 pmk32)))
+         (k384 (wlc/wl-crypto-exec-op p9 (wlabi/WlOpKdfSha256_384 pmk32 "Pairwise key expansion" "ctx384" kck16 kek16 tk16)))
+         (ref512 (res/ok-val (cwl/ieee80211-kdf-sha256-512 seed32 "SAE KCK and PMK" "ctx512")))
+         (ref384 (res/ok-val (cwl/ieee80211-kdf-sha256-384 (cdr ref512) "Pairwise key expansion" "ctx384")))
+         (ok (chk (and (res/ok-p k512) (res/ok-p k384)
+                       (equal (slot-fp p9 kck32) (cwl/wl-key-fingerprint (car ref512)))
+                       (equal (slot-fp p9 pmk32) (cwl/wl-key-fingerprint (cdr ref512)))
+                       (equal (slot-fp p9 tk16) (cwl/wl-key-fingerprint (car (cdr (cdr ref384))))))
+                  "WlOpKdfSha256_512 & WlOpKdfSha256_384 derive exact KCK/PMK/PTK slots" ok))
+         ;; WlOpAes128Block + WlOpWipeSlot + ERR_STALE
+         (k16 (mk-bytes 16 55 (strbuf-new 16)))
+         (blk16 (mk-bytes 16 17 (strbuf-new 16)))
+         (r10 (alloc-load! p9 1 10 k16)) (p10 (car r10)) (kaes (cdr r10))
+         (blk-out (cdr (res/ok-val (wlc/wl-crypto-exec-op p10 (wlabi/WlOpAes128Block kaes blk16)))))
+         (ok (chk (equal blk-out (aes/aes128-ct-block k16 blk16))
+                  "WlOpAes128Block matches aes128-ct-block" ok))
+         (w-pr (res/ok-val (wlc/wl-crypto-exec-op p10 (wlabi/WlOpWipeSlot kaes))))
+         (p11 (car w-pr))
+         (stale-r (wlc/wl-crypto-exec-op p11 (wlabi/WlOpAes128Block kaes blk16)))
+         (ok (chk (and (not (wlc/wl-crypto-slot-live-p p11 kaes)) (err-has-p stale-r "ERR_STALE"))
+                  "WlOpWipeSlot retires slot and subsequent op fails ERR_STALE" ok))
+         (p-end (wlc/wl-crypto-slot-wipe-session! p11 1))
+         (ok (chk (fx= (wlc/wl-crypto-slot-count p-end) 0) "Suite 2 session wipe clears all slots" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; 4. Suite 3: Live v3/v4 Port Helpers (Local MAC, BLE RPA, Group 20, AES-256-KW)
+;; ---------------------------------------------------------------------------
+
+;; Verify derive-local-mac, ble-resolve-rpa, Group 20 P-384 PT/ECDH/KDF, AES-256-KW, and vault fail-closed.
+(def- test-live-v3-v4-helpers () -> bool (!io !ffi !fs-ro)
+  (let* ((ok t)
+         (p0 (wlc/wl-crypto-port-new 3 32))
+         ;; wl-crypto-derive-local-mac
+         (r1 (alloc-load! p0 1 1 (mk-bytes 32 77 (strbuf-new 32)))) (p1 (car r1)) (kboot (cdr r1))
+         (mac6 (res/ok-val (wlc/wl-crypto-derive-local-mac p1 kboot "AlienCorp")))
+         (ok (chk (and (fx= (len mac6) 6) (fx= (fxand (byte mac6 0) 3) 2))
+                  "wl-crypto-derive-local-mac returns locally-administered unicast MAC" ok))
+         ;; wl-crypto-ble-resolve-rpa
+         (irk16 (mk-bytes 16 131 (strbuf-new 16)))
+         (r2 (alloc-load! p1 1 2 irk16)) (p2 (car r2)) (kirk (cdr r2))
+         (prand3 (cat (bytes-byte 70) (bytes-byte 17) (bytes-byte 34)))
+         (hash3 (res/ok-val (cwl/ble-ah irk16 prand3)))
+         ;; Wire LE RPA: rev(hash3) || rev(prand3)
+         (rpa-ok (cat (bytes-byte (byte hash3 2)) (bytes-byte (byte hash3 1)) (bytes-byte (byte hash3 0))
+                      (bytes-byte (byte prand3 2)) (bytes-byte (byte prand3 1)) (bytes-byte (byte prand3 0))))
+         (rpa-bad (cat (bytes-byte (fxxor (byte hash3 2) 1)) (sub rpa-ok 1 6)))
+         (ok (chk (and (res/ok-val (wlc/wl-crypto-ble-resolve-rpa p2 kirk rpa-ok))
+                       (not (res/ok-val (wlc/wl-crypto-ble-resolve-rpa p2 kirk rpa-bad))))
+                  "wl-crypto-ble-resolve-rpa matches valid RPA and rejects wrong hash" ok))
+         ;; Group 20 (P-384) PT + ECDH + KDF-SHA-384-768 (PT stays opaque in locked slot!)
+         (r3 (alloc-load! p2 1 3 "g20-passphrase")) (p3 (car r3)) (kg20pw (cdr r3))
+         (r4 (alloc-empty! p3 97 1 4)) (p4 (car r4)) (kg20pt (cdr r4))
+         (pt97-r (wlc/wl-crypto-g20-derive-pt p4 kg20pw "AlienG20" "id20" kg20pt))
+         (pt97-ref (res/ok-val (cecc/sae-ext-derive-pt-p384 "g20-passphrase" "AlienG20" "id20")))
+         (priv384-a (cat (mk-bytes 47 0 (strbuf-new 47)) (bytes-byte 9)))
+         (priv384-b (cat (mk-bytes 47 0 (strbuf-new 47)) (bytes-byte 13)))
+         (pub384-b (res/ok-val (cecc/p384-public-key priv384-b)))
+         (r5 (alloc-load! p4 1 5 priv384-a)) (p5 (car r5)) (k384a (cdr r5))
+         (r6 (alloc-empty! p5 48 1 6)) (p6 (car r6)) (kss48 (cdr r6))
+         (r7 (alloc-empty! p6 48 1 7)) (p7 (car r7)) (kkck48 (cdr r7))
+         (r8 (alloc-empty! p7 48 1 8)) (p8 (car r8)) (kpmk48 (cdr r8))
+         (ec384 (wlc/wl-crypto-g20-ecdh p8 k384a pub384-b kss48))
+         (kdf384 (wlc/wl-crypto-sae-ext-group20 p8 kss48 kkck48 kpmk48))
+         (kdf384-alias (wlc/wl-crypto-sae-ext-group20 p8 kss48 kkck48 kkck48))
+         (ok (chk (and (res/ok-p pt97-r)
+                       (equal (slot-fp p4 kg20pt) (cwl/wl-key-fingerprint pt97-ref))
+                       (res/ok-p ec384) (res/ok-p kdf384) (err-has-p kdf384-alias "ERR_ARG")
+                       (res/ok-val (wlc/wl-crypto-slot-nonzero-p p8 kkck48))
+                       (res/ok-val (wlc/wl-crypto-slot-nonzero-p p8 kpmk48)))
+                  "Group 20 P-384 opaque PT + ECDH + KDF-SHA-384-768 locked slots & alias denial OK" ok))
+         ;; wl-crypto-aes256-kw-unwrap
+         (kek32 (mk-bytes 32 99 (strbuf-new 32)))
+         (gcmp-gtk32 (mk-bytes 32 165 (strbuf-new 32)))
+         (w256 (res/ok-val (cwl/aes256-kw-wrap kek32 gcmp-gtk32)))
+         (r9 (alloc-load! p8 1 9 kek32)) (p9 (car r9)) (kkek32 (cdr r9))
+         (r10 (alloc-empty! p9 32 1 10)) (p10 (car r10)) (kgtk32 (cdr r10))
+         (uw256 (wlc/wl-crypto-aes256-kw-unwrap p10 kkek32 w256 kgtk32))
+         (ok (chk (and (res/ok-p uw256) (equal (slot-fp p10 kgtk32) (cwl/wl-key-fingerprint gcmp-gtk32)))
+                  "wl-crypto-aes256-kw-unwrap unwraps 32-byte GCMP-256 GTK into locked slot" ok))
+         ;; wl-crypto-vault-load-ltk remains fail-closed ERR_NOSYS until M3
+         (v-r (wlc/wl-crypto-vault-load-ltk p10 1 1 0 1 1 kgtk32))
+         (ok (chk (err-has-p v-r "ERR_NOSYS") "wl-crypto-vault-load-ltk stays fail-closed ERR_NOSYS" ok))
+         (p-end (wlc/wl-crypto-slot-wipe-session! p10 1))
+         (ok (chk (fx= (wlc/wl-crypto-slot-count p-end) 0) "Suite 3 session wipe clears all slots" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; 5. Suite 4: E2E WPA3 Group 19 + Group 20 (AKM 24) Over os_net_wl_sim_bus
+;; ---------------------------------------------------------------------------
+
+;; Exercise Group 19 SAE-H2E + EAPOL M1/M3 + Group 20 AKM 24 EAPOL over simulated wireless loopback.
+(def- test-e2e-wpa3-g19-g20 () -> bool (!io !ffi !fs-ro)
+  (let* ((ok t)
+         (b0 (bus/wl-sim-bus-new))
+         (p0 (wlc/wl-crypto-port-new 5 32))
+         (priv-a (cat (mk-bytes 31 0 (strbuf-new 31)) (bytes-byte 19)))
+         (priv-b (cat (mk-bytes 31 0 (strbuf-new 31)) (bytes-byte 23)))
+         (pub-b (res/ok-val (p256/p256-public-key priv-b)))
+         (r1 (alloc-empty! p0 32 1 1)) (p1 (car r1)) (k-sae-kck (cdr r1))
+         (r2 (alloc-empty! p1 32 1 2)) (p2 (car r2)) (k-pmk (cdr r2))
+         (r3 (alloc-empty! p2 16 1 3)) (p3 (car r3)) (k-ptk-kck (cdr r3))
+         (r4 (alloc-empty! p3 16 1 4)) (p4 (car r4)) (k-ptk-kek (cdr r4))
+         (r5 (alloc-empty! p4 16 1 5)) (p5 (car r5)) (k-ptk-tk (cdr r5))
+         (r6 (alloc-empty! p5 32 1 6)) (p6 (car r6)) (k-ss (cdr r6))
+         (r7 (alloc-empty! p6 32 1 7)) (p7 (car r7)) (k-ks (cdr r7))
+         (r8 (alloc-empty! p7 16 1 8)) (p8 (car r8)) (k-kd (cdr r8))
+         (r9 (alloc-empty! p8 16 1 9)) (p9 (car r9)) (k-gtk (cdr r9))
+         (r10 (alloc-empty! p9 16 1 10)) (p10 (car r10)) (k-igtk (cdr r10))
+         (r11 (alloc-empty! p10 32 1 11)) (p11 (car r11)) (k-mic (cdr r11))
+         (r12 (alloc-load! p11 1 12 priv-a)) (p12 (car r12)) (k-priv (cdr r12))
+         (r13 (alloc-load! p12 1 13 "wpa3-live-psk")) (p13 (car r13)) (k-pass (cdr r13))
+         (r14 (alloc-empty! p13 65 1 14)) (p14 (car r14)) (k-pt (cdr r14))
+         (r15 (alloc-empty! p14 32 1 15)) (p15 (car r15)) (k-cf (cdr r15))
+         (slots (wpa3/make-wpa3keyslots k-sae-kck k-pmk k-ptk-kck k-ptk-kek k-ptk-tk
+                                        k-ss k-ks k-kd k-gtk k-igtk k-mic))
+         (bssid (mk-bytes 6 170 (strbuf-new 6)))
+         (own-mac (mk-bytes 6 187 (strbuf-new 6)))
+         (anonce (mk-bytes 32 10 (strbuf-new 32)))
+         (snonce (mk-bytes 32 20 (strbuf-new 32)))
+         (rsne (mk-bytes 20 48 (strbuf-new 20)))
+         (s0 (res/ok-val (wpa3/wpa3-sae-session-new 1 bssid own-mac snonce rsne slots)))
+         (s0a (car (res/ok-val (wpa3/wpa3-sae-start-commit s0 100
+                                 (mk-bytes 32 1 (strbuf-new 32)) (mk-bytes 32 2 (strbuf-new 32))
+                                 k-pass "AlienNet" "" k-pt))))
+         (crx (res/ok-val (wpa3/wpa3-sae-on-commit-rx s0a (wpa3/SAE-STATUS-H2E)
+                            (mk-bytes 32 3 (strbuf-new 32)) (mk-bytes 32 4 (strbuf-new 32))
+                            k-priv (sub pub-b 1 65) 150 k-pass "AlienNet" "" k-pt "SALT" "CTX")))
+         ;; Execute all 4 emitted SAE-H2E crypto ops LIVE on WlCryptoPort!
+         (bat (wlc/wl-crypto-exec-batch! p15 (cdr crx)))
+         (p16 (car bat))
+         (ok (chk (and (res/ok-p (cdr bat))
+                       (res/ok-val (wlc/wl-crypto-slot-nonzero-p p16 k-pmk)))
+                  "WPA3 SAE-H2E commit-rx batch executes live on WlCryptoPort -> PMK derived" ok))
+         (conf32 (mk-bytes 32 9 (strbuf-new 32)))
+         (s1 (car (res/ok-val (wpa3/wpa3-sae-on-confirm-rx (car crx) 1 conf32 conf32 "CONF" k-cf 200))))
+         ;; EAPOL-Key PTK M1 -> sim-bus -> M2 loopback + live PTK KDF-384 execution!
+         (m1-pdu (wpa3/make-eapolkeypdu 2 3 95 2 0 1 0 0 1 0 0 0 0 0 0 0 16 0 1
+                                        anonce (mk-bytes 8 0 (strbuf-new 8)) (mk-bytes 16 0 (strbuf-new 16))
+                                        "" t t))
+         (m1-wire (res/ok-val (wpa3/wpa3-encode-eapol-key m1-pdu)))
+         (b1 (bus/wl-sim-tx b0 (bus/SIM-RADIO-WLAN) 100 200 m1-wire (bus/SIM-FAULT-NONE)))
+         (st1 (bus/wl-sim-wlan-eapol-step b1 200 s1 1 nil nil nil))
+         (b2 (car st1))
+         (out1 (res/ok-val (cdr st1)))
+         (bat-m1 (wlc/wl-crypto-exec-batch! p16 (wpa3/eapolrxstepout-ops out1)))
+         (p17 (car bat-m1))
+         (pop-m2 (bus/wl-sim-rx-next b2 (bus/SIM-RADIO-WLAN) 100))
+         (m2-pay (step-payload pop-m2))
+         (ok (chk (and (res/ok-p (cdr bat-m1)) (fx> (len m2-pay) 90)
+                       (res/ok-val (wlc/wl-crypto-slot-nonzero-p p17 k-ptk-tk)))
+                  "WPA3 Group 19 EAPOL M1 -> sim-bus -> M2 + live PTK derivation OK" ok))
+         ;; EAPOL-Key PTK M3 over sim-bus
+         (m3-pdu (wpa3/make-eapolkeypdu 2 3 119 2 0 1 0 1 1 1 1 0 0 1 0 0 16 0 2
+                                        anonce (mk-bytes 8 0 (strbuf-new 8)) (mk-bytes 16 7 (strbuf-new 16))
+                                        (mk-bytes 24 8 (strbuf-new 24)) t t))
+         (m3-wire (res/ok-val (wpa3/wpa3-encode-eapol-key m3-pdu)))
+         (b2b (bus/wl-sim-tx (bus/wlsimstepout-bus pop-m2) (bus/SIM-RADIO-WLAN) 100 200 m3-wire (bus/SIM-FAULT-NONE)))
+         (st3 (bus/wl-sim-wlan-eapol-step b2b 200 (wpa3/eapolrxstepout-sess out1) 1 t t t))
+         (ok (chk (res/ok-p (cdr st3)) "WPA3 Group 19 EAPOL M3 verified over sim-bus OK" ok))
+         ;; Group 20 AKM 24 EAPOL-Key M2 encode + PTK-M1 24-byte MIC parse over sim-bus
+         (m2-g20 (res/ok-val (wpa3v4/wpa3-v4-akm24-encode-eapol-tx
+                               2 0 1 snonce (mk-bytes 24 85 (strbuf-new 24)) rsne)))
+         (m1-g20 (cat (bytes-byte 2) (bytes-byte 3) (u16-be 103) (bytes-byte 2) (u16-be 136)
+                      (u16-be 32) (mk-bytes 8 0 (strbuf-new 8)) anonce
+                      (mk-bytes 32 0 (strbuf-new 32)) (mk-bytes 24 0 (strbuf-new 24)) (u16-be 0)))
+         (b3 (bus/wl-sim-tx (car st3) (bus/SIM-RADIO-WLAN) 100 200 m1-g20 (bus/SIM-FAULT-NONE)))
+         (st-g20 (bus/wl-sim-wlan-v4-parse-step b3 200 (v4abi/WL-V4-SUITE-SAE-EXT-GCMP256) 1 1 0 0 0 0 0 0 0 0))
+         (ok (chk (and (fx= (len m2-g20) (fx+ 107 (len rsne))) (res/ok-p (cdr st-g20)))
+                  "WPA3 Group 20 (AKM 24) 24-byte MIC EAPOL frame round-trip over sim-bus OK" ok))
+         (p-end (wlc/wl-crypto-slot-wipe-session! p17 1))
+         (ok (chk (fx= (wlc/wl-crypto-slot-count p-end) 0) "Suite 4 session wipe clears all slots" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; 6. Suite 5: E2E BLE 5.x LESC + 4-Slot Concurrent Reassembly + ATT 0x12 Fence
+;; ---------------------------------------------------------------------------
+
+;; Extract handle-epoch from a nullable BleV4Slot (0 when missing).
+(def- slot-ep ((p blev4/BleV4Pool) (idx i64)) -> i64
+  (let ((sl (blev4/ble-v4-get-slot p idx)))
+    (if (null sl) 0 (blev4/blev4slot-handle-epoch sl))))
+
+;; Build a 4-byte L2CAP header (len-le16 || cid-le16) prefixed to payload.
+(def- mk-l2cap ((cid i64) (pay str)) -> str
+  (cat (u16-le (len pay)) (u16-le cid) pay))
+
+;; Exercise BLE LESC f4/f5/f6/g2, 4-slot concurrent reassembly over sim-bus, and ATT 0x12 fence.
+(def- test-e2e-ble-lesc-4slot () -> bool (!io !ffi !fs-ro)
+  (let* ((ok t)
+         ;; Live BLE LESC toolbox: f4, f5, f6, g2
+         (u32 (mk-bytes 32 1 (strbuf-new 32)))
+         (v32 (mk-bytes 32 2 (strbuf-new 32)))
+         (w32 (mk-bytes 32 3 (strbuf-new 32)))
+         (n1 (mk-bytes 16 4 (strbuf-new 16)))
+         (n2 (mk-bytes 16 5 (strbuf-new 16)))
+         (a1 (mk-bytes 7 6 (strbuf-new 7)))
+         (a2 (mk-bytes 7 7 (strbuf-new 7)))
+         (f4-r (cwl/ble-f4 u32 v32 n1 0))
+         (f5-r (cwl/ble-f5 w32 n1 n2 a1 a2))
+         (mk-ltk (res/ok-val f5-r))
+         (f6-r (cwl/ble-f6 (car mk-ltk) n1 n2 (mk-bytes 16 0 (strbuf-new 16)) (mk-bytes 3 1 (strbuf-new 3)) a1 a2))
+         (g2-r (cwl/ble-g2 u32 v32 n1 n2))
+         (ok (chk (and (res/ok-p f4-r) (fx= (len (res/ok-val f4-r)) 16)
+                       (fx= (len (car mk-ltk)) 16) (fx= (len (cdr mk-ltk)) 16)
+                       (res/ok-p f6-r) (fx= (len (res/ok-val f6-r)) 16)
+                       (res/ok-p g2-r) (fx>= (res/ok-val g2-r) 0) (fx< (res/ok-val g2-r) 1000000))
+                  "BLE 5.x LESC f4/f5/f6/g2 live toolbox derivations OK" ok))
+         ;; 4-slot concurrent BLE ACL reassembly over sim-bus
+         (p0 (res/ok-val (blev4/ble-v4-pool-new 4 (v4abi/WL-V4-BUS-UART-H4) t t t nil 8)))
+         (p1 (res/ok-val (blev4/ble-v4-slot-open p0 0 100)))
+         (p2 (res/ok-val (blev4/ble-v4-slot-open p1 1 101)))
+         (p3 (res/ok-val (blev4/ble-v4-slot-open p2 2 102)))
+         (p4 (res/ok-val (blev4/ble-v4-slot-open p3 3 103)))
+         (e0 (slot-ep p4 0)) (e1 (slot-ep p4 1)) (e2 (slot-ep p4 2)) (e3 (slot-ep p4 3))
+         (sdu0 (mk-bytes 32 65 (strbuf-new 32))) (sdu1 (mk-bytes 32 66 (strbuf-new 32)))
+         (sdu2 (mk-bytes 32 67 (strbuf-new 32))) (sdu3 (mk-bytes 32 68 (strbuf-new 32)))
+         (l0 (mk-l2cap 4 sdu0)) (l1 (mk-l2cap 4 sdu1)) (l2 (mk-l2cap 4 sdu2)) (l3 (mk-l2cap 4 sdu3))
+         (b0 (bus/wl-sim-bus-new))
+         (b1 (bus/wl-sim-tx b0 (bus/SIM-RADIO-BLE) 10 1 (sub l0 0 18) (bus/SIM-FAULT-NONE)))
+         (b2 (bus/wl-sim-tx b1 (bus/SIM-RADIO-BLE) 11 2 (sub l1 0 18) (bus/SIM-FAULT-NONE)))
+         (b3 (bus/wl-sim-tx b2 (bus/SIM-RADIO-BLE) 12 3 (sub l2 0 18) (bus/SIM-FAULT-NONE)))
+         (b4 (bus/wl-sim-tx b3 (bus/SIM-RADIO-BLE) 13 4 (sub l3 0 18) (bus/SIM-FAULT-NONE)))
+         (b5 (bus/wl-sim-tx b4 (bus/SIM-RADIO-BLE) 10 1 (sub l0 18 36) (bus/SIM-FAULT-NONE)))
+         (b6 (bus/wl-sim-tx b5 (bus/SIM-RADIO-BLE) 11 2 (sub l1 18 36) (bus/SIM-FAULT-NONE)))
+         (b7 (bus/wl-sim-tx b6 (bus/SIM-RADIO-BLE) 12 3 (sub l2 18 36) (bus/SIM-FAULT-NONE)))
+         (b8 (bus/wl-sim-tx b7 (bus/SIM-RADIO-BLE) 13 4 (sub l3 18 36) (bus/SIM-FAULT-NONE)))
+         (s0a (bus/wl-sim-ble-v4-acl-step b8 1 p4 0 100 e0 2))
+         (s1a (bus/wl-sim-ble-v4-acl-step (car s0a) 2 (car (res/ok-val (cdr s0a))) 1 101 e1 2))
+         (s2a (bus/wl-sim-ble-v4-acl-step (car s1a) 3 (car (res/ok-val (cdr s1a))) 2 102 e2 2))
+         (s3a (bus/wl-sim-ble-v4-acl-step (car s2a) 4 (car (res/ok-val (cdr s2a))) 3 103 e3 2))
+         (s0b (bus/wl-sim-ble-v4-acl-step (car s3a) 1 (car (res/ok-val (cdr s3a))) 0 100 e0 1))
+         (s1b (bus/wl-sim-ble-v4-acl-step (car s0b) 2 (car (res/ok-val (cdr s0b))) 1 101 e1 1))
+         (s2b (bus/wl-sim-ble-v4-acl-step (car s1b) 3 (car (res/ok-val (cdr s1b))) 2 102 e2 1))
+         (s3b (bus/wl-sim-ble-v4-acl-step (car s2b) 4 (car (res/ok-val (cdr s2b))) 3 103 e3 1))
+         (r0 (reasm-sdu (cdr (res/ok-val (cdr s0b))))) (r1 (reasm-sdu (cdr (res/ok-val (cdr s1b)))))
+         (r2 (reasm-sdu (cdr (res/ok-val (cdr s2b))))) (r3 (reasm-sdu (cdr (res/ok-val (cdr s3b)))))
+         (ok (chk (and (equal r0 sdu0) (equal r1 sdu1) (equal r2 sdu2) (equal r3 sdu3))
+                  "BLE 4-slot concurrent L2CAP reassembly over sim-bus OK" ok))
+         ;; ATT 0x12 instant fence: Path 2 preclose fences TX admission immediately
+         (p-fenced (blev4/ble-v4-path2-preclose (car (res/ok-val (cdr s3b)))))
+         (ok (chk (not (blev4/ble-v4-ctrl-admit-out-p p-fenced 100))
+                  "BLE ATT 0x12 instant fence blocks outbound TX immediately" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; 7. Suite 6: E2E 802.15.4 6LoWPAN 1,280 B + Live AES-128-CCM* + Faults
+;; ---------------------------------------------------------------------------
+
+;; Build RFC 4944 FRAG1 header + payload.
+(def- mk-frag1 ((dgram-size i64) (dgram-tag i64) (pay str)) -> str
+  (cat (bytes-byte (fxor (wpan/LOWPAN-DISPATCH-FRAG1) (fxand (fxshr dgram-size 8) 7)))
+       (bytes-byte (fxand dgram-size 255))
+       (u16-be dgram-tag)
+       pay))
+
+;; Build RFC 4944 FRAGN header + payload (off-bytes must be multiple of 8).
+(def- mk-fragn ((dgram-size i64) (dgram-tag i64) (off-bytes i64) (pay str)) -> str
+  (cat (bytes-byte (fxor (wpan/LOWPAN-DISPATCH-FRAGN) (fxand (fxshr dgram-size 8) 7)))
+       (bytes-byte (fxand dgram-size 255))
+       (u16-be dgram-tag)
+       (bytes-byte (fxshr off-bytes 3))
+       pay))
+
+;; Seal, transmit, open, and reassemble a 1,280-byte 6LoWPAN datagram across FRAG1 + 19 FRAGN chunks.
+(def- wpan-1280-loop ((port wlc/WlCryptoPort) (kslot wlabi/KeySlotId) (b bus/WlSimBus)
+                      (tbl wpan/SixLoReasmTable) (peer wpan/WpanPeerConfig) (dst-ext str)
+                      (off i64) (fc i64) (last-pkt (? str)))
+    -> (pair wpan/SixLoReasmTable (? str)) (!io !ffi !fs-ro)
+  (if (fx>= off 1280)
+    (cons tbl last-pkt)
+    (let* ((chunk (mk-bytes 64 90 (strbuf-new 64)))
+           (frag (mk-fragn 1280 555 off chunk))
+           (nonce (res/ok-val (wpan/wpan-build-ccm-nonce (wpan/wpanpeerconfig-ext-addr peer) fc 6)))
+           (sealed (cdr (res/ok-val (wlc/wl-crypto-exec-op port (wlabi/WlOpAes128CcmSeal kslot nonce "WPAN" frag 8)))))
+           (b1 (bus/wl-sim-tx b (bus/SIM-RADIO-WPAN) 1 2 sealed (bus/SIM-FAULT-NONE)))
+           (pop (bus/wl-sim-rx-next b1 (bus/SIM-RADIO-WPAN) 2))
+           (wire-ct (step-payload pop))
+           (opened (cdr (res/ok-val (wlc/wl-crypto-exec-op port (wlabi/WlOpAes128CcmOpen kslot nonce "WPAN" wire-ct 8)))))
+           (b2 (bus/wl-sim-tx (bus/wlsimstepout-bus pop) (bus/SIM-RADIO-WPAN) 1 2 opened (bus/SIM-FAULT-NONE)))
+           (st (bus/wl-sim-wpan-6lo-step b2 2 tbl peer 1 1 1 dst-ext (fx+ 100 fc)))
+           (pr (res/ok-val (cdr st))))
+      (wpan-1280-loop port kslot (car st) (car pr) peer dst-ext (fx+ off 64) (fx+ fc 1) (cdr pr)))))
+
+;; Exercise 1,280 B 6LoWPAN fragmentation/reassembly with live CCM* + tamper/replay rejection.
+(def- test-e2e-wpan-1280b-ccm () -> bool (!io !ffi !fs-ro)
+  (let* ((ok t)
+         (p0 (wlc/wl-crypto-port-new 4 8))
+         (r1 (alloc-load! p0 1 1 (mk-bytes 16 61 (strbuf-new 16)))) (p1 (car r1)) (kslot (cdr r1))
+         (ext-src (mk-bytes 8 11 (strbuf-new 8)))
+         (ext-dst (mk-bytes 8 22 (strbuf-new 8)))
+         (ip-src (mk-v6 253 18 2))
+         (ip-dst (mk-v6 253 18 1))
+         (peer (wpan/make-wpanpeerconfig 1 4660 1 1 kslot ext-src ip-src 6))
+         ;; FRAG1 carries IPHC (40 B uncompressed IPv6 header) + 24 B payload = 64 B uncompressed
+         (iphc1 (cat (bytes-byte 122) (bytes-byte 0) (bytes-byte 58) ip-src ip-dst (mk-bytes 24 90 (strbuf-new 24))))
+         (f1 (mk-frag1 1280 555 iphc1))
+         (n0 (res/ok-val (wpan/wpan-build-ccm-nonce ext-src 10 6)))
+         (ct0 (cdr (res/ok-val (wlc/wl-crypto-exec-op p1 (wlabi/WlOpAes128CcmSeal kslot n0 "WPAN" f1 8)))))
+         ;; Inject SIM-FAULT-CORRUPT and verify CCM* rejects tampered ciphertext
+         (b-cor (bus/wl-sim-tx (bus/wl-sim-bus-new) (bus/SIM-RADIO-WPAN) 1 2 ct0 (bus/SIM-FAULT-CORRUPT)))
+         (pop-cor (bus/wl-sim-rx-next b-cor (bus/SIM-RADIO-WPAN) 2))
+         (cor-open (wlc/wl-crypto-exec-op p1 (wlabi/WlOpAes128CcmOpen kslot n0 "WPAN"
+                     (step-payload pop-cor) 8)))
+         (ok (chk (err-has-p cor-open "ERR_CRYPTO")
+                  "WPAN SIM-FAULT-CORRUPT rejected by live AES-128-CCM* open" ok))
+         ;; Inject SIM-FAULT-REPLAY and verify WPAN RX floor rejects replayed frame counter
+         (ctr0 (wpan/wpan-peer-ctr-new 1))
+         (ctr1 (res/ok-val (wpan/wpan-rx-commit-floor ctr0 10 t t)))
+         (b-rep (bus/wl-sim-tx (bus/wlsimstepout-bus pop-cor) (bus/SIM-RADIO-WPAN) 1 2 ct0 (bus/SIM-FAULT-REPLAY)))
+         (ok (chk (and (fx= (bus/wlsimmetrics-replayed (bus/wlsimbus-metrics b-rep)) 1)
+                       (res/err-p (wpan/wpan-rx-commit-floor ctr1 10 t t)))
+                  "WPAN SIM-FAULT-REPLAY rejected by monotonic RX counter floor" ok))
+         ;; Clean FRAG1 + 19 FRAGN -> full 1,280 B IPv6 datagram
+         (t0 (wpan/wpan-6lo-reasm-new 1 1))
+         (open0 (cdr (res/ok-val (wlc/wl-crypto-exec-op p1 (wlabi/WlOpAes128CcmOpen kslot n0 "WPAN" ct0 8)))))
+         (b-ok (bus/wl-sim-tx (bus/wl-sim-bus-new) (bus/SIM-RADIO-WPAN) 1 2 open0 (bus/SIM-FAULT-NONE)))
+         (st0 (bus/wl-sim-wpan-6lo-step b-ok 2 t0 peer 1 1 1 ext-dst 100))
+         (t1 (car (res/ok-val (cdr st0))))
+         (fin (wpan-1280-loop p1 kslot (car st0) t1 peer ext-dst 64 11 nil))
+         (pkt (cdr fin))
+         (pkt-len (if (null pkt) 0 (len pkt)))
+         (ok (chk (fx= pkt-len 1280)
+                  "WPAN 1,280 B 6LoWPAN datagram sealed, looped, opened, and reassembled" ok))
+         (p-end (wlc/wl-crypto-slot-wipe-session! p1 1))
+         (ok (chk (fx= (wlc/wl-crypto-slot-count p-end) 0) "Suite 6 session wipe clears slot" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; 8. Suite 7: E2E WWAN MBIM NTB32 + Wi-Fi <-> WWAN Failover + Fault Injection
+;; ---------------------------------------------------------------------------
+
+;; Exercise WWAN NTB32 batching, Wi-Fi <-> WWAN failover Case A, and drop/RFKILL/USB-reset faults.
+(def- test-e2e-wwan-failover-faults () -> bool !io
+  (let* ((ok t)
+         ;; WWAN MBIM NTB32 frame/deframe over sim-bus
+         (params (wwan/make-ntbparams (wwan/NTB-MODE-32) 4096 4096 4 4 0 4 4 0 8 1420))
+         (pkt1 (mk-ipv4-pkt 10 1 "WWAN-PKT-ONE"))
+         (pkt2 (mk-ipv4-pkt 11 2 "WWAN-PKT-TWO"))
+         (ntbs (res/ok-val (wwan/wwan-ntb-frame-batch params 0 (list pkt1 pkt2) 4)))
+         (b0 (bus/wl-sim-bus-new))
+         (b1 (bus/wl-sim-tx b0 (bus/SIM-RADIO-WWAN) 1 2 (car ntbs) (bus/SIM-FAULT-NONE)))
+         (st-w (bus/wl-sim-wwan-ntb-step b1 2 params 0 4))
+         (pkts (res/ok-val (cdr st-w)))
+         (ok (chk (and (fx= (length pkts) 2) (equal (car pkts) pkt1) (equal (car (cdr pkts)) pkt2))
+                  "WWAN MBIM NTB32 batch framed, looped on sim-bus, and deframed intact" ok))
+         ;; Wi-Fi <-> WWAN Failover Case A (UP -> FENCING switches active interface to WWAN)
+         (ctx-wifi (fo/make-dualstackifcctx 1 1 (fo/FO-IFC-UP) (wlabi/LINK-ETH) nil
+                     (cat (bytes-byte 10) (bytes-byte 0) (bytes-byte 1) (bytes-byte 2)) 24
+                     (cat (bytes-byte 10) (bytes-byte 0) (bytes-byte 1) (bytes-byte 1)) "" 0 0))
+         (ctx-wwan (fo/make-dualstackifcctx 2 1 (fo/FO-IFC-UP) (wlabi/LINK-IP-WWAN) nil
+                     (cat (bytes-byte 100) (bytes-byte 64) (bytes-byte 0) (bytes-byte 5)) 32 "" "" 0 0))
+         (fo0 (res/ok-val (fo/wl-failover-broker-new 7 t 0 ctx-wifi ctx-wwan)))
+         (b2 (bus/wl-sim-tx (car st-w) (bus/SIM-RADIO-WLAN) 1 2 pkt1 (bus/SIM-FAULT-NONE)))
+         (r-rx1 (bus/wl-sim-failover-rx-step b2 (bus/SIM-RADIO-WLAN) 2 fo0 1 1 1 1))
+         (fo1 (car (cdr r-rx1)))
+         (ok (chk (and (res/ok-p (cdr (cdr r-rx1))) (fx= (fo/failoverbrokerstate-active-ifc-id fo1) 1))
+                  "Failover primary Wi-Fi RX accepted while UP" ok))
+         ;; Trigger Case A failover: primary enters FENCING -> active switches to backup ifc 2 (and bumps backup ifc_epoch!)
+         (fo2 (res/ok-val (fo/wl-failover-set-ifc-state fo1 1 (fo/FO-IFC-FENCING))))
+         (b-stale (bus/wl-sim-tx (car r-rx1) (bus/SIM-RADIO-WWAN) 1 2 pkt2 (bus/SIM-FAULT-NONE)))
+         (r-stale (bus/wl-sim-failover-rx-step b-stale (bus/SIM-RADIO-WWAN) 2 fo2 2 1
+                    (fo/failoverbrokerstate-route-table-epoch fo2)
+                    (fo/failoverbrokerstate-failover-epoch fo2)))
+         (fo2s (car (cdr r-stale)))
+         (b3 (bus/wl-sim-tx (car r-stale) (bus/SIM-RADIO-WWAN) 1 2 pkt2 (bus/SIM-FAULT-NONE)))
+         (b-ep (fo/dualstackifcctx-ifc-epoch (fo/failoverbrokerstate-backup-ctx fo2s)))
+         (r-rx2 (bus/wl-sim-failover-rx-step b3 (bus/SIM-RADIO-WWAN) 2 fo2s 2 b-ep
+                  (fo/failoverbrokerstate-route-table-epoch fo2s)
+                  (fo/failoverbrokerstate-failover-epoch fo2s)))
+         (fo3 (car (cdr r-rx2)))
+         (ok (chk (and (fx= (fo/failoverbrokerstate-active-ifc-id fo3) 2)
+                       (res/err-p (cdr (cdr r-stale)))
+                       (res/ok-p (cdr (cdr r-rx2))))
+                  "Failover Case A switches active interface to WWAN, drops pre-failover epoch & accepts fresh RX" ok))
+         ;; Fault injection: DROP, RFKILL, USB-RESET
+         (b4 (bus/wl-sim-tx (car r-rx2) (bus/SIM-RADIO-WLAN) 1 2 "drop-me" (bus/SIM-FAULT-DROP)))
+         (b5 (bus/wl-sim-set-rfkill b4 (bus/SIM-RADIO-WLAN) t))
+         (b6 (bus/wl-sim-tx b5 (bus/SIM-RADIO-WLAN) 1 2 "rfkill-me" (bus/SIM-FAULT-NONE)))
+         (b7 (bus/wl-sim-tx b6 (bus/SIM-RADIO-WWAN) 1 2 "queued" (bus/SIM-FAULT-NONE)))
+         (b8 (bus/wl-sim-tx b7 (bus/SIM-RADIO-WWAN) 1 2 "reset-me" (bus/SIM-FAULT-USB-RESET)))
+         (m (bus/wlsimbus-metrics b8))
+         (ok (chk (and (fx= (bus/wlsimmetrics-dropped m) 1)
+                       (fx= (bus/wlsimmetrics-rfkill-blocked m) 1)
+                       (fx= (bus/wlsimmetrics-usb-resets m) 1)
+                       (fx= (bus/wl-sim-queue-len b8) 0))
+                  "Fault injection DROP, RFKILL, and USB-RESET counters & queue purge OK" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; 9. Entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Run all 6 E2E wireless live-crypto & multi-daemon loopback suites.
+(def xa-cli-main () -> i64 (!io !ffi !fs-ro)
+  (let* ((ok1 (test-live-crypto-ops-1))
+         (ok2 (test-live-crypto-ops-2))
+         (ok3 (test-live-v3-v4-helpers))
+         (ok4 (test-e2e-wpa3-g19-g20))
+         (ok5 (test-e2e-ble-lesc-4slot))
+         (ok6 (test-e2e-wpan-1280b-ccm))
+         (ok7 (test-e2e-wwan-failover-faults)))
+    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7)
+      (progn (print "[PASS] run_os_net_wl_e2e_test: all 7 live-crypto & multi-daemon E2E suites passed") 0)
+      (progn (print-err "[FAIL] run_os_net_wl_e2e_test: one or more suites failed") 1))))

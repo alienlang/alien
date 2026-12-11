@@ -413,6 +413,14 @@
          (h-v2sh (copy-web-asset web-dir out-dir "desktop_v2_shell.mjs"))
          (h-adsp (copy-web-asset web-dir out-dir "desktop_adsp_processor.mjs"))
          (h-amui (copy-web-asset web-dir out-dir "desktop_audio_monitor_ui.mjs"))
+         (h-wlbr (copy-web-asset web-dir out-dir "desktop_wireless_bridge.mjs"))
+         (_wl-wasm (let ((w-out (sh/path-join out-dir "wireless_lab.wasm")))
+                     (sh/exec-cmd (list "build/alien" "--target" "wasm32" "--wasm-target" "web"
+                                        "--wasm-strip" "--wasm-no-eh" "--lib-dir" "lib"
+                                        "--file" "examples/alien_os/wireless_lab/wireless_lab_wasm.aln"
+                                        "--bin" w-out) "")
+                     w-out))
+         (h-wlw (prof/os-ui-prof-bytes-to-hex (sha256 (read-file _wl-wasm))))
          (h-wrk (copy-web-asset web-dir out-dir "desktop_worker.mjs"))
          (h-wkl (copy-web-asset web-dir out-dir "desktop_worklet.mjs"))
          (h-pers (copy-web-asset "examples/alien_os" out-dir "web_fs_persist.mjs"))
@@ -428,6 +436,7 @@
                       "desktop_attack_lab.mjs" h-lab "desktop_browser_v16_bridge.mjs" h-v16
                       "desktop_store_bridge.mjs" h-stbr "desktop_v2_shell.mjs" h-v2sh
                       "desktop_adsp_processor.mjs" h-adsp "desktop_audio_monitor_ui.mjs" h-amui
+                      "desktop_wireless_bridge.mjs" h-wlbr "wireless_lab.wasm" h-wlw
                       "alien-key-icon-dark.svg" h-ak-icon "desktop_vault_bridge.mjs" h-vbr
                       "desktop_vault_runtime.mjs" h-vrt "desktop_vault_ui.mjs" h-vui "desktop_vault_worker.mjs" h-vwrk
                       "desktop_worker.mjs" h-wrk "desktop_worklet.mjs" h-wkl))
