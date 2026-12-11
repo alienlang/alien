@@ -96,6 +96,23 @@ typedef struct AdmOpenOpts {
     size_t open_defs_mv_len;
 } AdmOpenOpts;
 
+/* Version/size-tagged open options V2 for ADMS v2 lazy-block verification and opt-in v2 emission. */
+#define ADM_OPEN_OPTS_V2_VERSION    2u
+#define ADM_OPEN_VERIFY_DEFAULT     0
+#define ADM_OPEN_VERIFY_FULL        1
+#define ADM_OPEN_VERIFY_LAZY_BLOCK  2
+
+typedef struct AdmOpenOptsV2 {
+    uint32_t struct_size;          /* MUST equal sizeof(AdmOpenOptsV2) */
+    uint32_t abi_version;          /* MUST equal ADM_OPEN_OPTS_V2_VERSION (2) */
+    int32_t require_writable;
+    int32_t mmap_override;         /* 0 (or -1) = shell default, 1 = force on, 2 = force off (R1 direct only) */
+    const uint8_t *open_defs_mv;   /* optional encoded ADMP MvList of SearchDefs for OP-OPEN-DEFS */
+    size_t open_defs_mv_len;
+    int32_t open_verify;           /* 0=default(full), 1=full, 2=lazy-block (ADMS v2 ROWS only) */
+    int32_t seg_format_override;   /* 0=default(v1), 1=v1, 2=opt-in ADMS v2 ROWS */
+} AdmOpenOptsV2;
+
 /* Shell lifecycle and host queries. */
 int32_t adm_shell_create(const AdmConfig *cfg, AdmShell **out_shell);
 int32_t adm_shell_create_direct(const AdmConfig *cfg, AdmShell **out_shell);
@@ -124,6 +141,9 @@ int32_t adm_db_open(AdmShell *shell, const char *db_name, int32_t require_writab
                     AdmDbHandle **out_handle, int32_t *out_writable, int32_t *out_dur_degraded);
 int32_t adm_db_open_with_opts(AdmShell *shell, const char *db_name, const AdmOpenOpts *opts,
                               AdmDbHandle **out_handle, int32_t *out_writable, int32_t *out_dur_degraded);
+int32_t adm_db_open_with_opts2(AdmShell *shell, const char *db_name, const AdmOpenOptsV2 *opts,
+                               AdmDbHandle **out_handle, int32_t *out_writable, int32_t *out_dur_degraded);
+int32_t adm_db_set_seg_format(AdmDbHandle *h, int32_t seg_format);
 int32_t adm_db_open_sealed(AdmShell *shell, const char *db_name, int32_t require_writable,
                            const AdmSealKeyConfig *seal_cfg, AdmDbHandle **out_handle,
                            int32_t *out_writable, int32_t *out_dur_degraded);
@@ -211,6 +231,13 @@ void *adm_host_cmd_scratch(void *vctx);
 int32_t adm_host_post_reply(void *vctx, int64_t rc);
 int32_t adm_host_vec_consume_pending_bind(int64_t slot_tok, int64_t inc_id,
                                           const void *meta_ptr, int64_t meta_len);
+
+#ifdef ADM_ENABLE_TEST_HOOKS
+typedef void (*AdmCkptTestHookFn)(AdmDbHandle *h, const char *seg_name, void *ctx);
+void adm_test_set_ckpt_post_flush_hook(AdmCkptTestHookFn fn, void *ctx);
+void adm_test_reset_madv_counts(void);
+void adm_test_get_madv_counts(uint64_t *normal_out, uint64_t *random_out, uint64_t *willneed_out);
+#endif
 
 #ifdef __cplusplus
 }
