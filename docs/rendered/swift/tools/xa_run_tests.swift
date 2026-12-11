@@ -3615,6 +3615,18 @@ private func xrtWave1CoreTailJobs(_ repo: Any?, _ needCd: Any?, _ envS: Any?) ->
         ),
         xrtMkJob(
             "temp-cmd",
+            "m8-xao-wasm-stack-warn",
+            "",
+            [
+                repo,
+                needCd,
+                "m8t3",
+                xrtAlnScript(repo, "tests/multi_target/m8_xao_wasm_stack_warn_test.aln", nil),
+                envS
+            ]
+        ),
+        xrtMkJob(
+            "temp-cmd",
             "o2-licm-loopsroa-soundness",
             "",
             [

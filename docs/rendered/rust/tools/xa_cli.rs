@@ -991,7 +991,7 @@ pub fn xac_acr_conflict_err(opts: XacOpts) -> Val {
     } else if al_truthy(&(opts.get("fast"))) {
         cons("compile", "--acr cannot be combined with --fast")
     } else if ((al_truthy(&(opts.get("xao-cache"))) || al_truthy(&(opts.get("auto-xao")))) &&
-        al_truthy(&(xac_a64_target_p(opts)))) {
+        (!(xac_xao_link_target(opts) == "x86_64-linux"))) {
         cons("compile", "--acr with --xao-cache or --auto-xao is currently supported for x86-64-linux only")
     } else if ((al_truthy(&(opts.get("xao-cache"))) || al_truthy(&(opts.get("auto-xao")))) &&
         al_truthy(&(opts.get("acr-rt-qos")))) {
@@ -1164,6 +1164,8 @@ fn xac_first_wasm_flag(opts: XacOpts) -> Val {
         "--wasm-min-pages"
     } else if (!opts.get("wasm-max-pages").is_none()) {
         "--wasm-max-pages"
+    } else if (!opts.get("wasm-stack-size").is_none()) {
+        "--wasm-stack-size"
     } else {
         None
     }
@@ -1309,7 +1311,10 @@ pub fn xac_mt_conflict_err(opts: XacOpts) -> Val {
         (!al_truthy(&(xac_has_action_after_assemble(opts)))) &&
         (!mt_flag.is_none())) {
         cons("cli", concat(mt_flag, " cannot be combined with --assemble"))
-    } else if ((!al_truthy(&(xac_elf_exe_target_p(opts)))) && (!opts.get("bin").is_none())) {
+    } else if ((!al_truthy(&(xac_elf_exe_target_p(opts)))) &&
+        (!opts.get("bin").is_none()) &&
+        (!(((!opts.get("xao-cache").is_none()) || al_truthy(&(opts.get("auto-xao")))) &&
+            al_truthy(&(xac_xao_target_p(opts)))))) {
         cons("compile", concat("--out-elf is not supported on ", tgt, " (", xac_obj_only_hint(opts), ")"))
     } else if (al_truthy(&(wasm)) && (!xac_link_mode(opts).is_none())) {
         cons(
@@ -1395,14 +1400,23 @@ pub fn xac_mt_conflict_err(opts: XacOpts) -> Val {
             al_truthy(&(opts.get("lib"))))) {
         cons("cli", "--run cannot be combined with --out-obj, --lib, --link-shared, or --link-staticlib")
     } else if (((!opts.get("xao-cache").is_none()) || al_truthy(&(opts.get("auto-xao")))) &&
-        (al_truthy(&(xac_obj_mode_p(opts))) || (!al_truthy(&(xac_elf_exe_target_p(opts)))))) {
+        (al_truthy(&(xac_obj_mode_p(opts))) || (!al_truthy(&(xac_xao_target_p(opts)))))) {
         cons(
             "compile",
-            "--xao-cache/--auto-xao only supports Linux ELF builds (not --out-obj, --link-*, or Apple/Android/Windows/wasm32 targets)"
+            "--xao-cache/--auto-xao supports Linux ELF64, Apple Silicon (darwin/ios/ios-sim), and Windows x64 COFF targets (without --out-obj/--link-*/--lib)"
+        )
+    } else if (((!opts.get("xao-cache").is_none()) || al_truthy(&(opts.get("auto-xao")))) &&
+        (!al_truthy(&(xac_elf_exe_target_p(opts)))) &&
+        (!opts.get("gc-size").is_none())) {
+        cons(
+            "compile",
+            "--gc-size cannot be combined with --xao-cache/--auto-xao on Apple Silicon or Windows targets"
         )
     } else if ((!al_truthy(&(xac_elf_exe_target_p(opts)))) &&
         nc_flag.is_none() &&
         (!al_truthy(&(xac_obj_mode_p(opts)))) &&
+        (!(((!opts.get("xao-cache").is_none()) || al_truthy(&(opts.get("auto-xao")))) &&
+            al_truthy(&(xac_xao_target_p(opts))))) &&
         ((!opts.get("file").is_none()) || (!opts.get("manifest").is_none()))) {
         cons("compile", concat("--out-elf is not supported on ", tgt, " (", xac_obj_only_hint(opts), ")"))
     } else {

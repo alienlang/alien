@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 252 fns, 0 structs | 32 effectful]
+// [Alien pure view (go) | 254 fns, 0 structs | 32 effectful]
 // effects: sys-exec=2, xa-jit-call=1, io=5
 package alien
 
@@ -4482,8 +4482,58 @@ func xaXifAbiGuardsP(xs any) any {
 	}
 }
 
+// True when rep list `rs` contains at least one `f64` representation.
+func xaXifAbiHasF64P(rs any) any {
+	if (rs == nil) {
+		return nil
+	} else if alEqual(alStr(alHead(rs)), "f64") {
+		return true
+	} else {
+		return xaXifAbiHasF64P(alTail(rs))
+	}
+}
+
+// True when `(k, params, rets)` satisfies worker-kind representation consistency (`raw-mv` 2..8 rets, `raw-f64-v2` >=1 f64 param).
+func xaXifAbiWorkerKindOkP(k any, ps any, rs any) any {
+	nrs := xaListLen(rs)
+	nps := xaListLen(ps)
+	if (alEqual(k, "raw-f64") || alEqual(k, "raw-f64+unchecked")) {
+		return alAnd(
+			(nrs == 1),
+			func() any {
+				return alOr(xaXifAbiHasF64P(ps), func() any { return xaXifAbiHasF64P(rs) })
+			},
+		)
+	} else if alEqual(k, "unchecked") {
+		return (nrs == 1)
+	} else if (alEqual(k, "raw-f64-v2") || alEqual(k, "raw-f64-v2+unchecked")) {
+		return alAnd(
+			(nrs == 1),
+			func() any {
+				return alAnd((nps <= 32), func() any { return xaXifAbiHasF64P(ps) })
+			},
+		)
+	} else if (alEqual(k, "raw-mv") || alEqual(k, "raw-mv+unchecked")) {
+		return ((nrs >= 2) && (nrs <= 8))
+	} else if (alEqual(k, "raw-f64-v2+raw-mv") || alEqual(k, "raw-f64-v2+raw-mv+unchecked")) {
+		return alAnd(
+			(nrs >= 2),
+			func() any {
+				return alAnd(
+					(nrs <= 8),
+					func() any {
+						return alAnd((nps <= 32), func() any { return xaXifAbiHasF64P(ps) })
+					},
+				)
+			},
+		)
+	} else {
+		return nil
+	}
+}
+
 // True for a well-formed, current `abi-entry` record: ABI version 1, string names, a provider module, a 64-digit
-// `obj`, a known worker kind, rep lists, dropped guards, and a worker symbol equal to the alias recomputed from it.
+// `obj`, a known worker kind with matching reps, dropped guards, and a worker symbol equal to the recomputed alias.
 func xaXifAbiEntryValidP(m any) any {
 	ab := xaXifAbiField(m, "abi")
 	pv := xaXifAbiField(m, "provider")
@@ -4543,31 +4593,28 @@ func xaXifAbiEntryValidP(m any) any {
 																																(alLen(nth(1, ob)) == 64),
 																																func() any {
 																																	return alAnd(
-																																		pairp(wk),
+																																		pairp(ps),
 																																		func() any {
 																																			return alAnd(
-																																				func() any {
-																																					k := alStr(nth(1, wk))
-																																					return (alEqual(k, "raw-f64") || alEqual(k, "unchecked") || alEqual(k, "raw-f64+unchecked"))
-																																				}(),
+																																				xaXifAbiRepsP(alTail(ps)),
 																																				func() any {
 																																					return alAnd(
-																																						pairp(ps),
+																																						pairp(rs),
 																																						func() any {
 																																							return alAnd(
-																																								xaXifAbiRepsP(alTail(ps)),
+																																								xaXifAbiRepsP(alTail(rs)),
 																																								func() any {
 																																									return alAnd(
-																																										pairp(rs),
+																																										pairp(dg),
 																																										func() any {
 																																											return alAnd(
-																																												xaXifAbiRepsP(alTail(rs)),
+																																												xaXifAbiGuardsP(alTail(dg)),
 																																												func() any {
 																																													return alAnd(
-																																														pairp(dg),
+																																														pairp(wk),
 																																														func() any {
 																																															return alAnd(
-																																																xaXifAbiGuardsP(alTail(dg)),
+																																																xaXifAbiWorkerKindOkP(alStr(nth(1, wk)), alTail(ps), alTail(rs)),
 																																																func() any {
 																																																	return alEqual(nth(2, m), xaXifAbiEntryWsym(m))
 																																																},

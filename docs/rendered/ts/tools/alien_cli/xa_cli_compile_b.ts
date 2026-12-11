@@ -176,7 +176,8 @@ function xacMcHashedOptKeys(): XacStrlist {
     "wasm-import-memory",
     "wasm-embedded",
     "wasm-min-pages",
-    "wasm-max-pages"
+    "wasm-max-pages",
+    "wasm-stack-size"
   ];
 }
 
@@ -1574,6 +1575,7 @@ export function xacPushWasmFlags(opts: XacOpts, rev: XacStrlist): XacStrlist {
   const r5 = xacPushOptFlag(r4, "--wasm-strip", (opts.get("wasm-strip") ?? null));
   const r6 = xacPushOptFlag(r5, "--wasm-import-memory", (opts.get("wasm-import-memory") ?? null));
   const r7 = xacPushOptKv(r6, "--wasm-min-pages", (opts.get("wasm-min-pages") ?? null));
-  return xacPushOptKv(r7, "--wasm-max-pages", (opts.get("wasm-max-pages") ?? null));
+  const r8 = xacPushOptKv(r7, "--wasm-max-pages", (opts.get("wasm-max-pages") ?? null));
+  return xacPushOptKv(r8, "--wasm-stack-size", (opts.get("wasm-stack-size") ?? null));
 }
 

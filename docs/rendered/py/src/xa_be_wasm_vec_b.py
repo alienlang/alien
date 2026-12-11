@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 91 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 100 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3586,5 +3586,260 @@ def xa_be_wasm_verify_bin_selftest_cli():
                 ]
             ))
         )
+        return 1
+
+# Add all peers of `u` in `xs` (except `u` itself) to interference adjacency set `adj[u]`.
+def xa_be_wasm_adj_peers(u, xs, s):
+    if (xs is None):
+        return s
+    elif al_equal(head(xs), u):
+        return xa_be_wasm_adj_peers(u, tail(xs), s)
+    else:
+        return xa_be_wasm_adj_peers(u, tail(xs), map_put(s, head(xs), True))
+
+# Record pairwise interference among every `val` name in one safepoint `across` set `xs`.
+def xa_be_wasm_adj_set(rem, xs, adj):
+    if (rem is None):
+        return adj
+    else:
+        u = head(rem)
+        cur = (lambda v: ({} if (v is None) else v))(adj.get(u))
+        return xa_be_wasm_adj_set(tail(rem), xs, map_put(adj, u, xa_be_wasm_adj_peers(u, xs, cur)))
+
+# Build the complete safepoint interference graph `val-name -> neighbor-set` over all `across` sets.
+def xa_be_wasm_build_adj(keys, across, adj):
+    if (keys is None):
+        return adj
+    else:
+        xs = across.get(head(keys))
+        return xa_be_wasm_build_adj(tail(keys), across, xa_be_wasm_adj_set(xs, xs, adj))
+
+# Collect the set of shadow slot indices already assigned to any interfering neighbor in `nbrs`.
+def xa_be_wasm_used_colors(nbrs, m, used):
+    if (nbrs is None):
+        return used
+    else:
+        c = m.get(head(nbrs))
+        return xa_be_wasm_used_colors(tail(nbrs), m, (used if (c is None) else map_put(used, c, True)))
+
+# Find the smallest non-negative shadow slot index absent from `used`.
+def xa_be_wasm_first_free_color(c, used):
+    if (used.get(c) is None):
+        return c
+    else:
+        return xa_be_wasm_first_free_color(al_wrap((c + 1)), used)
+
+# Greedily color all unassigned `val` names in `names` using interference graph `adj` starting at `base`, preserving pre-assigned entries in `m`.
+def xa_be_wasm_color_loop(names, adj, m, base, k):
+    if (names is None):
+        return cons(m, k)
+    elif (not (m.get(head(names)) is None)):
+        return xa_be_wasm_color_loop(tail(names), adj, m, base, k)
+    else:
+        u = head(names)
+        nbrs = (lambda v: (None if (v is None) else map_keys(v)))(adj.get(u))
+        used = xa_be_wasm_used_colors(nbrs, m, {})
+        c = xa_be_wasm_first_free_color(base, used)
+        k1 = (al_wrap((c + 1)) if (c >= k) else k)
+        return xa_be_wasm_color_loop(tail(names), adj, map_put(m, u, c), base, k1)
+
+# Build map `slot-idx -> owner-val-name` for all variables in safepoint `xs`.
+def xa_be_wasm_ssync_owners(xs, slots, m):
+    if (xs is None):
+        return m
+    else:
+        sl = slots.get(head(xs))
+        return xa_be_wasm_ssync_owners(tail(xs), slots, (m if (sl is None) else map_put(m, sl, head(xs))))
+
+# Drop any variable `u` in `ks` whose shadow slot is overwritten by a different variable in `owners`.
+def xa_be_wasm_ssync_kill_clob(ks, s, slots, owners):
+    if (ks is None):
+        return s
+    else:
+        u = head(ks)
+        sl = slots.get(u)
+        ow = (None if (sl is None) else owners.get(sl))
+        return xa_be_wasm_ssync_kill_clob(tail(ks), (map_del(s, u) if ((not (ow is None)) and (not al_equal(ow, u))) else s), slots, owners)
+
+# CLI self-test (`--call xa-be-wasm-slot-compact-selftest-cli`) verifying shadow-slot interference coloring,
+# same-slot `ssync` invalidation, `--wasm-stack-size` bounds, and XIF1 `raw-f64-v2`/`raw-mv` `abi-entry` parity.
+# !caps: !io
+def xa_be_wasm_slot_compact_selftest_cli():
+    seq_ac = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    (
+                                        lambda __th_5:
+                                            (
+                                                lambda __th_6:
+                                                    (
+                                                        lambda __th_7:
+                                                            (
+                                                                lambda __th_8:
+                                                                    (
+                                                                        lambda __th_9:
+                                                                            (lambda __th_10: xa_be_wasm_mput(10, ["v9"], __th_10))(xa_be_wasm_mput(9, ["v8"], __th_9))
+                                                                    )(xa_be_wasm_mput(8, ["v7"], __th_8))
+                                                            )(xa_be_wasm_mput(7, ["v6"], __th_7))
+                                                    )(xa_be_wasm_mput(6, ["v5"], __th_6))
+                                            )(xa_be_wasm_mput(5, ["v4"], __th_5))
+                                    )(xa_be_wasm_mput(4, ["v3"], __th_4))
+                            )(xa_be_wasm_mput(3, ["v2"], __th_3))
+                    )(xa_be_wasm_mput(2, ["v1"], __th_2))
+            )(xa_be_wasm_mput(1, ["v0"], __th_1))
+    )({})
+    r_seq = xa_be_wasm_assign_slots(map_keys(seq_ac), seq_ac, {}, 0)
+    sim_ac = map_put(map_put({}, 1, ["a", "b", "c", "d"]), 2, ["b", "e"])
+    r_sim = xa_be_wasm_assign_slots(map_keys(sim_ac), sim_ac, {}, 0)
+    sl_sim = head(r_sim)
+    sl_sh = map_put(map_put(map_put({}, "v0", 0), "v1", 0), "v2", 1)
+    s_init = map_put(map_put({}, "v0", True), "v2", True)
+    ac_sp = map_put({}, 5, ["v1"])
+    fake_call = xa_air_mk_inst(None, "call.rt", [[sym("imm-sym"), "rt_b_cons"]], None, None, None)
+    fake_alloc = xa_air_mk_inst(None, "l.alloc", [[sym("imm-i"), 16]], None, None, None)
+    s_after_call = xa_be_wasm_ssync_step(fake_call, 5, s_init, ac_sp, sl_sh)
+    s_after_alloc = xa_be_wasm_ssync_step(fake_alloc, 5, s_init, ac_sp, sl_sh)
+    hi_512 = xa_be_wasm_shadow_hi(map_put({}, "wo", map_put({}, "stack-kib", 512)))
+    hi_2048 = xa_be_wasm_shadow_hi(map_put({}, "wo", map_put({}, "stack-kib", 2048)))
+    obj = "0000000000000000000000000000000000000000000000000000000000000000"
+    e_v2 = xa_xif_abi_entry_mk(
+        "k10",
+        "m1",
+        "raw-f64-v2",
+        [
+            sym("f64"),
+            sym("f64"),
+            sym("f64"),
+            sym("f64"),
+            sym("f64"),
+            sym("f64"),
+            sym("f64"),
+            sym("f64"),
+            sym("f64"),
+            sym("f64")
+        ],
+        [sym("f64")],
+        None,
+        "x86_64-linux",
+        "o2",
+        obj
+    )
+    e_mv = xa_xif_abi_entry_mk(
+        "pair2",
+        "m1",
+        "raw-mv",
+        [sym("i64"), sym("i64")],
+        [sym("i64"), sym("i64")],
+        None,
+        "aarch64-linux",
+        "o2",
+        obj
+    )
+    e_bad = xa_xif_abi_entry_mk(
+        "badk",
+        "m1",
+        "bogus-abi",
+        [sym("val")],
+        [sym("val")],
+        None,
+        "x86_64-linux",
+        "o2",
+        obj
+    )
+    e_bad_mv = xa_xif_abi_entry_mk(
+        "badmv",
+        "m1",
+        "raw-mv",
+        [sym("i64")],
+        [sym("i64")],
+        None,
+        "aarch64-linux",
+        "o2",
+        obj
+    )
+    e_bad_v2 = xa_xif_abi_entry_mk(
+        "badv2",
+        "m1",
+        "raw-f64-v2",
+        [sym("val"), sym("val")],
+        [sym("val")],
+        None,
+        "x86_64-linux",
+        "o2",
+        obj
+    )
+    ok = (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        (
+                                            (
+                                                (
+                                                    (
+                                                        (
+                                                            (
+                                                                al_bool((not al_truthy(xa_xif_abi_entry_valid_p(e_bad)))) and
+                                                                (
+                                                                    al_bool((not al_truthy(xa_xif_abi_entry_valid_p(e_bad_mv)))) and
+                                                                    al_bool((not al_truthy(xa_xif_abi_entry_valid_p(e_bad_v2))))
+                                                                )
+                                                            )
+                                                            if al_truthy(xa_xif_abi_entry_valid_p(e_mv))
+                                                            else None
+                                                        )
+                                                        if al_truthy(xa_xif_abi_entry_valid_p(e_v2))
+                                                        else None
+                                                    )
+                                                    if al_num_eq(hi_2048, al_wrap((xa_be_wasm_shadow_lo() + al_wrap((2048 * 1024)))))
+                                                    else None
+                                                )
+                                                if al_num_eq(hi_512, al_wrap((xa_be_wasm_shadow_lo() + al_wrap((512 * 1024)))))
+                                                else None
+                                            )
+                                            if (not (s_after_alloc.get("v2") is None))
+                                            else None
+                                        )
+                                        if (s_after_alloc.get("v1") is None)
+                                        else None
+                                    )
+                                    if (s_after_alloc.get("v0") is None)
+                                    else None
+                                )
+                                if (not (s_after_call.get("v2") is None))
+                                else None
+                            )
+                            if (not (s_after_call.get("v1") is None))
+                            else None
+                        )
+                        if (s_after_call.get("v0") is None)
+                        else None
+                    )
+                    if (not al_num_eq(sl_sim.get("b"), sl_sim.get("e")))
+                    else None
+                )
+                if (not al_num_eq(sl_sim.get("a"), sl_sim.get("b")))
+                else None
+            )
+            if al_num_eq(tail(r_sim), 4)
+            else None
+        )
+        if al_num_eq(tail(r_seq), 1)
+        else None
+    )
+    if al_truthy(ok):
+        print("[PASS] Wasm32 slot compaction (10->1, 4->4), ssync kill, stack-kib & XIF1 raw-f64-v2/raw-mv")
+        return 0
+    else:
+        print("[FAIL] xa-be-wasm-slot-compact-selftest-cli failed")
         return 1
 

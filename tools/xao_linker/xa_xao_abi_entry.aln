@@ -522,9 +522,29 @@
   (let ((d (sha256 (format-sexp (cons 'abi-entry (cons (nth 1 f) (xa-xao-ae-no-obj (cdr (cdr (cdr f))) nil)))))))
     (cat "__air_w_" (cat (xa-xao-ae-hex d 0 8 nil) (cat "_" (nth 1 f))))))
 
+;; True when rep list `rs` contains at least one `f64` representation.
+(def- xa-xao-ae-has-f64-p (rs) -> bool
+  (cond ((null rs) nil) ((equal (str (car rs)) "f64") t) (t (xa-xao-ae-has-f64-p (cdr rs)))))
+
+;; True when `(k, ps, rs)` satisfies worker-kind representation consistency (`raw-mv` 2..8 rets, `raw-f64-v2` >=1 f64 param).
+(def- xa-xao-ae-worker-kind-ok-p ((k str) ps rs) -> bool
+  (let ((nrs (length rs))
+        (nps (length ps)))
+    (cond
+      ((or (equal k "raw-f64") (equal k "raw-f64+unchecked"))
+       (and (fx= nrs 1) (or (xa-xao-ae-has-f64-p ps) (xa-xao-ae-has-f64-p rs))))
+      ((equal k "unchecked") (fx= nrs 1))
+      ((or (equal k "raw-f64-v2") (equal k "raw-f64-v2+unchecked"))
+       (and (fx= nrs 1) (fx<= nps 32) (xa-xao-ae-has-f64-p ps)))
+      ((or (equal k "raw-mv") (equal k "raw-mv+unchecked"))
+       (and (fx>= nrs 2) (fx<= nrs 8)))
+      ((or (equal k "raw-f64-v2+raw-mv") (equal k "raw-f64-v2+raw-mv+unchecked"))
+       (and (fx>= nrs 2) (fx<= nrs 8) (fx<= nps 32) (xa-xao-ae-has-f64-p ps)))
+      (t nil))))
+
 ;; True for a well-formed current `(abi-entry "<name>" "<worker-sym>" FIELD ...)` record: the full schema (each of the
-;; nine fields exactly once, ABI 1, non-empty provider, target and opts, a 64-hex `obj`, a known worker kind, rep lists,
-;; dropped guards) and a worker symbol equal to the recomputed alias.
+;; nine fields exactly once, ABI 1, non-empty provider, target and opts, a 64-hex `obj`, a known worker kind matching
+;; its rep lists, dropped guards) and a worker symbol equal to the recomputed alias.
 (def xa-xao-abi-entry-form-ok-p (f) -> bool
   (and (pairp f) (xal-xif-proper-list-p f) (pairp (cdr f)) (pairp (cdr (cdr f))) (stringp (nth 1 f)) (stringp (nth 2 f))
        (fx> (len (nth 1 f)) 0)
@@ -532,13 +552,15 @@
               (ab (xa-xao-ae-field fs "abi"))
               (ob (xa-xao-ae-field fs "obj"))
               (wk (xa-xao-ae-field fs "worker-kind"))
+              (ps (cdr (xa-xao-ae-field fs "params")))
+              (rs (cdr (xa-xao-ae-field fs "rets")))
               (k (if (and (pairp wk) (pairp (cdr wk)) (symbolp (nth 1 wk))) (str (nth 1 wk)) "")))
          (and (xa-xao-ae-fields-ok-p fs (map))
               (pairp ab) (pairp (cdr ab)) (equal (nth 1 ab) 1) (null (cdr (cdr ab)))
               (xa-xao-ae-str1-p (xa-xao-ae-field fs "provider")) (xa-xao-ae-str1-p (xa-xao-ae-field fs "target"))
               (xa-xao-ae-str1-p (xa-xao-ae-field fs "opts")) (xa-xao-ae-str1-p ob) (xa-xao-ae-hex64-p (nth 1 ob))
-              (null (cdr (cdr wk))) (or (equal k "raw-f64") (equal k "unchecked") (equal k "raw-f64+unchecked"))
-              (xa-xao-ae-reps-p (cdr (xa-xao-ae-field fs "params"))) (xa-xao-ae-reps-p (cdr (xa-xao-ae-field fs "rets")))
+              (xa-xao-ae-reps-p ps) (xa-xao-ae-reps-p rs)
+              (null (cdr (cdr wk))) (xa-xao-ae-worker-kind-ok-p k ps rs)
               (xa-xao-ae-guards-p (cdr (xa-xao-ae-field fs "dropped-guards")))
               (equal (nth 2 f) (xa-xao-ae-alias f))))))
 

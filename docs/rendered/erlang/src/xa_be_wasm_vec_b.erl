@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 91 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 100 fns, 0 structs | 3 effectful]
 -module(alien_mod).
--export([xa_be_wasm_push_cmp/6, xa_be_wasm_push_br_cond/5, xa_be_wasm_emit_tree/5, xa_be_wasm_diet_stub_specs/0, xa_be_wasm_diet_stub_body/2, xa_be_wasm_divrem_norm/4, xa_be_wasm_divrem_diet/5, xa_be_wasm_emit_loadx_diet/4, xa_be_wasm_fcmp_diet/4, xa_be_wasm_emit_storex_diet/4, xa_be_wasm_w256_fn/2, xa_be_wasm_vpair_plan/7, xa_be_wasm_emit_vpair/7, xa_be_wasm_nloops/4, xa_be_wasm_emit_nloop_br/5, xa_be_wasm_emit_nloop_back/5, xa_be_wasm_w256_selftest/0, xa_be_wasm_w256_selftest_cli/0, xa_be_wasm_gd_scan_blks/5, xa_be_wasm_gd_dst/1, xa_be_wasm_gd_tag_tail/2, xa_be_wasm_gd_err_str/1, xa_be_wasm_gd_prefix_rev/4, xa_be_wasm_gd_keep_tail/7, xa_be_wasm_gd_fresh/4, xa_be_wasm_diet_guards_mod/3, xa_be_wasm_verify_bin/1, xa_be_wasm_v_max_slots/1, xa_be_wasm_verify_ir_mod/3, xa_be_wasm_verify_bin_selftest_cli/0]).
+-export([xa_be_wasm_push_cmp/6, xa_be_wasm_push_br_cond/5, xa_be_wasm_emit_tree/5, xa_be_wasm_diet_stub_specs/0, xa_be_wasm_diet_stub_body/2, xa_be_wasm_divrem_norm/4, xa_be_wasm_divrem_diet/5, xa_be_wasm_emit_loadx_diet/4, xa_be_wasm_fcmp_diet/4, xa_be_wasm_emit_storex_diet/4, xa_be_wasm_w256_fn/2, xa_be_wasm_vpair_plan/7, xa_be_wasm_emit_vpair/7, xa_be_wasm_nloops/4, xa_be_wasm_emit_nloop_br/5, xa_be_wasm_emit_nloop_back/5, xa_be_wasm_w256_selftest/0, xa_be_wasm_w256_selftest_cli/0, xa_be_wasm_gd_scan_blks/5, xa_be_wasm_gd_dst/1, xa_be_wasm_gd_tag_tail/2, xa_be_wasm_gd_err_str/1, xa_be_wasm_gd_prefix_rev/4, xa_be_wasm_gd_keep_tail/7, xa_be_wasm_gd_fresh/4, xa_be_wasm_diet_guards_mod/3, xa_be_wasm_verify_bin/1, xa_be_wasm_v_max_slots/1, xa_be_wasm_verify_ir_mod/3, xa_be_wasm_verify_bin_selftest_cli/0, xa_be_wasm_adj_peers/3, xa_be_wasm_adj_set/3, xa_be_wasm_build_adj/3, xa_be_wasm_used_colors/3, xa_be_wasm_first_free_color/2, xa_be_wasm_color_loop/5, xa_be_wasm_ssync_owners/3, xa_be_wasm_ssync_kill_clob/4, xa_be_wasm_slot_compact_selftest_cli/0]).
 
 %% Push a pure unary op expression onto the Wasm stack; returns `(list acc mc valtype)`.
 % local
@@ -4082,6 +4082,250 @@ xa_be_wasm_verify_bin_selftest_cli() ->
                     ]
                 ))
             ),
+            1
+    end.
+
+%% Add all peers of `u` in `xs` (except `u` itself) to interference adjacency set `adj[u]`.
+xa_be_wasm_adj_peers(U, Xs, S) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> S;
+        false -> case (al_car(Xs) =:= U) of
+            true -> xa_be_wasm_adj_peers(U, al_cdr(Xs), S);
+            false -> xa_be_wasm_adj_peers(U, al_cdr(Xs), al_put(S, al_car(Xs), true))
+        end
+    end.
+
+%% Record pairwise interference among every `val` name in one safepoint `across` set `xs`.
+xa_be_wasm_adj_set(Rem, Xs, Adj) ->
+    case (Rem =:= nil orelse Rem =:= []) of
+        true -> Adj;
+        false ->
+            U = al_car(Rem),
+            Cur = begin
+                V = maps:get(U, Adj, nil),
+                case (V =:= nil orelse V =:= []) of
+                    true -> #{};
+                    false -> V
+                end
+            end,
+            xa_be_wasm_adj_set(al_cdr(Rem), Xs, al_put(Adj, U, xa_be_wasm_adj_peers(U, Xs, Cur)))
+    end.
+
+%% Build the complete safepoint interference graph `val-name -> neighbor-set` over all `across` sets.
+xa_be_wasm_build_adj(Keys, Across, Adj) ->
+    case (Keys =:= nil orelse Keys =:= []) of
+        true -> Adj;
+        false ->
+            Xs = maps:get(al_car(Keys), Across, nil),
+            xa_be_wasm_build_adj(al_cdr(Keys), Across, xa_be_wasm_adj_set(Xs, Xs, Adj))
+    end.
+
+%% Collect the set of shadow slot indices already assigned to any interfering neighbor in `nbrs`.
+xa_be_wasm_used_colors(Nbrs, M, Used) ->
+    case (Nbrs =:= nil orelse Nbrs =:= []) of
+        true -> Used;
+        false ->
+            C = maps:get(al_car(Nbrs), M, nil),
+            xa_be_wasm_used_colors(
+                al_cdr(Nbrs),
+                M,
+                case (C =:= nil orelse C =:= []) of
+                    true -> Used;
+                    false -> al_put(Used, C, true)
+                end
+            )
+    end.
+
+%% Find the smallest non-negative shadow slot index absent from `used`.
+xa_be_wasm_first_free_color(C, Used) ->
+    case al_null(maps:get(C, Used, nil)) of
+        true -> C;
+        false -> xa_be_wasm_first_free_color(al_wrap((C + 1)), Used)
+    end.
+
+%% Greedily color all unassigned `val` names in `names` using interference graph `adj` starting at `base`, preserving pre-assigned entries in `m`.
+xa_be_wasm_color_loop(Names, Adj, M, Base, K) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> al_cons(M, K);
+        false -> case (not al_null(maps:get(al_car(Names), M, nil))) of
+            true -> xa_be_wasm_color_loop(al_cdr(Names), Adj, M, Base, K);
+            false -> U = al_car(Names),
+            Nbrs = begin
+                V = maps:get(U, Adj, nil),
+                case (V =:= nil orelse V =:= []) of
+                    true -> nil;
+                    false -> maps:keys(V)
+                end
+            end,
+            Used = xa_be_wasm_used_colors(Nbrs, M, #{}),
+            C = xa_be_wasm_first_free_color(Base, Used),
+            K1 = case (C >= K) of
+                true -> al_wrap((C + 1));
+                false -> K
+            end,
+            xa_be_wasm_color_loop(al_cdr(Names), Adj, al_put(M, U, C), Base, K1)
+        end
+    end.
+
+%% Build map `slot-idx -> owner-val-name` for all variables in safepoint `xs`.
+xa_be_wasm_ssync_owners(Xs, Slots, M) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> M;
+        false ->
+            Sl = maps:get(al_car(Xs), Slots, nil),
+            xa_be_wasm_ssync_owners(
+                al_cdr(Xs),
+                Slots,
+                case (Sl =:= nil orelse Sl =:= []) of
+                    true -> M;
+                    false -> al_put(M, Sl, al_car(Xs))
+                end
+            )
+    end.
+
+%% Drop any variable `u` in `ks` whose shadow slot is overwritten by a different variable in `owners`.
+xa_be_wasm_ssync_kill_clob(Ks, S, Slots, Owners) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> S;
+        false ->
+            U = al_car(Ks),
+            Sl = maps:get(U, Slots, nil),
+            Ow = case (Sl =:= nil orelse Sl =:= []) of
+                true -> nil;
+                false -> maps:get(Sl, Owners, nil)
+            end,
+            xa_be_wasm_ssync_kill_clob(
+                al_cdr(Ks),
+                case ((not (Ow =:= nil orelse Ow =:= [])) andalso (not (Ow =:= U))) of
+                    true -> maps:remove(U, S);
+                    false -> S
+                end,
+                Slots,
+                Owners
+            )
+    end.
+
+%% CLI self-test (`--call xa-be-wasm-slot-compact-selftest-cli`) verifying shadow-slot interference coloring,
+%% same-slot `ssync` invalidation, `--wasm-stack-size` bounds, and XIF1 `raw-f64-v2`/`raw-mv` `abi-entry` parity.
+% !caps: !io
+xa_be_wasm_slot_compact_selftest_cli() ->
+    SeqAc = begin
+        _Th1 = #{},
+        _Th2 = xa_be_wasm_mput(1, ["v0"], _Th1),
+        _Th3 = xa_be_wasm_mput(2, ["v1"], _Th2),
+        _Th4 = xa_be_wasm_mput(3, ["v2"], _Th3),
+        _Th5 = xa_be_wasm_mput(4, ["v3"], _Th4),
+        _Th6 = xa_be_wasm_mput(5, ["v4"], _Th5),
+        _Th7 = xa_be_wasm_mput(6, ["v5"], _Th6),
+        _Th8 = xa_be_wasm_mput(7, ["v6"], _Th7),
+        _Th9 = xa_be_wasm_mput(8, ["v7"], _Th8),
+        _Th10 = xa_be_wasm_mput(9, ["v8"], _Th9),
+        xa_be_wasm_mput(10, ["v9"], _Th10)
+    end,
+    RSeq = xa_be_wasm_assign_slots(maps:keys(SeqAc), SeqAc, #{}, 0),
+    SimAc = al_put(al_put(#{}, 1, ["a", "b", "c", "d"]), 2, ["b", "e"]),
+    RSim = xa_be_wasm_assign_slots(maps:keys(SimAc), SimAc, #{}, 0),
+    SlSim = al_car(RSim),
+    SlSh = al_put(al_put(al_put(#{}, "v0", 0), "v1", 0), "v2", 1),
+    SInit = al_put(al_put(#{}, "v0", true), "v2", true),
+    AcSp = al_put(#{}, 5, ["v1"]),
+    FakeCall = xa_air_mk_inst(nil, "call.rt", [['imm-sym', "rt_b_cons"]], nil, nil, nil),
+    FakeAlloc = xa_air_mk_inst(nil, "l.alloc", [['imm-i', 16]], nil, nil, nil),
+    SAfterCall = xa_be_wasm_ssync_step(FakeCall, 5, SInit, AcSp, SlSh),
+    SAfterAlloc = xa_be_wasm_ssync_step(FakeAlloc, 5, SInit, AcSp, SlSh),
+    Hi512 = xa_be_wasm_shadow_hi(al_put(#{}, "wo", al_put(#{}, "stack-kib", 512))),
+    Hi2048 = xa_be_wasm_shadow_hi(al_put(#{}, "wo", al_put(#{}, "stack-kib", 2048))),
+    Obj = "0000000000000000000000000000000000000000000000000000000000000000",
+    EV2 = xa_xif_abi_entry_mk(
+        "k10",
+        "m1",
+        "raw-f64-v2",
+        [f64, f64, f64, f64, f64, f64, f64, f64, f64, f64],
+        [f64],
+        nil,
+        "x86_64-linux",
+        "o2",
+        Obj
+    ),
+    EMv = xa_xif_abi_entry_mk(
+        "pair2",
+        "m1",
+        "raw-mv",
+        [i64, i64],
+        [i64, i64],
+        nil,
+        "aarch64-linux",
+        "o2",
+        Obj
+    ),
+    EBad = xa_xif_abi_entry_mk("badk", "m1", "bogus-abi", [val], [val], nil, "x86_64-linux", "o2", Obj),
+    EBadMv = xa_xif_abi_entry_mk("badmv", "m1", "raw-mv", [i64], [i64], nil, "aarch64-linux", "o2", Obj),
+    EBadV2 = xa_xif_abi_entry_mk("badv2", "m1", "raw-f64-v2", [val, val], [val], nil, "x86_64-linux", "o2", Obj),
+    Ok = case (al_cdr(RSeq) =:= 1) of
+        true ->
+            case (al_cdr(RSim) =:= 4) of
+                true ->
+                    case (not (maps:get("a", SlSim, nil) =:= maps:get("b", SlSim, nil))) of
+                        true ->
+                            case (not (maps:get("b", SlSim, nil) =:= maps:get("e", SlSim, nil))) of
+                                true ->
+                                    case al_null(maps:get("v0", SAfterCall, nil)) of
+                                        true ->
+                                            case (not al_null(maps:get("v1", SAfterCall, nil))) of
+                                                true ->
+                                                    case (not al_null(maps:get("v2", SAfterCall, nil))) of
+                                                        true ->
+                                                            case al_null(maps:get("v0", SAfterAlloc, nil)) of
+                                                                true ->
+                                                                    case al_null(maps:get("v1", SAfterAlloc, nil)) of
+                                                                        true ->
+                                                                            case (not al_null(maps:get("v2", SAfterAlloc, nil))) of
+                                                                                true ->
+                                                                                    case (Hi512 =:= al_wrap((xa_be_wasm_shadow_lo() + al_wrap((512 * 1024))))) of
+                                                                                        true ->
+                                                                                            case (Hi2048 =:= al_wrap((xa_be_wasm_shadow_lo() + al_wrap((2048 * 1024))))) of
+                                                                                                true ->
+                                                                                                    case al_truthy(xa_xif_abi_entry_valid_p(EV2)) of
+                                                                                                        true ->
+                                                                                                            case al_truthy(xa_xif_abi_entry_valid_p(EMv)) of
+                                                                                                                true ->
+                                                                                                                    ((not al_truthy(xa_xif_abi_entry_valid_p(EBad))) andalso
+                                                                                                                        (not al_truthy(xa_xif_abi_entry_valid_p(EBadMv))) andalso
+                                                                                                                        (not al_truthy(xa_xif_abi_entry_valid_p(EBadV2))));
+                                                                                                                false -> nil
+                                                                                                            end;
+                                                                                                        false -> nil
+                                                                                                    end;
+                                                                                                false -> nil
+                                                                                            end;
+                                                                                        false -> nil
+                                                                                    end;
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end,
+    case al_truthy(Ok) of
+        true ->
+            print("[PASS] Wasm32 slot compaction (10->1, 4->4), ssync kill, stack-kib & XIF1 raw-f64-v2/raw-mv"),
+            0;
+        false ->
+            print("[FAIL] xa-be-wasm-slot-compact-selftest-cli failed"),
             1
     end.
 

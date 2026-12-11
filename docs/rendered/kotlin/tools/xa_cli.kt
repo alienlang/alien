@@ -898,7 +898,8 @@ fun xacAcrConflictErr(opts: XacOpts): Any? {
         opts["fast"] != null -> {
             return Pair("compile", "--acr cannot be combined with --fast")
         }
-        ((opts["xao-cache"] != null || opts["auto-xao"] != null) && xacA64TargetP(opts) != null) -> {
+        ((opts["xao-cache"] != null || opts["auto-xao"] != null) &&
+            !(xacXaoLinkTarget(opts) == "x86_64-linux")) -> {
             return Pair("compile", "--acr with --xao-cache or --auto-xao is currently supported for x86-64-linux only")
         }
         ((opts["xao-cache"] != null || opts["auto-xao"] != null) && opts["acr-rt-qos"] != null) -> {
@@ -1100,6 +1101,9 @@ private fun xacFirstWasmFlag(opts: XacOpts): Any? {
         opts["wasm-max-pages"] != null -> {
             return "--wasm-max-pages"
         }
+        opts["wasm-stack-size"] != null -> {
+            return "--wasm-stack-size"
+        }
         else -> {
             return null
         }
@@ -1283,7 +1287,9 @@ fun xacMtConflictErr(opts: XacOpts): Any? {
         (opts["assemble"] != null && !xacHasActionAfterAssemble(opts) && mtFlag != null) -> {
             return Pair("cli", mtFlag + " cannot be combined with --assemble")
         }
-        (!(xacElfExeTargetP(opts) != null) && opts["bin"] != null) -> {
+        (!(xacElfExeTargetP(opts) != null) &&
+            opts["bin"] != null &&
+            !((opts["xao-cache"] != null || opts["auto-xao"] != null) && xacXaoTargetP(opts) != null)) -> {
             return Pair("compile", "--out-elf is not supported on " + tgt + " (" + xacObjOnlyHint(opts) + ")")
         }
         (wasm != null && xacLinkMode(opts) != null) -> {
@@ -1356,12 +1362,18 @@ fun xacMtConflictErr(opts: XacOpts): Any? {
             return Pair("cli", "--run cannot be combined with --out-obj, --lib, --link-shared, or --link-staticlib")
         }
         ((opts["xao-cache"] != null || opts["auto-xao"] != null) &&
-            (xacObjModeP(opts) != null || !(xacElfExeTargetP(opts) != null))) -> {
-            return Pair("compile", "--xao-cache/--auto-xao only supports Linux ELF builds (not --out-obj, --link-*, or Apple/Android/Windows/wasm32 targets)")
+            (xacObjModeP(opts) != null || !(xacXaoTargetP(opts) != null))) -> {
+            return Pair("compile", "--xao-cache/--auto-xao supports Linux ELF64, Apple Silicon (darwin/ios/ios-sim), and Windows x64 COFF targets (without --out-obj/--link-*/--lib)")
+        }
+        ((opts["xao-cache"] != null || opts["auto-xao"] != null) &&
+            !(xacElfExeTargetP(opts) != null) &&
+            opts["gc-size"] != null) -> {
+            return Pair("compile", "--gc-size cannot be combined with --xao-cache/--auto-xao on Apple Silicon or Windows targets")
         }
         (!(xacElfExeTargetP(opts) != null) &&
             ncFlag == null &&
             !(xacObjModeP(opts) != null) &&
+            !((opts["xao-cache"] != null || opts["auto-xao"] != null) && xacXaoTargetP(opts) != null) &&
             (opts["file"] != null || opts["manifest"] != null)) -> {
             return Pair("compile", "--out-elf is not supported on " + tgt + " (" + xacObjOnlyHint(opts) + ")")
         }
