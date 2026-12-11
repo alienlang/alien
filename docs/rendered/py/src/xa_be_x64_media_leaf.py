@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 45 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 47 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
@@ -569,20 +569,78 @@ def xa_r4x_macc_load_avx(acc):
     )
     return xa_asm(xa_r4x_vxmm_mem(aa, None, 2, 4, 64), label(18))
 
+# Emit one contiguous stride-1 lane accumulation for `rt_r4_macc_u8_hw` AVX2 fast path (16 u8s from [preg] * cymm).
+# local
+def xa_r4x_macc_st1_lane(acc, preg, cymm):
+    a0 = xa_asm(xa_r4x_vxmm_mem(acc, None, 2, preg, 0), add_ri(preg, 16))
+    a1 = xa_r4x_vex(xa_r4x_vex(xa_r4x_vex(a0, 2, 0, 1, 0, 49, 3, 2, -1), 2, 0, 1, 3, 64, 3, cymm, -1), 1, 0, 1, 0, 254, 0, 3, -1)
+    return xa_r4x_vex(xa_r4x_vex(xa_r4x_vex(xa_r4x_vex(a1, 1, 0, 0, 4, 115, 3, 2, 8), 2, 0, 1, 0, 49, 4, 4, -1), 2, 0, 1, 4, 64, 4, cymm, -1), 1, 0, 1, 1, 254, 1, 4, -1)
+
+# Emit register-resident all-stride-1 AVX2 fast path for `rt_r4_macc_u8_hw` (nl in 2..4, zero stack/branch loop).
+# Guards ptrs[2..3]/spec[32..40] loads behind nl>=3 and nl==4 so callers need only provide active lane slots.
+# local
+def xa_r4x_macc_avx_st1(acc):
+    a0 = xa_asm(
+        acc,
+        mov_rm(3, 2, 0),
+        cmp_ri(3, 2),
+        jcc("b", 34),
+        cmp_ri(3, 4),
+        jcc("a", 34),
+        mov_rm(0, 2, 48),
+        cmp_ri(0, 1),
+        jcc("ne", 34),
+        mov_rm(0, 2, 56),
+        cmp_ri(0, 1),
+        jcc("ne", 34),
+        cmp_ri(3, 3),
+        jcc("b", 35),
+        mov_rm(0, 2, 64),
+        cmp_ri(0, 1),
+        jcc("ne", 34),
+        cmp_ri(3, 4),
+        jcc("b", 35),
+        mov_rm(0, 2, 72),
+        cmp_ri(0, 1),
+        jcc("ne", 34),
+        label(35),
+        mov_rm(8, 6, 0),
+        mov_rm(9, 6, 8)
+    )
+    a1 = xa_r4x_vex(xa_r4x_vmovq_xr(xa_asm(a0, mov_rm(0, 2, 16)), 11, 0), 2, 0, 1, 0, 88, 11, 11, -1)
+    a2 = xa_r4x_vex(xa_r4x_vmovq_xr(xa_asm(a1, mov_rm(0, 2, 24)), 12, 0), 2, 0, 1, 0, 88, 12, 12, -1)
+    a3 = xa_r4x_vex(xa_r4x_vmovq_xr(xa_asm(a2, cmp_ri(3, 3), jcc("b", 31), mov_rm(10, 6, 16), mov_rm(0, 2, 32)), 13, 0), 2, 0, 1, 0, 88, 13, 13, -1)
+    a4 = xa_r4x_vex(xa_r4x_vmovq_xr(xa_asm(a3, cmp_ri(3, 4), jcc("b", 31), mov_rm(11, 6, 24), mov_rm(0, 2, 40)), 14, 0), 2, 0, 1, 0, 88, 14, 14, -1)
+    a5 = xa_r4x_vex(xa_r4x_vex(xa_asm(a4, label(31)), 1, 0, 1, 0, 111, 0, 9, -1), 1, 0, 1, 0, 111, 1, 9, -1)
+    a6 = xa_r4x_macc_st1_lane(xa_r4x_macc_st1_lane(a5, 8, 11), 9, 12)
+    a7 = xa_r4x_macc_st1_lane(xa_asm(a6, cmp_ri(3, 2), jcc("e", 33)), 10, 13)
+    a8 = xa_r4x_macc_st1_lane(xa_asm(a7, cmp_ri(3, 3), jcc("e", 33)), 11, 14)
+    a9 = xa_r4x_vex(xa_r4x_vex(xa_r4x_vex(xa_r4x_vex(xa_r4x_vex(xa_r4x_vex(xa_asm(a8, label(33)), 1, 0, 1, 0, 226, 0, 10, -1), 1, 0, 1, 1, 226, 1, 10, -1), 1, 0, 1, 0, 107, 0, 1, -1), 3, 1, 1, 0, 0, 0, 0, 216), 1, 0, 1, 0, 103, 0, 0, -1), 3, 1, 1, 0, 0, 0, 0, 216)
+    return xa_asm(
+        xa_r4x_vxmm_mem(a9, True, 0, 7, 0),
+        add_ri(7, 16),
+        sub_ri(1, 16),
+        jcc("ne", 31),
+        vzeroupper(),
+        jmp(29),
+        label(34)
+    )
+
 # Emit `rt_r4_macc_u8_hw(rdi=dst, rsi=ptrs, rdx=spec, rcx=cnt16, r8=mode) -> rax=0`.
-# AVX2 (mode==2): unified 32-bit `vpmulld` handling all |c_k| <= 65535 at 16 B/iter.
+# AVX2 (mode==2): unified 32-bit `vpmulld` handling all |c_k| <= 65535 at 16 B/iter (plus stride-1 fast path).
 # SSSE3 (mode==1): narrow |c_k| <= 32767 via 16-bit `pmaddwd` at 8 B/iter (looped 2x = 16 B/iter).
 # local
 def xa_r4x_macc_avx_body(acc):
-    a0 = xa_r4x_st32s(xa_r4x_st32s(xa_r4x_st32s(acc, 0, 0, [100925952, 235670024, -2139062144, -2139062144]), 0, 16, [33685504, 101057540, 168429576, 235801612]), 0, 32, [201851904, -2139062144, -2139062144, -2139062144])
-    a1 = xa_r4x_vxmm_mem(xa_r4x_vxmm_mem(xa_r4x_vxmm_mem(a0, None, 6, 4, 0), None, 7, 4, 16), None, 8, 4, 32)
     a3 = xa_r4x_vmovq_xr(xa_asm(
-        xa_r4x_vex(xa_r4x_vmovq_xr(xa_asm(a1, mov_rm(0, 2, 80)), 9, 0), 2, 0, 1, 0, 88, 9, 9, -1),
+        xa_r4x_vex(xa_r4x_vmovq_xr(xa_asm(acc, mov_rm(0, 2, 80)), 9, 0), 2, 0, 1, 0, 88, 9, 9, -1),
         mov_rm(0, 2, 88)
     ), 10, 0)
+    as_ = xa_r4x_macc_avx_st1(a3)
+    a0 = xa_r4x_st32s(xa_r4x_st32s(xa_r4x_st32s(as_, 0, 0, [100925952, 235670024, -2139062144, -2139062144]), 0, 16, [33685504, 101057540, 168429576, 235801612]), 0, 32, [201851904, -2139062144, -2139062144, -2139062144])
+    a1 = xa_r4x_vxmm_mem(xa_r4x_vxmm_mem(xa_r4x_vxmm_mem(a0, None, 6, 4, 0), None, 7, 4, 16), None, 8, 4, 32)
     a4 = xa_asm(
         xa_r4x_vex(xa_r4x_vex(xa_asm(
-            a3,
+            a1,
             mov_rm(0, 6, 0),
             mov_mr(4, 80, 0),
             mov_rm(0, 6, 8),
