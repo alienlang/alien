@@ -360,12 +360,14 @@
            cap-active cap-owner cap-gen target-gen cap-boot (inputdstate-boot-id st)
            (if (inputdstate-lock-bootstrap st) 1 0) (if (fx= (inputattach-cls att) (INPUT-CLASS-KBD)) 1 0))))
 
-  ;; Refill att's token bucket up to now-us (preserving sub-millisecond remainder) and consume 1 token.
+  ;; Refill att's token bucket up to now-us (overflow-safe, preserving sub-ms remainder) and consume 1 token.
   (def- consume-bucket ((att InputAttach) (now-us i64)) -> (pair InputAttach bool)
-    (let* ((last-us (inputattach-last-refill-us att))
+    (let* ((last-us (inputattach-last-refill-us att)) (toks (inputattach-tokens att))
+           (mx (inputattach-max-tokens att)) (rate (inputattach-refill-per-ms att))
            (elapsed-ms (if (fx> now-us last-us) (fx/ (fx- now-us last-us) 1000) 0))
-           (added (fx* elapsed-ms (inputattach-refill-per-ms att)))
-           (cur (min2 (inputattach-max-tokens att) (fx+ (inputattach-tokens att) added)))
+           (need (if (fx> mx toks) (fx- mx toks) 0))
+           (cur (cond ((fx<= need 0) mx) ((fx<= rate 0) toks)
+                      ((fx> elapsed-ms (fx/ need rate)) mx) (t (fx+ toks (fx* elapsed-ms rate)))))
            (ref-t (if (fx> elapsed-ms 0) (fx+ last-us (fx* elapsed-ms 1000)) last-us)))
       (if (fx>= cur 1)
         (cons (inputattach-with-last-refill-us (inputattach-with-tokens att (fx- cur 1)) ref-t) t)
@@ -421,6 +423,7 @@
     (let ((att0 (get-att st (inputreport-attachment rep))))
       (if (or (not (fx= (inputattach-id att0) (inputreport-attachment rep))) (not (inputattach-alive att0))
               (not (fx= (inputreport-attach-epoch rep) (inputattach-attach-epoch att0)))
+              (fx< (inputreport-t-lo-us rep) 0) (fx< (inputreport-t-hi-us rep) (inputreport-t-lo-us rep))
               (fx< (inputreport-t-lo-us rep) (inputattach-cut-us att0)))
         (make-inputdres st nil "ERR_STALE" nil)
         (let ((fl (flush-and-fit st (if (and (inputreport-full-baseline rep) (inputattach-pending-cut att0)) 2 1))))
