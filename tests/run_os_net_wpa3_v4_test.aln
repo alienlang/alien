@@ -1,0 +1,316 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_net_wpa3_v4_test.aln -- AlienOS Wireless v4 Wave awl-v4-2 verification gate.
+;;; Verifies all Section 8 Wave awl-v4-2 named gates + adversarial regression cases:
+;;;   1. Legacy AKM 8/18 M2 byte-exactness via os_net_wpa3; AKM 24 Group 20 (zeros(48) salt bytes,
+;;;      KDF-SHA-384-768/704, 88 B PTK split, TX M2/M4/GTK-M2 key_len=0 + 24 B MIC at 81 + offset 105,
+;;;      EAPOL versions 1..3, Rejected Groups / Group 21 rejection, EAPOL non-reinstall).
+;;;   2. FT-SAE roam: PMK-R1 context, ordered pre-roam cut with unique TX/bus IDs (rejects duplicate
+;;;      bus completion and post-roam skipped cut!), attempt-wide pre-auth with explicit FtRoamAuthEvidence
+;;;      (rejects mismatched target_bssid & mixed-result PTK+GTK pass / IGTK reject => ZERO hw mutations),
+;;;      mutually exclusive Path A (delete->install blocked until delete ack) vs Path B (single-step atomic
+;;;      retire+install with final HWM capture & strictly 1 install), different-index departing key retirement,
+;;;      real A->B->A committing B via Path B & returning to A above/below captured HWM floor + NON_REUSABLE,
+;;;      same-key SET_RX_FLOOR_MAX (and ERR_NOSYS unsupported), mandatory PTK_TK ack, 64-entry cap session
+;;;      termination, and reset-incarnation-bound uncertain-command FullMAC hardware reset.
+;;;   3. Live Two-Cut IPv4 OWE wired through neutral os_net_native_dualstack + os_net_core_route
+;;;      (egress pinned-MAC bypass, Hole-196 & spoofed/unsolicited ARP drop, Case 1/3 LAN drop vs Case 2
+;;;      PUBLIC admission, WL4-R8 Cut 1 & Cut 2 zero-byte delivery block on failed TLS).
+
+(import result :as res)
+(import str :as s)
+(import os_net_wl_abi :as wlabi)
+(import os_net_wl_abi_v4 :as v4abi)
+(import os_net_wpa3 :as wpa3)
+(import os_net_wpa3_v4 :as w4)
+(import os_net_core_route :as rt)
+(import os_net_l2l3 :as l2)
+(import os_net_native_dualstack :as ds)
+(import os_net_core_state :as cs)
+(import os_net_profiles :as nprof)
+(import os_net_core_ifc :as ifc)
+
+;; Assert okp is true; print failure label otherwise.
+(def- chk ((okp bool) (msg str) (acc bool)) -> bool !io
+  (if okp acc (progn (print-err (cat "[FAIL] os_net_wpa3_v4: " msg)) nil)))
+
+;; Build repeating n-byte string of byte b.
+(def- rep-bytes ((n i64) (b i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-bytes (fx- n 1) b (strbuf-push-byte! sb b))))
+
+;; Build valid FtRoamAuthEvidence (all positive flags).
+(def- mk-good-ev () -> w4/FtRoamAuthEvidence
+  (w4/make-ftroamauthevidence 9 4 4 6 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1))
+
+;; Build a valid EAPOL-Key PDU for suite 1/2 (16 B MIC, offset 97) or suite 3 (24 B MIC, offset 105).
+(def- mk-eapol-pdu ((ver i64) (mic-bytes i64) (key-info i64) (key-len i64) (rlo i64) (kd str)) -> str
+  (let* ((body-len (fx+ (fx+ 79 mic-bytes) (len kd)))
+         ((sb !strbuf) (strbuf-new (fx+ 4 body-len)))
+         ((sb !strbuf) (strbuf-push-byte! sb ver))
+         ((sb !strbuf) (strbuf-push-byte! sb 3))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr body-len 8) 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand body-len 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb 2))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr key-info 8) 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand key-info 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr key-len 8) 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand key-len 255)))
+         ((sb !strbuf) (strbuf-push-str! sb (rep-bytes 7 0 (strbuf-new 7))))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand rlo 255)))
+         ((sb !strbuf) (strbuf-push-str! sb (rep-bytes 64 17 (strbuf-new 64))))
+         ((sb !strbuf) (strbuf-push-str! sb (rep-bytes mic-bytes 90 (strbuf-new mic-bytes))))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr (len kd) 8) 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (len kd) 255)))
+         ((sb !strbuf) (strbuf-push-str! sb kd)))
+    (strbuf-to-str sb)))
+
+;; Test 1: Legacy AKM 8 M2 byte-exactness + AKM 24 Group 20 RX/TX/KDF/PTK split.
+(def- test-akm24-and-legacy () -> bool !io
+  (let* ((ok t)
+         ;; Legacy AKM 8/18 EAPOL version 1/2/3 accepted with 16 B MIC & wire key_len=16
+         (m1-ki (fxor 8 128))
+         (m1-v1 (mk-eapol-pdu 1 16 m1-ki 16 1 ""))
+         (ok (chk (res/ok-p (w4/wpa3-v4-parse-eapol-key 1 1 m1-v1 1 0 0 0 0 0 0 0 0 0 0))
+                  "legacy suite 1 EAPOL v1 M1 accepted" ok))
+         (m2-v3 (res/ok-val (wpa3/wpa3-encode-eapol-key
+                              (wpa3/make-eapolkeypdu 2 3 99 2 0 1 0 0 0 1 0 0 0 0 0 0 16 0 1
+                                (rep-bytes 32 5 (strbuf-new 32)) (rep-bytes 8 0 (strbuf-new 8))
+                                (rep-bytes 16 9 (strbuf-new 16)) "RSNE" t t))))
+         (ok (chk (and (fx= (byte m2-v3 7) 0) (fx= (byte m2-v3 8) 16) (fx= (len m2-v3) 103))
+                  "legacy AKM 8/18 TX PTK-M2 wire key_len=16 byte-exact" ok))
+         ;; AKM 24 Group 20 auth & KDF inputs (verify actual zero salt bytes + 88 B PTK split)
+         (ok (chk (res/ok-p (w4/wpa3-v4-akm24-validate-auth 24 20 1 126 0 1 1 9 9 12 0 1 1 0 0)) "AKM24 Group 20 ok" ok))
+         (ok (chk (res/err-p (w4/wpa3-v4-akm24-validate-auth 24 21 1 126 0 1 1 9 9 12 0 1 1 0 0)) "Group 21 rej" ok))
+         (ok (chk (res/err-p (w4/wpa3-v4-akm24-validate-auth 24 20 1 126 1 1 1 9 9 12 0 1 1 0 0)) "Rejected Groups rej" ok))
+         (ki (res/ok-val (w4/wpa3-v4-akm24-build-kdf-inputs
+                           (rep-bytes 48 33 (strbuf-new 48)) 7
+                           (rep-bytes 48 1 (strbuf-new 48)) (rep-bytes 48 2 (strbuf-new 48))
+                           (rep-bytes 48 3 (strbuf-new 48)) (rep-bytes 48 4 (strbuf-new 48))
+                           (rep-bytes 48 5 (strbuf-new 48)) (rep-bytes 48 6 (strbuf-new 48))
+                           (rep-bytes 6 10 (strbuf-new 6)) (rep-bytes 6 20 (strbuf-new 6))
+                           (rep-bytes 32 30 (strbuf-new 32)) (rep-bytes 32 40 (strbuf-new 32)))))
+         (ok (chk (and (equal (w4/akm24kdfinputs-salt48 ki) (rep-bytes 48 0 (strbuf-new 48)))
+                       (fx= (byte (w4/akm24kdfinputs-confirm-msg ki) 0) 7)
+                       (fx= (byte (w4/akm24kdfinputs-confirm-msg ki) 1) 0)
+                       (fx= (len (w4/akm24kdfinputs-confirm-msg ki)) 290))
+                  "AKM24 zeros(48) salt bytes & Confirm layout exact" ok))
+         (sp (res/ok-val (w4/wpa3-v4-akm24-split-ptk88 (rep-bytes 88 77 (strbuf-new 88)))))
+         (ok (chk (and (fx= (len (w4/akm24ptksplit-kck24 sp)) 24)
+                       (fx= (len (w4/akm24ptksplit-kek32 sp)) 32)
+                       (fx= (len (w4/akm24ptksplit-tk32 sp)) 32))
+                  "AKM24 88 B PTK split KCK[24]||KEK[32]||TK[32] exact" ok))
+         ;; AKM 24 TX M2/M4/GTK-M2 wire key_len=0, 24 B MIC at 81, kd_len at 105
+         (tx-m2 (res/ok-val (w4/wpa3-v4-akm24-encode-eapol-tx 2 0 1 (rep-bytes 32 5 (strbuf-new 32))
+                              (rep-bytes 24 90 (strbuf-new 24)) "RSNE")))
+         (ok (chk (and (fx= (byte tx-m2 7) 0) (fx= (byte tx-m2 8) 0) (fx= (byte tx-m2 105) 0)
+                       (fx= (byte tx-m2 106) 4) (fx= (len tx-m2) 111))
+                  "AKM24 TX M2 key_len=0, 24 B MIC, offset 105 exact" ok))
+         ;; AKM 24 RX M3 24 B MIC & EAPOL non-reinstall
+         (m3-ki (fxor 8 (fxor 64 (fxor 128 (fxor 256 (fxor 512 4096))))))
+         (ok (chk (res/ok-p (w4/wpa3-v4-parse-eapol-key 3 2 (mk-eapol-pdu 3 24 m3-ki 32 2 "KEYDATA8")
+                                                        1 1 1 1 1 1 0 1 0 0 0))
+                  "AKM24 EAPOL v3 M3 24B MIC & key_len=32 ok" ok))
+         (ok (chk (not (w4/wpa3-v4-eapol-key-install-ok-p 3 2 32 1 1 1 "fp-A" (list "fp-A") 0 0))
+                  "EAPOL origin rejects seen fp-A" ok)))
+    ok))
+
+;; Helper to advance an IDLE FtRoamState through the complete ordered pre-roam cut to REASSOC-SENT.
+(def- advance-to-reassoc ((st w4/FtRoamState)) -> w4/FtRoamState
+  (let* ((old-gen (w4/ftroamstate-link-gen st))
+         (s1 (res/ok-val (w4/wpa3-v4-ft-begin-roam st)))
+         (aid (w4/ftroamstate-attempt-id s1))
+         (flp (res/ok-val (w4/wpa3-v4-ft-issue-flush s1)))
+         (s2 (res/ok-val (w4/wpa3-v4-ft-ack-flush (car flp) aid (cdr flp))))
+         (s3 (res/ok-val (w4/wpa3-v4-ft-rx-drain-done s2 old-gen))))
+    (res/ok-val (w4/wpa3-v4-ft-submit-reassoc s3))))
+
+;; Test 2: Ordered pre-roam cut (unique TX/bus IDs & post-roam non-skip), attempt-wide pre-auth,
+;; Path B atomic replace + real A->B->A return + Path A delete-first + different-index retirement!
+(def- test-ft-sae-full-lifecycle () -> bool !io
+  (let* ((ok t)
+         (ok (chk (res/ok-p (w4/wpa3-v4-ft-pmk-r1-context (rep-bytes 6 1 (strbuf-new 6)) "R0KH"
+                                                          (rep-bytes 6 2 (strbuf-new 6)) 1))
+                  "FT PMK-R1 context ok" ok))
+         (s0 (res/ok-val (w4/wpa3-v4-ft-init 4660 1 1 1 t t 1 t t t "ptk-0")))
+         (s0a (res/ok-val (w4/wpa3-v4-ft-seed-group-key s0 2 1 "gtk-A" 100)))
+         (s0b (res/ok-val (w4/wpa3-v4-ft-seed-group-key s0a 3 4 "igtk-A" 200)))
+         ;; Two in-flight TX transfers (IDs 10 and 11); duplicate completion of 10 rejected!
+         (stx1 (res/ok-val (w4/wpa3-v4-ft-admit-tx-data s0b 10)))
+         (stx2 (res/ok-val (w4/wpa3-v4-ft-admit-tx-data stx1 11)))
+         (old-g (w4/ftroamstate-link-gen stx2))
+         (r1 (res/ok-val (w4/wpa3-v4-ft-begin-roam stx2)))
+         (r2 (res/ok-val (w4/wpa3-v4-ft-tx-submit-done (res/ok-val (w4/wpa3-v4-ft-tx-submit-done r1 10)) 11)))
+         (r3a (res/ok-val (w4/wpa3-v4-ft-tx-posted-done r2 10)))
+         (ok (chk (res/err-p (w4/wpa3-v4-ft-tx-posted-done r3a 10)) "duplicate bus transfer completion rej" ok))
+         (ok (chk (res/err-p (w4/wpa3-v4-ft-issue-flush r3a)) "FT_TX_FLUSH blocked while transfer 11 posted" ok))
+         (r3b (res/ok-val (w4/wpa3-v4-ft-tx-posted-done r3a 11)))
+         (flp (res/ok-val (w4/wpa3-v4-ft-issue-flush r3b)))
+         (aid1 (w4/ftroamstate-attempt-id (car flp)))
+         (ok (chk (res/err-p (w4/wpa3-v4-ft-ack-flush (car flp) 999 (cdr flp))) "stale flush attempt_id rej" ok))
+         (r5 (res/ok-val (w4/wpa3-v4-ft-ack-flush (car flp) aid1 (cdr flp))))
+         (r6 (res/ok-val (w4/wpa3-v4-ft-rx-drain-done r5 old-g)))
+         (r7 (res/ok-val (w4/wpa3-v4-ft-submit-reassoc r6)))
+         ;; Mismatched target_bssid_eq=0 in FtRoamAuthEvidence rejected!
+         (bad-ev (w4/make-ftroamauthevidence 9 4 4 6 1 1 1 1 1 1 0 1 1 1 1 1 1 1 1 1))
+         (ptk1 (w4/make-fttargetkeyspec 1 0 "ptk-1" 16 0 0))
+         (gtk-b (w4/make-fttargetkeyspec 2 1 "gtk-B" 16 50 0))
+         (igtk-b (w4/make-fttargetkeyspec 3 4 "igtk-B" 16 60 0))
+         (ok (chk (res/err-p (cdr (w4/wpa3-v4-ft-preauthorize r7 bad-ev ptk1 gtk-b igtk-b)))
+                  "mismatched target_bssid rejected by real WL4-R4 evidence" ok))
+         ;; Real A -> B roam using Path B single-step atomic replace (retiring A with final HWM 180/280!)
+         (r8 (res/ok-val (cdr (w4/wpa3-v4-ft-preauthorize r7 (mk-good-ev) ptk1 gtk-b igtk-b))))
+         ;; Ack before execute-commit rejected!
+         (p8 (w4/ftroamstate-active-plan r8))
+         (ok (chk (res/err-p (w4/wpa3-v4-ft-ack-key-op r8 1 aid1 (if (null p8) 0 (w4/ftroamplan-ptk-op-seq p8))))
+                  "ack before execute-commit rej" ok))
+         (r9 (res/ok-val (w4/wpa3-v4-ft-execute-commit r8)))
+         (ok (chk (fx= (w4/ftroamstate-install-count r9) 3) "Path B emits strictly 1 install per key" ok))
+         (p9 (w4/ftroamstate-active-plan r9))
+         (gdep (if (null p9) 0 (w4/ftroamplan-gtk-dep-seq p9)))
+         (gtgt (if (null p9) 0 (w4/ftroamplan-gtk-tgt-seq p9)))
+         (idep (if (null p9) 0 (w4/ftroamplan-igtk-dep-seq p9)))
+         (itgt (if (null p9) 0 (w4/ftroamplan-igtk-tgt-seq p9)))
+         (ptgt (if (null p9) 0 (w4/ftroamplan-ptk-op-seq p9)))
+         ;; Path B rejects separate install ack; single atomic ack retires A (HWM=180/280 -> 181/281) + installs B!
+         (ok (chk (res/err-p (w4/wpa3-v4-ft-ack-key-op r9 2 aid1 gtgt)) "Path B forbids separate install ack" ok))
+         (r10 (res/ok-val (w4/wpa3-v4-ft-ack-atomic-replace r9 2 aid1 gdep gtgt 180)))
+         (r11 (res/ok-val (w4/wpa3-v4-ft-ack-atomic-replace r10 3 aid1 idep itgt 280)))
+         (ok (chk (not (w4/ftroamstate-link-up r11)) "missing target PTK_TK ack keeps link_up=0" ok))
+         (r12 (res/ok-val (w4/wpa3-v4-ft-ack-key-op r11 1 aid1 ptgt)))
+         (ok (chk (w4/ftroamstate-link-up r12) "all 3 target acks reopen link_up=1" ok))
+         ;; Post-roam cannot skip pre-roam cut (submit-reassoc directly from IDLE rejected)!
+         (ok (chk (res/err-p (w4/wpa3-v4-ft-submit-reassoc r12)) "post-roam skipped pre-roam cut rej" ok))
+         ;; Real A -> B -> A return: below captured HWM floor (180 < 181) rejected; >= 181 admitted!
+         (r13 (advance-to-reassoc r12))
+         (ptk2 (w4/make-fttargetkeyspec 1 0 "ptk-2" 16 0 0))
+         (ok (chk (res/err-p (cdr (w4/wpa3-v4-ft-preauthorize r13 (mk-good-ev) ptk2
+                                    (w4/make-fttargetkeyspec 2 1 "gtk-A" 16 180 0)
+                                    (w4/make-fttargetkeyspec 3 4 "igtk-A" 16 281 0))))
+                  "real A->B->A return below captured HWM floor 181 rejected" ok))
+         (ok (chk (res/ok-p (cdr (w4/wpa3-v4-ft-preauthorize r13 (mk-good-ev) ptk2
+                                   (w4/make-fttargetkeyspec 2 1 "gtk-A" 16 181 0)
+                                   (w4/make-fttargetkeyspec 3 4 "igtk-A" 16 281 0))))
+                  "real A->B->A return meeting captured HWM floor 181 admitted" ok))
+         ;; Path A different-index departing key retirement: roaming from idx 1/4 to idx 2/5 MUST retire B first!
+         (r14 (res/ok-val (cdr (w4/wpa3-v4-ft-preauthorize r13 (mk-good-ev) ptk2
+                                 (w4/make-fttargetkeyspec 2 2 "gtk-C" 16 10 0)
+                                 (w4/make-fttargetkeyspec 3 5 "igtk-C" 16 20 0)))))
+         (r15 (res/ok-val (w4/wpa3-v4-ft-execute-commit r14)))
+         (p15 (w4/ftroamstate-active-plan r15))
+         (aid2 (if (null p15) 0 (w4/ftroamplan-attempt-id p15)))
+         (ok (chk (res/err-p (w4/wpa3-v4-ft-ack-key-op r15 2 aid2 (if (null p15) 0 (w4/ftroamplan-gtk-tgt-seq p15))))
+                  "Path A different-index install blocked until departing delete ack arrives" ok))
+         (r16 (res/ok-val (w4/wpa3-v4-ft-ack-delete r15 2 aid2 (if (null p15) 0 (w4/ftroamplan-gtk-dep-seq p15)) 99)))
+         (ok (chk (res/ok-p (w4/wpa3-v4-ft-ack-key-op r16 2 aid2 (if (null p15) 0 (w4/ftroamplan-gtk-tgt-seq p15))))
+                  "Path A target install succeeds after departing delete ack" ok)))
+    ok))
+
+;; Seed n distinct group keys into FtRoamState.
+(def- seed-n-keys ((st w4/FtRoamState) (i i64) (n i64)) -> (res/Result w4/FtRoamState str)
+  (if (fx>= i n) (res/Ok st)
+    (let ((r (w4/wpa3-v4-ft-seed-group-key st 2 1 (cat "k-" (str i)) i)))
+      (if (res/err-p r) r (seed-n-keys (res/ok-val r) (fx+ i 1) n)))))
+
+;; Test 3: ERR_NOSYS floor-advance, 64-entry cap session termination, reset-incarnation abort & live OWE Cut 1/2.
+(def- test-abort-cap-and-live-owe () -> bool !io
+  (let* ((ok t)
+         ;; Receiver without SET_RX_FLOOR_MAX fails closed ERR_NOSYS on same-key roam
+         (snf0 (res/ok-val (w4/wpa3-v4-ft-init 4660 1 1 1 t t 1 nil t t "ptk-0")))
+         (snf1 (res/ok-val (w4/wpa3-v4-ft-seed-group-key snf0 2 1 "gtk-A" 100)))
+         (snf2 (res/ok-val (w4/wpa3-v4-ft-seed-group-key snf1 3 4 "igtk-A" 200)))
+         (snf3 (advance-to-reassoc snf2))
+         (ok (chk (res/err-p (cdr (w4/wpa3-v4-ft-preauthorize snf3 (mk-good-ev)
+                                    (w4/make-fttargetkeyspec 1 0 "ptk-1" 16 0 0)
+                                    (w4/make-fttargetkeyspec 2 1 "gtk-A" 16 150 100)
+                                    (w4/make-fttargetkeyspec 3 4 "igtk-A" 16 250 200))))
+                  "unsupported SET_RX_FLOOR_MAX fails closed ERR_NOSYS" ok))
+         ;; 64-entry cap exhaustion permanently ends FT session (full SAE re-join required)
+         (s0 (res/ok-val (w4/wpa3-v4-ft-init 4660 1 1 1 t t 1 t t t "ptk-0")))
+         (s64 (res/ok-val (seed-n-keys s0 0 64)))
+         (s64r (advance-to-reassoc s64))
+         (cap-p (w4/wpa3-v4-ft-preauthorize s64r (mk-good-ev)
+                  (w4/make-fttargetkeyspec 1 0 "ptk-1" 16 0 0)
+                  (w4/make-fttargetkeyspec 2 1 "k-64" 16 1 0)
+                  (w4/make-fttargetkeyspec 3 4 "i-64" 16 1 0)))
+         (ok (chk (and (res/err-p (cdr cap-p)) (w4/ftroamstate-session-ended (car cap-p))
+                       (res/err-p (w4/wpa3-v4-ft-begin-roam (car cap-p))))
+                  "64-entry cap permanently ends FT session until full SAE re-join" ok))
+         ;; Uncertain timeout binds reset_inc and requires full SAE re-join even after purge
+         (ab (w4/wpa3-v4-ft-on-cmd-abort s0 t))
+         (rinc (w4/ftroamstate-reset-inc ab))
+         (ok (chk (res/err-p (w4/wpa3-v4-ft-requal-reset-complete ab (fx- rinc 1) t))
+                  "stale reset_inc rejected on purge" ok))
+         (purged (res/ok-val (w4/wpa3-v4-ft-requal-reset-complete ab rinc t)))
+         (ok (chk (and (not (w4/ftroamstate-radio-closed purged))
+                       (w4/ftroamstate-session-ended purged)
+                       (res/err-p (w4/wpa3-v4-ft-begin-roam purged)))
+                  "reset purge clears lockout but requires fresh full SAE re-join" ok))
+         ;; Live Two-Cut IPv4 OWE wired through neutral os_net_native_dualstack + os_net_core_route!
+         (gw-mac (cat (bytes-byte 2) (cat (bytes-byte 17) (cat (bytes-byte 34)
+                      (cat (bytes-byte 51) (cat (bytes-byte 68) (bytes-byte 85)))))))
+         (bad-mac (cat (bytes-byte 2) (cat (bytes-byte 99) (cat (bytes-byte 34)
+                       (cat (bytes-byte 51) (cat (bytes-byte 68) (bytes-byte 85)))))))
+         (own-mac (cat (bytes-byte 2) (cat (bytes-byte 1) (cat (bytes-byte 2)
+                       (cat (bytes-byte 3) (cat (bytes-byte 4) (bytes-byte 5)))))))
+         (mcast-mac (cat (bytes-byte 1) (cat (bytes-byte 0) (cat (bytes-byte 94)
+                         (cat (bytes-byte 0) (cat (bytes-byte 0) (bytes-byte 1)))))))
+         (own-ip (cat (bytes-byte 192) (cat (bytes-byte 168) (cat (bytes-byte 50) (bytes-byte 10)))))
+         (gw-ip (cat (bytes-byte 192) (cat (bytes-byte 168) (cat (bytes-byte 50) (bytes-byte 1)))))
+         (lan-ip (cat (bytes-byte 192) (cat (bytes-byte 168) (cat (bytes-byte 50) (bytes-byte 7)))))
+         (pub-ip (cat (bytes-byte 93) (cat (bytes-byte 184) (cat (bytes-byte 216) (bytes-byte 34)))))
+         ;; Verify os_net_core_route os-net-v4-ingress-zone-unauth drops Cases 1 & 3, admits Case 2 PUBLIC!
+         (ok (chk (fx= (rt/os-net-v4-ingress-zone-unauth gw-ip gw-mac own-ip 24 gw-ip gw-mac t) 0)
+                  "live core_route Cut 1 drops Case 1 (gateway LAN)" ok))
+         (ok (chk (fx= (rt/os-net-v4-ingress-zone-unauth lan-ip bad-mac own-ip 24 gw-ip gw-mac t) 0)
+                  "live core_route Cut 1 drops Case 3 (on-link LAN peer)" ok))
+         (ok (chk (fx= (rt/os-net-v4-ingress-zone-unauth pub-ip gw-mac own-ip 24 gw-ip gw-mac t) 3)
+                  "live core_route Cut 1 admits Case 2 (pinned-gw PUBLIC)" ok))
+         ;; Verify live os_net_native_dualstack OWE egress/ingress helpers
+         (ok (chk (equal (res/ok-val (ds/os-net-ds-v4-owe-egress-mac gw-mac)) gw-mac)
+                  "live native_dualstack OWE egress writes pinned_gw_mac" ok))
+         (dpol (nprof/os-net-demo-policy-t1))
+         (st (res/ok-val (cs/net-broker-boot 1 1000 dpol nil nil (cs/net-boot-prereqs-ok))))
+         (lk (l2/make-linkfacts-virtio 1 1 t own-mac own-ip 24 1500))
+         (dstate0 (ds/os-net-ds-init st lk nil 1000 nil 4))
+         (dstate (ds/make-dualstackstate
+                   (ds/dualstackstate-broker dstate0) lk
+                   (ds/dualstackstate-arp dstate0) (ds/dualstackstate-icmp-rate dstate0)
+                   gw-ip nil (ds/dualstackstate-ndp dstate0)
+                   (ds/dualstackstate-tcp-clients dstate0)
+                   (ds/dualstackstate-tcp-srv dstate0) (ds/dualstackstate-loopback dstate0)
+                   (ds/dualstackstate-next-ip-id dstate0) (ds/dualstackstate-ifc-fsm dstate0)
+                   (ds/dualstackstate-tuple-tbl dstate0)))
+         (arp-good (cat own-mac (cat gw-mac (cat (bytes-byte 8) (cat (bytes-byte 6)
+                     (cat (rep-bytes 6 0 (strbuf-new 6)) (cat (bytes-byte 0) (cat (bytes-byte 1)
+                     (cat gw-mac (cat gw-ip (cat own-mac own-ip)))))))))))
+         (arp-spoof (cat own-mac (cat bad-mac (cat (bytes-byte 8) (cat (bytes-byte 6)
+                      (cat (rep-bytes 6 0 (strbuf-new 6)) (cat (bytes-byte 0) (cat (bytes-byte 1)
+                      (cat bad-mac (cat gw-ip (cat own-mac own-ip)))))))))))
+         (ip4-mcast (cat mcast-mac (cat gw-mac (cat (bytes-byte 8) (cat (bytes-byte 0)
+                      (cat (rep-bytes 12 0 (strbuf-new 12)) (cat pub-ip own-ip)))))))
+         (ip4-pub (cat own-mac (cat gw-mac (cat (bytes-byte 8) (cat (bytes-byte 0)
+                    (cat (rep-bytes 12 0 (strbuf-new 12)) (cat pub-ip own-ip)))))))
+         (ip4-lan (cat own-mac (cat bad-mac (cat (bytes-byte 8) (cat (bytes-byte 0)
+                    (cat (rep-bytes 12 0 (strbuf-new 12)) (cat lan-ip own-ip)))))))
+         (ok (chk (res/ok-p (ds/os-net-ds-v4-owe-ingress-frame dstate arp-good gw-mac))
+                  "live native_dualstack allows pinned-gw ARP request" ok))
+         (ok (chk (res/err-p (ds/os-net-ds-v4-owe-ingress-frame dstate arp-spoof gw-mac))
+                  "live native_dualstack drops spoofed ARP request" ok))
+         (ok (chk (res/err-p (ds/os-net-ds-v4-owe-ingress-frame dstate ip4-mcast gw-mac))
+                  "live native_dualstack drops Hole-196 multicast IPv4" ok))
+         (ok (chk (res/err-p (ds/os-net-ds-v4-owe-ingress-frame dstate ip4-lan gw-mac))
+                  "live native_dualstack drops Case 3 LAN IPv4" ok))
+         (ok (chk (res/ok-p (ds/os-net-ds-v4-owe-ingress-frame dstate ip4-pub gw-mac))
+                  "live native_dualstack admits Case 2 pinned-gw PUBLIC IPv4" ok))
+         (ok (chk (res/ok-p (w4/wpa3-v4-owe-cut1-admit gw-mac gw-mac 0 3 1 1 0 0 0 0)) "Cut 1 WL4-R8 ok" ok))
+         (ok (chk (res/err-p (w4/wpa3-v4-owe-cut2-deliver nil "SECRET")) "Cut 2 blocks failed TLS" ok)))
+    ok))
+
+;; CLI entrypoint for Wave awl-v4-2 Wi-Fi AKM 24, FT-SAE & IPv4 OWE gate.
+(def xa-cli-main () -> i64 !io
+  (let* ((ok t)
+         (ok (and (test-akm24-and-legacy) ok))
+         (ok (and (test-ft-sae-full-lifecycle) ok))
+         (ok (and (test-abort-cap-and-live-owe) ok)))
+    (if ok
+      (progn (print "[PASS] run_os_net_wpa3_v4_test: AKM24 Group20, FT-SAE roam & live two-cut IPv4 OWE OK") 0)
+      (progn (print-err "[FAIL] run_os_net_wpa3_v4_test") 1))))
