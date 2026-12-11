@@ -1,0 +1,471 @@
+;;; audio_rt.nodes_fx_p3 -- Phase 3 Track D certified pure-IR FX kernels
+;;; (docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md section 6.1). Pure (--caps none --strict-types).
+;;; Exports three bounded, finite-guarded, zero-alloc, 0-ULP cross-backend FX Programs:
+;;;   1. `zdf-ladder-program` (`adsp_zdf_ladder`, 2 -> 2, 48 kHz, 128 fr, latency = 0):
+;;;      Stereo 4-pole ZDF resonant ladder (`cutoff in [20, 18000] Hz`, `k in [0, 3.85]`,
+;;;      pure-IR [5/4] Pade `tan(pi*fc/fs)`, pre-clamped `tanh_rat(clamp(u, -3, 3))`, exact
+;;;      2-step Newton-Raphson solver re-clamping `u` to `[-3, 3]`, inductive 4-stage clamped
+;;;      trapezoidal update preserving `|s_i| <= 4.0`).
+;;;   2. `tape-sat-program` (`adsp_tape_sat`, 2 -> 2, 48 kHz, 128 fr, `latency_frames = 15`):
+;;;      Stereo 2x oversampled asymmetric tape saturation with the frozen 31-tap Kaiser `beta = 6.5`
+;;;      half-band FIR (`h[15] = 0.5`, 8 symmetric odd-offset pairs, 2x interpolator DC gain,
+;;;      exact 15-sample dry-path delay, pre-clamped asymmetric `tanh_rat`, 1-pole DC blocker `a = 0.995`).
+;;;   3. `shimmer-delay-program` (`adsp_shimmer_delay`, 2 -> 2, 48 kHz, 128 fr, latency = 0):
+;;;      Stereo beat-synced ping-pong delay (`65,536`-sample ring), `0 <= g <= 0.92`, 4 Schroeder
+;;;      allpasses (`|c| = 0.5`), unity-bounded dual-tap Hann (`w0 + w1 = 1`) octave-up pitch
+;;;      shifter, and pre-clamped `tanh_rat` feedback limiter (`|fb_out| <= 0.92`).
+(module audio_rt.nodes_fx_p3
+  (export
+    zdf-ladder-program tape-sat-program tape-sat-hb31-coeffs shimmer-delay-program)
+
+  (import ml.math_pure :as mp)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.sched :as sc)
+
+  ;; Exact f32 constant expression from an f64 literal.
+  (def- kf32 ((x f64)) -> ir/Expr (ir/XF32 (fe/f32-bits x)))
+
+  ;; Fused multiply-add (`a * b + c`) when `fused`, else `(a * b) + c`.
+  (def- fmac ((fused bool) (a ir/Expr) (b ir/Expr) (c ir/Expr)) -> ir/Expr
+    (if fused (ir/XFma (ir/TF32) a b c) (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XFBin (ir/FMul) (ir/TF32) a b) c)))
+
+  ;; Guarded + denormal-flushed scalar f32 expression (`safe32`).
+  (def- safe-f ((u ir/Expr)) -> ir/Expr
+    (ir/XFUn (ir/FFlush) (ir/TF32) (ir/XGuard (ir/TF32) u (kf32 0.0))))
+
+  ;; Replace NaN with `fb` while preserving finite and infinite values for clamping.
+  (def- denan ((x ir/Expr) (fb ir/Expr)) -> ir/Expr
+    (ir/XSelect (ir/TF32) (ir/XFCmp (ir/FEq) (ir/TF32) x x) x fb))
+
+  ;; Clamp scalar f32 `x` (with NaN fallback `fb`) to `[lo, hi]`.
+  (def- clamp-f ((x ir/Expr) (lo f64) (hi f64) (fb f64)) -> ir/Expr
+    (let ((f32 (ir/TF32)))
+      (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32 (denan x (kf32 fb)) (kf32 lo)) (kf32 hi))))
+
+  ;; Load parameter `pid` from `"g_params"`.
+  (def- ld-param ((pid i64)) -> ir/Expr (ir/XLoad (ir/TF32) "g_params" (ir/IConst pid)))
+
+  ;; Emit pre-clamped rational `tanh_rat(clamp(safe32(u), -3, 3)) = z*(27 + z^2)/(27 + 9*z^2)` into `out-var`.
+  (def- emit-tanh-rat ((fused bool) (u-e ir/Expr) (pfx str) (out-var str)) -> (list ir/Stmt)
+    (let ((f32 (ir/TF32)) (vz (cat pfx "_z")) (vz2 (cat pfx "_z2")))
+      (list
+        (ir/SLet vz f32 (clamp-f (safe-f u-e) -3.0 3.0 0.0))
+        (ir/SLet vz2 f32 (ir/XFBin (ir/FMul) f32 (ir/XVar vz) (ir/XVar vz)))
+        (ir/SLet out-var f32
+          (ir/XFBin (ir/FDiv) f32
+            (ir/XFBin (ir/FMul) f32 (ir/XVar vz) (ir/XFBin (ir/FAdd) f32 (kf32 27.0) (ir/XVar vz2)))
+            (fmac fused (kf32 9.0) (ir/XVar vz2) (kf32 27.0)))))))
+
+  ;; Emit pre-clamped `tanh_rat` AND its exact derivative `9*(9 - z^2)^2 / (27 + 9*z^2)^2 >= 0`
+  ;; into `t-var` and `dt-var` for ZDF Newton-Raphson iterations.
+  (def- emit-tanh-rat-deriv ((fused bool) (u-e ir/Expr) (pfx str) (t-var str) (dt-var str)) -> (list ir/Stmt)
+    (let ((f32 (ir/TF32))
+          (vz (cat pfx "_z")) (vz2 (cat pfx "_z2"))
+          (vd (cat pfx "_den")) (vn (cat pfx "_num")))
+      (list
+        (ir/SLet vz f32 (clamp-f (safe-f u-e) -3.0 3.0 0.0))
+        (ir/SLet vz2 f32 (ir/XFBin (ir/FMul) f32 (ir/XVar vz) (ir/XVar vz)))
+        (ir/SLet vd f32 (fmac fused (kf32 9.0) (ir/XVar vz2) (kf32 27.0)))
+        (ir/SLet t-var f32
+          (ir/XFBin (ir/FDiv) f32
+            (ir/XFBin (ir/FMul) f32 (ir/XVar vz) (ir/XFBin (ir/FAdd) f32 (kf32 27.0) (ir/XVar vz2)))
+            (ir/XVar vd)))
+        (ir/SLet vn f32 (ir/XFBin (ir/FSub) f32 (kf32 9.0) (ir/XVar vz2)))
+        (ir/SLet dt-var f32
+          (ir/XFBin (ir/FDiv) f32
+            (ir/XFBin (ir/FMul) f32 (kf32 9.0) (ir/XFBin (ir/FMul) f32 (ir/XVar vn) (ir/XVar vn)))
+            (ir/XFBin (ir/FMul) f32 (ir/XVar vd) (ir/XVar vd)))))))
+
+  ;; ---- 1. Stereo 4-Pole ZDF Resonant Ladder (`zdf-ladder-program`, `adsp_zdf_ladder`) ----
+
+  ;; Emit one ZDF Newton-Raphson step updating `u-in` -> `u-out` clamped to `[-3, 3]`,
+  ;; solving `F(u) = u + k*(G^4 * tanh_rat(clamp(u,-3,3)) + S) - x_in = 0` (`F'(u) >= 1.0`).
+  (def- emit-zdf-newton ((fused bool) (u-in str) (s-var str) (xin-var str) (pfx str) (u-out str)) -> (list ir/Stmt)
+    (let* ((f32 (ir/TF32))
+           (vt (cat pfx "_t")) (vdt (cat pfx "_dt"))
+           (vf (cat pfx "_f")) (vfp (cat pfx "_fp")))
+      (append
+        (emit-tanh-rat-deriv fused (ir/XVar u-in) pfx vt vdt)
+        (list
+          (ir/SLet vf f32
+            (ir/XFBin (ir/FSub) f32
+              (fmac fused (ir/XVar "k") (fmac fused (ir/XVar "G4") (ir/XVar vt) (ir/XVar s-var)) (ir/XVar u-in))
+              (ir/XVar xin-var)))
+          (ir/SLet vfp f32
+            (fmac fused (ir/XVar "kG4") (ir/XVar vdt) (kf32 1.0)))
+          (ir/SLet u-out f32
+            (clamp-f (ir/XFBin (ir/FSub) f32 (ir/XVar u-in) (ir/XFBin (ir/FDiv) f32 (ir/XVar vf) (ir/XVar vfp)))
+                     -3.0 3.0 0.0))))))
+
+  ;; Emit one clamped trapezoidal ladder stage `i` (`0..3`) for channel `c`:
+  ;; `v = G*(in - s); y = clamp(safe32(v + s), -4, 4); s_next = safe32(clamp(y + v, -4, 4))`.
+  (def- emit-zdf-stage ((c i64) (i i64) (in-var str) (s-var str) (out-var str)) -> (list ir/Stmt)
+    (let* ((f32 (ir/TF32))
+           (st-ix (ir/IConst (fx+ (fx* c 4) i)))
+           (vv (cat "c" (str c) "_v" (str i)))
+           (sn (cat "c" (str c) "_sn" (str i))))
+      (list
+        (ir/SLet vv f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "G") (ir/XFBin (ir/FSub) f32 (ir/XVar in-var) (ir/XVar s-var))))
+        (ir/SLet out-var f32 (clamp-f (safe-f (ir/XFBin (ir/FAdd) f32 (ir/XVar vv) (ir/XVar s-var))) -4.0 4.0 0.0))
+        (ir/SLet sn f32 (safe-f (clamp-f (ir/XFBin (ir/FAdd) f32 (ir/XVar out-var) (ir/XVar vv)) -4.0 4.0 0.0)))
+        (ir/SStore f32 "zdf_st" st-ix (ir/XVar sn)))))
+
+  ;; Emit complete 4-pole ZDF ladder filter for stereo channel `c` (`0` or `1`).
+  (def- emit-zdf-chan ((fused bool) (c i64)) -> (list ir/Stmt)
+    (let* ((f32 (ir/TF32)) (p (cat "c" (str c)))
+           (b (fx* c 4))
+           (s0 (cat p "_s0")) (s1 (cat p "_s1")) (s2 (cat p "_s2")) (s3 (cat p "_s3"))
+           (xraw (cat p "_xr")) (xin (cat p "_xi")) (vS (cat p "_S"))
+           (u0 (cat p "_u0")) (u1 (cat p "_u1")) (u2 (cat p "_u2")) (in0 (cat p "_in0"))
+           (y0 (cat p "_y0")) (y1 (cat p "_y1")) (y2 (cat p "_y2")) (y3 (cat p "_y3"))
+           (pre
+             (list
+               (ir/SLet xraw f32 (safe-f (ir/XIn c)))
+               (ir/SLet xin f32 (clamp-f (safe-f (ir/XFBin (ir/FMul) f32 (ir/XVar xraw) (ir/XVar "drv"))) -4.0 4.0 0.0))
+               (ir/SLet s0 f32 (clamp-f (ir/XLoad f32 "zdf_st" (ir/IConst b)) -4.0 4.0 0.0))
+               (ir/SLet s1 f32 (clamp-f (ir/XLoad f32 "zdf_st" (ir/IConst (fx+ b 1))) -4.0 4.0 0.0))
+               (ir/SLet s2 f32 (clamp-f (ir/XLoad f32 "zdf_st" (ir/IConst (fx+ b 2))) -4.0 4.0 0.0))
+               (ir/SLet s3 f32 (clamp-f (ir/XLoad f32 "zdf_st" (ir/IConst (fx+ b 3))) -4.0 4.0 0.0))
+               (ir/SLet vS f32
+                 (fmac fused (ir/XVar "G3") (ir/XVar s0)
+                   (fmac fused (ir/XVar "G2") (ir/XVar s1)
+                     (fmac fused (ir/XVar "G") (ir/XVar s2) (ir/XVar s3)))))
+               (ir/SLet u0 f32 (clamp-f (ir/XFBin (ir/FSub) f32 (ir/XVar xin) (ir/XFBin (ir/FMul) f32 (ir/XVar "k") (ir/XVar vS))) -3.0 3.0 0.0))))
+           (n1 (emit-zdf-newton fused u0 vS xin (cat p "_n1") u1))
+           (n2 (emit-zdf-newton fused u1 vS xin (cat p "_n2") u2))
+           (th (emit-tanh-rat fused (ir/XVar u2) (cat p "_th") in0))
+           (st0 (emit-zdf-stage c 0 in0 s0 y0))
+           (st1 (emit-zdf-stage c 1 y0 s1 y1))
+           (st2 (emit-zdf-stage c 2 y1 s2 y2))
+           (st3 (emit-zdf-stage c 3 y2 s3 y3))
+           (out
+             (list (ir/SOut c (safe-f (fmac fused (ir/XVar "mix") (ir/XVar y3)
+                                            (ir/XFBin (ir/FMul) f32 (ir/XVar "om_mix") (ir/XVar xraw))))))))
+      (append pre (append n1 (append n2 (append th (append st0 (append st1 (append st2 (append st3 out))))))))))
+
+  ;; Build certified stereo 4-pole ZDF resonant ladder filter Program (`adsp_zdf_ladder`, 2 -> 2, 48 kHz, 128 fr).
+  (def zdf-ladder-program ((fused bool)) -> sc/Program
+    (let* ((f32 (ir/TF32))
+           (ps (list
+                 (sc/make-paramspec 0 "cutoff_hz" "g_params" 0 20.0 18000.0 1200.0 t 0.0)
+                 (sc/make-paramspec 1 "resonance" "g_params" 1 0.0 3.85 1.5 t 0.0)
+                 (sc/make-paramspec 2 "drive" "g_params" 2 0.25 4.0 1.0 t 0.0)
+                 (sc/make-paramspec 3 "mix" "g_params" 3 0.0 1.0 1.0 t 0.0)))
+           (regs (list
+                   (ir/make-region "g_params" (ir/EF32) 8 16 (ir/KParam) "")
+                   (ir/make-region "zdf_st" (ir/EF32) 8 16 (ir/KState) "zdf")))
+           ;; Pure-IR [5/4] Pade tan(x) = x*(945 - 105*x^2 + x^4)/(945 - 420*x^2 + 15*x^4), err < 4e-6 on [20, 18000] Hz.
+           (head
+             (list
+               (ir/SLet "fc" f32 (clamp-f (ld-param 0) 20.0 18000.0 1200.0))
+               (ir/SLet "k" f32 (clamp-f (ld-param 1) 0.0 3.85 1.5))
+               (ir/SLet "drv" f32 (clamp-f (ld-param 2) 0.25 4.0 1.0))
+               (ir/SLet "mix" f32 (clamp-f (ld-param 3) 0.0 1.0 1.0))
+               (ir/SLet "om_mix" f32 (ir/XFBin (ir/FSub) f32 (kf32 1.0) (ir/XVar "mix")))
+               (ir/SLet "wd" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "fc") (kf32 6.544984694978735e-5)))
+               (ir/SLet "w2" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "wd") (ir/XVar "wd")))
+               (ir/SLet "w4" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "w2") (ir/XVar "w2")))
+               (ir/SLet "tnum" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "wd")
+                                     (ir/XFBin (ir/FAdd) f32 (fmac fused (kf32 -105.0) (ir/XVar "w2") (kf32 945.0)) (ir/XVar "w4"))))
+               (ir/SLet "tden" f32 (fmac fused (kf32 15.0) (ir/XVar "w4")
+                                     (fmac fused (kf32 -420.0) (ir/XVar "w2") (kf32 945.0))))
+               (ir/SLet "g" f32 (ir/XFBin (ir/FDiv) f32 (ir/XVar "tnum") (ir/XVar "tden")))
+               (ir/SLet "G" f32 (ir/XFBin (ir/FDiv) f32 (ir/XVar "g") (ir/XFBin (ir/FAdd) f32 (kf32 1.0) (ir/XVar "g"))))
+               (ir/SLet "G2" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "G") (ir/XVar "G")))
+               (ir/SLet "G3" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "G2") (ir/XVar "G")))
+               (ir/SLet "G4" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "G2") (ir/XVar "G2")))
+               (ir/SLet "kG4" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "k") (ir/XVar "G4")))))
+           (body (append head (append (emit-zdf-chan fused 0) (emit-zdf-chan fused 1))))
+           (st0 (ir/make-step "zdf" (ir/SKFrame) 2 2 body))
+           (kern (ir/make-kernel "adsp_zdf_ladder" 128 2 2 (list 48000) 6 16 8 fused 524288 regs (list st0))))
+      (sc/program-build kern 0 ps nil nil nil (list (list (sc/WireIn 0) (sc/WireIn 1)))
+                        (list (sc/WireOut 0 0) (sc/WireOut 0 1)) nil nil nil)))
+
+  ;; ---- 2. Stereo 2x Oversampled Tape Saturation (`tape-sat-program`, `adsp_tape_sat`) ----
+
+  ;; Frozen 31-tap Kaiser (`beta = 6.5`) linear-phase half-band FIR coefficients `h[0..30]`
+  ;; (`h[15] = 0.5`, even offsets from center = `0.0`, sum = `1.0`, stopband <= -68.12 dB on `[0.68, 1.0]*Nyq`).
+  (def tape-sat-hb31-coeffs () -> (list f64)
+    (list
+      -0.00019962 0.0  0.00137130 0.0 -0.00443201 0.0  0.01084047 0.0
+      -0.02288113 0.0  0.04526767 0.0 -0.09403330 0.0  0.31406662 0.5
+       0.31406662 0.0 -0.09403330 0.0  0.04526767 0.0 -0.02288113 0.0
+       0.01084047 0.0 -0.00443201 0.0  0.00137130 0.0 -0.00019962))
+
+  ;; The 8 symmetric non-zero even-index taps `h[2*k]` for `k = 0..7` (`h[0], h[2], ..., h[14]`) as `KConst` values.
+  (def- hb31-poly8-vals () -> (list ev/Val)
+    (list (ev/VF (fe/f32-round -0.00019962))
+          (ev/VF (fe/f32-round  0.00137130))
+          (ev/VF (fe/f32-round -0.00443201))
+          (ev/VF (fe/f32-round  0.01084047))
+          (ev/VF (fe/f32-round -0.02288113))
+          (ev/VF (fe/f32-round  0.04526767))
+          (ev/VF (fe/f32-round -0.09403330))
+          (ev/VF (fe/f32-round  0.31406662))))
+
+  ;; Emit symmetric 8-pair FIR dot product over a 16-sample ring `buf` starting at `wp`:
+  ;; `sum_{k=0..7} (scale * h[2k]) * (buf[(wp - k) & 15] + buf[(wp - (15 - k)) & 15])`, stored into `out-var`.
+  (def- emit-hb-poly8 ((fused bool) (buf str) (scale f64) (pfx str) (out-var str)) -> (list ir/Stmt)
+    (let* ((f32 (ir/TF32))
+           (loop-v (cat pfx "_k"))
+           (acc-v (cat pfx "_acc"))
+           (ix-a (ir/IMask 4 (ir/IAdd (ir/IVar "wp") (ir/IAdd (ir/IConst 16) (ir/IMulc -1 (ir/IVar loop-v))))))
+           (ix-b (ir/IMask 4 (ir/IAdd (ir/IVar "wp") (ir/IAdd (ir/IConst 1) (ir/IVar loop-v)))))
+           (loop-body
+             (list
+               (ir/SLet (cat pfx "_c") f32 (ir/XLoad f32 "hb_c" (ir/IVar loop-v)))
+               (ir/SLet (cat pfx "_s") f32
+                 (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 buf ix-a) (ir/XLoad f32 buf ix-b)))
+               (ir/SSet acc-v (fmac fused (ir/XVar (cat pfx "_c")) (ir/XVar (cat pfx "_s")) (ir/XVar acc-v))))))
+      (list
+        (ir/SLet acc-v f32 (kf32 0.0))
+        (ir/SFor loop-v 8 loop-body)
+        (ir/SLet out-var f32 (if (f64= scale 1.0) (ir/XVar acc-v)
+                               (ir/XFBin (ir/FMul) f32 (ir/XVar acc-v) (kf32 scale)))))))
+
+  ;; Emit stereo channel `c` (`0` or `1`) of 2x oversampled tape saturation (exact `15`-sample group delay).
+  (def- emit-tape-chan ((fused bool) (c i64)) -> (list ir/Stmt)
+    (let* ((f32 (ir/TF32)) (p (cat "t" (str c)))
+           (up-b (if (fx= c 0) "tp_up_l" "tp_up_r"))
+           (se-b (if (fx= c 0) "tp_se_l" "tp_se_r"))
+           (so-b (if (fx= c 0) "tp_so_l" "tp_so_r"))
+           (dc-b (fx* c 2))
+           (wp-ix (ir/IMask 4 (ir/IVar "wp")))
+           ;; x[n-7] at (wp + 9) & 15; x[n-15] (15-sample dry delay) at (wp + 1) & 15; s_odd[n-8] at (wp + 8) & 15.
+           (ix-m7 (ir/IMask 4 (ir/IAdd (ir/IVar "wp") (ir/IConst 9))))
+           (ix-m8 (ir/IMask 4 (ir/IAdd (ir/IVar "wp") (ir/IConst 8))))
+           (ix-m15 (ir/IMask 4 (ir/IAdd (ir/IVar "wp") (ir/IConst 1))))
+           (pre
+             (list
+               (ir/SLet (cat p "_x") f32 (safe-f (clamp-f (ir/XIn c) -4.0 4.0 0.0)))
+               ;; Read dry sample x[n-15] BEFORE writing x[n] to up_b[wp]? No: up_b[(wp+1)&15] is strictly distinct from wp!
+               (ir/SStore f32 up-b wp-ix (ir/XVar (cat p "_x")))
+               (ir/SLet (cat p "_dry") f32 (ir/XLoad f32 up-b ix-m15))
+               (ir/SLet (cat p "_uo") f32 (ir/XLoad f32 up-b ix-m7))))
+           (up-e (emit-hb-poly8 fused up-b 2.0 (cat p "_up") (cat p "_ue")))
+           (ws-e (emit-tanh-rat fused (fmac fused (ir/XVar "drv") (ir/XVar (cat p "_ue")) (ir/XVar "bias"))
+                                (cat p "_wse") (cat p "_te")))
+           (ws-o (emit-tanh-rat fused (fmac fused (ir/XVar "drv") (ir/XVar (cat p "_uo")) (ir/XVar "bias"))
+                                (cat p "_wso") (cat p "_to")))
+           (st-s
+             (list
+               (ir/SStore f32 se-b wp-ix (safe-f (ir/XFBin (ir/FSub) f32 (ir/XVar (cat p "_te")) (ir/XVar "boff"))))
+               (ir/SStore f32 so-b wp-ix (safe-f (ir/XFBin (ir/FSub) f32 (ir/XVar (cat p "_to")) (ir/XVar "boff"))))))
+           (dn-e (emit-hb-poly8 fused se-b 1.0 (cat p "_dn") (cat p "_de")))
+           (post
+             (list
+               (ir/SLet (cat p "_yd") f32
+                 (fmac fused (kf32 0.5) (ir/XLoad f32 so-b ix-m8) (ir/XVar (cat p "_de"))))
+               ;; 1-pole DC blocker: y[n] = x[n] - x[n-1] + 0.995 * y[n-1]
+               (ir/SLet (cat p "_x1") f32 (ir/XLoad f32 "tp_dc" (ir/IConst dc-b)))
+               (ir/SLet (cat p "_y1") f32 (ir/XLoad f32 "tp_dc" (ir/IConst (fx+ dc-b 1))))
+               (ir/SLet (cat p "_dcy") f32
+                 (safe-f (fmac fused (kf32 0.995) (ir/XVar (cat p "_y1"))
+                               (ir/XFBin (ir/FSub) f32 (ir/XVar (cat p "_yd")) (ir/XVar (cat p "_x1"))))))
+               (ir/SStore f32 "tp_dc" (ir/IConst dc-b) (safe-f (ir/XVar (cat p "_yd"))))
+               (ir/SStore f32 "tp_dc" (ir/IConst (fx+ dc-b 1)) (ir/XVar (cat p "_dcy")))
+               (ir/SOut c
+                 (safe-f (fmac fused (ir/XVar "mix") (ir/XFBin (ir/FMul) f32 (ir/XVar (cat p "_dcy")) (ir/XVar "ogain"))
+                               (ir/XFBin (ir/FMul) f32 (ir/XVar "om_mix") (ir/XVar (cat p "_dry")))))))))
+      (append pre (append up-e (append ws-e (append ws-o (append st-s (append dn-e post))))))))
+
+  ;; Build certified stereo 2x oversampled asymmetric tape saturation Program
+  ;; (`adsp_tape_sat`, 2 -> 2, 48 kHz, 128 fr, exact `latency_frames = 15`).
+  (def tape-sat-program ((fused bool)) -> sc/Program
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+           (ps (list
+                 (sc/make-paramspec 0 "drive" "g_params" 0 0.5 8.0 2.0 t 0.0)
+                 (sc/make-paramspec 1 "bias" "g_params" 1 -0.5 0.5 0.15 t 0.0)
+                 (sc/make-paramspec 2 "mix" "g_params" 2 0.0 1.0 1.0 t 0.0)
+                 (sc/make-paramspec 3 "out_gain" "g_params" 3 0.1 2.0 1.0 t 0.0)))
+           (regs (list
+                   (ir/make-region "hb_c" (ir/EF32) 8 16 (ir/KConst) "")
+                   (ir/make-region "g_params" (ir/EF32) 8 16 (ir/KParam) "")
+                   (ir/make-region "tp_wp" (ir/EI32) 4 16 (ir/KState) "tape")
+                   (ir/make-region "tp_up_l" (ir/EF32) 16 16 (ir/KState) "tape")
+                   (ir/make-region "tp_up_r" (ir/EF32) 16 16 (ir/KState) "tape")
+                   (ir/make-region "tp_se_l" (ir/EF32) 16 16 (ir/KState) "tape")
+                   (ir/make-region "tp_se_r" (ir/EF32) 16 16 (ir/KState) "tape")
+                   (ir/make-region "tp_so_l" (ir/EF32) 16 16 (ir/KState) "tape")
+                   (ir/make-region "tp_so_r" (ir/EF32) 16 16 (ir/KState) "tape")
+                   (ir/make-region "tp_dc" (ir/EF32) 4 16 (ir/KState) "tape")))
+           (head
+             (append
+               (list
+                 (ir/SLet "drv" f32 (clamp-f (ld-param 0) 0.5 8.0 2.0))
+                 (ir/SLet "bias" f32 (clamp-f (ld-param 1) -0.5 0.5 0.15))
+                 (ir/SLet "mix" f32 (clamp-f (ld-param 2) 0.0 1.0 1.0))
+                 (ir/SLet "ogain" f32 (clamp-f (ld-param 3) 0.1 2.0 1.0))
+                 (ir/SLet "om_mix" f32 (ir/XFBin (ir/FSub) f32 (kf32 1.0) (ir/XVar "mix")))
+                 (ir/SLet "wp" i32 (ir/XIBin (ir/IAnd) i32 (ir/XLoad i32 "tp_wp" (ir/IConst 0)) (ir/XInt i32 15))))
+               (emit-tanh-rat fused (ir/XVar "bias") "bo" "boff")))
+           (adv (list (ir/SStore i32 "tp_wp" (ir/IConst 0)
+                        (ir/XIBin (ir/IAnd) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "wp") (ir/XInt i32 1)) (ir/XInt i32 15)))))
+           (body (append head (append (emit-tape-chan fused 0) (append (emit-tape-chan fused 1) adv))))
+           (st0 (ir/make-step "tape" (ir/SKFrame) 2 2 body))
+           (kern (ir/make-kernel "adsp_tape_sat" 128 2 2 (list 48000) 6 16 8 fused 524288 regs (list st0)))
+           (consts (list (sc/make-constinit "hb_c" (hb31-poly8-vals)))))
+      ;; Exact latency = 15 frames @ 48 kHz!
+      (sc/program-build kern 15 ps nil nil nil (list (list (sc/WireIn 0) (sc/WireIn 1)))
+                        (list (sc/WireOut 0 0) (sc/WireOut 0 1)) nil consts nil)))
+
+  ;; ---- 3. Stereo Beat-Synced Shimmer Ping-Pong Delay (`shimmer-delay-program`, `adsp_shimmer_delay`) ----
+
+  ;; Build a 256-entry periodic Hann table `0.5 * (1 - cos(2 * pi * i / 256))` in `[0, 1]` for dual-tap shifter.
+  (def- shimmer-hann-vals ((i i64) (acc (list ev/Val))) -> (list ev/Val)
+    (if (fx>= i 256)
+      (reverse acc)
+      (let* ((ang (f64/ (f64* 6.2831853071795864769 (f64 i)) 256.0))
+             (h (f64* 0.5 (f64- 1.0 (mp/cos ang))))
+             (c
+               (cond
+                 ((f64< h 0.0) 0.0)
+                 ((f64> h 1.0) 1.0)
+                 (t h))))
+        (shimmer-hann-vals (fx+ i 1) (cons (ev/VF (fe/f32-round c)) acc)))))
+
+  ;; Emit one Schroeder allpass stage (`|c| = 0.5`): `y = buf[rd] - 0.5*x; buf[wr] = x + 0.5*y`.
+  (def- emit-schroeder-ap ((fused bool) (buf str) (bits i64) (delay i64) (in-var str) (out-var str) (pfx str)) -> (list ir/Stmt)
+    (let* ((f32 (ir/TF32)) (cap (fxshl 1 bits))
+           (rd-ix (ir/IMask bits (ir/IAdd (ir/IVar "wp") (ir/IConst (fx- cap delay)))))
+           (wr-ix (ir/IMask bits (ir/IVar "wp")))
+           (vb (cat pfx "_b")))
+      (list
+        (ir/SLet vb f32 (ir/XLoad f32 buf rd-ix))
+        (ir/SLet out-var f32 (safe-f (ir/XFBin (ir/FSub) f32 (ir/XVar vb) (ir/XFBin (ir/FMul) f32 (kf32 0.5) (ir/XVar in-var)))))
+        (ir/SStore f32 buf wr-ix (safe-f (fmac fused (kf32 0.5) (ir/XVar out-var) (ir/XVar in-var)))))))
+
+  ;; Emit 4 series Schroeder allpasses (`|c| = 0.5`) for channel `c` (`0` = L, `1` = R) from `in-var` to `out-var`.
+  (def- emit-shimmer-ap4 ((fused bool) (c i64) (in-var str) (out-var str)) -> (list ir/Stmt)
+    (let* ((s (if (fx= c 0) "l" "r"))
+           (d0 (if (fx= c 0) 211 227)) (d1 (if (fx= c 0) 317 331))
+           (d2 (if (fx= c 0) 439 457)) (d3 (if (fx= c 0) 563 577))
+           (v1 (cat "ap_" s "1")) (v2 (cat "ap_" s "2")) (v3 (cat "ap_" s "3")))
+      (append
+        (emit-schroeder-ap fused (cat "sh_ap0_" s) 9 d0 in-var v1 (cat "a0_" s))
+        (append
+          (emit-schroeder-ap fused (cat "sh_ap1_" s) 9 d1 v1 v2 (cat "a1_" s))
+          (append
+            (emit-schroeder-ap fused (cat "sh_ap2_" s) 10 d2 v2 v3 (cat "a2_" s))
+            (emit-schroeder-ap fused (cat "sh_ap3_" s) 10 d3 v3 out-var (cat "a3_" s)))))))
+
+  ;; Emit unity-bounded dual-tap Hann (`w0 + w1 = 1`, `w0, w1 >= 0`) octave-up pitch shifter
+  ;; reading from 2048-sample ring `ps-buf` using shared phase `w0, w1` and tap delays `td0, td1`.
+  (def- emit-octave-up ((fused bool) (ps-buf str) (in-var str) (out-var str) (pfx str)) -> (list ir/Stmt)
+    (let* ((f32 (ir/TF32))
+           (wr-ix (ir/IMask 11 (ir/IVar "wp")))
+           (r0-ix (ir/IMask 11 (ir/IAdd (ir/IVar "wp") (ir/IAdd (ir/IConst 2048) (ir/IMulc -1 (ir/IVar "td0"))))))
+           (r1-ix (ir/IMask 11 (ir/IAdd (ir/IVar "wp") (ir/IAdd (ir/IConst 2048) (ir/IMulc -1 (ir/IVar "td1")))))))
+      (list
+        (ir/SStore f32 ps-buf wr-ix (safe-f (ir/XVar in-var)))
+        (ir/SLet (cat pfx "_t0") f32 (ir/XLoad f32 ps-buf r0-ix))
+        (ir/SLet (cat pfx "_t1") f32 (ir/XLoad f32 ps-buf r1-ix))
+        (ir/SLet out-var f32
+          (safe-f (fmac fused (ir/XVar "w0") (ir/XVar (cat pfx "_t0"))
+                        (ir/XFBin (ir/FMul) f32 (ir/XVar "w1") (ir/XVar (cat pfx "_t1")))))))))
+
+  ;; Emit linear-interpolated tap read from 65,536-sample ring `buf` at delay `d-var` (`[1, 65534]`).
+  (def- emit-ring64k-read ((fused bool) (buf str) (d-var str) (pfx str) (out-var str)) -> (list ir/Stmt)
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+           (vdi (cat pfx "_di")) (vfr (cat pfx "_fr")) (vt0 (cat pfx "_t0")) (vt1 (cat pfx "_t1"))
+           (i0 (ir/IMask 16 (ir/IAdd (ir/IVar "wp") (ir/IAdd (ir/IConst 65536) (ir/IMulc -1 (ir/IVar vdi))))))
+           (i1 (ir/IMask 16 (ir/IAdd (ir/IVar "wp") (ir/IAdd (ir/IConst 65535) (ir/IMulc -1 (ir/IVar vdi)))))))
+      (list
+        (ir/SLet vdi i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar d-var)))
+        (ir/SLet vfr f32 (ir/XFBin (ir/FSub) f32 (ir/XVar d-var) (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar vdi))))
+        (ir/SLet vt0 f32 (ir/XLoad f32 buf i0))
+        (ir/SLet vt1 f32 (ir/XLoad f32 buf i1))
+        (ir/SLet out-var f32 (fmac fused (ir/XVar vfr) (ir/XFBin (ir/FSub) f32 (ir/XVar vt1) (ir/XVar vt0)) (ir/XVar vt0))))))
+
+  ;; Build certified stereo beat-synced shimmer ping-pong delay Program
+  ;; (`adsp_shimmer_delay`, 2 -> 2, 48 kHz, 128 fr, `|fb_out| <= 0.92` on every feedback return sample).
+  (def shimmer-delay-program ((fused bool)) -> sc/Program
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+           (ps (list
+                 (sc/make-paramspec 0 "bpm" "g_params" 0 40.0 240.0 120.0 t 0.0)
+                 (sc/make-paramspec 1 "beat_div" "g_params" 1 0.125 2.0 0.5 t 0.0)
+                 (sc/make-paramspec 2 "feedback" "g_params" 2 0.0 0.92 0.55 t 0.0)
+                 (sc/make-paramspec 3 "shimmer" "g_params" 3 0.0 1.0 0.45 t 0.0)
+                 (sc/make-paramspec 4 "mix" "g_params" 4 0.0 1.0 0.5 t 0.0)
+                 (sc/make-paramspec 5 "r_ratio" "g_params" 5 0.25 1.0 0.75 t 0.0)))
+           (regs (list
+                   (ir/make-region "sh_hann" (ir/EF32) 256 16 (ir/KConst) "")
+                   (ir/make-region "g_params" (ir/EF32) 8 16 (ir/KParam) "")
+                   (ir/make-region "sh_wp" (ir/EI32) 4 16 (ir/KState) "shim")
+                   (ir/make-region "sh_dl_l" (ir/EF32) 65536 16 (ir/KState) "shim")
+                   (ir/make-region "sh_dl_r" (ir/EF32) 65536 16 (ir/KState) "shim")
+                   (ir/make-region "sh_ps_l" (ir/EF32) 2048 16 (ir/KState) "shim")
+                   (ir/make-region "sh_ps_r" (ir/EF32) 2048 16 (ir/KState) "shim")
+                   (ir/make-region "sh_ap0_l" (ir/EF32) 512 16 (ir/KState) "shim")
+                   (ir/make-region "sh_ap1_l" (ir/EF32) 512 16 (ir/KState) "shim")
+                   (ir/make-region "sh_ap2_l" (ir/EF32) 1024 16 (ir/KState) "shim")
+                   (ir/make-region "sh_ap3_l" (ir/EF32) 1024 16 (ir/KState) "shim")
+                   (ir/make-region "sh_ap0_r" (ir/EF32) 512 16 (ir/KState) "shim")
+                   (ir/make-region "sh_ap1_r" (ir/EF32) 512 16 (ir/KState) "shim")
+                   (ir/make-region "sh_ap2_r" (ir/EF32) 1024 16 (ir/KState) "shim")
+                   (ir/make-region "sh_ap3_r" (ir/EF32) 1024 16 (ir/KState) "shim")
+                   (ir/make-region "sh_fb_last" (ir/EF32) 4 16 (ir/KState) "shim")))
+           (head
+             (list
+               (ir/SLet "bpm" f32 (clamp-f (ld-param 0) 40.0 240.0 120.0))
+               (ir/SLet "bdiv" f32 (clamp-f (ld-param 1) 0.125 2.0 0.5))
+               ;; Strict feedback bound `0 <= g <= 0.92`.
+               (ir/SLet "g_fb" f32 (clamp-f (ld-param 2) 0.0 0.92 0.55))
+               (ir/SLet "shim" f32 (clamp-f (ld-param 3) 0.0 1.0 0.45))
+               (ir/SLet "om_sh" f32 (ir/XFBin (ir/FSub) f32 (kf32 1.0) (ir/XVar "shim")))
+               (ir/SLet "mix" f32 (clamp-f (ld-param 4) 0.0 1.0 0.5))
+               (ir/SLet "om_mix" f32 (ir/XFBin (ir/FSub) f32 (kf32 1.0) (ir/XVar "mix")))
+               (ir/SLet "rrat" f32 (clamp-f (ld-param 5) 0.25 1.0 0.75))
+               (ir/SLet "d_l" f32 (clamp-f (ir/XFBin (ir/FMul) f32 (ir/XFBin (ir/FDiv) f32 (kf32 2880000.0) (ir/XVar "bpm")) (ir/XVar "bdiv")) 1.0 65534.0 12000.0))
+               (ir/SLet "d_r" f32 (clamp-f (ir/XFBin (ir/FMul) f32 (ir/XVar "d_l") (ir/XVar "rrat")) 1.0 65534.0 9000.0))
+               (ir/SLet "xL" f32 (safe-f (clamp-f (ir/XIn 0) -4.0 4.0 0.0)))
+               (ir/SLet "xR" f32 (safe-f (clamp-f (ir/XIn 1) -4.0 4.0 0.0)))
+               (ir/SLet "wp" i32 (ir/XIBin (ir/IAnd) i32 (ir/XLoad i32 "sh_wp" (ir/IConst 0)) (ir/XInt i32 65535)))
+               ;; Dual-tap octave-up pitch-shifter phase (`0..1023`), exact `w0 + w1 = 1` with `w0, w1 >= 0`.
+               (ir/SLet "ph_i" i32 (ir/XIBin (ir/IAnd) i32 (ir/XVar "wp") (ir/XInt i32 1023)))
+               (ir/SLet "ph_h" i32 (ir/XIBin (ir/IAnd) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "ph_i") (ir/XInt i32 512)) (ir/XInt i32 1023)))
+               (ir/SLet "td0" i32 (ir/XIBin (ir/ISubW) i32 (ir/XInt i32 1024) (ir/XVar "ph_i")))
+               (ir/SLet "td1" i32 (ir/XIBin (ir/ISubW) i32 (ir/XInt i32 1024) (ir/XVar "ph_h")))
+               (ir/SLet "h_ix" i32 (ir/XIBin (ir/IShrU) i32 (ir/XVar "ph_i") (ir/XInt i32 2)))
+               (ir/SLet "w0" f32 (clamp-f (ir/XLoad f32 "sh_hann" (ir/IMask 8 (ir/IVar "h_ix"))) 0.0 1.0 0.5))
+               (ir/SLet "w1" f32 (ir/XFBin (ir/FSub) f32 (kf32 1.0) (ir/XVar "w0")))))
+           (rd-l (emit-ring64k-read fused "sh_dl_l" "d_l" "rl" "tapL"))
+           (rd-r (emit-ring64k-read fused "sh_dl_r" "d_r" "rr" "tapR"))
+           (ps-l (emit-octave-up fused "sh_ps_l" "tapL" "octL" "psl"))
+           (ps-r (emit-octave-up fused "sh_ps_r" "tapR" "octR" "psr"))
+           (ap-l (emit-shimmer-ap4 fused 0 "octL" "difL"))
+           (ap-r (emit-shimmer-ap4 fused 1 "octR" "difR"))
+           ;; Ping-pong cross-feed (`R -> L`, `L -> R`) through pre-clamped `tanh_rat` limiter (`|fb_out| <= 0.92`).
+           (fb-mix
+             (list
+               (ir/SLet "wetL" f32 (fmac fused (ir/XVar "shim") (ir/XVar "difL")
+                                         (ir/XFBin (ir/FMul) f32 (ir/XVar "om_sh") (ir/XVar "tapL"))))
+               (ir/SLet "wetR" f32 (fmac fused (ir/XVar "shim") (ir/XVar "difR")
+                                         (ir/XFBin (ir/FMul) f32 (ir/XVar "om_sh") (ir/XVar "tapR"))))))
+           (lim-l (emit-tanh-rat fused (ir/XVar "wetR") "fl" "fbl_t"))
+           (lim-r (emit-tanh-rat fused (ir/XVar "wetL") "fr" "fbr_t"))
+           (tail
+             (list
+               (ir/SLet "fbL" f32 (safe-f (ir/XFBin (ir/FMul) f32 (ir/XVar "g_fb") (ir/XVar "fbl_t"))))
+               (ir/SLet "fbR" f32 (safe-f (ir/XFBin (ir/FMul) f32 (ir/XVar "g_fb") (ir/XVar "fbr_t"))))
+               (ir/SStore f32 "sh_fb_last" (ir/IConst 0) (ir/XVar "fbL"))
+               (ir/SStore f32 "sh_fb_last" (ir/IConst 1) (ir/XVar "fbR"))
+               (ir/SStore f32 "sh_dl_l" (ir/IMask 16 (ir/IVar "wp"))
+                          (safe-f (ir/XFBin (ir/FAdd) f32 (ir/XVar "xL") (ir/XVar "fbL"))))
+               (ir/SStore f32 "sh_dl_r" (ir/IMask 16 (ir/IVar "wp"))
+                          (safe-f (ir/XFBin (ir/FAdd) f32 (ir/XVar "xR") (ir/XVar "fbR"))))
+               (ir/SStore i32 "sh_wp" (ir/IConst 0)
+                          (ir/XIBin (ir/IAnd) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "wp") (ir/XInt i32 1)) (ir/XInt i32 65535)))
+               (ir/SOut 0 (safe-f (fmac fused (ir/XVar "mix") (ir/XVar "wetL")
+                                        (ir/XFBin (ir/FMul) f32 (ir/XVar "om_mix") (ir/XVar "xL")))))
+               (ir/SOut 1 (safe-f (fmac fused (ir/XVar "mix") (ir/XVar "wetR")
+                                        (ir/XFBin (ir/FMul) f32 (ir/XVar "om_mix") (ir/XVar "xR")))))))
+           (body (append head (append rd-l (append rd-r (append ps-l (append ps-r
+                   (append ap-l (append ap-r (append fb-mix (append lim-l (append lim-r tail)))))))))))
+           (st0 (ir/make-step "shim" (ir/SKFrame) 2 2 body))
+           (kern (ir/make-kernel "adsp_shimmer_delay" 128 2 2 (list 48000) 6 16 8 fused 1048576 regs (list st0)))
+           (consts (list (sc/make-constinit "sh_hann" (shimmer-hann-vals 0 nil)))))
+      (sc/program-build kern 0 ps nil nil nil (list (list (sc/WireIn 0) (sc/WireIn 1)))
+                        (list (sc/WireOut 0 0) (sc/WireOut 0 1)) nil consts nil))))
