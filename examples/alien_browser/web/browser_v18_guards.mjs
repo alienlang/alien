@@ -24,21 +24,64 @@ export function canDispatchPageInput(state) {
   );
 }
 
-// Validate Wasm binary memory ceiling: requires EXACTLY 1 declared memory with max <= maxPages and optional no-EH.
+// Validate Wasm binary memory ceiling: requires valid Wasm v1 magic, ZERO imported memories,
+// EXACTLY 1 declared bounded 32-bit memory with 0 <= min <= max <= maxPages, and optional no-EH.
 export function validateWasmMemoryCeiling(buf, maxPages = 1024, requireNoEh = true) {
   if (!buf || buf.byteLength < 8) return false;
   const b = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
-  let p = 8, memCount = 0, memMax = -1, hasTag = false;
-  const u = () => { let r = 0, s = 0; while (p < b.length) { const c = b[p++]; r |= (c & 127) << s; if (!(c & 128)) return r; s += 7; } return -1; };
+  if (b[0] !== 0x00 || b[1] !== 0x61 || b[2] !== 0x73 || b[3] !== 0x6d ||
+      b[4] !== 0x01 || b[5] !== 0x00 || b[6] !== 0x00 || b[7] !== 0x00) return false;
+  let p = 8, memCount = 0, memMax = -1, hasTag = false, seenMemSec = false;
+  const u = (lim) => {
+    let r = 0, mult = 1;
+    for (let i = 0; i < 5; i++) {
+      if (p >= lim) return -1;
+      const c = b[p++];
+      if (i === 4 && (c & 0xf0) !== 0) return -1;
+      r += (c & 127) * mult;
+      if (!(c & 128)) return r;
+      mult *= 128;
+    }
+    return -1;
+  };
   while (p < b.length) {
-    const id = b[p++], sz = u();
+    const id = b[p++];
+    const sz = u(b.length);
     if (sz < 0 || p + sz > b.length) return false;
     const end = p + sz;
     if (id === 13) hasTag = true;
+    if (id === 2) {
+      const cnt = u(end);
+      if (cnt < 0) return false;
+      for (let i = 0; i < cnt; i++) {
+        const ml = u(end);
+        if (ml < 0 || p + ml > end) return false;
+        p += ml;
+        const nl = u(end);
+        if (nl < 0 || p + nl > end) return false;
+        p += nl;
+        if (p >= end) return false;
+        const kind = b[p++];
+        if (kind === 2) return false; // imported memory bypass forbidden
+        if (kind === 0) { if (u(end) < 0) return false; }
+        else if (kind === 1) { if (p >= end) return false; p++; const fl = u(end); if (fl < 0 || u(end) < 0) return false; if (fl & 1) { if (u(end) < 0) return false; } }
+        else if (kind === 3) { if (p + 2 > end) return false; p += 2; }
+        else if (kind === 4) { if (p >= end) return false; p++; if (u(end) < 0) return false; }
+        else return false;
+      }
+      if (p !== end) return false;
+    }
     if (id === 5) {
-      const cnt = u();
+      if (seenMemSec) return false;
+      seenMemSec = true;
+      const cnt = u(end);
+      if (cnt !== 1) return false;
       memCount += cnt;
-      if (cnt === 1) { const fl = u(); u(); if (fl & 1) memMax = u(); }
+      const fl = u(end);
+      if (fl !== 1) return false; // require bounded 32-bit memory (max present, no memory64/shared)
+      const memMin = u(end);
+      memMax = u(end);
+      if (memMin < 0 || memMax < 0 || memMin > memMax || p !== end) return false;
     }
     p = end;
   }

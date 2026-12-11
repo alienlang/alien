@@ -77,6 +77,25 @@
 
   ;; --- URL & URLSearchParams (backed by `browser.sec_url`) ---
 
+  (def- hex-nib ((b i64)) -> i64
+    (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+          ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+          ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+          (t -1)))
+
+  (def- pct-dec-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 43) (pct-dec-go s (fx+ i 1) n (strbuf-push-byte! sb 32)))
+          ((and (fx= b 37) (fx< (fx+ i 2) n))
+           (let ((hi (hex-nib (byte s (fx+ i 1)))) (lo (hex-nib (byte s (fx+ i 2)))))
+             (if (and (fx>= hi 0) (fx>= lo 0))
+               (pct-dec-go s (fx+ i 3) n (strbuf-push-byte! sb (fxor (fxshl hi 4) lo)))
+               (pct-dec-go s (fx+ i 1) n (strbuf-push-byte! sb b)))))
+          (t (pct-dec-go s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
   (def- split-query-go ((q str) (i i64) (n i64) (cnt i64) (acc (list (pair str str)))) -> (list (pair str str))
     (if (or (fx>= i n) (fx>= cnt 128))
       (reverse acc)
@@ -84,8 +103,10 @@
              (e (if (fx< amp 0) n amp))
              (seg (sub q i e))
              (eq (bytes-find-byte seg 0 61))
-             (k (if (fx< eq 0) seg (sub seg 0 eq)))
-             (v (if (fx< eq 0) "" (sub seg (fx+ eq 1) (len seg)))))
+             (rk (if (fx< eq 0) seg (sub seg 0 eq)))
+             (rv (if (fx< eq 0) "" (sub seg (fx+ eq 1) (len seg))))
+             (k (pct-dec-go rk 0 (len rk) (strbuf-new (len rk))))
+             (v (pct-dec-go rv 0 (len rv) (strbuf-new (len rv)))))
         (split-query-go q (fx+ e 1) n (fx+ cnt 1) (if (fx> (len k) 0) (cons (cons k v) acc) acc)))))
 
   (def- format-query-go ((ps (list (pair str str))) (first bool) (sb !strbuf)) -> str
