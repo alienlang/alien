@@ -4041,6 +4041,18 @@ private fun xrtWave1CoreTailJobs(repo: Any?, needCd: Any?, envS: Any?): Any? {
                 xrtAlnScript(repo, "tests/compiler/r434_frontend_soundness_hygiene_test.aln", null),
                 envS
             )
+        ),
+        xrtMkJob(
+            "temp-cmd",
+            "o1-mv-leaf-abi-r4",
+            "",
+            listOf(
+                repo,
+                needCd,
+                "o1mvleaf",
+                xrtAlnScript(repo, "tests/multi_target/o1_mv_leaf_and_abi_r4_test.aln", null),
+                envS
+            )
         )
     )
 }

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 90 fns, 0 structs | 21 effectful]
+// [Alien pure view (cpp) | 92 fns, 0 structs | 21 effectful]
 
 #include <any>
 #include <cstddef>
@@ -482,12 +482,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_air_m4b_elf_from_prep(auto mod1c, auto mres0, auto o2, auto prof);
 [[nodiscard]] AlVal xa_air_m4b_verified_cmod_elf(auto cmod, auto prof);
 [[nodiscard]] AlVal xa_air_m4b_overlap_elf(auto mod1c, auto mres0, auto o2, auto prof);
+[[nodiscard]] AlVal xa_air_m4b_pre_jit_p(auto cmod0);
 [[nodiscard]] AlVal xa_air_m4b_rt_prep(auto task);
 [[nodiscard]] AlVal xa_air_m4b_rt_prep_index(auto task, auto index);
 [[nodiscard]] AlVal xa_air_m4b_static_pal_labels(auto pal);
 [[nodiscard]] AlVal xa_air_m4b_tag_tasks_loop(auto tasks, auto tag, auto i, auto acc);
 [[nodiscard]] AlVal xa_air_m4b_o2_inline_pick(auto cmod, auto plan0, auto top_fn);
 [[nodiscard]] AlVal xa_compile_air_m4b_cmod_elf(auto cmod, auto prof);
+[[nodiscard]] AlVal xa_air_m4b_o1_opt_pick(auto cmod, auto plan0, auto top_fn);
 [[nodiscard]] AlVal xa_compile_air_m4b_cmod_elf_chk(auto cmod, auto prof, auto chk);
 [[nodiscard]] AlVal xa_compile_air_m4b_cmod_elf_plan(auto cmod0, auto prof, auto chk);
 [[nodiscard]] AlVal xa_air_m4b_finish_hmod(auto cmod0, auto top_fn, auto prof, auto inline_p, auto no_inl, auto hmod);
@@ -1241,21 +1243,55 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Checked twin of `xa-compile-air-m4b-cmod-elf-chk`: the same `-O2` inline plan and inlining decisions, then one
+/// Checked twin of `xa-compile-air-m4b-cmod-elf-chk`: the same `-O2` or `-O1` plan and optimization decisions, then one
 /// sequential finish that verifies the optimized user AIR and every function's backend IR before emission.
 // effects: (!jit !try)
 [[nodiscard]] AlVal xa_air_m4b_verified_cmod_elf(auto cmod, auto prof) {
   const auto top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod), int64_t{0});
+  const auto o2 = xa_cmod_o2_p(cmod);
   const auto no_inl = xa_air_m4b_no_inline_p(cmod, prof);
-  const auto inline_p = al_and(
-    xa_cmod_o2_p(cmod),
+  const auto can_opt = ((!al_truthy(xa_cmod_sandbox_p(cmod))) && al_is_null(no_inl));
+  const auto inline_p = al_and(o2, [&]() -> AlVal { return can_opt; });
+  const auto o1_opt_p = al_and(
+    (!al_truthy(o2)),
     [&]() -> AlVal {
-      return ((!al_truthy(xa_cmod_sandbox_p(cmod))) && al_is_null(no_inl));
+      return al_and(
+        can_opt,
+        [&]() -> AlVal {
+          return ((al_fx_add(xa_list_len(xa_cmod_xcmfunord(cmod)), xa_list_len(xa_cmod_xcmtops(cmod))) <= int64_t{4096}) &&
+            (!al_truthy(xa_air_m4b_pre_jit_p(cmod))));
+        }
+      );
     }
   );
-  const auto plan = al_if(al_truthy(inline_p), [&]() { return xa_air_m4b_inline_plan(cmod); }, [&]() { return AlMap{}; });
-  if (al_len(plan) > int64_t{0}) {
+  const auto plan = [&]() -> AlVal {
+    if (al_truthy(inline_p)) {
+      return xa_air_m4b_inline_plan(cmod);
+    } else if (al_truthy(o1_opt_p)) {
+      return xa_air_m4b_o1_inline_plan(cmod);
+    } else {
+      return AlMap{};
+    }
+  }();
+  if (al_truthy(inline_p) && (al_len(plan) > int64_t{0})) {
     const auto pk = xa_air_m4b_o2_inline_pick(cmod, plan, top_fn);
+    return xa_air_m4b_finish_hmod_ir(
+      al_nth(int64_t{0}, pk),
+      top_fn,
+      nullptr,
+      nullptr,
+      true,
+      xa_air_mk_mod(
+        "module",
+        al_nth(int64_t{2}, pk),
+        al_nth(int64_t{1}, pk),
+        al_list("target-independent")
+      ),
+      true
+    );
+  } else if (al_truthy(o1_opt_p) &&
+    ((al_len(plan) > int64_t{0}) || al_truthy(xa_air_m4b_o1_has_rmv_p(cmod)))) {
+    const auto pk = xa_air_m4b_o1_opt_pick(cmod, plan, top_fn);
     return xa_air_m4b_finish_hmod_ir(
       al_nth(int64_t{0}, pk),
       top_fn,
@@ -2084,11 +2120,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// running a pending deferred type check `chk` inside the codegen wave.
 [[nodiscard]] AlVal xa_air_m4b_finish_hmod_par(auto cmod0, auto top_fn, auto prof, auto hfuncs, auto mod_data, auto chk) {
   const auto fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);
-  const auto wcr = xa_air_wproof_certify_fns_opt(hfuncs, xa_air_h2l_build_data_kinds(mod_data, AlMap{}));
+  const auto dk0 = xa_air_h2l_build_data_kinds(mod_data, AlMap{});
+  const auto hfuncs0 = al_if((al_truthy(xa_air_m4b_rmv_any_p(hfuncs)) && (!al_truthy(xa_air_m4b_any_raw_mv_p(hfuncs)))), [&]() { return xa_air_w13b_promote_mod(hfuncs, dk0); }, [&]() { return hfuncs; });
+  const auto wcr = xa_air_wproof_certify_fns_opt(hfuncs0, dk0);
   const auto data_kinds = al_tail(wcr);
   const auto kd_ctx = xa_air_opt_kd_collect_seeds(al_head(wcr), mod_data);
   const auto ptw = al_if((al_truthy(xa_cmod_o2_p(cmod0)) && al_is_null(prof)), [&]() { return xa_air_pwf_ptw_par_prep(al_head(wcr), data_kinds, mod_data, fn_lbl_map0); }, [&]() { return al_list(al_head(wcr), nullptr, nullptr); });
-  const auto reg_fns = al_if(al_is_null(al_nth(int64_t{2}, ptw)), [&]() { return hfuncs; }, [&]() { return xa_append_fast(hfuncs, al_nth(int64_t{2}, ptw)); });
+  const auto reg_fns = al_if(al_is_null(al_nth(int64_t{2}, ptw)), [&]() { return hfuncs0; }, [&]() { return xa_append_fast(hfuncs0, al_nth(int64_t{2}, ptw)); });
   const auto fn_lbl_map1 = xa_air_reg_lifted_lams_loop(reg_fns, fn_lbl_map0, int64_t{0});
   const auto cmod0b = xa_air_emit_lam_clos(reg_fns, fn_lbl_map1, top_fn, cmod0);
   const auto fn_lbl_map = xa_be_x64_fpx_label_map(fn_lbl_map1);
@@ -2116,7 +2154,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }();
   const auto u_hfns = al_if(al_is_null(al_head(l_sp)), [&]() { return al_head(f_sp); }, [&]() { return xa_append_fast(al_head(f_sp), xa_air_pwf_ptw_tag(al_head(l_sp), nullptr)); });
   const auto top_hfns = al_if(al_is_null(al_tail(l_sp)), [&]() { return al_tail(f_sp); }, [&]() { return xa_append_fast(al_tail(f_sp), xa_air_pwf_ptw_tag(al_tail(l_sp), nullptr)); });
-  const auto hjit = xa_air_m4b_hfuncs_jit_p(hfuncs);
+  const auto hjit = xa_air_m4b_hfuncs_jit_p(hfuncs0);
   const auto bclo_tbl = al_if(al_truthy(hjit), [&]() { return nullptr; }, [&]() { return xa_air_rt_bclo_table(); });
   const auto cmod_bclos0 = al_if(al_truthy(hjit), [&]() { return nullptr; }, [&]() { return xa_air_m4b_cmod_bclos_tbl(cmodp, bclo_tbl); });
   const auto pre_jit_p = al_or(hjit, [&]() -> AlVal { return xa_air_m4b_any_full_runtime_ref_p(cmod_bclos0); });
@@ -2124,7 +2162,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto id0 = xa_cmod_xcmid(cmodp);
   const auto n_u = xa_list_len(u_hfns);
   const auto nchunks = xa_air_choose_nchunks(n_u, pre_jit_p);
-  const auto u_weighted = al_if(al_truthy(xa_sb_has_p(xa_air_wproof_tbl_key(), data_kinds)), [&]() { return xa_air_weight_hfns_loop(u_hfns, nullptr); }, [&]() { return xa_air_weight_hfns_orig_loop(u_hfns, xa_air_hfn_weight_map(hfuncs, AlMap{}), nullptr); });
+  const auto u_weighted = al_if(al_truthy(xa_sb_has_p(xa_air_wproof_tbl_key(), data_kinds)), [&]() { return xa_air_weight_hfns_loop(u_hfns, nullptr); }, [&]() { return xa_air_weight_hfns_orig_loop(u_hfns, xa_air_hfn_weight_map(hfuncs0, AlMap{}), nullptr); });
   const auto u_chunks = xa_air_lpt_partition(u_weighted, nchunks);
   const auto k_user = xa_list_len(u_chunks);
   const auto target = xa_air_ra_target_x64();
@@ -2540,22 +2578,133 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   return xa_compile_air_m4b_cmod_elf_chk(cmod, prof, nullptr);
 }
 
+/// Single-pass `-O1` optimizer driver: lowers once, applies bounded tiny leaf `def-` inlining and closed-world in-place
+/// `_rmv` unboxing + `raw-mv` promotion, and compiles once (parallel LPT codegen for >= 64 functions).
+[[nodiscard]] AlVal xa_air_m4b_o1_opt_single_pass(auto cmod, auto plan0, auto chk) {
+  const auto top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod), int64_t{0});
+  const auto pk = xa_air_m4b_o1_opt_pick(cmod, plan0, top_fn);
+  const auto final_cmod = al_nth(int64_t{0}, pk);
+  const auto final_fns = al_nth(int64_t{1}, pk);
+  const auto data = al_nth(int64_t{2}, pk);
+  if (xa_list_len(final_fns) >= int64_t{64}) {
+    return xa_air_m4b_finish_hmod_par(final_cmod, top_fn, nullptr, final_fns, data, chk);
+  } else {
+    [[maybe_unused]] const auto _c = xa_air_run_deferred_chk(chk);
+    return xa_air_m4b_finish_hmod(
+      final_cmod,
+      top_fn,
+      nullptr,
+      nullptr,
+      true,
+      xa_air_mk_mod("module", data, final_fns, al_list("target-independent"))
+    );
+  }
+}
+
+/// Lower once and apply `-O1` strictly trap-free tiny leaf inlining (without shaking helpers or cloning generic local
+/// wrappers) plus closed-world in-place `_rmv` `f64` slot unboxing and `raw-mv` promotion. Returns `(cmod fns data)`.
+[[nodiscard]] AlVal xa_air_m4b_o1_opt_pick(auto cmod, auto plan0, auto top_fn) {
+  const auto sr = xa_air_l_scan_cmod(cmod, top_fn, nullptr);
+  const auto sigs = [&]() -> AlVal {
+    if (al_truthy(xa_air_err_p(sr))) {
+      throw std::runtime_error(al_str(al_tail(sr)));
+    } else {
+      return al_nth(int64_t{0}, al_tail(sr));
+    }
+  }();
+  const auto plan = al_if((al_len(plan0) == int64_t{0}), [&]() { return plan0; }, [&]() { return xa_air_m4b_inline_plan_duals(al_map_keys(plan0), sigs, plan0); });
+  const auto defs = al_nth(int64_t{1}, al_tail(sr));
+  const auto pure_clo = xa_air_l_cmod_pure_clo_p(cmod, true);
+  const auto hd = xa_air_m4b_lower_defs_par(defs, sigs, top_fn, pure_clo);
+  const auto fns0 = xa_air_l_tag_mod_locals(al_head(hd), cmod, top_fn, nullptr);
+  const auto data = al_tail(hd);
+  const auto kinds = xa_air_opt_h_inline_build_data_kinds(data, AlMap{});
+  const auto cands0 = [&]() -> AlVal {
+    if (al_len(plan) == int64_t{0}) {
+      return AlMap{};
+    } else {
+      return xa_air_m4b_inline_air_candidates(
+        fns0,
+        plan,
+        sigs,
+        kinds,
+        xa_air_l_build_fn_map(fns0, AlMap{}),
+        AlMap{}
+      );
+    }
+  }();
+  const auto cp = al_if((al_len(cands0) == int64_t{0}), [&]() { return al_cons(AlMap{}, AlMap{}); }, [&]() { return xa_air_m4b_o1_leaf_cands(al_map_keys(cands0), cands0, plan, AlMap{}, AlMap{}); });
+  const auto cands = al_head(cp);
+  const auto micro = al_tail(cp);
+  const auto fns1 = [&]() -> AlVal {
+    if (al_len(cands) == int64_t{0}) {
+      return fns0;
+    } else {
+      const auto thin = xa_air_m4b_name_set(al_map_keys(cands), AlMap{});
+      const auto room = al_fx_div(al_fx_mul(int64_t{15}, al_fx_add(xa_air_m4b_fns_insts(fns0, int64_t{0}), int64_t{200})), int64_t{1000});
+      const auto p1 = xa_air_m4b_thin_pass(fns0, cands, thin, true, room, nullptr, nullptr);
+      const auto p2 = [&]() -> AlVal {
+        if (al_len(micro) == int64_t{0}) {
+          return p1;
+        } else {
+          return xa_air_m4b_thin_pass(
+            al_nth(int64_t{0}, p1),
+            micro,
+            xa_air_m4b_name_set(al_map_keys(micro), AlMap{}),
+            nullptr,
+            al_nth(int64_t{1}, p1),
+            al_nth(int64_t{2}, p1),
+            nullptr
+          );
+        }
+      }();
+      if (al_truthy(al_nth(int64_t{2}, p2))) {
+        return xa_air_m4b_f64_clean_changed(fns0, al_nth(int64_t{0}, p2), kinds, nullptr);
+      } else {
+        return fns0;
+      }
+    }
+  }();
+  const auto fns1b = al_if((xa_list_len(fns1) < int64_t{64}), [&]() { return xa_air_opt_h_inline_local_fns(fns1, al_put(kinds, al_sym("keep-frames"), true)); }, [&]() { return fns1; });
+  const auto fns2 = xa_air_ipa_plist_mod(xa_air_m4b_o1_unbox_rmv_fns(fns1b, kinds), kinds);
+  return al_list(cmod, fns2, data);
+}
+
 /// `xa-compile-air-m4b-cmod-elf` with a pending deferred frontend type check `chk` (or `nil`), which runs as a task of
 /// the parallel codegen wave, or before codegen on the sequential paths. A `--caps` build inlines like any other: the
 /// frontend has already checked the whole program against its grant, and every inlinee is capability-free
 /// (xa-air-m4b-inline-capfree-p); only the sandbox (whose step budget counts calls) keeps its calls.
 // effects: (!jit !try)
 [[nodiscard]] AlVal xa_compile_air_m4b_cmod_elf_chk(auto cmod, auto prof, auto chk) {
-  const auto enabled = al_and(
-    xa_cmod_o2_p(cmod),
+  const auto o2 = xa_cmod_o2_p(cmod);
+  const auto can_opt = ((!al_truthy(xa_cmod_sandbox_p(cmod))) &&
+    (!(al_truthy(xa_air_m4b_no_inline_p(cmod, prof)))));
+  const auto n_f0 = al_fx_add(xa_list_len(xa_cmod_xcmfunord(cmod)), xa_list_len(xa_cmod_xcmtops(cmod)));
+  const auto o1_small_p = al_and(
+    (!al_truthy(o2)),
     [&]() -> AlVal {
-      return ((!al_truthy(xa_cmod_sandbox_p(cmod))) &&
-        (!(al_truthy(xa_air_m4b_no_inline_p(cmod, prof)))));
+      return al_and(
+        can_opt,
+        [&]() -> AlVal {
+          return ((n_f0 < int64_t{64}) && (!al_truthy(xa_air_m4b_pre_jit_p(cmod))));
+        }
+      );
     }
   );
-  const auto plan = al_if(al_truthy(enabled), [&]() { return xa_air_m4b_inline_plan(cmod); }, [&]() { return AlMap{}; });
-  if (al_len(plan) > int64_t{0}) {
+  const auto plan = [&]() -> AlVal {
+    if (al_truthy(o2) && al_truthy(can_opt)) {
+      return xa_air_m4b_inline_plan(cmod);
+    } else if (al_truthy(o1_small_p)) {
+      return xa_air_m4b_o1_inline_plan(cmod);
+    } else {
+      return AlMap{};
+    }
+  }();
+  if (al_truthy(o2) && (al_len(plan) > int64_t{0})) {
     return xa_air_m4b_o2_inline_single_pass(cmod, plan, chk);
+  } else if (al_truthy(o1_small_p) &&
+    ((al_len(plan) > int64_t{0}) || al_truthy(xa_air_m4b_o1_has_rmv_p(cmod)))) {
+    return xa_air_m4b_o1_opt_single_pass(cmod, plan, chk);
   } else {
     return xa_compile_air_m4b_cmod_elf_plan(cmod, prof, chk);
   }
@@ -2627,16 +2776,43 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       const auto id0 = xa_cmod_xcmid(cmodp);
       const auto bclo_tbl = al_if(al_truthy(pre_jit_p), [&]() { return nullptr; }, [&]() { return xa_air_rt_bclo_table(); });
       const auto target = xa_air_ra_target_x64();
-      const auto wopts = al_list(
-        pre_jit_p,
-        prof,
-        inline_p,
-        xa_air_l_cmod_pure_clo_p(cmod0, true),
-        bclo_tbl,
-        target
-      );
+      const auto pure_clo = xa_air_l_cmod_pure_clo_p(cmod0, true);
       const auto nchunks = xa_air_choose_nchunks(xa_list_len(defs), pre_jit_p);
-      const auto u_chunks = xa_air_lpt_partition(xa_air_weight_defs_loop(defs, nullptr), nchunks);
+      const auto o1_par_p = ((!al_truthy(xa_cmod_o2_p(cmod0))) &&
+        al_is_null(sb) &&
+        al_is_null(no_inl) &&
+        (!al_truthy(pre_jit_p)));
+      const auto o1_prep = al_if(al_truthy(o1_par_p), [&]() { return xa_air_m4b_o1_par_prep(cmod0, fn_sigs, defs, top_defs, top_fn, pure_clo, nchunks); }, [&]() { return nullptr; });
+      const auto u_chunks = al_if(al_is_null(o1_prep), [&]() { return xa_air_lpt_partition(xa_air_weight_defs_loop(defs, nullptr), nchunks); }, [&]() { return al_nth(int64_t{0}, o1_prep); });
+      const auto has_rc = al_and((!al_is_null(o1_prep)), [&]() -> AlVal { return al_nth(int64_t{1}, o1_prep); });
+      const auto o1_std_ctx = [&]() -> AlVal {
+        if ((!al_is_null(o1_prep)) && (al_len(al_nth(int64_t{2}, o1_prep)) > int64_t{0})) {
+          return al_list(
+            al_nth(int64_t{2}, o1_prep),
+            al_nth(int64_t{3}, o1_prep),
+            al_nth(int64_t{4}, o1_prep),
+            nullptr,
+            nullptr
+          );
+        } else {
+          return nullptr;
+        }
+      }();
+      const auto o1_rmv_ctx = [&]() -> AlVal {
+        if (al_truthy(has_rc)) {
+          return al_list(
+            al_nth(int64_t{2}, o1_prep),
+            al_nth(int64_t{3}, o1_prep),
+            al_nth(int64_t{4}, o1_prep),
+            true,
+            al_nth(int64_t{5}, o1_prep)
+          );
+        } else {
+          return nullptr;
+        }
+      }();
+      const auto wopts = al_if(al_list_empty(o1_std_ctx), [&]() { return al_list(pre_jit_p, prof, inline_p, pure_clo, bclo_tbl, target); }, [&]() { return al_list(pre_jit_p, prof, inline_p, pure_clo, bclo_tbl, target, o1_std_ctx); });
+      const auto wopts_rc = al_if(al_list_empty(o1_rmv_ctx), [&]() { return wopts; }, [&]() { return al_list(pre_jit_p, prof, inline_p, pure_clo, bclo_tbl, target, o1_rmv_ctx); });
       const auto k_user = xa_list_len(u_chunks);
       if (al_truthy(pre_jit_p)) {
         const auto u_tasks = xa_air_m4b_mk_def_tasks(
@@ -2670,18 +2846,45 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         }();
         return xa_air_m4b_finish_unified_jit(cmodp, top_fn, u_tasks, top_task, k_user, id0, chk);
       } else {
-        const auto u_tasks = xa_air_m4b_mk_def_tasks(
-          u_chunks,
-          int64_t{0},
-          id0,
-          cmodw,
-          fn_sigs,
-          fn_lbl_map0,
-          top_fn,
-          wopts,
-          nullptr,
-          nullptr
-        );
+        const auto u_tasks = [&]() -> AlVal {
+          if (al_truthy(has_rc)) {
+            return al_cons(al_list(
+              int64_t{0},
+              (id0 + int64_t{10000000}),
+              int64_t{1000000},
+              al_head(u_chunks),
+              cmodw,
+              fn_sigs,
+              fn_lbl_map0,
+              top_fn,
+              wopts_rc
+            ), xa_air_m4b_mk_def_tasks(
+              al_tail(u_chunks),
+              int64_t{1},
+              id0,
+              cmodw,
+              fn_sigs,
+              fn_lbl_map0,
+              top_fn,
+              wopts,
+              nullptr,
+              nullptr
+            ));
+          } else {
+            return xa_air_m4b_mk_def_tasks(
+              u_chunks,
+              int64_t{0},
+              id0,
+              cmodw,
+              fn_sigs,
+              fn_lbl_map0,
+              top_fn,
+              wopts,
+              nullptr,
+              nullptr
+            );
+          }
+        }();
         const auto has_top = (!al_is_null(top_defs));
         const auto all_tasks = xa_air_list_to_vec(
           [&]() -> AlVal {
