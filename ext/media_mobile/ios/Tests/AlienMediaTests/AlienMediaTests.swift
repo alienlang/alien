@@ -340,4 +340,50 @@ final class AlienMediaTests: XCTestCase {
         XCTAssertEqual(meta.exif?.prefix(3), Data([0x49, 0x49, 42]))
         XCTAssertEqual(meta.xmp, Data("<x:xmpmeta/>".utf8))
     }
+
+    func testDecodeThumbnail() throws {
+        if Self.isDecodeOnlyProfile {
+            XCTAssertThrowsError(try AlienMedia.decodeThumbnail(Self.tinyPng, maxWidth: 16, maxHeight: 16)) { err in
+                guard case AlienMediaError.profileDisabled = err else {
+                    return XCTFail("expected profileDisabled for decodeThumbnail in decode profile, got \(err)")
+                }
+            }
+            return
+        }
+
+        let w = 16, h = 12
+        var rgb = Data(count: w * h * 3)
+        for y in 0..<h {
+            for x in 0..<w {
+                let off = (y * w + x) * 3
+                rgb[off] = UInt8((x * 15) & 0xff)
+                rgb[off + 1] = UInt8((y * 20) & 0xff)
+                rgb[off + 2] = 128
+            }
+        }
+        let jpg = try AlienMedia.encode(pixels: rgb, width: w, height: h, pixelFormat: .rgb8, format: .jpeg, quality: 90)
+        let withOri6 = Self.injectJpegMeta(jpg, orientation: 6)
+
+        var limAuto = AlienMedia.defaultLimits()
+        limAuto.auto_orient = 1
+        let thAuto = try AlienMedia.decodeThumbnail(withOri6, maxWidth: 8, maxHeight: 8, limits: limAuto)
+        XCTAssertEqual(thAuto.width, 6)
+        XCTAssertEqual(thAuto.height, 8)
+        XCTAssertEqual(thAuto.orientation, 6)
+        XCTAssertTrue(thAuto.orientationApplied)
+
+        var limRaw = AlienMedia.defaultLimits()
+        limRaw.auto_orient = 0
+        let thRaw = try AlienMedia.decodeThumbnail(withOri6, maxWidth: 8, maxHeight: 8, limits: limRaw)
+        XCTAssertEqual(thRaw.width, 8)
+        XCTAssertEqual(thRaw.height, 6)
+        XCTAssertEqual(thRaw.orientation, 6)
+        XCTAssertFalse(thRaw.orientationApplied)
+
+        XCTAssertThrowsError(try AlienMedia.decodeThumbnail(jpg, maxWidth: 0, maxHeight: 8)) { err in
+            guard case AlienMediaError.invalidArg = err else {
+                return XCTFail("expected invalidArg for maxWidth=0, got \(err)")
+            }
+        }
+    }
 }
