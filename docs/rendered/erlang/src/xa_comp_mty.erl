@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 148 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 149 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_mty_spec_p/1, xa_mty_marker_spec/1, xa_mty_legacy_inner_p/1, xa_mty_members_loop/3, xa_mty_members/2, xa_mty_nom/1, xa_mty_var_classes/2, xa_mty_nom_classes/2, xa_mty_base_classes/2, xa_mty_nt_classes/2, xa_mty_nt_cls_loop/3, xa_mty_nt_base_str/1, xa_mty_nt_may_p/4, xa_mty_nt_test_all_p/1, xa_mty_nt_rt_member/2, xa_mty_rt_nom_p/3, xa_mty_rt_nom_loop/2, xa_mty_nt_member_p/2, xa_mty_classes/2, xa_mty_atoms/4, xa_mty_atoms_of/3, xa_mty_has_any_p/1, xa_mty_pfx_p/2, xa_mty_ty_term/2, xa_mty_sub_p/3, xa_mty_holes_p/3, xa_mty_claim_p/2, xa_mty_exact_loop/2, xa_mty_field_types/2, xa_mty_exact_p/3, xa_mty_vecp_cls_p/1, xa_mty_vec_sym_p/3, xa_mty_hdr_mems_p/3, xa_mty_hdr_cls_p/2, xa_mty_hdr_kind/2, xa_mty_nom_may_p/4, xa_mty_str_may_p/4, xa_mty_recs_disjoint_p/3, xa_mty_lacks_req_p/2, xa_mty_sing_clash_p/3, xa_mty_tm_may_p/4, xa_mty_tm_covers_p/5, xa_mty_tms_may_p/4, xa_mty_tms_covers_p/5, xa_mty_ty_info/2, xa_mty_pat_rec_disjoint_p/4, xa_mty_omits_req_p/2, xa_mty_pat_key_clash_p/3, xa_mty_err/2, xa_mty_raw_disp/1, xa_mty_fmt/2, xa_mty_lit_may_p/2, xa_mty_sums_may_p/4, xa_mty_sum_may_p/4, xa_mty_sums_covers_p/4, xa_mty_sum_covers_p/4, xa_mty_sub_ok_p/3, xa_mty_ty_covers_all_p/3, xa_mty_covers_atoms_p/5, xa_mty_rec_fields_ok_p/3, xa_mty_all_listed_p/2, xa_mty_rec_covers_p/5, xa_mty_uncovered/5, xa_mty_any_may_p/4, xa_mty_atom_disp/3, xa_mty_chk_admissible/5, xa_mty_adm_loop/8, xa_mty_adm_bad_p/6, xa_mty_tms_forge_p/4, xa_mty_tm_forge_p/4, xa_mty_rec_fld_bad_p/3, xa_mty_rec_fld_loop/3, xa_mty_key_type/3, xa_mty_type_adm_bad_p/3, xa_mty_atoms_adm_bad_p/6, xa_mty_adm_hint/3, xa_mty_nt_tms_may_p/4, xa_mty_chk_nom_adm/6, xa_mty_nom_nt_hit/4, xa_mty_rec_nt_atom/4, xa_mty_nom_nt_atom/4, xa_mty_nom_forge_p/4, xa_mty_forge_p/5, xa_mty_payload_p/3, xa_mty_vars_payload_p/2, xa_mty_raw_struct_p/2, xa_mty_rigid_p/1, xa_mty_vec_forge_bad_p/4, xa_mty_vars_bad_p/6, xa_mty_flds_bad_p/4, xa_mty_vec_slots/3, xa_mty_rep_n/3, xa_mty_het_slots/4, xa_mty_slots_ok_p/3, xa_mty_slot_ok_p/3, xa_mty_rec_members/2, xa_mty_chk_rec_single/3, xa_mty_chk_rec_arm/7, xa_mty_chk_rec_opt_only/3, xa_mty_chk_reach/8, xa_mty_info_missing/2, xa_mty_chk_exhaust/6, xa_mty_arm_loop/8, xa_mty_analyze/4, xa_mty_nt_over_nom/3, xa_mty_nt_over_loop/3, xa_mty_chk_nom_member/3, xa_mty_tag_var_info/2, xa_mty_chk_legacy_unk_nom/6, xa_mty_chk_legacy_and/4, xa_mty_chk_legacy_case_arms/5, xa_mty_chk_legacy_case/5, xa_mty_cx/2, xa_mty_res_idx/5, xa_mty_join_all/3, xa_mty_drop_nil/2, xa_mty_join_raw/3, xa_mty_join_fold/3, xa_mty_join_lossy_p/3, xa_mty_any_cand_p/2, xa_mty_all_same_p/3, xa_mty_loose_p/2, xa_mty_open_or_inf_p/3, xa_mty_clip/5, xa_mty_chk_widen/3, xa_mty_same_adt_p/3, xa_mty_residual/3, xa_mty_chk_adm_at/3, xa_mty_chk_var_at/3, xa_mty_binder_type/4, xa_mty_open_adt/2, xa_mty_no_eff_params_p/1, xa_mty_nils/2, xa_mty_member_field/4, xa_mty_open_field/3, xa_mty_may_map_p/2, xa_mty_cls_map_p/1, xa_mty_unk_field/2, xa_mty_tp_field/3, xa_mty_nt_field/2, xa_mty_field_cands/7, xa_mty_filter_rec/5, xa_mty_field_type/6, xa_mty_nonnil/2, xa_mty_sync/4, xa_mty_msrc/5, xa_mty_eval_dflt/5, xa_mty_eval/6]).
+-export([xa_mty_spec_p/1, xa_mty_marker_spec/1, xa_mty_legacy_inner_p/1, xa_mty_members_loop/3, xa_mty_members/2, xa_mty_nom/1, xa_mty_var_classes/2, xa_mty_nom_classes/2, xa_mty_base_classes/2, xa_mty_nt_classes/2, xa_mty_nt_cls_loop/3, xa_mty_nt_base_str/1, xa_mty_nt_may_p/4, xa_mty_nt_test_all_p/1, xa_mty_nt_rt_member/2, xa_mty_rt_nom_p/3, xa_mty_rt_nom_loop/2, xa_mty_nt_member_p/2, xa_mty_classes/2, xa_mty_atoms/4, xa_mty_atoms_of/3, xa_mty_has_any_p/1, xa_mty_pfx_p/2, xa_mty_ty_term/2, xa_mty_sub_p/3, xa_mty_holes_p/3, xa_mty_claim_p/2, xa_mty_exact_loop/2, xa_mty_field_types/2, xa_mty_exact_p/3, xa_mty_vecp_cls_p/1, xa_mty_vec_sym_p/3, xa_mty_hdr_mems_p/3, xa_mty_hdr_cls_p/2, xa_mty_hdr_kind/2, xa_mty_nom_may_p/4, xa_mty_str_may_p/4, xa_mty_recs_disjoint_p/3, xa_mty_lacks_req_p/2, xa_mty_sing_clash_p/3, xa_mty_tm_may_p/4, xa_mty_tm_covers_p/5, xa_mty_tms_may_p/4, xa_mty_tms_covers_p/5, xa_mty_ty_info/2, xa_mty_pat_rec_disjoint_p/4, xa_mty_omits_req_p/2, xa_mty_pat_key_clash_p/3, xa_mty_err/2, xa_mty_raw_disp/1, xa_mty_fmt/2, xa_mty_lit_may_p/2, xa_mty_sums_may_p/4, xa_mty_sum_may_p/4, xa_mty_sums_covers_p/4, xa_mty_sum_covers_p/4, xa_mty_sub_ok_p/3, xa_mty_ty_covers_all_p/3, xa_mty_covers_atoms_p/5, xa_mty_rec_fields_ok_p/3, xa_mty_all_listed_p/2, xa_mty_rec_covers_p/5, xa_mty_uncovered/5, xa_mty_any_may_p/4, xa_mty_atom_disp/3, xa_mty_chk_admissible/5, xa_mty_adm_loop/8, xa_mty_adm_bad_p/6, xa_mty_tms_forge_p/4, xa_mty_tm_forge_p/4, xa_mty_rec_fld_bad_p/3, xa_mty_rec_fld_loop/3, xa_mty_key_type/3, xa_mty_type_adm_bad_p/3, xa_mty_atoms_adm_bad_p/6, xa_mty_adm_hint/3, xa_mty_nt_tms_may_p/4, xa_mty_chk_nom_adm/6, xa_mty_nom_nt_hit/4, xa_mty_rec_nt_atom/4, xa_mty_nom_nt_atom/4, xa_mty_nom_forge_p/4, xa_mty_forge_p/5, xa_mty_payload_p/3, xa_mty_vars_payload_p/2, xa_mty_raw_struct_p/2, xa_mty_rigid_p/1, xa_mty_vec_forge_bad_p/4, xa_mty_vars_bad_p/6, xa_mty_flds_bad_p/4, xa_mty_vec_slots/3, xa_mty_rep_n/3, xa_mty_het_slots/4, xa_mty_slots_ok_p/3, xa_mty_slot_ok_p/3, xa_mty_rec_members/2, xa_mty_chk_rec_single/3, xa_mty_chk_rec_arm/7, xa_mty_chk_rec_opt_only/3, xa_mty_chk_reach/8, xa_mty_info_missing/2, xa_mty_gradual_any_p/2, xa_mty_chk_exhaust/6, xa_mty_arm_loop/8, xa_mty_analyze/4, xa_mty_nt_over_nom/3, xa_mty_nt_over_loop/3, xa_mty_chk_nom_member/3, xa_mty_tag_var_info/2, xa_mty_chk_legacy_unk_nom/6, xa_mty_chk_legacy_and/4, xa_mty_chk_legacy_case_arms/5, xa_mty_chk_legacy_case/5, xa_mty_cx/2, xa_mty_res_idx/5, xa_mty_join_all/3, xa_mty_drop_nil/2, xa_mty_join_raw/3, xa_mty_join_fold/3, xa_mty_join_lossy_p/3, xa_mty_any_cand_p/2, xa_mty_all_same_p/3, xa_mty_loose_p/2, xa_mty_open_or_inf_p/3, xa_mty_clip/5, xa_mty_chk_widen/3, xa_mty_same_adt_p/3, xa_mty_residual/3, xa_mty_chk_adm_at/3, xa_mty_chk_var_at/3, xa_mty_binder_type/4, xa_mty_open_adt/2, xa_mty_no_eff_params_p/1, xa_mty_nils/2, xa_mty_member_field/4, xa_mty_open_field/3, xa_mty_may_map_p/2, xa_mty_cls_map_p/1, xa_mty_unk_field/2, xa_mty_tp_field/3, xa_mty_nt_field/2, xa_mty_field_cands/7, xa_mty_filter_rec/5, xa_mty_field_type/6, xa_mty_nonnil/2, xa_mty_sync/4, xa_mty_msrc/5, xa_mty_eval_dflt/5, xa_mty_eval/6]).
 
 %% Marker spec heads the checker types itself.
 xa_mty_spec_p(Q) ->
@@ -1841,9 +1841,34 @@ xa_mty_info_missing(D, Info) ->
         end
     end.
 
-%% Exhaustiveness (rule 7): every residual atom must be covered by the variant matrix, unless an `any` atom exists.
+%% True when an atom list holds a gradual `any` member (plain `any`, explicit `("ea")`, or an unbound inference
+%% variable) rather than a rigid type parameter `("tp" ...)` or opaque `"__unk__"`.
+xa_mty_gradual_any_p(Atoms, Ms) ->
+    case (Atoms =:= nil orelse Atoms =:= []) of
+        true -> nil;
+        false -> case ((al_cdr(al_car(Atoms)) =:= "ANY") andalso
+            al_truthy(begin
+                M = al_nth(al_car(al_car(Atoms)), Ms),
+                case (M =:= nil orelse M =:= []) of
+                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                    _ ->
+                        case xa_gtyp_ea_p(M) of
+                            AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                            _ ->
+                                ((is_list(M) andalso M =/= []) andalso (al_car(M) =:= "uv"))
+                        end
+                end
+            end)) of
+            true -> true;
+            false -> xa_mty_gradual_any_p(al_cdr(Atoms), Ms)
+        end
+    end.
+
+%% Exhaustiveness (rule 7): every residual atom must be covered by the variant matrix, unless a gradual `any` atom
+%% exists outside `--strict-types` (rigid type parameters `("tp" ...)` and opaque `"__unk__"` always require coverage).
 xa_mty_chk_exhaust(Res, Atoms, Ms, St, Info, Cx) ->
-    case al_truthy(xa_mty_has_any_p(Atoms)) of
+    case (al_null(xa_gtyp_subst_strict_p(al_nth(0, Cx))) andalso
+        al_truthy(xa_mty_gradual_any_p(Atoms, Ms))) of
         true -> true;
         false -> case (Res =:= nil orelse Res =:= []) of
             true -> true;

@@ -1428,7 +1428,8 @@ pub fn xa_trmp_ptys(ps: Val, acc: Val) -> Val {
 
 /// Expected types of the arguments of a constructor under the expected type `w` of the whole call (Section 2.6
 /// table): `cons` / `list` / `vec` / `values` / `map` / `?` and struct or ADT constructors; nil when none.
-pub fn xa_trmp_want_ctor(hn: Val, n: Val, w0: Val, ctx: Val) -> Val {
+pub fn xa_trmp_want_ctor(hn0: Val, n: Val, w0: Val, ctx: Val) -> Val {
+    let hn = xa_bi_name(hn0);
     let w = xa_trmp_unopt(w0);
     let wh = (if (pairp(w) && symbolp(head(w))) { string_downcase(head(w).to_string()) } else { None });
     let wa = (if pairp(w) { tail(w) } else { None });
@@ -1469,7 +1470,7 @@ pub fn xa_trmp_want_ctor(hn: Val, n: Val, w0: Val, ctx: Val) -> Val {
             None
         }
     } else {
-        xa_trmp_want_fields(hn, w, ctx)
+        xa_trmp_want_fields(hn0, w, ctx)
     }
 }
 

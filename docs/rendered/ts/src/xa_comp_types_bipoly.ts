@@ -3756,6 +3756,7 @@ export function xaGtypChkApplyEachClaim(hn: unknown, ets: unknown, tk: unknown, 
   const _bs = xaGtypChkApplySinks(hn, ets, tk, state, dyn);
   const sp = al_vec_ref(state, 10n);
   if ((al_truthy(xaGtypEffClaimP([tk], head(dyn), 0n)) ||
+    al_truthy(xaGtypTypeHasNtP(tk, al_vec_ref(state, 3n), head(dyn))) ||
     (al_truthy(sp) &&
       (al_truthy(xaGtypTypeHasTypedPidP(tk, head(dyn))) || al_truthy(xaGtypTypeHasFnP(tk, head(dyn))))))) {
     return xaGtypChkApplyHardLoop(hn, ets, tk, state, dyn);
@@ -3793,7 +3794,7 @@ export function xaGtypChkApplySinks(hn: unknown, ets: unknown, tk: unknown, stat
   }
 }
 
-/** Worker of `xa-gtyp-chk-apply-each-claim` for a claiming, strict typed-pid, or strict function parameter type `tk`. */
+/** Worker of `xa-gtyp-chk-apply-each-claim` for a claiming, newtype, strict typed-pid, or strict function parameter `tk`. */
 export function xaGtypChkApplyHardLoop(hn: unknown, ets: unknown, tk: unknown, state: unknown, dyn: unknown): unknown {
   if ((ets === null)) {
     return dyn;
@@ -3801,7 +3802,9 @@ export function xaGtypChkApplyHardLoop(hn: unknown, ets: unknown, tk: unknown, s
     const ta = head(ets);
     if (((ta === null) &&
       al_truthy(al_vec_ref(state, 10n)) &&
-      (al_truthy(xaGtypTypeHasTypedPidP(tk, head(dyn))) || al_truthy(xaGtypTypeHasFnP(tk, head(dyn)))))) {
+      (al_truthy(xaGtypTypeHasTypedPidP(tk, head(dyn))) ||
+        al_truthy(xaGtypTypeHasFnP(tk, head(dyn))) ||
+        al_truthy(xaGtypTypeHasNtP(tk, al_vec_ref(state, 3n), head(dyn)))))) {
       throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": argument to " + (hn + (" expected " + (xaGtypFmtEval(tk, head(dyn), null) + ", got any")))))));
     } else {
       return xaGtypChkApplyHardLoop(hn, tail(ets), tk, state, xaGtypChkArgPairs(hn, [ta], [tk], state, dyn));

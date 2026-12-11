@@ -148,12 +148,12 @@ func xaRevPrependSafe(_ xs: Any?, _ acc: Any?) -> Any? {
     }
 }
 
-/// Desugars alternating key/value pairs from `(map ...)` into nested `(map-put ...)` calls.
+/// Desugars alternating key/value pairs from `(map ...)` into shadow-proof nested `(__xa_b_map-put ...)` calls.
 func xaMacBuildMapPut(_ kvs: Any?, _ acc: Any?) -> Any? {
     if (kvs == nil || kvs.1 == nil) {
         return acc
     } else {
-        return xaMacBuildMapPut(kvs.1.1, ["map-put", acc, kvs.0, kvs.1.0])
+        return xaMacBuildMapPut(kvs.1.1, ["__xa_b_map-put", acc, kvs.0, kvs.1.0])
     }
 }
 
