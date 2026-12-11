@@ -118,21 +118,66 @@
                  (ir/XCvt (ir/BitsFI) f32 i32
                           (ir/XFUn (ir/FCanon) f32 (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XVar "s_h2b") (f32b 0)))))))))
 
-;; Build `adsp_x64_m1`: M1 regression kernel for `IAdd (IClamp -4 10 d) (IConst 4)` with negative `d = -4`
-;; (must emit `movsxd` and index slot 0, never `slab + 16 GiB`!).
+;; Build `adsp_x64_m1`: M5-1 M1 (`IAdd (IClamp -4 10 d) (IConst 4)` with negative `d = -4`) AND
+;; M6-1 MEDIUM regression (deeply nested balanced `TF32x4` tree forcing 32B YMM eval spills inside widened `SKBlock` `SFor`).
 (def- x64-m1-program () -> sc/Program
-  (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
-         (regs (list (ir/make-region "m1_st" (ir/EI32) 20 16 (ir/KState) "n0")))
-         (body (list (ir/SStore i32 "m1_st" (ir/IConst 0) (i32c 101))
+  (let* ((f32 (ir/TF32)) (f32x4 (ir/TF32x4)) (i32 (ir/TI32))
+         (regs (list (ir/make-region "m1_st" (ir/EI32) 20 16 (ir/KState) "n0")
+                     (ir/make-region "y_in" (ir/EF32) 32 16 (ir/KState) "n0")
+                     (ir/make-region "y_out" (ir/EF32) 16 16 (ir/KState) "n0")))
+         (lv (lambda ((k i64)) -> ir/Expr
+               (ir/XLoad f32x4 "y_in" (ir/IAdd (ir/IMulc 4 (ir/IVar "i")) (ir/IConst k)))))
+         (mk-pair (lambda ((k0 i64) (k1 i64) (k2 i64) (k3 i64)) -> ir/Expr
+                    (ir/XFBin (ir/FAdd) f32x4
+                              (ir/XFBin (ir/FMul) f32x4 (funcall lv k0) (funcall lv k1))
+                              (ir/XFBin (ir/FMul) f32x4 (funcall lv k2) (funcall lv k3)))))
+         (deep-tree
+           (ir/XFBin (ir/FAdd) f32x4
+                     (ir/XFBin (ir/FMul) f32x4 (funcall mk-pair 0 4 8 12) (funcall mk-pair 4 8 12 16))
+                     (ir/XFBin (ir/FMul) f32x4 (funcall mk-pair 8 12 16 0) (funcall mk-pair 12 16 0 4))))
+         ;; 8 live outer `TF32x4` splats leave exactly 4 spare vregs so `deep-tree` (need 5) MUST spill 32B YMM!
+         (b-blk
+           (list
+             (ir/SLet "jf" f32 (f32b 1048576000))
+             (ir/SFor "j" 32
+               (list (ir/SStore f32 "y_in" (ir/IVar "j") (ir/XVar "jf"))
+                     (ir/SSet "jf" (ir/XFBin (ir/FAdd) f32 (ir/XVar "jf") (f32b 1040187392)))))
+             (ir/SLet "p0" f32x4 (ir/XSplat f32x4 (f32b 1065353216)))
+             (ir/SLet "p1" f32x4 (ir/XSplat f32x4 (f32b 1073741824)))
+             (ir/SLet "p2" f32x4 (ir/XSplat f32x4 (f32b 1077936128)))
+             (ir/SLet "p3" f32x4 (ir/XSplat f32x4 (f32b 1082130432)))
+             (ir/SLet "p4" f32x4 (ir/XSplat f32x4 (f32b 1084227584)))
+             (ir/SLet "p5" f32x4 (ir/XSplat f32x4 (f32b 1086324736)))
+             (ir/SLet "p6" f32x4 (ir/XSplat f32x4 (f32b 1088421888)))
+             (ir/SLet "p7" f32x4 (ir/XSplat f32x4 (f32b 1090519040)))
+             (ir/SFor "i" 4
+               (list (ir/SStore f32x4 "y_out" (ir/IMulc 4 (ir/IVar "i"))
+                                (ir/XFBin (ir/FAdd) f32x4 deep-tree
+                                          (ir/XFBin (ir/FAdd) f32x4
+                                                    (ir/XFBin (ir/FAdd) f32x4
+                                                              (ir/XFBin (ir/FAdd) f32x4 (ir/XVar "p0") (ir/XVar "p1"))
+                                                              (ir/XFBin (ir/FAdd) f32x4 (ir/XVar "p2") (ir/XVar "p3")))
+                                                    (ir/XFBin (ir/FAdd) f32x4
+                                                              (ir/XFBin (ir/FAdd) f32x4 (ir/XVar "p4") (ir/XVar "p5"))
+                                                              (ir/XFBin (ir/FAdd) f32x4 (ir/XVar "p6") (ir/XVar "p7"))))))))))
+         (b-fr (list (ir/SStore i32 "m1_st" (ir/IConst 0) (i32c 101))
                      (ir/SStore i32 "m1_st" (ir/IConst 4) (i32c 505))
                      (ir/SLet "d" i32 (i32c -4))
                      (ir/SLet "a" i32 (ir/XLoad i32 "m1_st" (ir/IAdd (ir/IClamp -4 10 (ir/IVar "d")) (ir/IConst 4))))
                      (ir/SLet "b" i32 (ir/XLoad i32 "m1_st" (ir/IAdd (ir/IClamp -4 10 (ir/IVar "d")) (ir/IConst 8))))
+                     (ir/SLet "ys" f32 (ir/XFBin (ir/FAdd) f32
+                                         (ir/XFBin (ir/FAdd) f32
+                                           (ir/XHadd f32x4 (ir/XLoad f32x4 "y_out" (ir/IConst 0)))
+                                           (ir/XHadd f32x4 (ir/XLoad f32x4 "y_out" (ir/IConst 4))))
+                                         (ir/XFBin (ir/FAdd) f32
+                                           (ir/XHadd f32x4 (ir/XLoad f32x4 "y_out" (ir/IConst 8)))
+                                           (ir/XHadd f32x4 (ir/XLoad f32x4 "y_out" (ir/IConst 12))))))
                      (ir/SOut 0 (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "a")))
-                     (ir/SOut 1 (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "b")))))
-         (step (ir/make-step "n0" (ir/SKFrame) 0 2 body))
-         (k (ir/make-kernel "adsp_x64_m1" 16 0 2 (list 48000) 4 4 4 t 4096 regs (list step))))
-    (sc/program-build k 0 nil nil nil nil (list nil) (list (sc/WireOut 0 0) (sc/WireOut 0 1)) nil nil nil)))
+                     (ir/SOut 1 (ir/XFBin (ir/FAdd) f32 (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "b")) (ir/XVar "ys")))))
+         (st0 (ir/make-step "n0" (ir/SKFrame) 0 2 b-fr))
+         (st1 (ir/make-step "n0" (ir/SKBlock 1) 0 0 b-blk))
+         (k (ir/make-kernel "adsp_x64_m1" 16 0 2 (list 48000) 4 4 4 t 16384 regs (list st0 st1))))
+    (sc/program-build k 0 nil nil nil nil (list nil nil) (list (sc/WireOut 0 0) (sc/WireOut 0 1)) nil nil nil)))
 
 ;; Build `adsp_x64_ops`: exercises every corner case in section 2.4 (`FPmin`/`FPmax` NaN/`±0`, `CvtFI32`,
 ;; `CvtU(2^64-1)`, `IAddSatS`/`ISubSatS` across `TI32`/`TI32x4`/`TI16x8`, `IMulhi`/`IMul64`, `IDivS`/`IRemS`,
@@ -583,8 +628,8 @@
       "  dump_f32(\"OPS_BIF\", o0+1, 1); dump_f32(\"OPS_BIF64\", o1+1, 1);\n"
       "  void *sm1 = mk_slab(adsp_x64_m1_slab_align(), adsp_x64_m1_slab_bytes());\n"
       "  adsp_x64_m1_init(sm1, 48000u);\n"
-      "  if(adsp_x64_m1_process(sm1, NULL, pout2, 1u) != 0) return 32;\n"
-      "  dump_f32(\"OPS_M1A\", o0+1, 1); dump_f32(\"OPS_M1B\", o1+1, 1);\n"
+      "  if(adsp_x64_m1_process(sm1, NULL, pout2, 2u) != 0) return 32;\n"
+      "  dump_f32(\"OPS_M1A\", o0+1, 2); dump_f32(\"OPS_M1B\", o1+1, 2);\n"
       "  free(sm1);\n"
       "  const uint8_t *opb = (const uint8_t*)sops;\n"
       "  printf(\"REG_o32\"); for(int i=0;i<26;i++){uint32_t v;memcpy(&v,opb+" (str o32-off) "+i*4,4);printf(\" %08x\",v);} printf(\"\\n\");\n"
@@ -697,7 +742,7 @@
          (r-v9 (run-ref p-v9 16000 (list a0 a1 a2) 128))
          (r-ops (run-ref p-ops 48000 (list (take-n i0 1 nil)) 1))
          (r-bif (run-ref p-bif 48000 nil 1))
-         (r-m1 (run-ref (x64-m1-program) 48000 nil 1))
+         (r-m1 (run-ref (x64-m1-program) 48000 nil 2))
          (r-gm (run-ref p-gm 48000 (list i0 i1 i0 i1) 64)))
     (append
       (list (fmt-line "W1_L" (nth 0 (cdr r-bq)))
