@@ -20,14 +20,14 @@
           (if (fx>= v key) (i64-vec-set h i key)
             (sift-down (i64-vec-set h i v) j n key))))))
 
-  ;; Looks up the rank of the exact bounded concatenation, or an explicit pair of IDs.
+  ;; Looks up the rank of the exact bounded concatenation, or an explicit pair of IDs via the flat rule table.
   (def- priority ((model m/BpeModel) (s str) (start i64) (end i64) (a i64) (b i64)) -> i64
     (cond
       ((fx= (m/bpemodel-mode model) 0)
        (let ((id (m/rank-at model s start end)))
          (if (fx< id 0) -1 (fxor (fxshl id 20) id))))
       ((or (fx< a 0) (fx< b 0)) -1)
-      (t (get-or (m/bpemodel-rules model) (m/pair-key a b) -1))))
+      (t (m/rule-at model a b))))
 
   ;; Borrows only lanes of the affine vectors; rank lookup never receives a buffer alias.
   (defmacro candidate (model s off n nodes i)

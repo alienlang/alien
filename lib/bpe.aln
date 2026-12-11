@@ -49,25 +49,27 @@
     (train/train s size p l))
 
   ;; Encodes one pre-token at a time, then resumes special scanning after this ordinary range.
-  (def- encode-range ((b BpeModel) (s str) (i i64) (end i64) (n i64) (size i64) (id i64)
+  (def- encode-range ((b BpeModel) (pat pre/Pattern) (mode i64) (max-piece i64)
+                      (s str) (i i64) (end i64) (n i64) (size i64) (id i64)
                       (matches i32-vec) (out !strbuf) (memo (!map str str))) -> (res/Result str str)
     (if (fx= i end)
       (if (fx= size 0) (res/Ok (strbuf-to-str out))
-        (encode-specials b s (fx+ end size) n matches (strbuf-push-u32! out id) memo))
-      (let* ((j (pre/next-piece (m/bpemodel-pattern b) s i end)) (width (fx- j i)))
-        (if (fx> width (m/bpelimits-piece (m/bpemodel-limits b))) (res/Err "bpe: piece exceeds limit")
-          (let ((hit (if (or (fx= width 1) (not (fx= (m/bpemodel-mode b) 1))) (m/rank-at b s i j) -1)))
+        (encode-specials b pat mode max-piece s (fx+ end size) n matches (strbuf-push-u32! out id) memo))
+      (let* ((j (pre/next-piece pat s i end)) (width (fx- j i)))
+        (if (fx> width max-piece) (res/Err "bpe: piece exceeds limit")
+          (let ((hit (if (or (fx= width 1) (not (fx= mode 1))) (m/rank-at b s i j) -1)))
             (if (fx>= hit 0)
-              (encode-range b s j end n size id matches (strbuf-push-u32! out hit) memo)
+              (encode-range b pat mode max-piece s j end n size id matches (strbuf-push-u32! out hit) memo)
               (let* ((keep (and (fx> width 1) (fx<= width 96))) (key (if keep (sub s i j) ""))
                      (cached (if keep (get-or memo key "") "")))
                 (if (fx> (len cached) 0)
-                  (encode-range b s j end n size id matches (strbuf-push-str! out cached) memo)
+                  (encode-range b pat mode max-piece s j end n size id matches (strbuf-push-str! out cached) memo)
                   (match (merge/encode-piece b s i j)
                     ((res/Err e) (res/Err e))
                     ((res/Ok ids)
-                     (encode-range b s j end n size id matches (strbuf-push-str! out ids)
-                       (if (and keep (fx> (len ids) 4) (fx< (len memo) 4096)) (put memo key ids) memo))))))))))))
+                     (encode-range b pat mode max-piece s j end n size id matches (strbuf-push-str! out ids)
+                       (if (and keep (or (fx= mode 1) (fx> (len ids) 4)) (fx< (len memo) 4096))
+                         (put memo key ids) memo))))))))))))
 
   ;; Finds the first recorded match still at or after the unconsumed input.
   (def- first-match ((matches i32-vec) (i i64) (n i64)) -> i64
@@ -75,13 +77,14 @@
       (first-match matches (fx+ i 1) n)))
 
   ;; Alternates ordinary spans and the longest special at each next leftmost start.
-  (def- encode-specials ((b BpeModel) (s str) (i i64) (n i64) (matches i32-vec)
-                        (out !strbuf) (memo (!map str str))) -> (res/Result str str)
+  (def- encode-specials ((b BpeModel) (pat pre/Pattern) (mode i64) (max-piece i64)
+                         (s str) (i i64) (n i64) (matches i32-vec)
+                         (out !strbuf) (memo (!map str str))) -> (res/Result str str)
     (let* ((j (first-match matches i n)) (code (if (fx= j n) 0 (i32-vec-ref matches j))))
-      (encode-range b s i j n (special/code-size code) (special/code-id code) matches out memo)))
+      (encode-range b pat mode max-piece s i j n (special/code-size code) (special/code-id code) matches out memo)))
 
   ;; Validates names before creating the terminal filter; duplicate allowlist entries are harmless.
-  (def- allow-map ((xs (list str)) (known (map str i64)) (out (map i64 bool))) -> (res/Result (map i64 bool) str)
+  (def- allow-map ((xs (list str)) (known (map str i64)) (out (!map i64 bool))) -> (res/Result (map i64 bool) str)
     (if (null xs) (res/Ok out)
       (let ((id (get-or known (car xs) -1)))
         (if (fx< id 0) (res/Err "bpe: unknown allowed special")
@@ -90,7 +93,8 @@
   ;; Fast path that does not inspect special literals at all.
   (def- ordinary-packed ((b BpeModel) (s str)) -> (res/Result str str)
     (let ((n (len s)))
-      (encode-range b s 0 n n 0 -1 (i32-vec-make 0 0) (strbuf-new (if (fx< n 65536) n 65536)) (map))))
+      (encode-range b (m/bpemodel-pattern b) (m/bpemodel-mode b) (m/bpelimits-piece (m/bpemodel-limits b))
+        s 0 n n 0 -1 (i32-vec-make 0 0) (strbuf-new (if (fx< n 65536) n 65536)) (map))))
 
   ;; Checks forbidden literals before producing any text or special IDs, including overlapping shorter literals.
   (def- checked-packed ((b BpeModel) (s str) (bad u8-vec) (reject bool)) -> (res/Result str str)
@@ -98,7 +102,8 @@
       ((res/Err e) (res/Err e))
       ((res/Ok hits)
        (if (fx= (i32-vec-len hits) 0) (ordinary-packed b s)
-         (encode-specials b s 0 (len s) hits (strbuf-new 64) (map))))))
+         (encode-specials b (m/bpemodel-pattern b) (m/bpemodel-mode b) (m/bpelimits-piece (m/bpemodel-limits b))
+           s 0 (len s) hits (strbuf-new 64) (map))))))
 
   ;; Encodes bytes into little-endian u32 IDs, failing closed on unlisted specials.
   (def bpe-encode-packed ((b BpeModel) (s str) (policy SpecialPolicy)) -> (res/Result str str)
@@ -147,23 +152,30 @@
         (finish-batch
           (pmap-vec (lambda ((s str)) -> (res/Result i32-vec str) (bpe-encode-with-special b s p)) strings) 0 nil))))
 
-  ;; Appends each decoded span directly from the shared flat table. No per-token string is created.
-  (def- decode-loop ((ids i32-vec) (n i64) (i i64) (s str) (tab i32-vec) (left i64)
+  ;; Appends each decoded span directly from the shared flat table using inline word pushes for short tokens.
+  (def- decode-loop ((ids i32-vec) (n i64) (i i64) (s str) (tab i32-vec) (tlen i64) (left i64)
                      (out !strbuf)) -> (res/Result str str)
     (if (fx= i n) (res/Ok (strbuf-to-str out))
       (let* ((id (i32-vec-ref ids i)) (lane (fxshl id 1)))
-        (if (or (fx< lane 0) (fx>= lane (i32-vec-len tab))) (res/Err "bpe: token ID is out of range")
-          (let ((a (i32-vec-ref tab lane)) (z (i32-vec-ref tab (fx+ lane 1))))
+        (if (or (fx< lane 0) (fx>= lane tlen)) (res/Err "bpe: token ID is out of range")
+          (let* ((a (i32-vec-ref tab lane)) (z (i32-vec-ref tab (fx+ lane 1))) (k (fx- z a)))
             (cond ((fx< a 0) (res/Err "bpe: token ID is not assigned"))
-                  ((fx> (fx- z a) left) (res/Err "bpe: decoded bytes exceed limit"))
-                  (t (decode-loop ids n (fx+ i 1) s tab (fx- left (fx- z a)) (strbuf-push-slice! out s a z)))))))))
+                  ((fx> k left) (res/Err "bpe: decoded bytes exceed limit"))
+                  (t (let (((out1 !strbuf)
+                            (cond ((fx= k 1) (strbuf-push-byte! out (byte s a)))
+                                  ((fx= k 2) (strbuf-push-u16! out (bytes-u16-at s a)))
+                                  ((fx= k 4) (strbuf-push-u32! out (bytes-u32-at s a)))
+                                  (t (strbuf-push-slice! out s a z)))))
+                       (decode-loop ids n (fx+ i 1) s tab tlen (fx- left k) out1)))))))))
 
   ;; Decodes exact bytes, including invalid UTF-8 or fragments of a scalar.
   (def bpe-decode-bytes ((b BpeModel) (ids i32-vec)) -> (res/Result str str)
-    (let ((n (i32-vec-len ids)) (max (m/bpelimits-table (m/bpemodel-limits b))))
+    (let* ((n (i32-vec-len ids)) (max (m/bpelimits-table (m/bpemodel-limits b)))
+           (tab (m/bpemodel-spans b))
+           (cap0 (if (fx< n 65536) (fxshl n 2) 262144))
+           (init (if (fx< cap0 max) cap0 max)))
       (if (fx> n max) (res/Err "bpe: decoded bytes exceed limit")
-        (decode-loop ids n 0 (m/bpemodel-bytes b) (m/bpemodel-spans b) max
-          (strbuf-new (if (fx< n 4096) n 4096))))))
+        (decode-loop ids n 0 (m/bpemodel-bytes b) tab (i32-vec-len tab) max (strbuf-new init)))))
 
   ;; Checks the repaired byte count before allocating a replacement string.
   (def- repair-fits? ((s str) (i i64) (n i64) (left i64)) -> bool
