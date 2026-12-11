@@ -432,7 +432,7 @@
   (def walk-units ((s str) (i i64) (e i64) (enc i64) (want i64)) -> i64
     (cond
       ((or (fx<= want 0) (fx>= i e)) i)
-      ((fx= enc 8) (utf8-floor s i (min-i (fx+ i want) e)))
+      ((fx= enc 8) (if (fx>= want (fx- e i)) e (utf8-floor s i (fx+ i want))))
       ((fx< (byte s i) 128) (walk-units s (fx+ i 1) e enc (fx- want 1)))
       (t
        (let* ((k0 (scan/utf8-len s i (len s)))
