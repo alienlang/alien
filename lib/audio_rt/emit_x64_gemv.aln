@@ -107,7 +107,7 @@
   (def- match-gemv-stmt ((env (map str ra/LocSlot)) (vn str) (xnm str) (st ir/Stmt)) -> (? GemvStep)
     (match st
       ((ir/SSet anm rhs)
-        (if (equal anm xnm) nil
+        (if (or (equal anm xnm) (equal anm vn)) nil
           (if-some (sl (map-get env anm))
             (if (and (ra/LocSlot-is-reg sl) (equal (ra/LocSlot-ty sl) (ir/TF32x4)))
               (let ((reg (ra/LocSlot-idx sl))
@@ -141,7 +141,8 @@
                   (let ((wrn (car (car p0))) (ix (cdr (car p0))) (fused (cdr p0)))
                     (if-some (sp (split-lin-ix ix vn))
                       (let ((inv (car sp)) (stride (car (cdr sp))) (coff (cdr (cdr sp))))
-                        (if (and (fx>= stride 0) (fx>= coff 0))
+                        (if (and (fx>= stride 0) (fx<= (fx* stride 4) 1073741824)
+                                 (fx>= coff 0) (fx<= (fx* coff 4) 1073741824))
                           (make-GemvStep reg wrn inv stride coff fused)
                           nil))
                       nil))
@@ -239,7 +240,7 @@
   (def- try-emit-dot4-for ((b enc/X64Buf) (p sc/Program) (env (map str ra/LocSlot))
                            (vn str) (n i64) (body (list ir/Stmt))
                            (eval-ix-fn (fn (enc/X64Buf ir/IExpr i64) enc/X64Buf))) -> (? enc/X64Buf)
-    (if (or (fx< n 2) (null body) (not (null (cdr body))))
+    (if (or (fx< n 2) (fx> n 2147483647) (null body) (not (null (cdr body))))
       nil
       (match (car body)
         ((ir/SSet anm rhs)
@@ -326,7 +327,7 @@
   (def- try-emit-xcorr4-for ((b enc/X64Buf) (p sc/Program) (env (map str ra/LocSlot))
                              (vn str) (n i64) (body (list ir/Stmt))
                              (eval-ix-fn (fn (enc/X64Buf ir/IExpr i64) enc/X64Buf))) -> (? enc/X64Buf)
-    (if (or (fx< n 2) (null body) (null (cdr body)))
+    (if (or (fx< n 2) (fx> n 2147483647) (null body) (null (cdr body)))
       nil
       (match (car body)
         ((ir/SLet xnm (ir/TF32x4) (ir/XLoad (ir/TF32x4) src-rn src-ix))
@@ -366,7 +367,7 @@
       bd
       (if-some (bx (try-emit-xcorr4-for b p env vn n body eval-ix-fn))
         bx
-        (if (or (fx< n 2) (null body) (null (cdr body)))
+        (if (or (fx< n 2) (fx> n 2147483647) (null body) (null (cdr body)))
           nil
       (match (car body)
         ((ir/SLet xnm (ir/TF32x4) (ir/XSplat (ir/TF32x4) (ir/XLoad (ir/TF32) src-rn (ir/IVar vn2))))
