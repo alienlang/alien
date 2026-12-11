@@ -1031,7 +1031,7 @@ private fun xaAirOptGvnInsts(insts: List<Any?>, i: Long, n: Long, av: Any?, cold
                         xaAirOptGvnFilterStore(av, op, xaAirInstArgs(ins), valtbl)
                     }
                     xaAirOptGvnBarrierP(op, attrs) != null -> {
-                        xaAirOptGvnFilterPure(av)
+                        xaAirOptGvnOnBarrier(op, attrs, av, vctx1, valtbl)
                     }
                     else -> {
                         av
@@ -5529,7 +5529,7 @@ fun xaAirOptLFnPre(fn0: Any?): Any? {
             f1
         }
     }
-    return xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLUnrollScanFn(f2)))))
+    return xaAirOptLO2Post(xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(f2)))))))
 }
 
 fun xaAirOptLFn(fn0: Any?): Any? {

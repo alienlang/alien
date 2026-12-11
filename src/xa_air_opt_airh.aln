@@ -468,7 +468,7 @@
 
 ;; Propagates intra-block facts and substitutions, recording predicate evidence for CFG edges.
 ;; Carries the pre-catch snapshot and preserves the original instruction vector until an edit.
-(def- xa-air-opt-h-facts-insts ((insts vec) (i i64) (n i64) fm chk-m cond-m carcdr-m cint-m shr1-m subst pre-fm pre-chk has-ce acc chg)
+(def- xa-air-opt-h-facts-insts ((insts vec) (i i64) (n i64) fm chk-m cond-m carcdr-m cint-m shr1-m subst pre-fm pre-chk has-ce acc chg mv-m)
   (if (fx>= i n)
     (list (if chg (xa-air-list-to-vec (reverse acc)) insts) fm chk-m cond-m cint-m shr1-m subst chg pre-fm pre-chk has-ce carcdr-m)
     (let* ((orig (vec-ref insts i))
@@ -498,13 +498,13 @@
              (if (eq (xa-air-v-op-tag x-op) 'var)
                (let ((nsubst (xa-air-opt-h-facts-check-subst subst chk-m d0 x-op kind)))
                  (xa-air-opt-h-facts-insts insts (fx+ i 1) n fm chk-m cond-m carcdr-m cint-m shr1-m nsubst npre-fm npre-chk nhas-ce
-                   (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil)) t))
+                   (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil)) t mv-m))
                (let* ((kf (xa-air-opt-h-kind-to-fact kind))
                       (nfacts (if (null kf) facts0 (xa-air-opt-facts-add facts0 kf)))
                       (nins (xa-air-mk-inst dsts "h.const" (list x-op) nfacts isrc attrs))
                       (nfm (xa-air-opt-fmap-add-list fm d0 nfacts)))
                  (xa-air-opt-h-facts-insts insts (fx+ i 1) n nfm chk-m cond-m carcdr-m cint-m shr1-m subst npre-fm npre-chk nhas-ce
-                   (xa-air-opt-l-sr-acc insts i nins acc chg t) t)))
+                   (xa-air-opt-l-sr-acc insts i nins acc chg t) t mv-m)))
              (let* ((kf (xa-air-opt-h-kind-to-fact kind))
                     (nfacts (if (null kf) facts0 (xa-air-opt-facts-add facts0 kf)))
                     (fchg (not (equal nfacts facts0)))
@@ -516,7 +516,7 @@
                             (xa-air-opt-fmap-put-once chk-m (xa-air-opt-h-chk-key xvar kind) (list d0))
                             chk-m)))
                (xa-air-opt-h-facts-insts insts (fx+ i 1) n fm2 nchk cond-m carcdr-m cint-m shr1-m subst npre-fm npre-chk nhas-ce
-                 (xa-air-opt-l-sr-acc insts i nins acc chg (or sub-chg fchg)) (or chg sub-chg fchg))))))
+                 (xa-air-opt-l-sr-acc insts i nins acc chg (or sub-chg fchg)) (or chg sub-chg fchg) mv-m)))))
 
         (class
          (let* ((spec (xa-air-opt-h-facts-test-spec class opstr args cond-m))
@@ -527,10 +527,10 @@
            (if (eq truth 'unknown)
              (let ((ncond (xa-air-opt-h-facts-test-source class cond-m d0 x-op kind)))
                (xa-air-opt-h-facts-insts insts (fx+ i 1) n fm chk-m ncond carcdr-m cint-m shr1-m subst npre-fm npre-chk nhas-ce
-                 (xa-air-opt-l-sr-acc insts i ins0 acc chg sub-chg) (or chg sub-chg)))
+                 (xa-air-opt-l-sr-acc insts i ins0 acc chg sub-chg) (or chg sub-chg) mv-m))
              (let ((nins (xa-air-opt-h-b1-fold-inst dsts isrc attrs truth)))
                (xa-air-opt-h-facts-insts insts (fx+ i 1) n fm chk-m (put cond-m d0 (list 'k truth)) carcdr-m cint-m shr1-m subst
-                 npre-fm npre-chk nhas-ce (xa-air-opt-l-sr-acc insts i nins acc chg t) t)))))
+                 npre-fm npre-chk nhas-ce (xa-air-opt-l-sr-acc insts i nins acc chg t) t mv-m)))))
 
         (t
          (let* ((single-dst (and (pairp dsts) (null (cdr dsts))))
@@ -543,7 +543,8 @@
                 (nins (if fchg
                         (xa-air-mk-inst dsts op args nfacts isrc nattrs)
                         ins0))
-                (nfm (xa-air-opt-h-facts-def-map opstr d0 args nfacts post-fact carcdr-m fm))
+                (nfm (xa-air-opt-h-mv-seed-fm opstr dsts args nattrs mv-m
+                       (xa-air-opt-h-facts-def-map opstr d0 args nfacts post-fact carcdr-m fm)))
                 (is-aexit (equal opstr "h.arena.exit"))
                 (nchk (if is-aexit (xa-air-opt-fmap-empty) chk-m))
                 (npre-chk2 (if (and is-aexit nhas-ce) (xa-air-opt-fmap-empty) npre-chk))
@@ -551,7 +552,7 @@
                 (ncint (xa-air-opt-h-facts-cint-map opstr d0 args cint-m))
                 (nshr1 (xa-air-opt-h-facts-shr1-map opstr d0 args cint-m shr1-m)))
            (xa-air-opt-h-facts-insts insts (fx+ i 1) n nfm nchk (xa-air-opt-h-note-cond-src cond-m opstr d0 args) ncarcdr
-             ncint nshr1 subst npre-fm npre-chk2 nhas-ce (xa-air-opt-l-sr-acc insts i nins acc chg (or sub-chg fchg)) (or chg sub-chg fchg))))))))
+             ncint nshr1 subst npre-fm npre-chk2 nhas-ce (xa-air-opt-l-sr-acc insts i nins acc chg (or sub-chg fchg)) (or chg sub-chg fchg) mv-m)))))))
 
 ;; Checks whether an AIR-H opcode consumes two fixnum-fast-path operands (for k0/k1 fixnum attribute hints).
 (def xa-air-opt-h-fix2-op-p (opstr)
@@ -742,7 +743,7 @@
         (xa-air-opt-h-find-lh-bparams (cdr rpo) blocks preds-m in-edges-m rpo-num acc)))))
 
 ;; Fast fact-only instruction scan (no IR mutation) used inside the loop-header parameter fact fixpoint.
-(def xa-air-opt-h-lh-scan-insts (insts i n fm cond-m carcdr-m pre-fm has-ce)
+(def xa-air-opt-h-lh-scan-insts (insts i n fm cond-m carcdr-m pre-fm has-ce mv-m)
   (if (fx>= i n)
     (list fm cond-m pre-fm has-ce carcdr-m)
     (let* ((ins (vec-ref insts i))
@@ -768,24 +769,25 @@
                            (xa-air-opt-h-add-carcdr-parents xv carcdr-m fm2a 0)
                            fm2a))
                        fm1)))
-           (xa-air-opt-h-lh-scan-insts insts (fx+ i 1) n fm2 cond-m carcdr-m npre nce)))
+           (xa-air-opt-h-lh-scan-insts insts (fx+ i 1) n fm2 cond-m carcdr-m npre nce mv-m)))
         ((and (equal opstr "h.is") (pairp dsts) (pairp args) (pairp (cdr args)))
          (let* ((xop (nth 1 args))
                 (nc (if (eq (xa-air-v-op-tag xop) 'var)
                       (put cond-m d0 (list 'is (xa-air-v-op-arg1 (nth 0 args)) (xa-air-v-op-arg1 xop)))
                       cond-m)))
-           (xa-air-opt-h-lh-scan-insts insts (fx+ i 1) n fm nc carcdr-m npre nce)))
+           (xa-air-opt-h-lh-scan-insts insts (fx+ i 1) n fm nc carcdr-m npre nce mv-m)))
         ((and (equal opstr "h.null?") (pairp dsts) (pairp args))
          (let* ((xop (nth 0 args))
                 (nc (if (eq (xa-air-v-op-tag xop) 'var)
                       (put cond-m d0 (list 'null (xa-air-v-op-arg1 xop)))
                       cond-m)))
-           (xa-air-opt-h-lh-scan-insts insts (fx+ i 1) n fm nc carcdr-m npre nce)))
+           (xa-air-opt-h-lh-scan-insts insts (fx+ i 1) n fm nc carcdr-m npre nce mv-m)))
         (t
          (let* ((single-dst (and (pairp dsts) (null (cdr dsts))))
                 (pf (if single-dst (xa-air-opt-h-def-proven-fact opstr args) nil))
                 (nf (if (null pf) facts0 (xa-air-opt-facts-add facts0 pf)))
-                (fm1 (if (stringp d0) (xa-air-opt-fmap-add-list fm d0 nf) fm))
+                (fm1 (xa-air-opt-h-mv-seed-fm opstr dsts args (xa-air-inst-attrs ins) mv-m
+                       (if (stringp d0) (xa-air-opt-fmap-add-list fm d0 nf) fm)))
                 (fm2 (if (and (equal opstr "h.refine") (stringp d0)
                               (pairp args) (eq (xa-air-v-op-tag (car args)) 'var))
                        (xa-air-opt-fmap-add-list fm1 d0 (xa-air-opt-fmap-get fm1 (xa-air-v-op-arg1 (car args))))
@@ -808,10 +810,10 @@
                               (if (null p) carcdr-m (put carcdr-m d0 p))))
                            (t carcdr-m))))
            (xa-air-opt-h-lh-scan-insts insts (fx+ i 1) n fm3 (xa-air-opt-h-note-cond-src cond-m opstr d0 args) ncarcdr
-             npre nce)))))))
+             npre nce mv-m)))))))
 
 ;; Single RPO pass of the loop-header fact-only fixpoint computing block exit fact maps.
-(def xa-air-opt-h-lh-scan-rpo (rpo blocks preds-m in-edges-m rpo-num idom lh-pfacts exit-m cond-m carcdr-m)
+(def xa-air-opt-h-lh-scan-rpo (rpo blocks preds-m in-edges-m rpo-num idom lh-pfacts exit-m cond-m carcdr-m mv-m)
   (if (null rpo)
     exit-m
     (let* ((b (car rpo))
@@ -862,13 +864,13 @@
                             (xa-air-opt-h-collect-in-param-facts in-edges bparams exit-m (map) nil))))
                        (fm2 (if (null bparams) fm0 (xa-air-opt-h-apply-edge-pfacts bparams epf fm0))))
                   (if (null bparams) fm2 (xa-air-opt-h-seed-params bparams fm2))))))
-           (sr (xa-air-opt-h-lh-scan-insts insts 0 (vec-len insts) in-fm cond-m carcdr-m nil nil))
+           (sr (xa-air-opt-h-lh-scan-insts insts 0 (vec-len insts) in-fm cond-m carcdr-m nil nil mv-m))
            (efm (nth 0 sr))
            (ncond (nth 1 sr))
            (ncarcdr (nth 4 sr))
            (pre (if (nth 3 sr) (nth 2 sr) nil)))
       (xa-air-opt-h-lh-scan-rpo (cdr rpo) blocks preds-m in-edges-m rpo-num idom lh-pfacts
-        (put exit-m b (vec efm nil nil pre)) ncond ncarcdr))))
+        (put exit-m b (vec efm nil nil pre)) ncond ncarcdr mv-m))))
 
 ;; Filters a block-param fact map down to verifier-valid IR facts for each parameter.
 (def xa-air-opt-h-filter-pm-loop (bparams pm acc)
@@ -895,14 +897,14 @@
         (or chg (not same))))))
 
 ;; Bounded monotonically-shrinking fixpoint proving inductive loop-header block-parameter facts.
-(def xa-air-opt-h-lh-fixpoint (lhs rpo blocks preds-m in-edges-m rpo-num idom cur-m rem)
+(def xa-air-opt-h-lh-fixpoint (lhs rpo blocks preds-m in-edges-m rpo-num idom cur-m rem mv-m)
   (if (fx<= rem 0)
     (map)
-    (let* ((exit-m (xa-air-opt-h-lh-scan-rpo rpo blocks preds-m in-edges-m rpo-num idom cur-m (map) (map) (map)))
+    (let* ((exit-m (xa-air-opt-h-lh-scan-rpo rpo blocks preds-m in-edges-m rpo-num idom cur-m (map) (map) (map) mv-m))
            (ur (xa-air-opt-h-lh-update-all lhs blocks in-edges-m exit-m cur-m (map) nil)))
       (if (null (cdr ur))
         (car ur)
-        (xa-air-opt-h-lh-fixpoint lhs rpo blocks preds-m in-edges-m rpo-num idom (car ur) (fx- rem 1))))))
+        (xa-air-opt-h-lh-fixpoint lhs rpo blocks preds-m in-edges-m rpo-num idom (car ur) (fx- rem 1) mv-m)))))
 
 ;; Checks whether any incoming CFG edge to a block is an exception-handler edge.
 (def xa-air-opt-h-has-handler-in-edge-p (in-edges)
@@ -957,7 +959,7 @@
 ;; only predecessors whose edge is live (`live-m`), so a cascade of joins left with one live edge folds in one walk;
 ;; reusable check results still intersect every CFG predecessor, as they must dominate until cfold drops dead edges.
 ;; A single snapshot per block contains exit facts, checks, integer metadata and the optional pre-catch state.
-(def- xa-air-opt-h-facts-rpo-loop (rpo (blocks vec) preds-m in-edges-m rpo-num idom lh-pfacts exit-m cond-m carcdr-m subst (blks-m !map) live-m)
+(def- xa-air-opt-h-facts-rpo-loop (rpo (blocks vec) preds-m in-edges-m rpo-num idom lh-pfacts exit-m cond-m carcdr-m subst (blks-m !map) live-m mv-m)
   (if (null rpo)
     (list subst blks-m)
     (let* ((b (car rpo))
@@ -1041,7 +1043,7 @@
                        (ck0 (if (null ck1) (xa-air-opt-fmap-empty) ck1)))
                   (cons (if (null bparams) fm0 (xa-air-opt-h-seed-params bparams fm0)) ck0)))))
            (ir (xa-air-opt-h-facts-insts insts 0 (vec-len insts) (car in-res) (cdr in-res) cond-m carcdr-m
-                 (car in-meta) (cdr in-meta) subst nil nil nil nil nil))
+                 (car in-meta) (cdr in-meta) subst nil nil nil nil nil mv-m))
            ;; Walk the 12-slot result once (a constant `nth` above 3 is a runtime call).
            (ninsts (car ir))
            (ir1 (cdr ir))
@@ -1073,7 +1075,7 @@
         (put exit-m b (vec efm echk (cons ecint eshr1) (if has-ce (car ir8) nil) (if has-ce (car ir9) nil)))
         ncond ncarcdr nsubst
         (if bchg (put blks-m b (xa-air-mk-blk b bname bparams ninsts nterm battrs)) blks-m)
-        nlive))))
+        nlive mv-m))))
 
 ;; Overlays a sparse map of modified blocks onto the original block vector to build the updated vector.
 (def xa-air-opt-h-merge-blks (blocks b nb blks-m acc)
@@ -1111,7 +1113,7 @@
         (xa-air-opt-h-any-backedge-p (cdr rpo) preds-m rpo-num)))))
 
 ;; Single-block AIR-H needs intra-block facts and substitutions but no predecessor or exit-state tables.
-(def- xa-air-opt-h-facts-one (blocks)
+(def- xa-air-opt-h-facts-one (blocks mv-m)
   (let* ((blk (vec-ref blocks 0))
          (params (xa-air-blk-params blk))
          (insts (xa-air-blk-insts blk))
@@ -1119,23 +1121,26 @@
          (rr (cons (list 0) (put (map) 0 0)))
          (ir (xa-air-opt-h-facts-insts insts 0 (vec-len insts)
                (xa-air-opt-h-seed-params params (xa-air-opt-fmap-empty)) (xa-air-opt-fmap-empty)
-               (map) (map) (xa-air-opt-pmap-empty) (xa-air-opt-pmap-empty) (map) nil nil nil nil nil))
+               (map) (map) (xa-air-opt-pmap-empty) (xa-air-opt-pmap-empty) (map) nil nil nil nil nil mv-m))
          (nt (xa-air-opt-subst-term term (nth 6 ir))))
     (if (or (nth 7 ir) (not (eq term nt)))
       (list (vec (xa-air-mk-blk 0 (xa-air-blk-name blk) params (car ir) nt (xa-air-blk-attrs blk))) t rr)
       (list blocks nil rr))))
 
-;; Executes AIR-H fact propagation and guard elimination over a block vector and applies deferred substs.
-;; Builds CFG without scanning instructions when no handler exists and skips idom computation on acyclic CFGs.
-(def xa-air-opt-h-facts-with-rpo (blocks blkidx)
+;; Executes AIR-H fact propagation and guard elimination with optional multi-value return-slot facts `mv-m`.
+(def xa-air-opt-h-facts-with-rpo-mv (blocks blkidx mv-m)
   (let ((nb (vec-len blocks)))
     (cond
       ((fx<= nb 0) (list blocks nil nil))
-      ((fx= nb 1) (xa-air-opt-h-facts-one blocks))
-      (t (xa-air-opt-h-facts-multi blocks blkidx nb)))))
+      ((fx= nb 1) (xa-air-opt-h-facts-one blocks mv-m))
+      (t (xa-air-opt-h-facts-multi blocks blkidx nb mv-m)))))
+
+;; Executes AIR-H fact propagation and guard elimination over a block vector and applies deferred substs.
+(def xa-air-opt-h-facts-with-rpo (blocks blkidx)
+  (xa-air-opt-h-facts-with-rpo-mv blocks blkidx nil))
 
 ;; Propagate facts where multiple blocks can contribute incoming facts or exceptional edges.
-(def- xa-air-opt-h-facts-multi (blocks blkidx (nb i64))
+(def- xa-air-opt-h-facts-multi (blocks blkidx (nb i64) mv-m)
   (let* ((has-hnd (xa-air-opt-has-handler-p blocks 0 nb))
          (hcfg (xa-air-opt-h-cfg-loop blocks 0 nb blkidx has-hnd (map) (map) (map)))
          (rpo (xa-air-opt-rpo-dense blocks blkidx has-hnd (nth 0 hcfg)))
@@ -1150,10 +1155,10 @@
                    (xa-air-v-compute-idom-loop rpo preds-m (put (map) 0 0) (xa-air-opt-rn-map rpo rpo-num)))
                  (map)))
          (lhs (if has-loop (xa-air-opt-h-find-lh-bparams rpo blocks preds-m in-edges-m rpo-num nil) nil))
-         (lh-pfacts (if (null lhs) nil (xa-air-opt-h-lh-fixpoint lhs rpo blocks preds-m in-edges-m rpo-num idom (map) 3)))
+         (lh-pfacts (if (null lhs) nil (xa-air-opt-h-lh-fixpoint lhs rpo blocks preds-m in-edges-m rpo-num idom (map) 3 mv-m)))
          (all-vis (fx= (xa-air-opt-rn-count rpo-num) nb))
          (res (xa-air-opt-h-facts-rpo-loop rpo blocks preds-m in-edges-m (if all-vis nil rpo-num)
-                idom lh-pfacts (map) (map) (map) (map) (map) (map)))
+                idom lh-pfacts (map) (map) (map) (map) (map) (map) mv-m))
          (subst (nth 0 res))
          (blks-m (nth 1 res))
          (changed (fx> (map-len blks-m) 0))
@@ -2224,7 +2229,7 @@
            (term (xa-air-blk-term blk))
            (op (if (null term) nil (str (xa-air-term-op term)))))
       (cond
-        ((or (null op) (equal op "jump") (equal op "br") (equal op "switch"))
+        ((or (null op) (equal op "jump") (equal op "br") (equal op "switch") (equal op "trap"))
          (xa-air-opt-h-fn-slot-fix-visit-blks blocks (fx+ b 1) nb valtbl fn-fix-map nrets acc))
         ((or (equal op "ret") (equal op "tailcall") (equal op "tailcall.u"))
          (let* ((this (xa-air-opt-h-ret-slot-fix term valtbl fn-fix-map nrets))
@@ -2825,16 +2830,17 @@
 ;; Specialize known scalar calls, local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion.
 ;; This is the x86-64 `-O2` M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls.
 (def xa-air-opt-h-inline-m4b-fns (funcs data-kinds)
-  (xa-air-w13b-promote-mod
-    (xa-air-ipa-ret-sroa
-      (xa-air-opt-h-inline-leaf-loops-fns
-        (xa-air-ipa-spec-fixnum
-          (xa-air-opt-h-inline-local-fns
-            (xa-air-ipa-spec-hof (xa-air-sroa-clo-fns (xa-air-opt-h-known-clo-local funcs) data-kinds) data-kinds)
-            data-kinds))
+  (xa-air-opt-h-mv-stamp-fns
+    (xa-air-w13b-promote-mod
+      (xa-air-ipa-ret-sroa
+        (xa-air-opt-h-inline-leaf-loops-fns
+          (xa-air-ipa-spec-fixnum
+            (xa-air-opt-h-inline-local-fns
+              (xa-air-ipa-spec-hof (xa-air-sroa-clo-fns (xa-air-opt-h-known-clo-local funcs) data-kinds) data-kinds)
+              data-kinds))
+          data-kinds)
         data-kinds)
-      data-kinds)
-    data-kinds))
+      data-kinds)))
 
 ;; Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion),
 ;; sharing immutable data. Used by the default (`-O1`), JIT, AArch64 and ACR pipelines, so it sets `keep-frames`: an
@@ -2844,15 +2850,16 @@
     hmod
     (let* ((funcs (xa-air-mod-funcs hmod))
            (data-kinds (put (xa-air-opt-h-inline-build-data-kinds (xa-air-mod-data hmod) (map)) 'keep-frames t))
-           (nfuns (xa-air-w13b-promote-mod
-                    (xa-air-ipa-ret-sroa
-                      (xa-air-opt-h-inline-leaf-loops-fns
-                        (xa-air-opt-h-inline-local-fns
-                          (xa-air-ipa-spec-hof (xa-air-sroa-clo-fns funcs data-kinds) data-kinds)
+           (nfuns (xa-air-opt-h-mv-stamp-fns
+                    (xa-air-w13b-promote-mod
+                      (xa-air-ipa-ret-sroa
+                        (xa-air-opt-h-inline-leaf-loops-fns
+                          (xa-air-opt-h-inline-local-fns
+                            (xa-air-ipa-spec-hof (xa-air-sroa-clo-fns funcs data-kinds) data-kinds)
+                            data-kinds)
                           data-kinds)
                         data-kinds)
-                      data-kinds)
-                    data-kinds)))
+                      data-kinds))))
       (if (eq nfuns funcs)
         hmod
         (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) nfuns (xa-air-mod-attrs hmod))))))
@@ -2890,8 +2897,9 @@
   (let* ((blocks0 (xa-air-fn-blocks fn))
          (blkidx0 (xa-air-fn-blkidx fn))
          (valtbl0 (xa-air-fn-valtbl fn))
+         (mv-m (xa-air-opt-h-mv-map-of fn literals))
          (pt (xa-air-opt-h-passthru-core blocks0))
-         (fr (xa-air-opt-h-facts-with-rpo (car pt) blkidx0))
+         (fr (xa-air-opt-h-facts-with-rpo-mv (car pt) blkidx0 mv-m))
          (rr0 (nth 2 fr))
          (nbh (vec-len (nth 0 fr)))
          (has-hnd (if (fx<= nbh 1) nil (xa-air-opt-has-handler-p (nth 0 fr) 0 nbh)))
@@ -2912,7 +2920,7 @@
                          (xa-air-opt-rpo-has-hcase-p (nth 3 pr) (nth 0 pr))))
          (dr (xa-air-opt-dce-after-prune pr (or has-hnd has-hcase)))
          (rf (if (or (cdr pt) (nth 2 gv) pre-chg (cdr cr) (nth 2 pr))
-               (xa-air-opt-h-refold-loop (car dr) (nth 1 pr) (fx+ (vec-len (car dr)) 2) nil literals)
+               (xa-air-opt-h-refold-loop (car dr) (nth 1 pr) (fx+ (vec-len (car dr)) 2) nil literals mv-m)
                nil)))
     (cond
       ((and (pairp rf) (nth 1 rf)) (xa-air-opt-rebuild-fn-bi fn (nth 0 rf) (nth 2 rf)))
@@ -2929,15 +2937,15 @@
 ;; and cfold, pruning and DCE drop their dead tag-dispatch blocks (whose header or field loads on a now statically known
 ;; kind the AIR verifier rejects). Returns (blocks . changed).
 (def xa-air-opt-h-refold (blocks blkidx)
-  (let ((r (xa-air-opt-h-refold-loop blocks blkidx (fx+ (vec-len blocks) 2) nil nil)))
+  (let ((r (xa-air-opt-h-refold-loop blocks blkidx (fx+ (vec-len blocks) 2) nil nil nil)))
     (cons (nth 0 r) (nth 1 r))))
 
 ;; One refold round (facts, cfold, pruning, DCE), repeated while its cfold turns a `br` into a `jump` (pruning only
 ;; follows such a fold): a join that fold strips of a predecessor gets its new facts from the next round's fact pass.
 ;; Each repeat removes a `br`, so the rounds stay below the block count `fuel` starts from and reach the fixed point.
 ;; Returns (blocks changed blkidx), `chg` saying an earlier round changed them and `blkidx` indexing the result.
-(def xa-air-opt-h-refold-loop (blocks blkidx (fuel i64) chg literals)
-  (let* ((fr (xa-air-opt-h-facts-with-rpo blocks blkidx))
+(def xa-air-opt-h-refold-loop (blocks blkidx (fuel i64) chg literals mv-m)
+  (let* ((fr (xa-air-opt-h-facts-with-rpo-mv blocks blkidx mv-m))
          (rr (nth 2 fr)))
     (if (null (nth 1 fr))
       (list blocks chg blkidx)
@@ -2947,7 +2955,7 @@
              (dr (xa-air-opt-dce-with-rpo (nth 0 pr) (nth 1 pr) (nth 3 pr))))
         (if (and (fx> fuel 0)
                  (or (nth 2 pr) (and (cdr cr) (xa-air-opt-h-term-folded-p fb (car cr) 0 (vec-len fb)))))
-          (xa-air-opt-h-refold-loop (car dr) (nth 1 pr) (fx- fuel 1) t literals)
+          (xa-air-opt-h-refold-loop (car dr) (nth 1 pr) (fx- fuel 1) t literals mv-m)
           (list (car dr) t (nth 1 pr)))))))
 
 ;; Tests whether AIR-H constant folding turned a terminator of blocks `b`..`nb`-1 into a jump: cfold keeps every
@@ -2975,11 +2983,13 @@
            (literals (get kinds 'literal-vecs))
            (dk (xa-air-h2l-build-data-kinds (xa-air-mod-data hmod) (map)))
            (hmod1 (if no-inline-p hmod (xa-air-opt-h-inline-mod hmod)))
-           (fns1 (xa-air-opt-par-h-fns (xa-air-mod-funcs hmod1) literals dk))
+           (lit1 (xa-air-opt-h-mv-attach-literals literals (xa-air-mod-funcs hmod1)))
+           (fns1 (xa-air-opt-par-h-fns (xa-air-mod-funcs hmod1) lit1 dk))
            (hmod2 (if no-inline-p hmod1
                     (xa-air-opt-h-inline-mod
                       (xa-air-mk-mod (xa-air-mod-name hmod1) (xa-air-mod-data hmod1) fns1 (xa-air-mod-attrs hmod1)))))
-           (fns2 (if no-inline-p fns1 (xa-air-opt-par-h-fns (xa-air-mod-funcs hmod2) literals dk)))
+           (lit2 (if no-inline-p lit1 (xa-air-opt-h-mv-attach-literals literals (xa-air-mod-funcs hmod2))))
+           (fns2 (if no-inline-p fns1 (xa-air-opt-par-h-fns (xa-air-mod-funcs hmod2) lit2 dk)))
            (priv-p (xa-air-v-has-attr-p (xa-air-mod-attrs hmod2) "privileged"))
            (fns (xa-air-l-fix-effects-opts fns2 priv-p)))
       (xa-air-ok (xa-air-mk-mod (xa-air-mod-name hmod2) (xa-air-mod-data hmod2) fns (xa-air-mod-attrs hmod2))))))

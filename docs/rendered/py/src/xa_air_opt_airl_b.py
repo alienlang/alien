@@ -892,7 +892,7 @@ def xa_air_opt_gvn_insts(insts: list[Any], i: int, n: int, av, cold, subst, test
         if (key is None):
             next = (av if (not al_truthy(av_nonempty)) else (xa_air_opt_gvn_av_empty() if al_equal(op, "h.arena.exit") else (xa_air_opt_gvn_filter_store(av, op, xa_air_inst_args(ins), valtbl) if ((not al_truthy(hi)) and
                 (attrs is None) and
-                (al_equal(op, "l.store") or al_equal(op, "l.storex"))) else (xa_air_opt_gvn_filter_pure(av) if al_truthy(xa_air_opt_gvn_barrier_p(op, attrs)) else av))))
+                (al_equal(op, "l.store") or al_equal(op, "l.storex"))) else (xa_air_opt_gvn_on_barrier(op, attrs, av, vctx1, valtbl) if al_truthy(xa_air_opt_gvn_barrier_p(op, attrs)) else av))))
             nacc = (cons(ins, acc) if al_truthy(chg) else (cons(ins, xa_air_opt_gvn_prefix(insts, 0, i, None)) if al_truthy(sub_chg) else None))
             return xa_air_opt_gvn_insts(insts, al_wrap((i + 1)), n, next, cold, subst, tests, nacc, sub_chg, hi, valtbl, vctx1)
         else:
@@ -3854,7 +3854,7 @@ def xa_air_opt_l_fn_pre(fn0):
             (not al_num_eq(al_len(xa_air_fn_blocks(f1)), al_len(xa_air_fn_blocks(f0)))))
         else f1
     )
-    return xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_unroll_scan_fn(f2)))))
+    return xa_air_opt_l_o2_post(xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_o2_pre(xa_air_opt_l_unroll_scan_fn(f2)))))))
 
 def xa_air_opt_l_fn(fn0):
     return xa_air_opt_l_fn_post(xa_air_opt_l_fn_pre(fn0))
