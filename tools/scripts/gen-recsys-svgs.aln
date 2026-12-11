@@ -1128,20 +1128,23 @@
     (let ((ok (equal (str (get (at arr i) "parity")) "PASS")))
       (count-parity-pass arr (fx+ i 1) n (if ok (fx+ acc 1) acc)))))
 
-;; Writes or checks one (path . svg) pair, returning t on match/write or nil on drift.
-(def- sync-one! ((path str) (content str) (check-p bool)) -> bool (!io !fs !fs-ro)
-  (if check-p
-    (and (sh/file-p path) (equal (read-file path) content))
-    (progn (write-file path content) t)))
+;; Writes atomically (refusing symlinks) or checks one (path . svg) pair, returning t on match/write or nil on error/drift.
+(def- sync-one! ((path str) (content str) (check-p bool)) -> bool (!io !fs !fs-ro !try)
+  (cond
+    ((sh/symlink-p path) nil)
+    (check-p (and (sh/file-p path) (equal (read-file path) content)))
+    (t (sh/write-atomic path content 420))))
 
-;; Syncs all (path . svg) pairs, failing closed in --check mode if any file differs.
-(def- sync-all! ((pairs (list (pair str str))) (check-p bool)) -> bool (!io !fs !fs-ro)
+;; Syncs all (path . svg) pairs, failing closed in --check mode or on symlink/write error.
+(def- sync-all! ((pairs (list (pair str str))) (check-p bool)) -> bool (!io !fs !fs-ro !try)
   (if (null pairs)
     t
     (let* ((p (car pairs))
            (ok (sync-one! (car p) (cdr p) check-p)))
       (if (not ok)
-        (error (cat "stale SVG: " (car p) " (run ./tools/scripts/gen-recsys-svgs.aln)"))
+        (error (if check-p
+                 (cat "stale or symlinked SVG: " (car p) " (run ./tools/scripts/gen-recsys-svgs.aln)")
+                 (cat "failed to write SVG (symlink or I/O error): " (car p))))
         (sync-all! (cdr pairs) check-p)))))
 
 ;; Returns t when target string appears in xs.
@@ -1241,7 +1244,7 @@
                                 (bresp/emit-pair bdir "ml-recsys-4" p4))))))))
 
 ;; Reads A100/H100/B300 ML/RecSys/Tabular/GBDT JSONs and writes (or --check verifies) up to 88 SVGs.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
   (let* ((argv (sys-argv))
          (check-p (has-flag-p "--check" argv))
          (root (flag-or argv "--root" "."))
