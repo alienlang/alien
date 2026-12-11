@@ -172,6 +172,11 @@ typedef struct AdmStoreHandle {
     int active_log_fd;
     uint64_t active_log_seq;
 
+    /* Pinned edition directory identity captured at open (allows ancestry checks even if ed_fd < 0). */
+    bool ed_stat_valid;
+    uint64_t ed_dev;
+    uint64_t ed_ino;
+
     /* 16-entry LRU cache + 448-entry succeeded early-flush table. */
     AdmCacheSlot cache[ADM_HANDLE_CACHE_CAP];
     uint64_t lru_clock;
@@ -251,6 +256,22 @@ AdmStatus adm_store_handle_delete_file(AdmStoreHandle *h, const char *fname);
 AdmStatus adm_store_handle_list_engine_files(AdmStoreHandle *h, char names[][64], size_t cap, size_t *out_count);
 uint32_t adm_store_handle_open_fd_count(const AdmStoreHandle *h);
 void adm_store_handle_close(AdmStoreHandle *h);
+
+/* Standalone ADMH v1 vector import/export POSIX helpers (Addendum section 2.5). */
+#define ADM_ADMH_MIN_FILE_BYTES     84u
+#define ADM_ADMH_MAX_FILE_BYTES     67108864u
+
+AdmStatus adm_store_vec_split_and_check_parent(const AdmStoreHandle *h, const char *path,
+                                               bool allow_opath_fallback, uint32_t reserve_fds,
+                                               int *out_parent_fd, char *out_leaf, size_t leaf_cap);
+AdmStatus adm_store_vec_open_and_stage(AdmStoreHandle *h, const char *path, bool copy_to_staging,
+                                       uint64_t seq, int64_t sid, uint64_t *out_size, int *out_fd,
+                                       char *out_stage_name, size_t stage_cap);
+void adm_store_vec_unlink_staged(AdmStoreHandle *h, const char *stage_name);
+AdmStatus adm_store_vec_export_preflight(const AdmStoreHandle *h, const char *out_path,
+                                         int *out_parent_fd, char *out_leaf, size_t leaf_cap);
+AdmStatus adm_store_vec_export_commit(int parent_fd, const char *leaf,
+                                      const uint8_t *data, size_t len);
 
 #ifdef __cplusplus
 }
