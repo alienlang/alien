@@ -29,7 +29,8 @@
     bledradiostate-next-expected-sdu-seq bledradiostate-next-op-id
     bledradiostate-active-op-id bledradiostate-next-frag-idx
     bledradiostate-active-op-total-frags bledradiostate-active-op-cap-slot-id
-    bledradiostate-active-op-cap-slot-epoch bledradiostate-sealed-bytes-used
+    bledradiostate-active-op-cap-slot-epoch bledradiostate-active-op-frag-digests
+    bledradiostate-sealed-bytes-used
     bledradiostate-used-tx-tickets bledradiostate-subscribed-handles
     bledradiostate-cap-slot-epochs bledradiostate-hw-tx-log
     BledBroker make-bledbroker bledbroker-p
@@ -113,6 +114,7 @@
     (active-op-total-frags i64)
     (active-op-cap-slot-id i64)
     (active-op-cap-slot-epoch i64)
+    (active-op-frag-digests (list str))
     (sealed-bytes-used i64)
     (used-tx-tickets (map str bool))
     (subscribed-handles (list i64))
@@ -150,8 +152,29 @@
       (bledradiostate-term-commit-word r) (bledradiostate-term-teardown-sched r)
       (bledradiostate-containment-failed r)
       (fx+ (bledradiostate-state-rev r) 1) db-gen drain-ep
-      h ls gt sdu-seq op-id act-op nxt-frag tot-frags cap-sid cap-sep s-bytes
-      used-tkts subs (bledradiostate-cap-slot-epochs r) tx-log))
+      h ls gt sdu-seq op-id act-op nxt-frag tot-frags cap-sid cap-sep
+      (if (fx> act-op 0) (bledradiostate-active-op-frag-digests r) nil)
+      s-bytes used-tkts subs (bledradiostate-cap-slot-epochs r) tx-log))
+
+  ;; Replace active-op-frag-digests on a freshly cloned BledRadioState without double-bumping state-rev.
+  (def- with-active-op-digests ((r BledRadioState) (digs (list str))) -> BledRadioState
+    (make-bledradiostate
+      (bledradiostate-boot-id r) (bledradiostate-radio-id r) (bledradiostate-att-gen r)
+      (bledradiostate-qual-flags r) (bledradiostate-reset-inc r)
+      (bledradiostate-rf-power-epoch r) (bledradiostate-fw-qualified r)
+      (bledradiostate-pub-word r) (bledradiostate-gate r) (bledradiostate-g-ack r)
+      (bledradiostate-term-commit-word r) (bledradiostate-term-teardown-sched r)
+      (bledradiostate-containment-failed r) (bledradiostate-state-rev r)
+      (bledradiostate-boot-db-gen r) (bledradiostate-last-drain-epoch r)
+      (bledradiostate-hci r) (bledradiostate-lesc r) (bledradiostate-gatt r)
+      (bledradiostate-next-expected-sdu-seq r) (bledradiostate-next-op-id r)
+      (bledradiostate-active-op-id r) (bledradiostate-next-frag-idx r)
+      (bledradiostate-active-op-total-frags r)
+      (bledradiostate-active-op-cap-slot-id r)
+      (bledradiostate-active-op-cap-slot-epoch r) digs
+      (bledradiostate-sealed-bytes-used r)
+      (bledradiostate-used-tx-tickets r) (bledradiostate-subscribed-handles r)
+      (bledradiostate-cap-slot-epochs r) (bledradiostate-hw-tx-log r)))
 
   ;; Clone BledRadioState updating only hci and hw-tx-log (auto-bumping state-rev).
   (def- with-hci-log ((r BledRadioState) (h hci/BleHciState) (entry str)) -> BledRadioState
@@ -218,6 +241,7 @@
       (bledradiostate-active-op-total-frags r)
       (bledradiostate-active-op-cap-slot-id r)
       (bledradiostate-active-op-cap-slot-epoch r)
+      (bledradiostate-active-op-frag-digests r)
       (bledradiostate-sealed-bytes-used r)
       (bledradiostate-used-tx-tickets r) (bledradiostate-subscribed-handles r)
       epochs (bledradiostate-hw-tx-log r)))
@@ -546,6 +570,12 @@
                     sec-gen 0 0 0 nil dig)))
         (build-att-tickets r op-id conn-gen sec-gen (cdr frags) (cons tkt acc)))))
 
+  ;; Extract ordered per-fragment 32-byte SHA-256 digests from sealed WlTxTickets.
+  (def- ticket-digests ((tkts (list abi/WlTxTicket)) (acc (list str))) -> (list str)
+    (if (null tkts)
+      (reverse acc)
+      (ticket-digests (cdr tkts) (cons (abi/wltxticket-bytes-sha256 (car tkts)) acc))))
+
   ;; Construct a Root 15 BlePairProof directly from live LESC session and radio state.
   (def- build-pair-proof ((r BledRadioState) (ls lesc/BleLescSession)) -> hci/BlePairProof
     (let* ((ltk-ok (and (lesc-bound-to-radio-p r ls)
@@ -615,7 +645,7 @@
            (h (hci/ble-hci-state-new max-acl-credits q-drain uart-h4)))
       (make-bledradiostate
         boot-id radio-id att-gen qual-flags 1 1 nil pw g 1
-        (BLED-TERM-PENDING) nil nil 1 1 0 h nil nil 0 1 0 0 0 0 0 0 (map) nil (map) nil)))
+        (BLED-TERM-PENDING) nil nil 1 1 0 h nil nil 0 1 0 0 0 0 0 nil 0 (map) nil (map) nil)))
 
   ;; Pure read-only projection of radio_state (0=ACTIVE, 2=REQUALIFYING, 3=DEAD) from pub-word & gate.
   (def bled-radio-state ((r BledRadioState)) -> i64
@@ -1092,6 +1122,7 @@
                      (bledradiostate-active-op-total-frags r)
                      (bledradiostate-active-op-cap-slot-id r)
                      (bledradiostate-active-op-cap-slot-epoch r)
+                     (bledradiostate-active-op-frag-digests r)
                      (bledradiostate-sealed-bytes-used r)
                      (bledradiostate-used-tx-tickets r) (bledradiostate-subscribed-handles r)
                      (bledradiostate-cap-slot-epochs r)
@@ -1346,15 +1377,17 @@
                                        (gatt/gattclientstate-db-gen gt2) owner-dom owner-gen
                                        (len att-pdu) total-frags))
                              (tickets (build-att-tickets r op-id conn-gen live-sec frags nil))
-                             (r2 (with-conn-fields
-                                   r (bledradiostate-boot-db-gen r) (bledradiostate-last-drain-epoch r)
-                                   h (bledradiostate-lesc r) gt2
-                                   (bledradiostate-next-expected-sdu-seq r) (fx+ op-id 1)
-                                   op-id 0 total-frags cap-slot-id cap-slot-epoch
-                                   (fx+ eff-used (len att-pdu))
-                                   (bledradiostate-used-tx-tickets r)
-                                   (bledradiostate-subscribed-handles r)
-                                   (log-append (bledradiostate-hw-tx-log r) "ATT-SEAL-OP"))))
+                             (r2 (with-active-op-digests
+                                   (with-conn-fields
+                                     r (bledradiostate-boot-db-gen r) (bledradiostate-last-drain-epoch r)
+                                     h (bledradiostate-lesc r) gt2
+                                     (bledradiostate-next-expected-sdu-seq r) (fx+ op-id 1)
+                                     op-id 0 total-frags cap-slot-id cap-slot-epoch
+                                     (fx+ eff-used (len att-pdu))
+                                     (bledradiostate-used-tx-tickets r)
+                                     (bledradiostate-subscribed-handles r)
+                                     (log-append (bledradiostate-hw-tx-log r) "ATT-SEAL-OP"))
+                                   (ticket-digests tickets nil))))
                         (res/Ok (cons r2 (cons sealed tickets))))))))))))))))
 
   ;; Post one sealed ATT fragment in strict one-use (op-id, frag-idx) order; fence on ANY frag>=1 failure.
@@ -1371,6 +1404,7 @@
            (cap-sid (bledradiostate-active-op-cap-slot-id r))
            (cap-sep (bledradiostate-active-op-cap-slot-epoch r))
            (live-sep-opt (res/map-get-opt (bledradiostate-cap-slot-epochs r) cap-sid))
+           (exp-digs (bledradiostate-active-op-frag-digests r))
            (sdu-seq (bledradiostate-next-expected-sdu-seq r)))
       (cond
         ((not (radio-active-ok-p r))
@@ -1395,6 +1429,9 @@
              (not (fx= f-idx (bledradiostate-next-frag-idx r)))
              (not (fx= t-frags (bledradiostate-active-op-total-frags r))))
          (cons r (res/Err (sys/os-err "ERR_STALE" "ATT fragment order or op-id mismatch"))))
+        ((or (null exp-digs)
+             (not (equal (abi/wltxticket-bytes-sha256 ticket) (car exp-digs))))
+         (cons r (res/Err (sys/os-err "ERR_STALE" "ATT WlTxTicket digest does not match sealed fragment"))))
         ((or (not (res/some-p live-sep-opt))
              (not (fx= (res/some-val live-sep-opt) cap-sep)))
          (let ((r-out (if (fx>= f-idx 1)
@@ -1419,7 +1456,7 @@
                        (gt2 (if (null gt) nil (gatt/gatt-on-timeout gt)))
                        (r2 (with-conn-fields
                              r (bledradiostate-boot-db-gen r) (bledradiostate-last-drain-epoch r)
-                             h-done (bledradiostate-lesc r) gt2 sdu-seq
+                             h-done nil gt2 sdu-seq
                              (bledradiostate-next-op-id r) 0 0 0 0 0
                              (bledradiostate-sealed-bytes-used r) used2 nil
                              (log-append (bledradiostate-hw-tx-log r)
@@ -1434,15 +1471,17 @@
                   ((res/Ok h-done)
                    (let* ((next-f (fx+ f-idx 1))
                           (done-p (fx>= next-f t-frags))
-                          (r2 (with-conn-fields
-                                r (bledradiostate-boot-db-gen r) (bledradiostate-last-drain-epoch r)
-                                h-done (bledradiostate-lesc r) gt sdu-seq
-                                (bledradiostate-next-op-id r)
-                                (if done-p 0 op-id) (if done-p 0 next-f)
-                                (if done-p 0 t-frags) (if done-p 0 cap-sid) (if done-p 0 cap-sep)
-                                (bledradiostate-sealed-bytes-used r) used2
-                                (bledradiostate-subscribed-handles r)
-                                (log-append (bledradiostate-hw-tx-log r) "ATT-FRAG-POSTED"))))
+                          (r2 (with-active-op-digests
+                                (with-conn-fields
+                                  r (bledradiostate-boot-db-gen r) (bledradiostate-last-drain-epoch r)
+                                  h-done (bledradiostate-lesc r) gt sdu-seq
+                                  (bledradiostate-next-op-id r)
+                                  (if done-p 0 op-id) (if done-p 0 next-f)
+                                  (if done-p 0 t-frags) (if done-p 0 cap-sid) (if done-p 0 cap-sep)
+                                  (bledradiostate-sealed-bytes-used r) used2
+                                  (bledradiostate-subscribed-handles r)
+                                  (log-append (bledradiostate-hw-tx-log r) "ATT-FRAG-POSTED"))
+                                (if done-p nil (cdr exp-digs)))))
                      (cons r2 (res/Ok t)))))))))))))
 
   ;; ---------------------------------------------------------------------------
@@ -1725,7 +1764,7 @@
         (bledradiostate-boot-db-gen r) (bledradiostate-last-drain-epoch r)
         h2 nil gt2
         (bledradiostate-next-expected-sdu-seq r) (bledradiostate-next-op-id r)
-        0 0 0 0 0 (bledradiostate-sealed-bytes-used r)
+        0 0 0 0 0 nil (bledradiostate-sealed-bytes-used r)
         (bledradiostate-used-tx-tickets r) nil
         (bledradiostate-cap-slot-epochs r)
         (log-append (bledradiostate-hw-tx-log r) "RFKILL-TERMINAL-PENDING"))))
@@ -1773,7 +1812,7 @@
           (bledradiostate-boot-db-gen r) (bledradiostate-last-drain-epoch r)
           h2 nil gt2
           (bledradiostate-next-expected-sdu-seq r) (bledradiostate-next-op-id r)
-          0 0 0 0 0 (bledradiostate-sealed-bytes-used r)
+          0 0 0 0 0 nil (bledradiostate-sealed-bytes-used r)
           (bledradiostate-used-tx-tickets r) nil
           (bledradiostate-cap-slot-epochs r)
           (log-append (bledradiostate-hw-tx-log r) tag))))))
