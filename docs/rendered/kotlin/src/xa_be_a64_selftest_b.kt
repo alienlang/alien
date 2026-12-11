@@ -1156,8 +1156,31 @@ fun xaBeA64R12Selftest(): Any? {
             listOf("ret")
         )
     )
+    val thrBpIr = xaBeA64PeepThreadJmpsBp(
+        listOf(
+            listOf("tbnz", 23L, 63L, 10L),
+            listOf("tbnz", 23L, 63L, 30L),
+            listOf("tbnz", 23L, 63L, 40L),
+            listOf("ret"),
+            listOf("lbl", 10L),
+            listOf("tbnz", 23L, 63L, 20L),
+            listOf("ret"),
+            listOf("lbl", 30L),
+            listOf("tbnz", 23L, 63L, 20L),
+            listOf("ret"),
+            listOf("lbl", 40L),
+            listOf("tbnz", 23L, 63L, 10L),
+            listOf("ret"),
+            listOf("lbl", 20L),
+            listOf("ret")
+        ),
+        (emptyMap() + (10L to true))
+    )
     val thrOk = (xaBeA64IrHasExactOpP(thrIr, listOf("cbnz", 0L, 11L)) != null &&
-        xaBeA64IrHasExactOpP(thrIr, listOf("cbz", 0L, 20L)) != null)
+        xaBeA64IrHasExactOpP(thrIr, listOf("cbz", 0L, 20L)) != null &&
+        xaBeA64IrHasExactOpP(thrBpIr, listOf("tbnz", 23L, 63L, 10L)) != null &&
+        xaBeA64IrHasExactOpP(thrBpIr, listOf("tbnz", 23L, 63L, 20L)) != null &&
+        xaBeA64IrHasExactOpP(thrBpIr, listOf("tbnz", 23L, 63L, 40L)) != null)
     val smOut = xaBeA64Peephole(
         listOf(
             listOf("movz", 5L, 7L, 0L),

@@ -1575,10 +1575,45 @@ func xaBeA64R12Selftest() any {
 			[]any{alSym("ret")},
 		},
 	)
+	thrBpIr := xaBeA64PeepThreadJmpsBp(
+		[]any{
+			[]any{alSym("tbnz"), 23, 63, 10},
+			[]any{alSym("tbnz"), 23, 63, 30},
+			[]any{alSym("tbnz"), 23, 63, 40},
+			[]any{alSym("ret")},
+			[]any{alSym("lbl"), 10},
+			[]any{alSym("tbnz"), 23, 63, 20},
+			[]any{alSym("ret")},
+			[]any{alSym("lbl"), 30},
+			[]any{alSym("tbnz"), 23, 63, 20},
+			[]any{alSym("ret")},
+			[]any{alSym("lbl"), 40},
+			[]any{alSym("tbnz"), 23, 63, 10},
+			[]any{alSym("ret")},
+			[]any{alSym("lbl"), 20},
+			[]any{alSym("ret")},
+		},
+		alPut(map[any]any{}, 10, true),
+	)
 	thrOk := alAnd(
 		xaBeA64IrHasExactOpP(thrIr, []any{alSym("cbnz"), 0, 11}),
 		func() any {
-			return xaBeA64IrHasExactOpP(thrIr, []any{alSym("cbz"), 0, 20})
+			return alAnd(
+				xaBeA64IrHasExactOpP(thrIr, []any{alSym("cbz"), 0, 20}),
+				func() any {
+					return alAnd(
+						xaBeA64IrHasExactOpP(thrBpIr, []any{alSym("tbnz"), 23, 63, 10}),
+						func() any {
+							return alAnd(
+								xaBeA64IrHasExactOpP(thrBpIr, []any{alSym("tbnz"), 23, 63, 20}),
+								func() any {
+									return xaBeA64IrHasExactOpP(thrBpIr, []any{alSym("tbnz"), 23, 63, 40})
+								},
+							)
+						},
+					)
+				},
+			)
 		},
 	)
 	smOut := xaBeA64Peephole(
