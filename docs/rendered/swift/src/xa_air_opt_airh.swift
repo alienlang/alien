@@ -3232,7 +3232,7 @@ func xaAirOptHInlineTcFreshDsts(_ frets: Any?, _ i: Any?, _ n: Any?, _ usedNames
 /// `tailcall.u` (as pre-validated by `xa-air-opt-h-inline-term-ok-p`) into a `(call g ...)` + `(jump post-bname ...)`
 /// pair so fast-path / cold-slow-path helpers inline end-to-end. Returns (list new-term extra-insts used cur-vt cnt);
 /// extra-insts is nil for non-tailcall terminators.
-func xaAirOptHInlineCloneTermTc(_ term: Any?, _ postBname: Any?, _ callSrc: Any?, _ inlSubst: Any?, _ bnameMap: Any?, _ frets: Any?, _ usedNames: Any?, _ curVt: Any?, _ cnt: Any?) -> Any? {
+func xaAirOptHInlineCloneTermTc(_ term: Any?, _ postBname: Any?, _ callSrc: Any?, _ inlSubst: Any?, _ bnameMap: Any?, _ frets: Any?, _ mvExactP: Any?, _ usedNames: Any?, _ curVt: Any?, _ cnt: Any?) -> Any? {
     let opstr = String(xaAirTermOp(term))
     let targs = xaAirTermArgs(term)
     let tsrc = xaDwsInlMerge(xaAirTermSrc(term), callSrc)
@@ -3241,8 +3241,18 @@ func xaAirOptHInlineCloneTermTc(_ term: Any?, _ postBname: Any?, _ callSrc: Any?
         return [xaAirMkTerm("jump", [["blk-ref", postBname, srets]], tsrc, nil), nil, usedNames, curVt, cnt]
     } else if (opstr == "tailcall" || opstr == "tailcall.u") {
         let nargs = xaAirOptHInlineSubstOps(targs, inlSubst, nil)
-        let tattrs = xaAirTermAttrs(term)
+        let tattrs0 = xaAirTermAttrs(term)
         let nrets = xaListLen(frets)
+        let tattrs = ({
+            if (mvExactP != nil &&
+                nrets >= 2 &&
+                (xaAirVGetAttr(tattrs0, "mv-exact")) == nil &&
+                !(xaAirVHasAttrP(tattrs0, "ret-guard") != nil)) {
+                return (["mv-exact", true], tattrs0)
+            } else {
+                return tattrs0
+            }
+        }())
         let fr = xaAirOptHInlineTcFreshDsts(frets, 0, nrets, usedNames, curVt, cnt, nil, nil)
         let ndsts = nth(0, fr)
         let nvars = nth(1, fr)
@@ -3346,7 +3356,7 @@ func xaAirOptHInlineCalleeTcSafeP(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ calle
 /// Tailcall-aware RPO clone used by the fast-path / cold-slow-path AIR-H inliner: identical to
 /// `xa-air-opt-h-inline-clone-blks-rpo` but threads `callee-frets` through `xa-air-opt-h-inline-clone-term-tc`
 /// so block-ending `tailcall` / `tailcall.u` terminators are lowered into `(call g ...)` + `(jump post-bname ...)`.
-func xaAirOptHInlineCloneBlksRpoTc(_ crpo: Any?, _ cblocks: Any?, _ bnameMap: Any?, _ postBname: Any?, _ callSrc: Any?, _ calleeFrets: Any?, _ usedNames: Any?, _ curVt: Any?, _ cnt: Any?, _ inlSubst: Any?, _ nextBid: Any?, _ extraBlksM: Any?) -> Any? {
+func xaAirOptHInlineCloneBlksRpoTc(_ crpo: Any?, _ cblocks: Any?, _ bnameMap: Any?, _ postBname: Any?, _ callSrc: Any?, _ calleeFrets: Any?, _ mvExactP: Any?, _ usedNames: Any?, _ curVt: Any?, _ cnt: Any?, _ inlSubst: Any?, _ nextBid: Any?, _ extraBlksM: Any?) -> Any? {
     if crpo == nil {
         return [usedNames, curVt, cnt, inlSubst, nextBid, extraBlksM]
     } else {
@@ -3374,6 +3384,7 @@ func xaAirOptHInlineCloneBlksRpoTc(_ crpo: Any?, _ cblocks: Any?, _ bnameMap: An
             nth(3, cl),
             bnameMap,
             calleeFrets,
+            mvExactP,
             nth(0, cl),
             nth(1, cl),
             nth(2, cl)
@@ -3384,10 +3395,6 @@ func xaAirOptHInlineCloneBlksRpoTc(_ crpo: Any?, _ cblocks: Any?, _ bnameMap: An
         let vt2 = nth(3, tr)
         let cnt2 = nth(4, tr)
         let ninsts = xaAirListToVec(reverse((tcExtra == nil ? nth(4, cl) : (tcExtra.0, nth(4, cl)))))
-        let __th_1 = cblk
-        let __th_2 = xaAirBlkAttrs(__th_1)
-        let __th_3 = xaAirMkBlk(nextBid, newBn, nbparams, ninsts, nterm, __th_2)
-        let __th_4 = extraBlksM.merging([nextBid: __th_3]) { _, new in new }
         return xaAirOptHInlineCloneBlksRpoTc(
             crpo.1,
             cblocks,
@@ -3395,12 +3402,13 @@ func xaAirOptHInlineCloneBlksRpoTc(_ crpo: Any?, _ cblocks: Any?, _ bnameMap: An
             postBname,
             callSrc,
             calleeFrets,
+            mvExactP,
             u2,
             vt2,
             cnt2,
             nth(3, cl),
             nextBid + 1,
-            __th_4
+            extraBlksM.merging([nextBid: xaAirMkBlk(nextBid, newBn, nbparams, ninsts, nterm, xaAirBlkAttrs(cblk))]) { _, new in new }
         )
     }
 }
@@ -3830,6 +3838,8 @@ func xaAirOptHInlineInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ callerName: Any
                     postBn,
                     xaDwsInlCtx(csrc, xaAirFnName(callee), [curBid, i, cnt]),
                     xaAirFnRets(callee),
+                    ((xaAirVGetAttr(xaAirInstAttrs(ins), "mv-exact")) != nil &&
+                        xaListLen(dsts) == xaListLen(xaAirFnRets(callee))),
                     u1,
                     vt1,
                     cnt1,

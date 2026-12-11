@@ -3701,7 +3701,7 @@ def xa_air_opt_loop_selftest():
                     "loop-bce-shared-exit-check-gone"
                 ),
                 xa_air_opt_licm_st_check(
-                    al_bool(al_num_eq(xa_air_opt_loop_st_n(m, "lp_lsr", "l.mul"), 1)),
+                    al_bool(al_num_eq(xa_air_opt_loop_st_n(m, "lp_lsr", "l.mul"), 0)),
                     "loop-lsr-mul-reduced"
                 ),
                 xa_air_opt_licm_st_check(

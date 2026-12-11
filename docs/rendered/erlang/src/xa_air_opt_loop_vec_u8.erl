@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 157 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 159 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_lv_u8_idx_off/4, xa_air_opt_lv_u8_loadx_off/4, xa_air_opt_lv_u8_zext_off/5, xa_air_opt_lv_s8_term/5, xa_air_opt_lv_match_u8_mul/6, xa_air_opt_lv_u8_chk_off/10, xa_air_opt_lv_u8_chk_term/9, xa_air_opt_lv_emit_u8_sdot/5, xa_air_opt_lv_u8_sdot_body/10, xa_air_opt_lv_u8_sdot_exit/5, xa_air_opt_gvn_store_only_p/2, xa_air_opt_gvn_on_barrier/5, xa_air_opt_l_idx_disp_fn/1, xa_air_opt_l_ovf_cse_fn/1, xa_air_opt_l_fabs_fn/1, xa_air_opt_l_ubnd_fuse_fn/1, xa_air_opt_l_lut_bce_fn/1, xa_air_opt_l_o2_pre/1, xa_air_opt_l_o2_post/1, xa_air_opt_h_mv_attach_literals/2, xa_air_opt_h_mv_stamp_fns/1, xa_air_opt_h_mv_map_of/2, xa_air_opt_h_mv_seed_loop/3, xa_air_opt_h_mv_seed_fm/6, xa_word_loop_unroll_factor/6, xa_word_l_bce_sar_fn/1, xa_word_loop_strip_range_params/2, xa_word_loop_post_opt/1]).
+-export([xa_air_opt_lv_u8_idx_off/4, xa_air_opt_lv_u8_loadx_off/4, xa_air_opt_lv_u8_zext_off/5, xa_air_opt_lv_s8_term/5, xa_air_opt_lv_match_u8_mul/6, xa_air_opt_lv_u8_chk_off/10, xa_air_opt_lv_u8_chk_term/9, xa_air_opt_lv_emit_u8_sdot/5, xa_air_opt_lv_u8_sdot_body/10, xa_air_opt_lv_u8_sdot_exit/5, xa_air_opt_gvn_store_only_p/2, xa_air_opt_gvn_on_barrier/5, xa_air_opt_l_idx_disp_fn/1, xa_air_opt_l_ovf_cse_fn/1, xa_air_opt_l_fabs_fn/1, xa_air_opt_l_ubnd_fuse_fn/1, xa_air_opt_l_lut_bce_fn/1, xa_air_opt_l_o2_pre/1, xa_air_opt_l_o2_post/1, xa_air_opt_h_mv_attach_literals/2, xa_air_opt_h_mv_stamp_fns/1, xa_air_opt_h_mv_map_of/2, xa_air_opt_h_mv_seed_loop/3, xa_air_opt_h_mv_seed_fm/6, xa_word_loop_unroll_factor/6, xa_word_l_bce_sar_fn/1, xa_word_loop_strip_range_params/2, xa_word_loop_post_opt/1, xa_word_loop_post_selftest/0]).
 
 %% Matches an `i8` load index as unit-stride `(cons 'zero nil)` or offset `(cons 'tag off)` / `(cons 'raw off)`.
 xa_air_opt_lv_u8_idx_off(Idx, Lp, Iv, Fx) ->
@@ -3915,7 +3915,7 @@ xa_word_l_unroll_sar_fn(Fn) ->
     Blocks = xa_air_fn_blocks(Fn),
     Nb = al_len(Blocks),
     Blkidx = xa_air_fn_blkidx(Fn),
-    Sc = xa_word_l_unroll_scan_lm(Blocks, 0, Nb, Blkidx, #{}, #{}),
+    Sc = xa_word_l_unroll_scan_lm(Blocks, 0, Nb, Blkidx, #{}, al_put(#{}, 0, 1)),
     LmM = al_car(Sc),
     case (al_len(LmM) =:= 0) of
         true -> Fn;
@@ -4272,7 +4272,7 @@ xa_word_l_bce_sar_fn(Fn) ->
     Blocks = xa_air_fn_blocks(Fn),
     Nb = al_len(Blocks),
     Blkidx = xa_air_fn_blkidx(Fn),
-    Sc = xa_word_l_bce_scan_blks(Blocks, 0, Nb, Blkidx, #{}, #{}, #{}, #{}),
+    Sc = xa_word_l_bce_scan_blks(Blocks, 0, Nb, Blkidx, #{}, #{}, #{}, al_put(#{}, 0, 1)),
     case (al_len(al_nth(1, Sc)) =:= 0) of
         true -> Fn;
         false ->
@@ -4518,7 +4518,7 @@ xa_word_loop_remat_iv_fn(Fn) ->
     Blocks = xa_air_fn_blocks(Fn),
     Nb = al_len(Blocks),
     Blkidx = xa_air_fn_blkidx(Fn),
-    Sc = xa_word_l_unroll_scan_lm(Blocks, 0, Nb, Blkidx, #{}, #{}),
+    Sc = xa_word_l_unroll_scan_lm(Blocks, 0, Nb, Blkidx, #{}, al_put(#{}, 0, 1)),
     R = xa_word_loop_remat_iv_loop(Blocks, 0, Nb, Blkidx, xa_air_fn_valtbl(Fn), al_cdr(Sc), #{}, nil),
     case al_truthy(al_cdr(R)) of
         true -> xa_air_opt_rebuild_fn(Fn, xa_air_opt_h_merge_blks(Blocks, 0, Nb, al_car(R), nil));
@@ -4722,7 +4722,7 @@ xa_word_loop_pair_add_k_fn(Fn) ->
     Blocks = xa_air_fn_blocks(Fn),
     Nb = al_len(Blocks),
     Blkidx = xa_air_fn_blkidx(Fn),
-    Sc = xa_word_l_unroll_scan_lm(Blocks, 0, Nb, Blkidx, #{}, #{}),
+    Sc = xa_word_l_unroll_scan_lm(Blocks, 0, Nb, Blkidx, #{}, al_put(#{}, 0, 1)),
     R = xa_word_loop_pair_add_loop(Blocks, 0, Nb, Blkidx, al_cdr(Sc), #{}, nil),
     case al_truthy(al_cdr(R)) of
         true -> xa_air_opt_rebuild_fn(Fn, xa_air_opt_h_merge_blks(Blocks, 0, Nb, al_car(R), nil));
@@ -4842,25 +4842,27 @@ xa_word_ziv_insts_ref_p(Insts, I, N, BanM) ->
     end.
 
 %% Locate and extract the pure IV increment sequence `(val.bits i_p)? + (l.add ib step) + (l.fix.word ib_next)`
-%% from latch block `insts`, returning `(list other-insts iv-insts step)` or nil if `i_p`/`ib` has any other use.
+%% from latch block `insts`, returning `(list other-insts iv-insts step ban-m)` or nil if `i_p`/`ib` has any other use
+%% or `inext` is not defined by the matched `l.fix.word`.
 % local
-% -spec xa_word_ziv_split_latch(list(), integer(), integer(), any(), any(), any(), any(), any(), any(), any(), any()) -> any().
-xa_word_ziv_split_latch(Insts, I, N, Ip, Ib, Inext, RemV, AddV, Step, Oth, Ivs) ->
+% -spec xa_word_ziv_split_latch(list(), integer(), integer(), any(), any(), any(), any(), any(), any(), any(), any(), any()) -> any().
+xa_word_ziv_split_latch(Insts, I, N, Ip, Ib, Inext, RemV, AddV, Step, SeenFix, Oth, Ivs) ->
     case (I >= N) of
         true ->
-            case (is_number(Step) andalso
+            case (al_truthy(SeenFix) andalso
+                is_number(Step) andalso
                 (Step > 0) andalso
                 (not (AddV =:= nil orelse AddV =:= [])) andalso
                 (is_list(Ivs) andalso Ivs =/= [])) of
                 true ->
-                    Ban = al_put(al_put(al_put(case (RemV =:= nil orelse RemV =:= []) of
+                    Ban = al_put(al_put(al_put(al_put(case (RemV =:= nil orelse RemV =:= []) of
     true -> #{};
     false -> al_put(#{}, RemV, true)
-end, Ip, true), Ib, true), AddV, true),
+end, Ip, true), Ib, true), AddV, true), Inext, true),
                     Ov = xa_air_list_to_vec(lists:reverse(Oth)),
-                    case al_truthy(xa_word_ziv_insts_ref_p(Ov, 0, al_len(Ov), al_put(Ban, Inext, true))) of
+                    case al_truthy(xa_word_ziv_insts_ref_p(Ov, 0, al_len(Ov), Ban)) of
                         true -> nil;
-                        false -> [Ov, lists:reverse(Ivs), Step]
+                        false -> [Ov, lists:reverse(Ivs), Step, Ban]
                     end;
                 false -> nil
             end;
@@ -4890,6 +4892,7 @@ end, Ip, true), Ib, true), AddV, true),
                     Dn,
                     AddV,
                     Step,
+                    SeenFix,
                     Oth,
                     al_cons(Ins, Ivs)
                 );
@@ -4918,12 +4921,14 @@ end, Ip, true), Ib, true), AddV, true),
                                 RemV,
                                 Dn,
                                 St,
+                                SeenFix,
                                 Oth,
                                 al_cons(Ins, Ivs)
                             );
                         false -> nil
                     end;
-                    false -> case ((Op =:= "l.fix.word") andalso
+                    false -> case ((not al_truthy(SeenFix)) andalso
+                        (Op =:= "l.fix.word") andalso
                         (Dn =:= Inext) andalso
                         (not (AddV =:= nil orelse AddV =:= [])) andalso
                         (is_list(As) andalso As =/= []) andalso
@@ -4941,6 +4946,7 @@ end, Ip, true), Ib, true), AddV, true),
                             RemV,
                             AddV,
                             Step,
+                            true,
                             Oth,
                             al_cons(Ins, Ivs)
                         );
@@ -4954,6 +4960,7 @@ end, Ip, true), Ib, true), AddV, true),
                             RemV,
                             AddV,
                             Step,
+                            SeenFix,
                             al_cons(Ins, Oth),
                             Ivs
                         )
@@ -5251,7 +5258,8 @@ xa_word_loop_zero_iv_try(Blocks, Nb, Hbid, Blkidx, Valtbl, InCnt, Fconsts, Bm, E
     Hnm = xa_air_blk_name(Hblk),
     Hi = xa_air_blk_insts(Hblk),
     Ht = xa_air_blk_term(Hblk),
-    case (not ((maps:get(Hbid, InCnt, nil) =:= 2) andalso
+    case (not ((Hbid > 0) andalso
+        (maps:get(Hbid, InCnt, nil) =:= 2) andalso
         (al_len(Hi) =:= 2) andalso
         (not (Ht =:= nil orelse Ht =:= [])) andalso
         (al_str(xa_air_term_op(Ht)) =:= "br") andalso
@@ -5343,17 +5351,14 @@ xa_word_loop_zero_iv_try(Blocks, Nb, Hbid, Blkidx, Valtbl, InCnt, Fconsts, Bm, E
                                                         nil,
                                                         0,
                                                         nil,
+                                                        nil,
                                                         nil
                                                     ),
                                                     SkipM = al_put(al_put(#{}, Hbid, true), Lbid, true),
-                                                    BanM = al_put(al_put(#{}, Ip, true), Ib, true),
                                                     case ((Sp =:= nil orelse Sp =:= []) orelse
-                                                        al_truthy(xa_word_ziv_other_ref_p(Blocks, 0, Nb, SkipM, BanM)) orelse
+                                                        al_truthy(xa_word_ziv_other_ref_p(Blocks, 0, Nb, SkipM, al_nth(3, Sp))) orelse
                                                         al_truthy(xa_word_ziv_ops_ref_p(xa_air_v_op_arg2(Fref), al_put(#{}, Ib, true))) orelse
-                                                        al_truthy(xa_word_ziv_ops_ref_p(
-                                                            xa_word_ziv_list_set(Largs, Pidx, ['imm-i', 0], nil),
-                                                            al_put(BanM, Inext, true)
-                                                        ))) of
+                                                        al_truthy(xa_word_ziv_ops_ref_p(xa_word_ziv_list_set(Largs, Pidx, ['imm-i', 0], nil), al_nth(3, Sp)))) of
                                                         true -> nil;
                                                         false ->
                                                             xa_word_loop_zero_iv_build(
@@ -5436,7 +5441,7 @@ xa_word_loop_zero_iv_fn(Fn) ->
     Nb = al_len(Blocks),
     Blkidx = xa_air_fn_blkidx(Fn),
     Valtbl = xa_air_fn_valtbl(Fn),
-    Sc = xa_word_l_unroll_scan_lm(Blocks, 0, Nb, Blkidx, #{}, #{}),
+    Sc = xa_word_l_unroll_scan_lm(Blocks, 0, Nb, Blkidx, #{}, al_put(#{}, 0, 1)),
     Fc = xa_word_ziv_fix_consts(Blocks, 0, Nb, #{}),
     R = xa_word_loop_zero_iv_scan(Blocks, 0, Nb, Blkidx, Valtbl, al_cdr(Sc), Fc, #{}, nil, #{}),
     case (al_len(al_car(R)) =:= 0) of
@@ -5457,6 +5462,66 @@ xa_word_loop_post_opt(Fn) ->
         true -> Out;
         false -> Fn
     end.
+
+%% Helper for `xa-word-loop-post-selftest`: parse one single-function AIR-L module, run `fn-op`, and return printed IR.
+% local
+xa_word_loop_st_run(Src, UseBce) ->
+    Pr = xa_air_parse_str(Src),
+    case (not al_truthy(al_car(Pr))) of
+        true -> "";
+        false ->
+            Fn0 = al_car(xa_air_mod_funcs(al_cdr(Pr))),
+            Out = case al_truthy(UseBce) of
+                true -> xa_word_l_bce_sar_fn(Fn0);
+                false -> xa_word_loop_post_opt(Fn0)
+            end,
+            xa_air_print_fn(Out)
+    end.
+
+%% Soundness self-test for zero-IV, unroll/BCE sar folding (`in-cnt[0] = 1`, `seen-fix`, `largs` ban) and `mv-exact`
+%% tailcall-inlining propagation; wired into `xa-air-opt-selftest`.
+xa_word_loop_post_selftest() ->
+    Z1 = xa_word_loop_st_run(
+        "(air-module m (func f ((i val (fix)) (m i64)) -> (i64) (attrs (effects div) loop-opt)\n                  (block entry ((i val (fix)) (m i64)) (= (ib i64) (l.val.bits i)) (= (c b1) (l.lt ib (i 80))) (br c latch done))\n                  (block latch () (= (ib2 i64) (l.add ib (i 8))) (= (inext val) (l.fix.word ib2) (attr tag0 t))\n                    (= (m2 i64) (l.add m (i 1))) (jump entry inext m2))\n                  (block done () (= (c2 b1) (l.eq m (i 0))) (br c2 pre retblk))\n                  (block pre () (= (z val) (h.const (i 0)) (facts fix)) (jump entry z (i 1)))\n                  (block retblk () (ret m))))",
+        nil
+    ),
+    Z2 = xa_word_loop_st_run(
+        "(air-module m (func f () -> (i64) (attrs (effects div) loop-opt)\n                  (block entry () (= (z val) (h.const (i 0)) (facts fix)) (jump hdr z (i 0)))\n                  (block hdr ((ip val (fix)) (k i64)) (= (ib i64) (l.val.bits ip)) (= (c b1) (l.lt ib (i 80))) (br c latch done))\n                  (block latch () (= (ib2 i64) (l.add ib (i 8))) (= (inext val) (l.fix.word ib2) (attr tag0 t)) (jump hdr inext ib2))\n                  (block done () (ret k))))",
+        nil
+    ),
+    Z3 = xa_word_loop_st_run(
+        "(air-module m (func f () -> (i64) (attrs (effects div) loop-opt)\n                  (block entry () (= (z val) (h.const (i 0)) (facts fix)) (= (c1 val) (h.const (i 10)) (facts fix)) (jump hdr z (i 0)))\n                  (block hdr ((ip val (fix)) (k i64)) (= (ib i64) (l.val.bits ip)) (= (c b1) (l.lt ib (i 80))) (br c latch done))\n                  (block latch () (= (ib2 i64) (l.add ib (i 8))) (jump hdr c1 ib2))\n                  (block done () (ret k))))",
+        nil
+    ),
+    Zp = xa_word_loop_st_run(
+        "(air-module m (func f () -> (i64) (attrs (effects div) loop-opt)\n                  (block entry () (= (z val) (h.const (i 0)) (facts fix)) (jump hdr z (i 1)))\n                  (block hdr ((ip val (fix)) (acc i64)) (= (ib i64) (l.val.bits ip)) (= (c b1) (l.lt ib (i 80))) (br c latch done))\n                  (block latch () (= (ib2 i64) (l.add ib (i 8))) (= (inext val) (l.fix.word ib2) (attr tag0 t))\n                    (= (acc2 i64) (l.add acc (i 13))) (jump hdr inext acc2))\n                  (block done () (ret acc))))",
+        nil
+    ),
+    U1 = xa_word_loop_st_run(
+        "(air-module m (func f ((lim i64) (x i64)) -> (i64) (attrs (effects div) loop-opt)\n                  (block entry ((lim i64) (x i64)) (= (lv i64) (l.sub lim (i 16))) (= (c b1) (l.lt x lv)) (br c body done))\n                  (block body () (= (i0 i64) (l.sar x (i 3))) (= (x16 i64) (l.add x (i 16))) (= (i1 i64) (l.sar x16 (i 3)))\n                    (= (d i64) (l.sub i1 i0)) (= (g b1) (l.lt lv lim)) (br g (entry lim d) (done2 d)))\n                  (block done () (ret (i 0))) (block done2 ((r i64)) (ret r))))",
+        nil
+    ),
+    B1 = xa_word_loop_st_run(
+        "(air-module m (func f ((lim i64) (x i64)) -> (i64) (attrs (effects div) loop-opt)\n                  (block entry ((lim i64) (x i64)) (= (c b1) (l.lt x lim)) (br c body done))\n                  (block body () (= (i0 i64) (l.sar x (i 3))) (= (x16 i64) (l.add x (i 16))) (= (i1 i64) (l.sar x16 (i 3)))\n                    (= (d i64) (l.sub i1 i0)) (jump entry lim d))\n                  (block done () (= (lc i64) (l.add lim (i 16))) (= (g b1) (l.gt lc lim)) (br g (entry lim x) retblk))\n                  (block retblk () (ret x))))",
+        true
+    ),
+    Mp = xa_air_parse_str("(air-module m\n                  (func g ((x val)) -> (val val) (attrs noinline (effects div))\n                    (block entry ((x val)) (= (c val) (h.const (i 1))) (ret x c)))\n                  (func mid ((x val)) -> (val val) (attrs (effects div))\n                    (block entry ((x val)) (= (k b1) (h.null? x)) (br k fast slow))\n                    (block fast () (= (c val) (h.const (i 2))) (ret x c))\n                    (block slow () (tailcall (sym g) x)))\n                  (func top ((x val)) -> (val) (attrs (effects div))\n                    (block entry ((x val)) (= ((a val) (b val)) (call (sym mid) x) (attr mv-exact t)) (ret b))))"),
+    Mo = case al_truthy(al_car(Mp)) of
+        true -> xa_air_opt_h_mod(al_cdr(Mp));
+        false -> [nil]
+    end,
+    Mt = case al_truthy(al_car(Mo)) of
+        true -> xa_air_print_fn(al_nth(2, xa_air_mod_funcs(al_cdr(Mo))));
+        false -> ""
+    end,
+    ((string_find(Z1, "(l.lt ib (i 80))", 0) >= 0) andalso
+        (string_find(Z2, "(l.lt ib (i 80))", 0) >= 0) andalso
+        (string_find(Z3, "(l.lt ib (i 80))", 0) >= 0) andalso
+        (string_find(Zp, "(l.lt ib (i 0))", 0) >= 0) andalso
+        (string_find(U1, "(l.sar x16 (i 3))", 0) >= 0) andalso
+        (string_find(B1, "(l.sar x16 (i 3))", 0) >= 0) andalso
+        (string_find(Mt, "(call (sym g)", 0) >= 0) andalso
+        (string_find(Mt, "(attr mv-exact t)", 0) >= 0)).
 
 %% Alien semantics helpers
 

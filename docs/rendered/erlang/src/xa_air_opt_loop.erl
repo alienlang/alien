@@ -5195,7 +5195,7 @@ xa_air_opt_loop_selftest() ->
                         (xa_air_opt_loop_st_n(M, "lp_pass", "l.ult") =:= 1),
                         "loop-bce-shared-exit-check-gone"
                     ),
-                    xa_air_opt_licm_st_check((xa_air_opt_loop_st_n(M, "lp_lsr", "l.mul") =:= 1), "loop-lsr-mul-reduced"),
+                    xa_air_opt_licm_st_check((xa_air_opt_loop_st_n(M, "lp_lsr", "l.mul") =:= 0), "loop-lsr-mul-reduced"),
                     xa_air_opt_licm_st_check(
                         (xa_air_opt_loop_st_n(M, "lp_lsr", 'loop-header') =:= 1),
                         "loop-lsr-no-unroll"
