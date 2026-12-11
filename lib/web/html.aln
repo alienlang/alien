@@ -286,7 +286,6 @@
   ;; 3 & 4. Hardened URL Validation & SWAR !strbuf Escapers (delegated to web.html_escape)
   ;; ---------------------------------------------------------------------------
 
-  ;; True iff s contains any C0/DEL control byte (0x00..0x1F, 0x7F) or backslash '\' (92).
   ;; True iff s[i..n) contains any C0 control, DEL, or backslash byte.
   (def html-url-has-bad-byte-p ((s str) (i i64) (n i64)) -> bool (esc/html-url-has-bad-byte-p s i n))
   (def- url-has-bad-byte-p ((s str) (i i64) (n i64)) -> bool (esc/html-url-has-bad-byte-p s i n))
@@ -313,7 +312,6 @@
   ;; Escape text for double-quoted HTML attribute context.
   (def html-escape-attr ((s str)) -> str (esc/html-escape-attr s))
 
-  ;; Escape <, >, &, U+2028, and U+2029 inside an already-validated JSON string for <script type="application/json">.
   ;; Validate strict RFC 8259 JSON and escape <, >, &, U+2028, U+2029 for script-data safety.
   (def html-escape-json-script ((json-str str)) -> (res/Result str str)
     (let ((dec (json/json-parse json-str)))
@@ -376,13 +374,13 @@
     (if (null as) sb
       (render-attrs! tag (cdr as) (render-attr! tag (car as) sb))))
 
-  ;; Emit only escaped text children inside RCDATA elements (<title>, <textarea>).
-  (def- render-rcdata-kids! ((kids (list HtmlNode)) (sb !strbuf)) -> !strbuf
+  ;; Emit only escaped text children inside RCDATA elements (<title>, <textarea>), bounded by depth.
+  (def- render-rcdata-kids! ((kids (list HtmlNode)) (depth i64) (sb !strbuf)) -> !strbuf
     (if (null kids) sb
       (match (car kids)
-        ((HText t0) (render-rcdata-kids! (cdr kids) (strbuf-push-html-text! sb t0)))
-        ((HFrag ks) (render-rcdata-kids! (cdr kids) (render-rcdata-kids! ks sb)))
-        (_ (render-rcdata-kids! (cdr kids) sb)))))
+        ((HText t0) (render-rcdata-kids! (cdr kids) depth (strbuf-push-html-text! sb t0)))
+        ((HFrag ks) (render-rcdata-kids! (cdr kids) depth (if (fx<= depth 1) sb (render-rcdata-kids! ks (fx- depth 1) sb))))
+        (_ (render-rcdata-kids! (cdr kids) depth sb)))))
 
   ;; Render a list of child HtmlNodes under depth bound into !strbuf.
   (def- render-kids! ((kids (list HtmlNode)) (mf ScriptManifest) (nonce str) (depth i64) (sb !strbuf)) -> !strbuf
@@ -404,7 +402,7 @@
                                   62)))
              (cond
                ((html-void-tag-p tag) sb4)
-               ((html-rcdata-tag-p tag) (strbuf-push-str! (render-rcdata-kids! kids sb4) (tag-close-lit tag)))
+               ((html-rcdata-tag-p tag) (strbuf-push-str! (render-rcdata-kids! kids depth sb4) (tag-close-lit tag)))
                (t (strbuf-push-str! (render-kids! kids mf nonce (fx- depth 1) sb4) (tag-close-lit tag)))))))
         ((HJsonScript id js)
          (if (not (valid-json-script-id-p id))
@@ -589,10 +587,7 @@
   ;; Fresh empty builder whose byte cap is max-bytes clamped to 0..HTML-MAX-BUILDER-BYTES (small caps exercise the
   ;; exact-cap behavior deterministically without 16 MiB documents).
   (def html-builder-new-with-limit ((max-bytes i64)) -> SafeHtmlBuilder
-    (let ((cap (cond
-                 ((fx< max-bytes 0) 0)
-                 ((fx> max-bytes (HTML-MAX-BUILDER-BYTES)) (HTML-MAX-BUILDER-BYTES))
-                 (t max-bytes))))
+    (let ((cap (cond ((fx< max-bytes 0) 0) ((fx> max-bytes (HTML-MAX-BUILDER-BYTES)) (HTML-MAX-BUILDER-BYTES)) (t max-bytes))))
       (make-safehtmlbuilder nil nil nil 0 0 nil 0 0 (make-shbmeta cap nil 0 nil 0 0 nil nil nil nil nil))))
 
   ;; Fresh empty builder with the default 16 MiB byte cap.
@@ -1699,7 +1694,11 @@
               (dx-exec plan (fx+ i 1) fr ctl maxd (if seal (fxand flags -17) flags) ids cs tot sb st1)))
            ((DxRepeat k skip bmaxd bflags) (dx-repeat-step k skip bmaxd bflags))
            ((DxEnd) (dx-end-step))
-           ((DxLitEnd tl _res) (let (((sb !strbuf) (strbuf-push-str! sb tl))) (dx-end-step)))
+           ((DxLitEnd tl res)
+            (let* (((sb !strbuf) (strbuf-push-str! sb tl)) (n1 (strbuf-len sb)))
+              (cond ((fx> (fx+ (fx+ tot n1) res) 16777216) (dx-empty))
+                    ((fx>= n1 (DX-CHUNK-BYTES)) (let ((cs (cons (strbuf-to-str sb) cs)) (tot (fx+ tot n1)) ((sb !strbuf) (strbuf-new 4096))) (dx-end-step)))
+                    (t (dx-end-step)))))
            ((DxFlag f) (dx-exec plan (fx+ i 1) fr ctl maxd (fxor flags f) ids cs tot sb st1))
            ((DxEmbed k pend st d res)
             (match (dx-kid fr k)
@@ -1989,11 +1988,11 @@
     (let ((lo (html-ascii-lower attr)))
       (cond
         ((not (html-tag-allowed-p tag)) nil)
-        ((and (fx>= (len lo) 5) (string-eq-at lo 0 "data-")) (html-safe-suffix-p (sub lo 5 (len lo))))
-        ((and (fx>= (len lo) 5) (string-eq-at lo 0 "aria-")) (html-safe-suffix-p (sub lo 5 (len lo))))
+        ((and (fx>= (len lo) 5) (string-eq-at lo 0 "data-")) (and (tag-attr-ok-p tag 'data "") (html-safe-suffix-p (sub lo 5 (len lo)))))
+        ((and (fx>= (len lo) 5) (string-eq-at lo 0 "aria-")) (and (tag-attr-ok-p tag 'aria "") (html-safe-suffix-p (sub lo 5 (len lo)))))
         ((or (equal lo "id") (equal lo "name"))
          (and (not (eq tag 'meta)) (fx>= (len val) 3) (string-eq-at val 0 "u-") (not (url-has-bad-byte-p val 0 (len val)))))
         ((or (equal lo "href") (equal lo "src") (equal lo "action") (equal lo "formaction")
              (equal lo "cite") (equal lo "poster"))
          (and (tag-attr-ok-p tag (sym lo) val) (not (equal (html-safe-url val) "#blocked-url"))))
-        (t (let ((asym (sym lo))) (and (or (html-attr-allowed-p asym) (html-bool-attr-p asym)) (tag-attr-ok-p tag asym val))))))))
+        (t (and (fx<= (len lo) 16) (let ((asym (sym lo))) (and (or (html-attr-allowed-p asym) (html-bool-attr-p asym)) (tag-attr-ok-p tag asym val)))))))))
