@@ -281,36 +281,46 @@
             (r/Err "rational: ValueError: invalid literal")
             (parse-tail lim s n0 neg i1 j))))))
 
-  ;; Parses what follows the numerator digits s[i1, j).
+  ;; Parses what follows the numerator digits s[i1, j), enforcing max-digits per numerator/denominator before BigInt allocation.
   (def- parse-tail ((lim RatLimits) (s str) (n i64) (neg bool) (i1 i64) (j i64)) -> (r/Result Rat str)
-    (let* ((k (skip-ws s j n)))
+    (let* ((k (skip-ws s j n)) (mx (ratlimits-max-digits lim)))
       (if (and (fx< k n) (fx= (byte s k) 47))
         (let* ((k2 (skip-ws s (fx+ k 1) n)) (k3 (scan-groups s k2 n)))
-          (if (or (fx= k3 k2) (not (fx= (skip-ws s k3 n) n))) (r/Err "rational: ValueError: invalid literal")
-            (let ((num (group-int s i1 j)) (den (group-int s k2 k3)))
-              (if (= den 0) (r/Err "rational: ZeroDivisionError: zero denominator")
-                (r/Ok (canon (if neg (- 0 num) num) den))))))
+          (cond
+            ((or (fx= k3 k2) (not (fx= (skip-ws s k3 n) n))) (r/Err "rational: ValueError: invalid literal"))
+            ((or (fx> (sig-digits s i1 j 0 nil) mx) (fx> (sig-digits s k2 k3 0 nil) mx))
+             (r/Err "rational: limit: too many digits"))
+            (t (let ((num (group-int s i1 j)) (den (group-int s k2 k3)))
+                 (if (= den 0) (r/Err "rational: ZeroDivisionError: zero denominator")
+                   (r/Ok (canon (if neg (- 0 num) num) den)))))))
         (parse-decimal lim s n neg i1 j))))
 
-  ;; Parses [. frac] [e exp] after the integer digits and builds the exact value.
+  ;; Parses [. frac] [e exp] after the integer digits and builds the exact value, capping numerator/denominator digits to max-digits.
   (def- parse-decimal ((lim RatLimits) (s str) (n i64) (neg bool) (i1 i64) (j i64)) -> (r/Result Rat str)
     (let* ((dot (and (fx< j n) (fx= (byte s j) 46))) (f0 (if dot (fx+ j 1) j)) (f1 (if dot (scan-groups s f0 n) j))
            (has-e (and (fx< f1 n) (or (fx= (byte s f1) 101) (fx= (byte s f1) 69))))
            (e0 (if has-e (fx+ f1 1) f1))
            (e1 (if (and has-e (fx< e0 n) (or (fx= (byte s e0) 45) (fx= (byte s e0) 43))) (fx+ e0 1) e0))
-           (e2 (if has-e (scan-groups s e1 n) e1)))
+           (e2 (if has-e (scan-groups s e1 n) e1))
+           (mx (ratlimits-max-digits lim)))
       (cond
         ((and has-e (fx= e2 e1)) (r/Err "rational: ValueError: invalid literal"))
         ((not (fx= (skip-ws s e2 n) n)) (r/Err "rational: ValueError: invalid literal"))
         ((and has-e (fx> (sig-digits s e1 e2 0 nil) 18)) (r/Err "rational: limit: exponent too large"))
         (t (let* ((frac (if dot (digits-of s f0 f1 (strbuf-new (fx+ (fx- f1 f0) 1))) ""))
+                  (flen (len frac))
+                  (isig (sig-digits s i1 j 0 nil))
+                  (nsig (if (fx> isig 0) (fx+ isig flen) (sig-digits frac 0 flen 0 nil)))
                   (ex (if has-e (let ((v (group-int s e1 e2))) (if (fx= (byte s e0) 45) (- 0 v) v)) 0))
-                  (scale (- ex (len frac))))
-             (if (> (iabs scale) (ratlimits-max-digits lim)) (r/Err "rational: limit: exponent too large")
-               (let* ((num0 (+ (* (group-int s i1 j) (dc/pow10 (len frac))) (if (fx= (len frac) 0) 0 (int frac))))
-                      (num (if neg (- 0 num0) num0)))
-                 (r/Ok (if (>= scale 0) (make-rat (* num (dc/pow10 (ix scale))) 1)
-                         (canon num (dc/pow10 (ix (- 0 scale)))))))))))))
+                  (scale (- ex flen)))
+             (cond
+               ((fx> nsig mx) (r/Err "rational: limit: too many digits"))
+               ((> (iabs scale) mx) (r/Err "rational: limit: exponent too large"))
+               ((and (fx> nsig 0) (> scale 0) (> (+ nsig scale) mx)) (r/Err "rational: limit: exponent too large"))
+               (t (let* ((num0 (+ (* (group-int s i1 j) (dc/pow10 flen)) (if (fx= flen 0) 0 (int frac))))
+                         (num (if neg (- 0 num0) num0)))
+                    (r/Ok (if (>= scale 0) (make-rat (* num (dc/pow10 (ix scale))) 1)
+                            (canon num (dc/pow10 (ix (- 0 scale))))))))))))))
 
   ;; The number of significant digits in s[i, j): leading zeros and underscores are skipped.
   (def- sig-digits ((s str) (i i64) (j i64) (acc i64) (seen bool)) -> i64
@@ -349,9 +359,15 @@
   (def- pow2 ((k i64)) -> int
     (if (fx= k 0) 1 (let* ((h (pow2 (fxshr k 1))) (sq (* h h))) (if (fx= (fxand k 1) 1) (* sq 2) sq))))
 
-  ;; The bit length of n >= 0.
+  ;; The bit length of n >= 0 (tail-recursive, O(1) stack on Wasm32 and native).
   (def- nbits ((n int)) -> i64
-    (cond ((= n 0) 0) ((fixnump n) (fx+ 1 (nbits (fxshr n 1)))) (t (fx+ 60 (nbits (/ n 1152921504606846976))))))
+    (nbits-loop n 0))
+
+  ;; Accumulates 60-bit chunks of n >= 0 and finishes the fixnum head in O(1) via i64-clz.
+  (def- nbits-loop ((n int) (acc i64)) -> i64
+    (if (fixnump n)
+      (let ((x (ix n))) (if (fx= x 0) acc (fx+ acc (fx- 64 (i64-clz x)))))
+      (nbits-loop (/ n 1152921504606846976) (fx+ acc 60))))
 
   ;; Splits a positive finite f64 into (m . e) with x = m * 2^e and m an integer below 2^53.
   (def- f64-split ((x f64) (e i64)) -> (pair int i64)
