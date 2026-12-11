@@ -1,8 +1,8 @@
 // examples/alien_os/desktop/web/desktop_v2_shell.mjs -- AlienOS Desktop V2 Shell Host Controller
-// (WM 2.0 authoritative TCB snap & work-area reclamp, stamped pointer ingress/dispatch,
-// Capability Clipboard TCB Paste flow, and lazy SHA-256-pinned AlienStore installer).
+// (WM 2.0 authoritative TCB snap & work-area reclamp, kernel-queued stamped pointer dispatch,
+// Capability Clipboard TCB Paste modal, and lazy SHA-256-pinned chunked AlienStore installer).
 //
-// Zero external dependencies; pure ES module runnable in browsers and Node v24.
+// Zero external dependencies; zero DOM HTML sinks (createElement/textContent only).
 
 import { DesktopStoreBridge, copyPrivateBytes } from './desktop_store_bridge.mjs';
 
@@ -20,6 +20,10 @@ export const WM_EV_MOVE = 2;
 export const WM_EV_UP = 3;
 export const WM_EV_CANCEL = 4;
 export const WM_EV_RETIRE = 5;
+
+const DOM_TO_EP = { 3: 'alien-files', 5: 'alien-browser', 6: 'alien-pic', 11: 'sec-inspector' };
+const CHUNK_RAW_BYTES = 131072; // 128 KiB raw -> 256 KiB hex per envelope (< 512 KiB limit)
+const MAX_STAGE_BYTES = 2097152; // 2 MiB AOSPKG2 cumulative bound
 
 function bytesToHex(u8) {
   let s = '';
@@ -65,6 +69,13 @@ function ptrKindCode(kind) {
   return 0;
 }
 
+function el(doc, tag, text, cls) {
+  const n = doc.createElement(tag);
+  if (cls) n.className = cls;
+  if (text !== undefined && text !== null) n.textContent = String(text);
+  return n;
+}
+
 export class DesktopV2Shell {
   constructor(shim, opts = {}) {
     this.shim = shim;
@@ -83,7 +94,19 @@ export class DesktopV2Shell {
     return r;
   }
 
-  // Authoritative TCB WM 2.0 snap-tiling (never host-computed x=0!).
+  _execApp(epOrDom, op, args) {
+    if (!this.shim || !this.shim.kernel) return { ok: false, code: 'ERR_STATE', detail: 'no kernel' };
+    const ep = typeof epOrDom === 'string' ? epOrDom : DOM_TO_EP[epOrDom];
+    if (!ep) return { ok: false, code: 'ERR_PERM', detail: 'unknown app endpoint' };
+    const r = this.shim._guardKernel(() => this.shim._appExec(ep, op, args));
+    if (r && r.status === 'OK') {
+      const p = r.result && typeof r.result === 'object' ? r.result : (r.payload && typeof r.payload === 'object' ? r.payload : {});
+      return { ok: true, ...p };
+    }
+    return { ok: false, code: r?.code || r?.status || 'ERR_PERM', detail: r?.detail || '' };
+  }
+
+  // Authoritative TCB WM 2.0 snap-tiling (always checked via os-wm-snap-tile-checked!).
   snapWindow(sid, side = 'left') {
     if (!this.shim || this.shim.halted || this.shim.framedRo || this.shim.locked) return null;
     let mode = WM_SNAP_LEFT;
@@ -113,7 +136,7 @@ export class DesktopV2Shell {
     return r;
   }
 
-  // Route a normalized pointer record through kernel ingress stamping & ordered dispatch.
+  // Route a normalized pointer record through kernel-owned ingress queue & q_seq dispatch.
   routePointer(rec, sid = 0, mode = 1) {
     const kind = ptrKindCode(rec?.kind);
     if (!kind) return { ok: false, code: 'ERR_ARG', detail: 'unknown pointer event kind' };
@@ -128,40 +151,34 @@ export class DesktopV2Shell {
     const evs = Array.isArray(ing.events) ? ing.events : [];
     const dispatched = [];
     for (const ev of evs) {
-      const dr = this._execCtrl('ui_ptr_dispatch', [
-        ev.kind, ev.pointer_id, ev.ptr_type, ev.contact_btn, ev.press_seq,
-        Array.isArray(ev.held_seqs) ? ev.held_seqs : [], Boolean(ev.retired_all),
-        ev.x, ev.y, ev.ev_us, sid, mode,
-      ]);
+      const dr = this._execCtrl('ui_ptr_dispatch', [ev.q_seq, sid, mode]);
       dispatched.push(dr);
     }
     return { ok: true, ingress: ing, dispatched };
   }
 
-  drainPointerQueue(minLiveSeq) {
-    return this._execCtrl('ui_ptr_drain', [minLiveSeq]);
+  // Drain pointer retirement table using kernel-derived queue frontier.
+  drainPointerQueue() {
+    return this._execCtrl('ui_ptr_drain', []);
   }
 
-  // Capability Clipboard TCB helpers.
-  clipWrite(dom, gen, payload, gestureTok, surfHandle = 0) {
-    return this._execCtrl('ui_clip_write', [String(payload), gestureTok, surfHandle], { dom, gen });
+  // Capability Clipboard app helpers routed strictly via authenticated Principal endpoint!
+  clipWrite(epOrDom, payload, gestureTok, surfHandle = 0) {
+    return this._execApp(epOrDom, 'ui_clip_write', [String(payload), gestureTok, surfHandle]);
   }
 
-  clipRead(dom, gen, mode = 0) {
-    return this._execCtrl('ui_clip_read', [mode], { dom, gen });
+  clipRead(epOrDom, mode = 0) {
+    return this._execApp(epOrDom, 'ui_clip_read', [mode]);
   }
 
+  // TCB Paste modal prompt (uniform zero-oracle reply: {ok, overlay_opened, ptr_fence_gen}).
   clipPastePrompt(dstDom = 0, dstGen = 0) {
-    const r = this._execCtrl('ui_clip_paste_prompt', [dstDom, dstGen]);
-    if (r && r.ok) {
-      r.uniform = Boolean(r.uniform);
-      r.unconfirmable = Boolean(r.unconfirmable);
-    }
-    return r;
+    return this._execCtrl('ui_clip_paste_prompt', [dstDom, dstGen]);
   }
 
-  clipGrantMint(activationOk = 1, root18Ok = 1, receiptUnused = 1) {
-    return this._execCtrl('ui_clip_grant_mint', [activationOk, root18Ok, receiptUnused]);
+  // TCB Paste confirmation / cancellation (strict Root 18 confirm+decide+burn in kernel).
+  clipGrantMint(confirm = true) {
+    return this._execCtrl('ui_clip_grant_mint', [Boolean(confirm)]);
   }
 
   // Strictly lazy AlienStore verifier bridge (0 cold fetches until first Store action!).
@@ -179,7 +196,30 @@ export class DesktopV2Shell {
     return this.storeBridge;
   }
 
-  // Full lazy hybrid-verified AlienStore install pipeline (verify -> stage -> consent -> commit -> finalize).
+  // Stage manifest + wasm bytes (automatically chunking via ui_store_chunk when > 128 KiB raw, up to 2 MiB).
+  stageWireBytes(manifestBytes, wasmBytes, report) {
+    const total = manifestBytes.byteLength + wasmBytes.byteLength;
+    if (total > MAX_STAGE_BYTES) return { ok: false, code: 'ERR_LIMIT', detail: 'exceeds 2 MiB AOSPKG2 bound' };
+    if (total <= CHUNK_RAW_BYTES) {
+      return this._execCtrl('ui_store_stage', [], {
+        manifest_hex: bytesToHex(manifestBytes),
+        wasm_hex: bytesToHex(wasmBytes),
+        report,
+      });
+    }
+    const rst = this._execCtrl('ui_store_chunk', ['reset']);
+    if (!rst || !rst.ok) return rst;
+    for (const [kind, buf] of [['manifest', manifestBytes], ['wasm', wasmBytes]]) {
+      for (let off = 0; off < buf.byteLength; off += CHUNK_RAW_BYTES) {
+        const slice = buf.subarray(off, Math.min(buf.byteLength, off + CHUNK_RAW_BYTES));
+        const cr = this._execCtrl('ui_store_chunk', [], { kind, chunk_hex: bytesToHex(slice) });
+        if (!cr || !cr.ok) return cr;
+      }
+    }
+    return this._execCtrl('ui_store_stage', [], { manifest_hex: '', wasm_hex: '', report });
+  }
+
+  // Full lazy hybrid-verified AlienStore install pipeline (verify -> stage -> explicit consent -> commit -> real worker -> finalize).
   async installPackageBytes(rawPkgBytes, anchorObjOrStr, opts = {}) {
     const bridge = this.ensureStoreBridge(opts);
     const report = await bridge.verifyPackageBytes(rawPkgBytes, anchorObjOrStr);
@@ -188,28 +228,35 @@ export class DesktopV2Shell {
     }
     const wire = splitAospkg2Wire(rawPkgBytes);
     if (!wire.ok) return { ok: false, stage: 'wire', code: wire.code, detail: wire.detail };
-    const stg = this._execCtrl('ui_store_stage', [], {
-      manifest_hex: wire.manifestHex,
-      wasm_hex: wire.wasmHex,
-      report,
-    });
+    const stg = this.stageWireBytes(wire.manifestBytes, wire.wasmBytes, report);
     if (!stg || !stg.ok) return { ok: false, stage: 'stage', code: stg?.code || 'ERR_PERM', res: stg };
-    const allow = opts.confirmFn ? await opts.confirmFn(report, stg) : (opts.autoConfirm !== false);
-    const dec = this._execCtrl('ui_store_consent_decide', [Boolean(allow), 1]);
+    // Never auto-confirm: require explicit caller confirmFn or interactive TCB modal, defaulting to DENY!
+    const allow = typeof opts.confirmFn === 'function'
+      ? Boolean(await opts.confirmFn(report, stg))
+      : (this._dom ? await this._promptStoreConfirm(report, stg) : false);
+    const dec = this._execCtrl('ui_store_consent_decide', [allow, 1]);
     if (!dec || !dec.ok || !dec.decided) {
-      return { ok: false, stage: 'consent', code: 'ERR_CANCELLED', res: dec };
+      return { ok: false, stage: 'consent', code: dec?.code || 'ERR_PERM', res: dec };
     }
     const com = this._execCtrl('ui_store_commit', [stg.op_id, stg.reserved_dom]);
     if (!com || !com.ok) return { ok: false, stage: 'commit', code: com?.code || 'ERR_STALE', res: com };
-    let workerRes = null;
-    if (typeof opts.launchWorker === 'function') {
-      workerRes = await opts.launchWorker(wire.wasmBytes, com.launch_token, report);
-      if (!workerRes || !workerRes.ok) {
-        return { ok: false, stage: 'worker', code: workerRes?.code || 'ERR_WASM_ABI', worker: workerRes };
-      }
+    if (typeof opts.launchWorker !== 'function') {
+      return { ok: false, stage: 'worker', code: 'ERR_WASM_ABI', detail: 'validated launchWorker required before finalize' };
     }
-    const fin = this._execCtrl('ui_store_relaunch', ['finalize', com.launch_token.token_id, report.wasm_sha256]);
-    if (!fin || !fin.ok) return { ok: false, stage: 'finalize', code: fin?.code || 'ERR_STALE', res: fin };
+    const tok = com.launch_token;
+    const workerRes = await opts.launchWorker(wire.wasmBytes, tok, report);
+    if (!workerRes || !workerRes.ok) {
+      return { ok: false, stage: 'worker', code: workerRes?.code || 'ERR_WASM_ABI', worker: workerRes };
+    }
+    const fin = this._execCtrl('ui_store_relaunch', [
+      'finalize', tok.token_id, report.wasm_sha256,
+      tok.boot_id, tok.session_fence_gen, tok.reg_rev, tok.dom, tok.endpoint_gen,
+    ]);
+    if (!fin || !fin.ok) {
+      if (workerRes.worker && typeof workerRes.worker.terminate === 'function') { try { workerRes.worker.terminate(); } catch (_) {} }
+      return { ok: false, stage: 'finalize', code: fin?.code || 'ERR_STALE', res: fin };
+    }
+    if (workerRes.worker) this.storeWorkers.set(report.app_id, workerRes.worker);
     return { ok: true, report, staged: stg, committed: com, published: fin, worker: workerRes };
   }
 
@@ -228,20 +275,96 @@ export class DesktopV2Shell {
     return this._execCtrl('ui_store_list', []);
   }
 
+  _clearDrawer() {
+    if (!this._dom || !this._dom.drawer) return;
+    while (this._dom.drawer.firstChild) this._dom.drawer.removeChild(this._dom.drawer.firstChild);
+  }
+
+  _openPasteModal() {
+    const pr = this.clipPastePrompt();
+    if (!this._dom || !this._dom.drawer) return pr;
+    const doc = this._dom.doc;
+    this._clearDrawer();
+    this._dom.drawer.hidden = false;
+    this._dom.drawer.appendChild(el(doc, 'div', 'TCB Clipboard Paste Confirmation', 'v2-modal-title'));
+    this._dom.drawer.appendChild(el(doc, 'div', 'Confirm one-shot paste into focused app? (Root 18 consent)', 'v2-modal-body'));
+    const row = el(doc, 'div', null, 'v2-modal-actions');
+    const btnOk = el(doc, 'button', 'Confirm Paste', 'v2-btn-confirm');
+    const btnNo = el(doc, 'button', 'Cancel', 'v2-btn-cancel');
+    btnOk.addEventListener('click', () => { this.clipGrantMint(true); this._dom.drawer.hidden = true; });
+    btnNo.addEventListener('click', () => { this.clipGrantMint(false); this._dom.drawer.hidden = true; });
+    row.appendChild(btnOk);
+    row.appendChild(btnNo);
+    this._dom.drawer.appendChild(row);
+    return pr;
+  }
+
+  _promptStoreConfirm(report, stg) {
+    return new Promise((resolve) => {
+      const doc = this._dom?.doc;
+      if (!doc || !this._dom?.drawer) { resolve(false); return; }
+      this._clearDrawer();
+      this._dom.drawer.hidden = false;
+      this._dom.drawer.appendChild(el(doc, 'div', `TCB Install Consent: ${report.app_name || report.app_id}`, 'v2-modal-title'));
+      this._dom.drawer.appendChild(el(doc, 'div', `Domain #${stg.reserved_dom} | SVN ${report.app_svn} | TC1 Wasm Worker`, 'v2-modal-body'));
+      const row = el(doc, 'div', null, 'v2-modal-actions');
+      const btnOk = el(doc, 'button', 'Allow Install', 'v2-btn-confirm');
+      const btnNo = el(doc, 'button', 'Deny', 'v2-btn-cancel');
+      btnOk.addEventListener('click', () => { this._dom.drawer.hidden = true; resolve(true); });
+      btnNo.addEventListener('click', () => { this._dom.drawer.hidden = true; resolve(false); });
+      row.appendChild(btnOk);
+      row.appendChild(btnNo);
+      this._dom.drawer.appendChild(row);
+    });
+  }
+
+  renderStoreCatalog() {
+    if (!this._dom || !this._dom.drawer) return;
+    const doc = this._dom.doc;
+    const st = this.listStoreApps();
+    const rows = (st && st.ok && st.rows) ? st.rows : {};
+    const calc = rows['org.alien.calc'];
+    const installed = Boolean(calc && calc.state === 2);
+    this._clearDrawer();
+    this._dom.drawer.appendChild(el(doc, 'div', 'AlienStore (Offline Hybrid AOSA1)', 'v2-modal-title'));
+    const card = el(doc, 'div', null, 'v2-store-card');
+    card.appendChild(el(doc, 'div', `AlienCalc (org.alien.calc) - ${installed ? 'Installed' : 'Available'}`, 'v2-store-name'));
+    const actions = el(doc, 'div', null, 'v2-modal-actions');
+    if (!installed) {
+      const btnInst = el(doc, 'button', 'Install AlienCalc', 'v2-btn-confirm');
+      btnInst.addEventListener('click', () => {
+        if (typeof this.opts.onStoreInstallClick === 'function') this.opts.onStoreInstallClick('org.alien.calc');
+      });
+      actions.appendChild(btnInst);
+    } else {
+      const btnRun = el(doc, 'button', 'Launch', 'v2-btn-confirm');
+      btnRun.addEventListener('click', () => { this.relaunchStoreApp('org.alien.calc'); this.renderStoreCatalog(); });
+      const btnUn = el(doc, 'button', 'Uninstall', 'v2-btn-cancel');
+      btnUn.addEventListener('click', () => { this.uninstallStoreApp('org.alien.calc'); this.renderStoreCatalog(); });
+      actions.appendChild(btnRun);
+      actions.appendChild(btnUn);
+    }
+    card.appendChild(actions);
+    this._dom.drawer.appendChild(card);
+  }
+
   bindDom(doc = globalThis.document) {
     if (!doc || typeof doc.getElementById !== 'function') return;
     this._dom = {
+      doc,
       banner: doc.getElementById('viewport-too-small-banner'),
       btnStore: doc.getElementById('btn-alien-store'),
       btnPaste: doc.getElementById('btn-tcb-paste'),
       drawer: doc.getElementById('v2-shell-drawer'),
     };
     if (this._dom.btnPaste) {
-      this._dom.btnPaste.addEventListener('click', () => { this.clipPastePrompt(); });
+      this._dom.btnPaste.addEventListener('click', () => { this._openPasteModal(); });
     }
     if (this._dom.btnStore && this._dom.drawer) {
       this._dom.btnStore.addEventListener('click', () => {
-        this._dom.drawer.hidden = !this._dom.drawer.hidden;
+        const show = this._dom.drawer.hidden;
+        this._dom.drawer.hidden = !show;
+        if (show) this.renderStoreCatalog();
       });
     }
     this._updateViewportBanner();
