@@ -3268,7 +3268,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           return sfs0;
         }
       }();
-      const auto have0 = xa_air_wproof_facts_union(sfs, w3);
+      const auto sfs1 = al_if((al_is_null(gefs) && al_truthy(xa_air_wproof_any_shape_p(efs))), [&]() { return xa_air_wproof_facts_union(sfs, xa_air_wproof_shape_up(efs, sfs, nullptr)); }, [&]() { return sfs; });
+      const auto have0 = xa_air_wproof_facts_union(sfs1, w3);
       const auto have = xa_air_wproof_facts_union(have0, xa_air_wproof_shape_up(efs, have0, nullptr));
       return xa_air_wproof_retarget_fn_opt(
         al_tail(ss),
@@ -3278,7 +3279,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         subst,
         fi,
         fn,
-        al_if(al_truthy(xa_air_wproof_facts_sub_p(efs, have)), [&]() { return al_put(acc, xa_air_wproof_site_key(al_at_c<0>(s), al_at_c<1>(s)), al_list(xa_air_wproof_twin_name(al_at_c<2>(s)), xa_air_wproof_wits(efs, sfs, nullptr))); }, [&]() { return acc; })
+        al_if(al_truthy(xa_air_wproof_facts_sub_p(efs, have)), [&]() { return al_put(acc, xa_air_wproof_site_key(al_at_c<0>(s), al_at_c<1>(s)), al_list(xa_air_wproof_twin_name(al_at_c<2>(s)), xa_air_wproof_wits(efs, sfs1, nullptr))); }, [&]() { return acc; })
       );
     }
   }
@@ -3890,7 +3891,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           nm
         );
         const auto tw = al_head(wr);
-        const auto sl = al_tail(wr);
+        const auto sl = xa_air_wproof_sl_add_extra_shape(fns1, fin_m2, nm, tw, sfs_m, al_tail(wr));
         const auto sm = xa_air_wproof_all_sites(sl, fin_m2, tw, AlMap{});
         const auto live = xa_air_wproof_live(al_map_keys(fin_m2), sm, AlMap{});
         if (al_len(live) == int64_t{0}) {

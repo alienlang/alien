@@ -1531,7 +1531,7 @@ xa_air_m4b_finish_hmod_par(Cmod0, TopFn, Prof, Hfuncs, ModData, Chk) ->
     Wcr = xa_air_wproof_certify_fns_opt(Hfuncs, xa_air_h2l_build_data_kinds(ModData, #{})),
     DataKinds = al_cdr(Wcr),
     KdCtx = xa_air_opt_kd_collect_seeds(al_car(Wcr), ModData),
-    Ptw = case (Prof =:= nil orelse Prof =:= []) of
+    Ptw = case (al_truthy(xa_cmod_o2_p(Cmod0)) andalso (Prof =:= nil orelse Prof =:= [])) of
         true -> xa_air_pwf_ptw_par_prep(al_car(Wcr), DataKinds, ModData, FnLblMap0);
         false -> [al_car(Wcr), nil, nil]
     end,

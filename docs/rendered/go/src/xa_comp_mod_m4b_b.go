@@ -1552,7 +1552,7 @@ func xaAirM4bFinishHmodPar(cmod0 any, topFn any, prof any, hfuncs any, modData a
 	wcr := xaAirWproofCertifyFnsOpt(hfuncs, xaAirH2lBuildDataKinds(modData, map[any]any{}))
 	dataKinds := alTail(wcr)
 	kdCtx := xaAirOptKdCollectSeeds(alHead(wcr), modData)
-	ptw := func() any { if (prof == nil) { return xaAirPwfPtwParPrep(alHead(wcr), dataKinds, modData, fnLblMap0) }; return []any{alHead(wcr), nil, nil} }()
+	ptw := func() any { if (alTruthy(xaCmodO2P(cmod0)) && (prof == nil)) { return xaAirPwfPtwParPrep(alHead(wcr), dataKinds, modData, fnLblMap0) }; return []any{alHead(wcr), nil, nil} }()
 	regFns := func() any { if (nth(2, ptw) == nil) { return hfuncs }; return xaAppendFast(hfuncs, nth(2, ptw)) }()
 	fnLblMap1 := xaAirRegLiftedLamsLoop(regFns, fnLblMap0, 0)
 	cmod0b := xaAirEmitLamClos(regFns, fnLblMap1, topFn, cmod0)
