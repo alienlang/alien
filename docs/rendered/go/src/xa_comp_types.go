@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -101,6 +104,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -289,24 +303,33 @@ func xaTypF64TestVars(stk any, env any, funs any, mset any, acc any) any {
 		rem := alTail(stk)
 		if (pairp(test) && symbolp(alHead(test))) {
 			hn := alStr(alHead(test))
+			c0 := func() any { if (alLen(hn) > 0) { return alAt(hn, 0) }; return 0 }()
 			args := alTail(test)
-			if ((alTruthy(truth) && alEqual(hn, "and")) || ((truth == nil) && alEqual(hn, "or"))) {
+			if ((alTruthy(truth) && (c0 == 97) && alEqual(hn, "and")) ||
+				((truth == nil) && (c0 == 111) && alEqual(hn, "or"))) {
 				return xaTypF64TestVars(xaTypF64PushTests(args, truth, rem), env, funs, mset, acc)
-			} else if (!(xaSymMonoEqFact(hn, args, env, funs, mset, truth) == nil)) {
+			} else if (((c0 == 101) || (c0 == 95)) &&
+				pairp(args) &&
+				pairp(alTail(args)) &&
+				(alTail(alTail(args)) == nil)) {
+				eqf := xaSymMonoEqFact(hn, args, env, funs, mset, truth)
 				return xaTypF64TestVars(
 					rem,
 					env,
 					funs,
 					mset,
-					alCons(xaSymMonoEqFact(hn, args, env, funs, mset, truth), acc),
+					func() any { if (eqf == nil) { return acc }; return alCons(eqf, acc) }(),
 				)
-			} else if (pairp(args) && (alTail(args) == nil)) {
-				name := xaBiName(hn)
+			} else if (pairp(args) &&
+				(alTail(args) == nil) &&
+				((c0 == 110) || (c0 == 102) || (c0 == 105) || (c0 == 95))) {
+				isAl := alAnd((c0 == 95), func() any { return xaBiAliasP(hn) })
+				name := func() any { if alTruthy(isAl) { return xaBiName(hn) }; return hn }()
 				isnot := alEqual(name, "not")
 				tgt := func() any { if symbolp(alHead(args)) { return xaTypScalarPredFact(name, truth) }; return nil }()
 				if (!(alTruthy(isnot) || alTruthy(tgt))) {
 					return xaTypF64TestVars(rem, env, funs, mset, acc)
-				} else if ((!alTruthy(xaBiAliasP(hn))) && (alTruthy(xaSbHasP(hn, env)) || alTruthy(xaSbHasP(hn, funs)))) {
+				} else if ((!alTruthy(isAl)) && (alTruthy(xaSbHasP(hn, env)) || alTruthy(xaSbHasP(hn, funs)))) {
 					return xaTypF64TestVars(rem, env, funs, mset, acc)
 				} else if alTruthy(isnot) {
 					return xaTypF64TestVars(alCons(alCons(alHead(args), (truth == nil)), rem), env, funs, mset, acc)
@@ -2124,12 +2147,19 @@ func xaTypBuiltinArgType(hn any, argc any, idx any) any {
 				return 1
 			} else if (alEqual(argc, 1) && alTruthy(xaStrIn(hn, "i64-vec-len", "i64-vec-sum"))) {
 				return "i64-vec"
-			} else if ((alEqual(argc, 2) && alEqual(hn, "i64-vec-ref")) ||
-				(alEqual(argc, 3) && alEqual(hn, "i64-vec-set"))) {
+			} else if (alEqual(argc, 2) && alEqual(hn, "i64-vec-ref")) {
 				if alEqual(idx, 0) {
 					return "i64-vec"
 				} else {
 					return 1
+				}
+			} else if (alEqual(argc, 3) && alEqual(hn, "i64-vec-set")) {
+				if alEqual(idx, 0) {
+					return "i64-vec"
+				} else if alEqual(idx, 1) {
+					return 1
+				} else {
+					return "int"
 				}
 			} else {
 				ty := xaTypBuiltinVec3Arg(hn, argc, idx)
@@ -2142,7 +2172,7 @@ func xaTypBuiltinArgType(hn any, argc any, idx any) any {
 		case 117:
 			ty := xaTypBuiltinVec3Arg(hn, argc, idx)
 			if (ty == nil) {
-				return 0
+				return xaWordArgType(hn, argc, idx)
 			} else {
 				return ty
 			}

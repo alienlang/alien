@@ -1532,18 +1532,19 @@
                      (t (at rmeta 4)))))
         (if cand
           (let ((rset (at rmeta 0)))
-            (or (xa-sb-has-p raw rset) (xa-sb-has-p (string-downcase raw) rset)))
+            (or (xa-sb-has-p raw rset)
+                (and (xa-str-has-upper-p raw 0 n) (xa-sb-has-p (string-downcase raw) rset))))
           nil)))))
 
 ;; Fast first-byte-filtered cdr-spine scan checking whether `x` mentions any macro in `rmeta`.
 (def- xa-umac-mentions-fast-spine (x rem rmeta)
   (cond
     ((pairp x)
-     (let ((hd (car x)))
+     (let ((hd (car x)) (tl (cdr x)))
        (cond
-         ((pairp hd) (xa-umac-mentions-fast-spine hd (cons (cdr x) rem) rmeta))
+         ((pairp hd) (xa-umac-mentions-fast-spine hd (if (null tl) rem (cons tl rem)) rmeta))
          ((and (symbolp hd) (xa-umac-sym-in-rmeta-p hd rmeta)) t)
-         (t (xa-umac-mentions-fast-spine (cdr x) rem rmeta)))))
+         (t (xa-umac-mentions-fast-spine tl rem rmeta)))))
     ((and (symbolp x) (xa-umac-sym-in-rmeta-p x rmeta)) t)
     ((null rem) nil)
     (t (xa-umac-mentions-fast-spine (car rem) (cdr rem) rmeta))))
@@ -1972,11 +1973,7 @@
 (def xa-umac-collect-noncand-syms (forms cmap dups acc)
   (if (null forms)
     acc
-    (let ((f (car forms)))
-      (if (xa-umac-is-prunable-cand-p f cmap dups)
-        (xa-umac-collect-noncand-syms (cdr forms) cmap dups acc)
-        (xa-umac-collect-noncand-syms (cdr forms) cmap dups
-          (xa-umac-all-syms-in-loop (list f) cmap acc))))))
+    (xa-umac-syms-in-next forms cmap dups (xa-umac-cmap-syms (map-keys cmap) (map)) acc)))
 
 ;; Compute the transitive set of private macro helpers still referenced by surviving runtime code.
 (def xa-umac-live-priv-loop (todo cmap dups live)
@@ -2657,29 +2654,33 @@
 (def xa-mod-localize-gen-privs (forms pm)
   (xa-mod-localize-priv-defs forms pm nil))
 
+;; Body of `xa-expand-user-macros-safe-opts` after `xa-umac-scan-mf-top` already confirmed a `defmacro` is present.
+(def- xa-expand-user-macros-safe-body (forms0 allow-stash ifm) !jit
+  (let* ((pr (xa-umac-prep-opts forms0 allow-stash ifm))
+         (hasm (nth 0 pr))
+         (mforms (nth 1 pr))
+         (start-id (nth 2 pr))
+         (imp-unqual (nth 3 pr))
+         (scope (nth 4 pr))
+         (zero-mg (nth 5 pr))
+         (res (xa-umac-run-pass-core-gm mforms start-id 0 nil nil (xa-umac-total-fuel) ifm nil imp-unqual (if zero-mg (map) nil))))
+    (if (null (car res))
+      res
+      (let* ((out0 (nth 0 (cdr res)))
+             (hset (nth 1 (cdr res)))
+             (out1 (if hasm (xa-mod-enforce-privs (xa-mh-strip out0)) out0))
+             (_chk (xa-check-no-internal-ops-opts out1 allow-stash))
+             (_msc (xa-umac-chk-scope-traits out1 scope))
+             (out (xa-umac-prune-dead-helpers out1 hset)))
+        (cons t (cons out (xa-umac-out-privmap hasm out0)))))))
+
 ;; Expand all user `defmacro` definitions safely in `--caps none` sandboxes, enforce module privacy, and prune
 ;; dead private helpers (optionally allowing host stash ops in trusted evaluator builds); returns
 ;; `(t forms . privmap)` (see `xa-umac-out-privmap`) or `(nil . err-msg)`.
 (def xa-expand-user-macros-safe-opts (forms0 allow-stash ifm) !jit
   (if (null (xa-umac-scan-mf-top forms0 nil nil))
     (cons t (cons forms0 nil))
-    (let* ((pr (xa-umac-prep-opts forms0 allow-stash ifm))
-           (hasm (nth 0 pr))
-           (mforms (nth 1 pr))
-           (start-id (nth 2 pr))
-           (imp-unqual (nth 3 pr))
-           (scope (nth 4 pr))
-           (zero-mg (nth 5 pr))
-           (res (xa-umac-run-pass-core-gm mforms start-id 0 nil nil (xa-umac-total-fuel) ifm nil imp-unqual (if zero-mg (map) nil))))
-      (if (null (car res))
-        res
-        (let* ((out0 (nth 0 (cdr res)))
-               (hset (nth 1 (cdr res)))
-               (out1 (if hasm (xa-mod-enforce-privs (xa-mh-strip out0)) out0))
-               (_chk (xa-check-no-internal-ops-opts out1 allow-stash))
-               (_msc (xa-umac-chk-scope-traits out1 scope))
-               (out (xa-umac-prune-dead-helpers out1 hset)))
-          (cons t (cons out (xa-umac-out-privmap hasm out0))))))))
+    (xa-expand-user-macros-safe-body forms0 allow-stash ifm)))
 
 ;; Daemon-safe (`xa-try`) newtype desugar around `xa-expand-user-macros-try-core`, returning its `(t forms . privmap)`
 ;; or `(nil . err-msg)`, with macro-generated newtype declarations desugared too.
@@ -2741,7 +2742,7 @@
          (spm nil))
     (if (null (xa-umac-scan-mf-top forms1 nil nil))
       (cons forms1 spm)
-      (let ((r (xa-expand-user-macros-safe-opts forms1 allow-stash ifm)))
+      (let ((r (xa-expand-user-macros-safe-body forms1 allow-stash ifm)))
         (if (car r)
           (cons (xa-nt-desugar-forms (car (cdr r))) (if (null (cdr (cdr r))) spm (cdr (cdr r))))
           (error (cat "Macro expansion error: " (cdr r))))))))

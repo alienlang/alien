@@ -220,6 +220,12 @@ template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) 
     return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) + static_cast<uint64_t>(static_cast<int64_t>(b)));
   } else { return AlVal(a) + AlVal(b); }
 }
+template <typename A, typename B> inline auto al_fx_sub(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) - static_cast<uint64_t>(static_cast<int64_t>(b)));
+  } else { return AlVal(a) - AlVal(b); }
+}
 template <typename A, typename B> inline bool al_eq(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_same_v<DA, std::nullptr_t> && std::is_same_v<DB, std::nullptr_t>) { (void)a; (void)b; return true; }
@@ -252,8 +258,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -372,7 +377,12 @@ template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { r
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -735,13 +745,17 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
 }
 
 /// Bounds-safe list indexing helper for reading optional trailing slots of versioned metadata tuples.
-[[nodiscard]] AlVal xa_nth_safe(auto n, auto xs) {
-  if (al_is_null(al_is_pair(xs))) {
+[[nodiscard]] AlVal xa_nth_safe(int64_t n, auto xs) {
+  if (!al_is_pair(xs)) {
     return nullptr;
-  } else if (al_equal(n, int64_t{0})) {
+  } else if (n == int64_t{0}) {
     return al_head(xs);
+  } else if (!al_is_pair(al_tail(xs))) {
+    return nullptr;
+  } else if (n == int64_t{1}) {
+    return al_head(al_tail(xs));
   } else {
-    return xa_nth_safe((n - int64_t{1}), al_tail(xs));
+    return xa_nth_safe(al_fx_sub(n, int64_t{2}), al_tail(al_tail(xs)));
   }
 }
 
@@ -2392,7 +2406,7 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
   } else if (al_equal(name, "u8-vec-adc-rows")) {
     return al_list(int64_t{6}, "rt_b_u8_vec_adc_rows", "rt_clo_u8_vec_adc_rows");
   } else {
-    return nullptr;
+    return xa_word_builtin_info(name);
   }
 }
 

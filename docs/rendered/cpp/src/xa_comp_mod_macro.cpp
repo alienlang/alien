@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 220 fns, 0 structs | 19 effectful]
+// [Alien pure view (cpp) | 221 fns, 0 structs | 20 effectful]
 // effects: xa-jit-call=2
 
 #include <any>
@@ -270,8 +270,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -402,7 +401,12 @@ template <typename C> inline auto al_vec_from_list(const C& xs) {
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -460,6 +464,14 @@ template <typename M, typename K> inline bool al_has(const M& m, const K& k) {
     if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_has(*mp, k);
     return false;
   } else { (void)m; (void)k; return false; }
+}
+template <typename M> inline auto al_map_keys(const M& m) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; }) {
+    std::vector<typename DM::key_type> out; out.reserve(m.size());
+    for (const auto& kv : m) out.push_back(kv.first);
+    return out;
+  } else { (void)m; return std::vector<AlVal>{}; }
 }
 template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
@@ -3289,7 +3301,12 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
       return al_or(
         xa_sb_has_p(raw, rset),
         [&]() -> AlVal {
-          return xa_sb_has_p(al_string_downcase(raw), rset);
+          return al_and(
+            xa_str_has_upper_p(raw, int64_t{0}, n),
+            [&]() -> AlVal {
+              return xa_sb_has_p(al_string_downcase(raw), rset);
+            }
+          );
         }
       );
     } else {
@@ -3303,12 +3320,17 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
 [[nodiscard]] AlVal xa_umac_mentions_fast_spine(auto x, auto rem, auto rmeta) {
   if (al_is_pair(x)) {
     const auto hd = al_head(x);
+    const auto tl = al_tail(x);
     if (al_is_pair(hd)) {
-      return xa_umac_mentions_fast_spine(hd, al_cons(al_tail(x), rem), rmeta);
+      return xa_umac_mentions_fast_spine(
+        hd,
+        al_if(al_is_null(tl), [&]() { return rem; }, [&]() { return al_cons(tl, rem); }),
+        rmeta
+      );
     } else if (al_is_sym(hd) && al_truthy(xa_umac_sym_in_rmeta_p(hd, rmeta))) {
       return true;
     } else {
-      return xa_umac_mentions_fast_spine(al_tail(x), rem, rmeta);
+      return xa_umac_mentions_fast_spine(tl, rem, rmeta);
     }
   } else if (al_is_sym(x) && al_truthy(xa_umac_sym_in_rmeta_p(x, rmeta))) {
     return true;
@@ -4043,17 +4065,13 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   if (al_is_null(forms)) {
     return acc;
   } else {
-    const auto f = al_head(forms);
-    if (al_truthy(xa_umac_is_prunable_cand_p(f, cmap, dups))) {
-      return xa_umac_collect_noncand_syms(al_tail(forms), cmap, dups, acc);
-    } else {
-      return xa_umac_collect_noncand_syms(
-        al_tail(forms),
-        cmap,
-        dups,
-        xa_umac_all_syms_in_loop(al_list(f), cmap, acc)
-      );
-    }
+    return xa_umac_syms_in_next(
+      forms,
+      cmap,
+      dups,
+      xa_umac_cmap_syms(al_map_keys(cmap), AlMap{}),
+      acc
+    );
   }
 }
 
@@ -5880,6 +5898,42 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   return xa_mod_localize_priv_defs(forms, pm, nullptr);
 }
 
+/// Body of `xa-expand-user-macros-safe-opts` after `xa-umac-scan-mf-top` already confirmed a `defmacro` is present.
+// local
+// effects: !jit
+[[nodiscard]] AlVal xa_expand_user_macros_safe_body(auto forms0, auto allow_stash, auto ifm) {
+  const auto pr = xa_umac_prep_opts(forms0, allow_stash, ifm);
+  const auto hasm = al_nth(int64_t{0}, pr);
+  const auto mforms = al_nth(int64_t{1}, pr);
+  const auto start_id = al_nth(int64_t{2}, pr);
+  const auto imp_unqual = al_nth(int64_t{3}, pr);
+  const auto scope = al_nth(int64_t{4}, pr);
+  const auto zero_mg = al_nth(int64_t{5}, pr);
+  const auto res = xa_umac_run_pass_core_gm(
+    mforms,
+    start_id,
+    int64_t{0},
+    nullptr,
+    nullptr,
+    xa_umac_total_fuel(),
+    ifm,
+    nullptr,
+    imp_unqual,
+    al_if(al_truthy(zero_mg), [&]() { return AlMap{}; }, [&]() { return nullptr; })
+  );
+  if (al_is_null(al_head(res))) {
+    return res;
+  } else {
+    const auto out0 = al_nth(int64_t{0}, al_tail(res));
+    const auto hset = al_nth(int64_t{1}, al_tail(res));
+    const auto out1 = al_if(al_truthy(hasm), [&]() { return xa_mod_enforce_privs(xa_mh_strip(out0)); }, [&]() { return out0; });
+    [[maybe_unused]] const auto _chk = xa_check_no_internal_ops_opts(out1, allow_stash);
+    [[maybe_unused]] const auto _msc = xa_umac_chk_scope_traits(out1, scope);
+    const auto out = xa_umac_prune_dead_helpers(out1, hset);
+    return al_cons(true, al_cons(out, xa_umac_out_privmap(hasm, out0)));
+  }
+}
+
 /// Expand all user `defmacro` definitions safely in `--caps none` sandboxes, enforce module privacy, and prune
 /// dead private helpers (optionally allowing host stash ops in trusted evaluator builds); returns
 /// `(t forms . privmap)` (see `xa-umac-out-privmap`) or `(nil . err-msg)`.
@@ -5888,36 +5942,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   if (al_is_null(xa_umac_scan_mf_top(forms0, nullptr, nullptr))) {
     return al_cons(true, al_cons(forms0, nullptr));
   } else {
-    const auto pr = xa_umac_prep_opts(forms0, allow_stash, ifm);
-    const auto hasm = al_nth(int64_t{0}, pr);
-    const auto mforms = al_nth(int64_t{1}, pr);
-    const auto start_id = al_nth(int64_t{2}, pr);
-    const auto imp_unqual = al_nth(int64_t{3}, pr);
-    const auto scope = al_nth(int64_t{4}, pr);
-    const auto zero_mg = al_nth(int64_t{5}, pr);
-    const auto res = xa_umac_run_pass_core_gm(
-      mforms,
-      start_id,
-      int64_t{0},
-      nullptr,
-      nullptr,
-      xa_umac_total_fuel(),
-      ifm,
-      nullptr,
-      imp_unqual,
-      al_if(al_truthy(zero_mg), [&]() { return AlMap{}; }, [&]() { return nullptr; })
-    );
-    if (al_is_null(al_head(res))) {
-      return res;
-    } else {
-      const auto out0 = al_nth(int64_t{0}, al_tail(res));
-      const auto hset = al_nth(int64_t{1}, al_tail(res));
-      const auto out1 = al_if(al_truthy(hasm), [&]() { return xa_mod_enforce_privs(xa_mh_strip(out0)); }, [&]() { return out0; });
-      [[maybe_unused]] const auto _chk = xa_check_no_internal_ops_opts(out1, allow_stash);
-      [[maybe_unused]] const auto _msc = xa_umac_chk_scope_traits(out1, scope);
-      const auto out = xa_umac_prune_dead_helpers(out1, hset);
-      return al_cons(true, al_cons(out, xa_umac_out_privmap(hasm, out0)));
-    }
+    return xa_expand_user_macros_safe_body(forms0, allow_stash, ifm);
   }
 }
 
@@ -6022,7 +6047,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   if (al_is_null(xa_umac_scan_mf_top(forms1, nullptr, nullptr))) {
     return al_cons(forms1, spm);
   } else {
-    const auto r = xa_expand_user_macros_safe_opts(forms1, allow_stash, ifm);
+    const auto r = xa_expand_user_macros_safe_body(forms1, allow_stash, ifm);
     if (al_truthy(al_head(r))) {
       return al_cons(xa_nt_desugar_forms(al_head(al_tail(r))), al_if(al_is_null(al_tail(al_tail(r))), [&]() { return spm; }, [&]() { return al_tail(al_tail(r)); }));
     } else {

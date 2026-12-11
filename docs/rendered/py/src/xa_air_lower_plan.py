@@ -14,10 +14,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -27,12 +27,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
@@ -1977,50 +1977,64 @@ def xa_air_l_plan_builtin(fn_name, argc, args, env, fn_sigs, in_tail, want_mv):
 # Resolve a symbol call following Lisp-1 precedence: `__xa_b_` aliases, lexical bindings (closure call),
 # user functions, then builtins.
 def xa_air_l_plan_call_opts(fn_name, argc, args, env, fn_sigs, in_tail, want_mv, pure_clo_ok):
-    if al_truthy(xa_bi_alias_p(fn_name)):
+    if ((al_len(fn_name) > 0) and
+        al_num_eq(al_at(fn_name, 0), 95) and
+        al_truthy(xa_bi_alias_p(fn_name))):
         return xa_air_l_plan_builtin_opts(xa_bi_name(fn_name), argc, args, env, fn_sigs, in_tail, want_mv, pure_clo_ok)
     elif al_truthy(xa_sb_has_p(fn_name, env)):
         if (argc > 1030):
             return xa_air_err("Too many call arguments (max 1030)")
         else:
             return xa_air_ok([sym("call-clo-sym"), [in_tail, want_mv]])
-    elif al_truthy(xa_sb_has_p(fn_name, fn_sigs)):
-        sig = xa_sb_get_val(fn_name, fn_sigs)
-        arity = nth(0, sig)
-        retcnt = nth(1, sig)
-        fcaps = nth(2, sig)
-        if (not al_num_eq(argc, arity)):
-            return xa_air_l_arity_err(fn_name, arity, arity, argc)
-        elif ((xa_list_len(sig) > 6) and al_eq(nth(6, sig), sym("extern-c"))):
-            return xa_air_ok([sym("call-ext"), [nth(7, sig), nth(8, sig), nth(9, sig), in_tail, want_mv]])
-        elif (argc > 1030):
-            return xa_air_err("Too many call arguments (max 1030)")
-        else:
-            wn = xa_air_l_dual_target(sig)
-            s = (sig if (wn is None) else xa_sb_get_val(wn, fn_sigs))
-            return xa_air_ok(
-                [
-                    sym("call-fn"),
-                    [
-                        (fn_name if (wn is None) else wn),
-                        retcnt,
-                        fcaps,
-                        in_tail,
-                        want_mv,
-                        nth(3, s),
-                        nth(4, s),
-                        (nth(5, s) if (xa_list_len(s) > 5) else None),
-                        (nth(7, s) if ((xa_list_len(s) > 7) and al_eq(nth(6, s), sym("sacc"))) else None)
-                    ]
-                ]
-            )
-    elif (al_equal(fn_name, "t") or al_equal(fn_name, "nil")):
-        if (argc > 1030):
-            return xa_air_err("Too many call arguments (max 1030)")
-        else:
-            return xa_air_ok([sym("call-clo-sym"), [in_tail, want_mv]])
     else:
-        return xa_air_l_plan_builtin_opts(fn_name, argc, args, env, fn_sigs, in_tail, want_mv, pure_clo_ok)
+        sig = xa_sb_get_val(fn_name, fn_sigs)
+        if pairp(sig):
+            arity = head(sig)
+            t1 = tail(sig)
+            retcnt = head(t1)
+            t2 = tail(t1)
+            fcaps = head(t2)
+            t3 = tail(t2)
+            t4 = (tail(t3) if pairp(t3) else None)
+            t5 = (tail(t4) if pairp(t4) else None)
+            t6 = (tail(t5) if pairp(t5) else None)
+            if (not al_num_eq(argc, arity)):
+                return xa_air_l_arity_err(fn_name, arity, arity, argc)
+            elif (pairp(t6) and al_eq(head(t6), sym("extern-c"))):
+                t7 = tail(t6)
+                t8 = tail(t7)
+                return xa_air_ok([sym("call-ext"), [head(t7), head(t8), head(tail(t8)), in_tail, want_mv]])
+            elif (argc > 1030):
+                return xa_air_err("Too many call arguments (max 1030)")
+            else:
+                wn = (head(tail(t6)) if (pairp(t6) and al_eq(head(t6), sym("dual")) and pairp(tail(t6))) else None)
+                s3 = (t3 if (wn is None) else tail(tail(tail(xa_sb_get_val(wn, fn_sigs)))))
+                s4 = tail(s3)
+                s5 = tail(s4)
+                s6 = (tail(s5) if pairp(s5) else None)
+                return xa_air_ok(
+                    [
+                        sym("call-fn"),
+                        [
+                            (fn_name if (wn is None) else wn),
+                            retcnt,
+                            fcaps,
+                            in_tail,
+                            want_mv,
+                            head(s3),
+                            head(s4),
+                            (head(s5) if pairp(s5) else None),
+                            (head(tail(s6)) if (pairp(s6) and al_eq(head(s6), sym("sacc")) and pairp(tail(s6))) else None)
+                        ]
+                    ]
+                )
+        elif (al_equal(fn_name, "t") or al_equal(fn_name, "nil")):
+            if (argc > 1030):
+                return xa_air_err("Too many call arguments (max 1030)")
+            else:
+                return xa_air_ok([sym("call-clo-sym"), [in_tail, want_mv]])
+        else:
+            return xa_air_l_plan_builtin_opts(fn_name, argc, args, env, fn_sigs, in_tail, want_mv, pure_clo_ok)
 
 # Plan a symbol call with `pure-clo-ok` disabled.
 def xa_air_l_plan_call(fn_name, argc, args, env, fn_sigs, in_tail, want_mv):
@@ -2056,14 +2070,16 @@ def xa_air_l_push_list_items(xs, item_tag, extra, acc):
     else:
         return xa_air_l_push_list_items(tail(xs), item_tag, extra, cons((head(xs) if (item_tag is None) else [head(xs), extra]), acc))
 
-# Queue only potential assignment-containing children, preserving the scanner's visit order.
+# Queue pair children of `xs` while validating proper-list termination in one pass, returning `orig` if improper.
 # local
-def xa_air_l_push_setq_forms(xs, acc):
+def xa_air_l_push_setq_proper(xs, orig, acc):
     if (xs is None):
         return acc
+    elif (not pairp(xs)):
+        return orig
     else:
         e = head(xs)
-        return xa_air_l_push_setq_forms(tail(xs), (cons(e, acc) if pairp(e) else acc))
+        return xa_air_l_push_setq_proper(tail(xs), orig, (cons(e, acc) if pairp(e) else acc))
 
 # Queue all `cond` clause test and body forms onto the `__xa_setq` scanner worklist.
 def xa_air_l_push_cond_scan(cls, acc):
@@ -2071,10 +2087,7 @@ def xa_air_l_push_cond_scan(cls, acc):
         return acc
     else:
         cl = head(cls)
-        if (not (pairp(cl) and al_truthy(xa_air_proper_list_p(cl)))):
-            return xa_air_l_push_cond_scan(tail(cls), acc)
-        else:
-            return xa_air_l_push_cond_scan(tail(cls), xa_air_l_push_setq_forms(cl, acc))
+        return xa_air_l_push_cond_scan(tail(cls), (xa_air_l_push_setq_proper(cl, acc, acc) if pairp(cl) else acc))
 
 # Queue all `case` clause body forms onto the `__xa_setq` scanner worklist.
 def xa_air_l_push_case_scan(cls, acc):
@@ -2082,10 +2095,7 @@ def xa_air_l_push_case_scan(cls, acc):
         return acc
     else:
         cl = head(cls)
-        if (not (pairp(cl) and al_truthy(xa_air_proper_list_p(cl)))):
-            return xa_air_l_push_case_scan(tail(cls), acc)
-        else:
-            return xa_air_l_push_case_scan(tail(cls), xa_air_l_push_setq_forms(tail(cl), acc))
+        return xa_air_l_push_case_scan(tail(cls), (xa_air_l_push_setq_proper(tail(cl), acc, acc) if pairp(cl) else acc))
 
 # Find `__xa_setq` targets without descending into quoted data or nested lambdas.
 def xa_air_l_scan_setq_loop(stk, acc):
@@ -2094,27 +2104,36 @@ def xa_air_l_scan_setq_loop(stk, acc):
     else:
         e = head(stk)
         rem = tail(stk)
-        if (not (pairp(e) and al_truthy(xa_air_proper_list_p(e)))):
+        if (not pairp(e)):
             return xa_air_l_scan_setq_loop(rem, acc)
         elif (not symbolp(head(e))):
-            return xa_air_l_scan_setq_loop(xa_air_l_push_setq_forms(e, rem), acc)
+            return xa_air_l_scan_setq_loop(xa_air_l_push_setq_proper(e, rem, rem), acc)
         else:
             hn = head(e)
             args = tail(e)
             if (al_eq(hn, sym("quote")) or al_eq(hn, sym("lambda")) or al_eq(hn, sym("__xa_vec_lit"))):
                 return xa_air_l_scan_setq_loop(rem, acc)
             elif al_eq(hn, sym("__xa_setq")):
-                nm = (symbol_to_string(head(args)) if (pairp(args) and symbolp(head(args))) else None)
-                nacc = (acc if (nm is None) else xa_sb_put(nm, True, acc))
-                rhs = nth(1, args)
-                return xa_air_l_scan_setq_loop((cons(rhs, rem) if pairp(rhs) else rem), nacc)
+                if (not al_truthy(xa_air_proper_list_p(args))):
+                    return xa_air_l_scan_setq_loop(rem, acc)
+                else:
+                    nm = (symbol_to_string(head(args)) if (pairp(args) and symbolp(head(args))) else None)
+                    nacc = (acc if (nm is None) else xa_sb_put(nm, True, acc))
+                    rhs = nth(1, args)
+                    return xa_air_l_scan_setq_loop((cons(rhs, rem) if pairp(rhs) else rem), nacc)
             elif al_eq(hn, sym("case")):
-                tail_2 = xa_air_l_push_case_scan(tail(args), rem)
-                return xa_air_l_scan_setq_loop((cons(head(args), tail_2) if pairp(head(args)) else tail_2), acc)
+                if (not al_truthy(xa_air_proper_list_p(args))):
+                    return xa_air_l_scan_setq_loop(rem, acc)
+                else:
+                    tail_2 = xa_air_l_push_case_scan(tail(args), rem)
+                    return xa_air_l_scan_setq_loop((cons(head(args), tail_2) if pairp(head(args)) else tail_2), acc)
             elif al_eq(hn, sym("cond")):
-                return xa_air_l_scan_setq_loop(xa_air_l_push_cond_scan(args, rem), acc)
+                if (not al_truthy(xa_air_proper_list_p(args))):
+                    return xa_air_l_scan_setq_loop(rem, acc)
+                else:
+                    return xa_air_l_scan_setq_loop(xa_air_l_push_cond_scan(args, rem), acc)
             else:
-                return xa_air_l_scan_setq_loop(xa_air_l_push_setq_forms(args, rem), acc)
+                return xa_air_l_scan_setq_loop(xa_air_l_push_setq_proper(args, rem, rem), acc)
 
 # Pre-scan a function or lambda body (which may be entirely immutable) for `__xa_setq` targets.
 def xa_air_l_scan_setq_names(body):

@@ -347,10 +347,55 @@
         (vec-ref c 16) (vec-ref c 17) (xa-air-l-st-lamid st-end) nlifted
         (vec-ref c 20) (vec-ref c 21) (vec-ref c 22) (vec-ref c 23) (vec-ref c 24) (vec-ref c 25) (vec-ref c 26)))))
 
+;; Zero-allocation decimal string for SSA indices 64..127 (binary dispatch into static RO-data).
+(def- xa-air-l-num-str-hi ((vid i64)) -> str
+  (cond
+    ((fx< vid 96)
+     (cond
+       ((fx< vid 80)
+        (if (fx< vid 72)
+          (case vid (64 "64") (65 "65") (66 "66") (67 "67") (68 "68") (69 "69") (70 "70") (t "71"))
+          (case vid (72 "72") (73 "73") (74 "74") (75 "75") (76 "76") (77 "77") (78 "78") (t "79"))))
+       ((fx< vid 88)
+        (case vid (80 "80") (81 "81") (82 "82") (83 "83") (84 "84") (85 "85") (86 "86") (t "87")))
+       (t
+        (case vid (88 "88") (89 "89") (90 "90") (91 "91") (92 "92") (93 "93") (94 "94") (t "95")))))
+    ((fx< vid 112)
+     (if (fx< vid 104)
+       (case vid (96 "96") (97 "97") (98 "98") (99 "99") (100 "100") (101 "101") (102 "102") (t "103"))
+       (case vid (104 "104") (105 "105") (106 "106") (107 "107") (108 "108") (109 "109") (110 "110") (t "111"))))
+    ((fx< vid 120)
+     (case vid (112 "112") (113 "113") (114 "114") (115 "115") (116 "116") (117 "117") (118 "118") (t "119")))
+    (t
+     (case vid (120 "120") (121 "121") (122 "122") (123 "123") (124 "124") (125 "125") (126 "126") (t "127")))))
+
+;; Zero-allocation decimal string for small SSA indices 0..127 (binary dispatch into static RO-data), else `number-to-string`.
+(def- xa-air-l-num-str ((vid i64)) -> str
+  (cond
+    ((or (fx< vid 0) (fx>= vid 128)) (number-to-string vid))
+    ((fx>= vid 64) (xa-air-l-num-str-hi vid))
+    ((fx< vid 32)
+     (cond
+       ((fx< vid 16)
+        (if (fx< vid 8)
+          (case vid (0 "0") (1 "1") (2 "2") (3 "3") (4 "4") (5 "5") (6 "6") (t "7"))
+          (case vid (8 "8") (9 "9") (10 "10") (11 "11") (12 "12") (13 "13") (14 "14") (t "15"))))
+       ((fx< vid 24)
+        (case vid (16 "16") (17 "17") (18 "18") (19 "19") (20 "20") (21 "21") (22 "22") (t "23")))
+       (t
+        (case vid (24 "24") (25 "25") (26 "26") (27 "27") (28 "28") (29 "29") (30 "30") (t "31")))))
+    ((fx< vid 48)
+     (if (fx< vid 40)
+       (case vid (32 "32") (33 "33") (34 "34") (35 "35") (36 "36") (37 "37") (38 "38") (t "39"))
+       (case vid (40 "40") (41 "41") (42 "42") (43 "43") (44 "44") (45 "45") (46 "46") (t "47"))))
+    ((fx< vid 56)
+     (case vid (48 "48") (49 "49") (50 "50") (51 "51") (52 "52") (53 "53") (54 "54") (t "55")))
+    (t (case vid (56 "56") (57 "57") (58 "58") (59 "59") (60 "60") (61 "61") (62 "62") (t "63")))))
+
 ;; Scan forward from the value counter until finding a prefixed SSA name absent from the reserved set.
 (def xa-air-l-fresh-val-loop (pfx vid used)
-  (let ((cand (cat pfx (number-to-string vid))))
-    (if (null (has used cand))
+  (let ((cand (cat pfx (xa-air-l-num-str vid))))
+    (if (or (null used) (null (has used cand)))
       (cons cand (fx+ vid 1))
       (xa-air-l-fresh-val-loop pfx (fx+ vid 1) used))))
 
@@ -846,15 +891,23 @@
 
 ;; Parse a `let`/`let*` binding (`(x e)`, `((x T) e)`, or `(x !T e)`) into `(name rhs-expr)`.
 (def xa-air-l-let-bind-name (b)
-  (cond
-    ((not (and (pairp b) (xa-air-proper-list-p b))) nil)
-    ((and (fx= (xa-list-len b) 2) (symbolp (car b)))
-     (list (symbol-to-string (car b)) (nth 1 b)))
-    ((and (fx= (xa-list-len b) 2) (pairp (car b)) (xa-air-proper-list-p (car b)) (symbolp (car (car b))))
-     (list (symbol-to-string (car (car b))) (nth 1 b)))
-    ((and (fx= (xa-list-len b) 3) (symbolp (car b)) (xa-air-l-bang-sym-p (nth 1 b)))
-     (list (symbol-to-string (car b)) (nth 2 b)))
-    (t nil)))
+  (if (not (pairp b))
+    nil
+    (let ((b1 (cdr b)))
+      (if (not (pairp b1))
+        nil
+        (let ((b2 (cdr b1))
+              (hd (car b)))
+          (cond
+            ((null b2)
+             (cond
+               ((symbolp hd) (list (symbol-to-string hd) (car b1)))
+               ((and (pairp hd) (symbolp (car hd)) (xa-air-proper-list-p (cdr hd)))
+                (list (symbol-to-string (car hd)) (car b1)))
+               (t nil)))
+            ((and (pairp b2) (null (cdr b2)) (symbolp hd) (xa-air-l-bang-sym-p (car b1)))
+             (list (symbol-to-string hd) (car b2)))
+            (t nil)))))))
 
 ;; Recognize special forms that are lowered structurally rather than called as ordinary functions or `->>` steps.
 (def xa-air-l-special-form-p (hn)
@@ -1382,6 +1435,10 @@
       (xa-air-l-build-mv-cand-set (cdr defs)
         (if (or (nth 5 d) (nth 8 d)) acc (xa-sb-put (nth 0 d) t acc))))))
 
+;; Last proper element of non-empty list `xs` without reversing.
+(def- xa-air-l-last-car (xs)
+  (if (pairp (cdr xs)) (xa-air-l-last-car (cdr xs)) (car xs)))
+
 ;; Filter unannotated definitions down to those whose bodies can potentially return multiple values.
 (def xa-air-l-filter-mv-defs (defs mv-set fn-ret-map acc)
   (if (null defs)
@@ -1391,7 +1448,8 @@
            (has-ret (nth 8 d)))
       (if (or is-main has-ret)
         (xa-air-l-filter-mv-defs (cdr defs) mv-set fn-ret-map acc)
-        (let* ((last-b (car (reverse (nth 4 d))))
+        (let* ((b (nth 4 d))
+               (last-b (if (pairp b) (xa-air-l-last-car b) nil))
                (env0 (xa-air-l-seed-param-names-set (nth 9 d) (map)))
                (keep (xa-air-l-expr-can-mv-loop (list (list 'tail last-b env0 nil)) mv-set fn-ret-map)))
           (xa-air-l-filter-mv-defs (cdr defs) mv-set fn-ret-map

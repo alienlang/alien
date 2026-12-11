@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 243 fns, 0 structs | 16 effectful]
+% [Alien pure view (erlang) | 248 fns, 0 structs | 16 effectful]
 -module(alien_mod).
--export([xa_json_esc_str/1, xa_trace_fresh_params/3, xa_trace_param_bnds/3, xa_trace_retcnt_defs/4, xa_trace_retcounts/1, xa_cli_val_flag_p/1, xa_cli_no_typecheck_loop/1, xa_cli_no_typecheck_direct_p/0, xa_cli_no_typecheck_p/0, xa_cli_strict_types_loop/1, xa_cli_strict_types_direct_p/0, xa_cli_strict_types_p/0, xa_cflags_with_tc/3, xa_cflags_tc_core/6, xa_cflags_keep11/2, xa_cmod_no_typecheck_p/1, xa_cmod_strict_types_p/1, xa_mt_opts_mk/6, xa_cmod_mt_opts/1, xa_cmod_target_desc/1, xa_cmod_out_obj_p/1, xa_cmod_lib_mode_p/1, xa_cmod_lib_prefix/1, xa_cmod_minos/1, xa_cmod_sdk_ver/1, xa_mt_opts_with_strict_c_abi/2, xa_mt_opts_mk_cli/7, xa_cmod_strict_c_abi_p/1, xa_cflags_with_mt/2, xa_cmod_acr_preempt_p/1, xa_cmod_with_acr_preempt/1, xa_trace_cache_retcounts/1, xa_trace_retcnt/4, xa_trace_result_names/3, xa_wrap_trace_body/5, xa_maybe_trace_fn/4, xa_obj_sym/3, xa_is_local_fn_p/2, xa_fn_lbl_of/3, xa_clo_lbl_of/3, xa_ctx_alloc_slot/1, xa_ctx_alloc_slots/2, xa_ctx_restore_slot/2, xa_cg_int_into/3, xa_cg_int_fix_into/3, xa_cg_int/2, xa_cg_str_into/3, xa_cg_str/2, xa_cg_sym_lit_into/3, xa_cg_sym_lit/2, xa_init_syms_buf/3, xa_init_bigs_buf/3, xa_init_qenv_lbl/3, xa_init_preintern_qelems/5, xa_init_preintern_qmap/5, xa_init_preintern_qvec/5, xa_init_preintern_qlist/5, xa_init_preintern_qval/5, xa_init_preintern_quotes/6, xa_init_emit_str_buf/4, xa_init_qval_atom_p/1, xa_init_emit_qmap_buf/4, xa_init_emit_qvec_loop_buf/5, xa_init_emit_qvec_buf/4, xa_init_emit_qvec_heap_buf/5, xa_init_emit_qvec_heap_loop_buf/6, xa_init_emit_qlist_cons_buf/5, xa_init_emit_qlist_buf/4, xa_init_emit_qval_dst/5, xa_init_emit_qval_buf/4, xa_init_par_quotes_loop/5, xa_init_par_quote_chunk/1, xa_init_split_wquos/6, xa_init_mk_qtasks/5, xa_init_merge_qchunks/7, xa_init_stream_seq_quotes/5, xa_init_stream_par_quotes/8, xa_init_build_qval/3, xa_init_build_qmap/3, xa_init_build_qvec_loop/4, xa_init_build_qvec/3, xa_init_build_qvec_heap/4, xa_init_build_qvec_heap_loop/5, xa_init_build_qvec0_in/2, xa_qpair_split/2, xa_init_qlist_cons_loop/4, xa_init_build_qlist_spine/3, xa_init_quotes_loop/3, xa_emit_init_topcode/4, xa_emit_data_globs/3, xa_emit_data_bigslots/3, xa_emit_data_quoslots/3, xa_emit_data_symslots/3, xa_emit_data_symstrs/3, xa_emit_data_bigstrs/3, xa_emit_data_strs/3, xa_emit_data_fnclos/3, xa_build_name_set/2, xa_filter_export_names/3, xa_export_names_for/1, xa_export_uniq_p/2, xa_host_export_filter/3, xa_host_export_names_for/1, xa_jit_export_uniq_loop/2, xa_check_jit_export_uniq/1, xa_emit_data_exports_body/3, xa_emit_exports_term_onto/1, xa_emit_exports_btbl_term_onto/1, xa_parse_uint_until/6, xa_skip_digits/3, xa_skip_chunk_pfx/3, xa_parse_lam_btbl_fid/2, xa_emit_data_lam_btbl_loop/3, xa_emit_data_prof_loop/3, xa_emit_data_prof_table/2, xa_air_pool_qwords/2, xa_air_pool_qwords_find/2, xa_air_pool_qwords_copy/3, xa_air_pool_raw_data_loop/4, xa_air_pool_raw_data_aliases/3, xa_air_pool_raw_data/1, xa_build_user_data_opts/3, xa_emit_data_btbl/2, xa_build_user_data/1, xa_build_user_data_pooled/1, xa_build_user_data_shaken/2, xa_peephole_for_mod/2, xa_take_drop/3, xa_par_reset_code/1, xa_par_collect_str_defs/3, xa_par_stream_fn/3, xa_par_add_event_defs/3, xa_par_pack_cacc/4, xa_push_nops/2, xa_par_shift_defs/3, xa_par_unpack_pvec/7, xa_par_merge_intern_map/2, xa_par_push_vec/3, xa_par_preintern_case_key/2, xa_par_preintern_case_keys/2, xa_par_preintern_case_cls/3, xa_par_preintern_head/1, xa_par_preintern_node/3, xa_par_preintern_loop/2, xa_par_preintern_defuns/2, xa_par_merge_chunks_range/18, xa_par_merge_chunks_opts/17, xa_o2_precheck_applies_p/1, xa_air_run_deferred_chk/1, xa_o2_precheck_types_with/2, xa_compile_air_a64_to_jit/3, xa_compile_air_a64_to_jit_sandbox/4, xa_compile_air_x64_to_jit/3, xa_compile_air_x64_to_jit_sandbox/4, xa_jit_host_kind/2, xa_jit_aln_std_roots/2, xa_jit_aln_demand_shake/3, xa_jit_aln_ffi_p/1, xa_jit_aln_scan_insts/4, xa_jit_aln_scan_blks/4, xa_jit_aln_scan_fns/2, xa_jit_aln_qtag/1, xa_jit_aln_qspine/2, xa_jit_aln_qmap_entries/2, xa_jit_aln_qv_ok_p/1, xa_jit_aln_tvec_loop/3, xa_jit_aln_data_ok_p/1, xa_jit_aln_whole_p/2, xa_jit_aln_compile_x64/4, xa_jit_aln_par_min/0, xa_jit_compile/3, xa_jit_compile_demand/4, xa_sbx_push_kids/8, xa_sbx_head_is/2, xa_sbx_arith_head_p/1, xa_sbx_msg_shape/0, xa_sbx_msg_cost/0, xa_sbx_step/7, xa_sbx_depth_loop/5, xa_sbx_check_depth/1, xa_jit_compile_sandbox/4, xa_jit_ext_table/2, xa_jit_x64_emit/6, xa_jit_x64_from_cmod/3, xa_jit_x64_compile/3, xa_jit_aln_fe_mod/1, xa_jit_aln_prep_fast/3, xa_jit_aln_chk_prep/1, xa_jit_aln_canon/5, xa_jit_aln_diag/2, xa_jit_aln_diag_chunk/5, xa_jit_aln_need_union/3, xa_jit_aln_diag_whole_p/3, xa_jit_aln_diag_par/2, xa_jit_aln_chk_unique/1, xa_jit_aln_checked_compile/6, xa_jit_aln_mod_weight/4, xa_jit_aln_overlap_worth_p/2, xa_jit_aln_overlap/6, xa_umac_fw_len/2, xa_umac_fw_bind_one/2, xa_umac_fw_bind_ps/2, xa_umac_fw_pat_lex/2, xa_umac_fmr_out/4, xa_fev_plen_lim/3, xa_fev_plen/2, xa_fev_safe_equal/2, xa_fev_safe_member/3, xa_fev_apply_bi/4, xa_umac_fw_ids_put/2, xa_umac_fw_mgc/3, xa_umac_fw_arg_ok_p/3, xa_umac_fchk_out_l/8]).
+-export([xa_json_esc_str/1, xa_trace_fresh_params/3, xa_trace_param_bnds/3, xa_trace_retcnt_defs/4, xa_trace_retcounts/1, xa_cli_val_flag_p/1, xa_cli_no_typecheck_loop/1, xa_cli_no_typecheck_direct_p/0, xa_cli_no_typecheck_p/0, xa_cli_strict_types_loop/1, xa_cli_strict_types_direct_p/0, xa_cli_strict_types_p/0, xa_cflags_with_tc/3, xa_cflags_tc_core/6, xa_cflags_keep11/2, xa_cmod_no_typecheck_p/1, xa_cmod_strict_types_p/1, xa_mt_opts_mk/6, xa_cmod_mt_opts/1, xa_cmod_target_desc/1, xa_cmod_out_obj_p/1, xa_cmod_lib_mode_p/1, xa_cmod_lib_prefix/1, xa_cmod_minos/1, xa_cmod_sdk_ver/1, xa_mt_opts_with_strict_c_abi/2, xa_mt_opts_mk_cli/7, xa_cmod_strict_c_abi_p/1, xa_cflags_with_mt/2, xa_cmod_acr_preempt_p/1, xa_cmod_with_acr_preempt/1, xa_trace_cache_retcounts/1, xa_trace_retcnt/4, xa_trace_result_names/3, xa_wrap_trace_body/5, xa_maybe_trace_fn/4, xa_obj_sym/3, xa_is_local_fn_p/2, xa_fn_lbl_of/3, xa_clo_lbl_of/3, xa_ctx_alloc_slot/1, xa_ctx_alloc_slots/2, xa_ctx_restore_slot/2, xa_cg_int_into/3, xa_cg_int_fix_into/3, xa_cg_int/2, xa_cg_str_into/3, xa_cg_str/2, xa_cg_sym_lit_into/3, xa_cg_sym_lit/2, xa_init_syms_buf/3, xa_init_bigs_buf/3, xa_init_qenv_lbl/3, xa_init_preintern_qelems/5, xa_init_preintern_qmap/5, xa_init_preintern_qvec/5, xa_init_preintern_qlist/5, xa_init_preintern_qval/5, xa_init_preintern_quotes/6, xa_init_emit_str_buf/4, xa_init_qval_atom_p/1, xa_init_emit_qmap_buf/4, xa_init_emit_qvec_loop_buf/5, xa_init_emit_qvec_buf/4, xa_init_emit_qvec_heap_buf/5, xa_init_emit_qvec_heap_loop_buf/6, xa_init_emit_qlist_cons_buf/5, xa_init_emit_qlist_buf/4, xa_init_emit_qval_dst/5, xa_init_emit_qval_buf/4, xa_init_par_quotes_loop/5, xa_init_par_quote_chunk/1, xa_init_split_wquos/6, xa_init_mk_qtasks/5, xa_init_merge_qchunks/7, xa_init_stream_seq_quotes/5, xa_init_stream_par_quotes/8, xa_init_build_qval/3, xa_init_build_qmap/3, xa_init_build_qvec_loop/4, xa_init_build_qvec/3, xa_init_build_qvec_heap/4, xa_init_build_qvec_heap_loop/5, xa_init_build_qvec0_in/2, xa_qpair_split/2, xa_init_qlist_cons_loop/4, xa_init_build_qlist_spine/3, xa_init_quotes_loop/3, xa_emit_init_topcode/4, xa_emit_data_globs/3, xa_emit_data_bigslots/3, xa_emit_data_quoslots/3, xa_emit_data_symslots/3, xa_emit_data_symstrs/3, xa_emit_data_bigstrs/3, xa_emit_data_strs/3, xa_emit_data_fnclos/3, xa_build_name_set/2, xa_filter_export_names/3, xa_export_names_for/1, xa_export_uniq_p/2, xa_host_export_filter/3, xa_host_export_names_for/1, xa_jit_export_uniq_loop/2, xa_check_jit_export_uniq/1, xa_emit_data_exports_body/3, xa_emit_exports_term_onto/1, xa_emit_exports_btbl_term_onto/1, xa_parse_uint_until/6, xa_skip_digits/3, xa_skip_chunk_pfx/3, xa_parse_lam_btbl_fid/2, xa_emit_data_lam_btbl_loop/3, xa_emit_data_prof_loop/3, xa_emit_data_prof_table/2, xa_air_pool_qwords/2, xa_air_pool_qwords_find/2, xa_air_pool_qwords_copy/3, xa_air_pool_raw_data_loop/4, xa_air_pool_raw_data_aliases/3, xa_air_pool_raw_data/1, xa_build_user_data_opts/3, xa_emit_data_btbl/2, xa_build_user_data/1, xa_build_user_data_pooled/1, xa_build_user_data_shaken/2, xa_peephole_for_mod/2, xa_take_drop/3, xa_par_reset_code/1, xa_par_collect_str_defs/3, xa_par_stream_fn/3, xa_par_add_event_defs/3, xa_par_pack_cacc/4, xa_push_nops/2, xa_par_shift_defs/3, xa_par_unpack_pvec/7, xa_par_merge_intern_map/2, xa_par_push_vec/3, xa_par_preintern_case_key/2, xa_par_preintern_case_keys/2, xa_par_preintern_case_cls/3, xa_par_preintern_node/3, xa_par_preintern_loop/2, xa_par_preintern_defuns/2, xa_par_merge_chunks_range/18, xa_par_merge_chunks_opts/17, xa_o2_precheck_applies_p/1, xa_air_run_deferred_chk/1, xa_o2_precheck_types_with/2, xa_compile_air_a64_to_jit/3, xa_compile_air_a64_to_jit_sandbox/4, xa_compile_air_x64_to_jit/3, xa_compile_air_x64_to_jit_sandbox/4, xa_jit_host_kind/2, xa_jit_aln_std_roots/2, xa_jit_aln_demand_shake/3, xa_jit_aln_ffi_p/1, xa_jit_aln_scan_insts/4, xa_jit_aln_scan_blks/4, xa_jit_aln_scan_fns/2, xa_jit_aln_qtag/1, xa_jit_aln_qspine/2, xa_jit_aln_qmap_entries/2, xa_jit_aln_qv_ok_p/1, xa_jit_aln_tvec_loop/3, xa_jit_aln_data_ok_p/1, xa_jit_aln_whole_p/2, xa_jit_aln_compile_x64/4, xa_jit_aln_par_min/0, xa_jit_compile/3, xa_jit_compile_demand/4, xa_sbx_push_kids/8, xa_sbx_head_is/2, xa_sbx_arith_head_p/1, xa_sbx_msg_shape/0, xa_sbx_msg_cost/0, xa_sbx_step/7, xa_sbx_depth_loop/5, xa_sbx_check_depth/1, xa_jit_compile_sandbox/4, xa_jit_ext_table/2, xa_jit_x64_emit/6, xa_jit_x64_from_cmod/3, xa_jit_x64_compile/3, xa_jit_aln_fe_mod/1, xa_jit_aln_prep_fast/3, xa_jit_aln_chk_prep/1, xa_jit_aln_canon/5, xa_jit_aln_diag/2, xa_jit_aln_diag_chunk/5, xa_jit_aln_need_union/3, xa_jit_aln_diag_whole_p/3, xa_jit_aln_diag_par/2, xa_jit_aln_chk_unique/1, xa_jit_aln_checked_compile/6, xa_jit_aln_mod_weight/4, xa_jit_aln_overlap_worth_p/2, xa_jit_aln_overlap/6, xa_umac_fw_len/2, xa_umac_fw_bind_one/2, xa_umac_fw_bind_ps/2, xa_umac_fw_pat_lex/2, xa_umac_fmr_out/4, xa_fev_plen_lim/3, xa_fev_plen/2, xa_fev_safe_equal/2, xa_fev_safe_member/3, xa_fev_apply_bi/4, xa_umac_fw_ids_put/2, xa_umac_fw_mgc/3, xa_umac_fw_arg_ok_p/3, xa_umac_fchk_out_l/8, xa_umac_cmap_syms/2, xa_umac_syms_in_next/5]).
 -export_type([xa_comp_str_list/0, xa_comp_str_pair/0, xa_comp_u64_map/0, xa_comp_alist/2, xa_comp_str_alist/1, xa_comp_fx_alist/1, xa_comp_pred/1]).
 
 %% List of strings used across compiler-driver symbol, export, and path tables.
@@ -2020,6 +2020,78 @@ xa_par_pack_str_word(S, Lo, Hi, Shift, Acc) ->
             )
     end.
 
+%% Count total packed `i64-vec` words in reversed code accumulator `cacc` with zero allocations.
+% local
+% -spec xa_par_count_cacc(any(), integer()) -> integer().
+xa_par_count_cacc(Cacc, Acc) ->
+    case (Cacc =:= nil orelse Cacc =:= []) of
+        true -> Acc;
+        false ->
+            El = al_car(Cacc),
+            xa_par_count_cacc(
+                al_cdr(Cacc),
+                al_wrap((Acc + case is_list(El) of
+                    true -> al_wrap(al_div(al_wrap((al_len(El) + 5)), 6));
+                    false -> 1
+                end))
+            )
+    end.
+
+%% Fill `!i64-vec` `out` in reverse from `dst` downward for string bytes `[0, pos)` of `s`, then resume `xa-par-fill-cacc`.
+% local
+% !unique: Out: !i64-vec
+% -spec xa_par_fill_str(any(), integer(), any(), integer(), integer(), list(integer()), any()) -> any().
+xa_par_fill_str(S, Pos, Cacc, RevIdx, Dst, Out, RelsFwd) ->
+    case (Pos =< 0) of
+        true -> xa_par_fill_cacc(Cacc, RevIdx, Dst, Out, RelsFwd);
+        false ->
+            K = case (Pos >= 6) of
+                true -> 6;
+                false -> Pos
+            end,
+            Lo = al_wrap((Pos - K)),
+            W = xa_par_pack_str_word(S, Lo, Pos, 0, al_wrap((K bsl 56))),
+            xa_par_fill_str(
+                S,
+                Lo,
+                Cacc,
+                al_wrap((RevIdx + 1)),
+                al_wrap((Dst - 1)),
+                i64_vec_set(Out, Dst, W),
+                RelsFwd
+            )
+    end.
+
+%% Fill `!i64-vec` `out` in place from `dst` downward while collecting indexed relocations in `rels-fwd`.
+% local
+% !unique: Out: !i64-vec
+% -spec xa_par_fill_cacc(any(), integer(), integer(), list(integer()), any()) -> any().
+xa_par_fill_cacc(Cacc, RevIdx, Dst, Out, RelsFwd) ->
+    case (Cacc =:= nil orelse Cacc =:= []) of
+        true -> [RevIdx, Out, RelsFwd];
+        false ->
+            El = al_car(Cacc),
+            case (is_list(El) andalso El =/= []) of
+                true -> xa_par_fill_cacc(
+                    al_cdr(Cacc),
+                    al_wrap((RevIdx + 1)),
+                    al_wrap((Dst - 1)),
+                    Out,
+                    al_cons(al_cons(RevIdx, El), RelsFwd)
+                );
+                false -> case is_list(El) of
+                    true -> xa_par_fill_str(El, al_len(El), al_cdr(Cacc), RevIdx, Dst, Out, RelsFwd);
+                    false -> xa_par_fill_cacc(
+                        al_cdr(Cacc),
+                        al_wrap((RevIdx + 1)),
+                        al_wrap((Dst - 1)),
+                        i64_vec_set(Out, Dst, El),
+                        RelsFwd
+                    )
+                end
+            end
+    end.
+
 %% Split a raw byte-string chunk in reverse code accumulator `cacc` into 1..6 byte packed fixnum chunks for `i64-vec`.
 % local
 xa_par_pack_str(S, Pos, Cacc, RevIdx, PkFwd, RelsFwd) ->
@@ -2037,10 +2109,17 @@ xa_par_pack_str(S, Pos, Cacc, RevIdx, PkFwd, RelsFwd) ->
 
 %% Pack a chunk's mixed byte-word/relocation accumulator into a compact `i64-vec` plus an indexed relocation list for fast worker transfer.
 xa_par_pack_cacc(Cacc, RevIdx, PkFwd, RelsFwd) ->
-    case (Cacc =:= nil orelse Cacc =:= []) of
-        true -> [RevIdx, al_vec(PkFwd), RelsFwd];
-        false ->
-            El = al_car(Cacc),
+    case ((RevIdx =:= 0) andalso
+        (PkFwd =:= nil orelse PkFwd =:= []) andalso
+        (RelsFwd =:= nil orelse RelsFwd =:= [])) of
+        true -> Total = xa_par_count_cacc(Cacc, 0),
+        case (Total =:= 0) of
+            true -> [0, al_vec(lists:duplicate(0, 0)), nil];
+            false -> xa_par_fill_cacc(Cacc, 0, al_wrap((Total - 1)), al_vec(lists:duplicate(Total, 0)), nil)
+        end;
+        false -> case (Cacc =:= nil orelse Cacc =:= []) of
+            true -> [RevIdx, al_vec(PkFwd), RelsFwd];
+            false -> El = al_car(Cacc),
             case (is_list(El) andalso El =/= []) of
                 true -> xa_par_pack_cacc(
                     al_cdr(Cacc),
@@ -2053,6 +2132,7 @@ xa_par_pack_cacc(Cacc, RevIdx, PkFwd, RelsFwd) ->
                     false -> xa_par_pack_cacc(al_cdr(Cacc), al_wrap((RevIdx + 1)), al_cons(El, PkFwd), RelsFwd)
                 end
             end
+        end
     end.
 
 %% Prepend `n` single-byte `nop` (0x90) instructions to 16-byte-align a parallel code chunk.
@@ -2171,61 +2251,123 @@ xa_par_preintern_case_cls(Cls, Mod, Stk) ->
             end
     end.
 
-%% Classify a pair head for pre-interning: 1 for `quote`, 2 for `case`, else 0 (symbols are interned lowercased,
-%% so comparing the head symbol with `eq` matches the downcased-name test without building strings).
-xa_par_preintern_head(Hd) ->
-    case (Hd =:= quote) of
-        true -> 1;
-        false -> case (Hd =:= 'case') of
-            true -> 2;
-            false -> 0
-        end
-    end.
-
-%% Pre-intern one node; descend into its left child without consing it onto the traversal stack.
+%% Pre-intern one node directly along list spines, skipping symbol/fixnum heads with zero stack consing while
+%% preserving exact left-to-right literal intern order.
 xa_par_preintern_node(Cur, Rem, Mod) ->
-    case is_list(Cur) of
-        true -> xa_par_preintern_loop(Rem, al_cdr(xa_cmod_intern_str(Cur, Mod)));
-        false -> case is_number(Cur) of
-            true -> case al_truthy(xa_fixnum_fits(Cur)) of
-                true -> xa_par_preintern_loop(Rem, Mod);
-                false -> xa_par_preintern_loop(Rem, al_cdr(xa_cmod_intern_big(al_str(Cur), Mod)))
+    case (is_list(Cur) andalso Cur =/= []) of
+        true -> Hd = al_car(Cur),
+        Tl = al_cdr(Cur),
+        case (Hd =:= quote) of
+            true -> M1 = case (is_list(Tl) andalso Tl =/= []) of
+                true ->
+                    Qv = al_car(Tl),
+                    case is_list(Qv) of
+                        true -> al_cdr(xa_cmod_intern_str(Qv, Mod));
+                        false -> case is_number(Qv) of
+                            true -> case al_truthy(xa_fixnum_fits(Qv)) of
+                                true -> Mod;
+                                false -> al_cdr(xa_cmod_intern_big(al_str(Qv), Mod))
+                            end;
+                            false -> case (is_atom(Qv) andalso (not (Qv =:= nil orelse Qv =:= [])) andalso (not (Qv =:= true))) of
+                                true -> al_cdr(xa_cmod_intern_sym(al_str(Qv), Mod));
+                                false -> Mod
+                            end
+                        end
+                    end;
+                false -> Mod
+            end,
+            case (Rem =:= nil orelse Rem =:= []) of
+                true -> M1;
+                false -> xa_par_preintern_node(al_car(Rem), al_cdr(Rem), M1)
             end;
-            false -> case (is_list(Cur) andalso Cur =/= []) of
-                true -> Hd = al_car(Cur),
-                Tl = al_cdr(Cur),
-                Name = xa_par_preintern_head(Hd),
-                case (Name =:= 1) of
-                    true -> xa_par_preintern_loop(
-                        Rem,
-                        case (is_list(Tl) andalso Tl =/= []) of
-                            true ->
-                                Qv = al_car(Tl),
-                                case is_list(Qv) of
-                                    true -> al_cdr(xa_cmod_intern_str(Qv, Mod));
-                                    false -> case is_number(Qv) of
-                                        true -> case al_truthy(xa_fixnum_fits(Qv)) of
-                                            true -> Mod;
-                                            false -> al_cdr(xa_cmod_intern_big(al_str(Qv), Mod))
-                                        end;
-                                        false -> case (is_atom(Qv) andalso (not (Qv =:= nil orelse Qv =:= [])) andalso (not (Qv =:= true))) of
-                                            true -> al_cdr(xa_cmod_intern_sym(al_str(Qv), Mod));
-                                            false -> Mod
-                                        end
+            false -> case ((Hd =:= 'case') andalso (is_list(Tl) andalso Tl =/= [])) of
+                true -> Pr = xa_par_preintern_case_cls(al_cdr(Tl), Mod, al_cons(al_car(Tl), Rem)),
+                xa_par_preintern_loop(al_cdr(Pr), al_car(Pr));
+                false -> case (is_list(Hd) andalso Hd =/= []) of
+                    true -> xa_par_preintern_node(
+                        Hd,
+                        case (Tl =:= nil orelse Tl =:= []) of
+                            true -> Rem;
+                            false -> al_cons(Tl, Rem)
+                        end,
+                        Mod
+                    );
+                    false -> case (is_atom(Hd) orelse (Hd =:= nil orelse Hd =:= [])) of
+                        true -> case (not (Tl =:= nil orelse Tl =:= [])) of
+                            true -> xa_par_preintern_node(Tl, Rem, Mod);
+                            false -> case (Rem =:= nil orelse Rem =:= []) of
+                                true -> Mod;
+                                false -> xa_par_preintern_node(al_car(Rem), al_cdr(Rem), Mod)
+                            end
+                        end;
+                        false -> case is_list(Hd) of
+                            true -> M1_1 = al_cdr(xa_cmod_intern_str(Hd, Mod)),
+                            case (not (Tl =:= nil orelse Tl =:= [])) of
+                                true -> xa_par_preintern_node(Tl, Rem, M1_1);
+                                false -> case (Rem =:= nil orelse Rem =:= []) of
+                                    true -> M1_1;
+                                    false -> xa_par_preintern_node(al_car(Rem), al_cdr(Rem), M1_1)
+                                end
+                            end;
+                            false -> case is_number(Hd) of
+                                true -> M1_2 = case al_truthy(xa_fixnum_fits(Hd)) of
+                                    true -> Mod;
+                                    false -> al_cdr(xa_cmod_intern_big(al_str(Hd), Mod))
+                                end,
+                                case (not (Tl =:= nil orelse Tl =:= [])) of
+                                    true -> xa_par_preintern_node(Tl, Rem, M1_2);
+                                    false -> case (Rem =:= nil orelse Rem =:= []) of
+                                        true -> M1_2;
+                                        false -> xa_par_preintern_node(al_car(Rem), al_cdr(Rem), M1_2)
                                     end
                                 end;
-                            false -> Mod
+                                false -> case (is_tuple(Hd) andalso element(1, Hd) =:= al_vec) of
+                                    true -> xa_par_preintern_loop(
+                                        xa_par_push_vec(
+                                            Hd,
+                                            (al_len(Hd) - 1),
+                                            case (Tl =:= nil orelse Tl =:= []) of
+                                                true -> Rem;
+                                                false -> al_cons(Tl, Rem)
+                                            end
+                                        ),
+                                        Mod
+                                    );
+                                    false -> case (not (Tl =:= nil orelse Tl =:= [])) of
+                                        true -> xa_par_preintern_node(Tl, Rem, Mod);
+                                        false -> case (Rem =:= nil orelse Rem =:= []) of
+                                            true -> Mod;
+                                            false -> xa_par_preintern_node(al_car(Rem), al_cdr(Rem), Mod)
+                                        end
+                                    end
+                                end
+                            end
                         end
-                    );
-                    false -> case ((Name =:= 2) andalso (is_list(Tl) andalso Tl =/= [])) of
-                        true -> Pr = xa_par_preintern_case_cls(al_cdr(Tl), Mod, al_cons(al_car(Tl), Rem)),
-                        xa_par_preintern_loop(al_cdr(Pr), al_car(Pr));
-                        false -> xa_par_preintern_node(Hd, al_cons(Tl, Rem), Mod)
                     end
+                end
+            end
+        end;
+        false -> case is_list(Cur) of
+            true -> M1_3 = al_cdr(xa_cmod_intern_str(Cur, Mod)),
+            case (Rem =:= nil orelse Rem =:= []) of
+                true -> M1_3;
+                false -> xa_par_preintern_node(al_car(Rem), al_cdr(Rem), M1_3)
+            end;
+            false -> case is_number(Cur) of
+                true -> M1_4 = case al_truthy(xa_fixnum_fits(Cur)) of
+                    true -> Mod;
+                    false -> al_cdr(xa_cmod_intern_big(al_str(Cur), Mod))
+                end,
+                case (Rem =:= nil orelse Rem =:= []) of
+                    true -> M1_4;
+                    false -> xa_par_preintern_node(al_car(Rem), al_cdr(Rem), M1_4)
                 end;
                 false -> case (is_tuple(Cur) andalso element(1, Cur) =:= al_vec) of
                     true -> xa_par_preintern_loop(xa_par_push_vec(Cur, (al_len(Cur) - 1), Rem), Mod);
-                    false -> xa_par_preintern_loop(Rem, Mod)
+                    false -> case (Rem =:= nil orelse Rem =:= []) of
+                        true -> Mod;
+                        false -> xa_par_preintern_node(al_car(Rem), al_cdr(Rem), Mod)
+                    end
                 end
             end
         end
@@ -4713,6 +4855,169 @@ xa_umac_fchk_out_l(Stk, Args, Mid, Am, Hn, Ctx, Gm, Bud) ->
                 end
             end
         end
+    end.
+
+%% Build symbol-keyed `!map` `csym` from candidate map key list `ks` (lowercase symbol -> lowercase name string).
+% !unique: Acc: !map, -> !map
+% -spec xa_umac_cmap_syms(any(), map()) -> map().
+xa_umac_cmap_syms(Ks, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Acc;
+        false -> xa_umac_cmap_syms(al_cdr(Ks), al_put(Acc, al_sym(al_car(Ks)), al_car(Ks)))
+    end.
+
+%% Direct-spine candidate symbol collector caching lowercase non-candidate symbols as `0` in `!map` `csym`.
+% local
+% !unique: Csym: !map
+% -spec xa_umac_syms_in_walk(any(), any(), any(), any(), any(), map(), any()) -> any().
+xa_umac_syms_in_walk(Forms, Cmap, Dups, X, Stk, Csym, Out) ->
+    case (is_list(X) andalso X =/= []) of
+        true -> Hd = al_car(X),
+        Tl = al_cdr(X),
+        case (is_list(Hd) andalso Hd =/= []) of
+            true -> xa_umac_syms_in_walk(
+                Forms,
+                Cmap,
+                Dups,
+                Hd,
+                case (Tl =:= nil orelse Tl =:= []) of
+                    true -> Stk;
+                    false -> al_cons(Tl, Stk)
+                end,
+                Csym,
+                Out
+            );
+            false -> case (is_atom(Hd) andalso (not (Hd =:= nil orelse Hd =:= []))) of
+                true -> R0 = maps:get(Hd, Csym, nil),
+                case (R0 =:= 0) of
+                    true -> case (not (Tl =:= nil orelse Tl =:= [])) of
+                        true -> xa_umac_syms_in_walk(Forms, Cmap, Dups, Tl, Stk, Csym, Out);
+                        false -> case (is_list(Stk) andalso Stk =/= []) of
+                            true -> xa_umac_syms_in_walk(Forms, Cmap, Dups, al_car(Stk), al_cdr(Stk), Csym, Out);
+                            false -> xa_umac_syms_in_next(Forms, Cmap, Dups, Csym, Out)
+                        end
+                    end;
+                    false -> case (not (R0 =:= nil orelse R0 =:= [])) of
+                        true -> O1 = al_cons(R0, Out),
+                        case (not (Tl =:= nil orelse Tl =:= [])) of
+                            true -> xa_umac_syms_in_walk(Forms, Cmap, Dups, Tl, Stk, Csym, O1);
+                            false -> case (is_list(Stk) andalso Stk =/= []) of
+                                true -> xa_umac_syms_in_walk(Forms, Cmap, Dups, al_car(Stk), al_cdr(Stk), Csym, O1);
+                                false -> xa_umac_syms_in_next(Forms, Cmap, Dups, Csym, O1)
+                            end
+                        end;
+                        false -> S = al_str(Hd),
+                        Up = xa_str_has_upper_p(S, 0, al_len(S)),
+                        Low = case al_truthy(Up) of
+                            true -> string:lowercase(S);
+                            false -> S
+                        end,
+                        Hit = case al_truthy(Up) of
+                            true -> xa_sb_has_p(Low, Cmap);
+                            false -> nil
+                        end,
+                        O1_1 = case al_truthy(Hit) of
+                            true -> al_cons(Low, Out);
+                            false -> Out
+                        end,
+                        C1 = al_put(Csym, Hd, case al_truthy(Hit) of
+    true -> Low;
+    false -> 0
+end),
+                        case (not (Tl =:= nil orelse Tl =:= [])) of
+                            true -> xa_umac_syms_in_walk(Forms, Cmap, Dups, Tl, Stk, C1, O1_1);
+                            false -> case (is_list(Stk) andalso Stk =/= []) of
+                                true -> xa_umac_syms_in_walk(Forms, Cmap, Dups, al_car(Stk), al_cdr(Stk), C1, O1_1);
+                                false -> xa_umac_syms_in_next(Forms, Cmap, Dups, C1, O1_1)
+                            end
+                        end
+                    end
+                end;
+                false -> case (is_tuple(Hd) andalso element(1, Hd) =:= al_vec) of
+                    true -> xa_umac_syms_in_walk(
+                        Forms,
+                        Cmap,
+                        Dups,
+                        case (Tl =:= nil orelse Tl =:= []) of
+                            true -> nil;
+                            false -> Tl
+                        end,
+                        xa_umac_push_vec(Hd, 0, al_len(Hd), Stk),
+                        Csym,
+                        Out
+                    );
+                    false -> case (not (Tl =:= nil orelse Tl =:= [])) of
+                        true -> xa_umac_syms_in_walk(Forms, Cmap, Dups, Tl, Stk, Csym, Out);
+                        false -> case (is_list(Stk) andalso Stk =/= []) of
+                            true -> xa_umac_syms_in_walk(Forms, Cmap, Dups, al_car(Stk), al_cdr(Stk), Csym, Out);
+                            false -> xa_umac_syms_in_next(Forms, Cmap, Dups, Csym, Out)
+                        end
+                    end
+                end
+            end
+        end;
+        false -> case (is_atom(X) andalso (not (X =:= nil orelse X =:= []))) of
+            true -> R0_1 = maps:get(X, Csym, nil),
+            case (R0_1 =:= 0) of
+                true -> case (is_list(Stk) andalso Stk =/= []) of
+                    true -> xa_umac_syms_in_walk(Forms, Cmap, Dups, al_car(Stk), al_cdr(Stk), Csym, Out);
+                    false -> xa_umac_syms_in_next(Forms, Cmap, Dups, Csym, Out)
+                end;
+                false -> case (not (R0_1 =:= nil orelse R0_1 =:= [])) of
+                    true -> case (is_list(Stk) andalso Stk =/= []) of
+                        true -> xa_umac_syms_in_walk(Forms, Cmap, Dups, al_car(Stk), al_cdr(Stk), Csym, al_cons(R0_1, Out));
+                        false -> xa_umac_syms_in_next(Forms, Cmap, Dups, Csym, al_cons(R0_1, Out))
+                    end;
+                    false -> S_1 = al_str(X),
+                    Up_1 = xa_str_has_upper_p(S_1, 0, al_len(S_1)),
+                    Low_1 = case al_truthy(Up_1) of
+                        true -> string:lowercase(S_1);
+                        false -> S_1
+                    end,
+                    Hit_1 = case al_truthy(Up_1) of
+                        true -> xa_sb_has_p(Low_1, Cmap);
+                        false -> nil
+                    end,
+                    O1_2 = case al_truthy(Hit_1) of
+                        true -> al_cons(Low_1, Out);
+                        false -> Out
+                    end,
+                    C1_1 = al_put(Csym, X, case al_truthy(Hit_1) of
+    true -> Low_1;
+    false -> 0
+end),
+                    case (is_list(Stk) andalso Stk =/= []) of
+                        true -> xa_umac_syms_in_walk(Forms, Cmap, Dups, al_car(Stk), al_cdr(Stk), C1_1, O1_2);
+                        false -> xa_umac_syms_in_next(Forms, Cmap, Dups, C1_1, O1_2)
+                    end
+                end
+            end;
+            false -> case (is_tuple(X) andalso element(1, X) =:= al_vec) of
+                true -> S1 = xa_umac_push_vec(X, 0, al_len(X), Stk),
+                case (is_list(S1) andalso S1 =/= []) of
+                    true -> xa_umac_syms_in_walk(Forms, Cmap, Dups, al_car(S1), al_cdr(S1), Csym, Out);
+                    false -> xa_umac_syms_in_next(Forms, Cmap, Dups, Csym, Out)
+                end;
+                false -> case (is_list(Stk) andalso Stk =/= []) of
+                    true -> xa_umac_syms_in_walk(Forms, Cmap, Dups, al_car(Stk), al_cdr(Stk), Csym, Out);
+                    false -> xa_umac_syms_in_next(Forms, Cmap, Dups, Csym, Out)
+                end
+            end
+        end
+    end.
+
+%% Advance fused non-candidate symbol scan to the next non-prunable top-level form.
+% !unique: Csym: !map
+% -spec xa_umac_syms_in_next(any(), any(), any(), map(), any()) -> any().
+xa_umac_syms_in_next(Forms, Cmap, Dups, Csym, Out) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> Out;
+        false ->
+            F = al_car(Forms),
+            case al_truthy(xa_umac_is_prunable_cand_p(F, Cmap, Dups)) of
+                true -> xa_umac_syms_in_next(al_cdr(Forms), Cmap, Dups, Csym, Out);
+                false -> xa_umac_syms_in_walk(al_cdr(Forms), Cmap, Dups, F, nil, Csym, Out)
+            end
     end.
 
 %% Alien semantics helpers

@@ -1,6 +1,8 @@
-// [Alien pure view (ts) | 146 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 147 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
+function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
@@ -8,16 +10,14 @@ const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // o
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -39,7 +39,8 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -405,15 +406,37 @@ export function xaGtypJoin2Strict(t1: unknown, t2: unknown, dyn: unknown, strict
   return xaGtypJoinTopKeepNeg(t1, t2, xaGtypJoinEval(t1, t2, null, dyn, 0n, strictP));
 }
 
-/** Rebinds a local and replaces its variant/alias facts while advancing the binding version. */
+/**
+ * Rebinds a local and replaces its variant/alias facts while advancing the binding version; a fresh (non-shadowing)
+ * name skips the metadata updates, but a shadowing rebind always advances the version so stale aliases stay dead.
+ */
 export function xaGtypEnvRebind(vn: unknown, tp: unknown, alias: unknown, env: unknown): unknown {
-  const tm = xaAvlPut(vn, tp, head(env));
+  const tm0 = head(env);
+  const shd = ((!(tm0 === null)) ? xaSbHasP(vn, tm0) : null);
+  const tm = xaAvlPut(vn, tp, tm0);
   const vt0 = tail(env);
-  const vkey = (" ?ver:" + vn);
-  const ver = xaSbGetVal(vkey, vt0);
-  const nver = ((al_truthy(ver) || al_truthy(xaSbHasP(vkey, vt0))) ? (ver + 1n) : 1n);
-  const vt1 = xaAvlPut(vn, null, vt0);
-  return cons(tm, mapPut(mapPut(mapPut(vt1, (" ?al:" + vn), alias), (" ?le:" + vn), null), vkey, nver));
+  const vempty = (al_bool((vt0 === null)) || al_bool((al_len(vt0) === 0n)));
+  if ((!al_truthy(shd))) {
+    return cons(
+      tm,
+      ((!(alias === null)) ? xaAvlPut((" ?al:" + vn), alias, vt0) : ((vt0 === null) ? new Map() : vt0))
+    );
+  } else if (al_truthy(vempty)) {
+    return cons(
+      tm,
+      mapPut(((alias === null) ? new Map() : xaAvlPut((" ?al:" + vn), alias, new Map())), (" ?ver:" + vn), 1n)
+    );
+  } else {
+    const vkey = (" ?ver:" + vn);
+    const ver = xaSbGetVal(vkey, vt0);
+    const nver = ((al_truthy(ver) || al_truthy(xaSbHasP(vkey, vt0))) ? (ver + 1n) : 1n);
+    const vt1 = (al_truthy(xaSbHasP(vn, vt0)) ? mapPut(vt0, vn, null) : vt0);
+    const akey = (" ?al:" + vn);
+    const vt2 = (((!(alias === null)) || al_truthy(xaSbHasP(akey, vt1))) ? mapPut(vt1, akey, alias) : vt1);
+    const lkey = (" ?le:" + vn);
+    const vt3 = (al_truthy(xaSbHasP(lkey, vt2)) ? mapPut(vt2, lkey, null) : vt2);
+    return cons(tm, mapPut(vt3, vkey, nver));
+  }
 }
 
 /** Updates a variable's generic type and invalidates variant facts or aliases from its old binding. */
@@ -430,8 +453,13 @@ export function xaGtypEnvPutAlias(vn: unknown, tp: unknown, rhs: unknown, evalen
         if (((!(al_equal(rnm, vn))) &&
           (xaSbHasP(rnm, mset) === null) &&
           al_truthy(xaSbHasP(rnm, head(evalenv))))) {
-          const evh = xaSbGet((" ?ver:" + rnm), tail(evalenv));
-          return cons(rnm, ((evh === null) ? 0n : tail(evh)));
+          const vt = tail(evalenv);
+          if (((vt === null) || (al_len(vt) === 0n))) {
+            return cons(rnm, 0n);
+          } else {
+            const evh = xaSbGet((" ?ver:" + rnm), vt);
+            return cons(rnm, ((evh === null) ? 0n : tail(evh)));
+          }
         } else {
           return null;
         }
@@ -461,10 +489,23 @@ export function xaGtypRefineAliasChain(cur: unknown, rt: unknown, vfields: unkno
   }
 }
 
+/** In-place `!map` fast builder for initial function parameter environments when `env` starts empty. */
+// local
+/** @unique tm: !map, -> !map */
+function xaGtypEnvBindParamsU(params: unknown, ptypes: unknown, tm: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
+  if ((params === null)) {
+    return tm;
+  } else {
+    return xaGtypEnvBindParamsU(tail(params), ((ptypes === null) ? null : tail(ptypes)), mapPut(tm, al_str(head(params)), ((ptypes === null) ? null : head(ptypes))));
+  }
+}
+
 /** Binds formal parameters to their instantiated generic types in the local generic type environment. */
 export function xaGtypEnvBindParams(params: unknown, ptypes: unknown, env: unknown): unknown {
   if ((params === null)) {
     return env;
+  } else if (((head(env) === null) && (tail(env) === null))) {
+    return cons(xaGtypEnvBindParamsU(params, ptypes, new Map()), new Map());
   } else {
     const tp = ((ptypes === null) ? null : head(ptypes));
     const rp = ((ptypes === null) ? null : tail(ptypes));

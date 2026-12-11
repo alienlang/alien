@@ -196,11 +196,13 @@
     (t (equal tfn fname))))
 
 ;; Bounds-safe list indexing helper for reading optional trailing slots of versioned metadata tuples.
-(def xa-nth-safe (n xs)
+(def xa-nth-safe ((n i64) xs)
   (cond
-    ((null (pairp xs)) nil)
-    ((equal n 0) (car xs))
-    (t (xa-nth-safe (- n 1) (cdr xs)))))
+    ((not (pairp xs)) nil)
+    ((fx= n 0) (car xs))
+    ((not (pairp (cdr xs))) nil)
+    ((fx= n 1) (car (cdr xs)))
+    (t (xa-nth-safe (fx- n 2) (cdr (cdr xs))))))
 
 ;; Rejects incompatible `--strict-types` and `--no-typecheck` flags when both `cflags` slots 6 and 8 are set.
 (def xa-check-strict-notc-conflict (mod)

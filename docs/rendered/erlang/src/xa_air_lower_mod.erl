@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 238 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 235 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_l_cmod_in_str_list_p/2, xa_air_l_cmod_tag_sym_name/1, xa_air_l_cmod_body_expr/1, xa_air_l_parse_uint_loop/4, xa_air_l_parse_uint/1, xa_air_l_strip_opt_pfx/1, xa_air_l_vn_pfx_p/2, xa_air_l_vn_mk/2, xa_air_l_vn_spec/1, xa_air_l_gk_tvec_p/1, xa_air_l_cmod_prim_guard_expr/2, xa_air_l_cmod_struct_guard_nonopt/3, xa_air_l_ty_or_p/1, xa_air_l_ty_opt_p/1, xa_air_l_ty_opt_inner/1, xa_air_l_ty_flatten_loop/3, xa_air_l_ty_flatten/1, xa_air_l_cmod_member_guard_expr/3, xa_air_l_cmod_or_guard_loop/4, xa_air_l_cmod_str_guard_expr/3, xa_air_l_cmod_struct_guard_expr/3, xa_air_l_cmod_wrap_ret_guard/3, xa_air_l_cmod_has_struct_param_p/2, xa_air_l_cmod_rev_param_types/4, xa_air_l_cmod_wrap_param_guards_rev/4, xa_air_l_cmod_guard_reserved_names/0, xa_air_l_cmod_any_reserved_param_p/1, xa_air_l_cmod_guard_fresh_params/3, xa_air_l_cmod_raw_i64_ref_p/3, xa_air_l_cmod_raw_i64_ctor_p/4, xa_air_l_cmod_type_sym_name/2, xa_air_l_cmod_guard_kind_str/1, xa_air_l_cmod_collect_params/5, xa_air_l_cmod_caps_mask/2, xa_air_l_cmod_struct_ret_guard_nonopt/2, xa_air_l_cmod_member_ret_guard/2, xa_air_l_cmod_or_ret_guard_loop/3, xa_air_l_cmod_struct_ret_guard/2, xa_air_l_cmod_guard_ret_type/3, xa_air_l_cmod_build_def/6, xa_air_l_cmod_fbip_slot/3, xa_air_l_cmod_uniq_params/3, xa_air_l_cmod_uniq_params_loop/3, xa_air_l_cmod_param_descs/4, xa_air_l_cmod_raw_struct_params/4, xa_air_l_cmod_scan_defs_loop/8, xa_air_l_cmod_parse_plist/4, xa_air_l_cmod_parse_opts/1, xa_air_l_cw_list_k_p/1, xa_air_l_cw_num_k_p/1, xa_air_l_cw_st_p/1, xa_air_l_cw_opt_p/1, xa_air_l_cw_st_plain_len/1, xa_air_l_cw_st_base/1, xa_air_l_cw_desc_kind_nonopt/1, xa_air_l_cw_desc_kind/1, xa_air_l_cw_st_sat_p/2, xa_air_l_cw_st_join/2, xa_air_l_cw_vec_k_p/1, xa_air_l_cw_mv_p/1, xa_air_l_cw_k1/1, xa_air_l_cw_nonnil/1, xa_air_l_cw_join_slots/3, xa_air_l_cw_wrap_opt/1, xa_air_l_cw_join_nonopt/2, xa_air_l_cw_join/2, xa_air_l_cw_sat_p/2, xa_air_l_cw_datum_kind/1, xa_air_l_cw_fact_kind/1, xa_air_l_cw_bi_kind/3, xa_air_l_cw_raw_ctor_kind/3, xa_air_l_cw_vec_lit_kind/2, xa_air_l_cw_ret_kind/2, xa_air_l_cw_ret_desc_kind/1, xa_air_l_cw_all_symlit_p/1, xa_air_l_cw_ret_kind_rk/2, xa_air_l_cw_ctx_set/3, xa_air_l_cw_ctx_set_logged/4, xa_air_l_cw_escape/2, xa_air_l_cw_note_call/2, xa_air_l_cw_note_call_rk/3, xa_air_l_cw_bind/4, xa_air_l_cw_bind_all/4, xa_air_l_cw_bind_unknown/3, xa_air_l_cw_bind_mv/4, xa_air_l_cw_forget/2, xa_air_l_cw_sym_kind/3, xa_air_l_cw_push_args/3, xa_air_l_cw_push_seq/3, xa_air_l_cw_push_seq_rev/4, xa_air_l_cw_take/3, xa_air_l_cw_drop/2, xa_air_l_cw_pop_join/3, xa_air_l_cw_bi_head/3, xa_air_l_cw_narrow/3, xa_air_l_cw_refine_atom/3, xa_air_l_cw_refine_and/3, xa_air_l_cw_refine/3, xa_air_l_cw_and_scopes/4, xa_air_l_cw_push_scoped_rev/3, xa_air_l_cw_push_or_rev/4, xa_air_l_cw_cond_has_def/3, xa_air_l_cw_push_cond_rev/4, xa_air_l_cw_push_case_rev/3, xa_air_l_cw_case_has_def/1, xa_air_l_cw_let_pairs/2, xa_air_l_cw_pair_col/3, xa_air_l_cw_lets_step/6, xa_air_l_cw_thread/5, xa_air_l_cw_ev_call/7, xa_air_l_cw_special_c0_p/1, xa_air_l_cw_plen/2, xa_air_l_cw_ev_list/5, xa_air_l_cw_ev_form/6, xa_air_l_cw_ev/5, xa_air_l_cw_and_proofs/4, xa_air_l_cw_record/3, xa_air_l_cw_k1_all/2, xa_air_l_cw_bi_dep_p/1, xa_air_l_cw_bi_memo/2, xa_air_l_cw_run/3, xa_air_l_cw_param_env/4, xa_air_l_cw_mark_names/2, xa_air_l_cw_walk_def_sq/3, xa_air_l_cw_scan_defs/4, xa_air_l_cw_setq_sets/2, xa_air_l_cw_strip_defs/2, xa_air_l_cw_infer_defs/4, xa_air_l_cw_bot_kinds/2, xa_air_l_cw_tself_seq/3, xa_air_l_cw_tself_all/2, xa_air_l_cw_tself_cond/3, xa_air_l_cw_tself_case/3, xa_air_l_cw_tself_loop/2, xa_air_l_cw_tself_binds/2, xa_air_l_cw_tself_seq_all/3, xa_air_l_cw_tail_self_p/2, xa_air_l_cw_drop_name/3, xa_air_l_cw_enqueue/3, xa_air_l_cw_fix/6, xa_air_l_cw_replay/2, xa_air_l_cw_scan_logged/6, xa_air_l_cw_none_kinds/2, xa_air_l_cw_hook_name_p/1, xa_air_l_cw_guards/1, xa_air_l_cw_guards_loop/3, xa_air_l_cw_cands/5, xa_air_l_cw_export_set/2, xa_air_l_cw_init_proofs/3, xa_air_l_cw_trues/2, xa_air_l_cw_kind_fact/1, xa_air_l_cw_rewrite_params/6, xa_air_l_cw_st_drops/3, xa_air_l_cw_opt_refine_kind/1, xa_air_l_cw_dropped_kst/4, xa_air_l_cw_rewrap_body/3, xa_air_l_cw_ret_proven_p/3, xa_air_l_cw_first_n/3, xa_air_l_cw_append_kst/2, xa_air_l_cw_rewrite_defs/6, xa_air_l_rcc_body_bad_p/1, xa_air_l_rcc_push_items/2, xa_air_l_rcc_push_last/2, xa_air_l_rcc_push_clauses/2, xa_air_l_rcc_tails/3, xa_air_l_rcc_lambdas/2, xa_air_l_rcc_tail_map/4, xa_air_l_rcc_lam_tails/3, xa_air_l_rcc_add_callers/3, xa_air_l_rcc_bad_caller_p/3, xa_air_l_rcc_ret_pass/4, xa_air_l_rcc_ret_fix/3, xa_air_l_rcc_ptys/5, xa_air_l_rcc_any_f64_p/1, xa_air_l_rcc_fp_cap/1, xa_air_l_rcc_cap_ptys/3, xa_air_l_rcc_cap_map/4, xa_air_l_rcc_seed/4, xa_air_l_rcc_head/1, xa_air_l_rcc_f64_op_class/2, xa_air_l_rcc_known_f64_p/3, xa_air_l_rcc_push_body/3, xa_air_l_rcc_push_none/2, xa_air_l_rcc_push_clauses_ctx/4, xa_air_l_rcc_known_f64_tails_p/3, xa_air_l_rcc_cond_tails/2, xa_air_l_rcc_push_f64_args/5, xa_air_l_rcc_push_call_args/3, xa_air_l_rcc_uses_ok_p/6, xa_air_l_rcc_fset_p/3, xa_air_l_rcc_push_set_args/2, xa_air_l_rcc_push_none_ctx/3, xa_air_l_rcc_fpar/3, xa_air_l_rcc_recheck/8, xa_air_l_rcc_param_pass/7, xa_air_l_rcc_param_fix/6, xa_air_l_rcc_fpars/4, xa_air_l_rcc_let_fpar/4, xa_air_l_rcc_let_merge/3, xa_air_l_rcc_let_scan/5, xa_air_l_rcc_let_binds/7, xa_air_l_rcc_push_all/2, xa_air_l_rcc_attach/5, xa_air_l_rcc_arities/2, xa_air_l_rcc_apply/4, xa_air_l_rcc_union/2, xa_air_l_rcc_name_set/2, xa_air_l_rcc_union_loop/3, xa_air_l_rcc_of/2, xa_air_l_cw_any_retguard_p/2, xa_air_l_cw_apply/3, xa_air_l_sacc_rg_ok_p/1, xa_air_l_sacc_gk_ok_p/1, xa_air_l_sacc_gks_ok_p/1, xa_air_l_sacc_body_slot/3, xa_air_l_sacc_entry/3, xa_air_l_sacc_sigs/3, xa_air_l_sacc_apply/2, xa_air_l_bce_apply/2, xa_air_l_bce_defs/3, xa_air_l_bce_def/2, xa_air_l_bce_classes/2, xa_air_l_bce_link/3, xa_air_l_bce_group_of/2, xa_air_l_bce_drop_groups/4, xa_air_l_bce_group_idx/3, xa_air_l_bce_assoc/2, xa_air_l_bce_params/5, xa_air_l_scan_cmod/3, xa_air_l_loop_opt_apply/2, xa_air_l_loop_opt_defs/3, xa_air_l_cmod_pure_clo_p/2, xa_air_l_lower_mod_cmod_opts/3, xa_air_lower_mod_forms_opts/4, xa_air_lower_mod_forms/3, xa_air_lower_forms/2, xa_air_lower_str/2, xa_air_lower_to_text/2]).
+-export([xa_air_l_cmod_in_str_list_p/2, xa_air_l_cmod_tag_sym_name/1, xa_air_l_cmod_body_expr/1, xa_air_l_parse_uint_loop/4, xa_air_l_parse_uint/1, xa_air_l_strip_opt_pfx/1, xa_air_l_vn_pfx_p/2, xa_air_l_vn_mk/2, xa_air_l_vn_spec/1, xa_air_l_gk_tvec_p/1, xa_air_l_cmod_prim_guard_expr/2, xa_air_l_cmod_struct_guard_nonopt/3, xa_air_l_ty_or_p/1, xa_air_l_ty_opt_p/1, xa_air_l_ty_opt_inner/1, xa_air_l_ty_flatten_loop/3, xa_air_l_ty_flatten/1, xa_air_l_cmod_member_guard_expr/3, xa_air_l_cmod_or_guard_loop/4, xa_air_l_cmod_str_guard_expr/3, xa_air_l_cmod_struct_guard_expr/3, xa_air_l_cmod_wrap_ret_guard/3, xa_air_l_cmod_has_struct_param_p/2, xa_air_l_cmod_rev_param_types/4, xa_air_l_cmod_wrap_param_guards_rev/4, xa_air_l_cmod_guard_reserved_names/0, xa_air_l_cmod_any_reserved_param_p/1, xa_air_l_cmod_guard_fresh_params/3, xa_air_l_cmod_raw_i64_ref_p/3, xa_air_l_cmod_raw_i64_ctor_p/4, xa_air_l_cmod_type_sym_name/2, xa_air_l_cmod_guard_kind_str/1, xa_air_l_cmod_collect_params/5, xa_air_l_cmod_caps_mask/2, xa_air_l_cmod_struct_ret_guard_nonopt/2, xa_air_l_cmod_member_ret_guard/2, xa_air_l_cmod_or_ret_guard_loop/3, xa_air_l_cmod_struct_ret_guard/2, xa_air_l_cmod_guard_ret_type/3, xa_air_l_cmod_build_def/6, xa_air_l_cmod_fbip_slot/3, xa_air_l_cmod_uniq_params/3, xa_air_l_cmod_uniq_params_loop/3, xa_air_l_cmod_param_descs/4, xa_air_l_cmod_raw_struct_params/4, xa_air_l_cmod_scan_defs_loop/8, xa_air_l_cmod_parse_plist/4, xa_air_l_cmod_parse_opts/1, xa_air_l_cw_list_k_p/1, xa_air_l_cw_plist_k_p/1, xa_air_l_cw_num_k_p/1, xa_air_l_cw_st_p/1, xa_air_l_cw_opt_p/1, xa_air_l_cw_st_plain_len/1, xa_air_l_cw_st_base/1, xa_air_l_cw_desc_kind_nonopt/1, xa_air_l_cw_desc_kind/1, xa_air_l_cw_st_sat_p/2, xa_air_l_cw_st_join/2, xa_air_l_cw_vec_k_p/1, xa_air_l_cw_mv_p/1, xa_air_l_cw_k1/1, xa_air_l_cw_nonnil/1, xa_air_l_cw_join_slots/3, xa_air_l_cw_wrap_opt/1, xa_air_l_cw_join_nonopt/2, xa_air_l_cw_join/2, xa_air_l_cw_sat_p/2, xa_air_l_cw_datum_kind/1, xa_air_l_cw_fact_kind/1, xa_air_l_cw_bi_kind/3, xa_air_l_cw_ret_kind/2, xa_air_l_cw_ret_desc_kind/1, xa_air_l_cw_all_symlit_p/1, xa_air_l_cw_ret_kind_rk/2, xa_air_l_cw_ctx_set/3, xa_air_l_cw_ctx_set_logged/4, xa_air_l_cw_escape/2, xa_air_l_cw_note_call/2, xa_air_l_cw_note_call_rk/3, xa_air_l_cw_bind/4, xa_air_l_cw_bind_all/4, xa_air_l_cw_bind_unknown/3, xa_air_l_cw_bind_mv/4, xa_air_l_cw_forget/2, xa_air_l_cw_sym_kind/3, xa_air_l_cw_push_args/3, xa_air_l_cw_push_seq/3, xa_air_l_cw_push_seq_rev/4, xa_air_l_cw_take/3, xa_air_l_cw_drop/2, xa_air_l_cw_pop_join/3, xa_air_l_cw_bi_head/3, xa_air_l_cw_narrow/3, xa_air_l_cw_refine_atom/3, xa_air_l_cw_refine_and/3, xa_air_l_cw_refine/3, xa_air_l_cw_and_scopes/4, xa_air_l_cw_push_scoped_rev/3, xa_air_l_cw_push_or_rev/4, xa_air_l_cw_cond_has_def/3, xa_air_l_cw_push_cond_rev/4, xa_air_l_cw_push_case_rev/3, xa_air_l_cw_case_has_def/1, xa_air_l_cw_let_pairs/2, xa_air_l_cw_pair_col/3, xa_air_l_cw_lets_step/6, xa_air_l_cw_thread/5, xa_air_l_cw_ev_call/7, xa_air_l_cw_special_c0_p/1, xa_air_l_cw_plen/2, xa_air_l_cw_ev_list/5, xa_air_l_cw_ev_form/6, xa_air_l_cw_ev/5, xa_air_l_cw_and_proofs/4, xa_air_l_cw_record/3, xa_air_l_cw_k1_all/2, xa_air_l_cw_bi_dep_p/1, xa_air_l_cw_bi_memo/2, xa_air_l_cw_run/3, xa_air_l_cw_param_env/4, xa_air_l_cw_mark_names/2, xa_air_l_cw_walk_def_sq/3, xa_air_l_cw_scan_defs/4, xa_air_l_cw_setq_sets/2, xa_air_l_cw_strip_defs/2, xa_air_l_cw_infer_defs/4, xa_air_l_cw_bot_kinds/2, xa_air_l_cw_tself_seq/3, xa_air_l_cw_tself_all/2, xa_air_l_cw_tself_cond/3, xa_air_l_cw_tself_case/3, xa_air_l_cw_tself_loop/2, xa_air_l_cw_tself_binds/2, xa_air_l_cw_tself_seq_all/3, xa_air_l_cw_tail_self_p/2, xa_air_l_cw_drop_name/3, xa_air_l_cw_enqueue/3, xa_air_l_cw_fix/6, xa_air_l_cw_replay/2, xa_air_l_cw_scan_logged/6, xa_air_l_cw_none_kinds/2, xa_air_l_cw_hook_name_p/1, xa_air_l_cw_guards/1, xa_air_l_cw_guards_loop/3, xa_air_l_cw_cands/5, xa_air_l_cw_export_set/2, xa_air_l_cw_init_proofs/3, xa_air_l_cw_trues/2, xa_air_l_cw_kind_fact/1, xa_air_l_cw_rewrite_params/6, xa_air_l_cw_st_drops/3, xa_air_l_cw_opt_refine_kind/1, xa_air_l_cw_dropped_kst/4, xa_air_l_cw_rewrap_body/3, xa_air_l_cw_ret_proven_p/3, xa_air_l_cw_first_n/3, xa_air_l_cw_append_kst/2, xa_air_l_cw_rewrite_defs/6, xa_air_l_rcc_body_bad_p/1, xa_air_l_rcc_push_clauses/2, xa_air_l_rcc_tails/3, xa_air_l_rcc_lambdas/2, xa_air_l_rcc_tail_map/4, xa_air_l_rcc_lam_tails/3, xa_air_l_rcc_add_callers/3, xa_air_l_rcc_bad_caller_p/3, xa_air_l_rcc_ret_pass/4, xa_air_l_rcc_ret_fix/3, xa_air_l_rcc_ptys/5, xa_air_l_rcc_any_f64_p/1, xa_air_l_rcc_fp_cap/1, xa_air_l_rcc_cap_ptys/3, xa_air_l_rcc_cap_map/4, xa_air_l_rcc_seed/4, xa_air_l_rcc_head/1, xa_air_l_rcc_f64_op_class/2, xa_air_l_rcc_known_f64_p/3, xa_air_l_rcc_push_body/3, xa_air_l_rcc_push_none/2, xa_air_l_rcc_push_clauses_ctx/4, xa_air_l_rcc_known_f64_tails_p/3, xa_air_l_rcc_cond_tails/2, xa_air_l_rcc_push_f64_args/5, xa_air_l_rcc_push_call_args/3, xa_air_l_rcc_uses_ok_p/6, xa_air_l_rcc_fset_p/3, xa_air_l_rcc_push_set_args/2, xa_air_l_rcc_push_none_ctx/3, xa_air_l_rcc_fpar/3, xa_air_l_rcc_recheck/8, xa_air_l_rcc_param_pass/7, xa_air_l_rcc_param_fix/6, xa_air_l_rcc_fpars/4, xa_air_l_rcc_let_fpar/4, xa_air_l_rcc_let_merge/3, xa_air_l_rcc_let_scan/5, xa_air_l_rcc_let_binds/7, xa_air_l_rcc_push_all/2, xa_air_l_rcc_attach/5, xa_air_l_rcc_arities/2, xa_air_l_rcc_apply/4, xa_air_l_rcc_union/2, xa_air_l_rcc_name_set/2, xa_air_l_rcc_union_loop/3, xa_air_l_rcc_of/2, xa_air_l_cw_any_retguard_p/2, xa_air_l_cw_apply/3, xa_air_l_sacc_rg_ok_p/1, xa_air_l_sacc_gk_ok_p/1, xa_air_l_sacc_gks_ok_p/1, xa_air_l_sacc_body_slot/3, xa_air_l_sacc_entry/3, xa_air_l_sacc_sigs/3, xa_air_l_sacc_apply/2, xa_air_l_bce_apply/2, xa_air_l_bce_defs/3, xa_air_l_bce_def/2, xa_air_l_bce_classes/2, xa_air_l_bce_link/3, xa_air_l_bce_group_of/2, xa_air_l_bce_drop_groups/4, xa_air_l_bce_group_idx/3, xa_air_l_bce_assoc/2, xa_air_l_bce_params/5, xa_air_l_scan_cmod/3, xa_air_l_loop_opt_apply/2, xa_air_l_loop_opt_defs/3, xa_air_l_cmod_pure_clo_p/2, xa_air_l_lower_mod_cmod_opts/3, xa_air_lower_mod_forms_opts/4, xa_air_lower_mod_forms/3, xa_air_lower_forms/2, xa_air_lower_str/2, xa_air_lower_to_text/2]).
 
 %% Test whether a string appears in a list of strings (used for reserved-name and capability-list checks).
 % -spec xa_air_l_cmod_in_str_list_p(string(), xa_air_l_str_list()) -> boolean().
@@ -1240,11 +1240,22 @@ xa_air_l_cmod_parse_opts(Opts) ->
 
 %% True for the kinds a `list` guard accepts (`pair`, `nil`, or the `list` union itself).
 xa_air_l_cw_list_k_p(K) ->
-    ((K =:= "pair") orelse (K =:= "nil") orelse (K =:= "list")).
+    ((K =:= "pair") orelse
+        (K =:= "nil") orelse
+        (K =:= "list") orelse
+        (K =:= "plist") orelse
+        (K =:= "ppair")).
 
-%% True for the kinds a `number` guard accepts (fixnum, bigint, boxed `f64`, or the `number` union itself).
+xa_air_l_cw_plist_k_p(K) ->
+    ((K =:= "nil") orelse (K =:= "plist") orelse (K =:= "ppair")).
+
+%% True for the kinds a `number` guard accepts (fixnum, bigint, int union, boxed `f64`, or the `number` union itself).
 xa_air_l_cw_num_k_p(K) ->
-    ((K =:= "fix") orelse (K =:= "bigint") orelse (K =:= "f64") orelse (K =:= "number")).
+    ((K =:= "fix") orelse
+        (K =:= "bigint") orelse
+        (K =:= "int") orelse
+        (K =:= "f64") orelse
+        (K =:= "number")).
 
 %% True for a struct/tuple kind: `(S . desc)` for a value passing guard descriptor `desc` (`(raw-f64-struct nf tag)`,
 %% `(raw-i64-struct nf tag)`, `(struct nf tag)`, `(adt base nvars)`, `(pvec)`, or `(tup n)`), or `(R lo hi [len])`
@@ -1432,7 +1443,10 @@ xa_air_l_cw_nonnil(K) ->
             true -> al_cdr(K1);
             false -> case (K1 =:= "list") of
                 true -> "pair";
-                false -> K1
+                false -> case (K1 =:= "plist") of
+                    true -> "ppair";
+                    false -> K1
+                end
             end
         end
     end.
@@ -1467,11 +1481,17 @@ xa_air_l_cw_wrap_opt(J) ->
         true -> none;
         false -> case (J =:= bot) of
             true -> "nil";
-            false -> case ((J =:= "nil") orelse (J =:= "list") orelse al_truthy(xa_air_l_cw_opt_p(J))) of
+            false -> case ((J =:= "nil") orelse
+                (J =:= "list") orelse
+                (J =:= "plist") orelse
+                al_truthy(xa_air_l_cw_opt_p(J))) of
                 true -> J;
-                false -> case (J =:= "pair") of
-                    true -> "list";
-                    false -> al_cons(o, J)
+                false -> case (J =:= "ppair") of
+                    true -> "plist";
+                    false -> case (J =:= "pair") of
+                        true -> "list";
+                        false -> al_cons(o, J)
+                    end
                 end
             end
         end
@@ -1503,13 +1523,19 @@ xa_air_l_cw_join_nonopt(A, B) ->
                                     end;
                                     false -> case ((not is_list(A)) orelse (not is_list(B))) of
                                         true -> none;
-                                        false -> case (al_truthy(xa_air_l_cw_list_k_p(A)) andalso al_truthy(xa_air_l_cw_list_k_p(B))) of
-                                            true -> "list";
-                                            false -> case (al_truthy(xa_air_l_cw_num_k_p(A)) andalso al_truthy(xa_air_l_cw_num_k_p(B))) of
-                                                true -> "number";
-                                                false -> case (al_truthy(xa_air_l_cw_vec_k_p(A)) andalso al_truthy(xa_air_l_cw_vec_k_p(B))) of
-                                                    true -> "vec";
-                                                    false -> none
+                                        false -> case (al_truthy(xa_air_l_cw_plist_k_p(A)) andalso al_truthy(xa_air_l_cw_plist_k_p(B))) of
+                                            true -> "plist";
+                                            false -> case (al_truthy(xa_air_l_cw_list_k_p(A)) andalso al_truthy(xa_air_l_cw_list_k_p(B))) of
+                                                true -> "list";
+                                                false -> case (al_truthy(xa_air_l_int_kind_p(A)) andalso al_truthy(xa_air_l_int_kind_p(B))) of
+                                                    true -> "int";
+                                                    false -> case (al_truthy(xa_air_l_cw_num_k_p(A)) andalso al_truthy(xa_air_l_cw_num_k_p(B))) of
+                                                        true -> "number";
+                                                        false -> case (al_truthy(xa_air_l_cw_vec_k_p(A)) andalso al_truthy(xa_air_l_cw_vec_k_p(B))) of
+                                                            true -> "vec";
+                                                            false -> none
+                                                        end
+                                                    end
                                                 end
                                             end
                                         end
@@ -1596,15 +1622,21 @@ xa_air_l_cw_sat_p(K, G) ->
                                     true -> nil;
                                     false -> case (K =:= G) of
                                         true -> true;
-                                        false -> case (G =:= "list") of
-                                            true -> xa_air_l_cw_list_k_p(K);
-                                            false -> case (G =:= "int") of
-                                                true -> xa_air_l_int_kind_p(K);
-                                                false -> case (G =:= "number") of
-                                                    true -> xa_air_l_cw_num_k_p(K);
-                                                    false -> case (G =:= "vec") of
-                                                        true -> xa_air_l_cw_vec_k_p(K);
-                                                        false -> nil
+                                        false -> case (G =:= "plist") of
+                                            true -> xa_air_l_cw_plist_k_p(K);
+                                            false -> case (G =:= "pair") of
+                                                true -> ((K =:= "pair") orelse (K =:= "ppair"));
+                                                false -> case (G =:= "list") of
+                                                    true -> xa_air_l_cw_list_k_p(K);
+                                                    false -> case (G =:= "int") of
+                                                        true -> xa_air_l_int_kind_p(K);
+                                                        false -> case (G =:= "number") of
+                                                            true -> xa_air_l_cw_num_k_p(K);
+                                                            false -> case (G =:= "vec") of
+                                                                true -> xa_air_l_cw_vec_k_p(K);
+                                                                false -> nil
+                                                            end
+                                                        end
                                                     end
                                                 end
                                             end
@@ -1710,65 +1742,91 @@ xa_air_l_cw_bi_kind(Bn, Argc, Kinds) ->
                                 false -> "vec"
                             end
                         end;
-                        false -> case (not (Hop =:= nil orelse Hop =:= [])) of
-                            true -> xa_air_l_cw_fact_kind(xa_air_opt_h_def_proven_fact(Hop, nil));
-                            false -> case (Bn =:= "list") of
-                                true -> case (Argc =:= 0) of
-                                    true -> "nil";
+                        false -> case (Bn =:= "cons") of
+                            true -> K1 = case ((is_list(Kinds) andalso Kinds =/= []) andalso al_pairp(al_cdr(Kinds))) of
+                                true -> al_nth(1, Kinds);
+                                false -> none
+                            end,
+                            case (K1 =:= bot) of
+                                true -> bot;
+                                false -> case al_truthy(xa_air_l_cw_plist_k_p(K1)) of
+                                    true -> "ppair";
                                     false -> "pair"
+                                end
+                            end;
+                            false -> case (Bn =:= "cdr") of
+                                true -> K0_1 = case (is_list(Kinds) andalso Kinds =/= []) of
+                                    true -> al_car(Kinds);
+                                    false -> none
+                                end,
+                                case (K0_1 =:= bot) of
+                                    true -> bot;
+                                    false -> case al_truthy(xa_air_l_cw_plist_k_p(K0_1)) of
+                                        true -> "plist";
+                                        false -> none
+                                    end
                                 end;
-                                false -> case (Bn =:= "vec") of
-                                    true -> [s, tup, Argc];
-                                    false -> case ((Bn =:= "cat") orelse (Bn =:= "string-append")) of
-                                        true -> "string";
-                                        false -> case (Bn =:= "map") of
-                                            true -> "map";
-                                            false -> case (Bn =:= "put") of
-                                                true -> K0_1 = case (is_list(Kinds) andalso Kinds =/= []) of
-                                                    true -> al_car(Kinds);
-                                                    false -> none
-                                                end,
-                                                case (K0_1 =:= bot) of
-                                                    true -> bot;
-                                                    false -> case al_truthy(xa_rec_cw_k_p(K0_1)) of
-                                                        true -> "map";
-                                                        false -> case is_number(xa_air_l_cw_st_plain_len(K0_1)) of
-                                                            true -> [s, tup, xa_air_l_cw_st_plain_len(K0_1)];
-                                                            false -> case (al_truthy(xa_air_l_cw_st_p(K0_1)) andalso
-                                                                (al_car(K0_1) =:= s) andalso
-                                                                (al_nth(1, K0_1) =:= tvec)) of
-                                                                true -> K0_1;
-                                                                false -> case al_truthy(xa_air_l_cw_vec_k_p(K0_1)) of
-                                                                    true -> "vec";
-                                                                    false -> case ((K0_1 =:= "map") orelse
-                                                                        (K0_1 =:= "i64-vec") orelse
-                                                                        (K0_1 =:= "f64-vec") orelse
-                                                                        (K0_1 =:= "f32-vec") orelse
-                                                                        (K0_1 =:= "i32-vec") orelse
-                                                                        (K0_1 =:= "u8-vec")) of
-                                                                        true -> K0_1;
-                                                                        false -> none
+                                false -> case (not (Hop =:= nil orelse Hop =:= [])) of
+                                    true -> xa_air_l_cw_fact_kind(xa_air_opt_h_def_proven_fact(Hop, nil));
+                                    false -> case (Bn =:= "list") of
+                                        true -> case (Argc =:= 0) of
+                                            true -> "nil";
+                                            false -> "ppair"
+                                        end;
+                                        false -> case (Bn =:= "vec") of
+                                            true -> [s, tup, Argc];
+                                            false -> case ((Bn =:= "cat") orelse (Bn =:= "string-append")) of
+                                                true -> "string";
+                                                false -> case (Bn =:= "map") of
+                                                    true -> "map";
+                                                    false -> case (Bn =:= "put") of
+                                                        true -> K0_2 = case (is_list(Kinds) andalso Kinds =/= []) of
+                                                            true -> al_car(Kinds);
+                                                            false -> none
+                                                        end,
+                                                        case (K0_2 =:= bot) of
+                                                            true -> bot;
+                                                            false -> case al_truthy(xa_rec_cw_k_p(K0_2)) of
+                                                                true -> "map";
+                                                                false -> case is_number(xa_air_l_cw_st_plain_len(K0_2)) of
+                                                                    true -> [s, tup, xa_air_l_cw_st_plain_len(K0_2)];
+                                                                    false -> case (al_truthy(xa_air_l_cw_st_p(K0_2)) andalso
+                                                                        (al_car(K0_2) =:= s) andalso
+                                                                        (al_nth(1, K0_2) =:= tvec)) of
+                                                                        true -> K0_2;
+                                                                        false -> case al_truthy(xa_air_l_cw_vec_k_p(K0_2)) of
+                                                                            true -> "vec";
+                                                                            false -> case ((K0_2 =:= "map") orelse
+                                                                                (K0_2 =:= "i64-vec") orelse
+                                                                                (K0_2 =:= "f64-vec") orelse
+                                                                                (K0_2 =:= "f32-vec") orelse
+                                                                                (K0_2 =:= "i32-vec") orelse
+                                                                                (K0_2 =:= "u8-vec")) of
+                                                                                true -> K0_2;
+                                                                                false -> none
+                                                                            end
+                                                                        end
                                                                     end
                                                                 end
                                                             end
-                                                        end
-                                                    end
-                                                end;
-                                                false -> case (Bn =:= "at") of
-                                                    true -> case (not (is_list(Kinds) andalso Kinds =/= [])) of
-                                                        true -> none;
-                                                        false -> case (al_car(Kinds) =:= bot) of
-                                                            true -> bot;
-                                                            false -> case (al_car(Kinds) =:= "string") of
-                                                                true -> "fix";
-                                                                false -> none
+                                                        end;
+                                                        false -> case (Bn =:= "at") of
+                                                            true -> case (not (is_list(Kinds) andalso Kinds =/= [])) of
+                                                                true -> none;
+                                                                false -> case (al_car(Kinds) =:= bot) of
+                                                                    true -> bot;
+                                                                    false -> case (al_car(Kinds) =:= "string") of
+                                                                        true -> "fix";
+                                                                        false -> none
+                                                                    end
+                                                                end
+                                                            end;
+                                                            false -> Bi = xa_air_l_rt_builtin(Bn),
+                                                            case (Bi =:= nil orelse Bi =:= []) of
+                                                                true -> none;
+                                                                false -> xa_word_u64_cw_rt_kind(al_nth(2, Bi))
                                                             end
                                                         end
-                                                    end;
-                                                    false -> Bi = xa_air_l_rt_builtin(Bn),
-                                                    case (Bi =:= nil orelse Bi =:= []) of
-                                                        true -> none;
-                                                        false -> xa_air_l_cw_fact_kind(xa_air_opt_h_rt_proven_fact(al_nth(2, Bi)))
                                                     end
                                                 end
                                             end
@@ -1779,52 +1837,6 @@ xa_air_l_cw_bi_kind(Bn, Argc, Kinds) ->
                         end
                     end
                 end
-            end
-        end
-    end.
-
-%% Struct kind of a raw struct constructor `(__xa_raw_{f64,i64}_struct 'tag f1 ... fn)`: its `n` fields and tag are
-%% exactly what the struct guard checks (the plain raw kind when the tag is not a symbol).
-xa_air_l_cw_raw_ctor_kind(F64P, Args, Argc) ->
-    Tg = case (is_list(Args) andalso Args =/= []) of
-        true -> xa_air_l_unwrap_tag_sym(al_car(Args));
-        false -> nil
-    end,
-    case (is_atom(Tg) andalso (not (Tg =:= nil orelse Tg =:= [])) andalso (Argc >= 2)) of
-        true -> [
-            s,
-            case al_truthy(F64P) of
-                true -> 'raw-f64-struct';
-                false -> 'raw-i64-struct'
-            end,
-            al_wrap((Argc - 1)),
-            al_str(Tg)
-        ];
-        false -> case al_truthy(F64P) of
-            true -> "raw-f64-struct";
-            false -> "raw-i64-struct"
-        end
-    end.
-
-%% Struct/tuple kind of a builtin `(vec x0 ...)` call: boxed struct when `x0` is a quoted non-nil symbol, ADT tag range
-%% with exact length when `x0` is a fixnum literal, else plain tuple `(S tup argc)`.
-xa_air_l_cw_vec_lit_kind(Args, Argc) ->
-    A0 = case (is_list(Args) andalso Args =/= []) of
-        true -> al_car(Args);
-        false -> nil
-    end,
-    case (Argc < 1) of
-        true -> [s, tup, 0];
-        false -> case ((is_list(A0) andalso A0 =/= []) andalso
-            al_truthy(xa_air_proper_list_p(A0)) andalso
-            (xa_list_len(A0) =:= 2) andalso
-            al_truthy(xa_air_l_sym_eq(al_car(A0), "quote")) andalso
-            is_atom(al_nth(1, A0)) andalso
-            (not al_null(al_nth(1, A0)))) of
-            true -> [s, struct, al_wrap((Argc - 1)), al_str(al_nth(1, A0))];
-            false -> case (is_number(A0) andalso (not is_float(A0)) andalso al_truthy(xa_air_l_fixnum_fits(A0))) of
-                true -> [r, A0, A0, Argc];
-                false -> [s, tup, Argc]
             end
         end
     end.
@@ -1873,7 +1885,10 @@ xa_air_l_cw_ret_kind_rk(Sig, Rk) ->
         true -> case (not (al_null(al_cdr(Rg)) andalso (al_nth(1, Sig) =:= 1))) of
             true -> none;
             false -> case is_list(al_car(Rg)) of
-                true -> al_car(Rg);
+                true -> case ((al_car(Rg) =:= "list") andalso ((Rk =:= bot) orelse al_truthy(xa_air_l_cw_plist_k_p(Rk)))) of
+                    true -> Rk;
+                    false -> al_car(Rg)
+                end;
                 false -> xa_air_l_cw_ret_desc_kind(al_car(Rg))
             end
         end;
@@ -2284,13 +2299,20 @@ xa_air_l_cw_refine_atom(Tst, Env, Ctx) ->
                     case (Vk =:= "list") of
                         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                         _ ->
-                            xa_air_l_cw_opt_p(Vk)
+                            case (Vk =:= "plist") of
+                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                _ ->
+                                    xa_air_l_cw_opt_p(Vk)
+                            end
                     end
                 end)) of
                 true -> Vk_1 = xa_sb_get_val(al_str(Tst), al_car(Env)),
-                case (Vk_1 =:= "list") of
-                    true -> al_cons(xa_air_l_cw_narrow(Tst, "pair", Env), xa_air_l_cw_narrow(Tst, "nil", Env));
-                    false -> al_cons(xa_air_l_cw_narrow(Tst, al_cdr(Vk_1), Env), xa_air_l_cw_narrow(Tst, "nil", Env))
+                case (Vk_1 =:= "plist") of
+                    true -> al_cons(xa_air_l_cw_narrow(Tst, "ppair", Env), xa_air_l_cw_narrow(Tst, "nil", Env));
+                    false -> case (Vk_1 =:= "list") of
+                        true -> al_cons(xa_air_l_cw_narrow(Tst, "pair", Env), xa_air_l_cw_narrow(Tst, "nil", Env));
+                        false -> al_cons(xa_air_l_cw_narrow(Tst, al_cdr(Vk_1), Env), xa_air_l_cw_narrow(Tst, "nil", Env))
+                    end
                 end;
                 false -> case ((is_list(Tst) andalso Tst =/= []) andalso
                     al_pairp(al_cdr(Tst)) andalso
@@ -2555,16 +2577,21 @@ xa_air_l_cw_thread(Steps, Env, Ks, Vs, Ctx) ->
 %% Queue a call whose head symbol resolves like `xa-air-l-plan-call-opts`: `__xa_b_` alias, lexical closure, user
 %% function (a direct call site, or an escape on an arity mismatch), then builtin.
 xa_air_l_cw_ev_call(Hn, Args, Argc, Env, Ks, Vs, Ctx) ->
-    case (((Hn =:= "vec") orelse (Hn =:= "__xa_b_vec")) andalso
+    C0 = case (al_len(Hn) > 0) of
+        true -> al_at(Hn, 0);
+        false -> 0
+    end,
+    IsAl = case (C0 =:= 95) of true -> xa_bi_alias_p(Hn); false -> nil end,
+    case ((((C0 =:= 118) andalso (Hn =:= "vec")) orelse (al_truthy(IsAl) andalso (Hn =:= "__xa_b_vec"))) andalso
         (not al_truthy(xa_sb_has_p(Hn, al_car(Env)))) andalso
-        (al_truthy(xa_bi_alias_p(Hn)) orelse (not al_truthy(xa_sb_has_p(Hn, al_at(Ctx, 1))))) andalso
+        (al_truthy(IsAl) orelse (not al_truthy(xa_sb_has_p(Hn, al_at(Ctx, 1))))) andalso
         (not al_null(xa_air_l_cw_vec_lit_kind(Args, Argc)))) of
         true -> xa_air_l_cw_run(
             xa_air_l_cw_push_args(Args, Env, al_cons([popn, Argc, xa_air_l_cw_vec_lit_kind(Args, Argc)], Ks)),
             Vs,
             Ctx
         );
-        false -> case al_truthy(xa_bi_alias_p(Hn)) of
+        false -> case al_truthy(IsAl) of
             true -> xa_air_l_cw_run(
                 xa_air_l_cw_push_args(Args, Env, al_cons(xa_rec_cw_bi_frame(xa_bi_name(Hn), Args, Argc), Ks)),
                 Vs,
@@ -2865,7 +2892,7 @@ xa_air_l_cw_ev(E, Env, Ks, Vs, Ctx) ->
         true -> xa_air_l_cw_run(Ks, al_cons("nil", Vs), Ctx);
         false -> case is_atom(E) of
             true -> Nm = al_str(E),
-            Vk = case al_truthy(xa_bi_alias_p(Nm)) of
+            Vk = case ((al_len(Nm) > 0) andalso (al_at(Nm, 0) =:= 95) andalso al_truthy(xa_bi_alias_p(Nm))) of
                 true -> nil;
                 false -> xa_sb_get_val(Nm, al_car(Env))
             end,
@@ -2966,7 +2993,9 @@ xa_air_l_cw_bi_dep_p(Bn) ->
         (Bn =:= "at") orelse
         (Bn =:= "list") orelse
         (Bn =:= "vec") orelse
-        (Bn =:= "vec-set")).
+        (Bn =:= "vec-set") orelse
+        (Bn =:= "cons") orelse
+        (Bn =:= "cdr")).
 
 %% Result kind of a builtin outside xa-air-l-cw-bi-dep-p through the context's per-module memo (result kinds are never
 %% nil, so a nil read is a miss). Returns `(kind . ctx)`.
@@ -3147,6 +3176,8 @@ xa_air_l_cw_run(Ks, Vs, Ctx) ->
     end.
 
 %% Map each parameter's source name to its runtime guard kind (unknown when unguarded or reassigned by `__xa_setq`).
+% !unique: Vm: !map, -> !map
+% -spec xa_air_l_cw_param_env(any(), any(), any(), map()) -> map().
 xa_air_l_cw_param_env(Rnames, Pguards, Sq, Vm) ->
     case (not (is_list(Rnames) andalso Rnames =/= [])) of
         true -> Vm;
@@ -3168,7 +3199,7 @@ xa_air_l_cw_param_env(Rnames, Pguards, Sq, Vm) ->
                     false -> nil
                 end,
                 Sq,
-                xa_sb_put(Nm, K, Vm)
+                al_put(Vm, Nm, K)
             )
     end.
 
@@ -3240,13 +3271,16 @@ xa_air_l_cw_strip_defs(Defs, Acc) ->
 
 %% Definitions whose call results are inferred from their bodies: neither the entry function nor return-guarded.
 %% Maps each such name to `(def . setq-set)` (`sqs` lists the setq sets of `defs`).
+%% Inferred definitions: every unguarded single-value def (plus `"list"`-guarded defs for proper-list refinement).
 xa_air_l_cw_infer_defs(Defs, Sqs, Dm, Acc) ->
     case (Defs =:= nil orelse Defs =:= []) of
         true -> al_cons(Dm, lists:reverse(Acc));
         false ->
             D = al_car(Defs),
+            Rg = al_nth(7, D),
+            ListRg = ((is_list(Rg) andalso Rg =/= []) andalso al_null(al_cdr(Rg)) andalso (al_car(Rg) =:= "list")),
             case ((not al_null(al_nth(5, D))) orelse
-                al_pairp(al_nth(7, D)) orelse
+                ((is_list(Rg) andalso Rg =/= []) andalso (not al_truthy(ListRg))) orelse
                 (not is_list(al_nth(0, D))) orelse
                 al_truthy(xa_sb_has_p(al_nth(0, D), Dm))) of
                 true -> xa_air_l_cw_infer_defs(al_cdr(Defs), al_cdr(Sqs), Dm, Acc);
@@ -3337,12 +3371,12 @@ xa_air_l_cw_tself_loop(Stk, Self) ->
                 true -> nil;
                 false -> case (not (is_list(E) andalso E =/= [])) of
                     true -> xa_air_l_cw_tself_loop(Rem, Self);
-                    false -> case (not al_truthy(xa_air_proper_list_p(E))) of
+                    false -> Hd = al_car(E),
+                    Args = al_cdr(E),
+                    Argc = xa_air_l_cw_plen(Args, 0),
+                    case (Argc < 0) of
                         true -> xa_air_l_cw_tself_loop(xa_air_l_cw_tself_all(E, Rem), Self);
-                        false -> Hd = al_car(E),
-                        Args = al_cdr(E),
-                        Argc = xa_list_len(al_cdr(E)),
-                        case (Hd =:= Self) of
+                        false -> case (Hd =:= Self) of
                             true -> case al_truthy(Tl) of
                                 true -> xa_air_l_cw_tself_loop(xa_air_l_cw_tself_all(Args, Rem), Self);
                                 false -> nil
@@ -3980,20 +4014,6 @@ xa_air_l_rcc_body_bad_p(Stk) ->
                 false -> xa_air_l_rcc_body_bad_p(xa_air_l_rcc_push_items(E, al_cdr(Stk)))
             end
         end
-    end.
-
-%% Push the elements of a (possibly improper) list onto a worklist.
-xa_air_l_rcc_push_items(E, Stk) ->
-    case (is_list(E) andalso E =/= []) of
-        true -> xa_air_l_rcc_push_items(al_cdr(E), al_cons(al_car(E), Stk));
-        false -> Stk
-    end.
-
-%% Possibly-tail positions of an expression list body: push its last form.
-xa_air_l_rcc_push_last(Body, Stk) ->
-    case (is_list(Body) andalso Body =/= []) of
-        true -> al_cons(al_car(lists:reverse(Body)), Stk);
-        false -> Stk
     end.
 
 %% Push the last body form of each `cond`/`case` clause (clauses with a body only).
@@ -4994,7 +5014,7 @@ xa_air_l_rcc_apply(Defs, Ctx, Fcap, FnSigs) ->
         true -> Rset0;
         false ->
             xa_air_l_rcc_ret_fix(
-                xa_air_l_rcc_tail_map(Defs, FnSigs, xa_air_l_dual_skip(Ctx), #{}),
+                xa_air_l_rcc_tail_map(Defs, Rset0, xa_air_l_dual_skip(Ctx), #{}),
                 Rset0,
                 al_wrap((al_len(Rset0) + 2))
             )
@@ -5089,7 +5109,7 @@ xa_air_l_cw_apply(Sd, Cmod, Tfn) ->
                 false ->
                     Sqs = xa_air_l_cw_setq_sets(Defs, nil),
                     Sr = xa_cwh_solve(Defs, Sqs, Cands, FnSigs, xa_cwh_elig(Defs, Locals, Exports, Tfn, #{})),
-                    case (al_len(Dset) > 0) of
+                    Res = case (al_len(Dset) > 0) of
                         true -> xa_air_l_dual_finish(Defs, Sqs, Sr, Dset, FnSigs, Cmod, Tfn);
                         false ->
                             [
@@ -5101,7 +5121,8 @@ xa_air_l_cw_apply(Sd, Cmod, Tfn) ->
                                     nil
                                 )
                             ]
-                    end
+                    end,
+                    al_cons(al_put(al_car(Res), 0, xa_air_l_cw_setq_map(Defs, Sqs, #{})), al_cdr(Res))
             end
     end.
 
@@ -5689,6 +5710,13 @@ al_at(L, I) when is_list(L) ->
     Len = length(L),
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
+
+al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
+al_put({al_vec, L}, I, V) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    {Prefix, [_ | Suffix]} = lists:split(K, L),
+    {al_vec, Prefix ++ [V | Suffix]}.
 
 al_len(nil) -> 0;
 al_len({al_vec, L}) -> length(L);

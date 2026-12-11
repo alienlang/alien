@@ -280,13 +280,17 @@ func xaTraceMatchesP(_ tfn: Any?, _ fname: String) -> Bool {
 }
 
 /// Bounds-safe list indexing helper for reading optional trailing slots of versioned metadata tuples.
-func xaNthSafe(_ n: Any?, _ xs: Any?) -> Any? {
-    if pairp(xs) == nil {
+func xaNthSafe(_ n: Int64, _ xs: Any?) -> Any? {
+    if !pairp(xs) {
         return nil
     } else if n == 0 {
         return xs.0
+    } else if !pairp(xs.1) {
+        return nil
+    } else if n == 1 {
+        return xs.1.0
     } else {
-        return xaNthSafe(n - 1, xs.1)
+        return xaNthSafe(n - 2, xs.1.1)
     }
 }
 
@@ -1854,7 +1858,7 @@ func xaBuiltinInfoU8(_ name: Any?) -> Any? {
     } else if name == "u8-vec-adc-rows" {
         return [6, "rt_b_u8_vec_adc_rows", "rt_clo_u8_vec_adc_rows"]
     } else {
-        return nil
+        return xaWordBuiltinInfo(name)
     }
 }
 
@@ -4250,9 +4254,9 @@ func xaTypBuiltinRetStr(_ hname: Any?, _ argc: Any?) -> Any? {
 
 /// Infers the gradual return type of a builtin call at a given arity across scalar, typed-vec, map, slice, and pid ops.
 func xaTypBuiltinRet(_ hname: Any?, _ argc: Any?) -> Any? {
-    let fx = xaTypBuiltinRetFix(hname, argc)
-    if !(fx == 0) {
-        return fx
+    let fx_2 = xaTypBuiltinRetFix(hname, argc)
+    if !(fx_2 == 0) {
+        return fx_2
     } else {
         let bl = xaTypBuiltinRetBool(hname, argc)
         if !(bl == 0) {
