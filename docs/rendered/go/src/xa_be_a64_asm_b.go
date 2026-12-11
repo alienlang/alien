@@ -5338,6 +5338,65 @@ func xaBeA64PeepRunR6G7(cfg any, safeSlotMin any, fpdEnv any, copyM any, andM an
 			edgeM,
 			alCons(ins, acc),
 		)
+	case alSym("fadd-d"), alSym("fsub-d"), alSym("fmul-d"), alSym("fdiv-d"), alSym("fsqrt-d"), alSym("fmadd-d"), alSym("fmsub-d"), alSym("fmov-dd"), alSym("fadd-s"), alSym("fsub-s"), alSym("fmul-s"), alSym("fdiv-s"), alSym("fsqrt-s"), alSym("fmadd-s"), alSym("fmsub-s"), alSym("fmov-ss"), alSym("fcvt-ds"), alSym("fcvt-sd"):
+		if (alEq(op, alSym("fmov-dd")) && alEqual(nth(1, ins), nth(2, ins))) {
+			return xaBeA64PeepRunR6(
+				r1,
+				cfg,
+				safeSlotMin,
+				fpdEnv,
+				fpd1,
+				copyM,
+				andM,
+				slotM,
+				nil,
+				extM,
+				kt,
+				cmpSig,
+				mvclrP,
+				edgeM,
+				acc,
+			)
+		} else {
+			fret := xaBeA64PeepTryFpRetarget(ins, r1)
+			if (!(fret == nil)) {
+				return xaBeA64PeepRunR6(
+					alCons(fret, alTail(r1)),
+					cfg,
+					safeSlotMin,
+					fpdEnv,
+					fpd1,
+					copyM,
+					andM,
+					slotM,
+					nil,
+					extM,
+					kt,
+					cmpSig,
+					mvclrP,
+					edgeM,
+					acc,
+				)
+			} else {
+				return xaBeA64PeepRunR6(
+					r1,
+					cfg,
+					safeSlotMin,
+					fpdEnv,
+					fpd1,
+					copyM,
+					andM,
+					slotM,
+					nil,
+					extM,
+					kt,
+					cmpSig,
+					mvclrP,
+					edgeM,
+					alCons(ins, acc),
+				)
+			}
+		}
 	default:
 		return xaBeA64PeepRunR6(
 			r1,

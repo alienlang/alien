@@ -78,6 +78,12 @@ fun xaAirOptBwLin(a: Any?, cx: Any?, k: Any?, d: Long): Any? {
                 (op == "l.sub" && numberp(c1) && xaAirOptLicmVarP(nth(0L, `as`)) != null) -> {
                     return xaAirOptBwLin(nth(0L, `as`), cx, k - c1, d + 1L)
                 }
+                (op == "l.or" && numberp(c1) && xaAirOptOrDisjointP(nth(0L, `as`), c1, cx) != null) -> {
+                    return xaAirOptBwLin(nth(0L, `as`), cx, k + c1, d + 1L)
+                }
+                (op == "l.or" && numberp(c0) && xaAirOptOrDisjointP(nth(1L, `as`), c0, cx) != null) -> {
+                    return xaAirOptBwLin(nth(1L, `as`), cx, k + c0, d + 1L)
+                }
                 (op == "l.val.bits" && n == 1L && xaAirOptBwTag0FwP(nth(0L, `as`), cx) != null) -> {
                     return xaAirOptBwLin((xaAirOptLoopDefArgs(nth(0L, `as`), cx)).first, cx, k, d + 1L)
                 }

@@ -114,6 +114,14 @@ def xa_air_opt_bw_lin(a, cx, k, d: int):
             return xa_air_opt_bw_lin(nth(1, as_), cx, (k + c0), al_wrap((d + 1)))
         elif (al_equal(op, "l.sub") and numberp(c1) and al_truthy(xa_air_opt_licm_var_p(nth(0, as_)))):
             return xa_air_opt_bw_lin(nth(0, as_), cx, (k - c1), al_wrap((d + 1)))
+        elif (al_equal(op, "l.or") and
+            numberp(c1) and
+            al_truthy(xa_air_opt_or_disjoint_p(nth(0, as_), c1, cx))):
+            return xa_air_opt_bw_lin(nth(0, as_), cx, (k + c1), al_wrap((d + 1)))
+        elif (al_equal(op, "l.or") and
+            numberp(c0) and
+            al_truthy(xa_air_opt_or_disjoint_p(nth(1, as_), c0, cx))):
+            return xa_air_opt_bw_lin(nth(1, as_), cx, (k + c0), al_wrap((d + 1)))
         elif (al_equal(op, "l.val.bits") and
             al_num_eq(n, 1) and
             al_truthy(xa_air_opt_bw_tag0_fw_p(nth(0, as_), cx))):
