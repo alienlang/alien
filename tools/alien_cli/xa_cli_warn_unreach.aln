@@ -620,3 +620,247 @@
           nil
           (let ((info (xac-wu-collect-top-info stops (map) nil (map))))
             (xac-wu-walk (xac-wu-push-nodes verified (map) 0 nil) src info nil)))))))
+
+;; Extract constructor names from the variant clauses of a `(data TypeName (Ctor ...) ...)` spanned node,
+;; skipping `:keyword` option pairs (e.g. `:derive (...)`).
+(def- xac-wne-data-ctors ((vs (list vec)) (acc (list str))) -> (list str)
+  (if (null vs)
+    (reverse acc)
+    (let* ((v (car vs))
+           (k (at v 0)))
+      (cond
+        ((and (eq k 'sym) (fx> (len (at v 1)) 0) (fx= (at (at v 1) 0) 58))
+         (xac-wne-data-ctors (if (pairp (cdr vs)) (cdr (cdr vs)) nil) acc))
+        ((and (eq k 'list) (pairp (at v 1)) (eq (at (car (at v 1)) 0) 'sym)
+              (fx> (len (at (car (at v 1)) 1)) 0) (fx= (at (at (car (at v 1)) 1) 0) 58))
+         (xac-wne-data-ctors (cdr vs) acc))
+        (t
+         (let ((cn (cond
+                     ((eq k 'sym) (at v 1))
+                     ((and (eq k 'list) (pairp (at v 1)) (eq (at (car (at v 1)) 0) 'sym)) (at (car (at v 1)) 1))
+                     (t ""))))
+           (xac-wne-data-ctors (cdr vs) (if (fx> (len cn) 0) (cons cn acc) acc))))))))
+
+;; Register constructors `ctors` for `tname` into `ctor-adt` (marking collisions across ADTs as `""`).
+(def- xac-wne-reg-ctors ((ctors (list str)) (tname str) (m map)) -> map
+  (if (null ctors)
+    m
+    (let* ((c (car ctors))
+           (prev (get m c))
+           (val (cond ((null prev) tname) ((equal prev tname) tname) (t ""))))
+      (xac-wne-reg-ctors (cdr ctors) tname (put m c val)))))
+
+;; Collect `(cons adt-ctors ctor-adt)` from top-level `(data ...)` forms (descending into `(module ...)` bodies);
+;; duplicate ADT type names across modules are marked ambiguous (`nil`) to prevent cross-module false positives.
+(def- xac-wne-collect-adts ((forms (list vec)) (adt-m map) (c2a map)) -> (pair map map)
+  (if (null forms)
+    (cons adt-m c2a)
+    (let* ((nd (car forms))
+           (h (xac-wu-head nd)))
+      (cond
+        ((and (equal h "module") (eq (at nd 0) 'list) (pairp (cdr (at nd 1))))
+         (let ((sub (xac-wne-collect-adts (cdr (cdr (at nd 1))) adt-m c2a)))
+           (xac-wne-collect-adts (cdr forms) (car sub) (cdr sub))))
+        ((and (equal h "data") (eq (at nd 0) 'list) (pairp (cdr (at nd 1))) (pairp (cdr (cdr (at nd 1)))))
+         (let* ((tn-nd (nth 1 (at nd 1)))
+                (tname (cond
+                         ((eq (at tn-nd 0) 'sym) (at tn-nd 1))
+                         ((and (eq (at tn-nd 0) 'list) (pairp (at tn-nd 1)) (eq (at (car (at tn-nd 1)) 0) 'sym))
+                          (at (car (at tn-nd 1)) 1))
+                         (t "")))
+                (ctors (xac-wne-data-ctors (cdr (cdr (at nd 1))) nil)))
+           (if (and (fx> (len tname) 0) (pairp ctors))
+             (let ((dup (has adt-m tname)))
+               (xac-wne-collect-adts (cdr forms)
+                 (put adt-m tname (if dup nil ctors))
+                 (xac-wne-reg-ctors ctors (if dup "" tname) c2a)))
+             (xac-wne-collect-adts (cdr forms) adt-m c2a))))
+        (t (xac-wne-collect-adts (cdr forms) adt-m c2a))))))
+
+;; True when match arm `elems` carries a `:when` guard keyword at position 1.
+(def- xac-wne-guarded-p ((elems (list vec))) -> bool
+  (and (pairp (cdr elems)) (eq (at (nth 1 elems) 0) 'sym) (equal (at (nth 1 elems) 1) ":when")))
+
+;; Fold one unguarded pattern worklist `pats` (expanding `(or p1 p2 ...)` subpatterns) into `(cons wild seen)`.
+(def- xac-wne-scan-pats ((pats (list vec)) (c2a map) (wild bool) (seen map)) -> (pair bool map)
+  (if (or (null pats) wild)
+    (cons wild seen)
+    (let* ((pat (car pats))
+           (pk (at pat 0)))
+      (cond
+        ((eq pk 'sym)
+         (let ((nm (at pat 1)))
+           (cond
+             ((or (equal nm "_") (equal nm "else") (equal nm "otherwise"))
+              (xac-wne-scan-pats (cdr pats) c2a t seen))
+             ((not (null (get c2a nm)))
+              (xac-wne-scan-pats (cdr pats) c2a wild (put seen nm t)))
+             ((or (equal nm "nil") (equal nm "t") (equal nm "true") (equal nm "false")
+                  (and (fx> (len nm) 0) (fx= (at nm 0) 58)))
+              (xac-wne-scan-pats (cdr pats) c2a wild seen))
+             (t (xac-wne-scan-pats (cdr pats) c2a t seen)))))
+        ((and (eq pk 'list) (pairp (at pat 1)) (eq (at (car (at pat 1)) 0) 'sym))
+         (let ((cn (at (car (at pat 1)) 1)))
+           (if (equal cn "or")
+             (xac-wne-scan-pats (append (cdr (at pat 1)) (cdr pats)) c2a wild seen)
+             (xac-wne-scan-pats (cdr pats) c2a wild (if (not (null (get c2a cn))) (put seen cn t) seen)))))
+        (t (xac-wne-scan-pats (cdr pats) c2a wild seen))))))
+
+;; Scan match arms `(pat body...)` returning `(cons has-catchall matched-ctor-set)`.
+(def- xac-wne-scan-arms ((arms (list vec)) (c2a map) (wild bool) (seen map)) -> (pair bool map)
+  (if (or (null arms) wild)
+    (cons wild seen)
+    (let ((arm (car arms)))
+      (if (or (not (eq (at arm 0) 'list)) (null (at arm 1)))
+        (xac-wne-scan-arms (cdr arms) c2a wild seen)
+        (let* ((elems (at arm 1))
+               (pat (car elems)))
+          (if (xac-wne-guarded-p elems)
+            (xac-wne-scan-arms (cdr arms) c2a wild seen)
+            (let ((pr (xac-wne-scan-pats (list pat) c2a wild seen)))
+              (xac-wne-scan-arms (cdr arms) c2a (car pr) (cdr pr)))))))))
+
+;; Resolve matched constructor keys to a single unambiguous ADT type name, or "".
+(def- xac-wne-match-adt ((ks (list str)) (c2a map) (cur str)) -> str
+  (if (null ks)
+    cur
+    (let ((tn (get-or c2a (car ks) "")))
+      (cond
+        ((equal tn "") "")
+        ((equal cur "") (xac-wne-match-adt (cdr ks) c2a tn))
+        ((equal cur tn) (xac-wne-match-adt (cdr ks) c2a cur))
+        (t "")))))
+
+;; Filter `ctors` keeping those absent from `seen`.
+(def- xac-wne-missing ((ctors (list str)) (seen map) (acc (list str))) -> (list str)
+  (if (null ctors)
+    (reverse acc)
+    (xac-wne-missing (cdr ctors) seen (if (null (get seen (car ctors))) (cons (car ctors) acc) acc))))
+
+;; Walk spanned AST stack checking `(match ...)` forms for non-exhaustive ADT coverage (skipping quoted/macro bodies).
+(def- xac-wne-walk ((stk (list vec)) (adt-m map) (c2a map) (ws (list vec))) -> (list vec)
+  (if (null stk)
+    (reverse ws)
+    (let* ((nd (car stk))
+           (rest (cdr stk))
+           (k (at nd 0)))
+      (if (not (eq k 'list))
+        (xac-wne-walk rest adt-m c2a ws)
+        (let* ((elems (at nd 1))
+               (h (xac-wu-head nd)))
+          (if (or (equal h "quote") (equal h "quasiquote") (equal h "defmacro"))
+            (xac-wne-walk rest adt-m c2a ws)
+            (let ((ws1 (if (and (equal h "match") (pairp (cdr elems)) (pairp (cdr (cdr elems))))
+                         (let* ((sr (xac-wne-scan-arms (cdr (cdr elems)) c2a nil (map)))
+                                (tname (if (car sr) "" (xac-wne-match-adt (map-keys (cdr sr)) c2a "")))
+                                (ctors (if (equal tname "") nil (get-or adt-m tname nil)))
+                                (miss (if (null ctors) nil (xac-wne-missing ctors (cdr sr) nil))))
+                           (if (pairp miss)
+                             (cons (vec "non-exhaustive" tname
+                                        (cat "non-exhaustive match on " tname ": missing " (string-join miss ", "))
+                                        (at nd 2) (at nd 3))
+                                   ws)
+                             ws))
+                         ws)))
+              (xac-wne-walk (append elems rest) adt-m c2a ws1))))))))
+
+;; Run `--warn=non-exhaustive` static ADT match exhaustiveness check on user source `src`.
+(def xac-warn-analyze-non-exhaustive ((src str)) -> (list vec) !try
+  (let ((pr (xa-try (lambda () (xa-std-parse-lisp src)))))
+    (if (not (eq (at pr 0) 'ok))
+      nil
+      (let* ((rtops (at pr 1))
+             (stops (xac-wu-parse-loop src 0 (len src) 1 0 nil nil))
+             (verified (if (or (null stops) (not (fx= (len stops) (len rtops))))
+                         nil
+                         (xac-wu-filter-parity stops rtops nil))))
+        (if (null verified)
+          nil
+          (let ((adts (xac-wne-collect-adts verified (map) (map))))
+            (if (fx= (map-len (car adts)) 0)
+              nil
+              (xac-wne-walk verified (car adts) (cdr adts) nil))))))))
+
+;; Check parameter list `ps` of function `fname` for untyped or explicit `any` parameters.
+(def- xac-wia-params ((ps (list vec)) (fname str) (ws (list vec))) -> (list vec)
+  (if (null ps)
+    ws
+    (let* ((p (car ps))
+           (pk (at p 0)))
+      (cond
+        ((eq pk 'sym)
+         (let ((nm (at p 1)))
+           (if (or (equal nm "&rest") (equal nm "&optional") (equal nm "&key") (equal nm "&body")
+                   (and (fx> (len nm) 0) (fx= (at nm 0) 95)))
+             (xac-wia-params (cdr ps) fname ws)
+             (xac-wia-params (cdr ps) fname
+               (cons (vec "implicit-any" nm
+                          (cat "parameter '" nm "' in '" fname "' has implicit any type")
+                          (at p 2) (at p 3))
+                     ws)))))
+        ((and (eq pk 'list) (pairp (at p 1)) (pairp (cdr (at p 1)))
+              (eq (at (car (at p 1)) 0) 'sym))
+         (let* ((nm (at (car (at p 1)) 1))
+                (ty (nth 1 (at p 1)))
+                (is-any (and (eq (at ty 0) 'sym) (equal (at ty 1) "any"))))
+           (xac-wia-params (cdr ps) fname
+             (if is-any
+               (cons (vec "implicit-any" nm
+                          (cat "parameter '" nm "' in '" fname "' has explicit any type")
+                          (at ty 2) (at ty 3))
+                     ws)
+               ws))))
+        (t (xac-wia-params (cdr ps) fname ws))))))
+
+;; Check top-level `def`/`def-` forms (descending into `(module ...)` bodies) for implicit/explicit `any` signatures.
+(def- xac-wia-walk ((forms (list vec)) (ws (list vec))) -> (list vec)
+  (if (null forms)
+    (reverse ws)
+    (let* ((nd (car forms))
+           (h (xac-wu-head nd)))
+      (cond
+        ((and (equal h "module") (eq (at nd 0) 'list) (pairp (cdr (at nd 1))))
+         (xac-wia-walk (append (cdr (cdr (at nd 1))) (cdr forms)) ws))
+        ((and (or (equal h "def") (equal h "def-")) (eq (at nd 0) 'list)
+              (pairp (cdr (at nd 1))) (pairp (cdr (cdr (at nd 1)))))
+         (let* ((elems (at nd 1))
+                (nm-nd (nth 1 elems))
+                (fname (cond
+                         ((eq (at nm-nd 0) 'sym) (at nm-nd 1))
+                         ((and (eq (at nm-nd 0) 'list) (pairp (at nm-nd 1)) (eq (at (car (at nm-nd 1)) 0) 'sym))
+                          (at (car (at nm-nd 1)) 1))
+                         (t "")))
+                (p-nd (nth 2 elems))
+                (after (cdr (cdr (cdr elems)))))
+           (if (or (equal fname "") (fx= (at fname 0) 95) (not (eq (at p-nd 0) 'list)))
+             (xac-wia-walk (cdr forms) ws)
+             (let* ((ws1 (xac-wia-params (at p-nd 1) fname ws))
+                    (has-arrow (and (pairp after) (pairp (cdr after))
+                                    (eq (at (car after) 0) 'sym) (equal (at (car after) 1) "->")))
+                    (ret-any (and has-arrow (eq (at (nth 1 after) 0) 'sym) (equal (at (nth 1 after) 1) "any")))
+                    (ws2 (cond
+                           ((not has-arrow)
+                            (cons (vec "implicit-any" fname
+                                       (cat "function '" fname "' omits return type annotation (implicit any)")
+                                       (at nd 2) (at nd 3))
+                                  ws1))
+                           (ret-any
+                            (cons (vec "implicit-any" fname
+                                       (cat "function '" fname "' returns explicit any")
+                                       (at (nth 1 after) 2) (at (nth 1 after) 3))
+                                  ws1))
+                           (t ws1))))
+               (xac-wia-walk (cdr forms) ws2)))))
+        (t (xac-wia-walk (cdr forms) ws))))))
+
+;; Run `--warn=implicit-any` static check on user source `src` with fail-closed `xa-std-parse-lisp` parity checking.
+(def xac-warn-analyze-implicit-any ((src str)) -> (list vec) !try
+  (let ((pr (xa-try (lambda () (xa-std-parse-lisp src)))))
+    (if (not (eq (at pr 0) 'ok))
+      nil
+      (let* ((rtops (at pr 1))
+             (stops (xac-wu-parse-loop src 0 (len src) 1 0 nil nil))
+             (verified (if (or (null stops) (not (fx= (len stops) (len rtops))))
+                         nil
+                         (xac-wu-filter-parity stops rtops nil))))
+        (if (null verified) nil (xac-wia-walk verified nil))))))

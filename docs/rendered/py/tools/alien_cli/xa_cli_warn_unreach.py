@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 43 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 56 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -37,6 +37,9 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
+def al_map_get_or(m, k, d):  # preserves nil values when key is present
+    if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
+    return m[k] if k in m else d
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # True when byte `c` is a Lisp delimiter matching `xa-std-is-delim` in `src/xa_stdlib.aln`.
@@ -963,4 +966,354 @@ def xac_warn_analyze_unreachable(src: str) -> list[list[Any]]:
         else:
             info = xac_wu_collect_top_info(stops, {}, None, {})
             return xac_wu_walk(xac_wu_push_nodes(verified, {}, 0, None), src, info, None)
+
+# Extract constructor names from the variant clauses of a `(data TypeName (Ctor ...) ...)` spanned node,
+# skipping `:keyword` option pairs (e.g. `:derive (...)`).
+# local
+def xac_wne_data_ctors(vs: list[list[Any]], acc: list[str]) -> list[str]:
+    if (vs is None):
+        return reverse(acc)
+    else:
+        v = head(vs)
+        k = al_at(v, 0)
+        if (al_eq(k, sym("sym")) and (al_len(al_at(v, 1)) > 0) and al_num_eq(al_at(al_at(v, 1), 0), 58)):
+            return xac_wne_data_ctors((tail(tail(vs)) if pairp(tail(vs)) else None), acc)
+        elif (al_eq(k, sym("list")) and
+            pairp(al_at(v, 1)) and
+            al_eq(al_at(head(al_at(v, 1)), 0), sym("sym")) and
+            (al_len(al_at(head(al_at(v, 1)), 1)) > 0) and
+            al_num_eq(al_at(al_at(head(al_at(v, 1)), 1), 0), 58)):
+            return xac_wne_data_ctors(tail(vs), acc)
+        else:
+            cn = (al_at(v, 1) if al_eq(k, sym("sym")) else (al_at(head(al_at(v, 1)), 1) if (al_eq(k, sym("list")) and
+                pairp(al_at(v, 1)) and
+                al_eq(al_at(head(al_at(v, 1)), 0), sym("sym"))) else ""))
+            return xac_wne_data_ctors(tail(vs), (cons(cn, acc) if (al_len(cn) > 0) else acc))
+
+# Register constructors `ctors` for `tname` into `ctor-adt` (marking collisions across ADTs as `""`).
+# local
+def xac_wne_reg_ctors(ctors: list[str], tname: str, m: dict[Any, Any]) -> dict[Any, Any]:
+    if (ctors is None):
+        return m
+    else:
+        c = head(ctors)
+        prev = m.get(c)
+        val = (tname if (prev is None) else (tname if al_equal(prev, tname) else ""))
+        return xac_wne_reg_ctors(tail(ctors), tname, map_put(m, c, val))
+
+# Collect `(cons adt-ctors ctor-adt)` from top-level `(data ...)` forms (descending into `(module ...)` bodies);
+# duplicate ADT type names across modules are marked ambiguous (`nil`) to prevent cross-module false positives.
+# local
+def xac_wne_collect_adts(forms: list[list[Any]], adt_m: dict[Any, Any], c2a: dict[Any, Any]) -> tuple[dict[Any, Any], dict[Any, Any]]:
+    if (forms is None):
+        return cons(adt_m, c2a)
+    else:
+        nd = head(forms)
+        h = xac_wu_head(nd)
+        if (al_equal(h, "module") and al_eq(al_at(nd, 0), sym("list")) and pairp(tail(al_at(nd, 1)))):
+            sub = xac_wne_collect_adts(tail(tail(al_at(nd, 1))), adt_m, c2a)
+            return xac_wne_collect_adts(tail(forms), head(sub), tail(sub))
+        elif (al_equal(h, "data") and
+            al_eq(al_at(nd, 0), sym("list")) and
+            pairp(tail(al_at(nd, 1))) and
+            pairp(tail(tail(al_at(nd, 1))))):
+            tn_nd = nth(1, al_at(nd, 1))
+            tname = (al_at(tn_nd, 1) if al_eq(al_at(tn_nd, 0), sym("sym")) else (al_at(head(al_at(tn_nd, 1)), 1) if (al_eq(al_at(tn_nd, 0), sym("list")) and
+                pairp(al_at(tn_nd, 1)) and
+                al_eq(al_at(head(al_at(tn_nd, 1)), 0), sym("sym"))) else ""))
+            ctors = xac_wne_data_ctors(tail(tail(al_at(nd, 1))), None)
+            if ((al_len(tname) > 0) and pairp(ctors)):
+                dup = al_bool((tname in adt_m))
+                return xac_wne_collect_adts(tail(forms), map_put(adt_m, tname, (None if al_truthy(dup) else ctors)), xac_wne_reg_ctors(ctors, ("" if al_truthy(dup) else tname), c2a))
+            else:
+                return xac_wne_collect_adts(tail(forms), adt_m, c2a)
+        else:
+            return xac_wne_collect_adts(tail(forms), adt_m, c2a)
+
+# True when match arm `elems` carries a `:when` guard keyword at position 1.
+# local
+def xac_wne_guarded_p(elems: list[list[Any]]) -> bool:
+    return (
+        pairp(tail(elems)) and
+        (al_eq(al_at(nth(1, elems), 0), sym("sym")) and al_equal(al_at(nth(1, elems), 1), ":when"))
+    )
+
+# Fold one unguarded pattern worklist `pats` (expanding `(or p1 p2 ...)` subpatterns) into `(cons wild seen)`.
+# local
+def xac_wne_scan_pats(pats: list[list[Any]], c2a: dict[Any, Any], wild: bool, seen: dict[Any, Any]) -> tuple[bool, dict[Any, Any]]:
+    if ((pats is None) or al_truthy(wild)):
+        return cons(wild, seen)
+    else:
+        pat = head(pats)
+        pk = al_at(pat, 0)
+        if al_eq(pk, sym("sym")):
+            nm = al_at(pat, 1)
+            if (al_equal(nm, "_") or al_equal(nm, "else") or al_equal(nm, "otherwise")):
+                return xac_wne_scan_pats(tail(pats), c2a, True, seen)
+            elif (not (c2a.get(nm) is None)):
+                return xac_wne_scan_pats(tail(pats), c2a, wild, map_put(seen, nm, True))
+            elif (al_equal(nm, "nil") or
+                al_equal(nm, "t") or
+                al_equal(nm, "true") or
+                al_equal(nm, "false") or
+                ((al_len(nm) > 0) and al_num_eq(al_at(nm, 0), 58))):
+                return xac_wne_scan_pats(tail(pats), c2a, wild, seen)
+            else:
+                return xac_wne_scan_pats(tail(pats), c2a, True, seen)
+        elif (al_eq(pk, sym("list")) and
+            pairp(al_at(pat, 1)) and
+            al_eq(al_at(head(al_at(pat, 1)), 0), sym("sym"))):
+            cn = al_at(head(al_at(pat, 1)), 1)
+            if al_equal(cn, "or"):
+                return xac_wne_scan_pats(append(tail(al_at(pat, 1)), tail(pats)), c2a, wild, seen)
+            else:
+                return xac_wne_scan_pats(tail(pats), c2a, wild, (map_put(seen, cn, True) if (not (c2a.get(cn) is None)) else seen))
+        else:
+            return xac_wne_scan_pats(tail(pats), c2a, wild, seen)
+
+# Scan match arms `(pat body...)` returning `(cons has-catchall matched-ctor-set)`.
+# local
+def xac_wne_scan_arms(arms: list[list[Any]], c2a: dict[Any, Any], wild: bool, seen: dict[Any, Any]) -> tuple[bool, dict[Any, Any]]:
+    if ((arms is None) or al_truthy(wild)):
+        return cons(wild, seen)
+    else:
+        arm = head(arms)
+        if ((not al_eq(al_at(arm, 0), sym("list"))) or (al_at(arm, 1) is None)):
+            return xac_wne_scan_arms(tail(arms), c2a, wild, seen)
+        else:
+            elems = al_at(arm, 1)
+            pat = head(elems)
+            if al_truthy(xac_wne_guarded_p(elems)):
+                return xac_wne_scan_arms(tail(arms), c2a, wild, seen)
+            else:
+                pr = xac_wne_scan_pats([pat], c2a, wild, seen)
+                return xac_wne_scan_arms(tail(arms), c2a, head(pr), tail(pr))
+
+# Resolve matched constructor keys to a single unambiguous ADT type name, or "".
+# local
+def xac_wne_match_adt(ks: list[str], c2a: dict[Any, Any], cur: str) -> str:
+    if (ks is None):
+        return cur
+    else:
+        tn = al_map_get_or(c2a, head(ks), "")
+        if al_equal(tn, ""):
+            return ""
+        elif al_equal(cur, ""):
+            return xac_wne_match_adt(tail(ks), c2a, tn)
+        elif al_equal(cur, tn):
+            return xac_wne_match_adt(tail(ks), c2a, cur)
+        else:
+            return ""
+
+# Filter `ctors` keeping those absent from `seen`.
+# local
+def xac_wne_missing(ctors: list[str], seen: dict[Any, Any], acc: list[str]) -> list[str]:
+    if (ctors is None):
+        return reverse(acc)
+    else:
+        return xac_wne_missing(tail(ctors), seen, (cons(head(ctors), acc) if (seen.get(head(ctors)) is None) else acc))
+
+# Walk spanned AST stack checking `(match ...)` forms for non-exhaustive ADT coverage (skipping quoted/macro bodies).
+# local
+def xac_wne_walk(stk: list[list[Any]], adt_m: dict[Any, Any], c2a: dict[Any, Any], ws: list[list[Any]]) -> list[list[Any]]:
+    if (stk is None):
+        return reverse(ws)
+    else:
+        nd = head(stk)
+        rest = tail(stk)
+        k = al_at(nd, 0)
+        if (not al_eq(k, sym("list"))):
+            return xac_wne_walk(rest, adt_m, c2a, ws)
+        else:
+            elems = al_at(nd, 1)
+            h = xac_wu_head(nd)
+            if (al_equal(h, "quote") or al_equal(h, "quasiquote") or al_equal(h, "defmacro")):
+                return xac_wne_walk(rest, adt_m, c2a, ws)
+            else:
+                ws1 = (
+                    (
+                        lambda sr:
+                            (
+                                lambda tname:
+                                    (
+                                        lambda ctors:
+                                            (
+                                                lambda miss:
+                                                    (
+                                                        cons(
+                                                            [
+                                                                "non-exhaustive",
+                                                                tname,
+                                                                ("non-exhaustive match on " + tname + ": missing " + string_join(miss, ", ")),
+                                                                al_at(nd, 2),
+                                                                al_at(nd, 3)
+                                                            ],
+                                                            ws
+                                                        )
+                                                        if pairp(miss)
+                                                        else ws
+                                                    )
+                                            )((None if (ctors is None) else xac_wne_missing(ctors, tail(sr), None)))
+                                    )((None if al_equal(tname, "") else al_map_get_or(adt_m, tname, None)))
+                            )(("" if al_truthy(head(sr)) else xac_wne_match_adt(map_keys(tail(sr)), c2a, "")))
+                    )(xac_wne_scan_arms(tail(tail(elems)), c2a, None, {}))
+                    if (al_equal(h, "match") and pairp(tail(elems)) and pairp(tail(tail(elems))))
+                    else ws
+                )
+                return xac_wne_walk(append(elems, rest), adt_m, c2a, ws1)
+
+# Run `--warn=non-exhaustive` static ADT match exhaustiveness check on user source `src`.
+# !caps: !try
+def xac_warn_analyze_non_exhaustive(src: str) -> list[list[Any]]:
+    pr = xa_try((lambda : xa_std_parse_lisp(src)))
+    if (not al_eq(al_at(pr, 0), sym("ok"))):
+        return None
+    else:
+        rtops = al_at(pr, 1)
+        stops = xac_wu_parse_loop(src, 0, al_len(src), 1, 0, None, None)
+        verified = (
+            None
+            if ((stops is None) or (not al_num_eq(al_len(stops), al_len(rtops))))
+            else xac_wu_filter_parity(stops, rtops, None)
+        )
+        if (verified is None):
+            return None
+        else:
+            adts = xac_wne_collect_adts(verified, {}, {})
+            if al_num_eq(al_len(head(adts)), 0):
+                return None
+            else:
+                return xac_wne_walk(verified, head(adts), tail(adts), None)
+
+# Check parameter list `ps` of function `fname` for untyped or explicit `any` parameters.
+# local
+def xac_wia_params(ps: list[list[Any]], fname: str, ws: list[list[Any]]) -> list[list[Any]]:
+    if (ps is None):
+        return ws
+    else:
+        p = head(ps)
+        pk = al_at(p, 0)
+        if al_eq(pk, sym("sym")):
+            nm = al_at(p, 1)
+            if (al_equal(nm, "&rest") or
+                al_equal(nm, "&optional") or
+                al_equal(nm, "&key") or
+                al_equal(nm, "&body") or
+                ((al_len(nm) > 0) and al_num_eq(al_at(nm, 0), 95))):
+                return xac_wia_params(tail(ps), fname, ws)
+            else:
+                return xac_wia_params(tail(ps), fname, cons(
+                    [
+                        "implicit-any",
+                        nm,
+                        ("parameter '" + nm + "' in '" + fname + "' has implicit any type"),
+                        al_at(p, 2),
+                        al_at(p, 3)
+                    ],
+                    ws
+                ))
+        elif (al_eq(pk, sym("list")) and
+            pairp(al_at(p, 1)) and
+            pairp(tail(al_at(p, 1))) and
+            al_eq(al_at(head(al_at(p, 1)), 0), sym("sym"))):
+            nm = al_at(head(al_at(p, 1)), 1)
+            ty = nth(1, al_at(p, 1))
+            is_any = (al_eq(al_at(ty, 0), sym("sym")) and al_equal(al_at(ty, 1), "any"))
+            return xac_wia_params(tail(ps), fname, (
+                cons(
+                    [
+                        "implicit-any",
+                        nm,
+                        ("parameter '" + nm + "' in '" + fname + "' has explicit any type"),
+                        al_at(ty, 2),
+                        al_at(ty, 3)
+                    ],
+                    ws
+                )
+                if al_truthy(is_any)
+                else ws
+            ))
+        else:
+            return xac_wia_params(tail(ps), fname, ws)
+
+# Check top-level `def`/`def-` forms (descending into `(module ...)` bodies) for implicit/explicit `any` signatures.
+# local
+def xac_wia_walk(forms: list[list[Any]], ws: list[list[Any]]) -> list[list[Any]]:
+    if (forms is None):
+        return reverse(ws)
+    else:
+        nd = head(forms)
+        h = xac_wu_head(nd)
+        if (al_equal(h, "module") and al_eq(al_at(nd, 0), sym("list")) and pairp(tail(al_at(nd, 1)))):
+            return xac_wia_walk(append(tail(tail(al_at(nd, 1))), tail(forms)), ws)
+        elif ((al_equal(h, "def") or al_equal(h, "def-")) and
+            al_eq(al_at(nd, 0), sym("list")) and
+            pairp(tail(al_at(nd, 1))) and
+            pairp(tail(tail(al_at(nd, 1))))):
+            elems = al_at(nd, 1)
+            nm_nd = nth(1, elems)
+            fname = (al_at(nm_nd, 1) if al_eq(al_at(nm_nd, 0), sym("sym")) else (al_at(head(al_at(nm_nd, 1)), 1) if (al_eq(al_at(nm_nd, 0), sym("list")) and
+                pairp(al_at(nm_nd, 1)) and
+                al_eq(al_at(head(al_at(nm_nd, 1)), 0), sym("sym"))) else ""))
+            p_nd = nth(2, elems)
+            after = tail(tail(tail(elems)))
+            if (al_equal(fname, "") or
+                al_num_eq(al_at(fname, 0), 95) or
+                (not al_eq(al_at(p_nd, 0), sym("list")))):
+                return xac_wia_walk(tail(forms), ws)
+            else:
+                ws1 = xac_wia_params(al_at(p_nd, 1), fname, ws)
+                has_arrow = (
+                    pairp(after) and
+                    (
+                        pairp(tail(after)) and
+                        (al_eq(al_at(head(after), 0), sym("sym")) and al_equal(al_at(head(after), 1), "->"))
+                    )
+                )
+                ret_any = (
+                    (al_eq(al_at(nth(1, after), 0), sym("sym")) and al_equal(al_at(nth(1, after), 1), "any"))
+                    if al_truthy(has_arrow)
+                    else None
+                )
+                ws2 = (cons(
+                    [
+                        "implicit-any",
+                        fname,
+                        ("function '" + fname + "' omits return type annotation (implicit any)"),
+                        al_at(nd, 2),
+                        al_at(nd, 3)
+                    ],
+                    ws1
+                ) if (not al_truthy(has_arrow)) else (cons(
+                    [
+                        "implicit-any",
+                        fname,
+                        ("function '" + fname + "' returns explicit any"),
+                        al_at(nth(1, after), 2),
+                        al_at(nth(1, after), 3)
+                    ],
+                    ws1
+                ) if al_truthy(ret_any) else ws1))
+                return xac_wia_walk(tail(forms), ws2)
+        else:
+            return xac_wia_walk(tail(forms), ws)
+
+# Run `--warn=implicit-any` static check on user source `src` with fail-closed `xa-std-parse-lisp` parity checking.
+# !caps: !try
+def xac_warn_analyze_implicit_any(src: str) -> list[list[Any]]:
+    pr = xa_try((lambda : xa_std_parse_lisp(src)))
+    if (not al_eq(al_at(pr, 0), sym("ok"))):
+        return None
+    else:
+        rtops = al_at(pr, 1)
+        stops = xac_wu_parse_loop(src, 0, al_len(src), 1, 0, None, None)
+        verified = (
+            None
+            if ((stops is None) or (not al_num_eq(al_len(stops), al_len(rtops))))
+            else xac_wu_filter_parity(stops, rtops, None)
+        )
+        if (verified is None):
+            return None
+        else:
+            return xac_wia_walk(verified, None)
 

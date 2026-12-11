@@ -1962,7 +1962,7 @@ inline std::string al_string_downcase(std::string s) {
   [[maybe_unused]] const auto _x_th_45 = xa_be_wasm_mput("across", across, _x_th_44);
   [[maybe_unused]] const auto _x_th_46 = xa_be_wasm_mput(
     "ssync",
-    xa_be_wasm_ssync_skip(blks, infos, nb, across, bparams),
+    xa_be_wasm_ssync_skip(blks, infos, nb, across, bparams, al_head(sl)),
     _x_th_45
   );
   [[maybe_unused]] const auto _x_th_47 = xa_be_wasm_mput("bidx", al_nth(int64_t{1}, cfg), _x_th_46);

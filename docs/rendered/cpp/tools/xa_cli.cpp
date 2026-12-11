@@ -1321,7 +1321,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   } else if (al_truthy(al_get(opts, "fast"))) {
     return al_cons("compile", "--acr cannot be combined with --fast");
   } else if ((al_truthy(al_get(opts, "xao-cache")) || al_truthy(al_get(opts, "auto-xao"))) &&
-    al_truthy(xac_a64_target_p(opts))) {
+    (!(al_equal(xac_xao_link_target(opts), "x86_64-linux")))) {
     return al_cons("compile", "--acr with --xao-cache or --auto-xao is currently supported for x86-64-linux only");
   } else if ((al_truthy(al_get(opts, "xao-cache")) || al_truthy(al_get(opts, "auto-xao"))) &&
     al_truthy(al_get(opts, "acr-rt-qos"))) {
@@ -1472,6 +1472,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     return "--wasm-min-pages";
   } else if (!(al_is_null(al_get(opts, "wasm-max-pages")))) {
     return "--wasm-max-pages";
+  } else if (!(al_is_null(al_get(opts, "wasm-stack-size")))) {
+    return "--wasm-stack-size";
   } else {
     return nullptr;
   }
@@ -1628,7 +1630,10 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     (!xac_has_action_after_assemble(opts)) &&
     (!al_is_null(mt_flag))) {
     return al_cons("cli", al_cat(mt_flag, " cannot be combined with --assemble"));
-  } else if ((!al_truthy(xac_elf_exe_target_p(opts))) && (!(al_is_null(al_get(opts, "bin"))))) {
+  } else if ((!al_truthy(xac_elf_exe_target_p(opts))) &&
+    (!(al_is_null(al_get(opts, "bin")))) &&
+    (!(((!(al_is_null(al_get(opts, "xao-cache")))) || al_truthy(al_get(opts, "auto-xao"))) &&
+      al_truthy(xac_xao_target_p(opts))))) {
     return al_cons("compile", al_cat("--out-elf is not supported on ", tgt, " (", xac_obj_only_hint(opts), ")"));
   } else if (al_truthy(wasm) && (!al_is_null(xac_link_mode(opts)))) {
     return al_cons("compile", al_cat("--", xac_link_mode(opts), " is not supported on ", tgt, " (wasm32 has no native link step; the --out-obj <path.wasm> module is the final artifact)"));
@@ -1682,11 +1687,17 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       al_truthy(al_get(opts, "lib")))) {
     return al_cons("cli", "--run cannot be combined with --out-obj, --lib, --link-shared, or --link-staticlib");
   } else if (((!(al_is_null(al_get(opts, "xao-cache")))) || al_truthy(al_get(opts, "auto-xao"))) &&
-    (al_truthy(xac_obj_mode_p(opts)) || (!al_truthy(xac_elf_exe_target_p(opts))))) {
-    return al_cons("compile", "--xao-cache/--auto-xao only supports Linux ELF builds (not --out-obj, --link-*, or Apple/Android/Windows/wasm32 targets)");
+    (al_truthy(xac_obj_mode_p(opts)) || (!al_truthy(xac_xao_target_p(opts))))) {
+    return al_cons("compile", "--xao-cache/--auto-xao supports Linux ELF64, Apple Silicon (darwin/ios/ios-sim), and Windows x64 COFF targets (without --out-obj/--link-*/--lib)");
+  } else if (((!(al_is_null(al_get(opts, "xao-cache")))) || al_truthy(al_get(opts, "auto-xao"))) &&
+    (!al_truthy(xac_elf_exe_target_p(opts))) &&
+    (!(al_is_null(al_get(opts, "gc-size"))))) {
+    return al_cons("compile", "--gc-size cannot be combined with --xao-cache/--auto-xao on Apple Silicon or Windows targets");
   } else if ((!al_truthy(xac_elf_exe_target_p(opts))) &&
     al_is_null(nc_flag) &&
     (!al_truthy(xac_obj_mode_p(opts))) &&
+    (!(((!(al_is_null(al_get(opts, "xao-cache")))) || al_truthy(al_get(opts, "auto-xao"))) &&
+      al_truthy(xac_xao_target_p(opts)))) &&
     ((!(al_is_null(al_get(opts, "file")))) || (!(al_is_null(al_get(opts, "manifest")))))) {
     return al_cons("compile", al_cat("--out-elf is not supported on ", tgt, " (", xac_obj_only_hint(opts), ")"));
   } else {

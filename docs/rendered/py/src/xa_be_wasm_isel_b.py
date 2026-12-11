@@ -1089,7 +1089,7 @@ def xa_be_wasm_mk_fx(fn, dm, flm, rt_p, mc):
     __th_43 = xa_be_wasm_mput("has-hnd", has_hnd, __th_42)
     __th_44 = xa_be_wasm_mput("noguard", xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "noguard"), __th_43)
     __th_45 = xa_be_wasm_mput("across", across, __th_44)
-    __th_46 = xa_be_wasm_mput("ssync", xa_be_wasm_ssync_skip(blks, infos, nb, across, bparams), __th_45)
+    __th_46 = xa_be_wasm_mput("ssync", xa_be_wasm_ssync_skip(blks, infos, nb, across, bparams, head(sl)), __th_45)
     __th_47 = xa_be_wasm_mput("bidx", nth(1, cfg), __th_46)
     __th_48 = xa_be_wasm_mput("bparams", bparams, __th_47)
     __th_49 = xa_be_wasm_mput("nb", nb, __th_48)

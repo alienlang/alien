@@ -1099,7 +1099,7 @@ func xacAcrConflictErr(opts XacOpts) any {
 	} else if alTruthy(alGet(opts, "fast")) {
 		return alCons("compile", "--acr cannot be combined with --fast")
 	} else if ((alTruthy(alGet(opts, "xao-cache")) || alTruthy(alGet(opts, "auto-xao"))) &&
-		alTruthy(xacA64TargetP(opts))) {
+		(!(alEqual(xacXaoLinkTarget(opts), "x86_64-linux")))) {
 		return alCons("compile", "--acr with --xao-cache or --auto-xao is currently supported for x86-64-linux only")
 	} else if ((alTruthy(alGet(opts, "xao-cache")) || alTruthy(alGet(opts, "auto-xao"))) &&
 		alTruthy(alGet(opts, "acr-rt-qos"))) {
@@ -1250,6 +1250,8 @@ func xacFirstWasmFlag(opts XacOpts) any {
 		return "--wasm-min-pages"
 	} else if (!(alGet(opts, "wasm-max-pages") == nil)) {
 		return "--wasm-max-pages"
+	} else if (!(alGet(opts, "wasm-stack-size") == nil)) {
+		return "--wasm-stack-size"
 	} else {
 		return nil
 	}
@@ -1406,7 +1408,10 @@ func xacMtConflictErr(opts XacOpts) any {
 		(!alTruthy(xacHasActionAfterAssemble(opts))) &&
 		(!(mtFlag == nil))) {
 		return alCons("cli", alCat(mtFlag, " cannot be combined with --assemble"))
-	} else if ((!alTruthy(xacElfExeTargetP(opts))) && (!(alGet(opts, "bin") == nil))) {
+	} else if ((!alTruthy(xacElfExeTargetP(opts))) &&
+		(!(alGet(opts, "bin") == nil)) &&
+		(!(((!(alGet(opts, "xao-cache") == nil)) || alTruthy(alGet(opts, "auto-xao"))) &&
+			alTruthy(xacXaoTargetP(opts))))) {
 		return alCons("compile", alCat("--out-elf is not supported on ", tgt, " (", xacObjOnlyHint(opts), ")"))
 	} else if (alTruthy(wasm) && (!(xacLinkMode(opts) == nil))) {
 		return alCons("compile", alCat("--", xacLinkMode(opts), " is not supported on ", tgt, " (wasm32 has no native link step; the --out-obj <path.wasm> module is the final artifact)"))
@@ -1459,11 +1464,17 @@ func xacMtConflictErr(opts XacOpts) any {
 			alTruthy(alGet(opts, "lib")))) {
 		return alCons("cli", "--run cannot be combined with --out-obj, --lib, --link-shared, or --link-staticlib")
 	} else if (((!(alGet(opts, "xao-cache") == nil)) || alTruthy(alGet(opts, "auto-xao"))) &&
-		(alTruthy(xacObjModeP(opts)) || (!alTruthy(xacElfExeTargetP(opts))))) {
-		return alCons("compile", "--xao-cache/--auto-xao only supports Linux ELF builds (not --out-obj, --link-*, or Apple/Android/Windows/wasm32 targets)")
+		(alTruthy(xacObjModeP(opts)) || (!alTruthy(xacXaoTargetP(opts))))) {
+		return alCons("compile", "--xao-cache/--auto-xao supports Linux ELF64, Apple Silicon (darwin/ios/ios-sim), and Windows x64 COFF targets (without --out-obj/--link-*/--lib)")
+	} else if (((!(alGet(opts, "xao-cache") == nil)) || alTruthy(alGet(opts, "auto-xao"))) &&
+		(!alTruthy(xacElfExeTargetP(opts))) &&
+		(!(alGet(opts, "gc-size") == nil))) {
+		return alCons("compile", "--gc-size cannot be combined with --xao-cache/--auto-xao on Apple Silicon or Windows targets")
 	} else if ((!alTruthy(xacElfExeTargetP(opts))) &&
 		(ncFlag == nil) &&
 		(!alTruthy(xacObjModeP(opts))) &&
+		(!(((!(alGet(opts, "xao-cache") == nil)) || alTruthy(alGet(opts, "auto-xao"))) &&
+			alTruthy(xacXaoTargetP(opts)))) &&
 		((!(alGet(opts, "file") == nil)) || (!(alGet(opts, "manifest") == nil)))) {
 		return alCons("compile", alCat("--out-elf is not supported on ", tgt, " (", xacObjOnlyHint(opts), ")"))
 	} else {

@@ -1,0 +1,170 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/m8_xao_wasm_stack_warn_test.aln -- Verifies Phase 8 Track M3:
+;;; 1. Non-Linux `alien --xao-cache` (with & without `-g` / `--debug-prefix-map`) for Apple Silicon & Win64 COFF,
+;;;    plus fail-closed rejection on Android, Wasm32, and non-Linux `--gc-size`.
+;;; 2. Wasm32 interference-graph shadow-frame slot compaction (10->1), sound `ssync` same-slot invalidation,
+;;;    H1 slot-share regression, and `--wasm-stack-size <128..16384>` KiB flag + `--verify-ir` + max-pages guard.
+;;; 3. XIF1 `raw-f64-v2` & `raw-mv` cross-unit `abi-entry` metadata + rep-consistency validation.
+;;; 4. Opt-in `--warn=non-exhaustive` (incl. `or`-patterns) & `--warn=implicit-any` (explicit opt-in outside `all`).
+
+(import str :as s)
+(import sh :as sh)
+
+;; Print one test result line and return 0 on pass, 1 on failure.
+(def- report ((ok bool) (label str) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) 0)
+    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+
+;; Build a multi-safepoint Wasm32 program exercising sequential live vals, deep recursion, and shared-slot edges.
+(def- wasm-stack-src () -> str
+  (string-join
+    (list
+      "(def- seq-allocs ((x i64)) -> i64"
+      "  (let* ((a (cons x (cons (fx+ x 1) nil)))"
+      "         (s0 (fx+ (car a) (cadr a)))"
+      "         (b (cons s0 (cons (fx+ x 2) nil)))"
+      "         (s1 (fx+ (car b) (cadr b)))"
+      "         (c (cons s1 (cons (fx+ x 3) nil)))"
+      "         (s2 (fx+ (car c) (cadr c)))"
+      "         (d (cons s2 (cons (fx+ x 4) nil))))"
+      "    (fx+ (car d) (cadr d))))"
+      "(def- rec-depth ((n i64)) -> i64"
+      "  (if (fx<= n 0) 0 (let ((p (cons n nil))) (fx+ (car p) (rec-depth (fx- n 1))))))"
+      "(def- mk-pair ((v i64)) -> any (cons v (cons (fx+ v 100) nil)))"
+      "(def- read-car ((p any)) -> i64 (car p))"
+      "(def- slot-share-edge ((seed i64)) -> i64"
+      "  (let ((x (mk-pair seed)))"
+      "    (let ((_g (mk-pair (fx+ seed 1))))"
+      "      (let ((y (mk-pair (fx+ seed 2))))"
+      "        (let ((rx (read-car x)))"
+      "          (fx+ (fx* rx 1000) (car y)))))))"
+      "(def xa-cli-main () -> i64 !io"
+      "  (print (cat \"WSTK:\" (str (seq-allocs 10)) \":\" (str (rec-depth 120)) \":\" (str (slot-share-edge 7)))) 0)")
+    "\n"))
+
+;; Entry point: run all Track M3 checks (non-Linux XAO -g, Wasm slot compaction & stack-size, XIF1 ABI, --warn=*).
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((alien "./build/alien")
+        (comp "./build/alien-compiler"))
+    (if (or (not (sh/exec-p alien)) (not (sh/exec-p comp)))
+      (progn (print "[FAIL] m8_xao_wasm_stack_warn_test requires ./build/alien and ./build/alien-compiler") 1)
+      (let* ((tdir (sh/mktemp-dir "m8_t3"))
+             (rs (sh/exec-cmd (list comp "--call" "xa-be-wasm-slot-compact-selftest-cli") ""))
+             (f1 (report (and (fx= (vec-ref rs 0) 0) (s/contains (vec-ref rs 1) "[PASS]"))
+                         "Wasm32 slot compaction (10->1, 4->4), ssync kill, stack-kib & XIF1 raw-f64-v2/raw-mv"
+                         (cat (vec-ref rs 1) (vec-ref rs 2))))
+             (xapp (sh/path-join tdir "xapp.aln"))
+             (_wx (write-file xapp "(def- add3 ((a i64) (b i64)) -> i64 (fx+ a (fx+ b 3)))\n(def xa-cli-main () -> i64 !io (print (str (add3 10 29))) 0)\n"))
+             (xc-mac (sh/path-join tdir "xc_mac"))
+             (xc-win (sh/path-join tdir "xc_win"))
+             (out-mac (sh/path-join tdir "out_mac.a"))
+             (out-win (sh/path-join tdir "out_win.lib"))
+             (rmac (sh/exec-cmd (list alien "--target" "aarch64-apple-darwin" "--xao-cache" xc-mac "-g"
+                                      "--debug-prefix-map" (cat tdir "=/m8dbg") "--file" xapp "--bin" out-mac) ""))
+             (rmac-ng (sh/exec-cmd (list alien "--target" "aarch64-apple-darwin" "--xao-cache" xc-mac
+                                         "--file" xapp "--bin" (sh/path-join tdir "out_mac_ng.a")) ""))
+             (rwin (sh/exec-cmd (list alien "--target" "x86-64-pc-windows-msvc" "--xao-cache" xc-win "-g"
+                                      "--debug-prefix-map" (cat tdir "=/m8dbg") "--file" xapp "--bin" out-win) ""))
+             (rwin-ng (sh/exec-cmd (list alien "--target" "x86-64-pc-windows-msvc" "--xao-cache" xc-win
+                                         "--file" xapp "--bin" (sh/path-join tdir "out_win_ng.lib")) ""))
+             (randr-x (sh/exec-cmd (list alien "--target" "aarch64-linux-android" "--xao-cache" xc-mac "-g"
+                                         "--file" xapp "--bin" (sh/path-join tdir "bad_andr.a")) ""))
+             (rgc-x (sh/exec-cmd (list alien "--target" "aarch64-apple-darwin" "--xao-cache" xc-mac "--gc-size" "65536"
+                                       "--file" xapp "--bin" (sh/path-join tdir "bad_gc.a")) ""))
+             (rwasm-x (sh/exec-cmd (list alien "--target" "wasm32-wasi" "--xao-cache" xc-mac "-g"
+                                         "--file" xapp "--bin" (sh/path-join tdir "bad.wasm")) ""))
+             (rrun-x (sh/exec-cmd (list alien "--target" "x86-64-pc-windows-msvc" "--xao-cache" xc-win
+                                        "--run" "xa-cli-main" "--file" xapp) ""))
+             (mac-bytes (if (sh/file-p out-mac) (read-file out-mac) ""))
+             (win-bytes (if (sh/file-p out-win) (read-file out-win) ""))
+             (f2 (report (and (fx= (vec-ref rmac 0) 0) (fx= (vec-ref rmac-ng 0) 0) (fx> (len mac-bytes) 1000)
+                              (s/starts-with mac-bytes "!<arch>\n") (s/contains mac-bytes "__debug_info")
+                              (s/contains mac-bytes "/m8dbg/xapp.aln"))
+                         "alien --target aarch64-apple-darwin --xao-cache (with & without -g) emits BSD .a + DWARF"
+                         (cat "rc=" (str (vec-ref rmac 0)) " ng=" (str (vec-ref rmac-ng 0)) " err=" (vec-ref rmac 2))))
+             (f3 (report (and (fx= (vec-ref rwin 0) 0) (fx= (vec-ref rwin-ng 0) 0) (fx> (len win-bytes) 1000)
+                              (s/starts-with win-bytes "!<arch>\n") (s/contains win-bytes ".debug_info")
+                              (s/contains win-bytes "/m8dbg/xapp.aln"))
+                         "alien --target x86-64-pc-windows-msvc --xao-cache (with & without -g) emits COFF .lib + DWARF"
+                         (cat "rc=" (str (vec-ref rwin 0)) " ng=" (str (vec-ref rwin-ng 0)) " err=" (vec-ref rwin 2))))
+             (f4 (report (and (not (fx= (vec-ref rwasm-x 0) 0))
+                              (not (fx= (vec-ref randr-x 0) 0))
+                              (not (fx= (vec-ref rgc-x 0) 0))
+                              (not (fx= (vec-ref rrun-x 0) 0)))
+                         "wasm32/android --xao-cache -g, non-Linux --gc-size, and cross --xao-cache --run rejected fail-closed"
+                         (cat "wasm=" (str (vec-ref rwasm-x 0)) " andr=" (str (vec-ref randr-x 0)) " gc=" (str (vec-ref rgc-x 0)) " run=" (str (vec-ref rrun-x 0)))))
+             (wfp (sh/path-join tdir "wstk.aln"))
+             (_ww (write-file wfp (wasm-stack-src)))
+             (bw1 (sh/path-join tdir "wstk128.wasm"))
+             (bw2 (sh/path-join tdir "wstk2048.wasm"))
+             (cw1 (sh/exec-cmd (list alien "--target" "wasm32-wasi" "-O2" "--wasm-compact" "--wasm-stack-size" "128"
+                                     "--verify-ir" "--file" wfp "--out-obj" bw1) ""))
+             (cw2 (sh/exec-cmd (list alien "--target" "wasm32-wasi" "-O2" "--wasm-stack-size" "2048"
+                                     "--verify-ir" "--file" wfp "--out-obj" bw2) ""))
+             (cw-lo (sh/exec-cmd (list alien "--target" "wasm32-wasi" "--wasm-stack-size" "64"
+                                       "--file" wfp "--out-obj" (sh/path-join tdir "bad_lo.wasm")) ""))
+             (cw-hi (sh/exec-cmd (list alien "--target" "wasm32-wasi" "--wasm-stack-size" "32768"
+                                       "--file" wfp "--out-obj" (sh/path-join tdir "bad_hi.wasm")) ""))
+             (cw-mp (sh/exec-cmd (list alien "--target" "wasm32-wasi" "--wasm-stack-size" "16384" "--wasm-max-pages" "64"
+                                       "--file" wfp "--out-obj" (sh/path-join tdir "bad_mp.wasm")) ""))
+             (f5 (report (and (fx= (vec-ref cw1 0) 0) (fx= (vec-ref cw2 0) 0)
+                              (not (fx= (vec-ref cw-lo 0) 0)) (not (fx= (vec-ref cw-hi 0) 0))
+                              (not (fx= (vec-ref cw-mp 0) 0)))
+                         "wasm32 --wasm-stack-size 128/2048 --verify-ir compile + 64/32768/max-pages-exceeded rejected"
+                         (cat (vec-ref cw1 2) " " (vec-ref cw2 2) " mp=" (str (vec-ref cw-mp 0)))))
+             (node (sh/which "node"))
+             (f6 (cond
+                   ((fx> f5 0) 0)
+                   ((null node) (progn (print "[SKIP] wasm32 --wasm-stack-size node execution: node not found") 0))
+                   (t
+                    (let* ((js "const fs=require('fs'),{WASI}=require('wasi');(async()=>{const w=new WASI({version:'preview1',args:['m']});const m=await WebAssembly.compile(fs.readFileSync(process.argv[1]));const inst=await WebAssembly.instantiate(m,{wasi_snapshot_preview1:w.wasiImport});w.start(inst);})();")
+                           (n1 (sh/exec-cmd (list node "-e" js bw1) ""))
+                           (n2 (sh/exec-cmd (list node "-e" js bw2) ""))
+                           (o1 (s/trim (vec-ref n1 1)))
+                           (o2 (s/trim (vec-ref n2 1))))
+                      (report (and (fx= (vec-ref n1 0) 0) (fx= (vec-ref n2 0) 0)
+                                   (equal o1 "WSTK:60:7260:7009") (equal o2 o1))
+                              "wasm32 compacted shadow frames (incl. H1 slot-share edge) + --wasm-stack-size exact Node output"
+                              (cat "o1=" o1 " o2=" o2))))))
+             (wbad (sh/path-join tdir "wbad.aln"))
+             (_wb (write-file wbad
+                    (string-join
+                      (list
+                        "(data Color (Red) (Green) (Blue))"
+                        "(def- pick ((c Color)) -> i64 (match c ((Red) 1) ((Green) :when t 2)))"
+                        "(def- ok-pick ((c Color)) -> i64 (match c ((Red) 1) (_ 0)))"
+                        "(def- loose (x (y any)) (fx+ (pick (Red)) (ok-pick (Blue))))"
+                        "(def xa-cli-main () -> i64 !io (print (str (loose 1 2))) 0)")
+                      "\n")))
+             (wbin (sh/path-join tdir "wbin"))
+             (rwn (sh/exec-cmd (list alien "--warn=non-exhaustive,implicit-any" "-Werror" "--json" "--file" wbad "--bin" wbin) ""))
+             (rwe (sh/exec-cmd (list alien "--warn=all" "-Werror" "--file" wbad "--bin" (sh/path-join tdir "werr_bin")) ""))
+             (wclean (sh/path-join tdir "wclean.aln"))
+             (_wc (write-file wclean
+                    (string-join
+                      (list
+                        "(data Mode (A) (B) (C))"
+                        "(def- to-i ((m Mode)) -> i64 (match m ((or (A) (B)) 1) ((C) 2)))"
+                        "(def- untyped-ok (x) (fx+ x 1))"
+                        "(def xa-cli-main () -> i64 !io (print (str (fx+ (to-i (A)) (untyped-ok 4)))) 0)")
+                      "\n")))
+             (rwc (sh/exec-cmd (list alien "--warn=all" "-Werror" "--file" wclean "--bin" (sh/path-join tdir "wclean_bin")) ""))
+             (rwi (sh/exec-cmd (list alien "--warn=implicit-any" "-Werror" "--file" wclean "--bin" (sh/path-join tdir "wimp_bin")) ""))
+             (wout (vec-ref rwn 1))
+             (f7 (report (and (not (fx= (vec-ref rwn 0) 0))
+                              (not (sh/file-p wbin))
+                              (s/contains wout "\"non-exhaustive\"")
+                              (s/contains wout "Green, Blue")
+                              (s/contains wout "\"implicit-any\"")
+                              (not (fx= (vec-ref rwe 0) 0))
+                              (not (sh/file-p (sh/path-join tdir "werr_bin")))
+                              (fx= (vec-ref rwc 0) 0)
+                              (not (fx= (vec-ref rwi 0) 0)))
+                         "--warn=non-exhaustive (incl. or-pat) & --warn=implicit-any (explicit opt-in outside all), -Werror"
+                         (cat "rwn=" (str (vec-ref rwn 0)) " rwc=" (str (vec-ref rwc 0)) " rwi=" (str (vec-ref rwi 0)) " err=" (vec-ref rwc 2))))
+             (fails (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 f7))))))))
+        (if (fx= fails 0) (sh/rm-rf tdir) (print (cat "[INFO] kept failing artifacts in " tdir)))
+        (print (cat "=== m8_xao_wasm_stack_warn_test: " (if (fx= fails 0) "PASS" "FAIL")
+                    " (" (str fails) " failures) ==="))
+        (if (fx= fails 0) 0 1)))))

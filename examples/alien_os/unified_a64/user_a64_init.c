@@ -80,7 +80,12 @@ int main(void) {
   /* 4. Supervision & orderly respawn/exit loop. */
   for (;;) {
     uint64_t src_word = 0ULL;
-    int64_t msg = u_sys_ipc_wait(&src_word);
+    uint64_t rx_page_va = 0ULL;
+    int64_t msg = u_sys_ipc_wait_ex(&src_word, &rx_page_va);
+    if (rx_page_va != 0ULL) {
+      u_memset((uint8_t *)(uintptr_t)rx_page_va, 0, A64_AOSKBLK1_SECTOR_BYTES);
+      (void)u_sys_ipc_send_move(0ULL, 0ULL, rx_page_va, A64_IPC_F_MOVE_PAGE);
+    }
     if (msg < 0LL) {
       continue;
     }

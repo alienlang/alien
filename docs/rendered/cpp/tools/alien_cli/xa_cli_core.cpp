@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 242 fns, 0 structs | 53 effectful]
+// [Alien pure view (cpp) | 245 fns, 0 structs | 53 effectful]
 // effects: sys-exec=7
 
 #include <any>
@@ -2485,7 +2485,7 @@ template <typename A = AlVal>
   (void)(al_print("  -g, --debug-info          Add DWARF debug info, unwind tables and symbols (x86-64/AArch64 Linux, Apple Mach-O, wasm32); docs/DEBUG-INFO.md"));
   (void)(al_print("  --debug-prefix-map O=N    With -g, write source paths under O as under N (repeatable; O may be relative)"));
   (void)(al_print("  --diag-format=FMT         Diagnostic format: rich (source snippets + carets, default) or plain (also ALIEN_DIAG_PLAIN=1)"));
-  (void)(al_print("  --warn=KIND               Opt-in static warnings: unused, shadow, unreachable, or all (off by default; comma-list or repeatable)"));
+  (void)(al_print("  --warn=KIND               Opt-in static warnings: unused, shadow, unreachable, non-exhaustive, implicit-any, or all (off by default; comma-list or repeatable)"));
   (void)(al_print("  -Werror, --warn-error     Treat any emitted compiler warning as a fatal compile error"));
   (void)(al_print("  --profile                 Compile instrumented ELF64 and pass --profile on run"));
   (void)(al_print("  --profile-json            Compile instrumented ELF64 and pass --profile-json on run"));
@@ -2519,6 +2519,7 @@ template <typename A = AlVal>
   (void)(al_print("  --wasm-strip              wasm32: omit the custom name section"));
   (void)(al_print("  --wasm-min-pages <N>      wasm32: initial memory floor in 64 KiB pages, 1..65536 (default: min(128, max-pages))"));
   (void)(al_print("  --wasm-max-pages <N>      wasm32: linear memory maximum in 64 KiB pages, 1..65536 (default: 4096)"));
+  (void)(al_print("  --wasm-stack-size <KiB>   wasm32: shadow root stack size in KiB, 128..16384 (default: 1024; 192 compact)"));
   (void)(al_print("  --wasm-import-memory      wasm32-web: import non-shared env.memory (min/max pages) and omit section 5"));
   (void)(al_print("  --wasm-embedded           wasm32: --wasm-no-eh --wasm-no-simd --wasm-no-tail-call --wasm-compact --wasm-strip"));
   (void)(al_print("                            --wasm-min-pages 1 (no exception-handling, SIMD or tail-call proposal needed)"));
@@ -2831,7 +2832,7 @@ template <typename A = AlVal>
 }
 
 /// Check whether any opt-in wasm32 flag (--wasm-no-eh/-no-simd/-no-tail-call/-compact/-strip/-embedded/
-/// -import-memory/-min-pages/-max-pages) is set.
+/// -import-memory/-min-pages/-max-pages/-stack-size) is set.
 [[nodiscard]] bool xac_wasm_flags_p(XacOpts opts) {
   return (al_truthy(al_get(opts, "wasm-no-eh")) ||
     al_truthy(al_get(opts, "wasm-no-simd")) ||
@@ -2841,7 +2842,33 @@ template <typename A = AlVal>
     al_truthy(al_get(opts, "wasm-embedded")) ||
     al_truthy(al_get(opts, "wasm-import-memory")) ||
     (!(al_is_null(al_get(opts, "wasm-min-pages")))) ||
-    (!(al_is_null(al_get(opts, "wasm-max-pages")))));
+    (!(al_is_null(al_get(opts, "wasm-max-pages")))) ||
+    (!(al_is_null(al_get(opts, "wasm-stack-size")))));
+}
+
+/// Canonical `alien-link --target` triple for the 6 XAO-capable targets (Linux, Apple Silicon, Win64), or nil.
+[[nodiscard]] AlVal xac_xao_link_target(XacOpts opts) {
+  const auto tgt = xac_target_name(opts);
+  if (al_equal(tgt, "x86-64-linux")) {
+    return "x86_64-linux";
+  } else if (al_equal(tgt, "aarch64-linux")) {
+    return "aarch64-linux";
+  } else if (al_equal(tgt, "aarch64-apple-darwin")) {
+    return "aarch64-apple-darwin";
+  } else if (al_equal(tgt, "aarch64-apple-ios")) {
+    return "aarch64-apple-ios";
+  } else if (al_equal(tgt, "aarch64-apple-ios-sim")) {
+    return "aarch64-apple-ios-sim";
+  } else if (al_equal(tgt, "x86-64-pc-windows-msvc")) {
+    return "x86_64-pc-windows-msvc";
+  } else {
+    return nullptr;
+  }
+}
+
+/// True when the selected target is supported by `alien-link` (`--xao-cache` / `--auto-xao`).
+[[nodiscard]] bool xac_xao_target_p(XacOpts opts) {
+  return (!al_is_null(xac_xao_link_target(opts)));
 }
 
 /// Check whether the selected target can build a static --out-elf executable directly (Linux glibc-free ELF only).
@@ -3321,6 +3348,21 @@ template <typename A = AlVal>
   }
 }
 
+/// Consume and validate --wasm-stack-size as a KiB integer in 128..16384.
+[[nodiscard]] XacResult<AlVal> xac_take_wasm_stack(std::string flag, XacStrList rest, XacOpts opts) {
+  if (al_list_empty(rest)) {
+    return al_cons(nullptr, al_cat("missing value for ", flag, " (expected integer KiB 128..16384)"));
+  } else {
+    const auto raw = al_head(rest);
+    const auto n = xac_parse_uint(raw);
+    if ((!al_is_null(n)) && (n >= int64_t{128}) && (n <= int64_t{16384})) {
+      return xac_parse_args_loop(al_tail(rest), al_put(opts, "wasm-stack-size", al_str(n)));
+    } else {
+      return al_cons(nullptr, al_cat(flag, " expects a KiB stack size from 128 to 16384, got: ", raw));
+    }
+  }
+}
+
 /// Map one --warn category token to its bitmask (0 on unknown).
 // local
 [[nodiscard]] int64_t xac_warn_cat_bit(std::string val) {
@@ -3330,8 +3372,12 @@ template <typename A = AlVal>
     return int64_t{2};
   } else if (al_equal(val, "unreachable")) {
     return int64_t{4};
+  } else if (al_equal(val, "non-exhaustive")) {
+    return int64_t{8};
+  } else if (al_equal(val, "implicit-any")) {
+    return int64_t{16};
   } else if (al_equal(val, "all")) {
-    return int64_t{7};
+    return int64_t{15};
   } else {
     return int64_t{0};
   }
@@ -3345,7 +3391,7 @@ template <typename A = AlVal>
   const auto tok = al_sub(val, i, end);
   const auto bit = xac_warn_cat_bit(tok);
   if (bit == int64_t{0}) {
-    return al_cons(nullptr, al_cat("unknown --warn category (expected unused, shadow, unreachable, or all): ", tok));
+    return al_cons(nullptr, al_cat("unknown --warn category (expected unused, shadow, unreachable, non-exhaustive, implicit-any, or all): ", tok));
   } else if (cm < int64_t{0}) {
     return al_cons(true, (cur | bit));
   } else {
@@ -3369,7 +3415,7 @@ template <typename A = AlVal>
 // local
 [[nodiscard]] XacResult<AlVal> xac_take_warn(XacStrList rest, XacOpts opts) {
   if (al_list_empty(rest)) {
-    return al_cons(nullptr, "missing value for --warn (expected unused, shadow, unreachable, or all)");
+    return al_cons(nullptr, "missing value for --warn (expected unused, shadow, unreachable, non-exhaustive, implicit-any, or all)");
   } else {
     return xac_set_warn(al_head(rest), al_tail(rest), opts);
   }
@@ -3443,6 +3489,8 @@ template <typename A = AlVal>
       return xac_take_wasm_pages(a, rest, opts, "wasm-min-pages");
     } else if (al_equal(a, "--wasm-max-pages")) {
       return xac_take_wasm_pages(a, rest, opts, "wasm-max-pages");
+    } else if (al_equal(a, "--wasm-stack-size")) {
+      return xac_take_wasm_stack(a, rest, opts);
     } else if (al_equal(a, "--a64-lse")) {
       return xac_parse_args_loop(rest, al_put(opts, "a64-lse", "on"));
     } else if (al_equal(a, "--no-a64-lse")) {
@@ -5189,7 +5237,9 @@ template <typename A = AlVal>
       }
     }();
     const auto unreach_ws = al_if((!((mask & int64_t{4}) == int64_t{0})), [&]() { return xac_warn_analyze_unreachable(src); }, [&]() { return nullptr; });
-    return al_append(base_ws, unreach_ws);
+    const auto nonex_ws = al_if((!((mask & int64_t{8}) == int64_t{0})), [&]() { return xac_warn_analyze_non_exhaustive(src); }, [&]() { return nullptr; });
+    const auto impany_ws = al_if((!((mask & int64_t{16}) == int64_t{0})), [&]() { return xac_warn_analyze_implicit_any(src); }, [&]() { return nullptr; });
+    return al_append(base_ws, al_append(unreach_ws, al_append(nonex_ws, impany_ws)));
   }
 }
 

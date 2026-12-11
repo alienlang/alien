@@ -15,17 +15,20 @@
 
   ;; Unpacks n little-endian IEEE-754 f32 values from byte string bs, rejecting NaN or Inf weights.
   (def unpack-f32-list-checked ((bs str) (i i64) (k str) (acc (list f64))) -> (pair sym any)
-    (if (fx< i 0)
-      (cons 'ok acc)
-      (let* ((off (fx* i 4))
-             (b0 (byte bs off))
-             (b1 (byte bs (fx+ off 1)))
-             (b2 (byte bs (fx+ off 2)))
-             (b3 (byte bs (fx+ off 3)))
-             (u32 (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24))))))
-        (if (fx= (fxand (fxshr u32 23) 255) 255)
-          (cons 'err (cat "safetensors: non-finite float weight in " k))
-          (unpack-f32-list-checked bs (fx- i 1) k (cons (f32-from-bits-fast u32) acc))))))
+    (cond
+      ((fx< i 0) (cons 'ok acc))
+      ((fx> (fx* (fx+ i 1) 4) (len bs))
+       (cons 'err (cat "safetensors: truncated f32 byte buffer for " k)))
+      (t
+       (let* ((off (fx* i 4))
+              (b0 (byte bs off))
+              (b1 (byte bs (fx+ off 1)))
+              (b2 (byte bs (fx+ off 2)))
+              (b3 (byte bs (fx+ off 3)))
+              (u32 (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24))))))
+         (if (fx= (fxand (fxshr u32 23) 255) 255)
+           (cons 'err (cat "safetensors: non-finite float weight in " k))
+           (unpack-f32-list-checked bs (fx- i 1) k (cons (f32-from-bits-fast u32) acc)))))))
 
   ;; Reads rem finite LE f32 values from raw starting at byte offset pos (same finite-f32 contract as JSON);
   ;; inference overflow is isolated per request by the NON_FINITE path rather than a magnitude cap.
@@ -41,12 +44,17 @@
   ;; Reads B rows of dense f32 features into a vector of (list f64) rows, returning (ok . (rows-vec . next-pos)).
   (def decode-bin-dense-rows ((raw str) (pos i64) (b i64) (num-dense i64)
                                (acc (list (list f64)))) -> (pair sym any)
-    (if (fx<= b 0)
-      (cons 'ok (cons (list-to-vec (reverse acc)) pos))
-      (let ((rr (decode-bin-dense-row raw pos num-dense t nil)))
-        (if (eq (car rr) 'err)
-          rr
-          (decode-bin-dense-rows raw (cdr (cdr rr)) (fx- b 1) num-dense (cons (car (cdr rr)) acc))))))
+    (cond
+      ((or (fx< pos 0) (fx< b 0) (fx< num-dense 0)
+           (> (+ pos (* (* b num-dense) 4)) (len raw)))
+       (cons 'err "binary predict: truncated dense f32 block"))
+      ((fx<= b 0)
+       (cons 'ok (cons (list-to-vec (reverse acc)) pos)))
+      (t
+       (let ((rr (decode-bin-dense-row raw pos num-dense t nil)))
+         (if (eq (car rr) 'err)
+           rr
+           (decode-bin-dense-rows raw (cdr (cdr rr)) (fx- b 1) num-dense (cons (car (cdr rr)) acc)))))))
 
   ;; Reads B+1 monotonic LE i64 CSR offsets with per-bag <= 4096 and total nnz bounds check.
   (def- decode-bin-csr-offs ((raw str) (pos i64) (idx i64) (b i64) (prev i64) (tidx i64)
@@ -98,30 +106,35 @@
   ;; Decodes all num-sparse CSR feature blocks into a list of per-feature (vec (list i64)), returning (ok . (feat-vecs . pos)).
   (def decode-bin-all-sparse ((raw str) (pos i64) (total-len i64) (b i64) (tidx i64) (num-sparse i64)
                                (table-sizes (? (list i64))) (acc (list (vec any)))) -> (pair sym any)
-    (if (fx>= tidx num-sparse)
-      (cons 'ok (cons (reverse acc) pos))
-      (let ((offs-bytes (* (+ b 1) 8)))
-        (if (> (+ pos offs-bytes) total-len)
-          (cons 'err (cat "binary predict: truncated CSR offsets for sparse[" (str tidx) "]"))
-          (let ((ro (decode-bin-csr-offs raw pos 0 b 0 tidx nil)))
-            (if (eq (car ro) 'err)
-              ro
-              (let* ((offs (car (cdr ro)))
-                     (nnz (car (cdr (cdr ro))))
-                     (pos1 (cdr (cdr (cdr ro))))
-                     (vals-bytes (* nnz 8)))
-                (if (> (+ pos1 vals-bytes) total-len)
-                  (cons 'err (cat "binary predict: truncated CSR values for sparse[" (str tidx) "]"))
-                  (let* ((vocab (if (pairp table-sizes) (car table-sizes) 0))
-                         (next-ts (if (pairp table-sizes) (cdr table-sizes) nil))
-                         (rv (decode-bin-csr-vals raw pos1 nnz vocab tidx nil)))
-                    (if (eq (car rv) 'err)
-                      rv
-                      (let* ((vals (car (cdr rv)))
-                             (pos2 (cdr (cdr rv)))
-                             (bags-v (list-to-vec (split-csr-bags offs vals nil))))
-                        (decode-bin-all-sparse raw pos2 total-len b (fx+ tidx 1) num-sparse
-                                               next-ts (cons bags-v acc)))))))))))))
+    (cond
+      ((or (fx< pos 0) (fx< b 0) (fx< tidx 0) (fx< num-sparse 0)
+           (fx< total-len 0) (fx> total-len (len raw)))
+       (cons 'err "binary predict: invalid sparse decode bounds"))
+      ((fx>= tidx num-sparse)
+       (cons 'ok (cons (reverse acc) pos)))
+      (t
+       (let ((offs-bytes (* (+ b 1) 8)))
+         (if (> (+ pos offs-bytes) total-len)
+           (cons 'err (cat "binary predict: truncated CSR offsets for sparse[" (str tidx) "]"))
+           (let ((ro (decode-bin-csr-offs raw pos 0 b 0 tidx nil)))
+             (if (eq (car ro) 'err)
+               ro
+               (let* ((offs (car (cdr ro)))
+                      (nnz (car (cdr (cdr ro))))
+                      (pos1 (cdr (cdr (cdr ro))))
+                      (vals-bytes (* nnz 8)))
+                 (if (> (+ pos1 vals-bytes) total-len)
+                   (cons 'err (cat "binary predict: truncated CSR values for sparse[" (str tidx) "]"))
+                   (let* ((vocab (if (pairp table-sizes) (car table-sizes) 0))
+                          (next-ts (if (pairp table-sizes) (cdr table-sizes) nil))
+                          (rv (decode-bin-csr-vals raw pos1 nnz vocab tidx nil)))
+                     (if (eq (car rv) 'err)
+                       rv
+                       (let* ((vals (car (cdr rv)))
+                              (pos2 (cdr (cdr rv)))
+                              (bags-v (list-to-vec (split-csr-bags offs vals nil))))
+                         (decode-bin-all-sparse raw pos2 total-len b (fx+ tidx 1) num-sparse
+                                                next-ts (cons bags-v acc))))))))))))))
 
   ;; Extracts item row's sparse bags across all feature vectors.
   (def collect-item-sparse ((feat-vecs (list (vec any))) (row i64)
@@ -205,6 +218,8 @@
          (cons 'err "binary predict: invalid server feature or batch configuration"))
         ((fx< total-len 20)
          (cons 'err "binary predict: payload shorter than 20-byte header"))
+        ((and (not (null table-sizes)) (not (fx= (len table-sizes) num-sparse)))
+         (cons 'err "binary predict: table_sizes length mismatch with num_sparse"))
         ((fx> total-len 8388608)
          (cons 'err "binary predict: payload exceeds maximum 8 MiB limit"))
         ((not (equal (sub raw 0 4) "AREC"))
@@ -235,11 +250,21 @@
                    (cons 'err (cat "binary predict: trailing garbage bytes (" (str (fx- total-len (cdr rs))) " extra)")))
                   (t (cons 'ok b)))))))))))
 
+  ;; Returns t iff every probability in xs is finite and lies in [0.0, 1.0].
+  (def- probs-in-unit-range-p ((xs (list f64))) -> bool
+    (if (null xs)
+      t
+      (let ((x (car xs)))
+        (if (and (f64= x x) (not (f64< x 0.0)) (not (f64> x 1.0)))
+          (probs-in-unit-range-p (cdr xs))
+          nil))))
+
   ;; Decodes an application/x-alien-recsys binary response into (ok . (logits probs ver batch-size lat-us)).
   (def decode-predict-response-binary-impl ((raw str)) -> (pair sym any)
     (let ((n (len raw)))
       (cond
         ((fx< n 32) (cons 'err "binary response: shorter than 32-byte header"))
+        ((fx> n 8388608) (cons 'err "binary response: payload exceeds maximum 8 MiB limit"))
         ((not (equal (sub raw 0 4) "ARES")) (cons 'err "binary response: invalid magic (expected ARES)"))
         (t
          (let ((ver (bytes-u32-at raw 4))
@@ -250,6 +275,11 @@
            (cond
              ((not (fx= ver 1)) (cons 'err (cat "binary response: unsupported version " (str ver))))
              ((fx<= b 0) (cons 'err "binary response: B must be positive"))
+             ((fx< batch-sz 1) (cons 'err "binary response: batch_size must be positive"))
+             ((or (not (exact-int-p bundle-ver)) (< bundle-ver 0) (> bundle-ver 1152921504606846975))
+              (cons 'err "binary response: bundle_version out of non-negative fixnum range"))
+             ((or (not (exact-int-p lat-us)) (< lat-us 0) (> lat-us 1152921504606846975))
+              (cons 'err "binary response: latency_us out of non-negative fixnum range"))
              ((not (fx= n (+ 32 (* b 8))))
               (cons 'err "binary response: byte length mismatch"))
              (t
@@ -257,9 +287,12 @@
                 (if (eq (car rl) 'err)
                   rl
                   (let ((rp (decode-bin-dense-row raw (cdr (cdr rl)) b nil nil)))
-                    (if (eq (car rp) 'err)
-                      rp
-                      (cons 'ok (list (car (cdr rl)) (car (cdr rp)) bundle-ver batch-sz lat-us)))))))))))))
+                    (cond
+                      ((eq (car rp) 'err) rp)
+                      ((not (probs-in-unit-range-p (car (cdr rp))))
+                       (cons 'err "binary response: probability out of [0, 1] range"))
+                      (t
+                       (cons 'ok (list (car (cdr rl)) (car (cdr rp)) bundle-ver batch-sz lat-us))))))))))))))
 
   ;; Returns floor(log2 n) for 1 <= n < 2^60 by a six-step integer binary search.
   (def- ilog2-pos ((n0 i64)) -> i64
