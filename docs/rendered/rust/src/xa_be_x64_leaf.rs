@@ -1148,7 +1148,7 @@ pub fn xa_be_x64_emit_export_c_tramps_loop_opt(exps: Val, lib_pfx: Val, td: Val,
     } else {
         let d = head(exps);
         let flbl = xa_obj_resolve_fn_lbl(xa_ffi_exp_alien_fn(d), fn_lbl_map);
-        let lir = (if idx.is_none() { None } else { xa_be_x64_leaf_tramp_try(d, flbl, idx, td) });
+        let lir = (if idx.is_none() { None } else { xa_ffi_cstr_leaf_or_scalar(d, flbl, fn_lbl_map, idx, td) });
         let r15_gen = if lir.is_none() {
             if (!td.is_none()) {
                 (if al_truthy(&(xa_tgt_tc_r15_p(td))) { (!al_truthy(&(xa_tgt_win64_abi_p(td)))) } else { None })

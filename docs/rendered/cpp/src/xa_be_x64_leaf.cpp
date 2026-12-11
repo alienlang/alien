@@ -2052,7 +2052,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   } else {
     const auto d = al_head(exps);
     const auto flbl = xa_obj_resolve_fn_lbl(xa_ffi_exp_alien_fn(d), fn_lbl_map);
-    const auto lir = al_if(al_is_null(idx), [&]() { return nullptr; }, [&]() { return xa_be_x64_leaf_tramp_try(d, flbl, idx, td); });
+    const auto lir = al_if(al_is_null(idx), [&]() { return nullptr; }, [&]() { return xa_ffi_cstr_leaf_or_scalar(d, flbl, fn_lbl_map, idx, td); });
     const auto r15_gen = al_and(
       al_is_null(lir),
       [&]() -> AlVal {

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 261 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 266 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -969,13 +969,84 @@ func xaAirPwfAnyProbeP(blocks any, b any, nb any) any {
 	}
 }
 
+// True when instruction `ins` keeps every proof: an allowlisted op, an inline TC-window probe, or a direct
+// call to a strictly read-only zero-store zero-alloc leaf function in `ro-fns` (which cannot alter sandbox,
+// arena depth, GC state, or any object header/address).
+func xaAirPwfSafeInstRoP(ins any, roFns any) any {
+	op := xaAirPwfOp(ins)
+	if (alEqual(op, "call") && (!(roFns == nil))) {
+		args := xaAirInstArgs(ins)
+		return (pairp(args) &&
+			alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")) &&
+			alHas(roFns, alStr(xaAirVOpArg1(alHead(args)))))
+	} else {
+		return xaAirPwfSafeInstP(ins)
+	}
+}
+
+// Collect module functions that are strictly read-only leaves (no handlers, no calls, no stores, no allocs).
+func xaAirPwfRoInstsP(insts any, i any, n any) any {
+	if (i >= n) {
+		return true
+	} else {
+		op := xaAirPwfOp(xaAirVInstAt(insts, i))
+		if (alTruthy(xaAirPwfSafeOpP(op)) && (!(alEqual(op, "l.store"))) && (!(alEqual(op, "l.storex")))) {
+			return xaAirPwfRoInstsP(insts, alWrap((i + 1)), n)
+		} else {
+			return nil
+		}
+	}
+}
+
+func xaAirPwfRoBlksP(blocks any, b any, nb any) any {
+	if (b >= nb) {
+		return true
+	} else {
+		blk := alVecRef(blocks, b)
+		term := xaAirBlkTerm(blk)
+		top := func() any { if (term == nil) { return "" }; return alStr(xaAirTermOp(term)) }()
+		if ((!(alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")))) &&
+			(alEqual(top, "jump") ||
+				alEqual(top, "br") ||
+				alEqual(top, "switch") ||
+				alEqual(top, "ret") ||
+				alEqual(top, "trap") ||
+				alEqual(top, "unreachable")) &&
+			alTruthy(xaAirPwfRoInstsP(xaAirBlkInsts(blk), 0, xaAirVNinsts(xaAirBlkInsts(blk))))) {
+			return xaAirPwfRoBlksP(blocks, alWrap((b + 1)), nb)
+		} else {
+			return nil
+		}
+	}
+}
+
+func xaAirPwfRoFns(fns any, acc any) any {
+	if (fns == nil) {
+		return acc
+	} else {
+		fn := alHead(fns)
+		blks := xaAirFnBlocks(fn)
+		nb := func() any { if vecp(blks) { return alLen(blks) }; return 0 }()
+		return xaAirPwfRoFns(
+			alTail(fns),
+			func() any { if ((nb > 0) && alTruthy(xaAirPwfRoBlksP(blks, 0, nb))) { return alPut(acc, xaAirFnName(fn), true) }; return acc }(),
+		)
+	}
+}
+
 // Exit proofs of a block from its entry proofs: any instruction outside the allowlist drops them all (proofs are only
 // ever added on edges, so the walk can stop there), and an allowlisted one drops any proof of the name it defines.
-func xaAirPwfXfer(insts any, i any, n any, st any) any {
+func xaAirPwfXfer(insts any, i any, n any, st any, roFns any) any {
 	if (i >= n) {
 		return st
-	} else if alTruthy(xaAirPwfSafeInstP(xaAirVInstAt(insts, i))) {
-		return xaAirPwfXfer(insts, alWrap((i + 1)), n, xaAirPwfKill(st, xaAirPwfDst(xaAirVInstAt(insts, i))))
+	} else if alTruthy(xaAirPwfSafeInstRoP(xaAirVInstAt(insts, i), roFns)) {
+		return xaAirPwfXfer(
+			insts,
+			alWrap((i + 1)),
+			n,
+			xaAirPwfKill(st, xaAirPwfDst(xaAirVInstAt(insts, i))),
+			roFns,
+		)
 	} else {
 		return map[any]any{}
 	}
@@ -1611,7 +1682,7 @@ func xaAirPwfEveryHdrs(rpo any, blocks any, preds any, rn any, hs any, succ any,
 // xa-air-pwf-dom-info) joins those of `hdrs` (xa-air-pwf-carry-ok-p over the wide headers `ev`), with the first walk's
 // exits seeded into `exits` (every block's own entry is rewritten before a later block reads it, so only back edges see
 // a seeded state).
-func xaAirPwfWalk(rpo any, blocks any, preds any, irr any, rn any, wsite any, exits any, fl any, pass2 any, hdrs any, ev any) any {
+func xaAirPwfWalk(rpo any, blocks any, preds any, irr any, rn any, wsite any, exits any, fl any, pass2 any, hdrs any, ev any, roFns any) any {
 	if (rpo == nil) {
 		return []any{exits, fl, hdrs}
 	} else {
@@ -1637,7 +1708,7 @@ func xaAirPwfWalk(rpo any, blocks any, preds any, irr any, rn any, wsite any, ex
 			}
 		}()
 		insts := xaAirBlkInsts(blk)
-		st := xaAirPwfXfer(insts, 0, xaAirVNinsts(insts), alHead(jr))
+		st := xaAirPwfXfer(insts, 0, xaAirVNinsts(insts), alHead(jr), roFns)
 		return xaAirPwfWalk(
 			alTail(rpo),
 			blocks,
@@ -1650,6 +1721,7 @@ func xaAirPwfWalk(rpo any, blocks any, preds any, irr any, rn any, wsite any, ex
 			pass2,
 			func() any { if alTruthy(carry) { return alPut(hdrs, b, true) }; return hdrs }(),
 			ev,
+			roFns,
 		)
 	}
 }
@@ -1983,7 +2055,7 @@ func xaAirPwfAssemble(bv any, i any, nb any, hmap any, extra any, acc any) any {
 // walk 2 seeds walk 1's exits to create loop-carried header flags `pwf_H` and propagate them along safe non-writing
 // paths; walk 3 seeds walk 2's exits with the same flag-name memo so safe non-writing back-edges preserve `pwf_H`
 // instead of resetting it to 0 (any unsafe op still kills proofs to 0). Returns `(exits fl hdrs)`.
-func xaAirPwfWalks(rr any, blocks any, preds any, irr any, wsite any, fl0 any, sites any) any {
+func xaAirPwfWalks(rr any, blocks any, preds any, irr any, wsite any, fl0 any, sites any, roFns any) any {
 	ev := xaAirPwfEveryHdrs(
 		alHead(rr),
 		blocks,
@@ -2005,6 +2077,7 @@ func xaAirPwfWalks(rr any, blocks any, preds any, irr any, wsite any, fl0 any, s
 		nil,
 		map[any]any{},
 		ev,
+		roFns,
 	)
 	if (alLen(nth(2, w1)) == 0) {
 		return w1
@@ -2023,6 +2096,7 @@ func xaAirPwfWalks(rr any, blocks any, preds any, irr any, wsite any, fl0 any, s
 			dom,
 			map[any]any{},
 			ev,
+			roFns,
 		)
 		fl2 := nth(1, w2)
 		if (nth(1, fl2) == nil) {
@@ -2040,6 +2114,7 @@ func xaAirPwfWalks(rr any, blocks any, preds any, irr any, wsite any, fl0 any, s
 				dom,
 				map[any]any{},
 				ev,
+				roFns,
 			)
 		}
 	}
@@ -2076,7 +2151,7 @@ func xaAirPwfSanitizeArgs(args any, names any, acc any) any {
 
 // Run the pass on a function that has at least one ownership probe: sites, proof walks, decisions, needed flags and
 // the rewrite (followed by the CFG cleanup when a proof made a site's checks unreachable).
-func xaAirPwfRun(fn any, blocks any, nb any) any {
+func xaAirPwfRun(fn any, blocks any, nb any, roFns any) any {
 	blkidx := xaAirFnBlkidx(fn)
 	cfg := xaAirPwfCfg(blocks, 0, nb, blkidx, map[any]any{}, map[any]any{})
 	preds := alHead(cfg)
@@ -2096,6 +2171,7 @@ func xaAirPwfRun(fn any, blocks any, nb any) any {
 				xaAirPwfWsite(sites, map[any]any{}),
 				[]any{0, nil, xaAirFnValtbl(fn), blkidx, map[any]any{}},
 				sites,
+				roFns,
 			)
 		}
 	}()
@@ -2140,17 +2216,14 @@ func xaAirPwfAnyElimP(decs any) any {
 }
 
 // Thread writable-container proofs between the chained inline FBIP updates of AIR-L function `fn` (see the module
-// header). A function without an ownership probe is returned unchanged after one cheap scan. When the entry block
-// heads a loop (a self tail call whose parameter guards all folded away), the walks run on a copy with a fresh
-// parameter-passing entry block in front (xa-air-opt-licm-entry-pre), so the old entry can take flag parameters;
-// the copy is kept only when the pass rewrote something.
-func xaAirOptPwfFn(fn any) any {
+// header), preserving proofs across calls to strictly read-only leaves in `ro-fns`.
+func xaAirOptPwfFnRo(fn any, roFns any) any {
 	blocks := xaAirFnBlocks(fn)
 	nb := func() any { if vecp(blocks) { return alLen(blocks) }; return 0 }()
 	if ((nb < 4) || (!(alTruthy(xaAirPwfAnyProbeP(blocks, 0, nb))))) {
 		return fn
 	} else if (!(alTruthy(xaAirPwfEntryLoopP(blocks, 0, nb, xaAirBlkName(alVecRef(blocks, 0)))))) {
-		return xaAirPwfRun(fn, blocks, nb)
+		return xaAirPwfRun(fn, blocks, nb, roFns)
 	} else {
 		fn1 := xaAirOptRebuildFn(
 			fn,
@@ -2164,13 +2237,17 @@ func xaAirOptPwfFn(fn any) any {
 			),
 		)
 		b1 := xaAirFnBlocks(fn1)
-		fn2 := xaAirPwfRun(fn1, b1, alLen(b1))
+		fn2 := xaAirPwfRun(fn1, b1, alLen(b1), roFns)
 		if alEq(fn2, fn1) {
 			return fn
 		} else {
 			return fn2
 		}
 	}
+}
+
+func xaAirOptPwfFn(fn any) any {
+	return xaAirOptPwfFnRo(fn, nil)
 }
 
 // True when the terminator of some block of `b..nb-1` names the entry block `ename` (a loop through the entry).
