@@ -10,6 +10,8 @@
 
 [Docs Index](README.md) · [Language Guide](language-guide.md) · [All Benchmarks](benchmarks.md) · [Compiler Internals](internals.md) · [AIR Reference](AIR.md) · [Verification & Security](verification-and-security.md)
 
+> **Living Snapshot Disclaimer:** Any number or statement on this page may already be obsolete by the time you read it, because Alien is constantly undergoing compiler, runtime, and full-stack optimization. Check [`benchmarks.md`](benchmarks.md) and the checked-in `bench/**/results*.json` snapshots for the latest live measurements.
+
 > **Core Thesis:** Alien is fast because three compounding multipliers reinforce one another across every layer of the stack:
 >
 > 1. **Language and compiler co-design:** Strict purity, immutability, affine uniqueness (`!T`), and a self-hosted direct-to-machine-code compiler eliminate the classic managed-runtime tax.
