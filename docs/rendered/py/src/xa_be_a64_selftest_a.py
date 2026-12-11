@@ -2215,7 +2215,10 @@ def xa_be_a64_r3_codegen_selftest_full_air_l_compilation(fr_cnt):
                                 al_bool(al_num_eq(xa_be_a64_rt_fixed_arity_1("rt_b_self"), 0)) and
                                 (
                                     al_bool(al_num_eq(xa_be_a64_rt_fixed_arity_1("rt_jit_invoke_tramp"), 7)) and
-                                    al_bool(al_num_eq(xa_be_a64_rt_fixed_arity_1("rt_unknown_xyz"), -1))
+                                    (
+                                        al_bool(al_num_eq(xa_be_a64_rt_fixed_arity_1("rt_b_bytes_find_non_ascii"), 2)) and
+                                        al_bool(al_num_eq(xa_be_a64_rt_fixed_arity_1("rt_unknown_xyz"), -1))
+                                    )
                                 )
                             )
                         )

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 108 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 109 fns, 0 structs | 2 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -213,10 +213,12 @@ def xa_obj_coff_encode_uop(op, use_fp_p, slots_rev):
             return slots_rev
     elif al_eq(kind, sym("alloc")):
         sz = nth(2, op)
-        if ((sz >= 8) and (sz <= 128) and al_num_eq((sz & 7), 0)):
+        if (not (numberp(sz) and (not f64p(sz)) and (sz > 0) and (sz <= 4294967288) and al_num_eq((sz & 7), 0))):
+            raise RuntimeError(("xa-obj-coff-emit: invalid Win64 unwind alloc size: " + str(sz)))
+        elif ((sz >= 8) and (sz <= 128)):
             info = al_wrap(((sz >> 3) - 1))
             return cons((off | al_wrap(((2 | al_wrap((info << 4))) << 8))), slots_rev)
-        elif ((sz > 128) and (sz <= 524280) and al_num_eq((sz & 7), 0)):
+        elif (sz <= 524280):
             s0 = (off | al_wrap((1 << 8)))
             s1 = (sz >> 3)
             return cons(s1, cons(s0, slots_rev))
@@ -228,15 +230,22 @@ def xa_obj_coff_encode_uop(op, use_fp_p, slots_rev):
     elif al_eq(kind, sym("save-xmm128")):
         xmm = (nth(2, op) & 15)
         disp = nth(3, op)
-        scaled = (disp >> 4)
-        if (scaled <= 65535):
-            s0 = (off | al_wrap(((8 | al_wrap((xmm << 4))) << 8)))
-            return cons(scaled, cons(s0, slots_rev))
+        if (not (numberp(disp) and
+            (not f64p(disp)) and
+            (disp >= 0) and
+            (disp <= 4294967280) and
+            al_num_eq((disp & 15), 0))):
+            raise RuntimeError(("xa-obj-coff-emit: invalid Win64 unwind save-xmm128 offset: " + str(disp)))
         else:
-            s0 = (off | al_wrap(((9 | al_wrap((xmm << 4))) << 8)))
-            s1 = (disp & 65535)
-            s2 = ((disp >> 16) & 65535)
-            return cons(s2, cons(s1, cons(s0, slots_rev)))
+            scaled = (disp >> 4)
+            if (scaled <= 65535):
+                s0 = (off | al_wrap(((8 | al_wrap((xmm << 4))) << 8)))
+                return cons(scaled, cons(s0, slots_rev))
+            else:
+                s0 = (off | al_wrap(((9 | al_wrap((xmm << 4))) << 8)))
+                s1 = (disp & 65535)
+                s2 = ((disp >> 16) & 65535)
+                return cons(s2, cons(s1, cons(s0, slots_rev)))
     else:
         return slots_rev
 
@@ -416,6 +425,14 @@ def xa_obj_coff_emit_ext_syms(exts, idx, ext_m, str_rev, str_off, acc):
             r = xa_obj_coff_push_sym(nm, 0, 0, 0, 2, 0, str_rev, str_off, acc)
             return xa_obj_coff_emit_ext_syms(tail(exts), al_wrap((idx + 1)), map_put(ext_m, nm, idx), nth(1, r), nth(2, r), nth(0, r))
 
+# Validate that an inline COFF REL32 addend fits in signed 32-bit range [-2^31, 2^31-1], failing closed on overflow.
+# local
+def xa_obj_coff_chk_rel32(val, sname):
+    if (numberp(val) and (not f64p(val)) and (val >= -2147483648) and (val <= 2147483647)):
+        return val
+    else:
+        raise RuntimeError(("xa-obj-coff-emit: 32-bit relocation addend out of range for " + (str(sname) + (": " + str(val)))))
+
 # Resolve .text relocations into (relocs . patch-map) for inline COFF REL32* patching.
 def xa_obj_coff_proc_trelocs(trelocs, text_sz, local_m, ext_m, patch_m, acc):
     if (trelocs is None):
@@ -440,7 +457,8 @@ def xa_obj_coff_proc_trelocs(trelocs, text_sz, local_m, ext_m, patch_m, acc):
                 if (sidx is None):
                     raise RuntimeError(("xa-obj-coff-emit: undefined external symbol: " + sname))
                 else:
-                    pm1 = (xa_obj_coff_patch_u32(patch_m, off, addend) if (not al_num_eq(addend, 0)) else patch_m)
+                    a32 = xa_obj_coff_chk_rel32(addend, sname)
+                    pm1 = (xa_obj_coff_patch_u32(patch_m, off, a32) if (not al_num_eq(a32, 0)) else patch_m)
                     return xa_obj_coff_proc_trelocs(tail(trelocs), text_sz, local_m, ext_m, pm1, cons([off, sidx, rtype], acc))
             else:
                 hit = local_m.get(sname)
@@ -448,7 +466,7 @@ def xa_obj_coff_proc_trelocs(trelocs, text_sz, local_m, ext_m, patch_m, acc):
                     raise RuntimeError(("xa-obj-coff-emit: undefined local symbol: " + sname))
                 else:
                     sidx = head(hit)
-                    inl = (tail(hit) + addend)
+                    inl = xa_obj_coff_chk_rel32((tail(hit) + addend), sname)
                     pm1 = xa_obj_coff_patch_u32(patch_m, off, inl)
                     return xa_obj_coff_proc_trelocs(tail(trelocs), text_sz, local_m, ext_m, pm1, cons([off, sidx, rtype], acc))
 

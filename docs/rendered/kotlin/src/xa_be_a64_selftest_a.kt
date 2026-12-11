@@ -1756,6 +1756,7 @@ private fun xaBeA64R3CodegenSelftestFullAirLCompilation(frCnt: Any?): Any? {
         xaBeA64RtFixedArity1("rt_b_cons") == 2L &&
         xaBeA64RtFixedArity1("rt_b_self") == 0L &&
         xaBeA64RtFixedArity1("rt_jit_invoke_tramp") == 7L &&
+        xaBeA64RtFixedArity1("rt_b_bytes_find_non_ascii") == 2L &&
         xaBeA64RtFixedArity1("rt_unknown_xyz") == -1L)
     val mvDeadIr = reverse(
         nth(
