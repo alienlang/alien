@@ -655,11 +655,18 @@
                      nil)))
        ,body))
 
-  ;; Validate the Upgrade request in order: request line, version, then headers.
+  ;; True when an HTTP/1.1 Upgrade request carries Transfer-Encoding or a non-zero/duplicate Content-Length
+  ;; (RFC 9112 / RFC 6455 request smuggling: body bytes would otherwise be parsed as WebSocket frames).
+  (def- ws-req-body-framing-p ((hdrs (map str str))) -> bool
+    (or (has hdrs "transfer-encoding")
+        (and (has hdrs "content-length")
+             (not (equal (get hdrs "content-length") "0")))))
+
+  ;; Validate the Upgrade request in order: request line, body framing, version, then headers.
   ;; Run the matching rejection and return nil, or run the success form.
   (defmacro ws-upgrade-dispatch (path hdrs bad-req bad-ver bad-hdrs ok)
     `(cond
-       ((or (null ,path) (null ,hdrs))
+       ((or (null ,path) (null ,hdrs) (ws-req-body-framing-p ,hdrs))
         ,bad-req
         nil)
        ((not (equal (get-or ,hdrs "sec-websocket-version" "") "13"))
@@ -689,10 +696,13 @@
           "Sec-WebSocket-Key: " ,ws-key "\r\n"
           "Sec-WebSocket-Version: 13\r\n\r\n"))
 
-  ;; t when the parsed 101 response hdrs is non-nil, upgrades to websocket, offers neither a subprotocol nor
-  ;; an extension (the client offered none), and carries the exact expected Sec-WebSocket-Accept.
+  ;; t when the parsed 101 response hdrs is non-nil, carries no forbidden 1xx body framing headers
+  ;; (RFC 9112 Section 6.1/6.3), upgrades to websocket, offers neither a subprotocol nor an extension
+  ;; (the client offered none), and carries the exact expected Sec-WebSocket-Accept.
   (defmacro ws-client-resp-ok-p (hdrs expected-accept)
     `(and (not (null ,hdrs))
+          (not (has ,hdrs "transfer-encoding"))
+          (not (has ,hdrs "content-length"))
           (wire/header-has-token-ci (get-or ,hdrs "upgrade" "") "websocket")
           (wire/header-has-token-ci (get-or ,hdrs "connection" "") "upgrade")
           (not (has ,hdrs "sec-websocket-protocol"))
