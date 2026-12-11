@@ -266,7 +266,7 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
   - A100-80GB single-GPU LLM pre-training vs PyTorch (`torch.compile` + CUDA Graph + FA2 + fused AdamW): **1.009x** FP32 (`83.1%` MFU) and **1.089x-1.262x** BF16 across all 8 cells (`24/24` strict 5-step parity reps PASS, 0 PyTorch wins).
   - Cross-framework A100 GPU (111 cells): **1.16x-2.04x** geomean over JAX, ONNX Runtime, `llama.cpp`, and vLLM (0 framework wins).
   - A100-40GB 43-cell RecSys suite: up to **12.59x** faster (all 43 cells faster in raw latency, 0 PyTorch wins).
-  - 4xA100 live 70B & 235B MoE serving vs vLLM 0.34.0 & SGLang 1.0.0: **3.98x-6.03x** faster cold start, **1.14x-1.54x** higher throughput, and **30-46% less VRAM**.
+  - 4xA100 live 70B & 235B MoE serving vs vLLM 0.34.0 & SGLang 1.0.0 (**#1** on 37/38 metrics per model): **3.95x-6.03x** faster cold start, **1.14x-1.52x** higher throughput, **11.0x-25.5x** lower worst-request ITL stall, and **30-46% less VRAM**.
   - 8xA100 scale-out: **1.54x** TP8 70B, **1.42x** FSDP8, **2.40x** Ring FA2, and **1.67x** EP8 MoE; 4xA100 70B GRPO RL reaches **1.59x** BF16 and **1.73x** QLoRA.
   - 192-vCPU Genoa CPU: up to **1.95x** faster continuous-batch Llama-3 than PyTorch and **1.08x-4.27x** faster GGUF decode/prefill than `llama.cpp` at half the RAM.
 
