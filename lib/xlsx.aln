@@ -68,16 +68,33 @@
   ;; XML DOM helpers (for metadata parts parsed through xml)
   ;; ---------------------------------------------------------------------------
 
-  ;; Extract the local name of an XML qualified name (strip optional "prefix:").
-  (def- local-name ((qname str)) -> str
-    (let ((c (bytes-find-byte qname 0 58)))
-      (if (fx< c 0) qname (sub qname (fx+ c 1) (len qname)))))
+  ;; True iff s[i..n) contains an ASCII uppercase letter ('A'..'Z').
+  (def- has-upper? ((s str) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) nil)
+          ((let ((b (byte s i))) (and (fx>= b 65) (fx<= b 90))) t)
+          (t (has-upper? s (fx+ i 1) n))))
+
+  ;; ASCII lowercase string without allocating when s is already lowercase.
+  (def- ascii-lower-fast ((s str)) -> str
+    (if (has-upper? s 0 (len s)) (t/xlsx-ascii-lower s) s))
+
+  ;; Zero-alloc check whether XML qualified name qname has local name equal to target.
+  (def- local-eq? ((qname str) (target str)) -> bool
+    (let* ((qn (len qname))
+           (c (bytes-find-byte-in qname 0 qn 58)))
+      (if (fx< c 0)
+        (equal qname target)
+        (let ((start (fx+ c 1)))
+          (and (fx= (fx- qn start) (len target))
+               (string-eq-at qname start target))))))
 
   ;; True iff XML node is an element whose local name equals target.
   (def- elem-local? ((node xml/XmlNode) (target str)) -> bool
-    (match (xml/xml-name node)
-      ((r/Some nm) (and (eq (xml/xml-kind node) 'element) (equal (local-name nm) target)))
-      ((r/None) nil)))
+    (if (not (eq (xml/xml-kind node) 'element))
+      nil
+      (match (xml/xml-name node)
+        ((r/Some nm) (local-eq? nm target))
+        ((r/None) nil))))
 
   ;; Find the first immediate child element with matching local name.
   (def- find-child ((nodes (list xml/XmlNode)) (target str)) -> (r/Option xml/XmlNode)
@@ -86,19 +103,17 @@
       ((elem-local? (car nodes) target) (r/Some (car nodes)))
       (t (find-child (cdr nodes) target))))
 
-  ;; Collect all immediate child elements with matching local name in document order.
-  (def- find-children ((nodes (list xml/XmlNode)) (target str) (acc (list xml/XmlNode))) -> (list xml/XmlNode)
-    (cond
-      ((null nodes) (reverse acc))
-      ((elem-local? (car nodes) target) (find-children (cdr nodes) target (cons (car nodes) acc)))
-      (t (find-children (cdr nodes) target acc))))
-
-  ;; Find attribute value by exact name or matching local name (handles prefixed r:id attributes cleanly).
+  ;; Find attribute value by exact name or matching local name without substring allocation.
   (def- attr-local-loop ((attrs (list xml/XmlAttr)) (target str) (require-prefix bool)) -> (r/Option str)
     (if (null attrs) (r/None)
-      (let* ((a (car attrs)) (nm (xml/xmlattr-name a)) (colon (bytes-find-byte nm 0 58)))
-        (if (and (or (not require-prefix) (fx>= colon 0))
-                 (equal (if (fx< colon 0) nm (sub nm (fx+ colon 1) (len nm))) target))
+      (let* ((a (car attrs))
+             (nm (xml/xmlattr-name a))
+             (nn (len nm))
+             (colon (bytes-find-byte-in nm 0 nn 58)))
+        (if (if (fx< colon 0)
+              (and (not require-prefix) (equal nm target))
+              (let ((start (fx+ colon 1)))
+                (and (fx= (fx- nn start) (len target)) (string-eq-at nm start target))))
           (r/Some (xml/xmlattr-value a))
           (attr-local-loop (cdr attrs) target require-prefix)))))
 
@@ -132,19 +147,21 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Index unpacked ZIP file entries by lowercase canonical path for case-insensitive OPC lookup.
-  (def- index-zip-entries ((es (list arc/ArchiveEntry)) (acc (map str str))) -> (r/Result (map str str) str)
-    (if (null es) (r/Ok acc)
+  (def- index-zip-entries ((es (list arc/ArchiveEntry)) (acc (!map str str))) -> (r/Result (map str str) str)
+    (if (null es)
+      (let (((done (map str str)) acc)) (r/Ok done))
       (let ((e (car es)))
         (if (not (eq (arc/archiveentry-kind e) 'file))
           (index-zip-entries (cdr es) acc)
-          (let ((k (t/xlsx-ascii-lower (arc/archiveentry-path e))))
+          (let ((k (ascii-lower-fast (arc/archiveentry-path e))))
             (if (has acc k)
               (r/Err (cat "xlsx: duplicate case-folded ZIP part: " (arc/archiveentry-path e)))
               (index-zip-entries (cdr es) (put acc k (arc/archiveentry-data e)))))))))
 
-  ;; Look up a part in the lowercase-keyed ZIP map.
+  ;; Look up a part in the lowercase-keyed ZIP map in a single HAMT probe.
   (def- zip-part ((parts (map str str)) (path str)) -> (r/Option str)
-    (r/map-get-opt parts (t/xlsx-ascii-lower path)))
+    (let ((v (get parts (ascii-lower-fast path))))
+      (if (null v) (r/None) (r/Some v))))
 
   ;; True iff byte b is forbidden in an internal OPC relationship Target (control, NUL, backslash, colon).
   (def- bad-target-byte? ((b i64)) -> bool
@@ -160,7 +177,7 @@
   ;; Split a relative path on '/' and reject empty segments, '.', and '..' traversal segments.
   (def- check-rel-segments ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n) t
-      (let* ((sl (bytes-find-byte s i 47))
+      (let* ((sl (bytes-find-byte-in s i n 47))
              (seg-end (if (fx< sl 0) n sl))
              (seg-len (fx- seg-end i)))
         (cond
@@ -249,9 +266,10 @@
       ((ends-with? (relentry-rtype (car rels)) suffix) (r/Some (car rels)))
       (t (find-rel-by-suffix (cdr rels) suffix))))
 
-  ;; Index non-external relationships by Id into a lookup map.
-  (def- index-rels-by-id ((rels (list RelEntry)) (acc (map str RelEntry))) -> (r/Result (map str RelEntry) str)
-    (if (null rels) (r/Ok acc)
+  ;; Index non-external relationships by Id into a lookup map using in-place affine updates.
+  (def- index-rels-by-id ((rels (list RelEntry)) (acc (!map str RelEntry))) -> (r/Result (map str RelEntry) str)
+    (if (null rels)
+      (let (((done (map str RelEntry)) acc)) (r/Ok done))
       (let* ((re (car rels)) (rid (relentry-id re)))
         (if (has acc rid)
           (r/Err (cat "xlsx: duplicate relationship Id: " rid))
@@ -261,8 +279,8 @@
   ;; Styles (xl/styles.xml) parser: numFmts, bold fonts, and cellXfs date flags
   ;; ---------------------------------------------------------------------------
 
-  ;; Parse <numFmts> children into a numFmtId -> formatCode map.
-  (def- parse-numfmts ((nodes (list xml/XmlNode)) (acc (map i64 str))) -> (map i64 str)
+  ;; Parse <numFmts> children into a numFmtId -> formatCode map using in-place affine updates.
+  (def- parse-numfmts ((nodes (list xml/XmlNode)) (acc (!map i64 str))) -> (map i64 str)
     (if (null nodes) acc
       (let ((nd (car nodes)))
         (if (not (elem-local? nd "numFmt"))
@@ -276,6 +294,12 @@
                    ((r/None) (parse-numfmts (cdr nodes) acc))
                    ((r/Some code) (parse-numfmts (cdr nodes) (put acc id code))))))))))))
 
+  ;; Count immediate child elements whose local name matches target.
+  (def- count-elem-local ((nodes (list xml/XmlNode)) (target str) (acc i64)) -> i64
+    (cond ((null nodes) acc)
+          ((elem-local? (car nodes) target) (count-elem-local (cdr nodes) target (fx+ acc 1)))
+          (t (count-elem-local (cdr nodes) target acc))))
+
   ;; True iff a <font> element has an enabled <b> child (absent val or val != "0"/"false").
   (def- font-is-bold? ((font-node xml/XmlNode)) -> bool
     (match (find-child (xml/xml-children font-node) "b")
@@ -285,30 +309,44 @@
          ((r/None) t)
          ((r/Some v) (not (or (equal v "0") (t/xlsx-ci-equal? v "false"))))))))
 
-  ;; Parse <fonts> children into a boolean bold-flag list in index order.
-  (def- parse-fonts-bold ((nodes (list xml/XmlNode)) (acc (list bool))) -> (vec bool)
+  ;; Fill <fonts> bold flags directly into pre-sized affine !vec.
+  (def- fill-fonts-bold ((nodes (list xml/XmlNode)) (i i64) (out (!vec bool))) -> (vec bool)
     (cond
-      ((null nodes) (apply vec (reverse acc)))
+      ((null nodes) out)
       ((elem-local? (car nodes) "font")
-       (parse-fonts-bold (cdr nodes) (cons (font-is-bold? (car nodes)) acc)))
-      (t (parse-fonts-bold (cdr nodes) acc))))
+       (fill-fonts-bold (cdr nodes) (fx+ i 1) (vec-set out i (font-is-bold? (car nodes)))))
+      (t (fill-fonts-bold (cdr nodes) i out))))
 
-  ;; Parse <cellXfs> children into a flat vector of XlsxStyle records with resolved date flags.
-  (def- parse-cellxfs ((nodes (list xml/XmlNode)) (fmts (map i64 str)) (bolds (vec bool)) (acc (list t/XlsxStyle))) -> (vec t/XlsxStyle)
-    (if (null nodes) (apply vec (reverse acc))
+  ;; Parse <fonts> children into a boolean bold-flag vector in index order.
+  (def- parse-fonts-bold ((nodes (list xml/XmlNode))) -> (vec bool)
+    (let ((cnt (count-elem-local nodes "font" 0)))
+      (if (fx= cnt 0) (vec) (fill-fonts-bold nodes 0 (vec-make cnt nil)))))
+
+  ;; Fill <cellXfs> style records directly into pre-sized affine !vec.
+  (def- fill-cellxfs ((nodes (list xml/XmlNode)) (fmts (map i64 str)) (bolds (vec bool)) (nb i64) (i i64)
+                      (out (!vec t/XlsxStyle))) -> (vec t/XlsxStyle)
+    (if (null nodes) out
       (let ((nd (car nodes)))
         (if (not (elem-local? nd "xf"))
-          (parse-cellxfs (cdr nodes) fmts bolds acc)
+          (fill-cellxfs (cdr nodes) fmts bolds nb i out)
           (let* ((nf-id (match (get-attr nd "numFmtId")
                           ((r/None) 0)
                           ((r/Some s) (bind (v ok) (t/xlsx-parse-i64-slice s 0 (len s)) (if ok v 0)))))
                  (f-id (match (get-attr nd "fontId")
                          ((r/None) 0)
                          ((r/Some s) (bind (v ok) (t/xlsx-parse-i64-slice s 0 (len s)) (if ok v 0)))))
-                 (code (match (r/map-get-opt fmts nf-id) ((r/Some c) c) ((r/None) "")))
+                 (c0 (get fmts nf-id))
+                 (code (if (null c0) "" c0))
                  (is-dt (t/xlsx-numfmt-is-date? nf-id code))
-                 (is-b (and (fx>= f-id 0) (fx< f-id (len bolds)) (at bolds f-id))))
-            (parse-cellxfs (cdr nodes) fmts bolds (cons (t/make-xlsxstyle nf-id code is-dt is-b) acc)))))))
+                 (is-b (and (fx>= f-id 0) (fx< f-id nb) (at bolds f-id))))
+            (fill-cellxfs (cdr nodes) fmts bolds nb (fx+ i 1)
+                          (vec-set out i (t/make-xlsxstyle nf-id code is-dt is-b))))))))
+
+  ;; Parse <cellXfs> children into a flat vector of XlsxStyle records with resolved date flags.
+  (def- parse-cellxfs ((nodes (list xml/XmlNode)) (fmts (map i64 str)) (bolds (vec bool))) -> (vec t/XlsxStyle)
+    (let ((cnt (count-elem-local nodes "xf" 0)))
+      (if (fx= cnt 0) (vec)
+        (fill-cellxfs nodes fmts bolds (len bolds) 0 (vec-make cnt (t/make-xlsxstyle 0 "" nil nil))))))
 
   ;; Parse xl/styles.xml (when present) into a vector of XlsxStyle records.
   (def- parse-styles ((parts (map str str)) (rels (list RelEntry)) (lim t/XlsxLimits)) -> (r/Result (vec t/XlsxStyle) str)
@@ -327,16 +365,15 @@
                  (if (not (elem-local? root "styleSheet"))
                    (r/Err "xlsx: expected <styleSheet> root in styles.xml")
                    (let* ((kids (xml/xml-children root))
-                          (empty-fmts (let (((m (map i64 str)) (map))) m))
                           (fmts (match (find-child kids "numFmts")
-                                  ((r/None) empty-fmts)
-                                  ((r/Some nf) (parse-numfmts (xml/xml-children nf) empty-fmts))))
+                                  ((r/None) (let (((m (map i64 str)) (map))) m))
+                                  ((r/Some nf) (let (((m (!map i64 str)) (map))) (parse-numfmts (xml/xml-children nf) m)))))
                           (bolds (match (find-child kids "fonts")
                                    ((r/None) (vec))
-                                   ((r/Some fs) (parse-fonts-bold (xml/xml-children fs) nil))))
+                                   ((r/Some fs) (parse-fonts-bold (xml/xml-children fs)))))
                           (xfs (match (find-child kids "cellXfs")
                                  ((r/None) (vec))
-                                 ((r/Some cx) (parse-cellxfs (xml/xml-children cx) fmts bolds nil)))))
+                                 ((r/Some cx) (parse-cellxfs (xml/xml-children cx) fmts bolds)))))
                      (r/Ok xfs))))))))))))
 
   ;; ---------------------------------------------------------------------------
@@ -415,56 +452,55 @@
   ;; sheets aliasing one part or shared-formula followers cannot multiply the work and memory of a small file.
   (def- load-sheets-loop ((metas (list SheetMeta)) (rel-map (map str RelEntry)) (parts (map str str))
                           (sst (vec str)) (styles (vec t/XlsxStyle)) (date1904 bool) (lim t/XlsxLimits)
-                          (cells-rem i64) (xml-rem i64) (form-rem i64) (acc (list t/XlsxSheet)))
-    -> (r/Result (vec t/XlsxSheet) str)
+                          (cells-rem i64) (xml-rem i64) (form-rem i64) (acc (list t/XlsxSheet))) -> (r/Result (vec t/XlsxSheet) str)
     (if (null metas)
       (r/Ok (apply vec (reverse acc)))
-      (let ((sm (car metas)))
-        (match (r/map-get-opt rel-map (sheetmeta-rel-id sm))
-          ((r/None) (r/Err (cat "xlsx: missing relationship for sheet: " (sheetmeta-name sm))))
-          ((r/Some re)
-           (cond
-             ((relentry-external re) (r/Err "xlsx: external worksheet relationship is disallowed"))
-             ((non-worksheet-rel? (relentry-rtype re))
-              (load-sheets-loop (cdr metas) rel-map parts sst styles date1904 lim cells-rem xml-rem form-rem acc))
-             (t (match (zip-part parts (relentry-target re))
-                  ((r/None) (r/Err (cat "xlsx: missing worksheet part: " (relentry-target re))))
-                  ((r/Some raw)
-                   (if (fx> (len raw) xml-rem)
-                     (r/Err "xlsx: worksheet XML parsed across sheets exceeds max-xml-bytes")
-                     (match (xs/xlsx-parse-worksheet raw (sheetmeta-name sm) (sheetmeta-sheet-id sm)
-                                                     sst styles date1904 lim cells-rem form-rem)
-                       ((r/Err e) (r/Err e))
-                       ((r/Ok sres)
-                        (load-sheets-loop (cdr metas) rel-map parts sst styles date1904 lim
-                                          (at sres 1) (fx- xml-rem (len raw)) (at sres 2) (cons (at sres 0) acc))))))))))))))
+      (let* ((sm (car metas))
+             (re (get rel-map (sheetmeta-rel-id sm))))
+        (cond
+          ((null re)
+           (r/Err (cat "xlsx: missing relationship for sheet: " (sheetmeta-name sm))))
+          ((relentry-external re) (r/Err "xlsx: external worksheet relationship is disallowed"))
+          ((non-worksheet-rel? (relentry-rtype re))
+           (load-sheets-loop (cdr metas) rel-map parts sst styles date1904 lim cells-rem xml-rem form-rem acc))
+          (t (match (zip-part parts (relentry-target re))
+               ((r/None) (r/Err (cat "xlsx: missing worksheet part: " (relentry-target re))))
+               ((r/Some raw)
+                (if (fx> (len raw) xml-rem)
+                  (r/Err "xlsx: worksheet XML parsed across sheets exceeds max-xml-bytes")
+                  (match (xs/xlsx-parse-worksheet raw (sheetmeta-name sm) (sheetmeta-sheet-id sm)
+                                                  sst styles date1904 lim cells-rem form-rem)
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok sres)
+                     (load-sheets-loop (cdr metas) rel-map parts sst styles date1904 lim
+                                       (at sres 1) (fx- xml-rem (len raw)) (at sres 2) (cons (at sres 0) acc))))))))))))
 
   ;; Validate [Content_Types].xml exists and is well-formed XML with <Types> root.
   (def- check-content-types ((parts (map str str)) (lim t/XlsxLimits)) -> (r/Result bool str)
-    (match (zip-part parts "[Content_Types].xml")
-      ((r/None) (r/Err "xlsx: missing [Content_Types].xml"))
-      ((r/Some raw)
-       (match (parse-meta-xml raw lim "[Content_Types].xml")
-         ((r/Err e) (r/Err e))
-         ((r/Ok doc)
-          (if (elem-local? (xml/xmldoc-root doc) "Types")
-            (r/Ok t)
-            (r/Err "xlsx: expected <Types> root in [Content_Types].xml")))))))
+    (let ((raw (get parts "[content_types].xml")))
+      (if (null raw)
+        (r/Err "xlsx: missing [Content_Types].xml")
+        (match (parse-meta-xml raw lim "[Content_Types].xml")
+          ((r/Err e) (r/Err e))
+          ((r/Ok doc)
+           (if (elem-local? (xml/xmldoc-root doc) "Types")
+             (r/Ok t)
+             (r/Err "xlsx: expected <Types> root in [Content_Types].xml")))))))
 
   ;; Locate the workbook part path via _rels/.rels officeDocument relationship.
   (def- find-workbook-path ((parts (map str str)) (lim t/XlsxLimits)) -> (r/Result str str)
-    (match (zip-part parts "_rels/.rels")
-      ((r/None) (r/Err "xlsx: missing _rels/.rels"))
-      ((r/Some raw)
-       (match (parse-rels-part raw "" lim "_rels/.rels")
-         ((r/Err e) (r/Err e))
-         ((r/Ok rels)
-          (match (find-rel-by-suffix rels "/officeDocument")
-            ((r/None) (r/Err "xlsx: _rels/.rels missing officeDocument relationship"))
-            ((r/Some re)
-             (if (relentry-external re)
-               (r/Err "xlsx: external officeDocument relationship is disallowed")
-               (r/Ok (relentry-target re))))))))))
+    (let ((raw (get parts "_rels/.rels")))
+      (if (null raw)
+        (r/Err "xlsx: missing _rels/.rels")
+        (match (parse-rels-part raw "" lim "_rels/.rels")
+          ((r/Err e) (r/Err e))
+          ((r/Ok rels)
+           (match (find-rel-by-suffix rels "/officeDocument")
+             ((r/None) (r/Err "xlsx: _rels/.rels missing officeDocument relationship"))
+             ((r/Some re)
+              (if (relentry-external re)
+                (r/Err "xlsx: external officeDocument relationship is disallowed")
+                (r/Ok (relentry-target re))))))))))
 
   ;; Build the workbook .rels part path for workbook part wb-path (e.g. "xl/workbook.xml" -> "xl/_rels/workbook.xml.rels").
   (def- workbook-rels-path ((wb-path str)) -> (pair str str)
@@ -474,7 +510,7 @@
   ;; Parse styles, sharedStrings, and all sheets from validated workbook XML and relationships.
   (def- open-workbook-contents ((parts (map str str)) (wb-xml str) (wb-rels (list RelEntry)) (lim t/XlsxLimits))
     -> (r/Result t/XlsxWorkbook str)
-    (let (((empty-rm (map str RelEntry)) (map)))
+    (let (((empty-rm (!map str RelEntry)) (map)))
       (match (index-rels-by-id wb-rels empty-rm)
         ((r/Err e) (r/Err e))
         ((r/Ok rel-map)
@@ -528,7 +564,7 @@
           (match (arc/zip-unpack-opts raw uopts)
             ((r/Err e) (r/Err (cat "xlsx: invalid ZIP container: " e)))
             ((r/Ok entries)
-             (let (((empty-parts (map str str)) (map)))
+             (let (((empty-parts (!map str str)) (map)))
                (match (index-zip-entries entries empty-parts)
                  ((r/Err e) (r/Err e))
                  ((r/Ok parts) (open-parts parts lim))))))))))
@@ -541,15 +577,15 @@
   ;; Public workbook / sheet / cell query API
   ;; ---------------------------------------------------------------------------
 
-  ;; Collect sheet names in workbook tab order.
-  (def- sheet-names-loop ((sheets (vec t/XlsxSheet)) (i i64) (n i64) (acc (list str))) -> (list str)
-    (if (fx>= i n) (reverse acc)
-      (sheet-names-loop sheets (fx+ i 1) n (cons (t/xlsxsheet-name (at sheets i)) acc))))
+  ;; Collect sheet names in workbook tab order walking back to front without reversing.
+  (def- sheet-names-loop ((sheets (vec t/XlsxSheet)) (i i64) (acc (list str))) -> (list str)
+    (if (fx< i 0) acc
+      (sheet-names-loop sheets (fx- i 1) (cons (t/xlsxsheet-name (at sheets i)) acc))))
 
   ;; Return the list of worksheet names in workbook tab order.
   (def xlsx-sheet-names ((wb t/XlsxWorkbook)) -> (list str)
     (let ((sheets (t/xlsxworkbook-sheets wb)))
-      (sheet-names-loop sheets 0 (len sheets) nil)))
+      (sheet-names-loop sheets (fx- (len sheets) 1) nil)))
 
   ;; Find worksheet by 0-based tab index.
   (def xlsx-sheet-at ((wb t/XlsxWorkbook) (idx i64)) -> (r/Option t/XlsxSheet)
@@ -573,24 +609,26 @@
         ((r/Some sh) (r/Some sh))
         ((r/None) (find-sheet-loop sheets name 0 n t)))))
 
-  ;; Group sorted sheet cells into ascending row lists of ascending-column XlsxCell entries.
-  (def- group-rows-loop ((cells (vec t/XlsxCell)) (i i64) (n i64) (cur-r i64)
-                         (cur-row (list t/XlsxCell)) (rows (list (list t/XlsxCell)))) -> (list (list t/XlsxCell))
-    (if (fx>= i n)
-      (reverse (if (null cur-row) rows (cons (reverse cur-row) rows)))
+  ;; Group sorted sheet cells walking back to front into ascending row lists with zero list reversals.
+  (def- group-rows-rev ((cells (vec t/XlsxCell)) (i i64) (cur-r i64)
+                        (cur-row (list t/XlsxCell)) (rows (list (list t/XlsxCell)))) -> (list (list t/XlsxCell))
+    (if (fx< i 0)
+      (cons cur-row rows)
       (let* ((c (at cells i)) (rnum (t/xlsxcell-row c)))
-        (cond
-          ((fx= cur-r 0) (group-rows-loop cells (fx+ i 1) n rnum (list c) rows))
-          ((fx= rnum cur-r) (group-rows-loop cells (fx+ i 1) n cur-r (cons c cur-row) rows))
-          (t (group-rows-loop cells (fx+ i 1) n rnum (list c) (cons (reverse cur-row) rows)))))))
+        (if (fx= rnum cur-r)
+          (group-rows-rev cells (fx- i 1) cur-r (cons c cur-row) rows)
+          (group-rows-rev cells (fx- i 1) rnum (list c) (cons cur-row rows))))))
 
   ;; Return populated rows of the named worksheet as lists of XlsxCell (each row in ascending column order).
   (def xlsx-sheet-rows ((wb t/XlsxWorkbook) (sheet-name str)) -> (r/Result (list (list t/XlsxCell)) str)
     (match (xlsx-sheet wb sheet-name)
       ((r/None) (r/Err (cat "xlsx: unknown worksheet: " sheet-name)))
       ((r/Some sh)
-       (let ((cells (t/xlsxsheet-cells sh)))
-         (r/Ok (group-rows-loop cells 0 (len cells) 0 nil nil))))))
+       (let* ((cells (t/xlsxsheet-cells sh)) (n (len cells)))
+         (if (fx= n 0)
+           (r/Ok nil)
+           (let ((last (at cells (fx- n 1))))
+             (r/Ok (group-rows-rev cells (fx- n 2) (t/xlsxcell-row last) (list last) nil))))))))
 
   ;; Look up a cell by 1-based (row, col) in the named worksheet (returns XEmpty cell when empty).
   (def xlsx-cell-rc ((wb t/XlsxWorkbook) (sheet-name str) (row i64) (col i64)) -> (r/Result t/XlsxCell str)

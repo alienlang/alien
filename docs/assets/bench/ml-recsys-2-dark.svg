@@ -7,42 +7,42 @@
   <text x="16.0" y="48.0" font-size="13.5" fill="#94a3b8">Teal: Alien-ML · Amber: Best PyTorch</text>
   <text x="16.0" y="65.0" font-size="13.5" fill="#94a3b8">Lower is better (median us)</text>
   <text x="16.0" y="89.0" font-size="14.5" font-weight="700" fill="#f0f6fc">DLRM B=4096 BF16</text>
-  <text x="370.0" y="89.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">324.4</tspan> vs <tspan font-weight="600" fill="#fbbf24">891.0 us</tspan></text>
+  <text x="370.0" y="89.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">320.2</tspan> vs <tspan font-weight="600" fill="#fbbf24">889.2 us</tspan></text>
   <rect x="16.0" y="95.5" width="354.0" height="7.5" rx="3.5" fill="#21262d"/>
   <rect x="16.0" y="105.0" width="354.0" height="7.5" rx="3.5" fill="#21262d"/>
-  <rect x="16.0" y="95.5" width="31.4" height="7.5" rx="3.5" fill="#2dd4bf"/>
-  <rect x="16.0" y="105.0" width="86.3" height="7.5" rx="3.5" fill="#fbbf24"/>
+  <rect x="16.0" y="95.5" width="33.6" height="7.5" rx="3.5" fill="#2dd4bf"/>
+  <rect x="16.0" y="105.0" width="93.4" height="7.5" rx="3.5" fill="#fbbf24"/>
   <text x="16.0" y="132.5" font-size="14.5" font-weight="700" fill="#f0f6fc">DLRM B=4096 FP32</text>
-  <text x="370.0" y="132.5" text-anchor="end" font-size="14.0" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">1166</tspan> vs <tspan font-weight="600" fill="#fbbf24">1344 us</tspan></text>
+  <text x="370.0" y="132.5" text-anchor="end" font-size="14.0" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">1166</tspan> vs <tspan font-weight="600" fill="#fbbf24">1346 us</tspan></text>
   <rect x="16.0" y="139.0" width="354.0" height="7.5" rx="3.5" fill="#21262d"/>
   <rect x="16.0" y="148.5" width="354.0" height="7.5" rx="3.5" fill="#21262d"/>
-  <rect x="16.0" y="139.0" width="113.0" height="7.5" rx="3.5" fill="#2dd4bf"/>
-  <rect x="16.0" y="148.5" width="130.2" height="7.5" rx="3.5" fill="#fbbf24"/>
+  <rect x="16.0" y="139.0" width="122.5" height="7.5" rx="3.5" fill="#2dd4bf"/>
+  <rect x="16.0" y="148.5" width="141.4" height="7.5" rx="3.5" fill="#fbbf24"/>
   <text x="16.0" y="176.0" font-size="14.5" font-weight="700" fill="#f0f6fc">DCN-V2 L4 BF16</text>
-  <text x="370.0" y="176.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">260.0</tspan> vs <tspan font-weight="600" fill="#fbbf24">261.0 us</tspan></text>
+  <text x="370.0" y="176.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">240.7</tspan> vs <tspan font-weight="600" fill="#fbbf24">261.2 us</tspan></text>
   <rect x="16.0" y="182.5" width="354.0" height="7.5" rx="3.5" fill="#21262d"/>
   <rect x="16.0" y="192.0" width="354.0" height="7.5" rx="3.5" fill="#21262d"/>
-  <rect x="16.0" y="182.5" width="25.2" height="7.5" rx="3.5" fill="#2dd4bf"/>
-  <rect x="16.0" y="192.0" width="25.3" height="7.5" rx="3.5" fill="#fbbf24"/>
+  <rect x="16.0" y="182.5" width="25.3" height="7.5" rx="3.5" fill="#2dd4bf"/>
+  <rect x="16.0" y="192.0" width="27.4" height="7.5" rx="3.5" fill="#fbbf24"/>
   <text x="16.0" y="219.5" font-size="14.5" font-weight="700" fill="#f0f6fc">MMoE E8 T4 BF16</text>
-  <text x="370.0" y="219.5" text-anchor="end" font-size="14.0" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">811.5</tspan> vs <tspan font-weight="600" fill="#fbbf24">818.3 us</tspan></text>
+  <text x="370.0" y="219.5" text-anchor="end" font-size="14.0" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">794.6</tspan> vs <tspan font-weight="600" fill="#fbbf24">817.5 us</tspan></text>
   <rect x="16.0" y="226.0" width="354.0" height="7.5" rx="3.5" fill="#21262d"/>
   <rect x="16.0" y="235.5" width="354.0" height="7.5" rx="3.5" fill="#21262d"/>
-  <rect x="16.0" y="226.0" width="78.6" height="7.5" rx="3.5" fill="#2dd4bf"/>
-  <rect x="16.0" y="235.5" width="79.3" height="7.5" rx="3.5" fill="#fbbf24"/>
+  <rect x="16.0" y="226.0" width="83.5" height="7.5" rx="3.5" fill="#2dd4bf"/>
+  <rect x="16.0" y="235.5" width="85.9" height="7.5" rx="3.5" fill="#fbbf24"/>
   <text x="16.0" y="263.0" font-size="14.5" font-weight="700" fill="#f0f6fc">DLRM B=256 Adagrad*</text>
-  <text x="370.0" y="263.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">384.9</tspan> vs <tspan font-weight="600" fill="#fbbf24">3655 us</tspan></text>
+  <text x="370.0" y="263.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">387.6</tspan> vs <tspan font-weight="600" fill="#fbbf24">3370 us</tspan></text>
   <rect x="16.0" y="269.5" width="354.0" height="7.5" rx="3.5" fill="#21262d"/>
   <rect x="16.0" y="279.0" width="354.0" height="7.5" rx="3.5" fill="#21262d"/>
-  <rect x="16.0" y="269.5" width="37.3" height="7.5" rx="3.5" fill="#2dd4bf"/>
+  <rect x="16.0" y="269.5" width="40.7" height="7.5" rx="3.5" fill="#2dd4bf"/>
   <rect x="16.0" y="279.0" width="354.0" height="7.5" rx="3.5" fill="#fbbf24"/>
   <text x="16.0" y="306.5" font-size="14.5" font-weight="700" fill="#f0f6fc">HSTU B=64 S=128</text>
-  <text x="370.0" y="306.5" text-anchor="end" font-size="14.0" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">1108</tspan> vs <tspan font-weight="600" fill="#fbbf24">1253 us</tspan></text>
+  <text x="370.0" y="306.5" text-anchor="end" font-size="14.0" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">928.3</tspan> vs <tspan font-weight="600" fill="#fbbf24">1217 us</tspan></text>
   <rect x="16.0" y="313.0" width="354.0" height="7.5" rx="3.5" fill="#21262d"/>
   <rect x="16.0" y="322.5" width="354.0" height="7.5" rx="3.5" fill="#21262d"/>
-  <rect x="16.0" y="313.0" width="107.3" height="7.5" rx="3.5" fill="#2dd4bf"/>
-  <rect x="16.0" y="322.5" width="121.4" height="7.5" rx="3.5" fill="#fbbf24"/>
+  <rect x="16.0" y="313.0" width="97.5" height="7.5" rx="3.5" fill="#2dd4bf"/>
+  <rect x="16.0" y="322.5" width="127.9" height="7.5" rx="3.5" fill="#fbbf24"/>
   <rect x="16.0" y="352.0" width="354.0" height="48.0" rx="6" fill="#0f3d3b" stroke="#14b8a6" stroke-width="0.9"/>
-  <text x="193.0" y="371.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">1.00x-9.50x (4W / 2T / 0L)</text>
+  <text x="193.0" y="371.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">1.03x-8.69x (5W / 1T / 0L)</text>
   <text x="193.0" y="389.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">*DLRM B=256 Adagrad vs PyTorch eager</text>
 </svg>

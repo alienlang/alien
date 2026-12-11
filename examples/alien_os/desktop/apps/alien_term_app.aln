@@ -196,6 +196,10 @@
               (let ((e (scan-atom src p n)))
                 (tok-loop src e n (fx+ cnt 1) (cons (sub src p e) acc))))))))))
 
+  ;; True when every byte in s[i..n) is an ASCII decimal digit '0'..'9'.
+  (def- all-digits-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t (and (digit-p (byte s i)) (all-digits-p s (fx+ i 1) n))))
+
   ;; Parse unsigned decimal digits s[i..n) into checked non-negative integer, or fail ERR_OVERFLOW.
   (def- parse-uint-loop ((s str) (i i64) (n i64) (acc i64) (neg bool)) -> EvalRes
     (if (fx>= i n)
@@ -210,7 +214,9 @@
               ((and neg (fx= acc (fx/ (TERM-I64-MAX) 10)) (fx= d (fx+ rem 1)) (fx= (fx+ i 1) n))
                (make-evalres t (TERM-I64-MIN) 0 ""))
               ((or (fx> acc lim) (and (fx= acc lim) (fx> d rem)))
-               (make-evalres nil 0 0 "ERR_OVERFLOW"))
+               (if (all-digits-p s (fx+ i 1) n)
+                 (make-evalres nil 0 0 "ERR_OVERFLOW")
+                 (make-evalres nil 0 0 "ERR_SYNTAX")))
               (t (parse-uint-loop s (fx+ i 1) n (fx+ (fx* acc 10) d) neg))))))))
 
   ;; True when token s has integer literal syntax (optional '-' followed by 1+ ASCII digits).
@@ -478,11 +484,11 @@
           ((equal cmd "clip")
            (push-output a cmd (cat "clip local=[" (termapp-local-clip a)
                                    "] paste=[" (termapp-consented-clip a) "]") "ok"))
-          ((or (equal cmd "fs") (equal cmd "fs ls") (starts-with-p cmd "fs cat ") (starts-with-p cmd "fs "))
+          ((or (equal cmd "fs") (and (starts-with-p cmd "fs") (fx> (len cmd) 2) (ws-p (byte cmd 2))))
            (push-output a cmd "ERR_PERM: AlienTerm (dom=4) holds zero AlienFS caps" "denied"))
           ((equal cmd "lock")
            (push-output a cmd "TCB-only: use Ctrl+Alt+L or TCB Strip Lock (SAK)" "hint"))
-          ((starts-with-p cmd "eval ")
+          ((and (starts-with-p cmd "eval") (fx> (len cmd) 4) (ws-p (byte cmd 4)))
            (let* ((expr (trim-ws (sub cmd 5 (len cmd))))
                   (res (term-eval-sexp expr)))
              (push-output a cmd res (if (starts-with-p res "ERR_") "err" "ok"))))
@@ -549,8 +555,16 @@
   (def term-app-build-frame ((a TermApp) (next-seq i64)) -> str
     (let* ((w (termapp-w a)) (h (termapp-h a))
            (sp (ui/ui-responsive-split w h 36 220))
-           (hdr (ui/uisplit-header sp)) (pri (ui/uisplit-primary sp))
-           (sec (ui/uisplit-secondary sp)) (tb (term-toolbar-rect w h))
+           (hdr (ui/uisplit-header sp))
+           (tb (term-toolbar-rect w h))
+           (pri0 (ui/uisplit-primary sp))
+           (pri-lim (fx- (ui/uirect-y tb) (fx+ (ui/uirect-y pri0) 4)))
+           (pri-h (if (fx> (ui/uirect-h pri0) pri-lim) (ui/ui-max 20 pri-lim) (ui/uirect-h pri0)))
+           (pri (ui/make-uirect (ui/uirect-x pri0) (ui/uirect-y pri0) (ui/uirect-w pri0) pri-h))
+           (sec0 (ui/uisplit-secondary sp))
+           (sec-over (and (fx> (ui/uirect-h sec0) 0)
+                          (fx> (fx+ (ui/uirect-y sec0) (ui/uirect-h sec0)) (fx- (ui/uirect-y tb) 2))))
+           (sec (if sec-over (ui/make-uirect (ui/uirect-x sec0) (ui/uirect-y sec0) 0 0) sec0))
            (si (termapp-self-info a))
            (max-vis (ui/ui-min 12 (ui/ui-max 1 (fx/ (fx- (ui/uirect-h pri) 40) 18))))
            (vis-lines (trim-lines (termapp-lines a) max-vis))

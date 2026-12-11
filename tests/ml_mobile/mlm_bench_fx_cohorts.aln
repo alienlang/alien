@@ -736,6 +736,106 @@
                                (cons "metric" "ttft_warm") (cons "del_qualified" (fb/jt)) (cons "qual_status" "pass")))))
       (list fx0 fx1 fx2 fx3 fx4 fx5 fx6)))
 
+  ;; Build R313 adversarial cohort specs: (0) non-object reg_a.whisper=false rejected by static match,
+  ;; (1) cross-claim pipelined row in results.rows[] (repack=off) does not kill repack=on headline,
+  ;; (2) stale-status pipelined rows from stale-pins PASS cohort do not defeat BP-41,
+  ;; (3) measured pipelined pair on the exact same K_base still withdraws no-lookahead headline.
+  (def- build-r313-audit-specs ((dir str)) -> (list (map str any)) !fs
+    (let* ((d3 (sh/path-join dir "r313_audit"))
+           (_ (sh/mkdir-p d3))
+           (corpus (fb/mk-verified-corpus 4 4 4))
+           (csha (get corpus "corpus_sha256"))
+           (models (fb/base-models-pins))
+           (m-stale (put models "sanity_nll_caps" (put (get models "sanity_nll_caps") "other_r313" 4.5)))
+           (p1 (mk-win-pair "r3a" "s1" "E1" "EX1" "on" "no-lookahead" "llama.cpp" t))
+           (p2 (mk-win-pair "r3b" "s2" "E1" "EX1" "on" "no-lookahead" "llama.cpp" t))
+           (p-off (mk-win-pair "r3off" "p1" "E1" "EX1" "off" "pipelined" "llama.cpp" t))
+           (p-on-pipe1 (mk-win-pair "r3onp1" "p1" "E1" "EX1" "on" "pipelined" "llama.cpp" t))
+           (p-on-pipe2 (mk-win-pair "r3onp2" "p2" "E1" "EX1" "on" "pipelined" "llama.cpp" t))
+           (eng1 (get (car p1) "engine_sha256"))
+           (qa1 (mk-dec-qarch-ev d3 "qa1" "QA_R3" (car p1) csha 1.0))
+           (qc1 (mk-dec-qarch-ev d3 "qc1" "QC_R3" (cdr p1) csha 1.0))
+           (qap (mk-dec-qarch-ev d3 "qap" "QAP_R3" (car p-on-pipe1) csha 1.0))
+           (qcp (mk-dec-qarch-ev d3 "qcp" "QCP_R3" (cdr p-on-pipe1) csha 1.0))
+           (b-stale (write-arch d3 "b_stale.json" (fb/m-of (list (cons "corpus" corpus) (cons "models" m-stale)))))
+           ;; 0. Non-object reg_a.whisper = false vs archived arow.whisper = null MUST fail static match (not pass!).
+           (ra-spoof (put (car p1) "whisper" (fb/jf)))
+           (c0 (chain-list (list qa1 qc1
+                                 (mk-reg-ev d3 "WS1" "decode" 1 2 "s" ra-spoof (cdr p1) "bws1.json")
+                                 (mk-start-ev "WS1" "decode" "s1" "n1" "100" eng1)
+                                 (mk-term-ev d3 "WS1" "decode" "s1" "n1" "200" nil (car p1) (cdr p1) (vec "QA_R3" "QC_R3") "tws1.json"))
+                           (fb/jn) nil))
+           (hc0 (vec (mk-hc "WS1" "decode" "fail" nil nil 1 0 1.2 1.2 1.2 0 0)))
+           (fx0 (mk-coh-spec d3 (cdr c0) (car c0) (vec) hc0 (vec) corpus models nil))
+           ;; 1. Cross-claim measured pipelined pair (repack="off") in results.rows[] MUST NOT withdraw repack="on" NL1!
+           (c1 (chain-list (list qa1 qc1
+                                 (mk-reg-ev d3 "NL1" "decode" 1 2 "s" (car p1) (cdr p1) "bnl1.json")
+                                 (mk-start-ev "NL1" "decode" "s1" "n1" "100" eng1)
+                                 (mk-term-ev d3 "NL1" "decode" "s1" "n1" "200" t (car p1) (cdr p1) (vec "QA_R3" "QC_R3") "tnl1.json")
+                                 (mk-start-ev "NL1" "decode" "s2" "n2" "300" eng1)
+                                 (mk-term-ev d3 "NL1" "decode" "s2" "n2" "400" t (car p2) (cdr p2) (vec "QA_R3" "QC_R3") "tnl2.json"))
+                           (fb/jn) nil))
+           (hc1 (vec (mk-hc "NL1" "decode" "pass" nil t 1 0 1.2 1.2 1.2 0 0)))
+           (fx1 (mk-coh-spec d3 (cdr c1) (car c1)
+                             (vec (car p1) (cdr p1) (car p2) (cdr p2) (car p-off) (cdr p-off))
+                             hc1 (vec) corpus models nil))
+           ;; 2. Stale pipelined PASS cohort PL1 whose archived rows remain in results.rows[] with status="stale"
+           ;;    MUST NOT defeat BP-41 (NL1 stays active_headline=true!).
+           (pl-reg (fb/m-of (list (cons "event_type" "cohort_registered") (cons "headline_cohort_id" "PL1") (cons "metric" "decode")
+                                  (cons "registration_seq" 1) (cons "s_planned" 2) (cons "planned_sessions" (mk-planned "p" 2 0 (vec-make 2 0)))
+                                  (cons "config_a" (car p-on-pipe1)) (cons "config_c" (cdr p-on-pipe1))
+                                  (cons "replay_bundle_file" (car b-stale)) (cons "replay_bundle_sha256" (cdr b-stale)) (cons "waiver" ""))))
+           (c2 (chain-list (list qa1 qc1 qap qcp
+                                 (mk-reg-ev d3 "NL1" "decode" 1 2 "s" (car p1) (cdr p1) "bnl2.json")
+                                 (mk-start-ev "NL1" "decode" "s1" "n1" "100" eng1)
+                                 (mk-term-ev d3 "NL1" "decode" "s1" "n1" "200" t (car p1) (cdr p1) (vec "QA_R3" "QC_R3") "tnl2_1.json")
+                                 (mk-start-ev "NL1" "decode" "s2" "n2" "300" eng1)
+                                 (mk-term-ev d3 "NL1" "decode" "s2" "n2" "400" t (car p2) (cdr p2) (vec "QA_R3" "QC_R3") "tnl2_2.json")
+                                 pl-reg
+                                 (mk-start-ev "PL1" "decode" "p1" "m1" "500" eng1)
+                                 (mk-term-ev d3 "PL1" "decode" "p1" "m1" "600" t (car p-on-pipe1) (cdr p-on-pipe1) (vec "QAP_R3" "QCP_R3") "tpl1.json")
+                                 (mk-start-ev "PL1" "decode" "p2" "m2" "700" eng1)
+                                 (mk-term-ev d3 "PL1" "decode" "p2" "m2" "800" t (car p-on-pipe2) (cdr p-on-pipe2) (vec "QAP_R3" "QCP_R3") "tpl2.json"))
+                           (fb/jn) nil))
+           (hc2 (vec (mk-hc "NL1" "decode" "pass" nil t 1 0 1.2 1.2 1.2 0 0)
+                     (put (mk-hc "PL1" "decode" "pass" nil nil 1 0 (fb/jn) (fb/jn) (fb/jn) 0 0) "stale_pins" (fb/jt))))
+           (fx2 (mk-coh-spec d3 (cdr c2) (car c2)
+                             (vec (car p1) (cdr p1) (car p2) (cdr p2)
+                                  (put (car p-on-pipe1) "status" "stale") (put (cdr p-on-pipe1) "status" "stale")
+                                  (put (car p-on-pipe2) "status" "stale") (put (cdr p-on-pipe2) "status" "stale"))
+                             hc2 (vec) corpus models nil))
+           ;; 3. Positive control: a live status="measured" pipelined pair on the SAME K_base MUST withdraw NL1!
+           (hc3 (vec (mk-hc "NL1" "decode" "pass" nil nil 1 0 1.2 1.2 1.2 0 0)))
+           (fx3 (mk-coh-spec d3 (cdr c1) (car c1)
+                             (vec (car p1) (cdr p1) (car p2) (cdr p2) (car p-on-pipe1) (cdr p-on-pipe1))
+                             hc3 (vec) corpus models nil)))
+      (list fx0 fx1 fx2 fx3)))
+
+  ;; Run R313 adversarial cohort regression checks; returns failure count.
+  (def- run-r313-audit-checks ((gen-bin str) (cdir str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((ar (fb/run-eval-batch gen-bin cdir "coh_r313" (build-r313-audit-specs cdir)))
+           (a0 (at ar 0))
+           (a1 (at ar 1))
+           (a2 (at ar 2))
+           (a3 (at ar 3))
+           (c0 (sj/jget-map (sj/jget-map a0 "cohorts" (map)) "WS1|decode" (map)))
+           (c1 (sj/jget-map (sj/jget-map a1 "cohorts" (map)) "NL1|decode" (map)))
+           (c2 (sj/jget-map (sj/jget-map a2 "cohorts" (map)) "NL1|decode" (map)))
+           (c3 (sj/jget-map (sj/jget-map a3 "cohorts" (map)) "NL1|decode" (map))))
+      (fx+ (fb/check-true "r313-whisper-nonobj-reg-fail"
+                          (and (sj/jget-bool a0 "d1_ok" nil) (sj/jget-bool a0 "d2_ok" nil)
+                               (equal (sj/jget-str c0 "status" "") "fail"))
+                          (cat "non-object reg_a.whisper=false not rejected: " (sj/jget-str a0 "d1_err" "")))
+           (fx+ (fb/check-true "r313-pipe-row-cross-claim-isolated"
+                               (and (sj/jget-bool a1 "d2_ok" nil) (sj/jget-bool c1 "active_headline" nil))
+                               (cat "unrelated repack=off pipelined row killed repack=on headline: " (sj/jget-str a1 "d2_err" "")))
+                (fx+ (fb/check-true "r313-bp41-stale-pipe-rows-keep-nl"
+                                    (and (sj/jget-bool a2 "d2_ok" nil) (sj/jget-bool c2 "active_headline" nil))
+                                    (cat "status=stale pipelined rows defeated BP-41: " (sj/jget-str a2 "d2_err" "")))
+                     (fb/check-true "r313-same-ckb-measured-pipe-withdraws-nl"
+                                    (and (sj/jget-bool a3 "d2_ok" nil) (not (sj/jget-bool c3 "active_headline" t)))
+                                    (cat "same-K_base measured pipelined row failed to withdraw NL1: " (sj/jget-str a3 "d2_err" ""))))))))
+
   ;; Run all Family 3 (stats, JCS, exec_artifact_sha256, cohorts, integrity_repair) fixtures; returns failure count.
   (def run-cohort-and-exec-fixtures ((gen-bin str) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((cdir (sh/path-join scratch "coh_fx"))
@@ -844,9 +944,11 @@
                      (fx+ (fb/check-eq "stat-unbal-po-insuff" (sj/jget-str (at er 4) "verdict" "") "insufficient")
                           (fx+ (fb/check-eq "stat-thermal-insuff" (sj/jget-str (at er 5) "verdict" "") "insufficient")
                                (fb/check-eq "stat-drift-replay-insuff" (sj/jget-str (at er 6) "verdict" "") "insufficient")))))
-           (tot (fx+ (fx+ (fx+ fs0 fs1) (fx+ fs2 fs3))
-                     (fx+ (fx+ (fx+ fc0 fc1) (fx+ fc2 fc3)) (fx+ fc4 (fx+ (fx+ fr0 fr1) (fx+ fr2 (fx+ fe0 fe1))))))))
+           (f313 (run-r313-audit-checks gen-bin cdir))
+           (tot (fx+ f313
+                     (fx+ (fx+ (fx+ fs0 fs1) (fx+ fs2 fs3))
+                          (fx+ (fx+ (fx+ fc0 fc1) (fx+ fc2 fc3)) (fx+ fc4 (fx+ (fx+ fr0 fr1) (fx+ fr2 (fx+ fe0 fe1)))))))))
       (if (fx= tot 0)
-        (print "[PASS] bench_protocol stats, JCS, real A.7 exec_artifact_sha256, cohorts, & integrity_repair (54 fixtures)")
+        (print "[PASS] bench_protocol stats, JCS, real A.7 exec_artifact_sha256, cohorts, & integrity_repair (58 fixtures)")
         nil)
       tot)))
