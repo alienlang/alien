@@ -1,8 +1,8 @@
 /**
- * Alien Mobile Media Web / Wasm32 SDK (Wave 11).
+ * Alien Mobile Media Web / Wasm32 SDK (Wave 12).
  *
  * - Zero host imports verified on WebAssembly.Module.imports(mod).
- * - Exact 20-export (decode-only) or 22-export (full) allowlist verified.
+ * - Exact 20-export (decode-only) or 25-export (full) allowlist verified.
  * - Calls alien_lib_init() once at startup.
  * - Pre-allocates fixed 16 MiB input + 16 MiB output + metadata exchange buffers once via alien_wasm_alloc.
  * - Normalizes all i32 pointers with >>> 0 and reacquires views over exports.memory.buffer after every Wasm call.
@@ -28,6 +28,9 @@ export const AMM_FMT_PNG = 1;
 export const AMM_FMT_WEBP_LL = 2;
 export const AMM_FMT_WEBP_VP8 = 3;
 export const AMM_FMT_JPEG = 4;
+export const AMM_FMT_GIF = 5;
+export const AMM_FMT_BMP = 6;
+export const AMM_FMT_WEBP_ANIM = 7;
 
 export const WASM_EXCHANGE_IN_BYTES = 16 * 1024 * 1024;
 export const WASM_EXCHANGE_OUT_BYTES = 16 * 1024 * 1024;
@@ -99,6 +102,9 @@ export const FULL_EXPORTS = Object.freeze([
   ...DECODE_EXPORTS,
   'amm_wasm_encode',
   'amm_wasm_camera_grade',
+  'amm_wasm_probe',
+  'amm_wasm_decode_region',
+  'amm_wasm_extract_meta',
 ]);
 
 export class AlienMediaError extends Error {
@@ -188,7 +194,7 @@ function verifyExactExports(mod, expectedProfile) {
   if (matches(fullSet)) return 1;
   throw new AlienMediaError(
     AMM_ERR_INVALID_ARG,
-    `wasm export allowlist mismatch (got ${actual.length} exports; expected 20 decode or 22 full)`,
+    `wasm export allowlist mismatch (got ${actual.length} exports; expected 20 decode or 25 full)`,
   );
 }
 
@@ -248,7 +254,7 @@ export class AlienMediaWasm {
     const inPtr = Number(e.alien_wasm_alloc(inCap)) >>> 0;
     const outPtr = Number(e.alien_wasm_alloc(outCap)) >>> 0;
     const limPtr = Number(e.alien_wasm_alloc(56)) >>> 0;
-    const metaPtr = Number(e.alien_wasm_alloc(24)) >>> 0;
+    const metaPtr = Number(e.alien_wasm_alloc(32)) >>> 0;
     const errPtr = Number(e.alien_wasm_alloc(512)) >>> 0;
 
     if (!inPtr || !outPtr || !limPtr || !metaPtr || !errPtr) {
@@ -259,7 +265,7 @@ export class AlienMediaWasm {
       inPtr + inCap > memLen ||
       outPtr + outCap > memLen ||
       limPtr + 56 > memLen ||
-      metaPtr + 24 > memLen ||
+      metaPtr + 32 > memLen ||
       errPtr + 512 > memLen
     ) {
       throw new AlienMediaError(AMM_ERR_TRAPPED, 'Wasm32 exchange buffers exceed linear memory');
@@ -602,6 +608,228 @@ export class AlienMediaWasm {
     }
     this._checkSpan(this._outPtr, dstBytes, 'cameraGrade output');
     return new Uint8Array(this._exports.memory.buffer, this._outPtr, dstBytes).slice();
+  }
+
+  /**
+   * Probes container headers without decoding full pixel buffers (AMM_PROFILE=1).
+   * @param {Uint8Array} data
+   */
+  probe(data) {
+    this._ensureAlive();
+    if (this._profileLevel < 1) {
+      throw new AlienMediaError(AMM_ERR_PROFILE_DISABLED, 'amm: probe requires full profile');
+    }
+    if (!(data instanceof Uint8Array) || data.byteLength === 0) {
+      throw new AlienMediaError(AMM_ERR_INVALID_ARG, 'amm: data must be non-empty Uint8Array');
+    }
+    if (data.byteLength > this._inCap) {
+      throw new AlienMediaError(AMM_ERR_LIMIT_EXCEEDED, 'amm: input exceeds exchange buffer');
+    }
+    const inLenBig = BigInt(data.byteLength);
+    new Uint8Array(this._exports.memory.buffer, this._inPtr, data.byteLength).set(data);
+    const rc = Number(
+      this._callGuarded((e) => e.amm_wasm_probe(this._inPtr, inLenBig, this._metaPtr)),
+    );
+    this._checkErrCode(rc, 'probe');
+    if (rc !== 1) {
+      this._poison(`amm: probe returned unexpected status ${rc}`);
+    }
+    this._checkSpan(this._metaPtr, 32, 'probe metadata');
+    const dv = new DataView(this._exports.memory.buffer, this._metaPtr, 32);
+    return {
+      format: dv.getUint32(0, true),
+      width: dv.getUint32(4, true),
+      height: dv.getUint32(8, true),
+      channels: dv.getUint32(12, true),
+      bitDepth: dv.getUint32(16, true),
+      interlaced: dv.getUint32(20, true) !== 0,
+      progressive: dv.getUint32(24, true) !== 0,
+      orientation: dv.getUint32(28, true),
+    };
+  }
+
+  /**
+   * Decodes a stored-orientation region-of-interest [rx..rx+rw) x [ry..ry+rh) (AMM_PROFILE=1).
+   * Automatically retries once with an exact-sized temporary buffer on size-discovery -AMM_ERR_LIMIT_EXCEEDED.
+   * @param {Uint8Array} data
+   * @param {number} rx
+   * @param {number} ry
+   * @param {number} rw
+   * @param {number} rh
+   */
+  decodeRegion(data, rx, ry, rw, rh) {
+    this._ensureAlive();
+    if (this._profileLevel < 1) {
+      throw new AlienMediaError(AMM_ERR_PROFILE_DISABLED, 'amm: decodeRegion requires full profile');
+    }
+    if (!(data instanceof Uint8Array) || data.byteLength === 0) {
+      throw new AlienMediaError(AMM_ERR_INVALID_ARG, 'amm: data must be non-empty Uint8Array');
+    }
+    if (data.byteLength > this._inCap) {
+      throw new AlienMediaError(AMM_ERR_LIMIT_EXCEEDED, 'amm: input exceeds exchange buffer');
+    }
+    const rxv = validateU32(rx, 0, 32768, 'rx');
+    const ryv = validateU32(ry, 0, 32768, 'ry');
+    const rwv = validateU32(rw, 1, 32768, 'rw');
+    const rhv = validateU32(rh, 1, 32768, 'rh');
+    const inLenBig = BigInt(data.byteLength);
+    const rxBig = BigInt(rxv);
+    const ryBig = BigInt(ryv);
+    const rwBig = BigInt(rwv);
+    const rhBig = BigInt(rhv);
+    new Uint8Array(this._exports.memory.buffer, this._inPtr, data.byteLength).set(data);
+
+    let usePtr = this._outPtr;
+    let useCap = this._outCap;
+    let tmpPtr = 0;
+    try {
+      let rc = Number(
+        this._callGuarded((e) =>
+          e.amm_wasm_decode_region(
+            this._inPtr,
+            inLenBig,
+            rxBig,
+            ryBig,
+            rwBig,
+            rhBig,
+            usePtr,
+            BigInt(useCap),
+            this._metaPtr,
+          ),
+        ),
+      );
+      if (rc === -AMM_ERR_LIMIT_EXCEEDED) {
+        this._checkSpan(this._metaPtr, 32, 'decodeRegion size-discovery');
+        const dvNeed = new DataView(this._exports.memory.buffer, this._metaPtr, 32);
+        const needBytes = dvNeed.getUint32(24, true);
+        if (needBytes > useCap && needBytes <= WASM_EXCHANGE_MAX_BYTES) {
+          tmpPtr = Number(this._exports.alien_wasm_alloc(needBytes)) >>> 0;
+          if (!tmpPtr) {
+            throw new AlienMediaError(AMM_ERR_OOM, 'amm: failed to allocate decodeRegion buffer');
+          }
+          usePtr = tmpPtr;
+          useCap = needBytes;
+          rc = Number(
+            this._callGuarded((e) =>
+              e.amm_wasm_decode_region(
+                this._inPtr,
+                inLenBig,
+                rxBig,
+                ryBig,
+                rwBig,
+                rhBig,
+                usePtr,
+                BigInt(useCap),
+                this._metaPtr,
+              ),
+            ),
+          );
+        }
+      }
+      this._checkErrCode(rc, 'decodeRegion');
+      if (rc !== 1) {
+        this._poison(`amm: decodeRegion returned unexpected status ${rc}`);
+      }
+      this._checkSpan(this._metaPtr, 32, 'decodeRegion metadata');
+      const dv = new DataView(this._exports.memory.buffer, this._metaPtr, 32);
+      const width = dv.getUint32(0, true);
+      const height = dv.getUint32(4, true);
+      const channels = dv.getUint32(8, true);
+      const pixelFormat = dv.getUint32(12, true);
+      const orientation = dv.getUint32(16, true);
+      const orientationApplied = dv.getUint32(20, true) !== 0;
+      const outLen = dv.getUint32(24, true);
+      if (outLen > useCap) {
+        this._poison(`amm: decodeRegion output length ${outLen} exceeds cap ${useCap}`);
+      }
+      this._checkSpan(usePtr, outLen, 'decodeRegion output');
+      const pixels = new Uint8Array(this._exports.memory.buffer, usePtr, outLen).slice();
+      return {
+        pixels,
+        width,
+        height,
+        channels,
+        pixelFormat,
+        orientation,
+        orientationApplied,
+      };
+    } finally {
+      if (tmpPtr && this._exports && !this._trapped) {
+        this._exports.alien_wasm_free(tmpPtr);
+      }
+    }
+  }
+
+  /**
+   * Extracts raw ICC, normalized TIFF EXIF, and NUL-free UTF-8 XMP metadata (AMM_PROFILE=1).
+   * Automatically retries once with an exact-sized temporary buffer on size-discovery -AMM_ERR_LIMIT_EXCEEDED.
+   * @param {Uint8Array} data
+   */
+  extractMeta(data) {
+    this._ensureAlive();
+    if (this._profileLevel < 1) {
+      throw new AlienMediaError(AMM_ERR_PROFILE_DISABLED, 'amm: extractMeta requires full profile');
+    }
+    if (!(data instanceof Uint8Array) || data.byteLength === 0) {
+      throw new AlienMediaError(AMM_ERR_INVALID_ARG, 'amm: data must be non-empty Uint8Array');
+    }
+    if (data.byteLength > this._inCap) {
+      throw new AlienMediaError(AMM_ERR_LIMIT_EXCEEDED, 'amm: input exceeds exchange buffer');
+    }
+    const inLenBig = BigInt(data.byteLength);
+    new Uint8Array(this._exports.memory.buffer, this._inPtr, data.byteLength).set(data);
+
+    let usePtr = this._outPtr;
+    let useCap = this._outCap;
+    let tmpPtr = 0;
+    try {
+      let rc = Number(
+        this._callGuarded((e) =>
+          e.amm_wasm_extract_meta(this._inPtr, inLenBig, usePtr, BigInt(useCap), this._metaPtr),
+        ),
+      );
+      if (rc === -AMM_ERR_LIMIT_EXCEEDED) {
+        this._checkSpan(this._metaPtr, 16, 'extractMeta size-discovery');
+        const dvNeed = new DataView(this._exports.memory.buffer, this._metaPtr, 16);
+        const totalNeed = dvNeed.getUint32(12, true);
+        if (totalNeed > useCap && totalNeed <= WASM_EXCHANGE_MAX_BYTES) {
+          tmpPtr = Number(this._exports.alien_wasm_alloc(totalNeed)) >>> 0;
+          if (!tmpPtr) {
+            throw new AlienMediaError(AMM_ERR_OOM, 'amm: failed to allocate extractMeta buffer');
+          }
+          usePtr = tmpPtr;
+          useCap = totalNeed;
+          rc = Number(
+            this._callGuarded((e) =>
+              e.amm_wasm_extract_meta(this._inPtr, inLenBig, usePtr, BigInt(useCap), this._metaPtr),
+            ),
+          );
+        }
+      }
+      this._checkErrCode(rc, 'extractMeta');
+      if (rc !== 1) {
+        this._poison(`amm: extractMeta returned unexpected status ${rc}`);
+      }
+      this._checkSpan(this._metaPtr, 16, 'extractMeta lengths');
+      const dv = new DataView(this._exports.memory.buffer, this._metaPtr, 16);
+      const iccLen = dv.getUint32(0, true);
+      const exifLen = dv.getUint32(4, true);
+      const xmpLen = dv.getUint32(8, true);
+      const totalLen = dv.getUint32(12, true);
+      if (iccLen + exifLen + xmpLen !== totalLen || totalLen > useCap) {
+        this._poison(`amm: extractMeta inconsistent lengths (${iccLen}+${exifLen}+${xmpLen} vs ${totalLen})`);
+      }
+      this._checkSpan(usePtr, totalLen, 'extractMeta output');
+      const mem = this._exports.memory.buffer;
+      const icc = iccLen > 0 ? new Uint8Array(mem, usePtr, iccLen).slice() : null;
+      const exif = exifLen > 0 ? new Uint8Array(mem, usePtr + iccLen, exifLen).slice() : null;
+      const xmp = xmpLen > 0 ? new Uint8Array(mem, usePtr + iccLen + exifLen, xmpLen).slice() : null;
+      return { icc, exif, xmp };
+    } finally {
+      if (tmpPtr && this._exports && !this._trapped) {
+        this._exports.alien_wasm_free(tmpPtr);
+      }
+    }
   }
 
   dispose() {

@@ -1,0 +1,514 @@
+;;; Comprehensive Wave 12 Part A RFC 9649 animated WebP encoder test suite (pure --caps none --strict-types).
+
+(import result :as res)
+(import image :as img)
+(import image_codec :as c)
+(import webp :as webp)
+(import webp_encode :as wll)
+(import webp_vp8_enc_geom :as veg)
+(import webp_anim_enc_geom :as aeg)
+(import webp_anim_enc :as anim)
+
+;; Returns 0 on pass or 1 on failure (pure assertion helper).
+(def- chk ((ok bool)) -> i64
+  (if ok 0 1))
+
+;; ---------------------------------------------------------------------------
+;; Image construction and comparison helpers
+;; ---------------------------------------------------------------------------
+
+;; Fills an RGBA8 u8-vec with a single (r, g, b, a) pixel color.
+(def- fill-solid-rgba! ((buf !u8-vec) (i i64) (n i64) (px i64)) -> u8-vec
+  (if (fx>= i n)
+    buf
+    (fill-solid-rgba! (u8-vec-set-u32 buf (fxshl i 2) px) (fx+ i 1) n px)))
+
+;; Builds a solid w x h RGBA8 image.
+(def- mk-solid-rgba ((w i64) (h i64) (r i64) (g i64) (b i64) (a i64)) -> img/Image
+  (let* ((n (fx* w h))
+         (px (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl a 24)))))
+         (buf (fill-solid-rgba! (u8-vec-make (fxshl n 2) 0) 0 n px)))
+    (match (img/image-make w h 4 8 buf)
+      ((res/Ok im) im)
+      ((res/Err e) (error e)))))
+
+;; Fills a solid RGB8 u8-vec.
+(def- fill-solid-rgb! ((buf !u8-vec) (i i64) (n i64) (r i64) (g i64) (b i64)) -> u8-vec
+  (if (fx>= i n)
+    buf
+    (let* ((p (fx* i 3))
+           ((b1 !u8-vec) (u8-vec-set buf p r))
+           ((b2 !u8-vec) (u8-vec-set b1 (fx+ p 1) g))
+           ((b3 !u8-vec) (u8-vec-set b2 (fx+ p 2) b)))
+      (fill-solid-rgb! b3 (fx+ i 1) n r g b))))
+
+;; Builds a solid w x h RGB8 image.
+(def- mk-solid-rgb ((w i64) (h i64) (r i64) (g i64) (b i64)) -> img/Image
+  (let* ((n (fx* w h))
+         (buf (fill-solid-rgb! (u8-vec-make (fx* n 3) 0) 0 n r g b)))
+    (match (img/image-make w h 3 8 buf)
+      ((res/Ok im) im)
+      ((res/Err e) (error e)))))
+
+;; Fills a smooth vertical gradient RGBA8 image (compressible for 1080p default-opts test).
+(def- fill-grad-row! ((buf !u8-vec) (off i64) (x i64) (w i64) (px i64)) -> !u8-vec
+  (if (fx>= x w)
+    buf
+    (fill-grad-row! (u8-vec-set-u32 buf (fx+ off (fxshl x 2)) px) off (fx+ x 1) w px)))
+
+;; Fills all rows of a vertical gradient RGBA8 image.
+(def- fill-grad-rows! ((buf !u8-vec) (y i64) (w i64) (h i64) (shift i64)) -> u8-vec
+  (if (fx>= y h)
+    buf
+    (let* ((r (fxand (fx+ (fxshr y 2) shift) 255))
+           (g (fxand (fx+ (fxshr y 3) (fxshl shift 1)) 255))
+           (b (fxand (fx- 255 (fxshr y 2)) 255))
+           (px (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl 255 24)))))
+           ((b1 !u8-vec) (fill-grad-row! buf (fxshl (fx* y w) 2) 0 w px)))
+      (fill-grad-rows! b1 (fx+ y 1) w h shift))))
+
+;; Builds a w x h compressible vertical-gradient RGBA8 image.
+(def- mk-grad-rgba ((w i64) (h i64) (shift i64)) -> img/Image
+  (let ((buf (fill-grad-rows! (u8-vec-make (fxshl (fx* w h) 2) 0) 0 w h shift)))
+    (match (img/image-make w h 4 8 buf)
+      ((res/Ok im) im)
+      ((res/Err e) (error e)))))
+
+;; Paints a solid RGBA8 rectangle into a fresh copy of base RGBA8 image.
+(def- paint-rect-px! ((dst !u8-vec) (w i64) (rx i64) (ry i64) (rw i64) (rh i64)
+                      (y i64) (x i64) (px i64)) -> u8-vec
+  (cond
+    ((fx>= y rh) dst)
+    ((fx>= x rw) (paint-rect-px! dst w rx ry rw rh (fx+ y 1) 0 px))
+    (t (let ((off (fxshl (fx+ (fx* (fx+ ry y) w) (fx+ rx x)) 2)))
+         (paint-rect-px! (u8-vec-set-u32 dst off px) w rx ry rw rh y (fx+ x 1) px)))))
+
+;; Clones an RGBA8 image and paints a solid rectangle at (rx, ry, rw, rh).
+(def- with-rect-rgba ((base img/Image) (rx i64) (ry i64) (rw i64) (rh i64)
+                      (r i64) (g i64) (b i64) (a i64)) -> img/Image
+  (let* ((w (img/image-width base))
+         (h (img/image-height base))
+         (src (img/image-bytes base))
+         (nbytes (u8-vec-len src))
+         ((cp !u8-vec) (u8-vec-copy-str (u8-vec-make nbytes 0) 0 (bytes-from-tvec src 0 nbytes)))
+         (px (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl a 24)))))
+         (out (paint-rect-px! cp w rx ry rw rh 0 0 px)))
+    (match (img/image-make w h 4 8 out)
+      ((res/Ok im) im)
+      ((res/Err e) (error e)))))
+
+;; Compares two lists of decoded WebpFrames for identical count, durations, and composited RGBA pixels.
+(def- frames-equal? ((as (list webp/WebpFrame)) (bs (list webp/WebpFrame))) -> bool
+  (cond
+    ((and (null as) (null bs)) t)
+    ((or (null as) (null bs)) nil)
+    (t (let ((a (car as)) (b (car bs)))
+         (and (fx= (webp/webpframe-duration-ms a) (webp/webpframe-duration-ms b))
+              (img/image-equal? (webp/webpframe-image a) (webp/webpframe-image b))
+              (frames-equal? (cdr as) (cdr bs)))))))
+
+;; Decodes an animated WebP into a list of WebpFrames via webp-decode-anim-fold.
+(def- decode-fold-frames ((wire str) (lim webp/WebpAnimLimits)) -> (res/Result (list webp/WebpFrame) str)
+  (match (webp/webp-decode-anim-fold wire lim nil (lambda ((acc (list webp/WebpFrame)) (fr webp/WebpFrame)) (cons fr acc)))
+    ((res/Err e) (res/Err e))
+    ((res/Ok pr) (res/Ok (reverse (car pr))))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Geometry & Lean P17 predicate unit tests + 61-bit wrap probes
+;; ---------------------------------------------------------------------------
+
+;; Tests all 6 predicates in lib/webp_anim_enc_geom.aln including 61-bit wrap boundaries.
+(def- test-geom () -> i64
+  (let* ((max61 1152921504606846975)
+         (min61 -1152921504606846976)
+         (f-dim (fx+ (chk (aeg/anim-dims-ok? 1 1 16383 16383 1))
+                     (fx+ (chk (aeg/anim-dims-ok? 16383 16383 16383 16383 268435456))
+                          (fx+ (chk (not (aeg/anim-dims-ok? 0 1 16383 16383 268435456)))
+                               (fx+ (chk (not (aeg/anim-dims-ok? 16384 1 16384 16383 268435456)))
+                                    (fx+ (chk (not (aeg/anim-dims-ok? 16383 16383 16383 16383 268402688)))
+                                         (fx+ (chk (not (aeg/anim-dims-ok? max61 1 16383 16383 max61)))
+                                              (chk (not (aeg/anim-dims-ok? 1 min61 16383 16383 100))))))))))
+         (f-rect (fx+ (chk (aeg/anim-rect-ok? 32 32 0 0 32 32))
+                      (fx+ (chk (aeg/anim-rect-ok? 32 32 4 6 28 26))
+                           (fx+ (chk (not (aeg/anim-rect-ok? 32 32 1 0 10 10)))
+                                (fx+ (chk (not (aeg/anim-rect-ok? 32 32 0 3 10 10)))
+                                     (fx+ (chk (not (aeg/anim-rect-ok? 32 32 4 6 29 26)))
+                                          (fx+ (chk (not (aeg/anim-rect-ok? 32 32 0 0 0 10)))
+                                               (fx+ (chk (not (aeg/anim-rect-ok? 32 32 max61 0 1 1)))
+                                                    (chk (not (aeg/anim-rect-ok? 32 32 0 0 max61 1)))))))))))
+         (f-dur (fx+ (chk (aeg/anim-duration-ok? 0))
+                     (fx+ (chk (aeg/anim-duration-ok? 16777215))
+                          (fx+ (chk (not (aeg/anim-duration-ok? -1)))
+                               (fx+ (chk (not (aeg/anim-duration-ok? 16777216)))
+                                    (fx+ (chk (not (aeg/anim-duration-ok? max61)))
+                                         (chk (not (aeg/anim-duration-ok? min61)))))))))
+         (f-cdur (fx+ (chk (aeg/anim-cum-dur-ok? 2147483647 0))
+                      (fx+ (chk (aeg/anim-cum-dur-ok? 2147483646 1))
+                           (fx+ (chk (not (aeg/anim-cum-dur-ok? 2147483647 1)))
+                                (fx+ (chk (not (aeg/anim-cum-dur-ok? 2147483648 0)))
+                                     (fx+ (chk (not (aeg/anim-cum-dur-ok? max61 0)))
+                                          (chk (not (aeg/anim-cum-dur-ok? 0 max61)))))))))
+         (f-bud (fx+ (chk (aeg/anim-frame-budget-ok? 0 1 0 100 100 44 56 100))
+                     (fx+ (chk (not (aeg/anim-frame-budget-ok? 1 1 0 100 100 44 56 100)))
+                          (fx+ (chk (not (aeg/anim-frame-budget-ok? 0 2 50 51 100 44 56 100)))
+                               (fx+ (chk (not (aeg/anim-frame-budget-ok? 0 2 0 10 100 44 57 100)))
+                                    (fx+ (chk (not (aeg/anim-frame-budget-ok? 0 2 max61 1 268435456 0 0 67108864)))
+                                         (chk (not (aeg/anim-frame-budget-ok? 0 2 0 1 268435456 max61 1 67108864)))))))))
+         (f-riff (fx+ (chk (fx= (aeg/anim-riff-chunk-size 0) 8))
+                      (fx+ (chk (fx= (aeg/anim-riff-chunk-size 1) 10))
+                           (fx+ (chk (fx= (aeg/anim-riff-chunk-size 2) 10))
+                                (fx+ (chk (fx= (aeg/anim-riff-chunk-size 15) 24))
+                                     (chk (fx= (aeg/anim-riff-chunk-size 67108864) 67108872))))))))
+    (fx+ (fx+ f-dim f-rect) (fx+ (fx+ f-dur f-cdur) (fx+ f-bud f-riff)))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Core round-trip tests (1x1 VP8L, 1080p preset-0, 1x1 VP8, mixed orders)
+;; ---------------------------------------------------------------------------
+
+;; Tests default-options 1x1 VP8L, 1x1 lossy VP8, and mixed [VP8L, VP8] / [VP8, VP8L].
+(def- test-core-roundtrips () -> i64
+  (let* ((im1 (mk-solid-rgba 1 1 200 100 50 255))
+         (f-1ll (match (anim/webp-encode-anim (list (anim/anim-frame-spec im1 0 0 100 nil nil nil 75))
+                                              (anim/webp-anim-enc-default-opts 1 1))
+                  ((res/Err _) 1)
+                  ((res/Ok wire)
+                   (match (decode-fold-frames wire (webp/webp-anim-default-limits))
+                     ((res/Err _) 1)
+                     ((res/Ok frs)
+                      (fx+ (chk (fx= (len frs) 1))
+                           (fx+ (chk (fx= (byte wire 20) 2))
+                                (fx+ (chk (fx= (webp/webpframe-duration-ms (car frs)) 100))
+                                     (chk (img/image-equal? (webp/webpframe-image (car frs)) im1))))))))))
+         (im1rgb (mk-solid-rgb 1 1 120 180 60))
+         (f-1vp8 (match (anim/webp-encode-anim (list (anim/anim-frame-spec im1rgb 0 0 50 nil nil t 80))
+                                               (anim/webp-anim-enc-default-opts 1 1))
+                   ((res/Err _) 1)
+                   ((res/Ok wire)
+                    (match (decode-fold-frames wire (webp/webp-anim-default-limits))
+                      ((res/Err _) 1)
+                      ((res/Ok frs)
+                       (fx+ (chk (fx= (len frs) 1))
+                            (fx+ (chk (fx= (byte wire 20) 2))
+                                 (chk (fx= (webp/webpframe-duration-ms (car frs)) 50)))))))))
+         (ll16 (mk-solid-rgba 16 16 30 60 220 255))
+         (vp816 (mk-solid-rgba 16 16 210 40 30 255))
+         (f-mix1 (match (anim/webp-encode-anim
+                          (list (anim/anim-frame-spec ll16 0 0 40 nil nil nil 75)
+                                (anim/anim-frame-spec vp816 0 0 60 nil nil t 80))
+                          (anim/webp-anim-enc-default-opts 16 16))
+                   ((res/Err _) 1)
+                   ((res/Ok wire)
+                    (match (decode-fold-frames wire (webp/webp-anim-default-limits))
+                      ((res/Err _) 1)
+                      ((res/Ok frs)
+                       (fx+ (chk (fx= (len frs) 2))
+                            (fx+ (chk (img/image-equal? (webp/webpframe-image (car frs)) ll16))
+                                 (chk (fx= (webp/webpframe-duration-ms (car (cdr frs))) 60)))))))))
+         (f-mix2 (match (anim/webp-encode-anim
+                          (list (anim/anim-frame-spec vp816 0 0 33 nil nil t 80)
+                                (anim/anim-frame-spec ll16 0 0 67 nil nil nil 75))
+                          (anim/webp-anim-enc-default-opts 16 16))
+                   ((res/Err _) 1)
+                   ((res/Ok wire)
+                    (match (decode-fold-frames wire (webp/webp-anim-default-limits))
+                      ((res/Err _) 1)
+                      ((res/Ok frs)
+                       (fx+ (chk (fx= (len frs) 2))
+                            (fx+ (chk (fx= (webp/webpframe-duration-ms (car frs)) 33))
+                                 (chk (img/image-equal? (webp/webpframe-image (car (cdr frs))) ll16))))))))))
+    (fx+ (fx+ f-1ll f-1vp8) (fx+ f-mix1 f-mix2))))
+
+;; Tests compressible 2-frame 1920x1080 RGBA8 preset-0 gradient animation under default options.
+(def- test-1080p-default () -> i64
+  (let* ((f0 (mk-grad-rgba 1920 1080 0))
+         (f1 (mk-grad-rgba 1920 1080 20))
+         (opts (anim/webp-anim-enc-default-opts 1920 1080)))
+    (match (anim/webp-encode-anim
+             (list (anim/anim-frame-spec f0 0 0 100 nil nil nil 75)
+                   (anim/anim-frame-spec f1 0 0 120 nil nil nil 75))
+             opts)
+      ((res/Err _) 1)
+      ((res/Ok wire)
+       (let ((clim (c/codec-limits-webp 1920 1080 2073600 8388608 67108864 4 524288)))
+         (match (webp/webp-decode-anim-fold
+                  wire (webp/webp-anim-limits clim 4 8388608 8388608 33554432 4294967296)
+                  0 (lambda ((cnt i64) (fr webp/WebpFrame))
+                      (let ((exp (if (fx= cnt 0) f0 f1)))
+                        (if (img/image-equal? (webp/webpframe-image fr) exp) (fx+ cnt 1) -100))))
+           ((res/Err _) 1)
+           ((res/Ok pr) (fx+ (chk (fx< (len wire) 1048576)) (chk (fx= (car pr) 2))))))))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Preset-6 & 16-bit peak, tiny <1024 B lossy exact-fit, 2048x2048 N3, wire headers
+;; ---------------------------------------------------------------------------
+
+;; Tests preset-6 & 16-bit RGBA peak accounting, tiny <1024B lossy exact-fit L vs L-1, and N3 2048x2048.
+(def- test-peaks-and-layout () -> i64
+  (let* ((im16 (match (img/image-make 64 64 4 16 (u8-vec-make (fx* 4096 8) 128))
+                 ((res/Ok x) x) ((res/Err e) (error e))))
+         (p6-peak (wll/webp-encode-peak-mem 64 64 4096 (fx* 4096 8) 0 6 65536))
+         (o-p6 (anim/animencopts-with-vp8l-preset (anim/webp-anim-enc-default-opts 64 64) 6))
+         (f-p6 (fx+ (match (anim/webp-encode-anim
+                             (list (anim/anim-frame-spec im16 0 0 50 nil nil nil 75))
+                             (anim/animencopts-with-max-working-bytes o-p6 p6-peak))
+                      ((res/Err _) 1) ((res/Ok _) 0))
+                    (match (anim/webp-encode-anim
+                             (list (anim/anim-frame-spec im16 0 0 50 nil nil nil 75))
+                             (anim/animencopts-with-max-working-bytes o-p6 (fx- p6-peak 1)))
+                      ((res/Err _) 0) ((res/Ok _) 1))))
+         (tiny-rgb (mk-solid-rgb 16 16 100 150 200))
+         (tiny-spec (list (anim/anim-frame-spec tiny-rgb 0 0 40 nil nil t 50)))
+         (f-tiny (match (anim/webp-encode-anim tiny-spec (anim/webp-anim-enc-default-opts 16 16))
+                   ((res/Err _) 1)
+                   ((res/Ok w0)
+                    (let ((l (len w0)))
+                      (fx+ (chk (fx< l 1024))
+                           (fx+ (match (anim/webp-encode-anim
+                                         tiny-spec (anim/animencopts-with-max-output-bytes
+                                                     (anim/webp-anim-enc-default-opts 16 16) l))
+                                  ((res/Err _) 1) ((res/Ok _) 0))
+                                (match (anim/webp-encode-anim
+                                         tiny-spec (anim/animencopts-with-max-output-bytes
+                                                     (anim/webp-anim-enc-default-opts 16 16) (fx- l 1)))
+                                  ((res/Err _) 0) ((res/Ok _) 1))))))))
+         (sub16 (mk-solid-rgba 16 16 10 200 30 255))
+         (f-n3 (match (anim/webp-encode-anim
+                        (list (anim/anim-frame-spec sub16 0 0 50 nil nil nil 75)
+                              (anim/anim-frame-spec sub16 1024 1024 50 nil nil nil 75)
+                              (anim/anim-frame-spec sub16 2032 2032 50 nil nil nil 75))
+                        (anim/webp-anim-enc-default-opts 2048 2048))
+                 ((res/Err _) 1)
+                 ((res/Ok wire)
+                  (match (webp/webp-probe wire (c/codec-default-limits))
+                    ((res/Err _) 1)
+                    ((res/Ok pr)
+                     (fx+ (chk (fx= (webp/webpprobe-width pr) 2048))
+                          (fx+ (chk (fx= (webp/webpprobe-height pr) 2048))
+                               (fx+ (chk (webp/webpprobe-has-anim pr))
+                                    (fx+ (chk (webp/webpprobe-has-alpha pr))
+                                         (chk (fx< (len wire) 2048))))))))))))
+    (fx+ f-p6 (fx+ f-tiny f-n3))))
+
+;; Tests 4-distinct-byte bg-argb wire order, loop-count, sub-frame offsets, blend, and dispose-bg.
+(def- test-wire-flags-and-blend () -> i64
+  (let* ((bg-argb 287454020) ;; 0x11223344: A=0x11 R=0x22 G=0x33 B=0x44
+         (f0 (mk-solid-rgba 12 10 200 100 50 255))
+         (f1 (mk-solid-rgba 12 10 0 0 255 128))
+         (f2 (mk-solid-rgba 12 10 10 250 10 255))
+         (opts (anim/animencopts-with-loop-count
+                 (anim/animencopts-with-bg-argb (anim/webp-anim-enc-default-opts 32 32) bg-argb) 7)))
+    (match (anim/webp-encode-anim
+             (list (anim/anim-frame-spec f0 4 6 50 nil t nil 75)
+                   (anim/anim-frame-spec f1 4 6 60 t nil nil 75)
+                   (anim/anim-frame-spec f2 8 8 70 nil nil nil 75))
+             opts)
+      ((res/Err _) 1)
+      ((res/Ok wire)
+       ;; ANIM starts at offset 30 ("ANIM" 30..33, size 34..37, BGRA 38..41, loop 42..43).
+       (let ((f-hdr (fx+ (chk (fx= (byte wire 20) 18))
+                         (fx+ (chk (fx= (byte wire 38) 68)) ;; B = 0x44
+                              (fx+ (chk (fx= (byte wire 39) 51)) ;; G = 0x33
+                                   (fx+ (chk (fx= (byte wire 40) 34)) ;; R = 0x22
+                                        (fx+ (chk (fx= (byte wire 41) 17)) ;; A = 0x11
+                                             (chk (fx= (c/u16le wire 42) 7)))))))))
+         (match (webp/webp-decode-anim wire (webp/webp-anim-default-limits))
+           ((res/Err _) 1)
+           ((res/Ok an)
+            (let* ((frs (webp/webpanimation-frames an))
+                   (fr0 (car frs))
+                   (fr1 (car (cdr frs)))
+                   (fr2 (car (cdr (cdr frs)))))
+              (fx+ f-hdr
+                   (fx+ (chk (fx= (webp/webpanimation-loop-count an) 7))
+                        (fx+ (chk (fx= (webp/webpanimation-bg-color an) 289682210)) ;; 0x11443322 RGBA
+                             (fx+ (chk (fx= (webp/webpframe-x fr0) 4))
+                                  (fx+ (chk (fx= (webp/webpframe-y fr0) 6))
+                                       (fx+ (chk (fx= (webp/webpframe-dispose fr0) 1))
+                                            (fx+ (chk (fx= (webp/webpframe-blend fr0) 1))
+                                                 (fx+ (chk (fx= (webp/webpframe-blend fr1) 0))
+                                                      (chk (fx= (webp/webpframe-x fr2) 8))))))))))))))))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Auto-crop state machine tests
+;; ---------------------------------------------------------------------------
+
+;; Tests auto-crop parity, odd origin rounding, 1x1 transparent no-op, sticky re-validation, and exact=nil refusal.
+(def- test-autocrop () -> i64
+  (let* ((base (mk-solid-rgba 32 32 40 80 120 255))
+         ;; Odd origin (5, 7) -> must round to even (4, 6)
+         (chg1 (with-rect-rgba base 5 7 3 3 250 10 10 255))
+         ;; Identical to chg1 -> 1x1 transparent no-op with blend=t
+         (chg2 chg1)
+         ;; Partial alpha blend=t bypass
+         (semi (mk-solid-rgba 32 32 10 200 10 128))
+         ;; Lossy frame F1 then lossless F2 then F3 == F0 (sticky re-validation)
+         (f0-solid (mk-solid-rgba 32 32 20 40 200 255))
+         (f1-lossy (mk-solid-rgba 32 32 220 30 30 255))
+         (f2-ll (mk-solid-rgba 32 32 30 210 50 255))
+         (o-off (anim/webp-anim-enc-default-opts 32 32))
+         (o-on (anim/animencopts-with-auto-crop o-off t))
+         (seq1 (list (anim/anim-frame-spec base 0 0 50 nil nil nil 75)
+                     (anim/anim-frame-spec chg1 0 0 60 nil nil nil 75)
+                     (anim/anim-frame-spec chg2 0 0 70 nil nil nil 75)
+                     (anim/anim-frame-spec semi 0 0 80 t nil nil 75)))
+         (f-seq1
+           (match (anim/webp-encode-anim seq1 o-off)
+             ((res/Err _) 1)
+             ((res/Ok w-off)
+              (match (anim/webp-encode-anim seq1 o-on)
+                ((res/Err _) 1)
+                ((res/Ok w-on)
+                 (match (decode-fold-frames w-off (webp/webp-anim-default-limits))
+                   ((res/Err _) 1)
+                   ((res/Ok fr-off)
+                    (match (decode-fold-frames w-on (webp/webp-anim-default-limits))
+                      ((res/Err _) 1)
+                      ((res/Ok fr-on)
+                       (let* ((fr1 (car (cdr fr-on)))
+                              (fr2 (car (cdr (cdr fr-on)))))
+                         (fx+ (chk (frames-equal? fr-off fr-on))
+                              (fx+ (chk (fx= (webp/webpframe-x fr1) 4))
+                                   (fx+ (chk (fx= (webp/webpframe-y fr1) 6))
+                                        (fx+ (chk (fx= (webp/webpframe-width fr2) 1))
+                                             (fx+ (chk (fx= (webp/webpframe-height fr2) 1))
+                                                  (fx+ (chk (fx= (webp/webpframe-blend fr2) 0))
+                                                       (chk (fx= (byte w-on 20) 18))))))))))))))))))
+         (seq2 (list (anim/anim-frame-spec f0-solid 0 0 30 nil nil nil 75)
+                     (anim/anim-frame-spec f1-lossy 0 0 30 nil nil t 80)
+                     (anim/anim-frame-spec f2-ll 0 0 30 nil nil nil 75)
+                     (anim/anim-frame-spec f0-solid 0 0 30 nil nil nil 75)))
+         (f-sticky
+           (match (anim/webp-encode-anim seq2 o-off)
+             ((res/Err _) 1)
+             ((res/Ok w-off)
+              (match (anim/webp-encode-anim seq2 o-on)
+                ((res/Err _) 1)
+                ((res/Ok w-on)
+                 (match (decode-fold-frames w-off (webp/webp-anim-default-limits))
+                   ((res/Err _) 1)
+                   ((res/Ok fr-off)
+                    (match (decode-fold-frames w-on (webp/webp-anim-default-limits))
+                      ((res/Err _) 1)
+                      ((res/Ok fr-on) (chk (frames-equal? fr-off fr-on)))))))))))
+         ;; Transparent RGB diff under alpha=0 must NOT be treated as unchanged.
+         (t0 (mk-solid-rgba 8 8 10 20 30 0))
+         (t1 (mk-solid-rgba 8 8 90 80 70 0))
+         (f-exact0
+           (match (anim/webp-encode-anim
+                    (list (anim/anim-frame-spec t0 0 0 40 nil nil nil 75)
+                          (anim/anim-frame-spec t1 0 0 40 nil nil nil 75))
+                    (anim/animencopts-with-auto-crop (anim/webp-anim-enc-default-opts 8 8) t))
+             ((res/Err _) 1)
+             ((res/Ok wire)
+              (match (decode-fold-frames wire (webp/webp-anim-default-limits))
+                ((res/Err _) 1)
+                ((res/Ok frs) (chk (img/image-equal? (webp/webpframe-image (car (cdr frs))) t1)))))))
+         (f-bad-exact
+           (match (anim/webp-encode-anim
+                    (list (anim/anim-frame-spec base 0 0 50 nil nil nil 75))
+                    (anim/animencopts-with-exact o-on nil))
+             ((res/Err msg) (chk (equal msg "webp-anim: auto-crop requires exact=true")))
+             ((res/Ok _) 1))))
+    (fx+ (fx+ f-seq1 f-sticky) (fx+ f-exact0 f-bad-exact))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Cumulative duration boundary and budget/negative refusal tests
+;; ---------------------------------------------------------------------------
+
+;; Builds n copies of a 1x1 frame with duration d, plus a final frame with duration d-last.
+(def- mk-dur-frames ((im img/Image) (n i64) (d i64) (acc (list anim/AnimFrameSpec))) -> (list anim/AnimFrameSpec)
+  (if (fx<= n 0)
+    acc
+    (mk-dur-frames im (fx- n 1) d (cons (anim/anim-frame-spec im 0 0 d nil nil nil 75) acc))))
+
+;; Tests cum_dur == 2147483647 pass vs 2147483648 refuse.
+(def- test-cum-dur () -> i64
+  (let* ((im1 (mk-solid-rgba 1 1 10 20 30 255))
+         (opts (anim/webp-anim-enc-default-opts 1 1))
+         ;; 128 * 16777215 = 2147483520; + 127 = 2147483647 (INT32_MAX).
+         (ok-frs (mk-dur-frames im1 128 16777215 (list (anim/anim-frame-spec im1 0 0 127 nil nil nil 75))))
+         (bad-frs (mk-dur-frames im1 128 16777215 (list (anim/anim-frame-spec im1 0 0 128 nil nil nil 75)))))
+    (fx+ (match (anim/webp-encode-anim ok-frs opts) ((res/Err _) 1) ((res/Ok _) 0))
+         (match (anim/webp-encode-anim bad-frs opts) ((res/Err _) 0) ((res/Ok _) 1)))))
+
+;; Tests peak-mem refusal, wide lossy refusal, RGBA->RGB copy refusal, multi-frame max-work, and invalid args.
+(def- test-refusals () -> i64
+  (let* ((im64 (mk-solid-rgba 64 64 50 100 150 255))
+         ;; 4n = 16384 < 200000 < webp-encode-peak-mem (~590848) -> refused cleanly!
+         (f-ll-pk (match (anim/webp-encode-anim
+                           (list (anim/anim-frame-spec im64 0 0 50 nil nil nil 75))
+                           (anim/animencopts-with-max-working-bytes (anim/webp-anim-enc-default-opts 64 64) 200000))
+                    ((res/Err _) 0) ((res/Ok _) 1)))
+         ;; Wide lossy 4096x16 refused by vp8-enc-working-peak under small max-working-bytes.
+         (wide-rgb (mk-solid-rgb 4096 16 80 80 80))
+         (f-vp8-pk (match (anim/webp-encode-anim
+                            (list (anim/anim-frame-spec wide-rgb 0 0 50 nil nil t 75))
+                            (anim/animencopts-with-max-working-bytes (anim/webp-anim-enc-default-opts 4096 16) 100000))
+                     ((res/Err _) 0) ((res/Ok _) 1)))
+         ;; Opaque RGBA8->RGB8 pre-copy refusal: 256x256*3 = 196608 > 100000.
+         (op256 (mk-solid-rgba 256 256 10 20 30 255))
+         (f-copy (match (anim/webp-encode-anim
+                          (list (anim/anim-frame-spec op256 0 0 50 nil nil t 75))
+                          (anim/animencopts-with-max-working-bytes (anim/webp-anim-enc-default-opts 256 256) 100000))
+                   ((res/Err _) 0) ((res/Ok _) 1)))
+         ;; Multi-frame exact-fit vs 1-unit-under max-work exhaustion.
+         (im4 (mk-solid-rgba 4 4 10 20 30 255))
+         (fr-pair (list (anim/anim-frame-spec im4 0 0 50 nil nil nil 75)
+                        (anim/anim-frame-spec im4 0 0 50 nil nil nil 75)))
+         (o4 (anim/webp-anim-enc-default-opts 4 4))
+         (f-work
+           (match (anim/webp-encode-anim fr-pair o4)
+             ((res/Err _) 1)
+             ((res/Ok w4)
+              (let* ((per-f (fx+ (wll/webp-encode-work-max 0 16) 24))
+                     (exact-w (fx+ (fx* 2 per-f) (len w4))))
+                (fx+ (match (anim/webp-encode-anim fr-pair (anim/animencopts-with-max-work o4 exact-w))
+                       ((res/Err _) 1) ((res/Ok _) 0))
+                     (match (anim/webp-encode-anim fr-pair (anim/animencopts-with-max-work o4 (fx- exact-w 1)))
+                       ((res/Err _) 0) ((res/Ok _) 1)))))))
+         ;; Empty list, odd x/y, OOB, cw > 16383, non-opaque RGBA8 / GrayAlpha8 lossy, bad duration.
+         (semi4 (mk-solid-rgba 4 4 10 20 30 254))
+         (ga4 (match (img/image-make 4 4 2 8 (u8-vec-make 32 255)) ((res/Ok x) x) ((res/Err e) (error e))))
+         (f-neg
+           (fx+ (match (anim/webp-encode-anim nil o4) ((res/Err _) 0) ((res/Ok _) 1))
+                (fx+ (match (anim/webp-encode-anim (list (anim/anim-frame-spec im4 1 0 50 nil nil nil 75))
+                                                   (anim/webp-anim-enc-default-opts 8 8))
+                       ((res/Err _) 0) ((res/Ok _) 1))
+                     (fx+ (match (anim/webp-encode-anim (list (anim/anim-frame-spec im4 0 1 50 nil nil nil 75))
+                                                        (anim/webp-anim-enc-default-opts 8 8))
+                            ((res/Err _) 0) ((res/Ok _) 1))
+                          (fx+ (match (anim/webp-encode-anim (list (anim/anim-frame-spec im4 6 0 50 nil nil nil 75))
+                                                             (anim/webp-anim-enc-default-opts 8 8))
+                                 ((res/Err _) 0) ((res/Ok _) 1))
+                               (fx+ (match (anim/webp-encode-anim (list (anim/anim-frame-spec im4 0 0 50 nil nil nil 75))
+                                                                  (anim/webp-anim-enc-default-opts 16384 4))
+                                      ((res/Err _) 0) ((res/Ok _) 1))
+                                    (fx+ (match (anim/webp-encode-anim (list (anim/anim-frame-spec semi4 0 0 50 nil nil t 75)) o4)
+                                           ((res/Err msg) (chk (equal msg "webp-anim: lossy VP8 frame requires opaque pixels")))
+                                           ((res/Ok _) 1))
+                                         (fx+ (match (anim/webp-encode-anim (list (anim/anim-frame-spec ga4 0 0 50 nil nil t 75)) o4)
+                                                ((res/Err msg) (chk (equal msg "webp-anim: lossy VP8 frame requires opaque pixels")))
+                                                ((res/Ok _) 1))
+                                              (fx+ (match (anim/webp-encode-anim (list (anim/anim-frame-spec im4 0 0 -1 nil nil nil 75)) o4)
+                                                     ((res/Err _) 0) ((res/Ok _) 1))
+                                                   (match (anim/webp-encode-anim (list (anim/anim-frame-spec im4 0 0 16777216 nil nil nil 75)) o4)
+                                                     ((res/Err _) 0) ((res/Ok _) 1)))))))))))
+         ;; Verify veg/vp8-enc-working-peak import is exercised directly.
+         (f-veg (chk (fx> (veg/vp8-enc-working-peak 4096 1024) 100000))))
+    (fx+ (fx+ f-ll-pk f-vp8-pk) (fx+ (fx+ f-copy f-work) (fx+ f-neg f-veg)))))
+
+;; Entry point: returns "MEDIA_WEBP_ANIM_ENC_OK" on 0 failures, else errors with failure counts.
+(def main () -> str
+  (let* ((f1 (test-geom))
+         (f2 (test-core-roundtrips))
+         (f3 (test-1080p-default))
+         (f4 (test-peaks-and-layout))
+         (f5 (test-wire-flags-and-blend))
+         (f6 (test-autocrop))
+         (f7 (test-cum-dur))
+         (f8 (test-refusals))
+         (tot (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ (fx+ f5 f6) (fx+ f7 f8)))))
+    (if (fx= tot 0)
+      "MEDIA_WEBP_ANIM_ENC_OK"
+      (error (cat "MEDIA_WEBP_ANIM_ENC_FAIL f1=" (str f1) " f2=" (str f2) " f3=" (str f3)
+                  " f4=" (str f4) " f5=" (str f5) " f6=" (str f6) " f7=" (str f7) " f8=" (str f8))))))
