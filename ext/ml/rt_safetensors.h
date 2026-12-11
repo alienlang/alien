@@ -2660,6 +2660,11 @@ static bool rt_st_quant_w4(RtState *st, RtStState *s, RtStFile *f, char **names,
     uint64_t words = rt_w4t_packed_words(n32, padded_k);
     uint64_t code_words = N * ((K + 7u) / 8u);
     uint64_t nscales = N * (K / (uint64_t)group);
+    if (packed->is_mmap || packed->is_kv_pool || scales->is_mmap || scales->is_kv_pool ||
+        (codes && (codes->is_mmap || codes->is_kv_pool))) {
+        RT_ST_ERR("ERR_INVALID_ARG", "cannot overwrite an mmap or kv-pool slot");
+        return false;
+    }
     if (words > UINT32_MAX || !packed->is_cuda || packed->dtype != DT_U32 || (uint64_t)packed->numel != words ||
         !scales->is_cuda || scales->dtype != DT_F32 || (uint64_t)scales->numel != nscales ||
         (codes && (!codes->is_cuda || codes->dtype != DT_U32 || (uint64_t)codes->numel != code_words)) ||
@@ -2758,6 +2763,10 @@ static bool rt_st_quant_w4_slice(RtState *st, RtStState *s, RtStFile *f, const c
     }
     uint64_t code_words = nrows * ((ncols + 7u) / 8u);
     uint64_t nscales = nrows * (ncols / (uint64_t)group);
+    if (codes->is_mmap || codes->is_kv_pool || scales->is_mmap || scales->is_kv_pool) {
+        RT_ST_ERR("ERR_INVALID_ARG", "cannot overwrite an mmap or kv-pool slot");
+        return false;
+    }
     if (!codes->is_cuda || (codes->dtype != DT_U32 && codes->dtype != DT_I32) || (uint64_t)codes->numel != code_words ||
         !scales->is_cuda || scales->dtype != DT_F32 || (uint64_t)scales->numel != nscales ||
         rt_st_slots_overlap(codes, scales)) {
@@ -2837,6 +2846,10 @@ static bool rt_st_load_slice_into(RtState *st, RtStState *s, RtStFile *f, const 
     int ti = rt_st_lookup(f, name);
     if (ti < 0) {
         RT_ST_ERR("ERR_NOT_FOUND", "tensor %.200s not found", name);
+        return false;
+    }
+    if (dst->is_mmap || dst->is_kv_pool) {
+        RT_ST_ERR("ERR_INVALID_ARG", "cannot overwrite an mmap or kv-pool slot");
         return false;
     }
     const RtStTensor *t = &f->tensors[ti];
@@ -3162,7 +3175,7 @@ static bool rt_st_commit(RtState *st, RtStState *s, RtStWriter *w, char *payload
 
 /* Parses "name[:d0xd1x...]" (name percent-decoded) into a writer entry. */
 static bool rt_st_parse_spec(const char *tok, RtStWriterEntry *e) {
-    char buf[RT_ST_MAX_NAME + 512];
+    char buf[RT_ST_MAX_NAME * 3 + 512];
     size_t tl = strlen(tok);
     if (tl >= sizeof(buf)) return false;
     memcpy(buf, tok, tl + 1);

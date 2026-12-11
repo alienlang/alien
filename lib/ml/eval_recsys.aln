@@ -348,31 +348,33 @@
   (def weighted-ece-from-logits ((logits f64-vec) (labels f64-vec)
                                  (weights f64-vec) (n-bins i64)) -> f64
     (let* ((n (check-len3 "weighted-ece-from-logits" logits labels weights))
-           (nb (if (fx< n-bins 1) 1 n-bins))
-           (st0 (let* (((bw0 !f64-vec) (f64-vec-make nb 0.0))
-                   ((bp0 !f64-vec) (f64-vec-make nb 0.0))
-                   ((by0 !f64-vec) (f64-vec-make nb 0.0)))
-              (ece-fill-loop logits labels weights bw0 bp0 by0 0 n nb (f64 nb) 0.0 nil)))
-           (has-nan (at st0 4)))
-      (if has-nan
-        (num/f64-nan)
-        (let* ((ws0 (at st0 3))
-               (st (if (and (f64= (f64- ws0 ws0) 0.0) (or (not (f64> ws0 0.0)) (not (f64< ws0 1e-200))))
-                     st0
-                     (let* ((mx (max-weight-loop "weighted-ece-from-logits" weights 0 n 0.0))
-                            ((bw1 !f64-vec) (f64-vec-make nb 0.0))
-                            ((bp1 !f64-vec) (f64-vec-make nb 0.0))
-                            ((by1 !f64-vec) (f64-vec-make nb 0.0)))
-                       (if (num/f64-le mx 0.0)
-                         st0
-                         (let ((inv (f64/ 1.0 mx)))
-                           (if (f64= (f64- inv inv) 0.0)
-                             (ece-fill-loop-scaled logits labels weights inv bw1 bp1 by1 0 n nb (f64 nb) 0.0)
-                             (ece-fill-loop-div logits labels weights mx bw1 bp1 by1 0 n nb (f64 nb) 0.0)))))))
-               (wsum (at st 3)))
-          (if (num/f64-le wsum 0.0)
+           (nb (if (fx< n-bins 1) 1 n-bins)))
+      (if (fx> nb 33554432)
+        (error "weighted-ece-from-logits: n-bins exceeds 33554432 packed-vector limit")
+        (let* ((st0 (let* (((bw0 !f64-vec) (f64-vec-make nb 0.0))
+                           ((bp0 !f64-vec) (f64-vec-make nb 0.0))
+                           ((by0 !f64-vec) (f64-vec-make nb 0.0)))
+                      (ece-fill-loop logits labels weights bw0 bp0 by0 0 n nb (f64 nb) 0.0 nil)))
+               (has-nan (at st0 4)))
+          (if has-nan
             (num/f64-nan)
-            (f64/ (ece-sum-loop (at st 0) (at st 1) (at st 2) 0 nb 0.0) wsum))))))
+            (let* ((ws0 (at st0 3))
+                   (st (if (and (f64= (f64- ws0 ws0) 0.0) (or (not (f64> ws0 0.0)) (not (f64< ws0 1e-200))))
+                         st0
+                         (let* ((mx (max-weight-loop "weighted-ece-from-logits" weights 0 n 0.0))
+                                ((bw1 !f64-vec) (f64-vec-make nb 0.0))
+                                ((bp1 !f64-vec) (f64-vec-make nb 0.0))
+                                ((by1 !f64-vec) (f64-vec-make nb 0.0)))
+                           (if (num/f64-le mx 0.0)
+                             st0
+                             (let ((inv (f64/ 1.0 mx)))
+                               (if (f64= (f64- inv inv) 0.0)
+                                 (ece-fill-loop-scaled logits labels weights inv bw1 bp1 by1 0 n nb (f64 nb) 0.0)
+                                 (ece-fill-loop-div logits labels weights mx bw1 bp1 by1 0 n nb (f64 nb) 0.0)))))))
+                   (wsum (at st 3)))
+              (if (num/f64-le wsum 0.0)
+                (num/f64-nan)
+                (f64/ (ece-sum-loop (at st 0) (at st 1) (at st 2) 0 nb 0.0) wsum))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Exact O(N log N) weighted ROC-AUC via iterative bottom-up merge sort
@@ -668,8 +670,8 @@
       (cond
         ((not (fx= n (i64-vec-len group-ids)))
          (error "slice-ne-by-group: group-ids length must match"))
-        ((fx< n-groups 1)
-         (error "slice-ne-by-group: n-groups must be >= 1"))
+        ((or (fx< n-groups 1) (fx> n-groups 33554432))
+         (error "slice-ne-by-group: n-groups must be in [1, 33554432]"))
         (t
          (let* ((st (let* (((c0 !i64-vec) (i64-vec-make n-groups 0))
                    ((ws0 !f64-vec) (f64-vec-make n-groups 0.0))
@@ -986,8 +988,8 @@
          (error "paired-bootstrap-ne-delta: logits-b length must match"))
         ((not (fx= n (i64-vec-len cluster-ids)))
          (error "paired-bootstrap-ne-delta: cluster-ids length must match"))
-        ((or (fx< n-clusters 1) (fx< n-boot 2))
-         (error "paired-bootstrap-ne-delta: n-clusters >= 1 and n-boot >= 2 required"))
+        ((or (fx< n-clusters 1) (fx> n-clusters 33554432) (fx< n-boot 2) (fx> n-boot 33554432))
+         (error "paired-bootstrap-ne-delta: n-clusters in [1, 33554432] and n-boot in [2, 33554432] required"))
         (t
          (let* ((agg0 (let* (((cw0 !f64-vec) (f64-vec-make n-clusters 0.0))
                          ((cwy0 !f64-vec) (f64-vec-make n-clusters 0.0))
@@ -1367,8 +1369,8 @@
       (cond
         ((not (fx= n (i64-vec-len window-ids)))
          (error "eval-streaming-windowed-ne: window-ids length must match"))
-        ((fx< n-windows 1)
-         (error "eval-streaming-windowed-ne: n-windows must be >= 1"))
+        ((or (fx< n-windows 1) (fx> n-windows 33554431))
+         (error "eval-streaming-windowed-ne: n-windows must be in [1, 33554431]"))
         ((or (not (num/f64-finite-p decay)) (num/f64-le decay 0.0) (f64> decay 1.0))
          (error "eval-streaming-windowed-ne: decay must be in (0, 1]"))
         ((or (not (num/f64-finite-p l2-reg)) (f64< l2-reg 0.0))
