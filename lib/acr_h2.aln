@@ -1110,7 +1110,9 @@
         (let* ((frag (hp/strip-headers-envelope flags (h2frame-payload frame)))
                (es (not (fx= (fxand flags 1) 0)))
                (eh (not (fx= (fxand flags 4) 0)))
-               (ss1 (h2srvstate-with-last-sid ss (hp/fx-max sid (h2srvstate-last-sid ss)))))
+               (is-new (not (has (h2srvstate-streams ss) sid)))
+               (ss0 (if is-new (srv-note-open ss) ss))
+               (ss1 (h2srvstate-with-last-sid ss0 (hp/fx-max sid (h2srvstate-last-sid ss0)))))
           (if (not eh)
             (h2srvstate-with-cont-es (h2srvstate-with-cont-chunks (h2srvstate-with-cont-sid ss1 sid) (list frag)) es)
             (srv-finish-headers ss1 sid frag es handler))))))
@@ -1206,13 +1208,7 @@
            ((has (h2srvstate-active ss) sid) (send writer (H2WWindowUpdate sid (hp/read-u31-be payload 0))) ss)
            (t ss)))
         ((fx= ftype 3)
-         (cond
-           ((srv-idle-p ss sid) (srv-goaway ss 1 "RST_STREAM on idle stream"))
-           (t
-            (send writer (H2WCancelStream sid))
-            (srv-worker-cancel
-              (h2srvstate-with-active (srv-drop-stream ss sid) (active-clear (h2srvstate-active ss) sid 1))
-              sid))))
+         (if (srv-idle-p ss sid) (srv-goaway ss 1 "RST_STREAM on idle stream") (srv-on-rst ss sid)))
         ((fx= ftype 7)
          (send writer (H2WStop nil))
          (srv-wake-reader ss)
@@ -1306,7 +1302,7 @@
                (h2-srv-coord-loop
                  (make-h2srvstate writer reader (acr-h2-hpack-new 4096) (map) (map) 0 nil nil 65535 0 0
                    65535 16384 4096 nil max-body max-streams
-                   0 (hp/fx-max (acr-h2-max-conn-buffer) max-body) 0 0 0 (map) nil (map))
+                   0 (hp/fx-max (acr-h2-max-conn-buffer) max-body) 0 0 0 (map) nil (map) 0 0)
                  tr handler))))))))
 
   ;; Run the HTTP/2 server protocol over an already-connected pluggable H2Transport (h2c or TLS ALPN h2).

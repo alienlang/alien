@@ -134,12 +134,84 @@
       ((and allow (h3-0rtt-safe-p method)) 0)
       (t 425)))
 
-  ;; True for field names that make an HTTP/3 message malformed (RFC 9114 Section 4.2); te only as "trailers".
+  ;; True for field names that make an HTTP/3 message malformed (RFC 9114 Section 4.2); te only as exact "trailers".
   (def h3-forbidden-header-p ((name str) (value str)) -> bool
     (let ((n (wt/ascii-lower name)))
       (or (equal n "connection") (equal n "keep-alive") (equal n "proxy-connection")
           (equal n "transfer-encoding") (equal n "upgrade")
-          (and (equal n "te") (not (equal (wt/ascii-lower (wt/trim-ows value)) "trailers"))))))
+          (and (equal n "te") (not (equal value "trailers"))))))
+
+  ;; True when s[i..] holds only RFC 9110 tchar bytes (for :method validation).
+  (def- token-from ((s str) (i i64)) -> bool
+    (cond
+      ((fx>= i (len s)) t)
+      ((wt/ascii-tchar-p (byte s i)) (token-from s (fx+ i 1)))
+      (t nil)))
+
+  ;; True when s is a non-empty RFC 9110 token.
+  (def- token-ok-p ((s str)) -> bool
+    (and (fx> (len s) 0) (token-from s 0)))
+
+  ;; True when s[i..] holds valid RFC 3986 scheme continuation bytes.
+  (def- scheme-tail-p ((s str) (i i64)) -> bool
+    (if (fx>= i (len s))
+      t
+      (let ((b (byte s i)))
+        (and (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+                 (and (fx>= b 48) (fx<= b 57)) (fx= b 43) (fx= b 45) (fx= b 46))
+             (scheme-tail-p s (fx+ i 1))))))
+
+  ;; True when s is a valid RFC 3986 scheme (ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )).
+  (def- scheme-ok-p ((s str)) -> bool
+    (and (fx> (len s) 0)
+         (let ((b (byte s 0)))
+           (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+         (scheme-tail-p s 1)))
+
+  ;; True when s[i..end) contains only RFC 3986 IPv6 literal bytes (hex digits, ':', '.').
+  (def- ipv6-lit-ok-p ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end)
+      t
+      (let* ((b (byte s i)) (lc (fxor b 32)))
+        (and (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= lc 97) (fx<= lc 102)) (fx= b 58) (fx= b 46))
+             (ipv6-lit-ok-p s (fx+ i 1) end)))))
+
+  ;; True when s[i..end) holds only valid host reg-name bytes (alnum, '.', '-', '_', or valid %HH).
+  (def- reg-host-ok-p ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end)
+      t
+      (let* ((b (byte s i)) (lc (fxor b 32)))
+        (cond
+          ((or (and (fx>= b 48) (fx<= b 57)) (and (fx>= lc 97) (fx<= lc 122)) (fx= b 46) (fx= b 45) (fx= b 95))
+           (reg-host-ok-p s (fx+ i 1) end))
+          ((and (fx= b 37) (fx<= (fx+ i 3) end) (hex-digit-p (byte s (fx+ i 1))) (hex-digit-p (byte s (fx+ i 2))))
+           (reg-host-ok-p s (fx+ i 3) end))
+          (t nil)))))
+
+  ;; True when a is a valid RFC 9114 :authority / Host (host[:port] or [ipv6][:port], no userinfo/path/space/CTL).
+  (def- authority-ok-p ((a str)) -> bool
+    (let ((n (len a)))
+      (cond
+        ((or (fx<= n 0) (fx> n 255)) nil)
+        ((fx= (byte a 0) 91)
+         (let ((rb (bytes-find-byte a 1 93)))
+           (and (fx> rb 1) (ipv6-lit-ok-p a 1 rb)
+                (or (fx= (fx+ rb 1) n)
+                    (and (fx= (byte a (fx+ rb 1)) 58) (port-suffix-ok a (fx+ rb 2)))))))
+        (t
+         (let ((col (bytes-find-byte a 0 58)))
+           (if (fx< col 0)
+             (reg-host-ok-p a 0 n)
+             (and (fx> col 0) (fx< (bytes-find-byte a (fx+ col 1) 58) 0)
+                  (reg-host-ok-p a 0 col) (port-suffix-ok a (fx+ col 1)))))))))
+
+  ;; True when pseudo-header n has a syntactically valid value v.
+  (def- pseudo-val-ok-p ((n str) (v str)) -> bool
+    (cond
+      ((equal n ":method") (token-ok-p v))
+      ((equal n ":scheme") (scheme-ok-p v))
+      ((equal n ":authority") (authority-ok-p v))
+      (t t)))
 
   ;; True when s[i..] holds only lowercase RFC 9110 tchar bytes.
   (def- lower-token-from ((s str) (i i64)) -> bool
@@ -170,24 +242,27 @@
       (or (equal n ":method") (equal n ":scheme") (equal n ":authority") (equal n ":path"))
       (equal n ":status")))
 
-  ;; Walk fields enforcing names, values, forbidden fields and pseudo-header uniqueness/order.
-  (def- fields-loop ((fs (list (pair str str))) (request bool) (seen (list str)) (regular bool)) -> (res/Result bool str)
+  ;; Walk fields enforcing names, values, forbidden fields, singleton te, and pseudo-header syntax/uniqueness/order.
+  (def- fields-loop ((fs (list (pair str str))) (request bool) (seen (list str)) (regular bool) (seen-te bool)) -> (res/Result bool str)
     (if (null fs) (res/Ok t)
       (let* ((n (car (car fs)))
              (v (cdr (car fs)))
-             (pseudo (and (fx> (len n) 0) (fx= (byte n 0) 58))))
+             (pseudo (and (fx> (len n) 0) (fx= (byte n 0) 58)))
+             (is-te (equal n "te")))
         (cond
           ((not (field-name-ok n)) (res/Err (cat "h3: invalid field name: " n)))
           ((not (field-value-ok v 0)) (res/Err (cat "h3: invalid field value for: " n)))
           ((h3-forbidden-header-p n v) (res/Err (cat "h3: connection-specific field: " n)))
+          ((and is-te seen-te) (res/Err "h3: duplicate te field"))
           ((and pseudo regular) (res/Err (cat "h3: pseudo-header after regular field: " n)))
           ((and pseudo (not (pseudo-allowed n request))) (res/Err (cat "h3: unknown pseudo-header: " n)))
           ((and pseudo (not (null (member n seen)))) (res/Err (cat "h3: duplicate pseudo-header: " n)))
-          (t (fields-loop (cdr fs) request (if pseudo (cons n seen) seen) (or regular (not pseudo))))))))
+          ((and pseudo (not (pseudo-val-ok-p n v))) (res/Err (cat "h3: invalid pseudo-header value: " n)))
+          (t (fields-loop (cdr fs) request (if pseudo (cons n seen) seen) (or regular (not pseudo)) (or seen-te is-te)))))))
 
   ;; Validate an HTTP/3 field section (request t: request pseudo-headers; else :status) per RFC 9114 4.2/4.3.
   (def h3-validate-fields ((fs (list (pair str str))) (request bool)) -> (res/Result bool str)
-    (fields-loop fs request nil nil))
+    (fields-loop fs request nil nil nil))
 
   ;; Final status a handler may put on the wire: 200..599 pass through, anything else fails closed to 500.
   (def h3-final-status ((st i64)) -> i64 (if (wt/resp-status-final-p st) st 500))
@@ -314,32 +389,35 @@
     (let* ((hs (wt/webreq-headers req))
            (hc (field-count hs "host" 0))
            (lc (field-count hs "content-length" 0))
+           (tc (field-count hs "te" 0))
            (ho (wt/req-header-get req "host"))
            (cl (wt/req-header-get req "content-length")))
-      (and (fx<= hc 1) (fx<= lc 1)
+      (and (fx<= hc 1) (fx<= lc 1) (fx<= tc 1)
            (or (null ho) (equal (wt/ascii-lower ho) (wt/ascii-lower (wt/webreq-authority req))))
            (or (null cl)
                (let ((v (wt/parse-nonneg-i64-strict cl)))
                  (and (not (null v)) (fx= v (body-len (wt/webreq-body req)))))))))
 
-  ;; Admission status before the handler runs (0 = serve): 405 TRACE, 501 CONNECT, 400 a request target that is
-  ;; neither origin-form nor OPTIONS "*" or is malformed (path or query), malformed fields, a host field that disagrees
-  ;; with the authority, or a content-length that disagrees with the body, 425 unsafe early
-  ;; data, 421 host outside the allowlist, 413 body above max-body-bytes.
+  ;; Admission status before the handler runs (0 = serve): 405 TRACE, 501 CONNECT, 400 malformed method, authority,
+  ;; request target, fields, host/authority mismatch, or content-length/body mismatch, 425 unsafe early data,
+  ;; 421 host outside the allowlist, 413 body above max-body-bytes.
   (def h3-admit-request ((c H3ServerCfg) (req wt/WebReq) (early bool)) -> i64
     (let ((m (wt/webreq-method req))
+          (au (wt/webreq-authority req))
           (p (wt/webreq-path req))
           (q (wt/webreq-raw-query req))
           (hs (wt/webreq-headers req)))
       (cond
+        ((not (token-ok-p m)) 400)
         ((equal m "TRACE") 405)
         ((equal m "CONNECT") 501)
+        ((and (fx> (len au) 0) (not (authority-ok-p au))) 400)
         ((not (and (path-form-ok m p q) (target-ok p 0) (or (fx= (len q) 0) (target-ok q 0)))) 400)
         ((and (not (null hs)) (res/err-p (h3-validate-fields hs t))) 400)
         ((and (not (null hs)) (not (framing-consistent-p req))) 400)
         ((and (or early (not (null hs))) (fx> (h3-check-early-data (h3servercfg-allow-0rtt-idempotent c) m hs early) 0)) 425)
         ((and (not (null (h3servercfg-strict-host-allowlist c)))
-              (not (h3-host-allowed-p (h3servercfg-strict-host-allowlist c) (wt/webreq-authority req)))) 421)
+              (not (h3-host-allowed-p (h3servercfg-strict-host-allowlist c) au))) 421)
         ((fx> (body-len (wt/webreq-body req)) (h3servercfg-max-body-bytes c)) 413)
         (t 0))))
 

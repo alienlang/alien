@@ -294,20 +294,66 @@
               (make-waflow (car a) (car b) uv (bytes-algs (car c) 0 nil) (car d)
                 (u64be-at s (cdr d)) (u64be-at s (fx+ (cdr d) 8)))))))))
 
-  ;; True iff every byte of s is an ASCII digit and 1 <= len s <= 5 (an origin port).
-  (def- port-p ((s str) (i i64)) -> bool
-    (cond ((or (fx= (len s) 0) (fx> (len s) 5)) nil) ((fx>= i (len s)) t)
-          ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (port-p s (fx+ i 1))) (t nil)))
+  ;; Parse decimal port value of s[i..n), returning -1 on any non-digit.
+  (def- port-val ((s str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len s)) acc
+      (let ((b (byte s i)))
+        (if (and (fx>= b 48) (fx<= b 57))
+          (port-val s (fx+ i 1) (fx+ (fx* acc 10) (fx- b 48)))
+          -1))))
 
-  ;; True iff origin is scheme://host[:port] with no path, userinfo, query or fragment, a numeric port, and a host
-  ;; equal to rp-id or ending with "." || rp-id (WebAuthn L2 registrable suffix rule).
+  ;; True iff s is a strict origin port (1..65535, 1..5 ASCII digits, no leading zero).
+  (def- port-p ((s str) (i i64)) -> bool
+    (let ((n (len s)))
+      (if (or (fx= n 0) (fx> n 5) (fx= (byte s 0) 48))
+        nil
+        (let ((v (port-val s i 0))) (and (fx>= v 1) (fx<= v 65535))))))
+
+  ;; True iff b is a lowercase ASCII alphanumeric [a-z0-9].
+  (def- host-alnum-p ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57))))
+
+  ;; Validate one DNS label s[i..end): [a-z0-9-] interior with alnum ends.
+  (def- label-bytes-p ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end) t
+      (let ((b (byte s i)))
+        (and (or (host-alnum-p b) (fx= b 45)) (label-bytes-p s (fx+ i 1) end)))))
+
+  ;; True iff s[pos..end) is dot-separated non-empty lowercase DNS labels (1..63 chars, alnum ends).
+  (def- dns-labels-p ((s str) (pos i64) (end i64)) -> bool
+    (if (fx>= pos end) nil
+      (let* ((dot (bytes-find-byte s pos 46))
+             (lend (if (fx< dot 0) end dot))
+             (llen (fx- lend pos)))
+        (and (fx>= llen 1) (fx<= llen 63)
+             (host-alnum-p (byte s pos)) (host-alnum-p (byte s (fx- lend 1)))
+             (label-bytes-p s pos lend)
+             (if (fx< dot 0) t (and (fx< (fx+ dot 1) end) (dns-labels-p s (fx+ dot 1) end)))))))
+
+  ;; True iff s is a valid lowercase hostname (<= 253 bytes, non-empty DNS labels, no whitespace/backslash/CTL).
+  (def- dns-host-ok-p ((s str)) -> bool
+    (let ((n (len s))) (and (fx>= n 1) (fx<= n 253) (dns-labels-p s 0 n))))
+
+  ;; True iff origin is https://host[:port] (or loopback http://127.0.0.1[:port] / http://localhost[:port] with
+  ;; matching loopback rp-id), with no path, backslash, userinfo, query or fragment, valid port 1..65535, and valid
+  ;; DNS host equal to rp-id or ending with "." || rp-id (WebAuthn L2 registrable suffix rule).
   (def wa-origin-rp-ok-p ((origin str) (rp-id str)) -> bool
-    (let* ((p (string-find origin "://" 0)) (h0 (if (fx< p 0) "" (sub origin (fx+ p 3) (len origin))))
-           (c (bytes-find-byte h0 0 58)) (host (if (fx< c 0) h0 (sub h0 0 c))) (n (len host)) (r (len rp-id)))
-      (and (fx> r 0) (fx< (bytes-find-byte h0 0 47) 0) (fx< (bytes-find-byte h0 0 64) 0) (fx< (bytes-find-byte h0 0 63) 0)
+    (let* ((p (string-find origin "://" 0))
+           (scheme (if (fx< p 0) "" (sub origin 0 p)))
+           (h0 (if (fx< p 0) "" (sub origin (fx+ p 3) (len origin))))
+           (c (bytes-find-byte h0 0 58))
+           (host (if (fx< c 0) h0 (sub h0 0 c)))
+           (n (len host)) (r (len rp-id))
+           (is-https (equal scheme "https"))
+           (is-loop-http (and (equal scheme "http") (equal host rp-id)
+                              (or (equal host "127.0.0.1") (equal host "localhost")))))
+      (and (or is-https is-loop-http) (dns-host-ok-p host) (dns-host-ok-p rp-id)
+           (fx< (bytes-find-byte h0 0 47) 0) (fx< (bytes-find-byte h0 0 92) 0)
+           (fx< (bytes-find-byte h0 0 64) 0) (fx< (bytes-find-byte h0 0 63) 0)
            (fx< (bytes-find-byte h0 0 35) 0) (or (fx< c 0) (port-p (sub h0 (fx+ c 1) (len h0)) 0))
            (or (equal host rp-id)
-               (and (fx> n (fx+ r 1)) (string-eq-at host (fx- n r) rp-id) (fx= (byte host (fx- (fx- n r) 1)) 46))))))
+               (and is-https (fx> n (fx+ r 1)) (string-eq-at host (fx- n r) rp-id)
+                    (fx= (byte host (fx- (fx- n r) 1)) 46))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. WebAuthn wire parsing (D5) and clientDataJSON
