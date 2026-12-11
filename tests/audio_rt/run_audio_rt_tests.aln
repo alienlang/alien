@@ -744,7 +744,21 @@
         (not (equal tail want-tail))
         (not (equal (cert/cert-spec body) contract)))))
 
-;; Static source-rule, frozen-contract, axiom-block, and 7 negative controls on AdspPhase3.lean.
+;; Verify every `(old new label)` static negative mutation on `p3` is present and rejected by `phase3-rejected-p`.
+(def- check-phase3-static-negs ((p3 str) (pcontract str) (negs (list (list str)))) -> bool !io
+  (if (null negs) t
+    (let* ((item (car negs))
+           (old-s (at item 0))
+           (new-s (at item 1))
+           (lbl (at item 2))
+           (mut (if (equal old-s "") (cat new-s p3) (replace-once p3 old-s new-s))))
+      (cond
+        ((equal mut "") (gate-fail (cat "phase3 negative test setup: missing mutation target for " lbl)))
+        ((not (phase3-rejected-p mut pcontract))
+         (gate-fail (cat "AdspPhase3.lean: static negative control was accepted: " lbl)))
+        (t (check-phase3-static-negs p3 pcontract (cdr negs)))))))
+
+;; Static source-rule, frozen-contract, axiom-block, and 12 negative controls on AdspPhase3.lean.
 (def- gate-phase3-fresh ((p3 (? str)) (pcontract (? str))) -> bool !io
   (cond
     ((null p3) (gate-fail "cannot read bench/verify/audio_rt/AdspPhase3.lean"))
@@ -752,36 +766,44 @@
     ((phase3-rejected-p p3 pcontract)
      (gate-fail "AdspPhase3.lean breaks a source rule, axiom-block check, or frozen AdspPhase3Contract.txt"))
     (t
-     (let* ((weak (replace-once p3 "(1 + 2 + 7 * 2 + 10 * 2 ≤ 42) := by" "True := by"))
-            (gone (replace-once p3 "theorem tape_sat_hb31_symmetry_delay_and_dc_pole :" "theorem tape_sat_hb31_symmetry_delay_and_dc_pole_gone :"))
-            (redef (replace-once p3 "def i8ToU8 (x : Int) : Nat :=" "def i8ToU8 (x : Int) : Nat := 0 --"))
-            (imp0 (cat "import Std\n" p3))
-            (weak-gemv (replace-once p3 "gemvStepAll env updates xnm = env xnm := by" "True := by"))
-            (weak-coff (replace-once p3 "checkVucomiEflags (pre ++ EflagsOp.clobber :: post) = false := by" "True := by"))
-            (weak-clap (replace-once p3 "(ringPushN r cnt).1.prod - (ringPushN r cnt).1.cons ≤ (ringPushN r cnt).1.cap := by" "True := by")))
-       (cond
-         ((or (equal weak "") (equal gone "") (equal redef "")
-              (equal weak-gemv "") (equal weak-coff "") (equal weak-clap ""))
-          (gate-fail "phase3 negative test setup: a mutation target is missing from AdspPhase3.lean"))
-         ((not (phase3-rejected-p weak pcontract))
-          (gate-fail "AdspPhase3.lean: a weakened win64_prolog_bytes_and_unwind_slots_bound statement was accepted"))
-         ((not (phase3-rejected-p gone pcontract))
-          (gate-fail "AdspPhase3.lean: a renamed tape_sat_hb31_symmetry_delay_and_dc_pole theorem was accepted"))
-         ((not (phase3-rejected-p redef pcontract))
-          (gate-fail "AdspPhase3.lean: a redefined i8ToU8 model was accepted"))
-         ((not (phase3-rejected-p imp0 pcontract))
-          (gate-fail "AdspPhase3.lean: a line-1 import Std was accepted"))
-         ((not (phase3-rejected-p weak-gemv pcontract))
-          (gate-fail "AdspPhase3.lean: a weakened gemv_non_aliasing_preserves_input_vec statement was accepted"))
-         ((not (phase3-rejected-p weak-coff pcontract))
-          (gate-fail "AdspPhase3.lean: a weakened coff_vucomis_eflags_provenance_sound statement was accepted"))
-         ((not (phase3-rejected-p weak-clap pcontract))
-          (gate-fail "AdspPhase3.lean: a weakened clap_note_batch_ring_push_n_atomic statement was accepted"))
-         (t (progn (print (cat "[OK] verify-audio-rt: bench/verify/audio_rt/AdspPhase3.lean "
-                               "source rules, axiom block, and frozen AdspPhase3Contract.txt are fresh; 7 negatives rejected"))
-                   t)))))))
+     (let ((negs (list
+                   (list "(1 + 2 + 7 * 2 + 10 * 2 ≤ 42) := by" "True := by" "win64_prolog_bytes_and_unwind_slots_bound")
+                   (list "theorem tape_sat_hb31_symmetry_delay_and_dc_pole :" "theorem tape_sat_hb31_symmetry_delay_and_dc_pole_gone :" "renamed tape_sat_hb31")
+                   (list "def i8ToU8 (x : Int) : Nat :=" "def i8ToU8 (x : Int) : Nat := 0 --" "redefined i8ToU8")
+                   (list "" "import Std\n" "line-1 import Std")
+                   (list "gemvStepAll env updates xnm = env xnm := by" "True := by" "Thm 21 gemv_non_aliasing")
+                   (list "gemvFastPathEligible regRemapEmpty true n = false ∧" "True ∧" "Thm 22 gemv_crossfade_remap_guard")
+                   (list "(n % 2 = 0 → 2 * (n / 2) = n) ∧" "True ∧" "Thm 23 gemv_paired_chunking unroll2")
+                   (list "zext32 inv = sxtw32 inv ∧" "True ∧" "Thm 24 gemv_sxtw_index_widening")
+                   (list "(prov mb = none → auditNonProcSlabSafe mb false true true prov d w slabSz = false) ∧" "True ∧" "Thm 25 coff_nonproc_slab_provenance SIB")
+                   (list "checkVucomiEflags (pre ++ EflagsOp.branchTarget :: post) = false := by" "True := by" "Thm 26 coff_vucomis_eflags branchTarget")
+                   (list "(mirrorStep st (MirrorAction.lagReset consA)).pushedB = st.pushedB) := by" "True) := by" "Thm 29 worklet_mirror_cursor lagReset")
+                   (list "ringOcc (ringPushN r cnt).1 ≤ (ringPushN r cnt).1.cap := by" "True := by" "Thm 31 clap_note_batch_ring_push_n_atomic"))))
+       (if (check-phase3-static-negs p3 pcontract negs)
+         (progn (print (cat "[OK] verify-audio-rt: bench/verify/audio_rt/AdspPhase3.lean "
+                            "source rules, axiom block, and frozen AdspPhase3Contract.txt are fresh; 12 negatives rejected"))
+                t)
+         nil)))))
 
-;; Verify bench/verify/audio_rt/AdspPhase3.lean on a private snapshot with negative controls.
+;; Verify every `(old new label)` Lean negative mutation on `p3` is present and rejected by Lean 4 with exit 1.
+(def- check-phase3-lean-negs ((root str) (lean-bin str) (tdir str) (p3 str)
+                              (negs (list (list str)))) -> bool (!io !fs !exec !try)
+  (if (null negs) t
+    (let* ((item (car negs))
+           (old-s (at item 0))
+           (new-s (at item 1))
+           (lbl (at item 2))
+           (mut (replace-once p3 old-s new-s)))
+      (if (equal mut "")
+        (gate-fail (cat "phase3 Lean negative test setup: missing mutation target for " lbl))
+        (let ((r (verify-copy-as root lean-bin tdir "AdspPhase3.lean" mut)))
+          (if (not (and (rejected-file-for r "AdspPhase3.lean" "lean exited")
+                        (lean-exit1-p (at r 1) 0)
+                        (not (s/contains (at r 1) "timed out"))))
+            (gate-fail (cat "AdspPhase3.lean: Lean did not reject mutated claim: " lbl))
+            (check-phase3-lean-negs root lean-bin tdir p3 (cdr negs))))))))
+
+;; Verify bench/verify/audio_rt/AdspPhase3.lean on a private snapshot with 9 Lean negative controls.
 (def- gate-phase3-lean ((root str) (lean-bin str) (p3-opt (? str))) -> bool (!io !fs !exec !try)
   (let ((tdir (sh/mktemp-dir "audio_rt_p3_gate"))
         (p3 (if (null p3-opt) "" p3-opt)))
@@ -795,23 +817,35 @@
               (sorry-copy (replace-once p3 "  refine ⟨rfl, rfl, rfl, rfl, rfl⟩\n" "  sorry\n"))
               (drop-copy (replace-once p3 "#print axioms AdspPhase3.int8_pack4_unpack_exact\n" ""))
               (broken-copy (replace-once p3 "  refine ⟨rfl, rfl, rfl, rfl, rfl⟩\n" "  exact False.elim (by decide)\n"))
-              (bad-gemv (replace-once p3 "gemvFastPathEligible false n = false ∧" "gemvFastPathEligible false n = true ∧"))
-              (bad-coff (replace-once p3 "checkVucomiEflags (pre ++ EflagsOp.clobber :: post) = false := by"
-                                      "checkVucomiEflags (pre ++ EflagsOp.clobber :: post) = true := by"))
-              (bad-clap (replace-once p3 "(ringPushN r 4).1.prod - r.prod ≠ 2 ∧"
-                                      "(ringPushN r 4).1.prod - r.prod = 2 ∧"))
               (r1 (verify-copy-as root lean-bin tdir "AdspPhase3.lean" sorry-copy))
               (r2 (verify-copy-as root lean-bin tdir "AdspPhase3.lean" drop-copy))
               (r3 (verify-copy-as root lean-bin tdir "AdspPhase3.lean" broken-copy))
-              (r4 (verify-copy-as root lean-bin tdir "AdspPhase3.lean" bad-gemv))
-              (r5 (verify-copy-as root lean-bin tdir "AdspPhase3.lean" bad-coff))
-              (r6 (verify-copy-as root lean-bin tdir "AdspPhase3.lean" bad-clap))
+              (lean-negs
+                (list
+                  (list "gemvFastPathEligible regRemapEmpty true n = false ∧"
+                        "gemvFastPathEligible regRemapEmpty true n = true ∧"
+                        "Thm 22 GEMV ymmMode/remap guard")
+                  (list "(n % 2 = 0 → 2 * (n / 2) = n) ∧"
+                        "(n % 2 = 0 → 2 * (n / 2) = n + 1) ∧"
+                        "Thm 23 GEMV unroll2 even-trip domain")
+                  (list "(prov mb = none → auditNonProcSlabSafe mb false true true prov d w slabSz = false) ∧"
+                        "(prov mb = none → auditNonProcSlabSafe mb false true true prov d w slabSz = true) ∧"
+                        "Thm 25 COFF nonproc indexed SIB [rbx] store")
+                  (list "checkVucomiEflags (pre ++ EflagsOp.branchTarget :: post) = false := by"
+                        "checkVucomiEflags (pre ++ EflagsOp.branchTarget :: post) = true := by"
+                        "Thm 26 COFF vucomis* branchTarget bypass")
+                  (list "(MirrorAction.pushMapped unitLen outCnt capFreeB2)).pushedB = st.pushedB + outCnt) ∧"
+                        "(MirrorAction.pushMapped unitLen outCnt capFreeB2)).pushedB = st.pushedB + outCnt + 1) ∧"
+                        "Thm 29 Worklet mirror retry count")
+                  (list "u32Sub (ringPushN r 4).1.prod r.prod ≠ 2 ∧"
+                        "u32Sub (ringPushN r 4).1.prod r.prod = 2 ∧"
+                        "Thm 31 CLAP u32 wrapping batch atomicity")))
+              (negs-ok (check-phase3-lean-negs root lean-bin tdir p3 lean-negs))
               (_ (sh/rm-rf tdir)))
          (cond
            ((not (and (equal (at r0 0) "0") (s/contains (at r0 1) ok-line)))
             (gate-fail (cat "run_verify rejected AdspPhase3.lean:\n" (at r0 1))))
-           ((or (equal sorry-copy "") (equal drop-copy "") (equal broken-copy "")
-                (equal bad-gemv "") (equal bad-coff "") (equal bad-clap ""))
+           ((or (equal sorry-copy "") (equal drop-copy "") (equal broken-copy ""))
             (gate-fail "negative test setup: a mutation target is missing from AdspPhase3.lean"))
            ((not (rejected-file-for r1 "AdspPhase3.lean" "forbidden token(s) [sorry]"))
             (gate-fail "AdspPhase3.lean: an injected sorry was not rejected as such"))
@@ -820,17 +854,9 @@
            ((not (and (rejected-file-for r3 "AdspPhase3.lean" "lean exited") (lean-exit1-p (at r3 1) 0)
                       (not (s/contains (at r3 1) "timed out"))))
             (gate-fail "AdspPhase3.lean: a broken proof was not rejected by a Lean error"))
-           ((not (and (rejected-file-for r4 "AdspPhase3.lean" "lean exited") (lean-exit1-p (at r4 1) 0)
-                      (not (s/contains (at r4 1) "timed out"))))
-            (gate-fail "AdspPhase3.lean: a mutated M2 GEMV crossfade claim was not rejected by Lean"))
-           ((not (and (rejected-file-for r5 "AdspPhase3.lean" "lean exited") (lean-exit1-p (at r5 1) 0)
-                      (not (s/contains (at r5 1) "timed out"))))
-            (gate-fail "AdspPhase3.lean: a mutated M3 COFF EFLAGS clobber claim was not rejected by Lean"))
-           ((not (and (rejected-file-for r6 "AdspPhase3.lean" "lean exited") (lean-exit1-p (at r6 1) 0)
-                      (not (s/contains (at r6 1) "timed out"))))
-            (gate-fail "AdspPhase3.lean: a mutated M3 CLAP torn-batch claim was not rejected by Lean"))
+           ((not negs-ok) nil)
            (t (progn (print (cat "[OK] verify-audio-rt: AdspPhase3.lean " (str n)
-                                 " theorems verified on a private snapshot; 6 Lean negative controls rejected"))
+                                 " theorems verified on a private snapshot; 9 Lean negative controls rejected"))
                      t))))))))
 
 ;; Run the Lean gate; returns 1 when the proofs ran, 0 when they were skipped, -1 on failure.
