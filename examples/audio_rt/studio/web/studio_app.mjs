@@ -47,19 +47,25 @@ const PROCESSOR_NAME = "adsp-audio-worklet";
 
 /**
  * Compute 5-coeff Jury-stable EQ biquad (b0, b1, b2, a1, a2) for W1 biquad8 bank updates.
- * Guarantees margin >= 0.002 (> biquad8's 0.001 Jury limit) across all 8 bands and -12..+12 dB.
+ * Guarantees margin >= 0.002 (> biquad8's 0.001 Jury limit) across all 8 bands and -12..+12 dB,
+ * sanitizing non-finite or out-of-range inputs to unity [1, 0, 0, 0, 0].
  */
 export function peakingCoeffs(freq, sr, gainDb, q = 1.2) {
-  if (Math.abs(gainDb) < 1e-6) return [1, 0, 0, 0, 0];
+  if (!Number.isFinite(freq) || !Number.isFinite(sr) || !Number.isFinite(gainDb) || !Number.isFinite(q)) {
+    return [1, 0, 0, 0, 0];
+  }
+  if (freq <= 0 || sr <= 0 || q <= 0 || Math.abs(gainDb) < 1e-6) return [1, 0, 0, 0, 0];
+  const clampedGain = Math.max(-24, Math.min(24, gainDb));
   // Sub-500 Hz bands use a 1st-order shelf (a2=0, 1+a1 >= 0.015) so poles never approach z=+1 too closely.
   if (freq < 500) {
-    const g = Math.pow(10, gainDb / 20);
+    const g = Math.pow(10, clampedGain / 20);
     const p = Math.min(0.985, Math.max(0.5, Math.exp((-2 * Math.PI * freq) / Math.max(8000, sr))));
     const b0 = 1 + (g - 1) * (1 - p);
     const b1 = -p;
-    return [b0, b1, 0, -p, 0];
+    const out = [b0, b1, 0, -p, 0];
+    return biquadSectionAdmissible(out) ? out : [1, 0, 0, 0, 0];
   }
-  const A = Math.pow(10, gainDb / 40);
+  const A = Math.pow(10, clampedGain / 40);
   const w0 = (2 * Math.PI * Math.min(freq, sr * 0.45)) / sr;
   const cw = Math.cos(w0);
   const alpha = Math.sin(w0) / (2 * q);
@@ -74,7 +80,8 @@ export function peakingCoeffs(freq, sr, gainDb, q = 1.2) {
     a1 *= r;
     a2 *= r * r;
   }
-  return [b0, b1, b2, a1, a2];
+  const out = [b0, b1, b2, a1, a2];
+  return biquadSectionAdmissible(out) ? out : [1, 0, 0, 0, 0];
 }
 
 /** Check Schur-Cohn stability margin (> 0.001) and magnitude bound (<= 100) for a 5-coeff biquad section. */
@@ -105,12 +112,13 @@ export function buildParamEvents(paramPairs, mode = "unshared", whenFrame = 0) {
   const isShared = mode === "shared";
   const stamp = isShared ? (whenFrame >>> 0) : 0;
   return paramPairs.map(({ id, value }) => {
+    const num = Number(value);
     const rec = {
       kind: EV_PARAM,
       flags: EV_FLAG_SINGLE,
       target: id >>> 0,
       group: 0,
-      value: Number(value),
+      value: Number.isFinite(num) ? num : 0.0,
     };
     if (isShared) rec.when = stamp;
     else rec.offset = stamp;
@@ -122,6 +130,7 @@ export function buildParamEvents(paramPairs, mode = "unshared", whenFrame = 0) {
 export function buildBankBandEvents(bankId, bandIdx, coeffs5, mode = "unshared", whenFrame = 0) {
   const isShared = mode === "shared";
   const stamp = isShared ? (whenFrame >>> 0) : 0;
+  const safeCoeffs = biquadSectionAdmissible(coeffs5) ? coeffs5 : [1, 0, 0, 0, 0];
   const base = (bandIdx | 0) * 5;
   const head = {
     kind: EV_BANK,
@@ -139,7 +148,7 @@ export function buildBankBandEvents(bankId, bandIdx, coeffs5, mode = "unshared",
       flags: EV_FLAG_MEMBER,
       target: (base + k) >>> 0,
       group: 0,
-      value: Number(coeffs5[k]),
+      value: Number(safeCoeffs[k]),
     };
     if (isShared) m.when = stamp;
     else m.offset = stamp;
@@ -428,20 +437,21 @@ export function sendBankUpdate(handle, bankId, coeffs) {
   return ADSP_OK;
 }
 
-/** Compute RMS amplitude of a Float32Array time-domain buffer. */
+/** Compute RMS amplitude of a Float32Array time-domain buffer (ignoring non-finite samples). */
 export function computeRms(buf) {
   let acc = 0;
   for (let i = 0; i < buf.length; i++) {
     const v = buf[i];
-    acc += v * v;
+    if (Number.isFinite(v)) acc += v * v;
   }
   return Math.sqrt(acc / Math.max(1, buf.length));
 }
 
 /** Compute non-negative attenuation / ERLE in dB from pre and post RMS levels. */
 export function computeDbReduction(preRms, postRms) {
-  if (!(preRms > 1e-5)) return 0;
-  const ratio = preRms / Math.max(postRms, 1e-6);
+  if (!Number.isFinite(preRms) || !(preRms > 1e-5)) return 0;
+  const safePost = Number.isFinite(postRms) ? postRms : 0;
+  const ratio = preRms / Math.max(safePost, 1e-6);
   return Math.max(0, Math.min(60, 20 * Math.log10(ratio)));
 }
 
@@ -472,7 +482,9 @@ const state = {
   activeIr: "hall",
   elevDeg: 0,
   swappingIr: false,
+  pendingIr: null,
   swappingHrtf: false,
+  pendingElev: null,
   voiceOscs: null,
 };
 
@@ -637,14 +649,15 @@ function pushAllEqBands() {
 }
 
 function pushChorusParams() {
-  const h = state.handles.chorus;
-  if (!h) return;
   const rate = Number($("p-chorus-rate").value);
   const depth = Number($("p-chorus-depth").value);
-  const mix = state.bypass.chorus ? 0.0 : Number($("p-chorus-mix").value);
+  const rawMix = Number($("p-chorus-mix").value);
   $("val-chorus-rate").textContent = rate.toFixed(2);
   $("val-chorus-depth").textContent = depth.toFixed(1);
-  $("val-chorus-mix").textContent = String(Math.round(Number($("p-chorus-mix").value) * 100));
+  $("val-chorus-mix").textContent = String(Math.round(rawMix * 100));
+  const h = state.handles.chorus;
+  if (!h) return;
+  const mix = state.bypass.chorus ? 0.0 : rawMix;
   checkRc("chorus", sendParamUpdates(h, [
     { id: 0, value: rate },
     { id: 1, value: depth },
@@ -731,8 +744,12 @@ function updateMultibandBypassGains() {
 
 async function swapConvolverIr(kind) {
   state.activeIr = kind;
-  if (!state.ctx || !state.nodes.fxSendBus || !state.nodes.convWet || state.swappingIr) {
+  if (!state.ctx || !state.nodes.fxSendBus || !state.nodes.convWet) {
     setStatus(`1s Convolver IR preset selected: ${kind}`);
+    return;
+  }
+  if (state.swappingIr) {
+    state.pendingIr = kind;
     return;
   }
   state.swappingIr = true;
@@ -745,6 +762,7 @@ async function swapConvolverIr(kind) {
     state.handles.convolver_1s = newH;
     if (oldH) {
       try { state.nodes.fxSendBus.disconnect(oldH.inputGains[0]); } catch (_) {}
+      try { oldH.node.disconnect(state.nodes.convWet); } catch (_) {}
       await oldH.retire();
     }
     setStatus(`1s Convolver KTable IR active: ${kind}`);
@@ -752,12 +770,23 @@ async function swapConvolverIr(kind) {
     setStatus(`Convolver IR upload error: ${err.message}`);
   } finally {
     state.swappingIr = false;
+    if (state.pendingIr && state.pendingIr !== kind) {
+      const next = state.pendingIr;
+      state.pendingIr = null;
+      swapConvolverIr(next);
+    } else {
+      state.pendingIr = null;
+    }
   }
 }
 
 async function swapHrtfElevation(elevDeg) {
   state.elevDeg = elevDeg;
-  if (!state.ctx || !state.nodes.hrtfMonoIn || !state.nodes.hrtfWet || state.swappingHrtf) return;
+  if (!state.ctx || !state.nodes.hrtfMonoIn || !state.nodes.hrtfWet) return;
+  if (state.swappingHrtf) {
+    state.pendingElev = elevDeg;
+    return;
+  }
   state.swappingHrtf = true;
   try {
     const oldH = state.handles.binaural_hrtf;
@@ -768,12 +797,20 @@ async function swapHrtfElevation(elevDeg) {
     pushHrtfAzimuth();
     if (oldH) {
       try { state.nodes.hrtfMonoIn.disconnect(oldH.inputGains[0]); } catch (_) {}
+      try { oldH.node.disconnect(state.nodes.hrtfWet); } catch (_) {}
       await oldH.retire();
     }
   } catch (err) {
     setStatus(`HRTF elevation swap error: ${err.message}`);
   } finally {
     state.swappingHrtf = false;
+    if (state.pendingElev !== null && state.pendingElev !== elevDeg) {
+      const next = state.pendingElev;
+      state.pendingElev = null;
+      swapHrtfElevation(next);
+    } else {
+      state.pendingElev = null;
+    }
   }
 }
 
@@ -1103,6 +1140,18 @@ async function startEngine() {
     startWorkletProbeLoop();
   } catch (err) {
     console.error(err);
+    for (const k of Object.keys(state.handles)) {
+      const hd = state.handles[k];
+      if (hd && typeof hd.retire === "function") {
+        try { await hd.retire(); } catch (_) {}
+      }
+      delete state.handles[k];
+    }
+    if (state.ctx && typeof state.ctx.close === "function") {
+      try { await state.ctx.close(); } catch (_) {}
+    }
+    state.ctx = null;
+    updateModuleChips();
     setStatus(`Error: ${err.message}`);
     btn.disabled = false;
   }
@@ -1202,8 +1251,10 @@ function startVisualizerLoop() {
       const vadOn = $("t-vad").checked;
       const aecOn = $("t-aec").checked;
       const nsOn = $("t-ns").checked;
-      const rnnProb = vadOn ? Math.max(0, Math.min(1, rnnBuf[rnnBuf.length - 1])) : 0;
-      const w7Gate = vadOn ? Math.max(0, Math.min(1, w7Buf[w7Buf.length - 1])) : 0;
+      const rawRnn = rnnBuf[rnnBuf.length - 1];
+      const rawW7 = w7Buf[w7Buf.length - 1];
+      const rnnProb = vadOn && Number.isFinite(rawRnn) ? Math.max(0, Math.min(1, rawRnn)) : 0;
+      const w7Gate = vadOn && Number.isFinite(rawW7) ? Math.max(0, Math.min(1, rawW7)) : 0;
       const preAec = computeRms(micBuf);
       const postAec = computeRms(sendBuf);
       const postNs = computeRms(nsBuf);
