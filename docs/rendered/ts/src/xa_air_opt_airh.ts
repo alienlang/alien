@@ -3243,7 +3243,7 @@ export function xaAirOptHInlineTcFreshDsts(frets: unknown, i: unknown, n: unknow
  * pair so fast-path / cold-slow-path helpers inline end-to-end. Returns (list new-term extra-insts used cur-vt cnt);
  * extra-insts is nil for non-tailcall terminators.
  */
-export function xaAirOptHInlineCloneTermTc(term: unknown, postBname: unknown, callSrc: unknown, inlSubst: unknown, bnameMap: unknown, frets: unknown, usedNames: unknown, curVt: unknown, cnt: unknown): unknown {
+export function xaAirOptHInlineCloneTermTc(term: unknown, postBname: unknown, callSrc: unknown, inlSubst: unknown, bnameMap: unknown, frets: unknown, mvExactP: unknown, usedNames: unknown, curVt: unknown, cnt: unknown): unknown {
   const opstr = al_str(xaAirTermOp(term));
   const targs = xaAirTermArgs(term);
   const tsrc = xaDwsInlMerge(xaAirTermSrc(term), callSrc);
@@ -3252,8 +3252,16 @@ export function xaAirOptHInlineCloneTermTc(term: unknown, postBname: unknown, ca
     return [xaAirMkTerm("jump", [[sym("blk-ref"), postBname, srets]], tsrc, null), null, usedNames, curVt, cnt];
   } else if ((al_equal(opstr, "tailcall") || al_equal(opstr, "tailcall.u"))) {
     const nargs = xaAirOptHInlineSubstOps(targs, inlSubst, null);
-    const tattrs = xaAirTermAttrs(term);
+    const tattrs0 = xaAirTermAttrs(term);
     const nrets = xaListLen(frets);
+    const tattrs = (
+      (al_truthy(mvExactP) &&
+        (nrets >= 2n) &&
+        (xaAirVGetAttr(tattrs0, "mv-exact") === null) &&
+        (!(al_truthy(xaAirVHasAttrP(tattrs0, "ret-guard")))))
+        ? cons(["mv-exact", true], tattrs0)
+        : tattrs0
+    );
     const fr = xaAirOptHInlineTcFreshDsts(frets, 0n, nrets, usedNames, curVt, cnt, null, null);
     const ndsts = nth(0n, fr);
     const nvars = nth(1n, fr);
@@ -3349,7 +3357,7 @@ export function xaAirOptHInlineCalleeTcSafeP(blocks: unknown, b: unknown, nb: un
  * `xa-air-opt-h-inline-clone-blks-rpo` but threads `callee-frets` through `xa-air-opt-h-inline-clone-term-tc`
  * so block-ending `tailcall` / `tailcall.u` terminators are lowered into `(call g ...)` + `(jump post-bname ...)`.
  */
-export function xaAirOptHInlineCloneBlksRpoTc(crpo: unknown, cblocks: unknown, bnameMap: unknown, postBname: unknown, callSrc: unknown, calleeFrets: unknown, usedNames: unknown, curVt: unknown, cnt: unknown, inlSubst: unknown, nextBid: unknown, extraBlksM: unknown): unknown {
+export function xaAirOptHInlineCloneBlksRpoTc(crpo: unknown, cblocks: unknown, bnameMap: unknown, postBname: unknown, callSrc: unknown, calleeFrets: unknown, mvExactP: unknown, usedNames: unknown, curVt: unknown, cnt: unknown, inlSubst: unknown, nextBid: unknown, extraBlksM: unknown): unknown {
   if ((crpo === null)) {
     return [usedNames, curVt, cnt, inlSubst, nextBid, extraBlksM];
   } else {
@@ -3364,18 +3372,14 @@ export function xaAirOptHInlineCloneBlksRpoTc(crpo: unknown, cblocks: unknown, b
     const nbparams = nth(0n, pr);
     const cinsts = xaAirBlkInsts(cblk);
     const cl = xaAirOptHInlineCloneInsts(cinsts, 0n, al_len(cinsts), callSrc, nth(1n, pr), nth(2n, pr), nth(3n, pr), nth(4n, pr), null);
-    const tr = xaAirOptHInlineCloneTermTc(xaAirBlkTerm(cblk), postBname, callSrc, nth(3n, cl), bnameMap, calleeFrets, nth(0n, cl), nth(1n, cl), nth(2n, cl));
+    const tr = xaAirOptHInlineCloneTermTc(xaAirBlkTerm(cblk), postBname, callSrc, nth(3n, cl), bnameMap, calleeFrets, mvExactP, nth(0n, cl), nth(1n, cl), nth(2n, cl));
     const nterm = nth(0n, tr);
     const tcExtra = nth(1n, tr);
     const u2 = nth(2n, tr);
     const vt2 = nth(3n, tr);
     const cnt2 = nth(4n, tr);
     const ninsts = xaAirListToVec(reverse(((tcExtra === null) ? nth(4n, cl) : cons(head(tcExtra), nth(4n, cl)))));
-    const __th_1 = cblk;
-    const __th_2 = xaAirBlkAttrs(__th_1);
-    const __th_3 = xaAirMkBlk(nextBid, newBn, nbparams, ninsts, nterm, __th_2);
-    const __th_4 = mapPut(extraBlksM, nextBid, __th_3);
-    return xaAirOptHInlineCloneBlksRpoTc(tail(crpo), cblocks, bnameMap, postBname, callSrc, calleeFrets, u2, vt2, cnt2, nth(3n, cl), al_wrap((nextBid + 1n)), __th_4);
+    return xaAirOptHInlineCloneBlksRpoTc(tail(crpo), cblocks, bnameMap, postBname, callSrc, calleeFrets, mvExactP, u2, vt2, cnt2, nth(3n, cl), al_wrap((nextBid + 1n)), mapPut(extraBlksM, nextBid, xaAirMkBlk(nextBid, newBn, nbparams, ninsts, nterm, xaAirBlkAttrs(cblk))));
   }
 }
 
@@ -3712,7 +3716,10 @@ export function xaAirOptHInlineInsts(insts: unknown, i: unknown, n: unknown, cal
         const blksM1 = ((curBid < origNb) ? mapPut(blksM, curBid, preBlk) : blksM);
         const ex1 = ((curBid >= origNb) ? mapPut(extraBlksM, curBid, preBlk) : extraBlksM);
         const crpo = head(xaAirOptBlksRpo(cblocks, xaAirFnBlkidx(callee)));
-        const clb = xaAirOptHInlineCloneBlksRpoTc(crpo, cblocks, bnameMap, postBn, xaDwsInlCtx(csrc, xaAirFnName(callee), [curBid, i, cnt]), xaAirFnRets(callee), u1, vt1, cnt1, inlSub1, nextBid, ex1);
+        const clb = xaAirOptHInlineCloneBlksRpoTc(crpo, cblocks, bnameMap, postBn, xaDwsInlCtx(csrc, xaAirFnName(callee), [curBid, i, cnt]), xaAirFnRets(callee), (
+          al_bool((!(xaAirVGetAttr(xaAirInstAttrs(ins), "mv-exact") === null))) &&
+          al_bool((xaListLen(dsts) === xaListLen(xaAirFnRets(callee))))
+        ), u1, vt1, cnt1, inlSub1, nextBid, ex1);
         const u2 = nth(0n, clb);
         const vt2 = nth(1n, clb);
         const cnt2 = nth(2n, clb);

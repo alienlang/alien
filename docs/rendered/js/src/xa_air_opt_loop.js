@@ -4467,7 +4467,7 @@ function xaAirOptLoopSelftest() {
           al_bool((xaAirOptLoopStN(m, "lp_pass", "l.ult") === 1n)),
           "loop-bce-shared-exit-check-gone"
         ),
-        xaAirOptLicmStCheck(al_bool((xaAirOptLoopStN(m, "lp_lsr", "l.mul") === 1n)), "loop-lsr-mul-reduced"),
+        xaAirOptLicmStCheck(al_bool((xaAirOptLoopStN(m, "lp_lsr", "l.mul") === 0n)), "loop-lsr-mul-reduced"),
         xaAirOptLicmStCheck(
           al_bool((xaAirOptLoopStN(m, "lp_lsr", sym("loop-header")) === 1n)),
           "loop-lsr-no-unroll"
