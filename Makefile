@@ -1567,6 +1567,7 @@ verify-aliennet: build/alien-compiler build/alien build/alien-lean build/alien-r
 	build/alien-run --lib-dir lib tests/run_os_net_wl_v4_access_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/run_os_net_ble_v4_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_wpa3_v4_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_net_wl_failover_test.aln; \
 	build/alien-run --lib-dir lib tests/run_aliennet_l2l3_test.aln; \
 	build/alien-run --lib-dir lib tests/run_aliennet_dns_test.aln; \
 	build/alien-run --lib-dir lib tests/run_aliennet_test.aln; \
@@ -1601,6 +1602,7 @@ test-aliennet: build/alien-compiler build/alien build/alien-run build/alien-ir-v
 	build/alien-run --lib-dir lib tests/run_os_net_ble_v4_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_wpan_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_wwan_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_net_wl_failover_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_wl_fuzz_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_wl_lab_test.aln; \
 	build/alien-run --lib-dir lib tests/run_aliennet_l2l3_test.aln; \

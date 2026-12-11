@@ -1,0 +1,21 @@
+{
+  "arch": "x86-64",
+  "benchmarks": {
+    "aoswl1_v2_checksum": 1215000,
+    "aoswl1_v2_codec_validate_ns": 2433,
+    "ble_4slot_40frag_ns": 4012,
+    "ble_checksum": 3100000,
+    "wl4_r5_accept_chk": 100000,
+    "wl4_r5_accept_ns": 3,
+    "wl4_r5_reject_chk": 0,
+    "wl4_r5_reject_ns": 2
+  },
+  "footprint": {
+    "t1_stripped_o2_bytes": 4738320,
+    "t1_tls_stripped_o2_bytes": 7060928
+  },
+  "optimization": "-O2",
+  "schema": "aliennet_wireless_v4_bench_v1",
+  "spec": "docs/ALIEN-OS-WIRELESS-V4-DESIGN.md#7",
+  "wired_wireless_closure_modules": 0
+}
