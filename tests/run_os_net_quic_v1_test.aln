@@ -495,7 +495,7 @@
                        (res/ok-p c-k4) (null (qv1/quicconn-pending-tx (res/ok-val c-k4))))
                   "pinned-path PATH_CHALLENGE queues PATH_RESPONSE and K4 drops non-bound peer" ok))
          ;; PN replay & exhaustion (< 2^52 - 1)
-         (sp0 (qv1/make-quicspacestate 100 1 0 0 0 "" nil -1))
+         (sp0 (qv1/make-quicspacestate 100 1 0 0 0 "" nil -1 nil))
          (ok (chk (and (res/err-p (qv1/os-net-quic-space-replay-check sp0 100 16))
                        (res/err-p (qv1/os-net-quic-space-replay-check sp0 36 16))
                        (res/ok-p (qv1/os-net-quic-space-replay-check sp0 101 16))
@@ -873,7 +873,7 @@
          (ok (chk (and (res/err-p e-sbidi) (res/err-p e-cuni) (res/err-p e-unop))
                   "M4/F8: server bidi, client uni, and unopened client bidi streams rejected" ok))
          ;; 5. STREAM offset reassembly: retransmit/overlap does NOT duplicate bytes or double-charge;
-         ;; out-of-order gap dropped cleanly without corrupting rx-buf (H3/F8)
+         ;; out-of-order gap buffered cleanly without corrupting rx-buf & charged on highest-rx-off (S2)
          (c-op (car (res/ok-val (qv1/os-net-quic-open-bidi-stream c-est))))
          (c-s1 (res/ok-val (qv1/os-net-quic-apply-frame c-op port (qa/QUIC-SPACE-1RTT)
                                                         (qv1/QFrmStream 0 0 nil "hello") 61)))
@@ -886,8 +886,9 @@
          (st-fin (get (qv1/quicconn-streams c-s4) 0))
          (ok (chk (and (equal (qv1/quicstreamstate-rx-buf st-fin) "hello-world")
                        (fx= (qv1/quicstreamstate-rx-recvd st-fin) 11)
-                       (fx= (qv1/quicflowstate-conn-rx-recvd (qv1/quicconn-flow c-s4)) 11))
-                  "H3/F8: overlapping/retransmitted STREAM deduplicated, gap dropped, delta flow exact" ok)))
+                       (fx= (qv1/quicstreamstate-highest-rx-off st-fin) 102)
+                       (fx= (qv1/quicflowstate-conn-rx-recvd (qv1/quicconn-flow c-s4)) 102))
+                  "H3/F8/S2: overlapping/retransmitted STREAM deduplicated, gap buffered, highest-off flow exact" ok)))
     ok))
 
 ;; Verify duplicate 1-RTT silent drop, live Stateless Reset via on-datagram, and host limits/cleanup
@@ -1085,7 +1086,7 @@
          (c-ack (qv1/os-net-quic-cc-on-ack c-est 1200 50))
          (c-neg (qv1/os-net-quic-cc-on-ack c-est -500 50))
          (c-huge (qv1/os-net-quic-cc-on-ack c-est 100 999999999))
-         (sp60 (qv1/make-quicspacestate 100 1 256 0 0 "" nil -1))
+         (sp60 (qv1/make-quicspacestate 100 1 256 0 0 "" nil -1 nil))
          (ok (chk (and (fx= (qv1/quicccstate-pto-ms (qv1/quicconn-cc c-ack)) 1066)
                        (fx= (qv1/quicccstate-cwnd (qv1/quicconn-cc c-neg))
                             (qv1/quicccstate-cwnd (qv1/quicconn-cc c-est)))

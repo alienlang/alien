@@ -1,7 +1,7 @@
 ;;; lib/os_net_quic_v1.aln -- Pure sans-I/O RFC 9000/9001/9002 QUIC v1 client state machine.
 ;;;
 ;;; Pure (--caps none --strict-types), zero crypto imports (CRYPTO_HITS = 0).
-;;; Imports ONLY os_net_abi, os_net_access, os_net_quic_access, os_net_h3, result.
+;;; Imports ONLY os_net_abi, os_net_access, os_net_quic_access, os_net_quic_reasm, os_net_h3, result.
 ;;; Implements Initial/Handshake/1-RTT packet number spaces, 14-frame codec, Retry, Version
 ;;; Negotiation, Stateless Reset, pinned-path PATH_CHALLENGE/PATH_RESPONSE, bounded streams,
 ;;; client pre-verified TX budget with anti-deadlock PING probe, RFC 9002 PTO/NewReno CC,
@@ -66,12 +66,12 @@
     QuicSpaceState make-quicspacestate quicspacestate-p
     quicspacestate-largest-rx-pn quicspacestate-win-lo quicspacestate-win-hi
     quicspacestate-next-tx-pn quicspacestate-crypto-rx-bytes quicspacestate-crypto-tx-buf
-    quicspacestate-ack-eliciting-rx quicspacestate-largest-acked-tx
+    quicspacestate-ack-eliciting-rx quicspacestate-largest-acked-tx quicspacestate-crypto-ooo
     QuicStreamState make-quicstreamstate quicstreamstate-p
     quicstreamstate-stream-id quicstreamstate-tx-sent quicstreamstate-peer-max-data
     quicstreamstate-rx-recvd quicstreamstate-local-max-data quicstreamstate-has-final
     quicstreamstate-final-size quicstreamstate-fin-sent quicstreamstate-reset
-    quicstreamstate-rx-buf
+    quicstreamstate-rx-buf quicstreamstate-highest-rx-off quicstreamstate-rx-ooo
     QuicCidEntry make-quiccidentry quiccidentry-p
     quiccidentry-seq quiccidentry-cid quiccidentry-reset-token quiccidentry-retired
     QuicCcState make-quicccstate quicccstate-p
@@ -123,6 +123,7 @@
   (import os_net_abi :as abi)
   (import os_net_access :as acc)
   (import os_net_quic_access :as qa)
+  (import os_net_quic_reasm :as reasm)
   (import os_net_h3 :as h3)
   (import result :as res)
 
@@ -242,15 +243,17 @@
     (QFrmConnClose (is-app bool) (err-code i64) (frame-type i64) (reason str))
     (QFrmHandshakeDone))
 
-  ;; Per-packet-number-space replay window, TX counter, and CRYPTO stream state.
+  ;; Per-packet-number-space replay window, TX counter, and bounded CRYPTO reassembly state.
   (struct QuicSpaceState
     (largest-rx-pn i64) (win-lo i64) (win-hi i64) (next-tx-pn i64)
-    (crypto-rx-bytes i64) (crypto-tx-buf str) (ack-eliciting-rx bool) (largest-acked-tx i64))
+    (crypto-rx-bytes i64) (crypto-tx-buf str) (ack-eliciting-rx bool) (largest-acked-tx i64)
+    (crypto-ooo (list (pair i64 str))))
 
-  ;; Per-stream flow-control, final-size, and buffered receive state.
+  ;; Per-stream flow-control, final-size, and bounded out-of-order receive reassembly state.
   (struct QuicStreamState
     (stream-id i64) (tx-sent i64) (peer-max-data i64) (rx-recvd i64) (local-max-data i64)
-    (has-final bool) (final-size i64) (fin-sent bool) (reset bool) (rx-buf str))
+    (has-final bool) (final-size i64) (fin-sent bool) (reset bool) (rx-buf str)
+    (highest-rx-off i64) (rx-ooo (list (pair i64 str))))
 
   ;; Peer-issued connection ID and its authenticated 16-byte stateless reset token.
   (struct QuicCidEntry (seq i64) (cid str) (reset-token str) (retired bool))
@@ -303,22 +306,11 @@
   (def os-net-quic-suite-supported-p ((suite-id i64)) -> bool
     (fx= suite-id (QUIC-SUITE-GCM128)))
 
-  ;; Constant-time byte equality over fixed length n (used for reset tokens and CIDs).
-  (def- ct-eq-bytes ((a str) (b str) (i i64) (n i64) (diff i64)) -> bool
-    (if (fx>= i n) (fx= diff 0)
-      (ct-eq-bytes a b (fx+ i 1) n (fxor diff (fxxor (byte a i) (byte b i))))))
+  ;; Constant-time string equality delegated to pure leaf os_net_quic_reasm.
+  (def- ct-eq-str ((a str) (b str)) -> bool (reasm/os-net-quic-ct-eq-str a b))
 
-  ;; Constant-time string equality that rejects mismatched lengths immediately.
-  (def- ct-eq-str ((a str) (b str)) -> bool
-    (let ((na (len a))) (if (not (fx= na (len b))) nil (ct-eq-bytes a b 0 na 0))))
-
-  ;; Append n zero bytes to sb for Initial datagram padding.
-  (def- push-zeros ((sb !strbuf) (n i64)) -> !strbuf
-    (if (fx<= n 0) sb (push-zeros (strbuf-push-byte! sb 0) (fx- n 1))))
-
-  ;; Build a string of n zero bytes.
-  (def- make-zeros ((n i64)) -> str
-    (if (fx<= n 0) "" (strbuf-to-str (push-zeros (strbuf-new n) n))))
+  ;; Build a string of n zero bytes delegated to pure leaf os_net_quic_reasm.
+  (def- make-zeros ((n i64)) -> str (reasm/os-net-quic-make-zeros n))
 
   ;; Encode one VLQ field, failing closed on negative values.
   (def- enc-vlq ((v i64)) -> (res/Result str str) (h3/os-net-h3-vlq-encode v))
@@ -596,102 +588,52 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Construct an empty per-space packet number and CRYPTO buffer record.
-  (def- empty-space () -> QuicSpaceState (make-quicspacestate -1 0 0 0 0 "" nil -1))
+  (def- empty-space () -> QuicSpaceState (make-quicspacestate -1 0 0 0 0 "" nil -1 nil))
 
   ;; Construct initial RFC 9002 congestion-control and RTT state (333 ms initial RTT, 14,720 B cwnd).
   (def- init-cc () -> QuicCcState (make-quicccstate 14720 4503599627370495 0 333 166 333 0 999))
 
   ;; Replace lifecycle state, crypto ctx, close-sent flag, and last error on conn.
   (def- conn-set-life ((c QuicConn) (st i64) (cr QuicCryptoCtx) (csent bool) (err str)) -> QuicConn
-    (make-quicconn st (quicconn-ids c) (quicconn-server-initial-seen c) (quicconn-server-pkt-seen c)
-                   (quicconn-verified-id-fin c) (quicconn-hs-confirmed c) csent
-                   (quicconn-pre-ver-init-sent c) (quicconn-pre-ver-hs-sent c) (quicconn-init-sp c)
-                   (quicconn-hs-sp c) (quicconn-app-sp c) (quicconn-ku c) (quicconn-flow c)
-                   (quicconn-streams c) (quicconn-cids c) (quicconn-cc c) cr
-                   (quicconn-path-resp-win-ms c) (quicconn-path-resp-cnt c) (quicconn-h3-state c)
-                   (quicconn-pending-tx c) err (quicconn-initial-keys-dropped c)
-                   (quicconn-tls-pol c) (quicconn-tls-facts c)))
+    (quicconn-with-last-err
+      (quicconn-with-close-sent (quicconn-with-crypto (quicconn-with-state c st) cr) csent) err))
 
   ;; Replace one packet-number space (0=Initial, 1=Handshake, 2=1-RTT) on conn.
   (def- conn-set-space ((c QuicConn) (space i64) (sp QuicSpaceState)) -> QuicConn
-    (make-quicconn (quicconn-state c) (quicconn-ids c) (quicconn-server-initial-seen c)
-                   (quicconn-server-pkt-seen c) (quicconn-verified-id-fin c) (quicconn-hs-confirmed c)
-                   (quicconn-close-sent c) (quicconn-pre-ver-init-sent c) (quicconn-pre-ver-hs-sent c)
-                   (if (fx= space (qa/QUIC-SPACE-INITIAL)) sp (quicconn-init-sp c))
-                   (if (fx= space (qa/QUIC-SPACE-HANDSHAKE)) sp (quicconn-hs-sp c))
-                   (if (fx= space (qa/QUIC-SPACE-1RTT)) sp (quicconn-app-sp c))
-                   (quicconn-ku c) (quicconn-flow c) (quicconn-streams c) (quicconn-cids c)
-                   (quicconn-cc c) (quicconn-crypto c) (quicconn-path-resp-win-ms c)
-                   (quicconn-path-resp-cnt c) (quicconn-h3-state c) (quicconn-pending-tx c)
-                   (quicconn-last-err c) (quicconn-initial-keys-dropped c)
-                   (quicconn-tls-pol c) (quicconn-tls-facts c)))
+    (cond
+      ((fx= space (qa/QUIC-SPACE-INITIAL)) (quicconn-with-init-sp c sp))
+      ((fx= space (qa/QUIC-SPACE-HANDSHAKE)) (quicconn-with-hs-sp c sp))
+      (t (quicconn-with-app-sp c sp))))
 
   ;; Replace key-update window and crypto context on conn.
   (def- conn-set-ku ((c QuicConn) (ku QuicKuWindow) (cr QuicCryptoCtx)) -> QuicConn
-    (make-quicconn (quicconn-state c) (quicconn-ids c) (quicconn-server-initial-seen c)
-                   (quicconn-server-pkt-seen c) (quicconn-verified-id-fin c) (quicconn-hs-confirmed c)
-                   (quicconn-close-sent c) (quicconn-pre-ver-init-sent c) (quicconn-pre-ver-hs-sent c)
-                   (quicconn-init-sp c) (quicconn-hs-sp c) (quicconn-app-sp c) ku (quicconn-flow c)
-                   (quicconn-streams c) (quicconn-cids c) (quicconn-cc c) cr
-                   (quicconn-path-resp-win-ms c) (quicconn-path-resp-cnt c) (quicconn-h3-state c)
-                   (quicconn-pending-tx c) (quicconn-last-err c) (quicconn-initial-keys-dropped c)
-                   (quicconn-tls-pol c) (quicconn-tls-facts c)))
+    (quicconn-with-crypto (quicconn-with-ku c ku) cr))
 
   ;; Replace flow state and stream map on conn.
   (def- conn-set-flow ((c QuicConn) (fl QuicFlowState) (sm (map i64 QuicStreamState))) -> QuicConn
-    (make-quicconn (quicconn-state c) (quicconn-ids c) (quicconn-server-initial-seen c)
-                   (quicconn-server-pkt-seen c) (quicconn-verified-id-fin c) (quicconn-hs-confirmed c)
-                   (quicconn-close-sent c) (quicconn-pre-ver-init-sent c) (quicconn-pre-ver-hs-sent c)
-                   (quicconn-init-sp c) (quicconn-hs-sp c) (quicconn-app-sp c) (quicconn-ku c) fl sm
-                   (quicconn-cids c) (quicconn-cc c) (quicconn-crypto c)
-                   (quicconn-path-resp-win-ms c) (quicconn-path-resp-cnt c) (quicconn-h3-state c)
-                   (quicconn-pending-tx c) (quicconn-last-err c) (quicconn-initial-keys-dropped c)
-                   (quicconn-tls-pol c) (quicconn-tls-facts c)))
+    (quicconn-with-streams (quicconn-with-flow c fl) sm))
 
   ;; Replace pre-verified byte counters, congestion-control state, and pending TX list on conn.
   (def- conn-set-tx ((c QuicConn) (pre-init i64) (pre-hs i64) (cc QuicCcState)
                      (ptx (list str))) -> QuicConn
-    (make-quicconn (quicconn-state c) (quicconn-ids c) (quicconn-server-initial-seen c)
-                   (quicconn-server-pkt-seen c) (quicconn-verified-id-fin c) (quicconn-hs-confirmed c)
-                   (quicconn-close-sent c) pre-init pre-hs (quicconn-init-sp c) (quicconn-hs-sp c)
-                   (quicconn-app-sp c) (quicconn-ku c) (quicconn-flow c) (quicconn-streams c)
-                   (quicconn-cids c) cc (quicconn-crypto c) (quicconn-path-resp-win-ms c)
-                   (quicconn-path-resp-cnt c) (quicconn-h3-state c) ptx (quicconn-last-err c)
-                   (quicconn-initial-keys-dropped c) (quicconn-tls-pol c) (quicconn-tls-facts c)))
+    (quicconn-with-pending-tx
+      (quicconn-with-cc
+        (quicconn-with-pre-ver-hs-sent (quicconn-with-pre-ver-init-sent c pre-init) pre-hs) cc) ptx))
 
   ;; Replace peer CID list on conn.
   (def- conn-set-cids ((c QuicConn) (cids (list QuicCidEntry))) -> QuicConn
-    (make-quicconn (quicconn-state c) (quicconn-ids c) (quicconn-server-initial-seen c)
-                   (quicconn-server-pkt-seen c) (quicconn-verified-id-fin c) (quicconn-hs-confirmed c)
-                   (quicconn-close-sent c) (quicconn-pre-ver-init-sent c) (quicconn-pre-ver-hs-sent c)
-                   (quicconn-init-sp c) (quicconn-hs-sp c) (quicconn-app-sp c) (quicconn-ku c)
-                   (quicconn-flow c) (quicconn-streams c) cids (quicconn-cc c) (quicconn-crypto c)
-                   (quicconn-path-resp-win-ms c) (quicconn-path-resp-cnt c) (quicconn-h3-state c)
-                   (quicconn-pending-tx c) (quicconn-last-err c) (quicconn-initial-keys-dropped c)
-                   (quicconn-tls-pol c) (quicconn-tls-facts c)))
+    (quicconn-with-cids c cids))
 
   ;; Update server-seen flags, ids, and initial-keys-dropped on conn.
   (def- conn-set-seen ((c QuicConn) (ids QuicIds) (si-seen bool) (sp-seen bool)
                        (init-drop bool)) -> QuicConn
-    (make-quicconn (quicconn-state c) ids si-seen sp-seen (quicconn-verified-id-fin c)
-                   (quicconn-hs-confirmed c) (quicconn-close-sent c)
-                   (quicconn-pre-ver-init-sent c) (quicconn-pre-ver-hs-sent c)
-                   (quicconn-init-sp c) (quicconn-hs-sp c) (quicconn-app-sp c)
-                   (quicconn-ku c) (quicconn-flow c) (quicconn-streams c) (quicconn-cids c)
-                   (quicconn-cc c) (quicconn-crypto c) (quicconn-path-resp-win-ms c)
-                   (quicconn-path-resp-cnt c) (quicconn-h3-state c) (quicconn-pending-tx c)
-                   (quicconn-last-err c) init-drop (quicconn-tls-pol c) (quicconn-tls-facts c)))
+    (quicconn-with-initial-keys-dropped
+      (quicconn-with-server-pkt-seen
+        (quicconn-with-server-initial-seen (quicconn-with-ids c ids) si-seen) sp-seen) init-drop))
 
   ;; Attach per-connection certified TLS policy (SNI, pins, kex-policy) onto QuicConn.
   (def os-net-quic-conn-with-tls-policy ((c QuicConn) (pol QuicTlsPolicy)) -> QuicConn
-    (make-quicconn (quicconn-state c) (quicconn-ids c) (quicconn-server-initial-seen c)
-                   (quicconn-server-pkt-seen c) (quicconn-verified-id-fin c) (quicconn-hs-confirmed c)
-                   (quicconn-close-sent c) (quicconn-pre-ver-init-sent c) (quicconn-pre-ver-hs-sent c)
-                   (quicconn-init-sp c) (quicconn-hs-sp c) (quicconn-app-sp c) (quicconn-ku c)
-                   (quicconn-flow c) (quicconn-streams c) (quicconn-cids c) (quicconn-cc c)
-                   (quicconn-crypto c) (quicconn-path-resp-win-ms c) (quicconn-path-resp-cnt c)
-                   (quicconn-h3-state c) (quicconn-pending-tx c) (quicconn-last-err c)
-                   (quicconn-initial-keys-dropped c) pol (quicconn-tls-facts c)))
+    (quicconn-with-tls-pol c pol))
 
   ;; Create a fresh QUIC v1 client connection in QUIC-STATE-INIT; fails closed on unsupported suite.
   (def os-net-quic-conn-new ((peer-ip str) (peer-port i64) (sni str) (orig-dcid str)
@@ -742,7 +684,8 @@
          (make-quicspacestate pn 1 0 (quicspacestate-next-tx-pn sp)
                               (quicspacestate-crypto-rx-bytes sp)
                               (quicspacestate-crypto-tx-buf sp) ae
-                              (quicspacestate-largest-acked-tx sp)))
+                              (quicspacestate-largest-acked-tx sp)
+                              (quicspacestate-crypto-ooo sp)))
         ((fx> pn lpn)
          (let* ((sh (fx- pn lpn))
                 (nlo (if (fx>= sh 32) 1 (fxand (fxor (fxshl lo sh) 1) 4294967295)))
@@ -754,7 +697,8 @@
            (make-quicspacestate pn nlo nhi (quicspacestate-next-tx-pn sp)
                                 (quicspacestate-crypto-rx-bytes sp)
                                 (quicspacestate-crypto-tx-buf sp) ae
-                                (quicspacestate-largest-acked-tx sp))))
+                                (quicspacestate-largest-acked-tx sp)
+                                (quicspacestate-crypto-ooo sp))))
         (t
          (let* ((d (fx- lpn pn))
                 (nlo (if (fx< d 32) (fxor lo (fxshl 1 d)) lo))
@@ -762,7 +706,8 @@
            (make-quicspacestate lpn nlo nhi (quicspacestate-next-tx-pn sp)
                                 (quicspacestate-crypto-rx-bytes sp)
                                 (quicspacestate-crypto-tx-buf sp) ae
-                                (quicspacestate-largest-acked-tx sp)))))))
+                                (quicspacestate-largest-acked-tx sp)
+                                (quicspacestate-crypto-ooo sp)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Stateless Reset, Retry, Version Negotiation & TLS Step (Q5, Q7)
@@ -841,21 +786,14 @@
                                       (quicids-orig-dcid ids) retry-scid (quicids-client-scid ids)
                                       (quicids-server-init-scid ids) retry-scid retry-token 1))
                   (isp0 (quicconn-init-sp c))
-                  (isp2 (make-quicspacestate (quicspacestate-largest-rx-pn isp0)
-                                             (quicspacestate-win-lo isp0) (quicspacestate-win-hi isp0)
-                                             (quicspacestate-next-tx-pn isp0) 0 ""
-                                             (quicspacestate-ack-eliciting-rx isp0)
-                                             (quicspacestate-largest-acked-tx isp0))))
-             (res/Ok (make-quicconn (quicconn-state c) ids2 nil t (quicconn-verified-id-fin c)
-                                    (quicconn-hs-confirmed c) (quicconn-close-sent c)
-                                    (quicconn-pre-ver-init-sent c) (quicconn-pre-ver-hs-sent c)
-                                    isp2 (quicconn-hs-sp c) (quicconn-app-sp c)
-                                    (quicconn-ku c) (quicconn-flow c) (quicconn-streams c)
-                                    (quicconn-cids c) (quicconn-cc c) cr2
-                                    (quicconn-path-resp-win-ms c) (quicconn-path-resp-cnt c)
-                                    (quicconn-h3-state c) (quicconn-pending-tx c)
-                                    (quicconn-last-err c) (quicconn-initial-keys-dropped c)
-                                    (quicconn-tls-pol c) (quicconn-tls-facts c)))))))))
+                  (isp2 (quicspacestate-with-crypto-ooo
+                          (quicspacestate-with-crypto-tx-buf
+                            (quicspacestate-with-crypto-rx-bytes isp0 0) "") nil)))
+             (res/Ok (quicconn-with-crypto
+                       (quicconn-with-init-sp
+                         (quicconn-with-server-pkt-seen
+                           (quicconn-with-server-initial-seen
+                             (quicconn-with-ids c ids2) nil) t) isp2) cr2))))))))
 
   ;; True iff QUIC v1 (0x00000001) appears in the supported-versions list.
   (def- list-has-v1-p ((vs (list i64))) -> bool
@@ -878,12 +816,7 @@
   ;; Append outgoing CRYPTO bytes to a packet space's crypto-tx-buf if non-empty.
   (def- space-append-crypto ((sp QuicSpaceState) (data str)) -> QuicSpaceState
     (if (fx= (len data) 0) sp
-      (make-quicspacestate (quicspacestate-largest-rx-pn sp) (quicspacestate-win-lo sp)
-                           (quicspacestate-win-hi sp) (quicspacestate-next-tx-pn sp)
-                           (quicspacestate-crypto-rx-bytes sp)
-                           (cat (quicspacestate-crypto-tx-buf sp) data)
-                           (quicspacestate-ack-eliciting-rx sp)
-                           (quicspacestate-largest-acked-tx sp))))
+      (quicspacestate-with-crypto-tx-buf sp (cat (quicspacestate-crypto-tx-buf sp) data))))
 
   ;; Apply verified QuicTlsStep output: checks RFC 9000 Section 7.3 CID bindings, ALPN "h3",
   ;; monotonic peer flow/stream limits, and lifts pre-verified TX cap ONLY on verified-id-fin.
@@ -1027,7 +960,8 @@
                (res/Err (abi/net-err-proto))
                (res/Ok (conn-set-cids c cids2)))))))))
 
-  ;; Apply one decoded STREAM frame with stream admission, offset reassembly, and delta flow accounting.
+  ;; Apply one decoded STREAM frame with stream admission, bounded out-of-order reassembly (S2),
+  ;; highest-offset flow-control accounting, and exact RFC 9000 final-size validation.
   (def- apply-stream-frame ((c QuicConn) (sid i64) (off i64) (fin bool)
                             (data str)) -> (res/Result QuicConn str)
     (let* ((fl (quicconn-flow c))
@@ -1035,8 +969,7 @@
            (stype (fxand sid 3))
            (existed (has sm sid))
            (is-server-uni (fx= stype 3))
-           (dlen (len data))
-           (end-off (fx+ off dlen)))
+           (dlen (len data)))
       (cond
         ((or (fx< sid 0) (fx< off 0)) (res/Err (abi/net-err-proto)))
         ;; Reject server-initiated bidi (1), client-initiated uni (2), and unopened client bidi (0).
@@ -1054,59 +987,63 @@
              (res/Err (abi/net-err-proto))
              (let* ((st0 (if existed (get sm sid)
                            (make-quicstreamstate sid 0 65536 0 (qa/QUIC-LOCAL-STREAM-MAX-DATA)
-                                                 nil 0 nil nil "")))
-                    (prev-recvd (quicstreamstate-rx-recvd st0))
-                    (hf-in (if (quicstreamstate-has-final st0) 1 0))
-                    (fin-ok
-                      (cond
-                        (fin
-                         (qa/os-net-quic-final-size-ok hf-in (quicstreamstate-final-size st0)
-                                                       end-off (if (fx> end-off prev-recvd) end-off prev-recvd)))
-                        ((quicstreamstate-has-final st0)
-                         (fx<= end-off (quicstreamstate-final-size st0)))
-                        (t t))))
-               (cond
-                 ((or (fx> end-off (quicstreamstate-local-max-data st0)) (not fin-ok))
-                  (res/Err (abi/net-err-proto)))
-                 ;; Drop out-of-order gap cleanly without corrupting rx-buf.
-                 ((fx> off prev-recvd) (res/Ok c))
-                 (t
-                  (let* ((skip (fx- prev-recvd off))
-                         (new-bytes (if (fx> end-off prev-recvd)
-                                      (if (fx= skip 0) data (sub data skip dlen))
-                                      ""))
-                         (nrx (if (fx> end-off prev-recvd) end-off prev-recvd))
-                         (delta (fx- nrx prev-recvd))
-                         (new-conn-rx (fx+ (quicflowstate-conn-rx-recvd fl) delta)))
-                    (if (not (qa/os-net-quic-flow-ok (quicflowstate-conn-tx-sent fl)
-                                                     (quicflowstate-peer-max-data fl)
-                                                     new-conn-rx (quicflowstate-local-max-data fl)))
-                      (res/Err (abi/net-err-proto))
-                      (let* ((nbuf (if (fx= (len new-bytes) 0)
-                                     (quicstreamstate-rx-buf st0)
-                                     (cat (quicstreamstate-rx-buf st0) new-bytes)))
-                             (st1 (make-quicstreamstate sid (quicstreamstate-tx-sent st0)
-                                                        (quicstreamstate-peer-max-data st0) nrx
-                                                        (quicstreamstate-local-max-data st0)
-                                                        (or (quicstreamstate-has-final st0) fin)
-                                                        (if fin end-off (quicstreamstate-final-size st0))
-                                                        (quicstreamstate-fin-sent st0)
-                                                        (quicstreamstate-reset st0) nbuf))
-                             (ncrit (if (and (not existed) is-server-uni (fx= is-crit 1))
-                                      (fx+ (quicflowstate-crit-uni-cnt fl) 1)
-                                      (quicflowstate-crit-uni-cnt fl)))
-                             (nunk (if (and (not existed) is-server-uni (fx= is-crit 0))
-                                     (fx+ (quicflowstate-unknown-uni-cnt fl) 1)
-                                     (quicflowstate-unknown-uni-cnt fl)))
-                             (fl2 (make-quicflowstate (quicflowstate-conn-tx-sent fl)
-                                                      (quicflowstate-peer-max-data fl) new-conn-rx
-                                                      (quicflowstate-local-max-data fl)
-                                                      (quicflowstate-peer-max-bidi fl)
-                                                      (quicflowstate-peer-max-uni fl)
-                                                      (quicflowstate-cum-bidi-opened fl)
-                                                      (quicflowstate-active-bidi fl) ncrit nunk
-                                                      (quicflowstate-max-conns fl))))
-                        (res/Ok (conn-set-flow c fl2 (put sm sid st1)))))))))))))))
+                                                 nil 0 nil nil "" 0 nil)))
+                    (max-d (quicstreamstate-local-max-data st0)))
+               (if (or (fx> off max-d) (fx> dlen (fx- max-d off)))
+                 (res/Err (abi/net-err-proto))
+                 (let* ((end-off (fx+ off dlen))
+                        (prev-recvd (quicstreamstate-rx-recvd st0))
+                        (prev-hi (quicstreamstate-highest-rx-off st0))
+                        (hf-in (if (quicstreamstate-has-final st0) 1 0))
+                        (max-seen (if (fx> end-off prev-hi) end-off prev-hi))
+                        (fin-ok
+                          (cond
+                            (fin
+                             (qa/os-net-quic-final-size-ok hf-in (quicstreamstate-final-size st0)
+                                                           end-off max-seen))
+                            ((quicstreamstate-has-final st0)
+                             (fx<= end-off (quicstreamstate-final-size st0)))
+                            (t t))))
+                   (cond
+                     ((not fin-ok) (res/Err (abi/net-err-proto)))
+                     ((quicstreamstate-reset st0) (res/Ok c))
+                     (t
+                      (match (reasm/os-net-quic-reasm-step
+                               prev-recvd prev-hi (quicstreamstate-rx-ooo st0)
+                               off data max-d)
+                        ((res/Err _e) (res/Err (abi/net-err-proto)))
+                        ((res/Ok step)
+                         (let* ((new-hi (reasm/quicreasmstep-highest-off step))
+                                (delta (fx- new-hi prev-hi))
+                                (new-conn-rx (fx+ (quicflowstate-conn-rx-recvd fl) delta)))
+                           (if (not (qa/os-net-quic-flow-ok (quicflowstate-conn-tx-sent fl)
+                                                            (quicflowstate-peer-max-data fl)
+                                                            new-conn-rx (quicflowstate-local-max-data fl)))
+                             (res/Err (abi/net-err-proto))
+                             (let* ((fresh (reasm/quicreasmstep-fresh step))
+                                    (nbuf (if (fx= (len fresh) 0)
+                                            (quicstreamstate-rx-buf st0)
+                                            (cat (quicstreamstate-rx-buf st0) fresh)))
+                                    (st1 (make-quicstreamstate
+                                           sid (quicstreamstate-tx-sent st0)
+                                           (quicstreamstate-peer-max-data st0)
+                                           (reasm/quicreasmstep-next-off step)
+                                           max-d
+                                           (or (quicstreamstate-has-final st0) fin)
+                                           (if fin end-off (quicstreamstate-final-size st0))
+                                           (quicstreamstate-fin-sent st0)
+                                           (quicstreamstate-reset st0) nbuf
+                                           new-hi (reasm/quicreasmstep-ooo step)))
+                                    (ncrit (if (and (not existed) is-server-uni (fx= is-crit 1))
+                                             (fx+ (quicflowstate-crit-uni-cnt fl) 1)
+                                             (quicflowstate-crit-uni-cnt fl)))
+                                    (nunk (if (and (not existed) is-server-uni (fx= is-crit 0))
+                                            (fx+ (quicflowstate-unknown-uni-cnt fl) 1)
+                                            (quicflowstate-unknown-uni-cnt fl)))
+                                    (fl2 (quicflowstate-with-unknown-uni-cnt
+                                           (quicflowstate-with-crit-uni-cnt
+                                             (quicflowstate-with-conn-rx-recvd fl new-conn-rx) ncrit) nunk)))
+                               (res/Ok (conn-set-flow c fl2 (put sm sid st1)))))))))))))))))))
 
   ;; Enforce RFC 9000 Section 12.4 frame-per-space allowlist (Initial/Handshake permit only
   ;; PADDING, PING, ACK, CRYPTO, and transport CONNECTION_CLOSE 0x1c).
@@ -1154,20 +1091,13 @@
         (match (os-net-quic-encode-frame (QFrmPathResponse d8))
           ((res/Err e) (res/Err e))
           ((res/Ok rb)
-           (res/Ok (make-quicconn (quicconn-state c) (quicconn-ids c)
-                                  (quicconn-server-initial-seen c) (quicconn-server-pkt-seen c)
-                                  (quicconn-verified-id-fin c) (quicconn-hs-confirmed c)
-                                  (quicconn-close-sent c) (quicconn-pre-ver-init-sent c)
-                                  (quicconn-pre-ver-hs-sent c) (quicconn-init-sp c)
-                                  (quicconn-hs-sp c) (quicconn-app-sp c) (quicconn-ku c)
-                                  (quicconn-flow c) (quicconn-streams c) (quicconn-cids c)
-                                  (quicconn-cc c) (quicconn-crypto c) win (fx+ cnt 1)
-                                  (quicconn-h3-state c) (cons rb (quicconn-pending-tx c))
-                                  (quicconn-last-err c) (quicconn-initial-keys-dropped c)
-                                  (quicconn-tls-pol c) (quicconn-tls-facts c))))))))
+           (res/Ok (quicconn-with-pending-tx
+                     (quicconn-with-path-resp-cnt
+                       (quicconn-with-path-resp-win-ms c win) (fx+ cnt 1))
+                     (cons rb (quicconn-pending-tx c)))))))))
 
-  ;; Apply RESET_STREAM enforcing RFC 9000 Section 19.4 stream-type rules, final-size consistency, and
-  ;; RFC 9000 Section 4.5 connection-level flow-control delta charging.
+  ;; Apply RESET_STREAM enforcing RFC 9000 Section 19.4 stream-type & server-uni admission rules,
+  ;; final-size consistency, idempotent reset-stream tracking (S4), and single flow-control charging.
   (def- apply-reset-stream-frame ((c QuicConn) (sid i64) (fsz i64)) -> (res/Result QuicConn str)
     (let* ((fl (quicconn-flow c))
            (sm (quicconn-streams c))
@@ -1178,81 +1108,74 @@
         ((or (fx= stype 1) (fx= stype 2))
          (res/Err (abi/net-err-proto)))
         ((not (has sm sid))
-         (if (fx= stype 0)
+         (if (or (fx= stype 0) (fx>= (len (map-keys sm)) 15))
            (res/Err (abi/net-err-proto))
-           (let ((nc-rx (fx+ (quicflowstate-conn-rx-recvd fl) fsz)))
-             (if (not (qa/os-net-quic-flow-ok (quicflowstate-conn-tx-sent fl)
-                                              (quicflowstate-peer-max-data fl)
-                                              nc-rx (quicflowstate-local-max-data fl)))
+           (let ((is-crit (if (fx< (quicflowstate-crit-uni-cnt fl) (qa/QUIC-MAX-CRIT-UNI-STREAMS)) 1 0)))
+             (if (not (qa/os-net-quic-uni-admit-ok is-crit (quicflowstate-crit-uni-cnt fl)
+                                                   (quicflowstate-unknown-uni-cnt fl)))
                (res/Err (abi/net-err-proto))
-               (let ((fl2 (make-quicflowstate (quicflowstate-conn-tx-sent fl)
-                                              (quicflowstate-peer-max-data fl) nc-rx
-                                              (quicflowstate-local-max-data fl)
-                                              (quicflowstate-peer-max-bidi fl)
-                                              (quicflowstate-peer-max-uni fl)
-                                              (quicflowstate-cum-bidi-opened fl)
-                                              (quicflowstate-active-bidi fl)
-                                              (quicflowstate-crit-uni-cnt fl)
-                                              (quicflowstate-unknown-uni-cnt fl)
-                                              (quicflowstate-max-conns fl))))
-                 (res/Ok (conn-set-flow c fl2 sm)))))))
+               (let ((nc-rx (fx+ (quicflowstate-conn-rx-recvd fl) fsz)))
+                 (if (not (qa/os-net-quic-flow-ok (quicflowstate-conn-tx-sent fl)
+                                                  (quicflowstate-peer-max-data fl)
+                                                  nc-rx (quicflowstate-local-max-data fl)))
+                   (res/Err (abi/net-err-proto))
+                   (let* ((st1 (make-quicstreamstate sid 0 65536 fsz (qa/QUIC-LOCAL-STREAM-MAX-DATA)
+                                                     t fsz nil t "" fsz nil))
+                          (ncrit (if (fx= is-crit 1) (fx+ (quicflowstate-crit-uni-cnt fl) 1)
+                                   (quicflowstate-crit-uni-cnt fl)))
+                          (nunk (if (fx= is-crit 0) (fx+ (quicflowstate-unknown-uni-cnt fl) 1)
+                                  (quicflowstate-unknown-uni-cnt fl)))
+                          (fl2 (quicflowstate-with-unknown-uni-cnt
+                                 (quicflowstate-with-crit-uni-cnt
+                                   (quicflowstate-with-conn-rx-recvd fl nc-rx) ncrit) nunk)))
+                     (res/Ok (conn-set-flow c fl2 (put sm sid st1))))))))))
         (t
          (let* ((st0 (get sm sid))
-                (prev-rx (quicstreamstate-rx-recvd st0))
+                (prev-hi (quicstreamstate-highest-rx-off st0))
                 (hf (if (quicstreamstate-has-final st0) 1 0)))
-           (if (not (qa/os-net-quic-final-size-ok hf (quicstreamstate-final-size st0) fsz prev-rx))
+           (if (not (qa/os-net-quic-final-size-ok hf (quicstreamstate-final-size st0) fsz prev-hi))
              (res/Err (abi/net-err-proto))
-             (let* ((delta (if (fx> fsz prev-rx) (fx- fsz prev-rx) 0))
+             (let* ((delta (if (fx> fsz prev-hi) (fx- fsz prev-hi) 0))
                     (nc-rx (fx+ (quicflowstate-conn-rx-recvd fl) delta)))
                (if (not (qa/os-net-quic-flow-ok (quicflowstate-conn-tx-sent fl)
                                                 (quicflowstate-peer-max-data fl)
                                                 nc-rx (quicflowstate-local-max-data fl)))
                  (res/Err (abi/net-err-proto))
-                 (let* ((nrx (if (fx> fsz prev-rx) fsz prev-rx))
+                 (let* ((nhi (if (fx> fsz prev-hi) fsz prev-hi))
                         (st1 (make-quicstreamstate sid (quicstreamstate-tx-sent st0)
-                                                   (quicstreamstate-peer-max-data st0) nrx
+                                                   (quicstreamstate-peer-max-data st0)
+                                                   (quicstreamstate-rx-recvd st0)
                                                    (quicstreamstate-local-max-data st0) t fsz
                                                    (quicstreamstate-fin-sent st0) t
-                                                   (quicstreamstate-rx-buf st0)))
-                        (fl2 (make-quicflowstate (quicflowstate-conn-tx-sent fl)
-                                                 (quicflowstate-peer-max-data fl) nc-rx
-                                                 (quicflowstate-local-max-data fl)
-                                                 (quicflowstate-peer-max-bidi fl)
-                                                 (quicflowstate-peer-max-uni fl)
-                                                 (quicflowstate-cum-bidi-opened fl)
-                                                 (quicflowstate-active-bidi fl)
-                                                 (quicflowstate-crit-uni-cnt fl)
-                                                 (quicflowstate-unknown-uni-cnt fl)
-                                                 (quicflowstate-max-conns fl))))
+                                                   (quicstreamstate-rx-buf st0) nhi nil))
+                        (fl2 (quicflowstate-with-conn-rx-recvd fl nc-rx)))
                    (res/Ok (conn-set-flow c fl2 (put sm sid st1))))))))))))
 
-  ;; Apply CRYPTO frame enforcing offset + cap bounds (RFC 9000 Section 19.6), deduplicating retransmissions
-  ;; and dropping out-of-order gaps cleanly without re-feeding duplicate bytes into tls-step.
+  ;; Apply CRYPTO frame enforcing offset + cap bounds (RFC 9000 Section 19.6) with bounded sorted
+  ;; out-of-order reassembly (S3), feeding contiguous prefixes into tls-step as gaps fill.
   (def- apply-crypto-frame ((c QuicConn) (port QuicCryptoPort) (sp-id i64)
                             (off i64) (data str)) -> (res/Result QuicConn str)
     (let* ((sp (cond ((fx= sp-id (qa/QUIC-SPACE-INITIAL)) (quicconn-init-sp c))
                      ((fx= sp-id (qa/QUIC-SPACE-HANDSHAKE)) (quicconn-hs-sp c))
                      (t (quicconn-app-sp c))))
-           (prev (quicspacestate-crypto-rx-bytes sp))
-           (dlen (len data))
-           (end-off (fx+ off dlen)))
-      (cond
-        ((or (fx< off 0) (fx> end-off (QUIC-CRYPTO-SPACE-CAP))) (res/Err (abi/net-err-proto)))
-        ((fx<= end-off prev) (res/Ok c))
-        ((fx> off prev) (res/Ok c))
-        (t
-         (let* ((skip (fx- prev off))
-                (fresh (if (fx= skip 0) data (sub data skip dlen)))
-                (sp2 (make-quicspacestate (quicspacestate-largest-rx-pn sp)
-                                          (quicspacestate-win-lo sp) (quicspacestate-win-hi sp)
-                                          (quicspacestate-next-tx-pn sp) end-off
-                                          (quicspacestate-crypto-tx-buf sp) t
-                                          (quicspacestate-largest-acked-tx sp)))
+           (prev (quicspacestate-crypto-rx-bytes sp)))
+      (match (reasm/os-net-quic-reasm-step
+               prev prev (quicspacestate-crypto-ooo sp) off data (QUIC-CRYPTO-SPACE-CAP))
+        ((res/Err _e) (res/Err (abi/net-err-proto)))
+        ((res/Ok step)
+         (let* ((fresh (reasm/quicreasmstep-fresh step))
+                (sp2 (quicspacestate-with-crypto-ooo
+                       (quicspacestate-with-ack-eliciting-rx
+                         (quicspacestate-with-crypto-rx-bytes
+                           sp (reasm/quicreasmstep-next-off step)) t)
+                       (reasm/quicreasmstep-ooo step)))
                 (c1 (conn-set-space c sp-id sp2)))
-           (match ((quiccryptoport-tls-step port) (quicconn-crypto c1) sp-id fresh
-                                                  (quicconn-tls-pol c1))
-             ((res/Err e) (res/Err e))
-             ((res/Ok pr) (os-net-quic-apply-tls-step c1 (car pr) (cdr pr)))))))))
+           (if (fx= (len fresh) 0)
+             (res/Ok c1)
+             (match ((quiccryptoport-tls-step port) (quicconn-crypto c1) sp-id fresh
+                                                    (quicconn-tls-pol c1))
+               ((res/Err e) (res/Err e))
+               ((res/Ok pr) (os-net-quic-apply-tls-step c1 (car pr) (cdr pr))))))))))
 
   ;; Apply one decoded QUIC frame in packet space sp-id at now-ms (enforces RFC 9000 §12.4).
   (def os-net-quic-apply-frame ((c QuicConn) (port QuicCryptoPort) (sp-id i64)
@@ -1272,32 +1195,15 @@
          (let ((fl (quicconn-flow c)))
            (if (not (qa/os-net-quic-flow-mono-ok (quicflowstate-peer-max-data fl) md (qa/QUIC-MAX-PN)))
              (res/Ok c)
-             (let ((fl2 (make-quicflowstate (quicflowstate-conn-tx-sent fl) md
-                                            (quicflowstate-conn-rx-recvd fl)
-                                            (quicflowstate-local-max-data fl)
-                                            (quicflowstate-peer-max-bidi fl)
-                                            (quicflowstate-peer-max-uni fl)
-                                            (quicflowstate-cum-bidi-opened fl)
-                                            (quicflowstate-active-bidi fl)
-                                            (quicflowstate-crit-uni-cnt fl)
-                                            (quicflowstate-unknown-uni-cnt fl)
-                                            (quicflowstate-max-conns fl))))
-               (res/Ok (conn-set-flow c fl2 (quicconn-streams c)))))))
+             (res/Ok (conn-set-flow c (quicflowstate-with-peer-max-data fl md) (quicconn-streams c))))))
         ((QFrmMaxStreamData sid md)
          (let ((sm (quicconn-streams c)))
            (if (not (has sm sid)) (res/Ok c)
              (let ((st0 (get sm sid)))
                (if (not (qa/os-net-quic-flow-mono-ok (quicstreamstate-peer-max-data st0) md (qa/QUIC-MAX-PN)))
                  (res/Ok c)
-                 (let ((st1 (make-quicstreamstate sid (quicstreamstate-tx-sent st0) md
-                                                  (quicstreamstate-rx-recvd st0)
-                                                  (quicstreamstate-local-max-data st0)
-                                                  (quicstreamstate-has-final st0)
-                                                  (quicstreamstate-final-size st0)
-                                                  (quicstreamstate-fin-sent st0)
-                                                  (quicstreamstate-reset st0)
-                                                  (quicstreamstate-rx-buf st0))))
-                   (res/Ok (conn-set-flow c (quicconn-flow c) (put sm sid st1)))))))))
+                 (res/Ok (conn-set-flow c (quicconn-flow c)
+                                        (put sm sid (quicstreamstate-with-peer-max-data st0 md)))))))))
         ((QFrmMaxStreams bidi ms)
          (let* ((fl (quicconn-flow c))
                 (prev (if bidi (quicflowstate-peer-max-bidi fl) (quicflowstate-peer-max-uni fl)))
@@ -1594,20 +1500,11 @@
 
   ;; Advance space next-tx-pn by 1 after sealing one packet.
   (def- space-bump-tx-pn ((sp QuicSpaceState)) -> QuicSpaceState
-    (make-quicspacestate (quicspacestate-largest-rx-pn sp) (quicspacestate-win-lo sp)
-                         (quicspacestate-win-hi sp) (fx+ (quicspacestate-next-tx-pn sp) 1)
-                         (quicspacestate-crypto-rx-bytes sp) (quicspacestate-crypto-tx-buf sp)
-                         (quicspacestate-ack-eliciting-rx sp) (quicspacestate-largest-acked-tx sp)))
+    (quicspacestate-with-next-tx-pn sp (fx+ (quicspacestate-next-tx-pn sp) 1)))
 
   ;; Increment pkts-sealed-cur on QuicKuWindow after sealing a 1-RTT packet.
   (def- ku-bump-sealed ((ku QuicKuWindow)) -> QuicKuWindow
-    (make-quickuwindow (quickuwindow-prev-epoch-max-pn ku) (quickuwindow-cur-epoch-min-pn ku)
-                       (quickuwindow-cur-epoch-max-pn ku) (quickuwindow-trigger-pn ku)
-                       (quickuwindow-prev-key-start-ms ku) (quickuwindow-prev-pkts-used ku)
-                       (quickuwindow-cur-tx-phase-acked ku)
-                       (fx+ (quickuwindow-pkts-sealed-cur ku) 1)
-                       (quickuwindow-conn-aead-fail-count ku) (quickuwindow-consec-aead-fail ku)
-                       (quickuwindow-tx-epoch-first-pn ku)))
+    (quickuwindow-with-pkts-sealed-cur ku (fx+ (quickuwindow-pkts-sealed-cur ku) 1)))
 
   ;; Build a padded >= 1,200 B Client Initial UDP datagram, seal via seal-initial, and debit exact bytes.
   (def os-net-quic-emit-initial ((c QuicConn) (port QuicCryptoPort) (auth QuicAuthCtx)
@@ -1647,21 +1544,10 @@
                                         (quicconn-pre-ver-hs-sent c2) cc1 (quicconn-pending-tx c2))))
                   (res/Ok (cons c3 pkt)))))))))))
 
-  ;; Compute clamped RFC 9002 PTO timeout in milliseconds from srtt/rttvar (1 <= pto <= 60,000 ms).
-  (def- compute-pto-from-rtt ((srtt i64) (rvar i64) (probes i64)) -> i64
-    (let* ((cap (qa/QUIC-PTO-MAX-MS))
-           (s (cond ((fx< srtt 0) 0) ((fx> srtt cap) cap) (t srtt)))
-           (rv (cond ((fx< rvar 0) 0) ((fx> rvar cap) cap) (t rvar)))
-           (var4 (fx* 4 rv))
-           (base0 (fx+ s (fx+ (if (fx> var4 1) var4 1) 25)))
-           (base (if (fx> base0 cap) cap base0))
-           (sh (cond ((fx< probes 0) 0) ((fx> probes 6) 6) (t probes)))
-           (raw (fxshl base sh)))
-      (cond ((fx< raw 1) 1) ((fx> raw cap) cap) (t raw))))
-
   ;; Compute clamped RFC 9002 PTO timeout in milliseconds (1 <= pto <= 60,000 ms).
   (def- compute-pto-ms ((cc QuicCcState) (probes i64)) -> i64
-    (compute-pto-from-rtt (quicccstate-srtt-ms cc) (quicccstate-rttvar-ms cc) probes))
+    (reasm/os-net-quic-compute-pto-from-rtt
+      (quicccstate-srtt-ms cc) (quicccstate-rttvar-ms cc) probes (qa/QUIC-PTO-MAX-MS)))
 
   ;; Handle RFC 9002 PTO expiry: emits 1 padded 1,200 B Initial CRYPTO probe, OR (anti-deadlock
   ;; RFC 9002 Section 6.2.4 when no Initial CRYPTO is outstanding) a single padded PING probe,
@@ -1740,7 +1626,9 @@
            (ssth (quicccstate-ssthresh cc0))
            (cwnd1 (if (fx< cwnd0 ssth) (fx+ cwnd0 ack-b)
                     (fx+ cwnd0 (fx/ (fx* 1200 ack-b) (if (fx> cwnd0 0) cwnd0 1200)))))
-           (cc1 (make-quicccstate cwnd1 ssth infl1 srtt1 rvar1 minr 0 (compute-pto-from-rtt srtt1 rvar1 0))))
+           (cc1 (make-quicccstate cwnd1 ssth infl1 srtt1 rvar1 minr 0
+                                  (reasm/os-net-quic-compute-pto-from-rtt
+                                    srtt1 rvar1 0 (qa/QUIC-PTO-MAX-MS)))))
       (conn-set-tx c (quicconn-pre-ver-init-sent c) (quicconn-pre-ver-hs-sent c)
                    cc1 (quicconn-pending-tx c))))
 
@@ -1839,12 +1727,9 @@
         (t
          (let* ((sid (fx* cum 4))
                 (st (make-quicstreamstate sid 0 65536 0 (qa/QUIC-LOCAL-STREAM-MAX-DATA)
-                                          nil 0 nil nil ""))
-                (fl2 (make-quicflowstate (quicflowstate-conn-tx-sent fl) (quicflowstate-peer-max-data fl)
-                                         (quicflowstate-conn-rx-recvd fl) (quicflowstate-local-max-data fl)
-                                         (quicflowstate-peer-max-bidi fl) (quicflowstate-peer-max-uni fl)
-                                         (fx+ cum 1) (fx+ act 1) (quicflowstate-crit-uni-cnt fl)
-                                         (quicflowstate-unknown-uni-cnt fl) (quicflowstate-max-conns fl))))
+                                          nil 0 nil nil "" 0 nil))
+                (fl2 (quicflowstate-with-active-bidi
+                       (quicflowstate-with-cum-bidi-opened fl (fx+ cum 1)) (fx+ act 1))))
            (res/Ok (cons (conn-set-flow c fl2 (put (quicconn-streams c) sid st)) sid)))))))
 
   ;; Send data (and optional FIN) on an open stream as a 1-RTT packet with Spin Bit == 0.
@@ -1879,23 +1764,9 @@
                       ((res/Err e) (res/Err e))
                       ((res/Ok pr)
                        (let* ((pkt (cat hdr (cdr pr)))
-                              (st1 (make-quicstreamstate sid ns-tx (quicstreamstate-peer-max-data st0)
-                                                         (quicstreamstate-rx-recvd st0)
-                                                         (quicstreamstate-local-max-data st0)
-                                                         (quicstreamstate-has-final st0)
-                                                         (quicstreamstate-final-size st0) fin
-                                                         (quicstreamstate-reset st0)
-                                                         (quicstreamstate-rx-buf st0)))
-                              (fl2 (make-quicflowstate nc-tx (quicflowstate-peer-max-data fl)
-                                                       (quicflowstate-conn-rx-recvd fl)
-                                                       (quicflowstate-local-max-data fl)
-                                                       (quicflowstate-peer-max-bidi fl)
-                                                       (quicflowstate-peer-max-uni fl)
-                                                       (quicflowstate-cum-bidi-opened fl)
-                                                       (quicflowstate-active-bidi fl)
-                                                       (quicflowstate-crit-uni-cnt fl)
-                                                       (quicflowstate-unknown-uni-cnt fl)
-                                                       (quicflowstate-max-conns fl)))
+                              (st1 (quicstreamstate-with-fin-sent
+                                     (quicstreamstate-with-tx-sent st0 ns-tx) fin))
+                              (fl2 (quicflowstate-with-conn-tx-sent fl nc-tx))
                               (c1 (conn-set-ku c (ku-bump-sealed (quicconn-ku c)) (car pr)))
                               (c2 (conn-set-space c1 (qa/QUIC-SPACE-1RTT) (space-bump-tx-pn asp))))
                          (res/Ok (cons (conn-set-flow c2 fl2 (put sm sid st1)) pkt)))))))))))))))
@@ -1906,14 +1777,7 @@
 
   ;; Replace optional H3ConnState attached to QuicConn.
   (def- conn-set-h3 ((c QuicConn) (hs (? h3/H3ConnState))) -> QuicConn
-    (make-quicconn (quicconn-state c) (quicconn-ids c) (quicconn-server-initial-seen c)
-                   (quicconn-server-pkt-seen c) (quicconn-verified-id-fin c) (quicconn-hs-confirmed c)
-                   (quicconn-close-sent c) (quicconn-pre-ver-init-sent c) (quicconn-pre-ver-hs-sent c)
-                   (quicconn-init-sp c) (quicconn-hs-sp c) (quicconn-app-sp c) (quicconn-ku c)
-                   (quicconn-flow c) (quicconn-streams c) (quicconn-cids c) (quicconn-cc c)
-                   (quicconn-crypto c) (quicconn-path-resp-win-ms c) (quicconn-path-resp-cnt c) hs
-                   (quicconn-pending-tx c) (quicconn-last-err c) (quicconn-initial-keys-dropped c)
-                   (quicconn-tls-pol c) (quicconn-tls-facts c)))
+    (quicconn-with-h3-state c hs))
 
   ;; Attach an os_net_h3 connection state to an established QUIC v1 connection and encode
   ;; the client HTTP/3 control stream preface (type 0x00 || static-only SETTINGS).
