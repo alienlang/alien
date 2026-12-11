@@ -1056,6 +1056,118 @@
                  (p/AM-ERR-OOM) "131073-node 200-deep tree charges admit-frames leaves and fails closed")
       0)))
 
+;; ---------------------------------------------------------------------------
+;; 12. Wave 28: pure-Alien AppRuntime intra-window LazyList scroll fast path
+;; ---------------------------------------------------------------------------
+
+;; Minimal 100-item unbound LazyList spec for testing pure-Alien intra-window scroll parity.
+(def- w28-init () -> i64 100)
+(def- w28-upd ((s i64) (ev cod/AmevRecord)) -> (res/Result (pair i64 (list ui/Effect)) i64)
+  (let ((_ ev)) (res/Ok (cons s nil))))
+(def- w28-view ((s i64)) -> ui/ViewTree
+  (ui/make-view-tree (res/Some (ui/v-lazy-list 1 (ui/style-with-size (ui/default-style) 3200 6400)
+                                               77 s 640 2 4 0 0 0))
+                     nil))
+(def- w28-row ((s i64) (lid i64) (idx i64)) -> (res/Result ui/VNode i64)
+  (let ((_1 s) (_2 lid))
+    (res/Ok (ui/v-text idx (ui/style-with-size (ui/default-style) 3200 640) (cat "r" (str idx))))))
+(def- w28-meas ((t str) (fid i64) (fw i64) (fs i64) (mw i64)) -> (pair i64 i64)
+  (let ((_1 fid) (_2 fw) (_3 fs) (_4 mw)) (cons (fx* (len t) 112) 280)))
+
+;; Build a scroll batch (force-slow appends an unbound NAV-POP to bypass the fast path).
+(def- w28-scroll-batch ((rt (app/AppRuntime i64)) (y i64) (vel i64) (sseq i64) (force-slow bool)) -> str
+  (let* ((vep (app/appruntime-committed-view-epoch rt))
+         (fseq (app/appruntime-committed-frame-seq rt))
+         (ev0 (cod/make-amevrecord (p/AM-EV-SCROLL) 1 0 0 y 6400 vel vep 0 sseq ""))
+         (evs (if force-slow
+                (list ev0 (cod/make-amevrecord (p/AM-EV-NAV-POP) 0 0 0 0 0 0 vep 0 0 ""))
+                (list ev0))))
+    (must-enc-amev (cod/make-amevpacket 0 vep fseq evs))))
+
+;; Typed step/commit/abort wrappers for (app/AppRuntime i64).
+(def- w28-step ((rt (app/AppRuntime i64)) (ev str) (lbl str)) -> (pair (app/AppRuntime i64) app/PatchEnvelope)
+  (match (app/app-step rt ev)
+    ((res/Ok p) p)
+    ((res/Err e) (error (cat lbl ": step err " (str e))))))
+
+(def- w28-commit ((rt (app/AppRuntime i64)) (tok i64) (lbl str)) -> (app/AppRuntime i64)
+  (match (app/app-commit rt tok)
+    ((res/Ok r) r)
+    ((res/Err e) (error (cat lbl ": commit err " (str e))))))
+
+(def- w28-abort ((rt (app/AppRuntime i64)) (tok i64) (rsn i64) (lbl str)) -> (app/AppRuntime i64)
+  (match (app/app-abort rt tok rsn)
+    ((res/Ok r) r)
+    ((res/Err e) (error (cat lbl ": abort err " (str e))))))
+
+;; Boot a fresh w28 AppRuntime with initial viewport committed.
+(def- w28-boot () -> (app/AppRuntime i64)
+  (let* ((spec (app/make-appspec w28-init w28-upd w28-view (res/Some w28-row) w28-meas))
+         (rt0 (app/app-init spec))
+         (vp (must-enc-amev (cod/make-amevpacket 0 0 0
+                              (list (cod/make-amevrecord (p/AM-EV-VIEWPORT) 0 0 0 16 3200 6400 0 0 1 "")))))
+         (p0 (w28-step rt0 vp "w28 boot")))
+    (w28-commit (car p0) (app/patchenvelope-pending-token (cdr p0)) "w28 boot commit")))
+
+;; Verify pure-Alien intra-window scroll fast path matches full slow-path AMBP bytes on
+;; intra-window moves, abort rollback, overscroll scroll_gen bump, velocity change, and row crossings.
+(def- test-w28-intra-window-scroll-fast-path () -> i64
+  (let* ((rt-f0 (w28-boot))
+         (rt-s0 (w28-boot))
+         ;; 1. Intra-window move (y=120 < item_h=640): fast path must be byte-identical to slow path.
+         (pf1 (w28-step rt-f0 (w28-scroll-batch rt-f0 120 0 1 nil) "w28 fast1"))
+         (ps1 (w28-step rt-s0 (w28-scroll-batch rt-s0 120 0 1 t) "w28 slow1"))
+         ;; 2. Abort fast-path staged turn -> committed state must remain unchanged (y=0).
+         (rt-ab (w28-abort (car pf1) (app/patchenvelope-pending-token (cdr pf1))
+                           (p/AM-ABORT-VALIDATION) "w28 abort"))
+         (pf1b (w28-step rt-ab (w28-scroll-batch rt-ab 120 0 1 nil) "w28 fast1b"))
+         (rt-f1 (w28-commit (car pf1b) (app/patchenvelope-pending-token (cdr pf1b)) "w28 fc1"))
+         (rt-s1 (w28-commit (car ps1) (app/patchenvelope-pending-token (cdr ps1)) "w28 sc1"))
+         ;; 3. Same-offset no-op intra-window move (y=120, sseq=2) -> 0-op AMBP packet parity.
+         (pf2 (w28-step rt-f1 (w28-scroll-batch rt-f1 120 0 2 nil) "w28 fast2"))
+         (ps2 (w28-step rt-s1 (w28-scroll-batch rt-s1 120 0 2 t) "w28 slow2"))
+         (rt-f2 (w28-commit (car pf2) (app/patchenvelope-pending-token (cdr pf2)) "w28 fc2"))
+         (rt-s2 (w28-commit (car ps2) (app/patchenvelope-pending-token (cdr ps2)) "w28 sc2"))
+         ;; 4. Velocity-bucket shift (vel=512 -> bucket 2 != 0) bails cleanly to slow path.
+         (pf3 (w28-step rt-f2 (w28-scroll-batch rt-f2 160 512 3 nil) "w28 fast3"))
+         (ps3 (w28-step rt-s2 (w28-scroll-batch rt-s2 160 512 3 t) "w28 slow3"))
+         (rt-f3 (w28-commit (car pf3) (app/patchenvelope-pending-token (cdr pf3)) "w28 fc3"))
+         (rt-s3 (w28-commit (car ps3) (app/patchenvelope-pending-token (cdr ps3)) "w28 sc3"))
+         ;; 5. Row-boundary crossing (y=2560) bails cleanly and matches slow path.
+         (pf4 (w28-step rt-f3 (w28-scroll-batch rt-f3 2560 0 4 nil) "w28 fast4"))
+         (ps4 (w28-step rt-s3 (w28-scroll-batch rt-s3 2560 0 4 t) "w28 slow4"))
+         (rt-f4 (w28-commit (car pf4) (app/patchenvelope-pending-token (cdr pf4)) "w28 fc4"))
+         (rt-s4 (w28-commit (car ps4) (app/patchenvelope-pending-token (cdr ps4)) "w28 sc4"))
+         ;; 6. Overscroll past max_scroll (content=64000, vh=6400 -> max=57600) bumps scroll_gen parity.
+         (pf5 (w28-step rt-f4 (w28-scroll-batch rt-f4 57600 0 5 nil) "w28 fast5"))
+         (ps5 (w28-step rt-s4 (w28-scroll-batch rt-s4 57600 0 5 t) "w28 slow5"))
+         (rt-f5 (w28-commit (car pf5) (app/patchenvelope-pending-token (cdr pf5)) "w28 fc5"))
+         (rt-s5 (w28-commit (car ps5) (app/patchenvelope-pending-token (cdr ps5)) "w28 sc5"))
+         (pf6 (w28-step rt-f5 (w28-scroll-batch rt-f5 59000 0 6 nil) "w28 fast6"))
+         (ps6 (w28-step rt-s5 (w28-scroll-batch rt-s5 59000 0 6 t) "w28 slow6")))
+    (progn
+      (assert-true (equal (app/patchenvelope-patch-bytes (cdr pf1))
+                          (app/patchenvelope-patch-bytes (cdr ps1)))
+                   "w28 fast intra-window scroll byte-exact vs slow path")
+      (assert-true (equal (app/patchenvelope-patch-bytes (cdr pf1b))
+                          (app/patchenvelope-patch-bytes (cdr ps1)))
+                   "w28 fast scroll abort rollback restores committed snapshot")
+      (assert-true (equal (app/patchenvelope-patch-bytes (cdr pf2))
+                          (app/patchenvelope-patch-bytes (cdr ps2)))
+                   "w28 fast 0-op same-offset scroll byte-exact")
+      (assert-eq (len (cod/ambppacket-ops (app/patchenvelope-patch-packet (cdr pf2)))) 0
+                 "w28 same-offset scroll emits 0 ops")
+      (assert-true (equal (app/patchenvelope-patch-bytes (cdr pf3))
+                          (app/patchenvelope-patch-bytes (cdr ps3)))
+                   "w28 velocity-bucket change bailout byte-exact")
+      (assert-true (equal (app/patchenvelope-patch-bytes (cdr pf4))
+                          (app/patchenvelope-patch-bytes (cdr ps4)))
+                   "w28 row-boundary crossing bailout byte-exact")
+      (assert-true (equal (app/patchenvelope-patch-bytes (cdr pf6))
+                          (app/patchenvelope-patch-bytes (cdr ps6)))
+                   "w28 overscroll scroll_gen bump byte-exact")
+      0)))
+
 ;; Execute all Wave 1A Alien test suites.
 (def main () -> i64 !io
   (progn
@@ -1070,7 +1182,8 @@
     (test-r15-runtime)
     (test-r15-same-batch-async)
     (test-w23c-dag-admit-budget)
-    (print "[PASS] Wave 1A AlienTouch engine: I_MOB, Flexbox, LIS (154 perms), LazyList, Codecs, AppRuntime, default-style auto-inherit, R15 & W23C DAG budget regressions")
+    (test-w28-intra-window-scroll-fast-path)
+    (print "[PASS] Wave 1A AlienTouch engine: I_MOB, Flexbox, LIS (154 perms), LazyList, Codecs, AppRuntime, default-style auto-inherit, R15, W23C DAG & W28 fast-scroll regressions")
     0))
 
 ;; Script entrypoint for alien-run --fast so C4 headless test runs execute main.
