@@ -96,27 +96,31 @@
 (def- render-mac-svg ((dark-p bool) (mac-doc (map str any))) -> str
   (let* ((th (mk-theme dark-p))
          (nr (sj/jget-vec (sj/jget-map mac-doc "direct_neon_vs_cpp_matched" (map)) "results" (vec)))
+         (er (sj/jget-vec (sj/jget-map mac-doc "direct_neon_extended" (map)) "results" (vec)))
          (jr (sj/jget-vec (sj/jget-map mac-doc "juce_product_cohort" (map)) "results" (vec)))
          (n1 (find-us nr "W1_biquad8" "alien_a64_neon"))
          (j1 (find-us jr "W1_biquad8" "juce_8_0_6"))
          (n2 (find-us nr "W2_svf16" "alien_a64_neon"))
          (j2 (find-us jr "W2_svf16" "juce_8_0_6"))
+         (n5 (sj/jget-f64 (find-wl er "W5_freeverb") "us_median" 0.0))
+         (j5 (find-us jr "W5_reverb" "juce_8_0_6"))
          (n6 (find-us nr "W6_comp_lim" "alien_a64_neon"))
          (j6 (find-us jr "W6_comp_lim" "juce_8_0_6"))
          (n3 (find-us nr "W3_synth64" "alien_a64_neon"))
          (j3 (find-us jr "W3_synth64" "juce_8_0_6")))
     (cat
-      "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 390 444\" width=\"390\" height=\"444\" role=\"img\" aria-label=\"Alien Audio DSP Apple M4 Pro Direct NEON vs JUCE 8.0.6\">\n"
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 390 526\" width=\"390\" height=\"526\" role=\"img\" aria-label=\"Alien Audio DSP Apple M4 Pro Direct NEON vs JUCE 8.0.6\">\n"
       "  <style>text{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;}</style>\n"
-      "  <rect x=\"0\" y=\"0\" width=\"390\" height=\"444\" rx=\"12\" fill=\"" (theme-bg th) "\" stroke=\"" (theme-border th) "\"/>\n"
+      "  <rect x=\"0\" y=\"0\" width=\"390\" height=\"526\" rx=\"12\" fill=\"" (theme-bg th) "\" stroke=\"" (theme-border th) "\"/>\n"
       "  <text x=\"16\" y=\"30\" font-size=\"18.0\" font-weight=\"700\" fill=\"" (theme-fg th) "\">Alien Audio DSP: Apple M4 Pro [MAC]</text>\n"
       "  <text x=\"16\" y=\"51\" font-size=\"13.5\" fill=\"" (theme-muted th) "\">Direct NEON Mach-O vs JUCE 8.0.6 (48 kHz, 128 fr)</text>\n"
       "  <text x=\"16\" y=\"69\" font-size=\"13.5\" fill=\"" (theme-muted th) "\">Lower us/block is faster; 0-ULP vs reference</text>\n"
       (svg-row th 88 "W1 Biquad8 (8-sec IIR)" "NEON" n1 "JUCE" j1 (f64* j1 1.1) "us" (cat (fmt2 (f64/ j1 n1)) "x vs JUCE"))
       (svg-row th 170 "W2 SVF16 (16 filters)" "NEON" n2 "JUCE" j2 (f64* j2 1.1) "us" (cat (fmt2 (f64/ j2 n2)) "x vs JUCE"))
-      (svg-row th 252 "W6 Comp + Limiter" "NEON" n6 "JUCE" j6 (f64* j6 1.1) "us" (cat (fmt2 (f64/ j6 n6)) "x vs JUCE"))
-      (svg-row th 334 "W3 Synth64 (64-voice)" "NEON" n3 "JUCE" j3 (f64* n3 1.1) "us" (cat (fmt2 (f64/ 2666.67 n3)) "x RT"))
-      "  <text x=\"16\" y=\"428\" font-size=\"13.5\" fill=\"" (theme-muted th) "\">Source: bench/audio_rt/results_mac_a64.json</text>\n"
+      (svg-row th 252 "W5 Stereo Freeverb" "NEON" n5 "JUCE" j5 (f64* j5 1.1) "us" (cat (fmt2 (f64/ j5 n5)) "x vs JUCE"))
+      (svg-row th 334 "W6 Comp + Limiter" "NEON" n6 "JUCE" j6 (f64* j6 1.1) "us" (cat (fmt2 (f64/ j6 n6)) "x vs JUCE"))
+      (svg-row th 416 "W3 Synth64 (64-voice)" "NEON" n3 "JUCE" j3 (f64* n3 1.1) "us" (cat (fmt2 (f64/ 2666.67 n3)) "x RT"))
+      "  <text x=\"16\" y=\"510\" font-size=\"13.5\" fill=\"" (theme-muted th) "\">Source: bench/audio_rt/results_mac_a64.json</text>\n"
       "</svg>\n")))
 
 ;; Render Wave 4 & Wave 5 Voice/Spectral chart directly from parsed `results_w45.json`.
