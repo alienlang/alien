@@ -510,12 +510,15 @@
          (bad-i64-bytes (bytes-from-tvec (u8-vec-set (u8-vec-make 8 0) 7 64) 0 8))
          (bad-page (cat (mk-v1-plain-ph 16 16 2) (le8 42) bad-i64-bytes))
          (ok-page (cat (mk-v1-plain-ph 16 16 2) (le8 42) (le8 99)))
+         (trail-page (cat ok-page "EXTRA"))
          (c3 (check "NEON-C1b: INT64 2^62 rejected by fast decoder"
                     (null (pff/dw-pq-fast-decode-plain-chunk (s/DwI64) bad-page ch-i64 2))))
          (c4 (check "NEON-C1b: valid INT64 accepted by fast decoder"
                     (match (pff/dw-pq-fast-decode-plain-chunk (s/DwI64) ok-page ch-i64 2)
                       ((c/ChunkI64 v _) (and (fx= (i64-vec-ref v 0) 42) (fx= (i64-vec-ref v 1) 99)))
                       (_ nil))))
+         (c4t (check "R346: trailing bytes after single V1 PLAIN page rejected by fast inflate"
+                     (null (pff/dw-pq-fast-decode-plain-chunk (s/DwI64) trail-page ch-i64 2))))
          ;; 3. NEON-M3: FileMetaData.num_rows != sum(RowGroup.num_rows) rejected by fast footer parser
          (sc32 (schema-of (list (s/make-dwcoldef "f" (s/DwF32) nil))))
          (rows-f32 (s/dw-pvec-from-list (list (s/dw-pvec-from-list (list (s/DwValF32 2.5)))
@@ -559,7 +562,21 @@
                                 (_ nil)))))
                          ((res/Err _) nil)))
                       ((res/Err _) nil)))))
-    (all-ok (list c1 c2 c3 c4 c5 c6 c7 c8))))
+    (all-ok (list c1 c2 c3 c4 c4t c5 c6 c7 c8))))
+
+;; R346: DirectQ6 repeated float bounds (disc >= 0.08 AND disc >= 0.05; disc <= 0.06 AND disc <= 0.10) must intersect, never widen!
+(def- test-q6-repeated-float-bounds ((dir str)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((sc (schema-of (list (s/make-dwcoldef "dt" (s/DwI32) nil) (s/make-dwcoldef "qty" (s/DwI32) nil)
+                              (s/make-dwcoldef "ep" (s/DwF64) nil) (s/make-dwcoldef "dc" (s/DwF64) nil))))
+         (rows (s/dw-pvec-from-list
+                 (list (s/dw-pvec-from-list (list (s/DwValI32 10) (s/DwValI32 5) (s/DwValF64 100.0) (s/DwValF64 0.06)))
+                       (s/dw-pvec-from-list (list (s/DwValI32 12) (s/DwValI32 5) (s/DwValF64 200.0) (s/DwValF64 0.08)))
+                       (s/dw-pvec-from-list (list (s/DwValI32 15) (s/DwValI32 5) (s/DwValF64 300.0) (s/DwValF64 0.09))))))
+         (fpt (write-pq dir "q6_rep.parquet" sc rows 10 0))
+         (q1 "(query :from t :where (and (>= dt 10) (<= dt 20) (>= dc 0.08) (>= dc 0.05) (<= dc 0.10) (< qty 24)) :select ((sum (* ep dc))))")
+         (q2 "(query :from t :where (and (>= dt 10) (<= dt 20) (>= dc 0.05) (<= dc 0.06) (<= dc 0.10) (< qty 24)) :select ((sum (* ep dc))))"))
+    (all-ok (list (check "R346: Q6 repeated >= float bounds intersect (max)" (same-both-p fpt q1))
+                  (check "R346: Q6 repeated <= float bounds intersect (min)" (same-both-p fpt q2))))))
 
 ;; SOL-10: FileMetaData.num_rows != sum(RowGroup.num_rows) must be rejected with DwErrCorrupt on BOTH
 ;; dw-parquet-open-footer-io and dw-parquet-query-file-stats (including footer-only COUNT(*) aggregation).
@@ -596,6 +613,6 @@
                         (test-null-count-d2q1 dir) (test-narrow-minmax dir) (test-absent-and-honest-stats dir)
                         (test-count-distinct-rgs dir) (test-narrow-i64 dir) (test-narrow-fallback dir)
                         (test-meta-infinity) (test-star-extreme-keys) (test-neon-codec-guards)
-                        (test-footer-num-rows-mismatch dir)))
+                        (test-q6-repeated-float-bounds dir) (test-footer-num-rows-mismatch dir)))
         (progn (print "DW_W8B_FOOTER_OK ALL_TESTS_PASSED") 0)
         (progn (print "DW_W8B_FOOTER FAILED") 1)))))
