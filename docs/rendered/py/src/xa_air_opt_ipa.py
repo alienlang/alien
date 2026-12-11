@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 193 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 224 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -42,6 +42,9 @@ def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
+    if not isinstance(s, str): return s[i:j]
+    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
@@ -3492,4 +3495,873 @@ def xa_air_opt_l_post_dce_cascade(blks, blkidx, chg, has_hnd, has_hcase, rem: in
             pr = xa_air_opt_prune_unreachable_with_rpo(head(tr), blkidx, None)
             dr = xa_air_opt_dce_after_prune(pr, (has_hnd if al_truthy(has_hnd) else has_hcase))
             return xa_air_opt_l_post_dce_cascade(head(dr), nth(1, pr), True, has_hnd, has_hcase, al_wrap((rem - 1)))
+
+# True when `v` is an exact signed 32-bit integer immediate encodable in x86-64 `tc_store_imm` (op 150).
+# local
+def xa_be_x64_ovf_i32_p(v):
+    return (
+        numberp(v) and
+        (al_bool((not f64p(v))) and (al_bool((v >= -2147483648)) and al_bool((v <= 2147483647))))
+    )
+
+# Delete any `[rbp+k]` entry in `m` whose 8-byte range overlaps `[off, off+8)`.
+# local
+def xa_be_x64_ovf_del_overlap(keys, off, m):
+    if (keys is None):
+        return m
+    else:
+        k = head(keys)
+        d = al_wrap((k - off))
+        return xa_be_x64_ovf_del_overlap(tail(keys), off, (map_del(m, k) if ((d > -8) and (d < 8)) else m))
+
+# True when `r11` (scratch reg 11) is provably dead at the head of `xs` (overwritten or clobbered before any read).
+# local
+def xa_be_x64_r11_dead_at_p(xs):
+    if (xs is None):
+        return None
+    else:
+        ins = head(xs)
+        op = head(ins)
+        if (al_num_eq(op, 2) and al_num_eq(nth(1, ins), 11) and (not al_num_eq(nth(2, ins), 11))):
+            return True
+        elif (al_num_eq(op, 1) and al_num_eq(nth(1, ins), 11) and (not al_num_eq(nth(2, ins), 11))):
+            return True
+        elif ((al_num_eq(op, 4) or al_num_eq(op, 70)) and al_num_eq(nth(1, ins), 11)):
+            return True
+        elif (al_num_eq(op, 9) or al_num_eq(op, 7) or al_num_eq(op, 21)):
+            return True
+        elif (al_num_eq(op, 150) or
+            (al_num_eq(op, 1) and (not al_num_eq(nth(2, ins), 11))) or
+            (al_num_eq(op, 2) and (not al_num_eq(nth(1, ins), 11)) and (not al_num_eq(nth(2, ins), 11))) or
+            (al_num_eq(op, 4) and (not al_num_eq(nth(1, ins), 11))) or
+            (al_num_eq(op, 70) and (not al_num_eq(nth(1, ins), 11))) or
+            (al_num_eq(op, 71) and (not al_num_eq(nth(2, ins), 11))) or
+            (al_num_eq(op, 3) and (not al_num_eq(nth(1, ins), 11)) and (not al_num_eq(nth(3, ins), 11))) or
+            (al_num_eq(op, 137) and (not al_num_eq(nth(1, ins), 11))) or
+            (al_num_eq(op, 31) and (not al_num_eq(nth(1, ins), 11))) or
+            (al_num_eq(op, 10) and (not al_num_eq(nth(1, ins), 11)))):
+            return xa_be_x64_r11_dead_at_p(tail(xs))
+        else:
+            return None
+
+# Collect consecutive `(71 tc-off 11)` stores into `tc[512..]` at the head of `xs`, returning `(rev-offs . rest)`.
+# local
+def xa_be_x64_ovf_take_r11_tcstores(xs, acc):
+    if (pairp(xs) and
+        al_truthy((
+            lambda ins:
+                (
+                    al_bool(al_num_eq(head(ins), 71)) and
+                    (al_bool((nth(1, ins) >= 512)) and al_bool(al_num_eq(nth(2, ins), 11)))
+                )
+        )(head(xs)))):
+        return xa_be_x64_ovf_take_r11_tcstores(tail(xs), cons(nth(1, head(xs)), acc))
+    else:
+        return cons(acc, xs)
+
+# Emit `(150 tc-off imm)` for each offset in reversed `offs`, prepending onto `acc`.
+# local
+def xa_be_x64_ovf_emit_imm150s(offs, imm, acc):
+    if (offs is None):
+        return acc
+    else:
+        return xa_be_x64_ovf_emit_imm150s(tail(offs), imm, cons([150, head(offs), imm], acc))
+
+# Straight-line scan folding caller `(2 11 5 off); (71 tc-off 11)+` directly into `(150 tc-off imm)+` when `[rbp+off]` holds `imm`.
+# local
+def xa_be_x64_fwd_imm_ovf_loop(xs, safe_slot_min, reg_m, slot_m, acc, chg):
+    if (xs is None):
+        return cons((reverse(acc) if al_truthy(chg) else None), chg)
+    else:
+        ins = head(xs)
+        op = head(ins)
+        r1 = tail(xs)
+        if (al_num_eq(op, 2) and
+            al_num_eq(nth(1, ins), 11) and
+            al_num_eq(nth(2, ins), 5) and
+            (nth(3, ins) in slot_m)):
+            imm = slot_m.get(nth(3, ins))
+            tk = xa_be_x64_ovf_take_r11_tcstores(r1, None)
+            offs = head(tk)
+            rest = tail(tk)
+            if (pairp(offs) and al_truthy(xa_be_x64_r11_dead_at_p(rest))):
+                return xa_be_x64_fwd_imm_ovf_loop(rest, safe_slot_min, map_del(reg_m, 11), slot_m, xa_be_x64_ovf_emit_imm150s(reverse(offs), imm, acc), True)
+            else:
+                return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, map_put(reg_m, 11, imm), slot_m, cons(ins, acc), chg)
+        elif (al_num_eq(op, 142) and
+            al_num_eq(nth(1, ins), 5) and
+            (nth(2, ins) < 0) and
+            (nth(2, ins) >= safe_slot_min)):
+            off = nth(2, ins)
+            imm = nth(3, ins)
+            sm0 = xa_be_x64_ovf_del_overlap(map_keys(slot_m), off, slot_m)
+            sm1 = (map_put(sm0, off, imm) if al_truthy(xa_be_x64_ovf_i32_p(imm)) else sm0)
+            return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, reg_m, sm1, cons(ins, acc), chg)
+        elif (al_num_eq(op, 3) and
+            al_num_eq(nth(1, ins), 5) and
+            (nth(2, ins) < 0) and
+            (nth(2, ins) >= safe_slot_min)):
+            off = nth(2, ins)
+            src = nth(3, ins)
+            sm0 = xa_be_x64_ovf_del_overlap(map_keys(slot_m), off, slot_m)
+            sm1 = (map_put(sm0, off, reg_m.get(src)) if (src in reg_m) else sm0)
+            return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, reg_m, sm1, cons(ins, acc), chg)
+        elif (al_num_eq(op, 4) and (not al_num_eq(nth(1, ins), 4)) and (not al_num_eq(nth(1, ins), 5))):
+            r = nth(1, ins)
+            imm = nth(2, ins)
+            rm1 = (map_put(reg_m, r, imm) if al_truthy(xa_be_x64_ovf_i32_p(imm)) else map_del(reg_m, r))
+            return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, rm1, slot_m, cons(ins, acc), chg)
+        elif (al_num_eq(op, 163) and
+            al_num_eq(nth(1, ins), nth(2, ins)) and
+            (not al_num_eq(nth(1, ins), 4)) and
+            (not al_num_eq(nth(1, ins), 5))):
+            return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, map_put(reg_m, nth(1, ins), 0), slot_m, cons(ins, acc), chg)
+        elif (al_num_eq(op, 0) or
+            al_num_eq(op, 5) or
+            al_num_eq(op, 6) or
+            al_num_eq(op, 7) or
+            al_num_eq(op, 8) or
+            al_num_eq(op, 9) or
+            al_num_eq(op, 21) or
+            al_num_eq(op, 53) or
+            al_num_eq(op, 59) or
+            al_num_eq(op, 60) or
+            al_num_eq(op, 18) or
+            al_num_eq(op, 19) or
+            al_num_eq(op, 20)):
+            return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, {}, {}, cons(ins, acc), chg)
+        elif (((al_num_eq(op, 39) or
+                    al_num_eq(op, 136) or
+                    al_num_eq(op, 144) or
+                    al_num_eq(op, 96) or
+                    al_num_eq(op, 98) or
+                    al_num_eq(op, 115) or
+                    al_num_eq(op, 3) or
+                    al_num_eq(op, 142)) and
+                al_num_eq(nth(1, ins), 5)) or
+            ((al_num_eq(op, 41) or
+                    al_num_eq(op, 43) or
+                    al_num_eq(op, 45) or
+                    al_num_eq(op, 188) or
+                    al_num_eq(op, 211)) and
+                (al_num_eq(nth(1, ins), 5) or al_num_eq(nth(2, ins), 5)))):
+            return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, {}, {}, cons(ins, acc), chg)
+        elif (al_num_eq(op, 71) or al_num_eq(op, 150) or al_num_eq(op, 3) or al_num_eq(op, 142)):
+            return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, reg_m, slot_m, cons(ins, acc), chg)
+        else:
+            return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, {}, slot_m, cons(ins, acc), chg)
+
+# Fold caller spilled-immediate overflow-arg loads directly into `(150 tc-off imm)` before dead-slot-stores runs.
+def xa_be_x64_fwd_imm_ovf_stores(ir, safe_slot_min):
+    if ((ir is None) or (safe_slot_min >= 0)):
+        return ir
+    else:
+        r = xa_be_x64_fwd_imm_ovf_loop(ir, safe_slot_min, {}, {}, None, None)
+        if al_truthy(tail(r)):
+            return head(r)
+        else:
+            return ir
+
+# True when `lbl` is a known noreturn runtime error/trap target that never returns to clobber `tc[512..]`.
+# local
+def xa_be_x64_tc_ovf_noreturn_p(lbl):
+    return (
+        stringp(lbl) and
+        (
+            (al_bool((al_len(lbl) > 7)) and al_equal(al_sub(lbl, 0, 7), "rt_err_")) or
+            (
+                al_equal(lbl, "rt_prim_oob") or
+                (
+                    al_equal(lbl, "rt_prim_oob_val") or
+                    (
+                        al_equal(lbl, "rt_div_zero") or
+                        (
+                            al_equal(lbl, "rt_sb_cap_err") or
+                            (
+                                al_equal(lbl, "rt_sb_stack_err") or
+                                (
+                                    al_equal(lbl, "rt_sandbox_fuel_err") or
+                                    (al_equal(lbl, "rt_gc_oom") or (al_equal(lbl, "rt_fatal_str") or al_equal(lbl, "rt_b_error")))
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Fail-closed allowlist: returns nil only when `ins` either leaves `rbp` (reg 5) untouched or accesses it via
+# canonical prologue/epilogue (`push`/`pop`/`mov rbp,rsp`/`mov rsp,rbp`) or aligned 64-bit `[rbp-k]` load/store.
+# local
+def xa_be_x64_tc_ovf_bad_rbp_op_p(op, ins):
+    u = xa_be_x64_lv_sc_rw_mask(ins, 0)
+    return al_bool((not al_truthy((True if (al_equal(ins, [18, 5]) or
+        al_equal(ins, [19, 5]) or
+        al_equal(ins, [1, 5, 4]) or
+        al_equal(ins, [1, 4, 5])) else ((
+        al_bool((not al_num_eq(nth(1, ins), 5))) and
+        (al_bool((nth(3, ins) < 0)) and al_bool(al_num_eq((nth(3, ins) & 7), 0)))
+    ) if (al_num_eq(op, 2) and al_num_eq(nth(2, ins), 5)) else ((
+        al_bool((not al_num_eq(nth(3, ins), 5))) and
+        (al_bool((nth(2, ins) < 0)) and al_bool(al_num_eq((nth(2, ins) & 7), 0)))
+    ) if (al_num_eq(op, 3) and al_num_eq(nth(1, ins), 5)) else ((al_bool((nth(2, ins) < 0)) and al_bool(al_num_eq((nth(2, ins) & 7), 0))) if (al_num_eq(op, 142) and al_num_eq(nth(1, ins), 5)) else (True if ((u >= 0) and al_num_eq((u & 32), 0)) else (True if (al_num_eq(op, 0) or
+        al_num_eq(op, 5) or
+        al_num_eq(op, 6) or
+        al_num_eq(op, 7) or
+        al_num_eq(op, 8) or
+        al_num_eq(op, 9) or
+        al_num_eq(op, 20) or
+        al_num_eq(op, 21) or
+        al_num_eq(op, 51) or
+        al_num_eq(op, 52) or
+        al_num_eq(op, 54) or
+        al_num_eq(op, 55) or
+        al_num_eq(op, 68) or
+        al_num_eq(op, 75) or
+        al_num_eq(op, 82) or
+        al_num_eq(op, 83) or
+        al_num_eq(op, 85) or
+        al_num_eq(op, 86) or
+        al_num_eq(op, 87) or
+        al_num_eq(op, 88) or
+        al_num_eq(op, 89) or
+        al_num_eq(op, 90) or
+        al_num_eq(op, 91) or
+        al_num_eq(op, 94) or
+        al_num_eq(op, 99) or
+        al_num_eq(op, 100) or
+        al_num_eq(op, 101) or
+        al_num_eq(op, 102) or
+        al_num_eq(op, 116) or
+        al_num_eq(op, 117) or
+        al_num_eq(op, 118) or
+        al_num_eq(op, 119) or
+        al_num_eq(op, 152) or
+        al_num_eq(op, 168) or
+        al_num_eq(op, 179) or
+        al_num_eq(op, 180) or
+        al_num_eq(op, 181) or
+        al_num_eq(op, 184) or
+        al_num_eq(op, 185) or
+        al_num_eq(op, 186) or
+        al_num_eq(op, 191) or
+        al_num_eq(op, 192) or
+        al_num_eq(op, 193) or
+        al_num_eq(op, 194) or
+        al_num_eq(op, 195) or
+        ((op >= 198) and (op <= 206)) or
+        al_num_eq(op, 208) or
+        al_num_eq(op, 209) or
+        ((op >= 212) and (op <= 226)) or
+        al_num_eq(op, 243) or
+        al_num_eq(op, 244)) else (al_bool((not al_num_eq(nth(1, ins), 5))) if (al_num_eq(op, 18) or
+        al_num_eq(op, 19) or
+        al_num_eq(op, 57) or
+        al_num_eq(op, 58) or
+        al_num_eq(op, 63) or
+        al_num_eq(op, 64) or
+        al_num_eq(op, 65) or
+        al_num_eq(op, 66) or
+        al_num_eq(op, 67) or
+        al_num_eq(op, 80) or
+        al_num_eq(op, 84) or
+        al_num_eq(op, 93) or
+        al_num_eq(op, 96) or
+        al_num_eq(op, 98) or
+        al_num_eq(op, 115) or
+        al_num_eq(op, 137) or
+        al_num_eq(op, 138) or
+        al_num_eq(op, 151) or
+        al_num_eq(op, 183) or
+        al_num_eq(op, 207) or
+        al_num_eq(op, 238)) else (al_bool((not al_num_eq(nth(2, ins), 5))) if (al_num_eq(op, 17) or
+        al_num_eq(op, 79) or
+        al_num_eq(op, 81) or
+        al_num_eq(op, 92) or
+        al_num_eq(op, 95) or
+        al_num_eq(op, 97) or
+        al_num_eq(op, 114)) else ((al_bool((not al_num_eq(nth(1, ins), 5))) and al_bool((not al_num_eq(nth(2, ins), 5)))) if (al_num_eq(op, 29) or
+        al_num_eq(op, 30) or
+        al_num_eq(op, 69) or
+        al_num_eq(op, 78) or
+        al_num_eq(op, 139) or
+        al_num_eq(op, 189)) else None))))))))))))
+
+# Build CFG adjacency map `lbl -> succ-lbls` for local labels in `ir` to prove true acyclicity (cold-to-epilogue jumps ok).
+# local
+def xa_be_x64_tc_ovf_cfg_build(xs, cur_lbl, defs, succs_m):
+    if (xs is None):
+        return succs_m
+    else:
+        ins = head(xs)
+        op = head(ins)
+        r1 = tail(xs)
+        if al_num_eq(op, 0):
+            nlbl = nth(1, ins)
+            sm1 = (succs_m if (cur_lbl is None) else map_put(succs_m, cur_lbl, cons(nlbl, succs_m.get(cur_lbl))))
+            return xa_be_x64_tc_ovf_cfg_build(r1, nlbl, defs, sm1)
+        elif (al_num_eq(op, 5) or al_num_eq(op, 6)):
+            tgt = nth(2, ins)
+            sm1 = (
+                map_put(succs_m, cur_lbl, cons(tgt, succs_m.get(cur_lbl)))
+                if ((not (cur_lbl is None)) and (tgt in defs))
+                else succs_m
+            )
+            return xa_be_x64_tc_ovf_cfg_build(r1, cur_lbl, defs, sm1)
+        elif (al_num_eq(op, 7) or al_num_eq(op, 8)):
+            tgt = nth(1, ins)
+            sm1 = (
+                map_put(succs_m, cur_lbl, cons(tgt, succs_m.get(cur_lbl)))
+                if ((not (cur_lbl is None)) and (tgt in defs))
+                else succs_m
+            )
+            return xa_be_x64_tc_ovf_cfg_build(r1, None, defs, sm1)
+        elif (al_num_eq(op, 21) or al_num_eq(op, 75) or al_num_eq(op, 9)):
+            return xa_be_x64_tc_ovf_cfg_build(r1, None, defs, succs_m)
+        else:
+            return xa_be_x64_tc_ovf_cfg_build(r1, cur_lbl, defs, succs_m)
+
+# Iterative three-color DFS (1=gray, 2=black) verifying a local IR CFG has zero cycles.
+# local
+def xa_be_x64_tc_ovf_dfs(stk, color, succs_m):
+    if (stk is None):
+        return cons(True, color)
+    else:
+        top = head(stk)
+        u = head(top)
+        rem = tail(top)
+        if (rem is None):
+            return xa_be_x64_tc_ovf_dfs(tail(stk), map_put(color, u, 2), succs_m)
+        else:
+            v = head(rem)
+            nstk = cons(cons(u, tail(rem)), tail(stk))
+            vc = color.get(v)
+            if al_equal(vc, 1):
+                return cons(None, color)
+            elif al_equal(vc, 2):
+                return xa_be_x64_tc_ovf_dfs(nstk, color, succs_m)
+            else:
+                return xa_be_x64_tc_ovf_dfs(cons(cons(v, succs_m.get(v)), nstk), map_put(color, v, 1), succs_m)
+
+# Run three-color cycle detection across all local labels in `ks`.
+# local
+def xa_be_x64_tc_ovf_acyclic_p(ks, color, succs_m):
+    if (ks is None):
+        return True
+    elif (not (color.get(head(ks)) is None)):
+        return xa_be_x64_tc_ovf_acyclic_p(tail(ks), color, succs_m)
+    else:
+        u = head(ks)
+        r = xa_be_x64_tc_ovf_dfs([cons(u, succs_m.get(u))], map_put(color, u, 1), succs_m)
+        if (head(r) is None):
+            return None
+        else:
+            return xa_be_x64_tc_ovf_acyclic_p(tail(ks), tail(r), succs_m)
+
+# Whole-function safety scan for acyclic call-free uncounted direct-TC overflow-arg reads; returns `(defs ref-lbls wr-cnt bad-slot)` or nil.
+# local
+def xa_be_x64_tc_ovf_scan(xs, seen_lbls, ref_lbls, wr_cnt, bad_slot, has_ovf):
+    if (xs is None):
+        if al_truthy(has_ovf):
+            return [seen_lbls, ref_lbls, wr_cnt, bad_slot]
+        else:
+            return None
+    else:
+        ins = head(xs)
+        op = head(ins)
+        if (al_num_eq(op, 53) or
+            al_num_eq(op, 59) or
+            al_num_eq(op, 60) or
+            al_num_eq(op, 177) or
+            al_num_eq(op, 178)):
+            return None
+        elif (al_num_eq(op, 9) and (not al_truthy(xa_be_x64_tc_ovf_noreturn_p(nth(1, ins))))):
+            return None
+        elif ((al_num_eq(op, 71) or al_num_eq(op, 150)) and (nth(1, ins) >= 512)):
+            return None
+        elif (al_num_eq(op, 70) and al_num_eq(nth(2, ins), 0)):
+            return None
+        elif al_truthy(xa_be_x64_tc_ovf_bad_rbp_op_p(op, ins)):
+            return None
+        elif al_num_eq(op, 0):
+            return xa_be_x64_tc_ovf_scan(tail(xs), map_put(seen_lbls, nth(1, ins), True), ref_lbls, wr_cnt, bad_slot, has_ovf)
+        elif (al_num_eq(op, 5) or al_num_eq(op, 6)):
+            return xa_be_x64_tc_ovf_scan(tail(xs), seen_lbls, map_put(ref_lbls, nth(2, ins), True), wr_cnt, bad_slot, has_ovf)
+        elif (al_num_eq(op, 7) or al_num_eq(op, 8)):
+            return xa_be_x64_tc_ovf_scan(tail(xs), seen_lbls, map_put(ref_lbls, nth(1, ins), True), wr_cnt, bad_slot, has_ovf)
+        elif (al_num_eq(op, 70) and (nth(2, ins) >= 512)):
+            return xa_be_x64_tc_ovf_scan(tail(xs), seen_lbls, ref_lbls, wr_cnt, bad_slot, True)
+        elif (al_num_eq(op, 3) and al_num_eq(nth(1, ins), 5) and (nth(2, ins) < 0)):
+            disp = nth(2, ins)
+            if (not al_num_eq((disp & 7), 0)):
+                return None
+            else:
+                prev = wr_cnt.get(disp)
+                return xa_be_x64_tc_ovf_scan(tail(xs), seen_lbls, ref_lbls, map_put(wr_cnt, disp, (1 if (prev is None) else al_wrap((prev + 1)))), bad_slot, has_ovf)
+        elif (al_num_eq(op, 2) and al_num_eq(nth(2, ins), 5) and (nth(3, ins) < 0)):
+            if (not al_num_eq((nth(3, ins) & 7), 0)):
+                return None
+            else:
+                return xa_be_x64_tc_ovf_scan(tail(xs), seen_lbls, ref_lbls, wr_cnt, bad_slot, has_ovf)
+        elif (al_num_eq(op, 142) and al_num_eq(nth(1, ins), 5) and (nth(2, ins) < 0)):
+            return xa_be_x64_tc_ovf_scan(tail(xs), seen_lbls, ref_lbls, wr_cnt, map_put(bad_slot, nth(2, ins), True), has_ovf)
+        else:
+            return xa_be_x64_tc_ovf_scan(tail(xs), seen_lbls, ref_lbls, wr_cnt, bad_slot, has_ovf)
+
+# Walk the straight-line entry dominator prefix to map single-write `[rbp+disp]` overflow-arg spill slots to `tc[off]`.
+# local
+def xa_be_x64_tc_ovf_find_slots(xs, ref_lbls, wr_cnt, bad_slot, reg_m, slot_m):
+    if (xs is None):
+        return slot_m
+    else:
+        ins = head(xs)
+        op = head(ins)
+        if (al_num_eq(op, 7) or al_num_eq(op, 8) or al_num_eq(op, 9) or al_num_eq(op, 21)):
+            return slot_m
+        elif (al_num_eq(op, 0) and (nth(1, ins) in ref_lbls)):
+            return slot_m
+        elif (al_num_eq(op, 70) and (nth(2, ins) >= 512)):
+            return xa_be_x64_tc_ovf_find_slots(tail(xs), ref_lbls, wr_cnt, bad_slot, map_put(reg_m, nth(1, ins), nth(2, ins)), slot_m)
+        elif (al_num_eq(op, 2) and al_num_eq(nth(2, ins), 5) and (nth(3, ins) in slot_m)):
+            return xa_be_x64_tc_ovf_find_slots(tail(xs), ref_lbls, wr_cnt, bad_slot, map_put(reg_m, nth(1, ins), slot_m.get(nth(3, ins))), slot_m)
+        elif al_num_eq(op, 1):
+            dst = nth(1, ins)
+            src = nth(2, ins)
+            rm1 = (map_put(reg_m, dst, reg_m.get(src)) if (src in reg_m) else map_del(reg_m, dst))
+            return xa_be_x64_tc_ovf_find_slots(tail(xs), ref_lbls, wr_cnt, bad_slot, rm1, slot_m)
+        elif (al_num_eq(op, 3) and al_num_eq(nth(1, ins), 5) and (nth(2, ins) < 0)):
+            disp = nth(2, ins)
+            src = nth(3, ins)
+            sm1 = (
+                map_put(slot_m, disp, reg_m.get(src))
+                if ((not (disp in bad_slot)) and al_equal(wr_cnt.get(disp), 1) and (src in reg_m))
+                else slot_m
+            )
+            return xa_be_x64_tc_ovf_find_slots(tail(xs), ref_lbls, wr_cnt, bad_slot, reg_m, sm1)
+        elif (al_num_eq(op, 0) or
+            al_num_eq(op, 5) or
+            al_num_eq(op, 6) or
+            al_num_eq(op, 10) or
+            al_num_eq(op, 22) or
+            al_num_eq(op, 28) or
+            al_num_eq(op, 31) or
+            al_num_eq(op, 137) or
+            al_num_eq(op, 150) or
+            al_num_eq(op, 71) or
+            al_num_eq(op, 18) or
+            al_num_eq(op, 20) or
+            al_num_eq(op, 142) or
+            al_num_eq(op, 3)):
+            return xa_be_x64_tc_ovf_find_slots(tail(xs), ref_lbls, wr_cnt, bad_slot, reg_m, slot_m)
+        elif (al_num_eq(op, 2) or
+            al_num_eq(op, 4) or
+            al_num_eq(op, 11) or
+            al_num_eq(op, 12) or
+            al_num_eq(op, 16) or
+            al_num_eq(op, 70) or
+            ((op >= 23) and (op <= 27)) or
+            ((op >= 32) and (op <= 36)) or
+            al_num_eq(op, 163)):
+            return xa_be_x64_tc_ovf_find_slots(tail(xs), ref_lbls, wr_cnt, bad_slot, map_del(reg_m, nth(1, ins)), slot_m)
+        else:
+            return xa_be_x64_tc_ovf_find_slots(tail(xs), ref_lbls, wr_cnt, bad_slot, {}, slot_m)
+
+# Drop single-write entry copies into `slot-m` and rewrite every `[rbp+disp]` read directly to `(70 dst off)`.
+# local
+def xa_be_x64_tc_ovf_rewrite(xs, slot_m, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        ins = head(xs)
+        op = head(ins)
+        r1 = tail(xs)
+        if (al_num_eq(op, 70) and
+            al_num_eq(nth(1, ins), 11) and
+            (nth(2, ins) >= 512) and
+            pairp(r1) and
+            al_truthy((
+                lambda n1:
+                    (
+                        al_bool(al_num_eq(head(n1), 3)) and
+                        (
+                            al_bool(al_num_eq(nth(1, n1), 5)) and
+                            (al_bool(al_num_eq(nth(3, n1), 11)) and al_bool((nth(2, n1) in slot_m)))
+                        )
+                    )
+            )(head(r1))) and
+            al_truthy(xa_be_x64_r11_dead_at_p(tail(r1)))):
+            return xa_be_x64_tc_ovf_rewrite(tail(r1), slot_m, acc)
+        elif (al_num_eq(op, 3) and al_num_eq(nth(1, ins), 5) and (nth(2, ins) in slot_m)):
+            return xa_be_x64_tc_ovf_rewrite(r1, slot_m, acc)
+        elif (al_num_eq(op, 2) and al_num_eq(nth(2, ins), 5) and (nth(3, ins) in slot_m)):
+            return xa_be_x64_tc_ovf_rewrite(r1, slot_m, cons([70, nth(1, ins), slot_m.get(nth(3, ins))], acc))
+        else:
+            return xa_be_x64_tc_ovf_rewrite(r1, slot_m, cons(ins, acc))
+
+# Eliminate eager `tc[512..] -> [rbp-k]` prologue/entry copies in acyclic call-free uncounted functions via direct `tc_load` (op 70).
+def xa_be_x64_tc_ovf_leaf_fwd(ir):
+    if (ir is None):
+        return ir
+    else:
+        sc = xa_be_x64_tc_ovf_scan(ir, {}, {}, {}, {}, None)
+        if (sc is None):
+            return ir
+        else:
+            defs = nth(0, sc)
+            succs_m = xa_be_x64_tc_ovf_cfg_build(ir, None, defs, {})
+            if (not al_truthy(xa_be_x64_tc_ovf_acyclic_p(map_keys(defs), {}, succs_m))):
+                return ir
+            else:
+                slot_m = xa_be_x64_tc_ovf_find_slots(ir, nth(1, sc), nth(2, sc), nth(3, sc), {}, {})
+                if al_num_eq(al_len(slot_m), 0):
+                    return ir
+                else:
+                    return xa_be_x64_tc_ovf_rewrite(ir, slot_m, None)
+
+# Map each entry parameter name of `params` to its 0-based index (excluding params already annotated `"fix"`).
+# local
+def xa_air_ipa_fix_pidx_map(params, idx: int, acc):
+    if (params is None):
+        return acc
+    else:
+        p = head(params)
+        nm = xa_air_v_param_name(p)
+        ty = str(xa_air_v_param_type(p))
+        pf = xa_air_v_param_facts(p)
+        return xa_air_ipa_fix_pidx_map(tail(params), al_wrap((idx + 1)), (
+            map_put(acc, nm, idx)
+            if (al_equal(ty, "val") and (not al_truthy(xa_air_v_has_fact_p(pf, "fix"))))
+            else acc
+        ))
+
+# Scan entry block instructions for `(h.check (kind fix) (var p))` guards, returning map `param-idx -> t`.
+# local
+def xa_air_ipa_fix_scan_entry(insts, i: int, n: int, pidx_m, acc):
+    if (i >= n):
+        return acc
+    else:
+        ins = al_vec_ref(insts, i)
+        op = str(xa_air_inst_op(ins))
+        args = xa_air_inst_args(ins)
+        nacc = (
+            (
+                lambda idx:
+                    (acc if (idx is None) else map_put(acc, idx, True))
+            )(pidx_m.get(xa_air_v_op_arg1(head(tail(args)))))
+            if (al_equal(op, "h.check") and
+                pairp(args) and
+                pairp(tail(args)) and
+                al_eq(xa_air_v_op_tag(head(args)), sym("imm-kind")) and
+                al_equal(xa_air_v_op_arg1(head(args)), "fix") and
+                al_eq(xa_air_v_op_tag(head(tail(args))), sym("var")))
+            else acc
+        )
+        return xa_air_ipa_fix_scan_entry(insts, al_wrap((i + 1)), n, pidx_m, nacc)
+
+# Collect pure single-return candidates with `>= 2` entry `h.check fix` param guards and zero entry predecessors into `fn-name -> (fn . fix-idx-m)`.
+# local
+def xa_air_ipa_fix_cands(funcs, acc):
+    if (funcs is None):
+        return acc
+    else:
+        fn = head(funcs)
+        blks = xa_air_fn_blocks(fn)
+        nb = al_len(blks)
+        blkidx = xa_air_fn_blkidx(fn)
+        nacc = (
+            (
+                lambda blk0:
+                    (
+                        lambda pidx_m:
+                            (
+                                lambda insts:
+                                    (
+                                        lambda fm:
+                                            (map_put(acc, xa_air_fn_name(fn), cons(fn, fm)) if (al_len(fm) >= 2) else acc)
+                                    )(({} if (al_len(pidx_m) < 2) else xa_air_ipa_fix_scan_entry(insts, 0, al_len(insts), pidx_m, {})))
+                            )(xa_air_blk_insts(blk0))
+                    )(xa_air_ipa_fix_pidx_map(xa_air_blk_params(blk0), 0, {}))
+            )(blks[0])
+            if (al_equal(xa_air_fn_caps(fn), 0) and
+                al_num_eq(xa_list_len(xa_air_fn_rets(fn)), 1) and
+                (nb >= 1) and
+                (not (blkidx is None)) and
+                (not al_truthy(xa_air_opt_h_inline_fn_forbidden_attr_p(fn))) and
+                (not al_truthy(xa_air_ipa_has_handler_p(blks, 0, nb))) and
+                (not al_truthy(xa_air_opt_h_inline_entry_has_pred_p(blks, 0, nb, blkidx))))
+            else acc
+        )
+        return xa_air_ipa_fix_cands(tail(funcs), nacc)
+
+# Check whether every incoming edge operand in `edges` at param slot `pos` satisfies `xa-air-ipa-fix-op-p`.
+# local
+def xa_air_ipa_fix_edges_ok_p(edges, pos: int, blks, vt, inc_m, fuel: int):
+    if (edges is None):
+        return True
+    elif al_truthy((
+        lambda args:
+            (
+                xa_air_ipa_fix_op_p(nth(pos, args), blks, vt, inc_m, fuel)
+                if (pos < xa_list_len(args))
+                else None
+            )
+    )(head(edges))):
+        return xa_air_ipa_fix_edges_ok_p(tail(edges), pos, blks, vt, inc_m, fuel)
+    else:
+        return None
+
+# Find 0-based index of `nm` in block parameter list `bparams`, or -1 if absent.
+# local
+def xa_air_ipa_fix_bp_pos(bparams, nm, i: int):
+    if (bparams is None):
+        return -1
+    elif al_equal(xa_air_v_param_name(head(bparams)), nm):
+        return i
+    else:
+        return xa_air_ipa_fix_bp_pos(tail(bparams), nm, al_wrap((i + 1)))
+
+# True when `opnd` is provably `"fix"` in `caller` (fixnum immediate, `"fix"` fact, fix-producing op, or all-fix phi).
+# local
+def xa_air_ipa_fix_op_p(opnd, blks, vt, inc_m, fuel: int):
+    tag = xa_air_v_op_tag(opnd)
+    if al_eq(tag, sym("imm-i")):
+        v = xa_air_v_op_arg1(opnd)
+        return ((xa_air_l_fixnum_fits(v) if (not f64p(v)) else None) if numberp(v) else None)
+    elif al_eq(tag, sym("var")):
+        vn = xa_air_v_op_arg1(opnd)
+        ve = vt.get(vn)
+        if (ve is None):
+            return None
+        elif al_truthy(xa_air_v_has_fact_p(nth(2, ve), "fix")):
+            return True
+        elif ((nth(3, ve) >= 0) and (nth(4, ve) >= 0)):
+            ins = al_vec_ref(xa_air_blk_insts(al_vec_ref(blks, nth(3, ve))), nth(4, ve))
+            op = str(xa_air_inst_op(ins))
+            args = xa_air_inst_args(ins)
+            return (
+                al_equal(xa_air_opt_h_def_proven_fact(op, args), "fix") or
+                (
+                    al_equal(op, "h.check") and
+                    (
+                        pairp(args) and
+                        (
+                            al_eq(xa_air_v_op_tag(head(args)), sym("imm-kind")) and
+                            al_equal(xa_air_v_op_arg1(head(args)), "fix")
+                        )
+                    )
+                )
+            )
+        elif ((fuel > 0) and (nth(3, ve) > 0) and (nth(4, ve) < 0)):
+            blk = al_vec_ref(blks, nth(3, ve))
+            pos = xa_air_ipa_fix_bp_pos(xa_air_blk_params(blk), vn, 0)
+            eds = inc_m.get(xa_air_blk_name(blk))
+            return (
+                (
+                    xa_air_ipa_fix_edges_ok_p(eds, pos, blks, vt, inc_m, al_wrap((fuel - 1)))
+                    if pairp(eds)
+                    else None
+                )
+                if (pos >= 0)
+                else None
+            )
+        else:
+            return None
+    else:
+        return None
+
+# True when every argument index in `fix-idx-m` of `cargs` is provably `"fix"` in `caller`.
+# local
+def xa_air_ipa_fix_args_ok_p(cargs, idx: int, fix_idx_m, blks, vt, inc_m):
+    if (cargs is None):
+        return True
+    elif ((idx in fix_idx_m) and (not al_truthy(xa_air_ipa_fix_op_p(head(cargs), blks, vt, inc_m, 2)))):
+        return None
+    else:
+        return xa_air_ipa_fix_args_ok_p(tail(cargs), al_wrap((idx + 1)), fix_idx_m, blks, vt, inc_m)
+
+# Annotate entry parameters whose index is in `fix-idx-m` with `"fix"` fact.
+# local
+def xa_air_ipa_fix_add_pfacts(params, idx: int, fix_idx_m, acc):
+    if (params is None):
+        return reverse(acc)
+    else:
+        p = head(params)
+        nm = xa_air_v_param_name(p)
+        ty = xa_air_v_param_type(p)
+        pf = xa_air_v_param_facts(p)
+        np = (
+            [nm, ty, cons("fix", pf)]
+            if ((idx in fix_idx_m) and (not al_truthy(xa_air_v_has_fact_p(pf, "fix"))))
+            else p
+        )
+        return xa_air_ipa_fix_add_pfacts(tail(params), al_wrap((idx + 1)), fix_idx_m, cons(np, acc))
+
+# Clone `fn` into a private specialized worker `new-name` with `"fix"` facts on all checked entry parameters.
+# local
+def xa_air_ipa_fix_make_clone(fn, fix_idx_m, new_name):
+    blks = xa_air_fn_blocks(fn)
+    nb = al_len(blks)
+    blk0 = blks[0]
+    nparams = xa_air_ipa_fix_add_pfacts(xa_air_blk_params(blk0), 0, fix_idx_m, None)
+    nblk0 = xa_air_mk_blk(
+        0,
+        xa_air_blk_name(blk0),
+        nparams,
+        xa_air_blk_insts(blk0),
+        xa_air_blk_term(blk0),
+        xa_air_blk_attrs(blk0)
+    )
+    nblks = xa_air_opt_h_merge_blks(blks, 0, nb, map_put({}, 0, nblk0), None)
+    nattrs = xa_air_ipa_strip_clone_attrs(xa_air_fn_attrs(fn), None)
+    cfn = xa_air_mk_fn(
+        new_name,
+        nparams,
+        xa_air_fn_rets(fn),
+        xa_air_fn_effects(fn),
+        xa_air_fn_caps(fn),
+        nblks,
+        xa_air_fn_valtbl(fn),
+        xa_air_fn_valord(fn),
+        xa_air_fn_blkidx(fn),
+        nattrs
+    )
+    return xa_air_opt_rebuild_fn(cfn, nblks)
+
+# Rewrite eligible direct `call` instructions in one block to target `"fix"`-specialized clones (cap 64 clones/module).
+# local
+def xa_air_ipa_fix_rw_insts(insts, i: int, n: int, caller_nm, blks, vt, inc_m, cands, st, acc, chg):
+    if (i >= n):
+        return [(xa_air_list_to_vec(reverse(acc)) if al_truthy(chg) else insts), st, chg]
+    else:
+        ins = al_vec_ref(insts, i)
+        op = str(xa_air_inst_op(ins))
+        args = xa_air_inst_args(ins)
+        attrs = xa_air_inst_attrs(ins)
+        cn = (
+            str(xa_air_v_op_arg1(head(args)))
+            if (al_equal(op, "call") and
+                pairp(args) and
+                al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) and
+                (not al_truthy(xa_air_v_has_attr_p(attrs, "noinline"))) and
+                (not al_truthy(xa_air_v_has_attr_p(attrs, "ret-guard"))) and
+                (not al_truthy(xa_air_v_has_attr_p(attrs, "cap"))) and
+                (not al_truthy(xa_air_v_has_attr_p(attrs, "caps"))) and
+                (not al_truthy(xa_air_v_has_attr_p(attrs, "unique"))))
+            else None
+        )
+        ent = (None if ((cn is None) or al_equal(cn, caller_nm)) else cands.get(cn))
+        if ((not (ent is None)) and
+            al_num_eq(xa_list_len(tail(args)), xa_list_len(xa_air_fn_params(head(ent)))) and
+            al_truthy(xa_air_ipa_fix_args_ok_p(tail(args), 0, tail(ent), blks, vt, inc_m))):
+            cl_m = nth(0, st)
+            fm = nth(1, st)
+            clones = nth(2, st)
+            cnt = nth(3, st)
+            existing = cl_m.get(cn)
+            if (not (existing is None)):
+                nins = xa_air_mk_inst(
+                    xa_air_inst_dsts(ins),
+                    op,
+                    cons([sym("imm-sym"), existing], tail(args)),
+                    xa_air_inst_facts(ins),
+                    xa_air_inst_src(ins),
+                    attrs
+                )
+                return xa_air_ipa_fix_rw_insts(insts, al_wrap((i + 1)), n, caller_nm, blks, vt, inc_m, cands, st, cons(nins, acc), True)
+            elif (cnt >= 64):
+                return xa_air_ipa_fix_rw_insts(insts, al_wrap((i + 1)), n, caller_nm, blks, vt, inc_m, cands, st, cons(ins, acc), chg)
+            else:
+                new_nm = head(xa_air_ipa_fresh_name((cn + "__fx"), 0, fm))
+                cfn = xa_air_ipa_fix_make_clone(head(ent), tail(ent), new_nm)
+                nst = [map_put(cl_m, cn, new_nm), map_put(fm, new_nm, cfn), cons(cfn, clones), al_wrap((cnt + 1))]
+                nins = xa_air_mk_inst(
+                    xa_air_inst_dsts(ins),
+                    op,
+                    cons([sym("imm-sym"), new_nm], tail(args)),
+                    xa_air_inst_facts(ins),
+                    xa_air_inst_src(ins),
+                    attrs
+                )
+                return xa_air_ipa_fix_rw_insts(insts, al_wrap((i + 1)), n, caller_nm, blks, vt, inc_m, cands, nst, cons(nins, acc), True)
+        else:
+            return xa_air_ipa_fix_rw_insts(insts, al_wrap((i + 1)), n, caller_nm, blks, vt, inc_m, cands, st, cons(ins, acc), chg)
+
+# Rewrite all blocks of one caller function for `xa-air-ipa-spec-fixnum`.
+# local
+def xa_air_ipa_fix_rw_blks(blks, b: int, nb: int, caller_nm, vt, inc_m, cands, st, acc, chg):
+    if (b >= nb):
+        return [(xa_air_list_to_vec(reverse(acc)) if al_truthy(chg) else blks), st, chg]
+    else:
+        blk = al_vec_ref(blks, b)
+        insts = xa_air_blk_insts(blk)
+        r = xa_air_ipa_fix_rw_insts(insts, 0, al_len(insts), caller_nm, blks, vt, inc_m, cands, st, None, None)
+        nblk = (
+            xa_air_mk_blk(
+                b,
+                xa_air_blk_name(blk),
+                xa_air_blk_params(blk),
+                nth(0, r),
+                xa_air_blk_term(blk),
+                xa_air_blk_attrs(blk)
+            )
+            if al_truthy(nth(2, r))
+            else blk
+        )
+        return xa_air_ipa_fix_rw_blks(blks, al_wrap((b + 1)), nb, caller_nm, vt, inc_m, cands, nth(1, r), cons(nblk, acc), (chg if al_truthy(chg) else nth(2, r)))
+
+# True when `blks[b..nb)` contains any direct `call` targeting a candidate in `cands`.
+# local
+def xa_air_ipa_fix_has_site_p(blks, b: int, nb: int, caller_nm, cands):
+    if (b >= nb):
+        return None
+    elif al_truthy(xa_air_opt_h_inline_insts_site_p(xa_air_blk_insts(al_vec_ref(blks, b)), 0, al_len(xa_air_blk_insts(al_vec_ref(blks, b))), cands, caller_nm)):
+        return True
+    else:
+        return xa_air_ipa_fix_has_site_p(blks, al_wrap((b + 1)), nb, caller_nm, cands)
+
+# Loop over all module functions rewriting provably-`"fix"` calls to specialized clones.
+# local
+def xa_air_ipa_fix_fns_loop(fns, cands, st, acc, chg):
+    if (fns is None):
+        return [reverse(acc), st, chg]
+    else:
+        fn = head(fns)
+        blks = xa_air_fn_blocks(fn)
+        nb = al_len(blks)
+        nm = xa_air_fn_name(fn)
+        if (not al_truthy(xa_air_ipa_fix_has_site_p(blks, 0, nb, nm, cands))):
+            return xa_air_ipa_fix_fns_loop(tail(fns), cands, st, cons(fn, acc), chg)
+        else:
+            inc_m = xa_air_ipa_collect_inc(blks, 0, nb, {})
+            r = xa_air_ipa_fix_rw_blks(blks, 0, nb, nm, xa_air_fn_valtbl(fn), inc_m, cands, st, None, None)
+            nfn = (xa_air_opt_rebuild_fn(fn, nth(0, r)) if al_truthy(nth(2, r)) else fn)
+            return xa_air_ipa_fix_fns_loop(tail(fns), cands, nth(1, r), cons(nfn, acc), (chg if al_truthy(chg) else nth(2, r)))
+
+# Count how many call-site operands in `cargs` are compile-time constants (`h.const` / imm) in `vt`.
+def xa_air_opt_h_inline_const_args(cargs, vt, acc: int):
+    if (cargs is None):
+        return acc
+    else:
+        op = head(cargs)
+        tag = xa_air_v_op_tag(op)
+        is_c = (True if (al_eq(tag, sym("imm-i")) or al_eq(tag, sym("imm-nil")) or al_eq(tag, sym("imm-t"))) else ((
+            lambda ve:
+                (al_bool((not (ve is None))) and al_equal(nth(5, ve), "h.const"))
+        )(vt.get(xa_air_v_op_arg1(op))) if al_eq(tag, sym("var")) else None))
+        return xa_air_opt_h_inline_const_args(tail(cargs), vt, (al_wrap((acc + 1)) if al_truthy(is_c) else acc))
+
+# Whole-program `-O2` IPA specialization: clones pure functions with `>= 2` entry `h.check fix` param guards into
+# private `*_fx` workers with `"fix"` param facts for direct call sites passing provably-`"fix"` arguments.
+def xa_air_ipa_spec_fixnum(funcs):
+    cands = xa_air_ipa_fix_cands(funcs, {})
+    if al_num_eq(al_len(cands), 0):
+        return funcs
+    else:
+        fm = xa_air_sroa_fn_map(funcs, {})
+        r = xa_air_ipa_fix_fns_loop(funcs, cands, [{}, fm, None, 0], None, None)
+        if (not al_truthy(nth(2, r))):
+            return funcs
+        else:
+            return xa_append_fast(nth(0, r), reverse(nth(2, nth(1, r))))
 

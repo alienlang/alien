@@ -2554,7 +2554,7 @@ def xa_air_opt_h_inline_callee_ok_p(fn, data_kinds):
         valtbl = xa_air_fn_valtbl(fn)
         nrets = xa_list_len(xa_air_fn_rets(fn))
         pure_p = al_equal(xa_air_fn_caps(fn), 0)
-        max_insts = ((64 if (nrets > 1) else 320) if al_truthy(pure_p) else (160 if (nrets > 1) else 180))
+        max_insts = ((64 if (nrets > 1) else 360) if al_truthy(pure_p) else (160 if (nrets > 1) else 180))
         if al_num_eq(nb, 1):
             blk0 = blocks[0]
             insts = xa_air_blk_insts(blk0)
@@ -2583,7 +2583,7 @@ def xa_air_opt_h_inline_callee_ok_p(fn, data_kinds):
         elif ((nb >= 2) and
             (nrets <= 4) and
             al_truthy((
-                al_bool((nb <= (12 if (nrets > 1) else 48)))
+                al_bool((nb <= (12 if (nrets > 1) else 180)))
                 if al_truthy(pure_p)
                 else al_bool((nb <= (28 if (nrets > 1) else 36)))
             ))):
@@ -3277,8 +3277,27 @@ def xa_air_opt_h_inline_insts(insts, i, n, caller_name, caller_caps, cand_map, f
                 if al_num_eq(cnb, 1)
                 else xa_air_opt_h_inline_count_insts_blks(cblocks, 0, cnb, 0)
             )
-            est_max = al_wrap((tot_cni + al_wrap((xa_list_len(cargs) + al_wrap((xa_list_len(dsts) + cnb))))))
-            caller_budget = (360 if al_num_eq(callee_caps, 0) else 300)
+            nargs = xa_list_len(cargs)
+            est_raw = al_wrap((tot_cni + al_wrap((nargs + al_wrap((xa_list_len(dsts) + cnb))))))
+            tiny_leaf = (
+                (xa_air_opt_h_fn_leaf_only_p(callee) if (tot_cni <= 20) else None)
+                if al_num_eq(callee_caps, 0)
+                else None
+            )
+            const_bonus = (
+                (
+                    (
+                        lambda nc:
+                            (al_bool((nc >= 4)) and al_bool((al_wrap((nc * 2)) >= nargs)))
+                    )(xa_air_opt_h_inline_const_args(cargs, cur_vt, 0))
+                    if (nargs >= 4)
+                    else None
+                )
+                if al_num_eq(callee_caps, 0)
+                else None
+            )
+            est_max = ((est_raw >> 2) if (al_truthy(tiny_leaf) or al_truthy(const_bonus)) else est_raw)
+            caller_budget = (1600 if al_truthy(tiny_leaf) else (1200 if al_truthy(const_bonus) else (400 if al_num_eq(callee_caps, 0) else 300)))
             can_inline = (
                 (
                     (
@@ -3349,7 +3368,10 @@ def xa_air_opt_h_inline_insts(insts, i, n, caller_name, caller_caps, cand_map, f
                 post_bid = next_bid1
                 next_bid2 = al_wrap((post_bid + 1))
                 post_params = xa_air_opt_h_inline_post_params(dsts, xa_air_opt_h_inline_post_slot_facts(dsts, xa_air_fn_name(callee), fn_fix_m, xa_air_inst_facts(ins)), None)
-                net_added = al_wrap((tot_cni + al_wrap((bp_emit + cnb))))
+                net_added = (
+                    lambda raw:
+                        ((raw >> 2) if (al_truthy(tiny_leaf) or al_truthy(const_bonus)) else raw)
+                )(al_wrap((tot_cni + al_wrap((bp_emit + cnb)))))
                 return xa_air_opt_h_inline_insts(insts, al_wrap((i + 1)), n, caller_name, caller_caps, cand_map, fn_fix_m, post_bid, post_bn, post_params, None, orig_nb, u2, vt2, cnt2, ub2, bc2, next_bid2, ret_subst, al_wrap((added + net_added)), blks_m1, ex2, None, True)
 
 # Walks caller blocks in RPO order to inline calls, rewrite terminators with ret-subst, and collect split blocks.
@@ -3891,10 +3913,12 @@ def xa_air_opt_h_inline_m4b_fns(funcs, data_kinds):
     return xa_air_w13b_promote_mod(
         xa_air_ipa_ret_sroa(
             xa_air_opt_h_inline_leaf_loops_fns(
-                xa_air_opt_h_inline_local_fns(xa_air_ipa_spec_hof(
-                    xa_air_sroa_clo_fns(xa_air_opt_h_known_clo_local(funcs), data_kinds),
-                    data_kinds
-                ), data_kinds),
+                xa_air_ipa_spec_fixnum(
+                    xa_air_opt_h_inline_local_fns(xa_air_ipa_spec_hof(
+                        xa_air_sroa_clo_fns(xa_air_opt_h_known_clo_local(funcs), data_kinds),
+                        data_kinds
+                    ), data_kinds)
+                ),
                 data_kinds
             ),
             data_kinds

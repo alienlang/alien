@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 170 fns, 0 structs | 62 effectful]
-// effects: sys-exec=9, spawn=2
+// [Alien pure view (go) | 186 fns, 0 structs | 64 effectful]
+// effects: sys-exec=11, spawn=2
 package alien
 
 // Alien semantics helpers used below
@@ -60,6 +60,8 @@ func alEqual(a, b any) bool { // structural equality
 func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
+func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -199,6 +201,7 @@ func alDel(m any, k any) map[any]any {
 	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
+func alApply(fn any, args any) any { _ = args; return fn }
 func alRecv() any { return nil }
 func alValues(xs ...any) []any { return xs }
 
@@ -2613,8 +2616,8 @@ func xalOutputInputAlias(output any, inputs any) any {
 	}
 }
 
-// Normalize target triples (x86-64-linux/x86_64-linux, aarch64-linux/arm64-linux/aarch64/arm64,
-// aarch64-apple-darwin/arm64-darwin/macos-arm64) or return nil on invalid targets.
+// Normalize target triples (x86_64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios,
+// aarch64-apple-ios-sim, x86_64-pc-windows-msvc) or return nil on invalid targets.
 func xalNormTarget(tgt string) any {
 	if (alEqual(tgt, "x86_64-linux") || alEqual(tgt, "x86-64-linux")) {
 		return "x86_64-linux"
@@ -2628,6 +2631,20 @@ func xalNormTarget(tgt string) any {
 		alEqual(tgt, "macos-arm64") ||
 		alEqual(tgt, "arm64-apple-darwin")) {
 		return "aarch64-apple-darwin"
+	} else if (alEqual(tgt, "aarch64-apple-ios") ||
+		alEqual(tgt, "arm64-ios") ||
+		alEqual(tgt, "arm64-apple-ios")) {
+		return "aarch64-apple-ios"
+	} else if (alEqual(tgt, "aarch64-apple-ios-sim") ||
+		alEqual(tgt, "arm64-ios-sim") ||
+		alEqual(tgt, "arm64-apple-ios-sim")) {
+		return "aarch64-apple-ios-sim"
+	} else if (alEqual(tgt, "x86_64-pc-windows-msvc") ||
+		alEqual(tgt, "x86-64-pc-windows-msvc") ||
+		alEqual(tgt, "x86-64-windows") ||
+		alEqual(tgt, "x86_64-windows") ||
+		alEqual(tgt, "win64")) {
+		return "x86_64-pc-windows-msvc"
 	} else {
 		return nil
 	}
@@ -2861,7 +2878,7 @@ func xalBuildManifestTargetTc(manifestPath any, outElf any, compilerBin any, cac
 	tcm := func() any { if ((tcMode == nil) || alEqual(tcMode, "")) { return "" }; return tcMode }()
 	cacc := func() any { if ((cacheDir == nil) || alEqual(cacheDir, "")) { return nil }; return xalCacheDirAccessErr(cacheDir) }()
 	if (ntgt == nil) {
-		return alValues(nil, alCat("Invalid target (expected x86_64-linux, aarch64-linux, or aarch64-apple-darwin): ", target))
+		return alValues(nil, alCat("Invalid target (expected x86_64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, or x86_64-pc-windows-msvc): ", target))
 	} else if alTruthy(cacc) {
 		return alValues(nil, cacc)
 	} else {
@@ -3455,7 +3472,7 @@ func xalBuildManifestPrivate(manifestPath string, outElf string, compiler []any,
 	if (target == nil) {
 		return xalFailStaged(
 			stageInfo,
-			alCat("Invalid target (expected x86_64-linux, aarch64-linux, or aarch64-apple-darwin): ", rawTarget),
+			alCat("Invalid target (expected x86_64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, or x86_64-pc-windows-msvc): ", rawTarget),
 		)
 	} else if ((workers < 0) || (workers > 64)) {
 		return xalFailStaged(stageInfo, "Invalid workers (must be 0..64)")
@@ -3463,6 +3480,10 @@ func xalBuildManifestPrivate(manifestPath string, outElf string, compiler []any,
 		return xalFailStaged(stageInfo, "Invalid bss-size (must be 0..268435456)")
 	} else if alEqual(target, "aarch64-apple-darwin") {
 		return xalBuildMachoManifest(manifestPath, outElf, compiler, cacheDir, wbPair, tTot0)
+	} else if (alEqual(target, "aarch64-apple-ios") ||
+		alEqual(target, "aarch64-apple-ios-sim") ||
+		alEqual(target, "x86_64-pc-windows-msvc")) {
+		return xalBuildExtTargetManifest(target, manifestPath, outElf, compiler, cacheDir, wbPair, tTot0)
 	} else {
 		return xalLetChain(
 			xalFailStaged(stageInfo),
@@ -4139,6 +4160,457 @@ func xalSigOverrideSigs(names XalStrlist, smap XalVecmap, ovr XalStrset, sovr Xa
 			)
 		} else {
 			return xalSigOverrideSigs(alTail(names), smap, ovr, sovr, gmap, umap, cmap)
+		}
+	}
+}
+
+// Read an unsigned 16-bit little-endian integer at byte offset `off` in `bs`.
+// local
+func xalCoffU16le(bs string, off int64) int64 {
+	return (alAt(bs, off) | alWrap(alShl(alAt(bs, alWrap((off + 1))), 8)))
+}
+
+// Read an unsigned 32-bit little-endian integer at byte offset `off` in `bs`.
+// local
+func xalCoffU32le(bs string, off int64) int64 {
+	return ((alAt(bs, off) | alWrap(alShl(alAt(bs, alWrap((off + 1))), 8))) | (alWrap(alShl(alAt(bs, alWrap((off + 2))), 16)) | alWrap(alShl(alAt(bs, alWrap((off + 3))), 24))))
+}
+
+// Encode an unsigned 32-bit big-endian integer as a 4-byte binary string for COFF `.lib` linker member `/`.
+// local
+func xalCoffU32be(v int64) string {
+	return xalBytesOf([]any{(alShr(v, 24) & 255), (alShr(v, 16) & 255), (alShr(v, 8) & 255), (v & 255)})
+}
+
+// Validate a Win64 x86-64 COFF `.obj` header (`IMAGE_FILE_MACHINE_AMD64 == 0x8664` and in-bounds symbol table).
+// local
+func xalCoffX64ValidP(bs string) bool {
+	n := alLen(bs)
+	if (n < 20) {
+		return nil
+	} else {
+		mach := xalCoffU16le(bs, 0)
+		symOff := xalCoffU32le(bs, 8)
+		nsyms := xalCoffU32le(bs, 12)
+		return ((mach == 34404) &&
+			((symOff == 0) || ((symOff >= 20) && (alWrap((symOff + alWrap((nsyms * 18)))) <= n))))
+	}
+}
+
+// Scan up to `lim` bytes in `bs` starting at `i` for a NUL terminator.
+// local
+func xalCoffNulEnd(bs string, i int64, lim int64) int64 {
+	if ((i >= lim) || (alAt(bs, i) == 0)) {
+		return i
+	} else {
+		return xalCoffNulEnd(bs, alWrap((i + 1)), lim)
+	}
+}
+
+// Decode a COFF symbol name at `pos` (8-byte inline short name or `strtab-off + offset` long name).
+// local
+func xalCoffSymName(bs string, pos int64, strtabOff int64, n int64) string {
+	if (xalCoffU32le(bs, pos) == 0) {
+		soff := alWrap((strtabOff + xalCoffU32le(bs, alWrap((pos + 4)))))
+		if ((soff < strtabOff) || (soff >= n)) {
+			return ""
+		} else {
+			return alSub(bs, soff, xalCoffNulEnd(bs, soff, n))
+		}
+	} else {
+		return alSub(bs, pos, xalCoffNulEnd(bs, pos, alWrap((pos + 8))))
+	}
+}
+
+// Collect all defined external symbol names (`SectionNumber > 0`, `StorageClass == 2`) from a COFF `.obj`.
+// local
+func xalCoffExtSymsLoop(bs string, symOff int64, nsyms int64, strtabOff int64, n int64, idx int64, acc XalStrlist) XalStrlist {
+	if (idx >= nsyms) {
+		return reverse(acc)
+	} else {
+		pos := alWrap((symOff + alWrap((idx * 18))))
+		sec := xalCoffU16le(bs, alWrap((pos + 12)))
+		sclass := alAt(bs, alWrap((pos + 16)))
+		naux := alAt(bs, alWrap((pos + 17)))
+		nextIdx := alWrap((idx + alWrap((1 + naux))))
+		if ((sec > 0) && (sec < 32768) && (sclass == 2)) {
+			nm := xalCoffSymName(bs, pos, strtabOff, n)
+			return xalCoffExtSymsLoop(
+				bs,
+				symOff,
+				nsyms,
+				strtabOff,
+				n,
+				nextIdx,
+				func() any { if (alLen(nm) > 0) { return alCons(nm, acc) }; return acc }(),
+			)
+		} else {
+			return xalCoffExtSymsLoop(bs, symOff, nsyms, strtabOff, n, nextIdx, acc)
+		}
+	}
+}
+
+// Right-pad `s` with ASCII spaces to exact width `w` (truncating if longer) for `ar` headers.
+// local
+func xalCoffSpPad(s string, w int64, acc XalStrlist) string {
+	n := alLen(s)
+	if (n >= w) {
+		return alSub(s, 0, w)
+	} else if (alWrap((n + xalListLen(acc))) == w) {
+		return alCat(s, bytesConcat(acc))
+	} else {
+		return xalCoffSpPad(s, w, alCons(" ", acc))
+	}
+}
+
+// Format a 60-byte standard `ar` member header for COFF `.lib` archives.
+// local
+func xalCoffArHdr(name string, sz int64, mode string) string {
+	return alCat(xalCoffSpPad(name, 16, nil), "0           ", "0     ", "0     ", xalCoffSpPad(mode, 8, nil), xalCoffSpPad(alStr(sz), 10, nil), "`\n")
+}
+
+// Repeat `u32be(off)` `cnt` times for the COFF `.lib` first-linker member offset table.
+// local
+func xalCoffRepOff(offB string, cnt int64, acc XalStrlist) string {
+	if (cnt <= 0) {
+		return bytesConcat(acc)
+	} else {
+		return xalCoffRepOff(offB, alWrap((cnt - 1)), alCons(offB, acc))
+	}
+}
+
+// Concatenate `syms` as NUL-terminated strings for the COFF `.lib` first-linker member string table.
+// local
+func xalCoffNulJoin(syms XalStrlist, acc XalStrlist) string {
+	if (syms == nil) {
+		return bytesConcat(reverse(acc))
+	} else {
+		return xalCoffNulJoin(alTail(syms), alCons(bytesByte(0), alCons(alHead(syms), acc)))
+	}
+}
+
+// Pack a single Win64 COFF `.obj` into a standard COFF `.lib` archive (`!<arch>\n` + `/` linker member + `<name>/`).
+// local
+func xalCoffLibPack(memberName string, objBytes string) string {
+	n := alLen(objBytes)
+	symOff := xalCoffU32le(objBytes, 8)
+	nsyms := xalCoffU32le(objBytes, 12)
+	strtabOff := alWrap((symOff + alWrap((nsyms * 18))))
+	syms := func() any { if ((symOff > 0) && (nsyms > 0)) { return xalCoffExtSymsLoop(objBytes, symOff, nsyms, strtabOff, n, 0, nil) }; return nil }()
+	cnt := xalListLen(syms)
+	strTbl := xalCoffNulJoin(syms, nil)
+	tocLen := alWrap((4 + alWrap((alWrap((cnt * 4)) + alLen(strTbl)))))
+	tocPad := func() any { if ((tocLen & 1) == 1) { return "\n" }; return "" }()
+	memOff := alWrap((68 + alWrap((tocLen + alLen(tocPad)))))
+	tocBody := alCat(xalCoffU32be(cnt), xalCoffRepOff(xalCoffU32be(memOff), cnt, nil), strTbl)
+	objPad := func() any { if ((n & 1) == 1) { return "\n" }; return "" }()
+	return bytesConcat(
+		[]any{
+			"!<arch>\n",
+			xalCoffArHdr("/", tocLen, "0"),
+			tocBody,
+			tocPad,
+			xalCoffArHdr(alCat(memberName, "/"), n, "100644"),
+			objBytes,
+			objPad,
+		},
+	)
+}
+
+// Build `xa-compile-air-obj-cli` argv for iOS (`--lib` enforced), iOS-Sim (`--lib`), or Win64 COFF targets.
+// local
+func xalExtObjArgv(compBin string, target string, tcMode string, inFlag string, inVal string, outObj string) XalStrlist {
+	isIos := (alEqual(target, "aarch64-apple-ios") || alEqual(target, "aarch64-apple-ios-sim"))
+	b0 := append(
+		[]any{compBin, "--call", "xa-compile-air-obj-cli", "--", "--target", target},
+		func() any { if alTruthy(isIos) { return []any{"--lib", "--out-obj", outObj} }; return []any{"--out-obj", outObj} }(),
+	)
+	b1 := func() any { if alTruthy(xalO2ModeP(tcMode)) { return append(b0, []any{"-O2"}) }; return append(b0, []any{"-O1"}) }()
+	b2 := func() any {
+		if (stringFind(tcMode, "strict", 0) >= 0) {
+			return append(b1, []any{"--strict-types"})
+		} else if (stringFind(tcMode, "notc", 0) >= 0) {
+			return append(b1, []any{"--no-typecheck"})
+		} else {
+			return b1
+		}
+	}()
+	b3 := func() any { if (stringFind(tcMode, "verify-ir", 0) >= 0) { return append(b2, []any{"--verify-ir"}) }; return b2 }()
+	b4 := func() any { if (stringFind(tcMode, "+fp-contract=fast", 0) >= 0) { return append(b3, []any{"--fp-contract=fast"}) }; return b3 }()
+	lse := func() any { if alTruthy(isIos) { return xalA64LseDdFlag(tcMode) }; return nil }()
+	b5 := func() any { if alTruthy(lse) { return append(b4, []any{lse}) }; return b4 }()
+	return append(b5, []any{inFlag, inVal})
+}
+
+// Compile or reuse the cached iOS Mach-O `.o` or Win64 COFF `.obj` using the verified compiler snapshot and
+// TOCTOU-free staged source copies, with key-bound SHA-256 verification and mode-0600 atomic cache publication.
+// local
+// !caps: (!io !fs !exec !try)
+func xalExtEnsureObj(target string, topoIdxs []int64, fvec []any, ordHashes XalStrlist, srcMap any, compiler []any, tcMode string, cacheDir string) (any, any, any, any) {
+	isWin := alEqual(target, "x86_64-pc-windows-msvc")
+	compKey := alAt(compiler, 1)
+	okey := xalHash16Multi(alCons("ext-obj-v1", alCons(compKey, alCons(target, alCons(tcMode, ordHashes)))))
+	pfx := func() any { if alTruthy(isWin) { return "coff_" }; return "ios_" }()
+	ext := func() any { if alTruthy(isWin) { return ".obj" }; return ".o" }()
+	dom := func() any { if alTruthy(isWin) { return "COFF-OBJ-V1\n" }; return "IOS-OBJ-V1\n" }()
+	objPath := xalPathJoin(cacheDir, alCat(pfx, okey, ext))
+	shaPath := xalPathJoin(cacheDir, alCat(pfx, okey, ".sha256"))
+	cObj := xalReadInput(objPath)
+	cSha := xalReadInput(shaPath)
+	validC := alAnd(
+		stringp(cObj),
+		func() any {
+			return func() any { if alTruthy(isWin) { return xalCoffX64ValidP(cObj) }; return xalMachoArm64ValidP(cObj) }()
+		},
+	)
+	hitP := alAnd(
+		validC,
+		func() any {
+			return (stringp(cSha) && alEqual(xalSha256Hex(alCat(dom, okey, "\n", cObj)), cSha))
+		},
+	)
+	if alTruthy(hitP) {
+		return objPath, cObj, true, nil
+	} else {
+		snap0 := alAt(compiler, 0)
+		compBytes := alVecGetOr(compiler, 7, nil)
+		compBin := func() any {
+			if (stringp(snap0) && (alLen(snap0) > 0)) {
+				return snap0
+			} else if stringp(compBytes) {
+				return xalEnsureCachedCompilerSnap(cacheDir, compKey, compBytes)
+			} else {
+				return nil
+			}
+		}()
+		if (compBin == nil) {
+			return nil, nil, nil, alCat("Cannot materialize private compiler snapshot for ", target, " build")
+		} else {
+			tmpTag := alStr(sysTimeNs())
+			stageDir := alCat(objPath, ".src.", tmpTag)
+			if (!alTruthy(sysMkdir(stageDir))) {
+				return nil, nil, nil, alCat("Cannot create private source staging directory: ", stageDir)
+			} else {
+				stagedPaths, serr := xalMachoStageSrcs(topoIdxs, fvec, srcMap, stageDir, 0, nil)
+				if alTruthy(serr) {
+					xalMachoUnlinkList(stagedPaths)
+					xalRmEmptyStage(stageDir)
+					return nil, nil, nil, serr
+				} else {
+					tmpObj := alCat(objPath, ".tmp.", tmpTag)
+					singleP := (pairp(stagedPaths) && (alTail(stagedPaths) == nil))
+					tmpMan := func() any { if alTruthy(singleP) { return nil }; return alCat(objPath, ".man.", tmpTag) }()
+					_wm := func() any { if alTruthy(tmpMan) { return bytesWriteFile(bytesConcat(xalMachoManLines(stagedPaths, nil)), tmpMan, 384) }; return nil }()
+					argv := xalExtObjArgv(
+						compBin,
+						target,
+						tcMode,
+						func() any { if alTruthy(tmpMan) { return "--aln-manifest" }; return "--file" }(),
+						alOr(tmpMan, func() any { return alHead(stagedPaths) }),
+						tmpObj,
+					)
+					ex := sysExec(argv, "")
+					if alTruthy(tmpMan) {
+						sysUnlink(tmpMan)
+					}
+					xalMachoUnlinkList(stagedPaths)
+					xalRmEmptyStage(stageDir)
+					if (!(alHead(ex) == 0)) {
+						sysUnlink(tmpObj)
+						return nil, nil, nil, alCat(target, " object compile failed: ", nth(2, ex), alHead(alTail(ex)))
+					} else {
+						bs := xalReadInput(tmpObj)
+						if (!(stringp(bs) &&
+							alTruthy(func() any { if alTruthy(isWin) { return xalCoffX64ValidP(bs) }; return xalMachoArm64ValidP(bs) }()))) {
+							sysUnlink(tmpObj)
+							return nil, nil, nil, alCat("Invalid object emitted for ", target)
+						} else {
+							dig := xalSha256Hex(alCat(dom, okey, "\n", bs))
+							tmpSha := alCat(shaPath, ".tmp.", tmpTag)
+							chOk := (alHead(sysExec([]any{"/bin/chmod", "0600", tmpObj}, "")) == 0)
+							pubOk := alAnd(
+								chOk,
+								func() any {
+									return alAnd(
+										bytesWriteFile(dig, tmpSha, 384),
+										func() any {
+											return alAnd(sysRename(tmpObj, objPath), func() any { return sysRename(tmpSha, shaPath) })
+										},
+									)
+								},
+							)
+							if alTruthy(pubOk) {
+								return objPath, bs, nil, nil
+							} else {
+								xaTry(
+									func() any {
+										return sysUnlink(tmpObj)
+									},
+								)
+								xaTry(
+									func() any {
+										return sysUnlink(tmpSha)
+									},
+								)
+								return nil, nil, nil, alCat("Cannot publish cached object: ", objPath)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// Build deterministic JSON link plan sidecar for iOS, iOS-Sim, or Win64 cached static libraries.
+// local
+func xalExtLinkPlanJson(target string, outPath string, objPath string, parseHits int64, parseMisses int64, objHit bool) string {
+	cmd := func() any {
+		if alEqual(target, "aarch64-apple-ios") {
+			return []any{"clang", "-arch", "arm64", "-mios-version-min=17.0", "-Wl,-dead_strip", outPath}
+		} else if alEqual(target, "aarch64-apple-ios-sim") {
+			return []any{"clang", "-arch", "arm64", "-mios-simulator-version-min=17.0", "-Wl,-dead_strip", outPath}
+		} else {
+			return []any{
+				"lld-link",
+				"/nologo",
+				"/subsystem:console",
+				outPath,
+				"kernel32.lib",
+				"ws2_32.lib",
+				"bcrypt.lib",
+				"libcmt.lib",
+			}
+		}
+	}()
+	return bytesConcat(
+		[]any{
+			"{\n",
+			"  \"target\": ",
+			xalJsonStr(target),
+			",\n",
+			"  \"archive\": ",
+			xalJsonStr(outPath),
+			",\n",
+			"  \"object\": ",
+			xalJsonStr(objPath),
+			",\n",
+			"  \"link_cmd\": ",
+			xalMachoJsonArr(cmd, nil),
+			",\n",
+			"  \"mod_parse_hits\": ",
+			alStr(parseHits),
+			",\n",
+			"  \"mod_parse_misses\": ",
+			alStr(parseMisses),
+			",\n",
+			"  \"obj_hit\": ",
+			func() any { if alTruthy(objHit) { return "true" }; return "false" }(),
+			"\n",
+			"}\n",
+		},
+	)
+}
+
+// Incremental cached static-library builder for `aarch64-apple-ios`, `aarch64-apple-ios-sim`, and `x86_64-pc-windows-msvc`.
+// Emits an 8-byte aligned Apple/BSD `__.SYMDEF SORTED` `.a` (iOS/iOS-sim, `--lib`) or standard COFF `.lib` (Win64).
+// !caps: (!io !fs !exec !actors !try)
+func xalBuildExtTargetManifest(target string, manifestPath string, outPath string, compiler []any, cacheDir string, wbPair XalIntpair, tTot0 int64) (any, any) {
+	nw := func() any { if (alHead(wbPair) <= 0) { return 4 }; return alHead(wbPair) }()
+	compKey := alAt(compiler, 1)
+	compilerLabel := alAt(compiler, 2)
+	keyPath := alVecGetOr(compiler, 5, nil)
+	stagingDir := alVecGetOr(compiler, 6, nil)
+	stageInfo := alVecGetOr(compiler, 8, nil)
+	preUpaths := alVecGetOr(compiler, 9, nil)
+	tcMode := alVecGetOr(compiler, 10, "")
+	acrM := xalAcrModeOf(tcMode)
+	isWin := alEqual(target, "x86_64-pc-windows-msvc")
+	tScan0 := sysTimeNs()
+	if (!(alEqual(acrM, ""))) {
+		return xalFailStaged(
+			stageInfo,
+			alCat("--acr / --acr-coop is not supported on --target ", target, " in alien-link"),
+		)
+	} else {
+		userPaths, merr := func() any { if alTruthy(preUpaths) { return alValues(preUpaths, nil) }; return xalReadManifest(manifestPath) }()
+		if alTruthy(merr) {
+			return xalFailStaged(stageInfo, merr)
+		} else {
+			planP := alCat(outPath, func() any { if alTruthy(isWin) { return ".win64-link.json" }; return ".ios-link.json" }())
+			planErr := xalMachoPlanSafeErr(
+				planP,
+				cacheDir,
+				keyPath,
+				stagingDir,
+				compilerLabel,
+				manifestPath,
+				userPaths,
+			)
+			if alTruthy(planErr) {
+				return xalFailStaged(stageInfo, planErr)
+			} else {
+				fstats, srcMap, ferr := xalHashAllSourcesWithSrcs(userPaths, nw)
+				if alTruthy(ferr) {
+					return xalFailStaged(stageInfo, ferr)
+				} else {
+					fvec := alApply(vec, fstats)
+					nUser := alLen(fvec)
+					metas, modOwner, parseHits, parseMisses := xalMachoLoadMetasLoop(0, nUser, fvec, srcMap, compKey, cacheDir, nil, map[any]any{}, 0, 0)
+					scanNs := alWrap((sysTimeNs() - tScan0))
+					tComp0 := sysTimeNs()
+					topoIdxs := xalMachoTopoAll(0, nUser, metas, modOwner, map[any]any{}, nil)
+					ordHashes := xalMachoIdxField(topoIdxs, fvec, 4, nil)
+					objPath, objBytes, objHit, oerr := xalExtEnsureObj(target, topoIdxs, fvec, ordHashes, srcMap, compiler, tcMode, cacheDir)
+					if alTruthy(oerr) {
+						return xalFailStaged(stageInfo, oerr)
+					} else {
+						compNs := alWrap((sysTimeNs() - tComp0))
+						tLnk0 := sysTimeNs()
+						arBytes := func() any { if alTruthy(isWin) { return xalCoffLibPack("app.obj", objBytes) }; return xalBsdArPack("app.o", objBytes) }()
+						planJson := xalExtLinkPlanJson(target, outPath, objPath, parseHits, parseMisses, objHit)
+						linkErr := xalMachoPublishPair(outPath, arBytes, planP, planJson, stageInfo)
+						if alTruthy(linkErr) {
+							return xalFailStaged(stageInfo, linkErr)
+						} else {
+							lnkNs := alWrap((sysTimeNs() - tLnk0))
+							totNs := alWrap((sysTimeNs() - tTot0))
+							outBs := alOr(xalReadInput(outPath), func() any { return "" })
+							outSz := alLen(outBs)
+							xalCleanupStageInfo(stageInfo)
+							return []any{
+								outPath,
+								manifestPath,
+								compilerLabel,
+								cacheDir,
+								nUser,
+								nUser,
+								nil,
+								parseHits,
+								parseMisses,
+								parseHits,
+								parseMisses,
+								objHit,
+								nil,
+								alWrap(alDiv(alWrap((scanNs + 50000)), 100000)),
+								alWrap(alDiv(alWrap((compNs + 50000)), 100000)),
+								0,
+								alWrap(alDiv(alWrap((lnkNs + 50000)), 100000)),
+								alWrap(alDiv(alWrap((totNs + 50000)), 100000)),
+								outSz,
+								alLen(objBytes),
+								0,
+								0,
+								0,
+								0,
+								0,
+								target,
+								planP,
+							}, nil
+						}
+					}
+				}
+			}
 		}
 	}
 }

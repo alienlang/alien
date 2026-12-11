@@ -2386,3 +2386,562 @@
                (dr (xa-air-opt-dce-after-prune pr (or has-hnd has-hcase))))
           (xa-air-opt-l-post-dce-cascade (car dr) (nth 1 pr) t has-hnd has-hcase (fx- rem 1)))))))
 
+;;; ---- High-Arity x86-64 Overflow-Arg Optimizations (Caller Direct-Imm & Callee Leaf Direct-TC) ----
+
+;; True when `v` is an exact signed 32-bit integer immediate encodable in x86-64 `tc_store_imm` (op 150).
+(def- xa-be-x64-ovf-i32-p (v)
+  (and (numberp v) (not (f64p v)) (>= v -2147483648) (<= v 2147483647)))
+
+;; Delete any `[rbp+k]` entry in `m` whose 8-byte range overlaps `[off, off+8)`.
+(def- xa-be-x64-ovf-del-overlap (keys off m)
+  (if (null keys)
+    m
+    (let* ((k (car keys))
+           (d (fx- k off)))
+      (xa-be-x64-ovf-del-overlap (cdr keys) off
+        (if (and (fx> d -8) (fx< d 8)) (del m k) m)))))
+
+;; True when `r11` (scratch reg 11) is provably dead at the head of `xs` (overwritten or clobbered before any read).
+(def- xa-be-x64-r11-dead-at-p (xs)
+  (if (null xs)
+    nil
+    (let* ((ins (car xs))
+           (op (car ins)))
+      (cond
+        ((and (fx= op 2) (fx= (nth 1 ins) 11) (not (fx= (nth 2 ins) 11))) t)
+        ((and (fx= op 1) (fx= (nth 1 ins) 11) (not (fx= (nth 2 ins) 11))) t)
+        ((and (or (fx= op 4) (fx= op 70)) (fx= (nth 1 ins) 11)) t)
+        ((or (fx= op 9) (fx= op 7) (fx= op 21)) t)
+        ((or (fx= op 150)
+             (and (fx= op 1) (not (fx= (nth 2 ins) 11)))
+             (and (fx= op 2) (not (fx= (nth 1 ins) 11)) (not (fx= (nth 2 ins) 11)))
+             (and (fx= op 4) (not (fx= (nth 1 ins) 11)))
+             (and (fx= op 70) (not (fx= (nth 1 ins) 11)))
+             (and (fx= op 71) (not (fx= (nth 2 ins) 11)))
+             (and (fx= op 3) (not (fx= (nth 1 ins) 11)) (not (fx= (nth 3 ins) 11)))
+             (and (fx= op 137) (not (fx= (nth 1 ins) 11)))
+             (and (fx= op 31) (not (fx= (nth 1 ins) 11)))
+             (and (fx= op 10) (not (fx= (nth 1 ins) 11))))
+         (xa-be-x64-r11-dead-at-p (cdr xs)))
+        (t nil)))))
+
+;; Collect consecutive `(71 tc-off 11)` stores into `tc[512..]` at the head of `xs`, returning `(rev-offs . rest)`.
+(def- xa-be-x64-ovf-take-r11-tcstores (xs acc)
+  (if (and (pairp xs)
+           (let ((ins (car xs)))
+             (and (fx= (car ins) 71) (fx>= (nth 1 ins) 512) (fx= (nth 2 ins) 11))))
+    (xa-be-x64-ovf-take-r11-tcstores (cdr xs) (cons (nth 1 (car xs)) acc))
+    (cons acc xs)))
+
+;; Emit `(150 tc-off imm)` for each offset in reversed `offs`, prepending onto `acc`.
+(def- xa-be-x64-ovf-emit-imm150s (offs imm acc)
+  (if (null offs)
+    acc
+    (xa-be-x64-ovf-emit-imm150s (cdr offs) imm (cons (list 150 (car offs) imm) acc))))
+
+;; Straight-line scan folding caller `(2 11 5 off); (71 tc-off 11)+` directly into `(150 tc-off imm)+` when `[rbp+off]` holds `imm`.
+(def- xa-be-x64-fwd-imm-ovf-loop (xs safe-slot-min reg-m slot-m acc chg)
+  (if (null xs)
+    (cons (if chg (reverse acc) nil) chg)
+    (let* ((ins (car xs))
+           (op (car ins))
+           (r1 (cdr xs)))
+      (cond
+        ((and (fx= op 2) (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 5) (has slot-m (nth 3 ins)))
+         (let* ((imm (get slot-m (nth 3 ins)))
+                (tk (xa-be-x64-ovf-take-r11-tcstores r1 nil))
+                (offs (car tk))
+                (rest (cdr tk)))
+           (if (and (pairp offs) (xa-be-x64-r11-dead-at-p rest))
+             (xa-be-x64-fwd-imm-ovf-loop rest safe-slot-min (del reg-m 11) slot-m
+               (xa-be-x64-ovf-emit-imm150s (reverse offs) imm acc) t)
+             (xa-be-x64-fwd-imm-ovf-loop r1 safe-slot-min (put reg-m 11 imm) slot-m (cons ins acc) chg))))
+        ((and (fx= op 142) (fx= (nth 1 ins) 5) (fx< (nth 2 ins) 0) (fx>= (nth 2 ins) safe-slot-min))
+         (let* ((off (nth 2 ins))
+                (imm (nth 3 ins))
+                (sm0 (xa-be-x64-ovf-del-overlap (map-keys slot-m) off slot-m))
+                (sm1 (if (xa-be-x64-ovf-i32-p imm) (put sm0 off imm) sm0)))
+           (xa-be-x64-fwd-imm-ovf-loop r1 safe-slot-min reg-m sm1 (cons ins acc) chg)))
+        ((and (fx= op 3) (fx= (nth 1 ins) 5) (fx< (nth 2 ins) 0) (fx>= (nth 2 ins) safe-slot-min))
+         (let* ((off (nth 2 ins))
+                (src (nth 3 ins))
+                (sm0 (xa-be-x64-ovf-del-overlap (map-keys slot-m) off slot-m))
+                (sm1 (if (has reg-m src) (put sm0 off (get reg-m src)) sm0)))
+           (xa-be-x64-fwd-imm-ovf-loop r1 safe-slot-min reg-m sm1 (cons ins acc) chg)))
+        ((and (fx= op 4) (not (fx= (nth 1 ins) 4)) (not (fx= (nth 1 ins) 5)))
+         (let* ((r (nth 1 ins))
+                (imm (nth 2 ins))
+                (rm1 (if (xa-be-x64-ovf-i32-p imm) (put reg-m r imm) (del reg-m r))))
+           (xa-be-x64-fwd-imm-ovf-loop r1 safe-slot-min rm1 slot-m (cons ins acc) chg)))
+        ((and (fx= op 163) (fx= (nth 1 ins) (nth 2 ins)) (not (fx= (nth 1 ins) 4)) (not (fx= (nth 1 ins) 5)))
+         (xa-be-x64-fwd-imm-ovf-loop r1 safe-slot-min (put reg-m (nth 1 ins) 0) slot-m (cons ins acc) chg))
+        ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 9) (fx= op 21)
+             (fx= op 53) (fx= op 59) (fx= op 60) (fx= op 18) (fx= op 19) (fx= op 20))
+         (xa-be-x64-fwd-imm-ovf-loop r1 safe-slot-min (map) (map) (cons ins acc) chg))
+        ((or (and (or (fx= op 39) (fx= op 136) (fx= op 144) (fx= op 96) (fx= op 98) (fx= op 115) (fx= op 3) (fx= op 142))
+                  (fx= (nth 1 ins) 5))
+             (and (or (fx= op 41) (fx= op 43) (fx= op 45) (fx= op 188) (fx= op 211))
+                  (or (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 5))))
+         (xa-be-x64-fwd-imm-ovf-loop r1 safe-slot-min (map) (map) (cons ins acc) chg))
+        ((or (fx= op 71) (fx= op 150) (fx= op 3) (fx= op 142))
+         (xa-be-x64-fwd-imm-ovf-loop r1 safe-slot-min reg-m slot-m (cons ins acc) chg))
+        (t
+         (xa-be-x64-fwd-imm-ovf-loop r1 safe-slot-min (map) slot-m (cons ins acc) chg))))))
+
+;; Fold caller spilled-immediate overflow-arg loads directly into `(150 tc-off imm)` before dead-slot-stores runs.
+(def xa-be-x64-fwd-imm-ovf-stores (ir safe-slot-min)
+  (if (or (null ir) (fx>= safe-slot-min 0))
+    ir
+    (let ((r (xa-be-x64-fwd-imm-ovf-loop ir safe-slot-min (map) (map) nil nil)))
+      (if (cdr r) (car r) ir))))
+
+;; True when `lbl` is a known noreturn runtime error/trap target that never returns to clobber `tc[512..]`.
+(def- xa-be-x64-tc-ovf-noreturn-p (lbl)
+  (and (stringp lbl)
+       (or (and (fx> (len lbl) 7) (equal (sub lbl 0 7) "rt_err_"))
+           (equal lbl "rt_prim_oob") (equal lbl "rt_prim_oob_val") (equal lbl "rt_div_zero")
+           (equal lbl "rt_sb_cap_err") (equal lbl "rt_sb_stack_err") (equal lbl "rt_sandbox_fuel_err")
+           (equal lbl "rt_gc_oom") (equal lbl "rt_fatal_str") (equal lbl "rt_b_error"))))
+
+;; Fail-closed allowlist: returns nil only when `ins` either leaves `rbp` (reg 5) untouched or accesses it via
+;; canonical prologue/epilogue (`push`/`pop`/`mov rbp,rsp`/`mov rsp,rbp`) or aligned 64-bit `[rbp-k]` load/store.
+(def- xa-be-x64-tc-ovf-bad-rbp-op-p (op ins)
+  (let ((u (xa-be-x64-lv-sc-rw-mask ins 0)))
+    (not
+      (cond
+        ((or (equal ins '(18 5)) (equal ins '(19 5)) (equal ins '(1 5 4)) (equal ins '(1 4 5))) t)
+        ((and (fx= op 2) (fx= (nth 2 ins) 5))
+         (and (not (fx= (nth 1 ins) 5)) (fx< (nth 3 ins) 0) (fx= (fxand (nth 3 ins) 7) 0)))
+        ((and (fx= op 3) (fx= (nth 1 ins) 5))
+         (and (not (fx= (nth 3 ins) 5)) (fx< (nth 2 ins) 0) (fx= (fxand (nth 2 ins) 7) 0)))
+        ((and (fx= op 142) (fx= (nth 1 ins) 5))
+         (and (fx< (nth 2 ins) 0) (fx= (fxand (nth 2 ins) 7) 0)))
+        ((and (fx>= u 0) (fx= (fxand u 32) 0)) t)
+        ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 9) (fx= op 20) (fx= op 21)
+             (fx= op 51) (fx= op 52) (fx= op 54) (fx= op 55) (fx= op 68) (fx= op 75) (fx= op 82) (fx= op 83)
+             (fx= op 85) (fx= op 86) (fx= op 87) (fx= op 88) (fx= op 89) (fx= op 90) (fx= op 91) (fx= op 94)
+             (fx= op 99) (fx= op 100) (fx= op 101) (fx= op 102) (fx= op 116) (fx= op 117) (fx= op 118) (fx= op 119)
+             (fx= op 152) (fx= op 168) (fx= op 179) (fx= op 180) (fx= op 181) (fx= op 184) (fx= op 185) (fx= op 186)
+             (fx= op 191) (fx= op 192) (fx= op 193) (fx= op 194) (fx= op 195) (and (fx>= op 198) (fx<= op 206))
+             (fx= op 208) (fx= op 209) (and (fx>= op 212) (fx<= op 226)) (fx= op 243) (fx= op 244))
+         t)
+        ((or (fx= op 18) (fx= op 19) (fx= op 57) (fx= op 58) (fx= op 63) (fx= op 64) (fx= op 65) (fx= op 66)
+             (fx= op 67) (fx= op 80) (fx= op 84) (fx= op 93) (fx= op 96) (fx= op 98) (fx= op 115) (fx= op 137)
+             (fx= op 138) (fx= op 151) (fx= op 183) (fx= op 207) (fx= op 238))
+         (not (fx= (nth 1 ins) 5)))
+        ((or (fx= op 17) (fx= op 79) (fx= op 81) (fx= op 92) (fx= op 95) (fx= op 97) (fx= op 114))
+         (not (fx= (nth 2 ins) 5)))
+        ((or (fx= op 29) (fx= op 30) (fx= op 69) (fx= op 78) (fx= op 139) (fx= op 189))
+         (and (not (fx= (nth 1 ins) 5)) (not (fx= (nth 2 ins) 5))))
+        (t nil)))))
+
+;; Build CFG adjacency map `lbl -> succ-lbls` for local labels in `ir` to prove true acyclicity (cold-to-epilogue jumps ok).
+(def- xa-be-x64-tc-ovf-cfg-build (xs cur-lbl defs succs-m)
+  (if (null xs)
+    succs-m
+    (let* ((ins (car xs))
+           (op (car ins))
+           (r1 (cdr xs)))
+      (cond
+        ((fx= op 0)
+         (let* ((nlbl (nth 1 ins))
+                (sm1 (if (null cur-lbl) succs-m (put succs-m cur-lbl (cons nlbl (get succs-m cur-lbl))))))
+           (xa-be-x64-tc-ovf-cfg-build r1 nlbl defs sm1)))
+        ((or (fx= op 5) (fx= op 6))
+         (let* ((tgt (nth 2 ins))
+                (sm1 (if (and (not (null cur-lbl)) (has defs tgt))
+                       (put succs-m cur-lbl (cons tgt (get succs-m cur-lbl)))
+                       succs-m)))
+           (xa-be-x64-tc-ovf-cfg-build r1 cur-lbl defs sm1)))
+        ((or (fx= op 7) (fx= op 8))
+         (let* ((tgt (nth 1 ins))
+                (sm1 (if (and (not (null cur-lbl)) (has defs tgt))
+                       (put succs-m cur-lbl (cons tgt (get succs-m cur-lbl)))
+                       succs-m)))
+           (xa-be-x64-tc-ovf-cfg-build r1 nil defs sm1)))
+        ((or (fx= op 21) (fx= op 75) (fx= op 9))
+         (xa-be-x64-tc-ovf-cfg-build r1 nil defs succs-m))
+        (t
+         (xa-be-x64-tc-ovf-cfg-build r1 cur-lbl defs succs-m))))))
+
+;; Iterative three-color DFS (1=gray, 2=black) verifying a local IR CFG has zero cycles.
+(def- xa-be-x64-tc-ovf-dfs (stk color succs-m)
+  (if (null stk)
+    (cons t color)
+    (let* ((top (car stk))
+           (u (car top))
+           (rem (cdr top)))
+      (if (null rem)
+        (xa-be-x64-tc-ovf-dfs (cdr stk) (put color u 2) succs-m)
+        (let* ((v (car rem))
+               (nstk (cons (cons u (cdr rem)) (cdr stk)))
+               (vc (get color v)))
+          (cond
+            ((equal vc 1) (cons nil color))
+            ((equal vc 2) (xa-be-x64-tc-ovf-dfs nstk color succs-m))
+            (t (xa-be-x64-tc-ovf-dfs (cons (cons v (get succs-m v)) nstk) (put color v 1) succs-m))))))))
+
+;; Run three-color cycle detection across all local labels in `ks`.
+(def- xa-be-x64-tc-ovf-acyclic-p (ks color succs-m)
+  (cond
+    ((null ks) t)
+    ((not (null (get color (car ks)))) (xa-be-x64-tc-ovf-acyclic-p (cdr ks) color succs-m))
+    (t
+     (let* ((u (car ks))
+            (r (xa-be-x64-tc-ovf-dfs (list (cons u (get succs-m u))) (put color u 1) succs-m)))
+       (if (null (car r)) nil (xa-be-x64-tc-ovf-acyclic-p (cdr ks) (cdr r) succs-m))))))
+
+;; Whole-function safety scan for acyclic call-free uncounted direct-TC overflow-arg reads; returns `(defs ref-lbls wr-cnt bad-slot)` or nil.
+(def- xa-be-x64-tc-ovf-scan (xs seen-lbls ref-lbls wr-cnt bad-slot has-ovf)
+  (if (null xs)
+    (if has-ovf (list seen-lbls ref-lbls wr-cnt bad-slot) nil)
+    (let* ((ins (car xs))
+           (op (car ins)))
+      (cond
+        ((or (fx= op 53) (fx= op 59) (fx= op 60) (fx= op 177) (fx= op 178)) nil)
+        ((and (fx= op 9) (not (xa-be-x64-tc-ovf-noreturn-p (nth 1 ins)))) nil)
+        ((and (or (fx= op 71) (fx= op 150)) (fx>= (nth 1 ins) 512)) nil)
+        ((and (fx= op 70) (fx= (nth 2 ins) 0)) nil)
+        ((xa-be-x64-tc-ovf-bad-rbp-op-p op ins) nil)
+        ((fx= op 0)
+         (xa-be-x64-tc-ovf-scan (cdr xs) (put seen-lbls (nth 1 ins) t) ref-lbls wr-cnt bad-slot has-ovf))
+        ((or (fx= op 5) (fx= op 6))
+         (xa-be-x64-tc-ovf-scan (cdr xs) seen-lbls (put ref-lbls (nth 2 ins) t) wr-cnt bad-slot has-ovf))
+        ((or (fx= op 7) (fx= op 8))
+         (xa-be-x64-tc-ovf-scan (cdr xs) seen-lbls (put ref-lbls (nth 1 ins) t) wr-cnt bad-slot has-ovf))
+        ((and (fx= op 70) (fx>= (nth 2 ins) 512))
+         (xa-be-x64-tc-ovf-scan (cdr xs) seen-lbls ref-lbls wr-cnt bad-slot t))
+        ((and (fx= op 3) (fx= (nth 1 ins) 5) (fx< (nth 2 ins) 0))
+         (let ((disp (nth 2 ins)))
+           (if (not (fx= (fxand disp 7) 0))
+             nil
+             (let ((prev (get wr-cnt disp)))
+               (xa-be-x64-tc-ovf-scan (cdr xs) seen-lbls ref-lbls
+                 (put wr-cnt disp (if (null prev) 1 (fx+ prev 1))) bad-slot has-ovf)))))
+        ((and (fx= op 2) (fx= (nth 2 ins) 5) (fx< (nth 3 ins) 0))
+         (if (not (fx= (fxand (nth 3 ins) 7) 0))
+           nil
+           (xa-be-x64-tc-ovf-scan (cdr xs) seen-lbls ref-lbls wr-cnt bad-slot has-ovf)))
+        ((and (fx= op 142) (fx= (nth 1 ins) 5) (fx< (nth 2 ins) 0))
+         (xa-be-x64-tc-ovf-scan (cdr xs) seen-lbls ref-lbls wr-cnt (put bad-slot (nth 2 ins) t) has-ovf))
+        (t
+         (xa-be-x64-tc-ovf-scan (cdr xs) seen-lbls ref-lbls wr-cnt bad-slot has-ovf))))))
+
+;; Walk the straight-line entry dominator prefix to map single-write `[rbp+disp]` overflow-arg spill slots to `tc[off]`.
+(def- xa-be-x64-tc-ovf-find-slots (xs ref-lbls wr-cnt bad-slot reg-m slot-m)
+  (if (null xs)
+    slot-m
+    (let* ((ins (car xs))
+           (op (car ins)))
+      (cond
+        ((or (fx= op 7) (fx= op 8) (fx= op 9) (fx= op 21)) slot-m)
+        ((and (fx= op 0) (has ref-lbls (nth 1 ins))) slot-m)
+        ((and (fx= op 70) (fx>= (nth 2 ins) 512))
+         (xa-be-x64-tc-ovf-find-slots (cdr xs) ref-lbls wr-cnt bad-slot
+           (put reg-m (nth 1 ins) (nth 2 ins)) slot-m))
+        ((and (fx= op 2) (fx= (nth 2 ins) 5) (has slot-m (nth 3 ins)))
+         (xa-be-x64-tc-ovf-find-slots (cdr xs) ref-lbls wr-cnt bad-slot
+           (put reg-m (nth 1 ins) (get slot-m (nth 3 ins))) slot-m))
+        ((fx= op 1)
+         (let* ((dst (nth 1 ins))
+                (src (nth 2 ins))
+                (rm1 (if (has reg-m src) (put reg-m dst (get reg-m src)) (del reg-m dst))))
+           (xa-be-x64-tc-ovf-find-slots (cdr xs) ref-lbls wr-cnt bad-slot rm1 slot-m)))
+        ((and (fx= op 3) (fx= (nth 1 ins) 5) (fx< (nth 2 ins) 0))
+         (let* ((disp (nth 2 ins))
+                (src (nth 3 ins))
+                (sm1 (if (and (not (has bad-slot disp)) (equal (get wr-cnt disp) 1) (has reg-m src))
+                       (put slot-m disp (get reg-m src))
+                       slot-m)))
+           (xa-be-x64-tc-ovf-find-slots (cdr xs) ref-lbls wr-cnt bad-slot reg-m sm1)))
+        ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 10) (fx= op 22) (fx= op 28) (fx= op 31)
+             (fx= op 137) (fx= op 150) (fx= op 71) (fx= op 18) (fx= op 20) (fx= op 142) (fx= op 3))
+         (xa-be-x64-tc-ovf-find-slots (cdr xs) ref-lbls wr-cnt bad-slot reg-m slot-m))
+        ((or (fx= op 2) (fx= op 4) (fx= op 11) (fx= op 12) (fx= op 16) (fx= op 70)
+             (and (fx>= op 23) (fx<= op 27)) (and (fx>= op 32) (fx<= op 36)) (fx= op 163))
+         (xa-be-x64-tc-ovf-find-slots (cdr xs) ref-lbls wr-cnt bad-slot (del reg-m (nth 1 ins)) slot-m))
+        (t
+         (xa-be-x64-tc-ovf-find-slots (cdr xs) ref-lbls wr-cnt bad-slot (map) slot-m))))))
+
+;; Drop single-write entry copies into `slot-m` and rewrite every `[rbp+disp]` read directly to `(70 dst off)`.
+(def- xa-be-x64-tc-ovf-rewrite (xs slot-m acc)
+  (if (null xs)
+    (reverse acc)
+    (let* ((ins (car xs))
+           (op (car ins))
+           (r1 (cdr xs)))
+      (cond
+        ((and (fx= op 70) (fx= (nth 1 ins) 11) (fx>= (nth 2 ins) 512)
+              (pairp r1)
+              (let ((n1 (car r1)))
+                (and (fx= (car n1) 3) (fx= (nth 1 n1) 5) (fx= (nth 3 n1) 11) (has slot-m (nth 2 n1))))
+              (xa-be-x64-r11-dead-at-p (cdr r1)))
+         (xa-be-x64-tc-ovf-rewrite (cdr r1) slot-m acc))
+        ((and (fx= op 3) (fx= (nth 1 ins) 5) (has slot-m (nth 2 ins)))
+         (xa-be-x64-tc-ovf-rewrite r1 slot-m acc))
+        ((and (fx= op 2) (fx= (nth 2 ins) 5) (has slot-m (nth 3 ins)))
+         (xa-be-x64-tc-ovf-rewrite r1 slot-m (cons (list 70 (nth 1 ins) (get slot-m (nth 3 ins))) acc)))
+        (t
+         (xa-be-x64-tc-ovf-rewrite r1 slot-m (cons ins acc)))))))
+
+;; Eliminate eager `tc[512..] -> [rbp-k]` prologue/entry copies in acyclic call-free uncounted functions via direct `tc_load` (op 70).
+(def xa-be-x64-tc-ovf-leaf-fwd (ir)
+  (if (null ir)
+    ir
+    (let ((sc (xa-be-x64-tc-ovf-scan ir (map) (map) (map) (map) nil)))
+      (if (null sc)
+        ir
+        (let* ((defs (nth 0 sc))
+               (succs-m (xa-be-x64-tc-ovf-cfg-build ir nil defs (map))))
+          (if (not (xa-be-x64-tc-ovf-acyclic-p (map-keys defs) (map) succs-m))
+            ir
+            (let ((slot-m (xa-be-x64-tc-ovf-find-slots ir (nth 1 sc) (nth 2 sc) (nth 3 sc) (map) (map))))
+              (if (fx= (map-len slot-m) 0)
+                ir
+                (xa-be-x64-tc-ovf-rewrite ir slot-m nil)))))))))
+
+;;; ---- Whole-Program IPA Known-Fixnum Specialization (`xa-air-ipa-spec-fixnum`) ----
+
+;; Map each entry parameter name of `params` to its 0-based index (excluding params already annotated `"fix"`).
+(def- xa-air-ipa-fix-pidx-map (params (idx i64) acc)
+  (if (null params)
+    acc
+    (let* ((p (car params))
+           (nm (xa-air-v-param-name p))
+           (ty (str (xa-air-v-param-type p)))
+           (pf (xa-air-v-param-facts p)))
+      (xa-air-ipa-fix-pidx-map (cdr params) (fx+ idx 1)
+        (if (and (equal ty "val") (not (xa-air-v-has-fact-p pf "fix")))
+          (put acc nm idx)
+          acc)))))
+
+;; Scan entry block instructions for `(h.check (kind fix) (var p))` guards, returning map `param-idx -> t`.
+(def- xa-air-ipa-fix-scan-entry (insts (i i64) (n i64) pidx-m acc)
+  (if (fx>= i n)
+    acc
+    (let* ((ins (vec-ref insts i))
+           (op (str (xa-air-inst-op ins)))
+           (args (xa-air-inst-args ins))
+           (nacc
+             (if (and (equal op "h.check") (pairp args) (pairp (cdr args))
+                      (eq (xa-air-v-op-tag (car args)) 'imm-kind)
+                      (equal (xa-air-v-op-arg1 (car args)) "fix")
+                      (eq (xa-air-v-op-tag (cadr args)) 'var))
+               (let ((idx (get pidx-m (xa-air-v-op-arg1 (cadr args)))))
+                 (if (null idx) acc (put acc idx t)))
+               acc)))
+      (xa-air-ipa-fix-scan-entry insts (fx+ i 1) n pidx-m nacc))))
+
+;; Collect pure single-return candidates with `>= 2` entry `h.check fix` param guards and zero entry predecessors into `fn-name -> (fn . fix-idx-m)`.
+(def- xa-air-ipa-fix-cands (funcs acc)
+  (if (null funcs)
+    acc
+    (let* ((fn (car funcs))
+           (blks (xa-air-fn-blocks fn))
+           (nb (vec-len blks))
+           (blkidx (xa-air-fn-blkidx fn))
+           (nacc
+             (if (and (equal (xa-air-fn-caps fn) 0)
+                      (fx= (xa-list-len (xa-air-fn-rets fn)) 1)
+                      (fx>= nb 1)
+                      (not (null blkidx))
+                      (not (xa-air-opt-h-inline-fn-forbidden-attr-p fn))
+                      (not (xa-air-ipa-has-handler-p blks 0 nb))
+                      (not (xa-air-opt-h-inline-entry-has-pred-p blks 0 nb blkidx)))
+               (let* ((blk0 (vec-ref blks 0))
+                      (pidx-m (xa-air-ipa-fix-pidx-map (xa-air-blk-params blk0) 0 (map)))
+                      (insts (xa-air-blk-insts blk0))
+                      (fm (if (fx< (map-len pidx-m) 2) (map)
+                            (xa-air-ipa-fix-scan-entry insts 0 (vec-len insts) pidx-m (map)))))
+                 (if (fx>= (map-len fm) 2) (put acc (xa-air-fn-name fn) (cons fn fm)) acc))
+               acc)))
+      (xa-air-ipa-fix-cands (cdr funcs) nacc))))
+
+;; Check whether every incoming edge operand in `edges` at param slot `pos` satisfies `xa-air-ipa-fix-op-p`.
+(def- xa-air-ipa-fix-edges-ok-p (edges (pos i64) blks vt inc-m (fuel i64))
+  (cond
+    ((null edges) t)
+    ((let ((args (car edges)))
+       (and (fx< pos (xa-list-len args))
+            (xa-air-ipa-fix-op-p (nth pos args) blks vt inc-m fuel)))
+     (xa-air-ipa-fix-edges-ok-p (cdr edges) pos blks vt inc-m fuel))
+    (t nil)))
+
+;; Find 0-based index of `nm` in block parameter list `bparams`, or -1 if absent.
+(def- xa-air-ipa-fix-bp-pos (bparams nm (i i64))
+  (cond
+    ((null bparams) -1)
+    ((equal (xa-air-v-param-name (car bparams)) nm) i)
+    (t (xa-air-ipa-fix-bp-pos (cdr bparams) nm (fx+ i 1)))))
+
+;; True when `opnd` is provably `"fix"` in `caller` (fixnum immediate, `"fix"` fact, fix-producing op, or all-fix phi).
+(def- xa-air-ipa-fix-op-p (opnd blks vt inc-m (fuel i64))
+  (let ((tag (xa-air-v-op-tag opnd)))
+    (cond
+      ((eq tag 'imm-i)
+       (let ((v (xa-air-v-op-arg1 opnd)))
+         (and (numberp v) (not (f64p v)) (xa-air-l-fixnum-fits v))))
+      ((eq tag 'var)
+       (let* ((vn (xa-air-v-op-arg1 opnd))
+              (ve (get vt vn)))
+         (cond
+           ((null ve) nil)
+           ((xa-air-v-has-fact-p (nth 2 ve) "fix") t)
+           ((and (fx>= (nth 3 ve) 0) (fx>= (nth 4 ve) 0))
+            (let* ((ins (vec-ref (xa-air-blk-insts (vec-ref blks (nth 3 ve))) (nth 4 ve)))
+                   (op (str (xa-air-inst-op ins)))
+                   (args (xa-air-inst-args ins)))
+              (or (equal (xa-air-opt-h-def-proven-fact op args) "fix")
+                  (and (equal op "h.check") (pairp args)
+                       (eq (xa-air-v-op-tag (car args)) 'imm-kind)
+                       (equal (xa-air-v-op-arg1 (car args)) "fix")))))
+           ((and (fx> fuel 0) (fx> (nth 3 ve) 0) (fx< (nth 4 ve) 0))
+            (let* ((blk (vec-ref blks (nth 3 ve)))
+                   (pos (xa-air-ipa-fix-bp-pos (xa-air-blk-params blk) vn 0))
+                   (eds (get inc-m (xa-air-blk-name blk))))
+              (and (fx>= pos 0) (pairp eds)
+                   (xa-air-ipa-fix-edges-ok-p eds pos blks vt inc-m (fx- fuel 1)))))
+           (t nil))))
+      (t nil))))
+
+;; True when every argument index in `fix-idx-m` of `cargs` is provably `"fix"` in `caller`.
+(def- xa-air-ipa-fix-args-ok-p (cargs (idx i64) fix-idx-m blks vt inc-m)
+  (cond
+    ((null cargs) t)
+    ((and (has fix-idx-m idx) (not (xa-air-ipa-fix-op-p (car cargs) blks vt inc-m 2))) nil)
+    (t (xa-air-ipa-fix-args-ok-p (cdr cargs) (fx+ idx 1) fix-idx-m blks vt inc-m))))
+
+;; Annotate entry parameters whose index is in `fix-idx-m` with `"fix"` fact.
+(def- xa-air-ipa-fix-add-pfacts (params (idx i64) fix-idx-m acc)
+  (if (null params)
+    (reverse acc)
+    (let* ((p (car params))
+           (nm (xa-air-v-param-name p))
+           (ty (xa-air-v-param-type p))
+           (pf (xa-air-v-param-facts p))
+           (np (if (and (has fix-idx-m idx) (not (xa-air-v-has-fact-p pf "fix")))
+                 (list nm ty (cons "fix" pf))
+                 p)))
+      (xa-air-ipa-fix-add-pfacts (cdr params) (fx+ idx 1) fix-idx-m (cons np acc)))))
+
+;; Clone `fn` into a private specialized worker `new-name` with `"fix"` facts on all checked entry parameters.
+(def- xa-air-ipa-fix-make-clone (fn fix-idx-m new-name)
+  (let* ((blks (xa-air-fn-blocks fn))
+         (nb (vec-len blks))
+         (blk0 (vec-ref blks 0))
+         (nparams (xa-air-ipa-fix-add-pfacts (xa-air-blk-params blk0) 0 fix-idx-m nil))
+         (nblk0 (xa-air-mk-blk 0 (xa-air-blk-name blk0) nparams (xa-air-blk-insts blk0)
+                  (xa-air-blk-term blk0) (xa-air-blk-attrs blk0)))
+         (nblks (xa-air-opt-h-merge-blks blks 0 nb (put (map) 0 nblk0) nil))
+         (nattrs (xa-air-ipa-strip-clone-attrs (xa-air-fn-attrs fn) nil))
+         (cfn (xa-air-mk-fn new-name nparams (xa-air-fn-rets fn) (xa-air-fn-effects fn)
+                (xa-air-fn-caps fn) nblks (xa-air-fn-valtbl fn) (xa-air-fn-valord fn)
+                (xa-air-fn-blkidx fn) nattrs)))
+    (xa-air-opt-rebuild-fn cfn nblks)))
+
+;; Rewrite eligible direct `call` instructions in one block to target `"fix"`-specialized clones (cap 64 clones/module).
+(def- xa-air-ipa-fix-rw-insts (insts (i i64) (n i64) caller-nm blks vt inc-m cands st acc chg)
+  (if (fx>= i n)
+    (list (if chg (xa-air-list-to-vec (reverse acc)) insts) st chg)
+    (let* ((ins (vec-ref insts i))
+           (op (str (xa-air-inst-op ins)))
+           (args (xa-air-inst-args ins))
+           (attrs (xa-air-inst-attrs ins))
+           (cn (if (and (equal op "call") (pairp args)
+                        (eq (xa-air-v-op-tag (car args)) 'imm-sym)
+                        (not (xa-air-v-has-attr-p attrs "noinline"))
+                        (not (xa-air-v-has-attr-p attrs "ret-guard"))
+                        (not (xa-air-v-has-attr-p attrs "cap"))
+                        (not (xa-air-v-has-attr-p attrs "caps"))
+                        (not (xa-air-v-has-attr-p attrs "unique")))
+                 (str (xa-air-v-op-arg1 (car args)))
+                 nil))
+           (ent (if (or (null cn) (equal cn caller-nm)) nil (get cands cn))))
+      (if (and (not (null ent))
+               (fx= (xa-list-len (cdr args)) (xa-list-len (xa-air-fn-params (car ent))))
+               (xa-air-ipa-fix-args-ok-p (cdr args) 0 (cdr ent) blks vt inc-m))
+        (let* ((cl-m (nth 0 st))
+               (fm (nth 1 st))
+               (clones (nth 2 st))
+               (cnt (nth 3 st))
+               (existing (get cl-m cn)))
+          (cond
+            ((not (null existing))
+             (let ((nins (xa-air-mk-inst (xa-air-inst-dsts ins) op (cons (list 'imm-sym existing) (cdr args))
+                           (xa-air-inst-facts ins) (xa-air-inst-src ins) attrs)))
+               (xa-air-ipa-fix-rw-insts insts (fx+ i 1) n caller-nm blks vt inc-m cands st (cons nins acc) t)))
+            ((fx>= cnt 64)
+             (xa-air-ipa-fix-rw-insts insts (fx+ i 1) n caller-nm blks vt inc-m cands st (cons ins acc) chg))
+            (t
+             (let* ((new-nm (car (xa-air-ipa-fresh-name (cat cn "__fx") 0 fm)))
+                    (cfn (xa-air-ipa-fix-make-clone (car ent) (cdr ent) new-nm))
+                    (nst (list (put cl-m cn new-nm) (put fm new-nm cfn) (cons cfn clones) (fx+ cnt 1)))
+                    (nins (xa-air-mk-inst (xa-air-inst-dsts ins) op (cons (list 'imm-sym new-nm) (cdr args))
+                            (xa-air-inst-facts ins) (xa-air-inst-src ins) attrs)))
+               (xa-air-ipa-fix-rw-insts insts (fx+ i 1) n caller-nm blks vt inc-m cands nst (cons nins acc) t)))))
+        (xa-air-ipa-fix-rw-insts insts (fx+ i 1) n caller-nm blks vt inc-m cands st (cons ins acc) chg)))))
+
+;; Rewrite all blocks of one caller function for `xa-air-ipa-spec-fixnum`.
+(def- xa-air-ipa-fix-rw-blks (blks (b i64) (nb i64) caller-nm vt inc-m cands st acc chg)
+  (if (fx>= b nb)
+    (list (if chg (xa-air-list-to-vec (reverse acc)) blks) st chg)
+    (let* ((blk (vec-ref blks b))
+           (insts (xa-air-blk-insts blk))
+           (r (xa-air-ipa-fix-rw-insts insts 0 (vec-len insts) caller-nm blks vt inc-m cands st nil nil))
+           (nblk (if (nth 2 r)
+                   (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk)
+                     (nth 0 r) (xa-air-blk-term blk) (xa-air-blk-attrs blk))
+                   blk)))
+      (xa-air-ipa-fix-rw-blks blks (fx+ b 1) nb caller-nm vt inc-m cands (nth 1 r)
+        (cons nblk acc) (or chg (nth 2 r))))))
+
+;; True when `blks[b..nb)` contains any direct `call` targeting a candidate in `cands`.
+(def- xa-air-ipa-fix-has-site-p (blks (b i64) (nb i64) caller-nm cands)
+  (cond
+    ((fx>= b nb) nil)
+    ((xa-air-opt-h-inline-insts-site-p (xa-air-blk-insts (vec-ref blks b)) 0
+       (vec-len (xa-air-blk-insts (vec-ref blks b))) cands caller-nm)
+     t)
+    (t (xa-air-ipa-fix-has-site-p blks (fx+ b 1) nb caller-nm cands))))
+
+;; Loop over all module functions rewriting provably-`"fix"` calls to specialized clones.
+(def- xa-air-ipa-fix-fns-loop (fns cands st acc chg)
+  (if (null fns)
+    (list (reverse acc) st chg)
+    (let* ((fn (car fns))
+           (blks (xa-air-fn-blocks fn))
+           (nb (vec-len blks))
+           (nm (xa-air-fn-name fn)))
+      (if (not (xa-air-ipa-fix-has-site-p blks 0 nb nm cands))
+        (xa-air-ipa-fix-fns-loop (cdr fns) cands st (cons fn acc) chg)
+        (let* ((inc-m (xa-air-ipa-collect-inc blks 0 nb (map)))
+               (r (xa-air-ipa-fix-rw-blks blks 0 nb nm (xa-air-fn-valtbl fn) inc-m cands st nil nil))
+               (nfn (if (nth 2 r) (xa-air-opt-rebuild-fn fn (nth 0 r)) fn)))
+          (xa-air-ipa-fix-fns-loop (cdr fns) cands (nth 1 r) (cons nfn acc) (or chg (nth 2 r))))))))
+
+;; Count how many call-site operands in `cargs` are compile-time constants (`h.const` / imm) in `vt`.
+(def xa-air-opt-h-inline-const-args (cargs vt (acc i64))
+  (if (null cargs)
+    acc
+    (let* ((op (car cargs))
+           (tag (xa-air-v-op-tag op))
+           (is-c (cond
+                   ((or (eq tag 'imm-i) (eq tag 'imm-nil) (eq tag 'imm-t)) t)
+                   ((eq tag 'var)
+                    (let ((ve (get vt (xa-air-v-op-arg1 op))))
+                      (and (not (null ve)) (equal (nth 5 ve) "h.const"))))
+                   (t nil))))
+      (xa-air-opt-h-inline-const-args (cdr cargs) vt (if is-c (fx+ acc 1) acc)))))
+
+;; Whole-program `-O2` IPA specialization: clones pure functions with `>= 2` entry `h.check fix` param guards into
+;; private `*_fx` workers with `"fix"` param facts for direct call sites passing provably-`"fix"` arguments.
+(def xa-air-ipa-spec-fixnum (funcs)
+  (let ((cands (xa-air-ipa-fix-cands funcs (map))))
+    (if (fx= (map-len cands) 0)
+      funcs
+      (let* ((fm (xa-air-sroa-fn-map funcs (map)))
+             (r (xa-air-ipa-fix-fns-loop funcs cands (list (map) fm nil 0) nil nil)))
+        (if (not (nth 2 r))
+          funcs
+          (xa-append-fast (nth 0 r) (reverse (nth 2 (nth 1 r)))))))))
+
