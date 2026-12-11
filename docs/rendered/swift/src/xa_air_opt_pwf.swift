@@ -756,7 +756,7 @@ func xaAirPwfRoFns(_ fns: Any?, _ acc: Any?) -> Any? {
         let nb = (vecp(blks) ? Int64(blks.count) : 0)
         return xaAirPwfRoFns(
             fns.1,
-            ((nb > 0 && xaAirPwfRoBlksP(blks, 0, nb) != nil) ? acc.merging([xaAirFnName(fn): true]) { _, new in new } : acc)
+            ((nb > 0 && xaAirPwfRoBlksP(blks, 0, nb) != nil) ? acc.merging([String(xaAirFnName(fn)): true]) { _, new in new } : acc)
         )
     }
 }

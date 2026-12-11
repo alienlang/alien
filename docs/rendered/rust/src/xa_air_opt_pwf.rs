@@ -973,7 +973,7 @@ pub fn xa_air_pwf_ro_fns(fns: Val, acc: Val) -> Val {
         let blks = xa_air_fn_blocks(fn_);
         let nb = (if vecp(blks) { blks.len() } else { 0 });
         xa_air_pwf_ro_fns(tail(fns), if ((nb > 0) && al_truthy(&(xa_air_pwf_ro_blks_p(blks, 0, nb)))) {
-            map_put(acc, xa_air_fn_name(fn_), true)
+            map_put(acc, xa_air_fn_name(fn_).to_string(), true)
         } else {
             acc
         })

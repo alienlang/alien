@@ -5791,7 +5791,11 @@ func xaAirIpaLrLpresPass(rpo any, idom any, blks any, blkidx any, fname any, p0n
 		} else {
 			domSt := func() any {
 				if (b == 0) {
-					return alPut(map[any]any{}, p0nm, true)
+					if alEq(alGet(bmap, "0:0"), alSym("bad")) {
+						return map[any]any{}
+					} else {
+						return alPut(map[any]any{}, p0nm, true)
+					}
 				} else {
 					d := alGet(idom, b)
 					if (d == nil) {

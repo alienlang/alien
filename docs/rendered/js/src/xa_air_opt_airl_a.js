@@ -3648,7 +3648,7 @@ function xaAirIpaLrLpresPass(rpo, idom, blks, blkidx, fname, p0nm, bmap, exM, ok
     } else {
       const domSt = (
         (b === 0n)
-          ? mapPut(new Map(), p0nm, true)
+          ? (al_eq((bmap.get("0:0") ?? null), sym("bad")) ? new Map() : mapPut(new Map(), p0nm, true))
           : (() => {
             const d = (idom.get(b) ?? null);
             if ((d === null)) {

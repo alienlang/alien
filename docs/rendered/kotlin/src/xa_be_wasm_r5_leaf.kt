@@ -2750,7 +2750,7 @@ fun xaBeWasmFnHasF64LoadxP(blks: Any?, bi: Any?, nb: Any?): Any? {
     }
 }
 
-// True when block named `bnm` in `blks[0..nb)` is a 0-inst block returning `(var iv-nm)` directly.
+// True when block named `bnm` in `blks[0..nb)` is a 0-param, 0-inst block returning `(var iv-nm)` directly.
 private fun xaBeWasmF64x2RetIvBlkP(blks: Any?, i: Any?, nb: Any?, bnm: Any?, ivNm: Any?): Any? {
     if (i >= nb) {
         return null
@@ -2758,7 +2758,8 @@ private fun xaBeWasmF64x2RetIvBlkP(blks: Any?, i: Any?, nb: Any?, bnm: Any?, ivN
         val b = xaAirVBlkAt(blks, i)
         if (xaAirBlkName(b).toString() == bnm) {
             val tm = xaAirBlkTerm(b)
-            return (xaAirVNinsts(xaAirBlkInsts(b)) == 0L &&
+            return (xaAirBlkParams(b) == null &&
+                xaAirVNinsts(xaAirBlkInsts(b)) == 0L &&
                 tm != null &&
                 xaAirTermOp(tm).toString() == "ret" &&
                 xaListLen(xaAirTermArgs(tm)) == 1L &&
@@ -2771,7 +2772,7 @@ private fun xaBeWasmF64x2RetIvBlkP(blks: Any?, i: Any?, nb: Any?, bnm: Any?, ivN
 }
 
 // True when `ins` matches `(= (d f64) (l.loadx (type f64) base iv (i 1) (i off)))` with `iv` matching `iv-nm` and `base` in `bm`.
-private fun xaBeWasmF64x2LdP(ins: Any?, ivNm: Any?, bm: Any?): Any? {
+private fun xaBeWasmF64x2LdP(ins: Any?, ivNm: Any?, bm: Any?, tiv32: Any?): Any? {
     val op = xaAirInstOp(ins).toString()
     val `as` = xaAirInstArgs(ins)
     val ds = xaAirInstDsts(ins)
@@ -2785,10 +2786,11 @@ private fun xaBeWasmF64x2LdP(ins: Any?, ivNm: Any?, bm: Any?): Any? {
         xaAirVOpTag(nth(3L, `as`)) == "imm-i" &&
         xaAirVOpArg1(nth(3L, `as`)) == 1L &&
         xaAirVOpTag(nth(4L, `as`)) == "imm-i" &&
-        xaAirVOpArg1(nth(4L, `as`)) >= 0L) {
+        xaAirVOpArg1(nth(4L, `as`)) >= 0L &&
+        xaAirVOpArg1(nth(4L, `as`)) <= 4294967295L) {
         val bnm = (xaAirVOpArg1(nth(1L, `as`))).toString()
         val bloc = bm[bnm]
-        if (bloc == null) {
+        if (bloc == null || (tiv32 != null && bloc == tiv32)) {
             return null
         } else {
             return listOf(xaAirVDstName(ds.first).toString(), bloc, xaAirVOpArg1(nth(4L, `as`)))
@@ -2908,9 +2910,14 @@ fun xaBeWasmF64x2MatchDist(blks: Any?, bi: Any?, le: Any?, ivSym: Any?, bm: Any?
             !(n1 == 8L) ||
             n2 < 1L ||
             n2 > 2L ||
+            xaAirBlkParams(b1) != null ||
+            xaAirBlkParams(b2) != null ||
             !(xaAirTermOp(t0).toString() == "br") ||
+            !(xaListLen(xaAirTermArgs(t0)) == 3L) ||
             !(xaAirTermOp(t1).toString() == "br") ||
-            !(xaAirTermOp(t2).toString() == "jump")) {
+            !(xaListLen(xaAirTermArgs(t1)) == 3L) ||
+            !(xaAirTermOp(t2).toString() == "jump") ||
+            !(xaListLen(xaAirTermArgs(t2)) == 1L)) {
             return null
         } else {
             val in00 = xaAirVInstAt(i0, 0L)
@@ -2920,37 +2927,48 @@ fun xaBeWasmF64x2MatchDist(blks: Any?, bi: Any?, le: Any?, ivSym: Any?, bm: Any?
             val ivbNm = if (ivbOk != null) xaAirVDstName(xaAirInstDsts(in00).first).toString() else ""
             val in0c = xaAirVInstAt(i0, n0 - 1L)
             val endR = run {
-                if (n0 == 3L) {
-                    val in01 = xaAirVInstAt(i0, 1L)
-                    val eok = xaAirInstOp(in01).toString() == "l.val.bits"
-                    val enm = if (eok != null) xaAirVDstName(xaAirInstDsts(in01).first).toString() else ""
-                    if (eok != null &&
-                        xaAirInstOp(in0c).toString() == "l.lt" &&
+                when {
+                    n0 == 3L -> {
+                        val in01 = xaAirVInstAt(i0, 1L)
+                        val eok = xaAirInstOp(in01).toString() == "l.val.bits"
+                        val enm = if (eok != null) xaAirVDstName(xaAirInstDsts(in01).first).toString() else ""
+                        if (eok != null &&
+                            xaAirInstOp(in0c).toString() == "l.lt" &&
+                            xaAirVOpTag(nth(0L, xaAirInstArgs(in0c))) == "var" &&
+                            (xaAirVOpArg1(nth(0L, xaAirInstArgs(in0c)))).toString() == ivbNm &&
+                            xaAirVOpTag(nth(1L, xaAirInstArgs(in0c))) == "var" &&
+                            (xaAirVOpArg1(nth(1L, xaAirInstArgs(in0c)))).toString() == enm) {
+                            nth(0L, xaAirInstArgs(in01))
+                        } else {
+                            null
+                        }
+                    }
+                    (xaAirInstOp(in0c).toString() == "l.lt" &&
                         xaAirVOpTag(nth(0L, xaAirInstArgs(in0c))) == "var" &&
                         (xaAirVOpArg1(nth(0L, xaAirInstArgs(in0c)))).toString() == ivbNm &&
-                        xaAirVOpTag(nth(1L, xaAirInstArgs(in0c))) == "var" &&
-                        (xaAirVOpArg1(nth(1L, xaAirInstArgs(in0c)))).toString() == enm) {
-                        nth(0L, xaAirInstArgs(in01))
-                    } else {
+                        xaAirVOpTag(nth(1L, xaAirInstArgs(in0c))) == "imm-i") -> {
+                        nth(1L, xaAirInstArgs(in0c))
+                    }
+                    else -> {
                         null
                     }
-                } else if (xaAirInstOp(in0c).toString() == "l.lt" &&
-                    xaAirVOpTag(nth(0L, xaAirInstArgs(in0c))) == "var" &&
-                    (xaAirVOpArg1(nth(0L, xaAirInstArgs(in0c)))).toString() == ivbNm &&
-                    xaAirVOpTag(nth(1L, xaAirInstArgs(in0c))) == "imm-i") {
-                    nth(1L, xaAirInstArgs(in0c))
-                } else {
-                    null
                 }
             }
-            val cmp0Ok = (ivbOk != null && endR != null)
+            val c0Dst = if (ivbOk != null && pairp(xaAirInstDsts(in0c))) xaAirVDstName(xaAirInstDsts(in0c).first).toString() else ""
+            val t0Cond = nth(0L, xaAirTermArgs(t0))
+            val cmp0Ok = (ivbOk != null &&
+                endR != null &&
+                xaAirVOpTag(t0Cond) == "var" &&
+                xaAirVOpArg1(t0Cond).toString() == c0Dst &&
+                (xaAirVOpArg2(nth(1L, xaAirTermArgs(t0)))) == null)
             val endOp = endR
             val b0Thn = (xaAirVOpArg1(nth(1L, xaAirTermArgs(t0)))).toString()
             val b1Els = (xaAirVOpArg1(nth(2L, xaAirTermArgs(t1)))).toString()
             val b2Tgt = (xaAirVOpArg1(nth(0L, xaAirTermArgs(t2)))).toString()
-            val ld0 = if (cmp0Ok != null) xaBeWasmF64x2LdP(xaAirVInstAt(i1, 0L), ivbNm, bm) else null
+            val tiv32 = fx_2["tiv32"]
+            val ld0 = if (cmp0Ok != null) xaBeWasmF64x2LdP(xaAirVInstAt(i1, 0L), ivbNm, bm, tiv32) else null
             val sub0 = if (ld0 == null) null else xaBeWasmF64x2SubP(xaAirVInstAt(i1, 1L), nth(0L, ld0))
-            val ld1 = if (sub0 == null) null else xaBeWasmF64x2LdP(xaAirVInstAt(i1, 2L), ivbNm, bm)
+            val ld1 = if (sub0 == null) null else xaBeWasmF64x2LdP(xaAirVInstAt(i1, 2L), ivbNm, bm, tiv32)
             val sub1 = if (ld1 == null) null else xaBeWasmF64x2SubP(xaAirVInstAt(i1, 3L), nth(0L, ld1))
             val sq0 = if (sub1 == null) null else xaBeWasmF64x2SqP(xaAirVInstAt(i1, 4L), sub0.first)
             val sq1 = if (sq0 == null) null else xaBeWasmF64x2SqP(xaAirVInstAt(i1, 5L), sub1.first)
@@ -2963,13 +2981,18 @@ fun xaBeWasmF64x2MatchDist(blks: Any?, bi: Any?, le: Any?, ivSym: Any?, bm: Any?
                 xaAirVOpTag(nth(1L, xaAirInstArgs(in16))) == "var" &&
                 (xaAirVOpArg1(nth(1L, xaAirInstArgs(in16)))).toString() == sq1)
             val sumNm = if (addOk != null) xaAirVDstName(xaAirInstDsts(in16).first).toString() else ""
+            val t1Cond = nth(0L, xaAirTermArgs(t1))
             val fcmpOk = (addOk != null &&
                 xaAirInstOp(in17).toString() == "l.fcmp" &&
+                pairp(xaAirInstDsts(in17)) &&
                 xaListLen(xaAirInstArgs(in17)) == 3L &&
                 (xaAirVOpArg1(nth(0L, xaAirInstArgs(in17)))).toString() == "olt" &&
                 xaAirVOpTag(nth(1L, xaAirInstArgs(in17))) == "var" &&
                 (xaAirVOpArg1(nth(1L, xaAirInstArgs(in17)))).toString() == sumNm &&
-                xaAirVOpTag(nth(2L, xaAirInstArgs(in17))) == "var")
+                xaAirVOpTag(nth(2L, xaAirInstArgs(in17))) == "var" &&
+                xaAirVOpTag(t1Cond) == "var" &&
+                xaAirVOpArg1(t1Cond).toString() == xaAirVDstName(xaAirInstDsts(in17).first).toString() &&
+                (xaAirVOpArg2(nth(2L, xaAirTermArgs(t1)))) == null)
             val in20 = xaAirVInstAt(i2, 0L)
             val stepOk = (xaAirInstOp(in20).toString() == "l.add" &&
                 xaAirVOpTag(nth(0L, xaAirInstArgs(in20))) == "var" &&
@@ -3013,7 +3036,10 @@ fun xaBeWasmF64x2MatchDist(blks: Any?, bi: Any?, le: Any?, ivSym: Any?, bm: Any?
                     xaBeWasmF64x2InvVarP(endOp, ivNm, i0, n0, i1, n1, i2, n2) != null) &&
                 fx_2["tv3"] != null) {
                 val hitNm = (xaAirVOpArg1(nth(1L, xaAirTermArgs(t1)))).toString()
-                val dirRet = (!(fx_2["framed"] != null) && xaBeWasmF64x2RetIvBlkP(blks, 0L, fx_2["nb"], hitNm, ivNm) != null)
+                val dirRet = (!(fx_2["framed"] != null) &&
+                    fx_2["res"] == listOf(126L) &&
+                    (xaAirVOpArg2(nth(1L, xaAirTermArgs(t1)))) == null &&
+                    xaBeWasmF64x2RetIvBlkP(blks, 0L, fx_2["nb"], hitNm, ivNm) != null)
                 return listOf(
                     ivLoc,
                     endOp,
@@ -3034,57 +3060,35 @@ fun xaBeWasmF64x2MatchDist(blks: Any?, bi: Any?, le: Any?, ivSym: Any?, bm: Any?
 
 // Emit `f64x2.lt(dx*dx + dy*dy, tv2)` for two contiguous f64 lanes at `bx+tiv+off` / `by+tiv+off` using `tmp`.
 private fun xaBeWasmF64x2PairLt(bx: Any?, by: Any?, tiv: Any?, off: Any?, tv0: Any?, tv1: Any?, tv2: Any?, tmp: Any?, acc: Any?): Any? {
-    val a1 = xaObjWasmSimd(
-        242L,
-        xaObjWasmLocalGet(
-            tmp,
-            xaObjWasmLocalTee(
-                tmp,
-                xaObjWasmSimd(
-                    241L,
-                    xaObjWasmLocalGet(
-                        tv0,
-                        xaObjWasmUleb(
-                            off,
-                            xaObjWasmUleb(
-                                3L,
-                                xaObjWasmSimd(0L, xaObjWasmOp(106L, xaObjWasmLocalGet(tiv, xaObjWasmLocalGet(bx, acc))))
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
-    val a2 = xaObjWasmSimd(
-        240L,
-        xaObjWasmSimd(
-            242L,
-            xaObjWasmLocalGet(
-                tmp,
-                xaObjWasmLocalTee(
-                    tmp,
-                    xaObjWasmSimd(
-                        241L,
-                        xaObjWasmLocalGet(
-                            tv1,
-                            xaObjWasmUleb(
-                                off,
-                                xaObjWasmUleb(
-                                    3L,
-                                    xaObjWasmSimd(0L, xaObjWasmOp(106L, xaObjWasmLocalGet(tiv, xaObjWasmLocalGet(by, a1))))
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
-    return xaObjWasmSimd(73L, xaObjWasmLocalGet(tv2, a2))
+    val __th_1 = acc
+    val __th_2 = xaObjWasmLocalGet(bx, __th_1)
+    val __th_3 = xaObjWasmLocalGet(tiv, __th_2)
+    val __th_4 = xaObjWasmOp(106L, __th_3)
+    val __th_5 = xaObjWasmSimd(0L, __th_4)
+    val __th_6 = xaObjWasmUleb(3L, __th_5)
+    val __th_7 = xaObjWasmUleb(off, __th_6)
+    val __th_8 = xaObjWasmLocalGet(tv0, __th_7)
+    val __th_9 = xaObjWasmSimd(241L, __th_8)
+    val __th_10 = xaObjWasmLocalTee(tmp, __th_9)
+    val __th_11 = xaObjWasmLocalGet(tmp, __th_10)
+    val __th_12 = xaObjWasmSimd(242L, __th_11)
+    val __th_13 = xaObjWasmLocalGet(by, __th_12)
+    val __th_14 = xaObjWasmLocalGet(tiv, __th_13)
+    val __th_15 = xaObjWasmOp(106L, __th_14)
+    val __th_16 = xaObjWasmSimd(0L, __th_15)
+    val __th_17 = xaObjWasmUleb(3L, __th_16)
+    val __th_18 = xaObjWasmUleb(off, __th_17)
+    val __th_19 = xaObjWasmLocalGet(tv1, __th_18)
+    val __th_20 = xaObjWasmSimd(241L, __th_19)
+    val __th_21 = xaObjWasmLocalTee(tmp, __th_20)
+    val __th_22 = xaObjWasmLocalGet(tmp, __th_21)
+    val __th_23 = xaObjWasmSimd(242L, __th_22)
+    val __th_24 = xaObjWasmSimd(240L, __th_23)
+    val __th_25 = xaObjWasmLocalGet(tv2, __th_24)
+    return xaObjWasmSimd(73L, __th_25)
 }
 
-// Emit exact hit-offset exit: `hit = tiv + (((tmsk & 1) == 0) << 3)` -> `return` or `br br-depth`.
+// Emit exact hit-offset exit: `hit = tiv + (((tmsk & 1) == 0) << 3)` -> set `$mvn = 1` + `return`, or `br br-depth`.
 private fun xaBeWasmF64x2HitExit(tiv: Any?, tmsk: Any?, dirRet: Any?, brDepth: Any?, acc: Any?): Any? {
     val ah = xaObjWasmOp(
         106L,
@@ -3100,7 +3104,10 @@ private fun xaBeWasmF64x2HitExit(tiv: Any?, tmsk: Any?, dirRet: Any?, brDepth: A
         )
     )
     if (dirRet != null) {
-        return xaObjWasmOp(15L, xaObjWasmOp(173L, ah))
+        return xaObjWasmOp(
+            15L,
+            xaObjWasmGlobalSet(xaBeWasmGMvn(), xaObjWasmI32Const(1L, xaObjWasmOp(173L, ah)))
+        )
     } else {
         return xaObjWasmBr(brDepth, xaObjWasmLocalSet(tiv, ah))
     }

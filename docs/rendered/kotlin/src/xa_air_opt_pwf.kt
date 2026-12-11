@@ -832,7 +832,7 @@ fun xaAirPwfRoFns(fns: Any?, acc: Any?): Any? {
         val nb = if (vecp(blks)) blks.size else 0L
         return xaAirPwfRoFns(
             fns.second,
-            if (nb > 0L && xaAirPwfRoBlksP(blks, 0L, nb) != null) (acc + (xaAirFnName(fn) to true)) else acc
+            if (nb > 0L && xaAirPwfRoBlksP(blks, 0L, nb) != null) (acc + (xaAirFnName(fn).toString() to true)) else acc
         )
     }
 }

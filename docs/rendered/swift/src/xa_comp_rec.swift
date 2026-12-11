@@ -2784,8 +2784,8 @@ private func xaAirPtwPropKinds(_ cands: Any?, _ rounds: Any?) -> Any? {
     }
 }
 
-/// Direct `call` callees must be in `cands` or `ro-fns`; `tailcall` callees may exit to any function.
-private func xaAirPtwCalleesInP(_ cs: Any?, _ cands: Any?, _ roFns: Any?) -> Any? {
+/// Direct `call` callees must be in `cands` without external tailcall exits, or in `ro-fns`; `tailcall` may exit anywhere.
+private func xaAirPtwCalleesInP(_ cs: Any?, _ cands: Any?, _ roFns: Any?, _ extTc: Any?) -> Any? {
     if cs == nil {
         return true
     } else {
@@ -2793,25 +2793,26 @@ private func xaAirPtwCalleesInP(_ cs: Any?, _ cands: Any?, _ roFns: Any?) -> Any
         let tag = c.0
         let cn = c.1.0
         if tag == "tc" {
-            return xaAirPtwCalleesInP(cs.1, cands, roFns)
-        } else if ((cands.index(forKey: cn) != nil) || (roFns.index(forKey: cn) != nil)) {
-            return xaAirPtwCalleesInP(cs.1, cands, roFns)
+            return xaAirPtwCalleesInP(cs.1, cands, roFns, extTc)
+        } else if (((cands.index(forKey: cn) != nil) && !(extTc.index(forKey: cn) != nil)) ||
+            (roFns.index(forKey: cn) != nil)) {
+            return xaAirPtwCalleesInP(cs.1, cands, roFns, extTc)
         } else {
             return nil
         }
     }
 }
 
-private func xaAirPtwPruneCallees(_ ks: Any?, _ cands: Any?, _ roFns: Any?, _ chg: Any?) -> Any? {
+private func xaAirPtwPruneCallees(_ ks: Any?, _ cands: Any?, _ roFns: Any?, _ extTc: Any?, _ chg: Any?) -> Any? {
     if ks == nil {
         return (cands, chg)
     } else {
         let nm = ks.0
         let r = cands[nm]
-        if (r[3] != nil && xaAirPtwCalleesInP(r[5], cands, roFns) != nil) {
-            return xaAirPtwPruneCallees(ks.1, cands, roFns, chg)
+        if (r[3] != nil && xaAirPtwCalleesInP(r[5], cands, roFns, extTc) != nil) {
+            return xaAirPtwPruneCallees(ks.1, cands, roFns, extTc, chg)
         } else {
-            return xaAirPtwPruneCallees(ks.1, cands.filter { $0.key != nm }, roFns, true)
+            return xaAirPtwPruneCallees(ks.1, cands.filter { $0.key != nm }, roFns, extTc, true)
         }
     }
 }
@@ -3219,7 +3220,8 @@ private func xaAirPtwGfpPair(_ cands: Any?, _ roFns: Any?, _ retp: Any?, _ round
     } else if rounds <= 0 {
         return ([:], [:])
     } else {
-        let p0 = xaAirPtwPruneCallees(mapKeys(cands), cands, roFns, nil)
+        let extTc = xaAirPtwExtTcSet(cands, roFns, [:], 16)
+        let p0 = xaAirPtwPruneCallees(mapKeys(cands), cands, roFns, extTc, nil)
         let c1 = p0.0
         let st = xaAirPtwGfpStep(mapKeys(c1), c1, roFns, retp, c1, retp, p0.1)
         if nth(2, st) != nil {

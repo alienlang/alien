@@ -1041,7 +1041,7 @@ function xaAirPwfRoFns(fns, acc) {
     const nb = (vecp(blks) ? al_len(blks) : 0n);
     return xaAirPwfRoFns(tail(fns), (
       ((nb > 0n) && al_truthy(xaAirPwfRoBlksP(blks, 0n, nb)))
-        ? mapPut(acc, xaAirFnName(fn), true)
+        ? mapPut(acc, al_str(xaAirFnName(fn)), true)
         : acc
     ));
   }

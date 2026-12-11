@@ -3790,7 +3790,11 @@ fn xa_air_ipa_lr_lpres_pass(rpo: Val, idom: Val, blks: Val, blkidx: Val, fname: 
             vec![None, bmap, None]
         } else {
             let dom_st = if (b == 0) {
-                map_put(HashMap::new(), p0nm, true)
+                if al_eq(bmap.get("0:0"), sym("bad")) {
+                    HashMap::new()
+                } else {
+                    map_put(HashMap::new(), p0nm, true)
+                }
             } else {
                 {
                     let d = idom.get(b);

@@ -3099,9 +3099,9 @@ xa_air_ptw_prop_kinds(Cands, Rounds) ->
             end
     end.
 
-%% Direct `call` callees must be in `cands` or `ro-fns`; `tailcall` callees may exit to any function.
+%% Direct `call` callees must be in `cands` without external tailcall exits, or in `ro-fns`; `tailcall` may exit anywhere.
 % local
-xa_air_ptw_callees_in_p(Cs, Cands, RoFns) ->
+xa_air_ptw_callees_in_p(Cs, Cands, RoFns, ExtTc) ->
     case (Cs =:= nil orelse Cs =:= []) of
         true -> true;
         false ->
@@ -3109,25 +3109,25 @@ xa_air_ptw_callees_in_p(Cs, Cands, RoFns) ->
             Tag = al_car(C),
             Cn = al_car(al_cdr(C)),
             case (Tag =:= tc) of
-                true -> xa_air_ptw_callees_in_p(al_cdr(Cs), Cands, RoFns);
-                false -> case (maps:is_key(Cn, Cands) orelse maps:is_key(Cn, RoFns)) of
-                    true -> xa_air_ptw_callees_in_p(al_cdr(Cs), Cands, RoFns);
+                true -> xa_air_ptw_callees_in_p(al_cdr(Cs), Cands, RoFns, ExtTc);
+                false -> case ((maps:is_key(Cn, Cands) andalso (not maps:is_key(Cn, ExtTc))) orelse maps:is_key(Cn, RoFns)) of
+                    true -> xa_air_ptw_callees_in_p(al_cdr(Cs), Cands, RoFns, ExtTc);
                     false -> nil
                 end
             end
     end.
 
 % local
-xa_air_ptw_prune_callees(Ks, Cands, RoFns, Chg) ->
+xa_air_ptw_prune_callees(Ks, Cands, RoFns, ExtTc, Chg) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> al_cons(Cands, Chg);
         false ->
             Nm = al_car(Ks),
             R = maps:get(Nm, Cands, nil),
             case ((not al_null(al_at(R, 3))) andalso
-                al_truthy(xa_air_ptw_callees_in_p(al_at(R, 5), Cands, RoFns))) of
-                true -> xa_air_ptw_prune_callees(al_cdr(Ks), Cands, RoFns, Chg);
-                false -> xa_air_ptw_prune_callees(al_cdr(Ks), maps:remove(Nm, Cands), RoFns, true)
+                al_truthy(xa_air_ptw_callees_in_p(al_at(R, 5), Cands, RoFns, ExtTc))) of
+                true -> xa_air_ptw_prune_callees(al_cdr(Ks), Cands, RoFns, ExtTc, Chg);
+                false -> xa_air_ptw_prune_callees(al_cdr(Ks), maps:remove(Nm, Cands), RoFns, ExtTc, true)
             end
     end.
 
@@ -3596,7 +3596,8 @@ xa_air_ptw_gfp_pair(Cands, RoFns, Retp, Rounds) ->
         true -> al_cons(Cands, Retp);
         false -> case (Rounds =< 0) of
             true -> al_cons(#{}, #{});
-            false -> P0 = xa_air_ptw_prune_callees(maps:keys(Cands), Cands, RoFns, nil),
+            false -> ExtTc = xa_air_ptw_ext_tc_set(Cands, RoFns, #{}, 16),
+            P0 = xa_air_ptw_prune_callees(maps:keys(Cands), Cands, RoFns, ExtTc, nil),
             C1 = al_car(P0),
             St = xa_air_ptw_gfp_step(maps:keys(C1), C1, RoFns, Retp, C1, Retp, al_cdr(P0)),
             case al_truthy(al_nth(2, St)) of
