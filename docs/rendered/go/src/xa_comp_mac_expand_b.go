@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 106 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 107 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2055,7 +2055,7 @@ func xaFevTchkUargsP(atys any, ptys any) any {
 	}
 }
 
-// Join two branch static types conservatively.
+// Join two branch static types conservatively, preserving `"lam-p"` polymorphism taint as `"unk"` when mixed.
 // local
 func xaFevTyJoin(t1 any, t2 any) any {
 	if alEqual(t1, "bot") {
@@ -2064,7 +2064,7 @@ func xaFevTyJoin(t1 any, t2 any) any {
 		return t1
 	} else if alEqual(t1, t2) {
 		return t1
-	} else if (alEqual(t1, "unk") || alEqual(t2, "unk")) {
+	} else if (alEqual(t1, "unk") || alEqual(t2, "unk") || alEqual(t1, "lam-p") || alEqual(t2, "lam-p")) {
 		return "unk"
 	} else if ((alEqual(t1, "pair") ||
 			alEqual(t1, "list") ||
@@ -2124,6 +2124,48 @@ func xaFevTchkAllP(atys any, exp any) any {
 	}
 }
 
+// Static result type for list/pair accessors (`car`/`cdr`/`caar`/`cadr`/`cdar`/`cddr`) preserving `(list T)` element types
+// and tainting unannotated lambda parameters (`"lam-p"`) as `"unk"` so polymorphic dead-branch mismatches fall back.
+// local
+func xaFevBiListAcc(hn any, ty any) any {
+	if alEqual(ty, "lam-p") {
+		return "unk"
+	} else if alEqual(ty, "unk") {
+		return "unk"
+	} else if (pairp(ty) && alEq(alHead(ty), alSym("list-of"))) {
+		el := alTail(ty)
+		if (alEqual(hn, "car") || alEqual(hn, "cadr")) {
+			return el
+		} else if (alEqual(hn, "cdr") || alEqual(hn, "cddr")) {
+			return ty
+		} else if alEqual(hn, "caar") {
+			if (pairp(el) && alEq(alHead(el), alSym("list-of"))) {
+				return alTail(el)
+			} else if (alEqual(el, "any") || alEqual(el, "list") || alEqual(el, "pair") || alEqual(el, "bot")) {
+				return "any"
+			} else {
+				return nil
+			}
+		} else {
+			if (pairp(el) && alEq(alHead(el), alSym("list-of"))) {
+				return el
+			} else if (alEqual(el, "any") || alEqual(el, "list") || alEqual(el, "pair") || alEqual(el, "bot")) {
+				return "any"
+			} else {
+				return nil
+			}
+		}
+	} else if (alEqual(ty, "any") ||
+		alEqual(ty, "list") ||
+		alEqual(ty, "pair") ||
+		alEqual(ty, "nil") ||
+		alEqual(ty, "bot")) {
+		return "any"
+	} else {
+		return nil
+	}
+}
+
 // Static type check + result type for builtin `hn` applied to `atys`; returns type string or `nil` on mismatch.
 // local
 func xaFevBiTchk(hn any, atys any) any {
@@ -2173,9 +2215,12 @@ func xaFevBiTchk(hn any, atys any) any {
 		}
 	} else if alEqual(hn, "at") {
 		if ((!alTruthy(xaFevFnTyP(alHead(atys)))) && alTruthy(xaFevTyCompatP(nth(1, atys), "i64"))) {
-			if alEqual(alHead(atys), "str") {
+			a0 := alHead(atys)
+			if alEqual(a0, "str") {
 				return "i64"
-			} else if alEqual(alHead(atys), "unk") {
+			} else if (pairp(a0) && alEq(alHead(a0), alSym("list-of"))) {
+				return alTail(a0)
+			} else if (alEqual(a0, "unk") || alEqual(a0, "lam-p")) {
 				return "unk"
 			} else {
 				return "any"
@@ -2240,10 +2285,19 @@ func xaFevBiTchk(hn any, atys any) any {
 		return "bool"
 	} else if alEqual(hn, "nth") {
 		if alTruthy(xaFevTyCompatP(alHead(atys), "i64")) {
-			return "any"
+			a1 := nth(1, atys)
+			if (pairp(a1) && alEq(alHead(a1), alSym("list-of"))) {
+				return alTail(a1)
+			} else if (alEqual(a1, "unk") || alEqual(a1, "lam-p")) {
+				return "unk"
+			} else {
+				return "any"
+			}
 		} else {
 			return nil
 		}
+	} else if alTruthy(xaStrIn(hn, "car", "cdr", "caar", "cadr", "cdar", "cddr")) {
+		return xaFevBiListAcc(hn, alHead(atys))
 	} else if alEqual(hn, "__xam_mg") {
 		if alTruthy(xaFevTchkArgsP(atys, []any{"i64", "str"})) {
 			return "sym"
@@ -2262,7 +2316,14 @@ func xaFevBiTchk(hn any, atys any) any {
 		} else {
 			return nil
 		}
-	} else if alTruthy(xaStrIn(hn, "list", "reverse")) {
+	} else if alEqual(hn, "reverse") {
+		a0 := alHead(atys)
+		if (pairp(a0) && alEq(alHead(a0), alSym("list-of"))) {
+			return a0
+		} else {
+			return "list"
+		}
+	} else if alEqual(hn, "list") {
 		return "list"
 	} else if alEqual(hn, "cons") {
 		return "pair"
@@ -2414,7 +2475,8 @@ func xaFevTchkEv(e any, tenv any, fnMap any, req any, kstk any) any {
 					return xaFevTchkList(args, tenv, fnMap, alCons([]any{13, "any", req}, kstk))
 				}
 			} else if (pairp(tv) && alEq(alHead(tv), alSym("fn")) && (alHead(alTail(tv)) == xaFevPlen(args, 0))) {
-				rt := alTail(alTail(tv))
+				rt0 := alTail(alTail(tv))
+				rt := func() any { if alEqual(rt0, "lam-p") { return "unk" }; return rt0 }()
 				if (args == nil) {
 					return xaFevTchkCo(rt, fnMap, req, kstk)
 				} else {

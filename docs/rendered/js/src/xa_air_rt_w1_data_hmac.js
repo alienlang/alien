@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 9 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 10 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -24,6 +24,12 @@ function xaAirRtW1dHmacData() {
       "rt_d_sha256_mid_bad_arg",
       "string",
       "bytes-sha256-from-midstate: invalid state, prefix, or output length\n"
+    ],
+    [
+      sym("data"),
+      "rt_d_sha256_slice_bad_arg",
+      "string",
+      "bytes-sha256-slice: invalid offset, length, or total size\n"
     ]
   ];
 }
@@ -997,8 +1003,8 @@ function xaAirRtW1dSha256MidstateRoutines() {
 }
 
 /**
- * Finalize SHA-256 from precomputed 32-byte midstate over `hdr || msg` with total byte length `pfx + len(hdr) + len(msg)`,
- * writing `out_len` (`1..32`) bytes into `out_obj + 16` and scrubbing stack scratch with release stores + fence.
+ * Finalize SHA-256 from precomputed 32-byte midstate over `hdr || span[mp_i64..mp_i64+mlen)` with total byte length
+ * `pfx + len(hdr) + mlen`, writing `out_len` (`1..32`) bytes into `out_obj + 16` and scrubbing stack scratch.
  */
 // local
 function xaAirRtW1dSha256FromMidRawRoutine() {
@@ -1009,7 +1015,8 @@ function xaAirRtW1dSha256FromMidRawRoutine() {
       [
         [sym("st_p"), sym("i64")],
         [sym("hdr_obj"), sym("i64")],
-        [sym("msg_obj"), sym("i64")],
+        [sym("mp_i64"), sym("i64")],
+        [sym("mlen"), sym("i64")],
         [sym("pfx"), sym("i64")],
         [sym("out_obj"), sym("i64")]
       ],
@@ -1024,8 +1031,7 @@ function xaAirRtW1dSha256FromMidRawRoutine() {
           [sym("sptr"), sym("ptr"), [sym("i64->ptr"), sym("st_p")]],
           [sym("hp"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("hdr_obj"), 16n]]],
           [sym("hlen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("hdr_obj")], 8n]],
-          [sym("mp"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("msg_obj"), 16n]]],
-          [sym("mlen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("msg_obj")], 8n]],
+          [sym("mp"), sym("ptr"), [sym("i64->ptr"), sym("mp_i64")]],
           [sym("olen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("out_obj")], 8n]],
           [sym("tot_tail"), sym("i64"), [sym("+"), sym("hlen"), sym("mlen")]],
           [
@@ -1040,20 +1046,10 @@ function xaAirRtW1dSha256FromMidRawRoutine() {
           ],
           [sym("wipe_n"), sym("i64"), 96n]
         ],
-        [
-          sym("vstore"),
-          [sym("vec"), sym("i8"), 16n],
-          sym("scratch"),
-          0n,
-          [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sptr"), 0n]
-        ],
-        [
-          sym("vstore"),
-          [sym("vec"), sym("i8"), 16n],
-          sym("scratch"),
-          16n,
-          [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sptr"), 16n]
-        ],
+        [sym("store"), sym("i64"), sym("scratch"), 0n, [sym("load"), sym("i64"), sym("sptr"), 0n]],
+        [sym("store"), sym("i64"), sym("scratch"), 8n, [sym("load"), sym("i64"), sym("sptr"), 8n]],
+        [sym("store"), sym("i64"), sym("scratch"), 16n, [sym("load"), sym("i64"), sym("sptr"), 16n]],
+        [sym("store"), sym("i64"), sym("scratch"), 24n, [sym("load"), sym("i64"), sym("sptr"), 24n]],
         [
           sym("if"),
           [sym("<"), sym("tot_tail"), 56n],
@@ -1232,14 +1228,14 @@ function xaAirRtW1dSha256FromMidRawRoutine() {
                     sym("call-void"),
                     "rt_sha256_blocks_shani",
                     sym("scratch"),
-                    [sym("+"), [sym("+"), sym("msg_obj"), 16n], sym("mpos")],
+                    [sym("+"), sym("mp_i64"), sym("mpos")],
                     sym("nb")
                   ],
                   [
                     sym("call-void"),
                     "rt_w1d_sha256_blocks_scalar",
                     sym("scratch"),
-                    [sym("+"), [sym("+"), sym("msg_obj"), 16n], sym("mpos")],
+                    [sym("+"), sym("mp_i64"), sym("mpos")],
                     sym("nb")
                   ]
                 ],
@@ -1464,6 +1460,7 @@ function xaAirRtW1dSha256FromMidBuiltin() {
             [sym("os"), sym("i64"), [sym("-"), [sym("val->i64"), sym("st32")], 2n]],
             [sym("oh"), sym("i64"), [sym("-"), [sym("val->i64"), sym("hdr")], 2n]],
             [sym("om"), sym("i64"), [sym("-"), [sym("val->i64"), sym("msg")], 2n]],
+            [sym("ml"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("om")], 8n]],
             [sym("oo"), sym("i64"), [sym("-"), [sym("val->i64"), sym("out")], 2n]]
           ],
           [
@@ -1471,7 +1468,8 @@ function xaAirRtW1dSha256FromMidBuiltin() {
             "rt_w1d_sha256_from_mid_raw",
             [sym("+"), sym("os"), 16n],
             sym("oh"),
-            sym("om"),
+            [sym("+"), sym("om"), 16n],
+            sym("ml"),
             sym("pfx"),
             sym("oo")
           ]
@@ -1583,8 +1581,187 @@ function xaAirRtW1dSha256FromMidBuiltin() {
                 "rt_w1d_sha256_from_mid_raw",
                 [sym("+"), sym("os0"), 16n],
                 sym("oh0"),
-                sym("om0"),
+                [sym("+"), sym("om0"), 16n],
+                sym("mlen"),
                 sym("pfx"),
+                sym("hp0")
+              ]
+            ]
+          ]
+        ]
+      ]
+    ]
+  ];
+}
+
+/**
+ * Frameless tailcall entrypoint `bytes-sha256-slice(hdr, data, off, slen) -> str(32)` computing zero-copy
+ * SHA-256(hdr || data[off..off+slen)) via the shared SHA-NI / scalar streaming core.
+ */
+// local
+function xaAirRtW1dSha256SliceBuiltin() {
+  return [
+    [
+      sym("routine"),
+      "rt_w1d_sha256_slice_bad_arg",
+      null,
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard"), sym("noreturn")],
+      [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_sha256_slice_bad_arg"]],
+      [sym("ret"), [null]]
+    ],
+    [
+      sym("routine"),
+      "rt_w1d_sha256_slice_slow",
+      [
+        [sym("hdr"), sym("val")],
+        [sym("data"), sym("val")],
+        [sym("off_v"), sym("val")],
+        [sym("slen_v"), sym("val")]
+      ],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let"),
+        [
+          [sym("off"), sym("i64"), [sym("sar"), [sym("val->i64"), sym("off_v")], 3n]],
+          [sym("slen"), sym("i64"), [sym("sar"), [sym("val->i64"), sym("slen_v")], 3n]]
+        ],
+        [
+          sym("if"),
+          [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+          [
+            sym("let"),
+            [
+              [
+                sym("hl"),
+                sym("i64"),
+                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("hdr")], 2n]], 8n]
+              ]
+            ],
+            [
+              sym("call-void"),
+              "rt_w1d_sb_charge",
+              [sym("+"), 1n, [sym("shr"), [sym("+"), [sym("+"), sym("hl"), sym("slen")], 8n], 6n]]
+            ]
+          ]
+        ],
+        [
+          sym("let*"),
+          [
+            [sym("out"), sym("val"), [sym("call"), "rt_str_alloc", 32n]],
+            [sym("oh"), sym("i64"), [sym("-"), [sym("val->i64"), sym("hdr")], 2n]],
+            [sym("od"), sym("i64"), [sym("-"), [sym("val->i64"), sym("data")], 2n]],
+            [sym("oo"), sym("i64"), [sym("-"), [sym("val->i64"), sym("out")], 2n]]
+          ],
+          [
+            sym("tailcall"),
+            "rt_w1d_sha256_from_mid_raw",
+            [sym("val->i64"), [sym("data"), "rt_d_sha_h0"]],
+            sym("oh"),
+            [sym("+"), [sym("+"), sym("od"), 16n], sym("off")],
+            sym("slen"),
+            0n,
+            sym("oo")
+          ]
+        ]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_b_bytes_sha256_slice",
+      [
+        [sym("hdr"), sym("val")],
+        [sym("data"), sym("val")],
+        [sym("off_v"), sym("val")],
+        [sym("slen_v"), sym("val")]
+      ],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let"),
+        [
+          [sym("wh"), sym("i64"), [sym("val->i64"), sym("hdr")]],
+          [sym("wd"), sym("i64"), [sym("val->i64"), sym("data")]],
+          [sym("wo"), sym("i64"), [sym("val->i64"), sym("off_v")]],
+          [sym("wl"), sym("i64"), [sym("val->i64"), sym("slen_v")]]
+        ],
+        [
+          sym("if"),
+          [
+            sym("or"),
+            [sym("!="), [sym("and"), sym("wh"), 7n], 2n],
+            [sym("!="), [sym("and"), sym("wd"), 7n], 2n]
+          ],
+          [sym("tailcall"), "rt_w1d_err_not_str_val"]
+        ],
+        [
+          sym("if"),
+          [
+            sym("or"),
+            [sym("!="), [sym("and"), sym("wo"), 7n], 0n],
+            [sym("!="), [sym("and"), sym("wl"), 7n], 0n]
+          ],
+          [sym("tailcall"), "rt_w1d_err_not_num_val"]
+        ],
+        [
+          sym("let*"),
+          [
+            [sym("oh0"), sym("i64"), [sym("-"), sym("wh"), 2n]],
+            [sym("od0"), sym("i64"), [sym("-"), sym("wd"), 2n]],
+            [sym("off"), sym("i64"), [sym("sar"), sym("wo"), 3n]],
+            [sym("slen"), sym("i64"), [sym("sar"), sym("wl"), 3n]],
+            [sym("hlen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("oh0")], 8n]],
+            [sym("dlen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("od0")], 8n]]
+          ],
+          [
+            sym("if"),
+            [
+              sym("or"),
+              [sym("<"), sym("off"), 0n],
+              [sym("<"), sym("slen"), 0n],
+              [sym(">"), sym("off"), sym("dlen")],
+              [sym(">"), sym("slen"), [sym("-"), sym("dlen"), sym("off")]],
+              [sym(">"), [sym("+"), sym("hlen"), sym("slen")], 536870912n]
+            ],
+            [sym("tailcall"), "rt_w1d_sha256_slice_bad_arg"]
+          ],
+          [
+            sym("let*"),
+            [
+              [sym("hp0"), sym("i64"), [sym("hp-get")]],
+              [sym("lim"), sym("i64"), [sym("hl-get")]],
+              [sym("nxt"), sym("i64"), [sym("+"), sym("hp0"), 56n]]
+            ],
+            [
+              sym("if"),
+              [
+                sym("or"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+                [sym("!="), [sym("tc-load"), sym("arena-depth")], 0n],
+                [sym("u<"), sym("nxt"), sym("hp0")],
+                [sym("u>"), sym("nxt"), sym("lim")]
+              ],
+              [sym("tailcall"), "rt_w1d_sha256_slice_slow", sym("hdr"), sym("data"), sym("off_v"), sym("slen_v")]
+            ],
+            [sym("hp-set"), sym("nxt")],
+            [
+              sym("let"),
+              [[sym("op"), sym("ptr"), [sym("i64->ptr"), sym("hp0")]]],
+              [sym("store"), sym("i64"), sym("op"), 0n, 14352n],
+              [sym("store"), sym("i64"), sym("op"), 8n, 32n],
+              [sym("store"), sym("i64"), sym("op"), 48n, 0n],
+              [
+                sym("tailcall"),
+                "rt_w1d_sha256_from_mid_raw",
+                [sym("val->i64"), [sym("data"), "rt_d_sha_h0"]],
+                sym("oh0"),
+                [sym("+"), [sym("+"), sym("od0"), 16n], sym("off")],
+                sym("slen"),
+                0n,
                 sym("hp0")
               ]
             ]
@@ -1605,7 +1782,8 @@ function xaAirRtW1dHmacRoutines() {
       xaAirRtW1dHmacMacBuiltin(),
       xaAirRtW1dSha256MidstateRoutines(),
       xaAirRtW1dSha256FromMidRawRoutine(),
-      xaAirRtW1dSha256FromMidBuiltin()
+      xaAirRtW1dSha256FromMidBuiltin(),
+      xaAirRtW1dSha256SliceBuiltin()
     ]
   );
 }

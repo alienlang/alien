@@ -4330,7 +4330,9 @@ xa_be_x64_mir_blocks_loop(Blocks, I, N, Bmap, Bpvids, Vmap, VrepM, AbnEdgesM, Ta
             Battrs = xa_air_blk_attrs(Blk),
             Insts = xa_air_blk_insts(Blk),
             Ni = xa_air_v_ninsts(Insts),
-            ColdSeed = (CspOff bor case ((is_list(Battrs) andalso Battrs =/= []) andalso al_truthy(xa_air_v_has_attr_p(Battrs, "cold"))) of
+            ColdSeed = (CspOff bor case ((is_list(Battrs) andalso Battrs =/= []) andalso
+    (al_truthy(xa_air_v_has_attr_p(Battrs, "cold")) orelse
+        al_truthy(xa_air_v_has_attr_p(Battrs, "pwf-cold")))) of
     true -> 1024;
     false -> case (I =:= 0) of
         true -> 2048;

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 65 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 66 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -493,15 +493,26 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
 [[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xaf_format_flatten(std::string src, std::vector<AlVal> flags);
 
 /// Scan string literal state across [i, end)
+/// Tail-recursive counter for leading ASCII spaces on a line.
+// local
+[[nodiscard]] int64_t xaf_count_lead_spaces_loop(std::string s, int64_t i, int64_t n, int64_t acc) {
+  if (i >= n) {
+    return acc;
+  } else if (al_at(s, i) == int64_t{32}) {
+    return xaf_count_lead_spaces_loop(s, al_fx_add(i, int64_t{1}), n, al_fx_add(acc, int64_t{1}));
+  } else {
+    return acc;
+  }
+}
+
 /// Count leading ASCII space characters on a line to compute relative indentation shifts.
 [[nodiscard]] AlVal xaf_count_lead_spaces(auto s, auto i, auto n) {
-  if (i >= n) {
-    return int64_t{0};
-  } else if (al_at(s, i) == int64_t{32}) {
-    return al_fx_add(int64_t{1}, xaf_count_lead_spaces(s, al_fx_add(i, int64_t{1}), n));
-  } else {
-    return int64_t{0};
-  }
+  return xaf_count_lead_spaces_loop(
+    al_narrow<std::string>(s),
+    al_narrow<int64_t>(i),
+    al_narrow<int64_t>(n),
+    int64_t{0}
+  );
 }
 
 /// Shift indentation of subsequent lines in a verbatim span while leaving multi-line string/|symbol| bodies untouched.

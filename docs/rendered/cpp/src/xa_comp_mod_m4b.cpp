@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 193 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 197 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -549,6 +549,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_qs_fix_ir(auto a0);
 [[nodiscard]] AlVal xa_air_m4b_init_program_core(auto qmod0, auto rquos, auto top_fn, auto sst, auto pre_ir);
 [[nodiscard]] AlVal xa_air_m4b_export_p(auto cmod, auto nm);
+[[nodiscard]] AlVal xa_air_m4b_union_keys(auto ks, auto acc);
 [[nodiscard]] AlVal xa_air_m4b_inline_private(auto names, auto locals, auto exports, auto acc);
 [[nodiscard]] AlVal xa_air_m4b_inline_data_ok_p(auto args, auto kinds);
 [[nodiscard]] AlVal xa_air_m4b_inline_call_facts(auto sig, auto nrets, auto tret);
@@ -2113,10 +2114,44 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Fused M4b worker inner loop: uses 2-pass chunk-wide nogc/no-heap-regs GFP for small chunks (<=32 fns) and
-/// 1-pass zero-retention streaming with hoisted local no-heap-regs for large chunks.
-[[nodiscard]] AlVal xa_air_m4b_par_fused_chunk_loop(auto hfuncs, auto data_kinds, auto fn_lbl_map, auto data_map, auto bclo_tbl, auto mod, auto sst, auto sdefs, auto target, auto jit_p, auto bclo_seen, auto bclo_acc, auto rt_seen, auto rt_acc, auto pctx, auto kd_ctx) {
-  if (xa_list_len(hfuncs) > int64_t{32}) {
+/// Union two optional string-set maps (`a` and `b`), returning nil when both are empty.
+// local
+[[nodiscard]] AlVal xa_air_m4b_union_sets(auto a, auto b) {
+  if (al_is_null(a)) {
+    return b;
+  } else if (al_is_null(b)) {
+    return a;
+  } else {
+    return xa_air_m4b_union_keys(al_map_keys(b), a);
+  }
+}
+
+// local
+[[nodiscard]] AlVal xa_air_m4b_union_keys(auto ks, auto acc) {
+  if (al_is_null(ks)) {
+    return acc;
+  } else {
+    return xa_air_m4b_union_keys(al_tail(ks), al_put(acc, al_head(ks), true));
+  }
+}
+
+/// Merge chunk-local `nhr-ctx` with precomputed whole-PTW `nhr-m` (`nil` or map).
+// local
+[[nodiscard]] AlVal xa_air_m4b_merge_nhr_ctx(auto nhr_ctx, auto ptw_nhr, auto target) {
+  if (al_is_null(ptw_nhr)) {
+    return nhr_ctx;
+  } else if (al_is_pair(nhr_ctx) && al_truthy(xa_cmod_map_p(al_head(nhr_ctx)))) {
+    return al_cons(xa_air_m4b_union_sets(al_head(nhr_ctx), ptw_nhr), al_tail(nhr_ctx));
+  } else {
+    return al_cons(ptw_nhr, xa_air_ra_target_x64_for_nhr(target));
+  }
+}
+
+/// Fused M4b worker inner loop with optional precomputed whole-PTW `(ptw-nogc . ptw-nhr)` facts.
+[[nodiscard]] AlVal xa_air_m4b_par_fused_chunk_loop_ex(auto hfuncs, auto data_kinds, auto fn_lbl_map, auto data_map, auto bclo_tbl, auto mod, auto sst, auto sdefs, auto target, auto jit_p, auto bclo_seen, auto bclo_acc, auto rt_seen, auto rt_acc, auto pctx, auto kd_ctx, auto ptw_facts) {
+  const auto ptw_nogc = al_if(al_is_pair(ptw_facts), [&]() { return al_head(ptw_facts); }, [&]() { return nullptr; });
+  const auto ptw_nhr = al_if(al_is_pair(ptw_facts), [&]() { return al_tail(ptw_facts); }, [&]() { return nullptr; });
+  if (xa_list_len(hfuncs) > int64_t{128}) {
     return xa_air_m4b_par_fused_stream_loop(
       hfuncs,
       data_kinds,
@@ -2127,7 +2162,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       sst,
       sdefs,
       target,
-      al_cons(al_sym("local"), xa_air_ra_target_x64_for_nhr(target)),
+      al_if(al_is_null(ptw_nhr), [&]() { return al_cons(al_sym("local"), xa_air_ra_target_x64_for_nhr(target)); }, [&]() { return al_cons(ptw_nhr, xa_air_ra_target_x64_for_nhr(target)); }),
       jit_p,
       bclo_seen,
       bclo_acc,
@@ -2151,8 +2186,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       nullptr
     );
     const auto lfuncs = al_nth(int64_t{0}, lr);
-    const auto nogc_fns = xa_be_x64_compute_nogc_fns(lfuncs);
-    const auto nhr_ctx = xa_be_x64_mk_nhr_ctx(lfuncs, target);
+    const auto nogc_fns = xa_air_m4b_union_sets(xa_be_x64_compute_nogc_fns(lfuncs), ptw_nogc);
+    const auto nhr_ctx = xa_air_m4b_merge_nhr_ctx(xa_be_x64_mk_nhr_ctx(lfuncs, target), ptw_nhr, target);
     const auto br = xa_air_m4b_par_fused_be_loop(
       lfuncs,
       fn_lbl_map,
@@ -2174,6 +2209,29 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       al_nth(int64_t{4}, lr)
     );
   }
+}
+
+/// Fused M4b worker inner loop (wrapper without precomputed PTW facts).
+[[nodiscard]] AlVal xa_air_m4b_par_fused_chunk_loop(auto hfuncs, auto data_kinds, auto fn_lbl_map, auto data_map, auto bclo_tbl, auto mod, auto sst, auto sdefs, auto target, auto jit_p, auto bclo_seen, auto bclo_acc, auto rt_seen, auto rt_acc, auto pctx, auto kd_ctx) {
+  return xa_air_m4b_par_fused_chunk_loop_ex(
+    hfuncs,
+    data_kinds,
+    fn_lbl_map,
+    data_map,
+    bclo_tbl,
+    mod,
+    sst,
+    sdefs,
+    target,
+    jit_p,
+    bclo_seen,
+    bclo_acc,
+    rt_seen,
+    rt_acc,
+    pctx,
+    kd_ctx,
+    nullptr
+  );
 }
 
 /// Whether source-level instrumentation requires preserving M4b calls as written.

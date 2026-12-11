@@ -4143,10 +4143,12 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
   if (!(xct_all_p(std::vector<AlVal>{a, cnt}))) {
     return c;
   } else if (al_is_null(k)) {
+    const auto r0 = xct_data(std::vector<AlVal>{a, cnt});
+    const auto r = al_if((al_equal(op, "l.sar") && al_truthy(xct_fx(a))), [&]() { return al_put(r0, int64_t{4}, true); }, [&]() { return r0; });
     return xct_def(
       al_if(al_truthy(xct_s(cnt)), [&]() { return xct_viol(c, al_cat(xct_where(c), ": secret variable shift count in ", op)); }, [&]() { return c; }),
       dst,
-      xct_data(std::vector<AlVal>{a, cnt})
+      r
     );
   } else if (al_equal(op, "l.shl")) {
     const auto c1 = al_if(al_truthy(xct_fx(a)), [&]() { return al_put(c, "cdefs", al_put(al_get(c, "cdefs"), al_cat("sh3:", dst), xct_vn(c, al_nth(int64_t{0}, args)))); }, [&]() { return c; });

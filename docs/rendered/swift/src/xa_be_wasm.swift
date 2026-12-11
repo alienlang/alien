@@ -942,7 +942,10 @@ func xaBeWasmValP(_ name: Any?, _ valtbl: Any?) -> Any? {
 
 /// Runtime routines proven not to collect (wasm intrinsics, sys emulation, and the AArch64 kit's nogc list).
 func xaBeWasmRtNogcP(_ nm: Any?) -> Any? {
-    return ((Int64(nm.count) >= 8 && sub(nm, 0, 8) == "rt_wasm_" && !(nm == "rt_wasm_retguard")) ||
+    return ((Int64(nm.count) >= 8 &&
+            sub(nm, 0, 8) == "rt_wasm_" &&
+            !(nm == "rt_wasm_retguard") &&
+            !(nm == "rt_wasm_f64_from_num")) ||
         nm == "rt_rem_slot" ||
         xaBeA64RtNogcP(nm) != nil)
 }
@@ -2546,7 +2549,7 @@ func xaBeWasmProBody(_ ng: Any?, _ mc: Any?) -> Any? {
     let lim = (ng != nil ? xaBeWasmShadowLo() : xaBeWasmShadowSoft())
     let err = ((ng != nil || (xaBeWasmFnInfo("rt_sb_stack_err", mc)) == nil) ? "rt_wasm_stack_trap" : "rt_sb_stack_err")
     return [
-        [126, 127, 127],
+        [126, 127, 127, 127],
         xaBeWasmAsm(
             nil,
             gget(xaBeWasmGSsp()),
@@ -2567,32 +2570,22 @@ func xaBeWasmProBody(_ ng: Any?, _ mc: Any?) -> Any? {
             op(116),
             ltee(5),
             op(106),
+            ltee(6),
             gget(xaBeWasmGFp()),
             mem(55, 3, 8),
-            lget(4),
-            lget(5),
-            op(106),
+            lget(6),
             lget(2),
             op(173),
             mem(55, 3, 0),
-            lget(2),
-            `if`(64),
-            lget(4),
-            i32(0),
-            lget(5),
-            mfill(),
-            end(),
-            lget(4),
-            lget(5),
-            op(106),
+            xaBeWasmProZeroSlots(4, 2, 5),
+            lget(6),
             i32(8),
             op(106),
             op(173),
             gset(xaBeWasmGFp()),
             lget(3),
             gset(xaBeWasmGSsp()),
-            lget(4),
-            gset(xaBeWasmGTsb()),
+            xaBeWasmSetTsbOpt(4, mc),
             lget(4)
         )
     ]
@@ -2709,7 +2702,7 @@ func xaBeWasmCompactStubBody(_ nm: Any?, _ mc: Any?) -> Any? {
                     i64(8),
                     op(124),
                     gset(xaBeWasmGSsp()),
-                    xaBeWasmSyncTsbFromFp(1)
+                    xaBeWasmSyncTsbOpt(1, mc)
                 )
             ]
         ),
@@ -2729,7 +2722,7 @@ func xaBeWasmCompactStubBody(_ nm: Any?, _ mc: Any?) -> Any? {
                     i64(8),
                     op(124),
                     gset(xaBeWasmGSsp()),
-                    xaBeWasmSyncTsbFromFp(1)
+                    xaBeWasmSyncTsbOpt(1, mc)
                 )
             ]
         ),
@@ -4578,9 +4571,9 @@ func xaBeWasmCompileModOptsV(_ cmod: Any?, _ lmod: Any?, _ topFn: Any?, _ fnLblM
             return mc0
         }
     }())
-    let allFns = xaAppendFast(ufns, xaAppendFast(rfns, ownFns))
-    let nogc0 = xaBeWasmNogcSet(allFns)
-    let mc0c = ((mc0b.merging(["nogc": nogc0]) { _, new in new }).merging(["nat-leaf": xaBeWasmNatLeafSet(allFns, nogc0)]) { _, new in new }).merging(["noframe-nat": xaBeWasmNoframeNatSet(allFns, nogc0, xaBeWasmO(mc0b, "no-tail-call"))]) { _, new in new }
+    let allAirFns = xaAppendFast(ufns, xaAppendFast(rfns, ownFns))
+    let nogc0 = xaBeWasmNogcSet(allAirFns)
+    let mc0c = (((mc0b.merging(["nogc": nogc0]) { _, new in new }).merging(["nat-leaf": xaBeWasmNatLeafSet(allAirFns, nogc0)]) { _, new in new }).merging(["noframe-nat": xaBeWasmNoframeNatSet(allAirFns, nogc0, xaBeWasmO(mc0b, "no-tail-call"))]) { _, new in new }).merging(["mvn-obs": xaBeWasmMvnObsSet(allAirFns, bcloFlbls, cmod1, fnLblMap, rtLblMap)]) { _, new in new }
     let stubSpecs = xaBeWasmStubSpecs()
     let r0 = xaBeWasmRegNamed(stubSpecs, nimp, mc0c)
     let r1 = xaBeWasmRegAir(ufns, r0.1, r0.0, true)

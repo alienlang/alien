@@ -101,6 +101,8 @@ function xavA64PosCases() {
         [sym("stp-pre"), 29n, 30n, 31n, -2n],
         [sym("mov-rr"), 29n, 31n],
         [sym("sub-i"), 31n, 31n, 32n],
+        [sym("movz"), 16n, 2n, 0n],
+        [sym("stur-x"), 16n, 29n, -8n],
         [sym("stp-off"), 20n, 19n, 29n, -3n],
         [sym("mov-rr"), 19n, 0n],
         [sym("mov-rr"), 20n, 1n],

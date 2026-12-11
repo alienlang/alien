@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 246 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 247 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_ref_low/1, xa_ref_low2/1, xa_ref_prefix_p/2, xa_ref_binder_sym_p/1, xa_ref_bind_pred/3, xa_ref_conj_list/1, xa_ref_conj/2, xa_ref_type_head_p/2, xa_ref_preds_shape_p/1, xa_ref_param_head_p/1, xa_ref_base_ok_p/2, xa_ref_base_atomic_p/2, xa_ref_spec_kind/3, xa_ref_chk_spec/3, xa_ref_collect_tnames/2, xa_ref_hdr_tpset/1, xa_ref_fv_lim/0, xa_ref_fv_binder_head_p/1, xa_ref_fv_opaque_head_p/1, xa_ref_qq_form_p/1, xa_ref_qq_hole_p/1, xa_ref_qq_code/1, xa_ref_fv_literal_sym_p/1, xa_ref_fv_bnd_name/1, xa_ref_fv_add_names/2, xa_ref_fv_push_inits/3, xa_ref_fv_push_inits_seq/3, xa_ref_fv_push_body/3, xa_ref_fv_lam_body/1, xa_ref_fv_scan/6, xa_ref_fv_add_head/4, xa_ref_fv_push_binder/4, xa_ref_fv_push_lam_refs/4, xa_ref_fv_push_lam_ret/4, xa_ref_fv_push_spec/4, xa_ref_ctr_elems/2, xa_ref_fv_push_leaves/4, xa_ref_rec_leaves/2, xa_ref_fv_push_bnd_specs/5, xa_ref_fv_push_var_specs/4, xa_ref_fv_push_param_refs/4, xa_ref_fv_push_clauses/5, xa_ref_recv_after_p/1, xa_ref_clause_binds/3, xa_ref_fv_pat_names/3, xa_ref_pat_var_p/2, xa_ref_push_elems/2, xa_ref_fv_chk_preds/4, xa_ref_fv_chk_rec/4, xa_ref_collect_vars/2, xa_ref_put_vars/2, xa_ref_collect_refs/5, xa_ref_chain_loop/5, xa_ref_resolve_one/3, xa_ref_resolve_all/4, xa_ref_level_pred/2, xa_ref_levels_pred/3, xa_ref_alias_pred/3, xa_ref_alias_pred_tp/4, xa_ref_hy_heads/2, xa_ref_free_refs/2, xa_ref_alias_part/6, xa_ref_alias_parts_decl/6, xa_ref_recal_tgt/3, xa_ref_ratab/2, xa_ref_ctr_alias_part/5, xa_ref_alias_parts/6, xa_ref_hy_first_hit/2, xa_ref_hy_chk/4, xa_ref_hy_chk_binders/6, xa_ref_hy_chk_def/6, xa_ref_hy_chk_ret/6, xa_ref_slot_specs/3, xa_ref_hy_chk_fields/5, xa_ref_hy_chk_form/3, xa_ref_hy_walk/3, xa_ref_hy_chk_node/5, xa_ref_tp_chk_node/5, xa_ref_tp_ret_head/3, xa_ref_tp_chk_specs/4, xa_ref_tp_chk_bnds/4, xa_ref_tp_chk_type/4, xa_ref_tp_chk_leaves/4, xa_ref_typed_bnd_p/1, xa_ref_typed_var_p/1, xa_ref_hy_chk_bnd/6, xa_ref_hy_chk_let_bnds/6, xa_ref_hy_chk_seq_bnds/5, xa_ref_hy_chk_vars/6, xa_ref_hy_chk_lam/5, xa_ref_scope_tps/2, xa_ref_tp_names/2, xa_ref_hy_env_add/2, xa_ref_hy_env_put/2, xa_ref_hy_push/5, xa_ref_hy_push_decl/4, xa_ref_hy_push_decls/4, xa_ref_hy_push_bnd_specs/5, xa_ref_hy_push_var_specs/4, xa_ref_hy_push_lam/4, xa_ref_hy_push_def/4, xa_ref_hy_push_body/3, xa_ref_req_method_p/1, xa_ref_sig_parts/1, xa_ref_hy_push_trait/4, xa_ref_hy_push_sig/4, xa_ref_hy_push_ctrs/3, xa_ref_hy_push_ret/5, xa_ref_hy_push_spec/4, xa_ref_recal_name/3, xa_ref_ctral_name/3, xa_ref_hy_push_recal/6, xa_ref_hy_push_leaves/4, xa_ref_hy_push_specs/4, xa_ref_hy_push_fields/4, xa_ref_hy_push_vars/4, xa_ref_tail/2, xa_ref_hy_push_list/3, xa_ref_hy_push_inits/3, xa_ref_hy_push_seq/4, xa_ref_hy_push_cls/4, xa_ref_hy_push_case/3, xa_ref_unwrap_opt/2, xa_ref_rewrap_opt/2, xa_ref_type_pred_base/6, xa_ref_type_pred/6, xa_ref_rw_binder/5, xa_ref_rw_binders/6, xa_ref_rw_ret/5, xa_ref_ret_pred_form_p/3, xa_ref_rw_ret_spec/5, xa_ref_rw_values_slots/8, xa_ref_values_ret_p/1, xa_ref_rw_def/3, xa_ref_rw_struct/3, xa_ref_struct_grouped_p/3, xa_ref_field_texpr_p/3, xa_ref_rw_variant/5, xa_ref_rw_vars/6, xa_ref_rw_data/3, xa_ref_rw_type_form/2, xa_ref_lam_guard/2, xa_ref_lam_params/6, xa_ref_lam_plist_p/1, xa_ref_lam_form_p/1, xa_ref_lam_ret_guard/2, xa_ref_lam_ret_pred/4, xa_ref_rw_lam/4, xa_ref_mk_assert/3, xa_ref_rw_let_bnds/7, xa_ref_fold_letstar/5, xa_ref_rw_let_form/5, xa_ref_rw_bind_vars/7, xa_ref_rw_bind_form/5, xa_ref_lam_fix/4, xa_ref_lam_eval/6, xa_ref_lam_decl/4, xa_ref_lam_decls/5, xa_ref_qq_eval/7, xa_ref_lam_cont/4, xa_ref_rw_lams/4, xa_ref_def_head_p/1, xa_ref_spec_maybe_p/1, xa_ref_ty_refined_loop/2, xa_ref_ty_refined_p/1, xa_ref_binders_refined_p/1, xa_ref_lam_binders_need_p/1, xa_ref_lam_strip_preds/1, xa_ref_lam_strip_loop/2, xa_ref_vars_refined_p/1, xa_ref_ret_refined_p/1, xa_ref_needs_top_p/1, xa_ref_def_refined_p/1, xa_ref_members_refined_p/1, xa_ref_has_upper_p/3, xa_ref_lam_head_kind/1, xa_ref_lam_push_spine/2, xa_ref_lam_refined_p/1, xa_ref_node_refined_p/2, xa_ref_bnds_refined_p/1, xa_ref_needs_p/1, xa_ref_rw_top/4, xa_ref_names_alias_loop/3, xa_ref_self_hit_lvs/2, xa_ref_chk_no_self/3, xa_ref_rec_alias_form_p/1, xa_ref_type_form_name/1, xa_ref_rec_alias_set/2, xa_ref_rec_alias_seed/2, xa_ref_rec_alias_fix/3, xa_ref_rec_alias_step/3, xa_ref_chk_rec_cycles/4, xa_ref_rec_cyc_walk/7, xa_ref_rec_chain_hit_p/4, xa_ref_set_union/2, xa_ref_chk_rec_self/3, xa_ref_rec_self_hit/4, xa_ref_rw_member_def/4, xa_ref_rw_members/5, xa_ref_rw_trait/4, xa_ref_rw_trait_ms/5, xa_ref_rw_trait_def/4, xa_ref_rw_trait_sig/4, xa_ref_trait_params/7, xa_ref_trait_ret/5, xa_ref_refined_names/1, xa_ref_refined_names_loop/3, xa_ref_desugar/1, xa_ref_lower_lams/4, xa_ref_lower_lvs/3, xa_ref_lower_ratab/5, xa_ref_lower_rec/4, xa_ref_lower_rec_core/4, xa_ref_lower_rec_list/5, xa_ref_lower_rec_items/5, xa_ref_chk_rec_decls/3, xa_ref_chk_exported/4, xa_ref_chk_exported_loop/3, xa_ref_exported_err/2, xa_ref_chk_exported_recs/4, xa_ref_ctr_alias_form_p/2, xa_ref_rec_reach/7, xa_ref_priv_hit/2, xa_ref_desugar_if/2, xa_ref_field_pred/1, xa_ref_field_tail_ok_p/1, xa_ref_mk_param/1, xa_ref_acc_ret/1, xa_ref_upd_param/2, xa_ref_type_nm/1, xa_ref_vecset_seal/2, xa_ref_union_mem_nm/2, xa_ref_seal_lim/0, xa_ref_union_parts/1, xa_ref_vecset_seal_stk/4, xa_ref_vecset_or_seal/3, xa_ta_sub_eff_tok/2, xa_ta_sub_eff_list/3, xa_ta_sub_eff/2, xa_ref_has_assert_p/1, xa_ref_lower_assert_ev/4, xa_ref_lower_assert_cont/3, xa_ref_lower_check/2, xa_ref_lower_asserts/2, xa_ref_lower_assert_list/3, xa_parse_uint_str/3]).
+-export([xa_ref_low/1, xa_ref_low2/1, xa_ref_prefix_p/2, xa_ref_binder_sym_p/1, xa_ref_bind_pred/3, xa_ref_conj_list/1, xa_ref_conj/2, xa_ref_type_head_p/2, xa_ref_preds_shape_p/1, xa_ref_param_head_p/1, xa_ref_base_ok_p/2, xa_ref_base_atomic_p/2, xa_ref_spec_kind/3, xa_ref_chk_spec/3, xa_ref_collect_tnames/2, xa_ref_hdr_tpset/1, xa_ref_fv_lim/0, xa_ref_fv_binder_head_p/1, xa_ref_fv_opaque_head_p/1, xa_ref_qq_form_p/1, xa_ref_qq_hole_p/1, xa_ref_qq_code/1, xa_ref_fv_literal_sym_p/1, xa_ref_fv_bnd_name/1, xa_ref_fv_add_names/2, xa_ref_fv_push_inits/3, xa_ref_fv_push_inits_seq/3, xa_ref_fv_push_body/3, xa_ref_fv_lam_body/1, xa_ref_fv_scan/6, xa_ref_fv_add_head/4, xa_ref_fv_push_binder/4, xa_ref_fv_push_lam_refs/4, xa_ref_fv_push_lam_ret/4, xa_ref_fv_push_spec/4, xa_ref_ctr_elems/2, xa_ref_fv_push_leaves/4, xa_ref_rec_leaves/2, xa_ref_fv_push_bnd_specs/5, xa_ref_fv_push_var_specs/4, xa_ref_fv_push_param_refs/4, xa_ref_fv_push_clauses/5, xa_ref_recv_after_p/1, xa_ref_clause_binds/3, xa_ref_fv_pat_names/3, xa_ref_pat_var_p/2, xa_ref_push_elems/2, xa_ref_fv_chk_preds/4, xa_ref_fv_chk_rec/4, xa_ref_collect_vars/2, xa_ref_put_vars/2, xa_ref_collect_refs/5, xa_ref_chain_loop/5, xa_ref_resolve_one/3, xa_ref_resolve_all/4, xa_ref_level_pred/2, xa_ref_levels_pred/3, xa_ref_alias_pred/3, xa_ref_alias_pred_tp/4, xa_ref_hy_heads/2, xa_ref_free_refs/2, xa_ref_alias_part/6, xa_ref_alias_parts_decl/6, xa_ref_recal_tgt/3, xa_ref_ratab/2, xa_ref_ctr_alias_part/5, xa_ref_alias_parts/6, xa_ref_hy_first_hit/2, xa_ref_hy_chk/4, xa_ref_hy_chk_binders/6, xa_ref_hy_chk_def/6, xa_ref_hy_chk_ret/6, xa_ref_slot_specs/3, xa_ref_hy_chk_fields/5, xa_ref_hy_chk_form/3, xa_ref_hy_walk/3, xa_ref_hy_chk_node/5, xa_ref_tp_chk_node/5, xa_ref_tp_ret_head/3, xa_ref_tp_chk_specs/4, xa_ref_tp_chk_bnds/4, xa_ref_tp_chk_type/4, xa_ref_tp_chk_leaves/4, xa_ref_typed_bnd_p/1, xa_ref_typed_var_p/1, xa_ref_hy_chk_bnd/6, xa_ref_hy_chk_let_bnds/6, xa_ref_hy_chk_seq_bnds/5, xa_ref_hy_chk_vars/6, xa_ref_hy_chk_lam/5, xa_ref_scope_tps/2, xa_ref_tp_names/2, xa_ref_hy_env_add/2, xa_ref_hy_env_put/2, xa_ref_hy_push/5, xa_ref_hy_push_decl/4, xa_ref_hy_push_decls/4, xa_ref_hy_push_bnd_specs/5, xa_ref_hy_push_var_specs/4, xa_ref_hy_push_lam/4, xa_ref_hy_push_def/4, xa_ref_hy_push_body/3, xa_ref_req_method_p/1, xa_ref_sig_parts/1, xa_ref_hy_push_trait/4, xa_ref_hy_push_sig/4, xa_ref_hy_push_ctrs/3, xa_ref_hy_push_ret/5, xa_ref_hy_push_spec/4, xa_ref_recal_name/3, xa_ref_ctral_name/3, xa_ref_hy_push_recal/6, xa_ref_hy_push_leaves/4, xa_ref_hy_push_specs/4, xa_ref_hy_push_fields/4, xa_ref_hy_push_vars/4, xa_ref_tail/2, xa_ref_hy_push_list/3, xa_ref_hy_push_inits/3, xa_ref_hy_push_seq/4, xa_ref_hy_push_cls/4, xa_ref_hy_push_case/3, xa_ref_unwrap_opt/2, xa_ref_rewrap_opt/2, xa_ref_type_pred_base/6, xa_ref_type_pred/6, xa_ref_rw_binder/5, xa_ref_rw_binders/6, xa_ref_rw_ret/5, xa_ref_ret_pred_form_p/3, xa_ref_rw_ret_spec/5, xa_ref_rw_values_slots/8, xa_ref_values_ret_p/1, xa_ref_rw_def/3, xa_ref_promote_fields/4, xa_ref_rw_struct/3, xa_ref_struct_grouped_p/3, xa_ref_field_texpr_p/3, xa_ref_rw_variant/5, xa_ref_rw_vars/6, xa_ref_rw_data/3, xa_ref_rw_type_form/2, xa_ref_lam_guard/2, xa_ref_lam_params/6, xa_ref_lam_plist_p/1, xa_ref_lam_form_p/1, xa_ref_lam_ret_guard/2, xa_ref_lam_ret_pred/4, xa_ref_rw_lam/4, xa_ref_mk_assert/3, xa_ref_rw_let_bnds/7, xa_ref_fold_letstar/5, xa_ref_rw_let_form/5, xa_ref_rw_bind_vars/7, xa_ref_rw_bind_form/5, xa_ref_lam_fix/4, xa_ref_lam_eval/6, xa_ref_lam_decl/4, xa_ref_lam_decls/5, xa_ref_qq_eval/7, xa_ref_lam_cont/4, xa_ref_rw_lams/4, xa_ref_def_head_p/1, xa_ref_spec_maybe_p/1, xa_ref_ty_refined_loop/2, xa_ref_ty_refined_p/1, xa_ref_binders_refined_p/1, xa_ref_lam_binders_need_p/1, xa_ref_lam_strip_preds/1, xa_ref_lam_strip_loop/2, xa_ref_vars_refined_p/1, xa_ref_ret_refined_p/1, xa_ref_needs_top_p/1, xa_ref_def_refined_p/1, xa_ref_members_refined_p/1, xa_ref_has_upper_p/3, xa_ref_lam_head_kind/1, xa_ref_lam_push_spine/2, xa_ref_lam_refined_p/1, xa_ref_node_refined_p/2, xa_ref_bnds_refined_p/1, xa_ref_needs_p/1, xa_ref_rw_top/4, xa_ref_names_alias_loop/3, xa_ref_self_hit_lvs/2, xa_ref_chk_no_self/3, xa_ref_rec_alias_form_p/1, xa_ref_type_form_name/1, xa_ref_rec_alias_set/2, xa_ref_rec_alias_seed/2, xa_ref_rec_alias_fix/3, xa_ref_rec_alias_step/3, xa_ref_chk_rec_cycles/4, xa_ref_rec_cyc_walk/7, xa_ref_rec_chain_hit_p/4, xa_ref_set_union/2, xa_ref_chk_rec_self/3, xa_ref_rec_self_hit/4, xa_ref_rw_member_def/4, xa_ref_rw_members/5, xa_ref_rw_trait/4, xa_ref_rw_trait_ms/5, xa_ref_rw_trait_def/4, xa_ref_rw_trait_sig/4, xa_ref_trait_params/7, xa_ref_trait_ret/5, xa_ref_refined_names/1, xa_ref_refined_names_loop/3, xa_ref_desugar/1, xa_ref_lower_lams/4, xa_ref_lower_lvs/3, xa_ref_lower_ratab/5, xa_ref_lower_rec/4, xa_ref_lower_rec_core/4, xa_ref_lower_rec_list/5, xa_ref_lower_rec_items/5, xa_ref_chk_rec_decls/3, xa_ref_chk_exported/4, xa_ref_chk_exported_loop/3, xa_ref_exported_err/2, xa_ref_chk_exported_recs/4, xa_ref_ctr_alias_form_p/2, xa_ref_rec_reach/7, xa_ref_priv_hit/2, xa_ref_desugar_if/2, xa_ref_field_pred/1, xa_ref_field_tail_ok_p/1, xa_ref_mk_param/1, xa_ref_acc_ret/1, xa_ref_upd_param/2, xa_ref_type_nm/1, xa_ref_vecset_seal/2, xa_ref_union_mem_nm/2, xa_ref_seal_lim/0, xa_ref_union_parts/1, xa_ref_vecset_seal_stk/4, xa_ref_vecset_or_seal/3, xa_ta_sub_eff_tok/2, xa_ta_sub_eff_list/3, xa_ta_sub_eff/2, xa_ref_has_assert_p/1, xa_ref_lower_assert_ev/4, xa_ref_lower_assert_cont/3, xa_ref_lower_check/2, xa_ref_lower_asserts/2, xa_ref_lower_assert_list/3, xa_parse_uint_str/3]).
 
 %% Lowercased print name of a symbol, the spelling every declaration table in the compiler is keyed by.
 xa_ref_low(X) ->
@@ -2383,6 +2383,42 @@ xa_ref_rw_def(F, Rtab, Tnames) ->
     end,
     [al_car(F) | [Hdr | al_cons(Nps, Nrest)]].
 
+%% Auto-promotes bare-symbol field specs naming a 0-arity declared type, in-scope value type parameter, or
+%% nullary builtin value type before refinement hygiene and binder rewriting, preserving improper tails verbatim.
+xa_ref_promote_fields(Fs, Tnames, Tpset, Acc) ->
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case (not (is_list(Fs) andalso Fs =/= [])) of
+            true -> xa_rev_prepend(Acc, Fs);
+            false -> Sp = al_car(Fs),
+            Bare = (is_atom(Sp) andalso (not (Sp =:= nil orelse Sp =:= [])) andalso (not (Sp =:= true))),
+            case (Bare =:= nil orelse Bare =:= []) of
+                true -> xa_ref_promote_fields(al_cdr(Fs), Tnames, Tpset, al_cons(Sp, Acc));
+                false ->
+                    Fnm = xa_ref_low(Sp),
+                    Ar = xa_sb_get_val(Fnm, Tnames),
+                    Prom = case is_number(Ar) of
+                        true -> (Ar =:= 0);
+                        false -> case ((not al_null(xa_sb_has_p(Fnm, Tpset))) andalso
+                            (al_len(Fnm) > 0) andalso
+                            (not (al_at(Fnm, 0) =:= 33))) of
+                            true -> true;
+                            false -> xa_mac_promotable_builtin_p(Fnm)
+                        end
+                    end,
+                    xa_ref_promote_fields(
+                        al_cdr(Fs),
+                        Tnames,
+                        Tpset,
+                        al_cons(case al_truthy(Prom) of
+                            true -> [al_sym(Fnm), Sp];
+                            false -> Sp
+                        end, Acc)
+                    )
+            end
+        end
+    end.
+
 %% Rewrites a `struct` / `defstruct` declaration's field specs, giving every refined field the third-element
 %% predicate the generated constructor, updater and accessor read. The old grouped field list
 %% `(defstruct Rec ((len i64) (name Str)))` is spliced into one spec per field first, as module expansion does, so
@@ -2391,10 +2427,11 @@ xa_ref_rw_struct(F, Rtab, Tnames) ->
     Hdr = al_nth(1, F),
     Tpset = xa_ref_hdr_tpset(Hdr),
     Ctx = ("struct " ++ al_nth(0, xa_parse_type_hdr(Hdr, "Struct error"))),
-    Fs = case al_truthy(xa_ref_struct_grouped_p(F, Tnames, Tpset)) of
+    Fs0 = case al_truthy(xa_ref_struct_grouped_p(F, Tnames, Tpset)) of
         true -> al_nth(2, F);
         false -> al_cdr(al_cdr(F))
     end,
+    Fs = xa_ref_promote_fields(Fs0, Tnames, Tpset, nil),
     _Hy = xa_ref_hy_chk_fields(Fs, Rtab, Tnames, Tpset, Ctx),
     [al_car(F) | al_cons(Hdr, xa_ref_rw_binders(Fs, Rtab, Tnames, Tpset, Ctx, nil))].
 
@@ -2453,8 +2490,9 @@ xa_ref_rw_variant(V, Rtab, Tnames, Tpset, Ctx) ->
     case al_null((is_list(V) andalso V =/= [])) of
         true -> V;
         false ->
-            _Hy = xa_ref_hy_chk_fields(al_cdr(V), Rtab, Tnames, Tpset, Ctx),
-            al_cons(al_car(V), xa_ref_rw_binders(al_cdr(V), Rtab, Tnames, Tpset, Ctx, nil))
+            Fs = xa_ref_promote_fields(al_cdr(V), Tnames, Tpset, nil),
+            _Hy = xa_ref_hy_chk_fields(Fs, Rtab, Tnames, Tpset, Ctx),
+            al_cons(al_car(V), xa_ref_rw_binders(Fs, Rtab, Tnames, Tpset, Ctx, nil))
     end.
 
 %% Rewrites every variant of a `data` declaration.

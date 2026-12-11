@@ -1,0 +1,262 @@
+;; regress: modes=o1,o2,gc64k
+;; Opus-R479 / Neon-R479b: bare-symbol field specs in `struct` and `data` that
+;; name a 0-arity declared type (newtype, struct, data, or plain/refined type
+;; alias), an in-scope value generic type parameter, or a nullary builtin value
+;; type are auto-promoted to typed `(<low> <Type>)` specs across AOT (top-level,
+;; module-local, cross-module `:only`, top-level `import`, XIF `alien-link`) and
+;; `alien-eval`. Form-head keywords, compound-only type constructors, arity > 0
+;; declared types, and non-type names keep their untyped field meaning, and
+;; malformed dotted field lists stay rejected.
+
+;; Runs AOT on `src` in a temp file and checks for a non-zero exit containing `needle`.
+(def- aot-rej-p ((tag str) (src str) (needle str) (cc bool)) -> bool (!io !fs !exec)
+  (let* ((path (cat "/tmp/r479b_" (cat tag (cat "_" (cat (str (sys-time-ns)) ".aln")))))
+         (_w (write-file path src))
+         (cmd (if cc
+                (list "./build/alien" "--check-contracts" "--file" path "--run" "main")
+                (list "./build/alien" "--file" path "--run" "main")))
+         (r (sys-exec cmd ""))
+         (_u (sys-unlink path))
+         (out (cat (cadr r) (nth 2 r))))
+    (and (not (fx= (car r) 0)) (fx>= (string-find out needle 0) 0))))
+
+;; Runs AOT on `src` in a temp file and checks for exit 0 with stdout ending in `want`.
+(def- aot-ok-p ((tag str) (src str) (want str)) -> bool (!io !fs !exec)
+  (let* ((path (cat "/tmp/r479b_" (cat tag (cat "_" (cat (str (sys-time-ns)) ".aln")))))
+         (_w (write-file path src))
+         (r (sys-exec (list "./build/alien" "--file" path "--run" "main") ""))
+         (_u (sys-unlink path))
+         (o (cadr r)))
+    (and (fx= (car r) 0) (fx>= (len o) (len want))
+      (equal (sub o (fx- (len o) (len want)) (len o)) want))))
+
+;; Runs `alien-eval` on `src` and checks for a non-zero exit containing `needle`.
+(def- eval-rej-p ((tag str) (src str) (needle str) (cc bool)) -> bool (!io !fs !exec)
+  (let* ((path (cat "/tmp/r479b_ev_" (cat tag (cat "_" (cat (str (sys-time-ns)) ".aln")))))
+         (_w (write-file path src))
+         (cmd (if cc
+                (list "./build/alien-eval" "--check-contracts" "--eval-file" path "--call" "main")
+                (list "./build/alien-eval" "--eval-file" path "--call" "main")))
+         (r (sys-exec cmd ""))
+         (_u (sys-unlink path))
+         (out (cat (cadr r) (nth 2 r))))
+    (and (not (fx= (car r) 0)) (fx>= (string-find out needle 0) 0))))
+
+;; Runs `alien-eval` on `src` and checks for exit 0 with stdout ending in `want`.
+(def- eval-ok-p ((tag str) (src str) (want str)) -> bool (!io !fs !exec)
+  (let* ((path (cat "/tmp/r479b_ev_" (cat tag (cat "_" (cat (str (sys-time-ns)) ".aln")))))
+         (_w (write-file path src))
+         (r (sys-exec (list "./build/alien-eval" "--eval-file" path "--call" "main") ""))
+         (_u (sys-unlink path))
+         (o (cadr r)))
+    (and (fx= (car r) 0) (fx>= (len o) (len want))
+      (equal (sub o (fx- (len o) (len want)) (len o)) want))))
+
+;; Runs cross-unit XIF `alien-link --manifest` and checks for a non-zero exit containing `needle`.
+(def- xif-rej-p ((src-a str) (src-b str) (needle str)) -> bool (!io !fs !exec)
+  (let* ((dir (cat "/tmp/r479b_xif_" (str (sys-time-ns))))
+         (fa (cat dir "/a.aln"))
+         (fb (cat dir "/b.aln"))
+         (mf (cat dir "/manifest.txt"))
+         (cd (cat dir "/cache"))
+         (outp (cat dir "/out"))
+         (_m (sys-exec (list "mkdir" "-m" "0700" dir) ""))
+         (_wa (write-file fa src-a))
+         (_wb (write-file fb src-b))
+         (_wm (write-file mf (cat fa (cat "\n" (cat fb "\n")))))
+         (r (sys-exec
+              (list "./build/alien-link" "--compiler" "./build/alien-compiler"
+                "--cache-dir" cd "--manifest" mf "--out" outp)
+              ""))
+         (_cl (sys-exec (list "rm" "-rf" dir) ""))
+         (out (cat (cadr r) (nth 2 r))))
+    (and (not (fx= (car r) 0)) (fx>= (string-find out needle 0) 0))))
+
+;; Verifies original R479 core newtype, generic ADT, builtin, and positive cases.
+(def- check-core () -> (list bool) (!io !fs !exec)
+  (list
+    (aot-rej-p "data_forge"
+      (string-join
+        (list "(newtype OrderId i64)" "(data MyBox (B OrderId))"
+          "(def take ((b MyBox)) -> i64 (match b ((B o) (orderid-val o))))"
+          "(def main () -> i64 (take (B 42)))") "\n")
+      "expected orderid" nil)
+    (aot-rej-p "struct_forge"
+      (string-join
+        (list "(newtype OrderId i64)" "(struct Box (OrderId))"
+          "(def take ((b Box)) -> i64 (orderid-val (box-orderid b)))"
+          "(def main () -> i64 (take (make-box 42)))") "\n")
+      "expected orderid" nil)
+    (aot-rej-p "data_gen_forge"
+      (string-join
+        (list "(newtype OrderId i64)" "(data (Box a) (B a))"
+          "(def take ((b (Box OrderId))) -> i64 (match b ((B o) (orderid-val o))))"
+          "(def main () -> i64 (take (B 42)))") "\n")
+      "orderid" nil)
+    (aot-rej-p "builtin_bare"
+      (string-join
+        (list "(struct Vals (i64))"
+          "(def main () -> i64 (vals-i64 (make-vals \"not an i64\")))") "\n")
+      "expected i64, got str" nil)
+    (aot-ok-p "data_typed_ok"
+      (string-join
+        (list "(newtype OrderId i64)" "(data MyBox (B (val OrderId)))"
+          "(def take ((b MyBox)) -> i64 (match b ((B o) (orderid-val o))))"
+          "(def main () -> i64 (take (B (make-orderid 42))))") "\n")
+      "42\n")
+    (aot-ok-p "bare_untyped_ok"
+      (string-join (list "(struct Pt (x y))" "(def main () -> i64 (pt-x (make-pt 5 7)))") "\n")
+      "5\n")
+    (aot-ok-p "bare_type_idiom_ok"
+      (string-join
+        (list "(struct Acc (k i64) (xs (list i64)))" "(data Res (ROk Acc) (RErr str))"
+          "(def take ((r Res)) -> i64 (match r ((ROk a) (acc-k a)) ((RErr _) -1)))"
+          "(def main () -> i64 (take (ROk (make-acc 42 (list 1 2)))))") "\n")
+      "42\n")))
+
+;; Verifies Finding 1: module-local, cross-module `:only`, top-level `import`, and XIF `data`.
+(def- check-modules-and-xif () -> (list bool) (!io !fs !exec)
+  (list
+    (aot-rej-p "mod_local_data"
+      (string-join
+        (list "(module M" "  (export OrderId make-orderid orderid-val MyBox B take)"
+          "  (newtype OrderId i64)" "  (data MyBox (B OrderId))"
+          "  (def take ((b MyBox)) -> i64 (match b ((B o) (orderid-val o)))))"
+          "(import M)" "(def main () -> i64 (take (B 42)))") "\n")
+      "expected m/orderid" nil)
+    (aot-rej-p "mod_only_data"
+      (string-join
+        (list "(module A (export OrderId make-orderid orderid-val) (newtype OrderId i64))"
+          "(module B (import A :only (OrderId orderid-val)) (export MyBox C take)"
+          "  (data MyBox (C OrderId))"
+          "  (def take ((b MyBox)) -> i64 (match b ((C o) (orderid-val o)))))"
+          "(import B)" "(def main () -> i64 (take (C 42)))") "\n")
+      "expected a/orderid" nil)
+    (aot-rej-p "top_imp_data"
+      (string-join
+        (list "(module A (export OrderId make-orderid orderid-val) (newtype OrderId i64))"
+          "(import A)" "(data MyBox (B OrderId))"
+          "(def take ((b MyBox)) -> i64 (match b ((B o) (orderid-val o))))"
+          "(def main () -> i64 (take (B 42)))") "\n")
+      "expected a/orderid" nil)
+    (xif-rej-p
+      "(module A (export OrderId make-orderid orderid-val) (newtype OrderId i64))\n"
+      (string-join
+        (list "(import A)" "(data MyBox (B OrderId))"
+          "(def take ((b MyBox)) -> i64 (match b ((B o) (orderid-val o))))"
+          "(def main () -> i64 (take (B 42)))") "\n")
+      "expected a/orderid")))
+
+;; Verifies Finding 2: plain and refined `type` aliases in both `struct` and `data`.
+(def- check-type-aliases () -> (list bool) (!io !fs !exec)
+  (list
+    (aot-rej-p "alias_nt_data"
+      (string-join
+        (list "(newtype OrderId i64)" "(type Oid OrderId)" "(data MyBox (B Oid))"
+          "(def take ((b MyBox)) -> i64 (match b ((B o) (orderid-val o))))"
+          "(def main () -> i64 (take (B 42)))") "\n")
+      "expected orderid" nil)
+    (aot-rej-p "alias_nt_struct"
+      (string-join
+        (list "(newtype OrderId i64)" "(type Oid OrderId)" "(struct Box (Oid))"
+          "(def take ((b Box)) -> i64 (orderid-val (box-oid b)))"
+          "(def main () -> i64 (take (make-box 42)))") "\n")
+      "expected orderid" nil)
+    (aot-rej-p "alias_i64_struct"
+      (string-join
+        (list "(type MyInt i64)" "(struct Box (MyInt))"
+          "(def main () -> i64 (box-myint (make-box \"bad\")))") "\n")
+      "expected i64, got str" nil)
+    (aot-rej-p "alias_struct_data"
+      (string-join
+        (list "(struct Acc (k i64))" "(type A Acc)" "(data MyBox (B A))"
+          "(def main () -> i64 (match (B 42) ((B a) (acc-k a))))") "\n")
+      "expected struct:acc" nil)
+    (aot-rej-p "ref_alias_struct"
+      (string-join
+        (list "(type Pos (i64 x (> x 0)))" "(struct Box (Pos))"
+          "(def main () -> i64 (box-pos (make-box -5)))") "\n")
+      "Contract violation" t)
+    (aot-rej-p "ref_alias_data"
+      (string-join
+        (list "(type Pos (i64 x (> x 0)))" "(data MyBox (B Pos))"
+          "(def main () -> i64 (match (B -5) ((B p) p)))") "\n")
+      "Contract violation" t)))
+
+;; Verifies Findings 3 & 4: malformed dotted struct rejection, keyword fields, and arity-1 type names.
+(def- check-syntax-and-false-rej () -> (list bool) (!io !fs !exec)
+  (let ((dot-src "(struct S (x . y))\n(def main () -> i64 0)\n")
+        (kw-src
+          (string-join
+            (list "(struct Token (type val))" "(struct Entry (module name))"
+              "(struct Row (record id))" "(struct Bag (values count))"
+              "(struct Rule (or lhs))" "(struct Tup (tuple len))"
+              "(data Event (Ev type payload))"
+              "(def main () -> (list i64)"
+              "  (list (token-type (make-token 1 2)) (entry-module (make-entry 3 4))"
+              "    (row-record (make-row 5 6)) (bag-values (make-bag 7 8))"
+              "    (rule-or (make-rule 9 10)) (tup-tuple (make-tup 11 12))"
+              "    (match (Ev 13 14) ((Ev ty _) ty))))") "\n"))
+        (ar1-src
+          (string-join
+            (list "(struct (Box a) (v a))" "(struct Node (box next))"
+              "(def main () -> i64 (node-box (make-node 99 nil)))") "\n")))
+    (list
+      (and (aot-rej-p "dotted" dot-src "Struct error: malformed field list" nil)
+        (eval-rej-p "dotted" dot-src "Struct error: malformed field list" nil))
+      (and (aot-ok-p "kw_ok" kw-src "(1 3 5 7 9 11 13)\n")
+        (eval-ok-p "kw_ok" kw-src "(1 3 5 7 9 11 13)\n"))
+      (and (aot-ok-p "ar1_ok" ar1-src "99\n")
+        (eval-ok-p "ar1_ok" ar1-src "99\n")))))
+
+;; Verifies Finding 5: `alien-eval` rejection and generic-ADT promotion parity with AOT.
+(def- check-eval-parity () -> (list bool) (!io !fs !exec)
+  (let ((gen-src
+          (string-join
+            (list "(newtype Meter i64)" "(trait (ShowX a) (sx ((x a)) -> str))"
+              "(impl (ShowX i64) (def sx ((x i64)) -> str (cat \"i:\" (str x))))"
+              "(impl (ShowX Meter) (def sx ((x Meter)) -> str (cat \"m:\" (str (meter-val x)))))"
+              "(data (GBox a) (GB a))" "(def f ((b (GBox Meter))) -> str (match b ((GB m) (sx m))))"
+              "(def main () -> str (f (GB (make-meter 5))))") "\n")))
+    (list
+      (eval-rej-p "builtin_struct"
+        "(struct Vals (i64))\n(def main () (make-vals \"not an i64\"))\n"
+        "expected i64, got string" nil)
+      (eval-rej-p "data_struct"
+        "(struct Acc (k i64))\n(data MyBox (B Acc))\n(def main () (B 42))\n"
+        "Runtime type error" nil)
+      (eval-rej-p "struct_struct"
+        "(struct Acc (k i64))\n(struct Box (Acc))\n(def main () (make-box 42))\n"
+        "Runtime type error" nil)
+      (eval-rej-p "mod_data"
+        (string-join
+          (list "(module M (export Acc make-acc MyBox B)"
+            "  (struct Acc (k i64)) (data MyBox (B Acc)))"
+            "(import M)" "(def main () (B 42))") "\n")
+        "Runtime type error" nil)
+      (eval-rej-p "alias_data"
+        "(struct Acc (k i64))\n(type A Acc)\n(data MyBox (B A))\n(def main () (B 42))\n"
+        "Runtime type error" nil)
+      (and
+        (eval-rej-p "ref_struct_cc"
+          "(type Pos (i64 x (> x 0)))\n(struct Box (Pos))\n(def main () (make-box -5))\n"
+          "Contract violation" t)
+        (eval-rej-p "ref_data_cc"
+          "(type Pos (i64 x (> x 0)))\n(data MyBox (B Pos))\n(def main () (B -5))\n"
+          "Contract violation" t))
+      (and (aot-ok-p "gen_trait" gen-src "\"m:5\"\n")
+        (eval-ok-p "gen_trait" gen-src "\"m:5\"\n"))
+      (and
+        (eval-rej-p "nt_data_base"
+          "(newtype OrderId i64)\n(data MyBox (B OrderId))\n(def main () (B \"bad\"))\n"
+          "expected i64, got string" nil)
+        (eval-rej-p "nt_struct_base"
+          "(newtype OrderId i64)\n(struct Box (OrderId))\n(def main () (make-box \"bad\"))\n"
+          "expected i64, got string" nil)))))
+
+;; Runs all 28 R479 / R479b checks and returns their boolean pass vector.
+(def main () -> (list bool) (!io !fs !exec)
+  (append (check-core)
+    (append (check-modules-and-xif)
+      (append (check-type-aliases)
+        (append (check-syntax-and-false-rej) (check-eval-parity))))))

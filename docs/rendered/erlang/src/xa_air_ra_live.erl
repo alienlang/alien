@@ -3587,6 +3587,7 @@ xa_air_ra_op_hint_kind(Op, X64P, OneUseP) ->
             case (al_truthy(OneUseP) andalso
                 (N >= 10) andalso
                 (((C =:= 118) andalso ((Op =:= "l.val.bits") orelse (Op =:= "l.val.from.i64"))) orelse
+                    ((C =:= 102) andalso (Op =:= "l.fix.word.t0")) orelse
                     ((C =:= 105) andalso (Op =:= "l.i64.to.ptr")) orelse
                     ((C =:= 112) andalso (Op =:= "l.ptr.to.i64")))) of
                 true -> 4;
@@ -3643,7 +3644,8 @@ xa_air_ra_copy_op_p(Op) ->
         ((Op =:= "l.i64.to.ptr") orelse
             (Op =:= "l.ptr.to.i64") orelse
             (Op =:= "l.val.bits") orelse
-            (Op =:= "l.val.from.i64"))).
+            (Op =:= "l.val.from.i64") orelse
+            (Op =:= "l.fix.word.t0"))).
 
 %% Records a coalescing preference for a re-typing op with one def and one use: the def prefers the source's
 %% register, which linear scan can reuse when the source's interval ends at this instruction (no move). Prepends a

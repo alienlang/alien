@@ -3853,7 +3853,9 @@ def xa_be_x64_mir_blocks_loop(blocks, i, n, bmap, bpvids, vmap, vrep_m, abn_edge
         battrs = xa_air_blk_attrs(blk)
         insts = xa_air_blk_insts(blk)
         ni = xa_air_v_ninsts(insts)
-        cold_seed = (csp_off | (1024 if (pairp(battrs) and al_truthy(xa_air_v_has_attr_p(battrs, "cold"))) else (2048 if al_num_eq(i, 0) else 0)))
+        cold_seed = (csp_off | (1024 if (pairp(battrs) and
+            (al_truthy(xa_air_v_has_attr_p(battrs, "cold")) or
+                al_truthy(xa_air_v_has_attr_p(battrs, "pwf-cold")))) else (2048 if al_num_eq(i, 0) else 0)))
         handler_p = (xa_air_v_has_attr_p(battrs, "handler") if pairp(battrs) else None)
         params = al_vec_ref(bpvids, i)
         mi_res = xa_be_x64_mir_insts_rev(insts, 0, ni, vmap, vrep_m, target, all_caller_clobs, nogc_fns, None, cold_seed, clo_rev)

@@ -881,21 +881,22 @@ fun xaAirRaChkIvsLoop(ivs: Any?, locMap: Any?, target: Any?, countedP: Any?, kRo
 }
 
 // Checks a location's start-sorted interval list for any overlapping live intervals assigned to the same register or
-// slot. The one tolerated touch: a block parameter starting exactly where an edge-copy source of it ends (`adj-m` holds
-// `(param . source)` pairs), which shares the register by making that edge copy a self-move.
-fun xaAirRaChkBucketSorted(sortedIvs: Any?, prevIv: Any?, loc: Any?, adjM: Any?, errs: Any?): Any? {
+// slot. Tolerates an edge-copy boundary touch (`adj-m`) and co-located pure copies of the same class (`ccm`).
+fun xaAirRaChkBucketSorted(sortedIvs: Any?, prevIv: Any?, loc: Any?, adjM: Any?, ccm: Any?, errs: Any?): Any? {
     if (sortedIvs == null) {
         return errs
     } else {
         val cur = sortedIvs.first
         if (prevIv != null &&
             cur[2] <= prevIv[3] &&
-            !(cur[2] == prevIv[3] && adjM.containsKey(Pair(cur[0], prevIv[0])))) {
+            !(cur[2] == prevIv[3] && adjM.containsKey(Pair(cur[0], prevIv[0]))) &&
+            !(ccm != null && xaAirRaChkCls(cur[0], ccm) == xaAirRaChkCls(prevIv[0], ccm))) {
             return xaAirRaChkBucketSorted(
                 sortedIvs.second,
                 if (cur[3] >= prevIv[3]) cur else prevIv,
                 loc,
                 adjM,
+                ccm,
                 Pair("overlap at loc " + formatSexp(loc) + " between vregs " + prevIv[0].toString() + " and " + cur[0].toString(), errs)
             )
         } else {
@@ -904,6 +905,7 @@ fun xaAirRaChkBucketSorted(sortedIvs: Any?, prevIv: Any?, loc: Any?, adjM: Any?,
                 if (prevIv == null || cur[3] >= prevIv[3]) cur else prevIv,
                 loc,
                 adjM,
+                ccm,
                 errs
             )
         }
@@ -944,15 +946,15 @@ fun xaAirRaChkAdjEcs(ecs: Any?, m: Any?): Any? {
 }
 
 // Runs non-overlap verification across every physical register and stack slot bucket.
-fun xaAirRaChkAllBuckets(keys: Any?, buckets: Any?, adjM: Any?, errs: Any?): Any? {
+fun xaAirRaChkAllBuckets(keys: Any?, buckets: Any?, adjM: Any?, ccm: Any?, errs: Any?): Any? {
     if (keys == null) {
         return errs
     } else {
         val loc = keys.first
         val ivs = buckets[loc]
         val sorted = xaAirRaSort(ivs, "iv-start")
-        val errs1 = xaAirRaChkBucketSorted(sorted, null, loc, adjM, errs)
-        return xaAirRaChkAllBuckets(keys.second, buckets, adjM, errs1)
+        val errs1 = xaAirRaChkBucketSorted(sorted, null, loc, adjM, ccm, errs)
+        return xaAirRaChkAllBuckets(keys.second, buckets, adjM, ccm, errs1)
     }
 }
 
@@ -1888,12 +1890,12 @@ fun xaAirRaChkPreciseInsts(minsts: Any?, i: Any?, blkStart: Any?, live: Any?, oc
         val uses = mi[1]
         val dset = xaAirRaChkLiveGen(defs, emptyMap())
         val specialP = (clobs != null || spP != null || callP != null || cspP != null || !((fl and 32L) == 0L))
-        val errs1 = run {
+        val colocP = (spP != null || callP != null || cspP != null || !((fl and 32L) == 0L))
+        val errs1a = run {
             if (!(specialP != null)) {
                 errs
             } else {
-                val __th_1 = errs
-                val __th_2 = xaAirRaChkPreciseVids(
+                xaAirRaChkPreciseVids(
                     mapKeys(live),
                     dset,
                     spP,
@@ -1906,11 +1908,11 @@ fun xaAirRaChkPreciseInsts(minsts: Any?, i: Any?, blkStart: Any?, live: Any?, oc
                     target,
                     countedP,
                     ipos,
-                    __th_1
+                    errs
                 )
-                xaAirRaChkColoc(mapKeys(live), xaAirRaChkLiveKill(defs, live), occ, locMap, ipos, __th_2)
             }
         }
+        val errs1 = if (!(colocP != null)) errs1a else xaAirRaChkColoc(mapKeys(live), xaAirRaChkLiveKill(defs, live), occ, locMap, ipos, errs1a)
         val errs2 = run {
             val __th_1 = errs1
             val __th_2 = xaAirRaChkDefInterf(defs, dset, live, occ, locMap, ccm, emptyMap(), ipos, __th_1)
@@ -2337,6 +2339,7 @@ fun xaAirRaCheckResultCore(mfn: Any?, target: Any?, res: Any?, pr: Any?): Any? {
         mapKeys(buckets),
         buckets,
         xaAirRaChkAdjBlks(mfn[3], 0L, mfn[3].size, emptyMap()),
+        xaAirRaChkCcRoots(mfn, order),
         errs10
     )
     val errs12 = xaAirRaChkMovesFlags(xaAirRaResMoves(res), xaAirRaIvinfoFlagRanges(ivinfo), errs11)

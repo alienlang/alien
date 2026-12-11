@@ -2838,6 +2838,7 @@ export function xrtMtMlJobs(cfg: unknown): unknown {
     xrtCmdJob("p6-wasm-exact-liveness-size", "", xrtAlnScript(repo, "tests/multi_target/p6_wasm_exact_liveness_size_test.aln", null), env, wd, 120n),
     xrtCmdJob("p7-wasm-loadx-memlim", "", xrtAlnScript(repo, "tests/multi_target/p7_wasm_loadx_memlim_test.aln", null), env, wd, 120n),
     xrtCmdJob("wasm32-rt-diet", "", xrtAlnScript(repo, "tests/multi_target/wasm32_rt_diet_test.aln", null), env, wd, 180n),
+    xrtCmdJob("wasm32-codegen-opt", "", xrtAlnScript(repo, "tests/multi_target/wasm32_codegen_opt_test.aln", null), env, wd, 180n),
     xrtCmdJob("wasm32-simd-2x128", "", xrtAlnScript(repo, "tests/multi_target/wasm32_simd_2x128_test.aln", null), env, wd, 300n),
     xrtCmdJob("native-elf-diet", "", xrtAlnScript(repo, "tests/multi_target/native_elf_diet_test.aln", null), env, wd, 180n),
     xrtCmdJob("wasm32-serial-par-r6", "", xrtAlnScript(repo, "tests/multi_target/wasm32_serial_par_r6_test.aln", null), env, wd, 180n),
@@ -2856,7 +2857,8 @@ export function xrtMtMlJobs(cfg: unknown): unknown {
     xrtCmdJob("p7-leaf-export-parity", "", xrtAlnScript(repo, "tests/multi_target/p7_leaf_export_parity_test.aln", null), env, wd, 180n),
     xrtCmdJob("export-c-zerocopy-cstr", "", xrtAlnScript(repo, "tests/multi_target/export_c_zerocopy_cstr_test.aln", null), env, wd, 180n),
     xrtCmdJob("alien-s-freestanding-core", "", xrtAlnScript(repo, "tests/multi_target/alien_s_freestanding_core_test.aln", null), env, wd, 180n),
-    xrtCmdJob("alien-s-freestanding-e2e", "", xrtAlnScript(repo, "tests/multi_target/alien_s_freestanding_e2e_test.aln", null), env, wd, 180n)
+    xrtCmdJob("alien-s-freestanding-e2e", "", xrtAlnScript(repo, "tests/multi_target/alien_s_freestanding_e2e_test.aln", null), env, wd, 180n),
+    xrtCmdJob("lib-cold-attach-syscall", "", xrtAlnScript(repo, "tests/multi_target/lib_cold_attach_syscall_test.aln", null), env, wd, 180n)
   ];
 }
 

@@ -663,10 +663,10 @@ func xaAirIpaF64Class(op any, ctx any) any {
 	}
 }
 
-// True when an operand of box class `c` may travel as a raw `f64` lane: a fresh box or an `f64` datum (unboxing a box
-// that already exists and re-boxing it at the call site would add an allocation).
+// True when an operand of box class `c` may travel as a raw `f64` lane in an aggregate record: only a fresh private
+// box (`'fresh`) may be unboxed and re-boxed without breaking `eq` identity against interned `.rodata` `f64` datums.
 func xaAirIpaUnboxableP(c any) any {
-	return (alEq(c, alSym("fresh")) || alEq(c, alSym("const")))
+	return alEq(c, alSym("fresh"))
 }
 
 // Constant immediate a field operand stands for (a fixnum, symbol, nil or t immediate, or the `h.const` of one), or nil.

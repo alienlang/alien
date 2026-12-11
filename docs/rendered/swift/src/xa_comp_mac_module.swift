@@ -168,9 +168,10 @@ func xaModRwStructFields(_ fields: Any?, _ tpset: Any?, _ env: Any?, _ acc: Any?
     }
 }
 
-/// Qualifies ADT variant constructor names with the current module prefix and qualifies each variant's field types,
-/// keeping malformed variants and an improper variant tail verbatim for the post-expansion `data` validator.
-func xaModRwDataVars(_ vars: Any?, _ curmod: Any?, _ tpset: Any?, _ env: Any?, _ acc: Any?) -> Any? {
+/// Qualifies ADT variant constructor names with the current module prefix, auto-promotes bare 0-arity type
+/// fields in the module's scope before qualifying each variant's field types, and keeps malformed variants
+/// and an improper variant tail verbatim for the post-expansion `data` validator.
+func xaModRwDataVars(_ vars: Any?, _ curmod: Any?, _ alltyps: Any?, _ tpset: Any?, _ env: Any?, _ acc: Any?) -> Any? {
     if vars == nil {
         return reverse(acc)
     } else if !pairp(vars) {
@@ -180,14 +181,15 @@ func xaModRwDataVars(_ vars: Any?, _ curmod: Any?, _ tpset: Any?, _ env: Any?, _
         if symbolp(v) {
             let vn = stringDowncase(String(v))
             let nv = (curmod == nil ? v : sym(curmod + "/" + vn))
-            return xaModRwDataVars(vars.1, curmod, tpset, env, (nv, acc))
+            return xaModRwDataVars(vars.1, curmod, alltyps, tpset, env, (nv, acc))
         } else if pairp(v) {
             let vn = stringDowncase(String(v.0))
             let nv = (curmod == nil ? v.0 : sym(curmod + "/" + vn))
-            let rfs = xaModRwStructFields(v.1, tpset, env, nil)
-            return xaModRwDataVars(vars.1, curmod, tpset, env, ((nv, rfs), acc))
+            let fspecs = xaMacRewriteFieldsTypePromote(v.1, alltyps, tpset, nil)
+            let rfs = xaModRwStructFields(fspecs, tpset, env, nil)
+            return xaModRwDataVars(vars.1, curmod, alltyps, tpset, env, ((nv, rfs), acc))
         } else {
-            return xaModRwDataVars(vars.1, curmod, tpset, env, (v, acc))
+            return xaModRwDataVars(vars.1, curmod, alltyps, tpset, env, (v, acc))
         }
     }
 }
@@ -879,7 +881,8 @@ func xaModRwTopListU(_ globalDecls: Any?, _ partial: Any?, _ forms: Any?, _ env:
                     alltypmap,
                     xaAvlPut("__all_tparams", tpset, globalDecls)
                 )
-                let fields = xaMacStructFieldsInWith(f, alltyps, tpset)
+                let fields0 = xaMacStructFieldsInWith(f, alltyps, tpset)
+                let fields = xaMacRewriteFieldsTypePromote(fields0, alltyps, tpset, nil)
                 let qname = (curmod == nil ? nth(0, hinfo) : curmod + "/" + nth(0, hinfo))
                 let _fchk = xaMacValidateFields(fields, "Struct error", qname, nil)
                 let nhdr = xaModRwTopHdr(nth(1, f), curmod)
@@ -888,8 +891,14 @@ func xaModRwTopListU(_ globalDecls: Any?, _ partial: Any?, _ forms: Any?, _ env:
             } else if hn == "data" {
                 let hinfo = xaParseTypeHdr(nth(1, f), "Data error")
                 let tpset = xaStrListToAvl(nth(2, hinfo), nil)
+                let alltypmap = xaModAllTypesEnv(env)
+                let alltyps = xaModPutTdecls(
+                    xaAvlKeysStk([alltypmap], nil),
+                    alltypmap,
+                    xaAvlPut("__all_tparams", tpset, globalDecls)
+                )
                 let nhdr = xaModRwTopHdr(nth(1, f), curmod)
-                let nvs = xaModRwDataVars(f.1.1, curmod, tpset, env, nil)
+                let nvs = xaModRwDataVars(f.1.1, curmod, alltyps, tpset, env, nil)
                 return xaModRwTopListU(globalDecls, partial, forms.1, env, stk, (("data", (nhdr, nvs)), acc))
             } else if hn == "type" {
                 if (xaProperListP(f) == nil || !(xaListLen(f) == 3)) {
@@ -1596,7 +1605,7 @@ func xaModIfmTypes(_ ifm: Any?, _ acc: Any?) -> Any? {
         } else {
             let nm = stringDowncase(nth(1, m))
             let arity = ({
-                if hn == "__xa_type_meta" {
+                if (hn == "__xa_type_meta" || hn == "__xa_newtype_meta") {
                     return nth(2, m)
                 } else if (pairp(m.1.1.1.1) && numberp(nth(4, m))) {
                     return nth(4, m)
@@ -3956,8 +3965,9 @@ func xaTaRwStructFields(_ fields: Any?, _ submap: Any?, _ sdmap: Any?, _ tamap: 
     }
 }
 
-/// Expands type aliases across all variant field lists of a `data` declaration (an improper variant tail is kept).
-func xaTaRwDataVars(_ vars: Any?, _ submap: Any?, _ sdmap: Any?, _ tamap: Any?, _ tlim: Any?, _ acc: Any?) -> Any? {
+/// Expands type aliases across all variant field lists of a `data` declaration, auto-promoting bare 0-arity
+/// declared/alias/builtin/type-param fields first (an improper variant or field tail is kept verbatim).
+func xaTaRwDataVars(_ vars: Any?, _ declstbl: Any?, _ tpset: Any?, _ submap: Any?, _ sdmap: Any?, _ tamap: Any?, _ tlim: Any?, _ acc: Any?) -> Any? {
     if vars == nil {
         return reverse(acc)
     } else if !pairp(vars) {
@@ -3965,16 +3975,19 @@ func xaTaRwDataVars(_ vars: Any?, _ submap: Any?, _ sdmap: Any?, _ tamap: Any?, 
     } else {
         let v = vars.0
         if pairp(v) {
+            let fspecs = xaMacRewriteFieldsTypePromote(v.1, declstbl, tpset, nil)
             return xaTaRwDataVars(
                 vars.1,
+                declstbl,
+                tpset,
                 submap,
                 sdmap,
                 tamap,
                 tlim,
-                ((v.0, xaTaRwStructFields(v.1, submap, sdmap, tamap, tlim, nil)), acc)
+                ((v.0, xaTaRwStructFields(fspecs, submap, sdmap, tamap, tlim, nil)), acc)
             )
         } else {
-            return xaTaRwDataVars(vars.1, submap, sdmap, tamap, tlim, (v, acc))
+            return xaTaRwDataVars(vars.1, declstbl, tpset, submap, sdmap, tamap, tlim, (v, acc))
         }
     }
 }
@@ -4021,14 +4034,17 @@ func xaTaRwTopLoop(_ forms: Any?, _ sdmap: Any?, _ declstbl: Any?, _ tamap: Any?
                 let tps = nth(2, hinfo)
                 let tpset = xaStrListToAvl(tps, nil)
                 let sub0 = xaTaTpsetSubmap(tps, nil)
-                let fields = xaMacStructFieldsInWith(f, declstbl, tpset)
+                let fields0 = xaMacStructFieldsInWith(f, declstbl, tpset)
+                let fields = xaMacRewriteFieldsTypePromote(fields0, declstbl, tpset, nil)
                 let nfields = xaTaRwStructFields(fields, sub0, sdmap, tamap, tlim, nil)
                 return xaTaRwTopLoop(forms.1, sdmap, declstbl, tamap, tlim, ((f.0, (hdr, nfields)), acc))
             } else if hn == "data" {
                 let hdr = nth(1, f)
                 let hinfo = xaParseTypeHdr(hdr, "Data error")
-                let sub0 = xaTaTpsetSubmap(nth(2, hinfo), nil)
-                let nvs = xaTaRwDataVars(f.1.1, sub0, sdmap, tamap, tlim, nil)
+                let tps = nth(2, hinfo)
+                let tpset = xaStrListToAvl(tps, nil)
+                let sub0 = xaTaTpsetSubmap(tps, nil)
+                let nvs = xaTaRwDataVars(f.1.1, declstbl, tpset, sub0, sdmap, tamap, tlim, nil)
                 return xaTaRwTopLoop(forms.1, sdmap, declstbl, tamap, tlim, ((f.0, (hdr, nvs)), acc))
             } else if (hn == "def" || hn == "def-" || hn == "defun" || hn == "defun-local") {
                 let hdr = nth(1, f)

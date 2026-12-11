@@ -2905,9 +2905,10 @@ export function xaAirOptKbAlignHi(hi: unknown, step: unknown): unknown {
 
 /**
  * Fast-path dom-prop hook: folds fact-free `(l.load (type i64) vec 3)` -> `(imm . K)` for `(len-is K)` vectors,
- * and CSEs pure `(l.val.bits fix_v)` within call-free regions via `add-m0` (`(hit . prev)` / `(rec . key)`).
+ * CSEs immutable fixed-length vector length loads via `"vl:"`, and CSEs pure `(l.val.bits fix_v)` within call-free
+ * regions via `"vb:"` (`(hit . prev)` / `(rec . key)`).
  */
-export function xaAirOptDpFastSub(one: unknown, op: unknown, dty: unknown, args: unknown, facts: unknown, attrs: unknown, valtbl: unknown, addM0: unknown): unknown {
+export function xaAirOptDpFastSub(one: unknown, op: unknown, dty: unknown, args: unknown, facts: unknown, attrs: unknown, valtbl: unknown, ptrM: unknown, addM0: unknown): unknown {
   if ((!(al_truthy(one) && al_equal(dty, "i64") && (facts === null) && (attrs === null)))) {
     return null;
   } else if ((al_equal(op, "l.load") &&
@@ -2919,12 +2920,31 @@ export function xaAirOptDpFastSub(one: unknown, op: unknown, dty: unknown, args:
     al_eq(xaAirVOpTag(nth(1n, args)), sym("var")) &&
     al_eq(xaAirVOpTag(nth(2n, args)), sym("imm-i")) &&
     (xaAirVOpArg1(nth(2n, args)) === 3n))) {
-    const fs = xaAirVValFacts(xaAirVOpArg1(nth(1n, args)), valtbl);
-    const k = (al_truthy(xaAirDpVecKindP(fs)) ? xaAirDpLenIsFact(fs) : null);
-    if ((k === null)) {
-      return null;
-    } else {
+    const vn = xaAirVOpArg1(nth(1n, args));
+    const rv = (() => {
+      const r = ((al_len(ptrM) > 0n) ? (ptrM.get(("ref:" + vn)) ?? null) : null);
+      if ((r === null)) {
+        return vn;
+      } else {
+        return r;
+      }
+    })();
+    const fs = xaAirVValFacts(vn, valtbl);
+    const vk = xaAirDpVecKindP(fs);
+    const k = (al_truthy(vk) ? xaAirDpLenIsFact(fs) : null);
+    if ((!(k === null))) {
       return cons(sym("imm"), k);
+    } else if ((al_truthy(vk) ||
+      ((al_len(ptrM) > 0n) && (ptrM.has(("s104:" + vn)) || ptrM.has(("s104:" + rv)))))) {
+      const ck = ("vl:" + rv);
+      const hit = (addM0.get(ck) ?? null);
+      if ((hit === null)) {
+        return cons(sym("rec"), ck);
+      } else {
+        return cons(sym("hit"), hit);
+      }
+    } else {
+      return null;
     }
   } else if ((al_equal(op, "l.val.bits") && pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("var")))) {
     const vn = xaAirVOpArg1(head(args));
@@ -5069,7 +5089,7 @@ export function xaAirIpa2SoundnessStP(): unknown {
       ? xaAirVParamFacts(head(xaAirFnParams(lcal)))
       : null
   );
-  const dpKeep = al_bool((xaAirOptDpFastSub(true, "l.load", "i64", [[sym("imm-type"), "i64"], [sym("var"), "v"], [sym("imm-i"), 3n]], [["len-of", "v"]], null, new Map(), new Map()) === null));
+  const dpKeep = al_bool((xaAirOptDpFastSub(true, "l.load", "i64", [[sym("imm-type"), "i64"], [sym("var"), "v"], [sym("imm-i"), 3n]], [["len-of", "v"]], null, new Map(), new Map(), new Map()) === null));
   const kbOvf = al_bool((xaAirOptKbMk(null, 0n, -8n, 9223372036854775804n, null) === null));
   return (
     (!(pblk === null))
