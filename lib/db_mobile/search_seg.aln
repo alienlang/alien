@@ -15,7 +15,9 @@
 (module db_mobile.search_seg
   (export ADMF-VERSION ADMF-HEADER-BYTES ADMF-TRAILER-BYTES ADMF-MIN-BYTES ADMF-MAX-BYTES ADMF-BLOCK-SIZE
     ADMD-VERSION ADMD-HEADER-BYTES ADMD-TRAILER-BYTES ADMD-MIN-BYTES ADMD-MAX-BYTES
-    SearchSegErr search-seg-err-msg search-seg-err-code
+    SearchSegErr SsegBadArg SsegBadLength SsegBadMagic SsegBadVersion SsegBadCrc SsegBadHeader SsegBadDocTable
+    SsegBadTermDict SsegBadPostings SsegBadPref12 SsegBadDel SsegTooLarge SsegEnvelopeErr
+    search-seg-err-msg search-seg-err-code
     TermInfo terminfo-ord terminfo-df terminfo-post-off terminfo-post-len
     SearchSegView search-seg-view-tid search-seg-view-def-version search-seg-view-seg-id
     search-seg-view-nfields search-seg-view-doc-count search-seg-view-term-count search-seg-view-block-count
@@ -73,7 +75,33 @@
   (type SearchDelRec sa/SearchDelRec)
   (type SearchSegAttached sa/SearchSegAttached)
 
-  ;; Re-exported error helpers and accessors from db_mobile.search_attach.
+  ;; Re-exported error constructors, helpers, and accessors from db_mobile.search_attach.
+  (def SsegBadArg () -> SearchSegErr (sa/SsegBadArg))
+  ;; Re-exported length-mismatch error constructor from db_mobile.search_attach.
+  (def SsegBadLength () -> SearchSegErr (sa/SsegBadLength))
+  ;; Re-exported magic-mismatch error constructor from db_mobile.search_attach.
+  (def SsegBadMagic () -> SearchSegErr (sa/SsegBadMagic))
+  ;; Re-exported unsupported-version error constructor from db_mobile.search_attach.
+  (def SsegBadVersion () -> SearchSegErr (sa/SsegBadVersion))
+  ;; Re-exported CRC-mismatch error constructor from db_mobile.search_attach.
+  (def SsegBadCrc () -> SearchSegErr (sa/SsegBadCrc))
+  ;; Re-exported header-validation error constructor from db_mobile.search_attach.
+  (def SsegBadHeader () -> SearchSegErr (sa/SsegBadHeader))
+  ;; Re-exported doc-table error constructor from db_mobile.search_attach.
+  (def SsegBadDocTable () -> SearchSegErr (sa/SsegBadDocTable))
+  ;; Re-exported term-dictionary error constructor from db_mobile.search_attach.
+  (def SsegBadTermDict () -> SearchSegErr (sa/SsegBadTermDict))
+  ;; Re-exported postings error constructor from db_mobile.search_attach.
+  (def SsegBadPostings () -> SearchSegErr (sa/SsegBadPostings))
+  ;; Re-exported pref12-index error constructor from db_mobile.search_attach.
+  (def SsegBadPref12 () -> SearchSegErr (sa/SsegBadPref12))
+  ;; Re-exported delete-segment error constructor from db_mobile.search_attach.
+  (def SsegBadDel () -> SearchSegErr (sa/SsegBadDel))
+  ;; Re-exported size-limit error constructor from db_mobile.search_attach.
+  (def SsegTooLarge () -> SearchSegErr (sa/SsegTooLarge))
+  ;; Re-exported envelope-error constructor from db_mobile.search_attach.
+  (def SsegEnvelopeErr () -> SearchSegErr (sa/SsegEnvelopeErr))
+  ;; Human-readable diagnostic text for a SearchSegErr.
   (def search-seg-err-msg ((e SearchSegErr)) -> str (sa/search-seg-err-msg e))
   (def search-seg-err-code ((e SearchSegErr)) -> i64 (sa/search-seg-err-code e))
   (def terminfo-ord ((ti TermInfo)) -> i64 (sa/terminfo-ord ti))
