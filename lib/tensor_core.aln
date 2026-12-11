@@ -496,7 +496,7 @@
 
   ;; Cold overflow/underflow-safe Jacobi tangent tval for extreme scales (keeps hot sweep compact in Wasm32).
   (def- jac-slow-tval ((a f64) (b f64)) -> f64
-    (let* ((tau (f64/ a b)) (hyp (f64sqrt (f64+ 1.0 (f64* tau tau)))))
+    (let* ((tau (f64/ a b)) (hyp (l/f64-hypot 1.0 tau)))
       (if (f64< tau 0.0) (f64/ -1.0 (f64- hyp tau)) (f64/ 1.0 (f64+ tau hyp)))))
 
   ;; Fast 2-sqrtsd / 1-divsd Jacobi Givens rotation on normal scale, with cold out-of-line extreme-scale fallback.
@@ -517,7 +517,7 @@
                 (,nqq (if (f64< _nq 0.0) 0.0 _nq)))
            ,body)
          (let* ((_tval (jac-slow-tval _a _b))
-                (,c (f64/ 1.0 (f64sqrt (f64+ 1.0 (f64* _tval _tval)))))
+                (,c (f64/ 1.0 (l/f64-hypot 1.0 _tval)))
                 (,s (f64* _tval ,c))
                 (_np (f64- ,app (f64* _tval ,acc))) (_nq (f64+ ,aqq (f64* _tval ,acc)))
                 (,npp (if (f64< _np 0.0) 0.0 _np))
@@ -545,9 +545,9 @@
                 (app (f64-vec-ref norms p)) (aqq (f64-vec-ref norms q))
                 (prod (f64* app aqq))
                 (skip (or (f64= app 0.0) (f64= aqq 0.0)
-                        (if (f64> prod 1.0e-250)
+                        (if (and (f64> prod 1.0e-250) (f64< prod 1.0e250))
                           (not (f64> (f64* acc acc) (f64* 1.0e-30 prod)))
-                          (not (f64> (fabsv acc) (f64* 1.0e-15 (f64sqrt prod))))))))
+                          (not (f64> (fabsv acc) (f64* 1.0e-15 (f64* (f64sqrt app) (f64sqrt aqq)))))))))
            (if skip
              (jac-sweep-nov w norms p (fx+ q 1) nm)
              (with-jac-rot app aqq acc c s npp nqq
@@ -575,9 +575,9 @@
                 (app (f64-vec-ref norms p)) (aqq (f64-vec-ref norms q))
                 (prod (f64* app aqq))
                 (skip (or (f64= app 0.0) (f64= aqq 0.0)
-                        (if (f64> prod 1.0e-250)
+                        (if (and (f64> prod 1.0e-250) (f64< prod 1.0e250))
                           (not (f64> (f64* acc acc) (f64* 1.0e-30 prod)))
-                          (not (f64> (fabsv acc) (f64* 1.0e-15 (f64sqrt prod))))))))
+                          (not (f64> (fabsv acc) (f64* 1.0e-15 (f64* (f64sqrt app) (f64sqrt aqq)))))))))
            (if skip
              (jac-sweep-v w v norms p (fx+ q 1) nm)
              (with-jac-rot app aqq acc c s npp nqq
@@ -586,9 +586,27 @@
                       ((n1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set norms p npp) q nqq) n 1.0)))
                  (jac-sweep-v w1 v1 n1 p (fx+ q 1) nm)))))))))
 
-  ;; Computes exact column norms s[j] = sqrt(sum_k w[j*m + k]^2) after Jacobi convergence.
+  ;; Computes max |w[co + k]| over k in [k, m) for underflow-safe column norm fallback.
+  (def- col-max-abs ((best f64) (w f64-vec) (co i64) (k i64) (m i64)) -> f64
+    (if (fx>= k m) best
+      (let ((a (fabsv (f64-vec-ref w (fx+ co k)))))
+        (col-max-abs (if (f64> a best) a best) w co (fx+ k 1) m))))
+
+  ;; Accumulates sum_k (w[co + k] / mx)^2 over k in [k, m) for underflow-safe column norm fallback.
+  (def- col-scaled-sq ((acc f64) (w f64-vec) (co i64) (mx f64) (k i64) (m i64)) -> f64
+    (if (fx>= k m) acc
+      (let ((q (f64/ (f64-vec-ref w (fx+ co k)) mx)))
+        (col-scaled-sq (f64+ acc (f64* q q)) w co mx (fx+ k 1) m))))
+
+  ;; Computes exact column norms s[j] = ||W[:, j]||_2 with scale-safe fallback against underflow/overflow.
   (def- final-s-col ((acc f64) (w f64-vec) (co i64) (k i64) (m i64)) -> f64
-    (if (fx>= k m) (f64sqrt acc)
+    (if (fx>= k m)
+      (if (and (f64= (f64- acc acc) 0.0) (f64> acc 1.0e-280))
+        (f64sqrt acc)
+        (let ((mx (col-max-abs 0.0 w co 0 m)))
+          (if (or (f64= mx 0.0) (not (f64= (f64- mx mx) 0.0)))
+            mx
+            (f64* mx (f64sqrt (col-scaled-sq 0.0 w co mx 0 m))))))
       (let ((x (f64-vec-ref w (fx+ co k)))) (final-s-col (f64+ acc (f64* x x)) w co (fx+ k 1) m))))
 
   ;; Fills singular value vector s[0..n) from converged column-major W.
@@ -713,6 +731,17 @@
               (lq-apply-prev vs betas (fx+ p 1) i row)
               (lq-apply-prev vs betas (fx+ p 1) i (f64-vec-axpy (f64- 0.0 tau) vp row))))))))
 
+  ;; Computes max |v[k]| over borrowed v[k..n) for underflow-safe Householder reflector scaling.
+  (def- vec-max-abs-b ((v &f64-vec) (k i64) (n i64) (best f64)) -> f64
+    (if (fx>= k n) best
+      (let ((a (fabsv (f64-vec-ref v k))))
+        (vec-max-abs-b v (fx+ k 1) n (if (f64> a best) a best)))))
+
+  ;; Divides unique v[k..n) by s in place so extreme-magnitude Householder reflectors never underflow.
+  (def- vec-div-inplace ((v !f64-vec) (s f64) (k i64) (n i64)) -> !f64-vec
+    (if (fx>= k n) v
+      (vec-div-inplace (f64-vec-set v k (f64/ (f64-vec-ref v k) s)) s (fx+ k 1) n)))
+
   ;; Left-looking zero-alloc AVX2 Householder LQ on wide m x n (m < n) matrix A = L * Q (100% bit-exact with right-looking).
   ;; Each row is extracted once from flat scaled A and updated in place by prior reflectors using rt_fbip_f64_vec_axpy.
   (def- lq-loop ((scaled f64-vec) (i i64) (m i64) (n i64) (lmat !f64-vec)
@@ -722,14 +751,24 @@
              ((row !f64-vec) (lq-apply-prev vs betas 0 i r0))
              ((l1 !f64-vec) (copy-f64 row 0 (fx* i m) 0 i lmat))
              ((v0 !f64-vec) (zero-prefix 0 i row))
-             (nrm (f64sqrt (f64-vec-dot v0 v0))))
-        (if (f64= nrm 0.0)
-          (lq-loop scaled (fx+ i 1) m n l1 vs betas)
-          (let* ((x0 (f64-vec-ref v0 i)) (alpha (if (f64< x0 0.0) nrm (f64- 0.0 nrm)))
+             (ss (f64-vec-dot v0 v0)))
+        (if (and (f64= (f64- ss ss) 0.0) (f64> ss 1.0e-280))
+          (let* ((nrm (f64sqrt ss))
+                 (x0 (f64-vec-ref v0 i)) (alpha (if (f64< x0 0.0) nrm (f64- 0.0 nrm)))
                  ((v1 !f64-vec) (f64-vec-set v0 i (f64- x0 alpha)))
                  (vsq (f64-vec-dot v1 v1)) (beta (if (f64= vsq 0.0) 0.0 (f64/ 2.0 vsq)))
                  ((l2 !f64-vec) (f64-vec-set l1 (fx+ (fx* i m) i) alpha)))
-            (lq-loop scaled (fx+ i 1) m n l2 (put vs i v1) (f64-vec-set betas i beta)))))))
+            (lq-loop scaled (fx+ i 1) m n l2 (put vs i v1) (f64-vec-set betas i beta)))
+          (let ((rmx (vec-max-abs-b v0 i n 0.0)))
+            (if (or (f64= rmx 0.0) (not (f64= (f64- rmx rmx) 0.0)))
+              (lq-loop scaled (fx+ i 1) m n l1 vs betas)
+              (let* (((vs0 !f64-vec) (vec-div-inplace v0 rmx i n))
+                     (nrms (f64sqrt (f64-vec-dot vs0 vs0)))
+                     (x0s (f64-vec-ref vs0 i)) (alphas (if (f64< x0s 0.0) nrms (f64- 0.0 nrms)))
+                     ((v1 !f64-vec) (f64-vec-set vs0 i (f64- x0s alphas)))
+                     (vsq (f64-vec-dot v1 v1)) (beta (if (f64= vsq 0.0) 0.0 (f64/ 2.0 vsq)))
+                     ((l2 !f64-vec) (f64-vec-set l1 (fx+ (fx* i m) i) (f64* alphas rmx))))
+                (lq-loop scaled (fx+ i 1) m n l2 (put vs i v1) (f64-vec-set betas i beta)))))))))
 
   ;; Applies stored LQ reflectors i = m-1..0 in reverse order to ONE unique row in place via AVX2 rt_fbip_f64_vec_axpy.
   (def- lq-back-one ((vs (vec f64-vec)) (betas f64-vec) (i i64) (qrow !f64-vec)) -> f64-vec
@@ -767,8 +806,8 @@
                  (peak (max-abs-fast ad (len ad))))
             (if (f64= peak 0.0)
               (r/Ok (l/make-matrix m take (zero-u-panel 0 take (f64-vec-make (fx* m take) 0.0))))
-              (let* ((normal? (and (not (f64< peak 1.0e-50)) (f64< peak 1.0e50)))
-                     (sf (if normal? (f64-vec-make 4 1.0) (l/pow2-scale-factors peak)))
+              (let* ((normal? (and (not (f64< peak 1.0e-20)) (f64< peak 1.0e20)))
+                     (sf (if normal? (f64-vec-make 4 1.0) (l/pow2-unit-factors peak)))
                      (scaled (if normal? ad (l/scale-f64-vec-2step ad (at sf 0) (at sf 1))))
                      (u (if (fx>= m n)
                           (bind ((u0 f64-vec) (_ f64-vec) (__ f64-vec))
@@ -802,8 +841,8 @@
                   (l/make-matrix m k (zero-u-panel 0 k (f64-vec-make (fx* m k) 0.0)))
                   (f64-vec-make k 0.0)
                   (l/make-matrix k n (zero-vt-panel 0 k n (f64-vec-make (fx* k n) 0.0)))))
-          (let* ((normal? (and (not (f64< peak 1.0e-50)) (f64< peak 1.0e50)))
-                 (sf (if normal? (f64-vec-make 4 1.0) (l/pow2-scale-factors peak)))
+          (let* ((normal? (and (not (f64< peak 1.0e-20)) (f64< peak 1.0e20)))
+                 (sf (if normal? (f64-vec-make 4 1.0) (l/pow2-unit-factors peak)))
                  (scaled (if normal? ad (l/scale-f64-vec-2step ad (at sf 0) (at sf 1)))))
             (if (fx>= m n)
               (bind ((u f64-vec) (s f64-vec) (vt f64-vec)) (jacobi-svd-tall scaled m n (at sf 2) (at sf 3) n t)
