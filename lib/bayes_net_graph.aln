@@ -8,15 +8,15 @@
   ;; A CPT indexes the child fastest, followed by its parents in supplied order.
   (struct BnNode (cardinality i64) (parents (list i64)) (cpt f64-vec))
 
-  ;; Contains only validated nodes and their log tables; the constructor stays private.
-  (struct BnGraph (nodes (vec BnNode)) (children (vec (list i64))) (tables (vec f64-vec)) (limit p/ProbLimits))
+  ;; Contains only validated nodes, cached cardinalities, and their log tables; the constructor stays private.
+  (struct BnGraph (nodes (vec BnNode)) (cards i32-vec) (children (vec (list i64))) (tables (vec f64-vec)) (limit p/ProbLimits))
 
   ;; The same resource policy governs all queries against the validated graph.
   (def graph-limit ((g BnGraph)) -> p/ProbLimits (bngraph-limit g))
   ;; Node IDs are consecutive in graph order.
   (def graph-size ((g BnGraph)) -> i64 (len (bngraph-nodes g)))
-  ;; Returns the radix for a validated node ID.
-  (def graph-card ((g BnGraph) (i i64)) -> i64 (bnnode-cardinality (at (bngraph-nodes g) i)))
+  ;; Returns the radix for a validated node ID from the flat cached i32-vec.
+  (def graph-card ((g BnGraph) (i i64)) -> i64 (i32-vec-ref (bngraph-cards g) i))
   ;; Preserves the CPT's supplied parent ordering.
   (def graph-parents ((g BnGraph) (i i64)) -> (list i64) (bnnode-parents (at (bngraph-nodes g) i)))
   ;; Gives the validated CPT in log space, including exact zero probabilities.
@@ -108,8 +108,12 @@
                   (d (degrees! ns 0 n nil (i32-vec-make n 0)))
                   (empty (f64-vec-make 0 0.0)))
              (if (kahn-edges! cs nil (car d) 0 n (copy-deg! (cdr d) 0 n (i32-vec-make n 0)))
-               (r/Ok (make-BnGraph ns cs (all-logs! ns 0 n (vec-make n empty)) l))
+               (r/Ok (make-BnGraph ns (pack-cards! ns 0 n (i32-vec-make n 0)) cs (all-logs! ns 0 n (vec-make n empty)) l))
                (r/Err "bn: directed cycle")))))))
+
+  ;; Packs node cardinalities into a flat i32-vec once at build time.
+  (def- pack-cards! ((ns (vec BnNode)) (i i64) (n i64) (out !i32-vec)) -> i32-vec
+    (if (fx= i n) out (pack-cards! ns (fx+ i 1) n (i32-vec-set out i (bnnode-cardinality (at ns i))))))
 
   ;; Validates entries in the evidence vector; -1 denotes a missing observation.
   (def- evidence-values? ((g BnGraph) (e i32-vec) (i i64) (n i64)) -> bool

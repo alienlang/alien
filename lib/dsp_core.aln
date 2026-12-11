@@ -301,19 +301,11 @@
   (def dsp-copy ((v f64-vec)) -> !f64-vec
     (f64-vec-scale v 1.0))
 
-  ;; Copies lanes [i, count) of src[so..] into dst[d0..] in place, 4 lanes per step (ranges already validated).
+  ;; Copies lanes [i, count) of src[so..] into dst[d0..] in place (single-latch for AVX2 auto-vectorization).
   (def- copy-loop ((src f64-vec) (so i64) (dst !f64-vec) (d0 i64) (i i64) (count i64)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ i 4) count)
-       (let ((s (fx+ so i)) (d (fx+ d0 i)))
-         (copy-loop src so
-           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst d (f64-vec-ref src s))
-             (fx+ d 1) (f64-vec-ref src (fx+ s 1))) (fx+ d 2) (f64-vec-ref src (fx+ s 2)))
-             (fx+ d 3) (f64-vec-ref src (fx+ s 3)))
-           d0 (fx+ i 4) count)))
-      ((fx< i count)
-       (copy-loop src so (f64-vec-set dst (fx+ d0 i) (f64-vec-ref src (fx+ so i))) d0 (fx+ i 1) count))
-      (t dst)))
+    (if (fx>= i count)
+      dst
+      (copy-loop src so (f64-vec-set dst (fx+ d0 i) (f64-vec-ref src (fx+ so i))) d0 (fx+ i 1) count)))
 
   ;; Copies lanes [i, count) of src[so..] into dst[d0..] in place; a range reaching outside either vector copies
   ;; nothing and returns dst unchanged.

@@ -153,14 +153,23 @@
            ((res/Err e) (res/Err e))
            ((res/Ok zc) (fft/ifft-with-plan zc plan)))))))
 
-  ;; out[off + 2j] += re[j], out[off + 2j + 1] += im[j] for interleaved lanes 2j < cnt (j from i).
-  (def- add-into ((out !f64-vec) (zr f64-vec) (zi f64-vec) (off i64) (i i64) (cnt i64)) -> !f64-vec
-    (let ((p (fx+ off (fxshl i 1))))
-      (cond
-        ((fx>= (fxshl i 1) cnt) out)
-        ((fx>= (fx+ (fxshl i 1) 1) cnt) (f64-vec-set out p (f64+ (f64-vec-ref out p) (f64-vec-ref zr i))))
-        (t (let* ((v0 (f64+ (f64-vec-ref out p) (f64-vec-ref zr i))) (v1 (f64+ (f64-vec-ref out (fx+ p 1)) (f64-vec-ref zi i))))
-             (add-into (f64-vec-set (f64-vec-set out p v0) (fx+ p 1) v1) zr zi off (fx+ i 1) cnt))))))
+  ;; Branch-free interleaved overlap-add loop over full pairs i in [0, pairs) (single-latch #505 BCE).
+  (def- add-into-pairs ((out !f64-vec) (zr f64-vec) (zi f64-vec) (off i64) (i i64) (pairs i64)) -> !f64-vec
+    (if (fx>= i pairs)
+      out
+      (let* ((p (fx+ off (fxshl i 1)))
+             (v0 (f64+ (f64-vec-ref out p) (f64-vec-ref zr i)))
+             (v1 (f64+ (f64-vec-ref out (fx+ p 1)) (f64-vec-ref zi i))))
+        (add-into-pairs (f64-vec-set (f64-vec-set out p v0) (fx+ p 1) v1) zr zi off (fx+ i 1) pairs))))
+
+  ;; out[off + 2j] += re[j], out[off + 2j + 1] += im[j] for interleaved lanes 2j < cnt.
+  (def- add-into ((out !f64-vec) (zr f64-vec) (zi f64-vec) (off i64) (cnt i64)) -> !f64-vec
+    (let* ((pairs (fxshr cnt 1))
+           ((out1 !f64-vec) (add-into-pairs out zr zi off 0 pairs)))
+      (if (fx= (fxand cnt 1) 1)
+        (let ((p (fx+ off (fxshl pairs 1))))
+          (f64-vec-set out1 p (f64+ (f64-vec-ref out1 p) (f64-vec-ref zr pairs))))
+        out1)))
 
   ;; Overlap-adds blocks b.. of length l into out sequentially.
   (def- ola-seq ((x f64-vec) (out !f64-vec) (b i64) (nb i64) (l i64) (m i64) (kp OlaKernel) (n i64) (total i64))
@@ -172,7 +181,7 @@
           ((res/Err e) (err-v e))
           ((res/Ok z)
            (let ((keep (if (fx< (fx+ start m) total) m (fx- total start))))
-             (ola-seq x (add-into out (fft/complexvec-re z) (fft/complexvec-im z) start 0 keep) (fx+ b 1) nb l m kp n total)))))))
+             (ola-seq x (add-into out (fft/complexvec-re z) (fft/complexvec-im z) start keep) (fx+ b 1) nb l m kp n total)))))))
 
   ;; An overlap-add kernel: half-size plan, kernel spectrum and the inverse-packing twiddles of block size m.
   (struct OlaKernel (plan fft/FftPlan) (re f64-vec) (im f64-vec) (tw (pair f64-vec f64-vec)))
@@ -226,7 +235,7 @@
         ((res/Err e) (err-v e))
         ((res/Ok z)
          (let* ((start (fx* b l)) (keep (if (fx< (fx+ start m) total) m (fx- total start))))
-           (ola-gather parts (add-into out (fft/complexvec-re z) (fft/complexvec-im z) start 0 keep) (fx+ b 1) nb l m total))))))
+           (ola-gather parts (add-into out (fft/complexvec-re z) (fft/complexvec-im z) start keep) (fx+ b 1) nb l m total))))))
 
   ;; Parallel overlap-add: every block's FFT product in pmap-vec, then the sequential overlap sum.
   (def- ola-par ((x f64-vec) (kp OlaKernel) (nb i64) (l i64) (m i64) (n i64) (total i64)) -> (res/Result f64-vec str)
@@ -390,29 +399,35 @@
           (let ((br (f64- er tr)) (bi (f64- ti ei)))
             (unpack-power zr zi tc ts (f64-vec-set p1 mk (f64+ (f64* br br) (f64* bi bi))) (fx+ k 1) kh m))))))
 
-  ;; Power spectrum |rfft(window * frame f)|^2 of one frame (n-fft/2 + 1 bins) from one complex n-fft/2-point FFT.
-  (def- frame-power ((fr Framing) (f i64)) -> (res/Result f64-vec str)
+  ;; Unpacks |X[0..m]|^2 from zf into reusable buffer p.
+  (def- fill-frame-power ((zf fft/ComplexVec) (tw (pair f64-vec f64-vec)) (p !f64-vec) (m i64)) -> !f64-vec
+    (let* ((zr (fft/complexvec-re zf)) (zi (fft/complexvec-im zf))
+           (a0 (f64+ (f64-vec-ref zr 0) (f64-vec-ref zi 0))) (am (f64- (f64-vec-ref zr 0) (f64-vec-ref zi 0))))
+      (unpack-power zr zi (car tw) (cdr tw) (f64-vec-set (f64-vec-set p 0 (f64* a0 a0)) m (f64* am am)) 1 (fxshr m 1) m)))
+
+  ;; Runs the packed half-size complex FFT of windowed frame f of fr.
+  (def- frame-fft ((fr Framing) (f i64)) -> (res/Result fft/ComplexVec str)
     (let* ((m (fxshr (framing-n-fft fr) 1))
            (z (pack-frame (framing-sig fr) (framing-win fr) (fx* f (framing-hop fr)) (f64-vec-make m 0.0) (f64-vec-make m 0.0) 0 m)))
       (match (fft/complex-vec-new (car z) (cdr z))
-        ((res/Err e) (err-v e))
-        ((res/Ok zc)
-         (match (fft/fft-with-plan zc (framing-plan fr))
-           ((res/Err e) (err-v e))
-           ((res/Ok zf)
-            (let* ((zr (fft/complexvec-re zf)) (zi (fft/complexvec-im zf))
-                   (a0 (f64+ (f64-vec-ref zr 0) (f64-vec-ref zi 0))) (am (f64- (f64-vec-ref zr 0) (f64-vec-ref zi 0)))
-                   (tw (framing-tw fr)))
-              (res/Ok (unpack-power zr zi (car tw) (cdr tw) (f64-vec-set (f64-vec-set (f64-vec-make (fx+ m 1) 0.0) 0 (f64* a0 a0)) m (f64* am am))
-                                    1 (fxshr m 1) m)))))))))
+        ((res/Err e) (res/Err e))
+        ((res/Ok zc) (fft/fft-with-plan zc (framing-plan fr))))))
 
-  ;; Writes frames f.. of the power spectrogram into out (frame-major rows of nb bins).
-  (def- power-loop ((fr Framing) (out !f64-vec) (f i64) (f1 i64) (f0 i64) (nb i64)) -> (res/Result f64-vec str)
+  ;; Writes frames f.. of the power spectrogram into out (frame-major rows of nb bins), reusing power buffer p.
+  (def- power-loop ((fr Framing) (out !f64-vec) (p !f64-vec) (f i64) (f1 i64) (f0 i64) (nb i64)) -> (res/Result f64-vec str)
     (if (fx>= f f1)
       (res/Ok out)
-      (match (frame-power fr f)
+      (match (frame-fft fr f)
         ((res/Err e) (err-v e))
-        ((res/Ok p) (power-loop fr (dc/dsp-copy-into p 0 out (fx* (fx- f f0) nb) 0 nb) (fx+ f 1) f1 f0 nb)))))
+        ((res/Ok zf)
+         (let (((p1 !f64-vec) (fill-frame-power zf (framing-tw fr) p (fxshr (framing-n-fft fr) 1))))
+           (power-loop fr (copy-borrow-into p1 out (fx* (fx- f f0) nb) 0 nb) p1 (fx+ f 1) f1 f0 nb))))))
+
+  ;; Copies lanes [i, cnt) from borrowed p into out[d0 + i] so p stays uniquely reusable across frames.
+  (def- copy-borrow-into ((p &f64-vec) (out !f64-vec) (d0 i64) (i i64) (cnt i64)) -> !f64-vec
+    (if (fx>= i cnt)
+      out
+      (copy-borrow-into p (f64-vec-set out (fx+ d0 i) (f64-vec-ref p i)) d0 (fx+ i 1) cnt)))
 
   ;; Centered STFT power spectrogram |X|^2 as DspFrames [frames x (n-fft/2 + 1)] (periodic Hann, zero padding).
   (def dsp-stft-power ((x f64-vec) (n-fft i64) (hop i64)) -> (res/Result DspFrames str)
@@ -420,13 +435,13 @@
       ((res/Err e) (err-f e))
       ((res/Ok fr)
        (let ((nb (fx+ (fxshr n-fft 1) 1)) (nf (framing-frames fr)))
-         (match (power-loop fr (f64-vec-make (fx* nf nb) 0.0) 0 nf 0 nb)
+         (match (power-loop fr (f64-vec-make (fx* nf nb) 0.0) (f64-vec-make nb 0.0) 0 nf 0 nb)
            ((res/Err e) (err-f e))
            ((res/Ok d) (if (dc/dsp-all-finite-p d) (res/Ok (make-dspframes nf nb d)) (err-f "dsp: numerical overflow (power exceeds the f64 range)"))))))))
 
   ;; Band energies of one power frame: dot of each filterbank row's nonzero span [lo, hi) with the frame, two
   ;; adjacent bands per pass (span-dot2 runs their sequential sums as two independent chains).
-  (def- mel-apply ((p f64-vec) (fb f64-vec) (spans i64-vec) (nb i64) (b i64) (nm i64) (out !f64-vec) (o i64)) -> !f64-vec
+  (def- mel-apply ((p &f64-vec) (fb f64-vec) (spans i64-vec) (nb i64) (b i64) (nm i64) (out !f64-vec) (o i64)) -> !f64-vec
     (cond
       ((fx>= b nm) out)
       ((fx< (fx+ b 1) nm)
@@ -443,7 +458,7 @@
 
   ;; Bands at rows ra and rb in lockstep for c more bins (from bins ka and kb), each sum taking its products in
   ;; span-dot's order; then each finishes its own span (to ha, hb) and both are stored at out[ob], out[ob + 1].
-  (def- span-dot2 ((p f64-vec) (fb f64-vec) (ra i64) (ka i64) (rb i64) (kb i64) (c i64) (ha i64) (hb i64) (ob i64)
+  (def- span-dot2 ((p &f64-vec) (fb f64-vec) (ra i64) (ka i64) (rb i64) (kb i64) (c i64) (ha i64) (hb i64) (ob i64)
                    (out !f64-vec) (sa f64) (sb f64)) -> !f64-vec
     (if (fx> c 0)
       (span-dot2 p fb ra (fx+ ka 1) rb (fx+ kb 1) (fx- c 1) ha hb ob out
@@ -452,7 +467,7 @@
       (f64-vec-set (f64-vec-set out ob (span-dot p fb ra ka ha sa)) (fx+ ob 1) (span-dot p fb rb kb hb sb))))
 
   ;; acc + sum_k fb[row + k] p[k] for k in [k, hi).
-  (def- span-dot ((p f64-vec) (fb f64-vec) (row i64) (k i64) (hi i64) (acc f64)) -> f64
+  (def- span-dot ((p &f64-vec) (fb f64-vec) (row i64) (k i64) (hi i64) (acc f64)) -> f64
     (if (fx>= k hi) acc (span-dot p fb row (fx+ k 1) hi (f64+ acc (f64* (f64-vec-ref fb (fx+ row k)) (f64-vec-ref p k))))))
 
   ;; First and one-past-last nonzero bin of each filterbank row, as [lo0 hi0 lo1 hi1 ...].
@@ -470,14 +485,16 @@
   (def- last-nz ((fb f64-vec) (row i64) (k i64) (lo i64)) -> i64
     (cond ((fx< k lo) lo) ((f64= (f64-vec-ref fb (fx+ row k)) 0.0) (last-nz fb row (fx- k 1) lo)) (t (fx+ k 1))))
 
-  ;; Mel frames f.. into out (frame-major rows of nm bands).
-  (def- mel-loop ((fr Framing) (fb f64-vec) (spans i64-vec) (nb i64) (nm i64) (out !f64-vec) (f i64) (f1 i64) (f0 i64))
-      -> (res/Result f64-vec str)
+  ;; Mel frames f.. into out (frame-major rows of nm bands), reusing one power buffer p across frames.
+  (def- mel-loop ((fr Framing) (fb f64-vec) (spans i64-vec) (nb i64) (nm i64) (out !f64-vec) (p !f64-vec)
+                  (f i64) (f1 i64) (f0 i64)) -> (res/Result f64-vec str)
     (if (fx>= f f1)
       (res/Ok out)
-      (match (frame-power fr f)
+      (match (frame-fft fr f)
         ((res/Err e) (err-v e))
-        ((res/Ok p) (mel-loop fr fb spans nb nm (mel-apply p fb spans nb 0 nm out (fx* (fx- f f0) nm)) (fx+ f 1) f1 f0)))))
+        ((res/Ok zf)
+         (let (((p1 !f64-vec) (fill-frame-power zf (framing-tw fr) p (fxshr (framing-n-fft fr) 1))))
+           (mel-loop fr fb spans nb nm (mel-apply p1 fb spans nb 0 nm out (fx* (fx- f f0) nm)) p1 (fx+ f 1) f1 f0))))))
 
   ;; Shared mel spectrogram driver; threads > 1 splits the frames into pmap-vec chunks (bit-identical results).
   (def- mel-run ((x f64-vec) (sr f64) (n-fft i64) (hop i64) (n-mels i64) (fmin f64) (fmax f64) (htk bool) (threads i64))
@@ -494,7 +511,7 @@
             (match (cond
                      ((fx< (dc/dsp-mul-cap nf n-mels (dc/dsp-max-lanes)) 0) (err-v "dsp: mel spectrogram exceeds limit"))
                      ((fx<= k 1)
-                      (mel-loop fr fb spans nb n-mels (f64-vec-make (fx* nf n-mels) 0.0) 0 nf 0))
+                      (mel-loop fr fb spans nb n-mels (f64-vec-make (fx* nf n-mels) 0.0) (f64-vec-make nb 0.0) 0 nf 0))
                      (t (mel-par fr fb spans nb n-mels nf k)))
               ((res/Err e) (err-f e))
               ((res/Ok d) (if (dc/dsp-all-finite-p d) (res/Ok (make-dspframes nf n-mels d)) (err-f "dsp: numerical overflow (power exceeds the f64 range)"))))))))))
@@ -517,7 +534,8 @@
   ;; Parallel mel frames over k chunks.
   (def- mel-par ((fr Framing) (fb f64-vec) (spans i64-vec) (nb i64) (nm i64) (nf i64) (k i64)) -> (res/Result f64-vec str)
     (let ((parts (pmap-vec (lambda ((rg (pair i64 i64))) -> (res/Result f64-vec str)
-                             (mel-loop fr fb spans nb nm (f64-vec-make (fx* (cdr rg) nm) 0.0) (car rg) (fx+ (car rg) (cdr rg)) (car rg)))
+                             (mel-loop fr fb spans nb nm (f64-vec-make (fx* (cdr rg) nm) 0.0) (f64-vec-make nb 0.0)
+                                       (car rg) (fx+ (car rg) (cdr rg)) (car rg)))
                            (chunk-ranges 0 k nf nil))))
       (gather-chunks parts 0 k (f64-vec-make (fx* nf nm) 0.0) 0)))
 
