@@ -2268,6 +2268,11 @@ func xaBeX64LvRewriteBlk(revInsts any, live any, out any, outLives any, lblToBid
 		}()
 		op := alHead(ins)
 		if (alTruthy(xaBeX64LvDeadDefP(ins, live)) ||
+			((op == 3) &&
+				(!(localSlotM == nil)) &&
+				(nth(1, ins) == 5) &&
+				alHas(localSlotM, nth(2, ins)) &&
+				alTruthy(xaBeX64LvLocalSlotDeadP(out, nth(2, ins)))) ||
 			((op == 145) &&
 				(nth(2, ins) == nth(3, ins)) &&
 				alTruthy(func() any {

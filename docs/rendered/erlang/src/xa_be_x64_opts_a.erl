@@ -2005,6 +2005,11 @@ xa_be_x64_lv_rewrite_blk(RevInsts, Live, Out, OutLives, LblToBid, LiveInM, CallA
             end,
             Op = al_car(Ins),
             case (al_truthy(xa_be_x64_lv_dead_def_p(Ins, Live)) orelse
+                ((Op =:= 3) andalso
+                    (not (LocalSlotM =:= nil orelse LocalSlotM =:= [])) andalso
+                    (al_nth(1, Ins) =:= 5) andalso
+                    maps:is_key(al_nth(2, Ins), LocalSlotM) andalso
+                    al_truthy(xa_be_x64_lv_local_slot_dead_p(Out, al_nth(2, Ins)))) orelse
                 ((Op =:= 145) andalso
                     (al_nth(2, Ins) =:= al_nth(3, Ins)) andalso
                     al_truthy(begin
