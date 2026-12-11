@@ -123,8 +123,8 @@ int adsp_os_media_permit_read_valid(const struct adsp_permit_shm *shm,
   if (snap.valid != 1ULL || snap.rail_ok != 1ULL || snap.expires_ms == 0ULL) {
     return 0;
   }
-  /* Checked overflow-free expiry: now_ms + block_ms <= expires_ms (and now_ms < expires_ms). */
-  if (block_ms > UINT64_MAX - now_ms) {
+  /* Checked overflow-free expiry: block_ms > 0 && now_ms + block_ms <= expires_ms. */
+  if (block_ms == 0ULL || block_ms > UINT64_MAX - now_ms) {
     return 0;
   }
   uint64_t end_ms = now_ms + block_ms;
@@ -157,9 +157,11 @@ int adsp_os_media_ring_init(struct adsp_os_media_ring *ring,
 
 uint64_t adsp_os_media_ring_occupancy(const struct adsp_os_media_ring *ring) {
   if (!ring) return 0ULL;
-  uint64_t h = atomic_load_explicit(&ring->head, memory_order_acquire);
   uint64_t t = atomic_load_explicit(&ring->tail, memory_order_acquire);
-  return h - t;
+  uint64_t h = atomic_load_explicit(&ring->head, memory_order_acquire);
+  if (h < t) return 0ULL;
+  uint64_t occ = h - t;
+  return occ > (uint64_t)ADSP_OS_MEDIA_RING_SLOTS ? (uint64_t)ADSP_OS_MEDIA_RING_SLOTS : occ;
 }
 
 uint64_t adsp_os_media_ring_dropped(const struct adsp_os_media_ring *ring) {
@@ -256,7 +258,7 @@ int adsp_os_media_ring_consume(struct adsp_os_media_ring *ring,
     return ADSP_OS_MEDIA_EMPTY;
   }
 
-  const struct adsp_os_media_block *slot = &ring->slots[tail & (uint64_t)ADSP_OS_MEDIA_RING_MASK];
+  struct adsp_os_media_block *slot = &ring->slots[tail & (uint64_t)ADSP_OS_MEDIA_RING_MASK];
   uint32_t n = slot->frames;
   if (n > ADSP_OS_MEDIA_MAX_FRAMES) {
     n = ADSP_OS_MEDIA_MAX_FRAMES;
@@ -268,7 +270,7 @@ int adsp_os_media_ring_consume(struct adsp_os_media_ring *ring,
   struct adsp_permit_snapshot snap;
   int permit_ok = adsp_os_media_permit_read_valid(ring->permit_shm, expected,
                                                   now_ms, block_ms, &snap);
-  int authorized = (slot_valid == 1u) && permit_ok && (snap.revocation_gen == slot_rev_gen);
+  int authorized = (n > 0u) && (slot_valid == 1u) && permit_ok && (snap.revocation_gen == slot_rev_gen);
   if (authorized) {
     copy_f32(out_capture, slot->pcm, n);
     *out_frames = n;
@@ -279,6 +281,11 @@ int adsp_os_media_ring_consume(struct adsp_os_media_ring *ring,
     *out_validity = 0u;
   }
 
+  /* Scrub consumed slot PCM & metadata before returning ownership to producer. */
+  zero_f32(slot->pcm, ADSP_OS_MEDIA_MAX_FRAMES);
+  slot->validity = 0u;
+  slot->rev_gen = 0ULL;
+  slot->frames = 0u;
   atomic_store_explicit(&ring->tail, tail + 1ULL, memory_order_release);
   return authorized ? ADSP_OS_MEDIA_OK : ADSP_OS_MEDIA_MUTED_PRE;
 }
@@ -294,7 +301,8 @@ int adsp_os_media_consume_and_process(struct adsp_os_media_ring *ring,
                                       adsp_os_media_hook_fn post_auth_hook,
                                       void *hook_ctx) {
   if (!ring || !expected || !far_end || !out_speaker || !out_send || !out_frames ||
-      frames_cap == 0u || frames_cap > ADSP_OS_MEDIA_MAX_FRAMES) {
+      frames_cap == 0u || frames_cap > ADSP_OS_MEDIA_MAX_FRAMES ||
+      (process_fn != NULL && slab == NULL)) {
     return ADSP_OS_MEDIA_ERR_ARG;
   }
 
@@ -317,17 +325,18 @@ int adsp_os_media_consume_and_process(struct adsp_os_media_ring *ring,
   }
   *out_frames = n;
 
-  if (rc == ADSP_OS_MEDIA_OK && validity == 1u) {
+  if (rc == ADSP_OS_MEDIA_OK && validity == 1u && n > 0u) {
     /* Callback-entry authorization succeeded; any revocation arriving now hits the bounded
      * single in-flight block window, while the very next callback outputs exact zeros. */
     if (post_auth_hook) {
       post_auth_hook(hook_ctx);
     }
     fill_f32(val_buf, n, 1.0f);
-    if (process_fn && slab) {
+    if (process_fn) {
       const float *ins[3] = { cap_buf, far_end, val_buf };
       float *outs[2] = { out_speaker, out_send };
       if (process_fn(slab, ins, outs, n) != 0) {
+        zero_f32(out_speaker, n);
         zero_f32(out_send, n);
         return ADSP_OS_MEDIA_ERR_ARG;
       }
@@ -341,7 +350,7 @@ int adsp_os_media_consume_and_process(struct adsp_os_media_ring *ring,
   /* Unauthorized/revoked: mute capture AND send immediately to exact zeros. */
   zero_f32(cap_buf, n);
   zero_f32(val_buf, n);
-  if (process_fn && slab) {
+  if (process_fn && n > 0u) {
     const float *ins[3] = { cap_buf, far_end, val_buf };
     float *outs[2] = { out_speaker, out_send };
     (void)process_fn(slab, ins, outs, n);

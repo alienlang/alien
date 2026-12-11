@@ -1177,11 +1177,34 @@
                                (tabfetchticket-effective-cors-origin tkt)))
                    (next-hdrs (if strip1
                                 (filter-wire-hdrs-loop (tabfetchticket-headers tkt) t nil)
-                                (tabfetchticket-headers tkt))))
-              (match (check-resource-admission pv (tabfetchticket-resource-kind tkt) next-su m1
-                                               next-hdrs (tabfetchticket-fetch-mode tkt)
-                                               (tabfetchticket-credentials-mode tkt) eff-orig
-                                               (tabfetchticket-tab-initiated tkt) upol)
+                                (tabfetchticket-headers tkt)))
+                   (t-orig-str (u/origin-to-str (u/safeurl-origin next-su)))
+                   (host-orig (tabpolicyview-host-origin-str pv))
+                   (target-eq-host (if (and (fx> (len host-orig) 0) (equal t-orig-str host-orig)) 1 0))
+                   (rk (tabfetchticket-resource-kind tkt))
+                   (host-granted (if (and (fx= target-eq-host 1)
+                                          (cond
+                                            ((fx= rk (RES-FETCH-XHR))
+                                             (str-mem-p host-orig (tabpolicyview-net-origins pv)))
+                                            ((fx= rk (RES-IMG))
+                                             (str-mem-p host-orig (tabpolicyview-img-origins pv)))
+                                            ((fx= rk (RES-EMBED))
+                                             (str-mem-p host-orig (tabpolicyview-embed-origins pv)))
+                                            (t nil)))
+                                   1 0))
+                   (scheme-https (if (equal (u/safeurl-scheme next-su) "https") 1 0))
+                   (admit-ok (acc/browser-tab-admit-ok
+                               (if (tabpolicyview-live pv) 1 0) scheme-https
+                               target-eq-host host-granted
+                               (tabfetchticket-fetch-mode tkt) rk (tabpolicyview-cap-mask pv)
+                               (if (tabfetchticket-tab-initiated tkt) 1 0) 0)))
+              (if (not admit-ok)
+                (TabRedirectDenied tbl (if (and (fx= target-eq-host 1) (fx= host-granted 0)) "ERR_PERM" "ERR_RIGHTS")
+                                   "redirect target denied by tab admission")
+                (match (check-resource-admission pv rk next-su m1
+                                                 next-hdrs (tabfetchticket-fetch-mode tkt)
+                                                 (tabfetchticket-credentials-mode tkt) eff-orig
+                                                 (tabfetchticket-tab-initiated tkt) upol)
                 ((res/Err ae) (TabRedirectDenied tbl ae "redirect target denied"))
                 ((res/Ok _)
                  (let* ((tid (tabfetchticket-ticket-id tkt))
@@ -1215,7 +1238,7 @@
                                (tabfetchticket-net-cap-slot tkt)
                                (tabfetchticket-net-cap-slot-epoch tkt)
                                did canon-url m1 wire-hdrs b1 0 t)))
-                   (TabRedirectContinue tbl1 tkt1 req)))))))))))
+                   (TabRedirectContinue tbl1 tkt1 req))))))))))))
 
   ;; True iff ticket's nav-token-str matches pv's live nav-token via split-limb tab-acc-token-ok.
   (def- ticket-pv-match-p ((tkt TabFetchTicket) (pv TabPolicyView)) -> bool
