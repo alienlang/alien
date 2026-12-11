@@ -23,27 +23,30 @@
         "desktop_fs_sync_bridge.mjs" "desktop_fs_lab_ui.mjs"
         "web_fs_persist.mjs" "desktop_attack_lab.mjs" "desktop_browser_v16_bridge.mjs"
         "desktop_store_bridge.mjs" "desktop_v2_shell.mjs"
+        "desktop_adsp_processor.mjs" "desktop_audio_monitor_ui.mjs"
         "alien-key-icon-dark.svg" "desktop_vault_bridge.mjs" "desktop_vault_runtime.mjs" "desktop_vault_ui.mjs" "desktop_vault_worker.mjs"
         "desktop_worker.mjs" "desktop_worklet.mjs"
-        "alien_os_desktop.wasm" "alien_browser_v16.wasm" "vaultd.wasm" "vaultd_v2.wasm" "alien_fs_sync.wasm"
+        "alien_os_desktop.wasm" "alien_browser_v16.wasm" "alien_audio_dsp.unshared.wasm"
+        "vaultd.wasm" "vaultd_v2.wasm" "alien_fs_sync.wasm"
         "alien_pkg_verify.wasm" "alien_calc.wasm" "alien_calc.aospkg2" "store_anchor.json" "store_cids.json"
-        "alien_files.wasm" "alien_browser.wasm"
+        "alien_files.wasm" "alien_term.wasm" "alien_browser.wasm"
         "alien_pic.wasm" "sec_inspector.wasm" "ui_decode.wasm" "alien_key.wasm"
         "desktop_manifest.json" "manifest.json"))
 
-;; Ordered list of the 18 static web assets pinned in desktop_manifest.json.
+;; Ordered list of the 24 static web assets pinned in desktop_manifest.json.
 (def- required-web-assets () -> (list str)
   (list "index.html" "desktop.css" "alien-os-icon-dark.svg" "desktop_host.mjs" "desktop_wm_input.mjs"
         "desktop_media_bridge.mjs" "desktop_core.mjs" "desktop_fs_bridge.mjs"
         "desktop_fs_sync_bridge.mjs" "desktop_fs_lab_ui.mjs"
         "web_fs_persist.mjs" "desktop_attack_lab.mjs" "desktop_browser_v16_bridge.mjs"
         "desktop_store_bridge.mjs" "desktop_v2_shell.mjs"
+        "desktop_adsp_processor.mjs" "desktop_audio_monitor_ui.mjs"
         "alien-key-icon-dark.svg" "desktop_vault_bridge.mjs" "desktop_vault_runtime.mjs" "desktop_vault_ui.mjs" "desktop_vault_worker.mjs"
         "desktop_worker.mjs" "desktop_worklet.mjs"))
 
-;; Ordered list of the 5 certified TC1 worker keys pinned in desktop_manifest.json.
+;; Ordered list of the 6 certified TC1 worker keys pinned in desktop_manifest.json.
 (def- required-worker-keys () -> (list str)
-  (list "alien_files" "alien_browser" "alien_pic" "sec_inspector" "ui_decode"))
+  (list "alien_files" "alien_term" "alien_browser" "alien_pic" "sec_inspector" "ui_decode"))
 
 ;; True iff string x appears in list xs.
 (def- in-str-list-p ((x str) (xs (list str))) -> bool
@@ -337,6 +340,7 @@
         (cat "invalid wasm 1.0 magic/version in " fname))
   (let ((sc (scan-wasm-secs raw 8 0 0 0)))
     (if (or (equal fname "alien_os_desktop.wasm") (equal fname "alien_browser_v16.wasm")
+            (equal fname "alien_audio_dsp.unshared.wasm")
             (equal fname "vaultd.wasm") (equal fname "vaultd_v2.wasm") (equal fname "alien_fs_sync.wasm")
             (equal fname "alien_pkg_verify.wasm"))
       (need (and (fx= (at sc 0) 0) (fx= (at sc 1) 1))
@@ -499,6 +503,12 @@
          (_kb (need (equal (get kern "bytes") (get krec "bytes")) "desktop_manifest.json kernel.bytes mismatch"))
          (bv16 (get dman "browser_v16"))
          (_bm (need (mapp bv16) "desktop_manifest.json missing browser_v16 object"))
+         (adsp (get dman "audio_dsp"))
+         (_adm (need (mapp adsp) "desktop_manifest.json missing audio_dsp object"))
+         (adrec (get files "alien_audio_dsp.unshared.wasm"))
+         (_adf (need (equal (get adsp "file") "alien_audio_dsp.unshared.wasm") "desktop_manifest.json audio_dsp.file mismatch"))
+         (_adc (need (equal (get adsp "cid") (get adrec "sha256")) "desktop_manifest.json audio_dsp.cid mismatch"))
+         (_adb (need (equal (get adsp "bytes") (get adrec "bytes")) "desktop_manifest.json audio_dsp.bytes mismatch"))
          (vlt (get dman "vaultd"))
          (_vm (need (mapp vlt) "desktop_manifest.json missing vaultd object"))
          (vrec (get files "vaultd.wasm"))
@@ -533,8 +543,16 @@
          (_bb (need (equal (get bv16 "bytes") (get brec "bytes")) "desktop_manifest.json browser_v16.bytes mismatch"))
          (_ws (need (equal (get dman "worker_sha256") (get (get files "desktop_worker.mjs") "sha256"))
                     "desktop_manifest.json worker_sha256 mismatch"))
+         (wl-pin "42211d609e815d62739c2170140a1105a6b8a295086980b17644b5b10f9525a9")
          (_wl (need (equal (get dman "worklet_sha256") (get (get files "desktop_worklet.mjs") "sha256"))
                     "desktop_manifest.json worklet_sha256 mismatch"))
+         (_wl2 (need (equal (get dman "worklet_sha256") wl-pin)
+                     "desktop_manifest.json worklet_sha256 violates fixed WORKLET_SHA256_PIN"))
+         (adsp-disk (s/bytes-to-hex (sha256 (read-file (assert-regular-confined dir-real "desktop_adsp_processor.mjs")))))
+         (_ap1 (need (equal (get dman "adsp_processor_sha256") (get (get files "desktop_adsp_processor.mjs") "sha256"))
+                     "desktop_manifest.json adsp_processor_sha256 mismatch"))
+         (_ap2 (need (equal (get dman "adsp_processor_sha256") adsp-disk)
+                     "desktop_manifest.json adsp_processor_sha256 differs from live desktop_adsp_processor.mjs on disk"))
          (wmap (get dman "workers"))
          (_wm (need (mapp wmap) "desktop_manifest.json missing workers map"))
          (_wex (verify-no-extra-keys (map-keys wmap) (required-worker-keys) "desktop_manifest.json workers"))
@@ -542,6 +560,9 @@
          (amap (get dman "assets_sha256"))
          (wmap-d (get dman "web_digests"))
          (_am (need (and (mapp amap) (mapp wmap-d)) "desktop_manifest.json missing assets_sha256/web_digests"))
+         (_ap3 (need (and (equal (get dman "adsp_processor_sha256") (get amap "desktop_adsp_processor.mjs"))
+                          (equal (get dman "adsp_processor_sha256") (get wmap-d "desktop_adsp_processor.mjs")))
+                     "desktop_manifest.json adsp_processor_sha256 differs from assets_sha256/web_digests"))
          (_aex (verify-no-extra-keys (map-keys amap) (required-web-assets) "desktop_manifest.json assets_sha256"))
          (_dex (verify-no-extra-keys (map-keys wmap-d) (required-web-assets) "desktop_manifest.json web_digests"))
          (_aok (verify-manifest-assets (required-web-assets) amap files "assets_sha256"))

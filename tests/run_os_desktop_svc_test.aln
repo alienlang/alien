@@ -78,8 +78,9 @@
     (res/ok-val rp)))
 
 ;; Build an unlocked UiKernelState with initial lock frame latched + DESKTOP-ROOT caps minted for 3, 5, 6, 11.
-(def- unlocked-kst ((is-hw bool) (now-ms i64)) -> svc/UiKernelState
-  (let* ((st0 (res/ok-val (svc/os-ui-svc-new 7 (prof/os-ui-prof-demo-params) (prof/os-ui-prof-demo-rows)
+;; Helper: build an unlocked UiKernelState with arbitrary boot_id and real DesktopRoot caps for dom=3,4,5,6,11.
+(def- unlocked-kst-bid ((bid i64) (is-hw bool) (now-ms i64)) -> svc/UiKernelState
+  (let* ((st0 (res/ok-val (svc/os-ui-svc-new bid (prof/os-ui-prof-demo-params) (prof/os-ui-prof-demo-rows)
                                              is-hw t t t now-ms)))
          ;; Latch initial lock frame before first unlock (Opus M-C)!
          (sa0 (con/uiconsentledger-scanout (svc/uikernelstate-ledger st0)))
@@ -112,11 +113,12 @@
          (st-u (res/ok-val (svc/os-ui-svc-unlock-commit st-lk t 1 1 10)))
          (sa-u (con/uiconsentledger-scanout (svc/uikernelstate-ledger st-u)))
          (st-n (res/ok-val (svc/os-ui-svc-latch-neutral st-u 10 (con/scanoutauthority-scanout-gen sa-u))))
-         (lv (caps/make-uicaplive 7 1 now-ms 0))
+         (lv (caps/make-uicaplive bid 1 now-ms 0))
          (rm (svc/uikernelstate-rows st-n))
          (c0 (svc/uikernelstate-caps st-n))
          (c1 (caps/uicapminted-table (res/ok-val (caps/os-ui-caps-mint c0 (get rm 3) 1 lv (ui/CAP-DESKTOP-ROOT) 1 1 1 2 0))))
-         (c2 (caps/uicapminted-table (res/ok-val (caps/os-ui-caps-mint c1 (get rm 5) 1 lv (ui/CAP-DESKTOP-ROOT) 1 1 1 2 0))))
+         (c1b (caps/uicapminted-table (res/ok-val (caps/os-ui-caps-mint c1 (get rm 4) 1 lv (ui/CAP-DESKTOP-ROOT) 1 1 1 2 0))))
+         (c2 (caps/uicapminted-table (res/ok-val (caps/os-ui-caps-mint c1b (get rm 5) 1 lv (ui/CAP-DESKTOP-ROOT) 1 1 1 2 0))))
          (c3 (caps/uicapminted-table (res/ok-val (caps/os-ui-caps-mint c2 (get rm 6) 1 lv (ui/CAP-DESKTOP-ROOT) 1 1 1 2 0))))
          (c4 (caps/uicapminted-table (res/ok-val (caps/os-ui-caps-mint c3 (get rm 11) 1 lv (ui/CAP-DESKTOP-ROOT) 1 1 0 2 0)))))
     (svc/make-uikernelstate
@@ -131,6 +133,10 @@
       (svc/uikernelstate-tile-resident st-n) (svc/uikernelstate-inspector-grants st-n) (svc/uikernelstate-next-id st-n)
       (svc/uikernelstate-dom-names st-n) (svc/uikernelstate-op-gens st-n) (svc/uikernelstate-ref-state st-n)
       (svc/uikernelstate-effects st-n) 42 nil nil nil is-hw t (map))))
+
+;; Default unlocked UiKernelState (boot_id=7).
+(def- unlocked-kst ((is-hw bool) (now-ms i64)) -> svc/UiKernelState
+  (unlocked-kst-bid 7 is-hw now-ms))
 
 ;; Group 1 (SYS): Fixture keystore attempt records, boot/display-instance checks, backoff, bootstrap detach & lock barrier.
 (def- test-keystore-fixture () -> bool !io
@@ -595,7 +601,7 @@
          (r-cr6 (uis/svc-ui-surface-create drv st3 p6 1 (ui/KIND-WINDOW) 400 300 0))
          (st-w6 (vec-ref r-cr6 0)) (sh6 (get (vec-ref r-cr6 2) "surface_handle"))
          (sid6 (caps/uicaprecord-target-id (res/ok-val (caps/os-ui-caps-resolve (svc/uikernelstate-caps st-w6) 6 1 sh6))))
-         (op-m (res/ok-val (med/os-media-session-open (svc/uikernelstate-media st-w6) (med/SENSOR-CAMERA) 6 1 99 sid6 1 1 27 300000 60000 1 1 1000)))
+         (op-m (res/ok-val (med/os-media-session-open (svc/uikernelstate-media st-w6) (med/SENSOR-CAMERA) 6 1 99 sid6 1 1 3 300000 60000 1 1 1000)))
          (msid (med/uimediasessionstep-sess-id op-m))
          (mb-m1 (med/uimediaopout-broker (med/os-media-enable-and-renew (med/uimediasessionstep-broker op-m) msid t t 1 1 1 5 1000 1 1 t t t t nil nil nil 1 1000 1050)))
          (mb-m2 (res/ok-val (med/os-media-place-preview mb-m1 msid sid6 1 500)))
@@ -603,7 +609,7 @@
          (mb-m3 (med/uimediaopout-broker (med/os-media-on-power-ack (med/uimediasessionstep-broker po-m) (med/SENSOR-CAMERA) 1 msid (med/uimediasessionstep-cmd-id po-m) 1 1 (med/SENSOR-ON) 1 1070)))
          (sh-m (res/ok-val (med/os-media-shutter-trigger mb-m3 msid t t)))
          (mb-m4 (med/os-media-mark-dma-frozen (res/ok-val (med/os-media-ingest-still (med/uimediasessionstep-broker sh-m) (med/make-sampleidentity 7 1 1 msid 1 1 1 (med/uimediasessionstep-cmd-id sh-m) 1080 1) 8 8 (make-rgba 8 8 1 2 3) 1080)) 6 1))
-         (cm6 (res/ok-val (caps/os-ui-caps-mint (svc/uikernelstate-caps st-w6) (get (svc/uikernelstate-rows st-w6) 6) 1 (caps/make-uicaplive 7 1 1080 0) (ui/CAP-CAMERA) msid 1 3 27 300000)))
+         (cm6 (res/ok-val (caps/os-ui-caps-mint (svc/uikernelstate-caps st-w6) (get (svc/uikernelstate-rows st-w6) 6) 1 (caps/make-uicaplive 7 1 1080 0) (ui/CAP-CAMERA) msid 1 3 3 300000)))
          (st-m-noind (svc/make-uikernelstate
                        7 1 1080 1080 1080 1080 t (svc/make-uipresfacts 5 1000 nil t)
                        (svc/uikernelstate-rows st-w6) (svc/uikernelstate-domains st-w6) (svc/uikernelstate-egress-epochs st-w6)
@@ -1838,8 +1844,8 @@
          (st-w-live (v2/os-ui-v2-clip-wipe st-live))
          (n-ep-wiped (svcs/os-ui-svc-resolve-principal-dom st-w-live (y/make-principal 7 "org.alien.calc" (get tok1 "endpoint_gen"))))
          (p-rel-live (v2/os-ui-v2-dispatch st-w-live 14 1 "ui_store_relaunch" (vec "org.alien.calc")))
-         ;; 4. ui_clip_paste_prompt rejects non-existent dom=4 and stale/future generation (6, 999)!
-         (n-pr-d4 (v2/os-ui-v2-dispatch st0 14 1 "ui_clip_paste_prompt" (vec 4 1)))
+         ;; 4. ui_clip_paste_prompt rejects non-existent dom=7 and stale/future generation (6, 999)!
+         (n-pr-d7 (v2/os-ui-v2-dispatch st0 14 1 "ui_clip_paste_prompt" (vec 7 1)))
          (n-pr-g999 (v2/os-ui-v2-dispatch st0 14 1 "ui_clip_paste_prompt" (vec 6 999))))
     (chk (and (equal (svc/uioutcome-code (cdr n-d16-wa)) "ERR_PERM")
               (equal (svc/uioutcome-code (cdr n-d16-pi)) "ERR_PERM")
@@ -1852,7 +1858,7 @@
               (fx= (svc/uioutcome-kind (cdr p-rel-pend)) (svc/UI-OUT-OK))
               (res/err-p n-ep-wiped)
               (fx= (svc/uioutcome-kind (cdr p-rel-live)) (svc/UI-OUT-OK))
-              (equal (svc/uioutcome-code (cdr n-pr-d4)) "ERR_PERM")
+              (equal (svc/uioutcome-code (cdr n-pr-d7)) "ERR_PERM")
               (equal (svc/uioutcome-code (cdr n-pr-g999)) "ERR_PERM"))
          "V2-T7(e): R332 regressions (TCB auth incl. dom=16, full AOSA1 tail binding, wipe retire/relaunch, live paste target)" t)))
 
@@ -1881,7 +1887,131 @@
               (not (null ks)) (fx= (con/scanoutauthority-lock-state (svwm/kst-sa ks)) 3))
          "V2-T7(c): host_tick 250 ms pets stay unlocked while >1000 ms stall commits FULL lock fence (lock_state=3)" t)))
 
-;; Entry point: runs all 13 osh-3 + V2-1B verification groups.
+;; Helper: verify vec of strings contains target string.
+(def- vec-has-str ((v (vec str)) (i i64) (tgt str)) -> bool
+  (cond ((fx>= i (vec-len v)) nil) ((equal (vec-ref v i) tgt) t) (t (vec-has-str v (fx+ i 1) tgt))))
+
+;; Group 15a (V2-TERM-WO11): real unlock + DesktopRoot + ui_surface_create in BOTH arms A & B of paired
+;; WO11 noninterference test, two-surface-cap non-cancellation (fxor bitwise OR), and stale-gen ERR_PRINCIPAL.
+(def- test-v2-term-wo11 () -> bool !io
+  (let* ((drv (svc/os-ui-driver))
+         ;; Arm A: boot_id=7, clean, dom=4 creates real window (480x320) with real DesktopRoot.
+         (st-a0 (unlocked-kst-bid 7 nil 1000))
+         (p4-a (y/make-principal 7 "alien-term" 1))
+         (r-a1 (uis/svc-ui-surface-create drv st-a0 p4-a 1 (ui/KIND-WINDOW) 480 320 0))
+         (st-a1 (vec-ref r-a1 0))
+         (si-a (y/os-trap drv st-a1 p4-a "ui_self_info" (vec)))
+         ;; Arm B: different boot_id=99, different time=8500, verified foreign windows on dom=3/5/6!
+         (st-b0 (unlocked-kst-bid 99 nil 8500))
+         (p3-b (y/make-principal 99 "alien-files" 1))
+         (p5-b (y/make-principal 99 "alien-browser" 1))
+         (p6-b (y/make-principal 99 "alien-pic" 1))
+         (p4-b (y/make-principal 99 "alien-term" 1))
+         (rb3 (uis/svc-ui-surface-create drv st-b0 p3-b 1 (ui/KIND-WINDOW) 600 400 0))
+         (rb5 (uis/svc-ui-surface-create drv (vec-ref rb3 0) p5-b 1 (ui/KIND-WINDOW) 700 450 0))
+         (rb6 (uis/svc-ui-surface-create drv (vec-ref rb5 0) p6-b 1 (ui/KIND-WINDOW) 500 350 0))
+         (rb4 (uis/svc-ui-surface-create drv (vec-ref rb6 0) p4-b 1 (ui/KIND-WINDOW) 480 320 0))
+         (si-b (y/os-trap drv (vec-ref rb4 0) p4-b "ui_self_info" (vec)))
+         ;; Two live CAP-SURFACE caps on dom=4 must NOT cancel out (fxor bitwise OR)!
+         (r-a2 (uis/svc-ui-surface-create drv st-a1 p4-a 1 (ui/KIND-WINDOW) 320 200 0))
+         (si-a2 (y/os-trap drv (vec-ref r-a2 0) p4-a "ui_self_info" (vec)))
+         ;; Stale caller generation (gen=2 != live gen=1) MUST be rejected with ERR_PRINCIPAL (both trap & op-self-info)!
+         (si-stale (y/os-trap drv st-a1 (y/make-principal 7 "alien-term" 2) "ui_self_info" (vec)))
+         (si-stale2 (cdr (v2/os-ui-v2-dispatch st-a1 4 2 "ui_self_info" (vec))))
+         (pa (vec-ref si-a 2)) (pb (vec-ref si-b 2)) (ga (if (mapp pa) (get pa "own_window_geom") (map)))
+         (pa2 (vec-ref si-a2 2)) (ds4 (get (svc/uikernelstate-domains st-a1) 4)))
+    (chk (and (vec-ref r-a1 1) (vec-ref rb3 1) (vec-ref rb5 1) (vec-ref rb6 1) (vec-ref rb4 1) (vec-ref r-a2 1)
+              (vec-ref si-a 1) (vec-ref si-b 1) (vec-ref si-a2 1)
+              (equal pa pb) (equal (get pa "self_label") "alien-term (dom=4)")
+              (fx= (get ga "w") 480) (fx= (get ga "h") 320)
+              (vec-has-str (get pa "active_caps") 0 "CAP-SURFACE")
+              (vec-has-str (get pa2 "active_caps") 0 "CAP-SURFACE")
+              (not (vec-ref si-stale 1))
+              (s/contains (if (mapp (vec-ref si-stale 2)) (get (vec-ref si-stale 2) "code") (str (vec-ref si-stale 2))) "ERR_PRINCIPAL")
+              (equal (svc/uioutcome-code si-stale2) "ERR_PRINCIPAL")
+              (not (has pa "boot_id")) (not (has pa "fence_gen")) (not (has pa "display_epoch"))
+              (fx= (acc/domainstate-sinks-ceil ds4) 6))
+         "V2-TERM-WO11: real unlock/window paired WO11 byte-exact ui_self_info, 2-cap non-cancel & stale-gen ERR_PRINCIPAL" t)))
+
+;; Group 15b (V2-TERM-MIC): dom=6 AlienPic cam-sinks=27 keeps SINK-SHARE=16, TCB-meter-only keeps SINK-SHARE=16,
+;; and explicit ui_media_recv MIC PCM (mic-sinks=3) attenuates sinks_ceil <= 3 until restart.
+(def- test-v2-term-mic () -> bool !io
+  (let* ((drv (svc/os-ui-driver))
+         (st-a0 (unlocked-kst-bid 7 nil 1000))
+         (p6-a (y/make-principal 7 "alien-pic" 1))
+         (r-w6 (uis/svc-ui-surface-create drv st-a0 p6-a 1 (ui/KIND-WINDOW) 400 300 0))
+         (st-m0 (vec-ref r-w6 0)) (sh6 (get (vec-ref r-w6 2) "surface_handle"))
+         (sid6 (caps/uicaprecord-target-id (res/ok-val (caps/os-ui-caps-resolve (svc/uikernelstate-caps st-m0) 6 1 sh6))))
+         (row6 (get (svc/uikernelstate-rows st-m0) 6))
+         ;; Real consent_mic via host_ctrl mints real MicCap + CapturePermit; TCB-meter-only keeps SINK-SHARE=16!
+         (mint-m (res/ok-val (v2/os-ui-v2-mint-sensor-permit st-m0 6 (med/SENSOR-MIC))))
+         (st-tcb-mic (car mint-m))
+         (snap-before (v2/os-ui-v2-media-permit-snapshot st-m0 (med/SENSOR-MIC) nil t))
+         (snap-after (v2/os-ui-v2-media-permit-snapshot st-tcb-mic (med/SENSOR-MIC) nil t))
+         (sinks-tcb-meter (acc/domainstate-sinks-ceil (get (svc/uikernelstate-domains st-tcb-mic) 6)))
+         ;; Camera capture (cam-sinks=27) ALSO keeps SINK-SHARE=16 intact!
+         (op-cam (res/ok-val (med/os-media-session-open (svc/uikernelstate-media st-m0) (med/SENSOR-CAMERA) 6 1 98 sid6 1 1 27 300000 60000 1 1 1000)))
+         (csid (med/uimediasessionstep-sess-id op-cam))
+         (mbc1 (med/uimediaopout-broker (med/os-media-enable-and-renew (med/uimediasessionstep-broker op-cam) csid t t 1 1 1 5 1000 1 1 t t t t nil nil nil 1 1000 1050)))
+         (mbc1b (res/ok-val (med/os-media-place-preview mbc1 csid sid6 1 500)))
+         (poc (res/ok-val (med/os-media-power-on-request mbc1b csid t nil nil nil 1 1060)))
+         (mbc2 (med/uimediaopout-broker (med/os-media-on-power-ack (med/uimediasessionstep-broker poc) (med/SENSOR-CAMERA) 1 csid (med/uimediasessionstep-cmd-id poc) 1 1 (med/SENSOR-ON) 1 1070)))
+         (shc (res/ok-val (med/os-media-shutter-trigger mbc2 csid t t)))
+         (mbc4 (med/os-media-mark-dma-frozen
+                 (res/ok-val (med/os-media-ingest-still (med/uimediasessionstep-broker shc)
+                               (med/make-sampleidentity 7 1 1 csid 1 1 1 (med/uimediasessionstep-cmd-id shc) 1080 1)
+                               8 8 (make-rgba 8 8 1 2 3) 1080))
+                 6 1))
+         (cc6 (res/ok-val (caps/os-ui-caps-mint (svc/uikernelstate-caps st-m0) row6 1 (caps/make-uicaplive 7 1 1080 0) (ui/CAP-CAMERA) csid 1 3 27 300000)))
+         (st-c1 (svc/make-uikernelstate
+                  7 1 1080 1080 1080 1080 t (svc/make-uipresfacts 5 1000 (list (med/SENSOR-CAMERA)) t)
+                  (svc/uikernelstate-rows st-m0) (svc/uikernelstate-domains st-m0) (svc/uikernelstate-egress-epochs st-m0)
+                  (caps/uicapminted-table cc6) (svc/uikernelstate-display st-m0) (svc/uikernelstate-ring st-m0)
+                  (svc/uikernelstate-wm st-m0) (svc/uikernelstate-shell st-m0) (svc/uikernelstate-ledger st-m0)
+                  mbc4 (svc/uikernelstate-focus st-m0) (svc/uikernelstate-queues st-m0) (svc/uikernelstate-gestures st-m0)
+                  (svc/uikernelstate-pub-slots st-m0) (svc/uikernelstate-pubs st-m0) (svc/uikernelstate-pub-ver-seq st-m0)
+                  (svc/uikernelstate-reservations st-m0) (svc/uikernelstate-next-ep-resv st-m0) (svc/uikernelstate-outbound st-m0)
+                  (svc/uikernelstate-preps st-m0) (svc/uikernelstate-tile-jobs st-m0) (svc/uikernelstate-tile-resident st-m0)
+                  (svc/uikernelstate-inspector-grants st-m0) (svc/uikernelstate-next-id st-m0)
+                  (svc/uikernelstate-dom-names st-m0) (svc/uikernelstate-op-gens st-m0) (svc/uikernelstate-ref-state st-m0)
+                  (svc/uikernelstate-effects st-m0) 42 nil nil nil nil t (map)))
+         (mr-cam (uis/svc-ui-media-recv drv st-c1 p6-a (caps/uicapminted-handle cc6)))
+         (sinks-after-cam (acc/domainstate-sinks-ceil (get (svc/uikernelstate-domains (vec-ref mr-cam 0)) 6)))
+         ;; Explicit ui_media_recv MIC PCM (mic-sinks=3) attenuates dom=6 sinks_ceil <= 3 (removes SINK-SHARE=16)!
+         (op-mic (res/ok-val (med/os-media-session-open (svc/uikernelstate-media st-m0) (med/SENSOR-MIC) 6 1 99 sid6 1 1 3 300000 60000 1 1 1000)))
+         (msid (med/uimediasessionstep-sess-id op-mic))
+         (mb1 (med/uimediaopout-broker (med/os-media-enable-and-renew (med/uimediasessionstep-broker op-mic) msid t t 1 1 1 5 1000 1 1 t t t t nil nil nil 1 1000 1050)))
+         (po (res/ok-val (med/os-media-power-on-request mb1 msid t nil nil nil 1 1060)))
+         (mb2 (med/uimediaopout-broker (med/os-media-on-power-ack (med/uimediasessionstep-broker po) (med/SENSOR-MIC) 1 msid (med/uimediasessionstep-cmd-id po) 1 1 (med/SENSOR-ON) 1 1070)))
+         (mb3 (med/os-media-mark-dma-frozen
+                (res/ok-val (med/os-media-ingest-pcm mb2 (med/make-sampleidentity 7 1 1 msid 1 1 1 0 1080 1) (make-pcm-block 1 960 0) 1080))
+                6 1))
+         (cm6 (res/ok-val (caps/os-ui-caps-mint (svc/uikernelstate-caps st-m0) row6 1 (caps/make-uicaplive 7 1 1080 0) (ui/CAP-MIC) msid 1 1 3 300000)))
+         (st-m1 (svc/make-uikernelstate
+                  7 1 1080 1080 1080 1080 t (svc/make-uipresfacts 5 1000 (list (med/SENSOR-MIC)) t)
+                  (svc/uikernelstate-rows st-m0) (svc/uikernelstate-domains st-m0) (svc/uikernelstate-egress-epochs st-m0)
+                  (caps/uicapminted-table cm6) (svc/uikernelstate-display st-m0) (svc/uikernelstate-ring st-m0)
+                  (svc/uikernelstate-wm st-m0) (svc/uikernelstate-shell st-m0) (svc/uikernelstate-ledger st-m0)
+                  mb3 (svc/uikernelstate-focus st-m0) (svc/uikernelstate-queues st-m0) (svc/uikernelstate-gestures st-m0)
+                  (svc/uikernelstate-pub-slots st-m0) (svc/uikernelstate-pubs st-m0) (svc/uikernelstate-pub-ver-seq st-m0)
+                  (svc/uikernelstate-reservations st-m0) (svc/uikernelstate-next-ep-resv st-m0) (svc/uikernelstate-outbound st-m0)
+                  (svc/uikernelstate-preps st-m0) (svc/uikernelstate-tile-jobs st-m0) (svc/uikernelstate-tile-resident st-m0)
+                  (svc/uikernelstate-inspector-grants st-m0) (svc/uikernelstate-next-id st-m0)
+                  (svc/uikernelstate-dom-names st-m0) (svc/uikernelstate-op-gens st-m0) (svc/uikernelstate-ref-state st-m0)
+                  (svc/uikernelstate-effects st-m0) 42 nil nil nil nil t (map)))
+         (mr-mic (uis/svc-ui-media-recv drv st-m1 p6-a (caps/uicapminted-handle cm6)))
+         (sinks-after-mic (acc/domainstate-sinks-ceil (get (svc/uikernelstate-domains (vec-ref mr-mic 0)) 6))))
+    (chk (and (fx= (prof/uidomrow-cam-sinks row6) 27) (fx= (prof/uidomrow-mic-sinks row6) 3)
+              (fx= (get snap-before "permit_valid") 0) (fx= (get snap-after "permit_valid") 1)
+              (eq (get snap-after "cap_granted") t) (eq (get snap-after "root15_ok") t)
+              (fx= (fxand sinks-tcb-meter 16) 16)
+              (vec-ref mr-cam 1) (fx= (fxand sinks-after-cam 16) 16)
+              (vec-ref mr-mic 1) (get (vec-ref mr-mic 2) "delivered")
+              (fx= (get (vec-ref mr-mic 2) "sample_rate") 48000) (fx= (get (vec-ref mr-mic 2) "frames") 960)
+              (fx<= sinks-after-mic 3) (fx= (fxand sinks-after-mic 16) 0))
+         "V2-TERM-MIC: dom=6 cam-sinks=27 keeps SINK-SHARE=16, TCB-meter-only keeps SINK-SHARE=16, MIC PCM attenuates <= 3" t)))
+
+;; Entry point: runs all 16 osh-3 + V2 verification groups.
 (def xa-cli-main () -> i64 (!io !fs-ro)
   (let* ((ok t)
          (ok (and (test-keystore-fixture) ok))
@@ -1898,8 +2028,10 @@
          (ok (and (test-v2-clip-and-wm) ok))
          (ok (and (test-v2-sol-regressions) ok))
          (ok (and (test-v2-r332-regressions) ok))
-         (ok (and (test-v2-host-tick-watchdog) ok)))
+         (ok (and (test-v2-host-tick-watchdog) ok))
+         (ok (and (test-v2-term-wo11) ok))
+         (ok (and (test-v2-term-mic) ok)))
     (if ok
-      (progn (print "[PASS] run_os_desktop_svc_test: all 15 CONSENT, PICKER, MEDIA, SYS, LOCK, DISP-fences, INSPECT, MOD, HARDENING, V2-STORE, V2-CLIP-WM, V2-SOL, V2-R332 and V2-WATCHDOG groups OK")
+      (progn (print "[PASS] run_os_desktop_svc_test: all 17 CONSENT, PICKER, MEDIA, SYS, LOCK, DISP-fences, INSPECT, MOD, HARDENING, V2-STORE, V2-CLIP-WM, V2-SOL, V2-R332, V2-WATCHDOG, V2-TERM-WO11 and V2-TERM-MIC groups OK")
              0)
       1)))

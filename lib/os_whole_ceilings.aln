@@ -77,7 +77,7 @@
       ((fx= tier 1) (list 3 6 9))
       ((fx= tier 2) (list 3 6))
       ((fx= tier 4) (list 3 5 6))
-      ((fx= tier 5) (list 3 5 6 11 17))
+      ((fx= tier 5) (list 3 4 5 6 11 17))
       ((fx= tier 6) (list 3 6 40 41))
       (t nil)))
 
@@ -93,11 +93,11 @@
   (def- launch-rows-loop ((ds (list i64)) (acc (list (list i64)))) -> (list (list i64))
     (if (null ds) (reverse acc) (launch-rows-loop (cdr ds) (cons (launch-row (car ds)) acc))))
 
-  ;; Desktop boot cap rows (dom id cap-kind rights surf-kind layer): one DESKTOP-ROOT for apps 3, 5, 6 (rights 1)
+  ;; Desktop boot cap rows (dom id cap-kind rights surf-kind layer): one DESKTOP-ROOT for apps 3, 4, 5, 6 (rights 1)
   ;; and 11 (rights 0), as mint-demo-roots mints them at unlock; T3-Wasm only.
   (def os-whole-ui-caps ((tier i64)) -> (list (list i64))
     (if (fx= tier 5)
-      (list (list 3 1 0 1 0 0) (list 5 1 0 1 0 0) (list 6 1 0 1 0 0) (list 11 1 0 0 0 0))
+      (list (list 3 1 0 1 0 0) (list 4 1 0 1 0 0) (list 5 1 0 1 0 0) (list 6 1 0 1 0 0) (list 11 1 0 0 0 0))
       nil))
 
   ;; Trusted-principal keystore cap rows (dom id classes ops): the v1 KeystoreCap of init (KS-CLASS-DEVICE, COUNTER).

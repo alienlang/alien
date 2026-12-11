@@ -517,3 +517,15 @@ input, textarea, select {
   padding: 6px 12px; border-radius: 6px; font-size: 12px; font-weight: 600;
   background: #2d1215; border: 1px solid #f85149; color: #ffdcd7;
 }
+.v2-term-out {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+  background: #060d14; color: #e6edf3; border: 1px solid #1c3e4d; border-radius: 6px;
+  padding: 8px; max-height: 220px; overflow-y: auto; display: flex; flex-direction: column; gap: 3px;
+}
+.v2-term-row { display: flex; gap: 6px; align-items: center; }
+.v2-term-input {
+  flex: 1 1 auto; min-height: 36px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 13px; padding: 6px 8px; border-radius: 6px; border: 1px solid #30363d;
+  background: #0d1117; color: #f0f6fc; box-sizing: border-box;
+}
+
