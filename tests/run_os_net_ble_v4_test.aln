@@ -1,0 +1,302 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_net_ble_v4_test.aln -- AlienOS Wireless v4 Wave awl-v4-1 BLE 5.x & Vault Bond gate.
+;;; Verifies all Section 8 Wave awl-v4-1 named gates + adversarial regression cases:
+;;;   1. 4-slot concurrent L2CAP reassembly & WL-QUAL-HCI-NO-EARLY-REALLOC gate.
+;;;   2. Zero-stale-OUT controller ingress (winning unposted submit), fenced-handle quarantine,
+;;;      pending-create sibling-disconnect escalation, and Path 1/2 mutual exclusion.
+;;;   3. 6-evidence ordered Path 1 (WL-QUAL-HCI-HANDLE-DRAIN + handle-bound 0x05) & all-slot-cut Path 2
+;;;      (sibling-submit race blocked, reset ack & requal required) + conn_gen credit & over-return check.
+;;;   4. Consumer-bound UsbDrainToken (active-drain RX/open/promote blocked, unlink/join/purge required)
+;;;      vs disruption-free UART H4, Command Status serialization & command queue admission gates.
+;;;   5. End-to-end bonded LESC Pairing Request (0x0D/0x02) -> Pairing Response -> WL4-R11 -> 0x59 ->
+;;;      responder-first Phase 3 Lane B-SMP3 (wipe-on-error, 0x0A CSRK, incomplete half) -> ReadyBondRecord.
+;;;   6. Single-in-flight Save + queued-Revoke (authoritative n+2 epoch on uncertain Save + Revoke Commit),
+;;;      mandatory bond_id + WlVaultGateLock checks on submit & promote (nil/wrong bond_id rejected),
+;;;      sticky VLT-LOCK-TERMINAL across lock/passphrase-rotate/unlock, lock->unlock, cold-boot, & 0x06.
+
+(import result :as res)
+(import str :as s)
+(import os_net_wl_abi :as wlabi)
+(import os_net_wl_abi_v4 :as v4abi)
+(import os_net_ble_hci :as hci)
+(import os_net_ble_lesc :as lesc)
+(import os_net_ble_v4 :as bv4)
+
+;; Assert okp is true; print failure label otherwise.
+(def- chk ((okp bool) (msg str) (acc bool)) -> bool !io
+  (if okp acc (progn (print-err (cat "[FAIL] os_net_ble_v4: " msg)) nil)))
+
+;; Build repeating n-byte string of byte b.
+(def- rep-bytes ((n i64) (b i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-bytes (fx- n 1) b (strbuf-push-byte! sb b))))
+
+;; Build 4-byte L2CAP header (u16_le len || u16_le cid) + payload.
+(def- l2cap-frame ((cid i64) (pay str)) -> str
+  (let* ((n (len pay))
+         ((sb !strbuf) (strbuf-new (fx+ 4 n)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand n 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr n 8) 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand cid 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr cid 8) 255)))
+         ((sb !strbuf) (strbuf-push-str! sb pay)))
+    (strbuf-to-str sb)))
+
+;; Read handle-epoch of slot idx (-1 if missing).
+(def- slot-ep ((p bv4/BleV4Pool) (idx i64)) -> i64
+  (let ((sl (bv4/ble-v4-get-slot p idx))) (if (null sl) -1 (bv4/blev4slot-handle-epoch sl))))
+
+;; Read conn-gen of slot idx (-1 if missing).
+(def- slot-cg ((p bv4/BleV4Pool) (idx i64)) -> i64
+  (let ((sl (bv4/ble-v4-get-slot p idx))) (if (null sl) -1 (bv4/blev4slot-conn-gen sl))))
+
+;; Read phase of slot idx (-1 if missing).
+(def- slot-ph ((p bv4/BleV4Pool) (idx i64)) -> i64
+  (let ((sl (bv4/ble-v4-get-slot p idx))) (if (null sl) -1 (bv4/blev4slot-phase sl))))
+
+;; Extract optional reassembled payload string (empty if nil).
+(def- reasm-pay ((r (pair bv4/BleV4Pool (? (pair i64 str))))) -> str
+  (let ((p (cdr r))) (if (null p) "" (cdr p))))
+
+;; Read priority of optional popped BleV4Cmd (-1 if nil).
+(def- cmd-prio ((c (? bv4/BleV4Cmd))) -> i64
+  (if (null c) -1 (bv4/blev4cmd-priority c)))
+
+;; Read bond_slot_id of optional ReadyBondRecord (-1 if nil).
+(def- ready-bond-id ((r (? v4abi/ReadyBondRecord))) -> i64
+  (if (null r) -1 (v4abi/readybondrecord-bond-slot-id r)))
+
+;; Test 1: 4-slot concurrent interleaved L2CAP reassembly & qualification gates.
+(def- test-4slot-concurrent-reasm () -> bool !io
+  (let* ((ok t)
+         (ok (chk (res/err-p (bv4/ble-v4-pool-new 4 (v4abi/WL-V4-BUS-UART-H4) nil t t nil 8))
+                  "no-early-realloc required for 4-slot" ok))
+         (ok (chk (res/err-p (bv4/ble-v4-pool-new 2 (v4abi/WL-V4-BUS-USB-HCI) t t t nil 8))
+                  "USB multi-slot requires sibling fence opt-in" ok))
+         (p0 (res/ok-val (bv4/ble-v4-pool-new 4 (v4abi/WL-V4-BUS-UART-H4) t t t nil 8)))
+         (p1 (res/ok-val (bv4/ble-v4-slot-open p0 0 100)))
+         (p2 (res/ok-val (bv4/ble-v4-slot-open p1 1 101)))
+         (p3 (res/ok-val (bv4/ble-v4-slot-open p2 2 102)))
+         (p4 (res/ok-val (bv4/ble-v4-slot-open p3 3 103)))
+         (ok (chk (res/err-p (bv4/ble-v4-slot-open p3 3 100)) "duplicate sibling handle rej" ok))
+         (f0 (l2cap-frame 4 (rep-bytes 40 65 (strbuf-new 40))))
+         (f1 (l2cap-frame 4 (rep-bytes 40 66 (strbuf-new 40))))
+         (f2 (l2cap-frame 4 (rep-bytes 40 67 (strbuf-new 40))))
+         (f3 (l2cap-frame 4 (rep-bytes 40 68 (strbuf-new 40))))
+         (e0 (slot-ep p4 0)) (e1 (slot-ep p4 1)) (e2 (slot-ep p4 2)) (e3 (slot-ep p4 3))
+         (r0a (res/ok-val (bv4/ble-v4-acl-rx-slot p4 (v4abi/make-wlrxcompletionv4 0 100 e0 0 0 (sub f0 0 22)) 2)))
+         (r1a (res/ok-val (bv4/ble-v4-acl-rx-slot (car r0a) (v4abi/make-wlrxcompletionv4 1 101 e1 0 0 (sub f1 0 22)) 2)))
+         (r2a (res/ok-val (bv4/ble-v4-acl-rx-slot (car r1a) (v4abi/make-wlrxcompletionv4 2 102 e2 0 0 (sub f2 0 22)) 2)))
+         (r3a (res/ok-val (bv4/ble-v4-acl-rx-slot (car r2a) (v4abi/make-wlrxcompletionv4 3 103 e3 0 0 (sub f3 0 22)) 2)))
+         (r0b (res/ok-val (bv4/ble-v4-acl-rx-slot (car r3a) (v4abi/make-wlrxcompletionv4 0 100 e0 0 0 (sub f0 22 44)) 1)))
+         (r1b (res/ok-val (bv4/ble-v4-acl-rx-slot (car r0b) (v4abi/make-wlrxcompletionv4 1 101 e1 0 0 (sub f1 22 44)) 1)))
+         (r2b (res/ok-val (bv4/ble-v4-acl-rx-slot (car r1b) (v4abi/make-wlrxcompletionv4 2 102 e2 0 0 (sub f2 22 44)) 1)))
+         (r3b (res/ok-val (bv4/ble-v4-acl-rx-slot (car r2b) (v4abi/make-wlrxcompletionv4 3 103 e3 0 0 (sub f3 22 44)) 1)))
+         (ok (chk (equal (reasm-pay r0b) (rep-bytes 40 65 (strbuf-new 40))) "slot 0 reasm ok" ok))
+         (ok (chk (equal (reasm-pay r1b) (rep-bytes 40 66 (strbuf-new 40))) "slot 1 reasm ok" ok))
+         (ok (chk (equal (reasm-pay r2b) (rep-bytes 40 67 (strbuf-new 40))) "slot 2 reasm ok" ok))
+         (ok (chk (equal (reasm-pay r3b) (rep-bytes 40 68 (strbuf-new 40))) "slot 3 reasm ok" ok)))
+    ok))
+
+;; Test 2: Zero-stale-OUT, fenced quarantine, Path 1/2 mutual exclusion, sibling-submit race & credits.
+(def- test-retirement-and-credits () -> bool !io
+  (let* ((ok t)
+         (p0 (res/ok-val (bv4/ble-v4-pool-new 4 (v4abi/WL-V4-BUS-UART-H4) t t t nil 8)))
+         (p1 (res/ok-val (bv4/ble-v4-slot-open p0 0 100)))
+         (p2 (res/ok-val (bv4/ble-v4-slot-open p1 1 101)))
+         (cg0 (slot-cg p2 0))
+         ;; Static credits + over-return rejection + conn_gen binding
+         (ok (chk (res/err-p (bv4/ble-v4-slot-return-credit p2 0 100 cg0)) "zero-credit over-return rej" ok))
+         (p2c1 (res/ok-val (bv4/ble-v4-slot-use-credit p2 0)))
+         (p2c2 (res/ok-val (bv4/ble-v4-slot-use-credit p2c1 0)))
+         (ok (chk (res/err-p (bv4/ble-v4-slot-use-credit p2c2 0)) "slot 0 credit cap enforced" ok))
+         (ok (chk (res/err-p (bv4/ble-v4-slot-return-credit p2c2 0 100 (fx+ cg0 1))) "stale conn_gen credit rej" ok))
+         ;; Winning unposted submit (active_tx_submits=1, active_bulk_out=0) at disconnect
+         (p3 (res/ok-val (bv4/ble-v4-begin-tx-submit p2c2 0)))
+         (p4 (res/ok-val (bv4/ble-v4-ctrl-disconnect p3 0)))
+         (ok (chk (not (bv4/ble-v4-ctrl-admit-out-p p4 100)) "zero stale OUT on disconnected handle" ok))
+         (ok (chk (not (bv4/ble-v4-ctrl-may-realloc-p p4)) "cannot realloc while unposted submit live" ok))
+         (ok (chk (res/err-p (bv4/ble-v4-slot-open p4 0 200)) "held slot blocks reuse for different handle" ok))
+         (p4r (res/ok-val (bv4/ble-v4-slot-return-credit p4 0 100 cg0)))
+         ;; Path 1 requires drained submits + status==0 + real 0x05 + all 6 evidences
+         (ok (chk (res/err-p (bv4/ble-v4-path1-retire p4r 0 0 t t t)) "Path 1 blocked by submit rundown" ok))
+         (p5 (bv4/ble-v4-end-tx-submit p4r))
+         (ok (chk (res/err-p (bv4/ble-v4-path1-retire p5 0 1 t t t)) "Path 1 rejects non-zero 0x05 status" ok))
+         (p6 (res/ok-val (bv4/ble-v4-path1-retire p5 0 0 t t t)))
+         (ok (chk (bv4/ble-v4-ctrl-may-realloc-p p6) "realloc allowed once Path 1 complete" ok))
+         ;; Pending-create sibling disconnect escalates to Path 2 pre-close and quarantines fenced handles!
+         (p6c (res/ok-val (bv4/ble-v4-register-pending-create p6)))
+         (p6esc (res/ok-val (bv4/ble-v4-ctrl-disconnect p6c 1)))
+         (ok (chk (and (bv4/blev4pool-gate-closed p6esc)
+                       (not (null (bv4/blev4pool-quarantined-handles p6esc))))
+                  "pending-create sibling disconnect escalates to Path 2 + quarantines" ok))
+         ;; Path 1 mutually exclusive with Path 2; sibling TX submit blocked while gate closed!
+         (ok (chk (res/err-p (bv4/ble-v4-path1-retire p6esc 1 0 t t t)) "Path 1 blocked during Path 2" ok))
+         (ok (chk (res/err-p (bv4/ble-v4-begin-tx-submit p6esc 1)) "sibling TX submit blocked after pre-close" ok))
+         (ok (chk (res/err-p (bv4/ble-v4-path2-finish p6esc t t t t)) "Path 2 refuses finish without reset ack" ok))
+         (psub (res/ok-val (bv4/ble-v4-path2-submit-reset p6esc)))
+         (pack (res/ok-val (bv4/ble-v4-path2-ack-reset psub 0)))
+         (ok (chk (res/err-p (bv4/ble-v4-path2-finish pack t t t nil)) "Path 2 refuses reopen without requal" ok))
+         (pfin (res/ok-val (bv4/ble-v4-path2-finish pack t t t t)))
+         (ok (chk (not (bv4/blev4pool-gate-closed pfin)) "Path 2 reopens after ack + drains + requal" ok)))
+    ok))
+
+;; Test 3: Consumer-bound UsbDrainToken (active-drain blocking & fenced quarantine), UART H4 & Command Queue.
+(def- test-usb-drain-cmd-status-and-prio () -> bool !io
+  (let* ((ok t)
+         (bv-ok (bv4/ble-v4-bond-vault-new 1 1 1 (bv4/BOND-DUR-ACTIVE)))
+         (bv-wrong (bv4/ble-v4-bond-vault-new 9 1 1 (bv4/BOND-DUR-ACTIVE)))
+         (u0 (res/ok-val (bv4/ble-v4-pool-new 2 (v4abi/WL-V4-BUS-USB-HCI) t t t t 8)))
+         (u1 (res/ok-val (bv4/ble-v4-slot-open u0 0 100)))
+         (u2 (res/ok-val (bv4/ble-v4-slot-open u1 1 101)))
+         ;; Bonded submit MUST reject nil vault or wrong bond_id!
+         (ok (chk (res/err-p (bv4/ble-v4-submit-enable-enc u2 0 77 1 1 1 nil)) "bonded submit nil vault rej" ok))
+         (ok (chk (res/err-p (bv4/ble-v4-submit-enable-enc u2 0 77 1 1 1 bv-wrong)) "bonded submit wrong bond_id rej" ok))
+         (u3 (res/ok-val (bv4/ble-v4-submit-enable-enc u2 0 77 1 1 1 bv-ok)))
+         ;; Command queue blocks second Enable_Encryption while in_flight_enc_cmd active!
+         (u3q (bv4/ble-v4-cmd-enqueue u3 (bv4/make-blev4cmd (bv4/HCI-OP-LE-ENABLE-ENC-V4) (bv4/BLE-V4-CMD-PRIO-CTRL) 1)))
+         (ok (chk (null (cdr (bv4/ble-v4-cmd-pop-next u3q))) "queue blocks concurrent Enable_Encryption" ok))
+         (u4 (bv4/ble-v4-on-enable-enc-cmd-status u3 0))
+         (ud1 (res/ok-val (bv4/ble-v4-usb-drain-begin u4 0)))
+         ;; Active USB drain quarantines fenced sibling 101, rejects ACL RX, rejects finish without unlink/join/purge!
+         (ok (chk (and (fx= (slot-ph ud1 1) (bv4/BLE-V4-SLOT-RETIRING))
+                       (not (null (bv4/blev4pool-quarantined-handles ud1))))
+                  "USB drain fences & quarantines sibling" ok))
+         (ok (chk (res/err-p (bv4/ble-v4-acl-rx-slot ud1 (v4abi/make-wlrxcompletionv4 0 100 (slot-ep ud1 0) 0 0 "abcd") 2))
+                  "active USB drain blocks ACL RX" ok))
+         (ok (chk (res/err-p (bv4/ble-v4-usb-drain-finish ud1 0 77 t nil t))
+                  "USB drain finish requires joined callbacks" ok))
+         ;; Real 0x05 disconnect arrives for already-fenced sibling slot 1 -> succeeds!
+         (ud1d (res/ok-val (bv4/ble-v4-ctrl-disconnect ud1 1)))
+         (ud2p (res/ok-val (bv4/ble-v4-usb-drain-finish ud1d 0 77 t t t)))
+         (ud2 (car ud2p)) (tok (cdr ud2p))
+         ;; Bonded 0x59 MUST reject nil vault, wrong bond_id, or locked/rotated vault!
+         (ok (chk (res/err-p (bv4/ble-v4-promote-0x59 ud2 0 tok nil)) "bonded 0x59 nil vault rej" ok))
+         (ok (chk (res/err-p (bv4/ble-v4-promote-0x59 ud2 0 tok bv-wrong)) "bonded 0x59 wrong bond_id rej" ok))
+         (bv-lu (res/ok-val (bv4/ble-v4-vault-unlock (bv4/ble-v4-vault-lock bv-ok))))
+         (ok (chk (res/err-p (bv4/ble-v4-promote-0x59 ud2 0 tok bv-lu)) "lock->unlock before delayed 0x59 rej" ok))
+         ;; Valid vault + single-use token promotes to even epoch and refuses replay
+         (u5 (res/ok-val (bv4/ble-v4-promote-0x59 ud2 0 tok bv-ok)))
+         (ok (chk (fx= (fxand (slot-ep u5 0) 1) 0) "USB bonded 0x59 promoted" ok))
+         (ok (chk (res/err-p (bv4/ble-v4-promote-0x59 u5 0 tok bv-ok)) "single-use token replay rej" ok))
+         ;; Single-slot default USB (max_conns=1, allow_usb_sibling_fence=nil) promotes cleanly!
+         (s0 (res/ok-val (bv4/ble-v4-pool-new 1 (v4abi/WL-V4-BUS-USB-HCI) nil t t nil 8)))
+         (s1 (res/ok-val (bv4/ble-v4-slot-open s0 0 100)))
+         (s2 (res/ok-val (bv4/ble-v4-submit-enable-enc s1 0 55 0 0 0 nil)))
+         (s3 (bv4/ble-v4-on-enable-enc-cmd-status s2 0))
+         (sd1 (res/ok-val (bv4/ble-v4-usb-drain-begin s3 0)))
+         (sd2p (res/ok-val (bv4/ble-v4-usb-drain-finish sd1 0 55 t t t)))
+         (ok (chk (res/ok-p (bv4/ble-v4-promote-0x59 (car sd2p) 0 (cdr sd2p) nil))
+                  "default single-slot USB promotes cleanly" ok)))
+    ok))
+
+;; Test 4: End-to-end bonded LESC (0x0D/0x02) -> WL4-R11 -> 0x59 -> Phase 3 (wipe-on-error) -> ReadyBondRecord.
+(def- test-bonded-lesc-and-smp3 () -> bool !io
+  (let* ((ok t)
+         (slots (lesc/make-blelescslots
+                  (wlabi/make-keyslotid 1 1) (wlabi/make-keyslotid 2 1)
+                  (wlabi/make-keyslotid 3 1) (wlabi/make-keyslotid 4 1)
+                  (wlabi/make-keyslotid 5 1)))
+         (s0 (res/ok-val (lesc/ble-lesc-session-new 1 2 1 1 (rep-bytes 6 17 (strbuf-new 6))
+                                                    1 (rep-bytes 6 34 (strbuf-new 6)) slots)))
+         ;; Start bonded pairing (allow_bond=1 -> emits AuthReq=0x0D, IdKey=0x02)
+         (st1p (res/ok-val (lesc/ble-lesc-start-pairing-v4 s0 1 1)))
+         (s1 (car st1p)) (req-pdu (cdr st1p))
+         (ok (chk (and (fx= (byte req-pdu 3) 13) (fx= (byte req-pdu 5) 2) (fx= (byte req-pdu 6) 2))
+                  "bonded Pairing Request emits AuthReq=0x0D, Init/RespKeyDist=0x02" ok))
+         ;; Peer Pairing Response clearing IdKey rejected; exact 0x0D/0x02/0x02 accepted
+         (bad-rsp (cat (bytes-byte 2) (cat (bytes-byte 4) (cat (bytes-byte 0)
+                       (cat (bytes-byte 13) (cat (bytes-byte 16) (cat (bytes-byte 2) (bytes-byte 0))))))))
+         (ok (chk (res/err-p (lesc/ble-lesc-on-pairing-rsp-v4 s1 bad-rsp 1 1)) "peer-cleared IdKey rej" ok))
+         (good-rsp (cat (bytes-byte 2) (cat (bytes-byte 4) (cat (bytes-byte 0)
+                        (cat (bytes-byte 13) (cat (bytes-byte 16) (cat (bytes-byte 2) (bytes-byte 2))))))))
+         (s2 (res/ok-val (lesc/ble-lesc-on-pairing-rsp-v4 s1 good-rsp 1 1)))
+         (ok (chk (fx= (lesc/blelescsession-peer-bonding-flag s2) 1) "bonded Pairing Response accepted" ok))
+         ;; Verify AuthReq || OOB || IOcap CMAC byte order in 65-byte Ea/Eb inputs
+         (f6p (res/ok-val (bv4/ble-v4-build-f6-ea-eb-msgs
+                            (rep-bytes 16 17 (strbuf-new 16)) (rep-bytes 16 34 (strbuf-new 16))
+                            (lesc/make-blepairingparams 1 0 13 16 2 2)
+                            (lesc/make-blepairingparams 4 0 13 16 2 2)
+                            (rep-bytes 7 51 (strbuf-new 7)) (rep-bytes 7 68 (strbuf-new 7)))))
+         (ok (chk (and (fx= (byte (car f6p) 48) 13) (fx= (byte (car f6p) 49) 0) (fx= (byte (car f6p) 50) 1))
+                  "bonded Ea AuthReq||OOB||IOcap order" ok))
+         ;; Lane B-SMP3 refuses unencrypted odd-epoch slot; succeeds strictly after 0x59 even promotion
+         (h0 (res/ok-val (bv4/ble-v4-pool-new 2 (v4abi/WL-V4-BUS-UART-H4) t t t nil 8)))
+         (h1 (res/ok-val (bv4/ble-v4-slot-open h0 0 100)))
+         (ok (chk (res/err-p (bv4/ble-v4-smp3-new h1 0 77 42 (rep-bytes 32 9 (strbuf-new 32)) 1 10 11 12))
+                  "Lane B-SMP3 rejects pre-0x59 odd epoch" ok))
+         (h2 (res/ok-val (bv4/ble-v4-submit-enable-enc h1 0 77 0 0 0 nil)))
+         (h3 (bv4/ble-v4-on-enable-enc-cmd-status h2 0))
+         (h4 (res/ok-val (bv4/ble-v4-promote-0x59 h3 0 nil nil)))
+         (cg (slot-cg h4 0))
+         (sm0 (res/ok-val (bv4/ble-v4-smp3-new h4 0 77 42 (rep-bytes 32 9 (strbuf-new 32)) 1 10 11 12)))
+         (irk-rx (cat (bytes-byte 8) (rep-bytes 16 90 (strbuf-new 16))))
+         (addr-rx (cat (bytes-byte 9) (rep-bytes 7 12 (strbuf-new 7))))
+         (irk-tx (cat (bytes-byte 8) (rep-bytes 16 165 (strbuf-new 16))))
+         (addr-tx (cat (bytes-byte 9) (rep-bytes 7 24 (strbuf-new 7))))
+         (csrk-pdu (cat (bytes-byte 10) (rep-bytes 16 7 (strbuf-new 16))))
+         ;; Out-of-order / 0x0A CSRK permanently fences and wipes Lane B-SMP3 state!
+         (bad-step (bv4/ble-v4-smp3-step sm0 0 cg 77 6 1 csrk-pdu t t nil))
+         (ok (chk (and (res/err-p (cdr bad-step)) (bv4/blev4smp3state-fenced (car bad-step))
+                       (res/err-p (cdr (bv4/ble-v4-smp3-step (car bad-step) 0 cg 77 6 1 irk-rx t t nil))))
+                  "Lane B-SMP3 0x0A CSRK permanently fences & wipes state" ok))
+         ;; Valid responder-first sequence seals ReadyBondRecord
+         (st1 (res/ok-val (cdr (bv4/ble-v4-smp3-step sm0 0 cg 77 6 1 irk-rx t t nil))))
+         (st2 (res/ok-val (cdr (bv4/ble-v4-smp3-step st1 0 cg 77 6 1 addr-rx t t nil))))
+         (st3 (res/ok-val (cdr (bv4/ble-v4-smp3-step st2 0 cg 77 6 2 irk-tx t t nil))))
+         (st4 (res/ok-val (cdr (bv4/ble-v4-smp3-step st3 0 cg 77 6 2 addr-tx t t nil))))
+         (ok (chk (fx= (ready-bond-id (bv4/blev4smp3state-ready-record st4)) 42)
+                  "responder-first Phase 3 seals ReadyBondRecord" ok)))
+    ok))
+
+;; Test 5: Authoritative durable epochs (Save uncertain + Revoke commit = n+2), sticky TERMINAL & 0x06.
+(def- test-vault-bond-lifecycle () -> bool !io
+  (let* ((ok t)
+         (bv0 (bv4/ble-v4-bond-vault-new 42 1 1 (bv4/BOND-DUR-ACTIVE)))
+         (rec (v4abi/make-readybondrecord 77 42 (rep-bytes 32 9 (strbuf-new 32)) 1 10 11 12))
+         ;; Save Step 1 -> queued Revoke -> Save Commit (epoch 2) -> Claim Revoke -> Revoke ERR_STALE keeps epoch 2
+         (sv1p (res/ok-val (bv4/ble-v4-vault-save-start bv0 1 rec)))
+         (bv1 (car sv1p)) (g1 (cdr sv1p))
+         (rq1p (res/ok-val (bv4/ble-v4-vault-revoke-request bv1)))
+         (bv3 (res/ok-val (bv4/ble-v4-vault-save-commit (car rq1p) g1 2)))
+         (cl1p (res/ok-val (bv4/ble-v4-vault-revoke-claim-queued bv3)))
+         (st-res (bv4/ble-v4-vault-revoke-stale (car cl1p) (cdr cl1p)))
+         (bv5 (car st-res))
+         (ok (chk (and (res/err-p (cdr st-res))
+                       (fx= (bv4/blev4bondvault-bond-epoch-word bv5) 2)
+                       (fx= (bv4/blev4bondvault-durable-epoch bv5) 2))
+                  "Revoke ERR_STALE preserves confirmed Save epoch=2" ok))
+         ;; Save uncertain (wrote 3 durably, reply lost) -> Revoke commits authoritative epoch 4!
+         (sv2p (res/ok-val (bv4/ble-v4-vault-save-start bv5 2 rec)))
+         (bv6 (res/ok-val (bv4/ble-v4-vault-save-uncertain (car sv2p) (cdr sv2p))))
+         (rq2p (res/ok-val (bv4/ble-v4-vault-revoke-request bv6)))
+         (bv7 (res/ok-val (bv4/ble-v4-vault-revoke-commit (car rq2p) (cdr rq2p) 4 1 1 1)))
+         (ok (chk (and (bv4/blev4bondvault-uncertain-lockout bv7)
+                       (fx= (bv4/blev4bondvault-bond-epoch-word bv7) 4)
+                       (fx= (bv4/blev4bondvault-durable-epoch bv7) 4))
+                  "Save-uncertain + Revoke-commit publishes authoritative epoch n+2=4 and keeps sticky lockout" ok))
+         ;; Sticky VLT-LOCK-TERMINAL survives lock AND passphrase-rotate AND rejects unlock!
+         (bt0 (bv4/ble-v4-vault-enter-terminal bv0))
+         (bt1 (bv4/ble-v4-vault-passphrase-rotate (bv4/ble-v4-vault-lock bt0)))
+         (ok (chk (and (fx= (bv4/blev4bondvault-vault-lock-state bt1) (bv4/VLT-LOCK-TERMINAL))
+                       (res/err-p (bv4/ble-v4-vault-unlock bt1))
+                       (not (bv4/ble-v4-vault-commit-allowed-p bt1 1 1)))
+                  "VLT-LOCK-TERMINAL is sticky across lock/rotate/unlock" ok))
+         ;; PIN/Key Missing blocks Save until fresh NC+consent clears fence
+         (pm (bv4/ble-v4-on-pin-key-missing bv0))
+         (ok (chk (res/err-p (bv4/ble-v4-vault-save-start (car pm) 1 rec)) "PIN-missing blocks Save" ok))
+         (bv-clr (res/ok-val (bv4/ble-v4-clear-pin-missing-after-nc (car pm) t)))
+         (ok (chk (res/ok-p (bv4/ble-v4-vault-save-start bv-clr 1 rec)) "fresh NC consent clears PIN-missing" ok))
+         (ok (chk (res/err-p (bv4/ble-v4-vault-bond-boot-production 0 0)) "production bond fails closed ERR_NOSYS" ok)))
+    ok))
+
+;; CLI entrypoint for Wave awl-v4-1 BLE 5.x & Vault Bond gate.
+(def xa-cli-main () -> i64 !io
+  (let* ((ok t)
+         (ok (and (test-4slot-concurrent-reasm) ok))
+         (ok (and (test-retirement-and-credits) ok))
+         (ok (and (test-usb-drain-cmd-status-and-prio) ok))
+         (ok (and (test-bonded-lesc-and-smp3) ok))
+         (ok (and (test-vault-bond-lifecycle) ok)))
+    (if ok
+      (progn (print "[PASS] run_os_net_ble_v4_test: 4-slot BLE, retirement, UsbDrainToken, Phase 3 & Vault bond OK") 0)
+      (progn (print-err "[FAIL] run_os_net_ble_v4_test") 1))))
