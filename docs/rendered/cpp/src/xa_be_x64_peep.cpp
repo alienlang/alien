@@ -424,6 +424,7 @@ template <typename M, typename K> inline bool al_has(const M& m, const K& k) {
     return false;
   } else { (void)m; (void)k; return false; }
 }
+[[noreturn]] inline AlVal al_big_int(const char* s) { throw std::overflow_error(std::string("Alien integer literal ") + s + " exceeds the C++20 view's 64-bit range"); }
 template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
@@ -1310,9 +1311,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
         al_if(al_eq(tag, al_sym("logic")), [&]() { return al_tail(lf); }, [&]() { return al_nth(int64_t{1}, lf); }),
         const_m
       );
-      if (al_is_null(k)) {
+      const auto k64 = al_if(al_is_int(k), [&]() { return al_mod(k, al_big_int("18446744073709551616")); }, [&]() { return k; });
+      if (al_is_null(k64)) {
         return nullptr;
-      } else if (al_equal(k, int64_t{0})) {
+      } else if (al_equal(k64, int64_t{0})) {
         const auto xar_case_k = cc;
         if (al_equal(xar_case_k, "e")) {
           return al_sym("taken");
@@ -1321,7 +1323,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         } else {
           return nullptr;
         }
-      } else if (al_eq(k, al_sym("nz")) || (al_is_int(k) && (!(al_equal(k, int64_t{0}))))) {
+      } else if (al_eq(k64, al_sym("nz")) || (al_is_int(k64) && (!(al_equal(k64, int64_t{0}))))) {
         const auto xar_case_k = cc;
         if (al_equal(xar_case_k, "e")) {
           return al_sym("not-taken");
