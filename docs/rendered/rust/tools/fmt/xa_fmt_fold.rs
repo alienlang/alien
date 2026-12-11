@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 154 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 153 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -671,54 +671,18 @@ pub fn xaf_binder_mod_unsafe_p(v: Val, fctx: Val) -> Val {
     }
 }
 
-/// Check that all sub-patterns in a list avoid module-unsafe binder shadowing.
-pub fn xaf_pat_binders_mod_ok_items(items: Val, fctx: Val) -> Val {
-    if items.is_none() {
-        true
-    } else if al_truthy(&(xaf_pat_binders_mod_ok_p(xaf_item_node(head(items)), fctx))) {
-        xaf_pat_binders_mod_ok_items(tail(items), fctx)
-    } else {
-        None
-    }
-}
-
-/// Verify a `match` pattern binds no symbol that collides with module-local or imported names.
+/// Verify a `match` pattern binds no symbol (including Wave-T18 record puns and typed patterns)
+/// that collides with module-local or imported names.
 pub fn xaf_pat_binders_mod_ok_p(pat_nd: Val, fctx: Val) -> Val {
     if fctx.is_none() {
         true
     } else {
-        let k = al_at(pat_nd, 0);
-        if al_eq(k, sym("atom")) {
-            if al_truthy(&(xaf_is_sym_node(pat_nd))) {
-                let low = al_at(pat_nd, 2);
-                if ((low == "_") || (low == "nil") || (low == "t") || ((low.len() > 0) && (al_at(low, 0) == 58))) {
-                    true
-                } else {
-                    (!(al_truthy(&(xaf_binder_mod_unsafe_p(low, fctx)))))
-                }
-            } else {
-                true
-            }
-        } else if al_eq(k, sym("quote")) {
-            true
-        } else if al_eq(k, sym("vec")) {
-            xaf_pat_binders_mod_ok_items(al_at(pat_nd, 1), fctx)
-        } else if al_eq(k, sym("dot")) {
-            if al_truthy(&(xaf_pat_binders_mod_ok_items(al_at(pat_nd, 1), fctx))) {
-                xaf_pat_binders_mod_ok_p(xaf_item_node(al_at(pat_nd, 2)), fctx)
-            } else {
-                None
-            }
-        } else if al_eq(k, sym("list")) {
-            let items = al_at(pat_nd, 1);
-            if (items.is_none() || (xaf_sym_low(xaf_item_node(head(items))) == "quote")) {
-                true
-            } else {
-                xaf_pat_binders_mod_ok_items(tail(items), fctx)
-            }
-        } else {
-            true
-        }
+        xaf_all_p(
+            map_keys(xaf_bind_pat_vars(pat_nd, HashMap::new())),
+            (|v| {
+                ((v == "t") || (!(al_truthy(&(xaf_binder_mod_unsafe_p(v, fctx))))))
+            })
+        )
     }
 }
 
