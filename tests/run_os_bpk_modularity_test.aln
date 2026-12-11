@@ -251,10 +251,12 @@
      ("result" "os_sys" "os_boot_access" "os_boot_codec" "os_boot_blob" "os_boot_sig" "os_init"))
     ("examples/alien_os/bpk_opfs_wasm.aln" 150
      ("result" "os_wasm_opfs_env"))
-    ("tools/scripts/alien-pkg.aln" 2400
+    ("tools/scripts/alien-pkg.aln" 2000
      ("str" "sh" "result" "crypto" "crypto_mldsa" "os_access_profiles" "os_access_cert"
       "os_boot_access" "os_boot_codec" "os_boot_blob" "os_boot_sig" "os_boot_policy"
-      "os_pkg_install" "os_boot_ops_v2"))))
+      "os_pkg_install" "os_boot_ops_v2" "alien_pkg_m5"))
+    ("tools/scripts/alien_pkg_m5.aln" 300
+     ("result" "sh" "os_boot_codec" "os_boot_blob" "os_boot_sig" "os_pkg_install" "os_boot_ops_v2"))))
 
 ;; Crypto-owned module patterns (Section 0 Hard Boundaries).
 (def- crypto-pats () -> (list str)
@@ -572,26 +574,30 @@
       (if (fx< x 128) (vec (fx+ acc (fxshl x shift)) (fx+ off 1))
         (wasm-leb b (fx+ off 1) (fx+ shift 7) (fx+ acc (fxshl (fxand x 127) shift)))))))
 
-;; Parse n (idx, name) pairs from Wasm name section enforcing strictly contiguous indices 0..n-1, non-empty names, exact subsection end.
-(def- wasm-name-map ((b str) (off i64) (exp-idx i64) (n i64) (end i64) (acc (list str))) -> (pair (list str) bool)
+;; Parse n (idx, name) pairs from Wasm name section enforcing strictly ascending indices, non-empty names, exact subsection end.
+;; Returns (vec ok names-list idx->name-map max-idx).
+(def- wasm-name-map ((b str) (off i64) (prev-idx i64) (n i64) (end i64)
+                     (acc (list str)) (nm (map i64 str))) -> (vec any)
   (cond
-    ((fx<= n 0) (cons acc (fx= off end)))
-    ((fx>= off end) (cons acc nil))
-    (t (let* ((ix (wasm-leb b off 0 0)) (nl (wasm-leb b (at ix 1) 0 0))
+    ((fx<= n 0) (vec (fx= off end) acc nm prev-idx))
+    ((fx>= off end) (vec nil acc nm prev-idx))
+    (t (let* ((ix (wasm-leb b off 0 0)) (idx (at ix 0))
+              (nl (wasm-leb b (at ix 1) 0 0))
               (st (at nl 1)) (ln (at nl 0)) (p (fx+ st ln)))
-         (if (or (not (fx= (at ix 0) exp-idx)) (fx<= ln 0) (fx< st 0) (fx> p end))
-             (cons acc nil)
-           (wasm-name-map b p (fx+ exp-idx 1) (fx- n 1) end (cons (sub b st p) acc)))))))
+         (if (or (fx<= idx prev-idx) (fx< idx 0) (fx<= ln 0) (fx< st 0) (fx> p end))
+             (vec nil acc nm prev-idx)
+           (let ((s (sub b st p)))
+             (wasm-name-map b p idx (fx- n 1) end (cons s acc) (put nm idx s))))))))
 
 ;; Walk Wasm name section subsections in [off, end) looking for subsection 1 (function names).
-(def- wasm-name-subs ((b str) (off i64) (end i64)) -> (pair (list str) bool)
-  (if (fx>= off end) (cons nil nil)
+(def- wasm-name-subs ((b str) (off i64) (end i64)) -> (vec any)
+  (if (fx>= off end) (vec nil nil (map) -1)
     (let* ((l (wasm-leb b (fx+ off 1) 0 0)) (st (at l 1)) (nx (fx+ st (at l 0))))
       (cond
-        ((or (fx< (at l 0) 0) (fx> nx end)) (cons nil nil))
+        ((or (fx< (at l 0) 0) (fx> nx end)) (vec nil nil (map) -1))
         ((fx= (byte b off) 1)
          (let ((c (wasm-leb b st 0 0)))
-           (if (fx< (at c 0) 0) (cons nil nil) (wasm-name-map b (at c 1) 0 (at c 0) nx nil))))
+           (if (fx< (at c 0) 0) (vec nil nil (map) -1) (wasm-name-map b (at c 1) -1 (at c 0) nx nil (map)))))
         (t (wasm-name-subs b nx end))))))
 
 ;; Parse Wasm Code section (id=10) body slices (off . len) into map idx -> (pair off len): (vec ok map count).
@@ -660,73 +666,76 @@
          (if (or (fx< (at ov 0) 0) (fx> (at ov 1) end)) -1
            (skip-thunk-loads b (at ov 1) end (fx- k 1)))))))
 
-;; Verify Wasm body [off..end) matches exact xa_be_wasm closure trampoline grammar targeting ONLY named indices < nc:
-;; 00 20 02 41 <arity> 47 04 40 20 00 20 02 ad 10 <rt_err<nc> 00 0b 20 00 24 04 {20 01 29 03 <off>}*arity 12 <tgt<nc> 0b.
-(def- wasm-thunk-body-ok-p ((b str) (off i64) (end i64) (nc i64)) -> bool
+;; Verify Wasm body [off..end) matches exact xa_be_wasm closure trampoline grammar targeting ONLY named functions in nmap:
+;; 00 20 02 41 <arity> 47 04 40 20 00 20 02 ad 10 <rt_err in nmap> 00 0b 20 00 24 04 {20 01 29 03 <off>}*arity 12 <tgt in nmap> 0b.
+(def- wasm-thunk-body-ok-p ((b str) (off i64) (end i64) (nmap (map i64 str))) -> bool
   (if (not (match-bytes-p b off end (list 0 32 2 65))) nil
     (let* ((ar (wasm-leb b (fx+ off 4) 0 0)) (p1 (at ar 1)))
       (if (or (fx< (at ar 0) 0) (not (match-bytes-p b p1 end (list 71 4 64 32 0 32 2 173 16)))) nil
         (let* ((rt (wasm-leb b (fx+ p1 9) 0 0)) (p2 (at rt 1)))
-          (if (or (fx< (at rt 0) 0) (fx>= (at rt 0) nc)
+          (if (or (fx< (at rt 0) 0) (not (has nmap (at rt 0)))
                   (not (match-bytes-p b p2 end (list 0 11 32 0 36 4)))) nil
             (let ((p3 (skip-thunk-loads b (fx+ p2 6) end (at ar 0))))
               (if (or (fx< p3 0) (fx>= p3 end) (not (fx= (byte b p3) 18))) nil
                 (let* ((tg (wasm-leb b (fx+ p3 1) 0 0)) (p4 (at tg 1)))
-                  (and (fx>= (at tg 0) 0) (fx< (at tg 0) nc)
+                  (and (fx>= (at tg 0) 0) (has nmap (at tg 0))
                        (fx= (fx+ p4 1) end) (fx= (byte b p4) 11)))))))))))
 
-;; Check elem-idxs equals exact sequence [i..to) AND every corresponding body matches wasm-thunk-body-ok-p.
-(def- unnamed-thunks-ok-p ((b str) (spans (map i64 (pair i64 i64))) (elems (list i64)) (i i64) (to i64) (nc i64)) -> bool
-  (cond
-    ((fx>= i to) (null elems))
-    ((or (null elems) (not (fx= (car elems) i)) (not (has spans i))) nil)
-    (t (let ((sp (get spans i)))
-         (and (wasm-thunk-body-ok-p b (car sp) (fx+ (car sp) (cdr sp)) nc)
-              (unnamed-thunks-ok-p b spans (cdr elems) (fx+ i 1) to nc))))))
+;; Verify elems is an exact distinct 1-to-1 bijection with the unnamed complement [0..fn-cnt) \ dom(nmap),
+;; and every unnamed body matches wasm-thunk-body-ok-p targeting only named functions in nmap.
+(def- unnamed-thunks-ok-p ((b str) (spans (map i64 (pair i64 i64))) (elems (list i64))
+                           (fn-cnt i64) (nmap (map i64 str)) (seen (map i64 bool))) -> bool
+  (if (null elems) t
+    (let ((e (car elems)))
+      (if (or (fx< e 0) (fx>= e fn-cnt) (has nmap e) (has seen e) (not (has spans e))) nil
+        (let ((sp (get spans e)))
+          (and (wasm-thunk-body-ok-p b (car sp) (fx+ (car sp) (cdr sp)) nmap)
+               (unnamed-thunks-ok-p b spans (cdr elems) fn-cnt nmap (put seen e t))))))))
 
 ;; Walk all Wasm sections enforcing 0 imports (id=2), fn-cnt(id=3)==code-cnt(id=10), Table bounds (id=4), exact slot-1 Element
-;; bijection(id=9), contiguous non-empty "name" map (id=0) and byte-exact closure-trampoline grammar on every unnamed tail body.
+;; complement bijection(id=9), strictly-ascending non-empty "name" map (id=0) and byte-exact closure-trampoline grammar on every unnamed body.
 (def- wasm-scan-loop ((b str) (off i64) (imp-ok bool) (fn-cnt i64) (tbl-min i64) (code-cnt i64)
                       (spans (map i64 (pair i64 i64))) (elem-ok bool) (elems (list i64))
-                      (names (list str)) (map-ok bool)) -> (vec any)
+                      (nres (vec any))) -> (vec any)
   (if (fx>= off (len b))
-      (let* ((nc (length names)) (ne (length elems))
-             (all-ok (and imp-ok map-ok (fx> fn-cnt 0) (fx= fn-cnt code-cnt) (fx> nc 0) (fx<= nc fn-cnt)
+      (let* ((map-ok (at nres 0)) (names (at nres 1)) (nmap (at nres 2)) (max-idx (at nres 3))
+             (nc (length names)) (ne (length elems))
+             (all-ok (and imp-ok map-ok (fx> fn-cnt 0) (fx= fn-cnt code-cnt) (fx> nc 0)
+                          (fx<= nc fn-cnt) (fx< max-idx fn-cnt)
                           (or (and (fx= nc fn-cnt) (null elems))
-                              (and elem-ok (fx>= tbl-min (fx+ 1 ne))
-                                   (unnamed-thunks-ok-p b spans elems nc fn-cnt nc))))))
+                              (and elem-ok (fx>= tbl-min (fx+ 1 ne)) (fx= ne (fx- fn-cnt nc))
+                                   (unnamed-thunks-ok-p b spans elems fn-cnt nmap (map)))))))
         (vec fn-cnt names all-ok))
     (let* ((id (byte b off)) (l (wasm-leb b (fx+ off 1) 0 0)) (st (at l 1)) (ln (at l 0)) (nx (fx+ st ln)))
       (cond
         ((or (fx< ln 0) (fx> ln (fx- (len b) st))) (vec -1 nil nil))
         ((fx= id 2)
          (let ((c (wasm-leb b st 0 0)))
-           (wasm-scan-loop b nx (and imp-ok (fx= (at c 0) 0) (fx= (at c 1) nx)) fn-cnt tbl-min code-cnt spans elem-ok elems names map-ok)))
+           (wasm-scan-loop b nx (and imp-ok (fx= (at c 0) 0) (fx= (at c 1) nx)) fn-cnt tbl-min code-cnt spans elem-ok elems nres)))
         ((fx= id 3)
          (let ((c (wasm-leb b st 0 0)))
-           (wasm-scan-loop b nx imp-ok (if (fx>= (at c 0) 0) (at c 0) -1) tbl-min code-cnt spans elem-ok elems names map-ok)))
+           (wasm-scan-loop b nx imp-ok (if (fx>= (at c 0) 0) (at c 0) -1) tbl-min code-cnt spans elem-ok elems nres)))
         ((fx= id 4)
-         (wasm-scan-loop b nx imp-ok fn-cnt (wasm-table-min b st nx) code-cnt spans elem-ok elems names map-ok))
+         (wasm-scan-loop b nx imp-ok fn-cnt (wasm-table-min b st nx) code-cnt spans elem-ok elems nres))
         ((fx= id 9)
          (let ((c (wasm-leb b st 0 0)))
            (if (fx< (at c 0) 0) (vec -1 nil nil)
              (let ((er (wasm-elem-segs b (at c 1) (at c 0) nx 1 nil)))
-               (wasm-scan-loop b nx imp-ok fn-cnt tbl-min code-cnt spans (car er) (cdr er) names map-ok)))))
+               (wasm-scan-loop b nx imp-ok fn-cnt tbl-min code-cnt spans (car er) (cdr er) nres)))))
         ((fx= id 10)
          (let ((c (wasm-leb b st 0 0)))
            (if (fx< (at c 0) 0) (vec -1 nil nil)
              (let ((cb (wasm-code-spans b (at c 1) 0 (at c 0) nx (map))))
                (if (not (at cb 0)) (vec -1 nil nil)
-                 (wasm-scan-loop b nx imp-ok fn-cnt tbl-min (at cb 2) (at cb 1) elem-ok elems names map-ok))))))
+                 (wasm-scan-loop b nx imp-ok fn-cnt tbl-min (at cb 2) (at cb 1) elem-ok elems nres))))))
         ((fx= id 0)
          (let* ((nl (wasm-leb b st 0 0)) (p (fx+ (at nl 1) (at nl 0))))
            (cond
              ((or (fx< (at nl 0) 0) (fx> p nx)) (vec -1 nil nil))
              ((equal (sub b (at nl 1) p) "name")
-              (let ((res (wasm-name-subs b p nx)))
-                (wasm-scan-loop b nx imp-ok fn-cnt tbl-min code-cnt spans elem-ok elems (car res) (cdr res))))
-             (t (wasm-scan-loop b nx imp-ok fn-cnt tbl-min code-cnt spans elem-ok elems names map-ok)))))
-        (t (wasm-scan-loop b nx imp-ok fn-cnt tbl-min code-cnt spans elem-ok elems names map-ok))))))
+              (wasm-scan-loop b nx imp-ok fn-cnt tbl-min code-cnt spans elem-ok elems (wasm-name-subs b p nx)))
+             (t (wasm-scan-loop b nx imp-ok fn-cnt tbl-min code-cnt spans elem-ok elems nres)))))
+        (t (wasm-scan-loop b nx imp-ok fn-cnt tbl-min code-cnt spans elem-ok elems nres))))))
 
 ;; True when b begins with exact 8-byte Wasm v1 header (\0asm\x01\x00\x00\x00).
 (def- wasm-v1-header-p ((b str)) -> bool
@@ -774,7 +783,7 @@
 ;; Audit unstripped Wasm binary b: returns (vec fn-count names byte-exact-complete-attribution-bool).
 (def- wasm-audit-names ((b str)) -> (vec any)
   (if (not (wasm-v1-header-p b)) (vec -1 nil nil)
-    (wasm-scan-loop b 8 t 0 -1 -1 (map) nil nil nil nil)))
+    (wasm-scan-loop b 8 t 0 -1 -1 (map) nil nil (vec nil nil (map) -1))))
 
 ;; Strip compiler lambda/unboxed prefixes (__air_lamu_, __air_lam_, __air_u_) from symbol name.
 (def- strip-air-pfx ((nm str)) -> str
@@ -828,7 +837,7 @@
     (write-file (sh/path-join td "bare.aln") "(def xa-cli-main () -> i64 !io (if (fx>= (length (sys-argv)) 1) 0 1))\n")
     (write-file (sh/path-join td "acc.aln")
       (cat "(import os_boot_access :as ba)\n"
-           "(def xa-cli-main () -> i64 !io (if (ba/os-ba-slot-bootable (fx+ (length (sys-argv)) 1) 3 1) 0 1))\n"))
+           "(def xa-cli-main () -> i64 (len (list ba/os-ba-slot-bootable)))\n"))
     (write-file (sh/path-join td "t0.aln")
       (cat "(import os_sys :as sys)\n(import os_access :as acc)\n(import os_boot_access :as ba)\n"
            "(import os_boot_codec :as bc)\n(import os_boot_blob :as bb)\n(import os_boot_ctl :as ctl)\n(import os_init :as ini)\n"
@@ -845,20 +854,20 @@
     (write-file (sh/path-join td "t2h.aln")
       (cat "(import os_sys :as sys)\n(import os_access :as acc)\n(import os_net_host_loop :as nhl)\n(import os_fs_core :as fc)\n"
            "(import os_boot_access :as ba)\n(import os_boot_sig :as sg)\n(import os_init_pkg :as pkg)\n"
-           "(def xa-cli-main () -> i64 (if (and (fx= (sg/BPK-KIND-RELEASE) 2) (fx> (nhl/HOST-LOOP-DEFAULT-TIMEOUT-MS) 0) (not (null sg/bpk-sig-count-doc))) 0 1))\n"))
+           "(def xa-cli-main () -> i64 (if (and (fx= (sg/BPK-KIND-RELEASE) 2) (not (null nhl/make-hostrxstream)) (not (null fc/os-fs-create-space)) (not (null sg/bpk-sig-count-doc))) 0 1))\n"))
     (write-file (sh/path-join td "t2n.aln")
       (cat "(import os_sys :as sys)\n(import os_access :as acc)\n(import os_net_native_loop :as nnl)\n(import os_fs_core :as fc)\n"
            "(import os_boot_access :as ba)\n(import os_boot_sig :as sg)\n(import os_init_pkg :as pkg)\n"
-           "(def xa-cli-main () -> i64 (if (and (fx= (sg/BPK-KIND-RELEASE) 2) (not (null nnl/os-net-native-loop-boot)) (not (null sg/bpk-sig-count-doc))) 0 1))\n"))
+           "(def xa-cli-main () -> i64 (if (and (fx= (sg/BPK-KIND-RELEASE) 2) (not (null nnl/os-net-native-loop-boot)) (not (null fc/os-fs-create-space)) (not (null sg/bpk-sig-count-doc))) 0 1))\n"))
     (write-file (sh/path-join td "t2t.aln")
       (cat "(import os_sys :as sys)\n(import os_access :as acc)\n(import os_net_native_loop :as nnl)\n(import os_fs_crypto :as fcr)\n"
            "(import os_boot_sig :as sg)\n(import os_init_pkg :as pkg)\n(import os_keystore :as ks)\n(import os_keystore_tpm :as kt)\n"
-           "(def xa-cli-main () -> i64 (if (and (fx= (sg/BPK-KIND-RELEASE) 2) (not (null nnl/os-net-native-loop-boot)) (not (null kt/tpm-rt-init))) 0 1))\n"))
+           "(def xa-cli-main () -> i64 (if (and (fx= (sg/BPK-KIND-RELEASE) 2) (not (null nnl/os-net-native-loop-boot)) (not (null fcr/os-fs-crypto-log-append)) (not (null ks/ks-anchor-prepare)) (not (null kt/tpm-rt-init))) 0 1))\n"))
     (write-file (sh/path-join td "t3hw.aln")
       (cat "(import os_sys :as sys)\n(import os_access :as acc)\n(import os_net_native_loop :as nnl)\n(import os_fs_crypto :as fcr)\n"
            "(import os_ui_svc :as uis)\n(import os_ui_hw :as uih)\n(import os_boot_sig :as sg)\n"
            "(import os_init_pkg :as pkg)\n(import os_keystore :as ks)\n(import os_keystore_tpm :as kt)\n"
-           "(def xa-cli-main () -> i64 (if (and (fx= (sg/BPK-KIND-RELEASE) 2) (fx>= (uis/OS-PROFILE-DESKTOP) 0) (not (null uis/make-uioutcome))) 0 1))\n"))
+           "(def xa-cli-main () -> i64 (if (and (fx= (sg/BPK-KIND-RELEASE) 2) (not (null fcr/os-fs-crypto-log-append)) (not (null ks/ks-anchor-prepare)) (not (null uis/make-uioutcome)) (not (null uih/os-ui-hw-ks-barrier-ack))) 0 1))\n"))
     (write-file (sh/path-join td "s1.aln")
       (cat "(import stage1 :as s1)\n(import os_keystore_tpm_s1 :as ts1)\n"
            "(def xa-cli-main () -> i64 (if (and (fx= (s1/S1-EXIT-HANDOFF) 0) (not (null s1/stage1-boot)) (not (null ts1/tpm-s1-provision))) 0 1))\n"))
@@ -1016,7 +1025,9 @@
                      "tests/run_os_vboot_*" "tests/run_os_keystore*" "tests/run_os_stage1_*" "tests/run_os_init_*"
                      "bench/alien_os/bpk_*" "bench/alien_os/run_bpk_bench.aln" "bench/verify/os/OsBoot*"
                      "bench/verify/os/OsKeystoreSafety.lean" "bench/verify/os/OsInitSafety.lean"
-                     "bench/verify/os/AlienOsBootCert.lean" "tools/scripts/alien-pkg.aln"
+                     "bench/verify/os/AlienOsBootCert.lean" "bench/verify/os/run_boot_protocol_model_check.aln"
+                     "bench/verify/os/boot_protocol_model_evidence.json"
+                     "tools/scripts/alien-pkg.aln" "tools/scripts/alien_pkg_m5.aln"
                      "docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md" "docs/ALIEN-OS-BOOT-PKG-POSTV1-DESIGN.md")))
 
 ;; True when at least one path in ps is bpk-owned.

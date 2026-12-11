@@ -8,7 +8,7 @@
 ;;;   alien-pkg.aln verify --slot FILE --anchors FILE --partition-size BYTES --tier T --stage1-version V --svn-bound N
 ;;;                        [--floor SVN] [--max-epoch E] [--lineage HEX] [--recovery] [--no-trial] [--rotation]
 ;;;                        [--recovery-slots]
-;;;   alien-pkg.aln inspect FILE [--partition-size N]    AOST1, AOSU1, AOSA1, AOSI1, a slot image or a system bundle
+;;;   alien-pkg.aln inspect FILE [--partition-size N]    AOST1, AOSU1, AOSA1, AOSI1, slot/bundle, AOSPR1/AOSUPD1/AOSUF1/AOSKW1
 ;;;   alien-pkg.aln release --spec FILE --out FILE [--history FILE] [--first-release] [--history-out FILE]
 ;;;                         [--lineage HEX] [--strict-runtime]
 ;;;   alien-pkg.aln install-verify --aosa FILE --store-sig FILE --anchors FILE [--pub-sig FILE --pub-key KEY ... --pub-thr N]
@@ -63,6 +63,7 @@
 (import os_boot_policy :as bp)
 (import os_pkg_install :as pi)
 (import os_boot_ops_v2 :as ops2)
+(import alien_pkg_m5 :as m5cli)
 
 ;; ---------------------------------------------------------------------------
 ;; Arguments, files and specs
@@ -959,7 +960,7 @@
     (cond
       ((or (not (fx= (len ops) 1)) (fx< cap 1)) (usage))
       ((null raw) (fail "no such artifact, or it exceeds its cap (1 MiB, or --partition-size for a slot image)"))
-      (t (inspect-bytes raw)))))
+      (t (inspect-bytes raw cap)))))
 
 ;; The tokens of args that are neither options nor option values, in order.
 (def- operands ((args (list str)) (acc (list str))) -> (list str)
@@ -969,8 +970,8 @@
     ((s/starts-with (car args) "--") (operands (cdr args) acc))
     (t (operands (cdr args) (cons (car args) acc)))))
 
-;; Decode artifact bytes by their magic.
-(def- inspect-bytes ((b str)) -> i64 !io
+;; Decode artifact bytes by their magic within partition cap.
+(def- inspect-bytes ((b str) (cap i64)) -> i64 !io
   (let* ((m8 (if (fx>= (len b) 8) (sub b 0 8) "")) (m6 (if (fx>= (len b) 6) (sub b 0 6) "")))
       (cond
         ((equal m6 (cat "AOST1" (bc/bpk-u8 0)))
@@ -986,8 +987,11 @@
         ((equal m6 (cat "AOSI1" (bc/bpk-u8 0)))
          (let ((r (bc/bpk-aosi1-decode b))) (if (res/err-p r) (fail (res/err-err r)) (show-aosi1 (res/ok-val r)))))
         ((equal m8 "AOSSLOT1") (inspect-slot b))
-        (t (let* ((sp (bc/bpk-sysbundle-split b)) (d (if (res/ok-p sp) (bc/bpk-aosa1-decode (car (res/ok-val sp))) (res/Err "unrecognized"))))
-             (if (res/ok-p d) (show-aosa1 (res/ok-val d)) (fail "unrecognized artifact")))))))
+        (t (let ((p5 (m5cli/inspect-postv1-bytes b cap)))
+             (if (fx>= p5 0)
+                 p5
+               (let* ((sp (bc/bpk-sysbundle-split b)) (d (if (res/ok-p sp) (bc/bpk-aosa1-decode (car (res/ok-val sp))) (res/Err "unrecognized"))))
+                 (if (res/ok-p d) (show-aosa1 (res/ok-val d)) (fail "unrecognized artifact")))))))))
 
 ;; Inspect a slot image: its frame, then its release.
 (def- inspect-slot ((b str)) -> i64 !io
@@ -1232,30 +1236,7 @@
 ;; at most size + 1 bytes. The descriptor is closed on every path. Every probe runs under xa-try, so a symlink loop or
 ;; an unreadable directory is nil, never a crash (a path swapped to a FIFO between the stat and the open can still
 ;; block the open: a local denial of service only). nil otherwise.
-(def- read-capped ((path str) (cap i64)) -> (? str) (!fs-ro !fs !try)
-  (let* ((lim (if (fx> cap (bc/BPK-STR-CAP)) (bc/BPK-STR-CAP) cap))
-         (st (xa-try (lambda () (sys-stat path)))))
-    (cond
-      ((not (eq (at st 0) 'ok)) nil)
-      ((null (at st 1)) nil)
-      ((not (fx= (fxand (at (at st 1) 2) 61440) 32768)) nil)
-      ((or (fx< (at (at st 1) 0) 0) (fx> (at (at st 1) 0) lim)) nil)
-      (t (read-fd path lim)))))
-
-;; Open path read-only and read it within cap through the descriptor (size from fstat, one read of size + 1 bytes),
-;; closing the descriptor on every path; nil on any failure or size mismatch.
-(def- read-fd ((path str) (cap i64)) -> (? str) (!fs-ro !fs !try)
-  (let* ((o (xa-try (lambda () (fd-open path 0 0)))) (fd (if (eq (at o 0) 'ok) (at o 1) -1)))
-    (if (fx< fd 0)
-        nil
-      (let* ((sz (fd-size fd))
-             (rd (if (or (fx< sz 0) (fx> sz cap)) (xa-try (lambda () (error "over cap"))) (xa-try (lambda () (fd-pread fd (fx+ sz 1) 0)))))
-             (closed (fd-close fd)))
-        (cond
-          ((not (eq (at rd 0) 'ok)) nil)
-          ((not (fx= closed 0)) nil)
-          ((not (fx= (len (at rd 1)) sz)) nil)
-          (t (at rd 1)))))))
+(def- read-capped ((path str) (cap i64)) -> (? str) (!fs-ro !fs !try) (m5cli/read-capped path cap))
 
 ;; True when path exists or is a (possibly dangling) symbolic link; a probe error counts as existing (fail closed).
 (def- taken-p ((path str)) -> bool (!fs-ro !try)
@@ -1692,62 +1673,6 @@
   (and (not (null pks))
        (or (key-in-store-anchors-p (car pks) tks) (pub-overlaps-store-p (cdr pks) tks))))
 
-;; True when v is within unsigned 32-bit range [0, 4294967295].
-(def- u32-ok-p ((v i64)) -> bool (and (fx>= v 0) (fx<= v 4294967295)))
-
-;; True when v is within the 52-bit release_seq range [0, 4503599627370495].
-(def- seq52-ok-p ((v i64)) -> bool (and (fx>= v 0) (fx<= v 4503599627370495)))
-
-;; True when path p already exists (any entry type, including dangling or looping symlinks) via no-follow sys-lstat,
-;; failing closed (t) on probe errors.
-(def- path-occupied-p ((p str)) -> bool (!fs-ro !try)
-  (let ((st (xa-try (lambda () (sys-lstat p)))))
-    (or (not (eq (at st 0) 'ok)) (not (null (at st 1))))))
-
-;; Non-recursive unlink of a single regular file created by this invocation (never uses -r, never follows symlinks).
-;; Uses no-follow sys-lstat before and after removal and converts any probe/exec error to 1 so rollback always continues.
-(def- unlink-created-file ((p str)) -> i64 (!fs-ro !exec !try)
-  (let ((r (xa-try
-             (lambda ()
-               (let ((st (sys-lstat p)))
-                 (cond
-                   ((null st) 0)
-                   ((not (fx= (fxand (at st 2) 61440) 32768)) 1)
-                   ((and (fx= (at (sh/exec-cmd (list "rm" "-f" "--" p) "") 0) 0) (null (sys-lstat p))) 0)
-                   (t 1)))))))
-    (if (eq (at r 0) 'ok) (at r 1) 1)))
-
-;; Non-recursive exact-destination no-clobber link (`ln -T`: treats dst strictly as a normal file like link(2),
-;; returning EEXIST on any pre-existing file, directory, or symlink-to-directory rather than linking into a directory).
-(def- link-noclobber-p ((src str) (dst str)) -> bool !exec
-  (fx= (at (sh/exec-cmd (list "ln" "-T" "--" src dst) "") 0) 0))
-
-;; Cleanup staged temp files inside our exclusive lock directory and remove the empty lock directory (never uses -r).
-(def- cleanup-rot-lock ((lck str) (s1 str) (s2 str) (s3 str) (s4 str)) -> i64 (!fs-ro !exec !try)
-  (progn
-    (unlink-created-file s1) (unlink-created-file s2) (unlink-created-file s3) (unlink-created-file s4)
-    (at (sh/exec-cmd (list "rmdir" "--" lck) "") 0)))
-
-;; Verify every manifest AppEntry payload against its positional --entry file (exact byte size and BlobRef CID).
-(def- verify-entry-files-p ((es (list bc/AppEntry)) (paths (list str)) (csz i64)) -> bool (!fs-ro !try !fs)
-  (cond
-    ((and (null es) (null paths)) t)
-    ((or (null es) (null paths)) nil)
-    (t (let* ((e (car es)) (raw (read-capped (car paths) 67108864)))
-         (and (not (null raw)) (fx= (len raw) (bc/appentry-size e))
-              (res/ok-p (bb/bpk-blob-check raw (bc/appentry-cid e) csz))
-              (verify-entry-files-p (cdr es) (cdr paths) csz))))))
-
-;; Verify every manifest AppResource payload against its positional --resource file (exact byte size and BlobRef CID).
-(def- verify-resource-files-p ((rs (list bc/AppResource)) (paths (list str)) (csz i64)) -> bool (!fs-ro !try !fs)
-  (cond
-    ((and (null rs) (null paths)) t)
-    ((or (null rs) (null paths)) nil)
-    (t (let* ((r (car rs)) (raw (read-capped (car paths) 67108864)))
-         (and (not (null raw)) (fx= (len raw) (bc/appresource-size r))
-              (res/ok-p (bb/bpk-blob-check raw (bc/appresource-cid r) csz))
-              (verify-resource-files-p (cdr rs) (cdr paths) csz))))))
-
 ;; Verify PUBLISHER (kind=5) signatures, key distinctness, and entry/resource payloads for `install-verify`.
 (def- install-verify-pub-and-payloads ((anc bc/TrustAnchorSet) (am bc/AppManifest) (a-dig str) (spol i64)
                                         (need-pub bool) (psig-f (? str)) (pk-refs (list str)) (pthr i64)
@@ -1773,10 +1698,10 @@
                          (not (equal (res/ok-val pin-r) pkid))))
        (fail "AOSA1 PUBLISHER (kind=5) signature, distinct-key check, or pub_set_digest failed"))
       ((and (not man-only)
-            (not (verify-entry-files-p (bc/appmanifest-entries am) ent-fs csz)))
+            (not (m5cli/verify-entry-files-p (bc/appmanifest-entries am) ent-fs csz)))
        (fail "entry payload count, size, or BlobRef CID verification failed (pass --entry per entry or --manifest-only)"))
       ((and (not man-only)
-            (not (verify-resource-files-p (bc/appmanifest-resources am) res-fs csz)))
+            (not (m5cli/verify-resource-files-p (bc/appmanifest-resources am) res-fs csz)))
        (fail "resource payload count, size, or BlobRef CID verification failed (pass --resource per resource or --manifest-only)"))
       (t (progn
            (print (cat "install-verify OK scope=" (if man-only "manifest-only" "full")
@@ -1785,7 +1710,6 @@
                        " svn=" (str (bc/appmanifest-app-svn am))
                        " aosa1_dig=" (bc/bpk-hex a-dig)))
            0)))))
-
 ;; `install-verify`: P2 auth-before-parse verification of a dynamic .aosa (kind=4 STORE across full <=32-anchor AOST1,
 ;; manifest-driven kind=5 PUB, static post-v1 manifest checks, and explicit payload scope: full entries+resources or --manifest-only).
 (def- cmd-install-verify ((args (list str))) -> i64 (!io !fs !fs-ro !try !exec)
@@ -1845,39 +1769,6 @@
                                 (t (install-verify-pub-and-payloads
                                      anc am a-dig spol need-pub psig-f pk-refs pthr man-only ent-fs res-fs)))))))))))))))))
 
-;; Roll back a list of paths created by this invocation, checking each unlink's actual exit status.
-(def- rot-rollback-msg ((failed-dst str) (created (list str)) (ok-cnt i64) (fail-cnt i64)) -> str (!fs-ro !exec !try)
-  (cond
-    ((null created)
-     (if (fx= fail-cnt 0)
-         (cat "cannot publish AOSPR1 output files (ln -T failed on " failed-dst "; rolled back "
-              (str ok-cnt) " created file(s))")
-       (cat "cannot publish AOSPR1 output files (ln -T failed on " failed-dst "; INCOMPLETE rollback: removed "
-            (str ok-cnt) ", failed " (str fail-cnt) ")")))
-    ((fx= (unlink-created-file (car created)) 0)
-     (rot-rollback-msg failed-dst (cdr created) (fx+ ok-cnt 1) fail-cnt))
-    (t (rot-rollback-msg failed-dst (cdr created) ok-cnt (fx+ fail-cnt 1)))))
-
-;; Publish the 4 rotation bundle files under an exclusive kernel-atomic mkdir lock (<out>.lck), staging inside
-;; the lock directory and publishing each exact destination with no-clobber `ln -T` (EEXIST on any pre-existing
-;; file, directory, or symlink-to-directory). Returns "" on success or a step-specific diagnostic on failure after
-;; non-recursive checked rollback of ONLY destinations whose `ln -T` succeeded in this invocation and rmdir of <out>.lck.
-(def- write-rot-bundle ((lck str) (p1 str) (b1 str) (p2 str) (b2 str) (p3 str) (b3 str) (p4 str) (b4 str)) -> str (!fs !fs-ro !exec !try)
-  (if (not (fx= (at (sh/exec-cmd (list "mkdir" "--" lck) "") 0) 0))
-      "cannot publish AOSPR1 output files (exclusive lock mkdir failed)"
-    (let* ((s1 (sh/path-join lck "1")) (s2 (sh/path-join lck "2"))
-           (s3 (sh/path-join lck "3")) (s4 (sh/path-join lck "4"))
-           (staged (and (sh/write-atomic s1 b1 nil) (sh/write-atomic s2 b2 nil)
-                        (sh/write-atomic s3 b3 nil) (sh/write-atomic s4 b4 nil)))
-           (err (cond
-                  ((not staged) "cannot publish AOSPR1 output files (staging write failed)")
-                  ((not (link-noclobber-p s1 p1)) (rot-rollback-msg p1 nil 0 0))
-                  ((not (link-noclobber-p s2 p2)) (rot-rollback-msg p2 (list p1) 0 0))
-                  ((not (link-noclobber-p s3 p3)) (rot-rollback-msg p3 (list p2 p1) 0 0))
-                  ((not (link-noclobber-p s4 p4)) (rot-rollback-msg p4 (list p3 p2 p1) 0 0))
-                  (t ""))))
-      (progn (cleanup-rot-lock lck s1 s2 s3 s4) err))))
-
 ;; `rotate-pub`: emit & self-verify tri-signed AOSPR1 publisher rotation bundle (<out>.aospr1 + .{old,new,store}.sig).
 (def- cmd-rotate-pub ((args (list str))) -> i64 (!io !fs !fs-ro !try !exec)
   (let* ((aid (arg args "--app-id")) (rseq (int-tok (or (arg args "--rot-seq") "")))
@@ -1890,7 +1781,7 @@
     (cond
       (too-many (fail "more than 16 keys in --old-key, --new-key, or --store-key (checked before loading)"))
       ((or (null aid) (null out) (equal out "") (s/ends-with out "/")
-           (fx< rseq 1) (not (seq52-ok-p rseq)) (fx< dcls 1) (not (u32-ok-p dcls))
+           (fx< rseq 1) (not (m5cli/seq52-ok-p rseq)) (fx< dcls 1) (not (m5cli/u32-ok-p dcls))
            (not (fx= (len lin) 32)) (bc/bpk-zero32-p lin)
            (null ok-refs) (null nk-refs) (null sk-refs)
            (fx< othr 1) (fx> othr 8) (fx> othr (len ok-refs))
@@ -1904,7 +1795,7 @@
                    (not (and (out-free-p p1 all-in) (out-free-p p2 all-in) (out-free-p p3 all-in)
                              (out-free-p p4 all-in) (out-free-p lck all-in))))
               (fail "--out collides with an input key file"))
-             ((or (path-occupied-p p1) (path-occupied-p p2) (path-occupied-p p3) (path-occupied-p p4))
+             ((or (m5cli/path-occupied-p p1) (m5cli/path-occupied-p p2) (m5cli/path-occupied-p p3) (m5cli/path-occupied-p p4))
               (fail "one or more AOSPR1 output paths already exist (refusing to overwrite or delete pre-existing paths)"))
              (t (let* ((oks (load-keys ok-refs nil)) (nks (load-keys nk-refs nil)) (sks (load-keys sk-refs nil)))
                   (cond
@@ -1934,7 +1825,7 @@
                                                                          (fx- rseq 1) otks othr ntks nthr rw osig nsig ssig)))
                                     (cond
                                       ((res/err-p vr) (fail (cat "AOSPR1 self-verify failed: " (res/err-err vr))))
-                                      (t (let ((werr (write-rot-bundle lck p1 rw p2 osig p3 nsig p4 ssig)))
+                                      (t (let ((werr (m5cli/write-rot-bundle lck p1 rw p2 osig p3 nsig p4 ssig)))
                                            (if (not (equal werr ""))
                                                (fail werr)
                                              (progn (print (cat "rotate-pub OK app_id=" aid " rot_seq=" (str rseq)
@@ -1952,47 +1843,15 @@
          (rrec (int-tok (or (arg args "--retained-rec-svn") "0"))))
     (cond
       ((or (null ota-f) (null anc-f)
-           (fx< dcls 1) (not (u32-ok-p dcls)) (fx< tier 0) (fx> tier 31)
-           (not (u32-ok-p s1v)) (not (u32-ok-p sf)) (not (u32-ok-p rf))
-           (fx< msvn 1) (not (u32-ok-p msvn)) (not (seq52-ok-p rseq)) (not (u32-ok-p rsvn))
-           (not (u32-ok-p rscm)) (not (u32-ok-p rrec)) (not (fx= (len aosh1) 32))) (usage))
+           (fx< dcls 1) (not (m5cli/u32-ok-p dcls)) (fx< tier 0) (fx> tier 31)
+           (not (m5cli/u32-ok-p s1v)) (not (m5cli/u32-ok-p sf)) (not (m5cli/u32-ok-p rf))
+           (fx< msvn 1) (not (m5cli/u32-ok-p msvn)) (not (m5cli/seq52-ok-p rseq)) (not (m5cli/u32-ok-p rsvn))
+           (not (m5cli/u32-ok-p rscm)) (not (m5cli/u32-ok-p rrec)) (not (fx= (len aosh1) 32))) (usage))
       (t (let* ((ota-w (read-capped ota-f 67108864))
                 (anc-w (read-capped anc-f 64000)))
            (if (or (null ota-w) (null anc-w))
                (fail "cannot read --ota (<=64 MiB) or --anchors")
-             (let ((da (bc/bpk-aost1-decode anc-w)))
-               (if (res/err-p da) (fail (cat "AOST1 decode failed: " (res/err-err da)))
-                 (let* ((anc (res/ok-val da)) (pk (sg/bpk-sig-prepare anc)))
-                   (cond
-                     ((not (fx= dcls (bc/trustanchorset-device-class anc)))
-                      (fail "OTA --device-class does not match AOST1 trust anchor device_class"))
-                     ((res/err-p pk) (fail (cat "AOST1 prepare failed: " (res/err-err pk))))
-                     (t (let* ((req (ops2/make-otafetchreq t dcls tier s1v (bc/trustanchorset-trust-epoch anc)
-                                                           sf rf msvn rseq rsvn rscm aosh1 ota-w rrec))
-                               (st (ops2/ops-ota-stage-aosupd1 (res/ok-val pk) (bc/trustanchorset-thr-release anc)
-                                                               (res/ok-val pk) (bc/trustanchorset-thr-recovery anc) req)))
-                          (if (res/err-p st) (fail (res/err-err st))
-                            (let ((su (res/ok-val st)))
-                              (print (cat "ota-stage OK rel_seq=" (str (ops2/otastagedupdate-rel-seq su))
-                                          " rel_svn=" (str (ops2/otastagedupdate-rel-svn su))
-                                          " aosu1_dig=" (bc/bpk-hex (ops2/otastagedupdate-aosu1-dig su))))
-                              0))))))))))))))
-
-;; All 25 required keys of a `board-qual --spec <file>` report (zero aliased or hardcoded fields).
-(def- bq-spec-keys () -> (list str)
-  (list "board_id" "fw_ver" "s1_ver" "tpm_profile" "qual_mode"
-        "worst_case_boot_ms" "wdt_budget_ms" "hw_wdt_max_ms" "progress_to_confirm_ok"
-        "s1_peak_mem_bytes" "payload_bytes" "board_mem_bound"
-        "tpm_atomic_nv_ok" "nv_writes_per_boot" "max_boots" "unlock_install_nv_budget" "tpm_nv_endurance"
-        "all_resets_via_stage1" "secondary_cpu_reset_ok" "dma_reset_qualified"
-        "tcg_mor_locked" "s3_ph_disabled" "crb_retire_ok" "nor_readback_ok" "vb_enforced"))
-
-;; True when integer spec flag v is strictly 0 or 1.
-(def- bq-bool-ok-p ((v i64)) -> bool (or (fx= v 0) (fx= v 1)))
-
-;; Print each failing board qualification gate diagnostic to stderr.
-(def- bq-print-failures ((fs (list str))) -> i64 !io
-  (if (null fs) 0 (progn (print-err (cat "  - " (car fs))) (bq-print-failures (cdr fs)))))
+             (m5cli/run-ota-stage ota-w anc-w dcls tier s1v sf rf msvn rseq rsvn rscm aosh1 rrec)))))))
 
 ;; `board-qual`: evaluate full 25-field Section 11.1 BoardQualReport from `--spec <file>` (zero aliased/hardcoded fields).
 (def- cmd-board-qual ((args (list str))) -> i64 (!io !fs !fs-ro !try)
@@ -2001,7 +1860,7 @@
     (cond
       ((null sf) (usage))
       ((null raw) (fail "cannot read --spec within 65,536-byte cap"))
-      (t (let* ((sp (spec-of sf raw)) (bk (bad-key sp (bq-spec-keys) nil)) (ba-k (bad-arity sp)))
+      (t (let* ((sp (spec-of sf raw)) (bk (bad-key sp (m5cli/bq-spec-keys) nil)) (ba-k (bad-arity sp)))
            (cond
              ((not (equal bk "")) (fail (cat "unknown or repeated board-qual spec key: " bk)))
              ((not (equal ba-k "")) (fail (cat "bad token arity in board-qual spec key: " ba-k)))
@@ -2021,14 +1880,14 @@
                        (nor (sint sp "nor_readback_ok")) (vbe (sint sp "vb_enforced")))
                   (if (or (equal bid "") (not (bc/bpk-printable-p bid))
                           (equal fwv "") (not (bc/bpk-printable-p fwv))
-                          (fx< s1v 1) (not (u32-ok-p s1v))
+                          (fx< s1v 1) (not (m5cli/u32-ok-p s1v))
                           (equal tpf "") (not (bc/bpk-printable-p tpf)) (fx< mode 0)
-                          (fx< wcb 0) (fx< wdt 0) (fx< wmx 0) (not (bq-bool-ok-p ptc))
+                          (fx< wcb 0) (fx< wdt 0) (fx< wmx 0) (not (m5cli/bq-bool-ok-p ptc))
                           (fx< s1m 0) (fx< plb 0) (fx< bmb 0)
-                          (not (bq-bool-ok-p tan)) (fx< nwb 0) (fx< mbt 0) (fx< uib 0) (fx< nve 0)
-                          (not (bq-bool-ok-p ars)) (not (bq-bool-ok-p scr)) (not (bq-bool-ok-p drq))
-                          (not (bq-bool-ok-p mor)) (not (bq-bool-ok-p s3d)) (not (bq-bool-ok-p crb))
-                          (not (bq-bool-ok-p nor)) (not (bq-bool-ok-p vbe)))
+                          (not (m5cli/bq-bool-ok-p tan)) (fx< nwb 0) (fx< mbt 0) (fx< uib 0) (fx< nve 0)
+                          (not (m5cli/bq-bool-ok-p ars)) (not (m5cli/bq-bool-ok-p scr)) (not (m5cli/bq-bool-ok-p drq))
+                          (not (m5cli/bq-bool-ok-p mor)) (not (m5cli/bq-bool-ok-p s3d)) (not (m5cli/bq-bool-ok-p crb))
+                          (not (m5cli/bq-bool-ok-p nor)) (not (m5cli/bq-bool-ok-p vbe)))
                       (fail "missing or out-of-range field in board-qual --spec (all 25 fields required)")
                     (let* ((rep (ops2/make-boardqualreport
                                   bid fwv s1v tpf mode wcb wdt wmx (fx= ptc 1)
@@ -2040,7 +1899,7 @@
                                   " certifiable=" (if (ops2/boardqualeval-certifiable ev) "1" "0")
                                   " failures=" (str (len (ops2/boardqualeval-failures ev)))))
                       (if (ops2/boardqualeval-pass ev) 0
-                        (progn (bq-print-failures (ops2/boardqualeval-failures ev)) 1))))))))))))
+                        (progn (m5cli/bq-print-failures (ops2/boardqualeval-failures ev)) 1))))))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Main
