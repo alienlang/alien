@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 157 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 159 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4901,7 +4901,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto blocks = xa_air_fn_blocks(fn);
   const auto nb = al_len(blocks);
   const auto blkidx = xa_air_fn_blkidx(fn);
-  const auto sc = xa_word_l_unroll_scan_lm(blocks, int64_t{0}, nb, blkidx, AlMap{}, AlMap{});
+  const auto sc = xa_word_l_unroll_scan_lm(
+    blocks,
+    int64_t{0},
+    nb,
+    blkidx,
+    AlMap{},
+    al_put(AlMap{}, int64_t{0}, int64_t{1})
+  );
   const auto lm_m = al_head(sc);
   if (al_len(lm_m) == int64_t{0}) {
     return fn;
@@ -5319,7 +5326,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     AlMap{},
     AlMap{},
     AlMap{},
-    AlMap{}
+    al_put(AlMap{}, int64_t{0}, int64_t{1})
   );
   if (al_len(al_nth(int64_t{1}, sc)) == int64_t{0}) {
     return fn;
@@ -5653,7 +5660,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto blocks = xa_air_fn_blocks(fn);
   const auto nb = al_len(blocks);
   const auto blkidx = xa_air_fn_blkidx(fn);
-  const auto sc = xa_word_l_unroll_scan_lm(blocks, int64_t{0}, nb, blkidx, AlMap{}, AlMap{});
+  const auto sc = xa_word_l_unroll_scan_lm(
+    blocks,
+    int64_t{0},
+    nb,
+    blkidx,
+    AlMap{},
+    al_put(AlMap{}, int64_t{0}, int64_t{1})
+  );
   const auto r = xa_word_loop_remat_iv_loop(
     blocks,
     int64_t{0},
@@ -5941,7 +5955,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto blocks = xa_air_fn_blocks(fn);
   const auto nb = al_len(blocks);
   const auto blkidx = xa_air_fn_blkidx(fn);
-  const auto sc = xa_word_l_unroll_scan_lm(blocks, int64_t{0}, nb, blkidx, AlMap{}, AlMap{});
+  const auto sc = xa_word_l_unroll_scan_lm(
+    blocks,
+    int64_t{0},
+    nb,
+    blkidx,
+    AlMap{},
+    al_put(AlMap{}, int64_t{0}, int64_t{1})
+  );
   const auto r = xa_word_loop_pair_add_loop(
     blocks,
     int64_t{0},
@@ -6081,17 +6102,22 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Locate and extract the pure IV increment sequence `(val.bits i_p)? + (l.add ib step) + (l.fix.word ib_next)`
-/// from latch block `insts`, returning `(list other-insts iv-insts step)` or nil if `i_p`/`ib` has any other use.
+/// from latch block `insts`, returning `(list other-insts iv-insts step ban-m)` or nil if `i_p`/`ib` has any other use
+/// or `inext` is not defined by the matched `l.fix.word`.
 // local
-[[nodiscard]] AlVal xa_word_ziv_split_latch(std::vector<AlVal> insts, int64_t i, int64_t n, auto ip, auto ib, auto inext, auto rem_v, auto add_v, auto step, auto oth, auto ivs) {
+[[nodiscard]] AlVal xa_word_ziv_split_latch(std::vector<AlVal> insts, int64_t i, int64_t n, auto ip, auto ib, auto inext, auto rem_v, auto add_v, auto step, auto seen_fix, auto oth, auto ivs) {
   if (i >= n) {
-    if (al_is_int(step) && (step > int64_t{0}) && (!al_is_null(add_v)) && al_is_pair(ivs)) {
-      const auto ban = al_put(al_put(al_put(al_if(al_is_null(rem_v), [&]() { return AlMap{}; }, [&]() { return al_put(AlMap{}, rem_v, true); }), ip, true), ib, true), add_v, true);
+    if (al_truthy(seen_fix) &&
+      al_is_int(step) &&
+      (step > int64_t{0}) &&
+      (!al_is_null(add_v)) &&
+      al_is_pair(ivs)) {
+      const auto ban = al_put(al_put(al_put(al_put(al_if(al_is_null(rem_v), [&]() { return AlMap{}; }, [&]() { return al_put(AlMap{}, rem_v, true); }), ip, true), ib, true), add_v, true), inext, true);
       const auto ov = xa_air_list_to_vec(al_reverse(oth));
-      if (al_truthy(xa_word_ziv_insts_ref_p(ov, int64_t{0}, al_len(ov), al_put(ban, inext, true)))) {
+      if (al_truthy(xa_word_ziv_insts_ref_p(ov, int64_t{0}, al_len(ov), ban))) {
         return nullptr;
       } else {
-        return al_list(ov, al_reverse(ivs), step);
+        return al_list(ov, al_reverse(ivs), step, ban);
       }
     } else {
       return nullptr;
@@ -6119,6 +6145,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         dn,
         add_v,
         step,
+        seen_fix,
         oth,
         al_cons(ins, ivs)
       );
@@ -6146,13 +6173,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           rem_v,
           dn,
           st,
+          seen_fix,
           oth,
           al_cons(ins, ivs)
         );
       } else {
         return nullptr;
       }
-    } else if (al_equal(op, "l.fix.word") &&
+    } else if ((!al_truthy(seen_fix)) &&
+      al_equal(op, "l.fix.word") &&
       al_equal(dn, inext) &&
       (!al_is_null(add_v)) &&
       al_is_pair(as) &&
@@ -6170,6 +6199,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         rem_v,
         add_v,
         step,
+        true,
         oth,
         al_cons(ins, ivs)
       );
@@ -6184,6 +6214,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         rem_v,
         add_v,
         step,
+        seen_fix,
         al_cons(ins, oth),
         ivs
       );
@@ -6522,7 +6553,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto hnm = xa_air_blk_name(hblk);
   const auto hi = xa_air_blk_insts(hblk);
   const auto ht = xa_air_blk_term(hblk);
-  if (!(al_equal(al_get(in_cnt, hbid), int64_t{2}) &&
+  if (!((hbid > int64_t{0}) &&
+    al_equal(al_get(in_cnt, hbid), int64_t{2}) &&
     (al_len(hi) == int64_t{2}) &&
     (!al_is_null(ht)) &&
     al_equal(al_str(xa_air_term_op(ht)), "br") &&
@@ -6608,16 +6640,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
                 nullptr,
                 int64_t{0},
                 nullptr,
+                nullptr,
                 nullptr
               );
               const auto skip_m = al_put(al_put(AlMap{}, hbid, true), lbid, true);
-              const auto ban_m = al_put(al_put(AlMap{}, ip, true), ib, true);
               if (al_is_null(sp) ||
-                al_truthy(xa_word_ziv_other_ref_p(blocks, int64_t{0}, nb, skip_m, ban_m)) ||
+                al_truthy(xa_word_ziv_other_ref_p(blocks, int64_t{0}, nb, skip_m, al_nth(int64_t{3}, sp))) ||
                 al_truthy(xa_word_ziv_ops_ref_p(xa_air_v_op_arg2(fref), al_put(AlMap{}, ib, true))) ||
                 al_truthy(xa_word_ziv_ops_ref_p(
                   xa_word_ziv_list_set(largs, pidx, al_list(al_sym("imm-i"), int64_t{0}), nullptr),
-                  al_put(ban_m, inext, true)
+                  al_nth(int64_t{3}, sp)
                 ))) {
                 return nullptr;
               } else {
@@ -6712,7 +6744,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto nb = al_len(blocks);
   const auto blkidx = xa_air_fn_blkidx(fn);
   const auto valtbl = xa_air_fn_valtbl(fn);
-  const auto sc = xa_word_l_unroll_scan_lm(blocks, int64_t{0}, nb, blkidx, AlMap{}, AlMap{});
+  const auto sc = xa_word_l_unroll_scan_lm(
+    blocks,
+    int64_t{0},
+    nb,
+    blkidx,
+    AlMap{},
+    al_put(AlMap{}, int64_t{0}, int64_t{1})
+  );
   const auto fc = xa_word_ziv_fix_consts(blocks, int64_t{0}, nb, AlMap{});
   const auto r = xa_word_loop_zero_iv_scan(
     blocks,
@@ -6754,5 +6793,58 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else {
     return fn;
   }
+}
+
+/// Helper for `xa-word-loop-post-selftest`: parse one single-function AIR-L module, run `fn-op`, and return printed IR.
+// local
+[[nodiscard]] AlVal xa_word_loop_st_run(auto src, auto use_bce) {
+  const auto pr = xa_air_parse_str(src);
+  if (!al_truthy(al_head(pr))) {
+    return "";
+  } else {
+    const auto fn0 = al_head(xa_air_mod_funcs(al_tail(pr)));
+    const auto out = al_if(al_truthy(use_bce), [&]() { return xa_word_l_bce_sar_fn(fn0); }, [&]() { return xa_word_loop_post_opt(fn0); });
+    return xa_air_print_fn(out);
+  }
+}
+
+/// Soundness self-test for zero-IV, unroll/BCE sar folding (`in-cnt[0] = 1`, `seen-fix`, `largs` ban) and `mv-exact`
+/// tailcall-inlining propagation; wired into `xa-air-opt-selftest`.
+[[nodiscard]] AlVal xa_word_loop_post_selftest() {
+  const auto z1 = xa_word_loop_st_run(
+    "(air-module m (func f ((i val (fix)) (m i64)) -> (i64) (attrs (effects div) loop-opt)\n                  (block entry ((i val (fix)) (m i64)) (= (ib i64) (l.val.bits i)) (= (c b1) (l.lt ib (i 80))) (br c latch done))\n                  (block latch () (= (ib2 i64) (l.add ib (i 8))) (= (inext val) (l.fix.word ib2) (attr tag0 t))\n                    (= (m2 i64) (l.add m (i 1))) (jump entry inext m2))\n                  (block done () (= (c2 b1) (l.eq m (i 0))) (br c2 pre retblk))\n                  (block pre () (= (z val) (h.const (i 0)) (facts fix)) (jump entry z (i 1)))\n                  (block retblk () (ret m))))",
+    nullptr
+  );
+  const auto z2 = xa_word_loop_st_run(
+    "(air-module m (func f () -> (i64) (attrs (effects div) loop-opt)\n                  (block entry () (= (z val) (h.const (i 0)) (facts fix)) (jump hdr z (i 0)))\n                  (block hdr ((ip val (fix)) (k i64)) (= (ib i64) (l.val.bits ip)) (= (c b1) (l.lt ib (i 80))) (br c latch done))\n                  (block latch () (= (ib2 i64) (l.add ib (i 8))) (= (inext val) (l.fix.word ib2) (attr tag0 t)) (jump hdr inext ib2))\n                  (block done () (ret k))))",
+    nullptr
+  );
+  const auto z3 = xa_word_loop_st_run(
+    "(air-module m (func f () -> (i64) (attrs (effects div) loop-opt)\n                  (block entry () (= (z val) (h.const (i 0)) (facts fix)) (= (c1 val) (h.const (i 10)) (facts fix)) (jump hdr z (i 0)))\n                  (block hdr ((ip val (fix)) (k i64)) (= (ib i64) (l.val.bits ip)) (= (c b1) (l.lt ib (i 80))) (br c latch done))\n                  (block latch () (= (ib2 i64) (l.add ib (i 8))) (jump hdr c1 ib2))\n                  (block done () (ret k))))",
+    nullptr
+  );
+  const auto zp = xa_word_loop_st_run(
+    "(air-module m (func f () -> (i64) (attrs (effects div) loop-opt)\n                  (block entry () (= (z val) (h.const (i 0)) (facts fix)) (jump hdr z (i 1)))\n                  (block hdr ((ip val (fix)) (acc i64)) (= (ib i64) (l.val.bits ip)) (= (c b1) (l.lt ib (i 80))) (br c latch done))\n                  (block latch () (= (ib2 i64) (l.add ib (i 8))) (= (inext val) (l.fix.word ib2) (attr tag0 t))\n                    (= (acc2 i64) (l.add acc (i 13))) (jump hdr inext acc2))\n                  (block done () (ret acc))))",
+    nullptr
+  );
+  const auto u1 = xa_word_loop_st_run(
+    "(air-module m (func f ((lim i64) (x i64)) -> (i64) (attrs (effects div) loop-opt)\n                  (block entry ((lim i64) (x i64)) (= (lv i64) (l.sub lim (i 16))) (= (c b1) (l.lt x lv)) (br c body done))\n                  (block body () (= (i0 i64) (l.sar x (i 3))) (= (x16 i64) (l.add x (i 16))) (= (i1 i64) (l.sar x16 (i 3)))\n                    (= (d i64) (l.sub i1 i0)) (= (g b1) (l.lt lv lim)) (br g (entry lim d) (done2 d)))\n                  (block done () (ret (i 0))) (block done2 ((r i64)) (ret r))))",
+    nullptr
+  );
+  const auto b1 = xa_word_loop_st_run(
+    "(air-module m (func f ((lim i64) (x i64)) -> (i64) (attrs (effects div) loop-opt)\n                  (block entry ((lim i64) (x i64)) (= (c b1) (l.lt x lim)) (br c body done))\n                  (block body () (= (i0 i64) (l.sar x (i 3))) (= (x16 i64) (l.add x (i 16))) (= (i1 i64) (l.sar x16 (i 3)))\n                    (= (d i64) (l.sub i1 i0)) (jump entry lim d))\n                  (block done () (= (lc i64) (l.add lim (i 16))) (= (g b1) (l.gt lc lim)) (br g (entry lim x) retblk))\n                  (block retblk () (ret x))))",
+    true
+  );
+  const auto mp = xa_air_parse_str("(air-module m\n                  (func g ((x val)) -> (val val) (attrs noinline (effects div))\n                    (block entry ((x val)) (= (c val) (h.const (i 1))) (ret x c)))\n                  (func mid ((x val)) -> (val val) (attrs (effects div))\n                    (block entry ((x val)) (= (k b1) (h.null? x)) (br k fast slow))\n                    (block fast () (= (c val) (h.const (i 2))) (ret x c))\n                    (block slow () (tailcall (sym g) x)))\n                  (func top ((x val)) -> (val) (attrs (effects div))\n                    (block entry ((x val)) (= ((a val) (b val)) (call (sym mid) x) (attr mv-exact t)) (ret b))))");
+  const auto mo = al_if(al_truthy(al_head(mp)), [&]() { return xa_air_opt_h_mod(al_tail(mp)); }, [&]() { return al_cons(nullptr, nullptr); });
+  const auto mt = al_if(al_truthy(al_head(mo)), [&]() { return xa_air_print_fn(al_nth(int64_t{2}, xa_air_mod_funcs(al_tail(mo)))); }, [&]() { return ""; });
+  return ((al_string_find(z1, "(l.lt ib (i 80))", int64_t{0}) >= int64_t{0}) &&
+    (al_string_find(z2, "(l.lt ib (i 80))", int64_t{0}) >= int64_t{0}) &&
+    (al_string_find(z3, "(l.lt ib (i 80))", int64_t{0}) >= int64_t{0}) &&
+    (al_string_find(zp, "(l.lt ib (i 0))", int64_t{0}) >= int64_t{0}) &&
+    (al_string_find(u1, "(l.sar x16 (i 3))", int64_t{0}) >= int64_t{0}) &&
+    (al_string_find(b1, "(l.sar x16 (i 3))", int64_t{0}) >= int64_t{0}) &&
+    (al_string_find(mt, "(call (sym g)", int64_t{0}) >= int64_t{0}) &&
+    (al_string_find(mt, "(attr mv-exact t)", int64_t{0}) >= int64_t{0}));
 }
 
