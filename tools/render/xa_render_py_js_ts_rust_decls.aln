@@ -1062,8 +1062,9 @@
                  (if (null tbl) "    pass\n" (xar-impl-py-binds tbl nil)) "\n" fwd)))
             ((equal lang "js")
              (let ((bodies (xar-render-impl-bodies renamed env stbl lang nil)))
-               (cat bodies "/** " note cnote (if (null tvars) "" (cat " @template " (string-join tvars ", ")))
-                 " @type {" tname "<" tystr ">} */\n"
+               (cat bodies "/** " note (xar-sanitize-comment cnote t)
+                 (if (null tvars) "" (cat " @template " (string-join tvars ", ")))
+                 " @type {" tname "<" (xar-sanitize-comment tystr t) ">} */\n"
                  "const " label " = Object.freeze({" (if (null tbl) "" (cat " " (xar-impl-obj-entries tbl nil) " ")) "});\n\n" fwd)))
             ((and (equal lang "ts") (not (null tvars)))
              (let ((bodies (xar-render-impl-bodies renamed env stbl lang nil))
@@ -1806,20 +1807,26 @@
         (cat hoisted body))
       body)))
 
-;; Map an Alien FFI boundary type name to its Rust C-ABI type string.
-(def xar-ffi-rust-ty ((tname str)) -> str
+;; Map an Alien FFI boundary type name to its sanitized Rust C-ABI type string.
+(def xar-ffi-rust-ty ((tname str) kw) -> str
   (cond
     ((or (equal tname "i64") (equal tname "int")) "i64")
     ((equal tname "u64") "u64")
     ((equal tname "i32") "i32")
     ((equal tname "u32") "u32")
+    ((equal tname "i16") "i16")
+    ((equal tname "u16") "u16")
+    ((equal tname "i8") "i8")
+    ((equal tname "u8") "u8")
+    ((equal tname "isize") "isize")
+    ((equal tname "usize") "usize")
     ((equal tname "f64") "f64")
     ((equal tname "f32") "f32")
     ((equal tname "bool") "bool")
     ((equal tname "c-ptr") "*mut core::ffi::c_void")
     ((equal tname "c-str") "*const core::ffi::c_char")
     ((equal tname "void") "()")
-    (t tname)))
+    (t (xar-pascal-ident tname kw))))
 
 ;; Format typed FFI parameter list `((p1 t1) ...)` for Rust signatures or comment declarations.
 (def xar-ffi-fmt-params-loop (ps lang kw acc)
@@ -1831,9 +1838,9 @@
                  (xar-sanitize-ident (str p) lang kw)))
            (pty (if (and (pairp p) (pairp (cdr p))) (cadr p) nil))
            (ts (cond
-                 ((xar-ffi-cfn-ty-p pty) (xar-ffi-cfn-text pty lang))
+                 ((xar-ffi-cfn-ty-p pty) (xar-ffi-cfn-text pty lang kw))
                  ((null pty) "i64")
-                 ((equal lang "rust") (xar-ffi-rust-ty (string-downcase (str pty))))
+                 ((equal lang "rust") (xar-ffi-rust-ty (string-downcase (str pty)) kw))
                  (t (string-downcase (str pty))))))
       (xar-ffi-fmt-params-loop (cdr ps) lang kw (cons (cat pn ": " ts) acc)))))
 
@@ -1843,25 +1850,25 @@
        (pairp (cdr ty)) (pairp (cddr ty)) (pairp (cdr (cddr ty)))))
 
 ;; Collect the member type spellings of a `c-fn` parameter list (Rust C-ABI types for `rust`, Alien names otherwise).
-(def xar-ffi-cfn-member-tys (ps lang acc)
+(def xar-ffi-cfn-member-tys (ps lang kw acc)
   (if (not (pairp ps))
     (reverse acc)
     (let* ((p (car ps))
            (t0 (if (and (pairp p) (pairp (cdr p))) (string-downcase (str (cadr p))) "i64")))
-      (xar-ffi-cfn-member-tys (cdr ps) lang (cons (if (equal lang "rust") (xar-ffi-rust-ty t0) t0) acc)))))
+      (xar-ffi-cfn-member-tys (cdr ps) lang kw (cons (if (equal lang "rust") (xar-ffi-rust-ty t0 kw) t0) acc)))))
 
 ;; Render a `c-fn` callback type: a Rust `extern "C" fn(..) -> R` pointer type, or `c-fn(..) -> R` text in comments.
-(def xar-ffi-cfn-text (ty (lang str)) -> str
+(def xar-ffi-cfn-text (ty (lang str) kw) -> str
   (let* ((ps (cadr ty))
          (rty (string-downcase (str (nth 3 ty))))
-         (mts (string-join (xar-ffi-cfn-member-tys ps lang nil) ", ")))
+         (mts (string-join (xar-ffi-cfn-member-tys ps lang kw nil) ", ")))
     (if (equal lang "rust")
-      (cat "extern \"C\" fn(" mts ")" (if (equal rty "void") "" (cat " -> " (xar-ffi-rust-ty rty))))
+      (cat "extern \"C\" fn(" mts ")" (if (equal rty "void") "" (cat " -> " (xar-ffi-rust-ty rty kw))))
       (cat "c-fn(" mts ") -> " rty))))
 
 ;; Render-side canonical callback signature text `t1,t2->ret` for an `ffi-callback` parameter list and return type.
 (def xar-ffi-cb-sig-text (ps rty) -> str
-  (cat (string-join (xar-ffi-cfn-member-tys ps "alien" nil) ",") "->" (string-downcase (str rty))))
+  (cat (string-join (xar-ffi-cfn-member-tys ps "alien" (map) nil) ",") "->" (string-downcase (str rty))))
 
 ;; Rewrite executable callbacks for target-language emitters, keeping syntax and data positions intact.
 (def xar-ffi-cb-norm-expr (e)
@@ -1960,7 +1967,11 @@
     ((pairp tail) (string-downcase (str (car tail))))
     (t "void")))
 
-;; Render `(extern-c alien-name "c_sym" ((p t) ...) -> ret)` across Py, JS, TS, Rust, Go, and Erlang.
+;; Sanitize one single-line FFI comment payload using C++20 rules (trailing `\` splice + trigraphs + bidi) when `lang` is `"cpp"`.
+(def- xar-ffi-san-line ((s str) (lang str)) -> str
+  (if (equal lang "cpp") (xar-cpp-sanitize-comment s nil) (xar-sanitize-comment s nil)))
+
+;; Render `(extern-c alien-name "c_sym" ((p t) ...) -> ret)` across Py, JS, TS, Rust, Go, C++20, Swift, Kotlin, and Erlang.
 (def xar-render-extern-c (f env lang) -> str
   (let* ((kw (xar-env-kw env))
          (aname (if (pairp (cdr f)) (str (cadr f)) "extern_fn"))
@@ -1969,21 +1980,18 @@
          (rtail (if (fx>= (xar-proper-list-len f) 5) (cdr (cddr (cdr f))) nil))
          (rname (xar-ffi-ret-name rtail))
          (san (xar-sanitize-ident aname lang kw))
-         (pstr (xar-ffi-fmt-params-loop ps lang kw nil))
-         (csan (xar-sanitize-comment csym nil)))
-    (cond
-      ((equal lang "rust")
-       (let* ((ret-s (if (equal rname "void") "" (cat " -> " (xar-ffi-rust-ty rname))))
-              (lnk (if (equal san csym) "" (cat "    #[link_name = " (xar-escape-str csym) "]\n"))))
-         (cat "// !caps: !ffi\nextern \"C\" {\n" lnk "    pub fn " san "(" pstr ")" ret-s ";\n}\n\n")))
-      ((equal lang "py")
-       (cat "# !caps: !ffi\n# extern-c: " (xar-sanitize-comment aname nil) " -> \"" csan "\"(" pstr ") -> " rname "\n\n"))
-      ((equal lang "erl")
-       (cat "% !caps: !ffi\n% extern-c: " (xar-sanitize-comment aname nil) " -> \"" csan "\"(" pstr ") -> " rname "\n\n"))
-      (t
-       (cat "// !caps: !ffi\n// extern-c: " (xar-sanitize-comment aname nil) " -> \"" csan "\"(" pstr ") -> " rname "\n\n")))))
+         (pstr (xar-ffi-fmt-params-loop ps lang kw nil)))
+    (if (equal lang "rust")
+      (let* ((ret-s (if (equal rname "void") "" (cat " -> " (xar-ffi-rust-ty rname kw))))
+             (lnk (if (equal san csym) "" (cat "    #[link_name = " (xar-escape-str csym) "]\n"))))
+        (cat "// !caps: !ffi\nextern \"C\" {\n" lnk "    pub fn " san "(" pstr ")" ret-s ";\n}\n\n"))
+      (let ((body (xar-ffi-san-line (cat aname " -> \"" csym "\"(" pstr ") -> " rname) lang)))
+        (cond
+          ((equal lang "py") (cat "# !caps: !ffi\n# extern-c: " body "\n\n"))
+          ((equal lang "erl") (cat "% !caps: !ffi\n% extern-c: " body "\n\n"))
+          (t (cat "// !caps: !ffi\n// extern-c: " body "\n\n")))))))
 
-;; Render `(export-c "c_sym" alien-fn ((p t) ...) -> ret)` across Py, JS, TS, Rust, Go, and Erlang.
+;; Render `(export-c "c_sym" alien-fn ((p t) ...) -> ret)` across Py, JS, TS, Rust, Go, C++20, Swift, Kotlin, and Erlang.
 (def xar-render-export-c (f env lang) -> str
   (let* ((kw (xar-env-kw env))
          (csym (if (pairp (cdr f)) (str (cadr f)) "export_fn"))
@@ -1991,23 +1999,21 @@
          (ps (if (fx>= (xar-proper-list-len f) 4) (nth 3 f) nil))
          (rtail (if (fx>= (xar-proper-list-len f) 5) (cdr (cddr (cdr f))) nil))
          (rname (xar-ffi-ret-name rtail))
-         (pstr (xar-ffi-fmt-params-loop ps lang kw nil))
-         (csan (xar-sanitize-comment csym nil))
-         (asan (xar-sanitize-comment afn nil)))
-    (cond
-      ((equal lang "rust")
-       (let* ((fn-san (xar-sanitize-ident afn "rust" kw))
-              (args-s (xar-ffi-arg-names-loop ps "rust" kw nil))
-              (is-void (equal rname "void"))
-              (ret-s (if is-void "" (cat " -> " (xar-ffi-rust-ty rname))))
-              (call-s (cat fn-san "(" args-s ")" (if is-void ";" ""))))
-         (cat "#[no_mangle]\npub extern \"C\" fn " csym "(" pstr ")" ret-s " {\n    " call-s "\n}\n\n")))
-      ((equal lang "py")
-       (cat "# export-c: \"" csan "\" -> " asan "(" pstr ") -> " rname "\n\n"))
-      ((equal lang "erl")
-       (cat "% export-c: \"" csan "\" -> " asan "(" pstr ") -> " rname "\n\n"))
-      (t
-       (cat "// export-c: \"" csan "\" -> " asan "(" pstr ") -> " rname "\n\n")))))
+         (pstr (xar-ffi-fmt-params-loop ps lang kw nil)))
+    (if (equal lang "rust")
+      (let* ((c-san (xar-sanitize-ident csym "rust" kw))
+             (attr (if (equal c-san csym) "#[no_mangle]\n" (cat "#[export_name = " (xar-escape-str csym) "]\n")))
+             (fn-san (xar-sanitize-ident afn "rust" kw))
+             (args-s (xar-ffi-arg-names-loop ps "rust" kw nil))
+             (is-void (equal rname "void"))
+             (ret-s (if is-void "" (cat " -> " (xar-ffi-rust-ty rname kw))))
+             (call-s (cat fn-san "(" args-s ")" (if is-void ";" ""))))
+        (cat attr "pub extern \"C\" fn " c-san "(" pstr ")" ret-s " {\n    " call-s "\n}\n\n"))
+      (let ((body (xar-ffi-san-line (cat "\"" csym "\" -> " afn "(" pstr ") -> " rname) lang)))
+        (cond
+          ((equal lang "py") (cat "# export-c: " body "\n\n"))
+          ((equal lang "erl") (cat "% export-c: " body "\n\n"))
+          (t (cat "// export-c: " body "\n\n")))))))
 
 ;; Return true when a top-level or module form renders as a declaration item rather than a bare statement.
 (def xar-top-decl-form-p (f)
