@@ -110,6 +110,12 @@ export declare class AlienMediaWasm {
   ): Uint8Array;
   probe(data: Uint8Array): MediaProbe;
   decodeRegion(data: Uint8Array, rx: number, ry: number, rw: number, rh: number): DecodedImage;
+  decodeThumbnail(
+    data: Uint8Array,
+    maxW: number,
+    maxH: number,
+    options?: { autoOrient?: boolean },
+  ): DecodedImage;
   extractMeta(data: Uint8Array): MediaMeta;
   dispose(): void;
 }

@@ -3,7 +3,8 @@
 
 (module media_tile_geom
   (export roi-valid? roi-admit? roi-pixel-offset-ok?
-          strip-height-for tile-png-work-mem-ok? tile-jpeg-work-mem-ok?)
+          strip-height-for tile-png-work-mem-ok? tile-jpeg-work-mem-ok?
+          tile-vp8-mb-end tile-vp8-work-ok? tile-vp8l-work-ok?)
 
   ;; True iff ROI [rx, rx+rw) x [ry, ry+rh) is non-empty and contained within [0, iw) x [0, ih) (dims <= 32768).
   (def roi-valid? ((iw i64) (ih i64) (rx i64) (ry i64) (rw i64) (rh i64)) -> bool
@@ -49,4 +50,31 @@
     (and (fx>= iw 1) (fx<= iw 32768)
          (fx>= max-v 1) (fx<= max-v 4)
          (fx>= mwb 0) (fx<= mwb 67108864)
-         (fx<= (fx+ (fx* (fx+ iw 32) (fx* 12 (fx+ (fx* 8 max-v) 4))) 393216) mwb))))
+         (fx<= (fx+ (fx* (fx+ iw 32) (fx* 12 (fx+ (fx* 8 max-v) 4))) 393216) mwb)))
+
+  ;; Exact exclusive VP8 macroblock row frontier covering luma 6-tap and fancy 4:2:0 chroma halo for ROI ending at y1.
+  (def tile-vp8-mb-end ((h i64) (y1 i64)) -> i64
+    (let ((mb-h (fx/ (fx+ h 15) 16))
+          (need (fx/ (fx+ y1 22) 16)))
+      (if (fx< need mb-h) need mb-h)))
+
+  ;; True iff VP8 bounded-prefix working memory (388 B/MB + 408 B/col row state + 64 KiB fixed) fits in mwb.
+  (def tile-vp8-work-ok? ((mb-w i64) (mb-end i64) (mwb i64)) -> bool
+    (and (fx>= mb-w 1) (fx<= mb-w 1024)
+         (fx>= mb-end 1) (fx<= mb-end 1024)
+         (fx>= mwb 65536) (fx<= mwb 67108864)
+         (let ((per-col (fx+ (fx* mb-end 388) 408)))
+           (fx<= mb-w (fx/ (fx- mwb 65536) per-col)))))
+
+  ;; True iff VP8L bounded-region working memory (4 or 8 B/px + 12 B/subimage-px + 640 KiB table/cache reserve) fits in mwb.
+  (def tile-vp8l-work-ok? ((w i64) (h i64) (may-unbundle bool) (mwb i64)) -> bool
+    (and (fx>= w 1) (fx<= w 16384)
+         (fx>= h 1) (fx<= h 16384)
+         (fx>= mwb 655360) (fx<= mwb 67108864)
+         (let* ((sub-w (fx/ (fx+ w 3) 4))
+                (sub-h (fx/ (fx+ h 3) 4))
+                (sub-bytes (fx* 12 (fx* sub-w sub-h)))
+                (fixed (fx+ sub-bytes 655360))
+                (bpp (if may-unbundle 8 4)))
+           (and (fx<= fixed mwb)
+                (fx<= w (fx/ (fx/ (fx- mwb fixed) bpp) h)))))))

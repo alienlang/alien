@@ -1,0 +1,73 @@
+;;; lib/jpeg_thumb_geom.aln -- Pure scalar JPEG scaled-IDCT thumbnail geometry and progressive peak admission (P20..P21).
+;;; Lean-extractable (--caps none --strict-types): i64 and bool only, zero imports, shared by jpeg and media_tile.
+
+(module jpeg_thumb_geom
+  (export jpeg-scale-ok? jpeg-scaled-dim
+          jpeg-thumb-fit-w jpeg-thumb-fit-h jpeg-thumb-fit-dims
+          jpeg-choose-scale tile-jpeg-scratch-bytes tile-prog-work-ok?)
+
+  ;; True iff scale is a valid IJG reduced-IDCT divisor in {1, 2, 4, 8}.
+  (def jpeg-scale-ok? ((scale i64)) -> bool
+    (or (fx= scale 1) (fx= scale 2) (fx= scale 4) (fx= scale 8)))
+
+  ;; Scaled JPEG output dimension ceil(dim / scale) for 1 <= dim <= 65535 and scale in {1, 2, 4, 8}.
+  (def jpeg-scaled-dim ((dim i64) (scale i64)) -> i64
+    (if (or (fx< dim 1) (not (jpeg-scale-ok? scale)))
+      0
+      (fx/ (fx+ dim (fx- scale 1)) scale)))
+
+  ;; Target thumbnail width in displayed coordinates: integer aspect-preserving, no-upscale, clamped >= 1.
+  (def jpeg-thumb-fit-w ((disp-w i64) (disp-h i64) (max-w i64) (max-h i64)) -> i64
+    (cond
+      ((or (fx< disp-w 1) (fx< disp-h 1) (fx< max-w 1) (fx< max-h 1)) 1)
+      ((and (fx<= disp-w max-w) (fx<= disp-h max-h)) disp-w)
+      ((fx>= (fx* disp-w max-h) (fx* max-w disp-h)) max-w)
+      (t (let ((w0 (fx/ (fx* disp-w max-h) disp-h)))
+           (if (fx< w0 1) 1 w0)))))
+
+  ;; Target thumbnail height in displayed coordinates: integer aspect-preserving, no-upscale, clamped >= 1.
+  (def jpeg-thumb-fit-h ((disp-w i64) (disp-h i64) (max-w i64) (max-h i64)) -> i64
+    (cond
+      ((or (fx< disp-w 1) (fx< disp-h 1) (fx< max-w 1) (fx< max-h 1)) 1)
+      ((and (fx<= disp-w max-w) (fx<= disp-h max-h)) disp-h)
+      ((fx>= (fx* disp-w max-h) (fx* max-w disp-h))
+       (let ((h0 (fx/ (fx* disp-h max-w) disp-w)))
+         (if (fx< h0 1) 1 h0)))
+      (t max-h)))
+
+  ;; Target thumbnail (tw th) list in displayed coordinates (aspect-preserving, no-upscale, >= 1).
+  (def jpeg-thumb-fit-dims ((disp-w i64) (disp-h i64) (max-w i64) (max-h i64)) -> (list i64)
+    (list (jpeg-thumb-fit-w disp-w disp-h max-w max-h)
+          (jpeg-thumb-fit-h disp-w disp-h max-w max-h)))
+
+  ;; Selects the largest IDCT scale in {8, 4, 2, 1} whose scaled displayed dims still cover target (tw, th).
+  (def jpeg-choose-scale ((stored-w i64) (stored-h i64) (orient i64) (auto-orient bool)
+                          (max-w i64) (max-h i64)) -> i64
+    (if (or (fx<= stored-w 0) (fx<= stored-h 0) (fx<= max-w 0) (fx<= max-h 0)
+            (fx> stored-w 65535) (fx> stored-h 65535) (fx> max-w 65535) (fx> max-h 65535))
+      1
+      (let* ((swap (and auto-orient (fx>= orient 5) (fx<= orient 8)))
+             (dw (if swap stored-h stored-w))
+             (dh (if swap stored-w stored-h))
+             (tw (jpeg-thumb-fit-w dw dh max-w max-h))
+             (th (jpeg-thumb-fit-h dw dh max-w max-h)))
+        (cond
+          ((and (fx>= (jpeg-scaled-dim dw 8) tw) (fx>= (jpeg-scaled-dim dh 8) th)) 8)
+          ((and (fx>= (jpeg-scaled-dim dw 4) tw) (fx>= (jpeg-scaled-dim dh 4) th)) 4)
+          ((and (fx>= (jpeg-scaled-dim dw 2) tw) (fx>= (jpeg-scaled-dim dh 2) th)) 2)
+          (t 1)))))
+
+  ;; Audited JPEG single-MCU-row streaming scratch in bytes (3 i32 planes across 8*max-v+4 rows + 384 KiB tables).
+  (def tile-jpeg-scratch-bytes ((iw i64) (max-v i64)) -> i64
+    (fx+ (fx* (fx+ iw 32) (fx* 12 (fx+ (fx* 8 max-v) 4))) 393216))
+
+  ;; True iff progressive JPEG SOF2 peak RAM (132 B/block coefs + DC staging + 16 B/plane + 1-MCU-row scratch) fits in mwb.
+  (def tile-prog-work-ok? ((iw i64) (max-v i64) (total-blocks i64) (nf i64) (mwb i64)) -> bool
+    (and (fx>= iw 1) (fx<= iw 65535)
+         (fx>= max-v 1) (fx<= max-v 4)
+         (fx>= total-blocks 1) (fx<= total-blocks 16777212)
+         (or (fx= nf 1) (fx= nf 3) (fx= nf 4))
+         (fx>= mwb 0) (fx<= mwb 1073741824)
+         (let ((base (fx+ (tile-jpeg-scratch-bytes iw max-v) (fx* 16 nf))))
+           (and (fx<= base mwb)
+                (fx<= total-blocks (fx/ (fx- mwb base) 132)))))))

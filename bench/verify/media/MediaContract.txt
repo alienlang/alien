@@ -856,3 +856,85 @@ theorem p19_tile_work_mem_caps (iw sbpp scnt mv mwb : Int)
       2 * (iw * sbpp + 1) + scnt * 64 + 262144 ≤ mwb) ∧
     (media_tile_geom_tile_jpeg_work_mem_ok_p_typed iw mv mwb = true →
       (iw + 32) * 12 * (8 * mv + 4) + 393216 ≤ mwb)
+
+theorem p20_scale_valid (s : Int)
+    (hs0 : -1152921504606846976 ≤ s) (hs1 : s < 1152921504606846976) :
+    jpeg_thumb_geom_jpeg_scale_ok_p_typed s = true →
+      s = 1 ∨ s = 2 ∨ s = 4 ∨ s = 8
+
+theorem p20_scaled_dim_bounds (dim s : Int)
+    (hd0 : 1 ≤ dim) (hd1 : dim ≤ 65535)
+    (hs0 : -1152921504606846976 ≤ s) (hs1 : s < 1152921504606846976)
+    (hok : jpeg_thumb_geom_jpeg_scale_ok_p_typed s = true) :
+    jpeg_thumb_geom_jpeg_scaled_dim (AVal.int dim) (AVal.int s) = AVal.int ((dim + (s - 1)) / s) ∧
+      1 ≤ (dim + (s - 1)) / s ∧ (dim + (s - 1)) / s ≤ dim ∧
+      (s = 1 → (dim + (s - 1)) / s = dim)
+
+theorem p20_thumb_fit_bounds (dw dh mw mh : Int)
+    (hdw0 : 1 ≤ dw) (hdw1 : dw ≤ 65535)
+    (hdh0 : 1 ≤ dh) (hdh1 : dh ≤ 65535)
+    (hmw0 : 1 ≤ mw) (hmw1 : mw ≤ 65535)
+    (hmh0 : 1 ≤ mh) (hmh1 : mh ≤ 65535) :
+    let tw := jpeg_thumb_geom_jpeg_thumb_fit_w_typed dw dh mw mh
+    let th := jpeg_thumb_geom_jpeg_thumb_fit_h_typed dw dh mw mh
+    1 ≤ tw ∧ tw ≤ dw ∧ tw ≤ mw ∧ 1 ≤ th ∧ th ≤ dh ∧ th ≤ mh
+
+theorem p20_choose_scale_covers_target (sw sh ori mw mh : Int) (auto_ori : Bool)
+    (hsw0 : 1 ≤ sw) (hsw1 : sw ≤ 65535)
+    (hsh0 : 1 ≤ sh) (hsh1 : sh ≤ 65535)
+    (ho0 : 0 ≤ ori) (ho1 : ori ≤ 8)
+    (hmw0 : 1 ≤ mw) (hmw1 : mw ≤ 65535)
+    (hmh0 : 1 ≤ mh) (hmh1 : mh ≤ 65535) :
+    let swap := auto_ori && decide (5 ≤ ori) && decide (ori ≤ 8)
+    let dw := if swap then sh else sw
+    let dh := if swap then sw else sh
+    let tw := jpeg_thumb_geom_jpeg_thumb_fit_w_typed dw dh mw mh
+    let th := jpeg_thumb_geom_jpeg_thumb_fit_h_typed dw dh mw mh
+    let ao : AVal := if auto_ori then aTrue else AVal.nil
+    ∃ s : Int,
+      jpeg_thumb_geom_jpeg_choose_scale (AVal.int sw) (AVal.int sh) (AVal.int ori) ao (AVal.int mw) (AVal.int mh) = AVal.int s ∧
+      jpeg_thumb_geom_jpeg_scale_ok_p_typed s = true ∧
+      (dw + (s - 1)) / s ≥ tw ∧ (dh + (s - 1)) / s ≥ th
+
+theorem p20_choose_scale_nonpos_fallback (sw sh ori mw mh : Int) (auto_ori : Bool)
+    (hsw0 : -1152921504606846976 ≤ sw) (hsw1 : sw < 1152921504606846976)
+    (hsh0 : -1152921504606846976 ≤ sh) (hsh1 : sh < 1152921504606846976)
+    (ho0 : -1152921504606846976 ≤ ori) (ho1 : ori < 1152921504606846976)
+    (hmw0 : -1152921504606846976 ≤ mw) (hmw1 : mw < 1152921504606846976)
+    (hmh0 : -1152921504606846976 ≤ mh) (hmh1 : mh < 1152921504606846976)
+    (hbad : mw ≤ 0 ∨ mh ≤ 0) :
+    let ao : AVal := if auto_ori then aTrue else AVal.nil
+    jpeg_thumb_geom_jpeg_choose_scale (AVal.int sw) (AVal.int sh) (AVal.int ori) ao (AVal.int mw) (AVal.int mh) = AVal.int 1
+
+theorem p21_prog_work_ok_exact (iw mv tblks nf mwb : Int)
+    (hiw0 : -1152921504606846976 ≤ iw) (hiw1 : iw < 1152921504606846976)
+    (hmv0 : -1152921504606846976 ≤ mv) (hmv1 : mv < 1152921504606846976)
+    (htb0 : -1152921504606846976 ≤ tblks) (htb1 : tblks < 1152921504606846976)
+    (hnf0 : -1152921504606846976 ≤ nf) (hnf1 : nf < 1152921504606846976)
+    (hmw0 : -1152921504606846976 ≤ mwb) (hmw1 : mwb < 1152921504606846976) :
+    jpeg_thumb_geom_tile_prog_work_ok_p_typed iw mv tblks nf mwb = true →
+      ((iw + 32) * (12 * (8 * mv + 4)) + 393216) + 16 * nf + 132 * tblks ≤ mwb
+
+theorem p21_vp8_mb_end_covers_luma_and_chroma_halo (h y0 y1 y : Int)
+    (hh0 : 1 ≤ h) (hh1 : h ≤ 16383)
+    (hy0 : 0 ≤ y0) (hylt : y0 < y1) (hy1 : y1 ≤ h)
+    (hy_lo : y0 ≤ y) (hy_hi : y < y1) :
+    let mb_end := media_tile_geom_tile_vp8_mb_end_typed h y1
+    1 ≤ mb_end ∧ mb_end ≤ (h + 15) / 16 ∧
+      (if y + 3 < h - 1 then y + 3 else h - 1) < mb_end * 16 ∧
+      (if (y + 1) / 2 + 3 < (h + 1) / 2 - 1 then (y + 1) / 2 + 3 else (h + 1) / 2 - 1) < mb_end * 8
+
+theorem p21_vp8_work_ok_exact (mb_w mb_end mwb : Int)
+    (hw0 : -1152921504606846976 ≤ mb_w) (hw1 : mb_w < 1152921504606846976)
+    (he0 : -1152921504606846976 ≤ mb_end) (he1 : mb_end < 1152921504606846976)
+    (hm0 : -1152921504606846976 ≤ mwb) (hm1 : mwb < 1152921504606846976) :
+    media_tile_geom_tile_vp8_work_ok_p (AVal.int mb_w) (AVal.int mb_end) (AVal.int mwb) = aTrue →
+      mb_w * (mb_end * 388 + 408) + 65536 ≤ mwb
+
+theorem p21_vp8l_work_ok_exact (w h mwb : Int) (may_unbundle : Bool)
+    (hw0 : -1152921504606846976 ≤ w) (hw1 : w < 1152921504606846976)
+    (hh0 : -1152921504606846976 ≤ h) (hh1 : h < 1152921504606846976)
+    (hm0 : -1152921504606846976 ≤ mwb) (hm1 : mwb < 1152921504606846976) :
+    let mu : AVal := if may_unbundle then aTrue else AVal.nil
+    media_tile_geom_tile_vp8l_work_ok_p (AVal.int w) (AVal.int h) mu (AVal.int mwb) = aTrue →
+      (if may_unbundle then 8 else 4) * (w * h) + 12 * (((w + 3) / 4) * ((h + 3) / 4)) + 655360 ≤ mwb
