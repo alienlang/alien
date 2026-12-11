@@ -624,7 +624,7 @@
 (def xa-ffi-cli-obj-val-flag-p (a)
   (xa-ffi-str-in-p a
     (list "--target" "--out-obj" "--gc-size" "--lib-prefix" "--emit-header" "--emit-modulemap"
-          "--minos" "--sdk-version" "--caps" "--file" "--aln-manifest" "--wasm-min-pages" "--wasm-max-pages"
+          "--minos" "--sdk-version" "--caps" "--file" "--aln-manifest" "--wasm-min-pages" "--wasm-max-pages" "--wasm-stack-size"
           "--debug-comp-dir" "--debug-src" "--debug-rt" "--debug-rt-root")))
 
 ;; Scan compiler argv after `--` for `--strict-c-abi`, skipping values of value-taking object flags.
