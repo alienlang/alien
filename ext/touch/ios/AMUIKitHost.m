@@ -290,6 +290,7 @@ static uint16_t amUtf8ClampedLen(const uint8_t *bytes, NSUInteger len, uint16_t 
 @property(nonatomic, strong) NSMutableArray<UIView *> *boxPool;
 @property(nonatomic, strong) NSMutableArray<UILabel *> *labelPool;
 @property(nonatomic, strong) NSMutableArray<UIImageView *> *imagePool;
+@property(nonatomic, strong) UILabel *devErrorHudLabel;
 - (int)sendViewportRequestReset:(BOOL)reset;
 - (void)retryPendingScrollForNode:(AMUIKitNode *)node;
 - (void)dismissPresentation:(AMUIKitDismissControl *)sender;
@@ -317,16 +318,7 @@ static AMUIKitNode *nodeForView(AMUIKitViewController *vc, UIView *v) {
   AMUIKitNode *n = key ? N(vc, key.unsignedIntValue) : nil;
   return n.view == v ? n : nil;
 }
-static void applyFont(AMUIKitNode *n) {
-  CGFloat size = [[UIFontMetrics defaultMetrics] scaledValueForValue:pt(n.fontSize)];
-  UIFont *f = [UIFont systemFontOfSize:size weight:weight(n.fontWeight)];
-  if (n.kind == AM_VIEW_TEXT)
-    ((UILabel *)n.view).font = f;
-  else if (n.kind == AM_VIEW_BUTTON)
-    ((UIButton *)n.view).titleLabel.font = f;
-  else if (n.kind == AM_VIEW_TEXT_FIELD)
-    ((UITextField *)n.view).font = f;
-}
+static void applyFont(AMUIKitViewController *vc, AMUIKitNode *n);
 static bool supportsGestureTap(AmViewKind kind) {
   switch (kind) {
   case AM_VIEW_BOX:
@@ -647,7 +639,7 @@ static int ui_create(void *c, uint32_t id, AmViewKind k) {
   node_map_add(&vc->_nodes, id, n);
   objc_setAssociatedObject(v, &nodeIdKey, @(id), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
   if (needsFont) {
-    applyFont(n);
+    applyFont(vc, n);
   }
   return AM_OK;
 }
@@ -844,14 +836,14 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
       break;
     n.fontSize = x;
     n.hasFontSize = YES;
-    applyFont(n);
+    applyFont(vc, n);
     break;
   case AM_PROP_FONT_WEIGHT:
     if (n.hasFontWeight && n.fontWeight == x)
       break;
     n.fontWeight = x;
     n.hasFontWeight = YES;
-    applyFont(n);
+    applyFont(vc, n);
     break;
   case AM_PROP_RADIUS_Q4:
     if (n.hasRadiusQ4 && n.lastRadiusQ4 == x)
@@ -1044,9 +1036,14 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s,
       UILabel *lbl = (UILabel *)n.view;
       if (!lbl.text || ![lbl.text isEqualToString:x])
         lbl.text = x;
-    } else if (n.kind == AM_VIEW_BUTTON)
-      [(UIButton *)n.view setTitle:x forState:UIControlStateNormal];
-    else if (n.kind == AM_VIEW_TEXT_FIELD) {
+    } else if (n.kind == AM_VIEW_BUTTON) {
+      UIButton *btn = (UIButton *)n.view;
+      if (![[btn titleForState:UIControlStateNormal] isEqualToString:x]) {
+        [UIView performWithoutAnimation:^{
+          [btn setTitle:x forState:UIControlStateNormal];
+        }];
+      }
+    } else if (n.kind == AM_VIEW_TEXT_FIELD) {
       n.pendingText = x;
       applyPendingText(vc, n);
     }
@@ -1083,6 +1080,7 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s,
       if (!iv.clipsToBounds) iv.clipsToBounds = YES;
       iv.tintColor = nil;
       UIImage *im = [photoAssetCache() objectForKey:x];
+      BOOL cacheMiss = (im == nil);
       if (!im) {
         im = [UIImage imageNamed:x];
         if (!im) {
@@ -1090,9 +1088,14 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s,
           if (!bp) bp = [[NSBundle mainBundle] pathForResource:x ofType:@"png"];
           if (bp) im = [UIImage imageWithContentsOfFile:bp];
         }
-        if (im) [photoAssetCache() setObject:im forKey:x];
+        if (im) {
+          NSUInteger cost = (NSUInteger)(im.size.width * im.size.height * im.scale * im.scale * 4.0);
+          [photoAssetCache() setObject:im forKey:x cost:cost > 0 ? cost : 1];
+        }
       }
-      if (iv.image != im || (im != nil && iv.layer.contents == nil)) iv.image = im;
+      BOOL imgChanged = (iv.image != im || (im != nil && iv.layer.contents == nil));
+      if (imgChanged) iv.image = im;
+      if (cacheMiss || imgChanged) prefetchBundledPhotoSiblings(x);
     }
   } else if (p == AM_PROP_IMAGE_PLACEHOLDER && n.kind == AM_VIEW_IMAGE) {
     n.imagePlaceholder = x;
@@ -1665,12 +1668,9 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
   return rc;
 }
 - (void)showDevErrorHud:(NSString *)message {
-  static const NSInteger kAlienDevHudTag = 90142;
-  UIView *existing = [self.view viewWithTag:kAlienDevHudTag];
-  UILabel *lbl = [existing isKindOfClass:[UILabel class]] ? (UILabel *)existing : nil;
+  UILabel *lbl = _devErrorHudLabel;
   if (!lbl) {
     lbl = [[UILabel alloc] initWithFrame:CGRectZero];
-    lbl.tag = kAlienDevHudTag;
     lbl.numberOfLines = 3;
     lbl.font = [UIFont monospacedSystemFontOfSize:11.0 weight:UIFontWeightSemibold];
     lbl.textColor = [UIColor whiteColor];
@@ -1678,8 +1678,9 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
     lbl.layer.cornerRadius = 10.0;
     lbl.layer.masksToBounds = YES;
     lbl.textAlignment = NSTextAlignmentLeft;
-    [self.view addSubview:lbl];
+    _devErrorHudLabel = lbl;
   }
+  if (lbl.superview != self.view) [self.view addSubview:lbl];
   lbl.text = [NSString stringWithFormat:@"  AlienTouch: %@", message ?: @"compile error"];
   CGFloat top = self.view.safeAreaInsets.top + 8.0;
   CGFloat w = MAX(120.0, self.view.bounds.size.width - 24.0);
@@ -1687,8 +1688,10 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
   [self.view bringSubviewToFront:lbl];
 }
 - (void)clearDevErrorHud {
-  UIView *existing = [self.view viewWithTag:90142];
-  if (existing) [existing removeFromSuperview];
+  if (_devErrorHudLabel) {
+    [_devErrorHudLabel removeFromSuperview];
+    _devErrorHudLabel = nil;
+  }
 }
 - (int)startGestureTape {
   return _alienHost ? am_ios_host_tape_start(_alienHost) : AM_ERR_INVALID;
@@ -1812,7 +1815,7 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
   _themeSwitching = NO;
   AMUIKitNode *n;
   for (uint32_t i = 0; (n = node_map_next(&_nodes, &i));)
-    applyFont(n);
+    applyFont(self, n);
   int r = am_ios_host_invalidate_measure_env(_alienHost);
   if (r == AM_OK)
     r = [self sendViewportRequestReset:YES];
