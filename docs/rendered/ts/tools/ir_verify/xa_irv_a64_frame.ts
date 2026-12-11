@@ -1275,7 +1275,7 @@ export function xavA64CdStpPreP(ins: readonly unknown[]): boolean {
  * Check a store through `sp` (31), `x29` (29), `x28` (28), `stk-ptrs`, `tc-ptrs`, `crec-m`, `unk-m`, `sa-m`, or `cd-m`
  * for below-SP writes, saved FP/LR/caller-frame clobber, private TC writes, non-x28 MV stores, and pointer escape.
  */
-export function xavA64CheckStore(ins: readonly unknown[], st: readonly unknown[], strictP: boolean, fnName: string, idx: bigint, inPat: boolean): string {
+export function xavA64CheckStore(ins: readonly unknown[], st: readonly unknown[], strictP: boolean, fnName: string, idx: bigint, inPat: boolean, rawMvP: boolean): string {
   const op = head(ins);
   switch (op) {
     case sym("movz"):
@@ -1369,6 +1369,8 @@ export function xavA64CheckStore(ins: readonly unknown[], st: readonly unknown[]
             const ehi = al_wrap((boff + hi));
             if (((!(base === 28n)) && (elo < 232n) && (ehi > 216n))) {
               return (fnName + "@" + al_str(idx) + ": forbidden MV count/marker store through non-x28 TC copy [x28 + " + al_str(elo) + "]");
+            } else if ((al_truthy(rawMvP) && (!(base === 28n)) && (elo < 264n) && (ehi > 216n))) {
+              return (fnName + "@" + al_str(idx) + ": raw-mv function must not write TC mv-count/mv-marker/mv-roots through non-x28 TC copy [x28 + " + al_str(elo) + "]");
             } else if (((elo < 232n) && (ehi > 216n) && (!(al_eq(op, sym("str-x")) || al_eq(op, sym("stur-x")))))) {
               return (fnName + "@" + al_str(idx) + ": forbidden non-qword-GPR store to MV count/marker [x28 + " + al_str(elo) + "]");
             } else if ((!(al_truthy(xavA64TcStoreSpanOkP(elo, ehi, strictP))))) {
