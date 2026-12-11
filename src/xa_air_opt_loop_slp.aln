@@ -1067,7 +1067,7 @@
         ((xa-air-opt-lv-vt-inv-node-p x) (if (equal x y) (xa-air-opt-lv-vt-eq (cdr wl) l eb) nil))
         ((eq (car x) 'l)
          (if (and (equal (nth 1 x) (nth 1 y)) (equal (nth 2 x) (nth 2 y)) (fx= (fx+ (nth 3 x) (fx* eb l)) (nth 3 y))
-                  (equal (nth 4 x) (nth 4 y)) (equal (nth 5 x) (nth 5 y)))
+                  (equal (nth 4 x) (nth 4 y)))
            (xa-air-opt-lv-vt-eq (cdr wl) l eb)
            nil))
         ((or (eq (car x) 'o) (eq (car x) 'f))
@@ -1118,7 +1118,7 @@
            (k (fx/ dc eb)))
       (if (or (not (fx= (fx* k eb) dc)) (fx< k 0) (fx>= k g) (has m k) (not (equal (nth 2 e) (nth 2 first)))
               (not (equal (nth 3 e) (nth 3 first))) (not (equal (nth 4 e) (nth 4 first)))
-              (not (equal (nth 6 e) (nth 6 first))) (not (equal (nth 7 e) (nth 7 first))))
+              (not (equal (nth 6 e) (nth 6 first))))
         nil
         (xa-air-opt-lv-slp-lanes (cdr es) first c0 g eb (put m k e))))))
 
@@ -1173,7 +1173,7 @@
   (if (null ls)
     (cons poss ps)
     (let* ((x (car ls))
-           (ok (if (eq mode 'u) (has chk (str (nth 7 x))) (equal (xa-air-opt-lv-dv (nth 2 x) cx c 0) eb)))
+           (ok (if (eq mode 'u) (has chk (xa-air-opt-lv-slp-idx-key (nth 7 x) (vec-ref cx 3) (vec-ref cx 1))) (equal (xa-air-opt-lv-dv (nth 2 x) cx c 0) eb)))
            (p2 (if ok (xa-air-opt-lv-ms-x x gs mode u eb ps) 'no)))
       (if (eq p2 'no) nil (xa-air-opt-lv-ms-alias (cdr ls) gs mode cx c u eb chk (put poss (nth 6 x) t) p2)))))
 
@@ -1239,19 +1239,25 @@
       (vec ety u (xa-air-opt-lv-ms-early gs mode nil) (cdr al) (cdr lv) mode
            (if (or (equal ety "f64") (equal ety "f32")) (xa-air-opt-lv-nn-scan ts nil) nil)))))
 
-;; Map of the resolved index operands (as strings) of the bounds checks among `chks`.
-(def xa-air-opt-lv-slp-chk (chks pb m)
+;; Canonical bounds-check key for `op`: normalizes `(l.val.bits v)` of a non-pointer `v` to `"vb:<v>"`.
+(def xa-air-opt-lv-slp-idx-key (op pb fx)
+  (let* ((da (if (equal (xa-air-opt-loop-def-op op fx) "l.val.bits") (xa-air-opt-loop-def-args op fx) nil))
+         (v (if (and (pairp da) (null (cdr da))) (xa-air-opt-lv-u-res (car da) pb 0) nil)))
+    (if (and (xa-air-opt-licm-var-p v) (xa-air-opt-bw-nonptr-p (nth 1 v) fx)) (cat "vb:" (nth 1 v)) (str op))))
+
+;; Map of the resolved index operands (canonicalized keys) of the bounds checks among `chks`.
+(def xa-air-opt-lv-slp-chk (chks pb fx m)
   (cond
     ((null chks) m)
     ((eq (car (car chks)) 'b)
-     (xa-air-opt-lv-slp-chk (cdr chks) pb (put m (str (xa-air-opt-lv-u-res (nth 1 (car chks)) pb 0)) t)))
-    (t (xa-air-opt-lv-slp-chk (cdr chks) pb m))))
+     (xa-air-opt-lv-slp-chk (cdr chks) pb fx (put m (xa-air-opt-lv-slp-idx-key (xa-air-opt-lv-u-res (nth 1 (car chks)) pb 0) pb fx) t)))
+    (t (xa-air-opt-lv-slp-chk (cdr chks) pb fx m))))
 
 ;; True when the index of every store entry of `es` is a checked index of `chk`.
-(def xa-air-opt-lv-slp-st-chk-p (es chk)
+(def xa-air-opt-lv-slp-st-chk-p (es chk pb fx)
   (cond
     ((null es) t)
-    ((has chk (str (nth 9 (car es)))) (xa-air-opt-lv-slp-st-chk-p (cdr es) chk))
+    ((has chk (xa-air-opt-lv-slp-idx-key (nth 9 (car es)) pb fx)) (xa-air-opt-lv-slp-st-chk-p (cdr es) chk pb fx))
     (t nil)))
 
 ;; True when operand `a` is in the list `xs`.
@@ -1267,7 +1273,7 @@
   (if (null es)
     (xa-air-opt-lv-slp-part-out keys m nil)
     (let* ((e (car es))
-           (k (str (list (nth 2 e) (nth 3 e) (nth 4 e) (nth 6 e) (nth 7 e)))))
+           (k (str (list (nth 2 e) (nth 3 e) (nth 4 e) (nth 6 e)))))
       (xa-air-opt-lv-slp-part (cdr es) (if (has m k) keys (cons k keys)) (put m k (cons e (get m k)))))))
 
 ;; Partitions of `m` for the reversed key list `rk`, returned in first-seen order with entries in trace order.
@@ -1300,9 +1306,9 @@
 ;; bounds-check index (so the dispatch proved it overflow-free) and every trace load is a leaf of a value tree. Else nil.
 (def xa-air-opt-lv-slp-plan (ws cx)
   (let* ((es (xa-air-opt-lv-slp-ents (reverse (vec-ref ws 4)) cx nil))
-         (chk (xa-air-opt-lv-slp-chk (vec-ref ws 5) (vec-ref ws 1) (map)))
+         (chk (xa-air-opt-lv-slp-chk (vec-ref ws 5) (vec-ref ws 1) (vec-ref cx 1) (map)))
          (ety (if (pairp es) (nth 2 (car es)) ""))
-         (ps (if (and (pairp es) (xa-air-opt-lv-slp-st-chk-p es chk)) (xa-air-opt-lv-slp-part es nil (map)) nil))
+         (ps (if (and (pairp es) (xa-air-opt-lv-slp-st-chk-p es chk (vec-ref ws 1) (vec-ref cx 1))) (xa-air-opt-lv-slp-part es nil (map)) nil))
          (gs (if (and (pairp ps) (fx<= (xa-list-len ps) 4)) (xa-air-opt-lv-slp-gbuild ps cx ety (vec-ref ws 3) nil) nil)))
     (xa-air-opt-lv-ms-plan gs ety 0 'u cx 0 chk (vec-ref ws 3))))
 

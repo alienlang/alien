@@ -1871,11 +1871,18 @@ function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exp
   const usesJitP = xaAirM4bModUsesJitP(lmod, bcloPre);
   const coffP = ((!(tgtDesc === null)) ? xaTgtCoffP(tgtDesc) : null);
   const shakeP = (
-    al_bool((!al_truthy(usesJitP))) &&
-    (
-      al_bool((!al_truthy(coffP))) &&
-      (al_bool((!al_truthy(xaCmodSandboxP(cmod0)))) && al_bool((xaCmodXcmprof(cmod0) === null)))
-    )
+    al_truthy(libP)
+      ? (
+        (pairp(exps) || pairp(cbs)) &&
+        (
+          al_bool((!al_truthy(usesJitP))) &&
+          (
+            al_bool((!al_truthy(coffP))) &&
+            (al_bool((!al_truthy(xaCmodSandboxP(cmod0)))) && al_bool((xaCmodXcmprof(cmod0) === null)))
+          )
+        )
+      )
+      : null
   );
   const shkPr = (
     al_truthy(shakeP)
@@ -2261,8 +2268,15 @@ function xaObjA64BuildIr(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, mi
   const hasFfi = (al_bool((!(exps === null))) || (al_bool((!(exts === null))) || al_bool((!(cbs === null)))));
   const usesJitP = xaAirM4bModUsesJitP(lmod, bcloPre);
   const shakeP = (
-    al_bool((!al_truthy(usesJitP))) &&
-    (al_bool((!al_truthy(xaCmodSandboxP(cmod0)))) && al_bool((xaCmodXcmprof(cmod0) === null)))
+    al_truthy(libP)
+      ? (
+        (pairp(exps) || pairp(cbs)) &&
+        (
+          al_bool((!al_truthy(usesJitP))) &&
+          (al_bool((!al_truthy(xaCmodSandboxP(cmod0)))) && al_bool((xaCmodXcmprof(cmod0) === null)))
+        )
+      )
+      : null
   );
   const shkPr = (
     al_truthy(shakeP)

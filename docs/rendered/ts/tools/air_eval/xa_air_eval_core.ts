@@ -2742,6 +2742,8 @@ export function xaireKindInfo(name: string): XaaeIntList {
     return [48n, 6n];
   } else if (al_equal(name, "f64-vec")) {
     return [56n, 5n];
+  } else if (al_equal(name, "ext-bytes")) {
+    return [64n, 5n];
   } else if (al_equal(name, "pid")) {
     return [72n, 5n];
   } else if (al_equal(name, "f32-vec")) {
@@ -3022,7 +3024,7 @@ export function xaireValIsKindP(v: unknown, kname: string, deadGens: XaaeGenSet,
       al_truthy(xaireTagHeadP(dv, sym("xaire-struct")))
         ? al_equal(nth(1n, dv), "raw-i64-struct")
         : null
-    ) : (al_equal(kname, "map") ? mapp(dv) : (al_equal(kname, "future") ? al_or(futurep(dv), () => xaireTagHeadP(dv, sym("xaire-fut"))) : (al_equal(kname, "i32-vec") ? al_bool((dv instanceof Int32Array)) : (al_equal(kname, "slice") ? slicep(dv) : (al_equal(kname, "strbuf") ? strbufp(dv) : (al_equal(kname, "f64") ? f64p(dv) : (al_equal(kname, "u8-vec") ? al_bool((dv instanceof Uint8Array)) : (al_equal(kname, "cell") ? (al_truthy(xaireTagHeadP(dv, sym("xaire-struct"))) ? al_equal(nth(1n, dv), "cell") : null) : (al_equal(kname, "hnode") ? (al_truthy(xaireTagHeadP(dv, sym("xaire-struct"))) ? al_equal(nth(1n, dv), "hnode") : null) : null))))))))))))))))))))))];
+    ) : (al_equal(kname, "map") ? mapp(dv) : (al_equal(kname, "future") ? al_or(futurep(dv), () => xaireTagHeadP(dv, sym("xaire-fut"))) : (al_equal(kname, "i32-vec") ? al_bool((dv instanceof Int32Array)) : (al_equal(kname, "slice") ? slicep(dv) : (al_equal(kname, "strbuf") ? strbufp(dv) : (al_equal(kname, "f64") ? f64p(dv) : (al_equal(kname, "u8-vec") ? al_bool((dv instanceof Uint8Array)) : (al_equal(kname, "cell") ? (al_truthy(xaireTagHeadP(dv, sym("xaire-struct"))) ? al_equal(nth(1n, dv), "cell") : null) : (al_equal(kname, "hnode") ? (al_truthy(xaireTagHeadP(dv, sym("xaire-struct"))) ? al_equal(nth(1n, dv), "hnode") : null) : (al_equal(kname, "ext-bytes") ? (al_truthy(xaireTagHeadP(dv, sym("xaire-struct"))) ? al_equal(nth(1n, dv), "ext-bytes") : null) : null)))))))))))))))))))))))];
   }
 }
 
@@ -3195,6 +3197,18 @@ export function xaireCheckFact(v: unknown, fact: unknown, env: XaaeEnvMap, deadG
           ]];
         }
       }
+    } else if (al_equal(hd, "len-is")) {
+      const k = nth(1n, fact);
+      const [ok, l] = xaireValLen(v, deadGens, mem);
+      if ((ok === null)) {
+        return [null, l];
+      } else if ((numberp(l) && (l === k))) {
+        return [true, null];
+      } else {
+        return [null, [sym("fact-fail"), (ctx + ": expected (len-is " + (al_str(k) + ("), got " + al_str(l))))]];
+      }
+    } else if (al_equal(hd, "len-class")) {
+      return [true, null];
     } else if (al_equal(hd, "len-lin")) {
       return xaireCheckLenLin(v, fact, env, deadGens, mem, ctx);
     } else if (al_equal(hd, "shape")) {

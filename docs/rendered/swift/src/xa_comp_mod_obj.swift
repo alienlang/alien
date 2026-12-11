@@ -1786,7 +1786,9 @@ func xaObjFinishX64(_ cmod0: Any?, _ lmod: Any?, _ topFn: Any?, _ fnLblMap: Any?
     let hasFfi = (exps != nil || exts != nil || cbs != nil)
     let usesJitP = xaAirM4bModUsesJitP(lmod, bcloPre)
     let coffP = (tgtDesc != nil && xaTgtCoffP(tgtDesc) != nil)
-    let shakeP = (!(usesJitP != nil) &&
+    let shakeP = (libP != nil &&
+        (pairp(exps) || pairp(cbs)) &&
+        !(usesJitP != nil) &&
         !(coffP != nil) &&
         !(xaCmodSandboxP(cmod0) != nil) &&
         xaCmodXcmprof(cmod0) == nil)
@@ -2202,7 +2204,11 @@ func xaObjA64BuildIr(_ cmod0: Any?, _ lmod: Any?, _ topFn: Any?, _ fnLblMap: Any
     let cbs = xaFfiCollectCallbacks(cmod0)
     let hasFfi = (exps != nil || exts != nil || cbs != nil)
     let usesJitP = xaAirM4bModUsesJitP(lmod, bcloPre)
-    let shakeP = (!(usesJitP != nil) && !(xaCmodSandboxP(cmod0) != nil) && xaCmodXcmprof(cmod0) == nil)
+    let shakeP = (libP != nil &&
+        (pairp(exps) || pairp(cbs)) &&
+        !(usesJitP != nil) &&
+        !(xaCmodSandboxP(cmod0) != nil) &&
+        xaCmodXcmprof(cmod0) == nil)
     let shkPr = (shakeP != nil ? xaObjShakeUserLmodPair(lmod, cmod0, topFn, fnLblMap, libP, exps, cbs) : [lmod, nil, nil])
     let lmod1 = nth(0, shkPr)
     let keptFns = nth(1, shkPr)

@@ -40,7 +40,7 @@
        (cond
          ((and (equal hd "kind") (equal n 2))
           (let ((k (xa-air-ident-str (nth 1 form))))
-            (if (and (stringp k) (not (null (xa-air-kind-info k))))
+            (if (and (stringp k) (or (equal k "list") (not (null (xa-air-kind-info k)))))
               (xa-air-ok (list "kind" k))
               (xa-air-err "air-parse: invalid kind in fact"))))
          ((and (equal hd "tag") (equal n 2))

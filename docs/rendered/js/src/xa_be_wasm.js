@@ -4222,7 +4222,7 @@ function xaBeWasmCompileModOptsV(cmod, lmod, topFn, fnLblMap, dataMap, libP, lib
   const dbg = xaBeWasmO(mc6, "dbg");
   const shkRoots = xaAppendFast(tslots, rootFidxs);
   const allNms = xaAppendFast(xaBeWasmImportNames(imports, null), nth(2n, fin));
-  const shk = ((!(dbg === null)) ? xaObjWasmPpShakeDbg(nth(0n, fin), nimp, shkRoots) : (al_truthy(xaBeWasmO(mc6, "compact")) ? xaBeWasmShakeCompact(nth(0n, fin), nimp, shkRoots, allNms) : xaObjWasmPpShake(nth(0n, fin), nimp, shkRoots)));
+  const shk = (((!(dbg === null)) && al_truthy(xaBeWasmO(mc6, "compact"))) ? xaBeWasmShakeCompactDbg(nth(0n, fin), nimp, shkRoots, allNms) : ((!(dbg === null)) ? xaObjWasmPpShakeDbg(nth(0n, fin), nimp, shkRoots) : (al_truthy(xaBeWasmO(mc6, "compact")) ? xaBeWasmShakeCompact(nth(0n, fin), nimp, shkRoots, allNms) : xaObjWasmPpShake(nth(0n, fin), nimp, shkRoots))));
   const shkFns = head(shk);
   const remap = ((dbg === null) ? tail(shk) : nth(1n, shk));
   const dbgRows = ((dbg === null) ? null : nth(2n, shk));

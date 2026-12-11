@@ -2304,6 +2304,8 @@ def xaire_kind_info(name: str) -> XaaeIntList:
         return [48, 6]
     elif al_equal(name, "f64-vec"):
         return [56, 5]
+    elif al_equal(name, "ext-bytes"):
+        return [64, 5]
     elif al_equal(name, "pid"):
         return [72, 5]
     elif al_equal(name, "f32-vec"):
@@ -2585,7 +2587,11 @@ def xaire_val_is_kind_p(v: Any, kname: str, dead_gens: XaaeGenSet, mem: XaaeMemM
             al_equal(nth(1, dv), "hnode")
             if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct")))
             else None
-        ) if al_equal(kname, "hnode") else None)))))))))))))))))))))))
+        ) if al_equal(kname, "hnode") else ((
+            al_equal(nth(1, dv), "ext-bytes")
+            if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct")))
+            else None
+        ) if al_equal(kname, "ext-bytes") else None))))))))))))))))))))))))
 
 # Computes logical length of a collection, string, struct, href, or list for dynamic (len-of ...) fact verification.
 def xaire_val_len(v: Any, dead_gens: XaaeGenSet, mem: XaaeMemMap):
@@ -2737,6 +2743,17 @@ def xaire_check_fact(v: Any, fact: Any, env: XaaeEnvMap, dead_gens: XaaeGenSet, 
                         sym("fact-fail"),
                         (ctx + ": expected (len-of " + (tname + (")=" + (str(tlen) + (", got " + xaire_format_val(v))))))
                     ])
+        elif al_equal(hd, "len-is"):
+            k = nth(1, fact)
+            ok, l = xaire_val_len(v, dead_gens, mem)
+            if (ok is None):
+                return (None, l)
+            elif (numberp(l) and al_num_eq(l, k)):
+                return (True, None)
+            else:
+                return (None, [sym("fact-fail"), (ctx + ": expected (len-is " + (str(k) + ("), got " + str(l))))])
+        elif al_equal(hd, "len-class"):
+            return (True, None)
         elif al_equal(hd, "len-lin"):
             return xaire_check_len_lin(v, fact, env, dead_gens, mem, ctx)
         elif al_equal(hd, "shape"):

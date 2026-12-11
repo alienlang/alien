@@ -98,7 +98,7 @@ export function xaAirParseFact(form: unknown): unknown {
     const n = xaListLen(form);
     if ((al_equal(hd, "kind") && al_equal(n, 2n))) {
       const k = xaAirIdentStr(nth(1n, form));
-      if ((stringp(k) && (!(xaAirKindInfo(k) === null)))) {
+      if ((stringp(k) && (al_equal(k, "list") || (!(xaAirKindInfo(k) === null))))) {
         return xaAirOk(["kind", k]);
       } else {
         return xaAirErr("air-parse: invalid kind in fact");

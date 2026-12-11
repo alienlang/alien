@@ -494,7 +494,7 @@ def xaire_parse_fact(form: Any) -> XaaeParseRes:
         n = xaire_list_len(form)
         if (al_equal(hd, "kind") and al_num_eq(n, 2)):
             k = xaire_ident_str(nth(1, form))
-            if (stringp(k) and (not (xaire_kind_info(k) is None))):
+            if (stringp(k) and (al_equal(k, "list") or (not (xaire_kind_info(k) is None)))):
                 return xaire_ok(["kind", k])
             else:
                 return xaire_err("invalid kind in fact")
@@ -517,6 +517,18 @@ def xaire_parse_fact(form: Any) -> XaaeParseRes:
                 return xaire_ok(["len-of", vn])
             else:
                 return xaire_err("invalid len-of in fact")
+        elif (al_equal(hd, "len-is") and al_num_eq(n, 2)):
+            k = nth(1, form)
+            if (numberp(k) and (not f64p(k)) and (k >= 0) and (k <= 1048576)):
+                return xaire_ok(["len-is", k])
+            else:
+                return xaire_err("invalid len-is in fact")
+        elif (al_equal(hd, "len-class") and al_num_eq(n, 2)):
+            c = xaire_ident_str(nth(1, form))
+            if (stringp(c) and (al_len(c) > 0)):
+                return xaire_ok(["len-class", c])
+            else:
+                return xaire_err("invalid len-class in fact")
         elif (al_equal(hd, "len-lin") and (n >= 2)):
             return xaire_parse_len_lin(form)
         elif (al_equal(hd, "shape") and al_num_eq(n, 2)):
