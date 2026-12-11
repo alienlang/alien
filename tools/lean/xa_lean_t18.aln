@@ -1093,13 +1093,21 @@
          (vt1 (if (has m17 sym) (put vt 17 (del m17 sym)) vt)))
     (if (null l18) vt1 (put vt1 18 (xal-t18-drop-has l18 sym nil)))))
 
+;; True when `sym` occurs anywhere inside expression `e` outside quoted data.
+(def- xal-t18-expr-mentions-p (e sym) -> bool
+  (cond
+    ((symbolp e) (eq e sym))
+    ((not (pairp e)) nil)
+    ((eq (car e) 'quote) nil)
+    (t (or (xal-t18-expr-mentions-p (car e) sym) (xal-t18-expr-mentions-p (cdr e) sym)))))
+
 ;; Drops any key-presence pair whose map or key mentions `sym`.
 (def- xal-t18-drop-has (xs sym acc)
   (if (null xs)
     (reverse acc)
     (let ((p (car xs)))
       (xal-t18-drop-has (cdr xs) sym
-        (if (or (eq (car p) sym) (eq (cdr p) sym)) acc (cons p acc))))))
+        (if (or (eq (car p) sym) (xal-t18-expr-mentions-p (cdr p) sym)) acc (cons p acc))))))
 
 ;;; ============================================================================
 ;;; Section 5: Record Boundary Hypothesis Helpers & Return-Invariant Lemmas

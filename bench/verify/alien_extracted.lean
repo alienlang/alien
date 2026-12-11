@@ -987,7 +987,7 @@ def aIsUnmodelledTag (tag : String) (v : AVal) : Bool := AValModel.isUnmodelledT
   | x, _, _ => x
 @[simp] def aU8FindList (target : Int) (idx : Int) : List Int -> Int
   | [] => -1
-  | x :: xs => if x == target then idx else aU8FindList target (idx + 1) xs
+  | x :: xs => if aU8Wrap x == target then idx else aU8FindList target (idx + 1) xs
 @[simp] def aU8VecFind : AVal -> AVal -> AVal -> AVal
   | AVal.u8vec xs, AVal.int ch, AVal.int start =>
     if start < 0 || start > Int.ofNat xs.length then AVal.err "oob"
