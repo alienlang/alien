@@ -318,13 +318,23 @@
         ((= (fxand h0 65280) 65280) t)
         (t nil))))
 
-  ;; Check if a host string (IPv4, IPv6 bracketed/unbracketed, or localhost) targets blocked private/SSRF ranges.
+  ;; Strip optional single trailing DNS root dot; returns "" on multiple trailing dots so callers fail closed.
+  (def- strip-one-dot ((h str)) -> str
+    (let ((n (len h)))
+      (cond
+        ((fx= n 0) "")
+        ((not (fx= (byte h (fx- n 1)) 46)) h)
+        ((or (fx= n 1) (fx= (byte h (fx- n 2)) 46)) "")
+        (t (sub h 0 (fx- n 1))))))
+
+  ;; Check if a host string (IPv4, IPv6 bracketed/unbracketed, or localhost, with or without trailing dot) targets blocked private/SSRF ranges.
   (def sec-ip-blocked? ((host str)) -> bool
     (let* ((h0 (bytes-ascii-downcase host))
            (n (len h0))
-           (h (if (and (>= n 2) (= (byte h0 0) 91) (= (byte h0 (- n 1)) 93))
-                (sub h0 1 (- n 1))
-                h0)))
+           (h1 (if (and (>= n 2) (= (byte h0 0) 91) (= (byte h0 (- n 1)) 93))
+                 (sub h0 1 (- n 1))
+                 h0))
+           (h (if (>= (find-byte h1 0 (len h1) 58) 0) h1 (strip-one-dot h1))))
       (cond
         ((= (len h) 0) t)
         ((or (equal h "localhost") (equal h "localhost.localdomain")
@@ -340,9 +350,11 @@
              (let ((ps (split-byte h 46)))
                (if (parts-numeric-like? ps) t nil))))))))
 
-  ;; Alias for host-level SSRF/private check (blocks localhost, *.localhost, numeric IPv4, private/link-local IPs).
+  ;; Alias for host-level SSRF/private check (blocks localhost, *.localhost, numeric IPv4, private/link-local IPs, with or without trailing dot).
   (def sec-host-is-private? ((host str)) -> bool
-    (let* ((h (bytes-ascii-downcase host)) (n (len h)))
+    (let* ((h0 (bytes-ascii-downcase host))
+           (h (if (>= (find-byte h0 0 (len h0) 58) 0) h0 (strip-one-dot h0)))
+           (n (len h)))
       (cond
         ((sec-ip-blocked? h) t)
         ((and (>= n 10) (equal (sub h (- n 10) n) ".localhost")) t)
