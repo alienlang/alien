@@ -8,6 +8,7 @@
 (import audio_rt.opus_celt_tables :as ct)
 (import audio_rt.opus_ogg :as ogg)
 (import audio_rt.opus_silk_enc :as senc)
+(import audio_rt.opus_silk_exact :as sx)
 (import audio_rt.opus :as opus)
 (import audio_rt.check :as ck)
 (import audio_rt.bounds :as bn)
@@ -462,7 +463,53 @@
             (is-err-p (opus/opus-encode-packet enc p-ninf nsam))
             (match (opus/opus-encode-packet enc p-huge nsam) ((res/Ok _) t) (_ nil)))))))
 
-;; Test hostile Hybrid oversized redundancy, range-coder defensive guards, non-finite PCM, and multi-page Ogg.
+;; Verify SILK round-trip for `(ch, bw, br, nsam)` over `nf` frames returns finite non-zero energy.
+(def- check-silk-rt-case ((ch i64) (bw toc/OpusBw) (br i64) (nsam i64) (nf i64) (dc-p bool)) -> bool
+  (match (opus/opus-encoder-new ch (toc/ModeSilk) bw br)
+    ((res/Err _) nil)
+    ((res/Ok e0)
+     (match (opus/opus-decoder-new ch)
+       ((res/Err _) nil)
+       ((res/Ok d0) (check-silk-rt-loop 0 nf ch nsam dc-p e0 d0))))))
+
+;; Run `nf` frames of SILK encode + decode and check final frame has finite positive energy.
+(def- check-silk-rt-loop ((f i64) (nf i64) (ch i64) (nsam i64) (dc-p bool)
+                          (enc opus/OpusEncoder) (dec opus/OpusDecoder)) -> bool
+  (let* ((tot (fx* nsam ch))
+         (pcm (if dc-p
+                (fill-const-f64 (f64-vec-make tot 0.0) 0 tot 0.3)
+                (gen-pcm nsam ch 0 (f64-vec-make tot 0.0)))))
+    (match (opus/opus-encode-packet enc pcm nsam)
+      ((res/Err _) nil)
+      ((res/Ok ep)
+       (match (opus/opus-decode-packet dec (opus/opusencodedpacket-bytes ep))
+         ((res/Err _) nil)
+         ((res/Ok dp)
+          (if (fx>= (fx+ f 1) nf)
+            (and (fx= (opus/opusdecodedpacket-frames dp) nsam)
+                 (finite-energy-p (opus/opusdecodedpacket-samples dp) 0 tot 0.0 0.5))
+            (check-silk-rt-loop (fx+ f 1) nf ch nsam dc-p
+                                (opus/opusencodedpacket-encoder ep)
+                                (opus/opusdecodedpacket-decoder dp)))))))))
+
+;; Verify bit-exact `opus_silk_exact` edge cases: hostile `0`/`INT32_MIN`/`2^32`, negative truncating div,
+;; and `silk_LSHIFT_SAT32` even-mask saturation (`2147483646` at `sh=1`).
+(def- check-silk-exact-edges () -> bool
+  (and (fx= (sx/silk-div32-varq-exact 12345 0 16) 0)
+       (fx= (sx/silk-div32-varq-exact 0 -2147483648 16) 0)
+       (fx= (sx/silk-div32-varq-exact 12345 4294967296 16) 0)
+       (fx= (sx/silk-inv32-varq-exact 0 30) 0)
+       (fx= (sx/silk-inv32-varq-exact 4294967296 30) 0)
+       ;; Hostile INT32_MIN must not crash.
+       (fx>= (sx/silk-div32-varq-exact -2147483648 -2147483648 16) -2147483648)
+       (fx>= (sx/silk-inv32-varq-exact -2147483648 30) -2147483648)
+       ;; Saturating left shift by 2 matches `silk_LSHIFT_SAT32` (`2147483647 >> 2 << 2 = 2147483644`).
+       (fx= (sx/silk-div32-varq-exact 2100000 1 10) 2147483644)
+       ;; Negative operand truncating division matches C `silk_DIV32_varQ(-1000, 3, 10) = -341334`.
+       (fx= (sx/silk-div32-varq-exact -1000 3 10) -341334)))
+
+;; Test hostile Hybrid oversized redundancy, range-coder defensive guards, non-finite PCM, SILK edge regressions,
+;; `opus_silk_exact` guards, and multi-page Ogg.
 (def- test-group-6-adversarial () -> bool
   (let* ((se0 (senc/silk-enc-new 1 16))
          (ec0 (rc/ec-enc-init 16))
@@ -501,6 +548,12 @@
          (check-enc-nonfinite (toc/ModeCelt) (toc/BwFb) 2 960)
          (check-enc-nonfinite (toc/ModeSilk) (toc/BwWb) 1 960)
          (check-enc-nonfinite (toc/ModeHybrid) (toc/BwFb) 2 960)
+         ;; Regression: MB 12 kHz 10 ms mono (`flen=120 < plen=128`), WB 10 ms mono, DC 10 ms, stereo 6 kbps mid-only.
+         (check-silk-rt-case 1 (toc/BwMb) 16000 480 6 nil)
+         (check-silk-rt-case 1 (toc/BwWb) 16000 480 6 nil)
+         (check-silk-rt-case 1 (toc/BwWb) 16000 480 6 t)
+         (check-silk-rt-case 2 (toc/BwWb) 6000 960 6 nil)
+         (check-silk-exact-edges)
          multi-ogg-ok)))
 
 ;; Run all 6 pure Opus test groups; returns `0` on full pass or 1-based failing group index.
