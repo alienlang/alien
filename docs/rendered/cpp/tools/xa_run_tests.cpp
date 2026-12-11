@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 173 fns, 0 structs | 90 effectful]
+// [Alien pure view (cpp) | 174 fns, 0 structs | 90 effectful]
 // effects: sys-exec=1, spawn=1
 
 #include <any>
@@ -306,8 +306,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -430,7 +429,12 @@ template <typename X, typename C> inline bool al_member(const X& x, const C& xs)
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -3870,7 +3874,7 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
 /// Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order.
 // local
 [[nodiscard]] AlVal xrt_wave1_core_jobs(auto repo, auto need_cd, auto wd, auto self_exe, auto script_path, auto env_s, auto env_m5b) {
-  (void)(al_append(xrt_wave1_dwarf_jobs(repo, need_cd, env_s), al_list(
+  return al_append(xrt_wave1_dwarf_jobs(repo, need_cd, env_s), al_list(
     xrt_cmd_job(
       "alien-runner summary-selftest",
       "",
@@ -4626,71 +4630,72 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
         env_s,
       }
     )
-  )));
-  return def_(
-    xrt_wave1_core_tail_jobs,
-    repo(need_cd, env_s),
-    al_list(
-      xrt_mk_job(
-        al_sym("temp-cmd"),
-        "p5-diag-macro-link",
-        "",
-        std::vector<AlVal>{
-          repo,
-          need_cd,
-          "p5t4",
-          xrt_aln_script(repo, "tests/compiler/p5_diag_macro_link_test.aln", nullptr),
-          env_s,
-        }
-      ),
-      xrt_mk_job(
-        al_sym("temp-cmd"),
-        "p6-warn-zero-waiver-xao-dbg",
-        "",
-        std::vector<AlVal>{
-          repo,
-          need_cd,
-          "p6t4",
-          xrt_aln_script(repo, "tests/compiler/p6_warn_zero_waiver_xao_dbg_test.aln", nullptr),
-          env_s,
-        }
-      ),
-      xrt_mk_job(
-        al_sym("temp-cmd"),
-        "o2-licm-loopsroa-soundness",
-        "",
-        std::vector<AlVal>{
-          repo,
-          need_cd,
-          "o2licmsroa",
-          xrt_aln_script(repo, "tests/multi_target/o2_licm_loopsroa_soundness_test.aln", nullptr),
-          env_s,
-        }
-      ),
-      xrt_mk_job(
-        al_sym("temp-cmd"),
-        "o2-gvn-shl3-gcd-opt",
-        "",
-        std::vector<AlVal>{
-          repo,
-          need_cd,
-          "o2gvnshl3",
-          xrt_aln_script(repo, "tests/multi_target/o2_gvn_shl3_gcd_opt_test.aln", nullptr),
-          env_s,
-        }
-      ),
-      xrt_mk_job(
-        al_sym("temp-cmd"),
-        "x64-uarch-codegen",
-        "",
-        std::vector<AlVal>{
-          repo,
-          need_cd,
-          "x64uarch",
-          xrt_aln_script(repo, "tests/multi_target/x64_uarch_codegen_test.aln", nullptr),
-          env_s,
-        }
-      )
+  ));
+}
+
+/// Build Wave 1 tail compiler hardening and microarchitecture verification jobs in deterministic order.
+// local
+[[nodiscard]] AlVal xrt_wave1_core_tail_jobs(auto repo, auto need_cd, auto env_s) {
+  return al_list(
+    xrt_mk_job(
+      al_sym("temp-cmd"),
+      "p5-diag-macro-link",
+      "",
+      std::vector<AlVal>{
+        repo,
+        need_cd,
+        "p5t4",
+        xrt_aln_script(repo, "tests/compiler/p5_diag_macro_link_test.aln", nullptr),
+        env_s,
+      }
+    ),
+    xrt_mk_job(
+      al_sym("temp-cmd"),
+      "p6-warn-zero-waiver-xao-dbg",
+      "",
+      std::vector<AlVal>{
+        repo,
+        need_cd,
+        "p6t4",
+        xrt_aln_script(repo, "tests/compiler/p6_warn_zero_waiver_xao_dbg_test.aln", nullptr),
+        env_s,
+      }
+    ),
+    xrt_mk_job(
+      al_sym("temp-cmd"),
+      "o2-licm-loopsroa-soundness",
+      "",
+      std::vector<AlVal>{
+        repo,
+        need_cd,
+        "o2licmsroa",
+        xrt_aln_script(repo, "tests/multi_target/o2_licm_loopsroa_soundness_test.aln", nullptr),
+        env_s,
+      }
+    ),
+    xrt_mk_job(
+      al_sym("temp-cmd"),
+      "o2-gvn-shl3-gcd-opt",
+      "",
+      std::vector<AlVal>{
+        repo,
+        need_cd,
+        "o2gvnshl3",
+        xrt_aln_script(repo, "tests/multi_target/o2_gvn_shl3_gcd_opt_test.aln", nullptr),
+        env_s,
+      }
+    ),
+    xrt_mk_job(
+      al_sym("temp-cmd"),
+      "x64-uarch-codegen",
+      "",
+      std::vector<AlVal>{
+        repo,
+        need_cd,
+        "x64uarch",
+        xrt_aln_script(repo, "tests/multi_target/x64_uarch_codegen_test.aln", nullptr),
+        env_s,
+      }
     )
   );
 }

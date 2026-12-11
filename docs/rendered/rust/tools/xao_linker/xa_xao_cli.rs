@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 61 fns, 0 structs | 36 effectful]
+// [Alien pure view (rust) | 62 fns, 0 structs | 36 effectful]
 // effects: sys-exec=21
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -31,6 +31,18 @@ fn xal_hex_encode_loop(s: String, i: i64, n: i64, acc: XalStrlist) -> String {
     } else {
         let b = al_at(s, i);
         xal_hex_encode_loop(s, al_wrap((i + 1)), n, cons(xalj_hex_nibble((b & 15)), cons(xalj_hex_nibble(((b >> 4) & 15)), acc)))
+    }
+}
+
+/// True when `s` contains any ASCII control byte (< 32 or DEL) unsafe in `--debug-prefix-map`.
+// local
+fn xal_dbg_ctrl_p(s: String, i: i64, n: i64) -> bool {
+    if (i >= n) {
+        None
+    } else if ((al_at(s, i) < 32) || (al_at(s, i) == 127)) {
+        true
+    } else {
+        xal_dbg_ctrl_p(s, al_wrap((i + 1)), n)
     }
 }
 
@@ -149,6 +161,8 @@ pub fn xal_parse_cli(args: XalStrlist, opts: Vec<Val>) -> Val {
                 let v = head(rem);
                 if (string_find(v, "=", 0) <= 0) {
                     (None, concat("Invalid --debug-prefix-map (expected OLD=NEW with non-empty OLD): ", v))
+                } else if al_truthy(&(xal_dbg_ctrl_p(v, 0, v.len()))) {
+                    (None, "Invalid --debug-prefix-map (control characters are not allowed)")
                 } else {
                     xal_parse_cli(tail(rem), map_put(opts, 9, concat(al_at(opts, 9), "+dmap:", xal_hex_encode_loop(v, 0, v.len(), None))))
                 }

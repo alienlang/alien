@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 204 fns, 0 structs | 67 effectful]
+# [Alien pure view (python) | 205 fns, 0 structs | 68 effectful]
 # effects: sys-exec=14, spawn=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -16,10 +16,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -29,12 +29,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -3726,14 +3726,14 @@ def xal_dbg_extract_maps(tc_mode: str, pos: int, acc: list[XalStrpair]) -> list[
         )
         return xal_dbg_extract_maps(tc_mode, he, acc2)
 
-# Format `s` as an Alien double-quoted string literal escaping `\` and `"`.
+# Format `s` as an Alien double-quoted string literal escaping `\`, `"`, `\n`, `\r`, `\t` and dropping raw controls.
 # local
 def xal_dbg_lisp_str_loop(s: str, i: int, n: int, acc: XalStrlist) -> str:
     if (i >= n):
         return ("\"" + bytes_concat(reverse(acc)) + "\"")
     else:
         c = al_at(s, i)
-        return xal_dbg_lisp_str_loop(s, al_wrap((i + 1)), n, (cons("\\\\", acc) if al_num_eq(c, 92) else (cons("\\\"", acc) if al_num_eq(c, 34) else (cons("\\n", acc) if al_num_eq(c, 10) else cons(bytes_byte(c), acc)))))
+        return xal_dbg_lisp_str_loop(s, al_wrap((i + 1)), n, (cons("\\\\", acc) if al_num_eq(c, 92) else (cons("\\\"", acc) if al_num_eq(c, 34) else (cons("\\n", acc) if al_num_eq(c, 10) else (cons("\\r", acc) if al_num_eq(c, 13) else (cons("\\t", acc) if al_num_eq(c, 9) else (acc if ((c < 32) or al_num_eq(c, 127)) else cons(bytes_byte(c), acc))))))))
 
 # Format a list of strings as an Alien string list literal `("a" "b" ...)`.
 # local
@@ -3804,27 +3804,46 @@ def xal_dbg_elf_valid_p(bs: Any) -> bool:
         )
     )
 
-# Build compiler argv for Linux ELF64 `-g` build using the verified compiler snapshot.
+# Build compiler argv for Linux ELF64 `-g` build using the verified compiler snapshot, placing compiler-side flags after `--`.
 # local
 def xal_dbg_compile_argv(comp_bin: str, target: str, tc_mode: str, man_path: str, out_elf: str, dbg_spec: str) -> XalStrlist:
     is_a64 = al_equal(target, "aarch64-linux")
     o2 = xal_o2_mode_p(tc_mode)
     acr = xal_acr_mode_of(tc_mode)
     vir = xal_verify_ir_mode_p(tc_mode)
+    plus = string_find(tc_mode, "+", 0)
+    tcm = (tc_mode if (plus < 0) else al_sub(tc_mode, 0, plus))
     entry = (("xa-acr-compile-a64-elf-opts" if al_truthy(is_a64) else "xa-acr-compile-elf-opts") if (not al_equal(acr, "")) else ("xa-compile-air-elf-verified" if al_truthy(vir) else ("xa-compile-air-a64-elf-dbg" if al_truthy(is_a64) else "xa-compile-air-m4b-elf-dbg")))
-    args_s = (("(" + ("t " if al_truthy(o2) else "nil ") + ("nil " if al_equal(acr, "acr-coop") else "t ") + "nil \"all\" nil " + dbg_spec + ")") if (not al_equal(acr, "")) else (("(\"all\" t nil nil " + ("t " if al_truthy(o2) else "nil ") + "nil nil " + ("t " if al_truthy(is_a64) else "nil ") + dbg_spec + ")") if al_truthy(vir) else ("(\"all\" t nil nil " + ("t " if al_truthy(o2) else "nil ") + "nil nil " + dbg_spec + ")")))
+    args_s = (("(" + ("t " if al_truthy(o2) else "nil ") + ("nil " if al_equal(acr, "acr-coop") else "t ") + "nil \"all\" nil " + dbg_spec + ")") if (not al_equal(acr, "")) else (("(\"all\" t nil t " + ("t " if al_truthy(o2) else "nil ") + "nil nil " + ("t " if al_truthy(is_a64) else "nil ") + dbg_spec + ")") if al_truthy(vir) else ("(\"all\" t nil t " + ("t " if al_truthy(o2) else "nil ") + "nil nil " + dbg_spec + ")")))
     b0 = [comp_bin, "--call", entry, "--aln-manifest", man_path, "--args", args_s, "--out-elf", out_elf]
-    b1 = (append(b0, ["--strict-types"]) if (string_find(tc_mode, "strict", 0) >= 0) else (append(b0, ["--no-typecheck"]) if (string_find(tc_mode, "notc", 0) >= 0) else b0))
-    b2 = (
-        append(b1, ["--fp-contract=fast"])
-        if (string_find(tc_mode, "+fp-contract=fast", 0) >= 0)
-        else b1
-    )
+    b1 = (append(b0, ["--strict-types"]) if al_equal(tcm, "strict") else (append(b0, ["--no-typecheck"]) if al_equal(tcm, "notc") else b0))
     lse = (xal_a64_lse_dd_flag(tc_mode) if al_truthy(is_a64) else None)
-    if al_truthy(lse):
-        return append(b2, [lse])
+    dp = (xal_a64_dp_dd_flag(tc_mode) if al_truthy(is_a64) else None)
+    fpc = al_bool((string_find(tc_mode, "+fp-contract=fast", 0) >= 0))
+    extra = append(
+        (["--verify-ir"] if al_truthy(vir) else None),
+        append(
+            (["--fp-contract=fast"] if al_truthy(fpc) else None),
+            append(([lse] if al_truthy(lse) else None), ([dp] if al_truthy(dp) else None))
+        )
+    )
+    if al_truthy(extra):
+        return append(b1, cons("--", extra))
     else:
-        return b2
+        return b1
+
+# Re-verify every manifest source file still matches its pre-compile digest before publishing to the cache.
+# local
+# !caps: (!fs-ro !try)
+def xal_dbg_hashes_match_p(ps: XalStrlist, hs: XalStrlist) -> bool:
+    if (ps is None):
+        return al_bool((hs is None))
+    elif (hs is None):
+        return None
+    elif (xal_read_matching_source(head(ps), head(hs)) is None):
+        return None
+    else:
+        return xal_dbg_hashes_match_p(tail(ps), tail(hs))
 
 # Read a little-endian unsigned 64-bit integer from `bs` at byte offset `off`.
 # local
@@ -3905,45 +3924,52 @@ def xal_dbg_ensure_elf(target: str, abs_paths: XalStrlist, ord_hashes: XalStrlis
             tmp_sha = (sha_path + ".tmp." + tag)
             pmaps = xal_dbg_extract_maps(tc_mode, 0, None)
             dspec = ("(" + xal_dbg_lisp_str_loop(cwd, 0, al_len(cwd), None) + " " + xal_dbg_lisp_slist(reverse(abs_paths), None) + " () " + xal_dbg_lisp_plist(pmaps, None) + " nil)")
-            _wm = bytes_write_file(bytes_concat(xal_macho_man_lines(abs_paths, None)), tmp_man, 384)
-            ex = sys_exec(xal_dbg_compile_argv(comp_bin, target, tc_mode, tmp_man, tmp_elf, dspec), "")
-            xa_try((lambda : sys_unlink(tmp_man)))
-            if (not al_num_eq(head(ex), 0)):
-                xa_try((lambda : sys_unlink(tmp_elf)))
-                return (None, None, ("-g ELF64 compile failed: " + nth(2, ex) + head(tail(ex))))
+            wm_ok = bytes_write_file(bytes_concat(xal_macho_man_lines(abs_paths, None)), tmp_man, 384)
+            if (not al_truthy(wm_ok)):
+                xa_try((lambda : sys_unlink(tmp_man)))
+                return (None, None, "Cannot write temporary manifest for -g ELF64 build")
             else:
-                bs0 = xal_read_input(tmp_elf)
-                if (not al_truthy(xal_dbg_elf_valid_p(bs0))):
+                ex = sys_exec(xal_dbg_compile_argv(comp_bin, target, tc_mode, tmp_man, tmp_elf, dspec), "")
+                xa_try((lambda : sys_unlink(tmp_man)))
+                if (not al_num_eq(head(ex), 0)):
                     xa_try((lambda : sys_unlink(tmp_elf)))
-                    return (None, None, "Invalid ELF64 binary emitted for -g build")
+                    return (None, None, ("-g ELF64 compile failed: " + nth(2, ex) + head(tail(ex))))
+                elif (not al_truthy(xal_dbg_hashes_match_p(abs_paths, ord_hashes))):
+                    xa_try((lambda : sys_unlink(tmp_elf)))
+                    return (None, None, "Source changed during -g ELF64 build")
                 else:
-                    bs = xal_dbg_patch_bss_size(bs0, bss_size)
-                    if (bs is None):
+                    bs0 = xal_read_input(tmp_elf)
+                    if (not al_truthy(xal_dbg_elf_valid_p(bs0))):
                         xa_try((lambda : sys_unlink(tmp_elf)))
-                        return (None, None, "Cannot patch RW PT_LOAD p_memsz for --bss-size in -g ELF64")
+                        return (None, None, "Invalid ELF64 binary emitted for -g build")
                     else:
-                        wrote_p = (True if al_num_eq(bss_size, 180224) else bytes_write_file(bs, tmp_elf, 384))
-                        dig = xal_sha256_hex(("ELF-DBG-V1\n" + dkey + "\n" + bs))
-                        ch_ok = (
-                            al_bool(al_num_eq(head(sys_exec(["/bin/chmod", "0600", tmp_elf], "")), 0))
-                            if al_truthy(wrote_p)
-                            else None
-                        )
-                        pub_ok = (
-                            (
-                                (sys_rename(tmp_sha, sha_path) if al_truthy(sys_rename(tmp_elf, elf_path)) else None)
-                                if al_truthy(bytes_write_file(dig, tmp_sha, 384))
+                        bs = xal_dbg_patch_bss_size(bs0, bss_size)
+                        if (bs is None):
+                            xa_try((lambda : sys_unlink(tmp_elf)))
+                            return (None, None, "Cannot patch RW PT_LOAD p_memsz for --bss-size in -g ELF64")
+                        else:
+                            wrote_p = (True if al_num_eq(bss_size, 180224) else bytes_write_file(bs, tmp_elf, 384))
+                            dig = xal_sha256_hex(("ELF-DBG-V1\n" + dkey + "\n" + bs))
+                            ch_ok = (
+                                al_bool(al_num_eq(head(sys_exec(["/bin/chmod", "0600", tmp_elf], "")), 0))
+                                if al_truthy(wrote_p)
                                 else None
                             )
-                            if al_truthy(ch_ok)
-                            else None
-                        )
-                        if al_truthy(pub_ok):
-                            return (bs, None, None)
-                        else:
-                            xa_try((lambda : sys_unlink(tmp_elf)))
-                            xa_try((lambda : sys_unlink(tmp_sha)))
-                            return (None, None, ("Cannot publish cached -g ELF64 binary: " + elf_path))
+                            pub_ok = (
+                                (
+                                    (sys_rename(tmp_sha, sha_path) if al_truthy(sys_rename(tmp_elf, elf_path)) else None)
+                                    if al_truthy(bytes_write_file(dig, tmp_sha, 384))
+                                    else None
+                                )
+                                if al_truthy(ch_ok)
+                                else None
+                            )
+                            if al_truthy(pub_ok):
+                                return (bs, None, None)
+                            else:
+                                xa_try((lambda : sys_unlink(tmp_elf)))
+                                xa_try((lambda : sys_unlink(tmp_sha)))
+                                return (None, None, ("Cannot publish cached -g ELF64 binary: " + elf_path))
 
 # Whole-program cached Linux ELF64 `-g` builder preserving full DWARF sections across all manifest modules.
 # !caps: (!io !fs !exec !actors !try)

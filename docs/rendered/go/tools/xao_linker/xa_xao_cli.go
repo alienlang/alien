@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 61 fns, 0 structs | 36 effectful]
+// [Alien pure view (go) | 62 fns, 0 structs | 36 effectful]
 // effects: sys-exec=21
 package alien
 
@@ -212,6 +212,18 @@ func xalHexEncodeLoop(s string, i int64, n int64, acc XalStrlist) string {
 	}
 }
 
+// True when `s` contains any ASCII control byte (< 32 or DEL) unsafe in `--debug-prefix-map`.
+// local
+func xalDbgCtrlP(s string, i int64, n int64) bool {
+	if (i >= n) {
+		return nil
+	} else if ((alAt(s, i) < 32) || (alAt(s, i) == 127)) {
+		return true
+	} else {
+		return xalDbgCtrlP(s, alWrap((i + 1)), n)
+	}
+}
+
 // Replace or set the leading typecheck prefix (before the first `+`) in slot 9 of `opts`.
 // local
 func xalTcSetPrefix(cur string, pfx string) string {
@@ -340,6 +352,8 @@ func xalParseCli(args XalStrlist, opts []any) any {
 				v := alHead(rem)
 				if (stringFind(v, "=", 0) <= 0) {
 					return alValues(nil, alCat("Invalid --debug-prefix-map (expected OLD=NEW with non-empty OLD): ", v))
+				} else if alTruthy(xalDbgCtrlP(v, 0, alLen(v))) {
+					return alValues(nil, "Invalid --debug-prefix-map (control characters are not allowed)")
 				} else {
 					return xalParseCli(
 						alTail(rem),

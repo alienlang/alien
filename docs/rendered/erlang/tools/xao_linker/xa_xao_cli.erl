@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 61 fns, 0 structs | 36 effectful]
+% [Alien pure view (erlang) | 62 fns, 0 structs | 36 effectful]
 % effects: sys-exec=21
 -module(alien_mod).
 -export([xal_parse_cli/2, xalj_hex_nibble/1, xalj_json_esc_char/1, xalj_cont_at_p/5, xalj_utf8_len/3, xalj_json_esc_loop/5, xal_json_esc_loop/4, xal_json_str/1, xal_json_bool/1, xal_print_build_json/1, xal_print_build_text/1, xal_st_name_escape/0, xal_st_hex_ok_p/1, xal_st_cache_checks_1/0, xal_st_cache_dir_checks/1, xal_st_refused_dir_check/1, xal_st_alias_expect_hit/7, xal_st_alias_expect_ok/6, xal_st_cli_alias_reject/8, xal_st_cache_alias_checks/1, xal_st_mk_entries/3, xal_st_cache_entry_checks/1, xal_st_moved_plan_check/1, xal_st_bad_comp_script/0, xal_st_unsigned_p/1, xal_st_compiler_output_check/1, xal_st_cache_checks/0, xal_st_a64_xao6_and_parse/0, xal_st_a64_link_and_relocs/0, xal_st_a64_veneer_and_guards/0, xal_st_a64_fwd_veneer_and_guards/0, xal_st_init_freeze_top_order/0, xal_st_check_btbl_elf/6, xal_st_btbl_short_clo_guards/1, xal_st_btbl_and_xao7/0, xal_st_reloc_slice_bias/0, xal_st_btbl_framing/0, xal_st_a64_tests/0, xal_st_xif_write_units/4, xal_st_xif_backends/7, xal_st_xif_build_on/7, xal_st_xif_build/5, xal_st_which_in/2, xal_st_which_local/1, xal_st_which/1, xal_st_find_qemu/0, xal_st_xif_resolution/1, xal_st_xif_t9c_cross_unit/1, xal_st_xif_adt_bases/2, xal_st_r16_malformed/0, xal_st_r18_alias_chain_loop/4, xal_st_r18_alias_chain/2, xal_st_r16_xao_checks/2, xal_run_self_test_all/1]).
@@ -21,6 +21,18 @@ xal_hex_encode_loop(S, I, N, Acc) ->
                 N,
                 [xalj_hex_nibble((B band 15)) | al_cons(xalj_hex_nibble(((B bsr 4) band 15)), Acc)]
             )
+    end.
+
+%% True when `s` contains any ASCII control byte (< 32 or DEL) unsafe in `--debug-prefix-map`.
+% local
+% -spec xal_dbg_ctrl_p(string(), integer(), integer()) -> boolean().
+xal_dbg_ctrl_p(S, I, N) ->
+    case (I >= N) of
+        true -> nil;
+        false -> case ((al_at(S, I) < 32) orelse (al_at(S, I) =:= 127)) of
+            true -> true;
+            false -> xal_dbg_ctrl_p(S, al_wrap((I + 1)), N)
+        end
     end.
 
 %% Replace or set the leading typecheck prefix (before the first `+`) in slot 9 of `opts`.
@@ -158,11 +170,13 @@ xal_parse_cli(Args, Opts) ->
                                                                             V = al_car(Rem),
                                                                             case (string_find(V, "=", 0) =< 0) of
                                                                                 true -> {values, nil, ("Invalid --debug-prefix-map (expected OLD=NEW with non-empty OLD): " ++ V)};
-                                                                                false ->
-                                                                                    xal_parse_cli(
+                                                                                false -> case al_truthy(xal_dbg_ctrl_p(V, 0, al_len(V))) of
+                                                                                    true -> {values, nil, "Invalid --debug-prefix-map (control characters are not allowed)"};
+                                                                                    false -> xal_parse_cli(
                                                                                         al_cdr(Rem),
                                                                                         al_put(Opts, 9, (al_at(Opts, 9) ++ "+dmap:" ++ xal_hex_encode_loop(V, 0, al_len(V), nil)))
                                                                                     )
+                                                                                end
                                                                             end
                                                                     end;
                                                                     false -> case (Flag =:= "--manifest") of

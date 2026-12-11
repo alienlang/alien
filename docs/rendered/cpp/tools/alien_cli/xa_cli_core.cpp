@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 221 fns, 0 structs | 53 effectful]
+// [Alien pure view (cpp) | 234 fns, 0 structs | 53 effectful]
 // effects: sys-exec=7
 
 #include <any>
@@ -310,8 +310,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -434,7 +433,12 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -3625,6 +3629,22 @@ template <typename A = AlVal>
 }
 
 /// Collect every symbol token appearing in `stk` (including quoted/quasiquoted forms) plus `alias/` prefixes.
+/// Index of the last `/` byte in `s`, or -1 when absent.
+// local
+[[nodiscard]] int64_t xac_warn_last_slash(std::string s, int64_t i, int64_t n, int64_t last) {
+  if (i >= n) {
+    return last;
+  } else {
+    return xac_warn_last_slash(
+      s,
+      al_fx_add(i, int64_t{1}),
+      n,
+      ((al_at(s, i) == int64_t{47}) ? i : last)
+    );
+  }
+}
+
+/// Collect every symbol token appearing in `stk` (including quoted/quasiquoted forms) plus module qualifiers.
 // local
 [[nodiscard]] XacStrSet xac_warn_collect_syms_stk(std::vector<AlVal> stk, XacStrSet acc) {
   if (al_list_empty(stk)) {
@@ -3634,7 +3654,7 @@ template <typename A = AlVal>
     const auto rest = al_tail(stk);
     if (al_is_sym(x) && (!al_is_null(x))) {
       const auto s = al_string_downcase(al_str(x));
-      const auto sl = al_string_find(s, "/", int64_t{0});
+      const auto sl = xac_warn_last_slash(s, int64_t{0}, al_len(s), int64_t{-1});
       const auto a1 = al_put(acc, s, true);
       const auto a2 = al_if((sl > int64_t{0}), [&]() { return al_put(a1, al_cat("@pfx:", al_sub(s, int64_t{0}, al_fx_add(sl, int64_t{1}))), true); }, [&]() { return a1; });
       return xac_warn_collect_syms_stk(rest, a2);
@@ -3684,25 +3704,27 @@ template <typename A = AlVal>
   }
 }
 
-/// Build per-form symbol presence counts across all top-level forms.
+/// Build per-form symbol presence counts across all non-import top-level forms so imports never self-count.
 // local
 [[nodiscard]] XacStrIntMap xac_warn_count_forms(std::vector<AlVal> forms, XacStrIntMap cnts) {
   if (al_list_empty(forms)) {
     return cnts;
+  } else if (al_equal(xac_warn_head(al_head(forms)), "import")) {
+    return xac_warn_count_forms(al_tail(forms), cnts);
   } else {
     const auto fset = xac_warn_collect_syms_stk(std::vector<AlVal>{al_head(forms)}, {});
     return xac_warn_count_forms(al_tail(forms), xac_warn_bump_counts(al_map_keys(fset), cnts));
   }
 }
 
-/// True when any symbol in `:only` list `xs` has ref-count > 1 in `cnts`.
+/// True when any symbol in `:only` list `xs` appears in at least one non-import top-level form.
 // local
 [[nodiscard]] bool xac_warn_any_only_used_p(AlVal xs, XacStrIntMap cnts) {
   if (!al_is_pair(xs)) {
     return false;
   } else {
     const auto nm = xac_warn_sym_str(al_head(xs));
-    if ((al_len(nm) > int64_t{0}) && (al_map_get_or(cnts, nm, int64_t{0}) > int64_t{1})) {
+    if ((al_len(nm) > int64_t{0}) && (al_map_get_or(cnts, nm, int64_t{0}) > int64_t{0})) {
       return true;
     } else {
       return xac_warn_any_only_used_p(al_tail(xs), cnts);
@@ -3710,7 +3732,7 @@ template <typename A = AlVal>
   }
 }
 
-/// Inspect one `(import ...)` form and return a warning tuple `(vec "unused" sym msg "")` or nil.
+/// Inspect one `(import ...)` form and return a warning tuple `(vec "unused" sym msg "" 'import)` or nil.
 // local
 [[nodiscard]] AlVal xac_warn_check_import(AlVal f, XacStrIntMap cnts, XacStrSet exps) {
   if (!(al_is_pair(al_tail(f)) && al_is_pair(al_tail(al_tail(f))))) {
@@ -3729,6 +3751,7 @@ template <typename A = AlVal>
           mod_nm,
           al_cat("unused import '", mod_nm, "' (alias '", al, "')"),
           "",
+          al_sym("import"),
         };
       } else {
         return nullptr;
@@ -3736,7 +3759,13 @@ template <typename A = AlVal>
     } else if (al_equal(kw, ":only") && al_is_pair(arg)) {
       if ((!(xac_warn_any_only_used_p(arg, cnts))) &&
         (al_map_get_or(cnts, al_cat("@pfx:", mod_nm, "/"), int64_t{0}) == int64_t{0})) {
-        return std::vector<AlVal>{"unused", mod_nm, al_cat("unused import '", mod_nm, "'"), ""};
+        return std::vector<AlVal>{
+          "unused",
+          mod_nm,
+          al_cat("unused import '", mod_nm, "'"),
+          "",
+          al_sym("import"),
+        };
       } else {
         return nullptr;
       }
@@ -3765,7 +3794,13 @@ template <typename A = AlVal>
           al_tail(forms),
           cnts,
           exps,
-          al_cons(std::vector<AlVal>{"unused", nm, al_cat("unused private function '", nm, "'"), ""}, acc)
+          al_cons(std::vector<AlVal>{
+            "unused",
+            nm,
+            al_cat("unused private function '", nm, "'"),
+            "",
+            al_sym("def"),
+          }, acc)
         );
       } else {
         return xac_warn_top_unused(al_tail(forms), cnts, exps, acc);
@@ -3784,29 +3819,82 @@ template <typename A = AlVal>
   }
 }
 
+/// Collect bare nullary constructor names from `(data TypeName Ctor1 (Ctor2 ...) ...)` clauses into `acc`.
+// local
+[[nodiscard]] XacStrSet xac_warn_add_data_ctors(AlVal cs, XacStrSet acc) {
+  if (!al_is_pair(cs)) {
+    return acc;
+  } else {
+    const auto c = al_head(cs);
+    return xac_warn_add_data_ctors(
+      al_tail(cs),
+      al_if((al_is_sym(c) && (!al_is_null(c))), [&]() { return al_put(acc, al_string_downcase(al_str(c)), true); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Collect all nullary `(data ...)` constructor names declared in `forms` into a lowercase name set.
+// local
+[[nodiscard]] XacStrSet xac_warn_collect_ctors(std::vector<AlVal> forms, XacStrSet acc) {
+  if (al_list_empty(forms)) {
+    return acc;
+  } else {
+    const auto f = al_head(forms);
+    const auto h = xac_warn_head(f);
+    if (al_equal(h, "data") && al_is_pair(al_tail(f)) && al_is_pair(al_tail(al_tail(f)))) {
+      return xac_warn_collect_ctors(
+        al_tail(forms),
+        xac_warn_add_data_ctors(al_tail(al_tail(f)), acc)
+      );
+    } else {
+      return xac_warn_collect_ctors(al_tail(forms), acc);
+    }
+  }
+}
+
+/// True when symbol `p` in a `match` pattern binds a local variable (not wildcard, bool, keyword, qualified, or nullary ctor).
+// local
+[[nodiscard]] bool xac_warn_pat_var_p(AlVal p, XacStrSet ctors) {
+  if (!(al_is_sym(p) && (!al_is_null(p)))) {
+    return false;
+  } else {
+    const auto raw = al_str(p);
+    if (al_len(raw) == int64_t{0}) {
+      return false;
+    } else {
+      const auto c0 = al_at_c<0>(raw);
+      const auto low = al_string_downcase(raw);
+      return ((!(c0 == int64_t{58})) &&
+        (al_string_find(raw, "/", int64_t{0}) < int64_t{0}) &&
+        (!(al_has(ctors, low))) &&
+        (!(al_equal(low, "_"))) &&
+        (!(al_equal(low, "t"))) &&
+        (!(al_equal(low, "nil"))) &&
+        (!(al_equal(low, "else"))) &&
+        (!(al_equal(low, "&rest"))));
+    }
+  }
+}
+
 /// Bind pattern variables from a `match` pattern into `env`.
 // local
-[[nodiscard]] XacStrSet xac_warn_bind_pat_stk(std::vector<AlVal> stk, XacStrSet env) {
+[[nodiscard]] XacStrSet xac_warn_bind_pat_stk(std::vector<AlVal> stk, XacStrSet ctors, XacStrSet env) {
   if (al_list_empty(stk)) {
     return env;
   } else {
     const auto p = al_head(stk);
     const auto rest = al_tail(stk);
-    if (al_is_sym(p) && (!al_is_null(p))) {
-      const auto nm = al_string_downcase(al_str(p));
-      return xac_warn_bind_pat_stk(
-        rest,
-        al_if(al_equal(nm, "_"), [&]() { return env; }, [&]() { return al_put(env, nm, true); })
-      );
+    if (xac_warn_pat_var_p(p, ctors)) {
+      return xac_warn_bind_pat_stk(rest, ctors, al_put(env, al_string_downcase(al_str(p)), true));
     } else if (al_is_pair(p)) {
       const auto h = xac_warn_sym_str(al_head(p));
       if (al_equal(h, "quote") || al_equal(h, "quasiquote")) {
-        return xac_warn_bind_pat_stk(rest, env);
+        return xac_warn_bind_pat_stk(rest, ctors, env);
       } else {
-        return xac_warn_bind_pat_stk(xac_warn_push_list(al_tail(p), rest), env);
+        return xac_warn_bind_pat_stk(xac_warn_push_list(al_tail(p), rest), ctors, env);
       }
     } else {
-      return xac_warn_bind_pat_stk(rest, env);
+      return xac_warn_bind_pat_stk(rest, ctors, env);
     }
   }
 }
@@ -3866,22 +3954,37 @@ template <typename A = AlVal>
   }
 }
 
+/// Push `case` clause body expressions onto `stk`, skipping quoted key datums.
+// local
+[[nodiscard]] std::vector<AlVal> xac_warn_push_case_free(AlVal cls, std::vector<AlVal> stk) {
+  if (!al_is_pair(cls)) {
+    return stk;
+  } else {
+    const auto cl = al_head(cls);
+    return xac_warn_push_case_free(
+      al_tail(cls),
+      al_if((al_is_pair(cl) && al_is_pair(al_tail(cl))), [&]() { return xac_warn_push_qlist(al_tail(cl), int64_t{0}, stk); }, [&]() { return stk; })
+    );
+  }
+}
+
 /// Push `match` clause bodies onto `stk` only for clauses whose pattern does not shadow `target`.
 // local
-[[nodiscard]] std::vector<AlVal> xac_warn_push_match_free(AlVal cls, std::string target, std::vector<AlVal> stk) {
+[[nodiscard]] std::vector<AlVal> xac_warn_push_match_free(AlVal cls, std::string target, XacStrSet ctors, std::vector<AlVal> stk) {
   if (!al_is_pair(cls)) {
     return stk;
   } else {
     const auto cl = al_head(cls);
     if (al_is_pair(cl) &&
-      (!(al_has(xac_warn_bind_pat_stk(std::vector<AlVal>{al_head(cl)}, {}), target)))) {
+      (!(al_has(xac_warn_bind_pat_stk(std::vector<AlVal>{al_head(cl)}, ctors, {}), target)))) {
       return xac_warn_push_match_free(
         al_tail(cls),
         target,
+        ctors,
         xac_warn_push_qlist(al_tail(cl), int64_t{0}, stk)
       );
     } else {
-      return xac_warn_push_match_free(al_tail(cls), target, stk);
+      return xac_warn_push_match_free(al_tail(cls), target, ctors, stk);
     }
   }
 }
@@ -3908,7 +4011,7 @@ template <typename A = AlVal>
 
 /// Explicit-stack lexical free-variable check: true when `target` appears free in `stk` (or a local macro call could capture it).
 // local
-[[nodiscard]] bool xac_warn_free_stk(std::string target, XacStrSet macs, std::vector<AlVal> stk) {
+[[nodiscard]] bool xac_warn_free_stk(std::string target, std::pair<XacStrSet, XacStrSet> ctx, std::vector<AlVal> stk) {
   if (al_list_empty(stk)) {
     return false;
   } else {
@@ -3920,60 +4023,63 @@ template <typename A = AlVal>
       if ((qq == int64_t{0}) && al_equal(al_string_downcase(al_str(ex)), target)) {
         return true;
       } else {
-        return xac_warn_free_stk(target, macs, rest);
+        return xac_warn_free_stk(target, ctx, rest);
       }
     } else if (!al_is_pair(ex)) {
-      return xac_warn_free_stk(target, macs, rest);
+      return xac_warn_free_stk(target, ctx, rest);
     } else {
       const auto h = xac_warn_sym_str(al_head(ex));
       const auto args = al_tail(ex);
-      if (al_equal(h, "quote")) {
-        return xac_warn_free_stk(target, macs, rest);
+      if ((qq == int64_t{0}) && al_equal(h, "quote")) {
+        return xac_warn_free_stk(target, ctx, rest);
       } else if (al_equal(h, "quasiquote")) {
         return xac_warn_free_stk(
           target,
-          macs,
+          ctx,
           xac_warn_push_qlist(args, al_fx_add(qq, int64_t{1}), rest)
         );
       } else if (al_equal(h, "unquote") || al_equal(h, "unquote-splicing")) {
         if (qq > int64_t{0}) {
           return xac_warn_free_stk(
             target,
-            macs,
+            ctx,
             xac_warn_push_qlist(args, al_fx_sub(qq, int64_t{1}), rest)
           );
         } else {
-          return xac_warn_free_stk(target, macs, rest);
+          return xac_warn_free_stk(target, ctx, rest);
         }
       } else if (qq > int64_t{0}) {
         return xac_warn_free_stk(
           target,
-          macs,
+          ctx,
           al_cons(al_cons(al_head(ex), qq), al_cons(al_cons(al_tail(ex), qq), rest))
         );
-      } else if (al_has(macs, h)) {
+      } else if (al_has(al_head(ctx), h)) {
         return true;
-      } else if (al_equal(h, "let") && al_is_pair(args)) {
-        const auto named = (al_is_sym(al_head(args)) && (!al_is_null(al_head(args))) && al_is_pair(al_tail(args)));
+      } else if ((al_equal(h, "let") || al_equal(h, "par-let")) && al_is_pair(args)) {
+        const auto named = (al_equal(h, "let") &&
+          al_is_sym(al_head(args)) &&
+          (!al_is_null(al_head(args))) &&
+          al_is_pair(al_tail(args)));
         const auto lname = al_if(al_truthy(named), [&]() { return xac_warn_sym_str(al_head(args)); }, [&]() { return ""; });
         const auto bnds = al_if(al_truthy(named), [&]() { return al_nth(int64_t{1}, args); }, [&]() { return al_head(args); });
         const auto body = al_if(al_truthy(named), [&]() { return al_tail(al_tail(args)); }, [&]() { return al_tail(args); });
         const auto s1 = xac_warn_push_let_inits(bnds, rest);
         const auto s2 = al_if((al_equal(lname, target) || xac_warn_bnds_bind_p(bnds, target)), [&]() { return s1; }, [&]() { return xac_warn_push_qlist(body, int64_t{0}, s1); });
-        return xac_warn_free_stk(target, macs, s2);
+        return xac_warn_free_stk(target, ctx, s2);
       } else if (al_equal(h, "let*") && al_is_pair(args)) {
         return xac_warn_free_stk(
           target,
-          macs,
+          ctx,
           xac_warn_push_letstar_free(al_head(args), al_tail(args), target, rest)
         );
       } else if (al_equal(h, "lambda") && al_is_pair(args)) {
         if (al_has(xac_warn_bind_params(al_head(args), {}), target)) {
-          return xac_warn_free_stk(target, macs, rest);
+          return xac_warn_free_stk(target, ctx, rest);
         } else {
           return xac_warn_free_stk(
             target,
-            macs,
+            ctx,
             xac_warn_push_qlist(xac_warn_skip_ret_eff(al_tail(args)), int64_t{0}, rest)
           );
         }
@@ -3982,23 +4088,35 @@ template <typename A = AlVal>
         al_is_pair(al_tail(args))) {
         const auto s1 = al_cons(al_cons(al_nth(int64_t{1}, args), int64_t{0}), rest);
         const auto s2 = al_if(al_has(xac_warn_bind_params(al_head(args), {}), target), [&]() { return s1; }, [&]() { return xac_warn_push_qlist(al_tail(al_tail(args)), int64_t{0}, s1); });
-        return xac_warn_free_stk(target, macs, s2);
-      } else if (al_equal(h, "match") && al_is_pair(args)) {
+        return xac_warn_free_stk(target, ctx, s2);
+      } else if (al_equal(h, "case") && al_is_pair(args)) {
         return xac_warn_free_stk(
           target,
-          macs,
-          al_cons(al_cons(al_head(args), int64_t{0}), xac_warn_push_match_free(al_tail(args), target, rest))
+          ctx,
+          al_cons(al_cons(al_head(args), int64_t{0}), xac_warn_push_case_free(al_tail(args), rest))
+        );
+      } else if ((al_equal(h, "match") || al_equal(h, "recv-match-timeout")) && al_is_pair(args)) {
+        return xac_warn_free_stk(
+          target,
+          ctx,
+          al_cons(al_cons(al_head(args), int64_t{0}), xac_warn_push_match_free(al_tail(args), target, al_tail(ctx), rest))
+        );
+      } else if (al_equal(h, "recv-match")) {
+        return xac_warn_free_stk(
+          target,
+          ctx,
+          xac_warn_push_match_free(args, target, al_tail(ctx), rest)
         );
       } else {
-        return xac_warn_free_stk(target, macs, xac_warn_push_qlist(ex, int64_t{0}, rest));
+        return xac_warn_free_stk(target, ctx, xac_warn_push_qlist(ex, int64_t{0}, rest));
       }
     }
   }
 }
 
-/// Push `(vec expr env qq)` frames for a list of expressions onto `stk`.
+/// Push `(vec expr env qq lenv)` frames for a list of expressions onto `stk`.
 // local
-[[nodiscard]] std::vector<std::vector<AlVal>> xac_warn_push_frames(AlVal xs, XacStrSet env, int64_t qq, std::vector<std::vector<AlVal>> stk) {
+[[nodiscard]] std::vector<std::vector<AlVal>> xac_warn_push_frames(AlVal xs, XacStrSet env, int64_t qq, XacStrSet lenv, std::vector<std::vector<AlVal>> stk) {
   if (!al_is_pair(xs)) {
     return stk;
   } else {
@@ -4006,23 +4124,42 @@ template <typename A = AlVal>
       al_tail(xs),
       env,
       qq,
-      al_cons(std::vector<AlVal>{al_head(xs), env, qq}, stk)
+      lenv,
+      al_cons(std::vector<AlVal>{al_head(xs), env, qq, lenv}, stk)
     );
   }
 }
 
-/// Check all bindings of one `let` form for unused/shadow warnings and return `(vec body-env new-stk new-warns)`.
+/// Check all bindings of one `let`/`par-let` form for unused/shadow warnings and return `(vec body-env new-stk new-warns)`.
 // local
-[[nodiscard]] std::vector<AlVal> xac_warn_check_let(AlVal bnds, AlVal body, XacStrSet env, XacStrSet benv, int64_t mask, XacStrSet macs, std::string fn, std::vector<std::vector<AlVal>> stk, std::vector<std::vector<AlVal>> warns) {
+[[nodiscard]] std::vector<AlVal> xac_warn_check_let(AlVal bnds, AlVal body, XacStrSet env, XacStrSet benv, XacStrSet lenv, XacStrSet blenv, int64_t mask, std::pair<XacStrSet, XacStrSet> ctx, std::string fn, std::string lbl, std::vector<std::vector<AlVal>> stk, std::vector<std::vector<AlVal>> warns) {
   if (!al_is_pair(bnds)) {
-    return std::vector<AlVal>{benv, xac_warn_push_frames(body, benv, int64_t{0}, stk), warns};
+    return std::vector<AlVal>{
+      benv,
+      xac_warn_push_frames(body, benv, int64_t{0}, blenv, stk),
+      warns,
+    };
   } else {
     const auto b = al_head(bnds);
     if (!(al_is_pair(b) && al_is_pair(al_tail(b)))) {
-      return xac_warn_check_let(al_tail(bnds), body, env, benv, mask, macs, fn, stk, warns);
+      return xac_warn_check_let(
+        al_tail(bnds),
+        body,
+        env,
+        benv,
+        lenv,
+        blenv,
+        mask,
+        ctx,
+        fn,
+        lbl,
+        stk,
+        warns
+      );
     } else {
       const auto nm = xac_warn_binder_name(al_head(b));
       const auto ign = xac_warn_ignored_p(nm);
+      const auto stag = (al_has(lenv, nm) ? al_sym("shadow-local") : al_sym("shadow-param"));
       const auto w1 = [&]() -> AlVal {
         if ((!al_truthy(ign)) && (!((mask & int64_t{2}) == int64_t{0})) && al_has(env, nm)) {
           return al_cons(std::vector<AlVal>{
@@ -4030,6 +4167,7 @@ template <typename A = AlVal>
             nm,
             al_cat("variable '", nm, "' shadows outer binding"),
             fn,
+            stag,
           }, warns);
         } else {
           return warns;
@@ -4038,22 +4176,32 @@ template <typename A = AlVal>
       const auto w2 = [&]() -> AlVal {
         if ((!al_truthy(ign)) &&
           (!((mask & int64_t{1}) == int64_t{0})) &&
-          (!(xac_warn_free_stk(nm, macs, xac_warn_push_qlist(body, int64_t{0}, {}))))) {
-          return al_cons(std::vector<AlVal>{"unused", nm, al_cat("unused variable '", nm, "' in let"), fn}, w1);
+          (!(xac_warn_free_stk(nm, ctx, xac_warn_push_qlist(body, int64_t{0}, {}))))) {
+          return al_cons(std::vector<AlVal>{
+            "unused",
+            nm,
+            al_cat("unused variable '", nm, "' in ", lbl),
+            fn,
+            al_sym("unused"),
+          }, w1);
         } else {
           return w1;
         }
       }();
       const auto benv2 = al_if(al_equal(nm, ""), [&]() { return benv; }, [&]() { return al_put(benv, nm, true); });
+      const auto blenv2 = al_if(al_equal(nm, ""), [&]() { return blenv; }, [&]() { return al_put(blenv, nm, true); });
       return xac_warn_check_let(
         al_tail(bnds),
         body,
         env,
         benv2,
+        lenv,
+        blenv2,
         mask,
-        macs,
+        ctx,
         fn,
-        al_cons(std::vector<AlVal>{al_nth(int64_t{1}, b), env, int64_t{0}}, stk),
+        lbl,
+        al_cons(std::vector<AlVal>{al_nth(int64_t{1}, b), env, int64_t{0}, lenv}, stk),
         w2
       );
     }
@@ -4062,16 +4210,17 @@ template <typename A = AlVal>
 
 /// Check all bindings of one `let*` form sequentially for unused/shadow warnings and return `(vec new-stk new-warns)`.
 // local
-[[nodiscard]] std::vector<AlVal> xac_warn_check_letstar(AlVal bnds, AlVal body, XacStrSet env, int64_t mask, XacStrSet macs, std::string fn, std::vector<std::vector<AlVal>> stk, std::vector<std::vector<AlVal>> warns) {
+[[nodiscard]] std::vector<AlVal> xac_warn_check_letstar(AlVal bnds, AlVal body, XacStrSet env, XacStrSet lenv, int64_t mask, std::pair<XacStrSet, XacStrSet> ctx, std::string fn, std::vector<std::vector<AlVal>> stk, std::vector<std::vector<AlVal>> warns) {
   if (!al_is_pair(bnds)) {
-    return std::vector<AlVal>{xac_warn_push_frames(body, env, int64_t{0}, stk), warns};
+    return std::vector<AlVal>{xac_warn_push_frames(body, env, int64_t{0}, lenv, stk), warns};
   } else {
     const auto b = al_head(bnds);
     if (!(al_is_pair(b) && al_is_pair(al_tail(b)))) {
-      return xac_warn_check_letstar(al_tail(bnds), body, env, mask, macs, fn, stk, warns);
+      return xac_warn_check_letstar(al_tail(bnds), body, env, lenv, mask, ctx, fn, stk, warns);
     } else {
       const auto nm = xac_warn_binder_name(al_head(b));
       const auto ign = xac_warn_ignored_p(nm);
+      const auto stag = (al_has(lenv, nm) ? al_sym("shadow-local") : al_sym("shadow-param"));
       const auto w1 = [&]() -> AlVal {
         if ((!al_truthy(ign)) && (!((mask & int64_t{2}) == int64_t{0})) && al_has(env, nm)) {
           return al_cons(std::vector<AlVal>{
@@ -4079,6 +4228,7 @@ template <typename A = AlVal>
             nm,
             al_cat("variable '", nm, "' shadows outer binding"),
             fn,
+            stag,
           }, warns);
         } else {
           return warns;
@@ -4087,50 +4237,77 @@ template <typename A = AlVal>
       const auto w2 = [&]() -> AlVal {
         if ((!al_truthy(ign)) &&
           (!((mask & int64_t{1}) == int64_t{0})) &&
-          (!(xac_warn_free_stk(nm, macs, xac_warn_push_letstar_free(al_tail(bnds), body, nm, {}))))) {
-          return al_cons(std::vector<AlVal>{"unused", nm, al_cat("unused variable '", nm, "' in let*"), fn}, w1);
+          (!(xac_warn_free_stk(nm, ctx, xac_warn_push_letstar_free(al_tail(bnds), body, nm, {}))))) {
+          return al_cons(std::vector<AlVal>{
+            "unused",
+            nm,
+            al_cat("unused variable '", nm, "' in let*"),
+            fn,
+            al_sym("unused"),
+          }, w1);
         } else {
           return w1;
         }
       }();
       const auto env2 = al_if(al_equal(nm, ""), [&]() { return env; }, [&]() { return al_put(env, nm, true); });
+      const auto lenv2 = al_if(al_equal(nm, ""), [&]() { return lenv; }, [&]() { return al_put(lenv, nm, true); });
       return xac_warn_check_letstar(
         al_tail(bnds),
         body,
         env2,
+        lenv2,
         mask,
-        macs,
+        ctx,
         fn,
-        al_cons(std::vector<AlVal>{al_nth(int64_t{1}, b), env, int64_t{0}}, stk),
+        al_cons(std::vector<AlVal>{al_nth(int64_t{1}, b), env, int64_t{0}, lenv}, stk),
         w2
       );
     }
   }
 }
 
+/// Push `case` clause body frames onto `stk`, skipping quoted key datums.
+// local
+[[nodiscard]] std::vector<std::vector<AlVal>> xac_warn_push_case_frames(AlVal cls, XacStrSet env, XacStrSet lenv, std::vector<std::vector<AlVal>> stk) {
+  if (!al_is_pair(cls)) {
+    return stk;
+  } else {
+    const auto cl = al_head(cls);
+    return xac_warn_push_case_frames(
+      al_tail(cls),
+      env,
+      lenv,
+      al_if((al_is_pair(cl) && al_is_pair(al_tail(cl))), [&]() { return xac_warn_push_frames(al_tail(cl), env, int64_t{0}, lenv, stk); }, [&]() { return stk; })
+    );
+  }
+}
+
 /// Push `match` clause bodies onto `stk` with each clause's pattern variables bound.
 // local
-[[nodiscard]] std::vector<std::vector<AlVal>> xac_warn_push_match_frames(AlVal cls, XacStrSet env, std::vector<std::vector<AlVal>> stk) {
+[[nodiscard]] std::vector<std::vector<AlVal>> xac_warn_push_match_frames(AlVal cls, XacStrSet env, XacStrSet lenv, XacStrSet ctors, std::vector<std::vector<AlVal>> stk) {
   if (!al_is_pair(cls)) {
     return stk;
   } else {
     const auto cl = al_head(cls);
     if (al_is_pair(cl)) {
-      const auto env2 = xac_warn_bind_pat_stk(std::vector<AlVal>{al_head(cl)}, env);
+      const auto env2 = xac_warn_bind_pat_stk(std::vector<AlVal>{al_head(cl)}, ctors, env);
+      const auto lenv2 = xac_warn_bind_pat_stk(std::vector<AlVal>{al_head(cl)}, ctors, lenv);
       return xac_warn_push_match_frames(
         al_tail(cls),
         env,
-        xac_warn_push_frames(al_tail(cl), env2, int64_t{0}, stk)
+        lenv,
+        ctors,
+        xac_warn_push_frames(al_tail(cl), env2, int64_t{0}, lenv2, stk)
       );
     } else {
-      return xac_warn_push_match_frames(al_tail(cls), env, stk);
+      return xac_warn_push_match_frames(al_tail(cls), env, lenv, ctors, stk);
     }
   }
 }
 
 /// Explicit-stack body walker collecting unused/shadow warnings for one function.
 // local
-[[nodiscard]] std::vector<std::vector<AlVal>> xac_warn_walk_fn(std::vector<std::vector<AlVal>> stk, int64_t mask, XacStrSet macs, std::string fn, std::vector<std::vector<AlVal>> warns) {
+[[nodiscard]] std::vector<std::vector<AlVal>> xac_warn_walk_fn(std::vector<std::vector<AlVal>> stk, int64_t mask, std::pair<XacStrSet, XacStrSet> ctx, std::string fn, std::vector<std::vector<AlVal>> warns) {
   if (al_list_empty(stk)) {
     return warns;
   } else {
@@ -4138,59 +4315,81 @@ template <typename A = AlVal>
     const auto ex = al_at_c<0>(fr);
     const auto env = al_at_c<1>(fr);
     const auto qq = al_at_c<2>(fr);
+    const auto lenv = al_at_c<3>(fr);
     const auto rest = al_tail(stk);
     if (!al_is_pair(ex)) {
-      return xac_warn_walk_fn(rest, mask, macs, fn, warns);
+      return xac_warn_walk_fn(rest, mask, ctx, fn, warns);
     } else {
       const auto h = xac_warn_sym_str(al_head(ex));
       const auto args = al_tail(ex);
-      if (al_equal(h, "quote")) {
-        return xac_warn_walk_fn(rest, mask, macs, fn, warns);
+      if ((qq == int64_t{0}) && al_equal(h, "quote")) {
+        return xac_warn_walk_fn(rest, mask, ctx, fn, warns);
       } else if (al_equal(h, "quasiquote")) {
         return xac_warn_walk_fn(
-          xac_warn_push_frames(args, env, al_fx_add(qq, int64_t{1}), rest),
+          xac_warn_push_frames(args, env, al_fx_add(qq, int64_t{1}), lenv, rest),
           mask,
-          macs,
+          ctx,
           fn,
           warns
         );
       } else if (al_equal(h, "unquote") || al_equal(h, "unquote-splicing")) {
         if (qq > int64_t{0}) {
           return xac_warn_walk_fn(
-            xac_warn_push_frames(args, env, al_fx_sub(qq, int64_t{1}), rest),
+            xac_warn_push_frames(args, env, al_fx_sub(qq, int64_t{1}), lenv, rest),
             mask,
-            macs,
+            ctx,
             fn,
             warns
           );
         } else {
-          return xac_warn_walk_fn(rest, mask, macs, fn, warns);
+          return xac_warn_walk_fn(rest, mask, ctx, fn, warns);
         }
       } else if (qq > int64_t{0}) {
         return xac_warn_walk_fn(
-          al_cons(std::vector<AlVal>{al_head(ex), env, qq}, al_cons(std::vector<AlVal>{al_tail(ex), env, qq}, rest)),
+          al_cons(std::vector<AlVal>{al_head(ex), env, qq, lenv}, al_cons(std::vector<AlVal>{al_tail(ex), env, qq, lenv}, rest)),
           mask,
-          macs,
+          ctx,
           fn,
           warns
         );
-      } else if (al_equal(h, "let") && al_is_pair(args)) {
-        const auto named = (al_is_sym(al_head(args)) && (!al_is_null(al_head(args))) && al_is_pair(al_tail(args)));
+      } else if ((al_equal(h, "let") || al_equal(h, "par-let")) && al_is_pair(args)) {
+        const auto named = (al_equal(h, "let") &&
+          al_is_sym(al_head(args)) &&
+          (!al_is_null(al_head(args))) &&
+          al_is_pair(al_tail(args)));
         const auto lname = al_if(al_truthy(named), [&]() { return xac_warn_sym_str(al_head(args)); }, [&]() { return ""; });
         const auto bnds = al_if(al_truthy(named), [&]() { return al_nth(int64_t{1}, args); }, [&]() { return al_head(args); });
         const auto body = al_if(al_truthy(named), [&]() { return al_tail(al_tail(args)); }, [&]() { return al_tail(args); });
         const auto benv0 = al_if(al_equal(lname, ""), [&]() { return env; }, [&]() { return al_put(env, lname, true); });
-        const auto r = xac_warn_check_let(bnds, body, env, benv0, mask, macs, fn, rest, warns);
-        return xac_warn_walk_fn(al_at_c<1>(r), mask, macs, fn, al_at_c<2>(r));
+        const auto blenv0 = al_if(al_equal(lname, ""), [&]() { return lenv; }, [&]() { return al_put(lenv, lname, true); });
+        const auto r = xac_warn_check_let(bnds, body, env, benv0, lenv, blenv0, mask, ctx, fn, h, rest, warns);
+        return xac_warn_walk_fn(al_at_c<1>(r), mask, ctx, fn, al_at_c<2>(r));
       } else if (al_equal(h, "let*") && al_is_pair(args)) {
-        const auto r = xac_warn_check_letstar(al_head(args), al_tail(args), env, mask, macs, fn, rest, warns);
-        return xac_warn_walk_fn(al_at_c<0>(r), mask, macs, fn, al_at_c<1>(r));
+        const auto r = xac_warn_check_letstar(
+          al_head(args),
+          al_tail(args),
+          env,
+          lenv,
+          mask,
+          ctx,
+          fn,
+          rest,
+          warns
+        );
+        return xac_warn_walk_fn(al_at_c<0>(r), mask, ctx, fn, al_at_c<1>(r));
       } else if (al_equal(h, "lambda") && al_is_pair(args)) {
         const auto env2 = xac_warn_bind_params(al_head(args), env);
+        const auto lenv2 = xac_warn_bind_params(al_head(args), lenv);
         return xac_warn_walk_fn(
-          xac_warn_push_frames(xac_warn_skip_ret_eff(al_tail(args)), env2, int64_t{0}, rest),
+          xac_warn_push_frames(
+            xac_warn_skip_ret_eff(al_tail(args)),
+            env2,
+            int64_t{0},
+            lenv2,
+            rest
+          ),
           mask,
-          macs,
+          ctx,
           fn,
           warns
         );
@@ -4198,23 +4397,46 @@ template <typename A = AlVal>
         al_is_pair(args) &&
         al_is_pair(al_tail(args))) {
         const auto env2 = xac_warn_bind_params(al_head(args), env);
+        const auto lenv2 = xac_warn_bind_params(al_head(args), lenv);
         return xac_warn_walk_fn(
-          al_cons(std::vector<AlVal>{al_nth(int64_t{1}, args), env, int64_t{0}}, xac_warn_push_frames(al_tail(al_tail(args)), env2, int64_t{0}, rest)),
+          al_cons(std::vector<AlVal>{al_nth(int64_t{1}, args), env, int64_t{0}, lenv}, xac_warn_push_frames(al_tail(al_tail(args)), env2, int64_t{0}, lenv2, rest)),
           mask,
-          macs,
+          ctx,
           fn,
           warns
         );
-      } else if (al_equal(h, "match") && al_is_pair(args)) {
+      } else if (al_equal(h, "case") && al_is_pair(args)) {
         return xac_warn_walk_fn(
-          al_cons(std::vector<AlVal>{al_head(args), env, int64_t{0}}, xac_warn_push_match_frames(al_tail(args), env, rest)),
+          al_cons(std::vector<AlVal>{al_head(args), env, int64_t{0}, lenv}, xac_warn_push_case_frames(al_tail(args), env, lenv, rest)),
           mask,
-          macs,
+          ctx,
+          fn,
+          warns
+        );
+      } else if ((al_equal(h, "match") || al_equal(h, "recv-match-timeout")) && al_is_pair(args)) {
+        return xac_warn_walk_fn(
+          al_cons(std::vector<AlVal>{al_head(args), env, int64_t{0}, lenv}, xac_warn_push_match_frames(al_tail(args), env, lenv, al_tail(ctx), rest)),
+          mask,
+          ctx,
+          fn,
+          warns
+        );
+      } else if (al_equal(h, "recv-match")) {
+        return xac_warn_walk_fn(
+          xac_warn_push_match_frames(args, env, lenv, al_tail(ctx), rest),
+          mask,
+          ctx,
           fn,
           warns
         );
       } else {
-        return xac_warn_walk_fn(xac_warn_push_frames(ex, env, int64_t{0}, rest), mask, macs, fn, warns);
+        return xac_warn_walk_fn(
+          xac_warn_push_frames(ex, env, int64_t{0}, lenv, rest),
+          mask,
+          ctx,
+          fn,
+          warns
+        );
       }
     }
   }
@@ -4222,7 +4444,7 @@ template <typename A = AlVal>
 
 /// Walk all function definitions (including `(impl ...)` bodies) to collect local unused/shadow warnings.
 // local
-[[nodiscard]] std::vector<std::vector<AlVal>> xac_warn_walk_defs(std::vector<AlVal> forms, int64_t mask, XacStrSet macs, std::vector<std::vector<AlVal>> acc) {
+[[nodiscard]] std::vector<std::vector<AlVal>> xac_warn_walk_defs(std::vector<AlVal> forms, int64_t mask, std::pair<XacStrSet, XacStrSet> ctx, std::vector<std::vector<AlVal>> acc) {
   if (al_list_empty(forms)) {
     return al_reverse(acc);
   } else {
@@ -4238,12 +4460,18 @@ template <typename A = AlVal>
       const auto fn = xac_warn_def_name(al_nth(int64_t{1}, f));
       const auto env0 = xac_warn_bind_params(al_nth(int64_t{2}, f), {});
       const auto body = xac_warn_skip_ret_eff(al_tail(al_tail(al_tail(f))));
-      const auto ws = xac_warn_walk_fn(xac_warn_push_frames(body, env0, int64_t{0}, {}), mask, macs, fn, acc);
-      return xac_warn_walk_defs(al_tail(forms), mask, macs, ws);
+      const auto ws = xac_warn_walk_fn(
+        xac_warn_push_frames(body, env0, int64_t{0}, {}, {}),
+        mask,
+        ctx,
+        fn,
+        acc
+      );
+      return xac_warn_walk_defs(al_tail(forms), mask, ctx, ws);
     } else if (al_equal(h, "impl") && al_is_pair(al_tail(f)) && al_is_pair(al_tail(al_tail(f)))) {
-      return xac_warn_walk_defs(al_append(al_tail(al_tail(f)), al_tail(forms)), mask, macs, acc);
+      return xac_warn_walk_defs(al_append(al_tail(al_tail(f)), al_tail(forms)), mask, ctx, acc);
     } else {
-      return xac_warn_walk_defs(al_tail(forms), mask, macs, acc);
+      return xac_warn_walk_defs(al_tail(forms), mask, ctx, acc);
     }
   }
 }
@@ -4265,20 +4493,35 @@ template <typename A = AlVal>
     (!(c == int64_t{124})));
 }
 
-/// Skip a double-quoted string literal starting at `i`, returning `(cons next-i next-line)`.
+/// Skip a double-quoted string literal starting at `i`, returning `(vec next-i next-ln next-ls)`.
 // local
-[[nodiscard]] AlVal xac_warn_skip_str(std::string s, int64_t i, int64_t n, int64_t ln) {
+[[nodiscard]] std::vector<AlVal> xac_warn_skip_str(std::string s, int64_t i, int64_t n, int64_t ln, int64_t ls) {
   if (i >= n) {
-    return al_cons(i, ln);
+    return std::vector<AlVal>{i, ln, ls};
   } else if (al_at(s, i) == int64_t{92}) {
-    const auto nl = al_if(((al_fx_add(i, int64_t{1}) < n) && (al_at(s, al_fx_add(i, int64_t{1})) == int64_t{10})), [&]() { return al_fx_add(ln, int64_t{1}); }, [&]() { return ln; });
-    return xac_warn_skip_str(s, al_fx_add(i, int64_t{2}), n, nl);
+    if ((al_fx_add(i, int64_t{1}) < n) && (al_at(s, al_fx_add(i, int64_t{1})) == int64_t{10})) {
+      return xac_warn_skip_str(
+        s,
+        al_fx_add(i, int64_t{2}),
+        n,
+        al_fx_add(ln, int64_t{1}),
+        al_fx_add(i, int64_t{2})
+      );
+    } else {
+      return xac_warn_skip_str(s, al_fx_add(i, int64_t{2}), n, ln, ls);
+    }
   } else if (al_at(s, i) == int64_t{34}) {
-    return al_cons(al_fx_add(i, int64_t{1}), ln);
+    return std::vector<AlVal>{al_fx_add(i, int64_t{1}), ln, ls};
   } else if (al_at(s, i) == int64_t{10}) {
-    return xac_warn_skip_str(s, al_fx_add(i, int64_t{1}), n, al_fx_add(ln, int64_t{1}));
+    return xac_warn_skip_str(
+      s,
+      al_fx_add(i, int64_t{1}),
+      n,
+      al_fx_add(ln, int64_t{1}),
+      al_fx_add(i, int64_t{1})
+    );
   } else {
-    return xac_warn_skip_str(s, al_fx_add(i, int64_t{1}), n, ln);
+    return xac_warn_skip_str(s, al_fx_add(i, int64_t{1}), n, ln, ls);
   }
 }
 
@@ -4335,6 +4578,288 @@ template <typename A = AlVal>
   }
 }
 
+/// Skip ASCII whitespace and `;` line comments from `i`, returning `(vec next-i next-ln next-ls)`.
+// local
+[[nodiscard]] std::vector<AlVal> xac_warn_skip_ws(std::string s, int64_t i, int64_t n, int64_t ln, int64_t ls) {
+  if (i >= n) {
+    return std::vector<AlVal>{i, ln, ls};
+  } else {
+    const auto c = al_at(s, i);
+    if (c == int64_t{10}) {
+      return xac_warn_skip_ws(
+        s,
+        al_fx_add(i, int64_t{1}),
+        n,
+        al_fx_add(ln, int64_t{1}),
+        al_fx_add(i, int64_t{1})
+      );
+    } else if (c <= int64_t{32}) {
+      return xac_warn_skip_ws(s, al_fx_add(i, int64_t{1}), n, ln, ls);
+    } else if (c == int64_t{59}) {
+      const auto nl = al_string_find(s, "\n", i);
+      if (nl < int64_t{0}) {
+        return std::vector<AlVal>{n, ln, ls};
+      } else {
+        return xac_warn_skip_ws(
+          s,
+          al_fx_add(nl, int64_t{1}),
+          n,
+          al_fx_add(ln, int64_t{1}),
+          al_fx_add(nl, int64_t{1})
+        );
+      }
+    } else {
+      return std::vector<AlVal>{i, ln, ls};
+    }
+  }
+}
+
+/// Read one bare or `|...|` symbol at `i`, returning `(vec low start-i ln col end-i end-ln end-ls)` or nil.
+// local
+[[nodiscard]] AlVal xac_warn_read_sym(std::string s, int64_t i, int64_t n, int64_t ln, int64_t ls) {
+  if (i >= n) {
+    return nullptr;
+  } else {
+    const auto c = al_at(s, i);
+    if (c == int64_t{124}) {
+      const auto r = xac_warn_read_pipe_sym(s, al_fx_add(i, int64_t{1}), n, ln, ls, {});
+      return std::vector<AlVal>{
+        al_string_downcase(al_at_c<3>(r)),
+        i,
+        ln,
+        al_fx_add(al_fx_sub(i, ls), int64_t{1}),
+        al_at_c<0>(r),
+        al_at_c<1>(r),
+        al_at_c<2>(r),
+      };
+    } else if (xac_warn_sym_ch_p(c)) {
+      const auto e = xac_warn_sym_end(s, i, n);
+      return std::vector<AlVal>{
+        al_string_downcase(al_sub(s, i, e)),
+        i,
+        ln,
+        al_fx_add(al_fx_sub(i, ls), int64_t{1}),
+        e,
+        ln,
+        ls,
+      };
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// Skip one balanced S-expression starting at `i` (call with `depth=0`), returning `(vec next-i next-ln next-ls)`.
+// local
+[[nodiscard]] std::vector<AlVal> xac_warn_skip_sexp(std::string s, int64_t i, int64_t n, int64_t ln, int64_t ls, int64_t depth) {
+  if (i >= n) {
+    return std::vector<AlVal>{i, ln, ls};
+  } else {
+    const auto c = al_at(s, i);
+    if (depth == int64_t{0}) {
+      if ((c == int64_t{40}) || (c == int64_t{91})) {
+        return xac_warn_skip_sexp(s, al_fx_add(i, int64_t{1}), n, ln, ls, int64_t{1});
+      } else if (c == int64_t{34}) {
+        return xac_warn_skip_str(s, al_fx_add(i, int64_t{1}), n, ln, ls);
+      } else if (c == int64_t{124}) {
+        const auto r = xac_warn_read_pipe_sym(s, al_fx_add(i, int64_t{1}), n, ln, ls, {});
+        return std::vector<AlVal>{al_at_c<0>(r), al_at_c<1>(r), al_at_c<2>(r)};
+      } else if (xac_warn_sym_ch_p(c)) {
+        return std::vector<AlVal>{xac_warn_sym_end(s, i, n), ln, ls};
+      } else {
+        return std::vector<AlVal>{al_fx_add(i, int64_t{1}), ln, ls};
+      }
+    } else if (c == int64_t{10}) {
+      return xac_warn_skip_sexp(
+        s,
+        al_fx_add(i, int64_t{1}),
+        n,
+        al_fx_add(ln, int64_t{1}),
+        al_fx_add(i, int64_t{1}),
+        depth
+      );
+    } else if (c == int64_t{59}) {
+      const auto nl = al_string_find(s, "\n", i);
+      if (nl < int64_t{0}) {
+        return std::vector<AlVal>{n, ln, ls};
+      } else {
+        return xac_warn_skip_sexp(
+          s,
+          al_fx_add(nl, int64_t{1}),
+          n,
+          al_fx_add(ln, int64_t{1}),
+          al_fx_add(nl, int64_t{1}),
+          depth
+        );
+      }
+    } else if (c == int64_t{34}) {
+      const auto r = xac_warn_skip_str(s, al_fx_add(i, int64_t{1}), n, ln, ls);
+      return xac_warn_skip_sexp(s, al_at_c<0>(r), n, al_at_c<1>(r), al_at_c<2>(r), depth);
+    } else if (c == int64_t{124}) {
+      const auto r = xac_warn_read_pipe_sym(s, al_fx_add(i, int64_t{1}), n, ln, ls, {});
+      return xac_warn_skip_sexp(s, al_at_c<0>(r), n, al_at_c<1>(r), al_at_c<2>(r), depth);
+    } else if ((c == int64_t{40}) || (c == int64_t{91})) {
+      return xac_warn_skip_sexp(s, al_fx_add(i, int64_t{1}), n, ln, ls, al_fx_add(depth, int64_t{1}));
+    } else if ((c == int64_t{41}) || (c == int64_t{93})) {
+      if (depth == int64_t{1}) {
+        return std::vector<AlVal>{al_fx_add(i, int64_t{1}), ln, ls};
+      } else {
+        return xac_warn_skip_sexp(s, al_fx_add(i, int64_t{1}), n, ln, ls, al_fx_sub(depth, int64_t{1}));
+      }
+    } else {
+      return xac_warn_skip_sexp(s, al_fx_add(i, int64_t{1}), n, ln, ls, depth);
+    }
+  }
+}
+
+/// True when `kw` introduces a top-level or impl function/macro definition.
+// local
+[[nodiscard]] bool xac_warn_def_kw_p(std::string kw) {
+  return (al_equal(kw, "def") ||
+    al_equal(kw, "def-") ||
+    al_equal(kw, "defun") ||
+    al_equal(kw, "defun-local") ||
+    al_equal(kw, "defmacro"));
+}
+
+/// Match `(def <fn> ...)` or `(def (<fn> ...) ...)` at opening `(` offset `i`, returning header loc or body start `(vec i ln ls)`.
+// local
+[[nodiscard]] AlVal xac_warn_match_def_at(std::string s, std::string fn, bool want_hdr, int64_t i, int64_t n, int64_t ln, int64_t ls) {
+  const auto w1 = xac_warn_skip_ws(s, al_fx_add(i, int64_t{1}), n, ln, ls);
+  const auto kw = xac_warn_read_sym(s, al_at_c<0>(w1), n, al_at_c<1>(w1), al_at_c<2>(w1));
+  if (al_is_null(kw) || (!xac_warn_def_kw_p(al_at_c<0>(kw)))) {
+    return nullptr;
+  } else {
+    const auto w2 = xac_warn_skip_ws(s, al_at_c<4>(kw), n, al_at_c<5>(kw), al_at_c<6>(kw));
+    const auto j = al_at_c<0>(w2);
+    const auto gen = ((j < n) && (al_at(s, j) == int64_t{40}));
+    const auto w3 = al_if(al_truthy(gen), [&]() { return xac_warn_skip_ws(s, al_fx_add(j, int64_t{1}), n, al_at_c<1>(w2), al_at_c<2>(w2)); }, [&]() { return w2; });
+    const auto nm = xac_warn_read_sym(s, al_at_c<0>(w3), n, al_at_c<1>(w3), al_at_c<2>(w3));
+    if (al_is_null(nm) || (!(al_equal(al_at_c<0>(nm), fn)))) {
+      return nullptr;
+    } else if (want_hdr) {
+      return std::vector<AlVal>{al_at_c<1>(nm), al_at_c<2>(nm), al_at_c<3>(nm)};
+    } else {
+      const auto after_hdr = al_if(al_truthy(gen), [&]() { return xac_warn_skip_sexp(s, j, n, al_at_c<1>(w2), al_at_c<2>(w2), int64_t{0}); }, [&]() { return std::vector<AlVal>{al_at_c<4>(nm), al_at_c<5>(nm), al_at_c<6>(nm)}; });
+      const auto wp = xac_warn_skip_ws(
+        s,
+        al_at_c<0>(after_hdr),
+        n,
+        al_at_c<1>(after_hdr),
+        al_at_c<2>(after_hdr)
+      );
+      return xac_warn_skip_sexp(s, al_at_c<0>(wp), n, al_at_c<1>(wp), al_at_c<2>(wp), int64_t{0});
+    }
+  }
+}
+
+/// Scan `s` for `(def* fn ...)` (respecting strings/comments/`|...|`), returning header loc or post-params body start.
+// local
+[[nodiscard]] AlVal xac_warn_find_def(std::string s, std::string fn, bool want_hdr, int64_t i, int64_t n, int64_t ln, int64_t ls) {
+  if (i >= n) {
+    return nullptr;
+  } else {
+    const auto c = al_at(s, i);
+    if (c == int64_t{10}) {
+      return xac_warn_find_def(
+        s,
+        fn,
+        want_hdr,
+        al_fx_add(i, int64_t{1}),
+        n,
+        al_fx_add(ln, int64_t{1}),
+        al_fx_add(i, int64_t{1})
+      );
+    } else if (c == int64_t{59}) {
+      const auto nl = al_string_find(s, "\n", i);
+      if (nl < int64_t{0}) {
+        return nullptr;
+      } else {
+        return xac_warn_find_def(
+          s,
+          fn,
+          want_hdr,
+          al_fx_add(nl, int64_t{1}),
+          n,
+          al_fx_add(ln, int64_t{1}),
+          al_fx_add(nl, int64_t{1})
+        );
+      }
+    } else if (c == int64_t{34}) {
+      const auto r = xac_warn_skip_str(s, al_fx_add(i, int64_t{1}), n, ln, ls);
+      return xac_warn_find_def(s, fn, want_hdr, al_at_c<0>(r), n, al_at_c<1>(r), al_at_c<2>(r));
+    } else if (c == int64_t{124}) {
+      const auto r = xac_warn_read_pipe_sym(s, al_fx_add(i, int64_t{1}), n, ln, ls, {});
+      return xac_warn_find_def(s, fn, want_hdr, al_at_c<0>(r), n, al_at_c<1>(r), al_at_c<2>(r));
+    } else if (c == int64_t{40}) {
+      const auto hit = xac_warn_match_def_at(s, fn, want_hdr, i, n, ln, ls);
+      if (al_truthy(hit)) {
+        return hit;
+      } else {
+        return xac_warn_find_def(s, fn, want_hdr, al_fx_add(i, int64_t{1}), n, ln, ls);
+      }
+    } else {
+      return xac_warn_find_def(s, fn, want_hdr, al_fx_add(i, int64_t{1}), n, ln, ls);
+    }
+  }
+}
+
+/// Scan `s` for `(import mod-nm ...)`, returning `(vec start-i ln col)` of `mod-nm` or nil.
+// local
+[[nodiscard]] AlVal xac_warn_find_import(std::string s, std::string mod_nm, int64_t i, int64_t n, int64_t ln, int64_t ls) {
+  if (i >= n) {
+    return nullptr;
+  } else {
+    const auto c = al_at(s, i);
+    if (c == int64_t{10}) {
+      return xac_warn_find_import(
+        s,
+        mod_nm,
+        al_fx_add(i, int64_t{1}),
+        n,
+        al_fx_add(ln, int64_t{1}),
+        al_fx_add(i, int64_t{1})
+      );
+    } else if (c == int64_t{59}) {
+      const auto nl = al_string_find(s, "\n", i);
+      if (nl < int64_t{0}) {
+        return nullptr;
+      } else {
+        return xac_warn_find_import(
+          s,
+          mod_nm,
+          al_fx_add(nl, int64_t{1}),
+          n,
+          al_fx_add(ln, int64_t{1}),
+          al_fx_add(nl, int64_t{1})
+        );
+      }
+    } else if (c == int64_t{34}) {
+      const auto r = xac_warn_skip_str(s, al_fx_add(i, int64_t{1}), n, ln, ls);
+      return xac_warn_find_import(s, mod_nm, al_at_c<0>(r), n, al_at_c<1>(r), al_at_c<2>(r));
+    } else if (c == int64_t{124}) {
+      const auto r = xac_warn_read_pipe_sym(s, al_fx_add(i, int64_t{1}), n, ln, ls, {});
+      return xac_warn_find_import(s, mod_nm, al_at_c<0>(r), n, al_at_c<1>(r), al_at_c<2>(r));
+    } else if (c == int64_t{40}) {
+      const auto w1 = xac_warn_skip_ws(s, al_fx_add(i, int64_t{1}), n, ln, ls);
+      const auto kw = xac_warn_read_sym(s, al_at_c<0>(w1), n, al_at_c<1>(w1), al_at_c<2>(w1));
+      if (al_truthy(kw) && al_equal(al_at_c<0>(kw), "import")) {
+        const auto w2 = xac_warn_skip_ws(s, al_at_c<4>(kw), n, al_at_c<5>(kw), al_at_c<6>(kw));
+        const auto nm = xac_warn_read_sym(s, al_at_c<0>(w2), n, al_at_c<1>(w2), al_at_c<2>(w2));
+        if (al_truthy(nm) && al_equal(al_at_c<0>(nm), mod_nm)) {
+          return std::vector<AlVal>{al_at_c<1>(nm), al_at_c<2>(nm), al_at_c<3>(nm)};
+        } else {
+          return xac_warn_find_import(s, mod_nm, al_fx_add(i, int64_t{1}), n, ln, ls);
+        }
+      } else {
+        return xac_warn_find_import(s, mod_nm, al_fx_add(i, int64_t{1}), n, ln, ls);
+      }
+    } else {
+      return xac_warn_find_import(s, mod_nm, al_fx_add(i, int64_t{1}), n, ln, ls);
+    }
+  }
+}
+
 /// Find `(vec start-i line col end-i end-ln end-ls)` of standalone symbol `sym` (bare or `|...|`) starting at `i`.
 // local
 [[nodiscard]] AlVal xac_warn_find_tok(std::string s, std::string sym, int64_t i, int64_t n, int64_t ln, int64_t ls, bool need_lp) {
@@ -4368,16 +4893,8 @@ template <typename A = AlVal>
         );
       }
     } else if (c == int64_t{34}) {
-      const auto r = xac_warn_skip_str(s, al_fx_add(i, int64_t{1}), n, ln);
-      return xac_warn_find_tok(
-        s,
-        sym,
-        al_head(r),
-        n,
-        al_tail(r),
-        al_if((al_tail(r) == ln), [&]() { return ls; }, [&]() { return al_head(r); }),
-        need_lp
-      );
+      const auto r = xac_warn_skip_str(s, al_fx_add(i, int64_t{1}), n, ln, ls);
+      return xac_warn_find_tok(s, sym, al_at_c<0>(r), n, al_at_c<1>(r), al_at_c<2>(r), need_lp);
     } else if (c == int64_t{124}) {
       const auto r = xac_warn_read_pipe_sym(s, al_fx_add(i, int64_t{1}), n, ln, ls, {});
       const auto tok = al_string_downcase(al_at_c<3>(r));
@@ -4409,44 +4926,70 @@ template <typename A = AlVal>
   }
 }
 
-/// Locate `(vec line col)` for a warning `(vec kind sym msg fn)` in source text `src`.
+/// Locate `(vec line col)` for a warning `(vec kind sym msg fn tag)` in source text `src`.
 // local
 [[nodiscard]] std::vector<AlVal> xac_warn_locate(std::string src, std::vector<AlVal> w) {
   const auto n = al_len(src);
-  const auto kind = al_at_c<0>(w);
   const auto sym = al_at_c<1>(w);
   const auto fn = al_at_c<3>(w);
-  const auto fn_hit = al_if((al_len(fn) > int64_t{0}), [&]() { return xac_warn_find_tok(src, fn, int64_t{0}, n, int64_t{1}, int64_t{0}, false); }, [&]() { return nullptr; });
-  const auto i0 = al_if(al_truthy(fn_hit), [&]() { return al_at_c<0>(fn_hit); }, [&]() { return int64_t{0}; });
-  const auto ln0 = al_if(al_truthy(fn_hit), [&]() { return al_at_c<1>(fn_hit); }, [&]() { return int64_t{1}; });
-  const auto ls0 = al_if(al_truthy(fn_hit), [&]() { return al_fx_sub(al_at_c<0>(fn_hit), al_fx_sub(al_at_c<2>(fn_hit), int64_t{1})); }, [&]() { return int64_t{0}; });
-  const auto h1 = xac_warn_find_tok(src, sym, i0, n, ln0, ls0, (al_len(fn) > int64_t{0}));
-  const auto hit = [&]() -> AlVal {
-    if (al_equal(kind, "shadow") && al_truthy(h1)) {
-      return al_or(
-        xac_warn_find_tok(src, sym, al_at_c<3>(h1), n, al_at_c<4>(h1), al_at_c<5>(h1), true),
-        [&]() -> AlVal {
-          return h1;
-        }
-      );
+  const auto tag = al_at_c<4>(w);
+  if (al_eq(tag, al_sym("import"))) {
+    const auto hit = al_or(
+      xac_warn_find_import(src, sym, int64_t{0}, n, int64_t{1}, int64_t{0}),
+      [&]() -> AlVal {
+        return xac_warn_find_tok(src, sym, int64_t{0}, n, int64_t{1}, int64_t{0}, false);
+      }
+    );
+    if (al_truthy(hit)) {
+      return std::vector<AlVal>{al_at_c<1>(hit), al_at_c<2>(hit)};
     } else {
-      return al_or(
-        h1,
-        [&]() -> AlVal {
-          return al_or(
-            xac_warn_find_tok(src, sym, i0, n, ln0, ls0, false),
-            [&]() -> AlVal {
-              return xac_warn_find_tok(src, sym, int64_t{0}, n, int64_t{1}, int64_t{0}, false);
-            }
-          );
-        }
-      );
+      return std::vector<AlVal>{int64_t{1}, int64_t{1}};
     }
-  }();
-  if (al_truthy(hit)) {
-    return std::vector<AlVal>{al_at_c<1>(hit), al_at_c<2>(hit)};
+  } else if (al_eq(tag, al_sym("def"))) {
+    const auto hit = al_or(
+      xac_warn_find_def(src, sym, true, int64_t{0}, n, int64_t{1}, int64_t{0}),
+      [&]() -> AlVal {
+        return xac_warn_find_tok(src, sym, int64_t{0}, n, int64_t{1}, int64_t{0}, false);
+      }
+    );
+    if (al_truthy(hit)) {
+      return std::vector<AlVal>{al_at_c<1>(hit), al_at_c<2>(hit)};
+    } else {
+      return std::vector<AlVal>{int64_t{1}, int64_t{1}};
+    }
   } else {
-    return std::vector<AlVal>{int64_t{1}, int64_t{1}};
+    const auto bpos = al_if((al_len(fn) > int64_t{0}), [&]() { return xac_warn_find_def(src, fn, false, int64_t{0}, n, int64_t{1}, int64_t{0}); }, [&]() { return nullptr; });
+    const auto i0 = al_if(al_truthy(bpos), [&]() { return al_at_c<0>(bpos); }, [&]() { return int64_t{0}; });
+    const auto ln0 = al_if(al_truthy(bpos), [&]() { return al_at_c<1>(bpos); }, [&]() { return int64_t{1}; });
+    const auto ls0 = al_if(al_truthy(bpos), [&]() { return al_at_c<2>(bpos); }, [&]() { return int64_t{0}; });
+    const auto h1 = xac_warn_find_tok(src, sym, i0, n, ln0, ls0, (al_len(fn) > int64_t{0}));
+    const auto hit = [&]() -> AlVal {
+      if (al_eq(tag, al_sym("shadow-local")) && al_truthy(h1)) {
+        return al_or(
+          xac_warn_find_tok(src, sym, al_at_c<3>(h1), n, al_at_c<4>(h1), al_at_c<5>(h1), true),
+          [&]() -> AlVal {
+            return h1;
+          }
+        );
+      } else {
+        return al_or(
+          h1,
+          [&]() -> AlVal {
+            return al_or(
+              xac_warn_find_tok(src, sym, i0, n, ln0, ls0, false),
+              [&]() -> AlVal {
+                return xac_warn_find_tok(src, sym, int64_t{0}, n, int64_t{1}, int64_t{0}, false);
+              }
+            );
+          }
+        );
+      }
+    }();
+    if (al_truthy(hit)) {
+      return std::vector<AlVal>{al_at_c<1>(hit), al_at_c<2>(hit)};
+    } else {
+      return std::vector<AlVal>{int64_t{1}, int64_t{1}};
+    }
   }
 }
 
@@ -4488,8 +5031,9 @@ template <typename A = AlVal>
       const auto forms = al_head(fl);
       const auto exps = al_tail(fl);
       const auto macs = xac_warn_collect_local_macros(forms, {});
+      const auto ctors = xac_warn_collect_ctors(forms, {});
       const auto top_ws = al_if((!((mask & int64_t{1}) == int64_t{0})), [&]() { return xac_warn_top_unused(forms, xac_warn_count_forms(forms, {}), exps, {}); }, [&]() { return nullptr; });
-      const auto fn_ws = xac_warn_walk_defs(forms, mask, macs, {});
+      const auto fn_ws = xac_warn_walk_defs(forms, mask, std::pair<XacStrSet, XacStrSet>{macs, ctors}, {});
       return xac_warn_attach_locs(src, al_append(top_ws, fn_ws), {});
     }
   }
@@ -4520,7 +5064,11 @@ template <typename A = AlVal>
   if (n <= int64_t{0}) {
     return al_bytes_concat(acc);
   } else {
-    return xac_warn_rep(ch, al_fx_sub(n, int64_t{1}), al_cons(ch, acc));
+    return xac_warn_rep(
+      ch,
+      al_fx_sub(((n > int64_t{256}) ? int64_t{256} : n), int64_t{1}),
+      al_cons(ch, acc)
+    );
   }
 }
 

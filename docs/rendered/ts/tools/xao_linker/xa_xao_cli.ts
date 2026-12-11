@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 61 fns, 0 structs | 36 effectful]
+// [Alien pure view (ts) | 62 fns, 0 structs | 36 effectful]
 // effects: sys-exec=21
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -68,6 +68,18 @@ function xalHexEncodeLoop(s: string, i: bigint, n: bigint, acc: XalStrlist): str
   } else {
     const b = al_at(s, i);
     return xalHexEncodeLoop(s, al_wrap((i + 1n)), n, cons(xaljHexNibble((b & 15n)), cons(xaljHexNibble(((b >> 4n) & 15n)), acc)));
+  }
+}
+
+/** True when `s` contains any ASCII control byte (< 32 or DEL) unsafe in `--debug-prefix-map`. */
+// local
+function xalDbgCtrlP(s: string, i: bigint, n: bigint): boolean {
+  if ((i >= n)) {
+    return null;
+  } else if (((al_at(s, i) < 32n) || (al_at(s, i) === 127n))) {
+    return true;
+  } else {
+    return xalDbgCtrlP(s, al_wrap((i + 1n)), n);
   }
 }
 
@@ -187,6 +199,8 @@ export function xalParseCli(args: XalStrlist, opts: readonly unknown[]): unknown
         const v = head(rem);
         if ((stringFind(v, "=", 0n) <= 0n)) {
           return [null, ("Invalid --debug-prefix-map (expected OLD=NEW with non-empty OLD): " + v)];
+        } else if (al_truthy(xalDbgCtrlP(v, 0n, al_len(v)))) {
+          return [null, "Invalid --debug-prefix-map (control characters are not allowed)"];
         } else {
           return xalParseCli(tail(rem), mapPut(opts, 9n, (al_at(opts, 9n) + "+dmap:" + xalHexEncodeLoop(v, 0n, al_len(v), null))));
         }
