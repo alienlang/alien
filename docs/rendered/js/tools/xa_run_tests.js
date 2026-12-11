@@ -2876,6 +2876,7 @@ function xrtMtMlJobs(cfg) {
     xrtCmdJob("p6-wasm-exact-liveness-size", "", xrtAlnScript(repo, "tests/multi_target/p6_wasm_exact_liveness_size_test.aln", null), env, wd, 120n),
     xrtCmdJob("p7-wasm-loadx-memlim", "", xrtAlnScript(repo, "tests/multi_target/p7_wasm_loadx_memlim_test.aln", null), env, wd, 120n),
     xrtCmdJob("wasm32-rt-diet", "", xrtAlnScript(repo, "tests/multi_target/wasm32_rt_diet_test.aln", null), env, wd, 180n),
+    xrtCmdJob("wasm32-codegen-opt", "", xrtAlnScript(repo, "tests/multi_target/wasm32_codegen_opt_test.aln", null), env, wd, 180n),
     xrtCmdJob("wasm32-simd-2x128", "", xrtAlnScript(repo, "tests/multi_target/wasm32_simd_2x128_test.aln", null), env, wd, 300n),
     xrtCmdJob("native-elf-diet", "", xrtAlnScript(repo, "tests/multi_target/native_elf_diet_test.aln", null), env, wd, 180n),
     xrtCmdJob("wasm32-serial-par-r6", "", xrtAlnScript(repo, "tests/multi_target/wasm32_serial_par_r6_test.aln", null), env, wd, 180n),

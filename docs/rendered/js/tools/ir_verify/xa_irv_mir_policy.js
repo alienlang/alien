@@ -1578,7 +1578,8 @@ function xavAmirRtArityBLo(nm, c5) {
         al_equal(nm, "rt_b_bytes_aes256_gcm_siv_seal") ||
         al_equal(nm, "rt_b_bytes_aes256_gcm_siv_open") ||
         al_equal(nm, "rt_b_bytes_keccak_sponge") ||
-        al_equal(nm, "rt_b_bytes_keccak_xof4x"))) {
+        al_equal(nm, "rt_b_bytes_keccak_xof4x") ||
+        al_equal(nm, "rt_b_bytes_sha256_slice"))) {
         return 4n;
       } else if ((al_equal(nm, "rt_b_bytes_blake2b_param") || al_equal(nm, "rt_b_bytes_sha256_from_midstate"))) {
         return 5n;

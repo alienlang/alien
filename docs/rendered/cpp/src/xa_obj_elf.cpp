@@ -2841,7 +2841,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
           (!(al_equal(r, int64_t{9}))));
       }
     );
-  } else if (al_equal(op, int64_t{15})) {
+  } else if (al_equal(op, int64_t{15}) || al_equal(op, int64_t{70})) {
     return al_equal(al_nth(int64_t{1}, ins), r);
   } else if (al_equal(op, int64_t{2}) || al_equal(op, int64_t{38})) {
     return (al_equal(al_nth(int64_t{1}, ins), r) && (!(al_equal(al_nth(int64_t{2}, ins), r))));
@@ -2854,7 +2854,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   }
 }
 
-/// Worklist check proving GPR `r` is dead on every path in `wl`.
+/// Worklist check proving GPR `r` is dead on every path in `wl` (fails closed at end-of-stream).
 // local
 [[nodiscard]] AlVal xa_ffi_cstr_reg_dead_wl(auto wl, auto r, auto tails, auto seen) {
   if (al_is_null(wl)) {
@@ -2862,10 +2862,11 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   } else {
     const auto xs = al_head(wl);
     const auto rest = al_tail(wl);
-    if (al_is_null(xs)) {
-      return xa_ffi_cstr_reg_dead_wl(rest, r, tails, seen);
-    } else if (!al_is_pair(al_head(xs))) {
+    if (al_is_null(xs) || (!al_is_pair(al_head(xs)))) {
       return nullptr;
+    } else if ((al_equal(r, int64_t{0}) || al_equal(r, int64_t{10}) || al_equal(r, int64_t{11})) &&
+      al_truthy(xa_ffi_cstr_mir_bail_blk_p(xs))) {
+      return xa_ffi_cstr_reg_dead_wl(rest, r, tails, seen);
     } else if (al_equal(al_head(al_head(xs)), int64_t{21})) {
       if (al_equal(r, int64_t{0})) {
         return nullptr;
@@ -3401,9 +3402,9 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
 }
 
 /// Emit one reachable non-bailout MIR block's verified/rewritten instructions onto reversed `acc`.
-/// `cfg` is `(lm cl-map allowed framed-p drop-frame only-bor hreg l-bail pfx tails)`. Returns `(acc cnt ub)` or `'fail`.
+/// `cfg` is `(lm cl-map allowed framed-p drop-frame only-bor hreg l-bail pfx tails nxt)`. Returns `(acc cnt ub)` or `'fail`.
 // local
-[[nodiscard]] AlVal xa_ffi_cstr_emit_insts(auto xs, auto cfg, auto cnt, auto ub, auto dead, auto acc) {
+[[nodiscard]] AlVal xa_ffi_cstr_emit_insts(auto xs, auto fall, auto cfg, auto cnt, auto ub, auto dead, auto acc) {
   if (al_is_null(xs)) {
     return al_list(acc, cnt, ub);
   } else {
@@ -3423,6 +3424,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     if (al_truthy(dead)) {
       return xa_ffi_cstr_emit_insts(
         rest,
+        fall,
         cfg,
         cnt,
         ub,
@@ -3445,6 +3447,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       } else {
         return xa_ffi_cstr_emit_insts(
           al_tail(al_tail(al_tail(rest))),
+          fall,
           cfg,
           cnt,
           ub,
@@ -3461,7 +3464,15 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       const auto eop = al_if(al_is_pair(ex), [&]() { return al_head(ex); }, [&]() { return nullptr; });
       const auto acc1 = al_if(al_truthy(drop_fr), [&]() { return acc; }, [&]() { return al_cons(al_list(int64_t{19}, int64_t{5}), al_cons(al_list(int64_t{1}, int64_t{4}, int64_t{5}), acc)); });
       if (al_equal(eop, int64_t{21})) {
-        return xa_ffi_cstr_emit_insts(al_tail(al_tail(rest)), cfg, cnt, ub, true, al_cons(ex, acc1));
+        return xa_ffi_cstr_emit_insts(
+          al_tail(al_tail(rest)),
+          fall,
+          cfg,
+          cnt,
+          ub,
+          true,
+          al_cons(ex, acc1)
+        );
       } else if (al_equal(eop, int64_t{7})) {
         const auto mp = xa_ffi_cstr_map_callee(al_nth(int64_t{1}, ex), cl_map);
         if (al_is_null(mp)) {
@@ -3469,6 +3480,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
         } else {
           return xa_ffi_cstr_emit_insts(
             al_tail(al_tail(rest)),
+            fall,
             cfg,
             cnt,
             ub,
@@ -3480,12 +3492,13 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
         return al_sym("fail");
       }
     } else if ((!al_truthy(framed_p)) && al_equal(op, int64_t{21})) {
-      return xa_ffi_cstr_emit_insts(rest, cfg, cnt, ub, true, al_cons(ins, acc));
+      return xa_ffi_cstr_emit_insts(rest, fall, cfg, cnt, ub, true, al_cons(ins, acc));
     } else if (al_equal(op, int64_t{7}) || al_equal(op, int64_t{8})) {
       const auto tg = al_nth(int64_t{1}, ins);
       if (al_has(lm, tg)) {
         return xa_ffi_cstr_emit_insts(
           rest,
+          fall,
           cfg,
           cnt,
           ub,
@@ -3495,6 +3508,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       } else if ((!al_truthy(framed_p)) && (!(al_is_null(xa_ffi_cstr_map_callee(tg, cl_map))))) {
         return xa_ffi_cstr_emit_insts(
           rest,
+          fall,
           cfg,
           cnt,
           ub,
@@ -3508,6 +3522,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       if (al_is_str(al_nth(int64_t{1}, ins)) && al_has(lm, al_nth(int64_t{2}, ins))) {
         return xa_ffi_cstr_emit_insts(
           rest,
+          fall,
           cfg,
           cnt,
           ub,
@@ -3517,13 +3532,14 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       } else {
         return al_sym("fail");
       }
-    } else if (al_equal(op, int64_t{9})) {
+    } else if (al_truthy(framed_p) && (!al_truthy(drop_fr)) && al_equal(op, int64_t{9})) {
       const auto mp = xa_ffi_cstr_map_callee(al_nth(int64_t{1}, ins), cl_map);
       if (al_is_null(mp)) {
         return al_sym("fail");
       } else {
         return xa_ffi_cstr_emit_insts(
           rest,
+          fall,
           cfg,
           cnt,
           true,
@@ -3544,7 +3560,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
           (al_truthy(xa_ffi_cstr_reg_ok_p(b, allowed)) &&
             (al_equal(disp, int64_t{6}) ||
               (al_equal(d, b) && al_equal(b, hreg) && al_equal(disp, int64_t{14})))))) {
-        return xa_ffi_cstr_emit_insts(rest, cfg, cnt, ub, nullptr, al_cons(ins, acc));
+        return xa_ffi_cstr_emit_insts(rest, fall, cfg, cnt, ub, nullptr, al_cons(ins, acc));
       } else {
         return al_sym("fail");
       }
@@ -3555,7 +3571,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
         al_is_int(al_nth(int64_t{2}, ins)) &&
         (al_nth(int64_t{2}, ins) < int64_t{0}) &&
         al_truthy(xa_ffi_cstr_reg_ok_p(al_nth(int64_t{3}, ins), allowed))) {
-        return xa_ffi_cstr_emit_insts(rest, cfg, cnt, ub, nullptr, al_cons(ins, acc));
+        return xa_ffi_cstr_emit_insts(rest, fall, cfg, cnt, ub, nullptr, al_cons(ins, acc));
       } else {
         return al_sym("fail");
       }
@@ -3566,7 +3582,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
         al_is_int(al_nth(int64_t{2}, ins)) &&
         (al_nth(int64_t{2}, ins) < int64_t{0}) &&
         al_is_int(al_nth(int64_t{3}, ins))) {
-        return xa_ffi_cstr_emit_insts(rest, cfg, cnt, ub, nullptr, al_cons(ins, acc));
+        return xa_ffi_cstr_emit_insts(rest, fall, cfg, cnt, ub, nullptr, al_cons(ins, acc));
       } else {
         return al_sym("fail");
       }
@@ -3588,14 +3604,14 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
           hreg,
           pfx,
           cnt,
-          rest,
+          xa_append_fast(rest, fall),
           tails,
           acc
         );
         if (al_eq(br, al_sym("fail"))) {
           return al_sym("fail");
         } else {
-          return xa_ffi_cstr_emit_insts(rest, cfg, al_head(br), ub, nullptr, al_tail(br));
+          return xa_ffi_cstr_emit_insts(rest, fall, cfg, al_head(br), ub, nullptr, al_tail(br));
         }
       } else {
         return al_sym("fail");
@@ -3612,17 +3628,29 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
         (!(al_equal(ix, int64_t{11}))) &&
         al_is_int(disp) &&
         (disp >= int64_t{14})) {
-        const auto br = xa_ffi_cstr_emit_byte_ld(d, b, ix, disp, only_bor, hreg, pfx, cnt, rest, tails, acc);
+        const auto br = xa_ffi_cstr_emit_byte_ld(
+          d,
+          b,
+          ix,
+          disp,
+          only_bor,
+          hreg,
+          pfx,
+          cnt,
+          xa_append_fast(rest, fall),
+          tails,
+          acc
+        );
         if (al_eq(br, al_sym("fail"))) {
           return al_sym("fail");
         } else {
-          return xa_ffi_cstr_emit_insts(rest, cfg, al_head(br), ub, nullptr, al_tail(br));
+          return xa_ffi_cstr_emit_insts(rest, fall, cfg, al_head(br), ub, nullptr, al_tail(br));
         }
       } else {
         return al_sym("fail");
       }
     } else if (al_truthy(xa_ffi_cstr_alu_ok_p(ins, allowed))) {
-      return xa_ffi_cstr_emit_insts(rest, cfg, cnt, ub, nullptr, al_cons(ins, acc));
+      return xa_ffi_cstr_emit_insts(rest, fall, cfg, cnt, ub, nullptr, al_cons(ins, acc));
     } else {
       return al_sym("fail");
     }
@@ -3641,6 +3669,9 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     const auto lbl = al_head(b);
     const auto lm = al_nth(int64_t{0}, cfg);
     const auto l_bail = al_nth(int64_t{7}, cfg);
+    const auto tails = al_nth(int64_t{9}, cfg);
+    const auto nxt = al_nth(int64_t{10}, cfg);
+    const auto fall = al_if(al_has(nxt, lbl), [&]() { return al_cons(al_list(int64_t{0}, al_get(nxt, lbl)), al_get(tails, al_get(nxt, lbl))); }, [&]() { return nullptr; });
     const auto acc0 = al_cons(al_list(int64_t{0}, al_get(lm, lbl)), acc);
     const auto acc1 = al_if(al_equal(lbl, entry), [&]() { return xa_rev_prepend(pro_ir, acc0); }, [&]() { return acc0; });
     if (al_truthy(al_get(bail_bm, lbl))) {
@@ -3656,7 +3687,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
         al_cons(al_list(int64_t{7}, l_bail), acc1)
       );
     } else {
-      const auto r = xa_ffi_cstr_emit_insts(al_tail(b), cfg, cnt, ub, nullptr, acc1);
+      const auto r = xa_ffi_cstr_emit_insts(al_tail(b), fall, cfg, cnt, ub, nullptr, acc1);
       if (al_eq(r, al_sym("fail"))) {
         return al_sym("fail");
       } else {
@@ -3800,7 +3831,8 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       hreg,
       l_bail,
       pfx,
-      tails
+      tails,
+      nxt0
     );
     const auto er = [&]() -> AlVal {
       if (al_eq(seen, al_sym("fail"))) {

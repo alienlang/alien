@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 137 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 138 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -432,6 +432,10 @@ def xa_be_wasm_diet_stub_specs():
     return [
         ["__wasm_pro_nat", ["i32"], None, [127], None],
         ["__wasm_pro_nat_ng", ["i32"], None, [127], None],
+        ["__wasm_epi_ssp", ["i32"], None, [127], None],
+        ["__wasm_pro_ssp384", None, None, None, None],
+        ["__wasm_pro_ssp384_ng", None, None, None, None],
+        ["__wasm_epi_ssp384", None, None, None, None],
         ["__wasm_ld32", ["i64"], ["i64"], [126], [126]],
         ["__wasm_ld32_o", ["i64", "i64"], ["i64"], [126, 126], [126]],
         ["__wasm_st32", ["i64", "i64"], None, [126, 126], None],
@@ -504,7 +508,7 @@ def xa_be_wasm_slot_fidx_map(pfx, k, lim, mc, m):
         info = xa_be_wasm_fn_info((pfx + str(k)), mc)
         return xa_be_wasm_slot_fidx_map(pfx, al_wrap((k + 1)), lim, mc, (m if (info is None) else map_put(m, k, nth(0, info))))
 
-# Body of `__wasm_pro_nat` / `__wasm_pro_nat_ng`: 1-arg shadow-frame prologue for framed `N=0, alloca=0` functions.
+# Body of `__wasm_pro_nat` / `__wasm_pro_nat_ng`: `$ssp`-only stack reserve for `N=0, alloca=0, !fp.get` fns.
 # local
 def xa_be_wasm_pro_nat_body(ng, mc):
     lim = (xa_be_wasm_shadow_lo() if al_truthy(ng) else xa_be_wasm_shadow_soft())
@@ -514,7 +518,7 @@ def xa_be_wasm_pro_nat_body(ng, mc):
         else "rt_sb_stack_err"
     )
     return [
-        [126, 127],
+        [126],
         xa_be_wasm_asm(
             None,
             gget(xa_be_wasm_g_ssp()),
@@ -525,22 +529,32 @@ def xa_be_wasm_pro_nat_body(ng, mc):
             i64(lim),
             op(83),
             trap_if(err, mc),
-            gget(xa_be_wasm_g_ssp()),
-            op(167),
-            i32(16),
-            op(107),
-            ltee(2),
-            gget(xa_be_wasm_g_fp()),
-            mem(55, 3, 8),
-            lget(2),
-            i64(0),
-            mem(55, 3, 0),
-            lget(2),
-            i32(8),
-            op(106),
-            op(173),
-            gset(xa_be_wasm_g_fp()),
             lget(1),
+            gset(xa_be_wasm_g_ssp())
+        )
+    ]
+
+# Body of 0-arg `__wasm_pro_ssp384` / `__wasm_pro_ssp384_ng`: fixed 384-byte `$ssp` reserve for small `N=0` fns.
+# local
+def xa_be_wasm_pro_ssp384_body(ng, mc):
+    lim = (xa_be_wasm_shadow_lo() if al_truthy(ng) else xa_be_wasm_shadow_soft())
+    err = (
+        "rt_wasm_stack_trap"
+        if (al_truthy(ng) or (xa_be_wasm_fn_info("rt_sb_stack_err", mc) is None))
+        else "rt_sb_stack_err"
+    )
+    return [
+        [126],
+        xa_be_wasm_asm(
+            None,
+            gget(xa_be_wasm_g_ssp()),
+            i64(384),
+            op(125),
+            ltee(0),
+            i64(lim),
+            op(83),
+            trap_if(err, mc),
+            lget(0),
             gset(xa_be_wasm_g_ssp())
         )
     ]
@@ -580,6 +594,15 @@ def xa_be_wasm_diet_stub_body(nm, mc):
         "__wasm_w11"(xa_be_wasm_wslot_body(11)),
         "__wasm_pro_nat"(xa_be_wasm_pro_nat_body(None, mc)),
         "__wasm_pro_nat_ng"(xa_be_wasm_pro_nat_body(True, mc)),
+        "__wasm_epi_ssp"(
+            [
+                None,
+                xa_be_wasm_asm(None, gget(xa_be_wasm_g_ssp()), lget(0), op(173), op(124), gset(xa_be_wasm_g_ssp()))
+            ]
+        ),
+        "__wasm_pro_ssp384"(xa_be_wasm_pro_ssp384_body(None, mc)),
+        "__wasm_pro_ssp384_ng"(xa_be_wasm_pro_ssp384_body(True, mc)),
+        "__wasm_epi_ssp384"([None, xa_be_wasm_asm(None, gget(xa_be_wasm_g_ssp()), i64(384), op(124), gset(xa_be_wasm_g_ssp()))]),
         "__wasm_ld32"([None, xa_be_wasm_asm(None, lget(0), call_fn("__wasm_chk4", mc), mem(52, 2, 0))]),
         "__wasm_ld32_o"([None, xa_be_wasm_asm(None, lget(0), lget(1), op(124), call_fn("__wasm_chk4", mc), mem(52, 2, 0))]),
         "__wasm_st32"([None, xa_be_wasm_asm(None, lget(0), call_fn("__wasm_chk4", mc), lget(1), mem(62, 2, 0))]),

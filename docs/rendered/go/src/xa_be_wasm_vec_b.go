@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 137 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 138 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -609,6 +609,10 @@ func xaBeWasmDietStubSpecs() any {
 	return []any{
 		[]any{"__wasm_pro_nat", []any{"i32"}, nil, []any{127}, nil},
 		[]any{"__wasm_pro_nat_ng", []any{"i32"}, nil, []any{127}, nil},
+		[]any{"__wasm_epi_ssp", []any{"i32"}, nil, []any{127}, nil},
+		[]any{"__wasm_pro_ssp384", nil, nil, nil, nil},
+		[]any{"__wasm_pro_ssp384_ng", nil, nil, nil, nil},
+		[]any{"__wasm_epi_ssp384", nil, nil, nil, nil},
 		[]any{"__wasm_ld32", []any{"i64"}, []any{"i64"}, []any{126}, []any{126}},
 		[]any{"__wasm_ld32_o", []any{"i64", "i64"}, []any{"i64"}, []any{126, 126}, []any{126}},
 		[]any{"__wasm_st32", []any{"i64", "i64"}, nil, []any{126, 126}, nil},
@@ -704,13 +708,13 @@ func xaBeWasmSlotFidxMap(pfx any, k any, lim any, mc any, m any) any {
 	}
 }
 
-// Body of `__wasm_pro_nat` / `__wasm_pro_nat_ng`: 1-arg shadow-frame prologue for framed `N=0, alloca=0` functions.
+// Body of `__wasm_pro_nat` / `__wasm_pro_nat_ng`: `$ssp`-only stack reserve for `N=0, alloca=0, !fp.get` fns.
 // local
 func xaBeWasmProNatBody(ng any, mc any) any {
 	lim := func() any { if alTruthy(ng) { return xaBeWasmShadowLo() }; return xaBeWasmShadowSoft() }()
 	err := func() any { if (alTruthy(ng) || (xaBeWasmFnInfo("rt_sb_stack_err", mc) == nil)) { return "rt_wasm_stack_trap" }; return "rt_sb_stack_err" }()
 	return []any{
-		[]any{126, 127},
+		[]any{126},
 		xaBeWasmAsm(
 			nil,
 			gget(xaBeWasmGSsp()),
@@ -721,22 +725,29 @@ func xaBeWasmProNatBody(ng any, mc any) any {
 			i64(lim),
 			op(83),
 			trapIf(err, mc),
-			gget(xaBeWasmGSsp()),
-			op(167),
-			i32(16),
-			op(107),
-			ltee(2),
-			gget(xaBeWasmGFp()),
-			mem(55, 3, 8),
-			lget(2),
-			i64(0),
-			mem(55, 3, 0),
-			lget(2),
-			i32(8),
-			op(106),
-			op(173),
-			gset(xaBeWasmGFp()),
 			lget(1),
+			gset(xaBeWasmGSsp()),
+		),
+	}
+}
+
+// Body of 0-arg `__wasm_pro_ssp384` / `__wasm_pro_ssp384_ng`: fixed 384-byte `$ssp` reserve for small `N=0` fns.
+// local
+func xaBeWasmProSsp384Body(ng any, mc any) any {
+	lim := func() any { if alTruthy(ng) { return xaBeWasmShadowLo() }; return xaBeWasmShadowSoft() }()
+	err := func() any { if (alTruthy(ng) || (xaBeWasmFnInfo("rt_sb_stack_err", mc) == nil)) { return "rt_wasm_stack_trap" }; return "rt_sb_stack_err" }()
+	return []any{
+		[]any{126},
+		xaBeWasmAsm(
+			nil,
+			gget(xaBeWasmGSsp()),
+			i64(384),
+			op(125),
+			ltee(0),
+			i64(lim),
+			op(83),
+			trapIf(err, mc),
+			lget(0),
 			gset(xaBeWasmGSsp()),
 		),
 	}
@@ -777,6 +788,15 @@ func xaBeWasmDietStubBody(nm any, mc any) any {
 		"__wasm_w11"(xaBeWasmWslotBody(11)),
 		"__wasm_pro_nat"(xaBeWasmProNatBody(nil, mc)),
 		"__wasm_pro_nat_ng"(xaBeWasmProNatBody(true, mc)),
+		"__wasm_epi_ssp"(
+			[]any{
+				nil,
+				xaBeWasmAsm(nil, gget(xaBeWasmGSsp()), lget(0), op(173), op(124), gset(xaBeWasmGSsp())),
+			},
+		),
+		"__wasm_pro_ssp384"(xaBeWasmProSsp384Body(nil, mc)),
+		"__wasm_pro_ssp384_ng"(xaBeWasmProSsp384Body(true, mc)),
+		"__wasm_epi_ssp384"([]any{nil, xaBeWasmAsm(nil, gget(xaBeWasmGSsp()), i64(384), op(124), gset(xaBeWasmGSsp()))}),
 		"__wasm_ld32"([]any{nil, xaBeWasmAsm(nil, lget(0), callFn("__wasm_chk4", mc), mem(52, 2, 0))}),
 		"__wasm_ld32_o"(
 			[]any{

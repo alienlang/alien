@@ -2999,7 +2999,7 @@ fun xaBeWasmProBody(ng: Any?, mc: Any?): Any? {
     val lim = if (ng != null) xaBeWasmShadowLo() else xaBeWasmShadowSoft()
     val err = if (ng != null || (xaBeWasmFnInfo("rt_sb_stack_err", mc)) == null) "rt_wasm_stack_trap" else "rt_sb_stack_err"
     return listOf(
-        listOf(126L, 127L, 127L),
+        listOf(126L, 127L, 127L, 127L),
         xaBeWasmAsm(
             null,
             gget(xaBeWasmGSsp()),
@@ -3020,32 +3020,22 @@ fun xaBeWasmProBody(ng: Any?, mc: Any?): Any? {
             op(116L),
             ltee(5L),
             op(106L),
+            ltee(6L),
             gget(xaBeWasmGFp()),
             mem(55L, 3L, 8L),
-            lget(4L),
-            lget(5L),
-            op(106L),
+            lget(6L),
             lget(2L),
             op(173L),
             mem(55L, 3L, 0L),
-            lget(2L),
-            `if`(64L),
-            lget(4L),
-            i32(0L),
-            lget(5L),
-            mfill(),
-            end(),
-            lget(4L),
-            lget(5L),
-            op(106L),
+            xaBeWasmProZeroSlots(4L, 2L, 5L),
+            lget(6L),
             i32(8L),
             op(106L),
             op(173L),
             gset(xaBeWasmGFp()),
             lget(3L),
             gset(xaBeWasmGSsp()),
-            lget(4L),
-            gset(xaBeWasmGTsb()),
+            xaBeWasmSetTsbOpt(4L, mc),
             lget(4L)
         )
     )
@@ -3187,7 +3177,7 @@ fun xaBeWasmCompactStubBody(nm: Any?, mc: Any?): Any? {
                     i64(8L),
                     op(124L),
                     gset(xaBeWasmGSsp()),
-                    xaBeWasmSyncTsbFromFp(1L)
+                    xaBeWasmSyncTsbOpt(1L, mc)
                 )
             )
         ),
@@ -3207,7 +3197,7 @@ fun xaBeWasmCompactStubBody(nm: Any?, mc: Any?): Any? {
                     i64(8L),
                     op(124L),
                     gset(xaBeWasmGSsp()),
-                    xaBeWasmSyncTsbFromFp(1L)
+                    xaBeWasmSyncTsbOpt(1L, mc)
                 )
             )
         ),
@@ -5252,9 +5242,9 @@ fun xaBeWasmCompileModOptsV(cmod: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?,
             mc0
         }
     }
-    val allFns = xaAppendFast(ufns, xaAppendFast(rfns, ownFns))
-    val nogc0 = xaBeWasmNogcSet(allFns)
-    val mc0c = (((mc0b + ("nogc" to nogc0)) + ("nat-leaf" to xaBeWasmNatLeafSet(allFns, nogc0))) + ("noframe-nat" to xaBeWasmNoframeNatSet(allFns, nogc0, xaBeWasmO(mc0b, "no-tail-call"))))
+    val allAirFns = xaAppendFast(ufns, xaAppendFast(rfns, ownFns))
+    val nogc0 = xaBeWasmNogcSet(allAirFns)
+    val mc0c = ((((mc0b + ("nogc" to nogc0)) + ("nat-leaf" to xaBeWasmNatLeafSet(allAirFns, nogc0))) + ("noframe-nat" to xaBeWasmNoframeNatSet(allAirFns, nogc0, xaBeWasmO(mc0b, "no-tail-call")))) + ("mvn-obs" to xaBeWasmMvnObsSet(allAirFns, bcloFlbls, cmod1, fnLblMap, rtLblMap)))
     val stubSpecs = xaBeWasmStubSpecs()
     val r0 = xaBeWasmRegNamed(stubSpecs, nimp, mc0c)
     val r1 = xaBeWasmRegAir(ufns, r0.second, r0.first, true)

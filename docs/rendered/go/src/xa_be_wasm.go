@@ -3247,7 +3247,7 @@ func xaBeWasmProBody(ng any, mc any) any {
 	lim := func() any { if alTruthy(ng) { return xaBeWasmShadowLo() }; return xaBeWasmShadowSoft() }()
 	err := func() any { if (alTruthy(ng) || (xaBeWasmFnInfo("rt_sb_stack_err", mc) == nil)) { return "rt_wasm_stack_trap" }; return "rt_sb_stack_err" }()
 	return []any{
-		[]any{126, 127, 127},
+		[]any{126, 127, 127, 127},
 		xaBeWasmAsm(
 			nil,
 			gget(xaBeWasmGSsp()),
@@ -3268,32 +3268,22 @@ func xaBeWasmProBody(ng any, mc any) any {
 			op(116),
 			ltee(5),
 			op(106),
+			ltee(6),
 			gget(xaBeWasmGFp()),
 			mem(55, 3, 8),
-			lget(4),
-			lget(5),
-			op(106),
+			lget(6),
 			lget(2),
 			op(173),
 			mem(55, 3, 0),
-			lget(2),
-			if_(64),
-			lget(4),
-			i32(0),
-			lget(5),
-			mfill(),
-			end(),
-			lget(4),
-			lget(5),
-			op(106),
+			xaBeWasmProZeroSlots(4, 2, 5),
+			lget(6),
 			i32(8),
 			op(106),
 			op(173),
 			gset(xaBeWasmGFp()),
 			lget(3),
 			gset(xaBeWasmGSsp()),
-			lget(4),
-			gset(xaBeWasmGTsb()),
+			xaBeWasmSetTsbOpt(4, mc),
 			lget(4),
 		),
 	}
@@ -3420,7 +3410,7 @@ func xaBeWasmCompactStubBody(nm any, mc any) any {
 					i64(8),
 					op(124),
 					gset(xaBeWasmGSsp()),
-					xaBeWasmSyncTsbFromFp(1),
+					xaBeWasmSyncTsbOpt(1, mc),
 				),
 			},
 		),
@@ -3440,7 +3430,7 @@ func xaBeWasmCompactStubBody(nm any, mc any) any {
 					i64(8),
 					op(124),
 					gset(xaBeWasmGSsp()),
-					xaBeWasmSyncTsbFromFp(1),
+					xaBeWasmSyncTsbOpt(1, mc),
 				),
 			},
 		),
@@ -5588,9 +5578,9 @@ func xaBeWasmCompileModOptsV(cmod any, lmod any, topFn any, fnLblMap any, dataMa
 			return mc0
 		}
 	}()
-	allFns := xaAppendFast(ufns, xaAppendFast(rfns, ownFns))
-	nogc0 := xaBeWasmNogcSet(allFns)
-	mc0c := alPut(alPut(alPut(mc0b, "nogc", nogc0), "nat-leaf", xaBeWasmNatLeafSet(allFns, nogc0)), "noframe-nat", xaBeWasmNoframeNatSet(allFns, nogc0, xaBeWasmO(mc0b, "no-tail-call")))
+	allAirFns := xaAppendFast(ufns, xaAppendFast(rfns, ownFns))
+	nogc0 := xaBeWasmNogcSet(allAirFns)
+	mc0c := alPut(alPut(alPut(alPut(mc0b, "nogc", nogc0), "nat-leaf", xaBeWasmNatLeafSet(allAirFns, nogc0)), "noframe-nat", xaBeWasmNoframeNatSet(allAirFns, nogc0, xaBeWasmO(mc0b, "no-tail-call"))), "mvn-obs", xaBeWasmMvnObsSet(allAirFns, bcloFlbls, cmod1, fnLblMap, rtLblMap))
 	stubSpecs := xaBeWasmStubSpecs()
 	r0 := xaBeWasmRegNamed(stubSpecs, nimp, mc0c)
 	r1 := xaBeWasmRegAir(ufns, alTail(r0), alHead(r0), true)

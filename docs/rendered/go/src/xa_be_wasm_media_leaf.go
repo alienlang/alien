@@ -1389,6 +1389,8 @@ func xaBeWasmMediaLeafRec(nm any, ns any) any {
 			nil,
 			xaObjWasmI64Const(func() any { if alTruthy(ns) { return 0 }; return 1 }(), nil),
 		}
+	} else if alEqual(nm, "rt_w1x_fill64") {
+		return xaBeWasmFill64Rec(ns)
 	} else if (stringp(nm) &&
 		(alLen(nm) >= 6) &&
 		(alTruthy(stringEqAt(nm, 0, "rt_r4_")) || alTruthy(stringEqAt(nm, 0, "rt_r5_"))) &&
@@ -6380,16 +6382,15 @@ func xaBeWasmEdgeSeq(eargs any, params any, fx_2 any, mc any, acc any) any {
 	}
 }
 
-// Emit edge copy for `(eargs, params)` sequentially when conflict-free (0 `$ta` slot spills), else via parallel stack copy.
+// Emit edge copy for `(eargs, params)`: drops trivial self-moves, peels conflict-free sequential stores, stack-copies cycles.
 func xaBeWasmEdgeCopyOpt(eargs any, params any, fx_2 any, mc any, acc any) any {
 	if ((params == nil) && (eargs == nil)) {
 		return alCons(acc, mc)
-	} else if ((xaListLen(eargs) == xaListLen(params)) &&
-		(!(alTruthy(xaBeWasmEdgeUsesAnyP(eargs, xaBeWasmEdgePset(params, map[any]any{}), fx_2))))) {
-		return xaBeWasmEdgeSeq(eargs, params, fx_2, mc, acc)
-	} else {
+	} else if (!(xaListLen(eargs) == xaListLen(params))) {
 		r := xaBeWasmEdgePush(eargs, params, fx_2, mc, acc)
 		return alCons(xaBeWasmEdgePop(reverse(params), fx_2, alHead(r)), alTail(r))
+	} else {
+		return xaBeWasmEdgeCopyTopo(eargs, params, fx_2, mc, acc)
 	}
 }
 

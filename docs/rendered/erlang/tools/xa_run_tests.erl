@@ -2960,6 +2960,14 @@ xrt_mt_ml_jobs(Cfg) ->
             180
         ),
         xrt_cmd_job(
+            "wasm32-codegen-opt",
+            "",
+            xrt_aln_script(Repo, "tests/multi_target/wasm32_codegen_opt_test.aln", nil),
+            Env,
+            Wd,
+            180
+        ),
+        xrt_cmd_job(
             "wasm32-simd-2x128",
             "",
             xrt_aln_script(Repo, "tests/multi_target/wasm32_simd_2x128_test.aln", nil),

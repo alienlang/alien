@@ -6062,7 +6062,8 @@ end),
         al_truthy(al_cdr(Dr)) orelse
         al_truthy(al_nth(2, Pc))) of
         true -> Nfn = xa_air_opt_rebuild_fn_bi(Fn, al_car(Cr), al_nth(1, Pc)),
-        case (al_truthy(O2P) andalso (al_truthy(al_nth(2, Gv)) orelse al_truthy(al_nth(2, Pc)))) of
+        case (al_truthy(O2P) andalso
+            (al_truthy(SrChg) orelse al_truthy(al_nth(2, Gv)) orelse al_truthy(al_nth(2, Pc)))) of
             true ->
                 Dfn = xa_air_opt_l_dom_prop_fn(Nfn),
                 case (Dfn =:= Nfn) of

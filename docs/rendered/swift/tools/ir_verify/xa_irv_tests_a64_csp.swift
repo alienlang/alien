@@ -1933,6 +1933,72 @@ private func xavA64NegGcR14Cases() -> [Any] {
 private func xavA64NegGcR14CasesB() -> [Any] {
     return [
         [
+            "a64-r14-neg-r1-copied-fp-alias-kill",
+            nil,
+            xavA64CspTDump(
+                "xfn_r14n5b",
+                2,
+                [
+                    ["lbl", "xfn_r14n5b"],
+                    ["stp-pre", 29, 30, 31, -2],
+                    ["mov-rr", 29, 31],
+                    ["sub-i", 31, 31, 32],
+                    ["movz", 16, 2, 0],
+                    ["stp-off", 19, 16, 29, -2],
+                    ["stur-x", 0, 29, -24],
+                    ["ldur-x", 10, 29, -24],
+                    ["mov-rr", 11, 29],
+                    ["movz", 12, 7, 0],
+                    ["stur-x", 12, 11, -24],
+                    ["tst-bm", 10, 0, 2],
+                    ["bcond", "ne", 1],
+                    ["ldur-x", 13, 29, -24],
+                    ["ubfm", 13, 13, 63, 62],
+                    ["stur-x", 13, 29, -24],
+                    ["bl", "rt_b_cons"],
+                    ["lbl", 1],
+                    ["ldur-x", 19, 29, -16],
+                    ["mov-rr", 31, 29],
+                    ["ldp-post", 29, 30, 31, 2],
+                    ["ret"]
+                ]
+            ),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        [
+            "a64-r14-neg-r1-cmprlsl-clobbers-tst",
+            nil,
+            xavA64CspTDump(
+                "xfn_r14n5c",
+                2,
+                [
+                    ["lbl", "xfn_r14n5c"],
+                    ["stp-pre", 29, 30, 31, -2],
+                    ["mov-rr", 29, 31],
+                    ["sub-i", 31, 31, 32],
+                    ["movz", 16, 2, 0],
+                    ["stp-off", 19, 16, 29, -2],
+                    ["movz", 16, 7, 0],
+                    ["stur-x", 16, 29, -24],
+                    ["ldur-x", 10, 29, -24],
+                    ["tst-bm", 10, 0, 2],
+                    ["movz", 11, 0, 0],
+                    ["cmp-r-lsl", 11, 11, 1],
+                    ["bcond", "ne", 1],
+                    ["ldur-x", 13, 29, -24],
+                    ["ubfm", 13, 13, 63, 62],
+                    ["stur-x", 13, 29, -24],
+                    ["bl", "rt_b_cons"],
+                    ["lbl", 1],
+                    ["ldur-x", 19, 29, -16],
+                    ["mov-rr", 31, 29],
+                    ["ldp-post", 29, 30, 31, 2],
+                    ["ret"]
+                ]
+            ),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        [
             "a64-r14-neg-r1-ubfm-lsl1-raw",
             nil,
             xavA64R14V1(

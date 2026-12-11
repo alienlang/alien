@@ -5742,7 +5742,7 @@ func xaAirOptLFnCore(fn0 any) any {
 		alTruthy(alTail(dr)) ||
 		alTruthy(nth(2, pc))) {
 		nfn := xaAirOptRebuildFnBi(fn, alHead(cr), nth(1, pc))
-		if (alTruthy(o2P) && (alTruthy(nth(2, gv)) || alTruthy(nth(2, pc)))) {
+		if (alTruthy(o2P) && (alTruthy(srChg) || alTruthy(nth(2, gv)) || alTruthy(nth(2, pc)))) {
 			dfn := xaAirOptLDomPropFn(nfn)
 			if alEq(dfn, nfn) {
 				return nfn

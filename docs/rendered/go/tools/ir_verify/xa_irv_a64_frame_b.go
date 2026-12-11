@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 137 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 138 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5167,6 +5167,20 @@ func xavA64GcOrrmKill(ks []any, om XaiIntIntMap, wm int64) XaiIntIntMap {
 	}
 }
 
+// Invalidate ALL stack-slot copy aliases (`om[512..542]`) on any non-FP-tracked memory store (defense-in-depth).
+// local
+func xavA64GcOrrmKillAllStk(ks []any, om XaiIntIntMap) XaiIntIntMap {
+	if (ks == nil) {
+		return om
+	} else {
+		k := alHead(ks)
+		return xavA64GcOrrmKillAllStk(
+			alTail(ks),
+			func() any { if ((k >= 512) && (k < 543)) { return alDel(om, k) }; return om }(),
+		)
+	}
+}
+
 // Invalidate any stack-slot copy alias (`om[512+r] == w`) whose 8-byte word `[w, w+8)` overlaps `[lo, hi)`.
 // local
 func xavA64GcOrrmKillStk(ks []any, om XaiIntIntMap, lo int64, hi int64) XaiIntIntMap {
@@ -5187,11 +5201,33 @@ func xavA64GcOrrmKillStk(ks []any, om XaiIntIntMap, lo int64, hi int64) XaiIntIn
 
 // Apply a GPR write of destination `rd` with `(is-tag is-nfx is-pfix is-alloc cval cfxm cinv)` to `st`.
 // When `cfxm == 0` and `cinv == -2` (no new tag-test produced), preserve an existing GPR-held tag-test (`st[13] >= 0`)
-// if `rd` overwrites neither the tested tag register `st[13]` nor any source register in `st[12]`.
+// if `rd` overwrites neither the tested tag register `st[13]` nor any source register in `st[12]`; clears stale NZCV
+// flags (`st[13] < 0`) even when `rd == 31` (`xzr`, e.g. flag-setting `adds`/`subs` targeting `xzr`).
 // local
 func xavA64GcUpdGpr(st []any, rd int64, isTag bool, isNfx bool, isPfix bool, isAlloc bool, cval any, cfxm int64, cinv int64) []any {
 	if ((rd < 0) || (rd >= 31)) {
-		return st
+		if ((cinv == -2) && (alAt(st, 13) < 0) && (!(alAt(st, 12) == 0))) {
+			return xavA64GcMk(
+				alAt(st, 0),
+				alAt(st, 1),
+				alAt(st, 2),
+				alAt(st, 3),
+				alAt(st, 4),
+				alAt(st, 5),
+				alAt(st, 6),
+				alAt(st, 7),
+				alAt(st, 8),
+				alAt(st, 9),
+				alAt(st, 10),
+				alAt(st, 11),
+				0,
+				-2,
+				alAt(st, 14),
+				alAt(st, 15),
+			)
+		} else {
+			return st
+		}
 	} else {
 		rr := xavA64GcBset(alAt(st, 4), rd, (!alTruthy(isTag)))
 		nfx := xavA64GcBset(alAt(st, 5), rd, alAnd(isTag, func() any { return isNfx }))
@@ -5542,7 +5578,28 @@ func xavA64GcStepGprAlu(ins []any, st0 []any) []any {
 	} else {
 		wm := (xavA64GprWriteMask(ins) & 1073741823)
 		if (wm == 0) {
-			return st0
+			if ((alAt(st0, 13) < 0) && (!(alAt(st0, 12) == 0))) {
+				return xavA64GcMk(
+					alAt(st0, 0),
+					alAt(st0, 1),
+					alAt(st0, 2),
+					alAt(st0, 3),
+					rr,
+					nfx,
+					am,
+					alAt(st0, 7),
+					alAt(st0, 8),
+					cs,
+					alAt(st0, 10),
+					alAt(st0, 11),
+					0,
+					-2,
+					pfix,
+					om,
+				)
+			} else {
+				return st0
+			}
 		} else {
 			return xavA64GcMk(
 				alAt(st0, 0),
@@ -6116,12 +6173,15 @@ func xavA64GcStepInst(ins []any, st []any, metaNgc int64, sn XaiStrSet, ln XaiSt
 			pf,
 			om,
 		), ""
-	} else if (alEq(op, alSym("cmp-i")) ||
-		alEq(op, alSym("cmp-r")) ||
-		alEq(op, alSym("cmn-i")) ||
-		alEq(op, alSym("tst-bm")) ||
-		alEq(op, alSym("tst-r")) ||
-		alEq(op, alSym("fcmp-dd"))) {
+	} else if alTruthy(func() any {
+		__xar_case_k := op
+		switch __xar_case_k {
+		case alSym("cmp-i"), alSym("cmp-i12"), alSym("cmp-r"), alSym("cmp-sp"), alSym("cmp-r-asr63"), alSym("cmp-r-lsl"), alSym("cmp-r-lsr"), alSym("cmp-r-asr"), alSym("cmn-i"), alSym("cmn-i12"), alSym("ccmp-i"), alSym("tst-bm"), alSym("tst-bm0"), alSym("tst-r"), alSym("tst-r-lsl"), alSym("tst-r-lsr"), alSym("tst-r-asr"), alSym("fcmp-d"), alSym("fcmp-s"), alSym("fcmp-dd"):
+			return true
+		default:
+			return nil
+		}
+	}()) {
 		return true, xavA64GcMk(
 			alAt(st0, 0),
 			alAt(st0, 1),
@@ -6145,10 +6205,10 @@ func xavA64GcStepInst(ins []any, st []any, metaNgc int64, sn XaiStrSet, ln XaiSt
 		isFp, boff := xavA64GcFpBase(base, st0)
 		if alTruthy(isFp) {
 			return xavA64GcStepStkStore(ins, st0, base, alWrap((boff + lo)), alWrap((boff + hi)), fnName, idx)
-		} else if ((base == 28) && (lo < 928) && (hi > 512) && alHas(om, 128)) {
-			return true, alPut(st0, 15, alDel(om, 128)), ""
 		} else {
-			return true, st0, ""
+			om1 := xavA64GcOrrmKillAllStk(mapKeys(om), om)
+			om2 := func() any { if ((base == 28) && (lo < 928) && (hi > 512) && alHas(om1, 128)) { return alDel(om1, 128) }; return om1 }()
+			return true, alPut(st0, 15, om2), ""
 		}
 	} else {
 		return true, xavA64GcStepGpr(ins, st0), ""

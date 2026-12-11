@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 137 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 138 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4046,6 +4046,17 @@ fn xav_a64_gc_orrm_kill(ks: Vec<Val>, om: XaiIntIntMap, wm: i64) -> XaiIntIntMap
     }
 }
 
+/// Invalidate ALL stack-slot copy aliases (`om[512..542]`) on any non-FP-tracked memory store (defense-in-depth).
+// local
+fn xav_a64_gc_orrm_kill_all_stk(ks: Vec<Val>, om: XaiIntIntMap) -> XaiIntIntMap {
+    if ks.is_none() {
+        om
+    } else {
+        let k = head(ks);
+        xav_a64_gc_orrm_kill_all_stk(tail(ks), (if ((k >= 512) && (k < 543)) { map_del(om, k) } else { om }))
+    }
+}
+
 /// Invalidate any stack-slot copy alias (`om[512+r] == w`) whose 8-byte word `[w, w+8)` overlaps `[lo, hi)`.
 // local
 fn xav_a64_gc_orrm_kill_stk(ks: Vec<Val>, om: XaiIntIntMap, lo: i64, hi: i64) -> XaiIntIntMap {
@@ -4061,11 +4072,16 @@ fn xav_a64_gc_orrm_kill_stk(ks: Vec<Val>, om: XaiIntIntMap, lo: i64, hi: i64) ->
 
 /// Apply a GPR write of destination `rd` with `(is-tag is-nfx is-pfix is-alloc cval cfxm cinv)` to `st`.
 /// When `cfxm == 0` and `cinv == -2` (no new tag-test produced), preserve an existing GPR-held tag-test (`st[13] >= 0`)
-/// if `rd` overwrites neither the tested tag register `st[13]` nor any source register in `st[12]`.
+/// if `rd` overwrites neither the tested tag register `st[13]` nor any source register in `st[12]`; clears stale NZCV
+/// flags (`st[13] < 0`) even when `rd == 31` (`xzr`, e.g. flag-setting `adds`/`subs` targeting `xzr`).
 // local
 fn xav_a64_gc_upd_gpr(st: Vec<Val>, rd: i64, is_tag: bool, is_nfx: bool, is_pfix: bool, is_alloc: bool, cval: Val, cfxm: i64, cinv: i64) -> Vec<Val> {
     if ((rd < 0) || (rd >= 31)) {
-        st
+        if ((cinv == -2) && (al_at(st, 13) < 0) && (!(al_at(st, 12) == 0))) {
+            xav_a64_gc_mk(al_at(st, 0), al_at(st, 1), al_at(st, 2), al_at(st, 3), al_at(st, 4), al_at(st, 5), al_at(st, 6), al_at(st, 7), al_at(st, 8), al_at(st, 9), al_at(st, 10), al_at(st, 11), 0, -2, al_at(st, 14), al_at(st, 15))
+        } else {
+            st
+        }
     } else {
         let rr = xav_a64_gc_bset(al_at(st, 4), rd, (!al_truthy(&(is_tag))));
         let nfx = xav_a64_gc_bset(al_at(st, 5), rd, (if al_truthy(&(is_tag)) { is_nfx } else { None }));
@@ -4397,7 +4413,11 @@ fn xav_a64_gc_step_gpr_alu(ins: Vec<Val>, st0: Vec<Val>) -> Vec<Val> {
     } else {
         let wm = (xav_a64_gpr_write_mask(ins) & 1073741823);
         if (wm == 0) {
-            st0
+            if ((al_at(st0, 13) < 0) && (!(al_at(st0, 12) == 0))) {
+                xav_a64_gc_mk(al_at(st0, 0), al_at(st0, 1), al_at(st0, 2), al_at(st0, 3), rr, nfx, am, al_at(st0, 7), al_at(st0, 8), cs, al_at(st0, 10), al_at(st0, 11), 0, -2, pfix, om)
+            } else {
+                st0
+            }
         } else {
             xav_a64_gc_mk(al_at(st0, 0), al_at(st0, 1), al_at(st0, 2), al_at(st0, 3), (rr | wm), (nfx & (wm ^ -1)), (am & (wm ^ -1)), al_at(st0, 7), al_at(st0, 8), xav_a64_gc_del_mask(map_keys(cs), cs, wm), (al_at(st0, 10) | ((wm >> 19) & 15)), al_at(st0, 11), 0, -2, (pfix & (wm ^ -1)), xav_a64_gc_orrm_kill(map_keys(om), om, wm))
         }
@@ -4711,22 +4731,28 @@ fn xav_a64_gc_step_inst(ins: Vec<Val>, st: Vec<Val>, meta_ngc: i64, sn: XaiStrSe
         (!(al_at(st0, 12) == 0)) &&
         (xav_i1(ins) == al_at(st0, 13))) {
         (true, xav_a64_gc_mk(al_at(st0, 0), al_at(st0, 1), al_at(st0, 2), al_at(st0, 3), rr, nfx, am, vn, al_at(st0, 8), cs, al_at(st0, 10), al_at(st0, 11), al_at(st0, 12), -1, pf, om), "")
-    } else if (al_eq(op, sym("cmp-i")) ||
-        al_eq(op, sym("cmp-r")) ||
-        al_eq(op, sym("cmn-i")) ||
-        al_eq(op, sym("tst-bm")) ||
-        al_eq(op, sym("tst-r")) ||
-        al_eq(op, sym("fcmp-dd"))) {
+    } else if al_truthy(&({
+        let __xar_case_k = op;
+        if __xar_case_k == sym("cmp-i") || __xar_case_k == sym("cmp-i12") || __xar_case_k == sym("cmp-r") || __xar_case_k == sym("cmp-sp") || __xar_case_k == sym("cmp-r-asr63") || __xar_case_k == sym("cmp-r-lsl") || __xar_case_k == sym("cmp-r-lsr") || __xar_case_k == sym("cmp-r-asr") || __xar_case_k == sym("cmn-i") || __xar_case_k == sym("cmn-i12") || __xar_case_k == sym("ccmp-i") || __xar_case_k == sym("tst-bm") || __xar_case_k == sym("tst-bm0") || __xar_case_k == sym("tst-r") || __xar_case_k == sym("tst-r-lsl") || __xar_case_k == sym("tst-r-lsr") || __xar_case_k == sym("tst-r-asr") || __xar_case_k == sym("fcmp-d") || __xar_case_k == sym("fcmp-s") || __xar_case_k == sym("fcmp-dd") {
+            true
+        } else {
+            None
+        }
+    })) {
         (true, xav_a64_gc_mk(al_at(st0, 0), al_at(st0, 1), al_at(st0, 2), al_at(st0, 3), rr, nfx, am, vn, al_at(st0, 8), cs, al_at(st0, 10), al_at(st0, 11), (if (al_at(st0, 13) >= 0) { al_at(st0, 12) } else { 0 }), (if (al_at(st0, 13) >= 0) { al_at(st0, 13) } else { -2 }), pf, om), "")
     } else if al_truthy(&(xav_a64_gc_store_p(ins))) {
         let (_is_st, base, lo, hi) = xav_a64_store_span(ins);
         let (is_fp, boff) = xav_a64_gc_fp_base(base, st0);
         if al_truthy(&(is_fp)) {
             xav_a64_gc_step_stk_store(ins, st0, base, al_wrap((boff + lo)), al_wrap((boff + hi)), fn_name, idx)
-        } else if ((base == 28) && (lo < 928) && (hi > 512) && om.contains_key(128)) {
-            (true, map_put(st0, 15, map_del(om, 128)), "")
         } else {
-            (true, st0, "")
+            let om1 = xav_a64_gc_orrm_kill_all_stk(map_keys(om), om);
+            let om2 = if ((base == 28) && (lo < 928) && (hi > 512) && om1.contains_key(128)) {
+                map_del(om1, 128)
+            } else {
+                om1
+            };
+            (true, map_put(st0, 15, om2), "")
         }
     } else {
         (true, xav_a64_gc_step_gpr(ins, st0), "")

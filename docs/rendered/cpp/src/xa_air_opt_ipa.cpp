@@ -5226,13 +5226,15 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     al_eq(xa_air_v_op_tag(al_head(al_tail(args))), al_sym("var")) &&
     al_eq(xa_air_v_op_tag(al_nth(int64_t{2}, args)), al_sym("imm-i"))) {
     const auto v = xa_air_v_op_arg1(al_head(al_tail(args)));
+    const auto rv = xa_air_opt_dp_ref_get(v, ptr_m);
     const auto off = xa_air_v_op_arg1(al_nth(int64_t{2}, args));
     if (!(al_truthy(xa_air_v_type_is_p(xa_air_v_val_type(v, valtbl), "val")))) {
       return nullptr;
     } else if (al_equal(off, int64_t{-5})) {
-      return al_cons(al_put(ptr_m, al_cat("hdr:", d0), v), srng);
+      return al_cons(al_put(ptr_m, al_cat("hdr:", d0), rv), srng);
     } else if (al_equal(off, int64_t{3}) &&
-      (((al_len(ptr_m) > int64_t{0}) && al_has(ptr_m, al_cat("s104:", v))) ||
+      (((al_len(ptr_m) > int64_t{0}) &&
+          (al_has(ptr_m, al_cat("s104:", v)) || al_has(ptr_m, al_cat("s104:", rv)))) ||
         al_truthy(xa_air_opt_l_sr_len_load_fit61_p(args, valtbl)))) {
       return al_cons(ptr_m, al_put(srng, d0, al_cons(int64_t{0}, int64_t{1152921504606846975LL})));
     } else if (al_equal(off, int64_t{6}) && al_truthy(xa_air_opt_l_sr_len_load_fit61_p(args, valtbl))) {
@@ -5280,7 +5282,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Records `s104:<v>` in dom-prop `ptr-m` along the edge where `(hdr & 248) == 104` holds.
+/// Records `s104:<v>` in dom-prop `ptr-m` along the edge where `(hdr & 248)` equals a fixed-length vector subtag.
 [[nodiscard]] AlVal xa_air_opt_dp_sub104_edge(auto cinfo, auto ptr_m) {
   if ((al_len(ptr_m) == int64_t{0}) || (!al_is_pair(cinfo))) {
     return ptr_m;
@@ -5292,11 +5294,11 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto sn = [&]() -> AlVal {
       if (al_eq(ta, al_sym("var")) &&
         al_eq(tb, al_sym("imm-i")) &&
-        al_equal(xa_air_v_op_arg1(b), int64_t{104})) {
+        al_truthy(xa_air_opt_dp_vec_subtag_p(xa_air_v_op_arg1(b)))) {
         return xa_air_v_op_arg1(a);
       } else if (al_eq(tb, al_sym("var")) &&
         al_eq(ta, al_sym("imm-i")) &&
-        al_equal(xa_air_v_op_arg1(a), int64_t{104})) {
+        al_truthy(xa_air_opt_dp_vec_subtag_p(xa_air_v_op_arg1(a)))) {
         return xa_air_v_op_arg1(b);
       } else {
         return nullptr;

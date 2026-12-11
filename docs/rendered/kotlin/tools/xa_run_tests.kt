@@ -2918,6 +2918,14 @@ fun xrtMtMlJobs(cfg: Any?): Any? {
             180L
         ),
         xrtCmdJob(
+            "wasm32-codegen-opt",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/wasm32_codegen_opt_test.aln", null),
+            env,
+            wd,
+            180L
+        ),
+        xrtCmdJob(
             "wasm32-simd-2x128",
             "",
             xrtAlnScript(repo, "tests/multi_target/wasm32_simd_2x128_test.aln", null),

@@ -1220,6 +1220,8 @@ private func xaBeWasmMediaLeafKnownP(_ nm: Any?) -> Any? {
 func xaBeWasmMediaLeafRec(_ nm: Any?, _ ns: Any?) -> Any? {
     if nm == "rt_media_hw_probe" {
         return [nm, [126], [126], nil, xaObjWasmI64Const((ns != nil ? 0 : 1), nil)]
+    } else if nm == "rt_w1x_fill64" {
+        return xaBeWasmFill64Rec(ns)
     } else if (stringp(nm) &&
         Int64(nm.count) >= 6 &&
         (stringEqAt(nm, 0, "rt_r4_") != nil || stringEqAt(nm, 0, "rt_r5_") != nil) &&
@@ -4702,16 +4704,15 @@ private func xaBeWasmEdgeSeq(_ eargs: Any?, _ params: Any?, _ fx_2: Any?, _ mc: 
     }
 }
 
-/// Emit edge copy for `(eargs, params)` sequentially when conflict-free (0 `$ta` slot spills), else via parallel stack copy.
+/// Emit edge copy for `(eargs, params)`: drops trivial self-moves, peels conflict-free sequential stores, stack-copies cycles.
 func xaBeWasmEdgeCopyOpt(_ eargs: Any?, _ params: Any?, _ fx_2: Any?, _ mc: Any?, _ acc: Any?) -> Any? {
     if (params == nil && eargs == nil) {
         return (acc, mc)
-    } else if (xaListLen(eargs) == xaListLen(params) &&
-        !(xaBeWasmEdgeUsesAnyP(eargs, xaBeWasmEdgePset(params, [:]), fx_2) != nil)) {
-        return xaBeWasmEdgeSeq(eargs, params, fx_2, mc, acc)
-    } else {
+    } else if !(xaListLen(eargs) == xaListLen(params)) {
         let r = xaBeWasmEdgePush(eargs, params, fx_2, mc, acc)
         return (xaBeWasmEdgePop(reverse(params), fx_2, r.0), r.1)
+    } else {
+        return xaBeWasmEdgeCopyTopo(eargs, params, fx_2, mc, acc)
     }
 }
 

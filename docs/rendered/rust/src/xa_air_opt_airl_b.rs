@@ -4535,7 +4535,8 @@ pub fn xa_air_opt_l_fn_core(fn0: Val) -> Val {
         al_truthy(&(tail(dr))) ||
         al_truthy(&(nth(2, pc)))) {
         let nfn = xa_air_opt_rebuild_fn_bi(fn_, head(cr), nth(1, pc));
-        if (al_truthy(&(o2_p)) && (al_truthy(&(nth(2, gv))) || al_truthy(&(nth(2, pc))))) {
+        if (al_truthy(&(o2_p)) &&
+            (al_truthy(&(sr_chg)) || al_truthy(&(nth(2, gv))) || al_truthy(&(nth(2, pc))))) {
             let dfn = xa_air_opt_l_dom_prop_fn(nfn);
             if al_eq(dfn, nfn) {
                 nfn

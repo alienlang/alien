@@ -1796,6 +1796,7 @@
       (xrt-cmd-job "p6-wasm-exact-liveness-size" "" (xrt-aln-script repo "tests/multi_target/p6_wasm_exact_liveness_size_test.aln" nil) env wd 120)
       (xrt-cmd-job "p7-wasm-loadx-memlim" "" (xrt-aln-script repo "tests/multi_target/p7_wasm_loadx_memlim_test.aln" nil) env wd 120)
       (xrt-cmd-job "wasm32-rt-diet" "" (xrt-aln-script repo "tests/multi_target/wasm32_rt_diet_test.aln" nil) env wd 180)
+      (xrt-cmd-job "wasm32-codegen-opt" "" (xrt-aln-script repo "tests/multi_target/wasm32_codegen_opt_test.aln" nil) env wd 180)
       (xrt-cmd-job "wasm32-simd-2x128" "" (xrt-aln-script repo "tests/multi_target/wasm32_simd_2x128_test.aln" nil) env wd 300)
       (xrt-cmd-job "native-elf-diet" "" (xrt-aln-script repo "tests/multi_target/native_elf_diet_test.aln" nil) env wd 180)
       (xrt-cmd-job "wasm32-serial-par-r6" "" (xrt-aln-script repo "tests/multi_target/wasm32_serial_par_r6_test.aln" nil) env wd 180)

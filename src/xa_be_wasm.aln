@@ -1428,18 +1428,18 @@
 (def xa-be-wasm-pro-body (ng mc)
   (let ((lim (if ng (xa-be-wasm-shadow-lo) (xa-be-wasm-shadow-soft)))
         (err (if (or ng (null (xa-be-wasm-fn-info "rt_sb_stack_err" mc))) "rt_wasm_stack_trap" "rt_sb_stack_err")))
-    (list (list 126 127 127)
+    (list (list 126 127 127 127)
       (xa-be-wasm-asm nil
         (gget (xa-be-wasm-g-ssp)) (lget 0) (op 173) (op 125) (ltee 3)
         (i64 lim) (op 83) (trap-if err mc)
         (lget 3) (op 167) (lget 1) (op 106) (ltee 4)
-        (lget 2) (i32 3) (op 116) (ltee 5) (op 106)
+        (lget 2) (i32 3) (op 116) (ltee 5) (op 106) (ltee 6)
         (gget (xa-be-wasm-g-fp)) (mem 55 3 8)
-        (lget 4) (lget 5) (op 106) (lget 2) (op 173) (mem 55 3 0)
-        (lget 2) (if 64) (lget 4) (i32 0) (lget 5) (mfill) (end)
-        (lget 4) (lget 5) (op 106) (i32 8) (op 106) (op 173) (gset (xa-be-wasm-g-fp))
+        (lget 6) (lget 2) (op 173) (mem 55 3 0)
+        (xa-be-wasm-pro-zero-slots 4 2 5)
+        (lget 6) (i32 8) (op 106) (op 173) (gset (xa-be-wasm-g-fp))
         (lget 3) (gset (xa-be-wasm-g-ssp))
-        (lget 4) (gset (xa-be-wasm-g-tsb))
+        (xa-be-wasm-set-tsb-opt 4 mc)
         (lget 4)))))
 
 ;; Body of an outlined 16-byte shadow-stack frame prologue `() -> ()` (strictly for framed N=0, R=0, tot=16 fns).
@@ -1508,14 +1508,14 @@
        (xa-be-wasm-asm nil
          (gget (xa-be-wasm-g-fp)) (ltee 0) (op 167) (mem 41 3 0) (gset (xa-be-wasm-g-fp))
          (lget 0) (i64 8) (op 124) (gset (xa-be-wasm-g-ssp))
-         (xa-be-wasm-sync-tsb-from-fp 1))))
+         (xa-be-wasm-sync-tsb-opt 1 mc))))
     ("__wasm_epi1"
      (list (list 126 127)
        (xa-be-wasm-asm nil
          (i32 1) (gset (xa-be-wasm-g-mvn))
          (gget (xa-be-wasm-g-fp)) (ltee 0) (op 167) (mem 41 3 0) (gset (xa-be-wasm-g-fp))
          (lget 0) (i64 8) (op 124) (gset (xa-be-wasm-g-ssp))
-         (xa-be-wasm-sync-tsb-from-fp 1))))
+         (xa-be-wasm-sync-tsb-opt 1 mc))))
     ("__wasm_try_alloc"
      (list (list 126)
        (xa-be-wasm-asm nil
@@ -2585,10 +2585,11 @@
                                                   (list "wasi_clock_time_get" nil nil) (list "wasi_proc_exit" nil nil))
                         0 mc0))
                  mc0))
-         (all-fns (xa-append-fast ufns (xa-append-fast rfns own-fns)))
-         (nogc0 (xa-be-wasm-nogc-set all-fns))
-         (mc0c (put (put (put mc0b "nogc" nogc0) "nat-leaf" (xa-be-wasm-nat-leaf-set all-fns nogc0))
-                 "noframe-nat" (xa-be-wasm-noframe-nat-set all-fns nogc0 (xa-be-wasm-o mc0b "no-tail-call"))))
+         (all-air-fns (xa-append-fast ufns (xa-append-fast rfns own-fns)))
+         (nogc0 (xa-be-wasm-nogc-set all-air-fns))
+         (mc0c (put (put (put (put mc0b "nogc" nogc0) "nat-leaf" (xa-be-wasm-nat-leaf-set all-air-fns nogc0))
+                      "noframe-nat" (xa-be-wasm-noframe-nat-set all-air-fns nogc0 (xa-be-wasm-o mc0b "no-tail-call")))
+                    "mvn-obs" (xa-be-wasm-mvn-obs-set all-air-fns bclo-flbls cmod1 fn-lbl-map rt-lbl-map)))
          ;; Register stubs first at low function indices (< 128) so hot outlined calls encode as 2 bytes.
          (stub-specs (xa-be-wasm-stub-specs))
          (r0 (xa-be-wasm-reg-named stub-specs nimp mc0c))

@@ -8220,7 +8220,10 @@ function xaBeWasmRtFixpoint(rem: unknown, caps: unknown, vis: unknown, st0: unkn
     ownBase,
     xaAppendFast(
       xaBeWasmRtOverrideRoutines(),
-      xaBeWasmRtDietOverridesFor(caps, rtFullSet, compactP, ffiFixP)
+      xaAppendFast(
+        xaBeWasmBulkRtOverrides(),
+        xaBeWasmRtDietOverridesFor(caps, rtFullSet, compactP, ffiFixP)
+      )
     )
   );
   const stPre = xaBeWasmOverlayForms(ovrs0, st0, true);

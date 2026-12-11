@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 137 fns, 0 structs | 3 effectful]
+// [Alien pure view (ts) | 138 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -449,6 +449,10 @@ export function xaBeWasmDietStubSpecs(): unknown {
   return [
     ["__wasm_pro_nat", ["i32"], null, [127n], null],
     ["__wasm_pro_nat_ng", ["i32"], null, [127n], null],
+    ["__wasm_epi_ssp", ["i32"], null, [127n], null],
+    ["__wasm_pro_ssp384", null, null, null, null],
+    ["__wasm_pro_ssp384_ng", null, null, null, null],
+    ["__wasm_epi_ssp384", null, null, null, null],
     ["__wasm_ld32", ["i64"], ["i64"], [126n], [126n]],
     ["__wasm_ld32_o", ["i64", "i64"], ["i64"], [126n, 126n], [126n]],
     ["__wasm_st32", ["i64", "i64"], null, [126n, 126n], null],
@@ -526,7 +530,7 @@ export function xaBeWasmSlotFidxMap(pfx: unknown, k: unknown, lim: unknown, mc: 
   }
 }
 
-/** Body of `__wasm_pro_nat` / `__wasm_pro_nat_ng`: 1-arg shadow-frame prologue for framed `N=0, alloca=0` functions. */
+/** Body of `__wasm_pro_nat` / `__wasm_pro_nat_ng`: `$ssp`-only stack reserve for `N=0, alloca=0, !fp.get` fns. */
 // local
 function xaBeWasmProNatBody(ng: unknown, mc: unknown): unknown {
   const lim = (al_truthy(ng) ? xaBeWasmShadowLo() : xaBeWasmShadowSoft());
@@ -536,7 +540,7 @@ function xaBeWasmProNatBody(ng: unknown, mc: unknown): unknown {
       : "rt_sb_stack_err"
   );
   return [
-    [126n, 127n],
+    [126n],
     xaBeWasmAsm(
       null,
       gget(xaBeWasmGSsp()),
@@ -547,22 +551,33 @@ function xaBeWasmProNatBody(ng: unknown, mc: unknown): unknown {
       i64(lim),
       op(83n),
       trapIf(err, mc),
-      gget(xaBeWasmGSsp()),
-      op(167n),
-      i32(16n),
-      op(107n),
-      ltee(2n),
-      gget(xaBeWasmGFp()),
-      mem(55n, 3n, 8n),
-      lget(2n),
-      i64(0n),
-      mem(55n, 3n, 0n),
-      lget(2n),
-      i32(8n),
-      op(106n),
-      op(173n),
-      gset(xaBeWasmGFp()),
       lget(1n),
+      gset(xaBeWasmGSsp())
+    )
+  ];
+}
+
+/** Body of 0-arg `__wasm_pro_ssp384` / `__wasm_pro_ssp384_ng`: fixed 384-byte `$ssp` reserve for small `N=0` fns. */
+// local
+function xaBeWasmProSsp384Body(ng: unknown, mc: unknown): unknown {
+  const lim = (al_truthy(ng) ? xaBeWasmShadowLo() : xaBeWasmShadowSoft());
+  const err = (
+    (al_truthy(ng) || (xaBeWasmFnInfo("rt_sb_stack_err", mc) === null))
+      ? "rt_wasm_stack_trap"
+      : "rt_sb_stack_err"
+  );
+  return [
+    [126n],
+    xaBeWasmAsm(
+      null,
+      gget(xaBeWasmGSsp()),
+      i64(384n),
+      op(125n),
+      ltee(0n),
+      i64(lim),
+      op(83n),
+      trapIf(err, mc),
+      lget(0n),
       gset(xaBeWasmGSsp())
     )
   ];
@@ -603,6 +618,10 @@ export function xaBeWasmDietStubBody(nm: unknown, mc: unknown): unknown {
     "__wasm_w11"(xaBeWasmWslotBody(11n)),
     "__wasm_pro_nat"(xaBeWasmProNatBody(null, mc)),
     "__wasm_pro_nat_ng"(xaBeWasmProNatBody(true, mc)),
+    "__wasm_epi_ssp"([null, xaBeWasmAsm(null, gget(xaBeWasmGSsp()), lget(0n), op(173n), op(124n), gset(xaBeWasmGSsp()))]),
+    "__wasm_pro_ssp384"(xaBeWasmProSsp384Body(null, mc)),
+    "__wasm_pro_ssp384_ng"(xaBeWasmProSsp384Body(true, mc)),
+    "__wasm_epi_ssp384"([null, xaBeWasmAsm(null, gget(xaBeWasmGSsp()), i64(384n), op(124n), gset(xaBeWasmGSsp()))]),
     "__wasm_ld32"([null, xaBeWasmAsm(null, lget(0n), callFn("__wasm_chk4", mc), mem(52n, 2n, 0n))]),
     "__wasm_ld32_o"([null, xaBeWasmAsm(null, lget(0n), lget(1n), op(124n), callFn("__wasm_chk4", mc), mem(52n, 2n, 0n))]),
     "__wasm_st32"([null, xaBeWasmAsm(null, lget(0n), callFn("__wasm_chk4", mc), lget(1n), mem(62n, 2n, 0n))]),

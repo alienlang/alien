@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 9 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 10 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w1d_hmac_data/0, xa_air_rt_w1d_hmac_routines/0]).
 
@@ -17,6 +17,12 @@ xa_air_rt_w1d_hmac_data() ->
             "rt_d_sha256_mid_bad_arg",
             "string",
             "bytes-sha256-from-midstate: invalid state, prefix, or output length\n"
+        ],
+        [
+            data,
+            "rt_d_sha256_slice_bad_arg",
+            "string",
+            "bytes-sha256-slice: invalid offset, length, or total size\n"
         ]
     ].
 
@@ -603,15 +609,15 @@ xa_air_rt_w1d_sha256_midstate_routines() ->
         ]
     ].
 
-%% Finalize SHA-256 from precomputed 32-byte midstate over `hdr || msg` with total byte length `pfx + len(hdr) + len(msg)`,
-%% writing `out_len` (`1..32`) bytes into `out_obj + 16` and scrubbing stack scratch with release stores + fence.
+%% Finalize SHA-256 from precomputed 32-byte midstate over `hdr || span[mp_i64..mp_i64+mlen)` with total byte length
+%% `pfx + len(hdr) + mlen`, writing `out_len` (`1..32`) bytes into `out_obj + 16` and scrubbing stack scratch.
 % local
 xa_air_rt_w1d_sha256_from_mid_raw_routine() ->
     [
         [
             routine,
             "rt_w1d_sha256_from_mid_raw",
-            [[st_p, i64], [hdr_obj, i64], [msg_obj, i64], [pfx, i64], [out_obj, i64]],
+            [[st_p, i64], [hdr_obj, i64], [mp_i64, i64], [mlen, i64], [pfx, i64], [out_obj, i64]],
             '->',
             [val],
             [attrs, noguard],
@@ -623,16 +629,17 @@ xa_air_rt_w1d_sha256_from_mid_raw_routine() ->
                     [sptr, ptr, ['i64->ptr', st_p]],
                     [hp, ptr, ['i64->ptr', ['+', hdr_obj, 16]]],
                     [hlen, i64, [load, i64, ['i64->ptr', hdr_obj], 8]],
-                    [mp, ptr, ['i64->ptr', ['+', msg_obj, 16]]],
-                    [mlen, i64, [load, i64, ['i64->ptr', msg_obj], 8]],
+                    [mp, ptr, ['i64->ptr', mp_i64]],
                     [olen, i64, [load, i64, ['i64->ptr', out_obj], 8]],
                     [tot_tail, i64, ['+', hlen, mlen]],
                     [tot_bits_be, i64, [bswap64, [shl, ['+', pfx, tot_tail], 3]]],
                     [shani, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_has_sha_ni"]], 0]],
                     [wipe_n, i64, 96]
                 ],
-                [vstore, [vec, i8, 16], scratch, 0, [vload, [vec, i8, 16], sptr, 0]],
-                [vstore, [vec, i8, 16], scratch, 16, [vload, [vec, i8, 16], sptr, 16]],
+                [store, i64, scratch, 0, [load, i64, sptr, 0]],
+                [store, i64, scratch, 8, [load, i64, sptr, 8]],
+                [store, i64, scratch, 16, [load, i64, sptr, 16]],
+                [store, i64, scratch, 24, [load, i64, sptr, 24]],
                 [
                     'if',
                     ['<', tot_tail, 56],
@@ -742,8 +749,8 @@ xa_air_rt_w1d_sha256_from_mid_raw_routine() ->
                                 [
                                     'if',
                                     ['!=', shani, 0],
-                                    ['call-void', "rt_sha256_blocks_shani", scratch, ['+', ['+', msg_obj, 16], mpos], nb],
-                                    ['call-void', "rt_w1d_sha256_blocks_scalar", scratch, ['+', ['+', msg_obj, 16], mpos], nb]
+                                    ['call-void', "rt_sha256_blocks_shani", scratch, ['+', mp_i64, mpos], nb],
+                                    ['call-void', "rt_w1d_sha256_blocks_scalar", scratch, ['+', mp_i64, mpos], nb]
                                 ],
                                 ['set!', mpos, ['+', mpos, [shl, nb, 6]]]
                             ]
@@ -879,9 +886,10 @@ xa_air_rt_w1d_sha256_from_mid_builtin() ->
                         [os, i64, ['-', ['val->i64', st32], 2]],
                         [oh, i64, ['-', ['val->i64', hdr], 2]],
                         [om, i64, ['-', ['val->i64', msg], 2]],
+                        [ml, i64, [load, i64, ['i64->ptr', om], 8]],
                         [oo, i64, ['-', ['val->i64', out], 2]]
                     ],
-                    [tailcall, "rt_w1d_sha256_from_mid_raw", ['+', os, 16], oh, om, pfx, oo]
+                    [tailcall, "rt_w1d_sha256_from_mid_raw", ['+', os, 16], oh, ['+', om, 16], ml, pfx, oo]
                 ]
             ]
         ],
@@ -962,7 +970,147 @@ xa_air_rt_w1d_sha256_from_mid_builtin() ->
                             [store, i64, op, 0, ['or', [shl, totb, 8], 16]],
                             [store, i64, op, 8, olen],
                             [store, i64, ['i64->ptr', nxt], -8, 0],
-                            [tailcall, "rt_w1d_sha256_from_mid_raw", ['+', os0, 16], oh0, om0, pfx, hp0]
+                            [tailcall, "rt_w1d_sha256_from_mid_raw", ['+', os0, 16], oh0, ['+', om0, 16], mlen, pfx, hp0]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
+%% Frameless tailcall entrypoint `bytes-sha256-slice(hdr, data, off, slen) -> str(32)` computing zero-copy
+%% SHA-256(hdr || data[off..off+slen)) via the shared SHA-NI / scalar streaming core.
+% local
+xa_air_rt_w1d_sha256_slice_builtin() ->
+    [
+        [
+            routine,
+            "rt_w1d_sha256_slice_bad_arg",
+            nil,
+            '->',
+            [val],
+            [attrs, noguard, noreturn],
+            ['call-void', "rt_fatal_str", [data, "rt_d_sha256_slice_bad_arg"]],
+            [ret, [nil]]
+        ],
+        [
+            routine,
+            "rt_w1d_sha256_slice_slow",
+            [[hdr, val], [data, val], [off_v, val], [slen_v, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[off, i64, [sar, ['val->i64', off_v], 3]], [slen, i64, [sar, ['val->i64', slen_v], 3]]],
+                [
+                    'if',
+                    ['==', ['tc-load', sandbox], 2],
+                    [
+                        'let',
+                        [[hl, i64, [load, i64, ['i64->ptr', ['-', ['val->i64', hdr], 2]], 8]]],
+                        ['call-void', "rt_w1d_sb_charge", ['+', 1, [shr, ['+', ['+', hl, slen], 8], 6]]]
+                    ]
+                ],
+                [
+                    'let*',
+                    [
+                        [out, val, [call, "rt_str_alloc", 32]],
+                        [oh, i64, ['-', ['val->i64', hdr], 2]],
+                        [od, i64, ['-', ['val->i64', data], 2]],
+                        [oo, i64, ['-', ['val->i64', out], 2]]
+                    ],
+                    [
+                        tailcall,
+                        "rt_w1d_sha256_from_mid_raw",
+                        ['val->i64', [data, "rt_d_sha_h0"]],
+                        oh,
+                        ['+', ['+', od, 16], off],
+                        slen,
+                        0,
+                        oo
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_b_bytes_sha256_slice",
+            [[hdr, val], [data, val], [off_v, val], [slen_v, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [
+                    [wh, i64, ['val->i64', hdr]],
+                    [wd, i64, ['val->i64', data]],
+                    [wo, i64, ['val->i64', off_v]],
+                    [wl, i64, ['val->i64', slen_v]]
+                ],
+                [
+                    'if',
+                    ['or', ['!=', ['and', wh, 7], 2], ['!=', ['and', wd, 7], 2]],
+                    [tailcall, "rt_w1d_err_not_str_val"]
+                ],
+                [
+                    'if',
+                    ['or', ['!=', ['and', wo, 7], 0], ['!=', ['and', wl, 7], 0]],
+                    [tailcall, "rt_w1d_err_not_num_val"]
+                ],
+                [
+                    'let*',
+                    [
+                        [oh0, i64, ['-', wh, 2]],
+                        [od0, i64, ['-', wd, 2]],
+                        [off, i64, [sar, wo, 3]],
+                        [slen, i64, [sar, wl, 3]],
+                        [hlen, i64, [load, i64, ['i64->ptr', oh0], 8]],
+                        [dlen, i64, [load, i64, ['i64->ptr', od0], 8]]
+                    ],
+                    [
+                        'if',
+                        [
+                            'or',
+                            ['<', off, 0],
+                            ['<', slen, 0],
+                            ['>', off, dlen],
+                            ['>', slen, ['-', dlen, off]],
+                            ['>', ['+', hlen, slen], 536870912]
+                        ],
+                        [tailcall, "rt_w1d_sha256_slice_bad_arg"]
+                    ],
+                    [
+                        'let*',
+                        [[hp0, i64, ['hp-get']], [lim, i64, ['hl-get']], [nxt, i64, ['+', hp0, 56]]],
+                        [
+                            'if',
+                            [
+                                'or',
+                                ['==', ['tc-load', sandbox], 2],
+                                ['!=', ['tc-load', 'arena-depth'], 0],
+                                ['u<', nxt, hp0],
+                                ['u>', nxt, lim]
+                            ],
+                            [tailcall, "rt_w1d_sha256_slice_slow", hdr, data, off_v, slen_v]
+                        ],
+                        ['hp-set', nxt],
+                        [
+                            'let',
+                            [[op, ptr, ['i64->ptr', hp0]]],
+                            [store, i64, op, 0, 14352],
+                            [store, i64, op, 8, 32],
+                            [store, i64, op, 48, 0],
+                            [
+                                tailcall,
+                                "rt_w1d_sha256_from_mid_raw",
+                                ['val->i64', [data, "rt_d_sha_h0"]],
+                                oh0,
+                                ['+', ['+', od0, 16], off],
+                                slen,
+                                0,
+                                hp0
+                            ]
                         ]
                     ]
                 ]
@@ -980,7 +1128,8 @@ xa_air_rt_w1d_hmac_routines() ->
             xa_air_rt_w1d_hmac_mac_builtin(),
             xa_air_rt_w1d_sha256_midstate_routines(),
             xa_air_rt_w1d_sha256_from_mid_raw_routine(),
-            xa_air_rt_w1d_sha256_from_mid_builtin()
+            xa_air_rt_w1d_sha256_from_mid_builtin(),
+            xa_air_rt_w1d_sha256_slice_builtin()
         ]
     ).
 

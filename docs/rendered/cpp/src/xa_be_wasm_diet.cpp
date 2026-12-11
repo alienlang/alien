@@ -12395,7 +12395,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     own_base,
     xa_append_fast(
       xa_be_wasm_rt_override_routines(),
-      xa_be_wasm_rt_diet_overrides_for(caps, rt_full_set, compact_p, ffi_fix_p)
+      xa_append_fast(
+        xa_be_wasm_bulk_rt_overrides(),
+        xa_be_wasm_rt_diet_overrides_for(caps, rt_full_set, compact_p, ffi_fix_p)
+      )
     )
   );
   const auto st_pre = xa_be_wasm_overlay_forms(ovrs0, st0, true);

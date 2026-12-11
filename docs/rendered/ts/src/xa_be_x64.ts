@@ -4573,7 +4573,8 @@ function xaBeX64MirBlocksLoop(blocks: unknown, i: unknown, n: unknown, bmap: unk
     const battrs = xaAirBlkAttrs(blk);
     const insts = xaAirBlkInsts(blk);
     const ni = xaAirVNinsts(insts);
-    const coldSeed = (cspOff | ((pairp(battrs) && al_truthy(xaAirVHasAttrP(battrs, "cold"))) ? 1024n : ((i === 0n) ? 2048n : 0n)));
+    const coldSeed = (cspOff | ((pairp(battrs) &&
+      (al_truthy(xaAirVHasAttrP(battrs, "cold")) || al_truthy(xaAirVHasAttrP(battrs, "pwf-cold")))) ? 1024n : ((i === 0n) ? 2048n : 0n)));
     const handlerP = (pairp(battrs) ? xaAirVHasAttrP(battrs, "handler") : null);
     const params = al_vec_ref(bpvids, i);
     const miRes = xaBeX64MirInstsRev(insts, 0n, ni, vmap, vrepM, target, allCallerClobs, nogcFns, null, coldSeed, cloRev);
