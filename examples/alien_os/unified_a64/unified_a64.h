@@ -442,6 +442,7 @@ typedef void (*a64_host_hook_fn_t)(void);
 void a64_host_virtio_install_mock(a64_host_blk_fn_t fn,
                                   const uint8_t *mmio_slots, uint32_t num_slots);
 void a64_host_virtio_inject_reset_fail(int fail);
+void a64_host_virtio_set_sys_blk_hook(a64_host_hook_fn_t hook);
 uint32_t a64_host_virtio_release_reset_count(void);
 void a64_host_set_boot_info(const a64_boot_info_t *bi);
 void a64_host_set_floor_pre_write_hook(a64_host_hook_fn_t hook);
