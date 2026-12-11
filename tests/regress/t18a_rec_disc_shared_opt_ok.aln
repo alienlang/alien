@@ -1,0 +1,25 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Discriminated record unions sharing an optional field name with distinct types (and an open sibling) narrow
+;; each field binder and default expression to only the matching variant(s) of the enclosing record pattern.
+(type RecD1 (record (:kind 'u1) (:a i64) (:opt :opt i64)))
+(type RecD2 (record (:kind 'u2) (:b str) (:opt :opt str)))
+(type RecOpen (record (:kind 'u3) (:c i64) &open))
+
+(def match-disc ((s (or RecD1 RecD2))) -> i64
+  (match s
+    ((record (:kind 'u1) (:a v) (:opt :opt dv 5)) (+ v dv))
+    ((record (:kind 'u2) (:b t1) (:opt :opt ov))
+      (+ (len t1) (if-some (x ov) (len x) 0)))))
+
+(def match-with-open ((s (or RecD1 RecOpen))) -> i64
+  (match s
+    ((record (:kind 'u1) (:a v) (:opt :opt dv 9)) (+ v dv))
+    ((record (:kind 'u3) (:c c) &open) c)))
+
+(def main () -> (list i64)
+  (list
+    (match-disc (map ':kind 'u1 ':a 2))
+    (match-disc (map ':kind 'u1 ':a 2 ':opt 10))
+    (match-disc (map ':kind 'u2 ':b "xy" ':opt "z"))
+    (match-with-open (map ':kind 'u1 ':a 3))
+    (match-with-open (map ':kind 'u3 ':c 42 ':extra 1))))

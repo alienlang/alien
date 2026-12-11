@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 236 fns, 0 structs | 53 effectful]
+% [Alien pure view (erlang) | 242 fns, 0 structs | 53 effectful]
 % effects: sys-exec=7
 -module(alien_mod).
 -export([xac_write_stdout/1, xac_print_err_raw/2, xac_write_stderr/1, xac_err/1, xac_norm_rc/1, xac_forward_io/2, xac_hex_nibble/1, xac_json_esc_char/1, xac_cont_at_p/5, xac_utf8_len/3, xac_json_esc_loop/5, xac_json_esc/1, xac_json_str/1, xac_bad_ctrl_byte_p/1, xac_has_bad_ctrl_loop/3, xac_has_bad_ctrl_p/1, xac_bad_path_ctrl_byte_p/1, xac_has_bad_path_ctrl_loop/3, xac_has_bad_path_ctrl_p/1, xac_lisp_esc_char/1, xac_lisp_esc_loop/5, xac_lisp_esc/1, xac_lisp_str/1, xac_sh_quote_loop/5, xac_sh_quote/1, xac_list_contains_p/2, xac_ws_byte_p/1, xac_trim_left/3, xac_trim_right/3, xac_trim/1, xac_starts_with_p/2, xac_match_at_loop/5, xac_str_find_loop/5, xac_str_find_from/3, xac_str_contains_p/2, xac_find_nl/3, xac_skip_ws_nl/3, xac_first_err_line/1, xac_classify_err/1, xac_fn_end_loop/3, xac_extract_err_fn/1, xac_emit_json_err_fn/5, xac_emit_json_err/4, xac_err_opts/5, xac_pick_err_msg/3, xac_find_line_with/4, xac_pick_lean_err_msg/3, xac_format_ms/1, xac_parse_uint_loop/4, xac_parse_uint/1, xac_last_slash/2, xac_dirname/1, xac_path_join/2, xac_starts_with_dash/1, xac_try_stat/1, xac_try_lstat/1, xac_regular_file_p/1, xac_executable_p/1, xac_file_size/1, xac_abs_path_p/1, xac_regular_exec_p/1, xac_probe_exec/1, xac_which/1, xac_sh_trust_fns/0, xac_strip_trailing_slashes_loop/2, xac_strip_trailing_slashes/1, xac_lstat_symlink_p/1, xac_lstat_regular_p/1, xac_split_path_segs_loop/5, xac_split_path_segs/1, xac_path_parent/1, xac_realpath_loop/5, xac_realpath_core/2, xac_realpath/1, xac_realpath_missing/1, xac_real_self_dir/1, xac_host_is_macos_p/0, xac_apple_os_symlink_target/1, xac_sh_portable_fns/0, xac_abs_join/2, xac_join_all_loop/3, xac_join_all/2, xac_find_tool/2, xac_which_first/1, xac_mktemp_dir/1, xac_rm_temp_dir/1, xac_explicit_path/1, xac_exec_ok_p/1, xac_resolve_tool/6, xac_resolve_compiler/2, xac_resolve_xao_linker/2, xac_resolve_opt_bin/2, xac_resolve_lean_bin/2, xac_resolve_verify_bin/2, xac_resolve_render_bin/2, xac_resolve_fmt_bin/2, xac_rev_append/2, xac_safe_unlink/1, xac_print_help/0, xac_print_help_wasm/0, xac_print_help_run/0, xac_default_opts/0, xac_take_str/4, xac_validate_args/1, xac_take_uint/4, xac_take_gc_size/3, xac_set_fp_contract/3, xac_set_diag_format/3, xac_take_diag_format/2, xac_set_runtime/3, xac_take_runtime/2, xac_set_acr_workers/3, xac_take_acr_workers/2, xac_target_name/1, xac_a64_target_p/1, xac_any_a64_target_p/1, xac_darwin_target_p/1, xac_ios_target_p/1, xac_apple_target_p/1, xac_non_x64_target_p/1, xac_obj_mode_p/1, xac_effective_lib_p/1, xac_target_table/0, xac_normalize_target_loop/2, xac_normalize_target/1, xac_target_expected_msg/0, xac_take_target/2, xac_take_android_api/2, xac_android_api/1, xac_android_target_p/1, xac_windows_target_p/1, xac_wasm_target_p/1, xac_wasm_flags_p/1, xac_elf_exe_target_p/1, xac_obj_only_hint/1, xac_c_ident_head_p/1, xac_c_ident_body_p/1, xac_c_ident_loop/3, xac_c_ident_p/1, xac_take_lib_prefix/2, xac_split_dots_loop/5, xac_apple_ver_part_ok_p/2, xac_valid_apple_ver_p/1, xac_take_apple_ver/4, xac_take_link_arg/4, xac_valid_render_lang_p/1, xac_take_render/2, xac_normalize_git_diff_lang/1, xac_take_git_diff/2, xac_caps_flag_name_ok_p/1, xac_caps_parts_valid_loop/4, xac_caps_valid_p/1, xac_take_caps/2, xac_take_assemble/2, xac_take_mod_cache/2, xac_take_wasm_pages/4, xac_parse_args_loop/2, xac_pos_uint_str/1, xac_push_opt_kv/3, xac_push_opt_flag/3, xac_append_run_flags/2, xac_warn_analyze_src/2, xac_warn_format_text/5, xac_warn_json_array/3]).
@@ -3117,6 +3117,42 @@ xac_warn_bind_params(Ps, Env) ->
             )
     end.
 
+%% True when every element of `xs` is a `!`-prefixed capability/effect symbol (e.g. `(!io !fs)`).
+% local
+% -spec xac_warn_eff_list_loop(any()) -> boolean().
+xac_warn_eff_list_loop(Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> true;
+        false -> case (not (is_list(Xs) andalso Xs =/= [])) of
+            true -> nil;
+            false -> S = xac_warn_sym_str(al_car(Xs)),
+            case ((al_len(S) > 1) andalso (al_at(S, 0) =:= 33)) of
+                true -> xac_warn_eff_list_loop(al_cdr(Xs));
+                false -> nil
+            end
+        end
+    end.
+
+%% True when `xs` is a non-empty proper list of `!`-prefixed effect symbols, never a function call like `(!fn x)`.
+% local
+% -spec xac_warn_eff_list_p(any()) -> boolean().
+xac_warn_eff_list_p(Xs) ->
+    case (not (is_list(Xs) andalso Xs =/= [])) of
+        true -> nil;
+        false -> xac_warn_eff_list_loop(Xs)
+    end.
+
+%% Skip an optional `-> RetType` before a lambda body: lambdas take no body effect tag, so a leading `!x` or `(!f !x)` is an expression.
+% local
+% -spec xac_warn_skip_ret(any()) -> any().
+xac_warn_skip_ret(Body) ->
+    case ((is_list(Body) andalso Body =/= []) andalso
+        (xac_warn_sym_str(al_car(Body)) =:= "->") andalso
+        al_pairp(al_cdr(Body))) of
+        true -> al_cdr(al_cdr(Body));
+        false -> Body
+    end.
+
 %% Skip optional `-> RetType` and optional effect tag (`!io` or `(!io !fs)`) before a function body.
 % local
 % -spec xac_warn_skip_ret_eff(any()) -> any().
@@ -3132,12 +3168,11 @@ xac_warn_skip_ret_eff(Body) ->
         false -> nil
     end,
     Hs = xac_warn_sym_str(H),
-    Hcs = case (is_list(H) andalso H =/= []) of
-        true -> xac_warn_sym_str(al_car(H));
-        false -> ""
+    IsEff = case ((al_len(Hs) > 1) andalso (al_at(Hs, 0) =:= 33)) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xac_warn_eff_list_p(H)
     end,
-    IsEff = (((al_len(Hs) > 1) andalso (al_at(Hs, 0) =:= 33)) orelse
-        ((al_len(Hcs) > 1) andalso (al_at(Hcs, 0) =:= 33))),
     case (al_truthy(IsEff) andalso al_pairp(al_cdr(B1))) of
         true -> al_cdr(B1);
         false -> B1
@@ -3393,6 +3428,90 @@ xac_warn_pat_var_p(P, Ctors) ->
             end
     end.
 
+%% Extract binders and sub-patterns from `(record ...)` field specs, ignoring `:opt` default expressions.
+% local
+% -spec xac_warn_bind_rec_fields(any(), list(any()), xac_strset()) -> {list(any()), xac_strset()}.
+xac_warn_bind_rec_fields(Fs, Stk, Env) ->
+    case (not (is_list(Fs) andalso Fs =/= [])) of
+        true -> al_cons(Stk, Env);
+        false ->
+            F = al_car(Fs),
+            case (not (is_list(F) andalso F =/= [])) of
+                true -> xac_warn_bind_rec_fields(al_cdr(Fs), Stk, Env);
+                false ->
+                    Ks = xac_warn_sym_str(al_car(F)),
+                    R = al_cdr(F),
+                    case (R =:= nil orelse R =:= []) of
+                        true -> E1 = case ((al_len(Ks) > 1) andalso (al_at(Ks, 0) =:= 58)) of
+                            true -> al_put(Env, al_sub(Ks, 1, al_len(Ks)), true);
+                            false -> Env
+                        end,
+                        xac_warn_bind_rec_fields(al_cdr(Fs), Stk, E1);
+                        false -> case ((xac_warn_sym_str(al_car(R)) =:= ":opt") andalso al_pairp(al_cdr(R))) of
+                            true -> xac_warn_bind_rec_fields(al_cdr(Fs), al_cons(al_nth(1, R), Stk), Env);
+                            false -> xac_warn_bind_rec_fields(al_cdr(Fs), al_cons(al_car(R), Stk), Env)
+                        end
+                    end
+            end
+    end.
+
+%% Collect `:opt` default expressions and nested sub-patterns from `(record ...)` field specs.
+% local
+% -spec xac_warn_rec_dflts(any(), list(any()), list(any())) -> {list(any()), list(any())}.
+xac_warn_rec_dflts(Fs, Stk, Acc) ->
+    case (not (is_list(Fs) andalso Fs =/= [])) of
+        true -> al_cons(Stk, Acc);
+        false ->
+            F = al_car(Fs),
+            case ((is_list(F) andalso F =/= []) andalso al_pairp(al_cdr(F))) of
+                true ->
+                    R = al_cdr(F),
+                    case ((xac_warn_sym_str(al_car(R)) =:= ":opt") andalso al_pairp(al_cdr(R))) of
+                        true ->
+                            Acc1 = case al_pairp(al_cdr(al_cdr(R))) of
+                                true -> al_cons(al_nth(2, R), Acc);
+                                false -> Acc
+                            end,
+                            xac_warn_rec_dflts(al_cdr(Fs), al_cons(al_nth(1, R), Stk), Acc1);
+                        false -> xac_warn_rec_dflts(al_cdr(Fs), al_cons(al_car(R), Stk), Acc)
+                    end;
+                false -> xac_warn_rec_dflts(al_cdr(Fs), Stk, Acc)
+            end
+    end.
+
+%% Collect all `:opt` default expressions embedded in `(record ...)` patterns so free-var and shadow walks visit them.
+% local
+% -spec xac_warn_collect_pat_dflts(list(any()), list(any())) -> list(any()).
+xac_warn_collect_pat_dflts(Stk, Acc) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> Acc;
+        false ->
+            P = al_car(Stk),
+            Rest = al_cdr(Stk),
+            case (not (is_list(P) andalso P =/= [])) of
+                true -> xac_warn_collect_pat_dflts(Rest, Acc);
+                false ->
+                    H = xac_warn_sym_str(al_car(P)),
+                    case ((H =:= "quote") orelse (H =:= "quasiquote")) of
+                        true -> xac_warn_collect_pat_dflts(Rest, Acc);
+                        false -> case (H =:= ":") of
+                            true -> xac_warn_collect_pat_dflts(
+                                case al_pairp(al_cdr(P)) of
+                                    true -> al_cons(al_nth(1, P), Rest);
+                                    false -> Rest
+                                end,
+                                Acc
+                            );
+                            false -> case (H =:= "record") of
+                                true -> R = xac_warn_rec_dflts(al_cdr(P), Rest, Acc),
+                                xac_warn_collect_pat_dflts(al_car(R), al_cdr(R));
+                                false -> xac_warn_collect_pat_dflts(xac_warn_push_list(al_cdr(P), Rest), Acc)
+                            end
+                        end
+                    end
+            end
+    end.
+
 %% Bind pattern variables from a `match` pattern into `env`.
 % local
 % -spec xac_warn_bind_pat_stk(list(any()), xac_strset(), xac_strset()) -> xac_strset().
@@ -3408,7 +3527,21 @@ xac_warn_bind_pat_stk(Stk, Ctors, Env) ->
                     true -> H = xac_warn_sym_str(al_car(P)),
                     case ((H =:= "quote") orelse (H =:= "quasiquote")) of
                         true -> xac_warn_bind_pat_stk(Rest, Ctors, Env);
-                        false -> xac_warn_bind_pat_stk(xac_warn_push_list(al_cdr(P), Rest), Ctors, Env)
+                        false -> case (H =:= ":") of
+                            true -> xac_warn_bind_pat_stk(
+                                case al_pairp(al_cdr(P)) of
+                                    true -> al_cons(al_nth(1, P), Rest);
+                                    false -> Rest
+                                end,
+                                Ctors,
+                                Env
+                            );
+                            false -> case (H =:= "record") of
+                                true -> R = xac_warn_bind_rec_fields(al_cdr(P), Rest, Env),
+                                xac_warn_bind_pat_stk(al_car(R), Ctors, al_cdr(R));
+                                false -> xac_warn_bind_pat_stk(xac_warn_push_list(al_cdr(P), Rest), Ctors, Env)
+                            end
+                        end
                     end;
                     false -> xac_warn_bind_pat_stk(Rest, Ctors, Env)
                 end
@@ -3490,7 +3623,7 @@ xac_warn_push_case_free(Cls, Stk) ->
             )
     end.
 
-%% Push `match` clause bodies onto `stk` only for clauses whose pattern does not shadow `target`.
+%% Push `match` record-pattern defaults and non-shadowed clause bodies onto `stk`.
 % local
 % -spec xac_warn_push_match_free(any(), string(), xac_strset(), list(any())) -> list(any()).
 xac_warn_push_match_free(Cls, Target, Ctors, Stk) ->
@@ -3498,9 +3631,15 @@ xac_warn_push_match_free(Cls, Target, Ctors, Stk) ->
         true -> Stk;
         false ->
             Cl = al_car(Cls),
-            case ((is_list(Cl) andalso Cl =/= []) andalso
-                (not maps:is_key(Target, xac_warn_bind_pat_stk([al_car(Cl)], Ctors, #{})))) of
-                true -> xac_warn_push_match_free(al_cdr(Cls), Target, Ctors, xac_warn_push_qlist(al_cdr(Cl), 0, Stk));
+            case (is_list(Cl) andalso Cl =/= []) of
+                true ->
+                    Dflts = xac_warn_collect_pat_dflts([al_car(Cl)], nil),
+                    S1 = xac_warn_push_qlist(Dflts, 0, Stk),
+                    S2 = case (not maps:is_key(Target, xac_warn_bind_pat_stk([al_car(Cl)], Ctors, #{}))) of
+                        true -> xac_warn_push_qlist(al_cdr(Cl), 0, S1);
+                        false -> S1
+                    end,
+                    xac_warn_push_match_free(al_cdr(Cls), Target, Ctors, S2);
                 false -> xac_warn_push_match_free(al_cdr(Cls), Target, Ctors, Stk)
             end
     end.
@@ -3589,7 +3728,7 @@ xac_warn_free_stk(Target, Ctx, Stk) ->
                                                 false -> case ((H =:= "lambda") andalso (is_list(Args) andalso Args =/= [])) of
                                                     true -> case maps:is_key(Target, xac_warn_bind_params(al_car(Args), #{})) of
                                                         true -> xac_warn_free_stk(Target, Ctx, Rest);
-                                                        false -> xac_warn_free_stk(Target, Ctx, xac_warn_push_qlist(xac_warn_skip_ret_eff(al_cdr(Args)), 0, Rest))
+                                                        false -> xac_warn_free_stk(Target, Ctx, xac_warn_push_qlist(xac_warn_skip_ret(al_cdr(Args)), 0, Rest))
                                                     end;
                                                     false -> case (((H =:= "bind") orelse (H =:= "mv-let")) andalso
                                                         (is_list(Args) andalso Args =/= []) andalso
@@ -3761,7 +3900,7 @@ xac_warn_push_case_frames(Cls, Env, Lenv, Stk) ->
             )
     end.
 
-%% Push `match` clause bodies onto `stk` with each clause's pattern variables bound.
+%% Push `match` record-pattern defaults (in outer `env`/`lenv`) and clause bodies (with pattern vars bound) onto `stk`.
 % local
 % -spec xac_warn_push_match_frames(any(), xac_strset(), xac_strset(), xac_strset(), list(list())) -> list(list()).
 xac_warn_push_match_frames(Cls, Env, Lenv, Ctors, Stk) ->
@@ -3771,6 +3910,8 @@ xac_warn_push_match_frames(Cls, Env, Lenv, Ctors, Stk) ->
             Cl = al_car(Cls),
             case (is_list(Cl) andalso Cl =/= []) of
                 true ->
+                    Dflts = xac_warn_collect_pat_dflts([al_car(Cl)], nil),
+                    S1 = xac_warn_push_frames(Dflts, Env, 0, Lenv, Stk),
                     Env2 = xac_warn_bind_pat_stk([al_car(Cl)], Ctors, Env),
                     Lenv2 = xac_warn_bind_pat_stk([al_car(Cl)], Ctors, Lenv),
                     xac_warn_push_match_frames(
@@ -3778,7 +3919,7 @@ xac_warn_push_match_frames(Cls, Env, Lenv, Ctors, Stk) ->
                         Env,
                         Lenv,
                         Ctors,
-                        xac_warn_push_frames(al_cdr(Cl), Env2, 0, Lenv2, Stk)
+                        xac_warn_push_frames(al_cdr(Cl), Env2, 0, Lenv2, S1)
                     );
                 false -> xac_warn_push_match_frames(al_cdr(Cls), Env, Lenv, Ctors, Stk)
             end
@@ -3866,7 +4007,7 @@ xac_warn_walk_fn(Stk, Mask, Ctx, Fn, Warns) ->
                                                 true -> Env2 = xac_warn_bind_params(al_car(Args), Env),
                                                 Lenv2 = xac_warn_bind_params(al_car(Args), Lenv),
                                                 xac_warn_walk_fn(
-                                                    xac_warn_push_frames(xac_warn_skip_ret_eff(al_cdr(Args)), Env2, 0, Lenv2, Rest),
+                                                    xac_warn_push_frames(xac_warn_skip_ret(al_cdr(Args)), Env2, 0, Lenv2, Rest),
                                                     Mask,
                                                     Ctx,
                                                     Fn,

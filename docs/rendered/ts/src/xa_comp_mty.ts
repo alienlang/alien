@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 148 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2467,10 +2467,21 @@ export function xaMtyFieldCands(atoms: unknown, ms: unknown, k: unknown, mode: u
   }
 }
 
-/** Rule 4 field type over every record, map and `any` member the position may hold; returns `(type . dyn)`. */
-export function xaMtyFieldType(st: unknown, k: unknown, mode: unknown, pri: unknown, cx: unknown): unknown {
+/** Residual atoms of `atoms` that may match the enclosing record pattern summary `rsum`. */
+export function xaMtyFilterRec(atoms: unknown, ms: unknown, rsum: unknown, cx: unknown, acc: unknown): unknown {
+  if ((atoms === null)) {
+    return reverse(acc);
+  } else {
+    const a = head(atoms);
+    return xaMtyFilterRec(tail(atoms), ms, rsum, cx, (al_truthy(xaMtySumMayP(rsum, nth(head(a), ms), tail(a), cx)) ? cons(a, acc) : acc));
+  }
+}
+
+/** Rule 4 field type over every matching record, map and `any` member the position may hold; returns `(type . dyn)`. */
+export function xaMtyFieldType(st: unknown, k: unknown, mode: unknown, pri: unknown, rsum: unknown, cx: unknown): unknown {
   const rs = xaMtyResidual(st, pri, cx);
-  return xaMtyJoinAll(xaMtyFieldCands(head(rs), tail(rs), al_str(k), stringDowncase(al_str(mode)), cx, null, null), null, nth(3n, cx));
+  const atoms = ((rsum === null) ? head(rs) : xaMtyFilterRec(head(rs), tail(rs), rsum, cx, null));
+  return xaMtyJoinAll(xaMtyFieldCands(atoms, tail(rs), al_str(k), stringDowncase(al_str(mode)), cx, null, null), null, nth(3n, cx));
 }
 
 /** Non-`nil` part of a type (for `__xa_nn`). */
@@ -2504,7 +2515,7 @@ export function xaMtyMsrc(sdxs: unknown, env: unknown, state: unknown, dyn: unkn
  */
 export function xaMtyEvalDflt(spec: unknown, e: unknown, env: unknown, state: unknown, dyn: unknown): unknown {
   const mr = xaMtySync(nth(1n, spec), env, state, dyn);
-  const fr = xaMtyFieldType(head(mr), nth(2n, spec), sym("dflt"), nth(3n, spec), xaMtyCx(state, tail(mr)));
+  const fr = xaMtyFieldType(head(mr), nth(2n, spec), sym("dflt"), nth(3n, spec), xaNthSafe(4n, spec), xaMtyCx(state, tail(mr)));
   const exp = head(fr);
   const dr = xaMtySync(e, env, state, tail(fr));
   const _nt = ((exp === null) ? true : xaNtGchkRefined(head(dr), exp, state, tail(dr)));
@@ -2540,7 +2551,7 @@ export function xaMtyEval(spec: unknown, args: unknown, env: unknown, kstk: unkn
     return xaGtypCont(head(r), env, kstk, state, tail(r));
   } else if (al_equal(hd, "__xa_mfld")) {
     const r = xaMtySync(nth(1n, spec), env, state, dyn);
-    const ft = xaMtyFieldType(head(r), nth(2n, spec), nth(3n, spec), nth(4n, spec), xaMtyCx(state, tail(r)));
+    const ft = xaMtyFieldType(head(r), nth(2n, spec), nth(3n, spec), nth(4n, spec), xaNthSafe(5n, spec), xaMtyCx(state, tail(r)));
     return xaGtypCont(head(ft), env, kstk, state, tail(ft));
   } else if (al_equal(hd, "__xa_mdflt")) {
     const r = xaMtyEvalDflt(spec, e, env, state, dyn);

@@ -759,9 +759,9 @@ func xaMpatWildP(_ p: Any?) -> Any? {
     return (symbolp(p) && p != nil && String(p) == "_")
 }
 
-/// Field descriptor marker: the static type of field `kstr` of the map described by `msdx` in `mode`.
-func xaMpatFsdx(_ msdx: Any?, _ kstr: Any?, _ mode: Any?, _ pri: Any?) -> Any? {
-    return xaMpatMark(nil, ["__xa_mfld", msdx, stringToSymbol(kstr), mode, pri])
+/// Field descriptor marker: the static type of field `kstr` of the map described by `msdx` in `mode`, narrowed by `rsum`.
+func xaMpatFsdx(_ msdx: Any?, _ kstr: Any?, _ mode: Any?, _ pri: Any?, _ rsum: Any?) -> Any? {
+    return xaMpatMark(nil, ["__xa_mfld", msdx, stringToSymbol(kstr), mode, pri, rsum])
 }
 
 /// Pushes `(0 kid v sdx nil)` items for slot reads of kids (skipping wildcards), binding each read to a temporary;
@@ -1137,7 +1137,7 @@ func xaMpatFieldHkind(_ f: Any?, _ closed: Any?, _ top: Any?, _ ctx: Any?) -> An
 }
 
 /// Allocates presence-flag work for a record pattern's fields; returns `(items hks nreq gid)` with items in order.
-func xaMpatPcFields(_ fs: Any?, _ m: Any?, _ msdx: Any?, _ top: Any?, _ closed: Any?, _ ctx: Any?, _ items: Any?, _ hks: Any?, _ nreq: Any?, _ gid: Any?) -> Any? {
+func xaMpatPcFields(_ fs: Any?, _ m: Any?, _ msdx: Any?, _ top: Any?, _ closed: Any?, _ rsum: Any?, _ ctx: Any?, _ items: Any?, _ hks: Any?, _ nreq: Any?, _ gid: Any?) -> Any? {
     if fs == nil {
         return [reverse(items), hks, nreq, gid]
     } else {
@@ -1172,8 +1172,9 @@ func xaMpatPcFields(_ fs: Any?, _ m: Any?, _ msdx: Any?, _ top: Any?, _ closed: 
             msdx,
             top,
             closed,
+            rsum,
             ctx,
-            ([1, f, m, msdx, rk, h, top, cached, hkd, deferP], items),
+            ([1, f, m, msdx, rk, h, top, cached, hkd, deferP, rsum], items),
             hks1,
             nreq1,
             g2.1
@@ -1186,6 +1187,7 @@ func xaMpatPcFields(_ fs: Any?, _ m: Any?, _ msdx: Any?, _ top: Any?, _ closed: 
 func xaMpatPcRecord(_ p: Any?, _ v: Any?, _ sdx: Any?, _ top: Any?, _ rem: Any?, _ steps: Any?, _ gid: Any?, _ ctx: Any?) -> Any? {
     let pr = xaMpatParseRec(p)
     let closed = !(nth(1, pr) != nil)
+    let rsum = xaMpatSummary(p, nth(2, ctx), nth(3, ctx))
     let sm = (top != nil ? nth(6, ctx) : nil)
     let steps1 = ({
         if sm == true {
@@ -1196,7 +1198,7 @@ func xaMpatPcRecord(_ p: Any?, _ v: Any?, _ sdx: Any?, _ top: Any?, _ rem: Any?,
             return ([true, ["__xa_b_mapp", v]], steps)
         }
     }())
-    let fr = xaMpatPcFields(nth(0, pr), v, sdx, top, closed, ctx, nil, nil, 0, gid)
+    let fr = xaMpatPcFields(nth(0, pr), v, sdx, top, closed, rsum, ctx, nil, nil, 0, gid)
     let tail = (closed != nil ? ([2, v, nth(2, fr), reverse(nth(1, fr))], rem) : rem)
     return [xaMpatRevItems(reverse(nth(0, fr)), tail), steps1, nth(3, fr)]
 }
@@ -1213,6 +1215,7 @@ func xaMpatPcField(_ it: Any?, _ rem: Any?, _ steps: Any?, _ dflts: Any?, _ gid:
     let cached = nth(7, it)
     let hkd = nth(8, it)
     let deferP = nth(9, it)
+    let rsum = nth(10, it)
     let kstr = f.0
     let mode = nth(1, f)
     let qk = ["quote", stringToSymbol(kstr)]
@@ -1220,7 +1223,20 @@ func xaMpatPcField(_ it: Any?, _ rem: Any?, _ steps: Any?, _ dflts: Any?, _ gid:
         return [
             rem,
             steps,
-            ([nth(2, f), rk, hk, nth(3, f), xaMpatFsdx(msdx, kstr, "dflt", pri), msdx, kstr, pri, m, qk, hkd], dflts),
+            ([
+                nth(2, f),
+                rk,
+                hk,
+                nth(3, f),
+                xaMpatFsdx(msdx, kstr, "dflt", pri, rsum),
+                msdx,
+                kstr,
+                pri,
+                m,
+                qk,
+                hkd,
+                rsum
+            ], dflts),
             gid
         ]
     } else {
@@ -1237,13 +1253,13 @@ func xaMpatPcField(_ it: Any?, _ rem: Any?, _ steps: Any?, _ dflts: Any?, _ gid:
         }())
         if mode == "req" {
             return [
-                ([0, nth(2, f), rk, xaMpatFsdx(msdx, kstr, "req", pri), nil], rem),
+                ([0, nth(2, f), rk, xaMpatFsdx(msdx, kstr, "req", pri, rsum), nil], rem),
                 (pres == nil ? s2 : ([true, pres], s2)),
                 dflts,
                 gid
             ]
         } else if mode == "opt" {
-            return [([0, nth(2, f), rk, xaMpatFsdx(msdx, kstr, "opt", pri), nil], rem), s2, dflts, gid]
+            return [([0, nth(2, f), rk, xaMpatFsdx(msdx, kstr, "opt", pri, rsum), nil], rem), s2, dflts, gid]
         } else {
             return [
                 rem,
@@ -1253,13 +1269,14 @@ func xaMpatPcField(_ it: Any?, _ rem: Any?, _ steps: Any?, _ dflts: Any?, _ gid:
                     rk,
                     pres,
                     nth(3, f),
-                    xaMpatFsdx(msdx, kstr, "dflt", pri),
+                    xaMpatFsdx(msdx, kstr, "dflt", pri, rsum),
                     msdx,
                     kstr,
                     pri,
                     nil,
                     nil,
-                    nil
+                    nil,
+                    rsum
                 ], dflts),
                 gid
             ]
@@ -1382,7 +1399,7 @@ func xaMpatPcDflts(_ ds: Any?, _ binds: Any?, _ outs: Any?, _ gid: Any?, _ stbl:
         let b2 = ((dm != nil && dhkd == "has") ? ([pres0, ["if", rk, true, xaMpatMany(["__xa_b_map-has", dm, dqk])]], b1) : b1)
         let ptest = ((dm != nil && dhkd == "rk") ? rk : pres0)
         let rw = xaMacRwEval(nth(3, d), nil, stbl, gid)
-        let wrapped = xaMpatMark(rw.0, ["__xa_mdflt", nth(5, d), stringToSymbol(nth(6, d)), nth(7, d)])
+        let wrapped = xaMpatMark(rw.0, ["__xa_mdflt", nth(5, d), stringToSymbol(nth(6, d)), nth(7, d), nth(11, d)])
         let gp = xaMacGensym(rw.1)
         let tmp = gp.0
         return xaMpatPcDflts(

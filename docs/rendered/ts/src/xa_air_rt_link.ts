@@ -8,16 +8,14 @@ const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // o
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -39,7 +37,8 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -820,7 +819,7 @@ function xaAirRtBcloTableB(m1: unknown): unknown {
     ["uring_ring_pwrite_sync", 5n],
     ["uring_ring_pread_u8", 4n]
   ], __th_2);
-  return xaAirRtBcloAddSpecs([
+  const __th_4 = xaAirRtBcloAddSpecs([
     ["bytes_u16_at", 2n],
     ["bytes_u56_at", 2n],
     ["bytes_u16be_at", 2n],
@@ -888,6 +887,7 @@ function xaAirRtBcloTableB(m1: unknown): unknown {
     ["vecx_drop", 2n],
     ["vecx_tail", 1n]
   ], __th_3);
+  return xaAirRtBcloAddSpecs(xaWordU64BcloSpecs(), __th_4);
 }
 
 /** Returns the complete map of first-class builtin closure descriptors (rt_clo_*) emitted on demand. */
@@ -1594,11 +1594,15 @@ function xaAirRtScanQvalLoop(stk: unknown, flags: unknown): unknown {
         return xaAirRtScanQvalLoop(cons(cons(slot, tail(x)), rem), (flags | 4n));
       } else if ((symbolp(hd) && al_equal(al_str(hd), "__xa_vec_lit"))) {
         const elems = tail(x);
-        const n = xaListLen(elems);
-        const staged = ((n === 0n) ? true : xaInitQvecStagedP(slot, n));
-        const slot1 = ((n === 0n) ? slot : (al_truthy(staged) ? al_wrap((slot + n)) : al_wrap((slot + 1n))));
-        const f1 = (flags | (al_truthy(staged) ? 64n : 72n));
-        return xaAirRtScanQvalLoop(xaAirRtQvalPushElems(elems, slot1, rem), f1);
+        if ((!al_truthy(xaAirProperListP(elems)))) {
+          throw new Error("Malformed vector literal: improper argument list");
+        } else {
+          const n = xaListLen(elems);
+          const staged = ((n === 0n) ? true : xaInitQvecStagedP(slot, n));
+          const slot1 = ((n === 0n) ? slot : (al_truthy(staged) ? al_wrap((slot + n)) : al_wrap((slot + 1n))));
+          const f1 = (flags | (al_truthy(staged) ? 64n : 72n));
+          return xaAirRtScanQvalLoop(xaAirRtQvalPushElems(elems, slot1, rem), f1);
+        }
       } else {
         const s1 = al_wrap((slot + 1n));
         return xaAirRtScanQvalLoop(xaAirRtQvalPushList(tail(x), s1, cons(cons(s1, head(x)), rem)), (flags | 16n));
