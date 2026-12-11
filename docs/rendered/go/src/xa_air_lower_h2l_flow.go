@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 237 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 238 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -103,6 +106,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -2807,22 +2821,17 @@ func xaAirH2lInstsLoop(insts any, i any, n any, valtbl any, blocks any, st any) 
 // Lower every basic block of a function from AIR-H to AIR-L, resetting `f64-unbox-map` per block (to the raw
 // registers of unboxed f64 parameters, `fp` = `(conv seed bpm mat)` or nil) and substituting terminator operands. An
 // exit block first re-boxes the unboxed parameters it uses boxed (`mat`, see `xa-air-h2l-fp-mat-one`).
-func xaAirH2lBlksLoop(blocks any, b any, nb any, valtbl any, fp any, seed any, st any) any {
+func xaAirH2lBlksLoop(blocks any, b any, nb any, valtbl any, fp any, up any, seed any, st any) any {
 	if (b >= nb) {
 		return st
 	} else {
 		blk := alVecRef(blocks, b)
 		bname := xaAirBlkName(blk)
-		bparams0 := xaAirBlkParams(blk)
-		bparams := func() any { if (fp == nil) { return bparams0 }; return xaAirH2lFpBlockParams(bparams0, nth(0, fp), nil, nil) }()
-		battrs := xaAirBlkAttrs(blk)
 		insts := xaAirBlkInsts(blk)
 		term := xaAirBlkTerm(blk)
-		st0 := xaAirH2lOpenBlk(bname, bparams, battrs, xaAirH2lVsEnter(b, st))
-		st1a := func() any { if (b == 0) { return xaAirH2lStSetF64map(st0, seed) }; return st0 }()
-		mats := func() any { if (fp == nil) { return nil }; return xaSbGetVal(bname, nth(3, fp)) }()
-		st1 := func() any { if (mats == nil) { return st1a }; return xaAirH2lFpMatBlk(mats, nth(0, fp), st1a) }()
-		bvt := func() any { if (mats == nil) { return valtbl }; return xaAirH2lFpMatVt(mats, xaAirH2lStSubst(st1), valtbl) }()
+		bs := xaWordU64BlkSetup(bname, xaAirBlkParams(blk), xaAirBlkAttrs(blk), b, fp, up, seed, valtbl, st)
+		st1 := nth(0, bs)
+		bvt := nth(1, bs)
 		vs1 := xaAirH2lStVs(st1)
 		fz := func() any { if (vs1 == nil) { return nil }; return xaSbGetVal(b, alVecRef(vs1, 7)) }()
 		if (!(fz == nil)) {
@@ -2832,6 +2841,7 @@ func xaAirH2lBlksLoop(blocks any, b any, nb any, valtbl any, fp any, seed any, s
 				nb,
 				valtbl,
 				fp,
+				up,
 				seed,
 				xaAirH2lStSetSubst(
 					xaAirH2lEmitIsBr(
@@ -2842,7 +2852,7 @@ func xaAirH2lBlksLoop(blocks any, b any, nb any, valtbl any, fp any, seed any, s
 				),
 			)
 		} else {
-			return xaAirH2lBlksLoopTerm(blocks, b, nb, valtbl, bvt, fp, seed, insts, term, st1, st)
+			return xaAirH2lBlksLoopTerm(blocks, b, nb, valtbl, bvt, fp, up, seed, insts, term, st1, st)
 		}
 	}
 }
@@ -2865,7 +2875,7 @@ func xaAirH2lFpMatVt(ps any, subst any, valtbl any) any {
 
 // Lower block `b`'s instructions and its own terminator (the unfused path of `xa-air-h2l-blks-loop`), then continue;
 // `bvt` is the value table for this block's instructions (`valtbl` plus any re-boxed parameter).
-func xaAirH2lBlksLoopTerm(blocks any, b any, nb any, valtbl any, bvt any, fp any, seed any, insts any, term any, st1 any, st any) any {
+func xaAirH2lBlksLoopTerm(blocks any, b any, nb any, valtbl any, bvt any, fp any, up any, seed any, insts any, term any, st1 any, st any) any {
 	st2 := xaAirH2lVsLeave(b, xaAirH2lInstsLoop(insts, 0, alLen(insts), bvt, blocks, st1))
 	nterm := func() any {
 		if (term == nil) {
@@ -2885,11 +2895,9 @@ func xaAirH2lBlksLoopTerm(blocks any, b any, nb any, valtbl any, bvt any, fp any
 		nb,
 		valtbl,
 		fp,
+		up,
 		seed,
-		xaAirH2lStSetSubst(
-			func() any { if ((fp == nil) || (nterm == nil)) { return xaAirH2lCloseBlk(nterm, st2) }; return xaAirH2lFpClose(nterm, nth(0, fp), nth(2, fp), st2) }(),
-			xaAirH2lStSubst(st),
-		),
+		xaAirH2lStSetSubst(xaWordU64CloseBoth(nterm, fp, up, valtbl, blocks, st2), xaAirH2lStSubst(st)),
 	)
 }
 
@@ -5547,9 +5555,15 @@ func xaAirH2lVsLeave(b any, st any) any {
 }
 
 // Legalize one AIR-H function into AIR-L using module data kinds: check the consumed-builder freeze sites
-// (xa-air-sbf-fn), seed kinds/substs, compute f64 box elision, lower all blocks, and rebuild indices.
+// (xa-air-sbf-fn), peel small block-0 u64 loops when Pass B unboxes at least one param, seed kinds/substs,
+// compute f64/u64 box elision, lower all blocks, and rebuild indices.
 func xaAirH2lFnWithData(fn0 any, dataMap any) any {
-	fn := xaAirSbfFn(xaAirWproofGate(fn0, dataMap))
+	fnBase := xaAirSbfFn(xaAirWproofGate(fn0, dataMap))
+	fnPeeled := xaWordU64PeelEntry(fnBase, dataMap)
+	return xaAirH2lFnCore(fnPeeled, fnBase, dataMap)
+}
+
+func xaAirH2lFnCore(fn any, fnBase any, dataMap any) any {
 	fparams := xaAirFnParams(fn)
 	blocks := xaAirFnBlocks(fn)
 	nb := alLen(blocks)
@@ -5591,13 +5605,22 @@ func xaAirH2lFnWithData(fn0 any, dataMap any) any {
 	bpm := nth(2, fsel)
 	pbox := nth(2, finfo)
 	elideM := xaAirH2lF64ElideSet(blocks, nb, valtbl, subst0, kmap1, conv0, bpm, finfo, nth(4, fsel))
-	st0a := xaAirH2lStSetElidebox(
-		xaAirH2lStSetKinds(
-			xaAirH2lMkSt(xaAirH2lReserveParams(fparams, valtbl), blkidx, subst0),
-			kmap1,
-			dataMap,
+	o2P := alAnd(
+		xaAirVHasAttrP(xaAirFnAttrs(fn), "loop-opt"),
+		func() any {
+			return (!(alTruthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "wasm-compact"))))
+		},
+	)
+	st0a := xaAirH2lStSetO2(
+		xaAirH2lStSetElidebox(
+			xaAirH2lStSetKinds(
+				xaAirH2lMkSt(xaAirH2lReserveParams(fparams, valtbl), blkidx, subst0),
+				kmap1,
+				dataMap,
+			),
+			elideM,
 		),
-		elideM,
+		o2P,
 	)
 	lc := nth(3, sr)
 	st0l := xaAirH2lStSetLocalf(
@@ -5621,39 +5644,46 @@ func xaAirH2lFnWithData(fn0 any, dataMap any) any {
 	st0b := func() any { if alTruthy(hasReg) { return xaAirH2lStSetTraptype(st0v, alSym("no-share")) }; return st0v }()
 	fpn := func() any { if (alLen(conv0) == 0) { return nil }; return xaAirH2lFpNames(mapKeys(conv0), nth(1, fsel), map[any]any{}, map[any]any{}, st0b) }()
 	fp := func() any { if (fpn == nil) { return nil }; return []any{alHead(alHead(fpn)), alTail(alHead(fpn)), bpm, nth(3, fsel)} }()
-	st0 := func() any { if (fpn == nil) { return st0b }; return alTail(fpn) }()
-	seed := func() any {
-		if (alLen(pbox) == 0) {
-			if (fp == nil) {
-				return map[any]any{}
+	st0f := func() any { if (fpn == nil) { return st0b }; return alTail(fpn) }()
+	ur := xaWordU64Init(blocks, nb, blkidx, escan, kmap1, subst0, valtbl, dataMap, hasReg, conv0, st0f)
+	up := alHead(ur)
+	st0 := alTail(ur)
+	if ((up == nil) && (!(alEq(fn, fnBase)))) {
+		return xaAirH2lFnCore(fnBase, fnBase, dataMap)
+	} else {
+		seed := func() any {
+			if (alLen(pbox) == 0) {
+				if (fp == nil) {
+					return map[any]any{}
+				} else {
+					return nth(1, fp)
+				}
+			} else if (fp == nil) {
+				return pbox
 			} else {
-				return nth(1, fp)
+				return xaAirH2lMergeMaps(mapKeys(pbox), pbox, nth(1, fp))
 			}
-		} else if (fp == nil) {
-			return pbox
-		} else {
-			return xaAirH2lMergeMaps(mapKeys(pbox), pbox, nth(1, fp))
-		}
-	}()
-	st1 := xaAirH2lBlksLoop(blocks, 0, nb, valtbl, fp, seed, st0)
-	tt := xaAirH2lStTraptype(st1)
-	st2 := func() any { if pairp(tt) { return xaAirH2lEmitSharedTrapBlks(tt, st1) }; return st1 }()
-	rawBlks := xaAirWproofStripRaw(reverse(xaAirH2lStFblks(st2)))
-	bi := xaAirLBuildBlksLoop(rawBlks, 0, nil, nil, nil, map[any]any{}, nil, 0, map[any]any{})
-	return xaAirH2lContractFn(
-		xaAirMkFn(
-			xaAirFnName(fn),
-			xaAirWproofStripPs(fparams),
-			xaAirFnRets(fn),
-			xaAirFnEffects(fn),
-			xaAirFnCaps(fn),
-			xaAirListToVec(nth(0, bi)),
-			nth(1, bi),
-			nth(2, bi),
-			nth(3, bi),
-			xaDwsH2lRemapLocals(xaAirFnAttrs(fn), xaAirH2lStF64map(st2)),
-		),
-	)
+		}()
+		st1 := xaAirH2lBlksLoop(blocks, 0, nb, valtbl, fp, up, seed, st0)
+		tt := xaAirH2lStTraptype(st1)
+		st2 := func() any { if pairp(tt) { return xaAirH2lEmitSharedTrapBlks(tt, st1) }; return st1 }()
+		rawBlks := xaAirWproofStripRaw(reverse(xaAirH2lStFblks(st2)))
+		bi := xaAirLBuildBlksLoop(rawBlks, 0, nil, nil, nil, map[any]any{}, nil, 0, map[any]any{})
+		return xaAirH2lContractFn(
+			xaAirMkFn(
+				xaAirFnName(fn),
+				xaAirWproofStripPs(fparams),
+				xaAirFnRets(fn),
+				xaAirFnEffects(fn),
+				xaAirFnCaps(fn),
+				xaAirListToVec(nth(0, bi)),
+				nth(1, bi),
+				nth(2, bi),
+				nth(3, bi),
+				xaDwsH2lRemapLocals(xaAirFnAttrs(fn), xaAirH2lStF64map(st2)),
+			),
+		)
+	}
 }
 
 // Legalize a standalone AIR-H function into AIR-L with an empty module data-kind map.

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 169 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 175 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -296,8 +296,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -437,7 +436,12 @@ template <typename C, typename I, typename V> inline C al_vec_set(C c, const I& 
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -537,10 +541,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_wproof_fold_p(auto fi, auto ps, auto efs, auto c_op);
 [[nodiscard]] AlVal xa_air_wproof_ends_p(auto s, auto sfx);
 
-/// State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 12-slot cold
+/// State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 15-slot cold
 /// Hot slots:
 ///  0: next-vid       1: cur-binsts-rev  2: fblks-rev       3: next-bid
-///  4: blk-hdr (nil or (vec bname bparams battrs))           5: cold (12 slots)
+///  4: blk-hdr (nil or (vec bname bparams battrs))           5: cold (15 slots)
 /// Cold slots:
 ///  0: used-vals      1: used-blks       2: subst           3: cur-src
 ///  4: kind-map       5: data-kind-map   6: f64-unbox-map   7: elide-box-set
@@ -548,6 +552,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 ///  9: vector shape facts (nil or 9-slot vec, see xa-air-h2l-vs-*)
 /// 10: block-local `h.f64.unbox` results (used only in their defining block; renamed instead of copied)
 /// 11: structurally tag-0 fixnum values (xa-air-h2l-note-fxw)
+/// 12: u64-unbox-map (boxed `val` -> raw unboxed `i64` SSA vreg)
+/// 13: elide-u64-set (u64-producing destinations whose `val` boxing is elided)
+/// 14: o2-p (non-nil for `-O2` non-compact functions enabling heavy inline HAMT lowerings)
 [[nodiscard]] AlVal xa_air_h2l_mk_st(auto used_vals, auto used_blks, auto subst) {
   return std::vector<AlVal>{
     int64_t{0},
@@ -568,6 +575,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       nullptr,
       nullptr,
       AlMap{},
+      AlMap{},
+      AlMap{},
+      nullptr,
     },
   };
 }
@@ -744,8 +754,48 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_at_c<9>(c),
       al_at_c<10>(c),
       al_at_c<11>(c),
+      al_at_c<12>(c),
+      al_at_c<13>(c),
+      al_at_c<14>(c),
     }
   );
+}
+
+/// Read the function-wide boxed-to-unboxed `u64` raw `i64` tracking map.
+[[nodiscard]] AlVal xa_air_h2l_st_u64map(auto st) {
+  return al_at_c<12>(al_at_c<5>(st));
+}
+
+/// Replace the boxed-to-unboxed `u64` raw `i64` tracking map.
+[[nodiscard]] AlVal xa_air_h2l_st_set_u64map(auto st, auto u64map) {
+  const auto c = al_at_c<5>(st);
+  if (al_eq(al_at_c<12>(c), u64map)) {
+    return st;
+  } else {
+    return xa_air_h2l_st_with_cold(st, al_vec_set(c, int64_t{12}, u64map));
+  }
+}
+
+/// Read the precomputed set of u64 destinations whose `val` boxing can be elided.
+[[nodiscard]] AlVal xa_air_h2l_st_elideu64(auto st) {
+  return al_at_c<13>(al_at_c<5>(st));
+}
+
+/// Install the precomputed set of u64 destinations whose `val` boxing can be elided.
+[[nodiscard]] AlVal xa_air_h2l_st_set_elideu64(auto st, auto m) {
+  const auto c = al_at_c<5>(st);
+  return xa_air_h2l_st_with_cold(st, al_vec_set(c, int64_t{13}, m));
+}
+
+/// Read whether heavy `-O2` inline H->L lowerings (e.g. fixnum/short-string HAMT map-get) are enabled.
+[[nodiscard]] AlVal xa_air_h2l_st_o2_p(auto st) {
+  return al_at_c<14>(al_at_c<5>(st));
+}
+
+/// Enable or disable heavy `-O2` inline H->L lowerings for the current function.
+[[nodiscard]] AlVal xa_air_h2l_st_set_o2(auto st, auto o2_p) {
+  const auto c = al_at_c<5>(st);
+  return xa_air_h2l_st_with_cold(st, al_vec_set(c, int64_t{14}, o2_p));
 }
 
 /// Replace the function-wide boxed-to-unboxed `f64` tracking map (entries valid wherever `def-blk[dst]` dominates under SSA).
@@ -1744,6 +1794,19 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             return xa_sb_put(al_cat("$s:", al_nth(int64_t{0}, d)), al_nth(int64_t{2}, d), acc1);
           } else if (al_equal(k, "f64") && al_truthy(pl_p) && al_is_f64(al_nth(int64_t{2}, d))) {
             return xa_sb_put(al_cat("$f:", al_nth(int64_t{0}, d)), al_nth(int64_t{2}, d), acc1);
+          } else if (al_equal(k, "bigint") &&
+            al_truthy(pl_p) &&
+            al_is_int(al_nth(int64_t{2}, d)) &&
+            al_is_null(al_is_f64(al_nth(int64_t{2}, d)))) {
+            const auto nv = al_nth(int64_t{2}, d);
+            const auto u64 = al_mod(nv, al_big_int("18446744073709551616"));
+            const auto i64v = al_if((u64 >= al_big_int("9223372036854775808")), [&]() { return (u64 - al_big_int("18446744073709551616")); }, [&]() { return u64; });
+            const auto acc2 = xa_sb_put(al_cat("$i:", al_nth(int64_t{0}, d)), i64v, acc1);
+            if ((nv >= int64_t{0}) && (nv < al_big_int("18446744073709551616"))) {
+              return xa_sb_put(al_cat("$u:", al_nth(int64_t{0}, d)), true, acc2);
+            } else {
+              return acc2;
+            }
           } else {
             return acc1;
           }
@@ -1839,9 +1902,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     } else if (al_equal(tk, "list")) {
       return (al_equal(kk, "pair") || al_equal(kk, "nil"));
     } else if (al_equal(tk, "number")) {
-      return (al_equal(kk, "fix") || al_equal(kk, "bigint") || al_equal(kk, "f64"));
-    } else if (al_equal(tk, "fix") || al_equal(tk, "bigint") || al_equal(tk, "f64")) {
+      return (al_equal(kk, "fix") ||
+        al_equal(kk, "bigint") ||
+        al_equal(kk, "int") ||
+        al_equal(kk, "f64"));
+    } else if (al_equal(tk, "fix") || al_equal(tk, "bigint")) {
+      return (al_equal(kk, "number") || al_equal(kk, "int"));
+    } else if (al_equal(tk, "f64")) {
       return al_equal(kk, "number");
+    } else if (al_equal(tk, "int")) {
+      return (al_equal(kk, "fix") || al_equal(kk, "bigint") || al_equal(kk, "number"));
     } else {
       return nullptr;
     }

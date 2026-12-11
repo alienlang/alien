@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 169 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 175 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -103,6 +106,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -159,10 +173,10 @@ func alPut(m any, k, v any) any {
 func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 
-// State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 12-slot cold
+// State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 15-slot cold
 // Hot slots:
 //  0: next-vid       1: cur-binsts-rev  2: fblks-rev       3: next-bid
-//  4: blk-hdr (nil or (vec bname bparams battrs))           5: cold (12 slots)
+//  4: blk-hdr (nil or (vec bname bparams battrs))           5: cold (15 slots)
 // Cold slots:
 //  0: used-vals      1: used-blks       2: subst           3: cur-src
 //  4: kind-map       5: data-kind-map   6: f64-unbox-map   7: elide-box-set
@@ -170,6 +184,9 @@ func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the
 //  9: vector shape facts (nil or 9-slot vec, see xa-air-h2l-vs-*)
 // 10: block-local `h.f64.unbox` results (used only in their defining block; renamed instead of copied)
 // 11: structurally tag-0 fixnum values (xa-air-h2l-note-fxw)
+// 12: u64-unbox-map (boxed `val` -> raw unboxed `i64` SSA vreg)
+// 13: elide-u64-set (u64-producing destinations whose `val` boxing is elided)
+// 14: o2-p (non-nil for `-O2` non-compact functions enabling heavy inline HAMT lowerings)
 func xaAirH2lMkSt(usedVals any, usedBlks any, subst any) any {
 	return []any{
 		0,
@@ -190,6 +207,9 @@ func xaAirH2lMkSt(usedVals any, usedBlks any, subst any) any {
 			nil,
 			nil,
 			map[any]any{},
+			map[any]any{},
+			map[any]any{},
+			nil,
 		},
 	}
 }
@@ -345,8 +365,48 @@ func xaAirH2lStSetKinds(st any, kindMap any, dataMap any) any {
 			alVecRef(c, 9),
 			alVecRef(c, 10),
 			alVecRef(c, 11),
+			alVecRef(c, 12),
+			alVecRef(c, 13),
+			alVecRef(c, 14),
 		},
 	)
+}
+
+// Read the function-wide boxed-to-unboxed `u64` raw `i64` tracking map.
+func xaAirH2lStU64map(st any) any {
+	return alVecRef(alVecRef(st, 5), 12)
+}
+
+// Replace the boxed-to-unboxed `u64` raw `i64` tracking map.
+func xaAirH2lStSetU64map(st any, u64map any) any {
+	c := alVecRef(st, 5)
+	if alEq(alVecRef(c, 12), u64map) {
+		return st
+	} else {
+		return xaAirH2lStWithCold(st, vecSet(c, 12, u64map))
+	}
+}
+
+// Read the precomputed set of u64 destinations whose `val` boxing can be elided.
+func xaAirH2lStElideu64(st any) any {
+	return alVecRef(alVecRef(st, 5), 13)
+}
+
+// Install the precomputed set of u64 destinations whose `val` boxing can be elided.
+func xaAirH2lStSetElideu64(st any, m any) any {
+	c := alVecRef(st, 5)
+	return xaAirH2lStWithCold(st, vecSet(c, 13, m))
+}
+
+// Read whether heavy `-O2` inline H->L lowerings (e.g. fixnum/short-string HAMT map-get) are enabled.
+func xaAirH2lStO2P(st any) any {
+	return alVecRef(alVecRef(st, 5), 14)
+}
+
+// Enable or disable heavy `-O2` inline H->L lowerings for the current function.
+func xaAirH2lStSetO2(st any, o2P any) any {
+	c := alVecRef(st, 5)
+	return xaAirH2lStWithCold(st, vecSet(c, 14, o2P))
 }
 
 // Replace the function-wide boxed-to-unboxed `f64` tracking map (entries valid wherever `def-blk[dst]` dominates under SSA).
@@ -1257,6 +1317,16 @@ func xaAirH2lBuildDataKinds(data any, acc any) any {
 						return xaSbPut(alCat("$s:", nth(0, d)), nth(2, d), acc1)
 					} else if (alEqual(k, "f64") && alTruthy(plP) && f64p(nth(2, d))) {
 						return xaSbPut(alCat("$f:", nth(0, d)), nth(2, d), acc1)
+					} else if (alEqual(k, "bigint") && alTruthy(plP) && numberp(nth(2, d)) && (f64p(nth(2, d)) == nil)) {
+						nv := nth(2, d)
+						u64 := alMod(nv, alBigInt("18446744073709551616"))
+						i64v := func() any { if (u64 >= alBigInt("9223372036854775808")) { return (u64 - alBigInt("18446744073709551616")) }; return u64 }()
+						acc2 := xaSbPut(alCat("$i:", nth(0, d)), i64v, acc1)
+						if ((nv >= 0) && (nv < alBigInt("18446744073709551616"))) {
+							return xaSbPut(alCat("$u:", nth(0, d)), true, acc2)
+						} else {
+							return acc2
+						}
 					} else {
 						return acc1
 					}
@@ -1352,9 +1422,13 @@ func xaAirH2lKindMayBeP(known any, target any) any {
 		} else if alEqual(tk, "list") {
 			return (alEqual(kk, "pair") || alEqual(kk, "nil"))
 		} else if alEqual(tk, "number") {
-			return (alEqual(kk, "fix") || alEqual(kk, "bigint") || alEqual(kk, "f64"))
-		} else if (alEqual(tk, "fix") || alEqual(tk, "bigint") || alEqual(tk, "f64")) {
+			return (alEqual(kk, "fix") || alEqual(kk, "bigint") || alEqual(kk, "int") || alEqual(kk, "f64"))
+		} else if (alEqual(tk, "fix") || alEqual(tk, "bigint")) {
+			return (alEqual(kk, "number") || alEqual(kk, "int"))
+		} else if alEqual(tk, "f64") {
 			return alEqual(kk, "number")
+		} else if alEqual(tk, "int") {
+			return (alEqual(kk, "fix") || alEqual(kk, "bigint") || alEqual(kk, "number"))
 		} else {
 			return nil
 		}

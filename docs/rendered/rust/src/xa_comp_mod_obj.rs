@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 198 fns, 0 structs | 21 effectful]
+// [Alien pure view (rust) | 201 fns, 0 structs | 21 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2720,7 +2720,12 @@ pub fn xa_obj_prep_lmod_fpc(forms: Val, td: Val, lib_p: Val, pfx: Val, minos: Va
     let fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);
     let lr = xa_obj_lower_cmod_par(cmod0, top_fn);
     let hmod0 = (if al_truthy(&(xa_air_err_p(lr))) { panic!("{}", tail(lr)) } else { tail(lr) });
-    let hmod = (if al_truthy(&(xa_obj_wasm_no_simd_p(td))) { xa_obj_no_loop_vec_mod(hmod0) } else { hmod0 });
+    let hmod1 = (if al_truthy(&(xa_obj_wasm_no_simd_p(td))) { xa_obj_no_loop_vec_mod(hmod0) } else { hmod0 });
+    let hmod = if al_truthy(&(xa_obj_wasm_compact_p(td))) {
+        xa_obj_add_fn_attr_mod(hmod1, "wasm-compact")
+    } else {
+        hmod1
+    };
     let mod_data = xa_air_mod_data(hmod);
     let data_map = xa_air_build_data_map_loop(mod_data, HashMap::new());
     let lmod0 = xa_air_opt_compile_hmod(None, hmod);
@@ -2868,6 +2873,50 @@ pub fn xa_obj_wasm_no_simd_p(td: Val) -> Val {
         (if al_truthy(&(xa_tgt_wasm_p(td))) { (!wo.get("no-simd").is_none()) } else { None })
     } else {
         None
+    }
+}
+
+/// True when a wasm32 descriptor carries --wasm-compact in its slot-8 option map.
+pub fn xa_obj_wasm_compact_p(td: Val) -> Val {
+    let wo = nth(8, td);
+    if (!wo.is_none()) {
+        (if al_truthy(&(xa_tgt_wasm_p(td))) { (!wo.get("compact").is_none()) } else { None })
+    } else {
+        None
+    }
+}
+
+/// Prepend function attribute `attr` onto every user function of `hmod` (preserving order).
+pub fn xa_obj_add_fn_attr_mod(hmod: Val, attr: Val) -> Val {
+    xa_air_mk_mod(
+        xa_air_mod_name(hmod),
+        xa_air_mod_data(hmod),
+        xa_obj_add_fn_attr_fns(xa_air_mod_funcs(hmod), attr, None),
+        xa_air_mod_attrs(hmod)
+    )
+}
+
+/// `xa-obj-add-fn-attr-mod` over a function list, preserving order.
+pub fn xa_obj_add_fn_attr_fns(fns: Val, attr: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        reverse(acc)
+    } else {
+        let f = head(fns);
+        xa_obj_add_fn_attr_fns(tail(fns), attr, cons(
+            xa_air_mk_fn(
+                xa_air_fn_name(f),
+                xa_air_fn_params(f),
+                xa_air_fn_rets(f),
+                xa_air_fn_effects(f),
+                xa_air_fn_caps(f),
+                xa_air_fn_blocks(f),
+                xa_air_fn_valtbl(f),
+                xa_air_fn_valord(f),
+                xa_air_fn_blkidx(f),
+                cons(attr, xa_air_fn_attrs(f))
+            ),
+            acc
+        ))
     }
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 124 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 133 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2251,30 +2251,905 @@ pub fn xa_air_h2l_emit_map_get_raw(m_op: Val, k_op: Val, dst: Val, st: Val) -> V
     xa_air_h2l_open_blk(jblk, vec![vec![dst, "val", None]], None, st5)
 }
 
-/// Inline 1-level HAMT root lookup for h.map.get when map kind is known
-pub fn xa_air_h2l_emit_map_get(m_op: Val, k_op: Val, known_sym: Val, dst: Val, st: Val) -> Val {
+/// Keyed splitmix64 hash of tagged immediate/fixnum key `k-op` matching `rt_w1d_mix_i64`: `(h-var . st)`.
+// local
+fn xa_air_h2l_emit_fix_hash(k_op: Val, st: Val) -> Val {
+    let kwr = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![k_op], st);
+    let sr = xa_air_h2l_emit_fresh("i64", "call.rt", vec![vec![sym("imm-sym"), "rt_w1d_hash_seed"]], tail(kwr));
+    let xr = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.xor",
+        vec![vec![sym("var"), head(kwr)], vec![sym("var"), head(sr)]],
+        tail(sr)
+    );
+    let x1 = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.shr",
+        vec![vec![sym("var"), head(xr)], vec![sym("imm-i"), 30]],
+        tail(xr)
+    );
+    let x2 = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.xor",
+        vec![vec![sym("var"), head(xr)], vec![sym("var"), head(x1)]],
+        tail(x1)
+    );
+    let yr = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.mul",
+        vec![vec![sym("var"), head(x2)], vec![sym("imm-i"), -4658895280553007687]],
+        tail(x2)
+    );
+    let y1 = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.shr",
+        vec![vec![sym("var"), head(yr)], vec![sym("imm-i"), 27]],
+        tail(yr)
+    );
+    let y2 = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.xor",
+        vec![vec![sym("var"), head(yr)], vec![sym("var"), head(y1)]],
+        tail(y1)
+    );
+    let zr = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.mul",
+        vec![vec![sym("var"), head(y2)], vec![sym("imm-i"), -7723592293110705685]],
+        tail(y2)
+    );
+    let z1 = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.shr",
+        vec![vec![sym("var"), head(zr)], vec![sym("imm-i"), 31]],
+        tail(zr)
+    );
+    xa_air_h2l_emit_fresh(
+        "i64",
+        "l.xor",
+        vec![vec![sym("var"), head(zr)], vec![sym("var"), head(z1)]],
+        tail(z1)
+    )
+}
+
+/// 128-bit wymix step `(a * b) ^ umulh(a, b)` matching `rt_w1d_map_get_str`: `(h-var . st)`.
+// local
+fn xa_air_h2l_emit_wymix(a_op: Val, b_op: Val, st: Val) -> Val {
+    let lo = xa_air_h2l_emit_fresh("i64", "l.mul", vec![a_op, b_op], st);
+    let hi = xa_air_h2l_emit_fresh("i64", "l.umulh", vec![a_op, b_op], tail(lo));
+    xa_air_h2l_emit_fresh(
+        "i64",
+        "l.xor",
+        vec![vec![sym("var"), head(lo)], vec![sym("var"), head(hi)]],
+        tail(hi)
+    )
+}
+
+/// Keyed wymix hash of string key `k-op` of length `slen` in `0..16` (matching `rt_w1d_map_get_str`), opening a join
+/// block carrying `(h-var i64)` and returning `(h-var . st)`.
+// local
+fn xa_air_h2l_emit_str_hash16(k_op: Val, slen: Val, src: Val, st: Val) -> Val {
+    let br8 = xa_air_h2l_fresh_blk(st);
+    let brlt8 = xa_air_h2l_fresh_blk(tail(br8));
+    let br4 = xa_air_h2l_fresh_blk(tail(brlt8));
+    let brlt4 = xa_air_h2l_fresh_blk(tail(br4));
+    let br1 = xa_air_h2l_fresh_blk(tail(brlt4));
+    let br0 = xa_air_h2l_fresh_blk(tail(br1));
+    let brhj = xa_air_h2l_fresh_blk(tail(br0));
+    let hvr = xa_air_h2l_fresh_val(tail(brhj));
+    let hj = head(brhj);
+    let sdr = xa_air_h2l_emit_fresh("i64", "call.rt", vec![vec![sym("imm-sym"), "rt_w1d_hash_seed"]], tail(hvr));
+    let sd = vec![sym("var"), head(sdr)];
+    let sx = xa_air_h2l_emit_fresh("i64", "l.xor", vec![sd, vec![sym("var"), slen]], tail(sdr));
+    let snr = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.mul",
+        vec![vec![sym("var"), head(sx)], vec![sym("imm-i"), -1800455987208640293]],
+        tail(sx)
+    );
+    let sn = vec![sym("var"), head(snr)];
+    let c8 = xa_air_h2l_emit_fresh("b1", "l.ge", vec![vec![sym("var"), slen], vec![sym("imm-i"), 8]], tail(snr));
+    let s0 = {
+        let __th_1 = tail(c8);
+        let __th_2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(c8), head(br8), None, head(brlt8), None, src), __th_1);
+        xa_air_h2l_open_blk(head(br8), None, None, __th_2)
+    };
+    let l8a = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.load",
+        vec![vec![sym("imm-type"), "i64"], k_op, vec![sym("imm-i"), 14]],
+        s0
+    );
+    let a8 = xa_air_h2l_emit_fresh("i64", "l.xor", vec![vec![sym("var"), head(l8a)], sd], tail(l8a));
+    let l8b = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.loadx",
+        vec![
+            vec![sym("imm-type"), "i64"],
+            k_op,
+            vec![sym("var"), slen],
+            vec![sym("imm-i"), 1],
+            vec![sym("imm-i"), 6]
+        ],
+        tail(a8)
+    );
+    let b8 = xa_air_h2l_emit_fresh("i64", "l.xor", vec![vec![sym("var"), head(l8b)], sn], tail(l8b));
+    let h8 = xa_air_h2l_emit_wymix(vec![sym("var"), head(a8)], vec![sym("var"), head(b8)], tail(b8));
+    let s1 = {
+        let __th_1 = tail(h8);
+        let __th_2 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(hj, vec![head(h8)], src), __th_1);
+        xa_air_h2l_open_blk(head(brlt8), None, None, __th_2)
+    };
+    let c4 = xa_air_h2l_emit_fresh("b1", "l.ge", vec![vec![sym("var"), slen], vec![sym("imm-i"), 4]], s1);
+    let s2 = {
+        let __th_1 = tail(c4);
+        let __th_2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(c4), head(br4), None, head(brlt4), None, src), __th_1);
+        xa_air_h2l_open_blk(head(br4), None, None, __th_2)
+    };
+    let l4a = xa_air_h2l_emit_fresh(
+        "i32",
+        "l.load",
+        vec![vec![sym("imm-type"), "i32"], k_op, vec![sym("imm-i"), 14]],
+        s2
+    );
+    let z4a = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.zext",
+        vec![vec![sym("imm-type"), "i64"], vec![sym("var"), head(l4a)]],
+        tail(l4a)
+    );
+    let a4 = xa_air_h2l_emit_fresh("i64", "l.xor", vec![vec![sym("var"), head(z4a)], sd], tail(z4a));
+    let l4b = xa_air_h2l_emit_fresh(
+        "i32",
+        "l.loadx",
+        vec![
+            vec![sym("imm-type"), "i32"],
+            k_op,
+            vec![sym("var"), slen],
+            vec![sym("imm-i"), 1],
+            vec![sym("imm-i"), 10]
+        ],
+        tail(a4)
+    );
+    let z4b = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.zext",
+        vec![vec![sym("imm-type"), "i64"], vec![sym("var"), head(l4b)]],
+        tail(l4b)
+    );
+    let b4 = xa_air_h2l_emit_fresh("i64", "l.xor", vec![vec![sym("var"), head(z4b)], sn], tail(z4b));
+    let h4 = xa_air_h2l_emit_wymix(vec![sym("var"), head(a4)], vec![sym("var"), head(b4)], tail(b4));
+    let s3 = {
+        let __th_1 = tail(h4);
+        let __th_2 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(hj, vec![head(h4)], src), __th_1);
+        xa_air_h2l_open_blk(head(brlt4), None, None, __th_2)
+    };
+    let c1 = xa_air_h2l_emit_fresh("b1", "l.gt", vec![vec![sym("var"), slen], vec![sym("imm-i"), 0]], s3);
+    let s4 = {
+        let __th_1 = tail(c1);
+        let __th_2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(c1), head(br1), None, head(br0), None, src), __th_1);
+        xa_air_h2l_open_blk(head(br1), None, None, __th_2)
+    };
+    let b0r = xa_air_h2l_emit_fresh(
+        "i8",
+        "l.load",
+        vec![vec![sym("imm-type"), "i8"], k_op, vec![sym("imm-i"), 14]],
+        s4
+    );
+    let z0r = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.zext",
+        vec![vec![sym("imm-type"), "i64"], vec![sym("var"), head(b0r)]],
+        tail(b0r)
+    );
+    let mdr = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.shr",
+        vec![vec![sym("var"), slen], vec![sym("imm-i"), 1]],
+        tail(z0r)
+    );
+    let bmr = xa_air_h2l_emit_fresh(
+        "i8",
+        "l.loadx",
+        vec![
+            vec![sym("imm-type"), "i8"],
+            k_op,
+            vec![sym("var"), head(mdr)],
+            vec![sym("imm-i"), 1],
+            vec![sym("imm-i"), 14]
+        ],
+        tail(mdr)
+    );
+    let zmr = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.zext",
+        vec![vec![sym("imm-type"), "i64"], vec![sym("var"), head(bmr)]],
+        tail(bmr)
+    );
+    let smr = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.shl",
+        vec![vec![sym("var"), head(zmr)], vec![sym("imm-i"), 8]],
+        tail(zmr)
+    );
+    let blr = xa_air_h2l_emit_fresh(
+        "i8",
+        "l.loadx",
+        vec![
+            vec![sym("imm-type"), "i8"],
+            k_op,
+            vec![sym("var"), slen],
+            vec![sym("imm-i"), 1],
+            vec![sym("imm-i"), 13]
+        ],
+        tail(smr)
+    );
+    let zlr = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.zext",
+        vec![vec![sym("imm-type"), "i64"], vec![sym("var"), head(blr)]],
+        tail(blr)
+    );
+    let slr = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.shl",
+        vec![vec![sym("var"), head(zlr)], vec![sym("imm-i"), 16]],
+        tail(zlr)
+    );
+    let w1r = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.or",
+        vec![vec![sym("var"), head(smr)], vec![sym("var"), head(slr)]],
+        tail(slr)
+    );
+    let w2r = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.or",
+        vec![vec![sym("var"), head(z0r)], vec![sym("var"), head(w1r)]],
+        tail(w1r)
+    );
+    let a1 = xa_air_h2l_emit_fresh("i64", "l.xor", vec![vec![sym("var"), head(w2r)], sd], tail(w2r));
+    let h1 = xa_air_h2l_emit_wymix(vec![sym("var"), head(a1)], sn, tail(a1));
+    let s5 = {
+        let __th_1 = tail(h1);
+        let __th_2 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(hj, vec![head(h1)], src), __th_1);
+        xa_air_h2l_open_blk(head(br0), None, None, __th_2)
+    };
+    let h0 = xa_air_h2l_emit_wymix(sd, sn, s5);
+    let s6 = {
+        let __th_1 = tail(h0);
+        let __th_2 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(hj, vec![head(h0)], src), __th_1);
+        xa_air_h2l_open_blk(hj, vec![vec![head(hvr), "i64", None]], None, __th_2)
+    };
+    cons(head(hvr), s6)
+}
+
+/// Compare leaf key `ek` against string `k-op` of length `slen` (0..16), branching to `hit` or `miss`.
+// local
+fn xa_air_h2l_emit_str_eq16(ek: Val, k_op: Val, slen: Val, hit: Val, miss: Val, src: Val, st: Val) -> Val {
+    let brt = xa_air_h2l_fresh_blk(st);
+    let br8 = xa_air_h2l_fresh_blk(tail(brt));
+    let brlt8 = xa_air_h2l_fresh_blk(tail(br8));
+    let br4 = xa_air_h2l_fresh_blk(tail(brlt8));
+    let brlt4 = xa_air_h2l_fresh_blk(tail(br4));
+    let br1 = xa_air_h2l_fresh_blk(tail(brlt4));
+    let ekwr = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![vec![sym("var"), ek]], tail(br1));
+    let kwr = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![k_op], tail(ekwr));
+    let peq = xa_air_h2l_emit_fresh(
+        "b1",
+        "l.eq",
+        vec![vec![sym("var"), head(ekwr)], vec![sym("var"), head(kwr)]],
+        tail(kwr)
+    );
+    let s0 = {
+        let __th_1 = tail(peq);
+        let __th_2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(peq), hit, None, head(brt), None, src), __th_1);
+        xa_air_h2l_open_blk(head(brt), None, None, __th_2)
+    };
+    let etg = xa_air_h2l_emit_fresh("i64", "l.and", vec![vec![sym("var"), head(ekwr)], vec![sym("imm-i"), 7]], s0);
+    let s1 = xa_air_h2l_guard("l.eq", vec![vec![sym("var"), head(etg)], vec![sym("imm-i"), 2]], miss, src, tail(etg));
+    let elr = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.load",
+        vec![vec![sym("imm-type"), "i64"], vec![sym("var"), ek], vec![sym("imm-i"), 6]],
+        s1
+    );
+    let s2 = xa_air_h2l_guard("l.eq", vec![vec![sym("var"), head(elr)], vec![sym("var"), slen]], miss, src, tail(elr));
+    let c8 = xa_air_h2l_emit_fresh("b1", "l.ge", vec![vec![sym("var"), slen], vec![sym("imm-i"), 8]], s2);
+    let s3 = {
+        let __th_1 = tail(c8);
+        let __th_2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(c8), head(br8), None, head(brlt8), None, src), __th_1);
+        xa_air_h2l_open_blk(head(br8), None, None, __th_2)
+    };
+    let a0 = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.load",
+        vec![vec![sym("imm-type"), "i64"], vec![sym("var"), ek], vec![sym("imm-i"), 14]],
+        s3
+    );
+    let b0 = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.load",
+        vec![vec![sym("imm-type"), "i64"], k_op, vec![sym("imm-i"), 14]],
+        tail(a0)
+    );
+    let x0 = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.xor",
+        vec![vec![sym("var"), head(a0)], vec![sym("var"), head(b0)]],
+        tail(b0)
+    );
+    let a1 = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.loadx",
+        vec![
+            vec![sym("imm-type"), "i64"],
+            vec![sym("var"), ek],
+            vec![sym("var"), slen],
+            vec![sym("imm-i"), 1],
+            vec![sym("imm-i"), 6]
+        ],
+        tail(x0)
+    );
+    let b1 = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.loadx",
+        vec![
+            vec![sym("imm-type"), "i64"],
+            k_op,
+            vec![sym("var"), slen],
+            vec![sym("imm-i"), 1],
+            vec![sym("imm-i"), 6]
+        ],
+        tail(a1)
+    );
+    let x1 = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.xor",
+        vec![vec![sym("var"), head(a1)], vec![sym("var"), head(b1)]],
+        tail(b1)
+    );
+    let d8 = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.or",
+        vec![vec![sym("var"), head(x0)], vec![sym("var"), head(x1)]],
+        tail(x1)
+    );
+    let q8 = xa_air_h2l_emit_fresh(
+        "b1",
+        "l.eq",
+        vec![vec![sym("var"), head(d8)], vec![sym("imm-i"), 0]],
+        tail(d8)
+    );
+    let s4 = {
+        let __th_1 = tail(q8);
+        let __th_2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(q8), hit, None, miss, None, src), __th_1);
+        xa_air_h2l_open_blk(head(brlt8), None, None, __th_2)
+    };
+    let c4 = xa_air_h2l_emit_fresh("b1", "l.ge", vec![vec![sym("var"), slen], vec![sym("imm-i"), 4]], s4);
+    let s5 = {
+        let __th_1 = tail(c4);
+        let __th_2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(c4), head(br4), None, head(brlt4), None, src), __th_1);
+        xa_air_h2l_open_blk(head(br4), None, None, __th_2)
+    };
+    let p0 = xa_air_h2l_emit_fresh(
+        "i32",
+        "l.load",
+        vec![vec![sym("imm-type"), "i32"], vec![sym("var"), ek], vec![sym("imm-i"), 14]],
+        s5
+    );
+    let p0z = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.zext",
+        vec![vec![sym("imm-type"), "i64"], vec![sym("var"), head(p0)]],
+        tail(p0)
+    );
+    let q0 = xa_air_h2l_emit_fresh(
+        "i32",
+        "l.load",
+        vec![vec![sym("imm-type"), "i32"], k_op, vec![sym("imm-i"), 14]],
+        tail(p0z)
+    );
+    let q0z = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.zext",
+        vec![vec![sym("imm-type"), "i64"], vec![sym("var"), head(q0)]],
+        tail(q0)
+    );
+    let y0 = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.xor",
+        vec![vec![sym("var"), head(p0z)], vec![sym("var"), head(q0z)]],
+        tail(q0z)
+    );
+    let p1 = xa_air_h2l_emit_fresh(
+        "i32",
+        "l.loadx",
+        vec![
+            vec![sym("imm-type"), "i32"],
+            vec![sym("var"), ek],
+            vec![sym("var"), slen],
+            vec![sym("imm-i"), 1],
+            vec![sym("imm-i"), 10]
+        ],
+        tail(y0)
+    );
+    let p1z = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.zext",
+        vec![vec![sym("imm-type"), "i64"], vec![sym("var"), head(p1)]],
+        tail(p1)
+    );
+    let q1 = xa_air_h2l_emit_fresh(
+        "i32",
+        "l.loadx",
+        vec![
+            vec![sym("imm-type"), "i32"],
+            k_op,
+            vec![sym("var"), slen],
+            vec![sym("imm-i"), 1],
+            vec![sym("imm-i"), 10]
+        ],
+        tail(p1z)
+    );
+    let q1z = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.zext",
+        vec![vec![sym("imm-type"), "i64"], vec![sym("var"), head(q1)]],
+        tail(q1)
+    );
+    let y1 = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.xor",
+        vec![vec![sym("var"), head(p1z)], vec![sym("var"), head(q1z)]],
+        tail(q1z)
+    );
+    let d4 = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.or",
+        vec![vec![sym("var"), head(y0)], vec![sym("var"), head(y1)]],
+        tail(y1)
+    );
+    let eq4 = xa_air_h2l_emit_fresh(
+        "b1",
+        "l.eq",
+        vec![vec![sym("var"), head(d4)], vec![sym("imm-i"), 0]],
+        tail(d4)
+    );
+    let s6 = {
+        let __th_1 = tail(eq4);
+        let __th_2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(eq4), hit, None, miss, None, src), __th_1);
+        xa_air_h2l_open_blk(head(brlt4), None, None, __th_2)
+    };
+    let c0 = xa_air_h2l_emit_fresh("b1", "l.eq", vec![vec![sym("var"), slen], vec![sym("imm-i"), 0]], s6);
+    let s7 = {
+        let __th_1 = tail(c0);
+        let __th_2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(c0), hit, None, head(br1), None, src), __th_1);
+        xa_air_h2l_open_blk(head(br1), None, None, __th_2)
+    };
+    let e0 = xa_air_h2l_emit_fresh(
+        "i8",
+        "l.load",
+        vec![vec![sym("imm-type"), "i8"], vec![sym("var"), ek], vec![sym("imm-i"), 14]],
+        s7
+    );
+    let e0z = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.zext",
+        vec![vec![sym("imm-type"), "i64"], vec![sym("var"), head(e0)]],
+        tail(e0)
+    );
+    let k0 = xa_air_h2l_emit_fresh(
+        "i8",
+        "l.load",
+        vec![vec![sym("imm-type"), "i8"], k_op, vec![sym("imm-i"), 14]],
+        tail(e0z)
+    );
+    let k0z = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.zext",
+        vec![vec![sym("imm-type"), "i64"], vec![sym("var"), head(k0)]],
+        tail(k0)
+    );
+    let u0 = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.xor",
+        vec![vec![sym("var"), head(e0z)], vec![sym("var"), head(k0z)]],
+        tail(k0z)
+    );
+    let e1 = xa_air_h2l_emit_fresh(
+        "i8",
+        "l.loadx",
+        vec![
+            vec![sym("imm-type"), "i8"],
+            vec![sym("var"), ek],
+            vec![sym("var"), slen],
+            vec![sym("imm-i"), 1],
+            vec![sym("imm-i"), 13]
+        ],
+        tail(u0)
+    );
+    let e1z = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.zext",
+        vec![vec![sym("imm-type"), "i64"], vec![sym("var"), head(e1)]],
+        tail(e1)
+    );
+    let k1 = xa_air_h2l_emit_fresh(
+        "i8",
+        "l.loadx",
+        vec![
+            vec![sym("imm-type"), "i8"],
+            k_op,
+            vec![sym("var"), slen],
+            vec![sym("imm-i"), 1],
+            vec![sym("imm-i"), 13]
+        ],
+        tail(e1z)
+    );
+    let k1z = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.zext",
+        vec![vec![sym("imm-type"), "i64"], vec![sym("var"), head(k1)]],
+        tail(k1)
+    );
+    let u1 = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.xor",
+        vec![vec![sym("var"), head(e1z)], vec![sym("var"), head(k1z)]],
+        tail(k1z)
+    );
+    let mr = xa_air_h2l_emit_fresh("i64", "l.shr", vec![vec![sym("var"), slen], vec![sym("imm-i"), 1]], tail(u1));
+    let em = xa_air_h2l_emit_fresh(
+        "i8",
+        "l.loadx",
+        vec![
+            vec![sym("imm-type"), "i8"],
+            vec![sym("var"), ek],
+            vec![sym("var"), head(mr)],
+            vec![sym("imm-i"), 1],
+            vec![sym("imm-i"), 14]
+        ],
+        tail(mr)
+    );
+    let emz = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.zext",
+        vec![vec![sym("imm-type"), "i64"], vec![sym("var"), head(em)]],
+        tail(em)
+    );
+    let km = xa_air_h2l_emit_fresh(
+        "i8",
+        "l.loadx",
+        vec![
+            vec![sym("imm-type"), "i8"],
+            k_op,
+            vec![sym("var"), head(mr)],
+            vec![sym("imm-i"), 1],
+            vec![sym("imm-i"), 14]
+        ],
+        tail(emz)
+    );
+    let kmz = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.zext",
+        vec![vec![sym("imm-type"), "i64"], vec![sym("var"), head(km)]],
+        tail(km)
+    );
+    let um = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.xor",
+        vec![vec![sym("var"), head(emz)], vec![sym("var"), head(kmz)]],
+        tail(kmz)
+    );
+    let d1a = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.or",
+        vec![vec![sym("var"), head(u0)], vec![sym("var"), head(u1)]],
+        tail(um)
+    );
+    let d1b = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.or",
+        vec![vec![sym("var"), head(d1a)], vec![sym("var"), head(um)]],
+        tail(d1a)
+    );
+    let eq1 = xa_air_h2l_emit_fresh(
+        "b1",
+        "l.eq",
+        vec![vec![sym("var"), head(d1b)], vec![sym("imm-i"), 0]],
+        tail(d1b)
+    );
+    xa_air_h2l_close_blk(xa_air_h2l_br_term(head(eq1), hit, None, miss, None, src), tail(eq1))
+}
+
+/// Probe one HAMT root slot for hash `h-var` in `root`, with a direct full-node fast path (`bm == 0xffffffff`):
+/// branches to `miss` on absent bit, `cold` on root collision, and `sub` (carrying `(subnode val)`) directly from
+/// both full and sparse arms when bit 2 is set; returns `(leaf-entry-var . st)` in an open leaf block (tag-1 pair).
+// local
+fn xa_air_h2l_hamt_probe_slot(root: Val, h_var: Val, miss: Val, sub: Val, cold: Val, src: Val, st: Val) -> Val {
+    let brfl = xa_air_h2l_fresh_blk(st);
+    let brsp = xa_air_h2l_fresh_blk(tail(brfl));
+    let brlf = xa_air_h2l_fresh_blk(tail(brsp));
+    let evr = xa_air_h2l_fresh_val(tail(brlf));
+    let flblk = head(brfl);
+    let spblk = head(brsp);
+    let lfblk = head(brlf);
+    let ev = head(evr);
+    let bmr = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.load",
+        vec![vec![sym("imm-type"), "i64"], vec![sym("var"), root], vec![sym("imm-i"), 3]],
+        tail(evr)
+    );
+    let idx5 = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.and",
+        vec![vec![sym("var"), h_var], vec![sym("imm-i"), 31]],
+        tail(bmr)
+    );
+    let fulp = xa_air_h2l_emit_fresh(
+        "b1",
+        "l.eq",
+        vec![vec![sym("var"), head(bmr)], vec![sym("imm-i"), 4294967295]],
+        tail(idx5)
+    );
+    let s0 = {
+        let __th_1 = tail(fulp);
+        let __th_2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(fulp), flblk, None, spblk, None, src), __th_1);
+        xa_air_h2l_open_blk(flblk, None, None, __th_2)
+    };
+    let fent = xa_air_h2l_emit_fresh(
+        "val",
+        "l.loadx",
+        vec![
+            vec![sym("imm-type"), "val"],
+            vec![sym("var"), root],
+            vec![sym("var"), head(idx5)],
+            vec![sym("imm-i"), 8],
+            vec![sym("imm-i"), 11]
+        ],
+        s0
+    );
+    let few = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![vec![sym("var"), head(fent)]], tail(fent));
+    let fsub = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.and",
+        vec![vec![sym("var"), head(few)], vec![sym("imm-i"), 4]],
+        tail(few)
+    );
+    let fiss = xa_air_h2l_emit_fresh(
+        "b1",
+        "l.ne",
+        vec![vec![sym("var"), head(fsub)], vec![sym("imm-i"), 0]],
+        tail(fsub)
+    );
+    let s1 = {
+        let __th_1 = tail(fiss);
+        let __th_2 = xa_air_h2l_close_blk(
+            xa_air_h2l_br_term(head(fiss), sub, vec![head(fent)], lfblk, vec![head(fent)], src),
+            __th_1
+        );
+        xa_air_h2l_open_blk(spblk, None, None, __th_2)
+    };
+    let colr = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.and",
+        vec![vec![sym("var"), head(bmr)], vec![sym("imm-i"), 4294967296]],
+        s1
+    );
+    let s2 = xa_air_h2l_guard("l.eq", vec![vec![sym("var"), head(colr)], vec![sym("imm-i"), 0]], cold, src, tail(colr));
+    let bitr = xa_air_h2l_emit_fresh("i64", "l.shl", vec![vec![sym("imm-i"), 1], vec![sym("var"), head(idx5)]], s2);
+    let pres = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.and",
+        vec![vec![sym("var"), head(bmr)], vec![sym("var"), head(bitr)]],
+        tail(bitr)
+    );
+    let s3 = xa_air_h2l_guard("l.ne", vec![vec![sym("var"), head(pres)], vec![sym("imm-i"), 0]], miss, src, tail(pres));
+    let msk = xa_air_h2l_emit_fresh("i64", "l.sub", vec![vec![sym("var"), head(bitr)], vec![sym("imm-i"), 1]], s3);
+    let msd = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.and",
+        vec![vec![sym("var"), head(bmr)], vec![sym("var"), head(msk)]],
+        tail(msk)
+    );
+    let slr = xa_air_h2l_emit_fresh("i64", "l.popcnt", vec![vec![sym("var"), head(msd)]], tail(msd));
+    let sent = xa_air_h2l_emit_fresh(
+        "val",
+        "l.loadx",
+        vec![
+            vec![sym("imm-type"), "val"],
+            vec![sym("var"), root],
+            vec![sym("var"), head(slr)],
+            vec![sym("imm-i"), 8],
+            vec![sym("imm-i"), 11]
+        ],
+        tail(slr)
+    );
+    let sew = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![vec![sym("var"), head(sent)]], tail(sent));
+    let ssub = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.and",
+        vec![vec![sym("var"), head(sew)], vec![sym("imm-i"), 4]],
+        tail(sew)
+    );
+    let sislf = xa_air_h2l_emit_fresh(
+        "b1",
+        "l.eq",
+        vec![vec![sym("var"), head(ssub)], vec![sym("imm-i"), 0]],
+        tail(ssub)
+    );
+    let s4 = {
+        let __th_1 = tail(sislf);
+        let __th_2 = xa_air_h2l_close_blk(
+            xa_air_h2l_br_term(head(sislf), lfblk, vec![head(sent)], sub, vec![head(sent)], src),
+            __th_1
+        );
+        xa_air_h2l_open_blk(lfblk, vec![vec![ev, "val", None]], None, __th_2)
+    };
+    cons(ev, s4)
+}
+
+/// Close block `blk` with a runtime call `rtn args...` (cold when `cold-p`) rejoining `jblk` with its result.
+// local
+fn xa_air_h2l_call_join(blk: Val, rtn: Val, args: Val, cold_p: Val, jblk: Val, src: Val, st: Val) -> Val {
+    let cr = xa_air_h2l_emit_fresh(
+        "val",
+        "call.rt",
+        cons(vec![sym("imm-sym"), rtn], args),
+        xa_air_h2l_open_blk(blk, None, (if al_truthy(&(cold_p)) { vec!["cold"] } else { None }), st)
+    );
+    xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(cr)], src), tail(cr))
+}
+
+/// Close a non-cold sub-node continuation block `blk` (taking one `val` sub-node parameter) calling `rtn` with
+/// `(subnode k-op h-var)` and jumping to `jblk` with its result.
+// local
+fn xa_air_h2l_sub_call_join(blk: Val, rtn: Val, k_op: Val, h_var: Val, jblk: Val, src: Val, st: Val) -> Val {
+    let nvr = xa_air_h2l_fresh_val(st);
+    let nv = head(nvr);
+    let s0 = xa_air_h2l_open_blk(blk, vec![vec![nv, "val", None]], None, tail(nvr));
+    let cr = xa_air_h2l_emit_fresh(
+        "val",
+        "call.rt",
+        vec![vec![sym("imm-sym"), rtn], vec![sym("var"), nv], k_op, vec![sym("var"), h_var]],
+        s0
+    );
+    xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(cr)], src), tail(cr))
+}
+
+/// Inline 1-level HAMT root lookup for `h.map.get` with statically proven fixnum (`i64`) key, handing sub-nodes
+/// directly to non-cold `rt_b_map_get_id_sub` with the already-computed hash.
+pub fn xa_air_h2l_emit_map_get_fix(m_op: Val, k_op: Val, dst: Val, st: Val) -> Val {
     let src = xa_air_h2l_st_src(st);
     let bre = xa_air_h2l_fresh_blk(st);
+    let brsub = xa_air_h2l_fresh_blk(tail(bre));
+    let brs = xa_air_h2l_fresh_blk(tail(brsub));
+    let brj = xa_air_h2l_fresh_blk(tail(brs));
     let eblk = head(bre);
-    let brh = xa_air_h2l_fresh_blk(tail(bre));
-    let hblk = head(brh);
-    let brm = xa_air_h2l_fresh_blk(tail(brh));
-    let mblk = head(brm);
-    let brsl = xa_air_h2l_fresh_blk(tail(brm));
-    let slotblk = head(brsl);
-    let brp = xa_air_h2l_fresh_blk(tail(brsl));
-    let pairblk = head(brp);
-    let brv = xa_air_h2l_fresh_blk(tail(brp));
-    let valblk = head(brv);
-    let brss = xa_air_h2l_fresh_blk(tail(brv));
-    let sblk_sym = head(brss);
-    let brj = xa_air_h2l_fresh_blk(tail(brss));
+    let subblk = head(brsub);
+    let sblk = head(brs);
     let jblk = head(brj);
     let rootr = xa_air_h2l_emit_fresh(
         "val",
         "l.load",
         vec![vec![sym("imm-type"), "val"], m_op, vec![sym("imm-i"), 11]],
         tail(brj)
+    );
+    let rwr = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![vec![sym("var"), head(rootr)]], tail(rootr));
+    let s0 = xa_air_h2l_guard("l.ne", vec![vec![sym("var"), head(rwr)], vec![sym("imm-i"), 7]], eblk, src, tail(rwr));
+    let hr = xa_air_h2l_emit_fix_hash(k_op, s0);
+    let pr = xa_air_h2l_hamt_probe_slot(head(rootr), head(hr), eblk, subblk, sblk, src, tail(hr));
+    let ekr = xa_air_h2l_emit_fresh(
+        "val",
+        "l.load",
+        vec![vec![sym("imm-type"), "val"], vec![sym("var"), head(pr)], vec![sym("imm-i"), 7]],
+        tail(pr)
+    );
+    let ekwr = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![vec![sym("var"), head(ekr)]], tail(ekr));
+    let kwr = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![k_op], tail(ekwr));
+    let s1 = xa_air_h2l_guard("l.eq", vec![vec![sym("var"), head(ekwr)], vec![sym("var"), head(kwr)]], eblk, src, tail(kwr));
+    let vr = xa_air_h2l_emit_fresh(
+        "val",
+        "l.load",
+        vec![vec![sym("imm-type"), "val"], vec![sym("var"), head(pr)], vec![sym("imm-i"), 15]],
+        s1
+    );
+    let s2 = {
+        let __th_1 = tail(vr);
+        let __th_2 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(vr)], src), __th_1);
+        let __th_3 = xa_air_h2l_const_join(eblk, vec![sym("imm-nil")], jblk, src, __th_2);
+        let __th_4 = xa_air_h2l_sub_call_join(subblk, "rt_b_map_get_id_sub", k_op, head(hr), jblk, src, __th_3);
+        xa_air_h2l_cold_call_join(sblk, "rt_b_map_get_raw", vec![m_op, k_op], jblk, src, __th_4)
+    };
+    xa_air_h2l_open_blk(jblk, vec![vec![dst, "val", None]], None, s2)
+}
+
+/// Inline 1-level HAMT root lookup for `h.map.get` with statically proven string key (short strings `<= 16B`,
+/// unsandboxed); sub-nodes continue non-cold via `rt_b_map_get_str_sub` reusing the computed hash, while `> 16B`,
+/// sandbox mode 2 and root collisions delegate cold to `rt_b_map_get_raw`.
+pub fn xa_air_h2l_emit_map_get_str(m_op: Val, k_op: Val, dst: Val, st: Val) -> Val {
+    let src = xa_air_h2l_st_src(st);
+    let bre = xa_air_h2l_fresh_blk(st);
+    let brsub = xa_air_h2l_fresh_blk(tail(bre));
+    let brs = xa_air_h2l_fresh_blk(tail(brsub));
+    let brv = xa_air_h2l_fresh_blk(tail(brs));
+    let brj = xa_air_h2l_fresh_blk(tail(brv));
+    let eblk = head(bre);
+    let subblk = head(brsub);
+    let sblk = head(brs);
+    let vblk = head(brv);
+    let jblk = head(brj);
+    let rootr = xa_air_h2l_emit_fresh(
+        "val",
+        "l.load",
+        vec![vec![sym("imm-type"), "val"], m_op, vec![sym("imm-i"), 11]],
+        tail(brj)
+    );
+    let rwr = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![vec![sym("var"), head(rootr)]], tail(rootr));
+    let s0 = xa_air_h2l_guard("l.ne", vec![vec![sym("var"), head(rwr)], vec![sym("imm-i"), 7]], eblk, src, tail(rwr));
+    let sbm = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.tc.load",
+        vec![vec![sym("imm-type"), "i64"], vec![sym("imm-sym"), "sandbox"]],
+        s0
+    );
+    let s1 = xa_air_h2l_guard("l.ne", vec![vec![sym("var"), head(sbm)], vec![sym("imm-i"), 2]], sblk, src, tail(sbm));
+    let slr = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.load",
+        vec![vec![sym("imm-type"), "i64"], k_op, vec![sym("imm-i"), 6]],
+        s1
+    );
+    let s2 = xa_air_h2l_guard("l.ule", vec![vec![sym("var"), head(slr)], vec![sym("imm-i"), 16]], sblk, src, tail(slr));
+    let hr = xa_air_h2l_emit_str_hash16(k_op, head(slr), src, s2);
+    let pr = xa_air_h2l_hamt_probe_slot(head(rootr), head(hr), eblk, subblk, sblk, src, tail(hr));
+    let ekr = xa_air_h2l_emit_fresh(
+        "val",
+        "l.load",
+        vec![vec![sym("imm-type"), "val"], vec![sym("var"), head(pr)], vec![sym("imm-i"), 7]],
+        tail(pr)
+    );
+    let s3 = xa_air_h2l_emit_str_eq16(head(ekr), k_op, head(slr), vblk, eblk, src, tail(ekr));
+    let s4 = xa_air_h2l_open_blk(vblk, None, None, s3);
+    let vr = xa_air_h2l_emit_fresh(
+        "val",
+        "l.load",
+        vec![vec![sym("imm-type"), "val"], vec![sym("var"), head(pr)], vec![sym("imm-i"), 15]],
+        s4
+    );
+    let s5 = {
+        let __th_1 = tail(vr);
+        let __th_2 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(vr)], src), __th_1);
+        let __th_3 = xa_air_h2l_const_join(eblk, vec![sym("imm-nil")], jblk, src, __th_2);
+        let __th_4 = xa_air_h2l_sub_call_join(subblk, "rt_b_map_get_str_sub", k_op, head(hr), jblk, src, __th_3);
+        xa_air_h2l_cold_call_join(sblk, "rt_b_map_get_raw", vec![m_op, k_op], jblk, src, __th_4)
+    };
+    xa_air_h2l_open_blk(jblk, vec![vec![dst, "val", None]], None, s5)
+}
+
+/// Inline 1-level HAMT root lookup for `h.map.get` when map kind is known: symbol-only when `known-sym`, else
+/// dispatches both tag-3 symbol and tag-0 fixnum keys into the shared 1-level probe; sub-nodes continue non-cold
+/// via `rt_b_map_get_id_sub` reusing the computed hash.
+pub fn xa_air_h2l_emit_map_get(m_op: Val, k_op: Val, known_sym: Val, dst: Val, st: Val) -> Val {
+    let src = xa_air_h2l_st_src(st);
+    let bre = xa_air_h2l_fresh_blk(st);
+    let brh = xa_air_h2l_fresh_blk(tail(bre));
+    let brsub = xa_air_h2l_fresh_blk(tail(brh));
+    let brs = xa_air_h2l_fresh_blk(tail(brsub));
+    let brj = xa_air_h2l_fresh_blk(tail(brs));
+    let eblk = head(bre);
+    let hblk = head(brh);
+    let subblk = head(brsub);
+    let sblk = head(brs);
+    let jblk = head(brj);
+    let hvr = (if al_truthy(&(known_sym)) { cons(None, tail(brj)) } else { xa_air_h2l_fresh_val(tail(brj)) });
+    let rootr = xa_air_h2l_emit_fresh(
+        "val",
+        "l.load",
+        vec![vec![sym("imm-type"), "val"], m_op, vec![sym("imm-i"), 11]],
+        tail(hvr)
     );
     let root = head(rootr);
     let rwr = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![vec![sym("var"), root]], tail(rootr));
@@ -2289,13 +3164,16 @@ pub fn xa_air_h2l_emit_map_get(m_op: Val, k_op: Val, known_sym: Val, dst: Val, s
     } else {
         {
             let brc = xa_air_h2l_fresh_blk(tail(ier));
-            let cblk = head(brc);
-            let brsr = xa_air_h2l_fresh_blk(tail(brc));
-            let sblk_raw = head(brsr);
-            let s0 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(ier), eblk, None, cblk, None, src), tail(brsr));
-            let s1 = xa_air_h2l_open_blk(cblk, None, None, s0);
-            let kwr = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![k_op], s1);
-            let ktgr = xa_air_h2l_emit_fresh(
+            let brsy = xa_air_h2l_fresh_blk(tail(brc));
+            let brf = xa_air_h2l_fresh_blk(tail(brsy));
+            let brf2 = xa_air_h2l_fresh_blk(tail(brf));
+            let s0 = {
+                let __th_1 = tail(brf2);
+                let __th_2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(ier), eblk, None, head(brc), None, src), __th_1);
+                xa_air_h2l_open_blk(head(brc), None, None, __th_2)
+            };
+            let kwr = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![k_op], s0);
+            let ktg = xa_air_h2l_emit_fresh(
                 "i64",
                 "l.and",
                 vec![vec![sym("var"), head(kwr)], vec![sym("imm-i"), 7]],
@@ -2304,143 +3182,75 @@ pub fn xa_air_h2l_emit_map_get(m_op: Val, k_op: Val, known_sym: Val, dst: Val, s
             let isr = xa_air_h2l_emit_fresh(
                 "b1",
                 "l.eq",
-                vec![vec![sym("var"), head(ktgr)], vec![sym("imm-i"), 3]],
-                tail(ktgr)
+                vec![vec![sym("var"), head(ktg)], vec![sym("imm-i"), 3]],
+                tail(ktg)
             );
-            let s2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(isr), hblk, None, sblk_raw, None, src), tail(isr));
-            let s3 = xa_air_h2l_open_blk(sblk_raw, None, vec!["cold"], s2);
-            let rvr = xa_air_h2l_emit_fresh(
-                "val",
-                "call.rt",
-                vec![vec![sym("imm-sym"), "rt_b_map_get_raw"], m_op, k_op],
-                s3
+            let s1 = {
+                let __th_1 = tail(isr);
+                let __th_2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(isr), head(brsy), None, head(brf), None, src), __th_1);
+                xa_air_h2l_open_blk(head(brsy), None, None, __th_2)
+            };
+            let sh = xa_air_h2l_emit_fresh(
+                "i64",
+                "l.load",
+                vec![vec![sym("imm-type"), "i64"], k_op, vec![sym("imm-i"), 13]],
+                s1
             );
-            xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(rvr)], src), tail(rvr))
+            let s2 = {
+                let __th_1 = tail(sh);
+                let __th_2 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(hblk, vec![head(sh)], src), __th_1);
+                xa_air_h2l_open_blk(head(brf), None, None, __th_2)
+            };
+            let ifr = xa_air_h2l_emit_fresh("b1", "l.eq", vec![vec![sym("var"), head(ktg)], vec![sym("imm-i"), 0]], s2);
+            let s3 = {
+                let __th_1 = tail(ifr);
+                let __th_2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(ifr), head(brf2), None, sblk, None, src), __th_1);
+                xa_air_h2l_open_blk(head(brf2), None, None, __th_2)
+            };
+            let fh = xa_air_h2l_emit_fix_hash(k_op, s3);
+            xa_air_h2l_close_blk(xa_air_h2l_jump_term(hblk, vec![head(fh)], src), tail(fh))
         }
     };
-    let st2 = xa_air_h2l_open_blk(hblk, None, None, st1);
-    let hr = xa_air_h2l_emit_fresh(
-        "i64",
-        "l.load",
-        vec![vec![sym("imm-type"), "i64"], k_op, vec![sym("imm-i"), 13]],
-        st2
+    let st2 = xa_air_h2l_open_blk(
+        hblk,
+        (if al_truthy(&(known_sym)) { None } else { vec![vec![head(hvr), "i64", None]] }),
+        None,
+        st1
     );
-    let bmr = xa_air_h2l_emit_fresh(
-        "i64",
-        "l.load",
-        vec![vec![sym("imm-type"), "i64"], vec![sym("var"), root], vec![sym("imm-i"), 3]],
-        tail(hr)
-    );
-    let colr = xa_air_h2l_emit_fresh(
-        "i64",
-        "l.and",
-        vec![vec![sym("var"), head(bmr)], vec![sym("imm-i"), 4294967296]],
-        tail(bmr)
-    );
-    let ncr = xa_air_h2l_emit_fresh(
-        "b1",
-        "l.eq",
-        vec![vec![sym("var"), head(colr)], vec![sym("imm-i"), 0]],
-        tail(colr)
-    );
-    let st3 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(ncr), mblk, None, sblk_sym, None, src), tail(ncr));
-    let st4 = xa_air_h2l_open_blk(mblk, None, None, st3);
-    let idx5r = xa_air_h2l_emit_fresh("i64", "l.and", vec![vec![sym("var"), head(hr)], vec![sym("imm-i"), 31]], st4);
-    let bitr = xa_air_h2l_emit_fresh(
-        "i64",
-        "l.shl",
-        vec![vec![sym("imm-i"), 1], vec![sym("var"), head(idx5r)]],
-        tail(idx5r)
-    );
-    let presr = xa_air_h2l_emit_fresh(
-        "i64",
-        "l.and",
-        vec![vec![sym("var"), head(bmr)], vec![sym("var"), head(bitr)]],
-        tail(bitr)
-    );
-    let hasr = xa_air_h2l_emit_fresh(
-        "b1",
-        "l.ne",
-        vec![vec![sym("var"), head(presr)], vec![sym("imm-i"), 0]],
-        tail(presr)
-    );
-    let st5 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(hasr), slotblk, None, eblk, None, src), tail(hasr));
-    let st6 = xa_air_h2l_open_blk(slotblk, None, None, st5);
-    let maskr = xa_air_h2l_emit_fresh(
-        "i64",
-        "l.sub",
-        vec![vec![sym("var"), head(bitr)], vec![sym("imm-i"), 1]],
-        st6
-    );
-    let maskedr = xa_air_h2l_emit_fresh(
-        "i64",
-        "l.and",
-        vec![vec![sym("var"), head(bmr)], vec![sym("var"), head(maskr)]],
-        tail(maskr)
-    );
-    let slotr = xa_air_h2l_emit_fresh("i64", "l.popcnt", vec![vec![sym("var"), head(maskedr)]], tail(maskedr));
-    let entr = xa_air_h2l_emit_fresh(
-        "val",
-        "l.loadx",
-        vec![
-            vec![sym("imm-type"), "val"],
-            vec![sym("var"), root],
-            vec![sym("var"), head(slotr)],
-            vec![sym("imm-i"), 8],
-            vec![sym("imm-i"), 11]
-        ],
-        tail(slotr)
-    );
-    let ewr = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![vec![sym("var"), head(entr)]], tail(entr));
-    let etgr = xa_air_h2l_emit_fresh(
-        "i64",
-        "l.and",
-        vec![vec![sym("var"), head(ewr)], vec![sym("imm-i"), 7]],
-        tail(ewr)
-    );
-    let ispr = xa_air_h2l_emit_fresh(
-        "b1",
-        "l.eq",
-        vec![vec![sym("var"), head(etgr)], vec![sym("imm-i"), 1]],
-        tail(etgr)
-    );
-    let st7 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(ispr), pairblk, None, sblk_sym, None, src), tail(ispr));
-    let st8 = xa_air_h2l_open_blk(pairblk, None, None, st7);
+    let hr = if al_truthy(&(known_sym)) {
+        xa_air_h2l_emit_fresh(
+            "i64",
+            "l.load",
+            vec![vec![sym("imm-type"), "i64"], k_op, vec![sym("imm-i"), 13]],
+            st2
+        )
+    } else {
+        cons(head(hvr), st2)
+    };
+    let pr = xa_air_h2l_hamt_probe_slot(root, head(hr), eblk, subblk, sblk, src, tail(hr));
     let ekr = xa_air_h2l_emit_fresh(
         "val",
         "l.load",
-        vec![vec![sym("imm-type"), "val"], vec![sym("var"), head(entr)], vec![sym("imm-i"), 7]],
-        st8
+        vec![vec![sym("imm-type"), "val"], vec![sym("var"), head(pr)], vec![sym("imm-i"), 7]],
+        tail(pr)
     );
     let ekwr = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![vec![sym("var"), head(ekr)]], tail(ekr));
     let kwr2 = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![k_op], tail(ekwr));
-    let kmr = xa_air_h2l_emit_fresh(
-        "b1",
-        "l.eq",
-        vec![vec![sym("var"), head(ekwr)], vec![sym("var"), head(kwr2)]],
-        tail(kwr2)
-    );
-    let st9 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(kmr), valblk, None, eblk, None, src), tail(kmr));
-    let st10 = xa_air_h2l_open_blk(valblk, None, None, st9);
+    let st3 = xa_air_h2l_guard("l.eq", vec![vec![sym("var"), head(ekwr)], vec![sym("var"), head(kwr2)]], eblk, src, tail(kwr2));
     let vr = xa_air_h2l_emit_fresh(
         "val",
         "l.load",
-        vec![vec![sym("imm-type"), "val"], vec![sym("var"), head(entr)], vec![sym("imm-i"), 15]],
-        st10
+        vec![vec![sym("imm-type"), "val"], vec![sym("var"), head(pr)], vec![sym("imm-i"), 15]],
+        st3
     );
-    let st11 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(vr)], src), tail(vr));
-    let st12 = xa_air_h2l_open_blk(eblk, None, None, st11);
-    let nilr = xa_air_h2l_emit_fresh("val", "h.const", vec![vec![sym("imm-nil")]], st12);
-    let st13 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(nilr)], src), tail(nilr));
-    let st14 = xa_air_h2l_open_blk(sblk_sym, None, vec!["cold"], st13);
-    let svr = xa_air_h2l_emit_fresh(
-        "val",
-        "call.rt",
-        vec![vec![sym("imm-sym"), "rt_b_map_get_sym_raw"], m_op, k_op],
-        st14
-    );
-    let st15 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(svr)], src), tail(svr));
-    xa_air_h2l_open_blk(jblk, vec![vec![dst, "val", None]], None, st15)
+    let st4 = {
+        let __th_1 = tail(vr);
+        let __th_2 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(vr)], src), __th_1);
+        let __th_3 = xa_air_h2l_const_join(eblk, vec![sym("imm-nil")], jblk, src, __th_2);
+        let __th_4 = xa_air_h2l_sub_call_join(subblk, "rt_b_map_get_id_sub", k_op, head(hr), jblk, src, __th_3);
+        xa_air_h2l_call_join(sblk, (if al_truthy(&(known_sym)) { "rt_b_map_get_sym_raw" } else { "rt_b_map_get_raw" }), vec![m_op, k_op], known_sym, jblk, src, __th_4)
+    };
+    xa_air_h2l_open_blk(jblk, vec![vec![dst, "val", None]], None, st4)
 }
 
 /// Probe one HAMT level inline for symbol key `k-op` in the non-empty root node `root` (the `h.map.get` fast path): a
@@ -3805,44 +4615,114 @@ fn xa_air_h2l_lower_str_byte_op(orig_args: Val, args: Val, valtbl: Val, blocks: 
     xa_air_h2l_emit_str_byte(nth(0, args), nth(1, args), is_i64, ks, kfix1, ck, dst, st0)
 }
 
-/// Use the symbol-key lookup when the key can be a symbol; otherwise probe the raw map.
+/// Dispatch `h.map.get` to its specialized 1-level inline HAMT fast path (`-O2` non-compact: symbol, fixnum,
+/// short-string, or dynamic; `-O1`/`--wasm-compact`: symbol-only inline, delegating other keys to `rt_b_map_get_raw`).
 // local
 fn xa_air_h2l_lower_map_get_op(orig_args: Val, args: Val, valtbl: Val, blocks: Val, st0: Val, kmap: Val, dst: Val, has_a1: Val, ak1: Val) -> Val {
+    let a1 = (if al_truthy(&(has_a1)) { nth(1, args) } else { None });
+    let oa1 = (if (pairp(orig_args) && pairp(tail(orig_args))) { nth(1, orig_args) } else { None });
+    let o2_p = xa_air_h2l_st_o2_p(st0);
     let ksym = if (ak1 == "symbol") {
         true
     } else {
-        al_or(
-            if pairp(orig_args) {
-                if pairp(tail(orig_args)) {
+        if (ak1 == "sym") {
+            true
+        } else {
+            al_or(
+                if (!oa1.is_none()) {
                     al_or(
-                        xa_air_h2l_op_is_kind_p(nth(1, orig_args), kmap, "symbol"),
-                        || xa_air_h2l_op_is_kind_p(nth(1, orig_args), kmap, "sym")
+                        xa_air_h2l_op_is_kind_p(oa1, kmap, "symbol"),
+                        || xa_air_h2l_op_is_kind_p(oa1, kmap, "sym")
                     )
+                } else {
+                    None
+                },
+                || if al_truthy(&(has_a1)) {
+                    al_or(xa_air_h2l_op_is_kind_p(a1, kmap, "symbol"), || xa_air_h2l_op_is_kind_p(a1, kmap, "sym"))
+                } else {
+                    None
+                }
+            )
+        }
+    };
+    let kfix = if al_truthy(&(o2_p)) {
+        if (!al_truthy(&(ksym))) {
+            if al_truthy(&(has_a1)) {
+                if (ak1 == "fix") {
+                    true
+                } else {
+                    if (!(xa_air_h2l_const_fixnum(a1, valtbl, blocks)).is_none()) {
+                        true
+                    } else {
+                        xa_air_h2l_arg_fix_p(1, ak1, orig_args, args, kmap, valtbl, blocks)
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let kstr = if al_truthy(&(o2_p)) {
+        if (!al_truthy(&(ksym))) {
+            if (!al_truthy(&(kfix))) {
+                if al_truthy(&(has_a1)) {
+                    if (ak1 == "string") {
+                        true
+                    } else {
+                        if (ak1 == "str") {
+                            true
+                        } else {
+                            al_or(
+                                if (!oa1.is_none()) {
+                                    al_or(
+                                        xa_air_h2l_op_is_kind_p(oa1, kmap, "string"),
+                                        || xa_air_h2l_op_is_kind_p(oa1, kmap, "str")
+                                    )
+                                } else {
+                                    None
+                                },
+                                || al_or(xa_air_h2l_op_is_kind_p(a1, kmap, "string"), || xa_air_h2l_op_is_kind_p(a1, kmap, "str"))
+                            )
+                        }
+                    }
                 } else {
                     None
                 }
             } else {
                 None
-            },
-            || if al_truthy(&(has_a1)) {
-                al_or(
-                    xa_air_h2l_op_is_kind_p(nth(1, args), kmap, "symbol"),
-                    || xa_air_h2l_op_is_kind_p(nth(1, args), kmap, "sym")
-                )
-            } else {
-                None
             }
-        )
-    };
-    let may_sym = if (!al_truthy(&(has_a1))) {
-        true
+        } else {
+            None
+        }
     } else {
-        xa_air_h2l_op_may_be_kind_p(nth(1, args), kmap, valtbl, blocks, "symbol")
+        None
     };
-    if (al_truthy(&(ksym)) || al_truthy(&(may_sym))) {
-        xa_air_h2l_emit_map_get(nth(0, args), nth(1, args), ksym, dst, st0)
+    let may_id = if al_truthy(&(o2_p)) {
+        if (!al_truthy(&(has_a1))) {
+            true
+        } else {
+            al_or(
+                xa_air_h2l_op_may_be_kind_p(a1, kmap, valtbl, blocks, "symbol"),
+                || xa_air_h2l_op_may_be_kind_p(a1, kmap, valtbl, blocks, "fix")
+            )
+        }
     } else {
-        xa_air_h2l_emit_map_get_raw(nth(0, args), nth(1, args), dst, st0)
+        None
+    };
+    if al_truthy(&(ksym)) {
+        xa_air_h2l_emit_map_get(nth(0, args), a1, true, dst, st0)
+    } else if al_truthy(&(kfix)) {
+        xa_air_h2l_emit_map_get_fix(nth(0, args), a1, dst, st0)
+    } else if al_truthy(&(kstr)) {
+        xa_air_h2l_emit_map_get_str(nth(0, args), a1, dst, st0)
+    } else if al_truthy(&(may_id)) {
+        xa_air_h2l_emit_map_get(nth(0, args), a1, None, dst, st0)
+    } else {
+        xa_air_h2l_emit_map_get_raw(nth(0, args), a1, dst, st0)
     }
 }
 
@@ -4540,6 +5420,8 @@ fn xa_air_h2l_lower_rt_access(ins: Val, dsts: Val, orig_args: Val, args: Val, fa
         )
     } else if al_truthy(&(xa_air_h2l_word_p(cname, args, orig_args, ak1, kmap, valtbl, dst))) {
         xa_air_h2l_word_emit(cname, args, orig_args, ak1, ak2, kmap, valtbl, blocks, dst, st0)
+    } else if al_truthy(&(xa_word_u64_call_p(cname, args, dst, valtbl))) {
+        xa_word_u64_emit(cname, args, orig_args, kmap, valtbl, blocks, dst, st0)
     } else if ((cname == "rt_b_bytes_skip_ws") &&
         (xa_list_len(args) == 3) &&
         al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) &&
