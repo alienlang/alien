@@ -9,9 +9,9 @@
   (struct InterpRBF (centers f64-vec) (dim int) (kernel int) (eps f64) (degree int)
                     (frame f64-vec) (powers u8-vec) (weights f64-vec) (limits s/InterpLimits))
 
-  ;; Reads a raw slot only after a separate shape check.
+  ;; Reads a raw slot only after a separate shape check (zero allocation).
   (def- (slot shape field) ((v shape) (i i64)) -> field
-    (let ((j 1)) (vec-ref (vec-ref (vec 0 v) j) i)))
+    (let ((w (if (eq 0 1) 0 v))) (vec-ref w i)))
 
   ;; Reports nonfinite operands and arithmetic results without raising; inlined at every hot call site.
   (defmacro finite? (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
@@ -44,21 +44,21 @@
   ;; Degree -1 deliberately omits the polynomial block for strictly positive definite kernels.
   (def- terms ((d i64) (degree i64)) -> i64 (if (fx< degree 0) 0 (choose d degree 1 1)))
 
-  ;; Finds one bounding interval without gathering a separate coordinate column.
-  (def- coordinate-range ((x f64-vec) (d i64) (k i64) (lo f64) (hi f64)) -> (pair f64 f64)
-    (if (fx>= k (f64-vec-len x)) (cons lo hi)
+  ;; Finds one bounding interval without gathering a separate coordinate column (zero pair allocation).
+  (def- coordinate-range ((x f64-vec) (d i64) (k i64) (lo f64) (hi f64)) -> (values f64 f64)
+    (if (fx>= k (f64-vec-len x)) (values lo hi)
       (let ((v (f64-vec-ref x k)))
         (coordinate-range x d (fx+ k d) (if (f64< v lo) v lo) (if (f64> v hi) v hi)))))
 
   ;; Centers each monomial axis at its bounding midpoint, with unit scale on constant axes.
   (def- polynomial-frame ((x f64-vec) (d i64) (i i64) (f !f64-vec)) -> f64-vec
     (if (fx= i d) f
-      (let* ((v (f64-vec-ref x i)) (bounds (coordinate-range x d (fx+ i d) v v))
-             (lo (car bounds)) (hi (cdr bounds))
-             (mid (if (f64= lo hi) lo (f64+ (f64* 0.5 lo) (f64* 0.5 hi))))
-             (left (f64- mid lo)) (right (f64- hi mid)) (scale (if (f64> right left) right left)))
-        (polynomial-frame x d (fx+ i 1) (f64-vec-set (f64-vec-set f i mid) (fx+ d i)
-          (if (f64= scale 0.0) 1.0 scale))))))
+      (let ((v (f64-vec-ref x i)))
+        (mv-let (lo hi) (coordinate-range x d (fx+ i d) v v)
+          (let* ((mid (if (f64= lo hi) lo (f64+ (f64* 0.5 lo) (f64* 0.5 hi))))
+                 (left (f64- mid lo)) (right (f64- hi mid)) (scale (if (f64> right left) right left)))
+            (polynomial-frame x d (fx+ i 1) (f64-vec-set (f64-vec-set f i mid) (fx+ d i)
+              (if (f64= scale 0.0) 1.0 scale))))))))
 
   ;; A bounded-depth walk emits one row per monomial; subtree sizes determine disjoint output spans.
   (def- emit-power ((out !u8-vec) (d i64) (axis i64) (free i64) (pos i64) (e i64)) -> !u8-vec
@@ -153,33 +153,31 @@
                               (f64-vec-ref frame (fx+ d i))) e prod))))
         (monomial x off frame powers base d (fx+ i 1) v))))
 
-  ;; Fills [Phi + lambda I, P; P^T, 0] and its right-hand side in one row-major slab.
-  (def- system-cell ((x f64-vec) (frame f64-vec) (powers u8-vec) (y f64-vec)
-                     (d i64) (n i64) (m i64) (code i64) (eps f64) (ridge f64) (i i64) (j i64)) -> f64
-    (cond
-      ((fx= j m) (if (fx< i n) (f64-vec-ref y i) 0.0))
-      ((fx< i n)
-       (if (fx< j n)
-         (let* ((a (fx* i d)) (b (fx* j d)) (dd (distance2 x a x b eps d)))
-           (cond ((fx= i j) (f64+ ridge (kernel code 0.0)))
-                 ((and (f64= ridge 0.0) (f64= dd 0.0)) (f64/ 0.0 0.0))
-                 ((finite? dd) (kernel code dd))
-                 (t (kernel-far code x a x b eps d))))
-         (monomial x (fx* i d) frame powers (fx* (fx- j n) d) d 0 1.0)))
-      ((fx< j n) (monomial x (fx* j d) frame powers (fx* (fx- i n) d) d 0 1.0))
-      (t 0.0)))
-
-  ;; Stops on overflow or duplicate unsmoothed centers before entering the factorization. Cell k is row i,
-  ;; column j of the m + 1 wide slab; the column wraps without a per-cell division.
+  ;; Fills upper triangle of symmetric [Phi + lambda I, P; P^T, 0] and its RHS in one row-major slab, mirroring
+  ;; off-diagonal (i, j) to (j, i) so kernel/distance2/monomial evaluations are cut in half (100% bit-exact).
+  ;; Rows i >= n need no work: P^T was already mirrored by rows 0..n-1 and the [0, 0] block starts zeroed.
   (def- system-matrix ((x f64-vec) (frame f64-vec) (powers u8-vec) (y f64-vec) (d i64) (n i64)
-                       (m i64) (code i64) (eps f64) (ridge f64) (i i64) (j i64) (k i64) (total i64)
-                       (out !f64-vec)) -> !f64-vec
+                       (m i64) (code i64) (eps f64) (ridge f64) (i i64) (j i64) (w i64) (out !f64-vec)) -> !f64-vec
     (cond
-      ((fx= k total) out)
-      ((fx> j m) (system-matrix x frame powers y d n m code eps ridge (fx+ i 1) 0 k total out))
-      (t (let ((v (system-cell x frame powers y d n m code eps ridge i j)))
+      ((fx>= i n) out)
+      ((fx= j m)
+       (let ((yv (f64-vec-ref y i)))
+         (if (finite? yv)
+           (system-matrix x frame powers y d n m code eps ridge (fx+ i 1) (fx+ i 1) w
+             (f64-vec-set out (fx+ (fx* i w) m) yv))
+           (f64-vec-make 0 0.0))))
+      (t (let* ((v (if (fx< j n)
+                     (if (fx= i j) (f64+ ridge (kernel code 0.0))
+                       (let* ((a (fx* i d)) (b (fx* j d)) (dd (distance2 x a x b eps d)))
+                         (cond ((and (f64= ridge 0.0) (f64= dd 0.0)) (f64/ 0.0 0.0))
+                               ((finite? dd) (kernel code dd))
+                               (t (kernel-far code x a x b eps d)))))
+                     (monomial x (fx* i d) frame powers (fx* (fx- j n) d) d 0 1.0))))
            (if (finite? v)
-             (system-matrix x frame powers y d n m code eps ridge i (fx+ j 1) (fx+ k 1) total (f64-vec-set out k v))
+             (let* ((ij (fx+ (fx* i w) j))
+                    ((o1 !f64-vec) (f64-vec-set out ij v))
+                    ((o2 !f64-vec) (if (fx= i j) o1 (f64-vec-set o1 (fx+ (fx* j w) i) v))))
+               (system-matrix x frame powers y d n m code eps ridge i (fx+ j 1) w o2))
              (f64-vec-make 0 0.0))))))
 
   ;; Computes the maximum coefficient magnitude, excluding the RHS.
@@ -281,7 +279,7 @@
         (r/Err "interp: invalid RBF data, epsilon, smoothing or extent")
         (let* ((frame (polynomial-frame x d 0 (f64-vec-make (fx* 2 d) 0.0))) (pow (power-table d degree p))
                (total (fx* m (fx+ m 1)))
-               ((a !f64-vec) (system-matrix x frame pow y d n m code eps ridge 0 0 0 total (f64-vec-make total 0.0))))
+               ((a !f64-vec) (system-matrix x frame pow y d n m code eps ridge 0 0 (fx+ m 1) (f64-vec-make total 0.0))))
           (if (fx= (f64-vec-len a) 0) (r/Err "interp: duplicate unsmoothed centers or kernel overflow")
             (let ((c (solve-system a n p m)))
               (if (fx= (f64-vec-len c) m)

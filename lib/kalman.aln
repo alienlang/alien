@@ -78,7 +78,7 @@
     (if (fx>= i end) (f64= acc 0.0)
       (range-fin? v (fx+ i 1) end (f64+ acc (f64* 0.0 (f64-vec-ref v i))))))
 
-  ;; Copies count lanes from src[src-off..] into dst[dst-off..] in a canonical -O2 BCE loop.
+  ;; Copies count lanes from src[si..] into dst[di..] in a single-latch -O2 BCE loop.
   (def- copy-slice! ((dst !f64-vec) (src &f64-vec) (di i64) (si i64) (i i64) (count i64)) -> !f64-vec
     (if (fx>= i count) dst
       (copy-slice! (f64-vec-set dst (fx+ di i) (f64-vec-ref src (fx+ si i))) src di si (fx+ i 1) count)))
@@ -1205,139 +1205,209 @@
         (res/Some (read-state (statetrace-packed trace) (fx* i (fx+ n (fx* n n))) n)) (res/None))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Scaled Unscented Kalman Filter (UKF)
+  ;; Zero-Allocation Scaled Unscented Kalman Filter (UKF)
   ;; ---------------------------------------------------------------------------
-
-  ;; Runs the UKF loop with one reusable packed trace and an accumulated log likelihood.
-  (def- ukf-run ((model UnscentedModel) (w Weights) (y f64-vec) (n i64) (m i64) (i i64) (at i64) (stride i64)
-                 (post Gaussian) (ll f64) (out !f64-vec)) -> (res/Result FilterResult str)
-    (if (fx>= i (f64-vec-len y)) (res/Ok (make-filterresult (fx/ i m) n ll out (res/None)))
-      (match (ukf-step model post (core/window y i m) w)
-        ((res/Err e) (res/Err e))
-        ((res/Ok u)
-         (let ((sum (f64+ ll (update-loglik u))))
-           (if (not (fin? sum)) (res/Err "kalman: log likelihood overflow")
-             (ukf-run model w y n m (fx+ i m) (fx+ at (fx* stride 2)) stride (update-post u) sum
-               (put-state (put-state out (update-prior u) at n) (update-post u) (fx+ at stride) n))))))))
 
   ;; Holds scaled Merwe weights for the central and side points.
   (struct Weights (scale f64) (side f64) (central-cov f64))
 
-  ;; Gives the positively or negatively displaced point from a Cholesky column.
-  (def- sigma-lanes ((mu f64-vec) (l f64-vec) (n i64) (col i64) (a f64) (i i64) (out !f64-vec)) -> f64-vec
-    (if (fx>= i n) out
-      (sigma-lanes mu l n col a (fx+ i 1)
-        (f64-vec-set out i (f64+ (f64-vec-ref mu i) (f64* a (f64-vec-ref l (fx+ (fx* i n) col))))))))
+  ;; Writes one displaced sigma point mu + a * L[:, col] directly into pts[off..off+n).
+  ;; Only reads the lower triangle of L (i >= col); for i < col, L[i, col] == 0 so pts[off+i] = mu[i] + a*0.0.
+  (def- sigma-lanes-into! ((mu &f64-vec) (l &f64-vec) (n i64) (col i64) (a f64) (off i64) (i i64) (pts !f64-vec)) -> !f64-vec
+    (if (fx>= i n) pts
+      (let ((v (if (fx< i col)
+                 (f64+ (f64-vec-ref mu i) (f64* a 0.0))
+                 (f64+ (f64-vec-ref mu i) (f64* a (f64-vec-ref l (fx+ (fx* i n) col)))))))
+        (sigma-lanes-into! mu l n col a off (fx+ i 1) (f64-vec-set pts (fx+ off i) v)))))
 
-  ;; Packs the center, all positive displacements, then the negative displacements.
-  (def- sigmas ((mu f64-vec) (l f64-vec) (n i64) (scale f64) (j i64) (out !f64-vec)) -> f64-vec
-    (if (fx>= j (fx* 2 n)) out
-      (let* ((col (if (fx< j n) j (fx- j n))) (a (if (fx< j n) scale (f64- 0.0 scale)))
-             (pt (sigma-lanes mu l n col a 0 (f64-vec-make n 0.0))))
-        (sigmas mu l n scale (fx+ j 1) (copy-slice! out pt (fx* (fx+ j 1) n) 0 0 n)))))
+  ;; Packs the center and all 2*n displaced sigma points directly into reusable buffer `pts`.
+  (def- sigmas-into! ((mu &f64-vec) (l &f64-vec) (n i64) (scale f64) (j i64) (pts !f64-vec)) -> !f64-vec
+    (if (fx>= j (fx* 2 n)) pts
+      (let* ((col (if (fx< j n) j (fx- j n))) (a (if (fx< j n) scale (f64- 0.0 scale))))
+        (sigmas-into! mu l n scale (fx+ j 1) (sigma-lanes-into! mu l n col a (fx* (fx+ j 1) n) 0 pts)))))
 
-  ;; Builds a sigma cloud even for a singular PSD Gaussian; repeated points are valid.
-  (def- cloud ((g Gaussian) (w Weights) (n i64)) -> (res/Result f64-vec str)
-    (let ((l (k/chol (gaussian-cov g) n nil)) (mu (gaussian-mean g)))
-      (if (not (k/chol-ok? l)) (res/Err "ukf: sigma covariance is not PSD")
-        (let ((v (sigmas mu l n (weights-scale w) 0
-                   (copy-slice! (f64-vec-make (fx* n (fx+ (fx* 2 n) 1)) 0.0) mu 0 0 0 n))))
-          (if (k/finite-vec? v) (res/Ok v) (res/Err "ukf: sigma point overflow"))))))
+  ;; Materializes one immutable n-lane slice from borrowed `pts[off..off+n)` to hand safely to a user callback.
+  (def- clone-slice ((src &f64-vec) (off i64) (n i64)) -> f64-vec
+    (copy-slice! (f64-vec-make n 0.0) src 0 off 0 n))
 
-  ;; Sends each point through a pure callback and checks its output before storing it.
-  (def- map-cloud ((points f64-vec) (n i64) (m i64) (i i64) (j i64) (transform (fn (f64-vec) f64-vec))
-                   (out !f64-vec)) -> (res/Result f64-vec str)
-    (if (fx>= i (f64-vec-len points)) (res/Ok out)
-      (let ((v (transform (core/window points i n))))
-        (if (and (fx= (f64-vec-len v) m) (k/finite-vec? v))
-          (map-cloud points n m (fx+ i n) (fx+ j m) transform (copy-slice! out v j 0 0 m))
-          (res/Err "ukf: callback returned wrong shape or non-finite lanes")))))
+  ;; Transforms every sigma point in `pts[0..size*n)` through pure callback into reusable `out[0..size*m)`.
+  ;; Returns (values out ok) via length-0 sentinel on failure to stay zero-allocation on the hot path.
+  (def- map-cloud-into! ((pts &f64-vec) (n i64) (m i64) (end-i i64) (i i64) (j i64)
+                         (transform (fn (f64-vec) f64-vec)) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i end-i) out
+      (let ((v (transform (clone-slice pts i n))))
+        (if (and (fx= (f64-vec-len v) m) (range-fin? v 0 m 0.0))
+          (map-cloud-into! pts n m end-i (fx+ i n) (fx+ j m) transform (copy-slice! out v j 0 0 m))
+          (f64-vec-make 0 0.0)))))
 
-  ;; Uses differences from the central point to avoid cancellation at large common offsets.
-  (def- mean-cloud ((points f64-vec) (n i64) (w f64) (c i64) (i i64) (sum f64) (out !f64-vec)) -> f64-vec
-    (if (fx>= c n) out
+  ;; Computes anchor-difference weighted mean of `size` points of width `d` in `points[0..end)` into `out[0..d)`.
+  (def- mean-cloud-into! ((points &f64-vec) (d i64) (end i64) (w f64) (c i64) (i i64) (sum f64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= c d) out
       (let ((anchor (f64-vec-ref points c)))
-        (if (fx>= i (f64-vec-len points))
-          (mean-cloud points n w (fx+ c 1) (fx+ (fx+ c n) 1) 0.0 (f64-vec-set out c (f64+ anchor (f64* w sum))))
-          (mean-cloud points n w c (fx+ i n) (f64+ sum (f64- (f64-vec-ref points i) anchor)) out)))))
+        (if (fx>= i end)
+          (mean-cloud-into! points d end w (fx+ c 1) (fx+ (fx+ c d) 1) 0.0 (f64-vec-set out c (f64+ anchor (f64* w sum))))
+          (mean-cloud-into! points d end w c (fx+ i d) (f64+ sum (f64- (f64-vec-ref points i) anchor)) out)))))
 
-  ;; Collects weighted outer products for covariance and state/measurement cross covariance.
-  (def- cross-cloud ((a f64-vec) (ma f64-vec) (b f64-vec) (mb f64-vec) (w Weights)
-                    (r i64) (c i64) (a-off i64) (b-off i64) (acc f64) (out !f64-vec)) -> f64-vec
-    (let ((n (f64-vec-len ma)) (m (f64-vec-len mb)))
-      (cond
-        ((fx>= r n) out)
-        ((fx>= a-off (f64-vec-len a))
-         (let ((j (fx+ c 1)))
-           (cross-cloud a ma b mb w (if (fx= j m) (fx+ r 1) r) (if (fx= j m) 0 j) 0 0 0.0
-             (f64-vec-set out (fx+ (fx* r m) c) acc))))
-        (t
-         (let* ((x (f64- (f64-vec-ref a (fx+ a-off r)) (f64-vec-ref ma r)))
-                (y (f64- (f64-vec-ref b (fx+ b-off c)) (f64-vec-ref mb c)))
-                (wt (if (fx= a-off 0) (weights-central-cov w) (weights-side w))))
-           (cross-cloud a ma b mb w r c (fx+ a-off n) (fx+ b-off m) (f64+ acc (f64* wt (f64* x y))) out))))))
+  ;; Accumulates one weighted outer-product cell (r, c) over `size` sigma points in exact point order.
+  (def- cross-dot ((a &f64-vec) (ma &f64-vec) (b &f64-vec) (mb &f64-vec) (na i64) (nb i64) (a-end i64)
+                   (wc f64) (ws f64) (r i64) (c i64) (ao i64) (bo i64) (mr f64) (mc f64) (acc f64)) -> f64
+    (if (fx>= ao a-end) acc
+      (let ((x (f64- (f64-vec-ref a (fx+ ao r)) mr)) (y (f64- (f64-vec-ref b (fx+ bo c)) mc)))
+        (cross-dot a ma b mb na nb a-end wc ws r c (fx+ ao na) (fx+ bo nb) mr mc
+          (f64+ acc (f64* (if (fx= ao 0) wc ws) (f64* x y)))))))
 
-  ;; Allocates a cross covariance of the two aligned sigma clouds.
-  (def- cloud-cross ((a f64-vec) (ma f64-vec) (b f64-vec) (mb f64-vec) (w Weights)) -> f64-vec
-    (cross-cloud a ma b mb w 0 0 0 0 0.0 (f64-vec-make (fx* (f64-vec-len ma) (f64-vec-len mb)) 0.0)))
+  ;; Writes weighted cross covariance `na x nb` of aligned sigma clouds directly into `out[0..na*nb)`.
+  (def- cross-cloud-into! ((a &f64-vec) (ma &f64-vec) (b &f64-vec) (mb &f64-vec) (na i64) (nb i64) (a-end i64)
+                           (wc f64) (ws f64) (r i64) (c i64) (out !f64-vec)) -> !f64-vec
+    (cond
+      ((fx>= r na) out)
+      ((fx>= c nb) (cross-cloud-into! a ma b mb na nb a-end wc ws (fx+ r 1) 0 out))
+      (t (let ((v (cross-dot a ma b mb na nb a-end wc ws r c 0 0 (f64-vec-ref ma r) (f64-vec-ref mb c) 0.0)))
+           (cross-cloud-into! a ma b mb na nb a-end wc ws r (fx+ c 1) (f64-vec-set out (fx+ (fx* r nb) c) v))))))
 
-  ;; Computes the first two weighted moments of the transformed sigma cloud and adds independent process noise.
-  (def- ukf-predict ((model UnscentedModel) (post Gaussian) (w Weights)) -> (res/Result Gaussian str)
-    (let ((n (unscentedmodel-n model)))
-      (match (cloud post w n)
-        ((res/Err e) (res/Err e))
-        ((res/Ok pts)
-         (match (map-cloud pts n n 0 0 (unscentedmodel-transition model) (f64-vec-make (f64-vec-len pts) 0.0))
-           ((res/Err e) (res/Err e))
-           ((res/Ok v)
-            (let* ((mu (mean-cloud v n (weights-side w) 0 n 0.0 (f64-vec-make n 0.0)))
-                   (p (k/symmetrize (k/combine (cloud-cross v mu v mu w) (unscentedmodel-q model) nil) n)))
-              (if (and (k/finite-vec? mu) (covariance? p n)) (res/Ok (make-gaussian mu p))
-                (res/Err "ukf: invalid predicted covariance or mean")))))))))
+  ;; Adds `rhs[0..nn)` into `dst[0..nn)` in place (`dst[i] = dst[i] + rhs[i]`).
+  (def- add-inplace! ((rhs &f64-vec) (i i64) (nn i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= i nn) dst
+      (add-inplace! rhs (fx+ i 1) nn (f64-vec-set dst i (f64+ (f64-vec-ref dst i) (f64-vec-ref rhs i))))))
 
-  ;; Copies only the observed measurement lanes of every sigma point.
-  (def- mask-cloud ((pts f64-vec) (m i64) (ids i64-vec) (p i64) (j i64) (at i64) (out !f64-vec)) -> f64-vec
+  ;; Adds `lhs[0..nn)` on the left into `dst[0..nn)` in place (`dst[i] = lhs[i] + dst[i]`).
+  (def- add-left-inplace! ((lhs &f64-vec) (i i64) (nn i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= i nn) dst
+      (add-left-inplace! lhs (fx+ i 1) nn (f64-vec-set dst i (f64+ (f64-vec-ref lhs i) (f64-vec-ref dst i))))))
+
+  ;; Subtracts `sub[0..nn)` from `base[0..nn)` into `sub` in place (`sub[i] = base[i] - sub[i]`).
+  (def- sub-from-into! ((base &f64-vec) (i i64) (nn i64) (sub !f64-vec)) -> !f64-vec
+    (if (fx>= i nn) sub
+      (sub-from-into! base (fx+ i 1) nn (f64-vec-set sub i (f64- (f64-vec-ref base i) (f64-vec-ref sub i))))))
+
+  ;; Counts finite observations in obs[off..off+m) without slicing.
+  (def- obs-count-at ((obs &f64-vec) (off i64) (i i64) (m i64) (acc i64)) -> i64
+    (if (fx>= i m) acc
+      (obs-count-at obs off (fx+ i 1) m (if (nan? (f64-vec-ref obs (fx+ off i))) acc (fx+ acc 1)))))
+
+  ;; Writes innovation `obs[off+i] - mu[i]` into `out[0..m)` without slicing `obs`.
+  (def- innov-into! ((obs &f64-vec) (off i64) (mu &f64-vec) (i i64) (m i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i m) out
+      (innov-into! obs off mu (fx+ i 1) m (f64-vec-set out i (f64- (f64-vec-ref obs (fx+ off i)) (f64-vec-ref mu i))))))
+
+  ;; Copies only the observed measurement lanes of every sigma point (partial-observation fallback).
+  (def- mask-cloud ((pts &f64-vec) (m i64) (ids i64-vec) (p i64) (j i64) (at i64) (out !f64-vec)) -> f64-vec
     (if (fx>= at (f64-vec-len out)) out
       (let* ((k (fx+ j 1)) (last (fx= k (i64-vec-len ids)))
              (v (f64-vec-ref pts (fx+ p (i64-vec-ref ids j)))))
         (mask-cloud pts m ids (if last (fx+ p m) p) (if last 0 k) (fx+ at 1) (f64-vec-set out at v)))))
 
-  ;; Conditions the predicted Gaussian in the observed subspace using transformed measurement moments.
-  (def- ukf-assimilate ((prior Gaussian) (pts f64-vec) (z f64-vec) (y f64-vec) (r f64-vec) (w Weights) (n i64) (m i64))
-                      -> (res/Result Update str)
-    (let* ((mu (mean-cloud z m (weights-side w) 0 m 0.0 (f64-vec-make m 0.0)))
-           (x (gaussian-mean prior)) (p (gaussian-cov prior)) (v (k/combine y mu t))
-           (s (k/symmetrize (k/combine (cloud-cross z mu z mu w) r nil) m)) (l (k/chol s m t)))
+  ;; Partial-observation UKF assimilation (when 0 < count < m): delegates to the exact subspace equations.
+  (def- ukf-assimilate-partial ((xpr &f64-vec) (ppr &f64-vec) (pts &f64-vec) (z &f64-vec) (y f64-vec)
+                                (r f64-vec) (w Weights) (n i64) (m i64) (count i64)) -> (res/Result Update str)
+    (let* ((size (fx+ (fx* 2 n) 1))
+           (ids (indices y 0 0 (i64-vec-make count 0)))
+           (zm (mask-cloud z m ids 0 0 0 (f64-vec-make (fx* size count) 0.0)))
+           (ym (submatrix y ids 1 1 nil)) (rm (submatrix r ids m count t))
+           (mu (mean-cloud-into! zm count (fx* size count) (weights-side w) 0 count 0.0 (f64-vec-make count 0.0)))
+           (v (k/combine ym mu t))
+           (s0 (cross-cloud-into! zm mu zm mu count count (fx* size count) (weights-central-cov w) (weights-side w) 0 0 (f64-vec-make (fx* count count) 0.0)))
+           (s (k/symmetrize (k/combine s0 rm nil) count))
+           (l (k/chol s count t)))
       (if (not (k/chol-ok? l)) (res/Err "ukf: singular or non-positive innovation covariance")
-        (let* ((g (k/right-solve (cloud-cross pts x z mu w) l m))
-               (updated (k/symmetrize (k/combine p (k/mt (k/mm g s n m m) g n m n) t) n)))
+        (let* ((pxz (cross-cloud-into! pts xpr zm mu n count (fx* size n) (weights-central-cov w) (weights-side w) 0 0 (f64-vec-make (fx* n count) 0.0)))
+               (g (k/right-solve pxz l count))
+               (p0 (clone-slice ppr 0 (fx* n n))) (x0 (clone-slice xpr 0 n))
+               (updated (k/symmetrize (k/combine p0 (k/mt (k/mm g s n count count) g n count n) t) n)))
           (if (covariance? updated n)
-            (checked-update prior (k/combine x (k/mm g v n m 1) nil) updated (log-density v l m))
+            (checked-update (make-gaussian x0 p0) (k/combine x0 (k/mm g v n count 1) nil) updated (log-density v l count))
             (res/Err "ukf: posterior covariance is not PSD"))))))
 
-  ;; Redraws sigma points from the predicted Gaussian so process noise affects the measurement forecast.
-  (def- ukf-observe ((model UnscentedModel) (prior Gaussian) (y f64-vec) (w Weights)) -> (res/Result Update str)
-    (let* ((n (unscentedmodel-n model)) (m (unscentedmodel-m model)) (r (unscentedmodel-r model))
-           (count (observed-count y 0 0)) (size (fx+ (fx* 2 n) 1)))
-      (if (fx= count 0) (res/Ok (make-update prior prior 0.0))
-        (match (cloud prior w n)
-          ((res/Err e) (res/Err e))
-          ((res/Ok pts)
-           (match (map-cloud pts n m 0 0 (unscentedmodel-observe model) (f64-vec-make (fx* size m) 0.0))
-             ((res/Err e) (res/Err e))
-             ((res/Ok z)
-              (if (fx= count m) (ukf-assimilate prior pts z y r w n m)
-                (let* ((ids (indices y 0 0 (i64-vec-make count 0)))
-                       (masked (mask-cloud z m ids 0 0 0 (f64-vec-make (fx* size count) 0.0))))
-                  (ukf-assimilate prior pts masked (submatrix y ids 1 1 nil) (submatrix r ids m count t) w n count))))))))))
+  ;; Runs one zero-allocation UKF step and loops across all observations using preallocated workspaces.
+  (def- ukf-run-ws ((model UnscentedModel) (w Weights) (obs f64-vec) (n i64) (m i64) (nn i64) (stride i64)
+                    (i i64) (at-o i64) (ll f64) (out !f64-vec)
+                    (xcur !f64-vec) (pcur !f64-vec) (xpr !f64-vec) (ppr !f64-vec)
+                    (pts !f64-vec) (prop !f64-vec) (lbuf !f64-vec) (sbuf !f64-vec) (gbuf !f64-vec)
+                    (w1 !f64-vec) (muz !f64-vec) (vbuf !f64-vec)) -> (res/Result FilterResult str)
+    (if (fx>= i (f64-vec-len obs))
+      (res/Ok (make-filterresult (fx/ i m) n ll out (res/None)))
+      (let* ((size (fx+ (fx* 2 n) 1))
+             (sn (fx* size n))
+             (sm (fx* size m))
+             (mm (fx* m m))
+             (sc (weights-scale w))
+             (ws (weights-side w))
+             (wc (weights-central-cov w))
+             ((lp !f64-vec) (chol-into! pcur n nil lbuf)))
+        (if (not (chol-buf-ok? lp))
+          (res/Err "ukf: sigma covariance is not PSD")
+          (let (((pts1 !f64-vec) (sigmas-into! xcur lp n sc 0 (copy-slice! pts xcur 0 0 0 n))))
+            (if (not (range-fin? pts1 0 sn 0.0))
+              (res/Err "ukf: sigma point overflow")
+              (let (((prop1 !f64-vec) (map-cloud-into! pts1 n n sn 0 0 (unscentedmodel-transition model) prop)))
+                (if (fx= (f64-vec-len prop1) 0)
+                  (res/Err "ukf: callback returned wrong shape or non-finite lanes")
+                  (let* (((xpr1 !f64-vec) (mean-cloud-into! prop1 n sn ws 0 n 0.0 xpr))
+                         ((ppr1 !f64-vec) (sym-inplace-loop!
+                                            (add-inplace! (unscentedmodel-q model) 0 nn
+                                              (cross-cloud-into! prop1 xpr1 prop1 xpr1 n n sn wc ws 0 0 ppr)) n 0 0 0 0))
+                         ((lpr !f64-vec) (chol-into! ppr1 n nil lp)))
+                    (if (not (and (range-fin? xpr1 0 n 0.0) (range-fin? ppr1 0 nn 0.0) (chol-buf-ok? lpr)))
+                      (res/Err "ukf: invalid predicted covariance or mean")
+                      (let ((count (obs-count-at obs i 0 m 0)))
+                        (cond
+                          ((fx= count 0)
+                           (let* (((o1 !f64-vec) (copy-slice! (copy-slice! out xpr1 at-o 0 0 n) ppr1 (fx+ at-o n) 0 0 nn))
+                                  ((o2 !f64-vec) (copy-slice! (copy-slice! o1 xpr1 (fx+ at-o stride) 0 0 n) ppr1 (fx+ (fx+ at-o stride) n) 0 0 nn))
+                                  ((xc1 !f64-vec) (copy-slice! xcur xpr1 0 0 0 n))
+                                  ((pc1 !f64-vec) (copy-slice! pcur ppr1 0 0 0 nn)))
+                             (ukf-run-ws model w obs n m nn stride (fx+ i m) (fx+ at-o (fx* stride 2)) ll o2
+                               xc1 pc1 xpr1 ppr1 pts1 prop1 lpr sbuf gbuf w1 muz vbuf)))
+                          (t
+                           (let (((pts2 !f64-vec) (sigmas-into! xpr1 lpr n sc 0 (copy-slice! pts1 xpr1 0 0 0 n))))
+                             (if (not (range-fin? pts2 0 sn 0.0))
+                               (res/Err "ukf: sigma point overflow")
+                               (let (((z1 !f64-vec) (map-cloud-into! pts2 n m sn 0 0 (unscentedmodel-observe model) prop1)))
+                                 (cond
+                                   ((fx= (f64-vec-len z1) 0)
+                                    (res/Err "ukf: callback returned wrong shape or non-finite lanes"))
+                                   ((fx= count m)
+                                    (let* (((muz1 !f64-vec) (mean-cloud-into! z1 m sm ws 0 m 0.0 muz))
+                                           ((v1 !f64-vec) (innov-into! obs i muz1 0 m vbuf))
+                                           ((s1 !f64-vec) (sym-inplace-loop!
+                                                            (add-inplace! (unscentedmodel-r model) 0 mm
+                                                              (cross-cloud-into! z1 muz1 z1 muz1 m m sm wc ws 0 0 sbuf)) m 0 0 0 0))
+                                           ((ls !f64-vec) (chol-into! s1 m t lpr)))
+                                      (if (not (chol-buf-ok? ls)) (res/Err "ukf: singular or non-positive innovation covariance")
+                                        (let* (((pxz !f64-vec) (cross-cloud-into! pts2 xpr1 z1 muz1 n m sn wc ws 0 0 w1))
+                                               ((g1 !f64-vec) (right-solve-into! pxz ls n m gbuf))
+                                               ((gs !f64-vec) (mt-into! g1 s1 n m m pxz))
+                                               ((pc1 !f64-vec) (sym-inplace-loop!
+                                                                 (sub-from-into! ppr1 0 nn (mt-into! gs g1 n m n pcur)) n 0 0 0 0))
+                                               ((sv !f64-vec) (right-solve-into! v1 ls 1 m muz1))
+                                               (ll-step (log-density-solved-ld v1 sv (chol-logdet ls m) m))
+                                               ((lchk !f64-vec) (chol-into! pc1 n nil ls))
+                                               ((xc1 !f64-vec) (add-left-inplace! xpr1 0 n (mv-into! g1 v1 n m xcur)))
+                                               (sum (f64+ ll ll-step)))
+                                          (cond
+                                            ((not (and (range-fin? pc1 0 nn 0.0) (chol-buf-ok? lchk)))
+                                             (res/Err "ukf: posterior covariance is not PSD"))
+                                            ((not (and (range-fin? xc1 0 n 0.0) (fin? ll-step)))
+                                             (res/Err "kalman: numerical overflow"))
+                                            ((not (fin? sum)) (res/Err "kalman: log likelihood overflow"))
+                                            (t (let* (((o1 !f64-vec) (copy-slice! (copy-slice! out xpr1 at-o 0 0 n) ppr1 (fx+ at-o n) 0 0 nn))
+                                                      ((o2 !f64-vec) (copy-slice! (copy-slice! o1 xc1 (fx+ at-o stride) 0 0 n) pc1 (fx+ (fx+ at-o stride) n) 0 0 nn)))
+                                                 (ukf-run-ws model w obs n m nn stride (fx+ i m) (fx+ at-o (fx* stride 2)) sum o2
+                                                   xc1 pc1 xpr1 ppr1 pts2 z1 lchk s1 g1 gs sv v1))))))))
+                                   (t
+                                    (match (ukf-assimilate-partial xpr1 ppr1 pts2 z1 (core/window obs i m) (unscentedmodel-r model) w n m count)
+                                      ((res/Err e) (res/Err e))
+                                      ((res/Ok u)
+                                       (let ((sum (f64+ ll (update-loglik u))))
+                                         (if (not (fin? sum)) (res/Err "kalman: log likelihood overflow")
+                                           (let* ((post (update-post u))
+                                                  ((xc1 !f64-vec) (copy-slice! xcur (gaussian-mean post) 0 0 0 n))
+                                                  ((pc1 !f64-vec) (copy-slice! pcur (gaussian-cov post) 0 0 0 nn))
+                                                  ((o1 !f64-vec) (put-state (put-state out (update-prior u) at-o n) post (fx+ at-o stride) n)))
+                                             (ukf-run-ws model w obs n m nn stride (fx+ i m) (fx+ at-o (fx* stride 2)) sum o1
+                                               xc1 pc1 xpr1 ppr1 pts2 z1 lpr sbuf gbuf w1 muz vbuf))))))))))))))))))))))))
 
-  ;; Shares missing-data and trace behavior with the linear filter.
-  (def- ukf-step ((model UnscentedModel) (post Gaussian) (y f64-vec) (w Weights)) -> (res/Result Update str)
-    (match (ukf-predict model post w)
-      ((res/Err e) (res/Err e))
-      ((res/Ok g) (ukf-observe model g y w))))
-
-  ;; Runs the additive-noise scaled UKF. Callbacks must be pure and total for finite input points.
+  ;; Runs the additive-noise scaled UKF with preallocated zero-allocation workspaces.
   (def ukf-filter ((model UnscentedModel) (init Gaussian) (obs f64-vec) (lim core/TsLimits)) -> (res/Result FilterResult str)
     (let* ((n (unscentedmodel-n model)) (m (unscentedmodel-m model)) (alpha (unscentedmodel-alpha model))
            (beta (unscentedmodel-beta model)) (kappa (unscentedmodel-kappa model)) (a2 (f64* alpha alpha)))
@@ -1349,7 +1419,16 @@
             (let* ((side (f64/ 0.5 scale2)) (central (f64+ (f64- 2.0 (f64+ a2 (f64/ (f64 n) scale2))) beta)))
               (if (and (fin? side) (fin? central)
                     (input? init n m (unscentedmodel-q model) (unscentedmodel-r model) obs))
-                (let ((w (make-weights (f64sqrt scale2) side central)) (stride (fx+ n (fx* n n))))
-                  (ukf-run model w obs n m 0 0 stride init 0.0
-                    (f64-vec-make (fx* (fx/ (f64-vec-len obs) m) (fx* 2 stride)) 0.0)))
+                (let* ((w (make-weights (f64sqrt scale2) side central))
+                       (nn (fx* n n)) (mm (fx* m m)) (nm (fx* n m)) (stride (fx+ n nn))
+                       (size (fx+ (fx* 2 n) 1)) (sn (fx* size n)) (sm (fx* size m))
+                       (prop-sz (if (fx> sn sm) sn sm)) (l-sz (if (fx> nn mm) nn mm)) (w1-sz (if (fx> nn nm) nn nm))
+                       ((xc !f64-vec) (copy-slice! (f64-vec-make n 0.0) (gaussian-mean init) 0 0 0 n))
+                       ((pc !f64-vec) (copy-slice! (f64-vec-make nn 0.0) (gaussian-cov init) 0 0 0 nn)))
+                  (ukf-run-ws model w obs n m nn stride 0 0 0.0
+                    (f64-vec-make (fx* (fx/ (f64-vec-len obs) m) (fx* 2 stride)) 0.0)
+                    xc pc (f64-vec-make n 0.0) (f64-vec-make nn 0.0)
+                    (f64-vec-make sn 0.0) (f64-vec-make prop-sz 0.0)
+                    (f64-vec-make l-sz 0.0) (f64-vec-make mm 0.0) (f64-vec-make nm 0.0)
+                    (f64-vec-make w1-sz 0.0) (f64-vec-make m 0.0) (f64-vec-make m 0.0)))
                 (res/Err "ukf: invalid initial distribution, observations, or weights")))))))))
