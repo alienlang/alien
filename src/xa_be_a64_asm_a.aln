@@ -1438,16 +1438,22 @@
           (list (list 'add-r 16 rn0 boff) (list (if ld-p 'ldp-q-off 'stp-q-off) rlo rhi 16 0))
           nil)))))
 
-;; Linear peephole loop pairing contiguous `ldr-rq`/`str-rq` pairs via `a16` (`rd -> rn` for `rd = rn + 16`).
-(def- xa-be-a64-peep-pair-rq-loop (xs a16 acc)
+;; Linear peephole loop pairing contiguous `ldr-rq`/`str-rq` pairs via `a16` (`rd -> rn` for `rd = rn + 16`),
+;; only when scratch `x16` is proven dead in the suffix (never clobbering live `x16`).
+(def- xa-be-a64-peep-pair-rq-loop (xs a16 x16-ok acc)
   (if (null xs)
     (reverse acc)
     (let* ((i0 (car xs))
            (r1 (cdr xs))
-           (pr (if (pairp r1) (xa-be-a64-peep-try-pair-rq i0 (car r1) a16) nil)))
+           (tail (if (pairp r1) (cdr r1) nil))
+           (pr (if (and (pairp r1)
+                        (or (xa-be-a64-peep-gpr-dead-in-p tail 16 16)
+                            (xa-be-a64-peep-x16-dead-tail-p tail x16-ok 16)))
+                 (xa-be-a64-peep-try-pair-rq i0 (car r1) a16)
+                 nil)))
       (if (not (null pr))
-        (xa-be-a64-peep-pair-rq-loop (cdr r1) a16 (xa-rev-prepend pr acc))
-        (xa-be-a64-peep-pair-rq-loop r1 (xa-be-a64-peep-a16-step i0 a16) (cons i0 acc))))))
+        (xa-be-a64-peep-pair-rq-loop tail a16 x16-ok (xa-rev-prepend pr acc))
+        (xa-be-a64-peep-pair-rq-loop r1 (xa-be-a64-peep-a16-step i0 a16) x16-ok (cons i0 acc))))))
 
 ;; True when `ins` is safe to cross while scanning straight-line prologue stores for a dead-init `[x29, off]` overwrite.
 (def- xa-be-a64-peep-fpinit-cross-p (ins off)
@@ -1658,7 +1664,7 @@
                 (xa-be-a64-peep-pair-ldst-loop xs1 nil fp-only x17-ok)
                 xs1))
          (xs3 (if (and (not fp-only) (xa-be-a64-peep-has-rq-p xs2))
-                (xa-be-a64-peep-pair-rq-loop xs2 (map) nil)
+                (xa-be-a64-peep-pair-rq-loop xs2 (map) (not (xa-be-a64-peep-x16-ue-p xs2 nil)) nil)
                 xs2))
          (xs4 (if (and (not fp-only) (null acc))
                 (xa-be-a64-peep-fold-dead-fp-init xs3 nil)
