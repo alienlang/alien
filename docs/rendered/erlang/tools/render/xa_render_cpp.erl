@@ -645,10 +645,10 @@ xar_cpp_no_dunder_loop(S, I, N, Seg, Acc) ->
             (al_at(S, al_wrap((I + 1))) =:= 95)) of
             true -> xar_cpp_no_dunder_loop(
                 S,
-                al_wrap((I + 2)),
+                al_wrap((I + 1)),
                 N,
-                al_wrap((I + 2)),
-                al_cons("_x_", xar_cge_flush(S, Seg, I, Acc))
+                al_wrap((I + 1)),
+                al_cons("_x", xar_cge_flush(S, Seg, I, Acc))
             );
             false -> xar_cpp_no_dunder_loop(S, al_wrap((I + 1)), N, Seg, Acc)
         end
