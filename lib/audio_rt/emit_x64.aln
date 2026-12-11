@@ -164,6 +164,33 @@
               (steps-high-vec-p sts ks))
         nil t)))
 
+  ;; True when statement list `ss` contains any `TF32x4` `SStore` (used to detect `SKBlock` YMM `SFor` widening).
+  (def- stmts-has-v4-store-p ((ss (list ir/Stmt))) -> bool
+    (if (null ss) nil
+      (match (car ss)
+        ((ir/SStore ty _ _ _) (or (equal ty (ir/TF32x4)) (stmts-has-v4-store-p (cdr ss))))
+        ((ir/SIf _ th el) (or (stmts-has-v4-store-p th) (stmts-has-v4-store-p el) (stmts-has-v4-store-p (cdr ss))))
+        ((ir/SFor _ _ body) (or (stmts-has-v4-store-p body) (stmts-has-v4-store-p (cdr ss))))
+        (_ (stmts-has-v4-store-p (cdr ss))))))
+
+  ;; True when statement list `ss` contains an even-trip `SFor` (`n >= 4`) eligible for 256-bit YMM widening.
+  (def- stmts-has-widen-sfor-p ((ss (list ir/Stmt))) -> bool
+    (if (null ss) nil
+      (match (car ss)
+        ((ir/SFor _ n body)
+         (or (and (fx>= n 4) (fx= (fxand n 1) 0) (stmts-has-v4-store-p body))
+             (stmts-has-widen-sfor-p body)
+             (stmts-has-widen-sfor-p (cdr ss))))
+        ((ir/SIf _ th el) (or (stmts-has-widen-sfor-p th) (stmts-has-widen-sfor-p el) (stmts-has-widen-sfor-p (cdr ss))))
+        (_ (stmts-has-widen-sfor-p (cdr ss))))))
+
+  ;; True when any step in `sts` contains a potentially YMM-widened `SFor`.
+  (def- steps-has-widen-sfor-p ((sts (list ir/Step))) -> bool
+    (cond
+      ((null sts) nil)
+      ((stmts-has-widen-sfor-p (ir/step-body (car sts))) t)
+      (t (steps-has-widen-sfor-p (cdr sts)))))
+
   ;; True when any `SKFrame` step in `sts` widens to 256-bit YMM (`vec/step-try-widen-vec8`).
   (def- steps-has-vec8-p ((sts (list ir/Step))) -> bool
     (cond
@@ -173,10 +200,12 @@
 
   ;; True when `_process` for `p` uses 256-bit YMM slots (`slot-stride = 32`).
   (def- prog-uses-ymm-p ((p sc/Program)) -> bool
-    (let ((sfi (try-sfi p)))
+    (let ((sfi (try-sfi p))
+          (sts (ir/kernel-steps (sc/program-kernel p))))
       (or (and (not (null sfi)) (not (null (vec/sfi-widen-ymm (car sfi) (cdr sfi)))))
           (not (null (vec/x64-try-cascade p)))
-          (steps-has-vec8-p (ir/kernel-steps (sc/program-kernel p))))))
+          (steps-has-vec8-p sts)
+          (and (not (prog-pin-safe32-p p sts)) (steps-has-widen-sfor-p sts)))))
 
   ;; Per-step segment plan produced by `emit-seg-hoist` for the inner frame loop.
   (struct SegPlan
@@ -452,7 +481,7 @@
   ;; Phase 2 periodic completions (`SKBlock` & `SKControl` after crossfade retirement).
   (def- emit-phase2-per ((b enc/X64Buf) (p sc/Program) (sts (list ir/Step)) (si i64) (bi i64) (ci i64) (nb i64)
                          (eval-base i64) (loc-base i64) (out-base i64)
-                         (out-map (map i64 i64)) (dmap (map str i64)) (lp ex/LocPool) (pin-p bool))
+                         (out-map (map i64 i64)) (dmap (map str i64)) (lp ex/LocPool) (stride i64) (pin-p bool))
       -> (pair enc/X64Buf ex/LocPool)
     (if (null sts) (cons b lp)
       (let* ((st (car sts))
@@ -461,21 +490,23 @@
              (is-blk (match (ir/step-kind st) ((ir/SKBlock _) t) (_ nil)))
              (per (match (ir/step-kind st) ((ir/SKBlock n) n) ((ir/SKControl n) n) (_ 0))))
         (if (fx<= per 0)
-          (emit-phase2-per b p (cdr sts) (fx+ si 1) bi ci nb eval-base loc-base out-base out-map dmap lp pin-p)
+          (emit-phase2-per b p (cdr sts) (fx+ si 1) bi ci nb eval-base loc-base out-base out-map dmap lp stride pin-p)
           (let* ((slot (if is-blk (fx+ 1 (fx+ nd bi)) (fx+ 1 (fx+ nd (fx+ nb ci)))))
                  (coff (fx+ soff (fx* slot 4)))
                  (lsk-p (enc/buf-new-lbl b)) (l-sk (car lsk-p)) (b1 (cdr lsk-p))
                  (b2 (enc/x-jcc (enc/x-alu-ri (enc/x-mov-rm b1 0 (enc/RAX) (enc/RBX) coff) 7 0 (enc/RAX) per) (enc/CC-B) l-sk))
                  (rns (find-blk-rns (sc/program-block-bufs p) si))
-                 (ctx (ex/stepctx-with-r15
-                        (ex/stepctx-with-pin
-                          (ex/make-stepctx p eval-base loc-base out-base nil -1 0 0 -1 (map) out-map rns dmap) pin-p)
-                        t))
+                 (ctx (ex/stepctx-with-stride
+                        (ex/stepctx-with-r15
+                          (ex/stepctx-with-pin
+                            (ex/make-stepctx p eval-base loc-base out-base nil -1 0 0 -1 (map) out-map rns dmap) pin-p)
+                          t)
+                        stride))
                  (rb (ex/emit-step-body b2 ctx lp (map) (ir/step-body st)))
                  (b3 (enc/x-mov-mr (enc/x-alu-rr (car rb) 6 0 (enc/RAX) (enc/RAX)) 0 (enc/RBX) coff (enc/RAX))))
             (emit-phase2-per (enc/buf-def-lbl b3 l-sk) p (cdr sts) (fx+ si 1)
                              (if is-blk (fx+ bi 1) bi) (if is-blk ci (fx+ ci 1)) nb
-                             eval-base loc-base out-base out-map dmap (cdr rb) pin-p))))))
+                             eval-base loc-base out-base out-map dmap (cdr rb) stride pin-p))))))
 
   ;; ---- Due-Event Application at `seg_start` (`+32=staged`, `+36=ev_idx`, `+44=seg_start`, `+56=usz`) ----
 
@@ -919,7 +950,7 @@
            ;; 5. Phase 2: crossfade retirement FIRST, then periodic completions
            (lp-p2 (ex/lp-reset-to lp (cdr rseg)))
            (rxf (xf/emit-phase2-xf (car rseg) p (sc/program-banks p) eval-base loc-base out-base tmp-off out-map dmap lp-p2 pin-p))
-           (rpr (emit-phase2-per (car rxf) p sts 0 0 0 nb eval-base loc-base out-base out-map dmap (cdr rxf) pin-p))
+           (rpr (emit-phase2-per (car rxf) p sts 0 0 0 nb eval-base loc-base out-base out-map dmap (cdr rxf) stride pin-p))
            ;; Advance `seg_start = seg_end` (`[rsp + tmp-off + 52]`)
            (b39 (enc/x-mov-mr (enc/x-mov-rm (car rpr) 0 (enc/RAX) (enc/RSP) (fx+ tmp-off 52)) 0 (enc/RSP) (fx+ tmp-off 44) (enc/RAX)))
            (b40 (enc/buf-def-lbl (enc/x-jmp b39 l-seg) l-sdn))
