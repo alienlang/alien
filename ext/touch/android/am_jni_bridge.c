@@ -1438,6 +1438,68 @@ Java_com_alien_touch_AlienJniBridge_nativeReadEffects(JNIEnv *env, jclass cls, j
     return out;
 }
 
+/* 9b. nativeReadEffectsInto -- zero-malloc scratch-buffer read of committed AMEF bytes.
+ * Requires outLen != NULL with length >= 1. Writes the byte count into outLen[0] ONLY
+ * after the bytes are successfully copied (0 when empty or on error). Copies directly
+ * into outBuf when it fits and returns NULL; only allocates and returns a new byte[]
+ * on overflow. */
+JNIEXPORT jbyteArray JNICALL
+Java_com_alien_touch_AlienJniBridge_nativeReadEffectsInto(JNIEnv *env, jclass cls,
+                                                           jlong handle, jbyteArray outBuf,
+                                                           jintArray outLen) {
+    (void)cls;
+    if (outLen == NULL || (*env)->GetArrayLength(env, outLen) < 1) {
+        if (!(*env)->ExceptionCheck(env)) {
+            throw_java_exception(env, "java/lang/IllegalArgumentException",
+                                 "outLen must be a non-null int[1+]");
+        }
+        return NULL;
+    }
+    jint zero = 0;
+    (*env)->SetIntArrayRegion(env, outLen, 0, 1, &zero);
+    if ((*env)->ExceptionCheck(env)) {
+        return NULL;
+    }
+    AmApp *app = NULL;
+    uint32_t idx = 0U;
+    int rc = slot_acquire(handle, &app, &idx);
+    if (rc != AM_OK) {
+        return NULL;
+    }
+    const uint8_t *buf = NULL;
+    uint32_t len = 0U;
+    rc = am_app_read_effects(app, &buf, &len);
+    jbyteArray out = NULL;
+    if (rc == AM_OK && len > 0U && len <= AM_EFFECT_BUF_BYTES && buf != NULL) {
+        jint jlen = (jint)len;
+        if (outBuf != NULL) {
+            jsize cap = (*env)->GetArrayLength(env, outBuf);
+            if ((*env)->ExceptionCheck(env)) {
+                slot_release(idx);
+                return NULL;
+            }
+            if (cap >= jlen) {
+                (*env)->SetByteArrayRegion(env, outBuf, 0, jlen, (const jbyte *)buf);
+                if (!(*env)->ExceptionCheck(env)) {
+                    (*env)->SetIntArrayRegion(env, outLen, 0, 1, &jlen);
+                }
+                slot_release(idx);
+                return NULL;
+            }
+        }
+        out = copy_out_bytes(env, buf, len, AM_EFFECT_BUF_BYTES);
+        if (out != NULL && !(*env)->ExceptionCheck(env)) {
+            (*env)->SetIntArrayRegion(env, outLen, 0, 1, &jlen);
+            if ((*env)->ExceptionCheck(env)) {
+                (*env)->DeleteLocalRef(env, out);
+                out = NULL;
+            }
+        }
+    }
+    slot_release(idx);
+    return out;
+}
+
 /* 10. nativeAckEffects -- acknowledges committed effects, unblocking next step. */
 JNIEXPORT jint JNICALL
 Java_com_alien_touch_AlienJniBridge_nativeAckEffects(JNIEnv *env, jclass cls, jlong handle) {
