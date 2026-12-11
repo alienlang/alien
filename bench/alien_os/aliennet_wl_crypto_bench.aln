@@ -1,0 +1,209 @@
+;;; bench/alien_os/aliennet_wl_crypto_bench.aln -- Live C-WL1..C-WL6 Wireless Crypto Benchmark (Alien -O2)
+;;;
+;;; Measures p50 us/op and exact output byte checksums for the pure --caps none wireless crypto suite
+;;; (lib/crypto_wl.aln + lib/crypto_wl_ecc.aln):
+;;;   1. aes128_cmac_64b       (RFC 4493 AES-128-CMAC, 64 B msg)
+;;;   2. aes128_ccm_star_128b  (RFC 3610 AES-128-CCM* seal+open, 128 B payload, 13 B nonce, 8 B tag)
+;;;   3. aes256_kw_32b         (RFC 3394 AES-256-KW wrap+unwrap, 32 B key)
+;;;   4. hmac_sha384_64b       (RFC 2104 HMAC-SHA-384, 64 B key, 64 B msg)
+;;;   5. p256_ecdh             (NIST P-256 ECDH, 32 B scalar x 65 B SEC1 point)
+;;;   6. p384_ecdh             (NIST P-384 ECDH, 48 B scalar x 97 B SEC1 point)
+;;;   7. sae_h2e_pt_g19        (IEEE 802.11 SAE-H2E Group 19 PT derivation)
+;;;   8. sae_h2e_pt_g20        (IEEE 802.11 SAE-EXT-KEY Group 20 PT derivation)
+
+(import result :as res)
+(import crypto_wl :as cwl)
+(import crypto_wl_ecc :as cecc)
+
+;; Convert a hex nibble char code to 0..15.
+(def- hex-nib ((c i64)) -> i64
+  (cond
+    ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+    ((and (fx>= c 97) (fx<= c 102)) (fx+ 10 (fx- c 97)))
+    ((and (fx>= c 65) (fx<= c 70)) (fx+ 10 (fx- c 65)))
+    (t 0)))
+
+;; Decode even-length hex string into raw byte string.
+(def- unhex-loop ((h str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((b (fxor (fxshl (hex-nib (byte h i)) 4) (hex-nib (byte h (fx+ i 1))))))
+      (unhex-loop h (fx+ i 2) n (strbuf-push-byte! sb b)))))
+
+;; Decode hex string into raw byte string.
+(def- unhex ((h str)) -> str
+  (unhex-loop h 0 (len h) (strbuf-new (fxshr (len h) 1))))
+
+;; Compute deterministic weighted checksum over all bytes of s.
+(def- str-chk-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (str-chk-loop s (fx+ i 1) n (fx+ acc (fx* (fx+ i 1) (byte s i))))))
+
+;; Compute deterministic weighted checksum over all bytes of s.
+(def- str-chk ((s str)) -> i64
+  (str-chk-loop s 0 (len s) 0))
+
+;; Build a deterministic n-byte pattern where byte i is (i*37 + seed) & 0xff.
+(def- pat-loop ((n i64) (i i64) (seed i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (pat-loop n (fx+ i 1) seed (strbuf-push-byte! sb (fxand (fx+ (fx* i 37) seed) 255)))))
+
+;; Build a deterministic n-byte test buffer.
+(def- mk-pat ((n i64) (seed i64)) -> str
+  (pat-loop n 0 seed (strbuf-new n)))
+
+;; Insert x into a sorted ascending i64 list.
+(def- ins-i64 ((x i64) (xs (list i64))) -> (list i64)
+  (cond
+    ((null xs) (list x))
+    ((fx<= x (car xs)) (cons x xs))
+    (t (cons (car xs) (ins-i64 x (cdr xs))))))
+
+;; Sort a small list of i64 samples ascending.
+(def- sort-i64 ((xs (list i64)) (acc (list i64))) -> (list i64)
+  (if (null xs) acc (sort-i64 (cdr xs) (ins-i64 (car xs) acc))))
+
+;; Return the median of a sorted non-empty list of i64 nanosecond timings.
+(def- median-ns ((xs (list i64))) -> i64
+  (let* ((s (sort-i64 xs nil))
+         (n (len s)))
+    (nth (fxshr n 1) s)))
+
+;; Benchmark AES-128-CMAC (64 B message) for iters iterations.
+(def- run-cmac ((i i64) (k str) (m str) (acc i64)) -> i64
+  (if (fx<= i 0)
+    acc
+    (let ((r (res/ok-val (cwl/aes128-cmac k m))))
+      (run-cmac (fx- i 1) k m (fx+ acc (str-chk r))))))
+
+;; Benchmark AES-128-CCM* seal+open (128 B payload, 13 B nonce, 8 B tag).
+(def- run-ccm ((i i64) (k str) (nc str) (aad str) (pt str) (acc i64)) -> i64
+  (if (fx<= i 0)
+    acc
+    (let* ((ct (res/ok-val (cwl/aes128-ccm-star-seal k nc aad pt 8)))
+           (dec (res/ok-val (cwl/aes128-ccm-star-open k nc aad ct 8))))
+      (run-ccm (fx- i 1) k nc aad pt (fx+ acc (fx+ (str-chk ct) (str-chk dec)))))))
+
+;; Benchmark RFC 3394 AES-256-KW wrap+unwrap (32 B key).
+(def- run-kw ((i i64) (kek str) (pl str) (acc i64)) -> i64
+  (if (fx<= i 0)
+    acc
+    (let* ((w (res/ok-val (cwl/aes256-kw-wrap kek pl)))
+           (u (res/ok-val (cwl/aes256-kw-unwrap kek w))))
+      (run-kw (fx- i 1) kek pl (fx+ acc (fx+ (str-chk w) (str-chk u)))))))
+
+;; Benchmark RFC 2104 HMAC-SHA-384 (64 B key, 64 B msg).
+(def- run-hmac384 ((i i64) (k str) (m str) (acc i64)) -> i64
+  (if (fx<= i 0)
+    acc
+    (run-hmac384 (fx- i 1) k m (fx+ acc (str-chk (cwl/hmac-sha384 k m))))))
+
+;; Benchmark NIST P-256 ECDH.
+(def- run-p256 ((i i64) (sk str) (pk str) (acc i64)) -> i64
+  (if (fx<= i 0)
+    acc
+    (let ((ss (res/ok-val (cecc/p256-ecdh sk pk))))
+      (run-p256 (fx- i 1) sk pk (fx+ acc (str-chk ss))))))
+
+;; Benchmark NIST P-384 ECDH.
+(def- run-p384 ((i i64) (sk str) (pk str) (acc i64)) -> i64
+  (if (fx<= i 0)
+    acc
+    (let ((ss (res/ok-val (cecc/p384-ecdh sk pk))))
+      (run-p384 (fx- i 1) sk pk (fx+ acc (str-chk ss))))))
+
+;; Benchmark IEEE 802.11 SAE-H2E Group 19 PT derivation.
+(def- run-g19-pt ((i i64) (pw str) (ssid str) (acc i64)) -> i64
+  (if (fx<= i 0)
+    acc
+    (let ((pt (res/ok-val (cecc/sae-h2e-derive-pt-p256 pw ssid ""))))
+      (run-g19-pt (fx- i 1) pw ssid (fx+ acc (str-chk pt))))))
+
+;; Benchmark IEEE 802.11 SAE-EXT-KEY Group 20 PT derivation.
+(def- run-g20-pt ((i i64) (pw str) (ssid str) (acc i64)) -> i64
+  (if (fx<= i 0)
+    acc
+    (let ((pt (res/ok-val (cecc/sae-ext-derive-pt-p384 pw ssid ""))))
+      (run-g20-pt (fx- i 1) pw ssid (fx+ acc (str-chk pt))))))
+
+;; Run n batches of batch-iters via thunk f, returning ns/op samples.
+(def- bench-batches ((rem i64) (batch-iters i64) (f (fn (i64) i64)) (acc (list i64))) -> (list i64) !io
+  (if (fx<= rem 0)
+    acc
+    (let* ((t0 (sys-time-ns))
+           (c (f batch-iters))
+           (dt (fx- (sys-time-ns) t0))
+           (ns-op (fx/ dt batch-iters)))
+      (if (fx< c 0) (error "negative checksum"))
+      (bench-batches (fx- rem 1) batch-iters f (cons ns-op acc)))))
+
+;; Format integer nanoseconds as microseconds with 2 decimal places.
+(def- fmt-us2 ((ns i64)) -> str
+  (let* ((scaled (fx/ (fx+ ns 5) 10))
+         (whole (fx/ scaled 100))
+         (frac (fxmod scaled 100)))
+    (cat (str whole) "." (if (fx< frac 10) "0" "") (str frac))))
+
+;; Execute all 8 live wireless crypto benchmarks and print JSON to stdout.
+(def main () -> i64 !io
+  (let* ((k16 (mk-pat 16 17))
+         (k32 (mk-pat 32 29))
+         (k64 (mk-pat 64 41))
+         (m64 (mk-pat 64 53))
+         (nc13 (mk-pat 13 67))
+         (aad16 (mk-pat 16 79))
+         (pt128 (mk-pat 128 89))
+         (pl32 (mk-pat 32 101))
+         (p256-sk (unhex "c88f01f510d9ac3f70a292daa2316de544e9aab8afe84049c62a9c57862d1433"))
+         (p256-pk (unhex "04d12dfb5289c8d4f81208b70270398c342296970a0bccb74c736fc7554494bf6356fbf3ca366cc23e8157854c13c58d6aac23f046ada30f8353e74f33039872ab"))
+         (p384-sk (unhex "099f3c7034d4a2c699884d73a375a67f7624ef7c6b3c0f160647b67414dce655e35b538041e649ee3faef896783ab194"))
+         (p384-pk (unhex "04e558dbef53eecde3d3fccfc1aea08a89a987475d12fd950d83cfa41732bc509d0d1ac43a0336def96fda41d0774a3571dcfbec7aacf3196472169e838430367f66eebe3c6e70c416dd5f0c68759dd1fff83fa40142209dff5eaad96db9e6386c"))
+         ;; Single-call reference checksums for C11 OpenSSL 3 parity
+         (chk-cmac (run-cmac 1 k16 m64 0))
+         (chk-ccm (run-ccm 1 k16 nc13 aad16 pt128 0))
+         (chk-kw (run-kw 1 k32 pl32 0))
+         (chk-hmac (run-hmac384 1 k64 m64 0))
+         (chk-p256 (run-p256 1 p256-sk p256-pk 0))
+         (chk-p384 (run-p384 1 p384-sk p384-pk 0))
+         (chk-g19 (run-g19-pt 1 "thisisreallysecret" "byteme" 0))
+         (chk-g20 (run-g20-pt 1 "thisisreallysecret" "byteme" 0))
+         ;; Warmups
+         (_ (run-cmac 20 k16 m64 0))
+         (_ (run-ccm 10 k16 nc13 aad16 pt128 0))
+         (_ (run-kw 10 k32 pl32 0))
+         (_ (run-hmac384 50 k64 m64 0))
+         (_ (run-p256 3 p256-sk p256-pk 0))
+         (_ (run-p384 2 p384-sk p384-pk 0))
+         (_ (run-g19-pt 2 "thisisreallysecret" "byteme" 0))
+         (_ (run-g20-pt 1 "thisisreallysecret" "byteme" 0))
+         ;; Timed batches (median ns/op)
+         (ns-cmac (median-ns (bench-batches 11 50 (lambda ((n i64)) -> i64 (run-cmac n k16 m64 0)) nil)))
+         (ns-ccm (median-ns (bench-batches 11 20 (lambda ((n i64)) -> i64 (run-ccm n k16 nc13 aad16 pt128 0)) nil)))
+         (ns-kw (median-ns (bench-batches 11 10 (lambda ((n i64)) -> i64 (run-kw n k32 pl32 0)) nil)))
+         (ns-hmac (median-ns (bench-batches 11 200 (lambda ((n i64)) -> i64 (run-hmac384 n k64 m64 0)) nil)))
+         (ns-p256 (median-ns (bench-batches 7 2 (lambda ((n i64)) -> i64 (run-p256 n p256-sk p256-pk 0)) nil)))
+         (ns-p384 (median-ns (bench-batches 5 1 (lambda ((n i64)) -> i64 (run-p384 n p384-sk p384-pk 0)) nil)))
+         (ns-g19 (median-ns (bench-batches 5 1 (lambda ((n i64)) -> i64 (run-g19-pt n "thisisreallysecret" "byteme" 0)) nil)))
+         (ns-g20 (median-ns (bench-batches 3 1 (lambda ((n i64)) -> i64 (run-g20-pt n "thisisreallysecret" "byteme" 0)) nil))))
+    (print
+      (cat "{\"aes128_cmac_64b_us\":" (fmt-us2 ns-cmac)
+           ",\"aes128_cmac_chk\":" (str chk-cmac)
+           ",\"aes128_ccm_star_128b_us\":" (fmt-us2 ns-ccm)
+           ",\"aes128_ccm_star_chk\":" (str chk-ccm)
+           ",\"aes256_kw_32b_us\":" (fmt-us2 ns-kw)
+           ",\"aes256_kw_chk\":" (str chk-kw)
+           ",\"hmac_sha384_64b_us\":" (fmt-us2 ns-hmac)
+           ",\"hmac_sha384_chk\":" (str chk-hmac)
+           ",\"p256_ecdh_us\":" (fmt-us2 ns-p256)
+           ",\"p256_ecdh_chk\":" (str chk-p256)
+           ",\"p384_ecdh_us\":" (fmt-us2 ns-p384)
+           ",\"p384_ecdh_chk\":" (str chk-p384)
+           ",\"sae_h2e_pt_g19_us\":" (fmt-us2 ns-g19)
+           ",\"sae_h2e_pt_g19_chk\":" (str chk-g19)
+           ",\"sae_h2e_pt_g20_us\":" (fmt-us2 ns-g20)
+           ",\"sae_h2e_pt_g20_chk\":" (str chk-g20) "}"))
+    0))
+
+(main)
