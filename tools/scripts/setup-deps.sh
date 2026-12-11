@@ -285,9 +285,9 @@ write_wrapper() {
 WRAPPER_PROLOGUE='[ -n "${HOME:-}" ] || { echo "wrapper: HOME is not set" >&2; exit 127; }
 _clean() { _o=""; _i="$1"; while [ -n "$_i" ]; do case "$_i" in *:*) _c="${_i%%:*}"; _i="${_i#*:}";; *) _c="$_i"; _i="";; esac; [ -n "$_c" ] && _o="${_o:+$_o:}$_c"; done; printf "%s" "$_o"; }'
 
-# pin_set VALUE: true when VALUE is a real 64-hex SHA-256 digest.
+# pin_set VALUE: true when VALUE is an exact 64-hex SHA-256 digest (immune to trailing newlines).
 pin_set() {
-  [ -n "$1" ] && [ "${#1}" -eq 64 ] && [ -z "$(printf '%s' "$1" | tr -d '0-9a-fA-F')" ]
+  [[ "${1:-}" =~ ^[0-9a-fA-F]{64}$ ]]
 }
 
 # require_pin NAME URL DIGEST: refuse (exit 3, ends only the current component) when DIGEST is unpinned and --allow-unpinned was not given.
@@ -304,11 +304,17 @@ require_pin() {
   exit 3   # 3 = refused (run_component reports it in the summary and moves on to the next component)
 }
 
-# verify_pin NAME FILE DIGEST: fail closed on mismatch; with an unpinned digest print the digest actually seen.
+# verify_pin NAME FILE DIGEST: fail closed on mismatch or unpinned digest without --allow-unpinned.
 verify_pin() {
   local name="$1" file="$2" digest="$3" actual
   require_cmd sha256sum "verifying ${name}"
   actual="$(sha256sum -- "$file" | cut -d' ' -f1)"
+  actual="${actual#\\}"
+  if ! pin_set "$actual"; then
+    echo "[ERR] ${name}: sha256sum returned malformed digest '${actual}'; NOT executing." >&2
+    rm -f -- "$file"
+    exit 1
+  fi
   if pin_set "$digest"; then
     if [ "$actual" != "$(printf '%s' "$digest" | tr 'A-F' 'a-f')" ]; then
       echo "[ERR] ${name}: SHA-256 mismatch (expected ${digest}, got ${actual}); NOT executing." >&2
@@ -316,8 +322,12 @@ verify_pin() {
       exit 1
     fi
     echo "[OK] ${name}: SHA-256 matches the pinned digest (${actual})"
-  else
+  elif [ "$ALLOW_UNPINNED" -eq 1 ]; then
     echo "[UNPINNED] ${name}: downloaded SHA-256 is ${actual} (not verified against a pinned digest; pin it in setup-deps.sh)" >&2
+  else
+    echo "[REFUSED] ${name}: unpinned digest without --allow-unpinned; NOT executing." >&2
+    rm -f -- "$file"
+    exit 3
   fi
 }
 
