@@ -8,12 +8,22 @@
 (module audio_rt.emit_x64_ops
   (export
     SCR-G0 SCR-G1 SCR-G2 SCR-V0 SCR-V1 PIN-ABS32 PIN-SPAN32
-    emit-safe-f32 emit-fbin emit-fma emit-fun emit-guard emit-fcmp emit-fcmp-xmm
-    emit-ibin emit-iun emit-icmp emit-select emit-select-xmm-mask emit-denan emit-cvt
+    MemSrc MSNone MSRip MSDisp
+    emit-safe-f32 emit-fbin emit-fbin-mem emit-fma emit-fma-mem emit-fun
+    emit-guard emit-guard-zero emit-guard-mem emit-fcmp emit-fcmp-xmm emit-fcmp-mem
+    emit-ibin emit-iun emit-icmp emit-select emit-select-xmm-mask emit-select-mem
+    emit-select-zero-true emit-select-zero-false
+    emit-denan emit-denan-zero emit-cvt
     emit-splat emit-extract emit-insert emit-hadd)
 
   (import audio_rt.ir :as ir)
   (import audio_rt.x64_enc :as enc)
+
+  ;; Memory operand source for direct VEX memory-folding (`[rip + sym]` or `[base + disp]`).
+  (data MemSrc
+    (MSNone)
+    (MSRip (sym str))
+    (MSDisp (base i64) (disp i64)))
 
   ;; Leaf GPR scratch registers (`RAX=0, RCX=1, RDX=2`).
   (def SCR-G0 () -> i64 0)
@@ -30,14 +40,29 @@
   (def- f-pp ((ty ir/Ty)) -> i64
     (match ty ((ir/TF32) 2) ((ir/TF64) 3) ((ir/TF32x4) 0) (_ 1)))
 
-  ;; Emit exact 4-instruction `safe32` (`FFlush(XGuard(x, +0.0))`) on `TF32`/`TF32x4`:
-  ;; `vpand t, ra, xmm14; vpsubd t, t, [rip+Lx64_sub_bias]; vpcmpgtd t, xmm15, t; vpand dst, ra, t`.
-  (def emit-safe-f32 ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64)) -> enc/X64Buf
-    (let* ((t0 (SCR-V0))
-           (b1 (enc/x-vint-rr b 1 219 t0 ra (PIN-ABS32)))            ;; vpand t0, ra, xmm14
-           (b2 (enc/x-vint-rip b1 1 250 t0 t0 "Lx64_sub_bias"))      ;; vpsubd t0, t0, [rip+0x8D800000]
-           (b3 (enc/x-vint-rr b2 1 102 t0 (PIN-SPAN32) t0)))         ;; vpcmpgtd t0, xmm15, t0
-      (enc/x-vint-rr b3 1 219 dst ra t0))) ;; vpand dst, ra, t0
+  ;; Emit exact `safe32` (`FFlush(XGuard(x, +0.0))`) on `TF32` (off-critical-path integer-ALU check, zero `.rodata`
+  ;; loads, 0c FP critical-path latency on normal audio) or `TF32x4` (4-insn SIMD `vpand`/`vpsubd`/`vpcmpgtd`/`vpand[n]`).
+  (def emit-safe-f32 ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64) (pin-p bool)) -> enc/X64Buf
+    (if (equal ty (ir/TF32))
+      (let* ((g0 (SCR-G0))
+             (b0 (if (fx= dst ra) b (enc/x-vmov-rr b dst ra)))
+             (lo-p (enc/buf-new-lbl b0)) (l-ok (car lo-p)) (b1 (cdr lo-p))
+             (b2 (enc/x-vmovd-rx b1 g0 ra))
+             (b3 (enc/x-alu-ri b2 4 0 g0 2139095040))                 ;; and eax, 0x7F800000
+             (b4 (enc/x-alu-ri b3 0 0 g0 -226492416))                 ;; add eax, 0xF2800000 (-0x0D800000)
+             (b5 (enc/x-jcc (enc/x-alu-ri b4 7 0 g0 1912602624) (enc/CC-B) l-ok)) ;; cmp eax, 0x72000000; jb ok
+             (b6 (enc/x-vfp-rr b5 0 87 dst dst dst)))                 ;; vxorps dst, dst, dst
+        (enc/buf-def-lbl b6 l-ok))
+      (let ((t0 (SCR-V0)))
+        (if pin-p
+          (let* ((b1 (enc/x-vint-rr b 1 219 t0 ra (PIN-ABS32)))       ;; vpand t0, ra, xmm14
+                 (b2 (enc/x-vint-rip b1 1 250 t0 t0 "Lx64_sub_bias")) ;; vpsubd t0, t0, [rip+0x8D800000]
+                 (b3 (enc/x-vint-rr b2 1 102 t0 (PIN-SPAN32) t0)))    ;; vpcmpgtd t0, xmm15, t0
+            (enc/x-vint-rr b3 1 219 dst ra t0))                       ;; vpand dst, ra, t0
+          (let* ((b1 (enc/x-vint-rip b 1 219 t0 ra "Lx64_abs_f32"))   ;; vpand t0, ra, [rip+0x7FFFFFFF]
+                 (b2 (enc/x-vint-rip b1 1 250 t0 t0 "Lx64_sub_bias")) ;; vpsubd t0, t0, [rip+0x8D800000]
+                 (b3 (enc/x-vint-rip b2 1 102 t0 t0 "Lx64_span_m1_f32"))) ;; vpcmpgtd t0, t0, [rip+0xF1FFFFFF]
+            (enc/x-vint-rr b3 1 223 dst t0 ra)))))) ;; vpandn dst, t0, ra
 
   ;; Emit float binary op `op` (`ra`, `rb` -> `dst`). Swaps operands for `FPmin`/`FPmax` (`vmin/vmax dst, rb, ra`).
   (def emit-fbin ((b enc/X64Buf) (op ir/FBin) (ty ir/Ty) (dst i64) (ra i64) (rb i64)) -> enc/X64Buf
@@ -50,6 +75,17 @@
         ;; `pmin(a,b) = (b < a) ? b : a` == `vmin* dst, b, a`; `pmax(a,b) = (a < b) ? b : a` == `vmax* dst, b, a`!
         ((ir/FPmin) (enc/x-vfp-rr b pp 93 dst rb ra))
         ((ir/FPmax) (enc/x-vfp-rr b pp 95 dst rb ra)))))
+
+  ;; Emit float binary op with direct memory `rm` operand (`s1` in reg, `m` in memory -> `dst`).
+  (def emit-fbin-mem ((b enc/X64Buf) (op ir/FBin) (ty ir/Ty) (dst i64) (s1 i64) (m MemSrc)) -> enc/X64Buf
+    (let ((pp (f-pp ty))
+          (opc (match op
+                 ((ir/FAdd) 88) ((ir/FSub) 92) ((ir/FMul) 89)
+                 ((ir/FDiv) 94) ((ir/FPmin) 93) ((ir/FPmax) 95))))
+      (match m
+        ((MSRip sym) (enc/x-vfp-rip b pp opc dst s1 sym))
+        ((MSDisp base disp) (enc/x-vfp-rm b pp opc dst s1 base disp))
+        (_ b))))
 
   ;; Emit hardware single-rounding FMA3 `ra * rb + rc -> dst` (`TF32` / `TF32x4`). Hazard-free even if `rc == XMM2`.
   (def emit-fma ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64) (rb i64) (rc i64)) -> enc/X64Buf
@@ -67,16 +103,28 @@
          (let ((t1 (SCR-V1)))
            (enc/x-vmov-rr (enc/x-vfma-rr (enc/x-vmov-rr b t1 rc) (if is-s 185 184) t1 ra rb) dst t1))))))
 
+  ;; Emit FMA3 with direct memory `rm` operand (`kind` in `{132, 213, 231}`).
+  (def emit-fma-mem ((b enc/X64Buf) (ty ir/Ty) (kind i64) (dst i64) (s1 i64) (m MemSrc)) -> enc/X64Buf
+    (let* ((is-s (equal ty (ir/TF32)))
+           (opc (cond ((fx= kind 132) (if is-s 153 152))
+                      ((fx= kind 213) (if is-s 169 168))
+                      (t (if is-s 185 184)))))
+      (match m
+        ((MSRip sym) (enc/x-vfma-rip b opc dst s1 sym))
+        ((MSDisp base disp) (enc/x-vfma-rm b opc dst s1 base disp))
+        (_ b))))
+
   ;; Emit float unary op `op` (`ra` -> `dst`).
-  (def emit-fun ((b enc/X64Buf) (op ir/FUn) (ty ir/Ty) (dst i64) (ra i64)) -> enc/X64Buf
+  (def emit-fun ((b enc/X64Buf) (op ir/FUn) (ty ir/Ty) (dst i64) (ra i64) (pin-p bool)) -> enc/X64Buf
     (let ((t0 (SCR-V0))
           (t1 (SCR-V1))
           (is32 (or (equal ty (ir/TF32)) (equal ty (ir/TF32x4)))))
       (match op
         ((ir/FAbs)
-         (if is32
-           (enc/x-vint-rr b 1 219 dst ra (PIN-ABS32))
-           (enc/x-vfp-rip b 1 84 dst ra "Lx64_abs_f64")))
+         (cond
+           ((and is32 pin-p) (enc/x-vfp-rr b 0 84 dst ra (PIN-ABS32)))
+           (is32 (enc/x-vfp-rip b 0 84 dst ra "Lx64_abs_f32"))
+           (t (enc/x-vfp-rip b 1 84 dst ra "Lx64_abs_f64"))))
         ((ir/FNeg)
          (if is32
            (enc/x-vfp-rip b 0 87 dst ra "Lx64_neg_f32")
@@ -88,9 +136,10 @@
                 (b2 (enc/x-vmov-rip b1 17 t1 (if is32 "Lx64_qnan_f32" "Lx64_qnan_f64"))))
            (enc/x-vblendv-rr b2 (not is32) dst t1 ra t0)))
         ((ir/FFlush)
-         (let* ((b1 (if is32
-                      (enc/x-vint-rr b 1 219 t0 ra (PIN-ABS32))
-                      (enc/x-vfp-rip b 1 84 t0 ra "Lx64_abs_f64")))
+         (let* ((b1 (cond
+                      ((and is32 pin-p) (enc/x-vint-rr b 1 219 t0 ra (PIN-ABS32)))
+                      (is32 (enc/x-vint-rip b 1 219 t0 ra "Lx64_abs_f32"))
+                      (t (enc/x-vfp-rip b 1 84 t0 ra "Lx64_abs_f64"))))
                 (b2 (enc/x-vcmp-rip b1 (f-pp ty) t0 t0 (if is32 "Lx64_flush_f32" "Lx64_flush_f64") (enc/CMP-LT-OQ))))
            (enc/x-vint-rr b2 1 223 dst t0 ra)))))) ;; vpandn dst, mask, ra
 
@@ -106,10 +155,57 @@
                  (enc/x-vint-rr b2 2 41 t0 t0 t1))))                 ;; vpcmpeqq
       (enc/x-vblendv-rr b3 (not is32) dst ra rb t0)))
 
+  ;; Emit fast `XGuard ty a +0.0`: off-critical-path integer-ALU check for scalar `TF32` (zero `.rodata` loads,
+  ;; 0c FP critical-path latency on finite audio) or 3-insn SIMD `vpand`/`vpcmpeq`/`vpandn` for vectors/`TF64`.
+  (def emit-guard-zero ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64)) -> enc/X64Buf
+    (if (equal ty (ir/TF32))
+      (let* ((g0 (SCR-G0))
+             (b0 (if (fx= dst ra) b (enc/x-vmov-rr b dst ra)))
+             (lo-p (enc/buf-new-lbl b0)) (l-ok (car lo-p)) (b1 (cdr lo-p))
+             (b2 (enc/x-vmovd-rx b1 g0 ra))
+             (b3 (enc/x-alu-ri b2 4 0 g0 2139095040))                 ;; and eax, 0x7F800000
+             (b4 (enc/x-jcc (enc/x-alu-ri b3 7 0 g0 2139095040) (enc/CC-NE) l-ok)) ;; cmp eax, 0x7F800000; jne ok
+             (b5 (enc/x-vfp-rr b4 0 87 dst dst dst)))                 ;; vxorps dst, dst, dst
+        (enc/buf-def-lbl b5 l-ok))
+      (let* ((t0 (SCR-V0))
+             (is32 (equal ty (ir/TF32x4)))
+             (sym (if is32 "Lx64_exp_f32" "Lx64_exp_f64"))
+             (b1 (enc/x-vint-rip b 1 219 t0 ra sym))
+             (b2 (if is32 (enc/x-vint-rip b1 1 118 t0 t0 sym) (enc/x-vint-rip b1 2 41 t0 t0 sym))))
+        (enc/x-vint-rr b2 1 223 dst t0 ra))))
+
+  ;; Emit 3-instruction `XGuard ty a [mem(r)]`: replaces Inf/NaN lanes with `[mem(r)]` (zero `xmm1`/`xmm3` clobber).
+  (def emit-guard-mem ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64) (mr MemSrc)) -> enc/X64Buf
+    (let* ((t0 (SCR-V0))
+           (is32 (or (equal ty (ir/TF32)) (equal ty (ir/TF32x4))))
+           (sym (if is32 "Lx64_exp_f32" "Lx64_exp_f64"))
+           (b1 (enc/x-vint-rip b 1 219 t0 ra sym))
+           (b2 (if is32 (enc/x-vint-rip b1 1 118 t0 t0 sym) (enc/x-vint-rip b1 2 41 t0 t0 sym))))
+      (match mr
+        ((MSRip rsym) (enc/x-vblendv-rip b2 (not is32) dst ra rsym t0))
+        ((MSDisp base disp) (enc/x-vblendv-rm b2 (not is32) dst ra base disp t0))
+        (_ b2))))
+
   ;; Emit scalar float comparison directly into XMM mask register `dst` (avoids GPR round-trip for fused `XSelect`).
   (def emit-fcmp-xmm ((b enc/X64Buf) (op ir/FCmp) (ty ir/Ty) (dst i64) (ra i64) (rb i64)) -> enc/X64Buf
     (let ((pred (match op ((ir/FLt) (enc/CMP-LT-OQ)) ((ir/FLe) (enc/CMP-LE-OQ)) (_ (enc/CMP-EQ-OQ)))))
       (enc/x-vcmp-rr b (f-pp ty) dst ra rb pred)))
+
+  ;; Emit float comparison `op` with RHS in memory `m` (`xmm-only=t` writes XMM mask directly).
+  (def emit-fcmp-mem ((b enc/X64Buf) (op ir/FCmp) (ty ir/Ty) (dst i64) (ra i64) (m MemSrc) (xmm-only bool)) -> enc/X64Buf
+    (let* ((pred (match op ((ir/FLt) (enc/CMP-LT-OQ)) ((ir/FLe) (enc/CMP-LE-OQ)) (_ (enc/CMP-EQ-OQ))))
+           (pp (f-pp ty))
+           (emit-v (lambda ((buf enc/X64Buf) (vd i64)) -> enc/X64Buf
+                     (match m
+                       ((MSRip sym) (enc/x-vcmp-rip buf pp vd ra sym pred))
+                       ((MSDisp base disp) (enc/x-vcmp-rm buf pp vd ra base disp pred))
+                       (_ buf)))))
+      (if (or xmm-only (ir/ty-vector-p ty))
+        (funcall emit-v b dst)
+        (let ((t0 (SCR-V0)) (g0 (SCR-G0)))
+          (match ty
+            ((ir/TF32) (enc/x-movsxd (enc/x-vmovd-rx (funcall emit-v b t0) g0 t0) dst g0))
+            (_ (enc/x-vmovq-rx (funcall emit-v b t0) dst t0)))))))
 
   ;; Emit float comparison `op` on `ra`, `rb` -> `dst` (canonical 64-bit `0/-1` GPR for scalar, vector mask for SIMD).
   (def emit-fcmp ((b enc/X64Buf) (op ir/FCmp) (ty ir/Ty) (dst i64) (ra i64) (rb i64)) -> enc/X64Buf
@@ -295,7 +391,23 @@
 
   ;; Emit `XSelect` for `TF32`/`TF64` using an XMM mask register `rm` directly (zero GPR round-trip).
   (def emit-select-xmm-mask ((b enc/X64Buf) (ty ir/Ty) (dst i64) (rm i64) (ra i64) (rb i64)) -> enc/X64Buf
-    (enc/x-vblendv-rr b (equal ty (ir/TF64)) dst rb ra rm))
+    (enc/x-vblendv-rr b (or (equal ty (ir/TF64)) (equal ty (ir/TF64x2))) dst rb ra rm))
+
+  ;; Emit `XSelect` with XMM mask `rm` and true-branch `m-a` directly from memory (`vblendv dst, rb, [m-a], rm`).
+  (def emit-select-mem ((b enc/X64Buf) (ty ir/Ty) (dst i64) (rm i64) (m-a MemSrc) (rb i64)) -> enc/X64Buf
+    (let ((is-pd (or (equal ty (ir/TF64)) (equal ty (ir/TF64x2)) (equal ty (ir/TMask2)))))
+      (match m-a
+        ((MSRip sym) (enc/x-vblendv-rip b is-pd dst rb sym rm))
+        ((MSDisp base disp) (enc/x-vblendv-rm b is-pd dst rb base disp rm))
+        (_ b))))
+
+  ;; Emit 1-instruction `XSelect(_, rm, +0.0, rb) = (~rm) & rb -> dst` via `vpandn` (zero `vxorps`, zero `vblendv`).
+  (def emit-select-zero-true ((b enc/X64Buf) (dst i64) (rm i64) (rb i64)) -> enc/X64Buf
+    (enc/x-vint-rr b 1 223 dst rm rb))
+
+  ;; Emit 1-instruction `XSelect(_, rm, ra, +0.0) = ra & rm -> dst` via `vpand` (zero `vxorps`, zero `vblendv`).
+  (def emit-select-zero-false ((b enc/X64Buf) (dst i64) (rm i64) (ra i64)) -> enc/X64Buf
+    (enc/x-vint-rr b 1 219 dst ra rm))
 
   ;; Emit fused `denan(rx, rfb) = (rx == rx) ? rx : rfb -> dst`.
   (def emit-denan ((b enc/X64Buf) (ty ir/Ty) (dst i64) (rx i64) (rfb i64)) -> enc/X64Buf
@@ -303,6 +415,12 @@
            (is-pd (or (equal ty (ir/TF64)) (equal ty (ir/TF64x2))))
            (b1 (enc/x-vcmp-rr b (f-pp ty) t0 rx rx (enc/CMP-EQ-OQ))))
       (enc/x-vblendv-rr b1 is-pd dst rfb rx t0)))
+
+  ;; Emit 2-instruction `denan(rx, +0.0) = (rx == rx) ? rx : +0.0 -> dst` via `vcmp* + vpand` (zero `vblendv`).
+  (def emit-denan-zero ((b enc/X64Buf) (ty ir/Ty) (dst i64) (rx i64)) -> enc/X64Buf
+    (let* ((t0 (SCR-V0))
+           (b1 (enc/x-vcmp-rr b (f-pp ty) t0 rx rx (enc/CMP-EQ-OQ))))
+      (enc/x-vint-rr b1 1 219 dst rx t0)))
 
   ;; Emit saturating `CvtFI32` (`TF32`/`TF64` -> `TI32`, NaN -> 0, exact range clamp).
   (def- emit-cvt-fi32 ((b enc/X64Buf) (is-f64 bool) (dst i64) (ra i64)) -> enc/X64Buf

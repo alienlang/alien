@@ -245,11 +245,42 @@
                  (match (oe/emit-x64-elf64-reloc text ro 8 syms rels) ((res/Err _) t) (_ nil))
                  (match (oe/emit-x64-elf64-reloc text ro 16 syms (append rels rels)) ((res/Err _) t) (_ nil))))))))))
 
+;; 6. VEX memory-operand encoder + decoder round-trip (`[rsp+d]`, `[r12+0]`, `[r13+0]`, `[rip+sym]`).
+(def- check-dec-ok ((b enc/X64Buf) (want-op i64) (want-w i64) (want-base i64) (want-disp i64)) -> bool
+  (let* ((fin (enc/buf-finish b 0))
+         (code (car fin)))
+    (match (dec/decode-one code 0 (len code) (dec/MODE-DIRECT))
+      ((res/Ok ins)
+       (and (fx= (dec/decinsn-len ins) (len code))
+            (fx= (dec/decinsn-op ins) want-op)
+            (fx= (dec/decinsn-width ins) want-w)
+            (dec/decinsn-has-mem ins)
+            (fx= (dec/decinsn-mem-base ins) want-base)
+            (fx= (dec/decinsn-mem-disp ins) want-disp)))
+      (_ nil))))
+
+;; Verify all memory-operand VEX encoders decode cleanly with exact width/base/disp and relocation addends.
+(def- t-vex-mem-roundtrip () -> bool
+  (and
+    (check-dec-ok (enc/x-vfp-rm (enc/buf-new) 0 88 8 9 (enc/RSP) 160) (dec/OP-VFP) 16 4 160)
+    (check-dec-ok (enc/x-vfp-rm (enc/buf-new) 2 89 10 11 (enc/R12) 0) (dec/OP-VFP) 4 12 0)
+    (check-dec-ok (enc/x-vfma-rm (enc/buf-new) 184 12 13 (enc/R13) 0) (dec/OP-VFMA) 16 13 0)
+    (check-dec-ok (enc/x-vfma-rm (enc/buf-new) 169 0 1 (enc/RBX) 384) (dec/OP-VFMA) 4 3 384)
+    (check-dec-ok (enc/x-vfma-rip (enc/buf-new) 185 11 12 "Lx64_c32_3f800000") (dec/OP-VFMA) 4 -2 0)
+    (check-dec-ok (enc/x-vcmp-rm (enc/buf-new) 0 2 14 (enc/RSP) 192 (enc/CMP-EQ-OQ)) (dec/OP-VCMP) 16 4 192)
+    (check-dec-ok (enc/x-vblendv-rm (enc/buf-new) nil 0 1 (enc/RSP) 208 2) (dec/OP-VBLEND) 16 4 208)
+    (check-dec-ok (enc/x-vint-rm (enc/buf-new) 1 219 2 0 (enc/RSP) 224) (dec/OP-VINT) 16 4 224)
+    (check-dec-ok (enc/x-vbroadcastss-rm (enc/buf-new) 4 (enc/RBX) 64) (dec/OP-VSHUF) 4 3 64)
+    (check-dec-ok (enc/x-vbroadcastss-rip (enc/buf-new) 5 "Lx64_c32_3f800000") (dec/OP-VSHUF) 4 -2 0)
+    (check-dec-ok (enc/x-vucomi-rm (enc/buf-new) 0 11 (enc/RSP) 128) (dec/OP-VUCOMI) 4 4 128)
+    (check-dec-ok (enc/x-vpermilps-rm (enc/buf-new) 1 (enc/RSP) 256 2) (dec/OP-VSHUF) 16 4 256)))
+
 ;; Entry point: returns 0 on full pass, or bitmask of failed tests.
 (def main () -> i64
   (let ((r0 (if (t-gpr-golden) 0 1))
         (r1 (if (t-vex-golden) 0 2))
         (r2 (if (t-rip-relocs) 0 4))
         (r3 (if (t-dec-rejects) 0 8))
-        (r4 (if (t-elf-roundtrip) 0 16)))
-    (fxor r0 (fxor r1 (fxor r2 (fxor r3 r4))))))
+        (r4 (if (t-elf-roundtrip) 0 16))
+        (r5 (if (t-vex-mem-roundtrip) 0 32)))
+    (fxor r0 (fxor r1 (fxor r2 (fxor r3 (fxor r4 r5)))))))
