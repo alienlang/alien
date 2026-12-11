@@ -1510,10 +1510,13 @@ function xaAirOptLSrBinopFacts(insts: readonly unknown[], i: bigint, n: bigint, 
     numberp(tail(cb)) &&
     (!f64p(tail(cb))) &&
     al_equal(al_str(xaAirVOpType(a0, valtbl)), "i64")) ? mapPut(defM, d0, [sym("add-imm"), a0, (0n - tail(cb))]) : xaAirOptLSrRecordBitDef(defM, d0, opstr, a0, a1, ca, cb, valtbl)))));
-  const isF61 = (al_equal(opstr, "l.sar") ? (
-    (!(cb === null))
-      ? (al_truthy(xaAirLFixnumFits(tail(cb))) ? al_bool(((tail(cb) & 63n) >= 3n)) : null)
-      : null
+  const isF61 = (al_equal(opstr, "l.sar") ? al_or(
+    (
+      (!(cb === null))
+        ? (al_truthy(xaAirLFixnumFits(tail(cb))) ? al_bool(((tail(cb) & 63n) >= 3n)) : null)
+        : null
+    ),
+    () => xaAirOptLOpFit61P(a0, fit61M, valtbl)
   ) : (al_equal(opstr, "l.shr") ? (
     (!(cb === null))
       ? (al_truthy(xaAirLFixnumFits(tail(cb))) ? al_bool(((tail(cb) & 63n) >= 4n)) : null)
@@ -1594,8 +1597,8 @@ function xaAirOptLSrBinopBits(insts: readonly unknown[], i: bigint, n: bigint, v
   } else if ((al_equal(opstr, "l.sar") &&
     (!(cb === null)) &&
     (tail(cb) === 3n) &&
-    (!(xaAirOptLMatchSar3Add(a0, defM, valtbl, blocks) === null)))) {
-    const mr = xaAirOptLMatchSar3Add(a0, defM, valtbl, blocks);
+    (!(xaAirOptLMatchSar3AddExt(a0, defM, valtbl, blocks) === null)))) {
+    const mr = xaAirOptLMatchSar3AddExt(a0, defM, valtbl, blocks);
     const nins = xaAirMkInst(dsts, "l.add", [head(mr), [sym("imm-i"), tail(mr)]], facts, isrc, attrs);
     return xaAirOptLSrInsts(insts, al_wrap((i + 1n)), n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, mapPut(defM, d0, [sym("add-imm"), head(mr), tail(mr)]), subst, [mapPut(fit61M, d0, true), allocM, fstore1], tmpId, xaAirOptLSrAcc(insts, i, nins, acc, chg, true), true);
   } else if ((al_equal(opstr, "l.mul") &&

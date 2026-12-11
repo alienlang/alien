@@ -497,9 +497,9 @@ fun xaAirIpaResolve(op: Any?, vt: Any?, blocks: Any?, inc1: Any?, fuel: Long): A
     }
 }
 
-// Box class of slot operand `op` (`ctx` = `(vt blocks inc1 dk)`): 'fresh for an `h.f64.box` result or an `f64`
-// runtime result that H-to-L boxes (`rt_b_f64*`, `rt_b_f32_vec*`), 'const for an `f64` datum, 'f64 for any other
-// proven `f64` (a parameter or field passed through, whose box already exists), or nil.
+// Box class of slot operand `op` (`ctx` = `(vt blocks inc1 dk use-cnt)`): 'fresh for a single-use `h.f64.box` result
+// or an `f64` runtime result that H-to-L boxes (`rt_b_f64*`, `rt_b_f32_vec*`), 'const for a single-use `f64` datum,
+// 'f64 for any other proven `f64` (a shared box or datum, parameter, or field whose box already exists), or nil.
 fun xaAirIpaF64Class(op: Any?, ctx: Any?): Any? {
     val r = xaAirIpaResolve(op, nth(0L, ctx), nth(1L, ctx), nth(2L, ctx), 16L)
     if (!(xaAirVOpTag(r) == "var")) {
@@ -527,10 +527,14 @@ fun xaAirIpaF64Class(op: Any?, ctx: Any?): Any? {
                         return null
                     }
                     (opstr == "h.f64.box" || (opstr == "call.rt" && xaAirSroaBxRawDefP(opstr, args, true) != null)) -> {
-                        return "fresh"
+                        return xaAirIpaFreshCls(op, ctx)
                     }
                     opstr == "h.const" -> {
-                        return "const"
+                        if (xaAirIpaFreshCls(op, ctx) == "fresh") {
+                            return "const"
+                        } else {
+                            return "f64"
+                        }
                     }
                     else -> {
                         return "f64"
@@ -1000,7 +1004,13 @@ fun xaAirIpaRetLocal(fn: Any?, dk: Any?): Any? {
         } else {
             val vt = xaAirFnValtbl(fn)
             val useCnt = xaAirOptCountUsesBlks(blocks, 0L, nb, emptyMap())
-            val ctx = listOf(vt, blocks, xaAirIpaInc1(mapKeys(inc), inc, xaAirBlkName(blocks[0]), emptyMap()), dk)
+            val ctx = listOf(
+                vt,
+                blocks,
+                xaAirIpaInc1(mapKeys(inc), inc, xaAirBlkName(blocks[0]), emptyMap()),
+                dk,
+                useCnt
+            )
             val sp = if ((nth(0L, sf)) == null) null else xaAirIpaSitesSpec(nth(0L, sf), n, fn, useCnt, ctx)
             return listOf(nth(0L, sf), nth(1L, sf), joins, sp, ctx, useCnt)
         }

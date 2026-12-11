@@ -981,19 +981,7 @@ xa_air_opt_licm_sel_insts(Insts, I, N, Cx, St, PrefixOk, SkipP) ->
                 true -> nil;
                 false -> al_nth(0, al_car(xa_air_inst_dsts(Ins)))
             end,
-            Want = case (not (C =:= nil orelse C =:= [])) of
-                true ->
-                    case (not al_truthy(SkipP)) of
-                        true ->
-                            case (not al_truthy(al_at(Cx, 5))) of
-                                true ->
-                                    case (not al_truthy(al_at(Cx, 10))) of true -> xa_air_opt_licm_fconst_p(C); false -> nil end;
-                                false -> nil
-                            end;
-                        false -> nil
-                    end;
-                false -> nil
-            end,
+            Want = xa_air_opt_licm_want_p(C, SkipP, Cx),
             Late = ((not (C =:= nil orelse C =:= [])) andalso
                 (not al_truthy(PrefixOk)) andalso
                 (xa_air_opt_licm_op_class(xa_air_opt_licm_opstr(xa_air_inst_op(C))) =:= load)),
@@ -1378,7 +1366,8 @@ xa_air_opt_licm_need_set(Insts, Need) ->
 %% it and records the merges.
 xa_air_opt_licm_commit(Pre, Bids, Dd, Opt, Bm, Cx, Gs) ->
     Groups = al_nth(2, Dd),
-    Us = xa_air_opt_licm_budget(al_nth(0, Dd), Groups, al_nth(1, Dd), Opt, Bids, Bm, Cx),
+    Opt1 = xa_air_opt_licm_trim_opt(al_nth(0, Dd), Groups, al_nth(1, Dd), Opt, Bids, Bm, Cx),
+    Us = xa_air_opt_licm_budget(al_nth(0, Dd), Groups, al_nth(1, Dd), Opt1, Bids, Bm, Cx),
     case (Us =:= nil orelse Us =:= []) of
         true -> Gs;
         false ->
@@ -1752,7 +1741,7 @@ xa_air_opt_licm_merge_dups(Dups, Dn, Merged) ->
 %% themselves), and has 15 SysV XMMs but only 6 on Win64, so both caps keep a margin on every target.
 % -spec xa_air_opt_licm_gp_cap() -> integer().
 xa_air_opt_licm_gp_cap() ->
-    8.
+    9.
 
 %% FP register cap (see xa-air-opt-licm-gp-cap).
 % -spec xa_air_opt_licm_fp_cap() -> integer().
@@ -2166,9 +2155,10 @@ xa_air_opt_licm_pk_blks(Bids, Bm, Blocks, Sums, Lin, Hs, Msub, Valtbl, Gpk, Fpk)
 %% fixpoint over the body (an invariant read anywhere in the loop is live around the whole cycle) and the largest
 %% number of simultaneously live GP and FP values at any point of a non-cold block.
 xa_air_opt_licm_pressure(Bids, Bm, Blocks, Blkidx, Body, Hs, Msub, Valtbl) ->
-    Sums = xa_air_opt_licm_lv_sums(Bids, Bm, Blocks, Blkidx, Body, Hs, Msub, #{}),
+    Amap = xa_air_opt_licm_alias_map(Bids, Bm, Blocks, Hs, Msub),
+    Sums = xa_air_opt_licm_lv_sums(Bids, Bm, Blocks, Blkidx, Body, Hs, Amap, #{}),
     Lin = xa_air_opt_licm_lv_fix(lists:reverse(Bids), Sums, #{}, 0),
-    xa_air_opt_licm_pk_blks(Bids, Bm, Blocks, Sums, Lin, Hs, Msub, Valtbl, 0, 0).
+    xa_air_opt_licm_pk_blks(Bids, Bm, Blocks, Sums, Lin, Hs, Amap, Valtbl, 0, 0).
 
 %% Indices (from the front) of the last `want` optional instructions of `rev` (the moved list reversed, `i` the index
 %% of its head) whose register class is `cls` and whose value the loop still reads (`need`), latest first.
@@ -2271,7 +2261,7 @@ xa_air_opt_licm_drop_idx(Us, I, Idx, Dropped, Acc) ->
 xa_air_opt_licm_budget(Us, Groups, Subst, Opt, Bids, Bm, Cx) ->
     case ((Us =:= nil orelse Us =:= []) orelse (al_len(Opt) =:= 0)) of
         true -> Us;
-        false -> case (not al_truthy(xa_air_opt_licm_small_p(Bids, Bm, 0, 0))) of
+        false -> case (not al_truthy(xa_air_opt_licm_small_hot_p(Bids, Bm, al_at(Cx, 4), 0, 0))) of
             true -> xa_air_opt_licm_drop_opt(Us, Opt, #{}, nil);
             false -> xa_air_opt_licm_budget_measure(Us, Groups, Subst, Opt, Bids, Bm, Cx)
         end

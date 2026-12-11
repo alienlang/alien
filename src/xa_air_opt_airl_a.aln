@@ -1030,7 +1030,8 @@
          (is-f61
            (cond
              ((equal opstr "l.sar")
-              (and (not (null cb)) (xa-air-l-fixnum-fits (cdr cb)) (fx>= (fxand (cdr cb) 63) 3)))
+              (or (and (not (null cb)) (xa-air-l-fixnum-fits (cdr cb)) (fx>= (fxand (cdr cb) 63) 3))
+                  (xa-air-opt-l-op-fit61-p a0 fit61-m valtbl)))
              ((equal opstr "l.shr")
               (and (not (null cb)) (xa-air-l-fixnum-fits (cdr cb)) (fx>= (fxand (cdr cb) 63) 4)))
              ((equal opstr "l.and")
@@ -1090,8 +1091,8 @@
        (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks
          (nth 1 cr) (nth 2 cr) cb1-m not-b1-m (nth 3 cr) (nth 0 cr) (list (nth 4 cr) alloc-m fstore1) tmp-id
          (xa-air-opt-l-sr-acc insts i ins acc chg t) t)))
-    ((and (equal opstr "l.sar") (not (null cb)) (= (cdr cb) 3) (not (null (xa-air-opt-l-match-sar3-add a0 def-m valtbl blocks))))
-     (let* ((mr (xa-air-opt-l-match-sar3-add a0 def-m valtbl blocks))
+    ((and (equal opstr "l.sar") (not (null cb)) (= (cdr cb) 3) (not (null (xa-air-opt-l-match-sar3-add-ext a0 def-m valtbl blocks))))
+     (let* ((mr (xa-air-opt-l-match-sar3-add-ext a0 def-m valtbl blocks))
             (nins (xa-air-mk-inst dsts "l.add" (list (car mr) (list 'imm-i (cdr mr))) facts isrc attrs)))
        (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m
          (put def-m d0 (list 'add-imm (car mr) (cdr mr))) subst (list (put fit61-m d0 t) alloc-m fstore1) tmp-id

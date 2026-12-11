@@ -1389,7 +1389,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return nullptr;
     } else {
       const auto prev = al_get(add_m, al_head(pair));
-      if (al_is_null(prev)) {
+      if (al_is_null(prev) || al_eq(al_head(prev), al_sym("shl"))) {
         return pair;
       } else {
         const auto sum = (al_tail(prev) + al_tail(pair));
@@ -1403,7 +1403,22 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Folds `(l.loadx (type T) base (l.add x k) sc [d])` into `(l.loadx (type T) base x sc (d + k*sc))` when disp is 0..4095.
+/// Returns native scaled-index byte scale `4` (`i32`, `k=2`) or `8` (`i64`/`val`/`ptr`/`f64`, `k=3`) for `(l.shl x k)`, else 0.
+// local
+[[nodiscard]] int64_t xa_air_opt_l_idx_shl_scale(auto tyop, int64_t k) {
+  const auto ts = al_str(xa_air_v_op_arg1(tyop));
+  if ((k == int64_t{2}) && al_equal(ts, "i32")) {
+    return int64_t{4};
+  } else if ((k == int64_t{3}) &&
+    (al_equal(ts, "i64") || al_equal(ts, "val") || al_equal(ts, "ptr") || al_equal(ts, "f64"))) {
+    return int64_t{8};
+  } else {
+    return int64_t{0};
+  }
+}
+
+/// Folds `(l.loadx (type T) base (l.add x k) sc [d])` into `(l.loadx (type T) base x sc (d + k*sc))` when disp is 0..4095,
+/// and folds `(l.loadx (type T) base (l.shl x k) 1 [d])` into `(l.loadx (type T) base x (1<<k) [d])` for native scales.
 // local
 [[nodiscard]] AlVal xa_air_opt_l_idx_fold_loadx(auto ins, auto args, auto add_m) {
   const auto n = xa_list_len(args);
@@ -1431,8 +1446,40 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_is_f64(sc) ||
       (!al_truthy(xa_air_l_fixnum_fits(sc))) ||
       (!al_is_int(d)) ||
-      al_is_f64(d) ||
-      (!((sc == int64_t{1}) || (sc == int64_t{2}) || (sc == int64_t{4}) || (sc == int64_t{8})))) {
+      al_is_f64(d)) {
+      return nullptr;
+    } else if (al_eq(al_head(hit), al_sym("shl"))) {
+      const auto nsc = al_if((sc == int64_t{1}), [&]() { return xa_air_opt_l_idx_shl_scale(al_nth(int64_t{0}, args), al_nth(int64_t{2}, hit)); }, [&]() { return int64_t{0}; });
+      if (nsc > int64_t{0}) {
+        return xa_air_mk_inst(
+          xa_air_inst_dsts(ins),
+          "l.loadx",
+          [&]() -> AlVal {
+            if (n == int64_t{5}) {
+              return al_list(
+                al_nth(int64_t{0}, args),
+                al_nth(int64_t{1}, args),
+                al_list(al_sym("var"), al_nth(int64_t{1}, hit)),
+                al_list(al_sym("imm-i"), nsc),
+                al_nth(int64_t{4}, args)
+              );
+            } else {
+              return al_list(
+                al_nth(int64_t{0}, args),
+                al_nth(int64_t{1}, args),
+                al_list(al_sym("var"), al_nth(int64_t{1}, hit)),
+                al_list(al_sym("imm-i"), nsc)
+              );
+            }
+          }(),
+          xa_air_inst_facts(ins),
+          xa_air_inst_src(ins),
+          xa_air_inst_attrs(ins)
+        );
+      } else {
+        return nullptr;
+      }
+    } else if (!((sc == int64_t{1}) || (sc == int64_t{2}) || (sc == int64_t{4}) || (sc == int64_t{8}))) {
       return nullptr;
     } else {
       const auto nd = (d + (al_tail(hit) * sc));
@@ -1482,6 +1529,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     }();
     const auto vop = al_if((n == int64_t{6}), [&]() { return al_nth(int64_t{5}, args); }, [&]() { return al_nth(int64_t{4}, args); });
     if (al_is_null(hit) ||
+      al_eq(al_head(hit), al_sym("shl")) ||
       al_is_null(d) ||
       (!al_is_int(sc)) ||
       al_is_f64(sc) ||
@@ -1563,6 +1611,28 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         } else {
           return al_put(add_m, xa_air_v_dst_name(al_head(dsts)), e);
         }
+      } else if (al_equal(op, "l.shl") &&
+        al_is_null(attrs) &&
+        al_is_pair(dsts) &&
+        al_is_null(al_tail(dsts)) &&
+        al_equal(xa_air_v_dst_type(al_head(dsts)), "i64") &&
+        al_is_pair(args) &&
+        al_is_pair(al_tail(args)) &&
+        al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, args)), al_sym("var")) &&
+        al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, args)), al_sym("imm-i")) &&
+        al_truthy(xa_air_v_type_is_p(
+          xa_air_v_val_type(xa_air_v_op_arg1(al_nth(int64_t{0}, args)), valtbl),
+          "i64"
+        )) &&
+        al_truthy([&]() -> AlVal {
+          const auto k = xa_air_v_op_arg1(al_nth(int64_t{1}, args));
+          return (al_is_int(k) && (!al_is_f64(k)) && ((k == int64_t{2}) || (k == int64_t{3})));
+        }())) {
+        return al_put(add_m, xa_air_v_dst_name(al_head(dsts)), al_list(
+          al_sym("shl"),
+          xa_air_v_op_arg1(al_nth(int64_t{0}, args)),
+          xa_air_v_op_arg1(al_nth(int64_t{1}, args))
+        ));
       } else {
         return add_m;
       }
@@ -3821,7 +3891,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             (!al_is_f64(al_tail(vk))) &&
             al_truthy(xa_air_l_fixnum_fits(al_tail(vk))) &&
             (al_tail(vk) >= int64_t{0}) &&
-            (al_tail(vk) <= int64_t{64})) {
+            (al_tail(vk) <= int64_t{65536})) {
             return xa_air_opt_l_kb_nonneg_hi(al_get(av_m, al_head(vk)), max_hi);
           } else {
             return nullptr;
@@ -3904,23 +3974,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Picks the LUT group with the most check blocks (requiring at least 3 checks).
-// local
-[[nodiscard]] AlVal xa_air_opt_l_lut_best_grp(auto ks, auto grp, auto best) {
-  if (al_is_null(ks)) {
-    return best;
-  } else {
-    const auto e = al_get(grp, al_head(ks));
-    const auto n = xa_list_len(al_nth(int64_t{3}, e));
-    const auto bn = al_if(al_is_null(best), [&]() { return int64_t{2}; }, [&]() { return xa_list_len(al_nth(int64_t{3}, best)); });
-    return xa_air_opt_l_lut_best_grp(
-      al_tail(ks),
-      grp,
-      al_if((n > bn), [&]() { return e; }, [&]() { return best; })
-    );
-  }
-}
-
 /// Versions one natural loop header `h` for KnownBits-bounded LUT bounds checks, returning `new-fn` or nil.
 // local
 [[nodiscard]] AlVal xa_air_opt_l_lut_try_hdr(auto h, auto fn, auto fx, auto av_m) {
@@ -3933,7 +3986,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto hname = xa_air_blk_name(al_vec_ref(blocks, h));
   const auto pre = al_if((al_is_pair(outs) && al_is_null(al_tail(outs))), [&]() { return al_head(outs); }, [&]() { return nullptr; });
   if (al_is_null(pre) ||
-    (xa_list_len(bids) > int64_t{200}) ||
+    (xa_list_len(bids) > int64_t{160}) ||
     (al_string_find(hname, "_lut", int64_t{0}) >= int64_t{0})) {
     return nullptr;
   } else {
@@ -3946,53 +3999,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     } else {
       const auto largs = xa_air_opt_licm_edge_args(latches, blocks, hname, nullptr);
       const auto grp = xa_air_opt_l_lut_collect(bids, al_narrow<int64_t>(h), body, largs, fx, av_m, AlMap{});
-      const auto best = xa_air_opt_l_lut_best_grp(al_map_keys(grp), grp, nullptr);
-      if (al_is_null(best)) {
+      const auto gs = xa_air_opt_l_lut_pick_groups(al_map_keys(grp), grp, nullptr, int64_t{0}, int64_t{0});
+      if (al_is_null(gs)) {
         return nullptr;
       } else {
-        const auto v = al_nth(int64_t{0}, best);
-        const auto form = al_nth(int64_t{1}, best);
-        const auto umax = al_nth(int64_t{2}, best);
-        const auto ck_bids = al_nth(int64_t{3}, best);
+        const auto ck_bids = xa_air_opt_l_lut_all_bids(gs, nullptr);
         const auto dk = xa_air_opt_loop_disp(lp, fx, AlMap{});
         const auto am = al_at_c<2>(dk);
-        const auto vop = al_if(al_has(am, v), [&]() { return al_get(am, v); }, [&]() { return al_list(al_sym("var"), v); });
-        const auto tk0 = al_at_c<3>(dk);
-        const auto ms0 = xa_air_opt_loop_ms(tk0);
-        const auto l0 = xa_air_opt_loop_emit(
-          ms0,
-          "lut_l",
-          "i64",
-          "l.load",
-          al_list(
-            sexp(al_sym("imm-type"), "i64"),
-            vop,
-            al_list(al_sym("imm-i"), (al_eq(form, al_sym("str6")) ? int64_t{6} : int64_t{3}))
-          ),
-          fx
-        );
-        const auto l1 = [&]() -> AlVal {
-          if (al_eq(form, al_sym("pvec3s"))) {
-            return xa_air_opt_loop_emit(
-              al_tail(l0),
-              "lut_s",
-              "i64",
-              "l.shl",
-              al_list(al_head(l0), sexp(al_sym("imm-i"), int64_t{3})),
-              fx
-            );
-          } else {
-            return l0;
-          }
-        }();
-        const auto ok = xa_air_opt_loop_emit(
-          al_tail(l1),
-          "lut_ok",
-          "b1",
-          "l.ult",
-          al_list(al_list(al_sym("imm-i"), umax), al_head(l1)),
-          fx
-        );
+        const auto ms0 = xa_air_opt_loop_ms(al_at_c<3>(dk));
+        const auto ok = xa_air_opt_l_lut_emit_conds(gs, am, ms0, nullptr, fx);
         const auto cl = xa_air_opt_loop_clone(
           xa_air_opt_loop_cur_blks(al_tail(rg), AlMap{}, blocks, nullptr),
           fx,
@@ -4057,8 +4072,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// `-O2` KnownBits-bounded LUT loop versioning: hoists `>= 3` bounded lookup-table checks on an invariant string/pvec
-/// into a single preheader check `Umax <u len(V)` (zero trip-count threshold) with an untouched fallback loop.
+/// `-O2` KnownBits-bounded LUT loop versioning: hoists bounded lookup-table checks on invariant strings/pvecs
+/// into a single combined preheader check `AND_i (Umax_i <u len(V_i))` with an untouched fallback loop.
 [[nodiscard]] AlVal xa_air_opt_l_lut_bce_fn(auto fn) {
   const auto blocks = xa_air_fn_blocks(fn);
   const auto nb = al_len(blocks);
@@ -4098,12 +4113,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Post-loop `-O2` AIR-L passes (2-result `*.ovf` dispatch CSE and `l.loadx`/`l.storex` constant-add disp folding).
+/// Post-loop `-O2` AIR-L passes (shift-through-bitwise factoring, 2-result `*.ovf` CSE, `l.loadx`/`l.storex` disp fold).
 [[nodiscard]] AlVal xa_air_opt_l_o2_post(auto fn) {
   if (!al_truthy(xa_air_opt_loop_enabled_p(fn))) {
     return fn;
   } else {
-    return xa_air_opt_l_idx_disp_fn(xa_air_opt_l_ovf_cse_fn(fn));
+    return xa_air_opt_l_idx_disp_fn(xa_air_opt_l_ovf_cse_fn(xa_air_opt_l_shl_factor_fn(fn)));
   }
 }
 

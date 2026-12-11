@@ -1437,10 +1437,13 @@ def xa_air_opt_l_sr_binop_facts(insts: list[Any], i: int, n: int, valtbl, blocks
         numberp(tail(cb)) and
         (not f64p(tail(cb))) and
         al_equal(str(xa_air_v_op_type(a0, valtbl)), "i64")) else xa_air_opt_l_sr_record_bit_def(def_m, d0, opstr, a0, a1, ca, cb, valtbl)))))
-    is_f61 = ((
-        (al_bool(((tail(cb) & 63) >= 3)) if al_truthy(xa_air_l_fixnum_fits(tail(cb))) else None)
-        if (not (cb is None))
-        else None
+    is_f61 = (al_or(
+        (
+            (al_bool(((tail(cb) & 63) >= 3)) if al_truthy(xa_air_l_fixnum_fits(tail(cb))) else None)
+            if (not (cb is None))
+            else None
+        ),
+        lambda: xa_air_opt_l_op_fit61_p(a0, fit61_m, valtbl)
     ) if al_equal(opstr, "l.sar") else ((
         (al_bool(((tail(cb) & 63) >= 4)) if al_truthy(xa_air_l_fixnum_fits(tail(cb))) else None)
         if (not (cb is None))
@@ -1524,8 +1527,8 @@ def xa_air_opt_l_sr_binop_bits(insts: list[Any], i: int, n: int, valtbl, blocks,
     elif (al_equal(opstr, "l.sar") and
         (not (cb is None)) and
         al_num_eq(tail(cb), 3) and
-        (not (xa_air_opt_l_match_sar3_add(a0, def_m, valtbl, blocks) is None))):
-        mr = xa_air_opt_l_match_sar3_add(a0, def_m, valtbl, blocks)
+        (not (xa_air_opt_l_match_sar3_add_ext(a0, def_m, valtbl, blocks) is None))):
+        mr = xa_air_opt_l_match_sar3_add_ext(a0, def_m, valtbl, blocks)
         nins = xa_air_mk_inst(dsts, "l.add", [head(mr), [sym("imm-i"), tail(mr)]], facts, isrc, attrs)
         return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, map_put(def_m, d0, [sym("add-imm"), head(mr), tail(mr)]), subst, [map_put(fit61_m, d0, True), alloc_m, fstore1], tmp_id, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, True), True)
     elif (al_equal(opstr, "l.mul") and

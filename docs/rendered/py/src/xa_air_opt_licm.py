@@ -829,19 +829,7 @@ def xa_air_opt_licm_sel_insts(insts, i: int, n: int, cx, st, prefix_ok, skip_p):
             else xa_air_opt_licm_cand(ins, cx, nth(1, st), prefix_ok)
         )
         dn = (None if (c is None) else nth(0, head(xa_air_inst_dsts(ins))))
-        want = (
-            (
-                (
-                    (xa_air_opt_licm_fconst_p(c) if (not al_truthy(cx[10])) else None)
-                    if (not al_truthy(cx[5]))
-                    else None
-                )
-                if (not al_truthy(skip_p))
-                else None
-            )
-            if (not (c is None))
-            else None
-        )
+        want = xa_air_opt_licm_want_p(c, skip_p, cx)
         late = (
             al_bool((not (c is None))) and
             (
@@ -1118,7 +1106,8 @@ def xa_air_opt_licm_need_set(insts, need):
 # it and records the merges.
 def xa_air_opt_licm_commit(pre, bids, dd, opt, bm, cx, gs):
     groups = nth(2, dd)
-    us = xa_air_opt_licm_budget(nth(0, dd), groups, nth(1, dd), opt, bids, bm, cx)
+    opt1 = xa_air_opt_licm_trim_opt(nth(0, dd), groups, nth(1, dd), opt, bids, bm, cx)
+    us = xa_air_opt_licm_budget(nth(0, dd), groups, nth(1, dd), opt1, bids, bm, cx)
     if (us is None):
         return gs
     else:
@@ -1389,7 +1378,7 @@ def xa_air_opt_licm_merge_dups(dups, dn, merged):
 # 3 callee-saved root registers serve values live across calls, and cold calls save caller-saved registers around
 # themselves), and has 15 SysV XMMs but only 6 on Win64, so both caps keep a margin on every target.
 def xa_air_opt_licm_gp_cap() -> int:
-    return 8
+    return 9
 
 # FP register cap (see xa-air-opt-licm-gp-cap).
 def xa_air_opt_licm_fp_cap() -> int:
@@ -1624,9 +1613,10 @@ def xa_air_opt_licm_pk_blks(bids, bm, blocks, sums, lin, hs, msub, valtbl, gpk: 
 # fixpoint over the body (an invariant read anywhere in the loop is live around the whole cycle) and the largest
 # number of simultaneously live GP and FP values at any point of a non-cold block.
 def xa_air_opt_licm_pressure(bids, bm, blocks, blkidx, body, hs, msub, valtbl):
-    sums = xa_air_opt_licm_lv_sums(bids, bm, blocks, blkidx, body, hs, msub, {})
+    amap = xa_air_opt_licm_alias_map(bids, bm, blocks, hs, msub)
+    sums = xa_air_opt_licm_lv_sums(bids, bm, blocks, blkidx, body, hs, amap, {})
     lin = xa_air_opt_licm_lv_fix(reverse(bids), sums, {}, 0)
-    return xa_air_opt_licm_pk_blks(bids, bm, blocks, sums, lin, hs, msub, valtbl, 0, 0)
+    return xa_air_opt_licm_pk_blks(bids, bm, blocks, sums, lin, hs, amap, valtbl, 0, 0)
 
 # Indices (from the front) of the last `want` optional instructions of `rev` (the moved list reversed, `i` the index
 # of its head) whose register class is `cls` and whose value the loop still reads (`need`), latest first.
@@ -1694,7 +1684,7 @@ def xa_air_opt_licm_drop_idx(us, i: int, idx, dropped, acc):
 def xa_air_opt_licm_budget(us, groups, subst, opt, bids, bm, cx):
     if ((us is None) or al_num_eq(al_len(opt), 0)):
         return us
-    elif (not al_truthy(xa_air_opt_licm_small_p(bids, bm, 0, 0))):
+    elif (not al_truthy(xa_air_opt_licm_small_hot_p(bids, bm, cx[4], 0, 0))):
         return xa_air_opt_licm_drop_opt(us, opt, {}, None)
     else:
         return xa_air_opt_licm_budget_measure(us, groups, subst, opt, bids, bm, cx)

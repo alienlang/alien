@@ -623,9 +623,9 @@ func xaAirIpaResolve(op any, vt any, blocks any, inc1 any, fuel int64) any {
 	}
 }
 
-// Box class of slot operand `op` (`ctx` = `(vt blocks inc1 dk)`): 'fresh for an `h.f64.box` result or an `f64`
-// runtime result that H-to-L boxes (`rt_b_f64*`, `rt_b_f32_vec*`), 'const for an `f64` datum, 'f64 for any other
-// proven `f64` (a parameter or field passed through, whose box already exists), or nil.
+// Box class of slot operand `op` (`ctx` = `(vt blocks inc1 dk use-cnt)`): 'fresh for a single-use `h.f64.box` result
+// or an `f64` runtime result that H-to-L boxes (`rt_b_f64*`, `rt_b_f32_vec*`), 'const for a single-use `f64` datum,
+// 'f64 for any other proven `f64` (a shared box or datum, parameter, or field whose box already exists), or nil.
 func xaAirIpaF64Class(op any, ctx any) any {
 	r := xaAirIpaResolve(op, nth(0, ctx), nth(1, ctx), nth(2, ctx), 16)
 	if (!(alEq(xaAirVOpTag(r), alSym("var")))) {
@@ -649,9 +649,13 @@ func xaAirIpaF64Class(op any, ctx any) any {
 				return nil
 			} else if (alEqual(opstr, "h.f64.box") ||
 				(alEqual(opstr, "call.rt") && alTruthy(xaAirSroaBxRawDefP(opstr, args, true)))) {
-				return alSym("fresh")
+				return xaAirIpaFreshCls(op, ctx)
 			} else if alEqual(opstr, "h.const") {
-				return alSym("const")
+				if alEq(xaAirIpaFreshCls(op, ctx), alSym("fresh")) {
+					return alSym("const")
+				} else {
+					return alSym("f64")
+				}
 			} else {
 				return alSym("f64")
 			}
@@ -1087,6 +1091,7 @@ func xaAirIpaRetLocal(fn any, dk any) any {
 				blocks,
 				xaAirIpaInc1(mapKeys(inc), inc, xaAirBlkName(alVecRef(blocks, 0)), map[any]any{}),
 				dk,
+				useCnt,
 			}
 			sp := func() any { if (nth(0, sf) == nil) { return nil }; return xaAirIpaSitesSpec(nth(0, sf), n, fn, useCnt, ctx) }()
 			return []any{nth(0, sf), nth(1, sf), joins, sp, ctx, useCnt}
