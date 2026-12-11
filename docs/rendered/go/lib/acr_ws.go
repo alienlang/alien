@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 99 fns, 23 structs | 75 effectful]
+// [Alien pure view (go) | 100 fns, 23 structs | 75 effectful]
 // effects: spawn=9
 package acr_ws
 
@@ -1324,11 +1324,19 @@ func wsWithRespHead(block any, hdrs any, body any) any {
 	return alQuasiquote(alList(alSym("let*"), alList(alList(alSym("blen"), alList(alSym("len"), alUnquote(block))), alList(alSym("first-crlf"), alList(alSym("string-find"), alUnquote(block), "\r\n", 0)), alList(alSym("sline"), alList(alSym("if"), alList(alSym("fx>="), alSym("first-crlf"), 0), alList(alSym("sub"), alUnquote(block), 0, alSym("first-crlf")), alUnquote(block))), alList(alSym("hdr-start"), alList(alSym("if"), alList(alSym("fx>="), alSym("first-crlf"), 0), alList(alSym("fx+"), alSym("first-crlf"), 2), alSym("blen"))), alList(alUnquote(hdrs), alList(alSym("if"), alList(alSym("and"), alList(alSym("wire/head-framing-ok-p"), alUnquote(block)), alList(alSym("ws-status-101-p"), alSym("sline"))), alList(alSym("wire/parse-headers-loop"), alUnquote(block), alSym("hdr-start"), alSym("blen"), alList(alSym("map"))), nil))), alUnquote(body)))
 }
 
-// Validate the Upgrade request in order: request line, version, then headers.
+// True when an HTTP/1.1 Upgrade request carries Transfer-Encoding or a non-zero/duplicate Content-Length
+// (RFC 9112 / RFC 6455 request smuggling: body bytes would otherwise be parsed as WebSocket frames).
+// local
+func wsReqBodyFramingP(hdrs map[string]string) bool {
+	return (alHas(hdrs, "transfer-encoding") ||
+		(alHas(hdrs, "content-length") && (!(alEqual(hdrs["content-length"], "0")))))
+}
+
+// Validate the Upgrade request in order: request line, body framing, version, then headers.
 // Run the matching rejection and return nil, or run the success form.
 // macro
 func wsUpgradeDispatch(path any, hdrs any, badReq any, badVer any, badHdrs any, ok any) any {
-	return alQuasiquote(alList(alSym("cond"), alList(alList(alSym("or"), alList(alSym("null"), alUnquote(path)), alList(alSym("null"), alUnquote(hdrs))), alUnquote(badReq), nil), alList(alList(alSym("not"), alList(alSym("equal"), alList(alSym("get-or"), alUnquote(hdrs), "sec-websocket-version", ""), "13")), alUnquote(badVer), nil), alList(alList(alSym("not"), alList(alSym("and"), alList(alSym("ws-valid-host-p"), alList(alSym("get-or"), alUnquote(hdrs), "host", "")), alList(alSym("wire/header-has-token-ci"), alList(alSym("get-or"), alUnquote(hdrs), "upgrade", ""), "websocket"), alList(alSym("wire/header-has-token-ci"), alList(alSym("get-or"), alUnquote(hdrs), "connection", ""), "upgrade"), alList(alSym("wire/ws-valid-client-key-p"), alList(alSym("get-or"), alUnquote(hdrs), "sec-websocket-key", "")))), alUnquote(badHdrs), nil), alList(true, alUnquote(ok))))
+	return alQuasiquote(alList(alSym("cond"), alList(alList(alSym("or"), alList(alSym("null"), alUnquote(path)), alList(alSym("null"), alUnquote(hdrs)), alList(alSym("ws-req-body-framing-p"), alUnquote(hdrs))), alUnquote(badReq), nil), alList(alList(alSym("not"), alList(alSym("equal"), alList(alSym("get-or"), alUnquote(hdrs), "sec-websocket-version", ""), "13")), alUnquote(badVer), nil), alList(alList(alSym("not"), alList(alSym("and"), alList(alSym("ws-valid-host-p"), alList(alSym("get-or"), alUnquote(hdrs), "host", "")), alList(alSym("wire/header-has-token-ci"), alList(alSym("get-or"), alUnquote(hdrs), "upgrade", ""), "websocket"), alList(alSym("wire/header-has-token-ci"), alList(alSym("get-or"), alUnquote(hdrs), "connection", ""), "upgrade"), alList(alSym("wire/ws-valid-client-key-p"), alList(alSym("get-or"), alUnquote(hdrs), "sec-websocket-key", "")))), alUnquote(badHdrs), nil), alList(true, alUnquote(ok))))
 }
 
 // The 101 Switching Protocols response wire text carrying the computed accept value.
@@ -1343,11 +1351,12 @@ func wsClientReqWire(reqPath any, host any, port any, wsKey any) any {
 	return alQuasiquote(alList(alSym("cat"), "GET ", alUnquote(reqPath), " HTTP/1.1\r\n", "Host: ", alUnquote(host), ":", alList(alSym("str"), alUnquote(port)), "\r\n", "Upgrade: websocket\r\n", "Connection: Upgrade\r\n", "Sec-WebSocket-Key: ", alUnquote(wsKey), "\r\n", "Sec-WebSocket-Version: 13\r\n\r\n"))
 }
 
-// t when the parsed 101 response hdrs is non-nil, upgrades to websocket, offers neither a subprotocol nor
-// an extension (the client offered none), and carries the exact expected Sec-WebSocket-Accept.
+// t when the parsed 101 response hdrs is non-nil, carries no forbidden 1xx body framing headers
+// (RFC 9112 Section 6.1/6.3), upgrades to websocket, offers neither a subprotocol nor an extension
+// (the client offered none), and carries the exact expected Sec-WebSocket-Accept.
 // macro
 func wsClientRespOkP(hdrs any, expectedAccept any) any {
-	return alQuasiquote(alList(alSym("and"), alList(alSym("not"), alList(alSym("null"), alUnquote(hdrs))), alList(alSym("wire/header-has-token-ci"), alList(alSym("get-or"), alUnquote(hdrs), "upgrade", ""), "websocket"), alList(alSym("wire/header-has-token-ci"), alList(alSym("get-or"), alUnquote(hdrs), "connection", ""), "upgrade"), alList(alSym("not"), alList(alSym("has"), alUnquote(hdrs), "sec-websocket-protocol")), alList(alSym("not"), alList(alSym("has"), alUnquote(hdrs), "sec-websocket-extensions")), alList(alSym("wire/bytes-ct-eq"), alList(alSym("get-or"), alUnquote(hdrs), "sec-websocket-accept", ""), alUnquote(expectedAccept))))
+	return alQuasiquote(alList(alSym("and"), alList(alSym("not"), alList(alSym("null"), alUnquote(hdrs))), alList(alSym("not"), alList(alSym("has"), alUnquote(hdrs), "transfer-encoding")), alList(alSym("not"), alList(alSym("has"), alUnquote(hdrs), "content-length")), alList(alSym("wire/header-has-token-ci"), alList(alSym("get-or"), alUnquote(hdrs), "upgrade", ""), "websocket"), alList(alSym("wire/header-has-token-ci"), alList(alSym("get-or"), alUnquote(hdrs), "connection", ""), "upgrade"), alList(alSym("not"), alList(alSym("has"), alUnquote(hdrs), "sec-websocket-protocol")), alList(alSym("not"), alList(alSym("has"), alUnquote(hdrs), "sec-websocket-extensions")), alList(alSym("wire/bytes-ct-eq"), alList(alSym("get-or"), alUnquote(hdrs), "sec-websocket-accept", ""), alUnquote(expectedAccept))))
 }
 
 // Internal HTTP/1.1 Upgrade handshake allowing server connections to bind reader/writer lifetime to owner.

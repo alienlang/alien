@@ -946,10 +946,11 @@ type GsConn struct {
 	BufBytes int64
 	Watchers map[AlPid[GsWatchMsg]]int64
 	Idle []AlPid[GsWatchMsg]
+	Flood gc.Gsflood
 }
 
-func makeGsconn(tr h2.H2transport, dec h2.Hpackctx, enc h2.Hpackctx, streams map[int64]GsStream, lastSid int64, contSid int64, contChunks []string, contEs bool, connRecvWin int64, connUnacked int64, connSendWin int64, peerInitWin int64, peerMaxFrame int64, gotSettings bool, goawayIn bool, wbuf []string, wbytes int64, routesDispatch GsDisp, routesPaths map[string]int64, opts GrpcServerOpts, peerCert string, prefaceUntil int64, contAt int64, progressAt int64, activity int64, rxProgress int64, bufBytes int64, watchers map[AlPid[GsWatchMsg]]int64, idle []AlPid[GsWatchMsg]) GsConn {
-	return GsConn{Tr: tr, Dec: dec, Enc: enc, Streams: streams, LastSid: lastSid, ContSid: contSid, ContChunks: contChunks, ContEs: contEs, ConnRecvWin: connRecvWin, ConnUnacked: connUnacked, ConnSendWin: connSendWin, PeerInitWin: peerInitWin, PeerMaxFrame: peerMaxFrame, GotSettings: gotSettings, GoawayIn: goawayIn, Wbuf: wbuf, Wbytes: wbytes, RoutesDispatch: routesDispatch, RoutesPaths: routesPaths, Opts: opts, PeerCert: peerCert, PrefaceUntil: prefaceUntil, ContAt: contAt, ProgressAt: progressAt, Activity: activity, RxProgress: rxProgress, BufBytes: bufBytes, Watchers: watchers, Idle: idle}
+func makeGsconn(tr h2.H2transport, dec h2.Hpackctx, enc h2.Hpackctx, streams map[int64]GsStream, lastSid int64, contSid int64, contChunks []string, contEs bool, connRecvWin int64, connUnacked int64, connSendWin int64, peerInitWin int64, peerMaxFrame int64, gotSettings bool, goawayIn bool, wbuf []string, wbytes int64, routesDispatch GsDisp, routesPaths map[string]int64, opts GrpcServerOpts, peerCert string, prefaceUntil int64, contAt int64, progressAt int64, activity int64, rxProgress int64, bufBytes int64, watchers map[AlPid[GsWatchMsg]]int64, idle []AlPid[GsWatchMsg], flood gc.Gsflood) GsConn {
+	return GsConn{Tr: tr, Dec: dec, Enc: enc, Streams: streams, LastSid: lastSid, ContSid: contSid, ContChunks: contChunks, ContEs: contEs, ConnRecvWin: connRecvWin, ConnUnacked: connUnacked, ConnSendWin: connSendWin, PeerInitWin: peerInitWin, PeerMaxFrame: peerMaxFrame, GotSettings: gotSettings, GoawayIn: goawayIn, Wbuf: wbuf, Wbytes: wbytes, RoutesDispatch: routesDispatch, RoutesPaths: routesPaths, Opts: opts, PeerCert: peerCert, PrefaceUntil: prefaceUntil, ContAt: contAt, ProgressAt: progressAt, Activity: activity, RxProgress: rxProgress, BufBytes: bufBytes, Watchers: watchers, Idle: idle, Flood: flood}
 }
 
 // Result of applying a SETTINGS payload: err is 0 or an HTTP/2 error code.
@@ -2627,7 +2628,7 @@ func gsFinishHeaders(st GsConn, sid int64, block string, es bool, atNs int64) *G
 		} else if (sid <= gsconnLastSid(st1)) {
 			return gsPush(st1, h2.acrH2FrameRstStream(sid, 5))
 		} else {
-			st2 := gsconnWithLastSid(st1, sid)
+			st2 := gsconnWithFlood(gsconnWithLastSid(st1, sid), gc.gsFloodOpen(gsconnFlood(st1)))
 			if alTruthy(gsconnGoawayIn(st2)) {
 				return gsPush(st2, h2.acrH2FrameRstStream(sid, 7))
 			} else if ((alLen(gsconnStreams(st2)) >= grpcserveroptsMaxStreams(gsconnOpts(st2))) ||
@@ -3002,30 +3003,48 @@ func gsOnFrame(st GsConn, frame h2.H2frame, atNs int64) *GsConn {
 		if ((!(alHas(gsconnStreams(st), sid))) && alTruthy(gsIdleSidP(st, sid))) {
 			return gsFatal(st, 1, "RST_STREAM on idle stream")
 		} else {
-			return gsDrop(st, sid)
+			fl := gc.gsFloodReset(gsconnFlood(st))
+			if (fl == nil) {
+				return gsFatal(st, 11, "rapid reset flood")
+			} else {
+				return gsDrop(gsconnWithFlood(st, fl), sid)
+			}
 		}
 	} else if (ftype == 4) {
 		if (!((flags & 1) == 0)) {
 			return st
 		} else {
-			r := gsSettingsLoop(
-				func() any { if alTruthy(gsconnGotSettings(st)) { return st }; return gsBump(gsconnWithGotSettings(st, true)) }(),
-				payload,
-				0,
-			)
-			if (gssetErr(r) == 0) {
-				return gsDrain(gsPush(gssetSt(r), h2.acrH2FrameSettingsAck()))
+			fl := gc.gsFloodCtl(gsconnFlood(st))
+			if (fl == nil) {
+				return gsFatal(st, 11, "control frame flood")
 			} else {
-				return gsFatal(st, gssetErr(r), "invalid SETTINGS")
+				r := gsSettingsLoop(
+					gsconnWithFlood(
+						func() any { if alTruthy(gsconnGotSettings(st)) { return st }; return gsBump(gsconnWithGotSettings(st, true)) }(),
+						fl,
+					),
+					payload,
+					0,
+				)
+				if (gssetErr(r) == 0) {
+					return gsDrain(gsPush(gssetSt(r), h2.acrH2FrameSettingsAck()))
+				} else {
+					return gsFatal(st, gssetErr(r), "invalid SETTINGS")
+				}
 			}
 		}
 	} else if (ftype == 5) {
 		return gsFatal(st, 1, "PUSH_PROMISE from client")
 	} else if (ftype == 6) {
-		if ((flags & 1) == 0) {
-			return gsPush(st, h2.acrH2FramePing(payload, true))
-		} else {
+		if (!((flags & 1) == 0)) {
 			return st
+		} else {
+			fl := gc.gsFloodCtl(gsconnFlood(st))
+			if (fl == nil) {
+				return gsFatal(st, 11, "control frame flood")
+			} else {
+				return gsPush(gsconnWithFlood(st, fl), h2.acrH2FramePing(payload, true))
+			}
 		}
 	} else if (ftype == 7) {
 		return gsconnWithGoawayIn(st, true)
@@ -3487,6 +3506,7 @@ func gsConnRun(tr h2.H2transport, dispatch GsDisp, paths map[string]int64, opts 
 		0,
 		map[any]any{},
 		nil,
+		gc.gsFloodNew(),
 	)
 	monitor(reader)
 	return gsLoop(st, reader, 0, 0)

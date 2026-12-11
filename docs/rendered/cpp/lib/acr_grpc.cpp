@@ -1004,10 +1004,11 @@ struct GsConn {
   int64_t buf_bytes;
   std::unordered_map<AlPid<GsWatchMsg>, int64_t> watchers;
   std::vector<AlPid<GsWatchMsg>> idle;
+  gc::Gsflood flood;
 };
 
-[[nodiscard]] inline GsConn make_gsconn(h2::H2transport tr, h2::Hpackctx dec, h2::Hpackctx enc, std::unordered_map<int64_t, GsStream> streams, int64_t last_sid, int64_t cont_sid, std::vector<std::string> cont_chunks, bool cont_es, int64_t conn_recv_win, int64_t conn_unacked, int64_t conn_send_win, int64_t peer_init_win, int64_t peer_max_frame, bool got_settings, bool goaway_in, std::vector<std::string> wbuf, int64_t wbytes, GsDisp routes_dispatch, std::unordered_map<std::string, int64_t> routes_paths, GrpcServerOpts opts, std::string peer_cert, int64_t preface_until, int64_t cont_at, int64_t progress_at, int64_t activity, int64_t rx_progress, int64_t buf_bytes, std::unordered_map<AlPid<GsWatchMsg>, int64_t> watchers, std::vector<AlPid<GsWatchMsg>> idle) {
-  return GsConn{std::move(tr), std::move(dec), std::move(enc), std::move(streams), std::move(last_sid), std::move(cont_sid), std::move(cont_chunks), std::move(cont_es), std::move(conn_recv_win), std::move(conn_unacked), std::move(conn_send_win), std::move(peer_init_win), std::move(peer_max_frame), std::move(got_settings), std::move(goaway_in), std::move(wbuf), std::move(wbytes), std::move(routes_dispatch), std::move(routes_paths), std::move(opts), std::move(peer_cert), std::move(preface_until), std::move(cont_at), std::move(progress_at), std::move(activity), std::move(rx_progress), std::move(buf_bytes), std::move(watchers), std::move(idle)};
+[[nodiscard]] inline GsConn make_gsconn(h2::H2transport tr, h2::Hpackctx dec, h2::Hpackctx enc, std::unordered_map<int64_t, GsStream> streams, int64_t last_sid, int64_t cont_sid, std::vector<std::string> cont_chunks, bool cont_es, int64_t conn_recv_win, int64_t conn_unacked, int64_t conn_send_win, int64_t peer_init_win, int64_t peer_max_frame, bool got_settings, bool goaway_in, std::vector<std::string> wbuf, int64_t wbytes, GsDisp routes_dispatch, std::unordered_map<std::string, int64_t> routes_paths, GrpcServerOpts opts, std::string peer_cert, int64_t preface_until, int64_t cont_at, int64_t progress_at, int64_t activity, int64_t rx_progress, int64_t buf_bytes, std::unordered_map<AlPid<GsWatchMsg>, int64_t> watchers, std::vector<AlPid<GsWatchMsg>> idle, gc::Gsflood flood) {
+  return GsConn{std::move(tr), std::move(dec), std::move(enc), std::move(streams), std::move(last_sid), std::move(cont_sid), std::move(cont_chunks), std::move(cont_es), std::move(conn_recv_win), std::move(conn_unacked), std::move(conn_send_win), std::move(peer_init_win), std::move(peer_max_frame), std::move(got_settings), std::move(goaway_in), std::move(wbuf), std::move(wbytes), std::move(routes_dispatch), std::move(routes_paths), std::move(opts), std::move(peer_cert), std::move(preface_until), std::move(cont_at), std::move(progress_at), std::move(activity), std::move(rx_progress), std::move(buf_bytes), std::move(watchers), std::move(idle), std::move(flood)};
 }
 
 /// Result of applying a SETTINGS payload: err is 0 or an HTTP/2 error code.
@@ -2990,7 +2991,7 @@ struct GsMgr;
     } else if (sid <= st1.last_sid) {
       return gs_push(st1, h2::acr_h2_frame_rst_stream(sid, int64_t{5}));
     } else {
-      const auto st2 = gsconn_with_last_sid(st1, sid);
+      const auto st2 = gsconn_with_flood(gsconn_with_last_sid(st1, sid), gc::gs_flood_open(st1.flood));
       if (al_truthy(st2.goaway_in)) {
         return gs_push(st2, h2::acr_h2_frame_rst_stream(sid, int64_t{7}));
       } else if ((al_len(st2.streams) >= st2.opts.max_streams) ||
@@ -3392,30 +3393,48 @@ struct GsMgr;
     if ((!(al_has(st.streams, sid))) && gs_idle_sid_p(st, sid)) {
       return gs_fatal(st, int64_t{1}, "RST_STREAM on idle stream");
     } else {
-      return gs_drop(st, sid);
+      const auto fl = gc::gs_flood_reset(st.flood);
+      if (al_is_null(fl)) {
+        return gs_fatal(st, int64_t{11}, "rapid reset flood");
+      } else {
+        return gs_drop(gsconn_with_flood(st, fl), sid);
+      }
     }
   } else if (ftype == int64_t{4}) {
     if (!((flags & int64_t{1}) == int64_t{0})) {
       return st;
     } else {
-      const auto r = gs_settings_loop(
-        al_if(al_truthy(st.got_settings), [&]() { return st; }, [&]() { return gs_bump(gsconn_with_got_settings(st, true)); }),
-        payload,
-        int64_t{0}
-      );
-      if (r.err == int64_t{0}) {
-        return gs_drain(gs_push(r.st, h2::acr_h2_frame_settings_ack()));
+      const auto fl = gc::gs_flood_ctl(st.flood);
+      if (al_is_null(fl)) {
+        return gs_fatal(st, int64_t{11}, "control frame flood");
       } else {
-        return gs_fatal(st, r.err, "invalid SETTINGS");
+        const auto r = gs_settings_loop(
+          gsconn_with_flood(
+            al_if(al_truthy(st.got_settings), [&]() { return st; }, [&]() { return gs_bump(gsconn_with_got_settings(st, true)); }),
+            fl
+          ),
+          payload,
+          int64_t{0}
+        );
+        if (r.err == int64_t{0}) {
+          return gs_drain(gs_push(r.st, h2::acr_h2_frame_settings_ack()));
+        } else {
+          return gs_fatal(st, r.err, "invalid SETTINGS");
+        }
       }
     }
   } else if (ftype == int64_t{5}) {
     return gs_fatal(st, int64_t{1}, "PUSH_PROMISE from client");
   } else if (ftype == int64_t{6}) {
-    if ((flags & int64_t{1}) == int64_t{0}) {
-      return gs_push(st, h2::acr_h2_frame_ping(payload, true));
-    } else {
+    if (!((flags & int64_t{1}) == int64_t{0})) {
       return st;
+    } else {
+      const auto fl = gc::gs_flood_ctl(st.flood);
+      if (al_is_null(fl)) {
+        return gs_fatal(st, int64_t{11}, "control frame flood");
+      } else {
+        return gs_push(gsconn_with_flood(st, fl), h2::acr_h2_frame_ping(payload, true));
+      }
     }
   } else if (ftype == int64_t{7}) {
     return gsconn_with_goaway_in(st, true);
@@ -3864,7 +3883,8 @@ struct GsMgr;
     int64_t{0},
     int64_t{0},
     AlMap{},
-    nullptr
+    nullptr,
+    gc::gs_flood_new()
   );
   (void)(al_monitor(reader));
   return gs_loop(st, reader, int64_t{0}, int64_t{0});

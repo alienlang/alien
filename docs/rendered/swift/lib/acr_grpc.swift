@@ -575,6 +575,7 @@ enum AcrGrpc {
         let bufBytes: Int64
         let watchers: [Any /* pid<GsWatchMsg> */: Int64]
         let idle: [Any /* pid<GsWatchMsg> */]
+        let flood: Gc.Gsflood
     }
 
     /// Result of applying a SETTINGS payload: err is 0 or an HTTP/2 error code.
@@ -2082,30 +2083,45 @@ enum AcrGrpc {
             if (!(st.streams.index(forKey: sid) != nil) && gsIdleSidP(st, sid)) {
                 return gsFatal(st, 1, "RST_STREAM on idle stream")
             } else {
-                return gsDrop(st, sid)
+                let fl = Gc.gsFloodReset(st.flood)
+                if fl == nil {
+                    return gsFatal(st, 11, "rapid reset flood")
+                } else {
+                    return gsDrop(gsconnWithFlood(st, fl), sid)
+                }
             }
         } else if ftype == 4 {
             if !((flags & 1) == 0) {
                 return st
             } else {
-                let r = gsSettingsLoop(
-                    (st.gotSettings != nil ? st : gsBump(gsconnWithGotSettings(st, true))),
-                    payload,
-                    0
-                )
-                if r.err == 0 {
-                    return gsDrain(gsPush(r.st, H2.acrH2FrameSettingsAck()))
+                let fl = Gc.gsFloodCtl(st.flood)
+                if fl == nil {
+                    return gsFatal(st, 11, "control frame flood")
                 } else {
-                    return gsFatal(st, r.err, "invalid SETTINGS")
+                    let r = gsSettingsLoop(
+                        gsconnWithFlood((st.gotSettings != nil ? st : gsBump(gsconnWithGotSettings(st, true))), fl),
+                        payload,
+                        0
+                    )
+                    if r.err == 0 {
+                        return gsDrain(gsPush(r.st, H2.acrH2FrameSettingsAck()))
+                    } else {
+                        return gsFatal(st, r.err, "invalid SETTINGS")
+                    }
                 }
             }
         } else if ftype == 5 {
             return gsFatal(st, 1, "PUSH_PROMISE from client")
         } else if ftype == 6 {
-            if (flags & 1) == 0 {
-                return gsPush(st, H2.acrH2FramePing(payload, true))
-            } else {
+            if !((flags & 1) == 0) {
                 return st
+            } else {
+                let fl = Gc.gsFloodCtl(st.flood)
+                if fl == nil {
+                    return gsFatal(st, 11, "control frame flood")
+                } else {
+                    return gsPush(gsconnWithFlood(st, fl), H2.acrH2FramePing(payload, true))
+                }
             }
         } else if ftype == 7 {
             return gsconnWithGoawayIn(st, true)
@@ -2452,7 +2468,7 @@ enum AcrGrpc {
             nil
         )
         let `init` = H2.acrH2FrameSettings([(3, opts.maxStreams), (4, gsStreamWindow()), (6, 65536)]) + H2.acrH2FrameWindowUpdate(0, gsConnWindow() - 65535)
-        let st = GsConn(tr: tr, dec: H2.acrH2HpackNew(4096), enc: H2.acrH2HpackNew(4096), streams: [:], lastSid: 0, contSid: 0, contChunks: nil, contEs: nil, connRecvWin: gsConnWindow(), connUnacked: 0, connSendWin: 65535, peerInitWin: 65535, peerMaxFrame: 16384, gotSettings: nil, goawayIn: nil, wbuf: [`init`], wbytes: Int64(`init`.count), routesDispatch: dispatch, routesPaths: paths, opts: opts, peerCert: peerCert, prefaceUntil: until, contAt: 0, progressAt: now, activity: 0, rxProgress: 0, bufBytes: 0, watchers: [:], idle: nil)
+        let st = GsConn(tr: tr, dec: H2.acrH2HpackNew(4096), enc: H2.acrH2HpackNew(4096), streams: [:], lastSid: 0, contSid: 0, contChunks: nil, contEs: nil, connRecvWin: gsConnWindow(), connUnacked: 0, connSendWin: 65535, peerInitWin: 65535, peerMaxFrame: 16384, gotSettings: nil, goawayIn: nil, wbuf: [`init`], wbytes: Int64(`init`.count), routesDispatch: dispatch, routesPaths: paths, opts: opts, peerCert: peerCert, prefaceUntil: until, contAt: 0, progressAt: now, activity: 0, rxProgress: 0, bufBytes: 0, watchers: [:], idle: nil, flood: Gc.gsFloodNew())
         monitor(reader)
         return gsLoop(st, reader, 0, 0)
     }

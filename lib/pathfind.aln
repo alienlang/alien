@@ -326,26 +326,75 @@
   ;; Path cost verification and supercover LOS string-pulling simplification
   ;; ---------------------------------------------------------------------------
 
-  ;; Verifies step-by-step grid legality and accumulates exact cardinal and diagonal counts.
-  (def- verify-grid-steps ((g GridMap) (xs i32-vec) (ys i32-vec) (i i64) (n i64)
+  ;; Local inline abs for grid step/LOS arithmetic without cross-module call overhead.
+  (def- iabs ((x i64)) -> i64
+    (if (fx< x 0) (fx- 0 x) x))
+
+  ;; True iff (x, y) lies inside [0, w) x [0, h) and cells[y * w + x] == 0.
+  (def- cell-open? ((cells u8-vec) (w i64) (h i64) (x i64) (y i64)) -> bool
+    (and (fx>= x 0) (fx< x w) (fx>= y 0) (fx< y h)
+         (fx= (u8-vec-ref cells (fx+ (fx* y w) x)) 0)))
+
+  ;; Exact integer rational DDA stepping across every cell touched by the center-to-center segment on unpadded cells.
+  (def- los-cells-step ((cells u8-vec) (p i64) (dx i64) (dy i64)
+                        (sx i64) (sy-step i64) (kx i64) (ky i64)) -> bool
+    (cond
+      ((not (fx= (u8-vec-ref cells p) 0)) nil)
+      ((and (fx= kx dx) (fx= ky dy)) t)
+      (t
+       (let ((lhs (fx* (fx+ (fxshl kx 1) 1) dy))
+             (rhs (fx* (fx+ (fxshl ky 1) 1) dx)))
+         (cond
+           ((fx< lhs rhs) (los-cells-step cells (fx+ p sx) dx dy sx sy-step (fx+ kx 1) ky))
+           ((fx> lhs rhs) (los-cells-step cells (fx+ p sy-step) dx dy sx sy-step kx (fx+ ky 1)))
+           (t
+            (if (and (fx= (u8-vec-ref cells (fx+ p sx)) 0)
+                     (fx= (u8-vec-ref cells (fx+ p sy-step)) 0))
+              (los-cells-step cells (fx+ p (fx+ sx sy-step)) dx dy sx sy-step (fx+ kx 1) (fx+ ky 1))
+              nil)))))))
+
+  ;; Fast unboxed supercover LOS check on hoisted (cells, w, h) matching pg/grid-los? bit-for-bit.
+  (def- los-cells? ((cells u8-vec) (w i64) (h i64) (ax i64) (ay i64) (bx i64) (by i64)) -> bool
+    (if (and (fx>= ax 0) (fx< ax w) (fx>= ay 0) (fx< ay h)
+             (fx>= bx 0) (fx< bx w) (fx>= by 0) (fx< by h))
+      (let* ((ddx (fx- bx ax)) (ddy (fx- by ay))
+             (dx (iabs ddx)) (dy (iabs ddy))
+             (p0 (fx+ (fx* ay w) ax)))
+        (cond
+          ((and (fx<= dx 1) (fx<= dy 1))
+           (and (fx= (u8-vec-ref cells p0) 0)
+                (or (and (fx= dx 0) (fx= dy 0))
+                    (and (fx= (u8-vec-ref cells (fx+ (fx* by w) bx)) 0)
+                         (or (fx= dx 0) (fx= dy 0)
+                             (and (fx= (u8-vec-ref cells (fx+ (fx* ay w) bx)) 0)
+                                  (fx= (u8-vec-ref cells (fx+ (fx* by w) ax)) 0)))))))
+          (t
+           (let ((sx (cond ((fx> ddx 0) 1) ((fx< ddx 0) -1) (t 0)))
+                 (sy (cond ((fx> ddy 0) 1) ((fx< ddy 0) -1) (t 0))))
+             (los-cells-step cells p0 dx dy sx (fx* sy w) 0 0)))))
+      nil))
+
+  ;; Verifies step-by-step grid legality on hoisted (cells, w, h) and accumulates exact cardinal and diagonal counts.
+  (def- verify-grid-steps ((cells u8-vec) (w i64) (h i64) (xs i32-vec) (ys i32-vec)
+                           (i i64) (n i64) (x0 i64) (y0 i64)
                            (diag bool) (cc bool) (ncard i64) (ndiag i64)) -> (res/Result f64 str)
     (if (fx>= i n)
-      (res/Ok (f64+ (f64 ncard) (f64* (f64 ndiag) (f64sqrt 2.0))))
-      (let* ((x0 (i32-vec-ref xs (fx- i 1))) (y0 (i32-vec-ref ys (fx- i 1)))
-             (x1 (i32-vec-ref xs i)) (y1 (i32-vec-ref ys i))
+      (res/Ok (f64+ (f64 ncard) (f64* (f64 ndiag) 1.4142135623730951)))
+      (let* ((x1 (i32-vec-ref xs i)) (y1 (i32-vec-ref ys i))
              (dx (fx- x1 x0)) (dy (fx- y1 y0))
-             (adx (lim/i64-abs dx)) (ady (lim/i64-abs dy)))
+             (adx (iabs dx)) (ady (iabs dy)))
         (cond
-          ((not (pg/grid-walkable? g x1 y1)) (res/Err "pathfind: path visits blocked or OOB cell"))
+          ((not (cell-open? cells w h x1 y1)) (res/Err "pathfind: path visits blocked or OOB cell"))
           ((or (fx> adx 1) (fx> ady 1) (and (fx= adx 0) (fx= ady 0)))
            (res/Err "pathfind: invalid grid step size"))
           ((and (not diag) (fx> adx 0) (fx> ady 0))
            (res/Err "pathfind: diagonal step forbidden in 4-way mode"))
           ((and (fx> adx 0) (fx> ady 0))
-           (if (or cc (and (pg/grid-walkable? g (fx+ x0 dx) y0) (pg/grid-walkable? g x0 (fx+ y0 dy))))
-             (verify-grid-steps g xs ys (fx+ i 1) n diag cc ncard (fx+ ndiag 1))
+           (if (or cc (and (fx= (u8-vec-ref cells (fx+ (fx* y0 w) x1)) 0)
+                           (fx= (u8-vec-ref cells (fx+ (fx* y1 w) x0)) 0)))
+             (verify-grid-steps cells w h xs ys (fx+ i 1) n x1 y1 diag cc ncard (fx+ ndiag 1))
              (res/Err "pathfind: diagonal step cuts an obstacle corner")))
-          (t (verify-grid-steps g xs ys (fx+ i 1) n diag cc (fx+ ncard 1) ndiag))))))
+          (t (verify-grid-steps cells w h xs ys (fx+ i 1) n x1 y1 diag cc (fx+ ncard 1) ndiag))))))
 
   ;; Independently verifies every cell and step of a grid path and returns its exact IEEE-754 cost.
   (def grid-path-cost ((g GridMap) (p GridPath) (diagonal bool) (corner-cut bool)) -> (res/Result f64 str)
@@ -353,19 +402,22 @@
       (cond
         ((not (pg/gridpath-found p)) (res/Err "pathfind: path not found"))
         ((or (fx= (len xs) 0) (not (fx= (len xs) (len ys)))) (res/Err "pathfind: malformed grid path"))
-        ((not (pg/grid-walkable? g (i32-vec-ref xs 0) (i32-vec-ref ys 0)))
-         (res/Err "pathfind: path start is blocked or OOB"))
-        (t (verify-grid-steps g xs ys 1 (len xs) diagonal corner-cut 0 0)))))
+        (t
+         (let ((cells (pg/grid-cells g)) (w (pg/grid-width g)) (h (pg/grid-height g))
+               (x0 (i32-vec-ref xs 0)) (y0 (i32-vec-ref ys 0)))
+           (if (not (cell-open? cells w h x0 y0))
+             (res/Err "pathfind: path start is blocked or OOB")
+             (verify-grid-steps cells w h xs ys 1 (len xs) x0 y0 diagonal corner-cut 0 0)))))))
 
   ;; Verifies every segment of an any-angle or smoothed path with supercover LOS and sums Euclidean lengths.
-  (def- verify-los-steps ((g GridMap) (xs i32-vec) (ys i32-vec) (i i64) (n i64) (acc f64)) -> (res/Result f64 str)
+  (def- verify-los-steps ((cells u8-vec) (w i64) (h i64) (xs i32-vec) (ys i32-vec)
+                          (i i64) (n i64) (x0 i64) (y0 i64) (acc f64)) -> (res/Result f64 str)
     (if (fx>= i n) (res/Ok acc)
-      (let* ((x0 (i32-vec-ref xs (fx- i 1))) (y0 (i32-vec-ref ys (fx- i 1)))
-             (x1 (i32-vec-ref xs i)) (y1 (i32-vec-ref ys i)))
-        (if (not (pg/grid-los? g x0 y0 x1 y1))
+      (let ((x1 (i32-vec-ref xs i)) (y1 (i32-vec-ref ys i)))
+        (if (not (los-cells? cells w h x0 y0 x1 y1))
           (res/Err "pathfind: any-angle segment fails supercover line-of-sight")
           (let ((dx (fx- x1 x0)) (dy (fx- y1 y0)))
-            (verify-los-steps g xs ys (fx+ i 1) n
+            (verify-los-steps cells w h xs ys (fx+ i 1) n x1 y1
               (f64+ acc (f64sqrt (f64 (fx+ (fx* dx dx) (fx* dy dy)))))))))))
 
   ;; Independently verifies every segment of an any-angle grid path via supercover LOS and returns Euclidean cost.
@@ -374,29 +426,61 @@
       (cond
         ((not (pg/gridpath-found p)) (res/Err "pathfind: path not found"))
         ((or (fx= (len xs) 0) (not (fx= (len xs) (len ys)))) (res/Err "pathfind: malformed grid path"))
-        ((not (pg/grid-walkable? g (i32-vec-ref xs 0) (i32-vec-ref ys 0)))
-         (res/Err "pathfind: path start is blocked or OOB"))
-        (t (verify-los-steps g xs ys 1 (len xs) 0.0)))))
+        (t
+         (let ((cells (pg/grid-cells g)) (w (pg/grid-width g)) (h (pg/grid-height g))
+               (x0 (i32-vec-ref xs 0)) (y0 (i32-vec-ref ys 0)))
+           (if (not (cell-open? cells w h x0 y0))
+             (res/Err "pathfind: path start is blocked or OOB")
+             (verify-los-steps cells w h xs ys 1 (len xs) x0 y0 0.0)))))))
+
+  ;; Checks whether extending an already-clear ray (ax, ay) -> (jx, jy) to (nx, ny) stays clear,
+  ;; using exact O(1) incremental checks on monotonic horizontal/vertical/45-degree extensions.
+  ;; Precondition: callers must already have verified los-cells? from (ax, ay) to (jx, jy).
+  (def- los-extend? ((cells u8-vec) (w i64) (h i64) (ax i64) (ay i64) (jx i64) (jy i64) (nx i64) (ny i64)) -> bool
+    (let ((sdx (fx- nx jx)) (sdy (fx- ny jy)) (ddx (fx- jx ax)) (ddy (fx- jy ay)))
+      (cond
+        ((and (fx= ddy 0) (fx= sdy 0)
+              (or (and (fx>= ddx 0) (fx= sdx 1)) (and (fx<= ddx 0) (fx= sdx -1))))
+         (cell-open? cells w h nx ny))
+        ((and (fx= ddx 0) (fx= sdx 0)
+              (or (and (fx>= ddy 0) (fx= sdy 1)) (and (fx<= ddy 0) (fx= sdy -1))))
+         (cell-open? cells w h nx ny))
+        ((and (fx= (iabs ddx) (iabs ddy)) (fx= (iabs sdx) 1) (fx= (iabs sdy) 1)
+              (or (fx= ddx 0) (fx> (fx* ddx sdx) 0))
+              (or (fx= ddy 0) (fx> (fx* ddy sdy) 0)))
+         (and (cell-open? cells w h nx ny)
+              (fx= (u8-vec-ref cells (fx+ (fx* jy w) nx)) 0)
+              (fx= (u8-vec-ref cells (fx+ (fx* ny w) jx)) 0)))
+        (t (los-cells? cells w h ax ay nx ny)))))
 
   ;; Advances j forward while anchor (ax, ay) maintains unobstructed supercover LOS to vertex j.
-  (def- smooth-farthest ((g GridMap) (xs i32-vec) (ys i32-vec) (ax i64) (ay i64) (j i64) (n i64)) -> i64
-    (cond
-      ((fx>= (fx+ j 1) n) j)
-      ((pg/grid-los? g ax ay (i32-vec-ref xs (fx+ j 1)) (i32-vec-ref ys (fx+ j 1)))
-       (smooth-farthest g xs ys ax ay (fx+ j 1) n))
-      (t j)))
+  (def- smooth-farthest ((cells u8-vec) (w i64) (h i64) (xs i32-vec) (ys i32-vec)
+                         (ax i64) (ay i64) (jx i64) (jy i64) (j i64) (n i64)) -> i64
+    (let ((nj (fx+ j 1)))
+      (if (fx>= nj n)
+        j
+        (let ((nx (i32-vec-ref xs nj)) (ny (i32-vec-ref ys nj)))
+          (if (los-extend? cells w h ax ay jx jy nx ny)
+            (smooth-farthest cells w h xs ys ax ay nx ny nj n)
+            j)))))
 
-  ;; Records string-pulled waypoint indices into keep[0..k), returning final count.
-  (def- smooth-collect ((g GridMap) (xs i32-vec) (ys i32-vec) (anchor i64) (n i64)
-                        (keep !i32-vec) (k i64)) -> (pair i32-vec i64)
-    (if (fx>= anchor (fx- n 1))
-      (cons keep k)
+  ;; Records string-pulled waypoint indices into keep[0..k), accumulating exact Euclidean cost on the fly.
+  (def- smooth-collect ((cells u8-vec) (w i64) (h i64) (xs i32-vec) (ys i32-vec)
+                        (anchor i64) (last-i i64) (n i64) (keep !i32-vec) (k i64) (cost f64))
+    -> (values i32-vec i64 f64)
+    (if (fx>= anchor last-i)
+      (values keep k cost)
       (let* ((ax (i32-vec-ref xs anchor)) (ay (i32-vec-ref ys anchor))
-             (last-i (fx- n 1))
-             (nxt (if (pg/grid-los? g ax ay (i32-vec-ref xs last-i) (i32-vec-ref ys last-i))
+             (lx (i32-vec-ref xs last-i)) (ly (i32-vec-ref ys last-i))
+             (nxt (if (los-cells? cells w h ax ay lx ly)
                     last-i
-                    (smooth-farthest g xs ys ax ay (fx+ anchor 1) n))))
-        (smooth-collect g xs ys nxt n (i32-vec-set keep k nxt) (fx+ k 1)))))
+                    (let ((j1 (fx+ anchor 1)))
+                      (smooth-farthest cells w h xs ys ax ay
+                        (i32-vec-ref xs j1) (i32-vec-ref ys j1) j1 n))))
+             (dx (fx- (i32-vec-ref xs nxt) ax))
+             (dy (fx- (i32-vec-ref ys nxt) ay))
+             (ncost (f64+ cost (f64sqrt (f64 (fx+ (fx* dx dx) (fx* dy dy)))))))
+        (smooth-collect cells w h xs ys nxt last-i n (i32-vec-set keep k nxt) (fx+ k 1) ncost))))
 
   ;; Copies selected waypoint coordinates at indices keep[0..k) into a compact i32-vec.
   (def- gather-coords ((src i32-vec) (keep i32-vec) (i i64) (k i64) (dst !i32-vec)) -> !i32-vec
@@ -414,25 +498,23 @@
          (match (grid-los-path-cost g p)
            ((res/Err e) (res/Err e))
            ((res/Ok _)
-            (let* ((n (len xs)))
+            (let ((n (len xs)))
               (if (fx<= n 2)
                 (res/Ok p)
-                (let* ((res-k (smooth-collect g xs ys 0 n (i32-vec-set (i32-vec-make n 0) 0 0) 1))
-                       (keep (car res-k)) (k (cdr res-k))
-                       (nxs (gather-coords xs keep 0 k (i32-vec-make k 0)))
-                       (nys (gather-coords ys keep 0 k (i32-vec-make k 0)))
-                       (sc (match (verify-los-steps g nxs nys 1 k 0.0) ((res/Ok c) c) ((res/Err _) 0.0))))
-                  (res/Ok (pg/make-gridpath t sc nxs nys (pg/gridpath-expanded p))))))))))))
+                (let ((cells (pg/grid-cells g)) (w (pg/grid-width g)) (h (pg/grid-height g)))
+                  (bind (keep k sc) (smooth-collect cells w h xs ys 0 (fx- n 1) n (i32-vec-make n 0) 1 0.0)
+                    (let ((nxs (gather-coords xs keep 0 k (i32-vec-make k 0)))
+                          (nys (gather-coords ys keep 0 k (i32-vec-make k 0))))
+                      (res/Ok (pg/make-gridpath t sc nxs nys (pg/gridpath-expanded p))))))))))))))
 
   ;; Sums verified directed edge weights along a road path sequence.
-  (def- sum-road-edges ((g RoadGraph) (nodes i32-vec) (i i64) (n i64) (acc i64)) -> (res/Result i64 str)
+  (def- sum-road-edges ((g RoadGraph) (nodes i32-vec) (i i64) (n i64) (u i64) (acc i64)) -> (res/Result i64 str)
     (if (fx>= i n) (res/Ok acc)
-      (let* ((u (i32-vec-ref nodes (fx- i 1)))
-             (v (i32-vec-ref nodes i))
+      (let* ((v (i32-vec-ref nodes i))
              (w (pr/road-edge-weight g u v)))
         (if (fx< w 0)
           (res/Err "pathfind: road path traverses missing directed edge")
-          (sum-road-edges g nodes (fx+ i 1) n (fx+ acc w))))))
+          (sum-road-edges g nodes (fx+ i 1) n v (fx+ acc w))))))
 
   ;; Independently validates every vertex and edge of a RoadPath and returns its exact scaled i64 cost.
   (def road-path-cost-i64 ((g RoadGraph) (p RoadPath)) -> (res/Result i64 str)
@@ -440,19 +522,20 @@
       (cond
         ((not (pr/roadpath-found p)) (res/Err "pathfind: road path not found"))
         ((fx= (len nodes) 0) (res/Err "pathfind: empty road path"))
-        ((let ((s (i32-vec-ref nodes 0))) (or (fx< s 0) (fx>= s n)))
-         (res/Err "pathfind: road path vertex out of bounds"))
-        (t (sum-road-edges g nodes 1 (len nodes) 0)))))
+        (t
+         (let ((s (i32-vec-ref nodes 0)))
+           (if (or (fx< s 0) (fx>= s n))
+             (res/Err "pathfind: road path vertex out of bounds")
+             (sum-road-edges g nodes 1 (len nodes) s 0)))))))
 
   ;; Sums verified directed original f64 edge weights along a road path sequence.
-  (def- sum-road-edges-f64 ((g RoadGraph) (nodes i32-vec) (i i64) (n i64) (acc f64)) -> (res/Result f64 str)
+  (def- sum-road-edges-f64 ((g RoadGraph) (nodes i32-vec) (i i64) (n i64) (u i64) (acc f64)) -> (res/Result f64 str)
     (if (fx>= i n) (res/Ok acc)
-      (let* ((u (i32-vec-ref nodes (fx- i 1)))
-             (v (i32-vec-ref nodes i))
+      (let* ((v (i32-vec-ref nodes i))
              (w (pr/road-edge-weight-f64 g u v)))
         (if (f64< w 0.0)
           (res/Err "pathfind: road path traverses missing directed edge")
-          (sum-road-edges-f64 g nodes (fx+ i 1) n (f64+ acc w))))))
+          (sum-road-edges-f64 g nodes (fx+ i 1) n v (f64+ acc w))))))
 
   ;; Independently validates every vertex and edge of a RoadPath and returns its true unrounded f64 cost.
   (def road-path-cost ((g RoadGraph) (p RoadPath)) -> (res/Result f64 str)
@@ -460,6 +543,8 @@
       (cond
         ((not (pr/roadpath-found p)) (res/Err "pathfind: road path not found"))
         ((fx= (len nodes) 0) (res/Err "pathfind: empty road path"))
-        ((let ((s (i32-vec-ref nodes 0))) (or (fx< s 0) (fx>= s n)))
-         (res/Err "pathfind: road path vertex out of bounds"))
-        (t (sum-road-edges-f64 g nodes 1 (len nodes) 0.0))))))
+        (t
+         (let ((s (i32-vec-ref nodes 0)))
+           (if (or (fx< s 0) (fx>= s n))
+             (res/Err "pathfind: road path vertex out of bounds")
+             (sum-road-edges-f64 g nodes 1 (len nodes) s 0.0))))))))
