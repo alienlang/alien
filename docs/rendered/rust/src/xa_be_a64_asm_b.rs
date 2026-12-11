@@ -1780,7 +1780,7 @@ pub fn xa_be_a64_peep_run_r6(xs: Val, cfg: Val, safe_slot_min: Val, fpd_env: Val
         xa_be_a64_peep_run_r6(xs, xa_be_a64_peep_cfg_upgrade(xs, cfg), safe_slot_min, fpd_env, fpd, copy_m, and_m, slot_m0, qslot_m0, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc)
     } else {
         let ins0 = head(xs);
-        let ins = (if copy_m.is_none() { ins0 } else { xa_be_a64_peep_copy_prop(ins0, copy_m) });
+        let ins = (if copy_m.is_none() { ins0 } else { xa_be_a64_peep_copy_prop_fpd(ins0, copy_m, fpd) });
         let r1 = tail(xs);
         let op = head(ins);
         let fpd_hit = (if (!(fpd == 0)) { xa_be_a64_peep_fpd_store_hit_p(ins, fpd) } else { None });

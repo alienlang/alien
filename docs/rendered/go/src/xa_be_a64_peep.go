@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 225 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 229 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2787,16 +2787,20 @@ func xaBeA64OwnRuns(m any, j any, n any, xv any, iv any, ov any, pa any, used an
 	}
 }
 
-// Owners of the new instructions xv[j, e) replacing the input instructions `dv`, on `acc`: a branch or label is unowned
-// (a pass creates and retargets them; the fill gives a branch the code before it, a label the code after it); else
-// position `i` of a one-for-one rewrite (`i >= 0`) of the same opcode takes its input's owner, else D's single owner
-// `one`, else xa-be-a64-own-source (`j0`: the run's first new instruction; for a run far longer than the code it
-// replaced, `long-p`, only an instruction of an opcode D holds takes an owner).
+// Owners of the new instructions xv[j, e) replacing the input instructions `dv`, on `acc`: a label is unowned (fill
+// gives it the code after it); a multi-instruction fused branch keeps the hot AIR owner of the branch it replaced in
+// `dv` (leaving 1-for-1 shrink-wrap retargets and inserted branches nil); a diamond `csel`/`csinc`/`csinv`/`csneg`
+// appended after a kept arm instruction (`dv` empty or deleted join labels only) inherits that arm's hot AIR owner so
+// it is not attributed to the join block; else position `i` of a one-for-one rewrite (`i >= 0`) of the same opcode
+// takes its input's owner, else D's single owner `one`, else xa-be-a64-own-source (`j0`: the run's first new
+// instruction; for a run far longer than the code it replaced, `long-p`, only an instruction of an opcode D holds takes
+// an owner).
 func xaBeA64OwnNewRun(xv any, j0 any, j any, e any, iv any, ov any, dv any, i any, one any, acc any, longP any) any {
 	if (j >= e) {
 		return acc
 	} else {
 		ins := alAt(xv, j)
+		po := func() any { if pairp(acc) { return alHead(acc) }; return nil }()
 		return xaBeA64OwnNewRun(
 			xv,
 			j0,
@@ -2808,8 +2812,14 @@ func xaBeA64OwnNewRun(xv any, j0 any, j any, e any, iv any, ov any, dv any, i an
 			func() any { if (i >= 0) { return alWrap((i + 1)) }; return i }(),
 			one,
 			alCons(func() any {
-				if (alEq(alHead(ins), alSym("lbl")) || alTruthy(xaBeA64EvBrP(ins))) {
+				if alEq(alHead(ins), alSym("lbl")) {
 					return nil
+				} else if alTruthy(xaBeA64EvBrP(ins)) {
+					if ((!alTruthy(longP)) && (alWrap((e - j0)) == 1) && (alLen(dv) > 1)) {
+						return xaBeA64OwnBrOwner(iv, ov, dv, po)
+					} else {
+						return nil
+					}
 				} else if ((alWrap((j + 1)) < e) &&
 					alTruthy(member(
 						alHead(alAt(xv, alWrap((j + 1)))),
@@ -2818,6 +2828,12 @@ func xaBeA64OwnNewRun(xv any, j0 any, j any, e any, iv any, ov any, dv any, i an
 					pairp(xaBeA64EvDstRegs(ins)) &&
 					alTruthy(xaBeA64EvScratchOnlyP(xaBeA64EvDstRegs(ins)))) {
 					return nil
+				} else if (alTruthy(member(alHead(ins), []any{alSym("csel"), alSym("csinc"), alSym("csinv"), alSym("csneg")})) &&
+					alTruthy(xaBeA64OwnAllLblsP(iv, dv, 0)) &&
+					vecp(po) &&
+					(!(alTruthy(alAt(po, 2)))) &&
+					(alAt(po, 0) >= 0)) {
+					return po
 				} else if ((i >= 0) && alEq(alHead(alAt(iv, alAt(dv, i))), alHead(ins))) {
 					return alAt(ov, alAt(dv, i))
 				} else if (!(one == nil)) {
@@ -2832,6 +2848,69 @@ func xaBeA64OwnNewRun(xv any, j0 any, j any, e any, iv any, ov any, dv any, i an
 			}(), acc),
 			longP,
 		)
+	}
+}
+
+// True when every input instruction in dv[i, ..) is a label (no real instruction was replaced in `(pa, qb)`).
+func xaBeA64OwnAllLblsP(iv any, dv any, i any) any {
+	if (i >= alLen(dv)) {
+		return true
+	} else if (!(alEq(alHead(alAt(iv, alAt(dv, i))), alSym("lbl")))) {
+		return nil
+	} else {
+		return xaBeA64OwnAllLblsP(iv, dv, alWrap((i + 1)))
+	}
+}
+
+// Hot AIR owner of the branch in `dv` that a fused or retargeted branch replaced: prefer the last hot branch in `dv`
+// sharing the preceding owner `po`'s block, else the unique block's last hot branch in `dv`, else nil.
+func xaBeA64OwnBrOwner(iv any, ov any, dv any, po any) any {
+	pblk := func() any { if (vecp(po) && (!(alTruthy(alAt(po, 2)))) && (alAt(po, 0) >= 0)) { return alAt(po, 0) }; return -1 }()
+	same := func() any { if (pblk >= 0) { return xaBeA64OwnLastBrBlk(iv, ov, dv, alLen(dv), pblk) }; return nil }()
+	if (!(same == nil)) {
+		return same
+	} else {
+		return xaBeA64OwnUniqBr(iv, ov, dv, 0, alLen(dv), nil)
+	}
+}
+
+// Last hot AIR-owned branch in dv[0, e) whose block id equals `blk`, or nil.
+func xaBeA64OwnLastBrBlk(iv any, ov any, dv any, e any, blk any) any {
+	if (e <= 0) {
+		return nil
+	} else {
+		k := alAt(dv, alWrap((e - 1)))
+		o := alAt(ov, k)
+		if (alTruthy(xaBeA64EvBrP(alAt(iv, k))) &&
+			vecp(o) &&
+			(!(alTruthy(alAt(o, 2)))) &&
+			(alAt(o, 0) == blk)) {
+			return o
+		} else {
+			return xaBeA64OwnLastBrBlk(iv, ov, dv, alWrap((e - 1)), blk)
+		}
+	}
+}
+
+// Last hot AIR-owned branch in dv[i, n) when every hot AIR-owned branch in `dv` shares one block (`best`), else nil.
+func xaBeA64OwnUniqBr(iv any, ov any, dv any, i any, n any, best any) any {
+	if (i >= n) {
+		return best
+	} else {
+		k := alAt(dv, i)
+		o := alAt(ov, k)
+		if (alTruthy(xaBeA64EvBrP(alAt(iv, k))) &&
+			vecp(o) &&
+			(!(alTruthy(alAt(o, 2)))) &&
+			(alAt(o, 0) >= 0)) {
+			if ((best == nil) || (alAt(o, 0) == alAt(best, 0))) {
+				return xaBeA64OwnUniqBr(iv, ov, dv, alWrap((i + 1)), n, o)
+			} else {
+				return nil
+			}
+		} else {
+			return xaBeA64OwnUniqBr(iv, ov, dv, alWrap((i + 1)), n, best)
+		}
 	}
 }
 

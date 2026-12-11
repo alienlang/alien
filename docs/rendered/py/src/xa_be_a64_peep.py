@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 225 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 229 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2027,23 +2027,87 @@ def xa_be_a64_own_runs(m, j, n, xv, iv, ov, pa, used, acc):
             else head(one)
         ), acc, al_bool((al_wrap((e - j)) > al_wrap((al_wrap((2 * nd)) + 2))))))
 
-# Owners of the new instructions xv[j, e) replacing the input instructions `dv`, on `acc`: a branch or label is unowned
-# (a pass creates and retargets them; the fill gives a branch the code before it, a label the code after it); else
-# position `i` of a one-for-one rewrite (`i >= 0`) of the same opcode takes its input's owner, else D's single owner
-# `one`, else xa-be-a64-own-source (`j0`: the run's first new instruction; for a run far longer than the code it
-# replaced, `long-p`, only an instruction of an opcode D holds takes an owner).
+# Owners of the new instructions xv[j, e) replacing the input instructions `dv`, on `acc`: a label is unowned (fill
+# gives it the code after it); a multi-instruction fused branch keeps the hot AIR owner of the branch it replaced in
+# `dv` (leaving 1-for-1 shrink-wrap retargets and inserted branches nil); a diamond `csel`/`csinc`/`csinv`/`csneg`
+# appended after a kept arm instruction (`dv` empty or deleted join labels only) inherits that arm's hot AIR owner so
+# it is not attributed to the join block; else position `i` of a one-for-one rewrite (`i >= 0`) of the same opcode
+# takes its input's owner, else D's single owner `one`, else xa-be-a64-own-source (`j0`: the run's first new
+# instruction; for a run far longer than the code it replaced, `long-p`, only an instruction of an opcode D holds takes
+# an owner).
 def xa_be_a64_own_new_run(xv, j0, j, e, iv, ov, dv, i, one, acc, long_p):
     if (j >= e):
         return acc
     else:
         ins = al_at(xv, j)
+        po = (head(acc) if pairp(acc) else None)
         return xa_be_a64_own_new_run(xv, j0, al_wrap((j + 1)), e, iv, ov, dv, (al_wrap((i + 1)) if (i >= 0) else i), one, cons(
-            (None if (al_eq(head(ins), sym("lbl")) or al_truthy(xa_be_a64_ev_br_p(ins))) else (None if ((al_wrap((j + 1)) < e) and
+            (None if al_eq(head(ins), sym("lbl")) else ((
+                xa_be_a64_own_br_owner(iv, ov, dv, po)
+                if ((not al_truthy(long_p)) and al_num_eq(al_wrap((e - j0)), 1) and (al_len(dv) > 1))
+                else None
+            ) if al_truthy(xa_be_a64_ev_br_p(ins)) else (None if ((al_wrap((j + 1)) < e) and
                 al_truthy(member(head(al_at(xv, al_wrap((j + 1)))), [sym("cmp-i"), sym("cmp-r"), sym("cmn-i"), sym("tst-bm")])) and
                 pairp(xa_be_a64_ev_dst_regs(ins)) and
-                al_truthy(xa_be_a64_ev_scratch_only_p(xa_be_a64_ev_dst_regs(ins)))) else (al_at(ov, al_at(dv, i)) if ((i >= 0) and al_eq(head(al_at(iv, al_at(dv, i))), head(ins))) else (one if (not (one is None)) else (None if al_num_eq(al_len(dv), 0) else (None if (al_truthy(long_p) and (xa_be_a64_own_nth_op(head(ins), iv, dv, 0, 0) < 0)) else al_at(ov, xa_be_a64_own_source(ins, iv, dv, xa_be_a64_own_op_count(xv, j0, j, head(ins), 0))))))))),
+                al_truthy(xa_be_a64_ev_scratch_only_p(xa_be_a64_ev_dst_regs(ins)))) else (po if (al_truthy(member(head(ins), [sym("csel"), sym("csinc"), sym("csinv"), sym("csneg")])) and
+                al_truthy(xa_be_a64_own_all_lbls_p(iv, dv, 0)) and
+                vecp(po) and
+                (not al_truthy(al_at(po, 2))) and
+                (al_at(po, 0) >= 0)) else (al_at(ov, al_at(dv, i)) if ((i >= 0) and al_eq(head(al_at(iv, al_at(dv, i))), head(ins))) else (one if (not (one is None)) else (None if al_num_eq(al_len(dv), 0) else (None if (al_truthy(long_p) and (xa_be_a64_own_nth_op(head(ins), iv, dv, 0, 0) < 0)) else al_at(ov, xa_be_a64_own_source(ins, iv, dv, xa_be_a64_own_op_count(xv, j0, j, head(ins), 0))))))))))),
             acc
         ), long_p)
+
+# True when every input instruction in dv[i, ..) is a label (no real instruction was replaced in `(pa, qb)`).
+def xa_be_a64_own_all_lbls_p(iv, dv, i):
+    if (i >= al_len(dv)):
+        return True
+    elif (not al_eq(head(al_at(iv, al_at(dv, i))), sym("lbl"))):
+        return None
+    else:
+        return xa_be_a64_own_all_lbls_p(iv, dv, al_wrap((i + 1)))
+
+# Hot AIR owner of the branch in `dv` that a fused or retargeted branch replaced: prefer the last hot branch in `dv`
+# sharing the preceding owner `po`'s block, else the unique block's last hot branch in `dv`, else nil.
+def xa_be_a64_own_br_owner(iv, ov, dv, po):
+    pblk = (al_at(po, 0) if (vecp(po) and (not al_truthy(al_at(po, 2))) and (al_at(po, 0) >= 0)) else -1)
+    same = (xa_be_a64_own_last_br_blk(iv, ov, dv, al_len(dv), pblk) if (pblk >= 0) else None)
+    if (not (same is None)):
+        return same
+    else:
+        return xa_be_a64_own_uniq_br(iv, ov, dv, 0, al_len(dv), None)
+
+# Last hot AIR-owned branch in dv[0, e) whose block id equals `blk`, or nil.
+def xa_be_a64_own_last_br_blk(iv, ov, dv, e, blk):
+    if (e <= 0):
+        return None
+    else:
+        k = al_at(dv, al_wrap((e - 1)))
+        o = al_at(ov, k)
+        if (al_truthy(xa_be_a64_ev_br_p(al_at(iv, k))) and
+            vecp(o) and
+            (not al_truthy(al_at(o, 2))) and
+            al_num_eq(al_at(o, 0), blk)):
+            return o
+        else:
+            return xa_be_a64_own_last_br_blk(iv, ov, dv, al_wrap((e - 1)), blk)
+
+# Last hot AIR-owned branch in dv[i, n) when every hot AIR-owned branch in `dv` shares one block (`best`), else nil.
+def xa_be_a64_own_uniq_br(iv, ov, dv, i, n, best):
+    if (i >= n):
+        return best
+    else:
+        k = al_at(dv, i)
+        o = al_at(ov, k)
+        if (al_truthy(xa_be_a64_ev_br_p(al_at(iv, k))) and
+            vecp(o) and
+            (not al_truthy(al_at(o, 2))) and
+            (al_at(o, 0) >= 0)):
+            if ((best is None) or al_num_eq(al_at(o, 0), al_at(best, 0))):
+                return xa_be_a64_own_uniq_br(iv, ov, dv, al_wrap((i + 1)), n, o)
+            else:
+                return None
+        else:
+            return xa_be_a64_own_uniq_br(iv, ov, dv, al_wrap((i + 1)), n, best)
 
 # True when every register name of `rs` is the scratch `x16` or `x17`.
 def xa_be_a64_ev_scratch_only_p(rs):

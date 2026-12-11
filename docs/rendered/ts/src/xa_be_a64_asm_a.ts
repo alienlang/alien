@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 160 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 161 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2556,8 +2556,17 @@ export function xaBeA64PeepCpReg(r: unknown, copyM: unknown): unknown {
   }
 }
 
-/** Forward-propagate active register copies from `copy-m` into read-only GPR operands of `ins`. */
+/** Forward-propagate active register copies from `copy-m` into read-only GPR operands of `ins` (`fpd` = 0 wrapper). */
 export function xaBeA64PeepCopyProp(ins: unknown, copyM: unknown): unknown {
+  return xaBeA64PeepCopyPropFpd(ins, copyM, 0n);
+}
+
+/**
+ * Forward-propagate active register copies from `copy-m` into read-only GPR operands of `ins`, preserving stored value
+ * registers of frame stores (through `x29`, `x17` far-frame addresses, or any `fpd` x29-derived base) so cold-safepoint
+ * save/reload plans keep exact register identity.
+ */
+export function xaBeA64PeepCopyPropFpd(ins: unknown, copyM: unknown, fpd: unknown): unknown {
   if ((copyM === null)) {
     return ins;
   } else {
@@ -2832,7 +2841,8 @@ export function xaBeA64PeepCopyProp(ins: unknown, copyM: unknown): unknown {
       {
         const a = nth(1n, ins);
         const b = nth(2n, ins);
-        const na = ((b === 29n) ? a : xaBeA64PeepCpReg(a, copyM));
+        const fpBase = al_or(xaBeA64PeepFpdSrcP(b, fpd), () => al_bool((b === 17n)));
+        const na = (al_truthy(fpBase) ? a : xaBeA64PeepCpReg(a, copyM));
         const nb = xaBeA64PeepCpReg(b, copyM);
         if (((na === a) && (nb === b))) {
           return ins;
@@ -2873,8 +2883,9 @@ export function xaBeA64PeepCopyProp(ins: unknown, copyM: unknown): unknown {
         const a = nth(1n, ins);
         const b = nth(2n, ins);
         const c = nth(3n, ins);
-        const na = ((c === 29n) ? a : xaBeA64PeepCpReg(a, copyM));
-        const nb = ((c === 29n) ? b : xaBeA64PeepCpReg(b, copyM));
+        const fpBase = al_or(xaBeA64PeepFpdSrcP(c, fpd), () => al_bool((c === 17n)));
+        const na = (al_truthy(fpBase) ? a : xaBeA64PeepCpReg(a, copyM));
+        const nb = (al_truthy(fpBase) ? b : xaBeA64PeepCpReg(b, copyM));
         const nc = xaBeA64PeepCpReg(c, copyM);
         if (((na === a) && (nb === b) && (nc === c))) {
           return ins;

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 160 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 161 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1584,8 +1584,15 @@ pub fn xa_be_a64_peep_cp_reg(r: Val, copy_m: Val) -> Val {
     }
 }
 
-/// Forward-propagate active register copies from `copy-m` into read-only GPR operands of `ins`.
+/// Forward-propagate active register copies from `copy-m` into read-only GPR operands of `ins` (`fpd` = 0 wrapper).
 pub fn xa_be_a64_peep_copy_prop(ins: Val, copy_m: Val) -> Val {
+    xa_be_a64_peep_copy_prop_fpd(ins, copy_m, 0)
+}
+
+/// Forward-propagate active register copies from `copy-m` into read-only GPR operands of `ins`, preserving stored value
+/// registers of frame stores (through `x29`, `x17` far-frame addresses, or any `fpd` x29-derived base) so cold-safepoint
+/// save/reload plans keep exact register identity.
+pub fn xa_be_a64_peep_copy_prop_fpd(ins: Val, copy_m: Val, fpd: Val) -> Val {
     if copy_m.is_none() {
         ins
     } else {
@@ -1710,7 +1717,8 @@ pub fn xa_be_a64_peep_copy_prop(ins: Val, copy_m: Val) -> Val {
         } else if __xar_case_k == sym("stur-x") || __xar_case_k == sym("str-x") || __xar_case_k == sym("stur-w") || __xar_case_k == sym("str-w") || __xar_case_k == sym("stur-h") || __xar_case_k == sym("str-h") || __xar_case_k == sym("stur-b") || __xar_case_k == sym("str-b") {
             let a = nth(1, ins);
             let b = nth(2, ins);
-            let na = (if (b == 29) { a } else { xa_be_a64_peep_cp_reg(a, copy_m) });
+            let fp_base = al_or(xa_be_a64_peep_fpd_src_p(b, fpd), || (b == 17));
+            let na = (if al_truthy(&(fp_base)) { a } else { xa_be_a64_peep_cp_reg(a, copy_m) });
             let nb = xa_be_a64_peep_cp_reg(b, copy_m);
             if ((na == a) && (nb == b)) {
                 ins
@@ -1742,8 +1750,9 @@ pub fn xa_be_a64_peep_copy_prop(ins: Val, copy_m: Val) -> Val {
             let a = nth(1, ins);
             let b = nth(2, ins);
             let c = nth(3, ins);
-            let na = (if (c == 29) { a } else { xa_be_a64_peep_cp_reg(a, copy_m) });
-            let nb = (if (c == 29) { b } else { xa_be_a64_peep_cp_reg(b, copy_m) });
+            let fp_base = al_or(xa_be_a64_peep_fpd_src_p(c, fpd), || (c == 17));
+            let na = (if al_truthy(&(fp_base)) { a } else { xa_be_a64_peep_cp_reg(a, copy_m) });
+            let nb = (if al_truthy(&(fp_base)) { b } else { xa_be_a64_peep_cp_reg(b, copy_m) });
             let nc = xa_be_a64_peep_cp_reg(c, copy_m);
             if ((na == a) && (nb == b) && (nc == c)) {
                 ins

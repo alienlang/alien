@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 44 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 45 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2544,46 +2544,149 @@ func xaBeA64R5LocalPeepSelftest() any {
 	}
 	wide := reverse(nth(0, xaBeA64InitNilSlots(0, 10, []any{nil, nil, nil})))
 	wideEdge := reverse(nth(0, xaBeA64InitNilSlots(119, 127, []any{nil, nil, nil})))
-	return (alEqual(xaBeA64PeepRotateLoops(loopIr, nil), loopOut) &&
-		alEqual(xaBeA64PeepRotateLoops(noRotate, nil), noRotate) &&
-		alEqual(xaBeA64PeepBranchSelect(
-			[]any{alSym("bcond"), "eq", 12},
-			[]any{[]any{alSym("add-i"), 0, 1, 1}, []any{alSym("lbl"), 12}},
-			12,
-		), []any{alSym("csinc"), 0, 0, 1, "eq"}) &&
-		alEqual(xaBeA64PeepBranchSelect(
-			[]any{alSym("bcond"), "ne", 12},
-			[]any{[]any{alSym("movn"), 2, 0, 0}, []any{alSym("lbl"), 12}},
-			12,
-		), []any{alSym("csinv"), 2, 2, 31, "ne"}) &&
-		(xaBeA64PeepBranchSelect(
-			[]any{alSym("bcond"), "eq", 12},
-			[]any{[]any{alSym("mov-rr"), 0, 31}, []any{alSym("lbl"), 12}},
-			12,
-		) == nil) &&
-		(xaBeA64PeepBranchSelect(
-			[]any{alSym("bcond"), "eq", 12},
-			[]any{[]any{alSym("lbl"), 11}, []any{alSym("mov-rr"), 0, 1}, []any{alSym("lbl"), 12}},
-			12,
-		) == nil) &&
-		alEqual(xaBeA64PeepBwdFoldAddrMiddle(adr, mid, mem, 0), []any{alSym("str-rx"), 14, 8, 12, 1}) &&
-		(xaBeA64PeepBwdFoldAddrMiddle(adr, []any{alSym("ldr-rx"), 8, 9, 12, 0}, mem, 0) == nil) &&
-		(xaBeA64PeepBwdFoldAddrMiddle(adr, []any{alSym("ldr-rx"), 14, 9, 13, 0}, mem, 0) == nil) &&
-		(xaBeA64PeepBwdFoldAddrMiddle(adr, mid, mem, xaBeA64PeepGbit(13)) == nil) &&
-		alEqual(xaBeA64PeepFinalReloads(storeIr, -64, nil), storeOut) &&
-		alEqual(xaBeA64PeepFinalReloads(storeIr, -8, nil), storeIr) &&
-		alEqual(wide, []any{
-			[]any{alSym("stur-x"), 16, 29, -16},
-			[]any{alSym("v-dup-gpr"), alSym("d2"), 31, 16},
-			[]any{alSym("stp-q-off"), 31, 31, 29, -3},
-			[]any{alSym("stp-q-off"), 31, 31, 29, -5},
-			[]any{alSym("stur-x"), 16, 29, -88},
-		}) &&
-		alEqual(wideEdge, []any{
-			[]any{alSym("v-dup-gpr"), alSym("d2"), 31, 16},
-			[]any{alSym("stp-q-off"), 31, 31, 29, -62},
-			[]any{alSym("stp-q-off"), 31, 31, 29, -64},
-		}))
+	return alAnd(
+		alEqual(xaBeA64PeepRotateLoops(loopIr, nil), loopOut),
+		func() any {
+			return alAnd(
+				alEqual(xaBeA64PeepRotateLoops(noRotate, nil), noRotate),
+				func() any {
+					return alAnd(
+						alEqual(xaBeA64PeepBranchSelect(
+							[]any{alSym("bcond"), "eq", 12},
+							[]any{[]any{alSym("add-i"), 0, 1, 1}, []any{alSym("lbl"), 12}},
+							12,
+						), []any{alSym("csinc"), 0, 0, 1, "eq"}),
+						func() any {
+							return alAnd(
+								alEqual(xaBeA64PeepBranchSelect(
+									[]any{alSym("bcond"), "ne", 12},
+									[]any{[]any{alSym("movn"), 2, 0, 0}, []any{alSym("lbl"), 12}},
+									12,
+								), []any{alSym("csinv"), 2, 2, 31, "ne"}),
+								func() any {
+									return alAnd(
+										(xaBeA64PeepBranchSelect(
+											[]any{alSym("bcond"), "eq", 12},
+											[]any{[]any{alSym("mov-rr"), 0, 31}, []any{alSym("lbl"), 12}},
+											12,
+										) == nil),
+										func() any {
+											return alAnd(
+												(xaBeA64PeepBranchSelect(
+													[]any{alSym("bcond"), "eq", 12},
+													[]any{[]any{alSym("lbl"), 11}, []any{alSym("mov-rr"), 0, 1}, []any{alSym("lbl"), 12}},
+													12,
+												) == nil),
+												func() any {
+													return alAnd(
+														alEqual(xaBeA64PeepBwdFoldAddrMiddle(adr, mid, mem, 0), []any{alSym("str-rx"), 14, 8, 12, 1}),
+														func() any {
+															return alAnd(
+																(xaBeA64PeepBwdFoldAddrMiddle(adr, []any{alSym("ldr-rx"), 8, 9, 12, 0}, mem, 0) == nil),
+																func() any {
+																	return alAnd(
+																		(xaBeA64PeepBwdFoldAddrMiddle(adr, []any{alSym("ldr-rx"), 14, 9, 13, 0}, mem, 0) == nil),
+																		func() any {
+																			return alAnd(
+																				(xaBeA64PeepBwdFoldAddrMiddle(adr, mid, mem, xaBeA64PeepGbit(13)) == nil),
+																				func() any {
+																					return alAnd(
+																						alEqual(xaBeA64PeepFinalReloads(storeIr, -64, nil), storeOut),
+																						func() any {
+																							return alAnd(
+																								alEqual(xaBeA64PeepFinalReloads(storeIr, -8, nil), storeIr),
+																								func() any {
+																									return alAnd(
+																										alEqual(wide, []any{
+																											[]any{alSym("stur-x"), 16, 29, -16},
+																											[]any{alSym("v-dup-gpr"), alSym("d2"), 31, 16},
+																											[]any{alSym("stp-q-off"), 31, 31, 29, -3},
+																											[]any{alSym("stp-q-off"), 31, 31, 29, -5},
+																											[]any{alSym("stur-x"), 16, 29, -88},
+																										}),
+																										func() any {
+																											return alAnd(
+																												alEqual(wideEdge, []any{
+																													[]any{alSym("v-dup-gpr"), alSym("d2"), 31, 16},
+																													[]any{alSym("stp-q-off"), 31, 31, 29, -62},
+																													[]any{alSym("stp-q-off"), 31, 31, 29, -64},
+																												}),
+																												func() any {
+																													return xaBeA64CspOwnPeepSelftest()
+																												},
+																											)
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Verify csp-v1 owner tracking across diamond csel/csneg and fused tbnz, plus fpd/x17 cold-safepoint save preservation.
+func xaBeA64CspOwnPeepSelftest() any {
+	o7 := []any{7, 1, nil}
+	o8 := []any{8, 0, nil}
+	o9 := []any{9, 0, nil}
+	o12a := []any{12, 0, nil}
+	o12b := []any{12, 3, nil}
+	o12c := []any{12, 4, nil}
+	o16 := []any{16, 0, nil}
+	iMovz := []any{alSym("movz"), 21, 8192, 1}
+	iLdur := []any{alSym("ldur-x"), 0, 19, 6}
+	cselIn := []any{
+		[]any{alSym("bcond"), "gt", 10},
+		[]any{alSym("mov-rr"), 21, 1},
+		[]any{alSym("b"), 11},
+		[]any{alSym("lbl"), 10},
+		iMovz,
+		[]any{alSym("lbl"), 11},
+		iLdur,
+	}
+	cselOin := []any{o7, o7, o7, o8, o8, o9, o9}
+	cselOut := []any{iMovz, []any{alSym("csel"), 21, 21, 1, "gt"}, iLdur}
+	cselOout := xaBeA64OwnStep(cselIn, cselOin, cselOut)
+	csnegOout := xaBeA64OwnStep(cselIn, cselOin, []any{iMovz, []any{alSym("csneg"), 21, 21, 21, "le"}, iLdur})
+	iBl := []any{alSym("bl"), "xfn_1"}
+	iLbl16 := []any{alSym("lbl"), 20}
+	brIn := []any{iBl, []any{alSym("tst-bm"), 0, 54, 0}, []any{alSym("bcond"), "ne", 21}, iLbl16}
+	brOin := []any{o12a, o12b, o12c, o16}
+	brOout := xaBeA64OwnStep(brIn, brOin, []any{iBl, []any{alSym("tbnz"), 0, 10, 21}, iLbl16})
+	swOout := xaBeA64OwnStep(
+		brIn,
+		brOin,
+		[]any{iBl, []any{alSym("cmp-i"), 0, 7}, []any{alSym("cbnz"), 0, 21}, iLbl16},
+	)
+	cm := []any{alCons(10, 3), alCons(12, 3)}
+	fpd8 := xaBeA64PeepGbit(8)
+	return (alEqual(nth(1, cselOout), o8) &&
+		alEqual(nth(1, csnegOout), o8) &&
+		alEqual(nth(1, brOout), o12c) &&
+		(nth(2, swOout) == nil) &&
+		alEqual(xaBeA64PeepCopyPropFpd([]any{alSym("str-x"), 10, 17, 0}, cm, 0), []any{alSym("str-x"), 10, 17, 0}) &&
+		alEqual(xaBeA64PeepCopyPropFpd([]any{alSym("str-x"), 10, 8, 0}, cm, fpd8), []any{alSym("str-x"), 10, 8, 0}) &&
+		alEqual(xaBeA64PeepCopyPropFpd([]any{alSym("stp-off"), 10, 12, 8, -2}, cm, fpd8), []any{alSym("stp-off"), 10, 12, 8, -2}) &&
+		alEqual(xaBeA64PeepCopyPropFpd([]any{alSym("str-x"), 10, 5, 0}, cm, fpd8), []any{alSym("str-x"), 3, 5, 0}))
 }
 
 // Seed parcopy simulator state `(cons regs mem)`: register location `"xN"`/`"dN"` or `(raw-slot k)` (via frame `fr`)

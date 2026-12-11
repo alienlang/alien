@@ -2050,7 +2050,7 @@ func xaBeA64PeepRunR6(xs any, cfg any, safeSlotMin any, fpdEnv any, fpd any, cop
 		)
 	} else {
 		ins0 := alHead(xs)
-		ins := func() any { if (copyM == nil) { return ins0 }; return xaBeA64PeepCopyProp(ins0, copyM) }()
+		ins := func() any { if (copyM == nil) { return ins0 }; return xaBeA64PeepCopyPropFpd(ins0, copyM, fpd) }()
 		r1 := alTail(xs)
 		op := alHead(ins)
 		fpdHit := alAnd((!(fpd == 0)), func() any { return xaBeA64PeepFpdStoreHitP(ins, fpd) })

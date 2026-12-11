@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 225 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 229 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -489,6 +489,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_be_a64_own_used(auto m, auto j, auto n, auto acc);
 [[nodiscard]] AlVal xa_be_a64_own_runs(auto m, auto j, auto n, auto xv, auto iv, auto ov, auto pa, auto used, auto acc);
 [[nodiscard]] AlVal xa_be_a64_own_new_run(auto xv, auto j0, auto j, auto e, auto iv, auto ov, auto dv, auto i, auto one, auto acc, auto long_p);
+[[nodiscard]] AlVal xa_be_a64_own_all_lbls_p(auto iv, auto dv, auto i);
+[[nodiscard]] AlVal xa_be_a64_own_br_owner(auto iv, auto ov, auto dv, auto po);
+[[nodiscard]] AlVal xa_be_a64_own_last_br_blk(auto iv, auto ov, auto dv, auto e, auto blk);
+[[nodiscard]] AlVal xa_be_a64_own_uniq_br(auto iv, auto ov, auto dv, auto i, auto n, auto best);
 [[nodiscard]] AlVal xa_be_a64_ev_scratch_only_p(auto rs);
 [[nodiscard]] AlVal xa_be_a64_own_op_count(auto xv, auto j, auto e, auto op, auto k);
 [[nodiscard]] AlVal xa_be_a64_own_unused(auto i, auto lo, auto used, auto acc);
@@ -3564,16 +3568,20 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Owners of the new instructions xv[j, e) replacing the input instructions `dv`, on `acc`: a branch or label is unowned
-/// (a pass creates and retargets them; the fill gives a branch the code before it, a label the code after it); else
-/// position `i` of a one-for-one rewrite (`i >= 0`) of the same opcode takes its input's owner, else D's single owner
-/// `one`, else xa-be-a64-own-source (`j0`: the run's first new instruction; for a run far longer than the code it
-/// replaced, `long-p`, only an instruction of an opcode D holds takes an owner).
+/// Owners of the new instructions xv[j, e) replacing the input instructions `dv`, on `acc`: a label is unowned (fill
+/// gives it the code after it); a multi-instruction fused branch keeps the hot AIR owner of the branch it replaced in
+/// `dv` (leaving 1-for-1 shrink-wrap retargets and inserted branches nil); a diamond `csel`/`csinc`/`csinv`/`csneg`
+/// appended after a kept arm instruction (`dv` empty or deleted join labels only) inherits that arm's hot AIR owner so
+/// it is not attributed to the join block; else position `i` of a one-for-one rewrite (`i >= 0`) of the same opcode
+/// takes its input's owner, else D's single owner `one`, else xa-be-a64-own-source (`j0`: the run's first new
+/// instruction; for a run far longer than the code it replaced, `long-p`, only an instruction of an opcode D holds takes
+/// an owner).
 [[nodiscard]] AlVal xa_be_a64_own_new_run(auto xv, auto j0, auto j, auto e, auto iv, auto ov, auto dv, auto i, auto one, auto acc, auto long_p) {
   if (j >= e) {
     return acc;
   } else {
     const auto ins = al_at(xv, j);
+    const auto po = al_if(al_is_pair(acc), [&]() { return al_head(acc); }, [&]() { return nullptr; });
     return xa_be_a64_own_new_run(
       xv,
       j0,
@@ -3585,13 +3593,25 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_if((i >= int64_t{0}), [&]() { return al_fx_add(i, int64_t{1}); }, [&]() { return i; }),
       one,
       al_cons([&]() -> AlVal {
-        if (al_eq(al_head(ins), al_sym("lbl")) || al_truthy(xa_be_a64_ev_br_p(ins))) {
+        if (al_eq(al_head(ins), al_sym("lbl"))) {
           return nullptr;
+        } else if (al_truthy(xa_be_a64_ev_br_p(ins))) {
+          if ((!al_truthy(long_p)) && (al_fx_sub(e, j0) == int64_t{1}) && (al_len(dv) > int64_t{1})) {
+            return xa_be_a64_own_br_owner(iv, ov, dv, po);
+          } else {
+            return nullptr;
+          }
         } else if ((al_fx_add(j, int64_t{1}) < e) &&
           al_truthy(al_member(al_head(al_at(xv, al_fx_add(j, int64_t{1}))), sexp(al_sym("cmp-i"), al_sym("cmp-r"), al_sym("cmn-i"), al_sym("tst-bm")))) &&
           al_is_pair(xa_be_a64_ev_dst_regs(ins)) &&
           al_truthy(xa_be_a64_ev_scratch_only_p(xa_be_a64_ev_dst_regs(ins)))) {
           return nullptr;
+        } else if (al_truthy(al_member(al_head(ins), sexp(al_sym("csel"), al_sym("csinc"), al_sym("csinv"), al_sym("csneg")))) &&
+          al_truthy(xa_be_a64_own_all_lbls_p(iv, dv, int64_t{0})) &&
+          al_is_vec(po) &&
+          (!al_truthy(al_at_c<2>(po))) &&
+          (al_at_c<0>(po) >= int64_t{0})) {
+          return po;
         } else if ((i >= int64_t{0}) && al_eq(al_head(al_at(iv, al_at(dv, i))), al_head(ins))) {
           return al_at(ov, al_at(dv, i));
         } else if (!al_is_null(one)) {
@@ -3612,6 +3632,69 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }(), acc),
       long_p
     );
+  }
+}
+
+/// True when every input instruction in dv[i, ..) is a label (no real instruction was replaced in `(pa, qb)`).
+[[nodiscard]] AlVal xa_be_a64_own_all_lbls_p(auto iv, auto dv, auto i) {
+  if (i >= al_len(dv)) {
+    return true;
+  } else if (!(al_eq(al_head(al_at(iv, al_at(dv, i))), al_sym("lbl")))) {
+    return nullptr;
+  } else {
+    return xa_be_a64_own_all_lbls_p(iv, dv, al_fx_add(i, int64_t{1}));
+  }
+}
+
+/// Hot AIR owner of the branch in `dv` that a fused or retargeted branch replaced: prefer the last hot branch in `dv`
+/// sharing the preceding owner `po`'s block, else the unique block's last hot branch in `dv`, else nil.
+[[nodiscard]] AlVal xa_be_a64_own_br_owner(auto iv, auto ov, auto dv, auto po) {
+  const auto pblk = al_if((al_is_vec(po) && (!al_truthy(al_at_c<2>(po))) && (al_at_c<0>(po) >= int64_t{0})), [&]() { return al_at_c<0>(po); }, [&]() { return int64_t{-1}; });
+  const auto same = al_if((pblk >= int64_t{0}), [&]() { return xa_be_a64_own_last_br_blk(iv, ov, dv, al_len(dv), pblk); }, [&]() { return nullptr; });
+  if (!al_is_null(same)) {
+    return same;
+  } else {
+    return xa_be_a64_own_uniq_br(iv, ov, dv, int64_t{0}, al_len(dv), nullptr);
+  }
+}
+
+/// Last hot AIR-owned branch in dv[0, e) whose block id equals `blk`, or nil.
+[[nodiscard]] AlVal xa_be_a64_own_last_br_blk(auto iv, auto ov, auto dv, auto e, auto blk) {
+  if (e <= int64_t{0}) {
+    return nullptr;
+  } else {
+    const auto k = al_at(dv, al_fx_sub(e, int64_t{1}));
+    const auto o = al_at(ov, k);
+    if (al_truthy(xa_be_a64_ev_br_p(al_at(iv, k))) &&
+      al_is_vec(o) &&
+      (!al_truthy(al_at_c<2>(o))) &&
+      (al_at_c<0>(o) == blk)) {
+      return o;
+    } else {
+      return xa_be_a64_own_last_br_blk(iv, ov, dv, al_fx_sub(e, int64_t{1}), blk);
+    }
+  }
+}
+
+/// Last hot AIR-owned branch in dv[i, n) when every hot AIR-owned branch in `dv` shares one block (`best`), else nil.
+[[nodiscard]] AlVal xa_be_a64_own_uniq_br(auto iv, auto ov, auto dv, auto i, auto n, auto best) {
+  if (i >= n) {
+    return best;
+  } else {
+    const auto k = al_at(dv, i);
+    const auto o = al_at(ov, k);
+    if (al_truthy(xa_be_a64_ev_br_p(al_at(iv, k))) &&
+      al_is_vec(o) &&
+      (!al_truthy(al_at_c<2>(o))) &&
+      (al_at_c<0>(o) >= int64_t{0})) {
+      if (al_is_null(best) || (al_at_c<0>(o) == al_at_c<0>(best))) {
+        return xa_be_a64_own_uniq_br(iv, ov, dv, al_fx_add(i, int64_t{1}), n, o);
+      } else {
+        return nullptr;
+      }
+    } else {
+      return xa_be_a64_own_uniq_br(iv, ov, dv, al_fx_add(i, int64_t{1}), n, best);
+    }
   }
 }
 

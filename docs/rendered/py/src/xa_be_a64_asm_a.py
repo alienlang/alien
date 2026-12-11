@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 160 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 161 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1396,8 +1396,14 @@ def xa_be_a64_peep_cp_reg(r, copy_m):
         else:
             return r
 
-# Forward-propagate active register copies from `copy-m` into read-only GPR operands of `ins`.
+# Forward-propagate active register copies from `copy-m` into read-only GPR operands of `ins` (`fpd` = 0 wrapper).
 def xa_be_a64_peep_copy_prop(ins, copy_m):
+    return xa_be_a64_peep_copy_prop_fpd(ins, copy_m, 0)
+
+# Forward-propagate active register copies from `copy-m` into read-only GPR operands of `ins`, preserving stored value
+# registers of frame stores (through `x29`, `x17` far-frame addresses, or any `fpd` x29-derived base) so cold-safepoint
+# save/reload plans keep exact register identity.
+def xa_be_a64_peep_copy_prop_fpd(ins, copy_m, fpd):
     if (copy_m is None):
         return ins
     else:
@@ -1509,7 +1515,8 @@ def xa_be_a64_peep_copy_prop(ins, copy_m):
         elif al_equal(__xar_case_k, sym("stur-x")) or al_equal(__xar_case_k, sym("str-x")) or al_equal(__xar_case_k, sym("stur-w")) or al_equal(__xar_case_k, sym("str-w")) or al_equal(__xar_case_k, sym("stur-h")) or al_equal(__xar_case_k, sym("str-h")) or al_equal(__xar_case_k, sym("stur-b")) or al_equal(__xar_case_k, sym("str-b")):
             a = nth(1, ins)
             b = nth(2, ins)
-            na = (a if al_num_eq(b, 29) else xa_be_a64_peep_cp_reg(a, copy_m))
+            fp_base = al_or(xa_be_a64_peep_fpd_src_p(b, fpd), lambda: al_bool(al_num_eq(b, 17)))
+            na = (a if al_truthy(fp_base) else xa_be_a64_peep_cp_reg(a, copy_m))
             nb = xa_be_a64_peep_cp_reg(b, copy_m)
             if (al_num_eq(na, a) and al_num_eq(nb, b)):
                 return ins
@@ -1538,8 +1545,9 @@ def xa_be_a64_peep_copy_prop(ins, copy_m):
             a = nth(1, ins)
             b = nth(2, ins)
             c = nth(3, ins)
-            na = (a if al_num_eq(c, 29) else xa_be_a64_peep_cp_reg(a, copy_m))
-            nb = (b if al_num_eq(c, 29) else xa_be_a64_peep_cp_reg(b, copy_m))
+            fp_base = al_or(xa_be_a64_peep_fpd_src_p(c, fpd), lambda: al_bool(al_num_eq(c, 17)))
+            na = (a if al_truthy(fp_base) else xa_be_a64_peep_cp_reg(a, copy_m))
+            nb = (b if al_truthy(fp_base) else xa_be_a64_peep_cp_reg(b, copy_m))
             nc = xa_be_a64_peep_cp_reg(c, copy_m)
             if (al_num_eq(na, a) and al_num_eq(nb, b) and al_num_eq(nc, c)):
                 return ins

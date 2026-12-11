@@ -2018,7 +2018,7 @@ fun xaBeA64PeepRunR6(xs: Any?, cfg: Any?, safeSlotMin: Any?, fpdEnv: Any?, fpd: 
         }
         else -> {
             val ins0 = xs.first
-            val ins = if (copyM == null) ins0 else xaBeA64PeepCopyProp(ins0, copyM)
+            val ins = if (copyM == null) ins0 else xaBeA64PeepCopyPropFpd(ins0, copyM, fpd)
             val r1 = xs.second
             val op = ins.first
             val fpdHit = (!(fpd == 0L) && xaBeA64PeepFpdStoreHitP(ins, fpd) != null)

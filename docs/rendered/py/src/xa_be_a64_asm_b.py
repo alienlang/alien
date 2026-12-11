@@ -1607,7 +1607,7 @@ def xa_be_a64_peep_run_r6(xs, cfg, safe_slot_min, fpd_env, fpd, copy_m, and_m, s
         return xa_be_a64_peep_run_r6(xs, xa_be_a64_peep_cfg_upgrade(xs, cfg), safe_slot_min, fpd_env, fpd, copy_m, and_m, slot_m0, qslot_m0, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc)
     else:
         ins0 = head(xs)
-        ins = (ins0 if (copy_m is None) else xa_be_a64_peep_copy_prop(ins0, copy_m))
+        ins = (ins0 if (copy_m is None) else xa_be_a64_peep_copy_prop_fpd(ins0, copy_m, fpd))
         r1 = tail(xs)
         op = head(ins)
         fpd_hit = (xa_be_a64_peep_fpd_store_hit_p(ins, fpd) if (not al_num_eq(fpd, 0)) else None)
