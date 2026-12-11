@@ -244,13 +244,14 @@
                  (probe-left-join lrows left-col hm max-rows 0 nil))))))))))
 
   ;; Build composite string key + key vector for multi-column GROUP BY columns `gcols` on row `rv` (tail-rec).
+  ;; Length-prefixes each component so embedded control bytes (e.g. 0x1F) never collide across columns.
   (def- build-group-key ((rv (vec dbt/DbVal)) (gcols (list i64)) (i i64) (ks (!vec dbt/DbVal))
                          (sb !strbuf)) -> (pair str (vec dbt/DbVal))
     (if (null gcols)
       (cons (strbuf-to-str sb) ks)
       (let* ((v (vec-ref rv (car gcols)))
              (vk (dbval-key v))
-             ((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-str! sb vk) 31)))
+             ((sb1 !strbuf) (strbuf-push-str! (strbuf-push-u32! sb (len vk)) vk)))
         (build-group-key rv (cdr gcols) (fx+ i 1) (vec-set ks i v) sb1))))
 
   ;; Order two DbVals (`-1`, `0`, `1`) for MIN/MAX and ORDER BY (reusing `dbt/dbval-compare`).
@@ -404,16 +405,21 @@
           idx
           (find-col-idx (cdr cols) target (fx+ idx 1))))))
 
-  ;; Parse decimal signed integer token (returns nil if invalid).
+  ;; Parse decimal signed 61-bit integer token without wraparound (returns nil if invalid or out of i61 range).
   (def- parse-i64-tok ((s str) (i i64) (n i64) (neg bool) (acc i64) (got bool)) -> (? i64)
     (cond
-      ((fx>= i n) (if got (if neg (fx- 0 acc) acc) nil))
+      ((fx>= i n) (if got acc nil))
       ((and (fx= i 0) (fx= (byte s 0) 45)) (parse-i64-tok s 1 n t 0 nil))
       (t
        (let ((c (byte s i)))
-         (if (and (fx>= c 48) (fx<= c 57))
-           (parse-i64-tok s (fx+ i 1) n neg (fx+ (fx* acc 10) (fx- c 48)) t)
-           nil)))))
+         (if (or (fx< c 48) (fx> c 57))
+           nil
+           (let ((d (fx- c 48)))
+             (cond
+               ((and neg (or (fx< acc -115292150460684697) (and (fx= acc -115292150460684697) (fx> d 6)))) nil)
+               ((and (not neg) (or (fx> acc 115292150460684697) (and (fx= acc 115292150460684697) (fx> d 5)))) nil)
+               (neg (parse-i64-tok s (fx+ i 1) n t (fx- (fx* acc 10) d) t))
+               (t (parse-i64-tok s (fx+ i 1) n nil (fx+ (fx* acc 10) d) t)))))))))
 
   ;; Parse SQL literal token (`'text'`, `NULL`, `TRUE`, `FALSE`, or integer) into `DbVal`.
   (def- parse-sql-lit ((tok str)) -> (res/Result dbt/DbVal SqlErr)
@@ -518,6 +524,10 @@
        (if (null cur) (res/Err (SqlParseErr)) (parse-sel-items (cdr ts) nil (cons (reverse cur) acc))))
       (t (parse-sel-items (cdr ts) (cons (car ts) cur) acc))))
 
+  ;; True iff op is a supported binary SQL WHERE comparison operator.
+  (def- valid-where-op-p ((op str)) -> bool
+    (or (equal op "=") (equal op "!=") (equal op "<>") (equal op "<") (equal op "<=") (equal op ">") (equal op ">=")))
+
   ;; Parse optional `WHERE col (IS [NOT] NULL | op lit) [AND ...]` clause (tail-rec).
   (def- parse-where ((ts (list str)) (cols (list str)) (acc (list (pair i64 (pair str dbt/DbVal))))) -> (res/Result (pair (list (pair i64 (pair str dbt/DbVal))) (list str)) SqlErr)
     (if (or (null ts) (null (cdr ts)) (null (cdr (cdr ts))))
@@ -543,6 +553,7 @@
                     (parse-where (cdr rest) cols acc1)
                     (res/Ok (cons (reverse acc1) rest)))))
                (t (res/Err (SqlParseErr))))))
+          ((not (valid-where-op-p op)) (res/Err (SqlParseErr)))
           (t
            (let ((ltok (car (cdr (cdr ts))))
                  (rest (cdr (cdr (cdr ts)))))
@@ -671,6 +682,13 @@
   (def- proj-labels ((ps (list (pair str (pair i64 i64)))) (acc (list str))) -> (list str)
     (if (null ps) (reverse acc) (proj-labels (cdr ps) (cons (car (car ps)) acc))))
 
+  ;; True iff any parsed SELECT projection item is the wildcard `*` (agg-code -1).
+  (def- projs-has-star-p ((ps (list (pair str (pair i64 i64))))) -> bool
+    (cond
+      ((null ps) nil)
+      ((fx< (car (cdr (car ps))) 0) t)
+      (t (projs-has-star-p (cdr ps)))))
+
   ;; Extract plain column indices from parsed projections (tail-rec).
   (def- proj-plain-cidxs ((ps (list (pair str (pair i64 i64)))) (acc (list i64))) -> (list i64)
     (if (null ps) (reverse acc) (proj-plain-cidxs (cdr ps) (cons (cdr (cdr (car ps))) acc))))
@@ -716,7 +734,7 @@
               ((res/Err e) (res/Err e))
               ((res/Ok lpr)
                (let ((rem2 (cdr lpr)))
-                 (if (and (not (null rem2)) (not (equal (car rem2) ";")))
+                 (if (and (not (null rem2)) (not (and (equal (car rem2) ";") (null (cdr rem2)))))
                    (res/Err (SqlParseErr))
                    (res/Ok (make-sqlresult (str-list-to-vec out-cols 0 (vec-make (len out-cols) ""))
                                            (car lpr))))))))))))
@@ -814,6 +832,7 @@
                                    (finish-order-limit rest2 out-cols out-rows)))))
                              ((and (fx= (len projs) 1) (fx= (car (cdr (car projs))) -1))
                               (finish-order-limit rest2 cols rows1))
+                             ((projs-has-star-p projs) (res/Err (SqlBadExpr)))
                              (t
                               (let* ((cidxs (proj-plain-cidxs projs nil))
                                      (out-rows (proj-rows rows1 cidxs (len cidxs) nil))
