@@ -3226,6 +3226,13 @@ function xrtWave1CoreTailJobs(repo: unknown, needCd: unknown, envS: unknown): un
       "o1mvleaf",
       xrtAlnScript(repo, "tests/multi_target/o1_mv_leaf_and_abi_r4_test.aln", null),
       envS
+    ]),
+    xrtMkJob(sym("temp-cmd"), "ra-coalesce-loop-spills", "", [
+      repo,
+      needCd,
+      "racoal",
+      xrtAlnScript(repo, "tests/multi_target/ra_coalesce_loop_spills_test.aln", null),
+      envS
     ])
   ];
 }

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 290 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 302 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -57,6 +57,7 @@ func alEqual(a, b any) bool { // structural equality
 		return alEq(a, b)
 	}
 }
+func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
@@ -3741,7 +3742,7 @@ func xaAirRaTgtColdCallsP(target any) any {
 }
 
 // `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on targets with cold-safepoint calls
-// (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than 24 calls, or it has a
+// (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than 2 calls, or it has a
 // handler, catch or arena region.
 func xaAirRaXcMarkExitCalls(airFn any, target any) any {
 	blocks := xaAirFnBlocks(airFn)
@@ -3978,11 +3979,10 @@ func xaAirRaEcwBlks(ord any, blks any, dv any, m any) any {
 	}
 }
 
-// The linear-scan context `cx` (xa-air-ra-lx-context) extended for a multi-block function with slot 14, the edge-copy
-// weight map of `blks` laid out in `ord` (nil without edge copies or with vreg IDs past 2^24), and slot 15, true when
-// an edge-copy partner outranks a soft copy hint (AArch64: three-address ops, so a tie saves no move of its own), and
-// slots 16 and 17, the tie-children and edge-copy maps of `ivs` (xa-air-ra-chain-maps) for xa-air-ra-lx-chain-partner.
-func xaAirRaLxLoopCx(cx any, target any, ord any, blks any, nv any, ivs any) any {
+// Extends linear-scan context `cx` with slot 14 (edge-copy weights), slot 15 (partner-before-tie flag on non-x86-64),
+// slots 16 and 17 (tie-children and edge-copy maps), and slot 18 (hot-end position excluding cold tail blocks for
+// active-range spill density).
+func xaAirRaLxLoopCx(cx any, target any, ord any, blks any, blkSpans any, nv any, ivs any) any {
 	if ((nv >= 16777216) || (!(alTruthy(xaAirRaHasAnyEcsP(ord, blks))))) {
 		return cx
 	} else {
@@ -4006,78 +4006,74 @@ func xaAirRaLxLoopCx(cx any, target any, ord any, blks any, nv any, ivs any) any
 			(!(alEqual(xaAirRaTgtName(target), "x86-64"))),
 			alHead(ch),
 			alTail(ch),
+			xaAirRaHotEnd(ord, blks, blkSpans, -1),
 		}
 	}
 }
 
-// `(children . eouts)` of the intervals `ivs`: vreg -> the vregs whose tie or copy hint names it, and vreg -> the block
-// parameters it is edge-copied into (only for vregs with some).
+// `(children . eouts)` of the intervals `ivs`: vreg -> the vregs whose primary or commutative tie hint names it, and
+// vreg -> the block parameters it is edge-copied into (only for vregs with some).
 func xaAirRaChainMaps(ivs any, ch any, eo any) any {
 	if (ivs == nil) {
 		return alCons(ch, eo)
 	} else {
 		iv := alHead(ivs)
+		vid := alVecRef(iv, 0)
 		t0 := alVecRef(iv, 7)
+		t2 := xaAirRaIvTied2(iv)
+		ch1 := func() any { if numberp(t0) { return alPut(ch, t0, alCons(vid, alGet(ch, t0))) }; return ch }()
+		ch2 := func() any { if (numberp(t2) && (!(alEqual(t2, t0)))) { return alPut(ch1, t2, alCons(vid, alGet(ch1, t2))) }; return ch1 }()
 		out := xaAirRaIvEout(iv)
 		return xaAirRaChainMaps(
 			alTail(ivs),
-			func() any { if numberp(t0) { return alPut(ch, t0, alCons(alVecRef(iv, 0), alGet(ch, t0))) }; return ch }(),
-			func() any { if (out == nil) { return eo }; return alPut(eo, alVecRef(iv, 0), out) }(),
+			ch2,
+			func() any { if (out == nil) { return eo }; return alPut(eo, vid, out) }(),
 		)
 	}
 }
 
-// Lookahead coalescing hint for `iv` (whose own hints failed): the register of the first allocated block parameter that
-// a value tied to `iv` (transitively, breadth first, up to 12 values) is edge-copied into, when `iv` fits in it and it is
-// eligible; that value can then take `iv`'s register through its tie and the edge copy becomes a self-move. -1 if none.
+// Lookahead coalescing hint for `iv`: the register of the heaviest already-allocated block parameter reachable from `iv`
+// via tie hints and multi-hop edge-copy chains (breadth first, up to 12 visits) that `iv` fits in and is eligible; -1 if none.
 func xaAirRaLxChainPartner(iv any, cmask any, active any, rs any, s any, cm any, locMap any, idxM any, cx any) any {
 	if (alLen(cx) < 18) {
 		return -1
 	} else {
 		eligible := xaAirRaBmAndnot(cmask, cm)
-		ch := alVecRef(cx, 16)
-		if ((eligible == 0) || (alGet(ch, alVecRef(iv, 0)) == nil)) {
+		if (eligible == 0) {
 			return -1
 		} else {
-			return xaAirRaChainWalk(
-				alGet(ch, alVecRef(iv, 0)),
-				nil,
-				12,
-				ch,
-				alVecRef(cx, 17),
-				eligible,
-				active,
-				rs,
-				s,
-				locMap,
-				idxM,
-			)
+			return xaAirRaLxChainPartnerCore(iv, alVecRef(iv, 0), eligible, active, rs, s, locMap, idxM, cx)
 		}
 	}
 }
 
-// Breadth-first walk of xa-air-ra-lx-chain-partner over the queue `q` (then `nq`, reversed) with `k` visits left.
-func xaAirRaChainWalk(q any, nq any, k any, ch any, eo any, eligible any, active any, rs any, s any, locMap any, idxM any) any {
+// Breadth-first walk of xa-air-ra-lx-chain-partner over queue `q` (then `nq`), skipping visited vregs in `seen`.
+func xaAirRaChainWalk(q any, nq any, seen any, k any, ch any, eo any, ecw any, eligible any, active any, rs any, s any, locMap any, idxM any) any {
 	if (k <= 0) {
 		return -1
 	} else if (q == nil) {
 		if (nq == nil) {
 			return -1
 		} else {
-			return xaAirRaChainWalk(reverse(nq), nil, k, ch, eo, eligible, active, rs, s, locMap, idxM)
+			return xaAirRaChainWalk(reverse(nq), nil, seen, k, ch, eo, ecw, eligible, active, rs, s, locMap, idxM)
 		}
+	} else if alTruthy(xaAirRaMemqInt(alHead(q), seen)) {
+		return xaAirRaChainWalk(alTail(q), nq, seen, k, ch, eo, ecw, eligible, active, rs, s, locMap, idxM)
 	} else {
 		v := alHead(q)
-		r := xaAirRaChainFit(alGet(eo, v), eligible, active, rs, s, locMap, idxM)
+		outs := alGet(eo, v)
+		r := xaAirRaChainFit(outs, v, ecw, eligible, active, rs, s, locMap, idxM, -1, 0)
 		if (r >= 0) {
 			return r
 		} else {
 			return xaAirRaChainWalk(
 				alTail(q),
-				xaRevPrepend(alGet(ch, v), nq),
+				xaRevPrepend(alGet(ch, v), xaRevPrepend(outs, nq)),
+				alCons(v, seen),
 				alWrap((k - 1)),
 				ch,
 				eo,
+				ecw,
 				eligible,
 				active,
 				rs,
@@ -4089,19 +4085,23 @@ func xaAirRaChainWalk(q any, nq any, k any, ch any, eo any, eligible any, active
 	}
 }
 
-// First eligible register held by a parameter of `ps` that ranges `rs` fit in, or -1.
-func xaAirRaChainFit(ps any, eligible any, active any, rs any, s any, locMap any, idxM any) any {
+// Heaviest eligible register held by an allocated parameter in `ps` (copied from `src`) that ranges `rs` fit in, or -1.
+func xaAirRaChainFit(ps any, src any, ecw any, eligible any, active any, rs any, s any, locMap any, idxM any, best any, bestW any) any {
 	if (ps == nil) {
-		return -1
+		return best
 	} else {
-		l := alGet(locMap, alHead(ps))
+		q := alHead(ps)
+		l := alGet(locMap, q)
 		i := func() any { if stringp(l) { return alGet(idxM, l) }; return nil }()
+		w0 := func() any { if (ecw == nil) { return 1 }; return alGet(ecw, xaAirRaEcwKey(q, src)) }()
+		w := func() any { if (w0 == nil) { return 1 }; return w0 }()
 		if ((!(i == nil)) &&
+			(w > bestW) &&
 			(!((eligible & alWrap(alShl(1, i))) == 0)) &&
 			alTruthy(xaAirRaLxFitsP(alVecRef(active, i), rs, s))) {
-			return i
+			return xaAirRaChainFit(alTail(ps), src, ecw, eligible, active, rs, s, locMap, idxM, i, w)
 		} else {
-			return xaAirRaChainFit(alTail(ps), eligible, active, rs, s, locMap, idxM)
+			return xaAirRaChainFit(alTail(ps), src, ecw, eligible, active, rs, s, locMap, idxM, best, bestW)
 		}
 	}
 }
@@ -5041,7 +5041,7 @@ func xaAirRaLxRefillPick(cands any, elig int64, occ any, rs any) int64 {
 // local
 func xaAirRaLxRefillLoop(pairs any, cx any, locMap any, occ any, used int64, rem any) any {
 	if (pairs == nil) {
-		return []any{locMap, rem, used}
+		return []any{locMap, rem, used, occ}
 	} else {
 		p := alHead(pairs)
 		w := alWrap((0 - alHead(p)))
@@ -5065,7 +5065,7 @@ func xaAirRaLxRefillLoop(pairs any, cx any, locMap any, occ any, used int64, rem
 			pmask := alVecRef(cx, 7)
 			cmask := func() any {
 				if alTruthy(hot) {
-					return alVecRef(pmask, 0)
+					return alVecRef(pmask, 1)
 				} else if (alTruthy(valP) && alHas(alVecRef(cx, 13), xaAirRaIvClass(iv))) {
 					return xaAirRaBmAndnot(alVecRef(pmask, 1), alVecRef(pmask, 0))
 				} else {
@@ -5075,9 +5075,13 @@ func xaAirRaLxRefillLoop(pairs any, cx any, locMap any, occ any, used int64, rem
 			elig := xaAirRaBmAndnot(cmask, xaAirRaLxClobMask(iv, cx))
 			elig1 := (elig & (alVecRef(cx, 10) | used))
 			fi := xaAirRaLxCandIdx(alVecRef(iv, 6), alVecRef(cx, 5), elig1)
+			tl := func() any { if (alVecRef(iv, 7) == nil) { return nil }; return alGet(locMap, alVecRef(iv, 7)) }()
+			ti := func() any { if stringp(tl) { return xaAirRaLxCandIdx(tl, alVecRef(cx, 5), elig1) }; return -1 }()
 			r0 := func() any {
 				if ((fi >= 0) && alTruthy(xaAirRaLxFitsAllP(alVecRef(occ, fi), rs))) {
 					return fi
+				} else if ((ti >= 0) && alTruthy(xaAirRaLxFitsAllP(alVecRef(occ, ti), rs))) {
+					return ti
 				} else if (!(elig1 == 0)) {
 					return xaAirRaLxRefillPick(cands, elig1, occ, rs)
 				} else {
@@ -5124,7 +5128,8 @@ func xaAirRaLxRefillSpills(sortedIvs any, cx any, st any) any {
 			alVecRef(st, 4),
 			nil,
 		)
-		return []any{nth(0, res), alVecRef(st, 1), nth(1, res), wm, nth(2, res), alVecRef(st, 5)}
+		lm1 := xaAirRaLxRecoalLoop(sortedIvs, cx, nth(0, res), nth(3, res), nth(2, res))
+		return []any{lm1, alVecRef(st, 1), nth(1, res), wm, nth(2, res), alVecRef(st, 5)}
 	}
 }
 
@@ -5284,6 +5289,307 @@ func xaAirRaRematPresplitKeepBlks(split any, defs any, target any, airFn any) an
 				)
 			}
 		}
+	}
+}
+
+// True when `op dsts args` is a spilled-only rematerializable `i64` constant `(l.add (i K) (i 0))` (any 64-bit `K` on
+// x86-64 via single-insn `mov`/`movabs`; 16-bit single-insn `movz`/`movn` range on AArch64).
+func xaAirRaRematI64P(op any, dsts any, args any, tname any) any {
+	return alAnd(
+		alEqual(op, "l.add"),
+		func() any {
+			return alAnd(
+				pairp(dsts),
+				func() any {
+					return alAnd(
+						(alTail(dsts) == nil),
+						func() any {
+							return alAnd(
+								alEqual(alStr(nth(1, alHead(dsts))), "i64"),
+								func() any {
+									return alAnd(
+										pairp(args),
+										func() any {
+											return alAnd(
+												pairp(alTail(args)),
+												func() any {
+													return alAnd(
+														(alTail(alTail(args)) == nil),
+														func() any {
+															return alAnd(
+																pairp(alHead(args)),
+																func() any {
+																	return alAnd(
+																		alEq(alHead(alHead(args)), alSym("imm-i")),
+																		func() any {
+																			return alAnd(
+																				pairp(alTail(alHead(args))),
+																				func() any {
+																					return alAnd(
+																						pairp(nth(1, args)),
+																						func() any {
+																							return alAnd(
+																								alEq(alHead(nth(1, args)), alSym("imm-i")),
+																								func() any {
+																									return alAnd(
+																										pairp(alTail(nth(1, args))),
+																										func() any {
+																											return alAnd(
+																												alEqual(nth(1, nth(1, args)), 0),
+																												func() any {
+																													return func() any {
+																														k := nth(1, alHead(args))
+																														return (numberp(k) && (!f64p(k)) && (alEqual(tname, "x86-64") || ((k >= -65536) && (k < 65536))))
+																													}()
+																												},
+																											)
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// True when `ins` is a wide 64-bit `i64` constant (needs 10-byte `movabs` on x86-64).
+// local
+func xaAirRaRematWideI64P(ins any) any {
+	return alAnd(
+		(!(ins == nil)),
+		func() any {
+			return alAnd(
+				alEqual(alStr(xaAirInstOp(ins)), "l.add"),
+				func() any {
+					return func() any {
+						args := xaAirInstArgs(ins)
+						return alAnd(
+							pairp(args),
+							func() any {
+								return alAnd(
+									pairp(alHead(args)),
+									func() any {
+										return alAnd(
+											alEq(alHead(alHead(args)), alSym("imm-i")),
+											func() any {
+												return func() any {
+													k := nth(1, alHead(args))
+													return ((k < -2147483648) || (k >= 2147483648))
+												}()
+											},
+										)
+									},
+								)
+							},
+						)
+					}()
+				},
+			)
+		},
+	)
+}
+
+// Drops wide 64-bit `i64` constants with more than `max-uses` uses from `split` to avoid code bloat.
+// local
+func xaAirRaRematPruneWideI64(ks any, defs any, cnts any, maxUses int64, split any) any {
+	if (ks == nil) {
+		return split
+	} else if (alTruthy(xaAirRaRematWideI64P(alGet(defs, alHead(ks)))) &&
+		alTruthy(func() any {
+			c := alGet(cnts, alHead(ks))
+			return ((!(c == nil)) && (c > maxUses))
+		}())) {
+		return xaAirRaRematPruneWideI64(alTail(ks), defs, cnts, maxUses, alDel(split, alHead(ks)))
+	} else {
+		return xaAirRaRematPruneWideI64(alTail(ks), defs, cnts, maxUses, split)
+	}
+}
+
+// True when any key of `ks` maps in `defs` to a wide 64-bit `i64` constant.
+// local
+func xaAirRaRematAnyWideI64P(ks any, defs any) any {
+	if (ks == nil) {
+		return nil
+	} else if alTruthy(xaAirRaRematWideI64P(alGet(defs, alHead(ks)))) {
+		return true
+	} else {
+		return xaAirRaRematAnyWideI64P(alTail(ks), defs)
+	}
+}
+
+// Prunes high-fanout wide 64-bit `i64` constants (> 8 uses) from spill-driven rematerialization set `split`.
+func xaAirRaRematFilterI64(blocks any, nb int64, defs any, split any) any {
+	ks := mapKeys(split)
+	if (!(alTruthy(xaAirRaRematAnyWideI64P(ks, defs)))) {
+		return split
+	} else {
+		return xaAirRaRematPruneWideI64(
+			ks,
+			defs,
+			xaAirRaRematCntBlks(blocks, 0, nb, split, map[any]any{}),
+			8,
+			split,
+		)
+	}
+}
+
+// End position of the last non-cold block in `ord`, or -1 when `blk-spans` is nil or every block is cold.
+func xaAirRaHotEnd(ord any, blks any, blkSpans any, hi int64) int64 {
+	if ((ord == nil) || (blkSpans == nil)) {
+		return hi
+	} else if alTruthy(alVecRef(alVecRef(blks, alHead(ord)), 2)) {
+		return xaAirRaHotEnd(alTail(ord), blks, blkSpans, hi)
+	} else {
+		sp := alGet(blkSpans, alHead(ord))
+		return xaAirRaHotEnd(
+			alTail(ord),
+			blks,
+			blkSpans,
+			func() any { if (sp == nil) { return hi }; return xaAirRaMax2(hi, alTail(sp)) }(),
+		)
+	}
+}
+
+// Core lookahead walk for `xa-air-ra-lx-chain-partner`, restricting non-crossing multi-hop edge-copy chains to caller-saved.
+// local
+func xaAirRaLxChainPartnerCore(iv any, vid any, eligible any, active any, rs any, s any, locMap any, idxM any, cx any) any {
+	ch := alVecRef(cx, 16)
+	eo := alVecRef(cx, 17)
+	qCh := alGet(ch, vid)
+	r0 := func() any {
+		if (qCh == nil) {
+			return -1
+		} else {
+			return xaAirRaChainWalk(
+				qCh,
+				nil,
+				[]any{vid},
+				12,
+				ch,
+				eo,
+				alVecRef(cx, 14),
+				eligible,
+				active,
+				rs,
+				s,
+				locMap,
+				idxM,
+			)
+		}
+	}()
+	if (r0 >= 0) {
+		return r0
+	} else {
+		qEo := alGet(eo, vid)
+		eElig := func() any { if alTruthy(xaAirRaIvCrossesAnyP(iv)) { return eligible }; return (eligible & alVecRef(cx, 10)) }()
+		if ((eElig == 0) || (qEo == nil)) {
+			return -1
+		} else {
+			return xaAirRaChainWalk(
+				qEo,
+				nil,
+				[]any{vid},
+				12,
+				ch,
+				eo,
+				alVecRef(cx, 14),
+				eElig,
+				active,
+				rs,
+				s,
+				locMap,
+				idxM,
+			)
+		}
+	}
+}
+
+// Stably partitions one contiguous same-start run (`s >= 0`) so intervals with outgoing edge-copy partners come first.
+// local
+func xaAirRaPrioRun(xs any, s int64, hi any, lo any) any {
+	if (pairp(xs) && (alVecRef(alHead(xs), 2) == s)) {
+		iv := alHead(xs)
+		if (!(xaAirRaIvEout(iv) == nil)) {
+			return xaAirRaPrioRun(alTail(xs), s, alCons(iv, hi), lo)
+		} else {
+			return xaAirRaPrioRun(alTail(xs), s, hi, alCons(iv, lo))
+		}
+	} else {
+		return alCons(xaRevPrepend(hi, reverse(lo)), xs)
+	}
+}
+
+// Reorders ties at equal start positions (`s >= 0`) so partnered block params allocate before un-partnered siblings.
+func xaAirRaPrioSameStart(xs any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else if ((alTail(xs) == nil) ||
+		(alVecRef(alHead(xs), 2) < 0) ||
+		(!(alVecRef(alHead(xs), 2) == alVecRef(alHead(alTail(xs)), 2)))) {
+		return xaAirRaPrioSameStart(alTail(xs), alCons(alHead(xs), acc))
+	} else {
+		pr := xaAirRaPrioRun(xs, alVecRef(alHead(xs), 2), nil, nil)
+		return xaAirRaPrioSameStart(alTail(pr), xaRevPrepend(alHead(pr), acc))
+	}
+}
+
+// Total active positions in ascending closed ranges `rs` at or after `from-s`.
+func xaAirRaRangesLenFrom(rs any, fromS int64, acc int64) int64 {
+	if (rs == nil) {
+		return acc
+	} else {
+		r := alHead(rs)
+		hi := alTail(r)
+		if (hi < fromS) {
+			return xaAirRaRangesLenFrom(alTail(rs), fromS, acc)
+		} else {
+			lo := func() any { if (alHead(r) < fromS) { return fromS }; return alHead(r) }()
+			return xaAirRaRangesLenFrom(alTail(rs), fromS, alWrap((acc + alWrap((alWrap((hi - lo)) + 1)))))
+		}
+	}
+}
+
+// Smoothed spill density `w * 1024 / (16 + max(0, rlen))` over active register-time `rlen`.
+func xaAirRaDensityLen(w int64, rlen int64) int64 {
+	if (w <= 0) {
+		return 0
+	} else {
+		return alWrap(alDiv(alWrap((w * 1024)), func() any { if (rlen > 0) { return alWrap((16 + rlen)) }; return 16 }()))
+	}
+}
+
+// Eviction density of lone conflict `ent` over remaining hot active time from `s` (clamped at `hot-end`), or -1 when
+// too valuable: cheaper victims evict on lower density; heavier ones (<= 2x cost) need longer range and < 0.5x density.
+func xaAirRaEvictOneW(ent any, s int64, hotEnd int64, ivLen int64, ivD int64, ivW int64, weightM any) int64 {
+	other := alTail(alTail(ent))
+	w := xaAirRaIvWeight(alVecRef(other, 0), weightM)
+	olen := xaAirRaRangesLenHot(alHead(alTail(ent)), s, hotEnd)
+	ow := xaAirRaDensityLen(w, olen)
+	if ((w < ivW) && ((ow < ivD) || ((olen >= ivLen) && (ow <= ivD)))) {
+		return ow
+	} else if ((w <= alWrap((ivW * 2))) && (olen > ivLen) && (alWrap((ow * 2)) < ivD)) {
+		return ow
+	} else {
+		return -1
 	}
 }
 

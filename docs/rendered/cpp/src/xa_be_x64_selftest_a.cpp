@@ -1721,15 +1721,29 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     sexp(int64_t{1}, int64_t{5}, int64_t{4}),
     sexp(int64_t{20}, int64_t{0}),
     sexp(int64_t{18}, int64_t{3}),
-    sexp(int64_t{9}, "rt_str_range_to_sym"),
+    sexp(int64_t{9}, "rt_b_cons"),
     sexp(int64_t{2}, int64_t{3}, int64_t{5}, int64_t{-16}),
     sexp(int64_t{1}, int64_t{4}, int64_t{5}),
     sexp(int64_t{19}, int64_t{5}),
     sexp(int64_t{21})
   );
   const auto rtc_out = xa_be_x64_rt_tailcall(rtc_in, nullptr);
-  const auto rtc_ok = (al_equal(al_head(al_reverse(rtc_out)), sexp(int64_t{7}, "rt_str_range_to_sym")) &&
+  const auto rtc_ok = (al_equal(al_head(al_reverse(rtc_out)), sexp(int64_t{7}, "rt_b_cons")) &&
     (!(al_truthy(xa_be_x64_ir_has_op_p(rtc_out, int64_t{9})))) &&
+    al_equal(xa_be_x64_rt_tailcall(
+      al_list(
+        sexp(int64_t{9}, "rt_b_vec_ref"),
+        sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+        sexp(int64_t{19}, int64_t{5}),
+        sexp(int64_t{21})
+      ),
+      nullptr
+    ), al_list(
+      sexp(int64_t{9}, "rt_b_vec_ref"),
+      sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+      sexp(int64_t{19}, int64_t{5}),
+      sexp(int64_t{21})
+    )) &&
     al_equal(xa_be_x64_rt_tailcall(
       al_list(
         sexp(int64_t{9}, "rt_b_custom_unknown"),

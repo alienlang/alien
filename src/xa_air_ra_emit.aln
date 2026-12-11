@@ -2905,3 +2905,58 @@
       (list 'neg-caught (null (nth 0 neg-chk)))
       (list 'stress-x64 b-stress-x64)
       (list 'stress-a64 b-stress-a64))))
+
+;; Removes the occupancy entry for `vid` from `occ`.
+(def- xa-air-ra-occ-drop-vid (occ (vid i64) acc)
+  (cond
+    ((null occ) (reverse acc))
+    ((fx= (vec-ref (cdr (cdr (car occ))) 0) vid) (xa-rev-prepend acc (cdr occ)))
+    (t (xa-air-ra-occ-drop-vid (cdr occ) vid (cons (car occ) acc)))))
+
+;; True when any vreg in `ps` is currently assigned register name `reg-s` in `loc-map`.
+(def- xa-air-ra-recoal-has-reg-p (ps reg-s loc-map)
+  (cond
+    ((null ps) nil)
+    ((equal (get loc-map (car ps)) reg-s) t)
+    (t (xa-air-ra-recoal-has-reg-p (cdr ps) reg-s loc-map))))
+
+;; First already-used eligible register of an `eout` partner `ps` (distinct from `cur`) that fits `rs` without soft hit.
+(def- xa-air-ra-recoal-pick (ps (cur i64) elig occ rs softv (vid i64) loc-map idx-m)
+  (if (null ps)
+    -1
+    (let* ((l (get loc-map (car ps)))
+           (r (if (stringp l) (get idx-m l) nil)))
+      (if (and (not (null r)) (not (fx= r cur)) (not (fx= (fxand elig (fxshl 1 r)) 0))
+               (xa-air-ra-lx-fits-all-p (vec-ref occ r) rs)
+               (or (null softv) (null (vec-ref softv r)) (not (xa-air-ra-soft-hit-p (vec-ref softv r) vid rs))))
+        r
+        (xa-air-ra-recoal-pick (cdr ps) cur elig occ rs softv vid loc-map idx-m)))))
+
+;; Post-eviction edge-copy re-coalescing: moves non-fixed, untied intervals into an already-used partner register that
+;; freed up after later eviction (or was allocated later in RPO), eliminating edge moves at zero extra callee-save cost.
+(def xa-air-ra-lx-recoal-loop (ivs cx loc-map occ (used i64))
+  (if (null ivs)
+    loc-map
+    (let* ((iv (car ivs))
+           (vid (vec-ref iv 0))
+           (eout (xa-air-ra-iv-eout iv))
+           (cur-s (if (and (not (null eout)) (fx>= (vec-ref iv 2) 0) (null (vec-ref iv 6)) (null (vec-ref iv 7))
+                           (null (xa-air-ra-iv-tied2 iv)) (null (xa-air-ra-iv-croot iv)) (not (has (vec-ref cx 13) vid)))
+                    (get loc-map vid) nil)))
+      (if (or (not (stringp cur-s))
+              (xa-air-ra-recoal-has-reg-p (xa-air-ra-iv-ein iv) cur-s loc-map)
+              (xa-air-ra-recoal-has-reg-p eout cur-s loc-map)
+              (and (fx> (vec-len cx) 16) (xa-air-ra-recoal-has-reg-p (get (vec-ref cx 16) vid) cur-s loc-map)))
+        (xa-air-ra-lx-recoal-loop (cdr ivs) cx loc-map occ used)
+        (let* ((code (xa-air-ra-lx-cand-code iv (vec-ref cx 3)))
+               (cur (get (vec-ref cx 5) cur-s))
+               (rs (xa-air-ra-iv-ranges iv))
+               (elig (if (or (null code) (null cur)) 0
+                       (fxand (xa-air-ra-bm-andnot (vec-ref (vec-ref cx 7) code) (xa-air-ra-lx-clob-mask iv cx)) used)))
+               (r (if (fx= elig 0) -1
+                    (xa-air-ra-recoal-pick eout cur elig occ rs (vec-ref cx 11) vid loc-map (vec-ref cx 5)))))
+          (if (fx< r 0)
+            (xa-air-ra-lx-recoal-loop (cdr ivs) cx loc-map occ used)
+            (let* ((occ1 (vec-set occ cur (xa-air-ra-occ-drop-vid (vec-ref occ cur) vid nil)))
+                   (occ2 (vec-set occ1 r (cons (cons (vec-ref iv 3) (cons rs iv)) (vec-ref occ1 r)))))
+              (xa-air-ra-lx-recoal-loop (cdr ivs) cx (put loc-map vid (vec-ref (vec-ref cx 4) r)) occ2 used))))))))
