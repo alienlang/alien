@@ -2817,6 +2817,18 @@ private func xrtWave1DwarfJobs(_ repo: Any?, _ needCd: Any?, _ envS: Any?) -> An
         ),
         xrtMkJob(
             "temp-cmd",
+            "p6-a64-x64-ovf-mv",
+            "",
+            [
+                repo,
+                needCd,
+                "p6ovfmv",
+                xrtAlnScript(repo, "tests/compiler/p6_a64_x64_ovf_mv_test.aln", nil),
+                envS
+            ]
+        ),
+        xrtMkJob(
+            "temp-cmd",
             "p5-dwarf-10target-structs (-g)",
             "",
             [

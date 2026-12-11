@@ -1,0 +1,350 @@
+#!/usr/bin/env alien-run
+;;; tests/compiler/p6_a64_x64_ovf_mv_test.aln
+;;; Verification suite for Phase 6 Track 1 (AArch64/x86-64 direct-TC overflow args, single-value mv_count clear elision,
+;;; compact leaf frames, and readable IPA clone symbols):
+;;;   1. High-arity (14 and 40 args) AArch64 leaf execution under qemu-aarch64 + Linux/Mach-O 64 disassembly asserting
+;;;      direct [x28, #0x2..] reads and zero eager stur x16 -> [x29] overflow-copy loop, plus all 5 ARM64 targets.
+;;;   2. Negative safety tests on BOTH x86-64 (-O1 == -O2 == GC64K == -O2 -g) and AArch64 (qemu-aarch64):
+;;;      nested high-arity calls clobbering overflow slots + GC churn, bind/values mixed single+MV callers,
+;;;      MV caller -> SV helper -> SV leaf (sv-m soundness), MV caller -> tailcall leaf, indirect closure bind, export-c.
+;;;   3. -O2 vs -O2 -g 0-byte PT_LOAD drift + llvm-dwarfdump --verify clean.
+;;;   4. Readable <orig>__fx AIR name and <orig>.lambdaN symbol in llvm-nm + llvm-dwarfdump (zero toplevel.lambda),
+;;;      plus zero gs:0xe0 and zero [x28, #0xe0] in verified sv-nomv workers.
+
+(import sh)
+
+;; Print PASS/FAIL line and return 0 on pass, 1 on fail.
+(def- chk ((name str) (ok bool) (detail str)) -> i64 (!io)
+  (if ok
+    (progn (print (cat "[PASS] " name)) 0)
+    (progn (print (cat "[FAIL] " (if (fx> (len detail) 0) (cat name (cat ": " detail)) name))) 1)))
+
+;; Run command list and return `(exit-code . combined-output)`.
+(def- run-cmd ((cmd any)) -> any (!exec !try)
+  (let ((r (sys-exec cmd "")))
+    (cons (at r 0) (cat (at r 1) (at r 2)))))
+
+;; Return the first existing executable path in `extras`, or nil.
+(def- find-tool-extras ((extras any)) -> any (!fs-ro !try)
+  (cond
+    ((null extras) nil)
+    ((sh/exec-p (car extras)) (car extras))
+    (t (find-tool-extras (cdr extras)))))
+
+;; Locate an executable on PATH or standard tool directories, returning its path or nil.
+(def- find-tool ((name str) (extras any)) -> any (!fs-ro !exec !try)
+  (let ((w (sh/sys-which name)))
+    (if (not (null w)) w (find-tool-extras extras))))
+
+;; True when substring `needle` occurs inside `hay`.
+(def- has-sub-p ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Count non-overlapping occurrences of `needle` inside `hay` starting at `pos`.
+(def- count-sub-loop ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((hit (string-find hay needle pos)))
+    (if (fx< hit 0)
+      acc
+      (count-sub-loop hay needle (fx+ hit (len needle)) (fx+ acc 1)))))
+
+;; Count occurrences of `needle` in `hay`.
+(def- count-sub ((hay str) (needle str)) -> i64
+  (count-sub-loop hay needle 0 0))
+
+;; Compare loaded bytes of two ELF64 executables (skipping e_shoff/e_shnum at bytes 40..64) for 0-byte -g drift.
+(def- elf-loaded-equal-p ((p1 str) (p2 str)) -> bool (!fs-ro !try)
+  (let* ((pb (read-file p1))
+         (db (read-file p2))
+         (pn (len pb)))
+    (and (fx>= pn 64)
+         (fx>= (len db) pn)
+         (equal (sub pb 0 40) (sub db 0 40))
+         (equal (sub pb 64 pn) (sub db 64 pn)))))
+
+;; Core program exercising 14/40-arg leaves, non-leaf overflow clobber + GC, and all MV/bind/closure safety cases.
+(def- safety-prog-src () -> str
+  (cat
+    "(def- id-ok ((x i64)) -> bool (and (fx>= x 1) (fx<= x 1000000)))\n"
+    "(def- leaf14 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64)\n"
+    "              (a7 i64) (a8 i64) (a9 i64) (a10 i64) (a11 i64) (a12 i64) (a13 i64)) -> i64\n"
+    "  (if (not (id-ok a0)) -1\n"
+    "    (fx+ (fx+ a0 (fx+ a1 (fx+ a2 (fx+ a3 (fx+ a4 (fx+ a5 a6))))))\n"
+    "         (fx+ a7 (fx+ a8 (fx+ a9 (fx+ a10 (fx+ a11 (fx+ a12 a13)))))))))\n"
+    "(def leaf40 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64)\n"
+    "             (a8 i64) (a9 i64) (a10 i64) (a11 i64) (a12 i64) (a13 i64) (a14 i64) (a15 i64)\n"
+    "             (a16 i64) (a17 i64) (a18 i64) (a19 i64) (a20 i64) (a21 i64) (a22 i64) (a23 i64)\n"
+    "             (a24 i64) (a25 i64) (a26 i64) (a27 i64) (a28 i64) (a29 i64) (a30 i64) (a31 i64)\n"
+    "             (a32 i64) (a33 i64) (a34 i64) (a35 i64) (a36 i64) (a37 i64) (a38 i64) (a39 i64)) -> bool\n"
+    "  (and (fx= a0 1) (id-ok a1) (fx= a1 a2) (fx= a3 a4) (fx= a5 a6) (fx= a7 1) (fx= a8 1) (fx= a9 0)\n"
+    "       (fx= a10 0) (fx= a11 0) (id-ok a12) (fx<= a12 a13) (fx= a14 a15) (fx= a16 a17) (fx= a18 a19)\n"
+    "       (id-ok a20) (fx= a20 a21) (fx= a22 a23) (fx= a24 a25) (fx= a26 a27) (fx= a28 a29) (fx= a30 a31)\n"
+    "       (fx= a32 a33) (fx= a34 0) (fx= a35 1) (fx= a36 1) (fx= a37 0) (fx= a38 1) (fx= a39 0)))\n"
+    "(def- clobber12 ((x0 i64) (x1 i64) (x2 i64) (x3 i64) (x4 i64) (x5 i64)\n"
+    "                 (x6 i64) (x7 i64) (x8 i64) (x9 i64) (x10 i64) (x11 i64)) -> i64\n"
+    "  (fx+ (fx+ x0 x1) (fx+ (fx+ x2 x3) (fx+ (fx+ x4 x5) (fx+ (fx+ x6 x7) (fx+ (fx+ x8 x9) (fx+ x10 x11)))))))\n"
+    "(def- gc-churn ((n i64) (acc any)) -> i64\n"
+    "  (if (fx<= n 0) (if (pairp acc) (car acc) 0) (gc-churn (fx- n 1) (cons n acc))))\n"
+    "(def nonleaf16 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64)\n"
+    "                (a8 i64) (a9 i64) (a10 i64) (a11 i64) (a12 i64) (a13 i64) (a14 i64) (a15 i64)) -> i64\n"
+    "  (let* ((c1 (clobber12 701 702 703 704 705 706 707 708 709 710 711 712))\n"
+    "         (g1 (gc-churn 250 nil)))\n"
+    "    (fx+ c1 (fx+ g1 (fx+ a8 (fx+ (fx* 2 a9) (fx+ (fx* 3 a10) (fx+ (fx* 4 a11)\n"
+    "      (fx+ (fx* 5 a12) (fx+ (fx* 6 a13) (fx+ (fx* 7 a14) (fx* 8 a15))))))))))))\n"
+    "(def- mv-poison ((x i64)) (values (fx+ x 1) (fx+ x 2) (fx+ x 3)))\n"
+    "(def mv-poison-rec ((x i64))\n"
+    "  (if (fx<= x 0) (values 10 20 30) (mv-poison-rec (fx- x 1))))\n"
+    "(def kern-fx ((n i64) (acc i64)) -> i64\n"
+    "  (let ((s (fx+ n acc))) (if (fx<= n 0) s (fx+ s (kern-fx (fx- n 1) (fx+ acc 1))))))\n"
+    "(def mid-fx ((n i64) (a i64)) -> i64\n"
+    "  (let* ((_p (mv-poison-rec a)) (r (kern-fx (fx+ n 0) (fx+ a 0))))\n"
+    "    (if (fx> n 0) r (fx+ r 1))))\n"
+    "(def- sv-mixed ((a i64) (b i64)) -> i64 (fx+ a (fx* 3 b)))\n"
+    "(def- sv-inner ((a i64) (b i64)) -> i64 (fx+ (fx* 5 a) b))\n"
+    "(def- sv-mid ((a i64) (b i64)) -> i64 (let ((_p (mv-poison a))) (let ((r (sv-inner a b))) r)))\n"
+    "(def- sv-tail-leaf ((a i64) (b i64)) -> i64 (fx+ a (fx* 7 b)))\n"
+    "(def- sv-tail ((a i64) (b i64)) -> i64 (let ((_p (mv-poison b))) (sv-tail-leaf a b)))\n"
+    "(def- sv-clo-fn ((a i64) (b i64)) -> i64 (fx+ (fx* 2 a) b))\n"
+    "(def- run-loop ((i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let* ((ep (fx+ 1 (fxand i 7))) (eid (fx+ i 1)) (nm (fx+ 1000 (fxand i 255)))\n"
+    "           (r14 (leaf14 eid 2 3 4 5 6 7 8 9 10 11 12 13 (fxand i 1)))\n"
+    "           (r40 (if (leaf40 1 1 1 ep ep 3 3 1 1 0 0 0 nm 50000 13 13 5 5 6 6 eid eid\n"
+    "                            1 1 4 4 5 5 2 2 7 7 1 1 0 1 1 0 1 (fxand i 1)) 1 0))\n"
+    "           (sv1 (sv-mixed i 2)))\n"
+    "      (run-loop (fx+ i 1) n (fx+ acc (fx+ r14 (fx+ r40 sv1)))))))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (let* ((s1 (run-loop 0 60 0))\n"
+    "         (nl (nonleaf16 1 2 3 4 5 6 7 8 10 20 30 40 50 60 70 80))\n"
+    "         (f-clo sv-clo-fn)\n"
+    "         (f-fx mid-fx)\n"
+    "         (g-fx kern-fx)\n"
+    "         (k0-fx (funcall g-fx 3 1))\n"
+    "         (ok-mix (let ((_p (mv-poison 9))) (bind (x y) (sv-mixed 4 5) (if (and (fx= x 19) (null y)) 1 0))))\n"
+    "         (ok-mid (let ((_p (mv-poison 9))) (bind (x y) (sv-mid 4 5) (if (and (fx= x 25) (null y)) 1 0))))\n"
+    "         (ok-tl (let ((_p (mv-poison 9))) (bind (x y) (sv-tail 4 5) (if (and (fx= x 39) (null y)) 1 0))))\n"
+    "         (ok-clo (let ((_p (mv-poison 9))) (bind (x y) (funcall f-clo 4 5) (if (and (fx= x 13) (null y)) 1 0))))\n"
+    "         (ok-fx (bind (a b) (funcall f-fx 5 10) (if (and (fx= k0-fx 16) (fx= a 90) (null b)) 1 0))))\n"
+    "    (print (cat (str s1) \" \" (str nl) \" \" (str ok-mix) \" \" (str ok-mid) \" \" (str ok-tl) \" \" (str ok-clo) \" \" (str ok-fx)))\n"
+    "    0))\n"))
+
+;; Library source with `export-c` + 35-arg leaf for Mach-O / iOS / Android `--out-obj --lib` builds.
+(def- lib-prog-src () -> str
+  (cat
+    "(def- id-ok ((x i64)) -> bool (and (fx>= x 1) (fx<= x 1000000)))\n"
+    "(def- priv-leaf35 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64)\n"
+    "                   (a7 i64) (a8 i64) (a9 i64) (a10 i64) (a11 i64) (a12 i64) (a13 i64)\n"
+    "                   (a14 i64) (a15 i64) (a16 i64) (a17 i64) (a18 i64) (a19 i64) (a20 i64)\n"
+    "                   (a21 i64) (a22 i64) (a23 i64) (a24 i64) (a25 i64) (a26 i64) (a27 i64)\n"
+    "                   (a28 i64) (a29 i64) (a30 i64) (a31 i64) (a32 i64) (a33 i64) (a34 i64)) -> bool\n"
+    "  (and (fx= a0 1) (id-ok a1) (fx= a1 a2) (id-ok a3) (fx= a3 a4) (fx= a5 a6) (fx= a7 1)\n"
+    "       (fx= a8 1) (fx= a9 0) (fx= a10 0) (fx= a11 0) (id-ok a12) (fx<= a12 a13)\n"
+    "       (fx= a14 a15) (fx= a16 a17) (fx= a18 a19) (id-ok a20) (fx= a20 a21)\n"
+    "       (fx= a22 a23) (fx= a24 a25) (fx= a26 a27) (fx= a28 a29) (fx= a30 a31)\n"
+    "       (fx= a32 a33) (fx= a34 0)))\n"
+    "(def api-entry ((x i64)) -> i64\n"
+    "  (if (priv-leaf35 1 1 1 x x 3 3 1 1 0 0 0 1000 50000 13 13 5 5 6 6 x x 1 1 4 4 5 5 2 2 7 7 1 1 0) 1 0))\n"
+    "(export-c \"p6_api_entry\" api-entry ((x i64)) -> i64)\n"))
+
+;; Disassembly & readable-symbol kernel: non-inlined 35-arg public & private leaves called from runtime-varying & constant loops.
+(def- disasm-prog-src () -> str
+  (cat
+    "(def- id-ok ((x i64)) -> bool (and (fx>= x 1) (fx<= x 1000000)))\n"
+    "(def kern35 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64)\n"
+    "             (a7 i64) (a8 i64) (a9 i64) (a10 i64) (a11 i64) (a12 i64) (a13 i64)\n"
+    "             (a14 i64) (a15 i64) (a16 i64) (a17 i64) (a18 i64) (a19 i64) (a20 i64)\n"
+    "             (a21 i64) (a22 i64) (a23 i64) (a24 i64) (a25 i64) (a26 i64) (a27 i64)\n"
+    "             (a28 i64) (a29 i64) (a30 i64) (a31 i64) (a32 i64) (a33 i64) (a34 i64)) -> bool\n"
+    "  (and (fx= a0 1) (id-ok a1) (fx= a1 a2) (id-ok a3) (fx= a3 a4) (fx= a5 a6) (fx= a7 1)\n"
+    "       (fx= a8 1) (fx= a9 0) (fx= a10 0) (fx= a11 0) (id-ok a12) (fx<= a12 a13)\n"
+    "       (fx= a14 a15) (fx= a16 a17) (fx= a18 a19) (id-ok a20) (fx= a20 a21)\n"
+    "       (fx= a22 a23) (fx= a24 a25) (fx= a26 a27) (fx= a28 a29) (fx= a30 a31)\n"
+    "       (fx= a32 a33) (fx= a34 0)))\n"
+    "(def- kern35-priv ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64)\n"
+    "                   (a7 i64) (a8 i64) (a9 i64) (a10 i64) (a11 i64) (a12 i64) (a13 i64)\n"
+    "                   (a14 i64) (a15 i64) (a16 i64) (a17 i64) (a18 i64) (a19 i64) (a20 i64)\n"
+    "                   (a21 i64) (a22 i64) (a23 i64) (a24 i64) (a25 i64) (a26 i64) (a27 i64)\n"
+    "                   (a28 i64) (a29 i64) (a30 i64) (a31 i64) (a32 i64) (a33 i64) (a34 i64)) -> bool\n"
+    "  (and (fx= a0 1) (id-ok a1) (fx= a1 a2) (id-ok a3) (fx= a3 a4) (fx= a5 a6) (fx= a7 1)\n"
+    "       (fx= a8 1) (fx= a9 0) (fx= a10 0) (fx= a11 0) (id-ok a12) (fx<= a12 a13)\n"
+    "       (fx= a14 a15) (fx= a16 a17) (fx= a18 a19) (id-ok a20) (fx= a20 a21)\n"
+    "       (fx= a22 a23) (fx= a24 a25) (fx= a26 a27) (fx= a28 a29) (fx= a30 a31)\n"
+    "       (fx= a32 a33) (fx= a34 0)))\n"
+    "(def- caller-var ((i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let* ((v (fx+ i 1)) (w (fx+ i 2)) (x (fx+ i 3))\n"
+    "           (s1 (if (kern35 v w x v w x v w x v w x v w x v w x v w x v w x v w x v w x v w x v w) 1 0))\n"
+    "           (s2 (if (kern35 w x v w x v w x v w x v w x v w x v w x v w x v w x v w x v w x v w x) 1 0))\n"
+    "           (s3 (if (kern35 x v w x v w x v w x v w x v w x v w x v w x v w x v w x v w x v w x v) 1 0))\n"
+    "           (s4 (if (kern35 v x w v x w v x w v x w v x w v x w v x w v x w v x w v x w v x w v x) 1 0))\n"
+    "           (s5 (if (kern35 w v x w v x w v x w v x w v x w v x w v x w v x w v x w v x w v x w v) 1 0))\n"
+    "           (s6 (if (kern35 x w v x w v x w v x w v x w v x w v x w v x w v x w v x w v x w v x w) 1 0))\n"
+    "           (p1 (if (kern35-priv v w x v w x v w x v w x v w x v w x v w x v w x v w x v w x v w x v w) 1 0))\n"
+    "           (p2 (if (kern35-priv w x v w x v w x v w x v w x v w x v w x v w x v w x v w x v w x v w x) 1 0))\n"
+    "           (p3 (if (kern35-priv x v w x v w x v w x v w x v w x v w x v w x v w x v w x v w x v w x v) 1 0))\n"
+    "           (p4 (if (kern35-priv v x w v x w v x w v x w v x w v x w v x w v x w v x w v x w v x w v x) 1 0))\n"
+    "           (p5 (if (kern35-priv w v x w v x w v x w v x w v x w v x w v x w v x w v x w v x w v x w v) 1 0))\n"
+    "           (p6 (if (kern35-priv x w v x w v x w v x w v x w v x w v x w v x w v x w v x w v x w v x w) 1 0)))\n"
+    "      (caller-var (fx+ i 1) n (fx+ acc (fx+ (fx+ s1 (fx+ s2 (fx+ s3 (fx+ s4 (fx+ s5 s6)))))\n"
+    "                                            (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p5 p6)))))))))))\n"
+    "(def- caller-const ((i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let ((v (fx+ i 1)))\n"
+    "      (caller-const (fx+ i 1) n\n"
+    "        (fx+ acc (if (kern35-priv 1 v v 1 1 3 3 1 1 0 0 0 v 5000 13 13 5 5 6 6 v v 1 1 4 4 5 5 2 2 7 7 1 1 0) 1 0))))))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (print (str (fx+ (caller-var 0 5 0) (caller-const 0 5 0)))) 0)\n"))
+
+;; Check all 5 ARM64 targets + Android x86-64 `--out-obj --lib` builds and Mach-O 64 disassembly.
+(def- run-multitarget-checks ((td str) (alien str) (lsrc str) (objdump any)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((o-mac (cat td "/p6_mac.o"))
+         (o-ios (cat td "/p6_ios.o"))
+         (o-sim (cat td "/p6_sim.o"))
+         (o-a64-and (cat td "/p6_a64_and.o"))
+         (o-a64-lin (cat td "/p6_a64_lin.o"))
+         (o-x64-and (cat td "/p6_x64_and.o"))
+         (c1 (run-cmd (list alien "--file" lsrc "--target" "aarch64-apple-darwin" "--out-obj" o-mac "--lib" "-O2")))
+         (c2 (run-cmd (list alien "--file" lsrc "--target" "aarch64-apple-ios" "--out-obj" o-ios "--lib" "-O2")))
+         (c3 (run-cmd (list alien "--file" lsrc "--target" "aarch64-apple-ios-sim" "--out-obj" o-sim "--lib" "-O2")))
+         (c4 (run-cmd (list alien "--file" lsrc "--target" "aarch64-linux-android" "--out-obj" o-a64-and "--lib" "-O2")))
+         (c5 (run-cmd (list alien "--file" lsrc "--target" "aarch64-linux" "--out-obj" o-a64-lin "--lib" "-O2")))
+         (c6 (run-cmd (list alien "--file" lsrc "--target" "x86_64-linux-android" "--out-obj" o-x64-and "--lib" "-O2")))
+         (f1 (chk "all 5 ARM64 targets + Android x86-64 tc-r15 --out-obj --lib with export-c build"
+               (and (fx= (car c1) 0) (fx= (car c2) 0) (fx= (car c3) 0)
+                    (fx= (car c4) 0) (fx= (car c5) 0) (fx= (car c6) 0))
+               (cat (cdr c1) (cat (cdr c2) (cat (cdr c3) (cat (cdr c4) (cat (cdr c5) (cdr c6))))))))
+         (f2
+           (if (null objdump)
+             (progn (print "[SKIP] Mach-O 64 & Android x86-64 disasm: llvm-objdump not found") 0)
+             (let* ((dm (run-cmd (list objdump "-d" o-mac)))
+                    (da (run-cmd (list objdump "-d" o-x64-and)))
+                    (fm (chk "Mach-O 64 .o emits direct [x28, #0x2..] reads"
+                          (and (fx= (car dm) 0) (fx> (count-sub (cdr dm) "x28, #0x2") 10))
+                          "missing direct [x28, #0x2..] in Mach-O 64"))
+                    (fa (chk "Android x86-64 tc-r15 .o emits zero %gs: accesses"
+                          (and (fx= (car da) 0) (not (has-sub-p (cdr da) "%gs:")))
+                          "unexpected %gs: in Android tc-r15 .o")))
+               (fx+ fm fa)))))
+    (fx+ f1 f2)))
+
+;; Check x86-64 & AArch64 disassembly, readable IPA clone symbols, sv-nomv elision, and DWARF verification.
+(def- run-disasm-checks ((td str) (alien str) (dsrc str) (b-x64g str) (b-a64g str) (objdump any) (nm any) (dwarfdump any)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((ca (run-cmd (list alien "--file" dsrc "--emit-air-l" "-O2")))
+         (air-txt (if (fx= (car ca) 0) (cdr ca) ""))
+         (f-air (chk "AIR-L lowers cleanly with zero __ipa_ mangling"
+                  (and (fx= (car ca) 0) (has-sub-p air-txt "(func kern35 ")
+                       (not (has-sub-p air-txt "__ipa_kern35")))
+                  (if (fx> (len air-txt) 200) (sub air-txt 0 200) air-txt)))
+         (f-nm
+           (if (null nm)
+             (progn (print "[SKIP] llvm-nm symbol check: llvm-nm not found") 0)
+             (let ((rn (run-cmd (list nm b-x64g))))
+               (chk "llvm-nm shows readable kern35.lambda0 and zero toplevel.lambda"
+                 (and (fx= (car rn) 0) (has-sub-p (cdr rn) "kern35.lambda0")
+                      (not (has-sub-p (cdr rn) "toplevel.lambda")))
+                 (cdr rn)))))
+         (f-od
+           (if (null objdump)
+             (progn (print "[SKIP] x86-64 & AArch64 disasm checks: llvm-objdump not found") 0)
+             (let* ((dx (run-cmd (list objdump "-d" "--disassemble-symbols=kern35.lambda0" b-x64g)))
+                    (da (run-cmd (list objdump "-d" "--disassemble-symbols=kern35-priv" b-a64g)))
+                    (dl (run-cmd (list objdump "-d" "--disassemble-symbols=caller-const" b-a64g)))
+                    (fx1 (chk "x86-64 kern35.lambda0: direct %gs:0x2.. reads, zero gs:0xe0, compact frame (zero pushq %rbp)"
+                           (and (fx= (car dx) 0) (has-sub-p (cdr dx) "<kern35.lambda0>:")
+                                (fx> (count-sub (cdr dx) "%gs:0x2") 10)
+                                (fx= (count-sub (cdr dx) "%gs:0xe0") 0)
+                                (not (has-sub-p (cdr dx) "pushq\t%rbp")))
+                           "unexpected gs:0xe0 or rbp frame in kern35.lambda0"))
+                    (fa1 (chk "AArch64 kern35-priv: direct [x28, #0x2..] reads, zero stur x16 -> [x29] copy loop, zero [x28, #0xe0]"
+                           (and (fx= (car da) 0) (has-sub-p (cdr da) "<kern35-priv>:")
+                                (fx> (count-sub (cdr da) "x28, #0x2") 20)
+                                (fx= (count-sub (cdr da) "stur\tx16, [x29") 0)
+                                (fx= (count-sub (cdr da) "x28, #0xe0") 0))
+                           "unexpected eager overflow copy or [x28, #0xe0] in AArch64 kern35-priv"))
+                    (fa2 (chk "AArch64 caller-const: zero [x28, #0xe0] clear in verified sv-nomv loop"
+                           (and (fx= (car dl) 0) (has-sub-p (cdr dl) "<caller-const>:")
+                                (fx= (count-sub (cdr dl) "x28, #0xe0") 0))
+                           "unexpected [x28, #0xe0] in AArch64 caller-const")))
+               (fx+ fx1 (fx+ fa1 fa2)))))
+         (f-dw
+           (if (null dwarfdump)
+             (progn (print "[SKIP] llvm-dwarfdump --verify: llvm-dwarfdump not found") 0)
+             (let* ((dv1 (run-cmd (list dwarfdump "--verify" b-x64g)))
+                    (dv2 (run-cmd (list dwarfdump "--verify" b-a64g)))
+                    (dn (run-cmd (list dwarfdump "--name=kern35.lambda0" b-x64g))))
+               (chk "llvm-dwarfdump --verify clean on x86-64 & AArch64 -O2 -g + kern35.lambda0 DIE present"
+                 (and (fx= (car dv1) 0) (fx= (car dv2) 0) (fx= (car dn) 0)
+                      (has-sub-p (cdr dn) "kern35.lambda0"))
+                 (cat (cdr dv1) (cat (cdr dv2) (cdr dn))))))))
+    (fx+ f-air (fx+ f-nm (fx+ f-od f-dw)))))
+
+;; Run full Phase 6 Track 1 verification inside temp directory `td`.
+(def- run-suite ((td str) (alien str) (objdump any) (nm any) (dwarfdump any) (qemu any)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((ssrc (cat td "/p6_safety.aln"))
+         (lsrc (cat td "/p6_lib.aln"))
+         (dsrc (cat td "/p6_disasm.aln"))
+         (b-x1 (cat td "/p6_x64_o1"))
+         (b-x2 (cat td "/p6_x64_o2"))
+         (b-x2g (cat td "/p6_x64_o2g"))
+         (b-a1 (cat td "/p6_a64_o1"))
+         (b-a2 (cat td "/p6_a64_o2"))
+         (b-dx (cat td "/p6_dis_x64g"))
+         (b-da (cat td "/p6_dis_a64g"))
+         (_w1 (write-file ssrc (safety-prog-src)))
+         (_w2 (write-file lsrc (lib-prog-src)))
+         (_w3 (write-file dsrc (disasm-prog-src)))
+         (cx1 (run-cmd (list alien "--file" ssrc "--bin" b-x1 "-O1")))
+         (cx2 (run-cmd (list alien "--file" ssrc "--bin" b-x2 "-O2")))
+         (cx2g (run-cmd (list alien "--file" ssrc "--bin" b-x2g "-O2" "-g")))
+         (ca1 (run-cmd (list alien "--file" ssrc "--target" "aarch64-linux" "--bin" b-a1 "-O1")))
+         (ca2 (run-cmd (list alien "--file" ssrc "--target" "aarch64-linux" "--bin" b-a2 "-O2")))
+         (cdx (run-cmd (list alien "--file" dsrc "--bin" b-dx "-O2" "-g")))
+         (cda (run-cmd (list alien "--file" dsrc "--target" "aarch64-linux" "--bin" b-da "-O2" "-g")))
+         (f0 (chk "build x86-64 & AArch64 (-O1/-O2/-O2 -g) binaries"
+               (and (fx= (car cx1) 0) (fx= (car cx2) 0) (fx= (car cx2g) 0)
+                    (fx= (car ca1) 0) (fx= (car ca2) 0) (fx= (car cdx) 0) (fx= (car cda) 0))
+               (cat (cdr cx1) (cat (cdr cx2) (cat (cdr ca2) (cdr cda))))))
+         (rx1 (if (fx= (car cx1) 0) (run-cmd (list b-x1)) (cons 1 "")))
+         (rx2 (if (fx= (car cx2) 0) (run-cmd (list b-x2)) (cons 1 "")))
+         (rxgc (if (fx= (car cx2) 0) (run-cmd (list b-x2 "--gc-size" "65536")) (cons 1 "")))
+         (rx2g (if (fx= (car cx2g) 0) (run-cmd (list b-x2g)) (cons 1 "")))
+         (f1 (chk "x86-64 -O1 == -O2 == GC64K == -O2 -g parity (14/40-arg leaf, non-leaf, MV bind/tail/closure/__fx)"
+               (and (fx= (car rx1) 0) (fx= (car rx2) 0) (fx= (car rxgc) 0) (fx= (car rx2g) 0)
+                    (equal (cdr rx1) (cdr rx2)) (equal (cdr rx2) (cdr rxgc)) (equal (cdr rx2) (cdr rx2g))
+                    (has-sub-p (cdr rx2) " 1 1 1 1 1\n"))
+               (cat "o1=" (cat (cdr rx1) (cat " o2=" (cdr rx2))))))
+         (f1fx
+           (if (null nm)
+             (progn (print "[SKIP] kern-fx.lambda symbol check: llvm-nm not found") 0)
+             (let ((rn (run-cmd (list nm b-x2g))))
+               (chk "x86-64 -O2 -g emits non-inlined __fx clone kern-fx.lambdaN for MV closure regression"
+                 (and (fx= (car rn) 0) (has-sub-p (cdr rn) "kern-fx.lambda"))
+                 "missing kern-fx.lambdaN in p6_x64_o2g"))))
+         (f2 (chk "x86-64 -O2 vs -O2 -g 0-byte PT_LOAD drift" (elf-loaded-equal-p b-x2 b-x2g) "loaded bytes differ"))
+         (f3
+           (if (null qemu)
+             (progn (print "[SKIP] AArch64 live execution: qemu-aarch64 not found") 0)
+             (let* ((ra1 (run-cmd (list qemu b-a1)))
+                    (ra2 (run-cmd (list qemu b-a2)))
+                    (rda (run-cmd (list qemu b-da))))
+               (chk "AArch64 live qemu-aarch64 -O1 == -O2 == x86-64 parity (14/40-arg leaf, non-leaf, MV bind/tail/closure)"
+                 (and (fx= (car ra1) 0) (fx= (car ra2) 0) (fx= (car rda) 0)
+                      (equal (cdr ra1) (cdr rx2)) (equal (cdr ra2) (cdr rx2))
+                      (equal (cdr rda) "5\n"))
+                 (cat "a1=" (cat (cdr ra1) (cat " a2=" (cat (cdr ra2) (cat " dis=" (cdr rda))))))))))
+         (f4 (run-multitarget-checks td alien lsrc objdump))
+         (f5 (run-disasm-checks td alien dsrc b-dx b-da objdump nm dwarfdump)))
+    (fx+ f0 (fx+ f1 (fx+ f1fx (fx+ f2 (fx+ f3 (fx+ f4 f5))))))))
+
+;; Entry point: locate build/alien and optional LLVM/QEMU tools, run suite in temp dir, and exit 0 on pass.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((alien "./build/alien")
+         (objdump (find-tool "llvm-objdump" '("/opt/llvm/bin/llvm-objdump" "/usr/bin/llvm-objdump")))
+         (nm (find-tool "llvm-nm" '("/opt/llvm/bin/llvm-nm" "/usr/bin/llvm-nm")))
+         (dwarfdump (find-tool "llvm-dwarfdump" '("/opt/llvm/bin/llvm-dwarfdump" "/usr/bin/llvm-dwarfdump")))
+         (qemu (find-tool "qemu-aarch64" '("/usr/local/bin/qemu-aarch64" "/usr/bin/qemu-aarch64")))
+         (fails (sh/with-temp-dir "p6_ovf_mv"
+                  (lambda ((td str))
+                    (run-suite td alien objdump nm dwarfdump qemu)))))
+    (if (fx= fails 0)
+      (progn (print "p6-a64-x64-ovf-mv: ALL PASSED") 0)
+      (progn (print (cat "p6-a64-x64-ovf-mv: FAILED (" (cat (str fails) " checks)"))) 1))))

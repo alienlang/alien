@@ -2863,7 +2863,7 @@ pub fn xa_be_x64_sv_init_loop(funcs: Val, fn_lbl_map: Val, sv_m: Val, deps: Val)
         let fn_ = head(funcs);
         let blks = xa_air_fn_blocks(fn_);
         let flbl = xa_be_x64_fn_lbl(xa_air_fn_name(fn_), fn_lbl_map);
-        let sr = if al_truthy(&(xa_air_int_fn_raw_mv_p(fn_))) {
+        let sr = if al_truthy(&(xa_air_fn_no_sv_clear_p(fn_))) {
             cons(None, None)
         } else {
             xa_be_x64_sv_scan_blks(blks, 0, xa_air_v_nblks(blks), fn_lbl_map, None)

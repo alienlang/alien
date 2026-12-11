@@ -3222,8 +3222,8 @@ func xaBeA64SplitCallArgs(args any, gidx any, fidx any, eidx any, vmap any, valt
 	}
 }
 
-// Store each overflow call argument (>8 GPR / >8 FPR) into `[x28 + 512 + 8*eidx]`, preserving saved `t0`.
-func xaBeA64StoreExtraCallArgsLoop(extras any, t0 any, tmp0 any, locMap any, vmap any, fr any, dataMap any, st any) any {
+// Store each overflow call argument (>8 GPR / >8 FPR) directly into `[x28 + 512 + 8*eidx]` via `xzr`, live regs, or `x16`.
+func xaBeA64StoreExtraCallArgsLoop(extras any, lastC any, locMap any, vmap any, fr any, dataMap any, st any) any {
 	if (extras == nil) {
 		return st
 	} else {
@@ -3233,23 +3233,73 @@ func xaBeA64StoreExtraCallArgsLoop(extras any, t0 any, tmp0 any, locMap any, vma
 		_chk := func() any { if alTruthy(xaBeA64ExtraArgSlotOkP(eidx, rk)) { return nil }; return func() any { panic(alCat("A64 call extra-args overflow at slot ", alStr(eidx))) }() }()
 		op := nth(2, it)
 		off := alWrap((512 + alWrap((8 * eidx))))
-		st1 := func() any {
-			if alEq(rk, alSym("simd")) {
+		tag := xaAirVOpTag(op)
+		if (alEq(rk, alSym("simd")) || alEq(rk, alSym("fp"))) {
+			wk := func() any { if alEq(rk, alSym("simd")) { return alSym("q") }; return alSym("d") }()
+			xl := func() any { if alEq(tag, alSym("var")) { return xaBeA64VregLoc(xaAirVOpArg1(op), locMap, vmap, fr) }; return nil }()
+			fid := func() any { if (pairp(xl) && alEq(alHead(xl), alSym("fpr"))) { return alTail(xl) }; return -1 }()
+			st1 := func() any {
+				if (fid >= 0) {
+					return xaBeA64EmitStoreOff(wk, fid, 28, off, 17, st)
+				} else {
+					__th_1 := st
+					__th_2 := xaBeA64LoadOpFpr(op, 30, locMap, vmap, fr, dataMap, __th_1)
+					return xaBeA64EmitStoreOff(wk, 30, 28, off, 17, __th_2)
+				}
+			}()
+			return xaBeA64StoreExtraCallArgsLoop(
+				alTail(extras),
+				func() any { if (fid >= 0) { return lastC }; return nil }(),
+				locMap,
+				vmap,
+				fr,
+				dataMap,
+				st1,
+			)
+		} else if (alEq(tag, alSym("imm-i")) && alEqual(xaAirVOpArg1(op), 0)) {
+			return xaBeA64StoreExtraCallArgsLoop(
+				alTail(extras),
+				lastC,
+				locMap,
+				vmap,
+				fr,
+				dataMap,
+				xaBeA64EmitStoreOff(alSym("x"), 31, 28, off, 17, st),
+			)
+		} else if alEq(tag, alSym("imm-i")) {
+			iv := xaAirVOpArg1(op)
+			__th_1 := func() any { if alEqual(lastC, iv) { return st }; return xaBeA64LoadConstReg(op, 16, nil, dataMap, st) }()
+			__th_2 := xaBeA64EmitStoreOff(alSym("x"), 16, 28, off, 17, __th_1)
+			return xaBeA64StoreExtraCallArgsLoop(alTail(extras), iv, locMap, vmap, fr, dataMap, __th_2)
+		} else if alEq(tag, alSym("var")) {
+			xl := xaBeA64VregLoc(xaAirVOpArg1(op), locMap, vmap, fr)
+			gid := func() any { if (pairp(xl) && alEq(alHead(xl), alSym("gpr")) && (!(alTail(xl) == 16)) && (!(alTail(xl) == 17))) { return alTail(xl) }; return -1 }()
+			st1 := func() any {
+				if (gid >= 0) {
+					return xaBeA64EmitStoreOff(alSym("x"), gid, 28, off, 17, st)
+				} else {
+					__th_1 := st
+					__th_2 := xaBeA64LoadGpr(xl, 16, __th_1)
+					return xaBeA64EmitStoreOff(alSym("x"), 16, 28, off, 17, __th_2)
+				}
+			}()
+			return xaBeA64StoreExtraCallArgsLoop(
+				alTail(extras),
+				func() any { if (gid >= 0) { return lastC }; return nil }(),
+				locMap,
+				vmap,
+				fr,
+				dataMap,
+				st1,
+			)
+		} else {
+			st1 := func() any {
 				__th_1 := st
-				__th_2 := xaBeA64LoadOpFpr(op, 30, locMap, vmap, fr, dataMap, __th_1)
-				return xaBeA64EmitStoreOff(alSym("q"), 30, 28, off, 17, __th_2)
-			} else if alEq(rk, alSym("fp")) {
-				__th_1 := st
-				__th_2 := xaBeA64LoadOpFpr(op, 30, locMap, vmap, fr, dataMap, __th_1)
-				return xaBeA64EmitStoreOff(alSym("d"), 30, 28, off, 17, __th_2)
-			} else {
-				inT0P := (alEq(xaAirVOpTag(op), alSym("var")) &&
-					alEqual(xaBeA64VregLoc(xaAirVOpArg1(op), locMap, vmap, fr), alCons(alSym("gpr"), t0)))
-				st0 := func() any { if alTruthy(inT0P) { return xaBeA64EmitLoadOff(alSym("x"), t0, 29, tmp0, 17, st) }; return xaBeA64LoadOpGpr(op, t0, locMap, vmap, fr, nil, dataMap, st) }()
-				return xaBeA64EmitStoreOff(alSym("x"), t0, 28, off, 17, st0)
-			}
-		}()
-		return xaBeA64StoreExtraCallArgsLoop(alTail(extras), t0, tmp0, locMap, vmap, fr, dataMap, st1)
+				__th_2 := xaBeA64LoadOpGpr(op, 16, locMap, vmap, fr, nil, dataMap, __th_1)
+				return xaBeA64EmitStoreOff(alSym("x"), 16, 28, off, 17, __th_2)
+			}()
+			return xaBeA64StoreExtraCallArgsLoop(alTail(extras), nil, locMap, vmap, fr, dataMap, st1)
+		}
 	}
 }
 
@@ -3258,14 +3308,10 @@ func xaBeA64StoreExtraCallArgs(extras any, nQwords any, locMap any, vmap any, fr
 	if (extras == nil) {
 		return st
 	} else {
-		t0 := xaBeA64PickGprTemp(nil)
-		tmp0 := xaBeA64FrTmp0(fr)
 		__th_1 := st
-		__th_2 := xaBeA64EmitStoreOff(alSym("x"), t0, 29, tmp0, 17, __th_1)
-		__th_3 := xaBeA64StoreExtraCallArgsLoop(extras, t0, tmp0, locMap, vmap, fr, dataMap, __th_2)
-		__th_4 := xaBeA64EmitLoadOff(alSym("x"), t0, 29, tmp0, 17, __th_3)
-		__th_5 := xaBeA64EmitImm64(16, nQwords, __th_4)
-		return xaBeA64Emit([]any{alSym("str-x"), 16, 28, 200}, __th_5)
+		__th_2 := xaBeA64StoreExtraCallArgsLoop(extras, nil, locMap, vmap, fr, dataMap, __th_1)
+		__th_3 := xaBeA64EmitImm64(16, nQwords, __th_2)
+		return xaBeA64Emit([]any{alSym("str-x"), 16, 28, 200}, __th_3)
 	}
 }
 

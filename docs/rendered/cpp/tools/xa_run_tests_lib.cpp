@@ -609,6 +609,7 @@ using XrtLibJobSpec = std::tuple<std::string, std::string, std::vector<std::stri
     "tests/compiler/p3_dwarf_a64_macho_test.aln",
     "tests/compiler/p4_dwarf_locals_inlined_test.aln",
     "tests/compiler/p5_high_arity_leaf_inline_test.aln",
+    "tests/compiler/p6_a64_x64_ovf_mv_test.aln",
     "tests/compiler/p5_dwarf_10target_structs_test.aln",
     "tests/compiler/p6_dwarf_param_ffi_cfi_test.aln",
     "tests/compiler/p6_warn_zero_waiver_xao_dbg_test.aln",

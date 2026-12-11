@@ -2183,7 +2183,7 @@ func xaBeA64SvInitLoop(funcs any, fnLblMap any, svM any, deps any) any {
 		fn := alHead(funcs)
 		blks := xaAirFnBlocks(fn)
 		flbl := xaBeA64FnLbl(xaAirFnName(fn), fnLblMap)
-		sr := func() any { if alTruthy(xaAirIntFnRawMvP(fn)) { return alCons(nil, nil) }; return xaBeA64SvScanBlks(blks, 0, xaAirVNblks(blks), fnLblMap, nil) }()
+		sr := func() any { if alTruthy(xaAirFnNoSvClearP(fn)) { return alCons(nil, nil) }; return xaBeA64SvScanBlks(blks, 0, xaAirVNblks(blks), fnLblMap, nil) }()
 		if alTruthy(alHead(sr)) {
 			return xaBeA64SvInitLoop(
 				alTail(funcs),
@@ -4388,7 +4388,7 @@ func xaBeA64CompileAirFnSvIpra(airLFn0 any, fnLblMap any, dataMap any, cmod any,
 				)
 			},
 		)
-		irPp := func() any { if alTruthy(isrP) { return irRelo }; return xaBeA64PostPeep(irRelo, callUseM, singleRetP, rawMvP) }()
+		irPp := func() any { if alTruthy(isrP) { return irRelo }; return xaBeA64StripSvNomv(xaBeA64PostPeep(irRelo, callUseM, singleRetP, rawMvP), airLFn) }()
 		newCmod := alTail(swRes)
 		nGcSlots := xaBeA64FrNTot(fr)
 		totBytes := xaBeA64FrTotBelow(fr)

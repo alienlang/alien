@@ -2007,8 +2007,8 @@
            (xa-be-a64-split-call-args (cdr args) (fx+ gidx 1) fidx (fx+ eidx 1) vmap valtbl loc-map
              reg-pairs imm-regs (cons (list eidx 'gpr op) extras))))))))
 
-;; Store each overflow call argument (>8 GPR / >8 FPR) into `[x28 + 512 + 8*eidx]`, preserving saved `t0`.
-(def xa-be-a64-store-extra-call-args-loop (extras t0 tmp0 loc-map vmap fr data-map st)
+;; Store each overflow call argument (>8 GPR / >8 FPR) directly into `[x28 + 512 + 8*eidx]` via `xzr`, live regs, or `x16`.
+(def xa-be-a64-store-extra-call-args-loop (extras last-c loc-map vmap fr data-map st)
   (if (null extras)
     st
     (let* ((it (car extras))
@@ -2019,38 +2019,55 @@
                    (error (cat "A64 call extra-args overflow at slot " (str eidx)))))
            (op (nth 2 it))
            (off (fx+ 512 (fx* 8 eidx)))
-           (st1
-             (cond
-               ((eq rk 'simd)
-                (->> st
-                  (xa-be-a64-load-op-fpr op 30 loc-map vmap fr data-map)
-                  (xa-be-a64-emit-store-off 'q 30 28 off 17)))
-               ((eq rk 'fp)
-                (->> st
-                  (xa-be-a64-load-op-fpr op 30 loc-map vmap fr data-map)
-                  (xa-be-a64-emit-store-off 'd 30 28 off 17)))
-               (t
-                (let* ((in-t0-p (and (eq (xa-air-v-op-tag op) 'var)
-                                     (equal (xa-be-a64-vreg-loc (xa-air-v-op-arg1 op) loc-map vmap fr)
-                                            (cons 'gpr t0))))
-                       (st0 (if in-t0-p
-                              (xa-be-a64-emit-load-off 'x t0 29 tmp0 17 st)
-                              (xa-be-a64-load-op-gpr op t0 loc-map vmap fr nil data-map st))))
-                  (xa-be-a64-emit-store-off 'x t0 28 off 17 st0))))))
-      (xa-be-a64-store-extra-call-args-loop (cdr extras) t0 tmp0 loc-map vmap fr data-map st1))))
+           (tag (xa-air-v-op-tag op)))
+      (cond
+        ((or (eq rk 'simd) (eq rk 'fp))
+         (let* ((wk (if (eq rk 'simd) 'q 'd))
+                (xl (if (eq tag 'var) (xa-be-a64-vreg-loc (xa-air-v-op-arg1 op) loc-map vmap fr) nil))
+                (fid (if (and (pairp xl) (eq (car xl) 'fpr)) (cdr xl) -1))
+                (st1 (if (fx>= fid 0)
+                       (xa-be-a64-emit-store-off wk fid 28 off 17 st)
+                       (->> st
+                         (xa-be-a64-load-op-fpr op 30 loc-map vmap fr data-map)
+                         (xa-be-a64-emit-store-off wk 30 28 off 17)))))
+           (xa-be-a64-store-extra-call-args-loop (cdr extras) (if (fx>= fid 0) last-c nil) loc-map vmap fr data-map st1)))
+        ((and (eq tag 'imm-i) (equal (xa-air-v-op-arg1 op) 0))
+         (xa-be-a64-store-extra-call-args-loop (cdr extras) last-c loc-map vmap fr data-map
+           (xa-be-a64-emit-store-off 'x 31 28 off 17 st)))
+        ((eq tag 'imm-i)
+         (let ((iv (xa-air-v-op-arg1 op)))
+           (->> (if (equal last-c iv) st (xa-be-a64-load-const-reg op 16 nil data-map st))
+             (xa-be-a64-emit-store-off 'x 16 28 off 17)
+             (xa-be-a64-store-extra-call-args-loop (cdr extras)
+               iv
+               loc-map
+               vmap
+               fr
+               data-map))))
+        ((eq tag 'var)
+         (let* ((xl (xa-be-a64-vreg-loc (xa-air-v-op-arg1 op) loc-map vmap fr))
+                (gid (if (and (pairp xl) (eq (car xl) 'gpr) (not (fx= (cdr xl) 16)) (not (fx= (cdr xl) 17)))
+                       (cdr xl) -1))
+                (st1 (if (fx>= gid 0)
+                       (xa-be-a64-emit-store-off 'x gid 28 off 17 st)
+                       (->> st
+                         (xa-be-a64-load-gpr xl 16)
+                         (xa-be-a64-emit-store-off 'x 16 28 off 17)))))
+           (xa-be-a64-store-extra-call-args-loop (cdr extras) (if (fx>= gid 0) last-c nil) loc-map vmap fr data-map st1)))
+        (t
+         (let ((st1 (->> st
+                      (xa-be-a64-load-op-gpr op 16 loc-map vmap fr nil data-map)
+                      (xa-be-a64-emit-store-off 'x 16 28 off 17))))
+           (xa-be-a64-store-extra-call-args-loop (cdr extras) nil loc-map vmap fr data-map st1)))))))
 
 ;; Spill overflow call arguments into `[x28 + 512..]` and store the qword count in `[x28 + 200]`.
 (def xa-be-a64-store-extra-call-args (extras n-qwords loc-map vmap fr data-map st)
   (if (null extras)
     st
-    (let* ((t0 (xa-be-a64-pick-gpr-temp nil))
-           (tmp0 (xa-be-a64-fr-tmp0 fr)))
-      (->> st
-        (xa-be-a64-emit-store-off 'x t0 29 tmp0 17)
-        (xa-be-a64-store-extra-call-args-loop extras t0 tmp0 loc-map vmap fr data-map)
-        (xa-be-a64-emit-load-off 'x t0 29 tmp0 17)
-        (xa-be-a64-emit-imm64 16 n-qwords)
-        (xa-be-a64-emit (list 'str-x 16 28 200))))))
+    (->> st
+      (xa-be-a64-store-extra-call-args-loop extras nil loc-map vmap fr data-map)
+      (xa-be-a64-emit-imm64 16 n-qwords)
+      (xa-be-a64-emit (list 'str-x 16 28 200)))))
 
 ;; Load immediate GPR and FPR call arguments after register-to-register parcopies finish.
 (def xa-be-a64-load-imm-call-args (imm-regs loc-map vmap fr data-map st)

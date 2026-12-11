@@ -3095,6 +3095,18 @@ xrt_wave1_dwarf_jobs(Repo, NeedCd, EnvS) ->
         ),
         xrt_mk_job(
             'temp-cmd',
+            "p6-a64-x64-ovf-mv",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "p6ovfmv",
+                xrt_aln_script(Repo, "tests/compiler/p6_a64_x64_ovf_mv_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
             "p5-dwarf-10target-structs (-g)",
             "",
             al_vec([
