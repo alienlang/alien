@@ -1992,6 +1992,8 @@
         nil "xa-cli-main" "M37_CUDA_FUSED_QKV_ROPE_CPU_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m39_cuda_fused_ce_retrieval_test" "tests/ml/m39_cuda_fused_ce_retrieval_test.aln"
         nil "xa-cli-main" "M39_CUDA_FUSED_CE_RETRIEVAL_CPU_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m40_cuda_moe_gate_dispatch_test" "tests/ml/m40_cuda_moe_gate_dispatch_test.aln"
+        nil "xa-cli-main" "M40_CUDA_MOE_GATE_DISPATCH_CPU_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m38_cuda_gbdt_multitask_test" "tests/ml/m38_cuda_gbdt_multitask_test.aln"
         nil "main" "M38_CUDA_GBDT_MULTITASK_CPU_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m34_cuda_gbdt_hist_leafwise_test" "tests/ml/m34_cuda_gbdt_hist_leafwise_test.aln"
