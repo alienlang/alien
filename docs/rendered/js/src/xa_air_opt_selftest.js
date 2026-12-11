@@ -1869,7 +1869,8 @@ function xaAirOptStFfiMvChecks() {
     xaAirOptStCheck(xaAirOptStW10bJoinLoopP(), "w10b-join-loop-fix"),
     xaAirOptStCheck(xaAirOptStW10bBadBackedgeP(), "w10b-bad-backedge-kept"),
     xaAirOptStCheck(xaAirOptStW10bSwapParamsP(), "w10b-swap-params-kept"),
-    xaAirOptStCheck(al_bool((xaAirWproofSelftest() === null)), "w13c-wproof")
+    xaAirOptStCheck(al_bool((xaAirWproofSelftest() === null)), "w13c-wproof"),
+    xaAirOptStCheck(xaWordLoopPostSelftest(), "word-loop-post-sound")
   ];
 }
 

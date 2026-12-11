@@ -3732,7 +3732,7 @@ func xaAirOptHInlineTcFreshDsts(frets any, i any, n any, usedNames any, curVt an
 // `tailcall.u` (as pre-validated by `xa-air-opt-h-inline-term-ok-p`) into a `(call g ...)` + `(jump post-bname ...)`
 // pair so fast-path / cold-slow-path helpers inline end-to-end. Returns (list new-term extra-insts used cur-vt cnt);
 // extra-insts is nil for non-tailcall terminators.
-func xaAirOptHInlineCloneTermTc(term any, postBname any, callSrc any, inlSubst any, bnameMap any, frets any, usedNames any, curVt any, cnt any) any {
+func xaAirOptHInlineCloneTermTc(term any, postBname any, callSrc any, inlSubst any, bnameMap any, frets any, mvExactP any, usedNames any, curVt any, cnt any) any {
 	opstr := alStr(xaAirTermOp(term))
 	targs := xaAirTermArgs(term)
 	tsrc := xaDwsInlMerge(xaAirTermSrc(term), callSrc)
@@ -3747,8 +3747,18 @@ func xaAirOptHInlineCloneTermTc(term any, postBname any, callSrc any, inlSubst a
 		}
 	} else if (alEqual(opstr, "tailcall") || alEqual(opstr, "tailcall.u")) {
 		nargs := xaAirOptHInlineSubstOps(targs, inlSubst, nil)
-		tattrs := xaAirTermAttrs(term)
+		tattrs0 := xaAirTermAttrs(term)
 		nrets := xaListLen(frets)
+		tattrs := func() any {
+			if (alTruthy(mvExactP) &&
+				(nrets >= 2) &&
+				(xaAirVGetAttr(tattrs0, "mv-exact") == nil) &&
+				(!(alTruthy(xaAirVHasAttrP(tattrs0, "ret-guard"))))) {
+				return alCons([]any{"mv-exact", true}, tattrs0)
+			} else {
+				return tattrs0
+			}
+		}()
 		fr := xaAirOptHInlineTcFreshDsts(frets, 0, nrets, usedNames, curVt, cnt, nil, nil)
 		ndsts := nth(0, fr)
 		nvars := nth(1, fr)
@@ -3852,7 +3862,7 @@ func xaAirOptHInlineCalleeTcSafeP(blocks any, b any, nb any, callerName any) any
 // Tailcall-aware RPO clone used by the fast-path / cold-slow-path AIR-H inliner: identical to
 // `xa-air-opt-h-inline-clone-blks-rpo` but threads `callee-frets` through `xa-air-opt-h-inline-clone-term-tc`
 // so block-ending `tailcall` / `tailcall.u` terminators are lowered into `(call g ...)` + `(jump post-bname ...)`.
-func xaAirOptHInlineCloneBlksRpoTc(crpo any, cblocks any, bnameMap any, postBname any, callSrc any, calleeFrets any, usedNames any, curVt any, cnt any, inlSubst any, nextBid any, extraBlksM any) any {
+func xaAirOptHInlineCloneBlksRpoTc(crpo any, cblocks any, bnameMap any, postBname any, callSrc any, calleeFrets any, mvExactP any, usedNames any, curVt any, cnt any, inlSubst any, nextBid any, extraBlksM any) any {
 	if (crpo == nil) {
 		return []any{usedNames, curVt, cnt, inlSubst, nextBid, extraBlksM}
 	} else {
@@ -3880,6 +3890,7 @@ func xaAirOptHInlineCloneBlksRpoTc(crpo any, cblocks any, bnameMap any, postBnam
 			nth(3, cl),
 			bnameMap,
 			calleeFrets,
+			mvExactP,
 			nth(0, cl),
 			nth(1, cl),
 			nth(2, cl),
@@ -3890,10 +3901,6 @@ func xaAirOptHInlineCloneBlksRpoTc(crpo any, cblocks any, bnameMap any, postBnam
 		vt2 := nth(3, tr)
 		cnt2 := nth(4, tr)
 		ninsts := xaAirListToVec(reverse(func() any { if (tcExtra == nil) { return nth(4, cl) }; return alCons(alHead(tcExtra), nth(4, cl)) }()))
-		__th_1 := cblk
-		__th_2 := xaAirBlkAttrs(__th_1)
-		__th_3 := xaAirMkBlk(nextBid, newBn, nbparams, ninsts, nterm, __th_2)
-		__th_4 := alPut(extraBlksM, nextBid, __th_3)
 		return xaAirOptHInlineCloneBlksRpoTc(
 			alTail(crpo),
 			cblocks,
@@ -3901,12 +3908,13 @@ func xaAirOptHInlineCloneBlksRpoTc(crpo any, cblocks any, bnameMap any, postBnam
 			postBname,
 			callSrc,
 			calleeFrets,
+			mvExactP,
 			u2,
 			vt2,
 			cnt2,
 			nth(3, cl),
 			alWrap((nextBid + 1)),
-			__th_4,
+			alPut(extraBlksM, nextBid, xaAirMkBlk(nextBid, newBn, nbparams, ninsts, nterm, xaAirBlkAttrs(cblk))),
 		)
 	}
 }
@@ -4378,6 +4386,8 @@ func xaAirOptHInlineInsts(insts any, i any, n any, callerName any, callerCaps an
 					postBn,
 					xaDwsInlCtx(csrc, xaAirFnName(callee), []any{curBid, i, cnt}),
 					xaAirFnRets(callee),
+					((!(xaAirVGetAttr(xaAirInstAttrs(ins), "mv-exact") == nil)) &&
+						(xaListLen(dsts) == xaListLen(xaAirFnRets(callee)))),
 					u1,
 					vt1,
 					cnt1,

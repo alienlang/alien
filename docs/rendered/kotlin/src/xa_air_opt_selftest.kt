@@ -1485,7 +1485,8 @@ private fun xaAirOptStFfiMvChecks(): Any? {
         xaAirOptStCheck(xaAirOptStW10bJoinLoopP(), "w10b-join-loop-fix"),
         xaAirOptStCheck(xaAirOptStW10bBadBackedgeP(), "w10b-bad-backedge-kept"),
         xaAirOptStCheck(xaAirOptStW10bSwapParamsP(), "w10b-swap-params-kept"),
-        xaAirOptStCheck(xaAirWproofSelftest() == null, "w13c-wproof")
+        xaAirOptStCheck(xaAirWproofSelftest() == null, "w13c-wproof"),
+        xaAirOptStCheck(xaWordLoopPostSelftest(), "word-loop-post-sound")
     )
 }
 
