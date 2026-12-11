@@ -728,7 +728,7 @@
                     (decode-silk-chan c1-in d2 (i64-vec-ref vad1 f) nb cc1))
                   (values (i64-vec-make flen 0) c1-in d2))
                 (bind (l-int r-int new-sm new-ss)
-                  (if (fx= stream-ch 2)
+                  (if (and (fx= stream-ch 2) (fx= cc 2))
                     (silk-ms-to-lr st mid-xq side-xq ms-pred fs-khz flen)
                     (let* ((sm (silkdecstate-smid st))
                            (x1 (copy-i64-slice (copy-i64-slice (i64-vec-make (fx+ flen 2) 0) 0 sm 0 0 2) 2 mid-xq 0 0 flen))
