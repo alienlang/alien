@@ -5291,6 +5291,93 @@ func xaBeA64ScalarDensSelftest() any {
 			[]any{alSym("ret")},
 		},
 	)
+	x30SinkNeg := xaBeA64PeepPost(
+		[]any{
+			[]any{alSym("lbl"), "f17"},
+			[]any{alSym("and-bm"), 9, 30, 0, 0},
+			[]any{alSym("mov-rr"), 30, 0},
+			[]any{alSym("cbnz"), 9, 10},
+			[]any{alSym("movz"), 0, 1, 0},
+			[]any{alSym("ret")},
+			[]any{alSym("lbl"), 10},
+			[]any{alSym("movz"), 0, 2, 0},
+			[]any{alSym("ret")},
+		},
+	)
+	x29SinkNeg := xaBeA64PeepPost(
+		[]any{
+			[]any{alSym("lbl"), "f18"},
+			[]any{alSym("and-bm"), 9, 29, 0, 0},
+			[]any{alSym("ldp-post"), 29, 30, 31, 2},
+			[]any{alSym("cbnz"), 9, 10},
+			[]any{alSym("movz"), 0, 1, 0},
+			[]any{alSym("ret")},
+			[]any{alSym("lbl"), 10},
+			[]any{alSym("movz"), 0, 2, 0},
+			[]any{alSym("ret")},
+		},
+	)
+	stppreB1Neg := xaBeA64PeepPost(
+		[]any{
+			[]any{alSym("lbl"), "f19"},
+			[]any{alSym("movz"), 1, 1, 0},
+			[]any{alSym("stp-pre"), 5, 6, 1, -16},
+			[]any{alSym("cmp-i"), 2, 3},
+			[]any{alSym("cset"), 9, "eq"},
+			[]any{alSym("orr-r"), 0, 1, 9},
+			[]any{alSym("ret")},
+		},
+	)
+	stppreAndNeg := xaBeA64PeepPost(
+		[]any{
+			[]any{alSym("lbl"), "f20"},
+			[]any{alSym("and-bm"), 9, 1, 0, 0},
+			[]any{alSym("stp-pre"), 5, 6, 1, -16},
+			[]any{alSym("cbnz"), 9, 10},
+			[]any{alSym("movz"), 0, 1, 0},
+			[]any{alSym("ret")},
+			[]any{alSym("lbl"), 10},
+			[]any{alSym("movz"), 0, 2, 0},
+			[]any{alSym("ret")},
+		},
+	)
+	stppreIdxNeg := xaBeA64PeepPost(
+		[]any{
+			[]any{alSym("lbl"), "f21"},
+			[]any{alSym("add-i"), 16, 20, 11},
+			[]any{alSym("ldr-rd"), 0, 16, 1, 0},
+			[]any{alSym("stp-pre"), 5, 6, 1, -16},
+			[]any{alSym("add-i"), 16, 21, 11},
+			[]any{alSym("ldr-rd"), 1, 16, 1, 0},
+			[]any{alSym("fadd-d"), 0, 0, 1},
+			[]any{alSym("movz"), 16, 0, 0},
+			[]any{alSym("ret")},
+		},
+	)
+	c16HdrNeg := xaBeA64PeepPairLdst(
+		[]any{
+			[]any{alSym("lbl"), "f22"},
+			[]any{alSym("ldur-x"), 16, 29, -40},
+			[]any{alSym("stur-x"), 16, 29, -16},
+			[]any{alSym("ldur-x"), 16, 29, -32},
+			[]any{alSym("stur-x"), 16, 29, -8},
+			[]any{alSym("movz"), 16, 0, 0},
+			[]any{alSym("movz"), 17, 0, 0},
+			[]any{alSym("ret")},
+		},
+		nil,
+	)
+	x18BlNeg := xaBeA64PeepPost(
+		[]any{
+			[]any{alSym("lbl"), "f23"},
+			[]any{alSym("movz"), 18, 1, 0},
+			[]any{alSym("bl"), "foo"},
+			[]any{alSym("cmp-i"), 2, 3},
+			[]any{alSym("cset"), 9, "eq"},
+			[]any{alSym("orr-r"), 0, 18, 9},
+			[]any{alSym("ret")},
+		},
+	)
 	ok := alAnd(
 		xaBeA64IrHasExactOpP(csetOrr, []any{alSym("csinc"), 23, 23, 31, "vc"}),
 		func() any {
@@ -5366,7 +5453,18 @@ func xaBeA64ScalarDensSelftest() any {
 																																																	return alAnd(
 																																																		(!(alTruthy(xaBeA64IrHasOpP(unkNeg, alSym("csel"))))),
 																																																		func() any {
-																																																			return xaBeA64IrHasOpP(msrNeg, alSym("cset"))
+																																																			return alAnd(
+																																																				xaBeA64IrHasOpP(msrNeg, alSym("cset")),
+																																																				func() any {
+																																																					return ((!(alTruthy(xaBeA64IrHasOpP(x30SinkNeg, alSym("tbnz"))))) &&
+																																																						(!(alTruthy(xaBeA64IrHasOpP(x29SinkNeg, alSym("tbnz"))))) &&
+																																																						(!(alTruthy(xaBeA64IrHasOpP(stppreB1Neg, alSym("csinc"))))) &&
+																																																						(!(alTruthy(xaBeA64IrHasOpP(stppreAndNeg, alSym("tbnz"))))) &&
+																																																						(!(alTruthy(xaBeA64IrHasExactOpP(stppreIdxNeg, []any{alSym("add-i"), 16, 1, 11})))) &&
+																																																						(!(alTruthy(xaBeA64IrHasOpP(c16HdrNeg, alSym("stp-off"))))) &&
+																																																						(!(alTruthy(xaBeA64IrHasOpP(x18BlNeg, alSym("csinc"))))))
+																																																				},
+																																																			)
 																																																		},
 																																																	)
 																																																},

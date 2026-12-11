@@ -5470,8 +5470,11 @@ fun xaBeA64PeepLiveUd(ins: Any?, blUse: Any?, trapLive: Any?, callUseM: Any?): A
         "ldp-post" -> {
             return xaBeA64PeepGbit(nth(3L, ins)) or ((xaBeA64PeepGbit(cadr(ins)) or (xaBeA64PeepGbit(nth(2L, ins)) or xaBeA64PeepGbit(nth(3L, ins)))) shl 29L)
         }
-        "stp-off", "stp-pre" -> {
+        "stp-off" -> {
             return xaBeA64PeepGbit(cadr(ins)) or (xaBeA64PeepGbit(nth(2L, ins)) or xaBeA64PeepGbit(nth(3L, ins)))
+        }
+        "stp-pre" -> {
+            return (xaBeA64PeepGbit(cadr(ins)) or (xaBeA64PeepGbit(nth(2L, ins)) or xaBeA64PeepGbit(nth(3L, ins)))) or (xaBeA64PeepGbit(nth(3L, ins)) shl 29L)
         }
         "stp-d-off", "ldp-d-off", "stp-q-off", "ldp-q-off", "v-dup-gpr" -> {
             return xaBeA64PeepGbit(nth(3L, ins))

@@ -5832,8 +5832,10 @@ func xaBeA64PeepLiveUd(ins any, blUse any, trapLive any, callUseM any) any {
 		return (xaBeA64PeepGbit(nth(3, ins)) | alWrap(alShl((xaBeA64PeepGbit(alHead(alTail(ins))) | xaBeA64PeepGbit(nth(2, ins))), 29)))
 	case alSym("ldp-post"):
 		return (xaBeA64PeepGbit(nth(3, ins)) | alWrap(alShl((xaBeA64PeepGbit(alHead(alTail(ins))) | (xaBeA64PeepGbit(nth(2, ins)) | xaBeA64PeepGbit(nth(3, ins)))), 29)))
-	case alSym("stp-off"), alSym("stp-pre"):
+	case alSym("stp-off"):
 		return (xaBeA64PeepGbit(alHead(alTail(ins))) | (xaBeA64PeepGbit(nth(2, ins)) | xaBeA64PeepGbit(nth(3, ins))))
+	case alSym("stp-pre"):
+		return ((xaBeA64PeepGbit(alHead(alTail(ins))) | (xaBeA64PeepGbit(nth(2, ins)) | xaBeA64PeepGbit(nth(3, ins)))) | alWrap(alShl(xaBeA64PeepGbit(nth(3, ins)), 29)))
 	case alSym("stp-d-off"), alSym("ldp-d-off"), alSym("stp-q-off"), alSym("ldp-q-off"), alSym("v-dup-gpr"):
 		return xaBeA64PeepGbit(nth(3, ins))
 	case alSym("bl"):

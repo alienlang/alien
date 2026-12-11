@@ -3712,8 +3712,10 @@ pub fn xa_be_a64_peep_live_ud(ins: Val, bl_use: Val, trap_live: Val, call_use_m:
         (xa_be_a64_peep_gbit(nth(3, ins)) | al_wrap(((xa_be_a64_peep_gbit(head(tail(ins))) | xa_be_a64_peep_gbit(nth(2, ins))) << 29)))
     } else if __xar_case_k == sym("ldp-post") {
         (xa_be_a64_peep_gbit(nth(3, ins)) | al_wrap(((xa_be_a64_peep_gbit(head(tail(ins))) | (xa_be_a64_peep_gbit(nth(2, ins)) | xa_be_a64_peep_gbit(nth(3, ins)))) << 29)))
-    } else if __xar_case_k == sym("stp-off") || __xar_case_k == sym("stp-pre") {
+    } else if __xar_case_k == sym("stp-off") {
         (xa_be_a64_peep_gbit(head(tail(ins))) | (xa_be_a64_peep_gbit(nth(2, ins)) | xa_be_a64_peep_gbit(nth(3, ins))))
+    } else if __xar_case_k == sym("stp-pre") {
+        ((xa_be_a64_peep_gbit(head(tail(ins))) | (xa_be_a64_peep_gbit(nth(2, ins)) | xa_be_a64_peep_gbit(nth(3, ins)))) | al_wrap((xa_be_a64_peep_gbit(nth(3, ins)) << 29)))
     } else if __xar_case_k == sym("stp-d-off") || __xar_case_k == sym("ldp-d-off") || __xar_case_k == sym("stp-q-off") || __xar_case_k == sym("ldp-q-off") || __xar_case_k == sym("v-dup-gpr") {
         xa_be_a64_peep_gbit(nth(3, ins))
     } else if __xar_case_k == sym("bl") {

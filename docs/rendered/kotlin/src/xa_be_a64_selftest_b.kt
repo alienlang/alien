@@ -3698,6 +3698,93 @@ fun xaBeA64ScalarDensSelftest(): Any? {
             listOf("ret")
         )
     )
+    val x30SinkNeg = xaBeA64PeepPost(
+        listOf(
+            listOf("lbl", "f17"),
+            listOf("and-bm", 9L, 30L, 0L, 0L),
+            listOf("mov-rr", 30L, 0L),
+            listOf("cbnz", 9L, 10L),
+            listOf("movz", 0L, 1L, 0L),
+            listOf("ret"),
+            listOf("lbl", 10L),
+            listOf("movz", 0L, 2L, 0L),
+            listOf("ret")
+        )
+    )
+    val x29SinkNeg = xaBeA64PeepPost(
+        listOf(
+            listOf("lbl", "f18"),
+            listOf("and-bm", 9L, 29L, 0L, 0L),
+            listOf("ldp-post", 29L, 30L, 31L, 2L),
+            listOf("cbnz", 9L, 10L),
+            listOf("movz", 0L, 1L, 0L),
+            listOf("ret"),
+            listOf("lbl", 10L),
+            listOf("movz", 0L, 2L, 0L),
+            listOf("ret")
+        )
+    )
+    val stppreB1Neg = xaBeA64PeepPost(
+        listOf(
+            listOf("lbl", "f19"),
+            listOf("movz", 1L, 1L, 0L),
+            listOf("stp-pre", 5L, 6L, 1L, -16L),
+            listOf("cmp-i", 2L, 3L),
+            listOf("cset", 9L, "eq"),
+            listOf("orr-r", 0L, 1L, 9L),
+            listOf("ret")
+        )
+    )
+    val stppreAndNeg = xaBeA64PeepPost(
+        listOf(
+            listOf("lbl", "f20"),
+            listOf("and-bm", 9L, 1L, 0L, 0L),
+            listOf("stp-pre", 5L, 6L, 1L, -16L),
+            listOf("cbnz", 9L, 10L),
+            listOf("movz", 0L, 1L, 0L),
+            listOf("ret"),
+            listOf("lbl", 10L),
+            listOf("movz", 0L, 2L, 0L),
+            listOf("ret")
+        )
+    )
+    val stppreIdxNeg = xaBeA64PeepPost(
+        listOf(
+            listOf("lbl", "f21"),
+            listOf("add-i", 16L, 20L, 11L),
+            listOf("ldr-rd", 0L, 16L, 1L, 0L),
+            listOf("stp-pre", 5L, 6L, 1L, -16L),
+            listOf("add-i", 16L, 21L, 11L),
+            listOf("ldr-rd", 1L, 16L, 1L, 0L),
+            listOf("fadd-d", 0L, 0L, 1L),
+            listOf("movz", 16L, 0L, 0L),
+            listOf("ret")
+        )
+    )
+    val c16HdrNeg = xaBeA64PeepPairLdst(
+        listOf(
+            listOf("lbl", "f22"),
+            listOf("ldur-x", 16L, 29L, -40L),
+            listOf("stur-x", 16L, 29L, -16L),
+            listOf("ldur-x", 16L, 29L, -32L),
+            listOf("stur-x", 16L, 29L, -8L),
+            listOf("movz", 16L, 0L, 0L),
+            listOf("movz", 17L, 0L, 0L),
+            listOf("ret")
+        ),
+        null
+    )
+    val x18BlNeg = xaBeA64PeepPost(
+        listOf(
+            listOf("lbl", "f23"),
+            listOf("movz", 18L, 1L, 0L),
+            listOf("bl", "foo"),
+            listOf("cmp-i", 2L, 3L),
+            listOf("cset", 9L, "eq"),
+            listOf("orr-r", 0L, 18L, 9L),
+            listOf("ret")
+        )
+    )
     val ok = (xaBeA64IrHasExactOpP(csetOrr, listOf("csinc", 23L, 23L, 31L, "vc")) != null &&
         !(xaBeA64IrHasOpP(csetAndNeg, "csel") != null) &&
         xaBeA64IrHasExactOpP(csetTst, listOf("ccmp-i", 4L, 0L, 4L, "lt")) != null &&
@@ -3723,7 +3810,14 @@ fun xaBeA64ScalarDensSelftest(): Any? {
         csId == listOf(listOf("lbl", "f13"), listOf("mov-rr", 0L, 2L), listOf("ret")) &&
         !(xaBeA64IrHasOpP(movkNeg, "csel") != null) &&
         !(xaBeA64IrHasOpP(unkNeg, "csel") != null) &&
-        xaBeA64IrHasOpP(msrNeg, "cset") != null)
+        xaBeA64IrHasOpP(msrNeg, "cset") != null &&
+        !(xaBeA64IrHasOpP(x30SinkNeg, "tbnz") != null) &&
+        !(xaBeA64IrHasOpP(x29SinkNeg, "tbnz") != null) &&
+        !(xaBeA64IrHasOpP(stppreB1Neg, "csinc") != null) &&
+        !(xaBeA64IrHasOpP(stppreAndNeg, "tbnz") != null) &&
+        !(xaBeA64IrHasExactOpP(stppreIdxNeg, listOf("add-i", 16L, 1L, 11L)) != null) &&
+        !(xaBeA64IrHasOpP(c16HdrNeg, "stp-off") != null) &&
+        !(xaBeA64IrHasOpP(x18BlNeg, "csinc") != null))
     if (ok != null) {
         return true
     } else {
