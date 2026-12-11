@@ -7,7 +7,7 @@
     ADM-ABI-ERR-BAD-HANDLE ADM-ABI-ERR-SPAN ADM-ABI-ERR-RANGE ADM-ABI-ERR-NO-RESP
     ADM-ABI-ERR-RESP-PENDING ADM-ABI-ERR-POISONED ADM-ABI-ERR-BUSY ADM-ABI-ERR-FULL
     ADM-ABI-ERR-NOT-FOUND ADM-ABI-ERR-NOT-OPEN ADM-ABI-ERR-WORK-LIMIT ADM-ABI-ERR-TOO-LARGE
-    ADM-ABI-SHORT-BUF-BIAS
+    ADM-ABI-ERR-CORRUPT ADM-ABI-SHORT-BUF-BIAS
     ADM-SLOT-FREE ADM-SLOT-IDLE ADM-SLOT-PENDING ADM-SLOT-POISONED
     ADM-CMD-SHUTDOWN ADM-CMD-OPEN ADM-CMD-EXEC ADM-CMD-READ ADM-CMD-CLOSE
     FfiSlotTable ffislottable-next-gen
@@ -42,6 +42,8 @@
   (def ADM-ABI-ERR-WORK-LIMIT () -> i64 -12)
   ;; Direct response exceeds ADM-ADMR-MAX-BYTES and cannot be delivered even if the caller grows its buffer.
   (def ADM-ABI-ERR-TOO-LARGE () -> i64 -13)
+  ;; Direct read detected ADMS v2 block-CRC mismatch, P5 corruption, or quarantined segment.
+  (def ADM-ABI-ERR-CORRUPT () -> i64 -14)
   ;; Disjoint bias added to short-buffer lengths: -(len + 64) <= -65, never colliding with -1..-15 ABI errors.
   (def ADM-ABI-SHORT-BUF-BIAS () -> i64 64)
 
