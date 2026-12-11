@@ -392,7 +392,8 @@ Alien is **faster or equal to both OpenSSL 3.5.9 and Go 1.27.3 on all 16/16 work
   - `sha256_64k`: **1,423 MB/s** (`+-1.2%`) vs OpenSSL 1,407 (**1.01x**) vs Go 1,428 (`1.00x` SHA-NI parity)
   - `sha512_64k`: **727 MB/s** (`+-2.3%`) vs OpenSSL 683 (**1.07x**) vs Go 608 (**1.20x**)
   - `sha3_256_16k`: **499 MB/s** (`+-1.2%`) vs OpenSSL 397 (**1.26x**) vs Go 332 (**1.50x**)
-- **Additional pinned core-140 head-to-head measurements (SHA-256 bit-exact with OpenSSL 3.5.9):**
+- **Additional pinned head-to-head measurements (SHA-256 bit-exact with OpenSSL 3.5.9):**
   - `AES-256-GCM-SIV` (16 KiB, RFC 8452): Alien `-O2` (16-block ZMM VAES + VPCLMULQDQ Montgomery POLYVAL) **7,743 MB/s** vs OpenSSL 3.5.9 342 MB/s (**22.6x faster**)
-  - `SLH-DSA-SHAKE-128f` (FIPS 205, pure `--caps none` + 4-lane AVX2 Keccak): Keygen **666 ops/s** vs OpenSSL 513 (**1.30x**), Sign **25.7 ops/s** vs OpenSSL 22.8 (**1.13x**), Verify **286 ops/s** vs OpenSSL 359 (`0.79x`)
-  - `SLH-DSA-SHA2-128f` (FIPS 205, pure `--caps none`): Keygen **1,204 ops/s** vs OpenSSL 1,427 (`0.84x`), Sign **45.6 ops/s** vs OpenSSL 61.8 (`0.74x`), Verify **856 ops/s** vs OpenSSL 1,082 (`0.79x`)
+  - `SLH-DSA-SHA2-128f` (FIPS 205, pure `--caps none` + SHA-256 midstate): Keygen **2,674 ops/s** vs OpenSSL 1,416 (**1.89x**), Sign **100.6 ops/s** vs OpenSSL 60.3 (**1.67x**), Verify **1,793 ops/s** vs OpenSSL 968 (**1.85x**)
+  - `SLH-DSA-SHAKE-128f` (FIPS 205, pure `--caps none` + 4-lane AVX2 Keccak): Keygen **677 ops/s** vs OpenSSL 489 (**1.38x**), Sign **25.6 ops/s** vs OpenSSL 20.9 (**1.22x**), Verify **433 ops/s** vs OpenSSL 343 (**1.26x**)
+  - `SLH-DSA-SHA2-256f` (FIPS 205, pure `--caps none` + SHA-256 midstate): Keygen **661 ops/s** vs OpenSSL 362 (**1.83x**), Sign **21.8 ops/s** vs OpenSSL 16.2 (**1.35x**), Verify **919 ops/s** vs OpenSSL 613 (**1.50x**)
