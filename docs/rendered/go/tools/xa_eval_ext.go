@@ -241,45 +241,64 @@ func xaePrintResult(val any, rawFlag any) any {
 // Loads and evaluates a source file from disk, optionally invoking --call with parsed --args, and returns a process exit code.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeCliEvalFile(path any, callFn any, argsStr any, rawFlag any, contracts bool) any {
-	if (sysStat(path) == nil) {
+	stR := xaTry(
+		func() any {
+			return sysStat(path)
+		},
+	)
+	st := func() any { if (vecp(stR) && alEq(alAt(stR, 0), alSym("ok"))) { return alAt(stR, 1) }; return nil }()
+	if (st == nil) {
 		print("Error: file not found:", path)
 		return 1
+	} else if alTruthy(nth(3, st)) {
+		print("Error: cannot read file:", path)
+		return 1
 	} else {
-		src := readFile(path)
-		env := alPut(func() any { if alTruthy(contracts) { return xaeMakeEnvCt() }; return xaeMakeEnv() }(), 17, alSym("check-maps"))
-		loadOk, loadVal, env1 := xaeTryRunEx(src, env)
-		if (!alTruthy(loadOk)) {
-			print("LispError:", loadVal)
+		rd := xaTry(
+			func() any {
+				return readFile(path)
+			},
+		)
+		if (!(vecp(rd) && alEq(alAt(rd, 0), alSym("ok")))) {
+			print("Error: cannot read file:", path)
 			return 1
-		} else if (callFn == nil) {
-			xaePrintResult(loadVal, rawFlag)
-			return 0
-		} else if alHas(xaeGenvBindings(env1), alSym("xa-cli-main")) {
-			callR := xaeTryCall(env1, "xa-cli-main", nil)
-			if (!alTruthy(alHead(callR))) {
-				print("LispError:", alTail(callR))
-				return 1
-			} else {
-				v := alTail(callR)
-				if (numberp(v) && (v >= -1152921504606846976) && (v <= 1152921504606846975)) {
-					return (v & 255)
-				} else {
-					return 0
-				}
-			}
 		} else {
-			parsedA := func() any { if (argsStr == nil) { return alCons(true, nil) }; return xaeTryParseArgs(argsStr) }()
-			if (!alTruthy(alHead(parsedA))) {
-				print("LispError:", alTail(parsedA))
+			src := alAt(rd, 1)
+			env := alPut(func() any { if alTruthy(contracts) { return xaeMakeEnvCt() }; return xaeMakeEnv() }(), 17, alSym("check-maps"))
+			loadOk, loadVal, env1 := xaeTryRunEx(src, env)
+			if (!alTruthy(loadOk)) {
+				print("LispError:", loadVal)
 				return 1
-			} else {
-				callR := xaeTryCall(env1, callFn, alTail(parsedA))
+			} else if (callFn == nil) {
+				xaePrintResult(loadVal, rawFlag)
+				return 0
+			} else if alHas(xaeGenvBindings(env1), alSym("xa-cli-main")) {
+				callR := xaeTryCall(env1, "xa-cli-main", nil)
 				if (!alTruthy(alHead(callR))) {
 					print("LispError:", alTail(callR))
 					return 1
 				} else {
-					xaePrintResult(alTail(callR), rawFlag)
-					return 0
+					v := alTail(callR)
+					if (numberp(v) && (v >= -1152921504606846976) && (v <= 1152921504606846975)) {
+						return (v & 255)
+					} else {
+						return 0
+					}
+				}
+			} else {
+				parsedA := func() any { if (argsStr == nil) { return alCons(true, nil) }; return xaeTryParseArgs(argsStr) }()
+				if (!alTruthy(alHead(parsedA))) {
+					print("LispError:", alTail(parsedA))
+					return 1
+				} else {
+					callR := xaeTryCall(env1, callFn, alTail(parsedA))
+					if (!alTruthy(alHead(callR))) {
+						print("LispError:", alTail(callR))
+						return 1
+					} else {
+						xaePrintResult(alTail(callR), rawFlag)
+						return 0
+					}
 				}
 			}
 		}

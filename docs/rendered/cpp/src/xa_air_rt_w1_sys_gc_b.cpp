@@ -1723,7 +1723,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
         al_sym("let*"),
         sexp(
           sexp(
-            al_sym("init_osz"),
+            al_sym("init0"),
             al_sym("i64"),
             sexp(
               al_sym("if"),
@@ -1739,6 +1739,21 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
                 int64_t{65536},
                 al_sym("nsz")
               )
+            )
+          ),
+          sexp(al_sym("mcap"), al_sym("i64"), sexp(al_sym("call"), "rt_w1s_max_heap_cap")),
+          sexp(
+            al_sym("init_osz"),
+            al_sym("i64"),
+            sexp(
+              al_sym("if"),
+              sexp(
+                al_sym("and"),
+                sexp(al_sym(">"), al_sym("mcap"), int64_t{0}),
+                sexp(al_sym("u>"), al_sym("init0"), al_sym("mcap"))
+              ),
+              al_sym("mcap"),
+              al_sym("init0")
             )
           ),
           sexp(
@@ -1798,7 +1813,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
         al_sym("let*"),
         sexp(
           sexp(
-            al_sym("init_osz"),
+            al_sym("init0"),
             al_sym("i64"),
             sexp(
               al_sym("if"),
@@ -1814,6 +1829,21 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
                 int64_t{65536},
                 al_sym("nsz")
               )
+            )
+          ),
+          sexp(al_sym("mcap"), al_sym("i64"), sexp(al_sym("call"), "rt_w1s_max_heap_cap")),
+          sexp(
+            al_sym("init_osz"),
+            al_sym("i64"),
+            sexp(
+              al_sym("if"),
+              sexp(
+                al_sym("and"),
+                sexp(al_sym(">"), al_sym("mcap"), int64_t{0}),
+                sexp(al_sym("u>"), al_sym("init0"), al_sym("mcap"))
+              ),
+              al_sym("mcap"),
+              al_sym("init0")
             )
           ),
           sexp(
@@ -4288,6 +4318,39 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
                   )
                 )
               )
+            )
+          )
+        ),
+        sexp(
+          al_sym("let"),
+          sexp(sexp(al_sym("mcap"), al_sym("i64"), sexp(al_sym("call"), "rt_w1s_max_heap_cap"))),
+          sexp(
+            al_sym("if"),
+            sexp(
+              al_sym("and"),
+              sexp(al_sym(">"), al_sym("mcap"), int64_t{0}),
+              sexp(
+                al_sym("u>"),
+                sexp(
+                  al_sym("+"),
+                  sexp(al_sym("-"), al_sym("final_to"), al_sym("new_old")),
+                  al_sym("extra_need")
+                ),
+                al_sym("mcap")
+              )
+            ),
+            sexp(
+              al_sym("progn"),
+              sexp(
+                al_sym("if"),
+                sexp(
+                  al_sym("u>"),
+                  sexp(al_sym("-"), al_sym("final_to"), al_sym("new_old")),
+                  al_sym("mcap")
+                ),
+                sexp(al_sym("tc-store"), al_sym("old-end"), al_sym("final_to"))
+              ),
+              sexp(al_sym("call-void"), "rt_gc_oom")
             )
           )
         )
@@ -9594,14 +9657,29 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
               sexp(al_sym("and"), al_sym("cap_raw"), int64_t{-4096})
             )
           ),
+          sexp(al_sym("mcap"), al_sym("i64"), sexp(al_sym("call"), "rt_w1s_max_heap_cap")),
+          sexp(
+            al_sym("cap1"),
+            al_sym("i64"),
+            sexp(
+              al_sym("if"),
+              sexp(
+                al_sym("and"),
+                sexp(al_sym(">"), al_sym("mcap"), int64_t{0}),
+                sexp(al_sym("u<"), al_sym("mcap"), al_sym("cap0"))
+              ),
+              al_sym("mcap"),
+              al_sym("cap0")
+            )
+          ),
           sexp(
             al_sym("cap"),
             al_sym("i64"),
             sexp(
               al_sym("if"),
-              sexp(al_sym("u>"), al_sym("min_k"), al_sym("cap0")),
+              sexp(al_sym("u>"), al_sym("min_k"), al_sym("cap1")),
               al_sym("min_k"),
-              al_sym("cap0")
+              al_sym("cap1")
             )
           ),
           sexp(
@@ -9841,6 +9919,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
               int64_t{65536}
             )
           ),
+          sexp(al_sym("mcap"), al_sym("i64"), sexp(al_sym("call"), "rt_w1s_max_heap_cap")),
           sexp(
             al_sym("new_sz"),
             al_sym("i64"),
@@ -9851,6 +9930,15 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
               al_sym("cur_sz")
             )
           )
+        ),
+        sexp(
+          al_sym("if"),
+          sexp(
+            al_sym("and"),
+            sexp(al_sym(">"), al_sym("mcap"), int64_t{0}),
+            sexp(al_sym("u>"), al_sym("need"), al_sym("mcap"))
+          ),
+          sexp(al_sym("progn"), sexp(al_sym("call-void"), "rt_gc_oom"), sexp(al_sym("ret")))
         ),
         sexp(
           al_sym("while"),
@@ -9865,6 +9953,15 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
             al_sym("new_sz"),
             sexp(al_sym("shl"), al_sym("new_sz"), int64_t{1})
           )
+        ),
+        sexp(
+          al_sym("if"),
+          sexp(
+            al_sym("and"),
+            sexp(al_sym(">"), al_sym("mcap"), int64_t{0}),
+            sexp(al_sym("u>"), al_sym("new_sz"), al_sym("mcap"))
+          ),
+          sexp(al_sym("set!"), al_sym("new_sz"), al_sym("mcap"))
         ),
         sexp(
           al_sym("if"),
@@ -13892,6 +13989,11 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
       al_sym("->"),
       sexp(al_sym("i64")),
       sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(
+        al_sym("if"),
+        sexp(al_sym(">"), sexp(al_sym("call"), "rt_w1s_max_heap_cap"), int64_t{0}),
+        sexp(al_sym("ret"), int64_t{0})
+      ),
       sexp(
         al_sym("let"),
         sexp(sexp(al_sym("ev"), al_sym("i64"), sexp(al_sym("call"), "rt_w1s_env_old_va_cap"))),

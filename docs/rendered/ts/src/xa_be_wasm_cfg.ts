@@ -2560,7 +2560,8 @@ export function xaBeWasmMchkPlan(blks: unknown, infos: unknown, nb: unknown, scf
   const sp2 = ((al_len(nth(2n, lhR)) > 0n) ? mapPut(sp1, "lhoist", nth(2n, lhR)) : sp1);
   const sp3 = ((al_len(nth(3n, lhR)) > 0n) ? mapPut(sp2, "ghoist", nth(3n, lhR)) : sp2);
   const sp4 = ((al_len(vlh) > 0n) ? mapPut(sp3, "vlh", vlh) : sp3);
-  return cons(head(res), sp4);
+  const sp5 = ((al_len(aff) > 0n) ? mapPut(sp4, "aff", aff) : sp4);
+  return cons(head(res), sp5);
 }
 
 /** True when the current block should emit inline biased bounds checks rather than outlined `__wasm_chk*`/`ld64` calls. */
@@ -2569,10 +2570,23 @@ export function xaBeWasmInlineMemP(bi: unknown, fx_2: unknown, mc: unknown): unk
     (!(al_truthy(xaBeWasmO(mc, "compact"))))
       ? (
         (!(al_truthy((fx_2.get("rt-p") ?? null))))
-          ? (() => {
-            const ilb = (fx_2.get("in-loop-blks") ?? null);
-            return (al_bool((!(ilb === null))) && al_bool((!((ilb.get(bi) ?? null) === null))));
-          })()
+          ? al_or(
+            (() => {
+              const ilb = (fx_2.get("in-loop-blks") ?? null);
+              return (al_bool((!(ilb === null))) && al_bool((!((ilb.get(bi) ?? null) === null))));
+            })(),
+            () => (
+              al_truthy((fx_2.get("use-tlim8") ?? null))
+                ? (() => {
+                  const scfg = (fx_2.get("scfg") ?? null);
+                  return (
+                    al_bool((!(scfg === null))) &&
+                    al_bool((!(al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(nth(0n, scfg), bi)), "cold")))))
+                  );
+                })()
+                : null
+            )
+          )
           : null
       )
       : null
@@ -2700,13 +2714,40 @@ function xaBeWasmUncheckedMoff(k: unknown): unknown {
   }
 }
 
-/** Push an already-proven-safe i32 indexed address `(wrap(base) + wrap(idx)*scale)` (+ k when outside 0..4096). */
+/**
+ * Push an already-proven-safe i32 indexed address `(wrap(base) + wrap(idx)*scale)` (+ k when outside 0..4096).
+ * Reuses preheader-hoisted `i32` base/IV locals from `b32-map` when available to avoid redundant `i32.wrap_i64` ops.
+ */
 // local
 function xaBeWasmUncheckedAddrx(base: unknown, idx: unknown, scale: unknown, k: unknown, fx_2: unknown, mc: unknown, acc: unknown): unknown {
-  const r0 = xaBeWasmOp(base, 126n, null, fx_2, mc, acc);
-  const a0 = xaObjWasmOp(167n, head(r0));
-  const r1 = xaBeWasmOp(idx, 126n, null, fx_2, tail(r0), a0);
-  const a1 = xaObjWasmOp(167n, head(r1));
+  const bm = (fx_2.get("b32-map") ?? null);
+  const bl = (
+    ((!(bm === null)) && al_eq(xaAirVOpTag(base), sym("var")))
+      ? (bm.get(al_str(xaAirVOpArg1(base))) ?? null)
+      : null
+  );
+  const r0 = (
+    (!(bl === null))
+      ? cons(xaObjWasmLocalGet(bl, acc), mc)
+      : (() => {
+        const rb = xaBeWasmOp(base, 126n, null, fx_2, mc, acc);
+        return cons(xaObjWasmOp(167n, head(rb)), tail(rb));
+      })()
+  );
+  const il = (
+    ((!(bm === null)) && al_eq(xaAirVOpTag(idx), sym("var")))
+      ? (bm.get(al_str(xaAirVOpArg1(idx))) ?? null)
+      : null
+  );
+  const r1 = (
+    (!(il === null))
+      ? cons(xaObjWasmLocalGet(il, head(r0)), tail(r0))
+      : (() => {
+        const ri = xaBeWasmOp(idx, 126n, null, fx_2, tail(r0), head(r0));
+        return cons(xaObjWasmOp(167n, head(ri)), tail(ri));
+      })()
+  );
+  const a1 = head(r1);
   const sk = (al_eq(xaAirVOpTag(scale), sym("imm-i")) ? xaAirVOpArg1(scale) : 0n);
   const a2 = ((sk === 1n) ? a1 : ((sk === 2n) ? xaObjWasmOp(116n, xaObjWasmI32Const(1n, a1)) : ((sk === 4n) ? xaObjWasmOp(116n, xaObjWasmI32Const(2n, a1)) : ((sk === 8n) ? xaObjWasmOp(116n, xaObjWasmI32Const(3n, a1)) : xaObjWasmOp(108n, xaObjWasmI32Const(sk, a1))))));
   const a3 = xaObjWasmOp(106n, a2);

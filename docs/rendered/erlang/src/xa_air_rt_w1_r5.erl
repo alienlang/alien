@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 27 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 29 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w1r5_qrecip_bytes/0, xa_air_rt_w1r5_routines/0]).
 
@@ -7,11 +7,42 @@
 xa_air_rt_w1r5_push_u32(W, Acc) ->
     [((W bsr 24) band 255) | [((W bsr 16) band 255) | [((W bsr 8) band 255) | al_cons((W band 255), Acc)]]].
 
-%% Build 256-entry LE u32 table of exact 24-bit reciprocals ((1 << 24) + q - 1) / q for q=1..255 (entry 0 = 0).
+%% Map natural 8x8 index (0..63) to JPEG zigzag index (0..63) for the read-only FDCT table.
+% local
+xa_air_rt_w1r5_n2z_one(Nat) ->
+    R = (Nat bsr 3),
+    C = (Nat band 7),
+    S = al_wrap((R + C)),
+    case (S =< 7) of
+        true ->
+            Tri = (al_wrap((S * al_wrap((S + 1)))) bsr 1),
+            case ((S band 1) =:= 0) of
+                true -> al_wrap((Tri + C));
+                false -> al_wrap((Tri + R))
+            end;
+        false ->
+            S2 = al_wrap((14 - S)),
+            Tri_1 = al_wrap((64 - (al_wrap((al_wrap((S2 + 1)) * al_wrap((S2 + 2)))) bsr 1))),
+            case ((S band 1) =:= 0) of
+                true -> al_wrap((Tri_1 + al_wrap((C - al_wrap((S - 7))))));
+                false -> al_wrap((Tri_1 + al_wrap((R - al_wrap((S - 7))))))
+            end
+    end.
+
+%% Append 64-byte nat->zz table onto reversed accumulator acc (occupies bytes 1024..1087 of rt_d_w1r5_qrecip).
+% local
+xa_air_rt_w1r5_n2z_loop(I, Acc) ->
+    case (I >= 64) of
+        true -> lists:reverse(Acc);
+        false -> xa_air_rt_w1r5_n2z_loop(al_wrap((I + 1)), al_cons(xa_air_rt_w1r5_n2z_one(I), Acc))
+    end.
+
+%% Build 256-entry LE u32 table of exact 24-bit reciprocals ((1 << 24) + q - 1) / q for q=1..255 (entry 0 = 0),
+%% followed by 64-byte nat->zz lookup table at byte offset 1024.
 % local
 xa_air_rt_w1r5_qrecip_loop(Q, Acc) ->
     case (Q >= 256) of
-        true -> lists:reverse(Acc);
+        true -> xa_air_rt_w1r5_n2z_loop(0, Acc);
         false ->
             R = case (Q =:= 0) of
                 true -> 0;
@@ -20,7 +51,7 @@ xa_air_rt_w1r5_qrecip_loop(Q, Acc) ->
             xa_air_rt_w1r5_qrecip_loop(al_wrap((Q + 1)), xa_air_rt_w1r5_push_u32(R, Acc))
     end.
 
-%% Returns the 1 KiB exact 24-bit reciprocal table bytes for JPEG FDCT quantization (q in 1..255).
+%% Returns the 1088-byte read-only FDCT table (1024B 24-bit reciprocals + 64B nat->zz at offset 1024).
 xa_air_rt_w1r5_qrecip_bytes() ->
     xa_air_rt_w1r5_qrecip_loop(0, nil).
 
@@ -1562,17 +1593,27 @@ xa_air_rt_w1r5_fdct_routine() ->
                 ['if', ['==', sb, 2], ['call-void', "rt_w1d_sb_charge", 8]],
                 [
                     'let',
-                    [[qp0, i64, ['+', ['+', qw, 11], [shl, qoff, 3]]], [k, i64, 0]],
+                    [[qp0, i64, ['+', ['+', qw, 11], [shl, qoff, 3]]], [k, i64, 0], [qacc, i64, 0]],
                     [
                         while,
-                        ['<', k, 64],
+                        ['<', k, 512],
                         [
-                            'let',
-                            [[qv, i64, [load, i64, ['i64->ptr', qp0], [shl, k, 3]]]],
-                            ['if', ['or', ['<', qv, 1], ['>', qv, 255]], [tailcall, "rt_prim_oob_val"]]
+                            'let*',
+                            [
+                                [q0, i64, [load, i64, ['i64->ptr', qp0], k]],
+                                [q1, i64, [load, i64, ['i64->ptr', qp0], ['+', k, 8]]],
+                                [q2, i64, [load, i64, ['i64->ptr', qp0], ['+', k, 16]]],
+                                [q3, i64, [load, i64, ['i64->ptr', qp0], ['+', k, 24]]],
+                                [m0, i64, ['or', ['-', q0, 1], ['-', 255, q0]]],
+                                [m1, i64, ['or', ['-', q1, 1], ['-', 255, q1]]],
+                                [m2, i64, ['or', ['-', q2, 1], ['-', 255, q2]]],
+                                [m3, i64, ['or', ['-', q3, 1], ['-', 255, q3]]]
+                            ],
+                            ['set!', qacc, ['or', qacc, ['or', ['or', m0, m1], ['or', m2, m3]]]]
                         ],
-                        ['set!', k, ['+', k, 1]]
-                    ]
+                        ['set!', k, ['+', k, 32]]
+                    ],
+                    ['if', ['<', qacc, 0], [tailcall, "rt_prim_oob_val"]]
                 ],
                 [
                     'let*',

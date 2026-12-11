@@ -7051,7 +7051,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Indexes static data kinds for cloning and retains boxed literal payloads and exact `+0.0` labels.
+/// Indexes static data kinds for cloning, boxed literal payloads, `+0.0` labels, and symbol escapes (`'data-esc`).
 [[nodiscard]] AlVal xa_air_opt_h_inline_build_data_kinds(auto data_list, auto acc) {
   if (al_is_null(data_list)) {
     return acc;
@@ -7060,10 +7060,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto name = al_str(al_nth(int64_t{0}, d));
     const auto kind = al_str(al_nth(int64_t{1}, d));
     const auto payload = al_nth(int64_t{2}, d);
-    const auto next = al_put(acc, name, kind);
+    const auto acc0 = al_if(al_is_null(al_get(acc, al_sym("data-esc"))), [&]() { return al_put(acc, al_sym("data-esc"), xa_air_ipa2_scan_data(data_list, AlMap{})); }, [&]() { return acc; });
+    const auto next = al_put(acc0, name, kind);
     return xa_air_opt_h_inline_build_data_kinds(
       al_tail(data_list),
-      xa_air_opt_h_dk_extra(next, acc, name, kind, payload)
+      xa_air_opt_h_dk_extra(next, acc0, name, kind, payload)
     );
   }
 }

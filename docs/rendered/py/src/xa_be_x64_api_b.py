@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 123 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 126 fns, 0 structs | 4 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1866,4 +1866,43 @@ def xa_be_x64_compile_jit_sandbox(forms0, symalist, jitvbase, caps):
     mod1f = xa_infer_fixparams(mod1c)
     mod1ty = xa_infer_types_mod(mod1f)
     return xa_be_x64_compile_jit_from_cmod(mod1ty, symalist, jitvbase)
+
+# Strictly audited x86-64 pure XMM-to-memory store opcodes (`movsd`/`movupd`/`movss [base+disp], xmm`)
+# proven against `xa-enc-pfx-xmem-raw` to never write any GPR (`r11`, `b`, `i`) or alter control flow.
+# local
+def xa_be_x64_lea11_safe_op_p(op):
+    __xar_case_k = op
+    if al_equal(__xar_case_k, 96) or al_equal(__xar_case_k, 98) or al_equal(__xar_case_k, 115):
+        return True
+    else:
+        return None
+
+# Eliminate back-to-back identical `(148 11 b i sc d)` (`lea r11, [b + i*2^sc + d]`) across non-GPR stores/FP ops.
+# local
+def xa_be_x64_dedup_lea11_loop(xs, cur, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        ins = head(xs)
+        op = head(ins)
+        if (al_num_eq(op, 148) and
+            (xa_list_len(ins) >= 4) and
+            al_num_eq(nth(1, ins), 11) and
+            (not al_num_eq(nth(2, ins), 11)) and
+            (not al_num_eq(nth(3, ins), 11))):
+            if al_equal(ins, cur):
+                return xa_be_x64_dedup_lea11_loop(tail(xs), cur, acc)
+            else:
+                return xa_be_x64_dedup_lea11_loop(tail(xs), ins, cons(ins, acc))
+        elif ((not (cur is None)) and al_truthy(xa_be_x64_lea11_safe_op_p(op))):
+            return xa_be_x64_dedup_lea11_loop(tail(xs), cur, cons(ins, acc))
+        else:
+            return xa_be_x64_dedup_lea11_loop(tail(xs), None, cons(ins, acc))
+
+# Drop redundant duplicate `lea r11, [base + idx*sc + disp]` instructions emitted across consecutive scalar FP stores.
+def xa_be_x64_dedup_lea_r11(ir):
+    if pairp(ir):
+        return xa_be_x64_dedup_lea11_loop(ir, None, None)
+    else:
+        return ir
 

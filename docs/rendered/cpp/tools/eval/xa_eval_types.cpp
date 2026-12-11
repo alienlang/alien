@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 172 fns, 0 structs | 1 effectful]
+// [Alien pure view (cpp) | 189 fns, 0 structs | 1 effectful]
 
 #include <any>
 #include <cstddef>
@@ -565,6 +565,10 @@ template <typename K = AlVal>
 [[nodiscard]] AlVal xae_gslot_descs(auto fields, auto tparams, auto acc);
 [[nodiscard]] AlVal xae_t15_subst_proj_list(auto xs, auto submap, auto ctx, int64_t depth, auto acc);
 [[nodiscard]] AlVal xae_t15_subst_proj_rec_args(auto args, auto submap, auto ctx, int64_t depth, auto acc);
+[[nodiscard]] AlVal xae_t15_reg_data_vs(auto vs, std::string dn, auto tps, auto smap);
+[[nodiscard]] AlVal xae_t15_bind_some_loop(auto bs, auto env, auto ctx);
+[[nodiscard]] AlVal xae_t15_subst_list(auto ts, auto bm, auto acc);
+[[nodiscard]] AlVal xae_t15_bind_pat_ty(auto pat, auto scr_ty, auto env, auto smap);
 [[nodiscard]] AlVal xae_t15_infer_raw_ty(auto e, auto env, auto ctx);
 [[nodiscard]] std::tuple<AlVal, AlVal> xae_t15_match_ty(auto pat, auto act, auto tpset, auto smap, auto binds);
 [[nodiscard]] std::tuple<AlVal, AlVal> xae_t15_match_ty_list(auto ps, auto as, auto tpset, auto smap, auto binds);
@@ -4683,6 +4687,396 @@ template <typename K>
   }
 }
 
+/// Extracts raw field types from an ADT variant's `(field Type)` specs for pattern type binding.
+// local
+[[nodiscard]] AlVal xae_t15_data_vftys(auto fs, auto acc) {
+  if (!al_is_pair(fs)) {
+    return al_reverse(acc);
+  } else {
+    const auto fld = al_head(fs);
+    return xae_t15_data_vftys(
+      al_tail(fs),
+      al_cons(al_if((al_is_pair(fld) && al_is_pair(al_tail(fld))), [&]() { return al_head(al_tail(fld)); }, [&]() { return nullptr; }), acc)
+    );
+  }
+}
+
+/// Registers ADT variant constructors and field types from plain or generic `(data ...)` forms into `smap`.
+[[nodiscard]] AlVal xae_t15_reg_data_form(auto f, auto smap) {
+  if (!al_is_pair(al_tail(f))) {
+    return smap;
+  } else {
+    const auto hdr = al_head(al_tail(f));
+    if (al_is_sym(hdr) && (!al_is_null(hdr))) {
+      return xae_t15_reg_data_vs(al_tail(al_tail(f)), al_string_downcase(al_str(hdr)), nullptr, smap);
+    } else if (al_is_pair(hdr) && al_is_sym(al_head(hdr)) && (!al_is_null(al_head(hdr)))) {
+      const auto hi = xae_parse_type_hdr(hdr, "Data error");
+      return xae_t15_reg_data_vs(al_tail(al_tail(f)), al_at_c<0>(hi), al_at_c<2>(hi), smap);
+    } else {
+      return smap;
+    }
+  }
+}
+
+/// Registers each variant of an ADT (plain or generic with type params `tps`) into `smap`.
+// local
+[[nodiscard]] AlVal xae_t15_reg_data_vs(auto vs, std::string dn, auto tps, auto smap) {
+  if (!al_is_pair(vs)) {
+    return smap;
+  } else {
+    const auto v = al_head(vs);
+    const auto vsym = [&]() -> AlVal {
+      if (al_is_pair(v) && al_is_sym(al_head(v)) && (!al_is_null(al_head(v)))) {
+        return al_head(v);
+      } else if (al_is_sym(v) && (!al_is_null(v))) {
+        return v;
+      } else {
+        return nullptr;
+      }
+    }();
+    const auto sm2 = [&]() -> AlVal {
+      if (al_is_null(vsym)) {
+        return smap;
+      } else {
+        const auto vn = al_string_downcase(al_str(vsym));
+        const auto ftys = al_if(al_is_pair(v), [&]() { return xae_t15_data_vftys(al_tail(v), nullptr); }, [&]() { return nullptr; });
+        if (al_is_null(tps)) {
+          return al_put(al_put(smap, al_sym(al_cat("__t15_ctor:", vn)), al_sym(dn)), al_sym(al_cat("__t15_vftys:", vn)), ftys);
+        } else {
+          return al_put(smap, al_sym(al_cat("__t15_gvftys:", vn)), std::vector<AlVal>{dn, tps, ftys});
+        }
+      }
+    }();
+    return xae_t15_reg_data_vs(al_tail(vs), dn, tps, sm2);
+  }
+}
+
+/// Unwraps an option surface type `(? T)` (expanding non-generic aliases up to 8 hops) to `T`, else nil.
+[[nodiscard]] AlVal xae_t15_unwrap_opt_ty(auto ty, auto smap, int64_t d) {
+  if (al_is_null(ty) || (d > int64_t{8})) {
+    return nullptr;
+  } else if (al_is_sym(ty) && (!al_is_null(ty))) {
+    const auto a = xae_lookup_alias(al_string_downcase(al_str(ty)), al_narrow<XaeSymMap>(smap));
+    if (al_is_vec(a) && (!al_is_pair(al_at_c<0>(a)))) {
+      return xae_t15_unwrap_opt_ty(al_at_c<1>(a), smap, al_fx_add(d, int64_t{1}));
+    } else {
+      return nullptr;
+    }
+  } else if (al_is_pair(ty) &&
+    al_truthy(xae_proper_list_p(ty)) &&
+    al_is_sym(al_head(ty)) &&
+    al_equal(al_string_downcase(al_str(al_head(ty))), "?") &&
+    al_is_pair(al_tail(ty)) &&
+    al_is_null(al_tail(al_tail(ty)))) {
+    return al_head(al_tail(ty));
+  } else {
+    return nullptr;
+  }
+}
+
+/// Sequentially binds `if-some`/`when-some` variables in `env` to their declared type or unwrapped `(? T)` element type.
+[[nodiscard]] AlVal xae_t15_bind_some_env(auto spec, auto env, auto ctx) {
+  if (!al_is_pair(spec)) {
+    return env;
+  } else {
+    const auto single = ((al_is_sym(al_head(spec)) && (!al_is_null(al_head(spec)))) ||
+      (al_is_pair(al_head(spec)) &&
+        al_is_sym(al_head(al_head(spec))) &&
+        al_is_pair(al_tail(al_head(spec))) &&
+        al_is_null(al_tail(al_tail(al_head(spec)))) &&
+        al_is_pair(al_tail(spec)) &&
+        al_is_null(al_tail(al_tail(spec)))));
+    const auto bs = al_if(al_truthy(single), [&]() { return al_list(spec); }, [&]() { return spec; });
+    return xae_t15_bind_some_loop(bs, env, ctx);
+  }
+}
+
+/// Binds each `(lhs rhs)` entry of an `if-some`/`when-some` binding list into `env`.
+// local
+[[nodiscard]] AlVal xae_t15_bind_some_loop(auto bs, auto env, auto ctx) {
+  if (!al_is_pair(bs)) {
+    return env;
+  } else {
+    const auto b = al_head(bs);
+    if (!(al_is_pair(b) && al_is_pair(al_tail(b)))) {
+      return xae_t15_bind_some_loop(al_tail(bs), env, ctx);
+    } else {
+      const auto lhs = al_head(b);
+      const auto rhs = al_head(al_tail(b));
+      if (al_is_pair(lhs) &&
+        al_is_sym(al_head(lhs)) &&
+        (!al_is_null(al_head(lhs))) &&
+        al_is_pair(al_tail(lhs))) {
+        return xae_t15_bind_some_loop(
+          al_tail(bs),
+          al_put(env, al_string_downcase(al_str(al_head(lhs))), al_head(al_tail(lhs))),
+          ctx
+        );
+      } else if (al_is_sym(lhs) && (!al_is_null(lhs))) {
+        const auto rty = xae_t15_infer_raw_ty(rhs, env, ctx);
+        const auto uty = xae_t15_unwrap_opt_ty(rty, al_at_c<0>(ctx), int64_t{0});
+        return xae_t15_bind_some_loop(
+          al_tail(bs),
+          al_put(env, al_string_downcase(al_str(lhs)), uty),
+          ctx
+        );
+      } else {
+        return xae_t15_bind_some_loop(al_tail(bs), env, ctx);
+      }
+    }
+  }
+}
+
+/// Instantiates the field types of ADT constructor `hn` against scrutinee type `scr-ty`, or nil when unknown.
+// local
+[[nodiscard]] AlVal xae_t15_match_variant_ftys(std::string hn, auto scr_ty, auto smap) {
+  const auto plain = al_get(smap, al_sym(al_cat("__t15_vftys:", hn)));
+  if (!al_is_null(plain)) {
+    return plain;
+  } else {
+    const auto gv = al_get(smap, al_sym(al_cat("__t15_gvftys:", hn)));
+    if (al_is_null(gv) ||
+      (!(al_is_pair(scr_ty) && al_truthy(xae_proper_list_p(scr_ty)) && al_is_sym(al_head(scr_ty))))) {
+      return nullptr;
+    } else {
+      const auto tps = al_at_c<1>(gv);
+      if (al_equal(al_string_downcase(al_str(al_head(scr_ty))), al_at_c<0>(gv)) &&
+        (xae_proper_list_len_loop(tps, int64_t{0}) == xae_proper_list_len_loop(al_tail(scr_ty), int64_t{0}))) {
+        return xae_t15_subst_list(al_at_c<2>(gv), xae_t21n_zip(tps, al_tail(scr_ty), AlMap{}), nullptr);
+      } else {
+        return nullptr;
+      }
+    }
+  }
+}
+
+/// Maps `xae-t15-subst-many` over a list of raw field type expressions.
+// local
+[[nodiscard]] AlVal xae_t15_subst_list(auto ts, auto bm, auto acc) {
+  if (!al_is_pair(ts)) {
+    return al_reverse(acc);
+  } else {
+    return xae_t15_subst_list(
+      al_tail(ts),
+      bm,
+      al_cons(al_if(al_is_null(al_head(ts)), [&]() { return nullptr; }, [&]() { return xae_t15_subst_many(al_head(ts), bm); }), acc)
+    );
+  }
+}
+
+/// Zips sub-patterns `pats` with field types `ftys`, extending `env` with typed pattern bindings.
+// local
+[[nodiscard]] AlVal xae_t15_bind_pat_zip(auto pats, auto ftys, auto env, auto smap) {
+  if ((!al_is_pair(pats)) || (!al_is_pair(ftys))) {
+    return env;
+  } else {
+    return xae_t15_bind_pat_zip(
+      al_tail(pats),
+      al_tail(ftys),
+      xae_t15_bind_pat_ty(al_head(pats), al_head(ftys), env, smap),
+      smap
+    );
+  }
+}
+
+/// Binds every sub-pattern in `pats` against one uniform element type `ety`.
+// local
+[[nodiscard]] AlVal xae_t15_bind_pat_all(auto pats, auto ety, auto env, auto smap) {
+  if (!al_is_pair(pats)) {
+    return env;
+  } else {
+    return xae_t15_bind_pat_all(
+      al_tail(pats),
+      ety,
+      xae_t15_bind_pat_ty(al_head(pats), ety, env, smap),
+      smap
+    );
+  }
+}
+
+/// Binds pattern variables in `pat` against raw scrutinee type `scr-ty` after shadowing outer names.
+[[nodiscard]] AlVal xae_t15_bind_pat_env(auto pat, auto scr_ty, auto env, auto ctx) {
+  const auto env0 = xae_t15_shadow_pat_vars(pat, env);
+  return xae_t15_bind_pat_ty(pat, scr_ty, env0, al_at_c<0>(ctx));
+}
+
+/// Walks pattern `pat` against `scr-ty`, populating typed variable entries in `env`.
+// local
+[[nodiscard]] AlVal xae_t15_bind_pat_ty(auto pat, auto scr_ty, auto env, auto smap) {
+  if (al_is_sym(pat) && (!al_is_null(pat))) {
+    const auto s = al_string_downcase(al_str(pat));
+    if (al_equal(s, "_") ||
+      al_equal(s, "t") ||
+      al_equal(s, "nil") ||
+      ((al_len(s) > int64_t{0}) && (al_at_c<0>(s) == int64_t{58})) ||
+      (!(al_is_null(al_get(smap, al_sym(al_cat("__t15_ctor:", s)))))) ||
+      (!(al_is_null(al_get(smap, al_sym(al_cat("__dvar:", s))))))) {
+      return env;
+    } else {
+      return al_put(env, s, scr_ty);
+    }
+  } else if (!(al_is_pair(pat) &&
+    al_truthy(xae_proper_list_p(pat)) &&
+    al_is_sym(al_head(pat)) &&
+    (!al_is_null(al_head(pat))))) {
+    return env;
+  } else {
+    const auto hn = al_string_downcase(al_str(al_head(pat)));
+    const auto ps = al_tail(pat);
+    if (al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit") || al_equal(hn, "or")) {
+      return env;
+    } else if (al_equal(hn, ":") && al_is_pair(ps) && al_is_pair(al_tail(ps))) {
+      return xae_t15_bind_pat_ty(al_head(ps), al_head(al_tail(ps)), env, smap);
+    } else if (al_equal(hn, "cons") &&
+      al_is_pair(ps) &&
+      al_is_pair(al_tail(ps)) &&
+      al_is_null(al_tail(al_tail(ps))) &&
+      al_is_pair(scr_ty) &&
+      al_truthy(xae_proper_list_p(scr_ty)) &&
+      al_is_sym(al_head(scr_ty))) {
+      const auto sh = al_string_downcase(al_str(al_head(scr_ty)));
+      if (al_equal(sh, "pair") &&
+        al_is_pair(al_tail(scr_ty)) &&
+        al_is_pair(al_tail(al_tail(scr_ty)))) {
+        return xae_t15_bind_pat_ty(
+          al_head(al_tail(ps)),
+          al_nth(int64_t{2}, scr_ty),
+          xae_t15_bind_pat_ty(al_head(ps), al_head(al_tail(scr_ty)), env, smap),
+          smap
+        );
+      } else if (al_equal(sh, "list") && al_is_pair(al_tail(scr_ty))) {
+        return xae_t15_bind_pat_ty(
+          al_head(al_tail(ps)),
+          scr_ty,
+          xae_t15_bind_pat_ty(al_head(ps), al_head(al_tail(scr_ty)), env, smap),
+          smap
+        );
+      } else {
+        return env;
+      }
+    } else if ((al_equal(hn, "list") || al_equal(hn, "vec")) &&
+      al_is_pair(scr_ty) &&
+      al_truthy(xae_proper_list_p(scr_ty)) &&
+      al_is_sym(al_head(scr_ty)) &&
+      al_is_pair(al_tail(scr_ty))) {
+      const auto sh = al_string_downcase(al_str(al_head(scr_ty)));
+      if (al_equal(sh, hn) || (al_equal(hn, "vec") && al_equal(sh, "pvec"))) {
+        return xae_t15_bind_pat_all(ps, al_head(al_tail(scr_ty)), env, smap);
+      } else {
+        return env;
+      }
+    } else {
+      const auto ftys = xae_t15_match_variant_ftys(hn, scr_ty, smap);
+      if (!al_is_null(ftys)) {
+        return xae_t15_bind_pat_zip(ps, ftys, env, smap);
+      } else {
+        return env;
+      }
+    }
+  }
+}
+
+/// True when `test` is an unshadowed `t` or `else` default `cond` clause test.
+// local
+[[nodiscard]] bool xae_t15_cond_default_p(auto test, auto env) {
+  return (al_is_sym(test) &&
+    (!al_is_null(test)) &&
+    al_truthy([&]() -> AlVal {
+      const auto s = al_string_downcase(al_str(test));
+      return ((al_equal(s, "t") || al_equal(s, "else")) && (!(al_has(env, s))));
+    }()));
+}
+
+/// Infers the shared raw surface type of an exhaustive `cond` whose clauses all agree on one non-nil type.
+// local
+[[nodiscard]] AlVal xae_t15_infer_cond_raw_ty(auto cls, auto env, auto ctx, auto first) {
+  if (!al_is_pair(cls)) {
+    return nullptr;
+  } else {
+    const auto cl = al_head(cls);
+    const auto rem = al_tail(cls);
+    if (!(al_is_pair(cl) && al_truthy(xae_proper_list_p(cl)) && al_is_pair(al_tail(cl)))) {
+      return nullptr;
+    } else {
+      const auto ty = xae_t15_infer_seq_raw_ty(al_tail(cl), env, ctx);
+      if (al_is_null(ty)) {
+        return nullptr;
+      } else if ((!al_is_null(first)) && (!(al_equal(xae_t15_ty_norm_str(ty), xae_t15_ty_norm_str(first))))) {
+        return nullptr;
+      } else if (al_is_null(rem)) {
+        if (xae_t15_cond_default_p(al_head(cl), env)) {
+          return ty;
+        } else {
+          return nullptr;
+        }
+      } else {
+        return xae_t15_infer_cond_raw_ty(
+          rem,
+          env,
+          ctx,
+          al_if(al_is_null(first), [&]() { return ty; }, [&]() { return first; })
+        );
+      }
+    }
+  }
+}
+
+/// Extracts the body expression list of a `match` clause `(pat [:when guard] body...)`.
+// local
+[[nodiscard]] AlVal xae_t15_match_cl_body(auto cl) {
+  const auto rest = al_tail(cl);
+  if (al_is_pair(rest) &&
+    al_is_sym(al_head(rest)) &&
+    (!al_is_null(al_head(rest))) &&
+    al_equal(al_string_downcase(al_str(al_head(rest))), ":when") &&
+    al_is_pair(al_tail(rest))) {
+    return al_tail(al_tail(rest));
+  } else {
+    return rest;
+  }
+}
+
+/// Infers the shared raw surface type of a `match` whose clauses all agree on one non-nil type.
+// local
+[[nodiscard]] AlVal xae_t15_infer_match_raw_ty(auto scr_ty, auto cls, auto env, auto ctx, auto first) {
+  if (!al_is_pair(cls)) {
+    return first;
+  } else {
+    const auto cl = al_head(cls);
+    if (!(al_is_pair(cl) && al_truthy(xae_proper_list_p(cl)) && al_is_pair(al_tail(cl)))) {
+      return nullptr;
+    } else {
+      const auto env2 = xae_t15_bind_pat_env(al_head(cl), scr_ty, env, ctx);
+      const auto ty = xae_t15_infer_seq_raw_ty(xae_t15_match_cl_body(cl), env2, ctx);
+      if (al_is_null(ty)) {
+        return nullptr;
+      } else if ((!al_is_null(first)) && (!(al_equal(xae_t15_ty_norm_str(ty), xae_t15_ty_norm_str(first))))) {
+        return nullptr;
+      } else {
+        return xae_t15_infer_match_raw_ty(
+          scr_ty,
+          al_tail(cls),
+          env,
+          ctx,
+          al_if(al_is_null(first), [&]() { return ty; }, [&]() { return first; })
+        );
+      }
+    }
+  }
+}
+
+/// Joins two branch raw surface types when both are non-nil and canonically equal.
+// local
+[[nodiscard]] AlVal xae_t15_join_raw_ty(auto t1, auto t2) {
+  if ((!al_is_null(t1)) &&
+    (!al_is_null(t2)) &&
+    al_equal(xae_t15_ty_norm_str(t1), xae_t15_ty_norm_str(t2))) {
+    return t1;
+  } else {
+    return nullptr;
+  }
+}
+
 /// Infers a conservative raw surface type for a call form, matching the native monomorphizer (no untyped `cons`/`map`/empty `list`).
 // local
 [[nodiscard]] AlVal xae_t15_infer_call_raw_ty(std::string h, auto args, auto env, auto ctx) {
@@ -4706,17 +5100,65 @@ template <typename K>
     return xae_t15_infer_seq_raw_ty(args, env, ctx);
   } else if (al_equal(h, "if")) {
     if (xae_proper_list_len_loop(args, int64_t{0}) == int64_t{3}) {
-      const auto t1 = xae_t15_infer_raw_ty(al_head(al_tail(args)), env, ctx);
-      const auto t2 = xae_t15_infer_raw_ty(al_nth(int64_t{2}, args), env, ctx);
-      if ((!al_is_null(t1)) &&
-        (!al_is_null(t2)) &&
-        al_equal(xae_t15_ty_norm_str(t1), xae_t15_ty_norm_str(t2))) {
-        return t1;
-      } else {
-        return nullptr;
-      }
+      return xae_t15_join_raw_ty(
+        xae_t15_infer_raw_ty(al_head(al_tail(args)), env, ctx),
+        xae_t15_infer_raw_ty(al_nth(int64_t{2}, args), env, ctx)
+      );
     } else {
       return nullptr;
+    }
+  } else if (al_equal(h, "cond")) {
+    return xae_t15_infer_cond_raw_ty(args, env, ctx, nullptr);
+  } else if (al_equal(h, "match") && al_is_pair(args) && al_is_pair(al_tail(args))) {
+    return xae_t15_infer_match_raw_ty(
+      xae_t15_infer_raw_ty(al_head(args), env, ctx),
+      al_tail(args),
+      env,
+      ctx,
+      nullptr
+    );
+  } else if (al_equal(h, "if-some") && (xae_proper_list_len_loop(args, int64_t{0}) == int64_t{3})) {
+    const auto env2 = xae_t15_bind_some_env(al_head(args), env, ctx);
+    return xae_t15_join_raw_ty(
+      xae_t15_infer_raw_ty(al_head(al_tail(args)), env2, ctx),
+      xae_t15_infer_raw_ty(al_nth(int64_t{2}, args), env, ctx)
+    );
+  } else if (al_equal(h, "when-some") && al_is_pair(args) && al_is_pair(al_tail(args))) {
+    const auto tb = xae_t15_infer_seq_raw_ty(
+      al_tail(args),
+      xae_t15_bind_some_env(al_head(args), env, ctx),
+      ctx
+    );
+    if (al_is_null(tb)) {
+      return nullptr;
+    } else if (!(al_is_null(xae_t15_unwrap_opt_ty(tb, al_at_c<0>(ctx), int64_t{0})))) {
+      return tb;
+    } else {
+      return al_list(al_sym("?"), tb);
+    }
+  } else if (al_equal(h, "if-match") && (xae_proper_list_len_loop(args, int64_t{0}) == int64_t{4})) {
+    const auto scr_ty = xae_t15_infer_raw_ty(al_head(al_tail(args)), env, ctx);
+    const auto env2 = xae_t15_bind_pat_env(al_head(args), scr_ty, env, ctx);
+    return xae_t15_join_raw_ty(
+      xae_t15_infer_raw_ty(al_nth(int64_t{2}, args), env2, ctx),
+      xae_t15_infer_raw_ty(al_nth(int64_t{3}, args), env, ctx)
+    );
+  } else if (al_equal(h, "when-match") &&
+    al_is_pair(args) &&
+    al_is_pair(al_tail(args)) &&
+    al_is_pair(al_tail(al_tail(args)))) {
+    const auto scr_ty = xae_t15_infer_raw_ty(al_head(al_tail(args)), env, ctx);
+    const auto tb = xae_t15_infer_seq_raw_ty(
+      al_tail(al_tail(args)),
+      xae_t15_bind_pat_env(al_head(args), scr_ty, env, ctx),
+      ctx
+    );
+    if (al_is_null(tb)) {
+      return nullptr;
+    } else if (!(al_is_null(xae_t15_unwrap_opt_ty(tb, al_at_c<0>(ctx), int64_t{0})))) {
+      return tb;
+    } else {
+      return al_list(al_sym("?"), tb);
     }
   } else if (al_equal(h, "funcall") &&
     al_is_pair(args) &&

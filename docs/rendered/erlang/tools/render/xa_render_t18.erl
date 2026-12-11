@@ -120,7 +120,7 @@ xar_t18_aliases(Forms, Acc) ->
                 true -> al_car(F);
                 false -> nil
             end,
-            Raw = case (is_list(F) andalso F =/= []) of
+            Raw = case ((is_list(F) andalso F =/= []) andalso al_pairp(al_cdr(F))) of
                 true -> al_car(al_cdr(F));
                 false -> nil
             end,

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 64 fns, 0 structs | 26 effectful]
+// [Alien pure view (cpp) | 67 fns, 0 structs | 29 effectful]
 // effects: sys-exec=10
 
 #include <any>
@@ -501,6 +501,8 @@ inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return
 inline int64_t al_sys_time_ns() { return 0; }
 inline std::vector<std::string> al_sys_argv() { return {}; }
 inline int64_t al_sys_mkdir(const std::string&) { return 0; }
+
+[[nodiscard]] AlVal xar_st_malformed_langs(std::string cname, std::string src, auto forms, auto langs);
 
 /// Wave 2 typing parity: explicit fn type params, type aliases (concrete/generic/module-scoped/phantom),
 /// and checked `(fn () R)` / `(fn (A B) R)` across all 7 targets with live python3, node, gofmt, and erlc.
@@ -4127,6 +4129,87 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
       al_if(al_truthy(ok), [&]() { return "FFI/JSDoc/comment injection, bidi, trigraph & C++ splice guards ok"; }, [&]() { return al_cat("rs=", xar_st_m_tf(rs_ok), " py=", xar_st_m_tf(py_ok), " js=", xar_st_m_tf(js_ok), " cpp=", xar_st_m_tf(cpp_ok), " other=", xar_st_m_tf(other_ok), " pysyn=", xar_st_m_tf(py_syn), " jssyn=", xar_st_m_tf(js_syn)); })
     );
   }
+}
+
+/// Render every malformed/dotted AST probe across `langs` under `xa-try`, returning `""` on full pass or the first failure label.
+// local
+// effects: (!try)
+[[nodiscard]] AlVal xar_st_malformed_loop(auto cases, auto langs) {
+  if (al_is_null(cases)) {
+    return "";
+  } else {
+    const auto c = al_head(cases);
+    const auto cname = al_head(c);
+    const auto src = al_tail(c);
+    const auto pres = xar_parse_lisp(src);
+    if (al_is_null(al_head(pres))) {
+      return al_cat(cname, ": parse failed");
+    } else {
+      const auto fail = xar_st_malformed_langs(cname, src, al_tail(pres), langs);
+      if (al_len(fail) > int64_t{0}) {
+        return fail;
+      } else {
+        return xar_st_malformed_loop(al_tail(cases), langs);
+      }
+    }
+  }
+}
+
+/// Render one malformed/dotted probe across all target languages and return `""` when none crash or stack-overflow.
+// local
+// effects: (!try)
+[[nodiscard]] AlVal xar_st_malformed_langs(std::string cname, std::string src, auto forms, auto langs) {
+  if (al_is_null(langs)) {
+    return "";
+  } else {
+    const auto lang = al_head(langs);
+    const auto tr = al_try([=]() -> AlVal {
+      if (al_equal(lang, "compact")) {
+        return xar_render_compact_src(src, forms, AlMap{});
+      } else {
+        return xar_render_program_src(src, forms, lang, nullptr);
+      }
+    });
+    if (al_is_vec(tr) && al_eq(al_at_c<0>(tr), al_sym("ok"))) {
+      return xar_st_malformed_langs(cname, src, forms, al_tail(langs));
+    } else {
+      return al_cat(cname, "[", lang, "]: ", al_str(al_if(al_is_vec(tr), [&]() { return al_at_c<1>(tr); }, [&]() { return tr; })));
+    }
+  }
+}
+
+/// Verify malformed short forms and dotted AST lists never trigger stack overflow, Expected pair, or Runtime type error
+/// in any of the 10 renderer targets (`py`, `js`, `ts`, `rust`, `go`, `erl`, `cpp`, `swift`, `kotlin`, `compact`).
+// effects: (!io !try)
+[[nodiscard]] AlVal xar_st_render_malformed() {
+  const auto langs = al_list("py", "js", "ts", "rust", "go", "erl", "cpp", "swift", "kotlin", "compact");
+  const auto cases = al_list(
+    al_cons("let-empty", "(def f () (let))\n"),
+    al_cons("bind-1", "(def f () (bind (a)))\n"),
+    al_cons("match-empty", "(def f () (match))\n"),
+    al_cons("setq-1", "(def f (x) (setq x))\n"),
+    al_cons("while-empty", "(def f () (while))\n"),
+    al_cons("data-num", "(data D 123)\n"),
+    al_cons("def-bad-ps", "(def f 1 2)\n"),
+    al_cons("dot-top", "(1 . 2)\n"),
+    al_cons("dot-cond", "(def f () (cond (t . 1)))\n"),
+    al_cons("dot-match", "(def f (x) (match x (1 . 2)))\n"),
+    al_cons("dot-struct", "(struct S (a . i64))\n"),
+    al_cons("dot-data", "(data D (A (x i64)) . b)\n"),
+    al_cons("dot-mod", "(module M (def f () 1) . 2)\n"),
+    al_cons("dot-import", "(import a . b)\n"),
+    al_cons("dot-type", "(type T (a . b))\n"),
+    al_cons("dot-call", "(def f (x) (+ 1 . x))\n"),
+    al_cons("dot-while", "(def f () (while t . 1))\n"),
+    al_cons("dot-progn", "(def f () (progn 1 . 2))\n")
+  );
+  const auto fail = xar_st_malformed_loop(cases, langs);
+  const auto ok = (al_len(fail) == int64_t{0});
+  return xar_st_report(
+    "render-malformed",
+    ok,
+    al_if(al_truthy(ok), [&]() { return "malformed & dotted AST forms render cleanly across all 10 targets"; }, [&]() { return fail; })
+  );
 }
 
 /// Alien source exercising every Wave-T9B typing form: effect-parameterized `struct`/`data`/`type`

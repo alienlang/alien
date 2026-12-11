@@ -1681,46 +1681,70 @@ func xaBeX64EmitIdxAddrClean(_ areg: Any?, _ opBase: Any?, _ opIdx: Any?, _ opSc
             return 0
         }
     }())
-    let forb0 = (bg >= 0 ? [areg, bg] : [areg])
-    let forb1 = (sg >= 0 ? (sg, forb0) : forb0)
-    let forb = (dg >= 0 ? (dg, forb1) : forb1)
-    let t0 = xaBeX64PickGprTemp(forb)
-    let tmp1 = xaBeX64FrTmp1(fr)
-    let st0 = xaBeX64Emit([3, 5, tmp1, t0], st)
-    let st1 = xaBeX64LoadOpGpr(opIdx, t0, locMap, vmap, fr, nil, dataMap, st0)
-    let st2 = ({
+    let lsc = ({
         if scVal == 1 {
-            return st1
+            return 0
         } else if scVal == 2 {
-            return xaBeX64Emit([34, t0, 1], st1)
+            return 1
         } else if scVal == 4 {
-            return xaBeX64Emit([34, t0, 2], st1)
+            return 2
         } else if scVal == 8 {
-            return xaBeX64Emit([34, t0, 3], st1)
-        } else if (scVal >= 0 && xaBeX64I32Fits(scVal) != nil) {
-            return xaBeX64Emit([77, t0, t0, scVal], st1)
+            return 3
         } else {
-            let __th_1 = st1
-            let __th_2 = xaBeX64LoadOpGpr(opSc, 11, locMap, vmap, fr, nil, dataMap, __th_1)
-            return xaBeX64Emit([37, t0, 11], __th_2)
+            return -1
         }
     }())
-    let st3 = ({
-        if (opDisp != nil && !(dispImmOk != nil)) {
-            let __th_1 = st2
-            let __th_2 = xaBeX64LoadOpGpr(opDisp, 11, locMap, vmap, fr, nil, dataMap, __th_1)
-            return xaBeX64Emit([23, t0, 11], __th_2)
+    let useR11T0 = (!(areg == 11) && !(bg == 11) && scVal >= 0 && xaBeX64I32Fits(scVal) != nil && dispImmOk != nil)
+    if (bg >= 0 && !(bg == 11) && lsc >= 0 && dispImmOk != nil) {
+        let __th_1 = st
+        let __th_2 = xaBeX64LoadOpGpr(opIdx, 11, locMap, vmap, fr, nil, dataMap, __th_1)
+        return xaBeX64Emit([148, areg, bg, 11, lsc, dispVal], __th_2)
+    } else {
+        let forb0 = (bg >= 0 ? [areg, bg] : [areg])
+        let forb1 = (sg >= 0 ? (sg, forb0) : forb0)
+        let forb = (dg >= 0 ? (dg, forb1) : forb1)
+        let t0 = (useR11T0 != nil ? 11 : xaBeX64PickGprTemp(forb))
+        let tmp1 = xaBeX64FrTmp1(fr)
+        let st0 = (useR11T0 != nil ? st : xaBeX64Emit([3, 5, tmp1, t0], st))
+        let st1 = xaBeX64LoadOpGpr(opIdx, t0, locMap, vmap, fr, nil, dataMap, st0)
+        let st2 = ({
+            if scVal == 1 {
+                return st1
+            } else if scVal == 2 {
+                return xaBeX64Emit([34, t0, 1], st1)
+            } else if scVal == 4 {
+                return xaBeX64Emit([34, t0, 2], st1)
+            } else if scVal == 8 {
+                return xaBeX64Emit([34, t0, 3], st1)
+            } else if (scVal >= 0 && xaBeX64I32Fits(scVal) != nil) {
+                return xaBeX64Emit([77, t0, t0, scVal], st1)
+            } else {
+                let __th_1 = st1
+                let __th_2 = xaBeX64LoadOpGpr(opSc, 11, locMap, vmap, fr, nil, dataMap, __th_1)
+                return xaBeX64Emit([37, t0, 11], __th_2)
+            }
+        }())
+        let st3 = ({
+            if (opDisp != nil && !(dispImmOk != nil)) {
+                let __th_1 = st2
+                let __th_2 = xaBeX64LoadOpGpr(opDisp, 11, locMap, vmap, fr, nil, dataMap, __th_1)
+                return xaBeX64Emit([23, t0, 11], __th_2)
+            } else {
+                return st2
+            }
+        }())
+        let st4 = ({
+            let __th_1 = st3
+            let __th_2 = xaBeX64LoadOpGpr(opBase, areg, locMap, vmap, fr, nil, dataMap, __th_1)
+            return xaBeX64Emit([23, areg, t0], __th_2)
+        }())
+        let st5 = ((dispImmOk != nil && !(dispVal == 0)) ? xaBeX64Emit([11, areg, dispVal], st4) : st4)
+        if useR11T0 != nil {
+            return st5
         } else {
-            return st2
+            return xaBeX64Emit([2, t0, 5, tmp1], st5)
         }
-    }())
-    let st4 = ({
-        let __th_1 = st3
-        let __th_2 = xaBeX64LoadOpGpr(opBase, areg, locMap, vmap, fr, nil, dataMap, __th_1)
-        return xaBeX64Emit([23, areg, t0], __th_2)
-    }())
-    let st5 = ((dispImmOk != nil && !(dispVal == 0)) ? xaBeX64Emit([11, areg, dispVal], st4) : st4)
-    return xaBeX64Emit([2, t0, 5, tmp1], st5)
+    }
 }
 
 /// Extract an optional disp32 displacement for x86-64 SIB addressing, or nil if dynamic/out-of-range.

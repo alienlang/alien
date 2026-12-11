@@ -163,45 +163,53 @@ def xar_run_render_file(opts: dict[Any, Any]) -> int:
         return xar_err(("input file not found: " + in_path))
     else:
         t0 = sys_time_ns()
-        src = read_file(in_path)
-        pres = xar_parse_lisp(src)
-        if (head(pres) is None):
-            return xar_err(("parse error in " + in_path + ": " + tail(pres)))
+        rd = xa_try((lambda : read_file(in_path)))
+        if (not (vecp(rd) and al_eq(al_at(rd, 0), sym("ok")))):
+            return xar_err(("cannot read input file: " + in_path))
         else:
-            lang = al_map_get_or(opts, "lang", "py")
-            out_path = opts.get("out")
-            want_ann = opts.get("annotate")
-            want_stats = opts.get("stats")
-            tr = xa_try(
-                (lambda : (
-                    lambda out, df, st, ef, lines:
-                        [out, df, st, ef, lines]
-                )(*((
-                        xar_render_compact_src(src, tail(pres), opts)
-                        if al_equal(lang, "compact")
-                        else xar_render_program_src(src, tail(pres), lang, want_ann)
-                    ))))
-            )
-            if (not (vecp(tr) and al_eq(al_at(tr, 0), sym("ok")))):
-                return xar_err(("render error in " + in_path + ": " + str((al_at(tr, 1) if vecp(tr) else tr))))
+            src = al_at(rd, 1)
+            pres = xar_parse_lisp(src)
+            if (head(pres) is None):
+                return xar_err(("parse error in " + in_path + ": " + tail(pres)))
             else:
-                res = al_at(tr, 1)
-                out = al_at(res, 0)
-                df = al_at(res, 1)
-                st = al_at(res, 2)
-                ef = al_at(res, 3)
-                lines = al_at(res, 4)
-                ms = xar_ms_since(t0)
-                st_line = xar_format_stats(lang, df, st, ef, lines, ms)
-                if (not (out_path is None)):
-                    write_file(out_path, out)
-                    if al_truthy(want_stats):
-                        print(st_line)
+                lang = al_map_get_or(opts, "lang", "py")
+                out_path = opts.get("out")
+                want_ann = opts.get("annotate")
+                want_stats = opts.get("stats")
+                tr = xa_try(
+                    (lambda : (
+                        lambda out, df, st, ef, lines:
+                            [out, df, st, ef, lines]
+                    )(*((
+                            xar_render_compact_src(src, tail(pres), opts)
+                            if al_equal(lang, "compact")
+                            else xar_render_program_src(src, tail(pres), lang, want_ann)
+                        ))))
+                )
+                if (not (vecp(tr) and al_eq(al_at(tr, 0), sym("ok")))):
+                    return xar_err(("render error in " + in_path + ": " + str((al_at(tr, 1) if vecp(tr) else tr))))
                 else:
-                    xar_write_stdout(out)
-                    if al_truthy(want_stats):
-                        xar_write_stderr((st_line + "\n"))
-                return 0
+                    res = al_at(tr, 1)
+                    out = al_at(res, 0)
+                    df = al_at(res, 1)
+                    st = al_at(res, 2)
+                    ef = al_at(res, 3)
+                    lines = al_at(res, 4)
+                    ms = xar_ms_since(t0)
+                    st_line = xar_format_stats(lang, df, st, ef, lines, ms)
+                    if (not (out_path is None)):
+                        wr = xa_try((lambda : write_file(out_path, out)))
+                        if (not (vecp(wr) and al_eq(al_at(wr, 0), sym("ok")))):
+                            return xar_err(("cannot write output file: " + out_path))
+                        else:
+                            if al_truthy(want_stats):
+                                print(st_line)
+                            return 0
+                    else:
+                        xar_write_stdout(out)
+                        if al_truthy(want_stats):
+                            xar_write_stderr((st_line + "\n"))
+                        return 0
 
 # Check that a non-empty CLI argument contains only ASCII digits before converting it as a `--st-case` index.
 def xar_digits_only_p(s: str, i: int, n: int) -> bool:

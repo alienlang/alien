@@ -799,9 +799,19 @@ struct SwimState;
   return int64_t{64};
 }
 
-/// DEAD records are retired once dead for 20x the configured suspicion timeout.
+/// DEAD records are retired once dead for 20x the configured suspicion timeout, clamped against 61-bit overflow.
 [[nodiscard]] int64_t swim_dead_retention_ns(SwimConfig cfg) {
-  return al_fx_mul(al_fx_mul(int64_t{20}, cfg.suspect_timeout_ms), int64_t{1000000});
+  const auto ms0 = cfg.suspect_timeout_ms;
+  const auto ms = [&]() -> AlVal {
+    if (ms0 <= int64_t{0}) {
+      return int64_t{0};
+    } else if (ms0 > int64_t{2882303761LL}) {
+      return int64_t{2882303761LL};
+    } else {
+      return ms0;
+    }
+  }();
+  return al_fx_mul(al_fx_mul(int64_t{20}, ms), int64_t{1000000});
 }
 
 /// Return default SWIM protocol timings suitable for local and emulated clusters.
@@ -975,10 +985,16 @@ struct SwimState;
   }
 }
 
-/// Convert milliseconds to nanoseconds.
+/// Convert non-negative milliseconds to nanoseconds, clamped against 61-bit fixnum overflow.
 // local
 [[nodiscard]] int64_t ms_to_ns(int64_t ms) {
-  return al_fx_mul(ms, int64_t{1000000});
+  if (ms <= int64_t{0}) {
+    return int64_t{0};
+  } else if (ms > int64_t{57646075230LL}) {
+    return int64_t{57646075230000000LL};
+  } else {
+    return al_fx_mul(ms, int64_t{1000000});
+  }
 }
 
 /// Return the minimum of two fixnums.

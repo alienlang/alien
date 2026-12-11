@@ -837,7 +837,14 @@ private fun xaAirRtPalFfiBytesAndStrings(): Any? {
                         listOf(
                             "progn",
                             listOf("store", "i64", "pp", listOf("-", "totb", 8L), 0L),
-                            listOf("memcpy", listOf("i64->ptr", listOf("+", "raw", 16L)), listOf("i64->ptr", "p"), "n")
+                            listOf(
+                                "impl",
+                                listOf("aarch64", listOf("call", "rt_ffi_memcpy_raw", listOf("+", "raw", 16L), "p", "n")),
+                                listOf(
+                                    "portable",
+                                    listOf("memcpy", listOf("i64->ptr", listOf("+", "raw", 16L)), listOf("i64->ptr", "p"), "n")
+                                )
+                            )
                         )
                     ),
                     listOf("ret", listOf("i64->val", listOf("or", "raw", 5L)))
@@ -1078,7 +1085,11 @@ private fun xaAirRtPalFfiBytesAndStrings(): Any? {
                     listOf(
                         "if",
                         listOf(">", "n", 0L),
-                        listOf("memcpy", listOf("i64->ptr", "dst"), listOf("i64->ptr", "p"), "n")
+                        listOf(
+                            "impl",
+                            listOf("aarch64", listOf("call", "rt_ffi_memcpy_raw", "dst", "p", "n")),
+                            listOf("portable", listOf("memcpy", listOf("i64->ptr", "dst"), listOf("i64->ptr", "p"), "n"))
+                        )
                     ),
                     listOf("ret", "s")
                 )
@@ -2276,10 +2287,20 @@ private fun xaAirRtPalFfiF64Vectors(): Any? {
                         "if",
                         listOf(">", "n", 0L),
                         listOf(
-                            "memcpy",
-                            listOf("i64->ptr", listOf("+", "raw", 16L)),
-                            listOf("i64->ptr", "p"),
-                            listOf("shl", "n", 3L)
+                            "impl",
+                            listOf(
+                                "aarch64",
+                                listOf("call", "rt_ffi_memcpy_raw", listOf("+", "raw", 16L), "p", listOf("shl", "n", 3L))
+                            ),
+                            listOf(
+                                "portable",
+                                listOf(
+                                    "memcpy",
+                                    listOf("i64->ptr", listOf("+", "raw", 16L)),
+                                    listOf("i64->ptr", "p"),
+                                    listOf("shl", "n", 3L)
+                                )
+                            )
                         )
                     ),
                     listOf("ret", listOf("i64->val", listOf("or", "raw", 5L)))
@@ -2445,10 +2466,20 @@ private fun xaAirRtPalFfiF64Vectors(): Any? {
                                 "progn",
                                 listOf("call", "rt_ffi_ptr_add_raw", "p", listOf("shl", "n", 3L)),
                                 listOf(
-                                    "memcpy",
-                                    listOf("i64->ptr", listOf("+", "ov", 16L)),
-                                    listOf("i64->ptr", "p"),
-                                    listOf("shl", "n", 3L)
+                                    "impl",
+                                    listOf(
+                                        "aarch64",
+                                        listOf("call", "rt_ffi_memcpy_raw", listOf("+", "ov", 16L), "p", listOf("shl", "n", 3L))
+                                    ),
+                                    listOf(
+                                        "portable",
+                                        listOf(
+                                            "memcpy",
+                                            listOf("i64->ptr", listOf("+", "ov", 16L)),
+                                            listOf("i64->ptr", "p"),
+                                            listOf("shl", "n", 3L)
+                                        )
+                                    )
                                 )
                             )
                         ),
@@ -2522,10 +2553,20 @@ private fun xaAirRtPalFfiF64Vectors(): Any? {
                                     "progn",
                                     listOf("call", "rt_ffi_ptr_add_raw", "p", listOf("shl", "n", 3L)),
                                     listOf(
-                                        "memcpy",
-                                        listOf("i64->ptr", "p"),
-                                        listOf("i64->ptr", listOf("+", "ov", 16L)),
-                                        listOf("shl", "n", 3L)
+                                        "impl",
+                                        listOf(
+                                            "aarch64",
+                                            listOf("call", "rt_ffi_memcpy_raw", "p", listOf("+", "ov", 16L), listOf("shl", "n", 3L))
+                                        ),
+                                        listOf(
+                                            "portable",
+                                            listOf(
+                                                "memcpy",
+                                                listOf("i64->ptr", "p"),
+                                                listOf("i64->ptr", listOf("+", "ov", 16L)),
+                                                listOf("shl", "n", 3L)
+                                            )
+                                        )
                                     )
                                 )
                             ),
@@ -2595,10 +2636,20 @@ private fun xaAirRtPalFfiI64Vectors(): Any? {
                         "if",
                         listOf(">", "n", 0L),
                         listOf(
-                            "memcpy",
-                            listOf("i64->ptr", listOf("+", "raw", 16L)),
-                            listOf("i64->ptr", "p"),
-                            listOf("shl", "n", 3L)
+                            "impl",
+                            listOf(
+                                "aarch64",
+                                listOf("call", "rt_ffi_memcpy_raw", listOf("+", "raw", 16L), "p", listOf("shl", "n", 3L))
+                            ),
+                            listOf(
+                                "portable",
+                                listOf(
+                                    "memcpy",
+                                    listOf("i64->ptr", listOf("+", "raw", 16L)),
+                                    listOf("i64->ptr", "p"),
+                                    listOf("shl", "n", 3L)
+                                )
+                            )
                         )
                     ),
                     listOf("ret", listOf("i64->val", listOf("or", "raw", 5L)))
@@ -2670,10 +2721,20 @@ private fun xaAirRtPalFfiI64Vectors(): Any? {
                                     "progn",
                                     listOf("call", "rt_ffi_ptr_add_raw", "p", listOf("shl", "n", 3L)),
                                     listOf(
-                                        "memcpy",
-                                        listOf("i64->ptr", "p"),
-                                        listOf("i64->ptr", listOf("+", "ov", 16L)),
-                                        listOf("shl", "n", 3L)
+                                        "impl",
+                                        listOf(
+                                            "aarch64",
+                                            listOf("call", "rt_ffi_memcpy_raw", "p", listOf("+", "ov", 16L), listOf("shl", "n", 3L))
+                                        ),
+                                        listOf(
+                                            "portable",
+                                            listOf(
+                                                "memcpy",
+                                                listOf("i64->ptr", "p"),
+                                                listOf("i64->ptr", listOf("+", "ov", 16L)),
+                                                listOf("shl", "n", 3L)
+                                            )
+                                        )
                                     )
                                 )
                             ),
@@ -8744,9 +8805,64 @@ fun xaAirRtPalFfiScanRoutines(): Any? {
                     "if",
                     listOf("u>", "n", 64L),
                     listOf(
-                        "progn",
-                        listOf("memcpy", listOf("i64->ptr", "d"), listOf("i64->ptr", "s"), "n"),
-                        listOf("ret", listOf("fix-word", listOf("shl", "n", 3L)))
+                        "impl",
+                        listOf(
+                            "aarch64",
+                            listOf(
+                                "let",
+                                listOf(listOf("dp", "i64", "d"), listOf("sp", "i64", "s"), listOf("rem", "i64", "n")),
+                                listOf(
+                                    "while",
+                                    listOf("u>=", "rem", 64L),
+                                    listOf(
+                                        "let*",
+                                        listOf(
+                                            listOf("sv", "ptr", listOf("i64->ptr", "sp")),
+                                            listOf("dv", "ptr", listOf("i64->ptr", "dp")),
+                                            listOf("v0", listOf("vec", "i8", 16L), listOf("vload", listOf("vec", "i8", 16L), "sv", 0L)),
+                                            listOf("v1", listOf("vec", "i8", 16L), listOf("vload", listOf("vec", "i8", 16L), "sv", 16L)),
+                                            listOf("v2", listOf("vec", "i8", 16L), listOf("vload", listOf("vec", "i8", 16L), "sv", 32L)),
+                                            listOf("v3", listOf("vec", "i8", 16L), listOf("vload", listOf("vec", "i8", 16L), "sv", 48L))
+                                        ),
+                                        listOf("vstore", listOf("vec", "i8", 16L), "dv", 0L, "v0"),
+                                        listOf("vstore", listOf("vec", "i8", 16L), "dv", 16L, "v1"),
+                                        listOf("vstore", listOf("vec", "i8", 16L), "dv", 32L, "v2"),
+                                        listOf("vstore", listOf("vec", "i8", 16L), "dv", 48L, "v3"),
+                                        listOf("set!", "sp", listOf("+", "sp", 64L)),
+                                        listOf("set!", "dp", listOf("+", "dp", 64L)),
+                                        listOf("set!", "rem", listOf("-", "rem", 64L))
+                                    )
+                                ),
+                                listOf(
+                                    "if",
+                                    listOf(">", "rem", 0L),
+                                    listOf(
+                                        "let*",
+                                        listOf(
+                                            listOf("sv", "ptr", listOf("i64->ptr", listOf("-", listOf("+", "s", "n"), 64L))),
+                                            listOf("dv", "ptr", listOf("i64->ptr", listOf("-", listOf("+", "d", "n"), 64L))),
+                                            listOf("v0", listOf("vec", "i8", 16L), listOf("vload", listOf("vec", "i8", 16L), "sv", 0L)),
+                                            listOf("v1", listOf("vec", "i8", 16L), listOf("vload", listOf("vec", "i8", 16L), "sv", 16L)),
+                                            listOf("v2", listOf("vec", "i8", 16L), listOf("vload", listOf("vec", "i8", 16L), "sv", 32L)),
+                                            listOf("v3", listOf("vec", "i8", 16L), listOf("vload", listOf("vec", "i8", 16L), "sv", 48L))
+                                        ),
+                                        listOf("vstore", listOf("vec", "i8", 16L), "dv", 0L, "v0"),
+                                        listOf("vstore", listOf("vec", "i8", 16L), "dv", 16L, "v1"),
+                                        listOf("vstore", listOf("vec", "i8", 16L), "dv", 32L, "v2"),
+                                        listOf("vstore", listOf("vec", "i8", 16L), "dv", 48L, "v3")
+                                    )
+                                ),
+                                listOf("ret", listOf("fix-word", listOf("shl", "n", 3L)))
+                            )
+                        ),
+                        listOf(
+                            "portable",
+                            listOf(
+                                "progn",
+                                listOf("memcpy", listOf("i64->ptr", "d"), listOf("i64->ptr", "s"), "n"),
+                                listOf("ret", listOf("fix-word", listOf("shl", "n", 3L)))
+                            )
+                        )
                     )
                 ),
                 listOf("if", listOf("<=", "n", 0L), listOf("ret", listOf("fix-word", 0L))),

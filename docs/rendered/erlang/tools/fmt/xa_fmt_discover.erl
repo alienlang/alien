@@ -3123,29 +3123,38 @@ xaf_discover_sources(SrcPairs, Dcfg) ->
             end
     end.
 
-%% Read all input file paths into `(path . content)` pairs for multi-file macro discovery.
-% !caps: !fs
-% -spec xaf_disc_read_files(xaf_strlist(), list({string(), string()})) -> list({string(), string()}).
+%% Read all input file paths into `(path . content)` pairs for multi-file macro discovery, failing cleanly on I/O errors.
+% !caps: (!fs-ro !try)
+% -spec xaf_disc_read_files(xaf_strlist(), list({string(), string()})) -> any().
 xaf_disc_read_files(Files, Acc) ->
     case (Files =:= nil orelse Files =:= []) of
-        true -> lists:reverse(Acc);
+        true -> {values, true, lists:reverse(Acc)};
         false ->
             Path = al_car(Files),
-            Src = read_file(Path),
-            xaf_disc_read_files(al_cdr(Files), al_cons(al_cons(Path, Src), Acc))
+            {values, Rok, Src} = xaf_read_source_safe(Path),
+            case (Rok =:= nil orelse Rok =:= []) of
+                true -> {values, nil, Src};
+                false -> xaf_disc_read_files(al_cdr(Files), al_cons(al_cons(Path, Src), Acc))
+            end
     end.
 
 %% CLI runner for `--discover-macros` / `--discover-higher-order` that reads files and prints candidates.
-% !caps: (!io !fs)
+% !caps: (!io !fs-ro !try)
 % -spec xaf_discover_files(xaf_strlist(), list()) -> integer().
 xaf_discover_files(Files, Dcfg) ->
-    SrcPairs = xaf_disc_read_files(Files, nil),
-    {values, Ok, Out, Top} = xaf_discover_sources(SrcPairs, Dcfg),
-    case (Ok =:= nil orelse Ok =:= []) of
-        true -> error(Out);
+    {values, Rok, SrcPairs} = xaf_disc_read_files(Files, nil),
+    case (Rok =:= nil orelse Rok =:= []) of
+        true ->
+            print_err(("alien-fmt: " ++ SrcPairs)),
+            1;
         false ->
-            print(Out),
-            0
+            {values, Ok, Out, Top} = xaf_discover_sources(SrcPairs, Dcfg),
+            case (Ok =:= nil orelse Ok =:= []) of
+                true -> error(Out);
+                false ->
+                    print(Out),
+                    0
+            end
     end.
 
 %% Alien semantics helpers

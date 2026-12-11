@@ -5702,7 +5702,7 @@ func xaAirOptHDkExtra(next any, acc any, name any, kind any, payload any) any {
 	}
 }
 
-// Indexes static data kinds for cloning and retains boxed literal payloads and exact `+0.0` labels.
+// Indexes static data kinds for cloning, boxed literal payloads, `+0.0` labels, and symbol escapes (`'data-esc`).
 func xaAirOptHInlineBuildDataKinds(dataList any, acc any) any {
 	if (dataList == nil) {
 		return acc
@@ -5711,10 +5711,11 @@ func xaAirOptHInlineBuildDataKinds(dataList any, acc any) any {
 		name := alStr(nth(0, d))
 		kind := alStr(nth(1, d))
 		payload := nth(2, d)
-		next := alPut(acc, name, kind)
+		acc0 := func() any { if (alGet(acc, alSym("data-esc")) == nil) { return alPut(acc, alSym("data-esc"), xaAirIpa2ScanData(dataList, map[any]any{})) }; return acc }()
+		next := alPut(acc0, name, kind)
 		return xaAirOptHInlineBuildDataKinds(
 			alTail(dataList),
-			xaAirOptHDkExtra(next, acc, name, kind, payload),
+			xaAirOptHDkExtra(next, acc0, name, kind, payload),
 		)
 	}
 }

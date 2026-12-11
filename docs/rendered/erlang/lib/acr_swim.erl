@@ -160,10 +160,18 @@ swim_dead_cap() ->
 swim_relay_cap() ->
     64.
 
-%% DEAD records are retired once dead for 20x the configured suspicion timeout.
+%% DEAD records are retired once dead for 20x the configured suspicion timeout, clamped against 61-bit overflow.
 % -spec swim_dead_retention_ns(swimconfig()) -> integer().
 swim_dead_retention_ns(Cfg) ->
-    al_wrap((al_wrap((20 * swimconfig_suspect_timeout_ms(Cfg))) * 1000000)).
+    Ms0 = swimconfig_suspect_timeout_ms(Cfg),
+    Ms = case (Ms0 =< 0) of
+        true -> 0;
+        false -> case (Ms0 > 2882303761) of
+            true -> 2882303761;
+            false -> Ms0
+        end
+    end,
+    al_wrap((al_wrap((20 * Ms)) * 1000000)).
 
 %% Return default SWIM protocol timings suitable for local and emulated clusters.
 % -spec swim_default_config() -> swimconfig().
@@ -294,11 +302,17 @@ status_rank(St) ->
         _ -> nil
     end.
 
-%% Convert milliseconds to nanoseconds.
+%% Convert non-negative milliseconds to nanoseconds, clamped against 61-bit fixnum overflow.
 % local
 % -spec ms_to_ns(integer()) -> integer().
 ms_to_ns(Ms) ->
-    al_wrap((Ms * 1000000)).
+    case (Ms =< 0) of
+        true -> 0;
+        false -> case (Ms > 57646075230) of
+            true -> 57646075230000000;
+            false -> al_wrap((Ms * 1000000))
+        end
+    end.
 
 %% Return the minimum of two fixnums.
 % local

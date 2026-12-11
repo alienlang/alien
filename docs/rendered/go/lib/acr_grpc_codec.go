@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 76 fns, 2 structs | 0 effectful]
+// [Alien pure view (go) | 78 fns, 2 structs | 0 effectful]
 package acr_grpc_codec
 
 // Alien semantics helpers used below
@@ -184,6 +184,8 @@ func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k
 // export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gsflood, gs-flood-new, gs-flood-ctl, gs-flood-open, gs-flood-reset, gs-parse-hdrs, gs-req-hdrs, gs-hpack-decode, strip-headers, strip-data, chunks-len, header-frames, status-pairs, resp-pairs, call-headers, parse-status, grpc-path-ok
 
 // import acr_h2 as h2
+
+// import http1_lex as h1x
 
 // Smaller of two integers.
 func imin(a int64, b int64) int64 {
@@ -409,14 +411,19 @@ func grpcBase64Decode(s string) *string {
 	}
 }
 
-// Parse decimal digits s[i..n) into an integer; -1 when any byte is not a digit.
+// Parse decimal digits s[i..n) into a 61-bit fixnum; -1 on any non-digit or overflow.
 func parseDigits(s string, i int64, n int64, acc int64) int64 {
 	if (i >= n) {
 		return acc
 	} else {
 		c := alAt(s, i)
 		if ((c >= 48) && (c <= 57)) {
-			return parseDigits(s, alWrap((i + 1)), n, alWrap((alWrap((acc * 10)) + alWrap((c - 48)))))
+			d := alWrap((c - 48))
+			if ((acc > 115292150460684697) || ((acc == 115292150460684697) && (d > 5))) {
+				return -1
+			} else {
+				return parseDigits(s, alWrap((i + 1)), n, alWrap((alWrap((acc * 10)) + d)))
+			}
 		} else {
 			return -1
 		}
@@ -852,16 +859,26 @@ func pseudoSchemeOk(s string) bool {
 		alTruthy(pseudoSchemeLoop(s, 1, alLen(s))))
 }
 
-// True for a valid RFC 9113 Section 8.3.1 :authority (non-empty visible ASCII, no whitespace, userinfo, or path).
+// True for a valid RFC 9113 Section 8.3.1 :authority or host value (non-empty host[:port]).
 // local
 func pseudoAuthorityOk(a string) bool {
-	n := alLen(a)
-	return ((n > 0) &&
-		alTruthy(pathOkLoop(a, 0, n)) &&
-		(bytesFindByte(a, 0, 64) < 0) &&
-		(bytesFindByte(a, 0, 47) < 0) &&
-		(bytesFindByte(a, 0, 63) < 0) &&
-		(bytesFindByte(a, 0, 35) < 0))
+	return ((alLen(a) > 0) && alTruthy(h1x.validHostValueP(a)))
+}
+
+// True for message-framing/routing headers forbidden in trailers (RFC 9110 Section 6.5.1).
+// local
+func gsForbiddenTrailerP(k string) bool {
+	return (alEqual(k, "content-length") || alEqual(k, "host") || alEqual(k, "te"))
+}
+
+// Parse a non-empty decimal content-length value, or -1 if malformed or overflowing.
+// local
+func gsParseClen(v string) int64 {
+	if (alLen(v) == 0) {
+		return -1
+	} else {
+		return parseDigits(v, 0, alLen(v), 0)
+	}
 }
 
 // True for a valid RFC 9113 Section 8.3.1 :path (visible non-space ASCII; starts with '/' or '*' for OPTIONS).
@@ -928,8 +945,36 @@ func gsParseHdrs(pairs []struct{ Head string; Tail string }, trailersP bool, see
 			return makeGsreqhdrsErr(ps, hs, "invalid header name")
 		} else if alTruthy(connSpecificP(k)) {
 			return makeGsreqhdrsErr(ps, hs, alCat("connection-specific header ", k))
-		} else if (alEqual(k, "te") && (!(alEqual(v, "trailers")))) {
-			return makeGsreqhdrsErr(ps, hs, "te other than trailers")
+		} else if (alTruthy(trailersP) && alTruthy(gsForbiddenTrailerP(k))) {
+			return makeGsreqhdrsErr(ps, hs, alCat("forbidden trailer header ", k))
+		} else if alEqual(k, "te") {
+			if ((!(alEqual(v, "trailers"))) || alHas(frags, "te")) {
+				return makeGsreqhdrsErr(ps, hs, "te other than single trailers")
+			} else {
+				return gsParseHdrs(alTail(pairs), trailersP, true, r, alPut(frags, k, []any{v}))
+			}
+		} else if ((!alTruthy(trailersP)) && alEqual(k, "host")) {
+			if (alHas(frags, "host") || (!alTruthy(pseudoAuthorityOk(v)))) {
+				return makeGsreqhdrsErr(ps, hs, "duplicate or invalid host header")
+			} else {
+				return gsParseHdrs(alTail(pairs), trailersP, true, r, alPut(frags, k, []any{v}))
+			}
+		} else if ((!alTruthy(trailersP)) && alEqual(k, "content-length")) {
+			n := gsParseClen(v)
+			prev := alMapGetOr(frags, "content-length", nil)
+			if (n < 0) {
+				return makeGsreqhdrsErr(ps, hs, "invalid content-length")
+			} else if ((!(prev == nil)) && (!(gsParseClen(alHead(prev)) == n))) {
+				return makeGsreqhdrsErr(ps, hs, "conflicting content-length")
+			} else {
+				return gsParseHdrs(
+					alTail(pairs),
+					trailersP,
+					true,
+					r,
+					func() any { if (prev == nil) { return alPut(frags, k, []any{v}) }; return frags }(),
+				)
+			}
 		} else {
 			prev := alMapGetOr(frags, k, nil)
 			parts := func() any { if (prev == nil) { return []any{v} }; return alCons(v, alCons(func() any { if alEqual(k, "cookie") { return "; " }; return ", " }(), prev)) }()
@@ -948,6 +993,7 @@ func gsParseHdrs(pairs []struct{ Head string; Tail string }, trailersP bool, see
 func gsReqHdrs(pairs []struct{ Head string; Tail string }) GsReqHdrs {
 	r := gsParseHdrs(pairs, nil, nil, makeGsreqhdrs("", map[any]any{}, map[any]any{}), map[any]any{})
 	ps := gsreqhdrsPseudo(r)
+	hs := gsreqhdrsHeaders(r)
 	if (!(alEqual(gsreqhdrsErr(r), ""))) {
 		return r
 	} else if (!(alHas(ps, ":method") && alHas(ps, ":scheme") && alHas(ps, ":path"))) {
@@ -964,6 +1010,10 @@ func gsReqHdrs(pairs []struct{ Head string; Tail string }) GsReqHdrs {
 			return gsreqhdrsWithErr(r, "invalid :path pseudo-header")
 		} else if (alHas(ps, ":authority") && (!(alTruthy(pseudoAuthorityOk(alGet(ps, ":authority")))))) {
 			return gsreqhdrsWithErr(r, "invalid :authority pseudo-header")
+		} else if (alHas(ps, ":authority") &&
+			alHas(hs, "host") &&
+			(!(alEqual(stringDowncase(alGet(ps, ":authority")), stringDowncase(alGet(hs, "host")))))) {
+			return gsreqhdrsWithErr(r, "conflicting :authority and host")
 		} else {
 			return r
 		}

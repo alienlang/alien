@@ -171,7 +171,8 @@ fun xaBeA64RtNogcP(rtName: String): Boolean {
                     rtName == "rt_b_string_eq_at" ||
                     rtName == "rt_b_bytes_u32_at" ||
                     rtName == "rt_val_to_raw_i64" ||
-                    rtName == "rt_w1d_in_nursery")
+                    rtName == "rt_w1d_in_nursery" ||
+                    rtName == "rt_ffi_memcpy_raw")
             }
             18L -> {
                 return (rtName == "rt_b_string_length" ||

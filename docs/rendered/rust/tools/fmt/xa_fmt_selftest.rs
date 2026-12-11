@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 49 fns, 0 structs | 45 effectful]
+// [Alien pure view (rust) | 50 fns, 0 structs | 46 effectful]
 // effects: sys-exec=21
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1964,6 +1964,23 @@ fn xaf_st_splice_literals() -> Val {
     )
 }
 
+/// Regression: directory/missing file reads fail cleanly without throwing an unhandled LispError backtrace.
+// local
+// !caps: (!io !fs-ro !try)
+fn xaf_st_io_errors() -> Val {
+    let (ok_dir, msg_dir) = xaf_read_source_safe("/tmp");
+    let (ok_miss, msg_miss) = xaf_read_source_safe("/tmp/xaf_nonexistent_r440_probe.aln");
+    let ok = (
+        ok_dir.is_none() &&
+        (
+            (string_find(msg_dir, "directory", 0) >= 0) &&
+            (ok_miss.is_none() && (string_find(msg_miss, "not found", 0) >= 0))
+        )
+    );
+    print(concat((if al_truthy(&(ok)) { "  [PASS] " } else { "[FAIL] " }), "io-errors-clean-no-backtrace"));
+    ok
+}
+
 /// Master `--self-test` suite exercising flattening, comment preservation, reader parity, atomic writes, folding, and discovery.
 // !caps: (!io !fs !exec !try)
 pub fn xaf_run_self_test() -> Val {
@@ -1973,6 +1990,7 @@ pub fn xaf_run_self_test() -> Val {
         xaf_st_core_reader(),
         xaf_st_indent_canon(),
         xaf_st_splice_literals(),
+        xaf_st_io_errors(),
         xaf_st_atomic_guards(),
         xaf_st_shebang_eof_stdout(),
         xaf_st_cli_discovery_modes(),

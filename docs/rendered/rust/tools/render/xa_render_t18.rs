@@ -112,7 +112,7 @@ fn xar_t18_aliases(forms: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
     } else {
         let f = head(forms);
         let h = (if pairp(f) { head(f) } else { None });
-        let raw = (if pairp(f) { head(tail(f)) } else { None });
+        let raw = (if (pairp(f) && pairp(tail(f))) { head(tail(f)) } else { None });
         let name = if (pairp(raw) &&
                 (!(al_eq(h, sym("type")))) &&
                 (!(al_eq(h, sym("newtype")))) &&

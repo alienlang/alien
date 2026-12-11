@@ -496,7 +496,7 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
     std::string out; for (const auto& s : xs) out += al_str(s); return out;
   } else { (void)xs; return {}; }
 }
-inline std::string al_read_file(const std::string&) { return {}; }
+inline AlVal al_print_err(const AlVal&) { return nullptr; }
 
 [[nodiscard]] AlVal xaf_disc_strip_spans(auto nd);
 [[nodiscard]] AlVal xaf_disc_canon_str(auto nd);
@@ -4059,28 +4059,37 @@ template <typename A = AlVal>
   }
 }
 
-/// Read all input file paths into `(path . content)` pairs for multi-file macro discovery.
-// effects: !fs
-[[nodiscard]] std::vector<std::pair<std::string, std::string>> xaf_disc_read_files(XafStrlist files, std::vector<std::pair<std::string, std::string>> acc) {
+/// Read all input file paths into `(path . content)` pairs for multi-file macro discovery, failing cleanly on I/O errors.
+// effects: (!fs-ro !try)
+[[nodiscard]] std::tuple<AlVal, AlVal> xaf_disc_read_files(XafStrlist files, std::vector<std::pair<std::string, std::string>> acc) {
   if (al_is_null(files)) {
-    return al_reverse(acc);
+    return std::make_tuple(true, al_reverse(acc));
   } else {
     const auto path = al_head(files);
-    const auto src = al_read_file(path);
-    return xaf_disc_read_files(al_tail(files), al_cons(al_cons(path, src), acc));
+    const auto [rok, src] = xaf_read_source_safe(path);
+    if (al_is_null(rok)) {
+      return std::make_tuple(nullptr, src);
+    } else {
+      return xaf_disc_read_files(al_tail(files), al_cons(al_cons(path, src), acc));
+    }
   }
 }
 
 /// CLI runner for `--discover-macros` / `--discover-higher-order` that reads files and prints candidates.
-// effects: (!io !fs)
+// effects: (!io !fs-ro !try)
 [[nodiscard]] int64_t xaf_discover_files(XafStrlist files, std::vector<AlVal> dcfg) {
-  const auto src_pairs = xaf_disc_read_files(files, {});
-  const auto [ok, out, top] = xaf_discover_sources(src_pairs, dcfg);
-  if (al_is_null(ok)) {
-    throw std::runtime_error(al_str(out));
+  const auto [rok, src_pairs] = xaf_disc_read_files(files, {});
+  if (al_is_null(rok)) {
+    (void)(al_print_err(al_cat("alien-fmt: ", src_pairs)));
+    return int64_t{1};
   } else {
-    (void)(al_print(out));
-    return int64_t{0};
+    const auto [ok, out, top] = xaf_discover_sources(src_pairs, dcfg);
+    if (al_is_null(ok)) {
+      throw std::runtime_error(al_str(out));
+    } else {
+      (void)(al_print(out));
+      return int64_t{0};
+    }
   }
 }
 

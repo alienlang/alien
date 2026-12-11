@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 123 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 126 fns, 0 structs | 4 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2149,5 +2149,54 @@ pub fn xa_be_x64_compile_jit_sandbox(forms0: Val, symalist: Val, jitvbase: Val, 
     let mod1f = xa_infer_fixparams(mod1c);
     let mod1ty = xa_infer_types_mod(mod1f);
     xa_be_x64_compile_jit_from_cmod(mod1ty, symalist, jitvbase)
+}
+
+/// Strictly audited x86-64 pure XMM-to-memory store opcodes (`movsd`/`movupd`/`movss [base+disp], xmm`)
+/// proven against `xa-enc-pfx-xmem-raw` to never write any GPR (`r11`, `b`, `i`) or alter control flow.
+// local
+fn xa_be_x64_lea11_safe_op_p(op: Val) -> Val {
+    match op {
+        96 | 98 | 115 => {
+            true
+        }
+        _ => {
+            None
+        }
+    }
+}
+
+/// Eliminate back-to-back identical `(148 11 b i sc d)` (`lea r11, [b + i*2^sc + d]`) across non-GPR stores/FP ops.
+// local
+fn xa_be_x64_dedup_lea11_loop(xs: Val, cur: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if ((op == 148) &&
+            (xa_list_len(ins) >= 4) &&
+            (nth(1, ins) == 11) &&
+            (!(nth(2, ins) == 11)) &&
+            (!(nth(3, ins) == 11))) {
+            if (ins == cur) {
+                xa_be_x64_dedup_lea11_loop(tail(xs), cur, acc)
+            } else {
+                xa_be_x64_dedup_lea11_loop(tail(xs), ins, cons(ins, acc))
+            }
+        } else if ((!cur.is_none()) && al_truthy(&(xa_be_x64_lea11_safe_op_p(op)))) {
+            xa_be_x64_dedup_lea11_loop(tail(xs), cur, cons(ins, acc))
+        } else {
+            xa_be_x64_dedup_lea11_loop(tail(xs), None, cons(ins, acc))
+        }
+    }
+}
+
+/// Drop redundant duplicate `lea r11, [base + idx*sc + disp]` instructions emitted across consecutive scalar FP stores.
+pub fn xa_be_x64_dedup_lea_r11(ir: Val) -> Val {
+    if pairp(ir) {
+        xa_be_x64_dedup_lea11_loop(ir, None, None)
+    } else {
+        ir
+    }
 }
 

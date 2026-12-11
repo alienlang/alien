@@ -3892,7 +3892,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto sp2 = al_if((al_len(al_nth(int64_t{2}, lh_r)) > int64_t{0}), [&]() { return al_put(sp1, "lhoist", al_nth(int64_t{2}, lh_r)); }, [&]() { return sp1; });
   const auto sp3 = al_if((al_len(al_nth(int64_t{3}, lh_r)) > int64_t{0}), [&]() { return al_put(sp2, "ghoist", al_nth(int64_t{3}, lh_r)); }, [&]() { return sp2; });
   const auto sp4 = al_if((al_len(vlh) > int64_t{0}), [&]() { return al_put(sp3, "vlh", vlh); }, [&]() { return sp3; });
-  return al_cons(al_head(res), sp4);
+  const auto sp5 = al_if((al_len(aff) > int64_t{0}), [&]() { return al_put(sp4, "aff", aff); }, [&]() { return sp4; });
+  return al_cons(al_head(res), sp5);
 }
 
 /// True when the current block should emit inline biased bounds checks rather than outlined `__wasm_chk*`/`ld64` calls.
@@ -3903,10 +3904,27 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       return al_and(
         (!(al_truthy(al_get(fx, "rt-p")))),
         [&]() -> AlVal {
-          return [&]() -> AlVal {
-            const auto ilb = al_get(fx, "in-loop-blks");
-            return ((!al_is_null(ilb)) && (!(al_is_null(al_get(ilb, bi)))));
-          }();
+          return al_or(
+            [&]() -> AlVal {
+              const auto ilb = al_get(fx, "in-loop-blks");
+              return ((!al_is_null(ilb)) && (!(al_is_null(al_get(ilb, bi)))));
+            }(),
+            [&]() -> AlVal {
+              return al_and(
+                al_get(fx, "use-tlim8"),
+                [&]() -> AlVal {
+                  return [&]() -> AlVal {
+                    const auto scfg = al_get(fx, "scfg");
+                    return ((!al_is_null(scfg)) &&
+                      (!(al_truthy(xa_air_v_has_attr_p(
+                        xa_air_blk_attrs(xa_air_v_blk_at(al_nth(int64_t{0}, scfg), bi)),
+                        "cold"
+                      )))));
+                  }();
+                }
+              );
+            }
+          );
         }
       );
     }
@@ -4033,12 +4051,29 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Push an already-proven-safe i32 indexed address `(wrap(base) + wrap(idx)*scale)` (+ k when outside 0..4096).
+/// Reuses preheader-hoisted `i32` base/IV locals from `b32-map` when available to avoid redundant `i32.wrap_i64` ops.
 // local
 [[nodiscard]] AlVal xa_be_wasm_unchecked_addrx(auto base, auto idx, auto scale, auto k, auto fx, auto mc, auto acc) {
-  const auto r0 = xa_be_wasm_op(base, int64_t{126}, nullptr, fx, mc, acc);
-  const auto a0 = xa_obj_wasm_op(int64_t{167}, al_head(r0));
-  const auto r1 = xa_be_wasm_op(idx, int64_t{126}, nullptr, fx, al_tail(r0), a0);
-  const auto a1 = xa_obj_wasm_op(int64_t{167}, al_head(r1));
+  const auto bm = al_get(fx, "b32-map");
+  const auto bl = al_if(((!al_is_null(bm)) && al_eq(xa_air_v_op_tag(base), al_sym("var"))), [&]() { return al_get(bm, al_str(xa_air_v_op_arg1(base))); }, [&]() { return nullptr; });
+  const auto r0 = [&]() -> AlVal {
+    if (!al_is_null(bl)) {
+      return al_cons(xa_obj_wasm_local_get(bl, acc), mc);
+    } else {
+      const auto rb = xa_be_wasm_op(base, int64_t{126}, nullptr, fx, mc, acc);
+      return al_cons(xa_obj_wasm_op(int64_t{167}, al_head(rb)), al_tail(rb));
+    }
+  }();
+  const auto il = al_if(((!al_is_null(bm)) && al_eq(xa_air_v_op_tag(idx), al_sym("var"))), [&]() { return al_get(bm, al_str(xa_air_v_op_arg1(idx))); }, [&]() { return nullptr; });
+  const auto r1 = [&]() -> AlVal {
+    if (!al_is_null(il)) {
+      return al_cons(xa_obj_wasm_local_get(il, al_head(r0)), al_tail(r0));
+    } else {
+      const auto ri = xa_be_wasm_op(idx, int64_t{126}, nullptr, fx, al_tail(r0), al_head(r0));
+      return al_cons(xa_obj_wasm_op(int64_t{167}, al_head(ri)), al_tail(ri));
+    }
+  }();
+  const auto a1 = al_head(r1);
   const auto sk = al_if(al_eq(xa_air_v_op_tag(scale), al_sym("imm-i")), [&]() { return xa_air_v_op_arg1(scale); }, [&]() { return int64_t{0}; });
   const auto a2 = [&]() -> AlVal {
     if (sk == int64_t{1}) {

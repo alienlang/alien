@@ -1136,7 +1136,7 @@ fn xar_kt_render_one_stmt(cur: Val, mode: String, lvl: i64, env: Val, stbl: Val,
 
 /// Render a sequence of Alien body forms into Kotlin statements in return, expression, or void mode.
 pub fn xar_kt_render_stmts(stmts: Val, mode: String, lvl: i64, env: Val, stbl: Val, acc: Val) -> String {
-    if stmts.is_none() {
+    if (!pairp(stmts)) {
         bytes_concat(reverse(cons(xar_kt_emit_pass(mode, lvl), acc)))
     } else {
         let cur = head(stmts);

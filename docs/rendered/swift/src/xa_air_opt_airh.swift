@@ -1056,7 +1056,8 @@ func xaAirOptHEnrichConsumer(_ opstr: Any?, _ args: Any?, _ attrs: Any?, _ fm: A
                 let a0 = args.0
                 let f0 = xaAirOptHOpFacts(a0, fm)
                 let v = (xaAirVOpTag(a0) == "var" ? xaAirVOpArg1(a0) : nil)
-                if xaAirOptHFactsSatisfyP(f0, "pair") != nil {
+                if (xaAirOptHFactsSatisfyP(f0, "pair") != nil ||
+                    (xaAirOptHFactsSatisfyP(f0, "list") != nil && xaAirOptHFactsNonNilP(f0) != nil)) {
                     return (xaAirOptAttrsSet(attrs, "k0", "pair"), nil)
                 } else if xaAirOptHFactsNonNilP(f0) != nil {
                     return (xaAirOptAttrsSet(attrs, "non-nil", true), (v == nil ? nil : (v, "pair")))
@@ -2715,7 +2716,7 @@ func xaAirOptHInlineCalleeOkP(_ fn: Any?, _ dataKinds: Any?) -> Any? {
                 if nrets > 1 {
                     return 64
                 } else {
-                    return 360
+                    return 720
                 }
             } else if nrets > 1 {
                 return 160
@@ -2736,7 +2737,7 @@ func xaAirOptHInlineCalleeOkP(_ fn: Any?, _ dataKinds: Any?) -> Any? {
                 xaAirOptHInlineInstsOkP(insts, 0, Int64(insts.count), valtbl, dk1, nil, xaAirFnName(fn)) != nil)
         } else if (nb >= 2 &&
             nrets <= 4 &&
-            (pureP != nil ? nb <= ((nrets > 1 ? 12 : 180)) : nb <= ((nrets > 1 ? 28 : 36)))) {
+            (pureP != nil ? nb <= ((nrets > 1 ? 12 : 360)) : nb <= ((nrets > 1 ? 28 : 36)))) {
             let blk0 = blocks[0]
             let blkidx = xaAirFnBlkidx(fn)
             return (xaListLen(xaAirBlkParams(blk0)) == xaListLen(xaAirFnParams(fn)) &&
@@ -4537,16 +4538,20 @@ func xaAirOptHKnownCloLocal(_ funcs: Any?) -> Any? {
 
 /// Specialize known scalar calls, local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion.
 /// This is the x86-64 `-O2` M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls.
+/// Pass `data-kinds` into `xa-air-ipa-plist-mod` so module-data symbol escapes are respected.
 func xaAirOptHInlineM4bFns(_ funcs: Any?, _ dataKinds: Any?) -> Any? {
-    return xaAirOptHMvStampFnsDk(
-        xaAirW13bPromoteMod(
-            xaAirIpaRetSroa(
-                xaAirOptHInlineLeafLoopsFns(
-                    xaAirIpaSpecFixnum(
-                        xaAirOptHInlineLocalFns(
-                            xaAirIpaSpecHof(xaAirSroaCloFns(xaAirOptHKnownCloLocal(funcs), dataKinds), dataKinds),
-                            dataKinds
-                        )
+    return xaAirIpaPlistMod(
+        xaAirOptHMvStampFnsDk(
+            xaAirW13bPromoteMod(
+                xaAirIpaRetSroa(
+                    xaAirOptHInlineLeafLoopsFns(
+                        xaAirIpaSpecFixnum(
+                            xaAirOptHInlineLocalFns(
+                                xaAirIpaSpecHof(xaAirSroaCloFns(xaAirOptHKnownCloLocal(funcs), dataKinds), dataKinds),
+                                dataKinds
+                            )
+                        ),
+                        dataKinds
                     ),
                     dataKinds
                 ),
@@ -4567,12 +4572,15 @@ func xaAirOptHInlineMod(_ hmod: Any?) -> Any? {
     } else {
         let funcs = xaAirModFuncs(hmod)
         let dataKinds = (xaAirOptHInlineBuildDataKinds(xaAirModData(hmod), [:])).merging(["keep-frames": true]) { _, new in new }
-        let nfuns = xaAirOptHMvStampFnsDk(
-            xaAirW13bPromoteMod(
-                xaAirIpaRetSroa(
-                    xaAirOptHInlineLeafLoopsFns(
-                        xaAirOptHInlineLocalFns(
-                            xaAirIpaSpecHof(xaAirSroaCloFns(funcs, dataKinds), dataKinds),
+        let nfuns = xaAirIpaPlistMod(
+            xaAirOptHMvStampFnsDk(
+                xaAirW13bPromoteMod(
+                    xaAirIpaRetSroa(
+                        xaAirOptHInlineLeafLoopsFns(
+                            xaAirOptHInlineLocalFns(
+                                xaAirIpaSpecHof(xaAirSroaCloFns(funcs, dataKinds), dataKinds),
+                                dataKinds
+                            ),
                             dataKinds
                         ),
                         dataKinds

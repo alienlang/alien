@@ -2351,6 +2351,11 @@ func xaAirM4bTrampShaniOnlyIr(_ acc: Any?) -> Any? {
         leaRip(8, "m4b_shani_shuf"),
         movdquXm(8, 8, 0),
         leaRip(8, "m4b_shani_k32"),
+        movdquXm(11, 8, 0),
+        movdquXm(12, 8, 16),
+        movdquXm(13, 8, 32),
+        movdquXm(14, 8, 48),
+        align16(),
         label(".Lm4b_shani_blk_lp"),
         xaRtActEmitShani64roundsOnto,
         addRi(6, 64),
@@ -2375,6 +2380,10 @@ func xaAirM4bTrampShaniOnlyIr(_ acc: Any?) -> Any? {
         pxorXx(8, 8),
         pxorXx(9, 9),
         pxorXx(10, 10),
+        pxorXx(11, 11),
+        pxorXx(12, 12),
+        pxorXx(13, 13),
+        pxorXx(14, 14),
         label(".Lm4b_shani_ret"),
         ret()
     )

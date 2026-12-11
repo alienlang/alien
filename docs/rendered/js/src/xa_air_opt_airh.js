@@ -1047,7 +1047,8 @@ function xaAirOptHEnrichConsumer(opstr, args, attrs, fm) {
         const a0 = head(args);
         const f0 = xaAirOptHOpFacts(a0, fm);
         const v = (al_eq(xaAirVOpTag(a0), sym("var")) ? xaAirVOpArg1(a0) : null);
-        if (al_truthy(xaAirOptHFactsSatisfyP(f0, "pair"))) {
+        if ((al_truthy(xaAirOptHFactsSatisfyP(f0, "pair")) ||
+          (al_truthy(xaAirOptHFactsSatisfyP(f0, "list")) && al_truthy(xaAirOptHFactsNonNilP(f0))))) {
           return cons(xaAirOptAttrsSet(attrs, "k0", "pair"), null);
         } else if (al_truthy(xaAirOptHFactsNonNilP(f0))) {
           return cons(xaAirOptAttrsSet(attrs, "non-nil", true), ((v === null) ? null : cons(v, "pair")));
@@ -2793,7 +2794,7 @@ function xaAirOptHInlineCalleeOkP(fn, dataKinds) {
     const valtbl = xaAirFnValtbl(fn);
     const nrets = xaListLen(xaAirFnRets(fn));
     const pureP = al_equal(xaAirFnCaps(fn), 0n);
-    const maxInsts = (al_truthy(pureP) ? ((nrets > 1n) ? 64n : 360n) : ((nrets > 1n) ? 160n : 180n));
+    const maxInsts = (al_truthy(pureP) ? ((nrets > 1n) ? 64n : 720n) : ((nrets > 1n) ? 160n : 180n));
     if ((nb === 1n)) {
       const blk0 = al_vec_ref(blocks, 0n);
       const insts = xaAirBlkInsts(blk0);
@@ -2824,7 +2825,7 @@ function xaAirOptHInlineCalleeOkP(fn, dataKinds) {
       (nrets <= 4n) &&
       al_truthy((
         al_truthy(pureP)
-          ? al_bool((nb <= ((nrets > 1n) ? 12n : 180n)))
+          ? al_bool((nb <= ((nrets > 1n) ? 12n : 360n)))
           : al_bool((nb <= ((nrets > 1n) ? 28n : 36n)))
       )))) {
       const blk0 = al_vec_ref(blocks, 0n);
@@ -4341,13 +4342,17 @@ function xaAirOptHKnownCloLocal(funcs) {
 /**
  * Specialize known scalar calls, local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion.
  * This is the x86-64 `-O2` M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls.
+ * Pass `data-kinds` into `xa-air-ipa-plist-mod` so module-data symbol escapes are respected.
  */
 function xaAirOptHInlineM4bFns(funcs, dataKinds) {
-  return xaAirOptHMvStampFnsDk(
-    xaAirW13bPromoteMod(
-      xaAirIpaRetSroa(
-        xaAirOptHInlineLeafLoopsFns(
-          xaAirIpaSpecFixnum(xaAirOptHInlineLocalFns(xaAirIpaSpecHof(xaAirSroaCloFns(xaAirOptHKnownCloLocal(funcs), dataKinds), dataKinds), dataKinds)),
+  return xaAirIpaPlistMod(
+    xaAirOptHMvStampFnsDk(
+      xaAirW13bPromoteMod(
+        xaAirIpaRetSroa(
+          xaAirOptHInlineLeafLoopsFns(
+            xaAirIpaSpecFixnum(xaAirOptHInlineLocalFns(xaAirIpaSpecHof(xaAirSroaCloFns(xaAirOptHKnownCloLocal(funcs), dataKinds), dataKinds), dataKinds)),
+            dataKinds
+          ),
           dataKinds
         ),
         dataKinds
@@ -4369,11 +4374,14 @@ function xaAirOptHInlineMod(hmod) {
   } else {
     const funcs = xaAirModFuncs(hmod);
     const dataKinds = mapPut(xaAirOptHInlineBuildDataKinds(xaAirModData(hmod), new Map()), sym("keep-frames"), true);
-    const nfuns = xaAirOptHMvStampFnsDk(
-      xaAirW13bPromoteMod(
-        xaAirIpaRetSroa(
-          xaAirOptHInlineLeafLoopsFns(
-            xaAirOptHInlineLocalFns(xaAirIpaSpecHof(xaAirSroaCloFns(funcs, dataKinds), dataKinds), dataKinds),
+    const nfuns = xaAirIpaPlistMod(
+      xaAirOptHMvStampFnsDk(
+        xaAirW13bPromoteMod(
+          xaAirIpaRetSroa(
+            xaAirOptHInlineLeafLoopsFns(
+              xaAirOptHInlineLocalFns(xaAirIpaSpecHof(xaAirSroaCloFns(funcs, dataKinds), dataKinds), dataKinds),
+              dataKinds
+            ),
             dataKinds
           ),
           dataKinds

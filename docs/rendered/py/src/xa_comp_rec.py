@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 251 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 252 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1987,24 +1987,20 @@ def xa_cwh_apply_defs(defs, sqs, eh, acc):
             acc
         ))
 
-# Parameter specs with `(kind map)` added to each parameter holding a verified record hypothesis.
+# Parameter specs with `(kind map)` / `(kind list)` added for verified record / proper-list hypotheses.
 def xa_cwh_map_facts(ps, hs, acc):
     if (not pairp(ps)):
         return reverse(acc)
     else:
         p = head(ps)
         f0 = (nth(2, p) if (pairp(p) and pairp(tail(p)) and pairp(tail(tail(p)))) else None)
-        mf = ["kind", "map"]
-        rec_p = (
-            (
-                (pairp(p) and (pairp(tail(p)) and al_bool((not al_truthy(xa_air_h2l_bce_mem_fact_p(mf, f0))))))
-                if al_truthy(xa_rec_cw_k_p(head(hs)))
-                else None
-            )
-            if pairp(hs)
-            else None
+        h = (head(hs) if pairp(hs) else None)
+        nf = (["kind", "map"] if al_truthy(xa_rec_cw_k_p(h)) else (["kind", "list"] if al_equal(h, "plist") else None))
+        add_p = (
+            al_bool((not (nf is None))) and
+            (pairp(p) and (pairp(tail(p)) and al_bool((not al_truthy(xa_air_h2l_bce_mem_fact_p(nf, f0))))))
         )
-        return xa_cwh_map_facts(tail(ps), (tail(hs) if pairp(hs) else None), cons(([nth(0, p), nth(1, p), cons(mf, f0)] if al_truthy(rec_p) else p), acc))
+        return xa_cwh_map_facts(tail(ps), (tail(hs) if pairp(hs) else None), cons(([nth(0, p), nth(1, p), cons(nf, f0)] if al_truthy(add_p) else p), acc))
 
 # Single-form body wrapped in one `(if (__xa_plain_vec_p p) ... (__xa_b_error ...))` guard per plain-vector parameter,
 # the synthesized guard shape xa-air-l-s1-plan peels.
@@ -4092,6 +4088,12 @@ def xa_air_opt_l_fns_pre_loop(fns, acc):
     else:
         return xa_air_opt_l_fns_pre_loop(tail(fns), cons(xa_air_opt_l_fn_pre(head(fns)), acc))
 
+# Run module-wide AIR-L `(len-is K)` + `(range lo hi)` IPA and x86-64 `"sv-nomv"` promotion before post-PTW passes.
+def xa_air_ptw_post_fns_data(fns, mod_data):
+    fns1 = xa_air_ipa_len_range_l_mod(fns, mod_data)
+    fns2 = xa_air_ipa_svnm_promote_x64(fns1)
+    return xa_air_ptw_post_fns(fns2, None)
+
 def xa_air_ptw_post_fns(fns, acc):
     if (fns is None):
         return reverse(acc)
@@ -4399,7 +4401,7 @@ def xa_air_opt_l_match_sar3_add(a0, def_m, valtbl, blocks):
                 al_eq(xa_air_v_op_tag(nth(1, ds)), sym("var"))):
                 xnm = xa_air_v_op_arg1(nth(1, ds))
                 ent = valtbl.get(xnm)
-                dty = (str(nth(0, ent)) if (pairp(ent) and (not (nth(0, ent) is None))) else "")
+                dty = (str(nth(1, ent)) if (pairp(ent) and (not (nth(1, ent) is None))) else "")
                 dop = (str(nth(5, ent)) if (pairp(ent) and (not (nth(5, ent) is None))) else "")
                 site = (
                     xa_air_opt_licm_site(xnm, valtbl, blocks)

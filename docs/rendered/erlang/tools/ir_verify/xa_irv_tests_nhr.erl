@@ -2385,6 +2385,102 @@ xav_pol_neg_s1_nhr_fphdr_cases() ->
                 ("xfn_s1n129@8:" ++ V ++ "rt_err_type" ++ Bh)
             ],
             [
+                "s1-neg-r387-compact-post-push-sguard",
+                nil,
+                xav_pol_dump(
+                    "xfn_r387n1",
+                    0,
+                    [
+                        [0, "xfn_r387n1"],
+                        [18, 12],
+                        [70, 11, 504],
+                        [22, 4, 11],
+                        [5, "be", "rt_sb_stack_err"],
+                        [4, 12, 9],
+                        [1, 0, 12],
+                        [19, 12],
+                        [21]
+                    ]
+                ),
+                "R4 violation: unframed push of heap register r12 outside no-heap-regs function"
+            ],
+            [
+                "s1-neg-r387-compact-backedge-entry-sguard",
+                nil,
+                xav_pol_dump(
+                    "xfn_r387n2",
+                    0,
+                    [
+                        [0, "xfn_r387n2"],
+                        [70, 11, 504],
+                        [22, 4, 11],
+                        [5, "be", "rt_sb_stack_err"],
+                        [18, 12],
+                        [4, 12, 9],
+                        [10, 7, 0],
+                        [5, "ne", "xfn_r387n2"],
+                        [1, 0, 12],
+                        [19, 12],
+                        [21]
+                    ]
+                ),
+                "MIR stack depth mismatch at merge"
+            ],
+            [
+                "s1-neg-r387-compact-calls-entry-sguard-callee",
+                nil,
+                xav_pol_fns_dump(
+                    [
+                        [
+                            "xfn_r387n3",
+                            0,
+                            80,
+                            true,
+                            [[0, "xfn_r387n3"], [18, 12], [4, 12, 9], [9, "xfn_r387n3_c"], [19, 12], [21]]
+                        ],
+                        [
+                            "xfn_r387n3_c",
+                            0,
+                            80,
+                            true,
+                            [
+                                [0, "xfn_r387n3_c"],
+                                [70, 11, 504],
+                                [22, 4, 11],
+                                [5, "be", "rt_sb_stack_err"],
+                                [18, 12],
+                                [4, 12, 9],
+                                [1, 0, 12],
+                                [19, 12],
+                                [21]
+                            ]
+                        ]
+                    ]
+                ),
+                "R4 violation: unframed push of heap register r12 outside no-heap-regs function"
+            ],
+            [
+                "s1-neg-r387-compact-selfrec-entry-sguard",
+                nil,
+                xav_pol_dump(
+                    "xfn_r387n4",
+                    0,
+                    [
+                        [0, "xfn_r387n4"],
+                        [70, 11, 504],
+                        [22, 4, 11],
+                        [5, "be", "rt_sb_stack_err"],
+                        [18, 12],
+                        [4, 12, 9],
+                        [9, "xfn_r387n4"],
+                        [1, 0, 12],
+                        [19, 12],
+                        [21]
+                    ]
+                ),
+                "R4 violation: unframed push of heap register r12 outside no-heap-regs function"
+            ],
+            [
                 "s1-neg-fphdr-way-b-jcc-trap-gc",
                 nil,
                 xav_pol_dump(
@@ -3586,6 +3682,79 @@ xav_pol_pos_s1_nhr_fphdr_cases() ->
                     [9, "rt_alloc"],
                     [14, 12, 0, 16],
                     [7, 9531]
+                ]
+            )
+        ],
+        [
+            "s1-pos-r387-compact-entry-sguard",
+            nil,
+            xav_pol_dump(
+                "xfn_r387p1",
+                0,
+                [
+                    [0, "xfn_r387p1"],
+                    [70, 11, 504],
+                    [22, 4, 11],
+                    [5, "be", "rt_sb_stack_err"],
+                    [18, 14],
+                    [18, 15],
+                    [18, 12],
+                    [18, 13],
+                    [4, 12, 16],
+                    [4, 13, 8],
+                    [1, 0, 12],
+                    [19, 13],
+                    [19, 12],
+                    [19, 15],
+                    [19, 14],
+                    [21]
+                ]
+            )
+        ],
+        [
+            "s1-pos-r387-framed-calls-compact-entry-sguard",
+            nil,
+            xav_pol_fns_dump(
+                [
+                    [
+                        "xfn_r387p2_top",
+                        0,
+                        80,
+                        true,
+                        [
+                            [0, "xfn_r387p2_top"],
+                            [18, 5],
+                            [1, 5, 4],
+                            [20, 1515870755],
+                            [12, 4, 24],
+                            [3, 5, -16, 12],
+                            [3, 5, -24, 13],
+                            [4, 12, 16],
+                            [9, "xfn_r387p2_leaf"],
+                            [2, 12, 5, -16],
+                            [2, 13, 5, -24],
+                            [1, 4, 5],
+                            [19, 5],
+                            [21]
+                        ]
+                    ],
+                    [
+                        "xfn_r387p2_leaf",
+                        0,
+                        80,
+                        true,
+                        [
+                            [0, "xfn_r387p2_leaf"],
+                            [70, 11, 504],
+                            [22, 4, 11],
+                            [5, "be", "rt_sb_stack_err"],
+                            [18, 12],
+                            [4, 12, 16],
+                            [1, 0, 12],
+                            [19, 12],
+                            [21]
+                        ]
+                    ]
                 ]
             )
         ]

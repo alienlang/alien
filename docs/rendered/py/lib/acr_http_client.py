@@ -149,7 +149,7 @@ def acr_http_client__read_http_response_cap(fd: int, buf: str, method: str, time
             if (headers0 is None):
                 return cons(None, None)
             elif al_truthy(is_interim):
-                if (rem_1xx <= 0):
+                if (al_truthy(has_te) or al_truthy(has_cl) or (rem_1xx <= 0)):
                     return cons(None, None)
                 else:
                     return acr_http_client__read_http_response_cap(fd, rest0, method, timeout_ms, al_wrap((rem_1xx - 1)), max_body)
@@ -294,7 +294,7 @@ def acr_http_client__tls_read_http_response_cap(conn: tls.Tlsconnection, buf: st
             if (headers0 is None):
                 return [sym("err"), None, "", c1]
             elif al_truthy(is_interim):
-                if (rem_1xx <= 0):
+                if (al_truthy(has_te) or al_truthy(has_cl) or (rem_1xx <= 0)):
                     return [sym("err"), None, "", c1]
                 else:
                     return acr_http_client__tls_read_http_response_cap(c1, rest0, method, timeout_ms, al_wrap((rem_1xx - 1)), max_body)
@@ -672,7 +672,15 @@ def acr_http_client__resp_ex_loop(s: Dlsrc, buf: str, method: str, dl: int, max_
         elif al_num_eq(st, 101):
             return acr_http_client__make_httpreadex(sym("protocol"), "switching-protocols", None, "", s1)
         elif ((st >= 100) and (st < 200)):
-            if (n >= 8):
+            if (("transfer-encoding" in hm) or ("content-length" in hm)):
+                return acr_http_client__make_httpreadex(
+                    sym("protocol"),
+                    "framing header in interim response",
+                    None,
+                    "",
+                    s1
+                )
+            elif (n >= 8):
                 return acr_http_client__make_httpreadex(sym("head-too-large"), "too many interim heads", None, "", s1)
             else:
                 return acr_http_client__resp_ex_loop(s1, dlres_rest(hr), method, dl, max_head, max_body, al_wrap((used + al_wrap((al_len(blk) + 4)))), al_wrap((n + 1)))

@@ -397,7 +397,7 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
   - ELF builds honor `--caps`, `--check-contracts`, and `-g` (DWARF 4), and fail closed on `--trace` and `--profile`/`--profile-json`.
   - Apple targets (`darwin`/`ios`/`ios-sim`) require `--out-obj`/`--link-*` (Mach-O with kqueue + libSystem pthreads; iOS is always `--lib`); Android and Linux `--lib` emit pthread ELF64 objects supporting `--file`, `--lib`, `--lib-prefix`, `--emit-header`, `--emit-modulemap`, `--gc-size`, `--strict-types`, and `-O2` (`<pfx>alien_lib_shutdown()` joins all ACR threads before returning `0`; see [ACR Reference](ACR.md#4-cli-flags-and-runtime-configuration-knobs)).
 - **`--runtime <stock\|acr>`, `--runtime=<stock\|acr>`:** Explicitly select the default OS-thread runtime (`stock`) or the opt-in M:N green-actor runtime (`acr`).
-- **`--acr-workers <N>`, `--acr-workers=<N>`:** Set `ALIEN_ACR_WORKERS` for the driver-launched run (`1..64`). For a standalone binary, set that environment variable at launch; the flag is not embedded in the binary.
+- **`--acr-workers <N>`, `--acr-workers=<N>`:** Set `ALIEN_ACR_WORKERS` for the driver-launched run (`1..256`). For a standalone binary, set that environment variable at launch; the flag is not embedded in the binary.
 - **`--acr-coop`:** Omit preemption polls for ACR fairness ablations. Requires `--acr` and cannot be combined with `-O2`.
 - **`--acr-rt-qos`:** Opt-in soft-real-time QoS build: stamps `lib/acr_qos.aln` enabled (requires `--acr`; runtime alternative is `ALIEN_ACR_RT_QOS=1`).
 - **`--no-actor-fastpath`:** Disable [stock delegation](ACR.md#1-zero-stock-cost--repository-layout) for eligible actor-free x86-64 files under `--acr`.

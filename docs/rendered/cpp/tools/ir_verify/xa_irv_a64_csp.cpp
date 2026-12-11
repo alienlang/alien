@@ -1721,6 +1721,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     "rt_r5_png_unfilter_hw",
     "rt_r5_vp8_lpf_hw",
     "rt_r5_vp8l_xform_hw",
+    "rt_ffi_memcpy_raw",
   };
 }
 

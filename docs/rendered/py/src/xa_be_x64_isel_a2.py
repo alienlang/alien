@@ -140,7 +140,7 @@ def xa_be_x64_emit_storex(args, valtbl, loc_map, vmap, fr, data_map, st):
             )
     elif ((al_equal(mty, "f64") or al_equal(mty, "f32")) and
         al_truthy(v_var_p) and
-        (xa_be_x64_op_xmm_id(v_xloc) >= 0) and
+        (vg < 0) and
         al_truthy(sib_both) and
         (not (disp_val is None)) and
         al_truthy(xa_be_x64_lea_scale_p(sc_val))):
@@ -156,9 +156,7 @@ def xa_be_x64_emit_storex(args, valtbl, loc_map, vmap, fr, data_map, st):
             data_map,
             xa_be_x64_emit_lea_scaled(bg, ig, sc_val, st)
         )
-    elif ((al_equal(mty, "f64") or al_equal(mty, "f32")) and
-        al_truthy(v_var_p) and
-        (xa_be_x64_op_xmm_id(v_xloc) >= 0)):
+    elif ((al_equal(mty, "f64") or al_equal(mty, "f32")) and al_truthy(v_var_p) and (vg < 0)):
         __th_1 = st
         __th_2 = xa_be_x64_emit_idx_addr_clean(
             11,

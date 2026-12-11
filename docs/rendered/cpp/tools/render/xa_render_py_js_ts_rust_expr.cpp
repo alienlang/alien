@@ -2087,7 +2087,15 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
       "recv-match"
     )) ||
     al_truthy(xar_monadic_form_p(expr))) {
-    if (al_truthy(xar_str_eq2(lang, "js", "ts"))) {
+    const auto bad_arity = al_and(
+      (!al_truthy(xar_monadic_form_p(expr))),
+      [&]() -> AlVal {
+        return (al_truthy(xar_str_eq2(hn, "mv-let", "bind")) ? (!(al_is_pair(args) && al_is_pair(al_tail(args)))) : (!al_is_pair(args)));
+      }
+    );
+    if (al_truthy(bad_arity)) {
+      return xar_lit_nil(lang);
+    } else if (al_truthy(xar_str_eq2(lang, "js", "ts"))) {
       const auto bstr = xar_render_stmts(al_list(expr), "ret", int64_t{1}, env, stbl, lang, nullptr);
       return al_cat("(() => {\n", bstr, "})()");
     } else if (al_equal(lang, "rust")) {
@@ -2108,24 +2116,16 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
         stbl
       );
     } else if (al_equal(hn, "case")) {
-      if (al_is_null(args)) {
-        return "None";
-      } else {
-        const auto [kv, env2] = xar_env_alloc(al_sym("__xar_k"), env, "py", true);
-        const auto kstr = xar_render_expr(al_head(args), env, stbl, "py");
-        const auto body_s = xar_py_case_expr_loop(kv, al_tail(args), env2, stbl);
-        return al_cat("(lambda ", kv, ": ", body_s, ")(", kstr, ")");
-      }
+      const auto [kv, env2] = xar_env_alloc(al_sym("__xar_k"), env, "py", true);
+      const auto kstr = xar_render_expr(al_head(args), env, stbl, "py");
+      const auto body_s = xar_py_case_expr_loop(kv, al_tail(args), env2, stbl);
+      return al_cat("(lambda ", kv, ": ", body_s, ")(", kstr, ")");
     } else if (al_equal(hn, "match")) {
-      if (al_is_null(args)) {
-        return "None";
-      } else {
-        const auto is_adt = xar_match_adt_in_p(al_tail(args), env, stbl);
-        const auto [mv, env2] = xar_env_alloc(al_sym("__xar_m"), env, "py", true);
-        const auto mstr = xar_render_expr(al_head(args), env, stbl, "py");
-        const auto body_s = xar_py_match_expr_loop(mv, al_tail(args), env2, stbl, is_adt);
-        return al_cat("(lambda ", mv, ": ", body_s, ")(", mstr, ")");
-      }
+      const auto is_adt = xar_match_adt_in_p(al_tail(args), env, stbl);
+      const auto [mv, env2] = xar_env_alloc(al_sym("__xar_m"), env, "py", true);
+      const auto mstr = xar_render_expr(al_head(args), env, stbl, "py");
+      const auto body_s = xar_py_match_expr_loop(mv, al_tail(args), env2, stbl, is_adt);
+      return al_cat("(lambda ", mv, ": ", body_s, ")(", mstr, ")");
     } else {
       return xar_py_recv_match_expr(args, env, stbl);
     }

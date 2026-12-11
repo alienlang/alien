@@ -54,7 +54,11 @@ pub fn xar_erl_render_defun(form: Val, is_local: Val, is_macro: Val, env0: Val, 
     let (tparams_all, evars) = xar_partition_tparams(tparams0);
     let lenvs = xar_t12_len_tparams(form, tparams_all);
     let tparams = xar_t12_strip_len_tps(tparams_all, lenvs, None);
-    let params = xar_append_fast(xar_t15_erl_where_params(head(tail(form))), head(tail(tail(form))));
+    let raw_ps = head(tail(tail(form)));
+    let params = xar_append_fast(
+        xar_t15_erl_where_params(head(tail(form))),
+        (if al_truthy(&(xar_proper_list_p(raw_ps))) { raw_ps } else { None })
+    );
     let rest = tail(tail(tail(form)));
     let kw = xar_erl_env_kw(env0);
     let cm = xar_erl_env_curmod(env0);
@@ -153,7 +157,7 @@ pub fn xar_erl_render_defun(form: Val, is_local: Val, is_macro: Val, env0: Val, 
 /// Collect `(raw-field-str . mangled-field-atom)` pairs so getters/updaters derive names from raw
 /// Alien field spellings while record patterns match the mangled Erlang field atoms.
 pub fn xar_erl_struct_field_pairs(fields: Val, kw: Val, acc: Val) -> Val {
-    if fields.is_none() {
+    if (!pairp(fields)) {
         reverse(acc)
     } else {
         let (fsym, _ht, _ty) = xar_split_typed_item(head(fields));
@@ -253,6 +257,8 @@ pub fn xar_erl_data_var_type(v: Val, env: Val, stbl: Val, tpset: Val) -> Val {
     let kw = xar_erl_env_kw(env);
     if symbolp(v) {
         concat("{", xar_erl_adt_tag(v.to_string(), kw), "}")
+    } else if (!pairp(v)) {
+        "any()"
     } else {
         let vraw = head(v).to_string();
         let tag = xar_erl_adt_tag(vraw, kw);
@@ -267,7 +273,7 @@ pub fn xar_erl_data_var_type(v: Val, env: Val, stbl: Val, tpset: Val) -> Val {
 
 /// Render the field types of an ADT variant into Erlang Dialyzer type strings, defaulting untyped fields to `any()`.
 pub fn xar_erl_data_field_types(fields: Val, env: Val, stbl: Val, tpset: Val, acc: Val) -> Val {
-    if fields.is_none() {
+    if (!pairp(fields)) {
         reverse(acc)
     } else {
         let (_fsym, has_ty, ty) = xar_split_typed_item(head(fields));
@@ -277,7 +283,7 @@ pub fn xar_erl_data_field_types(fields: Val, env: Val, stbl: Val, tpset: Val, ac
 
 /// Render all variants of a `(data ...)` sum type into `{tag, ...}` Erlang tagged-tuple type expressions.
 pub fn xar_erl_data_variants_types(vs: Val, env: Val, stbl: Val, tpset: Val, acc: Val) -> Val {
-    if vs.is_none() {
+    if (!pairp(vs)) {
         reverse(acc)
     } else {
         xar_erl_data_variants_types(tail(vs), env, stbl, tpset, cons(xar_erl_data_var_type(head(vs), env, stbl, tpset), acc))

@@ -320,11 +320,14 @@
         (if (!= r 0) (store i64 (i64->ptr r) 4176 (- (load i64 (i64->ptr r) 4176) 1)))
         (ret (zext i64 (load i32 (i64->ptr (+ a (shl (and head 65535) 2))) 64)))))
 
-    ;; All raw fds publishable as ACR handles fit at once. A valid fd always has
-    ;; room, even when the kernel had posted more completions before cancel.
+    ;; Push one accepted raw fd into listener record a's 65,536-slot circular FIFO; if full,
+    ;; fail closed by closing fd immediately so the FIFO never wraps over an unread fd.
     (routine "rt_acr_upb_accept_push_locked" ((r i64) (a i64) (fd i64)) -> ()
       (attrs noguard)
-      (let ((tail i64 (load i64 (i64->ptr a) 48)))
+      (let ((head i64 (load i64 (i64->ptr a) 40))
+            (tail i64 (load i64 (i64->ptr a) 48)))
+        (if (>= (- tail head) 65536)
+          (progn (sys-void close fd) (ret)))
         (store i32 (i64->ptr (+ a (shl (and tail 65535) 2))) 64 (trunc i32 fd))
         (store i64 (i64->ptr a) 48 (+ tail 1))
         (if (!= r 0) (store i64 (i64->ptr r) 4176 (+ (load i64 (i64->ptr r) 4176) 1)))))
@@ -497,7 +500,7 @@
               (if (!= terminal 0) (store i64 (i64->ptr r) 4224 (+ (load i64 (i64->ptr r) 4224) 1)))
               (store i64 (i64->ptr r) 272 1)
               ;; Same representable fd range as the stock handle publisher.
-              (if (u>= res 65536) (sys-void close res)
+              (if (u>= res 1048576) (sys-void close res)
                 (set! wake (call "rt_acr_upb_accept_offer_locked" sb r a res wake)))))
           (if (and (!= terminal 0) (== (load-acq i64 (i64->ptr r) 216) 0))
             (if (or (>= res 0) (== res -11) (== res -103) (== res -4) (== res -125))
@@ -524,7 +527,7 @@
     (routine "rt_acr_upb_accept_kind" ((h i64)) -> (i64)
       (attrs noguard)
       (let ((tbl i64 (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0)))
-        (ret (if (== (load i64 (i64->ptr (+ tbl (shl (and h 4095) 6))) 24) 0) 1 0))))
+        (ret (if (== (load i64 (i64->ptr (+ tbl (shl (and h 1048575) 6))) 24) 0) 1 0))))
 
     ;; A fallback shard has a FIFO at +48, not an inline ring. Never read it as ring metadata.
     (routine "rt_acr_upb_accept_ring_locked" ((sb i64)) -> (i64)
@@ -545,7 +548,7 @@
       (if (or (== (load-acq i64 (i64->ptr (sym-addr "acr_reactor_inited")) 0) 0)
               (== (load-acq i64 (i64->ptr (sym-addr "acr_uring_accept_ok")) 0) 0)) (ret -1000))
       (let* ((tbl i64 (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0))
-             (slot i64 (+ tbl (shl (and h 4095) 6))))
+             (slot i64 (+ tbl (shl (and h 1048575) 6))))
         (while (== 1 1)
           (if (!= (load-acq i64 (i64->ptr slot) 32) 0) (ret -1000))
           (let* ((sb i64 (call "rt_acr_reactor_lock_route" fd 1))
@@ -626,7 +629,7 @@
                (r i64 (call "rt_acr_upb_accept_ring_locked" sb))
                (a i64 (if (== r 0) 0 (call "rt_acr_upb_accept_state" r lfd)))
                (wake i64 0))
-          (if (and (u< fd 65536) (== (call "rt_acr_tcp_fd_live_p" h) 1))
+          (if (and (u< fd 1048576) (== (call "rt_acr_tcp_fd_live_p" h) 1))
             (if (!= (call "rt_acr_upb_accept_saved" h fd) -1)
               (set! fd -1)
               (progn
@@ -645,7 +648,7 @@
     (routine "rt_acr_upb_accept_saved" ((h i64) (fd i64)) -> (i64)
       (attrs noguard)
       (let* ((tbl i64 (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0))
-             (ep i64 (+ tbl (shl (and h 4095) 6))) (out i64 -1))
+             (ep i64 (+ tbl (shl (and h 1048575) 6))) (out i64 -1))
         (if (== (load-acq i64 (i64->ptr ep) 32) 0) (ret -1))
         (let ((lk i64 (call "rt_acr_tcp_fd_lock_ptr" h)))
           (call-void "rt_spin_lock" lk)
@@ -1278,7 +1281,7 @@
     (routine "rt_acr_upb_stream_p" ((th i64)) -> (i64)
       (attrs noguard)
       (let ((tbl i64 (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0)))
-        (ret (if (and (!= tbl 0) (== (load i64 (i64->ptr (+ tbl (shl (and th 4095) 6))) 24) 1)) 1 0))))
+        (ret (if (and (!= tbl 0) (== (load i64 (i64->ptr (+ tbl (shl (and th 1048575) 6))) 24) 1)) 1 0))))
 
     ;; Fill the common waiter fields (+168 is a reader's detach flag, 0 here). A positive timeout enters
     ;; the heap as a relative deadline that the shard's next clock-reading poll fixes, so the op path
@@ -1376,9 +1379,9 @@
     ;; Turn a completion read result rc of handle th (fd reference held) into rt_acr_upb_read's value.
     (routine "rt_acr_upb_read_result" ((th i64) (rc0 i64) (stg i64)) -> (val)
       (let ((rc i64 rc0)
-            (tslot i64 (+ (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0) (shl (and th 4095) 6))))
+            (tslot i64 (+ (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0) (shl (and th 1048575) 6))))
         ;; Local shutdown can look like peer EOF. Check CLOSING while the slot is still borrowed.
-        (if (and (== rc -2000) (!= (and (load-acq i64 (i64->ptr tslot) 8) 131072) 0)) (set! rc -1))
+        (if (and (== rc -2000) (!= (and (load-acq i64 (i64->ptr tslot) 8) 2097152) 0)) (set! rc -1))
         (call-void "rt_acr_tcp_fd_put" th)
         (if (== rc -2000) (ret (data "acr_d_reactor_empty")))
         (if (<= rc 0) (ret (nil)))
@@ -1393,7 +1396,7 @@
         (let ((sbl i64 (call "rt_acr_upb_begin" fd)))
           (if (!= sbl 0)
             (let ((w i64 (ptr->i64 (alloca 208)))
-                  (tslot i64 (+ (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0) (shl (and th 4095) 6))))
+                  (tslot i64 (+ (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0) (shl (and th 1048575) 6))))
               ;; A drain token is only valid for readiness-path reads; this read bypasses the epoch.
               (store i64 (i64->ptr tslot) 16 0)
               (set! rc (call "rt_acr_upb_ring_read" sbl w fd th stg limit tmo_ms))
@@ -1435,12 +1438,15 @@
     ;; lock, buffer ring still registered).
     (routine "rt_acr_upb_spill_all_locked" ((r i64)) -> ()
       (attrs noguard)
-      (let ((tbl i64 (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0)) (i i64 0))
+      (let* ((tbl i64 (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0))
+             (hi0 i64 (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_hi")) 0))
+             (hi i64 (if (u> hi0 1048576) 1048576 hi0))
+             (i i64 0))
         (if (or (== tbl 0) (== (load i64 (i64->ptr r) 4064) 0)) (ret))
-        (while (< i 4096)
+        (while (< i hi)
           (let* ((ep i64 (+ tbl (shl i 6)))
-                 (fd i64 (- (and (load-acq i64 (i64->ptr ep) 8) 131071) 1)))
-            (if (>= fd 0)
+                 (fd i64 (- (and (load-acq i64 (i64->ptr ep) 8) 2097151) 1)))
+            (if (and (>= fd 0) (u< fd 65536))
               (let ((e i64 (call "rt_acr_upb_ent" r fd)))
                 (if (or (!= (load i32 (i64->ptr e) 8) (trunc i32 0)) (!= (load i64 (i64->ptr e) 24) 0))
                   (call-void "rt_acr_upb_spill_put_locked" r e i fd)))))
@@ -1461,7 +1467,7 @@
           (set! n (+ n (zext i64 (load i32 (i64->ptr (+ meta (shl (- bid 1) 3))) 4))))
           (set! bid (zext i64 (load i32 (i64->ptr (+ meta (shl (- bid 1) 3))) 0))))
         (call-void "rt_spin_lock" lk)
-        (if (or (!= (and (load i64 (i64->ptr ep) 8) 131071) (+ fd 1))
+        (if (or (!= (and (load i64 (i64->ptr ep) 8) 2097151) (+ fd 1))
                 (!= (load i64 (i64->ptr ep) 24) 1))
           (progn (call-void "rt_spin_unlock" lk) (ret)))
         (let* ((old i64 (load i64 (i64->ptr ep) 32))
@@ -1487,7 +1493,7 @@
     ;; the spilled -errno once the bytes are gone, -5 for a lost spill, or 0 when nothing is spilled.
     (routine "rt_acr_upb_spill_take" ((th i64) (dst i64) (max i64)) -> (i64)
       (attrs noguard)
-      (let ((ep i64 (+ (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0) (shl (and th 4095) 6))))
+      (let ((ep i64 (+ (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0) (shl (and th 1048575) 6))))
         (if (== (load-acq i64 (i64->ptr ep) 32) 0) (ret 0))
         (let ((lk i64 (call "rt_acr_tcp_fd_lock_ptr" th)) (rc i64 0) (dead i64 0))
           (call-void "rt_spin_lock" lk)
@@ -1573,7 +1579,7 @@
       (let ((w i64 (ptr->i64 (alloca 208)))
             (stg i64 (ptr->i64 (alloca 4096)))
             (act i64 (call "rt_acr_current_actor"))
-            (ep i64 (+ (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0) (shl (and sh 4095) 6)))
+            (ep i64 (+ (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0) (shl (and sh 1048575) 6)))
             (tot i64 0))
         (while (or (< cnt 0) (< tot cnt))
           (if (== (call "rt_acr_xfer_live" act (load i64 (i64->ptr stp) 8)) 0) (ret tot 2))
@@ -1813,7 +1819,7 @@
       (let* ((slen i64 (load i64 (i64->ptr (- (val->i64 data) 2)) 8))
              (big i64 (if (> (- slen off0) 4096) 1 0))
              (sbuf i64 (ptr->i64 (alloca 4096)))
-             (tslot i64 (+ (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0) (shl (and th 4095) 6)))
+             (tslot i64 (+ (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0) (shl (and th 1048575) 6)))
              (stg i64 (if (!= big 0) (call "rt_acr_upb_stg_get") sbuf)))
         (if (== stg 0) (tailcall "rt_acr_upb_write_sync" th fd data off0 tmo_ms))
         (let ((chunk i64 (if (> (- slen off0) (if (!= big 0) 65536 4096)) (if (!= big 0) 65536 4096) (- slen off0))))
@@ -1849,9 +1855,9 @@
     (routine "rt_acr_upb_write" ((th i64) (fd i64) (data val) (tmo_ms i64)) -> (val)
       (let* ((on i64 (load-acq i64 (i64->ptr (sym-addr "acr_uring_pbuf_on")) 0))
              (slen i64 (load i64 (i64->ptr (- (val->i64 data) 2)) 8))
-             (tslot i64 (+ (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0) (shl (and th 4095) 6))))
-        ;; Bulk writes above 1 MiB keep the existing direct sendto/readiness path.
-        (if (or (== on 0) (== tmo_ms 0) (== slen 0) (> slen 1048576) (!= (load i64 (i64->ptr tslot) 24) 1))
+             (tslot i64 (+ (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0) (shl (and th 1048575) 6))))
+        ;; Bulk writes above 1 MiB and fds >= 65536 keep the existing direct sendto/readiness path.
+        (if (or (== on 0) (== tmo_ms 0) (== slen 0) (> slen 1048576) (u>= fd 65536) (!= (load i64 (i64->ptr tslot) 24) 1))
           (ret (fix-word -8)))
         (if (and (>= slen 16384) (!= (and (load-acq i64 (i64->ptr (sym-addr "acr_uring_p3_ok")) 0) 4) 0))
           (tailcall "rt_acr_zc_write" th fd data tmo_ms))
@@ -1942,7 +1948,7 @@
       (let ((total i64 (load i64 (i64->ptr (- (val->i64 data) 2)) 8))
             (off i64 0) (deadline i64 -1) (dl i64 0) (result i64 -1)
             (w i64 (ptr->i64 (alloca 208)))
-            (tslot i64 (+ (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0) (shl (and th 4095) 6))))
+            (tslot i64 (+ (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0) (shl (and th 1048575) 6))))
         (xadd i64 (i64->ptr tslot) 40 1)
         (while (< off total)
           (if (> tmo 0)
@@ -2301,7 +2307,7 @@
     ;; Seal the backend switch under the old home lock before waking its readers.
     (routine "rt_acr_udp_peer_fallback" ((sb i64) (r i64) (fd i64) (th i64)) -> ()
       (attrs noguard)
-      (let ((ep i64 (+ (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0) (shl (and th 4095) 6))))
+      (let ((ep i64 (+ (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0) (shl (and th 1048575) 6))))
         (store-rel i64 (i64->ptr ep) 16 1)
         (call "rt_acr_udp_forget" sb r fd)))
     ))

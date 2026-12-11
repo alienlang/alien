@@ -1219,9 +1219,23 @@ func xaAcrUpbAcceptTableRoutines() any {
 				alSym("let"),
 				[]any{
 					[]any{
+						alSym("head"),
+						alSym("i64"),
+						[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("a")}, 40},
+					},
+					[]any{
 						alSym("tail"),
 						alSym("i64"),
 						[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("a")}, 48},
+					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym(">="), []any{alSym("-"), alSym("tail"), alSym("head")}, 65536},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("sys-void"), alSym("close"), alSym("fd")},
+						[]any{alSym("ret")},
 					},
 				},
 				[]any{
@@ -2129,7 +2143,7 @@ func xaAcrUpbAcceptCqeRoutines() any {
 							[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("r")}, 272, 1},
 							[]any{
 								alSym("if"),
-								[]any{alSym("u>="), alSym("res"), 65536},
+								[]any{alSym("u>="), alSym("res"), 1048576},
 								[]any{alSym("sys-void"), alSym("close"), alSym("res")},
 								[]any{
 									alSym("set!"),
@@ -2303,7 +2317,11 @@ func xaAcrUpbAcceptActorRoutines() any {
 								alSym("i64"),
 								[]any{
 									alSym("i64->ptr"),
-									[]any{alSym("+"), alSym("tbl"), []any{alSym("shl"), []any{alSym("and"), alSym("h"), 4095}, 6}},
+									[]any{
+										alSym("+"),
+										alSym("tbl"),
+										[]any{alSym("shl"), []any{alSym("and"), alSym("h"), 1048575}, 6},
+									},
 								},
 								24,
 							},
@@ -2458,7 +2476,11 @@ func xaAcrUpbAcceptActorRoutines() any {
 					[]any{
 						alSym("slot"),
 						alSym("i64"),
-						[]any{alSym("+"), alSym("tbl"), []any{alSym("shl"), []any{alSym("and"), alSym("h"), 4095}, 6}},
+						[]any{
+							alSym("+"),
+							alSym("tbl"),
+							[]any{alSym("shl"), []any{alSym("and"), alSym("h"), 1048575}, 6},
+						},
 					},
 				},
 				[]any{
@@ -2906,7 +2928,7 @@ func xaAcrUpbAcceptActorRoutines() any {
 						alSym("if"),
 						[]any{
 							alSym("and"),
-							[]any{alSym("u<"), alSym("fd"), 65536},
+							[]any{alSym("u<"), alSym("fd"), 1048576},
 							[]any{alSym("=="), []any{alSym("call"), "rt_acr_tcp_fd_live_p", alSym("h")}, 1},
 						},
 						[]any{
@@ -2992,7 +3014,11 @@ func xaAcrUpbAcceptActorRoutines() any {
 					[]any{
 						alSym("ep"),
 						alSym("i64"),
-						[]any{alSym("+"), alSym("tbl"), []any{alSym("shl"), []any{alSym("and"), alSym("h"), 4095}, 6}},
+						[]any{
+							alSym("+"),
+							alSym("tbl"),
+							[]any{alSym("shl"), []any{alSym("and"), alSym("h"), 1048575}, 6},
+						},
 					},
 					[]any{alSym("out"), alSym("i64"), -1},
 				},
@@ -5553,7 +5579,11 @@ func xaAcrUpbOpRoutines() any {
 									alSym("i64"),
 									[]any{
 										alSym("i64->ptr"),
-										[]any{alSym("+"), alSym("tbl"), []any{alSym("shl"), []any{alSym("and"), alSym("th"), 4095}, 6}},
+										[]any{
+											alSym("+"),
+											alSym("tbl"),
+											[]any{alSym("shl"), []any{alSym("and"), alSym("th"), 1048575}, 6},
+										},
 									},
 									24,
 								},
@@ -6008,7 +6038,7 @@ func xaAcrUpbReadRoutines() any {
 								[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_tcp_fd_tbl"}},
 								0,
 							},
-							[]any{alSym("shl"), []any{alSym("and"), alSym("th"), 4095}, 6},
+							[]any{alSym("shl"), []any{alSym("and"), alSym("th"), 1048575}, 6},
 						},
 					},
 				},
@@ -6022,7 +6052,7 @@ func xaAcrUpbReadRoutines() any {
 							[]any{
 								alSym("and"),
 								[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("tslot")}, 8},
-								131072,
+								2097152,
 							},
 							0,
 						},
@@ -6096,7 +6126,7 @@ func xaAcrUpbReadRoutines() any {
 											[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_tcp_fd_tbl"}},
 											0,
 										},
-										[]any{alSym("shl"), []any{alSym("and"), alSym("th"), 4095}, 6},
+										[]any{alSym("shl"), []any{alSym("and"), alSym("th"), 1048575}, 6},
 									},
 								},
 							},
@@ -6290,7 +6320,7 @@ func xaAcrUpbSpillRoutines() any {
 			nil,
 			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{
-				alSym("let"),
+				alSym("let*"),
 				[]any{
 					[]any{
 						alSym("tbl"),
@@ -6301,6 +6331,21 @@ func xaAcrUpbSpillRoutines() any {
 							[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_tcp_fd_tbl"}},
 							0,
 						},
+					},
+					[]any{
+						alSym("hi0"),
+						alSym("i64"),
+						[]any{
+							alSym("load-acq"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_tcp_fd_hi"}},
+							0,
+						},
+					},
+					[]any{
+						alSym("hi"),
+						alSym("i64"),
+						[]any{alSym("if"), []any{alSym("u>"), alSym("hi0"), 1048576}, 1048576, alSym("hi0")},
 					},
 					[]any{alSym("i"), alSym("i64"), 0},
 				},
@@ -6319,7 +6364,7 @@ func xaAcrUpbSpillRoutines() any {
 				},
 				[]any{
 					alSym("while"),
-					[]any{alSym("<"), alSym("i"), 4096},
+					[]any{alSym("<"), alSym("i"), alSym("hi")},
 					[]any{
 						alSym("let*"),
 						[]any{
@@ -6336,7 +6381,7 @@ func xaAcrUpbSpillRoutines() any {
 									[]any{
 										alSym("and"),
 										[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ep")}, 8},
-										131071,
+										2097151,
 									},
 									1,
 								},
@@ -6344,7 +6389,7 @@ func xaAcrUpbSpillRoutines() any {
 						},
 						[]any{
 							alSym("if"),
-							[]any{alSym(">="), alSym("fd"), 0},
+							[]any{alSym("and"), []any{alSym(">="), alSym("fd"), 0}, []any{alSym("u<"), alSym("fd"), 65536}},
 							[]any{
 								alSym("let"),
 								[]any{[]any{alSym("e"), alSym("i64"), []any{alSym("call"), "rt_acr_upb_ent", alSym("r"), alSym("fd")}}},
@@ -6494,7 +6539,7 @@ func xaAcrUpbSpillRoutines() any {
 							[]any{
 								alSym("and"),
 								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ep")}, 8},
-								131071,
+								2097151,
 							},
 							[]any{alSym("+"), alSym("fd"), 1},
 						},
@@ -6656,7 +6701,7 @@ func xaAcrUpbSpillRoutines() any {
 								[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_tcp_fd_tbl"}},
 								0,
 							},
-							[]any{alSym("shl"), []any{alSym("and"), alSym("th"), 4095}, 6},
+							[]any{alSym("shl"), []any{alSym("and"), alSym("th"), 1048575}, 6},
 						},
 					},
 				},
@@ -7025,7 +7070,7 @@ func xaAcrUpbSpliceRoutines() any {
 								[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_tcp_fd_tbl"}},
 								0,
 							},
-							[]any{alSym("shl"), []any{alSym("and"), alSym("sh"), 4095}, 6},
+							[]any{alSym("shl"), []any{alSym("and"), alSym("sh"), 1048575}, 6},
 						},
 					},
 					[]any{alSym("tot"), alSym("i64"), 0},
@@ -8081,7 +8126,7 @@ func xaAcrUpbSendRoutines() any {
 								[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_tcp_fd_tbl"}},
 								0,
 							},
-							[]any{alSym("shl"), []any{alSym("and"), alSym("th"), 4095}, 6},
+							[]any{alSym("shl"), []any{alSym("and"), alSym("th"), 1048575}, 6},
 						},
 					},
 					[]any{
@@ -8327,7 +8372,7 @@ func xaAcrUpbSendRoutines() any {
 								[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_tcp_fd_tbl"}},
 								0,
 							},
-							[]any{alSym("shl"), []any{alSym("and"), alSym("th"), 4095}, 6},
+							[]any{alSym("shl"), []any{alSym("and"), alSym("th"), 1048575}, 6},
 						},
 					},
 				},
@@ -8339,6 +8384,7 @@ func xaAcrUpbSendRoutines() any {
 						[]any{alSym("=="), alSym("tmo_ms"), 0},
 						[]any{alSym("=="), alSym("slen"), 0},
 						[]any{alSym(">"), alSym("slen"), 1048576},
+						[]any{alSym("u>="), alSym("fd"), 65536},
 						[]any{
 							alSym("!="),
 							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("tslot")}, 24},
@@ -8804,7 +8850,7 @@ func xaAcrUpbZcWriteRoutines() any {
 								[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_tcp_fd_tbl"}},
 								0,
 							},
-							[]any{alSym("shl"), []any{alSym("and"), alSym("th"), 4095}, 6},
+							[]any{alSym("shl"), []any{alSym("and"), alSym("th"), 1048575}, 6},
 						},
 					},
 				},
@@ -10506,7 +10552,7 @@ func xaAcrUpbUdpSpillRoutines() any {
 								[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_tcp_fd_tbl"}},
 								0,
 							},
-							[]any{alSym("shl"), []any{alSym("and"), alSym("th"), 4095}, 6},
+							[]any{alSym("shl"), []any{alSym("and"), alSym("th"), 1048575}, 6},
 						},
 					},
 				},

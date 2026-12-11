@@ -2390,6 +2390,11 @@ function xaAirM4bTrampShaniOnlyIr(acc) {
     leaRip(8n, "m4b_shani_shuf"),
     movdquXm(8n, 8n, 0n),
     leaRip(8n, "m4b_shani_k32"),
+    movdquXm(11n, 8n, 0n),
+    movdquXm(12n, 8n, 16n),
+    movdquXm(13n, 8n, 32n),
+    movdquXm(14n, 8n, 48n),
+    align16(),
     label(".Lm4b_shani_blk_lp"),
     xaRtActEmitShani64roundsOnto,
     addRi(6n, 64n),
@@ -2414,6 +2419,10 @@ function xaAirM4bTrampShaniOnlyIr(acc) {
     pxorXx(8n, 8n),
     pxorXx(9n, 9n),
     pxorXx(10n, 10n),
+    pxorXx(11n, 11n),
+    pxorXx(12n, 12n),
+    pxorXx(13n, 13n),
+    pxorXx(14n, 14n),
     label(".Lm4b_shani_ret"),
     ret()
   );

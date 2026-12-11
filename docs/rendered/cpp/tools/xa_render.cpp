@@ -522,48 +522,62 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     return xar_err(al_cat("input file not found: ", in_path));
   } else {
     const auto t0 = al_sys_time_ns();
-    const auto src = al_read_file(in_path);
-    const auto pres = xar_parse_lisp(src);
-    if (al_is_null(al_head(pres))) {
-      return xar_err(al_cat("parse error in ", in_path, ": ", al_tail(pres)));
+    const auto rd = al_try([=]() -> AlVal {
+      return al_read_file(in_path);
+    });
+    if (!(al_is_vec(rd) && al_eq(al_at_c<0>(rd), al_sym("ok")))) {
+      return xar_err(al_cat("cannot read input file: ", in_path));
     } else {
-      const auto lang = al_map_get_or(opts, "lang", "py");
-      const auto out_path = al_get(opts, "out");
-      const auto want_ann = al_get(opts, "annotate");
-      const auto want_stats = al_get(opts, "stats");
-      const auto tr = al_try([=]() -> AlVal {
-        const auto [out, df, st, ef, lines] = [&]() -> std::tuple<AlVal, AlVal, AlVal, AlVal, AlVal> {
-          if (al_equal(lang, "compact")) {
-            return xar_render_compact_src(src, al_tail(pres), opts);
-          } else {
-            return xar_render_program_src(src, al_tail(pres), lang, want_ann);
-          }
-        }();
-        return std::vector<AlVal>{out, df, st, ef, lines};
-      });
-      if (!(al_is_vec(tr) && al_eq(al_at_c<0>(tr), al_sym("ok")))) {
-        return xar_err(al_cat("render error in ", in_path, ": ", al_str(al_if(al_is_vec(tr), [&]() { return al_at_c<1>(tr); }, [&]() { return tr; }))));
+      const auto src = al_at_c<1>(rd);
+      const auto pres = xar_parse_lisp(src);
+      if (al_is_null(al_head(pres))) {
+        return xar_err(al_cat("parse error in ", in_path, ": ", al_tail(pres)));
       } else {
-        const auto res = al_at_c<1>(tr);
-        const auto out = al_at_c<0>(res);
-        const auto df = al_at_c<1>(res);
-        const auto st = al_at_c<2>(res);
-        const auto ef = al_at_c<3>(res);
-        const auto lines = al_at_c<4>(res);
-        const auto ms = xar_ms_since(t0);
-        const auto st_line = xar_format_stats(lang, df, st, ef, lines, ms);
-        if (!al_is_null(out_path)) {
-          (void)(al_write_file(out_path, out));
-          if (al_truthy(want_stats)) {
-            (void)(al_print(st_line));
-          }
+        const auto lang = al_map_get_or(opts, "lang", "py");
+        const auto out_path = al_get(opts, "out");
+        const auto want_ann = al_get(opts, "annotate");
+        const auto want_stats = al_get(opts, "stats");
+        const auto tr = al_try([=]() -> AlVal {
+          const auto [out, df, st, ef, lines] = [&]() -> std::tuple<AlVal, AlVal, AlVal, AlVal, AlVal> {
+            if (al_equal(lang, "compact")) {
+              return xar_render_compact_src(src, al_tail(pres), opts);
+            } else {
+              return xar_render_program_src(src, al_tail(pres), lang, want_ann);
+            }
+          }();
+          return std::vector<AlVal>{out, df, st, ef, lines};
+        });
+        if (!(al_is_vec(tr) && al_eq(al_at_c<0>(tr), al_sym("ok")))) {
+          return xar_err(al_cat("render error in ", in_path, ": ", al_str(al_if(al_is_vec(tr), [&]() { return al_at_c<1>(tr); }, [&]() { return tr; }))));
         } else {
-          (void)(xar_write_stdout(out));
-          if (al_truthy(want_stats)) {
-            (void)(xar_write_stderr(al_cat(st_line, "\n")));
+          const auto res = al_at_c<1>(tr);
+          const auto out = al_at_c<0>(res);
+          const auto df = al_at_c<1>(res);
+          const auto st = al_at_c<2>(res);
+          const auto ef = al_at_c<3>(res);
+          const auto lines = al_at_c<4>(res);
+          const auto ms = xar_ms_since(t0);
+          const auto st_line = xar_format_stats(lang, df, st, ef, lines, ms);
+          if (!al_is_null(out_path)) {
+            const auto wr = al_try([=]() -> AlVal {
+              return al_write_file(out_path, out);
+            });
+            if (!(al_is_vec(wr) && al_eq(al_at_c<0>(wr), al_sym("ok")))) {
+              return xar_err(al_cat("cannot write output file: ", out_path));
+            } else {
+              if (al_truthy(want_stats)) {
+                (void)(al_print(st_line));
+              }
+              return int64_t{0};
+            }
+          } else {
+            (void)(xar_write_stdout(out));
+            if (al_truthy(want_stats)) {
+              (void)(xar_write_stderr(al_cat(st_line, "\n")));
+            }
+            return int64_t{0};
           }
         }
-        return int64_t{0};
       }
     }
   }

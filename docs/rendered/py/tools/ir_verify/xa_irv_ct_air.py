@@ -1656,10 +1656,24 @@ def xct_rt_sslot_tls13(c: XaiCfgMap, opn: bool, name: str, args: list[Any], site
     sids = xct_base_ids(str_a)
     ms, _mfx = xct_rg_read_meta(c2, sids)
     c3 = (xct_viol(c2, (where + ": secret length passed to " + name)) if al_truthy(ms) else c2)
-    c4 = xct_rg_put(c3, site, None, True, None, "str")
+    bsite = (site + "_b")
+    c4 = (
+        (
+            lambda cb:
+                (
+                    lambda cp:
+                        (
+                            lambda fm:
+                                xct_fld_init(cp, site, fm)
+                        )(map_put(map_put({}, 8, xct_mk(True, 0, 0, None, True, None, None)), 16, xct_with_rs(xct_ptr_av(bsite, "str"), map_put({}, bsite, True), None)))
+                )(xct_rg_put(cb, site, None, True, None, "obj"))
+        )(xct_rg_put(c3, bsite, True, True, None, "str"))
+        if al_truthy(opn)
+        else xct_rg_put(c3, site, None, True, None, "str")
+    )
     rs = map_put({}, site, True)
     ret = (
-        xct_with_po(xct_mk(None, 0, 0, None, None, rs, None), 2)
+        xct_with_po(xct_mk(None, 0, 0, None, None, rs, None), 1)
         if al_truthy(opn)
         else xct_with_rs(xct_ptr_av(site, "str"), rs, None)
     )

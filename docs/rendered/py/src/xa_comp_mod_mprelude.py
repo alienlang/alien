@@ -2651,7 +2651,7 @@ def xa_air_opt_hl_fns_opts(fns0, data_kinds0, mod_data, min_n: int, min_w: int):
                 )(xa_air_opt_par_mk_tasks(buckets, cons(data_kinds, kd_ctx), None))
         )(xa_air_opt_par_lpt_buckets(nth(0, tg), xa_air_choose_nchunks(n, None)))
     )
-    return xa_air_ptw_post_fns(xa_air_ptw_mod_pass_safe(pre, mod_data), None)
+    return xa_air_ptw_post_fns_data(xa_air_ptw_mod_pass_safe(pre, mod_data), mod_data)
 
 # Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using LPT `pmap-vec` for >= 24 functions and >= 200 inst weight;
 # the module-wide W13-C certifier and closed-world `mod-local` seed scan run first, before any split.

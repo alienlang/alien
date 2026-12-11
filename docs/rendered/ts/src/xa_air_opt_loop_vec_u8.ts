@@ -4752,7 +4752,7 @@ function xaAirOptHDkExtra(next: unknown, acc: unknown, name: unknown, kind: unkn
   }
 }
 
-/** Indexes static data kinds for cloning and retains boxed literal payloads and exact `+0.0` labels. */
+/** Indexes static data kinds for cloning, boxed literal payloads, `+0.0` labels, and symbol escapes (`'data-esc`). */
 export function xaAirOptHInlineBuildDataKinds(dataList: unknown, acc: unknown): unknown {
   if ((dataList === null)) {
     return acc;
@@ -4761,8 +4761,13 @@ export function xaAirOptHInlineBuildDataKinds(dataList: unknown, acc: unknown): 
     const name = al_str(nth(0n, d));
     const kind = al_str(nth(1n, d));
     const payload = nth(2n, d);
-    const next = mapPut(acc, name, kind);
-    return xaAirOptHInlineBuildDataKinds(tail(dataList), xaAirOptHDkExtra(next, acc, name, kind, payload));
+    const acc0 = (
+      ((acc.get(sym("data-esc")) ?? null) === null)
+        ? mapPut(acc, sym("data-esc"), xaAirIpa2ScanData(dataList, new Map()))
+        : acc
+    );
+    const next = mapPut(acc0, name, kind);
+    return xaAirOptHInlineBuildDataKinds(tail(dataList), xaAirOptHDkExtra(next, acc0, name, kind, payload));
   }
 }
 

@@ -1743,7 +1743,7 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
       xar_l_render_type_list,
       tys(kw, env, stbl, tpset, acc),
       [&]() -> AlVal {
-        if (al_is_null(tys)) {
+        if (!al_is_pair(tys)) {
           return al_reverse(acc);
         } else {
           return xar_l_render_type_list(
@@ -2050,9 +2050,9 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
       xar_l_body_values_arity,
       body(),
       [&]() -> AlVal {
-        if (al_is_null(body)) {
+        if (!al_is_pair(body)) {
           return int64_t{0};
-        } else if (al_is_null(al_tail(body))) {
+        } else if (!al_is_pair(al_tail(body))) {
           return xar_l_expr_values_arity(al_head(body));
         } else {
           return xar_l_body_values_arity(al_tail(body));
@@ -2972,7 +2972,26 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
       al_equal(hn, "match") ||
       al_equal(hn, "recv-match") ||
       al_equal(hn, "setq") ||
-      al_equal(hn, "while"))(xar_go_render_iife(expr, env, stbl)),
+      al_equal(hn, "while"))([&]() -> AlVal {
+      if (al_equal(hn, "setq") &&
+        (!((xar_proper_list_len(args) == int64_t{2}) && al_is_sym(al_head(args))))) {
+        return "nil";
+      } else if (al_truthy(xar_str_eq2(hn, "mv-let", "bind")) &&
+        (!(al_is_pair(args) && al_is_pair(al_tail(args))))) {
+        return "nil";
+      } else if ((al_equal(hn, "let") ||
+          al_equal(hn, "par-let") ||
+          al_equal(hn, "let*") ||
+          al_equal(hn, "case") ||
+          al_equal(hn, "match") ||
+          al_equal(hn, "recv-match") ||
+          al_equal(hn, "while")) &&
+        (!al_is_pair(args))) {
+        return "nil";
+      } else {
+        return xar_go_render_iife(expr, env, stbl);
+      }
+    }()),
     (xar_adt_ctor_head_p(hn, env, stbl))(xar_go_render_adt_lit(hn, args, env, stbl)),
     (xar_t21a_call_p(hn, env, stbl))(xar_t21a_go_call(hn, args, env, stbl)),
     t(xar_go_render_user_call(hn, args, env, stbl))

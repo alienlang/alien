@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 227 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 229 fns, 0 structs | 2 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3086,6 +3086,75 @@ pub fn xae_t18b_infer_ty(e: Val, env: Val, tpset: Val, ctx: Val) -> Val {
     }
 }
 
+/// Infers the shared raw surface type of an exhaustive `cond` under `xae-t18b-infer-ty`.
+// local
+fn xae_t18b_infer_cond(cls: Val, env: Val, tpset: Val, ctx: Val, first: Val) -> Val {
+    if (!pairp(cls)) {
+        None
+    } else {
+        let cl = head(cls);
+        let rem = tail(cls);
+        if (!(pairp(cl) && al_truthy(&(xae_proper_list_p(cl))) && pairp(tail(cl)))) {
+            None
+        } else {
+            let ty = xae_t18b_infer_seq(tail(cl), env, tpset, ctx);
+            if ty.is_none() {
+                None
+            } else if ((!first.is_none()) &&
+                (!(string_downcase(xae_format_sexp(ty)) == string_downcase(xae_format_sexp(first))))) {
+                None
+            } else if rem.is_none() {
+                if (symbolp(head(cl)) &&
+                    (!head(cl).is_none()) &&
+                    al_truthy(&({
+                        let s = string_downcase(head(cl).to_string());
+                        (((s == "t") || (s == "else")) && (!env.contains_key(s)))
+                    }))) {
+                    ty
+                } else {
+                    None
+                }
+            } else {
+                xae_t18b_infer_cond(rem, env, tpset, ctx, (if first.is_none() { ty } else { first }))
+            }
+        }
+    }
+}
+
+/// Infers the shared raw surface type of a `match` under `xae-t18b-infer-ty`.
+// local
+fn xae_t18b_infer_match(cls: Val, env: Val, tpset: Val, ctx: Val, first: Val) -> Val {
+    if (!pairp(cls)) {
+        first
+    } else {
+        let cl = head(cls);
+        if (!(pairp(cl) && al_truthy(&(xae_proper_list_p(cl))) && pairp(tail(cl)))) {
+            None
+        } else {
+            let env2 = xae_t18b_shadow_pat(head(cl), env);
+            let rest = tail(cl);
+            let body = if (pairp(rest) &&
+                    symbolp(head(rest)) &&
+                    (!head(rest).is_none()) &&
+                    (string_downcase(head(rest).to_string()) == ":when") &&
+                    pairp(tail(rest))) {
+                tail(tail(rest))
+            } else {
+                rest
+            };
+            let ty = xae_t18b_infer_seq(body, env2, tpset, ctx);
+            if ty.is_none() {
+                None
+            } else if ((!first.is_none()) &&
+                (!(string_downcase(xae_format_sexp(ty)) == string_downcase(xae_format_sexp(first))))) {
+                None
+            } else {
+                xae_t18b_infer_match(tail(cls), env, tpset, ctx, (if first.is_none() { ty } else { first }))
+            }
+        }
+    }
+}
+
 /// Infers the raw surface type of a call or special form for `pack-dyn` and `:where` auditing.
 // local
 fn xae_t18b_infer_call(h: String, args: Val, env: Val, tpset: Val, ctx: Val) -> Val {
@@ -3130,6 +3199,10 @@ fn xae_t18b_infer_call(h: String, args: Val, env: Val, tpset: Val, ctx: Val) -> 
         } else {
             None
         }
+    } else if (h == "cond") {
+        xae_t18b_infer_cond(args, env, tpset, ctx, None)
+    } else if ((h == "match") && pairp(args) && pairp(tail(args))) {
+        xae_t18b_infer_match(tail(args), env, tpset, ctx, None)
     } else if ((h == "car") ||
         (h == "first") ||
         (h == "list-head-or") ||

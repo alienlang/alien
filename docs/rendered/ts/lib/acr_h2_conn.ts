@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 91 fns, 16 structs | 28 effectful]
+// [Alien pure view (ts) | 92 fns, 16 structs | 28 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -62,6 +62,8 @@ const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 
 import * as net from "./acr_net";
 
 import * as acr_h2_hpack from "./acr_h2_hpack";
+
+import * as h1x from "./http1_lex";
 
 export namespace acr_h2_conn {
   // export: h2pendingdata, make-h2pendingdata, h2pendingdata-sid, h2pendingdata-data, h2pendingdata-off, h2pendingdata-end-stream, h2writercmd, h2wsendraw, h2wsendctl, h2wopenstream, h2wsendreq, h2wsendresp, h2wwindowupdate, h2wpeersettings, h2wcancelstream, h2wcancelandreset, h2wresetifopen, h2wgoaway, h2wgoawayandclose, h2wstop, h2srvstream, make-h2srvstream, h2srvstream-method, h2srvstream-path, h2srvstream-scheme, h2srvstream-authority, h2srvstream-headers, h2srvstream-body-chunks, h2srvstream-recv-bytes, h2srvstream-clen, h2srvstream-recv-win, h2srvstream-recv-consumed, h2srvcoordmsg, h2srvinframe, h2srvinerr, h2srvineof, h2srvwriterev, h2srvwriterevs, h2srvctlack, h2srvworkerdone, h2srvworkeridleexit, h2srvstopconn, h2readermsg, h2rdcredit, h2rdstop, h2srvstate, make-h2srvstate, h2srvstate-writer, h2srvstate-hpack, h2srvstate-streams, h2srvstate-active, h2srvstate-cont-sid, h2srvstate-cont-chunks, h2srvstate-cont-es, h2srvstate-conn-win, h2srvstate-conn-consumed, h2srvstate-last-sid, h2srvstate-got-settings, h2srvstate-max-body, h2srvstate-max-streams, h2srvstate-buffered, h2srvstate-buf-max, h2srvstate-ctl-pending, h2srvstate-with-hpack, h2srvstate-with-streams, h2srvstate-with-active, h2srvstate-with-cont-sid, h2srvstate-with-cont-chunks, h2srvstate-with-cont-es, h2srvstate-with-conn-win, h2srvstate-with-conn-consumed, h2srvstate-with-last-sid, h2srvstate-with-buffered, h2srvstate-with-ctl-pending, h2srvstate-workers, h2srvstate-idle, h2srvstate-wsid, h2workermsg, h2wkrun, h2wkpooled, h2wkstop, h2srvmgrmsg, h2mgraccept, h2mgraccepterdone, h2mgrconndone, h2mgrstop, h2mgrstopped, h2acceptmsg, h2acceptstop, h2exactres, h2exactok, h2exacteof, h2parsedheaders, h2parsedheaders-err, h2parsedheaders-method, h2parsedheaders-path, h2parsedheaders-scheme, h2parsedheaders-authority, h2parsedheaders-status, h2parsedheaders-headers, h2parsedheaders-clen, readframeres, make-readframeres, readframeres-tag, readframeres-frame, readframeres-err-code, readframeres-err-detail, readframeres-rest, reader-refill, parse-header-block, map-to-header-pairs, drop-pending-stream, adjust-stream-wins, stream-wins-overflow-p, writer-ack, writer-ack-close, reader-await-credit, header-block-too-big, active-set, active-clear, srv-idle-p, srv-wake-reader, srv-goaway, srv-drop-stream, srv-send-ctl, srv-grant-credit, srv-reset-stream, srv-apply-writer-ev, srv-apply-writer-evs, srv-await-slot, srv-clear-cont, srv-on-settings, stop-all-srv-conns, h2-srv-mgr-drain, h2-accept-loop, h2writerack, h2wdone, h2wcloseresult, srv-pool-cap, srv-worker-take, srv-worker-assign, srv-worker-cancel, srv-worker-done, srv-worker-down, srv-worker-idle-exit, srv-stop-workers, srv-worker-verdict, srv-small-job-p, h2srvmgrreply, h2outbuf, h2outbuf-bytes, h2outbuf-evs, outbuf-new, outbuf-push, outbuf-defer, outbuf-drop-bytes, outbuf-wire, outbuf-fits-p, outbuf-full-p, outbuf-idle-p, outbuf-data-limit, h2resphpcache, resp-hpack-encode, h2wsendinfo, srv-send-resp, srv-note-open, srv-on-rst
@@ -417,25 +419,33 @@ export namespace acr_h2_conn {
     }
   }
 
-  /** Return t when s[i..n) contains no whitespace, userinfo '@', or path/query/fragment delimiters. */
+  /** Return t when s is a valid RFC 9113 Section 8.3.1 :authority or Host value (non-empty host[:port]). */
   // local
-  function authorityLoop(s: string, i: bigint, n: bigint): boolean {
-    if ((i >= n)) {
-      return true;
+  function authorityOk(s: string): boolean {
+    return ((al_len(s) > 0n) ? h1x.validHostValueP(s) : null);
+  }
+
+  /** Return t when validated authority a carries an explicit ":port" suffix (RFC 9113 Section 8.5 CONNECT). */
+  // local
+  function hasPortP(a: string): boolean {
+    const n = al_len(a);
+    if ((n === 0n)) {
+      return null;
+    } else if ((al_at(a, 0n) === 91n)) {
+      const rb = bytesFindByte(a, 1n, 93n);
+      return (
+        al_bool((rb > 1n)) &&
+        (al_bool((al_wrap((rb + 2n)) < n)) && al_bool((al_at(a, al_wrap((rb + 1n))) === 58n)))
+      );
     } else {
-      const c = al_at(s, i);
-      if (((c === 32n) || (c === 9n) || (c === 64n) || (c === 47n) || (c === 63n) || (c === 35n))) {
-        return null;
-      } else {
-        return authorityLoop(s, al_wrap((i + 1n)), n);
-      }
+      return al_bool((bytesFindByte(a, 0n, 58n) > 0n));
     }
   }
 
-  /** Return t when s is a valid RFC 9113 Section 8.3.1 :authority or Host value. */
+  /** Return t for message-framing/routing fields forbidden in trailers (RFC 9110 Section 6.5.1). */
   // local
-  function authorityOk(s: string): boolean {
-    return ((al_len(s) > 0n) ? authorityLoop(s, 0n, al_len(s)) : null);
+  function forbiddenTrailerP(k: string): boolean {
+    return (al_equal(k, "content-length") || (al_equal(k, "host") || al_equal(k, "te")));
   }
 
   /** Case-insensitive ASCII byte equality over equal-length strings a and b from index i. */
@@ -638,6 +648,8 @@ export namespace acr_h2_conn {
         }
       } else if (al_truthy(connSpecificHdrP(k))) {
         return phFail(ph, ("connection-specific header " + k));
+      } else if (((mode === 2n) && al_truthy(forbiddenTrailerP(k)))) {
+        return phFail(ph, ("forbidden trailer header " + k));
       } else if (al_equal(k, "te")) {
         if (((!(al_equal(v, "trailers"))) || frags.has("te"))) {
           return phFail(ph, "TE other than single trailers");
@@ -668,8 +680,11 @@ export namespace acr_h2_conn {
     const hdrs = h2parsedheadersHeaders(ph);
     const hostV = (hdrs.has("host") ? (hdrs.get("host") ?? null) : "");
     if ((mode === 1n)) {
-      if ((h2parsedheadersStatus(ph) < 100n)) {
+      const st = h2parsedheadersStatus(ph);
+      if ((st < 100n)) {
         return phFail(ph, "missing or invalid :status");
+      } else if (((h2parsedheadersClen(ph) >= 0n) && ((st < 200n) || (st === 204n)))) {
+        return phFail(ph, "content-length forbidden on 1xx/204 response");
       } else {
         return ph;
       }
@@ -680,7 +695,7 @@ export namespace acr_h2_conn {
     } else if ((seen.has(":authority") && hdrs.has("host") && (!(al_truthy(asciiCiEq(auth, hostV)))))) {
       return phFail(ph, "conflicting :authority and host");
     } else if (al_equal(method, "CONNECT")) {
-      if ((seen.has(":scheme") || seen.has(":path") || (al_len(auth) === 0n))) {
+      if ((seen.has(":scheme") || seen.has(":path") || (!al_truthy(hasPortP(auth))))) {
         return phFail(ph, "malformed CONNECT request");
       } else {
         return ph;
@@ -1527,11 +1542,11 @@ export namespace acr_h2_conn {
   /** @caps !actors */
   export function srvSendResp(writer: Pid<H2WriterCmd>, sid: bigint, status: bigint, headers: ReadonlyMap<string, string>, body: string): boolean {
     {
-      const __xar_t18_tmp486 = respEarlyHintsInfo(status, headers);
-      if ((__xar_t18_tmp486 === null)) {
+      const __xar_t18_tmp492 = respEarlyHintsInfo(status, headers);
+      if ((__xar_t18_tmp492 === null)) {
         null;
       } else {
-        const info = __xar_t18_tmp486;
+        const info = __xar_t18_tmp492;
         send(writer, H2WSendInfo(sid, info));
       }
     }

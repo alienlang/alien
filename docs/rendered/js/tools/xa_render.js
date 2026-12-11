@@ -189,48 +189,66 @@ function xarRunRenderFile(opts) {
     return xarErr(("input file not found: " + inPath));
   } else {
     const t0 = sysTimeNs();
-    const src = readFile(inPath);
-    const pres = xarParseLisp(src);
-    if ((head(pres) === null)) {
-      return xarErr(("parse error in " + inPath + ": " + tail(pres)));
+    const rd = xaTry(
+      (() => {
+        return readFile(inPath);
+      })
+    );
+    if ((!(vecp(rd) && al_eq(al_at(rd, 0n), sym("ok"))))) {
+      return xarErr(("cannot read input file: " + inPath));
     } else {
-      const lang = al_map_get_or(opts, "lang", "py");
-      const outPath = (opts.get("out") ?? null);
-      const wantAnn = (opts.get("annotate") ?? null);
-      const wantStats = (opts.get("stats") ?? null);
-      const tr = xaTry(
-        (() => {
-          const [out, df, st, ef, lines] = (
-          al_equal(lang, "compact")
-            ? xarRenderCompactSrc(src, tail(pres), opts)
-            : xarRenderProgramSrc(src, tail(pres), lang, wantAnn)
-        );
-          return [out, df, st, ef, lines];
-        })
-      );
-      if ((!(vecp(tr) && al_eq(al_at(tr, 0n), sym("ok"))))) {
-        return xarErr(("render error in " + inPath + ": " + al_str((vecp(tr) ? al_at(tr, 1n) : tr))));
+      const src = al_at(rd, 1n);
+      const pres = xarParseLisp(src);
+      if ((head(pres) === null)) {
+        return xarErr(("parse error in " + inPath + ": " + tail(pres)));
       } else {
-        const res = al_at(tr, 1n);
-        const out = al_at(res, 0n);
-        const df = al_at(res, 1n);
-        const st = al_at(res, 2n);
-        const ef = al_at(res, 3n);
-        const lines = al_at(res, 4n);
-        const ms = xarMsSince(t0);
-        const stLine = xarFormatStats(lang, df, st, ef, lines, ms);
-        if ((!(outPath === null))) {
-          writeFile(outPath, out);
-          if (al_truthy(wantStats)) {
-            print(stLine);
-          }
+        const lang = al_map_get_or(opts, "lang", "py");
+        const outPath = (opts.get("out") ?? null);
+        const wantAnn = (opts.get("annotate") ?? null);
+        const wantStats = (opts.get("stats") ?? null);
+        const tr = xaTry(
+          (() => {
+            const [out, df, st, ef, lines] = (
+            al_equal(lang, "compact")
+              ? xarRenderCompactSrc(src, tail(pres), opts)
+              : xarRenderProgramSrc(src, tail(pres), lang, wantAnn)
+          );
+            return [out, df, st, ef, lines];
+          })
+        );
+        if ((!(vecp(tr) && al_eq(al_at(tr, 0n), sym("ok"))))) {
+          return xarErr(("render error in " + inPath + ": " + al_str((vecp(tr) ? al_at(tr, 1n) : tr))));
         } else {
-          xarWriteStdout(out);
-          if (al_truthy(wantStats)) {
-            xarWriteStderr((stLine + "\n"));
+          const res = al_at(tr, 1n);
+          const out = al_at(res, 0n);
+          const df = al_at(res, 1n);
+          const st = al_at(res, 2n);
+          const ef = al_at(res, 3n);
+          const lines = al_at(res, 4n);
+          const ms = xarMsSince(t0);
+          const stLine = xarFormatStats(lang, df, st, ef, lines, ms);
+          if ((!(outPath === null))) {
+            const wr = xaTry(
+              (() => {
+                return writeFile(outPath, out);
+              })
+            );
+            if ((!(vecp(wr) && al_eq(al_at(wr, 0n), sym("ok"))))) {
+              return xarErr(("cannot write output file: " + outPath));
+            } else {
+              if (al_truthy(wantStats)) {
+                print(stLine);
+              }
+              return 0n;
+            }
+          } else {
+            xarWriteStdout(out);
+            if (al_truthy(wantStats)) {
+              xarWriteStderr((stLine + "\n"));
+            }
+            return 0n;
           }
         }
-        return 0n;
       }
     }
   }

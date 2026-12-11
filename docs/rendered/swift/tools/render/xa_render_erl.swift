@@ -923,7 +923,7 @@ func xarErlBindParamsEx(_ ps: Any?, _ isMacro: Any?, _ env: Any?, _ stbl: Any?, 
 
 /// Render a list of Alien type expressions into Erlang `-type`/`-spec` syntax strings.
 func xarErlRenderTypeList(_ tys: Any?, _ env: Any?, _ stbl: Any?, _ tpset: Any?, _ acc: Any?) -> Any? {
-    if tys == nil {
+    if !pairp(tys) {
         return reverse(acc)
     } else {
         return xarErlRenderTypeList(tys.1, env, stbl, tpset, (xarErlRenderType(tys.0, env, stbl, tpset), acc))
@@ -2009,10 +2009,10 @@ func xarErlCmpOp(_ hn: Any?) -> Any? {
 
 /// Render sequence of expressions (progn / body). If in-seq is nil and >1 expr, wrap in begin..end.
 func xarErlRenderSeqItems(_ exprs: Any?, _ env: Any?, _ stbl: Any?, _ lvl: Any?, _ acc: Any?) -> Any? {
-    if exprs == nil {
+    if !pairp(exprs) {
         return (reverse(acc), xarErlEnvUsed(env))
     } else {
-        let isLast = exprs.1 == nil
+        let isLast = !pairp(exprs.1)
         let (s, u1) = xarErlExpr(exprs.0, env, stbl, isLast, lvl)
         return xarErlRenderSeqItems(exprs.1, xarErlEnvWithUsed(env, u1), stbl, lvl, (s, acc))
     }
@@ -2021,9 +2021,9 @@ func xarErlRenderSeqItems(_ exprs: Any?, _ env: Any?, _ stbl: Any?, _ lvl: Any?,
 /// Render a sequence of expressions as comma-separated Erlang statements, wrapping multi-expression bodies in `begin ... end` when needed.
 func xarErlRenderBody(_ exprs: Any?, _ env: Any?, _ stbl: Any?, _ inSeq: Any?, _ lvl: Any?) -> Any? {
     let pad = xarIndent(lvl)
-    if exprs == nil {
+    if !pairp(exprs) {
         return ("nil", xarErlEnvUsed(env))
-    } else if exprs.1 == nil {
+    } else if !pairp(exprs.1) {
         return xarErlExpr(exprs.0, env, stbl, inSeq, lvl)
     } else {
         let (items, u1) = xarErlRenderSeqItems(exprs, env, stbl, (inSeq != nil ? lvl : lvl + 1), nil)

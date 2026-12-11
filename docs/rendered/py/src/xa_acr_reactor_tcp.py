@@ -53,8 +53,12 @@ def xa_acr_reactor_tcp_pinned_routines():
                 [
                     sym("let"),
                     [
-                        [sym("tslot"), sym("i64"), [sym("+"), sym("tbl"), [sym("shl"), [sym("and"), sym("th"), 4095], 6]]],
-                        [sym("want_gen"), sym("i64"), [sym("shr"), sym("th"), 12]]
+                        [
+                            sym("tslot"),
+                            sym("i64"),
+                            [sym("+"), sym("tbl"), [sym("shl"), [sym("and"), sym("th"), 1048575], 6]]
+                        ],
+                        [sym("want_gen"), sym("i64"), [sym("shr"), sym("th"), 20]]
                     ],
                     [
                         sym("while"),
@@ -98,8 +102,8 @@ def xa_acr_reactor_tcp_pinned_routines():
                                     sym("if"),
                                     [
                                         sym("or"),
-                                        [sym("=="), [sym("and"), sym("st"), 131071], 0],
-                                        [sym("!="), [sym("and"), sym("st"), 131072], 0],
+                                        [sym("=="), [sym("and"), sym("st"), 2097151], 0],
+                                        [sym("!="), [sym("and"), sym("st"), 2097152], 0],
                                         [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("tslot")], 0], sym("want_gen")]
                                     ],
                                     [
@@ -112,8 +116,8 @@ def xa_acr_reactor_tcp_pinned_routines():
                                     sym("if"),
                                     [
                                         sym("or"),
-                                        [sym("=="), [sym("and"), sym("st"), 262144], 0],
-                                        [sym("!="), [sym("and"), [sym("shr"), sym("st"), 55], 127], [sym("+"), sym("wid_p"), 1]]
+                                        [sym("=="), [sym("and"), sym("st"), 4194304], 0],
+                                        [sym("!="), [sym("and"), [sym("shr"), sym("st"), 54], 511], [sym("+"), sym("wid_p"), 1]]
                                     ],
                                     [
                                         sym("progn"),
@@ -145,13 +149,13 @@ def xa_acr_reactor_tcp_pinned_routines():
                                 [
                                     sym("let*"),
                                     [
-                                        [sym("fd"), sym("i64"), [sym("-"), [sym("and"), sym("st"), 131071], 1]],
+                                        [sym("fd"), sym("i64"), [sym("-"), [sym("and"), sym("st"), 2097151], 1]],
                                         [
                                             sym("epp"),
                                             sym("i64"),
                                             [
                                                 sym("if"),
-                                                [sym("and"), [sym("!="), sym("fdst"), 0], [sym("u<"), sym("fd"), 65536]],
+                                                [sym("and"), [sym("!="), sym("fdst"), 0], [sym("u<"), sym("fd"), 1048576]],
                                                 [sym("+"), [sym("+"), sym("fdst"), 4], [sym("shl"), sym("fd"), 6]],
                                                 0
                                             ]
@@ -263,7 +267,7 @@ def xa_acr_reactor_tcp_pinned_routines():
                                                             [sym("=="), sym("rc"), 0],
                                                             [
                                                                 sym("!="),
-                                                                [sym("and"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("tslot")], 8], 131072],
+                                                                [sym("and"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("tslot")], 8], 2097152],
                                                                 0
                                                             ]
                                                         ],
@@ -350,7 +354,7 @@ def xa_acr_reactor_tcp_pinned_routines():
                                                             sym("and"),
                                                             [sym("!="), sym("relp"), 0],
                                                             [sym(">="), sym("tmo_ms"), 50],
-                                                            [sym("u<"), sym("fd"), 65536]
+                                                            [sym("u<"), sym("fd"), 1048576]
                                                         ],
                                                         [
                                                             sym("call"),
@@ -430,7 +434,7 @@ def xa_acr_reactor_tcp_read_core_routines():
                         sym("or"),
                         [sym("=="), sym("cw"), 0],
                         [sym("u<"), sym("cw"), sym("warr")],
-                        [sym("u>="), [sym("-"), sym("cw"), sym("warr")], 12288]
+                        [sym("u>="), [sym("-"), sym("cw"), sym("warr")], 49152]
                     ],
                     [sym("ret"), 0]
                 ],
@@ -439,9 +443,9 @@ def xa_acr_reactor_tcp_read_core_routines():
                     [sym("=="), sym("pages"), 0],
                     [
                         sym("let"),
-                        [[sym("m"), sym("i64"), [sym("sys"), sym("mmap"), 0, 12451840, 3, 16418, -1, 0]]],
+                        [[sym("m"), sym("i64"), [sym("sys"), sym("mmap"), 0, 50200576, 3, 16418, -1, 0]]],
                         [sym("if"), [sym("or"), [sym("<="), sym("m"), 0], [sym("u>"), sym("m"), -4096]], [sym("ret"), 0]],
-                        [sym("call"), "rt_acr_madvise", sym("m"), 12451840, 15],
+                        [sym("call"), "rt_acr_madvise", sym("m"), 50200576, 15],
                         [
                             sym("let-mv"),
                             [[sym("seen"), sym("i64")], [sym("ok"), sym("b1")]],
@@ -452,7 +456,7 @@ def xa_acr_reactor_tcp_read_core_routines():
                                 [sym("set!"), sym("pages"), sym("m")],
                                 [
                                     sym("progn"),
-                                    [sym("sys-void"), sym("munmap"), sym("m"), 12451840],
+                                    [sym("sys-void"), sym("munmap"), sym("m"), 50200576],
                                     [sym("set!"), sym("pages"), sym("seen")]
                                 ]
                             ]
@@ -539,7 +543,7 @@ def xa_acr_reactor_tcp_read_core_routines():
                             [sym("=="), sym("sbuf"), 0],
                             [sym(">"), sym("max_b"), 0],
                             [sym("<="), sym("max_b"), 65536],
-                            [sym(">="), sym("th"), 4096],
+                            [sym(">="), sym("th"), 1048576],
                             [sym("u<"), sym("th"), 1152921504606846976],
                             [
                                 sym("=="),
@@ -578,7 +582,7 @@ def xa_acr_reactor_tcp_read_core_routines():
                                             [
                                                 sym("load-acq"),
                                                 sym("i64"),
-                                                [sym("i64->ptr"), [sym("+"), sym("tbl_p"), [sym("shl"), [sym("and"), sym("th"), 4095], 6]]],
+                                                [sym("i64->ptr"), [sym("+"), sym("tbl_p"), [sym("shl"), [sym("and"), sym("th"), 1048575], 6]]],
                                                 8
                                             ]
                                         ]
@@ -587,10 +591,10 @@ def xa_acr_reactor_tcp_read_core_routines():
                                         sym("if"),
                                         [
                                             sym("and"),
-                                            [sym("!="), [sym("and"), sym("st0"), 262144], 0],
+                                            [sym("!="), [sym("and"), sym("st0"), 4194304], 0],
                                             [
                                                 sym("=="),
-                                                [sym("and"), [sym("shr"), sym("st0"), 55], 127],
+                                                [sym("and"), [sym("shr"), sym("st0"), 54], 511],
                                                 [sym("+"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cw_p")], 72], 1]
                                             ]
                                         ],
@@ -637,7 +641,7 @@ def xa_acr_reactor_tcp_read_core_routines():
                                     [
                                         sym("+"),
                                         [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0],
-                                        [sym("shl"), [sym("and"), sym("th"), 4095], 6]
+                                        [sym("shl"), [sym("and"), sym("th"), 1048575], 6]
                                     ]
                                 ],
                                 [sym("epp"), sym("i64"), [sym("call"), "rt_acr_reactor_fdep_ptr", sym("fd")]],
@@ -863,7 +867,7 @@ def xa_acr_reactor_tcp_read_core_routines():
                                     [sym("=="), sym("rc"), 0],
                                     [
                                         sym("!="),
-                                        [sym("and"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("tslot")], 8], 131072],
+                                        [sym("and"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("tslot")], 8], 2097152],
                                         0
                                     ]
                                 ],
@@ -1007,7 +1011,7 @@ def xa_acr_reactor_tcp_peer_routines():
                                 sym("i64"),
                                 [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0]
                             ],
-                            [sym("ep"), sym("i64"), [sym("+"), sym("tbl"), [sym("shl"), [sym("and"), sym("th"), 4095], 6]]],
+                            [sym("ep"), sym("i64"), [sym("+"), sym("tbl"), [sym("shl"), [sym("and"), sym("th"), 1048575], 6]]],
                             [
                                 sym("kind"),
                                 sym("i64"),

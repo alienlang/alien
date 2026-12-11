@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 157 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 159 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2713,16 +2713,56 @@ function xavAmirNhrAllowedMask(insts) {
 }
 
 /**
+ * True when `insts` opens with the canonical pre-prologue entry stack guard
+ * `@0: (0 nm) @1: (70 11 504) @2: (22 4 11) @3: (5 "be" "rt_sb_stack_err")` before any `r12`/`r13` save or write.
+ */
+// local
+/** @param {readonly unknown[]} insts @param {string} nm @returns {boolean} */
+function xavAmirNhrEntrySguardP(insts, nm) {
+  return (
+    pairp(insts)
+      ? (
+        pairp(tail(insts))
+          ? (
+            pairp(tail(tail(insts)))
+              ? (
+                pairp(tail(tail(tail(insts))))
+                  ? (
+                    al_truthy(xavAmirIns2P(nth(0n, insts), 0n, nm))
+                      ? (
+                        al_truthy(xavAmirIns3P(nth(1n, insts), 70n, 11n, 504n))
+                          ? (
+                            al_truthy(xavAmirIns3P(nth(2n, insts), 22n, 4n, 11n))
+                              ? xavAmirIns3P(nth(3n, insts), 5n, "be", "rt_sb_stack_err")
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
  * Scan one MIR function's instruction stream for independent MIR-level no-heap-regs eligibility; returns
  * `(values deps trap-kind)` where `deps` is `t` (no user-call deps), a callee-label list, or `nil` if disqualified,
  * and `trap-kind` is `0` (trap-free), `1` (pure IPRA-noreturn fatal traps only), or `2` (framed-NHR fatal traps).
  * Rejects out-of-range/reserved opcodes, syscall/`rep`/indirect-call/FSGSBASE ops, cross-block `op 60` jump tables
  * (`icache` `imap` uses 0-based `insts` indexing and `xav-amir-jtbl-find-mov` aborts on `op 9` or any dst write),
- * and `tk=2` header-dependent traps in functions lacking a framed `0x5A5A5A__` header (`has-framed-hdr`).
+ * and `tk=2` header-dependent traps in functions lacking a framed `0x5A5A5A__` header (`has-framed-hdr`), except
+ * the canonical pre-prologue entry stack guard at `@3` (`has-entry-sg`, whose caller-visible `tk=2` is still
+ * enforced via `entry-sg-set` and whose post-push reachability is still rejected path-sensitively by `nhr-call-err`).
  */
 // local
-/** @param {readonly unknown[]} insts @param {bigint} idx @param {bigint} blkStart @param {XaiStrSet} l2b @param {XaiStrSet} strictNoalloc @param {bigint} allowR1213 @param {boolean} hasFramedHdr @param {bigint} tk */
-function xavAmirNhrScanInsts(insts, idx, blkStart, imap, l2b, strictNoalloc, allowR1213, hasFramedHdr, jtbls, deps, tk) {
+/** @param {readonly unknown[]} insts @param {bigint} idx @param {bigint} blkStart @param {XaiStrSet} l2b @param {XaiStrSet} strictNoalloc @param {bigint} allowR1213 @param {boolean} hasFramedHdr @param {boolean} hasEntrySg @param {bigint} tk */
+function xavAmirNhrScanInsts(insts, idx, blkStart, imap, l2b, strictNoalloc, allowR1213, hasFramedHdr, hasEntrySg, jtbls, deps, tk) {
   if (((deps === null) || (insts === null))) {
     return [deps, tk];
   } else if ((!pairp(head(insts)))) {
@@ -2783,6 +2823,8 @@ function xavAmirNhrScanInsts(insts, idx, blkStart, imap, l2b, strictNoalloc, all
   } else if (al_truthy(xavAmirNhrFatalTrapP(tgt))) {
     if ((al_truthy(hasFramedHdr) || (allowR1213 === 0n))) {
       return [deps, 2n];
+    } else if ((al_truthy(hasEntrySg) && (idx === 3n) && al_equal(tgt, "rt_sb_stack_err"))) {
+      return [deps, tk];
     } else {
       return [null, 0n];
     }
@@ -2797,20 +2839,21 @@ function xavAmirNhrScanInsts(insts, idx, blkStart, imap, l2b, strictNoalloc, all
     return [cons(tgt, (al_eq(deps, true) ? null : deps)), tk];
   }
 })() : [deps, tk]))))));
-      return xavAmirNhrScanInsts(tail(insts), al_wrap((idx + 1n)), nextBs, imap, l2b, strictNoalloc, allowR1213, hasFramedHdr, jtbls, d1, tk1);
+      return xavAmirNhrScanInsts(tail(insts), al_wrap((idx + 1n)), nextBs, imap, l2b, strictNoalloc, allowR1213, hasFramedHdr, hasEntrySg, jtbls, d1, tk1);
     }
   }
 }
 
 /**
- * Collect optimistic MIR no-heap-regs candidates (`cands`: fn -> trap-kind `0`/`1`/`2`), user-callee edges,
- * and `compact-set` (compact unframed candidates that borrow `r12`/`r13` without a framed `0x5A5A5A__` header).
+ * Collect optimistic MIR no-heap-regs candidates (`cands`: fn -> body trap-kind `0`/`1`/`2`), user-callee edges,
+ * `compact-set` (compact unframed candidates that borrow `r12`/`r13` without a framed `0x5A5A5A__` header), and
+ * `entry-sg-set` (compact candidates with a canonical pre-prologue `rt_sb_stack_err` guard, caller-visible `tk=2`).
  */
 // local
-/** @param {readonly unknown[]} fents @param {XaiStrSet} strictNoalloc @param {ReadonlyMap<unknown, unknown>} icache @param {XaiStrIntMap} cands @param {readonly unknown[]} edges @param {XaiStrSet} compactSet @returns {[XaiStrIntMap, readonly unknown[], XaiStrSet]} */
-function xavAmirNhrInit(fents, strictNoalloc, icache, cands, edges, compactSet) {
+/** @param {readonly unknown[]} fents @param {XaiStrSet} strictNoalloc @param {ReadonlyMap<unknown, unknown>} icache @param {XaiStrIntMap} cands @param {readonly unknown[]} edges @param {XaiStrSet} compactSet @param {XaiStrSet} entrySgSet @returns {[XaiStrIntMap, readonly unknown[], XaiStrSet, XaiStrSet]} */
+function xavAmirNhrInit(fents, strictNoalloc, icache, cands, edges, compactSet, entrySgSet) {
   if ((fents === null)) {
-    return [cands, edges, compactSet];
+    return [cands, edges, compactSet, entrySgSet];
   } else {
     const fe = head(fents);
     const flen = (pairp(fe) ? xavListLen(fe) : -1n);
@@ -2824,16 +2867,14 @@ function xavAmirNhrInit(fents, strictNoalloc, icache, cands, edges, compactSet) 
         : null
     );
     if (((nm === null) || (!(ngc === 0n)))) {
-      return xavAmirNhrInit(tail(fents), strictNoalloc, icache, cands, edges, compactSet);
+      return xavAmirNhrInit(tail(fents), strictNoalloc, icache, cands, edges, compactSet, entrySgSet);
     } else {
       const hasFramedHdr = al_bool((xavAmirNhrProHdr(insts) > 0n));
       const allowR1213 = xavAmirNhrAllowedMask(insts);
-      const [deps, tk] = xavAmirNhrScanInsts(insts, 0n, 0n, imap, xavAmirNhrLocalLbls(insts, new Map()), strictNoalloc, allowR1213, hasFramedHdr, jtbls, true, 0n);
-      return xavAmirNhrInit(tail(fents), strictNoalloc, icache, (al_truthy(deps) ? mapPut(cands, nm, tk) : cands), (pairp(deps) ? cons(cons(nm, deps), edges) : edges), (
-        (al_truthy(deps) && (!al_truthy(hasFramedHdr)) && (!(allowR1213 === 0n)))
-          ? mapPut(compactSet, nm, true)
-          : compactSet
-      ));
+      const isCompact = (al_bool((!al_truthy(hasFramedHdr))) && al_bool((!(allowR1213 === 0n))));
+      const hasEntrySg = (al_truthy(isCompact) ? xavAmirNhrEntrySguardP(insts, nm) : null);
+      const [deps, tk] = xavAmirNhrScanInsts(insts, 0n, 0n, imap, xavAmirNhrLocalLbls(insts, new Map()), strictNoalloc, allowR1213, hasFramedHdr, hasEntrySg, jtbls, true, 0n);
+      return xavAmirNhrInit(tail(fents), strictNoalloc, icache, (al_truthy(deps) ? mapPut(cands, nm, tk) : cands), (pairp(deps) ? cons(cons(nm, deps), edges) : edges), ((al_truthy(deps) && al_truthy(isCompact)) ? mapPut(compactSet, nm, true) : compactSet), ((al_truthy(deps) && al_truthy(hasEntrySg)) ? mapPut(entrySgSet, nm, true) : entrySgSet));
     }
   }
 }
@@ -2882,47 +2923,50 @@ function xavAmirNhrFix(edges, cands) {
   }
 }
 
-/** Maximum transitive trap kind (`0` < `1` < `2`) across callee labels `ds` in `cands`. */
+/**
+ * Maximum caller-visible transitive trap kind (`0` < `1` < `2`) across callee labels `ds` in `cands`; callees
+ * carrying a pre-prologue entry stack guard (`entry-sg-set`) expose caller-visible `tk=2`.
+ */
 // local
-/** @param {readonly unknown[]} ds @param {XaiStrIntMap} cands @param {bigint} acc @returns {bigint} */
-function xavAmirNhrMaxTk(ds, cands, acc) {
+/** @param {readonly unknown[]} ds @param {XaiStrIntMap} cands @param {XaiStrSet} entrySgSet @param {bigint} acc @returns {bigint} */
+function xavAmirNhrMaxTk(ds, cands, entrySgSet, acc) {
   if ((ds === null)) {
     return acc;
   } else {
-    const v = al_map_get_or(cands, head(ds), 2n);
-    return xavAmirNhrMaxTk(tail(ds), cands, ((v > acc) ? v : acc));
+    const v = (entrySgSet.has(head(ds)) ? 2n : al_map_get_or(cands, head(ds), 2n));
+    return xavAmirNhrMaxTk(tail(ds), cands, entrySgSet, ((v > acc) ? v : acc));
   }
 }
 
-/** One LFP pass propagating transitive trap kinds (`0`=trap-free, `1`=IPRA-noreturn fatal, `2`=framed-NHR fatal). */
+/** One LFP pass propagating caller-visible transitive trap kinds (`0`=trap-free, `1`=IPRA-noreturn fatal, `2`=framed-NHR fatal). */
 // local
-/** @param {readonly unknown[]} edges @param {XaiStrIntMap} cands @param {boolean} chg @returns {[XaiStrIntMap, boolean]} */
-function xavAmirNhrTkPass(edges, cands, chg) {
+/** @param {readonly unknown[]} edges @param {XaiStrIntMap} cands @param {XaiStrSet} entrySgSet @param {boolean} chg @returns {[XaiStrIntMap, boolean]} */
+function xavAmirNhrTkPass(edges, cands, entrySgSet, chg) {
   if ((edges === null)) {
     return [cands, chg];
   } else {
     const e = head(edges);
     const nm = head(e);
     const ov = al_map_get_or(cands, nm, 2n);
-    const nv = xavAmirNhrMaxTk(tail(e), cands, ov);
+    const nv = xavAmirNhrMaxTk(tail(e), cands, entrySgSet, ov);
     if ((nv === ov)) {
-      return xavAmirNhrTkPass(tail(edges), cands, chg);
+      return xavAmirNhrTkPass(tail(edges), cands, entrySgSet, chg);
     } else {
-      return xavAmirNhrTkPass(tail(edges), mapPut(cands, nm, nv), true);
+      return xavAmirNhrTkPass(tail(edges), mapPut(cands, nm, nv), entrySgSet, true);
     }
   }
 }
 
 /** Iterate NHR trap-kind LFP to convergence, failing closed to empty map if step cap expires. */
 // local
-/** @param {readonly unknown[]} edges @param {XaiStrIntMap} cands @param {bigint} steps @returns {XaiStrIntMap} */
-function xavAmirNhrTkFix(edges, cands, steps) {
+/** @param {readonly unknown[]} edges @param {XaiStrIntMap} cands @param {XaiStrSet} entrySgSet @param {bigint} steps @returns {XaiStrIntMap} */
+function xavAmirNhrTkFix(edges, cands, entrySgSet, steps) {
   if ((steps <= 0n)) {
     return new Map();
   } else {
-    const [c2, chg] = xavAmirNhrTkPass(edges, cands, null);
+    const [c2, chg] = xavAmirNhrTkPass(edges, cands, entrySgSet, null);
     if (al_truthy(chg)) {
-      return xavAmirNhrTkFix(edges, c2, al_wrap((steps - 1n)));
+      return xavAmirNhrTkFix(edges, c2, entrySgSet, al_wrap((steps - 1n)));
     } else {
       return c2;
     }
@@ -2930,7 +2974,7 @@ function xavAmirNhrTkFix(edges, cands, steps) {
 }
 
 /**
- * Prune any compact `r12`/`r13`-borrowing candidate in `ks` whose converged transitive trap kind reached `2`
+ * Prune any compact `r12`/`r13`-borrowing candidate in `ks` whose converged body trap kind reached `2`
  * (header-dependent traps / `rt-nhr-safe`), returning `(values pruned-cands changed-p)`.
  */
 // local
@@ -2946,23 +2990,43 @@ function xavAmirNhrDropCompactTk2(ks, cands, chg) {
 }
 
 /**
- * Joint GFP+LFP fixpoint: prune unreachable/disqualified callees, propagate transitive trap kinds, then drop any
- * compact `r12`/`r13` candidate with `tk == 2` and re-prune cascading callers until convergence (fail closed on cap).
+ * Promote every surviving entry-stack-guard function in `ks` to caller-visible `tk=2` in the final `mir-nhr` map
+ * so `xav-amir-nhr-call-err` allows framed NHR callers while rejecting compact unframed `push r12/r13` callers.
  */
 // local
-/** @param {readonly unknown[]} edges @param {XaiStrIntMap} cands @param {XaiStrSet} compactSet @param {bigint} steps @returns {XaiStrIntMap} */
-function xavAmirNhrJointFix(edges, cands, compactSet, steps) {
+/** @param {readonly unknown[]} ks @param {XaiStrIntMap} cands @returns {XaiStrIntMap} */
+function xavAmirNhrMarkEntrySgTk2(ks, cands) {
+  if ((ks === null)) {
+    return cands;
+  } else if (cands.has(head(ks))) {
+    return xavAmirNhrMarkEntrySgTk2(tail(ks), mapPut(cands, head(ks), 2n));
+  } else {
+    return xavAmirNhrMarkEntrySgTk2(tail(ks), cands);
+  }
+}
+
+/**
+ * Joint GFP+LFP fixpoint: prune unreachable/disqualified callees, propagate transitive trap kinds, then drop any
+ * compact `r12`/`r13` candidate with body `tk == 2` and re-prune cascading callers until convergence (fail closed on cap).
+ */
+// local
+/** @param {readonly unknown[]} edges @param {XaiStrIntMap} cands @param {XaiStrSet} compactSet @param {XaiStrSet} entrySgSet @param {bigint} steps @returns {XaiStrIntMap} */
+function xavAmirNhrJointFix(edges, cands, compactSet, entrySgSet, steps) {
   if ((steps <= 0n)) {
     return new Map();
   } else {
     const [c1, e1] = xavAmirNhrFix(edges, cands);
-    const c2 = ((e1 === null) ? c1 : xavAmirNhrTkFix(e1, c1, al_wrap((2n + al_wrap((4n * al_len(c1)))))));
+    const c2 = (
+      (e1 === null)
+        ? c1
+        : xavAmirNhrTkFix(e1, c1, entrySgSet, al_wrap((2n + al_wrap((4n * al_len(c1))))))
+    );
     if ((al_len(compactSet) === 0n)) {
       return c2;
     } else {
       const [c3, chg] = xavAmirNhrDropCompactTk2(mapKeys(compactSet), c2, null);
       if (al_truthy(chg)) {
-        return xavAmirNhrJointFix(e1, c3, compactSet, al_wrap((steps - 1n)));
+        return xavAmirNhrJointFix(e1, c3, compactSet, entrySgSet, al_wrap((steps - 1n)));
       } else {
         return c3;
       }
@@ -2972,22 +3036,29 @@ function xavAmirNhrJointFix(edges, cands, compactSet, steps) {
 
 /**
  * Independently compute the map of MIR functions in `fents` proven free of allocation, unwinding traps, and unsaved
- * `r12`/`r13` use, mapping each qualifying function name to its transitive trap kind (`0`=trap-free,
- * `1`=IPRA-noreturn fatal traps only, `2`=framed-NHR fatal traps). Compact unframed `r12`/`r13` candidates whose
- * transitive trap kind reaches `2` (and their cascading callers) are pruned to a joint fixpoint.
+ * `r12`/`r13` use, mapping each qualifying function name to its caller-visible transitive trap kind (`0`=trap-free,
+ * `1`=IPRA-noreturn fatal traps only, `2`=framed-NHR fatal traps or pre-prologue entry stack guard). Compact unframed
+ * `r12`/`r13` candidates whose body transitive trap kind reaches `2` (and their cascading callers) are pruned.
  */
 /** @param {readonly unknown[]} fents @param {XaiStrSet} strictNoalloc @param {ReadonlyMap<unknown, unknown>} icache @returns {XaiStrIntMap} */
 function xavAmirComputeNhrSet(fents, strictNoalloc, icache) {
-  const [c0, e0, cmp0] = xavAmirNhrInit(fents, strictNoalloc, icache, new Map(), null, new Map());
-  if ((e0 === null)) {
-    if ((al_len(cmp0) === 0n)) {
-      return c0;
-    } else {
-      const [c1, _chg] = xavAmirNhrDropCompactTk2(mapKeys(cmp0), c0, null);
-      return c1;
-    }
+  const [c0, e0, cmp0, esg0] = xavAmirNhrInit(fents, strictNoalloc, icache, new Map(), null, new Map(), new Map());
+  const res = (
+    (e0 === null)
+      ? (
+        (al_len(cmp0) === 0n)
+          ? c0
+          : (() => {
+            const [c1, _chg] = xavAmirNhrDropCompactTk2(mapKeys(cmp0), c0, null);
+            return c1;
+          })()
+      )
+      : xavAmirNhrJointFix(e0, c0, cmp0, esg0, al_wrap((2n + al_len(c0))))
+  );
+  if ((al_len(esg0) === 0n)) {
+    return res;
   } else {
-    return xavAmirNhrJointFix(e0, c0, cmp0, al_wrap((2n + al_len(c0))));
+    return xavAmirNhrMarkEntrySgTk2(mapKeys(esg0), res);
   }
 }
 

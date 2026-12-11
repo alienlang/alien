@@ -510,7 +510,7 @@ xar_kt_prim_vec_type(Hn) ->
 
 %% Translate a list of Alien type expressions into Kotlin type strings.
 xar_kt_render_type_list(Tys, Kw, Env, Stbl, Tpset, Acc) ->
-    case (Tys =:= nil orelse Tys =:= []) of
+    case (not (is_list(Tys) andalso Tys =/= [])) of
         true -> lists:reverse(Acc);
         false ->
             xar_kt_render_type_list(
@@ -1238,7 +1238,7 @@ xar_kt_render_infix_arg(Arg, Env, Stbl) ->
 %% Render a list of infix operands in Kotlin with precedence-safe parenthesization.
 % local
 xar_kt_render_infix_args(Xs, Env, Stbl, Acc) ->
-    case (Xs =:= nil orelse Xs =:= []) of
+    case (not (is_list(Xs) andalso Xs =/= [])) of
         true -> lists:reverse(Acc);
         false ->
             xar_kt_render_infix_args(

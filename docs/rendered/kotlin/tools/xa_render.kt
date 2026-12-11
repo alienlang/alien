@@ -158,44 +158,54 @@ fun xarRunRenderFile(opts: Map<Any?, Any?>): Long {
         }
         else -> {
             val t0 = sysTimeNs()
-            val src = readFile(inPath)
-            val pres = xarParseLisp(src)
-            if (pres.first == null) {
-                return xarErr("parse error in " + inPath + ": " + pres.second)
+            val rd = xaTry({ readFile(inPath) })
+            if (!(vecp(rd) && rd[0] == "ok")) {
+                return xarErr("cannot read input file: " + inPath)
             } else {
-                val lang = opts.getOrDefault("lang", "py")
-                val outPath = opts["out"]
-                val wantAnn = opts["annotate"]
-                val wantStats = opts["stats"]
-                val tr = xaTry(
-                    {
-                        val (out, df, st, ef, lines) = if (lang == "compact") xarRenderCompactSrc(src, pres.second, opts) else xarRenderProgramSrc(src, pres.second, lang, wantAnn)
-                        listOf(out, df, st, ef, lines)
-                    }
-                )
-                if (!(vecp(tr) && tr[0] == "ok")) {
-                    return xarErr("render error in " + inPath + ": " + (if (vecp(tr)) tr[1] else tr).toString())
+                val src = rd[1]
+                val pres = xarParseLisp(src)
+                if (pres.first == null) {
+                    return xarErr("parse error in " + inPath + ": " + pres.second)
                 } else {
-                    val res = tr[1]
-                    val out = res[0]
-                    val df = res[1]
-                    val st = res[2]
-                    val ef = res[3]
-                    val lines = res[4]
-                    val ms = xarMsSince(t0)
-                    val stLine = xarFormatStats(lang, df, st, ef, lines, ms)
-                    if (outPath != null) {
-                        writeFile(outPath, out)
-                        if (wantStats != null) {
-                            println(stLine)
+                    val lang = opts.getOrDefault("lang", "py")
+                    val outPath = opts["out"]
+                    val wantAnn = opts["annotate"]
+                    val wantStats = opts["stats"]
+                    val tr = xaTry(
+                        {
+                            val (out, df, st, ef, lines) = if (lang == "compact") xarRenderCompactSrc(src, pres.second, opts) else xarRenderProgramSrc(src, pres.second, lang, wantAnn)
+                            listOf(out, df, st, ef, lines)
                         }
+                    )
+                    if (!(vecp(tr) && tr[0] == "ok")) {
+                        return xarErr("render error in " + inPath + ": " + (if (vecp(tr)) tr[1] else tr).toString())
                     } else {
-                        xarWriteStdout(out)
-                        if (wantStats != null) {
-                            xarWriteStderr(stLine + "\n")
+                        val res = tr[1]
+                        val out = res[0]
+                        val df = res[1]
+                        val st = res[2]
+                        val ef = res[3]
+                        val lines = res[4]
+                        val ms = xarMsSince(t0)
+                        val stLine = xarFormatStats(lang, df, st, ef, lines, ms)
+                        if (outPath != null) {
+                            val wr = xaTry({ writeFile(outPath, out) })
+                            if (!(vecp(wr) && wr[0] == "ok")) {
+                                return xarErr("cannot write output file: " + outPath)
+                            } else {
+                                if (wantStats != null) {
+                                    println(stLine)
+                                }
+                                return 0L
+                            }
+                        } else {
+                            xarWriteStdout(out)
+                            if (wantStats != null) {
+                                xarWriteStderr(stLine + "\n")
+                            }
+                            return 0L
                         }
                     }
-                    return 0L
                 }
             }
         }

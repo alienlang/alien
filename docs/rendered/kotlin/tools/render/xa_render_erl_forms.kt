@@ -49,7 +49,11 @@ fun xarErlRenderDefun(form: Any?, isLocal: Any?, isMacro: Any?, env0: Any?, stbl
     val (tparamsAll, evars) = xarPartitionTparams(tparams0)
     val lenvs = xarT12LenTparams(form, tparamsAll)
     val tparams = xarT12StripLenTps(tparamsAll, lenvs, null)
-    val params = xarAppendFast(xarT15ErlWhereParams(cadr(form)), cddr(form).first)
+    val rawPs = cddr(form).first
+    val params = xarAppendFast(
+        xarT15ErlWhereParams(cadr(form)),
+        if (xarProperListP(rawPs) != null) rawPs else null
+    )
     val rest = cddr(form).second
     val kw = xarErlEnvKw(env0)
     val cm = xarErlEnvCurmod(env0)
@@ -150,7 +154,7 @@ fun xarErlRenderDefun(form: Any?, isLocal: Any?, isMacro: Any?, env0: Any?, stbl
 // Collect `(raw-field-str . mangled-field-atom)` pairs so getters/updaters derive names from raw
 // Alien field spellings while record patterns match the mangled Erlang field atoms.
 fun xarErlStructFieldPairs(fields: Any?, kw: Any?, acc: Any?): Any? {
-    if (fields == null) {
+    if (!pairp(fields)) {
         return reverse(acc)
     } else {
         val (fsym, _ht, _ty) = xarSplitTypedItem(fields.first)
@@ -254,23 +258,29 @@ fun xarErlRenderStruct(form: Any?, env: Any?, stbl: Any?, doc: Any?, annotate: A
 // Data ADT -> tagged tuple -type comment/spec
 fun xarErlDataVarType(v: Any?, env: Any?, stbl: Any?, tpset: Any?): Any? {
     val kw = xarErlEnvKw(env)
-    if (symbolp(v)) {
-        return "{" + xarErlAdtTag(v.toString(), kw) + "}"
-    } else {
-        val vraw = v.first.toString()
-        val tag = xarErlAdtTag(vraw, kw)
-        val ftys = xarErlDataFieldTypes(v.second, env, stbl, tpset, null)
-        if (ftys == null) {
-            return "{" + tag + "}"
-        } else {
-            return "{" + tag + ", " + stringJoin(ftys, ", ") + "}"
+    when {
+        symbolp(v) -> {
+            return "{" + xarErlAdtTag(v.toString(), kw) + "}"
+        }
+        !pairp(v) -> {
+            return "any()"
+        }
+        else -> {
+            val vraw = v.first.toString()
+            val tag = xarErlAdtTag(vraw, kw)
+            val ftys = xarErlDataFieldTypes(v.second, env, stbl, tpset, null)
+            if (ftys == null) {
+                return "{" + tag + "}"
+            } else {
+                return "{" + tag + ", " + stringJoin(ftys, ", ") + "}"
+            }
         }
     }
 }
 
 // Render the field types of an ADT variant into Erlang Dialyzer type strings, defaulting untyped fields to `any()`.
 fun xarErlDataFieldTypes(fields: Any?, env: Any?, stbl: Any?, tpset: Any?, acc: Any?): Any? {
-    if (fields == null) {
+    if (!pairp(fields)) {
         return reverse(acc)
     } else {
         val (_fsym, hasTy, ty) = xarSplitTypedItem(fields.first)
@@ -286,7 +296,7 @@ fun xarErlDataFieldTypes(fields: Any?, env: Any?, stbl: Any?, tpset: Any?, acc: 
 
 // Render all variants of a `(data ...)` sum type into `{tag, ...}` Erlang tagged-tuple type expressions.
 fun xarErlDataVariantsTypes(vs: Any?, env: Any?, stbl: Any?, tpset: Any?, acc: Any?): Any? {
-    if (vs == null) {
+    if (!pairp(vs)) {
         return reverse(acc)
     } else {
         return xarErlDataVariantsTypes(

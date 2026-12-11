@@ -2495,10 +2495,18 @@ xct_rt_sslot_tls13(C, Opn, Name, Args, Site, Where) ->
         true -> xct_viol(C2, (Where ++ ": secret length passed to " ++ Name));
         false -> C2
     end,
-    C4 = xct_rg_put(C3, Site, nil, true, nil, "str"),
+    Bsite = (Site ++ "_b"),
+    C4 = case al_truthy(Opn) of
+        true ->
+            Cb = xct_rg_put(C3, Bsite, true, true, nil, "str"),
+            Cp = xct_rg_put(Cb, Site, nil, true, nil, "obj"),
+            Fm = al_put(al_put(#{}, 8, xct_mk(true, 0, 0, nil, true, nil, nil)), 16, xct_with_rs(xct_ptr_av(Bsite, "str"), al_put(#{}, Bsite, true), nil)),
+            xct_fld_init(Cp, Site, Fm);
+        false -> xct_rg_put(C3, Site, nil, true, nil, "str")
+    end,
     Rs = al_put(#{}, Site, true),
     Ret = case al_truthy(Opn) of
-        true -> xct_with_po(xct_mk(nil, 0, 0, nil, nil, Rs, nil), 2);
+        true -> xct_with_po(xct_mk(nil, 0, 0, nil, nil, Rs, nil), 1);
         false -> xct_with_rs(xct_ptr_av(Site, "str"), Rs, nil)
     end,
     {values, C4, Ret}.

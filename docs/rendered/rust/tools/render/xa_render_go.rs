@@ -1652,7 +1652,16 @@ pub fn xar_go_render_builtin_expr(expr: Val, env: Val, stbl: Val) -> Val {
                 )
             )
         )
-    )(xar_go_render_iife(expr, env, stbl)), (xar_adt_ctor_head_p(hn, env, stbl))(xar_go_render_adt_lit(hn, args, env, stbl)), (xar_t21a_call_p(hn, env, stbl))(xar_t21a_go_call(hn, args, env, stbl)), t(xar_go_render_user_call(hn, args, env, stbl)))
+    )(
+        (if ((hn == "setq") && (!((xar_proper_list_len(args) == 2) && symbolp(head(args))))) { "nil" } else { (if (al_truthy(&(xar_str_eq2(hn, "mv-let", "bind"))) && (!(pairp(args) && pairp(tail(args))))) { "nil" } else { (if (((hn == "let") ||
+                (hn == "par-let") ||
+                (hn == "let*") ||
+                (hn == "case") ||
+                (hn == "match") ||
+                (hn == "recv-match") ||
+                (hn == "while")) &&
+            (!pairp(args))) { "nil" } else { xar_go_render_iife(expr, env, stbl) }) }) })
+    ), (xar_adt_ctor_head_p(hn, env, stbl))(xar_go_render_adt_lit(hn, args, env, stbl)), (xar_t21a_call_p(hn, env, stbl))(xar_t21a_go_call(hn, args, env, stbl)), t(xar_go_render_user_call(hn, args, env, stbl)))
 }
 
 /// Render any Alien expression in value position to a Go expression string, handling atoms, zero-field ADTs, vectors, and calls.
@@ -2530,7 +2539,7 @@ pub fn al_toplevel() {
     xar_cge_m_twin(def(
         xar_l_render_type_list,
         tys(kw, env, stbl, tpset, acc),
-        if tys.is_none() {
+        if (!pairp(tys)) {
             reverse(acc)
         } else {
             xar_l_render_type_list(
@@ -2558,7 +2567,7 @@ pub fn al_toplevel() {
     xar_cge_m_twin(def(
         xar_l_body_values_arity,
         body(),
-        (if body.is_none() { 0 } else { (if tail(body).is_none() { xar_l_expr_values_arity(head(body)) } else { xar_l_body_values_arity(tail(body)) }) })
+        (if (!pairp(body)) { 0 } else { (if (!pairp(tail(body))) { xar_l_expr_values_arity(head(body)) } else { xar_l_body_values_arity(tail(body)) }) })
     ));
     xar_cge_m_twin(def(
         xar_l_f64_lit,

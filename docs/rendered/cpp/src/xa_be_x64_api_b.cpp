@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 123 fns, 0 structs | 4 effectful]
+// [Alien pure view (cpp) | 126 fns, 0 structs | 4 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3392,5 +3392,59 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto mod1f = xa_infer_fixparams(mod1c);
   const auto mod1ty = xa_infer_types_mod(mod1f);
   return xa_be_x64_compile_jit_from_cmod(mod1ty, symalist, jitvbase);
+}
+
+/// Strictly audited x86-64 pure XMM-to-memory store opcodes (`movsd`/`movupd`/`movss [base+disp], xmm`)
+/// proven against `xa-enc-pfx-xmem-raw` to never write any GPR (`r11`, `b`, `i`) or alter control flow.
+// local
+[[nodiscard]] AlVal xa_be_x64_lea11_safe_op_p(auto op) {
+  const auto xar_case_k = op;
+  if (al_is_int(xar_case_k)) {
+    switch (al_int(xar_case_k)) {
+      case int64_t{96}:
+      case int64_t{98}:
+      case int64_t{115}:
+      {
+        return true;
+      }
+      default: break;
+    }
+  }
+  return nullptr;
+}
+
+/// Eliminate back-to-back identical `(148 11 b i sc d)` (`lea r11, [b + i*2^sc + d]`) across non-GPR stores/FP ops.
+// local
+[[nodiscard]] AlVal xa_be_x64_dedup_lea11_loop(auto xs, auto cur, auto acc) {
+  if (al_is_null(xs)) {
+    return al_reverse(acc);
+  } else {
+    const auto ins = al_head(xs);
+    const auto op = al_head(ins);
+    if ((op == int64_t{148}) &&
+      (xa_list_len(ins) >= int64_t{4}) &&
+      (al_nth(int64_t{1}, ins) == int64_t{11}) &&
+      (!(al_nth(int64_t{2}, ins) == int64_t{11})) &&
+      (!(al_nth(int64_t{3}, ins) == int64_t{11}))) {
+      if (al_equal(ins, cur)) {
+        return xa_be_x64_dedup_lea11_loop(al_tail(xs), cur, acc);
+      } else {
+        return xa_be_x64_dedup_lea11_loop(al_tail(xs), ins, al_cons(ins, acc));
+      }
+    } else if ((!al_is_null(cur)) && al_truthy(xa_be_x64_lea11_safe_op_p(op))) {
+      return xa_be_x64_dedup_lea11_loop(al_tail(xs), cur, al_cons(ins, acc));
+    } else {
+      return xa_be_x64_dedup_lea11_loop(al_tail(xs), nullptr, al_cons(ins, acc));
+    }
+  }
+}
+
+/// Drop redundant duplicate `lea r11, [base + idx*sc + disp]` instructions emitted across consecutive scalar FP stores.
+[[nodiscard]] AlVal xa_be_x64_dedup_lea_r11(auto ir) {
+  if (al_is_pair(ir)) {
+    return xa_be_x64_dedup_lea11_loop(ir, nullptr, nullptr);
+  } else {
+    return ir;
+  }
 }
 

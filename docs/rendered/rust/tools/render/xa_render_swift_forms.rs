@@ -1211,7 +1211,7 @@ fn xar_sw_render_one_stmt(cur: Val, mode: String, lvl: i64, env: Val, stbl: Val,
 
 /// Render a sequence of Alien body forms into Swift statements in return or void mode.
 pub fn xar_sw_render_stmts(stmts: Val, mode: String, lvl: i64, env: Val, stbl: Val, acc: Val) -> String {
-    if stmts.is_none() {
+    if (!pairp(stmts)) {
         bytes_concat(reverse(cons(xar_sw_emit_pass(mode, lvl), acc)))
     } else {
         let cur = head(stmts);
@@ -1419,7 +1419,7 @@ fn xar_sw_render_defun_env(form: Val, kind_tag: String, lvl: i64, in_mod: bool, 
 /// Format Swift `struct` field declarations (`let field: Type`) indented at `lvl`.
 // local
 fn xar_sw_struct_field_lines(fields: Val, lvl: i64, env: Val, stbl: Val, kw: Val, tpset: Val, acc: Val) -> String {
-    if fields.is_none() {
+    if (!pairp(fields)) {
         bytes_concat(reverse(acc))
     } else {
         let (fsym, has_ty, ty) = xar_split_typed_item(head(fields));
@@ -1483,7 +1483,7 @@ fn xar_sw_data_recursive_p(variants: Val, tlow: String) -> bool {
 /// Format the associated-value types of a Swift `enum` `case` declaration.
 // local
 fn xar_sw_enum_case_types(fields: Val, env: Val, stbl: Val, kw: Val, tpset: Val, acc: Val) -> String {
-    if fields.is_none() {
+    if (!pairp(fields)) {
         string_join(reverse(acc), ", ")
     } else {
         let (_fs, has_ty, ty) = xar_split_typed_item(head(fields));

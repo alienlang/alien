@@ -1288,7 +1288,11 @@ func xarRenderCompoundExpr(_ expr: Any?, _ env: Any?, _ stbl: Any?, _ lang: Any?
     let hn = String(hd)
     if (xarPjtrMStrIn(hn, "let", "par-let", "let*", "mv-let", "bind", "case", "match", "recv-match") != nil ||
         xarMonadicFormP(expr) != nil) {
-        if xarStrEq2(lang, "js", "ts") != nil {
+        let badArity = (!(xarMonadicFormP(expr) != nil) &&
+            (xarStrEq2(hn, "mv-let", "bind") != nil ? !(pairp(args) && pairp(args.1)) : !pairp(args)))
+        if badArity != nil {
+            return xarLitNil(lang)
+        } else if xarStrEq2(lang, "js", "ts") != nil {
             let bstr = xarRenderStmts([expr], "ret", 1, env, stbl, lang, nil)
             return "(() => {\n" + bstr + "})()"
         } else if lang == "rust" {
@@ -1303,24 +1307,16 @@ func xarRenderCompoundExpr(_ expr: Any?, _ env: Any?, _ stbl: Any?, _ lang: Any?
         } else if xarStrEq2(hn, "mv-let", "bind") != nil {
             return xarPyMvletExpr(args.0, cadr(args), cddr(args), env, stbl)
         } else if hn == "case" {
-            if args == nil {
-                return "None"
-            } else {
-                let (kv, env2) = xarEnvAlloc("__xar_k", env, "py", true)
-                let kstr = xarRenderExpr(args.0, env, stbl, "py")
-                let bodyS = xarPyCaseExprLoop(kv, args.1, env2, stbl)
-                return "(lambda " + kv + ": " + bodyS + ")(" + kstr + ")"
-            }
+            let (kv, env2) = xarEnvAlloc("__xar_k", env, "py", true)
+            let kstr = xarRenderExpr(args.0, env, stbl, "py")
+            let bodyS = xarPyCaseExprLoop(kv, args.1, env2, stbl)
+            return "(lambda " + kv + ": " + bodyS + ")(" + kstr + ")"
         } else if hn == "match" {
-            if args == nil {
-                return "None"
-            } else {
-                let isAdt = xarMatchAdtInP(args.1, env, stbl)
-                let (mv, env2) = xarEnvAlloc("__xar_m", env, "py", true)
-                let mstr = xarRenderExpr(args.0, env, stbl, "py")
-                let bodyS = xarPyMatchExprLoop(mv, args.1, env2, stbl, isAdt)
-                return "(lambda " + mv + ": " + bodyS + ")(" + mstr + ")"
-            }
+            let isAdt = xarMatchAdtInP(args.1, env, stbl)
+            let (mv, env2) = xarEnvAlloc("__xar_m", env, "py", true)
+            let mstr = xarRenderExpr(args.0, env, stbl, "py")
+            let bodyS = xarPyMatchExprLoop(mv, args.1, env2, stbl, isAdt)
+            return "(lambda " + mv + ": " + bodyS + ")(" + mstr + ")"
         } else {
             return xarPyRecvMatchExpr(args, env, stbl)
         }

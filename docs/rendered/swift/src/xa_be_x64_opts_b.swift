@@ -4941,7 +4941,7 @@ private func xaBeX64SingleRetFnP(_ airFn: Any?) -> Any? {
 /// Replace rbp-framed prologue/epilogue in spill-free uncounted functions (`no-tc`+`noguard`, or call/trap-free leaves)
 /// with compact push/pop, and strip redundant `gs:[224]` clears on verified `"sv-nomv"` functions.
 func xaBeX64CompactRawFrame(_ ir: Any?, _ airFn: Any?, _ fr: Any?, _ noguardP: Any?, _ hasFpGetP: Any?) -> Any? {
-    let ir0 = xaBeX64StripSvNomv(ir, airFn)
+    let ir0 = xaBeX64DedupLeaR11(xaBeX64StripSvNomv(ir, airFn))
     let noTcP = xaAirVHasAttrP(xaAirFnAttrs(airFn), "no-tc")
     let rawOk = (noguardP != nil && noTcP != nil)
     let fname = xaAirFnName(airFn)

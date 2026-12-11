@@ -4756,6 +4756,18 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
     ),
     xrt_mk_job(
       al_sym("temp-cmd"),
+      "p9-a64-lib-simd-ffi",
+      "",
+      std::vector<AlVal>{
+        repo,
+        need_cd,
+        "p9a64lib",
+        xrt_aln_script(repo, "tests/multi_target/p9_a64_lib_simd_ffi_test.aln", nullptr),
+        env_s,
+      }
+    ),
+    xrt_mk_job(
+      al_sym("temp-cmd"),
       "m8-simd-copy-bce-a64",
       "",
       std::vector<AlVal>{

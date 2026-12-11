@@ -2274,16 +2274,30 @@ def xa_be_wasm_mchk_plan(blks, infos, nb, scfg, ng, valtbl, vp_pos):
     sp2 = (map_put(sp1, "lhoist", nth(2, lh_r)) if (al_len(nth(2, lh_r)) > 0) else sp1)
     sp3 = (map_put(sp2, "ghoist", nth(3, lh_r)) if (al_len(nth(3, lh_r)) > 0) else sp2)
     sp4 = (map_put(sp3, "vlh", vlh) if (al_len(vlh) > 0) else sp3)
-    return cons(head(res), sp4)
+    sp5 = (map_put(sp4, "aff", aff) if (al_len(aff) > 0) else sp4)
+    return cons(head(res), sp5)
 
 # True when the current block should emit inline biased bounds checks rather than outlined `__wasm_chk*`/`ld64` calls.
 def xa_be_wasm_inline_mem_p(bi, fx, mc):
     return (
         (
-            (
-                lambda ilb:
-                    (al_bool((not (ilb is None))) and al_bool((not (ilb.get(bi) is None))))
-            )(fx.get("in-loop-blks"))
+            al_or(
+                (
+                    lambda ilb:
+                        (al_bool((not (ilb is None))) and al_bool((not (ilb.get(bi) is None))))
+                )(fx.get("in-loop-blks")),
+                lambda: (
+                    (
+                        lambda scfg:
+                            (
+                                al_bool((not (scfg is None))) and
+                                al_bool((not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(xa_air_v_blk_at(nth(0, scfg), bi)), "cold"))))
+                            )
+                    )(fx.get("scfg"))
+                    if al_truthy(fx.get("use-tlim8"))
+                    else None
+                )
+            )
             if (not al_truthy(fx.get("rt-p")))
             else None
         )
@@ -2443,12 +2457,37 @@ def xa_be_wasm_unchecked_moff(k):
         return 0
 
 # Push an already-proven-safe i32 indexed address `(wrap(base) + wrap(idx)*scale)` (+ k when outside 0..4096).
+# Reuses preheader-hoisted `i32` base/IV locals from `b32-map` when available to avoid redundant `i32.wrap_i64` ops.
 # local
 def xa_be_wasm_unchecked_addrx(base, idx, scale, k, fx, mc, acc):
-    r0 = xa_be_wasm_op(base, 126, None, fx, mc, acc)
-    a0 = xa_obj_wasm_op(167, head(r0))
-    r1 = xa_be_wasm_op(idx, 126, None, fx, tail(r0), a0)
-    a1 = xa_obj_wasm_op(167, head(r1))
+    bm = fx.get("b32-map")
+    bl = (
+        bm.get(str(xa_air_v_op_arg1(base)))
+        if ((not (bm is None)) and al_eq(xa_air_v_op_tag(base), sym("var")))
+        else None
+    )
+    r0 = (
+        cons(xa_obj_wasm_local_get(bl, acc), mc)
+        if (not (bl is None))
+        else (
+            lambda rb:
+                cons(xa_obj_wasm_op(167, head(rb)), tail(rb))
+        )(xa_be_wasm_op(base, 126, None, fx, mc, acc))
+    )
+    il = (
+        bm.get(str(xa_air_v_op_arg1(idx)))
+        if ((not (bm is None)) and al_eq(xa_air_v_op_tag(idx), sym("var")))
+        else None
+    )
+    r1 = (
+        cons(xa_obj_wasm_local_get(il, head(r0)), tail(r0))
+        if (not (il is None))
+        else (
+            lambda ri:
+                cons(xa_obj_wasm_op(167, head(ri)), tail(ri))
+        )(xa_be_wasm_op(idx, 126, None, fx, tail(r0), head(r0)))
+    )
+    a1 = head(r1)
     sk = (xa_air_v_op_arg1(scale) if al_eq(xa_air_v_op_tag(scale), sym("imm-i")) else 0)
     a2 = (a1 if al_num_eq(sk, 1) else (xa_obj_wasm_op(116, xa_obj_wasm_i32_const(1, a1)) if al_num_eq(sk, 2) else (xa_obj_wasm_op(116, xa_obj_wasm_i32_const(2, a1)) if al_num_eq(sk, 4) else (xa_obj_wasm_op(116, xa_obj_wasm_i32_const(3, a1)) if al_num_eq(sk, 8) else xa_obj_wasm_op(108, xa_obj_wasm_i32_const(sk, a1))))))
     a3 = xa_obj_wasm_op(106, a2)

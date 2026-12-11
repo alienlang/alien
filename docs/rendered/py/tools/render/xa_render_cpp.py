@@ -3230,7 +3230,17 @@ def xar_cpp_render_compound_call(expr, hn: str, args, n: int, env, stbl) -> str:
                     )
                 )
             )
-        )(xar_cpp_render_iife(expr, env, stbl)),
+        )(
+            ("nullptr" if (al_equal(hn, "setq") and
+                (not (al_num_eq(xar_proper_list_len(args), 2) and symbolp(head(args))))) else ("nullptr" if (al_truthy(xar_str_eq2(hn, "mv-let", "bind")) and (not (pairp(args) and pairp(tail(args))))) else ("nullptr" if ((al_equal(hn, "let") or
+                    al_equal(hn, "par-let") or
+                    al_equal(hn, "let*") or
+                    al_equal(hn, "case") or
+                    al_equal(hn, "match") or
+                    al_equal(hn, "recv-match") or
+                    al_equal(hn, "while")) and
+                (not pairp(args))) else xar_cpp_render_iife(expr, env, stbl))))
+        ),
         (xar_t21a_call_p(hn, env, stbl))(xar_t21a_cpp_call(hn, args, env, stbl)),
         (xar_adt_ctor_head_p(hn, env, stbl))(xar_cpp_render_adt_lit(hn, args, env, stbl)),
         t(

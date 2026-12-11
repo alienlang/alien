@@ -618,7 +618,7 @@ template <typename K = AlVal, typename U = AlVal>
       if (al_is_null(headers0)) {
         return std::pair<std::optional<HttpClientResp>, bool>{nullptr, nullptr};
       } else if (al_truthy(is_interim)) {
-        if (rem_1xx <= int64_t{0}) {
+        if (al_truthy(has_te) || al_truthy(has_cl) || (rem_1xx <= int64_t{0})) {
           return std::pair<std::optional<HttpClientResp>, bool>{nullptr, nullptr};
         } else {
           return read_http_response_cap(
@@ -782,7 +782,7 @@ template <typename K, typename U>
       if (al_is_null(headers0)) {
         return std::make_tuple(al_sym("err"), std::nullopt, "", c1);
       } else if (al_truthy(is_interim)) {
-        if (rem_1xx <= int64_t{0}) {
+        if (al_truthy(has_te) || al_truthy(has_cl) || (rem_1xx <= int64_t{0})) {
           return std::make_tuple(al_sym("err"), std::nullopt, "", c1);
         } else {
           return tls_read_http_response_cap(
@@ -1184,7 +1184,15 @@ template <typename K = AlVal, typename U = AlVal>
     } else if (st == int64_t{101}) {
       return make_httpreadex(al_sym("protocol"), "switching-protocols", nullptr, "", s1);
     } else if ((st >= int64_t{100}) && (st < int64_t{200})) {
-      if (n >= int64_t{8}) {
+      if (al_has(hm, "transfer-encoding") || al_has(hm, "content-length")) {
+        return make_httpreadex(
+          al_sym("protocol"),
+          "framing header in interim response",
+          nullptr,
+          "",
+          s1
+        );
+      } else if (n >= int64_t{8}) {
         return make_httpreadex(al_sym("head-too-large"), "too many interim heads", nullptr, "", s1);
       } else {
         return resp_ex_loop(

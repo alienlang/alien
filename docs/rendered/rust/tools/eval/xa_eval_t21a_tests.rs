@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 17 fns, 0 structs | 11 effectful]
+// [Alien pure view (rust) | 18 fns, 0 structs | 12 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1337,6 +1337,29 @@ fn xae_test_t21a_traits_anyb() -> Val {
     }
 }
 
+/// Part 11: newtype static trait dispatch & pack-dyn through cond/match/if-some/when-some/if-match/when-match.
+// local
+// !caps: (!io !fs !net !exec !actors !jit !try)
+fn xae_test_t21a_traits_ctrl() -> Val {
+    let env = xae_make_env();
+    let hdr = "(newtype Meter i64)\n              (trait (ShowX a) (sx ((x a)) -> str))\n              (impl (ShowX i64) (def sx ((x i64)) -> str (cat \"i:\" (str x))))\n              (impl (ShowX Meter) (def sx ((x Meter)) -> str (cat \"m:\" (str (meter-val x)))))\n              (data BoxM (BM (v Meter)))\n              (data (GBox a) (GB (v a)))\n              (def call-s ((d (dyn ShowX))) -> str (sx d)) ";
+    if al_truthy(&(xae_assert_run(
+            "t21a-ctrl-newtype-dispatch",
+            concat(hdr, "(def f-cond ((b bool) (m1 Meter) (m2 Meter)) -> str (sx (cond (b m1) (t m2))))\n                  (def f-is ((x (? Meter))) -> str (if-some (m x) (sx m) \"none\"))\n                  (def f-ws ((x (? Meter))) -> (? str) (when-some (m x) (sx m)))\n                  (def f-im ((b BoxM)) -> str (if-match (BM m) b (sx m) \"none\"))\n                  (def f-wm ((b BoxM)) -> (? str) (when-match (BM m) b (sx m)))\n                  (def f-ma ((b BoxM)) -> str (match b ((BM m) (sx m))))\n                  (def f-mg ((b (GBox Meter))) -> str (match b ((GB m) (sx m))))\n                  (def f-me ((k i64) (m1 Meter) (m2 Meter)) -> str (sx (match k (1 m1) (_ m2))))\n                  (def f-pd-c ((b bool) (m1 Meter) (m2 Meter)) -> str (call-s (pack-dyn ShowX (cond (b m1) (t m2)))))\n                  (def f-pd-m ((k i64) (m1 Meter) (m2 Meter)) -> str (call-s (pack-dyn ShowX (match k (1 m1) (_ m2)))))\n                  (let ((m5 (make-meter 5)) (m6 (make-meter 6)))\n                    (list (f-cond t m5 m6) (f-is nil) (f-is m5) (f-ws nil) (f-ws m5)\n                          (f-im (BM m5)) (f-wm (BM m5)) (f-ma (BM m5)) (f-mg (GB m5))\n                          (f-me 1 m5 m6) (f-pd-c t m5 m6) (f-pd-m 2 m5 m6)))"),
+            vec!["m:5", "none", "m:5", None, "m:5", "m:5", "m:5", "m:5", "m:5", "m:5", "m:5", "m:6"],
+            env
+        ))) {
+        xae_assert_err_msg(
+            "t21a-ctrl-match-opt-no-narrow",
+            concat(hdr, "(def f ((x (? Meter))) -> str (match x (nil \"none\") (m (sx m)))) (f (make-meter 5))"),
+            "Type error: type (? meter) does not implement trait showx",
+            env
+        )
+    } else {
+        None
+    }
+}
+
 /// Suite 23: Wave-T21 Pillar A compiler-native nominal newtypes.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 pub fn xae_test_t21a() -> Val {
@@ -1348,7 +1371,11 @@ pub fn xae_test_t21a() -> Val {
                         if al_truthy(&(xae_test_t21a_traits_cs())) {
                             if al_truthy(&(xae_test_t21a_traits_closed())) {
                                 if al_truthy(&(xae_test_t21a_traits_entail())) {
-                                    (if al_truthy(&(xae_test_t21a_traits_bind())) { xae_test_t21a_traits_anyb() } else { None })
+                                    if al_truthy(&(xae_test_t21a_traits_bind())) {
+                                        (if al_truthy(&(xae_test_t21a_traits_anyb())) { xae_test_t21a_traits_ctrl() } else { None })
+                                    } else {
+                                        None
+                                    }
                                 } else {
                                     None
                                 }

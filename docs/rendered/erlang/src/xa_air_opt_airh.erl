@@ -1205,7 +1205,9 @@ xa_air_opt_h_enrich_consumer(Opstr, Args, Attrs, Fm) ->
                                     true -> xa_air_v_op_arg1(A0);
                                     false -> nil
                                 end,
-                                case al_truthy(xa_air_opt_h_facts_satisfy_p(F0, "pair")) of
+                                case (al_truthy(xa_air_opt_h_facts_satisfy_p(F0, "pair")) orelse
+                                    (al_truthy(xa_air_opt_h_facts_satisfy_p(F0, "list")) andalso
+                                        al_truthy(xa_air_opt_h_facts_non_nil_p(F0)))) of
                                     true -> [xa_air_opt_attrs_set(Attrs, "k0", "pair")];
                                     false -> case al_truthy(xa_air_opt_h_facts_non_nil_p(F0)) of
                                         true -> al_cons(xa_air_opt_attrs_set(Attrs, "non-nil", true), case (V =:= nil orelse V =:= []) of
@@ -3296,7 +3298,7 @@ xa_air_opt_h_inline_callee_ok_p(Fn, DataKinds) ->
             MaxInsts = case al_truthy(PureP) of
                 true -> case (Nrets > 1) of
                     true -> 64;
-                    false -> 360
+                    false -> 720
                 end;
                 false -> case (Nrets > 1) of
                     true -> 160;
@@ -3338,7 +3340,7 @@ xa_air_opt_h_inline_callee_ok_p(Fn, DataKinds) ->
                         true ->
                             (Nb =< case (Nrets > 1) of
                         true -> 12;
-                        false -> 180
+                        false -> 360
                     end);
                         false ->
                             (Nb =< case (Nrets > 1) of
@@ -5377,16 +5379,20 @@ xa_air_opt_h_known_clo_local(Funcs) ->
 
 %% Specialize known scalar calls, local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion.
 %% This is the x86-64 `-O2` M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls.
+%% Pass `data-kinds` into `xa-air-ipa-plist-mod` so module-data symbol escapes are respected.
 xa_air_opt_h_inline_m4b_fns(Funcs, DataKinds) ->
-    xa_air_opt_h_mv_stamp_fns_dk(
-        xa_air_w13b_promote_mod(
-            xa_air_ipa_ret_sroa(
-                xa_air_opt_h_inline_leaf_loops_fns(
-                    xa_air_ipa_spec_fixnum(
-                        xa_air_opt_h_inline_local_fns(
-                            xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(xa_air_opt_h_known_clo_local(Funcs), DataKinds), DataKinds),
-                            DataKinds
-                        )
+    xa_air_ipa_plist_mod(
+        xa_air_opt_h_mv_stamp_fns_dk(
+            xa_air_w13b_promote_mod(
+                xa_air_ipa_ret_sroa(
+                    xa_air_opt_h_inline_leaf_loops_fns(
+                        xa_air_ipa_spec_fixnum(
+                            xa_air_opt_h_inline_local_fns(
+                                xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(xa_air_opt_h_known_clo_local(Funcs), DataKinds), DataKinds),
+                                DataKinds
+                            )
+                        ),
+                        DataKinds
                     ),
                     DataKinds
                 ),
@@ -5406,12 +5412,15 @@ xa_air_opt_h_inline_mod(Hmod) ->
         false ->
             Funcs = xa_air_mod_funcs(Hmod),
             DataKinds = al_put(xa_air_opt_h_inline_build_data_kinds(xa_air_mod_data(Hmod), #{}), 'keep-frames', true),
-            Nfuns = xa_air_opt_h_mv_stamp_fns_dk(
-                xa_air_w13b_promote_mod(
-                    xa_air_ipa_ret_sroa(
-                        xa_air_opt_h_inline_leaf_loops_fns(
-                            xa_air_opt_h_inline_local_fns(
-                                xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(Funcs, DataKinds), DataKinds),
+            Nfuns = xa_air_ipa_plist_mod(
+                xa_air_opt_h_mv_stamp_fns_dk(
+                    xa_air_w13b_promote_mod(
+                        xa_air_ipa_ret_sroa(
+                            xa_air_opt_h_inline_leaf_loops_fns(
+                                xa_air_opt_h_inline_local_fns(
+                                    xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(Funcs, DataKinds), DataKinds),
+                                    DataKinds
+                                ),
                                 DataKinds
                             ),
                             DataKinds

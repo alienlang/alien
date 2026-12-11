@@ -1403,7 +1403,7 @@ xar_split_typed_param(Item) ->
         al_pairp(al_cdr(Item))) of
         true -> case al_null(al_cdr(al_cdr(Item))) of
             true -> {values, al_car(Item), true, al_car(al_cdr(Item)), nil, nil};
-            false -> case al_null(al_cdr(al_cdr(al_cdr(Item)))) of
+            false -> case (al_pairp(al_cdr(al_cdr(Item))) andalso al_null(al_cdr(al_cdr(al_cdr(Item))))) of
                 true -> {values, al_car(Item), true, al_car(al_cdr(Item)), true, al_car(al_cdr(al_cdr(Item)))};
                 false -> {values, '_', nil, nil, nil, nil}
             end
@@ -1651,7 +1651,7 @@ xar_strip_blk_cmts_list(Xs, Acc) ->
 
 %% Render a list of Alien type expressions into target-language type strings in order.
 xar_render_type_list_in(Tys, Lang, Kw, Env, Stbl, Acc) ->
-    case (Tys =:= nil orelse Tys =:= []) of
+    case (not (is_list(Tys) andalso Tys =/= [])) of
         true -> lists:reverse(Acc);
         false ->
             xar_render_type_list_in(
@@ -2153,7 +2153,7 @@ xar_struct_fields(Form, Stbl) ->
 
 %% Strip optional type annotations from struct/variant field specs, returning bare field name symbols.
 xar_field_names_loop(Fields, Acc) ->
-    case (Fields =:= nil orelse Fields =:= []) of
+    case (not (is_list(Fields) andalso Fields =/= [])) of
         true -> lists:reverse(Acc);
         false ->
             {values, Fnm, _Has, _Ty} = xar_split_typed_item(al_car(Fields)),
@@ -2162,7 +2162,7 @@ xar_field_names_loop(Fields, Acc) ->
 
 %% Extract raw field type expressions (`nil` for untyped or type-parameterized fields) from struct/variant specs.
 xar_field_tys_loop(Fields, Tpset, Acc) ->
-    case (Fields =:= nil orelse Fields =:= []) of
+    case (not (is_list(Fields) andalso Fields =/= [])) of
         true -> lists:reverse(Acc);
         false ->
             {values, _Fnm, HasTy, Ty} = xar_split_typed_item(al_car(Fields)),
@@ -2537,7 +2537,7 @@ xar_prescan_expr_loop(Stk, Sx, Jt, Sp, Pm, Io) ->
 %% Check whether any field of a `data` variant sanitizes to a candidate JS/TS discriminant property
 %% name.
 xar_data_fields_have_name_p(Fields, Target, Kw) ->
-    case (Fields =:= nil orelse Fields =:= []) of
+    case (not (is_list(Fields) andalso Fields =/= [])) of
         true -> nil;
         false ->
             {values, Fsym, _Has, _Ty} = xar_split_typed_item(al_car(Fields)),
@@ -2550,7 +2550,7 @@ xar_data_fields_have_name_p(Fields, Target, Kw) ->
 
 %% Check whether any variant of an ADT already uses a candidate discriminant property name.
 xar_data_variants_have_field_p(Variants, Target, Kw) ->
-    case (Variants =:= nil orelse Variants =:= []) of
+    case (not (is_list(Variants) andalso Variants =/= [])) of
         true -> nil;
         false ->
             V = al_car(Variants),
@@ -2576,7 +2576,7 @@ xar_data_pick_dtag(Variants) ->
 %% Mark which variant fields recursively reference the enclosing ADT so Rust rendering wraps them in
 %% `Box<T>`.
 xar_data_self_flags(Fields, Tlow, Acc) ->
-    case (Fields =:= nil orelse Fields =:= []) of
+    case (not (is_list(Fields) andalso Fields =/= [])) of
         true -> lists:reverse(Acc);
         false ->
             {values, _Fsym, HasTy, Ty} = xar_split_typed_item(al_car(Fields)),
@@ -3311,7 +3311,7 @@ xar_mod_add_struct_def_names(Mdefs, Slow, Fnames) ->
 %% Register ADT variant constructors, `-p` predicates, and `<variant>-<field>` accessors in an inline
 %% module's definition set.
 xar_mod_add_data_var_defs(Mdefs, Variants) ->
-    case (Variants =:= nil orelse Variants =:= []) of
+    case (not (is_list(Variants) andalso Variants =/= [])) of
         true -> Mdefs;
         false ->
             V = al_car(Variants),
@@ -3398,7 +3398,7 @@ xar_data_var_raws(Vs, Acc) ->
 %% Register every variant of a `data` ADT in the symbol table with its fields, owning ADT, recursion
 %% flags, and PascalCase base.
 xar_prescan_data_variants(Tlow, Variants, Stbl, Cases, ModPfx) ->
-    case (Variants =:= nil orelse Variants =:= []) of
+    case (not (is_list(Variants) andalso Variants =/= [])) of
         true -> Stbl;
         false ->
             V = al_car(Variants),
@@ -3930,7 +3930,7 @@ xar_trait_pascal(Traw, Stbl, Kw) ->
 %% First pre-scan pass registering inline modules, exports, defs, `struct`/`data` headers, type
 %% parameters, and ADT variants.
 xar_prescan_type_hdrs_loop(Forms, Stbl, Cases, ModPfx) ->
-    case (Forms =:= nil orelse Forms =:= []) of
+    case (not (is_list(Forms) andalso Forms =/= [])) of
         true -> Stbl;
         false ->
             F = al_car(Forms),
@@ -4143,7 +4143,7 @@ xar_mod_ctx_apply_import(Ctx, F, Stbl) ->
 %% Second pre-scan pass resolving `struct` field lists (now that all type headers are known) and
 %% registering struct accessors.
 xar_prescan_type_fields_loop(Forms, Stbl, ModCtx, ModPfx) ->
-    case (Forms =:= nil orelse Forms =:= []) of
+    case (not (is_list(Forms) andalso Forms =/= [])) of
         true -> Stbl;
         false ->
             F = al_car(Forms),
@@ -4207,7 +4207,7 @@ xar_prescan_param_preds(Ps, Acc) ->
 %% Third pre-scan pass counting functions, types, effectful definitions, and effectful primitives
 %% across top-level and module bodies.
 xar_prescan_top_loop_mod(Forms, Df, St, Ef, Sx, Jt, Sp, Pm, Io, Stbl, Cases, ModCtx, ModPfx) ->
-    case (Forms =:= nil orelse Forms =:= []) of
+    case (not (is_list(Forms) andalso Forms =/= [])) of
         true -> al_vec([Df, St, Ef, Sx, Jt, Sp, Pm, Stbl, Io]);
         false ->
             F = al_car(Forms),

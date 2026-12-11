@@ -1330,7 +1330,7 @@ export function xarCppRenderRecvMatchStmt(clauses: unknown, mode: unknown, lvl: 
 
 /** Render a sequence of Alien body forms into C++20 statements in `ret`, `ret-typed`, or `void` mode. */
 export function xarCppRenderStmts(stmts: unknown, mode: unknown, lvl: unknown, env: unknown, stbl: unknown, multiRet: unknown, acc: unknown): unknown {
-  if ((stmts === null)) {
+  if ((!pairp(stmts))) {
     return bytesConcat(reverse(cons(xarCppEmitNilFallback(mode, lvl, env, stbl, multiRet), acc)));
   } else {
     const cur = head(stmts);
@@ -2070,7 +2070,7 @@ export function xarCppRenderDefunEnv(form: unknown, kindTag: unknown, env0: unkn
 
 /** Prepare deduplicated C++20 struct field names, constructor param names, and field types (boxing recursive/incomplete types in `AlBox<T>`). */
 export function xarCppPrepStructFields(fields: unknown, env: unknown, stbl: unknown, kw: unknown, tpset: unknown, boxSet: unknown, accFn: unknown, accPn: unknown, accT: unknown, seenF: unknown): unknown {
-  if ((fields === null)) {
+  if ((!pairp(fields))) {
     return [reverse(accFn), reverse(accPn), reverse(accT)];
   } else {
     const [fsym, hasTy, ty] = xarSplitTypedItem(head(fields));

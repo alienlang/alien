@@ -1303,7 +1303,18 @@ pub fn xar_render_compound_expr(expr: Val, env: Val, stbl: Val, lang: Val) -> Va
     let hn = hd.to_string();
     if (al_truthy(&(xar_pjtr_m_str_in(hn, "let", "par-let", "let*", "mv-let", "bind", "case", "match", "recv-match"))) ||
         al_truthy(&(xar_monadic_form_p(expr)))) {
-        if al_truthy(&(xar_str_eq2(lang, "js", "ts"))) {
+        let bad_arity = if (!al_truthy(&(xar_monadic_form_p(expr)))) {
+            if al_truthy(&(xar_str_eq2(hn, "mv-let", "bind"))) {
+                (!(pairp(args) && pairp(tail(args))))
+            } else {
+                (!pairp(args))
+            }
+        } else {
+            None
+        };
+        if al_truthy(&(bad_arity)) {
+            xar_lit_nil(lang)
+        } else if al_truthy(&(xar_str_eq2(lang, "js", "ts"))) {
             let bstr = xar_render_stmts(vec![expr], "ret", 1, env, stbl, lang, None);
             concat("(() => {\n", bstr, "})()")
         } else if (lang == "rust") {
@@ -1318,24 +1329,16 @@ pub fn xar_render_compound_expr(expr: Val, env: Val, stbl: Val, lang: Val) -> Va
         } else if al_truthy(&(xar_str_eq2(hn, "mv-let", "bind"))) {
             xar_py_mvlet_expr(head(args), head(tail(args)), tail(tail(args)), env, stbl)
         } else if (hn == "case") {
-            if args.is_none() {
-                "None"
-            } else {
-                let (kv, env2) = xar_env_alloc(sym("__xar_k"), env, "py", true);
-                let kstr = xar_render_expr(head(args), env, stbl, "py");
-                let body_s = xar_py_case_expr_loop(kv, tail(args), env2, stbl);
-                concat("(lambda ", kv, ": ", body_s, ")(", kstr, ")")
-            }
+            let (kv, env2) = xar_env_alloc(sym("__xar_k"), env, "py", true);
+            let kstr = xar_render_expr(head(args), env, stbl, "py");
+            let body_s = xar_py_case_expr_loop(kv, tail(args), env2, stbl);
+            concat("(lambda ", kv, ": ", body_s, ")(", kstr, ")")
         } else if (hn == "match") {
-            if args.is_none() {
-                "None"
-            } else {
-                let is_adt = xar_match_adt_in_p(tail(args), env, stbl);
-                let (mv, env2) = xar_env_alloc(sym("__xar_m"), env, "py", true);
-                let mstr = xar_render_expr(head(args), env, stbl, "py");
-                let body_s = xar_py_match_expr_loop(mv, tail(args), env2, stbl, is_adt);
-                concat("(lambda ", mv, ": ", body_s, ")(", mstr, ")")
-            }
+            let is_adt = xar_match_adt_in_p(tail(args), env, stbl);
+            let (mv, env2) = xar_env_alloc(sym("__xar_m"), env, "py", true);
+            let mstr = xar_render_expr(head(args), env, stbl, "py");
+            let body_s = xar_py_match_expr_loop(mv, tail(args), env2, stbl, is_adt);
+            concat("(lambda ", mv, ": ", body_s, ")(", mstr, ")")
         } else {
             xar_py_recv_match_expr(args, env, stbl)
         }

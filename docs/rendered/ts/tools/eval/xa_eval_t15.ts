@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 229 fns, 0 structs | 1 effectful]
+// [Alien pure view (ts) | 228 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2363,10 +2363,8 @@ function xaeT15CollectLoop(forms: unknown, smap: unknown, traits: unknown, impls
       return xaeT15CollectLoop(tail(forms), smap, traits, ni, methods, fsigs);
     } else if (((al_equal(h, "struct") || al_equal(h, "defstruct")) && pairp(tail(f)))) {
       return xaeT15CollectLoop(tail(forms), xaeT15rRegStruct(f, xaeT18bRegStructCtor(f, smap)), traits, impls, methods, fsigs);
-    } else if ((al_equal(h, "data") && pairp(tail(f)) && symbolp(head(tail(f))) && (!(head(tail(f)) === null)))) {
-      const dn = stringDowncase(al_str(head(tail(f))));
-      const smap2 = xaeT15RegDataCtors(tail(tail(f)), dn, smap);
-      return xaeT15CollectLoop(tail(forms), smap2, traits, impls, methods, fsigs);
+    } else if ((al_equal(h, "data") && pairp(tail(f)))) {
+      return xaeT15CollectLoop(tail(forms), xaeT15RegDataForm(f, smap), traits, impls, methods, fsigs);
     } else if ((al_truthy(xaeImplDefHeadP((pairp(f) ? head(f) : null))) &&
       pairp(tail(f)) &&
       pairp(tail(tail(f))))) {
@@ -2379,23 +2377,6 @@ function xaeT15CollectLoop(forms: unknown, smap: unknown, traits: unknown, impls
     } else {
       return xaeT15CollectLoop(tail(forms), smap, traits, impls, methods, fsigs);
     }
-  }
-}
-
-/** Registers non-generic ADT variant constructors into `smap` under `__t15_ctor:<vname>` for raw type inference. */
-// local
-function xaeT15RegDataCtors(vs: unknown, dn: string, smap: unknown): unknown {
-  if ((!pairp(vs))) {
-    return smap;
-  } else {
-    const v = head(vs);
-    const vsym = ((pairp(v) && symbolp(head(v)) && (!(head(v) === null))) ? head(v) : ((symbolp(v) && (!(v === null))) ? v : null));
-    const sm2 = (
-      (vsym === null)
-        ? smap
-        : mapPut(smap, stringToSymbol(("__t15_ctor:" + stringDowncase(al_str(vsym)))), stringToSymbol(dn))
-    );
-    return xaeT15RegDataCtors(tail(vs), dn, sm2);
   }
 }
 
@@ -4046,18 +4027,18 @@ function xaeT15StampCaseCls(cls: unknown, env: unknown, want: unknown, scope: un
   }
 }
 
-/** Stamps `match`/`recv-match` arms, shadowing pattern variables and threading `want` into each arm body. */
+/** Stamps `match`/`recv-match` arms, binding pattern variables against `scr-ty` and threading `want` into each arm body. */
 // local
-function xaeT15StampMatchCls(cls: unknown, env: unknown, want: unknown, scope: unknown, ctx: unknown, acc: unknown): unknown {
+function xaeT15StampMatchCls(scrTy: unknown, cls: unknown, env: unknown, want: unknown, scope: unknown, ctx: unknown, acc: unknown): unknown {
   if ((!pairp(cls))) {
     return reverse(acc);
   } else {
     const cl = head(cls);
-    return xaeT15StampMatchCls(tail(cls), env, want, scope, ctx, cons(
+    return xaeT15StampMatchCls(scrTy, tail(cls), env, want, scope, ctx, cons(
       (
         (pairp(cl) && pairp(tail(cl)))
           ? (() => {
-            const env2 = xaeT15ShadowPatVars(head(cl), env);
+            const env2 = xaeT15BindPatEnv(head(cl), scrTy, env, ctx);
             return cons(head(cl), xaeT15StampSeq(tail(cl), env2, want, scope, ctx, null));
           })()
           : cl
@@ -4523,18 +4504,63 @@ function xaeT15StampExpr(e: unknown, env: unknown, want: unknown, scope: unknown
       }
     } else if (al_equal(h, "match")) {
       if (pairp(args)) {
-        return cons(
-          head(e),
-          cons(
-            xaeT15StampExpr(head(args), env, null, scope, ctx),
-            xaeT15StampMatchCls(tail(args), env, want, scope, ctx, null)
-          )
-        );
+        const sscr = xaeT15StampExpr(head(args), env, null, scope, ctx);
+        const scrTy = xaeT15InferRawTy(sscr, env, ctx);
+        return cons(head(e), cons(sscr, xaeT15StampMatchCls(scrTy, tail(args), env, want, scope, ctx, null)));
       } else {
         return e;
       }
     } else if (al_equal(h, "recv-match")) {
-      return cons(head(e), xaeT15StampMatchCls(args, env, want, scope, ctx, null));
+      return cons(head(e), xaeT15StampMatchCls(null, args, env, want, scope, ctx, null));
+    } else if ((al_equal(h, "if-some") || al_equal(h, "when-some"))) {
+      if ((pairp(args) && pairp(head(args)))) {
+        const spec = head(args);
+        const env2 = xaeT15BindSomeEnv(spec, env, ctx);
+        if ((al_equal(h, "if-some") && pairp(tail(args)))) {
+          return cons(
+            head(e),
+            cons(
+              spec,
+              cons(
+                xaeT15StampExpr(head(tail(args)), env2, want, scope, ctx),
+                xaeT15StampSeq(tail(tail(args)), env, want, scope, ctx, null)
+              )
+            )
+          );
+        } else {
+          return cons(head(e), cons(spec, xaeT15StampSeq(tail(args), env2, w, scope, ctx, null)));
+        }
+      } else {
+        return e;
+      }
+    } else if ((al_equal(h, "if-match") || al_equal(h, "when-match"))) {
+      if ((pairp(args) && pairp(tail(args)))) {
+        const sscr = xaeT15StampExpr(head(tail(args)), env, null, scope, ctx);
+        const scrTy = xaeT15InferRawTy(sscr, env, ctx);
+        const env2 = xaeT15BindPatEnv(head(args), scrTy, env, ctx);
+        if ((al_equal(h, "if-match") && pairp(tail(tail(args))))) {
+          return cons(
+            head(e),
+            cons(
+              head(args),
+              cons(
+                sscr,
+                cons(
+                  xaeT15StampExpr(nth(2n, args), env2, want, scope, ctx),
+                  xaeT15StampSeq(tail(tail(tail(args))), env, want, scope, ctx, null)
+                )
+              )
+            )
+          );
+        } else {
+          return cons(
+            head(e),
+            cons(head(args), cons(sscr, xaeT15StampSeq(tail(tail(args)), env2, w, scope, ctx, null)))
+          );
+        }
+      } else {
+        return e;
+      }
     } else if ((al_equal(h, "when") || al_equal(h, "unless"))) {
       if (pairp(args)) {
         return cons(

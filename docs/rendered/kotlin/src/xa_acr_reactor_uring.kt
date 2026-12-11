@@ -1973,7 +1973,7 @@ private fun xaAcrReactorUringSubmitRoutines(): Any? {
                                                     "and",
                                                     listOf(
                                                         "==",
-                                                        listOf("and", listOf("load-acq", "i64", listOf("i64->ptr", "sp"), 16L), 255L),
+                                                        listOf("and", listOf("load-acq", "i64", listOf("i64->ptr", "sp"), 16L), 65535L),
                                                         "owner"
                                                     ),
                                                     listOf("==", listOf("load", "i64", listOf("i64->ptr", "sp"), 24L), "id")
@@ -2194,7 +2194,11 @@ private fun xaAcrReactorUringSubmitRoutines(): Any? {
                     ),
                     listOf("sp", "i64", listOf("call", "rt_acr_reactor_fdst_ptr", "fd"))
                 ),
-                listOf("if", listOf("or", listOf("==", "r", 0L), listOf("==", "sp", 0L)), listOf("ret", 0L)),
+                listOf(
+                    "if",
+                    listOf("or", listOf("==", "r", 0L), listOf("==", "sp", 0L), listOf("u>=", "fd", 65536L)),
+                    listOf("ret", 0L)
+                ),
                 listOf(
                     "let",
                     listOf(
@@ -2292,6 +2296,7 @@ private fun xaAcrReactorUringWatchRoutines(): Any? {
             "->",
             listOf("i64"),
             listOf("attrs", "noguard"),
+            listOf("if", listOf("u>=", "fd", 65536L), listOf("ret", 0L)),
             listOf(
                 "let",
                 listOf(listOf("old_id", "i64", listOf("load", "i64", listOf("i64->ptr", "sp"), 24L))),
@@ -2755,7 +2760,7 @@ private fun xaAcrReactorUringHarvestRoutines(): Any? {
                                     listOf("==", "sp", 0L),
                                     listOf(
                                         "!=",
-                                        listOf("and", listOf("load-acq", "i64", listOf("i64->ptr", "sp"), 16L), 255L),
+                                        listOf("and", listOf("load-acq", "i64", listOf("i64->ptr", "sp"), 16L), 65535L),
                                         "owner"
                                     ),
                                     listOf("!=", listOf("load", "i64", listOf("i64->ptr", "sp"), 24L), "id")

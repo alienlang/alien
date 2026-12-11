@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 251 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 252 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2334,24 +2334,20 @@ pub fn xa_cwh_apply_defs(defs: Val, sqs: Val, eh: Val, acc: Val) -> Val {
     }
 }
 
-/// Parameter specs with `(kind map)` added to each parameter holding a verified record hypothesis.
+/// Parameter specs with `(kind map)` / `(kind list)` added for verified record / proper-list hypotheses.
 pub fn xa_cwh_map_facts(ps: Val, hs: Val, acc: Val) -> Val {
     if (!pairp(ps)) {
         reverse(acc)
     } else {
         let p = head(ps);
         let f0 = (if (pairp(p) && pairp(tail(p)) && pairp(tail(tail(p)))) { nth(2, p) } else { None });
-        let mf = vec!["kind", "map"];
-        let rec_p = if pairp(hs) {
-            if al_truthy(&(xa_rec_cw_k_p(head(hs)))) {
-                (pairp(p) && (pairp(tail(p)) && (!(al_truthy(&(xa_air_h2l_bce_mem_fact_p(mf, f0)))))))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        xa_cwh_map_facts(tail(ps), (if pairp(hs) { tail(hs) } else { None }), cons((if al_truthy(&(rec_p)) { vec![nth(0, p), nth(1, p), cons(mf, f0)] } else { p }), acc))
+        let h = (if pairp(hs) { head(hs) } else { None });
+        let nf = (if al_truthy(&(xa_rec_cw_k_p(h))) { vec!["kind", "map"] } else { (if (h == "plist") { vec!["kind", "list"] } else { None }) });
+        let add_p = (
+            (!nf.is_none()) &&
+            (pairp(p) && (pairp(tail(p)) && (!(al_truthy(&(xa_air_h2l_bce_mem_fact_p(nf, f0)))))))
+        );
+        xa_cwh_map_facts(tail(ps), (if pairp(hs) { tail(hs) } else { None }), cons((if al_truthy(&(add_p)) { vec![nth(0, p), nth(1, p), cons(nf, f0)] } else { p }), acc))
     }
 }
 
@@ -4890,6 +4886,13 @@ pub fn xa_air_opt_l_fns_pre_loop(fns: Val, acc: Val) -> Val {
     }
 }
 
+/// Run module-wide AIR-L `(len-is K)` + `(range lo hi)` IPA and x86-64 `"sv-nomv"` promotion before post-PTW passes.
+pub fn xa_air_ptw_post_fns_data(fns: Val, mod_data: Val) -> Val {
+    let fns1 = xa_air_ipa_len_range_l_mod(fns, mod_data);
+    let fns2 = xa_air_ipa_svnm_promote_x64(fns1);
+    xa_air_ptw_post_fns(fns2, None)
+}
+
 pub fn xa_air_ptw_post_fns(fns: Val, acc: Val) -> Val {
     if fns.is_none() {
         reverse(acc)
@@ -5231,7 +5234,7 @@ pub fn xa_air_opt_l_match_sar3_add(a0: Val, def_m: Val, valtbl: Val, blocks: Val
                 al_eq(xa_air_v_op_tag(nth(1, ds)), sym("var"))) {
                 let xnm = xa_air_v_op_arg1(nth(1, ds));
                 let ent = valtbl.get(xnm);
-                let dty = (if (pairp(ent) && (!(nth(0, ent)).is_none())) { (nth(0, ent)).to_string() } else { "" });
+                let dty = (if (pairp(ent) && (!(nth(1, ent)).is_none())) { (nth(1, ent)).to_string() } else { "" });
                 let dop = (if (pairp(ent) && (!(nth(5, ent)).is_none())) { (nth(5, ent)).to_string() } else { "" });
                 let site = if ((dty == "i64") && ((dop == "l.sext") || (dop == "l.zext"))) {
                     xa_air_opt_licm_site(xnm, valtbl, blocks)

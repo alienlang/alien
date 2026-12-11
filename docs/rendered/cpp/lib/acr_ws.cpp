@@ -630,6 +630,7 @@ using WsReaperReply = std::variant<WsReaperStopped>;
 // namespace sup = acr_supervisor  (import acr_supervisor)
 // namespace tls = acr_tls  (import acr_tls)
 // namespace wire = acr_ws_wire  (import acr_ws_wire)
+// namespace h1x = http1_lex  (import http1_lex)
 
 /// Configuration options for WebSocket servers, upgrades, and clients.
 /// max-frame-bytes caps both single frames and reassembled fragmented messages (default 4 MiB).
@@ -1847,13 +1848,13 @@ struct WssRdOut;
   }
 }
 
-/// Return t if Host header value is non-empty, trimmed, and free of whitespace, CR, LF, or control bytes.
+/// Return t if Host header value is a non-empty, OWS-trimmed, valid RFC 9110 host[:port].
 // local
 [[nodiscard]] bool ws_valid_host_p(std::string host) {
   const auto trimmed = wire::trim_ows(host);
   return ((al_len(trimmed) > int64_t{0}) &&
     al_equal(trimmed, host) &&
-    al_truthy(wire::wire_atom_p(trimmed)));
+    al_truthy(h1x::valid_host_value_p(trimmed)));
 }
 
 /// Bind path and hdrs from a parsed HTTP/1.1 Upgrade request head (hdrs is nil unless the request line and
@@ -2161,7 +2162,7 @@ struct WssRdOut;
   return ws_upgrade_impl(fd, opts, std::nullopt);
 }
 
-/// Validate HTTP/1.1 101 Switching Protocols response status line.
+/// Validate HTTP/1.1 101 Switching Protocols response status line, rejecting CTL/DEL bytes in the reason phrase.
 // local
 [[nodiscard]] bool ws_status_101_p(std::string line) {
   const auto sp1 = al_bytes_find_byte(line, int64_t{0}, int64_t{32});
@@ -2171,7 +2172,10 @@ struct WssRdOut;
     const auto ver = al_sub(line, int64_t{0}, sp1);
     const auto sp2 = al_bytes_find_byte(line, al_fx_add(sp1, int64_t{1}), int64_t{32});
     const auto code = al_if((sp2 >= int64_t{0}), [&]() { return al_sub(line, al_fx_add(sp1, int64_t{1}), sp2); }, [&]() { return al_sub(line, al_fx_add(sp1, int64_t{1}), al_len(line)); });
-    return (al_equal(ver, "HTTP/1.1") && al_equal(code, "101"));
+    return (al_equal(ver, "HTTP/1.1") &&
+      al_equal(code, "101") &&
+      ((sp2 < int64_t{0}) ||
+        al_truthy(h1x::all_field_bytes_loop(line, al_fx_add(sp2, int64_t{1}), al_len(line)))));
   }
 }
 

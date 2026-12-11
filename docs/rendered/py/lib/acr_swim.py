@@ -259,9 +259,11 @@ def acr_swim__swim_dead_cap() -> int:
 def acr_swim__swim_relay_cap() -> int:
     return 64
 
-# DEAD records are retired once dead for 20x the configured suspicion timeout.
+# DEAD records are retired once dead for 20x the configured suspicion timeout, clamped against 61-bit overflow.
 def acr_swim__swim_dead_retention_ns(cfg: AcrSwim__SwimConfig) -> int:
-    return al_wrap((al_wrap((20 * acr_swim__swimconfig_suspect_timeout_ms(cfg))) * 1000000))
+    ms0 = acr_swim__swimconfig_suspect_timeout_ms(cfg)
+    ms = (0 if (ms0 <= 0) else (2882303761 if (ms0 > 2882303761) else ms0))
+    return al_wrap((al_wrap((20 * ms)) * 1000000))
 
 # Return default SWIM protocol timings suitable for local and emulated clusters.
 def acr_swim__swim_default_config() -> AcrSwim__SwimConfig:
@@ -371,10 +373,15 @@ def acr_swim__status_rank(st: AcrSwim__SwimStatus) -> int:
     else:
         return None
 
-# Convert milliseconds to nanoseconds.
+# Convert non-negative milliseconds to nanoseconds, clamped against 61-bit fixnum overflow.
 # local
 def acr_swim__ms_to_ns(ms: int) -> int:
-    return al_wrap((ms * 1000000))
+    if (ms <= 0):
+        return 0
+    elif (ms > 57646075230):
+        return 57646075230000000
+    else:
+        return al_wrap((ms * 1000000))
 
 # Return the minimum of two fixnums.
 # local

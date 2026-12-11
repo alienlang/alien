@@ -243,7 +243,11 @@ func xarErlRenderDefun(form any, isLocal any, isMacro any, env0 any, stbl any, d
 	tparamsAll, evars := xarPartitionTparams(tparams0)
 	lenvs := xarT12LenTparams(form, tparamsAll)
 	tparams := xarT12StripLenTps(tparamsAll, lenvs, nil)
-	params := xarAppendFast(xarT15ErlWhereParams(alHead(alTail(form))), alHead(alTail(alTail(form))))
+	rawPs := alHead(alTail(alTail(form)))
+	params := xarAppendFast(
+		xarT15ErlWhereParams(alHead(alTail(form))),
+		func() any { if alTruthy(xarProperListP(rawPs)) { return rawPs }; return nil }(),
+	)
 	rest := alTail(alTail(alTail(form)))
 	kw := xarErlEnvKw(env0)
 	cm := xarErlEnvCurmod(env0)
@@ -336,7 +340,7 @@ func xarErlRenderDefun(form any, isLocal any, isMacro any, env0 any, stbl any, d
 // Collect `(raw-field-str . mangled-field-atom)` pairs so getters/updaters derive names from raw
 // Alien field spellings while record patterns match the mangled Erlang field atoms.
 func xarErlStructFieldPairs(fields any, kw any, acc any) any {
-	if (fields == nil) {
+	if (!pairp(fields)) {
 		return reverse(acc)
 	} else {
 		fsym, _, _ := xarSplitTypedItem(alHead(fields))
@@ -442,6 +446,8 @@ func xarErlDataVarType(v any, env any, stbl any, tpset any) any {
 	kw := xarErlEnvKw(env)
 	if symbolp(v) {
 		return alCat("{", xarErlAdtTag(alStr(v), kw), "}")
+	} else if (!pairp(v)) {
+		return "any()"
 	} else {
 		vraw := alStr(alHead(v))
 		tag := xarErlAdtTag(vraw, kw)
@@ -456,7 +462,7 @@ func xarErlDataVarType(v any, env any, stbl any, tpset any) any {
 
 // Render the field types of an ADT variant into Erlang Dialyzer type strings, defaulting untyped fields to `any()`.
 func xarErlDataFieldTypes(fields any, env any, stbl any, tpset any, acc any) any {
-	if (fields == nil) {
+	if (!pairp(fields)) {
 		return reverse(acc)
 	} else {
 		_, hasTy, ty := xarSplitTypedItem(alHead(fields))
@@ -472,7 +478,7 @@ func xarErlDataFieldTypes(fields any, env any, stbl any, tpset any, acc any) any
 
 // Render all variants of a `(data ...)` sum type into `{tag, ...}` Erlang tagged-tuple type expressions.
 func xarErlDataVariantsTypes(vs any, env any, stbl any, tpset any, acc any) any {
-	if (vs == nil) {
+	if (!pairp(vs)) {
 		return reverse(acc)
 	} else {
 		return xarErlDataVariantsTypes(
