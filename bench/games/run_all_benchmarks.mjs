@@ -100,7 +100,7 @@ async function main() {
       node_v8: nodeBench.g2a_collide_200,
       bun_jsc: bunBench.g2a_collide_200 || bunBench,
       go_wasm_gc_divider: goBench.status === 'PASS' ? goBench.g2 : goBench,
-      compiler_ceiling_note: 'In O(n^2) pairwise scan with conditional f64-vec-set writes, current Wasm32 backend emits 11 rt_w1d_vec_writable + 28 __wasm_chk8 checks per inner loop (~104 us/tick, 159x under 16.67 ms 60 Hz budget).',
+      compiler_ceiling_note: 'Read-only single-latch g2-find-hit (&f64-vec) makes Alien Wasm32 #1 on Node V8 (1.33x vs JS, 1.83x vs Go); on Bun JSC remaining per-load f64-vec length checks leave a small gap vs JS Float64Array while staying >225x under 16.67 ms 60 Hz budget.',
     },
     g3_payload_footprint: {
       plasma_rift_wasm: gz9('build/games/plasma_rift.wasm'),
