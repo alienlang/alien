@@ -1,96 +1,119 @@
 {
   "schema_version": 1,
-  "opt_level": "-O1 --verify-ir --wasm-strip --wasm-min-pages 16 (eager: --wasm-compact --wasm-stack-size 512; workers: --wasm-stack-size 256)",
+  "opt_level": "-O1 --verify-ir --wasm-strip --wasm-min-pages 16 (eager: --wasm-compact --wasm-stack-size 512; warehouse/ml: --wasm-compact --wasm-stack-size 256; llm: --wasm-stack-size 256)",
   "bundle_sizes": {
     "wasm_modules": {
       "alien_os.wasm": {
-        "raw_bytes": 285632,
-        "gz9_bytes": 108966,
+        "raw_bytes": 285622,
+        "gz9_bytes": 108975,
         "init_ram_mib": 1,
         "imports": 0
       },
       "alien_touch_vm_dev.wasm": {
-        "raw_bytes": 117654,
-        "gz9_bytes": 54019,
+        "raw_bytes": 113586,
+        "gz9_bytes": 51634,
         "init_ram_mib": 0.31,
         "imports": 0
       },
       "alien_touch_compiler.wasm": {
-        "raw_bytes": 228248,
-        "gz9_bytes": 83078,
+        "raw_bytes": 228424,
+        "gz9_bytes": 83189,
         "init_ram_mib": 1,
         "imports": 0
       },
       "alienpic_backend.wasm": {
-        "raw_bytes": 532246,
-        "gz9_bytes": 197092,
+        "raw_bytes": 533208,
+        "gz9_bytes": 197471,
         "init_ram_mib": 1,
         "imports": 0
       },
       "alienpic_warehouse.wasm": {
-        "raw_bytes": 1850403,
-        "gz9_bytes": 590043,
-        "init_ram_mib": 5.5,
+        "raw_bytes": 1096280,
+        "gz9_bytes": 388523,
+        "init_ram_mib": 1,
         "imports": 0
       },
       "alienpic_ml.wasm": {
-        "raw_bytes": 718317,
-        "gz9_bytes": 256367,
-        "init_ram_mib": 5.5,
+        "raw_bytes": 266482,
+        "gz9_bytes": 110821,
+        "init_ram_mib": 1,
         "imports": 0
       },
       "alienpic_llm.wasm": {
-        "raw_bytes": 419632,
-        "gz9_bytes": 154959,
+        "raw_bytes": 419676,
+        "gz9_bytes": 155020,
         "init_ram_mib": 5.44,
         "imports": 0
       }
     },
-    "wasm_total_raw_bytes": 4152132,
-    "wasm_total_gz9_bytes": 1444524,
-    "wasm_total_init_ram_mib": 19.75,
-    "web_shell_raw_bytes": 339066,
-    "web_shell_gz9_bytes": 104980,
+    "wasm_total_raw_bytes": 2943278,
+    "wasm_total_gz9_bytes": 1095633,
+    "wasm_total_init_ram_mib": 10.75,
+    "web_shell_raw_bytes": 323146,
+    "web_shell_gz9_bytes": 99460,
     "packs_total_bytes": 892414
   },
   "runtimes": {
     "node-v24.19.0": {
       "runtime": "node-v24.19.0",
-      "compiler_ambc_ms": 10.34,
+      "compiler_ambc_ms": 10.06,
       "compiler_ambc_bytes": 12452,
-      "backend_aql_ms": 1.17,
-      "backend_ssr_ms": 0.65,
-      "warehouse_40k_funnel_ms": 10.01,
-      "warehouse_40k_join_ms": 61.26,
-      "warehouse_40k_cte_window_ms": 10.46,
-      "warehouse_40k_funnel_cold_ms": 110.02,
-      "warehouse_40k_join_cold_ms": 123.46,
-      "warehouse_40k_cte_window_cold_ms": 74.61,
-      "ml_dcnv2_step48_ms": 16.66,
-      "llm_minigpt_gen_ms": 6.68,
-      "llm_minigpt_gen_cold_ms": 117.12,
+      "backend_aql_ms": 1.05,
+      "backend_ssr_ms": 0.6,
+      "warehouse_40k_funnel_ms": 6.89,
+      "warehouse_40k_join_ms": 8.34,
+      "warehouse_40k_cte_window_ms": 6.55,
+      "warehouse_40k_funnel_cold_ms": 149.47,
+      "warehouse_40k_join_cold_ms": 111.06,
+      "warehouse_40k_cte_window_cold_ms": 109.92,
+      "ml_dcnv2_step48_ms": 2.49,
+      "llm_minigpt_gen_ms": 6.64,
+      "llm_minigpt_gen_cold_ms": 107.43,
       "llm_minigpt_tokens": 4,
-      "llm_minigpt_tok_per_sec": 598.8,
-      "os_snapshot_10dom_ms": 2.34
+      "llm_minigpt_tok_per_sec": 602.4,
+      "os_snapshot_10dom_ms": 2.32
     },
     "bun-1.3.11": {
       "runtime": "bun-1.3.11",
-      "compiler_ambc_ms": 12.23,
+      "compiler_ambc_ms": 12.2,
       "compiler_ambc_bytes": 12452,
-      "backend_aql_ms": 1.39,
-      "backend_ssr_ms": 0.74,
-      "warehouse_40k_funnel_ms": 11.42,
-      "warehouse_40k_join_ms": 63.84,
-      "warehouse_40k_cte_window_ms": 11.82,
-      "warehouse_40k_funnel_cold_ms": 125.27,
-      "warehouse_40k_join_cold_ms": 144.65,
-      "warehouse_40k_cte_window_cold_ms": 80.12,
-      "ml_dcnv2_step48_ms": 18.7,
-      "llm_minigpt_gen_ms": 6.96,
-      "llm_minigpt_gen_cold_ms": 139.23,
+      "backend_aql_ms": 1.56,
+      "backend_ssr_ms": 0.63,
+      "warehouse_40k_funnel_ms": 7.89,
+      "warehouse_40k_join_ms": 8.79,
+      "warehouse_40k_cte_window_ms": 7.78,
+      "warehouse_40k_funnel_cold_ms": 179.63,
+      "warehouse_40k_join_cold_ms": 140.33,
+      "warehouse_40k_cte_window_cold_ms": 130.06,
+      "ml_dcnv2_step48_ms": 3.36,
+      "llm_minigpt_gen_ms": 6.71,
+      "llm_minigpt_gen_cold_ms": 121.63,
       "llm_minigpt_tokens": 4,
-      "llm_minigpt_tok_per_sec": 574.7,
-      "os_snapshot_10dom_ms": 1.94
+      "llm_minigpt_tok_per_sec": 596.1,
+      "os_snapshot_10dom_ms": 1.81
     }
+  },
+  "browser_validation": {
+    "engine": "Apple WebKit (WKWebView) + Mobile Safari on iOS 27.0 Simulator (iPhone 18 Pro)",
+    "viewports_px": [
+      [
+        390,
+        844
+      ],
+      [
+        1280,
+        860
+      ]
+    ],
+    "shared_permalink_hydrated": true,
+    "console_errors": 0,
+    "page_errors": 0,
+    "csp_violations": 0,
+    "horizontal_overflow_px": 0,
+    "safari_http_requests_200": 46,
+    "safari_http_errors": 0,
+    "os_domains_active": 5,
+    "ml_eval_eng_auc": 0.841,
+    "ml_eval_vir_auc": 0.685
   }
 }

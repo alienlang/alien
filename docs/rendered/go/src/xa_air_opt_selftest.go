@@ -3080,6 +3080,32 @@ func xaAirOptStScanIvSelftest() any {
 						), []any{[]any{0, "fn"}, []any{4, 0, 1}, []any{21}, []any{0, 70000}, []any{4, 0, 7}, []any{21}}),
 						"x64-ddb-ref0-kept",
 					),
+					xaAirOptLicmStCheck(
+						func() any {
+							p := xaAirParseStr(alCat("(air-module o2fold ", "(func l ((a val) (b val)) -> (val) (attrs (effects trap) loop-opt) ", "(block e ((a val) (b val)) (= (a1 val) (h.check (kind fix) a)) (= (b1 val) (h.check (kind fix) b)) (jump b0 a1 b1)) ", "(block b0 ((p0 val) (p1 val)) (= (r val) (h.fx.add p0 p1)) (ret r))) ", "(func m ((x val) (y val)) -> (val) (attrs (effects trap) loop-opt) ", "(block e ((x val) (y val)) (= (x1 val) (h.check (kind fix) x)) (= (y1 val) (h.check (kind fix) y)) (jump b0 x1 y1)) ", "(block b0 ((q0 val) (q1 val)) (= (r val) (call (sym l) q0 q1)) (ret r))) ", "(func c ((z val)) -> (val) (attrs (effects trap) loop-opt) ", "(block e ((z val)) (= (k val) (h.const (i 7))) (jump b1)) ", "(block b1 () (= (k2 val) (h.refine k (fact fix))) (= (r val) (call (sym m) k2 z)) (ret r))))"))
+							hm := func() any { if (alHead(p) == nil) { return nil }; return alTail(p) }()
+							fs := func() any { if (hm == nil) { return nil }; return xaAirOptHInlineLocalFns(xaAirModFuncs(hm), map[any]any{}) }()
+							fc := func() any { if (fs == nil) { return nil }; return xaAirOptStFindFnLoop(fs, "c") }()
+							vr := func() any { if (fs == nil) { return nil }; return xaAirVerifyMod(xaAirMkMod("o2fold", nil, fs, nil)) }()
+							return alAnd(
+								(!(fc == nil)),
+								func() any {
+									return alAnd(
+										(!(vr == nil)),
+										func() any {
+											return alAnd(
+												alHead(vr),
+												func() any {
+													return ((xaAirOptStCountCallee(fc, "m") == 0) && (xaAirOptStCountCallee(fc, "l") == 0))
+												},
+											)
+										},
+									)
+								},
+							)
+						}(),
+						"o2-interpass-fold-3hop-verified",
+					),
 				},
 				xaAirOptStSrngBinopChecks(),
 			),

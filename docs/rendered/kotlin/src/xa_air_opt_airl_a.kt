@@ -2155,7 +2155,8 @@ private fun xaAirOptLSrBinopFacts(insts: List<Any?>, i: Long, n: Long, valtbl: A
     val isF61 = run {
         when {
             opstr == "l.sar" -> {
-                (cb != null && xaAirLFixnumFits(cb.second) != null && (cb.second and 63L) >= 3L)
+                ((cb != null && xaAirLFixnumFits(cb.second) != null && (cb.second and 63L) >= 3L) ||
+                    xaAirOptLOpFit61P(a0, fit61M, valtbl) != null)
             }
             opstr == "l.shr" -> {
                 (cb != null && xaAirLFixnumFits(cb.second) != null && (cb.second and 63L) >= 4L)
@@ -2284,8 +2285,8 @@ private fun xaAirOptLSrBinopBits(insts: List<Any?>, i: Long, n: Long, valtbl: An
         (opstr == "l.sar" &&
             cb != null &&
             cb.second == 3L &&
-            (xaAirOptLMatchSar3Add(a0, defM, valtbl, blocks)) != null) -> {
-            val mr = xaAirOptLMatchSar3Add(a0, defM, valtbl, blocks)
+            (xaAirOptLMatchSar3AddExt(a0, defM, valtbl, blocks)) != null) -> {
+            val mr = xaAirOptLMatchSar3AddExt(a0, defM, valtbl, blocks)
             val nins = xaAirMkInst(dsts, "l.add", listOf(mr.first, listOf("imm-i", mr.second)), facts, isrc, attrs)
             return xaAirOptLSrInsts(
                 insts,

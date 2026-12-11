@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 207 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 208 fns, 0 structs | 1 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2422,16 +2422,28 @@ def xa_ffi_align_up(off, align):
         else:
             return al_wrap((off + al_wrap((align - rem))))
 
-# Classify Win64 x86-64 arguments: single positional slot 0..3 in regs, 4..15 at `[rsp + 32 + (slot - 4)*8]`.
-def xa_ffi_classify_win64_loop(ps, idx, acc):
+# Classify Win64 x86-64 arguments: single positional slot 0..3 in regs, 4..15 at `[rsp + 32 + (slot - 4)*8]` (`c-bytes` takes 2 slots).
+def xa_ffi_classify_win64_at(ps, idx, pos, acc):
     if (ps is None):
         return reverse(acc)
     else:
         ty = xa_ffi_param_ty_of(head(ps))
         sz = xa_ffi_type_size(ty)
-        cls = (("fpr" if al_truthy(xa_ffi_type_is_fpr_p(ty)) else "gpr") if (idx < 4) else "stack")
-        slot = (idx if (idx < 4) else al_wrap((32 + al_wrap((al_wrap((idx - 4)) * 8)))))
-        return xa_ffi_classify_win64_loop(tail(ps), al_wrap((idx + 1)), cons([idx, cls, slot, sz], acc))
+        if al_equal(ty, "c-bytes"):
+            p_cls = ("gpr" if (pos < 4) else "stack")
+            p_slot = (pos if (pos < 4) else al_wrap((32 + al_wrap((al_wrap((pos - 4)) * 8)))))
+            p1 = al_wrap((pos + 1))
+            l_cls = ("gpr" if (p1 < 4) else "stack")
+            l_slot = (p1 if (p1 < 4) else al_wrap((32 + al_wrap((al_wrap((p1 - 4)) * 8)))))
+            return xa_ffi_classify_win64_at(tail(ps), al_wrap((idx + 1)), al_wrap((pos + 2)), cons([idx, "cbytes", cons(p_cls, p_slot), cons(l_cls, l_slot)], acc))
+        else:
+            cls = (("fpr" if al_truthy(xa_ffi_type_is_fpr_p(ty)) else "gpr") if (pos < 4) else "stack")
+            slot = (pos if (pos < 4) else al_wrap((32 + al_wrap((al_wrap((pos - 4)) * 8)))))
+            return xa_ffi_classify_win64_at(tail(ps), al_wrap((idx + 1)), al_wrap((pos + 1)), cons([idx, cls, slot, sz], acc))
+
+# Wrapper for Win64 argument classification starting at positional slot `idx`.
+def xa_ffi_classify_win64_loop(ps, idx, acc):
+    return xa_ffi_classify_win64_at(ps, idx, idx, acc)
 
 # Classify independent-counter 8-byte-stack ABI arguments (SysV x86-64 with max-gpr=6; Linux AAPCS64 with max-gpr=8).
 def xa_ffi_classify_indep8_loop(ps, idx, gpr, fpr, stk_off, max_gpr, acc):

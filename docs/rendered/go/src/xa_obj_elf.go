@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 145 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 148 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1314,20 +1314,32 @@ func xaObjElfNextMap(starts any, end any, m any) any {
 }
 
 // `defs` with every zero-size code-entry `func` symbol sized up to the next code entry (or the end of .text), the
-// extent its DWARF `DW_AT_high_pc` covers; sized symbols, objects and block labels are kept as they are.
-func xaObjElfSizeFuncs(defs any, nxt any, acc any) any {
+// extent its DWARF `DW_AT_high_pc` covers; when `explicit-m` names a symbol, its exact non-padded size wins.
+func xaObjElfSizeFuncsEx(defs any, nxt any, explicitM any, acc any) any {
 	if (defs == nil) {
 		return reverse(acc)
 	} else {
 		d := alHead(defs)
-		nx := func() any { if (alEqual(xaObjSymSize(d), 0) && alTruthy(xaObjElfEntryFuncP(d))) { return alGet(nxt, xaObjSymOff(d)) }; return nil }()
-		return xaObjElfSizeFuncs(
+		nm := xaObjSymName(d)
+		ex := func() any { if ((!(explicitM == nil)) && alHas(explicitM, nm)) { return alGet(explicitM, nm) }; return nil }()
+		nx := func() any { if ((ex == nil) && alEqual(xaObjSymSize(d), 0) && alTruthy(xaObjElfEntryFuncP(d))) { return alGet(nxt, xaObjSymOff(d)) }; return nil }()
+		nsz := func() any {
+			if numberp(ex) {
+				return ex
+			} else if (numberp(nx) && (nx > xaObjSymOff(d))) {
+				return (nx - xaObjSymOff(d))
+			} else {
+				return nil
+			}
+		}()
+		return xaObjElfSizeFuncsEx(
 			alTail(defs),
 			nxt,
+			explicitM,
 			alCons(func() any {
-				if (numberp(nx) && (nx > xaObjSymOff(d))) {
+				if numberp(nsz) {
 					return xaAppendFast(
-						[]any{nth(0, d), nth(1, d), nth(2, d), (nx - xaObjSymOff(d)), nth(4, d)},
+						[]any{nth(0, d), nth(1, d), nth(2, d), nsz, nth(4, d)},
 						alTail(alTail(alTail(alTail(alTail(d))))),
 					)
 				} else {
@@ -1336,6 +1348,11 @@ func xaObjElfSizeFuncs(defs any, nxt any, acc any) any {
 			}(), acc),
 		)
 	}
+}
+
+// Backwards-compatible wrapper sizing zero-size code-entry `func` symbols without an explicit size override map.
+func xaObjElfSizeFuncs(defs any, nxt any, acc any) any {
+	return xaObjElfSizeFuncsEx(defs, nxt, nil, acc)
 }
 
 // True when a symbol/reloc section tag denotes `.bss`.
@@ -1547,10 +1564,54 @@ func xaObjPruneBssBundle(bundle any) any {
 	}
 }
 
+// Build `.shstrtab` bytes and section-name offset table for executable section `text-sec-name` (default `".text"`).
+// local
+func xaObjElfBuildShstr(textSecName any) any {
+	rtName := alCat(".rela", textSecName)
+	oText := 1
+	oData := alWrap((oText + alWrap((alLen(textSecName) + 1))))
+	oBss := alWrap((oData + 6))
+	oRt := alWrap((oBss + 5))
+	oRd := alWrap((oRt + alWrap((alLen(rtName) + 1))))
+	oSym := alWrap((oRd + 11))
+	oStr := alWrap((oSym + 8))
+	oShstr := alWrap((oStr + 8))
+	oGnu := alWrap((oShstr + 10))
+	shstrRev := func() any {
+		__th_1 := []any{0}
+		__th_2 := xaObjElfPushCstr(textSecName, __th_1)
+		__th_3 := xaObjElfPushCstr(".data", __th_2)
+		__th_4 := xaObjElfPushCstr(".bss", __th_3)
+		__th_5 := xaObjElfPushCstr(rtName, __th_4)
+		__th_6 := xaObjElfPushCstr(".rela.data", __th_5)
+		__th_7 := xaObjElfPushCstr(".symtab", __th_6)
+		__th_8 := xaObjElfPushCstr(".strtab", __th_7)
+		__th_9 := xaObjElfPushCstr(".shstrtab", __th_8)
+		return xaObjElfPushCstr(".note.GNU-stack", __th_9)
+	}()
+	shstrStr := xaObjElfBlistStrLoop(reverse(shstrRev), nil, 0, nil)
+	return []any{shstrStr, oText, oData, oBss, oRt, oRd, oSym, oStr, oShstr, oGnu}
+}
+
+// Extract optional tail metadata slot `(text-sec-name text-align explicit-sizes-map)` from `bundle`, defaulting to `(".text" 32 nil)`.
+// local
+func xaObjElfTailMeta(bundle any) any {
+	tail := xaObjBssDrop(bundle, 15)
+	m := func() any { if (pairp(tail) && pairp(alHead(tail))) { return alHead(tail) }; return nil }()
+	sec := func() any { if (pairp(m) && stringp(nth(0, m)) && (alLen(nth(0, m)) > 0)) { return nth(0, m) }; return ".text" }()
+	al := func() any { if (pairp(m) && pairp(alTail(m)) && numberp(nth(1, m)) && (nth(1, m) > 0)) { return nth(1, m) }; return 32 }()
+	szm := func() any { if (pairp(m) && pairp(alTail(m)) && pairp(alTail(alTail(m)))) { return nth(2, m) }; return nil }()
+	return []any{sec, al, szm}
+}
+
 // Emit a standard ELF64 relocatable object (ET_REL) as one flat byte string from an ObjBundle (x86-64 or AArch64).
 // Sections, relocations, symbols, and strings stream into bounded string blocks to avoid per-byte cons OOM on large objects.
 func xaObjElfEmit(bundle0 any) any {
 	bundle := xaObjPruneBssBundle(bundle0)
+	tmeta := xaObjElfTailMeta(bundle)
+	textSecName := nth(0, tmeta)
+	textAlign := nth(1, tmeta)
+	explicitSzM := nth(2, tmeta)
 	arch := xaObjBArch(bundle)
 	textP := xaObjBText(bundle)
 	dataP := xaObjBData(bundle)
@@ -1585,7 +1646,7 @@ func xaObjElfEmit(bundle0 any) any {
 		textSz,
 		map[any]any{},
 	)
-	emitLocals := xaObjElfSizeFuncs(xaObjElfFilterLocals(localDefs, gseen, nil), nxt, nil)
+	emitLocals := xaObjElfSizeFuncsEx(xaObjElfFilterLocals(localDefs, gseen, nil), nxt, explicitSzM, nil)
 	strSt0 := []any{map[any]any{}, 1, []any{bytesByte(0)}, 1, nil}
 	sym0 := func() any {
 		__th_1 := []any{nil, 0, nil}
@@ -1596,7 +1657,12 @@ func xaObjElfEmit(bundle0 any) any {
 	}()
 	locR := xaObjElfEmitDefSymsBlk(emitLocals, 0, sym0, strSt0)
 	firstGlobal := alWrap((4 + xaListLen(emitLocals)))
-	globR := xaObjElfEmitDefSymsBlk(xaObjElfSizeFuncs(globalDefs, nxt, nil), 1, alHead(locR), alTail(locR))
+	globR := xaObjElfEmitDefSymsBlk(
+		xaObjElfSizeFuncsEx(globalDefs, nxt, explicitSzM, nil),
+		1,
+		alHead(locR),
+		alTail(locR),
+	)
 	extStart := alWrap((firstGlobal + xaListLen(globalDefs)))
 	extR := xaObjElfEmitExtSymsBlk(extSyms, extStart, map[any]any{}, alHead(globR), alTail(globR))
 	extIdxM := nth(0, extR)
@@ -1616,19 +1682,8 @@ func xaObjElfEmit(bundle0 any) any {
 	)
 	rtSz := alLen(rtStr)
 	rdSz := alLen(rdStr)
-	shstrRev := func() any {
-		__th_1 := []any{0}
-		__th_2 := xaObjElfPushCstr(".text", __th_1)
-		__th_3 := xaObjElfPushCstr(".data", __th_2)
-		__th_4 := xaObjElfPushCstr(".bss", __th_3)
-		__th_5 := xaObjElfPushCstr(".rela.text", __th_4)
-		__th_6 := xaObjElfPushCstr(".rela.data", __th_5)
-		__th_7 := xaObjElfPushCstr(".symtab", __th_6)
-		__th_8 := xaObjElfPushCstr(".strtab", __th_7)
-		__th_9 := xaObjElfPushCstr(".shstrtab", __th_8)
-		return xaObjElfPushCstr(".note.GNU-stack", __th_9)
-	}()
-	shstrStr := xaObjElfBlistStrLoop(reverse(shstrRev), nil, 0, nil)
+	shs := xaObjElfBuildShstr(textSecName)
+	shstrStr := nth(0, shs)
 	shstrSz := alLen(shstrStr)
 	textOff := 64
 	dataOff := xaObjElfAlign(alWrap((textOff + textSz)), 16)
@@ -1648,15 +1703,15 @@ func xaObjElfEmit(bundle0 any) any {
 	shdrRev := func() any {
 		__th_1 := nil
 		__th_2 := xaObjElfPushShdr(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, __th_1)
-		__th_3 := xaObjElfPushShdr(1, 1, 6, 0, textOff, textSz, 0, 0, 32, 0, __th_2)
-		__th_4 := xaObjElfPushShdr(7, 1, 3, 0, dataOff, dataSz, 0, 0, 16, 0, __th_3)
-		__th_5 := xaObjElfPushShdr(13, 8, 3, 0, bssOff, bssSz, 0, 0, 16, 0, __th_4)
-		__th_6 := xaObjElfPushShdr(18, 4, 64, 0, rtOff, rtSz, 6, 1, 8, 24, __th_5)
-		__th_7 := xaObjElfPushShdr(29, 4, 64, 0, rdOff, rdSz, 6, 2, 8, 24, __th_6)
-		__th_8 := xaObjElfPushShdr(40, 2, 0, 0, symOff, symSz, 7, firstGlobal, 8, 24, __th_7)
-		__th_9 := xaObjElfPushShdr(48, 3, 0, 0, strOff, strSz, 0, 0, 1, 0, __th_8)
-		__th_10 := xaObjElfPushShdr(56, 3, 0, 0, shstrOff, shstrSz, 0, 0, 1, 0, __th_9)
-		return xaObjElfPushShdr(66, 1, 0, 0, gnustackOff, 0, 0, 0, 1, 0, __th_10)
+		__th_3 := xaObjElfPushShdr(nth(1, shs), 1, 6, 0, textOff, textSz, 0, 0, textAlign, 0, __th_2)
+		__th_4 := xaObjElfPushShdr(nth(2, shs), 1, 3, 0, dataOff, dataSz, 0, 0, 16, 0, __th_3)
+		__th_5 := xaObjElfPushShdr(nth(3, shs), 8, 3, 0, bssOff, bssSz, 0, 0, 16, 0, __th_4)
+		__th_6 := xaObjElfPushShdr(nth(4, shs), 4, 64, 0, rtOff, rtSz, 6, 1, 8, 24, __th_5)
+		__th_7 := xaObjElfPushShdr(nth(5, shs), 4, 64, 0, rdOff, rdSz, 6, 2, 8, 24, __th_6)
+		__th_8 := xaObjElfPushShdr(nth(6, shs), 2, 0, 0, symOff, symSz, 7, firstGlobal, 8, 24, __th_7)
+		__th_9 := xaObjElfPushShdr(nth(7, shs), 3, 0, 0, strOff, strSz, 0, 0, 1, 0, __th_8)
+		__th_10 := xaObjElfPushShdr(nth(8, shs), 3, 0, 0, shstrOff, shstrSz, 0, 0, 1, 0, __th_9)
+		return xaObjElfPushShdr(nth(9, shs), 1, 0, 0, gnustackOff, 0, 0, 0, 1, 0, __th_10)
 	}()
 	shdrStr := xaObjElfBlistStrLoop(reverse(shdrRev), nil, 0, nil)
 	return bytesConcat(

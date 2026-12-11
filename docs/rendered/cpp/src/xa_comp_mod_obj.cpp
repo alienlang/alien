@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 206 fns, 0 structs | 21 effectful]
+// [Alien pure view (cpp) | 207 fns, 0 structs | 22 effectful]
 
 #include <any>
 #include <cstddef>
@@ -502,6 +502,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_compile_air_obj_opts_ir_fpc(auto forms, auto tgt_desc, auto out_obj_path, auto lib_p, auto lib_pfx, auto hdr_path, auto modmap_path, auto minos, auto sdk, auto caps_str, auto shk, auto o2, auto contracts, auto tc_mode, auto nursery_bytes, auto allow_stash, auto check_p, auto fp_contract);
 [[nodiscard]] AlVal xa_obj_cli_after_dd(auto av);
 [[nodiscard]] AlVal xa_obj_cli_wasm_opt(auto a, auto rest, auto opts);
+[[nodiscard]] AlVal xa_compile_air_obj_cli_hosted(auto av);
 [[nodiscard]] AlVal xa_mpm_put_syms(auto syms, auto acc);
 [[nodiscard]] AlVal xa_mpm_mg_span(auto s);
 [[nodiscard]] AlVal xa_mpm_digits_end(auto s, auto i, auto n);
@@ -4983,9 +4984,21 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// 0-arg CLI entrypoint invoked via `alien-compiler --call xa-compile-air-obj-cli -- ...`.
+/// Routes freestanding `*-none` targets directly to `xa-fs-compile-cli` before hosted `--out-obj` checks.
 // effects: (!io !fs !exec !try !jit)
 [[nodiscard]] AlVal xa_compile_air_obj_cli() {
   const auto av = xa_obj_cli_after_dd(al_sys_argv());
+  if (al_truthy(xa_fs_argv_freestanding_p(av))) {
+    return xa_fs_compile_cli(av);
+  } else {
+    return xa_compile_air_obj_cli_hosted(av);
+  }
+}
+
+/// Hosted `xa-compile-air-obj-cli` driver body for non-freestanding targets.
+// local
+// effects: (!io !fs !exec !try !jit)
+[[nodiscard]] AlVal xa_compile_air_obj_cli_hosted(auto av) {
   const auto defaults = al_put(al_put(al_put(al_put(AlMap{}, "target", "x86-64-linux"), "caps", "all"), "shake", true), "lib-prefix", "");
   const auto opts = xa_obj_cli_parse(av, defaults);
   const auto out_obj = al_get(opts, "out-obj");

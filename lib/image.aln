@@ -15,7 +15,7 @@
           image-bytes image-chunks image-chunk-rows
           image-row-bytes image-total-bytes image-chunked-p image-byte-at image-sample-at
           image-make image-make-cs image-make-chunked image-equal?
-          ImageLimits imagelimits-p image-default-limits image-limits
+          ImageLimits imagelimits-p image-default-limits image-limits image-limits-i64
           imagelimits-max-width imagelimits-max-height imagelimits-max-pixels imagelimits-max-bytes
           imagelimits-with-max-width imagelimits-with-max-height
           imagelimits-with-max-pixels imagelimits-with-max-bytes
@@ -57,16 +57,25 @@
     (max-pixels i64)
     (max-bytes i64))
 
+  ;; Clamps a fixnum i64 into [0, hi] with zero polymorphic/BigInt/f64 runtime pull-in.
+  (def- clamp-cap-i64 ((n i64) (hi i64)) -> i64
+    (cond ((fx> n hi) hi) ((fx> n 0) n) (t 0)))
+
   ;; Clamps any exact integer (BigInt included) into [0, hi] without float conversion; non-integers map to 0.
   (def- (clamp-cap a) ((x a) (hi i64)) -> i64
     (cond
-      ((fixnump x) (let (((n i64) (narrow x))) (cond ((fx> n hi) hi) ((fx> n 0) n) (t 0))))
+      ((fixnump x) (clamp-cap-i64 (narrow x) hi))
       ((and (numberp x) (not (f64p x)) (> x 0)) hi)
       (t 0)))
 
   ;; Default security limits: 16384x16384 max dimensions, 256 MP max pixels, 1 GiB max pixel bytes.
   (def image-default-limits () -> ImageLimits
     (make-imagelimits 16384 16384 268435456 1073741824))
+
+  ;; Monomorphic i64 ImageLimits constructor clamping each field into [0, hard ceiling] without BigInt/f64 dispatch.
+  (def image-limits-i64 ((max-w i64) (max-h i64) (max-px i64) (max-bytes i64)) -> ImageLimits
+    (make-imagelimits (clamp-cap-i64 max-w 1048576) (clamp-cap-i64 max-h 1048576)
+                      (clamp-cap-i64 max-px 1073741824) (clamp-cap-i64 max-bytes 8589934592)))
 
   ;; Constructs ImageLimits with each field clamped into [0, hard ceiling] (1M dims, 1B px, 8 GiB bytes).
   (def (image-limits a b c d) ((max-w a) (max-h b) (max-px c) (max-bytes d)) -> ImageLimits

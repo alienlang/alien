@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 293 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 295 fns, 0 structs | 0 effectful]
 // effects: pmap=3
 
 #include <any>
@@ -1518,6 +1518,11 @@ template <typename A = AlVal, typename B = AlVal>
   return xa_tgt_cap_deny_wasm_unknown();
 }
 
+/// Return the freestanding denied capability bitmask covering all 10 canonical capability bits (io=1..ffi=512).
+[[nodiscard]] AlInt xa_tgt_cap_deny_freestanding() {
+  return int64_t{1023};
+}
+
 /// Lookup canonical target descriptor (name isa os obj-fmt sym-pfx macho-plat caps-deny impl-chain) or nil.
 [[nodiscard]] AlVal xa_tgt_lookup(auto raw_name) {
   if (!al_is_str(raw_name)) {
@@ -1647,6 +1652,35 @@ template <typename A = AlVal, typename B = AlVal>
         xa_tgt_cap_deny_wasm_wasi(),
         al_list("wasm32-wasi", "wasi", "wasm32", "portable")
       );
+    } else if (al_equal(s, "x86-64-none") ||
+      al_equal(s, "x86_64-none") ||
+      al_equal(s, "x86_64-unknown-none") ||
+      al_equal(s, "x86-64-unknown-none") ||
+      al_equal(s, "x86_64-none-elf")) {
+      return al_list(
+        "x86-64-none",
+        "x86-64",
+        "none",
+        "elf64",
+        "",
+        int64_t{0},
+        xa_tgt_cap_deny_freestanding(),
+        al_list("x86-64-none", "freestanding", "x86-64", "portable")
+      );
+    } else if (al_equal(s, "aarch64-none") ||
+      al_equal(s, "arm64-none") ||
+      al_equal(s, "aarch64-unknown-none") ||
+      al_equal(s, "aarch64-none-elf")) {
+      return al_list(
+        "aarch64-none",
+        "aarch64",
+        "none",
+        "elf64",
+        "",
+        int64_t{0},
+        xa_tgt_cap_deny_freestanding(),
+        al_list("aarch64-none", "freestanding", "aarch64", "portable")
+      );
     } else {
       return nullptr;
     }
@@ -1771,6 +1805,11 @@ template <typename A = AlVal, typename B = AlVal>
 /// Return true when target descriptor uses the AArch64 ISA.
 [[nodiscard]] AlVal xa_tgt_a64_p(auto td) {
   return al_equal(al_nth(int64_t{1}, td), "aarch64");
+}
+
+/// Return true when target descriptor represents a freestanding bare-metal target (os = "none").
+[[nodiscard]] AlVal xa_tgt_freestanding_p(auto td) {
+  return al_equal(al_nth(int64_t{2}, td), "none");
 }
 
 /// Validates that a trap reason name belongs to the fixed set of AIR runtime traps.

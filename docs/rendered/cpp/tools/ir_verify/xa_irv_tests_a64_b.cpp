@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 41 fns, 0 structs | 2 effectful]
+// [Alien pure view (cpp) | 53 fns, 0 structs | 2 effectful]
 
 #include <any>
 #include <cstddef>
@@ -196,12 +196,71 @@ template <typename T> inline bool al_list_empty(const T& x) {
   else return al_is_null(x);
 }
 template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
+template <typename R, typename T> inline R al_narrow(T&& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_same_v<D, R>) return static_cast<T&&>(x);
+  else if constexpr (std::is_same_v<D, std::nullptr_t>) { (void)x; return R{}; }
+  else if constexpr (requires { typename R::value_type; std::declval<const R&>().has_value(); *std::declval<const R&>(); }) {
+    if constexpr (requires { x.is_null(); }) return x.is_null() ? R{} : R(al_narrow<typename R::value_type>(static_cast<T&&>(x)));
+    else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? R(al_narrow<typename R::value_type>(*x)) : R{};
+    else return R(al_narrow<typename R::value_type>(static_cast<T&&>(x)));
+  } else if constexpr (requires { x.template try_as<R>(); }) {
+    if (const auto* p = x.template try_as<R>()) return *p;
+    if constexpr (requires { R(static_cast<T&&>(x)); }) return R(static_cast<T&&>(x));
+    else return R{};
+  } else if constexpr (requires { R(static_cast<T&&>(x)); }) return R(static_cast<T&&>(x));
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_narrow<R>(*x) : R{};
+  else if constexpr (!std::is_pointer_v<D> && requires { static_cast<bool>(x); *x; }) return static_cast<bool>(x) ? al_narrow<R>(*x) : R{};
+  else if constexpr (!std::is_same_v<R, std::string> && !std::is_same_v<D, std::string> &&
+                     requires { typename R::value_type; std::declval<R&>().push_back(std::declval<typename R::value_type>()); } &&
+                     requires { x.begin(); x.end(); x.size(); }) {
+    R out;
+    if constexpr (requires { out.reserve(x.size()); }) out.reserve(x.size());
+    for (const auto& e : x) out.push_back(al_narrow<typename R::value_type>(e));
+    return out;
+  } else { (void)x; return R{}; }
+}
+template <typename A, typename F> inline AlVal al_or(const A& a, F&& b) { return al_truthy(a) ? AlVal(a) : AlVal(b()); }
+template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
+  using R1 = std::decay_t<std::invoke_result_t<F1>>;
+  using R2 = std::decay_t<std::invoke_result_t<F2>>;
+  if constexpr (std::is_same_v<R1, R2>) {
+    return c ? a() : b();
+  } else if constexpr ((std::is_same_v<R1, std::string> && !std::is_same_v<R2, std::nullptr_t> && std::is_convertible_v<R2, std::string_view>) ||
+                       (std::is_same_v<R2, std::string> && !std::is_same_v<R1, std::nullptr_t> && std::is_convertible_v<R1, std::string_view>)) {
+    return c ? std::string(a()) : std::string(b());
+  } else if constexpr (std::is_integral_v<R1> && !std::is_same_v<R1, bool> &&
+                       std::is_integral_v<R2> && !std::is_same_v<R2, bool>) {
+    return c ? static_cast<int64_t>(a()) : static_cast<int64_t>(b());
+  } else {
+    return c ? AlVal(a()) : AlVal(b());
+  }
+}
 inline int64_t al_fx_wrap(uint64_t u) { return static_cast<int64_t>(u << 3) >> 3; }
 template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
     return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) + static_cast<uint64_t>(static_cast<int64_t>(b)));
   } else { return AlVal(a) + AlVal(b); }
+}
+template <typename A, typename B> inline bool al_eq(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_same_v<DA, std::nullptr_t> && std::is_same_v<DB, std::nullptr_t>) { (void)a; (void)b; return true; }
+  else if constexpr (std::is_same_v<DA, std::nullptr_t> || std::is_same_v<DB, std::nullptr_t>) {
+    if constexpr (std::is_same_v<DA, bool>) { (void)b; return !a; }
+    else if constexpr (std::is_same_v<DB, bool>) { (void)a; return !b; }
+    else if constexpr (requires { a.is_null(); }) { (void)b; return a.is_null(); }
+    else if constexpr (requires { b.is_null(); }) { (void)a; return b.is_null(); }
+    else if constexpr (requires { a.has_value(); }) { (void)b; return !a.has_value(); }
+    else if constexpr (requires { b.has_value(); }) { (void)a; return !b.has_value(); }
+    else { (void)a; (void)b; return false; }
+  } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
+  else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
+  else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) return static_cast<double>(a) == static_cast<double>(b);
+  else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) return std::string_view(a) == std::string_view(b);
+  else if constexpr (std::is_same_v<DA, DB> && requires { a == b; }) return a == b;
+  else if constexpr (std::is_same_v<DA, AlVal> || std::is_same_v<DB, AlVal>) return AlVal(a) == AlVal(b);
+  else { (void)a; (void)b; return false; }
 }
 template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
@@ -314,6 +373,16 @@ template <typename... Args> inline std::string al_cat(const Args&... args) {
   std::string out;
   (out.append(al_str(args)), ...);
   return out;
+}
+template <typename M, typename K> inline auto al_get(const M& m, const K& k) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    auto it = m.find(static_cast<typename DM::key_type>(k));
+    return it != m.end() ? it->second : typename DM::mapped_type{};
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_get(*mp, k);
+    return AlVal{};
+  } else { (void)m; (void)k; return AlVal{}; }
 }
 template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
@@ -3685,8 +3754,8 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   };
 }
 
-/// Positive AArch64 ISR x9 save/reload regression: entry-block save of x9 restored only in epilogue tail is not an
-/// x9 closure-environment read.
+/// Positive AArch64 ISR x9 save/reload regressions: single-exit, multi-exit, and tail-merged epilogues restoring
+/// an entry-block x9 save only at epilogue tails are not x9 closure-environment reads.
 // local
 [[nodiscard]] std::vector<AlVal> xav_a64_isr_x9_pos_cases() {
   return std::vector<AlVal>{
@@ -3737,11 +3806,86 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
         )
       )
     ),
+    al_list(
+      "a64-pos-isr-x9-multi-exit",
+      true,
+      al_list(
+        al_sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        nullptr,
+        nullptr,
+        al_list(
+          al_list(
+            "xfn_isr_a64p2",
+            int64_t{0},
+            int64_t{32},
+            true,
+            sexp(
+              sexp(al_sym("lbl"), "xfn_isr_a64p2"),
+              sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+              sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+              sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{16}),
+              sexp(al_sym("stp-off"), int64_t{9}, int64_t{10}, int64_t{29}, int64_t{-2}),
+              sexp(al_sym("cmp-i"), int64_t{1}, int64_t{8}),
+              sexp(al_sym("bcond"), "lt", int64_t{29}),
+              sexp(al_sym("movz"), int64_t{0}, int64_t{29}, int64_t{0}),
+              sexp(al_sym("ldp-off"), int64_t{9}, int64_t{10}, int64_t{29}, int64_t{-2}),
+              sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+              sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+              sexp(al_sym("ret")),
+              sexp(al_sym("lbl"), int64_t{29}),
+              sexp(al_sym("movn"), int64_t{0}, int64_t{0}, int64_t{0}),
+              sexp(al_sym("ldp-off"), int64_t{9}, int64_t{10}, int64_t{29}, int64_t{-2}),
+              sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+              sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+              sexp(al_sym("ret"))
+            )
+          )
+        )
+      )
+    ),
+    al_list(
+      "a64-pos-isr-x9-tail-merged-epi",
+      true,
+      al_list(
+        al_sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        nullptr,
+        nullptr,
+        al_list(
+          al_list(
+            "xfn_isr_a64p3",
+            int64_t{0},
+            int64_t{32},
+            true,
+            sexp(
+              sexp(al_sym("lbl"), "xfn_isr_a64p3"),
+              sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+              sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+              sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{16}),
+              sexp(al_sym("stp-off"), int64_t{9}, int64_t{10}, int64_t{29}, int64_t{-2}),
+              sexp(al_sym("cmp-i"), int64_t{1}, int64_t{8}),
+              sexp(al_sym("bcond"), "ge", ".Lge"),
+              sexp(al_sym("movn"), int64_t{0}, int64_t{0}, int64_t{0}),
+              sexp(al_sym("ldp-off"), int64_t{9}, int64_t{10}, int64_t{29}, int64_t{-2}),
+              sexp(al_sym("b"), ".Ltm_0"),
+              sexp(al_sym("lbl"), ".Lge"),
+              sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+              sexp(al_sym("ldp-off"), int64_t{9}, int64_t{10}, int64_t{29}, int64_t{-2}),
+              sexp(al_sym("lbl"), ".Ltm_0"),
+              sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+              sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+              sexp(al_sym("ret"))
+            )
+          )
+        )
+      )
+    ),
   };
 }
 
 /// Negative AArch64 ISR x9 save/reload regressions: mid-body reload, sp-based ldp-off/ldr-w/ldp-post laundering,
-/// and add-ext sp aliasing must still mark the callee as an x9 closure-environment reader.
+/// add-ext sp aliasing, and multi-exit closure-env reads must still mark the callee as an x9 closure-environment reader.
 // local
 [[nodiscard]] std::vector<AlVal> xav_a64_isr_x9_neg_cases() {
   return std::vector<AlVal>{
@@ -3974,6 +4118,86 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
               sexp(al_sym("stur-x"), int64_t{9}, int64_t{29}, int64_t{-16}),
               sexp(al_sym("ldp-post"), int64_t{0}, int64_t{1}, int64_t{31}, int64_t{2}),
               sexp(al_sym("ldur-x"), int64_t{9}, int64_t{29}, int64_t{-16}),
+              sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+              sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+              sexp(al_sym("ret"))
+            )
+          )
+        )
+      ),
+      "reads x9 as its closure environment"
+    ),
+    al_list(
+      "a64-neg-isr-x9-multi-exit-env-read",
+      true,
+      al_list(
+        al_sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        nullptr,
+        nullptr,
+        al_list(
+          al_list(
+            "xfn_isr_a64n6",
+            int64_t{0},
+            int64_t{32},
+            true,
+            sexp(
+              sexp(al_sym("lbl"), "xfn_isr_a64n6"),
+              sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+              sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+              sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{16}),
+              sexp(al_sym("stp-off"), int64_t{9}, int64_t{10}, int64_t{29}, int64_t{-2}),
+              sexp(al_sym("cmp-i"), int64_t{1}, int64_t{8}),
+              sexp(al_sym("bcond"), "ge", ".Lge"),
+              sexp(al_sym("ldr-x"), int64_t{0}, int64_t{9}, int64_t{8}),
+              sexp(al_sym("ldp-off"), int64_t{9}, int64_t{10}, int64_t{29}, int64_t{-2}),
+              sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+              sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+              sexp(al_sym("ret")),
+              sexp(al_sym("lbl"), ".Lge"),
+              sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+              sexp(al_sym("ldp-off"), int64_t{9}, int64_t{10}, int64_t{29}, int64_t{-2}),
+              sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+              sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+              sexp(al_sym("ret"))
+            )
+          )
+        )
+      ),
+      "reads x9 as its closure environment"
+    ),
+    al_list(
+      "a64-neg-isr-x9-tail-merge-bad-jump",
+      true,
+      al_list(
+        al_sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        nullptr,
+        nullptr,
+        al_list(
+          al_list(
+            "xfn_isr_a64n7",
+            int64_t{0},
+            int64_t{32},
+            true,
+            sexp(
+              sexp(al_sym("lbl"), "xfn_isr_a64n7"),
+              sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+              sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+              sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{16}),
+              sexp(al_sym("stp-off"), int64_t{9}, int64_t{10}, int64_t{29}, int64_t{-2}),
+              sexp(al_sym("cmp-i"), int64_t{1}, int64_t{8}),
+              sexp(al_sym("bcond"), "ge", ".Lge"),
+              sexp(al_sym("ldp-off"), int64_t{9}, int64_t{10}, int64_t{29}, int64_t{-2}),
+              sexp(al_sym("b"), ".Lbad"),
+              sexp(al_sym("lbl"), ".Lbad"),
+              sexp(al_sym("mov-rr"), int64_t{0}, int64_t{9}),
+              sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+              sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+              sexp(al_sym("ret")),
+              sexp(al_sym("lbl"), ".Lge"),
+              sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+              sexp(al_sym("ldp-off"), int64_t{9}, int64_t{10}, int64_t{29}, int64_t{-2}),
               sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
               sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
               sexp(al_sym("ret"))
@@ -6405,6 +6629,1166 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   };
 }
 
+/// Build a minimal x86-64 MIR dump wrapping `insts` under `xfn_fsp`.
+// local
+[[nodiscard]] std::vector<AlVal> xav_fs_x64_dump(std::vector<AlVal> insts) {
+  return std::vector<AlVal>{
+    al_sym("xa-air-mir-dump"),
+    "fs-x64",
+    nullptr,
+    nullptr,
+    al_list(
+      al_list(
+        "xfn_fsp",
+        int64_t{0},
+        int64_t{0},
+        true,
+        al_cons(al_list(int64_t{0}, "xfn_fsp"), insts)
+      )
+    ),
+  };
+}
+
+/// Build a minimal versioned AArch64 `-v2` MIR dump wrapping `insts` under `leaf_fsa`.
+// local
+[[nodiscard]] std::vector<AlVal> xav_fs_a64_v2_dump(std::vector<AlVal> insts) {
+  return std::vector<AlVal>{
+    al_sym("xa-air-a64-mir-dump-v2"),
+    "a64-alien-s",
+    nullptr,
+    nullptr,
+    al_list(
+      al_list(
+        "leaf_fsa",
+        int64_t{0},
+        int64_t{32},
+        true,
+        al_cons(al_list(al_sym("lbl"), "leaf_fsa"), insts),
+        nullptr,
+        sexp(
+          al_sym("ev"),
+          int64_t{1},
+          sexp(
+            al_sym("csp-v1"),
+            int64_t{0},
+            int64_t{-1},
+            sexp(al_sym("imap")),
+            sexp(al_sym("def")),
+            sexp(al_sym("use")),
+            sexp(al_sym("calls"))
+          )
+        )
+      )
+    ),
+  };
+}
+
+/// Verify every `(label dump want-ok substr)` row in `rows` using `xav-verify-dump-form-bound-rt` with `rt-tbls`, `req-arch`, and `fs-p`.
+// local
+[[nodiscard]] std::optional<std::string> xav_fs_run_rows(std::vector<AlVal> rows, std::vector<AlVal> rt_tbls, auto req_arch, bool fs_p) {
+  if (al_list_empty(rows)) {
+    return std::nullopt;
+  } else {
+    const auto r = al_head(rows);
+    const auto lbl = al_nth(int64_t{0}, r);
+    const auto dump = al_nth(int64_t{1}, r);
+    const auto want_ok = al_nth(int64_t{2}, r);
+    const auto sub_s = al_nth(int64_t{3}, r);
+    const auto [ok, msg, _af, _mf, _mi] = xav_verify_dump_form_bound_rt(dump, rt_tbls, req_arch, fs_p);
+    if (al_truthy(want_ok) && (!al_truthy(ok))) {
+      return al_cat("fs-irv positive failed [", lbl, "]: ", msg);
+    } else if ((!al_truthy(want_ok)) && al_truthy(ok)) {
+      return al_cat("fs-irv negative unexpectedly passed [", lbl, "]");
+    } else if ((!al_truthy(want_ok)) &&
+      al_is_str(sub_s) &&
+      (!(al_truthy(xav_str_contains_p(msg, sub_s))))) {
+      return al_cat("fs-irv negative wrong msg [", lbl, "]: got '", msg, "' expected '", sub_s, "'");
+    } else {
+      return xav_fs_run_rows(al_tail(rows), rt_tbls, req_arch, fs_p);
+    }
+  }
+}
+
+/// Check every x86-64 0-arg privileged opcode in `ops` fails under `rt-b` and passes under `rt-bp`.
+// local
+[[nodiscard]] std::optional<std::string> xav_fs_check_x64_ops(std::vector<AlVal> ops, std::vector<AlVal> rt_b, std::vector<AlVal> rt_bp) {
+  if (al_list_empty(ops)) {
+    return std::nullopt;
+  } else {
+    const auto op = al_head(ops);
+    const auto d = xav_fs_x64_dump(
+      std::vector<AlVal>{
+        al_list(op),
+        al_list(int64_t{4}, int64_t{0}, int64_t{7}),
+        al_list(int64_t{21}),
+      }
+    );
+    const auto [ok1, _m1, _a1, _f1, _i1] = xav_verify_air_form_rt(d, rt_b);
+    const auto [ok2, m2, _a2, _f2, _i2] = xav_verify_air_form_rt(d, rt_bp);
+    if (al_truthy(ok1)) {
+      return al_cat("fs-irv x64 op ", al_str(op), " unexpectedly passed --strict-unpriv");
+    } else if (!al_truthy(ok2)) {
+      return al_cat("fs-irv x64 op ", al_str(op), " failed --strict-unpriv --allow-priv-isa: ", m2);
+    } else {
+      return xav_fs_check_x64_ops(al_tail(ops), rt_b, rt_bp);
+    }
+  }
+}
+
+/// Test x86-64 `--strict-unpriv` vs `--strict-unpriv --allow-priv-isa` allowlist and negative security boundaries.
+// local
+[[nodiscard]] std::optional<std::string> xav_fs_test_x64_priv_isa(std::vector<AlVal> rt_b, std::vector<AlVal> rt_bp) {
+  const auto e0 = xav_fs_check_x64_ops(
+    sexp(
+      int64_t{227},
+      int64_t{228},
+      int64_t{229},
+      int64_t{230},
+      int64_t{231},
+      int64_t{232},
+      int64_t{233},
+      int64_t{234},
+      int64_t{237}
+    ),
+    rt_b,
+    rt_bp
+  );
+  if (!al_is_null(e0)) {
+    return al_narrow<std::optional<std::string>>(e0);
+  } else {
+    return xav_fs_run_rows(
+      std::vector<AlVal>{
+        al_list(
+          "x64-pos-rdtsc",
+          xav_fs_x64_dump(sexp(sexp(int64_t{68}), sexp(int64_t{4}, int64_t{0}, int64_t{7}), sexp(int64_t{21}))),
+          true,
+          nullptr
+        ),
+        al_list(
+          "x64-pos-cpuid",
+          xav_fs_x64_dump(
+            sexp(
+              sexp(int64_t{18}, int64_t{3}),
+              sexp(int64_t{4}, int64_t{0}, int64_t{0}),
+              sexp(int64_t{4}, int64_t{1}, int64_t{0}),
+              sexp(int64_t{103}),
+              sexp(int64_t{19}, int64_t{3}),
+              sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+              sexp(int64_t{21})
+            )
+          ),
+          true,
+          nullptr
+        ),
+        al_list(
+          "x64-pos-cpuid-slot-reuse",
+          xav_fs_x64_dump(
+            sexp(
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{0}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{48}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-32}, int64_t{3}),
+              sexp(int64_t{4}, int64_t{0}, int64_t{0}),
+              sexp(int64_t{4}, int64_t{1}, int64_t{0}),
+              sexp(int64_t{103}),
+              sexp(int64_t{2}, int64_t{3}, int64_t{5}, int64_t{-32}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-32}, int64_t{1}),
+              sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            )
+          ),
+          true,
+          nullptr
+        ),
+        al_list(
+          "x64-neg-cpuid-clobber-after-restore",
+          xav_fs_x64_dump(
+            sexp(
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{0}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{48}),
+              sexp(int64_t{3}, int64_t{5}, int64_t{-32}, int64_t{3}),
+              sexp(int64_t{4}, int64_t{0}, int64_t{0}),
+              sexp(int64_t{4}, int64_t{1}, int64_t{0}),
+              sexp(int64_t{103}),
+              sexp(int64_t{2}, int64_t{3}, int64_t{5}, int64_t{-32}),
+              sexp(int64_t{4}, int64_t{3}, int64_t{1}),
+              sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            )
+          ),
+          nullptr,
+          "unsaved callee-saved reg rbx"
+        ),
+        al_list(
+          "x64-pos-rdrand",
+          xav_fs_x64_dump(
+            sexp(
+              sexp(int64_t{235}, int64_t{0}),
+              sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+              sexp(int64_t{21})
+            )
+          ),
+          true,
+          nullptr
+        ),
+        al_list(
+          "x64-pos-rdseed",
+          xav_fs_x64_dump(
+            sexp(
+              sexp(int64_t{236}, int64_t{0}),
+              sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+              sexp(int64_t{21})
+            )
+          ),
+          true,
+          nullptr
+        ),
+        al_list(
+          "x64-neg-syscall",
+          xav_fs_x64_dump(sexp(sexp(int64_t{53}), sexp(int64_t{4}, int64_t{0}, int64_t{7}), sexp(int64_t{21}))),
+          nullptr,
+          "forbidden raw syscall"
+        ),
+        al_list(
+          "x64-neg-rdgsbase",
+          xav_fs_x64_dump(
+            sexp(
+              sexp(int64_t{177}, int64_t{0}),
+              sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+              sexp(int64_t{21})
+            )
+          ),
+          nullptr,
+          "forbidden rdgsbase"
+        ),
+        al_list(
+          "x64-neg-wrgsbase",
+          xav_fs_x64_dump(
+            sexp(
+              sexp(int64_t{178}, int64_t{0}),
+              sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+              sexp(int64_t{21})
+            )
+          ),
+          nullptr,
+          "forbidden wrgsbase"
+        ),
+        al_list(
+          "x64-neg-ind-call",
+          xav_fs_x64_dump(
+            sexp(
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{0}),
+              sexp(int64_t{59}, int64_t{0}),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            )
+          ),
+          nullptr,
+          "call"
+        ),
+        al_list(
+          "x64-neg-ind-jmp",
+          xav_fs_x64_dump(sexp(sexp(int64_t{60}, int64_t{0}))),
+          nullptr,
+          "jmp"
+        ),
+        al_list(
+          "x64-neg-gs-write",
+          xav_fs_x64_dump(
+            sexp(
+              sexp(int64_t{71}, int64_t{0}, int64_t{0}),
+              sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+              sexp(int64_t{21})
+            )
+          ),
+          nullptr,
+          "gs:"
+        ),
+        al_list(
+          "x64-neg-rt-ffi",
+          xav_fs_x64_dump(
+            sexp(
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{0}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{8}),
+              sexp(int64_t{9}, "rt_b_ffi_call"),
+              sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            )
+          ),
+          nullptr,
+          "rt_b_ffi_call"
+        ),
+        al_list(
+          "x64-neg-rt-io",
+          xav_fs_x64_dump(
+            sexp(
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{0}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{8}),
+              sexp(int64_t{9}, "rt_b_read_file"),
+              sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            )
+          ),
+          nullptr,
+          "rt_b_read_file"
+        ),
+        al_list(
+          "x64-neg-rt-fd-open",
+          xav_fs_x64_dump(
+            sexp(
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{0}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{8}),
+              sexp(int64_t{9}, "rt_b_fd_open"),
+              sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            )
+          ),
+          nullptr,
+          "rt_b_fd_open"
+        ),
+        al_list(
+          "x64-neg-cross-unit",
+          xav_fs_x64_dump(
+            sexp(
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{0}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{8}),
+              sexp(int64_t{9}, "xfn_ext_other"),
+              sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            )
+          ),
+          nullptr,
+          "cross-unit"
+        ),
+        al_list(
+          "x64-neg-cpuid-rbx",
+          xav_fs_x64_dump(
+            sexp(
+              sexp(int64_t{4}, int64_t{0}, int64_t{0}),
+              sexp(int64_t{103}),
+              sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+              sexp(int64_t{21})
+            )
+          ),
+          nullptr,
+          "rbx"
+        ),
+      },
+      rt_bp,
+      "x86-64",
+      true
+    );
+  }
+}
+
+/// Check every sysreg encoding in `encs` with `op` (`mrs-sysreg` or `msr-sysreg`) fails under `rt-b` and passes under `rt-bp`.
+// local
+[[nodiscard]] std::optional<std::string> xav_fs_check_a64_sysregs(auto op, std::vector<AlVal> encs, std::vector<AlVal> rt_b, std::vector<AlVal> rt_bp) {
+  if (al_list_empty(encs)) {
+    return std::nullopt;
+  } else {
+    const auto enc = al_head(encs);
+    const auto d = xav_fs_a64_v2_dump(
+      std::vector<AlVal>{
+        al_list(op, int64_t{0}, enc),
+        sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+        sexp(al_sym("ret")),
+      }
+    );
+    const auto [ok1, _m1, _a1, _f1, _i1] = xav_a64_verify_form_rt(d, rt_b);
+    const auto [ok2, m2, _a2, _f2, _i2] = xav_a64_verify_form_rt(d, rt_bp);
+    if (al_truthy(ok1)) {
+      return al_cat("fs-irv a64 ", al_str(op), " ", al_str(enc), " unexpectedly passed --strict-unpriv");
+    } else if (!al_truthy(ok2)) {
+      return al_cat("fs-irv a64 ", al_str(op), " ", al_str(enc), " failed --strict-unpriv --allow-priv-isa: ", m2);
+    } else {
+      return xav_fs_check_a64_sysregs(op, al_tail(encs), rt_b, rt_bp);
+    }
+  }
+}
+
+/// Check every AArch64 instruction in `ins-list` fails under plain `--strict-unpriv` (`rt-b`) and passes under `rt-bp`.
+// local
+[[nodiscard]] std::optional<std::string> xav_fs_check_a64_priv_ops(std::vector<AlVal> ins_list, std::vector<AlVal> rt_b, std::vector<AlVal> rt_bp) {
+  if (al_list_empty(ins_list)) {
+    return std::nullopt;
+  } else {
+    const auto ins = al_head(ins_list);
+    const auto d = xav_fs_a64_v2_dump(
+      std::vector<AlVal>{
+        ins,
+        sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+        sexp(al_sym("ret")),
+      }
+    );
+    const auto [ok1, _m1, _a1, _f1, _i1] = xav_a64_verify_form_rt(d, rt_b);
+    const auto [ok2, m2, _a2, _f2, _i2] = xav_a64_verify_form_rt(d, rt_bp);
+    if (al_truthy(ok1)) {
+      return al_cat("fs-irv a64 ", al_str(al_head(ins)), " unexpectedly passed --strict-unpriv");
+    } else if (!al_truthy(ok2)) {
+      return al_cat("fs-irv a64 ", al_str(al_head(ins)), " failed --strict-unpriv --allow-priv-isa: ", m2);
+    } else {
+      return xav_fs_check_a64_priv_ops(al_tail(ins_list), rt_b, rt_bp);
+    }
+  }
+}
+
+/// Test AArch64 `--strict-unpriv` vs `--strict-unpriv --allow-priv-isa` (all 27 sysregs, `hvc/smc #0`, barriers, and negatives).
+// local
+[[nodiscard]] std::optional<std::string> xav_fs_test_a64_priv_isa(std::vector<AlVal> rt_b, std::vector<AlVal> rt_bp) {
+  const auto ro_rw = sexp(
+    int64_t{16389},
+    int64_t{16432},
+    int64_t{16944},
+    int64_t{17984},
+    int64_t{17986},
+    int64_t{17987},
+    int64_t{18011},
+    int64_t{18016},
+    int64_t{18018},
+    int64_t{18019},
+    int64_t{18020},
+    int64_t{18021},
+    int64_t{18022},
+    int64_t{18023},
+    int64_t{22816},
+    int64_t{22817},
+    int64_t{24320},
+    int64_t{24322},
+    int64_t{24344},
+    int64_t{24345},
+    int64_t{24346}
+  );
+  const auto wo_rw = sexp(
+    int64_t{16944},
+    int64_t{17985},
+    int64_t{17987},
+    int64_t{18009},
+    int64_t{18013},
+    int64_t{18014},
+    int64_t{18015},
+    int64_t{18017},
+    int64_t{18019},
+    int64_t{18020},
+    int64_t{18021},
+    int64_t{18022},
+    int64_t{18023},
+    int64_t{24344},
+    int64_t{24345},
+    int64_t{24346}
+  );
+  const auto e1 = xav_fs_check_a64_sysregs(al_sym("mrs-sysreg"), ro_rw, rt_b, rt_bp);
+  const auto e2 = al_if(al_is_null(e1), [&]() { return xav_fs_check_a64_sysregs(al_sym("msr-sysreg"), wo_rw, rt_b, rt_bp); }, [&]() { return e1; });
+  const auto e3 = [&]() -> AlVal {
+    if (al_is_null(e2)) {
+      return xav_fs_check_a64_priv_ops(
+        sexp(
+          sexp(al_sym("hvc"), int64_t{0}),
+          sexp(al_sym("smc"), int64_t{0}),
+          sexp(al_sym("wfi")),
+          sexp(al_sym("dc-cvac"), int64_t{0}),
+          sexp(al_sym("dc-civac"), int64_t{0}),
+          sexp(al_sym("dc-ivac"), int64_t{0}),
+          sexp(al_sym("ic-ivau"), int64_t{0})
+        ),
+        rt_b,
+        rt_bp
+      );
+    } else {
+      return e2;
+    }
+  }();
+  if (!al_is_null(e3)) {
+    return e3;
+  } else {
+    return xav_fs_run_rows(
+      std::vector<AlVal>{
+        al_list(
+          "a64-pos-fences",
+          xav_fs_a64_v2_dump(
+            sexp(
+              sexp(al_sym("dmb-oshld")),
+              sexp(al_sym("dmb-osh")),
+              sexp(al_sym("dsb-sy")),
+              sexp(al_sym("dsb-ish")),
+              sexp(al_sym("dsb-ishst")),
+              sexp(al_sym("isb")),
+              sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+              sexp(al_sym("ret"))
+            )
+          ),
+          true,
+          nullptr
+        ),
+        al_list(
+          "a64-pos-llsc-stp-pre-x13x14",
+          xav_fs_a64_v2_dump(
+            sexp(
+              sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+              sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+              sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{32}),
+              sexp(al_sym("stp-pre"), int64_t{13}, int64_t{14}, int64_t{31}, int64_t{-2}),
+              sexp(al_sym("movz"), int64_t{13}, int64_t{1}, int64_t{0}),
+              sexp(al_sym("movz"), int64_t{14}, int64_t{2}, int64_t{0}),
+              sexp(al_sym("ldp-post"), int64_t{13}, int64_t{14}, int64_t{31}, int64_t{2}),
+              sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+              sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+              sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+              sexp(al_sym("ret"))
+            )
+          ),
+          true,
+          nullptr
+        ),
+        al_list(
+          "a64-neg-llsc-stp-pre-x13-ret",
+          xav_fs_a64_v2_dump(
+            sexp(
+              sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+              sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+              sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{32}),
+              sexp(al_sym("stp-pre"), int64_t{13}, int64_t{14}, int64_t{31}, int64_t{-2}),
+              sexp(al_sym("movz"), int64_t{13}, int64_t{1}, int64_t{0}),
+              sexp(al_sym("movz"), int64_t{14}, int64_t{2}, int64_t{0}),
+              sexp(al_sym("ldp-post"), int64_t{13}, int64_t{14}, int64_t{31}, int64_t{2}),
+              sexp(al_sym("mov-rr"), int64_t{0}, int64_t{13}),
+              sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+              sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+              sexp(al_sym("ret"))
+            )
+          ),
+          nullptr,
+          "call-clobbered dead register"
+        ),
+        al_list(
+          "a64-neg-mrs-16640",
+          xav_fs_a64_v2_dump(sexp(sexp(al_sym("mrs-sysreg"), int64_t{0}, int64_t{16640}), sexp(al_sym("ret")))),
+          nullptr,
+          "disallowed mrs-sysreg encoding: 16640"
+        ),
+        al_list(
+          "a64-neg-msr-16640",
+          xav_fs_a64_v2_dump(sexp(sexp(al_sym("msr-sysreg"), int64_t{0}, int64_t{16640}), sexp(al_sym("ret")))),
+          nullptr,
+          "disallowed msr-sysreg encoding: 16640"
+        ),
+        al_list(
+          "a64-neg-mrs-unlisted",
+          xav_fs_a64_v2_dump(sexp(sexp(al_sym("mrs-sysreg"), int64_t{0}, int64_t{16512}), sexp(al_sym("ret")))),
+          nullptr,
+          "disallowed mrs-sysreg encoding: 16512"
+        ),
+        al_list(
+          "a64-neg-mrs-wo",
+          xav_fs_a64_v2_dump(sexp(sexp(al_sym("mrs-sysreg"), int64_t{0}, int64_t{18013}), sexp(al_sym("ret")))),
+          nullptr,
+          "disallowed mrs-sysreg encoding: 18013"
+        ),
+        al_list(
+          "a64-neg-msr-ro",
+          xav_fs_a64_v2_dump(sexp(sexp(al_sym("msr-sysreg"), int64_t{0}, int64_t{24322}), sexp(al_sym("ret")))),
+          nullptr,
+          "disallowed msr-sysreg encoding: 24322"
+        ),
+        al_list(
+          "a64-neg-msr-x28",
+          xav_fs_a64_v2_dump(sexp(sexp(al_sym("msr-sysreg"), int64_t{28}, int64_t{24345}), sexp(al_sym("ret")))),
+          nullptr,
+          "forbidden msr-sysreg from x28"
+        ),
+        al_list(
+          "a64-neg-msr-tc-copy",
+          xav_fs_a64_v2_dump(
+            sexp(
+              sexp(al_sym("mov-rr"), int64_t{0}, int64_t{28}),
+              sexp(al_sym("msr-sysreg"), int64_t{0}, int64_t{24345}),
+              sexp(al_sym("ret"))
+            )
+          ),
+          nullptr,
+          "TC/unknown pointer"
+        ),
+        al_list(
+          "a64-neg-dc-cvac-x28",
+          xav_fs_a64_v2_dump(sexp(sexp(al_sym("dc-cvac"), int64_t{28}), sexp(al_sym("ret")))),
+          nullptr,
+          "forbidden dc-cvac from x28"
+        ),
+        al_list(
+          "a64-neg-dc-civac-x28",
+          xav_fs_a64_v2_dump(sexp(sexp(al_sym("dc-civac"), int64_t{28}), sexp(al_sym("ret")))),
+          nullptr,
+          "forbidden dc-civac from x28"
+        ),
+        al_list(
+          "a64-neg-dc-ivac-x28",
+          xav_fs_a64_v2_dump(sexp(sexp(al_sym("dc-ivac"), int64_t{28}), sexp(al_sym("ret")))),
+          nullptr,
+          "forbidden dc-ivac from x28"
+        ),
+        al_list(
+          "a64-neg-ic-ivau-x28",
+          xav_fs_a64_v2_dump(sexp(sexp(al_sym("ic-ivau"), int64_t{28}), sexp(al_sym("ret")))),
+          nullptr,
+          "forbidden ic-ivau from x28"
+        ),
+        al_list(
+          "a64-neg-dc-cvac-tc",
+          xav_fs_a64_v2_dump(
+            sexp(
+              sexp(al_sym("mov-rr"), int64_t{0}, int64_t{28}),
+              sexp(al_sym("dc-cvac"), int64_t{0}),
+              sexp(al_sym("ret"))
+            )
+          ),
+          nullptr,
+          "TC/unknown pointer"
+        ),
+        al_list(
+          "a64-neg-dc-civac-tc",
+          xav_fs_a64_v2_dump(
+            sexp(
+              sexp(al_sym("add-i"), int64_t{0}, int64_t{28}, int64_t{16}),
+              sexp(al_sym("dc-civac"), int64_t{0}),
+              sexp(al_sym("ret"))
+            )
+          ),
+          nullptr,
+          "TC/unknown pointer"
+        ),
+        al_list(
+          "a64-pos-dc-cvac-sp-derived",
+          xav_fs_a64_v2_dump(
+            sexp(
+              sexp(al_sym("add-i"), int64_t{0}, int64_t{31}, int64_t{0}),
+              sexp(al_sym("dc-cvac"), int64_t{0}),
+              sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+              sexp(al_sym("ret"))
+            )
+          ),
+          true,
+          nullptr
+        ),
+        al_list(
+          "a64-neg-dc-ivac-x29-frame",
+          xav_fs_a64_v2_dump(
+            sexp(
+              sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+              sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+              sexp(al_sym("dc-ivac"), int64_t{29}),
+              sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+              sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+              sexp(al_sym("ret"))
+            )
+          ),
+          nullptr,
+          "frame pointer x29"
+        ),
+        al_list(
+          "a64-neg-dc-ivac-sp-derived",
+          xav_fs_a64_v2_dump(
+            sexp(
+              sexp(al_sym("add-i"), int64_t{0}, int64_t{31}, int64_t{0}),
+              sexp(al_sym("dc-ivac"), int64_t{0}),
+              sexp(al_sym("ret"))
+            )
+          ),
+          nullptr,
+          "frame/stack/TC/unknown pointer"
+        ),
+        al_list(
+          "a64-neg-dc-ivac-unk",
+          xav_fs_a64_v2_dump(
+            sexp(
+              sexp(al_sym("add-r"), int64_t{0}, int64_t{28}, int64_t{1}),
+              sexp(al_sym("dc-ivac"), int64_t{0}),
+              sexp(al_sym("ret"))
+            )
+          ),
+          nullptr,
+          "TC/unknown pointer"
+        ),
+        al_list(
+          "a64-neg-ic-ivau-unk",
+          xav_fs_a64_v2_dump(
+            sexp(
+              sexp(al_sym("add-r"), int64_t{0}, int64_t{28}, int64_t{1}),
+              sexp(al_sym("ic-ivau"), int64_t{0}),
+              sexp(al_sym("ret"))
+            )
+          ),
+          nullptr,
+          "TC/unknown pointer"
+        ),
+        al_list(
+          "a64-neg-hvc-1",
+          xav_fs_a64_v2_dump(sexp(sexp(al_sym("hvc"), int64_t{1}), sexp(al_sym("ret")))),
+          nullptr,
+          "only #0 allowed"
+        ),
+        al_list(
+          "a64-neg-smc-1",
+          xav_fs_a64_v2_dump(sexp(sexp(al_sym("smc"), int64_t{1}), sexp(al_sym("ret")))),
+          nullptr,
+          "only #0 allowed"
+        ),
+        al_list(
+          "a64-neg-dead-hvc-1",
+          xav_fs_a64_v2_dump(
+            sexp(
+              sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+              sexp(al_sym("ret")),
+              sexp(al_sym("hvc"), int64_t{1})
+            )
+          ),
+          nullptr,
+          "only #0 allowed"
+        ),
+        al_list(
+          "a64-neg-tlbi-asid",
+          xav_fs_a64_v2_dump(sexp(sexp(al_sym("tlbi-aside1is"), int64_t{0}), sexp(al_sym("ret")))),
+          nullptr,
+          "tlbi-aside1is"
+        ),
+        al_list(
+          "a64-neg-tlbi-va",
+          xav_fs_a64_v2_dump(sexp(sexp(al_sym("tlbi-vae1is"), int64_t{0}), sexp(al_sym("ret")))),
+          nullptr,
+          "tlbi-vae1is"
+        ),
+        al_list(
+          "a64-neg-daifset",
+          xav_fs_a64_v2_dump(sexp(sexp(al_sym("msr-daifset"), int64_t{2}), sexp(al_sym("ret")))),
+          nullptr,
+          "msr-daifset"
+        ),
+        al_list(
+          "a64-neg-daifclr",
+          xav_fs_a64_v2_dump(sexp(sexp(al_sym("msr-daifclr"), int64_t{2}), sexp(al_sym("ret")))),
+          nullptr,
+          "msr-daifclr"
+        ),
+        al_list(
+          "a64-neg-dead-tlbi",
+          xav_fs_a64_v2_dump(
+            sexp(
+              sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+              sexp(al_sym("ret")),
+              sexp(al_sym("tlbi-aside1is"), int64_t{0})
+            )
+          ),
+          nullptr,
+          "tlbi-aside1is"
+        ),
+        al_list(
+          "a64-neg-svc",
+          xav_fs_a64_v2_dump(sexp(sexp(al_sym("svc"), int64_t{0}), sexp(al_sym("ret")))),
+          nullptr,
+          "forbidden privileged/system instruction: svc"
+        ),
+        al_list(
+          "a64-neg-blr",
+          xav_fs_a64_v2_dump(
+            sexp(
+              sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+              sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+              sexp(al_sym("blr"), int64_t{0}),
+              sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+              sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+              sexp(al_sym("ret"))
+            )
+          ),
+          nullptr,
+          "unvalidated indirect call blr"
+        ),
+        al_list(
+          "a64-neg-rt-io",
+          xav_fs_a64_v2_dump(
+            sexp(
+              sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+              sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+              sexp(al_sym("bl"), "rt_b_read_file"),
+              sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+              sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+              sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+              sexp(al_sym("ret"))
+            )
+          ),
+          nullptr,
+          "rt_b_read_file"
+        ),
+        al_list(
+          "a64-neg-rt-fd-open",
+          xav_fs_a64_v2_dump(
+            sexp(
+              sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+              sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+              sexp(al_sym("bl"), "rt_b_fd_open"),
+              sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+              sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+              sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+              sexp(al_sym("ret"))
+            )
+          ),
+          nullptr,
+          "rt_b_fd_open"
+        ),
+        al_list(
+          "a64-neg-rt-ffi",
+          xav_fs_a64_v2_dump(
+            sexp(
+              sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+              sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+              sexp(al_sym("bl"), "rt_b_ffi_call"),
+              sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+              sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+              sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+              sexp(al_sym("ret"))
+            )
+          ),
+          nullptr,
+          "rt_b_ffi_call"
+        ),
+      },
+      rt_bp,
+      "aarch64",
+      true
+    );
+  }
+}
+
+/// Verify all hosted and freestanding `--target` aliases parse to the expected `(arch arch-explicit fs-target)` triple.
+// local
+[[nodiscard]] std::optional<std::string> xav_fs_check_target_aliases(std::vector<AlVal> cases) {
+  if (al_list_empty(cases)) {
+    return std::nullopt;
+  } else {
+    const auto c = al_head(cases);
+    const auto tr = al_nth(int64_t{0}, c);
+    const auto wa = al_nth(int64_t{1}, c);
+    const auto wfs = al_nth(int64_t{2}, c);
+    const auto argv = al_if(al_truthy(wfs), [&]() { return al_list("--target", tr, "--strict-unpriv", "--allow-priv-isa"); }, [&]() { return al_list("--target", tr, "--strict-unpriv"); });
+    const auto pr = xav_parse_args_loop(argv, xav_default_cfg());
+    if (al_is_null(al_head(pr))) {
+      return al_cat("fs-irv target parse failed for ", tr, ": ", al_str(al_tail(pr)));
+    } else if (!(al_equal(al_get(al_tail(pr), "arch"), wa))) {
+      return al_cat("fs-irv wrong arch for ", tr);
+    } else if (!(al_truthy(al_get(al_tail(pr), "arch-explicit")))) {
+      return al_cat("fs-irv missing arch-explicit for ", tr);
+    } else if (!(al_eq((!(al_is_null(al_get(al_tail(pr), "fs-target")))), wfs))) {
+      return al_cat("fs-irv wrong fs-target for ", tr);
+    } else if (!(al_truthy(al_get(al_tail(pr), "strict-unpriv")))) {
+      return al_cat("fs-irv missing strict-unpriv for ", tr);
+    } else if (!(al_eq((!(al_is_null(al_get(al_tail(pr), "allow-priv-isa")))), wfs))) {
+      return al_cat("fs-irv wrong allow-priv-isa for ", tr);
+    } else {
+      return xav_fs_check_target_aliases(al_tail(cases));
+    }
+  }
+}
+
+/// Test CLI `--target` aliases and format-preserving `(isa, kind)` dump-root ISA binding (matching, cross-ISA, standalone AIR, auto-detect).
+// local
+[[nodiscard]] std::optional<std::string> xav_fs_test_target_and_root_binding(std::vector<AlVal> rt_a, std::vector<AlVal> rt_b) {
+  const auto e0 = xav_fs_check_target_aliases(
+    sexp(
+      sexp("x86-64-none", "x86-64", true),
+      sexp("x86_64-none", "x86-64", true),
+      sexp("x86_64-unknown-none", "x86-64", true),
+      sexp("x86-64-unknown-none", "x86-64", true),
+      sexp("x86_64-none-elf", "x86-64", true),
+      sexp("aarch64-none", "aarch64", true),
+      sexp("arm64-none", "aarch64", true),
+      sexp("aarch64-unknown-none", "aarch64", true),
+      sexp("aarch64-none-elf", "aarch64", true),
+      sexp("x86_64-linux", "x86-64", nullptr),
+      sexp("x86-64-linux", "x86-64", nullptr),
+      sexp("aarch64-linux", "aarch64", nullptr)
+    )
+  );
+  const auto bad_t = xav_parse_args_loop(sexp("--target", "riscv64-none"), xav_default_cfg());
+  const auto x64_v1 = xav_fs_x64_dump(sexp(sexp(int64_t{4}, int64_t{0}, int64_t{7}), sexp(int64_t{21})));
+  const auto x64_v2 = al_list(
+    al_sym("xa-air-mir-dump-v2"),
+    "fs-v2",
+    nullptr,
+    nullptr,
+    al_list(
+      al_list(
+        "xfn_fsv2",
+        int64_t{0},
+        int64_t{0},
+        true,
+        sexp(
+          sexp(int64_t{0}, "xfn_fsv2"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21})
+        ),
+        nullptr,
+        al_list(al_sym("ev"), int64_t{1}, al_sym("sec"))
+      )
+    )
+  );
+  const auto a64_v2 = xav_fs_a64_v2_dump(sexp(sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}), sexp(al_sym("ret"))));
+  const auto a64_v1 = al_list(
+    al_sym("xa-air-a64-mir-dump"),
+    "a64-alien-s",
+    nullptr,
+    nullptr,
+    al_list(
+      al_list(
+        "leaf_v1",
+        int64_t{0},
+        int64_t{32},
+        true,
+        sexp(
+          sexp(al_sym("lbl"), "leaf_v1"),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("ret"))
+        )
+      )
+    )
+  );
+  const auto air_ok = sexp(
+    al_sym("air-module"),
+    al_sym("m"),
+    sexp(
+      al_sym("func"),
+      al_sym("f"),
+      nullptr,
+      al_sym("->"),
+      sexp(al_sym("val")),
+      sexp(al_sym("block"), al_sym("entry"), nullptr, sexp(al_sym("ret"), nullptr))
+    )
+  );
+  const auto rt_leg = xav_a64_csp_legacy_tbls(rt_b);
+  if (!al_is_null(e0)) {
+    return al_narrow<std::optional<std::string>>(e0);
+  } else if (al_truthy(al_head(bad_t))) {
+    return "fs-irv invalid --target riscv64-none unexpectedly parsed";
+  } else {
+    return al_or(
+      xav_fs_run_rows(
+        std::vector<AlVal>{
+          al_list("bind-fs-x64-v1", x64_v1, true, nullptr),
+          al_list("bind-fs-x64-v2", x64_v2, true, nullptr),
+          al_list("bind-fs-x64-rej-a64v2", a64_v2, nullptr, "does not match"),
+          al_list("bind-fs-x64-rej-a64v1", a64_v1, nullptr, "does not match"),
+          al_list("bind-fs-x64-rej-air", air_ok, nullptr, "requires a MIR dump"),
+        },
+        rt_b,
+        "x86-64",
+        true
+      ),
+      [&]() -> AlVal {
+        return al_or(
+          xav_fs_run_rows(
+            std::vector<AlVal>{
+              al_list("bind-fs-a64-v2", a64_v2, true, nullptr),
+              al_list("bind-fs-a64-v1-noleg", a64_v1, nullptr, "requires --legacy-dump"),
+              al_list("bind-fs-a64-rej-x64v1", x64_v1, nullptr, "does not match"),
+              al_list("bind-fs-a64-rej-x64v2", x64_v2, nullptr, "does not match"),
+              al_list("bind-fs-a64-rej-air", air_ok, nullptr, "requires a MIR dump"),
+            },
+            rt_b,
+            "aarch64",
+            true
+          ),
+          [&]() -> AlVal {
+            return al_or(
+              xav_fs_run_rows(
+                std::vector<AlVal>{al_list("bind-fs-a64-v1-leg", a64_v1, true, nullptr)},
+                rt_leg,
+                "aarch64",
+                true
+              ),
+              [&]() -> AlVal {
+                return al_or(
+                  xav_fs_run_rows(
+                    std::vector<AlVal>{
+                      al_list("bind-hosted-x64-v2", x64_v2, true, nullptr),
+                      al_list("bind-hosted-x64-air", air_ok, true, nullptr),
+                      al_list("bind-hosted-x64-rej-a64", a64_v2, nullptr, "does not match"),
+                    },
+                    rt_a,
+                    "x86-64",
+                    false
+                  ),
+                  [&]() -> AlVal {
+                    return al_or(
+                      xav_fs_run_rows(
+                        std::vector<AlVal>{
+                          al_list("bind-hosted-a64-v2", a64_v2, true, nullptr),
+                          al_list("bind-hosted-a64-rej-x64", x64_v2, nullptr, "does not match"),
+                        },
+                        rt_a,
+                        "aarch64",
+                        false
+                      ),
+                      [&]() -> AlVal {
+                        return xav_fs_run_rows(
+                          std::vector<AlVal>{
+                            al_list("bind-auto-x64-v1", x64_v1, true, nullptr),
+                            al_list("bind-auto-x64-v2", x64_v2, true, nullptr),
+                            al_list("bind-auto-a64-v2", a64_v2, true, nullptr),
+                            al_list("bind-auto-air", air_ok, true, nullptr),
+                          },
+                          rt_a,
+                          nullptr,
+                          false
+                        );
+                      }
+                    );
+                  }
+                );
+              }
+            );
+          }
+        );
+      }
+    );
+  }
+}
+
+/// Test CLI flag guards: --target/--arch disagreement or freestanding override (L1), --allow-priv-isa / *-none --target
+/// requiring --strict-unpriv (L2/L-b), and duplicate --target / --arch rejection (L-c).
+// local
+[[nodiscard]] std::optional<std::string> xav_fs_test_cli_guards() {
+  const auto c1 = xav_parse_args_loop(
+    sexp("--target", "x86-64-none", "--arch", "aarch64", "--strict-unpriv"),
+    xav_default_cfg()
+  );
+  const auto c2 = xav_parse_args_loop(
+    sexp("--arch", "aarch64", "--target", "x86-64-none", "--strict-unpriv"),
+    xav_default_cfg()
+  );
+  const auto c3 = xav_parse_args_loop(
+    sexp("--target", "x86-64-none", "--arch", "x86-64", "--strict-unpriv"),
+    xav_default_cfg()
+  );
+  const auto c4 = xav_parse_args_loop(
+    sexp("--arch", "x86-64", "--target", "x86-64-none", "--strict-unpriv"),
+    xav_default_cfg()
+  );
+  const auto c5 = xav_parse_args_loop(
+    sexp("--target", "x86_64-linux", "--arch", "aarch64"),
+    xav_default_cfg()
+  );
+  const auto c6 = xav_parse_args_loop(
+    sexp("--target", "x86_64-linux", "--arch", "x86-64"),
+    xav_default_cfg()
+  );
+  const auto c7 = xav_parse_args_loop(sexp("--allow-priv-isa"), xav_default_cfg());
+  const auto c8 = xav_parse_args_loop(
+    sexp("--target", "aarch64-none", "--allow-priv-isa"),
+    xav_default_cfg()
+  );
+  const auto c9 = xav_parse_args_loop(
+    sexp("--target", "aarch64-none", "--strict-unpriv", "--allow-priv-isa"),
+    xav_default_cfg()
+  );
+  const auto c10 = xav_parse_args_loop(sexp("--target", "x86-64-none"), xav_default_cfg());
+  const auto c11 = xav_parse_args_loop(sexp("--target", "aarch64-none"), xav_default_cfg());
+  const auto c12 = xav_parse_args_loop(
+    sexp("--target", "x86-64-none", "--target", "aarch64-none", "--strict-unpriv"),
+    xav_default_cfg()
+  );
+  const auto c13 = xav_parse_args_loop(sexp("--arch", "x86-64", "--arch", "aarch64"), xav_default_cfg());
+  const auto c14 = xav_parse_args_loop(
+    sexp("--target", "x86-64-linux", "--strict-unpriv", "--allow-priv-isa"),
+    xav_default_cfg()
+  );
+  const auto c15 = xav_parse_args_loop(
+    sexp("--target", "aarch64-linux", "--strict-unpriv", "--allow-priv-isa"),
+    xav_default_cfg()
+  );
+  const auto c16 = xav_parse_args_loop(sexp("--strict-unpriv", "--allow-priv-isa"), xav_default_cfg());
+  if (al_truthy(al_head(c1))) {
+    return "fs-irv L1 failed: --target x86-64-none --arch aarch64 unexpectedly parsed";
+  } else if (al_truthy(al_head(c2))) {
+    return "fs-irv L1 failed: --arch aarch64 --target x86-64-none unexpectedly parsed";
+  } else if (al_truthy(al_head(c3))) {
+    return "fs-irv L1 failed: --target x86-64-none --arch x86-64 unexpectedly parsed";
+  } else if (al_truthy(al_head(c4))) {
+    return "fs-irv L1 failed: --arch x86-64 --target x86-64-none unexpectedly parsed";
+  } else if (al_truthy(al_head(c5))) {
+    return "fs-irv L1 failed: --target x86_64-linux --arch aarch64 unexpectedly parsed";
+  } else if (al_is_null(al_head(c6)) ||
+    (!(al_equal(al_get(al_tail(c6), "arch"), "x86-64"))) ||
+    al_truthy(al_get(al_tail(c6), "fs-target"))) {
+    return "fs-irv L1 failed: agreeing hosted --target/--arch rejected";
+  } else if (al_truthy(al_head(c7))) {
+    return "fs-irv L2 failed: bare --allow-priv-isa unexpectedly parsed";
+  } else if (al_truthy(al_head(c8))) {
+    return "fs-irv L2 failed: --allow-priv-isa without --strict-unpriv unexpectedly parsed";
+  } else if (al_is_null(al_head(c9))) {
+    return "fs-irv L2 failed: --strict-unpriv --allow-priv-isa rejected";
+  } else if (al_truthy(al_head(c10))) {
+    return "fs-irv L-b failed: --target x86-64-none without --strict-unpriv unexpectedly parsed";
+  } else if (al_truthy(al_head(c11))) {
+    return "fs-irv L-b failed: --target aarch64-none without --strict-unpriv unexpectedly parsed";
+  } else if (al_truthy(al_head(c12))) {
+    return "fs-irv L-c failed: duplicate --target unexpectedly parsed";
+  } else if (al_truthy(al_head(c13))) {
+    return "fs-irv L-c failed: duplicate --arch unexpectedly parsed";
+  } else if (al_truthy(al_head(c14))) {
+    return "fs-irv L4 failed: hosted --target x86-64-linux --strict-unpriv --allow-priv-isa unexpectedly parsed";
+  } else if (al_truthy(al_head(c15))) {
+    return "fs-irv L4 failed: hosted --target aarch64-linux --strict-unpriv --allow-priv-isa unexpectedly parsed";
+  } else if (al_truthy(al_head(c16))) {
+    return "fs-irv L4 failed: --strict-unpriv --allow-priv-isa without *-none --target unexpectedly parsed";
+  } else {
+    return std::nullopt;
+  }
+}
+
+/// Run all Wave-2a freestanding target, dump-root ISA binding, and `--strict-unpriv --allow-priv-isa` regression tests.
+[[nodiscard]] std::optional<std::string> xav_run_fs_irv_tests(std::vector<AlVal> rt_a, std::vector<AlVal> rt_b) {
+  const auto rt_bp = xav_rt_with_allow_priv_isa(rt_b);
+  return al_or(
+    xav_fs_test_x64_priv_isa(rt_b, rt_bp),
+    [&]() -> AlVal {
+      return al_or(
+        xav_fs_test_a64_priv_isa(rt_b, rt_bp),
+        [&]() -> AlVal {
+          return al_or(
+            xav_fs_test_target_and_root_binding(rt_a, rt_b),
+            [&]() -> AlVal {
+              return xav_fs_test_cli_guards();
+            }
+          );
+        }
+      );
+    }
+  );
+}
+
 /// Run the complete AArch64 MIR verifier self-test suite (positives + negatives + CT SIMD taint + real compiled dumps).
 /// Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 // effects: (!fs !exec !try)
@@ -6436,25 +7820,30 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     if (al_is_null(okn)) {
       return std::vector<AlVal>{nullptr, nn, np, nullptr, errn};
     } else {
-      const auto rc = xav_a64_csp_run_real(comp, td, rt_a);
-      if (al_is_str(rc)) {
-        return std::vector<AlVal>{nullptr, nn, np, nullptr, rc};
+      const auto fse = xav_run_fs_irv_tests(rt_a, rt_b);
+      if (!al_is_null(fse)) {
+        return std::vector<AlVal>{nullptr, nn, np, nullptr, fse};
       } else {
-        const auto [okct, nct, errct] = xav_a64_run_ct_simd_loop(xav_a64_ct_simd_cases(), rt_a, int64_t{0});
-        if (al_is_null(okct)) {
-          return std::vector<AlVal>{nullptr, nn, np, nullptr, errct};
+        const auto rc = xav_a64_csp_run_real(comp, td, rt_a);
+        if (al_is_str(rc)) {
+          return std::vector<AlVal>{nullptr, nn, np, nullptr, rc};
         } else {
-          const auto [okr, rf, ri, logs, errr] = xav_a64_run_real_dumps(comp, td, rt_a, rt_b, verbose);
-          if (al_is_null(okr)) {
-            return std::vector<AlVal>{nullptr, nn, np, logs, errr};
+          const auto [okct, nct, errct] = xav_a64_run_ct_simd_loop(xav_a64_ct_simd_cases(), rt_a, int64_t{0});
+          if (al_is_null(okct)) {
+            return std::vector<AlVal>{nullptr, nn, np, nullptr, errct};
           } else {
-            return std::vector<AlVal>{
-              true,
-              al_fx_add(al_fx_add(nn, nct), rc),
-              np,
-              logs,
-              al_cat("a64_fns=", al_str(rf), " a64_insts=", al_str(ri)),
-            };
+            const auto [okr, rf, ri, logs, errr] = xav_a64_run_real_dumps(comp, td, rt_a, rt_b, verbose);
+            if (al_is_null(okr)) {
+              return std::vector<AlVal>{nullptr, nn, np, logs, errr};
+            } else {
+              return std::vector<AlVal>{
+                true,
+                al_fx_add(al_fx_add(nn, nct), rc),
+                np,
+                logs,
+                al_cat("a64_fns=", al_str(rf), " a64_insts=", al_str(ri)),
+              };
+            }
           }
         }
       }

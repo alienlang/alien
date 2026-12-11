@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 145 fns, 0 structs | 1 effectful]
+// [Alien pure view (js) | 148 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1176,30 +1176,35 @@ function xaObjElfNextMap(starts, end, m) {
 
 /**
  * `defs` with every zero-size code-entry `func` symbol sized up to the next code entry (or the end of .text), the
- * extent its DWARF `DW_AT_high_pc` covers; sized symbols, objects and block labels are kept as they are.
+ * extent its DWARF `DW_AT_high_pc` covers; when `explicit-m` names a symbol, its exact non-padded size wins.
  */
-function xaObjElfSizeFuncs(defs, nxt, acc) {
+function xaObjElfSizeFuncsEx(defs, nxt, explicitM, acc) {
   if ((defs === null)) {
     return reverse(acc);
   } else {
     const d = head(defs);
+    const nm = xaObjSymName(d);
+    const ex = (((!(explicitM === null)) && explicitM.has(nm)) ? (explicitM.get(nm) ?? null) : null);
     const nx = (
-      (al_equal(xaObjSymSize(d), 0n) && al_truthy(xaObjElfEntryFuncP(d)))
+      ((ex === null) && al_equal(xaObjSymSize(d), 0n) && al_truthy(xaObjElfEntryFuncP(d)))
         ? (nxt.get(xaObjSymOff(d)) ?? null)
         : null
     );
-    return xaObjElfSizeFuncs(tail(defs), nxt, cons(
+    const nsz = (numberp(ex) ? ex : ((numberp(nx) && (nx > xaObjSymOff(d))) ? (nx - xaObjSymOff(d)) : null));
+    return xaObjElfSizeFuncsEx(tail(defs), nxt, explicitM, cons(
       (
-        (numberp(nx) && (nx > xaObjSymOff(d)))
-          ? xaAppendFast(
-            [nth(0n, d), nth(1n, d), nth(2n, d), (nx - xaObjSymOff(d)), nth(4n, d)],
-            tail(tail(tail(tail(tail(d)))))
-          )
+        numberp(nsz)
+          ? xaAppendFast([nth(0n, d), nth(1n, d), nth(2n, d), nsz, nth(4n, d)], tail(tail(tail(tail(tail(d))))))
           : d
       ),
       acc
     ));
   }
+}
+
+/** Backwards-compatible wrapper sizing zero-size code-entry `func` symbols without an explicit size override map. */
+function xaObjElfSizeFuncs(defs, nxt, acc) {
+  return xaObjElfSizeFuncsEx(defs, nxt, null, acc);
 }
 
 /** True when a symbol/reloc section tag denotes `.bss`. */
@@ -1415,12 +1420,56 @@ function xaObjPruneBssBundle(bundle) {
   }
 }
 
+/** Build `.shstrtab` bytes and section-name offset table for executable section `text-sec-name` (default `".text"`). */
+// local
+function xaObjElfBuildShstr(textSecName) {
+  const rtName = (".rela" + textSecName);
+  const oText = 1n;
+  const oData = al_wrap((oText + al_wrap((al_len(textSecName) + 1n))));
+  const oBss = al_wrap((oData + 6n));
+  const oRt = al_wrap((oBss + 5n));
+  const oRd = al_wrap((oRt + al_wrap((al_len(rtName) + 1n))));
+  const oSym = al_wrap((oRd + 11n));
+  const oStr = al_wrap((oSym + 8n));
+  const oShstr = al_wrap((oStr + 8n));
+  const oGnu = al_wrap((oShstr + 10n));
+  const shstrRev = (() => {
+    const __th_1 = [0n];
+    const __th_2 = xaObjElfPushCstr(textSecName, __th_1);
+    const __th_3 = xaObjElfPushCstr(".data", __th_2);
+    const __th_4 = xaObjElfPushCstr(".bss", __th_3);
+    const __th_5 = xaObjElfPushCstr(rtName, __th_4);
+    const __th_6 = xaObjElfPushCstr(".rela.data", __th_5);
+    const __th_7 = xaObjElfPushCstr(".symtab", __th_6);
+    const __th_8 = xaObjElfPushCstr(".strtab", __th_7);
+    const __th_9 = xaObjElfPushCstr(".shstrtab", __th_8);
+    return xaObjElfPushCstr(".note.GNU-stack", __th_9);
+  })();
+  const shstrStr = xaObjElfBlistStrLoop(reverse(shstrRev), null, 0n, null);
+  return [shstrStr, oText, oData, oBss, oRt, oRd, oSym, oStr, oShstr, oGnu];
+}
+
+/** Extract optional tail metadata slot `(text-sec-name text-align explicit-sizes-map)` from `bundle`, defaulting to `(".text" 32 nil)`. */
+// local
+function xaObjElfTailMeta(bundle) {
+  const tail_2 = xaObjBssDrop(bundle, 15n);
+  const m = ((pairp(tail_2) && pairp(head(tail_2))) ? head(tail_2) : null);
+  const sec = ((pairp(m) && stringp(nth(0n, m)) && (al_len(nth(0n, m)) > 0n)) ? nth(0n, m) : ".text");
+  const al = ((pairp(m) && pairp(tail(m)) && numberp(nth(1n, m)) && (nth(1n, m) > 0n)) ? nth(1n, m) : 32n);
+  const szm = ((pairp(m) && pairp(tail(m)) && pairp(tail(tail(m)))) ? nth(2n, m) : null);
+  return [sec, al, szm];
+}
+
 /**
  * Emit a standard ELF64 relocatable object (ET_REL) as one flat byte string from an ObjBundle (x86-64 or AArch64).
  * Sections, relocations, symbols, and strings stream into bounded string blocks to avoid per-byte cons OOM on large objects.
  */
 function xaObjElfEmit(bundle0) {
   const bundle = xaObjPruneBssBundle(bundle0);
+  const tmeta = xaObjElfTailMeta(bundle);
+  const textSecName = nth(0n, tmeta);
+  const textAlign = nth(1n, tmeta);
+  const explicitSzM = nth(2n, tmeta);
   const arch = xaObjBArch(bundle);
   const textP = xaObjBText(bundle);
   const dataP = xaObjBData(bundle);
@@ -1447,7 +1496,7 @@ function xaObjElfEmit(bundle0) {
   const gseen = xaObjElfCheckGlobals(globalDefs, textSz, dataSz, bssSz, new Map());
   const __2 = xaObjElfCheckExts(extSyms, gseen);
   const nxt = xaObjElfNextMap(xaObjElfSortInts(xaObjElfFuncOffs(localDefs, xaObjElfFuncOffs(globalDefs, null))), textSz, new Map());
-  const emitLocals = xaObjElfSizeFuncs(xaObjElfFilterLocals(localDefs, gseen, null), nxt, null);
+  const emitLocals = xaObjElfSizeFuncsEx(xaObjElfFilterLocals(localDefs, gseen, null), nxt, explicitSzM, null);
   const strSt0 = [new Map(), 1n, [bytesByte(0n)], 1n, null];
   const sym0 = (() => {
     const __th_1 = [null, 0n, null];
@@ -1458,7 +1507,7 @@ function xaObjElfEmit(bundle0) {
   })();
   const locR = xaObjElfEmitDefSymsBlk(emitLocals, 0n, sym0, strSt0);
   const firstGlobal = al_wrap((4n + xaListLen(emitLocals)));
-  const globR = xaObjElfEmitDefSymsBlk(xaObjElfSizeFuncs(globalDefs, nxt, null), 1n, head(locR), tail(locR));
+  const globR = xaObjElfEmitDefSymsBlk(xaObjElfSizeFuncsEx(globalDefs, nxt, explicitSzM, null), 1n, head(locR), tail(locR));
   const extStart = al_wrap((firstGlobal + xaListLen(globalDefs)));
   const extR = xaObjElfEmitExtSymsBlk(extSyms, extStart, new Map(), head(globR), tail(globR));
   const extIdxM = nth(0n, extR);
@@ -1471,19 +1520,8 @@ function xaObjElfEmit(bundle0) {
   const rdStr = xaObjElfEmitDrelocsStr(drelocs, (al_truthy(isX64) ? 1n : 257n), dataSz, localM, extIdxM, [null, 0n, null]);
   const rtSz = al_len(rtStr);
   const rdSz = al_len(rdStr);
-  const shstrRev = (() => {
-    const __th_1 = [0n];
-    const __th_2 = xaObjElfPushCstr(".text", __th_1);
-    const __th_3 = xaObjElfPushCstr(".data", __th_2);
-    const __th_4 = xaObjElfPushCstr(".bss", __th_3);
-    const __th_5 = xaObjElfPushCstr(".rela.text", __th_4);
-    const __th_6 = xaObjElfPushCstr(".rela.data", __th_5);
-    const __th_7 = xaObjElfPushCstr(".symtab", __th_6);
-    const __th_8 = xaObjElfPushCstr(".strtab", __th_7);
-    const __th_9 = xaObjElfPushCstr(".shstrtab", __th_8);
-    return xaObjElfPushCstr(".note.GNU-stack", __th_9);
-  })();
-  const shstrStr = xaObjElfBlistStrLoop(reverse(shstrRev), null, 0n, null);
+  const shs = xaObjElfBuildShstr(textSecName);
+  const shstrStr = nth(0n, shs);
   const shstrSz = al_len(shstrStr);
   const textOff = 64n;
   const dataOff = xaObjElfAlign(al_wrap((textOff + textSz)), 16n);
@@ -1503,15 +1541,15 @@ function xaObjElfEmit(bundle0) {
   const shdrRev = (() => {
     const __th_1 = null;
     const __th_2 = xaObjElfPushShdr(0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, __th_1);
-    const __th_3 = xaObjElfPushShdr(1n, 1n, 6n, 0n, textOff, textSz, 0n, 0n, 32n, 0n, __th_2);
-    const __th_4 = xaObjElfPushShdr(7n, 1n, 3n, 0n, dataOff, dataSz, 0n, 0n, 16n, 0n, __th_3);
-    const __th_5 = xaObjElfPushShdr(13n, 8n, 3n, 0n, bssOff, bssSz, 0n, 0n, 16n, 0n, __th_4);
-    const __th_6 = xaObjElfPushShdr(18n, 4n, 64n, 0n, rtOff, rtSz, 6n, 1n, 8n, 24n, __th_5);
-    const __th_7 = xaObjElfPushShdr(29n, 4n, 64n, 0n, rdOff, rdSz, 6n, 2n, 8n, 24n, __th_6);
-    const __th_8 = xaObjElfPushShdr(40n, 2n, 0n, 0n, symOff, symSz, 7n, firstGlobal, 8n, 24n, __th_7);
-    const __th_9 = xaObjElfPushShdr(48n, 3n, 0n, 0n, strOff, strSz, 0n, 0n, 1n, 0n, __th_8);
-    const __th_10 = xaObjElfPushShdr(56n, 3n, 0n, 0n, shstrOff, shstrSz, 0n, 0n, 1n, 0n, __th_9);
-    return xaObjElfPushShdr(66n, 1n, 0n, 0n, gnustackOff, 0n, 0n, 0n, 1n, 0n, __th_10);
+    const __th_3 = xaObjElfPushShdr(nth(1n, shs), 1n, 6n, 0n, textOff, textSz, 0n, 0n, textAlign, 0n, __th_2);
+    const __th_4 = xaObjElfPushShdr(nth(2n, shs), 1n, 3n, 0n, dataOff, dataSz, 0n, 0n, 16n, 0n, __th_3);
+    const __th_5 = xaObjElfPushShdr(nth(3n, shs), 8n, 3n, 0n, bssOff, bssSz, 0n, 0n, 16n, 0n, __th_4);
+    const __th_6 = xaObjElfPushShdr(nth(4n, shs), 4n, 64n, 0n, rtOff, rtSz, 6n, 1n, 8n, 24n, __th_5);
+    const __th_7 = xaObjElfPushShdr(nth(5n, shs), 4n, 64n, 0n, rdOff, rdSz, 6n, 2n, 8n, 24n, __th_6);
+    const __th_8 = xaObjElfPushShdr(nth(6n, shs), 2n, 0n, 0n, symOff, symSz, 7n, firstGlobal, 8n, 24n, __th_7);
+    const __th_9 = xaObjElfPushShdr(nth(7n, shs), 3n, 0n, 0n, strOff, strSz, 0n, 0n, 1n, 0n, __th_8);
+    const __th_10 = xaObjElfPushShdr(nth(8n, shs), 3n, 0n, 0n, shstrOff, shstrSz, 0n, 0n, 1n, 0n, __th_9);
+    return xaObjElfPushShdr(nth(9n, shs), 1n, 0n, 0n, gnustackOff, 0n, 0n, 0n, 1n, 0n, __th_10);
   })();
   const shdrStr = xaObjElfBlistStrLoop(reverse(shdrRev), null, 0n, null);
   return bytesConcat(

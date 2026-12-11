@@ -2177,7 +2177,8 @@ private func xaAirOptLSrBinopFacts(_ insts: [Any], _ i: Int64, _ n: Int64, _ val
     }())
     let isF61 = ({
         if opstr == "l.sar" {
-            return (cb != nil && xaAirLFixnumFits(cb.1) != nil && (cb.1 & 63) >= 3)
+            return ((cb != nil && xaAirLFixnumFits(cb.1) != nil && (cb.1 & 63) >= 3) ||
+                xaAirOptLOpFit61P(a0, fit61M, valtbl) != nil)
         } else if opstr == "l.shr" {
             return (cb != nil && xaAirLFixnumFits(cb.1) != nil && (cb.1 & 63) >= 4)
         } else if opstr == "l.and" {
@@ -2297,8 +2298,8 @@ private func xaAirOptLSrBinopBits(_ insts: [Any], _ i: Int64, _ n: Int64, _ valt
     } else if (opstr == "l.sar" &&
         cb != nil &&
         cb.1 == 3 &&
-        (xaAirOptLMatchSar3Add(a0, defM, valtbl, blocks)) != nil) {
-        let mr = xaAirOptLMatchSar3Add(a0, defM, valtbl, blocks)
+        (xaAirOptLMatchSar3AddExt(a0, defM, valtbl, blocks)) != nil) {
+        let mr = xaAirOptLMatchSar3AddExt(a0, defM, valtbl, blocks)
         let nins = xaAirMkInst(dsts, "l.add", [mr.0, ["imm-i", mr.1]], facts, isrc, attrs)
         return xaAirOptLSrInsts(
             insts,

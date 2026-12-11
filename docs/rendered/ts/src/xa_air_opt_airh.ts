@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 178 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 181 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -1996,7 +1996,11 @@ export function xaAirOptHCfoldInsts(insts: unknown, i: unknown, n: unknown, cval
       return xaAirOptHCfoldInsts(insts, al_wrap((i + 1n)), n, ((cv === null) ? cvalM : mapPut(cvalM, d0, cv)), cb1M, cons(ins, acc), chg);
     } else if ((al_equal(opstr, "h.refine") && stringp(d0) && pairp(args))) {
       const cv = xaAirOptHResolveCval(head(args), cvalM);
-      return xaAirOptHCfoldInsts(insts, al_wrap((i + 1n)), n, (al_eq(head(cv), sym("vec")) ? mapPut(cvalM, d0, cv) : cvalM), cb1M, cons(ins, acc), chg);
+      if ((pairp(cv) && al_eq(head(cv), sym("fix")) && (attrs === null))) {
+        return xaAirOptHCfoldInsts(insts, al_wrap((i + 1n)), n, mapPut(cvalM, d0, cv), cb1M, cons(xaAirMkInst(dsts, "h.const", [[sym("imm-i"), tail(cv)]], ["fix"], src, null), acc), true);
+      } else {
+        return xaAirOptHCfoldInsts(insts, al_wrap((i + 1n)), n, ((!(cv === null)) ? mapPut(cvalM, d0, cv) : cvalM), cb1M, cons(ins, acc), chg);
+      }
     } else if ((stringp(d0) && pairp(args) && (al_equal(opstr, "h.vec.len") || al_equal(opstr, "h.vec.ref")))) {
       const cv = xaAirOptHCfoldVecRead(opstr, args, cvalM);
       if ((cv === null)) {
@@ -4055,16 +4059,44 @@ export function xaAirOptHTcDevirtFnsLoop(fns: unknown, orig: unknown, candMap: u
   }
 }
 
-/**
- * Inline bounded calls among functions sharing the same data namespace, including a fused worker slice. Runs the
- * tailcall-to-call+ret devirtualization pre-pass first so tailcalls into pure leaf / multi-block pure DAG callees
- * become direct calls the inliner can splice. Rebuilds `cand-map` and runs a bounded second pass only when pass 1
- * actually changed a function so 2-hop pure DAG chains (A -> B -> C) collapse cleanly without wasting compile time.
- */
-export function xaAirOptHInlineLocalFns(funcs: unknown, dataKinds: unknown): unknown {
-  const retsMap = xaAirOptHInlineBuildRetsMap(funcs, new Map());
-  const candMap = xaAirOptHInlineBuildCandsLoop(funcs, dataKinds, retsMap, new Map());
-  if ((al_len(candMap) === 0n)) {
+/** At -O2 (`loop-opt`), fold + simplify single-pred block params/merges on changed functions. */
+// local
+function xaAirOptHInlineFoldOne(fn: unknown): unknown {
+  const f1 = xaAirOptHFnWithLiterals(fn, null);
+  const bs = xaAirFnBlocks(f1);
+  const nb = al_len(bs);
+  if (((nb <= 1n) || al_truthy(xaAirOptHasHandlerP(bs, 0n, nb)))) {
+    return f1;
+  } else {
+    const sc = xaAirOptLSimpCfgCore(bs, bs, xaAirFnBlkidx(f1), xaAirFnValtbl(f1), null, null, true);
+    if ((nth(2n, sc) === null)) {
+      return f1;
+    } else {
+      return xaAirOptHFnWithLiterals(xaAirOptRebuildFnBi(f1, nth(0n, sc), nth(1n, sc)), null);
+    }
+  }
+}
+
+// local
+function xaAirOptHInlineFoldO2(old: unknown, new_: unknown, acc: unknown, chg: unknown): unknown {
+  if (((old === null) || (new_ === null))) {
+    if (al_truthy(chg)) {
+      return reverse(acc);
+    } else {
+      return null;
+    }
+  } else {
+    const f0 = head(old);
+    const f1 = head(new_);
+    const nf = (((!(al_eq(f0, f1))) && al_truthy(xaAirIpaLoopOptP(f1))) ? xaAirOptHInlineFoldOne(f1) : f1);
+    return xaAirOptHInlineFoldO2(tail(old), tail(new_), cons(nf, acc), (al_truthy(chg) ? chg : al_bool((!(al_eq(nf, f1))))));
+  }
+}
+
+/** Bounded multi-pass AIR-H local inlining loop (2 passes at -O1, up to 4 with inter-pass fold at -O2). */
+// local
+function xaAirOptHInlinePassLoop(funcs: unknown, dataKinds: unknown, retsMap: unknown, candMap: unknown, rem: unknown): unknown {
+  if (((rem <= 0n) || (al_len(candMap) === 0n))) {
     return funcs;
   } else {
     const devirtFns = xaAirOptParTcDevirtFns(funcs, funcs, candMap);
@@ -4073,34 +4105,27 @@ export function xaAirOptHInlineLocalFns(funcs: unknown, dataKinds: unknown): unk
         ? candMap
         : xaAirOptHInlineUpdateCands(funcs, devirtFns, dataKinds, retsMap, candMap)
     );
-    const fixM1 = (
+    const fixM = (
       al_truthy(xaAirOptHMvCandsP(mapKeys(candMap2), candMap2))
         ? xaAirOptHFnSlotFixBuild(xaAirOptHFilterMvFns(devirtFns, null))
         : new Map()
     );
-    const pass1 = xaAirOptHInlineFnsLoop(devirtFns, devirtFns, candMap2, fixM1, null, null);
-    if (al_eq(pass1, devirtFns)) {
+    const pass1 = xaAirOptHInlineFnsLoop(devirtFns, devirtFns, candMap2, fixM, null, null);
+    if ((al_eq(pass1, devirtFns) || (rem <= 1n))) {
       return pass1;
     } else {
-      const candP1 = xaAirOptHInlineUpdateCands(devirtFns, pass1, dataKinds, retsMap, candMap2);
-      const devirt2 = ((al_len(candP1) === 0n) ? pass1 : xaAirOptParTcDevirtFns(pass1, pass1, candP1));
-      const candMap3 = (
-        al_eq(devirt2, pass1)
-          ? candP1
-          : xaAirOptHInlineUpdateCands(pass1, devirt2, dataKinds, retsMap, candP1)
-      );
-      const fixM2 = (
-        al_truthy(xaAirOptHMvCandsP(mapKeys(candMap3), candMap3))
-          ? xaAirOptHFnSlotFixBuild(xaAirOptHFilterMvFns(devirt2, null))
-          : new Map()
-      );
-      if ((al_len(candMap3) === 0n)) {
-        return devirt2;
-      } else {
-        return xaAirOptHInlineFnsLoop(devirt2, devirt2, candMap3, fixM2, null, null);
-      }
+      const p1f0 = xaAirOptHInlineFoldO2(devirtFns, pass1, null, null);
+      const pass1b = ((p1f0 === null) ? pass1 : p1f0);
+      const candNext = xaAirOptHInlineUpdateCands(devirtFns, pass1b, dataKinds, retsMap, candMap2);
+      return xaAirOptHInlinePassLoop(pass1b, dataKinds, retsMap, candNext, al_wrap((rem - 1n)));
     }
   }
+}
+
+export function xaAirOptHInlineLocalFns(funcs: unknown, dataKinds: unknown): unknown {
+  const retsMap = xaAirOptHInlineBuildRetsMap(funcs, new Map());
+  const candMap = xaAirOptHInlineBuildCandsLoop(funcs, dataKinds, retsMap, new Map());
+  return xaAirOptHInlinePassLoop(funcs, dataKinds, retsMap, candMap, (al_truthy(xaAirOptParAnyLoopOptP(funcs)) ? 4n : 2n));
 }
 
 /** Resolve a statically made closure through the caller's SSA table, without following phi or mutable loads. */

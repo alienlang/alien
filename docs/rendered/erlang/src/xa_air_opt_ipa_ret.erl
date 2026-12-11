@@ -528,9 +528,9 @@ xa_air_ipa_resolve(Op, Vt, Blocks, Inc1, Fuel) ->
             end
     end.
 
-%% Box class of slot operand `op` (`ctx` = `(vt blocks inc1 dk)`): 'fresh for an `h.f64.box` result or an `f64`
-%% runtime result that H-to-L boxes (`rt_b_f64*`, `rt_b_f32_vec*`), 'const for an `f64` datum, 'f64 for any other
-%% proven `f64` (a parameter or field passed through, whose box already exists), or nil.
+%% Box class of slot operand `op` (`ctx` = `(vt blocks inc1 dk use-cnt)`): 'fresh for a single-use `h.f64.box` result
+%% or an `f64` runtime result that H-to-L boxes (`rt_b_f64*`, `rt_b_f32_vec*`), 'const for a single-use `f64` datum,
+%% 'f64 for any other proven `f64` (a shared box or datum, parameter, or field whose box already exists), or nil.
 xa_air_ipa_f64_class(Op, Ctx) ->
     R = xa_air_ipa_resolve(Op, al_nth(0, Ctx), al_nth(1, Ctx), al_nth(2, Ctx), 16),
     case (not (xa_air_v_op_tag(R) =:= var)) of
@@ -552,9 +552,12 @@ xa_air_ipa_f64_class(Op, Ctx) ->
                         true -> nil;
                         false -> case ((Opstr =:= "h.f64.box") orelse
                             ((Opstr =:= "call.rt") andalso al_truthy(xa_air_sroa_bx_raw_def_p(Opstr, Args, true)))) of
-                            true -> fresh;
+                            true -> xa_air_ipa_fresh_cls(Op, Ctx);
                             false -> case (Opstr =:= "h.const") of
-                                true -> const;
+                                true -> case (xa_air_ipa_fresh_cls(Op, Ctx) =:= fresh) of
+                                    true -> const;
+                                    false -> f64
+                                end;
                                 false -> f64
                             end
                         end
@@ -1001,7 +1004,13 @@ xa_air_ipa_ret_local(Fn, Dk) ->
                 false ->
                     Vt = xa_air_fn_valtbl(Fn),
                     UseCnt = xa_air_opt_count_uses_blks(Blocks, 0, Nb, #{}),
-                    Ctx = [Vt, Blocks, xa_air_ipa_inc1(maps:keys(Inc), Inc, xa_air_blk_name(al_at(Blocks, 0)), #{}), Dk],
+                    Ctx = [
+                        Vt,
+                        Blocks,
+                        xa_air_ipa_inc1(maps:keys(Inc), Inc, xa_air_blk_name(al_at(Blocks, 0)), #{}),
+                        Dk,
+                        UseCnt
+                    ],
                     Sp = case al_null(al_nth(0, Sf)) of
                         true -> nil;
                         false -> xa_air_ipa_sites_spec(al_nth(0, Sf), N, Fn, UseCnt, Ctx)

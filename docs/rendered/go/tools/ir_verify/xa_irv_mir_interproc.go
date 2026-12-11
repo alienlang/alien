@@ -4171,9 +4171,10 @@ func xavA64Names910P(xs any) bool {
 	}
 }
 
-// True when `imap[i..n)` is a pure AArch64 epilogue restore tail ending in `mov sp, x29; ldp x29, x30, [sp], #16; ret`.
+// True when `imap[i..n)` is a pure AArch64 epilogue restore tail ending in `mov sp, x29; ldp x29, x30, [sp], #16; ret`,
+// crossing shared epilogue labels `(lbl L)` and bounded local branches `(b L)` to tail-merged epilogues.
 // local
-func xavA64X9EpiTailP(imap []any, i int64, n int64) bool {
+func xavA64X9EpiTailP(imap []any, i int64, n int64, bmap []any, l2b XaiStrIntMap, hops int64) bool {
 	if (i >= n) {
 		return nil
 	} else {
@@ -4186,6 +4187,11 @@ func xavA64X9EpiTailP(imap []any, i int64, n int64) bool {
 			alEqual(alAt(imap, alWrap((i + 1))), []any{alSym("ldp-post"), 29, 30, 31, 2}) &&
 			alEqual(alAt(imap, alWrap((i + 2))), []any{alSym("ret")})) {
 			return true
+		} else if alEq(op, alSym("lbl")) {
+			return xavA64X9EpiTailP(imap, alWrap((i + 1)), n, bmap, l2b, hops)
+		} else if (alEq(op, alSym("b")) && (hops > 0) && alHas(l2b, xavLblKey(xavI1(ins)))) {
+			tb := alGet(l2b, xavLblKey(xavI1(ins)))
+			return xavA64X9EpiTailP(imap, alHead(alAt(bmap, tb)), n, bmap, l2b, alWrap((hops - 1)))
 		} else if ((alEq(op, alSym("ldp-off")) ||
 				alEq(op, alSym("ldp-d-off")) ||
 				alEq(op, alSym("ldur-x")) ||
@@ -4193,7 +4199,7 @@ func xavA64X9EpiTailP(imap []any, i int64, n int64) bool {
 				alEq(op, alSym("ldur-d")) ||
 				alEq(op, alSym("ldr-d"))) &&
 			alEqual(func() any { if (alEq(op, alSym("ldp-off")) || alEq(op, alSym("ldp-d-off"))) { return xavI3(ins) }; return xavI2(ins) }(), 29)) {
-			return xavA64X9EpiTailP(imap, alWrap((i + 1)), n)
+			return xavA64X9EpiTailP(imap, alWrap((i + 1)), n, bmap, l2b, hops)
 		} else {
 			return nil
 		}
@@ -4240,11 +4246,11 @@ func xavA64AnyMemBase(ins []any) int64 {
 // `sp` (`depth` tracks push depth and must return to 0), and sees at least one such epilogue reload (`seen-reload`).
 // Sound ONLY for `x9` (closure-environment liveness); do not generalize to return/result registers (`x0`..`x7`).
 // local
-func xavA64X9SlotOkP(imap []any, i int64, n int64, saveIdx int64, slot int64, seenReload bool, depth int64) bool {
+func xavA64X9SlotOkP(imap []any, i int64, n int64, saveIdx int64, slot int64, seenReload bool, depth int64, bmap []any, l2b XaiStrIntMap) bool {
 	if (i >= n) {
 		return (alTruthy(seenReload) && (depth == 0))
 	} else if (i == saveIdx) {
-		return xavA64X9SlotOkP(imap, alWrap((i + 1)), n, saveIdx, slot, seenReload, depth)
+		return xavA64X9SlotOkP(imap, alWrap((i + 1)), n, saveIdx, slot, seenReload, depth, bmap, l2b)
 	} else {
 		ins := alAt(imap, i)
 		op := alHead(ins)
@@ -4252,33 +4258,33 @@ func xavA64X9SlotOkP(imap []any, i int64, n int64, saveIdx int64, slot int64, se
 		if (!(rng == nil)) {
 			if ((alHead(rng) < alWrap((slot + 8))) && (alTail(rng) > slot)) {
 				return (alTruthy(xavA64X9SlotReloadP(ins, slot)) &&
-					alTruthy(xavA64X9EpiTailP(imap, alWrap((i + 1)), n)) &&
-					alTruthy(xavA64X9SlotOkP(imap, alWrap((i + 1)), n, saveIdx, slot, true, depth)))
+					alTruthy(xavA64X9EpiTailP(imap, alWrap((i + 1)), n, bmap, l2b, 4)) &&
+					alTruthy(xavA64X9SlotOkP(imap, alWrap((i + 1)), n, saveIdx, slot, true, depth, bmap, l2b)))
 			} else {
-				return xavA64X9SlotOkP(imap, alWrap((i + 1)), n, saveIdx, slot, seenReload, depth)
+				return xavA64X9SlotOkP(imap, alWrap((i + 1)), n, saveIdx, slot, seenReload, depth, bmap, l2b)
 			}
 		} else if alEq(op, alSym("lbl")) {
-			return xavA64X9SlotOkP(imap, alWrap((i + 1)), n, saveIdx, slot, seenReload, depth)
+			return xavA64X9SlotOkP(imap, alWrap((i + 1)), n, saveIdx, slot, seenReload, depth, bmap, l2b)
 		} else if ((i < saveIdx) &&
 			(alEqual(ins, []any{alSym("stp-pre"), 29, 30, 31, -2}) ||
 				alEqual(ins, []any{alSym("mov-rr"), 29, 31}) ||
 				((alEq(op, alSym("sub-i")) || alEq(op, alSym("sub-i12")) || alEq(op, alSym("sub-ext"))) &&
 					alEqual(xavI1(ins), 31) &&
 					alEqual(xavI2(ins), 31)))) {
-			return xavA64X9SlotOkP(imap, alWrap((i + 1)), n, saveIdx, slot, seenReload, depth)
+			return xavA64X9SlotOkP(imap, alWrap((i + 1)), n, saveIdx, slot, seenReload, depth, bmap, l2b)
 		} else if ((i > saveIdx) &&
 			alEqual(ins, []any{alSym("mov-rr"), 31, 29}) &&
 			(alWrap((i + 2)) < n) &&
 			alEqual(alAt(imap, alWrap((i + 1))), []any{alSym("ldp-post"), 29, 30, 31, 2}) &&
 			alEqual(alAt(imap, alWrap((i + 2))), []any{alSym("ret")})) {
-			return xavA64X9SlotOkP(imap, alWrap((i + 1)), n, saveIdx, slot, seenReload, depth)
+			return xavA64X9SlotOkP(imap, alWrap((i + 1)), n, saveIdx, slot, seenReload, depth, bmap, l2b)
 		} else if ((i > saveIdx) &&
 			alEqual(ins, []any{alSym("ldp-post"), 29, 30, 31, 2}) &&
 			(i > 0) &&
 			alEqual(alAt(imap, alWrap((i - 1))), []any{alSym("mov-rr"), 31, 29}) &&
 			(alWrap((i + 1)) < n) &&
 			alEqual(alAt(imap, alWrap((i + 1))), []any{alSym("ret")})) {
-			return xavA64X9SlotOkP(imap, alWrap((i + 1)), n, saveIdx, slot, seenReload, depth)
+			return xavA64X9SlotOkP(imap, alWrap((i + 1)), n, saveIdx, slot, seenReload, depth, bmap, l2b)
 		} else if ((i > saveIdx) &&
 			alEq(op, alSym("stp-pre")) &&
 			alEqual(xavI3(ins), 31) &&
@@ -4287,7 +4293,17 @@ func xavA64X9SlotOkP(imap []any, i int64, n int64, saveIdx int64, slot int64, se
 			(!(alEqual(xavI2(ins), 29))) &&
 			(!(alEqual(xavI1(ins), 31))) &&
 			(!(alEqual(xavI2(ins), 31)))) {
-			return xavA64X9SlotOkP(imap, alWrap((i + 1)), n, saveIdx, slot, seenReload, alWrap((depth + 1)))
+			return xavA64X9SlotOkP(
+				imap,
+				alWrap((i + 1)),
+				n,
+				saveIdx,
+				slot,
+				seenReload,
+				alWrap((depth + 1)),
+				bmap,
+				l2b,
+			)
 		} else if ((i > saveIdx) &&
 			(depth > 0) &&
 			alEq(op, alSym("ldp-post")) &&
@@ -4297,36 +4313,59 @@ func xavA64X9SlotOkP(imap []any, i int64, n int64, saveIdx int64, slot int64, se
 			(!(alEqual(xavI2(ins), 29))) &&
 			(!(alEqual(xavI1(ins), 31))) &&
 			(!(alEqual(xavI2(ins), 31)))) {
-			return xavA64X9SlotOkP(imap, alWrap((i + 1)), n, saveIdx, slot, seenReload, alWrap((depth - 1)))
+			return xavA64X9SlotOkP(
+				imap,
+				alWrap((i + 1)),
+				n,
+				saveIdx,
+				slot,
+				seenReload,
+				alWrap((depth - 1)),
+				bmap,
+				l2b,
+			)
 		} else if (alEq(op, alSym("stp-pre")) || alEq(op, alSym("ldp-post"))) {
 			return nil
 		} else if alTruthy(xavA64AnyMemP(ins)) {
 			b := xavA64AnyMemBase(ins)
-			if ((b == 29) || (b == 31) || alTruthy(xavA64OpHasRegP(alTail(ins), 29))) {
+			ix := xavA64AnyMemIdxReg(ins)
+			if ((b == 29) ||
+				(b == 31) ||
+				(ix == 29) ||
+				(!((xavA64GprValReadMask(ins) & (xavBit(29) | xavBit(31))) == 0)) ||
+				(!((xavA64GprWriteMask(ins) & xavBit(29)) == 0))) {
 				return nil
 			} else {
-				return xavA64X9SlotOkP(imap, alWrap((i + 1)), n, saveIdx, slot, seenReload, depth)
+				return xavA64X9SlotOkP(imap, alWrap((i + 1)), n, saveIdx, slot, seenReload, depth, bmap, l2b)
 			}
-		} else if (alTruthy(xavA64OpHasRegP(alTail(ins), 29)) ||
-			(!((xavA64GprValReadMask(ins) & (xavBit(29) | xavBit(31))) == 0)) ||
+		} else if ((!((xavA64GprValReadMask(ins) & (xavBit(29) | xavBit(31))) == 0)) ||
 			(!((xavA64GprWriteMask(ins) & xavBit(29)) == 0)) ||
-			(alEq(op, alSym("mov-rr")) && alEqual(xavI1(ins), 31))) {
+			(alTruthy(func() any {
+					__xar_case_k := op
+					switch __xar_case_k {
+					case alSym("mov-rr"), alSym("add-i"), alSym("add-i12"), alSym("sub-i"), alSym("sub-i12"), alSym("add-ext"), alSym("sub-ext"):
+						return true
+					default:
+						return nil
+					}
+				}()) &&
+				alEqual(xavI1(ins), 31))) {
 			return nil
 		} else {
-			return xavA64X9SlotOkP(imap, alWrap((i + 1)), n, saveIdx, slot, seenReload, depth)
+			return xavA64X9SlotOkP(imap, alWrap((i + 1)), n, saveIdx, slot, seenReload, depth, bmap, l2b)
 		}
 	}
 }
 
-// True when operand list `xs` contains register number `reg`.
+// Index GPR for register-indexed AArch64 loads/stores (`ldr-r*`/`str-r*`), or -1 for all other instructions.
 // local
-func xavA64OpHasRegP(xs any, reg int64) bool {
-	if (!pairp(xs)) {
-		return nil
-	} else if alEqual(alHead(xs), reg) {
-		return true
-	} else {
-		return xavA64OpHasRegP(alTail(xs), reg)
+func xavA64AnyMemIdxReg(ins []any) int64 {
+	__xar_case_k := alHead(ins)
+	switch __xar_case_k {
+	case alSym("ldr-rx"), alSym("ldr-rw"), alSym("ldrsw-rx"), alSym("ldr-rh"), alSym("ldrsh-rx"), alSym("ldr-rb"), alSym("ldrsb-rx"), alSym("ldr-rd"), alSym("ldr-rs"), alSym("ldr-rq"), alSym("str-rx"), alSym("str-rw"), alSym("str-rh"), alSym("str-rb"), alSym("str-rd"), alSym("str-rs"), alSym("str-rq"):
+		return xavI3(ins)
+	default:
+		return -1
 	}
 }
 
@@ -4335,11 +4374,11 @@ func xavA64OpHasRegP(xs any, reg int64) bool {
 // 2 when x9 is overwritten first, 0 when neither; a frame spill of x9 cleanly restored in the same block (or an ISR
 // prologue callee-save in block 0 restored only in epilogue tails) is treated as a pass-through.
 // local
-func xavA64X9BlkEff(imap []any, i int64, e int64, env XaiStrSet, x10e bool, entryP bool) int64 {
+func xavA64X9BlkEff(imap []any, i int64, e int64, env XaiStrSet, x10e bool, entryP bool, bmap []any, l2b XaiStrIntMap) int64 {
 	if (i >= e) {
 		return 0
 	} else if (!(alTruthy(xavA64X9CandP(alAt(imap, i))))) {
-		return xavA64X9BlkEff(imap, alWrap((i + 1)), e, env, x10e, entryP)
+		return xavA64X9BlkEff(imap, alWrap((i + 1)), e, env, x10e, entryP, bmap, l2b)
 	} else {
 		ins := alAt(imap, i)
 		op := alHead(ins)
@@ -4347,12 +4386,12 @@ func xavA64X9BlkEff(imap []any, i int64, e int64, env XaiStrSet, x10e bool, entr
 		sl := xavA64X9SpillSlot(ins)
 		ri := func() any { if (sl >= -4096) { return xavA64X9RestoreIdx(imap, alWrap((i + 1)), e, sl, env) }; return -1 }()
 		if (ri >= 0) {
-			return xavA64X9BlkEff(imap, alWrap((ri + 1)), e, env, x10e, entryP)
+			return xavA64X9BlkEff(imap, alWrap((ri + 1)), e, env, x10e, entryP, bmap, l2b)
 		} else if (alTruthy(entryP) &&
 			(sl >= -4096) &&
 			(sl <= -8) &&
-			alTruthy(xavA64X9SlotOkP(imap, 0, alLen(imap), i, sl, nil, 0))) {
-			return xavA64X9BlkEff(imap, alWrap((i + 1)), e, env, x10e, nil)
+			alTruthy(xavA64X9SlotOkP(imap, 0, alLen(imap), i, sl, nil, 0, bmap, l2b))) {
+			return xavA64X9BlkEff(imap, alWrap((i + 1)), e, env, x10e, nil, bmap, l2b)
 		} else if (alTruthy(xavA64X9ReadP(ins, env)) ||
 			(alTruthy(x10e) &&
 				(alEq(op, alSym("b")) || alEq(op, alSym("bl"))) &&
@@ -4376,6 +4415,8 @@ func xavA64X9BlkEff(imap []any, i int64, e int64, env XaiStrSet, x10e bool, entr
 					}
 				}(),
 				entryP,
+				bmap,
+				l2b,
 			)
 		}
 	}
@@ -4488,7 +4529,22 @@ func xavA64X9Pass(cfg []any, b int64, env XaiStrSet, live XaiIntSet, changed boo
 		l2b := nth(3, cfg)
 		addr := nth(4, cfg)
 		jt := nth(5, cfg)
-		eff := func() any { if alHas(live, b) { return 3 }; return xavA64X9BlkEff(imap, alHead(alAt(bmap, b)), alTail(alAt(bmap, b)), env, nil, (b == 0)) }()
+		eff := func() any {
+			if alHas(live, b) {
+				return 3
+			} else {
+				return xavA64X9BlkEff(
+					imap,
+					alHead(alAt(bmap, b)),
+					alTail(alAt(bmap, b)),
+					env,
+					nil,
+					(b == 0),
+					bmap,
+					l2b,
+				)
+			}
+		}()
 		on := alOr(
 			(eff == 1),
 			func() any {

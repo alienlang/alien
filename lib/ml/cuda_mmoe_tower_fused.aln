@@ -14,6 +14,7 @@
   (import ml.cuda_mmoe_ple_packed :as pk)
   (export
     mmoe-tower01-tc-fwd-name mmoe-tower01-tc-fwd-grid mmoe-tower01-tc-fwd-ptx-for mmoe-tower01-tc-fwd-ptx
+    mmoe-tower01-tc-fwd-train-name mmoe-tower01-tc-fwd-train-ptx-for mmoe-tower01-tc-fwd-train-ptx
     mmoe-dxgate-add-dx-name mmoe-dxgate-add-dx-grid mmoe-dxgate-add-dx-ptx-for mmoe-dxgate-add-dx-ptx)
 
   ;; Indented PTX instruction line.
@@ -63,12 +64,12 @@
     (pk/cat-lines
       (list
         (list (ins "add.u32 %r18, %r10, %r16")
-              (ins "cp.async.cg.shared.global [%r18], [%rd13], 16")
+              (ins "cp.async.cg.shared.global.L2::256B [%r18], [%rd13], 16")
               (ins "mov.u64 %rd12, %rd14"))
         (pk/for-n 4
           (lambda ((it i64))
             (list (ins "add.u32 %r18, %r18, 4096")
-                  (ins "cp.async.cg.shared.global [%r18], [%rd12], 16")
+                  (ins "cp.async.cg.shared.global.L2::256B [%r18], [%rd12], 16")
                   (ins "add.u64 %rd12, %rd12, %rd15"))))
         (list (ins "cp.async.commit_group")))))
 
@@ -290,6 +291,7 @@
                         "mov.u32 %r91, %nctaid.x" "cvt.u64.u32 %rd31, %r91" "setp.ne.u64 %p29, %rd31, %rd30")
                   (pk/ptr-align-chk "%rd1" 1) (pk/ptr-align-chk "%rd2" 1)
                   (pk/ptr-align-chk "%rd3" 1) (pk/ptr-align-chk "%rd4" 1)))
+          (pk/nonnull-params ps)
           (list (ins "mov.u32 %r0, %ctaid.x") (ins "shl.b32 %r0, %r0, 6")
                 (ins "mov.u32 %r1, %ctaid.y") (ins "mov.u32 %r2, %tid.x")
                 (ins "and.b32 %r3, %r81, 63") (ins "and.b32 %r4, %r82, 31") (ins "or.b32 %r3, %r3, %r4")
@@ -583,6 +585,7 @@
                   (dx-overlap-chk "%rd4" "%r80" "%r81" "%rd2" "%r80" "%r82" esz nil)
                   (dx-overlap-chk "%rd4" "%r80" "%r81" "%rd3" "%r82" "%r81" esz nil)
                   (dx-overlap-chk "%rd4" "%r80" "%r81" "%rd1" "%r80" "%r81" esz t)))
+          (pk/nonnull-params ps)
           (list (ins "mov.u32 %r0, %ctaid.x") (ins "shl.b32 %r0, %r0, 6")
                 (ins "mov.u32 %r1, %ctaid.y") (ins (cat "shl.b32 %r1, %r1, " (str bm-sh)))
                 (ins "mov.u32 %r2, %tid.x")
@@ -602,6 +605,193 @@
     (let ((_a (pk/check-arch! "mmoe-dxgate-add-dx-ptx-for" arch))
           (_d (pk/check-dt! "mmoe-dxgate-add-dx-ptx-for" dt)))
       (pk/mmoe-packed-ptx-module-for arch (list (dxgate-add-dx-entry dt)))))
+
+  ;; Entry name of mmoe_tower01_tc_fwd_train (also saves t0_pre for backward).
+  (def mmoe-tower01-tc-fwd-train-name ((dt sym)) -> str
+    (let ((_d (check-tc-dt! "mmoe-tower01-tc-fwd-train-name" dt)))
+      (cat "mmoe_tower01_tc_fwd_train_" (str dt))))
+
+  ;; Emits 33 KiB padded SMEM-staged 128-bit coalesced t0_pre store (64 rows x 528 B/row, 0 bank conflicts).
+  (def- t01-store-t0p-smem ((dt sym)) -> (list str)
+    (pk/cat-lines
+      (list
+        ;; Stage 1: pack 64 f32 acc -> 32 u32 into ple_smem[0..33792) (64 rows x 528 B/row = +16B pad).
+        (list (ins "shr.u32 %r14, %r5, 2") (ins "shl.b32 %r18, %r6, 5") (ins "add.u32 %r14, %r14, %r18")
+              (ins "shl.b32 %r18, %r7, 7") (ins "and.b32 %r19, %r5, 3") (ins "shl.b32 %r19, %r19, 2")
+              (ins "add.u32 %r18, %r18, %r19")
+              (ins "mul.lo.u32 %r14, %r14, 528") (ins "add.u32 %r14, %r14, %r18") (ins "add.u32 %r14, %r14, %r94"))
+        (pk/for-n 8
+          (lambda ((j i64))
+            (let ((c (fx* j 4)) (d (fx+ 32 (fx* j 4))) (bo (fx* j 16)))
+              (pk/cat-lines
+                (list (pk/pack2 dt "%r43" (pk/rg "f" c) (pk/rg "f" (fx+ c 1)))
+                      (pk/pack2 dt "%r44" (pk/rg "f" (fx+ c 2)) (pk/rg "f" (fx+ c 3)))
+                      (pk/pack2 dt "%r45" (pk/rg "f" d) (pk/rg "f" (fx+ d 1)))
+                      (pk/pack2 dt "%r46" (pk/rg "f" (fx+ d 2)) (pk/rg "f" (fx+ d 3)))
+                      (list (ins (cat "st.shared.b32 [%r14+" (str bo) "], %r43"))
+                            (ins (cat "st.shared.b32 [%r14+" (str (fx+ bo 4224)) "], %r44"))
+                            (ins (cat "st.shared.b32 [%r14+" (str (fx+ bo 8448)) "], %r45"))
+                            (ins (cat "st.shared.b32 [%r14+" (str (fx+ bo 12672)) "], %r46"))))))))
+        ;; Stage 2: 256 threads x 8 rows x 16B = 32 KiB via 100% coalesced st.global.v4.b32.
+        (list (ins "bar.sync 0")
+              (ins "shr.u32 %r14, %r2, 5") (ins "and.b32 %r18, %r2, 31")
+              (ins "mul.lo.u32 %r19, %r14, 528") (ins "shl.b32 %r20, %r18, 4")
+              (ins "add.u32 %r19, %r19, %r20") (ins "add.u32 %r19, %r19, %r94")
+              (ins "mad.lo.u32 %r14, %r1, %r81, %r0") (ins "shr.u32 %r20, %r2, 5") (ins "add.u32 %r14, %r14, %r20")
+              (ins "shl.b32 %r20, %r18, 3") (ins "add.u32 %r20, %r20, %r26")
+              (ins "mad.lo.u32 %r14, %r14, %r83, %r20")
+              (ins "mul.wide.u32 %rd17, %r14, 2") (ins "add.u64 %rd17, %rd5, %rd17")
+              (ins "mul.wide.u32 %rd18, %r83, 16"))
+        (pk/for-n 8
+          (lambda ((g i64))
+            (append
+              (list (ins (cat "ld.shared.v4.b32 {%r43, %r44, %r45, %r46}, [%r19+" (str (fx* g 4224)) "]"))
+                    (ins "st.global.v4.b32 [%rd17], {%r43, %r44, %r45, %r46}"))
+              (if (fx< g 7) (list (ins "add.u64 %rd17, %rd17, %rd18")) nil))))
+        (list (ins "bar.sync 0")))))
+
+  ;; Computes end = base + prod(fs) * 2 into end-reg using scratch tmp-reg (fs has 2 or 3 u32 regs).
+  (def- t01-byte-end ((tmp str) (end str) (base str) (fs (list str))) -> (list str)
+    (let ((r0 (car fs)) (r1 (car (cdr fs))) (rest (cdr (cdr fs))))
+      (append
+        (list (cat "mul.wide.u32 " tmp ", " r0 ", " r1))
+        (if (null rest) nil
+          (list (cat "cvt.u64.u32 " end ", " (car rest))
+                (cat "mul.lo.u64 " tmp ", " tmp ", " end)))
+        (list (cat "shl.b64 " tmp ", " tmp ", 1")
+              (cat "add.u64 " end ", " base ", " tmp)))))
+
+  ;; Checks half-open 16-bit byte ranges [pa, pa+prod(fa)*2) and [pb, pb+prod(fb)*2) for overlap or wrap.
+  (def- t01-overlap-chk ((pa str) (fa (list str)) (pb str) (fb (list str))) -> (list str)
+    (append
+      (t01-byte-end "%rd30" "%rd31" pa fa)
+      (t01-byte-end "%rd32" "%rd33" pb fb)
+      (list (cat "setp.lt.u64 %p29, " pa ", %rd33")
+            (cat "setp.lt.u64 %p30, " pb ", %rd31")
+            "and.pred %p29, %p29, %p30"
+            (cat "setp.lt.u64 %p30, %rd31, " pa)
+            "or.pred %p29, %p29, %p30"
+            (cat "setp.lt.u64 %p30, %rd33, " pb)
+            "or.pred %p29, %p29, %p30")))
+
+  ;; Emits exact element-aligned scalar fallback for mmoe_tower01_tc_fwd_train (writes both t0_pre and logits).
+  (def- t01-train-scalar-fallback ((dt sym)) -> (list str)
+    (pk/cat-lines
+      (list
+        (list "L_scalar:"
+              (ins "setp.ge.u32 %p0, %r2, 64") (ins "@%p0 bra L_end")
+              (ins "add.u32 %r3, %r0, %r2")
+              (ins "setp.ge.u32 %p0, %r3, %r81") (ins "@%p0 bra L_end")
+              (ins "mov.f32 %f64, 0f00000000") (ins "mov.u32 %r4, 0")
+              "L_sc_j:" (ins "setp.ge.u32 %p0, %r4, %r83") (ins "@%p0 bra L_sc_jd")
+              (ins "mov.f32 %f65, 0f00000000") (ins "mov.u32 %r5, 0")
+              "L_sc_k:" (ins "setp.ge.u32 %p0, %r5, %r82") (ins "@%p0 bra L_sc_kd")
+              (ins "mad.lo.u32 %r6, %r1, %r81, %r3") (ins "mad.lo.u32 %r6, %r6, %r82, %r5"))
+        (pk/ld-elem dt "%f68" "%rd1" "%r6")
+        (list (ins "mad.lo.u32 %r7, %r1, %r83, %r4") (ins "mad.lo.u32 %r7, %r7, %r82, %r5"))
+        (pk/ld-elem dt "%f69" "%rd2" "%r7")
+        (list (ins "fma.rn.f32 %f65, %f68, %f69, %f65")
+              (ins "add.u32 %r5, %r5, 1") (ins "bra L_sc_k")
+              "L_sc_kd:"
+              (ins "mad.lo.u32 %r6, %r1, %r81, %r3") (ins "mad.lo.u32 %r6, %r6, %r83, %r4"))
+        (pk/st-elem dt "%rd5" "%r6" "%f65")
+        (list (ins "max.NaN.f32 %f65, %f65, 0f00000000")
+              (ins "mad.lo.u32 %r7, %r1, %r83, %r4"))
+        (pk/ld-elem dt "%f68" "%rd3" "%r7")
+        (list (ins "fma.rn.f32 %f64, %f65, %f68, %f64")
+              (ins "add.u32 %r4, %r4, 1") (ins "bra L_sc_j")
+              "L_sc_jd:" (ins "mad.lo.u32 %r6, %r1, %r81, %r3"))
+        (pk/st-elem dt "%rd4" "%r6" "%f64")
+        (list (ins "bra L_end")))))
+
+  ;; Emits complete mmoe_tower01_tc_fwd_train_{bf16,f16} entry (saves t0_pre + computes logits).
+  (def- tower01-tc-fwd-train-entry ((dt sym)) -> (list str)
+    (let* ((ps (list (cons 'ptr "y_mix") (cons 'ptr "w_t0") (cons 'ptr "w_t1")
+                     (cons 'ptr "logits") (cons 'ptr "t0_pre")
+                     (cons 'u32 "T") (cons 'u32 "B") (cons 'u32 "D") (cons 'u32 "TW")))
+           (needs (list (cons "%rd20" '("%r80" "%r81" "%r82")) (cons "%rd21" '("%r80" "%r83" "%r82"))
+                        (cons "%rd22" '("%r80" "%r83")) (cons "%rd23" '("%r80" "%r81"))
+                        (cons "%rd24" '("%r80" "%r81" "%r83")))))
+      (pk/cat-lines
+        (list
+          (tc-head (mmoe-tower01-tc-fwd-train-name dt) (pk/decl-params ps) 40960 72)
+          (pk/load-params ps 1 80)
+          (pk/guard needs
+            (list (list "setp.eq.u32 %p29, %r80, 0") (list "setp.eq.u32 %p29, %r81, 0")
+                  (list "setp.eq.u32 %p29, %r82, 0") (list "setp.eq.u32 %p29, %r83, 0")
+                  (list "setp.gt.u32 %p29, %r81, 4294967039")
+                  (list "setp.gt.u32 %p29, %r82, 4294967039")
+                  (list "setp.gt.u32 %p29, %r83, 4294967039")
+                  (list "and.b32 %r91, %r81, 63" "setp.ne.u32 %p29, %r91, 0")
+                  (list "and.b32 %r91, %r82, 31" "setp.ne.u32 %p29, %r91, 0")
+                  (list "and.b32 %r91, %r83, 255" "setp.ne.u32 %p29, %r91, 0")
+                  (list "mov.u32 %r91, %nctaid.y" "setp.ne.u32 %p29, %r91, %r80")
+                  (list "shr.u32 %r90, %r81, 6" "mov.u32 %r91, %nctaid.x" "setp.ne.u32 %p29, %r91, %r90")
+                  (pk/ptr-align-chk "%rd1" 1) (pk/ptr-align-chk "%rd2" 1)
+                  (pk/ptr-align-chk "%rd3" 1) (pk/ptr-align-chk "%rd4" 1) (pk/ptr-align-chk "%rd5" 1)
+                  (t01-overlap-chk "%rd4" '("%r80" "%r81") "%rd1" '("%r80" "%r81" "%r82"))
+                  (t01-overlap-chk "%rd4" '("%r80" "%r81") "%rd2" '("%r80" "%r83" "%r82"))
+                  (t01-overlap-chk "%rd4" '("%r80" "%r81") "%rd3" '("%r80" "%r83"))
+                  (t01-overlap-chk "%rd4" '("%r80" "%r81") "%rd5" '("%r80" "%r81" "%r83"))
+                  (t01-overlap-chk "%rd5" '("%r80" "%r81" "%r83") "%rd1" '("%r80" "%r81" "%r82"))
+                  (t01-overlap-chk "%rd5" '("%r80" "%r81" "%r83") "%rd2" '("%r80" "%r83" "%r82"))
+                  (t01-overlap-chk "%rd5" '("%r80" "%r81" "%r83") "%rd3" '("%r80" "%r83"))))
+          (pk/nonnull-params ps)
+          (list (ins "mov.u32 %r0, %ctaid.x") (ins "shl.b32 %r0, %r0, 6")
+                (ins "mov.u32 %r1, %ctaid.y") (ins "mov.u32 %r2, %tid.x")
+                (ins "or.b64 %rd12, %rd1, %rd2") (ins "or.b64 %rd12, %rd12, %rd3")
+                (ins "or.b64 %rd12, %rd12, %rd5") (ins "and.b64 %rd12, %rd12, 15")
+                (ins "setp.ne.u64 %p0, %rd12, 0") (ins "@%p0 bra L_scalar"))
+          (t01-smem-offsets)
+          (list (ins "shr.u32 %r8, %r2, 2") (ins "and.b32 %r9, %r2, 3") (ins "shl.b32 %r9, %r9, 3")
+                (ins "mad.lo.u32 %r14, %r1, %r81, %r0") (ins "add.u32 %r14, %r14, %r8")
+                (ins "mad.lo.u32 %r14, %r14, %r82, %r9")
+                (ins "mul.wide.u32 %rd12, %r14, 2") (ins "add.u64 %rd10, %rd1, %rd12")
+                (ins "mul.wide.u32 %rd15, %r82, 128")
+                (ins "mov.f32 %f64, 0f00000000") (ins "mov.f32 %f65, 0f00000000")
+                (ins "mov.f32 %f66, 0f00000000") (ins "mov.f32 %f67, 0f00000000")
+                (ins "mov.u32 %r26, 0")
+                "L_n_loop:" (ins "setp.ge.u32 %p0, %r26, %r83") (ins "@%p0 bra L_n_done"))
+          (pk/for-n 64 (lambda ((k i64)) (list (ins (cat "mov.f32 " (pk/rg "f" k) ", 0f00000000")))))
+          (list (ins "mad.lo.u32 %r14, %r1, %r83, %r26") (ins "add.u32 %r14, %r14, %r8")
+                (ins "mad.lo.u32 %r14, %r14, %r82, %r9")
+                (ins "mul.wide.u32 %rd12, %r14, 2") (ins "add.u64 %rd14, %rd2, %rd12")
+                (ins "mov.u64 %rd13, %rd10") (ins "mov.u32 %r16, 0"))
+          (t01-cp-async-stage)
+          (list (ins "add.u64 %rd13, %rd13, 64") (ins "add.u64 %rd14, %rd14, 64")
+                (ins "mov.u32 %r27, 32") (ins "mov.u32 %r17, 0") (ins "mov.u32 %r16, 20480")
+                "L_k_loop:" (ins "setp.ge.u32 %p0, %r27, %r82") (ins "@%p0 bra L_k_last"))
+          (t01-cp-async-stage)
+          (list (ins "cp.async.wait_group 1") (ins "bar.sync 0"))
+          (t01-mma-kstep dt 0) (t01-mma-kstep dt 1)
+          (list (ins "bar.sync 0")
+                (ins "add.u64 %rd13, %rd13, 64") (ins "add.u64 %rd14, %rd14, 64")
+                (ins "xor.b32 %r17, %r17, 20480") (ins "xor.b32 %r16, %r16, 20480")
+                (ins "add.u32 %r27, %r27, 32") (ins "bra L_k_loop")
+                "L_k_last:" (ins "cp.async.wait_group 0") (ins "bar.sync 0"))
+          (t01-mma-kstep dt 0) (t01-mma-kstep dt 1)
+          (list (ins "bar.sync 0"))
+          (t01-store-t0p-smem dt)
+          (list (ins "shl.b32 %r14, %r7, 6") (ins "and.b32 %r18, %r5, 3") (ins "shl.b32 %r18, %r18, 1")
+                (ins "add.u32 %r14, %r14, %r18") (ins "add.u32 %r14, %r14, %r26")
+                (ins "mad.lo.u32 %r14, %r1, %r83, %r14")
+                (ins "mul.wide.u32 %rd12, %r14, 2") (ins "add.u64 %rd16, %rd3, %rd12"))
+          (t01-epilogue-tile dt)
+          (list (ins "add.u32 %r26, %r26, 256") (ins "bra L_n_loop") "L_n_done:")
+          (t01-reduce-and-store dt)
+          (list (ins "bra L_end"))
+          (t01-train-scalar-fallback dt)
+          (list "L_end:" (ins "ret") "}")))))
+
+  ;; Emits standalone PTX module for mmoe_tower01_tc_fwd_train targeting arch.
+  (def mmoe-tower01-tc-fwd-train-ptx-for ((arch str) (dt sym)) -> str
+    (let ((_a (pk/check-arch! "mmoe-tower01-tc-fwd-train-ptx-for" arch))
+          (_d (check-tc-dt! "mmoe-tower01-tc-fwd-train-ptx-for" dt)))
+      (pk/mmoe-packed-ptx-module-for arch (list (tower01-tc-fwd-train-entry dt)))))
+
+  ;; Emits sm_80 PTX module for mmoe_tower01_tc_fwd_train.
+  (def mmoe-tower01-tc-fwd-train-ptx ((dt sym)) -> str
+    (mmoe-tower01-tc-fwd-train-ptx-for "sm_80" dt))
 
   ;; Emits sm_80 PTX module for mmoe_dxgate_add_dx.
   (def mmoe-dxgate-add-dx-ptx ((dt sym)) -> str

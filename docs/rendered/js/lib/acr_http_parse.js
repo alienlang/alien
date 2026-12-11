@@ -1,7 +1,8 @@
-// [Alien pure view (js) | 134 fns, 4 structs | 37 effectful]
+// [Alien pure view (js) | 147 fns, 4 structs | 37 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m, k, v) { const out = new Map(m); out.set(k, v); return out; }
+function mapDel(m, k) { const out = new Map(m); out.delete(k); return out; }
 function cons(a, b) { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
@@ -65,7 +66,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_http_parse
 
-// export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, repeat-http-request, deltamemo, http-intern-method, http-no-ctl-p, http-trim-left, http-trim-right, http-common-prefix-len, try-delta-step, make-prev-req, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked, dlsrc, dlfd, dltls, dlres, make-dlres, dlres-tag, dlres-data, dlres-rest, dlres-src, dl-left-ms, read-header-range-dl, read-exact-loop-dl, read-line-crlf-dl, read-chunked-loop-dl, read-chunked-trailers-dl, read-until-eof-dl
+// export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, repeat-http-request, deltamemo, http-intern-method, http-no-ctl-p, http-trim-left, http-trim-right, http-common-prefix-len, try-delta-step, make-prev-req, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked, dlsrc, dlfd, dltls, dlres, make-dlres, dlres-tag, dlres-data, dlres-rest, dlres-src, dl-left-ms, read-header-range-dl, read-exact-loop-dl, read-line-crlf-dl, read-chunked-loop-dl, read-chunked-trailers-dl, read-until-eof-dl, httprespheaders, status-no-body-p, status-interim-p, valid-http-status, headers-closes-conn-p, hdrs-closes-conn-p, canonical-content-type-line, format-simple-response, format-http-response-parts, stream-head-wire, strip-framing-loop, copy-str-headers
 
 // import acr_net as net
 
@@ -3072,5 +3073,200 @@ function acr_http_parse__tlsReadHttpRequest(conn, buf, cfg) {
     }
   }
   return null;
+}
+
+/** Response header map accepted by acr-http-response (nil value represents an empty repeated header list). */
+/** @typedef {ReadonlyMap<string, ((string | readonly string[]) | null)>} AcrHttpParse__HttpRespHeaders */
+
+/** Returns t if status forbids a response body and an implied Content-Length (1xx, 204, 304). */
+/** @param {bigint} status @returns {boolean} */
+function acr_http_parse__statusNoBodyP(status) {
+  return (
+    (al_bool((status >= 100n)) && al_bool((status < 200n))) ||
+    (al_bool((status === 204n)) || al_bool((status === 304n)))
+  );
+}
+
+/** Returns t if status is informational (1xx), which a client never takes as the final response to a request. */
+/** @param {bigint} status @returns {boolean} */
+function acr_http_parse__statusInterimP(status) {
+  return (al_bool((status >= 100n)) && al_bool((status < 200n)));
+}
+
+/** Normalizes an HTTP status code to an RFC 9110 3-digit code (100..999), defaulting invalid values to 200. */
+/** @param {bigint} status @returns {bigint} */
+function acr_http_parse__validHttpStatus(status) {
+  if (((status >= 100n) && (status <= 999n))) {
+    return status;
+  } else {
+    return 200n;
+  }
+}
+
+/** Returns t if any header entry in hdrs specifies Connection containing exact token "close". */
+// local
+/** @template K, U @param {ReadonlyMap<K, U>} hdrs @param {readonly K[]} keys @returns {boolean} */
+function acr_http_parse__headersCloseLoop(hdrs, keys) {
+  if ((keys === null)) {
+    return null;
+  } else {
+    const k0 = head(keys);
+    const name = acr_http_parse__trimOws(al_str(k0));
+    if (((al_len(name) === 10n) &&
+      al_truthy(acr_http_parse__eqCiSliceP(name, 0n, 10n, "connection")) &&
+      al_truthy(acr_http_parse__headerHasTokenCiP(acr_http_parse__sanitizeHdrStr(al_str((hdrs.get(k0) ?? null))), "close")))) {
+      return true;
+    } else {
+      return acr_http_parse__headersCloseLoop(hdrs, tail(keys));
+    }
+  }
+}
+
+/** Returns t if headers map hdrs explicitly sets a Connection header with exact token "close". */
+/** @template K, U @param {ReadonlyMap<K, U>} hdrs @returns {boolean} */
+function acr_http_parse__headersClosesConnP(hdrs) {
+  return acr_http_parse__headersCloseLoop(hdrs, mapKeys(hdrs));
+}
+
+/** Returns t if header map hdrs explicitly sets a Connection header with exact token "close". */
+/** @param {AcrHttpParse__HttpRespHeaders} hdrs @returns {boolean} */
+function acr_http_parse__hdrsClosesConnP(hdrs) {
+  return (
+    (al_len(hdrs) > 0n)
+      ? (
+        (!((al_len(hdrs) === 1n) && hdrs.has("content-type")))
+          ? acr_http_parse__headersClosesConnP(hdrs)
+          : null
+      )
+      : null
+  );
+}
+
+/** Returns a complete wire line for either built-in media type without converting or sanitizing it. */
+/** @template U @param {U} ct @returns {(string | null)} */
+function acr_http_parse__canonicalContentTypeLine(ct) {
+  if (al_equal(ct, "application/json; charset=utf-8")) {
+    return "content-type: application/json; charset=utf-8\r\n";
+  } else if (al_equal(ct, "text/plain; charset=utf-8")) {
+    return "content-type: text/plain; charset=utf-8\r\n";
+  } else {
+    return null;
+  }
+}
+
+/** Small responses can reuse decimal length strings instead of allocating a conversion per write. */
+// local
+/** @param {bigint} size @returns {string} */
+function acr_http_parse__bodyLengthText(size) {
+  if ((size < 100n)) {
+    return al_at(["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32", "33", "34", "35", "36", "37", "38", "39", "40", "41", "42", "43", "44", "45", "46", "47", "48", "49", "50", "51", "52", "53", "54", "55", "56", "57", "58", "59", "60", "61", "62", "63", "64", "65", "66", "67", "68", "69", "70", "71", "72", "73", "74", "75", "76", "77", "78", "79", "80", "81", "82", "83", "84", "85", "86", "87", "88", "89", "90", "91", "92", "93", "94", "95", "96", "97", "98", "99"], size);
+  } else {
+    return al_str(size);
+  }
+}
+
+/** Emits default framing and a canonical Content-Type (or no type) directly into one buffer. */
+/** @param {string} statusLine @param {string} typeLine @param {string} connLine @param {string} body @param {bigint} bodySize @param {boolean} noBody @returns {string} */
+function acr_http_parse__formatSimpleResponse(statusLine, typeLine, connLine, body, bodySize, noBody) {
+  if (al_truthy(noBody)) {
+    return (statusLine + typeLine + connLine);
+  } else {
+    return (statusLine + typeLine + "content-length: " + acr_http_parse__bodyLengthText(bodySize) + "\r\n" + connLine + body);
+  }
+}
+
+/** Serializes a complete non-chunked HTTP/1.1 response into a single wire string. */
+/** @param {bigint} status0 @param {AcrHttpParse__HttpRespHeaders} hdrs @param {string} body0 @param {boolean} keepAlive @param {boolean} headP @returns {string} */
+function acr_http_parse__formatHttpResponseParts(status0, hdrs, body0, keepAlive, headP) {
+  const status = acr_http_parse__validHttpStatus(status0);
+  const noBody = acr_http_parse__statusNoBodyP(status);
+  const body = ((al_truthy(headP) || al_truthy(noBody)) ? "" : body0);
+  const statusLine = acr_http_parse__formatStatusLine(status);
+  const hlen = al_len(hdrs);
+  const connHdr = (al_truthy(keepAlive) ? "connection: keep-alive\r\n\r\n" : "connection: close\r\n\r\n");
+  if ((hlen === 0n)) {
+    return acr_http_parse__formatSimpleResponse(statusLine, "", connHdr, body, al_len(body0), noBody);
+  } else if (((hlen === 1n) && hdrs.has("content-type"))) {
+    const ct = (hdrs.get("content-type") ?? null);
+    return acr_http_parse__formatSimpleResponse(statusLine, (() => {
+      const __xar_t18_tmp529 = acr_http_parse__canonicalContentTypeLine(ct);
+      if ((__xar_t18_tmp529 === null)) {
+        return ("content-type: " + acr_http_parse__sanitizeHdrStr(al_str(ct)) + "\r\n");
+      } else {
+        const line = __xar_t18_tmp529;
+        return line;
+      }
+    })(), connHdr, body, al_len(body0), noBody);
+  } else {
+    const keepCl = al_or(
+      (al_truthy(headP) ? al_bool((!al_truthy(noBody))) : null),
+      () => al_bool((status === 304n))
+    );
+    const ft = acr_http_parse__formatHeadersTracked(hdrs, mapKeys(hdrs), [statusLine], null, null, null, null, al_bool((!al_truthy(keepCl))), true);
+    const h1 = al_at(ft, 0n);
+    const hasCl = al_at(ft, 1n);
+    const hasConn = al_at(ft, 2n);
+    const hasTe = al_at(ft, 3n);
+    const h2 = (
+      (al_truthy(noBody) || al_truthy(hasCl) || al_truthy(hasTe))
+        ? h1
+        : cons(("content-length: " + al_str(al_len(body0)) + "\r\n"), h1)
+    );
+    const h3 = (
+      al_truthy(hasConn)
+        ? h2
+        : cons((al_truthy(keepAlive) ? "connection: keep-alive\r\n" : "connection: close\r\n"), h2)
+    );
+    const parts = ((al_len(body) > 0n) ? cons(body, cons("\r\n", h3)) : cons("\r\n", h3));
+    return bytesConcat(reverse(parts));
+  }
+}
+
+/** Drops Content-Length, Transfer-Encoding and every Connection header variant from handler headers. */
+/** @template K, U @param {ReadonlyMap<K, U>} hdrs @param {readonly K[]} keys @returns {ReadonlyMap<K, U>} */
+function acr_http_parse__stripFramingLoop(hdrs, keys) {
+  if ((keys === null)) {
+    return hdrs;
+  } else {
+    const k0 = head(keys);
+    const name = acr_http_parse__trimOws(al_str(k0));
+    const n = al_len(name);
+    const drop = al_or(
+      ((n === 14n) ? acr_http_parse__eqCiSliceP(name, 0n, 14n, "content-length") : null),
+      () => al_or(
+        ((n === 17n) ? acr_http_parse__eqCiSliceP(name, 0n, 17n, "transfer-encoding") : null),
+        () => ((n === 10n) ? acr_http_parse__eqCiSliceP(name, 0n, 10n, "connection") : null)
+      )
+    );
+    return acr_http_parse__stripFramingLoop((al_truthy(drop) ? mapDel(hdrs, k0) : hdrs), tail(keys));
+  }
+}
+
+/** Copy headers into a canonical (map str str) so HTTPS fallback can attach canonical framing headers. */
+/** @template K, U @param {ReadonlyMap<K, U>} hdrs @param {readonly K[]} keys @param {ReadonlyMap<string, string>} acc @returns {ReadonlyMap<string, string>} */
+function acr_http_parse__copyStrHeaders(hdrs, keys, acc) {
+  if ((keys === null)) {
+    return acc;
+  } else {
+    const k0 = head(keys);
+    return acr_http_parse__copyStrHeaders(hdrs, tail(keys), mapPut(acc, al_str(k0), al_str((hdrs.get(k0) ?? null))));
+  }
+}
+
+/** Format the initial wire head for a chunked, raw HTTP/1.0, or header-only stream response. */
+/** @template K, U @param {bigint} status @param {ReadonlyMap<K, U>} hdrs @param {boolean} noBody @param {boolean} raw @param {boolean} kaEff @returns {string} */
+function acr_http_parse__streamHeadWire(status, hdrs, noBody, raw, kaEff) {
+  const statusLine = acr_http_parse__formatStatusLine(status);
+  const hdrsOut = (al_truthy(raw) ? acr_http_parse__stripFramingLoop(hdrs, mapKeys(hdrs)) : hdrs);
+  const ft = acr_http_parse__formatHeadersTracked(hdrsOut, mapKeys(hdrsOut), [statusLine], null, null, null, null, true, true);
+  const h1 = al_at(ft, 0n);
+  const hasConn = al_at(ft, 2n);
+  const h2 = ((al_truthy(noBody) || al_truthy(raw)) ? h1 : cons("transfer-encoding: chunked\r\n", h1));
+  const h3 = (
+    al_truthy(hasConn)
+      ? h2
+      : cons((al_truthy(kaEff) ? "connection: keep-alive\r\n" : "connection: close\r\n"), h2)
+  );
+  return bytesConcat(reverse(cons("\r\n", h3)));
 }
 

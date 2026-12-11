@@ -1,0 +1,457 @@
+#!/usr/bin/env alien-run
+;;; tests/run_alien_s_lean_extract_test.aln
+;;; End-to-end CLI and conformance test suite for `build/alien --lean --alien-s`
+;;; and `build/alien-lean --alien-s`:
+;;;   1. `--emit-prelude` -> `AlienSModel.lean`, `--check` exact match + 1-byte drift rejection.
+;;;   2. `--target aarch64-none` auto-forwarding `--isa-oracle aarch64` on AArch64 HAL quoted defs.
+;;;   3. `--standalone-leaves` multi-source extraction of the 4 portable runtime leaves.
+;;;   4. `--lean-exe` + `--import-prelude --verify-lean` (prints `[SKIP]` only if `lean` is absent).
+;;;   5. Negative CLI rejections (`--opt`, `--no-typecheck`, `--strict-types`, hosted `--target`,
+;;;      conflicting `--target`/`--isa-oracle`, sticky `--lean-out a --out b` alias, mutual exclusions).
+;;;   6. Live compiler-expander vs Lean-extractor conformance across shared positive & negative
+;;;      Typed Alien-S fixtures (bounds, struct-layout, MMIO, atomics, ISR, sysreg, variable-capture)
+;;;      plus documented Track B v1 exclusions (mixed RAM+MMIO slices and excluded ISA ops).
+
+(import sh :as sh)
+(import str :as s)
+
+;; Print PASS or abort immediately with a concrete diagnostic.
+(def- aslt-check ((name str) (ok bool)) -> bool !io
+  (if ok
+    (progn (print (cat "[PASS] " name)) t)
+    (error (cat "[FAIL] " name))))
+
+;; Resolve a repo-relative build binary, honoring an optional environment override.
+(def- aslt-bin ((env str) (rel str)) -> str (!fs-ro !exec)
+  (let ((v (sh/getenv env)))
+    (if (and (stringp v) (fx> (len v) 0) (sh/file-p v)) v rel)))
+
+;; Discover a host `lean` executable via LEAN_BIN, $HOME/.local/bin/lean, or PATH without hardcoding usernames.
+(def- aslt-find-lean () -> (? str) (!fs-ro !exec)
+  (let* ((env-l (sh/getenv-or "LEAN_BIN" ""))
+         (home (sh/getenv-or "HOME" ""))
+         (local-l (if (fx> (len home) 0) (sh/path-join home ".local/bin/lean") ""))
+         (path-l (sh/which "lean")))
+    (cond
+      ((and (fx> (len env-l) 0) (sh/exec-p env-l)) env-l)
+      ((and (fx> (len local-l) 0) (sh/exec-p local-l)) local-l)
+      ((and (stringp path-l) (sh/exec-p path-l)) path-l)
+      (t nil))))
+
+;; Run a command and assert exit code 0, printing PASS and returning combined stdout + stderr.
+(def- aslt-ok ((label str) (argv (list str))) -> str (!io !exec)
+  (let ((r (sys-exec argv "")))
+    (if (fx= (at r 0) 0)
+      (progn (aslt-check label t) (cat (at r 1) (at r 2)))
+      (error (cat "[FAIL] " label " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))))))
+
+;; Run a command and assert a non-zero exit code whose combined output contains `substr`.
+(def- aslt-fail ((label str) (substr str) (argv (list str))) -> bool (!io !exec)
+  (if (fx= (len substr) 0)
+    (error (cat "[FAIL] " label ": expected non-empty diagnostic substring"))
+    (let* ((r (sys-exec argv ""))
+           (rc (at r 0))
+           (out (cat (at r 1) (at r 2))))
+      (cond
+        ((fx= rc 0) (error (cat "[FAIL] " label ": expected non-zero rc, got 0\n" out)))
+        ((not (s/contains out substr))
+         (error (cat "[FAIL] " label ": expected '" substr "' in output, got:\n" out)))
+        (t (aslt-check label t))))))
+
+;; Append `--verify-lean --lean-exe <lean>` when a host `lean` binary is available.
+(def- aslt-with-lean ((argv (list str)) (lean-bin (? str))) -> (list str)
+  (if (null lean-bin)
+    argv
+    (append argv (list "--verify-lean" "--lean-exe" lean-bin))))
+
+;; Verify `--check` exact-match PASS followed by 1-byte mutation fail-closed rejection on `out-path`.
+(def- aslt-verify-check-and-tamper ((label str) (base-argv (list str)) (out-path str)) -> bool (!io !fs !exec)
+  (let* ((_ok (aslt-ok (cat label " --check exact match") (append base-argv (list "--check"))))
+         (orig (read-file out-path))
+         (_mut (write-file out-path (cat orig " ")))
+         (_bad (aslt-fail (cat label " --check 1-byte mutation rejected") "drift"
+                 (append base-argv (list "--check")))))
+    (write-file out-path orig)
+    t))
+
+;; Test 1: `--emit-prelude` -> `AlienSModel.lean`, optional `--verify-lean`, `--check` match & 1-byte tamper.
+(def- test-prelude-passthrough ((alien str) (lean-bin (? str)) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((d (cat dir "/t1_prelude"))
+         (out-p (cat d "/AlienSModel.lean"))
+         (base (list alien "--lean" "--alien-s" "--emit-prelude" "--out" out-p "--stats")))
+    (sh/mkdir-p d)
+    (let* ((stdout (aslt-ok "emit-prelude writes AlienSModel.lean" (aslt-with-lean base lean-bin)))
+           (txt (read-file out-p)))
+      (aslt-check "AlienSModel.lean defines SRes, IoEnv, and sPopcntSwar_eq_sPopcnt"
+        (and (s/contains stdout "ALIEN-S prelude=1")
+             (s/contains txt "namespace AlienSModel")
+             (s/contains txt "inductive SRes")
+             (s/contains txt "structure IoEnv")
+             (s/contains txt "theorem sPopcntSwar_eq_sPopcnt")))
+      (aslt-verify-check-and-tamper "AlienSModel.lean" base out-p)
+      (if (null lean-bin)
+        (progn (print "[SKIP] emit-prelude --verify-lean: lean not found") 1)
+        0))))
+
+;; Test 2: `--target aarch64-none` auto-forwarding `--isa-oracle aarch64` on AArch64 HAL quoted defs.
+(def- test-a64-hal-passthrough ((alien str) (lean-bin (? str)) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((d (cat dir "/t2_a64_hal"))
+         (out-p (cat d "/ExtractedA64Hal.lean"))
+         (hal-src "examples/alien_os/unified_a64/a64_hal_leaves.aln")
+         (base (list alien "--lean" "--alien-s" "--target" "aarch64-none"
+                     "--file" hal-src "--quoted-def" "xa-a64-hal-all-src"
+                     "--module" "ExtractedA64Hal" "--import-prelude"
+                     "--mmio-model" "trace" "--out" out-p "--stats"))
+         (split-qdef (list alien "--lean" "--alien-s" "--target" "aarch64-none"
+                           "--file" hal-src
+                           "--quoted-def" "xa-a64-hal-unpriv-gic-src,xa-a64-hal-unpriv-virtio-src,xa-a64-hal-priv-src"
+                           "--module" "ExtractedA64Hal" "--import-prelude"
+                           "--mmio-model" "trace")))
+    (sh/mkdir-p d)
+    (let* ((stdout (aslt-ok "AArch64 HAL --target aarch64-none auto-forwards --isa-oracle aarch64"
+                     (aslt-with-lean base lean-bin)))
+           (txt (read-file out-p)))
+      (aslt-check "AArch64 HAL stats report 13 leaves (5 priv) with AlienSModel import"
+        (and (s/contains stdout "leaves=13")
+             (s/contains stdout "priv_leaves=5")
+             (s/contains txt "import AlienSModel")
+             (s/contains txt "isa_oracle=aarch64")
+             (s/contains txt "def hal_a64_gic_cpu_init")))
+      (aslt-verify-check-and-tamper "ExtractedA64Hal.lean (all-src)" base out-p)
+      (aslt-ok "AArch64 HAL comma-split --quoted-def extracts 13 leaves"
+        (append split-qdef (list "--out" (cat d "/ExtractedA64HalSplit.lean") "--stats")))
+      (aslt-verify-check-and-tamper "ExtractedA64HalSplit.lean (comma-split)"
+        (append split-qdef (list "--out" (cat d "/ExtractedA64HalSplit.lean")))
+        (cat d "/ExtractedA64HalSplit.lean"))
+      (if (null lean-bin)
+        (progn (print "[SKIP] AArch64 HAL --verify-lean: lean not found") 1)
+        0))))
+
+;; Test 3: `--standalone-leaves` multi-source extraction of the 4 portable runtime leaves.
+(def- test-standalone-runtime-leaves ((alien str) (lean-bin (? str)) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((d (cat dir "/t3_runtime_leaves"))
+         (out-p (cat d "/ExtractedRuntimeLeaves.lean"))
+         (base (list alien "--lean" "--alien-s" "--standalone-leaves"
+                     "--source" "src/xa_air_rt_w1_data_hamt_a.aln:xa-air-rt-w1d-cmp-bytes-routine,xa-air-rt-w1d-eq-bytes-raw-portable"
+                     "--source" "src/xa_air_rt_w1_data_pvec.aln:xa-air-rt-w1d-find-byte-raw-routine"
+                     "--source" "src/xa_air_rt_w1_num.aln:xa-air-rt-w1n-scan-dec-exp-routine"
+                     "--module" "ExtractedRuntimeLeaves" "--import-prelude"
+                     "--out" out-p "--stats")))
+    (sh/mkdir-p d)
+    (let* ((stdout (aslt-ok "standalone-leaves extracts 4 portable runtime leaves"
+                     (aslt-with-lean base lean-bin)))
+           (txt (read-file out-p)))
+      (aslt-check "ExtractedRuntimeLeaves.lean contains all 4 runtime leaves"
+        (and (s/contains stdout "leaves=4")
+             (s/contains txt "def rt_w1d_cmp_bytes")
+             (s/contains txt "def rt_w1d_eq_bytes_raw")
+             (s/contains txt "def rt_w1d_find_byte_raw")
+             (s/contains txt "def rt_w1n_scan_dec_exp")))
+      (aslt-verify-check-and-tamper "ExtractedRuntimeLeaves.lean" base out-p)
+      (if (null lean-bin)
+        (progn (print "[SKIP] standalone-leaves --verify-lean: lean not found") 1)
+        0))))
+
+;; Test 4: Negative CLI rejections on `build/alien --lean --alien-s` (flags, hosted targets, conflicts, sticky aliases).
+(def- test-negative-cli-rejections ((alien str) (dir str)) -> bool (!io !fs !exec)
+  (let* ((d (cat dir "/t4_neg_cli"))
+         (src (cat d "/tiny.aln"))
+         (out-a (cat d "/a.lean"))
+         (out-b (cat d "/b.lean")))
+    (sh/mkdir-p d)
+    (write-file src "(def ok_one ((x i64)) -> i64 (return (+ x 1)))\n")
+    (aslt-fail "reject --opt with --lean --alien-s" "--opt"
+      (list alien "--lean" "--alien-s" "--opt" "--file" src "--out" out-a))
+    (aslt-fail "reject --no-typecheck with --lean --alien-s" "--no-typecheck"
+      (list alien "--lean" "--alien-s" "--no-typecheck" "--file" src "--out" out-a))
+    (aslt-fail "reject --strict-types with --lean --alien-s" "--strict-types"
+      (list alien "--lean" "--alien-s" "--strict-types" "--file" src "--out" out-a))
+    (aslt-fail "reject hosted --target aarch64-linux" "hosted --target"
+      (list alien "--lean" "--alien-s" "--target" "aarch64-linux" "--file" src "--out" out-a))
+    (aslt-fail "reject hosted --target x86-64-linux" "hosted --target"
+      (list alien "--lean" "--alien-s" "--target" "x86-64-linux" "--file" src "--out" out-a))
+    (aslt-fail "reject conflicting --target x86-64-none --isa-oracle aarch64" "conflicts with --isa-oracle"
+      (list alien "--lean" "--alien-s" "--target" "x86-64-none" "--isa-oracle" "aarch64" "--file" src "--out" out-a))
+    (aslt-fail "reject conflicting --target aarch64-none --isa-oracle x86-64" "conflicts with --isa-oracle"
+      (list alien "--lean" "--alien-s" "--target" "aarch64-none" "--isa-oracle" "x86-64" "--file" src "--out" out-a))
+    (aslt-fail "reject sticky alias --lean-out a --out b (L-a)" "accepts only --out"
+      (list alien "--lean" "--alien-s" "--file" src "--lean-out" out-a "--out" out-b))
+    (aslt-fail "reject --lean-out alone under --lean --alien-s" "accepts only --out"
+      (list alien "--lean" "--alien-s" "--file" src "--lean-out" out-a))
+    (aslt-fail "reject sticky alias --render-out a --out b" "accepts only --out"
+      (list alien "--lean" "--alien-s" "--file" src "--render-out" out-a "--out" out-b))
+    (aslt-fail "reject --file combined with --source" "mutually exclusive"
+      (list alien "--lean" "--alien-s" "--file" src "--source" src "--out" out-a))
+    (aslt-fail "reject --prelude-module without --import-prelude" "requires --import-prelude"
+      (list alien "--lean" "--alien-s" "--file" src "--prelude-module" "CustomPre" "--out" out-a))
+    (aslt-fail "reject --check without --out" "requires --out"
+      (list alien "--lean" "--alien-s" "--file" src "--check"))
+    (aslt-fail "reject path alias --file F --out F" "path alias"
+      (list alien "--lean" "--alien-s" "--file" src "--out" src))
+    (let ((colon-f (cat d "/col:on.aln")))
+      (write-file colon-f "(def my_def ((x i64)) -> i64 (return x))\n")
+      (aslt-fail "L1: reject path alias --source with colon in filename" "path alias"
+        (list alien "--lean" "--alien-s" "--source" (cat colon-f ":my_def") "--out" colon-f)))
+    (aslt-fail "L3: fail closed on non-existent explicit --lean-exe" "not found or not executable"
+      (list alien "--lean" "--alien-s" "--file" src "--out" out-a "--verify-lean" "--lean-exe"
+            (cat d "/no_such_lean_binary")))
+    t))
+
+;; Shared positive unprivileged fixture covering bounds, natural + packed structs, MMIO, atomics, ISR, and variable-capture.
+(def- conf-pos-unpriv-src () -> str
+  (cat
+    "(struct-layout NatRec (a u8) (b u16) (c u32) (d u64))\n"
+    "(struct-layout :packed PackRec (a u8) (b u16) (c u32))\n"
+    "(def slen ((s (slice u8))) -> i64 (return (len s)))\n"
+    "(def bounds_and_structs ((buf (slice u8 mut))) -> i64\n"
+    "  (field-put! NatRec b buf 0 513)\n"
+    "  (field-put! PackRec c buf 0 77)\n"
+    "  (return (+ (field-get NatRec b buf 0) (+ (sizeof NatRec) (+ (offsetof NatRec d) (sizeof PackRec))))))\n"
+    "(def mmio_fence_leaf ((regs (slice u8 mut)) (v i64)) -> i64\n"
+    "  (fence-rel)\n"
+    "  (mmio-put-u32! regs 0 v)\n"
+    "  (fence-acq)\n"
+    "  (return (+ (mmio-load-u32 regs 0) (call-leaf slen regs))))\n"
+    "(def atom_isr_leaf ((lock (slice u8 mut)) (mask i64)) -> i64 (attrs isr)\n"
+    "  (let* ((old i64 (atomic-cas-u64! lock 0 0 1))\n"
+    "         (prev i64 (atomic-xadd-u64! lock 8 (popcnt-swar mask)))\n"
+    "         (cur i64 (atomic-load-acq-u64 lock 8)))\n"
+    "    (atomic-store-rel-u64! lock 16 (+ old (+ prev cur)))\n"
+    "    (fence-seq)\n"
+    "    (return cur)))\n"
+    "(def var_capture_c ((x i64) (x_1 i64) (oracle i64) (fuel i64)) -> i64\n"
+    "  (let ((x i64 10) (y i64 x_1))\n"
+    "    (while (> fuel 0)\n"
+    "      (set! fuel (- fuel 1))\n"
+    "      (set! oracle (+ oracle 1)))\n"
+    "    (return (+ (+ x y) oracle))))\n"))
+
+;; Dedicated hyphenated/shadowed variable-capture fixture (valid in Alien-S binary + Lean; no C header).
+(def- conf-pos-varcap-src () -> str
+  (cat
+    "(def var_cap_dash ((a-b i64) (a_b i64) (io i64) (fuel i64)) -> i64\n"
+    "  (let ((io i64 (+ a-b io)))\n"
+    "    (while (> fuel 0)\n"
+    "      (set! fuel (- fuel 1))\n"
+    "      (set! io (+ io 1)))\n"
+    "    (return (+ (* a-b 10) (+ a_b io)))))\n"))
+
+;; Shared positive AArch64 privileged sysreg fixture (`a64-mrs`, `a64-msr!`, `a64-isb`, `a64-dsb-ishst`).
+(def- conf-pos-a64-priv-src () -> str
+  (cat
+    "(def a64_sysreg_leaf ((eoi i64)) -> i64\n"
+    "  (let ((mp i64 (a64-mrs MPIDR_EL1)))\n"
+    "    (a64-dsb-ishst)\n"
+    "    (a64-msr! ICC_EOIR1_EL1 eoi)\n"
+    "    (a64-isb)\n"
+    "    (return mp)))\n"))
+
+;; Shared positive x86-64 privileged ISA fixture (`x64-rdtsc`, `x64-in8`, `x64-out8!`, `let-mv` `x64-rdrand`).
+(def- conf-pos-x64-priv-src () -> str
+  (cat
+    "(def x64_isa_leaf ((port i64)) -> i64\n"
+    "  (let ((t0 i64 (x64-rdtsc))\n"
+    "        (b0 i64 (x64-in8 port)))\n"
+    "    (x64-out8! port b0)\n"
+    "    (let-mv ((rnd i64) (ok i64)) (x64-rdrand)\n"
+    "      (return (+ t0 (+ b0 (+ rnd ok)))))))\n"))
+
+;; Test 5: Live compiler-expander vs Lean-extractor conformance on positive fixtures and struct-layout parity.
+(def- test-conformance-positive ((alien str) (lean-bin (? str)) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((d (cat dir "/t5_conf_pos"))
+         (f-unpriv (cat d "/unpriv.aln"))
+         (f-varcap (cat d "/varcap.aln"))
+         (f-a64 (cat d "/a64_priv.aln"))
+         (f-x64 (cat d "/x64_priv.aln"))
+         (hdr (cat d "/unpriv.h"))
+         (l-unpriv (cat d "/UnprivConf.lean"))
+         (l-varcap (cat d "/VarCapConf.lean"))
+         (l-a64 (cat d "/A64PrivConf.lean"))
+         (l-x64 (cat d "/X64PrivConf.lean")))
+    (sh/mkdir-p d)
+    (write-file f-unpriv (conf-pos-unpriv-src))
+    (write-file f-varcap (conf-pos-varcap-src))
+    (write-file f-a64 (conf-pos-a64-priv-src))
+    (write-file f-x64 (conf-pos-x64-priv-src))
+    (aslt-ok "conformance pos: x86-64-none compiles unpriv fixture + header + --verify-ir"
+      (list alien "--target" "x86-64-none" "--file" f-unpriv
+            "--out-bin" (cat d "/u_x64.bin") "--emit-header" hdr "--verify-ir"))
+    (aslt-ok "conformance pos: aarch64-none compiles unpriv fixture + --verify-ir"
+      (list alien "--target" "aarch64-none" "--file" f-unpriv
+            "--out-bin" (cat d "/u_a64.bin") "--verify-ir"))
+    (aslt-ok "conformance pos: Lean extractor accepts unpriv fixture"
+      (aslt-with-lean
+        (list alien "--lean" "--alien-s" "--target" "x86-64-none" "--file" f-unpriv
+              "--module" "UnprivConf" "--import-prelude" "--out" l-unpriv)
+        lean-bin))
+    (let ((htxt (read-file hdr))
+          (ltxt (read-file l-unpriv)))
+      (aslt-check "conformance pos: struct-layout sizeof/offsetof agree between C header and Lean"
+        (and (s/contains htxt "#define natrec_SIZEOF 16")
+             (s/contains htxt "#define natrec_OFF_d 8")
+             (s/contains htxt "#define packrec_SIZEOF 7")
+             (s/contains htxt "#define packrec_OFF_c 3")
+             (s/contains ltxt "def natrec_sizeof : Word := (sWord 16)")
+             (s/contains ltxt "def natrec_off_d : Word := (sWord 8)")
+             (s/contains ltxt "def packrec_sizeof : Word := (sWord 7)")
+             (s/contains ltxt "def packrec_off_c : Word := (sWord 3)"))))
+    (aslt-ok "conformance pos: x86-64-none compiles hyphenated var-capture fixture + --verify-ir"
+      (list alien "--target" "x86-64-none" "--file" f-varcap
+            "--out-bin" (cat d "/vc_x64.bin") "--verify-ir"))
+    (aslt-ok "conformance pos: Lean extractor accepts hyphenated var-capture fixture"
+      (aslt-with-lean
+        (list alien "--lean" "--alien-s" "--target" "x86-64-none" "--file" f-varcap
+              "--module" "VarCapConf" "--import-prelude" "--out" l-varcap)
+        lean-bin))
+    (aslt-ok "conformance pos: aarch64-none --allow-priv-isa compiles A64 sysreg fixture"
+      (list alien "--target" "aarch64-none" "--allow-priv-isa" "--file" f-a64
+            "--out-bin" (cat d "/a64p.bin") "--verify-ir"))
+    (aslt-ok "conformance pos: Lean extractor accepts A64 sysreg fixture via --target aarch64-none"
+      (aslt-with-lean
+        (list alien "--lean" "--alien-s" "--target" "aarch64-none" "--file" f-a64
+              "--module" "A64PrivConf" "--import-prelude" "--out" l-a64)
+        lean-bin))
+    (aslt-ok "conformance pos: x86-64-none --allow-priv-isa compiles x64 ISA fixture"
+      (list alien "--target" "x86-64-none" "--allow-priv-isa" "--file" f-x64
+            "--out-bin" (cat d "/x64p.bin") "--verify-ir"))
+    (aslt-ok "conformance pos: Lean extractor accepts x64 ISA fixture via --target x86-64-none"
+      (aslt-with-lean
+        (list alien "--lean" "--alien-s" "--target" "x86-64-none" "--file" f-x64
+              "--module" "X64PrivConf" "--import-prelude" "--out" l-x64)
+        lean-bin))
+    (if (null lean-bin)
+      (progn (print "[SKIP] conformance positive --verify-lean: lean not found") 1)
+      0)))
+
+;; Shared negative conformance cases: `(label target priv-p pass-target-to-lean src comp-err lean-err)`.
+(def- conf-shared-neg-cases () -> (list (list any))
+  (list
+    (list "ro-slice put!" "x86-64-none" nil t
+          "(def f ((s (slice u8))) -> i64 (put! s 0 1) (return 0))" "mut" "mut")
+    (list "ro-slice mmio-put-u32!" "x86-64-none" nil t
+          "(def f ((s (slice u8))) -> i64 (mmio-put-u32! s 0 1) (return 0))" "mut" "mut")
+    (list "ro-slice atomic-xadd-u64!" "x86-64-none" nil t
+          "(def f ((s (slice u8))) -> i64 (return (atomic-xadd-u64! s 0 1)))" "mut" "mut")
+    (list "abi >6 flattened words" "x86-64-none" nil t
+          "(def f ((a (slice u8)) (b (slice u8)) (c (slice u8)) (d i64)) -> i64 (return d))" "6" "6")
+    (list "recursive call-leaf cycle" "x86-64-none" nil t
+          "(def f ((x i64)) -> i64 (return (call-leaf f x)))" "cycle" "cycle")
+    (list "same mut slice aliased in call-leaf" "x86-64-none" nil t
+          "(def g ((a (slice u8 mut)) (b (slice u8 mut))) -> i64 (put! a 0 1) (put! b 0 2) (return 0))\n(def f ((s (slice u8 mut))) -> i64 (return (call-leaf g s s)))"
+          "same slice twice" "same slice twice")
+    (list "ro slice passed to mut callee" "x86-64-none" nil t
+          "(def g ((a (slice u8 mut))) -> i64 (put! a 0 1) (return 0))\n(def f ((s (slice u8))) -> i64 (return (call-leaf g s)))"
+          "mut" "mut")
+    (list "isr leaf rejects popcnt" "x86-64-none" nil t
+          "(def f ((x i64)) -> i64 (attrs isr) (return (popcnt x)))" "popcnt" "popcnt")
+    (list "isr leaf rejects non-isr callee" "x86-64-none" nil t
+          "(def n () -> i64 (return 1))\n(def q () -> i64 (attrs isr) (return (call-leaf n)))" "ISR" "ISR")
+    (list "priv sysreg rejected without opt-in" "aarch64-none" nil nil
+          "(def f () -> i64 (return (a64-mrs MPIDR_EL1)))" "allow-priv-isa" "requires --isa-oracle")
+    (list "wrong-ISA x64-rdtsc on aarch64-none" "aarch64-none" t t
+          "(def f () -> i64 (return (x64-rdtsc)))" "x86-64" "does not match --isa-oracle")
+    (list "unknown A64 sysreg" "aarch64-none" t t
+          "(def f () -> i64 (return (a64-mrs UNKNOWN_REG)))" "sysreg" "disallowed or unknown")
+    (list "read write-only A64 sysreg" "aarch64-none" t t
+          "(def f () -> i64 (return (a64-mrs ICC_EOIR1_EL1)))" "write-only" "write-only")
+    (list "write read-only A64 sysreg" "aarch64-none" t t
+          "(def f () -> i64 (a64-msr! MPIDR_EL1 0) (return 0))" "read-only" "read-only")
+    (list "duplicate let binding" "x86-64-none" nil t
+          "(def f ((x i64)) -> i64 (let ((a i64 1) (a i64 2)) (return a)))" "duplicate" "duplicate")
+    (list "break outside while" "x86-64-none" nil t
+          "(def f () -> i64 (break) (return 0))" "while" "while")
+    (list "non-void missing return fallthrough" "x86-64-none" nil t
+          "(def f ((x i64)) -> i64 (if (= x 0) (return 1)))" "missing ret" "missing return")))
+
+;; Run one shared negative case through both compiler and Lean extractor, asserting both reject.
+(def- run-one-shared-neg ((alien str) (d str) (idx i64) (c (list any))) -> bool (!io !fs !exec)
+  (let* ((label (nth 0 c))
+         (tgt (nth 1 c))
+         (priv-p (nth 2 c))
+         (pass-tgt (nth 3 c))
+         (src (nth 4 c))
+         (c-err (nth 5 c))
+         (l-err (nth 6 c))
+         (fp (cat d "/neg_" (str idx) ".aln"))
+         (bp (cat d "/neg_" (str idx) ".bin"))
+         (lp (cat d "/neg_" (str idx) ".lean"))
+         (c-args (append (list alien "--target" tgt "--file" fp "--out-bin" bp)
+                         (if priv-p (list "--allow-priv-isa") nil)))
+         (l-args (append (list alien "--lean" "--alien-s")
+                         (append (if pass-tgt (list "--target" tgt) nil)
+                                 (list "--file" fp "--out" lp)))))
+    (write-file fp src)
+    (aslt-fail (cat "conformance neg [compiler]: " label) c-err c-args)
+    (aslt-fail (cat "conformance neg [lean]: " label) l-err l-args)))
+
+;; Loop over all shared negative conformance cases.
+(def- run-shared-neg-loop ((alien str) (d str) (idx i64) (cases (list (list any)))) -> bool (!io !fs !exec)
+  (if (null cases)
+    t
+    (progn
+      (run-one-shared-neg alien d idx (car cases))
+      (run-shared-neg-loop alien d (fx+ idx 1) (cdr cases)))))
+
+;; Documented Track B v1 exclusions: compiler accepts while Lean extractor rejects with exact diagnostics.
+(def- test-track-b-v1-exclusions ((alien str) (d str)) -> bool (!io !fs !exec)
+  (let ((cases
+          (list
+            (list "mixed RAM+MMIO direct" "x86-64-none" nil
+                  "(def f ((s (slice u8))) -> i64 (return (+ (at s 0) (mmio-load-u32 s 0))))"
+                  "both RAM and MMIO")
+            (list "mixed RAM+MMIO transitive call-leaf" "x86-64-none" nil
+                  "(def r ((s (slice u8))) -> i64 (return (at s 0)))\n(def m ((s (slice u8))) -> i64 (return (mmio-load-u32 s 0)))\n(def f ((s (slice u8))) -> i64 (return (+ (call-leaf r s) (call-leaf m s))))"
+                  "both RAM and MMIO")
+            (list "v1-excluded x64-hlt" "x86-64-none" t
+                  "(def f () -> i64 (x64-hlt) (return 0))"
+                  "excluded in v1")
+            (list "v1-excluded a64-wfi" "aarch64-none" t
+                  "(def f () -> i64 (a64-wfi) (return 0))"
+                  "excluded in v1"))))
+    (run-v1-excl-loop alien d 0 cases)))
+
+;; Execute each documented v1-exclusion fixture on compiler (expect PASS) and Lean extractor (expect fail-closed).
+(def- run-v1-excl-loop ((alien str) (d str) (idx i64) (cases (list (list any)))) -> bool (!io !fs !exec)
+  (if (null cases)
+    t
+    (let* ((c (car cases))
+           (label (nth 0 c))
+           (tgt (nth 1 c))
+           (priv-p (nth 2 c))
+           (src (nth 3 c))
+           (want (nth 4 c))
+           (fp (cat d "/excl_" (str idx) ".aln"))
+           (bp (cat d "/excl_" (str idx) ".bin"))
+           (lp (cat d "/excl_" (str idx) ".lean"))
+           (c-args (append (list alien "--target" tgt "--file" fp "--out-bin" bp)
+                           (if priv-p (list "--allow-priv-isa") nil)))
+           (l-args (list alien "--lean" "--alien-s" "--target" tgt "--file" fp "--out" lp)))
+      (write-file fp src)
+      (aslt-ok (cat "Track B v1 exclusion [compiler accepts]: " label) c-args)
+      (aslt-fail (cat "Track B v1 exclusion [lean rejects]: " label) want l-args)
+      (run-v1-excl-loop alien d (fx+ idx 1) (cdr cases)))))
+
+;; Test 6: Shared negative conformance matrix plus Track B v1 exclusion boundary checks.
+(def- test-conformance-negative ((alien str) (dir str)) -> bool (!io !fs !exec)
+  (let ((d (cat dir "/t6_conf_neg")))
+    (sh/mkdir-p d)
+    (run-shared-neg-loop alien d 0 (conf-shared-neg-cases))
+    (test-track-b-v1-exclusions alien d)))
+
+;; Run the complete Alien-S Lean extraction CLI passthrough & conformance test suite.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((alien (aslt-bin "ALIEN_CLI" "./build/alien"))
+         (lean-bin (aslt-find-lean))
+         (dir (sh/mktemp-dir "alien-s-lean-extract"))
+         (s1 (test-prelude-passthrough alien lean-bin dir))
+         (s2 (test-a64-hal-passthrough alien lean-bin dir))
+         (s3 (test-standalone-runtime-leaves alien lean-bin dir))
+         (_n (test-negative-cli-rejections alien dir))
+         (s5 (test-conformance-positive alien lean-bin dir))
+         (_c (test-conformance-negative alien dir))
+         (skips (fx+ (fx+ s1 s2) (fx+ s3 s5))))
+    (sh/rm-rf dir)
+    (if (fx> skips 0)
+      (print (cat "[PASSED-WITH-SKIPS] Alien-S Lean extract CLI & conformance suite (" (str skips) " lean checks skipped)"))
+      (print "[OK] Alien-S Lean extract CLI & conformance suite passed (0 skips)!"))
+    0))

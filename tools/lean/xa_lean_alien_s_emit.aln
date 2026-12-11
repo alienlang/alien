@@ -1,0 +1,540 @@
+;;; xa_lean_alien_s_emit.aln -- Pure Typed Alien-S -> Lean 4 expression emitter, MutState & call-leaf writeback
+;;; Pure --caps none module (< 1,000 LOC, every def <= 150 LOC).
+
+;; Converts a validated Alien-S leaf, struct, or field name into its readable Lean 4 definition identifier.
+(def xal-as-fn-ident ((raw str)) -> str
+  (let ((r (xal-as-lean-def-ident raw)))
+    (if (car r) (cdr r) (xal-lean-ident raw))))
+
+;; Returns the 2-character lowercase hex escape `_xHH_` for byte `b` in 0..255.
+(def- xal-as-hex-escape ((b i64)) -> str
+  (let* ((hex "0123456789abcdef")
+         (hi (fxand (fxshr b 4) 15))
+         (lo (fxand b 15)))
+    (cat "_x" (sub hex hi (fx+ hi 1)) (sub hex lo (fx+ lo 1)) "_")))
+
+;; Tail-recursively encodes each byte of `s` with a prefix-free injective code (`_` -> `_u`, `-` -> `_d`, other -> `_xHH_`).
+(def- xal-as-var-encode-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let ((c (at s i)))
+      (cond
+        ((or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57)))
+         (xal-as-var-encode-loop s (fx+ i 1) n (cons (sub s i (fx+ i 1)) acc)))
+        ((fx= c 95) (xal-as-var-encode-loop s (fx+ i 1) n (cons "_u" acc)))
+        ((fx= c 45) (xal-as-var-encode-loop s (fx+ i 1) n (cons "_d" acc)))
+        (t (xal-as-var-encode-loop s (fx+ i 1) n (cons (xal-as-hex-escape c) acc)))))))
+
+;; Injectively encodes an Alien-S parameter or local name under the `v_` prefix, disjoint from `t_*`, keywords, and prelude symbols.
+(def xal-as-var-base ((raw str)) -> str
+  (cat "v_" (xal-as-var-encode-loop raw 0 (len raw) nil)))
+
+;; Returns true if ASCII byte `c` can appear inside a Lean 4 identifier token.
+(def- xal-as-ident-byte-p ((c i64)) -> bool
+  (or (and (fx>= c 65) (fx<= c 90))
+      (and (fx>= c 97) (fx<= c 122))
+      (and (fx>= c 48) (fx<= c 57))
+      (fx= c 95)
+      (fx= c 39)))
+
+;; Scans Lean source string `src` outside double-quoted strings for whole-token occurrence of identifier `nm`.
+(def- xal-as-ident-used-loop ((nm str) (nlen i64) (src str) (slen i64) (i i64) (in-str bool)) -> bool
+  (if (fx>= i slen)
+    nil
+    (let ((c (at src i)))
+      (cond
+        (in-str
+         (cond
+           ((fx= c 92) (xal-as-ident-used-loop nm nlen src slen (fx+ i 2) t))
+           ((fx= c 34) (xal-as-ident-used-loop nm nlen src slen (fx+ i 1) nil))
+           (t (xal-as-ident-used-loop nm nlen src slen (fx+ i 1) t))))
+        ((fx= c 34) (xal-as-ident-used-loop nm nlen src slen (fx+ i 1) t))
+        ((and (fx<= (fx+ i nlen) slen)
+              (string-eq-at src i nm)
+              (or (fx= i 0) (not (xal-as-ident-byte-p (at src (fx- i 1)))))
+              (or (fx= (fx+ i nlen) slen) (not (xal-as-ident-byte-p (at src (fx+ i nlen))))))
+         t)
+        (t (xal-as-ident-used-loop nm nlen src slen (fx+ i 1) nil))))))
+
+;; Returns true when Lean identifier `nm` is referenced outside string literals in `src`.
+(def xal-as-ident-used-p ((nm str) (src str)) -> bool
+  (if (or (fx= (len nm) 0) (equal nm "_"))
+    nil
+    (xal-as-ident-used-loop nm (len nm) src (len src) 0 nil)))
+
+;; Returns `nm` if used in `body`, else `"_"` so `lean -DwarningAsError=true` emits zero unused-variable warnings.
+(def xal-as-blank-unused ((nm str) (body str)) -> str
+  (if (xal-as-ident-used-p nm body) nm "_"))
+
+;; Formats a right-nested Lean type tuple from a list of type strings (`Unit` when empty).
+(def xal-as-tuple-type ((tys (list str))) -> str
+  (cond
+    ((null tys) "Unit")
+    ((null (cdr tys)) (car tys))
+    (t (cat (car tys) " × (" (xal-as-tuple-type (cdr tys)) ")"))))
+
+;; Formats a right-nested Lean value or pattern tuple from a list of element strings (`()` when empty).
+(def xal-as-tuple-val ((vs (list str))) -> str
+  (cond
+    ((null vs) "()")
+    ((null (cdr vs)) (car vs))
+    (t (cat "(" (car vs) ", " (xal-as-tuple-val (cdr vs)) ")"))))
+
+;; Formats a right-nested Lean pattern tuple blanking any variable unused in `body`.
+(def xal-as-tuple-pat ((vs (list str)) (body str)) -> str
+  (cond
+    ((null vs) "_")
+    ((null (cdr vs)) (xal-as-blank-unused (car vs) body))
+    (t (cat "(" (xal-as-blank-unused (car vs) body) ", " (xal-as-tuple-pat (cdr vs) body) ")"))))
+
+;; Maps `mslots` `(slot-key . 'slice|'io)` to their Lean type strings.
+(def xal-as-mslots-types ((mslots (list (pair str sym))) (acc (list str))) -> (list str)
+  (if (null mslots)
+    (reverse acc)
+    (xal-as-mslots-types (cdr mslots)
+      (cons (if (eq (cdr (car mslots)) 'io) "IoEnv σ" "Slice") acc))))
+
+;; Packs current live Lean variable names for `mslots` from `live` map into a `MutState` tuple expression.
+(def xal-as-pack-ms ((mslots (list (pair str sym))) (live (map str str))) -> str
+  (xal-as-tuple-val (xal-as-live-vars mslots live nil)))
+
+;; Collects current live Lean variable names for `mslots` in slot order.
+(def xal-as-live-vars ((mslots (list (pair str sym))) (live (map str str)) (acc (list str))) -> (list str)
+  (if (null mslots)
+    (reverse acc)
+    (xal-as-live-vars (cdr mslots) live (cons (get live (car (car mslots))) acc))))
+
+;; Allocates a fresh SSA temporary strictly under the disjoint `t_<n>` prefix, returning `(cons fresh-name est')`.
+(def xal-as-fresh-var ((_pfx str) (est vec)) -> (pair str vec)
+  (let* ((id (at est 0))
+         (nm (cat "t_" (str id))))
+    (cons nm (vec (fx+ id 1) (at est 1) (at est 2) (at est 3) (at est 4) (at est 5) (at est 6)))))
+
+;; Allocates a fresh lexical variable id `lid`, returning `(cons lid est')`.
+(def xal-as-fresh-lid ((est vec)) -> (pair i64 vec)
+  (let ((lid (at est 1)))
+    (cons lid (vec (at est 0) (fx+ lid 1) (at est 2) (at est 3) (at est 4) (at est 5) (at est 6)))))
+
+;; Updates `est`'s `live` map for one mutable state slot `key -> new-var`.
+(def xal-as-set-live ((est vec) (key str) (v str)) -> vec
+  (vec (at est 0) (at est 1) (at est 2) (at est 3) (put (at est 4) key v) (at est 5) (at est 6)))
+
+;; Replaces `est`'s `live` map completely.
+(def xal-as-replace-live ((est vec) (nlive (map str str))) -> vec
+  (vec (at est 0) (at est 1) (at est 2) (at est 3) nlive (at est 5) (at est 6)))
+
+;; Replaces `est`'s `scope` map while keeping all updated `vals`, `live`, counters, and `loop-defs`.
+(def xal-as-replace-scope ((est vec) (nscope (map str i64))) -> vec
+  (vec (at est 0) (at est 1) nscope (at est 3) (at est 4) (at est 5) (at est 6)))
+
+;; Updates `est`'s `vals` map for lexical id `lid -> new-var`.
+(def xal-as-set-val ((est vec) (lid i64) (v str)) -> vec
+  (vec (at est 0) (at est 1) (at est 2) (put (at est 3) lid v) (at est 4) (at est 5) (at est 6)))
+
+;; Binds a new lexical scalar variable `src-nm -> (fresh lid -> lv)` in `est`.
+(def xal-as-bind-scalar ((est vec) (src-nm str) (lv str)) -> vec
+  (let* ((r (xal-as-fresh-lid est))
+         (lid (car r))
+         (e1 (cdr r)))
+    (vec (at e1 0) (at e1 1) (put (at e1 2) src-nm lid) (put (at e1 3) lid lv) (at e1 4) (at e1 5) (at e1 6))))
+
+;; Allocates fresh Lean variable names for every slot in `slots`, returning `(vec vars-list new-live est')`.
+(def xal-as-fresh-slots ((slots (list (pair str sym))) (live (map str str)) (est vec) (acc (list str))) -> vec
+  (if (null slots)
+    (vec (reverse acc) live est)
+    (let* ((sl (car slots))
+           (k (car sl))
+           (pfx (if (eq (cdr sl) 'io) "io" (xal-as-var-base k)))
+           (fv (xal-as-fresh-var pfx est)))
+      (xal-as-fresh-slots (cdr slots) (put live k (car fv)) (cdr fv) (cons (car fv) acc)))))
+
+;; Formats an indented block by prefixing `pad` to every line of `s`.
+(def xal-as-indent ((s str) (pad str)) -> str
+  (xal-as-indent-loop s 0 (len s) pad (list pad)))
+
+;; Tail-recursively inserts `pad` after each newline in `s`.
+(def- xal-as-indent-loop ((s str) (i i64) (n i64) (pad str) (acc (list str))) -> str
+  (let ((hit (bytes-find-byte s i 10)))
+    (cond
+      ((fx< hit 0) (bytes-concat (reverse (cons (sub s i n) acc))))
+      ((fx= (fx+ hit 1) n) (bytes-concat (reverse (cons (sub s i n) acc))))
+      (t
+       (xal-as-indent-loop s (fx+ hit 1) n pad (cons pad (cons (sub s i (fx+ hit 1)) acc)))))))
+
+;; Wraps accumulated expression steps (stored innermost-first in `steps`) around continuation `body`.
+(def xal-as-wrap-steps ((steps (list vec)) (body str)) -> str
+  (if (null steps)
+    body
+    (let* ((st (car steps))
+           (tag (at st 0))
+           (next
+             (cond
+               ((eq tag 'let-val)
+                (cat "let " (xal-as-blank-unused (at st 1) body) " : " (at st 2) " := " (at st 3) "\n" body))
+               ((eq tag 'let-tuple)
+                (cat "let " (xal-as-tuple-pat (at st 1) body) " := " (at st 2) "\n" body))
+               ((eq tag 'opt-val)
+                (cat "match " (at st 2) " with\n"
+                     "| none => SRes.trap " (at st 3) "\n"
+                     "| some " (xal-as-blank-unused (at st 1) body) " =>\n"
+                     (xal-as-indent body "  ")))
+               ((eq tag 'opt-pair)
+                (cat "match " (at st 3) " with\n"
+                     "| none => SRes.trap " (at st 4) "\n"
+                     "| some (" (xal-as-blank-unused (at st 1) body) ", "
+                                (xal-as-blank-unused (at st 2) body) ") =>\n"
+                     (xal-as-indent body "  ")))
+               ((eq tag 'sres-sub)
+                (cat "match " (at st 3) " with\n"
+                     "| SRes.trap ms_t => SRes.trap ms_t\n"
+                     "| SRes.outOfFuel ms_o => SRes.outOfFuel ms_o\n"
+                     "| SRes.ok " (xal-as-blank-unused (at st 1) body) " "
+                                  (xal-as-tuple-pat (at st 2) body) " =>\n"
+                     (xal-as-indent body "  ")))
+               ((eq tag 'sres-call)
+                (cat "match " (at st 1) " with\n"
+                     "| SRes.trap " (at st 3) " => SRes.trap " (at st 4) "\n"
+                     "| SRes.outOfFuel " (at st 5) " => SRes.outOfFuel " (at st 6) "\n"
+                     "| SRes.ok " (xal-as-blank-unused (at st 2) body) " "
+                                  (xal-as-tuple-pat (at st 7) body) " =>\n"
+                     (xal-as-indent body "  ")))
+               (t body))))
+      (xal-as-wrap-steps (cdr steps) next))))
+
+;; Returns true when an expression has zero traps, zero MutState reads/writes, and zero calls (pure Lean term).
+(def xal-as-expr-pure-p ((x any)) -> bool
+  (cond
+    ((or (numberp x) (symbolp x)) t)
+    ((not (and (pairp x) (xal-proper-list-p x) (symbolp (car x)))) nil)
+    (t
+     (let ((op (car x)))
+       (cond
+         ((or (eq op 'len) (eq op 'sizeof) (eq op 'offsetof)) t)
+         ((or (eq op '+) (eq op '-) (eq op '*) (eq op 'umulh) (eq op 'mulh)
+              (eq op 'bit-and) (eq op 'bit-or) (eq op 'bit-xor) (eq op 'shl) (eq op 'shr) (eq op 'sar)
+              (eq op '=) (eq op '!=) (eq op '<) (eq op '<=) (eq op '>) (eq op '>=)
+              (eq op 'u<) (eq op 'u<=) (eq op 'u>) (eq op 'u>=)
+              (eq op 'ctz) (eq op 'clz) (eq op 'popcnt) (eq op 'popcnt-swar)
+              (eq op 'bswap64) (eq op 'neg) (eq op 'bit-not)
+              (eq op 'and) (eq op 'or) (eq op 'not) (eq op 'if))
+          (xal-list-all-p xal-as-expr-pure-p (cdr x)))
+         (t nil))))))
+
+;; Resolves the current Lean variable name for slice parameter `snm` (live snapshot if mutable, else ro param).
+(def xal-as-slice-cur-var ((snm str) (ectx vec) (est vec)) -> str
+  (let ((live (at est 4)))
+    (if (has live snm) (get live snm) (get (at ectx 8) snm))))
+
+;; Emits a signed 64-bit integer literal (fixnum or BigInt in -2^63..2^63-1) as `sWord <n>`.
+(def xal-as-emit-lit ((n any)) -> str
+  (if (< n 0)
+    (cat "(sWord (" (str n) "))")
+    (cat "(sWord " (str n) ")")))
+
+;; Emits a binary ALU, shift, or comparison expression over already-emitted Lean operand strings `a` and `b`.
+(def- xal-as-fmt-binop ((op sym) (a str) (b str)) -> str
+  (cond
+    ((eq op '+) (cat "(" a " + " b ")"))
+    ((eq op '-) (cat "(" a " - " b ")"))
+    ((eq op '*) (cat "(" a " * " b ")"))
+    ((eq op 'umulh) (cat "(sUmulh " a " " b ")"))
+    ((eq op 'mulh) (cat "(sMulh " a " " b ")"))
+    ((eq op 'bit-and) (cat "(" a " &&& " b ")"))
+    ((eq op 'bit-or) (cat "(" a " ||| " b ")"))
+    ((eq op 'bit-xor) (cat "(" a " ^^^ " b ")"))
+    ((eq op 'shl) (cat "(sShl " a " " b ")"))
+    ((eq op 'shr) (cat "(sShr " a " " b ")"))
+    ((eq op 'sar) (cat "(sSar " a " " b ")"))
+    ((eq op '=) (cat "(" a " == " b ")"))
+    ((eq op '!=) (cat "(" a " != " b ")"))
+    ((eq op '<) (cat "(BitVec.slt " a " " b ")"))
+    ((eq op '<=) (cat "(BitVec.sle " a " " b ")"))
+    ((eq op '>) (cat "(BitVec.slt " b " " a ")"))
+    ((eq op '>=) (cat "(BitVec.sle " b " " a ")"))
+    ((eq op 'u<) (cat "(BitVec.ult " a " " b ")"))
+    ((eq op 'u<=) (cat "(BitVec.ule " a " " b ")"))
+    ((eq op 'u>) (cat "(BitVec.ult " b " " a ")"))
+    ((eq op 'u>=) (cat "(BitVec.ule " b " " a ")"))
+    (t (cat "(" a " + " b ")"))))
+
+;; Emits a unary ALU expression over already-emitted Lean operand string `a`.
+(def- xal-as-fmt-unop ((op sym) (a str)) -> str
+  (cond
+    ((eq op 'ctz) (cat "(sCtz " a ")"))
+    ((eq op 'clz) (cat "(sClz " a ")"))
+    ((eq op 'popcnt) (cat "(sPopcnt " a ")"))
+    ((eq op 'popcnt-swar) (cat "(sPopcntSwar " a ")"))
+    ((eq op 'bswap64) (cat "(sBswap64 " a ")"))
+    ((eq op 'neg) (cat "(-" a ")"))
+    ((eq op 'bit-not) (cat "(~~~" a ")"))
+    (t a)))
+
+;; Emits a pure short-circuit `and` / `or` list directly as Lean `&&` / `||`.
+(def- xal-as-emit-pure-logic ((op sym) (xs (list any)) (ectx vec) (est vec)) -> str
+  (let* ((sep (if (eq op 'and) " && " " || "))
+         (parts (xal-as-emit-pure-list xs ectx est nil)))
+    (if (null (cdr parts)) (car parts) (cat "(" (xal-join parts sep) ")"))))
+
+;; Emits a list of guaranteed-pure expressions into Lean strings.
+(def- xal-as-emit-pure-list ((xs (list any)) (ectx vec) (est vec) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (let ((r (xal-as-emit-expr (car xs) ectx est nil)))
+      (xal-as-emit-pure-list (cdr xs) ectx est (cons (at r 0) acc)))))
+
+;; Emits an effectful or trapping `and`/`or` chain as an `SRes Bool MutState` expression preserving LHS mutations.
+(def- xal-as-emit-logic-sres ((op sym) (xs (list any)) (ectx vec) (est vec)) -> (pair str vec)
+  (let* ((r (xal-as-emit-expr (car xs) ectx est nil))
+         (v (at r 0))
+         (e1 (at r 1))
+         (st1 (at r 2))
+         (ms1 (xal-as-pack-ms (at ectx 5) (at e1 4))))
+    (if (null (cdr xs))
+      (cons (xal-as-wrap-steps st1 (cat "SRes.ok " v " " ms1)) e1)
+      (let* ((rest-r (xal-as-emit-logic-sres op (cdr xs) ectx e1))
+             (rest-s (car rest-r))
+             (e2 (cdr rest-r))
+             (branch (if (eq op 'and)
+                       (cat "if !(" v ") then\n  SRes.ok false " ms1 "\nelse\n" (xal-as-indent rest-s "  "))
+                       (cat "if " v " then\n  SRes.ok true " ms1 "\nelse\n" (xal-as-indent rest-s "  ")))))
+        (cons (xal-as-wrap-steps st1 branch) e2)))))
+
+;; Emits an effectful or trapping expression-position `(if c a b)` as `SRes Word MutState`.
+(def- xal-as-emit-if-expr-sres ((c any) (a any) (b any) (ectx vec) (est vec)) -> (pair str vec)
+  (let* ((rc (xal-as-emit-expr c ectx est nil))
+         (cv (at rc 0))
+         (e1 (at rc 1))
+         (stc (at rc 2))
+         (ra (xal-as-emit-expr a ectx e1 nil))
+         (ea (at ra 1))
+         (sa (xal-as-wrap-steps (at ra 2) (cat "SRes.ok " (at ra 0) " " (xal-as-pack-ms (at ectx 5) (at ea 4)))))
+         (e1b (vec (at ea 0) (at ea 1) (at e1 2) (at e1 3) (at e1 4) (at ea 5) (at ea 6)))
+         (rb (xal-as-emit-expr b ectx e1b nil))
+         (eb (at rb 1))
+         (sb (xal-as-wrap-steps (at rb 2) (cat "SRes.ok " (at rb 0) " " (xal-as-pack-ms (at ectx 5) (at eb 4)))))
+         (body (cat "if " cv " then\n" (xal-as-indent sa "  ") "\nelse\n" (xal-as-indent sb "  "))))
+    (cons (xal-as-wrap-steps stc body) eb)))
+
+;; Emits a `call-leaf` argument list left-to-right, evaluating scalar args and resolving live slice snapshots.
+(def- xal-as-emit-call-args ((args (list any)) (cparams (list vec)) (ectx vec) (est vec)
+                             (steps (list vec)) (a-strs (list str)) (sl-map (map str str))) -> vec
+  (if (null args)
+    (vec (reverse a-strs) sl-map est steps)
+    (let* ((a (car args))
+           (cp (car cparams))
+           (pnm (at cp 0))
+           (pk (at cp 1)))
+      (if (eq pk 'i64)
+        (let ((r (xal-as-emit-expr a ectx est steps)))
+          (xal-as-emit-call-args (cdr args) (cdr cparams) ectx (at r 1) (at r 2)
+            (cons (at r 0) a-strs) sl-map))
+        (let* ((snm (symbol-to-string a))
+               (svar (xal-as-slice-cur-var snm ectx est)))
+          (xal-as-emit-call-args (cdr args) (cdr cparams) ectx est steps
+            (cons svar a-strs) (put sl-map pnm snm)))))))
+
+;; Maps callee MutState slots to caller slot keys `(caller-key . 'slice|'io)` for exact 3-way writeback.
+(def- xal-as-map-callee-slots ((cms (list (pair str sym))) (sl-map (map str str))
+                               (acc (list (pair str sym)))) -> (list (pair str sym))
+  (if (null cms)
+    (reverse acc)
+    (let* ((sl (car cms))
+           (k (car sl))
+           (kind (cdr sl))
+           (ck (if (eq kind 'io) "io" (get sl-map k))))
+      (xal-as-map-callee-slots (cdr cms) sl-map (cons (cons ck kind) acc)))))
+
+;; Emits `(call-leaf callee arg...)` with exact `mut->ro` snapshot passing and 3-way `ok`/`trap`/`outOfFuel` writeback.
+(def- xal-as-emit-call-leaf ((x (list any)) (ectx vec) (est vec) (steps (list vec))) -> vec
+  (let* ((cnm (symbol-to-string (nth 1 x)))
+         (cal (get (at ectx 2) cnm))
+         (cparams (at cal 1))
+         (cio (at cal 4))
+         (cms (at cal 6))
+         (ar (xal-as-emit-call-args (cdr (cdr x)) cparams ectx est steps nil (map)))
+         (a-strs (at ar 0))
+         (sl-map (at ar 1))
+         (e1 (at ar 2))
+         (st1 (at ar 3))
+         (live-before (at e1 4))
+         (full-args (if cio
+                      (xal-append-fast a-strs (list "oracle" (get live-before "io")))
+                      a-strs))
+         (cal-ref (cat (at ectx 9) "." (xal-as-fn-ident cnm)))
+         (call-expr (if (null full-args)
+                      cal-ref
+                      (cat cal-ref " " (xal-join full-args " "))))
+         (mapped (xal-as-map-callee-slots cms sl-map nil))
+         (rv (xal-as-fresh-var "rv" e1))
+         (tr (xal-as-fresh-slots mapped live-before (cdr rv) nil))
+         (of (xal-as-fresh-slots mapped live-before (at tr 2) nil))
+         (ok (xal-as-fresh-slots mapped live-before (at of 2) nil))
+         (tpat (if (null (at tr 0)) "_" (xal-as-tuple-val (at tr 0))))
+         (tms (xal-as-pack-ms (at ectx 5) (at tr 1)))
+         (opat (if (null (at of 0)) "_" (xal-as-tuple-val (at of 0))))
+         (oms (xal-as-pack-ms (at ectx 5) (at of 1)))
+         (e2 (xal-as-replace-live (at ok 2) (at ok 1)))
+         (step (vec 'sres-call call-expr (car rv) tpat tms opat oms (at ok 0))))
+    (vec (car rv) e2 (cons step st1))))
+
+;; Emits a single-value ISA expression (`a64-mrs`, `x64-in8/16/32`, `x64-rdmsr`, `x64-rdtsc`) stepping `IoEnv`.
+(def- xal-as-emit-isa-expr ((x (list any)) (op sym) (ectx vec) (est vec) (steps (list vec))) -> vec
+  (let* ((r-op (cond
+                 ((eq op 'a64-mrs)
+                  (let* ((si (xal-as-sysreg-info (symbol-to-string (nth 1 x))))
+                         (sr (if (null si) "" (car si))))
+                    (vec (cat "(IoOp.a64Mrs \"" sr "\")") est steps)))
+                 ((eq op 'x64-rdtsc) (vec "IoOp.x64Rdtsc" est steps))
+                 (t
+                  (let* ((ra (xal-as-emit-expr (nth 1 x) ectx est steps))
+                         (av (at ra 0))
+                         (ops (cond
+                                ((eq op 'x64-in8) (cat "(IoOp.x64In 1 " av ")"))
+                                ((eq op 'x64-in16) (cat "(IoOp.x64In 2 " av ")"))
+                                ((eq op 'x64-in32) (cat "(IoOp.x64In 4 " av ")"))
+                                (t (cat "(IoOp.x64Rdmsr " av ")")))))
+                    (vec ops (at ra 1) (at ra 2))))))
+         (e1 (at r-op 1))
+         (st1 (at r-op 2))
+         (io-cur (get (at e1 4) "io"))
+         (rv (xal-as-fresh-var "isa" e1))
+         (nio (xal-as-fresh-var "io" (cdr rv)))
+         (e2 (xal-as-set-live (cdr nio) "io" (car nio)))
+         (rhs (cat "sIsaWord oracle " (at r-op 0) " " io-cur))
+         (step (vec 'let-tuple (list (car rv) (car nio)) rhs)))
+    (vec (car rv) e2 (cons step st1))))
+
+;; Emits RAM/struct/MMIO/atomic load or RMW expressions, threading MutState left-to-right.
+(def- xal-as-emit-mem-expr ((x (list any)) (op sym) (ectx vec) (est vec) (steps (list vec))) -> vec
+  (cond
+    ((eq op 'len)
+     (vec (cat (xal-as-slice-cur-var (symbol-to-string (nth 1 x)) ectx est) ".len") est steps))
+    ((or (eq op 'at) (eq op 'at-unchecked) (eq op 'load-u16) (eq op 'load-u32) (eq op 'load-u64))
+     (let* ((w (cond ((or (eq op 'at) (eq op 'at-unchecked)) 1) ((eq op 'load-u16) 2) ((eq op 'load-u32) 4) (t 8)))
+            (snm (symbol-to-string (nth 1 x)))
+            (ri (xal-as-emit-expr (nth 2 x) ectx est steps))
+            (e1 (at ri 1))
+            (svar (xal-as-slice-cur-var snm ectx e1))
+            (rv (xal-as-fresh-var "ld" e1))
+            (ms (xal-as-pack-ms (at ectx 5) (at e1 4)))
+            (step (vec 'opt-val (car rv) (cat "Slice.load " (str w) " " svar " " (at ri 0)) ms)))
+       (vec (car rv) (cdr rv) (cons step (at ri 2)))))
+    ((eq op 'field-get)
+     (let* ((srec (get (at ectx 1) (symbol-to-string (nth 1 x))))
+            (frec (get (at srec 5) (symbol-to-string (nth 2 x))))
+            (snm (symbol-to-string (nth 3 x)))
+            (ri (xal-as-emit-expr (nth 4 x) ectx est steps))
+            (e1 (at ri 1))
+            (svar (xal-as-slice-cur-var snm ectx e1))
+            (rv (xal-as-fresh-var "fld" e1))
+            (ms (xal-as-pack-ms (at ectx 5) (at e1 4)))
+            (expr (cat "Slice.fieldLoad " (str (at frec 1)) " " (str (at frec 2)) " " svar " " (at ri 0)))
+            (step (vec 'opt-val (car rv) expr ms)))
+       (vec (car rv) (cdr rv) (cons step (at ri 2)))))
+    ((or (eq op 'mmio-load-u8) (eq op 'mmio-load-u16) (eq op 'mmio-load-u32) (eq op 'mmio-load-u64))
+     (let* ((w (cond ((eq op 'mmio-load-u8) 1) ((eq op 'mmio-load-u16) 2) ((eq op 'mmio-load-u32) 4) (t 8)))
+            (snm (symbol-to-string (nth 1 x)))
+            (ri (xal-as-emit-expr (nth 2 x) ectx est steps))
+            (e1 (at ri 1))
+            (svar (xal-as-slice-cur-var snm ectx e1))
+            (ms (xal-as-pack-ms (at ectx 5) (at e1 4)))
+            (rv (xal-as-fresh-var "mv" e1)))
+       (if (equal (at ectx 3) "trace")
+         (let* ((nio (xal-as-fresh-var "io" (cdr rv)))
+                (io-cur (get (at e1 4) "io"))
+                (expr (cat "Slice.mmioLoad " (str w) " oracle " svar " " (at ri 0) " " io-cur))
+                (e2 (xal-as-set-live (cdr nio) "io" (car nio)))
+                (step (vec 'opt-pair (car rv) (car nio) expr ms)))
+           (vec (car rv) e2 (cons step (at ri 2))))
+         (let ((step (vec 'opt-val (car rv) (cat "Slice.mmioLoadRam " (str w) " " svar " " (at ri 0)) ms)))
+           (vec (car rv) (cdr rv) (cons step (at ri 2)))))))
+    ((eq op 'atomic-load-acq-u64)
+     (let* ((snm (symbol-to-string (nth 1 x)))
+            (ri (xal-as-emit-expr (nth 2 x) ectx est steps))
+            (e1 (at ri 1))
+            (svar (xal-as-slice-cur-var snm ectx e1))
+            (rv (xal-as-fresh-var "al" e1))
+            (ms (xal-as-pack-ms (at ectx 5) (at e1 4)))
+            (step (vec 'opt-val (car rv) (cat "Slice.atomicLoadAcq " svar " " (at ri 0)) ms)))
+       (vec (car rv) (cdr rv) (cons step (at ri 2)))))
+    ((eq op 'atomic-xadd-u64!)
+     (let* ((snm (symbol-to-string (nth 1 x)))
+            (ri (xal-as-emit-expr (nth 2 x) ectx est steps))
+            (rd (xal-as-emit-expr (nth 3 x) ectx (at ri 1) (at ri 2)))
+            (e1 (at rd 1))
+            (svar (xal-as-slice-cur-var snm ectx e1))
+            (ms (xal-as-pack-ms (at ectx 5) (at e1 4)))
+            (rv (xal-as-fresh-var "ax" e1))
+            (ns (xal-as-fresh-var (xal-as-var-base snm) (cdr rv)))
+            (e2 (xal-as-set-live (cdr ns) snm (car ns)))
+            (step (vec 'opt-pair (car rv) (car ns) (cat "Slice.atomicXadd " svar " " (at ri 0) " " (at rd 0)) ms)))
+       (vec (car rv) e2 (cons step (at rd 2)))))
+    (t
+     (let* ((snm (symbol-to-string (nth 1 x)))
+            (ri (xal-as-emit-expr (nth 2 x) ectx est steps))
+            (re (xal-as-emit-expr (nth 3 x) ectx (at ri 1) (at ri 2)))
+            (rd (xal-as-emit-expr (nth 4 x) ectx (at re 1) (at re 2)))
+            (e1 (at rd 1))
+            (svar (xal-as-slice-cur-var snm ectx e1))
+            (ms (xal-as-pack-ms (at ectx 5) (at e1 4)))
+            (rv (xal-as-fresh-var "ac" e1))
+            (ns (xal-as-fresh-var (xal-as-var-base snm) (cdr rv)))
+            (e2 (xal-as-set-live (cdr ns) snm (car ns)))
+            (expr (cat "Slice.atomicCas " svar " " (at ri 0) " " (at re 0) " " (at rd 0)))
+            (step (vec 'opt-pair (car rv) (car ns) expr ms)))
+       (vec (car rv) e2 (cons step (at rd 2)))))))
+
+;; Emits any Typed Alien-S expression left-to-right, returning `(vec val-str est' steps-rev)`.
+(def xal-as-emit-expr ((x any) (ectx vec) (est vec) (steps (list vec))) -> vec
+  (cond
+    ((numberp x) (vec (xal-as-emit-lit x) est steps))
+    ((symbolp x)
+     (let ((lid (get (at est 2) (symbol-to-string x))))
+       (vec (get (at est 3) lid) est steps)))
+    (t
+     (let ((op (car x)))
+       (cond
+         ((or (eq op 'and) (eq op 'or))
+          (if (xal-as-expr-pure-p x)
+            (vec (xal-as-emit-pure-logic op (cdr x) ectx est) est steps)
+            (let* ((sr (xal-as-emit-logic-sres op (cdr x) ectx est))
+                   (rv (xal-as-fresh-var "b" (cdr sr)))
+                   (fs (xal-as-fresh-slots (at ectx 5) (at (cdr rv) 4) (cdr rv) nil))
+                   (e2 (xal-as-replace-live (at fs 2) (at fs 1)))
+                   (step (vec 'sres-sub (car rv) (at fs 0) (cat "(" (car sr) ")"))))
+              (vec (car rv) e2 (cons step steps)))))
+         ((eq op 'not)
+          (let ((r (xal-as-emit-expr (nth 1 x) ectx est steps)))
+            (vec (cat "(!(" (at r 0) "))") (at r 1) (at r 2))))
+         ((eq op 'if)
+          (if (xal-as-expr-pure-p x)
+            (let ((rc (xal-as-emit-expr (nth 1 x) ectx est nil))
+                  (ra (xal-as-emit-expr (nth 2 x) ectx est nil))
+                  (rb (xal-as-emit-expr (nth 3 x) ectx est nil)))
+              (vec (cat "(if " (at rc 0) " then " (at ra 0) " else " (at rb 0) ")") est steps))
+            (let* ((sr (xal-as-emit-if-expr-sres (nth 1 x) (nth 2 x) (nth 3 x) ectx est))
+                   (rv (xal-as-fresh-var "iv" (cdr sr)))
+                   (fs (xal-as-fresh-slots (at ectx 5) (at (cdr rv) 4) (cdr rv) nil))
+                   (e2 (xal-as-replace-live (at fs 2) (at fs 1)))
+                   (step (vec 'sres-sub (car rv) (at fs 0) (cat "(" (car sr) ")"))))
+              (vec (car rv) e2 (cons step steps)))))
+         ((or (eq op '+) (eq op '-) (eq op '*) (eq op 'umulh) (eq op 'mulh)
+              (eq op 'bit-and) (eq op 'bit-or) (eq op 'bit-xor) (eq op 'shl) (eq op 'shr) (eq op 'sar)
+              (eq op '=) (eq op '!=) (eq op '<) (eq op '<=) (eq op '>) (eq op '>=)
+              (eq op 'u<) (eq op 'u<=) (eq op 'u>) (eq op 'u>=))
+          (let* ((r1 (xal-as-emit-expr (nth 1 x) ectx est steps))
+                 (r2 (xal-as-emit-expr (nth 2 x) ectx (at r1 1) (at r1 2))))
+            (vec (xal-as-fmt-binop op (at r1 0) (at r2 0)) (at r2 1) (at r2 2))))
+         ((or (eq op 'ctz) (eq op 'clz) (eq op 'popcnt) (eq op 'popcnt-swar)
+              (eq op 'bswap64) (eq op 'neg) (eq op 'bit-not))
+          (let ((r1 (xal-as-emit-expr (nth 1 x) ectx est steps)))
+            (vec (xal-as-fmt-unop op (at r1 0)) (at r1 1) (at r1 2))))
+         ((eq op 'sizeof)
+          (vec (xal-as-emit-lit (at (get (at ectx 1) (symbol-to-string (nth 1 x))) 1)) est steps))
+         ((eq op 'offsetof)
+          (let* ((srec (get (at ectx 1) (symbol-to-string (nth 1 x))))
+                 (frec (get (at srec 5) (symbol-to-string (nth 2 x)))))
+            (vec (xal-as-emit-lit (at frec 1)) est steps)))
+         ((eq op 'call-leaf) (xal-as-emit-call-leaf x ectx est steps))
+         ((not (null (xal-as-isa-info op))) (xal-as-emit-isa-expr x op ectx est steps))
+         (t (xal-as-emit-mem-expr x op ectx est steps)))))))

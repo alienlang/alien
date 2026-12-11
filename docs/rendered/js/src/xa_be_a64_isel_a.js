@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 132 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 133 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3125,6 +3125,17 @@ function xaBeA64ArgsAllGprP(args, valtbl) {
   }
 }
 
+/** Stage already-materialized AAPCS64 argument registers `x0..x(argc-1)` into GC staging slots for the `call.clo` slow path. */
+// local
+function xaBeA64StageArgvRegsLoop(j, argc, fr, st) {
+  if ((j >= argc)) {
+    return st;
+  } else {
+    const off = xaBeA64GcSlotOff(al_wrap((xaBeA64FrStageStart(fr) + al_wrap((al_wrap((argc - 1n)) - j)))));
+    return xaBeA64StageArgvRegsLoop(al_wrap((j + 1n)), argc, fr, xaBeA64EmitStoreOff(sym("x"), j, 29n, off, 17n, st));
+  }
+}
+
 /**
  * Lower `call.clo` / `h.mv.call`: inline tag-4 + arity check with direct `blr` for <=8 GPR args,
  * falling back to GC-staged argv + `rt_call_clo` for variadic, mismatched, or multi-value calls.
@@ -3139,33 +3150,32 @@ function xaBeA64EmitCallCloEx(dsts, args, locMap, vmap, fr, valtbl, dataMap, use
     const ldoneR = xaBeA64NewLbl(".Lccdn_", tail(lslowR));
     const ldone = head(ldoneR);
     const st0 = tail(ldoneR);
-    const st1a = (() => {
-      const __th_1 = st0;
-      const __th_2 = xaBeA64LoadOpGpr(opClo, 16n, locMap, vmap, fr, null, dataMap, __th_1);
-      const __th_3 = xaBeA64Emit([sym("and-bm"), 17n, 16n, 0n, 2n], __th_2);
-      const __th_4 = xaBeA64Emit([sym("cmp-i"), 17n, 4n], __th_3);
-      const __th_5 = xaBeA64Emit([sym("bcond"), "ne", lslow], __th_4);
-      return xaBeA64Emit([sym("ldur-x"), 17n, 16n, 12n], __th_5);
-    })();
-    const st1 = (
-      (argc === 0n)
-        ? xaBeA64Emit([sym("cbnz"), 17n, lslow], st1a)
-        : (() => {
-          const __th_1 = st1a;
-          const __th_2 = xaBeA64Emit([sym("cmp-i"), 17n, argc], __th_1);
-          return xaBeA64Emit([sym("bcond"), "ne", lslow], __th_2);
-        })()
-    );
     const cloPair = (
       al_eq(xaAirVOpTag(opClo), sym("var"))
         ? [cons("x9", xaBeA64RaLoc(locMap, xaAirRaVmapGet(vmap, xaAirVOpArg1(opClo))))]
         : null
     );
-    const st2 = xaBeA64EmitFixedArgsSetup(cargs, cloPair, valtbl, locMap, vmap, fr, dataMap, st1);
-    const st3 = (
+    const st1 = xaBeA64EmitFixedArgsSetup(cargs, cloPair, valtbl, locMap, vmap, fr, dataMap, st0);
+    const st2 = (
       al_eq(xaAirVOpTag(opClo), sym("var"))
-        ? st2
-        : xaBeA64LoadOpGpr(opClo, 9n, locMap, vmap, fr, null, dataMap, st2)
+        ? st1
+        : xaBeA64LoadOpGpr(opClo, 9n, locMap, vmap, fr, null, dataMap, st1)
+    );
+    const st3a = (() => {
+      const __th_1 = st2;
+      const __th_2 = xaBeA64Emit([sym("and-bm"), 17n, 9n, 0n, 2n], __th_1);
+      const __th_3 = xaBeA64Emit([sym("cmp-i"), 17n, 4n], __th_2);
+      const __th_4 = xaBeA64Emit([sym("bcond"), "ne", lslow], __th_3);
+      return xaBeA64Emit([sym("ldur-x"), 17n, 9n, 12n], __th_4);
+    })();
+    const st3 = (
+      (argc === 0n)
+        ? xaBeA64Emit([sym("cbnz"), 17n, lslow], st3a)
+        : (() => {
+          const __th_1 = st3a;
+          const __th_2 = xaBeA64Emit([sym("cmp-i"), 17n, argc], __th_1);
+          return xaBeA64Emit([sym("bcond"), "ne", lslow], __th_2);
+        })()
     );
     const st4 = (() => {
       const __th_1 = st3;
@@ -3173,10 +3183,10 @@ function xaBeA64EmitCallCloEx(dsts, args, locMap, vmap, fr, valtbl, dataMap, use
       const __th_3 = xaBeA64Emit([sym("blr"), 16n], __th_2);
       return xaBeA64Emit([sym("lbl"), ldone], __th_3);
     })();
-    const st5a = xaBeA64StageArgvLoop(cargs, 0n, argc, fr, locMap, vmap, dataMap, [cons([sym("lbl"), lslow], nth(1n, st4)), nth(0n, st4), nth(2n, st4)]);
+    const st5a = xaBeA64StageArgvRegsLoop(0n, argc, fr, [cons([sym("lbl"), lslow], nth(1n, st4)), nth(0n, st4), nth(2n, st4)]);
     const st5b = (() => {
       const __th_1 = st5a;
-      const __th_2 = xaBeA64LoadOpGpr(opClo, 0n, locMap, vmap, fr, null, dataMap, __th_1);
+      const __th_2 = xaBeA64Emit([sym("mov-rr"), 0n, 9n], __th_1);
       const __th_3 = xaBeA64EmitImm64(1n, argc, __th_2);
       const __th_4 = xaBeA64EmitArgvPtr(2n, argc, fr, __th_3);
       const __th_5 = xaBeA64Emit([sym("bl"), "rt_call_clo"], __th_4);

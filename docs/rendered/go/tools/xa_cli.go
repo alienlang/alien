@@ -396,6 +396,7 @@ func xacCompilerModules() XacStrlist {
 		"xa_comp_mod_m4b.aln",
 		"xa_comp_mod_m4b_b.aln",
 		"xa_comp_mod_obj.aln",
+		"xa_comp_mod_freestanding.aln",
 		"xa_comp_modscope.aln",
 		"xa_comp_word.aln",
 		"xa_comp_aead_x64.aln",
@@ -456,6 +457,10 @@ func xacFlagForKey(opts XacOpts, k string) string {
 		return "--link-lib"
 	} else if alEqual(k, "link-dirs-rev") {
 		return "--link-dir"
+	} else if alEqual(k, "quoted-defs-rev") {
+		return "--quoted-def"
+	} else if alEqual(k, "sources-rev") {
+		return "--source"
 	} else if alEqual(k, "a64-lse") {
 		if alEqual(alGet(opts, "a64-lse"), "off") {
 			return "--no-a64-lse"
@@ -595,6 +600,8 @@ func xacCheckOnlyConflictErr(opts XacOpts) any {
 func xacDispatchSt(opts XacOpts, selfDir string, t0 int64, fileSt any) int64 {
 	if alTruthy(alGet(opts, "help")) {
 		return xacPrintHelp()
+	} else if (alTruthy(xacFreestandingTargetP(opts)) && (!(alTruthy(alGet(opts, "lean"))))) {
+		return xacDispatchFreestanding(opts, selfDir, t0)
 	} else if (alTruthy(alGet(opts, "native")) &&
 		(alGet(opts, "verify") == nil) &&
 		(alGet(opts, "verify-native") == nil)) {
@@ -635,7 +642,9 @@ func xacDispatch(opts XacOpts, selfDir string, t0 int64) int64 {
 // local
 // !caps: (!io !fs !net !exec !try)
 func xacDispatchBuildSt(opts XacOpts, selfDir string, t0 int64, fileSt any) int64 {
-	if alTruthy(alGet(opts, "reader-self-test")) {
+	if (alTruthy(xacFreestandingTargetP(opts)) && (!(alTruthy(alGet(opts, "lean"))))) {
+		return xacDispatchFreestanding(opts, selfDir, t0)
+	} else if alTruthy(alGet(opts, "reader-self-test")) {
 		return xacReaderSelfTest()
 	} else if (alTruthy(alGet(opts, "native")) &&
 		(alGet(opts, "verify") == nil) &&
@@ -1493,6 +1502,7 @@ func xacApplyLseEnv(opts XacOpts) XacOpts {
 		(!(alTruthy(alGet(opts, "check-only")))) &&
 		(!(alTruthy(alGet(opts, "assemble")))) &&
 		(!(alTruthy(alGet(opts, "help")))) &&
+		(!alTruthy(xacFreestandingTargetP(opts))) &&
 		alTruthy(xacAnyA64TargetP(opts))) {
 		lseEnv := xacGetenv("ALIEN_A64_LSE")
 		if alEqual(lseEnv, "1") {
@@ -1538,6 +1548,14 @@ func xaCliMain() int64 {
 				preErr := func() any {
 					if alTruthy(alGet(opts0, "help")) {
 						return nil
+					} else if (alTruthy(alGet(opts0, "lean")) && alTruthy(alGet(opts0, "alien-s"))) {
+						return xacLeanAlienSPreErr(opts0)
+					} else if (alTruthy(xacFreestandingTargetP(opts0)) && alTruthy(alGet(opts0, "lean"))) {
+						return alCons("lean", alCat("--lean on freestanding target ", alGet(opts0, "target"), " requires --alien-s"))
+					} else if alTruthy(xacFreestandingTargetP(opts0)) {
+						return xacFsPreErr(opts0)
+					} else if (!(xacHostedFsFlagErr(opts0) == nil)) {
+						return xacHostedFsFlagErr(opts0)
 					} else if (alTruthy(alGet(opts0, "strict-types")) && alTruthy(alGet(opts0, "no-typecheck"))) {
 						return alCons("cli", "--strict-types cannot be combined with --no-typecheck")
 					} else if alTruthy(sourceOutputErr) {

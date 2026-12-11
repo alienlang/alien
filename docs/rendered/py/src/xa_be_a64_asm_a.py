@@ -1390,9 +1390,10 @@ def xa_be_a64_peep_movn_ext(imm, hw):
     else:
         return cons(sym("sext"), 31)
 
-# Resolve a read GPR operand through `copy-m`, substituting an active canonical source `0..28` without extending scratch lifetimes.
+# Resolve a read GPR operand through `copy-m`, substituting an active canonical source `0..28` without extending scratch
+# lifetimes or rewriting the closure-environment register `x9` away from its inline `call.clo` tag/arity guard.
 def xa_be_a64_peep_cp_reg(r, copy_m):
-    if ((copy_m is None) or (not (r < 31)) or al_num_eq(r, 29)):
+    if ((copy_m is None) or (not (r < 31)) or al_num_eq(r, 29) or al_num_eq(r, 9)):
         return r
     else:
         s = xa_be_a64_peep_al_get(r, copy_m)

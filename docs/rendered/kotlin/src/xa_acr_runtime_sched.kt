@@ -1942,7 +1942,7 @@ private fun xaAcrRtSchedReap(): Any? {
                             listOf("and", listOf("!=", "saved_ns", 0L), listOf("!=", "saved_ns", "cns")),
                             listOf(
                                 "progn",
-                                listOf("sys-void", "munmap", "saved_ns", "bnsz"),
+                                listOf("call-void", "rt_acr_nur_free", "saved_ns", "bnsz"),
                                 listOf("set!", "saved_ns", 0L)
                             )
                         ),
@@ -3287,7 +3287,7 @@ private fun xaAcrRtSchedWorkerIdle(): Any? {
                                     listOf("call-void", "rt_acr_slab_reclaim_idle", "w", "wseq_s", "min_dl"),
                                     listOf(
                                         "let",
-                                        listOf(listOf("td", "i64", listOf("call", "rt_acr_msg_trim_due"))),
+                                        listOf(listOf("td", "i64", listOf("call", "rt_acr_all_trim_due"))),
                                         listOf(
                                             "if",
                                             listOf(
@@ -3296,19 +3296,6 @@ private fun xaAcrRtSchedWorkerIdle(): Any? {
                                                 listOf("or", listOf("==", "min_dl", 0L), listOf("<", "td", "min_dl"))
                                             ),
                                             listOf("set!", "min_dl", "td")
-                                        )
-                                    ),
-                                    listOf(
-                                        "let",
-                                        listOf(listOf("tdo", "i64", listOf("call", "rt_acr_old_trim_due"))),
-                                        listOf(
-                                            "if",
-                                            listOf(
-                                                "and",
-                                                listOf(">", "tdo", 0L),
-                                                listOf("or", listOf("==", "min_dl", 0L), listOf("<", "tdo", "min_dl"))
-                                            ),
-                                            listOf("set!", "min_dl", "tdo")
                                         )
                                     )
                                 )
@@ -5477,6 +5464,7 @@ private fun xaAcrRtSchedStartup(): Any? {
                         0L,
                         listOf("+", "old_cap", 1L)
                     ),
+                    listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_nur_pool_cap")), 0L, 0L),
                     listOf(
                         "store-rel",
                         "i64",
@@ -6197,11 +6185,11 @@ private fun xaAcrRtSchedActorExit(): Any? {
                                         "if",
                                         listOf("and", listOf("!=", "ns", 0L), listOf(">", "nsz", 0L)),
                                         listOf(
-                                            "progn",
-                                            listOf("sys-void", "munmap", "ns", "nsz"),
+                                            "if",
+                                            listOf("!=", "slab1", 0L),
                                             listOf(
-                                                "if",
-                                                listOf("!=", "slab1", 0L),
+                                                "progn",
+                                                listOf("call-void", "rt_acr_nur_free", "ns", "nsz"),
                                                 listOf(
                                                     "xadd",
                                                     "i64",
@@ -6209,7 +6197,8 @@ private fun xaAcrRtSchedActorExit(): Any? {
                                                     0L,
                                                     listOf("-", 0L, "nsz")
                                                 )
-                                            )
+                                            ),
+                                            listOf("sys-void", "munmap", "ns", "nsz")
                                         )
                                     )
                                 )

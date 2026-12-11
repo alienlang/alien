@@ -18,9 +18,19 @@
 (def xav-make-rt-tables-image () -> list
   (append (xav-make-rt-tables) (list (map) nil t)))
 
-;; Return true when `rt-tbls` carries the linked-image byte-grounded CPU feature evidence flag (slot 7).
+;; Return true when `rt-tbls` carries the linked-image byte-grounded CPU feature evidence flag (slot 7 strictly `t`).
 (def xav-rt-image-fpx-p ((rt-tbls any)) -> bool
-  (not (null (xav-rt-tbl rt-tbls 7 nil))))
+  (eq (xav-rt-tbl rt-tbls 7 nil) t))
+
+;; Return true when `rt-tbls` carries the `--allow-priv-isa` marker symbol for narrow Typed Alien-S `l.isa` MIR ops.
+(def xav-rt-allow-priv-isa-p ((rt-tbls any)) -> bool
+  (if (pairp rt-tbls)
+    (xav-list-fold (lambda ((acc bool) x) -> bool (or acc (eq x 'allow-priv-isa))) nil rt-tbls)
+    nil))
+
+;; Return `rt-tbls` marked to permit the narrow Typed Alien-S `l.isa` MIR matrix under `--strict-unpriv`.
+(def xav-rt-with-allow-priv-isa ((rt-tbls list)) -> list
+  (append rt-tbls (list 'allow-priv-isa)))
 
 ;; Build the `xjtbl_* -> exact .data slot span` map from a function's 6th-element jump-table slot manifests.
 (def xav-amir-build-jspan-map (jtbls (acc xai-str-int-map)) -> xai-str-int-map

@@ -1022,9 +1022,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Box class of slot operand `op` (`ctx` = `(vt blocks inc1 dk)`): 'fresh for an `h.f64.box` result or an `f64`
-/// runtime result that H-to-L boxes (`rt_b_f64*`, `rt_b_f32_vec*`), 'const for an `f64` datum, 'f64 for any other
-/// proven `f64` (a parameter or field passed through, whose box already exists), or nil.
+/// Box class of slot operand `op` (`ctx` = `(vt blocks inc1 dk use-cnt)`): 'fresh for a single-use `h.f64.box` result
+/// or an `f64` runtime result that H-to-L boxes (`rt_b_f64*`, `rt_b_f32_vec*`), 'const for a single-use `f64` datum,
+/// 'f64 for any other proven `f64` (a shared box or datum, parameter, or field whose box already exists), or nil.
 [[nodiscard]] AlVal xa_air_ipa_f64_class(auto op, auto ctx) {
   const auto r = xa_air_ipa_resolve(
     op,
@@ -1054,9 +1054,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
         return nullptr;
       } else if (al_equal(opstr, "h.f64.box") ||
         (al_equal(opstr, "call.rt") && al_truthy(xa_air_sroa_bx_raw_def_p(opstr, args, true)))) {
-        return al_sym("fresh");
+        return xa_air_ipa_fresh_cls(op, ctx);
       } else if (al_equal(opstr, "h.const")) {
-        return al_sym("const");
+        if (al_eq(xa_air_ipa_fresh_cls(op, ctx), al_sym("fresh"))) {
+          return al_sym("const");
+        } else {
+          return al_sym("f64");
+        }
       } else {
         return al_sym("f64");
       }
@@ -1524,7 +1528,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
         vt,
         blocks,
         xa_air_ipa_inc1(al_map_keys(inc), inc, xa_air_blk_name(al_at_c<0>(blocks)), AlMap{}),
-        dk
+        dk,
+        use_cnt
       );
       const auto sp = al_if(al_is_null(al_nth(int64_t{0}, sf)), [&]() { return nullptr; }, [&]() { return xa_air_ipa_sites_spec(al_nth(int64_t{0}, sf), n, fn, use_cnt, ctx); });
       return al_list(al_nth(int64_t{0}, sf), al_nth(int64_t{1}, sf), joins, sp, ctx, use_cnt);
