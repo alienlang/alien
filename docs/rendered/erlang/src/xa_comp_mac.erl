@@ -4482,7 +4482,7 @@ xa_typ_builtin_ret_bool(Hname, Argc) ->
             false -> case (Argc =:= 1) of
                 true -> case al_truthy(xa_str_in(
                     Hname,
-                    ["null", "not", "pairp", "numberp", "integerp", "fixnump", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "strbufp", "ext-bytes-p", "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close"]
+                    ["null", "not", "pairp", "numberp", "integerp", "fixnump", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "strbufp", "ext-bytes-p", "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close", "secret-slot-live-p"]
                 )) of
                     true -> "bool";
                     false -> 0

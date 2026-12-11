@@ -3479,7 +3479,7 @@ def xa_typ_builtin_ret_bool(hname, argc):
     elif (al_equal(argc, 5) and al_equal(hname, "ffi-memeq")):
         return "bool"
     elif al_equal(argc, 1):
-        if al_truthy(xa_str_in(hname, "null", "not", "pairp", "numberp", "integerp", "fixnump", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "strbufp", "ext-bytes-p", "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close")):
+        if al_truthy(xa_str_in(hname, "null", "not", "pairp", "numberp", "integerp", "fixnump", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "strbufp", "ext-bytes-p", "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close", "secret-slot-live-p")):
             return "bool"
         else:
             return 0

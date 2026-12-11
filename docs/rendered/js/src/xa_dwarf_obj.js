@@ -744,15 +744,16 @@ function xaDwoTargetSym(k) {
 }
 
 /**
- * `.rela` bytes of relocations `(offset type target addend)`, type 1 (64-bit absolute) or 10 (32-bit absolute)
- * written as R_X86_64_64 / R_X86_64_32, or R_AARCH64_ABS64 (257) / R_AARCH64_ABS32 (258) when `a64`.
+ * `.rela` bytes of relocations `(offset type target addend)`, type 1 (64-bit absolute), 2 (32-bit PC-relative),
+ * or 10 (32-bit absolute), written as R_X86_64_64/PC32/32, or R_AARCH64_ABS64/PREL32/ABS32 (257/261/258) when `a64`.
  */
 function xaDwoRela(rels, acc, a64) {
   if ((rels === null)) {
     return xaDwJoin(reverse(acc));
   } else {
     const r = head(rels);
-    const ty = (al_truthy(a64) ? ((nth(1n, r) === 1n) ? 257n : 258n) : nth(1n, r));
+    const rt = nth(1n, r);
+    const ty = (al_truthy(a64) ? ((rt === 1n) ? 257n : ((rt === 2n) ? 261n : 258n)) : rt);
     return xaDwoRela(tail(rels), cons(
       xaDwJoin([xaDwU64(nth(0n, r)), xaDwU32(ty), xaDwU32(xaDwoTargetSym(nth(2n, r))), xaDwU64(nth(3n, r))]),
       acc
@@ -869,7 +870,7 @@ function xaDwoKeep(h, nm, d) {
 }
 
 /** Section records of the rewritten object (`.shstrtab` data filled in by `xa-dwo-assemble`). */
-function xaDwoSections(b, hs, names, dw, frames, frel, symtab, a64) {
+function xaDwoSections(b, hs, names, dw, frames, frel, eh, ehrel, symtab, a64) {
   const h = ((i) => {
     return nth(i, hs);
   });
@@ -934,7 +935,9 @@ function xaDwoSections(b, hs, names, dw, frames, frel, symtab, a64) {
     xaDwSec(".debug_frame", 1n, 0n, 0n, 0n, 0n, 0n, 0n, 8n, 0n, frames),
     xaDwSec(".rela.debug_frame", 4n, 64n, 0n, 0n, 0n, 6n, 18n, 8n, 24n, xaDwoRela(frel, null, a64)),
     xaDwSec(".debug_loc", 1n, 0n, 0n, 0n, 0n, 0n, 0n, 1n, 0n, al_at(dw, 7n)),
-    xaDwSec(".debug_str", 1n, 48n, 0n, 0n, 0n, 0n, 0n, 1n, 1n, al_at(dw, 8n))
+    xaDwSec(".debug_str", 1n, 48n, 0n, 0n, 0n, 0n, 0n, 1n, 1n, al_at(dw, 8n)),
+    xaDwSec(".eh_frame", (al_truthy(a64) ? 1n : 1879048193n), 2n, 0n, 0n, 0n, 0n, 0n, 8n, 0n, eh),
+    xaDwSec(".rela.eh_frame", 4n, 64n, 0n, 0n, 0n, 6n, 22n, 8n, 24n, xaDwoRela(ehrel, null, a64))
   ];
 }
 
@@ -1083,13 +1086,15 @@ function xaDwoAddChecked(b, hs, dbg, a64, extra) {
     al_wrap((al_len(rsrcs) + 1n))
   ];
   const fs = xaDwFillLines(xaDwFnRecords(xaDwcIsort(mapKeys(lmap)), al_len(text), ctx, null), al_at(sc, 2n));
-  const fr = xaDwcDebugFrame(text, 0n, xaDwCfiFuncs(fs, 0n, null), a64);
+  const cf = xaDwCfiFuncs(fs, 0n, null);
+  const fr = xaDwDebugFrame(text, 0n, cf, a64);
   const frel = xaDwoFrameRel(al_at(fr, 3n), null);
+  const eh = xaDwEhFrame(text, cf, a64);
   const disp = xaDwDisplay(dbg);
   const ufs = xaDwFilterUser(fs, true, null);
   const ex = xaDwoBuildExtra(ufs, text, sc, extra, a64, null, xaDwScanStructs(usrcs));
   const dw = xaDwoDebugSections(ufs, head(ex), tail(ex), al_at(disp, 1n), xaDwFilterUser(fs, null, null), append(al_at(disp, 3n), ["<alien-runtime>"]), al_at(disp, 0n), al_at(disp, 2n));
-  return xaDwoAssemble(al_sub(b, 0n, 64n), xaDwoSections(b, hs, null, dw, xaDwoZero(al_at(fr, 0n), frel), frel, xaDwoSymtab(st, strs, syms, xaDwoRecMap(fs, new Map()), ((al_at(disp, 1n) === null) ? "<unknown>" : head(al_at(disp, 1n)))), a64));
+  return xaDwoAssemble(al_sub(b, 0n, 64n), xaDwoSections(b, hs, null, dw, xaDwoZero(al_at(fr, 0n), frel), frel, al_at(eh, 0n), al_at(eh, 3n), xaDwoSymtab(st, strs, syms, xaDwoRecMap(fs, new Map()), ((al_at(disp, 1n) === null) ? "<unknown>" : head(al_at(disp, 1n)))), a64));
 }
 
 /** True when `b` has the exact 4-command, 3-section ARM64 `MH_OBJECT` layout of `xa-obj-macho-emit`. */
@@ -1725,7 +1730,7 @@ function xaDwarfObjMachoAddExt(b, dbg, symInfo, extra) {
       al_wrap((al_len(rsrcs) + 1n))
     ];
     const fs = xaDwFillLines(xaDwFnRecords(xaDwcIsort(mapKeys(lmap)), textSz, ctx, null), al_at(sc, 2n));
-    const fr0 = xaDwcDebugFrame(text, 0n, xaDwCfiFuncs(fs, 0n, null), true);
+    const fr0 = xaDwDebugFrame(text, 0n, xaDwCfiFuncs(fs, 0n, null), true);
     const frels = xaDwoMFrameRels(al_at(fr0, 3n), rel1, null);
     const disp = xaDwDisplay(dbg);
     const ufs = xaDwFilterUser(fs, true, null);
