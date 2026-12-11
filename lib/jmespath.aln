@@ -44,8 +44,18 @@
   (def default-jm-opts () -> JmOpts
     (make-jmopts 65536 256 10000000 10000000 nil))
 
-  ;; A compiled expression with its source and caps.
-  (struct JmQuery (source str) (ast ps/Jm) (opts JmOpts))
+  ;; Shared constants, result-size cap and pre-clamped budget cached inside JmQuery so jmes-eval allocates nothing.
+  (struct Cx (null jp/JVal) (tru jp/JVal) (fls jp/JVal) (max-steps i64) (max-nodes i64) (compat bool))
+
+  ;; A compiled expression with its source, AST and precomputed evaluation context.
+  (struct JmQuery (source str) (ast ps/Jm) (cx Cx))
+
+  ;; Clamps a cap (an exact integer of any size) into [1, hi].
+  (def- clamp ((x int) (hi i64)) -> i64
+    (cond
+      ((fixnump x) (cond ((fx< x 1) 1) ((fx> x hi) hi) (t x)))
+      ((< x 1) 1)
+      (t hi)))
 
   ;; Compiles an expression under the default caps.
   (def jmes-compile ((expr str)) -> (res/Result JmQuery str)
@@ -53,25 +63,21 @@
 
   ;; Compiles an expression (syntax, unknown functions and arities are checked here).
   (def jmes-compile-opts ((expr str) (opts JmOpts)) -> (res/Result JmQuery str)
-    (match (ps/jm-parse expr (clamp (jmopts-max-bytes opts) 16777216) (clamp (jmopts-max-depth opts) 1024) (jmopts-compat opts))
-      ((res/Err e) (res/Err e))
-      ((res/Ok ast) (res/Ok (make-jmquery expr ast opts)))))
-
-  ;; Clamps a cap (an exact integer of any size) into [1, hi].
-  (def- (clamp a) ((x a) (hi i64)) -> i64
-    (let ((v (int x)))
-      (cond
-        ((< v 1) 1)
-        ((> v hi) hi)
-        (t v))))
+    (let ((compat (jmopts-compat opts)))
+      (match (ps/jm-parse expr (clamp (jmopts-max-bytes opts) 16777216) (clamp (jmopts-max-depth opts) 1024) compat)
+        ((res/Err e) (res/Err e))
+        ((res/Ok ast)
+         (let ((cx (make-cx (jp/JNull) (jp/JBool t) (jp/JBool nil)
+                            (clamp (jmopts-max-steps opts) 1000000000)
+                            (clamp (jmopts-max-nodes opts) 1000000000) compat)))
+           (res/Ok (make-jmquery expr ast cx)))))))
 
   ;; Evaluates a compiled expression against doc.
   (def jmes-eval ((q JmQuery) (doc jp/JVal)) -> (res/Result jp/JVal str)
-    (let* ((o (jmquery-opts q))
-           (cx (make-cx (jp/JNull) (jp/JBool t) (jp/JBool nil) (clamp (jmopts-max-nodes o) 1000000000) (jmopts-compat o))))
-      (bind ((v jp/JVal) (s i64) (e str)) (ev cx (jmquery-ast q) doc (clamp (jmopts-max-steps o) 1000000000))
+    (let ((cx (jmquery-cx q)))
+      (bind ((v jp/JVal) (s i64) (e (? str))) (ev cx (jmquery-ast q) doc (cx-max-steps cx))
         (cond
-          ((fx> (len e) 0) (res/Err e))
+          ((not (null e)) (res/Err e))
           ((fx< s 0) (res/Err "jmespath: evaluation exceeds max-steps"))
           ((fx> (vsize v (cx-max-nodes cx)) (cx-max-nodes cx)) (res/Err "jmespath: result exceeds max-nodes"))
           (t (res/Ok v))))))
@@ -90,11 +96,8 @@
   ;; Evaluation
   ;; ---------------------------------------------------------------------------
 
-  ;; Shared constants and the result-size cap.
-  (struct Cx (null jp/JVal) (tru jp/JVal) (fls jp/JVal) (max-nodes i64) (compat bool))
-
-  ;; Evaluation result: value, steps left and an error ("" when none; a non-empty error ends evaluation).
-  (type ER (values jp/JVal i64 str))
+  ;; Evaluation result: value, steps left and an error (nil when none; a non-nil error ends evaluation).
+  (type ER (values jp/JVal i64 (? str)))
 
   ;; Error result.
   (def- err ((cx Cx) (msg str)) -> ER
@@ -107,9 +110,20 @@
   ;; Logical node count of v (shared subtrees counted per occurrence), stopping once it passes cap.
   (def- vsize ((v jp/JVal) (cap i64)) -> i64
     (match v
-      ((jp/JArr xs) (if (fx= (len xs) 0) 1 (vsize-loop (list v) 0 cap)))
+      ((jp/JArr xs) (if (fx= (len xs) 0) 1 (vsize-vec xs 0 (len xs) 1 cap)))
       ((jp/JObj m) (if (fx= (len m) 0) 1 (vsize-loop (list v) 0 cap)))
       (_ 1)))
+
+  ;; Fast flat-array node counter: avoids work-list allocation when array elements are scalars.
+  (def- vsize-vec ((xs (vec jp/JVal)) (i i64) (n i64) (cnt i64) (cap i64)) -> i64
+    (cond
+      ((fx>= i n) cnt)
+      ((fx> cnt cap) cnt)
+      (t (let ((x (at xs i)))
+           (match x
+             ((jp/JArr _) (vsize-loop (push-vec xs i nil) cnt cap))
+             ((jp/JObj _) (vsize-loop (push-vec xs i nil) cnt cap))
+             (_ (vsize-vec xs (fx+ i 1) n (fx+ cnt 1) cap)))))))
 
   ;; Counts nodes on the work stack.
   (def- vsize-loop ((work (list jp/JVal)) (n i64) (cap i64)) -> i64
@@ -146,23 +160,38 @@
       (out-of-steps cx)
       (let ((s (fx- steps 1)))
         (match node
-          ((ps/JmField name) (values (match cur ((jp/JObj m) (if (has m name) (get m name) (cx-null cx))) (_ (cx-null cx))) s ""))
-          ((ps/JmCurrent) (values cur s ""))
-          ((ps/JmLit v) (values v s ""))
-          ((ps/JmSub l r) (bind ((v jp/JVal) (s1 i64) (e str)) (ev cx l cur s) (if (fx> (len e) 0) (values v s1 e) (ev cx r v s1))))
-          ((ps/JmPipe l r) (bind ((v jp/JVal) (s1 i64) (e str)) (ev cx l cur s) (if (fx> (len e) 0) (values v s1 e) (ev cx r v s1))))
-          ((ps/JmIndex i) (values (ev-index cx cur i) s ""))
+          ((ps/JmField name)
+           (values (match cur ((jp/JObj m) (get-or m name (cx-null cx))) (_ (cx-null cx))) s nil))
+          ((ps/JmCurrent) (values cur s nil))
+          ((ps/JmLit v) (values v s nil))
+          ((ps/JmSub l r)
+           (bind ((v jp/JVal) (s1 i64) (e (? str))) (ev cx l cur s)
+             (if (not (null e)) (values v s1 e) (ev cx r v s1))))
+          ((ps/JmPipe l r)
+           (bind ((v jp/JVal) (s1 i64) (e (? str))) (ev cx l cur s)
+             (if (not (null e)) (values v s1 e) (ev cx r v s1))))
+          ((ps/JmIndex i) (values (ev-index cx cur i) s nil))
           ((ps/JmSlice a b c) (ev-slice cx cur a b c s))
           ((ps/JmProj l r) (ev-proj cx l r cur s))
           ((ps/JmVProj l r) (ev-vproj cx l r cur s))
           ((ps/JmFilter l r c) (ev-filter cx l r c cur s))
           ((ps/JmFlatten c) (ev-flatten cx c cur s))
           ((ps/JmCmp op l r) (ev-cmp cx op l r cur s))
-          ((ps/JmOr l r) (bind ((v jp/JVal) (s1 i64) (e str)) (ev cx l cur s) (if (or (fx> (len e) 0) (truthy? v)) (values v s1 e) (ev cx r cur s1))))
-          ((ps/JmAnd l r) (bind ((v jp/JVal) (s1 i64) (e str)) (ev cx l cur s) (if (or (fx> (len e) 0) (not (truthy? v))) (values v s1 e) (ev cx r cur s1))))
-          ((ps/JmNot c) (bind ((v jp/JVal) (s1 i64) (e str)) (ev cx c cur s) (values (if (truthy? v) (cx-fls cx) (cx-tru cx)) s1 e)))
-          ((ps/JmMList xs) (match cur ((jp/JNull) (values cur s "")) (_ (ev-mlist cx xs 0 cur s nil))))
-          ((ps/JmMHash ks vs) (match cur ((jp/JNull) (values cur s "")) (_ (ev-mhash cx ks vs 0 cur s (map)))))
+          ((ps/JmOr l r)
+           (bind ((v jp/JVal) (s1 i64) (e (? str))) (ev cx l cur s)
+             (if (or (not (null e)) (truthy? v)) (values v s1 e) (ev cx r cur s1))))
+          ((ps/JmAnd l r)
+           (bind ((v jp/JVal) (s1 i64) (e (? str))) (ev cx l cur s)
+             (if (or (not (null e)) (not (truthy? v))) (values v s1 e) (ev cx r cur s1))))
+          ((ps/JmNot c)
+           (bind ((v jp/JVal) (s1 i64) (e (? str))) (ev cx c cur s)
+             (values (if (truthy? v) (cx-fls cx) (cx-tru cx)) s1 e)))
+          ((ps/JmMList xs)
+           (match cur
+             ((jp/JNull) (values cur s nil))
+             (_ (ev-mlist cx xs 0 (len xs) cur s (vec-make (len xs) (cx-null cx))))))
+          ((ps/JmMHash ks vs)
+           (match cur ((jp/JNull) (values cur s nil)) (_ (ev-mhash cx ks vs 0 (len ks) cur s (make-map)))))
           ((ps/JmCall fid args) (call cx fid args cur s))
           ((ps/JmRef _) (err cx "jmespath: invalid-type: an expression reference is only valid as a function argument"))))))
 
@@ -183,10 +212,24 @@
               (neg (fx< step 0))
               (start (slice-bound a n neg (if neg (fx- n 1) 0)))
               (stop (slice-bound b n neg (if neg -1 n))))
-         (if (fx> (len xs) s)
+         (if (fx> n s)
            (out-of-steps cx)
-           (values (jp/JArr (apply vec (slice-loop xs start stop step nil))) (fx- s (fx+ 1 (len xs))) ""))))
-      (_ (values (cx-null cx) s ""))))
+           (let ((cnt (slice-count start stop step)))
+             (values (jp/JArr (if (fx<= cnt 0) (vec) (slice-fill xs start step 0 cnt (vec-make cnt (cx-null cx)))))
+                     (fx- s (fx+ 1 n)) nil)))))
+      (_ (values (cx-null cx) s nil))))
+
+  ;; Exact element count of Python slice [start, stop) with non-zero step.
+  (def- slice-count ((start i64) (stop i64) (step i64)) -> i64
+    (cond
+      ((fx> step 0)
+       (if (fx>= start stop) 0 (fx+ 1 (fx/ (fx- (fx- stop start) 1) step))))
+      ((fx<= start stop) 0)
+      (t (fx+ 1 (fx/ (fx- (fx- start stop) 1) (fx- 0 step))))))
+
+  ;; Fills out[k] = xs[start + k * step] in place without intermediate list allocation.
+  (def- slice-fill ((xs (vec jp/JVal)) (i i64) (step i64) (k i64) (cnt i64) (out (!vec jp/JVal))) -> (vec jp/JVal)
+    (if (fx>= k cnt) out (slice-fill xs (fx+ i step) step (fx+ k 1) cnt (put out k (at xs i)))))
 
   ;; Normalizes one slice bound (the part, or dflt when omitted) for length n.
   (def- slice-bound ((v i64) (n i64) (neg bool) (dflt i64)) -> i64
@@ -196,24 +239,28 @@
       ((fx>= v n) (if neg (fx- n 1) n))
       (t v)))
 
-  ;; Elements from start towards stop by step, in order.
-  (def- slice-loop ((xs (vec jp/JVal)) (i i64) (stop i64) (step i64) (acc (list jp/JVal))) -> (list jp/JVal)
-    (if (if (fx> step 0) (fx< i stop) (fx> i stop))
-      (slice-loop xs (fx+ i step) stop step (cons (at xs i) acc))
-      (reverse acc)))
+  ;; Copies the first k elements of src into a fresh vector of length k.
+  (def- trim-vec ((src (!vec jp/JVal)) (k i64)) -> (vec jp/JVal)
+    (if (fx= k 0) (vec) (trim-vec-loop src 0 k (vec-make k (jp/JNull)))))
+
+  ;; Copies src[i..k) into out[i..k).
+  (def- trim-vec-loop ((src (vec jp/JVal)) (i i64) (k i64) (out (!vec jp/JVal))) -> (vec jp/JVal)
+    (if (fx>= i k) out (trim-vec-loop src (fx+ i 1) k (put out i (at src i)))))
 
   ;; List projection: r over each element of the array l yields, keeping non-null results.
   (def- ev-proj ((cx Cx) (l ps/Jm) (r ps/Jm) (cur jp/JVal) (s i64)) -> ER
-    (bind ((base jp/JVal) (s1 i64) (e str)) (ev cx l cur s)
-      (cond
-        ((fx> (len e) 0) (values base s1 e))
-        (t
-         (match base
-           ((jp/JArr xs) (proj-loop cx r xs 0 s1 nil))
-           (_ (values (cx-null cx) s1 "")))))))
+    (bind ((base jp/JVal) (s1 i64) (e (? str))) (ev cx l cur s)
+      (if (not (null e))
+        (values base s1 e)
+        (match base
+          ((jp/JArr xs)
+           (let ((n (len xs)))
+             (if (fx= n 0)
+               (values (jp/JArr (vec)) s1 nil)
+               (proj-loop cx r xs 0 n s1 (vec-make n (cx-null cx)) 0))))
+          (_ (values (cx-null cx) s1 nil))))))
 
-  ;; The values of the newest-first list acc as a vector in original order, filled from the back in place (no
-  ;; reversed copy).
+  ;; The values of the newest-first list acc as a vector in original order, filled from the back in place.
   (def- rvec ((acc (list jp/JVal))) -> (vec jp/JVal)
     (let ((n (length acc)))
       (if (fx= n 0) (vec) (rvec-fill acc (fx- n 1) (vec-make n (jp/JNull))))))
@@ -222,84 +269,133 @@
   (def- rvec-fill ((acc (list jp/JVal)) (i i64) (out (!vec jp/JVal))) -> (vec jp/JVal)
     (if (null acc) out (rvec-fill (cdr acc) (fx- i 1) (put out i (car acc)))))
 
-  ;; Applies r to xs[i..], collecting non-null results.
-  (def- proj-loop ((cx Cx) (r ps/Jm) (xs (vec jp/JVal)) (i i64) (s i64) (acc (list jp/JVal))) -> ER
-    (if (fx>= i (len xs))
-      (values (jp/JArr (rvec acc)) s "")
-      (bind ((v jp/JVal) (s1 i64) (e str)) (ev cx r (at xs i) s)
-        (cond
-          ((fx> (len e) 0) (values v s1 e))
-          (t (proj-loop cx r xs (fx+ i 1) s1 (match v ((jp/JNull) acc) (_ (cons v acc)))))))))
+  ;; Applies r to xs[i..n), writing non-null results straight into an affine output vector (zero cons cells).
+  (def- proj-loop ((cx Cx) (r ps/Jm) (xs (vec jp/JVal)) (i i64) (n i64) (s i64) (out (!vec jp/JVal)) (k i64)) -> ER
+    (if (fx>= i n)
+      (values (jp/JArr (if (fx= k n) out (trim-vec out k))) s nil)
+      (bind ((v jp/JVal) (s1 i64) (e (? str))) (ev cx r (at xs i) s)
+        (if (not (null e))
+          (values v s1 e)
+          (match v
+            ((jp/JNull) (proj-loop cx r xs (fx+ i 1) n s1 out k))
+            (_ (proj-loop cx r xs (fx+ i 1) n s1 (put out k v) (fx+ k 1))))))))
 
   ;; Object projection: r over each member value (in member-name order) of the object l yields.
   (def- ev-vproj ((cx Cx) (l ps/Jm) (r ps/Jm) (cur jp/JVal) (s i64)) -> ER
-    (bind ((base jp/JVal) (s1 i64) (e str)) (ev cx l cur s)
-      (cond
-        ((fx> (len e) 0) (values base s1 e))
-        (t
-         (match base
-           ((jp/JObj m) (proj-loop cx r (apply vec (reverse (push-vals m (map-keys m) nil))) 0 s1 nil))
-           (_ (values (cx-null cx) s1 "")))))))
+    (bind ((base jp/JVal) (s1 i64) (e (? str))) (ev cx l cur s)
+      (if (not (null e))
+        (values base s1 e)
+        (match base
+          ((jp/JObj m)
+           (let ((n (len m)))
+             (if (fx= n 0)
+               (values (jp/JArr (vec)) s1 nil)
+               (vproj-loop cx r m (map-keys m) s1 (vec-make n (cx-null cx)) 0 n))))
+          (_ (values (cx-null cx) s1 nil))))))
+
+  ;; Projects r directly over member values of m in key order without building an intermediate value vector.
+  (def- vproj-loop ((cx Cx) (r ps/Jm) (m (map str jp/JVal)) (ks (list str)) (s i64) (out (!vec jp/JVal)) (k i64) (cap i64)) -> ER
+    (if (null ks)
+      (values (jp/JArr (if (fx= k cap) out (trim-vec out k))) s nil)
+      (bind ((v jp/JVal) (s1 i64) (e (? str))) (ev cx r (get m (car ks)) s)
+        (if (not (null e))
+          (values v s1 e)
+          (match v
+            ((jp/JNull) (vproj-loop cx r m (cdr ks) s1 out k cap))
+            (_ (vproj-loop cx r m (cdr ks) s1 (put out k v) (fx+ k 1) cap)))))))
 
   ;; Filter projection: r over the elements of the array l yields for which the condition c is truthy.
   (def- ev-filter ((cx Cx) (l ps/Jm) (r ps/Jm) (c ps/Jm) (cur jp/JVal) (s i64)) -> ER
-    (bind ((base jp/JVal) (s1 i64) (e str)) (ev cx l cur s)
-      (cond
-        ((fx> (len e) 0) (values base s1 e))
-        (t
-         (match base
-           ((jp/JArr xs) (filter-loop cx r c xs 0 s1 nil))
-           (_ (values (cx-null cx) s1 "")))))))
+    (bind ((base jp/JVal) (s1 i64) (e (? str))) (ev cx l cur s)
+      (if (not (null e))
+        (values base s1 e)
+        (match base
+          ((jp/JArr xs)
+           (let ((n (len xs)))
+             (if (fx= n 0)
+               (values (jp/JArr (vec)) s1 nil)
+               (filter-loop cx r c xs 0 n s1 (vec-make n (cx-null cx)) 0))))
+          (_ (values (cx-null cx) s1 nil))))))
 
-  ;; Filters and projects xs[i..].
-  (def- filter-loop ((cx Cx) (r ps/Jm) (c ps/Jm) (xs (vec jp/JVal)) (i i64) (s i64) (acc (list jp/JVal))) -> ER
-    (if (fx>= i (len xs))
-      (values (jp/JArr (rvec acc)) s "")
+  ;; Filters and projects xs[i..n) into an affine buffer, trimming only when fewer than n elements match.
+  (def- filter-loop ((cx Cx) (r ps/Jm) (c ps/Jm) (xs (vec jp/JVal)) (i i64) (n i64) (s i64) (out (!vec jp/JVal)) (k i64)) -> ER
+    (if (fx>= i n)
+      (values (jp/JArr (if (fx= k n) out (trim-vec out k))) s nil)
       (let ((x (at xs i)))
-        (bind ((k jp/JVal) (s1 i64) (e str)) (ev cx c x s)
+        (bind ((condv jp/JVal) (s1 i64) (e (? str))) (ev cx c x s)
           (cond
-            ((fx> (len e) 0) (values k s1 e))
-            ((not (truthy? k)) (filter-loop cx r c xs (fx+ i 1) s1 acc))
+            ((not (null e)) (values condv s1 e))
+            ((not (truthy? condv)) (filter-loop cx r c xs (fx+ i 1) n s1 out k))
             (t
-             (bind ((v jp/JVal) (s2 i64) (e2 str)) (ev cx r x s1)
-               (cond
-                 ((fx> (len e2) 0) (values v s2 e2))
-                 (t (filter-loop cx r c xs (fx+ i 1) s2 (match v ((jp/JNull) acc) (_ (cons v acc)))))))))))))
+             (bind ((v jp/JVal) (s2 i64) (e2 (? str))) (ev cx r x s1)
+               (if (not (null e2))
+                 (values v s2 e2)
+                 (match v
+                   ((jp/JNull) (filter-loop cx r c xs (fx+ i 1) n s2 out k))
+                   (_ (filter-loop cx r c xs (fx+ i 1) n s2 (put out k v) (fx+ k 1))))))))))))
 
   ;; Flatten: the elements of the array c yields, with nested arrays spliced in one level.
   (def- ev-flatten ((cx Cx) (c ps/Jm) (cur jp/JVal) (s i64)) -> ER
-    (bind ((base jp/JVal) (s1 i64) (e str)) (ev cx c cur s)
-      (cond
-        ((fx> (len e) 0) (values base s1 e))
-        (t
-         (match base
-           ((jp/JArr xs) (flat-loop cx xs 0 s1 nil))
-           (_ (values (cx-null cx) s1 "")))))))
+    (bind ((base jp/JVal) (s1 i64) (e (? str))) (ev cx c cur s)
+      (if (not (null e))
+        (values base s1 e)
+        (match base
+          ((jp/JArr xs) (flat-loop cx xs 0 s1 nil))
+          (_ (values (cx-null cx) s1 nil))))))
 
   ;; Splices xs[i..] into acc.
   (def- flat-loop ((cx Cx) (xs (vec jp/JVal)) (i i64) (s i64) (acc (list jp/JVal))) -> ER
     (cond
-      ((fx>= i (len xs)) (values (jp/JArr (rvec acc)) s ""))
+      ((fx>= i (len xs)) (values (jp/JArr (rvec acc)) s nil))
       ((fx<= s 0) (out-of-steps cx))
       (t
        (match (at xs i)
          ((jp/JArr ys) (flat-loop cx xs (fx+ i 1) (fx- s (fx+ 1 (len ys))) (push-vec ys 0 acc)))
          (_ (flat-loop cx xs (fx+ i 1) (fx- s 1) (cons (at xs i) acc)))))))
 
+  ;; Fast JSON equality for common scalar JVal pairs: 1 equal, 0 not equal, -1 needs general json-equal? + vsize.
+  (def- scalar-eq ((a jp/JVal) (b jp/JVal)) -> i64
+    (match a
+      ((jp/JStr x) (match b ((jp/JStr y) (if (equal x y) 1 0)) ((jp/JArr _) -1) ((jp/JObj _) -1) (_ 0)))
+      ((jp/JInt x)
+       (match b
+         ((jp/JInt y) (if (fx= x y) 1 0))
+         ((jp/JFloat _) -1)
+         ((jp/JBig _) -1)
+         ((jp/JArr _) -1)
+         ((jp/JObj _) -1)
+         (_ 0)))
+      ((jp/JBool x) (match b ((jp/JBool y) (if (eq x y) 1 0)) ((jp/JArr _) -1) ((jp/JObj _) -1) (_ 0)))
+      ((jp/JNull) (match b ((jp/JNull) 1) ((jp/JArr _) -1) ((jp/JObj _) -1) (_ 0)))
+      ((jp/JFloat x)
+       (match b
+         ((jp/JFloat y) (if (f64= x y) 1 0))
+         ((jp/JInt _) -1)
+         ((jp/JBig _) -1)
+         ((jp/JArr _) -1)
+         ((jp/JObj _) -1)
+         (_ 0)))
+      (_ -1)))
+
   ;; Comparison: == and != on any values (JSON equality, budgeted by size), ordering on two numbers (and, in compat
   ;; mode, two strings), else null.
   (def- ev-cmp ((cx Cx) (op i64) (l ps/Jm) (r ps/Jm) (cur jp/JVal) (s i64)) -> ER
-    (bind ((a jp/JVal) (s1 i64) (e1 str)) (ev cx l cur s)
-      (if (fx> (len e1) 0)
+    (bind ((a jp/JVal) (s1 i64) (e1 (? str))) (ev cx l cur s)
+      (if (not (null e1))
         (values a s1 e1)
-        (bind ((b jp/JVal) (s2 i64) (e2 str)) (ev cx r cur s1)
+        (bind ((b jp/JVal) (s2 i64) (e2 (? str))) (ev cx r cur s1)
           (cond
-            ((fx> (len e2) 0) (values b s2 e2))
+            ((not (null e2)) (values b s2 e2))
             ((fx< op 2)
-             (let ((cost (fx+ (vsize a s2) (vsize b s2))))
-               (if (fx> cost s2)
-                 (out-of-steps cx)
-                 (values (if (eq (jpt/json-equal? a b) (fx= op 0)) (cx-tru cx) (cx-fls cx)) (fx- s2 cost) ""))))
+             (let ((se (scalar-eq a b)))
+               (if (fx>= se 0)
+                 (if (fx> 2 s2)
+                   (out-of-steps cx)
+                   (values (if (eq (fx= se 1) (fx= op 0)) (cx-tru cx) (cx-fls cx)) (fx- s2 2) nil))
+                 (let ((cost (fx+ (vsize a s2) (vsize b s2))))
+                   (if (fx> cost s2)
+                     (out-of-steps cx)
+                     (values (if (eq (jpt/json-equal? a b) (fx= op 0)) (cx-tru cx) (cx-fls cx)) (fx- s2 cost) nil))))))
             (t
              (let ((c (cmp-order a b (cx-compat cx))))
                (values
@@ -309,19 +405,52 @@
                     (cx-tru cx))
                    (t (cx-fls cx)))
                  (fx- s2 (fx+ 1 (str-cost a)))
-                 ""))))))))
+                 nil))))))))
+
+  ;; Fast inline number comparison for JInt/JFloat within the exact 2^53 double integer range, falling back to
+  ;; jsonpatch/json-compare for JBig, wide ints or NaN. Returns -1/0/1, or 2 when either operand is not a number.
+  (def- num-cmp ((a jp/JVal) (b jp/JVal)) -> i64
+    (match a
+      ((jp/JInt x)
+       (match b
+         ((jp/JInt y) (cond ((fx< x y) -1) ((fx> x y) 1) (t 0)))
+         ((jp/JFloat y)
+          (if (and (fx>= x -9007199254740992) (fx<= x 9007199254740992) (f64= y y))
+            (let ((fx (f64 x))) (cond ((f64< fx y) -1) ((f64> fx y) 1) (t 0)))
+            (jpt/json-compare a b)))
+         ((jp/JBig _) (jpt/json-compare a b))
+         (_ 2)))
+      ((jp/JFloat x)
+       (match b
+         ((jp/JFloat y)
+          (if (and (f64= x x) (f64= y y))
+            (cond ((f64< x y) -1) ((f64> x y) 1) (t 0))
+            (jpt/json-compare a b)))
+         ((jp/JInt y)
+          (if (and (fx>= y -9007199254740992) (fx<= y 9007199254740992) (f64= x x))
+            (let ((fy (f64 y))) (cond ((f64< x fy) -1) ((f64> x fy) 1) (t 0)))
+            (jpt/json-compare a b)))
+         ((jp/JBig _) (jpt/json-compare a b))
+         (_ 2)))
+      ((jp/JBig _)
+       (match b
+         ((jp/JInt _) (jpt/json-compare a b))
+         ((jp/JFloat _) (jpt/json-compare a b))
+         ((jp/JBig _) (jpt/json-compare a b))
+         (_ 2)))
+      (_ 2)))
 
   ;; Three-way order for < <= > >=: two numbers, or in compat mode also two strings; else 2.
   (def- cmp-order ((a jp/JVal) (b jp/JVal) (compat bool)) -> i64
     (match a
-      ((jp/JStr _) (if compat (order a b) 2))
-      (_ (if (and (jpt/json-number? a) (jpt/json-number? b)) (jpt/json-compare a b) 2))))
+      ((jp/JStr x) (if compat (match b ((jp/JStr y) (str-cmp x y 0 (len x) (len y))) (_ 2)) 2))
+      (_ (num-cmp a b))))
 
   ;; Three-way order of two numbers (exact) or two strings (code point order), else 2.
   (def- order ((a jp/JVal) (b jp/JVal)) -> i64
     (match a
       ((jp/JStr x) (match b ((jp/JStr y) (str-cmp x y 0 (len x) (len y))) (_ 2)))
-      (_ (if (and (jpt/json-number? a) (jpt/json-number? b)) (jpt/json-compare a b) 2))))
+      (_ (num-cmp a b))))
 
   ;; Byte-wise (code point) comparison of strings from offset i.
   (def- str-cmp ((x str) (y str) (i i64) (nx i64) (ny i64)) -> i64
@@ -338,19 +467,19 @@
       ((jp/JStr x) (fxshr (len x) 6))
       (_ 0)))
 
-  ;; Multi-select list: each expression against cur.
-  (def- ev-mlist ((cx Cx) (xs (vec ps/Jm)) (i i64) (cur jp/JVal) (s i64) (acc (list jp/JVal))) -> ER
-    (if (fx>= i (len xs))
-      (values (jp/JArr (rvec acc)) s "")
-      (bind ((v jp/JVal) (s1 i64) (e str)) (ev cx (at xs i) cur s)
-        (if (fx> (len e) 0) (values v s1 e) (ev-mlist cx xs (fx+ i 1) cur s1 (cons v acc))))))
+  ;; Multi-select list: fills an affine vector directly with zero intermediate list allocation.
+  (def- ev-mlist ((cx Cx) (xs (vec ps/Jm)) (i i64) (n i64) (cur jp/JVal) (s i64) (out (!vec jp/JVal))) -> ER
+    (if (fx>= i n)
+      (values (jp/JArr out) s nil)
+      (bind ((v jp/JVal) (s1 i64) (e (? str))) (ev cx (at xs i) cur s)
+        (if (not (null e)) (values v s1 e) (ev-mlist cx xs (fx+ i 1) n cur s1 (put out i v))))))
 
-  ;; Multi-select hash: each key's expression against cur.
-  (def- ev-mhash ((cx Cx) (ks (vec str)) (vs (vec ps/Jm)) (i i64) (cur jp/JVal) (s i64) (acc (map str jp/JVal))) -> ER
-    (if (fx>= i (len ks))
-      (values (jp/JObj acc) s "")
-      (bind ((v jp/JVal) (s1 i64) (e str)) (ev cx (at vs i) cur s)
-        (if (fx> (len e) 0) (values v s1 e) (ev-mhash cx ks vs (fx+ i 1) cur s1 (put acc (at ks i) v))))))
+  ;; Multi-select hash: populates an affine !map in place.
+  (def- ev-mhash ((cx Cx) (ks (vec str)) (vs (vec ps/Jm)) (i i64) (n i64) (cur jp/JVal) (s i64) (acc (!map str jp/JVal))) -> ER
+    (if (fx>= i n)
+      (values (jp/JObj acc) s nil)
+      (bind ((v jp/JVal) (s1 i64) (e (? str))) (ev cx (at vs i) cur s)
+        (if (not (null e)) (values v s1 e) (ev-mhash cx ks vs (fx+ i 1) n cur s1 (put acc (at ks i) v))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Functions
@@ -361,14 +490,14 @@
     (err cx (cat "jmespath: invalid-type: " (ps/fn-name fid) "() argument " (str (fx+ i 1)) " must be " want)))
 
   ;; Evaluates the argument expressions in order (expression references are kept as their nodes).
-  (def- eval-args ((cx Cx) (args (vec ps/Jm)) (i i64) (cur jp/JVal) (s i64) (acc (list jp/JVal))) -> (values (list jp/JVal) i64 str)
+  (def- eval-args ((cx Cx) (args (vec ps/Jm)) (i i64) (cur jp/JVal) (s i64) (acc (list jp/JVal))) -> (values (list jp/JVal) i64 (? str))
     (if (fx>= i (len args))
-      (values (reverse acc) s "")
+      (values (reverse acc) s nil)
       (match (at args i)
         ((ps/JmRef _) (eval-args cx args (fx+ i 1) cur s (cons (cx-null cx) acc)))
         (_
-         (bind ((v jp/JVal) (s1 i64) (e str)) (ev cx (at args i) cur s)
-           (if (fx> (len e) 0) (values nil s1 e) (eval-args cx args (fx+ i 1) cur s1 (cons v acc))))))))
+         (bind ((v jp/JVal) (s1 i64) (e (? str))) (ev cx (at args i) cur s)
+           (if (not (null e)) (values nil s1 e) (eval-args cx args (fx+ i 1) cur s1 (cons v acc))))))))
 
   ;; Body of an expression-reference argument, or nil when the argument is not one.
   (def- ref-of ((a ps/Jm)) -> (? ps/Jm)
@@ -376,20 +505,70 @@
       ((ps/JmRef c) c)
       (_ nil)))
 
-  ;; Calls built-in fid: map, sort_by, max_by and min_by take an expression reference, the rest values only.
+  ;; Calls built-in fid with direct zero-list fast paths for 1-arg, 2-arg and ref-taking built-ins.
+  ;; Invalid calls with a non-ref in a ref slot evaluate non-ref args left-to-right first for exact error/step parity.
   (def- call ((cx Cx) (fid i64) (args (vec ps/Jm)) (cur jp/JVal) (s i64)) -> ER
-    (bind ((vs (list jp/JVal)) (s1 i64) (e str)) (eval-args cx args 0 cur s nil)
-      (cond
-        ((fx> (len e) 0) (err cx e))
-        ((or (fx= fid 9) (fx= fid 11) (fx= fid 14) (fx= fid 18))
-         (let ((r (ref-of (at args (if (fx= fid 9) 0 1))))
-               (other (if (fx= fid 9) (cadr vs) (car vs))))
-           (cond
-             ((null r) (type-err cx fid (if (fx= fid 9) 0 1) "an expression reference"))
-             ((not (null (ref-of (at args (if (fx= fid 9) 1 0))))) (type-err cx fid (if (fx= fid 9) 1 0) "an array"))
-             (t (call-ref cx fid r other s1)))))
-        ((ref-index args 0) (type-err cx fid (ref-index-of args 0) "a value, not an expression reference"))
-        (t (call-val cx fid vs s1)))))
+    (cond
+      ((or (fx= fid 9) (fx= fid 11) (fx= fid 14) (fx= fid 18))
+       (let* ((a0 (at args 0))
+              (a1 (at args 1))
+              (r0 (ref-of a0))
+              (r1 (ref-of a1)))
+         (cond
+           ((fx= fid 9)
+            (if (and (not (null r0)) (null r1))
+              (bind ((arr jp/JVal) (s1 i64) (e (? str))) (ev cx a1 cur s)
+                (if (not (null e)) (err cx e) (call-ref cx fid r0 arr s1)))
+              (bind ((_v0 jp/JVal) (s1 i64) (e0 (? str)))
+                    (if (null r0) (ev cx a0 cur s) (values (cx-null cx) s nil))
+                (if (not (null e0)) (err cx e0)
+                  (bind ((_v1 jp/JVal) (_s2 i64) (e1 (? str)))
+                        (if (null r1) (ev cx a1 cur s1) (values (cx-null cx) s1 nil))
+                    (cond
+                      ((not (null e1)) (err cx e1))
+                      ((null r0) (type-err cx fid 0 "an expression reference"))
+                      (t (type-err cx fid 1 "an array"))))))))
+           ((and (null r0) (not (null r1)))
+            (bind ((arr jp/JVal) (s1 i64) (e (? str))) (ev cx a0 cur s)
+              (if (not (null e)) (err cx e) (call-ref cx fid r1 arr s1))))
+           (t
+            (bind ((_v0 jp/JVal) (s1 i64) (e0 (? str)))
+                  (if (null r0) (ev cx a0 cur s) (values (cx-null cx) s nil))
+              (if (not (null e0)) (err cx e0)
+                (bind ((_v1 jp/JVal) (_s2 i64) (e1 (? str)))
+                      (if (null r1) (ev cx a1 cur s1) (values (cx-null cx) s1 nil))
+                  (cond
+                    ((not (null e1)) (err cx e1))
+                    ((null r1) (type-err cx fid 1 "an expression reference"))
+                    (t (type-err cx fid 0 "an array"))))))))))
+      ((or (fx= fid 12) (fx= fid 15))
+       (bind ((vs (list jp/JVal)) (s1 i64) (e (? str))) (eval-args cx args 0 cur s nil)
+         (cond
+           ((not (null e)) (err cx e))
+           ((ref-index args 0) (type-err cx fid (ref-index-of args 0) "a value, not an expression reference"))
+           ((fx= fid 12) (fn-merge cx vs 0 s1 (make-map)))
+           (t (values (first-non-null cx vs) s1 nil)))))
+      ((fx= (len args) 1)
+       (let ((a0 (at args 0)))
+         (if (not (null (ref-of a0)))
+           (type-err cx fid 0 "a value, not an expression reference")
+           (bind ((a jp/JVal) (s1 i64) (e (? str))) (ev cx a0 cur s)
+             (if (not (null e)) (err cx e) (call-val1 cx fid a s1))))))
+      (t
+       (let ((a0 (at args 0)) (a1 (at args 1)))
+         (bind ((a jp/JVal) (s1 i64) (e1 (? str)))
+               (if (not (null (ref-of a0))) (values (cx-null cx) s nil) (ev cx a0 cur s))
+           (if (not (null e1))
+             (err cx e1)
+             (bind ((b jp/JVal) (s2 i64) (e2 (? str)))
+                   (if (not (null (ref-of a1))) (values (cx-null cx) s1 nil) (ev cx a1 cur s1))
+               (cond
+                 ((not (null e2)) (err cx e2))
+                 ((not (null (ref-of a0))) (type-err cx fid 0 "a value, not an expression reference"))
+                 ((not (null (ref-of a1))) (type-err cx fid 1 "a value, not an expression reference"))
+                 ((fx= fid 3) (fn-contains cx a b s2))
+                 ((fx= fid 6) (fn-join cx a b s2))
+                 (t (fn-affix cx fid a b s2))))))))))
 
   ;; True when some argument from i is an expression reference.
   (def- ref-index ((args (vec ps/Jm)) (i i64)) -> bool
@@ -406,116 +585,162 @@
   (def- call-ref ((cx Cx) (fid i64) (r ps/Jm) (arr jp/JVal) (s i64)) -> ER
     (match arr
       ((jp/JArr xs)
-       (case fid
-         ((9) (map-loop cx r xs 0 s nil))
-         (else
-          (bind ((keyed (list (pair jp/JVal jp/JVal))) (s1 i64) (e str)) (key-loop cx fid r xs 0 s nil 0)
-            (cond
-              ((fx> (len e) 0) (err cx e))
-              ((null keyed) (values (if (fx= fid 18) arr (cx-null cx)) s1 ""))
-              ((fx= fid 18) (sorted-result cx (cdr (msort keyed)) s1))
-              (t (values (cdr (best keyed (fx= fid 11))) s1 "")))))))
+       (let ((n (len xs)))
+         (case fid
+           ((9) (if (fx= n 0) (values arr s nil) (map-loop cx r xs 0 n s (vec-make n (cx-null cx)))))
+           ((18)
+            (if (fx= n 0)
+              (values arr s nil)
+              (key-sort-loop cx fid r xs 0 n s (vec-make (fxshl n 1) (cx-null cx)) 0)))
+           (else
+            (if (fx= n 0)
+              (values (cx-null cx) s nil)
+              (best-ref-loop cx fid r xs 0 n s 0 (cx-null cx) (cx-null cx) (fx= fid 11)))))))
       (_ (type-err cx fid (if (fx= fid 9) 1 0) "an array"))))
 
-  ;; map: the expression over every element, keeping nulls.
-  (def- map-loop ((cx Cx) (r ps/Jm) (xs (vec jp/JVal)) (i i64) (s i64) (acc (list jp/JVal))) -> ER
-    (if (fx>= i (len xs))
-      (values (jp/JArr (rvec acc)) s "")
-      (bind ((v jp/JVal) (s1 i64) (e str)) (ev cx r (at xs i) s)
-        (if (fx> (len e) 0) (values v s1 e) (map-loop cx r xs (fx+ i 1) s1 (cons v acc))))))
+  ;; map: evaluates r over every element directly into an affine vector (zero cons cells).
+  (def- map-loop ((cx Cx) (r ps/Jm) (xs (vec jp/JVal)) (i i64) (n i64) (s i64) (out (!vec jp/JVal))) -> ER
+    (if (fx>= i n)
+      (values (jp/JArr out) s nil)
+      (bind ((v jp/JVal) (s1 i64) (e (? str))) (ev cx r (at xs i) s)
+        (if (not (null e)) (values v s1 e) (map-loop cx r xs (fx+ i 1) n s1 (put out i v))))))
 
-  ;; Computes (key . element) pairs for sort_by, max_by and min_by; keys must all be numbers or all strings.
-  ;; kind is 0 before the first key, 1 numbers, 2 strings.
-  (def- key-loop ((cx Cx) (fid i64) (r ps/Jm) (xs (vec jp/JVal)) (i i64) (s i64) (acc (list (pair jp/JVal jp/JVal))) (kind i64))
-    -> (values (list (pair jp/JVal jp/JVal)) i64 str)
-    (if (fx>= i (len xs))
-      (values (reverse acc) s "")
-      (bind ((k jp/JVal) (s1 i64) (e str)) (ev cx r (at xs i) s)
-        (let ((kk (match k ((jp/JStr _) 2) (_ (if (jpt/json-number? k) 1 0)))))
-          (cond
-            ((fx> (len e) 0) (values nil s1 e))
-            ((or (fx= kk 0) (and (fx> kind 0) (not (fx= kk kind))))
-             (values nil s1 (cat "jmespath: invalid-type: " (ps/fn-name fid) "() expression must yield all numbers or all strings")))
-            (t (key-loop cx fid r xs (fx+ i 1) s1 (cons (cons k (at xs i)) acc) kk)))))))
+  ;; Single-pass max_by / min_by over xs[i..n) with zero pair or list allocation.
+  (def- best-ref-loop ((cx Cx) (fid i64) (r ps/Jm) (xs (vec jp/JVal)) (i i64) (n i64) (s i64)
+                       (kind i64) (bk jp/JVal) (bv jp/JVal) (max? bool)) -> ER
+    (if (fx>= i n)
+      (values bv s nil)
+      (let ((x (at xs i)))
+        (bind ((k jp/JVal) (s1 i64) (e (? str))) (ev cx r x s)
+          (if (not (null e))
+            (err cx e)
+            (let ((kk (kind-of k)))
+              (cond
+                ((or (fx= kk 0) (and (fx> kind 0) (not (fx= kk kind))))
+                 (err cx (cat "jmespath: invalid-type: " (ps/fn-name fid) "() expression must yield all numbers or all strings")))
+                ((fx= kind 0) (best-ref-loop cx fid r xs (fx+ i 1) n s1 kk k x max?))
+                (t (let ((c (order k bk)))
+                     (if (if max? (fx> c 0) (fx< c 0))
+                       (best-ref-loop cx fid r xs (fx+ i 1) n s1 kind k x max?)
+                       (best-ref-loop cx fid r xs (fx+ i 1) n s1 kind bk bv max?)))))))))))
 
-  ;; Pair with the largest (max) or smallest key, the first one on ties.
-  (def- best ((xs (list (pair jp/JVal jp/JVal))) (max? bool)) -> (pair jp/JVal jp/JVal)
-    (best-loop (cdr xs) (car xs) max?))
+  ;; Computes interleaved [k0, v0, k1, v1, ...] into one affine !vec and tail-calls sort-kv (zero cons cells).
+  (def- key-sort-loop ((cx Cx) (fid i64) (r ps/Jm) (xs (vec jp/JVal)) (i i64) (n i64) (s i64)
+                       (kv (!vec jp/JVal)) (kind i64)) -> ER
+    (if (fx>= i n)
+      (sort-kv cx kv n s)
+      (let ((x (at xs i)))
+        (bind ((k jp/JVal) (s1 i64) (e (? str))) (ev cx r x s)
+          (if (not (null e))
+            (err cx e)
+            (let ((kk (kind-of k)))
+              (if (or (fx= kk 0) (and (fx> kind 0) (not (fx= kk kind))))
+                (err cx (cat "jmespath: invalid-type: " (ps/fn-name fid) "() expression must yield all numbers or all strings"))
+                (let ((p (fxshl i 1)))
+                  (key-sort-loop cx fid r xs (fx+ i 1) n s1 (put (put kv p k) (fx+ p 1) x) kk)))))))))
 
-  ;; Scans for the extreme key.
-  (def- best-loop ((xs (list (pair jp/JVal jp/JVal))) (b (pair jp/JVal jp/JVal)) (max? bool)) -> (pair jp/JVal jp/JVal)
-    (if (null xs)
-      b
-      (let ((c (order (car (car xs)) (car b))))
-        (best-loop (cdr xs) (if (if max? (fx> c 0) (fx< c 0)) (car xs) b) max?))))
+  ;; Stable sort of interleaved [k, v] pairs in affine kv, charging n * (1 + floor(log2 n)) steps.
+  (def- sort-kv ((cx Cx) (kv (!vec jp/JVal)) (n i64) (s i64)) -> ER
+    (let ((cost (fx* n (fx+ 1 (log2 n 0)))))
+      (if (fx> cost s)
+        (out-of-steps cx)
+        (let ((sorted (cond
+                        ((fx<= n 1) kv)
+                        ((fx<= n 32) (ins-sort-kv kv 1 n))
+                        (t (ms-kv kv (vec-make (fxshl n 1) (cx-null cx)) 1 n)))))
+          (values (jp/JArr (extract-kv-vals sorted 0 n (vec-make n (cx-null cx)))) (fx- s cost) nil)))))
 
-  ;; Stable merge sort of (key . value) pairs by key, returning (comparisons . sorted pairs).
-  (def- msort ((xs (list (pair jp/JVal jp/JVal)))) -> (pair i64 (list (pair jp/JVal jp/JVal)))
-    (cons 0 (ms-pass (ms-runs xs nil))))
+  ;; Extracts odd value slots kv[2*i+1] into out[i].
+  (def- extract-kv-vals ((kv (vec jp/JVal)) (i i64) (n i64) (out (!vec jp/JVal))) -> (vec jp/JVal)
+    (if (fx>= i n) out (extract-kv-vals kv (fx+ i 1) n (put out i (at kv (fx+ (fxshl i 1) 1))))))
 
-  ;; Singleton runs.
-  (def- ms-runs ((xs (list (pair jp/JVal jp/JVal))) (acc (list (list (pair jp/JVal jp/JVal))))) -> (list (list (pair jp/JVal jp/JVal)))
-    (if (null xs) (reverse acc) (ms-runs (cdr xs) (cons (list (car xs)) acc))))
+  ;; In-place stable insertion sort of interleaved [k, v] pairs over [0..n).
+  (def- ins-sort-kv ((kv (!vec jp/JVal)) (i i64) (n i64)) -> (vec jp/JVal)
+    (if (fx>= i n)
+      kv
+      (let* ((p (fxshl i 1)) (k (at kv p)) (v (at kv (fx+ p 1))))
+        (ins-sort-kv (ins-shift-kv kv (fx- i 1) k v) (fx+ i 1) n))))
 
-  ;; Merges adjacent runs until one remains.
-  (def- ms-pass ((runs (list (list (pair jp/JVal jp/JVal))))) -> (list (pair jp/JVal jp/JVal))
+  ;; Shifts pairs strictly greater than k one slot right, keeping equal keys in original order.
+  (def- ins-shift-kv ((kv (!vec jp/JVal)) (j i64) (k jp/JVal) (v jp/JVal)) -> (!vec jp/JVal)
+    (let ((p (fxshl j 1)))
+      (if (and (fx>= j 0) (fx> (order (at kv p) k) 0))
+        (let ((d (fx+ p 2)) (kj (at kv p)) (vj (at kv (fx+ p 1))))
+          (ins-shift-kv (put (put kv d kj) (fx+ d 1) vj) (fx- j 1) k v))
+        (let ((d (fx+ p 2)))
+          (put (put kv d k) (fx+ d 1) v)))))
+
+  ;; Bottom-up stable merge sort over interleaved [k, v] affine buffers.
+  (def- ms-kv ((kv (!vec jp/JVal)) (tmp (!vec jp/JVal)) (w i64) (n i64)) -> (vec jp/JVal)
+    (if (fx>= w n)
+      kv
+      (let (((next (!vec jp/JVal)) (ms-pass-kv kv tmp 0 w n)))
+        (ms-kv next kv (fxshl w 1) n))))
+
+  ;; Merges adjacent width-w runs from borrowed kv into affine tmp.
+  (def- ms-pass-kv ((kv (&vec jp/JVal)) (tmp (!vec jp/JVal)) (lo i64) (w i64) (n i64)) -> (!vec jp/JVal)
+    (if (fx>= lo n)
+      tmp
+      (let* ((m0 (fx+ lo w))
+             (mid (if (fx< m0 n) m0 n))
+             (h0 (fx+ mid w))
+             (hi (if (fx< h0 n) h0 n)))
+        (ms-pass-kv kv (ms-merge-kv kv tmp lo mid mid hi lo) hi w n))))
+
+  ;; Stable merge of [i..mid) and [j..hi) into tmp[k..hi) (left wins ties).
+  (def- ms-merge-kv ((kv (&vec jp/JVal)) (tmp (!vec jp/JVal)) (i i64) (mid i64) (j i64) (hi i64) (k i64)) -> (!vec jp/JVal)
     (cond
-      ((null runs) nil)
-      ((null (cdr runs)) (car runs))
-      (t (ms-pass (ms-pairs runs nil)))))
+      ((fx>= i mid) (ms-copy-kv kv tmp j hi k))
+      ((fx>= j hi) (ms-copy-kv kv tmp i mid k))
+      ((fx> (order (at kv (fxshl i 1)) (at kv (fxshl j 1))) 0)
+       (let ((pj (fxshl j 1)) (pk (fxshl k 1)))
+         (ms-merge-kv kv (put (put tmp pk (at kv pj)) (fx+ pk 1) (at kv (fx+ pj 1))) i mid (fx+ j 1) hi (fx+ k 1))))
+      (t (let ((pi (fxshl i 1)) (pk (fxshl k 1)))
+           (ms-merge-kv kv (put (put tmp pk (at kv pi)) (fx+ pk 1) (at kv (fx+ pi 1))) (fx+ i 1) mid j hi (fx+ k 1))))))
 
-  ;; Merges runs two by two.
-  (def- ms-pairs ((runs (list (list (pair jp/JVal jp/JVal)))) (acc (list (list (pair jp/JVal jp/JVal))))) -> (list (list (pair jp/JVal jp/JVal)))
-    (cond
-      ((null runs) (reverse acc))
-      ((null (cdr runs)) (reverse (cons (car runs) acc)))
-      (t (ms-pairs (cddr runs) (cons (ms-merge (car runs) (cadr runs) nil) acc)))))
+  ;; Copies remaining run [i..hi) into tmp[k..).
+  (def- ms-copy-kv ((kv (&vec jp/JVal)) (tmp (!vec jp/JVal)) (i i64) (hi i64) (k i64)) -> (!vec jp/JVal)
+    (if (fx>= i hi)
+      tmp
+      (let ((pi (fxshl i 1)) (pk (fxshl k 1)))
+        (ms-copy-kv kv (put (put tmp pk (at kv pi)) (fx+ pk 1) (at kv (fx+ pi 1))) (fx+ i 1) hi (fx+ k 1)))))
 
-  ;; Merges two sorted runs (a before b on equal keys, so the sort is stable).
-  (def- ms-merge ((a (list (pair jp/JVal jp/JVal))) (b (list (pair jp/JVal jp/JVal))) (acc (list (pair jp/JVal jp/JVal)))) -> (list (pair jp/JVal jp/JVal))
-    (cond
-      ((null a) (append (reverse acc) b))
-      ((null b) (append (reverse acc) a))
-      ((fx> (order (car (car a)) (car (car b))) 0) (ms-merge a (cdr b) (cons (car b) acc)))
-      (t (ms-merge (cdr a) b (cons (car a) acc)))))
-
-  ;; Array of the values of sorted pairs, charging n log n steps.
-  (def- sorted-result ((cx Cx) (xs (list (pair jp/JVal jp/JVal))) (s i64)) -> ER
-    (let* ((n (length xs))
-           (cost (fx* n (fx+ 1 (log2 n 0)))))
-      (if (fx> cost s) (out-of-steps cx) (values (jp/JArr (apply vec (pair-cdrs xs nil))) (fx- s cost) ""))))
+  ;; Packs [x, x] pairs for fn-sort into one affine vector.
+  (def- pack-self-kv ((xs (vec jp/JVal)) (i i64) (n i64) (out (!vec jp/JVal))) -> (!vec jp/JVal)
+    (if (fx>= i n)
+      out
+      (let ((x (at xs i)) (p (fxshl i 1)))
+        (pack-self-kv xs (fx+ i 1) n (put (put out p x) (fx+ p 1) x)))))
 
   ;; floor(log2 n).
   (def- log2 ((n i64) (acc i64)) -> i64
     (if (fx<= n 1) acc (log2 (fxshr n 1) (fx+ acc 1))))
 
-  ;; Values of pairs, in order.
-  (def- pair-cdrs ((xs (list (pair jp/JVal jp/JVal))) (acc (list jp/JVal))) -> (list jp/JVal)
-    (if (null xs) (reverse acc) (pair-cdrs (cdr xs) (cons (cdr (car xs)) acc))))
+  ;; Unary value-only built-in functions.
+  (def- call-val1 ((cx Cx) (fid i64) (a jp/JVal) (s i64)) -> ER
+    (case fid
+      ((0) (if (num-p? a) (values (num-abs a) s nil) (type-err cx fid 0 "a number")))
+      ((1) (fn-avg cx a s))
+      ((2) (fn-round cx fid a s t))
+      ((5) (fn-round cx fid a s nil))
+      ((7 25) (fn-keys cx fid a s))
+      ((8) (fn-length cx a s))
+      ((10 13) (fn-extreme cx fid a s))
+      ((16) (fn-reverse cx a s))
+      ((17) (fn-sort cx a s))
+      ((20) (fn-sum cx a s))
+      ((21) (values (match a ((jp/JArr _) a) (_ (jp/JArr (vec a)))) s nil))
+      ((22) (values (to-number cx a) s nil))
+      ((23) (fn-to-string cx a s))
+      (else (values (jp/JStr (jpt/json-type-name a)) s nil))))
 
-  ;; Value-only functions.
-  (def- call-val ((cx Cx) (fid i64) (vs (list jp/JVal)) (s i64)) -> ER
-    (let ((a (car vs)))
-      (case fid
-        ((0) (if (jpt/json-number? a) (values (num-abs a) s "") (type-err cx fid 0 "a number")))
-        ((1) (fn-avg cx a s))
-        ((2) (fn-round cx fid a s t))
-        ((3) (fn-contains cx a (cadr vs) s))
-        ((4 19) (fn-affix cx fid a (cadr vs) s))
-        ((5) (fn-round cx fid a s nil))
-        ((6) (fn-join cx a (cadr vs) s))
-        ((7 25) (fn-keys cx fid a s))
-        ((8) (fn-length cx a s))
-        ((10 13) (fn-extreme cx fid a s))
-        ((12) (fn-merge cx vs 0 s (map)))
-        ((15) (values (first-non-null cx vs) s ""))
-        ((16) (fn-reverse cx a s))
-        ((17) (fn-sort cx a s))
-        ((20) (fn-sum cx a s))
-        ((21) (values (match a ((jp/JArr _) a) (_ (jp/JArr (vec a)))) s ""))
-        ((22) (values (to-number cx a) s ""))
-        ((23) (fn-to-string cx a s))
-        (else (values (jp/JStr (jpt/json-type-name a)) s "")))))
+  ;; Inline predicate for JSON numbers (avoids cross-module jpt/json-number? call).
+  (def- num-p? ((v jp/JVal)) -> bool
+    (match v
+      ((jp/JInt _) t)
+      ((jp/JFloat _) t)
+      ((jp/JBig _) t)
+      (_ nil)))
 
   ;; abs of a number (exact for integers).
   (def- num-abs ((a jp/JVal)) -> jp/JVal
@@ -552,68 +777,108 @@
       ((jp/JFloat x)
        (if (jpt/json-valid-number? a)
          (let ((fl (jpt/json-floor-int x)))
-           (values (int-val (if (and up (not (jpt/json-integral? a))) (+ fl 1) fl)) s ""))
+           (values (int-val (if (and up (not (jpt/json-integral? a))) (+ fl 1) fl)) s nil))
          (err cx (cat "jmespath: invalid-value: " (ps/fn-name fid) " of a non-finite number"))))
-      (_ (if (jpt/json-number? a) (values a s "") (type-err cx fid 0 "a number")))))
+      (_ (if (num-p? a) (values a s nil) (type-err cx fid 0 "a number")))))
 
-  ;; Sum as the reference implementation adds: exact while every addend is an integer, then doubles; Err when an
-  ;; element is not a number or the double sum leaves the finite range (no JSON number holds it). Returns (values sum
-  ;; steps error).
-  (def- num-sum ((cx Cx) (fid i64) (xs (vec jp/JVal)) (i i64) (iacc int) (facc f64) (flt bool) (s i64)) -> ER
+  ;; Fast unboxed fixnum sum loop for arrays of JInt, switching to float or BigInt only when needed.
+  (def- num-sum-fx ((cx Cx) (fid i64) (xs (vec jp/JVal)) (i i64) (n i64) (acc i64) (s i64)) -> ER
     (cond
-      ((fx>= i (len xs))
+      ((fx>= i n) (values (jp/JInt acc) s nil))
+      ((fx<= s 0) (out-of-steps cx))
+      (t (let ((x (at xs i)))
+           (match x
+             ((jp/JInt y)
+              (if (and (fx>= acc -288230376151711743) (fx<= acc 288230376151711743)
+                       (fx>= y -288230376151711743) (fx<= y 288230376151711743))
+                (num-sum-fx cx fid xs (fx+ i 1) n (fx+ acc y) (fx- s 1))
+                (num-sum-big cx fid xs (fx+ i 1) n (+ acc y) 0.0 nil (fx- s 1))))
+             ((jp/JFloat y) (num-sum-flt cx fid xs (fx+ i 1) n (f64+ (f64 acc) y) (fx- s 1)))
+             ((jp/JBig d) (num-sum-big cx fid xs (fx+ i 1) n (+ acc (int d)) 0.0 nil (fx- s 1)))
+             (_ (type-err cx fid 0 "an array of numbers")))))))
+
+  ;; Fast unboxed f64 sum loop once a JFloat has been encountered.
+  (def- num-sum-flt ((cx Cx) (fid i64) (xs (vec jp/JVal)) (i i64) (n i64) (facc f64) (s i64)) -> ER
+    (cond
+      ((fx>= i n)
+       (if (not (jpt/json-valid-number? (jp/JFloat facc)))
+         (err cx (cat "jmespath: invalid-value: " (ps/fn-name fid) " overflows the double range"))
+         (values (jp/JFloat facc) s nil)))
+      ((fx<= s 0) (out-of-steps cx))
+      (t (let ((x (at xs i)))
+           (match x
+             ((jp/JFloat y) (num-sum-flt cx fid xs (fx+ i 1) n (f64+ facc y) (fx- s 1)))
+             ((jp/JInt y) (num-sum-flt cx fid xs (fx+ i 1) n (f64+ facc (f64 y)) (fx- s 1)))
+             ((jp/JBig d) (num-sum-flt cx fid xs (fx+ i 1) n (f64+ facc (f64 (int d))) (fx- s 1)))
+             (_ (type-err cx fid 0 "an array of numbers")))))))
+
+  ;; General arbitrary-precision integer + float sum fallback for wide ints and JBig.
+  (def- num-sum-big ((cx Cx) (fid i64) (xs (vec jp/JVal)) (i i64) (n i64) (iacc int) (facc f64) (flt bool) (s i64)) -> ER
+    (cond
+      ((fx>= i n)
        (if (and flt (not (jpt/json-valid-number? (jp/JFloat facc))))
          (err cx (cat "jmespath: invalid-value: " (ps/fn-name fid) " overflows the double range"))
-         (values (if flt (jp/JFloat facc) (int-val iacc)) s "")))
+         (values (if flt (jp/JFloat facc) (int-val iacc)) s nil)))
       ((fx<= s 0) (out-of-steps cx))
       (t
        (let ((x (at xs i)))
          (match x
-           ((jp/JFloat y) (num-sum cx fid xs (fx+ i 1) 0 (f64+ (if flt facc (f64 iacc)) y) t (fx- s 1)))
-           (_ (if (jpt/json-number? x)
-                (if flt
-                  (num-sum cx fid xs (fx+ i 1) 0 (f64+ facc (f64-of x)) t (fx- s 1))
-                  (num-sum cx fid xs (fx+ i 1) (+ iacc (int-of x)) 0.0 nil (fx- s 1)))
+           ((jp/JFloat y) (num-sum-flt cx fid xs (fx+ i 1) n (f64+ (if flt facc (f64 iacc)) y) (fx- s 1)))
+           (_ (if (num-p? x)
+                (num-sum-big cx fid xs (fx+ i 1) n (+ iacc (int-of x)) 0.0 nil (fx- s 1))
                 (type-err cx fid 0 "an array of numbers"))))))))
 
   ;; sum of an array of numbers (0 when empty).
   (def- fn-sum ((cx Cx) (a jp/JVal) (s i64)) -> ER
     (match a
-      ((jp/JArr xs) (num-sum cx 20 xs 0 0 0.0 nil s))
+      ((jp/JArr xs) (num-sum-fx cx 20 xs 0 (len xs) 0 s))
       (_ (type-err cx 20 0 "an array of numbers"))))
 
   ;; avg of an array of numbers (null when empty), as a double; Err when the mean is not a finite double.
   (def- fn-avg ((cx Cx) (a jp/JVal) (s i64)) -> ER
     (match a
       ((jp/JArr xs)
-       (if (fx= (len xs) 0)
-         (values (cx-null cx) s "")
-         (bind ((v jp/JVal) (s1 i64) (e str)) (num-sum cx 1 xs 0 0 0.0 nil s)
-           (let ((m (jp/JFloat (f64/ (f64-of v) (f64 (len xs))))))
-             (cond
-               ((fx> (len e) 0) (values v s1 e))
-               ((jpt/json-valid-number? m) (values m s1 ""))
-               (t (err cx "jmespath: invalid-value: avg overflows the double range")))))))
+       (let ((n (len xs)))
+         (if (fx= n 0)
+           (values (cx-null cx) s nil)
+           (bind ((v jp/JVal) (s1 i64) (e (? str))) (num-sum-fx cx 1 xs 0 n 0 s)
+             (if (not (null e))
+               (values v s1 e)
+               (let ((m (jp/JFloat (f64/ (f64-of v) (f64 n)))))
+                 (if (jpt/json-valid-number? m)
+                   (values m s1 nil)
+                   (err cx "jmespath: invalid-value: avg overflows the double range"))))))))
       (_ (type-err cx 1 0 "an array of numbers"))))
 
   ;; contains: element equality for arrays, substring search for strings.
   (def- fn-contains ((cx Cx) (a jp/JVal) (b jp/JVal) (s i64)) -> ER
     (match a
       ((jp/JArr xs)
-       (let ((cost (fx+ (len xs) (fx* (len xs) (vsize b s)))))
-         (if (fx> cost s) (out-of-steps cx) (values (if (elem? xs 0 b) (cx-tru cx) (cx-fls cx)) (fx- s cost) ""))))
+       (let* ((n (len xs))
+              (cost (fx+ n (fx* n (vsize b s)))))
+         (if (fx> cost s)
+           (out-of-steps cx)
+           (let ((hit (match b ((jp/JStr y) (elem-str? xs 0 n y)) (_ (elem? xs 0 n b)))))
+             (values (if hit (cx-tru cx) (cx-fls cx)) (fx- s cost) nil)))))
       ((jp/JStr x)
        (match b
-         ((jp/JStr y) (values (if (fx>= (string-find x y 0) 0) (cx-tru cx) (cx-fls cx)) (fx- s (fx+ 1 (fxshr (len x) 6))) ""))
-         (_ (values (cx-fls cx) s ""))))
+         ((jp/JStr y) (values (if (fx>= (string-find x y 0) 0) (cx-tru cx) (cx-fls cx)) (fx- s (fx+ 1 (fxshr (len x) 6))) nil))
+         (_ (values (cx-fls cx) s nil))))
       (_ (type-err cx 3 0 "an array or a string"))))
 
-  ;; True when some element of xs[i..] equals b.
-  (def- elem? ((xs (vec jp/JVal)) (i i64) (b jp/JVal)) -> bool
+  ;; Fast string-membership scan over an array without calling json-equal?.
+  (def- elem-str? ((xs (vec jp/JVal)) (i i64) (n i64) (y str)) -> bool
     (cond
-      ((fx>= i (len xs)) nil)
-      ((jpt/json-equal? (at xs i) b) t)
-      (t (elem? xs (fx+ i 1) b))))
+      ((fx>= i n) nil)
+      ((match (at xs i) ((jp/JStr x) (equal x y)) (_ nil)) t)
+      (t (elem-str? xs (fx+ i 1) n y))))
+
+  ;; True when some element of xs[i..n) equals b.
+  (def- elem? ((xs (vec jp/JVal)) (i i64) (n i64) (b jp/JVal)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((let ((se (scalar-eq (at xs i) b))) (if (fx>= se 0) (fx= se 1) (jpt/json-equal? (at xs i) b))) t)
+      (t (elem? xs (fx+ i 1) n b))))
 
   ;; ends_with (4) and starts_with (19) on two strings.
   (def- fn-affix ((cx Cx) (fid i64) (a jp/JVal) (b jp/JVal) (s i64)) -> ER
@@ -622,7 +887,7 @@
        (match b
          ((jp/JStr y)
           (let ((ok (and (fx<= (len y) (len x)) (string-eq-at x (if (fx= fid 4) (fx- (len x) (len y)) 0) y))))
-            (values (if ok (cx-tru cx) (cx-fls cx)) (fx- s (fx+ 1 (fxshr (len y) 6))) "")))
+            (values (if ok (cx-tru cx) (cx-fls cx)) (fx- s (fx+ 1 (fxshr (len y) 6))) nil)))
          (_ (type-err cx fid 1 "a string"))))
       (_ (type-err cx fid 0 "a string"))))
 
@@ -643,7 +908,7 @@
                 ((not ok) (type-err cx 6 1 "an array of strings"))
                 ((fx> total 67108864) (err cx "jmespath: invalid-value: join result exceeds 64 MiB"))
                 ((fx> cost s) (out-of-steps cx))
-                (t (values (jp/JStr (string-join parts glue)) (fx- s cost) ""))))))
+                (t (values (jp/JStr (string-join parts glue)) (fx- s cost) nil))))))
          (_ (type-err cx 6 1 "an array of strings"))))
       (_ (type-err cx 6 0 "a string"))))
 
@@ -659,64 +924,93 @@
   (def- fn-keys ((cx Cx) (fid i64) (a jp/JVal) (s i64)) -> ER
     (match a
       ((jp/JObj m)
-       (let ((ks (map-keys m)))
-         (values (jp/JArr (apply vec (if (fx= fid 7) (key-strs ks nil) (reverse (push-vals m ks nil))))) (fx- s (len m)) "")))
+       (let ((n (len m)))
+         (if (fx= n 0)
+           (values (jp/JArr (vec)) s nil)
+           (let ((ks (map-keys m)))
+             (values (jp/JArr (if (fx= fid 7)
+                                (fill-key-strs ks 0 (vec-make n (cx-null cx)))
+                                (fill-obj-vals m ks 0 (vec-make n (cx-null cx)))))
+                     (fx- s n) nil)))))
       (_ (type-err cx fid 0 "an object"))))
 
-  ;; Member names as string values.
-  (def- key-strs ((ks (list str)) (acc (list jp/JVal))) -> (list jp/JVal)
-    (if (null ks) (reverse acc) (key-strs (cdr ks) (cons (jp/JStr (car ks)) acc))))
+  ;; Fills out with JStr wrappers for keys ks.
+  (def- fill-key-strs ((ks (list str)) (i i64) (out (!vec jp/JVal))) -> (vec jp/JVal)
+    (if (null ks) out (fill-key-strs (cdr ks) (fx+ i 1) (put out i (jp/JStr (car ks))))))
+
+  ;; Fills out with member values of m in key order.
+  (def- fill-obj-vals ((m (map str jp/JVal)) (ks (list str)) (i i64) (out (!vec jp/JVal))) -> (vec jp/JVal)
+    (if (null ks) out (fill-obj-vals m (cdr ks) (fx+ i 1) (put out i (get m (car ks))))))
 
   ;; length: code points of a string, elements of an array, members of an object.
   (def- fn-length ((cx Cx) (a jp/JVal) (s i64)) -> ER
     (match a
-      ((jp/JStr x) (values (jp/JInt (jpt/json-codepoints x)) (fx- s (fxshr (len x) 6)) ""))
-      ((jp/JArr xs) (values (jp/JInt (len xs)) s ""))
-      ((jp/JObj m) (values (jp/JInt (len m)) s ""))
+      ((jp/JStr x) (values (jp/JInt (jpt/json-codepoints x)) (fx- s (fxshr (len x) 6)) nil))
+      ((jp/JArr xs) (values (jp/JInt (len xs)) s nil))
+      ((jp/JObj m) (values (jp/JInt (len m)) s nil))
       (_ (type-err cx 8 0 "a string, an array or an object"))))
 
-  ;; max (10) and min (13) of an array of numbers or of strings (null when empty).
+  ;; max (10) and min (13) of an array of numbers or of strings (null when empty) in a single pass.
   (def- fn-extreme ((cx Cx) (fid i64) (a jp/JVal) (s i64)) -> ER
     (match a
       ((jp/JArr xs)
-       (cond
-         ((fx= (len xs) 0) (values (cx-null cx) s ""))
-         ((not (homogeneous? xs)) (type-err cx fid 0 "an array of numbers or an array of strings"))
-         (t (values (extreme-loop xs 1 (at xs 0) (fx= fid 10)) (fx- s (len xs)) ""))))
+       (let ((n (len xs)))
+         (if (fx= n 0)
+           (values (cx-null cx) s nil)
+           (let* ((x0 (at xs 0)) (k (kind-of x0)))
+             (if (fx= k 0)
+               (type-err cx fid 0 "an array of numbers or an array of strings")
+               (bind ((ok bool) (best jp/JVal)) (extreme-one-pass xs 1 n k x0 (fx= fid 10))
+                 (if ok
+                   (values best (fx- s n) nil)
+                   (type-err cx fid 0 "an array of numbers or an array of strings"))))))))
       (_ (type-err cx fid 0 "an array of numbers or an array of strings"))))
 
-  ;; Extreme element of xs[i..] given the best so far (the first one on ties).
-  (def- extreme-loop ((xs (vec jp/JVal)) (i i64) (b jp/JVal) (max? bool)) -> jp/JVal
-    (if (fx>= i (len xs))
-      b
-      (let ((c (order (at xs i) b)))
-        (extreme-loop xs (fx+ i 1) (if (if max? (fx> c 0) (fx< c 0)) (at xs i) b) max?))))
+  ;; Validates homogeneity and tracks the extreme element of xs[i..n) in a single pass.
+  (def- extreme-one-pass ((xs (vec jp/JVal)) (i i64) (n i64) (k i64) (b jp/JVal) (max? bool)) -> (values bool jp/JVal)
+    (if (fx>= i n)
+      (values t b)
+      (let ((x (at xs i)))
+        (if (not (fx= (kind-of x) k))
+          (values nil b)
+          (let ((c (order x b)))
+            (extreme-one-pass xs (fx+ i 1) n k (if (if max? (fx> c 0) (fx< c 0)) x b) max?))))))
 
   ;; True when xs holds only numbers or only strings.
   (def- homogeneous? ((xs (vec jp/JVal))) -> bool
     (let ((k (kind-of (at xs 0))))
-      (and (fx> k 0) (same-kind? xs 1 k))))
+      (and (fx> k 0) (same-kind? xs 1 (len xs) k))))
 
   ;; Sort kind: 1 number, 2 string, 0 other.
   (def- kind-of ((v jp/JVal)) -> i64
     (match v
+      ((jp/JInt _) 1)
+      ((jp/JFloat _) 1)
       ((jp/JStr _) 2)
-      (_ (if (jpt/json-number? v) 1 0))))
+      ((jp/JBig _) 1)
+      (_ 0)))
 
-  ;; True when xs[i..] all have kind k.
-  (def- same-kind? ((xs (vec jp/JVal)) (i i64) (k i64)) -> bool
+  ;; True when xs[i..n) all have kind k.
+  (def- same-kind? ((xs (vec jp/JVal)) (i i64) (n i64) (k i64)) -> bool
     (cond
-      ((fx>= i (len xs)) t)
-      ((fx= (kind-of (at xs i)) k) (same-kind? xs (fx+ i 1) k))
+      ((fx>= i n) t)
+      ((fx= (kind-of (at xs i)) k) (same-kind? xs (fx+ i 1) n k))
       (t nil)))
 
-  ;; merge: members of the later objects win.
-  (def- fn-merge ((cx Cx) (vs (list jp/JVal)) (i i64) (s i64) (acc (map str jp/JVal))) -> ER
+  ;; merge: members of the later objects win, updating an affine !map in place.
+  (def- fn-merge ((cx Cx) (vs (list jp/JVal)) (i i64) (s i64) (acc (!map str jp/JVal))) -> ER
     (if (null vs)
-      (values (jp/JObj acc) s "")
+      (values (jp/JObj acc) s nil)
       (match (car vs)
-        ((jp/JObj m) (if (fx> (len m) s) (out-of-steps cx) (fn-merge cx (cdr vs) (fx+ i 1) (fx- s (fx+ 1 (len m))) (map-merge acc m))))
+        ((jp/JObj m)
+         (if (fx> (len m) s)
+           (out-of-steps cx)
+           (fn-merge cx (cdr vs) (fx+ i 1) (fx- s (fx+ 1 (len m))) (merge-into acc m (map-keys m)))))
         (_ (type-err cx 12 i "an object")))))
+
+  ;; Copies every entry of src into affine dst in place.
+  (def- merge-into ((dst (!map str jp/JVal)) (src (map str jp/JVal)) (ks (list str))) -> (!map str jp/JVal)
+    (if (null ks) dst (merge-into (put dst (car ks) (get src (car ks))) src (cdr ks))))
 
   ;; First argument that is not null, else null.
   (def- first-non-null ((cx Cx) (vs (list jp/JVal))) -> jp/JVal
@@ -728,20 +1022,26 @@
   ;; reverse of an array, or of a string by code points.
   (def- fn-reverse ((cx Cx) (a jp/JVal) (s i64)) -> ER
     (match a
-      ((jp/JArr xs) (values (jp/JArr (apply vec (push-vec xs 0 nil))) (fx- s (len xs)) ""))
-      ((jp/JStr x) (values (jp/JStr (rev-cps x)) (fx- s (fx+ 1 (fxshr (len x) 6))) ""))
+      ((jp/JArr xs)
+       (let ((n (len xs)))
+         (values (jp/JArr (if (fx<= n 1) xs (rev-vec xs 0 n (vec-make n (cx-null cx))))) (fx- s n) nil)))
+      ((jp/JStr x) (values (jp/JStr (rev-cps x)) (fx- s (fx+ 1 (fxshr (len x) 6))) nil))
       (_ (type-err cx 16 0 "an array or a string"))))
+
+  ;; Copies xs into out in reverse order.
+  (def- rev-vec ((xs (vec jp/JVal)) (i i64) (n i64) (out (!vec jp/JVal))) -> (vec jp/JVal)
+    (if (fx>= i n) out (rev-vec xs (fx+ i 1) n (put out (fx- (fx- n 1) i) (at xs i)))))
 
   ;; x with its UTF-8 code points in reverse order.
   (def- rev-cps ((x str)) -> str
     (strbuf-to-str (rev-loop x (len x) (strbuf-new (len x)))))
 
-  ;; Copies code points ending before j, last first.
+  ;; Copies code points ending before j, last first, without allocating per-codepoint substrings.
   (def- rev-loop ((x str) (j i64) (out !strbuf)) -> !strbuf
     (if (fx<= j 0)
       out
       (let ((st (cp-start x (fx- j 1))))
-        (rev-loop x st (strbuf-push-str! out (sub x st j))))))
+        (rev-loop x st (strbuf-push-slice! out x st j)))))
 
   ;; Start of the code point containing byte i.
   (def- cp-start ((x str) (i i64)) -> i64
@@ -751,15 +1051,12 @@
   (def- fn-sort ((cx Cx) (a jp/JVal) (s i64)) -> ER
     (match a
       ((jp/JArr xs)
-       (cond
-         ((fx= (len xs) 0) (values a s ""))
-         ((not (homogeneous? xs)) (type-err cx 17 0 "an array of numbers or an array of strings"))
-         (t (sorted-result cx (cdr (msort (self-pairs xs 0 nil))) s))))
+       (let ((n (len xs)))
+         (cond
+           ((fx= n 0) (values a s nil))
+           ((not (homogeneous? xs)) (type-err cx 17 0 "an array of numbers or an array of strings"))
+           (t (sort-kv cx (pack-self-kv xs 0 n (vec-make (fxshl n 1) (cx-null cx))) n s)))))
       (_ (type-err cx 17 0 "an array of numbers or an array of strings"))))
-
-  ;; (x . x) pairs of xs, in order.
-  (def- self-pairs ((xs (vec jp/JVal)) (i i64) (acc (list (pair jp/JVal jp/JVal)))) -> (list (pair jp/JVal jp/JVal))
-    (if (fx>= i (len xs)) (reverse acc) (self-pairs xs (fx+ i 1) (cons (cons (at xs i) (at xs i)) acc))))
 
   ;; to_number: numbers unchanged, strings holding a JSON number parsed, anything else null.
   (def- to-number ((cx Cx) (a jp/JVal)) -> jp/JVal
@@ -768,18 +1065,18 @@
        (if (fx> (len x) 4400)
          (cx-null cx)
          (match (jp/jval-parse x)
-           ((res/Ok v) (if (jpt/json-number? v) v (cx-null cx)))
+           ((res/Ok v) (if (num-p? v) v (cx-null cx)))
            ((res/Err _) (cx-null cx)))))
-      (_ (if (jpt/json-number? a) a (cx-null cx)))))
+      (_ (if (num-p? a) a (cx-null cx)))))
 
   ;; to_string: strings unchanged, anything else as compact JSON (its size budgeted first).
   (def- fn-to-string ((cx Cx) (a jp/JVal) (s i64)) -> ER
     (match a
-      ((jp/JStr _) (values a s ""))
+      ((jp/JStr _) (values a s nil))
       (_
        (let ((n (vsize a s)))
          (if (fx> n s)
            (out-of-steps cx)
            (match (jp/jval-stringify a)
-             ((res/Ok txt) (values (jp/JStr txt) (fx- s (fx+ n (fxshr (len txt) 6))) ""))
+             ((res/Ok txt) (values (jp/JStr txt) (fx- s (fx+ n (fxshr (len txt) 6))) nil))
              ((res/Err e) (err cx (cat "jmespath: invalid-value: to_string: " e))))))))))

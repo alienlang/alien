@@ -9,7 +9,7 @@
     stack-top stack-at push-open pop-open stack-index remove-from-stack stack-insert-at stack-replace
     afl-push afl-push-marker afl-clear-to-marker afl-index afl-remove afl-at afl-set afl-insert
     in-scope node-in-scope heading-in-scope last-tag-index boundary? special-tag? gen-implied gen-implied-thorough pop-until-tag pop-until-node
-    pop-until-heading close-p insert-loc append-child insert-before detach-node insert-chars insert-comment
+    pop-until-heading close-p insert-loc append-child insert-before detach-node insert-chars insert-chars-fast insert-comment
     create-element clone-element insert-element insert-node-at reset-mode reconstruct-afe html-elem? is-tag?
     special? set-reg reg ws-only? first-non-ws text-append-piece node-magic set-redo redo-at set-use insert-ws-runs)
   (import html5_tags :as tg)
@@ -58,37 +58,37 @@
                                        (t (me me (cdr xs) (+ i 1)))))))
         (go go names 0))))
 
-  ;; Number of 6-word attribute records in a flat token attribute list.
+  ;; Number of 6-word attribute records in a flat token attribute list (fast-paths empty list).
   (def acount ((xs (list i64))) -> i64
-    (fx/ (length xs) 6))
+    (if (null xs) 0 (fx/ (length xs) 6)))
 
-  ;; Expands to a register read.
+  ;; Expands to a register read (canonical 1-token `at` keeps Wasm32 and native codegen compact).
   (defmacro reg (m name)
-    (list 'i64-vec-ref m (list 'rg name)))
+    (list 'at m (list 'rg name)))
 
   ;; Expands to a register write returning the vector.
   (defmacro set-reg (m name v)
-    (list 'i64-vec-set m (list 'rg name) v))
+    (list 'put m (list 'rg name) v))
 
   ;; Expands to the node kind (0 document, 1 element, 2 text, 3 comment, 4 doctype).
   (defmacro nd-kind (m id)
-    (list 'fxand (list 'i64-vec-ref m id) 15))
+    (list 'fxand (list 'at m id) 15))
 
   ;; Expands to the namespace of a node (0 HTML, 1 SVG, 2 MathML).
   (defmacro nd-ns (m id)
-    (list 'fxand (list 'fxshr (list 'i64-vec-ref m id) 4) 3))
+    (list 'fxand (list 'fxshr (list 'at m id) 4) 3))
 
   ;; Expands to the tag id of an element.
   (defmacro nd-tag (m id)
-    (list 'i64-vec-ref m (list 'fx+ id 1)))
+    (list 'at m (list 'fx+ id 1)))
 
   ;; Expands to a read of a named node field.
   (defmacro nd-get (m id f)
-    (list 'i64-vec-ref m (list 'fx+ id (list 'fo f))))
+    (list 'at m (list 'fx+ id (list 'fo f))))
 
   ;; Expands to a write of a named node field returning the vector.
   (defmacro nd-set (m id f v)
-    (list 'i64-vec-set m (list 'fx+ id (list 'fo f)) v))
+    (list 'put m (list 'fx+ id (list 'fo f)) v))
 
   ;; Base of every node record's first word (plus kind, namespace and flags in the low 10 bits). It is negative and
   ;; far below -1024 while every other arena word is at least -2 (class Bloom words are non-negative), so a header
@@ -176,19 +176,20 @@
            ((m2 !i64-vec) (copy-into (i64-vec-make nc -1) m 0 h)))
       (set-reg (set-reg m2 heap (fx+ h w)) tmp0 h)))
 
-  ;; Allocates a node record of kind/ns/tag, enforcing max-nodes; the id is left in tmp0. Link fields need no
-  ;; writes: words above the heap top are always -1 (fresh vectors and grown copies are filled with -1).
+  ;; Allocates a node record of kind/ns/tag, enforcing max-nodes; the id is left in tmp0. Inlines the fast bump
+  ;; path and straight-line zeros fields 10..13 (avoiding fill-range call overhead on every node).
   (def node-new ((m !i64-vec) (kind i64) (ns i64) (tag i64)) -> !i64-vec
     (let ((cnt (reg m nodes)))
       (if (fx>= cnt (reg m lim-nodes))
         (set-reg (set-reg (reset-trash m) err 1) tmp0 (trash))
-        (let* (((m1 !i64-vec) (alloc m (node-words)))
+        (let* ((h (reg m heap)) (nh (fx+ h 14))
+               ((m1 !i64-vec) (if (fx<= nh (len m)) (set-reg (set-reg m heap nh) tmp0 h) (alloc m 14)))
                (id (reg m1 tmp0)))
           (if (fx= id (trash)) m1
-            (let* (((m2 !i64-vec) (i64-vec-set (i64-vec-set m1 id (fx+ (node-magic) (fx+ kind (fx* ns 16)))) (fx+ id 1) tag))
-                   ((m4 !i64-vec) (fill-range m2 (fx+ id 10) (fx+ id 14) 0))
-                   ((m5 !i64-vec) (if (fx= kind 1) (nd-set m4 id x 0) m4)))
-              (set-reg (set-reg (nd-set m5 id z 0) nodes (fx+ cnt 1)) tmp0 id)))))))
+            (let* (((m2 !i64-vec) (put (put m1 id (fx+ (node-magic) (fx+ kind (fx* ns 16)))) (fx+ id 1) tag))
+                   ((m3 !i64-vec) (put (put (put (put m2 (fx+ id 10) 0) (fx+ id 11) 0) (fx+ id 12) 0) (fx+ id 13) 0))
+                   ((m4 !i64-vec) (if (fx= kind 1) (put m3 (fx+ id 7) 0) m3)))
+              (set-reg (set-reg (put m4 (fx+ id 9) 0) nodes (fx+ cnt 1)) tmp0 id)))))))
 
   ;; Allocates a 4-word text piece (src a b next) and leaves its address in tmp0.
   (def text-ref-new ((m !i64-vec) (src i64) (a i64) (b i64)) -> !i64-vec
@@ -253,12 +254,12 @@
 
   ;; Expands to a test that node is an HTML-namespace element (a builtin read, so the vector stays unique).
   (defmacro html-elem? (m node)
-    (list 'fx= (list 'fxand (list 'i64-vec-ref m node) 63) 1))
+    (list 'fx= (list 'fxand (list 'at m node) 63) 1))
 
   ;; Expands to a test that node is an HTML element with tag id t0.
   (defmacro is-tag? (m node t0)
-    (list 'and (list 'fx= (list 'fxand (list 'i64-vec-ref m node) 63) 1)
-          (list 'fx= (list 'i64-vec-ref m (list 'fx+ node 1)) t0)))
+    (list 'and (list 'fx= (list 'fxand (list 'at m node) 63) 1)
+          (list 'fx= (list 'at m (list 'fx+ node 1)) t0)))
 
   ;; True when an element of namespace ns and tag t0 is in the special category (13.2.4.2).
   (def special-tag? ((ns i64) (t0 i64)) -> bool
@@ -273,15 +274,15 @@
 
   ;; Expands to the current node (top of the stack of open elements), or the trash record 48 on an empty stack.
   (defmacro stack-top (m)
-    (list 'let (list (list 'stk--sp (list 'i64-vec-ref m (list 'rg 'sp))))
+    (list 'let (list (list 'stk--sp (list 'at m (list 'rg 'sp))))
           (list 'if (list 'fx> 'stk--sp 0)
-                (list 'i64-vec-ref m (list 'fx+ (list 'i64-vec-ref m (list 'rg 'stack)) (list 'fx- 'stk--sp 1))) 48)))
+                (list 'at m (list 'fx+ (list 'at m (list 'rg 'stack)) (list 'fx- 'stk--sp 1))) 48)))
 
   ;; Expands to stack entry i (0 is the bottom), or the trash record 48 when i is out of range.
   (defmacro stack-at (m i)
     (list 'let (list (list 'stk--i i))
-          (list 'if (list 'and (list 'fx>= 'stk--i 0) (list 'fx< 'stk--i (list 'i64-vec-ref m (list 'rg 'sp))))
-                (list 'i64-vec-ref m (list 'fx+ (list 'i64-vec-ref m (list 'rg 'stack)) 'stk--i)) 48)))
+          (list 'if (list 'and (list 'fx>= 'stk--i 0) (list 'fx< 'stk--i (list 'at m (list 'rg 'sp))))
+                (list 'at m (list 'fx+ (list 'at m (list 'rg 'stack)) 'stk--i)) 48)))
 
   ;; Pushes node onto the stack of open elements, recording error 2 instead past max-depth.
   (def push-open ((m !i64-vec) (node i64)) -> !i64-vec
@@ -354,7 +355,7 @@
 
   ;; Expands to active formatting entry i (-1 is a marker).
   (defmacro afl-at (m i)
-    (list 'i64-vec-ref m (list 'fx+ (list 'i64-vec-ref m (list 'rg 'afl)) i)))
+    (list 'at m (list 'fx+ (list 'at m (list 'rg 'afl)) i)))
 
   ;; Overwrites active formatting entry i.
   (def afl-set ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
@@ -688,15 +689,17 @@
         (if (is-tag? m node t0) (set-reg m res i) (last-tag-index m t0 (fx- i 1))))))
 
   ;; Computes the appropriate place for inserting a node (13.2.6.1) into tmp0 (parent) and tmp1 (reference child or
-  ;; -1 to append), applying foster parenting when enabled. target -1 means the current node.
+  ;; -1 to append), applying foster parenting when enabled. Checks foster==0 first on the common path.
   (def insert-loc ((m !i64-vec) (target0 i64)) -> !i64-vec
-    (let* ((target (if (fx< target0 0) (stack-top m) target0))
-           (t0 (nd-tag m target)))
-      (if (and (fx= (reg m foster) 1) (html-elem? m target)
-               (or (fx= t0 (tg/tag table)) (fx= t0 (tg/tag tbody)) (fx= t0 (tg/tag tfoot)) (fx= t0 (tg/tag thead))
-                   (fx= t0 (tg/tag tr))))
-        (foster-loc m)
-        (set-reg (set-reg m tmp0 target) tmp1 -1))))
+    (let ((target (if (fx< target0 0) (stack-top m) target0)))
+      (if (fx= (reg m foster) 0)
+        (set-reg (set-reg m tmp0 target) tmp1 -1)
+        (let ((t0 (nd-tag m target)))
+          (if (and (html-elem? m target)
+                   (or (fx= t0 (tg/tag table)) (fx= t0 (tg/tag tbody)) (fx= t0 (tg/tag tfoot)) (fx= t0 (tg/tag thead))
+                       (fx= t0 (tg/tag tr))))
+            (foster-loc m)
+            (set-reg (set-reg m tmp0 target) tmp1 -1))))))
 
   ;; Foster-parenting branch of the insertion location: inside the last template, before the last table, or at the end
   ;; of the element above the last table.
@@ -777,6 +780,35 @@
   (def- skip-non-ws ((x str) (i i64) (b i64)) -> i64
     (if (or (fx>= i b) (tok/tok-ws? (byte x i))) i (skip-non-ws x (fx+ i 1) b)))
 
+  ;; Appends a brand-new unattached node (parent=-1, next=-1 already) as the last child of par.
+  (def- append-fresh ((m !i64-vec) (par i64) (node i64)) -> !i64-vec
+    (let* ((lst (nd-get m par last))
+           ((m1 !i64-vec) (nd-set (nd-set m node parent par) node prev lst))
+           ((m2 !i64-vec) (if (fx< lst 0) (nd-set m1 par first node) (nd-set m1 lst next node))))
+      (nd-set m2 par last node)))
+
+  ;; Fast-path character insertion when foster==0 and the current open element is a non-document HTML element.
+  ;; Allocates text node + first piece in a single bump check when starting a new text node; delegates edge cases to insert-chars.
+  (def insert-chars-fast ((m !i64-vec) (src i64) (a i64) (b i64)) -> !i64-vec
+    (if (fx>= a b) m
+      (let* ((par (stack-top m)) (h (reg m heap)) (cap (len m)))
+        (if (or (fx= (nd-kind m par) 0) (fx> (fx+ h 18) cap))
+          (insert-chars m src a b)
+          (let ((before (nd-get m par last)))
+            (if (and (fx>= before 0) (fx= (nd-kind m before) 2))
+              (let* (((m1 !i64-vec) (put (put (put (put (set-reg m heap (fx+ h 4)) h src) (fx+ h 1) a) (fx+ h 2) b) (fx+ h 3) -1))
+                     (lp (nd-get m1 before y)) (tl (nd-get m1 before z))
+                     ((m2 !i64-vec) (if (fx< lp 0) (nd-set m1 before x h) (put m1 (fx+ lp 3) h))))
+                (nd-set (nd-set m2 before y h) before z (fx+ tl (fx- b a))))
+              (let ((cnt (reg m nodes)))
+                (if (fx>= cnt (reg m lim-nodes))
+                  (insert-chars m src a b)
+                  (let* ((p h) (tx (fx+ h 4))
+                         ((m1 !i64-vec) (put (put (put (put (set-reg m heap (fx+ h 18)) p src) (fx+ p 1) a) (fx+ p 2) b) (fx+ p 3) -1))
+                         ((m2 !i64-vec) (put (put (put (put (put m1 tx (fx+ (node-magic) 2)) (fx+ tx 1) 0) (fx+ tx 7) p) (fx+ tx 8) p) (fx+ tx 9) (fx- b a)))
+                         ((m3 !i64-vec) (set-reg (put (put (put (put m2 (fx+ tx 10) 0) (fx+ tx 11) 0) (fx+ tx 12) 0) (fx+ tx 13) 0) nodes (fx+ cnt 1))))
+                    (append-fresh m3 par tx))))))))))
+
   ;; Inserts character data (13.2.6.1 "insert a character"), merging into an adjacent preceding text node and dropping
   ;; text whose location is the Document.
   (def insert-chars ((m !i64-vec) (src i64) (a i64) (b i64)) -> !i64-vec
@@ -791,19 +823,24 @@
               (text-append-piece m2 before p (fx- b a))
               (let* (((m3 !i64-vec) (node-new m2 2 0 0)) (tx (reg m3 tmp0))
                      ((m4 !i64-vec) (text-append-piece m3 tx p (fx- b a))))
-                (insert-before m4 par tx ref))))))))
+                (if (fx< ref 0) (append-fresh m4 par tx) (insert-before m4 par tx ref)))))))))
 
   ;; Inserts a comment carrying a string reference under par (or at the appropriate place when par is -1).
   (def insert-comment ((m !i64-vec) (src i64) (a i64) (b i64) (par0 i64)) -> !i64-vec
     (let* (((m1 !i64-vec) (node-new m 3 0 0)) (c (reg m1 tmp0))
            ((m2 !i64-vec) (nd-set (nd-set (nd-set m1 c x src) c y a) c z b)))
-      (if (fx>= par0 0) (append-child m2 par0 c)
-        (let (((m3 !i64-vec) (insert-loc m2 -1)))
-          (insert-node-at m3 c)))))
+      (if (fx>= par0 0) (append-fresh m2 par0 c)
+        (let* (((m3 !i64-vec) (insert-loc m2 -1)) (par (reg m3 tmp0)) (ref (reg m3 tmp1)))
+          (if (fx< ref 0) (append-fresh m3 par c) (insert-before m3 par c ref))))))
 
-  ;; Copies token attributes (6-word records from a flat list of integers) into a freshly allocated block.
+  ;; Copies token attributes (6-word records from a flat list of integers) into a freshly allocated block, one record per step.
   (def- write-attrs ((m !i64-vec) (p i64) (xs (list i64))) -> !i64-vec
-    (if (null xs) m (write-attrs (i64-vec-set m p (car xs)) (fx+ p 1) (cdr xs))))
+    (if (null xs) m
+      (let* ((a0 (car xs)) (r1 (cdr xs)) (a1 (car r1)) (r2 (cdr r1)) (a2 (car r2)) (r3 (cdr r2))
+             (a3 (car r3)) (r4 (cdr r3)) (a4 (car r4)) (r5 (cdr r4)) (a5 (car r5))
+             ((m1 !i64-vec) (put (put (put (put (put (put m p a0) (fx+ p 1) a1) (fx+ p 2) a2)
+                                          (fx+ p 3) a3) (fx+ p 4) a4) (fx+ p 5) a5)))
+        (write-attrs m1 (fx+ p 6) (cdr r5)))))
 
   ;; Creates an element for a token (13.2.6.1) with attrs as a flat list of 6-word records, setting the HTML
   ;; integration point flag (bit 256) for SVG foreignObject, desc and title and annotation-xml with an HTML encoding.
@@ -845,14 +882,22 @@
     (if (fx<= k 0) m (let ((v (i64-vec-ref m a))) (copy-words (i64-vec-set m b v) (fx+ a 1) (fx+ b 1) (fx- k 1)))))
 
   ;; Inserts a newly created element at the appropriate place and pushes it (13.2.6.1 "insert an HTML element" and
-  ;; "insert a foreign element"); the element is left in tmp0.
+  ;; "insert a foreign element"); fast-paths foster==0 to skip insert-loc and detach-node.
   (def insert-element ((m !i64-vec) (s str) (strs (pvec str)) (t0 i64) (ns i64) (attrs (list i64)) (cnt i64)) -> !i64-vec
-    (let* (((m1 !i64-vec) (insert-loc m -1))
-           (par (reg m1 tmp0)) (ref (reg m1 tmp1))
-           ((m2 !i64-vec) (create-element m1 s strs t0 ns attrs cnt))
-           (e (reg m2 tmp0))
-           ((m3 !i64-vec) (push-open (insert-before m2 par e ref) e)))
-      (set-reg m3 tmp0 e)))
+    (if (fx= (reg m foster) 0)
+      (let* ((par (stack-top m))
+             ((m2 !i64-vec) (create-element m s strs t0 ns attrs cnt))
+             (e (reg m2 tmp0))
+             ((m3 !i64-vec) (push-open (if (fx= e 48) (append-child m2 par e) (append-fresh m2 par e)) e)))
+        (set-reg m3 tmp0 e))
+      (let* (((m1 !i64-vec) (insert-loc m -1))
+             (par (reg m1 tmp0)) (ref (reg m1 tmp1))
+             ((m2 !i64-vec) (create-element m1 s strs t0 ns attrs cnt))
+             (e (reg m2 tmp0))
+             ((m3 !i64-vec) (push-open (if (fx< ref 0)
+                                         (if (fx= e 48) (append-child m2 par e) (append-fresh m2 par e))
+                                         (insert-before m2 par e ref)) e)))
+        (set-reg m3 tmp0 e))))
 
   ;; Selects the insertion mode for a stack node (13.2.4.1 reset), returning -1 to keep walking down.
   (defmacro reset-pick (m node i last?)
