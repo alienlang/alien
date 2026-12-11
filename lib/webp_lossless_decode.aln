@@ -28,15 +28,27 @@
                 (find-chunk s n next (fx- left 1) data stop)))
              (t (find-chunk s n next (fx- left 1) start end)))))))
 
-  ;; Packs straight RGBA bytes directly into affine !u8-vec via chunked bytes-from-tvec + R4 u8-vec-swizzle4.
+  ;; Copies packed i32 words src[wi..we) into affine !u8-vec out[doff..) with zero heap allocation (4x unrolled + tail).
+  (def- copy-i32-u8! ((src i32-vec) (wi i64) (we i64) (out !u8-vec) (doff i64)) -> !u8-vec
+    (cond
+      ((fx<= (fx+ wi 4) we)
+       (let* (((o1 !u8-vec) (u8-vec-set-u32 out doff (fxand (i32-vec-ref src wi) 4294967295)))
+              ((o2 !u8-vec) (u8-vec-set-u32 o1 (fx+ doff 4) (fxand (i32-vec-ref src (fx+ wi 1)) 4294967295)))
+              ((o3 !u8-vec) (u8-vec-set-u32 o2 (fx+ doff 8) (fxand (i32-vec-ref src (fx+ wi 2)) 4294967295)))
+              ((o4 !u8-vec) (u8-vec-set-u32 o3 (fx+ doff 12) (fxand (i32-vec-ref src (fx+ wi 3)) 4294967295))))
+         (copy-i32-u8! src (fx+ wi 4) we o4 (fx+ doff 16))))
+      ((fx< wi we)
+       (copy-i32-u8! src (fx+ wi 1) we (u8-vec-set-u32 out doff (fxand (i32-vec-ref src wi) 4294967295)) (fx+ doff 4)))
+      (t out)))
+
+  ;; Packs straight RGBA bytes directly into affine !u8-vec via L1-chunked zero-alloc copy + R4 u8-vec-swizzle4.
   (def- rgba-u8! ((src i32-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
     (if (fx>= i n)
       out
       (let* ((rem (fx- n i))
-             (cnt (if (fx> rem 8192) 8192 rem))
+             (cnt (if (fx> rem 4096) 4096 rem))
              (off (fxshl i 2))
-             (s (bytes-from-tvec src i cnt))
-             ((o1 !u8-vec) (u8-vec-copy-str out off s))
+             ((o1 !u8-vec) (copy-i32-u8! src i (fx+ i cnt) out off))
              ((o2 !u8-vec) (u8-vec-swizzle4 o1 off o1 off 1546 cnt)))
         (rgba-u8! src (fx+ i cnt) n o2))))
 
