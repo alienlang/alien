@@ -4290,8 +4290,12 @@ fn xa_air_rt_w1d_sslot_tls13_ops() -> Val {
                             sym("i32"),
                             vec![
                                 sym("xor"),
-                                vec![sym("load"), sym("i32"), sym("ivbuf"), 4],
-                                vec![sym("bswap32"), vec![sym("trunc"), sym("i32"), vec![sym("shr"), sym("seq"), 32]]]
+                                vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i32"), sym("ivbuf"), 4]],
+                                vec![
+                                    sym("zext"),
+                                    sym("i64"),
+                                    vec![sym("bswap32"), vec![sym("trunc"), sym("i32"), vec![sym("shr"), sym("seq"), 32]]]
+                                ]
                             ]
                         ]
                     ],
@@ -4305,8 +4309,8 @@ fn xa_air_rt_w1d_sslot_tls13_ops() -> Val {
                             sym("i32"),
                             vec![
                                 sym("xor"),
-                                vec![sym("load"), sym("i32"), sym("ivbuf"), 8],
-                                vec![sym("bswap32"), vec![sym("trunc"), sym("i32"), sym("seq")]]
+                                vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i32"), sym("ivbuf"), 8]],
+                                vec![sym("zext"), sym("i64"), vec![sym("bswap32"), vec![sym("trunc"), sym("i32"), sym("seq")]]]
                             ]
                         ]
                     ],

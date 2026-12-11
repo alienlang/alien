@@ -5138,7 +5138,23 @@ function xaBeWasmVShadowOne(f, maxSlots, availBytes, mc) {
         }
       })()
   );
-  const scan = ((availBytes <= 0n) ? null : xaBeWasmScanFn(blks, 0n, nb, mc, 0n, 0n, new Map(), null, null));
+  const fnRes = (() => {
+    const info = (
+      ((mc === null) || ((mc.get("fns") ?? null) === null))
+        ? null
+        : xaBeWasmFnInfo(xaAirFnName(f), mc)
+    );
+    if ((info === null)) {
+      return xaBeWasmResVts(xaAirFnRets(f));
+    } else {
+      return xaBeWasmInfoRvts(info);
+    }
+  })();
+  const scan = (
+    (availBytes <= 0n)
+      ? null
+      : xaBeWasmScanFn(blks, 0n, nb, fnRes, mc, 0n, 0n, new Map(), null, null)
+  );
   const s = ((scan === null) ? 0n : nth(0n, scan));
   const r = ((scan === null) ? 0n : nth(1n, scan));
   const hasCall = ((scan === null) ? null : nth(4n, scan));

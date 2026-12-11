@@ -6228,6 +6228,28 @@ fun xaBeX64SelftestC17(s: Any?): Any? {
                 xaBeX64IrHasExactOpP(mp, listOf(6L, "ge", 10L)) != null &&
                 !(xaBeX64IrHasOpP(mp, 10L) != null))
         } != null &&
+        run {
+            val p2SetccMp = xaBeX64LivenessOpt(
+                listOf(
+                    listOf(0L, "xfn_setcc_mp2"),
+                    listOf(10L, 9L, 0L),
+                    listOf(5L, "e", 10L),
+                    listOf(22L, 7L, 6L),
+                    listOf(140L, "l", 8L),
+                    listOf(141L, 8L),
+                    listOf(10L, 8L, 0L),
+                    listOf(6L, "e", 10L),
+                    listOf(1L, 0L, 8L),
+                    listOf(21L),
+                    listOf(0L, 10L),
+                    listOf(14L, 0L, 8L, 5L),
+                    listOf(21L)
+                )
+            )
+            (xaBeX64IrHasExactOpP(p2SetccMp, listOf(140L, "l", 8L)) != null &&
+                xaBeX64IrHasExactOpP(p2SetccMp, listOf(141L, 8L)) != null &&
+                xaBeX64IrHasExactOpP(p2SetccMp, listOf(6L, "ge", 10L)) != null)
+        } != null &&
         xaBeX64IrHasExactOpP(p2SibSt, listOf(2L, 0L, 5L, -16L)) != null &&
         xaBeX64IrHasExactOpP(p2OvlSt, listOf(2L, 0L, 5L, -16L)) != null &&
         xaBeX64IrHasExactOpP(p2SibEsc, listOf(2L, 0L, 5L, -16L)) != null &&
@@ -7047,6 +7069,10 @@ fun xaBeX64SelftestC19(s: Any?): Any? {
                 if (xaAirErrP(r4eRes) != null) r4eRes.second else r4eOk,
                 "r5",
                 if (xaAirErrP(r5Res) != null) r5Res.second else r5Ok,
+                "adv",
+                advOk,
+                "self-counted",
+                selfCountedOk,
                 "peep2",
                 if (xaAirErrP(p2Res) != null) p2Res.second else peep2Ok,
                 "r2",

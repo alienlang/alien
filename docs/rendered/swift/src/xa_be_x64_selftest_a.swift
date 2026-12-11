@@ -7709,6 +7709,28 @@ func xaBeX64SelftestC17(_ s: Any?) -> Any? {
                 xaBeX64IrHasExactOpP(mp, [6, "ge", 10]) != nil &&
                 !(xaBeX64IrHasOpP(mp, 10) != nil))
         }()) != nil &&
+        ({
+            let p2SetccMp = xaBeX64LivenessOpt(
+                [
+                    [0, "xfn_setcc_mp2"],
+                    [10, 9, 0],
+                    [5, "e", 10],
+                    [22, 7, 6],
+                    [140, "l", 8],
+                    [141, 8],
+                    [10, 8, 0],
+                    [6, "e", 10],
+                    [1, 0, 8],
+                    [21],
+                    [0, 10],
+                    [14, 0, 8, 5],
+                    [21]
+                ]
+            )
+            return (xaBeX64IrHasExactOpP(p2SetccMp, [140, "l", 8]) != nil &&
+                xaBeX64IrHasExactOpP(p2SetccMp, [141, 8]) != nil &&
+                xaBeX64IrHasExactOpP(p2SetccMp, [6, "ge", 10]) != nil)
+        }()) != nil &&
         xaBeX64IrHasExactOpP(p2SibSt, [2, 0, 5, -16]) != nil &&
         xaBeX64IrHasExactOpP(p2OvlSt, [2, 0, 5, -16]) != nil &&
         xaBeX64IrHasExactOpP(p2SibEsc, [2, 0, 5, -16]) != nil &&
@@ -8928,6 +8950,10 @@ func xaBeX64SelftestC19(_ s: Any?) -> Any? {
                 (xaAirErrP(r4eRes) != nil ? r4eRes.1 : r4eOk),
                 "r5",
                 (xaAirErrP(r5Res) != nil ? r5Res.1 : r5Ok),
+                "adv",
+                advOk,
+                "self-counted",
+                selfCountedOk,
                 "peep2",
                 (xaAirErrP(p2Res) != nil ? p2Res.1 : peep2Ok),
                 "r2",
