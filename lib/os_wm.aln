@@ -739,40 +739,42 @@
   ;; raw-btn, and NEVER retires contacts for dispatch (retirement occurs strictly in order at dispatch).
   (def os-wm-ingress-stamp ((wm UiWm) (kind i64) (pid i64) (ptr-type i64) (raw-btn i64)
                             (x i64) (y i64) (ev-us i64)) -> UiWmIngressOut
-    (let* ((cbtn (if (fx= ptr-type (WM-PTR-MOUSE)) raw-btn 0))
-           (contacts (uiwm-ingress-contacts wm))
-           (ck (contact-key pid cbtn))
-           (nseq (uiwm-next-press-seq wm)))
-      (cond
-        ((fx= kind (WM-EV-DOWN))
-         (cond
-           ((or (fx< cbtn 0) (fx> cbtn 4)) (make-uiwmingressout wm nil t))
-           ((has contacts ck)
-            (let* ((old-seq (get contacts ck))
-                   (wm2 (wm-set-ic wm (fx+ nseq 1) (put (del contacts ck) ck nseq) (uiwm-overflow-drops wm)))
-                   (ev-ret (make-uiwmstampedev (WM-EV-UP) pid ptr-type cbtn old-seq nil nil x y ev-us))
-                   (ev-dn (make-uiwmstampedev (WM-EV-DOWN) pid ptr-type cbtn nseq nil nil x y ev-us)))
-              (make-uiwmingressout wm2 (list ev-ret ev-dn) nil)))
-           ((fx>= (len (map-keys contacts)) (WM-MAX-CONTACTS))
-            (make-uiwmingressout (wm-set-ic wm nseq contacts (fx+ (uiwm-overflow-drops wm) 1)) nil t))
-           (t
-            (let ((wm2 (wm-set-ic wm (fx+ nseq 1) (put contacts ck nseq) (uiwm-overflow-drops wm)))
-                  (ev-dn (make-uiwmstampedev (WM-EV-DOWN) pid ptr-type cbtn nseq nil nil x y ev-us)))
-              (make-uiwmingressout wm2 (list ev-dn) nil)))))
-        ((fx= kind (WM-EV-UP))
-         (if (not (has contacts ck)) (make-uiwmingressout wm nil t)
-           (let ((wm2 (wm-set-ic wm nseq (del contacts ck) (uiwm-overflow-drops wm)))
-                 (ev-up (make-uiwmstampedev (WM-EV-UP) pid ptr-type cbtn (get contacts ck) nil nil x y ev-us)))
-             (make-uiwmingressout wm2 (list ev-up) nil))))
-        ((fx= kind (WM-EV-MOVE))
-         (let ((held (snapshot-held-loop contacts pid 0 nil)))
-           (make-uiwmingressout wm
-             (list (make-uiwmstampedev (WM-EV-MOVE) pid ptr-type -1 0 held nil x y ev-us)) nil)))
-        ((or (fx= kind (WM-EV-CANCEL)) (fx= kind (WM-EV-RETIRE)))
-         (let ((wm2 (wm-set-ic wm nseq (drop-ptr-contacts-loop contacts pid 0) (uiwm-overflow-drops wm))))
-           (make-uiwmingressout wm2
-             (list (make-uiwmstampedev kind pid ptr-type -1 (fx- nseq 1) nil t x y ev-us)) nil)))
-        (t (make-uiwmingressout wm nil t)))))
+    (if (or (fx< pid 1) (fx> pid 4503599627370495) (fx< ptr-type 0) (fx> ptr-type 2))
+      (make-uiwmingressout wm nil t)
+      (let* ((cbtn (if (fx= ptr-type (WM-PTR-MOUSE)) raw-btn 0))
+             (contacts (uiwm-ingress-contacts wm))
+             (ck (contact-key pid cbtn))
+             (nseq (uiwm-next-press-seq wm)))
+        (cond
+          ((fx= kind (WM-EV-DOWN))
+           (cond
+             ((or (fx< cbtn 0) (fx> cbtn 4)) (make-uiwmingressout wm nil t))
+             ((has contacts ck)
+              (let* ((old-seq (get contacts ck))
+                     (wm2 (wm-set-ic wm (fx+ nseq 1) (put (del contacts ck) ck nseq) (uiwm-overflow-drops wm)))
+                     (ev-ret (make-uiwmstampedev (WM-EV-UP) pid ptr-type cbtn old-seq nil nil x y ev-us))
+                     (ev-dn (make-uiwmstampedev (WM-EV-DOWN) pid ptr-type cbtn nseq nil nil x y ev-us)))
+                (make-uiwmingressout wm2 (list ev-ret ev-dn) nil)))
+             ((fx>= (len (map-keys contacts)) (WM-MAX-CONTACTS))
+              (make-uiwmingressout (wm-set-ic wm nseq contacts (fx+ (uiwm-overflow-drops wm) 1)) nil t))
+             (t
+              (let ((wm2 (wm-set-ic wm (fx+ nseq 1) (put contacts ck nseq) (uiwm-overflow-drops wm)))
+                    (ev-dn (make-uiwmstampedev (WM-EV-DOWN) pid ptr-type cbtn nseq nil nil x y ev-us)))
+                (make-uiwmingressout wm2 (list ev-dn) nil)))))
+          ((fx= kind (WM-EV-UP))
+           (if (not (has contacts ck)) (make-uiwmingressout wm nil t)
+             (let ((wm2 (wm-set-ic wm nseq (del contacts ck) (uiwm-overflow-drops wm)))
+                   (ev-up (make-uiwmstampedev (WM-EV-UP) pid ptr-type cbtn (get contacts ck) nil nil x y ev-us)))
+               (make-uiwmingressout wm2 (list ev-up) nil))))
+          ((fx= kind (WM-EV-MOVE))
+           (let ((held (snapshot-held-loop contacts pid 0 nil)))
+             (make-uiwmingressout wm
+               (list (make-uiwmstampedev (WM-EV-MOVE) pid ptr-type -1 0 held nil x y ev-us)) nil)))
+          ((or (fx= kind (WM-EV-CANCEL)) (fx= kind (WM-EV-RETIRE)))
+           (let ((wm2 (wm-set-ic wm nseq (drop-ptr-contacts-loop contacts pid 0) (uiwm-overflow-drops wm))))
+             (make-uiwmingressout wm2
+               (list (make-uiwmstampedev kind pid ptr-type -1 (fx- nseq 1) nil t x y ev-us)) nil)))
+          (t (make-uiwmingressout wm nil t))))))
 
   ;; Prune retired-contacts entries whose press_seq is strictly below min-live-seq after queue drain.
   (def- prune-retired-loop ((rc (map str i64)) (ks (list str)) (min-seq i64)) -> (map str i64)
