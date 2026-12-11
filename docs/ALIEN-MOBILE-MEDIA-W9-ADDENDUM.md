@@ -38,8 +38,8 @@ Wave 9 targets parent goals **G2** (PNG encode faster than libpng 1.6.59 at zlib
 
 ### 2.1 Public Contract and Exact Filter-Selection Invariant
 
-- Preserve exact exported signatures and error precedence in `lib/png.aln` ([`png-encode-opts`](../lib/png.aln#L63), [`png-encode`](../lib/png.aln#L70)) and `lib/png_enc.aln` ([`png-encode-raw`](../lib/png_enc.aln#L499)).
-- **Bit-identical scanline invariant:** for every valid `(w, h, ch, depth, cs, bytes, chunks, crows, filter-mode)` input, [`filter-all-rows`](../lib/png_enc.aln#L403) MUST emit the exact same filtered byte sequence as baseline. `pick-best-filter` preserves the exact libpng minimum-sum-of-abs cost metric (`cost(b) = min(b, 256 - b)` for `b in 0..255`) and strict tie-break order `0, 1, 2, 3, 4` (replace only on `fx< c best-cost`).
+- Preserve exact exported signatures and error precedence in `lib/png.aln` ([`png-encode-opts`](../lib/png.aln#L63), [`png-encode`](../lib/png.aln#L70)) and `lib/png_enc.aln` ([`png-encode-raw`](../lib/png_enc.aln#L521)).
+- **Bit-identical scanline invariant:** for every valid `(w, h, ch, depth, cs, bytes, chunks, crows, filter-mode)` input, [`filter-all-rows`](../lib/png_enc.aln#L422) MUST emit the exact same filtered byte sequence as baseline. `pick-best-filter` preserves the exact libpng minimum-sum-of-abs cost metric (`cost(b) = min(b, 256 - b)` for `b in 0..255`) and strict tie-break order `0, 1, 2, 3, 4` (replace only on `fx< c best-cost`).
 
 ### 2.2 Optimizations
 
