@@ -779,6 +779,122 @@ theorem gp6_m3g_clamp_shade_q8_bounds (s : Int)
     · simp only [h2, ↓reduceDIte]; omega
     · simp only [h2, ↓reduceDIte]; omega
 
+-- ===========================================================================
+-- G-P7: Rollback P2P Packet Framing & DoS Horizon Safety (lib/game/net_frame_guard.aln)
+-- ===========================================================================
+
+theorem gp7_nf_limits_positive :
+    game_net_frame_guard_nf_max_payload_typed = 16384 ∧
+    game_net_frame_guard_nf_max_bundle_typed = 32 ∧
+    game_net_frame_guard_nf_max_horizon_typed = 16 := by
+  decide
+
+theorem gp7_nf_payload_ok_bounds (n : Int) (hn0 : -1000000 ≤ n) (hn1 : n ≤ 1000000) :
+    game_net_frame_guard_nf_payload_ok_p_typed n = true ↔ (0 < n ∧ n ≤ 16384) := by
+  unfold game_net_frame_guard_nf_payload_ok_p_typed
+  rw [wrap_id n (by omega) (by omega), wrap_id 0 (by decide) (by decide), wrap_id 16384 (by decide) (by decide)]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+
+theorem gp7_nf_bundle_len_ok_bounds (n : Int) (hn0 : -1000000 ≤ n) (hn1 : n ≤ 1000000) :
+    game_net_frame_guard_nf_bundle_len_ok_p_typed n = true ↔ (0 < n ∧ n ≤ 32) := by
+  unfold game_net_frame_guard_nf_bundle_len_ok_p_typed
+  rw [wrap_id n (by omega) (by omega), wrap_id 0 (by decide) (by decide), wrap_id 32 (by decide) (by decide)]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+
+theorem gp7_nf_tick_in_horizon_rejects_future_dos (pt ct : Int)
+    (hp0 : 0 ≤ pt) (hp1 : pt ≤ 10000000) (hc0 : 0 ≤ ct) (hc1 : ct ≤ 10000000)
+    (hfar : pt > ct + 16) :
+    game_net_frame_guard_nf_tick_in_horizon_p_typed pt ct = false := by
+  unfold game_net_frame_guard_nf_tick_in_horizon_p_typed
+  rw [wrap_id pt (by omega) (by omega), wrap_id ct (by omega) (by omega),
+      wrap_id 0 (by decide) (by decide),
+      add_id ct 16 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+      wrap_id (ct + 16) (by omega) (by omega)]
+  have hneg : (decide (pt < 0) || decide (ct < 0)) = false := by
+    simp [show ¬ (pt < 0) by omega, show ¬ (ct < 0) by omega]
+  rw [hneg]
+  simp only [Bool.false_eq_true, ↓reduceDIte, decide_eq_false_iff_not]
+  omega
+
+theorem gp7_nf_clamp_latency_and_loss_bounds (t p : Int)
+    (ht0 : -100000 ≤ t) (ht1 : t ≤ 100000) (hp0 : -100000 ≤ p) (hp1 : p ≤ 100000) :
+    (0 ≤ game_net_frame_guard_nf_clamp_latency_ticks_typed t ∧
+     game_net_frame_guard_nf_clamp_latency_ticks_typed t ≤ 16) ∧
+    (0 ≤ game_net_frame_guard_nf_clamp_loss_pct_typed p ∧
+     game_net_frame_guard_nf_clamp_loss_pct_typed p ≤ 50) := by
+  unfold game_net_frame_guard_nf_clamp_latency_ticks_typed game_net_frame_guard_nf_clamp_loss_pct_typed
+  rw [wrap_id t (by omega) (by omega), wrap_id p (by omega) (by omega),
+      wrap_id 0 (by decide) (by decide), wrap_id 16 (by decide) (by decide), wrap_id 50 (by decide) (by decide)]
+  constructor
+  · by_cases h1 : t < 0
+    · simp only [h1, ↓reduceDIte]; omega
+    · simp only [h1, ↓reduceDIte]
+      by_cases h2 : t > 16
+      · simp only [h2, ↓reduceDIte]; omega
+      · simp only [h2, ↓reduceDIte]; omega
+  · by_cases h1 : p < 0
+    · simp only [h1, ↓reduceDIte]; omega
+    · simp only [h1, ↓reduceDIte]
+      by_cases h2 : p > 50
+      · simp only [h2, ↓reduceDIte]; omega
+      · simp only [h2, ↓reduceDIte]; omega
+
+-- ===========================================================================
+-- G-P8: AudioWorklet audio_rt Synth64 Safety Guards (lib/game/audio_guard.aln)
+-- ===========================================================================
+
+theorem gp8_au_constants_exact :
+    game_audio_guard_au_quantum_frames_typed = 128 ∧
+    game_audio_guard_au_max_voices_typed = 64 ∧
+    game_audio_guard_au_quantum_bytes_typed = 512 := by
+  decide
+
+theorem gp8_au_voice_valid_range (v : Int) (hv0 : -10000 ≤ v) (hv1 : v ≤ 10000) :
+    game_audio_guard_au_voice_valid_p_typed v = true ↔ (0 ≤ v ∧ v < 64) := by
+  unfold game_audio_guard_au_voice_valid_p_typed
+  rw [wrap_id v (by omega) (by omega), wrap_id 0 (by decide) (by decide), wrap_id 64 (by decide) (by decide)]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+
+theorem gp8_au_clamp_gain_bounds (g : Int) (hg0 : -100000 ≤ g) (hg1 : g ≤ 100000) :
+    0 ≤ game_audio_guard_au_clamp_gain_milli_typed g ∧
+    game_audio_guard_au_clamp_gain_milli_typed g ≤ 1000 := by
+  unfold game_audio_guard_au_clamp_gain_milli_typed
+  rw [wrap_id g (by omega) (by omega), wrap_id 0 (by decide) (by decide), wrap_id 1000 (by decide) (by decide)]
+  by_cases h1 : g < 0
+  · simp only [h1, ↓reduceDIte]; omega
+  · simp only [h1, ↓reduceDIte]
+    by_cases h2 : g > 1000
+    · simp only [h2, ↓reduceDIte]; omega
+    · simp only [h2, ↓reduceDIte]; omega
+
+theorem gp8_au_wasm_out_rejects_overflow (off mem : Int)
+    (ho0 : 0 ≤ off) (ho1 : off ≤ 10000000) (hm0 : 512 ≤ mem) (hm1 : mem ≤ 10000000)
+    (hov : off + 512 > mem) :
+    game_audio_guard_au_wasm_out_valid_p_typed off mem = false := by
+  unfold game_audio_guard_au_wasm_out_valid_p_typed
+  rw [wrap_id off (by omega) (by omega), wrap_id mem (by omega) (by omega),
+      wrap_id 0 (by decide) (by decide), wrap_id 512 (by decide) (by decide),
+      add_id off 512 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+      wrap_id (off + 512) (by omega) (by omega)]
+  have hneg : (decide (off < 0) || decide (mem < 512)) = false := by
+    simp [show ¬ (off < 0) by omega, show ¬ (mem < 512) by omega]
+  rw [hneg]
+  simp only [Bool.false_eq_true, ↓reduceDIte, Bool.and_eq_false_iff, decide_eq_false_iff_not]
+  right
+  omega
+
+theorem gp8_au_clamp_bpm_bounds (bpm : Int) (hb0 : -100000 ≤ bpm) (hb1 : bpm ≤ 100000) :
+    60 ≤ game_audio_guard_au_clamp_bpm_typed bpm ∧
+    game_audio_guard_au_clamp_bpm_typed bpm ≤ 220 := by
+  unfold game_audio_guard_au_clamp_bpm_typed
+  rw [wrap_id bpm (by omega) (by omega), wrap_id 60 (by decide) (by decide), wrap_id 220 (by decide) (by decide)]
+  by_cases h1 : bpm < 60
+  · simp only [h1, ↓reduceDIte]; omega
+  · simp only [h1, ↓reduceDIte]
+    by_cases h2 : bpm > 220
+    · simp only [h2, ↓reduceDIte]; omega
+    · simp only [h2, ↓reduceDIte]; omega
+
 end GameProofs
 
 -- ===========================================================================
@@ -834,3 +950,13 @@ end GameProofs
 #print axioms GameProofs.gp6_m3g_can_emit_tri_preserves_cap
 #print axioms GameProofs.gp6_m3g_fog_q8_bounds
 #print axioms GameProofs.gp6_m3g_clamp_shade_q8_bounds
+#print axioms GameProofs.gp7_nf_limits_positive
+#print axioms GameProofs.gp7_nf_payload_ok_bounds
+#print axioms GameProofs.gp7_nf_bundle_len_ok_bounds
+#print axioms GameProofs.gp7_nf_tick_in_horizon_rejects_future_dos
+#print axioms GameProofs.gp7_nf_clamp_latency_and_loss_bounds
+#print axioms GameProofs.gp8_au_constants_exact
+#print axioms GameProofs.gp8_au_voice_valid_range
+#print axioms GameProofs.gp8_au_clamp_gain_bounds
+#print axioms GameProofs.gp8_au_wasm_out_rejects_overflow
+#print axioms GameProofs.gp8_au_clamp_bpm_bounds

@@ -1,0 +1,355 @@
+// ext/game/ios/DemoApp/AlienGamesMetalApp.swift -- Native UIKit + Apple Metal iOS .app
+// linking pure-Alien arm64 Hyperion 3D v2 directly via CAlienGameABI (zero WebView).
+
+import UIKit
+import Metal
+import MetalKit
+import Darwin
+
+// Dedicated-thread native serve-loop bridge (ext/game/ios/DemoApp/ag_native_bridge.c)
+@_silgen_name("ag_bridge_init") func ag_bridge_init(_ seed: Int32, _ vw: Int32, _ vh: Int32) -> Int32
+@_silgen_name("ag_bridge_step") func ag_bridge_step(_ inPtr: UnsafePointer<UInt8>, _ inLen: Int32, _ dtUs: Int32) -> Int32
+@_silgen_name("ag_bridge_render") func ag_bridge_render(_ outPtr: UnsafeMutablePointer<UInt8>, _ outCap: Int32) -> Int32
+
+struct AgVertex {
+  var x: Float
+  var y: Float
+  var r: Float
+  var g: Float
+  var b: Float
+  var a: Float
+}
+
+private let kAgdlMetalSource = """
+#include <metal_stdlib>
+using namespace metal;
+struct VIn {
+  float2 pos [[attribute(0)]];
+  float4 col [[attribute(1)]];
+};
+struct VOut {
+  float4 pos [[position]];
+  float4 col;
+};
+vertex VOut agdl_vs(uint vid [[vertex_id]], const device float *buf [[buffer(0)]]) {
+  uint o = vid * 6;
+  VOut out;
+  out.pos = float4(buf[o], buf[o+1], 0.0, 1.0);
+  out.col = float4(buf[o+2], buf[o+3], buf[o+4], buf[o+5]);
+  return out;
+}
+fragment float4 agdl_fs(VOut in [[stage_in]]) {
+  return in.col;
+}
+"""
+
+final class AlienMetalViewController: UIViewController, MTKViewDelegate {
+  private var mtkView: MTKView!
+  private var device: MTLDevice!
+  private var queue: MTLCommandQueue!
+  private var alphaPipe: MTLRenderPipelineState!
+  private var addPipe: MTLRenderPipelineState!
+  private var hudLabel: UILabel!
+  private var dlBuf = [UInt8](repeating: 0, count: 131072)
+  private var aginBuf = [UInt8](repeating: 0, count: 64)
+  private var alphaVerts: [AgVertex] = []
+  private var addVerts: [AgVertex] = []
+  private var tick: UInt32 = 0
+  private var ptrX: Float = 195
+  private var ptrY: Float = 620
+  private var ptrDown: Bool = false
+  private let vw: Int32 = 390
+  private let vh: Int32 = 844
+
+  override func viewDidLoad() {
+    super.viewDidLoad()
+    view.backgroundColor = UIColor(red: 0.02, green: 0.04, blue: 0.09, alpha: 1)
+
+    guard let dev = MTLCreateSystemDefaultDevice(), let q = dev.makeCommandQueue() else {
+      fatalError("Metal device unavailable")
+    }
+    device = dev
+    queue = q
+
+    mtkView = MTKView(frame: view.bounds, device: device)
+    mtkView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    mtkView.colorPixelFormat = .bgra8Unorm
+    mtkView.preferredFramesPerSecond = 60
+    mtkView.delegate = self
+    view.addSubview(mtkView)
+
+    let lib = try! device.makeLibrary(source: kAgdlMetalSource, options: nil)
+    let vs = lib.makeFunction(name: "agdl_vs")!
+    let fs = lib.makeFunction(name: "agdl_fs")!
+
+    func buildPipe(additive: Bool) -> MTLRenderPipelineState {
+      let d = MTLRenderPipelineDescriptor()
+      d.vertexFunction = vs
+      d.fragmentFunction = fs
+      d.colorAttachments[0].pixelFormat = mtkView.colorPixelFormat
+      d.colorAttachments[0].isBlendingEnabled = true
+      d.colorAttachments[0].rgbBlendOperation = .add
+      d.colorAttachments[0].alphaBlendOperation = .add
+      d.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+      d.colorAttachments[0].destinationRGBBlendFactor = additive ? .one : .oneMinusSourceAlpha
+      d.colorAttachments[0].sourceAlphaBlendFactor = .one
+      d.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+      return try! device.makeRenderPipelineState(descriptor: d)
+    }
+    alphaPipe = buildPipe(additive: false)
+    addPipe = buildPipe(additive: true)
+
+    hudLabel = UILabel()
+    hudLabel.translatesAutoresizingMaskIntoConstraints = false
+    hudLabel.font = UIFont.monospacedSystemFont(ofSize: 11, weight: .bold)
+    hudLabel.textColor = UIColor(red: 0.35, green: 0.96, blue: 1.0, alpha: 1.0)
+    hudLabel.backgroundColor = UIColor(red: 0.03, green: 0.07, blue: 0.14, alpha: 0.82)
+    hudLabel.layer.cornerRadius = 10
+    hudLabel.layer.masksToBounds = true
+    hudLabel.layer.borderWidth = 1
+    hudLabel.layer.borderColor = UIColor(red: 0.22, green: 0.74, blue: 0.97, alpha: 0.55).cgColor
+    hudLabel.textAlignment = .center
+    hudLabel.text = "  NATIVE ARM64 · APPLE METAL · HYPERION 3D v2  "
+    view.addSubview(hudLabel)
+    NSLayoutConstraint.activate([
+      hudLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+      hudLabel.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -14),
+      hudLabel.heightAnchor.constraint(equalToConstant: 30)
+    ])
+
+    let r1 = ag_bridge_init(20261211, vw, vh)
+    hudLabel.text = "  NATIVE ARM64 · METAL · init=\(r1)  "
+    // Pre-step 45 frames so the first rendered frame is immediately action-packed with gates, monoliths & ribbons.
+    for _ in 0..<45 { stepSim() }
+    mtkView.isPaused = false
+    mtkView.enableSetNeedsDisplay = false
+  }
+
+  private func writeU32(_ buf: inout [UInt8], _ off: Int, _ v: UInt32) {
+    buf[off] = UInt8(v & 0xff)
+    buf[off+1] = UInt8((v >> 8) & 0xff)
+    buf[off+2] = UInt8((v >> 16) & 0xff)
+    buf[off+3] = UInt8((v >> 24) & 0xff)
+  }
+
+  private func writeF32(_ buf: inout [UInt8], _ off: Int, _ v: Float) {
+    writeU32(&buf, off, v.bitPattern)
+  }
+
+  private func stepSim() {
+    tick &+= 1
+    for i in 0..<64 { aginBuf[i] = 0 }
+    writeU32(&aginBuf, 0, 0x4E494741) // "AGIN"
+    aginBuf[4] = 1
+    let kd: UInt32 = ptrDown ? 16 : (((tick % 90) < 45) ? 8 : 4)
+    let kp: UInt32 = ((tick % 18) == 0) ? 16 : 0
+    writeU32(&aginBuf, 8, kd)
+    writeU32(&aginBuf, 12, kp)
+    let sx = ptrDown ? ptrX : (195.0 + sinf(Float(tick) * 0.05) * 90.0)
+    writeF32(&aginBuf, 16, sx)
+    writeF32(&aginBuf, 20, ptrY)
+    writeU32(&aginBuf, 24, ptrDown ? 1 : 0)
+    writeU32(&aginBuf, 28, UInt32(vw))
+    writeU32(&aginBuf, 32, UInt32(vh))
+    writeU32(&aginBuf, 36, 65536)
+    _ = aginBuf.withUnsafeBufferPointer { p in
+      ag_bridge_step(p.baseAddress!, 64, 16667)
+    }
+  }
+
+  override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+    if let t = touches.first {
+      let pt = t.location(in: view)
+      ptrX = Float(pt.x / max(1, view.bounds.width)) * Float(vw)
+      ptrY = Float(pt.y / max(1, view.bounds.height)) * Float(vh)
+      ptrDown = true
+    }
+  }
+
+  override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+    touchesBegan(touches, with: event)
+  }
+
+  override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) { ptrDown = false }
+  override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { ptrDown = false }
+
+  func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+
+  @inline(__always) private func rdU32(_ off: Int) -> UInt32 {
+    return UInt32(dlBuf[off]) | (UInt32(dlBuf[off+1]) << 8) | (UInt32(dlBuf[off+2]) << 16) | (UInt32(dlBuf[off+3]) << 24)
+  }
+
+  @inline(__always) private func rdF32(_ off: Int) -> Float {
+    return Float(bitPattern: rdU32(off))
+  }
+
+  @inline(__always) private func unpack(_ u: UInt32) -> (Float, Float, Float, Float) {
+    return (Float((u >> 24) & 255) / 255.0, Float((u >> 16) & 255) / 255.0, Float((u >> 8) & 255) / 255.0, Float(u & 255) / 255.0)
+  }
+
+  @inline(__always) private func ndc(_ x: Float, _ y: Float, _ fw: Float, _ fh: Float) -> (Float, Float) {
+    return ((x / fw) * 2.0 - 1.0, 1.0 - (y / fh) * 2.0)
+  }
+
+  private func pushTri(_ additive: Bool, _ x0: Float, _ y0: Float, _ x1: Float, _ y1: Float, _ x2: Float, _ y2: Float, _ col: (Float, Float, Float, Float), _ fw: Float, _ fh: Float) {
+    if col.3 <= 0.004 { return }
+    let p0 = ndc(x0, y0, fw, fh), p1 = ndc(x1, y1, fw, fh), p2 = ndc(x2, y2, fw, fh)
+    let v0 = AgVertex(x: p0.0, y: p0.1, r: col.0, g: col.1, b: col.2, a: col.3)
+    let v1 = AgVertex(x: p1.0, y: p1.1, r: col.0, g: col.1, b: col.2, a: col.3)
+    let v2 = AgVertex(x: p2.0, y: p2.1, r: col.0, g: col.1, b: col.2, a: col.3)
+    if additive { addVerts.append(v0); addVerts.append(v1); addVerts.append(v2) }
+    else { alphaVerts.append(v0); alphaVerts.append(v1); alphaVerts.append(v2) }
+  }
+
+  private func pushQuad(_ additive: Bool, _ x0: Float, _ y0: Float, _ x1: Float, _ y1: Float, _ x2: Float, _ y2: Float, _ x3: Float, _ y3: Float, _ col: (Float, Float, Float, Float), _ fw: Float, _ fh: Float) {
+    pushTri(additive, x0, y0, x1, y1, x2, y2, col, fw, fh)
+    pushTri(additive, x0, y0, x2, y2, x3, y3, col, fw, fh)
+  }
+
+  private func pushLine(_ additive: Bool, _ x0: Float, _ y0: Float, _ x1: Float, _ y1: Float, _ lw: Float, _ col: (Float, Float, Float, Float), _ fw: Float, _ fh: Float) {
+    let dx = x1 - x0, dy = y1 - y0
+    let len = max(0.001, sqrtf(dx*dx + dy*dy))
+    let nx = -dy / len * (lw * 0.5), ny = dx / len * (lw * 0.5)
+    pushQuad(additive, x0 - nx, y0 - ny, x1 - nx, y1 - ny, x1 + nx, y1 + ny, x0 + nx, y0 + ny, col, fw, fh)
+  }
+
+  private func pushDisc(_ additive: Bool, _ cx: Float, _ cy: Float, _ r: Float, _ segs: Int, _ col: (Float, Float, Float, Float), _ fw: Float, _ fh: Float) {
+    let step = (2.0 * Float.pi) / Float(segs)
+    for k in 0..<segs {
+      let a0 = Float(k) * step, a1 = Float(k + 1) * step
+      pushTri(additive, cx, cy, cx + cosf(a0) * r, cy + sinf(a0) * r, cx + cosf(a1) * r, cy + sinf(a1) * r, col, fw, fh)
+    }
+  }
+
+  func draw(in view: MTKView) {
+    stepSim()
+    let nBytes = dlBuf.withUnsafeMutableBufferPointer { p in ag_bridge_render(p.baseAddress!, Int32(p.count)) }
+    if nBytes < 40 {
+      hudLabel.text = "  NATIVE ARM64 · METAL · renderRc=\(nBytes)  "
+      return
+    }
+
+    let cmdCount = Int(rdU32(8))
+    let fw = Float(max(1, rdU32(16)))
+    let fh = Float(max(1, rdU32(20)))
+
+    alphaVerts.removeAll(keepingCapacity: true)
+    addVerts.removeAll(keepingCapacity: true)
+
+    var clearCol = MTLClearColor(red: 0.03, green: 0.05, blue: 0.12, alpha: 1.0)
+    var bgTop: (Float, Float, Float, Float)? = nil
+    var bgBot: (Float, Float, Float, Float)? = nil
+    var off = 40
+    var triCount = 0
+
+    for _ in 0..<cmdCount {
+      if off + 4 > Int(nBytes) { break }
+      let hdr = rdU32(off)
+      let op = hdr & 255
+      let a = (hdr >> 8) & 255
+      let b = (hdr >> 16) & 65535
+      let additive = (a & 1) != 0
+
+      if op == 12 {
+        bgTop = unpack(rdU32(off + 4))
+        bgBot = unpack(rdU32(off + 8))
+        off += 20
+      } else if op == 1 {
+        let c = unpack(rdU32(off + 4))
+        clearCol = MTLClearColor(red: Double(c.0), green: Double(c.1), blue: Double(c.2), alpha: 1.0)
+        if let t = bgTop, let bt = bgBot {
+          let steps = 8
+          for k in 0..<steps {
+            let f0 = Float(k) / Float(steps), f1 = Float(k + 1) / Float(steps), fm = (f0 + f1) * 0.5
+            let col = (t.0 + (bt.0 - t.0) * fm, t.1 + (bt.1 - t.1) * fm, t.2 + (bt.2 - t.2) * fm, 1.0 as Float)
+            pushQuad(false, 0, f0 * fh, fw, f0 * fh, fw, f1 * fh, 0, f1 * fh, col, fw, fh)
+          }
+        }
+        off += 8
+      } else if op == 2 {
+        let x = rdF32(off + 4), y = rdF32(off + 8), w = rdF32(off + 12), h = rdF32(off + 16)
+        pushQuad(additive, x, y, x + w, y, x + w, y + h, x, y + h, unpack(rdU32(off + 20)), fw, fh)
+        off += 28
+      } else if op == 3 {
+        let cx = rdF32(off + 4), cy = rdF32(off + 8), r = max(1.0, rdF32(off + 12))
+        pushDisc(additive, cx, cy, r, 14, unpack(rdU32(off + 16)), fw, fh)
+        off += 24
+      } else if op == 4 {
+        pushLine(additive, rdF32(off + 4), rdF32(off + 8), rdF32(off + 12), rdF32(off + 16), max(1.0, rdF32(off + 20)), unpack(rdU32(off + 24)), fw, fh)
+        off += 28
+      } else if op == 5 {
+        pushTri(additive, rdF32(off + 4), rdF32(off + 8), rdF32(off + 12), rdF32(off + 16), rdF32(off + 20), rdF32(off + 24), unpack(rdU32(off + 28)), fw, fh)
+        triCount += 1
+        off += 32
+      } else if op == 6 {
+        off += 24 + Int((b + 3) & ~3)
+      } else if op == 7 {
+        var s = rdU32(off + 4)
+        if s == 0 { s = 0x13579bdf }
+        let sy0 = rdF32(off + 8), px = rdF32(off + 12)
+        for _ in 0..<min(Int(b), 120) {
+          s ^= s << 13; s ^= s >> 17; s ^= s << 5
+          let sx = Float(s & 0xffff) / 65536.0 * fw
+          s ^= s << 13; s ^= s >> 17; s ^= s << 5
+          let d = 0.35 + Float(s & 255) / 255.0 * 0.95
+          let sy = fmodf(Float((s >> 8) & 0xffff) / 65536.0 * fh + sy0 * d * px, fh)
+          let y = sy < 0 ? sy + fh : sy
+          pushQuad(true, sx, y, sx + 1.8, y, sx + 1.8, y + 1.8, sx, y + 1.8, (0.75, 0.95, 1.0, 0.55), fw, fh)
+        }
+        off += 20
+      } else if op == 8 {
+        let cx = rdF32(off + 4), cy = rdF32(off + 8), rOut = max(2.0, rdF32(off + 16))
+        let cIn = unpack(rdU32(off + 20))
+        pushDisc(true, cx, cy, rOut, 18, (cIn.0, cIn.1, cIn.2, cIn.3 * 0.28), fw, fh)
+        pushDisc(true, cx, cy, rOut * 0.52, 16, (cIn.0, cIn.1, cIn.2, cIn.3 * 0.45), fw, fh)
+        off += 28
+      } else if op == 9 { off += 36 }
+      else if op == 10 { off += 20 }
+      else if op == 11 { off += 12 }
+      else { break }
+    }
+
+    hudLabel.text = "  NATIVE ARM64 · METAL · HYPERION 3D v2 · T\(tick) · \(triCount) TRIS  "
+
+    guard let pass = view.currentRenderPassDescriptor,
+          let drawable = view.currentDrawable,
+          let cmd = queue.makeCommandBuffer() else { return }
+    pass.colorAttachments[0].clearColor = clearCol
+    pass.colorAttachments[0].loadAction = .clear
+    pass.colorAttachments[0].storeAction = .store
+    guard let enc = cmd.makeRenderCommandEncoder(descriptor: pass) else { return }
+
+    if !alphaVerts.isEmpty {
+      enc.setRenderPipelineState(alphaPipe)
+      let len = alphaVerts.count * MemoryLayout<AgVertex>.stride
+      if let vb = device.makeBuffer(bytes: alphaVerts, length: len, options: .storageModeShared) {
+        enc.setVertexBuffer(vb, offset: 0, index: 0)
+        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: alphaVerts.count)
+      }
+    }
+    if !addVerts.isEmpty {
+      enc.setRenderPipelineState(addPipe)
+      let len = addVerts.count * MemoryLayout<AgVertex>.stride
+      if let vb = device.makeBuffer(bytes: addVerts, length: len, options: .storageModeShared) {
+        enc.setVertexBuffer(vb, offset: 0, index: 0)
+        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: addVerts.count)
+      }
+    }
+    enc.endEncoding()
+    cmd.present(drawable)
+    cmd.commit()
+  }
+}
+
+final class AppDelegate: UIResponder, UIApplicationDelegate {
+  var window: UIWindow?
+  func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+    let w = UIWindow(frame: UIScreen.main.bounds)
+    w.rootViewController = AlienMetalViewController()
+    w.makeKeyAndVisible()
+    window = w
+    return true
+  }
+}
+
+UIApplicationMain(CommandLine.argc, CommandLine.unsafeArgv, nil, NSStringFromClass(AppDelegate.self))

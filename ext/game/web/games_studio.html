@@ -1,0 +1,359 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; worker-src 'self'; img-src 'self' data:; connect-src 'self';" />
+  <title>AlienGames Live .aln Studio &amp; Chaos Director</title>
+  <link rel="stylesheet" href="../assets/alien_game_ui.css" />
+  <style>
+    .st-wrap { max-width: 980px; margin: 0 auto; padding: 10px 12px calc(env(safe-area-inset-bottom) + 84px); display: flex; flex-direction: column; gap: 10px; }
+    .st-grid { display: grid; grid-template-columns: 1fr; gap: 10px; }
+    @media (min-width: 760px) { .st-grid { grid-template-columns: 360px 1fr; align-items: start; } }
+    .st-card { background: rgba(10, 17, 30, 0.88); border: 1px solid rgba(56, 189, 248, 0.25); border-radius: 14px; padding: 10px; }
+    .st-stage { position: relative; width: 100%; max-width: 360px; margin: 0 auto; aspect-ratio: 9 / 14; background: #050a14; border-radius: 12px; overflow: hidden; border: 1px solid rgba(56, 189, 248, 0.35); }
+    .st-stage canvas { width: 100%; height: 100%; display: block; touch-action: none; }
+    .st-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .st-editor { width: 100%; min-height: 132px; box-sizing: border-box; background: #040912; color: #7ef9ff; border: 1px solid rgba(56, 189, 248, 0.35); border-radius: 10px; padding: 8px 10px; font: 600 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; resize: vertical; }
+    .st-metrics { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; margin-top: 8px; font: 600 11px/1.35 ui-monospace, monospace; }
+    @media (min-width: 520px) { .st-metrics { grid-template-columns: repeat(4, 1fr); } }
+    .st-m { background: rgba(15, 23, 42, 0.85); border: 1px solid rgba(148, 163, 184, 0.2); border-radius: 8px; padding: 6px 8px; }
+    .st-m b { display: block; color: #38bdf8; font-size: 13px; margin-top: 2px; }
+    .st-spark { width: 100%; height: 48px; display: block; margin-top: 8px; background: #030710; border-radius: 8px; border: 1px solid rgba(56, 189, 248, 0.2); }
+    .st-log { margin-top: 8px; max-height: 110px; overflow: auto; font: 500 11px/1.4 ui-monospace, monospace; color: #cbd5e1; background: rgba(4, 9, 18, 0.85); border-radius: 8px; padding: 6px 8px; border: 1px solid rgba(148, 163, 184, 0.16); }
+    .st-ok { color: #34d399; }
+    .st-warn { color: #fbbf24; }
+    .st-err { color: #f87171; }
+  </style>
+</head>
+<body>
+  <div class="st-wrap">
+    <header class="ag-topbar" style="position:static;border-radius:14px;">
+      <div class="ag-brand">
+        <img class="brand-icon" src="../assets/alien-games-icon-dark.svg" alt="AlienGames" />
+        <div>
+          <div class="ag-title">AlienGames Live .aln Studio</div>
+          <div class="ag-sub">Zero-Server AGMP v1 Compiler + Chaos Director</div>
+        </div>
+      </div>
+      <div class="ag-actions">
+        <a class="ag-pill" href="../">Hub</a>
+        <a class="ag-pill" href="../rollback-lab/">Rollback P2P</a>
+      </div>
+    </header>
+
+    <div class="st-card st-row">
+      <select id="game-select" class="pill" aria-label="Select Game">
+        <option value="plasma_rift">Plasma Rift (2D HDR)</option>
+        <option value="hyperion_3d">Hyperion 3D v2</option>
+        <option value="saucer_breaker">Saucer Breaker</option>
+        <option value="nebula_drop">Nebula Drop</option>
+        <option value="swarm_gliese">Swarm of Gliese</option>
+        <option value="kepler_dash">Kepler Dash</option>
+        <option value="titan_defense">Titan Defense</option>
+      </select>
+      <button id="btn-apply" class="ag-pill" style="background:rgba(16,185,129,0.22);border-color:#34d399;">Hot-Reload .aln</button>
+      <button id="btn-chaos" class="ag-pill">Chaos Director: OFF</button>
+      <button id="btn-share" class="ag-pill">Copy ?agmp= Link</button>
+      <button id="btn-reset" class="ag-pill">Reset Gen 0</button>
+      <span id="status-pill" class="ag-pill">BOOTING</span>
+    </div>
+
+    <div class="st-grid">
+      <div class="st-card">
+        <div class="st-stage">
+          <canvas id="studio-canvas" width="360" height="560"></canvas>
+        </div>
+      </div>
+
+      <div class="st-card">
+        <div class="st-row" style="justify-content:space-between;margin-bottom:6px;">
+          <strong style="font:700 12px ui-monospace,monospace;color:#e2e8f0;">AGMP v1 Live Mutator (.aln)</strong>
+          <div class="st-row" id="preset-bar"></div>
+        </div>
+        <textarea id="code-editor" class="st-editor" spellcheck="false" aria-label="AGMP .aln Source"></textarea>
+
+        <div class="st-metrics">
+          <div class="st-m">Active Gen<b id="m-gen">0</b></div>
+          <div class="st-m">Compile (ms)<b id="m-ms">0.00</b></div>
+          <div class="st-m">Wasm Bytes<b id="m-bytes">0 B</b></div>
+          <div class="st-m">Probation<b id="m-prob">STABLE</b></div>
+        </div>
+
+        <canvas id="spark-canvas" class="st-spark" width="480" height="48"></canvas>
+        <div id="studio-log" class="st-log" role="log" aria-live="polite"></div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module">
+    import {
+      AlienGameHost, encodeAgin, encodeAgmpShareUrl, decodeAgmpFromLocation
+    } from '../assets/alien_game_host.mjs';
+
+    const ALLOWED_GAMES = new Set([
+      'plasma_rift', 'hyperion_3d', 'saucer_breaker', 'nebula_drop',
+      'swarm_gliese', 'kepler_dash', 'titan_defense'
+    ]);
+
+    const PRESETS = [
+      {
+        name: 'Hypernova',
+        src: '(progn\n  (set-param 1 3.0)\n  (set-param 2 5.0)\n  (set-param 6 2.0)\n  (set-param 12 16.0))'
+      },
+      {
+        name: 'Vortex Sine',
+        src: '(progn\n  (set-param 8 (+ 2.2 (* 1.2 (sin (* (tel 0) 0.05)))))\n  (set-param 11 4.8)\n  (set-param 2 4.0)\n  (set-param 1 5.0))'
+      },
+      {
+        name: 'Overdrive',
+        src: '(progn\n  (set-param 0 460.0)\n  (set-param 4 2.3)\n  (set-param 5 7.0)\n  (set-param 15 3.0))'
+      },
+      {
+        name: 'Zen Flow',
+        src: '(progn\n  (set-param 4 0.45)\n  (set-param 8 0.5)\n  (set-param 6 2.2)\n  (set-param 2 3.0))'
+      }
+    ];
+
+    const canvas = document.getElementById('studio-canvas');
+    const sparkCanvas = document.getElementById('spark-canvas');
+    const sparkCtx = sparkCanvas.getContext('2d');
+    const gameSelect = document.getElementById('game-select');
+    const codeEditor = document.getElementById('code-editor');
+    const btnApply = document.getElementById('btn-apply');
+    const btnChaos = document.getElementById('btn-chaos');
+    const btnShare = document.getElementById('btn-share');
+    const btnReset = document.getElementById('btn-reset');
+    const statusPill = document.getElementById('status-pill');
+    const presetBar = document.getElementById('preset-bar');
+    const logEl = document.getElementById('studio-log');
+    const mGen = document.getElementById('m-gen');
+    const mMs = document.getElementById('m-ms');
+    const mBytes = document.getElementById('m-bytes');
+    const mProb = document.getElementById('m-prob');
+
+    const host = new AlienGameHost({ canvas, seed: 20261211, virtualW: 360, virtualH: 560, bloom: true, bloomStrength: 0.85 });
+    host.audio.muted = true;
+    const latencyHistory = [];
+    let worker = null, workerReady = false, workerInitP = null, workerReqId = 0, latestCid = 0;
+    let mutEpoch = 0, mutActive = false, mutBusy = false, pendingAgov = null;
+    let chaosOn = false, chaosIdx = 0, chaosTimer = 0;
+    let bootEpoch = 0, ptrX = 180, ptrY = 420, ptrDown = false, tickNum = 0;
+
+    function addLog(msg, cls = '') {
+      const line = document.createElement('div');
+      if (cls) line.className = cls;
+      line.textContent = `[${new Date().toISOString().slice(11, 19)}] ${msg}`;
+      logEl.prepend(line);
+      while (logEl.childNodes.length > 24) logEl.removeChild(logEl.lastChild);
+    }
+
+    function drawSpark() {
+      const w = sparkCanvas.width, h = sparkCanvas.height;
+      sparkCtx.clearRect(0, 0, w, h);
+      sparkCtx.strokeStyle = 'rgba(52, 211, 153, 0.25)';
+      sparkCtx.beginPath(); sparkCtx.moveTo(0, h - 10); sparkCtx.lineTo(w, h - 10); sparkCtx.stroke();
+      if (latencyHistory.length === 0) return;
+      const maxV = Math.max(16.67, ...latencyHistory);
+      sparkCtx.strokeStyle = '#38bdf8';
+      sparkCtx.lineWidth = 2;
+      sparkCtx.beginPath();
+      for (let i = 0; i < latencyHistory.length; i++) {
+        const x = (i / Math.max(1, latencyHistory.length - 1)) * (w - 8) + 4;
+        const y = h - 4 - (Math.min(latencyHistory[i], maxV) / maxV) * (h - 10);
+        if (i === 0) sparkCtx.moveTo(x, y); else sparkCtx.lineTo(x, y);
+      }
+      sparkCtx.stroke();
+    }
+
+    async function ensureWorker() {
+      if (workerReady && worker) return;
+      if (workerInitP) return workerInitP;
+      workerInitP = (async () => {
+        if (worker) worker.terminate();
+        const w = new Worker('../assets/game_mutator_worker.mjs', { type: 'module' });
+        worker = w;
+        const resp = await fetch('../assets/alien_games_livec.wasm');
+        const livecBytes = new Uint8Array(await resp.arrayBuffer());
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => { reject(new Error('livec init timeout')); }, 3000);
+          w.onerror = (e) => { clearTimeout(timer); reject(new Error(e.message || 'worker error')); };
+          w.onmessage = (ev) => {
+            if (worker !== w) return;
+            const m = ev.data || {};
+            if (m.type === 'init_ok') {
+              clearTimeout(timer);
+              workerReady = true;
+              addLog('livec worker ready (0-import Wasm32 AGMP v1)', 'st-ok');
+              resolve();
+            } else if (m.type === 'compile_res') {
+              if (m.id !== latestCid) return;
+              const dt = Number(m.totalMs || 0);
+              latencyHistory.push(dt);
+              if (latencyHistory.length > 32) latencyHistory.shift();
+              drawSpark();
+              mMs.textContent = dt.toFixed(2);
+              if (m.ok) {
+                mutActive = true;
+                mBytes.textContent = `${m.wasmBytesLen} B`;
+                statusPill.textContent = `GEN ${mutEpoch} LIVE`;
+                mGen.textContent = String(mutEpoch);
+                mProb.textContent = 'LIVE AGMP';
+                addLog(`Compiled -> GEN ${mutEpoch} (${dt.toFixed(2)} ms, ${m.wasmBytesLen} B audited Wasm)`, 'st-ok');
+              } else {
+                statusPill.textContent = 'AUDIT REJECT';
+                addLog(`Rejected: ${m.error || 'audit failed'}`, 'st-err');
+              }
+            } else if (m.type === 'run_res') {
+              mutBusy = false;
+              if (mutActive && m.ok && m.agov && m.epoch === mutEpoch) {
+                pendingAgov = new Uint8Array(m.agov);
+              }
+            } else if (m.type === 'error') {
+              mutBusy = false;
+              addLog(`Worker error: ${m.error}`, 'st-err');
+            }
+          };
+          w.postMessage({ type: 'init', id: ++workerReqId, livecBytes: livecBytes.buffer }, [livecBytes.buffer]);
+        });
+      })().finally(() => { workerInitP = null; });
+      return workerInitP;
+    }
+
+    async function compileAndApply(src, label = 'Editor') {
+      const ep = ++mutEpoch;
+      const cid = ++workerReqId;
+      latestCid = cid;
+      pendingAgov = null;
+      await ensureWorker();
+      if (ep !== mutEpoch) return false;
+      addLog(`Compiling ${label}...`);
+      worker.postMessage({ type: 'compile', id: cid, source: src });
+      return true;
+    }
+
+    for (const p of PRESETS) {
+      const b = document.createElement('button');
+      b.className = 'ag-pill';
+      b.textContent = p.name;
+      b.addEventListener('click', () => {
+        codeEditor.value = p.src;
+        compileAndApply(p.src, p.name);
+      });
+      presetBar.appendChild(b);
+    }
+
+    canvas.addEventListener('pointerdown', (e) => {
+      const r = canvas.getBoundingClientRect();
+      ptrX = ((e.clientX - r.left) / Math.max(1, r.width)) * 360;
+      ptrY = ((e.clientY - r.top) / Math.max(1, r.height)) * 560;
+      ptrDown = true;
+    });
+    canvas.addEventListener('pointermove', (e) => {
+      if (!ptrDown) return;
+      const r = canvas.getBoundingClientRect();
+      ptrX = ((e.clientX - r.left) / Math.max(1, r.width)) * 360;
+      ptrY = ((e.clientY - r.top) / Math.max(1, r.height)) * 560;
+    });
+    window.addEventListener('pointerup', () => { ptrDown = false; });
+
+    async function bootSelected(gameId) {
+      if (!ALLOWED_GAMES.has(gameId)) return;
+      const ep = ++bootEpoch;
+      statusPill.textContent = 'LOADING';
+      const resp = await fetch(`../${gameId}/${gameId}.wasm`);
+      const bytes = new Uint8Array(await resp.arrayBuffer());
+      if (ep !== bootEpoch) return;
+      await host.boot(bytes, `studio-${gameId}-${ep}`);
+      if (ep !== bootEpoch) return;
+      statusPill.textContent = 'GEN 0 LIVE';
+      mGen.textContent = '0';
+      mProb.textContent = 'STABLE';
+      addLog(`Booted ${gameId} (${(bytes.byteLength / 1024).toFixed(1)} KiB, 0 imports)`, 'st-ok');
+    }
+
+    btnApply.addEventListener('click', () => { compileAndApply(codeEditor.value, 'Manual').catch(() => {}); });
+    btnReset.addEventListener('click', () => {
+      mutEpoch++; latestCid = 0; mutActive = false; mutBusy = false; pendingAgov = null;
+      host.resetParamsToDefault();
+      bootSelected(gameSelect.value).catch(() => {});
+    });
+    btnChaos.addEventListener('click', () => {
+      chaosOn = !chaosOn;
+      btnChaos.textContent = chaosOn ? 'Chaos Director: ON' : 'Chaos Director: OFF';
+      addLog(chaosOn ? 'Serverless Chaos Director enabled (4.5s cadence)' : 'Chaos Director paused', 'st-warn');
+    });
+    btnShare.addEventListener('click', async () => {
+      const url = encodeAgmpShareUrl(`${location.origin}${location.pathname}?game=${gameSelect.value}`, codeEditor.value);
+      try { await navigator.clipboard.writeText(url); addLog('Copied ?agmp= studio URL to clipboard', 'st-ok'); }
+      catch (_) { addLog(`Share URL: ${url.slice(0, 80)}...`, 'st-ok'); }
+    });
+    gameSelect.addEventListener('change', () => bootSelected(gameSelect.value));
+
+    const qs = new URLSearchParams(location.search);
+    const initGame = ALLOWED_GAMES.has(qs.get('game')) ? qs.get('game') : 'plasma_rift';
+    gameSelect.value = initGame;
+    const sharedSrc = decodeAgmpFromLocation(location.search);
+    codeEditor.value = sharedSrc || PRESETS[0].src;
+
+    let stepBusy = false;
+    async function rafLoop() {
+      try {
+        if (!stepBusy && host.ex) {
+          stepBusy = true;
+          tickNum++;
+          const aginObj = {
+            keysDown: ptrDown ? 16 : ((tickNum % 80) < 40 ? 8 : 4),
+            keysPressed: (tickNum % 25) === 0 ? 16 : 0,
+            ptrX: ptrDown ? ptrX : 180 + Math.sin(tickNum * 0.05) * 100,
+            ptrY: ptrDown ? ptrY : 430,
+            ptrFlags: ptrDown ? 1 : 0
+          };
+          if (mutActive && workerReady && worker && !mutBusy) {
+            const tel = host.readTelemetry();
+            if (tel) {
+              mutBusy = true;
+              const copy = new Float64Array(tel);
+              worker.postMessage({ type: 'run', id: ++workerReqId, epoch: mutEpoch, tick: tickNum, telemetry: copy.buffer }, [copy.buffer]);
+            }
+          }
+          const res = await host.stepAndRender(aginObj, 16667, pendingAgov);
+          if (res) {
+            host.render(res);
+            const g = res.activeMutatorGen || 0;
+            mGen.textContent = String(g);
+            if (g > 0) mProb.textContent = 'COMMITTED';
+            else mProb.textContent = mutActive ? 'APPLYING' : 'STABLE';
+          }
+          if (chaosOn) {
+            chaosTimer++;
+            if (chaosTimer >= 270) {
+              chaosTimer = 0;
+              const p = PRESETS[chaosIdx++ % PRESETS.length];
+              codeEditor.value = p.src;
+              compileAndApply(p.src, `Chaos:${p.name}`).catch(() => {});
+            }
+          }
+          stepBusy = false;
+        }
+      } catch (_) {
+        stepBusy = false;
+      } finally {
+        requestAnimationFrame(rafLoop);
+      }
+    }
+
+    ensureWorker().catch(() => {});
+    bootSelected(initGame).then(() => {
+      if (sharedSrc || qs.get('demo_chaos') === '1') {
+        if (qs.get('demo_chaos') === '1') {
+          chaosOn = true;
+          btnChaos.textContent = 'Chaos Director: ON';
+        }
+        setTimeout(() => compileAndApply(codeEditor.value, sharedSrc ? 'Shared ?agmp=' : 'Chaos Auto').catch(() => {}), 900);
+      }
+      requestAnimationFrame(rafLoop);
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,57 @@
+;;; tests/game/test_cross_isa_lockstep.aln -- Native x86-64/arm64 lockstep hash oracle
+;;; for Plasma Rift 2D and Hyperion 3D v2 (cross-checked bit-for-bit against Wasm32 in games_w10_studio_test.mjs).
+
+(import result :as r)
+(import plasma_rift :as pr)
+(import hyperion_3d :as h3)
+
+(def- mk-agin ((kd i64) (kp i64) (px f64) (py f64)) -> str
+  (let* (((s0 !strbuf) (strbuf-new 64))
+         ((s1 !strbuf) (strbuf-push-u32! s0 1313425217))
+         ((s2 !strbuf) (strbuf-push-u16! (strbuf-push-u16! s1 1) 0))
+         ((s3 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s2 kd) kp))
+         ((s4 !strbuf) (strbuf-push-f32! (strbuf-push-f32! s3 px) py))
+         ((s5 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s4 0) 360) 640))
+         ((s6 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s5 65536) 0))
+         ((s7 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s6 0) 0) 0) 0) 0)))
+    (strbuf-to-str s7)))
+
+(def- fnv1a-loop ((b str) (i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n) h
+    (let* ((x (fxxor h (byte b i)))
+           (m (fxand (fx* x 16777619) 4294967295)))
+      (fnv1a-loop b (fx+ i 1) n m))))
+
+(def- hex-digit ((v i64)) -> str
+  (if (fx< v 10) (str v)
+    (cond ((fx= v 10) "a") ((fx= v 11) "b") ((fx= v 12) "c")
+          ((fx= v 13) "d") ((fx= v 14) "e") (t "f"))))
+
+(def- u32-hex ((h i64) (shift i64) (acc str)) -> str
+  (if (fx< shift 0) acc
+    (u32-hex h (fx- shift 4) (cat acc (hex-digit (fxand (fxshr h shift) 15))))))
+
+(def- run-pr ((st pr/PlasmaState) (t i64) (n i64)) -> pr/PlasmaState
+  (if (fx> t n) st
+    (let* ((kd (if (fx< (fxmod t 30) 15) 8 4))
+           (kp (if (fx= (fxmod t 20) 0) 16 0))
+           (res (pr/pr-step st (mk-agin kd kp 180.0 480.0) "" 16667)))
+      (run-pr (cdr res) (fx+ t 1) n))))
+
+(def- run-h3 ((st h3/HyperionState) (t i64) (n i64)) -> h3/HyperionState
+  (if (fx> t n) st
+    (let* ((kd (if (fx< (fxmod t 30) 15) 8 4))
+           (kp (if (fx= (fxmod t 20) 0) 16 0))
+           (res (h3/h3-step st (mk-agin kd kp 180.0 480.0) "" 16667)))
+      (run-h3 (cdr res) (fx+ t 1) n))))
+
+(def xa-cli-main () -> i64 (!io)
+  (let* ((pr-s (pr/pr-snapshot (run-pr (pr/pr-init 20261211 360 640) 1 60)))
+         (h3-s (h3/h3-snapshot (run-h3 (h3/h3-init 20261211 360 640) 1 60)))
+         (hp (fnv1a-loop pr-s 0 (len pr-s) 2166136261))
+         (hh (fnv1a-loop h3-s 0 (len h3-s) 2166136261)))
+    (if (or (fx<= (len pr-s) 64) (fx<= (len h3-s) 64))
+      (progn (print "[FAIL] test_cross_isa_lockstep: empty snapshot") 1)
+      (progn
+        (print (cat "LOCKSTEP_PR=" (u32-hex hp 28 "") " LOCKSTEP_H3=" (u32-hex hh 28 "")))
+        0))))
