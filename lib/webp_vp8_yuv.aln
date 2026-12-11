@@ -148,42 +148,54 @@
                                  (u8-vec-interleave u4# (fx+ w# 1) ,t2-out 0 lp# 2 lp#))))
        ,body))
 
-  ;; Iterates over interior line pairs (y = 1, 3, ...) and final unpaired row when h is even.
+  ;; Single-copy tail-recursive R4 state machine for row 0, interior pairs, and trailing row.
+  ;; phase: 0=dispatch row, 1=single-U, 2=single-V, 3=pair-U, 4=pair-V, 5=emit-single, 6=emit-top, 7=emit-bot.
   (def- fancy-rows-r4! ((y-pl u8-vec) (u-pl u8-vec) (v-pl u8-vec) (alpha u8-vec) (has-a bool)
-                        (w i64) (h i64) (lp i64) (y-st i64) (uv-st i64) (row i64) (tabs YuvR4Tabs)
+                        (w i64) (h i64) (lp i64) (y-st i64) (uv-st i64) (row i64) (phase i64) (tabs YuvR4Tabs)
                         (up-u !u8-vec) (up-v !u8-vec) (scr1 !u8-vec) (scr2 !u8-vec) (scr3 !u8-vec) (planes !u8-vec)
                         (o-up !i64-vec) (o-r !i64-vec) (o-g !i64-vec) (out !u8-vec)) -> !u8-vec
     (cond
       ((fx>= row h) out)
-      ((fx< (fx+ row 1) h)
-       (let* ((cy0 (fxshr (fx- row 1) 1))
-              (cy1 (fxshr (fx+ row 1) 1))
-              (tu-off (fx* cy0 uv-st))
-              (bu-off (fx* cy1 uv-st))
-              (ty-off (fx* row y-st))
-              (by-off (fx+ ty-off y-st))
-              (tp-base (fx* row w))
-              (bp-base (fx+ tp-base w)))
-         (with-upsample-pair-r4! s1a s2a oup1 uu1 u-pl tu-off bu-off w lp tabs scr1 scr2 o-up up-u
-           (with-upsample-pair-r4! s1b s2b oup2 uv1 v-pl tu-off bu-off w lp tabs s1a s2a oup1 up-v
-             (with-emit-row-r4! s1c s2c s3c p1 or1 og1 out1
-                                y-pl ty-off uu1 0 uv1 0 alpha has-a tp-base w tabs
-                                s1b s2b scr3 planes o-r o-g out
-               (with-emit-row-r4! s1d s2d s3d p2 or2 og2 out2
-                                  y-pl by-off uu1 w uv1 w alpha has-a bp-base w tabs
-                                  s1c s2c s3c p1 or1 og1 out1
-                 (fancy-rows-r4! y-pl u-pl v-pl alpha has-a w h lp y-st uv-st (fx+ row 2) tabs
-                                 uu1 uv1 s1d s2d s3d p2 oup2 or2 og2 out2)))))))
-      (t (let* ((cy (fxshr (fx- row 1) 1))
-                (uv-off (fx* cy uv-st))
-                (y-off (fx* row y-st))
-                (px-base (fx* row w)))
-           (with-upsample-single-r4! s1a s2a oup1 uu1 u-pl uv-off w lp tabs scr1 scr2 o-up up-u
-             (with-upsample-single-r4! s1b s2b oup2 uv1 v-pl uv-off w lp tabs s1a s2a oup1 up-v
-               (with-emit-row-r4! s1c s2c s3c p1 or1 og1 out1
-                                  y-pl y-off uu1 0 uv1 0 alpha has-a px-base w tabs
-                                  s1b s2b scr3 planes o-r o-g out
-                 out1)))))))
+      ((fx= phase 0)
+       (let ((nxt (if (or (fx= row 0) (fx>= (fx+ row 1) h)) 1 3)))
+         (fancy-rows-r4! y-pl u-pl v-pl alpha has-a w h lp y-st uv-st row nxt tabs
+                         up-u up-v scr1 scr2 scr3 planes o-up o-r o-g out)))
+      ((or (fx= phase 1) (fx= phase 2))
+       (let* ((cy (if (fx= row 0) 0 (fxshr (fx- row 1) 1)))
+              (uv-off (fx* cy uv-st))
+              (is-u (fx= phase 1))
+              (c-pl (if is-u u-pl v-pl)))
+         ;; Always upsample into up-u then swap up-u/up-v on phase 1 -> 2 so only 1 macro copy exists.
+         (with-upsample-single-r4! s1a s2a oup1 uu1 c-pl uv-off w lp tabs scr1 scr2 o-up up-u
+           (if is-u
+             (fancy-rows-r4! y-pl u-pl v-pl alpha has-a w h lp y-st uv-st row 2 tabs
+                             up-v uu1 s1a s2a scr3 planes oup1 o-r o-g out)
+             (fancy-rows-r4! y-pl u-pl v-pl alpha has-a w h lp y-st uv-st row 5 tabs
+                             up-v uu1 s1a s2a scr3 planes oup1 o-r o-g out)))))
+      ((or (fx= phase 3) (fx= phase 4))
+       (let* ((tu-off (fx* (fxshr (fx- row 1) 1) uv-st))
+              (bu-off (fx* (fxshr (fx+ row 1) 1) uv-st))
+              (is-u (fx= phase 3))
+              (c-pl (if is-u u-pl v-pl)))
+         (with-upsample-pair-r4! s1a s2a oup1 uu1 c-pl tu-off bu-off w lp tabs scr1 scr2 o-up up-u
+           (if is-u
+             (fancy-rows-r4! y-pl u-pl v-pl alpha has-a w h lp y-st uv-st row 4 tabs
+                             up-v uu1 s1a s2a scr3 planes oup1 o-r o-g out)
+             (fancy-rows-r4! y-pl u-pl v-pl alpha has-a w h lp y-st uv-st row 6 tabs
+                             up-v uu1 s1a s2a scr3 planes oup1 o-r o-g out)))))
+      (t
+       (let* ((is-bot (fx= phase 7))
+              (r-idx (if is-bot (fx+ row 1) row))
+              (uv-row-off (if is-bot w 0))
+              (y-off (fx* r-idx y-st))
+              (px-base (fx* r-idx w))
+              (nxt-row (cond ((fx= phase 5) (fx+ row 1)) (is-bot (fx+ row 2)) (t row)))
+              (nxt-ph (if (fx= phase 6) 7 0)))
+         (with-emit-row-r4! s1c s2c s3c p1 or1 og1 out1
+                            y-pl y-off up-u uv-row-off up-v uv-row-off alpha has-a px-base w tabs
+                            scr1 scr2 scr3 planes o-r o-g out
+           (fancy-rows-r4! y-pl u-pl v-pl alpha has-a w h lp y-st uv-st nxt-row nxt-ph tabs
+                           up-u up-v s1c s2c s3c p1 o-up or1 og1 out1))))))
 
   ;; Converts YUV420 planes to packed RGBA8 using libwebp 1.6.0 fancy upsampling (0-diff vs portable C).
   ;; Pass an empty u8-vec for alpha when opaque (A = 255), or a w*h u8-vec to merge ALPH.
@@ -204,13 +216,8 @@
            ((o-up !i64-vec) (i64-vec-make 4 0))
            ((o-r !i64-vec) (i64-vec-make 4 0))
            ((o-g !i64-vec) (i64-vec-make 4 0)))
-      (with-upsample-single-r4! s1a s2a oup1 uu1 u-pl 0 w lp tabs scr1 scr2 o-up up-u0
-        (with-upsample-single-r4! s1b s2b oup2 uv1 v-pl 0 w lp tabs s1a s2a oup1 up-v0
-          (with-emit-row-r4! s1c s2c s3c p1 or1 og1 out1
-                             y-pl 0 uu1 0 uv1 0 alpha has-a 0 w tabs
-                             s1b s2b scr3 planes o-r o-g o0
-            (fancy-rows-r4! y-pl u-pl v-pl alpha has-a w h lp y-st uv-st 1 tabs
-                            uu1 uv1 s1c s2c s3c p1 oup2 or1 og1 out1))))))
+      (fancy-rows-r4! y-pl u-pl v-pl alpha has-a w h lp y-st uv-st 0 0 tabs
+                      up-u0 up-v0 scr1 scr2 scr3 planes o-up o-r o-g o0)))
 
   ;; ---------------------------------------------------------------------------
   ;; Optional fast nearest-chroma YUV420 -> RGBA8 mode
