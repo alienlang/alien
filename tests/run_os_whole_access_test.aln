@@ -5,13 +5,12 @@
 ;;; and owns the Section 8 modularity guarantee:
 ;;;   1. import closure: the compiler-exact closures (the build/alien --expand-macros bundle united with a walk in the
 ;;;      compiler's search order, entry dir before lib) of embedded_min (T0), embedded_io and embedded_net_udp (T1) and
-;;;      embedded_io_enc (T1-Enc) contain none of os_whole_access, os_whole_ceilings, os_whole_audit; a scratch entry
-;;;      importing os_whole_access is reported as a forbidden import (negative probe).
-;;;   2. reverse closure: every file mentioning os_whole_ is parsed; only tools/os_whole_audit.aln and the
-;;;      tests/run_os_whole_*.aln drivers import the two modules, none inside a protected closure, and no file of a
-;;;      T0/T1/T1-Enc closure changed against --base-ref (zero changed files passes; an unresolvable base or any failing
-;;;      git command fails).
-;;;   3. linked bytes: each entry is built with lib/ and with a copy of lib/ without both modules (stripped native,
+;;;      embedded_io_enc (T1-Enc) contain no Whole-OS modules; a scratch entry importing os_whole_access is reported as
+;;;      a forbidden import (negative probe).
+;;;   2. reverse closure: every file mentioning os_whole_ is parsed; only the audit modules and Whole-OS test drivers
+;;;      import composed modules, none inside a protected closure. No T0/T1/T1-Enc closure file may change against
+;;;      --base-ref; the required gate fails if the base cannot be resolved, and git listing failures always fail.
+;;;   3. linked bytes: each entry is built with lib/ and with a copy of lib/ without the composed modules (stripped native,
 ;;;      embedded Wasm, named Wasm and, on Linux ELF hosts, the -g ELF); the two builds are byte-identical, the stripped
 ;;;      and -g ELFs pass verify-elf-load-match (non-empty PT_LOAD set, identical program headers and segment bytes),
 ;;;      nm (required) shows equal symbol tables and no os_whole_/os-wc- symbol (nm -gU on both stripped Mach-O
@@ -36,7 +35,7 @@
 
 ;; The modules no protected closure may contain.
 (def- forbidden () -> (list str)
-  (list "os_whole_access" "os_whole_ceilings" "os_whole_audit"))
+  (list "os_whole_access" "os_whole_ceilings" "os_whole_audit" "os_whole_audit_v2" "os_whole_audit_v3"))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Import closure
@@ -154,8 +153,7 @@
 ;; 2. Reverse closure and the closure half of the zero-edit set
 ;; ---------------------------------------------------------------------------
 
-;; Repository-relative .aln files importing os_whole_access or os_whole_ceilings across the complete repository
-;; source tree (including root-level files and all directories outside .git/build/.build_cache; grep exit 2 is fatal).
+;; Files importing a composed module across the source tree, including root-level files and ext/.
 (def- importers ((root str)) -> (pair str (list str)) (!exec !fs-ro !try)
   (let ((r (sh/exec-cmd (list "grep" "-rlF" "os_whole_" "--include=*.aln" "--exclude-dir=.git" "--exclude-dir=build"
                               "--exclude-dir=.build_cache" root) "")))
@@ -163,7 +161,7 @@
       (cons (cat "grep failed: " (at r 2)) nil)
       (importers-loop root (filter-blank (s/split-lines (at r 1)) nil) nil))))
 
-;; Parse each candidate; a parse failure is an error, an exact import of either module makes it an importer.
+;; Parse each candidate; a parse failure is fatal.
 (def- importers-loop ((root str) (ps (list str)) (acc (list str))) -> (pair str (list str)) (!fs-ro !try)
   (if (null ps)
     (cons "" (rel-all root acc nil))
@@ -172,8 +170,7 @@
         (cons (cat "cannot parse " (car ps)) nil)
         (let ((imps (car (scan-forms (at tr 1) nil nil))))
           (importers-loop root (cdr ps)
-                          (if (or (not (null (member "os_whole_access" imps))) (not (null (member "os_whole_ceilings" imps))))
-                            (cons (car ps) acc) acc)))))))
+                          (if (null (keep-members imps (forbidden) nil)) acc (cons (car ps) acc))))))))
 
 ;; Drop blank lines.
 (def- filter-blank ((ls (list str)) (acc (list str))) -> (list str)
@@ -186,7 +183,8 @@
 
 ;; An allowed importer: the auditor or a Whole-OS test driver.
 (def- allowed-importer-p ((p str)) -> bool
-  (or (equal p "tools/os_whole_audit.aln") (equal p "lib/os_whole_audit_v2.aln")
+  (or (equal p "tools/os_whole_audit.aln") (equal p "lib/os_whole_audit_v2.aln") (equal p "lib/os_whole_audit_v3.aln")
+      (equal p "tests/run_os_capstone_aosw3_test.aln")
       (and (s/starts-with p "tests/run_os_whole_") (s/ends-with p "_test.aln"))))
 
 ;; Run git -C root with args; returns (exit stdout stderr).
@@ -240,10 +238,10 @@
          (ec (len (filter-blank (s/split-lines (at ef 1)) nil)))
          (pr (sh/path-join tdir "tree_probe")) (_ (sh/mkdir-p (sh/path-join pr "ext")))
          (_ (write-file (sh/path-join pr "ext/mock_ext.aln") "(import os_whole_access :as wc)\n(def f () -> i64 0)\n"))
-         (_ (write-file (sh/path-join pr "mock_root.aln") "(import os_whole_ceilings :as wc)\n(def g () -> i64 0)\n"))
+         (_ (write-file (sh/path-join pr "mock_root.aln") "(import os_whole_audit_v3 :as w3)\n(def g () -> i64 0)\n"))
          (pi (importers pr))
          (ok (chk (and (equal (car ir) "") (not (null imps)) (null bad))
-                  (cat "only the auditor and the tests/run_os_whole_*.aln drivers import the composed modules, none inside a "
+                  (cat "only audit modules and Whole-OS test drivers import the composed modules, none inside a "
                        "protected closure (" (car ir) (string-join bad ",") ")") t))
          (ok (chk (and (fx= (at ef 0) 0) (fx> ec 0) (equal (car pi) "") (fx= (len (cdr pi)) 2)
                        (not (null (member "ext/mock_ext.aln" (cdr pi))))
@@ -395,21 +393,25 @@
       (progn (write-file f (cat (string-join batch " &\n") " &\nwait\n"))
              (and (fx= (at (sh/exec-cmd (list "sh" f) "") 0) 0) (run-batches f (drop-n jobs 4)))))))
 
+(def- module-paths ((dir str) (names (list str))) -> (list str)
+  (if (null names) nil (cons (sh/path-join dir (cat (car names) ".aln")) (module-paths dir (cdr names)))))
+
+(def- absent-files-p ((paths (list str))) -> bool !fs-ro
+  (or (null paths) (and (not (sh/exists-p (car paths))) (absent-files-p (cdr paths)))))
+
 ;; Section 8 item 3: 32 (Linux ELF) or 24 builds in bounded batches of 4, then the per-entry judgements.
 (def- test-bytes ((root str) (tdir str)) -> bool (!io !fs !exec !try)
   (let* ((linux (equal (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)) "Linux"))
          (minus (sh/path-join tdir "lib_minus"))
          (cp (sh/exec-cmd (list "cp" "-R" (sh/path-join root "lib") minus) ""))
-         (_ (sh/exec-cmd (list "rm" "-f" (sh/path-join minus "os_whole_access.aln") (sh/path-join minus "os_whole_ceilings.aln")) ""))
+         (paths (module-paths minus (forbidden)))
+         (rm (sh/exec-cmd (append (list "rm" "-f") paths) ""))
          (jobs (all-jobs root tdir (entries) minus linux nil))
          (f (sh/path-join tdir "builds.sh"))
-         (_ (run-batches f jobs))
-         (nm (sh/sys-which "nm"))
-         (ok (chk (and (fx= (at cp 0) 0) (sh/file-p (sh/path-join minus "os_access.aln"))
-                       (not (sh/file-p (sh/path-join minus "os_whole_access.aln")))
-                       (not (sh/file-p (sh/path-join minus "os_whole_ceilings.aln"))))
-                  "the lib/ copy without both composed modules was prepared" t))
-         (ok (judge-loop tdir (entries) linux nm ok)))
+         (ok (chk (and (fx= (at cp 0) 0) (fx= (at rm 0) 0) (sh/file-p (sh/path-join minus "os_access.aln"))
+                       (absent-files-p paths))
+                  "the lib/ copy without the composed modules was prepared" t))
+         (ok (and ok (run-batches f jobs) (judge-loop tdir (entries) linux (sh/sys-which "nm") t))))
     (progn (if ok (print (cat "[OK] os_whole_access: " (str (len jobs)) " embedded builds byte-identical with and without the composed modules")) nil)
            ok)))
 
