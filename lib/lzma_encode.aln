@@ -357,7 +357,9 @@
 
   ;; Produces one self-contained LZMA2 block for a checked source slice.
   (def encode-block ((s str) (p i64) (end i64) (dict i64) (cap i64)) -> (res/Result str str)
-    (if (fx< cap 1) (res/Err "lzma2: output exceeds limit") (chunks s p end dict cap t (strbuf-new 0))))
+    (cond ((or (fx< p 0) (fx< end p) (fx> end (len s)) (fx< dict 4096)) (res/Err "lzma2: invalid encode parameters"))
+          ((fx< cap 1) (res/Err "lzma2: output exceeds limit"))
+          (t (chunks s p end dict cap t (strbuf-new 0)))))
 
   ;; Encodes raw LZMA2 under the externally advertised dictionary property and caller budgets.
   (def lzma2-encode-opts ((s str) (prop i64) (options lim/CodecLimits)) -> (res/Result str str)
