@@ -1178,7 +1178,8 @@ function xaBeWasmRtNogcP(nm) {
   return (
     ((al_len(nm) >= 8n) &&
       al_equal(al_sub(nm, 0n, 8n), "rt_wasm_") &&
-      (!(al_equal(nm, "rt_wasm_retguard"))))
+      (!(al_equal(nm, "rt_wasm_retguard"))) &&
+      (!(al_equal(nm, "rt_wasm_f64_from_num"))))
       ? true
       : (al_equal(nm, "rt_rem_slot") ? true : xaBeA64RtNogcP(nm))
   );

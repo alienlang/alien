@@ -1059,7 +1059,8 @@ def xa_be_wasm_rt_nogc_p(nm):
         True
         if ((al_len(nm) >= 8) and
             al_equal(al_sub(nm, 0, 8), "rt_wasm_") and
-            (not al_equal(nm, "rt_wasm_retguard")))
+            (not al_equal(nm, "rt_wasm_retguard")) and
+            (not al_equal(nm, "rt_wasm_f64_from_num")))
         else (True if al_equal(nm, "rt_rem_slot") else xa_be_a64_rt_nogc_p(nm))
     )
 

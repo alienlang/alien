@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 156 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 158 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3263,8 +3263,39 @@ func xaBeWasmRekeyNm(es any, nmM any, acc any) any {
 	}
 }
 
-// Compact Wasm32 shaker: places the top `128 - nimp` hottest callees in 1-byte ULEB128 indices `nimp..127`,
-// then clusters remaining functions by `(kind, name)` so Gzip's 32 KiB window maximizes cross-function matches.
+// Partition hot-entries `es` into `(cons named unnamed)` using `nm-m`, keeping unnamed thunks for the contiguous tail.
+// local
+func xaBeWasmSplitNamed(es any, nmM any, named any, unnamed any) any {
+	if (es == nil) {
+		return alCons(reverse(named), reverse(unnamed))
+	} else {
+		e := alHead(es)
+		idx := alHead(alTail(e))
+		if (xaBeWasmDebugName(alGet(nmM, idx)) == nil) {
+			return xaBeWasmSplitNamed(alTail(es), nmM, named, alCons(alCons("", alTail(e)), unnamed))
+		} else {
+			return xaBeWasmSplitNamed(alTail(es), nmM, alCons(e, named), unnamed)
+		}
+	}
+}
+
+// Order surviving functions for `--wasm-compact`: top `128 - nimp` hottest named callees in 1-byte ULEB128 indices,
+// remaining named functions clustered by `(kind, name)` for Gzip LZ77 matches, and unnamed thunks at the tail.
+// local
+func xaBeWasmCompactOrder(fs any, nimp any, seen any, allNms any) any {
+	cnts := xaObjWasmPpCallCounts(fs, nimp, seen, map[any]any{})
+	sorted := xaObjWasmPpSortHot(xaObjWasmPpHotEnts(fs, nimp, seen, cnts, nil))
+	nmM := xaBeWasmNmMap(allNms, 0, map[any]any{})
+	part := xaBeWasmSplitNamed(sorted, nmM, nil, nil)
+	sp := xaBeWasmSplitAt(alHead(part), alWrap((128 - nimp)), nil)
+	hot := alHead(sp)
+	cold := xaBeWasmNmFold(xaObjWasmPpHotRuns(xaBeWasmRekeyNm(alTail(sp), nmM, nil), nil))
+	thunks := xaBeWasmNmFold(xaObjWasmPpHotRuns(alTail(part), nil))
+	return xaAppendFast(hot, xaAppendFast(cold, thunks))
+}
+
+// Compact Wasm32 shaker: places the top `128 - nimp` hottest named callees in 1-byte ULEB128 indices `nimp..127`,
+// clusters remaining named functions by `(kind, name)` for Gzip LZ77 matches, and keeps unnamed thunks at the tail.
 func xaBeWasmShakeCompact(fs any, nimp any, roots any, allNms any) any {
 	seen := xaObjWasmPpReach(roots, xaObjWasmPpCallmap(fs, nimp, map[any]any{}), map[any]any{})
 	impM := xaObjWasmPpImpMap(0, nimp, map[any]any{})
@@ -3272,13 +3303,7 @@ func xaBeWasmShakeCompact(fs any, nimp any, roots any, allNms any) any {
 		remap := xaObjWasmPpRenum(fs, nimp, nimp, seen, impM)
 		return alCons(xaObjWasmPpKeep(fs, nimp, seen, remap, nil), remap)
 	} else {
-		cnts := xaObjWasmPpCallCounts(fs, nimp, seen, map[any]any{})
-		sorted := xaObjWasmPpSortHot(xaObjWasmPpHotEnts(fs, nimp, seen, cnts, nil))
-		sp := xaBeWasmSplitAt(sorted, alWrap((128 - nimp)), nil)
-		hot := alHead(sp)
-		nmM := xaBeWasmNmMap(allNms, 0, map[any]any{})
-		cold := xaBeWasmNmFold(xaObjWasmPpHotRuns(xaBeWasmRekeyNm(alTail(sp), nmM, nil), nil))
-		ordered := xaAppendFast(hot, cold)
+		ordered := xaBeWasmCompactOrder(fs, nimp, seen, allNms)
 		remap := xaObjWasmPpHotRenum(ordered, nimp, impM)
 		return alCons(xaObjWasmPpHotKeep(ordered, remap, nil), remap)
 	}
@@ -3293,13 +3318,7 @@ func xaBeWasmShakeCompactDbg(fs any, nimp any, roots any, allNms any) any {
 		kr := xaObjWasmPpKeepDbg(fs, nimp, seen, remap, nil, nil, nil)
 		return []any{nth(0, kr), remap, nth(1, kr), nth(2, kr)}
 	} else {
-		cnts := xaObjWasmPpCallCounts(fs, nimp, seen, map[any]any{})
-		sorted := xaObjWasmPpSortHot(xaObjWasmPpHotEnts(fs, nimp, seen, cnts, nil))
-		sp := xaBeWasmSplitAt(sorted, alWrap((128 - nimp)), nil)
-		hot := alHead(sp)
-		nmM := xaBeWasmNmMap(allNms, 0, map[any]any{})
-		cold := xaBeWasmNmFold(xaObjWasmPpHotRuns(xaBeWasmRekeyNm(alTail(sp), nmM, nil), nil))
-		ordered := xaAppendFast(hot, cold)
+		ordered := xaBeWasmCompactOrder(fs, nimp, seen, allNms)
 		remap := xaObjWasmPpHotRenum(ordered, nimp, impM)
 		kr := xaObjWasmPpHotKeepDbg(ordered, remap, nil, nil, nil)
 		return []any{nth(0, kr), remap, nth(1, kr), nth(2, kr)}

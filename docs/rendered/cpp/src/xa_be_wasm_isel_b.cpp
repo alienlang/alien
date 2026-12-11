@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 156 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 158 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4063,8 +4063,44 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   }
 }
 
-/// Compact Wasm32 shaker: places the top `128 - nimp` hottest callees in 1-byte ULEB128 indices `nimp..127`,
-/// then clusters remaining functions by `(kind, name)` so Gzip's 32 KiB window maximizes cross-function matches.
+/// Partition hot-entries `es` into `(cons named unnamed)` using `nm-m`, keeping unnamed thunks for the contiguous tail.
+// local
+[[nodiscard]] AlVal xa_be_wasm_split_named(auto es, auto nm_m, auto named, auto unnamed) {
+  if (al_is_null(es)) {
+    return al_cons(al_reverse(named), al_reverse(unnamed));
+  } else {
+    const auto e = al_head(es);
+    const auto idx = al_head(al_tail(e));
+    if (al_is_null(xa_be_wasm_debug_name(al_get(nm_m, idx)))) {
+      return xa_be_wasm_split_named(
+        al_tail(es),
+        nm_m,
+        named,
+        al_cons(al_cons("", al_tail(e)), unnamed)
+      );
+    } else {
+      return xa_be_wasm_split_named(al_tail(es), nm_m, al_cons(e, named), unnamed);
+    }
+  }
+}
+
+/// Order surviving functions for `--wasm-compact`: top `128 - nimp` hottest named callees in 1-byte ULEB128 indices,
+/// remaining named functions clustered by `(kind, name)` for Gzip LZ77 matches, and unnamed thunks at the tail.
+// local
+[[nodiscard]] AlVal xa_be_wasm_compact_order(auto fs, auto nimp, auto seen, auto all_nms) {
+  const auto cnts = xa_obj_wasm_pp_call_counts(fs, nimp, seen, AlMap{});
+  const auto sorted = xa_obj_wasm_pp_sort_hot(xa_obj_wasm_pp_hot_ents(fs, nimp, seen, cnts, nullptr));
+  const auto nm_m = xa_be_wasm_nm_map(all_nms, int64_t{0}, AlMap{});
+  const auto part = xa_be_wasm_split_named(sorted, nm_m, nullptr, nullptr);
+  const auto sp = xa_be_wasm_split_at(al_head(part), al_fx_sub(int64_t{128}, nimp), nullptr);
+  const auto hot = al_head(sp);
+  const auto cold = xa_be_wasm_nm_fold(xa_obj_wasm_pp_hot_runs(xa_be_wasm_rekey_nm(al_tail(sp), nm_m, nullptr), nullptr));
+  const auto thunks = xa_be_wasm_nm_fold(xa_obj_wasm_pp_hot_runs(al_tail(part), nullptr));
+  return xa_append_fast(hot, xa_append_fast(cold, thunks));
+}
+
+/// Compact Wasm32 shaker: places the top `128 - nimp` hottest named callees in 1-byte ULEB128 indices `nimp..127`,
+/// clusters remaining named functions by `(kind, name)` for Gzip LZ77 matches, and keeps unnamed thunks at the tail.
 [[nodiscard]] AlVal xa_be_wasm_shake_compact(auto fs, auto nimp, auto roots, auto all_nms) {
   const auto seen = xa_obj_wasm_pp_reach(roots, xa_obj_wasm_pp_callmap(fs, nimp, AlMap{}), AlMap{});
   const auto imp_m = xa_obj_wasm_pp_imp_map(int64_t{0}, nimp, AlMap{});
@@ -4072,13 +4108,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     const auto remap = xa_obj_wasm_pp_renum(fs, nimp, nimp, seen, imp_m);
     return al_cons(xa_obj_wasm_pp_keep(fs, nimp, seen, remap, nullptr), remap);
   } else {
-    const auto cnts = xa_obj_wasm_pp_call_counts(fs, nimp, seen, AlMap{});
-    const auto sorted = xa_obj_wasm_pp_sort_hot(xa_obj_wasm_pp_hot_ents(fs, nimp, seen, cnts, nullptr));
-    const auto sp = xa_be_wasm_split_at(sorted, al_fx_sub(int64_t{128}, nimp), nullptr);
-    const auto hot = al_head(sp);
-    const auto nm_m = xa_be_wasm_nm_map(all_nms, int64_t{0}, AlMap{});
-    const auto cold = xa_be_wasm_nm_fold(xa_obj_wasm_pp_hot_runs(xa_be_wasm_rekey_nm(al_tail(sp), nm_m, nullptr), nullptr));
-    const auto ordered = xa_append_fast(hot, cold);
+    const auto ordered = xa_be_wasm_compact_order(fs, nimp, seen, all_nms);
     const auto remap = xa_obj_wasm_pp_hot_renum(ordered, nimp, imp_m);
     return al_cons(xa_obj_wasm_pp_hot_keep(ordered, remap, nullptr), remap);
   }
@@ -4093,13 +4123,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     const auto kr = xa_obj_wasm_pp_keep_dbg(fs, nimp, seen, remap, nullptr, nullptr, nullptr);
     return al_list(al_nth(int64_t{0}, kr), remap, al_nth(int64_t{1}, kr), al_nth(int64_t{2}, kr));
   } else {
-    const auto cnts = xa_obj_wasm_pp_call_counts(fs, nimp, seen, AlMap{});
-    const auto sorted = xa_obj_wasm_pp_sort_hot(xa_obj_wasm_pp_hot_ents(fs, nimp, seen, cnts, nullptr));
-    const auto sp = xa_be_wasm_split_at(sorted, al_fx_sub(int64_t{128}, nimp), nullptr);
-    const auto hot = al_head(sp);
-    const auto nm_m = xa_be_wasm_nm_map(all_nms, int64_t{0}, AlMap{});
-    const auto cold = xa_be_wasm_nm_fold(xa_obj_wasm_pp_hot_runs(xa_be_wasm_rekey_nm(al_tail(sp), nm_m, nullptr), nullptr));
-    const auto ordered = xa_append_fast(hot, cold);
+    const auto ordered = xa_be_wasm_compact_order(fs, nimp, seen, all_nms);
     const auto remap = xa_obj_wasm_pp_hot_renum(ordered, nimp, imp_m);
     const auto kr = xa_obj_wasm_pp_hot_keep_dbg(ordered, remap, nullptr, nullptr, nullptr);
     return al_list(al_nth(int64_t{0}, kr), remap, al_nth(int64_t{1}, kr), al_nth(int64_t{2}, kr));

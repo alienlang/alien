@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 156 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 158 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2969,8 +2969,39 @@ fn xa_be_wasm_rekey_nm(es: Val, nm_m: Val, acc: Val) -> Val {
     }
 }
 
-/// Compact Wasm32 shaker: places the top `128 - nimp` hottest callees in 1-byte ULEB128 indices `nimp..127`,
-/// then clusters remaining functions by `(kind, name)` so Gzip's 32 KiB window maximizes cross-function matches.
+/// Partition hot-entries `es` into `(cons named unnamed)` using `nm-m`, keeping unnamed thunks for the contiguous tail.
+// local
+fn xa_be_wasm_split_named(es: Val, nm_m: Val, named: Val, unnamed: Val) -> Val {
+    if es.is_none() {
+        cons(reverse(named), reverse(unnamed))
+    } else {
+        let e = head(es);
+        let idx = head(tail(e));
+        if xa_be_wasm_debug_name(nm_m.get(idx)).is_none() {
+            xa_be_wasm_split_named(tail(es), nm_m, named, cons(cons("", tail(e)), unnamed))
+        } else {
+            xa_be_wasm_split_named(tail(es), nm_m, cons(e, named), unnamed)
+        }
+    }
+}
+
+/// Order surviving functions for `--wasm-compact`: top `128 - nimp` hottest named callees in 1-byte ULEB128 indices,
+/// remaining named functions clustered by `(kind, name)` for Gzip LZ77 matches, and unnamed thunks at the tail.
+// local
+fn xa_be_wasm_compact_order(fs: Val, nimp: Val, seen: Val, all_nms: Val) -> Val {
+    let cnts = xa_obj_wasm_pp_call_counts(fs, nimp, seen, HashMap::new());
+    let sorted = xa_obj_wasm_pp_sort_hot(xa_obj_wasm_pp_hot_ents(fs, nimp, seen, cnts, None));
+    let nm_m = xa_be_wasm_nm_map(all_nms, 0, HashMap::new());
+    let part = xa_be_wasm_split_named(sorted, nm_m, None, None);
+    let sp = xa_be_wasm_split_at(head(part), al_wrap((128 - nimp)), None);
+    let hot = head(sp);
+    let cold = xa_be_wasm_nm_fold(xa_obj_wasm_pp_hot_runs(xa_be_wasm_rekey_nm(tail(sp), nm_m, None), None));
+    let thunks = xa_be_wasm_nm_fold(xa_obj_wasm_pp_hot_runs(tail(part), None));
+    xa_append_fast(hot, xa_append_fast(cold, thunks))
+}
+
+/// Compact Wasm32 shaker: places the top `128 - nimp` hottest named callees in 1-byte ULEB128 indices `nimp..127`,
+/// clusters remaining named functions by `(kind, name)` for Gzip LZ77 matches, and keeps unnamed thunks at the tail.
 pub fn xa_be_wasm_shake_compact(fs: Val, nimp: Val, roots: Val, all_nms: Val) -> Val {
     let seen = xa_obj_wasm_pp_reach(roots, xa_obj_wasm_pp_callmap(fs, nimp, HashMap::new()), HashMap::new());
     let imp_m = xa_obj_wasm_pp_imp_map(0, nimp, HashMap::new());
@@ -2978,13 +3009,7 @@ pub fn xa_be_wasm_shake_compact(fs: Val, nimp: Val, roots: Val, all_nms: Val) ->
         let remap = xa_obj_wasm_pp_renum(fs, nimp, nimp, seen, imp_m);
         cons(xa_obj_wasm_pp_keep(fs, nimp, seen, remap, None), remap)
     } else {
-        let cnts = xa_obj_wasm_pp_call_counts(fs, nimp, seen, HashMap::new());
-        let sorted = xa_obj_wasm_pp_sort_hot(xa_obj_wasm_pp_hot_ents(fs, nimp, seen, cnts, None));
-        let sp = xa_be_wasm_split_at(sorted, al_wrap((128 - nimp)), None);
-        let hot = head(sp);
-        let nm_m = xa_be_wasm_nm_map(all_nms, 0, HashMap::new());
-        let cold = xa_be_wasm_nm_fold(xa_obj_wasm_pp_hot_runs(xa_be_wasm_rekey_nm(tail(sp), nm_m, None), None));
-        let ordered = xa_append_fast(hot, cold);
+        let ordered = xa_be_wasm_compact_order(fs, nimp, seen, all_nms);
         let remap = xa_obj_wasm_pp_hot_renum(ordered, nimp, imp_m);
         cons(xa_obj_wasm_pp_hot_keep(ordered, remap, None), remap)
     }
@@ -2999,13 +3024,7 @@ pub fn xa_be_wasm_shake_compact_dbg(fs: Val, nimp: Val, roots: Val, all_nms: Val
         let kr = xa_obj_wasm_pp_keep_dbg(fs, nimp, seen, remap, None, None, None);
         vec![nth(0, kr), remap, nth(1, kr), nth(2, kr)]
     } else {
-        let cnts = xa_obj_wasm_pp_call_counts(fs, nimp, seen, HashMap::new());
-        let sorted = xa_obj_wasm_pp_sort_hot(xa_obj_wasm_pp_hot_ents(fs, nimp, seen, cnts, None));
-        let sp = xa_be_wasm_split_at(sorted, al_wrap((128 - nimp)), None);
-        let hot = head(sp);
-        let nm_m = xa_be_wasm_nm_map(all_nms, 0, HashMap::new());
-        let cold = xa_be_wasm_nm_fold(xa_obj_wasm_pp_hot_runs(xa_be_wasm_rekey_nm(tail(sp), nm_m, None), None));
-        let ordered = xa_append_fast(hot, cold);
+        let ordered = xa_be_wasm_compact_order(fs, nimp, seen, all_nms);
         let remap = xa_obj_wasm_pp_hot_renum(ordered, nimp, imp_m);
         let kr = xa_obj_wasm_pp_hot_keep_dbg(ordered, remap, None, None, None);
         vec![nth(0, kr), remap, nth(1, kr), nth(2, kr)]

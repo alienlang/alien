@@ -2071,7 +2071,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   return al_or(
     ((al_len(nm) >= int64_t{8}) &&
       al_equal(al_sub(nm, int64_t{0}, int64_t{8}), "rt_wasm_") &&
-      (!(al_equal(nm, "rt_wasm_retguard")))),
+      (!(al_equal(nm, "rt_wasm_retguard"))) &&
+      (!(al_equal(nm, "rt_wasm_f64_from_num")))),
     [&]() -> AlVal {
       return al_or(al_equal(nm, "rt_rem_slot"), [&]() -> AlVal { return xa_be_a64_rt_nogc_p(nm); });
     }
