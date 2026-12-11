@@ -961,10 +961,10 @@
     ((s/contains ops (car regs)) t)
     (t (has-simd-reg-p ops (cdr regs)))))
 
-;; Forbidden vector, MMX, x87 stack, and AVX-512 mask register prefixes.
+;; Forbidden vector, MMX, x87 stack, AVX-512 mask, and AMX tile register prefixes.
 (def- simd-ban-regs () -> (list str)
   (list "%xmm" "%ymm" "%zmm" "%mm0" "%mm1" "%mm2" "%mm3" "%mm4" "%mm5" "%mm6" "%mm7" "%st"
-        "%k0" "%k1" "%k2" "%k3" "%k4" "%k5" "%k6" "%k7"))
+        "%k0" "%k1" "%k2" "%k3" "%k4" "%k5" "%k6" "%k7" "%tmm"))
 
 ;; Exact kernel FPU context-save/restore helper mnemonics permitted ONLY in outer kernel .text (never in leaves).
 (def- kernel-fpu-save-mnem-p ((mn str)) -> bool
@@ -977,7 +977,7 @@
     ((s/starts-with mn (car pfxs)) t)
     (t (has-any-prefix-p mn (cdr pfxs)))))
 
-;; Mnemonic prefixes banned across all SIMD/x87/mask/FPU-state operations.
+;; Mnemonic prefixes banned across all SIMD/x87/mask/AMX/FPU-state operations.
 (def- simd-ban-mnem-prefixes () -> (list str)
   (list "fild" "fist" "fxch" "fchs" "fabs" "fcom" "fucom" "fnst" "fst" "fld" "fadd" "fmul" "fsub" "fdiv"
         "fsqrt" "fsin" "fcos" "fptan" "fpatan" "fprem" "fscale" "frndint" "fyl2x" "f2xm1" "fcmov"
@@ -986,7 +986,8 @@
         "fbld" "fbstp" "fxtract" "frstpm" "fsetpm" "fndisi" "fneni" "clts"
         "emms" "wait" "xsave" "xrstor" "xsetbv" "xgetbv" "ldmxcsr" "stmxcsr" "vldmxcsr" "vstmxcsr"
         "movaps" "movups" "movdqa" "movdqu" "pxor" "vmov" "vpxor" "vzeroupper" "vzeroall"
-        "kmov" "kand" "kor" "kxor" "knot" "kadd" "kshift" "ktest" "kortest"))
+        "kmov" "kand" "kor" "kxor" "knot" "kadd" "kshift" "ktest" "kortest"
+        "ldtilecfg" "sttilecfg" "tilezero" "tilerelease" "tileloadd" "tilestored" "tdpb"))
 
 ;; True when token `tok` is an x86-64 instruction prefix printed before the opcode mnemonic by objdump.
 (def- x86-insn-prefix-p ((tok str)) -> bool
@@ -1002,30 +1003,47 @@
     ((and (pairp (cdr parts)) (x86-insn-prefix-p (car parts))) (strip-x86-prefixes (cdr parts)))
     (t parts)))
 
-;; True when disassembled instruction `insn` violates the zero-SIMD/x87 policy (`strict-leaf` bans FPU save/restore too).
-(def- forbidden-simd-insn-p ((insn str) (strict-leaf bool)) -> bool
+;; Exact 16/32-bit real/protected-mode bootstrap symbols in entry.S whose legacy opcodes/GDT bytes
+;; decode as `(bad)` when `objdump -d` disassembles the ELF64 kernel in 64-bit mode.
+(def- legacy-boot-sym-p ((sym str)) -> bool
+  (not (null (member sym (list "<boot32>:" "<ap_tramp_start>:" "<ap_tramp32>:" "<ap_gdt>:" "<ap_gdt_end>:")))))
+
+;; True when `ln` is an objdump symbol header (`<addr> <sym>:`); returns the `<sym>:` token or `""`.
+(def- objdump-sym-header ((ln str)) -> str
+  (let ((sp (string-find ln " <" 0)))
+    (if (and (fx> sp 0) (s/ends-with (s/trim ln) ">:"))
+      (s/trim (sub ln (fx+ sp 1) (len ln)))
+      "")))
+
+;; True when disassembled instruction `insn` violates the zero-SIMD/x87 policy (`strict-leaf` bans FPU save/restore too;
+;; unrecognized encodings `(bad)` / `.byte` / `(unknown)` fail closed except `(bad)` in 16/32-bit kernel boot stubs).
+(def- forbidden-simd-insn-p ((insn str) (strict-leaf bool) (legacy-boot bool)) -> bool
   (let* ((clean (strip-insn-tail insn))
          (parts (strip-x86-prefixes (s/split-ws clean)))
          (mn (if (pairp parts) (car parts) ""))
          (ops (if (pairp parts) (string-join (cdr parts) " ") "")))
     (cond
       ((fx= (len mn) 0) nil)
+      ((equal mn "(bad)") (or strict-leaf (not legacy-boot)))
+      ((or (equal mn ".byte") (equal mn "(unknown)")) t)
       ((and (not strict-leaf) (kernel-fpu-save-mnem-p mn)) nil)
       ((has-simd-reg-p ops (simd-ban-regs)) t)
       ((has-any-prefix-p mn (simd-ban-mnem-prefixes)) t)
       (t nil))))
 
 ;; Scan objdump -d lines and return `(cons insn-count first-bad-line)` so empty disassemblies fail closed.
-(def- scan-zero-simd-lines ((lines (list str)) (strict-leaf bool) (cnt i64) (bad str)) -> (pair i64 str)
+(def- scan-zero-simd-lines ((lines (list str)) (strict-leaf bool) (legacy-boot bool) (cnt i64) (bad str)) -> (pair i64 str)
   (if (null lines) (cons cnt bad)
     (let* ((ln (car lines))
+           (sym (objdump-sym-header ln))
+           (nleg (if (fx> (len sym) 0) (legacy-boot-sym-p sym) legacy-boot))
            (t1 (string-find ln "\t" 0))
            (t2 (if (fx>= t1 0) (string-find ln "\t" (fx+ t1 1)) -1))
            (insn (if (fx>= t2 0) (s/trim (sub ln (fx+ t2 1) (len ln))) ""))
            (has-i (fx> (len insn) 0))
            (ncnt (if has-i (fx+ cnt 1) cnt))
-           (nbad (if (and (fx= (len bad) 0) has-i (forbidden-simd-insn-p insn strict-leaf)) ln bad)))
-      (scan-zero-simd-lines (cdr lines) strict-leaf ncnt nbad))))
+           (nbad (if (and (fx= (len bad) 0) has-i (forbidden-simd-insn-p insn strict-leaf nleg)) ln bad)))
+      (scan-zero-simd-lines (cdr lines) strict-leaf nleg ncnt nbad))))
 
 ;; Run one objdump -d audit on `target` (optional `-j section`), emitting PQ-ZERO-SIMD PASS or honest [SKIP]/FAIL.
 (def- check-zero-simd-target ((target str) (section str) (scope str) (strict-leaf bool) (req-simd bool))
@@ -1039,7 +1057,7 @@
              (r (sh/exec-timeout 60 nil argv "")))
         (if (not (fx= (at r 0) 0))
           (progn (print-err (cat "FAIL: objdump -d failed on " target " (" scope "): " (at r 2))) nil)
-          (let* ((sc (scan-zero-simd-lines (s/split-lines (at r 1)) strict-leaf 0 ""))
+          (let* ((sc (scan-zero-simd-lines (s/split-lines (at r 1)) strict-leaf nil 0 ""))
                  (insns (car sc))
                  (bad (cdr sc)))
             (cond
