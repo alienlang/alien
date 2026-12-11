@@ -718,55 +718,71 @@
   (def- esc-end ((x str) (i i64) (e i64) (lut str) (cls i64)) -> i64
     (if (or (fx>= i e) (fx= (fxand (byte lut (byte x i)) cls) cls)) i (esc-end x (fx+ i 1) e lut cls)))
 
+  ;; Appends x[a..b) into sb without exceeding cap + 1 bytes so oversized nodes fail fast without large allocations.
+  (def- push-slice-cap ((sb !strbuf) (x str) (a i64) (b i64) (cap i64)) -> !strbuf
+    (let ((cur (strbuf-len sb)) (n (fx- b a)))
+      (cond
+        ((or (fx<= n 0) (fx> cur cap)) sb)
+        ((fx> n (fx- cap cur)) (strbuf-push-slice! sb x a (fx+ a (fx+ (fx- cap cur) 1))))
+        (t (strbuf-push-slice! sb x a b)))))
+
+  ;; Appends literal string s into sb without exceeding cap + 1 bytes.
+  (def- push-str-cap ((sb !strbuf) (s str) (cap i64)) -> !strbuf
+    (push-slice-cap sb s 0 (len s) cap))
+
+  ;; Appends one byte c into sb unless sb has already passed cap.
+  (def- push-byte-cap ((sb !strbuf) (c i64) (cap i64)) -> !strbuf
+    (if (fx> (strbuf-len sb) cap) sb (strbuf-push-byte! sb c)))
+
   ;; Appends x[i..e) escaped for text (cls 1) or a double-quoted attribute value (cls 2) (13.3 escaping a string),
-  ;; stopping once the builder passes the 64 MiB output ceiling (callers then report the output limit).
-  (def- push-escaped ((sb !strbuf) (x str) (i i64) (e i64) (cls i64)) -> !strbuf
-    (if (or (fx>= i e) (fx> (strbuf-len sb) 67108864)) sb
+  ;; stopping as soon as the builder passes cap bytes (callers then report the output limit).
+  (def- push-escaped ((sb !strbuf) (x str) (i i64) (e i64) (cls i64) (cap i64)) -> !strbuf
+    (if (or (fx>= i e) (fx> (strbuf-len sb) cap)) sb
       (let* ((j (esc-end x i e (esc-lut) cls))
-             ((sb1 !strbuf) (if (fx> j i) (strbuf-push-slice! sb x i j) sb)))
-        (if (fx>= j e) sb1
+             ((sb1 !strbuf) (if (fx> j i) (push-slice-cap sb x i j cap) sb)))
+        (if (or (fx>= j e) (fx> (strbuf-len sb1) cap)) sb1
           (let ((c (byte x j)))
             (cond
-              ((fx= c 38) (push-escaped (strbuf-push-str! sb1 "&amp;") x (fx+ j 1) e cls))
-              ((fx= c 60) (push-escaped (strbuf-push-str! sb1 "&lt;") x (fx+ j 1) e cls))
-              ((fx= c 62) (push-escaped (strbuf-push-str! sb1 "&gt;") x (fx+ j 1) e cls))
-              ((fx= c 34) (push-escaped (strbuf-push-str! sb1 "&quot;") x (fx+ j 1) e cls))
-              ((and (fx< (fx+ j 1) e) (fx= (byte x (fx+ j 1)) 160)) (push-escaped (strbuf-push-str! sb1 "&nbsp;") x (fx+ j 2) e cls))
-              (t (push-escaped (strbuf-push-byte! sb1 c) x (fx+ j 1) e cls))))))))
+              ((fx= c 38) (push-escaped (push-str-cap sb1 "&amp;" cap) x (fx+ j 1) e cls cap))
+              ((fx= c 60) (push-escaped (push-str-cap sb1 "&lt;" cap) x (fx+ j 1) e cls cap))
+              ((fx= c 62) (push-escaped (push-str-cap sb1 "&gt;" cap) x (fx+ j 1) e cls cap))
+              ((fx= c 34) (push-escaped (push-str-cap sb1 "&quot;" cap) x (fx+ j 1) e cls cap))
+              ((and (fx< (fx+ j 1) e) (fx= (byte x (fx+ j 1)) 160)) (push-escaped (push-str-cap sb1 "&nbsp;" cap) x (fx+ j 2) e cls cap))
+              (t (push-escaped (push-byte-cap sb1 c cap) x (fx+ j 1) e cls cap))))))))
 
-  ;; Appends a string reference escaped with class cls.
-  (def- push-ref-esc ((sb !strbuf) (s str) (st (pvec str)) (src i64) (a i64) (b i64) (cls i64)) -> !strbuf
-    (if (fx< src 0) (push-escaped sb s a b cls) (push-escaped sb (pvec-ref st src) a b cls)))
+  ;; Appends a string reference escaped with class cls under byte cap.
+  (def- push-ref-esc ((sb !strbuf) (s str) (st (pvec str)) (src i64) (a i64) (b i64) (cls i64) (cap i64)) -> !strbuf
+    (if (fx< src 0) (push-escaped sb s a b cls cap) (push-escaped sb (pvec-ref st src) a b cls cap)))
 
-  ;; Appends a string reference verbatim.
-  (def- push-ref ((sb !strbuf) (s str) (st (pvec str)) (src i64) (a i64) (b i64)) -> !strbuf
+  ;; Appends a string reference verbatim under byte cap.
+  (def- push-ref ((sb !strbuf) (s str) (st (pvec str)) (src i64) (a i64) (b i64) (cap i64)) -> !strbuf
     (cond
       ((fx>= a b) sb)
-      ((fx< src 0) (strbuf-push-slice! sb s a b))
-      (t (strbuf-push-slice! sb (pvec-ref st src) a b))))
+      ((fx< src 0) (push-slice-cap sb s a b cap))
+      (t (push-slice-cap sb (pvec-ref st src) a b cap))))
 
-  ;; Appends text pieces from p, escaped unless raw? holds.
-  (def- push-text ((sb !strbuf) (m i64-vec) (s str) (st (pvec str)) (p i64) (raw? bool)) -> !strbuf
-    (if (fx< p 0) sb
+  ;; Appends text pieces from p, escaped unless raw? holds, stopping past cap.
+  (def- push-text ((sb !strbuf) (m i64-vec) (s str) (st (pvec str)) (p i64) (raw? bool) (cap i64)) -> !strbuf
+    (if (or (fx< p 0) (fx> (strbuf-len sb) cap)) sb
       (let ((src (i64-vec-ref m p)) (a (i64-vec-ref m (fx+ p 1))) (b (i64-vec-ref m (fx+ p 2))) (nx (i64-vec-ref m (fx+ p 3))))
-        (push-text (if raw? (push-ref sb s st src a b) (push-ref-esc sb s st src a b 1)) m s st nx raw?))))
+        (push-text (if raw? (push-ref sb s st src a b cap) (push-ref-esc sb s st src a b 1 cap)) m s st nx raw? cap))))
 
   ;; Returns the serialized name of an element (SVG names regain their camel case).
   (def- elem-name ((doc HtmlDoc) (m i64-vec) (e i64)) -> str
     (let ((nm (tag-name-of doc (d/nd-tag m e))))
       (if (fx= (d/nd-ns m e) 1) (tg/html-svg-tag-case nm) nm)))
 
-  ;; Appends the attributes of element e (c records at r), restoring foreign attribute case.
-  (def- push-attrs ((sb !strbuf) (doc HtmlDoc) (m i64-vec) (r i64) (c i64) (ns i64)) -> !strbuf
-    (if (fx<= c 0) sb
+  ;; Appends the attributes of element e (c records at r), restoring foreign attribute case, stopping past cap.
+  (def- push-attrs ((sb !strbuf) (doc HtmlDoc) (m i64-vec) (r i64) (c i64) (ns i64) (cap i64)) -> !strbuf
+    (if (or (fx<= c 0) (fx> (strbuf-len sb) cap)) sb
       (let* ((s (htmldoc-src doc)) (st (htmldoc-strs doc))
              (nsrc (i64-vec-ref m r)) (na (i64-vec-ref m (fx+ r 1))) (nb (i64-vec-ref m (fx+ r 2)))
-             ((sb1 !strbuf) (strbuf-push-byte! sb 32))
-             ((sb2 !strbuf) (if (fx= ns 0) (push-ref sb1 s st nsrc na nb)
-                              (strbuf-push-str! sb1 (tg/html-foreign-attr-case (d/ref-str s st nsrc na nb) (fx= ns 1)))))
-             ((sb3 !strbuf) (push-ref-esc (strbuf-push-str! sb2 "=\"") s st (i64-vec-ref m (fx+ r 3)) (i64-vec-ref m (fx+ r 4))
-                              (i64-vec-ref m (fx+ r 5)) 2)))
-        (push-attrs (strbuf-push-byte! sb3 34) doc m (fx+ r 6) (fx- c 1) ns))))
+             ((sb1 !strbuf) (push-byte-cap sb 32 cap))
+             ((sb2 !strbuf) (if (fx= ns 0) (push-ref sb1 s st nsrc na nb cap)
+                              (push-str-cap sb1 (tg/html-foreign-attr-case (d/ref-str s st nsrc na nb) (fx= ns 1)) cap)))
+             ((sb3 !strbuf) (push-ref-esc (push-str-cap sb2 "=\"" cap) s st (i64-vec-ref m (fx+ r 3)) (i64-vec-ref m (fx+ r 4))
+                              (i64-vec-ref m (fx+ r 5)) 2 cap)))
+        (push-attrs (push-byte-cap sb3 34 cap) doc m (fx+ r 6) (fx- c 1) ns cap))))
 
   ;; True when element e is an HTML void element (no end tag, no children serialized).
   (def- void-elem? ((m i64-vec) (e i64)) -> bool
@@ -776,40 +792,42 @@
   (def- raw-parent? ((m i64-vec) (p i64)) -> bool
     (and (fx>= p 0) (d/html-elem? m p) (fx= (fxand (tg/html-tag-props (d/nd-tag m p)) (tg/pbit rawser)) (tg/pbit rawser))))
 
-  ;; Appends the opening part of node n: a start tag, escaped or raw text, a comment or a DOCTYPE.
-  (def- emit-open ((sb !strbuf) (doc HtmlDoc) (m i64-vec) (n i64)) -> !strbuf
-    (let ((k (d/nd-kind m n)) (s (htmldoc-src doc)) (st (htmldoc-strs doc)))
-      (cond
-        ((fx= k 1)
-         (let (((sb1 !strbuf) (strbuf-push-str! (strbuf-push-byte! sb 60) (elem-name doc m n))))
-           (strbuf-push-byte! (push-attrs sb1 doc m (d/nd-get m n y) (d/nd-get m n x) (d/nd-ns m n)) 62)))
-        ((fx= k 2) (push-text sb m s st (d/nd-get m n x) (raw-parent? m (d/nd-get m n parent))))
-        ((fx= k 3) (strbuf-push-str! (push-ref (strbuf-push-str! sb "<!--") s st (d/nd-get m n x) (d/nd-get m n y) (d/nd-get m n z)) "-->"))
-        ((fx= k 4) (strbuf-push-byte! (push-ref (strbuf-push-str! sb "<!DOCTYPE ") s st (d/nd-get m n x) (d/nd-get m n y) (d/nd-get m n z)) 62))
-        (t sb))))
+  ;; Appends the opening part of node n: a start tag, escaped or raw text, a comment or a DOCTYPE, bounded by cap.
+  (def- emit-open ((sb !strbuf) (doc HtmlDoc) (m i64-vec) (n i64) (cap i64)) -> !strbuf
+    (if (fx> (strbuf-len sb) cap) sb
+      (let ((k (d/nd-kind m n)) (s (htmldoc-src doc)) (st (htmldoc-strs doc)))
+        (cond
+          ((fx= k 1)
+           (let (((sb1 !strbuf) (push-str-cap (push-byte-cap sb 60 cap) (elem-name doc m n) cap)))
+             (push-byte-cap (push-attrs sb1 doc m (d/nd-get m n y) (d/nd-get m n x) (d/nd-ns m n) cap) 62 cap)))
+          ((fx= k 2) (push-text sb m s st (d/nd-get m n x) (raw-parent? m (d/nd-get m n parent)) cap))
+          ((fx= k 3) (push-str-cap (push-ref (push-str-cap sb "<!--" cap) s st (d/nd-get m n x) (d/nd-get m n y) (d/nd-get m n z) cap) "-->" cap))
+          ((fx= k 4) (push-byte-cap (push-ref (push-str-cap sb "<!DOCTYPE " cap) s st (d/nd-get m n x) (d/nd-get m n y) (d/nd-get m n z) cap) 62 cap))
+          (t sb)))))
 
-  ;; Appends the end tag of element n (none for void elements and non-elements).
-  (def- emit-close ((sb !strbuf) (doc HtmlDoc) (m i64-vec) (n i64)) -> !strbuf
-    (if (and (fx= (d/nd-kind m n) 1) (not (void-elem? m n)))
-      (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! sb "</") (elem-name doc m n)) 62)
+  ;; Appends the end tag of element n (none for void elements and non-elements), bounded by cap.
+  (def- emit-close ((sb !strbuf) (doc HtmlDoc) (m i64-vec) (n i64) (cap i64)) -> !strbuf
+    (if (and (fx= (d/nd-kind m n) 1) (not (void-elem? m n)) (fx<= (strbuf-len sb) cap))
+      (push-byte-cap (push-str-cap (push-str-cap sb "</" cap) (elem-name doc m n) cap) 62 cap)
       sb))
 
   ;; Serializes the subtree walk from cur (inside stop) iteratively, failing once the output passes cap bytes.
   (def- ser-walk ((sb !strbuf) (doc HtmlDoc) (m i64-vec) (stop i64) (cur i64) (cap i64)) -> !strbuf
     (cond
       ((or (fx< cur 0) (fx> (strbuf-len sb) cap)) sb)
-      (t (let* (((sb1 !strbuf) (emit-open sb doc m cur))
+      (t (let* (((sb1 !strbuf) (emit-open sb doc m cur cap))
                 (f (d/nd-get m cur first)))
            (if (and (fx>= f 0) (fx= (d/nd-kind m cur) 1) (not (void-elem? m cur)))
              (ser-walk sb1 doc m stop f cap)
-             (ser-up (emit-close sb1 doc m cur) doc m stop cur cap))))))
+             (ser-up (emit-close sb1 doc m cur cap) doc m stop cur cap))))))
 
   ;; Closes finished elements upward until a following sibling exists, then continues the walk there.
   (def- ser-up ((sb !strbuf) (doc HtmlDoc) (m i64-vec) (stop i64) (node i64) (cap i64)) -> !strbuf
-    (let ((nx (d/nd-get m node next)))
-      (if (fx>= nx 0) (ser-walk sb doc m stop nx cap)
-        (let ((p (d/nd-get m node parent)))
-          (if (or (fx< p 0) (fx= p stop)) sb (ser-up (emit-close sb doc m p) doc m stop p cap))))))
+    (if (fx> (strbuf-len sb) cap) sb
+      (let ((nx (d/nd-get m node next)))
+        (if (fx>= nx 0) (ser-walk sb doc m stop nx cap)
+          (let ((p (d/nd-get m node parent)))
+            (if (or (fx< p 0) (fx= p stop)) sb (ser-up (emit-close sb doc m p cap) doc m stop p cap)))))))
 
   ;; Serializes the children of node (or the node itself when outer? holds) under an output byte cap.
   (def- serialize-node ((doc HtmlDoc) (node i64) (outer? bool) (cap i64)) -> (res/Result str str)
@@ -823,10 +841,10 @@
 
   ;; Serializes node itself and its subtree.
   (def- ser-outer ((sb !strbuf) (doc HtmlDoc) (m i64-vec) (node i64) (cap i64)) -> !strbuf
-    (let* (((sb1 !strbuf) (emit-open sb doc m node))
+    (let* (((sb1 !strbuf) (emit-open sb doc m node cap))
            (f (d/nd-get m node first))
            ((sb2 !strbuf) (if (and (fx>= f 0) (fx= (d/nd-kind m node) 1) (not (void-elem? m node))) (ser-walk sb1 doc m node f cap) sb1)))
-      (emit-close sb2 doc m node)))
+      (emit-close sb2 doc m node cap)))
 
   ;; Serializes a document (or fragment) with the output limit of lim (13.3).
   (def html-serialize-opts ((doc HtmlDoc) (lim HtmlLimits)) -> (res/Result str str)

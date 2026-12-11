@@ -352,8 +352,52 @@
         (ck (err? j4) "join charges the separator bytes against max-steps")
         (ck (not (err? j5)) "join with a 1 MiB separator within the step budget succeeds")))))
 
+;; Adversarial security audit regressions: strict RFC 3629 UTF-8 in jsonschema_format, bounded regex/IRI expansion,
+;; malformed JBig rejection, NaN uniqueItems parity across <= 8 vs > 8 items, and O(1) large-exponent multipleOf.
+(def case-r361 () -> str
+  (let* ((overlong3 (cat (bytes-byte 224) (bytes-byte 128) (bytes-byte 175)))
+         (overlong4 (cat (bytes-byte 240) (bytes-byte 128) (bytes-byte 128) (bytes-byte 128)))
+         (surr (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128)))
+         (oob (cat (bytes-byte 244) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128)))
+         (bad-u (cat (bytes-byte 255)))
+         (dots10k (strbuf-to-str (strbuf-push-backref! (strbuf-push-byte! (strbuf-new 10000) 46) 1 9999)))
+         (iri70k (cat "http://example.com/" (strbuf-to-str (strbuf-push-backref! (strbuf-push-byte! (strbuf-new 70000) 97) 1 69999))))
+         (s-re (schema-fmt "{'format': 'regex'}"))
+         (s-idn (schema-fmt "{'format': 'idn-email'}"))
+         (s-iri (schema-fmt "{'format': 'iri'}"))
+         (s-irir (schema-fmt "{'format': 'iri-reference'}"))
+         (s-int (schema "{'type': 'integer'}"))
+         (s-num (schema "{'type': 'number'}"))
+         (s-uniq (schema "{'uniqueItems': true}"))
+         (big-m (cat "1" (rep "0" 4200)))
+         (s-mult (schema (cat "{'multipleOf': " big-m "}")))
+         (nanv (jp/JFloat (f64/ 0.0 0.0)))
+         (bad-big (jp/JBig "not_a_number"))
+         (a2 (jp/JArr (vec nanv nanv)))
+         (a9 (jp/JArr (vec (jp/JInt 1) (jp/JInt 2) (jp/JInt 3) (jp/JInt 4) (jp/JInt 5) (jp/JInt 6) (jp/JInt 7) nanv nanv))))
+    (verdict "R361"
+      (->> nil
+        (cv s-re "overlong 3-byte UTF-8 regex" (jp/JStr overlong3) nil)
+        (cv s-re "overlong 4-byte UTF-8 regex" (jp/JStr overlong4) nil)
+        (cv s-re "UTF-8 surrogate regex" (jp/JStr surr) nil)
+        (cv s-re "UTF-8 >U+10FFFF regex" (jp/JStr oob) nil)
+        (cv s-re "UTF-8 >U+10FFFF inside class" (jp/JStr (cat "[" oob "]")) nil)
+        (cv s-re "invalid UTF-8 capture group name" (jp/JStr (cat "(?<" bad-u ">a)")) nil)
+        (cv s-re "10k dots regex capped cleanly" (jp/JStr dots10k) nil)
+        (cv s-idn "idn-email invalid UTF-8" (jp/JStr (cat bad-u "@example.com")) nil)
+        (cv s-iri "iri invalid UTF-8" (jp/JStr (cat "http://example.com/" bad-u)) nil)
+        (cv s-irir "iri-reference invalid UTF-8" (jp/JStr (cat "/path/" bad-u)) nil)
+        (cv s-iri "iri > 64 KiB rejected without expansion" (jp/JStr iri70k) nil)
+        (ck (not (jpt/json-integral? bad-big)) "json-integral? rejects malformed JBig")
+        (cv s-int "type:integer rejects malformed JBig" bad-big nil)
+        (cv s-num "type:number rejects malformed JBig" bad-big nil)
+        (ck (null (jpt/json-canonical-key nanv 1024)) "json-canonical-key returns nil for NaN")
+        (cv s-uniq "uniqueItems len=2 [NaN,NaN]" a2 t)
+        (cv s-uniq "uniqueItems len=9 [...NaN,NaN]" a9 t)
+        (cv s-mult "multipleOf 10^4200 on float 1.5" (jp/JFloat 1.5) nil)))))
+
 ;; Runs every group.
 (def main () -> str
   (progn
-    (case-c1) (case-h1) (case-h2) (case-h3) (case-h4) (case-l1) (case-m1) (case-m2) (case-m3) (case-m4) (case-l2) (case-r306)
+    (case-c1) (case-h1) (case-h2) (case-h3) (case-h4) (case-l1) (case-m1) (case-m2) (case-m3) (case-m4) (case-l2) (case-r306) (case-r361)
     "ALL_TESTS_PASSED"))

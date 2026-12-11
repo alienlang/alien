@@ -154,10 +154,12 @@
          (res/Ok raw))
         (t (res/Ok (cat "\"" (escape-quote-loop raw 0 n 34 nil) "\""))))))
 
-  ;; Format a sanitized single-line provenance comment rejecting control bytes and line breaks.
+  ;; Format a sanitized single-line provenance comment rejecting invalid UTF-8, control bytes, and line breaks.
   (def- format-comment ((label str)) -> (res/Result str dbt/DbErr)
     (cond
       ((fx= (len label) 0) (res/Ok ""))
+      ((not (dbt/utf8-valid-p label))
+       (res/Err (dbt/DbErrSql "provenance comment contains invalid UTF-8")))
       ((not (no-ctrl-bytes-p label 0 (len label)))
        (res/Err (dbt/DbErrSql "provenance comment contains control byte or newline")))
       (t (res/Ok (cat "-- AlienDB: " label "\n")))))
@@ -166,17 +168,26 @@
   ;; 2. Pure Relational Query Optimizer (Predicate Fusion & Index Seek Rewrite)
   ;; ---------------------------------------------------------------------------
 
+  ;; Maximum nesting depth accepted for SQL predicates and CHECK expression ASTs (fits Wasm32 shadow stack).
+  (def- sql-max-depth () -> i64 64)
+
+  ;; Simplify trivial PredTrue conjunctions up to depth cap to prevent unbounded stack recursion.
+  (def- simplify-pred-at ((p PredExpr) (depth i64)) -> PredExpr
+    (if (fx>= depth (sql-max-depth))
+      p
+      (match p
+        ((PredAnd a b)
+         (let ((sa (simplify-pred-at a (fx+ depth 1)))
+               (sb (simplify-pred-at b (fx+ depth 1))))
+           (match sa
+             (PredTrue sb)
+             (_ (match sb (PredTrue sa) (_ (PredAnd sa sb)))))))
+        ((PredNot inner) (PredNot (simplify-pred-at inner (fx+ depth 1))))
+        (_ p))))
+
   ;; Simplify trivial PredTrue conjunctions and fuse nested predicates cleanly.
   (def- simplify-pred ((p PredExpr)) -> PredExpr
-    (match p
-      ((PredAnd a b)
-       (let ((sa (simplify-pred a))
-             (sb (simplify-pred b)))
-         (match sa
-           (PredTrue sb)
-           (_ (match sb (PredTrue sa) (_ (PredAnd sa sb)))))))
-      ((PredNot inner) (PredNot (simplify-pred inner)))
-      (_ p)))
+    (simplify-pred-at p 0))
 
   ;; Find an IndexDef matching column col-name and required ordered flag, or nil if absent.
   (def- find-index-for-col ((idxs (list dbt/IndexDef)) (col-name str) (need-ord bool)) -> (? dbt/IndexDef)
@@ -292,59 +303,64 @@
       ((dbt/DbText s) (cat "'" (escape-quote-loop s 0 (len s) 39 nil) "'"))
       (_ "NULL")))
 
-  ;; Render a closed pure check-expression S-exp into dialect SQL, failing closed on unsupported ops and literals.
+  ;; Render a closed pure check-expression S-exp into dialect SQL, failing closed on unsupported ops, literals, and depth.
   ;; The node arrives in a 1-slot vector box bx; each pairp-checked cdr is bound and re-tested so walking a
   ;; dynamically parsed S-exp type-checks under --strict-types without erasing rigid container elements.
-  (def- (render-check-sexp a) ((bx a)) -> (res/Result str dbt/DbErr)
-    (if (not (and (vecp bx) (fx= (vec-len bx) 1)))
-      (res/Err (dbt/DbErrSql "malformed CHECK expression AST"))
-      (let ((expr (vec-ref bx 0)))
-        (cond
-          ((and (symbolp expr) (not (eq expr t))) (sql-quote-ident (str expr)))
-          ((not (pairp expr))
-           (match (check-literal expr)
-             ((res/Err m) (res/Err (dbt/DbErrSql m)))
-             ((res/Ok v) (res/Ok (render-literal v)))))
-          (t
-           (let ((op (car expr))
-                 (args (cdr expr)))
-             (cond
-               ((not (symbolp op))
-                (res/Err (dbt/DbErrSql "unsupported CHECK expression form")))
-               ((not (pairp args))
-                (res/Err (dbt/DbErrSql "unsupported CHECK expression operator")))
-               (t
-                (let ((a1 (car args))
-                      (r1 (cdr args)))
-                  (cond
-                    ((and (eq op 'not) (null r1))
-                     (match (render-check-sexp (vec a1))
-                       ((res/Err e) (res/Err e))
-                       ((res/Ok inner) (res/Ok (cat "(NOT " inner ")")))))
-                    ((pairp r1)
-                     (let ((a2 (car r1))
-                           (r2 (cdr r1)))
-                       (cond
-                         ((not (null r2))
-                          (res/Err (dbt/DbErrSql "unsupported CHECK expression operator")))
-                         ((or (eq op '=) (eq op '!=) (eq op '<) (eq op '<=) (eq op '>) (eq op '>=)
-                              (eq op '+) (eq op '-))
-                          (match (render-check-sexp (vec a1))
-                            ((res/Err e) (res/Err e))
-                            ((res/Ok ls)
-                             (match (render-check-sexp (vec a2))
+  (def- (render-check-sexp a) ((bx a) (depth i64)) -> (res/Result str dbt/DbErr)
+    (cond
+      ((fx> depth (sql-max-depth))
+       (res/Err (dbt/DbErrSql "CHECK expression exceeds max depth")))
+      ((not (and (vecp bx) (fx= (vec-len bx) 1)))
+       (res/Err (dbt/DbErrSql "malformed CHECK expression AST")))
+      (t
+       (let ((expr (vec-ref bx 0)))
+         (cond
+           ((and (symbolp expr) (not (eq expr t))) (sql-quote-ident (str expr)))
+           ((not (pairp expr))
+            (match (check-literal expr)
+              ((res/Err m) (res/Err (dbt/DbErrSql m)))
+              ((res/Ok v) (res/Ok (render-literal v)))))
+           (t
+            (let ((op (car expr))
+                  (args (cdr expr)))
+              (cond
+                ((not (symbolp op))
+                 (res/Err (dbt/DbErrSql "unsupported CHECK expression form")))
+                ((not (pairp args))
+                 (res/Err (dbt/DbErrSql "unsupported CHECK expression operator")))
+                (t
+                 (let ((a1 (car args))
+                       (r1 (cdr args))
+                       (d1 (fx+ depth 1)))
+                   (cond
+                     ((and (eq op 'not) (null r1))
+                      (match (render-check-sexp (vec a1) d1)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok inner) (res/Ok (cat "(NOT " inner ")")))))
+                     ((pairp r1)
+                      (let ((a2 (car r1))
+                            (r2 (cdr r1)))
+                        (cond
+                          ((not (null r2))
+                           (res/Err (dbt/DbErrSql "unsupported CHECK expression operator")))
+                          ((or (eq op '=) (eq op '!=) (eq op '<) (eq op '<=) (eq op '>) (eq op '>=)
+                               (eq op '+) (eq op '-))
+                           (match (render-check-sexp (vec a1) d1)
+                             ((res/Err e) (res/Err e))
+                             ((res/Ok ls)
+                              (match (render-check-sexp (vec a2) d1)
+                                ((res/Err e) (res/Err e))
+                                ((res/Ok rs) (res/Ok (cat "(" ls " " (str op) " " rs ")")))))))
+                          ((or (eq op 'and) (eq op 'or))
+                           (let ((kw (if (eq op 'and) " AND " " OR ")))
+                             (match (render-check-sexp (vec a1) d1)
                                ((res/Err e) (res/Err e))
-                               ((res/Ok rs) (res/Ok (cat "(" ls " " (str op) " " rs ")")))))))
-                         ((or (eq op 'and) (eq op 'or))
-                          (let ((kw (if (eq op 'and) " AND " " OR ")))
-                            (match (render-check-sexp (vec a1))
-                              ((res/Err e) (res/Err e))
-                              ((res/Ok ls)
-                               (match (render-check-sexp (vec a2))
-                                 ((res/Err e) (res/Err e))
-                                 ((res/Ok rs) (res/Ok (cat "(" ls kw rs ")"))))))))
-                         (t (res/Err (dbt/DbErrSql "unsupported CHECK expression operator"))))))
-                    (t (res/Err (dbt/DbErrSql "unsupported CHECK expression operator")))))))))))))
+                               ((res/Ok ls)
+                                (match (render-check-sexp (vec a2) d1)
+                                  ((res/Err e) (res/Err e))
+                                  ((res/Ok rs) (res/Ok (cat "(" ls kw rs ")"))))))))
+                          (t (res/Err (dbt/DbErrSql "unsupported CHECK expression operator"))))))
+                     (t (res/Err (dbt/DbErrSql "unsupported CHECK expression operator"))))))))))))))
 
   ;; Body of a CHECK clause for rendered expression cs of form expr: a compound form already renders parenthesized,
   ;; while a bare column reference or literal is wrapped (CHECK (active), CHECK (TRUE)), since SQL requires CHECK (e).
@@ -369,7 +385,7 @@
                 (if (and (vecp parsed) (fx= (vec-len parsed) 2) (eq (vec-ref parsed 0) 'ok))
                   (let ((forms (vec-ref parsed 1)))
                     (if (and (pairp forms) (null (cdr forms)))
-                      (match (render-check-sexp (vec (car forms)))
+                      (match (render-check-sexp (vec (car forms)) 0)
                         ((res/Err e) (res/Err e))
                         ((res/Ok cs)
                          (res/Ok (cat "  " cname " " tname pk-s nn-s " CHECK " (check-clause (car forms) cs)))))
@@ -440,45 +456,47 @@
       ((res/Ok cq)
        (res/Ok (make-predout (cat cq " " op " " (param-placeholder d pidx)) (fx+ pidx 1) (cons val params))))))
 
-  ;; Render a PredExpr into parameterized SQL threading bind parameter index and reversed param list.
-  (def- render-pred ((d SqlDialect) (p PredExpr) (pidx i64) (params (list dbt/DbVal)))
+  ;; Render a PredExpr into parameterized SQL threading bind parameter index, reversed param list, and depth bound.
+  (def- render-pred ((d SqlDialect) (p PredExpr) (pidx i64) (params (list dbt/DbVal)) (depth i64))
       -> (res/Result PredOut dbt/DbErr)
-    (match p
-      (PredTrue (res/Ok (make-predout "1 = 1" pidx params)))
-      ((PredEq c v) (render-bin-pred d "=" c v pidx params))
-      ((PredNe c v) (render-bin-pred d "<>" c v pidx params))
-      ((PredLt c v) (render-bin-pred d "<" c v pidx params))
-      ((PredLe c v) (render-bin-pred d "<=" c v pidx params))
-      ((PredGt c v) (render-bin-pred d ">" c v pidx params))
-      ((PredGe c v) (render-bin-pred d ">=" c v pidx params))
-      ((PredBetween c lo hi)
-       (match (sql-quote-ident c)
-         ((res/Err e) (res/Err e))
-         ((res/Ok cq)
-          (let ((p1 (param-placeholder d pidx))
-                (p2 (param-placeholder d (fx+ pidx 1))))
-            (res/Ok (make-predout (cat cq " BETWEEN " p1 " AND " p2) (fx+ pidx 2) (cons hi (cons lo params))))))))
-      ((PredAnd l r)
-       (match (render-pred d l pidx params)
-         ((res/Err e) (res/Err e))
-         ((res/Ok t1)
-          (match (render-pred d r (predout-next-idx t1) (predout-params t1))
-            ((res/Err e) (res/Err e))
-            ((res/Ok t2) (res/Ok (make-predout (cat "(" (predout-sql t1) " AND " (predout-sql t2) ")")
-                                               (predout-next-idx t2) (predout-params t2))))))))
-      ((PredOr l r)
-       (match (render-pred d l pidx params)
-         ((res/Err e) (res/Err e))
-         ((res/Ok t1)
-          (match (render-pred d r (predout-next-idx t1) (predout-params t1))
-            ((res/Err e) (res/Err e))
-            ((res/Ok t2) (res/Ok (make-predout (cat "(" (predout-sql t1) " OR " (predout-sql t2) ")")
-                                               (predout-next-idx t2) (predout-params t2))))))))
-      ((PredNot inner)
-       (match (render-pred d inner pidx params)
-         ((res/Err e) (res/Err e))
-         ((res/Ok t1) (res/Ok (make-predout (cat "(NOT " (predout-sql t1) ")")
-                                            (predout-next-idx t1) (predout-params t1))))))))
+    (if (fx> depth (sql-max-depth))
+      (res/Err (dbt/DbErrSql "WHERE predicate exceeds max depth"))
+      (match p
+        (PredTrue (res/Ok (make-predout "1 = 1" pidx params)))
+        ((PredEq c v) (render-bin-pred d "=" c v pidx params))
+        ((PredNe c v) (render-bin-pred d "<>" c v pidx params))
+        ((PredLt c v) (render-bin-pred d "<" c v pidx params))
+        ((PredLe c v) (render-bin-pred d "<=" c v pidx params))
+        ((PredGt c v) (render-bin-pred d ">" c v pidx params))
+        ((PredGe c v) (render-bin-pred d ">=" c v pidx params))
+        ((PredBetween c lo hi)
+         (match (sql-quote-ident c)
+           ((res/Err e) (res/Err e))
+           ((res/Ok cq)
+            (let ((p1 (param-placeholder d pidx))
+                  (p2 (param-placeholder d (fx+ pidx 1))))
+              (res/Ok (make-predout (cat cq " BETWEEN " p1 " AND " p2) (fx+ pidx 2) (cons hi (cons lo params))))))))
+        ((PredAnd l r)
+         (match (render-pred d l pidx params (fx+ depth 1))
+           ((res/Err e) (res/Err e))
+           ((res/Ok t1)
+            (match (render-pred d r (predout-next-idx t1) (predout-params t1) (fx+ depth 1))
+              ((res/Err e) (res/Err e))
+              ((res/Ok t2) (res/Ok (make-predout (cat "(" (predout-sql t1) " AND " (predout-sql t2) ")")
+                                                 (predout-next-idx t2) (predout-params t2))))))))
+        ((PredOr l r)
+         (match (render-pred d l pidx params (fx+ depth 1))
+           ((res/Err e) (res/Err e))
+           ((res/Ok t1)
+            (match (render-pred d r (predout-next-idx t1) (predout-params t1) (fx+ depth 1))
+              ((res/Err e) (res/Err e))
+              ((res/Ok t2) (res/Ok (make-predout (cat "(" (predout-sql t1) " OR " (predout-sql t2) ")")
+                                                 (predout-next-idx t2) (predout-params t2))))))))
+        ((PredNot inner)
+         (match (render-pred d inner pidx params (fx+ depth 1))
+           ((res/Err e) (res/Err e))
+           ((res/Ok t1) (res/Ok (make-predout (cat "(NOT " (predout-sql t1) ")")
+                                              (predout-next-idx t1) (predout-params t1)))))))))
 
   ;; Quote a list of column names for SELECT projections.
   (def- quote-cols-loop ((cs (list str)) (acc (list str))) -> (res/Result (list str) dbt/DbErr)
@@ -535,7 +553,7 @@
              (let ((wp (simplify-pred (queryast-where q))))
                (match (match wp
                         (PredTrue (res/Ok (make-predout "" 1 nil)))
-                        (_ (render-pred d wp 1 nil)))
+                        (_ (render-pred d wp 1 nil 0)))
                  ((res/Err e) (res/Err e))
                  ((res/Ok pout)
                   (let ((where-s (if (fx= (len (predout-sql pout)) 0) "" (cat " WHERE " (predout-sql pout)))))

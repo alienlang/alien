@@ -199,7 +199,27 @@
          (chk "patch-reject-unprefixed-name" (not (wh/html-patch-attr-ok-p 'input "name" "submit")))
          (chk "patch-allow-prefixed-id" (wh/html-patch-attr-ok-p 'div "id" "u-item1"))
          (chk "patch-reject-bad-url" (not (wh/html-patch-attr-ok-p 'a "href" "java\tscript:1")))
-         (chk "patch-allow-safe-url" (wh/html-patch-attr-ok-p 'a "href" "https://example.com")))))
+         (chk "patch-allow-safe-url" (wh/html-patch-attr-ok-p 'a "href" "https://example.com"))
+         (chk "patch-reject-meta-data" (not (wh/html-patch-attr-ok-p 'meta "data-x" "1")))
+         (chk "patch-reject-link-aria" (not (wh/html-patch-attr-ok-p 'link "aria-label" "1")))
+         (chk "patch-reject-long-attr" (not (wh/html-patch-attr-ok-p 'div "this-attr-name-is-over-16-bytes" "1")))
+         (chk "rcdata-hfrag-depth-cap"
+           (equal (wh/html-render (wh/HElem 'textarea nil (list (nest-hfrag 200 (wh/HText "boom")))))
+                  "<textarea></textarea>"))
+         (chk "dx-litend-16mib-cap"
+           (let* ((f0 (wh/html-dx-frame (vec) (vec)))
+                  (inner (wh/html-dx-frame (vec) (vec (wh/DxRep (rep-dx-frames f0 1000 nil)))))
+                  (outer (wh/html-dx-frame (vec) (vec (wh/DxRep (rep-dx-frames inner 2000 nil)))))
+                  (doc (wh/html-dx-render "[#[#o#c]]" outer 256)))
+             (fx= (wh/safehtml-byte-len doc) 0))))))
+
+;; Wraps nd in k nested HFrag nodes for RCDATA depth-cap tests.
+(def- nest-hfrag ((k i64) (nd wh/HtmlNode)) -> wh/HtmlNode
+  (if (fx<= k 0) nd (nest-hfrag (fx- k 1) (wh/HFrag (list nd)))))
+
+;; Builds a list of k copies of DxFrame f.
+(def- rep-dx-frames ((f wh/DxFrame) (k i64) (acc (list wh/DxFrame))) -> (list wh/DxFrame)
+  (if (fx<= k 0) acc (rep-dx-frames f (fx- k 1) (cons f acc))))
 
 ;; 4. Middleware: CORS, CSP+form-action, JWT pinned alg, __Host- AEAD cookies, 3-check CSRF, BREACH guard.
 (def- test-middleware () -> bool
