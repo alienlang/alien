@@ -240,12 +240,6 @@
   (def- sq-half2 ((arch str) (dt sym) (dst str) (src str)) -> (list str)
     (sq-half2-s arch dt dst src "%r50" "%r51" "%f40" "%f41"))
 
-  ;; Square two packed bf16x2/f16x2 registers with independent scratch regs (2x ILP).
-  (def- sq-half2-pair64 ((arch str) (dt sym) (a str) (b str)) -> (list str)
-    (append
-      (sq-half2-s arch dt a a "%r50" "%r51" "%f64" "%f65")
-      (sq-half2-s arch dt b b "%r52" "%r53" "%f66" "%f67")))
-
   ;; Multiply two packed bf16x2/f16x2 registers (a * b -> dst; dst may alias a or b).
   (def- mul-half2 ((arch str) (dt sym) (dst str) (a str) (b str)) -> (list str)
     (cond
