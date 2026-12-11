@@ -2,7 +2,7 @@ import Foundation
 import AlienMediaCore
 
 /// Frozen error codes matching C11 `AmmError` (0..9).
-public enum AlienMediaError: Error, Equatable {
+public enum AlienMediaError: Error, Equatable, Sendable {
     case invalidArg(String)
     case unsupportedFormat(String)
     case limitExceeded(String)
@@ -31,20 +31,23 @@ public enum AlienMediaError: Error, Equatable {
     }
 }
 
-public enum AlienPixelFormat: UInt32 {
+public enum AlienPixelFormat: UInt32, Equatable, Sendable {
     case gray8 = 1
     case rgb8 = 2
     case rgba8 = 3
 }
 
-public enum AlienContainerFormat: UInt32 {
+public enum AlienContainerFormat: UInt32, Equatable, Sendable {
     case png = 1
     case webpLossless = 2
     case webpVP8 = 3
     case jpeg = 4
+    case gif = 5
+    case bmp = 6
+    case webpAnimated = 7
 }
 
-public struct AlienDecodedImage {
+public struct AlienDecodedImage: Equatable, Sendable {
     public let pixels: Data
     public let width: Int
     public let height: Int
@@ -52,6 +55,31 @@ public struct AlienDecodedImage {
     public let pixelFormat: AlienPixelFormat
     public let orientation: Int
     public let orientationApplied: Bool
+}
+
+public struct AlienMediaProbe: Equatable, Sendable {
+    public let format: AlienContainerFormat
+    public let width: Int
+    public let height: Int
+    public let channels: Int
+    public let bitDepth: Int
+    public let interlaced: Bool
+    public let progressive: Bool
+    public let orientation: Int
+
+    public var hasAlpha: Bool {
+        channels == 2 || channels == 4
+    }
+
+    public var isAnimated: Bool {
+        format == .webpAnimated
+    }
+}
+
+public struct AlienMediaMeta: Equatable, Sendable {
+    public let icc: Data?
+    public let exif: Data?
+    public let xmp: Data?
 }
 
 public enum AlienMedia {
@@ -157,6 +185,117 @@ public enum AlienMedia {
             throw AlienMediaError.encodeFailed("null output buffer")
         }
         return Data(bytes: p, count: outLen)
+    }
+
+    /// Probes container headers without decoding full pixel buffers (AMM_PROFILE=1).
+    public static func probe(_ data: Data) throws -> AlienMediaProbe {
+        guard !data.isEmpty else {
+            throw AlienMediaError.invalidArg("amm: input data must be non-empty")
+        }
+        var pr = AmmProbe()
+        amm_probe_init(&pr)
+
+        let rc: AmmError = data.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else {
+                return AMM_ERR_INVALID_ARG
+            }
+            return amm_probe(base, raw.count, &pr)
+        }
+        if rc != AMM_OK {
+            throw AlienMediaError.from(code: rc)
+        }
+        guard let fmt = AlienContainerFormat(rawValue: pr.format) else {
+            throw AlienMediaError.unsupportedFormat("unknown container format \(pr.format)")
+        }
+        return AlienMediaProbe(
+            format: fmt,
+            width: Int(pr.width),
+            height: Int(pr.height),
+            channels: Int(pr.channels),
+            bitDepth: Int(pr.bit_depth),
+            interlaced: pr.interlaced != 0,
+            progressive: pr.progressive != 0,
+            orientation: Int(pr.orientation)
+        )
+    }
+
+    /// Decodes a stored-orientation region-of-interest [x..x+width) x [y..y+height) (AMM_PROFILE=1).
+    public static func decodeRegion(
+        _ data: Data,
+        x: Int,
+        y: Int,
+        width: Int,
+        height: Int,
+        limits: AmmLimits? = nil
+    ) throws -> AlienDecodedImage {
+        guard !data.isEmpty else {
+            throw AlienMediaError.invalidArg("amm: input data must be non-empty")
+        }
+        guard let rx = UInt32(exactly: x),
+              let ry = UInt32(exactly: y),
+              let rw = UInt32(exactly: width), rw > 0,
+              let rh = UInt32(exactly: height), rh > 0 else {
+            throw AlienMediaError.invalidArg("amm: region coordinates/dimensions out of range")
+        }
+        var img = AmmImage()
+        amm_image_init(&img)
+        defer { amm_image_free(&img) }
+
+        var lim = limits ?? amm_limits_default()
+        let rc: AmmError = data.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else {
+                return AMM_ERR_INVALID_ARG
+            }
+            return withUnsafePointer(to: &lim) { limPtr in
+                amm_decode_region(base, raw.count, rx, ry, rw, rh, limPtr, &img)
+            }
+        }
+        if rc != AMM_OK {
+            throw AlienMediaError.from(code: rc)
+        }
+        guard let ptr = img.data, let pfmt = AlienPixelFormat(rawValue: img.pixel_format) else {
+            throw AlienMediaError.corruptInput("invalid decoded region metadata")
+        }
+        let pixels = Data(bytes: ptr, count: img.len)
+        return AlienDecodedImage(
+            pixels: pixels,
+            width: Int(img.width),
+            height: Int(img.height),
+            channels: Int(img.channels),
+            pixelFormat: pfmt,
+            orientation: Int(img.orientation),
+            orientationApplied: img.orientation_applied != 0
+        )
+    }
+
+    /// Extracts raw ICC, normalized TIFF EXIF, and NUL-free UTF-8 XMP metadata (AMM_PROFILE=1).
+    public static func extractMeta(_ data: Data) throws -> AlienMediaMeta {
+        guard !data.isEmpty else {
+            throw AlienMediaError.invalidArg("amm: input data must be non-empty")
+        }
+        var meta = AmmMeta()
+        amm_meta_init(&meta)
+        defer { amm_meta_free(&meta) }
+
+        let rc: AmmError = data.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else {
+                return AMM_ERR_INVALID_ARG
+            }
+            return amm_extract_meta(base, raw.count, &meta)
+        }
+        if rc != AMM_OK {
+            throw AlienMediaError.from(code: rc)
+        }
+        let icc: Data? = (meta.icc_data != nil && meta.icc_len > 0)
+            ? Data(bytes: meta.icc_data!, count: meta.icc_len)
+            : nil
+        let exif: Data? = (meta.exif_data != nil && meta.exif_len > 0)
+            ? Data(bytes: meta.exif_data!, count: meta.exif_len)
+            : nil
+        let xmp: Data? = (meta.xmp_data != nil && meta.xmp_len > 0)
+            ? Data(bytes: meta.xmp_data!, count: meta.xmp_len)
+            : nil
+        return AlienMediaMeta(icc: icc, exif: exif, xmp: xmp)
     }
 
     public static func shutdown() throws {
