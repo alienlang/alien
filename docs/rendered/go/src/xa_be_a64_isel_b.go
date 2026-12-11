@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 98 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 99 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -105,6 +108,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -2925,7 +2939,37 @@ func xaBeA64CmpOpCc(opstr any) any {
 	}
 }
 
-// Emit branchless conditional select (`cset`, `csinc`, `csinv`, or `csel`) into GPR `dg` after NZCV flags are set.
+// Emit 2-insn `movz/movn` + `csinc`/`csneg`/`csinv` for related 1-insn constant select arms (`c` vs `c+1`, `-c`, `~c`), or nil.
+// local
+func xaBeA64TrySelectImmPair(dg any, cc any, tImm any, fImm any, st any) any {
+	if ((tImm == nil) || (fImm == nil) || (dg >= 29) || (xaBeA64CcCode(cc) >= 14)) {
+		return nil
+	} else {
+		tOk := ((tImm >= -65536) && (tImm <= 65535))
+		fOk := ((fImm >= -65536) && (fImm <= 65535))
+		if (alTruthy(tOk) && alEqual(fImm, (tImm + 1))) {
+			__th_1 := st
+			__th_2 := xaBeA64EmitImm64(dg, tImm, __th_1)
+			return xaBeA64Emit([]any{alSym("csinc"), dg, dg, dg, cc}, __th_2)
+		} else if (alTruthy(fOk) && alEqual(tImm, (fImm + 1))) {
+			__th_1 := st
+			__th_2 := xaBeA64EmitImm64(dg, fImm, __th_1)
+			return xaBeA64Emit([]any{alSym("csinc"), dg, dg, dg, xaBeA64InvertCc(cc)}, __th_2)
+		} else if (alTruthy(tOk) && alEqual(fImm, (0 - tImm))) {
+			__th_1 := st
+			__th_2 := xaBeA64EmitImm64(dg, tImm, __th_1)
+			return xaBeA64Emit([]any{alSym("csneg"), dg, dg, dg, cc}, __th_2)
+		} else if (alTruthy(tOk) && alEqual(fImm, (-1 - tImm))) {
+			__th_1 := st
+			__th_2 := xaBeA64EmitImm64(dg, tImm, __th_1)
+			return xaBeA64Emit([]any{alSym("csinv"), dg, dg, dg, cc}, __th_2)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Emit branchless conditional select (`cset`, `csinc`, `csinv`, `csneg`, or `csel`) into GPR `dg` after NZCV flags are set.
 func xaBeA64EmitSelectCsel(dg any, cc any, kt any, kf any, opT any, opF any, locMap any, vmap any, fr any, dataMap any, st any) any {
 	tImm := func() any {
 		if (alEq(xaAirVOpTag(opT), alSym("imm-i")) &&
@@ -2945,7 +2989,9 @@ func xaBeA64EmitSelectCsel(dg any, cc any, kt any, kf any, opT any, opF any, loc
 			return nil
 		}
 	}()
-	if (alEqual(tImm, 1) && alEqual(fImm, 0)) {
+	if alEqual(opT, opF) {
+		return xaBeA64LoadOpGpr(opT, dg, locMap, vmap, fr, nil, dataMap, st)
+	} else if (alEqual(tImm, 1) && alEqual(fImm, 0)) {
 		return xaBeA64Emit([]any{alSym("cset"), dg, cc}, st)
 	} else if (alEqual(tImm, 0) && alEqual(fImm, 1)) {
 		return xaBeA64Emit([]any{alSym("cset"), dg, xaBeA64InvertCc(cc)}, st)
@@ -2962,54 +3008,81 @@ func xaBeA64EmitSelectCsel(dg any, cc any, kt any, kf any, opT any, opF any, loc
 	} else if (alEqual(fImm, -1) && alEq(alHead(kt), alSym("gpr"))) {
 		return xaBeA64Emit([]any{alSym("csinv"), dg, alTail(kt), 31, cc}, st)
 	} else {
-		rt := func() any {
-			if alEq(alHead(kt), alSym("gpr")) {
-				return alTail(kt)
-			} else if alEq(alHead(kt), alSym("zero")) {
-				return 31
-			} else {
-				return 16
-			}
-		}()
-		rf := func() any {
-			if alEq(alHead(kf), alSym("gpr")) {
-				return alTail(kf)
-			} else if alEq(alHead(kf), alSym("zero")) {
-				return 31
-			} else {
-				return 17
-			}
-		}()
-		st2 := func() any {
-			if alEq(alHead(kf), alSym("mem")) {
-				sF := xaBeA64LoadOpGpr(opF, 17, locMap, vmap, fr, nil, dataMap, st)
-				if (rt == 16) {
-					return xaBeA64LoadOpGpr(opT, 16, locMap, vmap, fr, nil, dataMap, sF)
+		ip := xaBeA64TrySelectImmPair(dg, cc, tImm, fImm, st)
+		if (!(ip == nil)) {
+			return ip
+		} else {
+			rt := func() any {
+				if alEq(alHead(kt), alSym("gpr")) {
+					return alTail(kt)
+				} else if alEq(alHead(kt), alSym("zero")) {
+					return 31
 				} else {
-					return sF
+					return 16
+				}
+			}()
+			rf := func() any {
+				if alEq(alHead(kf), alSym("gpr")) {
+					return alTail(kf)
+				} else if alEq(alHead(kf), alSym("zero")) {
+					return 31
+				} else {
+					return 17
+				}
+			}()
+			st2 := func() any {
+				if alEq(alHead(kf), alSym("mem")) {
+					sF := xaBeA64LoadOpGpr(opF, 17, locMap, vmap, fr, nil, dataMap, st)
+					if (rt == 16) {
+						return xaBeA64LoadOpGpr(opT, 16, locMap, vmap, fr, nil, dataMap, sF)
+					} else {
+						return sF
+					}
+				} else {
+					sT := func() any { if (rt == 16) { return xaBeA64LoadOpGpr(opT, 16, locMap, vmap, fr, nil, dataMap, st) }; return st }()
+					if (rf == 17) {
+						return xaBeA64LoadOpGpr(opF, 17, locMap, vmap, fr, nil, dataMap, sT)
+					} else {
+						return sT
+					}
+				}
+			}()
+			if (rt == rf) {
+				if (rt == 31) {
+					return xaBeA64Emit([]any{alSym("movz"), dg, 0, 0}, st2)
+				} else if (dg == rt) {
+					return st2
+				} else {
+					return xaBeA64Emit([]any{alSym("mov-rr"), dg, rt}, st2)
 				}
 			} else {
-				sT := func() any { if (rt == 16) { return xaBeA64LoadOpGpr(opT, 16, locMap, vmap, fr, nil, dataMap, st) }; return st }()
-				if (rf == 17) {
-					return xaBeA64LoadOpGpr(opF, 17, locMap, vmap, fr, nil, dataMap, sT)
-				} else {
-					return sT
-				}
+				return xaBeA64Emit([]any{alSym("csel"), dg, rt, rf, cc}, st2)
 			}
-		}()
-		return xaBeA64Emit([]any{alSym("csel"), dg, rt, rf, cc}, st2)
+		}
 	}
 }
 
 // Emit branchless `fcsel-d` selecting between two f64 operands into FPR `dx` after NZCV flags are set (flag-preserving loads).
 func xaBeA64EmitSelectFcsel(dx any, cc any, opT any, opF any, locMap any, vmap any, fr any, dataMap any, st any) any {
-	tx := func() any { if alEq(xaAirVOpTag(opT), alSym("var")) { return xaBeA64OpFprId(xaBeA64VregLoc(xaAirVOpArg1(opT), locMap, vmap, fr)) }; return -1 }()
-	fx_2 := func() any { if alEq(xaAirVOpTag(opF), alSym("var")) { return xaBeA64OpFprId(xaBeA64VregLoc(xaAirVOpArg1(opF), locMap, vmap, fr)) }; return -1 }()
-	rt := func() any { if (tx >= 0) { return tx }; return 30 }()
-	rf := func() any { if (fx_2 >= 0) { return fx_2 }; return 31 }()
-	st1 := func() any { if (tx >= 0) { return st }; return xaBeA64LoadOpFpr(opT, 30, locMap, vmap, fr, dataMap, st) }()
-	st2 := func() any { if (fx_2 >= 0) { return st1 }; return xaBeA64LoadOpFpr(opF, 31, locMap, vmap, fr, dataMap, st1) }()
-	return xaBeA64Emit([]any{alSym("fcsel-d"), dx, rt, rf, cc}, st2)
+	if alEqual(opT, opF) {
+		return xaBeA64LoadOpFpr(opT, dx, locMap, vmap, fr, dataMap, st)
+	} else {
+		tx := func() any { if alEq(xaAirVOpTag(opT), alSym("var")) { return xaBeA64OpFprId(xaBeA64VregLoc(xaAirVOpArg1(opT), locMap, vmap, fr)) }; return -1 }()
+		fx_2 := func() any { if alEq(xaAirVOpTag(opF), alSym("var")) { return xaBeA64OpFprId(xaBeA64VregLoc(xaAirVOpArg1(opF), locMap, vmap, fr)) }; return -1 }()
+		rt := func() any { if (tx >= 0) { return tx }; return 30 }()
+		rf := func() any { if (fx_2 >= 0) { return fx_2 }; return 31 }()
+		st1 := func() any { if (tx >= 0) { return st }; return xaBeA64LoadOpFpr(opT, 30, locMap, vmap, fr, dataMap, st) }()
+		st2 := func() any { if (fx_2 >= 0) { return st1 }; return xaBeA64LoadOpFpr(opF, 31, locMap, vmap, fr, dataMap, st1) }()
+		if (rt == rf) {
+			if (dx == rt) {
+				return st2
+			} else {
+				return xaBeA64Emit([]any{alSym("fmov-dd"), dx, rt}, st2)
+			}
+		} else {
+			return xaBeA64Emit([]any{alSym("fcsel-d"), dx, rt, rf, cc}, st2)
+		}
+	}
 }
 
 // Main per-instruction lowering dispatcher
@@ -3529,7 +3602,9 @@ func xaBeA64LowerInstOpLow(ins any, ipos any, ctx any, st any, opstr any, args a
 			dx := xaBeA64OpFprId(d0Xloc)
 			kt := func() any { if (dg >= 0) { return xaBeA64SelArmKind(opT, locMap, vmap, fr) }; return nil }()
 			kf := func() any { if (dg >= 0) { return xaBeA64SelArmKind(opF, locMap, vmap, fr) }; return nil }()
-			if ((dg >= 0) &&
+			if alEqual(opT, opF) {
+				return xaBeA64MoveOpToXloc(d0Xloc, opT, locMap, vmap, fr, nil, dataMap, st)
+			} else if ((dg >= 0) &&
 				(!alTruthy(xaAirVFloatTypeP(d0Ty))) &&
 				(!(alEq(alHead(kt), alSym("mem")) && alEq(alHead(kf), alSym("mem"))))) {
 				cg := func() any { if alEq(xaAirVOpTag(opC), alSym("var")) { return xaBeA64OpGprId(xaBeA64VregLoc(xaAirVOpArg1(opC), locMap, vmap, fr)) }; return -1 }()

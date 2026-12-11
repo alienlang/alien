@@ -1354,14 +1354,20 @@
                   (not (xav-a64-csp-ptr-src-p b (at cx 2) (at cx 6))) (xav-a64-csp-tag0-p b (at cx 6)))
            (xav-a64-csp-gset st d (xav-a64-csp-csel-tok a 'tag0 (at cx 6)))
            (xav-a64-csp-step-mem st ins j cx))))
-      ;; shifted bitwise/add ops with tag-000 base and shift >= 3 preserve low 3 bits == 000 (`and-r-lsl` needs only shift >= 3)
+      ;; shifted bitwise/add ops: `b << sh` has low 3 bits == 000 whenever `sh >= 3` or `b` is `tag0` (`sh >= 0`);
+      ;; fold two constants on `add-r-lsl`/`sub-r-lsl`, else emit `tag0` when `and-r-lsl` or `a` is `tag0`
       ((orr-r-lsl add-r-lsl sub-r-lsl eor-r-lsl and-r-lsl)
-       (let ((a (xav-a64-csp-gtok st (xav-i2 ins) nil)) (b (xav-a64-csp-gtok st (xav-i3 ins) nil)))
+       (let ((a (xav-a64-csp-gtok st (xav-i2 ins) nil)) (b (xav-a64-csp-gtok st (xav-i3 ins) nil)) (sh (xav-i4 ins)))
          (if (and (not (xav-a64-csp-frame-tok-p a)) (not (xav-a64-csp-frame-tok-p b))
                   (not (xav-a64-csp-tc-tok-p a)) (not (xav-a64-csp-tc-tok-p b))
                   (not (xav-a64-csp-ptr-src-p a (at cx 2) (at cx 6))) (not (xav-a64-csp-ptr-src-p b (at cx 2) (at cx 6)))
-                  (or (eq op 'and-r-lsl) (xav-a64-csp-tag0-p a (at cx 6))) (fixnump (xav-i4 ins)) (fx>= (xav-i4 ins) 3))
-           (xav-a64-csp-gset st d 'tag0)
+                  (fixnump sh) (fx>= sh 0) (fx< sh 64))
+           (cond
+             ((and (or (eq op 'add-r-lsl) (eq op 'sub-r-lsl)) (pairp a) (eq (car a) 'k) (pairp b) (eq (car b) 'k) (fx< sh 60))
+              (xav-a64-csp-gset st d (cons 'k (if (eq op 'add-r-lsl) (fx+ (cdr a) (fxshl (cdr b) sh)) (fx- (cdr a) (fxshl (cdr b) sh))))))
+             ((and (or (fx>= sh 3) (xav-a64-csp-tag0-p b (at cx 6))) (or (eq op 'and-r-lsl) (xav-a64-csp-tag0-p a (at cx 6))))
+              (xav-a64-csp-gset st d 'tag0))
+             (t (xav-a64-csp-step-mem st ins j cx)))
            (xav-a64-csp-step-mem st ins j cx))))
       ;; a logical immediate with no rotation of a known constant: the constant result; `and-bm` with low 3+ bits clear is `tag0`
       ((and-bm orr-bm eor-bm)

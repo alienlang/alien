@@ -165,12 +165,15 @@ pub fn xa_be_a64_rt_nhr_p(callee: Val) -> Val {
                                         (
                                             (!(callee == "rt_w1d_vec_writable")) &&
                                             (
-                                                (!(callee == "rt_w1d_strbuf_writable")) &&
+                                                (!(callee == "rt_w1d_hash_seed")) &&
                                                 (
-                                                    (!(callee == "rt_b_fx_add")) &&
+                                                    (!(callee == "rt_w1d_strbuf_writable")) &&
                                                     (
-                                                        (!(callee == "rt_b_fx_sub")) &&
-                                                        ((!(callee == "rt_b_fx_mul")) && ((!(callee == "rt_b_fx_div")) && (!(callee == "rt_b_fx_mod"))))
+                                                        (!(callee == "rt_b_fx_add")) &&
+                                                        (
+                                                            (!(callee == "rt_b_fx_sub")) &&
+                                                            ((!(callee == "rt_b_fx_mul")) && ((!(callee == "rt_b_fx_div")) && (!(callee == "rt_b_fx_mod"))))
+                                                        )
                                                     )
                                                 )
                                             )
@@ -759,12 +762,19 @@ fn xa_be_a64_peep_post_loop_ex(xs: Val, ref_m: Val, flag_m: Val, back_m: Val, x1
             } else {
                 None
             };
+            let td = if (sel.is_none() && tbr.is_none() && ccmp.is_none() && (!ref_m.is_none())) {
+                xa_be_a64_peep_fold_tail_diamond(ins, rest, tgt, ref_m, back_m)
+            } else {
+                None
+            };
             if (!sel.is_none()) {
                 xa_be_a64_peep_post_loop_ex(xa_append_fast(head(sel), tail(sel)), ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, true)
             } else if (!tbr.is_none()) {
                 xa_be_a64_peep_post_loop_ex(tbr, ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, true)
             } else if (!ccmp.is_none()) {
                 xa_be_a64_peep_post_loop_ex(ccmp, ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, true)
+            } else if (!td.is_none()) {
+                xa_be_a64_peep_post_loop_ex(td, ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, true)
             } else if al_truthy(&(xa_be_a64_peep_leading_lbl_p(rest, tgt))) {
                 xa_be_a64_peep_post_loop_ex(rest, ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, true)
             } else if (al_eq(head(ins1), sym("b")) &&
@@ -791,10 +801,17 @@ fn xa_be_a64_peep_post_loop_ex(xs: Val, ref_m: Val, flag_m: Val, back_m: Val, x1
             } else {
                 None
             };
+            let c1b = if (fz.is_none() && rng.is_none()) {
+                xa_be_a64_peep_fold_cmp_1bit(nth(1, ins), nth(2, ins), rest, flag_m, x16_ok_p, None)
+            } else {
+                None
+            };
             if (!fz.is_none()) {
                 xa_be_a64_peep_post_loop_ex(cons(fz, tail(rest)), ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, true)
             } else if (!rng.is_none()) {
                 xa_be_a64_peep_post_loop_ex(rng, ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, true)
+            } else if (!c1b.is_none()) {
+                xa_be_a64_peep_post_loop_ex(c1b, ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, true)
             } else if ((nth(2, ins) == 0) &&
                 (nth(1, ins) < 31) &&
                 al_eq(head(ins1), sym("cset")) &&
@@ -805,6 +822,20 @@ fn xa_be_a64_peep_post_loop_ex(xs: Val, ref_m: Val, flag_m: Val, back_m: Val, x1
             } else {
                 xa_be_a64_peep_post_loop_ex(rest, ref_m, flag_m, back_m, x16_ok_p, copy_m, cons(ins, acc), chg)
             }
+        } else if (al_eq(op, sym("csel")) && (nth(2, ins) == nth(3, ins)) && (nth(1, ins) < 29)) {
+            let d = nth(1, ins);
+            let s = nth(2, ins);
+            xa_be_a64_peep_post_loop_ex((if (s == 31) { cons(vec![sym("movz"), d, 0, 0], rest) } else { (if (d == s) { rest } else { cons(vec![sym("mov-rr"), d, s], rest) }) }), ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, true)
+        } else if ((al_eq(op, sym("orr-r")) ||
+                al_eq(op, sym("and-r")) ||
+                al_eq(op, sym("eor-r")) ||
+                al_eq(op, sym("sub-r"))) &&
+            (nth(2, ins) == nth(3, ins)) &&
+            (nth(1, ins) < 29) &&
+            (nth(2, ins) < 31)) {
+            let d = nth(1, ins);
+            let s = nth(2, ins);
+            xa_be_a64_peep_post_loop_ex((if (al_eq(op, sym("eor-r")) || al_eq(op, sym("sub-r"))) { cons(vec![sym("movz"), d, 0, 0], rest) } else { (if (d == s) { rest } else { cons(vec![sym("mov-rr"), d, s], rest) }) }), ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, true)
         } else if (al_eq(op, sym("tst-bm")) && (nth(3, ins) == 0) && (nth(1, ins) < 31) && (!flag_m.is_none())) {
             let bit = (al_wrap((64 - nth(2, ins))) & 63);
             if (al_eq(head(ins1), sym("bcond")) &&
@@ -923,6 +954,14 @@ pub fn xa_be_a64_peep_has_mov_st_p(xs: Val) -> Val {
             (!(xa_be_a64_peep_st_ld_rep(ins, ins1)).is_none())
         } else if al_eq(op, sym("mul")) {
             (al_eq(head(ins1), sym("add-r")) || al_eq(head(ins1), sym("sub-r")))
+        } else if (al_eq(op, sym("csel")) && (nth(2, ins) == nth(3, ins))) {
+            true
+        } else if ((al_eq(op, sym("orr-r")) ||
+                al_eq(op, sym("and-r")) ||
+                al_eq(op, sym("eor-r")) ||
+                al_eq(op, sym("sub-r"))) &&
+            (nth(2, ins) == nth(3, ins))) {
+            true
         } else if (al_eq(op, sym("ubfm")) || al_eq(op, sym("sbfm"))) {
             (!(xa_be_a64_peep_fold_shift_alu_ex(ins, ins1, tail(tail(xs)))).is_none())
         } else {
@@ -987,7 +1026,11 @@ pub fn xa_be_a64_peep_post(ir: Val) -> Val {
         } else {
             None
         };
-        let ir1 = (if al_truthy(&(live_p)) { xa_be_a64_peep_post_live(ir0, nth(0, info0)) } else { ir0 });
+        let ir1 = if al_truthy(&(live_p)) {
+            xa_be_a64_peep_post_live_ex(ir0, nth(0, info0), nth(1, info0))
+        } else {
+            ir0
+        };
         let info1 = if al_eq(ir1, ir0) {
             info0
         } else {

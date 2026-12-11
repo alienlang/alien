@@ -143,6 +143,7 @@ fun xaBeA64RtNhrP(callee: Any?): Any? {
         !(callee == "rt_fatal_str") &&
         !(callee == "rt_w1d_in_nursery") &&
         !(callee == "rt_w1d_vec_writable") &&
+        !(callee == "rt_w1d_hash_seed") &&
         !(callee == "rt_w1d_strbuf_writable") &&
         !(callee == "rt_b_fx_add") &&
         !(callee == "rt_b_fx_sub") &&
@@ -830,6 +831,7 @@ private fun xaBeA64PeepPostLoopEx(xs: Any?, refM: Any?, flagM: Any?, backM: Any?
                 val sel = if (refM == null) null else xaBeA64PeepFoldSelectEx(ins, rest, tgt, refM, backM, flagM, x16OkP)
                 val tbr = if (sel != null || flagM == null) null else xaBeA64PeepFoldTbnz63Range(ins, rest, refM, flagM, null)
                 val ccmp = if (sel == null && tbr == null && op == "bcond" && flagM != null) xaBeA64PeepFoldCcmp(ins, rest, flagM, null) else null
+                val td = if (sel == null && tbr == null && ccmp == null && refM != null) xaBeA64PeepFoldTailDiamond(ins, rest, tgt, refM, backM) else null
                 when {
                     sel != null -> {
                         return xaBeA64PeepPostLoopEx(
@@ -848,6 +850,9 @@ private fun xaBeA64PeepPostLoopEx(xs: Any?, refM: Any?, flagM: Any?, backM: Any?
                     }
                     ccmp != null -> {
                         return xaBeA64PeepPostLoopEx(ccmp, refM, flagM, backM, x16OkP, copyM, acc, true)
+                    }
+                    td != null -> {
+                        return xaBeA64PeepPostLoopEx(td, refM, flagM, backM, x16OkP, copyM, acc, true)
                     }
                     xaBeA64PeepLeadingLblP(rest, tgt) != null -> {
                         return xaBeA64PeepPostLoopEx(rest, refM, flagM, backM, x16OkP, copyM, acc, true)
@@ -889,12 +894,16 @@ private fun xaBeA64PeepPostLoopEx(xs: Any?, refM: Any?, flagM: Any?, backM: Any?
             (op == "cmp-i" && flagM != null) -> {
                 val fz = xaBeA64PeepCmp0Br(ins, ins1, rest.second, flagM)
                 val rng = if (fz == null) xaBeA64PeepFoldRangeCm(nth(1L, ins), nth(2L, ins), rest, refM, flagM, x16OkP, null) else null
+                val c1b = if (fz == null && rng == null) xaBeA64PeepFoldCmp1bit(nth(1L, ins), nth(2L, ins), rest, flagM, x16OkP, null) else null
                 when {
                     fz != null -> {
                         return xaBeA64PeepPostLoopEx(Pair(fz, rest.second), refM, flagM, backM, x16OkP, copyM, acc, true)
                     }
                     rng != null -> {
                         return xaBeA64PeepPostLoopEx(rng, refM, flagM, backM, x16OkP, copyM, acc, true)
+                    }
+                    c1b != null -> {
+                        return xaBeA64PeepPostLoopEx(c1b, refM, flagM, backM, x16OkP, copyM, acc, true)
                     }
                     (nth(2L, ins) == 0L &&
                         nth(1L, ins) < 31L &&
@@ -917,6 +926,61 @@ private fun xaBeA64PeepPostLoopEx(xs: Any?, refM: Any?, flagM: Any?, backM: Any?
                         return xaBeA64PeepPostLoopEx(rest, refM, flagM, backM, x16OkP, copyM, Pair(ins, acc), chg)
                     }
                 }
+            }
+            (op == "csel" && nth(2L, ins) == nth(3L, ins) && nth(1L, ins) < 29L) -> {
+                val d = nth(1L, ins)
+                val s = nth(2L, ins)
+                return xaBeA64PeepPostLoopEx(
+                    run {
+                        when {
+                            s == 31L -> {
+                                Pair(listOf("movz", d, 0L, 0L), rest)
+                            }
+                            d == s -> {
+                                rest
+                            }
+                            else -> {
+                                Pair(listOf("mov-rr", d, s), rest)
+                            }
+                        }
+                    },
+                    refM,
+                    flagM,
+                    backM,
+                    x16OkP,
+                    copyM,
+                    acc,
+                    true
+                )
+            }
+            ((op == "orr-r" || op == "and-r" || op == "eor-r" || op == "sub-r") &&
+                nth(2L, ins) == nth(3L, ins) &&
+                nth(1L, ins) < 29L &&
+                nth(2L, ins) < 31L) -> {
+                val d = nth(1L, ins)
+                val s = nth(2L, ins)
+                return xaBeA64PeepPostLoopEx(
+                    run {
+                        when {
+                            (op == "eor-r" || op == "sub-r") -> {
+                                Pair(listOf("movz", d, 0L, 0L), rest)
+                            }
+                            d == s -> {
+                                rest
+                            }
+                            else -> {
+                                Pair(listOf("mov-rr", d, s), rest)
+                            }
+                        }
+                    },
+                    refM,
+                    flagM,
+                    backM,
+                    x16OkP,
+                    copyM,
+                    acc,
+                    true
+                )
             }
             (op == "tst-bm" && nth(3L, ins) == 0L && nth(1L, ins) < 31L && flagM != null) -> {
                 val bit = (64L - nth(2L, ins)) and 63L
@@ -1101,6 +1165,13 @@ fun xaBeA64PeepHasMovStP(xs: Any?): Any? {
                 op == "mul" -> {
                     (ins1.first == "add-r" || ins1.first == "sub-r")
                 }
+                (op == "csel" && nth(2L, ins) == nth(3L, ins)) -> {
+                    true
+                }
+                ((op == "orr-r" || op == "and-r" || op == "eor-r" || op == "sub-r") &&
+                    nth(2L, ins) == nth(3L, ins)) -> {
+                    true
+                }
                 (op == "ubfm" || op == "sbfm") -> {
                     (xaBeA64PeepFoldShiftAluEx(ins, ins1, cddr(xs))) != null
                 }
@@ -1155,7 +1226,7 @@ fun xaBeA64PeepPost(ir: Any?): Any? {
         return ir0
     } else {
         val info0 = if (brP != null) xaBeA64PeepLabelInfoEx(ir0, emptyMap(), emptyMap(), emptyMap(), emptyMap(), emptyMap()) else null
-        val ir1 = if (liveP != null) xaBeA64PeepPostLive(ir0, nth(0L, info0)) else ir0
+        val ir1 = if (liveP != null) xaBeA64PeepPostLiveEx(ir0, nth(0L, info0), nth(1L, info0)) else ir0
         val info1 = if (ir1 == ir0) info0 else xaBeA64PeepLabelInfoEx(ir1, emptyMap(), emptyMap(), emptyMap(), emptyMap(), emptyMap())
         return xaBeA64PeepPostFix(ir1, info1, 4L)
     }

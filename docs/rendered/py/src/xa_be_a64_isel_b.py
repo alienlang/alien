@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 98 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 99 fns, 0 structs | 2 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -16,10 +16,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -29,7 +29,7 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
     if type(a) is int and type(b) is int: return a // b
     if type(a) is float and type(b) is float:
@@ -41,8 +41,8 @@ def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixi
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Materialize `sp + off` into GPR rd (using `add rd, sp, #0` for off 0 since `mov` from sp needs the add form).
@@ -2498,7 +2498,34 @@ def xa_be_a64_cmp_op_cc(opstr):
     else:
         return "cs"
 
-# Emit branchless conditional select (`cset`, `csinc`, `csinv`, or `csel`) into GPR `dg` after NZCV flags are set.
+# Emit 2-insn `movz/movn` + `csinc`/`csneg`/`csinv` for related 1-insn constant select arms (`c` vs `c+1`, `-c`, `~c`), or nil.
+# local
+def xa_be_a64_try_select_imm_pair(dg, cc, t_imm, f_imm, st):
+    if ((t_imm is None) or (f_imm is None) or (dg >= 29) or (xa_be_a64_cc_code(cc) >= 14)):
+        return None
+    else:
+        t_ok = (al_bool((t_imm >= -65536)) and al_bool((t_imm <= 65535)))
+        f_ok = (al_bool((f_imm >= -65536)) and al_bool((f_imm <= 65535)))
+        if (al_truthy(t_ok) and al_equal(f_imm, (t_imm + 1))):
+            __th_1 = st
+            __th_2 = xa_be_a64_emit_imm64(dg, t_imm, __th_1)
+            return xa_be_a64_emit([sym("csinc"), dg, dg, dg, cc], __th_2)
+        elif (al_truthy(f_ok) and al_equal(t_imm, (f_imm + 1))):
+            __th_1 = st
+            __th_2 = xa_be_a64_emit_imm64(dg, f_imm, __th_1)
+            return xa_be_a64_emit([sym("csinc"), dg, dg, dg, xa_be_a64_invert_cc(cc)], __th_2)
+        elif (al_truthy(t_ok) and al_equal(f_imm, (0 - t_imm))):
+            __th_1 = st
+            __th_2 = xa_be_a64_emit_imm64(dg, t_imm, __th_1)
+            return xa_be_a64_emit([sym("csneg"), dg, dg, dg, cc], __th_2)
+        elif (al_truthy(t_ok) and al_equal(f_imm, (-1 - t_imm))):
+            __th_1 = st
+            __th_2 = xa_be_a64_emit_imm64(dg, t_imm, __th_1)
+            return xa_be_a64_emit([sym("csinv"), dg, dg, dg, cc], __th_2)
+        else:
+            return None
+
+# Emit branchless conditional select (`cset`, `csinc`, `csinv`, `csneg`, or `csel`) into GPR `dg` after NZCV flags are set.
 def xa_be_a64_emit_select_csel(dg, cc, kt, kf, op_t, op_f, loc_map, vmap, fr, data_map, st):
     t_imm = (
         xa_air_v_op_arg1(op_t)
@@ -2514,7 +2541,9 @@ def xa_be_a64_emit_select_csel(dg, cc, kt, kf, op_t, op_f, loc_map, vmap, fr, da
             (not f64p(xa_air_v_op_arg1(op_f))))
         else None
     )
-    if (al_equal(t_imm, 1) and al_equal(f_imm, 0)):
+    if al_equal(op_t, op_f):
+        return xa_be_a64_load_op_gpr(op_t, dg, loc_map, vmap, fr, None, data_map, st)
+    elif (al_equal(t_imm, 1) and al_equal(f_imm, 0)):
         return xa_be_a64_emit([sym("cset"), dg, cc], st)
     elif (al_equal(t_imm, 0) and al_equal(f_imm, 1)):
         return xa_be_a64_emit([sym("cset"), dg, xa_be_a64_invert_cc(cc)], st)
@@ -2531,50 +2560,71 @@ def xa_be_a64_emit_select_csel(dg, cc, kt, kf, op_t, op_f, loc_map, vmap, fr, da
     elif (al_equal(f_imm, -1) and al_eq(head(kt), sym("gpr"))):
         return xa_be_a64_emit([sym("csinv"), dg, tail(kt), 31, cc], st)
     else:
-        rt = (tail(kt) if al_eq(head(kt), sym("gpr")) else (31 if al_eq(head(kt), sym("zero")) else 16))
-        rf = (tail(kf) if al_eq(head(kf), sym("gpr")) else (31 if al_eq(head(kf), sym("zero")) else 17))
-        st2 = (
-            (
-                lambda s_f:
-                    (
-                        xa_be_a64_load_op_gpr(op_t, 16, loc_map, vmap, fr, None, data_map, s_f)
+        ip = xa_be_a64_try_select_imm_pair(dg, cc, t_imm, f_imm, st)
+        if (not (ip is None)):
+            return ip
+        else:
+            rt = (tail(kt) if al_eq(head(kt), sym("gpr")) else (31 if al_eq(head(kt), sym("zero")) else 16))
+            rf = (tail(kf) if al_eq(head(kf), sym("gpr")) else (31 if al_eq(head(kf), sym("zero")) else 17))
+            st2 = (
+                (
+                    lambda s_f:
+                        (
+                            xa_be_a64_load_op_gpr(op_t, 16, loc_map, vmap, fr, None, data_map, s_f)
+                            if al_num_eq(rt, 16)
+                            else s_f
+                        )
+                )(xa_be_a64_load_op_gpr(op_f, 17, loc_map, vmap, fr, None, data_map, st))
+                if al_eq(head(kf), sym("mem"))
+                else (
+                    lambda s_t:
+                        (
+                            xa_be_a64_load_op_gpr(op_f, 17, loc_map, vmap, fr, None, data_map, s_t)
+                            if al_num_eq(rf, 17)
+                            else s_t
+                        )
+                )((
+                        xa_be_a64_load_op_gpr(op_t, 16, loc_map, vmap, fr, None, data_map, st)
                         if al_num_eq(rt, 16)
-                        else s_f
-                    )
-            )(xa_be_a64_load_op_gpr(op_f, 17, loc_map, vmap, fr, None, data_map, st))
-            if al_eq(head(kf), sym("mem"))
-            else (
-                lambda s_t:
-                    (
-                        xa_be_a64_load_op_gpr(op_f, 17, loc_map, vmap, fr, None, data_map, s_t)
-                        if al_num_eq(rf, 17)
-                        else s_t
-                    )
-            )((
-                    xa_be_a64_load_op_gpr(op_t, 16, loc_map, vmap, fr, None, data_map, st)
-                    if al_num_eq(rt, 16)
-                    else st
-                ))
-        )
-        return xa_be_a64_emit([sym("csel"), dg, rt, rf, cc], st2)
+                        else st
+                    ))
+            )
+            if al_num_eq(rt, rf):
+                if al_num_eq(rt, 31):
+                    return xa_be_a64_emit([sym("movz"), dg, 0, 0], st2)
+                elif al_num_eq(dg, rt):
+                    return st2
+                else:
+                    return xa_be_a64_emit([sym("mov-rr"), dg, rt], st2)
+            else:
+                return xa_be_a64_emit([sym("csel"), dg, rt, rf, cc], st2)
 
 # Emit branchless `fcsel-d` selecting between two f64 operands into FPR `dx` after NZCV flags are set (flag-preserving loads).
 def xa_be_a64_emit_select_fcsel(dx, cc, op_t, op_f, loc_map, vmap, fr, data_map, st):
-    tx = (
-        xa_be_a64_op_fpr_id(xa_be_a64_vreg_loc(xa_air_v_op_arg1(op_t), loc_map, vmap, fr))
-        if al_eq(xa_air_v_op_tag(op_t), sym("var"))
-        else -1
-    )
-    fx = (
-        xa_be_a64_op_fpr_id(xa_be_a64_vreg_loc(xa_air_v_op_arg1(op_f), loc_map, vmap, fr))
-        if al_eq(xa_air_v_op_tag(op_f), sym("var"))
-        else -1
-    )
-    rt = (tx if (tx >= 0) else 30)
-    rf = (fx if (fx >= 0) else 31)
-    st1 = (st if (tx >= 0) else xa_be_a64_load_op_fpr(op_t, 30, loc_map, vmap, fr, data_map, st))
-    st2 = (st1 if (fx >= 0) else xa_be_a64_load_op_fpr(op_f, 31, loc_map, vmap, fr, data_map, st1))
-    return xa_be_a64_emit([sym("fcsel-d"), dx, rt, rf, cc], st2)
+    if al_equal(op_t, op_f):
+        return xa_be_a64_load_op_fpr(op_t, dx, loc_map, vmap, fr, data_map, st)
+    else:
+        tx = (
+            xa_be_a64_op_fpr_id(xa_be_a64_vreg_loc(xa_air_v_op_arg1(op_t), loc_map, vmap, fr))
+            if al_eq(xa_air_v_op_tag(op_t), sym("var"))
+            else -1
+        )
+        fx = (
+            xa_be_a64_op_fpr_id(xa_be_a64_vreg_loc(xa_air_v_op_arg1(op_f), loc_map, vmap, fr))
+            if al_eq(xa_air_v_op_tag(op_f), sym("var"))
+            else -1
+        )
+        rt = (tx if (tx >= 0) else 30)
+        rf = (fx if (fx >= 0) else 31)
+        st1 = (st if (tx >= 0) else xa_be_a64_load_op_fpr(op_t, 30, loc_map, vmap, fr, data_map, st))
+        st2 = (st1 if (fx >= 0) else xa_be_a64_load_op_fpr(op_f, 31, loc_map, vmap, fr, data_map, st1))
+        if al_num_eq(rt, rf):
+            if al_num_eq(dx, rt):
+                return st2
+            else:
+                return xa_be_a64_emit([sym("fmov-dd"), dx, rt], st2)
+        else:
+            return xa_be_a64_emit([sym("fcsel-d"), dx, rt, rf, cc], st2)
 
 # Main per-instruction lowering dispatcher
 # Classify a `l.select` arm (`gpr`, `zero` for XZR, `dmem`, `mem`, or `imm`) to choose branchless `csel` vs branch.
@@ -2987,7 +3037,9 @@ def xa_be_a64_lower_inst_op_low(ins, ipos, ctx, st, opstr, args, dsts, data_map,
             dx = xa_be_a64_op_fpr_id(d0_xloc)
             kt = (xa_be_a64_sel_arm_kind(op_t, loc_map, vmap, fr) if (dg >= 0) else None)
             kf = (xa_be_a64_sel_arm_kind(op_f, loc_map, vmap, fr) if (dg >= 0) else None)
-            if ((dg >= 0) and
+            if al_equal(op_t, op_f):
+                return xa_be_a64_move_op_to_xloc(d0_xloc, op_t, loc_map, vmap, fr, None, data_map, st)
+            elif ((dg >= 0) and
                 (not al_truthy(xa_air_v_float_type_p(d0_ty))) and
                 (not (al_eq(head(kt), sym("mem")) and al_eq(head(kf), sym("mem"))))):
                 cg = (

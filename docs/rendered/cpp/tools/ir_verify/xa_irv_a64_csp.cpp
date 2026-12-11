@@ -300,8 +300,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -433,7 +432,12 @@ template <typename X, typename C> inline bool al_member(const X& x, const C& xs)
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -1691,9 +1695,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
     "rt_b_recv_stash_put",
     "rt_b_shm_ring_close",
     "rt_w1d_vec_writable",
+    "rt_w1d_hash_seed",
     "rt_map_get_str_range",
     "rt_b_map_get_sym_raw",
     "rt_b_map_has_sym_raw",
+    "rt_b_map_get_id_sub",
+    "rt_b_map_get_str_sub",
     "rt_b_bytes_find_byte",
     "rt_b_recv_stash_take",
     "rt_b_shm_ring_attach",
@@ -1711,6 +1718,14 @@ template <typename C> inline auto al_reverse(const C& xs) {
     "rt_b_i64_bit_raw",
     "rt_w1d_strbuf_writable",
     "rt_aead_hw_probe",
+    "rt_w1d_val_to_low_u64",
+    "rt_b_u64_add_carry",
+    "rt_b_u64_sub_borrow",
+    "rt_b_u64_eq",
+    "rt_b_u64_lt",
+    "rt_b_u64_le",
+    "rt_b_u64_gt",
+    "rt_b_u64_ge",
     "rt_aead_aes128_ecb_hw",
     "rt_aead_aes128_gcm_hw",
     "rt_aead_aes256_gcm_hw",
@@ -1779,6 +1794,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       "rt_fatal_str",
       "rt_w1d_in_nursery",
       "rt_w1d_vec_writable",
+      "rt_w1d_hash_seed",
       "rt_w1d_strbuf_writable",
       "rt_b_fx_add",
       "rt_b_fx_sub",
@@ -3727,16 +3743,33 @@ template <typename C> inline auto al_reverse(const C& xs) {
   } else if (al_equal(xar_case_k, al_sym("orr-r-lsl")) || al_equal(xar_case_k, al_sym("add-r-lsl")) || al_equal(xar_case_k, al_sym("sub-r-lsl")) || al_equal(xar_case_k, al_sym("eor-r-lsl")) || al_equal(xar_case_k, al_sym("and-r-lsl"))) {
     const auto a = xav_a64_csp_gtok(st, xav_i2(ins), false);
     const auto b = xav_a64_csp_gtok(st, xav_i3(ins), false);
+    const auto sh = xav_i4(ins);
     if ((!xav_a64_csp_frame_tok_p(a)) &&
       (!xav_a64_csp_frame_tok_p(b)) &&
       (!al_truthy(xav_a64_csp_tc_tok_p(a))) &&
       (!al_truthy(xav_a64_csp_tc_tok_p(b))) &&
       (!(al_truthy(xav_a64_csp_ptr_src_p(a, al_at_c<2>(cx), al_at_c<6>(cx))))) &&
       (!(al_truthy(xav_a64_csp_ptr_src_p(b, al_at_c<2>(cx), al_at_c<6>(cx))))) &&
-      (al_eq(op, al_sym("and-r-lsl")) || al_truthy(xav_a64_csp_tag0_p(a, al_at_c<6>(cx)))) &&
-      al_truthy(fixnump(xav_i4(ins))) &&
-      (xav_i4(ins) >= int64_t{3})) {
-      return xav_a64_csp_gset(st, d, al_sym("tag0"));
+      al_truthy(fixnump(sh)) &&
+      (sh >= int64_t{0}) &&
+      (sh < int64_t{64})) {
+      if ((al_eq(op, al_sym("add-r-lsl")) || al_eq(op, al_sym("sub-r-lsl"))) &&
+        al_is_pair(a) &&
+        al_eq(al_head(a), al_sym("k")) &&
+        al_is_pair(b) &&
+        al_eq(al_head(b), al_sym("k")) &&
+        (sh < int64_t{60})) {
+        return xav_a64_csp_gset(
+          st,
+          d,
+          al_cons(al_sym("k"), al_if(al_eq(op, al_sym("add-r-lsl")), [&]() { return al_fx_add(al_tail(a), al_shl(al_tail(b), sh)); }, [&]() { return al_fx_sub(al_tail(a), al_shl(al_tail(b), sh)); }))
+        );
+      } else if (((sh >= int64_t{3}) || al_truthy(xav_a64_csp_tag0_p(b, al_at_c<6>(cx)))) &&
+        (al_eq(op, al_sym("and-r-lsl")) || al_truthy(xav_a64_csp_tag0_p(a, al_at_c<6>(cx))))) {
+        return xav_a64_csp_gset(st, d, al_sym("tag0"));
+      } else {
+        return xav_a64_csp_step_mem(st, ins, j, cx);
+      }
     } else {
       return xav_a64_csp_step_mem(st, ins, j, cx);
     }

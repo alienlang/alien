@@ -1061,9 +1061,12 @@ fn xav_a64_csp_rt_nogc_names() -> Vec<Val> {
         "rt_b_recv_stash_put",
         "rt_b_shm_ring_close",
         "rt_w1d_vec_writable",
+        "rt_w1d_hash_seed",
         "rt_map_get_str_range",
         "rt_b_map_get_sym_raw",
         "rt_b_map_has_sym_raw",
+        "rt_b_map_get_id_sub",
+        "rt_b_map_get_str_sub",
         "rt_b_bytes_find_byte",
         "rt_b_recv_stash_take",
         "rt_b_shm_ring_attach",
@@ -1081,6 +1084,14 @@ fn xav_a64_csp_rt_nogc_names() -> Vec<Val> {
         "rt_b_i64_bit_raw",
         "rt_w1d_strbuf_writable",
         "rt_aead_hw_probe",
+        "rt_w1d_val_to_low_u64",
+        "rt_b_u64_add_carry",
+        "rt_b_u64_sub_borrow",
+        "rt_b_u64_eq",
+        "rt_b_u64_lt",
+        "rt_b_u64_le",
+        "rt_b_u64_gt",
+        "rt_b_u64_ge",
         "rt_aead_aes128_ecb_hw",
         "rt_aead_aes128_gcm_hw",
         "rt_aead_aes256_gcm_hw",
@@ -1152,6 +1163,7 @@ fn xav_a64_csp_rt_nhr_excl_p(c: String) -> bool {
                 "rt_fatal_str",
                 "rt_w1d_in_nursery",
                 "rt_w1d_vec_writable",
+                "rt_w1d_hash_seed",
                 "rt_w1d_strbuf_writable",
                 "rt_b_fx_add",
                 "rt_b_fx_sub",
@@ -2935,16 +2947,36 @@ fn xav_a64_csp_step_raw(st: Vec<Val>, ins: Vec<Val>, j: i64, cx: Vec<Val>) -> Ve
     } else if __xar_case_k == sym("orr-r-lsl") || __xar_case_k == sym("add-r-lsl") || __xar_case_k == sym("sub-r-lsl") || __xar_case_k == sym("eor-r-lsl") || __xar_case_k == sym("and-r-lsl") {
         let a = xav_a64_csp_gtok(st, xav_i2(ins), None);
         let b = xav_a64_csp_gtok(st, xav_i3(ins), None);
+        let sh = xav_i4(ins);
         if ((!al_truthy(&(xav_a64_csp_frame_tok_p(a)))) &&
             (!al_truthy(&(xav_a64_csp_frame_tok_p(b)))) &&
             (!al_truthy(&(xav_a64_csp_tc_tok_p(a)))) &&
             (!al_truthy(&(xav_a64_csp_tc_tok_p(b)))) &&
             (!(al_truthy(&(xav_a64_csp_ptr_src_p(a, al_at(cx, 2), al_at(cx, 6)))))) &&
             (!(al_truthy(&(xav_a64_csp_ptr_src_p(b, al_at(cx, 2), al_at(cx, 6)))))) &&
-            (al_eq(op, sym("and-r-lsl")) || al_truthy(&(xav_a64_csp_tag0_p(a, al_at(cx, 6))))) &&
-            al_truthy(&(fixnump(xav_i4(ins)))) &&
-            (xav_i4(ins) >= 3)) {
-            xav_a64_csp_gset(st, d, sym("tag0"))
+            al_truthy(&(fixnump(sh))) &&
+            (sh >= 0) &&
+            (sh < 64)) {
+            if ((al_eq(op, sym("add-r-lsl")) || al_eq(op, sym("sub-r-lsl"))) &&
+                pairp(a) &&
+                al_eq(head(a), sym("k")) &&
+                pairp(b) &&
+                al_eq(head(b), sym("k")) &&
+                (sh < 60)) {
+                xav_a64_csp_gset(st, d, cons(
+                    sym("k"),
+                    if al_eq(op, sym("add-r-lsl")) {
+                        al_wrap((tail(a) + al_wrap((tail(b) << (sh & 63)))))
+                    } else {
+                        al_wrap((tail(a) - al_wrap((tail(b) << (sh & 63)))))
+                    }
+                ))
+            } else if (((sh >= 3) || al_truthy(&(xav_a64_csp_tag0_p(b, al_at(cx, 6))))) &&
+                (al_eq(op, sym("and-r-lsl")) || al_truthy(&(xav_a64_csp_tag0_p(a, al_at(cx, 6)))))) {
+                xav_a64_csp_gset(st, d, sym("tag0"))
+            } else {
+                xav_a64_csp_step_mem(st, ins, j, cx)
+            }
         } else {
             xav_a64_csp_step_mem(st, ins, j, cx)
         }

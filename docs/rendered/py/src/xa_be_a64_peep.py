@@ -15,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,12 +28,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_map_fold(fn, init, m):  # unordered fold calling fn(acc, k, v) for each entry
     if not callable(fn): raise TypeError("map-fold: expected function")
@@ -175,16 +175,19 @@ def xa_be_a64_rt_nhr_p(callee):
                                         (
                                             al_bool((not al_equal(callee, "rt_w1d_vec_writable"))) and
                                             (
-                                                al_bool((not al_equal(callee, "rt_w1d_strbuf_writable"))) and
+                                                al_bool((not al_equal(callee, "rt_w1d_hash_seed"))) and
                                                 (
-                                                    al_bool((not al_equal(callee, "rt_b_fx_add"))) and
+                                                    al_bool((not al_equal(callee, "rt_w1d_strbuf_writable"))) and
                                                     (
-                                                        al_bool((not al_equal(callee, "rt_b_fx_sub"))) and
+                                                        al_bool((not al_equal(callee, "rt_b_fx_add"))) and
                                                         (
-                                                            al_bool((not al_equal(callee, "rt_b_fx_mul"))) and
+                                                            al_bool((not al_equal(callee, "rt_b_fx_sub"))) and
                                                             (
-                                                                al_bool((not al_equal(callee, "rt_b_fx_div"))) and
-                                                                al_bool((not al_equal(callee, "rt_b_fx_mod")))
+                                                                al_bool((not al_equal(callee, "rt_b_fx_mul"))) and
+                                                                (
+                                                                    al_bool((not al_equal(callee, "rt_b_fx_div"))) and
+                                                                    al_bool((not al_equal(callee, "rt_b_fx_mod")))
+                                                                )
                                                             )
                                                         )
                                                     )
@@ -704,12 +707,19 @@ def xa_be_a64_peep_post_loop_ex(xs, ref_m, flag_m, back_m, x16_ok_p, copy_m, acc
                 if ((sel is None) and (tbr is None) and al_eq(op, sym("bcond")) and (not (flag_m is None)))
                 else None
             )
+            td = (
+                xa_be_a64_peep_fold_tail_diamond(ins, rest, tgt, ref_m, back_m)
+                if ((sel is None) and (tbr is None) and (ccmp is None) and (not (ref_m is None)))
+                else None
+            )
             if (not (sel is None)):
                 return xa_be_a64_peep_post_loop_ex(xa_append_fast(head(sel), tail(sel)), ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, True)
             elif (not (tbr is None)):
                 return xa_be_a64_peep_post_loop_ex(tbr, ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, True)
             elif (not (ccmp is None)):
                 return xa_be_a64_peep_post_loop_ex(ccmp, ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, True)
+            elif (not (td is None)):
+                return xa_be_a64_peep_post_loop_ex(td, ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, True)
             elif al_truthy(xa_be_a64_peep_leading_lbl_p(rest, tgt)):
                 return xa_be_a64_peep_post_loop_ex(rest, ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, True)
             elif (al_eq(head(ins1), sym("b")) and
@@ -734,10 +744,17 @@ def xa_be_a64_peep_post_loop_ex(xs, ref_m, flag_m, back_m, x16_ok_p, copy_m, acc
                 if (fz is None)
                 else None
             )
+            c1b = (
+                xa_be_a64_peep_fold_cmp_1bit(nth(1, ins), nth(2, ins), rest, flag_m, x16_ok_p, None)
+                if ((fz is None) and (rng is None))
+                else None
+            )
             if (not (fz is None)):
                 return xa_be_a64_peep_post_loop_ex(cons(fz, tail(rest)), ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, True)
             elif (not (rng is None)):
                 return xa_be_a64_peep_post_loop_ex(rng, ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, True)
+            elif (not (c1b is None)):
+                return xa_be_a64_peep_post_loop_ex(c1b, ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, True)
             elif (al_equal(nth(2, ins), 0) and
                 (nth(1, ins) < 31) and
                 al_eq(head(ins1), sym("cset")) and
@@ -747,6 +764,20 @@ def xa_be_a64_peep_post_loop_ex(xs, ref_m, flag_m, back_m, x16_ok_p, copy_m, acc
                 return xa_be_a64_peep_post_loop_ex(tail(rest), ref_m, flag_m, back_m, x16_ok_p, xa_be_a64_peep_post_cp_step([sym("ubfm"), nth(1, ins1), nth(1, ins), 63, 63], copy_m), cons([sym("ubfm"), nth(1, ins1), nth(1, ins), 63, 63], acc), True)
             else:
                 return xa_be_a64_peep_post_loop_ex(rest, ref_m, flag_m, back_m, x16_ok_p, copy_m, cons(ins, acc), chg)
+        elif (al_eq(op, sym("csel")) and al_equal(nth(2, ins), nth(3, ins)) and (nth(1, ins) < 29)):
+            d = nth(1, ins)
+            s = nth(2, ins)
+            return xa_be_a64_peep_post_loop_ex((cons([sym("movz"), d, 0, 0], rest) if al_num_eq(s, 31) else (rest if al_num_eq(d, s) else cons([sym("mov-rr"), d, s], rest))), ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, True)
+        elif ((al_eq(op, sym("orr-r")) or
+                al_eq(op, sym("and-r")) or
+                al_eq(op, sym("eor-r")) or
+                al_eq(op, sym("sub-r"))) and
+            al_equal(nth(2, ins), nth(3, ins)) and
+            (nth(1, ins) < 29) and
+            (nth(2, ins) < 31)):
+            d = nth(1, ins)
+            s = nth(2, ins)
+            return xa_be_a64_peep_post_loop_ex((cons([sym("movz"), d, 0, 0], rest) if (al_eq(op, sym("eor-r")) or al_eq(op, sym("sub-r"))) else (rest if al_num_eq(d, s) else cons([sym("mov-rr"), d, s], rest))), ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, True)
         elif (al_eq(op, sym("tst-bm")) and
             al_equal(nth(3, ins), 0) and
             (nth(1, ins) < 31) and
@@ -863,7 +894,11 @@ def xa_be_a64_peep_has_mov_st_p(xs):
                                 al_equal(nth(1, ins), 16) and
                                 al_equal(nth(2, ins), 0) and
                                 al_equal(nth(3, ins), 0) and
-                                (al_eq(head(ins1), sym("str-x")) or al_eq(head(ins1), sym("stur-x")))) else (al_bool((not (xa_be_a64_peep_st_ld_rep(ins, ins1) is None))) if (al_eq(op, sym("str-x")) or al_eq(op, sym("stur-x"))) else ((al_eq(head(ins1), sym("add-r")) or al_eq(head(ins1), sym("sub-r"))) if al_eq(op, sym("mul")) else (al_bool((not (xa_be_a64_peep_fold_shift_alu_ex(ins, ins1, tail(tail(xs))) is None))) if (al_eq(op, sym("ubfm")) or al_eq(op, sym("sbfm"))) else (xa_be_a64_peep_single_gpr_def_p(op) if al_eq(head(ins1), sym("mov-rr")) else None))))))
+                                (al_eq(head(ins1), sym("str-x")) or al_eq(head(ins1), sym("stur-x")))) else (al_bool((not (xa_be_a64_peep_st_ld_rep(ins, ins1) is None))) if (al_eq(op, sym("str-x")) or al_eq(op, sym("stur-x"))) else ((al_eq(head(ins1), sym("add-r")) or al_eq(head(ins1), sym("sub-r"))) if al_eq(op, sym("mul")) else (True if (al_eq(op, sym("csel")) and al_equal(nth(2, ins), nth(3, ins))) else (True if ((al_eq(op, sym("orr-r")) or
+                                    al_eq(op, sym("and-r")) or
+                                    al_eq(op, sym("eor-r")) or
+                                    al_eq(op, sym("sub-r"))) and
+                                al_equal(nth(2, ins), nth(3, ins))) else (al_bool((not (xa_be_a64_peep_fold_shift_alu_ex(ins, ins1, tail(tail(xs))) is None))) if (al_eq(op, sym("ubfm")) or al_eq(op, sym("sbfm"))) else (xa_be_a64_peep_single_gpr_def_p(op) if al_eq(head(ins1), sym("mov-rr")) else None))))))))
                     )(head(ins))
             )(head(tail(xs)))
     )(head(xs))):
@@ -902,7 +937,7 @@ def xa_be_a64_peep_post(ir):
         return ir0
     else:
         info0 = (xa_be_a64_peep_label_info_ex(ir0, {}, {}, {}, {}, {}) if al_truthy(br_p) else None)
-        ir1 = (xa_be_a64_peep_post_live(ir0, nth(0, info0)) if al_truthy(live_p) else ir0)
+        ir1 = (xa_be_a64_peep_post_live_ex(ir0, nth(0, info0), nth(1, info0)) if al_truthy(live_p) else ir0)
         info1 = (info0 if al_eq(ir1, ir0) else xa_be_a64_peep_label_info_ex(ir1, {}, {}, {}, {}, {}))
         return xa_be_a64_peep_post_fix(ir1, info1, 4)
 

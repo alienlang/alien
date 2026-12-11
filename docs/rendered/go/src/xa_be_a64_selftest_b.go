@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 60 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 61 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -331,7 +331,7 @@ func xaBeA64Cmp0TstSelftest() any {
 			return alSym("target-hi")
 		} else if (!(alTruthy(xaBeA64IrHasExactOpP(rGt, []any{alSym("tst-bm"), 10, 0, 0})))) {
 			return alSym("gt-fold")
-		} else if (!(alTruthy(xaBeA64IrHasExactOpP(rCsNe, []any{alSym("tst-bm"), 10, 0, 0})))) {
+		} else if (!(alEqual(rCsNe, []any{[]any{alSym("lbl"), "cmp0_fn"}, []any{alSym("and-bm"), 0, 10, 0, 0}, []any{alSym("ret")}}))) {
 			return alSym("cset-ne-fold")
 		} else {
 			return nil
@@ -1964,6 +1964,7 @@ func xaBeA64Selftest() any {
 	if (alTruthy(xaBeA64FarUnconditionalSelftest()) &&
 		alTruthy(xaBeA64NeonSelftest()) &&
 		alTruthy(xaBeA64W256Selftest()) &&
+		alTruthy(xaBeA64ScalarDensSelftest()) &&
 		alTruthy(xaBeA64P4CodegenSelftest()) &&
 		alTruthy(xaBeA64R2CodegenSelftest()) &&
 		alTruthy(xaBeA64R3CodegenSelftest()) &&
@@ -5049,6 +5050,406 @@ func xaBeA64W256Selftest() any {
 		func() any { if alTruthy(ir) { return xaBeA64IrHasOpP(ir, alSym("stp-q-off")) }; return nil }(),
 		alSym("fadd"),
 		func() any { if alTruthy(ir) { return xaBeA64IrHasOpP(ir, alSym("v-fadd")) }; return nil }(),
+	},
+)))
+	}
+}
+
+// Self-test for branchless boolean/select compaction, tail-diamond hoisting, suffix-aware epilogue merging,
+// dual-imm/x17 store pairing, 1-bit compare merging, narrow-load mask unscaling, and multi-array idx11 sharing.
+func xaBeA64ScalarDensSelftest() any {
+	csetOrr := xaBeA64PeepPost(
+		[]any{
+			[]any{alSym("lbl"), "f1"},
+			[]any{alSym("cmp-i"), 0, 1},
+			[]any{alSym("cset"), 23, "eq"},
+			[]any{alSym("adds-r"), 2, 0, 1},
+			[]any{alSym("cset"), 9, "vs"},
+			[]any{alSym("orr-r"), 23, 23, 9},
+			[]any{alSym("mov-rr"), 0, 23},
+			[]any{alSym("ret")},
+		},
+	)
+	csetAndNeg := xaBeA64PeepPost(
+		[]any{
+			[]any{alSym("lbl"), "f2"},
+			[]any{alSym("cmp-i"), 0, 1},
+			[]any{alSym("cset"), 9, "eq"},
+			[]any{alSym("and-r"), 1, 1, 9},
+			[]any{alSym("mov-rr"), 0, 1},
+			[]any{alSym("ret")},
+		},
+	)
+	csetTst := xaBeA64PeepPost(
+		[]any{
+			[]any{alSym("lbl"), "f3"},
+			[]any{alSym("cmp-i"), 0, 1},
+			[]any{alSym("cset"), 4, "eq"},
+			[]any{alSym("cmp-i"), 2, 3},
+			[]any{alSym("cset"), 9, "lt"},
+			[]any{alSym("tst-r"), 4, 9},
+			[]any{alSym("bcond"), "eq", 10},
+			[]any{alSym("movz"), 0, 1, 0},
+			[]any{alSym("ret")},
+			[]any{alSym("lbl"), 10},
+			[]any{alSym("movz"), 0, 2, 0},
+			[]any{alSym("ret")},
+		},
+	)
+	csetSink := xaBeA64PeepPost(
+		[]any{
+			[]any{alSym("lbl"), "f4"},
+			[]any{alSym("cmp-r"), 2, 3},
+			[]any{alSym("cset"), 9, "cc"},
+			[]any{alSym("ubfm"), 2, 2, 61, 60},
+			[]any{alSym("cbnz"), 9, 10},
+			[]any{alSym("bl"), "rt_prim_oob"},
+			[]any{alSym("brk"), 0},
+			[]any{alSym("lbl"), 10},
+			[]any{alSym("mov-rr"), 0, 2},
+			[]any{alSym("ret")},
+		},
+	)
+	cmp1b := xaBeA64PeepPost(
+		[]any{
+			[]any{alSym("lbl"), "f5"},
+			[]any{alSym("cmp-i"), 0, 65},
+			[]any{alSym("bcond"), "eq", 10},
+			[]any{alSym("cmp-i"), 0, 97},
+			[]any{alSym("bcond"), "eq", 10},
+			[]any{alSym("movz"), 0, 0, 0},
+			[]any{alSym("ret")},
+			[]any{alSym("lbl"), 10},
+			[]any{alSym("movz"), 0, 1, 0},
+			[]any{alSym("ret")},
+		},
+	)
+	cmp1bNeg := xaBeA64PeepPost(
+		[]any{
+			[]any{alSym("lbl"), "f6"},
+			[]any{alSym("cmp-i"), 0, 65},
+			[]any{alSym("bcond"), "eq", 10},
+			[]any{alSym("cmp-i"), 0, 68},
+			[]any{alSym("bcond"), "eq", 10},
+			[]any{alSym("movz"), 0, 0, 0},
+			[]any{alSym("ret")},
+			[]any{alSym("lbl"), 10},
+			[]any{alSym("movz"), 0, 1, 0},
+			[]any{alSym("ret")},
+		},
+	)
+	td := xaBeA64PeepPost(
+		[]any{
+			[]any{alSym("lbl"), "f7"},
+			[]any{alSym("cbz"), 0, 10},
+			[]any{alSym("mov-rr"), 1, 2},
+			[]any{alSym("b"), 11},
+			[]any{alSym("lbl"), 10},
+			[]any{alSym("neg-r"), 2, 2},
+			[]any{alSym("mov-rr"), 1, 2},
+			[]any{alSym("lbl"), 11},
+			[]any{alSym("mov-rr"), 0, 1},
+			[]any{alSym("ret")},
+		},
+	)
+	epiMix := xaBeA64PeepPairLdst(
+		[]any{
+			[]any{alSym("lbl"), "xfn_em"},
+			[]any{alSym("cbz"), 0, 10},
+			[]any{alSym("str-x"), 31, 28, 224},
+			[]any{alSym("mov-rr"), 31, 29},
+			[]any{alSym("ldp-post"), 29, 30, 31, 2},
+			[]any{alSym("ret")},
+			[]any{alSym("lbl"), 10},
+			[]any{alSym("movz"), 0, 7, 0},
+			[]any{alSym("mov-rr"), 31, 29},
+			[]any{alSym("ldp-post"), 29, 30, 31, 2},
+			[]any{alSym("ret")},
+		},
+		nil,
+	)
+	st2Ok := xaBeA64PeepPairLdst(
+		[]any{
+			[]any{alSym("lbl"), "f8"},
+			[]any{alSym("movz"), 16, 1, 0},
+			[]any{alSym("stur-x"), 16, 0, 0},
+			[]any{alSym("movz"), 16, 2, 0},
+			[]any{alSym("stur-x"), 16, 0, 8},
+			[]any{alSym("movz"), 17, 0, 0},
+			[]any{alSym("ret")},
+		},
+		nil,
+	)
+	st2TcNeg := xaBeA64PeepPairLdst(
+		[]any{
+			[]any{alSym("lbl"), "f9"},
+			[]any{alSym("movz"), 16, 1, 0},
+			[]any{alSym("str-x"), 16, 28, 216},
+			[]any{alSym("movz"), 16, 2, 0},
+			[]any{alSym("str-x"), 16, 28, 224},
+			[]any{alSym("movz"), 17, 0, 0},
+			[]any{alSym("ret")},
+		},
+		nil,
+	)
+	idx11 := xaBeA64PeepPost(
+		[]any{
+			[]any{alSym("lbl"), "f10"},
+			[]any{alSym("add-i"), 16, 20, 11},
+			[]any{alSym("ldr-rd"), 0, 16, 0, 0},
+			[]any{alSym("add-i"), 16, 21, 11},
+			[]any{alSym("ldr-rd"), 1, 16, 0, 0},
+			[]any{alSym("fadd-d"), 0, 0, 1},
+			[]any{alSym("add-i"), 16, 22, 11},
+			[]any{alSym("str-rd"), 0, 16, 0, 0},
+			[]any{alSym("movz"), 16, 0, 0},
+			[]any{alSym("ret")},
+		},
+	)
+	unscBm := xaBeA64PeepPost(
+		[]any{
+			[]any{alSym("lbl"), "f11"},
+			[]any{alSym("ldr-rb"), 9, 2, 3, 0},
+			[]any{alSym("ubfm"), 9, 9, 61, 60},
+			[]any{alSym("and-bm"), 9, 9, 55, 1},
+			[]any{alSym("cmp-i"), 9, 1024},
+			[]any{alSym("bcond"), "ne", 10},
+			[]any{alSym("movz"), 0, 1, 0},
+			[]any{alSym("ret")},
+			[]any{alSym("lbl"), 10},
+			[]any{alSym("movz"), 0, 0, 0},
+			[]any{alSym("ret")},
+		},
+	)
+	unscB63Neg := xaBeA64PeepPost(
+		[]any{
+			[]any{alSym("lbl"), "f11b"},
+			[]any{alSym("ldrsw-x"), 9, 2, 0},
+			[]any{alSym("ubfm"), 9, 9, 61, 60},
+			[]any{alSym("tst-bm"), 9, 1, 0},
+			[]any{alSym("bcond"), "mi", 10},
+			[]any{alSym("movz"), 0, 1, 0},
+			[]any{alSym("ret")},
+			[]any{alSym("lbl"), 10},
+			[]any{alSym("movz"), 0, 0, 0},
+			[]any{alSym("ret")},
+		},
+	)
+	mul3 := xaBeA64PeepPost(
+		[]any{
+			[]any{alSym("lbl"), "f12"},
+			[]any{alSym("ubfm"), 9, 0, 62, 61},
+			[]any{alSym("sub-r"), 9, 9, 0},
+			[]any{alSym("mov-rr"), 0, 9},
+			[]any{alSym("movz"), 9, 0, 0},
+			[]any{alSym("ret")},
+		},
+	)
+	csId := xaBeA64PeepPost(
+		[]any{
+			[]any{alSym("lbl"), "f13"},
+			[]any{alSym("csel"), 0, 2, 2, "eq"},
+			[]any{alSym("orr-r"), 0, 0, 0},
+			[]any{alSym("ret")},
+		},
+	)
+	movkNeg := xaBeA64PeepPost(
+		[]any{
+			[]any{alSym("lbl"), "f14"},
+			[]any{alSym("movz"), 13, 1, 0},
+			[]any{alSym("movk"), 13, 1, 1},
+			[]any{alSym("cmp-i"), 1, 2},
+			[]any{alSym("cset"), 14, "lt"},
+			[]any{alSym("and-r"), 9, 13, 14},
+			[]any{alSym("mov-rr"), 0, 9},
+			[]any{alSym("ret")},
+		},
+	)
+	unkNeg := xaBeA64PeepPost(
+		[]any{
+			[]any{alSym("lbl"), "f15"},
+			[]any{alSym("movz"), 13, 1, 0},
+			[]any{alSym("crc32cx"), 13, 13, 1},
+			[]any{alSym("cmp-i"), 1, 2},
+			[]any{alSym("cset"), 14, "lt"},
+			[]any{alSym("and-r"), 9, 13, 14},
+			[]any{alSym("mov-rr"), 0, 9},
+			[]any{alSym("ret")},
+		},
+	)
+	msrNeg := xaBeA64PeepPost(
+		[]any{
+			[]any{alSym("lbl"), "f16"},
+			[]any{alSym("cmp-r"), 2, 3},
+			[]any{alSym("cset"), 9, "cc"},
+			[]any{alSym("msr-sysreg"), 2, 0},
+			[]any{alSym("cbnz"), 9, 10},
+			[]any{alSym("bl"), "rt_prim_oob"},
+			[]any{alSym("brk"), 0},
+			[]any{alSym("lbl"), 10},
+			[]any{alSym("mov-rr"), 0, 2},
+			[]any{alSym("ret")},
+		},
+	)
+	ok := alAnd(
+		xaBeA64IrHasExactOpP(csetOrr, []any{alSym("csinc"), 23, 23, 31, "vc"}),
+		func() any {
+			return alAnd(
+				(!(alTruthy(xaBeA64IrHasOpP(csetAndNeg, alSym("csel"))))),
+				func() any {
+					return alAnd(
+						xaBeA64IrHasExactOpP(csetTst, []any{alSym("ccmp-i"), 4, 0, 4, "lt"}),
+						func() any {
+							return alAnd(
+								(!(alTruthy(xaBeA64IrHasOpP(csetSink, alSym("cset"))))),
+								func() any {
+									return alAnd(
+										xaBeA64IrHasExactOpP(csetSink, []any{alSym("bcond"), "cc", 10}),
+										func() any {
+											return alAnd(
+												xaBeA64IrHasExactOpP(cmp1b, []any{alSym("orr-bm"), 16, 0, 59, 0}),
+												func() any {
+													return alAnd(
+														xaBeA64IrHasExactOpP(cmp1b, []any{alSym("cmp-i"), 16, 97}),
+														func() any {
+															return alAnd(
+																(!(alTruthy(xaBeA64IrHasOpP(cmp1bNeg, alSym("orr-bm"))))),
+																func() any {
+																	return alAnd(
+																		xaBeA64IrHasExactOpP(td, []any{alSym("cbnz"), 0, 10}),
+																		func() any {
+																			return alAnd(
+																				(!(alTruthy(xaBeA64IrHasOpP(td, alSym("b"))))),
+																				func() any {
+																					return alAnd(
+																						xaBeA64IrHasExactOpP(epiMix, []any{alSym("lbl"), ".Ltm_xfn_em_0"}),
+																						func() any {
+																							return alAnd(
+																								xaBeA64IrHasExactOpP(epiMix, []any{alSym("b"), ".Ltm_xfn_em_0"}),
+																								func() any {
+																									return alAnd(
+																										xaBeA64IrHasExactOpP(st2Ok, []any{alSym("stp-off"), 17, 16, 0, 0}),
+																										func() any {
+																											return alAnd(
+																												(!(alTruthy(xaBeA64IrHasOpP(st2TcNeg, alSym("stp-off"))))),
+																												func() any {
+																													return alAnd(
+																														xaBeA64IrHasExactOpP(idx11, []any{alSym("add-i"), 16, 0, 11}),
+																														func() any {
+																															return alAnd(
+																																xaBeA64IrHasExactOpP(idx11, []any{alSym("ldr-rd"), 1, 21, 16, 0}),
+																																func() any {
+																																	return alAnd(
+																																		xaBeA64IrHasExactOpP(idx11, []any{alSym("str-rd"), 0, 22, 16, 0}),
+																																		func() any {
+																																			return alAnd(
+																																				(!(alTruthy(xaBeA64IrHasOpP(unscBm, alSym("ubfm"))))),
+																																				func() any {
+																																					return alAnd(
+																																						xaBeA64IrHasExactOpP(unscBm, []any{alSym("and-bm"), 9, 9, 58, 1}),
+																																						func() any {
+																																							return alAnd(
+																																								xaBeA64IrHasExactOpP(unscBm, []any{alSym("cmp-i"), 9, 128}),
+																																								func() any {
+																																									return alAnd(
+																																										xaBeA64IrHasExactOpP(unscB63Neg, []any{alSym("tst-bm"), 9, 1, 0}),
+																																										func() any {
+																																											return alAnd(
+																																												xaBeA64IrHasExactOpP(mul3, []any{alSym("add-r-lsl"), 0, 0, 0, 1}),
+																																												func() any {
+																																													return alAnd(
+																																														alEqual(csId, []any{[]any{alSym("lbl"), "f13"}, []any{alSym("mov-rr"), 0, 2}, []any{alSym("ret")}}),
+																																														func() any {
+																																															return alAnd(
+																																																(!(alTruthy(xaBeA64IrHasOpP(movkNeg, alSym("csel"))))),
+																																																func() any {
+																																																	return alAnd(
+																																																		(!(alTruthy(xaBeA64IrHasOpP(unkNeg, alSym("csel"))))),
+																																																		func() any {
+																																																			return xaBeA64IrHasOpP(msrNeg, alSym("cset"))
+																																																		},
+																																																	)
+																																																},
+																																															)
+																																														},
+																																													)
+																																												},
+																																											)
+																																										},
+																																									)
+																																								},
+																																							)
+																																						},
+																																					)
+																																				},
+																																			)
+																																		},
+																																	)
+																																},
+																															)
+																														},
+																													)
+																												},
+																											)
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+	if alTruthy(ok) {
+		return true
+	} else {
+		panic(alCat("a64 scalar-dens selftest failed: ", formatSexp(
+	[]any{
+		alSym("orr"),
+		csetOrr,
+		alSym("and-neg"),
+		csetAndNeg,
+		alSym("tst"),
+		csetTst,
+		alSym("sink"),
+		csetSink,
+		alSym("c1b"),
+		cmp1b,
+		alSym("c1b-neg"),
+		cmp1bNeg,
+		alSym("td"),
+		td,
+		alSym("epi"),
+		epiMix,
+		alSym("st2"),
+		st2Ok,
+		alSym("st2-neg"),
+		st2TcNeg,
+		alSym("idx11"),
+		idx11,
+		alSym("unsc"),
+		unscBm,
+		alSym("mul3"),
+		mul3,
+		alSym("cs-id"),
+		csId,
 	},
 )))
 	}

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 60 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 61 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -182,7 +182,7 @@ function xaBeA64Cmp0TstSelftest() {
   ]);
   const rGt = xaBeA64Cmp0TstCase(cons([sym("bcond"), "gt", ".Lc0"], exitTail));
   const rCsNe = xaBeA64Cmp0TstCase([[sym("cset"), 0n, "ne"], [sym("ret")]]);
-  const bad = (al_truthy(xaBeA64IrHasOpP(rHi, sym("tst-bm"))) ? sym("hi") : (al_truthy(xaBeA64IrHasOpP(rLs, sym("tst-bm"))) ? sym("ls") : (al_truthy(xaBeA64IrHasOpP(rHs, sym("tst-bm"))) ? sym("hs") : (al_truthy(xaBeA64IrHasOpP(rLo, sym("tst-bm"))) ? sym("lo") : (al_truthy(xaBeA64IrHasOpP(rCset, sym("tst-bm"))) ? sym("cset-hs") : (al_truthy(xaBeA64IrHasOpP(rCsel, sym("tst-bm"))) ? sym("csel-hi") : (al_truthy(xaBeA64IrHasOpP(rTgt, sym("tst-bm"))) ? sym("target-hi") : ((!(al_truthy(xaBeA64IrHasExactOpP(rGt, [sym("tst-bm"), 10n, 0n, 0n])))) ? sym("gt-fold") : ((!(al_truthy(xaBeA64IrHasExactOpP(rCsNe, [sym("tst-bm"), 10n, 0n, 0n])))) ? sym("cset-ne-fold") : null)))))))));
+  const bad = (al_truthy(xaBeA64IrHasOpP(rHi, sym("tst-bm"))) ? sym("hi") : (al_truthy(xaBeA64IrHasOpP(rLs, sym("tst-bm"))) ? sym("ls") : (al_truthy(xaBeA64IrHasOpP(rHs, sym("tst-bm"))) ? sym("hs") : (al_truthy(xaBeA64IrHasOpP(rLo, sym("tst-bm"))) ? sym("lo") : (al_truthy(xaBeA64IrHasOpP(rCset, sym("tst-bm"))) ? sym("cset-hs") : (al_truthy(xaBeA64IrHasOpP(rCsel, sym("tst-bm"))) ? sym("csel-hi") : (al_truthy(xaBeA64IrHasOpP(rTgt, sym("tst-bm"))) ? sym("target-hi") : ((!(al_truthy(xaBeA64IrHasExactOpP(rGt, [sym("tst-bm"), 10n, 0n, 0n])))) ? sym("gt-fold") : ((!(al_equal(rCsNe, [[sym("lbl"), "cmp0_fn"], [sym("and-bm"), 0n, 10n, 0n, 0n], [sym("ret")]]))) ? sym("cset-ne-fold") : null)))))))));
   if ((bad === null)) {
     return true;
   } else {
@@ -1710,6 +1710,7 @@ function xaBeA64Selftest() {
   if ((al_truthy(xaBeA64FarUnconditionalSelftest()) &&
     al_truthy(xaBeA64NeonSelftest()) &&
     al_truthy(xaBeA64W256Selftest()) &&
+    al_truthy(xaBeA64ScalarDensSelftest()) &&
     al_truthy(xaBeA64P4CodegenSelftest()) &&
     al_truthy(xaBeA64R2CodegenSelftest()) &&
     al_truthy(xaBeA64R3CodegenSelftest()) &&
@@ -4587,6 +4588,376 @@ function xaBeA64W256Selftest() {
     (al_truthy(ir) ? xaBeA64IrHasOpP(ir, sym("stp-q-off")) : null),
     sym("fadd"),
     (al_truthy(ir) ? xaBeA64IrHasOpP(ir, sym("v-fadd")) : null)
+  ]
+)));
+  }
+}
+
+/**
+ * Self-test for branchless boolean/select compaction, tail-diamond hoisting, suffix-aware epilogue merging,
+ * dual-imm/x17 store pairing, 1-bit compare merging, narrow-load mask unscaling, and multi-array idx11 sharing.
+ */
+function xaBeA64ScalarDensSelftest() {
+  const csetOrr = xaBeA64PeepPost(
+    [
+      [sym("lbl"), "f1"],
+      [sym("cmp-i"), 0n, 1n],
+      [sym("cset"), 23n, "eq"],
+      [sym("adds-r"), 2n, 0n, 1n],
+      [sym("cset"), 9n, "vs"],
+      [sym("orr-r"), 23n, 23n, 9n],
+      [sym("mov-rr"), 0n, 23n],
+      [sym("ret")]
+    ]
+  );
+  const csetAndNeg = xaBeA64PeepPost(
+    [
+      [sym("lbl"), "f2"],
+      [sym("cmp-i"), 0n, 1n],
+      [sym("cset"), 9n, "eq"],
+      [sym("and-r"), 1n, 1n, 9n],
+      [sym("mov-rr"), 0n, 1n],
+      [sym("ret")]
+    ]
+  );
+  const csetTst = xaBeA64PeepPost(
+    [
+      [sym("lbl"), "f3"],
+      [sym("cmp-i"), 0n, 1n],
+      [sym("cset"), 4n, "eq"],
+      [sym("cmp-i"), 2n, 3n],
+      [sym("cset"), 9n, "lt"],
+      [sym("tst-r"), 4n, 9n],
+      [sym("bcond"), "eq", 10n],
+      [sym("movz"), 0n, 1n, 0n],
+      [sym("ret")],
+      [sym("lbl"), 10n],
+      [sym("movz"), 0n, 2n, 0n],
+      [sym("ret")]
+    ]
+  );
+  const csetSink = xaBeA64PeepPost(
+    [
+      [sym("lbl"), "f4"],
+      [sym("cmp-r"), 2n, 3n],
+      [sym("cset"), 9n, "cc"],
+      [sym("ubfm"), 2n, 2n, 61n, 60n],
+      [sym("cbnz"), 9n, 10n],
+      [sym("bl"), "rt_prim_oob"],
+      [sym("brk"), 0n],
+      [sym("lbl"), 10n],
+      [sym("mov-rr"), 0n, 2n],
+      [sym("ret")]
+    ]
+  );
+  const cmp1b = xaBeA64PeepPost(
+    [
+      [sym("lbl"), "f5"],
+      [sym("cmp-i"), 0n, 65n],
+      [sym("bcond"), "eq", 10n],
+      [sym("cmp-i"), 0n, 97n],
+      [sym("bcond"), "eq", 10n],
+      [sym("movz"), 0n, 0n, 0n],
+      [sym("ret")],
+      [sym("lbl"), 10n],
+      [sym("movz"), 0n, 1n, 0n],
+      [sym("ret")]
+    ]
+  );
+  const cmp1bNeg = xaBeA64PeepPost(
+    [
+      [sym("lbl"), "f6"],
+      [sym("cmp-i"), 0n, 65n],
+      [sym("bcond"), "eq", 10n],
+      [sym("cmp-i"), 0n, 68n],
+      [sym("bcond"), "eq", 10n],
+      [sym("movz"), 0n, 0n, 0n],
+      [sym("ret")],
+      [sym("lbl"), 10n],
+      [sym("movz"), 0n, 1n, 0n],
+      [sym("ret")]
+    ]
+  );
+  const td = xaBeA64PeepPost(
+    [
+      [sym("lbl"), "f7"],
+      [sym("cbz"), 0n, 10n],
+      [sym("mov-rr"), 1n, 2n],
+      [sym("b"), 11n],
+      [sym("lbl"), 10n],
+      [sym("neg-r"), 2n, 2n],
+      [sym("mov-rr"), 1n, 2n],
+      [sym("lbl"), 11n],
+      [sym("mov-rr"), 0n, 1n],
+      [sym("ret")]
+    ]
+  );
+  const epiMix = xaBeA64PeepPairLdst(
+    [
+      [sym("lbl"), "xfn_em"],
+      [sym("cbz"), 0n, 10n],
+      [sym("str-x"), 31n, 28n, 224n],
+      [sym("mov-rr"), 31n, 29n],
+      [sym("ldp-post"), 29n, 30n, 31n, 2n],
+      [sym("ret")],
+      [sym("lbl"), 10n],
+      [sym("movz"), 0n, 7n, 0n],
+      [sym("mov-rr"), 31n, 29n],
+      [sym("ldp-post"), 29n, 30n, 31n, 2n],
+      [sym("ret")]
+    ],
+    null
+  );
+  const st2Ok = xaBeA64PeepPairLdst(
+    [
+      [sym("lbl"), "f8"],
+      [sym("movz"), 16n, 1n, 0n],
+      [sym("stur-x"), 16n, 0n, 0n],
+      [sym("movz"), 16n, 2n, 0n],
+      [sym("stur-x"), 16n, 0n, 8n],
+      [sym("movz"), 17n, 0n, 0n],
+      [sym("ret")]
+    ],
+    null
+  );
+  const st2TcNeg = xaBeA64PeepPairLdst(
+    [
+      [sym("lbl"), "f9"],
+      [sym("movz"), 16n, 1n, 0n],
+      [sym("str-x"), 16n, 28n, 216n],
+      [sym("movz"), 16n, 2n, 0n],
+      [sym("str-x"), 16n, 28n, 224n],
+      [sym("movz"), 17n, 0n, 0n],
+      [sym("ret")]
+    ],
+    null
+  );
+  const idx11 = xaBeA64PeepPost(
+    [
+      [sym("lbl"), "f10"],
+      [sym("add-i"), 16n, 20n, 11n],
+      [sym("ldr-rd"), 0n, 16n, 0n, 0n],
+      [sym("add-i"), 16n, 21n, 11n],
+      [sym("ldr-rd"), 1n, 16n, 0n, 0n],
+      [sym("fadd-d"), 0n, 0n, 1n],
+      [sym("add-i"), 16n, 22n, 11n],
+      [sym("str-rd"), 0n, 16n, 0n, 0n],
+      [sym("movz"), 16n, 0n, 0n],
+      [sym("ret")]
+    ]
+  );
+  const unscBm = xaBeA64PeepPost(
+    [
+      [sym("lbl"), "f11"],
+      [sym("ldr-rb"), 9n, 2n, 3n, 0n],
+      [sym("ubfm"), 9n, 9n, 61n, 60n],
+      [sym("and-bm"), 9n, 9n, 55n, 1n],
+      [sym("cmp-i"), 9n, 1024n],
+      [sym("bcond"), "ne", 10n],
+      [sym("movz"), 0n, 1n, 0n],
+      [sym("ret")],
+      [sym("lbl"), 10n],
+      [sym("movz"), 0n, 0n, 0n],
+      [sym("ret")]
+    ]
+  );
+  const unscB63Neg = xaBeA64PeepPost(
+    [
+      [sym("lbl"), "f11b"],
+      [sym("ldrsw-x"), 9n, 2n, 0n],
+      [sym("ubfm"), 9n, 9n, 61n, 60n],
+      [sym("tst-bm"), 9n, 1n, 0n],
+      [sym("bcond"), "mi", 10n],
+      [sym("movz"), 0n, 1n, 0n],
+      [sym("ret")],
+      [sym("lbl"), 10n],
+      [sym("movz"), 0n, 0n, 0n],
+      [sym("ret")]
+    ]
+  );
+  const mul3 = xaBeA64PeepPost(
+    [
+      [sym("lbl"), "f12"],
+      [sym("ubfm"), 9n, 0n, 62n, 61n],
+      [sym("sub-r"), 9n, 9n, 0n],
+      [sym("mov-rr"), 0n, 9n],
+      [sym("movz"), 9n, 0n, 0n],
+      [sym("ret")]
+    ]
+  );
+  const csId = xaBeA64PeepPost([[sym("lbl"), "f13"], [sym("csel"), 0n, 2n, 2n, "eq"], [sym("orr-r"), 0n, 0n, 0n], [sym("ret")]]);
+  const movkNeg = xaBeA64PeepPost(
+    [
+      [sym("lbl"), "f14"],
+      [sym("movz"), 13n, 1n, 0n],
+      [sym("movk"), 13n, 1n, 1n],
+      [sym("cmp-i"), 1n, 2n],
+      [sym("cset"), 14n, "lt"],
+      [sym("and-r"), 9n, 13n, 14n],
+      [sym("mov-rr"), 0n, 9n],
+      [sym("ret")]
+    ]
+  );
+  const unkNeg = xaBeA64PeepPost(
+    [
+      [sym("lbl"), "f15"],
+      [sym("movz"), 13n, 1n, 0n],
+      [sym("crc32cx"), 13n, 13n, 1n],
+      [sym("cmp-i"), 1n, 2n],
+      [sym("cset"), 14n, "lt"],
+      [sym("and-r"), 9n, 13n, 14n],
+      [sym("mov-rr"), 0n, 9n],
+      [sym("ret")]
+    ]
+  );
+  const msrNeg = xaBeA64PeepPost(
+    [
+      [sym("lbl"), "f16"],
+      [sym("cmp-r"), 2n, 3n],
+      [sym("cset"), 9n, "cc"],
+      [sym("msr-sysreg"), 2n, 0n],
+      [sym("cbnz"), 9n, 10n],
+      [sym("bl"), "rt_prim_oob"],
+      [sym("brk"), 0n],
+      [sym("lbl"), 10n],
+      [sym("mov-rr"), 0n, 2n],
+      [sym("ret")]
+    ]
+  );
+  const ok = (
+    al_truthy(xaBeA64IrHasExactOpP(csetOrr, [sym("csinc"), 23n, 23n, 31n, "vc"]))
+      ? (
+        (!(al_truthy(xaBeA64IrHasOpP(csetAndNeg, sym("csel")))))
+          ? (
+            al_truthy(xaBeA64IrHasExactOpP(csetTst, [sym("ccmp-i"), 4n, 0n, 4n, "lt"]))
+              ? (
+                (!(al_truthy(xaBeA64IrHasOpP(csetSink, sym("cset")))))
+                  ? (
+                    al_truthy(xaBeA64IrHasExactOpP(csetSink, [sym("bcond"), "cc", 10n]))
+                      ? (
+                        al_truthy(xaBeA64IrHasExactOpP(cmp1b, [sym("orr-bm"), 16n, 0n, 59n, 0n]))
+                          ? (
+                            al_truthy(xaBeA64IrHasExactOpP(cmp1b, [sym("cmp-i"), 16n, 97n]))
+                              ? (
+                                (!(al_truthy(xaBeA64IrHasOpP(cmp1bNeg, sym("orr-bm")))))
+                                  ? (
+                                    al_truthy(xaBeA64IrHasExactOpP(td, [sym("cbnz"), 0n, 10n]))
+                                      ? (
+                                        (!(al_truthy(xaBeA64IrHasOpP(td, sym("b")))))
+                                          ? (
+                                            al_truthy(xaBeA64IrHasExactOpP(epiMix, [sym("lbl"), ".Ltm_xfn_em_0"]))
+                                              ? (
+                                                al_truthy(xaBeA64IrHasExactOpP(epiMix, [sym("b"), ".Ltm_xfn_em_0"]))
+                                                  ? (
+                                                    al_truthy(xaBeA64IrHasExactOpP(st2Ok, [sym("stp-off"), 17n, 16n, 0n, 0n]))
+                                                      ? (
+                                                        (!(al_truthy(xaBeA64IrHasOpP(st2TcNeg, sym("stp-off")))))
+                                                          ? (
+                                                            al_truthy(xaBeA64IrHasExactOpP(idx11, [sym("add-i"), 16n, 0n, 11n]))
+                                                              ? (
+                                                                al_truthy(xaBeA64IrHasExactOpP(idx11, [sym("ldr-rd"), 1n, 21n, 16n, 0n]))
+                                                                  ? (
+                                                                    al_truthy(xaBeA64IrHasExactOpP(idx11, [sym("str-rd"), 0n, 22n, 16n, 0n]))
+                                                                      ? (
+                                                                        (!(al_truthy(xaBeA64IrHasOpP(unscBm, sym("ubfm")))))
+                                                                          ? (
+                                                                            al_truthy(xaBeA64IrHasExactOpP(unscBm, [sym("and-bm"), 9n, 9n, 58n, 1n]))
+                                                                              ? (
+                                                                                al_truthy(xaBeA64IrHasExactOpP(unscBm, [sym("cmp-i"), 9n, 128n]))
+                                                                                  ? (
+                                                                                    al_truthy(xaBeA64IrHasExactOpP(unscB63Neg, [sym("tst-bm"), 9n, 1n, 0n]))
+                                                                                      ? (
+                                                                                        al_truthy(xaBeA64IrHasExactOpP(mul3, [sym("add-r-lsl"), 0n, 0n, 0n, 1n]))
+                                                                                          ? (
+                                                                                            al_equal(csId, [[sym("lbl"), "f13"], [sym("mov-rr"), 0n, 2n], [sym("ret")]])
+                                                                                              ? (
+                                                                                                (!(al_truthy(xaBeA64IrHasOpP(movkNeg, sym("csel")))))
+                                                                                                  ? (
+                                                                                                    (!(al_truthy(xaBeA64IrHasOpP(unkNeg, sym("csel")))))
+                                                                                                      ? xaBeA64IrHasOpP(msrNeg, sym("cset"))
+                                                                                                      : null
+                                                                                                  )
+                                                                                                  : null
+                                                                                              )
+                                                                                              : null
+                                                                                          )
+                                                                                          : null
+                                                                                      )
+                                                                                      : null
+                                                                                  )
+                                                                                  : null
+                                                                              )
+                                                                              : null
+                                                                          )
+                                                                          : null
+                                                                      )
+                                                                      : null
+                                                                  )
+                                                                  : null
+                                                              )
+                                                              : null
+                                                          )
+                                                          : null
+                                                      )
+                                                      : null
+                                                  )
+                                                  : null
+                                              )
+                                              : null
+                                          )
+                                          : null
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+  if (al_truthy(ok)) {
+    return true;
+  } else {
+    throw new Error(("a64 scalar-dens selftest failed: " + formatSexp(
+  [
+    sym("orr"),
+    csetOrr,
+    sym("and-neg"),
+    csetAndNeg,
+    sym("tst"),
+    csetTst,
+    sym("sink"),
+    csetSink,
+    sym("c1b"),
+    cmp1b,
+    sym("c1b-neg"),
+    cmp1bNeg,
+    sym("td"),
+    td,
+    sym("epi"),
+    epiMix,
+    sym("st2"),
+    st2Ok,
+    sym("st2-neg"),
+    st2TcNeg,
+    sym("idx11"),
+    idx11,
+    sym("unsc"),
+    unscBm,
+    sym("mul3"),
+    mul3,
+    sym("cs-id"),
+    csId
   ]
 )));
   }

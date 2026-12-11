@@ -1068,9 +1068,12 @@ private fun xavA64CspRtNogcNames(): List<Any?> {
         "rt_b_recv_stash_put",
         "rt_b_shm_ring_close",
         "rt_w1d_vec_writable",
+        "rt_w1d_hash_seed",
         "rt_map_get_str_range",
         "rt_b_map_get_sym_raw",
         "rt_b_map_has_sym_raw",
+        "rt_b_map_get_id_sub",
+        "rt_b_map_get_str_sub",
         "rt_b_bytes_find_byte",
         "rt_b_recv_stash_take",
         "rt_b_shm_ring_attach",
@@ -1088,6 +1091,14 @@ private fun xavA64CspRtNogcNames(): List<Any?> {
         "rt_b_i64_bit_raw",
         "rt_w1d_strbuf_writable",
         "rt_aead_hw_probe",
+        "rt_w1d_val_to_low_u64",
+        "rt_b_u64_add_carry",
+        "rt_b_u64_sub_borrow",
+        "rt_b_u64_eq",
+        "rt_b_u64_lt",
+        "rt_b_u64_le",
+        "rt_b_u64_gt",
+        "rt_b_u64_ge",
         "rt_aead_aes128_ecb_hw",
         "rt_aead_aes128_gcm_hw",
         "rt_aead_aes256_gcm_hw",
@@ -1157,6 +1168,7 @@ private fun xavA64CspRtNhrExclP(c: String): Boolean {
                 "rt_fatal_str",
                 "rt_w1d_in_nursery",
                 "rt_w1d_vec_writable",
+                "rt_w1d_hash_seed",
                 "rt_w1d_strbuf_writable",
                 "rt_b_fx_add",
                 "rt_b_fx_sub",
@@ -2915,16 +2927,37 @@ private fun xavA64CspStepRaw(st: List<Any?>, ins: List<Any?>, j: Long, cx: List<
         "orr-r-lsl", "add-r-lsl", "sub-r-lsl", "eor-r-lsl", "and-r-lsl" -> {
             val a = xavA64CspGtok(st, xavI2(ins), null)
             val b = xavA64CspGtok(st, xavI3(ins), null)
+            val sh = xavI4(ins)
             if (!xavA64CspFrameTokP(a) &&
                 !xavA64CspFrameTokP(b) &&
                 !(xavA64CspTcTokP(a) != null) &&
                 !(xavA64CspTcTokP(b) != null) &&
                 !(xavA64CspPtrSrcP(a, cx[2], cx[6]) != null) &&
                 !(xavA64CspPtrSrcP(b, cx[2], cx[6]) != null) &&
-                (op == "and-r-lsl" || xavA64CspTag0P(a, cx[6]) != null) &&
-                fixnump(xavI4(ins)) != null &&
-                xavI4(ins) >= 3L) {
-                return xavA64CspGset(st, d, "tag0")
+                fixnump(sh) != null &&
+                sh >= 0L &&
+                sh < 64L) {
+                when {
+                    ((op == "add-r-lsl" || op == "sub-r-lsl") &&
+                        pairp(a) &&
+                        a.first == "k" &&
+                        pairp(b) &&
+                        b.first == "k" &&
+                        sh < 60L) -> {
+                        return xavA64CspGset(
+                            st,
+                            d,
+                            Pair("k", if (op == "add-r-lsl") a.second + (b.second shl sh) else a.second - (b.second shl sh))
+                        )
+                    }
+                    ((sh >= 3L || xavA64CspTag0P(b, cx[6]) != null) &&
+                        (op == "and-r-lsl" || xavA64CspTag0P(a, cx[6]) != null)) -> {
+                        return xavA64CspGset(st, d, "tag0")
+                    }
+                    else -> {
+                        return xavA64CspStepMem(st, ins, j, cx)
+                    }
+                }
             } else {
                 return xavA64CspStepMem(st, ins, j, cx)
             }

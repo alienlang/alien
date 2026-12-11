@@ -1644,7 +1644,24 @@
     ((equal opstr "l.ult") "cc") ((equal opstr "l.ule") "ls")
     ((equal opstr "l.ugt") "hi") (t "cs")))
 
-;; Emit branchless conditional select (`cset`, `csinc`, `csinv`, or `csel`) into GPR `dg` after NZCV flags are set.
+;; Emit 2-insn `movz/movn` + `csinc`/`csneg`/`csinv` for related 1-insn constant select arms (`c` vs `c+1`, `-c`, `~c`), or nil.
+(def- xa-be-a64-try-select-imm-pair (dg cc t-imm f-imm st)
+  (if (or (null t-imm) (null f-imm) (fx>= dg 29) (fx>= (xa-be-a64-cc-code cc) 14))
+    nil
+    (let ((t-ok (and (>= t-imm -65536) (<= t-imm 65535)))
+          (f-ok (and (>= f-imm -65536) (<= f-imm 65535))))
+      (cond
+        ((and t-ok (equal f-imm (+ t-imm 1)))
+         (->> st (xa-be-a64-emit-imm64 dg t-imm) (xa-be-a64-emit (list 'csinc dg dg dg cc))))
+        ((and f-ok (equal t-imm (+ f-imm 1)))
+         (->> st (xa-be-a64-emit-imm64 dg f-imm) (xa-be-a64-emit (list 'csinc dg dg dg (xa-be-a64-invert-cc cc)))))
+        ((and t-ok (equal f-imm (- 0 t-imm)))
+         (->> st (xa-be-a64-emit-imm64 dg t-imm) (xa-be-a64-emit (list 'csneg dg dg dg cc))))
+        ((and t-ok (equal f-imm (- -1 t-imm)))
+         (->> st (xa-be-a64-emit-imm64 dg t-imm) (xa-be-a64-emit (list 'csinv dg dg dg cc))))
+        (t nil)))))
+
+;; Emit branchless conditional select (`cset`, `csinc`, `csinv`, `csneg`, or `csel`) into GPR `dg` after NZCV flags are set.
 (def xa-be-a64-emit-select-csel (dg cc kt kf op-t op-f loc-map vmap fr data-map st)
   (let* ((t-imm (if (and (eq (xa-air-v-op-tag op-t) 'imm-i)
                          (numberp (xa-air-v-op-arg1 op-t))
@@ -1657,6 +1674,8 @@
                   (xa-air-v-op-arg1 op-f)
                   nil)))
     (cond
+      ((equal op-t op-f)
+       (xa-be-a64-load-op-gpr op-t dg loc-map vmap fr nil data-map st))
       ((and (equal t-imm 1) (equal f-imm 0))
        (xa-be-a64-emit (list 'cset dg cc) st))
       ((and (equal t-imm 0) (equal f-imm 1))
@@ -1674,28 +1693,40 @@
       ((and (equal f-imm -1) (eq (car kt) 'gpr))
        (xa-be-a64-emit (list 'csinv dg (cdr kt) 31 cc) st))
       (t
-       (let* ((rt (cond ((eq (car kt) 'gpr) (cdr kt)) ((eq (car kt) 'zero) 31) (t 16)))
-              (rf (cond ((eq (car kf) 'gpr) (cdr kf)) ((eq (car kf) 'zero) 31) (t 17)))
-              (st2 (if (eq (car kf) 'mem)
-                     (let ((s-f (xa-be-a64-load-op-gpr op-f 17 loc-map vmap fr nil data-map st)))
-                       (if (fx= rt 16) (xa-be-a64-load-op-gpr op-t 16 loc-map vmap fr nil data-map s-f) s-f))
-                     (let ((s-t (if (fx= rt 16) (xa-be-a64-load-op-gpr op-t 16 loc-map vmap fr nil data-map st) st)))
-                       (if (fx= rf 17) (xa-be-a64-load-op-gpr op-f 17 loc-map vmap fr nil data-map s-t) s-t)))))
-         (xa-be-a64-emit (list 'csel dg rt rf cc) st2))))))
+       (let ((ip (xa-be-a64-try-select-imm-pair dg cc t-imm f-imm st)))
+         (if (not (null ip))
+           ip
+           (let* ((rt (cond ((eq (car kt) 'gpr) (cdr kt)) ((eq (car kt) 'zero) 31) (t 16)))
+                  (rf (cond ((eq (car kf) 'gpr) (cdr kf)) ((eq (car kf) 'zero) 31) (t 17)))
+                  (st2 (if (eq (car kf) 'mem)
+                         (let ((s-f (xa-be-a64-load-op-gpr op-f 17 loc-map vmap fr nil data-map st)))
+                           (if (fx= rt 16) (xa-be-a64-load-op-gpr op-t 16 loc-map vmap fr nil data-map s-f) s-f))
+                         (let ((s-t (if (fx= rt 16) (xa-be-a64-load-op-gpr op-t 16 loc-map vmap fr nil data-map st) st)))
+                           (if (fx= rf 17) (xa-be-a64-load-op-gpr op-f 17 loc-map vmap fr nil data-map s-t) s-t)))))
+             (if (fx= rt rf)
+               (cond
+                 ((fx= rt 31) (xa-be-a64-emit (list 'movz dg 0 0) st2))
+                 ((fx= dg rt) st2)
+                 (t (xa-be-a64-emit (list 'mov-rr dg rt) st2)))
+               (xa-be-a64-emit (list 'csel dg rt rf cc) st2)))))))))
 
 ;; Emit branchless `fcsel-d` selecting between two f64 operands into FPR `dx` after NZCV flags are set (flag-preserving loads).
 (def xa-be-a64-emit-select-fcsel (dx cc op-t op-f loc-map vmap fr data-map st)
-  (let* ((tx (if (eq (xa-air-v-op-tag op-t) 'var)
-               (xa-be-a64-op-fpr-id (xa-be-a64-vreg-loc (xa-air-v-op-arg1 op-t) loc-map vmap fr))
-               -1))
-         (fx (if (eq (xa-air-v-op-tag op-f) 'var)
-               (xa-be-a64-op-fpr-id (xa-be-a64-vreg-loc (xa-air-v-op-arg1 op-f) loc-map vmap fr))
-               -1))
-         (rt (if (fx>= tx 0) tx 30))
-         (rf (if (fx>= fx 0) fx 31))
-         (st1 (if (fx>= tx 0) st (xa-be-a64-load-op-fpr op-t 30 loc-map vmap fr data-map st)))
-         (st2 (if (fx>= fx 0) st1 (xa-be-a64-load-op-fpr op-f 31 loc-map vmap fr data-map st1))))
-    (xa-be-a64-emit (list 'fcsel-d dx rt rf cc) st2)))
+  (if (equal op-t op-f)
+    (xa-be-a64-load-op-fpr op-t dx loc-map vmap fr data-map st)
+    (let* ((tx (if (eq (xa-air-v-op-tag op-t) 'var)
+                 (xa-be-a64-op-fpr-id (xa-be-a64-vreg-loc (xa-air-v-op-arg1 op-t) loc-map vmap fr))
+                 -1))
+           (fx (if (eq (xa-air-v-op-tag op-f) 'var)
+                 (xa-be-a64-op-fpr-id (xa-be-a64-vreg-loc (xa-air-v-op-arg1 op-f) loc-map vmap fr))
+                 -1))
+           (rt (if (fx>= tx 0) tx 30))
+           (rf (if (fx>= fx 0) fx 31))
+           (st1 (if (fx>= tx 0) st (xa-be-a64-load-op-fpr op-t 30 loc-map vmap fr data-map st)))
+           (st2 (if (fx>= fx 0) st1 (xa-be-a64-load-op-fpr op-f 31 loc-map vmap fr data-map st1))))
+      (if (fx= rt rf)
+        (if (fx= dx rt) st2 (xa-be-a64-emit (list 'fmov-dd dx rt) st2))
+        (xa-be-a64-emit (list 'fcsel-d dx rt rf cc) st2)))))
 
 ;; Main per-instruction lowering dispatcher
 ;; Classify a `l.select` arm (`gpr`, `zero` for XZR, `dmem`, `mem`, or `imm`) to choose branchless `csel` vs branch.
@@ -1966,6 +1997,8 @@
                (kt (if (fx>= dg 0) (xa-be-a64-sel-arm-kind op-t loc-map vmap fr) nil))
                (kf (if (fx>= dg 0) (xa-be-a64-sel-arm-kind op-f loc-map vmap fr) nil)))
           (cond
+            ((equal op-t op-f)
+             (xa-be-a64-move-op-to-xloc d0-xloc op-t loc-map vmap fr nil data-map st))
             ((and (fx>= dg 0)
                   (not (xa-air-v-float-type-p d0-ty))
                   (not (and (eq (car kt) 'mem) (eq (car kf) 'mem))))

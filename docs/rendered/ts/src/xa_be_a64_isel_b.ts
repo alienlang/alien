@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 98 fns, 0 structs | 2 effectful]
+// [Alien pure view (ts) | 99 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -8,16 +8,14 @@ const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // o
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -39,7 +37,8 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
@@ -2490,7 +2489,37 @@ export function xaBeA64CmpOpCc(opstr: unknown): unknown {
   }
 }
 
-/** Emit branchless conditional select (`cset`, `csinc`, `csinv`, or `csel`) into GPR `dg` after NZCV flags are set. */
+/** Emit 2-insn `movz/movn` + `csinc`/`csneg`/`csinv` for related 1-insn constant select arms (`c` vs `c+1`, `-c`, `~c`), or nil. */
+// local
+function xaBeA64TrySelectImmPair(dg: unknown, cc: unknown, tImm: unknown, fImm: unknown, st: unknown): unknown {
+  if (((tImm === null) || (fImm === null) || (dg >= 29n) || (xaBeA64CcCode(cc) >= 14n))) {
+    return null;
+  } else {
+    const tOk = (al_bool((tImm >= -65536n)) && al_bool((tImm <= 65535n)));
+    const fOk = (al_bool((fImm >= -65536n)) && al_bool((fImm <= 65535n)));
+    if ((al_truthy(tOk) && al_equal(fImm, (tImm + 1n)))) {
+      const __th_1 = st;
+      const __th_2 = xaBeA64EmitImm64(dg, tImm, __th_1);
+      return xaBeA64Emit([sym("csinc"), dg, dg, dg, cc], __th_2);
+    } else if ((al_truthy(fOk) && al_equal(tImm, (fImm + 1n)))) {
+      const __th_1 = st;
+      const __th_2 = xaBeA64EmitImm64(dg, fImm, __th_1);
+      return xaBeA64Emit([sym("csinc"), dg, dg, dg, xaBeA64InvertCc(cc)], __th_2);
+    } else if ((al_truthy(tOk) && al_equal(fImm, (0n - tImm)))) {
+      const __th_1 = st;
+      const __th_2 = xaBeA64EmitImm64(dg, tImm, __th_1);
+      return xaBeA64Emit([sym("csneg"), dg, dg, dg, cc], __th_2);
+    } else if ((al_truthy(tOk) && al_equal(fImm, (-1n - tImm)))) {
+      const __th_1 = st;
+      const __th_2 = xaBeA64EmitImm64(dg, tImm, __th_1);
+      return xaBeA64Emit([sym("csinv"), dg, dg, dg, cc], __th_2);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Emit branchless conditional select (`cset`, `csinc`, `csinv`, `csneg`, or `csel`) into GPR `dg` after NZCV flags are set. */
 export function xaBeA64EmitSelectCsel(dg: unknown, cc: unknown, kt: unknown, kf: unknown, opT: unknown, opF: unknown, locMap: unknown, vmap: unknown, fr: unknown, dataMap: unknown, st: unknown): unknown {
   const tImm = (
     (al_eq(xaAirVOpTag(opT), sym("imm-i")) &&
@@ -2506,7 +2535,9 @@ export function xaBeA64EmitSelectCsel(dg: unknown, cc: unknown, kt: unknown, kf:
       ? xaAirVOpArg1(opF)
       : null
   );
-  if ((al_equal(tImm, 1n) && al_equal(fImm, 0n))) {
+  if (al_equal(opT, opF)) {
+    return xaBeA64LoadOpGpr(opT, dg, locMap, vmap, fr, null, dataMap, st);
+  } else if ((al_equal(tImm, 1n) && al_equal(fImm, 0n))) {
     return xaBeA64Emit([sym("cset"), dg, cc], st);
   } else if ((al_equal(tImm, 0n) && al_equal(fImm, 1n))) {
     return xaBeA64Emit([sym("cset"), dg, xaBeA64InvertCc(cc)], st);
@@ -2523,48 +2554,75 @@ export function xaBeA64EmitSelectCsel(dg: unknown, cc: unknown, kt: unknown, kf:
   } else if ((al_equal(fImm, -1n) && al_eq(head(kt), sym("gpr")))) {
     return xaBeA64Emit([sym("csinv"), dg, tail(kt), 31n, cc], st);
   } else {
-    const rt = (al_eq(head(kt), sym("gpr")) ? tail(kt) : (al_eq(head(kt), sym("zero")) ? 31n : 16n));
-    const rf = (al_eq(head(kf), sym("gpr")) ? tail(kf) : (al_eq(head(kf), sym("zero")) ? 31n : 17n));
-    const st2 = (
-      al_eq(head(kf), sym("mem"))
-        ? (() => {
-          const sF = xaBeA64LoadOpGpr(opF, 17n, locMap, vmap, fr, null, dataMap, st);
-          if ((rt === 16n)) {
-            return xaBeA64LoadOpGpr(opT, 16n, locMap, vmap, fr, null, dataMap, sF);
-          } else {
-            return sF;
-          }
-        })()
-        : (() => {
-          const sT = ((rt === 16n) ? xaBeA64LoadOpGpr(opT, 16n, locMap, vmap, fr, null, dataMap, st) : st);
-          if ((rf === 17n)) {
-            return xaBeA64LoadOpGpr(opF, 17n, locMap, vmap, fr, null, dataMap, sT);
-          } else {
-            return sT;
-          }
-        })()
-    );
-    return xaBeA64Emit([sym("csel"), dg, rt, rf, cc], st2);
+    const ip = xaBeA64TrySelectImmPair(dg, cc, tImm, fImm, st);
+    if ((!(ip === null))) {
+      return ip;
+    } else {
+      const rt = (al_eq(head(kt), sym("gpr")) ? tail(kt) : (al_eq(head(kt), sym("zero")) ? 31n : 16n));
+      const rf = (al_eq(head(kf), sym("gpr")) ? tail(kf) : (al_eq(head(kf), sym("zero")) ? 31n : 17n));
+      const st2 = (
+        al_eq(head(kf), sym("mem"))
+          ? (() => {
+            const sF = xaBeA64LoadOpGpr(opF, 17n, locMap, vmap, fr, null, dataMap, st);
+            if ((rt === 16n)) {
+              return xaBeA64LoadOpGpr(opT, 16n, locMap, vmap, fr, null, dataMap, sF);
+            } else {
+              return sF;
+            }
+          })()
+          : (() => {
+            const sT = ((rt === 16n) ? xaBeA64LoadOpGpr(opT, 16n, locMap, vmap, fr, null, dataMap, st) : st);
+            if ((rf === 17n)) {
+              return xaBeA64LoadOpGpr(opF, 17n, locMap, vmap, fr, null, dataMap, sT);
+            } else {
+              return sT;
+            }
+          })()
+      );
+      if ((rt === rf)) {
+        if ((rt === 31n)) {
+          return xaBeA64Emit([sym("movz"), dg, 0n, 0n], st2);
+        } else if ((dg === rt)) {
+          return st2;
+        } else {
+          return xaBeA64Emit([sym("mov-rr"), dg, rt], st2);
+        }
+      } else {
+        return xaBeA64Emit([sym("csel"), dg, rt, rf, cc], st2);
+      }
+    }
   }
 }
 
 /** Emit branchless `fcsel-d` selecting between two f64 operands into FPR `dx` after NZCV flags are set (flag-preserving loads). */
 export function xaBeA64EmitSelectFcsel(dx: unknown, cc: unknown, opT: unknown, opF: unknown, locMap: unknown, vmap: unknown, fr: unknown, dataMap: unknown, st: unknown): unknown {
-  const tx = (
-    al_eq(xaAirVOpTag(opT), sym("var"))
-      ? xaBeA64OpFprId(xaBeA64VregLoc(xaAirVOpArg1(opT), locMap, vmap, fr))
-      : -1n
-  );
-  const fx_2 = (
-    al_eq(xaAirVOpTag(opF), sym("var"))
-      ? xaBeA64OpFprId(xaBeA64VregLoc(xaAirVOpArg1(opF), locMap, vmap, fr))
-      : -1n
-  );
-  const rt = ((tx >= 0n) ? tx : 30n);
-  const rf = ((fx_2 >= 0n) ? fx_2 : 31n);
-  const st1 = ((tx >= 0n) ? st : xaBeA64LoadOpFpr(opT, 30n, locMap, vmap, fr, dataMap, st));
-  const st2 = ((fx_2 >= 0n) ? st1 : xaBeA64LoadOpFpr(opF, 31n, locMap, vmap, fr, dataMap, st1));
-  return xaBeA64Emit([sym("fcsel-d"), dx, rt, rf, cc], st2);
+  if (al_equal(opT, opF)) {
+    return xaBeA64LoadOpFpr(opT, dx, locMap, vmap, fr, dataMap, st);
+  } else {
+    const tx = (
+      al_eq(xaAirVOpTag(opT), sym("var"))
+        ? xaBeA64OpFprId(xaBeA64VregLoc(xaAirVOpArg1(opT), locMap, vmap, fr))
+        : -1n
+    );
+    const fx_2 = (
+      al_eq(xaAirVOpTag(opF), sym("var"))
+        ? xaBeA64OpFprId(xaBeA64VregLoc(xaAirVOpArg1(opF), locMap, vmap, fr))
+        : -1n
+    );
+    const rt = ((tx >= 0n) ? tx : 30n);
+    const rf = ((fx_2 >= 0n) ? fx_2 : 31n);
+    const st1 = ((tx >= 0n) ? st : xaBeA64LoadOpFpr(opT, 30n, locMap, vmap, fr, dataMap, st));
+    const st2 = ((fx_2 >= 0n) ? st1 : xaBeA64LoadOpFpr(opF, 31n, locMap, vmap, fr, dataMap, st1));
+    if ((rt === rf)) {
+      if ((dx === rt)) {
+        return st2;
+      } else {
+        return xaBeA64Emit([sym("fmov-dd"), dx, rt], st2);
+      }
+    } else {
+      return xaBeA64Emit([sym("fcsel-d"), dx, rt, rf, cc], st2);
+    }
+  }
 }
 
 /**
@@ -3001,7 +3059,9 @@ function xaBeA64LowerInstOpLow(ins: unknown, ipos: unknown, ctx: unknown, st: un
         const dx = xaBeA64OpFprId(d0Xloc);
         const kt = ((dg >= 0n) ? xaBeA64SelArmKind(opT, locMap, vmap, fr) : null);
         const kf = ((dg >= 0n) ? xaBeA64SelArmKind(opF, locMap, vmap, fr) : null);
-        if (((dg >= 0n) &&
+        if (al_equal(opT, opF)) {
+          return xaBeA64MoveOpToXloc(d0Xloc, opT, locMap, vmap, fr, null, dataMap, st);
+        } else if (((dg >= 0n) &&
           (!al_truthy(xaAirVFloatTypeP(d0Ty))) &&
           (!(al_eq(head(kt), sym("mem")) && al_eq(head(kf), sym("mem")))))) {
           const cg = (
