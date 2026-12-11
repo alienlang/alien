@@ -980,3 +980,422 @@ export function createWasmNetHost(wasmExports, options = {}) {
     stats,
   };
 }
+
+// ---------------------------------------------------------------------------
+// Wave anet-v3-4 Host-Bound V2 TabFetchTicket Browser Bridge (v3 Section 6.1)
+// ---------------------------------------------------------------------------
+
+const V2_SAFE_METHODS = new Set(["GET", "HEAD", "POST"]);
+const V2_CT_ESSENCES = new Set([
+  "application/x-www-form-urlencoded",
+  "multipart/form-data",
+  "text/plain",
+]);
+const V2_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const V2_UNSAFE_HDR_RE = /[\x00-\x1f\x7f"():<>?@[\\\]\{\}]/;
+const V2_LANG_HDR_RE = /^[0-9A-Za-z *,\-.;=]*$/;
+const V2_HDR_SINGLE_MAX = 128;
+const V2_HDR_AGG_MAX = 1024;
+const V2_MAX_RESP_BYTES_DEFAULT = 2 * 1024 * 1024;
+const V2_RESTRICTED_HDRS = new Set([
+  "origin",
+  "cookie",
+  "cookie2",
+  "authorization",
+  "proxy-authorization",
+  "host",
+  "connection",
+  "keep-alive",
+  "transfer-encoding",
+  "te",
+  "upgrade",
+  "referer",
+  "set-cookie",
+]);
+
+/**
+ * Unconditionally reject restricted headers (Origin, Cookie, Authorization, Proxy-*, Sec-*, etc.)
+ * and non-{GET,HEAD,POST} methods even on same-host requests (v3 Section 6.1).
+ */
+export function checkV2RestrictedHeaders(method, headers = []) {
+  if (typeof method !== "string" || !V2_SAFE_METHODS.has(method)) {
+    return { ok: false, code: "ERR_ARG", reason: "method_not_allowed" };
+  }
+  const entries = Array.isArray(headers)
+    ? headers
+    : headers && typeof headers.entries === "function"
+      ? Array.from(headers.entries())
+      : Object.entries(headers || {});
+  for (const [rawName] of entries) {
+    const name = String(rawName).trim().toLowerCase();
+    if (!name || V2_RESTRICTED_HDRS.has(name) || name.startsWith("proxy-") || name.startsWith("sec-")) {
+      return { ok: false, code: "ERR_RIGHTS", reason: "restricted_header" };
+    }
+  }
+  return { ok: true };
+}
+
+/**
+ * Bounded BYOB/chunk response body reader enforcing maxRespBytes on raw bytes without UTF-8 decode.
+ * Cancels the underlying stream and fails closed on overflow or abort.
+ */
+async function readV2BodyBounded(response, maxRespBytes, rec, controller) {
+  if (!response || response.body === null || response.body === undefined) {
+    return { ok: true, bytes: new Uint8Array(0) };
+  }
+  let reader;
+  let useByob = false;
+  try {
+    reader = response.body.getReader({ mode: "byob" });
+    useByob = true;
+  } catch (_err) {
+    if (typeof response.body.getReader === "function") {
+      reader = response.body.getReader();
+    } else {
+      return { ok: false, code: "read_failed" };
+    }
+  }
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      if (rec.state !== BRIDGE_ACTIVE || controller.signal.aborted) {
+        try { await reader.cancel(); } catch (_e) { /* ignore */ }
+        return { ok: false, code: "cancelled" };
+      }
+      const rem = maxRespBytes - total;
+      const pullSize = Math.min(65536, rem + 1);
+      let step;
+      if (useByob) {
+        step = await reader.read(new Uint8Array(new ArrayBuffer(Math.max(1, pullSize))));
+      } else {
+        step = await reader.read();
+      }
+      if (step.done) {
+        break;
+      }
+      const val = step.value;
+      const u8 = val instanceof Uint8Array
+        ? new Uint8Array(val.buffer, val.byteOffset, val.byteLength)
+        : toByteSnapshot(val);
+      if (u8.byteLength === 0) {
+        continue;
+      }
+      if (total + u8.byteLength > maxRespBytes) {
+        try { await reader.cancel(); } catch (_e) { /* ignore */ }
+        return { ok: false, code: "ERR_LIMIT" };
+      }
+      const copy = new Uint8Array(u8.byteLength);
+      copy.set(u8);
+      chunks.push(copy);
+      total += copy.byteLength;
+    }
+  } catch (_err) {
+    try { await reader.cancel(); } catch (_e) { /* ignore */ }
+    return { ok: false, code: rec.state !== BRIDGE_ACTIVE || controller.signal.aborted ? "cancelled" : "read_failed" };
+  } finally {
+    try { reader.releaseLock(); } catch (_e) { /* ignore */ }
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return { ok: true, bytes: out };
+}
+
+/**
+ * Exact browser/cors.aln 4-header safelist + {GET, HEAD, POST} + <= 128 B single / <= 1,024 B agg
+ * no-preflight predicate evaluated strictly against actual browser host_origin (v3 Section 6.1).
+ */
+export function checkV2NoPreflight(method, headers = []) {
+  if (typeof method !== "string" || !V2_SAFE_METHODS.has(method)) {
+    return { ok: false, code: "ERR_ARG", reason: "method_not_safelisted" };
+  }
+  const entries = Array.isArray(headers)
+    ? headers
+    : headers && typeof headers.entries === "function"
+      ? Array.from(headers.entries())
+      : Object.entries(headers || {});
+  let aggBytes = 0;
+  for (const [rawName, rawVal] of entries) {
+    const name = String(rawName).trim().toLowerCase();
+    const val = String(rawVal).trim();
+    if (!name || val.length > V2_HDR_SINGLE_MAX) {
+      return { ok: false, code: "ERR_ARG", reason: "header_too_large" };
+    }
+    if (name === "accept") {
+      if (V2_UNSAFE_HDR_RE.test(val)) {
+        return { ok: false, code: "ERR_ARG", reason: "unsafe_accept_header" };
+      }
+    } else if (name === "accept-language" || name === "content-language") {
+      if (!V2_LANG_HDR_RE.test(val)) {
+        return { ok: false, code: "ERR_ARG", reason: "unsafe_lang_header" };
+      }
+    } else if (name === "content-type") {
+      if (V2_UNSAFE_HDR_RE.test(val)) {
+        return { ok: false, code: "ERR_ARG", reason: "unsafe_content_type" };
+      }
+      const semi = val.indexOf(";");
+      const essence = (semi < 0 ? val : val.slice(0, semi)).trim().toLowerCase();
+      if (!V2_CT_ESSENCES.has(essence)) {
+        return { ok: false, code: "ERR_ARG", reason: "content_type_not_safelisted" };
+      }
+    } else {
+      return { ok: false, code: "ERR_ARG", reason: "header_not_safelisted" };
+    }
+    aggBytes += val.length;
+    if (aggBytes > V2_HDR_AGG_MAX) {
+      return { ok: false, code: "ERR_ARG", reason: "header_agg_exceeds_1024" };
+    }
+  }
+  return { ok: true, aggBytes };
+}
+
+/**
+ * Fail-closed V2 response check distinguishing redirect 3xx (301/302/303/307/308 or opaqueredirect)
+ * from non-redirect 3xx (e.g. 304) and enforcing exposed ACAO readability (v3 Section 6.1).
+ */
+export function checkV2ResponseAcaoAnd3xx(status, responseType, tabOrigin, hostOrigin, acaoVal) {
+  if (responseType === "opaqueredirect" || V2_REDIRECT_STATUSES.has(status)) {
+    return { ok: false, code: "fetch_rejected" };
+  }
+  if (status >= 300 && status <= 399) {
+    return { ok: false, code: "ERR_PROTO" };
+  }
+  if (status < 100 || status > 599) {
+    return { ok: false, code: "fetch_rejected" };
+  }
+  if (tabOrigin !== hostOrigin) {
+    const exposed = typeof acaoVal === "string" && acaoVal.length > 0;
+    if (!exposed || (acaoVal !== "*" && acaoVal !== tabOrigin)) {
+      return { ok: false, code: "ERR_PERM" };
+    }
+  }
+  return { ok: true };
+}
+
+/**
+ * Host-bound V2 TabFetchTicket browser bridge (v3 Section 6.1).
+ * Captures host-authenticated (authSlot, authGen, tabSlot, tabGen, navTokenStr, hostOrigin, tabOrigin)
+ * inside JS closure scope so guest Wasm code can never forge or override credentials.
+ * Requires a pre-fetch Wasm admission/ACTIVE check (options.wasmAdmitFn), BYOB + ServiceWorker-clean
+ * environment checks, normalized Request preflight/restricted-header checks, unconditional fetch()
+ * security locks (credentials:"omit", redirect:"error", referrerPolicy:"no-referrer", mode:"cors",
+ * cache:"no-store", keepalive:false), bounded BYOB raw-byte body reading, and wasmDeliverFn
+ * (JS -> Wasm wasm_ipc_deliver_gen_prov) as the single commit owner.
+ */
+export function createV2TabFetchBridge(hostBinding, wasmDeliverFn, options = {}) {
+  if (!hostBinding || typeof hostBinding !== "object") {
+    throw new TypeError("createV2TabFetchBridge requires hostBinding");
+  }
+  if (typeof wasmDeliverFn !== "function") {
+    throw new TypeError("createV2TabFetchBridge requires wasmDeliverFn (wasm_ipc_deliver_gen_prov)");
+  }
+  const wasmAdmitFn = options.wasmAdmitFn || hostBinding.wasmAdmitFn;
+  const authSlot = String(hostBinding.authSlot || "");
+  const authGen = Number(hostBinding.authGen || 0);
+  const tabSlot = String(hostBinding.tabSlot || "");
+  const tabGen = Number(hostBinding.tabGen || 0);
+  const navTokenStr = String(hostBinding.navTokenStr || "");
+  const hostOrigin = String(hostBinding.hostOrigin || "");
+  const tabOrigin = String(hostBinding.tabOrigin || "");
+  const allowHostOrigin = Boolean(hostBinding.allowHostOrigin === true);
+  const activeTickets = new Map();
+
+  function ownerKey(dispatchId) {
+    return `${authSlot}#${authGen}#${tabSlot}#${tabGen}#${dispatchId}`;
+  }
+
+  function cancelTicket(dispatchId) {
+    const rec = activeTickets.get(ownerKey(dispatchId));
+    if (!rec || rec.state !== BRIDGE_ACTIVE) {
+      return false;
+    }
+    rec.state = BRIDGE_ABORTING;
+    try {
+      rec.controller.abort();
+    } catch (_err) {
+      // best-effort abort
+    }
+    return true;
+  }
+
+  function teardownTabGen() {
+    for (const rec of activeTickets.values()) {
+      rec.state = BRIDGE_ABORTING;
+      try {
+        rec.controller.abort();
+      } catch (_err) {
+        // best-effort abort
+      }
+    }
+    activeTickets.clear();
+  }
+
+  async function executeV2Ticket(
+    req,
+    fetchImpl = globalThis.fetch,
+    nav = typeof navigator !== "undefined" ? navigator : null,
+  ) {
+    const dispatchId = Number(req && req.dispatchId);
+    if (!Number.isSafeInteger(dispatchId) || dispatchId < 1) {
+      return { ok: false, code: "ERR_ARG" };
+    }
+    if (!checkByobSupport()) {
+      return { ok: false, code: "ERR_NOSYS" };
+    }
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(String(req.url || ""));
+    } catch (_err) {
+      return { ok: false, code: "ERR_ARG" };
+    }
+    if (parsedUrl.protocol !== "https:") {
+      return { ok: false, code: "ERR_RIGHTS" };
+    }
+    const envCheck = checkBrowserEnvSync(parsedUrl.href, nav);
+    if (!envCheck.ok) {
+      return { ok: false, code: envCheck.code };
+    }
+    const targetOrigin = parsedUrl.origin;
+    if (targetOrigin === hostOrigin && !allowHostOrigin) {
+      return { ok: false, code: "ERR_PERM" };
+    }
+    const method = String(req.method || "GET");
+    const rawHeaders = req.headers || [];
+    const maxRespBytes =
+      typeof req.maxRespBytes === "number" && Number.isSafeInteger(req.maxRespBytes) && req.maxRespBytes > 0
+        ? Math.min(req.maxRespBytes, V2_MAX_RESP_BYTES_DEFAULT)
+        : V2_MAX_RESP_BYTES_DEFAULT;
+    // Check restricted headers BEFORE and AFTER Request normalization (unconditional even on same-host).
+    const preRestr = checkV2RestrictedHeaders(method, rawHeaders);
+    if (!preRestr.ok) {
+      return { ok: false, code: preRestr.code };
+    }
+    const key = ownerKey(dispatchId);
+    if (activeTickets.has(key)) {
+      return { ok: false, code: "ERR_EXIST" };
+    }
+    const controller = new AbortController();
+    // Unconditional fetch() security locks: ignore all guest-supplied fetch init fields.
+    const init = {
+      method,
+      headers: rawHeaders,
+      signal: controller.signal,
+      credentials: "omit",
+      redirect: "error",
+      referrerPolicy: "no-referrer",
+      mode: "cors",
+      cache: "no-store",
+      keepalive: false,
+    };
+    if (method === "POST" && req.body !== undefined && req.body !== null) {
+      const norm = normalizeStagedBody(req.body);
+      if (!norm.ok) {
+        return { ok: false, code: norm.code };
+      }
+      init.body = norm.buffer;
+    }
+    let request;
+    try {
+      request = new Request(parsedUrl.href, init);
+    } catch (_err) {
+      return { ok: false, code: "ERR_ARG" };
+    }
+    // Validate on the final normalized Request (catches combined duplicate headers > 128 B).
+    const normRestr = checkV2RestrictedHeaders(request.method, request.headers);
+    if (!normRestr.ok) {
+      return { ok: false, code: normRestr.code };
+    }
+    if (targetOrigin !== hostOrigin) {
+      const np = checkV2NoPreflight(request.method, request.headers);
+      if (!np.ok) {
+        return { ok: false, code: np.code };
+      }
+    }
+    // Require Wasm admission / ACTIVE receipt verification BEFORE firing fetchImpl (zero unadmitted egress).
+    if (typeof wasmAdmitFn !== "function") {
+      return { ok: false, code: "ERR_NOSYS" };
+    }
+    const admitRes = wasmAdmitFn({
+      authSlot,
+      authGen,
+      tabSlot,
+      tabGen,
+      navTokenStr,
+      tabOrigin,
+      dispatchId,
+      url: parsedUrl.href,
+      method: request.method,
+      headers: Array.from(request.headers.entries()),
+    });
+    if (!admitRes || admitRes.ok !== true) {
+      return { ok: false, code: (admitRes && admitRes.code) || "ERR_PERM" };
+    }
+    const rec = { key, dispatchId, controller, state: BRIDGE_ACTIVE };
+    activeTickets.set(key, rec);
+    try {
+      let response;
+      try {
+        response = await fetchImpl(request);
+      } catch (_err) {
+        return { ok: false, code: rec.state !== BRIDGE_ACTIVE ? "cancelled" : "fetch_rejected" };
+      }
+      if (rec.state !== BRIDGE_ACTIVE || controller.signal.aborted) {
+        return { ok: false, code: "cancelled" };
+      }
+      const acaoVal = response.headers ? response.headers.get("access-control-allow-origin") : null;
+      const respCheck = checkV2ResponseAcaoAnd3xx(
+        response.status,
+        response.type || "cors",
+        tabOrigin,
+        hostOrigin,
+        acaoVal,
+      );
+      if (!respCheck.ok) {
+        return { ok: false, code: respCheck.code };
+      }
+      const bodyStep = method === "HEAD"
+        ? { ok: true, bytes: new Uint8Array(0) }
+        : await readV2BodyBounded(response, maxRespBytes, rec, controller);
+      if (!bodyStep.ok) {
+        return { ok: false, code: bodyStep.code };
+      }
+      if (rec.state !== BRIDGE_ACTIVE || controller.signal.aborted) {
+        return { ok: false, code: "cancelled" };
+      }
+      const acaoExposed = typeof acaoVal === "string" && acaoVal.length > 0;
+      const commitRes = wasmDeliverFn({
+        authSlot,
+        authGen,
+        tabSlot,
+        tabGen,
+        navTokenStr,
+        dispatchId,
+        status: response.status,
+        acaoExposed,
+        acaoVal: acaoExposed ? acaoVal : "",
+        bodyBytes: bodyStep.bytes,
+      });
+      if (!commitRes || commitRes.ok !== true) {
+        return { ok: false, code: (commitRes && commitRes.code) || "ERR_PERM" };
+      }
+      return { ok: true, code: "delivered", status: response.status, bodyBytes: bodyStep.bytes };
+    } finally {
+      rec.state = BRIDGE_RETIRED;
+      activeTickets.delete(key);
+      if (options.onSettle) {
+        options.onSettle(dispatchId);
+      }
+    }
+  }
+
+  return {
+    activeCount: () => activeTickets.size,
+    executeV2Ticket,
+    cancelTicket,
+    teardownTabGen,
+  };
+}

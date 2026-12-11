@@ -746,7 +746,7 @@ xa_air_rt_bclo_table_b(M1) ->
         ],
         _Th2
     ),
-    xa_air_rt_bclo_add_specs(
+    _Th4 = xa_air_rt_bclo_add_specs(
         [
             ["bytes_u16_at", 2],
             ["bytes_u56_at", 2],
@@ -816,7 +816,8 @@ xa_air_rt_bclo_table_b(M1) ->
             ["vecx_tail", 1]
         ],
         _Th3
-    ).
+    ),
+    xa_air_rt_bclo_add_specs(xa_word_u64_bclo_specs(), _Th4).
 
 %% Returns the complete map of first-class builtin closure descriptors (rt_clo_*) emitted on demand.
 xa_air_rt_bclo_table() ->
@@ -1550,24 +1551,28 @@ end),
                                                 true -> xa_air_rt_scan_qval_loop(al_cons(al_cons(Slot, al_cdr(X)), Rem), (Flags bor 4));
                                                 false -> case (is_atom(Hd) andalso (al_str(Hd) =:= "__xa_vec_lit")) of
                                                     true -> Elems = al_cdr(X),
-                                                    N_1 = xa_list_len(Elems),
-                                                    Staged_1 = case (N_1 =:= 0) of
-                                                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                                                        _ ->
-                                                            xa_init_qvec_staged_p(Slot, N_1)
-                                                    end,
-                                                    Slot1_1 = case (N_1 =:= 0) of
-                                                        true -> Slot;
-                                                        false -> case al_truthy(Staged_1) of
-                                                            true -> al_wrap((Slot + N_1));
-                                                            false -> al_wrap((Slot + 1))
-                                                        end
-                                                    end,
-                                                    F1_1 = (Flags bor case al_truthy(Staged_1) of
+                                                    case (not al_truthy(xa_air_proper_list_p(Elems))) of
+                                                        true -> error("Malformed vector literal: improper argument list");
+                                                        false ->
+                                                            N_1 = xa_list_len(Elems),
+                                                            Staged_1 = case (N_1 =:= 0) of
+                                                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                                                _ ->
+                                                                    xa_init_qvec_staged_p(Slot, N_1)
+                                                            end,
+                                                            Slot1_1 = case (N_1 =:= 0) of
+                                                                true -> Slot;
+                                                                false -> case al_truthy(Staged_1) of
+                                                                    true -> al_wrap((Slot + N_1));
+                                                                    false -> al_wrap((Slot + 1))
+                                                                end
+                                                            end,
+                                                            F1_1 = (Flags bor case al_truthy(Staged_1) of
     true -> 64;
     false -> 72
 end),
-                                                    xa_air_rt_scan_qval_loop(xa_air_rt_qval_push_elems(Elems, Slot1_1, Rem), F1_1);
+                                                            xa_air_rt_scan_qval_loop(xa_air_rt_qval_push_elems(Elems, Slot1_1, Rem), F1_1)
+                                                    end;
                                                     false -> S1 = al_wrap((Slot + 1)),
                                                     xa_air_rt_scan_qval_loop(
                                                         xa_air_rt_qval_push_list(al_cdr(X), S1, al_cons(al_cons(S1, al_car(X)), Rem)),

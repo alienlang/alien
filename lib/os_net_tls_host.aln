@@ -32,10 +32,12 @@
     os-net-tls-ipv4-literal-p os-net-tls-select-sni os-net-tls-build-opts
     os-net-tls-ca-bundle-digest os-net-tls-prepare-ca-pem
     os-net-tls-pubkey-pin os-net-tls-x509-pubkey-pin
-    os-net-tls-verify-peer-parsed os-net-tls-verify-peer-der os-net-tls-facts-accept-p
+    os-net-tls-verify-peer-parsed os-net-tls-verify-peer-parsed-ex
+    os-net-tls-verify-peer-der os-net-tls-verify-peer-der-ex
+    os-net-tls-facts-accept-p
     ;; Effectful TLS 1.3 & TCP transport operations (Section 6.2)
     os-net-tls-now-ms
-    os-net-tls-connect os-net-tls-write-unit os-net-tls-read-once os-net-tls-close
+    os-net-tls-connect os-net-tls-connect-ex os-net-tls-write-unit os-net-tls-read-once os-net-tls-close
     os-net-tcp-connect os-net-tcp-read os-net-tcp-write os-net-tcp-close
     ;; v2 IPv6 TCP, fail-closed IPv6 TLS & scheme-aware duplex TLS handoff/retirement (v2 Sections 4.2, 5.1)
     DuplexTlsLanePair make-duplextlslanepair duplextlslanepair-p
@@ -379,13 +381,16 @@
   (def- failed-session-facts ((kex-hybrid i64) (alpn-ok i64) (resumed-flag i64) (alpn str)) -> TlsSessionFacts
     (make-tlssessionfacts (NET-TLS-VERSION-13) 0 0 0 0 kex-hybrid alpn-ok resumed-flag alpn ""))
 
-  ;; Evaluate K15 key consistency and TlsSessionFacts from a parsed leaf certificate and fast Ed25519 key.
-  ;; Checked in all three authenticated modes (1, 2, 3); key-ok=0 forces chain-ok=pin-ok=san-ok=0.
-  (def os-net-tls-verify-peer-parsed ((leaf-opt (? asn1/X509Certificate)) (fast (? str)) (host str)
-                                      (tls-mode i64) (kex-policy i64) (pins (list str))
-                                      (alpn str) (resumed bool)) -> TlsSessionFacts
+  ;; Evaluate K15 key consistency and TlsSessionFacts with explicit allow-h2-alpn gate (v3 Section 6.2):
+  ;; admits ALPN "h2" ONLY when allow-h2-alpn is true (matching v6_ext_flags bit 3); key-ok=0 forces
+  ;; chain-ok=pin-ok=san-ok=0.
+  (def os-net-tls-verify-peer-parsed-ex ((leaf-opt (? asn1/X509Certificate)) (fast (? str)) (host str)
+                                         (tls-mode i64) (kex-policy i64) (pins (list str))
+                                         (alpn str) (resumed bool) (allow-h2-alpn bool)) -> TlsSessionFacts
     (let* ((kex-hyb (if (fx= kex-policy (NET-TLS-KEX-HYBRID)) 1 0))
-           (alpn-ok (if (or (equal alpn "http/1.1") (equal alpn "alnr/1") (equal alpn "")) 1 0))
+           (alpn-ok (if (or (equal alpn "http/1.1") (equal alpn "alnr/1") (equal alpn "")
+                            (and allow-h2-alpn (equal alpn "h2")))
+                      1 0))
            (res-flag (if resumed 1 0)))
       (if (null leaf-opt)
         (failed-session-facts kex-hyb alpn-ok res-flag alpn)
@@ -413,14 +418,26 @@
                  (make-tlssessionfacts
                    (NET-TLS-VERSION-13) 1 chain-ok san-ok pin-ok kex-hyb alpn-ok res-flag alpn lpin)))))))))
 
+  ;; Evaluate K15 key consistency and TlsSessionFacts (default: "h2" ALPN denied unless -ex used).
+  (def os-net-tls-verify-peer-parsed ((leaf-opt (? asn1/X509Certificate)) (fast (? str)) (host str)
+                                      (tls-mode i64) (kex-policy i64) (pins (list str))
+                                      (alpn str) (resumed bool)) -> TlsSessionFacts
+    (os-net-tls-verify-peer-parsed-ex leaf-opt fast host tls-mode kex-policy pins alpn resumed nil))
+
+  ;; Parse a peer leaf DER certificate with explicit allow-h2-alpn gate and extract TlsSessionFacts.
+  (def os-net-tls-verify-peer-der-ex ((der str) (host str) (tls-mode i64) (kex-policy i64)
+                                      (pins (list str)) (alpn str) (resumed bool)
+                                      (allow-h2-alpn bool)) -> TlsSessionFacts
+    (let* ((parsed (if (fx= (len der) 0) nil (asn1/x509-parse-list (list der) nil)))
+           (leaf-opt (if (and (not (null parsed)) (null (cdr parsed))) (car parsed) nil))
+           (fast (if (fx= (len der) 0) nil (asn1/x509-cert-pubkey der))))
+      (os-net-tls-verify-peer-parsed-ex leaf-opt fast host tls-mode kex-policy pins alpn resumed allow-h2-alpn)))
+
   ;; Parse a peer leaf DER certificate, run K15 key consistency against x509-cert-pubkey, and extract
   ;; TlsSessionFacts for os-net-session-ok in all three authenticated modes (Sections 6.1, 6.2).
   (def os-net-tls-verify-peer-der ((der str) (host str) (tls-mode i64) (kex-policy i64)
                                    (pins (list str)) (alpn str) (resumed bool)) -> TlsSessionFacts
-    (let* ((parsed (if (fx= (len der) 0) nil (asn1/x509-parse-list (list der) nil)))
-           (leaf-opt (if (and (not (null parsed)) (null (cdr parsed))) (car parsed) nil))
-           (fast (if (fx= (len der) 0) nil (asn1/x509-cert-pubkey der))))
-      (os-net-tls-verify-peer-parsed leaf-opt fast host tls-mode kex-policy pins alpn resumed)))
+    (os-net-tls-verify-peer-der-ex der host tls-mode kex-policy pins alpn resumed nil))
 
   ;; Return true iff TlsSessionFacts satisfy Section 6.1 policy for tls-mode and kex-policy.
   (def os-net-tls-facts-accept-p ((facts TlsSessionFacts) (tls-mode i64) (kex-policy i64)) -> bool
@@ -521,11 +538,11 @@
         ((fx= n 0) (ent/os-net-entropy-host-tls-seed))
         (t (res/Err "ERR_ARG")))))
 
-  ;; Dial a classified IPv4 literal over TLS 1.3 via acr-tls-connect-opts (K4, Section 6.2),
-  ;; verify K15 key consistency and session policy, and return a single-owner TlsConnHandle or scrub on failure.
-  (def os-net-tls-connect ((peer-ip str) (port i64) (host str) (tls-mode i64) (kex-policy i64)
-                           (ca-pem str) (pins (list str)) (alpn str) (timeout-ms i64)
-                           (ephemeral-seed str)) -> (res/Result TlsConnHandle str) (!io !fs-ro !try)
+  ;; Dial a classified IPv4 literal over TLS 1.3 via acr-tls-connect-opts with explicit allow-h2-alpn gate.
+  (def os-net-tls-connect-ex ((peer-ip str) (port i64) (host str) (tls-mode i64) (kex-policy i64)
+                              (ca-pem str) (pins (list str)) (alpn str) (timeout-ms i64)
+                              (ephemeral-seed str) (allow-h2-alpn bool))
+    -> (res/Result TlsConnHandle str) (!io !fs-ro !try)
     (if (or (not (os-net-tls-ipv4-literal-p peer-ip)) (fx< port 1) (fx> port 65535) (fx<= timeout-ms 0))
       (res/Err "ERR_ARG")
       (match (resolve-ephemeral-seed ephemeral-seed)
@@ -544,11 +561,19 @@
                    (let* ((der (tls/acr-tls-peer-cert c))
                           (neg-alpn (tls/acr-tls-alpn c))
                           (resumed (tls/acr-tls-resumed c))
-                          (facts (os-net-tls-verify-peer-der der host tls-mode kex-policy pins neg-alpn resumed)))
+                          (facts (os-net-tls-verify-peer-der-ex der host tls-mode kex-policy pins
+                                                                neg-alpn resumed allow-h2-alpn)))
                      (if (not (os-net-tls-facts-accept-p facts tls-mode kex-policy))
                        (let ((_scrubbed (tls/acr-tls-close-scrub c)))
                          (res/Err "ERR_RIGHTS"))
                        (res/Ok (make-tlsconnhandle c facts peer-ip port tls-mode kex-policy nil))))))))))))))
+
+  ;; Dial a classified IPv4 literal over TLS 1.3 via acr-tls-connect-opts (K4, Section 6.2),
+  ;; verify K15 key consistency and session policy, and return a single-owner TlsConnHandle or scrub on failure.
+  (def os-net-tls-connect ((peer-ip str) (port i64) (host str) (tls-mode i64) (kex-policy i64)
+                           (ca-pem str) (pins (list str)) (alpn str) (timeout-ms i64)
+                           (ephemeral-seed str)) -> (res/Result TlsConnHandle str) (!io !fs-ro !try)
+    (os-net-tls-connect-ex peer-ip port host tls-mode kex-policy ca-pem pins alpn timeout-ms ephemeral-seed nil))
 
   ;; Write up to 65,536 B as at most two acr-tls-write calls of <= 49,152 B each (Section 6.2),
   ;; threading single-owner successor state and scrubbing via acr-tls-close-scrub on any nil failure.

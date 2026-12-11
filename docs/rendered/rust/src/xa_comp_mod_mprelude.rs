@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 207 fns, 0 structs | 37 effectful]
+// [Alien pure view (rust) | 211 fns, 0 structs | 37 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2844,7 +2844,7 @@ pub fn xa_air_opt_hl_fns_loop(fns: Val, data_kinds: Val, kd_ctx: Val, acc: Val) 
         reverse(acc)
     } else {
         xa_air_opt_hl_fns_loop(tail(fns), data_kinds, kd_ctx, cons(
-            xa_air_opt_l_fn(
+            xa_air_opt_l_fn_pre(
                 xa_air_opt_kd_apply_one(
                     xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(head(fns), data_kinds), data_kinds),
                     kd_ctx
@@ -2855,14 +2855,14 @@ pub fn xa_air_opt_hl_fns_loop(fns: Val, data_kinds: Val, kd_ctx: Val, acc: Val) 
     }
 }
 
-/// Worker inner loop running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt on one LPT bucket.
+/// Worker inner loop running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L pre-opt on one LPT bucket.
 // local
 fn xa_air_opt_hl_par_loop(items: Val, dk: Val, kd_ctx: Val, acc: Val) -> Val {
     if items.is_none() {
         cons(true, reverse(acc))
     } else {
         let it = head(items);
-        let nfn = xa_air_opt_l_fn(xa_air_opt_kd_apply_one(xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(tail(it), dk), dk), kd_ctx));
+        let nfn = xa_air_opt_l_fn_pre(xa_air_opt_kd_apply_one(xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(tail(it), dk), dk), kd_ctx));
         xa_air_opt_hl_par_loop(tail(items), dk, kd_ctx, cons(cons(head(it), nfn), acc))
     }
 }
@@ -2893,6 +2893,98 @@ pub fn xa_air_opt_hl_merge_loop(res_vec: Val, idx: Val, n: Val, acc_rev: Val) ->
     }
 }
 
+/// True when function `fn` carries an attribute or worker name incompatible with Proven-Writable Fast Twin wrapping
+/// (`raw-f64-v2`/`raw-mv` non-legacy ABIs, W13-C `wproof-body` twins, `no-tc`/`isr`/`noguard`/`abi-entry`, or profiling).
+pub fn xa_air_ptw_forbid_attr_p(fn_: Val) -> Val {
+    let attrs = xa_air_fn_attrs(fn_);
+    let fname = xa_air_fn_name(fn_);
+    al_or(
+        xa_air_v_has_attr_p(attrs, "raw-f64-v2"),
+        || al_or(
+            xa_air_v_has_attr_p(attrs, "raw-mv"),
+            || al_or(
+                xa_air_v_has_attr_p(attrs, "wproof-body"),
+                || al_or(
+                    xa_air_v_has_attr_p(attrs, "no-tc"),
+                    || al_or(
+                        xa_air_v_has_attr_p(attrs, "isr"),
+                        || al_or(
+                            xa_air_v_has_attr_p(attrs, "noguard"),
+                            || al_or(
+                                xa_air_v_has_attr_p(attrs, "abi-entry"),
+                                || al_or(
+                                    xa_air_v_has_attr_p(attrs, "prof"),
+                                    || al_or(
+                                        xa_air_v_has_attr_p(attrs, "prof-id"),
+                                        || al_or(
+                                            xa_air_v_has_attr_p(attrs, "prof-fid"),
+                                            || al_or(xa_air_v_has_attr_p(attrs, "trace"), || xa_air_wproof_worker_sym_p(fname))
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Mask PTW-incompatible functions with a temporary `ffi-export` attribute before `xa-air-ptw-mod-pass`, returning
+/// `(masked-fns . orig-map)` so name collision tables and callee pruning stay exact.
+// local
+fn xa_air_ptw_mask_fns(fns: Val, acc: Val, origs: Val) -> Val {
+    if fns.is_none() {
+        cons(reverse(acc), origs)
+    } else {
+        let fn_ = head(fns);
+        let attrs = xa_air_fn_attrs(fn_);
+        if (al_truthy(&(xa_air_ptw_forbid_attr_p(fn_))) &&
+            (!(al_truthy(&(xa_air_v_has_attr_p(attrs, "ffi-export")))))) {
+            let mfn = xa_air_mk_fn(
+                xa_air_fn_name(fn_),
+                xa_air_fn_params(fn_),
+                xa_air_fn_rets(fn_),
+                xa_air_fn_effects(fn_),
+                xa_air_fn_caps(fn_),
+                xa_air_fn_blocks(fn_),
+                xa_air_fn_valtbl(fn_),
+                xa_air_fn_valord(fn_),
+                xa_air_fn_blkidx(fn_),
+                cons("ffi-export", attrs)
+            );
+            xa_air_ptw_mask_fns(tail(fns), cons(mfn, acc), map_put(origs, xa_air_fn_name(fn_), fn_))
+        } else {
+            xa_air_ptw_mask_fns(tail(fns), cons(fn_, acc), origs)
+        }
+    }
+}
+
+/// Restore the original untouched function records for every function masked by `xa-air-ptw-mask-fns`.
+// local
+fn xa_air_ptw_unmask_fns(fns: Val, origs: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        reverse(acc)
+    } else {
+        let fn_ = head(fns);
+        let orig = origs.get(xa_air_fn_name(fn_));
+        xa_air_ptw_unmask_fns(tail(fns), origs, cons((if orig.is_none() { fn_ } else { orig }), acc))
+    }
+}
+
+/// Guarded entry to `xa-air-ptw-mod-pass` that keeps non-legacy ABI (`raw-f64-v2`/`raw-mv`), W13-C `wproof-body`
+/// twins, and TC-free/instrumented functions untouched so synthesized `ptw_go` tailcalls never violate ABI or wproof rules.
+pub fn xa_air_ptw_mod_pass_safe(fns: Val, mod_data: Val) -> Val {
+    let mr = xa_air_ptw_mask_fns(fns, None, HashMap::new());
+    let origs = tail(mr);
+    if (origs.len() == 0) {
+        xa_air_ptw_mod_pass(fns, mod_data)
+    } else {
+        xa_air_ptw_unmask_fns(xa_air_ptw_mod_pass(head(mr), mod_data), origs, None)
+    }
+}
+
 /// Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions with configurable LPT parallel thresholds.
 pub fn xa_air_opt_hl_fns_opts(fns0: Val, data_kinds0: Val, mod_data: Val, min_n: i64, min_w: i64) -> Val {
     let wcr = xa_air_wproof_certify_fns_opt(fns0, data_kinds0);
@@ -2902,14 +2994,17 @@ pub fn xa_air_opt_hl_fns_opts(fns0: Val, data_kinds0: Val, mod_data: Val, min_n:
     let tg = xa_air_opt_par_tag_all(fns, 0, None, 0);
     let n = nth(1, tg);
     let tw = nth(2, tg);
-    if ((n < min_n) || (tw < min_w)) {
+    let pre = if ((n < min_n) || (tw < min_w)) {
         xa_air_opt_hl_fns_loop(fns, data_kinds, kd_ctx, None)
     } else {
-        let buckets = xa_air_opt_par_lpt_buckets(nth(0, tg), xa_air_choose_nchunks(n, None));
-        let tasks = xa_air_opt_par_mk_tasks(buckets, cons(data_kinds, kd_ctx), None);
-        let m = xa_air_opt_par_merge_res(pmap_vec(xa_air_opt_hl_par_chunk, tasks));
-        xa_air_opt_par_strip_idx(tail(m), None)
-    }
+        {
+            let buckets = xa_air_opt_par_lpt_buckets(nth(0, tg), xa_air_choose_nchunks(n, None));
+            let tasks = xa_air_opt_par_mk_tasks(buckets, cons(data_kinds, kd_ctx), None);
+            let m = xa_air_opt_par_merge_res(pmap_vec(xa_air_opt_hl_par_chunk, tasks));
+            xa_air_opt_par_strip_idx(tail(m), None)
+        }
+    };
+    xa_air_ptw_post_fns(xa_air_ptw_mod_pass_safe(pre, mod_data), None)
 }
 
 /// Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using LPT `pmap-vec` for >= 24 functions and >= 200 inst weight;

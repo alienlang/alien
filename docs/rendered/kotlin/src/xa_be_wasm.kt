@@ -3932,31 +3932,35 @@ fun xaBeWasmQWork(tasks: Any?, fx_2: Any?, mc: Any?, acc: Any?): Any? {
                 error("unsupported on wasm32: quoted literal exceeds startup shadow slots")
             }
             (pairp(qv) && qv.first == "__xa_vec_lit") -> {
-                val n = xaListLen(qv.second)
-                when {
-                    n >= 32L -> {
-                        if ((d + 1L) >= fx_2["N"]) {
-                            error("unsupported on wasm32: quoted vector exceeds startup shadow slots")
-                        } else {
-                            val alloc = run {
-                                val __th_1 = null
-                                val __th_2 = xaObjWasmI64Const(n, __th_1)
-                                xaObjWasmCall(xaBeWasmFidx("rt_w2p_alloc_vec_nil", mc), __th_2)
+                if (!(xaAirProperListP(qv.second) != null)) {
+                    error("Malformed vector literal: improper argument list")
+                } else {
+                    val n = xaListLen(qv.second)
+                    when {
+                        n >= 32L -> {
+                            if ((d + 1L) >= fx_2["N"]) {
+                                error("unsupported on wasm32: quoted vector exceeds startup shadow slots")
+                            } else {
+                                val alloc = run {
+                                    val __th_1 = null
+                                    val __th_2 = xaObjWasmI64Const(n, __th_1)
+                                    xaObjWasmCall(xaBeWasmFidx("rt_w2p_alloc_vec_nil", mc), __th_2)
+                                }
+                                val a1 = xaBeWasmSlotPut(d, alloc, fx_2, acc)
+                                return xaBeWasmQWork(xaBeWasmQVecFill(reverse(qv.second), d, n - 1L, rest), fx_2, mc, a1)
                             }
-                            val a1 = xaBeWasmSlotPut(d, alloc, fx_2, acc)
-                            return xaBeWasmQWork(xaBeWasmQVecFill(reverse(qv.second), d, n - 1L, rest), fx_2, mc, a1)
                         }
-                    }
-                    (d + n) >= fx_2["N"] -> {
-                        error("unsupported on wasm32: quoted vector exceeds startup shadow slots")
-                    }
-                    else -> {
-                        return xaBeWasmQWork(
-                            xaBeWasmQVector(reverse(qv.second), d + n, Pair(listOf("vec", d, n), rest)),
-                            fx_2,
-                            mc,
-                            acc
-                        )
+                        (d + n) >= fx_2["N"] -> {
+                            error("unsupported on wasm32: quoted vector exceeds startup shadow slots")
+                        }
+                        else -> {
+                            return xaBeWasmQWork(
+                                xaBeWasmQVector(reverse(qv.second), d + n, Pair(listOf("vec", d, n), rest)),
+                                fx_2,
+                                mc,
+                                acc
+                            )
+                        }
                     }
                 }
             }

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 236 fns, 0 structs | 53 effectful]
+# [Alien pure view (python) | 242 fns, 0 structs | 53 effectful]
 # effects: sys-exec=7
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2625,6 +2625,36 @@ def xac_warn_bind_params(ps: Any, env: XacStrSet) -> XacStrSet:
         nm = xac_warn_binder_name(head(ps))
         return xac_warn_bind_params(tail(ps), (env if (al_equal(nm, "") or al_equal(nm, "&rest")) else map_put(env, nm, True)))
 
+# True when every element of `xs` is a `!`-prefixed capability/effect symbol (e.g. `(!io !fs)`).
+# local
+def xac_warn_eff_list_loop(xs: Any) -> bool:
+    if (xs is None):
+        return True
+    elif (not pairp(xs)):
+        return None
+    else:
+        s = xac_warn_sym_str(head(xs))
+        if ((al_len(s) > 1) and al_num_eq(al_at(s, 0), 33)):
+            return xac_warn_eff_list_loop(tail(xs))
+        else:
+            return None
+
+# True when `xs` is a non-empty proper list of `!`-prefixed effect symbols, never a function call like `(!fn x)`.
+# local
+def xac_warn_eff_list_p(xs: Any) -> bool:
+    if (not pairp(xs)):
+        return None
+    else:
+        return xac_warn_eff_list_loop(xs)
+
+# Skip an optional `-> RetType` before a lambda body: lambdas take no body effect tag, so a leading `!x` or `(!f !x)` is an expression.
+# local
+def xac_warn_skip_ret(body: Any) -> Any:
+    if (pairp(body) and al_equal(xac_warn_sym_str(head(body)), "->") and pairp(tail(body))):
+        return tail(tail(body))
+    else:
+        return body
+
 # Skip optional `-> RetType` and optional effect tag (`!io` or `(!io !fs)`) before a function body.
 # local
 def xac_warn_skip_ret_eff(body: Any) -> Any:
@@ -2635,11 +2665,7 @@ def xac_warn_skip_ret_eff(body: Any) -> Any:
     )
     h = (head(b1) if pairp(b1) else None)
     hs = xac_warn_sym_str(h)
-    hcs = (xac_warn_sym_str(head(h)) if pairp(h) else "")
-    is_eff = (
-        (al_bool((al_len(hs) > 1)) and al_bool(al_num_eq(al_at(hs, 0), 33))) or
-        (al_bool((al_len(hcs) > 1)) and al_bool(al_num_eq(al_at(hcs, 0), 33)))
-    )
+    is_eff = (True if ((al_len(hs) > 1) and al_num_eq(al_at(hs, 0), 33)) else xac_warn_eff_list_p(h))
     if (al_truthy(is_eff) and pairp(tail(b1))):
         return tail(b1)
     else:
@@ -2842,6 +2868,69 @@ def xac_warn_pat_var_p(p: Any, ctors: XacStrSet) -> bool:
                 )
             )
 
+# Extract binders and sub-patterns from `(record ...)` field specs, ignoring `:opt` default expressions.
+# local
+def xac_warn_bind_rec_fields(fs: Any, stk: list[Any], env: XacStrSet) -> tuple[list[Any], XacStrSet]:
+    if (not pairp(fs)):
+        return cons(stk, env)
+    else:
+        f = head(fs)
+        if (not pairp(f)):
+            return xac_warn_bind_rec_fields(tail(fs), stk, env)
+        else:
+            ks = xac_warn_sym_str(head(f))
+            r = tail(f)
+            if (r is None):
+                e1 = (
+                    map_put(env, al_sub(ks, 1, al_len(ks)), True)
+                    if ((al_len(ks) > 1) and al_num_eq(al_at(ks, 0), 58))
+                    else env
+                )
+                return xac_warn_bind_rec_fields(tail(fs), stk, e1)
+            elif (al_equal(xac_warn_sym_str(head(r)), ":opt") and pairp(tail(r))):
+                return xac_warn_bind_rec_fields(tail(fs), cons(nth(1, r), stk), env)
+            else:
+                return xac_warn_bind_rec_fields(tail(fs), cons(head(r), stk), env)
+
+# Collect `:opt` default expressions and nested sub-patterns from `(record ...)` field specs.
+# local
+def xac_warn_rec_dflts(fs: Any, stk: list[Any], acc: list[Any]) -> tuple[list[Any], list[Any]]:
+    if (not pairp(fs)):
+        return cons(stk, acc)
+    else:
+        f = head(fs)
+        if (pairp(f) and pairp(tail(f))):
+            r = tail(f)
+            if (al_equal(xac_warn_sym_str(head(r)), ":opt") and pairp(tail(r))):
+                acc1 = (cons(nth(2, r), acc) if pairp(tail(tail(r))) else acc)
+                return xac_warn_rec_dflts(tail(fs), cons(nth(1, r), stk), acc1)
+            else:
+                return xac_warn_rec_dflts(tail(fs), cons(head(r), stk), acc)
+        else:
+            return xac_warn_rec_dflts(tail(fs), stk, acc)
+
+# Collect all `:opt` default expressions embedded in `(record ...)` patterns so free-var and shadow walks visit them.
+# local
+def xac_warn_collect_pat_dflts(stk: list[Any], acc: list[Any]) -> list[Any]:
+    if (stk is None):
+        return acc
+    else:
+        p = head(stk)
+        rest = tail(stk)
+        if (not pairp(p)):
+            return xac_warn_collect_pat_dflts(rest, acc)
+        else:
+            h = xac_warn_sym_str(head(p))
+            if (al_equal(h, "quote") or al_equal(h, "quasiquote")):
+                return xac_warn_collect_pat_dflts(rest, acc)
+            elif al_equal(h, ":"):
+                return xac_warn_collect_pat_dflts((cons(nth(1, p), rest) if pairp(tail(p)) else rest), acc)
+            elif al_equal(h, "record"):
+                r = xac_warn_rec_dflts(tail(p), rest, acc)
+                return xac_warn_collect_pat_dflts(head(r), tail(r))
+            else:
+                return xac_warn_collect_pat_dflts(xac_warn_push_list(tail(p), rest), acc)
+
 # Bind pattern variables from a `match` pattern into `env`.
 # local
 def xac_warn_bind_pat_stk(stk: list[Any], ctors: XacStrSet, env: XacStrSet) -> XacStrSet:
@@ -2856,6 +2945,11 @@ def xac_warn_bind_pat_stk(stk: list[Any], ctors: XacStrSet, env: XacStrSet) -> X
             h = xac_warn_sym_str(head(p))
             if (al_equal(h, "quote") or al_equal(h, "quasiquote")):
                 return xac_warn_bind_pat_stk(rest, ctors, env)
+            elif al_equal(h, ":"):
+                return xac_warn_bind_pat_stk((cons(nth(1, p), rest) if pairp(tail(p)) else rest), ctors, env)
+            elif al_equal(h, "record"):
+                r = xac_warn_bind_rec_fields(tail(p), rest, env)
+                return xac_warn_bind_pat_stk(head(r), ctors, tail(r))
             else:
                 return xac_warn_bind_pat_stk(xac_warn_push_list(tail(p), rest), ctors, env)
         else:
@@ -2912,15 +3006,22 @@ def xac_warn_push_case_free(cls: Any, stk: list[Any]) -> list[Any]:
         cl = head(cls)
         return xac_warn_push_case_free(tail(cls), (xac_warn_push_qlist(tail(cl), 0, stk) if (pairp(cl) and pairp(tail(cl))) else stk))
 
-# Push `match` clause bodies onto `stk` only for clauses whose pattern does not shadow `target`.
+# Push `match` record-pattern defaults and non-shadowed clause bodies onto `stk`.
 # local
 def xac_warn_push_match_free(cls: Any, target: str, ctors: XacStrSet, stk: list[Any]) -> list[Any]:
     if (not pairp(cls)):
         return stk
     else:
         cl = head(cls)
-        if (pairp(cl) and (not (target in xac_warn_bind_pat_stk([head(cl)], ctors, {})))):
-            return xac_warn_push_match_free(tail(cls), target, ctors, xac_warn_push_qlist(tail(cl), 0, stk))
+        if pairp(cl):
+            dflts = xac_warn_collect_pat_dflts([head(cl)], None)
+            s1 = xac_warn_push_qlist(dflts, 0, stk)
+            s2 = (
+                xac_warn_push_qlist(tail(cl), 0, s1)
+                if (not (target in xac_warn_bind_pat_stk([head(cl)], ctors, {})))
+                else s1
+            )
+            return xac_warn_push_match_free(tail(cls), target, ctors, s2)
         else:
             return xac_warn_push_match_free(tail(cls), target, ctors, stk)
 
@@ -2992,7 +3093,7 @@ def xac_warn_free_stk(target: str, ctx: tuple[XacStrSet, XacStrSet], stk: list[A
                 if (target in xac_warn_bind_params(head(args), {})):
                     return xac_warn_free_stk(target, ctx, rest)
                 else:
-                    return xac_warn_free_stk(target, ctx, xac_warn_push_qlist(xac_warn_skip_ret_eff(tail(args)), 0, rest))
+                    return xac_warn_free_stk(target, ctx, xac_warn_push_qlist(xac_warn_skip_ret(tail(args)), 0, rest))
             elif ((al_equal(h, "bind") or al_equal(h, "mv-let")) and pairp(args) and pairp(tail(args))):
                 s1 = cons(cons(nth(1, args), 0), rest)
                 s2 = (
@@ -3085,7 +3186,7 @@ def xac_warn_push_case_frames(cls: Any, env: XacStrSet, lenv: XacStrSet, stk: li
         cl = head(cls)
         return xac_warn_push_case_frames(tail(cls), env, lenv, (xac_warn_push_frames(tail(cl), env, 0, lenv, stk) if (pairp(cl) and pairp(tail(cl))) else stk))
 
-# Push `match` clause bodies onto `stk` with each clause's pattern variables bound.
+# Push `match` record-pattern defaults (in outer `env`/`lenv`) and clause bodies (with pattern vars bound) onto `stk`.
 # local
 def xac_warn_push_match_frames(cls: Any, env: XacStrSet, lenv: XacStrSet, ctors: XacStrSet, stk: list[list[Any]]) -> list[list[Any]]:
     if (not pairp(cls)):
@@ -3093,9 +3194,11 @@ def xac_warn_push_match_frames(cls: Any, env: XacStrSet, lenv: XacStrSet, ctors:
     else:
         cl = head(cls)
         if pairp(cl):
+            dflts = xac_warn_collect_pat_dflts([head(cl)], None)
+            s1 = xac_warn_push_frames(dflts, env, 0, lenv, stk)
             env2 = xac_warn_bind_pat_stk([head(cl)], ctors, env)
             lenv2 = xac_warn_bind_pat_stk([head(cl)], ctors, lenv)
-            return xac_warn_push_match_frames(tail(cls), env, lenv, ctors, xac_warn_push_frames(tail(cl), env2, 0, lenv2, stk))
+            return xac_warn_push_match_frames(tail(cls), env, lenv, ctors, xac_warn_push_frames(tail(cl), env2, 0, lenv2, s1))
         else:
             return xac_warn_push_match_frames(tail(cls), env, lenv, ctors, stk)
 
@@ -3145,7 +3248,7 @@ def xac_warn_walk_fn(stk: list[list[Any]], mask: int, ctx: tuple[XacStrSet, XacS
             elif (al_equal(h, "lambda") and pairp(args)):
                 env2 = xac_warn_bind_params(head(args), env)
                 lenv2 = xac_warn_bind_params(head(args), lenv)
-                return xac_warn_walk_fn(xac_warn_push_frames(xac_warn_skip_ret_eff(tail(args)), env2, 0, lenv2, rest), mask, ctx, fn, warns)
+                return xac_warn_walk_fn(xac_warn_push_frames(xac_warn_skip_ret(tail(args)), env2, 0, lenv2, rest), mask, ctx, fn, warns)
             elif ((al_equal(h, "bind") or al_equal(h, "mv-let")) and pairp(args) and pairp(tail(args))):
                 env2 = xac_warn_bind_params(head(args), env)
                 lenv2 = xac_warn_bind_params(head(args), lenv)
