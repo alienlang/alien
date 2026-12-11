@@ -497,6 +497,47 @@
          (f-veg (chk (fx> (veg/vp8-enc-working-peak 4096 1024) 100000))))
     (fx+ (fx+ f-ll-pk f-vp8-pk) (fx+ (fx+ f-copy f-work) (fx+ f-neg f-veg)))))
 
+;; Adversarial checks: dispose-bg exposing transparent bg-argb sets VP8X alpha bit; auto-crop charges crop-px work.
+(def- test-adversarial-anim-hardening () -> i64
+  (let* ((op8 (mk-solid-rgb 8 8 200 100 50))
+         (sub4 (mk-solid-rgb 4 4 10 20 30))
+         ;; Frame 0 is full opaque with dispose-bg=t; bg-argb=0 (alpha=0); Frame 1 is 4x4 opaque sub-frame.
+         ;; Frame 1 leaves 48 transparent canvas pixels, so VP8X flags byte 20 MUST have alpha bit 0x10 set (18)!
+         (o8 (anim/webp-anim-enc-default-opts 8 8))
+         (f-disp-alpha
+           (match (anim/webp-encode-anim
+                    (list (anim/anim-frame-spec op8 0 0 40 nil t nil 75)
+                          (anim/anim-frame-spec sub4 0 0 40 nil nil nil 75))
+                    o8)
+             ((res/Err _) 1)
+             ((res/Ok wire) (chk (fx= (byte wire 20) 18)))))
+         ;; When bg-argb is opaque (0xFF112233), the same sequence must keep VP8X alpha bit clear (2).
+         (f-disp-opaque
+           (match (anim/webp-encode-anim
+                    (list (anim/anim-frame-spec op8 0 0 40 nil t nil 75)
+                          (anim/anim-frame-spec sub4 0 0 40 nil nil nil 75))
+                    (anim/animencopts-with-bg-argb o8 4279312947))
+             ((res/Err _) 1)
+             ((res/Ok wire) (chk (fx= (byte wire 20) 2)))))
+         ;; Auto-crop work-budget accounting: crop-px must be deducted from rem-work (exact-fit vs 1-under).
+         (b16 (mk-solid-rgba 16 16 40 80 120 255))
+         (c16 (with-rect-rgba b16 2 2 6 6 240 20 10 255))
+         (o16 (anim/animencopts-with-auto-crop (anim/webp-anim-enc-default-opts 16 16) t))
+         (seq-ac (list (anim/anim-frame-spec b16 0 0 40 nil nil nil 75)
+                       (anim/anim-frame-spec c16 0 0 40 nil nil nil 75)))
+         (f-ac-work
+           (match (anim/webp-encode-anim seq-ac o16)
+             ((res/Err _) 1)
+             ((res/Ok wire)
+              (let* ((w0 (fx+ (wll/webp-encode-work-max 0 256) (fx+ 256 24)))
+                     (w1 (fx+ (wll/webp-encode-work-max 0 36) (fx+ 256 (fx+ 36 24))))
+                     (exact-w (fx+ (fx+ w0 w1) (len wire))))
+                (fx+ (match (anim/webp-encode-anim seq-ac (anim/animencopts-with-max-work o16 exact-w))
+                       ((res/Err _) 1) ((res/Ok _) 0))
+                     (match (anim/webp-encode-anim seq-ac (anim/animencopts-with-max-work o16 (fx- exact-w 1)))
+                       ((res/Err _) 0) ((res/Ok _) 1))))))))
+    (fx+ (fx+ f-disp-alpha f-disp-opaque) f-ac-work)))
+
 ;; Entry point: returns "MEDIA_WEBP_ANIM_ENC_OK" on 0 failures, else errors with failure counts.
 (def main () -> str
   (let* ((f1 (test-geom))
@@ -507,8 +548,9 @@
          (f6 (test-autocrop))
          (f7 (test-cum-dur))
          (f8 (test-refusals))
-         (tot (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ (fx+ f5 f6) (fx+ f7 f8)))))
+         (f9 (test-adversarial-anim-hardening))
+         (tot (fx+ (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ (fx+ f5 f6) (fx+ f7 f8))) f9)))
     (if (fx= tot 0)
       "MEDIA_WEBP_ANIM_ENC_OK"
       (error (cat "MEDIA_WEBP_ANIM_ENC_FAIL f1=" (str f1) " f2=" (str f2) " f3=" (str f3)
-                  " f4=" (str f4) " f5=" (str f5) " f6=" (str f6) " f7=" (str f7) " f8=" (str f8))))))
+                  " f4=" (str f4) " f5=" (str f5) " f6=" (str f6) " f7=" (str f7) " f8=" (str f8) " f9=" (str f9))))))

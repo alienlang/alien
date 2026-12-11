@@ -645,6 +645,43 @@
                   "png-extract-scratch-exact" e6)))
     e7))
 
+;; Adversarial hardening checks: duplicate/misplaced WebP VP8X, compressed PNG iTXt scratch cap, duplicate JPEG SOI.
+(def- test-adversarial-meta-hardening ((base-jpg str) (base-png str) (errs (list str))) -> (list str)
+  (let* ((lim (mm/meta-default-limits))
+         (vp8x-ok (mk-webp-chunk "VP8X" (cat (bytes-byte 0) (cat (rep-byte 0 3) (cat (u24le 3) (u24le 1))))))
+         (vp8x-bad (mk-webp-chunk "VP8X" (cat (bytes-byte 2) (cat (rep-byte 0 3) (cat (u24le 999) (u24le 999))))))
+         (vp8-c (mk-webp-chunk "VP8 " (cat (rep-byte 0 3) (cat (bytes-byte 157) (cat (bytes-byte 1) (cat (bytes-byte 42) (cat (u16le 4) (u16le 2))))))))
+         ;; Duplicate VP8X and misplaced VP8X after VP8 must be rejected on both extract and inject.
+         (w-dup-vp8x (mk-webp-riff (cat vp8x-ok (cat vp8x-bad vp8-c))))
+         (w-mis-vp8x (mk-webp-riff (cat vp8-c vp8x-bad)))
+         (m-xmp (mm/make-mediameta nil nil "<x/>"))
+         (e1 (chk (and (is-err? (mm/media-extract-meta w-dup-vp8x lim))
+                       (is-err? (mm/media-inject-meta w-dup-vp8x m-xmp 'verbatim lim))
+                       (is-err? (mm/media-extract-meta w-mis-vp8x lim))
+                       (is-err? (mm/media-inject-meta w-mis-vp8x m-xmp 'verbatim lim)))
+                  "webp-dup-or-misplaced-vp8x-reject" errs))
+         ;; Compressed PNG iTXt XMP must include zlen in working-memory budget before slicing/inflating.
+         (xmp-body (cat "<xmp>" (cat (rep-byte 65 400) "</xmp>")))
+         (z-xmp (z/zlib-compress-level xmp-body 1))
+         (itxt-z-hdr (cat "XML:com.adobe.xmp" (cat (bytes-byte 0) (cat (bytes-byte 1) (cat (bytes-byte 0) (cat (bytes-byte 0) (bytes-byte 0)))))))
+         (p-zxmp (png-insert-after-ihdr base-png (mk-png-chunk "iTXt" (cat itxt-z-hdr z-xmp))))
+         (cap-x 1024)
+         (wm-x (fx+ (len z-xmp) (fx+ (fx* 3 cap-x) 262144)))
+         (lim-x-ok (mm/make-metalimits 4194304 1048576 cap-x 67108864 67108864 wm-x 2147483648))
+         (lim-x-no (mm/make-metalimits 4194304 1048576 cap-x 67108864 67108864 (fx- wm-x 1) 2147483648))
+         (e2 (chk (and (not (is-err? (mm/media-extract-meta p-zxmp lim-x-ok)))
+                       (is-err? (mm/media-extract-meta p-zxmp lim-x-no)))
+                  "png-itxt-compressed-scratch-exact" e1))
+         ;; Duplicate JPEG SOI (0xFF 0xD8 followed by 0xFF 0xD8 0x00 0x02) must be rejected on extract and inject.
+         (j-dup-soi (cat (cat (bytes-byte 255) (bytes-byte 216))
+                         (cat (cat (bytes-byte 255) (bytes-byte 216))
+                              (cat (cat (bytes-byte 0) (bytes-byte 2))
+                                   (sub base-jpg 2 (len base-jpg))))))
+         (e3 (chk (and (is-err? (mm/media-extract-meta j-dup-soi lim))
+                       (is-err? (mm/media-inject-meta j-dup-soi m-xmp 'verbatim lim)))
+                  "jpeg-dup-soi-reject" e2)))
+    e3))
+
 ;; Encodes a Result Image str using encoder fn f, returning "" on any Err.
 (def- encode-res ((r (res/Result img/Image str)) (f (fn (img/Image) (res/Result str str)))) -> str
   (match r
@@ -671,7 +708,8 @@
          (e4 (test-png-itxt-and-utf8 base-png base-jpg base-webp e3))
          (e5 (test-png-color-and-budgets base-png gray-png e4))
          (e6 (test-webp-and-idempotency base-jpg base-png alpha-webp e5))
-         (e7 (test-adversarial-png base-png e6)))
-    (if (null e7)
+         (e7 (test-adversarial-png base-png e6))
+         (e8 (test-adversarial-meta-hardening base-jpg base-png e7)))
+    (if (null e8)
       "MEDIA_META_OK"
-      (cat "FAIL: " (car (reverse e7))))))
+      (cat "FAIL: " (car (reverse e8))))))
