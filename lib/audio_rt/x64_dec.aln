@@ -251,8 +251,10 @@
   (def- vex-map2-class ((pp i64) (opc i64) (w i64)) -> (list i64)
     (cond
       ((not (fx= pp 1)) nil)
-      ((and (fx= w 0) (or (fx= opc 152) (fx= opc 168) (fx= opc 184))) (list (OP-VFMA) 16 0 0 1)) ;; vfmadd*ps
-      ((and (fx= w 0) (or (fx= opc 153) (fx= opc 169) (fx= opc 185))) (list (OP-VFMA) 4 0 0 1)) ;; vfmadd*ss
+      ((and (fx= w 0) (or (fx= opc 152) (fx= opc 168) (fx= opc 184)
+                          (fx= opc 156) (fx= opc 172) (fx= opc 188))) (list (OP-VFMA) 16 0 0 1)) ;; vfmadd/vfnmadd*ps
+      ((and (fx= w 0) (or (fx= opc 153) (fx= opc 169) (fx= opc 185)
+                          (fx= opc 157) (fx= opc 173) (fx= opc 189))) (list (OP-VFMA) 4 0 0 1)) ;; vfmadd/vfnmadd*ss
       ((or (fx= opc 64) (fx= opc 41)) (list (OP-VINT) 16 0 0 1)) ;; vpmulld / vpcmpeqq
       ((and (fx= w 0) (or (fx= opc 24) (fx= opc 88) (fx= opc 89) (fx= opc 121)))
        (list (OP-VSHUF) 16 0 0 1)) ;; vbroadcastss / vpbroadcastd/q/w
@@ -294,7 +296,8 @@
   (def- vex256-map2-class ((pp i64) (opc i64) (w i64)) -> (list i64)
     (cond
       ((or (not (fx= pp 1)) (not (fx= w 0))) nil)
-      ((or (fx= opc 152) (fx= opc 168) (fx= opc 184)) (list (OP-VFMA) 32 0 0 1)) ;; vfmadd{132,213,231}ps ymm
+      ((or (fx= opc 152) (fx= opc 168) (fx= opc 184)
+           (fx= opc 156) (fx= opc 172) (fx= opc 188)) (list (OP-VFMA) 32 0 0 1)) ;; vfmadd/vfnmadd{132,213,231}ps ymm
       ((or (fx= opc 24) (fx= opc 88)) (list (OP-VSHUF) 4 0 0 1)) ;; vbroadcastss / vpbroadcastd ymm
       (t nil)))
 

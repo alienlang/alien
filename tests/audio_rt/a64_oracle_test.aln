@@ -327,27 +327,89 @@
     (sc/program-build k 0 nil nil (list bk) (list (sc/make-delayspec "dl" "n0"))
                       (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil cs nil)))
 
-;; `adsp_licm_hyg`: `%l_0` fresh-prefix collision + hoisted mid-block EV-PARAM + both SIf arms + IVar (`fused`).
+;; Build `k` sequential `SLet q_i = u0_0_x + (i+1)*0.0625` bindings keeping eval depth `<= 2` (fills NEON pool through `v3`).
+(def- mk-q-lets ((i i64) (n i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
+  (if (fx>= i n) (reverse acc)
+    (mk-q-lets (fx+ i 1) n
+      (cons (ir/SLet (cat "q" (str i)) (ir/TF32)
+              (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XVar "u0_0_x")
+                        (ir/XF32 (fe/f32-bits (f64* (f64 (fx+ i 1)) 0.0625)))))
+            acc))))
+
+;; Build sequential `SSet q_acc = q_acc + q_i` additions keeping eval depth `<= 2`.
+(def- mk-q-sums ((i i64) (n i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
+  (if (fx>= i n) (reverse acc)
+    (mk-q-sums (fx+ i 1) n
+      (cons (ir/SSet "q_acc" (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XVar "q_acc") (ir/XVar (cat "q" (str i))))) acc))))
+
+;; M6-4 AArch64 NEON regression statements (depth `<= 2`, `vlim == 25`): 25 live NEON locals (`v3` occupied)
+;; across a 4-splat `xcorr-multi` loop + `fmsub` (`FNeg` FMA) + odd-tail (`n=11`) NEON bulk copy!
+(def- m64-a64-v3-stmts () -> (list ir/Stmt)
+  (let* ((f32 (ir/TF32)) (f32x4 (ir/TF32x4))
+         (k4 (ir/IMulc 4 (ir/IVar "k")))
+         (mk-fma (lambda ((snm str) (ynm str)) -> ir/Stmt
+                   (ir/SSet "v3_ac" (ir/XFma f32x4 (ir/XVar snm) (ir/XLoad f32x4 ynm k4) (ir/XVar "v3_ac"))))))
+    (append
+      (list
+        (ir/SFor "wi" 8 (list (ir/SStore f32 "v3_s" (ir/IVar "wi") (ir/XVar "u0_0_x"))))
+        (ir/SFor "wj" 16
+          (list (ir/SStore f32 "v3_y0" (ir/IVar "wj") (ir/XF32 (fe/f32-bits 0.125)))
+                (ir/SStore f32 "v3_y1" (ir/IVar "wj") (ir/XF32 (fe/f32-bits 0.25)))
+                (ir/SStore f32 "v3_y2" (ir/IVar "wj") (ir/XF32 (fe/f32-bits 0.375)))
+                (ir/SStore f32 "v3_y3" (ir/IVar "wj") (ir/XF32 (fe/f32-bits 0.5)))))
+        ;; Non-multiple-of-4 (`n=11`) bulk copy (`2x4` NEON + `3` scalar tail).
+        (ir/SFor "ci" 11 (list (ir/SStore f32 "v3_cp" (ir/IVar "ci") (ir/XLoad f32 "v3_y0" (ir/IAdd (ir/IVar "ci") (ir/IConst 2))))))
+        (ir/SLet "v3_ac" f32x4 (ir/XSplat f32x4 (ir/XF32 0))))
+      (append
+        (mk-q-lets 0 24 nil)
+        (append
+          (list
+            (ir/SFor "k" 2
+              (list (ir/SLet "xs0" f32x4 (ir/XSplat f32x4 (ir/XLoad f32 "v3_s" (ir/IAdd k4 (ir/IConst 0)))))
+                    (ir/SLet "xs1" f32x4 (ir/XSplat f32x4 (ir/XLoad f32 "v3_s" (ir/IAdd k4 (ir/IConst 1)))))
+                    (ir/SLet "xs2" f32x4 (ir/XSplat f32x4 (ir/XLoad f32 "v3_s" (ir/IAdd k4 (ir/IConst 2)))))
+                    (ir/SLet "xs3" f32x4 (ir/XSplat f32x4 (ir/XLoad f32 "v3_s" (ir/IAdd k4 (ir/IConst 3)))))
+                    (funcall mk-fma "xs0" "v3_y0")
+                    (funcall mk-fma "xs1" "v3_y1")
+                    (funcall mk-fma "xs2" "v3_y2")
+                    (funcall mk-fma "xs3" "v3_y3")))
+            (ir/SLet "q_acc" f32 (ir/XHadd f32x4 (ir/XVar "v3_ac"))))
+          (append
+            (mk-q-sums 0 24 nil)
+            (list
+              (ir/SLet "fnm" f32 (ir/XFma f32 (ir/XFUn (ir/FNeg) f32 (ir/XVar "u0_0_x"))
+                                          (ir/XLoad f32 "v3_cp" (ir/IConst 10)) (ir/XVar "q_acc"))))))))))
+
+;; `adsp_licm_hyg`: `%l_0` fresh-prefix collision + hoisted mid-block EV-PARAM + both SIf arms + IVar + M6-4 `v3` preservation (`fused`).
 (def- licm-hyg-program () -> sc/Program
   (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
-         (regs (list (ir/make-region "pr" (ir/EF32) 2 16 (ir/KParam) "")))
-         (body (list (ir/SLet "%l_0" f32 (ir/XLoad f32 "pr" (ir/IConst 1)))
-                     (ir/SLet "u0_0_x" f32 (ir/XIn 0))
-                     (ir/SLet "outv" f32 (ir/XF32 0))
-                     (ir/SFor "i" 2
-                       (list (ir/SLet "x" f32 (ir/XF32 (fe/f32-bits 1.0)))
-                             (ir/SLet "t_a" f32 (ir/XIn 0))
-                             (ir/SLet "j" i32 (ir/XInt i32 1))
-                             (ir/SIf (ir/XICmp (ir/ILtS) i32 (ir/XIdx (ir/IVar "i")) (ir/XInt i32 1))
-                               (list (ir/SLet "a" f32 (ir/XF32 (fe/f32-bits 9.0)))
-                                     (ir/SSet "outv" (ir/XFBin (ir/FAdd) f32 (ir/XVar "t_a")
-                                                       (ir/XLoad f32 "pr" (ir/IMask 1 (ir/IVar "j"))))))
-                               (list (ir/SLet "a" f32 (ir/XF32 (fe/f32-bits 2.0)))
-                                     (ir/SSet "outv" (ir/XFBin (ir/FAdd) f32 (ir/XVar "outv")
-                                                       (ir/XFBin (ir/FAdd) f32 (ir/XVar "a") (ir/XVar "x"))))))))
-                     (ir/SOut 0 (ir/XFBin (ir/FAdd) f32
-                                  (ir/XFBin (ir/FAdd) f32 (ir/XVar "u0_0_x") (ir/XVar "%l_0"))
-                                  (ir/XVar "outv")))))
+         (regs (list (ir/make-region "pr" (ir/EF32) 2 16 (ir/KParam) "")
+                     (ir/make-region "v3_s" (ir/EF32) 8 16 (ir/KScratch) "n0")
+                     (ir/make-region "v3_y0" (ir/EF32) 16 16 (ir/KScratch) "n0")
+                     (ir/make-region "v3_y1" (ir/EF32) 16 16 (ir/KScratch) "n0")
+                     (ir/make-region "v3_y2" (ir/EF32) 16 16 (ir/KScratch) "n0")
+                     (ir/make-region "v3_y3" (ir/EF32) 16 16 (ir/KScratch) "n0")
+                     (ir/make-region "v3_cp" (ir/EF32) 11 16 (ir/KScratch) "n0")))
+         (body (append
+                 (list (ir/SLet "%l_0" f32 (ir/XLoad f32 "pr" (ir/IConst 1)))
+                       (ir/SLet "u0_0_x" f32 (ir/XIn 0))
+                       (ir/SLet "outv" f32 (ir/XF32 0))
+                       (ir/SFor "i" 2
+                         (list (ir/SLet "x" f32 (ir/XF32 (fe/f32-bits 1.0)))
+                               (ir/SLet "t_a" f32 (ir/XIn 0))
+                               (ir/SLet "j" i32 (ir/XInt i32 1))
+                               (ir/SIf (ir/XICmp (ir/ILtS) i32 (ir/XIdx (ir/IVar "i")) (ir/XInt i32 1))
+                                 (list (ir/SLet "a" f32 (ir/XF32 (fe/f32-bits 9.0)))
+                                       (ir/SSet "outv" (ir/XFBin (ir/FAdd) f32 (ir/XVar "t_a")
+                                                         (ir/XLoad f32 "pr" (ir/IMask 1 (ir/IVar "j"))))))
+                                 (list (ir/SLet "a" f32 (ir/XF32 (fe/f32-bits 2.0)))
+                                       (ir/SSet "outv" (ir/XFBin (ir/FAdd) f32 (ir/XVar "outv")
+                                                         (ir/XFBin (ir/FAdd) f32 (ir/XVar "a") (ir/XVar "x")))))))))
+                 (append
+                   (m64-a64-v3-stmts)
+                   (list (ir/SLet "o_pre" f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "u0_0_x") (ir/XVar "%l_0")))
+                         (ir/SLet "o_mid" f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "o_pre") (ir/XVar "outv")))
+                         (ir/SOut 0 (ir/XFBin (ir/FAdd) f32 (ir/XVar "o_mid") (ir/XVar "fnm")))))))
          (k (ir/make-kernel "adsp_licm_hyg" 16 1 1 (list 48000) 4 8 4 t 16384 regs
               (list (ir/make-step "n0" (ir/SKFrame) 1 1 body)))))
     (sc/program-build k 0
