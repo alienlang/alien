@@ -1,6 +1,6 @@
 # AlienOS Desktop Shell V2 Design: Interactive WM 2.0, Verified App Store, Freestanding Alien Bare-Metal KVM/AArch64 Compositor, and Live Media DSP
 
-Status: approved (v15.1). Closed after 15 rounds of 3-way adversarial design review (Neon: APPROVE 0C/0H/0M/0L; Opus 5.5: APPROVE 0C/0H/0M/0L; Sol R15 escalation resolved under Gemini 4 Neon review-outcome authority per `docs/DESIGN-REVIEW.md` Section 2 by folding in all four remaining findings `R13-2` [`acq_settled` separation], `R14-1` [`960`-sample connected zero-padding flush tail], `R15-1` [common fenced publication cut for local & grant clipboard reads], and `R15-2` [strict in-order `q === nextExpected` meter check] with named wave gates and approving).
+Status: implemented on `main` (approved v15.1; all three waves V2-1, V2-2, and V2-3 landed with independent cross-model adversarial reviews and full Lean 4 / Node v24 / KVM verification). Closed design review after 15 rounds of 3-way adversarial review (Neon: APPROVE 0C/0H/0M/0L; Opus 5.5: APPROVE 0C/0H/0M/0L; Sol R15 escalation resolved under Gemini 4 Neon review-outcome authority per `docs/DESIGN-REVIEW.md` Section 2 by folding in all four remaining findings `R13-2` [`acq_settled` separation], `R14-1` [`960`-sample connected zero-padding flush tail], `R15-1` [common fenced publication cut for local & grant clipboard reads], and `R15-2` [strict in-order `q === nextExpected` meter check] with named wave gates and approving).
 
 ## 1. Scope, Goals, and Non-Goals
 
