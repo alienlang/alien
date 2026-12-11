@@ -1352,7 +1352,7 @@ func xaBeWasmMkFx(fn any, dm any, flm any, rtP any, mc any) any {
 	sl := xaBeWasmAssignSlots(mapKeys(across), across, map[any]any{}, 0)
 	srm := xaBeWasmSlotResMap(alHead(sl), across, uses, blks)
 	vpair := xaBeWasmVpairPlan(blks, nb, nth(1, al), valtbl, uses, srm, alHead(sl))
-	mchk := xaBeWasmMchkPlan(blks, infos, nb, scfg, alGet(mc, "nogc"), valtbl)
+	mchk := xaBeWasmMchkPlan(blks, infos, nb, scfg, alGet(mc, "nogc"), valtbl, alHead(vpair))
 	ilb := func() any { if (scfg == nil) { return nil }; return nth(4, scfg) }()
 	useTlim8 := ((!(alTruthy(xaBeWasmO(mc, "compact")))) &&
 		(!alTruthy(rtP)) &&

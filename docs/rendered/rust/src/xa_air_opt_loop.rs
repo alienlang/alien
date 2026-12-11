@@ -3497,21 +3497,7 @@ pub fn xa_air_opt_loop_factor(lp: Val, iv: Val, fx: Val) -> Val {
         blocks,
         vec![None, None, None]
     );
-    if ((xa_list_len(bids) > 4) ||
-        (n > 16) ||
-        al_truthy(&(nth(0, sum_2))) ||
-        al_truthy(&(nth(1, sum_2))) ||
-        al_truthy(&(nth(2, sum_2)))) {
-        0
-    } else if (!(al_truthy(&(xa_air_opt_loop_no_cold_p(bids, blocks))))) {
-        0
-    } else if (!(al_truthy(&(xa_air_opt_loop_closed_p(bids, lp[0], lp[1], blocks, fx[1]))))) {
-        0
-    } else if (n <= 10) {
-        4
-    } else {
-        2
-    }
+    xa_word_loop_unroll_factor(bids, blocks, n, sum_2, lp, fx)
 }
 
 /// Clones the loop `f` times: returns (copies . taken) with copies a list of #(blocks bmap vmap).
@@ -3534,7 +3520,14 @@ pub fn xa_air_opt_loop_unroll_copy(cl: Val, next_hn: Val, lp: Val, iv: Val, fx: 
     let hb = xa_air_opt_loop_find_named(cl[0], hn);
     let tref = nth((if al_truthy(&(iv[11])) { 2 } else { 1 }), xa_air_term_args(xa_air_blk_term(hb)));
     let hb2 = if cu.is_none() {
-        xa_air_opt_loop_with(hb, xa_air_blk_insts(hb), xa_air_opt_loop_jump(tref))
+        xa_air_mk_blk(
+            -1,
+            xa_air_blk_name(hb),
+            xa_word_loop_strip_range_params(xa_air_blk_params(hb), None),
+            xa_air_blk_insts(hb),
+            xa_air_opt_loop_jump(tref),
+            xa_air_blk_attrs(hb)
+        )
     } else {
         xa_air_opt_loop_unroll_head(hb, tref, lp, iv, vmap, lm, cu)
     };
@@ -4023,7 +4016,9 @@ pub fn xa_air_opt_loop_phases(fn_: Val) -> Val {
     let fx0 = xa_air_opt_loop_fcx(fn_);
     let f0 = (if fx0.is_none() { fn_ } else { xa_air_opt_loop_prop_facts_fx(fn_, fx0) });
     let p1 = xa_air_opt_loop_phase_c(sym("bce"), f0, HashMap::new(), 0, 6, (if al_eq(f0, fn_) { cons(fn_, fx0) } else { None }));
-    let f1 = (if (nth(2, p1) > 0) { xa_air_opt_l_fn_core(nth(0, p1)) } else { nth(0, p1) });
+    let f1a = (if (nth(2, p1) > 0) { xa_air_opt_l_fn_core(nth(0, p1)) } else { nth(0, p1) });
+    let f1b = (if (nth(2, p1) > 0) { xa_word_l_bce_sar_fn(f1a) } else { f1a });
+    let f1 = (if al_eq(f1b, f1a) { f1a } else { xa_air_opt_l_fn_core(f1b) });
     let no_vec = xa_air_opt_licm_tag_p(xa_air_fn_attrs(f1), "no-loop-vec");
     let pv = if al_truthy(&(no_vec)) {
         vec![f1, nth(1, p1), nth(2, p1)]
@@ -4064,7 +4059,7 @@ pub fn xa_air_opt_loop_fn(fn_: Val) -> Val {
         if (nth(1, r) == 0) {
             fn_
         } else {
-            xa_air_opt_licm_fn(xa_air_opt_l_fn_core(nth(0, r)))
+            xa_word_loop_post_opt(nth(0, r))
         }
     }
 }

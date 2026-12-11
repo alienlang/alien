@@ -4245,25 +4245,17 @@ xa_be_wasm_vmem_addr32(Base, Off, Fx, Mc, Acc) ->
             [A, al_cdr(R1), 0]
     end.
 
-%% True when a 32-byte `vpair` access `(base, off)` in the current block is proven in-bounds by a hoisted loop preheader.
+%% True when the 32-byte `vpair` access at instruction key `k0` is proven in-bounds by a hoisted loop preheader.
 % local
-xa_be_wasm_vpair_skip_p(Bop, Oop, Fx) ->
-    Bi = maps:get("cur-bi", Fx, nil),
-    case ((not (Bi =:= nil orelse Bi =:= [])) andalso
-        (xa_air_v_op_tag(Bop) =:= var) andalso
-        (xa_air_v_op_tag(Oop) =:= var)) of
-        true ->
-            Vk = (al_str(Bi) ++ ":" ++ al_str(xa_air_v_op_arg1(Bop)) ++ ":" ++ al_str(xa_air_v_op_arg1(Oop))),
-            Vp1 = maps:get("vp-skip", Fx, nil),
-            Sp = maps:get("mchk-span", Fx, nil),
-            Vp2 = case (Sp =:= nil orelse Sp =:= []) of
-                true -> nil;
-                false -> maps:get("vp-skip", Sp, nil)
-            end,
-            (((not (Vp1 =:= nil orelse Vp1 =:= [])) andalso (not al_null(maps:get(Vk, Vp1, nil)))) orelse
-                ((not (Vp2 =:= nil orelse Vp2 =:= [])) andalso (not al_null(maps:get(Vk, Vp2, nil)))));
-        false -> nil
-    end.
+xa_be_wasm_vpair_skip_p(K0, Fx) ->
+    Vp1 = maps:get("vp-skip", Fx, nil),
+    Sp = maps:get("mchk-span", Fx, nil),
+    Vp2 = case (Sp =:= nil orelse Sp =:= []) of
+        true -> nil;
+        false -> maps:get("vp-skip", Sp, nil)
+    end,
+    (((not (Vp1 =:= nil orelse Vp1 =:= [])) andalso (not al_null(maps:get(K0, Vp1, nil)))) orelse
+        ((not (Vp2 =:= nil orelse Vp2 =:= [])) andalso (not al_null(maps:get(K0, Vp2, nil))))).
 
 %% Emit a fused 2x128-bit `v.load` or `v.store` pair sharing one checked (or preheader-proven) i32 pointer.
 xa_be_wasm_emit_vpair(Ins0, Ins1, Bi, Ii, Fx, Mc, Acc) ->
@@ -4278,7 +4270,7 @@ xa_be_wasm_emit_vpair(Ins0, Ins1, Bi, Ii, Fx, Mc, Acc) ->
     Unck = ((not (Skip =:= nil orelse Skip =:= [])) andalso
         (not al_null(maps:get(K0, Skip, nil))) andalso
         (not al_null(maps:get(al_wrap((K0 + 1)), Skip, nil)))),
-    R0 = case al_truthy(xa_be_wasm_vpair_skip_p(Bop, Oop, Fx)) of
+    R0 = case al_truthy(xa_be_wasm_vpair_skip_p(K0, Fx)) of
         true -> Rb = xa_be_wasm_op(Bop, 126, nil, Fx, Mc, Acc),
         Ro = xa_be_wasm_op(Oop, 126, nil, Fx, al_cdr(Rb), xa_obj_wasm_op(167, al_car(Rb))),
         [xa_obj_wasm_op(106, xa_obj_wasm_op(167, al_car(Ro))), al_cdr(Ro), 0];

@@ -3575,7 +3575,13 @@ function xaBeA64PeepPairCopy16(xs, x16Ok, x17Ok) {
         const dq = ((al_mod(dlo, 8n) === 0n) ? al_div(dlo, 8n) : 999n);
         const dqOk = (
           al_bool((dq >= -64n)) &&
-          (al_bool((dq <= 63n)) && (al_bool((!(nth(3n, m1) === 28n))) || al_bool((dlo >= 232n))))
+          (
+            al_bool((dq <= 63n)) &&
+            (
+              (al_bool((!(nth(3n, m1) === 28n))) || al_bool((dlo >= 232n))) &&
+              al_bool((!((nth(3n, m1) === 29n) && (dlo >= -16n) && (dlo <= 8n))))
+            )
+          )
         );
         if ((!al_truthy(dqOk))) {
           return null;
@@ -6707,7 +6713,10 @@ function xaBeA64PostFindCsetDef(revTail, bop, r, rbit, tgt, fuel, midsFwd) {
       al_equal(nth(1n, ins), r) &&
       al_equal(nth(4n, ins), 0n) &&
       (nth(2n, ins) < 31n) &&
-      al_truthy(xaBeA64PostMidsNoWriteP(midsFwd, xaBeA64PeepGbit(nth(2n, ins)))))) {
+      ((midsFwd === null) ||
+        ((nth(2n, ins) >= 0n) &&
+          (nth(2n, ins) <= 28n) &&
+          al_truthy(xaBeA64PostMidsNoWriteP(midsFwd, xaBeA64PeepGbit(nth(2n, ins)))))))) {
       const bit = (al_wrap((64n - nth(3n, ins))) & 63n);
       return cons(
         [(al_eq(bop, sym("cbz")) ? sym("tbz") : sym("tbnz")), nth(2n, ins), bit, tgt],
@@ -6760,13 +6769,14 @@ function xaBeA64PostFlagsDeadFtP(nextFwd, flagM) {
 function xaBeA64PostB1Step(ins, b1m) {
   const op = head(ins);
   const ud = xaBeA64PeepLiveUd(ins, 477630463n, 477626369n, null);
-  const d = (al_eq(op, sym("movk")) ? xaBeA64PeepGbit(nth(1n, ins)) : ((ud === 536870911n) ? 536870911n : (ud >> 29n)));
+  const d = (al_eq(op, sym("movk")) ? xaBeA64PeepGbit(nth(1n, ins)) : ((al_eq(op, sym("bl")) || al_eq(op, sym("blr"))) ? ((ud >> 29n) | 262144n) : ((ud === 536870911n) ? 536870911n : (ud >> 29n))));
   const b1a = (b1m & (536870911n ^ d));
   if ((al_eq(op, sym("cset")) && (nth(1n, ins) < 29n))) {
     return (b1a | xaBeA64PeepGbit(nth(1n, ins)));
   } else if ((al_eq(op, sym("movz")) &&
     (nth(1n, ins) < 29n) &&
     (nth(3n, ins) === 0n) &&
+    (nth(2n, ins) >= 0n) &&
     (nth(2n, ins) <= 1n))) {
     return (b1a | xaBeA64PeepGbit(nth(1n, ins)));
   } else if ((al_eq(op, sym("and-bm")) &&

@@ -2156,6 +2156,11 @@ private fun xaBeA64SvNomvSafeP(xs: Any?): Any? {
             ((op == "ldr-x" || op == "ldur-x") && nth(2L, ins) == 28L && nth(3L, ins) == 224L) -> {
                 return null
             }
+            ((op == "ldp-off" || op == "stp-off") &&
+                nth(3L, ins) == 28L &&
+                (nth(4L, ins) == 27L || nth(4L, ins) == 28L)) -> {
+                return null
+            }
             ((op == "str-x" || op == "stur-x") &&
                 nth(2L, ins) == 28L &&
                 nth(3L, ins) == 224L &&

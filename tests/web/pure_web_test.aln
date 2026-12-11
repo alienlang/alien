@@ -199,7 +199,27 @@
          (chk "patch-reject-unprefixed-name" (not (wh/html-patch-attr-ok-p 'input "name" "submit")))
          (chk "patch-allow-prefixed-id" (wh/html-patch-attr-ok-p 'div "id" "u-item1"))
          (chk "patch-reject-bad-url" (not (wh/html-patch-attr-ok-p 'a "href" "java\tscript:1")))
-         (chk "patch-allow-safe-url" (wh/html-patch-attr-ok-p 'a "href" "https://example.com")))))
+         (chk "patch-allow-safe-url" (wh/html-patch-attr-ok-p 'a "href" "https://example.com"))
+         (chk "patch-reject-meta-data" (not (wh/html-patch-attr-ok-p 'meta "data-x" "1")))
+         (chk "patch-reject-link-aria" (not (wh/html-patch-attr-ok-p 'link "aria-label" "1")))
+         (chk "patch-reject-long-attr" (not (wh/html-patch-attr-ok-p 'div "this-attr-name-is-over-16-bytes" "1")))
+         (chk "rcdata-hfrag-depth-cap"
+           (equal (wh/html-render (wh/HElem 'textarea nil (list (nest-hfrag 200 (wh/HText "boom")))))
+                  "<textarea></textarea>"))
+         (chk "dx-litend-16mib-cap"
+           (let* ((f0 (wh/html-dx-frame (vec) (vec)))
+                  (inner (wh/html-dx-frame (vec) (vec (wh/DxRep (rep-dx-frames f0 1000 nil)))))
+                  (outer (wh/html-dx-frame (vec) (vec (wh/DxRep (rep-dx-frames inner 2000 nil)))))
+                  (doc (wh/html-dx-render "[#[#o#c]]" outer 256)))
+             (fx= (wh/safehtml-byte-len doc) 0))))))
+
+;; Wraps nd in k nested HFrag nodes for RCDATA depth-cap tests.
+(def- nest-hfrag ((k i64) (nd wh/HtmlNode)) -> wh/HtmlNode
+  (if (fx<= k 0) nd (nest-hfrag (fx- k 1) (wh/HFrag (list nd)))))
+
+;; Builds a list of k copies of DxFrame f.
+(def- rep-dx-frames ((f wh/DxFrame) (k i64) (acc (list wh/DxFrame))) -> (list wh/DxFrame)
+  (if (fx<= k 0) acc (rep-dx-frames f (fx- k 1) (cons f acc))))
 
 ;; 4. Middleware: CORS, CSP+form-action, JWT pinned alg, __Host- AEAD cookies, 3-check CSRF, BREACH guard.
 (def- test-middleware () -> bool
@@ -373,6 +393,13 @@
          ;; Exceeding previously granted C->S credit during DRAINING_EARLY must fail!
          (st-over (alnr/alnr-stream-on-client-frame st2 4 0 80))
          (st3 (match (alnr/alnr-stream-on-client-frame st2 5 1 0) ((res/Ok s) s) ((res/Err _) (error "st3"))))
+         ;; Negative body-len credit inflation, CANCEL on CLOSED, STREAM_END without FIN, negative HTTP rec offset, RESP_OK credit cap
+         (st-neg (alnr/alnr-stream-on-client-frame st2 4 0 -10))
+         (st-end-nofin (alnr/alnr-stream-on-client-frame st2 5 0 0))
+         (st-cancel-closed (alnr/alnr-stream-on-client-frame st3 6 0 0))
+         (rec-neg-off (alnr/alnr-decode-http-stream-rec (alnr/alnr-encode-http-stream-rec 4 "hi") -1 1024))
+         (ro-huge-cred (alnr/alnr-decode-resp-ok (cat (bytes-u32 999999) (bytes-u32 4096) (bytes-byte 0) (bytes-byte 0) (bytes-u32 0))))
+         (bad-utf8-goaway (alnr/alnr-encode-goaway 1 0 (cat (bytes-byte 255) (bytes-byte 254))))
          ;; HAS_DEADLINE=0 with nonzero deadline must fail closed
          (bad-dl (alnr/alnr-encode-req-open (alnr/make-alnrreqopen 1 1 99 500 1 4096 nil "") nil))
          ;; ABV1 61-bit i61 boundaries + out-of-range bits 60..63 rejection
@@ -413,6 +440,12 @@
     (and (chk "alnr-draining-early-state" (match (alnr/streamtrack-state st1) ((alnr/StDrainingEarly) t) (_ nil)))
          (chk "alnr-draining-early-credit-enforce" (match st-over ((res/Err _) t) (_ nil)))
          (chk "alnr-draining-early-closed" (match (alnr/streamtrack-state st3) ((alnr/StClosed) t) (_ nil)))
+         (chk "alnr-neg-body-len-reject" (match st-neg ((res/Err _) t) (_ nil)))
+         (chk "alnr-stream-end-nofin-reject" (match st-end-nofin ((res/Err _) t) (_ nil)))
+         (chk "alnr-cancel-closed-reject" (match st-cancel-closed ((res/Err _) t) (_ nil)))
+         (chk "alnr-http-rec-neg-off-reject" (match rec-neg-off ((res/Err _) t) (_ nil)))
+         (chk "alnr-resp-ok-credit-cap-reject" (match ro-huge-cred ((res/Err _) t) (_ nil)))
+         (chk "alnr-goaway-bad-utf8-reject" (match bad-utf8-goaway ((res/Err _) t) (_ nil)))
          (chk "alnr-has-deadline-0-reject" (match bad-dl ((res/Err _) t) (_ nil)))
          (chk "abv-i61-min" (match (alnr/abv-dec-i61 min-b (alnr/abv-budget-new min-b)) ((res/Ok p) (fx= (car p) -1152921504606846976)) (_ nil)))
          (chk "abv-i61-max" (match (alnr/abv-dec-i61 max-b (alnr/abv-budget-new max-b)) ((res/Ok p) (fx= (car p) 1152921504606846975)) (_ nil)))

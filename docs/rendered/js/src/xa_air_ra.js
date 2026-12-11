@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 277 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 290 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -8,16 +8,14 @@ const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only n
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a, b) { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -39,7 +37,8 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_vec_ref(v, i) { // negative i counts from the end; out of range is an error
@@ -1869,22 +1868,28 @@ function xaAirRaBridgeIsX642addrP(opstr) {
                     (
                       al_equal(opstr, "l.sub.ovf") ||
                       (
-                        al_equal(opstr, "h.fx.add") ||
+                        al_equal(opstr, "l.add.c") ||
                         (
-                          al_equal(opstr, "h.fx.sub") ||
+                          al_equal(opstr, "l.sub.c") ||
                           (
-                            al_equal(opstr, "h.fx.and") ||
+                            al_equal(opstr, "h.fx.add") ||
                             (
-                              al_equal(opstr, "h.fx.or") ||
+                              al_equal(opstr, "h.fx.sub") ||
                               (
-                                al_equal(opstr, "h.fx.xor") ||
+                                al_equal(opstr, "h.fx.and") ||
                                 (
-                                  al_equal(opstr, "l.fadd") ||
+                                  al_equal(opstr, "h.fx.or") ||
                                   (
-                                    al_equal(opstr, "l.fsub") ||
+                                    al_equal(opstr, "h.fx.xor") ||
                                     (
-                                      al_equal(opstr, "l.fmul") ||
-                                      (al_equal(opstr, "l.fdiv") || (al_equal(opstr, "l.fmin") || al_equal(opstr, "l.fmax")))
+                                      al_equal(opstr, "l.fadd") ||
+                                      (
+                                        al_equal(opstr, "l.fsub") ||
+                                        (
+                                          al_equal(opstr, "l.fmul") ||
+                                          (al_equal(opstr, "l.fdiv") || (al_equal(opstr, "l.fmin") || al_equal(opstr, "l.fmax")))
+                                        )
+                                      )
                                     )
                                   )
                                 )
@@ -3246,7 +3251,7 @@ function xaAirRaTgtColdCallsP(target) {
 
 /**
  * `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on targets with cold-safepoint calls
- * (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than two calls, or it has a
+ * (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than 24 calls, or it has a
  * handler, catch or arena region.
  */
 function xaAirRaXcMarkExitCalls(airFn, target) {
@@ -4349,6 +4354,252 @@ function xaAirRaRpoSortHot(ss, al, acc) {
   } else {
     const s = head(ss);
     return xaAirRaRpoSortHot(tail(ss), al, xaAirRaRpoInsDepth(s, xaAirRaRpoEdgeDepth(s, al), al, acc, null));
+  }
+}
+
+/** Builds full per-register occupancy lists `(end . (ranges . iv))` from all register-assigned intervals in `ivs`. */
+// local
+function xaAirRaLxRefillOcc(ivs, locMap, idxM, occ) {
+  if ((ivs === null)) {
+    return occ;
+  } else {
+    const iv = head(ivs);
+    const s = al_vec_ref(iv, 2n);
+    const loc = ((s < 0n) ? null : (locMap.get(al_vec_ref(iv, 0n)) ?? null));
+    const i = (stringp(loc) ? (idxM.get(loc) ?? null) : null);
+    return xaAirRaLxRefillOcc(tail(ivs), locMap, idxM, (
+      (i === null)
+        ? occ
+        : vecSet(occ, i, cons(cons(al_vec_ref(iv, 3n), cons(xaAirRaIvRanges(iv), iv)), al_vec_ref(occ, i)))
+    ));
+  }
+}
+
+/** Tags each spilled interval with negated spill weight so `xa-air-ra-sort-car` orders heaviest spills first. */
+// local
+function xaAirRaLxRefillTag(spills, wm, acc) {
+  if ((spills === null)) {
+    return xaAirRaSortCar(acc);
+  } else {
+    const iv = head(spills);
+    return xaAirRaLxRefillTag(tail(spills), wm, cons(cons(al_wrap((0n - xaAirRaIvWeight(al_vec_ref(iv, 0n), wm))), iv), acc));
+  }
+}
+
+/** Picks the first register in `cands` present in `elig` whose full occupancy list in `occ` does not meet `rs`, or -1. */
+// local
+/** @param {bigint} elig @returns {bigint} */
+function xaAirRaLxRefillPick(cands, elig, occ, rs) {
+  if ((cands === null)) {
+    return -1n;
+  } else {
+    const r = head(cands);
+    if (((!((elig & al_wrap((1n << (r & 63n)))) === 0n)) &&
+      al_truthy(xaAirRaLxFitsAllP(al_vec_ref(occ, r), rs)))) {
+      return r;
+    } else {
+      return xaAirRaLxRefillPick(tail(cands), elig, occ, rs);
+    }
+  }
+}
+
+/** Retries spilled intervals against full occupancy after eviction freed earlier holes (preferring zero-new-save regs). */
+// local
+/** @param {bigint} used */
+function xaAirRaLxRefillLoop(pairs, cx, locMap, occ, used, rem) {
+  if ((pairs === null)) {
+    return [locMap, rem, used];
+  } else {
+    const p = head(pairs);
+    const w = al_wrap((0n - head(p)));
+    const iv = tail(p);
+    const s = al_vec_ref(iv, 2n);
+    const code0 = ((s < 0n) ? null : xaAirRaLxCandCode(iv, al_vec_ref(cx, 3n)));
+    if ((code0 === null)) {
+      return xaAirRaLxRefillLoop(tail(pairs), cx, locMap, occ, used, cons(iv, rem));
+    } else {
+      const rs = xaAirRaIvRanges(iv);
+      const rp = al_vec_ref(cx, 12n);
+      const valP = al_bool((code0 === 1n));
+      const hot = (al_truthy(valP) ? ((!(rp === null)) ? xaAirRaRawHotP(rp, rs) : null) : null);
+      const code = (al_truthy(hot) ? 9n : code0);
+      const cands = al_vec_ref(al_vec_ref(cx, 6n), code);
+      const pmask = al_vec_ref(cx, 7n);
+      const cmask = (al_truthy(hot) ? al_vec_ref(pmask, 0n) : ((al_truthy(valP) && (al_vec_ref(cx, 13n)).has(xaAirRaIvClass(iv))) ? xaAirRaBmAndnot(al_vec_ref(pmask, 1n), al_vec_ref(pmask, 0n)) : al_vec_ref(pmask, code)));
+      const elig = xaAirRaBmAndnot(cmask, xaAirRaLxClobMask(iv, cx));
+      const elig1 = (elig & (al_vec_ref(cx, 10n) | used));
+      const fi = xaAirRaLxCandIdx(al_vec_ref(iv, 6n), al_vec_ref(cx, 5n), elig1);
+      const r0 = (((fi >= 0n) && al_truthy(xaAirRaLxFitsAllP(al_vec_ref(occ, fi), rs))) ? fi : ((!(elig1 === 0n)) ? xaAirRaLxRefillPick(cands, elig1, occ, rs) : -1n));
+      const r = (
+        ((r0 < 0n) && (w >= 40n) && (!(elig === elig1)))
+          ? xaAirRaLxRefillPick(cands, elig, occ, rs)
+          : r0
+      );
+      if ((r < 0n)) {
+        return xaAirRaLxRefillLoop(tail(pairs), cx, locMap, occ, used, cons(iv, rem));
+      } else {
+        return xaAirRaLxRefillLoop(tail(pairs), cx, mapPut(locMap, al_vec_ref(iv, 0n), al_vec_ref(al_vec_ref(cx, 4n), r)), vecSet(occ, r, cons(cons(al_vec_ref(iv, 3n), cons(rs, iv)), al_vec_ref(occ, r))), (used | al_wrap((1n << (r & 63n)))), rem);
+      }
+    }
+  }
+}
+
+/**
+ * Post-eviction spill refill: when the linear scan ran eviction and left spills, earlier-spilled intervals may now
+ * fit in registers whose blocking occupant was later evicted by a non-overlapping denser interval. Zero cost otherwise.
+ */
+function xaAirRaLxRefillSpills(sortedIvs, cx, st) {
+  const spills = al_vec_ref(st, 2n);
+  const wm = al_vec_ref(st, 3n);
+  if (((spills === null) || vecp(wm))) {
+    return st;
+  } else {
+    const n = al_len(al_vec_ref(cx, 4n));
+    const occ = xaAirRaLxRefillOcc(sortedIvs, al_vec_ref(st, 0n), al_vec_ref(cx, 5n), xaAirListToVec(xaAirRaLxNils(n, null)));
+    const res = xaAirRaLxRefillLoop(xaAirRaLxRefillTag(spills, wm, null), cx, al_vec_ref(st, 0n), occ, al_vec_ref(st, 4n), null);
+    return [nth(0n, res), al_vec_ref(st, 1n), nth(1n, res), wm, nth(2n, res), al_vec_ref(st, 5n)];
+  }
+}
+
+/** True when AIR-L instruction `ins` is an x86-64 RIP-relative global constant (`imm-t`, `imm-sym`, or empty `imm-str`). */
+// local
+function xaAirRaRematRipP(ins) {
+  return (
+    (!(ins === null))
+      ? (
+        al_equal(al_str(xaAirInstOp(ins)), "h.const")
+          ? (() => {
+            const args = xaAirInstArgs(ins);
+            return (
+              pairp(args)
+                ? (
+                  pairp(head(args))
+                    ? (() => {
+                      const tag = head(head(args));
+                      return (al_eq(tag, sym("imm-t")) || (al_eq(tag, sym("imm-sym")) || al_eq(tag, sym("imm-str"))));
+                    })()
+                    : null
+                )
+                : null
+            );
+          })()
+          : null
+      )
+      : null
+  );
+}
+
+/** True when any name in `ks` maps in `defs` to a RIP-relative global constant. */
+// local
+function xaAirRaRematAnyRipP(ks, defs) {
+  if ((ks === null)) {
+    return null;
+  } else if (al_truthy(xaAirRaRematRipP((defs.get(head(ks)) ?? null)))) {
+    return true;
+  } else {
+    return xaAirRaRematAnyRipP(tail(ks), defs);
+  }
+}
+
+/** Drops all RIP-relative global constants from `split` (preserving immediates and f64 zero). */
+// local
+function xaAirRaRematDropRips(ks, defs, split) {
+  if ((ks === null)) {
+    return split;
+  } else if (al_truthy(xaAirRaRematRipP((defs.get(head(ks)) ?? null)))) {
+    return xaAirRaRematDropRips(tail(ks), defs, mapDel(split, head(ks)));
+  } else {
+    return xaAirRaRematDropRips(tail(ks), defs, split);
+  }
+}
+
+/** Increments use counts in `cnts` for every variable in `vns` present in `rips`. */
+// local
+function xaAirRaRematBumpUses(vns, rips, cnts) {
+  if ((vns === null)) {
+    return cnts;
+  } else {
+    const vn = head(vns);
+    return xaAirRaRematBumpUses(tail(vns), rips, (
+      rips.has(vn)
+        ? (() => {
+          const c = (cnts.get(vn) ?? null);
+          return mapPut(cnts, vn, ((c === null) ? 1n : al_wrap((c + 1n))));
+        })()
+        : cnts
+    ));
+  }
+}
+
+/** Counts uses of RIP-relative candidates across instructions `i..n` of one block. */
+// local
+/** @param {bigint} i @param {bigint} n */
+function xaAirRaRematCntInsts(insts, i, n, rips, cnts) {
+  if ((i >= n)) {
+    return cnts;
+  } else {
+    return xaAirRaRematCntInsts(insts, al_wrap((i + 1n)), n, rips, xaAirRaRematBumpUses(xaAirRaRematAllVars(xaAirInstArgs(al_vec_ref(insts, i)), null), rips, cnts));
+  }
+}
+
+/** Counts uses of RIP-relative candidates across blocks `b..nb`. */
+// local
+/** @param {bigint} b @param {bigint} nb */
+function xaAirRaRematCntBlks(blocks, b, nb, rips, cnts) {
+  if ((b >= nb)) {
+    return cnts;
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const is = xaAirBlkInsts(blk);
+    const c1 = xaAirRaRematCntInsts(is, 0n, al_len(is), rips, cnts);
+    const tm = xaAirBlkTerm(blk);
+    return xaAirRaRematCntBlks(blocks, al_wrap((b + 1n)), nb, rips, (
+      (tm === null)
+        ? c1
+        : xaAirRaRematBumpUses(xaAirRaRematAllVars(xaAirTermArgs(tm), null), rips, c1)
+    ));
+  }
+}
+
+/** Drops RIP-relative candidates from `split` whose use count in `cnts` exceeds `max-uses`. */
+// local
+/** @param {bigint} maxUses */
+function xaAirRaRematPruneRipUses(ks, defs, cnts, maxUses, split) {
+  if ((ks === null)) {
+    return split;
+  } else if ((al_truthy(xaAirRaRematRipP((defs.get(head(ks)) ?? null))) &&
+    al_truthy((() => {
+      const c = (cnts.get(head(ks)) ?? null);
+      return (al_bool((!(c === null))) && al_bool((c > maxUses)));
+    })()))) {
+    return xaAirRaRematPruneRipUses(tail(ks), defs, cnts, maxUses, mapDel(split, head(ks)));
+  } else {
+    return xaAirRaRematPruneRipUses(tail(ks), defs, cnts, maxUses, split);
+  }
+}
+
+/**
+ * Filters `split` for x86-64 pre-allocation splitting: keeps RIP-relative symbol/t constants only in loop-free
+ * functions and with at most 3 uses (preventing loop-sinking and code bloat while freeing callee-saved roots across calls).
+ */
+function xaAirRaRematPresplitKeepBlks(split, defs, target, airFn) {
+  if ((!(al_equal(xaAirRaTgtName(target), "x86-64")))) {
+    return xaAirRaRematKeepVal(mapKeys(split), defs, split);
+  } else {
+    const ks = mapKeys(split);
+    if ((!(al_truthy(xaAirRaRematAnyRipP(ks, defs))))) {
+      return split;
+    } else {
+      const blocks = xaAirFnBlocks(airFn);
+      const nb = al_len(blocks);
+      const bi0 = xaAirFnBlkidx(airFn);
+      const bmap = ((mapp(bi0) && (al_len(bi0) === nb)) ? bi0 : xaAirRaBridgeBlkMapLoop(blocks, 0n, nb, new Map()));
+      if (al_truthy(xaAirOptLicmHasRetreatP(blocks, 0n, nb, bmap))) {
+        return xaAirRaRematDropRips(ks, defs, split);
+      } else {
+        return xaAirRaRematPruneRipUses(ks, defs, xaAirRaRematCntBlks(blocks, 0n, nb, split, new Map()), 3n, split);
+      }
+    }
   }
 }
 

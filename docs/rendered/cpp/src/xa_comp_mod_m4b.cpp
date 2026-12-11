@@ -1959,12 +1959,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Lower one fused worker chunk `hfuncs` through H-opt -> H2L -> L-opt -> optional `--profile` fid tag,
 /// collecting runtime-shaker refs, builtin-closure refs, and JIT usage while returning `(list lfuncs jit bseen bacc rt-acc)`.
 // local
-[[nodiscard]] AlVal xa_air_m4b_par_fused_lower_loop(auto hfuncs, auto data_kinds, auto bclo_tbl, auto jit_p, auto bclo_seen, auto bclo_acc, auto rt_seen, auto rt_acc, auto pctx, auto acc) {
+[[nodiscard]] AlVal xa_air_m4b_par_fused_lower_loop(auto hfuncs, auto data_kinds, auto bclo_tbl, auto jit_p, auto bclo_seen, auto bclo_acc, auto rt_seen, auto rt_acc, auto pctx, auto kd_ctx, auto acc) {
   if (al_is_null(hfuncs)) {
     return al_list(al_reverse(acc), jit_p, bclo_seen, bclo_acc, rt_acc);
   } else {
     const auto afn1 = xa_air_opt_h_fn_dk(al_head(hfuncs), data_kinds);
-    const auto afn2 = xa_air_h2l_fn_with_data(afn1, data_kinds);
+    const auto afn2 = xa_air_opt_kd_apply_one(xa_air_h2l_fn_with_data(afn1, data_kinds), kd_ctx);
     const auto afn3 = xa_air_opt_l_fn(afn2);
     const auto afn4 = al_if(al_is_null(pctx), [&]() { return afn3; }, [&]() { return xa_air_attach_prof_fid_one(afn3, al_head(pctx), al_tail(pctx)); });
     const auto blks = xa_air_fn_blocks(afn3);
@@ -2000,6 +2000,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       al_head(rr),
       al_tail(rr),
       pctx,
+      kd_ctx,
       al_cons(afn4, acc)
     );
   }
@@ -2053,12 +2054,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Streaming 1-pass fused M4b worker loop for large chunks (>32 fns): drops each AIR-L function immediately after
 /// codegen so nursery/GC pressure stays O(1), while still unlocking local no-heap-regs via a hoisted target descriptor.
 // local
-[[nodiscard]] AlVal xa_air_m4b_par_fused_stream_loop(auto hfuncs, auto data_kinds, auto fn_lbl_map, auto data_map, auto bclo_tbl, auto mod, auto sst, auto sdefs, auto target, auto nhr_ctx, auto jit_p, auto bclo_seen, auto bclo_acc, auto rt_seen, auto rt_acc, auto pctx) {
+[[nodiscard]] AlVal xa_air_m4b_par_fused_stream_loop(auto hfuncs, auto data_kinds, auto fn_lbl_map, auto data_map, auto bclo_tbl, auto mod, auto sst, auto sdefs, auto target, auto nhr_ctx, auto jit_p, auto bclo_seen, auto bclo_acc, auto rt_seen, auto rt_acc, auto pctx, auto kd_ctx) {
   if (al_is_null(hfuncs)) {
     return al_list(mod, sst, sdefs, jit_p, bclo_seen, bclo_acc, rt_acc);
   } else {
     const auto afn1 = xa_air_opt_h_fn_dk(al_head(hfuncs), data_kinds);
-    const auto afn2 = xa_air_h2l_fn_with_data(afn1, data_kinds);
+    const auto afn2 = xa_air_opt_kd_apply_one(xa_air_h2l_fn_with_data(afn1, data_kinds), kd_ctx);
     const auto afn3 = xa_air_opt_l_fn(afn2);
     const auto afn4 = al_if(al_is_null(pctx), [&]() { return afn3; }, [&]() { return xa_air_attach_prof_fid_one(afn3, al_head(pctx), al_tail(pctx)); });
     const auto blks = xa_air_fn_blocks(afn3);
@@ -2124,7 +2125,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         nb_acc,
         al_head(rr),
         al_tail(rr),
-        pctx
+        pctx,
+        kd_ctx
       );
     }
   }
@@ -2132,7 +2134,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Fused M4b worker inner loop: uses 2-pass chunk-wide nogc/no-heap-regs GFP for small chunks (<=32 fns) and
 /// 1-pass zero-retention streaming with hoisted local no-heap-regs for large chunks.
-[[nodiscard]] AlVal xa_air_m4b_par_fused_chunk_loop(auto hfuncs, auto data_kinds, auto fn_lbl_map, auto data_map, auto bclo_tbl, auto mod, auto sst, auto sdefs, auto target, auto jit_p, auto bclo_seen, auto bclo_acc, auto rt_seen, auto rt_acc, auto pctx) {
+[[nodiscard]] AlVal xa_air_m4b_par_fused_chunk_loop(auto hfuncs, auto data_kinds, auto fn_lbl_map, auto data_map, auto bclo_tbl, auto mod, auto sst, auto sdefs, auto target, auto jit_p, auto bclo_seen, auto bclo_acc, auto rt_seen, auto rt_acc, auto pctx, auto kd_ctx) {
   if (xa_list_len(hfuncs) > int64_t{32}) {
     return xa_air_m4b_par_fused_stream_loop(
       hfuncs,
@@ -2150,7 +2152,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       bclo_acc,
       rt_seen,
       rt_acc,
-      pctx
+      pctx,
+      kd_ctx
     );
   } else {
     const auto lr = xa_air_m4b_par_fused_lower_loop(
@@ -2163,6 +2166,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       rt_seen,
       rt_acc,
       pctx,
+      kd_ctx,
       nullptr
     );
     const auto lfuncs = al_nth(int64_t{0}, lr);
@@ -3917,7 +3921,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       nullptr,
       AlMap{},
       nullptr,
-      pctx
+      pctx,
+      nullptr
     );
     const auto mf = al_nth(int64_t{0}, res);
     const auto csst = al_nth(int64_t{1}, res);
@@ -5042,6 +5047,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto wt2 = al_tail(al_tail(wopts));
   const auto hoist_bclo = al_if(al_is_pair(wt2), [&]() { return al_head(wt2); }, [&]() { return nullptr; });
   const auto hoist_tgt = al_if((al_is_pair(wt2) && al_is_pair(al_tail(wt2))), [&]() { return al_head(al_tail(wt2)); }, [&]() { return nullptr; });
+  const auto kd_ctx = al_if((al_is_pair(wt2) && al_is_pair(al_tail(wt2)) && al_is_pair(al_tail(al_tail(wt2)))), [&]() { return al_head(al_tail(al_tail(wt2))); }, [&]() { return nullptr; });
   const auto m0 = xa_cmod_upd(
     cmodw,
     al_sym(":code"),
@@ -5091,7 +5097,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     nullptr,
     AlMap{},
     nullptr,
-    pctx
+    pctx,
+    kd_ctx
   );
   const auto mf = al_nth(int64_t{0}, res);
   const auto csst = al_nth(int64_t{1}, res);
@@ -5570,6 +5577,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto data_map = xa_air_build_data_map_loop(mod_data, AlMap{});
   const auto wcr = xa_air_wproof_certify_fns_opt(hfuncs, xa_air_h2l_build_data_kinds(mod_data, AlMap{}));
   const auto data_kinds = al_tail(wcr);
+  const auto kd_ctx = xa_air_opt_kd_collect_seeds(al_head(wcr), mod_data);
   const auto cmodp = xa_air_preintern_data_loop(mod_data, cmod0b);
   const auto f_sp = xa_air_split_top_fn(al_head(wcr), top_fn, xa_cmod_xcmfuns(cmodp), nullptr, nullptr);
   const auto u_hfns = al_head(f_sp);
@@ -5586,7 +5594,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto u_chunks = xa_air_lpt_partition(u_weighted, nchunks);
   const auto k_user = xa_list_len(u_chunks);
   const auto target = xa_air_ra_target_x64();
-  const auto wopts = al_list(pre_jit_p, prof, bclo_tbl, target);
+  const auto wopts = al_list(pre_jit_p, prof, bclo_tbl, target, kd_ctx);
   if (al_truthy(pre_jit_p)) {
     const auto u_tasks = xa_air_m4b_mk_hfn_tasks(
       u_chunks,
@@ -5972,7 +5980,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto defs = al_nth(int64_t{1}, al_tail(sr));
   const auto pure_clo = xa_air_l_cmod_pure_clo_p(cmod, true);
   const auto hd = xa_air_m4b_lower_defs_par(defs, sigs, top_fn, pure_clo);
-  const auto fns = al_head(hd);
+  const auto fns = xa_air_l_tag_mod_locals(al_head(hd), cmod, top_fn, nullptr);
   const auto data = al_tail(hd);
   const auto kinds = xa_air_opt_h_inline_build_data_kinds(data, AlMap{});
   const auto ct = xa_air_m4b_inline_final_cands(

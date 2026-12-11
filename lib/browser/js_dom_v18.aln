@@ -112,15 +112,11 @@
                 (sch (u/origin-scheme orig))
                 (host (u/origin-host orig))
                 (port (u/origin-port orig))
-                (can (u/safeurl-canonical su))
-                (hpos (bytes-find-byte raw 0 35))
-                (hash (if (fx< hpos 0) "" (sub raw hpos (len raw))))
-                (qpos (bytes-find-byte can 0 63))
-                (qstr (if (fx< qpos 0) "" (sub can (fx+ qpos 1) (len can))))
-                (pstart (let ((s1 (string-find can "://" 0)))
-                          (if (fx< s1 0) 0 (let ((sl (bytes-find-byte can (fx+ s1 3) 47))) (if (fx< sl 0) (len can) sl)))))
-                (pend (if (fx< qpos 0) (len can) qpos))
-                (path (if (fx< pstart pend) (sub can pstart pend) "/"))
+                (raw-frag (u/safeurl-fragment su))
+                (hash (if (fx= (len raw-frag) 0) "" (cat "#" raw-frag)))
+                (qstr (u/safeurl-query su))
+                (p0 (u/safeurl-path su))
+                (path (if (fx= (len p0) 0) "/" p0))
                 (ostr (u/origin-to-str orig)))
            (res/Ok (make-urlv18 ostr sch host port path (split-query-go qstr 0 (len qstr) 0 nil) hash)))))))
 
@@ -159,7 +155,10 @@
         (fx= b 43) (fx= b 45) (fx= b 46) (fx= b 94) (fx= b 95) (fx= b 96) (fx= b 124) (fx= b 126)))
 
   (def- all-tchar? ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n) t (if (tchar? (byte s i)) (all-tchar? s (fx+ i 1) n) nil)))
+    (cond
+      ((fx>= i n) t)
+      ((tchar? (byte s i)) (all-tchar? s (fx+ i 1) n))
+      (t nil)))
 
   ;; True iff `name` is a valid non-empty RFC 9110 HTTP token (rejects whitespace/CTL/smuggling).
   (def v18-headers-valid-name? ((name str)) -> bool

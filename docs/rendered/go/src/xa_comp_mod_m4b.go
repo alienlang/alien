@@ -1369,12 +1369,12 @@ func xaAirM4bAnyFullRtUntilP(cur any, stop any) any {
 // Lower one fused worker chunk `hfuncs` through H-opt -> H2L -> L-opt -> optional `--profile` fid tag,
 // collecting runtime-shaker refs, builtin-closure refs, and JIT usage while returning `(list lfuncs jit bseen bacc rt-acc)`.
 // local
-func xaAirM4bParFusedLowerLoop(hfuncs any, dataKinds any, bcloTbl any, jitP any, bcloSeen any, bcloAcc any, rtSeen any, rtAcc any, pctx any, acc any) any {
+func xaAirM4bParFusedLowerLoop(hfuncs any, dataKinds any, bcloTbl any, jitP any, bcloSeen any, bcloAcc any, rtSeen any, rtAcc any, pctx any, kdCtx any, acc any) any {
 	if (hfuncs == nil) {
 		return []any{reverse(acc), jitP, bcloSeen, bcloAcc, rtAcc}
 	} else {
 		afn1 := xaAirOptHFnDk(alHead(hfuncs), dataKinds)
-		afn2 := xaAirH2lFnWithData(afn1, dataKinds)
+		afn2 := xaAirOptKdApplyOne(xaAirH2lFnWithData(afn1, dataKinds), kdCtx)
 		afn3 := xaAirOptLFn(afn2)
 		afn4 := func() any { if (pctx == nil) { return afn3 }; return xaAirAttachProfFidOne(afn3, alHead(pctx), alTail(pctx)) }()
 		blks := xaAirFnBlocks(afn3)
@@ -1410,6 +1410,7 @@ func xaAirM4bParFusedLowerLoop(hfuncs any, dataKinds any, bcloTbl any, jitP any,
 			alHead(rr),
 			alTail(rr),
 			pctx,
+			kdCtx,
 			alCons(afn4, acc),
 		)
 	}
@@ -1463,12 +1464,12 @@ func xaAirM4bParFusedBeLoop(lfuncs any, fnLblMap any, dataMap any, mod any, sst 
 // Streaming 1-pass fused M4b worker loop for large chunks (>32 fns): drops each AIR-L function immediately after
 // codegen so nursery/GC pressure stays O(1), while still unlocking local no-heap-regs via a hoisted target descriptor.
 // local
-func xaAirM4bParFusedStreamLoop(hfuncs any, dataKinds any, fnLblMap any, dataMap any, bcloTbl any, mod any, sst any, sdefs any, target any, nhrCtx any, jitP any, bcloSeen any, bcloAcc any, rtSeen any, rtAcc any, pctx any) any {
+func xaAirM4bParFusedStreamLoop(hfuncs any, dataKinds any, fnLblMap any, dataMap any, bcloTbl any, mod any, sst any, sdefs any, target any, nhrCtx any, jitP any, bcloSeen any, bcloAcc any, rtSeen any, rtAcc any, pctx any, kdCtx any) any {
 	if (hfuncs == nil) {
 		return []any{mod, sst, sdefs, jitP, bcloSeen, bcloAcc, rtAcc}
 	} else {
 		afn1 := xaAirOptHFnDk(alHead(hfuncs), dataKinds)
-		afn2 := xaAirH2lFnWithData(afn1, dataKinds)
+		afn2 := xaAirOptKdApplyOne(xaAirH2lFnWithData(afn1, dataKinds), kdCtx)
 		afn3 := xaAirOptLFn(afn2)
 		afn4 := func() any { if (pctx == nil) { return afn3 }; return xaAirAttachProfFidOne(afn3, alHead(pctx), alTail(pctx)) }()
 		blks := xaAirFnBlocks(afn3)
@@ -1524,6 +1525,7 @@ func xaAirM4bParFusedStreamLoop(hfuncs any, dataKinds any, fnLblMap any, dataMap
 				alHead(rr),
 				alTail(rr),
 				pctx,
+				kdCtx,
 			)
 		}
 	}
@@ -1531,7 +1533,7 @@ func xaAirM4bParFusedStreamLoop(hfuncs any, dataKinds any, fnLblMap any, dataMap
 
 // Fused M4b worker inner loop: uses 2-pass chunk-wide nogc/no-heap-regs GFP for small chunks (<=32 fns) and
 // 1-pass zero-retention streaming with hoisted local no-heap-regs for large chunks.
-func xaAirM4bParFusedChunkLoop(hfuncs any, dataKinds any, fnLblMap any, dataMap any, bcloTbl any, mod any, sst any, sdefs any, target any, jitP any, bcloSeen any, bcloAcc any, rtSeen any, rtAcc any, pctx any) any {
+func xaAirM4bParFusedChunkLoop(hfuncs any, dataKinds any, fnLblMap any, dataMap any, bcloTbl any, mod any, sst any, sdefs any, target any, jitP any, bcloSeen any, bcloAcc any, rtSeen any, rtAcc any, pctx any, kdCtx any) any {
 	if (xaListLen(hfuncs) > 32) {
 		return xaAirM4bParFusedStreamLoop(
 			hfuncs,
@@ -1550,6 +1552,7 @@ func xaAirM4bParFusedChunkLoop(hfuncs any, dataKinds any, fnLblMap any, dataMap 
 			rtSeen,
 			rtAcc,
 			pctx,
+			kdCtx,
 		)
 	} else {
 		lr := xaAirM4bParFusedLowerLoop(
@@ -1562,6 +1565,7 @@ func xaAirM4bParFusedChunkLoop(hfuncs any, dataKinds any, fnLblMap any, dataMap 
 			rtSeen,
 			rtAcc,
 			pctx,
+			kdCtx,
 			nil,
 		)
 		lfuncs := nth(0, lr)
@@ -3116,6 +3120,7 @@ func xaAirM4bParFusedChunk(task any) any {
 			map[any]any{},
 			nil,
 			pctx,
+			nil,
 		)
 		mf := nth(0, res)
 		csst := nth(1, res)
@@ -4071,6 +4076,7 @@ func xaAirM4bParFusedHfuncChunk(task any) any {
 	wt2 := alTail(alTail(wopts))
 	hoistBclo := func() any { if pairp(wt2) { return alHead(wt2) }; return nil }()
 	hoistTgt := func() any { if (pairp(wt2) && pairp(alTail(wt2))) { return alHead(alTail(wt2)) }; return nil }()
+	kdCtx := func() any { if (pairp(wt2) && pairp(alTail(wt2)) && pairp(alTail(alTail(wt2)))) { return alHead(alTail(alTail(wt2))) }; return nil }()
 	m0 := xaCmodUpd(
 		cmodw,
 		_code,
@@ -4121,6 +4127,7 @@ func xaAirM4bParFusedHfuncChunk(task any) any {
 		map[any]any{},
 		nil,
 		pctx,
+		kdCtx,
 	)
 	mf := nth(0, res)
 	csst := nth(1, res)
@@ -4560,6 +4567,7 @@ func xaAirM4bFinishHmodPar(cmod0 any, topFn any, prof any, hfuncs any, modData a
 	dataMap := xaAirBuildDataMapLoop(modData, map[any]any{})
 	wcr := xaAirWproofCertifyFnsOpt(hfuncs, xaAirH2lBuildDataKinds(modData, map[any]any{}))
 	dataKinds := alTail(wcr)
+	kdCtx := xaAirOptKdCollectSeeds(alHead(wcr), modData)
 	cmodp := xaAirPreinternDataLoop(modData, cmod0b)
 	fSp := xaAirSplitTopFn(alHead(wcr), topFn, xaCmodXcmfuns(cmodp), nil, nil)
 	uHfns := alHead(fSp)
@@ -4576,7 +4584,7 @@ func xaAirM4bFinishHmodPar(cmod0 any, topFn any, prof any, hfuncs any, modData a
 	uChunks := xaAirLptPartition(uWeighted, nchunks)
 	kUser := xaListLen(uChunks)
 	target := xaAirRaTargetX64()
-	wopts := []any{preJitP, prof, bcloTbl, target}
+	wopts := []any{preJitP, prof, bcloTbl, target, kdCtx}
 	if alTruthy(preJitP) {
 		uTasks := xaAirM4bMkHfnTasks(
 			uChunks,
@@ -4924,7 +4932,7 @@ func xaAirM4bO2InlinePick(cmod any, plan0 any, topFn any) any {
 	defs := nth(1, alTail(sr))
 	pureClo := xaAirLCmodPureCloP(cmod, true)
 	hd := xaAirM4bLowerDefsPar(defs, sigs, topFn, pureClo)
-	fns := alHead(hd)
+	fns := xaAirLTagModLocals(alHead(hd), cmod, topFn, nil)
 	data := alTail(hd)
 	kinds := xaAirOptHInlineBuildDataKinds(data, map[any]any{})
 	ct := xaAirM4bInlineFinalCands(

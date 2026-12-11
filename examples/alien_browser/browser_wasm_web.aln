@@ -997,7 +997,7 @@
         (write-out (bd18/v18-strip-chrome-bidi raw) out-buf out-cap)))))
 
 ;; Stage non-password saved form control values bound strictly to `exp-parse-gen` (blocks navigation race injection,
-;; caps values at 8192 B, and rejects `p:` password keys).
+;; caps total stored entries at 128, caps values at 8192 B, rejects `p:` password keys, returns admitted count).
 (def browser-web-stage-form-restore-json ((exp-parse-gen i64) (in-ptr any) (in-len i64)) -> i64 !ffi
   (let ((st (bw-state)))
     (if (or (fx<= exp-parse-gen 0) (not (fx= exp-parse-gen (bwstate-parse-gen st)))
@@ -1011,19 +1011,24 @@
           (let* ((fvs0 (bwsub-form-vals sb))
                  (add (jsstateenv-st env))
                  (ks (map-keys add))
-                 (fvs1 (merge-safe-form-vals ks add fvs0 0)))
-            (ffi-state-set (bw-with-sub st (sub-with-form sb fvs1 (bwsub-focus-ctl sb))))
-            (len ks)))))))
+                 (merged (merge-safe-form-vals ks add fvs0 (len (map-keys fvs0)) 0)))
+            (ffi-state-set (bw-with-sub st (sub-with-form sb (car merged) (bwsub-focus-ctl sb))))
+            (cdr merged)))))))
 
-(def- merge-safe-form-vals ((ks (list str)) (src (map str str)) (dst (map str str)) (cnt i64)) -> (map str str)
-  (if (or (null ks) (fx>= cnt 128))
-    dst
-    (let* ((k (car ks)) (v (get src k)))
-      (if (or (fx= (len k) 0) (fx> (len k) 256) (fx> (len v) 8192)
-              (and (fx>= (len k) 2) (equal (sub k 0 2) "p:"))
-              (fx= (byte k 0) 0))
-        (merge-safe-form-vals (cdr ks) src dst cnt)
-        (merge-safe-form-vals (cdr ks) src (put dst k v) (fx+ cnt 1))))))
+(def- merge-safe-form-vals ((ks (list str)) (src (map str str)) (dst (map str str)) (tot i64) (admitted i64))
+    -> (pair (map str str) i64)
+  (if (null ks)
+    (cons dst admitted)
+    (let* ((k (car ks)) (v (get src k)) (had (has dst k)))
+      (cond
+        ((or (fx= (len k) 0) (fx> (len k) 256) (fx> (len v) 8192)
+             (and (fx>= (len k) 2) (equal (sub k 0 2) "p:"))
+             (fx= (byte k 0) 0))
+         (merge-safe-form-vals (cdr ks) src dst tot admitted))
+        ((and (not had) (fx>= tot 128))
+         (merge-safe-form-vals (cdr ks) src dst tot admitted))
+        (t
+         (merge-safe-form-vals (cdr ks) src (put dst k v) (if had tot (fx+ tot 1)) (fx+ admitted 1)))))))
 
 ;; V12/V17 bounded live Find-in-Page (`#79`: query <= 128 B, password-excluded, tagged with content_rev & frame_id).
 (def browser-web-find-v12-json ((q-ptr any) (q-len i64) (out-ptr any) (out-cap i64)) -> i64 !ffi

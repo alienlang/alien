@@ -1301,54 +1301,74 @@ pub mod acr_http {
         }
     }
 
-    /// Dispatches a single exact legacy route in one fused closure: single mapp refinement (2 inline HAMT lookups),
-    /// pointer-identity method match, inline u32 compare for 4..8B paths, tailcall.clo, inline 3-key check.
+    /// Dispatches a single exact legacy route in one fused closure: specializes exact-method 4..8B paths into a
+    /// 6-capture closure and keeps a compact fused closure for wildcard or non-4..8B paths (zero extra closure hops).
     // local
     // !caps: !dyn
     fn legacy_single_exact_router<H>(method0: String, path: String, handler: H) -> impl Fn(HttpReq) -> HttpHandlerOut {
         let method = http_intern_method(method0);
         let any_method = (method == "*");
         let plen = path.len();
-        let short = ((plen >= 4) && (plen <= 8));
-        let w0 = (if al_truthy(&(short)) { bytes_u32_at(path, 0) } else { 0 });
-        let off1 = (if al_truthy(&(short)) { al_wrap((plen - 4)) } else { 0 });
-        let w1 = (if al_truthy(&(short)) { bytes_u32_at(path, off1) } else { 0 });
-        (|req| {
-            if (!mapp(req)) {
-                acr_http_text(404, "Not Found")
-            } else {
-                let m = req.get(sym(":method"));
-                let p = req.get(sym(":path"));
-                if ((al_truthy(&(any_method)) || al_eq(method, m) || (method == m)) &&
-                    al_truthy(&(if stringp(p) {
-                        if al_truthy(&(short)) {
-                            ((p.len() == plen) && ((bytes_u32_at(p, 0) == w0) && (bytes_u32_at(p, off1) == w1)))
+        if ((!al_truthy(&(any_method))) && (plen >= 4) && (plen <= 8)) {
+            let w0 = bytes_u32_at(path, 0);
+            let off1 = al_wrap((plen - 4));
+            let w1 = bytes_u32_at(path, al_wrap((plen - 4)));
+            (|req| {
+                if (!mapp(req)) {
+                    acr_http_text(404, "Not Found")
+                } else {
+                    let m = req.get(sym(":method"));
+                    let p = req.get(sym(":path"));
+                    if ((al_eq(method, m) || (method == m)) &&
+                        stringp(p) &&
+                        (p.len() == plen) &&
+                        (bytes_u32_at(p, 0) == w0) &&
+                        (bytes_u32_at(p, off1) == w1)) {
+                        let out = invoke_legacy_raw(handler, req);
+                        let res = (if (0 == 1) { sym("res") } else { out });
+                        if (!mapp(res)) {
+                            acr_http_text(500, "Invalid Handler Response")
+                        } else if ((res.len() == 3) &&
+                            al_truthy(&({
+                                let st = res.get(sym(":status"));
+                                (if al_truthy(&(fixnump(st))) { ((st >= 100) && (st <= 999)) } else { None })
+                            })) &&
+                            mapp(res.get(sym(":headers"))) &&
+                            stringp(res.get(sym(":body")))) {
+                            out
                         } else {
-                            (al_eq(path, p) || (path == p))
+                            normalize_handler_map(res)
                         }
                     } else {
-                        None
-                    }))) {
-                    let out = invoke_legacy_raw(handler, req);
-                    let res = (if (0 == 1) { sym("res") } else { out });
-                    if (!mapp(res)) {
-                        acr_http_text(500, "Invalid Handler Response")
-                    } else if ((res.len() == 3) &&
-                        al_truthy(&({
-                            let st = res.get(sym(":status"));
-                            (if al_truthy(&(fixnump(st))) { ((st >= 100) && (st <= 999)) } else { None })
-                        })) &&
-                        mapp(res.get(sym(":headers"))) &&
-                        stringp(res.get(sym(":body")))) {
-                        out
-                    } else {
-                        normalize_handler_map(res)
+                        acr_http_text(404, "Not Found")
                     }
-                } else {
-                    acr_http_text(404, "Not Found")
                 }
-            }
-        })
+            })
+        } else {
+            (|req| {
+                if (!mapp(req)) {
+                    acr_http_text(404, "Not Found")
+                } else {
+                    let m = req.get(sym(":method"));
+                    let p = req.get(sym(":path"));
+                    if ((al_truthy(&(any_method)) || al_eq(method, m) || (method == m)) &&
+                        stringp(p) &&
+                        (al_eq(path, p) || (path == p))) {
+                        let out = invoke_legacy_raw(handler, req);
+                        let res = (if (0 == 1) { sym("res") } else { out });
+                        if (!mapp(res)) {
+                            acr_http_text(500, "Invalid Handler Response")
+                        } else if al_truthy(&(normalized_resp_p(res))) {
+                            out
+                        } else {
+                            normalize_handler_map(res)
+                        }
+                    } else {
+                        acr_http_text(404, "Not Found")
+                    }
+                }
+            })
+        }
     }
 
     /// Builds an HTTP request handler closure dispatching exact and prefix routes with 404 fallback.
@@ -1602,8 +1622,13 @@ pub mod acr_http {
         })))) {
             (0, req, hdrs, None)
         } else {
+            let v1 = al_wrap((vlo0 + 1));
             let vlo = if ((vlo0 < nel) && (al_at(chunk, vlo0) <= 32)) {
-                http_trim_left(chunk, vlo0, nel)
+                if ((al_at(chunk, vlo0) == 32) && (v1 < nel) && (al_at(chunk, v1) > 32)) {
+                    v1
+                } else {
+                    http_trim_left(chunk, vlo0, nel)
+                }
             } else {
                 vlo0
             };

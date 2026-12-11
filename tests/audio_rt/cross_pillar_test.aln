@@ -249,7 +249,17 @@
     "  for (int i = 0; i < 960; ++i) CHK(f32_bits(vc_snd[i]) == 0u, \"kernel defense-in-depth exact zero send\");\n"
     "  CHK(fabsf(vc_spk[959] - 0.3f) < 1e-5f, \"speaker unaffected by capture mute\");\n"
     "  free(vslab);\n"
-    "  /* 6. Concurrent revoke-then-regrant seqlock litmus test on x86-64 */\n"
+    "  /* 6. Concurrent revoke-then-regrant seqlock litmus test + gate hardening checks on x86-64 */\n"
+    "  uint32_t out_n = 0u;\n"
+    "  adsp_os_media_permit_publish(&shm, &tup, 100000ULL, 99ULL, 1ULL, 1ULL);\n"
+    "  CHK(adsp_os_media_permit_read_valid(&shm, &tup, 100ULL, 0ULL, NULL) == 0, \"block_ms==0 must fail closed\");\n"
+    "  CHK(adsp_os_media_consume_and_process(&ring, &tup, 100ULL, 20ULL, vc_far, 960u, vc_spk, vc_snd, &out_n, adsp_os_media_voice_cap_process, NULL, NULL, NULL) == ADSP_OS_MEDIA_ERR_ARG, \"process_fn with NULL slab must return ERR_ARG\");\n"
+    "  for (int i = 0; i < 960; ++i) src[i] = 0.75f;\n"
+    "  CHK(adsp_os_media_ring_produce(&ring, &tup, src, 960u, 100ULL, 20ULL) == ADSP_OS_MEDIA_OK, \"produce scrub check\");\n"
+    "  uint64_t slot_idx = atomic_load_explicit(&ring.tail, memory_order_relaxed) & (uint64_t)ADSP_OS_MEDIA_RING_MASK;\n"
+    "  uint32_t sc_fr = 0u, sc_val = 0u;\n"
+    "  CHK(adsp_os_media_ring_consume(&ring, &tup, 100ULL, 20ULL, dst, &sc_fr, &sc_val) == ADSP_OS_MEDIA_OK && sc_val == 1u, \"consume scrub check\");\n"
+    "  CHK(ring.slots[slot_idx].pcm[0] == 0.0f && ring.slots[slot_idx].validity == 0u, \"consumed ring slot PCM must be scrubbed\");\n"
     "  run_litmus();\n"
     "  printf(\"X64_GATE_OK\\n\");\n"
     "  return 0;\n"
@@ -426,14 +436,20 @@
       (progn (print (cat "  [OK] " label ": zero __atomic_* libcalls")) 0))
     (progn (print (cat "  [SKIP] " label ": nm not found")) 0)))
 
+;; Resolve repository root via `ALIEN_AUDIO_RT_ROOT` (set by parallel test runner) or current working directory.
+(def- repo-root () -> str (!fs-ro !exec)
+  (let ((e (sh/getenv "ALIEN_AUDIO_RT_ROOT")))
+    (if (and (not (null e)) (not (equal e ""))) e (or (sh/cwd) "."))))
+
 ;; Run Test 1: C11 gate compile + symbol audit + x86-64 harness + 10-block Wasm32 carry-over parity.
 (def- test-os-media-c11-and-carryover ((tmp str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((cc (find-bin (list "cc" "gcc" "clang")))
          (_0 (need (not (null cc)) "C11 compiler required for adsp_os_media_gate test"))
          (cc-bin (or cc "cc"))
-         (gate-c (sh/abs-path "ext/audio_rt/native/adsp_os_media_gate.c"))
-         (inc-root (sh/abs-path "ext/audio_rt"))
-         (inc-nat (sh/abs-path "ext/audio_rt/native"))
+         (root (repo-root))
+         (gate-c (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate.c"))
+         (inc-root (sh/path-join root "ext/audio_rt"))
+         (inc-nat (sh/path-join root "ext/audio_rt/native"))
          (gate-o (cat tmp "/adsp_os_media_gate_x64.o"))
          (rc-g (sh/exec-cmd (list cc-bin "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
                                   "-I" inc-nat "-c" gate-c "-o" gate-o) ""))
@@ -489,8 +505,9 @@
       ((null clang) (progn (print "[SKIP] Test 2 (AArch64 seqlock litmus): clang not found") 0))
       (t
        (let* ((cc (or clang "clang"))
-              (gate-c (sh/abs-path "ext/audio_rt/native/adsp_os_media_gate.c"))
-              (inc-nat (sh/abs-path "ext/audio_rt/native"))
+              (root (repo-root))
+              (gate-c (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate.c"))
+              (inc-nat (sh/path-join root "ext/audio_rt/native"))
               (gate-a64-o (cat tmp "/adsp_os_media_gate_a64.o"))
               (rc-g (sh/exec-cmd (list cc "--target=aarch64-linux-gnu" "-ffreestanding"
                                        "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
@@ -654,6 +671,20 @@
                  (list (wad/make-webaudionode 0 "g0" (wad/WAGain 1.0) (list -1))) 0))
          (_10 (need (res/err-p (wad/web-audio-lower-graph g-cb)) "max_frames 4097 must reject"))
          (_11 (need (res/err-p (wad/web-audio-validate-asset 1024 48000 2 3840001 128 4096)) "asset > 3840000 must reject"))
+         ;; 3b. Standalone ConvolverNode rejects max_frames > 128; output-node non-last topo order wires exact output
+         (g-conv-mf (wad/make-webaudiograph "conv_mf" 48000 256 nil
+                      (list (wad/make-webaudionode 0 "c0" (wad/WAConvolver 1024 0.5 t) (list -1))) 0))
+         (_11b (need (res/err-p (wad/web-audio-lower-graph g-conv-mf)) "Convolver max_frames 256 must reject"))
+         (g-out0 (wad/make-webaudiograph "out_first" 48000 128 nil
+                   (list (wad/make-webaudionode 0 "g_out" (wad/WAGain 0.5) (list -1))
+                         (wad/make-webaudionode 1 "g_side" (wad/WAGain 2.0) (list -1))) 0))
+         (sch-out0 (match (wad/web-audio-lower-graph g-out0)
+                     ((res/Ok v) v) ((res/Err e) (error (cat "out_first failed: " e)))))
+         (p-out0 (wad/webaudiostage-program (nth 0 (wad/webaudioschedule-stages sch-out0))))
+         (st-out0 (cdr (sc/sched-init p-out0 (sc/sched-empty p-out0) 48000)))
+         (res-out0 (sc/sched-process p-out0 st-out0 (list (list 1.0 1.0) (list 1.0 1.0)) 2))
+         (_11c (need (f64= (car (nth 0 (sc/schedout-outs res-out0))) 0.5)
+                     "output-node not last in topo order wired wrong branch!"))
          ;; 4. Valid full Web Audio DAG: Gain -> Biquad -> 4th-order SOS IIR -> Compressor -> Convolver -> PannerHRTF
          (fb4 (list 1.0 -0.9 0.65 -0.2 0.05))
          (ff4 (list 0.1 0.2 0.3 0.2 0.1))
@@ -712,10 +743,12 @@
 
 ;; Run Test 5: AlienGames 3D spatial audio showcase WAV generation & stereo spatialization check.
 (def- test-games-spatial-demo ((tmp str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((run-bin (sh/abs-path "build/alien-run"))
-         (demo-path (sh/abs-path "examples/games/spatial_audio_demo.aln"))
+  (let* ((root (repo-root))
+         (run-bin (sh/path-join root "build/alien-run"))
+         (lib-dir (sh/path-join root "lib"))
+         (demo-path (sh/path-join root "examples/games/spatial_audio_demo.aln"))
          (wav-path (cat tmp "/spatial_demo.wav"))
-         (r (sh/exec-cmd (list run-bin "--lib-dir" "lib" demo-path "--" "--out" wav-path "--blocks" "16") ""))
+         (r (sh/exec-cmd (list run-bin "--lib-dir" lib-dir demo-path "--" "--out" wav-path "--blocks" "16") ""))
          (_1 (need (fx= (at r 0) 0) (cat "spatial_audio_demo failed rc=" (str (at r 0)) " err=" (at r 2))))
          (bytes (read-file wav-path))
          (info (match (wav/wav-inspect bytes)

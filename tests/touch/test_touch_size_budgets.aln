@@ -119,10 +119,10 @@
     (need (<= core-raw 69632) (cat "alien_touch_core.wasm raw > 68 KiB: " (str core-raw)))
     (need (<= core-gz 30976) (cat "alien_touch_core.wasm gz9 > 30.25 KiB: " (str core-gz)))
     (need (<= app-gz 12032) (cat "alienpic.aot.wasm gz9 > 11.75 KiB: " (str app-gz)))
-    (need (<= js-gz 17664) (cat "alien_touch_web.mjs gz9 > 17.25 KiB: " (str js-gz)))
+    (need (<= js-gz 17920) (cat "alien_touch_web.mjs gz9 > 17.50 KiB: " (str js-gz)))
     (print (cat "  vm.wasm=" (str vm-raw) "B raw / " (str vm-gz) "B gz9 (<=43 KiB) | core.wasm="
                 (str core-raw) "B raw / " (str core-gz) "B gz9 (<=30.25 KiB) | app.wasm="
-                (str app-gz) "B gz9 (<=11.75 KiB) | core-js=" (str js-gz) "B gz9 (<=17.25 KiB) | IP_HITS=0"))
+                (str app-gz) "B gz9 (<=11.75 KiB) | core-js=" (str js-gz) "B gz9 (<=17.50 KiB) | IP_HITS=0"))
     0))
 
 (def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)

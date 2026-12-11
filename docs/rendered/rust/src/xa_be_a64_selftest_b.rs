@@ -4967,6 +4967,93 @@ pub fn xa_be_a64_scalar_dens_selftest() -> Val {
             vec![sym("ret")]
         ]
     );
+    let x30_sink_neg = xa_be_a64_peep_post(
+        vec![
+            vec![sym("lbl"), "f17"],
+            vec![sym("and-bm"), 9, 30, 0, 0],
+            vec![sym("mov-rr"), 30, 0],
+            vec![sym("cbnz"), 9, 10],
+            vec![sym("movz"), 0, 1, 0],
+            vec![sym("ret")],
+            vec![sym("lbl"), 10],
+            vec![sym("movz"), 0, 2, 0],
+            vec![sym("ret")]
+        ]
+    );
+    let x29_sink_neg = xa_be_a64_peep_post(
+        vec![
+            vec![sym("lbl"), "f18"],
+            vec![sym("and-bm"), 9, 29, 0, 0],
+            vec![sym("ldp-post"), 29, 30, 31, 2],
+            vec![sym("cbnz"), 9, 10],
+            vec![sym("movz"), 0, 1, 0],
+            vec![sym("ret")],
+            vec![sym("lbl"), 10],
+            vec![sym("movz"), 0, 2, 0],
+            vec![sym("ret")]
+        ]
+    );
+    let stppre_b1_neg = xa_be_a64_peep_post(
+        vec![
+            vec![sym("lbl"), "f19"],
+            vec![sym("movz"), 1, 1, 0],
+            vec![sym("stp-pre"), 5, 6, 1, -16],
+            vec![sym("cmp-i"), 2, 3],
+            vec![sym("cset"), 9, "eq"],
+            vec![sym("orr-r"), 0, 1, 9],
+            vec![sym("ret")]
+        ]
+    );
+    let stppre_and_neg = xa_be_a64_peep_post(
+        vec![
+            vec![sym("lbl"), "f20"],
+            vec![sym("and-bm"), 9, 1, 0, 0],
+            vec![sym("stp-pre"), 5, 6, 1, -16],
+            vec![sym("cbnz"), 9, 10],
+            vec![sym("movz"), 0, 1, 0],
+            vec![sym("ret")],
+            vec![sym("lbl"), 10],
+            vec![sym("movz"), 0, 2, 0],
+            vec![sym("ret")]
+        ]
+    );
+    let stppre_idx_neg = xa_be_a64_peep_post(
+        vec![
+            vec![sym("lbl"), "f21"],
+            vec![sym("add-i"), 16, 20, 11],
+            vec![sym("ldr-rd"), 0, 16, 1, 0],
+            vec![sym("stp-pre"), 5, 6, 1, -16],
+            vec![sym("add-i"), 16, 21, 11],
+            vec![sym("ldr-rd"), 1, 16, 1, 0],
+            vec![sym("fadd-d"), 0, 0, 1],
+            vec![sym("movz"), 16, 0, 0],
+            vec![sym("ret")]
+        ]
+    );
+    let c16_hdr_neg = xa_be_a64_peep_pair_ldst(
+        vec![
+            vec![sym("lbl"), "f22"],
+            vec![sym("ldur-x"), 16, 29, -40],
+            vec![sym("stur-x"), 16, 29, -16],
+            vec![sym("ldur-x"), 16, 29, -32],
+            vec![sym("stur-x"), 16, 29, -8],
+            vec![sym("movz"), 16, 0, 0],
+            vec![sym("movz"), 17, 0, 0],
+            vec![sym("ret")]
+        ],
+        None
+    );
+    let x18_bl_neg = xa_be_a64_peep_post(
+        vec![
+            vec![sym("lbl"), "f23"],
+            vec![sym("movz"), 18, 1, 0],
+            vec![sym("bl"), "foo"],
+            vec![sym("cmp-i"), 2, 3],
+            vec![sym("cset"), 9, "eq"],
+            vec![sym("orr-r"), 0, 18, 9],
+            vec![sym("ret")]
+        ]
+    );
     let ok = if al_truthy(&(xa_be_a64_ir_has_exact_op_p(cset_orr, vec![sym("csinc"), 23, 23, 31, "vc"]))) {
         if (!(al_truthy(&(xa_be_a64_ir_has_op_p(cset_and_neg, sym("csel")))))) {
             if al_truthy(&(xa_be_a64_ir_has_exact_op_p(cset_tst, vec![sym("ccmp-i"), 4, 0, 4, "lt"]))) {
@@ -4992,7 +5079,29 @@ pub fn xa_be_a64_scalar_dens_selftest() -> Val {
                                                                                             if (cs_id == vec![vec![sym("lbl"), "f13"], vec![sym("mov-rr"), 0, 2], vec![sym("ret")]]) {
                                                                                                 if (!(al_truthy(&(xa_be_a64_ir_has_op_p(movk_neg, sym("csel")))))) {
                                                                                                     if (!(al_truthy(&(xa_be_a64_ir_has_op_p(unk_neg, sym("csel")))))) {
-                                                                                                        xa_be_a64_ir_has_op_p(msr_neg, sym("cset"))
+                                                                                                        if al_truthy(&(xa_be_a64_ir_has_op_p(msr_neg, sym("cset")))) {
+                                                                                                            (
+                                                                                                                (!(al_truthy(&(xa_be_a64_ir_has_op_p(x30_sink_neg, sym("tbnz")))))) &&
+                                                                                                                (
+                                                                                                                    (!(al_truthy(&(xa_be_a64_ir_has_op_p(x29_sink_neg, sym("tbnz")))))) &&
+                                                                                                                    (
+                                                                                                                        (!(al_truthy(&(xa_be_a64_ir_has_op_p(stppre_b1_neg, sym("csinc")))))) &&
+                                                                                                                        (
+                                                                                                                            (!(al_truthy(&(xa_be_a64_ir_has_op_p(stppre_and_neg, sym("tbnz")))))) &&
+                                                                                                                            (
+                                                                                                                                (!(al_truthy(&(xa_be_a64_ir_has_exact_op_p(stppre_idx_neg, vec![sym("add-i"), 16, 1, 11]))))) &&
+                                                                                                                                (
+                                                                                                                                    (!(al_truthy(&(xa_be_a64_ir_has_op_p(c16_hdr_neg, sym("stp-off")))))) &&
+                                                                                                                                    (!(al_truthy(&(xa_be_a64_ir_has_op_p(x18_bl_neg, sym("csinc"))))))
+                                                                                                                                )
+                                                                                                                            )
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        } else {
+                                                                                                            None
+                                                                                                        }
                                                                                                     } else {
                                                                                                         None
                                                                                                     }

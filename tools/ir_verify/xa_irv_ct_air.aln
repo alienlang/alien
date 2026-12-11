@@ -757,6 +757,8 @@
          (equal name "rt_b_bytes_chacha20_poly1305_open") (equal name "rt_b_bytes_aes256_gcm_siv_open")) "aead-open")
     ((or (equal name "rt_b_secret_slot_aead_seal_into") (equal name "rt_fbip_secret_slot_aead_seal_into")) "sslot-seal-into")
     ((or (equal name "rt_b_secret_slot_aead_open_into") (equal name "rt_fbip_secret_slot_aead_open_into")) "sslot-open-into")
+    ((equal name "rt_b_secret_slot_tls13_seal") "sslot-tls13-seal")
+    ((equal name "rt_b_secret_slot_tls13_open") "sslot-tls13-open")
     ((or (equal name "rt_b_i32_vec_argon2_fill_block") (equal name "rt_fbip_i32_vec_argon2_fill_block")) "argon2-fill")
     ((equal name "rt_b_bytes_modexp_ct") "modexp")
     ((equal name "rt_b_strbuf_new") "sbnew")
@@ -826,6 +828,8 @@
        (xct-rt-aead c kind name args site where))
       ((or (equal kind "sslot-seal-into") (equal kind "sslot-open-into"))
        (xct-rt-sslot-aead-into c (equal kind "sslot-open-into") name args site where))
+      ((or (equal kind "sslot-tls13-seal") (equal kind "sslot-tls13-open"))
+       (xct-rt-sslot-tls13 c (equal kind "sslot-tls13-open") name args site where))
       ((equal kind "argon2-fill")
        (xct-rt-argon2-fill c name args site where))
       ((equal kind "modexp") (xct-rt-modexp c name args site where))
@@ -1177,6 +1181,29 @@
                     (xct-with-po (xct-mk nil 0 0 nil nil rs nil) 5)
                     (xct-with-rs (xct-ptr-av site "obj") rs nil))))
         (values c5 ret)))))
+
+;; CT summary of `secret-slot-tls13-{seal,open}`: suite, handle, seq, ict (for seal), and body/rec pointer & length
+;; must be public; SecretSlot traffic key taints output bytes (`open` returns a declassified `str | nil` verdict).
+(def xct-rt-sslot-tls13 ((c xai-cfg-map) (opn bool) (name str) (args list) (site str) (where str))
+  (let* ((a0 (xct-arg args 0)) (a1 (xct-arg args 1)) (a2 (xct-arg args 2))
+         (a3 (xct-arg args 3))
+         (str-a (if opn a3 (xct-arg args 4)))
+         (c1 (xct-need-pub (xct-need-pub (xct-need-pub c a0 (cat "suite passed to " name) where)
+                                         a1 (cat "secret-slot handle passed to " name) where)
+                           a2 (cat "seq passed to " name) where))
+         (c2 (if opn
+               (xct-need-pub c1 a3 (cat "record pointer passed to " name) where)
+               (xct-need-pub (xct-need-pub c1 a3 (cat "content-type passed to " name) where)
+                             str-a (cat "body pointer passed to " name) where)))
+         (sids (xct-base-ids str-a)))
+    (bind (ms _mfx) (xct-rg-read-meta c2 sids)
+      (let* ((c3 (if ms (xct-viol c2 (cat where ": secret length passed to " name)) c2))
+             (c4 (xct-rg-put c3 site nil t nil "str"))
+             (rs (put (map) site t))
+             (ret (if opn
+                    (xct-with-po (xct-mk nil 0 0 nil nil rs nil) 2)
+                    (xct-with-rs (xct-ptr-av site "str") rs nil))))
+        (values c4 ret)))))
 
 ;; CT summary of `bytes-modexp-ct`: all three string pointers (`base`, `exp`, `mod`) and their lengths must be public
 ;; (lengths fix the limb count, fixed-window iterations, and allocation); Montgomery exponentiation with constant-time

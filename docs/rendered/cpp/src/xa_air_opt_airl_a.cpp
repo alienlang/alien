@@ -1930,7 +1930,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
           nchg_keep
         );
       } else if ((c2 == int64_t{108}) && al_equal(opstr, "l.loadx") && al_is_pair(args)) {
-        const auto lxf = xa_air_opt_l_fold_loadx_inst(dsts, args, facts, isrc, attrs, ci64_m);
+        const auto lxf0 = xa_air_opt_l_fold_loadx_inst(dsts, args, facts, isrc, attrs, ci64_m);
+        const auto lxf = al_if(al_is_null(lxf0), [&]() { return xa_word_l_fold_loadx_add(dsts, args, facts, isrc, attrs, def_m); }, [&]() { return lxf0; });
         return xa_air_opt_l_sr_insts(
           insts,
           al_fx_add(i, int64_t{1}),
@@ -1950,7 +1951,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         );
       } else if ((c2 == int64_t{117}) &&
         al_equal(al_str(xa_air_v_dst_type(al_head(dsts))), "i64") &&
-        (al_equal(opstr, "l.udiv") || al_equal(opstr, "l.urem")) &&
+        (al_equal(opstr, "l.udiv") || al_equal(opstr, "l.urem") || al_equal(opstr, "l.umulh")) &&
         al_is_pair(args) &&
         al_is_pair(al_tail(args)) &&
         al_equal(al_str(xa_air_v_op_type(al_nth(int64_t{0}, args), valtbl)), "i64")) {
@@ -2668,7 +2669,39 @@ template <typename C> inline auto al_reverse(const C& xs) {
     (d > int64_t{0}) &&
     (d < al_big_int("18446744073709551616")));
   const auto is_rem = al_equal(opstr, "l.urem");
-  if (!al_truthy(d_ok)) {
+  if (al_equal(opstr, "l.umulh")) {
+    return xa_word_l_sr_umulh_step(
+      insts,
+      i,
+      n,
+      valtbl,
+      blocks,
+      tag0_m,
+      ci64_m,
+      cb1_m,
+      not_b1_m,
+      def_m,
+      subst,
+      ext1,
+      tmp_id,
+      acc,
+      chg,
+      acc_keep,
+      nchg_keep,
+      d0,
+      dsts,
+      a0,
+      a1,
+      ca,
+      cb,
+      facts,
+      isrc,
+      attrs,
+      fit61_m,
+      alloc_m,
+      fstore1
+    );
+  } else if (!al_truthy(d_ok)) {
     return xa_air_opt_l_sr_insts(
       insts,
       al_fx_add(i, int64_t{1}),

@@ -646,12 +646,17 @@
         (t (xa-acr-scan-a64-asm-refs (cdr insts) acc))))))
 
 ;; Preserve the original ISA/PAL impl chain, adding only the disabled ACR feature arms.
-(def- xa-acr-feature-target (target node-p reactor-p)
-  (if (and node-p reactor-p)
+;; stash-mode: 'open (object/--lib), 'none (closed binary with no recv-match), or 'tracked (closed binary with recv-match).
+(def- xa-acr-feature-target (target node-p reactor-p stash-mode)
+  (if (and node-p reactor-p (eq stash-mode 'tracked))
     target
     (let* ((td (if (stringp target) (xa-tgt-lookup target) target))
            (chain (xa-air-rt-target-chain target))
-           (r (if reactor-p chain (cons "acr-no-reactor" chain))))
+           (r0 (cond
+                 ((eq stash-mode 'none) (cons "acr-no-recv-stash" chain))
+                 ((eq stash-mode 'open) (cons "acr-open-stash" chain))
+                 (t chain)))
+           (r (if reactor-p r0 (cons "acr-no-reactor" r0))))
       (list (nth 0 td) (nth 1 td) (nth 2 td) (nth 3 td) (nth 4 td) (nth 5 td) (nth 6 td)
         (if node-p r (cons "acr-no-node" r))))))
 
@@ -668,6 +673,24 @@
            (equal (car refs) "rt_clo_node_listen") (equal (car refs) "rt_clo_node_connect")
            (xa-acr-stock-node-ref-p (cdr refs)))))
 
+;; Return true iff refs contains string name nm.
+(def xa-acr-refs-has-p (nm refs)
+  (and (pairp refs)
+       (or (equal (car refs) nm) (xa-acr-refs-has-p nm (cdr refs)))))
+
+;; Remove stock rt_b_recv_stash_{put,take} from refs when a closed ACR executable links its own TC+122968 wrappers.
+(def xa-acr-drop-stash-refs (refs acc)
+  (if (null refs)
+    (reverse acc)
+    (let ((x (car refs)))
+      (xa-acr-drop-stash-refs (cdr refs)
+        (if (or (equal x "rt_b_recv_stash_put") (equal x "rt_b_recv_stash_take")) acc (cons x acc))))))
+
+;; Add rt_acr_recv_stash_{put,take} to optional roots whenever user code references stock rt_b_recv_stash_{put,take}.
+(def xa-acr-add-stash-opt-refs (u-refs opt-refs)
+  (let ((r1 (if (xa-acr-refs-has-p "rt_b_recv_stash_put" u-refs) (cons "rt_acr_recv_stash_put" opt-refs) opt-refs)))
+    (if (xa-acr-refs-has-p "rt_b_recv_stash_take" u-refs) (cons "rt_acr_recv_stash_take" r1) r1)))
+
 ;; Recognize any node routine or remote registration endpoint, even without a node builtin root.
 (def- xa-acr-reached-node-p (names)
   (and (pairp names)
@@ -678,14 +701,14 @@
 
 ;; Probe the closed call graph without passive scheduler/actor hooks. Re-enable features reached by any
 ;; independent root, then rescan for their newly exposed dependencies. Each feature can only be added.
-(def- xa-acr-feature-reach (roots aliases bodies target node-p reactor-p)
-  (let* ((td (xa-acr-feature-target target node-p reactor-p))
+(def- xa-acr-feature-reach (roots aliases bodies target node-p reactor-p stash-mode)
+  (let* ((td (xa-acr-feature-target target node-p reactor-p stash-mode))
          (seen (xa-air-rt-raw-worklist roots (map) aliases bodies td (map)))
          (node1 (or node-p (xa-acr-reached-node-p (map-keys seen))))
          (reactor1 (or reactor-p node1 (xa-acr-reached-reactor-p (xa-acr-reactor-expected-sigs) seen))))
     (if (and (equal node1 node-p) (equal reactor1 reactor-p))
       (cons seen td)
-      (xa-acr-feature-reach roots aliases bodies target node1 reactor1))))
+      (xa-acr-feature-reach roots aliases bodies target node1 reactor1 stash-mode))))
 
 ;; Index reactor syscall stubs as graph leaves, so unused assembly does not escape AIR pruning.
 (def- xa-acr-reactor-asm-leaves (roots m)
@@ -731,7 +754,12 @@
          ;; Object/linker clients (descriptor targets) are open-world, including --lib lifecycle and FFI.
          ;; Only closed executables (legacy ISA targets) specialize the runtime's passive feature hooks.
          (node-p (or (pairp target) (xa-acr-stock-node-ref-p wl0)))
-         (reach (xa-acr-feature-reach wl0 alias-m body-m target node-p node-p))
+         (stash-mode (cond
+                       ((pairp target) 'open)
+                       ((or (xa-acr-refs-has-p "rt_b_recv_stash_put" wl0)
+                            (xa-acr-refs-has-p "rt_b_recv_stash_take" wl0)) 'tracked)
+                       (t 'none)))
+         (reach (xa-acr-feature-reach wl0 alias-m body-m target node-p node-p stash-mode))
          (visited (car reach))
          (kept-rforms (xa-air-rt-raw-filter-forms opt-rforms visited nil))
          (kept-data (xa-acr-shake-data-norm data-norm visited alias-m0 nil)))

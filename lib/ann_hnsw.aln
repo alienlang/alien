@@ -588,13 +588,17 @@
     (let ((scale (if (fx= smc 0) -2.0 -1.0)))
       (ann-qform-into! smc slab (fx* u stride) dim stride scale 0 (f32-vec-make stride 0.0))))
 
-  ;; Builds precomputed query forms for all rows [i..n) of slab during HNSW construction.
-  (def- build-qforms ((smc i64) (slab f32-vec) (i i64) (n i64) (dim i64) (stride i64)
-                      (acc (list f32-vec))) -> (vec f32-vec)
+  ;; Populates precomputed query forms for all rows [i..n) of slab into affine vec out.
+  (def- build-qforms-into! ((smc i64) (slab f32-vec) (i i64) (n i64) (dim i64) (stride i64)
+                            (out (!vec f32-vec))) -> (vec f32-vec)
     (if (fx>= i n)
-      (apply vec (reverse acc))
-      (build-qforms smc slab (fx+ i 1) n dim stride
-        (cons (slab-row-qform smc slab i dim stride) acc))))
+      out
+      (build-qforms-into! smc slab (fx+ i 1) n dim stride
+        (vec-set out i (slab-row-qform smc slab i dim stride)))))
+
+  ;; Builds precomputed query forms for all rows [0..n) of slab during HNSW construction.
+  (def- build-qforms ((smc i64) (slab f32-vec) (n i64) (dim i64) (stride i64)) -> (vec f32-vec)
+    (build-qforms-into! smc slab 0 n dim stride (vec-make n (f32-vec-make 0 0.0))))
 
   ;; 4x-unrolled #505-BCE exact f64 squared L2 loop preserving exact left-to-right summation order.
   (def- exact-l2-loop4 ((a f32-vec) (ao i64) (b f32-vec) (bo i64) (j i64) (end4 i64) (acc f64)) -> f64
@@ -1147,7 +1151,7 @@
                                    (n2s (slabprep-norms2 sp))
                                    (gl (fx+ (fx* n b0) (fx* uslots bu)))
                                    (lay (scratch-layout efc (fx* efc 2) (fx+ m0 1)))
-                                   (qfs (build-qforms smc slab 0 n d stride nil))
+                                   (qfs (build-qforms smc slab n d stride))
                                    (ctx (make-buildctx smc n d stride m m0 efc b0 bu
                                           (car lay) (cdr lay) slab n2s lvls uoff qfs))
                                    (g (hb-node (i32-vec-make gl 0) (make-scratch n (cdr lay))
@@ -1255,7 +1259,7 @@
                            ((g0 !i32-vec) (copy-i32-span! (hnswindex-graph idx) 0 (i32-vec-make gl1 0) 0 0 (fx* n b0)))
                            ((g1 !i32-vec) (copy-i32-span! (hnswindex-graph idx) (fx* n b0) g0 (fx* n1 b0) 0 (fx* us0 bu)))
                            (lay (scratch-layout efc (fx* efc 2) (fx+ m0 1)))
-                           (qfs (build-qforms smc slab1 0 n1 d stride nil))
+                           (qfs (build-qforms smc slab1 n1 d stride))
                            (ctx (make-buildctx smc n1 d stride m m0 efc b0 bu
                                   (car lay) (cdr lay) slab1 norms1 lvls1 uoff1 qfs))
                            (ep0 (ann-fix (hnswindex-entry-point idx)))
@@ -1306,13 +1310,25 @@
   ;; 5. HNSW search (unfiltered, tombstoned, predicate-filtered, batch, pmap-vec)
   ;; ---------------------------------------------------------------------------
 
-  ;; Greedy upper-layer descent from max-layer down to layer 1, with defensive level and degree caps.
-  (def- hq-greedy ((s !f64-vec) (sc SearchCtx) (qf &f32-vec) (cur i64) (ckey f64)
-                   (layer i64) (hops i64) (tb i64) (eu u8-vec)) -> !f64-vec
+  ;; Runs layer-0 beam search from exact integer entry point ep0 (eliminating (f64 cur) round-trip through s[517]).
+  (def- search-one-beam-l0 ((s !f64-vec) (sc SearchCtx) (qf &f32-vec) (ep0 i64)
+                            (k i64) (ef i64) (ccap i64) (sl i64) (tmp i32-vec)) -> !f64-vec
+    (let* ((stride (searchctx-stride sc))
+           ((s1 !f64-vec) (beam-prepare s ef ccap sl))
+           (t1 (i32-vec-set tmp 0 ep0))
+           ((s2 !f64-vec) (f32-beam-step s1 520 qf (searchctx-slab sc) stride t1 0 1 (searchctx-skip sc) sl))
+           ((s3 !f64-vec) (f32-beam-search s2 520 qf (searchctx-slab sc) stride
+                            (searchctx-graph sc) 0 (searchctx-b0 sc) (searchctx-skip sc) sl)))
+      (f64-beam-sort s3 520 k)))
+
+  ;; Greedy upper-layer descent from max-layer down to layer 1, handing exact i64 entry directly to layer-0 beam.
+  (def- hq-greedy-l0 ((s !f64-vec) (sc SearchCtx) (qf &f32-vec) (cur i64) (ckey f64)
+                      (layer i64) (hops i64) (k i64) (ef i64) (ccap i64)
+                      (tb i64) (sl i64) (eu u8-vec) (tmp i32-vec)) -> !f64-vec
     (cond
-      ((fx<= layer 0) (f64-vec-set s 517 (f64 cur)))
+      ((fx<= layer 0) (search-one-beam-l0 s sc qf cur k ef ccap sl tmp))
       ((fx< (i32-vec-ref (searchctx-levels sc) cur) layer)
-       (hq-greedy s sc qf cur ckey (fx- layer 1) 0 tb eu))
+       (hq-greedy-l0 s sc qf cur ckey (fx- layer 1) 0 k ef ccap tb sl eu tmp))
       (t
        (let* ((g (searchctx-graph sc))
               (b (graph-blk (searchctx-n sc) (searchctx-b0 sc) (searchctx-bu sc)
@@ -1325,9 +1341,9 @@
            (let ((bu (f64->int (f64-vec-ref s1 (fx+ tb 5)))))
              (if (and (fx>= bu 0) (fx< bu (searchctx-n sc))
                       (fx>= (i32-vec-ref (searchctx-levels sc) bu) layer))
-               (hq-greedy s1 sc qf bu bk layer (fx+ hops 1) tb eu)
-               (hq-greedy s1 sc qf cur ckey (fx- layer 1) 0 tb eu)))
-           (hq-greedy s1 sc qf cur ckey (fx- layer 1) 0 tb eu))))))
+               (hq-greedy-l0 s1 sc qf bu bk layer (fx+ hops 1) k ef ccap tb sl eu tmp)
+               (hq-greedy-l0 s1 sc qf cur ckey (fx- layer 1) 0 k ef ccap tb sl eu tmp)))
+           (hq-greedy-l0 s1 sc qf cur ckey (fx- layer 1) 0 k ef ccap tb sl eu tmp))))))
 
   ;; Extracts up to k sorted hits from beam 520, refining distances in exact f64 and sorting by (dist asc, id asc).
   (def- extract-hits ((s f64-vec) (sc SearchCtx) (q f32-vec) (qoff i64) (qn2 f64)
@@ -1347,15 +1363,8 @@
                          (eu u8-vec) (tmp i32-vec)) -> !f64-vec
     (let* ((stride (searchctx-stride sc))
            (ep (searchctx-ep sc))
-           (epk (f32-vec-dot-at qf 0 (searchctx-slab sc) (fx* ep stride) stride))
-           ((sg !f64-vec) (hq-greedy s sc qf ep epk (searchctx-max-layer sc) 0 tb eu))
-           (ep0 (f64->int (f64-vec-ref sg 517)))
-           ((s1 !f64-vec) (beam-prepare sg ef ccap sl))
-           (t1 (i32-vec-set tmp 0 ep0))
-           ((s2 !f64-vec) (f32-beam-step s1 520 qf (searchctx-slab sc) stride t1 0 1 (searchctx-skip sc) sl))
-           ((s3 !f64-vec) (f32-beam-search s2 520 qf (searchctx-slab sc) stride
-                            (searchctx-graph sc) 0 (searchctx-b0 sc) (searchctx-skip sc) sl)))
-      (f64-beam-sort s3 520 k)))
+           (epk (f32-vec-dot-at qf 0 (searchctx-slab sc) (fx* ep stride) stride)))
+      (hq-greedy-l0 s sc qf ep epk (searchctx-max-layer sc) 0 k ef ccap tb sl eu tmp)))
 
   ;; Executes one single query and returns its canonically sorted AnnHit vector.
   (def- search-one-hits ((sc SearchCtx) (q f32-vec) (qn2 f64) (k i64) (ef i64)

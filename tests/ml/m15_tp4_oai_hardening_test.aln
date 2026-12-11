@@ -190,11 +190,11 @@
   ;; Non-bucket tmax in [1, 2048] gets an even ceiling bucket >= tmax without breaking exact buckets.
   (check! "ceil-bucket 3 == 4" (fx= (tp4/tp4-ceil-bucket 3) 4))
   (check! "ceil-bucket 10 == 16" (fx= (tp4/tp4-ceil-bucket 10) 16))
-  (check! "ceil-bucket 100 == 128" (fx= (tp4/tp4-ceil-bucket 100) 128))
+  (check! "ceil-bucket 100 == 112" (fx= (tp4/tp4-ceil-bucket 100) 112))
   (check! "ceil-bucket 1500 == 1536" (fx= (tp4/tp4-ceil-bucket 1500) 1536))
   (check! "ceil-bucket 192 == 192" (fx= (tp4/tp4-ceil-bucket 192) 192))
   (check! "ceil-bucket 2048 == 2048" (fx= (tp4/tp4-ceil-bucket 2048) 2048))
-  (check! "buckets(100) covers 100 tokens" (fx= (tp4/tp4-bucket-of (tp4/tp4-buckets 100) 100) 128))
+  (check! "buckets(100) covers 100 tokens" (fx= (tp4/tp4-bucket-of (tp4/tp4-buckets 100) 100) 112))
   (check! "buckets(3) covers 3 tokens" (fx= (tp4/tp4-bucket-of (tp4/tp4-buckets 3) 3) 4))
   (check! "buckets(1500) covers 1500 tokens" (fx= (tp4/tp4-bucket-of (tp4/tp4-buckets 1500) 1500) 1536))
   (check! "buckets(0) == nil" (null (tp4/tp4-buckets 0)))

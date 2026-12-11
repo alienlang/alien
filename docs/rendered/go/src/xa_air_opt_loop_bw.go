@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -103,6 +106,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -411,6 +425,9 @@ func xaAirOptBwLsetP(o any) any {
 							"rt_fbip_i32_vec_set",
 							"rt_fbip_f32_vec_set",
 							"rt_fbip_u8_vec_set",
+							"rt_fbip_u8_vec_set_u16",
+							"rt_fbip_u8_vec_set_u32",
+							"rt_fbip_u8_vec_set_u56",
 						},
 					)
 				},
@@ -5230,6 +5247,7 @@ func xaAirOptKdFp(rpo any, blocks any, blkidx any, rn any, valtbl any, predM any
 	if (alLen(backM) == 0) {
 		return wr
 	} else {
+		initM := func() any { if (entrySeed == nil) { return map[any]any{} }; return alPut(map[any]any{}, 0, entrySeed) }()
 		cr := xaAirOptKdCheckHdrs(
 			mapKeys(backM),
 			blocks,
@@ -5238,7 +5256,7 @@ func xaAirOptKdFp(rpo any, blocks any, blkidx any, rn any, valtbl any, predM any
 			nth(6, wr),
 			entrySeed,
 			step,
-			map[any]any{},
+			initM,
 			true,
 		)
 		if alTruthy(alHead(cr)) {
@@ -5312,7 +5330,7 @@ func xaAirOptKdRwInsts(insts []any, i int64, n int64, rngM any, foldM any, divRw
 				pairp(rv) &&
 				(alHead(rv) == alTail(rv)) &&
 				alTruthy(xaAirLFixnumFits(alHead(rv))) &&
-				alTruthy(xaAirOptKbIntOpP(opstr)) &&
+				(alTruthy(xaAirOptKbIntOpP(opstr)) || alEqual(opstr, "l.val.bits")) &&
 				(!(alTruthy(xaAirOptKbConstFormP(ins, alHead(rv)))))) {
 				return xaAirMkInst(
 					dsts,
@@ -5386,7 +5404,9 @@ func xaAirOptKdRwBlks(rpo any, blocks any, liveM any, rngM any, foldM any, divRw
 func xaAirOptKdFnSeeded(fn any, entrySeed any) any {
 	blocks := xaAirFnBlocks(fn)
 	nb := alLen(blocks)
-	if ((nb == 0) || (!(alTruthy(xaAirOptKdHasDivBlks(blocks, 0, nb))))) {
+	if ((nb == 0) ||
+		((!(alTruthy(xaAirOptKdHasDivBlks(blocks, 0, nb)))) &&
+			((entrySeed == nil) || (!alTruthy(xaAirOptLoopEnabledP(fn))) || (nb > 128)))) {
 		return fn
 	} else {
 		valtbl := xaAirFnValtbl(fn)
@@ -5400,7 +5420,7 @@ func xaAirOptKdFnSeeded(fn any, entrySeed any) any {
 		predM := xaAirOptKdPreds(rpo, blocks, blkidx, map[any]any{})
 		hdr0 := func() any { if (entrySeed == nil) { return map[any]any{} }; return alPut(map[any]any{}, 0, entrySeed) }()
 		wr := xaAirOptKdFp(rpo, blocks, blkidx, rn, valtbl, predM, backM, specM, entrySeed, hdr0, 1)
-		if ((wr == nil) || ((alLen(nth(1, wr)) == 0) && (alLen(nth(2, wr)) == 0))) {
+		if ((wr == nil) || ((entrySeed == nil) && (alLen(nth(1, wr)) == 0) && (alLen(nth(2, wr)) == 0))) {
 			return fn
 		} else {
 			rw := xaAirOptKdRwBlks(
@@ -5621,11 +5641,16 @@ func xaAirOptLhLoopSafeP(bids any, bm any) any {
 	}
 }
 
-// Only hoist non-imm32 constants from wide/64-bit multiplies (`l.umulh`/`l.mulh`/`l.mul`): avoids burning a register
-// on 1-insn AArch64 bitmask immediates (`and-bm`) or hiding `tag0` bitmask proofs from `l.fix.word`.
+// Hoist non-imm32 constants from 64-bit multiplies and wrapping ALU (`l.add`/`l.sub`/`l.xor`): keeps
+// 1-insn AArch64 bitmask immediates (`and-bm`) and `tag0` bitmask proofs from `l.fix.word` untouched.
 // local
 func xaAirOptLhOpOkP(op any) any {
-	return (alEqual(op, "l.umulh") || alEqual(op, "l.mulh") || alEqual(op, "l.mul"))
+	return (alEqual(op, "l.umulh") ||
+		alEqual(op, "l.mulh") ||
+		alEqual(op, "l.mul") ||
+		alEqual(op, "l.add") ||
+		alEqual(op, "l.sub") ||
+		alEqual(op, "l.xor"))
 }
 
 // local
@@ -5646,7 +5671,7 @@ func xaAirOptLhCountInsts(insts []any, i int64, n int64, cntM any, ks any) any {
 			alEq(xaAirVOpTag(nth(1, args)), alSym("imm-i"))) {
 			c := xaAirVOpArg1(nth(1, args))
 			if (numberp(c) && (!f64p(c)) && (!alTruthy(xaAirOptKbImm32P(c)))) {
-				w := func() any { if (alEqual(op, "l.umulh") || alEqual(op, "l.mulh") || alEqual(op, "l.mul")) { return 6 }; return 1 }()
+				w := func() any { if (alEqual(op, "l.umulh") || alEqual(op, "l.mulh") || alEqual(op, "l.mul")) { return 6 }; return 2 }()
 				prev := func() any { if alHas(cntM, c) { return alGet(cntM, c) }; return 0 }()
 				nks := func() any { if (prev == 0) { return alCons(c, ks) }; return ks }()
 				return xaAirOptLhCountInsts(insts, alWrap((i + 1)), n, alPut(cntM, c, alWrap((prev + w))), nks)
@@ -5876,7 +5901,9 @@ func xaAirOptLhLoops(hdrs any, hm any, predsM any, rn any, rpo any, blocks any, 
 		li := xaAirOptLicmLoopInfo(h, hm, predsM, rn, rpo, bm, blocks, blkidx, valtbl)
 		bids := nth(1, li)
 		pre := nth(2, li)
-		if ((pre == nil) || (!(alTruthy(xaAirOptLhLoopSafeP(bids, bm))))) {
+		if ((pre == nil) ||
+			(numberp(pre) && alHas(hm, pre)) ||
+			(!(alTruthy(xaAirOptLhLoopSafeP(bids, bm))))) {
 			return xaAirOptLhLoops(
 				alTail(hdrs),
 				hm,
@@ -5893,7 +5920,7 @@ func xaAirOptLhLoops(hdrs any, hm any, predsM any, rn any, rpo any, blocks any, 
 			)
 		} else {
 			cr := xaAirOptLhCountBlks(bids, bm, map[any]any{}, nil)
-			pr := xaAirOptLhPickN(alTail(cr), alHead(cr), valtbl, 2, id, map[any]any{}, nil)
+			pr := xaAirOptLhPickN(alTail(cr), alHead(cr), valtbl, 4, id, map[any]any{}, nil)
 			km := nth(0, pr)
 			pins := nth(1, pr)
 			if (pins == nil) {

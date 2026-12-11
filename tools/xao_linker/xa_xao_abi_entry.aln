@@ -171,10 +171,12 @@
 (def xa-xao-ae-evex ((tx str) (s i64) (p i64) (n i64)) -> any
   (if (fx>= (fx+ p 4) n)
     nil
-    (let* ((mp (fxand (at tx (fx+ p 1)) 7))
+    (let* ((p0 (at tx (fx+ p 1)))
+           (p1 (at tx (fx+ p 2)))
+           (mp (fxand p0 7))
            (b (at tx (fx+ p 4)))
            (imm (or (fx= mp 3) (and (fx= mp 1) (or (and (fx>= b 112) (fx<= b 115)) (fx= b 194) (fx= b 196) (fx= b 197) (fx= b 198))))))
-      (if (not (or (fx= mp 1) (fx= mp 2) (fx= mp 3)))
+      (if (or (not (fx= (fxand p0 12) 0)) (fx= (fxand p1 4) 0) (not (or (fx= mp 1) (fx= mp 2) (fx= mp 3))))
         nil
         (xa-xao-ae-finish tx s (fx+ p 5) n (vec t (if imm 1 0)) (fx+ 1280 b))))))
 
@@ -278,12 +280,18 @@
       (xa-xao-ae-local-text-tgts rbin (fx+ pos 8)
         (if (and (fx= (fxand (fxshr tc 31) 1) 1) (fx= (fxand (fxshr tc 29) 3) 0)) (cons (fxand tc 536870911) acc) acc)))))
 
-;; Offsets of the global definitions of the packed table `bin` (`[u32 off, u32 slen, sym]*`).
-(def xa-xao-ae-def-offs ((bin str) (pos i64) (acc list)) -> list
-  (if (fx> (fx+ pos 8) (len bin))
-    acc
-    (let ((slen (bytes-u32-at bin (fx+ pos 4))))
-      (xa-xao-ae-def-offs bin (fx+ (fx+ pos 8) slen) (cons (bytes-u32-at bin pos) acc)))))
+;; Offsets of the global definitions of the packed table `bin` (`[u32 off, u32 slen, sym]*`), returning `(vec ok offs)`
+;; and failing closed (`ok = nil`) on truncated headers or overflowing `slen` instead of silently dropping entries.
+(def xa-xao-ae-def-offs ((bin str) (pos i64) (acc list)) -> vec
+  (let ((n (len bin)))
+    (cond
+      ((fx= pos n) (vec t acc))
+      ((fx> (fx+ pos 8) n) (vec nil nil))
+      (t
+       (let ((slen (bytes-u32-at bin (fx+ pos 4))))
+         (if (or (fx< slen 0) (fx> slen (fx- n (fx+ pos 8))))
+           (vec nil nil)
+           (xa-xao-ae-def-offs bin (fx+ (fx+ pos 8) slen) (cons (bytes-u32-at bin pos) acc))))))))
 
 ;; First offset of `offs` that is not a decoded instruction boundary of `iv`, else -1.
 (def xa-xao-ae-off-not-boundary ((iv vec) (offs list)) -> i64
@@ -309,11 +317,13 @@
     (if (null (at d 0))
       (vec (cat "Link error: " (cat oid (cat ": .text does not decode as one linear instruction chain at offset " (str (at d 1))))) nil)
       (let* ((iv (at d 0))
-             (defs (xa-xao-ae-def-offs (at obj 7) 0
-                     (xa-xao-ae-local-text-tgts (at obj 11) 0 (xa-xao-ae-local-text-tgts (at obj 12) 0 nil))))
-             (nb (xa-xao-ae-off-not-boundary iv defs))
-             (fb (if (fx>= nb 0) -1 (xa-xao-ae-field-bad iv (xa-xao-ae-all-offs (at obj 11) 0 nil)))))
+             (dr (xa-xao-ae-def-offs (at obj 7) 0
+                   (xa-xao-ae-local-text-tgts (at obj 11) 0 (xa-xao-ae-local-text-tgts (at obj 12) 0 nil))))
+             (defs-ok (at dr 0))
+             (nb (if defs-ok (xa-xao-ae-off-not-boundary iv (at dr 1)) -1))
+             (fb (if (and defs-ok (fx< nb 0)) (xa-xao-ae-field-bad iv (xa-xao-ae-all-offs (at obj 11) 0 nil)) -1)))
         (cond
+          ((not defs-ok) (vec (cat "Link error: " (cat oid ": malformed or truncated text_defs table")) iv))
           ((fx>= nb 0) (vec (cat "Link error: " (cat oid (cat ": text definition at " (cat (str nb) " is not on a decoded instruction boundary")))) iv))
           ((fx>= fb 0) (vec (cat "Link error: " (cat oid (cat ": text relocation at " (cat (str fb) " splits a decoded instruction")))) iv))
           (t (vec nil iv)))))))
@@ -544,7 +554,7 @@
   (null (xa-xao-ae-rel-diag sym oi obj (vec iobjs is-a64 owners))))
 
 ;; `(vec owners err)` after recording every `__air_w_*` definition of the packed `[u32 off, u32 slen, sym]*` table
-;; `bin` of object `oi` in `owners`; `err` names an alias a second object defines (no COMDAT folding), else nil.
+;; `bin` of object `oi` in `owners`; `err` names any duplicate definition (same or foreign object), else nil.
 (def xa-xao-abi-entry-owners-bin ((bin str) (pos i64) (n i64) (oi i64) (owners xal-IntMap)) -> vec
   (if (fx>= pos n)
     (vec owners nil)
@@ -555,18 +565,18 @@
            (prev (if w-p (get owners sym) nil)))
       (cond
         ((not w-p) (xa-xao-abi-entry-owners-bin bin (fx+ s0 slen) n oi owners))
-        ((and (not (null prev)) (not (fx= prev oi)))
+        ((not (null prev))
          (vec owners (cat "Link error: guard-eliding worker alias " sym " is defined twice or by a foreign object")))
         (t (xa-xao-abi-entry-owners-bin bin (fx+ s0 slen) n oi (put owners sym oi)))))))
 
-;; `(vec owners err)` over the global text and deferred closure definition tables of every user object of `iobjs`
-;; (the objects xal-check-dup-syms walks), pinning each worker alias to its one defining object.
+;; `(vec owners err)` over the global text and deferred closure definition tables of every non-runtime object of
+;; `iobjs`, pinning each worker alias to its one defining object (including objects lacking a local prefix).
 (def xa-xao-abi-entry-owners ((iobjs (list xal-IdxObjPair)) (owners xal-IntMap)) -> vec
   (if (null iobjs)
     (vec owners nil)
     (let ((oi (car (car iobjs)))
           (obj (cdr (car iobjs))))
-      (if (or (at obj 2) (not (xal-obj-has-local-pfx (at obj 0))))
+      (if (at obj 2)
         (xa-xao-abi-entry-owners (cdr iobjs) owners)
         (let* ((r1 (xa-xao-abi-entry-owners-bin (at obj 7) 0 (len (at obj 7)) oi owners))
                (r2 (if (at r1 1) r1 (xa-xao-abi-entry-owners-bin (at obj 15) 0 (len (at obj 15)) oi (at r1 0)))))

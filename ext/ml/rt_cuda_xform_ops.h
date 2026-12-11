@@ -811,7 +811,7 @@ extern "C" __global__ void alien_xf_adamw(float *p, const float *g, float *m, fl
     float clip = 1.f;
     if (max_norm > 0.f) {
         float c = max_norm / (sqrtf(state[1]) + 1e-6f);
-        clip = c < 1.f ? c : 1.f;
+        asm("min.NaN.f32 %0, %1, 0f3F800000;" : "=f"(clip) : "f"(c));
     }
     float step_size = state[2];
     float bc2s = state[3];
@@ -15576,7 +15576,7 @@ static const char RT_CUDA_XFORM_PTX[] =
     "  sqrt.rn.f32   %f17, %f16;\n"
     "  add.f32   %f18, %f17, 0f358637BD;\n"
     "  div.rn.f32   %f19, %f14, %f18;\n"
-    "  min.f32   %f206, %f19, 0f3F800000;\n"
+    "  min.NaN.f32   %f206, %f19, 0f3F800000;\n"
     "$L__BB18_2:\n"
     "  ld.global.f32   %f3, [%rd6+8];\n"
     "  mov.u64   %rd109, 0;\n"

@@ -5297,21 +5297,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     blocks,
     al_list(nullptr, nullptr, nullptr)
   );
-  if ((xa_list_len(bids) > int64_t{4}) ||
-    (n > int64_t{16}) ||
-    al_truthy(al_nth(int64_t{0}, sum)) ||
-    al_truthy(al_nth(int64_t{1}, sum)) ||
-    al_truthy(al_nth(int64_t{2}, sum))) {
-    return int64_t{0};
-  } else if (!(al_truthy(xa_air_opt_loop_no_cold_p(bids, blocks)))) {
-    return int64_t{0};
-  } else if (!(al_truthy(xa_air_opt_loop_closed_p(bids, al_at_c<0>(lp), al_at_c<1>(lp), blocks, al_at_c<1>(fx))))) {
-    return int64_t{0};
-  } else if (n <= int64_t{10}) {
-    return int64_t{4};
-  } else {
-    return int64_t{2};
-  }
+  return xa_word_loop_unroll_factor(bids, blocks, n, sum, lp, fx);
 }
 
 /// Clones the loop `f` times: returns (copies . taken) with copies a list of #(blocks bmap vmap).
@@ -5339,7 +5325,20 @@ template <typename C> inline auto al_reverse(const C& xs) {
   const auto ln = al_get(bmap, xa_air_blk_name(al_vec_ref(al_at_c<0>(fx), al_at_c<3>(lp))));
   const auto hb = xa_air_opt_loop_find_named(al_at_c<0>(cl), hn);
   const auto tref = al_nth((al_truthy(al_at_c<11>(iv)) ? int64_t{2} : int64_t{1}), xa_air_term_args(xa_air_blk_term(hb)));
-  const auto hb2 = al_if(al_is_null(cu), [&]() { return xa_air_opt_loop_with(hb, xa_air_blk_insts(hb), xa_air_opt_loop_jump(tref)); }, [&]() { return xa_air_opt_loop_unroll_head(hb, tref, lp, iv, vmap, lm, cu); });
+  const auto hb2 = [&]() -> AlVal {
+    if (al_is_null(cu)) {
+      return xa_air_mk_blk(
+        int64_t{-1},
+        xa_air_blk_name(hb),
+        xa_word_loop_strip_range_params(xa_air_blk_params(hb), nullptr),
+        xa_air_blk_insts(hb),
+        xa_air_opt_loop_jump(tref),
+        xa_air_blk_attrs(hb)
+      );
+    } else {
+      return xa_air_opt_loop_unroll_head(hb, tref, lp, iv, vmap, lm, cu);
+    }
+  }();
   const auto b0 = xa_air_opt_loop_replace_named(al_at_c<0>(cl), hn, hb2, nullptr);
   const auto b1 = al_if(al_is_null(cu), [&]() { return b0; }, [&]() { return xa_air_opt_loop_move_tick(b0, hn, al_nth(int64_t{1}, tref)); });
   const auto lb = xa_air_opt_loop_find_named(b1, ln);
@@ -6060,7 +6059,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
     int64_t{6},
     al_if(al_eq(f0, fn), [&]() { return al_cons(fn, fx0); }, [&]() { return nullptr; })
   );
-  const auto f1 = al_if((al_nth(int64_t{2}, p1) > int64_t{0}), [&]() { return xa_air_opt_l_fn_core(al_nth(int64_t{0}, p1)); }, [&]() { return al_nth(int64_t{0}, p1); });
+  const auto f1a = al_if((al_nth(int64_t{2}, p1) > int64_t{0}), [&]() { return xa_air_opt_l_fn_core(al_nth(int64_t{0}, p1)); }, [&]() { return al_nth(int64_t{0}, p1); });
+  const auto f1b = al_if((al_nth(int64_t{2}, p1) > int64_t{0}), [&]() { return xa_word_l_bce_sar_fn(f1a); }, [&]() { return f1a; });
+  const auto f1 = al_if(al_eq(f1b, f1a), [&]() { return f1a; }, [&]() { return xa_air_opt_l_fn_core(f1b); });
   const auto no_vec = xa_air_opt_licm_tag_p(xa_air_fn_attrs(f1), "no-loop-vec");
   const auto pv = [&]() -> AlVal {
     if (al_truthy(no_vec)) {
@@ -6131,7 +6132,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     if (al_nth(int64_t{1}, r) == int64_t{0}) {
       return fn;
     } else {
-      return xa_air_opt_licm_fn(xa_air_opt_l_fn_core(al_nth(int64_t{0}, r)));
+      return xa_word_loop_post_opt(al_nth(int64_t{0}, r));
     }
   }
 }

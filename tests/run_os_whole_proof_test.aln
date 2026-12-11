@@ -6,7 +6,7 @@
 ;;;      definition has its W5c bridge, and the non-_typed definitions match the frozen allowlist (count + SHA-256).
 ;;;      W6b, W6c and W6d carry exactly the Appendix C inventory printed by run_os_whole_kernel_test.aln (Lean-free).
 ;;;   4. with `lean` (failing closed under --require-lean; skipped entirely under --no-lean): the exact Lean 4.36.0
-;;;      version token and bench/verify/run_verify.aln --verify-acr-file on all four modules (0-drift re-extraction,
+;;;      version token and bench/verify/run_verify.aln --verify-acr-file on all six modules (0-drift re-extraction,
 ;;;      static gate, -DwarningAsError=true, exact import sets, required inventories, 100% #print axioms), in parallel.
 ;;;   5. the 12 Section 7 item 5 mutations: each mutant decides premise /\ Not conclusion for a literal instance of the
 ;;;      named theorem (the control decides Not premise \/ conclusion), and Lean fails with an error located inside
@@ -24,7 +24,7 @@
     passed
     (progn (print-err (cat "[FAIL] os_whole_proof: " msg)) nil)))
 
-;; All 33 composed roots (20 V1 + os-wc-v2-path-sink + 13 V2) extracted into OsWholeSystemExtracted.
+;; All 44 composed roots (20 V1 + os-wc-v2-path-sink + 13 V2 + 11 V3) extracted into OsWholeSystemExtracted.
 (def- roots () -> (list str)
   (list "os-wc-path-sink" "os-wc-flow-transfer-ok" "os-wc-render-ok" "os-wc-consent-mint-ok" "os-wc-consent-export-ok"
         "os-wc-coherent-p" "os-wc-epoch-step-ok" "os-wc-epoch-revokes-p" "os-wc-launch-record-ok" "os-wc-supervisor-p"
@@ -33,11 +33,16 @@
         "os-wc-v2-path-sink" "os-wc-wl-driver-containment-ok" "os-wc-wl-tx-route-ok" "os-wc-wl-scan-gate-ok"
         "os-wc-wl-wpan-gate-ok" "os-wc-wl-wwan-gate-ok" "os-wc-wl-ble-att-gate-ok" "os-wc-vault-space-isolation-ok"
         "os-wc-vault-blind-lease-ok" "os-wc-vault-blind-commit-ok" "os-wc-vault-ui-reveal-ok" "os-wc-vault-os-cred-ok"
-        "os-wc-v2-ext-coherent-p" "os-wc-v2-ext-epoch-revokes-p"))
+        "os-wc-v2-ext-coherent-p" "os-wc-v2-ext-epoch-revokes-p"
+        "os-wc-v6-wire-route-ok" "os-wc-tcp-srv-op-ok" "os-wc-tcp-srv-loopback-ok"
+        "os-wc-vault-v2-portability-ok" "os-wc-vault-v2-hw-uv1-ok" "os-wc-vault-v2-sync-transit-ok"
+        "os-wc-ui-v2-clipboard-ok" "os-wc-ui-v2-store-install-ok" "os-wc-ui-v2-media-slot-ok"
+        "os-wc-v3-ext-coherent-p" "os-wc-v3-ext-epoch-revokes-p"))
 
-;; The alien-lean --roots argument (34 composed roots + 2 os_ui_access helper roots matching run_verify.aln).
+;; Match the composed and peer helper roots in run_verify.aln.
 (def- roots-arg () -> str
   (cat (string-join (prefix-all "os_whole_access/" (roots) nil) ",")
+       ",os_vault_v2_access/os-vlt-v2-sync-merge-pick"
        ",os_ui_access/os-ui-lease-ok,os_ui_access/os-ui-layer-allowed-core"))
 
 ;; Prefix every string.
@@ -54,20 +59,23 @@
                      (t ""))))
       (def-names (cdr ls) (if (equal t0 "") acc (cons (car (s/split-ws t0)) acc))))))
 
-;; Section 7 item 3 (Lean-free): typed companions, the W5c + W5-V2 bridge set and the frozen non-typed allowlist.
+;; Section 7 item 3 (Lean-free): typed companions, the W5c + W5-V2 + W5-V3 bridge set, T-V3-EXTRACT, and frozen allowlist.
 (def- test-structure ((root str)) -> bool (!io !fs-ro !exec !try)
   (let* ((ext (read-file (sh/path-join root "bench/verify/os/OsWholeSystemExtracted.lean")))
          (saf1 (read-file (sh/path-join root "bench/verify/os/OsWholeSystemSafety.lean")))
          (saf2 (read-file (sh/path-join root "bench/verify/whole_v2/OsWholeSystemSafetyV2.lean")))
-         (saf-all (cat saf1 "\n" saf2))
+         (saf3 (read-file (sh/path-join root "bench/verify/whole_v3/OsWholeSystemSafetyV3.lean")))
+         (saf-all (cat saf1 "\n" saf2 "\n" saf3))
          (names (def-names (s/split-lines ext) nil))
          (typed (keep names t nil))
          (untyped (s/sort-strings (keep names nil nil)))
-         (ok (chk (all-typed-roots (roots) names) "every composed root (V1+V2) has a _typed companion" t))
-         (ok (chk (bridges-ok typed saf-all) "every copied kernel _typed definition has its W5c/W5-V2 bridge lemma" ok))
+         (ok (chk (all-typed-roots (roots) names) "every composed root (V1+V2+V3) has a _typed companion" t))
+         (ok (chk (bridges-ok typed saf-all) "every copied kernel _typed definition has its W5c/W5-V2/W5-V3 bridge lemma" ok))
+         (ok (chk (and (not (s/contains ext "aFxShl")) (not (s/contains ext "partial def ")))
+                  "T-V3-EXTRACT: zero fxshl and zero partial/recursive helpers in OsWholeSystemExtracted.lean" ok))
          (ok (and (inventory-ok root saf1) ok))
          (h (s/bytes-to-hex (sha256 (string-join untyped "\n")))))
-    (chk (and (fx= (len untyped) 291) (equal h "cef0630e31e801f93b24f63c8ba6d8aa4497b95f3db3c066f7d9a79b6784ca44"))
+    (chk (and (fx= (len untyped) 366) (equal h "f31c515a9e8647cb454306c80cfaa7608c7b1d212b582e245eb330658f7d757b"))
          (cat "the non-_typed definitions match the frozen allowlist (" (str (len untyped)) " names, sha256 " h ")") ok)))
 
 ;; The normalized conjunct lines of theorem nm: from the line after `theorem nm :` through the line ending in ":=",
@@ -193,7 +201,9 @@
   (if (null ms)
     (reverse acc)
     (let* ((m (car ms))
-           (sub (if (equal m "OsWholeSystemSafetyV2") "bench/verify/whole_v2/" "bench/verify/os/")))
+           (sub (cond ((equal m "OsWholeSystemSafetyV2") "bench/verify/whole_v2/")
+                      ((equal m "OsWholeSystemSafetyV3") "bench/verify/whole_v3/")
+                      (t "bench/verify/os/"))))
       (verify-jobs root lean-bin tdir (cdr ms)
                    (cons (cat "( VERIFY_STEP_TIMEOUT=3600 " (q (sh/path-join root "build/alien-run")) " --lib-dir "
                               (q (sh/path-join root "lib")) " " (q (sh/path-join root "bench/verify/run_verify.aln"))
@@ -244,8 +254,9 @@
             (cat ex "9 2 8 9 = true") "(8 : Int) = 7")
       (list "drop (fx= tk-child-ref cap-slot-id) from Root 5" "(fx= tk-child-ref cap-slot-id)" "t" "W1f_consent_export_bound"
             (cat ex "10 2 7 9 = true") "(10 : Int) = 9")
-      (list "drop (fx= launch-gen caller-gen) from Root 6" "(fx= launch-boot live-boot) (fx= launch-gen caller-gen)"
-            "(fx= launch-boot live-boot) t" "W3b_stale_stamp_denied" "Not ((3 : Int) = 2)"
+      (list "drop (fx= launch-gen caller-gen) from Root 6"
+            "(fx= launch-boot live-boot) (fx= launch-gen caller-gen)\n         (os-wc-fs-part-p subs"
+            "(fx= launch-boot live-boot) t\n         (os-wc-fs-part-p subs" "W3b_stale_stamp_denied" "Not ((3 : Int) = 2)"
             "os_whole_access_os_wc_coherent_p_typed 7 6 3 7 7 2 9 6 3 5 1 9 5 1 7 6 3 2 1 7 2 1 7 6 3 4 1 7 4 1 0 0 0 0 0 7 1 1 = false")
       (list "same-boot gen' >= gen replaced by t in Root 7" "(or (fx> boot2 boot) (fx>= gen2 gen))" "(or (fx> boot2 boot) t)"
             "W3c_no_resurrection"
@@ -455,7 +466,9 @@
         (list "AlienOsWholeSystemCert_alien_browser" (list "--canonical" "--tier" "t3-wasm" "--app" "alien-browser") "wos_browser_contained")
         (list "AlienOsWholeSystemCert_sec_inspector" (list "--canonical" "--tier" "t3-wasm" "--app" "sec-inspector")
               "wos_inspector_no_network_no_devices")
-        (list "HostEscapeCert" (list "--manifest" "tests/fixtures/os_whole/host_escape.aosw1") "wos_held_matches_rows")))
+        (list "HostEscapeCert" (list "--manifest" "tests/fixtures/os_whole/host_escape.aosw1") "wos_held_matches_rows")
+        (list "AlienOsWholeSystemCert_v3" (list "--manifest" "tests/fixtures/os_whole/v3_tcp_srv.aosw3" "--require-v3")
+              "wos_v3_tcp_srv_policy_sound")))
 
 ;; Emit every certificate of es into dir (t when every emission succeeded with exactly its module name).
 (def- emit-all ((root str) (dir str) (es (list (list any))) (ok bool)) -> bool (!io !fs !exec !try)
@@ -581,8 +594,7 @@
            (sh/exec-cmd (list "chmod" "+x" w) "")
            w)))
 
-;; The Lean gate: 1 ok, 0 skipped (no Lean, not required), -1 failed. The verify batch (four run_verify jobs) runs in
-;; parallel with the base olean build.
+;; The Lean gate: 1 ok, 0 skipped (no Lean, not required), -1 failed.
 (def- test-lean ((root str) (require-lean bool)) -> i64 (!io !fs !exec !try)
   (let ((lean-bin (sh/find-lean)))
     (if (null lean-bin)
@@ -598,7 +610,7 @@
               (let* ((base (sh/path-join tdir "base")) (_ (sh/mkdir-p base))
                      (lean-j4 (make-lean-j4 tdir lean-bin))
                      (mods (list "OsWholeSystemExtracted" "OsWholeSystemSafety" "OsWholeSystemSafetyV2"
-                                 "OsWholeSystemObligations" "AlienOsWholeSystemCert"))
+                                 "OsWholeSystemSafetyV3" "OsWholeSystemObligations" "AlienOsWholeSystemCert"))
                      (_ (run-jobs tdir (append (verify-jobs root lean-j4 tdir mods nil) (list (base-job root lean-bin base)))))
                      (v (verify-results tdir mods t))
                      (mu (test-mutations root lean-bin tdir base))
@@ -617,7 +629,7 @@
       (let* ((ok1 (test-structure root))
              (lg (if no-lean 0 (test-lean root req))))
         (if (and ok1 (fx>= lg 0))
-          (progn (print (cond ((fx= lg 1) "[PASS] run_os_whole_proof_test: structure, 4 verified Lean modules, emitted certificates and 12 mutations OK")
+          (progn (print (cond ((fx= lg 1) "[PASS] run_os_whole_proof_test: structure, 6 verified Lean modules (V1+V2+V3), emitted certificates and 12 mutations OK")
                               (no-lean "[PASS] run_os_whole_proof_test: structure OK (Lean-free subset, --no-lean: Lean not invoked)")
                               (t "[PASS] run_os_whole_proof_test: structure OK (Lean gate SKIPPED)")))
                  0)

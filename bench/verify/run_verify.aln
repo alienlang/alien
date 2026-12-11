@@ -3671,10 +3671,12 @@
     (vec "OsNetFreestandingBridge" 'proof "bench/verify/os/OsNetFreestandingBridge.lean" nil nil)
     (vec "OsVaultExtracted" 'extracted "bench/verify/vault/OsVaultExtracted.lean" "lib/os_vault_access.aln"
          (rv-os-vault-access-roots))
+    (vec "OsVaultV2Extracted" 'extracted "bench/verify/vault/OsVaultV2Extracted.lean" "lib/os_vault_v2_access.aln" nil)
     (vec "OsWholeSystemExtracted" 'extracted "bench/verify/os/OsWholeSystemExtracted.lean" "lib/os_whole_access.aln"
          (rv-os-whole-access-roots))
     (vec "OsWholeSystemSafety" 'proof "bench/verify/os/OsWholeSystemSafety.lean" nil nil)
     (vec "OsWholeSystemSafetyV2" 'proof "bench/verify/whole_v2/OsWholeSystemSafetyV2.lean" nil nil)
+    (vec "OsWholeSystemSafetyV3" 'proof "bench/verify/whole_v3/OsWholeSystemSafetyV3.lean" nil nil)
     (vec "OsWholeSystemObligations" 'proof "bench/verify/os/OsWholeSystemObligations.lean" nil nil)
     (vec "AlienOsWholeSystemCert" 'proof "bench/verify/os/AlienOsWholeSystemCert.lean" nil nil)))
 
@@ -3774,8 +3776,8 @@
        "os_vault_access/os-vlt-profile-matrix-ok,os_vault_access/os-vlt-publish-commit-ok,"
        "os_vault_access/os-vlt-unlock-install-ok"))
 
-;; alien-lean roots of OsWholeSystemExtracted: the 33 composed Whole-OS roots (Roots 1..20 V1 + Roots 21..33 V2
-;; plus os-wc-v2-path-sink) of lib/os_whole_access.aln, extracted from the macro-expanded module.
+;; alien-lean roots of OsWholeSystemExtracted: the 44 composed Whole-OS roots (Roots 1..20 V1 + Roots 21..33 V2
+;; + Roots 34..44 V3 + os-wc-v2-path-sink + os-vlt-v2-sync-merge-pick) of lib/os_whole_access.aln.
 (def rv-os-whole-access-roots ()
   (cat "os_whole_access/os-wc-path-sink,os_whole_access/os-wc-flow-transfer-ok,"
        "os_whole_access/os-wc-render-ok,os_whole_access/os-wc-consent-mint-ok,"
@@ -3794,6 +3796,13 @@
        "os_whole_access/os-wc-vault-blind-lease-ok,os_whole_access/os-wc-vault-blind-commit-ok,"
        "os_whole_access/os-wc-vault-ui-reveal-ok,os_whole_access/os-wc-vault-os-cred-ok,"
        "os_whole_access/os-wc-v2-ext-coherent-p,os_whole_access/os-wc-v2-ext-epoch-revokes-p,"
+       "os_whole_access/os-wc-v6-wire-route-ok,os_whole_access/os-wc-tcp-srv-op-ok,"
+       "os_whole_access/os-wc-tcp-srv-loopback-ok,os_whole_access/os-wc-vault-v2-portability-ok,"
+       "os_whole_access/os-wc-vault-v2-hw-uv1-ok,os_whole_access/os-wc-vault-v2-sync-transit-ok,"
+       "os_whole_access/os-wc-ui-v2-clipboard-ok,os_whole_access/os-wc-ui-v2-store-install-ok,"
+       "os_whole_access/os-wc-ui-v2-media-slot-ok,os_whole_access/os-wc-v3-ext-coherent-p,"
+       "os_whole_access/os-wc-v3-ext-epoch-revokes-p,"
+       "os_vault_v2_access/os-vlt-v2-sync-merge-pick,"
        "os_ui_access/os-ui-lease-ok,os_ui_access/os-ui-layer-allowed-core"))
 
 ;; alien-lean roots of OsUiHwSmExtracted: the 22 pure R1+R2 wrapper state-machine roots of lib/os_ui_hw_sm.aln.
@@ -9645,6 +9654,7 @@
     ((equal label "OsNetFreestandingBridge.lean")
      (list "Init" "AlienPrelude" "OsNetAccessExtracted" "ExtractedOsNetFreestanding"))
     ((equal label "OsVaultExtracted.lean") (list "Init" "AlienPrelude"))
+    ((equal label "OsVaultV2Extracted.lean") (list "Init" "AlienPrelude"))
     ((equal label "OsWholeSystemExtracted.lean") (list "Init" "AlienPrelude"))
     ((equal label "OsWholeSystemSafety.lean")
      (list "Init" "AlienPrelude" "OsWholeSystemExtracted" "OsAccessExtracted" "OsNetAccessExtracted" "OsUiAccessExtracted"
@@ -9653,6 +9663,9 @@
     ((equal label "OsWholeSystemSafetyV2.lean")
      (list "Init" "AlienPrelude" "OsWholeSystemExtracted" "OsAccessExtracted" "OsNetWlExtracted" "OsVaultExtracted"
            "OsAccessSafety"))
+    ((equal label "OsWholeSystemSafetyV3.lean")
+     (list "Init" "AlienPrelude" "OsWholeSystemExtracted" "OsAccessExtracted" "OsNetIpv6Extracted"
+           "OsNetTcpSrvExtracted" "OsVaultV2Extracted" "OsUiV2SmExtracted" "OsAccessSafety"))
     ((equal label "OsWholeSystemObligations.lean")
      (list "Init" "AlienPrelude" "OsWholeSystemExtracted" "OsAccessExtracted" "OsNetAccessExtracted" "OsUiAccessExtracted"
            "OsDevAccessExtracted" "OsBootAccessExtracted" "OsAccessSafety" "OsNetAccessSafety" "OsNetAccessBridge"
@@ -10947,6 +10960,33 @@
              "W9a_root27_stale_lifecycle_revokes" "W9a_root30_stale_receipt_revokes"
              "W9c_root21_wl_driver_witness" "W9c_root22_tx_phases_witness" "W9c_root27_vault_space_witness"
              "W9c_root28_root29_blind_witness" "W9c_root30_root31_ui_os_witness" "W9c_root32_root33_coherence_witness")))
+    ((equal label "OsWholeSystemSafetyV3.lean")
+     (rv-prefix-names "OsWholeSystemSafetyV3."
+       (list "W5v3_mask_algebra_exact" "W5v3_canonical_roles_disjoint"
+             "W10a_v6_rejects_ext_hdr_mapped_nat64_ula"
+             "W10b_tcp_srv_never_public_or_vault_or_clip_or_store"
+             "W10c_loopback_never_leaks_secret_or_space4_sink"
+             "W10d_tcp_srv_quarantine_or_revoke_cuts_tx_rx"
+             "W11a_portability_no_plaintext_export_no_delegable"
+             "W11b_hw_uv1_user_only_anchor_bound_monotonic_sc"
+             "W11c_sync_transit_blind_to_net_and_wireless"
+             "W11d_sync_tombstone_dominates_equal_clock"
+             "W11e_vault_v2_disjoint_from_clipboard_and_store"
+             "W12a_clipboard_builtin_only_tcb_mint_confined"
+             "W12b_store_app_zero_non_ui_authority"
+             "W12c_media_slot_cutoff_and_retire_permitted"
+             "W12c_media_slot_cutoff_false"
+             "W12d_v3_epoch_advance_revokes_coherence"
+             "W12e_witness_r34_v6_tcp_ok_and_disabled"
+             "W12e_witness_r35_all_5_phases_and_v6_disabled"
+             "W12e_witness_r36_both_dirs_and_negatives"
+             "W12e_witness_r37_all_3_ops_and_genesis_absent"
+             "W12e_witness_r38_all_3_uv_phases_and_anchor_modes"
+             "W12e_witness_r39_all_3_sync_kinds_and_disabled"
+             "W12e_witness_r40_all_3_clipboard_ops"
+             "W12e_witness_r41_both_store_phases"
+             "W12e_witness_r42_all_4_media_phases_and_speaker_denied"
+             "W12e_witness_r43_r44_same_boot_reboot_reset_and_nonparticipant")))
     ((equal label "OsWholeSystemObligations.lean") (rv-os-whole-obligations-required))
     ((equal label "AlienOsWholeSystemCert.lean") (rv-os-whole-cert-required))
     (t nil)))
@@ -11046,8 +11086,11 @@
                                                       (sh/path-join root "lib") "--out" expanded) "")))
              (if (not (fx= (at r1 0) 0))
                (cons 'err (cat mod ": alien --expand-macros failed on " (at entry 3) ": " (at r1 1) (at r1 2)))
-               (let ((r2 (sh/exec-timeout tsecs nil (list alien-lean "--file" expanded "--roots" (at entry 4)
-                                                          "--module" mod "--import-prelude" "--out" regen) "")))
+               (let* ((roots-s (at entry 4))
+                      (lcmd (if (null roots-s)
+                              (list alien-lean "--file" expanded "--module" mod "--import-prelude" "--out" regen)
+                              (list alien-lean "--file" expanded "--roots" roots-s "--module" mod "--import-prelude" "--out" regen)))
+                      (r2 (sh/exec-timeout tsecs nil lcmd "")))
                  (if (not (fx= (at r2 0) 0))
                    (cons 'err (cat mod ": alien-lean --roots extraction failed: " (at r2 1) (at r2 2)))
                    (let ((rd (rv-read-nonlink-file regen)))

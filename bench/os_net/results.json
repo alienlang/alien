@@ -18,21 +18,21 @@
       "metrics": {
         "seg1220": {
           "iters": 2000,
-          "mib_per_sec": 2180.859,
+          "mib_per_sec": 2342.013,
           "ok_iters": 2000,
-          "ops_per_sec": 1874423.029,
-          "p50_us": 0.391,
-          "p95_us": 0.661,
+          "ops_per_sec": 2012933.095,
+          "p50_us": 0.371,
+          "p95_us": 0.621,
           "p99_us": 0.761
         },
         "seg64": {
           "iters": 2000,
-          "mib_per_sec": 106.682,
+          "mib_per_sec": 91.499,
           "ok_iters": 2000,
-          "ops_per_sec": 1747880.476,
-          "p50_us": 0.391,
-          "p95_us": 0.691,
-          "p99_us": 0.862
+          "ops_per_sec": 1499116.646,
+          "p50_us": 0.571,
+          "p95_us": 0.671,
+          "p99_us": 0.812
         }
       },
       "role": "ranked-userspace",
@@ -53,21 +53,21 @@
       "metrics": {
         "seg1220": {
           "iters": 2000,
-          "mib_per_sec": 2175.222,
+          "mib_per_sec": 2535.459,
           "ok_iters": 2000,
-          "ops_per_sec": 1869578.223,
-          "p50_us": 0.391,
-          "p95_us": 0.661,
-          "p99_us": 0.741
+          "ops_per_sec": 2179197.598,
+          "p50_us": 0.351,
+          "p95_us": 0.4,
+          "p99_us": 0.611
         },
         "seg64": {
           "iters": 2000,
-          "mib_per_sec": 108.499,
+          "mib_per_sec": 136.614,
           "ok_iters": 2000,
-          "ops_per_sec": 1777646.627,
-          "p50_us": 0.4,
-          "p95_us": 0.671,
-          "p99_us": 0.781
+          "ops_per_sec": 2238278.137,
+          "p50_us": 0.361,
+          "p95_us": 0.4,
+          "p99_us": 0.631
         }
       },
       "role": "standalone-loopback",
@@ -85,18 +85,18 @@
       "io_boundary": "os-kernel-socket",
       "metrics": {
         "seg1220": {
-          "mib_per_sec": 287.441,
-          "ops_per_sec": 123526.1,
-          "p50_us": 7.021,
-          "p95_us": 10.948,
-          "p99_us": 20.802
+          "mib_per_sec": 283.9,
+          "ops_per_sec": 122004.5,
+          "p50_us": 7.631,
+          "p95_us": 11.587,
+          "p99_us": 20.25
         },
         "seg64": {
-          "mib_per_sec": 15.17,
-          "ops_per_sec": 124273.2,
-          "p50_us": 6.78,
-          "p95_us": 11.418,
-          "p99_us": 23.806
+          "mib_per_sec": 17.242,
+          "ops_per_sec": 141244.7,
+          "p50_us": 6.25,
+          "p95_us": 9.384,
+          "p99_us": 16.094
         },
         "stripped_bytes": 15248
       },
@@ -161,10 +161,10 @@
       "metrics": {
         "iters": 2000,
         "ok_iters": 2000,
-        "ops_per_sec": 167958.139,
-        "p50_us": 4.707,
-        "p95_us": 8.844,
-        "p99_us": 17.277
+        "ops_per_sec": 199011.609,
+        "p50_us": 4.697,
+        "p95_us": 5.168,
+        "p99_us": 13.611
       },
       "role": "ranked-codec",
       "status": "ok"
@@ -181,10 +181,10 @@
       ],
       "io_boundary": "in-memory-codec",
       "metrics": {
-        "ops_per_sec": 72660.4,
-        "p50_us": 11.287,
-        "p95_us": 22.834,
-        "p99_us": 53.862,
+        "ops_per_sec": 56952.8,
+        "p50_us": 13.911,
+        "p95_us": 27.151,
+        "p99_us": 54.373,
         "stripped_bytes": 4002055
       },
       "role": "ranked-codec",
@@ -203,12 +203,12 @@
       "io_boundary": "in-memory-codec",
       "metrics": {
         "iters": 2000,
-        "mib_per_sec": 3604.75,
+        "mib_per_sec": 3429.149,
         "ok_iters": 2000,
-        "ops_per_sec": 230704.03,
-        "p50_us": 3.746,
-        "p95_us": 5.989,
-        "p99_us": 13.191
+        "ops_per_sec": 219465.54,
+        "p50_us": 4.067,
+        "p95_us": 5.338,
+        "p99_us": 14.992
       },
       "role": "standalone-codec",
       "status": "ok"
@@ -226,12 +226,12 @@
       "io_boundary": "in-memory-codec",
       "metrics": {
         "iters": 2000,
-        "mib_per_sec": 752.29,
+        "mib_per_sec": 718.952,
         "ok_iters": 2000,
-        "ops_per_sec": 48146.568,
-        "p50_us": 19.239,
-        "p95_us": 28.573,
-        "p99_us": 41.062
+        "ops_per_sec": 46012.956,
+        "p50_us": 20.041,
+        "p95_us": 29.824,
+        "p99_us": 44.066
       },
       "role": "standalone-codec",
       "status": "ok"
@@ -399,13 +399,13 @@
         "iters": 1000,
         "kex": "X25519MLKEM768",
         "ok_iters": 1000,
-        "ops_per_sec": 2611.853,
-        "p50_ms": 0.3647,
-        "p50_us": 364.742,
-        "p95_ms": 0.5141,
-        "p95_us": 514.058,
-        "p99_ms": 0.5569,
-        "p99_us": 556.884,
+        "ops_per_sec": 2959.734,
+        "p50_ms": 0.3238,
+        "p50_us": 323.78,
+        "p95_ms": 0.4137,
+        "p95_us": 413.747,
+        "p99_ms": 0.4779,
+        "p99_us": 477.904,
         "qualification_gate": "tls-sans-io-port-v2-live-p",
         "scope": "client_only_pin_verified"
       },
@@ -427,20 +427,20 @@
       "io_boundary": "in-memory-bio",
       "metrics": {
         "iters": 2000,
-        "mib_per_sec": 1456.979,
+        "mib_per_sec": 6034.343,
         "ok_iters": 2000,
-        "ops_per_sec": 93246.679,
-        "p50_us": 9.524,
-        "p95_us": 16.485,
-        "p99_us": 41.133,
+        "ops_per_sec": 386197.979,
+        "p50_us": 2.303,
+        "p95_us": 3.095,
+        "p99_us": 3.916,
         "wrapper_only_noop_aead": {
           "iters": 2000,
-          "mib_per_sec": 165979.732,
+          "mib_per_sec": 127869.389,
           "ok_iters": 2000,
-          "ops_per_sec": 10622702.841,
+          "ops_per_sec": 8183640.902,
           "p50_us": 0.06,
-          "p95_us": 0.061,
-          "p99_us": 0.061
+          "p95_us": 0.1,
+          "p99_us": 0.121
         }
       },
       "role": "ranked-tls-record-seal",
@@ -462,24 +462,24 @@
       "metrics": {
         "handshake_x25519": {
           "iters": 1000,
-          "ops_per_sec": 1387.0,
-          "p50_ms": 0.7233,
-          "p50_us": 723.335,
-          "p95_ms": 0.8074,
-          "p95_us": 807.353,
-          "p99_ms": 0.8871,
-          "p99_us": 887.094,
+          "ops_per_sec": 1408.5,
+          "p50_ms": 0.7101,
+          "p50_us": 710.085,
+          "p95_ms": 0.7933,
+          "p95_us": 793.291,
+          "p99_ms": 0.8408,
+          "p99_us": 840.774,
           "warmup": 200
         },
         "handshake_x25519mlkem768": {
           "iters": 1000,
-          "ops_per_sec": 1029.3,
-          "p50_ms": 0.9632,
-          "p50_us": 963.248,
-          "p95_ms": 1.1036,
-          "p95_us": 1103.562,
-          "p99_ms": 1.2186,
-          "p99_us": 1218.585,
+          "ops_per_sec": 946.0,
+          "p50_ms": 1.0488,
+          "p50_us": 1048.818,
+          "p95_ms": 1.1754,
+          "p95_us": 1175.42,
+          "p99_ms": 1.2442,
+          "p99_us": 1244.215,
           "supported": true,
           "warmup": 200
         },
@@ -503,11 +503,11 @@
       "io_boundary": "in-memory-bio",
       "metrics": {
         "iters": 2000,
-        "mib_per_sec": 4870.49,
-        "ops_per_sec": 311711.5,
-        "p50_us": 2.845,
-        "p95_us": 3.676,
-        "p99_us": 3.926,
+        "mib_per_sec": 5000.3,
+        "ops_per_sec": 320019.3,
+        "p50_us": 2.885,
+        "p95_us": 3.766,
+        "p99_us": 4.066,
         "warmup": 200
       },
       "role": "ranked-tls-record-seal",
@@ -526,11 +526,11 @@
       "io_boundary": "in-memory-bio",
       "metrics": {
         "iters": 2000,
-        "mib_per_sec": 2446.03,
-        "ops_per_sec": 156545.9,
-        "p50_us": 5.59,
-        "p95_us": 7.241,
-        "p99_us": 16.736,
+        "mib_per_sec": 2316.11,
+        "ops_per_sec": 148231.0,
+        "p50_us": 6.72,
+        "p95_us": 7.291,
+        "p99_us": 16.675,
         "warmup": 200
       },
       "role": "standalone-tls-record-rw",
@@ -594,15 +594,15 @@
       "io_boundary": "userspace-ring",
       "metrics": {
         "exit_code": 0,
-        "gc_anon_rw_kb": 1296,
-        "pss_kb": 9464,
+        "gc_anon_rw_kb": 1280,
+        "pss_kb": 9312,
         "qualification_note": "Qualified via tls-sans-io-port-v2-live-p (acr_tls_sansio passing tls-sans-io-port-self-test-p; distinct from legacy v1 tls-sans-io-port-live-p)",
-        "rss_kb": 9464,
+        "rss_kb": 9312,
         "smaps_probe_status": "ok",
         "status": "ok",
         "strip_noop": true,
-        "stripped_bytes": 9668048,
-        "unstripped_bytes": 9668048
+        "stripped_bytes": 9866112,
+        "unstripped_bytes": 9866112
       },
       "role": "ranked-userspace-pin-tls",
       "status": "ok"
@@ -621,13 +621,13 @@
       "metrics": {
         "exit_code": 0,
         "gc_anon_rw_kb": 268,
-        "pss_kb": 4916,
-        "rss_kb": 4916,
+        "pss_kb": 4964,
+        "rss_kb": 4964,
         "smaps_probe_status": "ok",
         "status": "ok",
         "strip_noop": true,
-        "stripped_bytes": 6906112,
-        "unstripped_bytes": 6906112
+        "stripped_bytes": 7065824,
+        "unstripped_bytes": 7065824
       },
       "role": "stub_overhead_only",
       "status": "ok"
@@ -646,14 +646,14 @@
       "io_boundary": "userspace-ring",
       "metrics": {
         "exit_code": 0,
-        "gc_anon_rw_kb": 1256,
-        "pss_kb": 9544,
-        "rss_kb": 9544,
+        "gc_anon_rw_kb": 1240,
+        "pss_kb": 9796,
+        "rss_kb": 9796,
         "smaps_probe_status": "ok",
         "status": "ok",
         "strip_noop": true,
-        "stripped_bytes": 9973648,
-        "unstripped_bytes": 9973648
+        "stripped_bytes": 10178704,
+        "unstripped_bytes": 10178704
       },
       "role": "standalone-userspace-ca-interval",
       "status": "ok"
@@ -673,13 +673,13 @@
       "metrics": {
         "exit_code": 0,
         "gc_anon_rw_kb": 188,
-        "pss_kb": 5088,
-        "rss_kb": 5092,
+        "pss_kb": 5600,
+        "rss_kb": 5604,
         "smaps_probe_status": "ok",
         "status": "ok",
         "strip_noop": true,
-        "stripped_bytes": 6305040,
-        "unstripped_bytes": 6305040
+        "stripped_bytes": 6388208,
+        "unstripped_bytes": 6388208
       },
       "role": "ranked-userspace-plain",
       "status": "ok"
@@ -717,14 +717,14 @@
       "io_boundary": "userspace-ring",
       "metrics": {
         "exit_code": 0,
-        "gc_anon_rw_kb": 736,
-        "pss_kb": 9992,
-        "rss_kb": 9992,
+        "gc_anon_rw_kb": 728,
+        "pss_kb": 9984,
+        "rss_kb": 9984,
         "smaps_probe_status": "ok",
         "status": "ok",
         "strip_noop": true,
-        "stripped_bytes": 11444192,
-        "unstripped_bytes": 11444192
+        "stripped_bytes": 11619968,
+        "unstripped_bytes": 11619968
       },
       "role": "standalone-userspace-full",
       "status": "ok"
@@ -742,14 +742,14 @@
       "io_boundary": "os-kernel-socket",
       "metrics": {
         "exit_code": 0,
-        "gc_anon_rw_kb": 264,
-        "pss_kb": 8872,
-        "rss_kb": 8872,
+        "gc_anon_rw_kb": 260,
+        "pss_kb": 9124,
+        "rss_kb": 9124,
         "smaps_probe_status": "ok",
         "status": "ok",
         "strip_noop": true,
-        "stripped_bytes": 11899968,
-        "unstripped_bytes": 11899968,
+        "stripped_bytes": 12122416,
+        "unstripped_bytes": 12122416,
         "workload_state": "boot_selftest_exit"
       },
       "role": "standalone-process-only",
@@ -767,8 +767,8 @@
       "io_boundary": "os-kernel-socket",
       "metrics": {
         "anon_rw_kb": 176,
-        "pss_kb": 9366,
-        "rss_kb": 10980,
+        "pss_kb": 9619,
+        "rss_kb": 11224,
         "smaps_probe_status": "ok",
         "stripped_bytes": 4002055,
         "workload_state": "post_benchmark_exit"
@@ -787,8 +787,8 @@
       "io_boundary": "os-kernel-socket",
       "metrics": {
         "anon_rw_kb": 56,
-        "pss_kb": 5057,
-        "rss_kb": 8628,
+        "pss_kb": 4386,
+        "rss_kb": 8632,
         "smaps_probe_status": "ok",
         "stripped_bytes": 23576,
         "workload_state": "post_benchmark_exit"
@@ -807,8 +807,8 @@
       "io_boundary": "os-kernel-socket",
       "metrics": {
         "anon_rw_kb": 52,
-        "pss_kb": 184,
-        "rss_kb": 1940,
+        "pss_kb": 188,
+        "rss_kb": 1944,
         "smaps_probe_status": "ok",
         "stripped_bytes": 15248,
         "workload_state": "post_benchmark_exit"
@@ -828,12 +828,12 @@
       ],
       "io_boundary": "wasm-fetch-bridge",
       "metrics": {
-        "bridge_gzip_bytes": 11572,
-        "bridge_raw_bytes": 48665,
-        "bundle_total_gzip_bytes": 214466,
-        "bundle_total_raw_bytes": 613113,
-        "wasm_gzip_bytes": 202894,
-        "wasm_raw_bytes": 564448
+        "bridge_gzip_bytes": 11693,
+        "bridge_raw_bytes": 49349,
+        "bundle_total_gzip_bytes": 211114,
+        "bundle_total_raw_bytes": 598314,
+        "wasm_gzip_bytes": 199421,
+        "wasm_raw_bytes": 548965
       },
       "role": "standalone-wasm-bundle",
       "status": "ok"
@@ -851,12 +851,12 @@
       ],
       "io_boundary": "wasm-fetch-bridge",
       "metrics": {
-        "bridge_gzip_bytes": 11572,
-        "bridge_raw_bytes": 48665,
-        "bundle_total_gzip_bytes": 202747,
-        "bundle_total_raw_bytes": 589493,
-        "wasm_gzip_bytes": 191175,
-        "wasm_raw_bytes": 540828
+        "bridge_gzip_bytes": 11693,
+        "bridge_raw_bytes": 49349,
+        "bundle_total_gzip_bytes": 198754,
+        "bundle_total_raw_bytes": 576319,
+        "wasm_gzip_bytes": 187061,
+        "wasm_raw_bytes": 526970
       },
       "role": "standalone-wasm-bundle",
       "status": "ok"

@@ -4824,6 +4824,93 @@ export function xaBeA64ScalarDensSelftest(): unknown {
       [sym("ret")]
     ]
   );
+  const x30SinkNeg = xaBeA64PeepPost(
+    [
+      [sym("lbl"), "f17"],
+      [sym("and-bm"), 9n, 30n, 0n, 0n],
+      [sym("mov-rr"), 30n, 0n],
+      [sym("cbnz"), 9n, 10n],
+      [sym("movz"), 0n, 1n, 0n],
+      [sym("ret")],
+      [sym("lbl"), 10n],
+      [sym("movz"), 0n, 2n, 0n],
+      [sym("ret")]
+    ]
+  );
+  const x29SinkNeg = xaBeA64PeepPost(
+    [
+      [sym("lbl"), "f18"],
+      [sym("and-bm"), 9n, 29n, 0n, 0n],
+      [sym("ldp-post"), 29n, 30n, 31n, 2n],
+      [sym("cbnz"), 9n, 10n],
+      [sym("movz"), 0n, 1n, 0n],
+      [sym("ret")],
+      [sym("lbl"), 10n],
+      [sym("movz"), 0n, 2n, 0n],
+      [sym("ret")]
+    ]
+  );
+  const stppreB1Neg = xaBeA64PeepPost(
+    [
+      [sym("lbl"), "f19"],
+      [sym("movz"), 1n, 1n, 0n],
+      [sym("stp-pre"), 5n, 6n, 1n, -16n],
+      [sym("cmp-i"), 2n, 3n],
+      [sym("cset"), 9n, "eq"],
+      [sym("orr-r"), 0n, 1n, 9n],
+      [sym("ret")]
+    ]
+  );
+  const stppreAndNeg = xaBeA64PeepPost(
+    [
+      [sym("lbl"), "f20"],
+      [sym("and-bm"), 9n, 1n, 0n, 0n],
+      [sym("stp-pre"), 5n, 6n, 1n, -16n],
+      [sym("cbnz"), 9n, 10n],
+      [sym("movz"), 0n, 1n, 0n],
+      [sym("ret")],
+      [sym("lbl"), 10n],
+      [sym("movz"), 0n, 2n, 0n],
+      [sym("ret")]
+    ]
+  );
+  const stppreIdxNeg = xaBeA64PeepPost(
+    [
+      [sym("lbl"), "f21"],
+      [sym("add-i"), 16n, 20n, 11n],
+      [sym("ldr-rd"), 0n, 16n, 1n, 0n],
+      [sym("stp-pre"), 5n, 6n, 1n, -16n],
+      [sym("add-i"), 16n, 21n, 11n],
+      [sym("ldr-rd"), 1n, 16n, 1n, 0n],
+      [sym("fadd-d"), 0n, 0n, 1n],
+      [sym("movz"), 16n, 0n, 0n],
+      [sym("ret")]
+    ]
+  );
+  const c16HdrNeg = xaBeA64PeepPairLdst(
+    [
+      [sym("lbl"), "f22"],
+      [sym("ldur-x"), 16n, 29n, -40n],
+      [sym("stur-x"), 16n, 29n, -16n],
+      [sym("ldur-x"), 16n, 29n, -32n],
+      [sym("stur-x"), 16n, 29n, -8n],
+      [sym("movz"), 16n, 0n, 0n],
+      [sym("movz"), 17n, 0n, 0n],
+      [sym("ret")]
+    ],
+    null
+  );
+  const x18BlNeg = xaBeA64PeepPost(
+    [
+      [sym("lbl"), "f23"],
+      [sym("movz"), 18n, 1n, 0n],
+      [sym("bl"), "foo"],
+      [sym("cmp-i"), 2n, 3n],
+      [sym("cset"), 9n, "eq"],
+      [sym("orr-r"), 0n, 18n, 9n],
+      [sym("ret")]
+    ]
+  );
   const ok = (
     al_truthy(xaBeA64IrHasExactOpP(csetOrr, [sym("csinc"), 23n, 23n, 31n, "vc"]))
       ? (
@@ -4874,7 +4961,29 @@ export function xaBeA64ScalarDensSelftest(): unknown {
                                                                                                 (!(al_truthy(xaBeA64IrHasOpP(movkNeg, sym("csel")))))
                                                                                                   ? (
                                                                                                     (!(al_truthy(xaBeA64IrHasOpP(unkNeg, sym("csel")))))
-                                                                                                      ? xaBeA64IrHasOpP(msrNeg, sym("cset"))
+                                                                                                      ? (
+                                                                                                        al_truthy(xaBeA64IrHasOpP(msrNeg, sym("cset")))
+                                                                                                          ? (
+                                                                                                            al_bool((!(al_truthy(xaBeA64IrHasOpP(x30SinkNeg, sym("tbnz")))))) &&
+                                                                                                            (
+                                                                                                              al_bool((!(al_truthy(xaBeA64IrHasOpP(x29SinkNeg, sym("tbnz")))))) &&
+                                                                                                              (
+                                                                                                                al_bool((!(al_truthy(xaBeA64IrHasOpP(stppreB1Neg, sym("csinc")))))) &&
+                                                                                                                (
+                                                                                                                  al_bool((!(al_truthy(xaBeA64IrHasOpP(stppreAndNeg, sym("tbnz")))))) &&
+                                                                                                                  (
+                                                                                                                    al_bool((!(al_truthy(xaBeA64IrHasExactOpP(stppreIdxNeg, [sym("add-i"), 16n, 1n, 11n]))))) &&
+                                                                                                                    (
+                                                                                                                      al_bool((!(al_truthy(xaBeA64IrHasOpP(c16HdrNeg, sym("stp-off")))))) &&
+                                                                                                                      al_bool((!(al_truthy(xaBeA64IrHasOpP(x18BlNeg, sym("csinc"))))))
+                                                                                                                    )
+                                                                                                                  )
+                                                                                                                )
+                                                                                                              )
+                                                                                                            )
+                                                                                                          )
+                                                                                                          : null
+                                                                                                      )
                                                                                                       : null
                                                                                                   )
                                                                                                   : null
