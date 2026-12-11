@@ -506,7 +506,7 @@ private func xaAirOptLIdxAddEntry(_ op: Any?, _ args: Any?, _ addM: Any?, _ valt
             return nil
         } else {
             let prev = addM[pair.0]
-            if prev == nil {
+            if (prev == nil || prev.0 == "shl") {
                 return pair
             } else {
                 let sum = prev.1 + pair.1
@@ -520,7 +520,20 @@ private func xaAirOptLIdxAddEntry(_ op: Any?, _ args: Any?, _ addM: Any?, _ valt
     }
 }
 
-/// Folds `(l.loadx (type T) base (l.add x k) sc [d])` into `(l.loadx (type T) base x sc (d + k*sc))` when disp is 0..4095.
+/// Returns native scaled-index byte scale `4` (`i32`, `k=2`) or `8` (`i64`/`val`/`ptr`/`f64`, `k=3`) for `(l.shl x k)`, else 0.
+private func xaAirOptLIdxShlScale(_ tyop: Any?, _ k: Int64) -> Int64 {
+    let ts = String(xaAirVOpArg1(tyop))
+    if (k == 2 && ts == "i32") {
+        return 4
+    } else if (k == 3 && (ts == "i64" || ts == "val" || ts == "ptr" || ts == "f64")) {
+        return 8
+    } else {
+        return 0
+    }
+}
+
+/// Folds `(l.loadx (type T) base (l.add x k) sc [d])` into `(l.loadx (type T) base x sc (d + k*sc))` when disp is 0..4095,
+/// and folds `(l.loadx (type T) base (l.shl x k) 1 [d])` into `(l.loadx (type T) base x (1<<k) [d])` for native scales.
 private func xaAirOptLIdxFoldLoadx(_ ins: Any?, _ args: Any?, _ addM: Any?) -> Any? {
     let n = xaListLen(args)
     if (n < 4 ||
@@ -547,8 +560,23 @@ private func xaAirOptLIdxFoldLoadx(_ ins: Any?, _ args: Any?, _ addM: Any?) -> A
             f64p(sc) ||
             !(xaAirLFixnumFits(sc) != nil) ||
             !numberp(d) ||
-            f64p(d) ||
-            !(sc == 1 || sc == 2 || sc == 4 || sc == 8)) {
+            f64p(d)) {
+            return nil
+        } else if hit.0 == "shl" {
+            let nsc = (sc == 1 ? xaAirOptLIdxShlScale(nth(0, args), nth(2, hit)) : 0)
+            if nsc > 0 {
+                return xaAirMkInst(
+                    xaAirInstDsts(ins),
+                    "l.loadx",
+                    (n == 5 ? [nth(0, args), nth(1, args), ["var", nth(1, hit)], ["imm-i", nsc], nth(4, args)] : [nth(0, args), nth(1, args), ["var", nth(1, hit)], ["imm-i", nsc]]),
+                    xaAirInstFacts(ins),
+                    xaAirInstSrc(ins),
+                    xaAirInstAttrs(ins)
+                )
+            } else {
+                return nil
+            }
+        } else if !(sc == 1 || sc == 2 || sc == 4 || sc == 8) {
             return nil
         } else {
             let nd = d + (hit.1 * sc)
@@ -591,6 +619,7 @@ private func xaAirOptLIdxFoldStorex(_ ins: Any?, _ args: Any?, _ addM: Any?) -> 
         }())
         let vop = (n == 6 ? nth(5, args) : nth(4, args))
         if (hit == nil ||
+            hit.0 == "shl" ||
             d == nil ||
             !numberp(sc) ||
             f64p(sc) ||
@@ -663,6 +692,21 @@ private func xaAirOptLIdxInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl:
                 } else {
                     return addM.merging([xaAirVDstName(dsts.0): e]) { _, new in new }
                 }
+            } else if (op == "l.shl" &&
+                attrs == nil &&
+                pairp(dsts) &&
+                dsts.1 == nil &&
+                xaAirVDstType(dsts.0) == "i64" &&
+                pairp(args) &&
+                pairp(args.1) &&
+                xaAirVOpTag(nth(0, args)) == "var" &&
+                xaAirVOpTag(nth(1, args)) == "imm-i" &&
+                xaAirVTypeIsP(xaAirVValType(xaAirVOpArg1(nth(0, args)), valtbl), "i64") != nil &&
+                ({
+                    let k = xaAirVOpArg1(nth(1, args))
+                    return (numberp(k) && !f64p(k) && (k == 2 || k == 3))
+                }())) {
+                return addM.merging([xaAirVDstName(dsts.0): ["shl", xaAirVOpArg1(nth(0, args)), xaAirVOpArg1(nth(1, args))]]) { _, new in new }
             } else {
                 return addM
             }
@@ -2234,7 +2278,7 @@ private func xaAirOptLLutIdxHi(_ idxOp: Any?, _ avM: Any?, _ fx: Any?, _ maxHi: 
                         !f64p(vk.1) &&
                         xaAirLFixnumFits(vk.1) != nil &&
                         vk.1 >= 0 &&
-                        vk.1 <= 64) {
+                        vk.1 <= 65536) {
                         return xaAirOptLKbNonnegHi(avM[vk.0], maxHi)
                     } else {
                         return nil
@@ -2286,18 +2330,6 @@ private func xaAirOptLLutCollect(_ bids: Any?, _ h: Int64, _ body: Any?, _ largs
     }
 }
 
-/// Picks the LUT group with the most check blocks (requiring at least 3 checks).
-private func xaAirOptLLutBestGrp(_ ks: Any?, _ grp: Any?, _ best: Any?) -> Any? {
-    if ks == nil {
-        return best
-    } else {
-        let e = grp[ks.0]
-        let n = xaListLen(nth(3, e))
-        let bn = (best == nil ? 2 : xaListLen(nth(3, best)))
-        return xaAirOptLLutBestGrp(ks.1, grp, (n > bn ? e : best))
-    }
-}
-
 /// Versions one natural loop header `h` for KnownBits-bounded LUT bounds checks, returning `new-fn` or nil.
 private func xaAirOptLLutTryHdr(_ h: Any?, _ fn: Any?, _ fx: Any?, _ avM: Any?) -> Any? {
     let blocks = fx[0]
@@ -2308,7 +2340,7 @@ private func xaAirOptLLutTryHdr(_ h: Any?, _ fn: Any?, _ fx: Any?, _ avM: Any?) 
     let outs = xaAirOptLicmOutsidePreds(predsM[h], body, nil)
     let hname = xaAirBlkName(blocks[h])
     let pre = ((pairp(outs) && outs.1 == nil) ? outs.0 : nil)
-    if (pre == nil || xaListLen(bids) > 200 || stringFind(hname, "_lut", 0) >= 0) {
+    if (pre == nil || xaListLen(bids) > 160 || stringFind(hname, "_lut", 0) >= 0) {
         return nil
     } else {
         let lp = [h, body, bids, latches.0, pre, hname, nil, nil]
@@ -2320,29 +2352,15 @@ private func xaAirOptLLutTryHdr(_ h: Any?, _ fn: Any?, _ fx: Any?, _ avM: Any?) 
         } else {
             let largs = xaAirOptLicmEdgeArgs(latches, blocks, hname, nil)
             let grp = xaAirOptLLutCollect(bids, h, body, largs, fx, avM, [:])
-            let best = xaAirOptLLutBestGrp(mapKeys(grp), grp, nil)
-            if best == nil {
+            let gs = xaAirOptLLutPickGroups(mapKeys(grp), grp, nil, 0, 0)
+            if gs == nil {
                 return nil
             } else {
-                let v = nth(0, best)
-                let form = nth(1, best)
-                let umax = nth(2, best)
-                let ckBids = nth(3, best)
+                let ckBids = xaAirOptLLutAllBids(gs, nil)
                 let dk = xaAirOptLoopDisp(lp, fx, [:])
                 let am = dk[2]
-                let vop = ((am.index(forKey: v) != nil) ? am[v] : ["var", v])
-                let tk0 = dk[3]
-                let ms0 = xaAirOptLoopMs(tk0)
-                let l0 = xaAirOptLoopEmit(
-                    ms0,
-                    "lut_l",
-                    "i64",
-                    "l.load",
-                    [["imm-type", "i64"], vop, ["imm-i", (form == "str6" ? 6 : 3)]],
-                    fx
-                )
-                let l1 = (form == "pvec3s" ? xaAirOptLoopEmit(l0.1, "lut_s", "i64", "l.shl", [l0.0, ["imm-i", 3]], fx) : l0)
-                let ok = xaAirOptLoopEmit(l1.1, "lut_ok", "b1", "l.ult", [["imm-i", umax], l1.0], fx)
+                let ms0 = xaAirOptLoopMs(dk[3])
+                let ok = xaAirOptLLutEmitConds(gs, am, ms0, nil, fx)
                 let cl = xaAirOptLoopClone(xaAirOptLoopCurBlks(rg.1, [:], blocks, nil), fx, "_lut", ok.1[1])
                 let bmap = cl[1]
                 let cblks = xaAirOptLoopForce(cl[0], ckBids, blocks, bmap, 1)
@@ -2392,8 +2410,8 @@ private func xaAirOptLLutLoopHdrs(_ hdrs: Any?, _ fn: Any?, _ fx: Any?, _ avM: A
     }
 }
 
-/// `-O2` KnownBits-bounded LUT loop versioning: hoists `>= 3` bounded lookup-table checks on an invariant string/pvec
-/// into a single preheader check `Umax <u len(V)` (zero trip-count threshold) with an untouched fallback loop.
+/// `-O2` KnownBits-bounded LUT loop versioning: hoists bounded lookup-table checks on invariant strings/pvecs
+/// into a single combined preheader check `AND_i (Umax_i <u len(V_i))` with an untouched fallback loop.
 func xaAirOptLLutBceFn(_ fn: Any?) -> Any? {
     let blocks = xaAirFnBlocks(fn)
     let nb = Int64(blocks.count)
@@ -2433,12 +2451,12 @@ func xaAirOptLO2Pre(_ fn: Any?) -> Any? {
     }
 }
 
-/// Post-loop `-O2` AIR-L passes (2-result `*.ovf` dispatch CSE and `l.loadx`/`l.storex` constant-add disp folding).
+/// Post-loop `-O2` AIR-L passes (shift-through-bitwise factoring, 2-result `*.ovf` CSE, `l.loadx`/`l.storex` disp fold).
 func xaAirOptLO2Post(_ fn: Any?) -> Any? {
     if !(xaAirOptLoopEnabledP(fn) != nil) {
         return fn
     } else {
-        return xaAirOptLIdxDispFn(xaAirOptLOvfCseFn(fn))
+        return xaAirOptLIdxDispFn(xaAirOptLOvfCseFn(xaAirOptLShlFactorFn(fn)))
     }
 }
 

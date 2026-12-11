@@ -1994,6 +1994,8 @@
       (vec repo need-cd "o2licmsroa" (xrt-aln-script repo "tests/multi_target/o2_licm_loopsroa_soundness_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "o2-gvn-shl3-gcd-opt" ""
       (vec repo need-cd "o2gvnshl3" (xrt-aln-script repo "tests/multi_target/o2_gvn_shl3_gcd_opt_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "o2-air-midlevel-opt" ""
+      (vec repo need-cd "o2airmid" (xrt-aln-script repo "tests/multi_target/o2_air_midlevel_opt_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "x64-uarch-codegen" ""
       (vec repo need-cd "x64uarch" (xrt-aln-script repo "tests/multi_target/x64_uarch_codegen_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "zero-gap-codegen" ""

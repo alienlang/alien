@@ -645,7 +645,7 @@ xa_air_opt_l_idx_add_entry(Op, Args, AddM, Valtbl) ->
                 true -> nil;
                 false ->
                     Prev = maps:get(al_car(Pair), AddM, nil),
-                    case (Prev =:= nil orelse Prev =:= []) of
+                    case ((Prev =:= nil orelse Prev =:= []) orelse (al_car(Prev) =:= shl)) of
                         true -> Pair;
                         false ->
                             Sum = (al_cdr(Prev) + al_cdr(Pair)),
@@ -657,7 +657,22 @@ xa_air_opt_l_idx_add_entry(Op, Args, AddM, Valtbl) ->
             end
     end.
 
-%% Folds `(l.loadx (type T) base (l.add x k) sc [d])` into `(l.loadx (type T) base x sc (d + k*sc))` when disp is 0..4095.
+%% Returns native scaled-index byte scale `4` (`i32`, `k=2`) or `8` (`i64`/`val`/`ptr`/`f64`, `k=3`) for `(l.shl x k)`, else 0.
+% local
+% -spec xa_air_opt_l_idx_shl_scale(any(), integer()) -> integer().
+xa_air_opt_l_idx_shl_scale(Tyop, K) ->
+    Ts = al_str(xa_air_v_op_arg1(Tyop)),
+    case ((K =:= 2) andalso (Ts =:= "i32")) of
+        true -> 4;
+        false -> case ((K =:= 3) andalso
+            ((Ts =:= "i64") orelse (Ts =:= "val") orelse (Ts =:= "ptr") orelse (Ts =:= "f64"))) of
+            true -> 8;
+            false -> 0
+        end
+    end.
+
+%% Folds `(l.loadx (type T) base (l.add x k) sc [d])` into `(l.loadx (type T) base x sc (d + k*sc))` when disp is 0..4095,
+%% and folds `(l.loadx (type T) base (l.shl x k) 1 [d])` into `(l.loadx (type T) base x (1<<k) [d])` for native scales.
 % local
 xa_air_opt_l_idx_fold_loadx(Ins, Args, AddM) ->
     N = xa_list_len(Args),
@@ -683,23 +698,45 @@ xa_air_opt_l_idx_fold_loadx(Ins, Args, AddM) ->
                 is_float(Sc) orelse
                 (not al_truthy(xa_air_l_fixnum_fits(Sc))) orelse
                 (not is_number(D)) orelse
-                is_float(D) orelse
-                (not ((Sc =:= 1) orelse (Sc =:= 2) orelse (Sc =:= 4) orelse (Sc =:= 8)))) of
+                is_float(D)) of
                 true -> nil;
-                false ->
-                    Nd = (D + (al_cdr(Hit) * Sc)),
-                    case ((Nd >= 0) andalso (Nd =< 4095)) of
+                false -> case (al_car(Hit) =:= shl) of
+                    true -> Nsc = case (Sc =:= 1) of
+                        true -> xa_air_opt_l_idx_shl_scale(al_nth(0, Args), al_nth(2, Hit));
+                        false -> 0
+                    end,
+                    case (Nsc > 0) of
                         true ->
                             xa_air_mk_inst(
                                 xa_air_inst_dsts(Ins),
                                 "l.loadx",
-                                [al_nth(0, Args), al_nth(1, Args), [var, al_car(Hit)], al_nth(3, Args), ['imm-i', Nd]],
+                                case (N =:= 5) of
+                                    true -> [al_nth(0, Args), al_nth(1, Args), [var, al_nth(1, Hit)], ['imm-i', Nsc], al_nth(4, Args)];
+                                    false -> [al_nth(0, Args), al_nth(1, Args), [var, al_nth(1, Hit)], ['imm-i', Nsc]]
+                                end,
                                 xa_air_inst_facts(Ins),
                                 xa_air_inst_src(Ins),
                                 xa_air_inst_attrs(Ins)
                             );
                         false -> nil
+                    end;
+                    false -> case (not ((Sc =:= 1) orelse (Sc =:= 2) orelse (Sc =:= 4) orelse (Sc =:= 8))) of
+                        true -> nil;
+                        false -> Nd = (D + (al_cdr(Hit) * Sc)),
+                        case ((Nd >= 0) andalso (Nd =< 4095)) of
+                            true ->
+                                xa_air_mk_inst(
+                                    xa_air_inst_dsts(Ins),
+                                    "l.loadx",
+                                    [al_nth(0, Args), al_nth(1, Args), [var, al_car(Hit)], al_nth(3, Args), ['imm-i', Nd]],
+                                    xa_air_inst_facts(Ins),
+                                    xa_air_inst_src(Ins),
+                                    xa_air_inst_attrs(Ins)
+                                );
+                            false -> nil
+                        end
                     end
+                end
             end
     end.
 
@@ -728,6 +765,7 @@ xa_air_opt_l_idx_fold_storex(Ins, Args, AddM) ->
                 false -> al_nth(4, Args)
             end,
             case ((Hit =:= nil orelse Hit =:= []) orelse
+                (al_car(Hit) =:= shl) orelse
                 (D =:= nil orelse D =:= []) orelse
                 (not is_number(Sc)) orelse
                 is_float(Sc) orelse
@@ -808,7 +846,23 @@ end, Chg);
                         true -> AddM;
                         false -> al_put(AddM, xa_air_v_dst_name(al_car(Dsts)), E)
                     end;
-                    false -> AddM
+                    false -> case ((Op =:= "l.shl") andalso
+                        (Attrs =:= nil orelse Attrs =:= []) andalso
+                        (is_list(Dsts) andalso Dsts =/= []) andalso
+                        al_null(al_cdr(Dsts)) andalso
+                        (xa_air_v_dst_type(al_car(Dsts)) =:= "i64") andalso
+                        (is_list(Args) andalso Args =/= []) andalso
+                        al_pairp(al_cdr(Args)) andalso
+                        (xa_air_v_op_tag(al_nth(0, Args)) =:= var) andalso
+                        (xa_air_v_op_tag(al_nth(1, Args)) =:= 'imm-i') andalso
+                        al_truthy(xa_air_v_type_is_p(xa_air_v_val_type(xa_air_v_op_arg1(al_nth(0, Args)), Valtbl), "i64")) andalso
+                        al_truthy(begin
+                            K = xa_air_v_op_arg1(al_nth(1, Args)),
+                            (is_number(K) andalso (not is_float(K)) andalso ((K == 2) orelse (K == 3)))
+                        end)) of
+                        true -> al_put(AddM, xa_air_v_dst_name(al_car(Dsts)), [shl, xa_air_v_op_arg1(al_nth(0, Args)), xa_air_v_op_arg1(al_nth(1, Args))]);
+                        false -> AddM
+                    end
                 end
             end,
             xa_air_opt_l_idx_insts(Insts, al_wrap((I + 1)), N, Valtbl, Nadd, Nacc, Chg1)
@@ -2862,7 +2916,7 @@ xa_air_opt_l_lut_idx_hi(IdxOp, AvM, Fx, MaxHi) ->
                                 (not is_float(al_cdr(Vk))) andalso
                                 al_truthy(xa_air_l_fixnum_fits(al_cdr(Vk))) andalso
                                 (al_cdr(Vk) >= 0) andalso
-                                (al_cdr(Vk) =< 64)) of
+                                (al_cdr(Vk) =< 65536)) of
                                 true -> xa_air_opt_l_kb_nonneg_hi(maps:get(al_car(Vk), AvM, nil), MaxHi);
                                 false -> nil
                             end,
@@ -2943,28 +2997,6 @@ xa_air_opt_l_lut_collect(Bids, H, Body, Largs, Fx, AvM, Grp) ->
             end
     end.
 
-%% Picks the LUT group with the most check blocks (requiring at least 3 checks).
-% local
-xa_air_opt_l_lut_best_grp(Ks, Grp, Best) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> Best;
-        false ->
-            E = maps:get(al_car(Ks), Grp, nil),
-            N = xa_list_len(al_nth(3, E)),
-            Bn = case (Best =:= nil orelse Best =:= []) of
-                true -> 2;
-                false -> xa_list_len(al_nth(3, Best))
-            end,
-            xa_air_opt_l_lut_best_grp(
-                al_cdr(Ks),
-                Grp,
-                case (N > Bn) of
-                    true -> E;
-                    false -> Best
-                end
-            )
-    end.
-
 %% Versions one natural loop header `h` for KnownBits-bounded LUT bounds checks, returning `new-fn` or nil.
 % local
 xa_air_opt_l_lut_try_hdr(H, Fn, Fx, AvM) ->
@@ -2980,7 +3012,7 @@ xa_air_opt_l_lut_try_hdr(H, Fn, Fx, AvM) ->
         false -> nil
     end,
     case ((Pre =:= nil orelse Pre =:= []) orelse
-        (xa_list_len(Bids) > 200) orelse
+        (xa_list_len(Bids) > 160) orelse
         (string_find(Hname, "_lut", 0) >= 0)) of
         true -> nil;
         false ->
@@ -2993,45 +3025,15 @@ xa_air_opt_l_lut_try_hdr(H, Fn, Fx, AvM) ->
                 false ->
                     Largs = xa_air_opt_licm_edge_args(Latches, Blocks, Hname, nil),
                     Grp = xa_air_opt_l_lut_collect(Bids, H, Body, Largs, Fx, AvM, #{}),
-                    Best = xa_air_opt_l_lut_best_grp(maps:keys(Grp), Grp, nil),
-                    case (Best =:= nil orelse Best =:= []) of
+                    Gs = xa_air_opt_l_lut_pick_groups(maps:keys(Grp), Grp, nil, 0, 0),
+                    case (Gs =:= nil orelse Gs =:= []) of
                         true -> nil;
                         false ->
-                            V = al_nth(0, Best),
-                            Form = al_nth(1, Best),
-                            Umax = al_nth(2, Best),
-                            CkBids = al_nth(3, Best),
+                            CkBids = xa_air_opt_l_lut_all_bids(Gs, nil),
                             Dk = xa_air_opt_loop_disp(Lp, Fx, #{}),
                             Am = al_at(Dk, 2),
-                            Vop = case maps:is_key(V, Am) of
-                                true -> maps:get(V, Am, nil);
-                                false -> [var, V]
-                            end,
-                            Tk0 = al_at(Dk, 3),
-                            Ms0 = xa_air_opt_loop_ms(Tk0),
-                            L0 = xa_air_opt_loop_emit(
-                                Ms0,
-                                "lut_l",
-                                "i64",
-                                "l.load",
-                                [
-                                    ['imm-type', "i64"],
-                                    Vop,
-                                    [
-                                        'imm-i',
-                                        case (Form =:= str6) of
-                                            true -> 6;
-                                            false -> 3
-                                        end
-                                    ]
-                                ],
-                                Fx
-                            ),
-                            L1 = case (Form =:= pvec3s) of
-                                true -> xa_air_opt_loop_emit(al_cdr(L0), "lut_s", "i64", "l.shl", [al_car(L0), ['imm-i', 3]], Fx);
-                                false -> L0
-                            end,
-                            Ok = xa_air_opt_loop_emit(al_cdr(L1), "lut_ok", "b1", "l.ult", [['imm-i', Umax], al_car(L1)], Fx),
+                            Ms0 = xa_air_opt_loop_ms(al_at(Dk, 3)),
+                            Ok = xa_air_opt_l_lut_emit_conds(Gs, Am, Ms0, nil, Fx),
                             Cl = xa_air_opt_loop_clone(
                                 xa_air_opt_loop_cur_blks(al_cdr(Rg), #{}, Blocks, nil),
                                 Fx,
@@ -3083,8 +3085,8 @@ xa_air_opt_l_lut_loop_hdrs(Hdrs, Fn, Fx, AvM) ->
             end
     end.
 
-%% `-O2` KnownBits-bounded LUT loop versioning: hoists `>= 3` bounded lookup-table checks on an invariant string/pvec
-%% into a single preheader check `Umax <u len(V)` (zero trip-count threshold) with an untouched fallback loop.
+%% `-O2` KnownBits-bounded LUT loop versioning: hoists bounded lookup-table checks on invariant strings/pvecs
+%% into a single combined preheader check `AND_i (Umax_i <u len(V_i))` with an untouched fallback loop.
 xa_air_opt_l_lut_bce_fn(Fn) ->
     Blocks = xa_air_fn_blocks(Fn),
     Nb = al_len(Blocks),
@@ -3120,11 +3122,11 @@ xa_air_opt_l_o2_pre(Fn) ->
         false -> xa_air_opt_l_lut_bce_fn(xa_air_opt_l_ubnd_fuse_fn(xa_air_opt_l_fabs_fn(Fn)))
     end.
 
-%% Post-loop `-O2` AIR-L passes (2-result `*.ovf` dispatch CSE and `l.loadx`/`l.storex` constant-add disp folding).
+%% Post-loop `-O2` AIR-L passes (shift-through-bitwise factoring, 2-result `*.ovf` CSE, `l.loadx`/`l.storex` disp fold).
 xa_air_opt_l_o2_post(Fn) ->
     case (not al_truthy(xa_air_opt_loop_enabled_p(Fn))) of
         true -> Fn;
-        false -> xa_air_opt_l_idx_disp_fn(xa_air_opt_l_ovf_cse_fn(Fn))
+        false -> xa_air_opt_l_idx_disp_fn(xa_air_opt_l_ovf_cse_fn(xa_air_opt_l_shl_factor_fn(Fn)))
     end.
 
 %% Extracts a single verified scalar/container fact ("fix" or (kind K)) from a `ret` operand, else nil.

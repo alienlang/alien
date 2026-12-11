@@ -914,19 +914,7 @@ pub fn xa_air_opt_licm_sel_insts(insts: Val, i: i64, n: i64, cx: Val, st: Val, p
             xa_air_opt_licm_cand(ins, cx, nth(1, st), prefix_ok)
         };
         let dn = (if c.is_none() { None } else { nth(0, head(xa_air_inst_dsts(ins))) });
-        let want = if (!c.is_none()) {
-            if (!al_truthy(&(skip_p))) {
-                if (!al_truthy(&(cx[5]))) {
-                    (if (!al_truthy(&(cx[10]))) { xa_air_opt_licm_fconst_p(c) } else { None })
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let want = xa_air_opt_licm_want_p(c, skip_p, cx);
         let late = (
             (!c.is_none()) &&
             (
@@ -1241,7 +1229,8 @@ pub fn xa_air_opt_licm_need_set(insts: Val, need: Val) -> Val {
 /// it and records the merges.
 pub fn xa_air_opt_licm_commit(pre: Val, bids: Val, dd: Val, opt: Val, bm: Val, cx: Val, gs: Val) -> Val {
     let groups = nth(2, dd);
-    let us = xa_air_opt_licm_budget(nth(0, dd), groups, nth(1, dd), opt, bids, bm, cx);
+    let opt1 = xa_air_opt_licm_trim_opt(nth(0, dd), groups, nth(1, dd), opt, bids, bm, cx);
+    let us = xa_air_opt_licm_budget(nth(0, dd), groups, nth(1, dd), opt1, bids, bm, cx);
     if us.is_none() {
         gs
     } else {
@@ -1567,7 +1556,7 @@ pub fn xa_air_opt_licm_merge_dups(dups: Val, dn: Val, merged: Val) -> Val {
 /// 3 callee-saved root registers serve values live across calls, and cold calls save caller-saved registers around
 /// themselves), and has 15 SysV XMMs but only 6 on Win64, so both caps keep a margin on every target.
 pub fn xa_air_opt_licm_gp_cap() -> i64 {
-    8
+    9
 }
 
 /// FP register cap (see xa-air-opt-licm-gp-cap).
@@ -1856,9 +1845,10 @@ pub fn xa_air_opt_licm_pk_blks(bids: Val, bm: Val, blocks: Val, sums: Val, lin: 
 /// fixpoint over the body (an invariant read anywhere in the loop is live around the whole cycle) and the largest
 /// number of simultaneously live GP and FP values at any point of a non-cold block.
 pub fn xa_air_opt_licm_pressure(bids: Val, bm: Val, blocks: Val, blkidx: Val, body: Val, hs: Val, msub: Val, valtbl: Val) -> Val {
-    let sums = xa_air_opt_licm_lv_sums(bids, bm, blocks, blkidx, body, hs, msub, HashMap::new());
+    let amap = xa_air_opt_licm_alias_map(bids, bm, blocks, hs, msub);
+    let sums = xa_air_opt_licm_lv_sums(bids, bm, blocks, blkidx, body, hs, amap, HashMap::new());
     let lin = xa_air_opt_licm_lv_fix(reverse(bids), sums, HashMap::new(), 0);
-    xa_air_opt_licm_pk_blks(bids, bm, blocks, sums, lin, hs, msub, valtbl, 0, 0)
+    xa_air_opt_licm_pk_blks(bids, bm, blocks, sums, lin, hs, amap, valtbl, 0, 0)
 }
 
 /// Indices (from the front) of the last `want` optional instructions of `rev` (the moved list reversed, `i` the index
@@ -1940,7 +1930,7 @@ pub fn xa_air_opt_licm_drop_idx(us: Val, i: i64, idx: Val, dropped: Val, acc: Va
 pub fn xa_air_opt_licm_budget(us: Val, groups: Val, subst: Val, opt: Val, bids: Val, bm: Val, cx: Val) -> Val {
     if (us.is_none() || (opt.len() == 0)) {
         us
-    } else if (!(al_truthy(&(xa_air_opt_licm_small_p(bids, bm, 0, 0))))) {
+    } else if (!(al_truthy(&(xa_air_opt_licm_small_hot_p(bids, bm, cx[4], 0, 0))))) {
         xa_air_opt_licm_drop_opt(us, opt, HashMap::new(), None)
     } else {
         xa_air_opt_licm_budget_measure(us, groups, subst, opt, bids, bm, cx)
