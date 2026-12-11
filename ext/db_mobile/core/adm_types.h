@@ -53,6 +53,11 @@ typedef enum AdmStatus {
 #define ADM_ADME_SYNC_DIR_RESP      2
 #define ADM_ADMS_MIN_BYTES          84u
 #define ADM_ADMS_MAX_FILE_BYTES     67108948u
+#define ADM_ADMS_V2_MIN_BYTES       100u
+#define ADM_ADMS_V2_MAX_FILE_BYTES  67113060u
+#define ADM_ADMN_FEAT_ADMS_V2       1u
+#define ADM_MMAP_FLAG_V2_CAP        0x0100
+#define ADM_MMAP_FLAG_RANDOM        0x0200
 #define ADM_ADME_MAX_SEG_BYTES      67371192u
 #define ADM_ADME_MAX_LOG_BYTES      28311552u
 #define ADM_ADME_MAX_SYNC_PT_BYTES  3669952u
@@ -127,6 +132,7 @@ static inline void adm_seal_wipe_bytes(void *ptr, size_t len) {
 #define ADM_ABI_ERR_NOT_OPEN        INT64_C(-11)
 #define ADM_ABI_ERR_WORK_LIMIT      INT64_C(-12)
 #define ADM_ABI_ERR_TOO_LARGE       INT64_C(-13)
+#define ADM_ABI_ERR_CORRUPT         INT64_C(-14)
 #define ADM_ABI_SHORT_BUF_BIAS      INT64_C(64)
 
 /* Edition classification states in strict Storage Design section 3.2 priority order. */

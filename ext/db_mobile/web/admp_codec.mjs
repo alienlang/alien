@@ -31,6 +31,10 @@ export const STORE_EARLY_FLUSH_CAP = 448;
 export const ADMN_VERSION = 1;
 export const ADMN_SLOT_BYTES = 65536;
 export const ADML_HEADER_BYTES = 36;
+export const ADMS_MIN_BYTES = 84;
+export const ADMS_MAX_FILE_BYTES = 67108948;
+export const ADMS_V2_MIN_BYTES = 100;
+export const ADMS_V2_MAX_FILE_BYTES = 67113060;
 
 export const I61_MIN = -(1n << 60n);
 export const I61_MAX = (1n << 60n) - 1n;
@@ -100,6 +104,7 @@ export const STATUS = Object.freeze({
   DUPLICATE_KEY: 911,
   NOT_FOUND: 912,
   BUSY: 913,
+  CORRUPT: 914,
 });
 
 export const ABI_ERR = Object.freeze({
@@ -136,6 +141,7 @@ export function errorCodeFromStatus(status) {
   if (status === STATUS.DUPLICATE_KEY) return 'duplicate-key';
   if (status === STATUS.NOT_FOUND) return 'not-found';
   if (status === STATUS.BUSY) return 'busy';
+  if (status === STATUS.CORRUPT) return 'database-corrupt';
   // Engine errors (100 + eng-err-code from lib/db_mobile/engine.aln:86-91)
   if (status === 101) return 'bad-argument';
   if (status === 102) return 'schema-error';
@@ -158,7 +164,8 @@ export function errorCodeFromStatus(status) {
   if (status === 207) return 'database-corrupt';
   // Recovery corruption errors (401..412)
   if (status >= 401 && status <= 412) return 'database-corrupt';
-  if (status >= 1 && status <= 16) return 'protocol-error';
+  if (status === 1) return 'capacity-exceeded';
+  if (status >= 2 && status <= 16) return 'protocol-error';
   return 'protocol-error';
 }
 
@@ -178,14 +185,19 @@ const CRC32C_TABLE = (() => {
   return tbl;
 })();
 
-/** Compute Castagnoli CRC32C over bytes[offset .. offset + length). */
-export function crc32c(bytes, offset = 0, length = bytes.byteLength - offset) {
-  let crc = 0xffffffff >>> 0;
+/** Incrementally update a running Castagnoli CRC32C over bytes[offset .. offset + length). */
+export function crc32cUpdate(seed, bytes, offset = 0, length = bytes.byteLength - offset) {
+  let crc = ((seed >>> 0) ^ 0xffffffff) >>> 0;
   const end = offset + length;
   for (let i = offset; i < end; i++) {
     crc = (CRC32C_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8)) >>> 0;
   }
   return (crc ^ 0xffffffff) >>> 0;
+}
+
+/** Compute Castagnoli CRC32C over bytes[offset .. offset + length). */
+export function crc32c(bytes, offset = 0, length = bytes.byteLength - offset) {
+  return crc32cUpdate(0, bytes, offset, length);
 }
 
 // ---------------------------------------------------------------------------

@@ -566,6 +566,10 @@ public enum AlienDBCodec {
     /// Map ADMR protocol status codes (lib/db_mobile/step_codec.aln) to typed AlienDBError.
     public static func mapAdmrStatus(_ status: UInt32) -> AlienDBError {
         switch status {
+        case 1:
+            return .capacityExceeded
+        case 110:
+            return .quotaFull
         case 901:
             return .badArg
         case 902:
@@ -590,6 +594,8 @@ public enum AlienDBCodec {
             return .notFound
         case 913:
             return .busy
+        case 914:
+            return .corrupt
         default:
             return .unknownStatus(Int32(bitPattern: status))
         }

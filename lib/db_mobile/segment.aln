@@ -3,8 +3,9 @@
 ;;; 5.2, 5.3, 12). Pure (--caps none --strict-types). Zero float parsing or printing; 100% tail-recursive.
 (module db_mobile.segment
   (export ADMN-VERSION ADMN-SLOT-BYTES ADMN-HEADER-BYTES ADMN-TRAILER-BYTES ADMN-MAX-STRUCTS ADMN-MAX-SEGS
-    ADMN-MAX-LOGS ADMN-STRUCT-BYTES ADMN-SEG-BYTES ADMN-LOG-BYTES
-    ADMS-VERSION ADMS-HEADER-BYTES ADMS-TRAILER-BYTES ADMS-MIN-BYTES ADMS-MAX-PAYLOAD-BYTES ADMS-MAX-FILE-BYTES
+    ADMN-MAX-LOGS ADMN-STRUCT-BYTES ADMN-SEG-BYTES ADMN-LOG-BYTES ADMN-FEAT-ADMS-V2
+    ADMS-VERSION ADMS-V2-VERSION ADMS-HEADER-BYTES ADMS-TRAILER-BYTES ADMS-MIN-BYTES ADMS-MAX-PAYLOAD-BYTES
+    ADMS-MAX-FILE-BYTES ADMS-V2-BLOCK-BYTES ADMS-V2-FOOTER-FIXED-BYTES ADMS-V2-MIN-BYTES ADMS-V2-MAX-FILE-BYTES
     DUR-MODE-NONE DUR-MODE-NORMAL DUR-MODE-FULL DUR-CLASS-NONE DUR-CLASS-TERM DUR-CLASS-POWER
     STRUCT-KIND-INDEX STRUCT-KIND-SEARCH STRUCT-KIND-VECTOR
     SEG-KIND-GENESIS SEG-KIND-ROWS SEG-KIND-REGISTERS SEG-KIND-SEARCH SEG-KIND-SEARCH-DEL SEG-KIND-VECTOR
@@ -12,7 +13,8 @@
     SegEntry make-segentry segentry-kind segentry-name segentry-length segentry-crc32c segentry-cut-lsn
     segentry-owner-id segentry-def-version
     LogEntry make-logentry logentry-seq logentry-name logentry-salt logentry-first-lsn logentry-replay-end-lsn
-    Manifest make-manifest manifest-generation manifest-dur-mode manifest-dur-class manifest-heap-budget
+    Manifest make-manifest make-manifest-feat manifest-with-feat-flags manifest-feat-flags
+    manifest-generation manifest-dur-mode manifest-dur-class manifest-heap-budget
     manifest-schema-fp manifest-schema-version manifest-cut-lsn manifest-durable-frontier manifest-active-log-seq
     manifest-structs manifest-segs manifest-logs
     SlotHeader make-slotheader slotheader-generation slotheader-dur-mode slotheader-dur-class
@@ -27,7 +29,10 @@
     SegSlotConflict SegPayloadTooLarge seg-err-msg seg-err-code
     durability-valid-p seg-filename-valid-p log-filename-valid-p
     admn-structurally-valid-p admn-slot-header admn-encode admn-decode admn-select
-    adms-encode adms-header-decode adms-decode adms-header-decode-ext adms-decode-ext)
+    adms-v2-block-count adms-v2-file-len adms-v2-extra-bytes adms-envelope-version-ext
+    compute-feat-flags seg-vers-update-for-segs
+    adms-encode adms-encode-v2 adms-header-decode adms-decode adms-header-decode-ext adms-decode-ext
+    adms-v2-verify-footer-ext)
 
   (import result :as res)
 
@@ -50,13 +55,21 @@
   (def ADMN-SEG-BYTES () -> i64 72)
   (def ADMN-LOG-BYTES () -> i64 64)
 
-  ;; Segment envelope format version and sizes.
+  ;; Manifest feature flag bit 0 (ADMN header offset 18..20): set iff any listed segment is ADMS v2.
+  (def ADMN-FEAT-ADMS-V2 () -> i64 1)
+
+  ;; Segment envelope format version and sizes (ADMS v1 and opt-in ADMS v2 64 KiB block-CRC envelope).
   (def ADMS-VERSION () -> i64 1)
+  (def ADMS-V2-VERSION () -> i64 2)
   (def ADMS-HEADER-BYTES () -> i64 80)
   (def ADMS-TRAILER-BYTES () -> i64 4)
   (def ADMS-MIN-BYTES () -> i64 84)
   (def ADMS-MAX-PAYLOAD-BYTES () -> i64 67108864)
   (def ADMS-MAX-FILE-BYTES () -> i64 67108948)
+  (def ADMS-V2-BLOCK-BYTES () -> i64 65536)
+  (def ADMS-V2-FOOTER-FIXED-BYTES () -> i64 20)
+  (def ADMS-V2-MIN-BYTES () -> i64 100)
+  (def ADMS-V2-MAX-FILE-BYTES () -> i64 67113060)
 
   ;; Durability mode and class tags (fixed at ADMN header offsets 16 and 17).
   (def DUR-MODE-NONE () -> i64 0)
@@ -88,8 +101,8 @@
   ;; One log entry in a manifest slot.
   (struct LogEntry (seq i64) (name str) (salt str) (first-lsn i64) (replay-end-lsn i64))
 
-  ;; Complete decoded ADMN v1 manifest slot.
-  (struct Manifest
+  ;; Complete decoded ADMN v1 manifest slot carrying header feature flags (bit 0 = ADMN-FEAT-ADMS-V2).
+  (struct ManifestRec
     (generation i64)
     (dur-mode i64)
     (dur-class i64)
@@ -101,7 +114,49 @@
     (active-log-seq i64)
     (structs (list StructEntry))
     (segs (list SegEntry))
-    (logs (list LogEntry)))
+    (logs (list LogEntry))
+    (feat-flags i64))
+
+  ;; Public alias for decoded ADMN manifest slots.
+  (type Manifest ManifestRec)
+
+  ;; Construct a Manifest with default feat-flags = 0 (backwards compatible 12-arg constructor).
+  (def make-manifest ((generation i64) (dur-mode i64) (dur-class i64) (heap-budget i64)
+                      (schema-fp str) (schema-version i64) (cut-lsn i64) (durable-frontier i64)
+                      (active-log-seq i64) (structs (list StructEntry)) (segs (list SegEntry))
+                      (logs (list LogEntry))) -> Manifest
+    (make-manifestrec generation dur-mode dur-class heap-budget schema-fp schema-version cut-lsn
+                      durable-frontier active-log-seq structs segs logs 0))
+
+  ;; Construct a Manifest with explicit header feature flags (e.g. ADMN-FEAT-ADMS-V2).
+  (def make-manifest-feat ((generation i64) (dur-mode i64) (dur-class i64) (heap-budget i64)
+                           (schema-fp str) (schema-version i64) (cut-lsn i64) (durable-frontier i64)
+                           (active-log-seq i64) (structs (list StructEntry)) (segs (list SegEntry))
+                           (logs (list LogEntry)) (feat-flags i64)) -> Manifest
+    (make-manifestrec generation dur-mode dur-class heap-budget schema-fp schema-version cut-lsn
+                      durable-frontier active-log-seq structs segs logs feat-flags))
+
+  ;; Return a copy of Manifest m with updated feat-flags.
+  (def manifest-with-feat-flags ((m Manifest) (feat-flags i64)) -> Manifest
+    (make-manifestrec (manifestrec-generation m) (manifestrec-dur-mode m) (manifestrec-dur-class m)
+                      (manifestrec-heap-budget m) (manifestrec-schema-fp m) (manifestrec-schema-version m)
+                      (manifestrec-cut-lsn m) (manifestrec-durable-frontier m) (manifestrec-active-log-seq m)
+                      (manifestrec-structs m) (manifestrec-segs m) (manifestrec-logs m) feat-flags))
+
+  ;; Accessors forwarding to ManifestRec fields.
+  (def manifest-generation ((m Manifest)) -> i64 (manifestrec-generation m))
+  (def manifest-dur-mode ((m Manifest)) -> i64 (manifestrec-dur-mode m))
+  (def manifest-dur-class ((m Manifest)) -> i64 (manifestrec-dur-class m))
+  (def manifest-heap-budget ((m Manifest)) -> i64 (manifestrec-heap-budget m))
+  (def manifest-schema-fp ((m Manifest)) -> str (manifestrec-schema-fp m))
+  (def manifest-schema-version ((m Manifest)) -> i64 (manifestrec-schema-version m))
+  (def manifest-cut-lsn ((m Manifest)) -> i64 (manifestrec-cut-lsn m))
+  (def manifest-durable-frontier ((m Manifest)) -> i64 (manifestrec-durable-frontier m))
+  (def manifest-active-log-seq ((m Manifest)) -> i64 (manifestrec-active-log-seq m))
+  (def manifest-structs ((m Manifest)) -> (list StructEntry) (manifestrec-structs m))
+  (def manifest-segs ((m Manifest)) -> (list SegEntry) (manifestrec-segs m))
+  (def manifest-logs ((m Manifest)) -> (list LogEntry) (manifestrec-logs m))
+  (def manifest-feat-flags ((m Manifest)) -> i64 (manifestrec-feat-flags m))
 
   ;; Bounded engine-free header info extracted from a structurally valid manifest slot (storage design section 3.2).
   (struct SlotHeader (generation i64) (dur-mode i64) (dur-class i64) (heap-budget i64))
@@ -313,11 +368,15 @@
           ((i64-mem-p id seen) (SegDupEntry))
           (t (check-structs (cdr xs) (cons id seen)))))))
 
-  ;; Validate segment entries (valid kind/filename/length <= ADMS max/crc/cut <= manifest-cut/owner, unique filenames,
-  ;; genesis.adms present; cross-referencing owned search/vector entries against structs is performed in recover.aln).
-  (def- check-segs ((xs (list SegEntry)) (manifest-cut i64) (seen (list str)) (has-gen bool)) -> (? SegErr)
+  ;; Validate segment entries (valid kind/filename/version-aware length cap/crc/cut <= manifest-cut/owner, unique
+  ;; filenames, genesis.adms present; ADMS v2 67,113,060 B cap gated strictly on feat-flags bit 0 && SEG-KIND-ROWS).
+  (def- check-segs ((xs (list SegEntry)) (manifest-cut i64) (feat-flags i64) (seen (list str))
+                    (has-gen bool) (has-rows bool)) -> (? SegErr)
     (if (null xs)
-      (if has-gen nil (SegNoGenesis))
+      (cond
+        ((not has-gen) (SegNoGenesis))
+        ((and (not (fx= (fxand feat-flags (ADMN-FEAT-ADMS-V2)) 0)) (not has-rows)) (SegBadPadding))
+        (t nil))
       (let* ((e (car xs))
              (k (segentry-kind e))
              (nm (segentry-name e))
@@ -327,7 +386,8 @@
              (oid (segentry-owner-id e))
              (dv (segentry-def-version e))
              (owned (seg-owned-kind-p k))
-             (max-seg-len (fx+ (ADMS-MIN-BYTES) (ADMS-MAX-PAYLOAD-BYTES))))
+             (v2-rows (and (not (fx= (fxand feat-flags (ADMN-FEAT-ADMS-V2)) 0)) (fx= k (SEG-KIND-ROWS))))
+             (max-seg-len (if v2-rows (ADMS-V2-MAX-FILE-BYTES) (ADMS-MAX-FILE-BYTES))))
         (cond
           ((not (seg-filename-valid-p k nm)) (SegBadSeg))
           ((or (fx< ln (ADMS-MIN-BYTES)) (fx> ln max-seg-len)) (SegBadSeg))
@@ -336,7 +396,9 @@
           ((and owned (or (fx< oid 1) (fx> oid 4294967295) (fx< dv 1) (fx> dv 4294967295))) (SegBadSeg))
           ((and (not owned) (or (not (fx= oid 0)) (not (fx= dv 0)))) (SegBadSeg))
           ((str-mem-p nm seen) (SegDupEntry))
-          (t (check-segs (cdr xs) manifest-cut (cons nm seen) (or has-gen (fx= k (SEG-KIND-GENESIS)))))))))
+          (t (check-segs (cdr xs) manifest-cut feat-flags (cons nm seen)
+                         (or has-gen (fx= k (SEG-KIND-GENESIS)))
+                         (or has-rows (and (fx= k (SEG-KIND-ROWS)) (fx>= ln (ADMS-V2-MIN-BYTES))))))))))
 
   ;; Validate log entries (strictly ascending seq >= 1, non-decreasing first-lsn, any recorded replay-end-lsn equal to
   ;; successor's first-lsn - 1, valid name & 8-byte salt, and active-seq equal to the last open entry, sections 6.6-6.8).
@@ -377,10 +439,12 @@
           (cut (manifest-cut-lsn m))
           (fr (manifest-durable-frontier m))
           (aseq (manifest-active-log-seq m))
+          (ff (manifest-feat-flags m))
           (ns (len (manifest-structs m)))
           (ng (len (manifest-segs m)))
           (nl (len (manifest-logs m))))
       (cond
+        ((or (fx< ff 0) (fx> ff (ADMN-FEAT-ADMS-V2))) (SegBadPadding))
         ((or (fx< gen 1) (not (u60-valid-p gen))) (SegBadHeader))
         ((not (durability-valid-p mode cls)) (SegBadDurability))
         ((or (fx< bud 1) (not (u60-valid-p bud))) (SegBadHeader))
@@ -393,7 +457,7 @@
         (t (let ((e1 (check-structs (manifest-structs m) nil)))
              (if (not (null e1))
                e1
-               (let ((e2 (check-segs (manifest-segs m) cut nil nil)))
+               (let ((e2 (check-segs (manifest-segs m) cut ff nil nil nil)))
                  (if (not (null e2))
                    e2
                    (let ((e3 (check-logs (manifest-logs m) aseq 0 0 0)))
@@ -457,7 +521,7 @@
                 (push-u16! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-u64! s0 (manifest-generation m))
                                                                  (manifest-dur-mode m))
                                               (manifest-dur-class m))
-                           0))
+                           (manifest-feat-flags m)))
                ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-push-u64! s1 (manifest-heap-budget m))
                                                                  (manifest-schema-fp m))
                                                (manifest-schema-version m)))
@@ -543,7 +607,8 @@
              (ng (read-u16 slot 90))
              (nl (read-u16 slot 92)))
          (cond
-           ((or (not (fx= r1 0)) (not (fx= r2 0))) (res/Err (SegBadPadding)))
+           ((or (and (not (fx= r1 0)) (not (fx= r1 (ADMN-FEAT-ADMS-V2)))) (not (fx= r2 0)))
+            (res/Err (SegBadPadding)))
            ((or (fx> ns (ADMN-MAX-STRUCTS)) (fx> ng (ADMN-MAX-SEGS)) (fx< nl 1) (fx> nl (ADMN-MAX-LOGS)))
             (res/Err (SegBadCounts)))
            ((or (fx< (slotheader-heap-budget hdr) 1) (fx< sv 1) (fx< cut 0) (fx< fr cut) (fx< aseq 1))
@@ -562,9 +627,9 @@
                         (match (dec-logs slot off-logs nl nil)
                           ((res/Err e) (res/Err e))
                           ((res/Ok logs)
-                           (let* ((m (make-manifest (slotheader-generation hdr) (slotheader-dur-mode hdr)
-                                                    (slotheader-dur-class hdr) (slotheader-heap-budget hdr) fp sv cut
-                                                    fr aseq structs segs logs))
+                           (let* ((m (make-manifest-feat (slotheader-generation hdr) (slotheader-dur-mode hdr)
+                                                         (slotheader-dur-class hdr) (slotheader-heap-budget hdr) fp sv
+                                                         cut fr aseq structs segs logs r1))
                                   (verr (validate-manifest m)))
                              (if (not (null verr)) (res/Err verr) (res/Ok m)))))))))))))))))
 
@@ -639,19 +704,146 @@
                   ((s5 !strbuf) (strbuf-push-u32! (strbuf-push-str! s4 payload) crc)))
              (res/Ok (strbuf-to-str s5)))))))
 
-  ;; Decode and validate only the 80-byte ADMS v1 header (for streaming/bounded header inspection).
+  ;; Number of 64 KiB blocks covering a payload of plen bytes (0 iff plen == 0; <= 1024 for <= 64 MiB).
+  (def adms-v2-block-count ((plen i64)) -> i64
+    (if (fx<= plen 0) 0 (fxshr (fx+ plen 65535) 16)))
+
+  ;; Exact file byte length of an ADMS v2 segment carrying a payload of plen bytes (100 + plen + 4 * n_blocks).
+  (def adms-v2-file-len ((plen i64)) -> i64
+    (fx+ (ADMS-V2-MIN-BYTES) (fx+ plen (fx* 4 (adms-v2-block-count plen)))))
+
+  ;; Extra byte overhead of ADMS v2 over ADMS v1 for a payload of plen bytes (16 + 4 * n_blocks).
+  (def adms-v2-extra-bytes ((plen i64)) -> i64
+    (fx+ 16 (fx* 4 (adms-v2-block-count plen))))
+
+  ;; Return envelope version (1 or 2) from an ADMS ext-bytes header, or 0 if short/non-ADMS/unknown.
+  (def adms-envelope-version-ext ((raw ext-bytes)) -> i64
+    (if (or (fx< (ext-bytes-len raw) (ADMS-HEADER-BYTES)) (not (ext-bytes-eq-str-at raw 0 "ADMS")))
+      0
+      (let ((v (ext-bytes-u32-at raw 4)))
+        (if (or (fx= v (ADMS-VERSION)) (fx= v (ADMS-V2-VERSION))) v 0))))
+
+  ;; Compute manifest feat-flags bit 0 (ADMN-FEAT-ADMS-V2) deterministically from listed segs and their versions.
+  (def compute-feat-flags ((segs (list SegEntry)) (seg-vers (map str i64))) -> i64
+    (cond
+      ((null segs) 0)
+      ((fx= (map-get-or seg-vers (segentry-name (car segs)) 1) (ADMS-V2-VERSION)) (ADMN-FEAT-ADMS-V2))
+      (t (compute-feat-flags (cdr segs) seg-vers))))
+
+  ;; Retain version entries only for currently listed segs (adding optional new-name -> new-ver).
+  (def seg-vers-update-for-segs ((segs (list SegEntry)) (prev (map str i64)) (new-name str) (new-ver i64))
+      -> (map str i64)
+    (seg-vers-keep-loop segs prev new-name new-ver (map)))
+
+  ;; Helper building filtered seg-version map over listed segs (100% tail-recursive).
+  (def- seg-vers-keep-loop ((segs (list SegEntry)) (prev (map str i64)) (new-name str) (new-ver i64)
+                            (acc (!map str i64))) -> (map str i64)
+    (if (null segs)
+      acc
+      (let* ((nm (segentry-name (car segs)))
+             (v (if (and (not (equal new-name "")) (equal nm new-name))
+                  new-ver
+                  (map-get-or prev nm 1))))
+        (seg-vers-keep-loop (cdr segs) prev new-name new-ver (put acc nm v)))))
+
+  ;; Push plain 4-byte CRC32C(0, block_bytes) entries for blocks [b..nb) into sb (100% tail-recursive).
+  (def- push-v2-block-crcs! ((sb !strbuf) (payload str) (plen i64) (b i64) (nb i64)) -> !strbuf
+    (if (fx>= b nb)
+      sb
+      (let* ((off (fxshl b 16))
+             (rem (fx- plen off))
+             (blen (if (fx< rem (ADMS-V2-BLOCK-BYTES)) rem (ADMS-V2-BLOCK-BYTES)))
+             (bcrc (crc32c-str 0 payload off blen)))
+        (push-v2-block-crcs! (strbuf-push-u32! sb bcrc) payload plen (fx+ b 1) nb))))
+
+  ;; Encode an ADMS v2 segment (SEG-KIND-ROWS only, 80 B header + payload + ADMB 4-byte block-CRC footer + meta_crc32c).
+  (def adms-encode-v2 ((hdr SegHeader) (payload str)) -> (res/Result str SegErr)
+    (let ((verr (validate-seg-header hdr)))
+      (cond
+        ((not (null verr)) (res/Err verr))
+        ((not (fx= (segheader-kind hdr) (SEG-KIND-ROWS))) (res/Err (SegBadHeader)))
+        ((not (fx= (len payload) (segheader-payload-len hdr))) (res/Err (SegBadLength)))
+        (t
+         (let* ((plen (len payload))
+                (nb (adms-v2-block-count plen))
+                (total (adms-v2-file-len plen))
+                (ft-body-len (fx+ 16 (fx* 4 nb)))
+                ((h0 !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-new (ADMS-HEADER-BYTES)) "ADMS")
+                                                (ADMS-V2-VERSION)))
+                ((h1 !strbuf) (push-zeros! (strbuf-push-byte! h0 (segheader-kind hdr)) 3))
+                ((h2 !strbuf) (strbuf-push-u32! (strbuf-push-str! h1 (segheader-schema-fp hdr))
+                                                (segheader-schema-version hdr)))
+                ((h3 !strbuf) (strbuf-push-u32! (strbuf-push-u32! h2 (segheader-owner-id hdr))
+                                                (segheader-def-version hdr)))
+                ((h4 !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! h3 (segheader-cut-lsn hdr))
+                                                                  plen)
+                                                (segheader-checkpoint-id hdr)))
+                (hdr-b (strbuf-to-str h4))
+                ((f0 !strbuf) (strbuf-push-u32!
+                                (strbuf-push-u32!
+                                  (strbuf-push-u32!
+                                    (strbuf-push-str! (strbuf-new ft-body-len) "ADMB")
+                                    (ADMS-V2-BLOCK-BYTES))
+                                  nb)
+                                0))
+                ((f1 !strbuf) (push-v2-block-crcs! f0 payload plen 0 nb))
+                (ft-b (strbuf-to-str f1))
+                (mcrc (crc32c-str (crc32c-str 0 hdr-b 0 (ADMS-HEADER-BYTES)) ft-b 0 ft-body-len))
+                ((out0 !strbuf) (strbuf-push-str! (strbuf-new total) hdr-b))
+                ((out1 !strbuf) (strbuf-push-str! (strbuf-push-str! out0 payload) ft-b)))
+           (res/Ok (strbuf-to-str (strbuf-push-u32! out1 mcrc))))))))
+
+  ;; Verify ADMS v2 ADMB footer structure and meta_crc32c over ext-bytes (returns Ok meta_crc32c, zero payload sweep).
+  (def adms-v2-verify-footer-ext ((raw ext-bytes) (hdr SegHeader)) -> (res/Result i64 SegErr)
+    (let* ((n (ext-bytes-len raw))
+           (plen (segheader-payload-len hdr))
+           (nb (adms-v2-block-count plen))
+           (want (adms-v2-file-len plen))
+           (foff (fx+ (ADMS-HEADER-BYTES) plen))
+           (ft-body-len (fx+ 16 (fx* 4 nb))))
+      (cond
+        ((not (fx= (segheader-kind hdr) (SEG-KIND-ROWS))) (res/Err (SegBadHeader)))
+        ((or (fx< n (ADMS-V2-MIN-BYTES)) (fx> n (ADMS-V2-MAX-FILE-BYTES)) (not (fx= n want)))
+         (res/Err (SegBadLength)))
+        ((or (not (ext-bytes-eq-str-at raw foff "ADMB"))
+             (not (fx= (ext-bytes-u32-at raw (fx+ foff 4)) (ADMS-V2-BLOCK-BYTES)))
+             (not (fx= (ext-bytes-u32-at raw (fx+ foff 8)) nb))
+             (not (fx= (ext-bytes-u32-at raw (fx+ foff 12)) 0)))
+         (res/Err (SegBadHeader)))
+        (t
+         (let* ((mcrc (ext-bytes-crc32c (ext-bytes-crc32c 0 raw 0 (ADMS-HEADER-BYTES)) raw foff ft-body-len))
+                (trailer (ext-bytes-u32-at raw (fx- n (ADMS-TRAILER-BYTES)))))
+           (if (not (fx= mcrc trailer)) (res/Err (SegBadCrc)) (res/Ok mcrc)))))))
+
+  ;; Eagerly verify all n_blocks 4-byte block_crc[b] entries of an ADMS v2 ext-bytes segment (100% tail-recursive).
+  (def- verify-v2-blocks-ext-loop ((raw ext-bytes) (plen i64) (tbl-off i64) (b i64) (nb i64)) -> (? SegErr)
+    (if (fx>= b nb)
+      nil
+      (let* ((blk-off (fxshl b 16))
+             (rem (fx- plen blk-off))
+             (blen (if (fx< rem (ADMS-V2-BLOCK-BYTES)) rem (ADMS-V2-BLOCK-BYTES)))
+             (got (ext-bytes-crc32c 0 raw (fx+ (ADMS-HEADER-BYTES) blk-off) blen))
+             (want (ext-bytes-u32-at raw (fx+ tbl-off (fx* b 4)))))
+        (if (not (fx= got want))
+          (SegBadCrc)
+          (verify-v2-blocks-ext-loop raw plen tbl-off (fx+ b 1) nb)))))
+
+  ;; Decode and validate only the 80-byte ADMS v1/v2 header (version 2 strictly SEG-KIND-ROWS).
   (def adms-header-decode ((raw str)) -> (res/Result SegHeader SegErr)
     (cond
       ((fx< (len raw) (ADMS-HEADER-BYTES)) (res/Err (SegBadLength)))
       ((not (string-eq-at raw 0 "ADMS")) (res/Err (SegBadMagic)))
-      ((not (fx= (bytes-u32-at raw 4) (ADMS-VERSION))) (res/Err (SegBadVersion)))
       ((not (all-zero-p raw 9 12)) (res/Err (SegBadPadding)))
-      (t (let* ((h (make-segheader (at raw 8) (sub raw 12 44) (bytes-u32-at raw 44) (bytes-u32-at raw 48)
-                                   (bytes-u32-at raw 52) (read-u60 raw 56) (read-u60 raw 64) (read-u60 raw 72)))
-                (verr (validate-seg-header h)))
-           (if (not (null verr)) (res/Err verr) (res/Ok h))))))
+      (t (let ((ver (bytes-u32-at raw 4)))
+           (cond
+             ((and (not (fx= ver (ADMS-VERSION))) (not (fx= ver (ADMS-V2-VERSION)))) (res/Err (SegBadVersion)))
+             ((and (fx= ver (ADMS-V2-VERSION)) (not (fx= (at raw 8) (SEG-KIND-ROWS)))) (res/Err (SegBadHeader)))
+             (t (let* ((h (make-segheader (at raw 8) (sub raw 12 44) (bytes-u32-at raw 44) (bytes-u32-at raw 48)
+                                          (bytes-u32-at raw 52) (read-u60 raw 56) (read-u60 raw 64) (read-u60 raw 72)))
+                       (verr (validate-seg-header h)))
+                  (if (not (null verr)) (res/Err verr) (res/Ok h)))))))))
 
-  ;; Decode and validate a complete ADMS v1 segment (header, exact length, trailing CRC32C, payload slice).
+  ;; Decode and validate a complete ADMS v1 or v2 segment eagerly (header, exact length, CRC(s), payload slice).
   (def adms-decode ((raw str)) -> (res/Result Segment SegErr)
     (let ((n (len raw)))
       (if (fx< n (ADMS-MIN-BYTES))
@@ -659,11 +851,17 @@
         (match (adms-header-decode raw)
           ((res/Err e) (res/Err e))
           ((res/Ok hdr)
-           (let ((want (fx+ (ADMS-MIN-BYTES) (segheader-payload-len hdr))))
-             (cond
-               ((not (fx= n want)) (res/Err (SegBadLength)))
-               ((not (fx= (bytes-crc32c raw 0 (fx- n 4)) (bytes-u32-at raw (fx- n 4)))) (res/Err (SegBadCrc)))
-               (t (res/Ok (make-segment hdr (sub raw (ADMS-HEADER-BYTES) (fx- n 4))))))))))))
+           (if (fx= (bytes-u32-at raw 4) (ADMS-V2-VERSION))
+             (match (adms-decode-ext (ext-bytes-from-str raw))
+               ((res/Err e) (res/Err e))
+               ((res/Ok seg)
+                (let ((pay (segmentext-payload seg)))
+                  (res/Ok (make-segment (segmentext-header seg) (ext-bytes-to-str pay 0 (ext-bytes-len pay)))))))
+             (let ((want (fx+ (ADMS-MIN-BYTES) (segheader-payload-len hdr))))
+               (cond
+                 ((not (fx= n want)) (res/Err (SegBadLength)))
+                 ((not (fx= (bytes-crc32c raw 0 (fx- n 4)) (bytes-u32-at raw (fx- n 4)))) (res/Err (SegBadCrc)))
+                 (t (res/Ok (make-segment hdr (sub raw (ADMS-HEADER-BYTES) (fx- n 4)))))))))))))
 
   ;; Decode an unsigned 60-bit little-endian integer at off in an ext-bytes view, returning -1 if top 4 bits nonzero.
   (def- read-u60-ext ((raw ext-bytes) (off i64)) -> i64
@@ -675,20 +873,25 @@
   (def- all-zero-ext-p ((raw ext-bytes) (i i64) (end i64)) -> bool
     (or (fx>= i end) (and (fx= (ext-bytes-u8-at raw i) 0) (all-zero-ext-p raw (fx+ i 1) end))))
 
-  ;; Decode and validate only the 80-byte ADMS v1 header directly from an ext-bytes view (zero full-segment copy).
+  ;; Decode and validate only the 80-byte ADMS v1/v2 header directly from an ext-bytes view (v2 strictly SEG-KIND-ROWS).
   (def adms-header-decode-ext ((raw ext-bytes)) -> (res/Result SegHeader SegErr)
     (cond
       ((fx< (ext-bytes-len raw) (ADMS-HEADER-BYTES)) (res/Err (SegBadLength)))
       ((not (ext-bytes-eq-str-at raw 0 "ADMS")) (res/Err (SegBadMagic)))
-      ((not (fx= (ext-bytes-u32-at raw 4) (ADMS-VERSION))) (res/Err (SegBadVersion)))
       ((not (all-zero-ext-p raw 9 12)) (res/Err (SegBadPadding)))
-      (t (let* ((h (make-segheader (ext-bytes-u8-at raw 8) (ext-bytes-to-str raw 12 32) (ext-bytes-u32-at raw 44)
-                                   (ext-bytes-u32-at raw 48) (ext-bytes-u32-at raw 52) (read-u60-ext raw 56)
-                                   (read-u60-ext raw 64) (read-u60-ext raw 72)))
-                (verr (validate-seg-header h)))
-           (if (not (null verr)) (res/Err verr) (res/Ok h))))))
+      (t (let ((ver (ext-bytes-u32-at raw 4)))
+           (cond
+             ((and (not (fx= ver (ADMS-VERSION))) (not (fx= ver (ADMS-V2-VERSION)))) (res/Err (SegBadVersion)))
+             ((and (fx= ver (ADMS-V2-VERSION)) (not (fx= (ext-bytes-u8-at raw 8) (SEG-KIND-ROWS))))
+              (res/Err (SegBadHeader)))
+             (t (let* ((h (make-segheader (ext-bytes-u8-at raw 8) (ext-bytes-to-str raw 12 32)
+                                          (ext-bytes-u32-at raw 44) (ext-bytes-u32-at raw 48)
+                                          (ext-bytes-u32-at raw 52) (read-u60-ext raw 56)
+                                          (read-u60-ext raw 64) (read-u60-ext raw 72)))
+                       (verr (validate-seg-header h)))
+                  (if (not (null verr)) (res/Err verr) (res/Ok h)))))))))
 
-  ;; Decode and validate a complete ADMS v1 segment in place over ext-bytes, returning a zero-copy payload slice.
+  ;; Decode and eagerly validate a complete ADMS v1 or v2 segment over ext-bytes, returning a zero-copy payload slice.
   (def adms-decode-ext ((raw ext-bytes)) -> (res/Result SegmentExt SegErr)
     (let ((n (ext-bytes-len raw)))
       (if (fx< n (ADMS-MIN-BYTES))
@@ -696,10 +899,21 @@
         (match (adms-header-decode-ext raw)
           ((res/Err e) (res/Err e))
           ((res/Ok hdr)
-           (let ((want (fx+ (ADMS-MIN-BYTES) (segheader-payload-len hdr))))
-             (cond
-               ((not (fx= n want)) (res/Err (SegBadLength)))
-               ((not (fx= (ext-bytes-crc32c 0 raw 0 (fx- n 4)) (ext-bytes-u32-at raw (fx- n 4))))
-                (res/Err (SegBadCrc)))
-               (t (res/Ok (make-segmentext hdr (ext-bytes-slice raw (ADMS-HEADER-BYTES)
-                                                                (segheader-payload-len hdr)))))))))))))
+           (if (fx= (ext-bytes-u32-at raw 4) (ADMS-V2-VERSION))
+             (match (adms-v2-verify-footer-ext raw hdr)
+               ((res/Err e) (res/Err e))
+               ((res/Ok _)
+                (let* ((plen (segheader-payload-len hdr))
+                       (nb (adms-v2-block-count plen))
+                       (tbl-off (fx+ (fx+ (ADMS-HEADER-BYTES) plen) 16))
+                       (berr (verify-v2-blocks-ext-loop raw plen tbl-off 0 nb)))
+                  (if (not (null berr))
+                    (res/Err berr)
+                    (res/Ok (make-segmentext hdr (ext-bytes-slice raw (ADMS-HEADER-BYTES) plen)))))))
+             (let ((want (fx+ (ADMS-MIN-BYTES) (segheader-payload-len hdr))))
+               (cond
+                 ((not (fx= n want)) (res/Err (SegBadLength)))
+                 ((not (fx= (ext-bytes-crc32c 0 raw 0 (fx- n 4)) (ext-bytes-u32-at raw (fx- n 4))))
+                  (res/Err (SegBadCrc)))
+                 (t (res/Ok (make-segmentext hdr (ext-bytes-slice raw (ADMS-HEADER-BYTES)
+                                                                  (segheader-payload-len hdr))))))))))))))
