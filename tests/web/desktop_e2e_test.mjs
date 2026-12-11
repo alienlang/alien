@@ -4062,6 +4062,20 @@ async function testWaveV21BShellWmClipStore() {
   assert.equal(unRes.ok, true); assert.equal(unRes.dom_hwm, 65);
   assert.equal(terminated, true, 'uninstallStoreApp must terminate registered Store Worker after kernel ok');
 
+  // R332: installPackageBytes with BOTH _dom bound AND explicit confirmFn must still call storePresent()!
+  shim2.v2Shell._dom = { doc: {}, drawer: { hidden: true } };
+  const domConfirmRes = await shim2.v2Shell.installPackageBytes(pkgBytes, ancJson, {
+    confirmFn: async () => {
+      const n3 = Math.max(1600, k2._lastNowMs || 1600);
+      k2.execHostCtrl({ op: 'host_tick', now_ms: n3 + 450, wall_ms: n3 + 450 });
+      return true;
+    },
+    launchWorker: async (wasmBytes, tok) => ({ ok: true, token_id: tok.token_id, worker: { terminate: () => {} } }),
+  });
+  assert.equal(domConfirmRes.ok, true, `installPackageBytes with _dom + confirmFn must call storePresent(): ${JSON.stringify(domConfirmRes)}`);
+  assert.equal(shim2.v2Shell.uninstallStoreApp('org.alien.calc').ok, true);
+  shim2.v2Shell._dom = null;
+
   shim.destroy();
   shim2.destroy();
   console.log('[PASS] Group 13: Wave V2-1B-Shell WM 2.0 (x=4 snap, mouse chord, touch drag, sub-min), CLIP-CAP (attenuation + replay + SAK), host_tick watchdog & Lazy AlienStore (hybrid AOSPKG2 + TC1 Worker + tamper + uninstall) OK');
