@@ -1,0 +1,3396 @@
+// [Alien pure view (cpp) | 90 fns, 0 structs | 21 effectful]
+
+#include <any>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <type_traits>
+#include <unordered_map>
+#include <utility>
+#include <variant>
+#include <vector>
+
+// Alien C++20 lightweight runtime declarations
+struct AlSym {
+  std::string name;
+  bool operator==(const AlSym&) const = default;
+};
+template <> struct std::hash<AlSym> {
+  std::size_t operator()(const AlSym& s) const noexcept { return std::hash<std::string>{}(s.name); }
+};
+
+struct AlVal {
+  enum class Kind : uint8_t { Nil, Bool, Int, F64, Str, Sym, Other } kind = Kind::Nil;
+  int64_t iv = 0;
+  double fv = 0.0;
+  std::string sv{};
+  std::any ov{};
+  AlVal() = default;
+  AlVal(std::nullptr_t) : kind(Kind::Nil) {}
+  AlVal(bool b) : kind(b ? Kind::Bool : Kind::Nil), iv(b ? 1 : 0) {}
+  template <typename T, std::enable_if_t<std::is_integral_v<std::decay_t<T>> && !std::is_same_v<std::decay_t<T>, bool>, int> = 0>
+  AlVal(T x) : kind(Kind::Int), iv(static_cast<int64_t>(x)) {}
+  template <typename T, std::enable_if_t<std::is_floating_point_v<std::decay_t<T>>, int> = 0>
+  AlVal(T x) : kind(Kind::F64), fv(static_cast<double>(x)) {}
+  AlVal(std::string s) : kind(Kind::Str), sv(std::move(s)) {}
+  AlVal(const char* s) : kind(s ? Kind::Str : Kind::Nil), sv(s ? s : "") {}
+  AlVal(const AlVal&) = default;
+  AlVal(AlVal&&) = default;
+  AlVal& operator=(const AlVal&) = default;
+  AlVal& operator=(AlVal&&) = default;
+  template <typename T, std::enable_if_t<
+    !std::is_same_v<std::decay_t<T>, AlVal> &&
+    !std::is_same_v<std::decay_t<T>, std::nullptr_t> &&
+    !std::is_same_v<std::decay_t<T>, bool> &&
+    !std::is_integral_v<std::decay_t<T>> &&
+    !std::is_floating_point_v<std::decay_t<T>> &&
+    !std::is_same_v<std::decay_t<T>, std::string> &&
+    !std::is_same_v<std::decay_t<T>, const char*> &&
+    !std::is_same_v<std::decay_t<T>, char*>, int> = 0>
+  AlVal(T&& x) : kind(Kind::Other) {
+    if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) {
+      kind = Kind::Sym; sv = x.name;
+    } else if constexpr (requires { x.has_value(); *x; }) {
+      if (x.has_value()) *this = AlVal(*x);
+      else kind = Kind::Nil;
+    } else if constexpr (std::is_copy_constructible_v<std::decay_t<T>>) { ov = std::forward<T>(x); }
+    else { (void)x; }
+  }
+  bool is_null() const { return kind == Kind::Nil; }
+  bool is_int() const { return kind == Kind::Int; }
+  bool is_f64() const { return kind == Kind::F64; }
+  bool is_str() const { return kind == Kind::Str; }
+  bool is_sym() const { return kind == Kind::Sym; }
+  explicit operator bool() const { return !is_null(); }
+  operator int64_t() const { return kind == Kind::Int ? iv : (kind == Kind::F64 ? static_cast<int64_t>(fv) : 0); }
+  explicit operator double() const { return kind == Kind::F64 ? fv : (kind == Kind::Int ? static_cast<double>(iv) : 0.0); }
+  operator std::string() const { return sv; }
+  operator AlSym() const { return AlSym{sv}; }
+  template <typename T> operator std::vector<T>() const { if (const auto* p = std::any_cast<std::vector<T>>(&ov)) return *p; return {}; }
+  template <typename K, typename V> operator std::unordered_map<K, V>() const { if (const auto* p = std::any_cast<std::unordered_map<K, V>>(&ov)) return *p; return {}; }
+  template <typename A, typename B> operator std::pair<A, B>() const { if (const auto* p = std::any_cast<std::pair<A, B>>(&ov)) return *p; return {}; }
+  template <typename... Ts> operator std::tuple<Ts...>() const { if (const auto* p = std::any_cast<std::tuple<Ts...>>(&ov)) return *p; return {}; }
+  template <typename T> const T* try_as() const { return std::any_cast<T>(&ov); }
+  template <typename... Args> AlVal operator()(Args&&...) const { return {}; }
+  AlVal operator-() const {
+    if (kind == Kind::Int) return AlVal(static_cast<int64_t>(0ULL - static_cast<uint64_t>(iv)));
+    if (kind == Kind::F64) return AlVal(-fv);
+    return {};
+  }
+  AlVal operator~() const { return kind == Kind::Int ? AlVal(~iv) : AlVal{}; }
+  bool operator!() const { return is_null(); }
+  template <typename T> static constexpr bool is_mix_v = std::is_arithmetic_v<std::decay_t<T>> || std::is_same_v<std::decay_t<T>, std::nullptr_t> || std::is_same_v<std::decay_t<T>, std::string> || std::is_same_v<std::decay_t<T>, const char*>;
+  template <typename A, typename B> static constexpr bool is_mixed_pair_v = (std::is_same_v<std::decay_t<A>, AlVal> && is_mix_v<B>) || (is_mix_v<A> && std::is_same_v<std::decay_t<B>, AlVal>);
+  friend AlVal operator+(const AlVal& a, const AlVal& b) {
+    if (a.kind == Kind::Int && b.kind == Kind::Int) return AlVal(static_cast<int64_t>(static_cast<uint64_t>(a.iv) + static_cast<uint64_t>(b.iv)));
+    if (a.kind == Kind::F64 && b.kind == Kind::F64) return AlVal(a.fv + b.fv);
+    if ((a.kind == Kind::Int && b.kind == Kind::F64) || (a.kind == Kind::F64 && b.kind == Kind::Int)) throw std::domain_error("Alien arithmetic: cannot mix int and f64 (Alien raises a type error)");
+    return {};
+  }
+  friend AlVal operator-(const AlVal& a, const AlVal& b) {
+    if (a.kind == Kind::Int && b.kind == Kind::Int) return AlVal(static_cast<int64_t>(static_cast<uint64_t>(a.iv) - static_cast<uint64_t>(b.iv)));
+    if (a.kind == Kind::F64 && b.kind == Kind::F64) return AlVal(a.fv - b.fv);
+    if ((a.kind == Kind::Int && b.kind == Kind::F64) || (a.kind == Kind::F64 && b.kind == Kind::Int)) throw std::domain_error("Alien arithmetic: cannot mix int and f64 (Alien raises a type error)");
+    return {};
+  }
+  friend AlVal operator*(const AlVal& a, const AlVal& b) {
+    if (a.kind == Kind::Int && b.kind == Kind::Int) return AlVal(static_cast<int64_t>(static_cast<uint64_t>(a.iv) * static_cast<uint64_t>(b.iv)));
+    if (a.kind == Kind::F64 && b.kind == Kind::F64) return AlVal(a.fv * b.fv);
+    if ((a.kind == Kind::Int && b.kind == Kind::F64) || (a.kind == Kind::F64 && b.kind == Kind::Int)) throw std::domain_error("Alien arithmetic: cannot mix int and f64 (Alien raises a type error)");
+    return {};
+  }
+  friend AlVal operator/(const AlVal& a, const AlVal& b) {
+    if (a.kind == Kind::F64 && b.kind == Kind::F64) return AlVal(a.fv / b.fv);
+    return {};
+  }
+  friend AlVal operator%(const AlVal&, const AlVal&) { return {}; }
+  friend AlVal operator<<(const AlVal&, const AlVal&) { return {}; }
+  friend AlVal operator>>(const AlVal&, const AlVal&) { return {}; }
+  friend AlVal operator&(const AlVal& a, const AlVal& b) { return (a.kind == Kind::Int && b.kind == Kind::Int) ? AlVal(a.iv & b.iv) : AlVal{}; }
+  friend AlVal operator|(const AlVal& a, const AlVal& b) { return (a.kind == Kind::Int && b.kind == Kind::Int) ? AlVal(a.iv | b.iv) : AlVal{}; }
+  friend AlVal operator^(const AlVal& a, const AlVal& b) { return (a.kind == Kind::Int && b.kind == Kind::Int) ? AlVal(a.iv ^ b.iv) : AlVal{}; }
+  friend bool operator==(const AlVal& a, const AlVal& b) {
+    if (a.kind != b.kind) return false;
+    switch (a.kind) {
+      case Kind::Nil: return true;
+      case Kind::Bool:
+      case Kind::Int: return a.iv == b.iv;
+      case Kind::F64: return a.fv == b.fv;
+      case Kind::Str:
+      case Kind::Sym: return a.sv == b.sv;
+      default: return false;
+    }
+  }
+  friend bool operator<(const AlVal& a, const AlVal& b) {
+    if (a.kind == Kind::Int && b.kind == Kind::Int) return a.iv < b.iv;
+    if (a.kind == Kind::F64 && b.kind == Kind::F64) return a.fv < b.fv;
+    return false;
+  }
+  friend bool operator<=(const AlVal& a, const AlVal& b) {
+    if (a.kind == Kind::Int && b.kind == Kind::Int) return a.iv <= b.iv;
+    if (a.kind == Kind::F64 && b.kind == Kind::F64) return a.fv <= b.fv;
+    return false;
+  }
+  friend bool operator>(const AlVal& a, const AlVal& b) { return b < a; }
+  friend bool operator>=(const AlVal& a, const AlVal& b) { return b <= a; }
+  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator+(const A& a, const B& b) { return AlVal(a) + AlVal(b); }
+  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator-(const A& a, const B& b) { return AlVal(a) - AlVal(b); }
+  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator*(const A& a, const B& b) { return AlVal(a) * AlVal(b); }
+  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator/(const A& a, const B& b) { return AlVal(a) / AlVal(b); }
+  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator%(const A& a, const B& b) { return AlVal(a) % AlVal(b); }
+  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator&(const A& a, const B& b) { return AlVal(a) & AlVal(b); }
+  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator|(const A& a, const B& b) { return AlVal(a) | AlVal(b); }
+  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator^(const A& a, const B& b) { return AlVal(a) ^ AlVal(b); }
+  template <typename A, typename B, std::enable_if_t<std::is_same_v<std::decay_t<A>, AlVal> && is_mix_v<B>, int> = 0> friend bool operator==(const A& a, const B& b) { return a == AlVal(b); }
+  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend bool operator<(const A& a, const B& b) { return AlVal(a) < AlVal(b); }
+  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend bool operator<=(const A& a, const B& b) { return AlVal(a) <= AlVal(b); }
+  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend bool operator>(const A& a, const B& b) { return AlVal(b) < AlVal(a); }
+  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend bool operator>=(const A& a, const B& b) { return AlVal(b) <= AlVal(a); }
+};
+template <> struct std::hash<AlVal> {
+  std::size_t operator()(const AlVal& v) const noexcept {
+    return std::hash<int64_t>{}(v.iv) ^ std::hash<std::string>{}(v.sv);
+  }
+};
+
+struct AlPair {
+  AlVal head;
+  AlVal tail;
+  template <typename A, typename B>
+  operator std::pair<A, B>() const { return {static_cast<A>(head), static_cast<B>(tail)}; }
+};
+
+using AlMap = std::unordered_map<AlVal, AlVal>;
+
+inline AlSym al_sym(std::string s) { return AlSym{std::move(s)}; }
+template <typename T> using al_list_decay_t = std::conditional_t<std::is_same_v<std::decay_t<T>, const char*>, std::string, std::decay_t<T>>;
+template <typename... Args> struct al_list_elem { using type = void; };
+template <typename T, typename... Rest> struct al_list_elem<T, Rest...> { using type = std::conditional_t<(std::is_same_v<al_list_decay_t<T>, al_list_decay_t<Rest>> && ...), al_list_decay_t<T>, void>; };
+template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed elements build a real vector
+  using E = typename al_list_elem<Args...>::type;
+  if constexpr (std::is_void_v<E>) { ((void)xs, ...); return AlVal{}; }
+  else return std::vector<E>{E(std::forward<Args>(xs))...};
+}
+template <typename T> inline bool al_is_null(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_same_v<D, std::nullptr_t>) { (void)x; return true; }
+  else if constexpr (std::is_same_v<D, bool>) return !x;
+  else if constexpr (requires { x.is_null(); }) return x.is_null();
+  else if constexpr (requires { x.has_value(); *x; }) return !x.has_value() || al_is_null(*x);
+  else if constexpr (requires { x.has_value(); }) return !x.has_value();
+  else if constexpr (std::is_pointer_v<std::remove_cv_t<std::remove_reference_t<T>>>) return x == nullptr;
+  else { (void)x; return false; }
+}
+template <typename T> inline bool al_list_empty(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (requires { x.has_value(); *x; }) return !x.has_value() || al_list_empty(*x);
+  else if constexpr (!std::is_same_v<D, std::string> &&
+                     requires { typename D::value_type; x.empty(); std::declval<D&>().push_back(std::declval<typename D::value_type>()); }) return x.empty();
+  else return al_is_null(x);
+}
+template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
+template <typename A, typename F> inline AlVal al_and(const A& a, F&& b) { return al_truthy(a) ? AlVal(b()) : AlVal(nullptr); }
+template <typename A, typename F> inline AlVal al_or(const A& a, F&& b) { return al_truthy(a) ? AlVal(a) : AlVal(b()); }
+template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
+  using R1 = std::decay_t<std::invoke_result_t<F1>>;
+  using R2 = std::decay_t<std::invoke_result_t<F2>>;
+  if constexpr (std::is_same_v<R1, R2>) {
+    return c ? a() : b();
+  } else if constexpr ((std::is_same_v<R1, std::string> && !std::is_same_v<R2, std::nullptr_t> && std::is_convertible_v<R2, std::string_view>) ||
+                       (std::is_same_v<R2, std::string> && !std::is_same_v<R1, std::nullptr_t> && std::is_convertible_v<R1, std::string_view>)) {
+    return c ? std::string(a()) : std::string(b());
+  } else if constexpr (std::is_integral_v<R1> && !std::is_same_v<R1, bool> &&
+                       std::is_integral_v<R2> && !std::is_same_v<R2, bool>) {
+    return c ? static_cast<int64_t>(a()) : static_cast<int64_t>(b());
+  } else {
+    return c ? AlVal(a()) : AlVal(b());
+  }
+}
+inline int64_t al_fx_wrap(uint64_t u) { return static_cast<int64_t>(u << 3) >> 3; }
+template <typename A, typename B> inline auto al_div(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
+    return static_cast<double>(a) / static_cast<double>(b);
+  } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    const int64_t x = static_cast<int64_t>(a), y = static_cast<int64_t>(b);
+    if (y == 0) throw std::runtime_error("division by zero");
+    if (x == (-9223372036854775807LL - 1) && y == -1) return static_cast<int64_t>(-9223372036854775807LL - 1);
+    const int64_t q = x / y, r = x % y;
+    return (r != 0 && ((x < 0) != (y < 0))) ? (q - 1) : q;
+  } else { (void)a; (void)b; return AlVal{}; }
+}
+template <typename A, typename B> inline auto al_fx_div(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(al_div(a, b)));
+  } else { return al_div(a, b); }
+}
+template <typename A, typename B> inline auto al_mod(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    const int64_t x = static_cast<int64_t>(a), y = static_cast<int64_t>(b);
+    if (y == 0) throw std::runtime_error("modulo by zero");
+    if (x == (-9223372036854775807LL - 1) && y == -1) return int64_t{0};
+    const int64_t m = x % y;
+    return (m != 0 && ((m < 0) != (y < 0))) ? (m + y) : m;
+  } else { (void)a; (void)b; return AlVal{}; }
+}
+template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) + static_cast<uint64_t>(static_cast<int64_t>(b)));
+  } else { return AlVal(a) + AlVal(b); }
+}
+template <typename A, typename B> inline auto al_fx_sub(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) - static_cast<uint64_t>(static_cast<int64_t>(b)));
+  } else { return AlVal(a) - AlVal(b); }
+}
+template <typename A, typename B> inline auto al_fx_mul(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) * static_cast<uint64_t>(static_cast<int64_t>(b)));
+  } else { return AlVal(a) * AlVal(b); }
+}
+template <typename A, typename B> inline bool al_eq(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_same_v<DA, std::nullptr_t> && std::is_same_v<DB, std::nullptr_t>) { (void)a; (void)b; return true; }
+  else if constexpr (std::is_same_v<DA, std::nullptr_t> || std::is_same_v<DB, std::nullptr_t>) {
+    if constexpr (std::is_same_v<DA, bool>) { (void)b; return !a; }
+    else if constexpr (std::is_same_v<DB, bool>) { (void)a; return !b; }
+    else if constexpr (requires { a.is_null(); }) { (void)b; return a.is_null(); }
+    else if constexpr (requires { b.is_null(); }) { (void)a; return b.is_null(); }
+    else if constexpr (requires { a.has_value(); }) { (void)b; return !a.has_value(); }
+    else if constexpr (requires { b.has_value(); }) { (void)a; return !b.has_value(); }
+    else { (void)a; (void)b; return false; }
+  } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
+  else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
+  else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) return static_cast<double>(a) == static_cast<double>(b);
+  else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) return std::string_view(a) == std::string_view(b);
+  else if constexpr (std::is_same_v<DA, DB> && requires { a == b; }) return a == b;
+  else if constexpr (std::is_same_v<DA, AlVal> || std::is_same_v<DB, AlVal>) return AlVal(a) == AlVal(b);
+  else { (void)a; (void)b; return false; }
+}
+template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_same_v<DA, std::nullptr_t> && std::is_same_v<DB, std::nullptr_t>) { (void)a; (void)b; return true; }
+  else if constexpr (std::is_same_v<DA, std::nullptr_t> || std::is_same_v<DB, std::nullptr_t>) {
+    if constexpr (std::is_same_v<DA, bool>) { (void)b; return !a; }
+    else if constexpr (std::is_same_v<DB, bool>) { (void)a; return !b; }
+    else if constexpr (requires { a.is_null(); }) { (void)b; return a.is_null(); }
+    else if constexpr (requires { b.is_null(); }) { (void)a; return b.is_null(); }
+    else if constexpr (requires { a.has_value(); }) { (void)b; return !a.has_value(); }
+    else if constexpr (requires { b.has_value(); }) { (void)a; return !b.has_value(); }
+    else { (void)a; (void)b; return false; }
+  } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
+  else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
+    return static_cast<double>(a) == static_cast<double>(b);
+  } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
+    return std::string_view(a) == std::string_view(b);
+  } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
+  else if constexpr (std::is_same_v<DA, DB> && requires { a == b; }) return a == b;
+  else if constexpr (std::is_same_v<DA, AlVal> || std::is_same_v<DB, AlVal>) return AlVal(a) == AlVal(b);
+  else { (void)a; (void)b; return false; }
+}
+template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
+  using DT = std::decay_t<T>;
+  if constexpr (requires { t.begin(); t.end(); t.size(); typename DT::value_type; requires !std::is_same_v<DT, std::string>; }) {
+    using E = typename DT::value_type;
+    if constexpr (std::is_constructible_v<E, H>) {
+      DT r; r.reserve(t.size() + 1); r.push_back(E(std::forward<H>(h))); r.insert(r.end(), t.begin(), t.end()); return r;
+    } else if constexpr (requires { h.has_value(); *h; requires std::is_constructible_v<E, decltype(*h)>; }) {
+      DT r; r.reserve(t.size() + 1); r.push_back(h.has_value() ? E(*h) : E{}); r.insert(r.end(), t.begin(), t.end()); return r;
+    } else { return AlPair{AlVal(std::forward<H>(h)), AlVal(t)}; }
+  } else { return AlPair{AlVal(std::forward<H>(h)), AlVal(t)}; }
+}
+template <typename C> inline auto al_head(const C& xs) {
+  using D = std::decay_t<C>;
+  if constexpr (requires { xs.first; xs.second; }) return xs.first;
+  else if constexpr (requires { xs.head; }) return xs.head;
+  else if constexpr (requires { xs.front(); xs.empty(); } && !std::is_same_v<D, std::string>) return xs.empty() ? typename D::value_type{} : static_cast<typename D::value_type>(xs.front());
+  else { (void)xs; return AlVal{}; }
+}
+template <typename C> inline auto al_tail(const C& xs) {
+  using D = std::decay_t<C>;
+  if constexpr (requires { xs.first; xs.second; }) return xs.second;
+  else if constexpr (requires { xs.tail; }) return xs.tail;
+  else if constexpr (requires { xs.begin(); xs.end(); xs.empty(); } && !std::is_same_v<D, std::string>) {
+    if (xs.empty()) return D{};
+    auto it = xs.begin(); ++it;
+    return D(it, xs.end());
+  } else { (void)xs; return AlVal{}; }
+}
+template <typename T> inline bool al_is_pair(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (requires { x.head; x.tail; } || requires { x.first; x.second; }) { (void)x; return true; }
+  else if constexpr (requires { x.empty(); } && !std::is_same_v<D, std::string>) return !x.empty();
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_pair(*x);
+  else { (void)x; return false; }
+}
+template <typename T> inline bool al_is_sym(const T& x) {
+  if constexpr (requires { x.is_sym(); }) return x.is_sym();
+  else if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) { (void)x; return true; }
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_sym(*x);
+  else { (void)x; return false; }
+}
+template <typename T> inline bool al_is_str(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, const char*> || std::is_same_v<D, std::string_view>) { (void)x; return true; }
+  else if constexpr (requires { x.is_str(); }) return x.is_str();
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_str(*x);
+  else { (void)x; return false; }
+}
+template <typename T> inline bool al_is_int(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) { (void)x; return true; }
+  else if constexpr (requires { x.is_int(); }) return x.is_int();
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_int(*x);
+  else { (void)x; return false; }
+}
+template <typename T> inline int64_t al_int(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);
+  else if constexpr (std::is_floating_point_v<D>) return static_cast<int64_t>(x);
+  else if constexpr (std::is_same_v<D, std::string>) return x.empty() ? int64_t{0} : static_cast<int64_t>(std::stoll(x));
+  else if constexpr (std::is_same_v<D, AlVal>) return x.is_str() ? (x.sv.empty() ? int64_t{0} : static_cast<int64_t>(std::stoll(x.sv))) : static_cast<int64_t>(x);
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_int(*x) : 0;
+  else { (void)x; return 0; }
+}
+template <typename T> inline std::string al_str(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_same_v<D, std::string>) return x;
+  else if constexpr (std::is_array_v<std::remove_reference_t<T>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<T>>>, char>) return std::string(x);
+  else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return x ? std::string(x) : std::string{};
+  else if constexpr (std::is_same_v<D, std::string_view>) return std::string(x);
+  else if constexpr (std::is_same_v<D, bool>) return x ? "t" : "nil";
+  else if constexpr (std::is_integral_v<D>) return std::to_string(static_cast<int64_t>(x));
+  else if constexpr (std::is_floating_point_v<D>) return std::to_string(static_cast<double>(x));
+  else if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) return x.name;
+  else if constexpr (std::is_same_v<D, AlVal>) return x.is_int() ? std::to_string(x.iv) : (x.is_f64() ? std::to_string(x.fv) : (x.kind == AlVal::Kind::Bool ? std::string("t") : (x.is_null() ? std::string("nil") : x.sv)));
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_str(*x) : std::string("nil");
+  else { (void)x; return {}; }
+}
+template <typename C, typename I> inline auto al_at(const C& c, const I& idx) {
+  using D = std::decay_t<C>;
+  const int64_t raw = al_int(idx);
+  if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, std::string_view>) {
+    const int64_t n = static_cast<int64_t>(c.size());
+    const int64_t k = raw < 0 ? raw + n : raw;
+    if (k < 0 || k >= n) throw std::out_of_range("al_at");
+    return static_cast<int64_t>(static_cast<unsigned char>(c[static_cast<std::size_t>(k)]));
+  } else if constexpr (requires { c.size(); c[std::size_t{0}]; typename D::value_type; }) {
+    const int64_t n = static_cast<int64_t>(c.size());
+    const int64_t k = raw < 0 ? raw + n : raw;
+    if (k < 0 || k >= n) throw std::out_of_range("al_at");
+    return c[static_cast<std::size_t>(k)];
+  } else { (void)c; (void)raw; return AlVal{}; }
+}
+template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
+  using D = std::decay_t<C>;
+  if constexpr (requires { std::tuple_size<D>::value; }) {
+    if constexpr (I < std::tuple_size_v<D>) return std::get<I>(c);
+    else return AlVal{};
+  } else { return al_at(c, static_cast<int64_t>(I)); }
+}
+template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
+template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i) { return al_at(c, i); }
+template <typename C> inline int64_t al_len(const C& c) {
+  using D = std::decay_t<C>;
+  if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
+  else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
+  else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
+  else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
+  else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return c ? static_cast<int64_t>(std::string_view(c).size()) : 0;
+  else { (void)c; return 0; }
+}
+template <typename... Args> inline std::string al_cat(const Args&... args) {
+  std::string out;
+  (out.append(al_str(args)), ...);
+  return out;
+}
+template <typename M, typename K> inline auto al_get(const M& m, const K& k) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    auto it = m.find(static_cast<typename DM::key_type>(k));
+    return it != m.end() ? it->second : typename DM::mapped_type{};
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_get(*mp, k);
+    return AlVal{};
+  } else { (void)m; (void)k; return AlVal{}; }
+}
+template <typename M, typename K, typename V> inline auto al_put(const M& m, const K& k, const V& v) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    DM r = m; r[static_cast<typename DM::key_type>(k)] = static_cast<typename DM::mapped_type>(v); return r;
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_put(*mp, k, v);
+    return AlMap{{AlVal(k), AlVal(v)}};
+  } else if constexpr (requires { m.size(); m[std::size_t{0}]; typename DM::value_type; } && !std::is_same_v<DM, std::string>) {
+    DM r = m; const int64_t idx = al_int(k);
+    if (idx >= 0 && idx < static_cast<int64_t>(r.size())) r[static_cast<std::size_t>(idx)] = static_cast<typename DM::value_type>(v);
+    return r;
+  } else { (void)m; (void)k; (void)v; return AlMap{}; }
+}
+template <typename M, typename K> inline bool al_has(const M& m, const K& k) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; m.find(static_cast<typename DM::key_type>(k)); }) {
+    return m.find(static_cast<typename DM::key_type>(k)) != m.end();
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_has(*mp, k);
+    return false;
+  } else { (void)m; (void)k; return false; }
+}
+template <typename M> inline auto al_map_keys(const M& m) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; }) {
+    std::vector<typename DM::key_type> out; out.reserve(m.size());
+    for (const auto& kv : m) out.push_back(kv.first);
+    return out;
+  } else { (void)m; return std::vector<AlVal>{}; }
+}
+template <typename C> inline auto al_reverse(const C& xs) {
+  using D = std::decay_t<C>;
+  if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
+  else return AlVal(xs);
+}
+template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(fn())}; }
+inline AlVal al_write_file(const std::string&, const std::string&) { return nullptr; }
+inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
+
+[[nodiscard]] AlVal xa_air_m4b_select_rt_raw_indexed(auto u_refs, auto cmod0b, auto uses_jit_p, auto bclo_refs0, auto has_quos_p, auto bclo_tbl, auto index);
+[[nodiscard]] AlVal xa_air_m4b_select_rt_raw_prep(auto u_refs, auto cmod0b, auto uses_jit_p, auto bclo_refs0, auto has_quos_p, auto bclo_tbl, auto index, auto prep, auto compact_p);
+[[nodiscard]] AlVal xa_air_m4b_select_rt_tmpl_alts(auto index, auto u_refs, auto roots, auto bclo_tbl, auto prep, auto compact_p, auto alts, auto par_p);
+[[nodiscard]] AlVal xa_air_m4b_stage2_rt_prep_tbl(auto u_refs, auto cmod0b, auto uses_jit_p, auto bclo_refs0, auto has_quos_p, auto jit_note_p, auto prep, auto compact_p, auto bclo_tbl0);
+[[nodiscard]] AlVal xa_air_m4b_stage1_user_mt(auto forms, auto caps_str, auto shk, auto pure, auto o2, auto mt_opts);
+[[nodiscard]] AlVal xa_air_m4b_stage1_user_mt_opts(auto forms, auto caps_str, auto shk, auto pure, auto o2, auto mt_opts, auto preempt_p);
+[[nodiscard]] AlVal xa_air_m4b_stage1_user_mt_fpc(auto forms, auto caps_str, auto shk, auto pure, auto o2, auto mt_opts, auto preempt_p, auto fp_contract);
+[[nodiscard]] AlVal xa_air_m4b_verify_user(auto lmod);
+[[nodiscard]] AlVal xa_air_m4b_require_verified(auto res);
+[[nodiscard]] AlVal xa_air_m4b_elf_from_prep(auto mod1c, auto mres0, auto o2, auto prof);
+[[nodiscard]] AlVal xa_air_m4b_verified_cmod_elf(auto cmod, auto prof);
+[[nodiscard]] AlVal xa_air_m4b_overlap_elf(auto mod1c, auto mres0, auto o2, auto prof);
+[[nodiscard]] AlVal xa_air_m4b_rt_prep(auto task);
+[[nodiscard]] AlVal xa_air_m4b_rt_prep_index(auto task, auto index);
+[[nodiscard]] AlVal xa_air_m4b_static_pal_labels(auto pal);
+[[nodiscard]] AlVal xa_air_m4b_tag_tasks_loop(auto tasks, auto tag, auto i, auto acc);
+[[nodiscard]] AlVal xa_air_m4b_o2_inline_pick(auto cmod, auto plan0, auto top_fn);
+[[nodiscard]] AlVal xa_compile_air_m4b_cmod_elf(auto cmod, auto prof);
+[[nodiscard]] AlVal xa_compile_air_m4b_cmod_elf_chk(auto cmod, auto prof, auto chk);
+[[nodiscard]] AlVal xa_compile_air_m4b_cmod_elf_plan(auto cmod0, auto prof, auto chk);
+[[nodiscard]] AlVal xa_air_m4b_finish_hmod(auto cmod0, auto top_fn, auto prof, auto inline_p, auto no_inl, auto hmod);
+[[nodiscard]] AlVal xa_air_m4b_finish_hmod_ir(auto cmod0, auto top_fn, auto prof, auto inline_p, auto no_inl, auto hmod, auto verify_ir);
+[[nodiscard]] AlVal xa_air_m4b_stage3_verified(auto funcs, auto fn_lbl_map, auto data_map, auto cmod, auto top_fn, auto sst);
+
+/// Convert total static quote image cell count `qs-cells` into exact `xa_qs_*` prefault helper roots.
+// local
+[[nodiscard]] AlVal xa_air_m4b_qs_roots(auto qs_cells) {
+  if (qs_cells <= int64_t{0}) {
+    return nullptr;
+  } else if (qs_cells >= int64_t{65536}) {
+    return al_list("rt_w2s_qs_prefault", "rt_w2s_qs_pf_kick");
+  } else {
+    return al_list("rt_w2s_qs_pf_kick");
+  }
+}
+
+/// Unpack parallel fused M4b worker results into chunks while merging JIT flags, static quote cell totals, and
+/// deduplicated runtime refs (including exact bigint/quote initializer roots discovered per chunk).
+[[nodiscard]] AlVal xa_air_m4b_unpack_fused_loop(auto raw_vec, auto idx, auto n, auto chunks_rev, auto jit_p, auto bseen, auto bacc, auto rseen, auto racc, auto qs_cells) {
+  if (idx >= n) {
+    return al_list(
+      xa_air_list_to_vec(al_reverse(chunks_rev)),
+      jit_p,
+      al_reverse(bacc),
+      racc,
+      qs_cells
+    );
+  } else {
+    const auto it = al_at(raw_vec, idx);
+    const auto pch = al_nth(int64_t{0}, it);
+    const auto cjit = al_nth(int64_t{1}, it);
+    const auto cbclos = al_nth(int64_t{2}, it);
+    const auto crefs = al_nth(int64_t{3}, it);
+    const auto njit = al_or(jit_p, [&]() -> AlVal { return cjit; });
+    const auto cquos = al_nth(int64_t{9}, pch);
+    const auto nqs = al_if(al_truthy(njit), [&]() { return qs_cells; }, [&]() { return xa_air_m4b_qs_cells_sum(cquos, qs_cells); });
+    const auto qrefs0 = al_if((al_truthy(njit) || al_is_null(al_nth(int64_t{8}, pch))), [&]() { return nullptr; }, [&]() { return al_list("rt_cstr_to_num"); });
+    const auto qrefs = al_if(al_truthy(njit), [&]() { return nullptr; }, [&]() { return xa_air_rt_scan_quos_roots(cquos, nullptr, qrefs0); });
+    const auto crefs1 = al_if(al_is_null(qrefs), [&]() { return crefs; }, [&]() { return xa_rev_prepend(qrefs, crefs); });
+    const auto br = al_if(al_truthy(njit), [&]() { return al_cons(bseen, bacc); }, [&]() { return xa_air_m4b_dedup_refs_loop(cbclos, bseen, bacc); });
+    const auto rr = al_if(al_truthy(njit), [&]() { return al_cons(rseen, racc); }, [&]() { return xa_air_m4b_dedup_refs_loop(crefs1, rseen, racc); });
+    return xa_air_m4b_unpack_fused_loop(
+      raw_vec,
+      al_fx_add(idx, int64_t{1}),
+      n,
+      al_cons(pch, chunks_rev),
+      njit,
+      al_head(br),
+      al_tail(br),
+      al_head(rr),
+      al_tail(rr),
+      nqs
+    );
+  }
+}
+
+/// Select the raw (unlowered) portable runtime for an air-m4b x86-64 compile: (data rforms sigs lbl-map), the full
+/// runtime when the program can JIT (using single-pass fast loading when templates exist), else shaken routines plus kept-name set.
+[[nodiscard]] AlVal xa_air_m4b_select_rt_raw(auto u_refs, auto cmod0b, auto uses_jit_p, auto bclo_refs0, auto has_quos_p, auto bclo_tbl) {
+  return xa_air_m4b_select_rt_raw_indexed(
+    u_refs,
+    cmod0b,
+    uses_jit_p,
+    bclo_refs0,
+    has_quos_p,
+    bclo_tbl,
+    nullptr
+  );
+}
+
+/// Use dependency prefixes from the same index used by the linker, falling back to the raw graph for missing records.
+/// With a complete index (every shard has its link line and every reached routine a record) a non-sandbox compile
+/// selects, orders and filters the runtime from the tables alone (`xa-air-m4b-select-rt-tmpl`).
+[[nodiscard]] AlVal xa_air_m4b_select_rt_raw_indexed(auto u_refs, auto cmod0b, auto uses_jit_p, auto bclo_refs0, auto has_quos_p, auto bclo_tbl, auto index) {
+  return xa_air_m4b_select_rt_raw_prep(
+    u_refs,
+    cmod0b,
+    uses_jit_p,
+    bclo_refs0,
+    has_quos_p,
+    bclo_tbl,
+    index,
+    nullptr,
+    true
+  );
+}
+
+/// Select the runtime using the fused wave's preparation `prep` when available.
+[[nodiscard]] AlVal xa_air_m4b_select_rt_raw_prep(auto u_refs, auto cmod0b, auto uses_jit_p, auto bclo_refs0, auto has_quos_p, auto bclo_tbl, auto index, auto prep, auto compact_p) {
+  if (al_truthy(uses_jit_p)) {
+    if (al_truthy(xa_air_m4b_tmpl_have_p())) {
+      return xa_comp_rt_full_fast();
+    } else {
+      return xa_air_rt_full_raw_and_lbl_map();
+    }
+  } else {
+    const auto cli_main_p = xa_air_m4b_main_export_p(cmod0b);
+    const auto dd_p = al_or(
+      xa_air_rt_in_list_p("rt_b_cli_args", u_refs),
+      [&]() -> AlVal {
+        return xa_air_rt_in_list_p("rt_clo_cli_args", bclo_refs0);
+      }
+    );
+    const auto bclo_fns = xa_air_m4b_bclo_target_fns(bclo_refs0, bclo_tbl, nullptr);
+    const auto init_q = xa_air_rt_scan_quos_roots(
+      xa_cmod_xcmquos(cmod0b),
+      nullptr,
+      al_if(al_is_null(xa_cmod_xcmbigord(cmod0b)), [&]() { return nullptr; }, [&]() { return al_list("rt_cstr_to_num"); })
+    );
+    const auto q_extra = [&]() -> AlVal {
+      if (al_is_pair(has_quos_p)) {
+        return has_quos_p;
+      } else if (al_is_null(has_quos_p)) {
+        return nullptr;
+      } else {
+        return al_list(
+          "rt_w2s_qs_prefault",
+          "rt_w2s_qs_pf_kick",
+          "rt_w2p_alloc_vec_nil",
+          "rt_b_cons",
+          "rt_b_map_from_pairs",
+          "rt_f64_box",
+          "rt_cstr_to_num"
+        );
+      }
+    }();
+    const auto u_all = xa_append_fast(bclo_fns, xa_append_fast(init_q, q_extra));
+    const auto er0 = [&]() -> AlVal {
+      if (al_truthy(compact_p)) {
+        const auto sb = xa_air_m4b_static_rt_roots_compact(dd_p);
+        const auto s1 = al_if(al_truthy(cli_main_p), [&]() { return sb; }, [&]() { return xa_rev_prepend(xa_air_m4b_generic_cli_roots(), sb); });
+        return xa_rev_prepend(u_all, s1);
+      } else {
+        return xa_rev_prepend(
+          q_extra,
+          al_cons("rt_cstr_to_num", al_cons("rt_f64_box", al_cons("rt_w2p_alloc_vec_nil", xa_air_m4b_extra_roots_opts(cmod0b, bclo_refs0, bclo_tbl, nullptr))))
+        );
+      }
+    }();
+    const auto roots = al_if(al_truthy(cli_main_p), [&]() { return er0; }, [&]() { return xa_air_m4b_unbacked_jit_roots(u_refs, bclo_refs0, er0, compact_p); });
+    const auto daemon_p = xa_air_m4b_daemon_export_p(cmod0b);
+    const auto all_zero_p = al_and(
+      (!al_truthy(cli_main_p)),
+      [&]() -> AlVal {
+        return xa_air_m4b_exports_all_zero_p(cmod0b);
+      }
+    );
+    const auto has_repl_p = al_and(
+      (!al_truthy(cli_main_p)),
+      [&]() -> AlVal {
+        return xa_air_m4b_exports_has_repl_step_p(cmod0b);
+      }
+    );
+    const auto alts = [&]() -> AlVal {
+      if (al_truthy(compact_p)) {
+        return xa_air_rt_compact_elf_alts_ext(
+          u_refs,
+          u_all,
+          roots,
+          daemon_p,
+          cmod0b,
+          cli_main_p,
+          all_zero_p,
+          has_repl_p
+        );
+      } else {
+        return nullptr;
+      }
+    }();
+    const auto par_p = al_or(
+      xa_air_rt_refs_use_par_p(u_refs),
+      [&]() -> AlVal {
+        return xa_air_rt_refs_use_par_p(roots);
+      }
+    );
+    const auto link_mode = al_if(al_truthy(compact_p), [&]() { return al_cons(al_sym("compact"), alts); }, [&]() { return true; });
+    const auto fast = [&]() -> AlVal {
+      if (al_is_null(index) || al_truthy(xa_cmod_sandbox_p(cmod0b))) {
+        return nullptr;
+      } else {
+        return xa_air_m4b_select_rt_tmpl_alts(
+          index,
+          u_refs,
+          roots,
+          bclo_tbl,
+          prep,
+          compact_p,
+          alts,
+          par_p
+        );
+      }
+    }();
+    if (!al_is_null(fast)) {
+      return fast;
+    } else {
+      const auto r1 = xa_air_rt_shaken_raw_from_refs_opts("x86-64", u_refs, roots, link_mode, index);
+      const auto v1 = al_nth(int64_t{4}, r1);
+      if (al_truthy(xa_sb_has_p("rt_b_xa_jit_sandbox_isolated", v1)) &&
+        (!(al_truthy(xa_sb_has_p("rt_sandbox_worker_main", v1))))) {
+        return xa_air_rt_shaken_raw_from_refs_opts(
+          "x86-64",
+          u_refs,
+          al_cons("rt_sandbox_worker_main", roots),
+          link_mode,
+          index
+        );
+      } else {
+        return r1;
+      }
+    }
+  }
+}
+
+/// Template-only runtime selection for a static x86-64 compile with explicit compact alias list `alts`.
+// local
+[[nodiscard]] AlVal xa_air_m4b_select_rt_tmpl_alts(auto index, auto u_refs, auto roots, auto bclo_tbl, auto prep, auto compact_p, auto alts, auto par_p) {
+  const auto li = xa_air_m4b_tmpl_standalone_link_info_alts(index, alts);
+  if (al_is_null(li)) {
+    return nullptr;
+  } else {
+    const auto rnames = al_head(li);
+    const auto recs = al_nth(int64_t{2}, li);
+    const auto wl0 = [&]() -> AlVal {
+      if (al_truthy(compact_p)) {
+        return xa_rev_prepend(xa_air_rt_compact_core_roots(), xa_rev_prepend(roots, u_refs));
+      } else {
+        return xa_air_m4b_tmpl_err_roots(
+          rnames,
+          xa_rev_prepend(xa_air_rt_shake_core_roots(), xa_rev_prepend(roots, u_refs))
+        );
+      }
+    }();
+    const auto seed = [&]() -> AlVal {
+      if ((!al_truthy(compact_p)) &&
+        (!al_is_null(prep)) &&
+        (!al_is_null(al_at_c<4>(prep))) &&
+        al_eq(compact_p, al_at_c<7>(prep)) &&
+        (!al_truthy(par_p))) {
+        return al_at_c<4>(prep);
+      } else {
+        return AlMap{};
+      }
+    }();
+    const auto v0 = xa_air_m4b_tmpl_reach(wl0, seed, recs, al_head(al_tail(li)), bclo_tbl, index);
+    const auto v1 = [&]() -> AlVal {
+      if ((!al_is_null(v0)) &&
+        al_truthy(xa_sb_has_p("rt_b_xa_jit_sandbox_isolated", v0)) &&
+        (!(al_truthy(xa_sb_has_p("rt_sandbox_worker_main", v0))))) {
+        return xa_air_m4b_tmpl_reach(
+          al_list("rt_sandbox_worker_main"),
+          v0,
+          recs,
+          al_head(al_tail(li)),
+          bclo_tbl,
+          index
+        );
+      } else {
+        return v0;
+      }
+    }();
+    const auto kept = al_if(al_is_null(v1), [&]() { return nullptr; }, [&]() { return xa_air_m4b_tmpl_kept(rnames, v1, recs, nullptr); });
+    if (xa_list_len(kept) < int64_t{2}) {
+      return nullptr;
+    } else if (al_is_null(prep)) {
+      return al_list(xa_comp_rt_live_data_select(v1), kept, nullptr, nullptr, v1);
+    } else {
+      const auto live = xa_air_rt_live_data_items(al_at_c<1>(prep), v1, nullptr, nullptr);
+      return al_list(al_head(live), kept, nullptr, nullptr, v1, al_list(al_tail(live)));
+    }
+  }
+}
+
+/// Template-only runtime selection for a static x86-64 compile using the default standalone JIT alias set.
+[[nodiscard]] AlVal xa_air_m4b_select_rt_tmpl(auto index, auto u_refs, auto roots, auto bclo_tbl, auto prep, auto compact_p) {
+  return xa_air_m4b_select_rt_tmpl_alts(
+    index,
+    u_refs,
+    roots,
+    bclo_tbl,
+    prep,
+    compact_p,
+    al_if(al_truthy(compact_p), [&]() { return xa_air_rt_standalone_jit_alts(); }, [&]() { return nullptr; }),
+    true
+  );
+}
+
+/// M4b Stage 2 from pre-scanned user runtime refs: shake (or keep whole for JIT hosts) and lower-compile the runtime,
+/// stream trampolines + compat/stubs from offset 176 (or 272 when `jit-note-p` reserves the AIR JIT ELF note), and
+/// collect `rt_jit_symtab` entries; returns (cmod sst bclo-refs jit-syms cli-main-p rt-kept).
+[[nodiscard]] AlVal xa_air_m4b_stage2_rt_from_refs(auto u_refs, auto cmod0b, auto uses_jit_p, auto bclo_refs0, auto has_quos_p, auto jit_note_p, auto compact_p) {
+  return xa_air_m4b_stage2_rt_prep_tbl(
+    u_refs,
+    cmod0b,
+    uses_jit_p,
+    bclo_refs0,
+    has_quos_p,
+    jit_note_p,
+    nullptr,
+    compact_p,
+    nullptr
+  );
+}
+
+/// Link the selected runtime, reusing the fused wave's prepared index, trampolines, roots and data when available.
+/// A JIT ELF note moves the code offset, so its link must rebuild the trampoline stream.
+[[nodiscard]] AlVal xa_air_m4b_stage2_rt_prep(auto u_refs, auto cmod0b, auto uses_jit_p, auto bclo_refs0, auto has_quos_p, auto jit_note_p, auto prep, auto compact_p) {
+  return xa_air_m4b_stage2_rt_prep_tbl(
+    u_refs,
+    cmod0b,
+    uses_jit_p,
+    bclo_refs0,
+    has_quos_p,
+    jit_note_p,
+    prep,
+    compact_p,
+    nullptr
+  );
+}
+
+/// `xa-air-m4b-stage2-rt-prep` reusing a hoisted `bclo-tbl0` and lazily indexing only the needed template variant/pieces.
+// local
+[[nodiscard]] AlVal xa_air_m4b_stage2_rt_prep_tbl(auto u_refs, auto cmod0b, auto uses_jit_p, auto bclo_refs0, auto has_quos_p, auto jit_note_p, auto prep, auto compact_p, auto bclo_tbl0) {
+  const auto bclo_tbl = al_if(al_is_null(bclo_tbl0), [&]() { return xa_air_rt_bclo_table(); }, [&]() { return bclo_tbl0; });
+  const auto index = al_if(al_is_null(prep), [&]() { return xa_comp_tmpl_index_fast(xa_air_m4b_tmpl_texts(), xa_cmod_o2_p(cmod0b)); }, [&]() { return al_at_c<5>(prep); });
+  const auto raw = xa_air_m4b_select_rt_raw_prep(
+    u_refs,
+    cmod0b,
+    uses_jit_p,
+    bclo_refs0,
+    has_quos_p,
+    bclo_tbl,
+    index,
+    prep,
+    compact_p
+  );
+  const auto rt_data = al_nth(int64_t{0}, raw);
+  const auto rt_rforms = al_nth(int64_t{1}, raw);
+  const auto rt_fn_lbl_map = al_nth(int64_t{3}, raw);
+  const auto rt_kept = al_if(al_truthy(uses_jit_p), [&]() { return nullptr; }, [&]() { return al_nth(int64_t{4}, raw); });
+  const auto cli_main_p = al_and(
+    (!al_truthy(uses_jit_p)),
+    [&]() -> AlVal {
+      return xa_air_m4b_main_export_p(cmod0b);
+    }
+  );
+  const auto tramp_ir = al_if((al_truthy(compact_p) && (!al_truthy(uses_jit_p))), [&]() { return xa_air_m4b_trampoline_ir_mask(xa_air_m4b_tramp_mask_from_kept(cli_main_p, rt_kept, u_refs, bclo_refs0)); }, [&]() { return xa_air_m4b_trampoline_ir_opts(cli_main_p); });
+  const auto sst1a = xa_stream_add_ir(
+    tramp_ir,
+    int64_t{4194304},
+    xa_stream_new(
+      al_if(al_truthy(jit_note_p), [&]() { return xa_elf_air_jit_code_off(); }, [&]() { return xa_elf_code_off(); }),
+      nullptr
+    )
+  );
+  const auto sst1 = [&]() -> AlVal {
+    if (al_truthy(uses_jit_p)) {
+      return xa_stream_add_ir(xa_air_m4b_jit_compat_ir(), int64_t{4194304}, sst1a);
+    } else {
+      const auto stubs = xa_air_m4b_nonjit_stubs_ir(rt_kept);
+      if (al_is_null(stubs)) {
+        return sst1a;
+      } else {
+        return xa_stream_add_ir(stubs, int64_t{4194304}, sst1a);
+      }
+    }
+  }();
+  const auto rpr = xa_air_par_lower_compile_rt(
+    rt_rforms,
+    "x86-64",
+    al_nth(int64_t{2}, raw),
+    al_if(al_truthy(uses_jit_p), [&]() { return nullptr; }, [&]() { return bclo_tbl; }),
+    rt_data,
+    rt_fn_lbl_map,
+    nullptr,
+    cmod0b,
+    sst1,
+    index
+  );
+  const auto cmod0d = al_nth(int64_t{0}, rpr);
+  const auto sst2a = al_nth(int64_t{1}, rpr);
+  const auto sst2 = [&]() -> AlVal {
+    if (al_truthy(uses_jit_p)) {
+      return sst2a;
+    } else {
+      return al_list(
+        al_head(sst2a),
+        xa_m4b_apply_zero_stub_lbls(xa_air_rt_zero_stub_alts(), al_nth(int64_t{1}, sst2a)),
+        al_nth(int64_t{2}, sst2a)
+      );
+    }
+  }();
+  const auto bclo_refs = [&]() -> AlVal {
+    if (al_truthy(uses_jit_p)) {
+      return al_map_keys(bclo_tbl);
+    } else if (al_is_pair(al_nth(int64_t{5}, raw))) {
+      return xa_air_m4b_merge_bclos(
+        bclo_refs0,
+        xa_air_rt_bclo_refs_from_lists(
+          al_nth(int64_t{2}, rpr),
+          al_head(al_nth(int64_t{5}, raw))
+        )
+      );
+    } else {
+      return xa_air_m4b_merge_bclos(
+        bclo_refs0,
+        xa_air_rt_bclo_refs_from_fn_lists(al_nth(int64_t{2}, rpr), rt_data, nullptr, bclo_tbl)
+      );
+    }
+  }();
+  const auto jit_syms = [&]() -> AlVal {
+    if (al_truthy(uses_jit_p)) {
+      const auto rt_data0 = xa_air_m4b_rt_data_opts_tbl(bclo_refs, nullptr, bclo_tbl);
+      const auto def_lbls = xa_air_m4b_collect_data_lbls(
+        rt_data0,
+        xa_lbl_put("xa_bss_base", true, al_nth(int64_t{1}, sst2))
+      );
+      return xa_air_rt_filter_defined_syms(
+        xa_air_rt_jit_syms_x64(rt_fn_lbl_map, xa_be_x64_fpx_user_table()),
+        def_lbls,
+        nullptr
+      );
+    } else {
+      return nullptr;
+    }
+  }();
+  return al_list(cmod0d, sst2, bclo_refs, jit_syms, cli_main_p, rt_kept);
+}
+
+/// Parallel worker lowering one slice of user defs to AIR-H and running H-opt -> H2L -> L-opt for M4b Stage 1.
+[[nodiscard]] AlVal xa_air_m4b_par_vhl_chunk(auto task) {
+  const auto base_did = al_nth(int64_t{0}, task);
+  const auto chunk_defs = al_nth(int64_t{1}, task);
+  const auto fn_sigs = al_nth(int64_t{2}, task);
+  const auto top_fn = al_nth(int64_t{3}, task);
+  const auto pure_clo = al_nth(int64_t{4}, task);
+  const auto st0 = xa_air_l_mk_st(fn_sigs, AlMap{}, nullptr, base_did);
+  const auto st0a = xa_air_l_st_set_opts(st0, pure_clo, nullptr, nullptr, top_fn);
+  const auto lr = xa_air_l_lower_defs_loop(chunk_defs, st0a, nullptr);
+  if (al_truthy(xa_air_err_p(lr))) {
+    return lr;
+  } else {
+    const auto hfuncs = al_head(al_tail(lr));
+    const auto chunk_data = al_tail(al_tail(lr));
+    const auto data_kinds = xa_air_h2l_build_data_kinds(chunk_data, AlMap{});
+    const auto lfuncs = xa_air_par_vhl_list(hfuncs, data_kinds, nullptr, nullptr);
+    return xa_air_ok(al_cons(lfuncs, chunk_data));
+  }
+}
+
+/// M4b Stage 1: prepare user module, lower & optimize user functions to AIR-L (parallel when large), and detect JIT/bclo usage.
+// effects: (!jit !io !try)
+[[nodiscard]] AlVal xa_air_m4b_stage1_user(auto forms, auto caps_str, auto shk, auto pure, auto o2) {
+  return xa_air_m4b_stage1_user_mt(forms, caps_str, shk, pure, o2, nullptr);
+}
+
+/// `xa-air-m4b-stage1-user` for a multi-target object build (`mt-opts` from xa-mt-opts-mk; nil = stock ELF64).
+// effects: (!jit !io !try)
+[[nodiscard]] AlVal xa_air_m4b_stage1_user_mt(auto forms, auto caps_str, auto shk, auto pure, auto o2, auto mt_opts) {
+  return xa_air_m4b_stage1_user_mt_opts(forms, caps_str, shk, pure, o2, mt_opts, nullptr);
+}
+
+/// Prepare lowered user AIR for multi-target callers, checking it against unprivileged rules under sandboxing or a cap grant.
+// effects: (!jit !io !try)
+[[nodiscard]] AlVal xa_air_m4b_stage1_user_mt_opts(auto forms, auto caps_str, auto shk, auto pure, auto o2, auto mt_opts, auto preempt_p) {
+  return xa_air_m4b_stage1_user_mt_fpc(
+    forms,
+    caps_str,
+    shk,
+    pure,
+    o2,
+    mt_opts,
+    preempt_p,
+    nullptr
+  );
+}
+
+/// `xa-air-m4b-stage1-user-mt-opts` threading an explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for CLI fallback).
+// effects: (!jit !io !try)
+[[nodiscard]] AlVal xa_air_m4b_stage1_user_mt_fpc(auto forms, auto caps_str, auto shk, auto pure, auto o2, auto mt_opts, auto preempt_p, auto fp_contract) {
+  const auto cmod00 = [&]() -> AlVal {
+    if (al_is_null(mt_opts)) {
+      return xa_xao_cmod_fp_contract_mode(
+        xa_air_prep_cmod_opts(forms, caps_str, shk, nullptr, pure, o2, nullptr, nullptr, true),
+        fp_contract
+      );
+    } else {
+      return xa_xao_cmod_fp_contract_mode(
+        xa_air_prep_cmod_core(
+          forms,
+          caps_str,
+          shk,
+          nullptr,
+          pure,
+          o2,
+          nullptr,
+          nullptr,
+          true,
+          xa_air_cli_tc_mode(),
+          nullptr,
+          nullptr,
+          mt_opts
+        ),
+        fp_contract
+      );
+    }
+  }();
+  const auto cmod0 = al_if(al_truthy(preempt_p), [&]() { return xa_cmod_with_acr_preempt(cmod00); }, [&]() { return cmod00; });
+  const auto top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), int64_t{0});
+  const auto n_f0 = al_fx_add(xa_list_len(xa_cmod_xcmfunord(cmod0)), xa_list_len(xa_cmod_xcmtops(cmod0)));
+  const auto fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);
+  const auto sb = xa_cmod_sandbox_p(cmod0);
+  const auto verify_p = al_or(sb, [&]() -> AlVal { return (!al_is_null(xa_cmod_caps(cmod0))); });
+  const auto par_p = (al_is_null(sb) &&
+    al_is_null(verify_p) &&
+    (n_f0 >= int64_t{160}) &&
+    al_is_null(xa_air_wproof_module_proposals_p(cmod0)));
+  const auto res_pr = [&]() -> AlVal {
+    if (al_truthy(par_p)) {
+      const auto sr = xa_air_l_scan_cmod(cmod0, top_fn, nullptr);
+      if (al_truthy(xa_air_err_p(sr))) {
+        throw std::runtime_error(al_str(al_tail(sr)));
+      } else {
+        const auto fn_sigs = al_nth(int64_t{0}, al_tail(sr));
+        const auto defs = al_nth(int64_t{1}, al_tail(sr));
+        const auto pure_clo = xa_air_l_cmod_pure_clo_p(cmod0, true);
+        const auto n_defs = xa_list_len(defs);
+        const auto nworkers = int64_t{8};
+        const auto qd = al_div(n_defs, nworkers);
+        const auto rd = al_mod(n_defs, nworkers);
+        const auto tasks = xa_air_split_chunks_loop(
+          defs,
+          int64_t{0},
+          nworkers,
+          qd,
+          rd,
+          int64_t{0},
+          int64_t{1000000},
+          fn_sigs,
+          top_fn,
+          pure_clo,
+          nullptr,
+          nullptr,
+          nullptr
+        );
+        const auto res_vec = al_pmap(xa_air_m4b_par_vhl_chunk, tasks);
+        const auto mpr = xa_air_merge_lower_chunks(res_vec, int64_t{0}, nullptr, nullptr);
+        const auto lfuncs = al_head(mpr);
+        const auto mod_data = al_tail(mpr);
+        const auto fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs, fn_lbl_map0, int64_t{0});
+        const auto cmod0b = xa_air_preintern_data_loop(
+          mod_data,
+          xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0)
+        );
+        const auto data_map = xa_air_build_data_map_loop(mod_data, AlMap{});
+        const auto lmod = xa_air_mk_mod("module", mod_data, lfuncs, al_list("target-independent"));
+        return al_list(fn_lbl_map, cmod0b, data_map, lmod);
+      }
+    } else {
+      const auto lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, al_list("module", true, nullptr));
+      const auto hmod = [&]() -> AlVal {
+        if (al_truthy(xa_air_err_p(lr))) {
+          throw std::runtime_error(al_str(al_tail(lr)));
+        } else {
+          return al_tail(lr);
+        }
+      }();
+      const auto mod_data = xa_air_mod_data(hmod);
+      const auto data_map = xa_air_build_data_map_loop(mod_data, AlMap{});
+      const auto lmod = xa_air_opt_compile_hmod(nullptr, hmod);
+      const auto lfuncs = xa_air_mod_funcs(lmod);
+      const auto fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs, fn_lbl_map0, int64_t{0});
+      const auto cmod0b = xa_air_preintern_data_loop(
+        mod_data,
+        xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0)
+      );
+      return al_list(fn_lbl_map, cmod0b, data_map, lmod);
+    }
+  }();
+  const auto fn_lbl_map = al_nth(int64_t{0}, res_pr);
+  const auto cmod0b = al_nth(int64_t{1}, res_pr);
+  const auto data_map = al_nth(int64_t{2}, res_pr);
+  const auto lmod = al_nth(int64_t{3}, res_pr);
+  [[maybe_unused]] const auto _verify = al_if(al_truthy(verify_p), [&]() { return xa_air_m4b_verify_user(lmod); }, [&]() { return true; });
+  const auto bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod, cmod0b);
+  const auto uses_jit_p = xa_air_m4b_mod_uses_jit_p(lmod, bclo_refs0);
+  return al_list(top_fn, fn_lbl_map, cmod0b, data_map, lmod, uses_jit_p, bclo_refs0);
+}
+
+/// Abort before emission if user AIR violates the module verifier's unprivileged rules.
+[[nodiscard]] AlVal xa_air_m4b_verify_user(auto lmod) {
+  return xa_air_m4b_require_verified(xa_air_verify_mod_opts(lmod, nullptr));
+}
+
+/// Convert a verifier failure into a compiler diagnostic before any user code emission.
+[[nodiscard]] AlVal xa_air_m4b_require_verified(auto res) {
+  if (al_truthy(al_head(res))) {
+    return true;
+  } else {
+    throw std::runtime_error(al_str(xa_air_drv_join_errs(al_nth(int64_t{1}, res), "")));
+  }
+}
+
+/// Collect exact x86-64 initializer runtime roots required by AIR functions `lfuncs` and module data `mod-data`.
+// local
+[[nodiscard]] AlVal xa_air_m4b_mod_init_roots(auto lfuncs, auto mod_data) {
+  return xa_air_rt_scan_mod_data_roots(
+    mod_data,
+    true,
+    al_if(al_truthy(xa_air_rt_scan_fns_immf_p(lfuncs)), [&]() { return al_list("rt_b_f64"); }, [&]() { return nullptr; })
+  );
+}
+
+/// Build M4b runtime `.data` shaken directly by all labels referenced by `sst` and `udata` using a pre-built `bclo-tbl`.
+// local
+[[nodiscard]] AlVal xa_air_m4b_rt_data_for_live_tbl(auto bclo_refs, auto jit_syms, auto uses_jit_p, auto sst, auto udata, auto bclo_tbl) {
+  const auto live = [&]() -> AlVal {
+    if (al_truthy(uses_jit_p)) {
+      return nullptr;
+    } else {
+      return xa_air_m4b_collect_udata_lbls(
+        udata,
+        xa_air_m4b_collect_codeacc_lbls(al_nth(int64_t{2}, sst), AlMap{})
+      );
+    }
+  }();
+  return xa_air_m4b_rt_data_shaken_tbl(bclo_refs, jit_syms, live, bclo_tbl);
+}
+
+/// Build M4b runtime `.data` shaken directly by all labels referenced by `sst` and `udata` (full layout for JIT hosts).
+// local
+[[nodiscard]] AlVal xa_air_m4b_rt_data_for_live(auto bclo_refs, auto jit_syms, auto uses_jit_p, auto sst, auto udata) {
+  return xa_air_m4b_rt_data_for_live_tbl(bclo_refs, jit_syms, uses_jit_p, sst, udata, nullptr);
+}
+
+/// M4b Stage 2 (`jit-note-p` reserves the AIR JIT ELF note) reusing a hoisted `bclo-tbl`.
+// local
+[[nodiscard]] AlVal xa_air_m4b_stage2_rt_opts_tbl(auto lmod, auto cmod0b, auto uses_jit_p, auto bclo_refs0, auto jit_note_p, auto bclo_tbl) {
+  const auto lfuncs = al_if((al_truthy(uses_jit_p) || al_is_null(lmod)), [&]() { return nullptr; }, [&]() { return xa_air_mod_funcs(lmod); });
+  const auto u_refs = al_if(al_is_null(lfuncs), [&]() { return nullptr; }, [&]() { return xa_air_rt_shake_scan_mod_fns(lfuncs, nullptr); });
+  const auto q_roots = al_if((al_truthy(uses_jit_p) || al_is_null(lmod)), [&]() { return nullptr; }, [&]() { return xa_air_m4b_mod_init_roots(lfuncs, xa_air_mod_data(lmod)); });
+  return xa_air_m4b_stage2_rt_prep_tbl(
+    u_refs,
+    cmod0b,
+    uses_jit_p,
+    bclo_refs0,
+    q_roots,
+    jit_note_p,
+    nullptr,
+    true,
+    bclo_tbl
+  );
+}
+
+/// M4b Stage 2 (`jit-note-p` reserves the AIR JIT ELF note): select full or shaken AIR runtime, emit trampolines +
+/// compat/stubs, compile RT functions, and collect `rt_jit_symtab`.
+[[nodiscard]] AlVal xa_air_m4b_stage2_rt_opts(auto lmod, auto cmod0b, auto uses_jit_p, auto bclo_refs0, auto jit_note_p) {
+  return xa_air_m4b_stage2_rt_opts_tbl(lmod, cmod0b, uses_jit_p, bclo_refs0, jit_note_p, nullptr);
+}
+
+/// True iff an M4b x86-64 binary is a JIT-capable compiler host (it links the JIT runtime and exports `xa-jit-compile`),
+/// so it carries the `M4B_X64_JIT_V01` ELF note that `alien --jit-aln` requires.
+/// Get the named export's membership without rebuilding the full ordered exports list.
+[[nodiscard]] AlVal xa_air_m4b_jit_note_p(auto uses_jit_p, auto cmod) {
+  return al_and(
+    uses_jit_p,
+    [&]() -> AlVal {
+      return al_and(
+        xa_sb_has_p("xa-jit-compile", xa_cmod_xcmfuns(cmod)),
+        [&]() -> AlVal {
+          return al_and(
+            xa_str_in_list_p("xa-jit-compile", xa_cmod_xcmfunord(cmod)),
+            [&]() -> AlVal {
+              return [&]() -> AlVal {
+                const auto exports = xa_cmod_xcmexports(cmod);
+                if (al_is_null(exports)) {
+                  return al_is_null(xa_sb_get_val("xa-jit-compile", xa_cmod_xcmlocals(cmod)));
+                } else {
+                  return xa_str_in_list_p("xa-jit-compile", exports);
+                }
+              }();
+            }
+          );
+        }
+      );
+    }
+  );
+}
+
+/// M4b Stage 3: compile user AIR-L functions in parallel and append `xa_init_program`.
+[[nodiscard]] AlVal xa_air_m4b_stage3_compile(auto lfuncs, auto fn_lbl_map, auto data_map, auto cmod0d, auto top_fn, auto sst2) {
+  const auto f_sp = xa_air_split_top_fn(lfuncs, top_fn, xa_cmod_xcmfuns(cmod0d), nullptr, nullptr);
+  const auto fpr = xa_air_par_compile_fns(
+    al_head(f_sp),
+    nullptr,
+    fn_lbl_map,
+    data_map,
+    cmod0d,
+    nullptr,
+    sst2
+  );
+  const auto cmod1 = xa_cmod_upd(al_head(fpr), al_sym(":code"), nullptr);
+  const auto sst3 = al_tail(fpr);
+  const auto tpr = xa_air_compile_top_irs(al_tail(f_sp), fn_lbl_map, data_map, cmod1, nullptr, nullptr);
+  const auto ipr = xa_air_m4b_compile_init_program(al_head(tpr), top_fn, sst3);
+  const auto modf = al_head(ipr);
+  const auto sstf = xa_air_stream_irs(al_tail(tpr), al_tail(ipr));
+  return al_cons(modf, sstf);
+}
+
+/// Compile forms into a full-featured M4b x86-64 ELF64 binary backed completely by the AIR-compiled runtime, honoring
+/// `--profile` (per-function fids; the sequential path also disables inlining), `--check-contracts`, and `--trace`.
+/// It first tries the overlapped pipeline (`xa-air-m4b-overlap-elf`). If that raises anything, the canonical sequential
+/// pipeline runs instead, outside the trap, so every error (and which error wins) is exactly the canonical one.
+// effects: (!jit !io !try)
+[[nodiscard]] AlVal xa_compile_air_m4b_elf_full_prof(auto forms, auto caps_str, auto shk, auto prof, auto pure, auto o2, auto contracts, auto trace_fn) {
+  const auto hd = xa_air_prep_cmod_head(
+    forms,
+    caps_str,
+    shk,
+    prof,
+    pure,
+    o2,
+    contracts,
+    trace_fn,
+    true,
+    xa_air_cli_tc_mode(),
+    nullptr,
+    nullptr,
+    nullptr
+  );
+  return xa_air_m4b_elf_from_prep(al_at_c<0>(hd), al_at_c<1>(hd), o2, prof);
+}
+
+/// Verified builds materialize a whole user module and never retry with the unchecked fused pipeline.
+// effects: (!jit !io !try)
+[[nodiscard]] AlVal xa_air_m4b_elf_from_prep(auto mod1c, auto mres0, auto o2, auto prof) {
+  const auto mod = xa_xao_cmod_fp_contract(mod1c);
+  if (al_truthy(xa_cli_verify_ir_p())) {
+    return xa_air_m4b_verified_cmod_elf(xa_air_prep_cmod_canon_tail(mod, mres0, o2), prof);
+  } else {
+    const auto r = al_try([=]() -> AlVal {
+      return xa_air_m4b_overlap_elf(mod, mres0, o2, prof);
+    });
+    if (al_equal(al_at_c<0>(r), al_sym("ok"))) {
+      return al_at_c<1>(r);
+    } else {
+      return xa_compile_air_m4b_cmod_elf(xa_air_prep_cmod_canon_tail(mod, mres0, o2), prof);
+    }
+  }
+}
+
+/// Checked twin of `xa-compile-air-m4b-cmod-elf-chk`: the same `-O2` inline plan and inlining decisions, then one
+/// sequential finish that verifies the optimized user AIR and every function's backend IR before emission.
+// effects: (!jit !try)
+[[nodiscard]] AlVal xa_air_m4b_verified_cmod_elf(auto cmod, auto prof) {
+  const auto top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod), int64_t{0});
+  const auto no_inl = xa_air_m4b_no_inline_p(cmod, prof);
+  const auto inline_p = al_and(
+    xa_cmod_o2_p(cmod),
+    [&]() -> AlVal {
+      return ((!al_truthy(xa_cmod_sandbox_p(cmod))) && al_is_null(no_inl));
+    }
+  );
+  const auto plan = al_if(al_truthy(inline_p), [&]() { return xa_air_m4b_inline_plan(cmod); }, [&]() { return AlMap{}; });
+  if (al_len(plan) > int64_t{0}) {
+    const auto pk = xa_air_m4b_o2_inline_pick(cmod, plan, top_fn);
+    return xa_air_m4b_finish_hmod_ir(
+      al_nth(int64_t{0}, pk),
+      top_fn,
+      nullptr,
+      nullptr,
+      true,
+      xa_air_mk_mod(
+        "module",
+        al_nth(int64_t{2}, pk),
+        al_nth(int64_t{1}, pk),
+        al_list("target-independent")
+      ),
+      true
+    );
+  } else {
+    const auto lr = xa_air_l_lower_mod_cmod_opts(cmod, top_fn, al_list("module", true, nullptr));
+    const auto hmod = [&]() -> AlVal {
+      if (al_truthy(xa_air_err_p(lr))) {
+        throw std::runtime_error(al_str(al_tail(lr)));
+      } else {
+        return al_tail(lr);
+      }
+    }();
+    return xa_air_m4b_finish_hmod_ir(cmod, top_fn, prof, inline_p, no_inl, hmod, true);
+  }
+}
+
+/// Overlapped back half of `xa-compile-air-m4b-elf-full-prof`: the pure validating type check (the `-O2` declared-type
+/// precheck when it applies, else the final pass's generic checker) is deferred into the parallel codegen wave as one
+/// more task. Every path runs a pending check before returning, and deferring changes no module, so a returned ELF is
+/// byte-identical to the canonical one; on any raise the caller falls back to the canonical pipeline.
+// effects: (!jit !try)
+[[nodiscard]] AlVal xa_air_m4b_overlap_elf(auto mod1c, auto mres0, auto o2, auto prof) {
+  const auto chk0 = al_if((al_truthy(o2) && al_truthy(xa_o2_precheck_applies_p(mod1c))), [&]() { return al_list(al_sym("o2pre"), mod1c, mres0); }, [&]() { return nullptr; });
+  const auto tl = xa_air_prep_cmod_tail(mod1c, mres0, o2, (!al_list_empty(chk0)), al_list_empty(chk0));
+  const auto chk = al_if(al_list_empty(chk0), [&]() { return al_tail(tl); }, [&]() { return chk0; });
+  return xa_compile_air_m4b_cmod_elf_chk(al_head(tl), prof, chk);
+}
+
+/// Test whether a lowercased symbol name is one of the four JIT/sandbox builtins requiring the full runtime.
+[[nodiscard]] AlVal xa_air_m4b_jit_bi_name_p(auto nm) {
+  return (al_equal(nm, "xa-jit-call") ||
+    al_equal(nm, "xa-jit-sandbox") ||
+    al_equal(nm, "xa-jit-sandbox-stats") ||
+    al_equal(nm, "xa-jit-sandbox-isolated"));
+}
+
+/// Check whether any symbol inside an S-expression binder/pattern tree matches a JIT builtin name.
+[[nodiscard]] AlVal xa_air_m4b_sexp_has_jit_bi_p(auto stk) {
+  if (al_is_null(stk)) {
+    return nullptr;
+  } else {
+    const auto x = al_head(stk);
+    const auto rem = al_tail(stk);
+    if (al_is_sym(x)) {
+      if (al_truthy(xa_air_m4b_jit_bi_name_p(al_str(x)))) {
+        return true;
+      } else {
+        return xa_air_m4b_sexp_has_jit_bi_p(rem);
+      }
+    } else if (al_is_pair(x)) {
+      return xa_air_m4b_sexp_has_jit_bi_p(al_cons(al_head(x), al_cons(al_tail(x), rem)));
+    } else {
+      return xa_air_m4b_sexp_has_jit_bi_p(rem);
+    }
+  }
+}
+
+/// Push each element of a proper or dotted expression list onto the scan worklist `stk`.
+[[nodiscard]] AlVal xa_air_m4b_push_elems(auto xs, auto stk) {
+  if (al_is_pair(xs)) {
+    return xa_air_m4b_push_elems(al_tail(xs), al_cons(al_head(xs), stk));
+  } else {
+    return stk;
+  }
+}
+
+/// Check whether any binder LHS in a `let`/`let*`/`par-let` binding list shadows a JIT builtin name, pushing RHS expressions onto `stk`.
+[[nodiscard]] AlVal xa_air_m4b_scan_let_bnds(auto bnds, auto stk) {
+  if (al_is_null(al_is_pair(bnds))) {
+    return al_cons(nullptr, stk);
+  } else if (al_is_pair(al_head(bnds))) {
+    const auto b = al_head(bnds);
+    if (al_truthy(xa_air_m4b_sexp_has_jit_bi_p(al_list(al_head(b))))) {
+      return al_cons(true, nullptr);
+    } else {
+      return xa_air_m4b_scan_let_bnds(al_tail(bnds), xa_air_m4b_push_elems(al_tail(b), stk));
+    }
+  } else {
+    return xa_air_m4b_scan_let_bnds(al_tail(bnds), stk);
+  }
+}
+
+/// Check whether any `match` arm pattern shadows a JIT builtin name, pushing arm body expressions onto `stk`.
+[[nodiscard]] AlVal xa_air_m4b_scan_match_arms(auto arms, auto stk) {
+  if (al_is_null(al_is_pair(arms))) {
+    return al_cons(nullptr, stk);
+  } else if (al_is_pair(al_head(arms))) {
+    const auto arm = al_head(arms);
+    if (al_truthy(xa_air_m4b_sexp_has_jit_bi_p(al_list(al_head(arm))))) {
+      return al_cons(true, nullptr);
+    } else {
+      return xa_air_m4b_scan_match_arms(al_tail(arms), xa_air_m4b_push_elems(al_tail(arm), stk));
+    }
+  } else {
+    return xa_air_m4b_scan_match_arms(al_tail(arms), stk);
+  }
+}
+
+/// Push test and body expressions of every `cond` clause onto `stk` without treating clauses as call forms.
+[[nodiscard]] AlVal xa_air_m4b_push_cond_cls(auto cls, auto stk) {
+  if (al_is_null(al_is_pair(cls))) {
+    return stk;
+  } else if (al_is_pair(al_head(cls))) {
+    return xa_air_m4b_push_cond_cls(al_tail(cls), xa_air_m4b_push_elems(al_head(cls), stk));
+  } else {
+    return xa_air_m4b_push_cond_cls(al_tail(cls), stk);
+  }
+}
+
+/// Push body expressions of every `case` clause onto `stk`, skipping quoted datum key heads.
+[[nodiscard]] AlVal xa_air_m4b_push_case_cls(auto cls, auto stk) {
+  if (al_is_null(al_is_pair(cls))) {
+    return stk;
+  } else if (al_is_pair(al_head(cls))) {
+    return xa_air_m4b_push_case_cls(
+      al_tail(cls),
+      xa_air_m4b_push_elems(al_tail(al_head(cls)), stk)
+    );
+  } else {
+    return xa_air_m4b_push_case_cls(al_tail(cls), stk);
+  }
+}
+
+/// Scan an unquoted expression worklist for unshadowed `(xa-jit-call ...)` / `(xa-jit-sandbox* ...)` calls.
+[[nodiscard]] AlVal xa_air_m4b_expr_jit_scan(auto stk, auto found) {
+  if (al_is_null(stk)) {
+    return found;
+  } else {
+    const auto x = al_head(stk);
+    const auto rem = al_tail(stk);
+    if (!al_is_pair(x)) {
+      return xa_air_m4b_expr_jit_scan(rem, found);
+    } else {
+      const auto hd = al_head(x);
+      const auto tl = al_tail(x);
+      if (!al_is_sym(hd)) {
+        return xa_air_m4b_expr_jit_scan(al_cons(hd, xa_air_m4b_push_elems(tl, rem)), found);
+      } else if (al_eq(hd, al_sym("quote"))) {
+        return xa_air_m4b_expr_jit_scan(rem, found);
+      } else if ((al_eq(hd, al_sym("let")) || al_eq(hd, al_sym("let*")) || al_eq(hd, al_sym("par-let"))) &&
+        al_is_pair(tl)) {
+        const auto br = xa_air_m4b_scan_let_bnds(al_head(tl), xa_air_m4b_push_elems(al_tail(tl), rem));
+        if (al_truthy(al_head(br))) {
+          return nullptr;
+        } else {
+          return xa_air_m4b_expr_jit_scan(al_tail(br), found);
+        }
+      } else if ((al_eq(hd, al_sym("lambda")) || al_eq(hd, al_sym("mv-let")) || al_eq(hd, al_sym("bind"))) &&
+        al_is_pair(tl)) {
+        if (al_truthy(xa_air_m4b_sexp_has_jit_bi_p(al_list(al_head(tl))))) {
+          return nullptr;
+        } else {
+          return xa_air_m4b_expr_jit_scan(xa_air_m4b_push_elems(al_tail(tl), rem), found);
+        }
+      } else if (al_eq(hd, al_sym("match")) && al_is_pair(tl)) {
+        const auto mr = xa_air_m4b_scan_match_arms(al_tail(tl), al_cons(al_head(tl), rem));
+        if (al_truthy(al_head(mr))) {
+          return nullptr;
+        } else {
+          return xa_air_m4b_expr_jit_scan(al_tail(mr), found);
+        }
+      } else if (al_eq(hd, al_sym("cond"))) {
+        return xa_air_m4b_expr_jit_scan(xa_air_m4b_push_cond_cls(tl, rem), found);
+      } else if (al_eq(hd, al_sym("case")) && al_is_pair(tl)) {
+        return xa_air_m4b_expr_jit_scan(
+          xa_air_m4b_push_case_cls(al_tail(tl), al_cons(al_head(tl), rem)),
+          found
+        );
+      } else {
+        const auto hn = al_str(hd);
+        if (al_equal(hn, "__xa_vec_lit")) {
+          return xa_air_m4b_expr_jit_scan(rem, found);
+        } else if ((!(al_equal(hn, "xa-jit-call"))) && al_truthy(xa_air_m4b_jit_bi_name_p(hn))) {
+          return xa_air_m4b_expr_jit_scan(xa_air_m4b_push_elems(tl, rem), true);
+        } else {
+          return xa_air_m4b_expr_jit_scan(xa_air_m4b_push_elems(tl, rem), found);
+        }
+      }
+    }
+  }
+}
+
+/// Scan reachable module functions for any unshadowed call to a JIT builtin so full RT linking can overlap user codegen.
+[[nodiscard]] AlVal xa_air_m4b_defuns_jit_call_p(auto names, auto funs) {
+  if (al_is_null(names)) {
+    return nullptr;
+  } else {
+    const auto frec = al_tail(xa_sb_get(al_head(names), funs));
+    const auto pnames = xa_param_names_list(al_nth(int64_t{2}, frec), nullptr);
+    if ((!al_truthy(xa_air_m4b_sexp_has_jit_bi_p(pnames))) &&
+      al_truthy(xa_air_m4b_expr_jit_scan(al_nth(int64_t{3}, frec), nullptr))) {
+      return true;
+    } else {
+      return xa_air_m4b_defuns_jit_call_p(al_tail(names), funs);
+    }
+  }
+}
+
+/// Conservative zero-false-positive pre-JIT check on `cmod0`: true if a JIT host entrypoint is defined or an unshadowed JIT builtin call exists.
+[[nodiscard]] AlVal xa_air_m4b_pre_jit_p(auto cmod0) {
+  const auto funs0 = xa_cmod_xcmfuns(cmod0);
+  if ((!(al_is_null(xa_sb_get("xa-jit-compile", funs0)))) ||
+    (!(al_is_null(xa_sb_get("xa-jit-compile-sandbox", funs0)))) ||
+    (!(al_is_null(xa_sb_get("xa_jit_compile", funs0)))) ||
+    (!(al_is_null(xa_sb_get("xa_jit_compile_sandbox", funs0))))) {
+    return true;
+  } else if ((!(al_is_null(xa_sb_get("xa-jit-call", funs0)))) ||
+    (!(al_is_null(xa_sb_get("xa-jit-sandbox", funs0)))) ||
+    (!(al_is_null(xa_sb_get("xa-jit-sandbox-stats", funs0)))) ||
+    (!(al_is_null(xa_sb_get("xa-jit-sandbox-isolated", funs0))))) {
+    return nullptr;
+  } else if (al_truthy(xa_air_m4b_expr_jit_scan(xa_cmod_xcmtops(cmod0), nullptr))) {
+    return true;
+  } else {
+    return xa_air_m4b_defuns_jit_call_p(xa_cmod_xcmfunord(cmod0), funs0);
+  }
+}
+
+/// Check whether an AIR operand list contains an `imm-sym` referencing any JIT/sandbox runtime routine or closure.
+[[nodiscard]] AlVal xa_air_m4b_ops_jit_p(auto ops) {
+  if (al_is_null(ops)) {
+    return nullptr;
+  } else {
+    const auto o = al_head(ops);
+    if (al_is_pair(o) &&
+      al_eq(al_head(o), al_sym("imm-sym")) &&
+      al_truthy(xa_air_m4b_full_runtime_ref_p(al_str(al_nth(int64_t{1}, o))))) {
+      return true;
+    } else {
+      return xa_air_m4b_ops_jit_p(al_tail(ops));
+    }
+  }
+}
+
+/// Check whether any instruction in a block instruction vector references a JIT runtime symbol.
+[[nodiscard]] AlVal xa_air_m4b_insts_jit_p(auto insts, auto i, auto n) {
+  if (i >= n) {
+    return nullptr;
+  } else if (al_truthy(xa_air_m4b_ops_jit_p(xa_air_inst_args(al_at(insts, i))))) {
+    return true;
+  } else {
+    return xa_air_m4b_insts_jit_p(insts, al_fx_add(i, int64_t{1}), n);
+  }
+}
+
+/// Check whether any block of a lowered AIR function references a JIT runtime symbol.
+[[nodiscard]] AlVal xa_air_m4b_blks_jit_p(auto blks, auto i, auto n) {
+  if (i >= n) {
+    return nullptr;
+  } else {
+    const auto b = al_at(blks, i);
+    const auto ins = xa_air_blk_insts(b);
+    if (al_truthy(xa_air_m4b_insts_jit_p(ins, int64_t{0}, al_len(ins))) ||
+      al_truthy(xa_air_m4b_ops_jit_p(xa_air_term_args(xa_air_blk_term(b))))) {
+      return true;
+    } else {
+      return xa_air_m4b_blks_jit_p(blks, al_fx_add(i, int64_t{1}), n);
+    }
+  }
+}
+
+/// Exact JIT-requirement check over already-lowered AIR-H functions (exits on first JIT reference).
+[[nodiscard]] AlVal xa_air_m4b_hfuncs_jit_p(auto fns) {
+  if (al_is_null(fns)) {
+    return nullptr;
+  } else {
+    const auto fn = al_head(fns);
+    const auto blks = xa_air_fn_blocks(fn);
+    if (al_truthy(xa_air_rt_jit_fn_name_p(xa_air_fn_name(fn))) ||
+      al_truthy(xa_air_m4b_blks_jit_p(blks, int64_t{0}, al_len(blks)))) {
+      return true;
+    } else {
+      return xa_air_m4b_hfuncs_jit_p(al_tail(fns));
+    }
+  }
+}
+
+/// Parallel fused worker compiling a slice of already-lowered AIR-H functions (H-opt -> H2L -> L-opt -> BE -> stream).
+[[nodiscard]] AlVal xa_air_m4b_par_fused_hfunc_chunk(auto task) {
+  const auto base_id = al_nth(int64_t{0}, task);
+  const auto chunk_hfuncs = al_nth(int64_t{1}, task);
+  const auto cmodw = al_nth(int64_t{2}, task);
+  const auto data_kinds = al_nth(int64_t{3}, task);
+  const auto flm_in = al_nth(int64_t{4}, task);
+  const auto fn_lbl_map = al_if(((!al_is_null(flm_in)) && al_has(flm_in, al_sym("xa-fpx-preconditions"))), [&]() { return flm_in; }, [&]() { return xa_be_x64_fpx_label_map(flm_in); });
+  const auto data_map = al_nth(int64_t{5}, task);
+  const auto top_fn = al_nth(int64_t{6}, task);
+  const auto wopts = al_nth(int64_t{7}, task);
+  const auto init_jit_p = al_nth(int64_t{0}, wopts);
+  const auto prof = al_nth(int64_t{1}, wopts);
+  const auto wt2 = al_tail(al_tail(wopts));
+  const auto hoist_bclo = al_if(al_is_pair(wt2), [&]() { return al_head(wt2); }, [&]() { return nullptr; });
+  const auto hoist_tgt = al_if((al_is_pair(wt2) && al_is_pair(al_tail(wt2))), [&]() { return al_head(al_tail(wt2)); }, [&]() { return nullptr; });
+  const auto kd_ctx = al_if((al_is_pair(wt2) && al_is_pair(al_tail(wt2)) && al_is_pair(al_tail(al_tail(wt2)))), [&]() { return al_head(al_tail(al_tail(wt2))); }, [&]() { return nullptr; });
+  const auto m0 = xa_cmod_upd(
+    cmodw,
+    al_sym(":code"),
+    nullptr,
+    al_sym(":cold"),
+    nullptr,
+    al_sym(":id"),
+    base_id,
+    al_sym(":lams"),
+    nullptr,
+    al_sym(":symord"),
+    nullptr,
+    al_sym(":strord"),
+    nullptr,
+    al_sym(":bigord"),
+    nullptr,
+    al_sym(":quos"),
+    nullptr,
+    al_sym(":data"),
+    nullptr,
+    al_sym(":dbg"),
+    xa_dws_dbg_worker(xa_cmod_xcmdbg(cmodw), base_id)
+  );
+  const auto bclo_tbl = [&]() -> AlVal {
+    if (al_truthy(init_jit_p)) {
+      return AlMap{};
+    } else if (!al_is_null(hoist_bclo)) {
+      return hoist_bclo;
+    } else {
+      return xa_air_rt_bclo_table();
+    }
+  }();
+  const auto target = al_if(al_is_null(hoist_tgt), [&]() { return xa_air_ra_target_x64(); }, [&]() { return hoist_tgt; });
+  const auto pctx = al_if(al_is_null(prof), [&]() { return nullptr; }, [&]() { return al_cons(xa_cmod_xcmfuns(m0), top_fn); });
+  const auto res = xa_air_m4b_par_fused_chunk_loop(
+    chunk_hfuncs,
+    data_kinds,
+    fn_lbl_map,
+    data_map,
+    bclo_tbl,
+    m0,
+    xa_stream_new(int64_t{0}, nullptr),
+    nullptr,
+    target,
+    init_jit_p,
+    AlMap{},
+    nullptr,
+    AlMap{},
+    nullptr,
+    pctx,
+    kd_ctx
+  );
+  const auto mf = al_nth(int64_t{0}, res);
+  const auto csst = al_nth(int64_t{1}, res);
+  const auto sdefs = al_nth(int64_t{2}, res);
+  const auto jit0 = al_nth(int64_t{3}, res);
+  const auto bseen0 = al_nth(int64_t{4}, res);
+  const auto bacc0 = al_nth(int64_t{5}, res);
+  const auto rt_refs = al_nth(int64_t{6}, res);
+  const auto mfd = xa_cmod_xcmdata(mf);
+  const auto mfq = xa_cmod_xcmquos(mf);
+  const auto b2 = al_if((al_truthy(jit0) || al_is_null(mfd)), [&]() { return al_cons(bseen0, bacc0); }, [&]() { return xa_air_rt_scan_sexp_bclos(mfd, bclo_tbl, bseen0, bacc0); });
+  const auto b3 = al_if((al_truthy(jit0) || al_is_null(mfq)), [&]() { return b2; }, [&]() { return xa_air_rt_scan_sexp_bclos(mfq, bclo_tbl, al_head(b2), al_tail(b2)); });
+  const auto bclos = al_if(al_truthy(jit0), [&]() { return nullptr; }, [&]() { return al_reverse(al_tail(b3)); });
+  const auto jit_f = al_or(jit0, [&]() -> AlVal { return xa_air_m4b_any_full_runtime_ref_p(bclos); });
+  const auto cpos0 = al_head(csst);
+  const auto cpad = xa_align16_pad(cpos0);
+  const auto cpos = al_fx_add(cpos0, cpad);
+  const auto cacc = xa_push_nops(cpad, al_nth(int64_t{2}, csst));
+  const auto packed = xa_par_pack_cacc(cacc, int64_t{0}, nullptr, nullptr);
+  const auto pchunk = al_list(
+    cpos,
+    al_nth(int64_t{0}, packed),
+    al_nth(int64_t{1}, packed),
+    al_nth(int64_t{2}, packed),
+    sdefs,
+    xa_cmod_xcmcold(mf),
+    xa_cmod_xcmsymord(mf),
+    xa_cmod_xcmstrord(mf),
+    xa_cmod_xcmbigord(mf),
+    mfq,
+    mfd,
+    xa_cmod_xcmdbg(mf)
+  );
+  return al_list(
+    pchunk,
+    jit_f,
+    bclos,
+    al_if(al_truthy(jit_f), [&]() { return nullptr; }, [&]() { return rt_refs; })
+  );
+}
+
+/// Single-worker full-JIT RT compiler running inside the unified `pmap-vec` wave: loads raw RT forms, pre-interns
+/// RT data, parses the template table, links all routines (with live fallback), packs bytes, and builds JIT sym candidates.
+[[nodiscard]] AlVal xa_comp_rt_par_full_worker(auto task) {
+  const auto base_id = al_nth(int64_t{0}, task);
+  const auto mod1b = al_nth(int64_t{1}, task);
+  const auto rt_fast = xa_comp_rt_full_fast();
+  const auto rt_data = al_nth(int64_t{0}, rt_fast);
+  const auto rt_rforms = al_nth(int64_t{1}, rt_fast);
+  const auto rt_fn_lbl_map = al_nth(int64_t{3}, rt_fast);
+  const auto m0a = xa_cmod_upd(
+    mod1b,
+    al_sym(":code"),
+    nullptr,
+    al_sym(":cold"),
+    nullptr,
+    al_sym(":id"),
+    base_id,
+    al_sym(":lams"),
+    nullptr,
+    al_sym(":symord"),
+    nullptr,
+    al_sym(":strord"),
+    nullptr,
+    al_sym(":bigord"),
+    nullptr,
+    al_sym(":quos"),
+    nullptr,
+    al_sym(":data"),
+    nullptr
+  );
+  const auto m0 = xa_air_preintern_data_loop(rt_data, m0a);
+  const auto tmpl = xa_comp_tmpl_index(xa_air_m4b_tmpl_texts());
+  const auto starts = xa_comp_rt_tmpl_starts(rt_rforms, tmpl, m0, nullptr);
+  const auto res = [&]() -> AlVal {
+    if (!al_is_null(starts)) {
+      return xa_comp_rt_tmpl_chunk_loop(
+        starts,
+        xa_cmod_xcmid(m0),
+        m0,
+        int64_t{0},
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        tmpl
+      );
+    } else {
+      const auto full_forms = xa_air_rt_full_merged_forms();
+      const auto sigs = xa_air_rt_scan_mod_sigs(full_forms, xa_air_rt_default_sigs());
+      const auto full_lbl_map = xa_air_rt_add_tramp_lbls(xa_air_rt_hdr_lbl_loop(full_forms, AlMap{}));
+      const auto rt_dm = xa_be_x64_build_data_map_loop(rt_data, AlMap{});
+      const auto target = xa_air_ra_target_x64();
+      return xa_air_par_rt_lower_compile_loop(
+        rt_rforms,
+        "x86-64",
+        sigs,
+        nullptr,
+        full_lbl_map,
+        rt_dm,
+        m0,
+        xa_stream_new(int64_t{0}, nullptr),
+        nullptr,
+        target,
+        nullptr,
+        tmpl
+      );
+    }
+  }();
+  const auto mf = al_nth(int64_t{0}, res);
+  const auto csst = al_nth(int64_t{1}, res);
+  const auto cpos0 = al_head(csst);
+  const auto cpad = xa_align16_pad(cpos0);
+  const auto cpos = al_fx_add(cpos0, cpad);
+  const auto cacc = xa_push_nops(cpad, al_nth(int64_t{2}, csst));
+  const auto packed = xa_par_pack_cacc(cacc, int64_t{0}, nullptr, nullptr);
+  return al_list(
+    cpos,
+    al_nth(int64_t{0}, packed),
+    al_nth(int64_t{1}, packed),
+    al_nth(int64_t{2}, packed),
+    al_nth(int64_t{2}, res),
+    xa_cmod_xcmcold(mf),
+    xa_cmod_xcmsymord(mf),
+    xa_cmod_xcmstrord(mf),
+    xa_cmod_xcmbigord(mf),
+    xa_cmod_xcmquos(mf),
+    xa_cmod_xcmdata(mf),
+    xa_air_rt_jit_syms_x64(rt_fn_lbl_map, xa_be_x64_fpx_user_table())
+  );
+}
+
+/// Unified single-wave worker dispatching user def chunks, user AIR-H chunks, the full RT worker, and a deferred
+/// frontend type check (`tychk`, see `xa-air-run-deferred-chk`) in one `pmap-vec`.
+[[nodiscard]] AlVal xa_air_m4b_unified_worker(auto task) {
+  const auto tag = al_head(task);
+  if (al_eq(tag, al_sym("tychk"))) {
+    return xa_air_run_deferred_chk(al_tail(task));
+  } else if (al_eq(tag, al_sym("rt-full"))) {
+    return xa_comp_rt_par_full_worker(al_tail(task));
+  } else if (al_eq(tag, al_sym("rt"))) {
+    return xa_comp_rt_par_tmpl_chunk(al_tail(task));
+  } else if (al_eq(tag, al_sym("hfn"))) {
+    return al_head(xa_air_m4b_par_fused_hfunc_chunk(al_tail(task)));
+  } else {
+    return al_head(xa_air_m4b_par_fused_chunk(al_tail(task)));
+  }
+}
+
+/// Pack LPT def chunks into a list of `xa-air-m4b-par-fused-chunk` tasks (tagged with `tag` when non-nil).
+[[nodiscard]] AlVal xa_air_m4b_mk_def_tasks(auto chunks, auto k, auto id0, auto cmodw, auto fn_sigs, auto fn_lbl_map0, auto top_fn, auto wopts, auto tag, auto acc) {
+  if (al_is_null(chunks)) {
+    return al_reverse(acc);
+  } else {
+    const auto raw = al_list(
+      k,
+      (id0 + ((k + int64_t{1}) * int64_t{10000000})),
+      ((k + int64_t{1}) * int64_t{1000000}),
+      al_head(chunks),
+      cmodw,
+      fn_sigs,
+      fn_lbl_map0,
+      top_fn,
+      wopts
+    );
+    const auto item = al_if(al_is_null(tag), [&]() { return raw; }, [&]() { return al_cons(tag, raw); });
+    return xa_air_m4b_mk_def_tasks(
+      al_tail(chunks),
+      al_fx_add(k, int64_t{1}),
+      id0,
+      cmodw,
+      fn_sigs,
+      fn_lbl_map0,
+      top_fn,
+      wopts,
+      tag,
+      al_cons(item, acc)
+    );
+  }
+}
+
+/// Pack LPT AIR-H function chunks into a list of `xa-air-m4b-par-fused-hfunc-chunk` tasks (tagged with `tag` when non-nil).
+[[nodiscard]] AlVal xa_air_m4b_mk_hfn_tasks(auto chunks, auto k, auto id0, auto cmodw, auto data_kinds, auto fn_lbl_map, auto data_map, auto top_fn, auto wopts, auto tag, auto acc) {
+  if (al_is_null(chunks)) {
+    return al_reverse(acc);
+  } else {
+    const auto raw = al_list(
+      (id0 + ((k + int64_t{1}) * int64_t{10000000})),
+      al_head(chunks),
+      cmodw,
+      data_kinds,
+      fn_lbl_map,
+      data_map,
+      top_fn,
+      wopts
+    );
+    const auto item = al_if(al_is_null(tag), [&]() { return raw; }, [&]() { return al_cons(tag, raw); });
+    return xa_air_m4b_mk_hfn_tasks(
+      al_tail(chunks),
+      al_fx_add(k, int64_t{1}),
+      id0,
+      cmodw,
+      data_kinds,
+      fn_lbl_map,
+      data_map,
+      top_fn,
+      wopts,
+      tag,
+      al_cons(item, acc)
+    );
+  }
+}
+
+/// `pmap-vec` worker for a non-JIT fused wave: `(tychk . chk)` runs a deferred type check, `(rtprep . task)` the runtime
+/// preparation (`xa-air-m4b-rt-prep`), and `(hfn . task)` and `(def . task)` return the complete fused AIR-H / def chunk
+/// results.
+[[nodiscard]] AlVal xa_air_m4b_chk_wave_worker(auto task) {
+  const auto tag = al_head(task);
+  if (al_eq(tag, al_sym("tychk"))) {
+    return xa_air_run_deferred_chk(al_tail(task));
+  } else if (al_eq(tag, al_sym("rtprep"))) {
+    return xa_air_m4b_rt_prep(al_tail(task));
+  } else if (al_eq(tag, al_sym("hfn"))) {
+    return xa_air_m4b_par_fused_hfunc_chunk(al_tail(task));
+  } else {
+    return xa_air_m4b_par_fused_chunk(al_tail(task));
+  }
+}
+
+/// Runtime work a shaken static M4b compile needs from no user runtime reference, run as one more task of the fused user
+/// wave (a worker that finished its chunks takes it while the slowest chunk finishes) instead of on the critical path
+/// after the wave: the trampoline stream at the static code offset, the parsed non-PAL portable data records with their
+/// builtin closures, the builtin closures of a module's data and quotes and of AIR data, the template index and the
+/// template reachability closure of the roots every static ELF keeps (nil without complete templates). Transferring
+/// them back costs the main thread far less than building them. `task` is (cmodp-or-nil ir-data-or-nil cli-main-p o2-p).
+/// Returns #(trampoline-sst data-items cmod-bclos data-bclos visited index cli-main-p compact-p).
+[[nodiscard]] AlVal xa_air_m4b_rt_prep(auto task) {
+  return xa_air_m4b_rt_prep_index(task, xa_comp_tmpl_index(xa_air_m4b_tmpl_texts()));
+}
+
+/// `xa-air-m4b-rt-prep` over a given template index (the template generator checks freshly built tables with it).
+[[nodiscard]] AlVal xa_air_m4b_rt_prep_index(auto task, auto index) {
+  const auto cmodp = al_nth(int64_t{0}, task);
+  const auto md = al_nth(int64_t{1}, task);
+  const auto cli_main_p = al_nth(int64_t{2}, task);
+  const auto bclo_tbl = xa_air_rt_bclo_table();
+  const auto pal = xa_air_rt_pal_data();
+  const auto compact_p = true;
+  const auto prep_alts = al_cons(al_cons("rt_sb_unlock_locks", "rt_sb_unlock_locks_nopar"), xa_air_rt_standalone_jit_alts());
+  const auto li = xa_air_m4b_tmpl_standalone_link_info_alts(index, prep_alts);
+  return std::vector<AlVal>{
+    xa_stream_add_ir(
+      xa_air_m4b_trampoline_ir_opts(cli_main_p),
+      int64_t{4194304},
+      xa_stream_new(xa_elf_code_off(), nullptr)
+    ),
+    xa_air_rt_static_data_items(
+      xa_air_rt_full_data_forms_pal(pal),
+      xa_air_m4b_static_pal_labels(pal),
+      bclo_tbl,
+      nullptr
+    ),
+    al_if(al_is_null(cmodp), [&]() { return nullptr; }, [&]() { return xa_air_rt_collect_bclo_refs(nullptr, cmodp); }),
+    al_if(al_is_null(md), [&]() { return nullptr; }, [&]() { return al_reverse(al_tail(xa_air_rt_scan_sexp_bclos(md, bclo_tbl, AlMap{}, nullptr))); }),
+    [&]() -> AlVal {
+      if (al_is_null(li)) {
+        return nullptr;
+      } else {
+        return xa_air_m4b_tmpl_reach(
+          xa_air_m4b_tmpl_err_roots(
+            al_head(li),
+            xa_rev_prepend(xa_air_rt_shake_core_roots(), xa_air_m4b_static_rt_roots())
+          ),
+          AlMap{},
+          al_nth(int64_t{2}, li),
+          al_head(al_tail(li)),
+          bclo_tbl,
+          index
+        );
+      }
+    }(),
+    index,
+    cli_main_p,
+    compact_p,
+  };
+}
+
+/// The PAL-only data labels a static x86-64 ELF drops unconditionally (keeping `rt_d_ffi_*` gated by `rt_ffi_trap_msg`).
+[[nodiscard]] AlVal xa_air_m4b_static_pal_labels(auto pal) {
+  if (al_truthy(xa_air_rt_static_target_p("x86-64"))) {
+    return xa_air_rt_pal_nonffi_label_set(pal, AlMap{});
+  } else {
+    return AlMap{};
+  }
+}
+
+/// Collect `v[i..k)` into a fresh vector, walking `k` down (used to drop the deferred-check slot from wave results).
+[[nodiscard]] AlVal xa_air_vec_from_loop(auto v, auto i, auto k, auto acc) {
+  if (k <= i) {
+    return xa_air_list_to_vec(acc);
+  } else {
+    return xa_air_vec_from_loop(
+      v,
+      i,
+      al_fx_sub(k, int64_t{1}),
+      al_cons(al_at(v, al_fx_sub(k, int64_t{1})), acc)
+    );
+  }
+}
+
+/// Scan a `cmod`'s data and quote lists for builtin-closure references using a pre-built `bclo-tbl`.
+// local
+[[nodiscard]] AlVal xa_air_m4b_cmod_bclos_tbl(auto cmod, auto bclo_tbl) {
+  const auto d = xa_cmod_xcmdata(cmod);
+  const auto q = xa_cmod_xcmquos(cmod);
+  if (al_is_null(d) && al_is_null(q)) {
+    return nullptr;
+  } else {
+    const auto r0 = al_if(al_is_null(d), [&]() { return al_cons(AlMap{}, nullptr); }, [&]() { return xa_air_rt_scan_sexp_bclos(d, bclo_tbl, AlMap{}, nullptr); });
+    const auto r1 = al_if(al_is_null(q), [&]() { return r0; }, [&]() { return xa_air_rt_scan_sexp_bclos(q, bclo_tbl, al_head(r0), al_tail(r0)); });
+    return al_reverse(al_tail(r1));
+  }
+}
+
+/// Results of a fused wave `tasks` (`hfn` or `def` chunk tasks) plus optional runtime preparation task `prep`
+/// and deferred type check `chk`. When `prep` is nil, no heavy runtime index or data graph crosses the worker
+/// transfer buffer (`rt_w2p_xfer_pack_opt`), and an unchecked wave dispatches `pmap-vec` directly without tagging.
+/// Returns (chunk-results . preparation).
+[[nodiscard]] AlVal xa_air_m4b_pmap_fused(auto tasks, auto tag, auto chk, auto prep) {
+  const auto n = al_len(tasks);
+  if (al_is_null(prep) && al_is_null(chk)) {
+    return al_cons(al_pmap(al_if(al_eq(tag, al_sym("hfn")), [&]() { return xa_air_m4b_par_fused_hfunc_chunk; }, [&]() { return xa_air_m4b_par_fused_chunk; }), tasks), nullptr);
+  } else if (al_is_null(prep)) {
+    const auto rv = al_pmap(xa_air_m4b_chk_wave_worker, xa_air_list_to_vec(
+      xa_air_m4b_tag_tasks_loop(
+        tasks,
+        tag,
+        al_fx_sub(n, int64_t{1}),
+        al_list(al_cons(al_sym("tychk"), chk))
+      )
+    ));
+    return al_cons(xa_air_vec_from_loop(rv, int64_t{0}, n, nullptr), nullptr);
+  } else {
+    const auto tail = al_cons(al_cons(al_sym("rtprep"), prep), al_if(al_is_null(chk), [&]() { return nullptr; }, [&]() { return al_list(al_cons(al_sym("tychk"), chk)); }));
+    const auto rv = al_pmap(xa_air_m4b_chk_wave_worker, xa_air_list_to_vec(xa_air_m4b_tag_tasks_loop(tasks, tag, al_fx_sub(n, int64_t{1}), tail)));
+    return al_cons(xa_air_vec_from_loop(rv, int64_t{0}, n, nullptr), al_at(rv, n));
+  }
+}
+
+/// Tag every task of `tasks[0..i]` with `tag`, preserving order.
+[[nodiscard]] AlVal xa_air_m4b_tag_tasks_loop(auto tasks, auto tag, auto i, auto acc) {
+  if (i < int64_t{0}) {
+    return acc;
+  } else {
+    return xa_air_m4b_tag_tasks_loop(
+      tasks,
+      tag,
+      al_fx_sub(i, int64_t{1}),
+      al_cons(al_cons(tag, al_at(tasks, i)), acc)
+    );
+  }
+}
+
+/// Execute User chunks, optional Top chunk, and the single full RT worker in ONE `pmap-vec` wave for full-JIT builds,
+/// hiding all RT loading, template indexing, and linking completely behind user codegen, then emit the deterministic ELF64.
+/// A pending deferred type check `chk` rides the same wave as its last task (see `xa-air-m4b-pmap-fused`).
+[[nodiscard]] AlVal xa_air_m4b_finish_unified_jit(auto cmodp, auto top_fn, auto user_tasks, auto top_task, auto k_user, auto id_base, auto chk) {
+  const auto has_top = (!al_is_null(top_task));
+  const auto rt_off = al_if(al_truthy(has_top), [&]() { return al_fx_add(k_user, int64_t{1}); }, [&]() { return k_user; });
+  const auto cmodw_rt = xa_air_strip_cmod_worker(cmodp, xa_cmod_xcmprof(cmodp));
+  const auto id_rt = (id_base + ((rt_off + int64_t{3}) * int64_t{10000000}));
+  const auto rt_task = al_cons(al_sym("rt-full"), al_list(id_rt, cmodw_rt));
+  const auto tail_tasks = al_if(al_truthy(has_top), [&]() { return al_list(top_task, rt_task); }, [&]() { return al_list(rt_task); });
+  const auto all_list = xa_append_fast(user_tasks, tail_tasks);
+  const auto res_vec = [&]() -> AlVal {
+    if (al_is_null(chk)) {
+      return al_pmap(xa_air_m4b_unified_worker, xa_air_list_to_vec(all_list));
+    } else {
+      const auto rv = al_pmap(xa_air_m4b_unified_worker, xa_air_list_to_vec(xa_append_fast(all_list, al_list(al_cons(al_sym("tychk"), chk)))));
+      return xa_air_vec_from_loop(rv, int64_t{0}, al_fx_sub(al_len(rv), int64_t{1}), nullptr);
+    }
+  }();
+  const auto jit_note_p = xa_air_m4b_jit_note_p(true, cmodp);
+  const auto sst0 = xa_stream_new(
+    al_if(al_truthy(jit_note_p), [&]() { return xa_elf_air_jit_code_off(); }, [&]() { return xa_elf_code_off(); }),
+    nullptr
+  );
+  const auto sst1a = xa_stream_add_ir(xa_air_m4b_trampoline_ir(), int64_t{4194304}, sst0);
+  const auto sst1 = xa_stream_add_ir(xa_air_m4b_jit_compat_ir(), int64_t{4194304}, sst1a);
+  const auto rpos0 = al_head(sst1);
+  const auto rpad0 = xa_align16_pad(rpos0);
+  const auto rpr = xa_par_merge_chunks_range(
+    res_vec,
+    rt_off,
+    al_fx_add(rt_off, int64_t{1}),
+    cmodp,
+    int64_t{4194304},
+    al_fx_add(rpos0, rpad0),
+    al_nth(int64_t{1}, sst1),
+    xa_push_nops(rpad0, al_nth(int64_t{2}, sst1)),
+    xa_cmod_xcmcold(cmodp),
+    xa_cmod_xcmsyms(cmodp),
+    xa_cmod_xcmsymord(cmodp),
+    xa_cmod_xcmstrs(cmodp),
+    xa_cmod_xcmstrord(cmodp),
+    xa_cmod_xcmbigs(cmodp),
+    xa_cmod_xcmbigord(cmodp),
+    xa_cmod_xcmquos(cmodp),
+    xa_cmod_xcmdata(cmodp),
+    true
+  );
+  const auto cmod0d = al_head(rpr);
+  const auto sst2 = al_tail(rpr);
+  const auto rt_jit_cands = al_nth(int64_t{11}, al_at(res_vec, rt_off));
+  const auto bclo_refs = al_map_keys(xa_air_rt_bclo_table());
+  const auto rt_data0 = xa_air_m4b_rt_data_opts(bclo_refs, nullptr);
+  const auto def_lbls = xa_air_m4b_collect_data_lbls(
+    rt_data0,
+    xa_lbl_put("xa_bss_base", true, al_nth(int64_t{1}, sst2))
+  );
+  const auto jit_syms = xa_air_rt_filter_defined_syms(rt_jit_cands, def_lbls, nullptr);
+  const auto upos0 = al_head(sst2);
+  const auto upad0 = xa_align16_pad(upos0);
+  const auto fpr = xa_par_merge_chunks_range(
+    res_vec,
+    int64_t{0},
+    k_user,
+    cmod0d,
+    int64_t{4194304},
+    al_fx_add(upos0, upad0),
+    al_nth(int64_t{1}, sst2),
+    xa_push_nops(upad0, al_nth(int64_t{2}, sst2)),
+    xa_cmod_xcmcold(cmod0d),
+    xa_cmod_xcmsyms(cmod0d),
+    xa_cmod_xcmsymord(cmod0d),
+    xa_cmod_xcmstrs(cmod0d),
+    xa_cmod_xcmstrord(cmod0d),
+    xa_cmod_xcmbigs(cmod0d),
+    xa_cmod_xcmbigord(cmod0d),
+    xa_cmod_xcmquos(cmod0d),
+    xa_cmod_xcmdata(cmod0d),
+    true
+  );
+  const auto top_cres = al_if(al_truthy(has_top), [&]() { return al_at(res_vec, k_user); }, [&]() { return nullptr; });
+  const auto cmod1a = xa_cmod_upd(al_head(fpr), al_sym(":code"), nullptr);
+  const auto cmod1b = al_if(al_is_null(top_cres), [&]() { return cmod1a; }, [&]() { return xa_air_merge_chunk_cmod(top_cres, cmod1a); });
+  const auto cmod1 = xa_cmod_upd(
+    cmod1b,
+    al_sym(":id"),
+    (id_base + ((rt_off + int64_t{5}) * int64_t{10000000}))
+  );
+  const auto sst3 = al_tail(fpr);
+  const auto iq = xa_air_m4b_compile_init_program_qs(cmod1, top_fn, sst3);
+  const auto ipr = al_head(iq);
+  const auto modf = al_head(ipr);
+  const auto sstf0 = al_tail(ipr);
+  const auto sstf = al_if(al_is_null(top_cres), [&]() { return sstf0; }, [&]() { return xa_air_append_chunk_code(top_cres, int64_t{4194304}, sstf0); });
+  const auto rtdata = xa_air_m4b_rt_data_opts(bclo_refs, jit_syms);
+  const auto udata = xa_air_m4b_user_data_qs(modf, al_tail(iq));
+  return xa_dwarf_finish_elf(
+    modf,
+    sstf,
+    rtdata,
+    udata,
+    al_if(al_truthy(jit_note_p), [&]() { return al_cat("M4B_X64_", "JIT_V01"); }, [&]() { return nullptr; })
+  );
+}
+
+/// Compile already-lowered AIR-H functions in a parallel fused pipeline (LPT chunks + single-wave RT overlap when JIT),
+/// running a pending deferred type check `chk` inside the codegen wave.
+[[nodiscard]] AlVal xa_air_m4b_finish_hmod_par(auto cmod0, auto top_fn, auto prof, auto hfuncs, auto mod_data, auto chk) {
+  const auto fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);
+  const auto wcr = xa_air_wproof_certify_fns_opt(hfuncs, xa_air_h2l_build_data_kinds(mod_data, AlMap{}));
+  const auto data_kinds = al_tail(wcr);
+  const auto kd_ctx = xa_air_opt_kd_collect_seeds(al_head(wcr), mod_data);
+  const auto ptw = al_if(al_is_null(prof), [&]() { return xa_air_pwf_ptw_par_prep(al_head(wcr), data_kinds, mod_data, fn_lbl_map0); }, [&]() { return al_list(al_head(wcr), nullptr, nullptr); });
+  const auto reg_fns = al_if(al_is_null(al_nth(int64_t{2}, ptw)), [&]() { return hfuncs; }, [&]() { return xa_append_fast(hfuncs, al_nth(int64_t{2}, ptw)); });
+  const auto fn_lbl_map1 = xa_air_reg_lifted_lams_loop(reg_fns, fn_lbl_map0, int64_t{0});
+  const auto cmod0b = xa_air_emit_lam_clos(reg_fns, fn_lbl_map1, top_fn, cmod0);
+  const auto fn_lbl_map = xa_be_x64_fpx_label_map(fn_lbl_map1);
+  const auto data_map = xa_air_build_data_map_loop(mod_data, AlMap{});
+  const auto cmodp = xa_air_preintern_data_loop(mod_data, cmod0b);
+  const auto f_sp = xa_air_split_top_fn(
+    al_nth(int64_t{0}, ptw),
+    top_fn,
+    xa_cmod_xcmfuns(cmodp),
+    nullptr,
+    nullptr
+  );
+  const auto l_sp = [&]() -> AlVal {
+    if (al_is_null(al_nth(int64_t{1}, ptw))) {
+      return al_cons(nullptr, nullptr);
+    } else {
+      return xa_air_split_top_fn(
+        al_nth(int64_t{1}, ptw),
+        top_fn,
+        xa_cmod_xcmfuns(cmodp),
+        nullptr,
+        nullptr
+      );
+    }
+  }();
+  const auto u_hfns = al_if(al_is_null(al_head(l_sp)), [&]() { return al_head(f_sp); }, [&]() { return xa_append_fast(al_head(f_sp), xa_air_pwf_ptw_tag(al_head(l_sp), nullptr)); });
+  const auto top_hfns = al_if(al_is_null(al_tail(l_sp)), [&]() { return al_tail(f_sp); }, [&]() { return xa_append_fast(al_tail(f_sp), xa_air_pwf_ptw_tag(al_tail(l_sp), nullptr)); });
+  const auto hjit = xa_air_m4b_hfuncs_jit_p(hfuncs);
+  const auto bclo_tbl = al_if(al_truthy(hjit), [&]() { return nullptr; }, [&]() { return xa_air_rt_bclo_table(); });
+  const auto cmod_bclos0 = al_if(al_truthy(hjit), [&]() { return nullptr; }, [&]() { return xa_air_m4b_cmod_bclos_tbl(cmodp, bclo_tbl); });
+  const auto pre_jit_p = al_or(hjit, [&]() -> AlVal { return xa_air_m4b_any_full_runtime_ref_p(cmod_bclos0); });
+  const auto cmodw = xa_air_m4b_worker_cmod(cmodp, prof);
+  const auto id0 = xa_cmod_xcmid(cmodp);
+  const auto n_u = xa_list_len(u_hfns);
+  const auto nchunks = xa_air_choose_nchunks(n_u, pre_jit_p);
+  const auto u_weighted = al_if(al_truthy(xa_sb_has_p(xa_air_wproof_tbl_key(), data_kinds)), [&]() { return xa_air_weight_hfns_loop(u_hfns, nullptr); }, [&]() { return xa_air_weight_hfns_orig_loop(u_hfns, xa_air_hfn_weight_map(hfuncs, AlMap{}), nullptr); });
+  const auto u_chunks = xa_air_lpt_partition(u_weighted, nchunks);
+  const auto k_user = xa_list_len(u_chunks);
+  const auto target = xa_air_ra_target_x64();
+  const auto wopts = al_list(pre_jit_p, prof, bclo_tbl, target, kd_ctx);
+  if (al_truthy(pre_jit_p)) {
+    const auto u_tasks = xa_air_m4b_mk_hfn_tasks(
+      u_chunks,
+      int64_t{0},
+      id0,
+      cmodw,
+      data_kinds,
+      fn_lbl_map,
+      data_map,
+      top_fn,
+      wopts,
+      al_sym("hfn"),
+      nullptr
+    );
+    const auto top_task = [&]() -> AlVal {
+      if (al_is_null(top_hfns)) {
+        return nullptr;
+      } else {
+        return al_cons(al_sym("hfn"), al_list(
+          (id0 + ((k_user + int64_t{1}) * int64_t{10000000})),
+          top_hfns,
+          cmodw,
+          data_kinds,
+          fn_lbl_map,
+          data_map,
+          top_fn,
+          wopts
+        ));
+      }
+    }();
+    return xa_air_m4b_finish_unified_jit(cmodp, top_fn, u_tasks, top_task, k_user, id0, chk);
+  } else {
+    const auto u_tasks = xa_air_m4b_mk_hfn_tasks(
+      u_chunks,
+      int64_t{0},
+      id0,
+      cmodw,
+      data_kinds,
+      fn_lbl_map,
+      data_map,
+      top_fn,
+      wopts,
+      nullptr,
+      nullptr
+    );
+    const auto has_top = (!al_is_null(top_hfns));
+    const auto all_tasks = xa_air_list_to_vec(
+      [&]() -> AlVal {
+        if (al_truthy(has_top)) {
+          return xa_append_fast(
+            u_tasks,
+            al_list(
+              al_list(
+                (id0 + ((k_user + int64_t{1}) * int64_t{10000000})),
+                top_hfns,
+                cmodw,
+                data_kinds,
+                fn_lbl_map,
+                data_map,
+                top_fn,
+                wopts
+              )
+            )
+          );
+        } else {
+          return u_tasks;
+        }
+      }()
+    );
+    const auto wave = xa_air_m4b_pmap_fused(all_tasks, al_sym("hfn"), chk, nullptr);
+    const auto raw_vec = al_head(wave);
+    const auto top_raw = al_if(al_truthy(has_top), [&]() { return al_at(raw_vec, k_user); }, [&]() { return nullptr; });
+    const auto unp0 = xa_air_m4b_unpack_fused_loop(
+      raw_vec,
+      int64_t{0},
+      k_user,
+      nullptr,
+      pre_jit_p,
+      AlMap{},
+      nullptr,
+      AlMap{},
+      nullptr,
+      int64_t{0}
+    );
+    const auto unp = [&]() -> AlVal {
+      if (al_is_null(top_raw)) {
+        return unp0;
+      } else {
+        const auto t_unp = xa_air_m4b_unpack_fused_loop(
+          std::vector<AlVal>{top_raw},
+          int64_t{0},
+          int64_t{1},
+          nullptr,
+          al_nth(int64_t{1}, unp0),
+          AlMap{},
+          nullptr,
+          AlMap{},
+          nullptr,
+          al_nth(int64_t{4}, unp0)
+        );
+        const auto tj = al_nth(int64_t{1}, t_unp);
+        const auto tb = al_if(al_truthy(tj), [&]() { return nullptr; }, [&]() { return xa_air_m4b_merge_bclos(al_nth(int64_t{2}, t_unp), al_nth(int64_t{2}, unp0)); });
+        const auto tr = al_if(al_truthy(tj), [&]() { return nullptr; }, [&]() { return xa_append_fast(al_nth(int64_t{3}, t_unp), al_nth(int64_t{3}, unp0)); });
+        return al_list(al_nth(int64_t{0}, unp0), tj, tb, tr, al_nth(int64_t{4}, t_unp));
+      }
+    }();
+    const auto user_res_vec = al_nth(int64_t{0}, unp);
+    const auto top_cres = al_if(al_is_null(top_raw), [&]() { return nullptr; }, [&]() { return al_nth(int64_t{0}, top_raw); });
+    const auto jit_chunks = al_nth(int64_t{1}, unp);
+    const auto chunk_bclos = al_nth(int64_t{2}, unp);
+    const auto u_refs = al_nth(int64_t{3}, unp);
+    const auto qs_roots = xa_air_m4b_qs_roots(al_nth(int64_t{4}, unp));
+    const auto md_bclos = al_if((al_truthy(jit_chunks) || al_is_null(mod_data)), [&]() { return nullptr; }, [&]() { return al_reverse(al_tail(xa_air_rt_scan_sexp_bclos(mod_data, bclo_tbl, AlMap{}, nullptr))); });
+    const auto cmod_bclos = al_if(al_truthy(jit_chunks), [&]() { return nullptr; }, [&]() { return cmod_bclos0; });
+    const auto bclo_refs0 = al_if(al_truthy(jit_chunks), [&]() { return nullptr; }, [&]() { return xa_air_m4b_merge_bclos(chunk_bclos, xa_air_m4b_merge_bclos(md_bclos, cmod_bclos)); });
+    const auto uses_jit_p = al_or(jit_chunks, [&]() -> AlVal { return xa_air_m4b_any_full_runtime_ref_p(bclo_refs0); });
+    const auto jit_note_p = xa_air_m4b_jit_note_p(uses_jit_p, cmodp);
+    const auto cmod_rt0 = xa_cmod_upd(cmodp, al_sym(":id"), (id0 + ((k_user + int64_t{3}) * int64_t{10000000})));
+    const auto s2 = xa_air_m4b_stage2_rt_prep_tbl(
+      u_refs,
+      cmod_rt0,
+      uses_jit_p,
+      bclo_refs0,
+      qs_roots,
+      jit_note_p,
+      nullptr,
+      true,
+      bclo_tbl
+    );
+    const auto cmod0d = al_nth(int64_t{0}, s2);
+    const auto sst2 = al_nth(int64_t{1}, s2);
+    const auto bclo_refs = al_nth(int64_t{2}, s2);
+    const auto jit_syms = al_nth(int64_t{3}, s2);
+    const auto pos0 = al_head(sst2);
+    const auto pad0 = xa_align16_pad(pos0);
+    const auto pos0a = al_fx_add(pos0, pad0);
+    const auto acc0a = xa_push_nops(pad0, al_nth(int64_t{2}, sst2));
+    const auto fpr = xa_par_merge_chunks_opts(
+      user_res_vec,
+      int64_t{0},
+      cmod0d,
+      int64_t{4194304},
+      pos0a,
+      al_nth(int64_t{1}, sst2),
+      acc0a,
+      xa_cmod_xcmcold(cmod0d),
+      xa_cmod_xcmsyms(cmod0d),
+      xa_cmod_xcmsymord(cmod0d),
+      xa_cmod_xcmstrs(cmod0d),
+      xa_cmod_xcmstrord(cmod0d),
+      xa_cmod_xcmbigs(cmod0d),
+      xa_cmod_xcmbigord(cmod0d),
+      xa_cmod_xcmquos(cmod0d),
+      xa_cmod_xcmdata(cmod0d),
+      true
+    );
+    const auto cmod1a = xa_cmod_upd(al_head(fpr), al_sym(":code"), nullptr);
+    const auto cmod1 = al_if(al_is_null(top_cres), [&]() { return cmod1a; }, [&]() { return xa_air_merge_chunk_cmod(top_cres, cmod1a); });
+    const auto sst3 = al_tail(fpr);
+    const auto iq = xa_air_m4b_compile_init_program_qs(cmod1, top_fn, sst3);
+    const auto ipr = al_head(iq);
+    const auto modf = al_head(ipr);
+    const auto sstf0 = al_tail(ipr);
+    const auto sstf = al_if(al_is_null(top_cres), [&]() { return sstf0; }, [&]() { return xa_air_append_chunk_code(top_cres, int64_t{4194304}, sstf0); });
+    const auto bclo_refs_f = al_if(al_truthy(uses_jit_p), [&]() { return bclo_refs; }, [&]() { return xa_air_m4b_merge_bclos(bclo_refs, xa_air_m4b_cmod_bclos_tbl(modf, bclo_tbl)); });
+    const auto udata = xa_air_m4b_user_data_qs(modf, al_tail(iq));
+    const auto rtdata = xa_air_m4b_rt_data_for_live_tbl(
+      bclo_refs_f,
+      jit_syms,
+      uses_jit_p,
+      sstf,
+      udata,
+      bclo_tbl
+    );
+    return xa_dwarf_finish_elf(
+      modf,
+      sstf,
+      rtdata,
+      udata,
+      al_if(al_truthy(jit_note_p), [&]() { return al_cat("M4B_X64_", "JIT_V01"); }, [&]() { return nullptr; })
+    );
+  }
+}
+
+/// The candidates of `cands` the private screen picked (plan count >= 1).
+// local
+[[nodiscard]] AlVal xa_air_m4b_inline_private_cands(auto names, auto cands, auto plan, auto acc) {
+  if (al_is_null(names)) {
+    return acc;
+  } else if (al_get(plan, al_head(names)) > int64_t{0}) {
+    return xa_air_m4b_inline_private_cands(
+      al_tail(names),
+      cands,
+      plan,
+      al_put(acc, al_head(names), al_get(cands, al_head(names)))
+    );
+  } else {
+    return xa_air_m4b_inline_private_cands(al_tail(names), cands, plan, acc);
+  }
+}
+
+/// The private names (plan entry >= 0) among `names`: only those may be dropped once nothing references them.
+// local
+[[nodiscard]] AlVal xa_air_m4b_inline_shakeable(auto names, auto plan, auto acc) {
+  if (al_is_null(names)) {
+    return acc;
+  } else if (al_get(plan, al_head(names)) >= int64_t{0}) {
+    return xa_air_m4b_inline_shakeable(al_tail(names), plan, al_put(acc, al_head(names), true));
+  } else {
+    return xa_air_m4b_inline_shakeable(al_tail(names), plan, acc);
+  }
+}
+
+/// True when a block of `bs` from `i` on is a loop header.
+// local
+[[nodiscard]] AlVal xa_air_m4b_blks_loop_p(auto bs, auto i, auto n) {
+  if (i >= n) {
+    return nullptr;
+  } else if (al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(al_vec_ref(bs, i)), "loop-header"))) {
+    return true;
+  } else {
+    return xa_air_m4b_blks_loop_p(bs, al_fx_add(i, int64_t{1}), n);
+  }
+}
+
+/// AIR-H instruction count of `fn`, the thin budget's size measure (blocks cost nothing there: the straight-line blocks
+/// an inlined site leaves behind are merged or fall through after legalization).
+// local
+[[nodiscard]] AlVal xa_air_m4b_fn_insts(auto fn) {
+  const auto bs = xa_air_fn_blocks(fn);
+  return xa_air_opt_h_inline_count_insts_blks(bs, int64_t{0}, al_len(bs), int64_t{0});
+}
+
+/// Summed AIR-H instruction count of `fns`.
+// local
+[[nodiscard]] AlVal xa_air_m4b_fns_insts(auto fns, auto acc) {
+  if (al_is_null(fns)) {
+    return acc;
+  } else {
+    return xa_air_m4b_fns_insts(al_tail(fns), al_fx_add(acc, xa_air_m4b_fn_insts(al_head(fns))));
+  }
+}
+
+/// One thin pass over `fns`: rewrite each function whose loop-carrying status equals `loops` with the thin callees `tc`,
+/// keeping a rewrite only while the summed instruction growth fits `room`. Returns `(fns room changed)`.
+// local
+[[nodiscard]] AlVal xa_air_m4b_thin_pass(auto fns, auto tc, auto thin, auto loops, auto room, auto changed, auto acc) {
+  if (al_is_null(fns)) {
+    return al_list(al_reverse(acc), room, changed);
+  } else {
+    const auto fn = al_head(fns);
+    const auto bs = xa_air_fn_blocks(fn);
+    const auto take = ((room > int64_t{0}) && al_eq(loops, xa_air_m4b_blks_loop_p(bs, int64_t{0}, al_len(bs))));
+    const auto nf = al_if(al_truthy(take), [&]() { return al_head(xa_air_m4b_inline_air_fns(al_list(fn), tc, thin, nullptr)); }, [&]() { return fn; });
+    const auto d = al_if(al_eq(nf, fn), [&]() { return int64_t{0}; }, [&]() { return al_fx_sub(xa_air_m4b_fn_insts(nf), xa_air_m4b_fn_insts(fn)); });
+    const auto ok = ((!(al_eq(nf, fn))) && (d <= room));
+    return xa_air_m4b_thin_pass(
+      al_tail(fns),
+      tc,
+      thin,
+      loops,
+      al_if(al_truthy(ok), [&]() { return al_fx_sub(room, d); }, [&]() { return room; }),
+      al_or(changed, [&]() -> AlVal { return ok; }),
+      al_cons(al_if(al_truthy(ok), [&]() { return nf; }, [&]() { return fn; }), acc)
+    );
+  }
+}
+
+/// Thin phase: inline the thin callees `tc` (thin set `thin`) outside cold blocks, loop-carrying functions first, while the
+/// summed AIR-H instruction growth stays within 6% of the module's instructions plus the runtime estimate (thin sites
+/// mostly fold away: each replaces a call, and with it the boxes of its `f64` arguments and result). Returns the
+/// rewritten functions, or nil when nothing changed.
+// local
+[[nodiscard]] AlVal xa_air_m4b_inline_thin_phase(auto fns, auto tc, auto thin, auto rt_est) {
+  if (al_len(tc) == int64_t{0}) {
+    return nullptr;
+  } else {
+    const auto room = al_fx_div(al_fx_mul(int64_t{6}, al_fx_add(xa_air_m4b_fns_insts(fns, int64_t{0}), rt_est)), int64_t{100});
+    const auto p1 = xa_air_m4b_thin_pass(fns, tc, thin, true, room, nullptr, nullptr);
+    const auto p2 = xa_air_m4b_thin_pass(
+      al_nth(int64_t{0}, p1),
+      tc,
+      thin,
+      nullptr,
+      al_nth(int64_t{1}, p1),
+      al_nth(int64_t{2}, p1),
+      nullptr
+    );
+    if (al_truthy(al_nth(int64_t{2}, p2))) {
+      return al_nth(int64_t{0}, p2);
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// Rewrite `fns` with the private candidates `pc` (at most 3 sites per caller), drop the names of `shk` left
+/// unreferenced and run the generic AIR-H inliner. Returns `(cmod . fns)`.
+// local
+[[nodiscard]] AlVal xa_air_m4b_inline_apply(auto cmod, auto fns, auto pc, auto shk, auto kinds) {
+  const auto rw = al_if((al_len(pc) == int64_t{0}), [&]() { return fns; }, [&]() { return xa_air_m4b_inline_air_fns(fns, pc, AlMap{}, nullptr); });
+  const auto shaken = xa_air_m4b_inline_shake_fns(
+    rw,
+    shk,
+    xa_air_m4b_inline_live_fns(rw, shk, AlMap{}),
+    AlMap{},
+    nullptr
+  );
+  return al_cons(xa_cmod_upd(
+    cmod,
+    al_sym(":funord"),
+    xa_air_m4b_inline_keep_ord(xa_cmod_xcmfunord(cmod), al_tail(shaken), nullptr)
+  ), xa_air_opt_h_inline_m4b_fns(al_head(shaken), kinds));
+}
+
+/// Inline the candidates of `ct` `(cands . thin)` into `fns`: the budgeted thin phase first, then the private picks at
+/// their remaining sites under the original 1% guard measured from the thin result, so thin inlining never costs the
+/// private picks their place; private names left unreferenced are dropped. Returns `(cmod . fns)`.
+// local
+[[nodiscard]] AlVal xa_air_m4b_inline_phases(auto cmod, auto fns, auto ct, auto plan, auto kinds) {
+  const auto cands = al_head(ct);
+  const auto thin = al_tail(ct);
+  const auto rt_est = (al_truthy(xa_air_m4b_hfuncs_jit_p(fns)) ? int64_t{18000} : int64_t{6000});
+  const auto fns_t = xa_air_m4b_inline_thin_phase(
+    fns,
+    xa_air_m4b_inline_sub_map(al_map_keys(cands), cands, thin, AlMap{}),
+    thin,
+    rt_est
+  );
+  const auto thin_ok = (!al_is_null(fns_t));
+  const auto fns1 = al_if(al_truthy(thin_ok), [&]() { return fns_t; }, [&]() { return fns; });
+  const auto pc = xa_air_m4b_inline_private_cands(al_map_keys(cands), cands, plan, AlMap{});
+  const auto tshk = al_if(al_truthy(thin_ok), [&]() { return xa_air_m4b_inline_shakeable(al_map_keys(thin), plan, AlMap{}); }, [&]() { return AlMap{}; });
+  const auto shk = xa_air_m4b_inline_shakeable(al_map_keys(pc), plan, tshk);
+  const auto base = xa_air_m4b_count_fns_insts(fns1, int64_t{0});
+  const auto r = al_if((al_len(pc) == int64_t{0}), [&]() { return nullptr; }, [&]() { return xa_air_m4b_inline_apply(cmod, fns1, pc, shk, kinds); });
+  const auto delta = al_if(al_is_null(r), [&]() { return int64_t{0}; }, [&]() { return al_fx_sub(xa_air_m4b_count_fns_insts(al_tail(r), int64_t{0}), base); });
+  if ((!al_is_null(r)) &&
+    ((delta <= int64_t{0}) || ((delta * int64_t{100}) <= al_fx_add(base, rt_est)))) {
+    return r;
+  } else if (al_truthy(thin_ok)) {
+    return xa_air_m4b_inline_apply(cmod, fns_t, AlMap{}, tshk, kinds);
+  } else {
+    return al_cons(cmod, xa_air_opt_h_inline_m4b_fns(fns, kinds));
+  }
+}
+
+/// Single-pass `-O2` inlining driver: lowers once, applies AIR-H private inlining + 1% AIR-H size guard, and compiles once
+/// (a pending deferred type check `chk` rides the parallel codegen wave, else runs before sequential codegen).
+[[nodiscard]] AlVal xa_air_m4b_o2_inline_single_pass(auto cmod, auto plan0, auto chk) {
+  const auto top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod), int64_t{0});
+  const auto pk = xa_air_m4b_o2_inline_pick(cmod, plan0, top_fn);
+  const auto final_cmod = al_nth(int64_t{0}, pk);
+  const auto final_fns = al_nth(int64_t{1}, pk);
+  const auto data = al_nth(int64_t{2}, pk);
+  if (xa_list_len(final_fns) >= int64_t{64}) {
+    return xa_air_m4b_finish_hmod_par(final_cmod, top_fn, nullptr, final_fns, data, chk);
+  } else {
+    [[maybe_unused]] const auto _c = xa_air_run_deferred_chk(chk);
+    return xa_air_m4b_finish_hmod(
+      final_cmod,
+      top_fn,
+      nullptr,
+      nullptr,
+      true,
+      xa_air_mk_mod("module", data, final_fns, al_list("target-independent"))
+    );
+  }
+}
+
+/// Lower once and apply the `-O2` inline plan, returning `(cmod fns data)`; shared by the stock and checked builds so
+/// both inline identically. The plan gains the raw worker of each dual-entry candidate (xa-air-m4b-inline-plan-duals).
+[[nodiscard]] AlVal xa_air_m4b_o2_inline_pick(auto cmod, auto plan0, auto top_fn) {
+  const auto sr = xa_air_l_scan_cmod(cmod, top_fn, nullptr);
+  const auto sigs = [&]() -> AlVal {
+    if (al_truthy(xa_air_err_p(sr))) {
+      throw std::runtime_error(al_str(al_tail(sr)));
+    } else {
+      return al_nth(int64_t{0}, al_tail(sr));
+    }
+  }();
+  const auto plan = xa_air_m4b_inline_plan_duals(al_map_keys(plan0), sigs, plan0);
+  const auto defs = al_nth(int64_t{1}, al_tail(sr));
+  const auto pure_clo = xa_air_l_cmod_pure_clo_p(cmod, true);
+  const auto hd = xa_air_m4b_lower_defs_par(defs, sigs, top_fn, pure_clo);
+  const auto fns = xa_air_l_tag_mod_locals(al_head(hd), cmod, top_fn, nullptr);
+  const auto data = al_tail(hd);
+  const auto kinds = xa_air_opt_h_inline_build_data_kinds(data, AlMap{});
+  const auto ct = xa_air_m4b_inline_final_cands(
+    xa_air_m4b_inline_air_candidates(
+      fns,
+      plan,
+      sigs,
+      kinds,
+      xa_air_l_build_fn_map(fns, AlMap{}),
+      AlMap{}
+    ),
+    plan
+  );
+  const auto picked = al_if((al_len(al_head(ct)) == int64_t{0}), [&]() { return al_cons(cmod, xa_air_opt_h_inline_m4b_fns(fns, kinds)); }, [&]() { return xa_air_m4b_inline_phases(cmod, fns, ct, plan, kinds); });
+  return al_list(al_head(picked), al_tail(picked), data);
+}
+
+/// Back end of `xa-compile-air-m4b-elf-full-prof` on an already prepared module `cmod0` (the warm compile daemon prepares
+/// it with a per-request `--no-typecheck`), returning the packed ELF64; `prof` enables per-function profiler fids.
+/// Uses single-pass AIR-H inlining + parallel fused codegen at `-O2` when private inline candidates exist.
+// effects: (!jit !try)
+[[nodiscard]] AlVal xa_compile_air_m4b_cmod_elf(auto cmod, auto prof) {
+  return xa_compile_air_m4b_cmod_elf_chk(cmod, prof, nullptr);
+}
+
+/// `xa-compile-air-m4b-cmod-elf` with a pending deferred frontend type check `chk` (or `nil`), which runs as a task of
+/// the parallel codegen wave, or before codegen on the sequential paths. A `--caps` build inlines like any other: the
+/// frontend has already checked the whole program against its grant, and every inlinee is capability-free
+/// (xa-air-m4b-inline-capfree-p); only the sandbox (whose step budget counts calls) keeps its calls.
+// effects: (!jit !try)
+[[nodiscard]] AlVal xa_compile_air_m4b_cmod_elf_chk(auto cmod, auto prof, auto chk) {
+  const auto enabled = al_and(
+    xa_cmod_o2_p(cmod),
+    [&]() -> AlVal {
+      return ((!al_truthy(xa_cmod_sandbox_p(cmod))) &&
+        (!(al_truthy(xa_air_m4b_no_inline_p(cmod, prof)))));
+    }
+  );
+  const auto plan = al_if(al_truthy(enabled), [&]() { return xa_air_m4b_inline_plan(cmod); }, [&]() { return AlMap{}; });
+  if (al_len(plan) > int64_t{0}) {
+    return xa_air_m4b_o2_inline_single_pass(cmod, plan, chk);
+  } else {
+    return xa_compile_air_m4b_cmod_elf_plan(cmod, prof, chk);
+  }
+}
+
+/// Emit the M4b pipeline using LPT-balanced parallel fused chunks and single-wave RT overlap when JIT is detected; a
+/// pending deferred type check `chk` rides the codegen wave, else runs before sequential codegen. Only the sandbox
+/// selects the sequential uninlined path; a `--caps` grant changes no code generation.
+// effects: (!jit !try)
+[[nodiscard]] AlVal xa_compile_air_m4b_cmod_elf_plan(auto cmod0, auto prof, auto chk) {
+  const auto top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), int64_t{0});
+  const auto n_f0 = al_fx_add(xa_list_len(xa_cmod_xcmfunord(cmod0)), xa_list_len(xa_cmod_xcmtops(cmod0)));
+  const auto sb = xa_cmod_sandbox_p(cmod0);
+  const auto no_inl = xa_air_m4b_no_inline_p(cmod0, prof);
+  const auto inline_p = al_and(
+    xa_cmod_o2_p(cmod0),
+    [&]() -> AlVal {
+      return (al_is_null(no_inl) && al_is_null(sb));
+    }
+  );
+  const auto wp_p = al_and(
+    al_is_null(sb),
+    [&]() -> AlVal {
+      return al_and(
+        (n_f0 >= int64_t{64}),
+        [&]() -> AlVal {
+          return al_or(
+            xa_air_wproof_module_proposals_p(cmod0),
+            [&]() -> AlVal {
+              return al_and(
+                xa_cmod_o2_p(cmod0),
+                [&]() -> AlVal {
+                  return al_and(
+                    al_is_null(prof),
+                    [&]() -> AlVal {
+                      return al_and(
+                        (n_f0 <= int64_t{2048}),
+                        [&]() -> AlVal {
+                          return xa_air_pwf_utbl_pvec_p(xa_cmod_utbl(cmod0));
+                        }
+                      );
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
+  const auto par_fused_p = (al_is_null(sb) && (n_f0 >= int64_t{64}) && al_is_null(wp_p));
+  if (al_truthy(par_fused_p)) {
+    const auto sr = xa_air_l_scan_cmod(cmod0, top_fn, nullptr);
+    const auto fn_lbl_map0 = xa_be_x64_fpx_label_map(xa_air_add_scan_def_lbls(sr, xa_air_build_fn_lbl_map(cmod0, top_fn)));
+    if (al_truthy(xa_air_err_p(sr))) {
+      throw std::runtime_error(al_str(al_tail(sr)));
+    } else {
+      const auto fn_sigs = al_nth(int64_t{0}, al_tail(sr));
+      const auto d_sp = xa_air_split_top_defs(al_nth(int64_t{1}, al_tail(sr)), top_fn, nullptr, nullptr);
+      const auto defs = al_head(d_sp);
+      const auto top_defs = al_tail(d_sp);
+      const auto pre_jit_p = xa_air_m4b_pre_jit_p(cmod0);
+      const auto cmodp = xa_par_preintern_loop(
+        xa_cmod_xcmtops(cmod0),
+        xa_par_preintern_defuns(xa_cmod_xcmfunord(cmod0), cmod0)
+      );
+      const auto cmodw = xa_air_m4b_worker_cmod(cmodp, prof);
+      const auto id0 = xa_cmod_xcmid(cmodp);
+      const auto bclo_tbl = al_if(al_truthy(pre_jit_p), [&]() { return nullptr; }, [&]() { return xa_air_rt_bclo_table(); });
+      const auto target = xa_air_ra_target_x64();
+      const auto wopts = al_list(
+        pre_jit_p,
+        prof,
+        inline_p,
+        xa_air_l_cmod_pure_clo_p(cmod0, true),
+        bclo_tbl,
+        target
+      );
+      const auto nchunks = xa_air_choose_nchunks(xa_list_len(defs), pre_jit_p);
+      const auto u_chunks = xa_air_lpt_partition(xa_air_weight_defs_loop(defs, nullptr), nchunks);
+      const auto k_user = xa_list_len(u_chunks);
+      if (al_truthy(pre_jit_p)) {
+        const auto u_tasks = xa_air_m4b_mk_def_tasks(
+          u_chunks,
+          int64_t{0},
+          id0,
+          cmodw,
+          fn_sigs,
+          fn_lbl_map0,
+          top_fn,
+          wopts,
+          al_sym("def"),
+          nullptr
+        );
+        const auto top_task = [&]() -> AlVal {
+          if (al_is_null(top_defs)) {
+            return nullptr;
+          } else {
+            return al_cons(al_sym("def"), al_list(
+              k_user,
+              (id0 + ((k_user + int64_t{1}) * int64_t{10000000})),
+              ((k_user + int64_t{1}) * int64_t{1000000}),
+              top_defs,
+              cmodw,
+              fn_sigs,
+              fn_lbl_map0,
+              top_fn,
+              wopts
+            ));
+          }
+        }();
+        return xa_air_m4b_finish_unified_jit(cmodp, top_fn, u_tasks, top_task, k_user, id0, chk);
+      } else {
+        const auto u_tasks = xa_air_m4b_mk_def_tasks(
+          u_chunks,
+          int64_t{0},
+          id0,
+          cmodw,
+          fn_sigs,
+          fn_lbl_map0,
+          top_fn,
+          wopts,
+          nullptr,
+          nullptr
+        );
+        const auto has_top = (!al_is_null(top_defs));
+        const auto all_tasks = xa_air_list_to_vec(
+          [&]() -> AlVal {
+            if (al_truthy(has_top)) {
+              return xa_append_fast(
+                u_tasks,
+                al_list(
+                  al_list(
+                    k_user,
+                    (id0 + ((k_user + int64_t{1}) * int64_t{10000000})),
+                    ((k_user + int64_t{1}) * int64_t{1000000}),
+                    top_defs,
+                    cmodw,
+                    fn_sigs,
+                    fn_lbl_map0,
+                    top_fn,
+                    wopts
+                  )
+                )
+              );
+            } else {
+              return u_tasks;
+            }
+          }()
+        );
+        const auto wave = xa_air_m4b_pmap_fused(all_tasks, al_sym("def"), chk, nullptr);
+        const auto raw_vec = al_head(wave);
+        const auto top_raw = al_if(al_truthy(has_top), [&]() { return al_at(raw_vec, k_user); }, [&]() { return nullptr; });
+        const auto unp0 = xa_air_m4b_unpack_fused_loop(
+          raw_vec,
+          int64_t{0},
+          k_user,
+          nullptr,
+          pre_jit_p,
+          AlMap{},
+          nullptr,
+          AlMap{},
+          nullptr,
+          int64_t{0}
+        );
+        const auto unp = [&]() -> AlVal {
+          if (al_is_null(top_raw)) {
+            return unp0;
+          } else {
+            const auto t_unp = xa_air_m4b_unpack_fused_loop(
+              std::vector<AlVal>{top_raw},
+              int64_t{0},
+              int64_t{1},
+              nullptr,
+              al_nth(int64_t{1}, unp0),
+              AlMap{},
+              nullptr,
+              AlMap{},
+              nullptr,
+              al_nth(int64_t{4}, unp0)
+            );
+            const auto tj = al_nth(int64_t{1}, t_unp);
+            const auto tb = al_if(al_truthy(tj), [&]() { return nullptr; }, [&]() { return xa_air_m4b_merge_bclos(al_nth(int64_t{2}, t_unp), al_nth(int64_t{2}, unp0)); });
+            const auto tr = al_if(al_truthy(tj), [&]() { return nullptr; }, [&]() { return xa_append_fast(al_nth(int64_t{3}, t_unp), al_nth(int64_t{3}, unp0)); });
+            return al_list(al_nth(int64_t{0}, unp0), tj, tb, tr, al_nth(int64_t{4}, t_unp));
+          }
+        }();
+        const auto user_res_vec = al_nth(int64_t{0}, unp);
+        const auto top_cres = al_if(al_is_null(top_raw), [&]() { return nullptr; }, [&]() { return al_nth(int64_t{0}, top_raw); });
+        const auto jit_chunks = al_nth(int64_t{1}, unp);
+        const auto chunk_bclos = al_nth(int64_t{2}, unp);
+        const auto u_refs = al_nth(int64_t{3}, unp);
+        const auto qs_roots = xa_air_m4b_qs_roots(al_nth(int64_t{4}, unp));
+        const auto cmod_bclos = al_if(al_truthy(jit_chunks), [&]() { return nullptr; }, [&]() { return xa_air_m4b_cmod_bclos_tbl(cmodp, bclo_tbl); });
+        const auto bclo_refs0 = al_if(al_truthy(jit_chunks), [&]() { return nullptr; }, [&]() { return xa_air_m4b_merge_bclos(chunk_bclos, cmod_bclos); });
+        const auto uses_jit_p = al_or(jit_chunks, [&]() -> AlVal { return xa_air_m4b_any_full_runtime_ref_p(bclo_refs0); });
+        const auto jit_note_p = xa_air_m4b_jit_note_p(uses_jit_p, cmodp);
+        const auto cmod_rt0 = xa_cmod_upd(cmodp, al_sym(":id"), (id0 + ((k_user + int64_t{3}) * int64_t{10000000})));
+        const auto s2 = xa_air_m4b_stage2_rt_prep_tbl(
+          u_refs,
+          cmod_rt0,
+          uses_jit_p,
+          bclo_refs0,
+          qs_roots,
+          jit_note_p,
+          nullptr,
+          true,
+          bclo_tbl
+        );
+        const auto cmod0d = al_nth(int64_t{0}, s2);
+        const auto sst2 = al_nth(int64_t{1}, s2);
+        const auto bclo_refs = al_nth(int64_t{2}, s2);
+        const auto jit_syms = al_nth(int64_t{3}, s2);
+        const auto pos0 = al_head(sst2);
+        const auto pad0 = xa_align16_pad(pos0);
+        const auto pos0a = al_fx_add(pos0, pad0);
+        const auto acc0a = xa_push_nops(pad0, al_nth(int64_t{2}, sst2));
+        const auto fpr = xa_par_merge_chunks_opts(
+          user_res_vec,
+          int64_t{0},
+          cmod0d,
+          int64_t{4194304},
+          pos0a,
+          al_nth(int64_t{1}, sst2),
+          acc0a,
+          xa_cmod_xcmcold(cmod0d),
+          xa_cmod_xcmsyms(cmod0d),
+          xa_cmod_xcmsymord(cmod0d),
+          xa_cmod_xcmstrs(cmod0d),
+          xa_cmod_xcmstrord(cmod0d),
+          xa_cmod_xcmbigs(cmod0d),
+          xa_cmod_xcmbigord(cmod0d),
+          xa_cmod_xcmquos(cmod0d),
+          xa_cmod_xcmdata(cmod0d),
+          true
+        );
+        const auto cmod1a = xa_cmod_upd(al_head(fpr), al_sym(":code"), nullptr);
+        const auto cmod1 = al_if(al_is_null(top_cres), [&]() { return cmod1a; }, [&]() { return xa_air_merge_chunk_cmod(top_cres, cmod1a); });
+        const auto sst3 = al_tail(fpr);
+        const auto iq = xa_air_m4b_compile_init_program_qs(cmod1, top_fn, sst3);
+        const auto ipr = al_head(iq);
+        const auto modf = al_head(ipr);
+        const auto sstf0 = al_tail(ipr);
+        const auto sstf = al_if(al_is_null(top_cres), [&]() { return sstf0; }, [&]() { return xa_air_append_chunk_code(top_cres, int64_t{4194304}, sstf0); });
+        const auto bclo_refs_f = al_if(al_truthy(uses_jit_p), [&]() { return bclo_refs; }, [&]() { return xa_air_m4b_merge_bclos(bclo_refs, xa_air_m4b_cmod_bclos_tbl(modf, bclo_tbl)); });
+        const auto udata = xa_air_m4b_user_data_qs(modf, al_tail(iq));
+        const auto rtdata = xa_air_m4b_rt_data_for_live_tbl(
+          bclo_refs_f,
+          jit_syms,
+          uses_jit_p,
+          sstf,
+          udata,
+          bclo_tbl
+        );
+        return xa_dwarf_finish_elf(
+          modf,
+          sstf,
+          rtdata,
+          udata,
+          al_if(al_truthy(jit_note_p), [&]() { return al_cat("M4B_X64_", "JIT_V01"); }, [&]() { return nullptr; })
+        );
+      }
+    }
+  } else if (al_truthy(wp_p)) {
+    return xa_air_m4b_wproof_route(cmod0, top_fn, prof, chk);
+  } else {
+    [[maybe_unused]] const auto _c = xa_air_run_deferred_chk(chk);
+    const auto lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, al_list("module", true, nullptr));
+    const auto hmod = [&]() -> AlVal {
+      if (al_truthy(xa_air_err_p(lr))) {
+        throw std::runtime_error(al_str(al_tail(lr)));
+      } else {
+        return al_tail(lr);
+      }
+    }();
+    return xa_air_m4b_finish_hmod(cmod0, top_fn, prof, inline_p, no_inl, hmod);
+  }
+}
+
+/// Optimize the shared AIR-H module, then generate its runtime, user code, and ELF data.
+[[nodiscard]] AlVal xa_air_m4b_finish_hmod(auto cmod0, auto top_fn, auto prof, auto inline_p, auto no_inl, auto hmod) {
+  return xa_air_m4b_finish_hmod_ir(cmod0, top_fn, prof, inline_p, no_inl, hmod, nullptr);
+}
+
+/// Verify the fully optimized module before emission and request post-RA checks for every user function.
+[[nodiscard]] AlVal xa_air_m4b_finish_hmod_ir(auto cmod0, auto top_fn, auto prof, auto inline_p, auto no_inl, auto hmod, auto verify_ir) {
+  const auto fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);
+  const auto hfuncs0 = xa_air_mod_funcs(hmod);
+  const auto mod_data = xa_air_mod_data(hmod);
+  const auto data_map = xa_air_build_data_map_loop(mod_data, AlMap{});
+  const auto hfuncs1 = [&]() -> AlVal {
+    if (al_truthy(inline_p)) {
+      return xa_air_opt_h_inline_m4b_fns(
+        hfuncs0,
+        xa_air_opt_h_inline_build_data_kinds(mod_data, AlMap{})
+      );
+    } else {
+      return hfuncs0;
+    }
+  }();
+  const auto hmod1 = al_if(al_truthy(inline_p), [&]() { return xa_air_mk_mod(xa_air_mod_name(hmod), mod_data, hfuncs1, xa_air_mod_attrs(hmod)); }, [&]() { return hmod; });
+  const auto lmod0 = xa_air_opt_compile_hmod_opts(
+    nullptr,
+    hmod1,
+    al_or(inline_p, [&]() -> AlVal { return no_inl; })
+  );
+  const auto lfuncs0 = xa_air_mod_funcs(lmod0);
+  const auto fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs0, fn_lbl_map0, int64_t{0});
+  const auto cmod0b = xa_air_preintern_data_loop(
+    mod_data,
+    xa_air_emit_lam_clos(lfuncs0, fn_lbl_map, top_fn, cmod0)
+  );
+  const auto lmod = [&]() -> AlVal {
+    if (al_is_null(prof)) {
+      return lmod0;
+    } else {
+      return xa_air_mk_mod(
+        xa_air_mod_name(lmod0),
+        xa_air_mod_data(lmod0),
+        xa_air_attach_prof_fids_loop(lfuncs0, xa_cmod_xcmfuns(cmod0b), top_fn, nullptr),
+        xa_air_mod_attrs(lmod0)
+      );
+    }
+  }();
+  [[maybe_unused]] const auto _verify = al_if(al_truthy(verify_ir), [&]() { return xa_air_m4b_verify_user(lmod); }, [&]() { return true; });
+  const auto bclo_tbl = xa_air_rt_bclo_table();
+  const auto bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod, cmod0b);
+  const auto uses_jit_p = xa_air_m4b_mod_uses_jit_p(lmod, bclo_refs0);
+  const auto jit_note_p = xa_air_m4b_jit_note_p(uses_jit_p, cmod0b);
+  const auto s2 = xa_air_m4b_stage2_rt_opts_tbl(
+    lmod,
+    cmod0b,
+    uses_jit_p,
+    bclo_refs0,
+    jit_note_p,
+    bclo_tbl
+  );
+  const auto cmod0d = al_nth(int64_t{0}, s2);
+  const auto sst2 = al_nth(int64_t{1}, s2);
+  const auto bclo_refs = al_nth(int64_t{2}, s2);
+  const auto jit_syms = al_nth(int64_t{3}, s2);
+  const auto ipr = [&]() -> AlVal {
+    if (al_truthy(verify_ir)) {
+      return xa_air_m4b_stage3_verified(
+        xa_air_mod_funcs(lmod),
+        fn_lbl_map,
+        data_map,
+        cmod0d,
+        top_fn,
+        sst2
+      );
+    } else {
+      return xa_air_m4b_stage3_compile(
+        xa_air_mod_funcs(lmod),
+        fn_lbl_map,
+        data_map,
+        cmod0d,
+        top_fn,
+        sst2
+      );
+    }
+  }();
+  const auto modf = al_head(ipr);
+  const auto sstf = al_tail(ipr);
+  const auto bclo_refs_f = al_if(al_truthy(uses_jit_p), [&]() { return bclo_refs; }, [&]() { return xa_air_m4b_merge_bclos(bclo_refs, xa_air_m4b_cmod_bclos_tbl(modf, bclo_tbl)); });
+  const auto udata = xa_build_user_data_pooled(modf);
+  const auto rtdata = xa_air_m4b_rt_data_for_live_tbl(
+    bclo_refs_f,
+    jit_syms,
+    uses_jit_p,
+    sstf,
+    udata,
+    bclo_tbl
+  );
+  return xa_dwarf_finish_elf(
+    modf,
+    sstf,
+    rtdata,
+    udata,
+    al_if(al_truthy(jit_note_p), [&]() { return al_cat("M4B_X64_", "JIT_V01"); }, [&]() { return nullptr; })
+  );
+}
+
+/// Emit checked functions and top-level initialization in the same order as the stock ELF path.
+/// Compile user AIR-L functions with the verified single-threaded IR pipeline, returning `(list modf sstf user-irs pre-init)`.
+// local
+[[nodiscard]] AlVal xa_air_m4b_stage3_verified_irs(auto funcs, auto fn_lbl_map, auto data_map, auto cmod, auto top_fn, auto sst) {
+  const auto split = xa_air_split_top_fn(funcs, top_fn, xa_cmod_xcmfuns(cmod), nullptr, nullptr);
+  const auto tgt = xa_air_ra_target_x64();
+  const auto user = xa_obj_x64_compile_fns_td_ir(
+    al_head(split),
+    fn_lbl_map,
+    data_map,
+    cmod,
+    tgt,
+    nullptr,
+    true,
+    nullptr
+  );
+  const auto top = xa_obj_x64_compile_fns_td_ir(
+    al_tail(split),
+    fn_lbl_map,
+    data_map,
+    al_head(user),
+    tgt,
+    nullptr,
+    true,
+    nullptr
+  );
+  const auto init = xa_air_m4b_compile_init_program(
+    al_head(top),
+    top_fn,
+    xa_air_stream_irs(al_tail(user), sst)
+  );
+  return al_list(
+    al_head(init),
+    xa_air_stream_irs(al_tail(top), al_tail(init)),
+    xa_append_fast(al_tail(user), al_tail(top)),
+    al_head(top)
+  );
+}
+
+// local
+[[nodiscard]] AlVal xa_air_m4b_stage3_verified(auto funcs, auto fn_lbl_map, auto data_map, auto cmod, auto top_fn, auto sst) {
+  const auto r = xa_air_m4b_stage3_verified_irs(funcs, fn_lbl_map, data_map, cmod, top_fn, sst);
+  return al_cons(al_nth(int64_t{0}, r), al_nth(int64_t{1}, r));
+}
+
+/// A distinct native ELF entry prevents older compilers from silently accepting a verified build request.
+// effects: (!jit !io !fs-ro !try)
+[[nodiscard]] AlVal xa_compile_air_elf_verified(auto forms, auto caps_str, auto shk, auto prof, auto pure, auto o2, auto contracts, auto trace_fn, auto a64, auto dbg) {
+  if (al_is_null(xa_cli_verify_ir_p())) {
+    throw std::runtime_error(al_str("Missing --verify-ir for the verified ELF entry"));
+  } else if (al_truthy(a64) && al_truthy(dbg)) {
+    return xa_compile_air_a64_elf_dbg(
+      forms,
+      caps_str,
+      shk,
+      prof,
+      pure,
+      o2,
+      contracts,
+      trace_fn,
+      dbg
+    );
+  } else if (al_truthy(a64)) {
+    return xa_be_a64_build_elf_from_air_opts(
+      forms,
+      caps_str,
+      shk,
+      prof,
+      pure,
+      o2,
+      contracts,
+      trace_fn
+    );
+  } else if (al_truthy(dbg)) {
+    return xa_compile_air_m4b_elf_dbg(
+      forms,
+      caps_str,
+      shk,
+      prof,
+      pure,
+      o2,
+      contracts,
+      trace_fn,
+      dbg
+    );
+  } else {
+    return xa_compile_air_m4b_elf_full_prof(
+      forms,
+      caps_str,
+      shk,
+      prof,
+      pure,
+      o2,
+      contracts,
+      trace_fn
+    );
+  }
+}
+
+/// Default-option M4b build (no profiling, contracts, or tracing).
+// effects: (!jit !io !try)
+[[nodiscard]] AlVal xa_compile_air_m4b_elf_full(auto forms, auto caps_str, auto shk, auto pure, auto o2) {
+  return xa_compile_air_m4b_elf_full_prof(
+    forms,
+    caps_str,
+    shk,
+    nullptr,
+    pure,
+    o2,
+    nullptr,
+    nullptr
+  );
+}
+
+/// Compile forms into a packed shaken M4b AIR-runtime ELF64 binary.
+// effects: (!jit !io !try)
+[[nodiscard]] AlVal xa_compile_air_m4b_elf_packed(auto forms) {
+  return xa_compile_air_m4b_elf_full(forms, "all", true, true, nullptr);
+}
+
+/// Compile forms at `-O2` into a packed shaken M4b AIR-runtime ELF64 binary (the `alien -O2` build).
+// effects: (!jit !io !try)
+[[nodiscard]] AlVal xa_compile_air_m4b_elf_o2(auto forms) {
+  return xa_compile_air_m4b_elf_full(forms, "all", true, true, true);
+}
+
+/// Compile forms into a packed shaken M4b AIR-runtime ELF64 binary with runtime `requires`/`ensures` checks enabled.
+// effects: (!jit !io !try)
+[[nodiscard]] AlVal xa_compile_air_m4b_elf_contracts(auto forms) {
+  return xa_compile_air_m4b_elf_full_prof(
+    forms,
+    "all",
+    true,
+    nullptr,
+    true,
+    nullptr,
+    true,
+    nullptr
+  );
+}
+
+/// `-O2` twin of `xa-compile-air-m4b-elf-contracts` (runtime contract checks on the `-O2` build).
+// effects: (!jit !io !try)
+[[nodiscard]] AlVal xa_compile_air_m4b_elf_contracts_o2(auto forms) {
+  return xa_compile_air_m4b_elf_full_prof(forms, "all", true, nullptr, true, true, true, nullptr);
+}
+
+/// Compile the trusted `tools/xa_eval_ext.aln` evaluator into a packed M4b ELF64 binary with the host actor stash ops
+/// (`__xa_recv_stash_take` / `__xa_recv_stash_put`) admitted; every other source keeps rejecting them.
+// effects: (!jit !io !try)
+[[nodiscard]] AlVal xa_compile_air_m4b_elf_eval(auto forms) {
+  const auto tc_mode = [&]() -> AlVal {
+    if (al_truthy(xa_cli_no_typecheck_p())) {
+      return true;
+    } else if (al_truthy(xa_cli_strict_types_p())) {
+      return al_sym("strict");
+    } else {
+      return nullptr;
+    }
+  }();
+  return xa_compile_air_m4b_cmod_elf(
+    xa_air_prep_cmod_core(
+      forms,
+      "all",
+      true,
+      nullptr,
+      true,
+      nullptr,
+      nullptr,
+      nullptr,
+      true,
+      tc_mode,
+      nullptr,
+      true,
+      nullptr
+    ),
+    nullptr
+  );
+}
+
+/// Compile forms into a hex-encoded M4b AIR-runtime ELF64 binary (string <= 32 MiB, or chunk list > 32 MiB).
+// effects: (!jit !io !try)
+[[nodiscard]] AlVal xa_compile_air_m4b_elf(auto forms) {
+  const auto packed = xa_compile_air_m4b_elf_packed(forms);
+  return xa_chunks_to_hex_safe(al_tail(packed));
+}
+
+/// Portable `--compile-daemon` prefix hook (looked up by name by `rt_cli_run_comp_daemon`): M4b builds need
+/// no prebuilt runtime prefix, so the cached per-daemon prefix is nil.
+[[nodiscard]] AlVal xa_daemon_prefix() {
+  return nullptr;
+}
+
+/// Portable `--compile-daemon` compile hook: build one packed, shaken M4b x86-64 ELF64 per request (the
+/// prefix is unused).
+// effects: (!jit !io !try)
+[[nodiscard]] AlVal xa_daemon_compile(auto forms, [[maybe_unused]] auto _pfx) {
+  return xa_compile_air_m4b_elf_packed(forms);
+}
+
+/// Resolve stub `(name . kind)` pairs against the final label table `tbl` into `(name kind start-va nil)`.
+// local
+[[nodiscard]] AlVal xa_m4b_img_stubs(auto pairs, auto tbl, auto acc) {
+  if (al_is_null(pairs)) {
+    return acc;
+  } else {
+    const auto nm = al_head(al_head(pairs));
+    const auto va = xa_lbl_get_val(nm, tbl);
+    return xa_m4b_img_stubs(
+      al_tail(pairs),
+      tbl,
+      al_if(al_is_int(va), [&]() { return al_cons(al_list(nm, al_sym("stub"), va, nullptr), acc); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Resolve linked runtime routine names in `[4194496, code-end-va)` against `tbl` and the whole-runtime `fpre` table.
+// local
+[[nodiscard]] AlVal xa_m4b_img_rts(auto rnames, auto fpre, auto tbl, auto code_end_va, auto seen, auto acc) {
+  if (al_is_null(rnames)) {
+    return acc;
+  } else {
+    const auto nm = al_head(rnames);
+    const auto va = xa_lbl_get_val(nm, tbl);
+    if (al_is_int(va) && (va >= int64_t{4194496}) && (va < code_end_va) && (!(al_has(seen, nm)))) {
+      return xa_m4b_img_rts(
+        al_tail(rnames),
+        fpre,
+        tbl,
+        code_end_va,
+        al_put(seen, nm, true),
+        al_cons(al_list(nm, al_sym("rt"), va, (!(al_is_null(xa_sb_get_val(nm, fpre))))), acc)
+      );
+    } else {
+      return xa_m4b_img_rts(al_tail(rnames), fpre, tbl, code_end_va, seen, acc);
+    }
+  }
+}
+
+/// Resolve user AIR-L functions against `fn-lbl-map` and `tbl` into `(lbl 'user start-va air-name)`.
+// local
+[[nodiscard]] AlVal xa_m4b_img_users(auto lfuncs, auto fn_lbl_map, auto tbl, auto seen, auto acc) {
+  if (al_is_null(lfuncs)) {
+    return acc;
+  } else {
+    const auto nm = xa_air_fn_name(al_head(lfuncs));
+    const auto ent = al_get(fn_lbl_map, nm);
+    const auto lbl = al_if(al_is_pair(ent), [&]() { return al_head(ent); }, [&]() { return nullptr; });
+    const auto va = al_if(al_is_str(lbl), [&]() { return xa_lbl_get_val(lbl, tbl); }, [&]() { return nullptr; });
+    if (al_is_int(va) && (!(al_has(seen, lbl)))) {
+      return xa_m4b_img_users(
+        al_tail(lfuncs),
+        fn_lbl_map,
+        tbl,
+        al_put(seen, lbl, true),
+        al_cons(al_list(lbl, al_sym("user"), va, nm), acc)
+      );
+    } else {
+      return xa_m4b_img_users(al_tail(lfuncs), fn_lbl_map, tbl, seen, acc);
+    }
+  }
+}
+
+/// Collect all top-level tiled items (stubs, runtime routines, user functions, `xa_init_program`) for `(rt-air-v1 ...)`.
+// local
+[[nodiscard]] AlVal xa_m4b_img_collect_items(auto tramp_ir, auto stub_ir, auto rt_kept_map, auto lfuncs, auto fn_lbl_map, auto fpre, auto tbl, auto code_end_va) {
+  const auto s0 = xa_m4b_ir_top_labels(tramp_ir, al_sym("stub"), AlMap{}, nullptr);
+  const auto s1 = xa_m4b_ir_top_labels(stub_ir, al_sym("stub"), al_head(s0), al_tail(s0));
+  const auto s2 = al_if(al_is_int(xa_lbl_get_val("xa_init_program", tbl)), [&]() { return al_cons(al_cons("xa_init_program", al_sym("stub")), al_tail(s1)); }, [&]() { return al_tail(s1); });
+  const auto seen1 = al_put(al_head(s1), "xa_init_program", true);
+  const auto a0 = xa_m4b_img_stubs(s2, tbl, nullptr);
+  const auto rnames = al_if(al_is_null(rt_kept_map), [&]() { return nullptr; }, [&]() { return al_map_keys(rt_kept_map); });
+  const auto a1 = xa_m4b_img_rts(rnames, fpre, tbl, code_end_va, seen1, a0);
+  return xa_m4b_img_users(lfuncs, fn_lbl_map, tbl, seen1, a1);
+}
+
+/// Compile `forms` to a verified production M4b x86-64 ELF at `elf-path` and write its matching `(rt-air-v1 ...)`
+/// AIR-H/AIR-L/MIR verification dump to `dump-path` for offline `alien-ir-verify --image` verification.
+// effects: (!fs-rw !jit !io !try)
+[[nodiscard]] AlVal xa_dump_air_m4b_image_to(auto forms, auto elf_path, auto dump_path, auto o2) {
+  const auto cmod0 = xa_xao_cmod_fp_contract(xa_air_prep_cmod_opts(forms, "all", true, nullptr, true, o2, nullptr, nullptr, true));
+  const auto top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), int64_t{0});
+  const auto fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);
+  const auto lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, al_list("module", true, nullptr));
+  const auto hmod = [&]() -> AlVal {
+    if (al_truthy(xa_air_err_p(lr))) {
+      throw std::runtime_error(al_str(al_tail(lr)));
+    } else {
+      return al_tail(lr);
+    }
+  }();
+  const auto mod_data = xa_air_mod_data(hmod);
+  const auto data_map = xa_air_build_data_map_loop(mod_data, AlMap{});
+  const auto lmod = xa_air_opt_compile_hmod(nullptr, hmod);
+  const auto lfuncs = xa_air_mod_funcs(lmod);
+  const auto fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs, fn_lbl_map0, int64_t{0});
+  const auto cmod0b = xa_air_preintern_data_loop(
+    mod_data,
+    xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0)
+  );
+  [[maybe_unused]] const auto _verify = xa_air_m4b_verify_user(lmod);
+  const auto bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod, cmod0b);
+  const auto bclo_tbl = xa_air_rt_bclo_table();
+  const auto index = xa_comp_tmpl_index(xa_air_m4b_tmpl_texts());
+  const auto u_refs = xa_air_rt_shake_scan_mod_fns(lfuncs, nullptr);
+  const auto q_roots = xa_air_m4b_mod_init_roots(lfuncs, mod_data);
+  const auto raw = xa_air_m4b_select_rt_raw_prep(
+    u_refs,
+    cmod0b,
+    nullptr,
+    bclo_refs0,
+    q_roots,
+    bclo_tbl,
+    index,
+    nullptr,
+    true
+  );
+  const auto cli_main_p = xa_air_m4b_main_export_p(cmod0b);
+  const auto tramp_ir = xa_air_m4b_trampoline_ir_mask(xa_air_m4b_tramp_mask_from_kept(cli_main_p, al_nth(int64_t{4}, raw), u_refs, bclo_refs0));
+  const auto stub_ir = xa_air_m4b_nonjit_stubs_ir(al_nth(int64_t{4}, raw));
+  const auto sst1a = xa_stream_add_ir(tramp_ir, int64_t{4194304}, xa_stream_new(xa_elf_code_off(), nullptr));
+  const auto sst1 = al_if(al_is_null(stub_ir), [&]() { return sst1a; }, [&]() { return xa_stream_add_ir(stub_ir, int64_t{4194304}, sst1a); });
+  const auto rpr = xa_air_par_lower_compile_rt(
+    al_nth(int64_t{1}, raw),
+    "x86-64",
+    al_nth(int64_t{2}, raw),
+    bclo_tbl,
+    al_nth(int64_t{0}, raw),
+    al_nth(int64_t{3}, raw),
+    nullptr,
+    cmod0b,
+    sst1,
+    index
+  );
+  const auto sst2a = al_nth(int64_t{1}, rpr);
+  const auto sst2 = al_list(
+    al_head(sst2a),
+    xa_m4b_apply_zero_stub_lbls(xa_air_rt_zero_stub_alts(), al_nth(int64_t{1}, sst2a)),
+    al_nth(int64_t{2}, sst2a)
+  );
+  const auto bclo_refs = [&]() -> AlVal {
+    if (al_is_pair(al_nth(int64_t{5}, raw))) {
+      return xa_air_m4b_merge_bclos(
+        bclo_refs0,
+        xa_air_rt_bclo_refs_from_lists(
+          al_nth(int64_t{2}, rpr),
+          al_head(al_nth(int64_t{5}, raw))
+        )
+      );
+    } else {
+      return xa_air_m4b_merge_bclos(
+        bclo_refs0,
+        xa_air_rt_bclo_refs_from_fn_lists(
+          al_nth(int64_t{2}, rpr),
+          al_nth(int64_t{0}, raw),
+          nullptr,
+          bclo_tbl
+        )
+      );
+    }
+  }();
+  const auto ipr3 = xa_air_m4b_stage3_verified_irs(
+    lfuncs,
+    fn_lbl_map,
+    data_map,
+    al_nth(int64_t{0}, rpr),
+    top_fn,
+    sst2
+  );
+  const auto modf = al_nth(int64_t{0}, ipr3);
+  const auto sstf = al_nth(int64_t{1}, ipr3);
+  const auto user_irs = al_nth(int64_t{2}, ipr3);
+  const auto pre_init = al_nth(int64_t{3}, ipr3);
+  const auto init_quos = al_reverse(xa_cmod_xcmquos(pre_init));
+  const auto init_args = al_list(
+    xa_cmod_xcmid(pre_init),
+    top_fn,
+    (!al_is_null(xa_cmod_xcmtops(pre_init))),
+    al_reverse(xa_cmod_xcmsymord(pre_init)),
+    al_reverse(xa_cmod_xcmbigord(pre_init)),
+    al_if(al_is_null(init_quos), [&]() { return nullptr; }, [&]() { return al_reverse(xa_cmod_xcmstrord(pre_init)); }),
+    init_quos
+  );
+  const auto jtbl_m = xa_m4b_jtbls_to_map(
+    xa_dump_air_mir_extract_jtbls(xa_cmod_xcmdata(modf), nullptr, nullptr, AlMap{}, nullptr),
+    AlMap{}
+  );
+  const auto bclo_refs_f = xa_air_m4b_merge_bclos(bclo_refs, xa_air_rt_collect_bclo_refs(nullptr, modf));
+  const auto udata = xa_build_user_data_pooled(modf);
+  const auto rtdata = xa_air_m4b_rt_data_for_live(bclo_refs_f, nullptr, nullptr, sstf, udata);
+  const auto bsssize = int64_t{0};
+  const auto parts = xa_stream_finish_elf_parts(sstf, rtdata, udata, bsssize, nullptr);
+  const auto elf_bytes = xa_chunks_to_bytes(al_tail(al_at_c<0>(parts)));
+  [[maybe_unused]] const auto _welf = xa_obj_write_file(elf_path, elf_bytes);
+  const auto tbl3 = al_at_c<1>(parts);
+  const auto fpre = xa_be_x64_fpx_user_table();
+  const auto raw_items = xa_m4b_img_collect_items(
+    tramp_ir,
+    stub_ir,
+    al_nth(int64_t{4}, raw),
+    lfuncs,
+    fn_lbl_map,
+    fpre,
+    tbl3,
+    al_fx_add(int64_t{4194304}, al_at_c<2>(parts))
+  );
+  const auto core_roots = xa_air_rt_compact_core_roots();
+  const auto err_roots = xa_air_m4b_tmpl_err_roots(core_roots, nullptr);
+  const auto ctx = std::vector<AlVal>{
+    al_sym("rt-air-ctx"),
+    elf_bytes,
+    tbl3,
+    al_at_c<2>(parts),
+    al_at_c<3>(parts),
+    al_at_c<4>(parts),
+    al_at_c<5>(parts),
+    bclo_refs_f,
+    nullptr,
+    rtdata,
+    udata,
+    bsssize,
+    raw_items,
+    core_roots,
+    err_roots,
+    nullptr,
+    al_nth(int64_t{2}, sstf),
+    user_irs,
+    init_args,
+  };
+  const auto smir = xa_m4b_fmt_user_mir_irs(
+    user_irs,
+    lfuncs,
+    fn_lbl_map,
+    jtbl_m,
+    xa_cmod_xcmdata(modf),
+    al_cons("(\n", nullptr)
+  );
+  const auto dump = xa_cat5(
+    xa_cat5(
+      "(",
+      xa_be_x64_mir_dump_root(),
+      (al_truthy(o2) ? " \"air-m4b-o2\"" : " \"air-m4b\""),
+      "\n",
+      xa_air_print_mod(hmod)
+    ),
+    "\n",
+    xa_air_print_mod(lmod),
+    "\n",
+    xa_cat3(smir, xa_be_x64_mir_dump_rt_air(ctx), ")\n")
+  );
+  (void)(al_write_file(dump_path, dump));
+  return "OK";
+}
+

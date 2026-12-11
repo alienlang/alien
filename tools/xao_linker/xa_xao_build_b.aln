@@ -1,0 +1,1487 @@
+;;; tools/xao_linker/xa_xao_build_b.aln -- Contiguous companion shard split from tools/xao_linker/xa_xao_build.aln.
+
+;; Single-shell combined fast-path preflight verifying cache-dir, key-file, cache entries, and out-dir ancestors in ONE /usr/bin/stat call.
+;; Returns (values status private-dir key-path secret stage-info) where status is 'ok, 'fallback, 'bad-cache, 'bad-key, or 'bad-out.
+(def xal-preflight-build (cache-dir out-elf) (!fs-ro !exec !try)
+  (if (or (null cache-dir) (fx= (len cache-dir) 0) (xal-has-bad-ctrl-p cache-dir)
+          (not (null (xal-path-symlink-hit cache-dir))))
+    (values 'bad-cache nil nil nil nil)
+    (let* ((env-buf (xal-read-proc-env))
+           (cdir-clean (xal-strip-trail-slashes cache-dir))
+           (cdir-lst (xal-lstat-or-err cdir-clean)))
+      (cond
+        ((null env-buf) (values 'fallback nil nil nil nil))
+        ((or (eq cdir-lst 'err) (and cdir-lst (fx= (fxand (nth 2 cdir-lst) 61440) 40960)))
+         (values 'bad-cache nil nil nil nil))
+        (t
+         (bind (raw-kf _exp-kf) (xal-default-key-from-env env-buf)
+           (let* ((raw-kd (if (and raw-kf (fx> (len raw-kf) 1) (fx= (at raw-kf 0) 47))
+                            (xal-strip-trail-slashes (xal-path-dirname raw-kf))
+                            nil))
+                  (raw-od (xal-path-dirname out-elf))
+                  (cdir-r (if (and cdir-lst (nth 3 cdir-lst)) (xal-realpath-missing cdir-clean) nil))
+                  (kd-lst (if raw-kd (xal-lstat-quiet raw-kd) nil))
+                  (kd-sym (and kd-lst (fx= (fxand (nth 2 kd-lst) 61440) 40960)))
+                  (kdir-r (if (and kd-lst (nth 3 kd-lst) (not kd-sym))
+                            (xal-realpath-missing raw-kd)
+                            nil))
+                  (kf-r (if kdir-r (xal-path-join kdir-r (xal-path-basename raw-kf)) nil))
+                  (kf-lst (if kf-r (xal-lstat-quiet kf-r) nil))
+                  (od-r (xal-realpath-missing raw-od))
+                  (od-st (if od-r (xal-stat-quiet od-r) nil)))
+             (cond
+               (kd-sym (values 'bad-key nil nil nil nil))
+               ((or (null cdir-r) (null kdir-r) (null kf-r)
+                    (null kf-lst) (not (fx= (fxand (nth 2 kf-lst) 61440) 32768))
+                    (null od-r) (null od-st) (not (nth 3 od-st)))
+                (values 'fallback nil nil nil nil))
+               (t
+                (bind (need-tmp need-old) (xal-cache-reap-needs cdir-r)
+                 (let* ((script
+                          (cat
+                            ;; C locale: byte-wise path/pattern handling (bash's multibyte matching dominated the run) and the
+                            ;; untranslated stat %F type names the checks compare against.
+                            "set -eu; umask 077; LC_ALL=C; export LC_ALL; "
+                            "rc=$1; cdir=$2; rkd=$3; kdir=$4; kf=$5; odir=$6; "
+                            (xal-bsd-host-script) (xal-chk-pfx-script)
+                            (xal-sh-me-script)
+                            (xal-pgsafe-defs-script)
+                            "chk_pfx \"$rc\" && { [ \"$rc\" = \"$cdir\" ] || chk_pfx \"$cdir\"; } || exit 11; "
+                            "[ ! -L \"$rc\" ] && [ -d \"$cdir\" ] && [ ! -L \"$cdir\" ] || exit 11; "
+                          "[ ! -L \"$rkd\" ] && [ -d \"$kdir\" ] && [ ! -L \"$kdir\" ] && [ -f \"$kf\" ] && [ ! -L \"$kf\" ] || exit 12; "
+                          "[ -d \"$odir\" ] && [ ! -L \"$odir\" ] || exit 10; "
+                          "set -- \"$cdir\" \"$kdir\" \"$kf\" \"$odir\"; "
+                          ;; Collect ancestors for cdir, kdir, odir into positional args
+                          "_n_c=0; _p=$cdir; while :; do set -- \"$@\" \"$_p\"; _n_c=$((_n_c+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; "
+                          "_n_k=0; _p=$kdir; while :; do set -- \"$@\" \"$_p\"; _n_k=$((_n_k+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; "
+                          "_n_o=0; _p=$odir; while :; do set -- \"$@\" \"$_p\"; _n_o=$((_n_o+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; "
+                          "_n_e=0; _over=0; "
+                          "for _e in \"$cdir\"/* \"$cdir\"/.[!.]* \"$cdir\"/..?*; do "
+                          ;; Only an unmatched glob (or a real entry with the literal pattern name) needs an existence probe.
+                          ;; A concurrently removed expanded entry makes the metadata batch fall back to the existing race path.
+                          "case \"${_e##*/}\" in '*'|'.[!.]*'|'..?*') [ -e \"$_e\" ] || [ -L \"$_e\" ] || continue;; esac; "
+                          "_n_e=$((_n_e+1)); if [ \"$_n_e\" -gt 200 ]; then _over=1; break; fi; "
+                          "set -- \"$@\" \"$_e\"; done; "
+                          "if [ \"$_over\" -eq 1 ]; then exit 10; fi; "
+                          "_st=$(/usr/bin/stat -c '%u %a %h %F' -- \"$@\" 2>/dev/null) || exit 10; "
+                          "_nl=$(printf '\\n_'); _nl=${_nl%_}; "
+                          ;; One pass over the stat lines (split on newlines with globbing off), checking each line against its own path in
+                          ;; $1: lines 1-4 are cdir/kdir/kf/odir, then the cdir/kdir/odir ancestors, then the cache entries. (Popping a
+                          ;; line queue with prefix/suffix pattern strips cost bash time quadratic in the number of cache entries.)
+                          "_k=0; _e1=$((4+_n_c)); _e2=$((_e1+_n_k)); _e3=$((_e2+_n_o)); _ou=; _oa=; "
+                          "chk_anc() { [ \"$_f\" = directory ] || exit $2; "
+                          "[ \"$_u\" = \"$me\" ] || [ \"$_u\" = 0 ] || exit $2; "
+                          "[ $((0$_a & 022)) -eq 0 ] || [ $((0$_a & 01000)) -ne 0 ] || pgsafe \"$1\" \"$_a\" || exit $2; }; "
+                          "set -f; IFS=$_nl; for _ln in $_st; do _k=$((_k+1)); [ $# -gt 0 ] || exit 10; "
+                          "_u=${_ln%% *}; _r=${_ln#* }; _a=${_r%% *}; _r=${_r#* }; _h=${_r%% *}; _f=${_r#* }; "
+                          ;; 1. Core 4 paths: cdir (rc=11), kdir and key file (rc=12), odir (rc=13)
+                          "if [ \"$_k\" -eq 1 ]; then [ \"$_f\" = directory ] && [ \"$_u\" = \"$me\" ] && { [ \"$_a\" = 700 ] || [ \"$_a\" = 2700 ]; } || exit 11; "
+                          "elif [ \"$_k\" -eq 2 ]; then [ \"$_f\" = directory ] && [ \"$_u\" = \"$me\" ] && [ $((0$_a & 022)) -eq 0 ] || exit 12; "
+                          "elif [ \"$_k\" -eq 3 ]; then [ \"$_u\" = \"$me\" ] && [ $((0$_a & 077)) -eq 0 ] && [ \"$_h\" = 1 ] && "
+                          "{ [ \"$_f\" = 'regular file' ] || [ \"$_f\" = 'regular empty file' ]; } || exit 12; "
+                          "elif [ \"$_k\" -eq 4 ]; then [ \"$_f\" = directory ] || exit 13; _ou=$_u; _oa=$_a; "
+                          ;; 2. cdir ancestors (rc=11), kdir ancestors (rc=12), odir ancestors (rc=13)
+                          "elif [ \"$_k\" -le \"$_e1\" ]; then chk_anc \"$1\" 11; "
+                          "elif [ \"$_k\" -le \"$_e2\" ]; then chk_anc \"$1\" 12; "
+                          "elif [ \"$_k\" -le \"$_e3\" ]; then chk_anc \"$1\" 13; "
+                          ;; 3. Cache entries (rc=11)
+                          "else [ \"$_u\" = \"$me\" ] && [ $((0$_a & 022)) -eq 0 ] && [ \"$_h\" = 1 ] && "
+                          "{ [ \"$_f\" = 'regular file' ] || [ \"$_f\" = 'regular empty file' ]; } || exit 11; fi; "
+                          "shift; done; unset IFS; set +f; "
+                          "[ \"$_k\" -eq $((_e3+_n_e)) ] && [ $# -eq 0 ] || exit 10; "
+                          ;; 4. Conditional reap only after all cache checks passed
+                          "directory=$cdir; "
+                          (if need-tmp (xal-reap-stale-tmps-script) "")
+                          (if need-old (xal-reap-old-format-script) "")
+                          ;; 5. Output staging decision: P if odir is user-owned non-group/world-writable, else S with mktemp -d
+                          "if [ \"$_ou\" = \"$me\" ] && [ $((0$_oa & 022)) -eq 0 ]; then "
+                          "printf 'P%s' \"$odir\"; "
+                          "else _sd=$(/usr/bin/mktemp -d -- \"$odir/.alien-xao.XXXXXXXX\") || exit 13; printf 'S%s' \"$_sd\"; fi"))
+                      (res (sys-exec (list "/bin/sh" "-c" script "_" cdir-clean cdir-r raw-kd kdir-r kf-r od-r) ""))
+                      (rc (car res))
+                      (out (cadr res)))
+                 (cond
+                   ((fx= rc 11) (values 'bad-cache nil nil nil nil))
+                   ((fx= rc 12) (values 'bad-key nil nil nil nil))
+                   ((fx= rc 13) (values 'bad-out nil nil nil nil))
+                   ((or (not (fx= rc 0)) (fx< (len out) 2)) (values 'fallback nil nil nil nil))
+                   (t
+                    (let* ((raw-sec (xal-read-input kf-r))
+                           (sec (if raw-sec (xal-trim-trail-lf raw-sec (len raw-sec)) nil))
+                           (tag (at out 0))
+                           (spath (sub out 1 (len out)))
+                           (sinfo (if (fx= tag 80) (vec 'priv spath "") (vec 'stage spath))))
+                      (if (or (null sec) (fx< (len sec) 32))
+                        (progn (xal-cleanup-stage-info sinfo) (values 'bad-key nil nil nil nil))
+                        (values 'ok cdir-r kf-r sec sinfo))))))))))))))))
+
+;; Diagnose a --cache-dir that exists but cannot be searched, or that sits below a directory that cannot be searched,
+;; returning a clear error string (nil when the directory is accessible or does not exist yet).
+(def xal-cache-dir-access-err ((cache-dir str)) (!fs-ro !try)
+  (let* ((c (xal-strip-trail-slashes cache-dir))
+         (st (xal-lstat-or-err c)))
+    (cond
+      ((eq st 'err)
+       (cat "Cannot access XAO cache directory (permission denied or not a directory): " cache-dir))
+      ((and st (nth 3 st) (eq (xal-lstat-or-err (xal-path-join c ".")) 'err))
+       (cat "Cannot access XAO cache directory (permission denied): " cache-dir))
+      (t nil))))
+
+;; Run the independent filesystem preflight while the coordinator hashes compiler bytes.
+(def- xal-preflight-worker ((parent pid) (cache-dir str) (out-elf str)) (!fs-ro !exec !actors !try)
+  (let ((res (xa-try (lambda ()
+                       (bind (status dir key secret stage) (xal-preflight-build cache-dir out-elf)
+                         (vec status dir key secret stage))))))
+    (send parent (vec 'xal-preflight (self) res))))
+
+;; Keep the compiler snapshot local; only the small preflight result crosses an actor boundary.
+;; Serial/one-worker builds and small compiler files keep the cheaper sequential path.
+(def- xal-preflight-and-key ((cache-dir str) (out-elf str) (target str) (tc-mode str) (bytes str) (workers i64)) (!fs-ro !exec !actors !try)
+  (if (and (not (fx= workers 1)) (fx>= (len bytes) 4194304))
+    (let* ((worker (spawn xal-preflight-worker (list (self) cache-dir out-elf)))
+           (comp-key (xal-compiler-cache-key-tc target tc-mode bytes))
+           (r (recv-match ((vec 'xal-preflight pid result) :when (equal pid worker) result))))
+      (if (eq (at r 0) 'ok)
+        (let ((p (at r 1)))
+          (values (at p 0) (at p 1) (at p 2) (at p 3) (at p 4) comp-key))
+        (error (at r 1))))
+    (bind (pstat pdir kp sec sinfo) (xal-preflight-build cache-dir out-elf)
+      (values pstat pdir kp sec sinfo nil))))
+
+;; Encode typechecking, verification, float contraction, `-O2`, `--acr`/`--acr-coop`, and AArch64 LSE into the cache key.
+(def xal-compiler-build-mode-ex ((tc-mode str) (verify-ir bool) (fpc str) (o2 bool) (acr-mode str) (a64-lse str)) -> str
+  (let* ((m0 (xal-compiler-build-mode tc-mode verify-ir fpc))
+         (m1 (if o2 (cat m0 "+O2") m0))
+         (m2 (cond
+               ((equal acr-mode "acr") (cat m1 "+acr"))
+               ((equal acr-mode "acr-coop") (cat m1 "+acr-coop"))
+               (t m1))))
+    (xal-compiler-build-mode-lse m2 a64-lse)))
+
+;; Detect the `+O2` optimization suffix in a compiler build mode.
+(def xal-o2-mode-p ((mode str)) -> bool
+  (fx>= (string-find mode "+O2" 0) 0))
+
+;; Recover the ACR runtime mode (`"acr-coop"`, `"acr"`, or `""`) from a compiler build mode.
+(def xal-acr-mode-of ((mode str)) -> str
+  (cond
+    ((fx>= (string-find mode "+acr-coop" 0) 0) "acr-coop")
+    ((fx>= (string-find mode "+acr" 0) 0) "acr")
+    (t "")))
+
+;; Recover the AArch64 LSE override flag (`"--no-a64-lse"`, `"--a64-lse"`, or `nil`) from a compiler build mode.
+(def- xal-a64-lse-dd-flag ((mode str)) -> any
+  (cond
+    ((fx>= (string-find mode "+no-a64-lse" 0) 0) "--no-a64-lse")
+    ((fx>= (string-find mode "+a64-lse" 0) 0) "--a64-lse")
+    (t nil)))
+
+;; Recover the AArch64 dotprod override flag (`"--no-a64-dotprod"`, `"--a64-dotprod"`, or `nil`) from a build mode.
+(def- xal-a64-dp-dd-flag ((mode str)) -> any
+  (cond
+    ((fx>= (string-find mode "+no-a64-dotprod" 0) 0) "--no-a64-dotprod")
+    ((fx>= (string-find mode "+a64-dotprod" 0) 0) "--a64-dotprod")
+    (t nil)))
+
+;; Compiler flags after `--` forwarded to user and stdlib compilation jobs (`--verify-ir` first for `xa-cli-verify-ir-p`).
+(def xal-build-dd-flags-ext ((mode str)) -> xal-StrList
+  (let ((acr (xal-acr-mode-of mode))
+        (lse (xal-a64-lse-dd-flag mode))
+        (dp (xal-a64-dp-dd-flag mode)))
+    (append (if (xal-verify-ir-mode-p mode) (list "--verify-ir") nil)
+            (append (if (fx>= (string-find mode "+fp-contract=fast" 0) 0) (list "--fp-contract=fast") nil)
+                    (append (if (xal-o2-mode-p mode) (list "-O2") nil)
+                            (append (cond
+                                      ((equal acr "acr") (list "--acr"))
+                                      ((equal acr "acr-coop") (list "--acr-coop"))
+                                      (t nil))
+                                    (append (if lse (list lse) nil)
+                                            (if dp (list dp) nil))))))))
+
+;; Cache key for `_runtime_acr_<sha>.xao2`: keyed per compiler binary and target so one ACR runtime serves all modes.
+(def xal-rt-acr-key ((target str) (comp-key str) comp-bytes) -> str
+  (if (stringp comp-bytes)
+    (xal-hash16-multi (list (xal-cache-format-ver) target "acr-rt1" (sha256 comp-bytes)))
+    comp-key))
+
+;; Probe before using the post-delimiter flag that older compilers would silently ignore.
+(def- xal-compiler-verify-ir-p ((compiler str)) -> bool !exec
+  (let ((r (sys-exec (list compiler "--call" "xa-cli-verify-ir-p" "--" "--verify-ir") "")))
+    (and (fx= (car r) 0) (equal (nth 1 r) "t\n"))))
+
+;; Build with a compiler mode that encodes typechecking and optional IR verification for the cache.
+(def xal-build-manifest-target-tc (manifest-path out-elf compiler-bin cache-dir wb-pair target tc-mode) (!io !fs !exec !actors !try)
+  (let ((ntgt (xal-norm-target (if (or (null target) (equal target "")) "x86_64-linux" target)))
+        (tcm (if (or (null tc-mode) (equal tc-mode "")) "" tc-mode))
+        (cacc (if (or (null cache-dir) (equal cache-dir "")) nil (xal-cache-dir-access-err cache-dir))))
+    (cond
+      ((null ntgt)
+       (values nil (cat "Invalid target (expected x86_64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, or x86_64-pc-windows-msvc): " target)))
+      (cacc (values nil cacc))
+      (t
+       (let ((bytes (xal-read-input compiler-bin)))
+         (if (null bytes)
+           (values nil (cat "Cannot read native compiler: " compiler-bin))
+           ;; Run zero-fork alias checks BEFORE creating any cache/key/staging directories.
+           (let ((pre-plan (xal-path-join cache-dir (xal-plan-file-name-for ntgt))))
+             (bind (calias cerr) (xal-output-cache-alias out-elf cache-dir nil pre-plan nil)
+               (cond
+                 (cerr (values nil cerr))
+                 (calias (values nil calias))
+                 (t
+                  (bind (upaths merr) (xal-read-manifest manifest-path)
+                    (bind (ialias ierr) (if (not merr)
+                                          (xal-output-input-alias out-elf (cons compiler-bin (cons manifest-path upaths)))
+                                          (values nil nil))
+                      (cond
+                        (merr (values nil merr))
+                        (ierr (values nil ierr))
+                        (ialias (values nil (cat "XAO output aliases a build input: " ialias)))
+                        (t
+                         (bind (pstat pdir kp sec sinfo pre-key)
+                             (xal-preflight-and-key cache-dir out-elf ntgt tcm bytes (car wb-pair))
+                           (cond
+                             ((eq pstat 'bad-cache)
+                              (values nil "XAO cache must be a private, user-owned directory containing regular cache files"))
+                             ((eq pstat 'bad-key)
+                              (values nil "Cannot establish the private XAO cache authentication key (set ALIEN_XAO_KEY_FILE to a 0600 user-owned file in a private directory)"))
+                             ((eq pstat 'bad-out)
+                              (values nil "Cannot stage XAO output under an untrusted or inaccessible directory"))
+                             ((eq pstat 'ok)
+                              (let ((key (or pre-key (xal-compiler-cache-key-tc ntgt tcm bytes)))
+                                    (sdir (if (and sinfo (eq (at sinfo 0) 'stage)) (at sinfo 1) nil)))
+                                (xal-build-manifest-private
+                                  manifest-path out-elf
+                                  (vec nil key compiler-bin sec ntgt kp sdir bytes sinfo upaths tcm)
+                                  pdir wb-pair)))
+                             (t
+                              (let ((private-dir (xal-prepare-cache-dir cache-dir)))
+                                (if (null private-dir)
+                                  (values nil "XAO cache must be a private, user-owned directory containing regular cache files")
+                                  (bind (secret key-path serr) (xal-resolve-cache-secret-with-path)
+                                    (if serr
+                                      (values nil serr)
+                                      (let ((key (or pre-key (xal-compiler-cache-key-tc ntgt tcm bytes))))
+                                        (xal-build-manifest-private
+                                          manifest-path out-elf
+                                          (vec nil key compiler-bin secret ntgt key-path nil bytes nil upaths tcm)
+                                          private-dir wb-pair)))))))))))))))))))))))
+
+;; Top-level incremental manifest builder defaulting to normal typechecking.
+(def xal-build-manifest-target (manifest-path out-elf compiler-bin cache-dir wb-pair target) (!io !fs !exec !actors !try)
+  (xal-build-manifest-target-tc manifest-path out-elf compiler-bin cache-dir wb-pair target ""))
+
+;; Dedicated background actor compiling _runtime.xao2 concurrently with macro expansion, signature scanning, and _stdlib.
+(def xal-rt-compile-worker ((parent pid) (job vec)) (!io !fs !exec !actors !try)
+  (let ((err (xal-exec-compile-job job)))
+    (send parent (vec 'rt-done (self) err))))
+
+;; Wait for the background _runtime compilation actor (if spawned) and return its error status.
+(def xal-join-rt-actor (rt-pid) !actors
+  (if (null rt-pid)
+    nil
+    (recv-match
+      ((vec 'rt-done pid err) :when (equal pid rt-pid) err))))
+
+;; Execute the full incremental cache-miss pipeline: macro expansion, XSG8 sig scan, overlapped _stdlib + XIF1 interfaces, and parallel user .xao2 builds.
+(def xal-incr-pipeline (user-paths fstats src-map rt-x2 rt-hit rt-raw rt-seq-job
+                        manifest-path out-elf compiler-bin comp-key compiler-label
+                        secret target is-a64 cache-dir nw bss-size t-scan0 tc-mode) (!io !fs !exec !actors !try)
+  (xal-let-chain (xal-pipe-fail)
+      ((n-user (xal-list-len user-paths))
+       ;; Full incremental path: cross-file macro expansion + _sigs_v8.bin + parallel scan + parallel compile
+       (bind-ok (eff-paths eff-fstats eff-src-map pre-txt xme-mowners xme-iowners mac-err)
+         (xal-prepare-macro-fstats-with user-paths fstats src-map comp-key cache-dir compiler-bin secret nw))
+       (sig-cache-path (xal-path-join cache-dir (xal-sig-file-name-for target)))
+       (sig-cache0 (xal-load-sig-cache secret sig-cache-path))
+       (bind (hashes sizes hit-map misses) (xal-prep-all-sources user-paths eff-fstats sig-cache0))
+       (miss-map (xal-run-scan-misses-with misses nw eff-src-map))
+       (changed (xal-first-missing-scan misses miss-map))
+       (fail-when changed (cat "Source changed during XAO build: " changed))
+       (bind (sums sig-cache1 has-std-parse) (xal-merge-all-summaries user-paths hit-map miss-map sig-cache0))
+       (_sv (if (not (null misses)) (xal-save-sig-cache secret sig-cache-path sig-cache1) nil))
+       (include-stdlib (not has-std-parse))
+       (scan-ns (fx- (sys-time-ns) t-scan0))
+       ;; 2. Collect _stdlib and XIF1 interface misses and compile them IN PARALLEL together!
+       (t-comp0 (sys-time-ns))
+       (std-x2 (xal-path-join cache-dir (cat "_stdlib_" comp-key ".xao2")))
+       (std-raw0 (if include-stdlib (xal-read-authentic secret std-x2) nil))
+       (std-hit (if include-stdlib (not (null std-raw0)) t))
+       (std-entry (cond
+                    ((equal target "aarch64-linux") "xa-compile-stdlib-xao-a64")
+                    (t "xa-compile-stdlib-xao-air-x64")))
+       (bj0 (if (and include-stdlib (not std-hit))
+              (list (vec 'base compiler-bin std-entry "_stdlib" cache-dir std-x2 500000 secret tc-mode))
+              nil))
+       (base-jobs (if rt-seq-job (cons rt-seq-job bj0) bj0))
+       (bind (xif-jobs xif-xps)
+         (xal-xif-collect-loop-with user-paths eff-paths hashes sizes 0 comp-key cache-dir compiler-bin secret eff-src-map nil nil))
+       (fail-if (xal-run-compile-jobs (append base-jobs xif-jobs) nw))
+       ;; Load stdlib (reusing already-authenticated bytes on hit) and XIF1 interfaces
+       (std-raw (if (and include-stdlib (null std-raw0)) (xal-read-authentic secret std-x2) std-raw0))
+       (bind-ok (std-obj serr)
+         (if include-stdlib
+           (if (null std-raw)
+             (values nil (cat "Missing or unauthenticated XAO2 cache file: " std-x2))
+             (xal-decode-xao2-safe std-raw))
+           (values nil nil)))
+       (gmap0 (if include-stdlib
+                (let ((eb (at std-obj 14)))
+                  (xal-seed-stdlib-sigs eb 0 (len eb) (map)))
+                (map)))
+       (umap0 (if include-stdlib (xal-unpack-u64-map (at std-obj 16)) (map)))
+       (cmap0 (if include-stdlib (xal-unpack-u64-map (at std-obj 18)) (map)))
+       (bind (gmap1 umap cmap) (xal-merge-all-sigs sums gmap0 umap0 cmap0))
+       (bind-ok (imap0 lerr) (xal-xif-load-all xif-xps secret 0 (map)))
+       (fail-if (or (xal-xif-dup-check 0 (length xif-xps) imap0 user-paths (map))
+                 (if (xal-xif-any-trait-p 0 (length xif-xps) imap0)
+                   (let* ((n-u (length xif-xps))
+                          (mod-exps (xal-prelude-mod-exports pre-txt (xal-imap-mod-exports 0 n-u imap0 (map))))
+                          (mowners (xal-merge-owner-map xme-mowners
+                                     (xal-prelude-macro-owners pre-txt n-user
+                                       (xal-macro-owner-map user-paths 0 (map)))))
+                          (iowners (xal-merge-owner-map xme-iowners
+                                     (xal-import-owner-map user-paths mod-exps 0 (map))))
+                          (sowners (xal-scope-owner-map user-paths mod-exps 0 (map))))
+                     (xal-xif-trait-collide-check-with imap0 sums n-u user-paths mowners iowners sowners))
+                   nil)))
+       (bind-ok (imap rerr)
+         (xal-xif-refine imap0 (xal-xif-context imap0 n-user (map))
+           sums user-paths eff-paths hashes sizes comp-key cache-dir
+           compiler-bin secret eff-src-map nw))
+       (sovr (xal-stdlib-overrides sums gmap0 (map)))
+       (ictx (xal-xif-with-pins (xal-xif-context imap n-user (xal-sig-stdlib-overrides 0 n-user imap gmap0 sovr))
+               (xal-dbase-pins imap0 n-user)))
+       (bind (gmap umap2 cmap1)
+         (xal-sig-override-sigs (map-keys (at ictx 2)) (at ictx 2) (at ictx 4) sovr
+           (xal-xif-seed-gmap (map-keys (at ictx 2)) (at ictx 2) gmap1) umap cmap))
+       (cmap2 (xal-xif-seed-impl-caps (map-keys (at ictx 2)) (at ictx 2) cmap1))
+       (raws0 (let* ((m0 (if rt-raw (put (map) rt-x2 rt-raw) (map))))
+                (if std-raw (put m0 std-x2 std-raw) m0)))
+       ;; 3. Plan user objects (retaining authenticated hit bytes) & compile misses in parallel
+       (bind (user-x2s comp-jobs uhits umisses raws-map)
+         (xal-plan-all-objs
+           user-paths eff-paths hashes sizes sums
+           (vec compiler-bin comp-key cache-dir gmap umap2 cmap2 secret ictx (cons target tc-mode))
+           raws0))
+       (fail-if (xal-run-compile-jobs comp-jobs nw))
+       (all-x2s (cons rt-x2 (if include-stdlib (cons std-x2 user-x2s) user-x2s)))
+       (btot (fx+ 1 (if include-stdlib 1 0)))
+       (bhits (fx+ (if rt-hit 1 0) (if (and include-stdlib std-hit) 1 0)))
+       (hits (fx+ bhits uhits))
+       (misses-tot (fx+ (fx- btot bhits) umisses))
+       (meta (vec out-elf manifest-path compiler-label cache-dir
+                  n-user include-stdlib hits misses-tot uhits umisses
+                  rt-hit std-hit nw bss-size secret)))
+    (vec all-x2s meta scan-ns t-comp0 nil raws-map)))
+
+;; Wrap an incremental-pipeline error in its 6-slot result vector `#(nil nil 0 0 err nil)`.
+(def- xal-pipe-fail (err) -> vec
+  (vec nil nil 0 0 err nil))
+
+;; Validate target/mode flags (`-O2` works on x86_64-linux and aarch64-linux; `--acr` is x86_64-linux only)
+;; and probe the exact compiler snapshot before enabling verified jobs.
+(def xal-run-miss-build (user-paths fstats src-map mkey plan-path manifest-path out-elf
+                         compiler-bin comp-bytes comp-key compiler-label secret target is-a64
+                         cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode) (!io !fs !exec !actors !try)
+  (cond
+    ((and is-a64 (not (equal (xal-acr-mode-of tc-mode) "")))
+     (xal-fail-staged stage-info "--acr / --acr-coop in alien-link is currently supported for x86_64-linux only"))
+    ((and (xal-verify-ir-mode-p tc-mode) (not (xal-compiler-verify-ir-p compiler-bin)))
+     (xal-fail-staged stage-info "Compiler does not support --verify-ir"))
+    (t
+     (xal-run-miss-build-checked user-paths fstats src-map mkey plan-path manifest-path out-elf
+       compiler-bin comp-bytes comp-key compiler-label secret target is-a64
+       cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode))))
+
+;; Execute the object pipeline with the accepted compiler and save the authenticated plan.
+(def- xal-run-miss-build-checked (user-paths fstats src-map mkey plan-path manifest-path out-elf
+                                 compiler-bin comp-bytes comp-key compiler-label secret target is-a64
+                                 cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode) (!io !fs !exec !actors !try)
+  (let* ((acr-p (not (equal (xal-acr-mode-of tc-mode) "")))
+         (rt-x2 (if acr-p
+                  (xal-path-join cache-dir (cat "_runtime_acr_" (xal-rt-acr-key target comp-key comp-bytes) ".xao2"))
+                  (xal-path-join cache-dir (cat "_runtime_" comp-key ".xao2"))))
+         (rt-raw (xal-read-authentic secret rt-x2))
+         (rt-hit (not (null rt-raw)))
+         (rt-entry (cond
+                     ((equal target "aarch64-linux") "xa-compile-rt-xao-a64")
+                     (acr-p "xa-compile-rt-acr-xao-air-x64")
+                     (t "xa-compile-rt-xao-air-x64")))
+         (rt-bmode (if is-a64
+                     (let* ((m0 (cond
+                                  ((fx>= (string-find tc-mode "+no-a64-lse" 0) 0) "+no-a64-lse")
+                                  ((fx>= (string-find tc-mode "+a64-lse" 0) 0) "+a64-lse")
+                                  (t "")))
+                            (m1 (cond
+                                  ((fx>= (string-find tc-mode "+no-a64-dotprod" 0) 0) (cat m0 "+no-a64-dotprod"))
+                                  ((fx>= (string-find tc-mode "+a64-dotprod" 0) 0) (cat m0 "+a64-dotprod"))
+                                  (t m0))))
+                       (if (equal m1 "") nil m1))
+                     nil))
+         (rt-job (if (not rt-hit)
+                   (if rt-bmode
+                     (vec 'base compiler-bin rt-entry (if acr-p "_runtime_acr" "_runtime") cache-dir rt-x2 200000 secret rt-bmode)
+                     (vec 'base compiler-bin rt-entry (if acr-p "_runtime_acr" "_runtime") cache-dir rt-x2 200000 secret))
+                   nil))
+         (rt-pid (if (and rt-job (fx> nw 1))
+                   (spawn xal-rt-compile-worker (list (self) rt-job))
+                   nil))
+         (rt-seq-job (if (and rt-job (fx<= nw 1)) rt-job nil))
+         (pres (xal-t21a-run-pipe (lambda () (xal-incr-pipeline
+                 user-paths fstats src-map rt-x2 rt-hit rt-raw rt-seq-job
+                 manifest-path out-elf compiler-bin comp-key compiler-label
+                 secret target is-a64 cache-dir nw bss-size t-scan0 tc-mode))))
+         (rt-err (xal-join-rt-actor rt-pid))
+         (pipe-err (at pres 4)))
+    (cond
+      (pipe-err (xal-fail-staged stage-info pipe-err))
+      (rt-err (xal-fail-staged stage-info rt-err))
+      (t
+       (let* ((all-x2s (at pres 0))
+              (meta (at pres 1))
+              (scan-ns (at pres 2))
+              (comp-ns (fx- (sys-time-ns) (at pres 3)))
+              (raws-map (at pres 5))
+              (_sp (xal-save-plan secret plan-path mkey (at meta 5) all-x2s)))
+         (xal-finish-build-staged all-x2s nil raws-map meta t-tot0 scan-ns comp-ns stage-info))))))
+
+;; Ensure a bit-for-bit verified content-addressed compiler snapshot exists in the private 0700 cache-dir (mode 0700).
+(def xal-ensure-cached-compiler-snap (cache-dir comp-key comp-bytes) (!io !fs !try)
+  (let* ((snap (xal-path-join cache-dir (cat "_compiler_" comp-key ".bin")))
+         (st (xal-lstat-quiet snap)))
+    (if (and st
+             (fx= (fxand (nth 2 st) 61440) 32768)
+             (fx= (car st) (len comp-bytes))
+             (not (fx= (fxand (nth 2 st) 64) 0))
+             (let ((existing (xal-read-input snap)))
+               (and existing (equal existing comp-bytes))))
+      snap
+      (let ((wr (xa-try (lambda () (xal-atomic-write comp-bytes snap 448 "comp")))))
+        (if (and (eq (at wr 0) 'ok) (at wr 1))
+          snap
+          nil)))))
+
+;; Materialize the in-memory compiler bytes into a persistent content-addressed cache snapshot (or staging fallback) on plan miss, then run the build.
+(def xal-run-miss-with-compiler (user-paths fstats src-map mkey plan-path manifest-path out-elf
+                                 compiler-bin comp-bytes comp-key compiler-label secret target is-a64
+                                 cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode) (!io !fs !exec !actors !try)
+  (cond
+    ((not (null compiler-bin))
+     (xal-run-miss-build user-paths fstats src-map mkey plan-path manifest-path out-elf
+       compiler-bin comp-bytes comp-key compiler-label secret target is-a64
+       cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode))
+    ((null comp-bytes)
+     (xal-fail-staged stage-info "Cannot write the native compiler snapshot"))
+    (t
+     (let ((cached-snap (xal-ensure-cached-compiler-snap cache-dir comp-key comp-bytes)))
+       (if cached-snap
+         (xal-run-miss-build user-paths fstats src-map mkey plan-path manifest-path out-elf
+           cached-snap comp-bytes comp-key compiler-label secret target is-a64
+           cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode)
+         (bind (dir err) (xal-output-staging out-elf)
+           (if err
+             (xal-fail-staged stage-info err)
+             (let* ((snapshot (xal-path-join dir "compiler"))
+                    (written (xa-try (lambda () (bytes-write-file comp-bytes snapshot 448)))))
+               (if (eq (at written 0) 'ok)
+                 (bind (stats build-err)
+                     (xal-run-miss-build user-paths fstats src-map mkey plan-path manifest-path out-elf
+                       snapshot comp-bytes comp-key compiler-label secret target is-a64
+                       cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode)
+                   (xal-rm-temp-dir dir)
+                   (values stats build-err))
+                 (progn
+                   (xal-rm-temp-dir dir)
+                   (xal-cleanup-stage-info stage-info)
+                   (values nil "Cannot write the native compiler snapshot")))))))))))
+
+;; Run an incremental manifest build using a private compiler snapshot (lazy on plan hit), checking aliases, trying the XPL2 plan fast path, and linking.
+(def xal-build-manifest-private ((manifest-path str) (out-elf str) (compiler vec) (cache-dir str) (wb-pair xal-IntPair)) (!io !fs !exec !actors !try)
+  (let* ((workers (car wb-pair))
+         (bss-size (cdr wb-pair))
+         (t-tot0 (sys-time-ns))
+         (compiler-bin (at compiler 0))
+         (comp-key (at compiler 1))
+         (compiler-label (at compiler 2))
+         (secret (at compiler 3))
+         (raw-target (vec-get-or compiler 4 "x86_64-linux"))
+         (key-path (vec-get-or compiler 5 nil))
+         (staging-dir (vec-get-or compiler 6 nil))
+         (comp-bytes (vec-get-or compiler 7 nil))
+         (stage-info (vec-get-or compiler 8 nil))
+         (pre-upaths (vec-get-or compiler 9 nil))
+         (tc-mode (vec-get-or compiler 10 ""))
+         (target (xal-norm-target (if (or (null raw-target) (equal raw-target "")) "x86_64-linux" raw-target)))
+         (is-a64 (equal target "aarch64-linux")))
+    (cond
+      ((null target)
+       (xal-fail-staged stage-info (cat "Invalid target (expected x86_64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, or x86_64-pc-windows-msvc): " raw-target)))
+      ((or (fx< workers 0) (fx> workers 64))
+       (xal-fail-staged stage-info "Invalid workers (must be 0..64)"))
+      ((or (fx< bss-size 0) (fx> bss-size 268435456))
+       (xal-fail-staged stage-info "Invalid bss-size (must be 0..268435456)"))
+      ((equal target "aarch64-apple-darwin")
+       (xal-build-macho-manifest manifest-path out-elf compiler cache-dir wb-pair t-tot0))
+      ((or (equal target "aarch64-apple-ios")
+           (equal target "aarch64-apple-ios-sim")
+           (equal target "x86_64-pc-windows-msvc"))
+       (xal-build-ext-target-manifest target manifest-path out-elf compiler cache-dir wb-pair t-tot0))
+      ((xal-dbg-mode-p tc-mode)
+       (xal-build-linux-dbg-manifest target manifest-path out-elf compiler cache-dir wb-pair t-tot0))
+      (t
+       (xal-let-chain (xal-fail-staged stage-info)
+           ((nw (if (fx<= workers 0) 4 workers))
+            (t-scan0 (sys-time-ns))
+            (plan-path (xal-path-join cache-dir (xal-plan-file-name-for target)))
+            (bind-ok (calias cerr) (xal-output-cache-alias out-elf cache-dir key-path plan-path staging-dir))
+            (fail-if calias)
+            (bind (user-paths merr) (if pre-upaths (values pre-upaths nil) (xal-read-manifest manifest-path)))
+            (bind (alias alias-err)
+              (if (and (not merr) (null pre-upaths))
+                (xal-output-input-alias out-elf (cons compiler-label (cons manifest-path user-paths)))
+                (values nil nil)))
+            (fail-if merr)
+            (fail-if alias-err)
+            (fail-when alias (cat "XAO output aliases a build input: " alias))
+            ;; 1. Content-hash every manifest file (retaining src-map in RAM up to 4 MiB!)
+            (bind-ok (fstats src-map ferr) (xal-hash-all-sources-with-srcs user-paths nw))
+            (n-user (xal-list-len user-paths))
+            (mkey (xal-manifest-key comp-key fstats))
+            ;; Fast path: manifest-level content-verified plan cache hit!
+            (bind (plan-ok p-inc-std p-x2s p-raws) (xal-try-load-plan-par secret plan-path mkey cache-dir nw)))
+         (if plan-ok
+           (let* ((scan-ns (fx- (sys-time-ns) t-scan0))
+                  (n-all (xal-list-len p-x2s))
+                  (meta (vec out-elf manifest-path compiler-label cache-dir
+                             n-user p-inc-std n-all 0 n-user 0 t t nw bss-size secret)))
+             (xal-finish-build-staged p-x2s p-raws nil meta t-tot0 scan-ns 0 stage-info))
+           ;; Plan miss: check cross-file duplicates (reusing in-memory src-map!) before compiling
+           (let ((dup-err (xal-manifest-dup-err-with-srcs user-paths nw src-map)))
+             (if (stringp dup-err)
+               (xal-fail-staged stage-info dup-err)
+               (xal-run-miss-with-compiler
+                 user-paths fstats src-map mkey plan-path manifest-path out-elf
+                 compiler-bin comp-bytes comp-key compiler-label secret target is-a64
+                 cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode)))))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Wave-T14: cross-unit constrained generic templates and template-instance COMDAT folding
+;;; ---------------------------------------------------------------------------
+;;; A unit publishes `(__xa_tgen_meta "<name>" <pub> <def-form> (("<fn>" <ar> <umask> <cmask> <pub> <stub>) ...) ("<free>" ...))` for every
+;;; template its public constrained generics reach (`xa-tgx-plan` in src/xa_comp_traits.aln). A unit that pulls the
+;;; record gets the template's free references as candidate references (so its stdlib and sibling callees resolve as externs)
+;;; and the linked functions of the link list as externs with exactly the record's masks; link-time CAP/UNIQ equality
+;;; then re-checks those masks against the defining object. Every caller emits its instances under the template's
+;;; deterministic `<fn>__xat_<types>` name, so two units instantiating one specialization define one symbol twice:
+;;; `xal-check-dup-syms` folds such `__xat_` duplicates (a name no source definition may take) when their capability
+;;; and uniqueness exports agree, keeping the first definition in manifest order, and rejects every other symbol two
+;;; user units both define.
+
+;; Module prefix of a qualified name (`m` of `m/f`), or "" for an unqualified name, as `xa-tr-name-mod` reads it.
+(def xal-tgen-mod-of ((nm str)) -> str
+  (let ((sl (xal-xif-last-slash nm 0 (len nm) -1)))
+    (if (fx<= sl 0) "" (sub nm 0 sl))))
+
+;; A published name: non-empty, lowercase, outside the reserved `__xat_` namespace.
+(def xal-tgen-name-p (nm) -> bool
+  (and (stringp nm) (fx> (len nm) 0) (equal nm (string-downcase nm)) (fx< (string-find nm "__xat_" 0) 0)))
+
+;; An integer in `[lo, hi)`.
+(def xal-tgen-int-in-p (x (lo i64) (hi i64)) -> bool
+  (and (numberp x) (not (f64p x)) (>= x lo) (< x hi)))
+
+;; One generic header entry: a bare type or effect parameter, or a constrained `(a Trait ...)` list of symbols.
+(def xal-tgen-tp-p (x) -> bool
+  (or (and (symbolp x) (not (null x)))
+      (and (pairp x) (xal-xif-proper-list-p x) (pairp (cdr x)) (xal-xif-sym-list-p x))))
+
+;; Every entry of a header tail is a valid generic parameter, and at least one (`seen`) carries a trait constraint.
+(def xal-tgen-tps-p (xs (seen bool)) -> bool
+  (cond
+    ((null xs) seen)
+    ((and (pairp xs) (symbolp (car xs)) (equal (string-downcase (str (car xs))) ":where")) (xal-t15-where-p (cdr xs)))
+    ((and (pairp xs) (xal-tgen-tp-p (car xs))) (xal-tgen-tps-p (cdr xs) (or seen (pairp (car xs)))))
+    (t nil)))
+
+;; The template definition: a proper `def`/`def-`/`defun`/`defun-local` form defining exactly `nm` under a
+;; constrained generic header, with a proper parameter list and a body.
+(def xal-tgen-def-p (f (nm str)) -> bool
+  (and (pairp f) (xal-xif-proper-list-p f) (fx>= (xal-list-len f) 4) (symbolp (car f)) (not (null (car f)))
+       (let ((h (string-downcase (str (car f)))))
+         (or (equal h "def") (equal h "def-") (equal h "defun") (equal h "defun-local")))
+       (let ((hdr (nth 1 f)))
+         (and (pairp hdr) (xal-xif-proper-list-p hdr) (symbolp (car hdr)) (not (null (car hdr)))
+              (equal (string-downcase (str (car hdr))) nm)
+              (xal-tgen-tps-p (cdr hdr) nil)))
+       (xal-xif-proper-list-p (nth 2 f))
+       (xal-tgen-has-body-p (cdr (cddr f)))))
+
+;; The link list: `("<fn>" <ar> <umask> <cmask> <pub> <stub>)` entries naming functions of the template's own module
+;; (a top-level template links only public top-level functions), an arity below 4096, a non-negative fixnum unique
+;; mask, a capability mask of defined bits (0..9) and a body-less `defun` stub of exactly that name and arity.
+(def xal-tgen-links-p (ls (mod str)) -> bool
+  (cond
+    ((null ls) t)
+    ((not (pairp ls)) nil)
+    (t
+     (let ((e (car ls)))
+       (and (pairp e) (xal-xif-proper-list-p e) (fx= (xal-list-len e) 6)
+            (xal-tgen-name-p (nth 0 e))
+            (equal (xal-tgen-mod-of (nth 0 e)) mod)
+            (xal-tgen-int-in-p (nth 1 e) 0 4096)
+            (numberp (nth 2 e)) (not (f64p (nth 2 e))) (>= (nth 2 e) 0) (<= (nth 2 e) 1152921504606846975)
+            (xal-tgen-int-in-p (nth 3 e) 0 1024)
+            (or (null (nth 4 e)) (eq (nth 4 e) t))
+            (or (not (equal mod "")) (eq (nth 4 e) t))
+            (xal-tgen-stub-p (nth 5 e) (nth 0 e) (nth 1 e))
+            (xal-tgen-links-p (cdr ls) mod))))))
+
+;; The tail of a stub after its parameters: an optional `-> <ret>`, an optional capability spec, then the `nil` body.
+(def xal-tgen-stub-tail-p (xs) -> bool
+  (let* ((r1 (if (and (pairp xs) (eq (car xs) '->) (pairp (cdr xs))) (cddr xs) xs))
+         (r2 (if (and (pairp r1) (pairp (cdr r1)) (xal-tgen-cap-spec-p (car r1))) (cdr r1) r1)))
+    (and (pairp r2) (null (car r2)) (null (cdr r2)))))
+
+;; A capability spec: a `!cap` symbol or a non-empty proper list of them.
+(def xal-tgen-cap-spec-p (x) -> bool
+  (or (xal-tgen-bang-p x)
+      (and (pairp x) (xal-xif-proper-list-p x) (xal-tgen-all-bang-p x))))
+
+;; A non-nil symbol spelled with a leading `!`.
+(def xal-tgen-bang-p (x) -> bool
+  (and (symbolp x) (not (null x)) (fx> (len (str x)) 1) (fx= (at (str x) 0) 33)))
+
+;; Every element of a proper list is a `!` symbol.
+(def xal-tgen-all-bang-p (xs) -> bool
+  (cond
+    ((null xs) t)
+    ((xal-tgen-bang-p (car xs)) (xal-tgen-all-bang-p (cdr xs)))
+    (t nil)))
+
+;; A template body follows the parameters, an optional `-> <ret>` and an optional capability spec.
+(def xal-tgen-has-body-p (xs) -> bool
+  (let* ((r1 (if (and (pairp xs) (eq (car xs) '->) (pairp (cdr xs))) (cddr xs) xs))
+         (r2 (if (and (pairp r1) (pairp (cdr r1)) (xal-tgen-cap-spec-p (car r1))) (cdr r1) r1)))
+    (pairp r2)))
+
+;; A link-list signature stub: `(defun <hdr> (<params>) [-> <ret>] [<caps>] nil)` defining exactly `nm` under a plain
+;; or unconstrained generic header, with `ar` parameters and no `&rest` tail.
+(def xal-tgen-stub-p (st (nm str) (ar i64)) -> bool
+  (and (pairp st) (xal-xif-proper-list-p st) (eq (car st) 'defun)
+       (fx>= (xal-list-len st) 4) (xal-tgen-stub-tail-p (cdr (cdr (cdr st))))
+       (let ((hdr (nth 1 st)))
+         (or (and (symbolp hdr) (not (null hdr)) (equal (string-downcase (str hdr)) nm))
+             (and (pairp hdr) (xal-xif-proper-list-p hdr) (symbolp (car hdr)) (not (null (car hdr)))
+                  (equal (string-downcase (str (car hdr))) nm) (xal-xif-sym-list-p (cdr hdr)))))
+       (xal-xif-proper-list-p (nth 2 st))
+       (not (xal-tgen-has-rest-p (nth 2 st)))
+       (fx= (xal-xif-param-count (nth 2 st) 0) ar)))
+
+;; Whether a parameter list carries an `&rest` marker.
+(def xal-tgen-has-rest-p (ps) -> bool
+  (cond
+    ((not (pairp ps)) nil)
+    ((and (symbolp (car ps)) (not (null (car ps))) (equal (string-downcase (str (car ps))) "&rest")) t)
+    (t (xal-tgen-has-rest-p (cdr ps)))))
+
+;; Validate one parsed `__xa_tgen_meta` record, mirroring `xa-tgx-valid-meta-p` in src/xa_comp_traits.aln.
+(def xal-tgen-valid-p (f) -> bool
+  (and (pairp f) (xal-xif-proper-list-p f) (fx= (xal-list-len f) 6)
+       (xal-tgen-name-p (nth 1 f))
+       (or (null (nth 2 f)) (eq (nth 2 f) t))
+       (xal-tgen-def-p (nth 3 f) (nth 1 f))
+       (xal-tgen-links-p (nth 4 f) (xal-tgen-mod-of (nth 1 f)))
+       (xal-tgen-frees-p (nth 5 f))))
+
+;; The free-reference list: a proper list of published names.
+(def xal-tgen-frees-p (xs) -> bool
+  (cond
+    ((null xs) t)
+    ((and (pairp xs) (xal-tgen-name-p (car xs))) (xal-tgen-frees-p (cdr xs)))
+    (t nil)))
+
+;; Parsed `__xa_tgen_meta` records among a list of pulled metadata texts, plus the import shape of the Wave-T18E
+;; parameterized-impl and default-method records (`xal-xu-tgen-forms`), whose link and free lists work the same way.
+(def xal-tgen-forms ((metas xal-StrList) (acc (list any))) -> (list any)
+  (if (null metas)
+    acc
+    (xal-tgen-forms (cdr metas)
+      (if (string-eq-at (car metas) 0 "(__xa_tgen_meta")
+        (let ((r (try-parse-lisp (car metas))))
+          (if (and (eq (at r 0) 'ok) (pairp (at r 1))) (cons (car (at r 1)) acc) acc))
+        (xal-xu-tgen-forms (car metas) acc)))))
+
+;; Adds every string of a list to a set unless `self` (the caller's own definitions) holds it.
+(def xal-tgen-add-names (xs (self xal-StrSet) (acc xal-StrSet)) -> xal-StrSet
+  (cond
+    ((not (pairp xs)) acc)
+    ((has self (car xs)) (xal-tgen-add-names (cdr xs) self acc))
+    (t (xal-tgen-add-names (cdr xs) self (put acc (car xs) t)))))
+
+;; Adds the link-list names of one record to a set unless `self` holds them.
+(def xal-tgen-add-links (ls (self xal-StrSet) (acc xal-StrSet)) -> xal-StrSet
+  (cond
+    ((not (pairp ls)) acc)
+    ((has self (nth 0 (car ls))) (xal-tgen-add-links (cdr ls) self acc))
+    (t (xal-tgen-add-links (cdr ls) self (put acc (nth 0 (car ls)) t)))))
+
+;; The candidate references the imported templates of a record list add to a caller: each record's free
+;; references and linked functions, never a name the caller defines itself (a caller definition must not be
+;; overridden by an extern, and one that collides with a template reference is refused by the caller's compile).
+(def xal-tgen-tokens ((fs (list any)) (self xal-StrSet) (acc xal-StrSet)) -> xal-StrSet
+  (if (null fs)
+    acc
+    (xal-tgen-tokens (cdr fs) self (xal-tgen-add-links (nth 4 (car fs)) self (xal-tgen-add-names (nth 5 (car fs)) self acc)))))
+
+;; Extern entry value of one link-list entry, in the `xal-ext-sig-val` shape.
+(def xal-tgen-ext-val (e) -> any
+  (let ((ar (nth 1 e)) (um (nth 2 e)) (cm (nth 3 e)))
+    (cond
+      ((fx> cm 0) (cons ar (cons um cm)))
+      ((fx> um 0) (cons ar um))
+      (t ar))))
+
+;; Map of the externs the link lists of a record list declare, `name -> extern value`.
+(def xal-tgen-link-map ((fs (list any)) (acc (map str any))) -> (map str any)
+  (if (null fs)
+    acc
+    (xal-tgen-link-map (cdr fs) (xal-tgen-link-map-one (nth 4 (car fs)) acc))))
+
+;; Adds one record's link-list entries to an extern map.
+(def xal-tgen-link-map-one (ls (acc (map str any))) -> (map str any)
+  (if (not (pairp ls)) acc (xal-tgen-link-map-one (cdr ls) (put acc (nth 0 (car ls)) (xal-tgen-ext-val (car ls))))))
+
+;; Pull closure of a unit's imported templates: their symbols are scanned like the unit's own candidate references,
+;; pulling the sibling units and signatures they name, until no new symbol appears (bounded, since each round only
+;; grows `toks`). Returns (vec mods sigs toks forms).
+(def xal-tgen-extend ((self i64) (ictx vec) mods sigs (toks xal-StrSet) (rounds i64) (own xal-StrSet)) -> vec
+  (let* ((fs (xal-tgen-forms (xal-xif-mods-metas (xal-xif-sort-fx (map-keys mods)) (at ictx 0) nil) nil))
+         (ntoks (xal-tgen-tokens fs own toks)))
+    (if (or (null fs) (fx= (len ntoks) (len toks)) (fx> rounds 64))
+      (vec mods sigs ntoks fs)
+      (let* ((bin (xal-xif-names-bin (xal-sort-str-list (map-keys ntoks)) nil))
+             (r (xal-xif-scan-cands bin 0 (len bin) self ictx mods sigs))
+             (seed (xal-xif-closure-seed (map-keys (at r 1)) (at ictx 2) (map-keys (at r 0)) (at ictx 0) nil))
+             (m2 (xal-xif-meta-closure seed self ictx (at r 0))))
+        (xal-tgen-extend self ictx m2 (at r 1) ntoks (fx+ rounds 1) own)))))
+
+;; Adds the names of a packed `[u32 len, name]*` table to a set: applied to a unit's XSG8 pruned references, the
+;; names it both references and defines itself (public, `def-` and module members alike).
+(def xal-tgen-bin-names ((bin str) (pos i64) (n i64) acc) -> xal-StrSet
+  (if (fx>= pos n)
+    acc
+    (bind (nm np) (xal-read-str-at bin pos)
+      (xal-tgen-bin-names bin np n (put acc nm t)))))
+
+;; Adds the extern entries of a template link map that a unit's externs alist does not already carry.
+(def xal-tgen-add-externs ((exts (list xal-StrAnyPair)) (lm (map str any))) -> (list xal-StrAnyPair)
+  (if (fx= (len lm) 0)
+    exts
+    (let ((have (xal-tgen-ext-names exts (map))))
+      (xal-tgen-add-externs-loop (map-keys lm) lm have exts))))
+
+;; The names of an externs alist.
+(def xal-tgen-ext-names ((exts (list xal-StrAnyPair)) (acc xal-StrSet)) -> xal-StrSet
+  (if (null exts) acc (xal-tgen-ext-names (cdr exts) (put acc (car (car exts)) t))))
+
+;; Appends every link-map entry whose name `have` lacks.
+(def xal-tgen-add-externs-loop ((ks xal-StrList) (lm (map str any)) (have xal-StrSet) (acc (list xal-StrAnyPair))) -> (list xal-StrAnyPair)
+  (if (null ks)
+    acc
+    (xal-tgen-add-externs-loop (cdr ks) lm have
+      (if (has have (car ks)) acc (cons (cons (car ks) (get lm (car ks))) acc)))))
+
+;; A COMDAT symbol: the function or closure symbol of a compiler-generated `__xat_` definition (a template instance
+;; or impl helper). No source definition can spell such a name (compiler and linker reject it), and every unit derives
+;; it identically from one published template and the manifest's single impl per `(trait, type)`.
+(def xal-comdat-sym-p ((sym str)) -> bool
+  (and (or (string-eq-at sym 0 "xfn:") (string-eq-at sym 0 "xclo:"))
+       (fx>= (string-find sym "__xat_" 0) 0)))
+
+;; Lowercase function name a `xfn:` / `xclo:` symbol carries (the CAP_EXPORT / UNIQ_EXPORT key).
+(def xal-dup-sym-fn ((sym str)) -> str
+  (string-downcase (sub sym (if (string-eq-at sym 0 "xfn:") 4 5) (len sym))))
+
+;; Two definers of one COMDAT symbol must export the same capability, uniqueness and (Wave-T18) borrow masks for it.
+(def xal-comdat-agree-p ((sym str) (a vec) (b vec)) -> bool
+  (let ((fn (xal-dup-sym-fn sym)))
+    (and (xal-t18c-comdat-bor-agree-p fn a b)
+         (equal (get (xal-unpack-u64-map (at a 18)) fn) (get (xal-unpack-u64-map (at b 18)) fn))
+         (equal (get (xal-unpack-u64-map (at a 16)) fn) (get (xal-unpack-u64-map (at b 16)) fn)))))
+
+;; Wave-T15 (Section 3.6): two definers of one COMDAT symbol fold only when both record a generated-body identity
+;; for it and the identities are equal; a missing or differing identity is a link error, never a fold. The compiler
+;; records the identity as the `__xat_gid:<fn>` entry of the object's CAP_EXPORT table (`xa-trmp-fmt-gen-idents`),
+;; a name no function can take, so every object format and cache path carries it unchanged.
+(def xal-comdat-ident-p ((sym str) (a vec) (b vec)) -> bool
+  (let* ((k (cat "__xat_gid:" (xal-dup-sym-fn sym)))
+         (ia (get (xal-unpack-u64-map (at a 18)) k))
+         (ib (get (xal-unpack-u64-map (at b 18)) k)))
+    (and (not (null ia)) (not (null ib)) (equal ia ib))))
+
+;; Checks one packed `[u32 off, u32 slen, sym]*` definition table of user object `idx` against the owners seen so far.
+(def xal-dup-syms-bin ((bin str) (pos i64) (n i64) (idx i64) (obj vec) (owners xal-IntMap) (objs xal-IdxVecMap)) -> vec
+  (if (fx>= pos n)
+    (vec owners nil)
+    (let* ((slen (xal-read-u32-at bin (fx+ pos 4)))
+           (s0 (fx+ pos 8))
+           (sym (xal-read-slice-at bin s0 slen "def sym"))
+           (prev (if (or (string-eq-at sym 0 "xfn:") (string-eq-at sym 0 "xclo:")) (get owners sym) nil)))
+      (cond
+        ((or (null prev) (fx= prev idx))
+         (xal-dup-syms-bin bin (fx+ s0 slen) n idx obj
+           (if (or (string-eq-at sym 0 "xfn:") (string-eq-at sym 0 "xclo:")) (put owners sym idx) owners) objs))
+        ((not (xal-comdat-sym-p sym))
+         (vec owners (cat "Link error: symbol " sym " is defined by both units " (at (get objs prev) 0) " and " (at obj 0))))
+        ((not (xal-comdat-agree-p sym (get objs prev) obj))
+         (vec owners (cat "Link error: template instance " sym " has different capability or uniqueness exports in units "
+                          (at (get objs prev) 0) " and " (at obj 0))))
+        ((not (xal-comdat-ident-p sym (get objs prev) obj))
+         (vec owners (cat "Link error: generated symbol " sym " differs between " (at (get objs prev) 0) " and " (at obj 0))))
+        (t (xal-dup-syms-bin bin (fx+ s0 slen) n idx obj owners objs))))))
+
+;; Walks every user object's global text and deferred closure definitions in manifest order (`xal-check-dup-syms`).
+(def xal-dup-syms-loop ((iobjs (list xal-IdxObjPair)) (owners xal-IntMap) (objs xal-IdxVecMap)) -> any
+  (if (null iobjs)
+    nil
+    (let* ((idx (car (car iobjs)))
+           (obj (cdr (car iobjs))))
+      (if (or (at obj 2) (not (xal-obj-has-local-pfx (at obj 0))))
+        (xal-dup-syms-loop (cdr iobjs) owners objs)
+        (let* ((objs1 (put objs idx obj))
+               (r1 (xal-dup-syms-bin (at obj 7) 0 (len (at obj 7)) idx obj owners objs1))
+               (r2 (if (at r1 1) r1 (xal-dup-syms-bin (at obj 15) 0 (len (at obj 15)) idx obj (at r1 0) objs1))))
+          (if (at r2 1) (at r2 1) (xal-dup-syms-loop (cdr iobjs) (at r2 0) objs1)))))))
+
+;; Rejects a function or closure symbol two user units both define, except a COMDAT `__xat_` duplicate whose
+;; exports agree; the layout passes then keep its first definition (`xal-reg-defs-loop`, `xal-scan-xclo-defs-loop`).
+;; Returns an error string or nil.
+(def xal-check-dup-syms ((iobjs (list xal-IdxObjPair))) -> any
+  (xal-dup-syms-loop iobjs (map) (map)))
+
+;; Capability mask of an `S` stub's trailing capability spec (the form before its `nil` body), or 0.
+(def xal-stub-cap-mask (stub) -> i64
+  (let* ((n (if (xal-xif-proper-list-p stub) (xal-list-len stub) 0))
+         (c (if (fx>= n 5) (nth (fx- n 2) stub) nil)))
+    (cond
+      ((xal-tgen-bang-p c) (xal-cap-tok-mask (string-downcase (str c))))
+      ((and (pairp c) (xal-tgen-cap-spec-p c)) (xal-stub-cap-list-mask c 0))
+      (t 0))))
+
+;; Sum of the masks of a list of `!cap` symbols.
+(def xal-stub-cap-list-mask (cs (acc i64)) -> i64
+  (if (null cs) acc (xal-stub-cap-list-mask (cdr cs) (fxor acc (xal-cap-tok-mask (string-downcase (str (car cs))))))))
+
+;; Seeds the capability masks of the Wave-T9C impl helpers (`__xat_impl_*`) from their `S` stubs. No source scan sees a
+;; lowered impl name, so without this a caller's extern for an effectful impl method carries mask 0 and either fails
+;; the link-time CAP_EXPORT equality or misses the caller's compile-time capability check.
+(def xal-xif-seed-impl-caps ((names xal-StrList) (smap xal-VecMap) (cmap xal-IntMap)) -> xal-IntMap
+  (if (null names)
+    cmap
+    (let ((nm (car names)))
+      (xal-xif-seed-impl-caps (cdr names) smap
+        (if (and (string-eq-at nm 0 "__xat_impl_") (not (has cmap nm)))
+          (let* ((r (try-parse-lisp (at (get smap nm) 2)))
+                 (st (if (and (eq (at r 0) 'ok) (pairp (at r 1))) (car (at r 1)) nil))
+                 (cm (if (null st) 0 (xal-stub-cap-mask st))))
+            (if (fx> cm 0) (put cmap nm cm) cmap))
+          cmap)))))
+
+;; Stdlib-override set `acc` plus every XIF1 signature name that user units `i..n-1` publish over a stdlib export. A
+;; generated struct, ADT or newtype helper (`get-or` of `(newtype Get i64 or)`) overrides the stdlib function at link
+;; time like a top-level `def`, but only the `def` reaches the source scan's override set.
+(def xal-sig-stdlib-overrides ((i i64) (n i64) (imap xal-IdxVecMap) (std xal-IntMap) (acc xal-StrSet)) -> xal-StrSet
+  (if (fx>= i n)
+    acc
+    (xal-sig-stdlib-overrides (fx+ i 1) n imap std (xal-sig-overrides-of (at (get imap i) 2) std acc))))
+
+;; One unit's signature loop of `xal-sig-stdlib-overrides`.
+(def xal-sig-overrides-of ((sigs xal-VecList) (std xal-IntMap) (acc xal-StrSet)) -> xal-StrSet
+  (if (null sigs)
+    acc
+    (let ((low (string-downcase (at (car sigs) 0))))
+      (xal-sig-overrides-of (cdr sigs) std (if (has std low) (put acc low t) acc)))))
+
+;; Gives each signature of `smap` that overrides a stdlib function without a scanned `def` (in `ovr`, not in `sovr`) its
+;; own arity and drops the stdlib's unique, capability and borrow masks, as `xal-merge-top-ord-bin` does for a `def`,
+;; so a caller's extern for such a helper is checked against the helper it links to, not the stdlib function.
+(def xal-sig-override-sigs ((names xal-StrList) (smap xal-VecMap) (ovr xal-StrSet) (sovr xal-StrSet)
+                            (gmap xal-IntMap) (umap xal-IntMap) (cmap xal-IntMap))
+  (if (null names)
+    (values gmap umap cmap)
+    (let* ((nm (car names))
+           (low (string-downcase nm)))
+      (if (and (has ovr low) (not (has sovr low)))
+        (xal-sig-override-sigs (cdr names) smap ovr sovr (put gmap nm (at (get smap nm) 1))
+          (if (has umap nm) (del umap nm) umap) (xal-t18c-del-bor (if (has cmap nm) (del cmap nm) cmap) nm))
+        (xal-sig-override-sigs (cdr names) smap ovr sovr gmap umap cmap)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Expanded target parity: aarch64-apple-ios, aarch64-apple-ios-sim, x86_64-pc-windows-msvc
+;;; ---------------------------------------------------------------------------
+
+;; Encode an unsigned 32-bit big-endian integer as a 4-byte binary string for COFF `.lib` linker member `/`.
+(def- xal-coff-u32be ((v i64)) -> str
+  (xal-bytes-of
+    (list (fxand (fxshr v 24) 255)
+          (fxand (fxshr v 16) 255)
+          (fxand (fxshr v 8) 255)
+          (fxand v 255))))
+
+;; Validate a Win64 x86-64 COFF `.obj` header (`IMAGE_FILE_MACHINE_AMD64 == 0x8664` and in-bounds symbol table).
+(def- xal-coff-x64-valid-p ((bs str)) -> bool
+  (let ((n (len bs)))
+    (if (fx< n 20)
+      nil
+      (let* ((mach (xal-elf-u16le bs 0))
+             (sym-off (xal-u32-le bs 8))
+             (nsyms (xal-u32-le bs 12)))
+        (and (fx= mach 34404)
+             (or (fx= sym-off 0)
+                 (and (fx>= sym-off 20)
+                      (fx<= (fx+ sym-off (fx* nsyms 18)) n))))))))
+
+;; Decode a COFF symbol name at `pos` (8-byte inline short name or `strtab-off + offset` long name within `strtab-end`).
+(def- xal-coff-sym-name ((bs str) (pos i64) (strtab-off i64) (strtab-end i64)) -> str
+  (if (fx= (xal-u32-le bs pos) 0)
+    (let* ((rel (xal-u32-le bs (fx+ pos 4)))
+           (soff (fx+ strtab-off rel)))
+      (if (or (fx< rel 4) (fx>= soff strtab-end))
+        ""
+        (let ((nul (bytes-find-byte-in bs soff strtab-end 0)))
+          (sub bs soff (if (fx>= nul soff) nul strtab-end)))))
+    (let* ((lim (fx+ pos 8))
+           (nul (bytes-find-byte-in bs pos lim 0)))
+      (sub bs pos (if (fx>= nul pos) nul lim)))))
+
+;; Collect all defined external symbol names (`SectionNumber > 0`, `StorageClass == 2`) from a COFF `.obj`.
+(def- xal-coff-ext-syms-loop ((bs str) (sym-off i64) (nsyms i64) (strtab-off i64) (strtab-end i64) (idx i64) (acc xal-StrList)) -> xal-StrList
+  (if (fx>= idx nsyms)
+    (reverse acc)
+    (let* ((pos (fx+ sym-off (fx* idx 18)))
+           (sec (xal-elf-u16le bs (fx+ pos 12)))
+           (sclass (at bs (fx+ pos 16)))
+           (naux (at bs (fx+ pos 17)))
+           (next-idx (fx+ idx (fx+ 1 naux))))
+      (if (and (fx> sec 0) (fx< sec 32768) (fx= sclass 2))
+        (let ((nm (xal-coff-sym-name bs pos strtab-off strtab-end)))
+          (xal-coff-ext-syms-loop bs sym-off nsyms strtab-off strtab-end next-idx
+            (if (fx> (len nm) 0) (cons nm acc) acc)))
+        (xal-coff-ext-syms-loop bs sym-off nsyms strtab-off strtab-end next-idx acc)))))
+
+;; Right-pad `s` with ASCII spaces to exact width `w` (truncating if longer) for `ar` headers.
+(def- xal-coff-sp-pad ((s str) (w i64) (acc xal-StrList)) -> str
+  (let ((n (len s)))
+    (cond
+      ((fx>= n w) (sub s 0 w))
+      ((fx= (fx+ n (xal-list-len acc)) w) (cat s (bytes-concat acc)))
+      (t (xal-coff-sp-pad s w (cons " " acc))))))
+
+;; Format a 60-byte standard `ar` member header for COFF `.lib` archives.
+(def- xal-coff-ar-hdr ((name str) (sz i64) (mode str)) -> str
+  (cat (xal-coff-sp-pad name 16 nil)
+       "0           "
+       "0     "
+       "0     "
+       (xal-coff-sp-pad mode 8 nil)
+       (xal-coff-sp-pad (str sz) 10 nil)
+       "`\n"))
+
+;; Repeat `u32be(off)` `cnt` times for the COFF `.lib` first-linker member offset table.
+(def- xal-coff-rep-off ((off-b str) (cnt i64) (acc xal-StrList)) -> str
+  (if (fx<= cnt 0) (bytes-concat acc) (xal-coff-rep-off off-b (fx- cnt 1) (cons off-b acc))))
+
+;; Concatenate `syms` as NUL-terminated strings for the COFF `.lib` first-linker member string table.
+(def- xal-coff-nul-join ((syms xal-StrList) (acc xal-StrList)) -> str
+  (if (null syms)
+    (bytes-concat (reverse acc))
+    (xal-coff-nul-join (cdr syms) (cons (bytes-byte 0) (cons (car syms) acc)))))
+
+;; Pack a single Win64 COFF `.obj` into a standard COFF `.lib` archive (`!<arch>\n` + `/` linker member + `<name>/`).
+(def- xal-coff-lib-pack ((member-name str) (obj-bytes str)) -> str
+  (let* ((n (len obj-bytes))
+         (sym-off (xal-u32-le obj-bytes 8))
+         (nsyms (xal-u32-le obj-bytes 12))
+         (strtab-off (fx+ sym-off (fx* nsyms 18)))
+         (strtab-sz (if (fx<= (fx+ strtab-off 4) n) (xal-u32-le obj-bytes strtab-off) 0))
+         (strtab-end (if (fx< strtab-sz 4)
+                       strtab-off
+                       (let ((e (fx+ strtab-off strtab-sz))) (if (fx< e n) e n))))
+         (syms (if (and (fx> sym-off 0) (fx> nsyms 0))
+                 (xal-coff-ext-syms-loop obj-bytes sym-off nsyms strtab-off strtab-end 0 nil)
+                 nil))
+         (cnt (xal-list-len syms))
+         (str-tbl (xal-coff-nul-join syms nil))
+         (toc-len (fx+ 4 (fx+ (fx* cnt 4) (len str-tbl))))
+         (toc-pad (if (fx= (fxand toc-len 1) 1) "\n" ""))
+         (mem-off (fx+ 68 (fx+ toc-len (len toc-pad))))
+         (toc-body (cat (xal-coff-u32be cnt) (xal-coff-rep-off (xal-coff-u32be mem-off) cnt nil) str-tbl))
+         (obj-pad (if (fx= (fxand n 1) 1) "\n" "")))
+    (bytes-concat
+      (list "!<arch>\n"
+            (xal-coff-ar-hdr "/" toc-len "0")
+            toc-body
+            toc-pad
+            (xal-coff-ar-hdr (cat member-name "/") n "100644")
+            obj-bytes
+            obj-pad))))
+
+;; Build `xa-compile-air-obj-cli` argv for iOS (`--lib` enforced), iOS-Sim (`--lib`), or Win64 COFF targets.
+(def- xal-ext-obj-argv ((comp-bin str) (target str) (tc-mode str) (in-flag str) (in-val str) (out-obj str)
+                        (cwd str) (dbg-srcs xal-StrList)) -> xal-StrList
+  (let* ((is-ios (or (equal target "aarch64-apple-ios") (equal target "aarch64-apple-ios-sim")))
+         (b0 (append (list comp-bin "--call" "xa-compile-air-obj-cli" "--" "--target" target)
+                     (if is-ios (list "--lib" "--out-obj" out-obj) (list "--out-obj" out-obj))))
+         (b1 (if (xal-o2-mode-p tc-mode) (append b0 (list "-O2")) (append b0 (list "-O1"))))
+         (b2 (cond
+               ((fx>= (string-find tc-mode "strict" 0) 0) (append b1 (list "--strict-types")))
+               ((fx>= (string-find tc-mode "notc" 0) 0) (append b1 (list "--no-typecheck")))
+               (t b1)))
+         (b3 (if (fx>= (string-find tc-mode "verify-ir" 0) 0) (append b2 (list "--verify-ir")) b2))
+         (b4 (if (fx>= (string-find tc-mode "+fp-contract=fast" 0) 0) (append b3 (list "--fp-contract=fast")) b3))
+         (lse (if is-ios (xal-a64-lse-dd-flag tc-mode) nil))
+         (dp (if is-ios (xal-a64-dp-dd-flag tc-mode) nil))
+         (b5 (if lse (append b4 (list lse)) b4))
+         (b6 (if dp (append b5 (list dp)) b5))
+         (dflags (xal-dbg-obj-cli-flags tc-mode cwd dbg-srcs))
+         (b7 (if dflags (append b6 dflags) b6)))
+    (append b7 (list in-flag in-val))))
+
+;; Compile or reuse the cached iOS Mach-O `.o` or Win64 COFF `.obj` using the verified compiler snapshot and
+;; TOCTOU-free staged source copies, with key-bound SHA-256 verification and mode-0600 atomic cache publication.
+(def- xal-ext-ensure-obj ((target str) (topo-idxs (list i64)) (fvec vec) (ord-hashes xal-StrList)
+                          (src-map any) (compiler vec) (tc-mode str) (cache-dir str)) (!io !fs !exec !try)
+  (let* ((is-win (equal target "x86_64-pc-windows-msvc"))
+         (comp-key (at compiler 1))
+         (dbg-p (xal-dbg-mode-p tc-mode))
+         (cwd (if dbg-p (xal-dbg-cwd) ""))
+         (abs-paths (if dbg-p (xal-dbg-abs-paths cwd (xal-macho-idx-field topo-idxs fvec 1 nil) nil) nil))
+         (dbg-srcs (if dbg-p (reverse abs-paths) nil))
+         (okey (if dbg-p
+                 (xal-hash16-multi
+                   (cons "ext-obj-dbg-v1"
+                     (cons comp-key (cons target (cons tc-mode (cons cwd (append abs-paths ord-hashes)))))))
+                 (xal-hash16-multi (cons "ext-obj-v1" (cons comp-key (cons target (cons tc-mode ord-hashes)))))))
+         (pfx (if is-win "coff_" "ios_"))
+         (ext (if is-win ".obj" ".o"))
+         (dom (if is-win "COFF-OBJ-V1\n" "IOS-OBJ-V1\n"))
+         (obj-path (xal-path-join cache-dir (cat pfx okey ext)))
+         (sha-path (xal-path-join cache-dir (cat pfx okey ".sha256")))
+         (c-obj (xal-read-input obj-path))
+         (c-sha (xal-read-input sha-path))
+         (valid-c (and (stringp c-obj) (if is-win (xal-coff-x64-valid-p c-obj) (xal-macho-arm64-valid-p c-obj))))
+         (hit-p (and valid-c (stringp c-sha) (equal (xal-sha256-hex (cat dom okey "\n" c-obj)) c-sha))))
+    (if hit-p
+      (values obj-path c-obj t nil)
+      (let* ((snap0 (at compiler 0))
+             (comp-bytes (vec-get-or compiler 7 nil))
+             (comp-bin (cond
+                         ((and (stringp snap0) (fx> (len snap0) 0)) snap0)
+                         ((stringp comp-bytes) (xal-ensure-cached-compiler-snap cache-dir comp-key comp-bytes))
+                         (t nil))))
+        (if (null comp-bin)
+          (values nil nil nil (cat "Cannot materialize private compiler snapshot for " target " build"))
+          (let* ((tmp-tag (str (sys-time-ns)))
+                 (stage-dir (cat obj-path ".src." tmp-tag)))
+            (if (not (sys-mkdir stage-dir))
+              (values nil nil nil (cat "Cannot create private source staging directory: " stage-dir))
+              (bind (staged-paths serr) (xal-macho-stage-srcs topo-idxs fvec src-map stage-dir 0 nil)
+                (if serr
+                  (progn (xal-macho-unlink-list staged-paths) (xal-rm-empty-stage stage-dir) (values nil nil nil serr))
+                  (let* ((tmp-obj (cat obj-path ".tmp." tmp-tag))
+                         (single-p (and (pairp staged-paths) (null (cdr staged-paths))))
+                         (tmp-man (if single-p nil (cat obj-path ".man." tmp-tag)))
+                         (_wm (if tmp-man (bytes-write-file (bytes-concat (xal-macho-man-lines staged-paths nil)) tmp-man 384) nil))
+                         (argv (xal-ext-obj-argv comp-bin target tc-mode (if tmp-man "--aln-manifest" "--file")
+                                 (or tmp-man (car staged-paths)) tmp-obj cwd dbg-srcs))
+                         (ex (sys-exec argv "")))
+                    (if tmp-man (sys-unlink tmp-man) nil)
+                    (xal-macho-unlink-list staged-paths)
+                    (xal-rm-empty-stage stage-dir)
+                    (if (not (fx= (car ex) 0))
+                      (progn (sys-unlink tmp-obj) (values nil nil nil (cat target " object compile failed: " (nth 2 ex) (cadr ex))))
+                      (let ((bs (xal-read-input tmp-obj)))
+                        (if (not (and (stringp bs) (if is-win (xal-coff-x64-valid-p bs) (xal-macho-arm64-valid-p bs))))
+                          (progn (sys-unlink tmp-obj) (values nil nil nil (cat "Invalid object emitted for " target)))
+                          (let* ((dig (xal-sha256-hex (cat dom okey "\n" bs)))
+                                 (tmp-sha (cat sha-path ".tmp." tmp-tag))
+                                 (ch-ok (fx= (car (sys-exec (list "/bin/chmod" "0600" tmp-obj) "")) 0))
+                                 (pub-ok (and ch-ok
+                                              (bytes-write-file dig tmp-sha 384)
+                                              (sys-rename tmp-obj obj-path)
+                                              (sys-rename tmp-sha sha-path))))
+                            (if pub-ok
+                              (values obj-path bs nil nil)
+                              (progn
+                                (xa-try (lambda () (sys-unlink tmp-obj)))
+                                (xa-try (lambda () (sys-unlink tmp-sha)))
+                                (values nil nil nil (cat "Cannot publish cached object: " obj-path))))))))))))))))))
+
+;; Build deterministic JSON link plan sidecar for iOS, iOS-Sim, or Win64 cached static libraries.
+(def- xal-ext-link-plan-json ((target str) (out-path str) (obj-path str) (parse-hits i64) (parse-misses i64) (obj-hit bool) (dbg-p bool)) -> str
+  (let* ((cmd (cond
+                ((equal target "aarch64-apple-ios")
+                 (list "clang" "-arch" "arm64" "-mios-version-min=17.0" "-Wl,-dead_strip" out-path))
+                ((equal target "aarch64-apple-ios-sim")
+                 (list "clang" "-arch" "arm64" "-mios-simulator-version-min=17.0" "-Wl,-dead_strip" out-path))
+                (dbg-p
+                 (list "lld-link" "/nologo" "/debug:dwarf" "/subsystem:console" out-path "kernel32.lib" "ws2_32.lib" "bcrypt.lib" "libcmt.lib"))
+                (t
+                 (list "lld-link" "/nologo" "/subsystem:console" out-path "kernel32.lib" "ws2_32.lib" "bcrypt.lib" "libcmt.lib")))))
+    (bytes-concat
+      (list "{\n"
+            "  \"target\": " (xal-json-str target) ",\n"
+            "  \"archive\": " (xal-json-str out-path) ",\n"
+            "  \"object\": " (xal-json-str obj-path) ",\n"
+            "  \"link_cmd\": " (xal-macho-json-arr cmd nil) ",\n"
+            "  \"mod_parse_hits\": " (str parse-hits) ",\n"
+            "  \"mod_parse_misses\": " (str parse-misses) ",\n"
+            "  \"obj_hit\": " (if obj-hit "true" "false") ",\n"
+            "  \"debug\": " (if dbg-p "true" "false") "\n"
+            "}\n"))))
+
+;; Incremental cached static-library builder for `aarch64-apple-ios`, `aarch64-apple-ios-sim`, and `x86_64-pc-windows-msvc`.
+;; Emits an 8-byte aligned Apple/BSD `__.SYMDEF SORTED` `.a` (iOS/iOS-sim, `--lib`) or standard COFF `.lib` (Win64).
+(def xal-build-ext-target-manifest ((target str) (manifest-path str) (out-path str) (compiler vec) (cache-dir str)
+                                    (wb-pair xal-IntPair) (t-tot0 i64)) (!io !fs !exec !actors !try)
+  (let* ((nw (if (fx<= (car wb-pair) 0) 4 (car wb-pair)))
+         (comp-key (at compiler 1))
+         (compiler-label (at compiler 2))
+         (key-path (vec-get-or compiler 5 nil))
+         (staging-dir (vec-get-or compiler 6 nil))
+         (stage-info (vec-get-or compiler 8 nil))
+         (pre-upaths (vec-get-or compiler 9 nil))
+         (tc-mode (vec-get-or compiler 10 ""))
+         (acr-m (xal-acr-mode-of tc-mode))
+         (is-win (equal target "x86_64-pc-windows-msvc"))
+         (t-scan0 (sys-time-ns)))
+    (if (not (equal acr-m ""))
+      (xal-fail-staged stage-info (cat "--acr / --acr-coop is not supported on --target " target " in alien-link"))
+      (bind (user-paths merr) (if pre-upaths (values pre-upaths nil) (xal-read-manifest manifest-path))
+        (if merr
+          (xal-fail-staged stage-info merr)
+          (let* ((plan-p (cat out-path (if is-win ".win64-link.json" ".ios-link.json")))
+                 (plan-err (xal-macho-plan-safe-err plan-p cache-dir key-path staging-dir
+                             compiler-label manifest-path user-paths)))
+            (if plan-err
+              (xal-fail-staged stage-info plan-err)
+              (bind (fstats src-map ferr) (xal-hash-all-sources-with-srcs user-paths nw)
+                (if ferr
+                  (xal-fail-staged stage-info ferr)
+                  (let* ((fvec (apply vec fstats))
+                         (n-user (vec-len fvec)))
+                    (bind (metas mod-owner parse-hits parse-misses)
+                        (xal-macho-load-metas-loop 0 n-user fvec src-map comp-key cache-dir nil (map) 0 0)
+                      (let* ((scan-ns (fx- (sys-time-ns) t-scan0))
+                             (t-comp0 (sys-time-ns))
+                             (topo-idxs (xal-macho-topo-all 0 n-user metas mod-owner (map) nil))
+                             (ord-hashes (xal-macho-idx-field topo-idxs fvec 4 nil)))
+                        (bind (obj-path obj-bytes obj-hit oerr)
+                            (xal-ext-ensure-obj target topo-idxs fvec ord-hashes src-map compiler tc-mode cache-dir)
+                          (if oerr
+                            (xal-fail-staged stage-info oerr)
+                            (let* ((comp-ns (fx- (sys-time-ns) t-comp0))
+                                   (t-lnk0 (sys-time-ns))
+                                   (ar-bytes (if is-win
+                                               (xal-coff-lib-pack "app.obj" obj-bytes)
+                                               (xal-bsd-ar-pack "app.o" obj-bytes)))
+                                   (plan-json (xal-ext-link-plan-json target out-path obj-path parse-hits parse-misses obj-hit (xal-dbg-mode-p tc-mode)))
+                                   (link-err (xal-macho-publish-pair out-path ar-bytes plan-p plan-json stage-info)))
+                              (if link-err
+                                (xal-fail-staged stage-info link-err)
+                                (let* ((lnk-ns (fx- (sys-time-ns) t-lnk0))
+                                       (tot-ns (fx- (sys-time-ns) t-tot0))
+                                       (out-bs (or (xal-read-input out-path) ""))
+                                       (out-sz (len out-bs)))
+                                  (xal-cleanup-stage-info stage-info)
+                                  (values
+                                    (vec out-path manifest-path compiler-label cache-dir
+                                         n-user n-user nil parse-hits parse-misses parse-hits parse-misses obj-hit nil
+                                         (fx/ (fx+ scan-ns 50000) 100000)
+                                         (fx/ (fx+ comp-ns 50000) 100000)
+                                         0
+                                         (fx/ (fx+ lnk-ns 50000) 100000)
+                                         (fx/ (fx+ tot-ns 50000) 100000)
+                                         out-sz (len obj-bytes) 0 0 0 0 0
+                                         target plan-p)
+                                    nil))))))))))))))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Whole-Program Cached Linux ELF64 `-g` (DWARF) Builder
+;;; ---------------------------------------------------------------------------
+
+;; True when `tc-mode` carries the `-g` / `--debug-info` (`+dbg`) flag.
+(def xal-dbg-mode-p ((tc-mode str)) -> bool
+  (fx>= (string-find tc-mode "+dbg" 0) 0))
+
+;; Convert one lowercase/uppercase hex ASCII byte to 0..15, or -1 if invalid.
+(def- xal-dbg-hex-val ((c i64)) -> i64
+  (cond
+    ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+    (t -1)))
+
+;; Decode a hex-encoded byte string `s` from `i` to `n`.
+(def- xal-dbg-hex-decode ((s str) (i i64) (n i64) (acc xal-StrList)) -> str
+  (if (fx>= (fx+ i 1) n)
+    (bytes-concat (reverse acc))
+    (let ((hi (xal-dbg-hex-val (at s i)))
+          (lo (xal-dbg-hex-val (at s (fx+ i 1)))))
+      (if (or (fx< hi 0) (fx< lo 0))
+        (bytes-concat (reverse acc))
+        (xal-dbg-hex-decode s (fx+ i 2) n (cons (bytes-byte (fxor (fxshl hi 4) lo)) acc))))))
+
+;; Extract all `+dmap:<hex>` `--debug-prefix-map` `(old . new)` pairs from `tc-mode` in CLI order.
+(def- xal-dbg-extract-maps ((tc-mode str) (pos i64) (acc (list xal-StrPair))) -> (list xal-StrPair)
+  (let ((hit (string-find tc-mode "+dmap:" pos)))
+    (if (fx< hit 0)
+      (reverse acc)
+      (let* ((hs (fx+ hit 6))
+             (nxt (string-find tc-mode "+" hs))
+             (he (if (fx< nxt 0) (len tc-mode) nxt))
+             (raw (xal-dbg-hex-decode (sub tc-mode hs he) 0 (fx- he hs) nil))
+             (eqp (string-find raw "=" 0))
+             (acc2 (if (fx> eqp 0) (cons (cons (sub raw 0 eqp) (sub raw (fx+ eqp 1) (len raw))) acc) acc)))
+        (xal-dbg-extract-maps tc-mode he acc2)))))
+
+;; Format `s` as an Alien double-quoted string literal escaping `\`, `"`, `\n`, `\r`, `\t` and dropping raw controls.
+(def- xal-dbg-lisp-str-loop ((s str) (i i64) (n i64) (acc xal-StrList)) -> str
+  (if (fx>= i n)
+    (cat "\"" (bytes-concat (reverse acc)) "\"")
+    (let ((c (at s i)))
+      (xal-dbg-lisp-str-loop s (fx+ i 1) n
+        (cond
+          ((fx= c 92) (cons "\\\\" acc))
+          ((fx= c 34) (cons "\\\"" acc))
+          ((fx= c 10) (cons "\\n" acc))
+          ((fx= c 13) (cons "\\r" acc))
+          ((fx= c 9) (cons "\\t" acc))
+          ((or (fx< c 32) (fx= c 127)) acc)
+          (t (cons (bytes-byte c) acc)))))))
+
+;; Format a list of strings as an Alien string list literal `("a" "b" ...)`.
+(def- xal-dbg-lisp-slist ((xs xal-StrList) (acc xal-StrList)) -> str
+  (if (null xs)
+    (cat "(" (bytes-concat (reverse acc)) ")")
+    (xal-dbg-lisp-slist (cdr xs)
+      (cons (cat (if (null acc) "" " ") (xal-dbg-lisp-str-loop (car xs) 0 (len (car xs)) nil)) acc))))
+
+;; Format a list of `(old . new)` pairs as an Alien alist literal `(("old" . "new") ...)`.
+(def- xal-dbg-lisp-plist ((ps (list xal-StrPair)) (acc xal-StrList)) -> str
+  (if (null ps)
+    (cat "(" (bytes-concat (reverse acc)) ")")
+    (let ((p (car ps)))
+      (xal-dbg-lisp-plist (cdr ps)
+        (cons (cat (if (null acc) "" " ") "("
+                   (xal-dbg-lisp-str-loop (car p) 0 (len (car p)) nil) " . "
+                   (xal-dbg-lisp-str-loop (cdr p) 0 (len (cdr p)) nil) ")")
+              acc)))))
+
+;; Resolve the current working directory via `pwd`, falling back to `"/"`.
+(def- xal-dbg-cwd () -> str (!exec !try)
+  (let* ((r (sys-exec (list "pwd") ""))
+         (o (cadr r)))
+    (if (and (fx= (car r) 0) (fx> (len o) 1))
+      (sub o 0 (fx- (len o) 1))
+      "/")))
+
+;; Make relative paths absolute against `cwd` while preserving manifest order.
+(def- xal-dbg-abs-paths ((cwd str) (ps xal-StrList) (acc xal-StrList)) -> xal-StrList
+  (if (null ps)
+    (reverse acc)
+    (let* ((p (car ps))
+           (ap (if (and (fx> (len p) 0) (fx= (at p 0) 47)) p (xal-path-join cwd p))))
+      (xal-dbg-abs-paths cwd (cdr ps) (cons ap acc)))))
+
+;; Collect source hashes from `fvec` in manifest order `0..n-1`.
+(def- xal-dbg-ordered-hashes ((fvec vec) (i i64) (n i64) (acc xal-StrList)) -> xal-StrList
+  (if (fx>= i n)
+    (reverse acc)
+    (xal-dbg-ordered-hashes fvec (fx+ i 1) n (cons (at (at fvec i) 4) acc))))
+
+;; True when `bs` begins with a valid 64-byte ELF header (`\x7fELF`).
+(def- xal-dbg-elf-valid-p ((bs any)) -> bool
+  (and (stringp bs) (fx>= (len bs) 64)
+       (fx= (at bs 0) 127) (fx= (at bs 1) 69) (fx= (at bs 2) 76) (fx= (at bs 3) 70)))
+
+;; Build compiler argv for Linux ELF64 `-g` build using the verified compiler snapshot, placing compiler-side flags after `--`.
+(def- xal-dbg-compile-argv ((comp-bin str) (target str) (tc-mode str) (man-path str) (out-elf str) (dbg-spec str)) -> xal-StrList
+  (let* ((is-a64 (equal target "aarch64-linux"))
+         (o2 (xal-o2-mode-p tc-mode))
+         (acr (xal-acr-mode-of tc-mode))
+         (vir (xal-verify-ir-mode-p tc-mode))
+         (plus (string-find tc-mode "+" 0))
+         (tcm (if (fx< plus 0) tc-mode (sub tc-mode 0 plus)))
+         (entry (cond
+                  ((not (equal acr "")) (if is-a64 "xa-acr-compile-a64-elf-opts" "xa-acr-compile-elf-opts"))
+                  (vir "xa-compile-air-elf-verified")
+                  (is-a64 "xa-compile-air-a64-elf-dbg")
+                  (t "xa-compile-air-m4b-elf-dbg")))
+         (args-s (cond
+                   ((not (equal acr ""))
+                    (cat "(" (if o2 "t " "nil ") (if (equal acr "acr-coop") "nil " "t ") "nil \"all\" nil " dbg-spec ")"))
+                   (vir
+                    (cat "(\"all\" t nil t " (if o2 "t " "nil ") "nil nil " (if is-a64 "t " "nil ") dbg-spec ")"))
+                   (t
+                    (cat "(\"all\" t nil t " (if o2 "t " "nil ") "nil nil " dbg-spec ")"))))
+         (b0 (list comp-bin "--call" entry "--aln-manifest" man-path "--args" args-s "--out-elf" out-elf))
+         (b1 (cond
+               ((equal tcm "strict") (append b0 (list "--strict-types")))
+               ((equal tcm "notc") (append b0 (list "--no-typecheck")))
+               (t b0)))
+         (lse (if is-a64 (xal-a64-lse-dd-flag tc-mode) nil))
+         (dp (if is-a64 (xal-a64-dp-dd-flag tc-mode) nil))
+         (fpc (fx>= (string-find tc-mode "+fp-contract=fast" 0) 0))
+         (extra (append (if vir (list "--verify-ir") nil)
+                        (append (if fpc (list "--fp-contract=fast") nil)
+                                (append (if lse (list lse) nil)
+                                        (if dp (list dp) nil))))))
+    (if extra (append b1 (cons "--" extra)) b1)))
+
+;; Re-verify every manifest source file still matches its pre-compile digest before publishing to the cache.
+(def- xal-dbg-hashes-match-p ((ps xal-StrList) (hs xal-StrList)) -> bool (!fs-ro !try)
+  (cond
+    ((null ps) (null hs))
+    ((null hs) nil)
+    ((null (xal-read-matching-source (car ps) (car hs))) nil)
+    (t (xal-dbg-hashes-match-p (cdr ps) (cdr hs)))))
+
+;; Expand both RW `PT_LOAD` `p_memsz` and the `.bss` `Elf64_Shdr` `sh_size` when `--bss-size > 180224`.
+(def- xal-dbg-patch-bss-size ((bs str) (bss-size i64)) -> (? str)
+  (xal-dbg-patch-elf-bss-size bs bss-size))
+
+;; Compile or reuse a content-addressed whole-program Linux ELF64 `-g` executable in `cache-dir` with key-bound SHA-256 verification.
+(def- xal-dbg-ensure-elf ((target str) (abs-paths xal-StrList) (ord-hashes xal-StrList) (compiler vec)
+                          (tc-mode str) (bss-size i64) (cache-dir str) (cwd str)) (!io !fs !exec !try)
+  (let* ((comp-key (at compiler 1))
+         (dkey (xal-hash16-multi
+                 (cons "elf-dbg-v2"
+                   (cons comp-key (cons target (cons tc-mode (cons (str bss-size) (cons cwd (append abs-paths ord-hashes)))))))))
+         (elf-path (xal-path-join cache-dir (cat "elfdbg_" dkey ".elf")))
+         (sha-path (xal-path-join cache-dir (cat "elfdbg_" dkey ".sha256")))
+         (c-elf (xal-read-input elf-path))
+         (c-sha (xal-read-input sha-path))
+         (hit-p (and (xal-dbg-elf-valid-p c-elf) (stringp c-sha)
+                     (equal (xal-sha256-hex (cat "ELF-DBG-V2\n" dkey "\n" c-elf)) c-sha))))
+    (if hit-p
+      (values c-elf t nil)
+      (let* ((snap0 (at compiler 0))
+             (comp-bytes (vec-get-or compiler 7 nil))
+             (comp-bin (cond
+                         ((and (stringp snap0) (fx> (len snap0) 0)) snap0)
+                         ((stringp comp-bytes) (xal-ensure-cached-compiler-snap cache-dir comp-key comp-bytes))
+                         (t nil))))
+        (if (null comp-bin)
+          (values nil nil "Cannot materialize private compiler snapshot for -g ELF64 build")
+          (let* ((tag (str (sys-time-ns)))
+                 (tmp-man (cat elf-path ".man." tag))
+                 (tmp-elf (cat elf-path ".tmp." tag))
+                 (tmp-sha (cat sha-path ".tmp." tag))
+                 (pmaps (xal-dbg-extract-maps tc-mode 0 nil))
+                 (dspec (cat "(" (xal-dbg-lisp-str-loop cwd 0 (len cwd) nil) " "
+                             (xal-dbg-lisp-slist (reverse abs-paths) nil) " () "
+                             (xal-dbg-lisp-plist pmaps nil) " nil)"))
+                 (wm-ok (bytes-write-file (bytes-concat (xal-macho-man-lines abs-paths nil)) tmp-man 384)))
+            (if (not wm-ok)
+              (progn
+                (xa-try (lambda () (sys-unlink tmp-man)))
+                (values nil nil "Cannot write temporary manifest for -g ELF64 build"))
+              (let ((ex (sys-exec (xal-dbg-compile-argv comp-bin target tc-mode tmp-man tmp-elf dspec) "")))
+                (xa-try (lambda () (sys-unlink tmp-man)))
+                (cond
+                  ((not (fx= (car ex) 0))
+                   (progn
+                     (xa-try (lambda () (sys-unlink tmp-elf)))
+                     (values nil nil (cat "-g ELF64 compile failed: " (nth 2 ex) (cadr ex)))))
+                  ((not (xal-dbg-hashes-match-p abs-paths ord-hashes))
+                   (progn
+                     (xa-try (lambda () (sys-unlink tmp-elf)))
+                     (values nil nil "Source changed during -g ELF64 build")))
+                  (t
+                   (let ((bs0 (xal-read-input tmp-elf)))
+                     (if (not (xal-dbg-elf-valid-p bs0))
+                       (progn
+                         (xa-try (lambda () (sys-unlink tmp-elf)))
+                         (values nil nil "Invalid ELF64 binary emitted for -g build"))
+                       (let ((bs (xal-dbg-patch-bss-size bs0 bss-size)))
+                         (if (null bs)
+                           (progn
+                             (xa-try (lambda () (sys-unlink tmp-elf)))
+                             (values nil nil "Cannot patch RW PT_LOAD p_memsz and .bss sh_size for --bss-size in -g ELF64"))
+                           (let* ((wrote-p (or (fx= bss-size 180224) (bytes-write-file bs tmp-elf 384)))
+                                  (dig (xal-sha256-hex (cat "ELF-DBG-V2\n" dkey "\n" bs)))
+                                  (ch-ok (and wrote-p (fx= (car (sys-exec (list "/bin/chmod" "0600" tmp-elf) "")) 0)))
+                                  (pub-ok (and ch-ok
+                                               (bytes-write-file dig tmp-sha 384)
+                                               (sys-rename tmp-elf elf-path)
+                                               (sys-rename tmp-sha sha-path))))
+                             (if pub-ok
+                               (values bs nil nil)
+                               (progn
+                                 (xa-try (lambda () (sys-unlink tmp-elf)))
+                                 (xa-try (lambda () (sys-unlink tmp-sha)))
+                                 (values nil nil (cat "Cannot publish cached -g ELF64 binary: " elf-path)))))))))))))))))))
+
+;; Whole-program cached Linux ELF64 `-g` builder preserving full DWARF sections across all manifest modules.
+(def xal-build-linux-dbg-manifest ((target str) (manifest-path str) (out-elf str) (compiler vec) (cache-dir str)
+                                   (wb-pair xal-IntPair) (t-tot0 i64)) (!io !fs !exec !actors !try)
+  (let* ((nw (if (fx<= (car wb-pair) 0) 4 (car wb-pair)))
+         (bss-size (cdr wb-pair))
+         (compiler-label (at compiler 2))
+         (key-path (vec-get-or compiler 5 nil))
+         (staging-dir (vec-get-or compiler 6 nil))
+         (stage-info (vec-get-or compiler 8 nil))
+         (pre-upaths (vec-get-or compiler 9 nil))
+         (tc-mode (vec-get-or compiler 10 ""))
+         (t-scan0 (sys-time-ns))
+         (plan-path (xal-path-join cache-dir (xal-plan-file-name-for target))))
+    (if (fx< bss-size 180224)
+      (xal-fail-staged stage-info "--bss-size < 180224 is not supported with -g (minimum runtime BSS is 180224)")
+      (xal-let-chain (xal-fail-staged stage-info)
+          ((bind-ok (calias cerr) (xal-output-cache-alias out-elf cache-dir key-path plan-path staging-dir))
+           (fail-if calias)
+           (bind (user-paths merr) (if pre-upaths (values pre-upaths nil) (xal-read-manifest manifest-path)))
+           (bind (alias alias-err)
+             (if (and (not merr) (null pre-upaths))
+               (xal-output-input-alias out-elf (cons compiler-label (cons manifest-path user-paths)))
+               (values nil nil)))
+           (fail-if merr)
+           (fail-if alias-err)
+           (fail-when alias (cat "XAO output aliases a build input: " alias))
+           (bind-ok (fstats src-map ferr) (xal-hash-all-sources-with-srcs user-paths nw)))
+        (let ((dup-err (xal-manifest-dup-err-with-srcs user-paths nw src-map)))
+          (if (stringp dup-err)
+            (xal-fail-staged stage-info dup-err)
+            (let* ((fvec (apply vec fstats))
+                   (n-user (vec-len fvec))
+                   (cwd (xal-dbg-cwd))
+                   (abs-paths (xal-dbg-abs-paths cwd user-paths nil))
+                   (ord-hashes (xal-dbg-ordered-hashes fvec 0 n-user nil))
+                   (scan-ns (fx- (sys-time-ns) t-scan0))
+                   (t-comp0 (sys-time-ns)))
+              (bind (elf-bytes hit-p cerr2)
+                  (xal-dbg-ensure-elf target abs-paths ord-hashes compiler tc-mode bss-size cache-dir cwd)
+                (if cerr2
+                  (xal-fail-staged stage-info cerr2)
+                  (let* ((comp-ns (fx- (sys-time-ns) t-comp0))
+                         (t-lnk0 (sys-time-ns)))
+                    (if (not (xal-publish-elf-with-stage elf-bytes out-elf stage-info))
+                      (xal-fail-staged stage-info (cat "Failed to publish -g ELF64 atomically to " out-elf))
+                      (let* ((lnk-ns (fx- (sys-time-ns) t-lnk0))
+                             (tot-ns (fx- (sys-time-ns) t-tot0))
+                             (hits (if hit-p 1 0))
+                             (misses (if hit-p 0 1)))
+                        (xal-cleanup-stage-info stage-info)
+                        (values
+                          (vec out-elf manifest-path compiler-label cache-dir
+                               n-user n-user t hits misses hits misses hit-p t
+                               (fx/ (fx+ scan-ns 50000) 100000)
+                               (fx/ (fx+ comp-ns 50000) 100000)
+                               0
+                               (fx/ (fx+ lnk-ns 50000) 100000)
+                               (fx/ (fx+ tot-ns 50000) 100000)
+                               (len elf-bytes) 0 0 0 0 0 0
+                               "linux-dbg-elf" target)
+                          nil)))))))))))))

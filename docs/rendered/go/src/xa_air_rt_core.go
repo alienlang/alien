@@ -7651,9 +7651,9 @@ func xaAirRtW1dSimdExtraA() any {
 					[]any{
 						alSym("tailcall"),
 						"rt_w1d_eq_bytes_val",
-						[]any{alSym("ptr->i64"), alSym("pa")},
+						[]any{alSym("ptr->i64"), alSym("a")},
 						alSym("n"),
-						[]any{alSym("ptr->i64"), alSym("pb")},
+						[]any{alSym("ptr->i64"), alSym("b")},
 						alSym("n"),
 					},
 				},
