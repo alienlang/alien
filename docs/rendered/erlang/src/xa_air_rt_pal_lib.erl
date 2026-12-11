@@ -409,27 +409,45 @@ xa_air_rt_pal_lib_thread_contexts() ->
                         ],
                         ['let', [['_mu', i64, [call, "rt_pal_munmap_raw", eb_tab, [shl, eb_cap, 6]]]], [progn]]
                     ]
+                ],
+                [
+                    'if',
+                    ['or', ['!=', eb_tab, 0], ['!=', [load, i64, ['i64->ptr', ['+', tc, 73728]], 0], 0]],
+                    [
+                        progn,
+                        [store, i64, ['i64->ptr', ['+', tc, 73728]], 0, 0],
+                        [store, i64, ['i64->ptr', ['+', tc, 73736]], 0, 0],
+                        [store, i64, ['i64->ptr', ['+', tc, 73744]], 0, 0],
+                        [store, i64, ['i64->ptr', ['+', tc, 73752]], 0, 0]
+                    ]
                 ]
             ],
-            [store, i64, ['i64->ptr', ['+', tc, 73728]], 0, 0],
-            [store, i64, ['i64->ptr', ['+', tc, 73736]], 0, 0],
-            [store, i64, ['i64->ptr', ['+', tc, 73744]], 0, 0],
-            [store, i64, ['i64->ptr', ['+', tc, 73752]], 0, 0],
-            [store, i64, ['i64->ptr', ['+', tc, 73696]], 0, 0],
-            [store, i64, ['i64->ptr', ['+', tc, 73704]], 0, 0],
             [
-                'let',
-                [[hi, i64, 0]],
+                'if',
                 [
-                    while,
-                    ['<', hi, 62],
+                    'or',
+                    ['!=', [load, i64, ['i64->ptr', ['+', tc, 73696]], 0], 0],
+                    ['!=', [load, i64, ['i64->ptr', ['+', tc, 73704]], 0], 0]
+                ],
+                [
+                    progn,
+                    [store, i64, ['i64->ptr', ['+', tc, 73696]], 0, 0],
+                    [store, i64, ['i64->ptr', ['+', tc, 73704]], 0, 0],
                     [
                         'let',
-                        [[sb, i64, ['+', ['+', tc, 72704], [shl, hi, 4]]]],
-                        [store, i64, ['i64->ptr', sb], 0, 7],
-                        [store, i64, ['i64->ptr', sb], 8, 0]
-                    ],
-                    ['set!', hi, ['+', hi, 1]]
+                        [[hi, i64, 0]],
+                        [
+                            while,
+                            ['<', hi, 62],
+                            [
+                                'let',
+                                [[sb, i64, ['+', ['+', tc, 72704], [shl, hi, 4]]]],
+                                [store, i64, ['i64->ptr', sb], 0, 7],
+                                [store, i64, ['i64->ptr', sb], 8, 0]
+                            ],
+                            ['set!', hi, ['+', hi, 1]]
+                        ]
+                    ]
                 ]
             ],
             [
@@ -552,31 +570,32 @@ xa_air_rt_pal_lib_thread_contexts() ->
             [attrs, noguard, 'no-tc'],
             [
                 'let',
-                [[tc, i64, [call, "rt_pal_mmap_anon_raw", 131072]]],
-                ['if', ['or', ['<=', tc, 0], ['u>', tc, -4096]], [ret, 0]],
+                [[slim, i64, [call, "rt_pal_stack_limit_raw"]]],
+                ['if', ['==', slim, -1], [ret, 0]],
                 [
                     'let',
-                    [[nur, i64, [call, "rt_pal_mmap_anon_raw", 4194304]]],
-                    [
-                        'if',
-                        ['or', ['<=', nur, 0], ['u>', nur, -4096]],
-                        [progn, ['call-void', "rt_pal_munmap_raw", tc, 131072], [ret, 0]]
-                    ],
-                    [store, i64, ['i64->ptr', tc], 0, tc],
-                    [store, i64, ['i64->ptr', ['+', tc, 16]], 0, nur],
-                    [store, i64, ['i64->ptr', ['+', tc, 24]], 0, ['+', nur, 4194304]],
-                    [store, i64, ['i64->ptr', ['+', tc, 32]], 0, 4194304],
-                    [store, i64, ['i64->ptr', ['+', tc, 80]], 0, 4194304],
-                    [store, i64, ['i64->ptr', ['+', tc, 272]], 0, non_main],
-                    [store, i64, ['i64->ptr', ['+', tc, 320]], 0, 3],
-                    [store, i64, ['i64->ptr', ['+', tc, 70016]], 0, nur],
-                    [store, i64, ['i64->ptr', ['+', tc, 70024]], 0, ['+', nur, 4194304]],
+                    [[tc, i64, [call, "rt_pal_mmap_anon_raw", 131072]]],
+                    ['if', ['or', ['<=', tc, 0], ['u>', tc, -4096]], [ret, 0]],
                     [
                         'let',
-                        [[slim, i64, [call, "rt_pal_stack_limit_raw"]]],
-                        [store, i64, ['i64->ptr', ['+', tc, 504]], 0, slim]
-                    ],
-                    [ret, tc]
+                        [[nur, i64, [call, "rt_pal_mmap_anon_raw", 4194304]]],
+                        [
+                            'if',
+                            ['or', ['<=', nur, 0], ['u>', nur, -4096]],
+                            [progn, ['call-void', "rt_pal_munmap_raw", tc, 131072], [ret, 0]]
+                        ],
+                        [store, i64, ['i64->ptr', tc], 0, tc],
+                        [store, i64, ['i64->ptr', ['+', tc, 16]], 0, nur],
+                        [store, i64, ['i64->ptr', ['+', tc, 24]], 0, ['+', nur, 4194304]],
+                        [store, i64, ['i64->ptr', ['+', tc, 32]], 0, 4194304],
+                        [store, i64, ['i64->ptr', ['+', tc, 80]], 0, 4194304],
+                        [store, i64, ['i64->ptr', ['+', tc, 272]], 0, non_main],
+                        [store, i64, ['i64->ptr', ['+', tc, 320]], 0, 3],
+                        [store, i64, ['i64->ptr', ['+', tc, 504]], 0, slim],
+                        [store, i64, ['i64->ptr', ['+', tc, 70016]], 0, nur],
+                        [store, i64, ['i64->ptr', ['+', tc, 70024]], 0, ['+', nur, 4194304]],
+                        [ret, tc]
+                    ]
                 ]
             ]
         ],
@@ -767,7 +786,7 @@ xa_air_rt_pal_lib_init_and_rollback() ->
                                     "rt_lib_set_init_err",
                                     ['+', ['-', ['val->i64', [data, "rt_d_lib_init_fail"]], 2], 16]
                                 ],
-                                [ret, -1]
+                                [ret, -4]
                             ]
                         ],
                         [
@@ -788,7 +807,21 @@ xa_air_rt_pal_lib_init_and_rollback() ->
                                             ['+', ['-', ['val->i64', [data, "rt_d_lib_init_fail"]], 2], 16]
                                         ]
                                     ],
-                                    [ret, [call, "rt_lib_init_rollback", itc]]
+                                    [
+                                        'let*',
+                                        [[rb, i64, [call, "rt_lib_init_rollback", itc]], [eb, i64, ['sym-addr', "rt_lib_init_errbuf"]]],
+                                        [
+                                            'if',
+                                            [
+                                                'and',
+                                                ['==', rb, -1],
+                                                ['==', [load, i64, ['i64->ptr', eb], 0], 8534075464491299923],
+                                                ['==', [zext, i64, [load, i32, ['i64->ptr', eb], 8]], 1818653285]
+                                            ],
+                                            [ret, -4]
+                                        ],
+                                        [ret, rb]
+                                    ]
                                 ]
                             ]
                         ],
@@ -893,7 +926,13 @@ xa_air_rt_pal_lib_init_and_attach() ->
                                                     [store, i8, ['i64->ptr', ['sym-addr', "rt_lib_init_errbuf"]], 0, [trunc, i8, 0]],
                                                     ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0, 1]
                                                 ],
-                                                ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0, rc]
+                                                [
+                                                    'store-rel',
+                                                    i64,
+                                                    ['i64->ptr', ['sym-addr', "rt_lib_init_state"]],
+                                                    0,
+                                                    ['if', ['==', rc, -4], 0, rc]
+                                                ]
                                             ],
                                             ['call-void', "rt_lib_lock_release"],
                                             [ret, ['if', ['==', rc, 0], 0, -1]]
@@ -2158,7 +2197,11 @@ xa_air_rt_pal_lib_shutdown_and_error() ->
                         [
                             'if',
                             ['==', st, 0],
-                            ['set!', res, 0],
+                            [
+                                'let',
+                                [[eb0, i64, ['sym-addr', "rt_lib_init_errbuf"]]],
+                                ['if', ['!=', [zext, i64, [load, i8, ['i64->ptr', eb0], 0]], 0], ['set!', res, eb0]]
+                            ],
                             [
                                 'if',
                                 ['!=', st, 1],
@@ -2799,64 +2842,46 @@ xa_air_rt_pal_ext_bytes_core() ->
                 [
                     apple,
                     [
-                        'let',
-                        [[pg, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "getpagesize", 0]]]]],
-                        ['if', ['and', ['>=', pg, 4096], ['==', ['and', pg, ['-', pg, 1]], 0]], [ret, pg], [ret, 4096]]
+                        'let*',
+                        [
+                            [cp, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_lib_pagesz"]]]],
+                            [c, i64, ['load-acq', i64, cp, 0]]
+                        ],
+                        ['if', ['!=', c, 0], [ret, c]],
+                        [
+                            'let*',
+                            [
+                                [pg0, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "getpagesize", 0]]]],
+                                [pg, i64, ['if', ['and', ['>=', pg0, 4096], ['==', ['and', pg0, ['-', pg0, 1]], 0]], pg0, 4096]]
+                            ],
+                            ['store-rel', i64, cp, 0, pg],
+                            [ret, pg]
+                        ]
                     ]
                 ],
                 [
                     android,
                     [
-                        'let',
-                        [[pg, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "getpagesize", 0]]]]],
-                        ['if', ['and', ['>=', pg, 4096], ['==', ['and', pg, ['-', pg, 1]], 0]], [ret, pg], [ret, 4096]]
+                        'let*',
+                        [
+                            [cp, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_lib_pagesz"]]]],
+                            [c, i64, ['load-acq', i64, cp, 0]]
+                        ],
+                        ['if', ['!=', c, 0], [ret, c]],
+                        [
+                            'let*',
+                            [
+                                [pg0, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "getpagesize", 0]]]],
+                                [pg, i64, ['if', ['and', ['>=', pg0, 4096], ['==', ['and', pg0, ['-', pg0, 1]], 0]], pg0, 4096]]
+                            ],
+                            ['store-rel', i64, cp, 0, pg],
+                            [ret, pg]
+                        ]
                     ]
                 ],
                 [windows, [ret, 4096]],
-                [
-                    portable,
-                    [
-                        'let',
-                        [[pth, ptr, [alloca, 16]], [ent, ptr, [alloca, 16]], [got, i64, 0], [pg, i64, 4096]],
-                        [store, i32, pth, 0, [trunc, i32, 1869770799]],
-                        [store, i32, pth, 4, [trunc, i32, 1702047587]],
-                        [store, i32, pth, 8, [trunc, i32, 1630496364]],
-                        [store, i32, pth, 12, [trunc, i32, 7764085]],
-                        [
-                            'let',
-                            [[afd, i64, [sys, openat, -100, ['ptr->i64', pth], 524288, 0]]],
-                            ['if', ['<', afd, 0], [ret, 4096]],
-                            [
-                                while,
-                                ['<', got, 16],
-                                [
-                                    'let',
-                                    [[nr, i64, [sys, read, afd, ['+', ['ptr->i64', ent], got], ['-', 16, got]]]],
-                                    ['if', ['==', nr, -4], [continue]],
-                                    ['if', ['<=', nr, 0], [break]],
-                                    ['set!', got, ['+', got, nr]],
-                                    [
-                                        'if',
-                                        ['==', got, 16],
-                                        [
-                                            'let',
-                                            [[at, i64, [load, i64, ent, 0]]],
-                                            ['if', ['==', at, 6], ['set!', pg, [load, i64, ent, 8]]],
-                                            ['if', ['and', ['!=', at, 0], ['!=', at, 6]], ['set!', got, 0]]
-                                        ]
-                                    ]
-                                ]
-                            ],
-                            ['sys-void', close, afd],
-                            [
-                                'if',
-                                ['and', ['>=', pg, 4096], ['<=', pg, 65536], ['==', ['and', pg, ['-', pg, 1]], 0]],
-                                [ret, pg]
-                            ],
-                            [ret, 4096]
-                        ]
-                    ]
-                ]
+                ['x86-64', [ret, 4096]],
+                [portable, [tailcall, "rt_pal_auxv_query", 0, 0]]
             ]
         ],
         [

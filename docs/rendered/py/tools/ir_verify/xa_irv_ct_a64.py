@@ -349,7 +349,7 @@ def xca_step_alu(c: XaiCfgMap, st, ins, idx: int):
             al_bool((not al_num_eq(n, 31))) and
             (al_bool((not al_num_eq(d, n))) and al_bool((va0 is None)))
         )
-        va = (xcb_fresh(idx) if al_truthy(need_vn) else va0)
+        va = (("n" + str(idx)) if al_truthy(need_vn) else va0)
         st2 = (xcb_set_vn(st1, n, a, va) if al_truthy(need_vn) else st1)
         return (c, xcb_set_flags_xk(
             st2,
@@ -395,7 +395,7 @@ def xca_step_addi(c: XaiCfgMap, st, ins, idx: int):
             if al_truthy(sub_p)
             else None
         )
-        va = (xcb_fresh(idx) if al_truthy(need_vn) else va0)
+        va = (("n" + str(idx)) if al_truthy(need_vn) else va0)
         st2 = (xcb_set_vn(st1, rn, a, va) if al_truthy(need_vn) else st1)
         return (c, xcb_set_flags_xk(
             st2,
@@ -430,7 +430,7 @@ def xca_step_bfm(c: XaiCfgMap, st, ins, idx: int):
     immr = nth(3, ins)
     imms = nth(4, ins)
     a = xca_rz(st, nth(2, ins))
-    vn = xcb_vn(st, nth(2, ins))
+    vn = (None if al_num_eq(nth(2, ins), 31) else xcb_vn(st, nth(2, ins)))
     lsl_k = (
         al_wrap((64 - immr))
         if ((not al_truthy(sg)) and (imms < 63) and al_num_eq(al_wrap((imms + 1)), immr))
@@ -509,9 +509,9 @@ def xca_step_mul(c: XaiCfgMap, st, ins, idx: int):
         if (al_eq(op, sym("mul")) or al_eq(op, sym("smulh")))
         else None
     )
-    r = ((xct_shl_k(a, 3) if (al_truthy(xct_known_p(b)) and al_num_eq(xct_ko(b), 8)) else (xct_shl_k(b, 3) if (al_truthy(xct_known_p(a)) and al_num_eq(xct_ko(a), 8)) else xct_mul(a, b))) if al_eq(op, sym("mul")) else (xct_addsub(acc, xct_mul(a, b), None) if al_eq(op, sym("madd")) else (xct_addsub(acc, xct_mul(a, b), True) if al_eq(op, sym("msub")) else (xca_vshift_k(op, a, (xct_ko(b) & (31 if al_eq(op, sym("rorv32")) else 63))) if (al_truthy(vsh) and al_truthy(xct_known_p(b))) else (xct_zext(xct_data([a, b]), 32) if (al_eq(op, sym("udiv32")) or
+    r = ((xct_shl_k(a, 3) if (al_truthy(xct_known_p(b)) and al_num_eq(xct_ko(b), 8)) else (xct_shl_k(b, 3) if (al_truthy(xct_known_p(a)) and al_num_eq(xct_ko(a), 8)) else xct_mul(a, b))) if al_eq(op, sym("mul")) else (xct_addsub(acc, xct_mul(a, b), None) if al_eq(op, sym("madd")) else (xct_addsub(acc, xct_mul(a, b), True) if al_eq(op, sym("msub")) else (xca_vshift_k(op, a, (xct_ko(b) & (31 if al_eq(op, sym("rorv32")) else 63))) if (al_truthy(vsh) and al_truthy(xct_known_p(b))) else (map_put(xct_data([a, b]), 4, True) if (al_eq(op, sym("asrv")) and al_truthy(xct_fx(a))) else (xct_zext(xct_data([a, b]), 32) if (al_eq(op, sym("udiv32")) or
         al_eq(op, sym("rorv32")) or
-        al_truthy(xav_str_starts_with_p(str(op), "crc32c"))) else xct_data([a, b]))))))
+        al_truthy(xav_str_starts_with_p(str(op), "crc32c"))) else xct_data([a, b])))))))
     nvn = xcb_fresh(idx)
     st1 = xca_wz(st, d, r, nvn)
     st2 = (

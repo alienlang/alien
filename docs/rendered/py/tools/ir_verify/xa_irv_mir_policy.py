@@ -1245,7 +1245,8 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_bytes_aes256_gcm_siv_seal") or
             al_equal(nm, "rt_b_bytes_aes256_gcm_siv_open") or
             al_equal(nm, "rt_b_bytes_keccak_sponge") or
-            al_equal(nm, "rt_b_bytes_keccak_xof4x")):
+            al_equal(nm, "rt_b_bytes_keccak_xof4x") or
+            al_equal(nm, "rt_b_bytes_sha256_slice")):
             return 4
         elif (al_equal(nm, "rt_b_bytes_blake2b_param") or al_equal(nm, "rt_b_bytes_sha256_from_midstate")):
             return 5

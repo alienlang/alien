@@ -3578,7 +3578,14 @@ function xaBeX64BaseColdP(bid, blk, bjoinM) {
   return (
     (!(bid === 0n))
       ? al_or(
-        (pairp(xaAirBlkAttrs(blk)) ? xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold") : null),
+        (
+          pairp(xaAirBlkAttrs(blk))
+            ? al_or(
+              xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold"),
+              () => xaAirVHasAttrP(xaAirBlkAttrs(blk), "pwf-cold")
+            )
+            : null
+        ),
         () => (((!(bjoinM === null)) && bjoinM.has(xaAirBlkName(blk))) ? true : xaBeX64NegErrStubP(blk))
       )
       : null

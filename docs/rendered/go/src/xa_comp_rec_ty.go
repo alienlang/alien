@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 105 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 109 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1821,13 +1821,43 @@ func xaGtrecNarrowHasEnv(vnm any, k any, env any, dyn any) any {
 	}
 }
 
+// True when `fs` does not statically rule out a tag-5 PTW packed-vector / strbuf container.
+// local
+func xaAirPtwParamFactsOkP(fs any) any {
+	if (fs == nil) {
+		return true
+	} else {
+		f := alHead(fs)
+		if (alEqual(alStr(f), "fix") || alEqual(alStr(f), "non-ptr")) {
+			return nil
+		} else if (pairp(f) && alEqual(alStr(alHead(f)), "tag") && pairp(alTail(f)) && (!(nth(1, f) == 5))) {
+			return nil
+		} else if (pairp(f) && alEqual(alStr(alHead(f)), "kind") && pairp(alTail(f))) {
+			k := alStr(nth(1, f))
+			if (alEqual(k, "f64-vec") ||
+				alEqual(k, "f32-vec") ||
+				alEqual(k, "i64-vec") ||
+				alEqual(k, "i32-vec") ||
+				alEqual(k, "u8-vec") ||
+				alEqual(k, "strbuf")) {
+				return xaAirPtwParamFactsOkP(alTail(fs))
+			} else {
+				return nil
+			}
+		} else {
+			return xaAirPtwParamFactsOkP(alTail(fs))
+		}
+	}
+}
+
 // Multi-param PTW helpers shared with `xa_comp_rec.aln`.
 func xaAirPtwPickParams(params any, idx any, limit any, acc any) any {
 	if ((params == nil) || (limit <= 0)) {
 		return reverse(acc)
 	} else {
 		p := alHead(params)
-		if alEqual(alStr(xaAirVParamType(p)), "val") {
+		if (alEqual(alStr(xaAirVParamType(p)), "val") &&
+			alTruthy(xaAirPtwParamFactsOkP(xaAirVParamFacts(p)))) {
 			return xaAirPtwPickParams(
 				alTail(params),
 				alWrap((idx + 1)),
@@ -2069,6 +2099,57 @@ func xaAirPtwWrapChecks(plist any, k any, bid any, wvs any, sub any, fbref any, 
 			fbref,
 			alCons(bOw, alCons(bHd, alCons(bTg, acc))),
 		)
+	}
+}
+
+// True when any callee in `cs` is an external tailcall or reaches a candidate already in `ext-tc`.
+// local
+func xaAirPtwHasExtTcP(cs any, cands any, roFns any, extTc any) any {
+	if (cs == nil) {
+		return nil
+	} else {
+		c := alHead(cs)
+		tag := alHead(c)
+		cn := alHead(alTail(c))
+		if (alHas(extTc, cn) || (alEq(tag, alSym("tc")) && (!(alHas(cands, cn))) && (!(alHas(roFns, cn))))) {
+			return true
+		} else {
+			return xaAirPtwHasExtTcP(alTail(cs), cands, roFns, extTc)
+		}
+	}
+}
+
+// One fixpoint pass marking candidates in `ks` that can exit via an external `tailcall`.
+// local
+func xaAirPtwExtTcStep(ks any, cands any, roFns any, extTc any, chg any) any {
+	if (ks == nil) {
+		return alCons(extTc, chg)
+	} else {
+		nm := alHead(ks)
+		if alHas(extTc, nm) {
+			return xaAirPtwExtTcStep(alTail(ks), cands, roFns, extTc, chg)
+		} else {
+			r := alGet(cands, nm)
+			if alTruthy(xaAirPtwHasExtTcP(alVecRef(r, 5), cands, roFns, extTc)) {
+				return xaAirPtwExtTcStep(alTail(ks), cands, roFns, alPut(extTc, nm, true), true)
+			} else {
+				return xaAirPtwExtTcStep(alTail(ks), cands, roFns, extTc, chg)
+			}
+		}
+	}
+}
+
+// Compute the closed set of candidates in `cands` that may transitively exit via an external `tailcall` (fails closed).
+func xaAirPtwExtTcSet(cands any, roFns any, extTc any, rounds any) any {
+	if (rounds <= 0) {
+		return cands
+	} else {
+		pr := xaAirPtwExtTcStep(mapKeys(cands), cands, roFns, extTc, nil)
+		if alTruthy(alTail(pr)) {
+			return xaAirPtwExtTcSet(cands, roFns, alHead(pr), alWrap((rounds - 1)))
+		} else {
+			return alHead(pr)
+		}
 	}
 }
 

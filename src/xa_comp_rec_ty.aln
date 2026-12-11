@@ -957,12 +957,29 @@
       (let ((nt (xa-gtrec-narrow-has (cdr hit) k (car dyn))))
         (if (null nt) env (xa-gtyp-env-put vnm nt env))))))
 
+;; True when `fs` does not statically rule out a tag-5 PTW packed-vector / strbuf container.
+(def- xa-air-ptw-param-facts-ok-p (fs)
+  (if (null fs)
+    t
+    (let ((f (car fs)))
+      (cond
+        ((or (equal (str f) "fix") (equal (str f) "non-ptr")) nil)
+        ((and (pairp f) (equal (str (car f)) "tag") (pairp (cdr f)) (not (= (nth 1 f) 5))) nil)
+        ((and (pairp f) (equal (str (car f)) "kind") (pairp (cdr f)))
+         (let ((k (str (nth 1 f))))
+           (if (or (equal k "f64-vec") (equal k "f32-vec") (equal k "i64-vec")
+                   (equal k "i32-vec") (equal k "u8-vec") (equal k "strbuf"))
+             (xa-air-ptw-param-facts-ok-p (cdr fs))
+             nil)))
+        (t (xa-air-ptw-param-facts-ok-p (cdr fs)))))))
+
 ;; Multi-param PTW helpers shared with `xa_comp_rec.aln`.
 (def xa-air-ptw-pick-params (params idx limit acc)
   (if (or (null params) (fx<= limit 0))
     (reverse acc)
     (let ((p (car params)))
-      (if (equal (str (xa-air-v-param-type p)) "val")
+      (if (and (equal (str (xa-air-v-param-type p)) "val")
+               (xa-air-ptw-param-facts-ok-p (xa-air-v-param-facts p)))
         (xa-air-ptw-pick-params (cdr params) (fx+ idx 1) (fx- limit 1) (cons (cons idx (xa-air-v-param-name p)) acc))
         (xa-air-ptw-pick-params (cdr params) (fx+ idx 1) limit acc)))))
 
@@ -1047,3 +1064,29 @@
                      (xa-air-mk-inst (list (list v-oc "b1")) "l.ne" (list (list 'var v-ow) (list 'imm-i 0)) nil nil nil)))
                    (xa-air-mk-term "br" (list (list 'var v-oc) (list 'blk-ref nxt nil) fbref) nil nil) nil)))
       (xa-air-ptw-wrap-checks (cdr plist) (fx+ k 1) (fx+ bid 3) wvs sub fbref (cons b-ow (cons b-hd (cons b-tg acc)))))))
+
+;; True when any callee in `cs` is an external tailcall or reaches a candidate already in `ext-tc`.
+(def- xa-air-ptw-has-ext-tc-p (cs cands ro-fns ext-tc)
+  (if (null cs) nil
+    (let* ((c (car cs)) (tag (car c)) (cn (car (cdr c))))
+      (if (or (has ext-tc cn)
+              (and (eq tag 'tc) (not (has cands cn)) (not (has ro-fns cn))))
+        t
+        (xa-air-ptw-has-ext-tc-p (cdr cs) cands ro-fns ext-tc)))))
+
+;; One fixpoint pass marking candidates in `ks` that can exit via an external `tailcall`.
+(def- xa-air-ptw-ext-tc-step (ks cands ro-fns ext-tc chg)
+  (if (null ks) (cons ext-tc chg)
+    (let ((nm (car ks)))
+      (if (has ext-tc nm)
+        (xa-air-ptw-ext-tc-step (cdr ks) cands ro-fns ext-tc chg)
+        (let ((r (get cands nm)))
+          (if (xa-air-ptw-has-ext-tc-p (vec-ref r 5) cands ro-fns ext-tc)
+            (xa-air-ptw-ext-tc-step (cdr ks) cands ro-fns (put ext-tc nm t) t)
+            (xa-air-ptw-ext-tc-step (cdr ks) cands ro-fns ext-tc chg)))))))
+
+;; Compute the closed set of candidates in `cands` that may transitively exit via an external `tailcall` (fails closed).
+(def xa-air-ptw-ext-tc-set (cands ro-fns ext-tc rounds)
+  (if (fx<= rounds 0) cands
+    (let ((pr (xa-air-ptw-ext-tc-step (map-keys cands) cands ro-fns ext-tc nil)))
+      (if (cdr pr) (xa-air-ptw-ext-tc-set cands ro-fns (car pr) (fx- rounds 1)) (car pr)))))

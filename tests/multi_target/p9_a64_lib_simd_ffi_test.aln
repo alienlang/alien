@@ -144,19 +144,34 @@
          (check (and (has-sub dis "cpuid") (has-sub dis "xgetbv") (has-sub dis "0x38000000"))
            "x86-64-linux-android --lib rt_x64_detect_avx2_fma probes both F16C (0x38000000) and AVX2+FMA"))))
 
+;; Locate an `llvm-objdump` binary via `LLVM_OBJDUMP`, `PATH`, `/opt/llvm/bin`, or versioned Ubuntu names.
+(def- find-llvm-objdump () -> (? str) (!fs-ro !exec)
+  (let ((env (sh/getenv "LLVM_OBJDUMP")))
+    (cond
+      ((and (not (null env)) (fx> (len env) 0) (sh/exec-p env)) env)
+      ((sh/which "llvm-objdump"))
+      ((sh/exec-p "/opt/llvm/bin/llvm-objdump") "/opt/llvm/bin/llvm-objdump")
+      ((sh/which "llvm-objdump-20"))
+      ((sh/which "llvm-objdump-19"))
+      ((sh/which "llvm-objdump-18"))
+      ((sh/which "llvm-objdump-17"))
+      (t nil))))
+
 ;; Run all AArch64 --lib media/CRC32C HW probe & 64B NEON FFI memcpy checks.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((alien-bin "./build/alien")
-         (objdump "/opt/llvm/bin/llvm-objdump")
+         (objdump (find-llvm-objdump))
          (rc
            (sh/with-temp-dir "p9_a64_lib_simd"
              (lambda (dir)
                (let* ((_ (write-file (sh/path-join dir "lib_probe.aln") (lib-probe-src)))
                       (_ (write-file (sh/path-join dir "live_ffi.aln") (live-ffi-src)))
-                      (f0 (check-lib-disasm alien-bin objdump dir "aarch64-linux-android" t))
-                      (f1 (check-lib-disasm alien-bin objdump dir "aarch64-linux" t))
-                      (f2 (check-lib-disasm alien-bin objdump dir "aarch64-apple-darwin" nil))
-                      (f2b (check-x64-android-lib alien-bin objdump dir))
+                      (fdis (if (null objdump)
+                              (progn (print "[SKIP] --lib HW probe disassembly: llvm-objdump not found") 0)
+                              (fx+ (fx+ (check-lib-disasm alien-bin objdump dir "aarch64-linux-android" t)
+                                        (check-lib-disasm alien-bin objdump dir "aarch64-linux" t))
+                                   (fx+ (check-lib-disasm alien-bin objdump dir "aarch64-apple-darwin" nil)
+                                        (check-x64-android-lib alien-bin objdump dir)))))
                       (x64-bin (sh/path-join dir "live_x64"))
                       (a64-bin (sh/path-join dir "live_a64"))
                       (_ (must-exec (list alien-bin "-O2" "--file" (sh/path-join dir "live_ffi.aln") "--out-elf" x64-bin)
@@ -169,7 +184,7 @@
                                       (not (has-sub out-x64 "FFI_NEON=-1"))
                                       (equal out-x64 out-a64))
                             (cat "QEMU AArch64 64B NEON FFI memcpy (0..4097B unaligned + f64/i64 vecs) == x86-64: " out-a64))))
-                 (fx+ (fx+ f0 f1) (fx+ (fx+ f2 f2b) f3)))))))
+                 (fx+ fdis f3))))))
     (if (fx= rc 0)
       (progn (print "=== p9_a64_lib_simd_ffi_test: PASS (0 failures) ===") 0)
       (progn (print (cat "=== p9_a64_lib_simd_ffi_test: FAIL (" (str rc) " failures) ===")) 1))))

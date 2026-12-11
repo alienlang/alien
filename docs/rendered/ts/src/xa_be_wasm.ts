@@ -1178,7 +1178,8 @@ export function xaBeWasmRtNogcP(nm: unknown): unknown {
   return (
     ((al_len(nm) >= 8n) &&
       al_equal(al_sub(nm, 0n, 8n), "rt_wasm_") &&
-      (!(al_equal(nm, "rt_wasm_retguard"))))
+      (!(al_equal(nm, "rt_wasm_retguard"))) &&
+      (!(al_equal(nm, "rt_wasm_f64_from_num"))))
       ? true
       : (al_equal(nm, "rt_rem_slot") ? true : xaBeA64RtNogcP(nm))
   );
@@ -2504,8 +2505,8 @@ export function xaBeWasmProBody(ng: unknown, mc: unknown): unknown {
       : "rt_sb_stack_err"
   );
   return [
-    [126n, 127n, 127n],
-    xaBeWasmAsm(null, gget(xaBeWasmGSsp()), lget(0n), op(173n), op(125n), ltee(3n), i64(lim), op(83n), trapIf(err, mc), lget(3n), op(167n), lget(1n), op(106n), ltee(4n), lget(2n), i32(3n), op(116n), ltee(5n), op(106n), gget(xaBeWasmGFp()), mem(55n, 3n, 8n), lget(4n), lget(5n), op(106n), lget(2n), op(173n), mem(55n, 3n, 0n), lget(2n), if_(64n), lget(4n), i32(0n), lget(5n), mfill(), end(), lget(4n), lget(5n), op(106n), i32(8n), op(106n), op(173n), gset(xaBeWasmGFp()), lget(3n), gset(xaBeWasmGSsp()), lget(4n), gset(xaBeWasmGTsb()), lget(4n))
+    [126n, 127n, 127n, 127n],
+    xaBeWasmAsm(null, gget(xaBeWasmGSsp()), lget(0n), op(173n), op(125n), ltee(3n), i64(lim), op(83n), trapIf(err, mc), lget(3n), op(167n), lget(1n), op(106n), ltee(4n), lget(2n), i32(3n), op(116n), ltee(5n), op(106n), ltee(6n), gget(xaBeWasmGFp()), mem(55n, 3n, 8n), lget(6n), lget(2n), op(173n), mem(55n, 3n, 0n), xaBeWasmProZeroSlots(4n, 2n, 5n), lget(6n), i32(8n), op(106n), op(173n), gset(xaBeWasmGFp()), lget(3n), gset(xaBeWasmGSsp()), xaBeWasmSetTsbOpt(4n, mc), lget(4n))
   ];
 }
 
@@ -2543,12 +2544,12 @@ export function xaBeWasmCompactStubBody(nm: unknown, mc: unknown): unknown {
   ), "__wasm_pro"(xaBeWasmProBody(null, mc)), "__wasm_pro_ng"(xaBeWasmProBody(true, mc)), "__wasm_pro0"(xaBeWasmPro0Body(null, mc)), "__wasm_pro0_ng"(xaBeWasmPro0Body(true, mc)), "__wasm_epi"(
     [
       [126n, 127n],
-      xaBeWasmAsm(null, gget(xaBeWasmGFp()), ltee(0n), op(167n), mem(41n, 3n, 0n), gset(xaBeWasmGFp()), lget(0n), i64(8n), op(124n), gset(xaBeWasmGSsp()), xaBeWasmSyncTsbFromFp(1n))
+      xaBeWasmAsm(null, gget(xaBeWasmGFp()), ltee(0n), op(167n), mem(41n, 3n, 0n), gset(xaBeWasmGFp()), lget(0n), i64(8n), op(124n), gset(xaBeWasmGSsp()), xaBeWasmSyncTsbOpt(1n, mc))
     ]
   ), "__wasm_epi1"(
     [
       [126n, 127n],
-      xaBeWasmAsm(null, i32(1n), gset(xaBeWasmGMvn()), gget(xaBeWasmGFp()), ltee(0n), op(167n), mem(41n, 3n, 0n), gset(xaBeWasmGFp()), lget(0n), i64(8n), op(124n), gset(xaBeWasmGSsp()), xaBeWasmSyncTsbFromFp(1n))
+      xaBeWasmAsm(null, i32(1n), gset(xaBeWasmGMvn()), gget(xaBeWasmGFp()), ltee(0n), op(167n), mem(41n, 3n, 0n), gset(xaBeWasmGFp()), lget(0n), i64(8n), op(124n), gset(xaBeWasmGSsp()), xaBeWasmSyncTsbOpt(1n, mc))
     ]
   ), "__wasm_try_alloc"(
     [
@@ -4135,9 +4136,9 @@ export function xaBeWasmCompileModOptsV(cmod: unknown, lmod: unknown, topFn: unk
       ], 0n, mc0))
       : mc0
   );
-  const allFns = xaAppendFast(ufns, xaAppendFast(rfns, ownFns));
-  const nogc0 = xaBeWasmNogcSet(allFns);
-  const mc0c = mapPut(mapPut(mapPut(mc0b, "nogc", nogc0), "nat-leaf", xaBeWasmNatLeafSet(allFns, nogc0)), "noframe-nat", xaBeWasmNoframeNatSet(allFns, nogc0, xaBeWasmO(mc0b, "no-tail-call")));
+  const allAirFns = xaAppendFast(ufns, xaAppendFast(rfns, ownFns));
+  const nogc0 = xaBeWasmNogcSet(allAirFns);
+  const mc0c = mapPut(mapPut(mapPut(mapPut(mc0b, "nogc", nogc0), "nat-leaf", xaBeWasmNatLeafSet(allAirFns, nogc0)), "noframe-nat", xaBeWasmNoframeNatSet(allAirFns, nogc0, xaBeWasmO(mc0b, "no-tail-call"))), "mvn-obs", xaBeWasmMvnObsSet(allAirFns, bcloFlbls, cmod1, fnLblMap, rtLblMap));
   const stubSpecs = xaBeWasmStubSpecs();
   const r0 = xaBeWasmRegNamed(stubSpecs, nimp, mc0c);
   const r1 = xaBeWasmRegAir(ufns, tail(r0), head(r0), true);
