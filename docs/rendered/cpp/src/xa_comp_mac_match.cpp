@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 161 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 162 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -433,6 +433,7 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_mac_sbx_chk(auto expr, auto stbl);
 [[nodiscard]] AlVal xa_mac_subst_sym_cont(auto val, auto target, auto rep, auto kstk);
 [[nodiscard]] AlVal xa_mac_expand_match_base(auto scrut, auto clauses, auto stbl0, auto gid0);
+[[nodiscard]] AlVal xa_mac_rw_clauses_mode(auto cls, auto pat_p, auto kstk, auto stbl, auto gid);
 
 /// Wraps multiple forms in `progn`, returning `nil` or the single form directly when no wrapper is needed.
 [[nodiscard]] AlVal xa_mac_mk_progn(auto xs) {
@@ -3417,17 +3418,12 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Explicit-stack continuation helper macro-expanding `case` clause bodies while leaving key datums intact.
+/// Delegates to `xa-mac-rw-clauses-mode` with `pat-p` nil so literal `case` datum keys never shadow `map`.
 [[nodiscard]] AlVal xa_mac_rw_clauses(auto cls, auto kstk, auto stbl, auto gid) {
   if (al_is_null(cls)) {
     return xa_mac_rw_cont(nullptr, kstk, stbl, gid);
   } else {
-    const auto cl0 = al_head(cls);
-    return xa_mac_rw_list(
-      al_tail(cl0),
-      al_cons(al_list(int64_t{4}, nullptr, al_tail(cls), al_head(cl0)), kstk),
-      stbl,
-      gid
-    );
+    return xa_mac_rw_clauses_mode(cls, nullptr, kstk, stbl, gid);
   }
 }
 
@@ -4544,6 +4540,23 @@ inline std::string al_string_downcase(std::string s) {
       [[maybe_unused]] const auto _sbx = xa_mac_sbx_chk(form, stbl);
       return xa_mac_rw_eval(form, kstk, stbl, gid1);
     }
+  }
+}
+
+/// Continuation helper for `case` (`pat-p` nil) and `match`/`recv-match` (`pat-p` t) clauses; when a pattern
+/// binds `map`, shadows `map` for that clause's guard and body while restoring the outer `stbl` before the next clause.
+[[nodiscard]] AlVal xa_mac_rw_clauses_mode(auto cls, auto pat_p, auto kstk, auto stbl, auto gid) {
+  if (al_is_null(cls)) {
+    return xa_mac_rw_cont(nullptr, kstk, stbl, gid);
+  } else {
+    const auto cl0 = al_head(cls);
+    const auto k1 = al_cons(al_list(int64_t{4}, nullptr, al_tail(cls), al_head(cl0), pat_p), kstk);
+    const auto sc = xa_mac_with_map_shad(
+      al_and(pat_p, [&]() -> AlVal { return xa_mac_pat_binds_map_p(al_head(cl0)); }),
+      stbl,
+      k1
+    );
+    return xa_mac_rw_list(al_tail(cl0), al_tail(sc), al_head(sc), gid);
   }
 }
 

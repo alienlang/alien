@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 88 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 94 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -13,6 +13,7 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 
 /// Tests whether a quasiquote-lowered expression is a compile-time constant eligible for `quote` folding.
@@ -41,39 +42,39 @@ pub fn xa_qq_const_val(e: Val) -> Val {
     }
 }
 
-/// Smart quasiquote list constructor folding constant pairs into `quote` and coalescing into `list` (<=64
-/// args) or `append`.
+/// Smart quasiquote list constructor folding constant pairs into `quote` and coalescing into shadow-proof
+/// `__xa_b_list` (<=64 args) or `__xa_b_append`.
 pub fn xa_qq_mk_cons(a: Val, b: Val) -> Val {
     if (al_truthy(&(xa_qq_const_p(a))) && al_truthy(&(xa_qq_const_p(b)))) {
         vec![sym("quote"), cons(xa_qq_const_val(a), xa_qq_const_val(b))]
     } else if b.is_none() {
-        vec![sym("list"), a]
-    } else if (pairp(b) && al_eq(head(b), sym("list")) && (xa_list_len(tail(b)) < 64)) {
-        cons(sym("list"), cons(a, tail(b)))
-    } else if (pairp(b) && al_eq(head(b), sym("list"))) {
-        vec![sym("append"), vec![sym("list"), a], b]
+        vec![sym("__xa_b_list"), a]
+    } else if (pairp(b) && al_eq(head(b), sym("__xa_b_list")) && (xa_list_len(tail(b)) < 64)) {
+        cons(sym("__xa_b_list"), cons(a, tail(b)))
+    } else if (pairp(b) && al_eq(head(b), sym("__xa_b_list"))) {
+        vec![sym("__xa_b_append"), vec![sym("__xa_b_list"), a], b]
     } else if (pairp(b) &&
-        al_eq(head(b), sym("append")) &&
+        al_eq(head(b), sym("__xa_b_append")) &&
         pairp(tail(b)) &&
         pairp(tail(tail(b))) &&
         tail(tail(tail(b))).is_none() &&
         pairp(nth(1, b)) &&
-        al_eq(head(nth(1, b)), sym("list"))) {
+        al_eq(head(nth(1, b)), sym("__xa_b_list"))) {
         if (xa_list_len(tail(nth(1, b))) < 64) {
-            vec![sym("append"), cons(sym("list"), cons(a, tail(nth(1, b)))), nth(2, b)]
+            vec![sym("__xa_b_append"), cons(sym("__xa_b_list"), cons(a, tail(nth(1, b)))), nth(2, b)]
         } else {
-            vec![sym("append"), vec![sym("list"), a], b]
+            vec![sym("__xa_b_append"), vec![sym("__xa_b_list"), a], b]
         }
-    } else if (pairp(b) && al_eq(head(b), sym("append"))) {
-        vec![sym("append"), vec![sym("list"), a], b]
+    } else if (pairp(b) && al_eq(head(b), sym("__xa_b_append"))) {
+        vec![sym("__xa_b_append"), vec![sym("__xa_b_list"), a], b]
     } else if (pairp(b) &&
         al_eq(head(b), sym("quote")) &&
         pairp(tail(b)) &&
         tail(tail(b)).is_none() &&
         al_truthy(&(xa_proper_list_p(nth(1, b))))) {
-        vec![sym("append"), vec![sym("list"), a], b]
+        vec![sym("__xa_b_append"), vec![sym("__xa_b_list"), a], b]
     } else {
-        vec![sym("cons"), a, b]
+        vec![sym("__xa_b_cons"), a, b]
     }
 }
 
@@ -185,12 +186,12 @@ pub fn xa_qq_cont(val: Val, kstk: Val) -> Val {
             xa_qq_cont(xa_qq_mk_cons(nth(1, fr), val), rem)
         } else if (kind == 2) {
             let spl = xa_qq_splice_chk(nth(1, fr));
-            xa_qq_cont((if val.is_none() { spl } else { vec![sym("append"), spl, val] }), rem)
+            xa_qq_cont((if val.is_none() { spl } else { vec![sym("__xa_b_append"), spl, val] }), rem)
         } else if (kind == 4) {
             let vres = if al_truthy(&(xa_qq_const_p(val))) {
                 cons(sym("__xa_vec_lit"), xa_qq_const_val(val))
             } else {
-                vec![sym("apply"), sym("vec"), val]
+                vec![sym("__xa_b_apply"), sym("__xa_b_vec"), val]
             };
             xa_qq_cont(vres, rem)
         } else if (kind == 5) {
@@ -211,11 +212,11 @@ pub fn xa_qq_splice_chk(x: Val) -> Val {
             vec![sym("xa-std-proper-list-p"), sym("__xa_qs")],
             sym("__xa_qs"),
             vec![
-                sym("error"),
+                sym("__xa_b_error"),
                 vec![
-                    sym("cat"),
+                    sym("__xa_b_cat"),
                     "unquote-splicing: expected proper list, got ",
-                    vec![sym("format-sexp"), sym("__xa_qs")]
+                    vec![sym("__xa_b_format-sexp"), sym("__xa_qs")]
                 ]
             ]
         ]
@@ -236,6 +237,76 @@ pub fn xa_mac_rw_qq(args: Val, kstk: Val, stbl: Val, gid: Val) -> Val {
     let form = xa_qq_expand_args(args);
     let _sbx = xa_mac_sbx_chk(form, stbl);
     xa_mac_rw_eval(form, kstk, stbl, gid)
+}
+
+/// True when `x` is the symbol `map` (case-insensitive).
+pub fn xa_mac_sym_is_map_p(x: Val) -> Val {
+    (symbolp(x) && ((!x.is_none()) && (string_downcase(x.to_string()) == "map")))
+}
+
+/// True when a parameter list (`x`, `(x T ...)`, or dotted rest) binds the name `map`.
+pub fn xa_mac_params_bind_map_p(ps: Val) -> Val {
+    if ps.is_none() {
+        None
+    } else if symbolp(ps) {
+        xa_mac_sym_is_map_p(ps)
+    } else if pairp(ps).is_none() {
+        None
+    } else if al_truthy(&({
+        let p = head(ps);
+        al_or(xa_mac_sym_is_map_p(p), || (if pairp(p) { xa_mac_sym_is_map_p(head(p)) } else { None }))
+    })) {
+        true
+    } else {
+        xa_mac_params_bind_map_p(tail(ps))
+    }
+}
+
+/// True when any binding in a `let`/`let*`/`par-let` binding list binds `map`.
+pub fn xa_mac_bnds_bind_map_p(bs: Val) -> Val {
+    if pairp(bs).is_none() {
+        None
+    } else if al_truthy(&({
+        let b = head(bs);
+        (if pairp(b) { xa_mac_sym_is_map_p(xa_mac_bnd_var(b)) } else { None })
+    })) {
+        true
+    } else {
+        xa_mac_bnds_bind_map_p(tail(bs))
+    }
+}
+
+/// True when a `match`/`recv-match` pattern may bind `map` (plain binder or `:map` pun).
+pub fn xa_mac_pat_binds_map_p(pat: Val) -> Val {
+    (!(xa_sb_has_p("map", xa_mac_pat_syms_avl(vec![pat], None))).is_none())
+}
+
+/// True when any top-level definition in `forms` defines a bare function or global named `map`.
+pub fn xa_mac_forms_def_map_p(forms: Val) -> Val {
+    if pairp(forms).is_none() {
+        None
+    } else {
+        let f = head(forms);
+        if (pairp(f) &&
+            symbolp(head(f)) &&
+            pairp(tail(f)) &&
+            al_truthy(&(xa_str_in(string_downcase(head(f).to_string()), "def", "def-", "defun", "defun-local", "defvar"))) &&
+            al_truthy(&(xa_mac_sym_is_map_p(xa_def_hdr_name(nth(1, f)))))) {
+            true
+        } else {
+            xa_mac_forms_def_map_p(tail(forms))
+        }
+    }
+}
+
+/// Returns `(stbl' . kstk')`: when `cond-p` holds and `map` is not already shadowed in `stbl`, marks
+/// `" ?map_shad"` and pushes a restore frame (`kind 13`) onto `kstk`.
+pub fn xa_mac_with_map_shad(cond_p: Val, stbl: Val, kstk: Val) -> Val {
+    if (al_truthy(&(cond_p)) && (xa_sb_get_val(" ?map_shad", stbl)).is_none()) {
+        cons(xa_avl_put(" ?map_shad", true, stbl), cons(vec![13, stbl], kstk))
+    } else {
+        cons(stbl, kstk)
+    }
 }
 
 /// Main explicit-stack macro-expansion evaluator dispatching special forms, `match`, `recv-match`,
@@ -275,10 +346,15 @@ pub fn xa_mac_rw_eval(expr: Val, kstk: Val, stbl: Val, gid: Val) -> Val {
                 } else {
                     vec![hd, nth(0, lh)]
                 };
-                xa_mac_rw_list(nth(4, lh), cons(vec![1, pfx], kstk), stbl, gid)
+                let sc = xa_mac_with_map_shad(xa_mac_params_bind_map_p(nth(0, lh)), stbl, cons(vec![1, pfx], kstk));
+                xa_mac_rw_list(nth(4, lh), tail(sc), head(sc), gid)
             } else if ((hn == "mv-let") || (hn == "bind")) {
                 let nhd = (if (hn == "bind") { sym("mv-let") } else { hd });
-                xa_mac_rw_list(tail(args), cons(vec![1, vec![nhd, head(args)]], kstk), stbl, gid)
+                if (pairp(args) && pairp(tail(args)) && al_truthy(&(xa_mac_params_bind_map_p(head(args))))) {
+                    xa_mac_rw_eval(nth(1, args), cons(vec![14, nhd, head(args), tail(tail(args))], kstk), stbl, gid)
+                } else {
+                    xa_mac_rw_list(tail(args), cons(vec![1, vec![nhd, head(args)]], kstk), stbl, gid)
+                }
             } else if (hn == "__xa_setq") {
                 xa_mac_rw_list(tail(args), cons(vec![1, vec![hd, head(args)]], kstk), stbl, gid)
             } else if (hn == "case") {
@@ -290,10 +366,12 @@ pub fn xa_mac_rw_eval(expr: Val, kstk: Val, stbl: Val, gid: Val) -> Val {
                 xa_mac_rw_eval(head(bf), kstk, stbl, tail(bf))
             } else if (hn == "recv-match") {
                 let parsed = xa_mac_parse_recv_raw(args, None, None, None);
-                xa_mac_rw_clauses(xa_mac_recv_to_clauses(parsed), cons(vec![9], kstk), stbl, gid)
-            } else if ((hn == "map") && al_truthy(&(xa_mac_even_len_p(args)))) {
+                xa_mac_rw_clauses_mode(xa_mac_recv_to_clauses(parsed), true, cons(vec![9], kstk), stbl, gid)
+            } else if ((hn == "map") &&
+                al_truthy(&(xa_mac_even_len_p(args))) &&
+                (xa_sb_get_val(" ?map_shad", stbl)).is_none()) {
                 if args.is_none() {
-                    xa_mac_rw_cont(vec![sym("make-map")], kstk, stbl, gid)
+                    xa_mac_rw_cont(vec![sym("__xa_b_make-map")], kstk, stbl, gid)
                 } else {
                     xa_mac_rw_list(args, cons(vec![8], kstk), stbl, gid)
                 }
@@ -334,14 +412,21 @@ pub fn xa_mac_rw_cont(val: Val, kstk: Val, stbl: Val, gid: Val) -> Val {
             let ndone = cons(vec![nth(5, fr), bval], nth(2, fr));
             let btodo = nth(3, fr);
             let body = nth(4, fr);
+            let is_star = (string_downcase(hd.to_string()) == "let*");
             if btodo.is_none() {
-                xa_mac_rw_list(body, cons(vec![1, vec![hd, reverse(ndone)]], rem), stbl, gid)
+                let sc = xa_mac_with_map_shad(if al_truthy(&(is_star)) {
+                    xa_mac_sym_is_map_p(nth(5, fr))
+                } else {
+                    xa_mac_bnds_bind_map_p(ndone)
+                }, stbl, cons(vec![1, vec![hd, reverse(ndone)]], rem));
+                xa_mac_rw_list(body, tail(sc), head(sc), gid)
             } else {
                 let bn = head(btodo);
+                let sc = xa_mac_with_map_shad((if al_truthy(&(is_star)) { xa_mac_sym_is_map_p(nth(5, fr)) } else { None }), stbl, rem);
                 xa_mac_rw_eval(nth(1, bn), cons(
-                    vec![2, hd, ndone, tail(btodo), body, xa_mac_bnd_var(bn), xa_mac_rw_bnd_type_in(bn, stbl)],
-                    rem
-                ), stbl, gid)
+                    vec![2, hd, ndone, tail(btodo), body, xa_mac_bnd_var(bn), xa_mac_rw_bnd_type_in(bn, head(sc))],
+                    tail(sc)
+                ), head(sc), gid)
             }
         } else if (kind == 3) {
             let ndone = cons(val, nth(1, fr));
@@ -355,21 +440,24 @@ pub fn xa_mac_rw_cont(val: Val, kstk: Val, stbl: Val, gid: Val) -> Val {
             let ncl = cons(nth(3, fr), val);
             let ndone = cons(ncl, nth(1, fr));
             let todo = nth(2, fr);
+            let pat_p = xa_nth_safe(4, fr);
             if todo.is_none() {
                 xa_mac_rw_cont(reverse(ndone), rem, stbl, gid)
             } else {
                 let nxt = head(todo);
-                xa_mac_rw_list(tail(nxt), cons(vec![4, ndone, tail(todo), head(nxt)], rem), stbl, gid)
+                let k1 = cons(vec![4, ndone, tail(todo), head(nxt), pat_p], rem);
+                let sc = xa_mac_with_map_shad((if al_truthy(&(pat_p)) { xa_mac_pat_binds_map_p(head(nxt)) } else { None }), stbl, k1);
+                xa_mac_rw_list(tail(nxt), tail(sc), head(sc), gid)
             }
         } else if (kind == 5) {
             xa_mac_rw_clauses(nth(2, fr), cons(vec![1, vec![nth(1, fr), val]], rem), stbl, gid)
         } else if (kind == 6) {
-            xa_mac_rw_clauses(nth(1, fr), cons(vec![7, val], rem), stbl, gid)
+            xa_mac_rw_clauses_mode(nth(1, fr), true, cons(vec![7, val], rem), stbl, gid)
         } else if (kind == 7) {
             let mr = xa_mac_expand_match(nth(1, fr), val, stbl, gid);
             xa_mac_rw_cont(head(mr), rem, stbl, tail(mr))
         } else if (kind == 8) {
-            xa_mac_rw_cont(xa_mac_build_map_put(val, vec![sym("make-map")]), rem, stbl, gid)
+            xa_mac_rw_cont(xa_mac_build_map_put(val, vec![sym("__xa_b_make-map")]), rem, stbl, gid)
         } else if (kind == 9) {
             let mr = xa_mac_expand_recv_match(val, stbl, gid);
             xa_mac_rw_cont(head(mr), rem, stbl, tail(mr))
@@ -383,11 +471,17 @@ pub fn xa_mac_rw_cont(val: Val, kstk: Val, stbl: Val, gid: Val) -> Val {
             let lhss = nth(3, fr);
             let body = nth(4, fr);
             if btodo.is_none() {
-                xa_mac_rw_list(body, cons(vec![12, reverse(lhss), reverse(ndone)], rem), stbl, gid)
+                let sc = xa_mac_with_map_shad(xa_mac_params_bind_map_p(lhss), stbl, cons(vec![12, reverse(lhss), reverse(ndone)], rem));
+                xa_mac_rw_list(body, tail(sc), head(sc), gid)
             } else {
                 let bn = head(btodo);
                 xa_mac_rw_eval(nth(1, bn), cons(vec![11, ndone, tail(btodo), cons(head(bn), lhss), body], rem), stbl, gid)
             }
+        } else if (kind == 13) {
+            xa_mac_rw_cont(val, rem, nth(1, fr), gid)
+        } else if (kind == 14) {
+            let sc = xa_mac_with_map_shad(true, stbl, cons(vec![1, vec![nth(1, fr), nth(2, fr), val]], rem));
+            xa_mac_rw_list(nth(3, fr), tail(sc), head(sc), gid)
         } else {
             let lhss = nth(1, fr);
             let vals = nth(2, fr);
@@ -742,8 +836,17 @@ pub fn xa_mac_expand_top_counted(forms: Val, stbl: Val, gid: Val, acc: Val, lim:
                 } else {
                     let rwp = xa_mac_rw_param_preds(nth(2, f), fnstbl, gid, None);
                     let rwr = xa_mac_rw_ret_pred(hasret, rawret, fnstbl, tail(rwp));
+                    let body_stbl = {
+                        let s0 = xa_mac_def_scope_stbl(nth(2, f), body, fnstbl);
+                        if (al_truthy(&(xa_mac_params_bind_map_p(nth(2, f)))) &&
+                            (xa_sb_get_val(" ?map_shad", s0)).is_none()) {
+                            xa_avl_put(" ?map_shad", true, s0)
+                        } else {
+                            s0
+                        }
+                    };
                     let rw = if al_truthy(&(body_needs)) {
-                        xa_mac_rw_list(body, None, xa_mac_def_scope_stbl(nth(2, f), body, fnstbl), tail(rwr))
+                        xa_mac_rw_list(body, None, body_stbl, tail(rwr))
                     } else {
                         cons(body, tail(rwr))
                     };
@@ -769,13 +872,18 @@ pub fn xa_mac_expand_top_counted(forms: Val, stbl: Val, gid: Val, acc: Val, lim:
 
 /// Lower top-level sugar and enforce the same size bound after each step, without rescanning prior output.
 pub fn xa_mac_expand_top_loop(forms: Val, stbl: Val, gid: Val, acc: Val) -> Val {
-    let hit = xa_avl_get("__sbx_nodelim", stbl);
+    let stbl1 = if (al_truthy(&(xa_mac_forms_def_map_p(forms))) && (xa_sb_get_val(" ?map_shad", stbl)).is_none()) {
+        xa_avl_put(" ?map_shad", true, stbl)
+    } else {
+        stbl
+    };
+    let hit = xa_avl_get("__sbx_nodelim", stbl1);
     let lim = tail(hit);
     let cnt = (if hit.is_none() { 0 } else { xa_mac_count_nodes_spine(acc, None, 0, lim) });
     if (al_truthy(&(hit)) && (cnt > lim)) {
         panic!("{}", "Sandbox error: expanded expression too large");
     } else {
-        xa_mac_expand_top_counted(forms, stbl, gid, acc, lim, cnt)
+        xa_mac_expand_top_counted(forms, stbl1, gid, acc, lim, cnt)
     }
 }
 

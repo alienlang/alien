@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 161 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 162 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2131,12 +2131,12 @@ def xa_mac_rw_list(xs, kstk, stbl, gid):
         return xa_mac_rw_eval(head(xs), cons([0, None, tail(xs)], kstk), stbl, gid)
 
 # Explicit-stack continuation helper macro-expanding `case` clause bodies while leaving key datums intact.
+# Delegates to `xa-mac-rw-clauses-mode` with `pat-p` nil so literal `case` datum keys never shadow `map`.
 def xa_mac_rw_clauses(cls, kstk, stbl, gid):
     if (cls is None):
         return xa_mac_rw_cont(None, kstk, stbl, gid)
     else:
-        cl0 = head(cls)
-        return xa_mac_rw_list(tail(cl0), cons([4, None, tail(cls), head(cl0)], kstk), stbl, gid)
+        return xa_mac_rw_clauses_mode(cls, None, kstk, stbl, gid)
 
 # Validates a typed `let`/`let*` binder `((x T) init)` and returns `(unique-base . raw-type)` so macro
 # expansion preserves the declared type for `xa-gtyp-*` checking.
@@ -2925,4 +2925,15 @@ def xa_mac_rw_thread(args, kstk, stbl, gid):
             form = xa_mac_thread_build(tail(args), tsym, [[tsym, head(args)]])
             _sbx = xa_mac_sbx_chk(form, stbl)
             return xa_mac_rw_eval(form, kstk, stbl, gid1)
+
+# Continuation helper for `case` (`pat-p` nil) and `match`/`recv-match` (`pat-p` t) clauses; when a pattern
+# binds `map`, shadows `map` for that clause's guard and body while restoring the outer `stbl` before the next clause.
+def xa_mac_rw_clauses_mode(cls, pat_p, kstk, stbl, gid):
+    if (cls is None):
+        return xa_mac_rw_cont(None, kstk, stbl, gid)
+    else:
+        cl0 = head(cls)
+        k1 = cons([4, None, tail(cls), head(cl0), pat_p], kstk)
+        sc = xa_mac_with_map_shad((xa_mac_pat_binds_map_p(head(cl0)) if al_truthy(pat_p) else None), stbl, k1)
+        return xa_mac_rw_list(tail(cl0), tail(sc), head(sc), gid)
 

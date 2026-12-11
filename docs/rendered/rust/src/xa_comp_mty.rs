@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 148 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 149 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1705,9 +1705,27 @@ pub fn xa_mty_info_missing(d: Val, info: Val) -> Val {
     }
 }
 
-/// Exhaustiveness (rule 7): every residual atom must be covered by the variant matrix, unless an `any` atom exists.
+/// True when an atom list holds a gradual `any` member (plain `any`, explicit `("ea")`, or an unbound inference
+/// variable) rather than a rigid type parameter `("tp" ...)` or opaque `"__unk__"`.
+pub fn xa_mty_gradual_any_p(atoms: Val, ms: Val) -> Val {
+    if atoms.is_none() {
+        None
+    } else if ((tail(head(atoms)) == "ANY") &&
+        al_truthy(&({
+            let m = nth(head(head(atoms)), ms);
+            (if m.is_none() { true } else { al_or(xa_gtyp_ea_p(m), || (pairp(m) && (head(m) == "uv"))) })
+        }))) {
+        true
+    } else {
+        xa_mty_gradual_any_p(tail(atoms), ms)
+    }
+}
+
+/// Exhaustiveness (rule 7): every residual atom must be covered by the variant matrix, unless a gradual `any` atom
+/// exists outside `--strict-types` (rigid type parameters `("tp" ...)` and opaque `"__unk__"` always require coverage).
 pub fn xa_mty_chk_exhaust(res: Val, atoms: Val, ms: Val, st: Val, info: Val, cx: Val) -> Val {
-    if al_truthy(&(xa_mty_has_any_p(atoms))) {
+    if ((xa_gtyp_subst_strict_p(nth(0, cx))).is_none() &&
+        al_truthy(&(xa_mty_gradual_any_p(atoms, ms)))) {
         true
     } else if res.is_none() {
         true
