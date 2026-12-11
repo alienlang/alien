@@ -1419,32 +1419,60 @@
               (f (+ (run1 node-st "node") (run1 bun-st "bun"))))
          (if (= f 0) (progn (print "[PASS] wasm32 R4 SIMD128 (7 builtins) vs --wasm-no-simd vs native parity + 0xFD check") 0) f))))))
 
+;; Checks stripped raw and gzip -9n size ratchets for one Wasm32 SDK module; skips gzip if absent.
+(def- check-wasm-size-ratchet ((label str) (wasm-path str) (max-raw i64) (max-gz i64)) -> i64 (!io !fs-ro !exec)
+  (let ((raw-sz (sh/file-size wasm-path)))
+    (cond
+      ((< raw-sz 0)
+       (progn (print (cat "[FAIL] web sdk size ratchet (" label "): missing " wasm-path)) 1))
+      ((> raw-sz max-raw)
+       (progn (print (cat "[FAIL] web sdk raw size ratchet (" label "): " (str raw-sz) " B > " (str max-raw) " B")) 1))
+      (t
+       (let ((gz-bin (sh/which "gzip")))
+         (if (not gz-bin)
+           (progn
+             (print (cat "[SKIP] web sdk gzip ratchet (" label "): gzip not found (raw=" (str raw-sz) " B <= " (str max-raw) " B)"))
+             0)
+           (let ((gz-r (sh/exec-cmd (list gz-bin "-9nc" wasm-path) "")))
+             (if (not (= (at gz-r 0) 0))
+               (progn (print (cat "[FAIL] web sdk gzip ratchet (" label "): gzip failed")) 1)
+               (let ((gz-sz (len (at gz-r 1))))
+                 (if (> gz-sz max-gz)
+                   (progn (print (cat "[FAIL] web sdk gzip9 size ratchet (" label "): " (str gz-sz) " B > " (str max-gz) " B")) 1)
+                   (progn
+                     (print (cat "[PASS] web sdk size ratchet (" label "): raw=" (str raw-sz)
+                                 " B <= " (str max-raw) " B, gzip9=" (str gz-sz) " B <= " (str max-gz) " B"))
+                     0)))))))))))
+
 ;; Builds zero-import Wasm32 SDK modules and runs ext/media_mobile/web/test_web_sdk.mjs on available engines.
 ;; Returns (list fail-count status-tag) where status-tag is "ok", "build-only", or "fail".
 (def- run-web-sdk-check ((alien str) (tmp str) (node-st (pair str str)) (bun-st (pair str str))) -> (list i64) (!io !fs !fs-ro !exec)
   (let* ((dist (sh/path-join tmp "web_sdk_dist"))
          (_ (sh/mkdir-p dist))
          (b (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/media_mobile/web/build_web.aln" dist alien) "")))
-    (cond
-      ((not (= (at b 0) 0))
-       (progn (print (cat "[FAIL] web sdk build_web.aln: " (s/trim (at b 2)))) (list 1 0)))
-      ((and (not (equal (car node-st) "ok")) (not (equal (car bun-st) "ok")))
-       (progn (print "[SKIP] web sdk test_web_sdk.mjs: no node/bun runtime found (build-only verified)") (list 0 0)))
-      (t
-       (let* ((has-node (equal (car node-st) "ok"))
-              (has-bun (equal (car bun-st) "ok"))
-              (run1 (lambda ((eng (pair str str)) (nm str))
-                      (if (not (equal (car eng) "ok"))
-                        (progn (print (cat "[SKIP] web sdk " nm ": runtime unavailable")) 0)
-                        (let ((r (sh/exec-cmd (list (cdr eng) "ext/media_mobile/web/test_web_sdk.mjs" dist) "")))
-                          (if (= (at r 0) 0)
-                            0
-                            (progn (print (cat "[FAIL] web sdk " nm ": " (s/trim (at r 2)))) 1))))))
-              (f (+ (run1 node-st "node") (run1 bun-st "bun")))
-              (eng-label (cond ((and has-node has-bun) "node+bun") (has-node "node") (t "bun"))))
-         (if (= f 0)
-           (progn (print (cat "[PASS] ext/media_mobile/web SDK (decode+full, 0 imports, 20/22 exports, raw+bridge) on " eng-label)) (list 0 1))
-           (list f 0)))))))
+    (if (not (= (at b 0) 0))
+      (progn (print (cat "[FAIL] web sdk build_web.aln: " (s/trim (at b 2)))) (list 1 0))
+      (let* ((f-sz (+ (check-wasm-size-ratchet "decode" (sh/path-join dist "alien_media_decode.wasm") 895000 385000)
+                      (check-wasm-size-ratchet "full" (sh/path-join dist "alien_media_full.wasm") 1445000 626000))))
+        (cond
+          ((not (= f-sz 0)) (list f-sz 0))
+          ((and (not (equal (car node-st) "ok")) (not (equal (car bun-st) "ok")))
+           (progn (print "[SKIP] web sdk test_web_sdk.mjs: no node/bun runtime found (build-only verified)") (list 0 0)))
+          (t
+           (let* ((has-node (equal (car node-st) "ok"))
+                  (has-bun (equal (car bun-st) "ok"))
+                  (run1 (lambda ((eng (pair str str)) (nm str))
+                          (if (not (equal (car eng) "ok"))
+                            (progn (print (cat "[SKIP] web sdk " nm ": runtime unavailable")) 0)
+                            (let ((r (sh/exec-cmd (list (cdr eng) "ext/media_mobile/web/test_web_sdk.mjs" dist) "")))
+                              (if (= (at r 0) 0)
+                                0
+                                (progn (print (cat "[FAIL] web sdk " nm ": " (s/trim (at r 2)))) 1))))))
+                  (f (+ (run1 node-st "node") (run1 bun-st "bun")))
+                  (eng-label (cond ((and has-node has-bun) "node+bun") (has-node "node") (t "bun"))))
+             (if (= f 0)
+               (progn (print (cat "[PASS] ext/media_mobile/web SDK (decode+full, 0 imports, 20/22 exports, raw+bridge) on " eng-label)) (list 0 1))
+               (list f 0)))))))))
 
 ;; Entry point.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
