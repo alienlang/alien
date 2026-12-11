@@ -1,0 +1,88 @@
+;;; examples/audio_rt/studio/audio_export_wasm.aln -- Pure-Alien Wasm32 offline WAV & RFC 9639 FLAC
+;;; exporter for the AlienAudio DSP Studio Web Worker (docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md section 6.3).
+;;;
+;;; Compiles via:
+;;;   ./build/alien --target wasm32-web --lib -O2 --wasm-compact --wasm-strip --wasm-no-eh --lib-dir lib \
+;;;     --file examples/audio_rt/studio/audio_export_wasm.aln --out-obj /tmp/audio_export.wasm
+;;;
+;;; Runs strictly off the AudioWorklet thread inside a dedicated Web Worker (pure-Alien Wasm32 evidence class).
+;;; Exports:
+;;;   - audio_export_encode_wav(pcm_i16_le_ptr, n_samples, sample_rate, channels) -> encoded_len (>= 0) or < 0 on err
+;;;   - audio_export_encode_flac(pcm_i16_le_ptr, n_samples, sample_rate, channels, level) -> encoded_len or < 0 on err
+;;;   - audio_export_copy_out(out_ptr, out_cap) -> bytes_copied
+
+(import result :as res)
+(import audio_pcm :as pcm)
+(import wav :as wav)
+(import flac_enc :as flac)
+
+;; Maximum interleaved 16-bit samples admitted in one Worker export (30s stereo @ 48 kHz = 2,880,000 samples).
+(def- max-export-samples () -> i64 2880000)
+
+;; Unpack little-endian signed 16-bit PCM bytes into an i64-vec of length n.
+(def- unpack-i16-le-loop ((raw u8-vec) (i i64) (n i64) (out i64-vec)) -> i64-vec
+  (if (fx>= i n)
+    out
+    (let* ((lo (at raw (fx* i 2)))
+           (hi (at raw (fx+ (fx* i 2) 1)))
+           (u (fxor lo (fxshl hi 8)))
+           (s (if (fx>= u 32768) (fx- u 65536) u)))
+      (unpack-i16-le-loop raw (fx+ i 1) n (i64-vec-set out i s)))))
+
+;; Build a validated Pcm value from raw interleaved little-endian i16 bytes in linear memory.
+(def- build-pcm-from-mem ((pcm-ptr any) (n-samples i64) (sr i64) (chans i64)) -> (res/Result pcm/Pcm str) !ffi
+  (cond
+    ((ffi-ptr-null? pcm-ptr) (res/Err "null pcm pointer"))
+    ((or (fx<= n-samples 0) (fx> n-samples (max-export-samples))) (res/Err "invalid sample count"))
+    ((or (fx< sr 8000) (fx> sr 192000)) (res/Err "invalid sample rate"))
+    ((or (fx< chans 1) (fx> chans 2)) (res/Err "invalid channel count"))
+    ((not (fx= (mod n-samples chans) 0)) (res/Err "sample count not divisible by channels"))
+    (t
+     (let* ((nbytes (fx* n-samples 2))
+            (raw (ffi-read-bytes pcm-ptr nbytes))
+            (sv (unpack-i16-le-loop raw 0 n-samples (i64-vec-make n-samples 0))))
+       (pcm/pcm-int sr chans 16 sv)))))
+
+;; Encode interleaved 16-bit PCM into RIFF/WAVE bytes; stores result in ffi state and returns byte length.
+(def audio-export-encode-wav ((pcm-ptr any) (n-samples i64) (sr i64) (chans i64)) -> i64 !ffi
+  (match (build-pcm-from-mem pcm-ptr n-samples sr chans)
+    ((res/Err _) -1)
+    ((res/Ok p)
+     (match (wav/wav-encode p)
+       ((res/Err _) -2)
+       ((res/Ok out)
+        (progn
+          (ffi-state-set out)
+          (len out)))))))
+
+;; Encode interleaved 16-bit PCM into RFC 9639 FLAC bytes (level 0..8); stores result and returns byte length.
+(def audio-export-encode-flac ((pcm-ptr any) (n-samples i64) (sr i64) (chans i64) (level i64)) -> i64 !ffi
+  (match (build-pcm-from-mem pcm-ptr n-samples sr chans)
+    ((res/Err _) -1)
+    ((res/Ok p)
+     (let* ((clamped (cond ((fx< level 0) 0) ((fx> level 8) 8) (t level)))
+            (opts (flac/enc-level clamped)))
+       (match (flac/flac-encode-opts p opts)
+         ((res/Err _) -2)
+         ((res/Ok out)
+          (progn
+            (ffi-state-set out)
+            (len out))))))))
+
+;; Copy latest encoded WAV or FLAC bytes into caller's linear memory buffer at out-ptr (up to out-cap bytes).
+(def audio-export-copy-out ((out-ptr any) (out-cap i64)) -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (or (not (stringp st)) (ffi-ptr-null? out-ptr) (fx<= out-cap 0))
+      0
+      (let* ((n (len st))
+             (take (if (fx< n out-cap) n out-cap))
+             (sl (if (fx= take n) st (sub st 0 take))))
+        (progn
+          (ffi-write-bytes out-ptr out-cap sl)
+          take)))))
+
+(export-c "audio_export_encode_wav" audio-export-encode-wav
+          ((pcm-ptr c-ptr) (n-samples i64) (sr i64) (chans i64)) -> i64)
+(export-c "audio_export_encode_flac" audio-export-encode-flac
+          ((pcm-ptr c-ptr) (n-samples i64) (sr i64) (chans i64) (level i64)) -> i64)
+(export-c "audio_export_copy_out" audio-export-copy-out ((out-ptr c-ptr) (out-cap i64)) -> i64)
