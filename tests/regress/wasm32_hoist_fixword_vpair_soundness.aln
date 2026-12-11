@@ -1,0 +1,290 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wasm32 soundness regressions for loop bounds-check hoisting (`lhoist`, `ghoist`, `vlh`) and intra-block `mchk`:
+;; (1) untagged `l.fix.word` without `(tag0)` must never alias its input in `xa-be-wasm-mchk-aff-inst`,
+;; (2) 32-byte `vpair` skip keys must use exact `(bi, ii)` instruction identity rather than colon-joined var names,
+;; (3) end-to-end differential parity across Wasm32 (Node + Bun, default/--wasm-compact/--wasm-strip), x86-64 -O2,
+;; and alien-eval covering `memory.grow` + `$tlim8` refresh, slot-resident direct stores, edge copies, switch `br_if`,
+;; high-bit `i64.and C != 0` peepholes, and IEEE-754 NaN comparisons.
+
+;; Trim trailing CR/LF characters from a string.
+(def- wh-trim ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (fx> n 0) (or (fx= (byte s (fx- n 1)) 10) (fx= (byte s (fx- n 1)) 13)))
+      (wh-trim (sub s 0 (fx- n 1)))
+      s)))
+
+;; Run a command via sys-exec, requiring exit code 0 and returning stdout.
+(def- wh-exec-ok ((lbl str) (cmd (list str))) -> str !exec
+  (let* ((r (sys-exec cmd ""))
+         (rc (at r 0))
+         (out (at r 1))
+         (err (at r 2)))
+    (if (fx= rc 0)
+      out
+      (error (cat "wasm32_hoist_fixword_vpair_soundness: " lbl " failed (rc=" (str rc) "): " err "\n" out)))))
+
+;; Discover an optional host executable via PATH without hardcoded home paths.
+(def- wh-find-bin ((name str)) -> str !exec
+  (let ((r (sys-exec (list "/bin/sh" "-c" (cat "command -v " name " 2>/dev/null || true")) "")))
+    (wh-trim (at r 1))))
+
+;; Raw AIR-L fixture exercising untagged `l.fix.word` across lhoist/ghoist/vlh/mchk and `vp-skip` colon collisions.
+(def- wh-air-src () -> str
+  (cat
+    "(air-module WasmHoistSoundness\n"
+    "  (func lhoist_fixword ((base ptr) (iv0 i64) (lim i64)) -> (i64)\n"
+    "    (attrs (effects read div) (caps))\n"
+    "    (block entry ((base ptr) (iv0 i64) (lim i64)) (jump (hdr iv0 (i 0))))\n"
+    "    (block hdr ((iv i64) (acc i64)) (= (c b1) (l.lt iv lim)) (br c body done))\n"
+    "    (block body ()\n"
+    "      (= (w val) (l.fix.word iv)) (= (idx i64) (l.val.bits w))\n"
+    "      (= (v i64) (l.loadx (type i64) base idx (i 1) (i 0)))\n"
+    "      (= (acc2 i64) (l.add acc v)) (= (iv2 i64) (l.add iv (i 8))) (jump (hdr iv2 acc2)))\n"
+    "    (block done () (ret acc)))\n"
+    "  (func ghoist_fixword ((base ptr) (iv0 i64) (lim i64)) -> (i64)\n"
+    "    (attrs (effects read write div) (caps))\n"
+    "    (block entry ((base ptr) (iv0 i64) (lim i64)) (jump (hdr iv0)))\n"
+    "    (block hdr ((iv i64)) (= (c b1) (l.lt iv lim)) (br c body done))\n"
+    "    (block body ()\n"
+    "      (= (w val) (l.fix.word iv)) (= (idx i64) (l.val.bits w))\n"
+    "      (l.storex (type i64) base idx (i 1) (i 0) (i 12345))\n"
+    "      (= (iv2 i64) (l.add iv (i 8))) (jump (hdr iv2)))\n"
+    "    (block done () (ret (i 99))))\n"
+    "  (func vlh_fixword ((base ptr) (iv0 i64) (lim i64)) -> (i64)\n"
+    "    (attrs (effects read write div) (caps))\n"
+    "    (block entry ((base ptr) (iv0 i64) (lim i64)) (jump (hdr iv0)))\n"
+    "    (block hdr ((iv i64)) (= (c b1) (l.lt iv lim)) (br c body done))\n"
+    "    (block body ()\n"
+    "      (= (w val) (l.fix.word iv)) (= (idx i64) (l.val.bits w))\n"
+    "      (= (v (vec f64 2)) (v.load (type (vec f64 2)) base idx))\n"
+    "      (v.store (type (vec f64 2)) base idx v)\n"
+    "      (= (iv2 i64) (l.add iv (i 8))) (jump (hdr iv2)))\n"
+    "    (block done () (ret (i 77))))\n"
+    "  (func lhoist_hdr_fixword ((base ptr) (iv0 i64) (lim i64)) -> (i64)\n"
+    "    (attrs (effects read div) (caps))\n"
+    "    (block entry ((base ptr) (iv0 i64) (lim i64)) (jump (hdr iv0 (i 0))))\n"
+    "    (block hdr ((iv i64) (acc i64))\n"
+    "      (= (w val) (l.fix.word iv)) (= (ivi i64) (l.val.bits w))\n"
+    "      (= (c b1) (l.lt ivi lim)) (br c body done))\n"
+    "    (block body ()\n"
+    "      (= (v i64) (l.loadx (type i64) base iv (i 8) (i 0)))\n"
+    "      (= (acc2 i64) (l.add acc v)) (= (iv2 i64) (l.add iv (i 1))) (jump (hdr iv2 acc2)))\n"
+    "    (block done () (ret acc)))\n"
+    "  (func mchk_fixword ((base ptr) (x i64)) -> (i64)\n"
+    "    (attrs (effects read) (caps))\n"
+    "    (block entry ((base ptr) (x i64))\n"
+    "      (= (a i64) (l.loadx (type i64) base x (i 1) (i 0)))\n"
+    "      (= (w val) (l.fix.word x)) (= (idx i64) (l.val.bits w))\n"
+    "      (= (b i64) (l.loadx (type i64) base idx (i 1) (i 0)))\n"
+    "      (= (r i64) (l.add a b)) (ret r)))\n"
+    "  (func vpair_key_coll ((|a:b| ptr) (a ptr) (|b:c| i64) (lim i64)) -> (i64)\n"
+    "    (attrs (effects read write div) (caps))\n"
+    "    (block entry ((|a:b| ptr) (a ptr) (|b:c| i64) (lim i64)) (jump (hdr (i 0))))\n"
+    "    (block hdr ((c i64)) (= (cond b1) (l.lt c lim)) (br cond body done))\n"
+    "    (block body ()\n"
+    "      (= (c16 i64) (l.add c (i 16)))\n"
+    "      (= (v0 (vec f64 2)) (v.load (type (vec f64 2)) |a:b| c))\n"
+    "      (= (v1 (vec f64 2)) (v.load (type (vec f64 2)) |a:b| c16))\n"
+    "      (= (bc16 i64) (l.add |b:c| (i 16)))\n"
+    "      (v.store (type (vec f64 2)) a |b:c| v0)\n"
+    "      (v.store (type (vec f64 2)) a bc16 v1)\n"
+    "      (= (cnext i64) (l.add c (i 32))) (jump (hdr cnext)))\n"
+    "    (block done () (ret (i 42))))\n"
+    "  (func lhoist_tag0_ok ((base ptr) (iv0 i64) (lim i64)) -> (i64)\n"
+    "    (attrs (effects read div) (caps))\n"
+    "    (block entry ((base ptr) (iv0 i64) (lim i64)) (jump (hdr iv0 (i 0))))\n"
+    "    (block hdr ((iv i64) (acc i64)) (= (c b1) (l.lt iv lim)) (br c body done))\n"
+    "    (block body ()\n"
+    "      (= (w val) (l.fix.word iv) (attr tag0 t)) (= (idx i64) (l.val.bits w))\n"
+    "      (= (v i64) (l.loadx (type i64) base idx (i 1) (i 0)))\n"
+    "      (= (acc2 i64) (l.add acc v)) (= (iv2 i64) (l.add iv (i 8))) (jump (hdr iv2 acc2)))\n"
+    "    (block done () (ret acc))))\n"))
+
+;; JS runner checking all raw-AIR soundness traps and in-bounds outcomes under Node or Bun.
+(def- wh-air-js () -> str
+  (cat
+    "const fs = require('fs');\n"
+    "const mod = new WebAssembly.Module(fs.readFileSync(process.argv[2]));\n"
+    "function run(fn, ...args) {\n"
+    "  let trapped = null;\n"
+    "  const inst = new WebAssembly.Instance(mod, {\n"
+    "    host: {\n"
+    "      trap() { trapped = 'host:trap'; throw new Error('TRAP'); },\n"
+    "      div0() { trapped = 'host:div0'; throw new Error('DIV0'); }\n"
+    "    }\n"
+    "  });\n"
+    "  try { return ['OK', inst.exports[fn](...args).toString()]; }\n"
+    "  catch (e) { return ['ERR', trapped || e.message]; }\n"
+    "}\n"
+    "const checks = [\n"
+    "  ['lhoist_fixword', [4092n, 7n, 15n], ['ERR', 'host:trap']],\n"
+    "  ['ghoist_fixword', [4092n, 7n, 15n], ['ERR', 'host:trap']],\n"
+    "  ['vlh_fixword', [4092n, 7n, 79n], ['ERR', 'host:trap']],\n"
+    "  ['lhoist_hdr_fixword', [131000n, 0n, 9n], ['ERR', 'host:trap']],\n"
+    "  ['mchk_fixword', [4092n, 7n], ['ERR', 'host:trap']],\n"
+    "  ['vpair_key_coll', [8192n, 100n, 0n, 64n], ['ERR', 'host:trap']],\n"
+    "  ['vpair_key_coll', [8192n, 8192n, 0n, 64n], ['OK', '42']],\n"
+    "  ['lhoist_fixword', [4096n, 7n, 15n], ['OK', '0']],\n"
+    "  ['ghoist_fixword', [4096n, 7n, 15n], ['OK', '99']],\n"
+    "  ['vlh_fixword', [4096n, 7n, 79n], ['OK', '77']],\n"
+    "  ['mchk_fixword', [4096n, 7n], ['OK', '0']],\n"
+    "  ['lhoist_tag0_ok', [4096n, 8n, 24n], ['OK', '0']],\n"
+    "  ['lhoist_tag0_ok', [4095n, 0n, 16n], ['ERR', 'host:trap']],\n"
+    "];\n"
+    "for (const [fn, args, exp] of checks) {\n"
+    "  const got = run(fn, ...args);\n"
+    "  if (got[0] !== exp[0] || got[1] !== exp[1]) {\n"
+    "    console.error('FAIL', fn, args, 'got=', got, 'exp=', exp);\n"
+    "    process.exit(1);\n"
+    "  }\n"
+    "}\n"
+    "console.log('AIR_OK');\n"))
+
+;; Minimal WASI preview1 runner compatible with both Node and Bun (zero ExperimentalWarning).
+(def- wh-wasi-js () -> str
+  (cat
+    "const fs = require('fs');\n"
+    "const bytes = fs.readFileSync(process.argv[2]);\n"
+    "const mod = new WebAssembly.Module(bytes);\n"
+    "let mem = null;\n"
+    "const out = [];\n"
+    "const wasi = {\n"
+    "  fd_write(fd, iovs, n, nwritten) {\n"
+    "    const dv = new DataView(mem.buffer);\n"
+    "    const u8 = new Uint8Array(mem.buffer);\n"
+    "    let tot = 0;\n"
+    "    for (let i = 0; i < n; i++) {\n"
+    "      const ptr = dv.getUint32(iovs + i * 8, true);\n"
+    "      const len = dv.getUint32(iovs + i * 8 + 4, true);\n"
+    "      if (fd === 1) out.push(Buffer.from(u8.subarray(ptr, ptr + len)));\n"
+    "      tot += len;\n"
+    "    }\n"
+    "    dv.setUint32(nwritten, tot, true);\n"
+    "    return 0;\n"
+    "  },\n"
+    "  fd_read() { return 0; },\n"
+    "  clock_time_get(id, prec, outp) { new DataView(mem.buffer).setBigUint64(outp, 1n, true); return 0; },\n"
+    "  proc_exit(code) { const e = new Error('exit'); e.code = code; throw e; }\n"
+    "};\n"
+    "const inst = new WebAssembly.Instance(mod, { wasi_snapshot_preview1: wasi });\n"
+    "mem = inst.exports.memory;\n"
+    "let rc = 0;\n"
+    "try { inst.exports._start(); } catch (e) { if (e.code === undefined) throw e; rc = e.code; }\n"
+    "if (rc !== 0) process.exit(rc);\n"
+    "process.stdout.write(Buffer.concat(out));\n"))
+
+;; End-to-end differential Alien stress program (memory.grow + $tlim8 + slot-res + edge copies + switch + peepholes).
+(def- wh-e2e-src () -> str
+  (cat
+    "(def- sum-i64 ((v &i64-vec) (i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i n) acc (sum-i64 v (fx+ i 1) n (fx+ acc (i64-vec-ref v i)))))\n"
+    "(def- rmw-i64 ((v !i64-vec) (i i64) (n i64)) -> !i64-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (let ((x (i64-vec-ref v i)))\n"
+    "      (rmw-i64 (i64-vec-set v i (if (fx= (fxmod i 7) 0) (fx+ x 10) (fx+ x 1))) (fx+ i 1) n))))\n"
+    "(def- find-i64 ((v &i64-vec) (i i64) (n i64) (tgt i64)) -> i64\n"
+    "  (if (fx>= i n) -1 (if (fx= (i64-vec-ref v i) tgt) i (find-i64 v (fx+ i 1) n tgt))))\n"
+    "(def- f64-add-loop ((a !f64-vec) (b &f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx>= i n) a (f64-add-loop (f64-vec-set a i (f64+ (f64-vec-ref a i) (f64-vec-ref b i))) b (fx+ i 1) n)))\n"
+    "(def- sum-f64 ((v &f64-vec) (i i64) (n i64) (acc f64)) -> f64\n"
+    "  (if (fx>= i n) acc (sum-f64 v (fx+ i 1) n (f64+ acc (f64-vec-ref v i)))))\n"
+    "(def- grow-and-loop ((n i64)) -> i64\n"
+    "  (let* ((pre (i64-vec-make 16 1))\n"
+    "         (big1 (i64-vec-make 131072 3))\n"
+    "         (big2 (i64-vec-make 131072 5))\n"
+    "         (b3b (rmw-i64 (i64-vec-make n 7) 0 n))\n"
+    "         (s2 (sum-i64 b3b 0 n 0))\n"
+    "         (idx (find-i64 b3b 0 n 17))\n"
+    "         (f2 (f64-vec-make 256 2.5))\n"
+    "         (f3 (f64-add-loop (f64-vec-make 256 1.5) f2 0 256))\n"
+    "         (fs (sum-f64 f3 0 256 0.0)))\n"
+    "    (+ s2 idx (int fs) (i64-vec-ref pre 0) (i64-vec-ref big1 131071) (i64-vec-ref big2 131071))))\n"
+    "(def- mk-box ((x i64)) (list x (fx+ x 1) (str x)))\n"
+    "(def- slot-stress ((n i64) (a any) (b any) (c any) (acc i64)) -> i64\n"
+    "  (if (fx<= n 0)\n"
+    "    (fx+ acc (fx+ (car a) (fx+ (car b) (car c))))\n"
+    "    (let* ((p1 (mk-box n)) (p2 (mk-box (fx+ n 10))) (p3 (mk-box (fx+ n 20))) (p4 (mk-box (fx+ n 30)))\n"
+    "           (clo (lambda (z) (fx+ z (car p1)))) (cv (funcall clo (car p2)))\n"
+    "           (sel (if (fx= (fxand n 1) 0) p3 p4))\n"
+    "           (nc (cons (fx+ (car a) (car sel)) (cdr p1))))\n"
+    "      (slot-stress (fx- n 1) b c nc (fx+ acc cv)))))\n"
+    "(def- sw-and-peep ((k i64) (state i64) (acc i64)) -> i64\n"
+    "  (if (fx<= k 0) acc\n"
+    "    (let* ((m (fxand k 7))\n"
+    "           (s1 (case m (0 (fx+ acc 11)) (1 (fx+ acc 22)) (2 (fx+ acc 33)) (3 (fx+ acc 44))\n"
+    "                     (4 (fx+ acc 55)) (5 (fx+ acc 66)) (6 (fx+ acc 77)) (else (fx+ acc 88))))\n"
+    "           (b1 (if (not (fx= (fxand state 2147483648) 0)) 1 0))\n"
+    "           (b2 (if (not (fx= (fxand state 4294967295) 0)) 2 0))\n"
+    "           (b3 (if (not (fx= (fxand state 2147483647) 0)) 4 0))\n"
+    "           (b4 (if (not (fx= (fxand state 7) 0)) 8 0))\n"
+    "           (nan (f64/ 0.0 0.0))\n"
+    "           (n1 (if (f64< nan 1.0) 100 0)) (n2 (if (f64> nan 1.0) 400 0))\n"
+    "           (n3 (if (f64= nan nan) 1600 0)) (n4 (if (not (f64< nan 1.0)) 16 0))\n"
+    "           (n5 (if (not (f64> nan 1.0)) 32 0)))\n"
+    "      (sw-and-peep (fx- k 1) (fxxor (fxshl state 3) (fx+ k 2147483648))\n"
+    "                   (fx+ s1 (fx+ b1 (fx+ b2 (fx+ b3 (fx+ b4 (fx+ n1 (fx+ n2 (fx+ n3 (fx+ n4 n5)))))))))))))\n"
+    "(def main () !io\n"
+    "  (print (cat (str (grow-and-loop 1000)) \" \" (str (slot-stress 40 (list 1) (list 2) (list 3) 0)) \" \" (str (sw-and-peep 50 1 0))))\n"
+    "  0)\n"))
+
+;; Verify one JS runtime (`node` or `bun`) on both the raw-AIR soundness module and the three E2E Wasm32 builds.
+(def- wh-check-engine ((name str) (bin str) (air-js str) (air-wasm str) (wasi-js str) (ws (list str)) (want str)) -> i64 (!io !exec)
+  (if (fx= (len bin) 0)
+    (progn (print-err (cat "[SKIP] wasm32_hoist_fixword_vpair_soundness: " name " not found")) 0)
+    (let ((aout (wh-trim (wh-exec-ok (cat name " air") (list bin air-js air-wasm)))))
+      (if (not (equal aout "AIR_OK"))
+        (error (cat "wasm32_hoist_fixword_vpair_soundness: " name " air output mismatch: " aout))
+        (wh-check-wasms name bin wasi-js ws want)))))
+
+;; Run each compiled Wasm32 binary in `ws` under `bin` and verify exact parity with `want`.
+(def- wh-check-wasms ((name str) (bin str) (wasi-js str) (ws (list str)) (want str)) -> i64 !exec
+  (if (null ws)
+    0
+    (let ((got (wh-trim (wh-exec-ok (cat name " " (car ws)) (list bin wasi-js (car ws))))))
+      (if (equal got want)
+        (wh-check-wasms name bin wasi-js (cdr ws) want)
+        (error (cat "wasm32_hoist_fixword_vpair_soundness: " name " mismatch: got " got " want " want))))))
+
+;; Run all raw-AIR and E2E differential checks inside `dir`.
+(def- wh-run-all ((dir str)) -> i64 (!io !fs !exec)
+  (let* ((air-p (cat dir "/sound.air"))
+         (air-w (cat dir "/sound.wasm"))
+         (air-j (cat dir "/air.js"))
+         (wasi-j (cat dir "/wasi.js"))
+         (e2e-p (cat dir "/e2e.aln"))
+         (e2e-elf (cat dir "/e2e.elf"))
+         (e2e-w1 (cat dir "/e2e.wasm"))
+         (e2e-w2 (cat dir "/e2e_c.wasm"))
+         (e2e-w3 (cat dir "/e2e_s.wasm")))
+    (write-file air-p (wh-air-src))
+    (write-file air-j (wh-air-js))
+    (write-file wasi-j (wh-wasi-js))
+    (write-file e2e-p (wh-e2e-src))
+    (wh-exec-ok "compile air" (list "./build/alien-compiler" "--call" "xa-be-wasm-airl-fixture-cli" "--" air-p air-w))
+    (wh-exec-ok "compile x64 -O2" (list "./build/alien" "-O2" "--file" e2e-p "--out-elf" e2e-elf))
+    (wh-exec-ok "compile wasm default"
+      (list "./build/alien" "--target" "wasm32-wasi" "--gc-size" "65536" "--file" e2e-p "--out-obj" e2e-w1))
+    (wh-exec-ok "compile wasm compact"
+      (list "./build/alien" "--target" "wasm32-wasi" "--wasm-compact" "--gc-size" "65536" "--file" e2e-p "--out-obj" e2e-w2))
+    (wh-exec-ok "compile wasm strip"
+      (list "./build/alien" "--target" "wasm32-wasi" "--wasm-strip" "--gc-size" "65536" "--file" e2e-p "--out-obj" e2e-w3))
+    (let* ((x64-raw (wh-exec-ok "run x64" (list e2e-elf "--call" "main")))
+           (xnl (string-find x64-raw "\n" 0))
+           (x64-out (wh-trim (if (fx>= xnl 0) (sub x64-raw 0 xnl) x64-raw)))
+           (ev-raw (wh-exec-ok "run eval" (list "./build/alien-eval" "--eval-file" e2e-p "--call" "main")))
+           (nl (string-find ev-raw "\n" 0))
+           (ev-out (wh-trim (if (fx>= nl 0) (sub ev-raw 0 nl) ev-raw)))
+           (ws (list e2e-w1 e2e-w2 e2e-w3)))
+      (if (not (equal x64-out ev-out))
+        (error (cat "wasm32_hoist_fixword_vpair_soundness: x64 vs eval mismatch: " x64-out " vs " ev-out))
+        (progn
+          (wh-check-engine "node" (wh-find-bin "node") air-j air-w wasi-j ws x64-out)
+          (wh-check-engine "bun" (wh-find-bin "bun") air-j air-w wasi-j ws x64-out)
+          42)))))
+
+;; Entry point creating and removing a private scratch directory around all checks.
+(def main () -> i64 (!io !fs !exec !try)
+  (let* ((dir (wh-trim (wh-exec-ok "mktemp" (list "/usr/bin/mktemp" "-d" "/tmp/wasm32-hoist-soundness.XXXXXXXX"))))
+         (r (xa-try (lambda () (wh-run-all dir)))))
+    (sys-exec (list "/bin/rm" "-rf" "--" dir) "")
+    (if (eq (at r 0) 'ok) (at r 1) (error (at r 1)))))

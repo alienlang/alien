@@ -684,7 +684,7 @@
          (sl (xa-be-wasm-assign-slots (map-keys across) across (map) 0))
          (srm (xa-be-wasm-slot-res-map (car sl) across uses blks))
          (vpair (xa-be-wasm-vpair-plan blks nb (nth 1 al) valtbl uses srm (car sl)))
-         (mchk (xa-be-wasm-mchk-plan blks infos nb scfg (get mc "nogc") valtbl))
+         (mchk (xa-be-wasm-mchk-plan blks infos nb scfg (get mc "nogc") valtbl (car vpair)))
          (ilb (if (null scfg) nil (nth 4 scfg)))
          (use-tlim8 (and (not (xa-be-wasm-o mc "compact")) (not rt-p) (not (null ilb)) (fx> (map-len ilb) 0)))
          (bparams (xa-be-wasm-bparams blks 0 nb (map)))
