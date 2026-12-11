@@ -18,7 +18,8 @@
     BusSpec make-busspec busspec-kind busspec-width
     sha256-hex u64-hex json-escape kernel-names kernel-program
     build-c11-bundle verify-bundle build-wasm-bundle build-wasm-bundle-buses verify-wasm-bundle
-    build-a64-bundle verify-a64-bundle build-x64-bundle verify-x64-bundle)
+    build-a64-bundle verify-a64-bundle build-x64-bundle verify-x64-bundle
+    build-x64-coff-bundle verify-x64-coff-bundle)
 
   (import result :as res)
   (import audio_rt.ir :as ir)
@@ -45,6 +46,8 @@
   (import audio_rt.nodes_rnn_vad :as nrv)
   (import audio_rt.nodes_spatial :as nsp)
   (import audio_rt.nodes_studio :as nst)
+  (import audio_rt.nodes_synth_p3 :as nsp3)
+  (import audio_rt.nodes_fx_p3 :as nfp3)
 
   ;; Validated artifact bundle ready for atomic emission to disk.
   (struct ArtBundle
@@ -146,12 +149,13 @@
       (cat "[" acc "]")
       (json-ints (cdr xs) nil (cat acc (if first "" ", ") (str (car xs))))))
 
-  ;; Canonical fused base names of all built-in core, W4/W5, voice, and Phase 2 kernels.
+  ;; Canonical fused base names of all built-in core, W4/W5, voice, spatial/studio, and modular synth/FX kernels.
   (def- base-kernel-names () -> (list str)
     (list "gain_mix" "biquad8" "svf16" "delay" "synth64" "comp_lim"
           "conv_reverb_dyn" "conv_reverb_short" "freeverb" "stft_ola" "logmel" "w10a_music_chain"
           "w7_vad" "w8_ns" "w9_aec" "w9_aec_48k" "agc2" "w10b_voice"
-          "w7_rnn_vad" "w10b_full" "binaural_hrtf" "pitch_shift" "multiband_comp3" "chorus" "flanger"))
+          "w7_rnn_vad" "w10b_full" "binaural_hrtf" "pitch_shift" "multiband_comp3" "chorus" "flanger"
+          "fm4_synth" "wt_synth" "granular" "zdf_ladder" "tape_sat" "shimmer_delay"))
 
   ;; Append `_unfused` suffix to each name in `xs`.
   (def- map-unfused-names ((xs (list str)) (acc (list str))) -> (list str)
@@ -215,6 +219,12 @@
         ((equal cb "multiband_comp3") (res/Ok (nst/multiband-comp3-program 48000 fused)))
         ((equal cb "chorus") (res/Ok (nst/chorus-program 48000 fused)))
         ((equal cb "flanger") (res/Ok (nst/flanger-program 48000 fused)))
+        ((equal cb "fm4_synth") (res/Ok (nsp3/fm4-synth-program fused)))
+        ((equal cb "wt_synth") (res/Ok (nsp3/wt-synth-program fused)))
+        ((equal cb "granular") (res/Ok (nsp3/granular-program fused)))
+        ((equal cb "zdf_ladder") (res/Ok (nfp3/zdf-ladder-program fused)))
+        ((equal cb "tape_sat") (res/Ok (nfp3/tape-sat-program fused)))
+        ((equal cb "shimmer_delay") (res/Ok (nfp3/shimmer-delay-program fused)))
         (t (res/Err (cat "unknown kernel: " orig))))))
 
   ;; Resolve a built-in kernel name (including `_unfused` suffix and documented aliases) into its lowered Program.
@@ -849,5 +859,93 @@
            (equal s2 (X64Bundle-header-sha b))
            (equal s3 (X64Bundle-cert-sha b))
            (contains-p m (artifact-entry "elf_x64" (cat stem ".x86_64.o") s1))
+           (contains-p m (artifact-entry "header" (cat stem ".h") s2))
+           (contains-p m (artifact-entry "certificate" (cat stem ".cert.lean") s3)))))
+
+  ;; Render the deterministic `adsp-x64-coff-bundle-v1` JSON manifest binding the Win64 COFF object, header, and cert.
+  (def- render-x64-coff-manifest ((p sc/Program) (stem str) (e-sha str) (h-sha str) (c-sha str)) -> str
+    (let* ((k (sc/program-kernel p))
+           (l (sc/program-layout p))
+           (pfx (ir/kernel-name k))
+           (lhash (lay/layout-hash l))
+           (p1 (cat "{\n"
+                    "  \"schema\": \"adsp-x64-coff-bundle-v1\",\n"
+                    "  \"prefix\": " (json-str pfx) ",\n"
+                    "  \"stem\": " (json-str stem) ",\n"
+                    "  \"fp_profile\": \"fused\",\n"
+                    "  \"target\": \"x86_64-windows-coff\",\n"
+                    "  \"abi_version\": " (str (sc/ABI-VERSION)) ",\n"
+                    "  \"layout_hash\": " (json-str (str lhash)) ",\n"
+                    "  \"layout_hash_hex\": " (json-str (u64-hex lhash)) ",\n"
+                    "  \"slab_bytes\": " (str (lay/layout-slab-bytes l)) ",\n"
+                    "  \"slab_align\": " (str (lay/layout-slab-align l)) ",\n"
+                    "  \"const_bytes\": " (str (lay/layout-const-bytes l)) ",\n"
+                    "  \"const_align\": " (str (lay/layout-const-align l)) ",\n"))
+           (p2 (cat "  \"channels_in\": " (str (ir/kernel-chans-in k)) ",\n"
+                    "  \"channels_out\": " (str (ir/kernel-chans-out k)) ",\n"
+                    "  \"max_frames\": " (str (ir/kernel-max-frames k)) ",\n"
+                    "  \"latency_frames\": " (str (sc/program-latency p)) ",\n"
+                    "  \"sample_rates\": " (json-ints (ir/kernel-rates k) t "") ",\n"
+                    "  \"ring_cap\": " (str (fxshl 1 (ir/kernel-ring-log2 k))) ",\n"
+                    "  \"event_cap\": " (str (ir/kernel-budget-e k)) ",\n"
+                    "  \"group_cap\": " (str (ir/kernel-group-g k)) ",\n"
+                    "  \"param_count\": " (str (len (sc/program-params p))) ",\n"
+                    "  \"table_count\": " (str (len (sc/program-tables p))) ",\n"
+                    "  \"bank_count\": " (str (len (sc/program-banks p))) ",\n"
+                    "  \"work_budget\": " (work-budget-str p) ",\n"
+                    "  \"work_ceiling\": " (str (ir/kernel-ceiling k)) ",\n"))
+           (p3 (cat "  \"artifacts\": {\n"
+                    "    " (artifact-entry "coff_x64" (cat stem ".x86_64.obj") e-sha) ",\n"
+                    "    " (artifact-entry "header" (cat stem ".h") h-sha) ",\n"
+                    "    " (artifact-entry "certificate" (cat stem ".cert.lean") c-sha) "\n"
+                    "  }\n"
+                    "}\n")))
+      (cat p1 p2 p3)))
+
+  ;; Validate `p` (must be fused) and `model-text`, emit and fail-closed audit the Win64 COFF object via
+  ;; `audio_rt.emit_x64/emit-x64-coff` + `audio_rt.x64_audit/audit-x64-coff`, header, and Lean 4 certificate.
+  (def build-x64-coff-bundle ((p sc/Program) (model-text str)) -> (res/Result X64Bundle str)
+    (let* ((k (sc/program-kernel p))
+           (vs (sc/program-violations p))
+           (mvs (cert/cert-source-violations model-text)))
+      (cond
+        ((not (null vs)) (res/Err (cat "invalid program: " (car vs))))
+        ((not (null mvs)) (res/Err (cat "invalid shared Lean model: " (car mvs))))
+        ((not (ir/kernel-fused k)) (res/Err "x64 COFF bundle requires the fused floating-point profile"))
+        (t
+         (match (ex64/emit-x64-coff p)
+           ((res/Err m) (res/Err (cat "emit-x64-coff failed: " m)))
+           ((res/Ok b-obj)
+            (let ((ae (ax64/audit-x64-coff p b-obj)))
+              (if (not (null ae))
+                (res/Err (cat "audit-x64-coff failed: " (car ae)))
+                (match (c11/emit-c11-header p)
+                  ((res/Err m) (res/Err (cat "emit-c11-header failed: " m)))
+                  ((res/Ok hdr)
+                   (match (ce/cert-for-program p)
+                     ((res/Err m) (res/Err (cat "cert-for-program failed: " m)))
+                     ((res/Ok cert-sec)
+                      (let ((cvs (cert/cert-source-violations cert-sec)))
+                        (if (not (null cvs))
+                          (res/Err (cat "certificate source violation: " (car cvs)))
+                          (let* ((pfx (ir/kernel-name k))
+                                 (full-cert (cert/cert-render model-text (list cert-sec)))
+                                 (e-sha (sha256-hex b-obj))
+                                 (h-sha (sha256-hex hdr))
+                                 (c-sha (sha256-hex full-cert))
+                                 (m-txt (render-x64-coff-manifest p pfx e-sha h-sha c-sha)))
+                            (res/Ok (make-X64Bundle pfx pfx b-obj hdr full-cert m-txt e-sha h-sha c-sha)))))))))))))))))
+
+  ;; Verify that a Win64 COFF `X64Bundle`'s recorded hashes match all 3 artifact payloads and manifest entries.
+  (def verify-x64-coff-bundle ((b X64Bundle)) -> bool
+    (let* ((stem (X64Bundle-stem b))
+           (s1 (sha256-hex (X64Bundle-elf b)))
+           (s2 (sha256-hex (X64Bundle-header b)))
+           (s3 (sha256-hex (X64Bundle-cert b)))
+           (m (X64Bundle-manifest b)))
+      (and (equal s1 (X64Bundle-elf-sha b))
+           (equal s2 (X64Bundle-header-sha b))
+           (equal s3 (X64Bundle-cert-sha b))
+           (contains-p m (artifact-entry "coff_x64" (cat stem ".x86_64.obj") s1))
            (contains-p m (artifact-entry "header" (cat stem ".h") s2))
            (contains-p m (artifact-entry "certificate" (cat stem ".cert.lean") s3))))))
