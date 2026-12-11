@@ -27,11 +27,18 @@ CGAffineTransform am_uikit_build_transform(int32_t txQ4, int32_t tyQ4,
 }
 
 static CGFloat pt(int32_t q4) { return (CGFloat)q4 / 16.0; }
+static CGFloat clampFinite(CGFloat x, CGFloat lo, CGFloat hi, CGFloat fallback) {
+  if (!isfinite(x))
+    return fallback;
+  return x < lo ? lo : (x > hi ? hi : x);
+}
 static int32_t q4(CGFloat x) {
   CGFloat units = x * 16.0;
   if (isnan(units))
     return 0;
-  return (int32_t)llround(MIN((CGFloat)INT32_MAX, MAX((CGFloat)INT32_MIN, units)));
+  if (!isfinite(units))
+    return units > 0 ? INT32_MAX : INT32_MIN;
+  return (int32_t)llround(clampFinite(units, (CGFloat)INT32_MIN, (CGFloat)INT32_MAX, 0.0));
 }
 static UIColor *color(int32_t rgba) {
   static int32_t cacheKeys[64];
@@ -1203,6 +1210,12 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s,
     if ([x hasPrefix:@"chrome:"]) {
       applyChromeRole(vc, n, x);
     } else {
+      if (n.blurView) {
+        [n.blurView removeFromSuperview];
+        n.blurView = nil;
+      }
+      n.chromeRole = nil;
+      n.chromeTinted = NO;
       UIAccessibilityTraits t = UIAccessibilityTraitNone;
       if ([x isEqualToString:@"button"]) t = UIAccessibilityTraitButton;
       else if ([x isEqualToString:@"image"]) t = UIAccessibilityTraitImage;
@@ -1609,7 +1622,7 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
   uint32_t phase = AM_GEST_PHASE_CHANGE;
   if (g.state == UIGestureRecognizerStateBegan) {
     phase = AM_GEST_PHASE_BEGIN;
-    n.pinchStartScale = MAX(0.01, g.scale);
+    n.pinchStartScale = clampFinite(g.scale, 0.01, 1000.0, 1.0);
     n.pinchStartTransform = n.view.transform;
   } else if (g.state == UIGestureRecognizerStateEnded) {
     phase = AM_GEST_PHASE_END;
@@ -1617,8 +1630,11 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
              g.state == UIGestureRecognizerStateFailed) {
     phase = AM_GEST_PHASE_CANCEL;
   }
-  CGFloat relScale = (phase == AM_GEST_PHASE_BEGIN) ? 1.0 : (g.scale / MAX(0.01, n.pinchStartScale));
-  int32_t scaleQ8 = (int32_t)llround(MIN(4096.0, MAX(16.0, relScale * 256.0)));
+  CGFloat startScale = clampFinite(n.pinchStartScale, 0.01, 1000.0, 1.0);
+  CGFloat relScale = (phase == AM_GEST_PHASE_BEGIN)
+                         ? 1.0
+                         : (clampFinite(g.scale, 0.01, 1000.0, startScale) / startScale);
+  int32_t scaleQ8 = (int32_t)llround(clampFinite(relScale * 256.0, 16.0, 4096.0, 256.0));
   CGPoint loc = [g locationInView:n.view];
   (void)am_ios_host_send_pinch(_alienHost, n.nodeId, n->_handlers[AM_EV_PINCH],
                                am_ios_host_view_epoch(_alienHost), scaleQ8, q4(loc.x), q4(loc.y), phase, 0);
@@ -1636,8 +1652,8 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
   CGPoint tr = (phase == AM_GEST_PHASE_BEGIN) ? CGPointZero : [g translationInView:parentView];
   CGPoint vel = (phase == AM_GEST_PHASE_BEGIN || phase == AM_GEST_PHASE_CANCEL)
                     ? CGPointZero : [g velocityInView:parentView];
-  int16_t vx = (int16_t)llround(MIN(32767.0, MAX(-32767.0, vel.x)));
-  int16_t vy = (int16_t)llround(MIN(32767.0, MAX(-32767.0, vel.y)));
+  int16_t vx = (int16_t)llround(clampFinite(vel.x, -32767.0, 32767.0, 0.0));
+  int16_t vy = (int16_t)llround(clampFinite(vel.y, -32767.0, 32767.0, 0.0));
   (void)am_ios_host_send_pan(_alienHost, n.nodeId, n->_handlers[AM_EV_PAN],
                              am_ios_host_view_epoch(_alienHost), q4(tr.x), q4(tr.y), vx, vy, phase, 0);
   [self dispatchCommittedEffects];

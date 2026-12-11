@@ -9,6 +9,9 @@ import { randomFillSync } from "node:crypto";
 import { readFileSync } from "node:fs";
 import net from "node:net";
 import { connectDevClient } from "../../ext/touch/web/am_web_dev_client.mjs";
+import { cl, nf } from "../../ext/touch/web/am_web_codec.mjs";
+import { invScroll, fwdScroll } from "../../ext/touch/web/am_web_reconciler.mjs";
+import { AlienWebVarList } from "../../ext/touch/web/am_web_anim.mjs";
 
 const [tool, dir] = process.argv.slice(2);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -166,5 +169,30 @@ helloOnly.close();
 c.close();
 const code = await new Promise((r) => { hub.p.on("exit", r); hub.p.stdin.write("Q\n"); });
 assert.equal(code, 0);
+// Regression: NaN/Inf clamping, coordinate finiteness, scroll inversion, and VarList reducers fail closed.
+assert.equal(cl(NaN, 16, 4096), 16);
+assert.equal(cl(Infinity, 16, 4096), 4096);
+assert.equal(cl(-Infinity, 16, 4096), 16);
+assert.equal(nf(NaN), 0);
+assert.equal(nf(Infinity), 0);
+assert.equal(nf(-Infinity), 0);
+assert.equal(nf(undefined), 0);
+assert.equal(nf(12.5), 12.5);
+assert.equal(invScroll(NaN, 1000, 100, 1), 0);
+assert.equal(fwdScroll(NaN, 1000, 100), 0);
+const vlMock = new AlienWebVarList({
+  exports: {
+    am_wasm_buf_cap: () => 256,
+    am_wasm_buf_ptr: () => 0,
+    memory: { buffer: new ArrayBuffer(256) },
+    am_wasm_prim_pull_step: () => 9n,
+    am_wasm_prim_sheet_step: () => 9n,
+    am_wasm_prim_swipe_step: () => 9n,
+  },
+});
+assert.equal(vlMock.pullStep(5n, 1, NaN), 5n);
+assert.equal(vlMock.sheetStep(5n, 1, NaN, 0, 100, 0, 50, 10), 5n);
+assert.equal(vlMock.swipeStep(5n, 1, Infinity, 100, 50), 5n);
+assert.equal(vlMock.stickyHeader([null], 0).ok, false);
 console.log("PASS_WEB_AMDV2");
 process.exit(0);

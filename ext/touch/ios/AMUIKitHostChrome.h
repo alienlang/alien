@@ -276,8 +276,13 @@ static void applyChromeRootTheme(AMUIKitViewController *vc, AMUIKitNode *n, BOOL
 static void applyChromeRole(AMUIKitViewController *vc, AMUIKitNode *n, NSString *role) {
   BOOL sameRole = (n.chromeRole && [n.chromeRole isEqualToString:role]);
   n.chromeRole = role;
-  if (!sameRole)
+  if (!sameRole) {
     n.chromeTinted = NO;
+    if (n.blurView) {
+      [n.blurView removeFromSuperview];
+      n.blurView = nil;
+    }
+  }
   UIView *v = n.view;
   if ([role isEqualToString:@"chrome:root"]) {
     v.clipsToBounds = NO;

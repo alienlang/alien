@@ -14,6 +14,7 @@
 (import touch.bc_emit :as bc)
 (import touch.aot_c11 :as aot)
 (import touch.dev_server :as ds)
+(import touch.proto_ids :as p)
 (import result :as res)
 
 ;; Core C11 sources compiled alongside every C harness.
@@ -230,10 +231,17 @@
       ((ds/ReloadErr code msg)
        (progn (print (cat "reload pack err (" (str code) "): " msg)) 1))
       ((ds/ReloadOk bytes)
-       (progn (write-file (cat dir "/reload_key.bin") key)
-              (write-file (cat dir "/reload_nonce.bin") nonce-h)
-              (write-file (cat dir "/reload_req.bin") bytes)
-              0)))))
+       (let* ((zero-pkt (cat (sub bytes 0 16) (bytes-u32 0) (bytes-u32 0) (sub bytes 24 (len bytes))))
+              (wrap-pkt (cat (sub bytes 0 16) (bytes-u32 1) (bytes-u32 536870912) (sub bytes 24 (len bytes))))
+              (ok-p (match (ds/reload-parse-request bytes) ((res/Ok pr) (= (car pr) 1)) (_ nil)))
+              (z-bad (match (ds/reload-parse-request zero-pkt) ((res/Err e) (= (car e) (p/AM-ERR-RELOAD-SEQ))) (_ nil)))
+              (w-bad (match (ds/reload-parse-request wrap-pkt) ((res/Err e) (= (car e) (p/AM-ERR-RELOAD-SEQ))) (_ nil))))
+         (if (not (and ok-p z-bad w-bad))
+           (progn (print "reload-parse-request seq bounds regression failed") 1)
+           (progn (write-file (cat dir "/reload_key.bin") key)
+                  (write-file (cat dir "/reload_nonce.bin") nonce-h)
+                  (write-file (cat dir "/reload_req.bin") bytes)
+                  0)))))))
 
 ;; Deterministic PRNG for reproducible test key/nonce generation.
 (def- make-random-bytes ((n i64) (seed i64)) -> str
