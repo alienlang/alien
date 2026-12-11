@@ -1,0 +1,521 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_ui_v2_sm_test.aln -- Live runtime witnesses for all 13 V2 roots, zero-drift
+;;; alien-lean extraction check, Lean 4 verification (93 public theorems), and 27 targeted
+;;; semantic mutation + distinguishing-witness tests for lib/os_ui_v2_sm.aln.
+
+(import str :as s)
+(import sh :as sh)
+(import os_ui_v2_sm :as v2)
+
+;; Record one boolean check result and print a diagnostic on failure.
+(def- chk ((cond bool) (msg str) (ok bool)) -> bool !io
+  (if cond
+    ok
+    (progn (print-err (cat "[FAIL] " msg)) nil)))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: Live Runtime Positive & Negative Witnesses for All 13 V2 Roots
+;; ---------------------------------------------------------------------------
+
+;; Gate 1a: WM 2.0 constants, geometry, snap-tiling, and pointer-fence grab witnesses (Roots 1..3).
+(def- test-runtime-wm () -> bool !io
+  (let* ((ok t)
+         (ok (chk (and (fx= (v2/V2-WM-MIN-W) 320) (fx= (v2/V2-WM-MIN-H) 120)
+                       (fx= (v2/V2-WM-SNAP-MIN-W) 652) (fx= (v2/V2-WM-SNAP-MIN-WORK-H) 128)
+                       (fx= (v2/V2-CLIP-MAX-LEN) 4096) (fx= (v2/V2-STORE-DOM-MIN) 64)
+                       (fx= (v2/V2-STORE-DOM-MAX) 99) (fx= (v2/V2-SLOT-PERMANENTLY-HELD) 4))
+                  "v2-sm: exported V2 constants match specification" ok))
+         ;; Root 1: os-ui-v2-wm-geom-ok (TCB move, app in-place resize, strip/secure/locked/no-right rejects)
+         (ok (chk (and (v2/os-ui-v2-wm-geom-ok 1280 800 32 28 48 100 100 200 120 500 400 1 0 0 0 0)
+                       (v2/os-ui-v2-wm-geom-ok 1280 800 32 28 48 100 100 100 100 500 400 0 1 0 0 0)
+                       (not (v2/os-ui-v2-wm-geom-ok 1280 800 32 28 48 100 100 110 100 500 400 0 1 0 0 0))
+                       (not (v2/os-ui-v2-wm-geom-ok 1280 800 32 28 48 100 100 100 100 500 400 0 0 0 0 0))
+                       (not (v2/os-ui-v2-wm-geom-ok 1280 800 32 28 48 100 100 100 50 500 400 1 0 0 0 0))
+                       (not (v2/os-ui-v2-wm-geom-ok 1280 800 32 28 48 100 100 100 100 300 400 1 0 0 0 0))
+                       (not (v2/os-ui-v2-wm-geom-ok 1280 800 32 28 48 100 100 100 100 500 400 1 0 1 0 0))
+                       (not (v2/os-ui-v2-wm-geom-ok 1280 800 32 28 48 100 100 100 100 500 400 1 0 0 1 0))
+                       (not (v2/os-ui-v2-wm-geom-ok 1280 800 32 28 48 100 100 100 100 500 400 1 0 0 0 1)))
+                  "Root 1 (os-ui-v2-wm-geom-ok) positive & negative witnesses" ok))
+         ;; Root 2: os-ui-v2-wm-snap-rect-ok (left, right, max, narrow fallback, subminimum & bad rect)
+         (ok (chk (and (v2/os-ui-v2-wm-snap-rect-ok 1280 800 32 28 48 1 4 64 634 684)
+                       (v2/os-ui-v2-wm-snap-rect-ok 1280 800 32 28 48 2 642 64 634 684)
+                       (v2/os-ui-v2-wm-snap-rect-ok 1280 800 32 28 48 3 0 60 1280 692)
+                       (v2/os-ui-v2-wm-snap-rect-ok 600 400 32 28 48 1 0 60 600 292)
+                       (not (v2/os-ui-v2-wm-snap-rect-ok 300 400 32 28 48 3 0 60 300 292))
+                       (not (v2/os-ui-v2-wm-snap-rect-ok 1280 800 32 28 48 1 0 64 634 684))
+                       (not (v2/os-ui-v2-wm-snap-rect-ok 1280 800 32 28 48 0 0 60 1280 692)))
+                  "Root 2 (os-ui-v2-wm-snap-rect-ok) positive & negative witnesses" ok))
+         ;; Root 3: os-ui-v2-wm-grab-live-ok (live grab vs ptr-fence mismatch, retired seq, two-contact retirement)
+         (ok (chk (and (v2/os-ui-v2-wm-grab-live-ok 1 10 10 9 0 1 1 0 0 5 5 2 2 3 3 7 7 0 0 0)
+                       (v2/os-ui-v2-wm-grab-live-ok 1 11 11 9 0 2 2 0 0 5 5 2 2 3 3 7 7 0 0 0)
+                       (not (v2/os-ui-v2-wm-grab-live-ok 1 10 10 9 0 1 1 0 0 5 5 2 2 3 3 7 8 0 0 0))
+                       (not (v2/os-ui-v2-wm-grab-live-ok 1 10 10 10 0 1 1 0 0 5 5 2 2 3 3 7 7 0 0 0))
+                       (not (v2/os-ui-v2-wm-grab-live-ok 1 10 10 9 1 1 1 0 0 5 5 2 2 3 3 7 7 0 0 0))
+                       (not (v2/os-ui-v2-wm-grab-live-ok 1 10 10 9 0 1 1 0 0 5 5 2 2 3 3 7 7 1 0 0))
+                       (not (v2/os-ui-v2-wm-grab-live-ok 1 10 10 9 0 1 1 0 0 5 5 2 2 3 3 7 7 0 1 0)))
+                  "Root 3 (os-ui-v2-wm-grab-live-ok) positive & negative witnesses" ok)))
+    ok))
+
+;; Gate 1b: Capability clipboard witnesses (Roots 4..7).
+(def- test-runtime-clip () -> bool !io
+  (let* ((ok t)
+         ;; Root 4: os-ui-v2-clip-eligible-dom-p
+         (ok (chk (and (v2/os-ui-v2-clip-eligible-dom-p 3 3)
+                       (v2/os-ui-v2-clip-eligible-dom-p 3 4)
+                       (v2/os-ui-v2-clip-eligible-dom-p 3 5)
+                       (v2/os-ui-v2-clip-eligible-dom-p 3 6)
+                       (not (v2/os-ui-v2-clip-eligible-dom-p 2 4))
+                       (not (v2/os-ui-v2-clip-eligible-dom-p 3 64))
+                       (not (v2/os-ui-v2-clip-eligible-dom-p 3 100)))
+                  "Root 4 (os-ui-v2-clip-eligible-dom-p) positive & negative witnesses" ok))
+         ;; Root 5: os-ui-v2-clip-write-ok
+         (ok (chk (and (v2/os-ui-v2-clip-write-ok 1 0 0 0 3 4 1 4 1 1 128 1 2 1 6 6)
+                       (not (v2/os-ui-v2-clip-write-ok 1 1 0 0 3 4 1 4 1 1 128 1 2 1 6 6))
+                       (not (v2/os-ui-v2-clip-write-ok 1 0 0 0 3 4 1 5 1 1 128 1 2 1 6 6))
+                       (not (v2/os-ui-v2-clip-write-ok 1 0 0 0 3 4 1 4 1 1 4097 1 2 1 6 6))
+                       (not (v2/os-ui-v2-clip-write-ok 1 0 0 0 3 4 1 4 1 1 128 1 3 1 6 6))
+                       (not (v2/os-ui-v2-clip-write-ok 1 0 0 0 3 4 1 4 1 1 128 1 2 1 2 6)))
+                  "Root 5 (os-ui-v2-clip-write-ok) positive & negative witnesses" ok))
+         ;; Root 6: os-ui-v2-clip-grant-mint-ok (incl. live-fep < V2-MAX-ID headroom guard)
+         (ok (chk (and (v2/os-ui-v2-clip-grant-mint-ok 1 1 0 0 1 1 0 1 1 1 10 10 4 4 1 1 5 5 2 2 3 3 4 4 9 9 1000)
+                       (not (v2/os-ui-v2-clip-grant-mint-ok 1 1 0 0 1 0 0 1 1 1 10 10 4 4 1 1 5 5 2 2 3 3 4 4 9 9 1000))
+                       (not (v2/os-ui-v2-clip-grant-mint-ok 1 1 0 0 1 1 0 1 1 1 10 10 4 4 1 1 5 5 2 2 3 3 4 4 9 10 1000))
+                       (not (v2/os-ui-v2-clip-grant-mint-ok 1 0 0 0 1 1 0 1 1 1 10 10 4 4 1 1 5 5 2 2 3 3 4 4 9 9 1000))
+                       (not (v2/os-ui-v2-clip-grant-mint-ok 1 1 0 0 1 1 0 1 1 1 10 10 4 4 1 1 5 5 2 2
+                                                            4503599627370495 4503599627370495 4 4 9 9 1000)))
+                  "Root 6 (os-ui-v2-clip-grant-mint-ok) positive & negative witnesses" ok))
+         ;; Root 7: os-ui-v2-clip-read-ok (local mode 0, grant mode 1, TTL <= 15000, invalid mode 2)
+         (ok (chk (and (v2/os-ui-v2-clip-read-ok 1 0 0 0 3 4 1 4 1 0 1 4 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)
+                       (not (v2/os-ui-v2-clip-read-ok 1 0 0 0 3 4 1 4 1 0 1 5 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+                       (not (v2/os-ui-v2-clip-read-ok 1 0 0 0 3 4 1 4 1 0 1 4 2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+                       (v2/os-ui-v2-clip-read-ok 1 0 0 0 3 5 2 5 2 1 0 0 0 1 4 10 1 0 7 7 10 4 5 2 3 3 4 4 9 9 1000 16000 5000 2 1 6 1 0 2)
+                       (not (v2/os-ui-v2-clip-read-ok 1 0 0 0 3 5 2 5 2 1 0 0 0 1 4 10 1 0 7 7 10 4 5 2 3 3 4 4 9 9 1000 16001 5000 2 1 6 1 0 2))
+                       (not (v2/os-ui-v2-clip-read-ok 1 0 0 0 3 5 2 5 2 1 0 0 0 1 4 10 1 1 7 7 10 4 5 2 3 3 4 4 9 9 1000 16000 5000 2 1 6 1 0 2))
+                       (not (v2/os-ui-v2-clip-read-ok 1 0 0 0 3 5 2 5 2 2 1 5 2 1 4 10 1 0 7 7 10 4 5 2 3 3 4 4 9 9 1000 16000 5000 2 1 6 1 0 2)))
+                  "Root 7 (os-ui-v2-clip-read-ok) positive & negative witnesses" ok)))
+    ok))
+
+;; Gate 1c: Store ceiling/commit (Roots 8..9) and MediaSlotState lifecycle witnesses (Roots 10..13, V1 CAMERA=3 / MIC=4).
+(def- test-runtime-store-media () -> bool !io
+  (let* ((ok t)
+         ;; Root 8: os-ui-v2-install-ceiling-ok
+         (ok (chk (and (v2/os-ui-v2-install-ceiling-ok 1 0 0 1 2 1 0 2 2 1 1 1 1 1 2 1 0 3 0 0 0 0 1 0 0 0 0 0 2 4096000 2 64 0 0 0 1 0)
+                       (not (v2/os-ui-v2-install-ceiling-ok 1 0 0 1 2 1 0 2 2 1 1 1 1 1 2 1 0 3 0 0 1 0 1 0 0 0 0 0 2 4096000 2 64 0 0 0 1 0))
+                       (not (v2/os-ui-v2-install-ceiling-ok 1 0 0 1 2 1 0 2 2 1 1 1 1 1 2 1 0 3 0 0 0 1 1 0 0 0 0 0 2 4096000 2 64 0 0 0 1 0))
+                       (not (v2/os-ui-v2-install-ceiling-ok 1 0 0 1 2 1 0 2 2 1 1 1 1 1 2 1 0 3 0 0 0 0 1 0 0 0 0 0 2 4096000 2 100 0 0 0 1 0)))
+                  "Root 8 (os-ui-v2-install-ceiling-ok) positive & negative witnesses" ok))
+         ;; Root 9: os-ui-v2-install-commit-ok
+         (ok (chk (and (v2/os-ui-v2-install-commit-ok 1 0 0 2 1 1 1 77 77 64 64 1 5 5 1 2 0 0 0 0)
+                       (not (v2/os-ui-v2-install-commit-ok 1 0 0 2 1 1 1 77 77 64 64 1 5 6 1 2 0 0 0 0))
+                       (not (v2/os-ui-v2-install-commit-ok 1 0 0 2 1 1 1 77 77 64 64 1 5 5 1 2 0 1 1 1)))
+                  "Root 9 (os-ui-v2-install-commit-ok) positive & negative witnesses" ok))
+         ;; Roots 10..12: os-ui-v2-hw-media-{acquire,pending,active}-ok with V1 CAMERA=3 & MIC=4
+         (ok (chk (and (v2/os-ui-v2-hw-media-acquire-ok 1 0 0 0 1 1 1 1 3 3 2 2 3 3 4 4 5 5 6 6 100 200 1)
+                       (v2/os-ui-v2-hw-media-acquire-ok 1 0 0 0 1 1 1 1 4 4 2 2 3 3 4 4 5 5 6 6 100 200 1)
+                       (not (v2/os-ui-v2-hw-media-acquire-ok 1 0 0 0 1 1 1 1 0 0 2 2 3 3 4 4 5 5 6 6 100 200 1))
+                       (not (v2/os-ui-v2-hw-media-acquire-ok 1 0 0 0 1 1 1 1 1 1 2 2 3 3 4 4 5 5 6 6 100 200 1))
+                       (not (v2/os-ui-v2-hw-media-acquire-ok 1 0 0 0 1 1 1 1 2 2 2 2 3 3 4 4 5 5 6 6 100 200 1))
+                       (not (v2/os-ui-v2-hw-media-acquire-ok 1 0 0 0 1 1 1 1 5 5 2 2 3 3 4 4 5 5 6 6 100 200 1))
+                       (not (v2/os-ui-v2-hw-media-acquire-ok 1 0 0 0 1 1 1 1 3 4 2 2 3 3 4 4 5 5 6 6 100 200 1))
+                       (not (v2/os-ui-v2-hw-media-acquire-ok 1 0 0 0 1 1 1 1 3 3 2 2 3 3 4 4 5 5 6 6 200 200 1))
+                       (v2/os-ui-v2-hw-media-pending-ok 1 0 0 1 9 9 1 1 1 1 3 3 2 2 3 3 4 4 5 5 6 6 100 200 1)
+                       (v2/os-ui-v2-hw-media-pending-ok 1 0 0 1 9 9 1 1 1 1 4 4 2 2 3 3 4 4 5 5 6 6 100 200 1)
+                       (not (v2/os-ui-v2-hw-media-pending-ok 1 0 0 1 9 10 1 1 1 1 4 4 2 2 3 3 4 4 5 5 6 6 100 200 1))
+                       (v2/os-ui-v2-hw-media-active-ok 1 0 0 2 9 9 1 1 1 1 3 3 2 2 3 3 4 4 5 5 6 6 100 200 1)
+                       (v2/os-ui-v2-hw-media-active-ok 1 0 0 2 9 9 1 1 1 1 4 4 2 2 3 3 4 4 5 5 6 6 100 200 1)
+                       (not (v2/os-ui-v2-hw-media-active-ok 1 0 0 4 9 9 1 1 1 1 3 3 2 2 3 3 4 4 5 5 6 6 100 200 1)))
+                  "Roots 10..12 (hw-media-acquire/pending/active-ok) V1 CAMERA=3 / MIC=4 witnesses" ok))
+         ;; Root 13: os-ui-v2-hw-media-retire-complete-ok
+         (ok (chk (and (v2/os-ui-v2-hw-media-retire-complete-ok 3 1 1 1 1 1 1 1 0 500 1000)
+                       (not (v2/os-ui-v2-hw-media-retire-complete-ok 3 0 1 1 1 1 1 1 0 500 1000))
+                       (not (v2/os-ui-v2-hw-media-retire-complete-ok 3 1 1 1 1 0 1 1 0 500 1000))
+                       (not (v2/os-ui-v2-hw-media-retire-complete-ok 3 1 1 1 1 1 1 1 0 1001 1000)))
+                  "Root 13 (os-ui-v2-hw-media-retire-complete-ok) positive & negative witnesses" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2: Byte-Exact alien-lean Extraction Freshness Check
+;; ---------------------------------------------------------------------------
+
+;; Comma-separated list of all 13 Lean-extracted decision roots of lib/os_ui_v2_sm.aln.
+(def- v2-sm-roots () -> str
+  (cat "os_ui_v2_sm/os-ui-v2-wm-geom-ok,os_ui_v2_sm/os-ui-v2-wm-snap-rect-ok,"
+       "os_ui_v2_sm/os-ui-v2-wm-grab-live-ok,os_ui_v2_sm/os-ui-v2-clip-eligible-dom-p,"
+       "os_ui_v2_sm/os-ui-v2-clip-write-ok,os_ui_v2_sm/os-ui-v2-clip-grant-mint-ok,"
+       "os_ui_v2_sm/os-ui-v2-clip-read-ok,os_ui_v2_sm/os-ui-v2-install-ceiling-ok,"
+       "os_ui_v2_sm/os-ui-v2-install-commit-ok,os_ui_v2_sm/os-ui-v2-hw-media-acquire-ok,"
+       "os_ui_v2_sm/os-ui-v2-hw-media-pending-ok,os_ui_v2_sm/os-ui-v2-hw-media-active-ok,"
+       "os_ui_v2_sm/os-ui-v2-hw-media-retire-complete-ok"))
+
+;; Expand and extract Alien source text src into dir/OsUiV2SmExtracted.lean.
+(def- extract-v2-into ((root str) (src str) (dir str)) -> bool (!io !fs !exec !try)
+  (let* ((mod (sh/path-join dir "os_ui_v2_sm.aln"))
+         (expanded (sh/path-join dir "os_ui_v2_sm.expanded.aln"))
+         (out (sh/path-join dir "OsUiV2SmExtracted.lean"))
+         (_ (write-file mod src))
+         (r1 (sh/exec-cmd (list (sh/path-join root "build/alien") "--expand-macros" "--file" mod
+                                "--lib-dir" (sh/path-join root "lib") "--out" expanded) ""))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-cmd (list (sh/path-join root "build/alien-lean") "--file" expanded
+                                  "--roots" (v2-sm-roots) "--module" "OsUiV2SmExtracted"
+                                  "--import-prelude" "--out" out) "")
+               r1)))
+    (if (fx= (at r2 0) 0)
+      t
+      (progn (print-err (cat "[FAIL] alien-lean extraction failed: " (at r2 1) (at r2 2))) nil))))
+
+;; Gate 2: re-extract lib/os_ui_v2_sm.aln and verify byte-exact match with OsUiV2SmExtracted.lean.
+(def- test-zero-drift ((root str) (tdir str)) -> bool (!io !fs !exec !try)
+  (let* ((ed (sh/path-join tdir "drift"))
+         (_ (sh/mkdir-p ed))
+         (src (read-file (sh/path-join root "lib/os_ui_v2_sm.aln")))
+         (chk-txt (read-file (sh/path-join root "bench/verify/os/OsUiV2SmExtracted.lean")))
+         (eok (extract-v2-into root src ed)))
+    (if (not eok)
+      nil
+      (let* ((fresh (read-file (sh/path-join ed "OsUiV2SmExtracted.lean")))
+             (ok (chk (equal fresh chk-txt)
+                      "OsUiV2SmExtracted.lean matches live alien-lean byte-for-byte" t)))
+        (if ok (print "[PASS] Gate 2: zero-drift alien-lean parity OK for OsUiV2SmExtracted.lean") nil)
+        ok))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 3 & 4: Dynamic Lean 4 Verification & 27 Semantic Mutations + Witnesses
+;; ---------------------------------------------------------------------------
+
+;; Probe PATH and $HOME/.local/bin for a lean executable; returns "" if absent.
+(def- find-lean-bin () -> str (!io !exec !try)
+  (let ((r (sh/exec-cmd (list "sh" "-c" "command -v lean 2>/dev/null || true") "")))
+    (if (and (fx= (at r 0) 0) (fx> (len (s/trim (at r 1))) 0))
+      (s/trim (at r 1))
+      (let ((r2 (sh/exec-cmd (list "sh" "-c" "test -x \"$HOME/.local/bin/lean\" && printf '%s' \"$HOME/.local/bin/lean\" || true") "")))
+        (if (and (fx= (at r2 0) 0) (fx> (len (s/trim (at r2 1))) 0)) (s/trim (at r2 1)) "")))))
+
+;; Query live `lean --version` string dynamically rather than hard-coding a version.
+(def- get-lean-version ((lean-bin str)) -> str (!io !exec !try)
+  (let ((r (sh/exec-cmd (list lean-bin "--version") "")))
+    (if (and (fx= (at r 0) 0) (fx> (len (s/trim (at r 1))) 0))
+      (car (s/split-lines (s/trim (at r 1))))
+      "Lean 4")))
+
+;; True iff Lean output reports an infrastructure failure rather than a real proof rejection.
+(def- infra-failure-p ((out str)) -> bool
+  (or (s/contains out "unknown module prefix") (s/contains out "object file")
+      (s/contains out "No such file") (s/contains out "does not exist")
+      (s/contains out "unknown package")))
+
+;; Parse leading decimal digits from string str0 starting at index i, or -1 if none.
+(def- parse-leading-nat ((str0 str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len str0))
+    (if (fx> i 0) acc -1)
+    (let ((b (byte str0 i)))
+      (cond
+        ((and (fx>= b 48) (fx<= b 57))
+         (parse-leading-nat str0 (fx+ i 1) (fx+ (fx* acc 10) (fx- b 48))))
+        ((fx> i 0) acc)
+        (t -1)))))
+
+;; Find 1-indexed [start, end) line span of `theorem <thm-name>` inside OsUiV2SmSafety.lean.
+(def- theorem-line-span ((lines (list str)) (thm-name str) (ln i64) (start i64)) -> (pair i64 i64)
+  (if (null lines)
+    (cons start (if (fx> start 0) ln 0))
+    (let ((l (s/trim (car lines))))
+      (cond
+        ((fx= start 0)
+         (if (or (s/starts-with l (cat "theorem " thm-name " "))
+                 (s/starts-with l (cat "theorem " thm-name "("))
+                 (equal l (cat "theorem " thm-name))
+                 (s/starts-with l (cat "private theorem " thm-name " "))
+                 (s/starts-with l (cat "private theorem " thm-name "("))
+                 (equal l (cat "private theorem " thm-name)))
+           (theorem-line-span (cdr lines) thm-name (fx+ ln 1) ln)
+           (theorem-line-span (cdr lines) thm-name (fx+ ln 1) 0)))
+        ((or (s/starts-with l "theorem ") (s/starts-with l "private theorem ")
+             (s/starts-with l "end OsUiV2SmSafety"))
+         (cons start ln))
+        (t (theorem-line-span (cdr lines) thm-name (fx+ ln 1) start))))))
+
+;; True iff Lean output contains an `: error` diagnostic on OsUiV2SmSafety.lean within [lo, hi).
+(def- error-in-span-p ((lines (list str)) (lo i64) (hi i64)) -> bool
+  (if (null lines)
+    nil
+    (let* ((l (car lines))
+           (needle "OsUiV2SmSafety.lean:")
+           (idx (s/index-of l needle))
+           (hit (if (and (fx>= idx 0) (s/contains l ": error"))
+                  (let* ((after (sub l (fx+ idx (len needle)) (len l)))
+                         (err-ln (parse-leading-nat after 0 0)))
+                    (and (fx>= err-ln lo) (fx< err-ln hi)))
+                  nil)))
+      (if hit t (error-in-span-p (cdr lines) lo hi)))))
+
+;; True when needle occurs exactly once in hay.
+(def- once-p ((hay str) (needle str)) -> bool
+  (let ((i (s/index-of hay needle)))
+    (and (fx>= i 0) (fx< (s/index-of (sub hay (fx+ i 1) (len hay)) needle) 0))))
+
+;; First 14 semantic mutations (each carries: name, old, new, target-thm, distinguishing-witness-expr).
+(def- v2-mutations-part1 () -> (list (list str))
+  (list
+    (list "M1: relax permit expiry now-ms < permit-expires-ms -> <="
+          "(fx< now-ms permit-expires-ms)" "(fx<= now-ms permit-expires-ms)"
+          "v2_permit_extract"
+          "os_ui_v2_sm_os_ui_v2_hw_media_acquire_ok_typed 1 0 0 0 1 1 1 1 3 3 2 2 3 3 4 4 5 5 6 6 200 200 1")
+    (list "M2: drop cam-sinks == 0 in install-ceiling-ok"
+          "(fx= cam-sinks 0) (fx= mic-sinks 0)" "(fx>= cam-sinks 0) (fx= mic-sinks 0)"
+          "v2_t3_install_ceiling_zero_media_and_consent"
+          "os_ui_v2_sm_os_ui_v2_install_ceiling_ok_typed 1 0 0 1 2 1 0 2 2 1 1 1 1 1 2 1 0 3 0 0 1 0 1 0 0 0 0 0 2 4096000 2 64 0 0 0 1 0")
+    (list "M3: drop mic-sinks == 0 in install-ceiling-ok"
+          "(fx= cam-sinks 0) (fx= mic-sinks 0)" "(fx= cam-sinks 0) (fx>= mic-sinks 0)"
+          "v2_t3_install_ceiling_zero_media_and_consent"
+          "os_ui_v2_sm_os_ui_v2_install_ceiling_ok_typed 1 0 0 1 2 1 0 2 2 1 1 1 1 1 2 1 0 3 0 0 0 1 1 0 0 0 0 0 2 4096000 2 64 0 0 0 1 0")
+    (list "M4: admit unknown read-mode in clip-read-ok"
+          "(fx= (fxand (fxand dst-sinks-ceil src-eff-sinks) 2) 2)))\n           (t nil))))"
+          "(fx= (fxand (fxand dst-sinks-ceil src-eff-sinks) 2) 2)))\n           (t t))))"
+          "v2_t2_clip_read_invalid_mode_denied"
+          "os_ui_v2_sm_os_ui_v2_clip_read_ok_typed 1 0 0 0 3 5 2 5 2 2 1 5 2 1 4 10 1 0 7 7 10 4 5 2 3 3 4 4 9 9 1000 16000 5000 2 1 6 1 0 2")
+    (list "M5: drop clip-occupied == 1 in clip-grant-mint-ok"
+          "(fx= tcb-initiated 1) (fx= clip-occupied 1) (fx= unconfirmable 0)"
+          "(fx= tcb-initiated 1) (fx>= clip-occupied 0) (fx= unconfirmable 0)"
+          "v2_t2_clip_grant_mint_unoccupied_denied"
+          "os_ui_v2_sm_os_ui_v2_clip_grant_mint_ok_typed 1 1 0 0 1 0 0 1 1 1 10 10 4 4 1 1 5 5 2 2 3 3 4 4 9 9 1000")
+    (list "M6: drop grab-ptr-fgen == live-ptr-fgen in wm-grab-live-ok"
+          "(fx= grab-ptr-fgen live-ptr-fgen)" "(fx>= grab-ptr-fgen 0)"
+          "v2_t1_wm_grab_ptr_fence_mismatch_denied"
+          "os_ui_v2_sm_os_ui_v2_wm_grab_live_ok_typed 1 10 10 9 0 1 1 0 0 5 5 2 2 3 3 7 8 0 0 0")
+    (list "M7: drop prompt-sess-fgen == live-sess-fgen in clip-grant-mint-ok"
+          "(fx= prompt-sess-fgen live-sess-fgen)" "(fx>= prompt-sess-fgen 0)"
+          "v2_t2_clip_grant_mint_session_fence_bound"
+          "os_ui_v2_sm_os_ui_v2_clip_grant_mint_ok_typed 1 1 0 0 1 1 0 1 1 1 10 10 4 4 1 1 5 5 2 2 3 3 4 4 9 10 1000")
+    (list "M8: drop now-ms <= drain-deadline-ms in hw-media-retire-complete-ok"
+          "(fx<= now-ms drain-deadline-ms)" "(fx>= drain-deadline-ms 0)"
+          "v2_t5_media_retire_deadline_or_unsettled_denied"
+          "os_ui_v2_sm_os_ui_v2_hw_media_retire_complete_ok_typed 3 1 1 1 1 1 1 1 0 1001 1000")
+    (list "M9: drop acq-settled == 1 in hw-media-retire-complete-ok"
+          "(fx= acq-settled 1)" "(fx>= acq-settled 0)"
+          "v2_t5_media_retire_deadline_or_unsettled_denied"
+          "os_ui_v2_sm_os_ui_v2_hw_media_retire_complete_ok_typed 3 0 1 1 1 1 1 1 0 500 1000")
+    (list "M10: widen reserved-dom ceiling 99 -> 120 in install-ceiling-ok"
+          "(v2-in-p reserved-dom 64 99)" "(v2-in-p reserved-dom 64 120)"
+          "v2_t3_install_ceiling_dom_below_browser_sub"
+          "os_ui_v2_sm_os_ui_v2_install_ceiling_ok_typed 1 0 0 1 2 1 0 2 2 1 1 1 1 1 2 1 0 3 0 0 0 0 1 0 0 0 0 0 2 4096000 2 110 0 0 0 1 0")
+    (list "M11: drop y >= min-y strip disjointness in wm-geom-ok"
+          "(fx>= y min-y) (fx<= (fx+ y h) max-b)" "(fx>= y 0) (fx<= (fx+ y h) max-b)"
+          "wm_geom_extract"
+          "os_ui_v2_sm_os_ui_v2_wm_geom_ok_typed 1280 800 32 28 48 100 100 100 50 500 400 1 0 0 0 0")
+    (list "M12: drop secure-mode == 0 in wm-geom-ok"
+          "(fx= secure-mode 0) (fx= locked 0) (fx= quarantined 0)\n         (let ((min-y"
+          "(fx>= secure-mode 0) (fx= locked 0) (fx= quarantined 0)\n         (let ((min-y"
+          "v2_t1_wm_geom_secure_mode_denied"
+          "os_ui_v2_sm_os_ui_v2_wm_geom_ok_typed 1280 800 32 28 48 100 100 100 100 500 400 1 0 1 0 0")
+    (list "M13: relax ev-press-seq > ptr-fence-retired-seq -> >= in wm-grab-live-ok"
+          "(fx> ev-press-seq ptr-fence-retired-seq)" "(fx>= ev-press-seq ptr-fence-retired-seq)"
+          "v2_t1_wm_grab_retired_seq_denied"
+          "os_ui_v2_sm_os_ui_v2_wm_grab_live_ok_typed 1 10 10 10 0 1 1 0 0 5 5 2 2 3 3 7 7 0 0 0")
+    (list "M14: admit store domain 64 in clip-eligible-dom-p"
+          "(or (fx= caller-dom 3) (fx= caller-dom 4) (fx= caller-dom 5) (fx= caller-dom 6))"
+          "(or (fx= caller-dom 3) (fx= caller-dom 4) (fx= caller-dom 5) (fx= caller-dom 6) (fx= caller-dom 64))"
+          "v2_t2_clip_eligible_only_builtin_apps"
+          "os_ui_v2_sm_os_ui_v2_clip_eligible_dom_p_typed 3 64")))
+
+;; Remaining 13 semantic mutations (M15..M27) covering view-qualified, drain guards, dom=100, hwm, grant-used, local-owner-gen, power-ep, sensor IDs {3,4}->{1,2}, fep headroom, and TTL.
+(def- v2-mutations-part2 () -> (list (list str))
+  (list
+    (list "M15: drop sess-fgen-staged == sess-fgen-live in install-commit-ok"
+          "(fx= sess-fgen-staged sess-fgen-live)" "(fx>= sess-fgen-staged 0)"
+          "v2_t3_install_commit_session_fence_bound"
+          "os_ui_v2_sm_os_ui_v2_install_commit_ok_typed 1 0 0 2 1 1 1 77 77 64 64 1 5 6 1 2 0 0 0 0")
+    (list "M16: drop view-qualified == 1 in v2-permit-valid-p"
+          "(fx= view-qualified 1)))" "(fx>= view-qualified 0)))"
+          "v2_permit_extract"
+          "os_ui_v2_sm_os_ui_v2_hw_media_acquire_ok_typed 1 0 0 0 1 1 1 1 3 3 2 2 3 3 4 4 5 5 6 6 100 200 0")
+    (list "M17: drop has-tracks conditional drain in hw-media-retire-complete-ok"
+          "(or (fx= has-tracks 0) (fx= tracks-ended 1))" "(fx>= has-tracks 0)"
+          "v2_t5_media_retire_resource_conditional_drain"
+          "os_ui_v2_sm_os_ui_v2_hw_media_retire_complete_ok_typed 3 1 1 0 1 1 1 1 0 500 1000")
+    (list "M18: drop has-worklet conditional drain in hw-media-retire-complete-ok"
+          "(or (fx= has-worklet 0) (fx= worklet-drained 1))" "(fx>= has-worklet 0)"
+          "v2_t5_media_retire_resource_conditional_drain"
+          "os_ui_v2_sm_os_ui_v2_hw_media_retire_complete_ok_typed 3 1 1 1 1 0 1 1 0 500 1000")
+    (list "M19: drop has-audio-ctx conditional drain in hw-media-retire-complete-ok"
+          "(or (fx= has-audio-ctx 0) (fx= ctx-closed 1))" "(fx>= has-audio-ctx 0)"
+          "v2_t5_media_retire_resource_conditional_drain"
+          "os_ui_v2_sm_os_ui_v2_hw_media_retire_complete_ok_typed 3 1 1 1 1 1 1 0 0 500 1000")
+    (list "M20: widen reserved-dom 99 -> 100 (Browser SUB boundary) in install-ceiling-ok"
+          "(v2-in-p reserved-dom 64 99)" "(v2-in-p reserved-dom 64 100)"
+          "v2_t3_install_ceiling_dom_below_browser_sub"
+          "os_ui_v2_sm_os_ui_v2_install_ceiling_ok_typed 1 0 0 1 2 1 0 2 2 1 1 1 1 1 2 1 0 3 0 0 0 0 1 0 0 0 0 0 2 4096000 2 100 0 0 0 1 0")
+    (list "M21: drop src-hwm < 3 in clip-write-ok"
+          "(fx< src-hwm 3) (fx< src-fhwm 2)\n         (v2-in-p clip-cap-sinks"
+          "(fx<= src-hwm 3) (fx< src-fhwm 2)\n         (v2-in-p clip-cap-sinks"
+          "v2_t2_clip_write_hwm_confinement"
+          "os_ui_v2_sm_os_ui_v2_clip_write_ok_typed 1 0 0 0 3 4 1 4 1 1 128 1 3 1 6 6")
+    (list "M22: drop grant-used == 0 in clip-read-ok"
+          "(fx= grant-present 1) (fx= grant-used 0)" "(fx= grant-present 1) (fx>= grant-used 0)"
+          "v2_t2_clip_read_grant_single_use_and_live"
+          "os_ui_v2_sm_os_ui_v2_clip_read_ok_typed 1 0 0 0 3 5 2 5 2 1 0 0 0 1 4 10 1 1 7 7 10 4 5 2 3 3 4 4 9 9 1000 16000 5000 2 1 6 1 0 2")
+    (list "M23: drop local-owner-gen == caller-gen in clip-read-ok"
+          "(fx= local-owner-dom caller-dom) (fx= local-owner-gen caller-gen)"
+          "(fx= local-owner-dom caller-dom) (fx>= local-owner-gen 1)"
+          "v2_t2_clip_read_local_same_instance_only"
+          "os_ui_v2_sm_os_ui_v2_clip_read_ok_typed 1 0 0 0 3 4 1 4 1 0 1 4 2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0")
+    (list "M24: drop permit-power-ep == live-power-ep in v2-permit-valid-p"
+          "(fx= permit-power-ep live-power-ep)" "(fx>= permit-power-ep 1)"
+          "v2_permit_extract"
+          "os_ui_v2_sm_os_ui_v2_hw_media_acquire_ok_typed 1 0 0 0 1 1 1 1 3 3 2 2 3 3 4 4 5 5 6 7 100 200 1")
+    (list "M25: regress sensor IDs {3,4} -> {1,2} in v2-permit-valid-p"
+          "(or (fx= req-sensor 3) (fx= req-sensor 4))" "(or (fx= req-sensor 1) (fx= req-sensor 2))"
+          "v2_permit_extract"
+          "os_ui_v2_sm_os_ui_v2_hw_media_acquire_ok_typed 1 0 0 0 1 1 1 1 1 1 2 2 3 3 4 4 5 5 6 6 100 200 1")
+    (list "M26: drop live-fep < V2-MAX-ID headroom in clip-grant-mint-ok"
+          "(fx< live-fep 4503599627370495)" "(fx<= live-fep 4503599627370495)"
+          "v2_t4_clip_grant_mint_fep_headroom"
+          "os_ui_v2_sm_os_ui_v2_clip_grant_mint_ok_typed 1 1 0 0 1 1 0 1 1 1 10 10 4 4 1 1 5 5 2 2 4503599627370495 4503599627370495 4 4 9 9 1000")
+    (list "M27: drop grant-deadline-ms - grant-issued-ms <= 15000 in clip-read-ok"
+          "(fx<= (fx- grant-deadline-ms grant-issued-ms) 15000)" "(fx>= grant-deadline-ms 0)"
+          "v2_t4_clip_read_grant_ttl_bounded"
+          "os_ui_v2_sm_os_ui_v2_clip_read_ok_typed 1 0 0 0 3 5 2 5 2 1 0 0 0 1 4 10 1 0 7 7 10 4 5 2 3 3 4 4 9 9 1000 16001 5000 2 1 6 1 0 2")))
+
+;; Build Lean witness source proving baseline denies every mutation witness expression.
+(def- build-base-witnesses-src ((muts (list (list str))) (idx i64) (acc str)) -> str
+  (if (null muts)
+    acc
+    (let* ((m (car muts))
+           (wexpr (car (cdr (cdr (cdr (cdr m))))))
+           (line (cat "theorem base_denies_" (str idx) " : (" wexpr ") = false := by decide\n")))
+      (build-base-witnesses-src (cdr muts) (fx+ idx 1) (cat acc line)))))
+
+;; Verify all 27 baseline witnesses evaluate to false against baseline OsUiV2SmExtracted.olean.
+(def- verify-base-witnesses ((lean-bin str) (odir str) (tdir str) (muts (list (list str)))) -> bool (!io !fs !exec !try)
+  (let* ((wf (sh/path-join tdir "BaseWitnesses.lean"))
+         (hdr "import AlienPrelude\nimport OsUiV2SmExtracted\nopen OsUiV2SmExtracted\n")
+         (_ (write-file wf (build-base-witnesses-src muts 1 hdr)))
+         (r (sh/exec-cmd (list "env" (cat "LEAN_PATH=" odir) lean-bin wf) "")))
+    (chk (fx= (at r 0) 0) (cat "baseline distinguishing witnesses failed: " (at r 1) (at r 2)) t)))
+
+;; Prepare one mutant directory and return a 5-element sh/run-parallel job spec (or nil on mismatch).
+(def- prep-mutation-specs ((root str) (src str) (saf-lines (list str)) (muts (list (list str)))
+                           (idx i64) (base-lp str) (lean-bin str) (tdir str) (acc (list any))) -> (list any) (!io !fs)
+  (if (null muts)
+    (reverse acc)
+    (let* ((m (car muts)) (name (car m)) (old (car (cdr m))) (new (car (cdr (cdr m))))
+           (target-thm (car (cdr (cdr (cdr m)))))
+           (wexpr (car (cdr (cdr (cdr (cdr m))))))
+           (span (theorem-line-span saf-lines target-thm 1 0))
+           (lo (car span)) (hi (cdr span))
+           (mdir (sh/path-join tdir (cat "v2-mut-" (str idx))))
+           (_ (sh/mkdir-p mdir))
+           (matched (and (fx> lo 0) (fx> hi lo) (once-p src old)))
+           (msrc (s/replace-all src old new))
+           (_ (if matched (write-file (sh/path-join mdir "os_ui_v2_sm.aln") msrc) nil))
+           (_ (write-file (sh/path-join mdir "MutWitness.lean")
+                          (cat "import AlienPrelude\nimport OsUiV2SmExtracted\n"
+                               "open OsUiV2SmExtracted\n"
+                               "theorem mut_admits : (" wexpr ") = true := by decide\n")))
+           (lp (cat mdir ":" base-lp))
+           (cmd (cat "set -e; "
+                     "\"$1\" --expand-macros --file \"$2/os_ui_v2_sm.aln\" --lib-dir \"$3\" --out \"$2/os_ui_v2_sm.expanded.aln\" >/dev/null 2>&1; "
+                     "\"$4\" --file \"$2/os_ui_v2_sm.expanded.aln\" --roots \"$5\" --module OsUiV2SmExtracted --import-prelude --out \"$2/OsUiV2SmExtracted.lean\" >/dev/null 2>&1; "
+                     "LEAN_PATH=\"$6\" \"$7\" --root=\"$2\" -o \"$2/OsUiV2SmExtracted.olean\" \"$2/OsUiV2SmExtracted.lean\" >/dev/null 2>&1; "
+                     "LEAN_PATH=\"$6\" \"$7\" \"$2/MutWitness.lean\" >/dev/null 2>&1; "
+                     "set +e; LEAN_PATH=\"$6\" \"$7\" \"$8\" 2>&1; rc=$?; printf '\\n__SAF_RC=%d\\n' \"$rc\"; exit 0"))
+           (argv (if matched
+                   (list "sh" "-c" cmd "--"
+                         (sh/path-join root "build/alien") mdir (sh/path-join root "lib")
+                         (sh/path-join root "build/alien-lean") (v2-sm-roots) lp lean-bin
+                         (sh/path-join root "bench/verify/os/OsUiV2SmSafety.lean"))
+                   (list "sh" "-c" "echo __MATCH_FAIL; exit 1")))
+           (meta (vec idx name target-thm lo hi))
+           (spec (vec meta argv nil nil 120)))
+      (prep-mutation-specs root src saf-lines (cdr muts) (fx+ idx 1) base-lp lean-bin tdir (cons spec acc)))))
+
+;; Evaluate all parallel mutation results: confirm mutant witness admitted AND target theorem rejected.
+(def- check-mutation-results ((results (list any)) (ok bool)) -> bool !io
+  (if (null results)
+    ok
+    (let* ((r (car results))
+           (meta (at r 0))
+           (idx (at meta 0)) (name (at meta 1)) (target-thm (at meta 2))
+           (lo (at meta 3)) (hi (at meta 4))
+           (rc (at r 1)) (out (cat (at r 2) (at r 3)))
+           (saf-failed (and (fx= rc 0) (not (s/contains out "__SAF_RC=0")) (s/contains out "__SAF_RC=")))
+           (rejected (and saf-failed
+                          (not (infra-failure-p out))
+                          (error-in-span-p (s/split-lines out) lo hi)))
+           (ok1 (chk rejected
+                  (cat "mutation " (str idx) " (" name ") witness-admitted & rejected at " target-thm
+                       " (L" (str lo) "..L" (str hi) ")") ok)))
+      (if rejected
+        (print (cat "[PASS] Gate 4." (str idx) " witness flipped & rejected at " target-thm
+                    " (L" (str lo) "..L" (str hi) "): " name))
+        nil)
+      (check-mutation-results (cdr results) ok1))))
+
+;; Compile one Lean dependency module into odir/<mod>.olean.
+(def- build-olean ((root str) (lean-bin str) (odir str) (rel-dir str) (mod str)) -> bool (!io !fs !exec !try)
+  (let ((r (sh/exec-cmd (list "env" (cat "LEAN_PATH=" odir) lean-bin
+                              (cat "--root=" (sh/path-join root rel-dir))
+                              "-o" (sh/path-join odir (cat mod ".olean"))
+                              (sh/path-join root (cat rel-dir "/" mod ".lean"))) "")))
+    (chk (fx= (at r 0) 0) (cat "compile " mod ".lean: " (at r 2)) t)))
+
+;; Gate 3 (official run_verify.aln audit) and Gate 4 (27 targeted mutations in parallel with distinguishing witnesses).
+(def- test-lean-gates ((root str) (tdir str) (req-lean bool)) -> i64 (!io !fs !exec !actors !try)
+  (let ((lean-bin (find-lean-bin)))
+    (if (equal lean-bin "")
+      (if req-lean
+        (progn (print-err "[FAIL] --require-lean set but lean not found in PATH") -1)
+        (progn (print "[SKIP] Gate 3+4 (Lean 4 verification & mutations): lean not found") 0))
+      (let* ((lver (get-lean-version lean-bin))
+             (rv-ext (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir"
+                                        (sh/path-join root "lib")
+                                        (sh/path-join root "bench/verify/run_verify.aln")
+                                        "--verify-acr-file"
+                                        (sh/path-join root "bench/verify/os/OsUiV2SmExtracted.lean")) ""))
+             (rv-saf (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir"
+                                        (sh/path-join root "lib")
+                                        (sh/path-join root "bench/verify/run_verify.aln")
+                                        "--verify-acr-file"
+                                        (sh/path-join root "bench/verify/os/OsUiV2SmSafety.lean")) ""))
+             (ok (chk (and (fx= (at rv-ext 0) 0) (fx= (at rv-saf 0) 0))
+                      (cat "run_verify.aln audit failed: " (at rv-ext 1) (at rv-ext 2)
+                           (at rv-saf 1) (at rv-saf 2)) t)))
+        (if (not ok)
+          -1
+          (let* ((_ (print (cat "[PASS] Gate 3: " lver
+                                " verified OsUiV2SmExtracted + OsUiV2SmSafety (93 public theorems, 0 sorry, 0 sorryAx)")))
+                 (odir (sh/path-join tdir "olean"))
+                 (_ (sh/mkdir-p odir))
+                 (b1 (build-olean root lean-bin odir "bench/verify" "AlienPrelude"))
+                 (b2 (and b1 (build-olean root lean-bin odir "bench/verify/os" "OsAccessExtracted")))
+                 (b3 (and b2 (build-olean root lean-bin odir "bench/verify/os" "OsUiAccessExtracted")))
+                 (b4 (and b3 (build-olean root lean-bin odir "bench/verify/os" "OsBootAccessExtracted")))
+                 (b5 (and b4 (build-olean root lean-bin odir "bench/verify/os" "OsUiV2SmExtracted")))
+                 (muts (append (v2-mutations-part1) (v2-mutations-part2)))
+                 (bw (and b5 (verify-base-witnesses lean-bin odir tdir muts)))
+                 (src (read-file (sh/path-join root "lib/os_ui_v2_sm.aln")))
+                 (saf-lines (s/split-lines (read-file (sh/path-join root "bench/verify/os/OsUiV2SmSafety.lean"))))
+                 (specs (if bw (prep-mutation-specs root src saf-lines muts 1 odir lean-bin tdir nil) nil))
+                 (results (if bw (sh/run-parallel 8 specs) nil))
+                 (mok (if bw (check-mutation-results results t) nil)))
+            (if mok 1 -1)))))))
+
+;; CLI entry point; supports --require-lean to fail closed when lean is absent.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((args (cdr (sys-argv)))
+         (req-lean (not (null (member "--require-lean" args))))
+         (cwd0 (sh/cwd))
+         (root (if (null cwd0) "." cwd0))
+         (tdir (sh/mktemp-dir "os_ui_v2_sm_test"))
+         (ok1 (and (test-runtime-wm) (test-runtime-clip) (test-runtime-store-media)))
+         (_ (if ok1 (print "[PASS] Gate 1: all 13 V2 roots live positive & negative witnesses OK") nil))
+         (ok2 (test-zero-drift root tdir))
+         (lg (test-lean-gates root tdir req-lean))
+         (_ (sh/rm-rf tdir)))
+    (if (and ok1 ok2 (fx>= lg 0))
+      (progn
+        (print (if (fx= lg 1)
+                 "[PASS] run_os_ui_v2_sm_test: 13-root live witnesses, zero-drift, 93 Lean 4 theorems & 27 targeted mutations OK"
+                 "[PASS] run_os_ui_v2_sm_test: 13-root live witnesses & zero-drift OK (Lean gate SKIPPED)"))
+        0)
+      1)))
