@@ -19,14 +19,14 @@
           QuadStr make-quadstr quadstr-q0 quadstr-q1 quadstr-q2 quadstr-q3
           ADRS-WOTS-HASH ADRS-WOTS-PK ADRS-TREE ADRS-FORS-TREE ADRS-FORS-ROOTS ADRS-WOTS-PRF ADRS-FORS-PRF
           slh-params slh-param-from-name slh-prehash-bits slh-prehash-ok slh-prehash-oid-der slh-prehash-digest
-          slh-make-pk-pad slh-zero-bytes
+          slh-make-pk-pad slh-pk-sha256-st slh-zero-bytes
           trunc-n x4-lane-n
           tree-idx-step-leaf tree-idx-step-next
           digest-split-md digest-split-tree digest-split-leaf
           base-2b
           adrs-encode adrs-encode-6 adrs-set-type-and-clear
           slh-h-msg slh-prf slh-prf-msg slh-f slh-h slh-t-l
-          slh-shake-prf4 slh-shake-f4 slh-shake-h4
+          slh-shake-prf4 slh-shake-f4 slh-shake-h4 slh-shake-f4-raw
           cat-list-bin)
 
   (import crypto :as c)
@@ -180,11 +180,21 @@
   (def slh-zero-bytes ((n i64)) -> str
     (if (fx<= n 0) "" (strbuf-to-str (push-zeros! (strbuf-new n) n))))
 
-  ;; Build cached PK.seed block prefix: PK.seed for SHAKE, PK.seed || 0^(64 - n) for SHA2.
+  ;; Build cached PK.seed context: PK.seed for SHAKE, 32-byte SHA-256 midstate for SHA2 Cat 1,
+  ;; or 32-byte SHA-256 midstate || 128-byte padded PK.seed block (160 B) for SHA2 Cat 3/5.
   (def slh-make-pk-pad ((pr SlhParams) (pk-seed str)) -> str
-    (if (slhparams-is-shake pr)
-      pk-seed
-      (cat pk-seed (slh-zero-bytes (fx- 64 (slhparams-n pr))))))
+    (cond
+      ((slhparams-is-shake pr) pk-seed)
+      ((slhparams-is-cat1 pr)
+       (bytes-sha256-midstate (cat pk-seed (slh-zero-bytes (fx- 64 (slhparams-n pr))))))
+      (t
+       (let ((st32 (bytes-sha256-midstate (cat pk-seed (slh-zero-bytes (fx- 64 (slhparams-n pr))))))
+             (blk128 (cat pk-seed (slh-zero-bytes (fx- 128 (slhparams-n pr))))))
+         (cat st32 blk128)))))
+
+  ;; Extract the 32-byte SHA-256 midstate from cached pk-pad (zero allocation for Cat 1; constant slice for Cat 3/5).
+  (def slh-pk-sha256-st ((pr SlhParams) (pk-pad str)) -> str
+    (if (slhparams-is-cat1 pr) pk-pad (sub pk-pad 0 32)))
 
   ;; Truncate s to n bytes (n in {16, 24, 32}) via CT-summarized u32 copy (zero rt_b_substring calls).
   (def trunc-n ((s str) (n i64)) -> str
@@ -290,12 +300,16 @@
   ;; 4. 32-byte ADRS (SHAKE) and 22-byte compressed ADRS^c (SHA2) codecs
   ;; ---------------------------------------------------------------------------
 
-  ;; Append a 32-bit unsigned integer x in big-endian byte order to sb.
+  ;; Byte-swap a 32-bit unsigned integer x into host little-endian u32 representation for big-endian strbuf-push-u32!.
+  (def- bswap32-fx ((x i64)) -> i64
+    (fxor (fxshl (fxand x 255) 24)
+          (fxor (fxshl (fxand (fxshr x 8) 255) 16)
+                (fxor (fxshl (fxand (fxshr x 16) 255) 8)
+                      (fxand (fxshr x 24) 255)))))
+
+  ;; Append a 32-bit unsigned integer x in big-endian byte order to sb in one strbuf-push-u32! call.
   (def- sb-push-be32! ((sb !strbuf) (x i64)) -> !strbuf
-    (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand (fxshr x 24) 255)))
-           ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr x 16) 255)))
-           ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr x 8) 255))))
-      (strbuf-push-byte! s3 (fxand x 255))))
+    (strbuf-push-u32! sb (bswap32-fx x)))
 
   ;; Encode 32-byte ADRS or 22-byte ADRS^c using packed hdr = (is-shake?1:0)|(layer<<1)|(typ<<9) (6 params, zero TC spill).
   (def adrs-encode-6 ((hdr i64) (tree-hi i64) (tree-lo i64) (w0 i64) (w1 i64) (w2 i64)) -> str
@@ -395,45 +409,42 @@
         (t
          (trunc-n (c/hmac-sha512 sk-prf om) n)))))
 
-  ;; FIPS 205 PRF(PK.seed, SK.seed, ADRS) -> n-byte secret value (nested binary cat + constant sub).
+  ;; FIPS 205 PRF(PK.seed, SK.seed, ADRS) -> n-byte secret value (SHA-256 midstate for SHA2, SHAKE256 for SHAKE).
   (def slh-prf ((pr SlhParams) (pk-pad str) (sk-seed str) (adrs str)) -> str
-    (let ((n (slhparams-n pr))
-          (inp (cat pk-pad (cat adrs sk-seed))))
+    (let ((n (slhparams-n pr)))
       (if (slhparams-is-shake pr)
-        (bytes-keccak-sponge inp 136 31 n)
-        (trunc-n (sha256 inp) n))))
+        (bytes-keccak-sponge (cat pk-pad (cat adrs sk-seed)) 136 31 n)
+        (bytes-sha256-from-midstate (slh-pk-sha256-st pr pk-pad) adrs sk-seed 64 n))))
 
-  ;; FIPS 205 F(PK.seed, ADRS, M1) -> n-byte hash (nested binary cat + constant sub).
+  ;; FIPS 205 F(PK.seed, ADRS, M1) -> n-byte hash (SHA-256 midstate for SHA2, SHAKE256 for SHAKE).
   (def slh-f ((pr SlhParams) (pk-pad str) (adrs str) (m1 str)) -> str
-    (let ((n (slhparams-n pr))
-          (inp (cat pk-pad (cat adrs m1))))
+    (let ((n (slhparams-n pr)))
       (if (slhparams-is-shake pr)
-        (bytes-keccak-sponge inp 136 31 n)
-        (trunc-n (sha256 inp) n))))
+        (bytes-keccak-sponge (cat pk-pad (cat adrs m1)) 136 31 n)
+        (bytes-sha256-from-midstate (slh-pk-sha256-st pr pk-pad) adrs m1 64 n))))
 
   ;; FIPS 205 H(PK.seed, ADRS, left || right) -> n-byte internal Merkle hash.
   (def slh-h ((pr SlhParams) (pk-pad str) (adrs str) (left str) (right str)) -> str
     (let ((n (slhparams-n pr))
-          (body (cat adrs (cat left right))))
+          (lr (cat left right)))
       (cond
         ((slhparams-is-shake pr)
-         (bytes-keccak-sponge (cat pk-pad body) 136 31 n))
+         (bytes-keccak-sponge (cat pk-pad (cat adrs lr)) 136 31 n))
         ((slhparams-is-cat1 pr)
-         (trunc-n (sha256 (cat pk-pad body)) n))
+         (bytes-sha256-from-midstate pk-pad adrs lr 64 n))
         (t
-         (trunc-n (bytes-sha512 (cat (cat pk-pad (slh-zero-bytes 64)) body)) n)))))
+         (trunc-n (bytes-sha512 (cat (sub pk-pad 32 160) (cat adrs lr))) n)))))
 
   ;; FIPS 205 T_l(PK.seed, ADRS, M_l) -> n-byte multi-block hash (WOTS_PK / FORS_ROOTS).
   (def slh-t-l ((pr SlhParams) (pk-pad str) (adrs str) (m-l str)) -> str
-    (let ((n (slhparams-n pr))
-          (body (cat adrs m-l)))
+    (let ((n (slhparams-n pr)))
       (cond
         ((slhparams-is-shake pr)
-         (bytes-keccak-sponge (cat pk-pad body) 136 31 n))
+         (bytes-keccak-sponge (cat pk-pad (cat adrs m-l)) 136 31 n))
         ((slhparams-is-cat1 pr)
-         (trunc-n (sha256 (cat pk-pad body)) n))
+         (bytes-sha256-from-midstate pk-pad adrs m-l 64 n))
         (t
-         (trunc-n (bytes-sha512 (cat (cat pk-pad (slh-zero-bytes 64)) body)) n)))))
+         (trunc-n (bytes-sha512 (cat (sub pk-pad 32 160) (cat adrs m-l))) n)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. 4-lane AVX2 SHAKE256 batch helpers (`bytes-keccak-xof4x`)
@@ -445,6 +456,14 @@
            (m1 (cat pk-seed (cat (quadstr-q1 adrs) sk-seed)))
            (m2 (cat pk-seed (cat (quadstr-q2 adrs) sk-seed)))
            (m3 (cat pk-seed (cat (quadstr-q3 adrs) sk-seed))))
+      (bytes-keccak-xof4x (cat (cat m0 m1) (cat m2 m3)) 136 31 n)))
+
+  ;; 4-way SHAKE256 F using pre-concatenated (PK.seed || ADRS_j) lane prefixes and M_0..3 (<= 6 params).
+  (def slh-shake-f4-raw ((n i64) (pfx QuadStr) (xs QuadStr)) -> str
+    (let* ((m0 (cat (quadstr-q0 pfx) (quadstr-q0 xs)))
+           (m1 (cat (quadstr-q1 pfx) (quadstr-q1 xs)))
+           (m2 (cat (quadstr-q2 pfx) (quadstr-q2 xs)))
+           (m3 (cat (quadstr-q3 pfx) (quadstr-q3 xs))))
       (bytes-keccak-xof4x (cat (cat m0 m1) (cat m2 m3)) 136 31 n)))
 
   ;; 4-way SHAKE256 F(PK.seed, ADRS_0..3, M_0..3) using nested binary cat for CT compatibility (<= 6 params).

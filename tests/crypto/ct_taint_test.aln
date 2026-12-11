@@ -166,6 +166,16 @@
        "(def- leak-hmac256-mac-msg ((m str)) -> i64 (if (fx= (byte (bytes-hmac-sha256-mac (bytes-hmac-sha256-init \"k\") m) 0) 0) 1 2))\n"
        "(def- leak-hmac256-init-sub ((k str)) -> str (sub (bytes-hmac-sha256-init k) 63 70))\n"
        "(def- leak-hmac256-mac-sub ((k str)) -> str (sub (bytes-hmac-sha256-mac (bytes-hmac-sha256-init k) \"m\") 31 40))\n"
+       "(def- ok-sha256-mid ((k str)) -> str (bytes-sha256-midstate k))\n"
+       "(def- ok-sha256-from-mid ((m str)) -> str (bytes-sha256-from-midstate (bytes-sha256-midstate \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\") \"hdr\" m 64 16))\n"
+       "(def- ok-sha256-from-mid-sub ((m str)) -> str (sub (bytes-sha256-from-midstate (bytes-sha256-midstate \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\") \"hdr\" m 64 16) 0 8))\n"
+       "(def- leak-sha256-mid ((k str)) -> i64 (if (fx= (byte (bytes-sha256-midstate k) 0) 0) 1 2))\n"
+       "(def- leak-sha256-from-mid ((m str)) -> i64 (if (fx= (byte (bytes-sha256-from-midstate (bytes-sha256-midstate \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\") \"hdr\" m 64 16) 0) 0) 1 2))\n"
+       "(def- leak-sha256-from-mid-hdr ((h str)) -> i64 (if (fx= (byte (bytes-sha256-from-midstate (bytes-sha256-midstate \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\") h \"m\" 64 16) 0) 0) 1 2))\n"
+       "(def- leak-sha256-from-mid-st ((k str)) -> i64 (if (fx= (byte (bytes-sha256-from-midstate (bytes-sha256-midstate k) \"hdr\" \"m\" 64 16) 0) 0) 1 2))\n"
+       "(def- leak-sha256-from-mid-sub ((m str)) -> str (sub (bytes-sha256-from-midstate (bytes-sha256-midstate \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\") \"hdr\" m 64 16) 15 20))\n"
+       "(def- ok-patch-u32 ((s str)) -> str (bytes-patch-u32 s 0 1234))\n"
+       "(def- leak-patch-u32 ((s str)) -> i64 (if (fx= (byte (bytes-patch-u32 s 0 1234) 0) 0) 1 2))\n"
        "(def- ok-modexp-base ((b str)) -> str (bytes-modexp-ct b \"e\" \"m\"))\n"
        "(def- ok-modexp-exp ((e str)) -> str (bytes-modexp-ct \"b\" e \"m\"))\n"
        "(def- ok-modexp-mod ((m str)) -> str (bytes-modexp-ct \"b\" \"e\" m))\n"
@@ -195,6 +205,13 @@
        "         (print (ok-hmac256-init-sub \"A\")) (print (ok-hmac256-mac-sub \"A\"))\n"
        "         (print (leak-hmac256-init \"A\")) (print (leak-hmac256-mac-key \"A\")) (print (leak-hmac256-mac-msg \"A\"))\n"
        "         (print (leak-hmac256-init-sub \"A\")) (print (leak-hmac256-mac-sub \"A\"))\n"
+       "         (print (ok-sha256-mid \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"))\n"
+       "         (print (ok-sha256-from-mid \"A\")) (print (ok-sha256-from-mid-sub \"A\"))\n"
+       "         (print (leak-sha256-mid \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"))\n"
+       "         (print (leak-sha256-from-mid \"A\")) (print (leak-sha256-from-mid-hdr \"A\"))\n"
+       "         (print (leak-sha256-from-mid-st \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"))\n"
+       "         (print (leak-sha256-from-mid-sub \"A\"))\n"
+       "         (print (ok-patch-u32 \"ABCD\")) (print (leak-patch-u32 \"ABCD\"))\n"
        "         (print (ok-modexp-base \"A\")) (print (ok-modexp-exp \"A\")) (print (ok-modexp-mod \"A\"))\n"
        "         (print (ok-modexp-all \"A\" \"A\" \"A\")) (print (leak-modexp-base \"A\")) (print (leak-modexp-exp \"A\"))\n"
        "         (print (leak-modexp-mod \"A\")) (print (leak-modexp-sub \"A\"))\n"
@@ -1111,6 +1128,12 @@
                       (list "leak-hmac256-mac-msg:0s" "secret branch")
                       (list "leak-hmac256-init-sub:0s" "possible 1-byte result")
                       (list "leak-hmac256-mac-sub:0s" "possible 1-byte result")
+                      (list "leak-sha256-mid:0s" "secret branch")
+                      (list "leak-sha256-from-mid:0s" "secret branch")
+                      (list "leak-sha256-from-mid-hdr:0s" "secret branch")
+                      (list "leak-sha256-from-mid-st:0s" "secret branch")
+                      (list "leak-sha256-from-mid-sub:0s" "possible 1-byte result")
+                      (list "leak-patch-u32:0s" "secret branch")
                       (list "leak-modexp-base:0s" "secret branch")
                       (list "leak-modexp-exp:0s" "secret branch")
                       (list "leak-modexp-mod:0s" "secret branch")
@@ -1120,6 +1143,7 @@
          (pass (list "ok-sub-digest:0s" "ok-b2b-key:0s" "ok-b2b-param:0s" "ok-b2b-sub:0s"
                      "ok-sha1-key:0s" "ok-hmac-sha1:0s" "ok-sha1-sub:0s" "ok-hmac-sha1-sub:0s"
                      "ok-hmac256-init:0s" "ok-hmac256-keyed:0s" "ok-hmac256-init-sub:0s" "ok-hmac256-mac-sub:0s"
+                    "ok-sha256-mid:0s" "ok-sha256-from-mid:0s" "ok-sha256-from-mid-sub:0s" "ok-patch-u32:0s"
                      "ok-modexp-base:0s" "ok-modexp-exp:0s" "ok-modexp-mod:0s" "ok-modexp-all:0s,1s,2s"
                      "ok-argon2-chain:0v"))
          (r (run-verify ivf (ct-args (append pass (map-firsts cases))
