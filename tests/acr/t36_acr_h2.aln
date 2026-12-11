@@ -8,6 +8,7 @@
 
 (import acr_net :as net)
 (import acr_h2 :as h2)
+(import acr_h2_conn :as h2c)
 
 ;; Abort with a diagnostic message if ok is nil.
 (def- check ((label str) (ok bool)) -> bool
@@ -794,8 +795,13 @@
   (srv-expect-body port "H2 trailers never overwrite initial headers"
     (cat (hfr 1 4 (append (rq "POST" "/echo-auth") (list (cons "authorization" "orig") (cons "content-length" "3"))))
          (dfr 1 0 "abc")
-         (hfr 1 5 (list (cons "authorization" "evil") (cons "content-length" "99"))))
+         (hfr 1 5 (list (cons "authorization" "evil"))))
     1 "orig|evil|3|abc")
+  (srv-expect-rst port "H2 forbidden content-length in trailers rejected"
+    (cat (hfr 1 4 (append (rq "POST" "/echo-auth") (list (cons "authorization" "orig") (cons "content-length" "3"))))
+         (dfr 1 0 "abc")
+         (hfr 1 5 (list (cons "authorization" "evil") (cons "content-length" "99"))))
+    1 1)
   t)
 
 ;; Build HEADERS (no END_STREAM) frames for odd stream IDs sid..last.
@@ -1107,6 +1113,10 @@
              ((eq kind 'bad-trailers)
               (fake-write fd (cat s (hfr 1 4 (list (cons ":status" "200"))) (hfr 1 4 (list (cons "x-t" "1")))
                               (dfr 1 1 "abc"))))
+             ((eq kind 'trailers-clen)
+              (fake-write fd (cat s (hfr 1 4 (list (cons ":status" "200") (cons "content-length" "3")))
+                              (dfr 1 0 "abc")
+                              (hfr 1 5 (list (cons "x-t" "tv") (cons "content-length" "99"))))))
              ((eq kind 'ping-first) (fake-write fd (h2/acr-h2-frame-ping "PINGPING" nil)))
              ((eq kind 'push)
               (fake-write fd (cat s (h2/acr-h2-encode-frame 5 4 1 (cat (raw-be32 2) (hblk (rq "GET" "/pushed")))))))
@@ -1126,7 +1136,7 @@
               (fake-write fd (cat s (hfr 1 4 (list (cons ":status" "200") (cons "content-length" "3")
                                                (cons "set-cookie" "a=1") (cons "set-cookie" "b=2")))
                               (dfr 1 0 "abc")
-                              (hfr 1 5 (list (cons "x-t" "tv") (cons "content-length" "99"))))))
+                              (hfr 1 5 (list (cons "x-t" "tv"))))))
              ((eq kind 'interim-8-ok)
               (let ((i103 (hfr 1 4 (list (cons ":status" "103")))))
                 (fake-write fd (cat s (repeat-str-loop i103 8 nil) (hfr 1 4 (list (cons ":status" "200"))) (dfr 1 1 "ok8")))))
@@ -1191,6 +1201,7 @@
     (expect-cli-err 'interim-es "M10 1xx with END_STREAM rejected" 301 me)
     (expect-cli-err 'interim-9-err "C2-M1 9th interim 1xx rejected" 311 me)
     (expect-cli-err 'bad-trailers "M10 trailers without END_STREAM rejected" 301 me)
+    (expect-cli-err 'trailers-clen "RFC 9110 forbidden content-length trailer rejected" 301 me)
     (expect-cli-err 'ping-first "M11 non-SETTINGS first server frame rejected" 701 me)
     (expect-cli-err 'push "M11 PUSH_PROMISE with ENABLE_PUSH=0 rejected" 701 me)
     (expect-cli-err 'clen-mismatch "H2 client content-length mismatch rejected" 301 me)
@@ -1388,10 +1399,44 @@
         (test-m15-listener-stop)
         (check "srv2 stop" (h2/acr-h2-stop srv2))))))
 
+;; Verify strict RFC 9113/9110 authority, CONNECT host:port, forbidden trailer, and 1xx/204 CL checks.
+(def- test-h2-header-smuggling-hardening () -> bool
+  (let ((bad-auth (lambda ((a str)) -> bool
+                    (not (equal (h2c/h2parsedheaders-err
+                                  (h2c/parse-header-block
+                                    (list (cons ":method" "GET") (cons ":scheme" "https")
+                                          (cons ":path" "/") (cons ":authority" a)) 0)) "")))))
+    (check "h2 rejects backslash in :authority" (funcall bad-auth "evil.com\\x"))
+    (check "h2 rejects out-of-range port in :authority" (funcall bad-auth "evil.com:99999"))
+    (check "h2 rejects non-numeric port in :authority" (funcall bad-auth "evil.com:abc"))
+    (check "h2 rejects empty host with port" (funcall bad-auth ":80"))
+    (check "h2 rejects CONNECT without :port"
+      (not (equal (h2c/h2parsedheaders-err
+                    (h2c/parse-header-block
+                      (list (cons ":method" "CONNECT") (cons ":authority" "example.com")) 0)) "")))
+    (check "h2 accepts CONNECT with host:port"
+      (equal (h2c/h2parsedheaders-err
+               (h2c/parse-header-block
+                 (list (cons ":method" "CONNECT") (cons ":authority" "example.com:443")) 0)) ""))
+    (check "h2 rejects content-length in trailers"
+      (not (equal (h2c/h2parsedheaders-err (h2c/parse-header-block (list (cons "content-length" "5")) 2)) "")))
+    (check "h2 rejects host in trailers"
+      (not (equal (h2c/h2parsedheaders-err (h2c/parse-header-block (list (cons "host" "a.example")) 2)) "")))
+    (check "h2 rejects te in trailers"
+      (not (equal (h2c/h2parsedheaders-err (h2c/parse-header-block (list (cons "te" "trailers")) 2)) "")))
+    (check "h2 rejects content-length on 103 interim response"
+      (not (equal (h2c/h2parsedheaders-err
+                    (h2c/parse-header-block (list (cons ":status" "103") (cons "content-length" "0")) 1)) "")))
+    (check "h2 rejects content-length on 204 response"
+      (not (equal (h2c/h2parsedheaders-err
+                    (h2c/parse-header-block (list (cons ":status" "204") (cons "content-length" "0")) 1)) "")))
+    t))
+
 ;; Entry point: run HPACK, framing, and multiplexed HTTP/2 client/server tests.
 (def xa-cli-main () -> i64 (!io !actors !dyn)
   (test-hpack)
   (test-framing)
+  (test-h2-header-smuggling-hardening)
   (test-multiplexed-e2e)
   (print "PASS t36_acr_h2: hpack=rfc7541 framing=rfc9113 mux16=ooo flow>128KiB ping=ok rst=ok goaway=ok review=H1-H8,M9-M16")
   0)
