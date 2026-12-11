@@ -1227,28 +1227,31 @@ xa_be_wasm_media_leaf_rec(Nm, Ns) ->
                 nil
             )
         ];
-        false -> case (is_list(Nm) andalso
-            (al_len(Nm) >= 6) andalso
-            (al_truthy(string_eq_at(Nm, 0, "rt_r4_")) orelse al_truthy(string_eq_at(Nm, 0, "rt_r5_"))) andalso
-            (not al_truthy(xa_be_wasm_media_leaf_known_p(Nm)))) of
-            true -> error(("xa-be-wasm-media-leaf-rec: unknown wasm media leaf " ++ Nm));
-            false -> case al_truthy(Ns) of
-                true -> nil;
-                false -> case (Nm =:= "rt_r4_byte_op_hw") of
-                    true -> xa_r4w_byte_op_rec();
-                    false -> case (Nm =:= "rt_r4_swizzle4_hw") of
-                        true -> xa_r4w_swizzle4_rec();
-                        false -> case (Nm =:= "rt_r4_deinterleave_hw") of
-                            true -> xa_r4w_deinterleave_rec();
-                            false -> case (Nm =:= "rt_r4_interleave_hw") of
-                                true -> xa_r4w_interleave_rec();
-                                false -> case (Nm =:= "rt_r4_macc_u8_hw") of
-                                    true -> xa_r4w_macc_u8_rec();
-                                    false -> case (Nm =:= "rt_r4_resample_h_hw") of
-                                        true -> xa_r4w_resample_h_rec();
-                                        false -> case (Nm =:= "rt_r4_resample_v16_hw") of
-                                            true -> xa_r4w_resample_v16_rec();
-                                            false -> xa_be_wasm_r5_media_leaf_rec(Nm)
+        false -> case (Nm =:= "rt_w1x_fill64") of
+            true -> xa_be_wasm_fill64_rec(Ns);
+            false -> case (is_list(Nm) andalso
+                (al_len(Nm) >= 6) andalso
+                (al_truthy(string_eq_at(Nm, 0, "rt_r4_")) orelse al_truthy(string_eq_at(Nm, 0, "rt_r5_"))) andalso
+                (not al_truthy(xa_be_wasm_media_leaf_known_p(Nm)))) of
+                true -> error(("xa-be-wasm-media-leaf-rec: unknown wasm media leaf " ++ Nm));
+                false -> case al_truthy(Ns) of
+                    true -> nil;
+                    false -> case (Nm =:= "rt_r4_byte_op_hw") of
+                        true -> xa_r4w_byte_op_rec();
+                        false -> case (Nm =:= "rt_r4_swizzle4_hw") of
+                            true -> xa_r4w_swizzle4_rec();
+                            false -> case (Nm =:= "rt_r4_deinterleave_hw") of
+                                true -> xa_r4w_deinterleave_rec();
+                                false -> case (Nm =:= "rt_r4_interleave_hw") of
+                                    true -> xa_r4w_interleave_rec();
+                                    false -> case (Nm =:= "rt_r4_macc_u8_hw") of
+                                        true -> xa_r4w_macc_u8_rec();
+                                        false -> case (Nm =:= "rt_r4_resample_h_hw") of
+                                            true -> xa_r4w_resample_h_rec();
+                                            false -> case (Nm =:= "rt_r4_resample_v16_hw") of
+                                                true -> xa_r4w_resample_v16_rec();
+                                                false -> xa_be_wasm_r5_media_leaf_rec(Nm)
+                                            end
                                         end
                                     end
                                 end
@@ -5283,15 +5286,14 @@ xa_be_wasm_edge_seq(Eargs, Params, Fx, Mc, Acc) ->
             )
     end.
 
-%% Emit edge copy for `(eargs, params)` sequentially when conflict-free (0 `$ta` slot spills), else via parallel stack copy.
+%% Emit edge copy for `(eargs, params)`: drops trivial self-moves, peels conflict-free sequential stores, stack-copies cycles.
 xa_be_wasm_edge_copy_opt(Eargs, Params, Fx, Mc, Acc) ->
     case ((Params =:= nil orelse Params =:= []) andalso (Eargs =:= nil orelse Eargs =:= [])) of
         true -> al_cons(Acc, Mc);
-        false -> case ((xa_list_len(Eargs) =:= xa_list_len(Params)) andalso
-            (not al_truthy(xa_be_wasm_edge_uses_any_p(Eargs, xa_be_wasm_edge_pset(Params, #{}), Fx)))) of
-            true -> xa_be_wasm_edge_seq(Eargs, Params, Fx, Mc, Acc);
-            false -> R = xa_be_wasm_edge_push(Eargs, Params, Fx, Mc, Acc),
-            al_cons(xa_be_wasm_edge_pop(lists:reverse(Params), Fx, al_car(R)), al_cdr(R))
+        false -> case (not (xa_list_len(Eargs) =:= xa_list_len(Params))) of
+            true -> R = xa_be_wasm_edge_push(Eargs, Params, Fx, Mc, Acc),
+            al_cons(xa_be_wasm_edge_pop(lists:reverse(Params), Fx, al_car(R)), al_cdr(R));
+            false -> xa_be_wasm_edge_copy_topo(Eargs, Params, Fx, Mc, Acc)
         end
     end.
 

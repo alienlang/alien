@@ -1264,7 +1264,8 @@ private fun xavAmirRtArityBLo(nm: String, c5: Long): Long {
                     nm == "rt_b_bytes_aes256_gcm_siv_seal" ||
                     nm == "rt_b_bytes_aes256_gcm_siv_open" ||
                     nm == "rt_b_bytes_keccak_sponge" ||
-                    nm == "rt_b_bytes_keccak_xof4x") -> {
+                    nm == "rt_b_bytes_keccak_xof4x" ||
+                    nm == "rt_b_bytes_sha256_slice") -> {
                     return 4L
                 }
                 (nm == "rt_b_bytes_blake2b_param" || nm == "rt_b_bytes_sha256_from_midstate") -> {

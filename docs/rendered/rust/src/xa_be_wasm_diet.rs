@@ -8867,7 +8867,10 @@ fn xa_be_wasm_rt_fixpoint(rem: Val, caps: Val, vis: Val, st0: Val, rt_full_set: 
         own_base,
         xa_append_fast(
             xa_be_wasm_rt_override_routines(),
-            xa_be_wasm_rt_diet_overrides_for(caps, rt_full_set, compact_p, ffi_fix_p)
+            xa_append_fast(
+                xa_be_wasm_bulk_rt_overrides(),
+                xa_be_wasm_rt_diet_overrides_for(caps, rt_full_set, compact_p, ffi_fix_p)
+            )
         )
     );
     let st_pre = xa_be_wasm_overlay_forms(ovrs0, st0, true);

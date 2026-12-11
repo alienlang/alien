@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 137 fns, 0 structs | 3 effectful]
+// [Alien pure view (cpp) | 138 fns, 0 structs | 3 effectful]
 
 #include <any>
 #include <cstddef>
@@ -976,6 +976,10 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   return al_list(
     al_list("__wasm_pro_nat", al_list("i32"), nullptr, al_list(int64_t{127}), nullptr),
     al_list("__wasm_pro_nat_ng", al_list("i32"), nullptr, al_list(int64_t{127}), nullptr),
+    al_list("__wasm_epi_ssp", al_list("i32"), nullptr, al_list(int64_t{127}), nullptr),
+    al_list("__wasm_pro_ssp384", nullptr, nullptr, nullptr, nullptr),
+    al_list("__wasm_pro_ssp384_ng", nullptr, nullptr, nullptr, nullptr),
+    al_list("__wasm_epi_ssp384", nullptr, nullptr, nullptr, nullptr),
     al_list(
       "__wasm_ld32",
       al_list("i64"),
@@ -1183,13 +1187,13 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   }
 }
 
-/// Body of `__wasm_pro_nat` / `__wasm_pro_nat_ng`: 1-arg shadow-frame prologue for framed `N=0, alloca=0` functions.
+/// Body of `__wasm_pro_nat` / `__wasm_pro_nat_ng`: `$ssp`-only stack reserve for `N=0, alloca=0, !fp.get` fns.
 // local
 [[nodiscard]] AlVal xa_be_wasm_pro_nat_body(auto ng, auto mc) {
   const auto lim = al_if(al_truthy(ng), [&]() { return xa_be_wasm_shadow_lo(); }, [&]() { return xa_be_wasm_shadow_soft(); });
   const auto err = ((al_truthy(ng) || al_is_null(xa_be_wasm_fn_info("rt_sb_stack_err", mc))) ? "rt_wasm_stack_trap" : "rt_sb_stack_err");
   return al_list(
-    al_list(int64_t{126}, int64_t{127}),
+    al_list(int64_t{126}),
     xa_be_wasm_asm(
       nullptr,
       gget(xa_be_wasm_g_ssp()),
@@ -1200,22 +1204,29 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
       i64(lim),
       op(int64_t{83}),
       trap_if(err, mc),
-      gget(xa_be_wasm_g_ssp()),
-      op(int64_t{167}),
-      i32(int64_t{16}),
-      op(int64_t{107}),
-      ltee(int64_t{2}),
-      gget(xa_be_wasm_g_fp()),
-      mem(int64_t{55}, int64_t{3}, int64_t{8}),
-      lget(int64_t{2}),
-      i64(int64_t{0}),
-      mem(int64_t{55}, int64_t{3}, int64_t{0}),
-      lget(int64_t{2}),
-      i32(int64_t{8}),
-      op(int64_t{106}),
-      op(int64_t{173}),
-      gset(xa_be_wasm_g_fp()),
       lget(int64_t{1}),
+      gset(xa_be_wasm_g_ssp())
+    )
+  );
+}
+
+/// Body of 0-arg `__wasm_pro_ssp384` / `__wasm_pro_ssp384_ng`: fixed 384-byte `$ssp` reserve for small `N=0` fns.
+// local
+[[nodiscard]] AlVal xa_be_wasm_pro_ssp384_body(auto ng, auto mc) {
+  const auto lim = al_if(al_truthy(ng), [&]() { return xa_be_wasm_shadow_lo(); }, [&]() { return xa_be_wasm_shadow_soft(); });
+  const auto err = ((al_truthy(ng) || al_is_null(xa_be_wasm_fn_info("rt_sb_stack_err", mc))) ? "rt_wasm_stack_trap" : "rt_sb_stack_err");
+  return al_list(
+    al_list(int64_t{126}),
+    xa_be_wasm_asm(
+      nullptr,
+      gget(xa_be_wasm_g_ssp()),
+      i64(int64_t{384}),
+      op(int64_t{125}),
+      ltee(int64_t{0}),
+      i64(lim),
+      op(int64_t{83}),
+      trap_if(err, mc),
+      lget(int64_t{0}),
       gset(xa_be_wasm_g_ssp())
     )
   );
@@ -1256,6 +1267,29 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
     "__wasm_w11"(xa_be_wasm_wslot_body(int64_t{11})),
     "__wasm_pro_nat"(xa_be_wasm_pro_nat_body(nullptr, mc)),
     "__wasm_pro_nat_ng"(xa_be_wasm_pro_nat_body(true, mc)),
+    "__wasm_epi_ssp"(al_list(
+      nullptr,
+      xa_be_wasm_asm(
+        nullptr,
+        gget(xa_be_wasm_g_ssp()),
+        lget(int64_t{0}),
+        op(int64_t{173}),
+        op(int64_t{124}),
+        gset(xa_be_wasm_g_ssp())
+      )
+    )),
+    "__wasm_pro_ssp384"(xa_be_wasm_pro_ssp384_body(nullptr, mc)),
+    "__wasm_pro_ssp384_ng"(xa_be_wasm_pro_ssp384_body(true, mc)),
+    "__wasm_epi_ssp384"(al_list(
+      nullptr,
+      xa_be_wasm_asm(
+        nullptr,
+        gget(xa_be_wasm_g_ssp()),
+        i64(int64_t{384}),
+        op(int64_t{124}),
+        gset(xa_be_wasm_g_ssp())
+      )
+    )),
     "__wasm_ld32"(al_list(
       nullptr,
       xa_be_wasm_asm(

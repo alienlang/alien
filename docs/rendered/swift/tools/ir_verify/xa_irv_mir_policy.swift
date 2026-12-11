@@ -1071,7 +1071,8 @@ private func xavAmirRtArityBLo(_ nm: String, _ c5: Int64) -> Int64 {
             nm == "rt_b_bytes_aes256_gcm_siv_seal" ||
             nm == "rt_b_bytes_aes256_gcm_siv_open" ||
             nm == "rt_b_bytes_keccak_sponge" ||
-            nm == "rt_b_bytes_keccak_xof4x") {
+            nm == "rt_b_bytes_keccak_xof4x" ||
+            nm == "rt_b_bytes_sha256_slice") {
             return 4
         } else if (nm == "rt_b_bytes_blake2b_param" || nm == "rt_b_bytes_sha256_from_midstate") {
             return 5
