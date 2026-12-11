@@ -565,7 +565,15 @@
       (err-has? (y/yaml-parse "!!float -1e400") "overflows")
       (ok-yval? (y/yaml-parse "!!float .inf") (y/YFloat (f64 "inf")))
       (ok-yval? (y/yaml-parse "!!float -.inf") (y/YFloat (f64 "-inf")))
-      (ok-yval? (y/yaml-parse "!!float .nan") (y/YFloat (f64 "nan"))))))
+      (ok-yval? (y/yaml-parse "!!float .nan") (y/YFloat (f64 "nan")))
+      ;; Depth-128 flow sequence parse+emit roundtrip (Wasm32 -O2 shadow-stack parity) and anchored merge metrics check
+      (let* ((d128 (cat (repeat-str "[" 128) "1" (repeat-str "]" 128)))
+             (o128 (y/yamlopts-with-max-depth (y/yaml-default-opts) 128))
+             (anc-mrg "b: &b {x: 1}\nm: &m {<<: {}, a: *b}\nc: *m\n"))
+        (and (match (y/yaml-parse-opts d128 o128)
+               ((res/Ok v) (match (y/yaml-emit v) ((res/Ok em) (ok-yval? (y/yaml-parse-opts em o128) v)) (_ nil)))
+               (_ nil))
+             (match (y/yaml-parse anc-mrg) ((res/Ok _) t) (_ nil)))))))
 
 ;; Exercises real 64 MiB parse, emit, and H2 error-truncation ceilings without raising LispError.
 (def main-caps () -> str

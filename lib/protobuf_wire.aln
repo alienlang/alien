@@ -1,10 +1,10 @@
 ;;; lib/protobuf_wire.aln -- Primitive wire I/O, scalar kind metadata, and byte handling.
 
 (module protobuf_wire
-  (export vsize32 vsize64 put-varint put-u32 rd-varint rd-len rd-tag code-msg skip-wire skip-group utf8-ok?
+  (export vsize32 vsize64 put-varint put-v32 put-v64 put-tag-fast put-len-fast put-u32 rd-varint rd-len rd-tag code-msg skip-wire skip-group utf8-ok?
           clip perr kind-wire kind-width packable? scalar-kind kind-name sat+ len-c be32 unlen tag-size put-tag
           quoted hex-pad esc-len cesc-loop put-len-str map-list stamp-nums push-all pvec-to-list pvec-rev kind64?
-          small-nth small-set tx-fail tx-room tx-line tx-open tx-close tx-quoted)
+          small-nth small-set tx-fail-code tx-room tx-line tx-open tx-close tx-quoted)
   (import result :as res)
   (import json_scan :as scan)
 
@@ -35,6 +35,47 @@
   ;; Appends the 4 little-endian bytes of a 32-bit value.
   (def- put-u32 ((sb !strbuf) (v i64)) -> !strbuf
     (strbuf-push-u32! sb v))
+
+  ;; Fast 1..5 byte unsigned 32-bit varint append using inline word pushes (zero recursion).
+  (def- put-v32 ((sb !strbuf) (v i64)) -> !strbuf
+    (cond
+      ((fx< v 128) (strbuf-push-byte! sb v))
+      ((fx< v 16384) (strbuf-push-u16! sb (fxor 128 (fxor (fxand v 127) (fxshl (fxshr v 7) 8)))))
+      ((fx< v 2097152)
+       (strbuf-push-byte! (strbuf-push-u16! sb (fxor 32896 (fxor (fxand v 127) (fxshl (fxand (fxshr v 7) 127) 8))))
+                          (fxshr v 14)))
+      ((fx< v 268435456)
+       (strbuf-push-u32! sb (fxor 8421504 (fxor (fxor (fxand v 127) (fxshl (fxand (fxshr v 7) 127) 8))
+                                                (fxor (fxshl (fxand (fxshr v 14) 127) 16) (fxshl (fxshr v 21) 24))))))
+      (t (strbuf-push-byte!
+           (strbuf-push-u32! sb (fxor 2155905152 (fxor (fxor (fxand v 127) (fxshl (fxand (fxshr v 7) 127) 8))
+                                                       (fxor (fxshl (fxand (fxshr v 14) 127) 16) (fxshl (fxand (fxshr v 21) 127) 24)))))
+           (fxshr v 28)))))
+
+  ;; Fast 1..10 byte unsigned 64-bit (hi32, lo32) varint append using word pushes.
+  (def- put-v64 ((sb !strbuf) (hi i64) (lo i64)) -> !strbuf
+    (if (fx= hi 0)
+      (put-v32 sb lo)
+      (let* ((w0 (fxor 2155905152 (fxor (fxor (fxand lo 127) (fxshl (fxand (fxshr lo 7) 127) 8))
+                                        (fxor (fxshl (fxand (fxshr lo 14) 127) 16) (fxshl (fxand (fxshr lo 21) 127) 24)))))
+             (rem (fxor (fxshr lo 28) (fxshl hi 4)))
+             ((s1 !strbuf) (strbuf-push-u32! sb w0)))
+        (if (fx< rem 268435456)
+          (put-v32 s1 rem)
+          (let* ((w1 (fxor 2155905152 (fxor (fxor (fxand rem 127) (fxshl (fxand (fxshr rem 7) 127) 8))
+                                            (fxor (fxshl (fxand (fxshr rem 14) 127) 16) (fxshl (fxand (fxshr rem 21) 127) 24)))))
+                 (r2 (fxshr rem 28))
+                 ((s2 !strbuf) (strbuf-push-u32! s1 w1)))
+            (if (fx< r2 128) (strbuf-push-byte! s2 r2)
+              (strbuf-push-u16! s2 (fxor 128 (fxor (fxand r2 127) (fxshl (fxshr r2 7) 8))))))))))
+
+  ;; Appends field tag (num << 3 | wt) via fast word-packed varint.
+  (def- put-tag-fast ((sb !strbuf) (num i64) (wt i64)) -> !strbuf
+    (put-v32 sb (fxor (fxshl num 3) wt)))
+
+  ;; Appends varint byte length followed by string x without copying the builder.
+  (def- put-len-fast ((sb !strbuf) (x str)) -> !strbuf
+    (let (((r !strbuf) (put-v32 sb (len x)))) (strbuf-push-str! r x)))
 
   ;; Reads the common one- and two-byte varints without entering the general loop.
   ;; Returns (values hi lo next): next -1 if truncated, -2 if malformed or past 2^64.
@@ -326,33 +367,39 @@
       ((fx<= k 0) (cons e (cdr es)))
       (t (cons (car es) (small-set (cdr es) (fx- k 1) e)))))
 
-  ;; Leaves the printer's catch-return boundary with an error (the partial output is dropped).
-  (def- tx-fail ((msg str)) -> !strbuf
-    (return-val (res/Err msg)))
+  ;; Marks sb with a 1-byte error code (1=max-bytes, 2=max-depth, 3=semantic); valid text is always 0 or >= 2 bytes.
+  (def- tx-fail-code ((sb !strbuf) (code i64)) -> !strbuf
+    (strbuf-push-byte! (strbuf-clear! sb) code))
 
-  ;; Fails unless k more bytes fit under the output limit. Callers bind the result to a `!strbuf` variable before
-  ;; pushing: a call result passed straight into a strbuf-push builtin is copied.
+  ;; Fails with code 1 unless k more bytes fit under cap (preserving any prior 1-byte failure sentinel).
   (def- tx-room ((cap i64) (sb !strbuf) (k i64)) -> !strbuf
-    (if (fx> (fx+ (strbuf-len sb) k) cap) (tx-fail "protobuf: text output exceeds max-bytes") sb))
+    (let ((n (strbuf-len sb)))
+      (cond
+        ((fx= n 1) sb)
+        ((fx> (fx+ n k) cap) (tx-fail-code sb 1))
+        (t sb))))
 
-  ;; Appends one `ind label: text` line.
+  ;; Appends one `ind label: text` line, returning a 1-byte sentinel on cap overflow.
   (def- tx-line ((cap i64) (sb !strbuf) (ind str) (label str) (text str)) -> !strbuf
     (let (((r !strbuf) (tx-room cap sb (fx+ (fx+ (len ind) (len label)) (fx+ (len text) 3)))))
-      (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! r ind) label) ": ") text) 10)))
+      (if (fx= (strbuf-len r) 1) r
+        (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! r ind) label) ": ") text) 10))))
 
-  ;; Appends `ind label {` and a newline.
+  ;; Appends `ind label {` and a newline, returning a 1-byte sentinel on cap overflow.
   (def- tx-open ((cap i64) (sb !strbuf) (ind str) (label str)) -> !strbuf
     (let (((r !strbuf) (tx-room cap sb (fx+ (fx+ (len ind) (len label)) 3))))
-      (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! r ind) label) " {\n")))
+      (if (fx= (strbuf-len r) 1) r
+        (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! r ind) label) " {\n"))))
 
-  ;; Appends `ind }` and a newline.
+  ;; Appends `ind }` and a newline, returning a 1-byte sentinel on cap overflow.
   (def- tx-close ((cap i64) (sb !strbuf) (ind str)) -> !strbuf
     (let (((r !strbuf) (tx-room cap sb (fx+ (len ind) 2))))
-      (strbuf-push-str! (strbuf-push-str! r ind) "}\n")))
+      (if (fx= (strbuf-len r) 1) r
+        (strbuf-push-str! (strbuf-push-str! r ind) "}\n"))))
 
-  ;; Appends `ind label: "escaped x"` for string or bytes payload x, checking the escaped size against the cap first
-  ;; and escaping straight into the output buffer.
+  ;; Appends `ind label: "escaped x"` for string or bytes payload x, checking escaped size against cap first.
   (def- tx-quoted ((cap i64) (sb !strbuf) (ind str) (label str) (x str)) -> !strbuf
-    (let* (((r !strbuf) (tx-room cap sb (fx+ (fx+ (len ind) (len label)) (fx+ (esc-len x 0 (len x) 0) 5))))
-           ((q !strbuf) (cesc-loop x 0 (len x) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! r ind) label) ": ") 34))))
-      (strbuf-push-byte! (strbuf-push-byte! q 34) 10))))
+    (let (((r !strbuf) (tx-room cap sb (fx+ (fx+ (len ind) (len label)) (fx+ (esc-len x 0 (len x) 0) 5)))))
+      (if (fx= (strbuf-len r) 1) r
+        (let (((q !strbuf) (cesc-loop x 0 (len x) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! r ind) label) ": ") 34))))
+          (strbuf-push-byte! (strbuf-push-byte! q 34) 10))))))
