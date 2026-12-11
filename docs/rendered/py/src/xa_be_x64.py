@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 180 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 181 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -17,10 +17,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -30,12 +30,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -348,7 +348,9 @@ def xa_be_x64_ffi_nogc_p(nm):
 def xa_be_x64_rt_nogc_p(rt_name: str) -> bool:
     if (al_len(rt_name) < 6):
         return None
-    elif (al_equal(rt_name, "rt_w1d_in_nursery") or al_equal(rt_name, "rt_w1d_vec_writable")):
+    elif (al_equal(rt_name, "rt_w1d_in_nursery") or
+        al_equal(rt_name, "rt_w1d_vec_writable") or
+        al_equal(rt_name, "rt_w1d_hash_seed")):
         return True
     elif al_truthy(xa_be_x64_fpx_soft_nogc_p(rt_name)):
         return True
@@ -503,7 +505,13 @@ def xa_be_x64_rt_nogc_p(rt_name: str) -> bool:
                                 al_equal(rt_name, "rt_b_map_get_raw") or
                                 (
                                     al_equal(rt_name, "rt_b_map_has_raw") or
-                                    (al_equal(rt_name, "rt_b_map_get_sym_raw") or al_equal(rt_name, "rt_b_map_has_sym_raw"))
+                                    (
+                                        al_equal(rt_name, "rt_b_map_get_sym_raw") or
+                                        (
+                                            al_equal(rt_name, "rt_b_map_has_sym_raw") or
+                                            (al_equal(rt_name, "rt_b_map_get_id_sub") or al_equal(rt_name, "rt_b_map_get_str_sub"))
+                                        )
+                                    )
                                 )
                             )
                         )
@@ -797,7 +805,10 @@ def xa_be_x64_rt_fixed_arity_b_hi(rt_name, c5):
             al_equal(rt_name, "rt_b_member") or
             al_equal(rt_name, "rt_b_make_pid")):
             return 2
-        elif (al_equal(rt_name, "rt_b_map_put") or al_equal(rt_name, "rt_b_map_fold")):
+        elif (al_equal(rt_name, "rt_b_map_put") or
+            al_equal(rt_name, "rt_b_map_fold") or
+            al_equal(rt_name, "rt_b_map_get_id_sub") or
+            al_equal(rt_name, "rt_b_map_get_str_sub")):
             return 3
         elif (al_equal(rt_name, "rt_b_mapp") or
             al_equal(rt_name, "rt_b_map_len") or
@@ -3477,6 +3488,14 @@ def xa_be_x64_mir_inst_op(ins, opstr, c0, vmap, vrep_m, target, all_caller_clobs
         ext_call_p = (al_bool(al_num_eq(c0, 99)) and al_equal(opstr, "call.ext"))
         ext_raw_p = (al_bool(al_num_eq(c0, 99)) and al_equal(opstr, "call.ext.raw"))
         rt_callee = (xa_air_v_callee_name(raw_args) if (al_truthy(rt_call_p) and pairp(raw_args)) else None)
+        seed_p = (
+            (
+                al_equal(rt_callee, "rt_w1d_hash_seed") and
+                (al_bool(al_num_eq(xa_list_len(raw_args), 1)) and al_bool(al_num_eq(xa_list_len(def_vids), 1)))
+            )
+            if al_truthy(rt_call_p)
+            else None
+        )
         in_nurs_p = (
             (
                 (al_equal(rt_callee, "rt_w1d_in_nursery") or al_equal(rt_callee, "rt_w1d_vec_writable")) and
@@ -3485,7 +3504,7 @@ def xa_be_x64_mir_inst_op(ins, opstr, c0, vmap, vrep_m, target, all_caller_clobs
             if al_truthy(rt_call_p)
             else None
         )
-        call_p = (None if al_truthy(in_nurs_p) else ((
+        call_p = (None if (al_truthy(in_nurs_p) or al_truthy(seed_p)) else ((
             al_equal(opstr, "call") or
             (
                 al_equal(opstr, "call.u") or
@@ -4175,4 +4194,56 @@ def xa_be_x64_fpx_soft_nogc_p(nm):
             )
         )
     )
+
+# Classify a redundant in-place `movsx-rr` `(145 w d d)` after a zero-extending producer or before a narrow
+# consumer (`bswap32`, `mov-rr32`, `and` mask, or dead-dst 32-bit SIB store): returns 'drop2 (drop `145` and the
+# redundant next zero-extend), 'drop1 (drop `145` alone), or nil.
+def xa_be_x64_peep_145_skip(w, d, s, r1, acc, ref_m):
+    if ((not al_num_eq(d, s)) or (r1 is None)):
+        return None
+    else:
+        nx = head(r1)
+        nop = head(nx)
+        prev = (head(acc) if pairp(acc) else None)
+        pop = (head(prev) if pairp(prev) else -1)
+        if (al_num_eq(w, 32) and
+            al_num_eq(nop, 56) and
+            al_num_eq(nth(1, nx), d) and
+            al_num_eq(nth(2, nx), d) and
+            (al_num_eq(pop, 138) or al_num_eq(pop, 135) or al_num_eq(pop, 42) or al_num_eq(pop, 247)) and
+            al_num_eq(nth(1, prev), d)):
+            return sym("drop2")
+        elif (al_num_eq(w, 16) and
+            al_num_eq(nop, 31) and
+            al_num_eq(nth(1, nx), d) and
+            al_num_eq(nth(2, nx), 65535) and
+            al_num_eq(pop, 35) and
+            al_num_eq(nth(1, prev), d) and
+            al_num_eq(nth(2, prev), 16) and
+            pairp(tail(acc)) and
+            al_equal(head(tail(acc)), [138, d]) and
+            al_truthy(xa_be_x64_peep_flags_dead_next_p(tail(r1), tail(ref_m), 16))):
+            return sym("drop2")
+        elif ((al_num_eq(w, 8) and
+                al_num_eq(nop, 31) and
+                al_num_eq(nth(1, nx), d) and
+                al_num_eq(nth(2, nx), 255)) or
+            (al_num_eq(w, 16) and
+                al_num_eq(nop, 31) and
+                al_num_eq(nth(1, nx), d) and
+                al_num_eq(nth(2, nx), 65535)) or
+            (al_num_eq(w, 32) and al_num_eq(nop, 138) and al_num_eq(nth(1, nx), d)) or
+            (al_num_eq(w, 32) and
+                al_num_eq(nop, 56) and
+                al_num_eq(nth(1, nx), d) and
+                al_num_eq(nth(2, nx), d)) or
+            (al_num_eq(w, 32) and
+                (al_num_eq(nop, 43) or al_num_eq(nop, 248)) and
+                al_num_eq(nth(3, nx), d) and
+                (not al_num_eq(nth(1, nx), d)) and
+                (not al_num_eq(nth(2, nx), d)) and
+                al_truthy(xa_be_x64_peep_dead_after_p(d, tail(r1), 4)))):
+            return sym("drop1")
+        else:
+            return None
 

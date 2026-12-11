@@ -146060,7 +146060,7 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
       (xa-air-opt-sb-rounds fn 4 (map)))))
 
 ;;; ============================================================================
-;;; 2a. AIR-L Strength Reduction, Allocation Coalescing & Jump Threading
+;;; 2a. AIR-L Strength Reduction (Allocation Coalescing & Jump Threading live in src/xa_air_opt_airl_a2.aln)
 ;;; ============================================================================
 
 ;; Tag-0 & constant-i64 helpers
@@ -147527,6 +147527,8 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
 (def xa-air-opt-l-sr (fn)
   (let ((sr (xa-air-opt-l-sr-core (xa-air-fn-blocks fn) (xa-air-fn-valtbl fn) (xa-air-fn-blkidx fn))))
     (if (null (cdr sr)) fn (xa-air-opt-rebuild-fn fn (car sr)))))
+
+;;; src/xa_air_opt_airl_a2.aln -- AIR-L Allocation Coalescing and Jump Threading (companion shard of src/xa_air_opt_airl_a.aln)
 
 ;; Allocation Coalescing (straight-line barrier-free runs, total <= YOUNG_MAX=32768)
 ;; Extracts the constant 8-byte-aligned size (8..YOUNG_MAX) of an l.alloc eligible for coalescing, or -1.
@@ -187566,9 +187568,9 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
 ;;; Pure vanilla Stage-0 ALIEN Lisp (100% tail-recursive, xa-be-x64- namespace)
 ;;; Zero defvar/setq/while/lambda/macros, zero non-tail direct self-recursion.
 ;;; Shards (concatenated in this order): xa_be_x64.aln (sections 0-4: pure helpers, runtime ABI,
-;;; registers/frame, low-level emitter, MIR builder), xa_be_x64_isel_a.aln and xa_be_x64_isel_b.aln (5),
+;;; registers/frame, low-level emitter, MIR builder), xa_be_x64_isel_a.aln, xa_be_x64_isel_b.aln and xa_be_x64_isel_c.aln (5),
 ;;; xa_be_x64_term.aln (6-7), xa_be_x64_peep.aln, xa_be_x64_opts_a.aln and xa_be_x64_opts_b.aln (8a-8c),
-;;; xa_be_x64_api.aln (8d + 8b-jit), xa_be_x64_selftest_a.aln and xa_be_x64_selftest_b.aln (9),
+;;; xa_be_x64_api.aln and xa_be_x64_api_b.aln (8d + 8b-jit), xa_be_x64_selftest_a.aln and xa_be_x64_selftest_b.aln (9),
 ;;; xa_be_x64_leaf.aln (9b).
 
 ;;; ============================================================================
@@ -193260,7 +193262,7 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
   (xa-be-x64-emit-xmm-binop-ex (if (equal opstr "l.fmin") 184 185) d0-xloc (nth 0 args) (nth 1 args)
     loc-map vmap fr data-map st "f64" nil nil))
 
-;;; src/xa_be_x64_isel_b.aln -- x86-64 AIR-L Backend Kit: Instruction Selection Part B (section 5b: external calls, atomics, SIMD, cmov/select, memcpy, cas64, lower-inst/lower-inst-op)
+;;; src/xa_be_x64_isel_b.aln -- x86-64 AIR-L Backend Kit: Instruction Selection Part B (section 5b: external calls, atomics, SIMD, cmov/select, memcpy; wide ABI, cas64, and lower-inst live in src/xa_be_x64_isel_c.aln)
 ;;; Shard of the x86-64 AIR-L backend kit (src/xa_be_x64.aln holds the module overview and shard list);
 ;;; pure Stage-0, xa-be-x64- namespace.
 
@@ -194344,7 +194346,7 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
       (xa-be-x64-fpx-save xs 0 nil fr) (xa-be-x64-emit (list 11 4 128)))))
 
 ;; Select only the hot, feature-marked FP16 forms; the other arm has already become an ordinary runtime call.
-(def- xa-be-x64-emit-f16 (ins dst lm vm fr dm st)
+(def xa-be-x64-emit-f16 (ins dst lm vm fr dm st)
   (let ((op (xa-air-inst-op ins)) (args (xa-air-inst-args ins)))
     (xa-be-x64-fpx-require ins "f16c")
     (cond ((equal op "l.f16.widen") (xa-be-x64-f16-widen nil dst (car args) nil lm vm fr dm st))
@@ -195092,6 +195094,8 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
           (xa-be-x64-emit (list 34 11 32))
           (xa-be-x64-emit (list 36 11 32))
           (xa-be-x64-emit (list 3 5 (fx+ tmp1 (fx* 8 k)) 11)))))))
+
+;;; src/xa_be_x64_isel_c.aln -- x86-64 AIR-L Backend Kit: Instruction Selection Part C (wide ABI, cas64, lower-inst/lower-inst-op; companion shard of src/xa_be_x64_isel_b.aln)
 
 ;; Whether an AIR type is a vector wider than 16 bytes (a 256-bit AVX value).
 (def xa-be-x64-wide-ty-p (ty) (fx> (xa-be-x64-v-bytes ty) 16))
@@ -208247,7 +208251,7 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
 ;; move whose destination is dead on the fall-through path, so the taken edge skips the stub's extra `jmp` and the
 ;; compare/branch pair stays adjacent for macro-fusion.
 
-;;; src/xa_be_x64_api.aln -- x86-64 AIR-L Backend Kit: Public Compilation API & JIT (sections 8d, 8b-jit: stub-hoist, join-reload-fwd, steady, guard-sink, emit-fn-body, gcd, compile-fn/mod, in-process W^X JIT)
+;;; src/xa_be_x64_api.aln -- x86-64 AIR-L Backend Kit: Pre-Emit Passes & Function Emission (section 8d part 1: stub-hoist, join-reload-fwd, steady, guard-sink, emit-fn-body, gcd; SV/NoGC/NHR/IPRA, compile-fn/mod, and W^X JIT live in src/xa_be_x64_api_b.aln)
 ;;; Shard of the x86-64 AIR-L backend kit (src/xa_be_x64.aln holds the module overview and shard list);
 ;;; pure Stage-0, xa-be-x64- namespace.
 
@@ -209869,6 +209873,8 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
 ;; Emit a function body via `xa-be-x64-emit-fn-body-ex` with boolean-join jump threading disabled.
 (def xa-be-x64-emit-fn-body (air-l-fn ra-res loc-map vmap fr fn-lbl-map data-map fn-lbl entry-aliases noguard-p blk-lbl-map bmap use-cnt-m emit-ord target clo-self-vids cmod1)
   (xa-be-x64-emit-fn-body-ex air-l-fn ra-res loc-map vmap fr fn-lbl-map data-map fn-lbl entry-aliases noguard-p blk-lbl-map bmap use-cnt-m nil emit-ord target clo-self-vids cmod1))
+
+;;; src/xa_be_x64_api_b.aln -- x86-64 AIR-L Backend Kit: SV/NoGC/NHR/IPRA Analyses, Compile API & W^X JIT (companion shard of src/xa_be_x64_api.aln)
 
 ;; Scan one AIR-L function's block terminators for single-value return eligibility, returning `(cons ok-p tail-dep-lbls)`.
 (def xa-be-x64-sv-scan-blks (blks i n fn-lbl-map deps)
@@ -259490,7 +259496,7 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
 ;;;   free list, write/read/exit/clock via WASI preview1 or an in-memory capture buffer).
 ;;;   Unsupported AIR operations fail compilation with an "unsupported on wasm32: ..." diagnostic.
 ;;; - Sections 4-7 (operands, instruction lowering, terminators and per-function compilation) live in the
-;;;   companion shard src/xa_be_wasm_isel.aln, assembled right after this file.
+;;;   companion shards src/xa_be_wasm_isel.aln and src/xa_be_wasm_isel_b.aln, assembled right after this file.
 
 ;;; ============================================================================
 ;;; 1. Linear memory layout, globals and small helpers
@@ -262428,8 +262434,8 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
         (xa-be-wasm-g64 0) (xa-be-wasm-g64 (- memlim 1)) (xa-be-wasm-g64 (- memlim 2)) (xa-be-wasm-g64 (- memlim 4))
         (xa-be-wasm-g64 (- memlim 8)) (xa-be-wasm-g64 (- memlim 16))))
 
-;;; src/xa_be_wasm_isel.aln -- wasm32 Backend Instruction Selection (sections 4-7: operands, instruction lowering,
-;;; terminators, per-function compilation)
+;;; src/xa_be_wasm_isel.aln -- wasm32 Backend Instruction Selection Part A (sections 4-5: operands and instruction
+;;; lowering; sections 6-7 terminators, frames, CFG dispatcher, and per-function compilation live in src/xa_be_wasm_isel_b.aln)
 ;;; Shard of the wasm32 backend: src/xa_be_wasm.aln holds the model overview, layout, runtime routines, analysis,
 ;;; generated functions, static data and the module driver, plus the `xa-be-wasm-asm` / `xa-be-wasm-str-case`
 ;;; macros used here.
@@ -264144,6 +264150,8 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
       (lget ta) (op 167) (gget (xa-be-wasm-g-act)) (op 173) (mem 55 3 40)
       (lget ta) (gset (xa-be-wasm-g-imp-rec))
       (i32 0) (gset (xa-be-wasm-g-act)))))
+
+;;; src/xa_be_wasm_isel_b.aln -- wasm32 Backend Instruction Selection Part B (sections 6-7: terminators, frames, CFG dispatcher, per-function compilation; companion shard of src/xa_be_wasm_isel.aln)
 
 ;;; ============================================================================
 ;;; 6. Terminators, frames and the CFG dispatcher
@@ -285583,8 +285591,8 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
      (xa-mpat-ref-closure-step (cdr defs) (xa-avl-put (car (car defs)) t rtab) t))
     (t (xa-mpat-ref-closure-step (cdr defs) rtab changed))))
 
-;;; xa_comp_mac_expand.aln -- Quasiquote lowering, top-level macro rewriting (xa-mac-rw-*), internal-op and
-;;; shape checks, sandbox size checks and --pure syntax validation
+;;; xa_comp_mac_expand.aln -- Quasiquote lowering, top-level macro rewriting (xa-mac-rw-*), and internal-op /
+;;; shape checks (sandbox AST validation, --pure syntax validation, and tail helpers live in src/xa_comp_mac_expand_b.aln)
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
 ;; Tests whether a quasiquote-lowered expression is a compile-time constant eligible for `quote` folding.
@@ -287048,6 +287056,8 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
 ;; Post-module/macro guard ensuring expanded code introduces no forbidden user-facing `__xa_*` symbol references.
 (def xa-check-no-internal-syms-only (forms)
   (xa-check-no-internal-syms-only-opts forms nil))
+
+;;; src/xa_comp_mac_expand_b.aln -- Sandbox AST validation, --pure syntax validation, and macro-expansion tail helpers (companion shard of src/xa_comp_mac_expand.aln)
 
 ;; Recognizes reserved `xa-std-*`, `xa-pvec-*`, and `__xa_*` internal names that sandboxed code may not redefine.
 (def xa-sb-std-or-int-name-p (s)

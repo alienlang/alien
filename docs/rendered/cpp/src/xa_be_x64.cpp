@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 180 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 181 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -310,8 +310,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -466,7 +465,12 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -968,7 +972,9 @@ template <typename Tk = AlVal, typename Tv = AlVal>
 [[nodiscard]] bool xa_be_x64_rt_nogc_p(std::string rt_name) {
   if (al_len(rt_name) < int64_t{6}) {
     return false;
-  } else if (al_equal(rt_name, "rt_w1d_in_nursery") || al_equal(rt_name, "rt_w1d_vec_writable")) {
+  } else if (al_equal(rt_name, "rt_w1d_in_nursery") ||
+    al_equal(rt_name, "rt_w1d_vec_writable") ||
+    al_equal(rt_name, "rt_w1d_hash_seed")) {
     return true;
   } else if (al_truthy(xa_be_x64_fpx_soft_nogc_p(rt_name))) {
     return true;
@@ -1058,7 +1064,9 @@ template <typename Tk = AlVal, typename Tv = AlVal>
             al_equal(rt_name, "rt_b_map_get_raw") ||
             al_equal(rt_name, "rt_b_map_has_raw") ||
             al_equal(rt_name, "rt_b_map_get_sym_raw") ||
-            al_equal(rt_name, "rt_b_map_has_sym_raw"));
+            al_equal(rt_name, "rt_b_map_has_sym_raw") ||
+            al_equal(rt_name, "rt_b_map_get_id_sub") ||
+            al_equal(rt_name, "rt_b_map_get_str_sub"));
         }
         case int64_t{110}:
         {
@@ -1378,7 +1386,10 @@ template <typename Tk = AlVal, typename Tv = AlVal>
           al_equal(rt_name, "rt_b_member") ||
           al_equal(rt_name, "rt_b_make_pid")) {
           return int64_t{2};
-        } else if (al_equal(rt_name, "rt_b_map_put") || al_equal(rt_name, "rt_b_map_fold")) {
+        } else if (al_equal(rt_name, "rt_b_map_put") ||
+          al_equal(rt_name, "rt_b_map_fold") ||
+          al_equal(rt_name, "rt_b_map_get_id_sub") ||
+          al_equal(rt_name, "rt_b_map_get_str_sub")) {
           return int64_t{3};
         } else if (al_equal(rt_name, "rt_b_mapp") ||
           al_equal(rt_name, "rt_b_map_len") ||
@@ -4936,6 +4947,14 @@ template <typename A = AlVal>
     const auto ext_call_p = ((c0 == int64_t{99}) && al_equal(opstr, "call.ext"));
     const auto ext_raw_p = ((c0 == int64_t{99}) && al_equal(opstr, "call.ext.raw"));
     const auto rt_callee = al_if((al_truthy(rt_call_p) && al_is_pair(raw_args)), [&]() { return xa_air_v_callee_name(raw_args); }, [&]() { return nullptr; });
+    const auto seed_p = al_and(
+      rt_call_p,
+      [&]() -> AlVal {
+        return (al_equal(rt_callee, "rt_w1d_hash_seed") &&
+          (xa_list_len(raw_args) == int64_t{1}) &&
+          (xa_list_len(def_vids) == int64_t{1}));
+      }
+    );
     const auto in_nurs_p = al_and(
       rt_call_p,
       [&]() -> AlVal {
@@ -4945,7 +4964,7 @@ template <typename A = AlVal>
       }
     );
     const auto call_p = [&]() -> AlVal {
-      if (al_truthy(in_nurs_p)) {
+      if (al_truthy(in_nurs_p) || al_truthy(seed_p)) {
         return nullptr;
       } else if (c0 == int64_t{99}) {
         return (al_equal(opstr, "call") ||
@@ -5996,5 +6015,63 @@ template <typename A = AlVal>
     al_equal(nm, "rt_f32_to_f16") ||
     al_equal(nm, "rt_f16_widen_v") ||
     al_equal(nm, "rt_f16_narrow_v"));
+}
+
+/// Classify a redundant in-place `movsx-rr` `(145 w d d)` after a zero-extending producer or before a narrow
+/// consumer (`bswap32`, `mov-rr32`, `and` mask, or dead-dst 32-bit SIB store): returns 'drop2 (drop `145` and the
+/// redundant next zero-extend), 'drop1 (drop `145` alone), or nil.
+[[nodiscard]] AlVal xa_be_x64_peep_145_skip(auto w, auto d, auto s, auto r1, auto acc, auto ref_m) {
+  if ((!(d == s)) || al_is_null(r1)) {
+    return nullptr;
+  } else {
+    const auto nx = al_head(r1);
+    const auto nop = al_head(nx);
+    const auto prev = al_if(al_is_pair(acc), [&]() { return al_head(acc); }, [&]() { return nullptr; });
+    const auto pop = al_if(al_is_pair(prev), [&]() { return al_head(prev); }, [&]() { return int64_t{-1}; });
+    if ((w == int64_t{32}) &&
+      (nop == int64_t{56}) &&
+      (al_nth(int64_t{1}, nx) == d) &&
+      (al_nth(int64_t{2}, nx) == d) &&
+      ((pop == int64_t{138}) ||
+        (pop == int64_t{135}) ||
+        (pop == int64_t{42}) ||
+        (pop == int64_t{247})) &&
+      (al_nth(int64_t{1}, prev) == d)) {
+      return al_sym("drop2");
+    } else if ((w == int64_t{16}) &&
+      (nop == int64_t{31}) &&
+      (al_nth(int64_t{1}, nx) == d) &&
+      (al_nth(int64_t{2}, nx) == int64_t{65535}) &&
+      (pop == int64_t{35}) &&
+      (al_nth(int64_t{1}, prev) == d) &&
+      (al_nth(int64_t{2}, prev) == int64_t{16}) &&
+      al_is_pair(al_tail(acc)) &&
+      al_equal(al_head(al_tail(acc)), al_list(int64_t{138}, d)) &&
+      al_truthy(xa_be_x64_peep_flags_dead_next_p(al_tail(r1), al_tail(ref_m), int64_t{16}))) {
+      return al_sym("drop2");
+    } else if (((w == int64_t{8}) &&
+        (nop == int64_t{31}) &&
+        (al_nth(int64_t{1}, nx) == d) &&
+        (al_nth(int64_t{2}, nx) == int64_t{255})) ||
+      ((w == int64_t{16}) &&
+        (nop == int64_t{31}) &&
+        (al_nth(int64_t{1}, nx) == d) &&
+        (al_nth(int64_t{2}, nx) == int64_t{65535})) ||
+      ((w == int64_t{32}) && (nop == int64_t{138}) && (al_nth(int64_t{1}, nx) == d)) ||
+      ((w == int64_t{32}) &&
+        (nop == int64_t{56}) &&
+        (al_nth(int64_t{1}, nx) == d) &&
+        (al_nth(int64_t{2}, nx) == d)) ||
+      ((w == int64_t{32}) &&
+        ((nop == int64_t{43}) || (nop == int64_t{248})) &&
+        (al_nth(int64_t{3}, nx) == d) &&
+        (!(al_nth(int64_t{1}, nx) == d)) &&
+        (!(al_nth(int64_t{2}, nx) == d)) &&
+        al_truthy(xa_be_x64_peep_dead_after_p(d, al_tail(r1), int64_t{4})))) {
+      return al_sym("drop1");
+    } else {
+      return nullptr;
+    }
+  }
 }
 
