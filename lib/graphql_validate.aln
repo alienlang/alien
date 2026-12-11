@@ -213,39 +213,52 @@
           ((ast/DFrag name _ _ _) (if (has used name) acc (cons (verr "NoUnusedFragments" (cat "Fragment " (qn name) " is never used.")) acc)))
           (_ acc)))))
 
-  ;; Iterative NoFragmentCycles DFS over (fragment . remaining spreads), reusing precomputed info when fragment names are unique.
-  (def- r-cycles ((stack (list (pair str (list str)))) (ds (list ast/GDef)) (info FragInfo) (uniq-frags bool)
+  ;; Builds a combined fragment-spread map when duplicate fragment names exist, uniting spreads across all
+  ;; definitions of each name so NoFragmentCycles stays O(V + E) and catches cycles in any duplicate definition.
+  (def- cycle-info-union ((ds (list ast/GDef)) (m (!map str (pair (list str) (list str))))) -> FragInfo
+    (if (null ds)
+      m
+      (cycle-info-union (cdr ds)
+        (match (car ds)
+          ((ast/DFrag name _ _ sel)
+           (let ((sp (spreads-of sel)))
+             (if (has m name)
+               (let ((prev (cdr (get m name))))
+                 (put m name (cons nil (append prev sp))))
+               (put m name (cons nil sp)))))
+          (_ m)))))
+
+  ;; Iterative NoFragmentCycles DFS over (fragment . remaining spreads), using combined spreads when duplicate fragment names exist.
+  (def- r-cycles ((stack (list (pair str (list str)))) (ds (list ast/GDef)) (info FragInfo)
                   (state (!map str i64)) (acc (list str))) -> (list str)
     (if (null stack)
       (if (null ds)
         acc
         (match (car ds)
-          ((ast/DFrag name _ _ sel)
+          ((ast/DFrag name _ _ _)
            (if (fx> (get-or state name 0) 0)
-             (r-cycles nil (cdr ds) info uniq-frags state acc)
-             (let ((sp (if uniq-frags
-                         (match (res/map-get-opt info name) ((res/Some fi) (cdr fi)) ((res/None) nil))
-                         (spreads-of sel))))
+             (r-cycles nil (cdr ds) info state acc)
+             (let ((sp (match (res/map-get-opt info name) ((res/Some fi) (cdr fi)) ((res/None) nil))))
                (if (null sp)
-                 (r-cycles nil (cdr ds) info uniq-frags (put state name 2) acc)
-                 (r-cycles (list (cons name sp)) (cdr ds) info uniq-frags (put state name 1) acc)))))
-          (_ (r-cycles nil (cdr ds) info uniq-frags state acc))))
+                 (r-cycles nil (cdr ds) info (put state name 2) acc)
+                 (r-cycles (list (cons name sp)) (cdr ds) info (put state name 1) acc)))))
+          (_ (r-cycles nil (cdr ds) info state acc))))
       (let* ((fr (car stack)) (f (car fr)) (rem (cdr fr)))
         (if (null rem)
-          (r-cycles (cdr stack) ds info uniq-frags (put state f 2) acc)
+          (r-cycles (cdr stack) ds info (put state f 2) acc)
           (let* ((s (car rem)) (stack2 (cons (cons f (cdr rem)) (cdr stack))) (k (get-or state s 0)))
             (cond
               ((fx= k 1)
-               (r-cycles stack2 ds info uniq-frags state
+               (r-cycles stack2 ds info state
                  (cons (verr "NoFragmentCycles" (cat "Cannot spread fragment " (qn s) " within itself.")) acc)))
-              ((fx= k 2) (r-cycles stack2 ds info uniq-frags state acc))
+              ((fx= k 2) (r-cycles stack2 ds info state acc))
               (t (match (res/map-get-opt info s)
                    ((res/Some fi)
                     (let ((sp (cdr fi)))
                       (if (null sp)
-                        (r-cycles stack2 ds info uniq-frags (put state s 2) acc)
-                        (r-cycles (cons (cons s sp) stack2) ds info uniq-frags (put state s 1) acc))))
-                   ((res/None) (r-cycles stack2 ds info uniq-frags state acc))))))))))
+                        (r-cycles stack2 ds info (put state s 2) acc)
+                        (r-cycles (cons (cons s sp) stack2) ds info (put state s 1) acc))))
+                   ((res/None) (r-cycles stack2 ds info state acc))))))))))
 
   ;; Names of variable definitions in order.
   (def- var-names ((vs (list ast/GVarDef)) (acc (list str))) -> (list str)
@@ -467,7 +480,10 @@
         (bind (ops opsps) (if has-ops (scan-ops ds has-frags nil nil) (values nil nil))
           (let* ((a4 (if (or has-ops has-frags) (r-known ds info a3) a3))
                  (a5 (if has-frags (r-unused-frags ds (if (pairp opsps) (reach-all opsps info (make-map)) (map)) a4) a4))
-                 (a6 (if has-frags (r-cycles nil ds info (fx= n-frags (len info)) (make-map) a5) a5))
+                 (a6 (if has-frags
+                       (let ((cinfo (if (fx= n-frags (len info)) info (cycle-info-union ds (make-map)))))
+                         (r-cycles nil ds cinfo (make-map) a5))
+                       a5))
                  (a7 (if has-ops (r-var-names ds a6) a6))
                  (umap (if has-custom (uniq-map ds (put (put (put (put (make-map) "include" t) "skip" t) "deprecated" t) "specifiedBy" t)) (map)))
                  (w (w-defs ds has-custom umap (make-walk nil nil nil (map)))))
