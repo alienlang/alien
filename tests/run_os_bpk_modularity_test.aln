@@ -251,7 +251,8 @@
      ("result" "os_sys" "os_boot_access" "os_boot_codec" "os_boot_blob" "os_boot_sig" "os_init"))
     ("tools/scripts/alien-pkg.aln" 2400
      ("str" "sh" "result" "crypto" "crypto_mldsa" "os_access_profiles" "os_access_cert"
-      "os_boot_access" "os_boot_codec" "os_boot_blob" "os_boot_sig" "os_boot_policy"))))
+      "os_boot_access" "os_boot_codec" "os_boot_blob" "os_boot_sig" "os_boot_policy"
+      "os_pkg_install" "os_boot_ops_v2"))))
 
 ;; Crypto-owned module patterns (Section 0 Hard Boundaries).
 (def- crypto-pats () -> (list str)
