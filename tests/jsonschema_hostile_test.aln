@@ -191,7 +191,8 @@
          (check (err? (jpt/jptr-get doc long-ptr)) "100,000-token pointer")
          (check (err? (jpt/jptr-set doc "/b/99999999999999999999" (jp/JInt 1))) "huge array index")
          (check (err? (jpt/json-patch-apply doc (pj "[{'op': 'move', 'from': '/a', 'path': '/a/x/0'}]"))) "move into own child")
-         (check (err? (jpt/json-merge-patch doc (deep-merge 2000 (jp/JInt 1)))) "merge patch nesting cap"))))
+         (check (err? (jpt/json-merge-patch doc (deep-merge 2000 (jp/JInt 1)))) "merge patch nesting cap")
+         (check (err? (js/js-compile (jp/JObj (map "pattern" (jp/JStr (cat "[" (rep "\\S" 32000) "]")))))) "huge regex character class range budget"))))
 
 ;; Ops copying /a into a fresh member of /a, n times (each doubles the document).
 (def- copy-ops ((n i64) (acc (list jp/JVal))) -> (list jp/JVal)
