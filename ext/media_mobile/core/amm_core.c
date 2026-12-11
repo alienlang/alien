@@ -282,6 +282,11 @@ static void amm_worker_fetch_trap_err(char dst[512]) {
     memcpy(dst, "amm: runtime trap", 18u);
 }
 
+static bool amm_out_contract_ok(const AmmRequest *req) {
+    return req->alloc_ctx.buf != NULL &&
+           (size_t)amm_load_u32_le(req->meta_wire + 20) == req->alloc_ctx.len;
+}
+
 static void amm_worker_exec_req(AmmRequest *req, bool *out_trapped) {
     *out_trapped = false;
     req->err_msg[0] = '\0';
@@ -325,9 +330,12 @@ static void amm_worker_exec_req(AmmRequest *req, bool *out_trapped) {
         raw_rc = amm_native_decode(req->in_ptr, (int64_t)req->in_len,
                                    req->limits_wire, &req->alloc_ctx, req->meta_wire,
                                    req->err_msg, (int64_t)sizeof(req->err_msg));
-        if (raw_rc == 1) {
+        if (raw_rc == 1 && amm_out_contract_ok(req)) {
             req->rc = AMM_OK;
             return;
+        }
+        if (raw_rc == 1) {
+            raw_rc = 0; /* output contract violated: trap under g_cmd_mu at completion */
         }
         break;
 #if AMM_PROFILE >= 1
@@ -338,9 +346,12 @@ static void amm_worker_exec_req(AmmRequest *req, bool *out_trapped) {
                                    (int64_t)req->quality, req->limits_wire,
                                    &req->alloc_ctx, req->meta_wire,
                                    req->err_msg, (int64_t)sizeof(req->err_msg));
-        if (raw_rc == 1) {
+        if (raw_rc == 1 && amm_out_contract_ok(req)) {
             req->rc = AMM_OK;
             return;
+        }
+        if (raw_rc == 1) {
+            raw_rc = 0; /* output contract violated: trap under g_cmd_mu at completion */
         }
         break;
     case AMM_CMD_CAMERA:
