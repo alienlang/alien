@@ -263,7 +263,7 @@
 
 ;; Build shell command verifying Full (53 exports incl. V12 Media/Find/Omnibox + V11 Reader/Focus/ADML v1 WAL), Slim (<1.05 MiB), and Core (<490 KiB) zero-import universal Wasm32 profiles.
 (def- gate6-wasm-full-cmd ((tmp str)) -> str
-  (cat "./build/alien --target wasm32-web -O1 --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call --lib-dir lib --file examples/alien_browser/browser_wasm.aln --out-obj "
+  (cat "./build/alien --target wasm32-web -O1 --wasm-strip --wasm-compact --gc-size 4194304 --wasm-no-eh --wasm-no-tail-call --lib-dir lib --file examples/alien_browser/browser_wasm.aln --out-obj "
        tmp "/ab.wasm && ./build/alien --target wasm32-web -O1 --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call --lib-dir lib --file examples/alien_browser/browser_wasm_slim.aln --out-obj "
        tmp "/ab_slim.wasm && ./build/alien --target wasm32-web -O1 --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call --lib-dir lib --file examples/alien_browser/browser_wasm_core.aln --out-obj "
        tmp "/ab_core.wasm && node -e '"
@@ -364,16 +364,21 @@
        "const ci=await WebAssembly.instantiate(cm,{});const ce=ci.exports;"
        "const cj=JSON.parse(TD.decode(cw(ce,ce.core_verify_cors_sri_json,\"v7\",2048)));a.strictEqual(cj.ok,true);a.strictEqual(cj.sri_verified,true);})();'"))
 
-;; Build shell command verifying the V17 Lazy JS zero-import universal Wasm32 worker (<=1.70 MB) in Node.js.
+;; Build shell command verifying the V17 Lazy JS zero-import universal Wasm32 worker (<=1.70 MB) in Node.js,
+;; plus the `--wasm-no-tail-call` tall-image PNG encoder regression probe (`tests/browser/test_png_tall_wasm.aln`).
 (def- gate6-wasm-js-cmd ((tmp str)) -> str
-  (cat "./build/alien --target wasm32-web -O1 --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call --lib-dir lib --file examples/alien_browser/browser_wasm_js.aln --out-obj "
-       tmp "/ab_js.wasm && node -e '"
+  (cat "./build/alien --target wasm32-web -O1 --wasm-strip --wasm-compact --gc-size 4194304 --wasm-no-eh --wasm-no-tail-call --lib-dir lib --file examples/alien_browser/browser_wasm_js.aln --out-obj "
+       tmp "/ab_js.wasm && ./build/alien --target wasm32-web -O1 --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call --lib-dir lib --file tests/browser/test_png_tall_wasm.aln --out-obj "
+       tmp "/png_tall.wasm && node -e '"
        "const fs=require(\"fs\"),a=require(\"assert\");"
        "(async()=>{"
        "const jb=fs.readFileSync(\"" tmp "/ab_js.wasm\");a(jb.length<=1700000,\"js wasm>1700000: \"+jb.length);"
        "const jm=new WebAssembly.Module(jb);a.strictEqual(WebAssembly.Module.imports(jm).length,0);"
        "const je=(await WebAssembly.instantiate(jm,{})).exports;"
        "a.strictEqual(Number(je.browser_js_version()),17);"
+       "const pm=new WebAssembly.Module(fs.readFileSync(\"" tmp "/png_tall.wasm\"));a.strictEqual(WebAssembly.Module.imports(pm).length,0);"
+       "const pe=(await WebAssembly.instantiate(pm,{})).exports;"
+       "for(const k of [0n,1n,2n,3n])for(const h of [2000n,16000n,32000n]){const n=Number(pe.png_tall_encode(4n,h,k));a(n>57,\"tall wasm png failed k=\"+k+\" h=\"+h+\" n=\"+n);}"
        "})();'"))
 
 ;; Build shell command for Gate 18: V17 hygiene, Wave R0 <=1450 LOC cap, import isolation, and smoke_v17.c AOT-only + shared web_v17 AOT engine + AMBC audits.
@@ -564,6 +569,8 @@
                     (str (TSEC-ASSERTIONS)) "/" (str (TSEC-ASSERTIONS)) " security assertions PASSED' && "
                     "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_regress.aln --bin " tmp "/treg && "
                     (run-bin-zero (cat tmp "/treg") "--call main") " && "
+                    "./build/alien --lib-dir lib -O1 --check-contracts --file tests/browser/test_browser_regress.aln --bin " tmp "/treg_c && "
+                    (run-bin-zero (cat tmp "/treg_c") "--call main") " && "
                     "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_r106.aln --bin " tmp "/tr106 && "
                     (run-bin-zero (cat tmp "/tr106") "--call main") " && "
                     "./build/alien --acr --lib-dir lib -O2 --file tests/browser/test_browser_net_live.aln --bin " tmp "/tnet && "
