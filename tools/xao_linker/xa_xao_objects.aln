@@ -2566,30 +2566,39 @@
                                 (xa-try (lambda () (sys-unlink tmp-sha)))
                                 (values nil nil nil (cat "Cannot publish cached Mach-O object: " obj-path))))))))))))))))))
 
-;; Validate Darwin `.darwin-link.json` sidecar path against symlinks, directories, cache aliasing, and input aliasing.
+;; Human-readable label for a link-plan sidecar path based on its target suffix.
+(def- xal-plan-label ((plan-p str)) -> str
+  (cond
+    ((fx>= (string-find plan-p ".win64-link.json" 0) 0) "Win64 link plan")
+    ((fx>= (string-find plan-p ".ios-link.json" 0) 0) "iOS link plan")
+    (t "Darwin link plan")))
+
+;; Validate link-plan sidecar path against symlinks, directories, cache aliasing, and input aliasing.
 (def- xal-macho-plan-safe-err ((plan-p str) (cache-dir str) (key-path any) (staging-dir any)
                                (compiler-label str) (manifest-path str) (user-paths xal-StrList)) -> any (!fs-ro !exec !try)
-  (cond
-    ((xal-lstat-symlink-p plan-p)
-     (cat "Refusing symlinked Darwin link plan output: " plan-p))
-    ((let ((st (xal-lstat-or-err plan-p))) (and (pairp st) (nth 3 st)))
-     (cat "Darwin link plan output is a directory: " plan-p))
-    (t
-     (bind (calias cerr) (xal-output-cache-alias plan-p cache-dir key-path nil staging-dir)
-       (cond
-         (cerr cerr)
-         (calias calias)
-         (t
-          (bind (ialias ierr) (xal-output-input-alias plan-p (cons compiler-label (cons manifest-path user-paths)))
-            (cond
-              (ierr ierr)
-              (ialias (cat "Darwin link plan output aliases a build input: " ialias))
-              (t nil)))))))))
+  (let ((lbl (xal-plan-label plan-p)))
+    (cond
+      ((xal-lstat-symlink-p plan-p)
+       (cat "Refusing symlinked " lbl " output: " plan-p))
+      ((let ((st (xal-lstat-or-err plan-p))) (and (pairp st) (nth 3 st)))
+       (cat lbl " output is a directory: " plan-p))
+      (t
+       (bind (calias cerr) (xal-output-cache-alias plan-p cache-dir key-path nil staging-dir)
+         (cond
+           (cerr cerr)
+           (calias calias)
+           (t
+            (bind (ialias ierr) (xal-output-input-alias plan-p (cons compiler-label (cons manifest-path user-paths)))
+              (cond
+                (ierr ierr)
+                (ialias (cat lbl " output aliases a build input: " ialias))
+                (t nil))))))))))
 
-;; Publish Mach-O archive `out-path` and sidecar `plan-p` (each by rename) from a private mode-0700 staging directory, or
+;; Publish archive `out-path` and sidecar `plan-p` (each by rename) from a private mode-0700 staging directory, or
 ;; from temp names inside the preflight-verified private output directory ('priv, zero forks, like xal-publish-elf-with-stage).
 (def- xal-macho-publish-pair ((out-path str) (ar-bytes str) (plan-p str) (plan-json str) (stage-info any)) -> any (!io !fs !exec !try)
-  (let* ((have-stage (and stage-info (eq (at stage-info 0) 'stage)))
+  (let* ((lbl (xal-plan-label plan-p))
+         (have-stage (and stage-info (eq (at stage-info 0) 'stage)))
          (priv (and stage-info (eq (at stage-info 0) 'priv)))
          (st-res (cond
                    (have-stage (cons (at stage-info 1) nil))
@@ -2611,13 +2620,13 @@
                      (vec 'err nil)))
              (err (cond
                     ((not (and (eq (at w-ar 0) 'ok) (at w-ar 1)))
-                     (cat "Cannot write Mach-O archive: " out-path))
+                     (cat "Cannot write archive: " out-path))
                     ((not (and (eq (at w-pl 0) 'ok) (at w-pl 1)))
-                     (cat "Cannot write Darwin link plan: " plan-p))
+                     (cat "Cannot write " lbl ": " plan-p))
                     ((not (sys-rename ar-tmp ar-dst))
-                     (cat "Cannot publish Mach-O archive: " out-path))
+                     (cat "Cannot publish archive: " out-path))
                     ((not (sys-rename pl-tmp pl-dst))
-                     (cat "Cannot publish Darwin link plan: " plan-p))
+                     (cat "Cannot publish " lbl ": " plan-p))
                     (t nil))))
         (if err
           (progn

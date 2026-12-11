@@ -2685,7 +2685,7 @@ func xaAirOptHInlineCalleeOkP(_ fn: Any?, _ dataKinds: Any?) -> Any? {
                 if nrets > 1 {
                     return 64
                 } else {
-                    return 320
+                    return 360
                 }
             } else if nrets > 1 {
                 return 160
@@ -2705,7 +2705,7 @@ func xaAirOptHInlineCalleeOkP(_ fn: Any?, _ dataKinds: Any?) -> Any? {
                 xaAirOptHInlineInstsOkP(insts, 0, Int64(insts.count), valtbl, dataKinds, nil, xaAirFnName(fn)) != nil)
         } else if (nb >= 2 &&
             nrets <= 4 &&
-            (pureP != nil ? nb <= ((nrets > 1 ? 12 : 48)) : nb <= ((nrets > 1 ? 28 : 36)))) {
+            (pureP != nil ? nb <= ((nrets > 1 ? 12 : 180)) : nb <= ((nrets > 1 ? 28 : 36)))) {
             let blk0 = blocks[0]
             let blkidx = xaAirFnBlkidx(fn)
             return (xaListLen(xaAirBlkParams(blk0)) == xaListLen(xaAirFnParams(fn)) &&
@@ -3669,8 +3669,27 @@ func xaAirOptHInlineInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ callerName: Any
             let cblk0 = cblocks[0]
             let cparams = xaAirBlkParams(cblk0)
             let totCni = (cnb == 1 ? Int64(xaAirBlkInsts(cblk0).count) : xaAirOptHInlineCountInstsBlks(cblocks, 0, cnb, 0))
-            let estMax = totCni + (xaListLen(cargs) + (xaListLen(dsts) + cnb))
-            let callerBudget = (calleeCaps == 0 ? 360 : 300)
+            let nargs = xaListLen(cargs)
+            let estRaw = totCni + (nargs + (xaListLen(dsts) + cnb))
+            let tinyLeaf = (calleeCaps == 0 && totCni <= 20 && xaAirOptHFnLeafOnlyP(callee) != nil)
+            let constBonus = (calleeCaps == 0 &&
+                nargs >= 4 &&
+                ({
+                    let nc = xaAirOptHInlineConstArgs(cargs, curVt, 0)
+                    return (nc >= 4 && (nc * 2) >= nargs)
+                }()))
+            let estMax = ((tinyLeaf != nil || constBonus != nil) ? estRaw >> 2 : estRaw)
+            let callerBudget = ({
+                if tinyLeaf != nil {
+                    return 1600
+                } else if constBonus != nil {
+                    return 1200
+                } else if calleeCaps == 0 {
+                    return 400
+                } else {
+                    return 300
+                }
+            }())
             let canInline = (xaAirCapAllowedP(calleeCaps, callerCaps) != nil &&
                 (added + estMax) <= callerBudget &&
                 xaAirOptHInlineArgsMatchP(cargs, cparams, curVt) != nil &&
@@ -3799,7 +3818,14 @@ func xaAirOptHInlineInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ callerName: Any
                     xaAirOptHInlinePostSlotFacts(dsts, xaAirFnName(callee), fnFixM, xaAirInstFacts(ins)),
                     nil
                 )
-                let netAdded = totCni + (bpEmit + cnb)
+                let netAdded = ({
+                    let raw = totCni + (bpEmit + cnb)
+                    if (tinyLeaf != nil || constBonus != nil) {
+                        return raw >> 2
+                    } else {
+                        return raw
+                    }
+                }())
                 return xaAirOptHInlineInsts(
                     insts,
                     i + 1,
@@ -4498,9 +4524,11 @@ func xaAirOptHInlineM4bFns(_ funcs: Any?, _ dataKinds: Any?) -> Any? {
     return xaAirW13bPromoteMod(
         xaAirIpaRetSroa(
             xaAirOptHInlineLeafLoopsFns(
-                xaAirOptHInlineLocalFns(
-                    xaAirIpaSpecHof(xaAirSroaCloFns(xaAirOptHKnownCloLocal(funcs), dataKinds), dataKinds),
-                    dataKinds
+                xaAirIpaSpecFixnum(
+                    xaAirOptHInlineLocalFns(
+                        xaAirIpaSpecHof(xaAirSroaCloFns(xaAirOptHKnownCloLocal(funcs), dataKinds), dataKinds),
+                        dataKinds
+                    )
                 ),
                 dataKinds
             ),

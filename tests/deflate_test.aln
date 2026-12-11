@@ -1108,6 +1108,29 @@
                ((res/Ok o) (and (fx= (len o) 33034) (equal o (rep "A" 33034))))
                ((res/Err _) nil))))))
 
+;; Verifies Z_FILTERED zero-run shortcut preserves compression ratio on repeating zero+payload rows
+;; and exact round trips on run lengths 6, 7, 258, 259, and EOF.
+(def- t-zfilt-zrun ((tl Tally)) -> Tally
+  (let* ((z1 (bytes-byte 0))
+         (s200k (rep (cat (rep z1 30) "ABCDE") 5714))
+         (c6 (z/zlib-compress-filtered-level s200k 6))
+         (c9 (z/zlib-compress-filtered-level s200k 9))
+         (e6 (cat "X" (rep z1 6) "Y"))
+         (e7 (cat "X" (rep z1 7) "Y"))
+         (e258 (cat "X" (rep z1 258) "Y"))
+         (e259 (cat "X" (rep z1 259) "Y"))
+         (eeof (cat "X" (rep z1 260))))
+    (->> tl
+         (check "zfilt-zrun-rt6" (ok-is (z/zlib-decompress c6) s200k))
+         (check "zfilt-zrun-rt9" (ok-is (z/zlib-decompress c9) s200k))
+         (check "zfilt-zrun-sz6" (fx<= (len c6) 1050))
+         (check "zfilt-zrun-sz9" (fx<= (len c9) 650))
+         (check "zfilt-zrun-e6" (ok-is (z/zlib-decompress (z/zlib-compress-filtered-level e6 6)) e6))
+         (check "zfilt-zrun-e7" (ok-is (z/zlib-decompress (z/zlib-compress-filtered-level e7 6)) e7))
+         (check "zfilt-zrun-e258" (ok-is (z/zlib-decompress (z/zlib-compress-filtered-level e258 6)) e258))
+         (check "zfilt-zrun-e259" (ok-is (z/zlib-decompress (z/zlib-compress-filtered-level e259 6)) e259))
+         (check "zfilt-zrun-eeof" (ok-is (z/zlib-decompress (z/zlib-compress-filtered-level eeof 6)) eeof)))))
+
 ;; Pure suite entry.
 (def main () -> str
   (let ((tl (->> (make-tally nil 0)
@@ -1124,7 +1147,8 @@
               (t-limits)
               (t-w4a)
               (t-w9b)
-              (t-w4b-a))))
+              (t-w4b-a)
+              (t-zfilt-zrun))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-count tl)))
       (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))

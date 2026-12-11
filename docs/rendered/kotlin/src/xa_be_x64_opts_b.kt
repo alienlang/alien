@@ -496,7 +496,7 @@ fun xaBeX64PeepholeSvEx(irList: Any?, fr: Any?, hasJtblP: Any?, hasFpGetP: Any?,
         val p3 = xaBeX64PostLvBrClean(p2o, ref0, coldFirst, xaBeX64FrCountedP(fr))
         val p3h = xaBeX64SteadyPeep(p3, fr, hasFpGetP, callArityM, safeSlotMin, cmodOut)
         val p4 = xaBeX64DeadMvClear(p3h, fr, svM)
-        val p4x = xaBeX64XsPeep(p4, fr, hasFpGetP, safeSlotMin)
+        val p4x = xaBeX64FwdImmOvfStores(xaBeX64XsPeep(p4, fr, hasFpGetP, safeSlotMin), safeSlotMin)
         return xaBeX64DeadSlotStores(p4x, fr, safeSlotMin, hasFpGetP)
     }
 }
@@ -1281,18 +1281,19 @@ private fun xaBeX64RcsPatchHdr(xs: Any?, oldHdr: Any?, newHdr: Any?, acc: Any?):
 // explicit `mv-ret-p` keeping `rdx`/`rcx`/`r8` live at `ret` for `raw-mv` and multi-return `no-tc` functions) to remap
 // callee-saved GPRs into free caller-saved GPRs, drops their saves/restores (updating any no-heap-regs header tag),
 // and recovers a 100% frameless leaf whenever all callee-saved regs, calls, and frame accesses vanish.
-fun xaBeX64RemapCalleeSavedEx(ir: Any?, fr: Any?, cloSelfVids: Any?, hasFpGetP: Any?, callArityM: Any?, mvRetP: Any?): Any? {
+fun xaBeX64RemapCalleeSavedEx(ir0: Any?, fr: Any?, cloSelfVids: Any?, hasFpGetP: Any?, callArityM: Any?, mvRetP: Any?): Any? {
     when {
-        (ir == null ||
+        (ir0 == null ||
             xaBeX64FrFramelessP(fr) != null ||
             xaBeX64FrCountedP(fr) != null ||
             xaBeX64FrProfFid(fr) != null ||
             xaBeX64FrHasSimd(fr) != null ||
             xaBeX64FrAllocaBase(fr) < 0L ||
             hasFpGetP != null) -> {
-            return ir
+            return ir0
         }
         xaBeX64FrSavedRawOffs(fr) == null -> {
+            val ir = xaBeX64TcOvfLeafFwd(ir0)
             if (xaBeX64RcsCanStripFrameP(ir, null) != null) {
                 return xaBeX64RcsStripFrame(ir, null, null)
             } else {
@@ -1300,6 +1301,7 @@ fun xaBeX64RemapCalleeSavedEx(ir: Any?, fr: Any?, cloSelfVids: Any?, hasFpGetP: 
             }
         }
         else -> {
+            val ir = xaBeX64TcOvfLeafFwd(ir0)
             val sraw = xaBeX64FrSavedRawOffs(fr)
             val sb = xaBeX64RcsBuildSaved(sraw, null, emptyMap(), 0L)
             val csList = nth(0L, sb)
