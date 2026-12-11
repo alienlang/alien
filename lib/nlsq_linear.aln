@@ -3,10 +3,10 @@
   (export normal-gradient normal-hessian normal-max-elems cholesky-step predicted-decrease norm-inf)
   (import result :as res)
   (import autodiff_rules :as ad)
-  (import linalg :as la)
+  (import linalg_core :as lc)
 
   ;; Exposes the existing checked Cholesky kernel's capacity to the solver preflight.
-  (def normal-max-elems () -> i64 (la/mat-max-elems))
+  (def normal-max-elems () -> i64 (lc/mat-max-elems))
 
   ;; Unrolled 4-way strided dot product preserving exact left-to-right IEEE summation order.
   (def- column-dot ((a f64-vec) (b f64-vec) (ia i64) (ib i64) (sa i64) (sb i64) (m i64) (acc f64)) -> f64
@@ -48,16 +48,15 @@
     (gram j 0 0 n m (f64-vec-make (fx* n n) 0.0)))
 
   ;; Factors the damped, active-set-eliminated normal matrix directly into lower-triangular L.
-  (def- chol-factor ((a f64-vec) (active i32-vec) (mu f64) (n i64) (i i64) (j i64) (k i64)
+  (def- chol-factor ((a f64-vec) (active i32-vec) (mu f64) (n i64) (i i64) (ri i64) (j i64) (rj i64) (k i64)
                      (acc f64) (l !f64-vec)) -> (res/Option f64-vec)
     (cond
       ((fx= i n) (res/Some l))
-      ((fx> j i) (chol-factor a active mu n (fx+ i 1) 0 0 0.0 l))
+      ((fx> j i) (chol-factor a active mu n (fx+ i 1) (fx+ ri n) 0 0 0 0.0 l))
       ((fx< k j)
-       (let ((ri (fx* i n)) (rj (fx* j n)))
-         (chol-factor a active mu n i j (fx+ k 1)
-           (f64+ acc (f64* (f64-vec-ref l (fx+ ri k)) (f64-vec-ref l (fx+ rj k)))) l)))
-      (t (let* ((ri (fx* i n)) (rj (fx* j n)) (ij (fx+ ri j)) (diag (fx= i j))
+       (chol-factor a active mu n i ri j rj (fx+ k 1)
+         (f64+ acc (f64* (f64-vec-ref l (fx+ ri k)) (f64-vec-ref l (fx+ rj k)))) l))
+      (t (let* ((ij (fx+ ri j)) (diag (fx= i j))
                 (locked (or (not (fx= (i32-vec-ref active i) 0)) (not (fx= (i32-vec-ref active j) 0))))
                 (raw (f64-vec-ref a ij))
                 (entry (cond (locked (if diag 1.0 0.0))
@@ -65,42 +64,43 @@
                 (rem (f64- entry acc)))
            (if diag
              (if (and (f64= (f64- rem rem) 0.0) (f64> rem 0.0))
-               (chol-factor a active mu n (fx+ i 1) 0 0 0.0 (f64-vec-set l ij (f64sqrt rem)))
+               (chol-factor a active mu n (fx+ i 1) (fx+ ri n) 0 0 0 0.0 (f64-vec-set l ij (f64sqrt rem)))
                (res/None))
-             (chol-factor a active mu n i (fx+ j 1) 0 0.0
+             (chol-factor a active mu n i ri (fx+ j 1) (fx+ rj n) 0 0.0
                (f64-vec-set l ij (f64/ rem (f64-vec-ref l (fx+ rj j))))))))))
 
   ;; Solves L y = -g (with locked coordinates pinned to zero) in place on the affine vector.
-  (def- fwd-sub ((l f64-vec) (g f64-vec) (active i32-vec) (n i64) (i i64) (k i64) (acc f64)
+  (def- fwd-sub ((l f64-vec) (g f64-vec) (active i32-vec) (n i64) (i i64) (ri i64) (k i64) (acc f64)
                  (y !f64-vec)) -> !f64-vec
     (cond
       ((fx= i n) y)
       ((fx< k i)
-       (fwd-sub l g active n i (fx+ k 1)
-         (f64+ acc (f64* (f64-vec-ref l (fx+ (fx* i n) k)) (f64-vec-ref y k))) y))
-      (t (let* ((ri (fx* i n))
-                (rhs (if (fx= (i32-vec-ref active i) 0) (f64- 0.0 (f64-vec-ref g i)) 0.0))
+       (fwd-sub l g active n i ri (fx+ k 1)
+         (f64+ acc (f64* (f64-vec-ref l (fx+ ri k)) (f64-vec-ref y k))) y))
+      (t (let* ((rhs (if (fx= (i32-vec-ref active i) 0) (f64- 0.0 (f64-vec-ref g i)) 0.0))
                 (val (f64/ (f64- rhs acc) (f64-vec-ref l (fx+ ri i)))))
-           (fwd-sub l g active n (fx+ i 1) 0 0.0 (f64-vec-set y i val))))))
+           (fwd-sub l g active n (fx+ i 1) (fx+ ri n) 0 0.0 (f64-vec-set y i val))))))
 
   ;; Solves L^T x = y in place while checking finiteness of every solved coordinate.
-  (def- bwd-sub ((l f64-vec) (n i64) (i i64) (k i64) (acc f64) (x !f64-vec)) -> (res/Option f64-vec)
+  (def- bwd-sub ((l f64-vec) (n i64) (i i64) (ri i64) (k i64) (kn i64) (acc f64) (x !f64-vec)) -> (res/Option f64-vec)
     (cond
       ((fx< i 0) (res/Some x))
       ((fx< k n)
-       (bwd-sub l n i (fx+ k 1)
-         (f64+ acc (f64* (f64-vec-ref l (fx+ (fx* k n) i)) (f64-vec-ref x k))) x))
-      (t (let ((val (f64/ (f64- (f64-vec-ref x i) acc) (f64-vec-ref l (fx+ (fx* i n) i)))))
+       (bwd-sub l n i ri (fx+ k 1) (fx+ kn n)
+         (f64+ acc (f64* (f64-vec-ref l (fx+ kn i)) (f64-vec-ref x k))) x))
+      (t (let ((val (f64/ (f64- (f64-vec-ref x i) acc) (f64-vec-ref l (fx+ ri i)))))
            (if (f64= (f64- val val) 0.0)
-             (bwd-sub l n (fx- i 1) i 0.0 (f64-vec-set x i val))
+             (bwd-sub l n (fx- i 1) (fx- ri n) i ri 0.0 (f64-vec-set x i val))
              (res/None))))))
 
   ;; Returns None for singular pivots, overflow, or a nonfinite trial direction.
   (def cholesky-step ((a f64-vec) (g f64-vec) (active i32-vec) (mu f64)) -> (res/Option f64-vec)
     (let ((n (f64-vec-len g)))
-      (match (chol-factor a active mu n 0 0 0 0.0 (f64-vec-make (fx* n n) 0.0))
+      (match (chol-factor a active mu n 0 0 0 0 0 0.0 (f64-vec-make (fx* n n) 0.0))
         ((res/None) (res/None))
-        ((res/Some l) (bwd-sub l n (fx- n 1) n 0.0 (fwd-sub l g active n 0 0 0.0 (f64-vec-make n 0.0)))))))
+        ((res/Some l)
+         (let* ((last (fx- n 1)) (rl (fx* last n)))
+           (bwd-sub l n last rl n (fx+ rl n) 0.0 (fwd-sub l g active n 0 0 0 0.0 (f64-vec-make n 0.0))))))))
 
   ;; Fast 4-column specialized row dot for ||J*p||^2 avoiding inner call overhead.
   (def- image-norm4 ((jac f64-vec) (p0 f64) (p1 f64) (p2 f64) (p3 f64) (off i64) (end i64) (sum f64)) -> f64
