@@ -42467,6 +42467,36 @@
 (def xa-air-wproof-sl-keys (sl (m !map)) -> !map
   (if (null sl) m (xa-air-wproof-sl-keys (cdr sl) (put m (car (car sl)) t))))
 
+;; Collect twin names in `ks` absent from `sfs-m` whose entry facts in `tw` carry a `shape` fact (W3-propagated shape twins).
+(def- xa-air-wproof-tw-extra-shape (ks tw sfs-m (acc !map)) -> !map
+  (if (null ks)
+    acc
+    (let ((k (car ks)))
+      (xa-air-wproof-tw-extra-shape (cdr ks) tw sfs-m
+        (if (and (not (has sfs-m k)) (xa-air-wproof-any-shape-p (get tw k))) (put acc k t) acc)))))
+
+;; Append site lists for finalized callers in `fns` not yet in `sl-m` that witness a shape fact for a W3 non-`sfs-m` twin in `tsh`.
+(def- xa-air-wproof-sl-add-sh-loop (fns fm nm tsh sl-m acc)
+  (if (null fns)
+    acc
+    (let* ((fn (car fns))
+           (k (xa-air-fn-name fn)))
+      (if (has sl-m k)
+        (xa-air-wproof-sl-add-sh-loop (cdr fns) fm nm tsh sl-m acc)
+        (let* ((blks (xa-air-fn-blocks fn))
+               (role (xa-air-wproof-role-blks blks 0 (vec-len blks) fm tsh t 0)))
+          (xa-air-wproof-sl-add-sh-loop (cdr fns) fm nm tsh sl-m
+            (if (and (not (fx= (fxand role 4) 0)) (not (fx= (fxand role 8) 0)))
+              (cons (cons k (xa-air-wproof-fn-sites fn fm nm)) acc)
+              acc)))))))
+
+;; Extend `sl` with any non-`wcs` shape-witness callers of W3 twins that gained a `shape` entry fact without being in `sfs-m`.
+(def xa-air-wproof-sl-add-extra-shape (fns fm nm tw sfs-m sl)
+  (let ((tsh (xa-air-wproof-tw-extra-shape (map-keys tw) tw sfs-m (map))))
+    (if (fx= (map-len tsh) 0)
+      sl
+      (xa-air-wproof-sl-add-sh-loop fns fm nm tsh (xa-air-wproof-sl-keys sl (map)) sl))))
+
 ;; True when SSA name `nm` starts with `"l_"` (may collide with H2L fresh names).
 (def- xa-air-h2l-l-pfx-p (nm) -> bool
   (and (stringp nm) (fx>= (len nm) 2) (fx= (char-code-at nm 0) 108) (fx= (char-code-at nm 1) 95)))
@@ -49541,12 +49571,14 @@
                (sfs (if (and (not (null fn)) (xa-air-wproof-any-shape-p efs) (not (xa-air-wproof-has-raw-shape-p sfs0)))
                       (xa-air-wproof-shape-raw (if (null fi) (xa-air-wproof-h-info fn) fi) roots nil (vec-ref s 0) (vec-ref s 1) 0 sfs0)
                       sfs0))
-               (have0 (xa-air-wproof-facts-union sfs w3))
+               (sfs1 (if (and (null gefs) (xa-air-wproof-any-shape-p efs))
+                       (xa-air-wproof-facts-union sfs (xa-air-wproof-shape-up efs sfs nil)) sfs))
+               (have0 (xa-air-wproof-facts-union sfs1 w3))
                (have (xa-air-wproof-facts-union have0 (xa-air-wproof-shape-up efs have0 nil))))
           (xa-air-wproof-retarget-fn-opt (cdr ss) tw gefs cps subst fi fn
             (if (xa-air-wproof-facts-sub-p efs have)
               (put acc (xa-air-wproof-site-key (vec-ref s 0) (vec-ref s 1))
-                (list (xa-air-wproof-twin-name (vec-ref s 2)) (xa-air-wproof-wits efs sfs nil)))
+                (list (xa-air-wproof-twin-name (vec-ref s 2)) (xa-air-wproof-wits efs sfs1 nil)))
               acc)))))))
 
 ;; Witness entries `(I KIND FACT)` of entry facts `efs` (`w12` when a constructor or guard proved it, else `w3`).
@@ -49824,7 +49856,7 @@
                      (fns1 (xa-air-wproof-merge-final fns fin-m2 nil))
                      (wr (xa-air-wproof-w3-rounds-inc sl-w (xa-air-wproof-sl-keys sl-w (map)) fin-m2 data-kinds tw0 4 nm))
                      (tw (car wr))
-                     (sl (cdr wr))
+                     (sl (xa-air-wproof-sl-add-extra-shape fns1 fin-m2 nm tw sfs-m (cdr wr)))
                      (sm (xa-air-wproof-all-sites sl fin-m2 tw (map)))
                      (live (xa-air-wproof-live (map-keys fin-m2) sm (map))))
                 (if (fx= (map-len live) 0)
@@ -150799,12 +150831,13 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
 (def- xa-air-pwf-ptw-val-param-p (ps)
   (cond ((null ps) nil) ((equal (str (xa-air-v-param-type (car ps))) "val") t) (t (xa-air-pwf-ptw-val-param-p (cdr ps)))))
 
-;; Cheap AIR-H header screen matching `xa-air-ptw-analyze-fn` invariants (admitting 1-block AIR-H leaves before H2L).
+;; Cheap AIR-H header screen matching `xa-air-ptw-analyze-fn` and `xa-air-ptw-forbid-attr-p` invariants.
 (def- xa-air-pwf-ptw-elig-p (fn)
   (let* ((nm (xa-air-fn-name fn)) (nl (len nm)) (at (xa-air-fn-attrs fn)) (bs (xa-air-fn-blocks fn)))
     (and (vecp bs) (fx>= (vec-len bs) 1) (xa-air-v-has-attr-p at "loop-opt")
          (not (xa-air-v-has-attr-p at "entry")) (not (xa-air-v-has-attr-p at "acr-preempt"))
          (not (xa-air-v-has-attr-p at "wproof-calls")) (not (xa-air-v-has-attr-p at "ffi-export"))
+         (not (xa-air-ptw-forbid-attr-p fn))
          (not (and (fx>= nl 5) (string-eq-at nm (fx- nl 5) "__pwf")))
          (xa-air-pwf-ptw-val-param-p (xa-air-blk-params (vec-ref bs 0))))))
 
@@ -150926,7 +150959,7 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
   (if (null lfns) (reverse acc) (xa-air-pwf-ptw-tag (cdr lfns) (cons (cons 'ptw-l (car lfns)) acc))))
 
 ;; Selective module-wide PTW pre-pass for parallel M4b `-O2` builds: pre-screens AIR-H functions in O(insts), lowers
-;; only the reverse-call closure of packed-vector FBIP sites (via `pmap-vec` when >= 16 fns), runs `xa-air-ptw-mod-pass`,
+;; only the reverse-call closure of packed-vector FBIP sites (via `pmap-vec` when >= 16 fns), runs `xa-air-ptw-mod-pass-safe`,
 ;; retains multi-callee/recursive twins with `ipa-owner`, and returns `(list hfuncs nil nil)` when zero twins remain.
 (def xa-air-pwf-ptw-par-prep (hfuncs data-kinds mod-data flm0)
   (let* ((sc (xa-air-pwf-ptw-scan-all hfuncs (map) (map) nil)) (seeds (nth 2 sc)))
@@ -150941,7 +150974,7 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
                                (ts (xa-air-opt-par-mk-tasks bks (cons data-kinds nil) nil))
                                (m (xa-air-opt-par-merge-res (pmap-vec xa-air-opt-hl-par-chunk ts))))
                           (xa-air-opt-par-strip-idx (cdr m) nil))))
-                 (mid (xa-air-ptw-mod-pass pre mod-data)))
+                 (mid (xa-air-ptw-mod-pass-safe pre mod-data)))
             (if (eq mid pre) (list hfuncs nil nil)
               (let ((keep (xa-air-pwf-ptw-chained mid (xa-air-pwf-ptw-twin-set mid all-m (map)) (map))))
                 (if (fx= (map-len keep) 0) (list hfuncs nil nil)
@@ -365282,10 +365315,10 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
            (w (xa-par-pack-str-word s lo pos 0 (fxshl k 56))))
       (xa-par-pack-str s lo cacc (fx+ rev-idx 1) (cons w pk-fwd) rels-fwd))))
 
-;; Pack a chunk's mixed byte-word/relocation accumulator into a compact `i64-vec` plus an indexed relocation list for fast worker transfer.
+;; Pack a chunk's code accumulator into an `i64-vec` and indexed relocations (`!i64-vec` native, list fallback on Stage-0 VM).
 (def xa-par-pack-cacc (cacc rev-idx pk-fwd rels-fwd)
   (cond
-    ((and (fx= rev-idx 0) (null pk-fwd) (null rels-fwd))
+    ((and (fx= rev-idx 0) (null pk-fwd) (null rels-fwd) (not (eq (i64-vec-make 0 0) (i64-vec-make 0 0))))
      (let ((total (xa-par-count-cacc cacc 0)))
        (if (fx= total 0)
          (list 0 (i64-vec-make 0 0) nil)
@@ -385265,7 +385298,7 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
          (wcr (xa-air-wproof-certify-fns-opt hfuncs (xa-air-h2l-build-data-kinds mod-data (map))))
          (data-kinds (cdr wcr))
          (kd-ctx (xa-air-opt-kd-collect-seeds (car wcr) mod-data))
-         (ptw (if (null prof) (xa-air-pwf-ptw-par-prep (car wcr) data-kinds mod-data fn-lbl-map0) (list (car wcr) nil nil)))
+         (ptw (if (and (xa-cmod-o2-p cmod0) (null prof)) (xa-air-pwf-ptw-par-prep (car wcr) data-kinds mod-data fn-lbl-map0) (list (car wcr) nil nil)))
          (reg-fns (if (null (nth 2 ptw)) hfuncs (xa-append-fast hfuncs (nth 2 ptw))))
          (fn-lbl-map1 (xa-air-reg-lifted-lams-loop reg-fns fn-lbl-map0 0))
          (cmod0b (xa-air-emit-lam-clos reg-fns fn-lbl-map1 top-fn cmod0))

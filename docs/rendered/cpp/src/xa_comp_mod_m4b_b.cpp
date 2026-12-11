@@ -2087,7 +2087,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto wcr = xa_air_wproof_certify_fns_opt(hfuncs, xa_air_h2l_build_data_kinds(mod_data, AlMap{}));
   const auto data_kinds = al_tail(wcr);
   const auto kd_ctx = xa_air_opt_kd_collect_seeds(al_head(wcr), mod_data);
-  const auto ptw = al_if(al_is_null(prof), [&]() { return xa_air_pwf_ptw_par_prep(al_head(wcr), data_kinds, mod_data, fn_lbl_map0); }, [&]() { return al_list(al_head(wcr), nullptr, nullptr); });
+  const auto ptw = al_if((al_truthy(xa_cmod_o2_p(cmod0)) && al_is_null(prof)), [&]() { return xa_air_pwf_ptw_par_prep(al_head(wcr), data_kinds, mod_data, fn_lbl_map0); }, [&]() { return al_list(al_head(wcr), nullptr, nullptr); });
   const auto reg_fns = al_if(al_is_null(al_nth(int64_t{2}, ptw)), [&]() { return hfuncs; }, [&]() { return xa_append_fast(hfuncs, al_nth(int64_t{2}, ptw)); });
   const auto fn_lbl_map1 = xa_air_reg_lifted_lams_loop(reg_fns, fn_lbl_map0, int64_t{0});
   const auto cmod0b = xa_air_emit_lam_clos(reg_fns, fn_lbl_map1, top_fn, cmod0);

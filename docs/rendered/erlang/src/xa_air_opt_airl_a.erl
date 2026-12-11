@@ -3788,7 +3788,7 @@ xa_air_pwf_ptw_val_param_p(Ps) ->
         end
     end.
 
-%% Cheap AIR-H header screen matching `xa-air-ptw-analyze-fn` invariants (admitting 1-block AIR-H leaves before H2L).
+%% Cheap AIR-H header screen matching `xa-air-ptw-analyze-fn` and `xa-air-ptw-forbid-attr-p` invariants.
 % local
 xa_air_pwf_ptw_elig_p(Fn) ->
     Nm = xa_air_fn_name(Fn),
@@ -3809,9 +3809,13 @@ xa_air_pwf_ptw_elig_p(Fn) ->
                                                 true ->
                                                     case (not al_truthy(xa_air_v_has_attr_p(At, "ffi-export"))) of
                                                         true ->
-                                                            case (not ((Nl >= 5) andalso al_truthy(string_eq_at(Nm, al_wrap((Nl - 5)), "__pwf")))) of
+                                                            case (not al_truthy(xa_air_ptw_forbid_attr_p(Fn))) of
                                                                 true ->
-                                                                    xa_air_pwf_ptw_val_param_p(xa_air_blk_params(al_at(Bs, 0)));
+                                                                    case (not ((Nl >= 5) andalso al_truthy(string_eq_at(Nm, al_wrap((Nl - 5)), "__pwf")))) of
+                                                                        true ->
+                                                                            xa_air_pwf_ptw_val_param_p(xa_air_blk_params(al_at(Bs, 0)));
+                                                                        false -> nil
+                                                                    end;
                                                                 false -> nil
                                                             end;
                                                         false -> nil
@@ -4135,7 +4139,7 @@ xa_air_pwf_ptw_tag(Lfns, Acc) ->
     end.
 
 %% Selective module-wide PTW pre-pass for parallel M4b `-O2` builds: pre-screens AIR-H functions in O(insts), lowers
-%% only the reverse-call closure of packed-vector FBIP sites (via `pmap-vec` when >= 16 fns), runs `xa-air-ptw-mod-pass`,
+%% only the reverse-call closure of packed-vector FBIP sites (via `pmap-vec` when >= 16 fns), runs `xa-air-ptw-mod-pass-safe`,
 %% retains multi-callee/recursive twins with `ipa-owner`, and returns `(list hfuncs nil nil)` when zero twins remain.
 xa_air_pwf_ptw_par_prep(Hfuncs, DataKinds, ModData, Flm0) ->
     Sc = xa_air_pwf_ptw_scan_all(Hfuncs, #{}, #{}, nil),
@@ -4159,7 +4163,7 @@ xa_air_pwf_ptw_par_prep(Hfuncs, DataKinds, ModData, Flm0) ->
                             M = xa_air_opt_par_merge_res(pmap_vec('xa-air-opt-hl-par-chunk', Ts)),
                             xa_air_opt_par_strip_idx(al_cdr(M), nil)
                     end,
-                    Mid = xa_air_ptw_mod_pass(Pre, ModData),
+                    Mid = xa_air_ptw_mod_pass_safe(Pre, ModData),
                     case (Mid =:= Pre) of
                         true -> [Hfuncs, nil, nil];
                         false ->

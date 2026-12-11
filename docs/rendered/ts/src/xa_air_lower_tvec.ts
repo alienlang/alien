@@ -2064,11 +2064,16 @@ function xaAirWproofRetargetFnOpt(ss: unknown, tw: unknown, gefs: unknown, cps: 
           )
           : sfs0
       );
-      const have0 = xaAirWproofFactsUnion(sfs, w3);
+      const sfs1 = (
+        ((gefs === null) && al_truthy(xaAirWproofAnyShapeP(efs)))
+          ? xaAirWproofFactsUnion(sfs, xaAirWproofShapeUp(efs, sfs, null))
+          : sfs
+      );
+      const have0 = xaAirWproofFactsUnion(sfs1, w3);
       const have = xaAirWproofFactsUnion(have0, xaAirWproofShapeUp(efs, have0, null));
       return xaAirWproofRetargetFnOpt(tail(ss), tw, gefs, cps, subst, fi, fn, (
         al_truthy(xaAirWproofFactsSubP(efs, have))
-          ? mapPut(acc, xaAirWproofSiteKey(al_vec_ref(s, 0n), al_vec_ref(s, 1n)), [xaAirWproofTwinName(al_vec_ref(s, 2n)), xaAirWproofWits(efs, sfs, null)])
+          ? mapPut(acc, xaAirWproofSiteKey(al_vec_ref(s, 0n), al_vec_ref(s, 1n)), [xaAirWproofTwinName(al_vec_ref(s, 2n)), xaAirWproofWits(efs, sfs1, null)])
           : acc
       ));
     }
@@ -2522,7 +2527,7 @@ function xaAirWproofCertifyCore(fns: unknown, dataKinds: unknown, keepFin: unkno
         const fns1 = xaAirWproofMergeFinal(fns, finM2, null);
         const wr = xaAirWproofW3RoundsInc(slW, xaAirWproofSlKeys(slW, new Map()), finM2, dataKinds, tw0, 4n, nm);
         const tw = head(wr);
-        const sl = tail(wr);
+        const sl = xaAirWproofSlAddExtraShape(fns1, finM2, nm, tw, sfsM, tail(wr));
         const sm = xaAirWproofAllSites(sl, finM2, tw, new Map());
         const live = xaAirWproofLive(mapKeys(finM2), sm, new Map());
         if ((al_len(live) === 0n)) {

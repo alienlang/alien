@@ -1956,7 +1956,7 @@ def xa_air_pwf_ptw_val_param_p(ps):
     else:
         return xa_air_pwf_ptw_val_param_p(tail(ps))
 
-# Cheap AIR-H header screen matching `xa-air-ptw-analyze-fn` invariants (admitting 1-block AIR-H leaves before H2L).
+# Cheap AIR-H header screen matching `xa-air-ptw-analyze-fn` and `xa-air-ptw-forbid-attr-p` invariants.
 # local
 def xa_air_pwf_ptw_elig_p(fn):
     nm = xa_air_fn_name(fn)
@@ -1971,8 +1971,12 @@ def xa_air_pwf_ptw_elig_p(fn):
                         (
                             (
                                 (
-                                    xa_air_pwf_ptw_val_param_p(xa_air_blk_params(bs[0]))
-                                    if (not ((nl >= 5) and al_truthy(string_eq_at(nm, al_wrap((nl - 5)), "__pwf"))))
+                                    (
+                                        xa_air_pwf_ptw_val_param_p(xa_air_blk_params(bs[0]))
+                                        if (not ((nl >= 5) and al_truthy(string_eq_at(nm, al_wrap((nl - 5)), "__pwf"))))
+                                        else None
+                                    )
+                                    if (not al_truthy(xa_air_ptw_forbid_attr_p(fn)))
                                     else None
                                 )
                                 if (not al_truthy(xa_air_v_has_attr_p(at, "ffi-export")))
@@ -2213,7 +2217,7 @@ def xa_air_pwf_ptw_tag(lfns, acc):
         return xa_air_pwf_ptw_tag(tail(lfns), cons(cons(sym("ptw-l"), head(lfns)), acc))
 
 # Selective module-wide PTW pre-pass for parallel M4b `-O2` builds: pre-screens AIR-H functions in O(insts), lowers
-# only the reverse-call closure of packed-vector FBIP sites (via `pmap-vec` when >= 16 fns), runs `xa-air-ptw-mod-pass`,
+# only the reverse-call closure of packed-vector FBIP sites (via `pmap-vec` when >= 16 fns), runs `xa-air-ptw-mod-pass-safe`,
 # retains multi-callee/recursive twins with `ipa-owner`, and returns `(list hfuncs nil nil)` when zero twins remain.
 def xa_air_pwf_ptw_par_prep(hfuncs, data_kinds, mod_data, flm0):
     sc = xa_air_pwf_ptw_scan_all(hfuncs, {}, {}, None)
@@ -2243,7 +2247,7 @@ def xa_air_pwf_ptw_par_prep(hfuncs, data_kinds, mod_data, flm0):
                         )(xa_air_opt_par_mk_tasks(bks, cons(data_kinds, None), None))
                 )(xa_air_opt_par_lpt_buckets(nth(0, tg), xa_air_choose_nchunks(nth(1, tg), None)))
             )
-            mid = xa_air_ptw_mod_pass(pre, mod_data)
+            mid = xa_air_ptw_mod_pass_safe(pre, mod_data)
             if al_eq(mid, pre):
                 return [hfuncs, None, None]
             else:

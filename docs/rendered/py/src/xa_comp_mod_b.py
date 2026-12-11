@@ -61,9 +61,12 @@ def xa_par_pack_str(s, pos, cacc, rev_idx, pk_fwd, rels_fwd):
         w = xa_par_pack_str_word(s, lo, pos, 0, al_wrap((k << 56)))
         return xa_par_pack_str(s, lo, cacc, al_wrap((rev_idx + 1)), cons(w, pk_fwd), rels_fwd)
 
-# Pack a chunk's mixed byte-word/relocation accumulator into a compact `i64-vec` plus an indexed relocation list for fast worker transfer.
+# Pack a chunk's code accumulator into an `i64-vec` and indexed relocations (`!i64-vec` native, list fallback on Stage-0 VM).
 def xa_par_pack_cacc(cacc, rev_idx, pk_fwd, rels_fwd):
-    if (al_num_eq(rev_idx, 0) and (pk_fwd is None) and (rels_fwd is None)):
+    if (al_num_eq(rev_idx, 0) and
+        (pk_fwd is None) and
+        (rels_fwd is None) and
+        (not al_eq(([0] * 0), ([0] * 0)))):
         total = xa_par_count_cacc(cacc, 0)
         if al_num_eq(total, 0):
             return [0, ([0] * 0), None]

@@ -1361,7 +1361,7 @@ fun xaAirM4bFinishHmodPar(cmod0: Any?, topFn: Any?, prof: Any?, hfuncs: Any?, mo
     val wcr = xaAirWproofCertifyFnsOpt(hfuncs, xaAirH2lBuildDataKinds(modData, emptyMap()))
     val dataKinds = wcr.second
     val kdCtx = xaAirOptKdCollectSeeds(wcr.first, modData)
-    val ptw = if (prof == null) xaAirPwfPtwParPrep(wcr.first, dataKinds, modData, fnLblMap0) else listOf(wcr.first, null, null)
+    val ptw = if (xaCmodO2P(cmod0) != null && prof == null) xaAirPwfPtwParPrep(wcr.first, dataKinds, modData, fnLblMap0) else listOf(wcr.first, null, null)
     val regFns = if ((nth(2L, ptw)) == null) hfuncs else xaAppendFast(hfuncs, nth(2L, ptw))
     val fnLblMap1 = xaAirRegLiftedLamsLoop(regFns, fnLblMap0, 0L)
     val cmod0b = xaAirEmitLamClos(regFns, fnLblMap1, topFn, cmod0)

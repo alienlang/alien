@@ -79,9 +79,12 @@ function xaParPackStr(s, pos, cacc, revIdx, pkFwd, relsFwd) {
   }
 }
 
-/** Pack a chunk's mixed byte-word/relocation accumulator into a compact `i64-vec` plus an indexed relocation list for fast worker transfer. */
+/** Pack a chunk's code accumulator into an `i64-vec` and indexed relocations (`!i64-vec` native, list fallback on Stage-0 VM). */
 function xaParPackCacc(cacc, revIdx, pkFwd, relsFwd) {
-  if (((revIdx === 0n) && (pkFwd === null) && (relsFwd === null))) {
+  if (((revIdx === 0n) &&
+    (pkFwd === null) &&
+    (relsFwd === null) &&
+    (!(al_eq(new Array(al_idx(0n)).fill(0n), new Array(al_idx(0n)).fill(0n)))))) {
     const total = xaParCountCacc(cacc, 0n);
     if ((total === 0n)) {
       return [0n, new Array(al_idx(0n)).fill(0n), null];
