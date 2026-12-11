@@ -528,7 +528,7 @@ func xcaStepAlu(c XaiCfgMap, st any, ins any, idx int64) any {
 	if alEq(op, alSym("subs-r")) {
 		va0 := func() any { if ((n == 31) || (d == n)) { return nil }; return xcbVn(st, n) }()
 		needVn := ((!(n == 31)) && (!(d == n)) && (va0 == nil))
-		va := func() any { if alTruthy(needVn) { return xcbFresh(idx) }; return va0 }()
+		va := func() any { if alTruthy(needVn) { return alCat("n", alStr(idx)) }; return va0 }()
 		st2 := func() any { if alTruthy(needVn) { return xcbSetVn(st1, n, a, va) }; return st1 }()
 		return alValues(c, xcbSetFlagsXk(
 			st2,
@@ -577,7 +577,7 @@ func xcaStepAddi(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
 		rn := nth(2, ins)
 		va0 := func() any { if ((rn == 31) || (d == rn)) { return nil }; return xcbVn(st, rn) }()
 		needVn := alAnd(subP, func() any { return ((!(rn == 31)) && (!(d == rn)) && (va0 == nil)) })
-		va := func() any { if alTruthy(needVn) { return xcbFresh(idx) }; return va0 }()
+		va := func() any { if alTruthy(needVn) { return alCat("n", alStr(idx)) }; return va0 }()
 		st2 := func() any { if alTruthy(needVn) { return xcbSetVn(st1, rn, a, va) }; return st1 }()
 		return c, xcbSetFlagsXk(
 			st2,
@@ -619,7 +619,7 @@ func xcaStepBfm(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
 	immr := nth(3, ins)
 	imms := nth(4, ins)
 	a := xcaRz(st, nth(2, ins))
-	vn := xcbVn(st, nth(2, ins))
+	vn := func() any { if (nth(2, ins) == 31) { return nil }; return xcbVn(st, nth(2, ins)) }()
 	lslK := func() any { if ((!alTruthy(sg)) && (imms < 63) && (alWrap((imms + 1)) == immr)) { return alWrap((64 - immr)) }; return -1 }()
 	orig := func() any { if (alTruthy(sg) && (imms == 63) && (immr == 3) && (!(vn == nil))) { return alGet(alAt(st, 3), alCat("h", alStr(vn))) }; return nil }()
 	nvn := func() any { if (orig == nil) { return xcbFresh(idx) }; return orig }()
@@ -742,6 +742,8 @@ func xcaStepMul(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
 				a,
 				(xctKo(b) & func() any { if alEq(op, alSym("rorv32")) { return 31 }; return 63 }()),
 			)
+		} else if (alEq(op, alSym("asrv")) && alTruthy(xctFx(a))) {
+			return alPut(xctData([]any{a, b}), 4, true)
 		} else if (alEq(op, alSym("udiv32")) ||
 			alEq(op, alSym("rorv32")) ||
 			alTruthy(xavStrStartsWithP(alStr(op), "crc32c"))) {
