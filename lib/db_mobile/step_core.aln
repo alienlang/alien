@@ -20,7 +20,7 @@
     core-state-quarantined-p core-state-commit-vcache
     core-state-register-struct core-state-drop-struct core-state-with-r2
     core-profile-allows-struct-p core-profile-allows-seg-p core-structs-supported-p
-    core-step-msg core-step-raw core-step-raw-budget)
+    core-step-msg core-step-raw core-step-raw-budget core-fast-step-open-select)
 
   (import result :as res)
   (import db.types :as dbt)
@@ -880,6 +880,10 @@
                                                            (en/stageresult-flush-before-publish sr) tids)))
                        (ss/make-stepout st1 resp nil))))))))))))))
 
+  ;; Zero-copy single-slot OP-OPEN-SELECT fast path delegated to step_open (for core, search, and full profiles).
+  (def core-fast-step-open-select ((st CoreState) (raw str) (budget i64)) -> (? StepOut)
+    (sopen/fast-step-open-select st raw budget))
+
   ;; Decode one raw ADMQ binary request under an explicit heap budget (e.g. admq-wasm-budget on wasm32) and execute it.
   (def core-step-raw-budget ((st CoreState) (raw str) (budget i64)) -> StepOut
     (let ((fast (loc/fast-step-get st raw budget)))
@@ -888,9 +892,12 @@
         (let ((fw (fast-step-core-write st raw budget)))
           (if (not (null fw))
             fw
-            (match (pr/admq-decode raw budget)
-              ((res/Err pe) (ss/core-fail-out st (sc/status-from-proto pe) (pr/proto-err-msg pe)))
-              ((res/Ok msg) (core-step-msg st msg))))))))
+            (let ((fo (sopen/fast-step-open-select st raw budget)))
+              (if (not (null fo))
+                fo
+                (match (pr/admq-decode raw budget)
+                  ((res/Err pe) (ss/core-fail-out st (sc/status-from-proto pe) (pr/proto-err-msg pe)))
+                  ((res/Ok msg) (core-step-msg st msg))))))))))
 
   ;; Decode one raw ADMQ binary request under st's heap decode budget and execute it cleanly.
   (def core-step-raw ((st CoreState) (raw str)) -> StepOut
