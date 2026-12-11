@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 154 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 153 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -719,57 +719,20 @@ export function xafBinderModUnsafeP(v: unknown, fctx: unknown): unknown {
   }
 }
 
-/** Check that all sub-patterns in a list avoid module-unsafe binder shadowing. */
-export function xafPatBindersModOkItems(items: unknown, fctx: unknown): unknown {
-  if ((items === null)) {
-    return true;
-  } else if (al_truthy(xafPatBindersModOkP(xafItemNode(head(items)), fctx))) {
-    return xafPatBindersModOkItems(tail(items), fctx);
-  } else {
-    return null;
-  }
-}
-
-/** Verify a `match` pattern binds no symbol that collides with module-local or imported names. */
+/**
+ * Verify a `match` pattern binds no symbol (including Wave-T18 record puns and typed patterns)
+ * that collides with module-local or imported names.
+ */
 export function xafPatBindersModOkP(patNd: unknown, fctx: unknown): unknown {
   if ((fctx === null)) {
     return true;
   } else {
-    const k = al_at(patNd, 0n);
-    if (al_eq(k, sym("atom"))) {
-      if (al_truthy(xafIsSymNode(patNd))) {
-        const low = al_at(patNd, 2n);
-        if ((al_equal(low, "_") ||
-          al_equal(low, "nil") ||
-          al_equal(low, "t") ||
-          ((al_len(low) > 0n) && (al_at(low, 0n) === 58n)))) {
-          return true;
-        } else {
-          return al_bool((!(al_truthy(xafBinderModUnsafeP(low, fctx)))));
-        }
-      } else {
-        return true;
-      }
-    } else if (al_eq(k, sym("quote"))) {
-      return true;
-    } else if (al_eq(k, sym("vec"))) {
-      return xafPatBindersModOkItems(al_at(patNd, 1n), fctx);
-    } else if (al_eq(k, sym("dot"))) {
-      return (
-        al_truthy(xafPatBindersModOkItems(al_at(patNd, 1n), fctx))
-          ? xafPatBindersModOkP(xafItemNode(al_at(patNd, 2n)), fctx)
-          : null
-      );
-    } else if (al_eq(k, sym("list"))) {
-      const items = al_at(patNd, 1n);
-      if (((items === null) || al_equal(xafSymLow(xafItemNode(head(items))), "quote"))) {
-        return true;
-      } else {
-        return xafPatBindersModOkItems(tail(items), fctx);
-      }
-    } else {
-      return true;
-    }
+    return xafAllP(
+      mapKeys(xafBindPatVars(patNd, new Map())),
+      ((v) => {
+        return (al_equal(v, "t") || al_bool((!(al_truthy(xafBinderModUnsafeP(v, fctx))))));
+      })
+    );
   }
 }
 
