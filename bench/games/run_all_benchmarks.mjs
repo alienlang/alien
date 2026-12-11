@@ -100,11 +100,12 @@ async function main() {
       node_v8: nodeBench.g2a_collide_200,
       bun_jsc: bunBench.g2a_collide_200 || bunBench,
       go_wasm_gc_divider: goBench.status === 'PASS' ? goBench.g2 : goBench,
-      compiler_ceiling_note: 'Read-only single-latch g2-find-hit (&f64-vec) makes Alien Wasm32 #1 on Node V8 (1.33x vs JS, 1.83x vs Go); on Bun JSC remaining per-load f64-vec length checks leave a small gap vs JS Float64Array while staying >225x under 16.67 ms 60 Hz budget.',
+      compiler_ceiling_note: 'Single-latch g2-find-hit (&f64-vec) beats Go Wasm on both Node V8 (14.77 ms, 1.22x vs Go, 0.95x vs JS) and Bun JSC (17.74 ms); BCE removes f64-vec length checks in lc0 while src/xa_be_wasm_cfg.aln:1011 still emits inline memlim checks on l.loadx (~49-59 us/tick, >280x under 16.67 ms 60 Hz budget).',
     },
     g3_payload_footprint: {
       plasma_rift_wasm: gz9('build/games/plasma_rift.wasm'),
       hyperion_3d_wasm: gz9('build/games/hyperion_3d.wasm'),
+      aether_drift_3d_wasm: gz9('build/games/aether_drift_3d.wasm'),
       saucer_breaker_wasm: gz9('build/games/saucer_breaker.wasm'),
       nebula_drop_wasm: gz9('build/games/nebula_drop.wasm'),
       swarm_gliese_wasm: gz9('build/games/swarm_gliese.wasm'),

@@ -1,0 +1,34 @@
+;;; lib/game/cam3d_guard.aln -- Pure integer 6-DOF camera, boost-ring & 3D particle guards (G-P9).
+;;; Mechanically extracted by alien-lean into bench/verify/game/GameExtracted.lean.
+
+(module game.cam3d_guard
+  (export g9-max-bank-mrad g9-clamp-bank-mrad g9-clamp-boost-permille
+          g9-clamp-combo g9-ring-near-mm g9-ring-visible?
+          g9-clamp-ring-rad-mm g9-max-canyon-slices g9-clamp-canyon-slices
+          g9-particle-budget-ok?)
+
+  (def g9-max-bank-mrad () -> i64 620)
+  (def g9-ring-near-mm () -> i64 850)
+  (def g9-max-canyon-slices () -> i64 16)
+
+  (def g9-clamp-bank-mrad ((b i64)) -> i64
+    (if (fx< b -620) -620 (if (fx> b 620) 620 b)))
+
+  (def g9-clamp-boost-permille ((b i64)) -> i64
+    (if (fx< b 0) 0 (if (fx> b 1000) 1000 b)))
+
+  (def g9-clamp-combo ((c i64)) -> i64
+    (if (fx< c 1) 1 (if (fx> c 12) 12 c)))
+
+  (def g9-ring-visible? ((z-mm i64)) -> bool
+    (and (fx>= z-mm 850) (fx<= z-mm 60000)))
+
+  (def g9-clamp-ring-rad-mm ((r i64)) -> i64
+    (if (fx< r 750) 750 (if (fx> r 1800) 1800 r)))
+
+  (def g9-clamp-canyon-slices ((k i64)) -> i64
+    (if (fx< k 0) 0 (if (fx> k 16) 16 k)))
+
+  (def g9-particle-budget-ok? ((n i64)) -> bool
+    (and (fx>= n 0) (fx<= n 64)))
+)

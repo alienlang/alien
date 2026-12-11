@@ -103,6 +103,7 @@ export class AlienAudioRtEngine {
             node.port.postMessage({ type: 'gain', value: this.muted ? 0 : 0.42 });
             node.port.postMessage({ type: 'music', enabled: !this.muted && this.musicEnabled });
             if (this.lastMutatorGen > 0) node.port.postMessage({ type: 'mut_gen', gen: this.lastMutatorGen });
+            if (this.lastSynthPatch) node.port.postMessage({ type: 'synth_patch', patch: this.lastSynthPatch });
           }
         };
         node.connect(this.ctx.destination);
@@ -149,6 +150,22 @@ export class AlienAudioRtEngine {
       if (this.workletNode) {
         try { this.workletNode.port.postMessage({ type: 'mut_gen', gen: g }); } catch (_) {}
       }
+    }
+  }
+
+  setSynthPatch(patch) {
+    if (!patch || typeof patch !== 'object') return;
+    const num = (v, def, lo, hi) => (typeof v === 'number' && Number.isFinite(v) ? Math.max(lo, Math.min(hi, v)) : def);
+    const clean = {
+      bpm: num(patch.bpm, 132, 60, 220),
+      cutoff: num(patch.cutoff, 0.58, 0.15, 0.92),
+      resonance: num(patch.resonance, 0.55, 0.15, 0.92),
+      transpose: Math.round(num(patch.transpose, 0, -12, 12)),
+      subGain: num(patch.subGain, 0.26, 0, 0.45),
+    };
+    this.lastSynthPatch = clean;
+    if (this.workletNode) {
+      try { this.workletNode.port.postMessage({ type: 'synth_patch', patch: clean }); } catch (_) {}
     }
   }
 

@@ -9,6 +9,7 @@ import Darwin
 // Dedicated-thread native serve-loop bridge (ext/game/ios/DemoApp/ag_native_bridge.c)
 @_silgen_name("ag_bridge_init") func ag_bridge_init(_ seed: Int32, _ vw: Int32, _ vh: Int32) -> Int32
 @_silgen_name("ag_bridge_step") func ag_bridge_step(_ inPtr: UnsafePointer<UInt8>, _ inLen: Int32, _ dtUs: Int32) -> Int32
+@_silgen_name("ag_bridge_step_ovr") func ag_bridge_step_ovr(_ inPtr: UnsafePointer<UInt8>, _ inLen: Int32, _ ovrPtr: UnsafePointer<UInt8>, _ ovrLen: Int32, _ dtUs: Int32) -> Int32
 @_silgen_name("ag_bridge_render") func ag_bridge_render(_ outPtr: UnsafeMutablePointer<UInt8>, _ outCap: Int32) -> Int32
 
 struct AgVertex {
@@ -50,11 +51,14 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
   private var alphaPipe: MTLRenderPipelineState!
   private var addPipe: MTLRenderPipelineState!
   private var hudLabel: UILabel!
+  private var mutBtn: UIButton!
   private var dlBuf = [UInt8](repeating: 0, count: 131072)
   private var aginBuf = [UInt8](repeating: 0, count: 64)
+  private var agovBuf = [UInt8](repeating: 0, count: 528)
   private var alphaVerts: [AgVertex] = []
   private var addVerts: [AgVertex] = []
   private var tick: UInt32 = 0
+  private var mutGen: UInt32 = 0
   private var ptrX: Float = 195
   private var ptrY: Float = 620
   private var ptrDown: Bool = false
@@ -117,12 +121,51 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
       hudLabel.heightAnchor.constraint(equalToConstant: 30)
     ])
 
+    mutBtn = UIButton(type: .system)
+    mutBtn.translatesAutoresizingMaskIntoConstraints = false
+    mutBtn.titleLabel?.font = UIFont.monospacedSystemFont(ofSize: 11, weight: .bold)
+    mutBtn.setTitle("  LIVE AGOV: GEN 0  ", for: .normal)
+    mutBtn.setTitleColor(UIColor(red: 1.0, green: 0.45, blue: 0.90, alpha: 1.0), for: .normal)
+    mutBtn.backgroundColor = UIColor(red: 0.14, green: 0.04, blue: 0.18, alpha: 0.86)
+    mutBtn.layer.cornerRadius = 12
+    mutBtn.layer.borderWidth = 1
+    mutBtn.layer.borderColor = UIColor(red: 0.96, green: 0.36, blue: 0.85, alpha: 0.72).cgColor
+    mutBtn.addTarget(self, action: #selector(toggleMutator), for: .touchUpInside)
+    view.addSubview(mutBtn)
+    NSLayoutConstraint.activate([
+      mutBtn.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -12),
+      mutBtn.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
+      mutBtn.heightAnchor.constraint(equalToConstant: 28)
+    ])
+
     let r1 = ag_bridge_init(20261211, vw, vh)
-    hudLabel.text = "  NATIVE ARM64 · METAL · init=\(r1)  "
-    // Pre-step 45 frames so the first rendered frame is immediately action-packed with gates, monoliths & ribbons.
-    for _ in 0..<45 { stepSim() }
+    hudLabel.text = "  NATIVE ARM64 · METAL HDR · init=\(r1)  "
+    // Pre-step 65 frames and activate GEN 1 Hyper-Warp live mutator so first frame showcases HDR Bloom + Magenta Ribbons!
+    for _ in 0..<50 { stepSim() }
+    mutGen = 1
+    mutBtn.setTitle("  LIVE AGOV: GEN 1 HYPER-WARP  ", for: .normal)
+    for _ in 0..<25 { stepSim() }
     mtkView.isPaused = false
     mtkView.enableSetNeedsDisplay = false
+  }
+
+  @objc private func toggleMutator() {
+    mutGen = (mutGen == 0) ? 1 : 0
+    mutBtn.setTitle(mutGen > 0 ? "  LIVE AGOV: GEN \(mutGen) HYPER-WARP  " : "  LIVE AGOV: GEN 0 BASE  ", for: .normal)
+  }
+
+  private func writeF64(_ buf: inout [UInt8], _ off: Int, _ v: Double) {
+    let u = v.bitPattern
+    for k in 0..<8 { buf[off + k] = UInt8((u >> (k * 8)) & 0xff) }
+  }
+
+  private func buildHyperWarpAgov() {
+    for i in 0..<528 { agovBuf[i] = 0 }
+    writeU32(&agovBuf, 0, 0x564F4741) // "AGOV"
+    agovBuf[4] = 1; agovBuf[6] = 1    // v1, HAS_PARAMS
+    writeU32(&agovBuf, 8, mutGen)
+    let vals: [Double] = [30.0, 0.54, 215.0, 1.15, 3.8, 5.0, 1.1, 1.6, 2.1, 2.0, 1.2, 1.8, 4.2, 2.2, 1.35, 1.5]
+    for i in 0..<vals.count { writeF64(&agovBuf, 16 + i * 8, vals[i]) }
   }
 
   private func writeU32(_ buf: inout [UInt8], _ off: Int, _ v: UInt32) {
@@ -152,8 +195,17 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
     writeU32(&aginBuf, 28, UInt32(vw))
     writeU32(&aginBuf, 32, UInt32(vh))
     writeU32(&aginBuf, 36, 65536)
-    _ = aginBuf.withUnsafeBufferPointer { p in
-      ag_bridge_step(p.baseAddress!, 64, 16667)
+    if mutGen > 0 {
+      buildHyperWarpAgov()
+      _ = aginBuf.withUnsafeBufferPointer { ip in
+        agovBuf.withUnsafeBufferPointer { op in
+          ag_bridge_step_ovr(ip.baseAddress!, 64, op.baseAddress!, 528, 16667)
+        }
+      }
+    } else {
+      _ = aginBuf.withUnsafeBufferPointer { p in
+        ag_bridge_step(p.baseAddress!, 64, 16667)
+      }
     }
   }
 
@@ -272,10 +324,19 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
         off += 28
       } else if op == 3 {
         let cx = rdF32(off + 4), cy = rdF32(off + 8), r = max(1.0, rdF32(off + 12))
-        pushDisc(additive, cx, cy, r, 14, unpack(rdU32(off + 16)), fw, fh)
+        let col = unpack(rdU32(off + 16))
+        if additive {
+          pushDisc(true, cx, cy, r * 2.2, 14, (col.0, col.1, col.2, col.3 * 0.24), fw, fh)
+        }
+        pushDisc(additive, cx, cy, r, 14, col, fw, fh)
         off += 24
       } else if op == 4 {
-        pushLine(additive, rdF32(off + 4), rdF32(off + 8), rdF32(off + 12), rdF32(off + 16), max(1.0, rdF32(off + 20)), unpack(rdU32(off + 24)), fw, fh)
+        let x0 = rdF32(off + 4), y0 = rdF32(off + 8), x1 = rdF32(off + 12), y1 = rdF32(off + 16)
+        let lw = max(1.0, rdF32(off + 20)), col = unpack(rdU32(off + 24))
+        if additive {
+          pushLine(true, x0, y0, x1, y1, lw * 2.6, (col.0, col.1, col.2, col.3 * 0.26), fw, fh)
+        }
+        pushLine(additive, x0, y0, x1, y1, lw, col, fw, fh)
         off += 28
       } else if op == 5 {
         pushTri(additive, rdF32(off + 4), rdF32(off + 8), rdF32(off + 12), rdF32(off + 16), rdF32(off + 20), rdF32(off + 24), unpack(rdU32(off + 28)), fw, fh)
@@ -309,7 +370,7 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
       else { break }
     }
 
-    hudLabel.text = "  NATIVE ARM64 · METAL · HYPERION 3D v2 · T\(tick) · \(triCount) TRIS  "
+    hudLabel.text = "  ARM64 METAL HDR · GEN \(mutGen) · T\(tick) · \(triCount) TRIS  "
 
     guard let pass = view.currentRenderPassDescriptor,
           let drawable = view.currentDrawable,

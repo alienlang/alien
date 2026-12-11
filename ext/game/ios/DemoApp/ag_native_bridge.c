@@ -113,6 +113,17 @@ int32_t ag_bridge_step(const uint8_t *in_ptr, int32_t in_len, int32_t dt_us) {
   return call_ag(2, (uint32_t)dt_us, 0, 0, in_ptr, in_len, NULL, 0);
 }
 
+int32_t ag_bridge_step_ovr(const uint8_t *in_ptr, int32_t in_len,
+                           const uint8_t *ovr_ptr, int32_t ovr_len, int32_t dt_us) {
+  if (!ovr_ptr || ovr_len <= 0 || in_len < 64 || in_len + ovr_len > 2048) {
+    return ag_bridge_step(in_ptr, in_len, dt_us);
+  }
+  uint8_t combined[2048];
+  memcpy(combined, in_ptr, (size_t)in_len);
+  memcpy(combined + in_len, ovr_ptr, (size_t)ovr_len);
+  return call_ag(2, (uint32_t)dt_us, (uint32_t)ovr_len, 0, combined, in_len + ovr_len, NULL, 0);
+}
+
 int32_t ag_bridge_render(uint8_t *out_ptr, int32_t out_cap) {
   return call_ag(3, 0, 0, 0, NULL, 0, out_ptr, out_cap);
 }
