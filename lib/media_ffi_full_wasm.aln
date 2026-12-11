@@ -262,10 +262,14 @@
           ((res/Err e) (progn (zero-meta! meta-ptr) (set-err -1 e)))
           ((res/Ok wl) (decode-run in-ptr in-n wl out-ptr ocap meta-ptr)))))))
 
+;; Clamps encoded output byte ceiling to [1024, 64 MiB].
+(def- clamp-emout ((max-out i64)) -> i64
+  (cond ((fx< max-out 1024) 1024) ((fx> max-out 67108864) 67108864) (t max-out)))
+
 ;; Dispatches validated pixel buffer to PNG, WebP-LL, WebP-VP8, or JPEG encoder.
 (def- encode-dispatch ((buf u8-vec) (w i64) (h i64) (ch i64) (cs sym)
                        (dst-fmt i64) (quality i64) (wl WireLimits)) -> (res/Result str str)
-  (let ((max-out (wirelimits-moutb wl)))
+  (let ((emout (clamp-emout (wirelimits-moutb wl))))
     (cond
       ((fx= dst-fmt 1)
        (penc/png-encode-raw w h ch 8 cs buf (vec-make 0 (u8-vec-make 0 0)) 0 6 'adaptive))
@@ -275,33 +279,15 @@
          ((res/Ok im)
            (cond
              ((fx= dst-fmt 2)
-              (let* ((emout
-                       (cond
-                         ((fx< max-out 1024) 1024)
-                         ((fx> max-out 67108864) 67108864)
-                         (t max-out)))
-                     (clim (ic/codec-limits (wirelimits-mw wl) (wirelimits-mh wl)
-                                            (wirelimits-mpx wl) (wirelimits-mb wl)
-                                            emout (wirelimits-mfr wl) 524288))
-                     (wopts (wenc/webp-encode-opts 0 t t emout 0)))
+              (let ((clim (ic/codec-limits (wirelimits-mw wl) (wirelimits-mh wl)
+                                           (wirelimits-mpx wl) (wirelimits-mb wl)
+                                           emout (wirelimits-mfr wl) 524288))
+                    (wopts (wenc/webp-encode-opts 0 t t emout 0)))
                 (wenc/encode-with-opts im wopts clim)))
              ((fx= dst-fmt 3)
-              (let* ((emout
-                       (cond
-                         ((fx< max-out 1024) 1024)
-                         ((fx> max-out 67108864) 67108864)
-                         (t max-out)))
-                     (vopts (vp8e/vp8-enc-opts quality -1 0 emout 268435456)))
-                (vp8e/webp-encode-vp8-opts im vopts)))
+              (vp8e/webp-encode-vp8-opts im (vp8e/vp8-enc-opts quality -1 0 emout 268435456)))
              (t
-              (let* ((emout
-                       (cond
-                         ((fx< max-out 1024) 1024)
-                         ((fx> max-out 67108864) 67108864)
-                         (t max-out)))
-                     (jq (if (fx< quality 1) 1 quality))
-                     (jopts (jenc/jpeg-enc-opts jq 'auto t 0 emout)))
-                (jenc/jpeg-encode-opts im jopts))))))))))
+              (jenc/jpeg-encode-opts im (jenc/jpeg-enc-opts (if (fx< quality 1) 1 quality) 'auto t 0 emout))))))))))
 
 ;; Executes validated encode request after span, disjointness, and limits parsing.
 (def- encode-run ((pix-ptr int) (pix-len int) (w int) (h int) (pix-fmt int) (dst-fmt int)
