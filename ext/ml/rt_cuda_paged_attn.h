@@ -342,18 +342,21 @@ static void rt_pa_emit_merge(RtPaBuf *b, int bf16, int D, int GC) {
             "  mov.f32 %%M, 0fFF800000; mov.f32 %%L, 0f00000000; mov.f32 %%A, 0f00000000;\n",
             k * RT_PA_THREADS, LD, D - 1, E, GC - 1, D);
         for (int ww = 0; ww < RT_PA_NW; ++ww) {
-            rt_pa_emit(b, "  ld.shared.f32 %%mw, [%%t0+%d]; max.f32 %%M, %%M, %%mw;\n", ww * GC * 4);
+            rt_pa_emit(b, "  ld.shared.f32 %%mw, [%%t0+%d]; max.NaN.f32 %%M, %%M, %%mw;\n", ww * GC * 4);
         }
+        rt_pa_emit(b, "  setp.eq.f32 %%p5, %%M, 0fFF800000;\n");
         for (int ww = 0; ww < RT_PA_NW; ++ww) {
             rt_pa_emit(b,
                 "  ld.shared.f32 %%mw, [%%t0+%d]; ld.shared.f32 %%lw, [%%t1+%d]; ld.shared.f32 %%aw, [%%sa+%d];\n"
                 "  sub.f32 %%tf, %%mw, %%M; ex2.approx.ftz.f32 %%wg, %%tf;\n"
+                "  @%%p5 mov.f32 %%wg, 0f00000000;\n"
                 "  fma.rn.f32 %%L, %%lw, %%wg, %%L; fma.rn.f32 %%A, %%aw, %%wg, %%A;\n",
                 ww * GC * 4, ww * GC * 4, ww * GC * D * 4);
         }
         /* single valid partition: normalized output; otherwise split-KV partial (acc, m, l) */
         rt_pa_emit(b,
-            "  and.pred %%p4, %%pg, %%p3; div.rn.f32 %%tf, %%A, %%L;\n"
+            "  and.pred %%p4, %%pg, %%p3; setp.eq.f32 %%p5, %%L, 0f00000000;\n"
+            "  @%%p5 mov.f32 %%tf, 0f00000000; @!%%p5 div.rn.f32 %%tf, %%A, %%L;\n"
             "  add.u32 %%t0, %%row, %%g; mad.lo.u32 %%t1, %%t0, %d, %%d; mul.wide.u32 %%rdt, %%t1, %d; add.u64 %%rdt, %%rdout, %%rdt;\n",
             D, ES);
         if (bf16) rt_pa_emit(b, "  cvt.rn.bf16.f32 %%hs, %%tf; @%%p4 st.global.b16 [%%rdt], %%hs;\n");
@@ -1213,6 +1216,14 @@ static bool rt_pa_make_plan(int bf16, int B, int Hq, int Hkv, int D, int mbps, i
 /* ---------------------------------------------------------------------------
  * C wrappers
  * ------------------------------------------------------------------------- */
+static bool rt_pa_overlap(const RtSlot *a, int64_t na, const RtSlot *b, int64_t nb) {
+    if (!a || !b || na <= 0 || nb <= 0) return false;
+    uint64_t ab = (uint64_t)na * (uint64_t)rt_dtype_size(a->dtype);
+    uint64_t bb = (uint64_t)nb * (uint64_t)rt_dtype_size(b->dtype);
+    uint64_t a0 = (uint64_t)a->dev_ptr, b0 = (uint64_t)b->dev_ptr;
+    return (a0 <= b0) ? ((b0 - a0) < ab) : ((a0 - b0) < bb);
+}
+
 static bool rt_paged_kv_write(RtState *st, RtSlot *kn, RtSlot *vn, RtSlot *kc, RtSlot *vc, RtSlot *slots,
                               int Hkv, int D, int bs, char *errcode, char *errbuf, size_t errsz) {
     RtPagedAttnState *pa = rt_pa_ensure(st, errcode, errbuf, errsz);
@@ -1243,8 +1254,12 @@ static bool rt_paged_kv_write(RtState *st, RtSlot *kn, RtSlot *vn, RtSlot *kc, R
     int64_t nblocks = kc->numel / tile;
     int64_t cpr = (int64_t)D * (int64_t)es / 16;
     if (kn->dev_ptr == kc->dev_ptr || kn->dev_ptr == vc->dev_ptr || vn->dev_ptr == kc->dev_ptr ||
-        vn->dev_ptr == vc->dev_ptr || kc->dev_ptr == vc->dev_ptr) {
-        rt_pa_set_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "PAGED_KV_WRITE: new K/V and the K/V pools must be distinct buffers");
+        vn->dev_ptr == vc->dev_ptr || kc->dev_ptr == vc->dev_ptr ||
+        rt_pa_overlap(kc, kc->numel, kn, kn->numel) || rt_pa_overlap(kc, kc->numel, vn, vn->numel) ||
+        rt_pa_overlap(kc, kc->numel, slots, ntok) || rt_pa_overlap(vc, vc->numel, kn, kn->numel) ||
+        rt_pa_overlap(vc, vc->numel, vn, vn->numel) || rt_pa_overlap(vc, vc->numel, slots, ntok) ||
+        rt_pa_overlap(kc, kc->numel, vc, vc->numel)) {
+        rt_pa_set_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "PAGED_KV_WRITE: new K/V, slots, and K/V pools must not overlap");
         return false;
     }
     if (slots->numel < ntok || ntok * Hkv * cpr > (int64_t)INT32_MAX ||
@@ -1253,6 +1268,11 @@ static bool rt_paged_kv_write(RtState *st, RtSlot *kn, RtSlot *vn, RtSlot *kc, R
         return false;
     }
     if (ntok == 0) return true;
+    if ((((uint64_t)kn->dev_ptr | (uint64_t)vn->dev_ptr | (uint64_t)kc->dev_ptr | (uint64_t)vc->dev_ptr) & 15u) != 0 ||
+        ((uint64_t)slots->dev_ptr & 3u) != 0) {
+        rt_pa_set_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "PAGED_KV_WRITE: K/V buffers must be 16-byte aligned and slots 4-byte aligned");
+        return false;
+    }
     uint32_t u_ntok = (uint32_t)ntok, u_hkv = (uint32_t)Hkv, u_cpr = (uint32_t)cpr, u_bs = (uint32_t)bs;
     uint32_t u_nslots = (uint32_t)(nblocks * bs);
     CUdeviceptr p0 = kn->dev_ptr, p1 = vn->dev_ptr, p2 = kc->dev_ptr, p3 = vc->dev_ptr, p4 = slots->dev_ptr;
@@ -1295,16 +1315,23 @@ static bool rt_paged_attn_decode(RtState *st, RtSlot *out, RtSlot *q, RtSlot *kc
                       "PAGED_ATTN_DECODE: requires block_size=16, D in {64,128}, H_q % H_kv == 0, B/mbps > 0");
         return false;
     }
-    if (out->dev_ptr == kc->dev_ptr || out->dev_ptr == vc->dev_ptr || out->dev_ptr == bt->dev_ptr ||
-        out->dev_ptr == cl->dev_ptr) {
-        rt_pa_set_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "PAGED_ATTN_DECODE: out must not alias the KV pools / tables");
-        return false;
-    }
     int64_t qn = (int64_t)B * Hq * D;
     int64_t tile = (int64_t)Hkv * RT_PA_BLOCK * D;
     if (q->numel != qn || out->numel != qn || kc->numel % tile != 0 || kc->numel == 0 || vc->numel != kc->numel ||
         bt->numel < (int64_t)B * mbps || cl->numel < B) {
         rt_pa_set_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "PAGED_ATTN_DECODE: shape mismatch");
+        return false;
+    }
+    if (rt_pa_overlap(out, qn, q, qn) || rt_pa_overlap(out, qn, kc, kc->numel) ||
+        rt_pa_overlap(out, qn, vc, vc->numel) || rt_pa_overlap(out, qn, bt, (int64_t)B * mbps) ||
+        rt_pa_overlap(out, qn, cl, B)) {
+        rt_pa_set_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "PAGED_ATTN_DECODE: out must not overlap q or the KV pools / tables");
+        return false;
+    }
+    if ((((uint64_t)q->dev_ptr | (uint64_t)kc->dev_ptr | (uint64_t)vc->dev_ptr) & 15u) != 0 ||
+        ((uint64_t)out->dev_ptr & ((uint64_t)rt_dtype_size(out->dtype) - 1u)) != 0 ||
+        (((uint64_t)bt->dev_ptr | (uint64_t)cl->dev_ptr) & 3u) != 0) {
+        rt_pa_set_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "PAGED_ATTN_DECODE: q/k_cache/v_cache must be 16-byte aligned");
         return false;
     }
     int64_t nblocks = kc->numel / tile;
@@ -1403,25 +1430,30 @@ static bool rt_pa_rope_write(RtState *st, char **toks, int ntoks,
             return false;
         }
     }
-    for (int i = 1; i <= 3; ++i) {
-        for (int j = 0; j < 8; ++j) {
-            if (i != j && a[i]->dev_ptr == a[j]->dev_ptr) {
-                rt_pa_set_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "ROPE_PAGED_KV_WRITE: output aliases another tensor");
-                return false;
-            }
-        }
-    }
     RtDtype dt = a[0]->dtype;
     int64_t pool_row = (int64_t)hkv * d, page = pool_row * bs;
     int64_t nslots = a[2]->numel / pool_row, np = a[4]->numel / (d / 2);
+    int64_t qkv_need = (int64_t)(t - 1) * ld + (hq + 2 * hkv) * d, qo_need = (int64_t)t * hq * d;
     if ((dt != DT_F32 && dt != DT_BF16) || a[1]->dtype != dt || a[2]->dtype != dt || a[3]->dtype != dt ||
         a[4]->dtype != DT_F32 || a[5]->dtype != DT_F32 || a[6]->dtype != DT_I32 || a[7]->dtype != DT_I32 ||
-        a[0]->numel < (int64_t)(t - 1) * ld + (hq + 2 * hkv) * d || a[1]->numel < (int64_t)t * hq * d ||
+        a[0]->numel < qkv_need || a[1]->numel < qo_need ||
         a[2]->numel % page != 0 || a[3]->numel != a[2]->numel || nslots < 1 || nslots > INT_MAX ||
         np < 1 || np > INT_MAX || a[4]->numel % (d / 2) != 0 || a[5]->numel != a[4]->numel ||
         (a[6]->numel != 1 && a[6]->numel < t) || a[7]->numel < t) {
         rt_pa_set_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "ROPE_PAGED_KV_WRITE: bad dtype or tensor size");
         return false;
+    }
+    {
+        const int64_t ext[8] = {qkv_need, qo_need, a[2]->numel, a[3]->numel, a[4]->numel, a[5]->numel,
+                                a[6]->numel == 1 ? 1 : t, t};
+        for (int i = 1; i <= 3; ++i) {
+            for (int j = 0; j < 8; ++j) {
+                if (i != j && rt_pa_overlap(a[i], ext[i], a[j], ext[j])) {
+                    rt_pa_set_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "ROPE_PAGED_KV_WRITE: output overlaps another tensor");
+                    return false;
+                }
+            }
+        }
     }
     RtPagedAttnState *pa = rt_pa_ensure(st, errcode, errbuf, errsz);
     if (!pa) return false;
