@@ -1140,20 +1140,21 @@
     (cond
       ((equal op 9) (and (xa-be-x64-leaf-reg-ok-p r) (not (equal r 7)) (not (equal r 6)) (not (equal r 2))
                          (not (equal r 1)) (not (equal r 8)) (not (equal r 9))))
-      ((equal op 15) (equal (nth 1 ins) r))
+      ((or (equal op 15) (equal op 70)) (equal (nth 1 ins) r))
       ((or (equal op 2) (equal op 38)) (and (equal (nth 1 ins) r) (not (equal (nth 2 ins) r))))
       ((equal op 40) (and (equal (nth 1 ins) r) (not (equal (nth 2 ins) r)) (not (equal (nth 3 ins) r))))
       (t (xa-be-x64-leaf-pure-def-p ins r)))))
 
-;; Worklist check proving GPR `r` is dead on every path in `wl`.
+;; Worklist check proving GPR `r` is dead on every path in `wl` (fails closed at end-of-stream).
 (def- xa-ffi-cstr-reg-dead-wl (wl r tails seen)
   (if (null wl)
     t
     (let ((xs (car wl))
           (rest (cdr wl)))
       (cond
-        ((null xs) (xa-ffi-cstr-reg-dead-wl rest r tails seen))
-        ((not (pairp (car xs))) nil)
+        ((or (null xs) (not (pairp (car xs)))) nil)
+        ((and (or (equal r 0) (equal r 10) (equal r 11)) (xa-ffi-cstr-mir-bail-blk-p xs))
+         (xa-ffi-cstr-reg-dead-wl rest r tails seen))
         ((equal (car (car xs)) 21) (if (equal r 0) nil (xa-ffi-cstr-reg-dead-wl rest r tails seen)))
         ((equal (car (car xs)) 9)
          (if (or (equal r 10) (equal r 11) (equal r 0))
@@ -1389,8 +1390,8 @@
                  acc)))))))))
 
 ;; Emit one reachable non-bailout MIR block's verified/rewritten instructions onto reversed `acc`.
-;; `cfg` is `(lm cl-map allowed framed-p drop-frame only-bor hreg l-bail pfx tails)`. Returns `(acc cnt ub)` or `'fail`.
-(def- xa-ffi-cstr-emit-insts (xs cfg cnt ub dead acc)
+;; `cfg` is `(lm cl-map allowed framed-p drop-frame only-bor hreg l-bail pfx tails nxt)`. Returns `(acc cnt ub)` or `'fail`.
+(def- xa-ffi-cstr-emit-insts (xs fall cfg cnt ub dead acc)
   (if (null xs)
     (list acc cnt ub)
     (let* ((lm (nth 0 cfg)) (cl-map (nth 1 cfg)) (allowed (nth 2 cfg)) (framed-p (nth 3 cfg))
@@ -1401,7 +1402,7 @@
            (op (if (pairp ins) (car ins) nil)))
       (cond
         (dead
-         (xa-ffi-cstr-emit-insts rest cfg cnt ub t
+         (xa-ffi-cstr-emit-insts rest fall cfg cnt ub t
            (if (or (equal ins (list 51)) (equal ins (list 191))) (cons ins acc) acc)))
         ((xa-ffi-cstr-mir-bail-blk-p xs)
          (list (cons (list 7 l-bail) acc) cnt t))
@@ -1409,34 +1410,34 @@
               (pairp (cdr rest)) (equal (nth 1 rest) (list 19 5))
               (pairp (cddr rest)) (equal (nth 2 rest) (list 21)))
          (let ((mp (xa-ffi-cstr-map-callee (nth 1 ins) cl-map)))
-           (if (null mp) 'fail (xa-ffi-cstr-emit-insts (cdr (cddr rest)) cfg cnt ub t (cons (list 7 mp) acc)))))
+           (if (null mp) 'fail (xa-ffi-cstr-emit-insts (cdr (cddr rest)) fall cfg cnt ub t (cons (list 7 mp) acc)))))
         ((and framed-p (equal ins (list 1 4 5)) (pairp rest) (equal (car rest) (list 19 5)) (pairp (cdr rest)))
          (let* ((ex (nth 1 rest))
                 (eop (if (pairp ex) (car ex) nil))
                 (acc1 (if drop-fr acc (cons (list 19 5) (cons (list 1 4 5) acc)))))
            (cond
-             ((equal eop 21) (xa-ffi-cstr-emit-insts (cdr (cdr rest)) cfg cnt ub t (cons ex acc1)))
+             ((equal eop 21) (xa-ffi-cstr-emit-insts (cdr (cdr rest)) fall cfg cnt ub t (cons ex acc1)))
              ((equal eop 7)
               (let ((mp (xa-ffi-cstr-map-callee (nth 1 ex) cl-map)))
-                (if (null mp) 'fail (xa-ffi-cstr-emit-insts (cdr (cdr rest)) cfg cnt ub t (cons (list 7 mp) acc1)))))
+                (if (null mp) 'fail (xa-ffi-cstr-emit-insts (cdr (cdr rest)) fall cfg cnt ub t (cons (list 7 mp) acc1)))))
              (t 'fail))))
         ((and (not framed-p) (equal op 21))
-         (xa-ffi-cstr-emit-insts rest cfg cnt ub t (cons ins acc)))
+         (xa-ffi-cstr-emit-insts rest fall cfg cnt ub t (cons ins acc)))
         ((or (equal op 7) (equal op 8))
          (let ((tg (nth 1 ins)))
            (cond
-             ((has lm tg) (xa-ffi-cstr-emit-insts rest cfg cnt ub t (cons (list 7 (get lm tg)) acc)))
+             ((has lm tg) (xa-ffi-cstr-emit-insts rest fall cfg cnt ub t (cons (list 7 (get lm tg)) acc)))
              ((and (not framed-p) (not (null (xa-ffi-cstr-map-callee tg cl-map))))
-              (xa-ffi-cstr-emit-insts rest cfg cnt ub t (cons (list 7 (xa-ffi-cstr-map-callee tg cl-map)) acc)))
+              (xa-ffi-cstr-emit-insts rest fall cfg cnt ub t (cons (list 7 (xa-ffi-cstr-map-callee tg cl-map)) acc)))
              (t 'fail))))
         ((or (equal op 5) (equal op 6))
          (if (and (stringp (nth 1 ins)) (has lm (nth 2 ins)))
-           (xa-ffi-cstr-emit-insts rest cfg cnt ub nil (cons (list 5 (nth 1 ins) (get lm (nth 2 ins))) acc))
+           (xa-ffi-cstr-emit-insts rest fall cfg cnt ub nil (cons (list 5 (nth 1 ins) (get lm (nth 2 ins))) acc))
            'fail))
-        ((equal op 9)
+        ((and framed-p (not drop-fr) (equal op 9))
          (let ((mp (xa-ffi-cstr-map-callee (nth 1 ins) cl-map)))
            (if (null mp) 'fail
-             (xa-ffi-cstr-emit-insts rest cfg cnt t nil
+             (xa-ffi-cstr-emit-insts rest fall cfg cnt t nil
                (cons (list 5 "e" l-bail) (cons (list 10 0 15) (cons (list 9 mp) acc)))))))
         ((equal op 2)
          (let ((d (nth 1 ins)) (b (nth 2 ins)) (disp (nth 3 ins)))
@@ -1444,35 +1445,35 @@
                     (or (and framed-p (not drop-fr) (equal b 5) (fx< disp 0))
                         (and (xa-ffi-cstr-reg-ok-p b allowed)
                              (or (equal disp 6) (and (equal d b) (equal b hreg) (equal disp 14))))))
-             (xa-ffi-cstr-emit-insts rest cfg cnt ub nil (cons ins acc))
+             (xa-ffi-cstr-emit-insts rest fall cfg cnt ub nil (cons ins acc))
              'fail)))
         ((equal op 3)
          (if (and framed-p (not drop-fr) (equal (nth 1 ins) 5) (numberp (nth 2 ins)) (fx< (nth 2 ins) 0)
                   (xa-ffi-cstr-reg-ok-p (nth 3 ins) allowed))
-           (xa-ffi-cstr-emit-insts rest cfg cnt ub nil (cons ins acc))
+           (xa-ffi-cstr-emit-insts rest fall cfg cnt ub nil (cons ins acc))
            'fail))
         ((equal op 142)
          (if (and framed-p (not drop-fr) (equal (nth 1 ins) 5) (numberp (nth 2 ins)) (fx< (nth 2 ins) 0)
                   (numberp (nth 3 ins)))
-           (xa-ffi-cstr-emit-insts rest cfg cnt ub nil (cons ins acc))
+           (xa-ffi-cstr-emit-insts rest fall cfg cnt ub nil (cons ins acc))
            'fail))
         ((equal op 38)
          (let ((d (nth 1 ins)) (b (nth 2 ins)) (disp (nth 3 ins)))
            (if (and (xa-ffi-cstr-reg-ok-p d allowed) (xa-ffi-cstr-reg-ok-p b allowed)
                     (not (equal b 11)) (numberp disp) (fx>= disp 14))
-             (let ((br (xa-ffi-cstr-emit-byte-ld d b nil disp only-bor hreg pfx cnt rest tails acc)))
-               (if (eq br 'fail) 'fail (xa-ffi-cstr-emit-insts rest cfg (car br) ub nil (cdr br))))
+             (let ((br (xa-ffi-cstr-emit-byte-ld d b nil disp only-bor hreg pfx cnt (xa-append-fast rest fall) tails acc)))
+               (if (eq br 'fail) 'fail (xa-ffi-cstr-emit-insts rest fall cfg (car br) ub nil (cdr br))))
              'fail)))
         ((equal op 40)
          (let* ((d (nth 1 ins)) (b (nth 2 ins)) (ix (nth 3 ins))
                 (disp (if (pairp (cdr (cdr (cdr (cdr ins))))) (nth 4 ins) 0)))
            (if (and (xa-ffi-cstr-reg-ok-p d allowed) (xa-ffi-cstr-reg-ok-p b allowed) (xa-ffi-cstr-reg-ok-p ix allowed)
                     (not (equal b 11)) (not (equal ix 11)) (numberp disp) (fx>= disp 14))
-             (let ((br (xa-ffi-cstr-emit-byte-ld d b ix disp only-bor hreg pfx cnt rest tails acc)))
-               (if (eq br 'fail) 'fail (xa-ffi-cstr-emit-insts rest cfg (car br) ub nil (cdr br))))
+             (let ((br (xa-ffi-cstr-emit-byte-ld d b ix disp only-bor hreg pfx cnt (xa-append-fast rest fall) tails acc)))
+               (if (eq br 'fail) 'fail (xa-ffi-cstr-emit-insts rest fall cfg (car br) ub nil (cdr br))))
              'fail)))
         ((xa-ffi-cstr-alu-ok-p ins allowed)
-         (xa-ffi-cstr-emit-insts rest cfg cnt ub nil (cons ins acc)))
+         (xa-ffi-cstr-emit-insts rest fall cfg cnt ub nil (cons ins acc)))
         (t 'fail)))))
 
 ;; Emit all reachable blocks of one cloned MIR function onto reversed `acc`, replacing bailout blocks with `jmp l-bail`.
@@ -1486,11 +1487,14 @@
             (lbl (car b))
             (lm (nth 0 cfg))
             (l-bail (nth 7 cfg))
+            (tails (nth 9 cfg))
+            (nxt (nth 10 cfg))
+            (fall (if (has nxt lbl) (cons (list 0 (get nxt lbl)) (get tails (get nxt lbl))) nil))
             (acc0 (cons (list 0 (get lm lbl)) acc))
             (acc1 (if (equal lbl entry) (xa-rev-prepend pro-ir acc0) acc0)))
        (if (get bail-bm lbl)
          (xa-ffi-cstr-emit-blks (cdr blks) seen bail-bm cfg pro-ir entry cnt t (cons (list 7 l-bail) acc1))
-         (let ((r (xa-ffi-cstr-emit-insts (cdr b) cfg cnt ub nil acc1)))
+         (let ((r (xa-ffi-cstr-emit-insts (cdr b) fall cfg cnt ub nil acc1)))
            (if (eq r 'fail) 'fail
              (xa-ffi-cstr-emit-blks (cdr blks) seen bail-bm cfg pro-ir entry (nth 1 r) (nth 2 r) (nth 0 r)))))))))
 
@@ -1542,7 +1546,7 @@
                            (cdr blks0))))
              (l-bail (cat pfx "bail"))
              (tails (xa-be-x64-leaf-label-tails rest (map)))
-             (cfg (list (put lm hlbl l-cl) cl-map allowed framed-p drop-fr only-bor hreg l-bail pfx tails))
+             (cfg (list (put lm hlbl l-cl) cl-map allowed framed-p drop-fr only-bor hreg l-bail pfx tails nxt0))
              (er (if (eq seen 'fail) 'fail (xa-ffi-cstr-emit-blks blks seen bail-bm cfg pro-ir hlbl 0 nil nil))))
         (if (eq er 'fail)
           nil
