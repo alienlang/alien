@@ -1067,6 +1067,16 @@ assert.ok(jpegFixture.length > 20 && jpegFixture[0] === 0xff && jpegFixture[1] =
   assert.equal(thRaw.height, thAuto.width);
   assert.equal(thRaw.orientation, 6);
   assert.equal(thRaw.orientationApplied, false);
+
+  // Strict options validation on decodeThumbnail (matching encodeWireLimits)
+  assert.throws(
+    () => mFull.decodeThumbnail(jpegOri6, 8, 8, null),
+    (err) => err instanceof AlienMediaError && err.code === AMM_ERR_INVALID_ARG,
+  );
+  assert.throws(
+    () => mFull.decodeThumbnail(jpegOri6, 8, 8, { autoOrient: 'false' }),
+    (err) => err instanceof AlienMediaError && err.code === AMM_ERR_INVALID_ARG,
+  );
   mFull.dispose();
 
   // Raw Wasm32 contract checks: invalid span no-write, >256 MiB (-1 no-write), post-span invalid flags/dims (-1 zeroed),
