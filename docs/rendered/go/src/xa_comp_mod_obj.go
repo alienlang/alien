@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 198 fns, 0 structs | 21 effectful]
+// [Alien pure view (go) | 201 fns, 0 structs | 21 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -101,6 +104,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -3137,7 +3151,8 @@ func xaObjPrepLmodFpc(forms any, td any, libP any, pfx any, minos any, sdk any, 
 	fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
 	lr := xaObjLowerCmodPar(cmod0, topFn)
 	hmod0 := func() any { if alTruthy(xaAirErrP(lr)) { return func() any { panic(alTail(lr)) }() }; return alTail(lr) }()
-	hmod := func() any { if alTruthy(xaObjWasmNoSimdP(td)) { return xaObjNoLoopVecMod(hmod0) }; return hmod0 }()
+	hmod1 := func() any { if alTruthy(xaObjWasmNoSimdP(td)) { return xaObjNoLoopVecMod(hmod0) }; return hmod0 }()
+	hmod := func() any { if alTruthy(xaObjWasmCompactP(td)) { return xaObjAddFnAttrMod(hmod1, "wasm-compact") }; return hmod1 }()
 	modData := xaAirModData(hmod)
 	dataMap := xaAirBuildDataMapLoop(modData, map[any]any{})
 	lmod0 := xaAirOptCompileHmod(nil, hmod)
@@ -3289,6 +3304,52 @@ func xaObjWasmNoSimdP(td any) any {
 			return alAnd(xaTgtWasmP(td), func() any { return (!(alGet(wo, "no-simd") == nil)) })
 		},
 	)
+}
+
+// True when a wasm32 descriptor carries --wasm-compact in its slot-8 option map.
+func xaObjWasmCompactP(td any) any {
+	wo := nth(8, td)
+	return alAnd(
+		(!(wo == nil)),
+		func() any {
+			return alAnd(xaTgtWasmP(td), func() any { return (!(alGet(wo, "compact") == nil)) })
+		},
+	)
+}
+
+// Prepend function attribute `attr` onto every user function of `hmod` (preserving order).
+func xaObjAddFnAttrMod(hmod any, attr any) any {
+	return xaAirMkMod(
+		xaAirModName(hmod),
+		xaAirModData(hmod),
+		xaObjAddFnAttrFns(xaAirModFuncs(hmod), attr, nil),
+		xaAirModAttrs(hmod),
+	)
+}
+
+// `xa-obj-add-fn-attr-mod` over a function list, preserving order.
+func xaObjAddFnAttrFns(fns any, attr any, acc any) any {
+	if (fns == nil) {
+		return reverse(acc)
+	} else {
+		f := alHead(fns)
+		return xaObjAddFnAttrFns(
+			alTail(fns),
+			attr,
+			alCons(xaAirMkFn(
+				xaAirFnName(f),
+				xaAirFnParams(f),
+				xaAirFnRets(f),
+				xaAirFnEffects(f),
+				xaAirFnCaps(f),
+				xaAirFnBlocks(f),
+				xaAirFnValtbl(f),
+				xaAirFnValord(f),
+				xaAirFnBlkidx(f),
+				alCons(attr, xaAirFnAttrs(f)),
+			), acc),
+		)
+	}
 }
 
 // Mark every user function `no-loop-vec` (the attribute of a `'no-vec` definition), so the AIR-L loop vectorizer

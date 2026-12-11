@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 198 fns, 0 structs | 21 effectful]
+// [Alien pure view (js) | 201 fns, 0 structs | 21 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -8,16 +8,14 @@ const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only n
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a, b) { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -39,7 +37,8 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -2591,7 +2590,8 @@ function xaObjPrepLmodFpc(forms, td, libP, pfx, minos, sdk, capsStr, shk, o2, co
   const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
   const lr = xaObjLowerCmodPar(cmod0, topFn);
   const hmod0 = (al_truthy(xaAirErrP(lr)) ? (() => { throw new Error(tail(lr)); })() : tail(lr));
-  const hmod = (al_truthy(xaObjWasmNoSimdP(td)) ? xaObjNoLoopVecMod(hmod0) : hmod0);
+  const hmod1 = (al_truthy(xaObjWasmNoSimdP(td)) ? xaObjNoLoopVecMod(hmod0) : hmod0);
+  const hmod = (al_truthy(xaObjWasmCompactP(td)) ? xaObjAddFnAttrMod(hmod1, "wasm-compact") : hmod1);
   const modData = xaAirModData(hmod);
   const dataMap = xaAirBuildDataMapLoop(modData, new Map());
   const lmod0 = xaAirOptCompileHmod(null, hmod);
@@ -2733,6 +2733,50 @@ function xaObjWasmNoSimdP(td) {
       ? (al_truthy(xaTgtWasmP(td)) ? al_bool((!((wo.get("no-simd") ?? null) === null))) : null)
       : null
   );
+}
+
+/** True when a wasm32 descriptor carries --wasm-compact in its slot-8 option map. */
+function xaObjWasmCompactP(td) {
+  const wo = nth(8n, td);
+  return (
+    (!(wo === null))
+      ? (al_truthy(xaTgtWasmP(td)) ? al_bool((!((wo.get("compact") ?? null) === null))) : null)
+      : null
+  );
+}
+
+/** Prepend function attribute `attr` onto every user function of `hmod` (preserving order). */
+function xaObjAddFnAttrMod(hmod, attr) {
+  return xaAirMkMod(
+    xaAirModName(hmod),
+    xaAirModData(hmod),
+    xaObjAddFnAttrFns(xaAirModFuncs(hmod), attr, null),
+    xaAirModAttrs(hmod)
+  );
+}
+
+/** `xa-obj-add-fn-attr-mod` over a function list, preserving order. */
+function xaObjAddFnAttrFns(fns, attr, acc) {
+  if ((fns === null)) {
+    return reverse(acc);
+  } else {
+    const f = head(fns);
+    return xaObjAddFnAttrFns(tail(fns), attr, cons(
+      xaAirMkFn(
+        xaAirFnName(f),
+        xaAirFnParams(f),
+        xaAirFnRets(f),
+        xaAirFnEffects(f),
+        xaAirFnCaps(f),
+        xaAirFnBlocks(f),
+        xaAirFnValtbl(f),
+        xaAirFnValord(f),
+        xaAirFnBlkidx(f),
+        cons(attr, xaAirFnAttrs(f))
+      ),
+      acc
+    ));
+  }
 }
 
 /**

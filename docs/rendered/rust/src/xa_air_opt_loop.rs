@@ -513,6 +513,7 @@ pub fn xa_air_opt_loop_len_opnd_p(n: Val, lp: Val, fx: Val, d: i64) -> Val {
     } else if ni.is_none() {
         None
     } else if (al_truthy(&(xa_air_opt_loop_len_load_p(nop, nargs, fx))) ||
+        al_truthy(&(xa_air_opt_loop_hoisted_len_p(nth(1, n), nop, nargs, lp, fx))) ||
         (!(xa_air_opt_loop_stable_len_hp(nop, nargs, lp, fx, xa_air_opt_loop_identity_am(lp, fx))).is_none())) {
         true
     } else {

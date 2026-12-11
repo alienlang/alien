@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 237 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 238 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -8,16 +8,14 @@ const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only n
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a, b) { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -32,7 +30,8 @@ function al_idx(i) { // integer index (BigInt) -> JS Number for array/string acc
   if (typeof i !== "bigint") throw new TypeError("index must be an integer");
   return Number(i);
 }
-function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_vec_ref(v, i) { // negative i counts from the end; out of range is an error
@@ -2060,31 +2059,26 @@ function xaAirH2lInstsLoop(insts, i, n, valtbl, blocks, st) {
  * registers of unboxed f64 parameters, `fp` = `(conv seed bpm mat)` or nil) and substituting terminator operands. An
  * exit block first re-boxes the unboxed parameters it uses boxed (`mat`, see `xa-air-h2l-fp-mat-one`).
  */
-function xaAirH2lBlksLoop(blocks, b, nb, valtbl, fp, seed, st) {
+function xaAirH2lBlksLoop(blocks, b, nb, valtbl, fp, up, seed, st) {
   if ((b >= nb)) {
     return st;
   } else {
     const blk = al_vec_ref(blocks, b);
     const bname = xaAirBlkName(blk);
-    const bparams0 = xaAirBlkParams(blk);
-    const bparams = ((fp === null) ? bparams0 : xaAirH2lFpBlockParams(bparams0, nth(0n, fp), null, null));
-    const battrs = xaAirBlkAttrs(blk);
     const insts = xaAirBlkInsts(blk);
     const term = xaAirBlkTerm(blk);
-    const st0 = xaAirH2lOpenBlk(bname, bparams, battrs, xaAirH2lVsEnter(b, st));
-    const st1a = ((b === 0n) ? xaAirH2lStSetF64map(st0, seed) : st0);
-    const mats = ((fp === null) ? null : xaSbGetVal(bname, nth(3n, fp)));
-    const st1 = ((mats === null) ? st1a : xaAirH2lFpMatBlk(mats, nth(0n, fp), st1a));
-    const bvt = ((mats === null) ? valtbl : xaAirH2lFpMatVt(mats, xaAirH2lStSubst(st1), valtbl));
+    const bs = xaWordU64BlkSetup(bname, xaAirBlkParams(blk), xaAirBlkAttrs(blk), b, fp, up, seed, valtbl, st);
+    const st1 = nth(0n, bs);
+    const bvt = nth(1n, bs);
     const vs1 = xaAirH2lStVs(st1);
     const fz = ((vs1 === null) ? null : xaSbGetVal(b, al_vec_ref(vs1, 7n)));
     if ((!(fz === null))) {
-      return xaAirH2lBlksLoop(blocks, al_wrap((b + 1n)), nb, valtbl, fp, seed, xaAirH2lStSetSubst(
+      return xaAirH2lBlksLoop(blocks, al_wrap((b + 1n)), nb, valtbl, fp, up, seed, xaAirH2lStSetSubst(
         xaAirH2lEmitIsBr(fz, xaAirH2lVsLeave(b, xaAirH2lInstsLoop(insts, 0n, al_wrap((al_len(insts) - 1n)), bvt, blocks, st1))),
         xaAirH2lStSubst(st)
       ));
     } else {
-      return xaAirH2lBlksLoopTerm(blocks, b, nb, valtbl, bvt, fp, seed, insts, term, st1, st);
+      return xaAirH2lBlksLoopTerm(blocks, b, nb, valtbl, bvt, fp, up, seed, insts, term, st1, st);
     }
   }
 }
@@ -2107,7 +2101,7 @@ function xaAirH2lFpMatVt(ps, subst, valtbl) {
  * Lower block `b`'s instructions and its own terminator (the unfused path of `xa-air-h2l-blks-loop`), then continue;
  * `bvt` is the value table for this block's instructions (`valtbl` plus any re-boxed parameter).
  */
-function xaAirH2lBlksLoopTerm(blocks, b, nb, valtbl, bvt, fp, seed, insts, term, st1, st) {
+function xaAirH2lBlksLoopTerm(blocks, b, nb, valtbl, bvt, fp, up, seed, insts, term, st1, st) {
   const st2 = xaAirH2lVsLeave(b, xaAirH2lInstsLoop(insts, 0n, al_len(insts), bvt, blocks, st1));
   const nterm = (
     (term === null)
@@ -2119,14 +2113,7 @@ function xaAirH2lBlksLoopTerm(blocks, b, nb, valtbl, bvt, fp, seed, insts, term,
         xaAirTermAttrs(term)
       )
   );
-  return xaAirH2lBlksLoop(blocks, al_wrap((b + 1n)), nb, valtbl, fp, seed, xaAirH2lStSetSubst(
-    (
-      ((fp === null) || (nterm === null))
-        ? xaAirH2lCloseBlk(nterm, st2)
-        : xaAirH2lFpClose(nterm, nth(0n, fp), nth(2n, fp), st2)
-    ),
-    xaAirH2lStSubst(st)
-  ));
+  return xaAirH2lBlksLoop(blocks, al_wrap((b + 1n)), nb, valtbl, fp, up, seed, xaAirH2lStSetSubst(xaWordU64CloseBoth(nterm, fp, up, valtbl, blocks, st2), xaAirH2lStSubst(st)));
 }
 
 /** Append all deferred per-function shared cold trap blocks at the end of the lowered function. */
@@ -4555,10 +4542,16 @@ function xaAirH2lVsLeave(b, st) {
 
 /**
  * Legalize one AIR-H function into AIR-L using module data kinds: check the consumed-builder freeze sites
- * (xa-air-sbf-fn), seed kinds/substs, compute f64 box elision, lower all blocks, and rebuild indices.
+ * (xa-air-sbf-fn), peel small block-0 u64 loops when Pass B unboxes at least one param, seed kinds/substs,
+ * compute f64/u64 box elision, lower all blocks, and rebuild indices.
  */
 function xaAirH2lFnWithData(fn0, dataMap) {
-  const fn = xaAirSbfFn(xaAirWproofGate(fn0, dataMap));
+  const fnBase = xaAirSbfFn(xaAirWproofGate(fn0, dataMap));
+  const fnPeeled = xaWordU64PeelEntry(fnBase, dataMap);
+  return xaAirH2lFnCore(fnPeeled, fnBase, dataMap);
+}
+
+function xaAirH2lFnCore(fn, fnBase, dataMap) {
   const fparams = xaAirFnParams(fn);
   const blocks = xaAirFnBlocks(fn);
   const nb = al_len(blocks);
@@ -4585,13 +4578,21 @@ function xaAirH2lFnWithData(fn0, dataMap) {
   const bpm = nth(2n, fsel);
   const pbox = nth(2n, finfo);
   const elideM = xaAirH2lF64ElideSet(blocks, nb, valtbl, subst0, kmap1, conv0, bpm, finfo, nth(4n, fsel));
-  const st0a = xaAirH2lStSetElidebox(
-    xaAirH2lStSetKinds(
-      xaAirH2lMkSt(xaAirH2lReserveParams(fparams, valtbl), blkidx, subst0),
-      kmap1,
-      dataMap
+  const o2P = (
+    al_truthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "loop-opt"))
+      ? al_bool((!(al_truthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "wasm-compact")))))
+      : null
+  );
+  const st0a = xaAirH2lStSetO2(
+    xaAirH2lStSetElidebox(
+      xaAirH2lStSetKinds(
+        xaAirH2lMkSt(xaAirH2lReserveParams(fparams, valtbl), blkidx, subst0),
+        kmap1,
+        dataMap
+      ),
+      elideM
     ),
-    elideM
+    o2P
   );
   const lc = nth(3n, sr);
   const st0l = xaAirH2lStSetLocalf(st0a, ((al_len(lc) === 0n) ? lc : xaAirH2lLocalfPrune(blocks, 0n, nb, lc)));
@@ -4610,27 +4611,34 @@ function xaAirH2lFnWithData(fn0, dataMap) {
       : xaAirH2lFpNames(mapKeys(conv0), nth(1n, fsel), new Map(), new Map(), st0b)
   );
   const fp = ((fpn === null) ? null : [head(head(fpn)), tail(head(fpn)), bpm, nth(3n, fsel)]);
-  const st0 = ((fpn === null) ? st0b : tail(fpn));
-  const seed = ((al_len(pbox) === 0n) ? ((fp === null) ? new Map() : nth(1n, fp)) : ((fp === null) ? pbox : xaAirH2lMergeMaps(mapKeys(pbox), pbox, nth(1n, fp))));
-  const st1 = xaAirH2lBlksLoop(blocks, 0n, nb, valtbl, fp, seed, st0);
-  const tt = xaAirH2lStTraptype(st1);
-  const st2 = (pairp(tt) ? xaAirH2lEmitSharedTrapBlks(tt, st1) : st1);
-  const rawBlks = xaAirWproofStripRaw(reverse(xaAirH2lStFblks(st2)));
-  const bi = xaAirLBuildBlksLoop(rawBlks, 0n, null, null, null, new Map(), null, 0n, new Map());
-  return xaAirH2lContractFn(
-    xaAirMkFn(
-      xaAirFnName(fn),
-      xaAirWproofStripPs(fparams),
-      xaAirFnRets(fn),
-      xaAirFnEffects(fn),
-      xaAirFnCaps(fn),
-      xaAirListToVec(nth(0n, bi)),
-      nth(1n, bi),
-      nth(2n, bi),
-      nth(3n, bi),
-      xaDwsH2lRemapLocals(xaAirFnAttrs(fn), xaAirH2lStF64map(st2))
-    )
-  );
+  const st0f = ((fpn === null) ? st0b : tail(fpn));
+  const ur = xaWordU64Init(blocks, nb, blkidx, escan, kmap1, subst0, valtbl, dataMap, hasReg, conv0, st0f);
+  const up = head(ur);
+  const st0 = tail(ur);
+  if (((up === null) && (!(al_eq(fn, fnBase))))) {
+    return xaAirH2lFnCore(fnBase, fnBase, dataMap);
+  } else {
+    const seed = ((al_len(pbox) === 0n) ? ((fp === null) ? new Map() : nth(1n, fp)) : ((fp === null) ? pbox : xaAirH2lMergeMaps(mapKeys(pbox), pbox, nth(1n, fp))));
+    const st1 = xaAirH2lBlksLoop(blocks, 0n, nb, valtbl, fp, up, seed, st0);
+    const tt = xaAirH2lStTraptype(st1);
+    const st2 = (pairp(tt) ? xaAirH2lEmitSharedTrapBlks(tt, st1) : st1);
+    const rawBlks = xaAirWproofStripRaw(reverse(xaAirH2lStFblks(st2)));
+    const bi = xaAirLBuildBlksLoop(rawBlks, 0n, null, null, null, new Map(), null, 0n, new Map());
+    return xaAirH2lContractFn(
+      xaAirMkFn(
+        xaAirFnName(fn),
+        xaAirWproofStripPs(fparams),
+        xaAirFnRets(fn),
+        xaAirFnEffects(fn),
+        xaAirFnCaps(fn),
+        xaAirListToVec(nth(0n, bi)),
+        nth(1n, bi),
+        nth(2n, bi),
+        nth(3n, bi),
+        xaDwsH2lRemapLocals(xaAirFnAttrs(fn), xaAirH2lStF64map(st2))
+      )
+    );
+  }
 }
 
 /** Legalize a standalone AIR-H function into AIR-L with an empty module data-kind map. */

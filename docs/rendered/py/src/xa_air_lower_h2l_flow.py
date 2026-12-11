@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 237 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 238 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -15,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,9 +28,9 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+    return True if (a is b or a == b) else None
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
@@ -1756,31 +1756,36 @@ def xa_air_h2l_insts_loop(insts, i, n, valtbl, blocks, st):
 # Lower every basic block of a function from AIR-H to AIR-L, resetting `f64-unbox-map` per block (to the raw
 # registers of unboxed f64 parameters, `fp` = `(conv seed bpm mat)` or nil) and substituting terminator operands. An
 # exit block first re-boxes the unboxed parameters it uses boxed (`mat`, see `xa-air-h2l-fp-mat-one`).
-def xa_air_h2l_blks_loop(blocks, b, nb, valtbl, fp, seed, st):
+def xa_air_h2l_blks_loop(blocks, b, nb, valtbl, fp, up, seed, st):
     if (b >= nb):
         return st
     else:
         blk = al_vec_ref(blocks, b)
         bname = xa_air_blk_name(blk)
-        bparams0 = xa_air_blk_params(blk)
-        bparams = (bparams0 if (fp is None) else xa_air_h2l_fp_block_params(bparams0, nth(0, fp), None, None))
-        battrs = xa_air_blk_attrs(blk)
         insts = xa_air_blk_insts(blk)
         term = xa_air_blk_term(blk)
-        st0 = xa_air_h2l_open_blk(bname, bparams, battrs, xa_air_h2l_vs_enter(b, st))
-        st1a = (xa_air_h2l_st_set_f64map(st0, seed) if al_num_eq(b, 0) else st0)
-        mats = (None if (fp is None) else xa_sb_get_val(bname, nth(3, fp)))
-        st1 = (st1a if (mats is None) else xa_air_h2l_fp_mat_blk(mats, nth(0, fp), st1a))
-        bvt = (valtbl if (mats is None) else xa_air_h2l_fp_mat_vt(mats, xa_air_h2l_st_subst(st1), valtbl))
+        bs = xa_word_u64_blk_setup(
+            bname,
+            xa_air_blk_params(blk),
+            xa_air_blk_attrs(blk),
+            b,
+            fp,
+            up,
+            seed,
+            valtbl,
+            st
+        )
+        st1 = nth(0, bs)
+        bvt = nth(1, bs)
         vs1 = xa_air_h2l_st_vs(st1)
         fz = (None if (vs1 is None) else xa_sb_get_val(b, vs1[7]))
         if (not (fz is None)):
-            return xa_air_h2l_blks_loop(blocks, al_wrap((b + 1)), nb, valtbl, fp, seed, xa_air_h2l_st_set_subst(
+            return xa_air_h2l_blks_loop(blocks, al_wrap((b + 1)), nb, valtbl, fp, up, seed, xa_air_h2l_st_set_subst(
                 xa_air_h2l_emit_is_br(fz, xa_air_h2l_vs_leave(b, xa_air_h2l_insts_loop(insts, 0, al_wrap((al_len(insts) - 1)), bvt, blocks, st1))),
                 xa_air_h2l_st_subst(st)
             ))
         else:
-            return xa_air_h2l_blks_loop_term(blocks, b, nb, valtbl, bvt, fp, seed, insts, term, st1, st)
+            return xa_air_h2l_blks_loop_term(blocks, b, nb, valtbl, bvt, fp, up, seed, insts, term, st1, st)
 
 # Value table for one exit block's instructions: each re-boxed parameter's box (its substitute) borrows the
 # parameter's own entry (a boxed `val` with its `f64` facts), so type and fact queries on the box still answer.
@@ -1794,7 +1799,7 @@ def xa_air_h2l_fp_mat_vt(ps, subst, valtbl):
 
 # Lower block `b`'s instructions and its own terminator (the unfused path of `xa-air-h2l-blks-loop`), then continue;
 # `bvt` is the value table for this block's instructions (`valtbl` plus any re-boxed parameter).
-def xa_air_h2l_blks_loop_term(blocks, b, nb, valtbl, bvt, fp, seed, insts, term, st1, st):
+def xa_air_h2l_blks_loop_term(blocks, b, nb, valtbl, bvt, fp, up, seed, insts, term, st1, st):
     st2 = xa_air_h2l_vs_leave(b, xa_air_h2l_insts_loop(insts, 0, al_len(insts), bvt, blocks, st1))
     nterm = (
         None
@@ -1806,12 +1811,8 @@ def xa_air_h2l_blks_loop_term(blocks, b, nb, valtbl, bvt, fp, seed, insts, term,
             xa_air_term_attrs(term)
         )
     )
-    return xa_air_h2l_blks_loop(blocks, al_wrap((b + 1)), nb, valtbl, fp, seed, xa_air_h2l_st_set_subst(
-        (
-            xa_air_h2l_close_blk(nterm, st2)
-            if ((fp is None) or (nterm is None))
-            else xa_air_h2l_fp_close(nterm, nth(0, fp), nth(2, fp), st2)
-        ),
+    return xa_air_h2l_blks_loop(blocks, al_wrap((b + 1)), nb, valtbl, fp, up, seed, xa_air_h2l_st_set_subst(
+        xa_word_u64_close_both(nterm, fp, up, valtbl, blocks, st2),
         xa_air_h2l_st_subst(st)
     ))
 
@@ -3870,9 +3871,14 @@ def xa_air_h2l_vs_leave(b, st):
         return xa_air_h2l_st_set_vs(st, xa_air_h2l_vs_with(vs, 3, xa_sb_put(b, vs[2], vs[3])))
 
 # Legalize one AIR-H function into AIR-L using module data kinds: check the consumed-builder freeze sites
-# (xa-air-sbf-fn), seed kinds/substs, compute f64 box elision, lower all blocks, and rebuild indices.
+# (xa-air-sbf-fn), peel small block-0 u64 loops when Pass B unboxes at least one param, seed kinds/substs,
+# compute f64/u64 box elision, lower all blocks, and rebuild indices.
 def xa_air_h2l_fn_with_data(fn0, data_map):
-    fn = xa_air_sbf_fn(xa_air_wproof_gate(fn0, data_map))
+    fn_base = xa_air_sbf_fn(xa_air_wproof_gate(fn0, data_map))
+    fn_peeled = xa_word_u64_peel_entry(fn_base, data_map)
+    return xa_air_h2l_fn_core(fn_peeled, fn_base, data_map)
+
+def xa_air_h2l_fn_core(fn, fn_base, data_map):
     fparams = xa_air_fn_params(fn)
     blocks = xa_air_fn_blocks(fn)
     nb = al_len(blocks)
@@ -3903,13 +3909,21 @@ def xa_air_h2l_fn_with_data(fn0, data_map):
     bpm = nth(2, fsel)
     pbox = nth(2, finfo)
     elide_m = xa_air_h2l_f64_elide_set(blocks, nb, valtbl, subst0, kmap1, conv0, bpm, finfo, nth(4, fsel))
-    st0a = xa_air_h2l_st_set_elidebox(
-        xa_air_h2l_st_set_kinds(
-            xa_air_h2l_mk_st(xa_air_h2l_reserve_params(fparams, valtbl), blkidx, subst0),
-            kmap1,
-            data_map
+    o2_p = (
+        al_bool((not al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "wasm-compact"))))
+        if al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "loop-opt"))
+        else None
+    )
+    st0a = xa_air_h2l_st_set_o2(
+        xa_air_h2l_st_set_elidebox(
+            xa_air_h2l_st_set_kinds(
+                xa_air_h2l_mk_st(xa_air_h2l_reserve_params(fparams, valtbl), blkidx, subst0),
+                kmap1,
+                data_map
+            ),
+            elide_m
         ),
-        elide_m
+        o2_p
     )
     lc = nth(3, sr)
     st0l = xa_air_h2l_st_set_localf(
@@ -3931,27 +3945,33 @@ def xa_air_h2l_fn_with_data(fn0, data_map):
         else xa_air_h2l_fp_names(map_keys(conv0), nth(1, fsel), {}, {}, st0b)
     )
     fp = (None if (fpn is None) else [head(head(fpn)), tail(head(fpn)), bpm, nth(3, fsel)])
-    st0 = (st0b if (fpn is None) else tail(fpn))
-    seed = (({} if (fp is None) else nth(1, fp)) if al_num_eq(al_len(pbox), 0) else (pbox if (fp is None) else xa_air_h2l_merge_maps(map_keys(pbox), pbox, nth(1, fp))))
-    st1 = xa_air_h2l_blks_loop(blocks, 0, nb, valtbl, fp, seed, st0)
-    tt = xa_air_h2l_st_traptype(st1)
-    st2 = (xa_air_h2l_emit_shared_trap_blks(tt, st1) if pairp(tt) else st1)
-    raw_blks = xa_air_wproof_strip_raw(reverse(xa_air_h2l_st_fblks(st2)))
-    bi = xa_air_l_build_blks_loop(raw_blks, 0, None, None, None, {}, None, 0, {})
-    return xa_air_h2l_contract_fn(
-        xa_air_mk_fn(
-            xa_air_fn_name(fn),
-            xa_air_wproof_strip_ps(fparams),
-            xa_air_fn_rets(fn),
-            xa_air_fn_effects(fn),
-            xa_air_fn_caps(fn),
-            xa_air_list_to_vec(nth(0, bi)),
-            nth(1, bi),
-            nth(2, bi),
-            nth(3, bi),
-            xa_dws_h2l_remap_locals(xa_air_fn_attrs(fn), xa_air_h2l_st_f64map(st2))
+    st0f = (st0b if (fpn is None) else tail(fpn))
+    ur = xa_word_u64_init(blocks, nb, blkidx, escan, kmap1, subst0, valtbl, data_map, has_reg, conv0, st0f)
+    up = head(ur)
+    st0 = tail(ur)
+    if ((up is None) and (not al_eq(fn, fn_base))):
+        return xa_air_h2l_fn_core(fn_base, fn_base, data_map)
+    else:
+        seed = (({} if (fp is None) else nth(1, fp)) if al_num_eq(al_len(pbox), 0) else (pbox if (fp is None) else xa_air_h2l_merge_maps(map_keys(pbox), pbox, nth(1, fp))))
+        st1 = xa_air_h2l_blks_loop(blocks, 0, nb, valtbl, fp, up, seed, st0)
+        tt = xa_air_h2l_st_traptype(st1)
+        st2 = (xa_air_h2l_emit_shared_trap_blks(tt, st1) if pairp(tt) else st1)
+        raw_blks = xa_air_wproof_strip_raw(reverse(xa_air_h2l_st_fblks(st2)))
+        bi = xa_air_l_build_blks_loop(raw_blks, 0, None, None, None, {}, None, 0, {})
+        return xa_air_h2l_contract_fn(
+            xa_air_mk_fn(
+                xa_air_fn_name(fn),
+                xa_air_wproof_strip_ps(fparams),
+                xa_air_fn_rets(fn),
+                xa_air_fn_effects(fn),
+                xa_air_fn_caps(fn),
+                xa_air_list_to_vec(nth(0, bi)),
+                nth(1, bi),
+                nth(2, bi),
+                nth(3, bi),
+                xa_dws_h2l_remap_locals(xa_air_fn_attrs(fn), xa_air_h2l_st_f64map(st2))
+            )
         )
-    )
 
 # Legalize a standalone AIR-H function into AIR-L with an empty module data-kind map.
 def xa_air_h2l_fn(fn):

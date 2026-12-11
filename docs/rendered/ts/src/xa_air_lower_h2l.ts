@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 169 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 175 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -10,16 +10,14 @@ const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // o
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -34,7 +32,8 @@ function al_idx(i: any): number { // integer index (BigInt) -> JS Number for arr
   if (typeof i !== "bigint") throw new TypeError("index must be an integer");
   return Number(i);
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -63,10 +62,10 @@ function al_mod(a: any, b: any): any { // integer floored modulo: result has the
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 /**
- * State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 12-slot cold
+ * State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 15-slot cold
  * Hot slots:
  *  0: next-vid       1: cur-binsts-rev  2: fblks-rev       3: next-bid
- *  4: blk-hdr (nil or (vec bname bparams battrs))           5: cold (12 slots)
+ *  4: blk-hdr (nil or (vec bname bparams battrs))           5: cold (15 slots)
  * Cold slots:
  *  0: used-vals      1: used-blks       2: subst           3: cur-src
  *  4: kind-map       5: data-kind-map   6: f64-unbox-map   7: elide-box-set
@@ -74,6 +73,9 @@ const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 
  *  9: vector shape facts (nil or 9-slot vec, see xa-air-h2l-vs-*)
  * 10: block-local `h.f64.unbox` results (used only in their defining block; renamed instead of copied)
  * 11: structurally tag-0 fixnum values (xa-air-h2l-note-fxw)
+ * 12: u64-unbox-map (boxed `val` -> raw unboxed `i64` SSA vreg)
+ * 13: elide-u64-set (u64-producing destinations whose `val` boxing is elided)
+ * 14: o2-p (non-nil for `-O2` non-compact functions enabling heavy inline HAMT lowerings)
  */
 export function xaAirH2lMkSt(usedVals: unknown, usedBlks: unknown, subst: unknown): unknown {
   return [
@@ -94,7 +96,10 @@ export function xaAirH2lMkSt(usedVals: unknown, usedBlks: unknown, subst: unknow
       null,
       null,
       null,
-      new Map()
+      new Map(),
+      new Map(),
+      new Map(),
+      null
     ]
   ];
 }
@@ -267,8 +272,48 @@ export function xaAirH2lStSetKinds(st: unknown, kindMap: unknown, dataMap: unkno
     al_vec_ref(c, 8n),
     al_vec_ref(c, 9n),
     al_vec_ref(c, 10n),
-    al_vec_ref(c, 11n)
+    al_vec_ref(c, 11n),
+    al_vec_ref(c, 12n),
+    al_vec_ref(c, 13n),
+    al_vec_ref(c, 14n)
   ]);
+}
+
+/** Read the function-wide boxed-to-unboxed `u64` raw `i64` tracking map. */
+export function xaAirH2lStU64map(st: unknown): unknown {
+  return al_vec_ref(al_vec_ref(st, 5n), 12n);
+}
+
+/** Replace the boxed-to-unboxed `u64` raw `i64` tracking map. */
+export function xaAirH2lStSetU64map(st: unknown, u64map: unknown): unknown {
+  const c = al_vec_ref(st, 5n);
+  if (al_eq(al_vec_ref(c, 12n), u64map)) {
+    return st;
+  } else {
+    return xaAirH2lStWithCold(st, vecSet(c, 12n, u64map));
+  }
+}
+
+/** Read the precomputed set of u64 destinations whose `val` boxing can be elided. */
+export function xaAirH2lStElideu64(st: unknown): unknown {
+  return al_vec_ref(al_vec_ref(st, 5n), 13n);
+}
+
+/** Install the precomputed set of u64 destinations whose `val` boxing can be elided. */
+export function xaAirH2lStSetElideu64(st: unknown, m: unknown): unknown {
+  const c = al_vec_ref(st, 5n);
+  return xaAirH2lStWithCold(st, vecSet(c, 13n, m));
+}
+
+/** Read whether heavy `-O2` inline H->L lowerings (e.g. fixnum/short-string HAMT map-get) are enabled. */
+export function xaAirH2lStO2P(st: unknown): unknown {
+  return al_vec_ref(al_vec_ref(st, 5n), 14n);
+}
+
+/** Enable or disable heavy `-O2` inline H->L lowerings for the current function. */
+export function xaAirH2lStSetO2(st: unknown, o2P: unknown): unknown {
+  const c = al_vec_ref(st, 5n);
+  return xaAirH2lStWithCold(st, vecSet(c, 14n, o2P));
 }
 
 /** Replace the function-wide boxed-to-unboxed `f64` tracking map (entries valid wherever `def-blk[dst]` dominates under SSA). */
@@ -1105,6 +1150,16 @@ export function xaAirH2lBuildDataKinds(data: unknown, acc: unknown): unknown {
             return xaSbPut(("$s:" + nth(0n, d)), nth(2n, d), acc1);
           } else if ((al_equal(k, "f64") && al_truthy(plP) && f64p(nth(2n, d)))) {
             return xaSbPut(("$f:" + nth(0n, d)), nth(2n, d), acc1);
+          } else if ((al_equal(k, "bigint") && al_truthy(plP) && numberp(nth(2n, d)) && (f64p(nth(2n, d)) === null))) {
+            const nv = nth(2n, d);
+            const u64 = al_mod(nv, 18446744073709551616n);
+            const i64v = ((u64 >= 9223372036854775808n) ? (u64 - 18446744073709551616n) : u64);
+            const acc2 = xaSbPut(("$i:" + nth(0n, d)), i64v, acc1);
+            if (((nv >= 0n) && (nv < 18446744073709551616n))) {
+              return xaSbPut(("$u:" + nth(0n, d)), true, acc2);
+            } else {
+              return acc2;
+            }
           } else {
             return acc1;
           }
@@ -1202,9 +1257,16 @@ export function xaAirH2lKindMayBeP(known: unknown, target: unknown): unknown {
     } else if (al_equal(tk, "list")) {
       return (al_equal(kk, "pair") || al_equal(kk, "nil"));
     } else if (al_equal(tk, "number")) {
-      return (al_equal(kk, "fix") || (al_equal(kk, "bigint") || al_equal(kk, "f64")));
-    } else if ((al_equal(tk, "fix") || al_equal(tk, "bigint") || al_equal(tk, "f64"))) {
+      return (
+        al_equal(kk, "fix") ||
+        (al_equal(kk, "bigint") || (al_equal(kk, "int") || al_equal(kk, "f64")))
+      );
+    } else if ((al_equal(tk, "fix") || al_equal(tk, "bigint"))) {
+      return (al_equal(kk, "number") || al_equal(kk, "int"));
+    } else if (al_equal(tk, "f64")) {
       return al_equal(kk, "number");
+    } else if (al_equal(tk, "int")) {
+      return (al_equal(kk, "fix") || (al_equal(kk, "bigint") || al_equal(kk, "number")));
     } else {
       return null;
     }

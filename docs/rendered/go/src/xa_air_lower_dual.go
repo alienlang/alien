@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 207 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 210 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4499,6 +4499,87 @@ func xaAirVsumTryHdrs(hdrs any, fn any, hm any, predsM any, rn any, rpo any, ido
 			return r
 		} else {
 			return xaAirVsumTryHdrs(alTail(hdrs), fn, hm, predsM, rn, rpo, idom, blocks, blkidx, valtbl)
+		}
+	}
+}
+
+// True when `vname` is passed on `lp`'s preheader edge into a header param whose facts prove packed-vector (`off=3`)
+// or string (`off=6`).
+// local
+func xaAirOptLoopPreKindP(vname any, off int64, hps any, pas any, valtbl any) any {
+	if ((hps == nil) || (pas == nil)) {
+		return nil
+	} else if (alEqual(alHead(pas), []any{alSym("var"), vname}) &&
+		alTruthy(func() any {
+			f := xaAirOptLicmFactsOf(nth(0, alHead(hps)), valtbl)
+			if (off == 3) {
+				return xaAirOptLicmPvecKindP(f)
+			} else {
+				return xaAirOptLoopKindP(f, "string")
+			}
+		}())) {
+		return true
+	} else {
+		return xaAirOptLoopPreKindP(vname, off, alTail(hps), alTail(pas), valtbl)
+	}
+}
+
+// True when a strict dominator of block `db` proves any packed-vector subtag (56/88/136/184/248) on `vname`.
+// local
+func xaAirLicmDomPvecP(vname any, db int64, blocks any, blkidx any, predsM any, idom any, valtbl any) any {
+	return alOr(
+		xaAirLicmDomGuardP(vname, -1, 248, db, blocks, blkidx, predsM, idom, valtbl, 32),
+		func() any {
+			return alOr(
+				xaAirLicmDomGuardP(vname, -1, 136, db, blocks, blkidx, predsM, idom, valtbl, 32),
+				func() any {
+					return alOr(
+						xaAirLicmDomGuardP(vname, -1, 56, db, blocks, blkidx, predsM, idom, valtbl, 32),
+						func() any {
+							return alOr(
+								xaAirLicmDomGuardP(vname, -1, 184, db, blocks, blkidx, predsM, idom, valtbl, 32),
+								func() any {
+									return xaAirLicmDomGuardP(vname, -1, 88, db, blocks, blkidx, predsM, idom, valtbl, 32)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// True when `(l.load (type i64) V (i off))` defining `vn` reads a packed-vector (`off=3`) or string (`off=6`) length
+// hoisted out of `lp` onto a preheader value whose kind is proved by a dominating guard or `lp`'s header param facts.
+func xaAirOptLoopHoistedLenP(vn any, op any, args any, lp any, fx_2 any) any {
+	if (!(alEqual(op, "l.load") &&
+		(xaListLen(args) == 3) &&
+		pairp(nth(0, args)) &&
+		alEq(alHead(nth(0, args)), alSym("imm-type")) &&
+		alEqual(alStr(nth(1, nth(0, args))), "i64") &&
+		alTruthy(xaAirOptLicmVarP(nth(1, args))))) {
+		return nil
+	} else {
+		off := xaAirOptLoopImm(nth(2, args))
+		vname := nth(1, nth(1, args))
+		db := xaAirOptLoopDblk(vn, fx_2)
+		if (!(numberp(db) && (alEqual(off, 3) || alEqual(off, 6)))) {
+			return nil
+		} else {
+			blocks := alVecRef(fx_2, 0)
+			blkidx := alVecRef(fx_2, 1)
+			valtbl := alVecRef(fx_2, 2)
+			predsM := alVecRef(fx_2, 3)
+			idom := alVecRef(fx_2, 5)
+			hps := xaAirBlkParams(alVecRef(blocks, alVecRef(lp, 0)))
+			pas := alVecRef(lp, 7)
+			return alOr(
+				alAnd(pairp(pas), func() any { return xaAirOptLoopPreKindP(vname, off, hps, pas, valtbl) }),
+				func() any {
+					return func() any { if alEqual(off, 3) { return xaAirLicmDomPvecP(vname, db, blocks, blkidx, predsM, idom, valtbl) }; return xaAirLicmDomGuardP(vname, 2, -1, db, blocks, blkidx, predsM, idom, valtbl, 32) }()
+				},
+			)
 		}
 	}
 }
