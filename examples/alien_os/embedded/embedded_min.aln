@@ -71,112 +71,66 @@
       ((not (fx= p3 -1)) 23)
       (t 0))))
 
+;; Zero-allocation monomorphic string equality avoiding polymorphic `rt_b_equal` dispatch.
+(def- str-eq ((a str) (b str)) -> bool
+  (and (fx= (len a) (len b)) (string-eq-at a 0 b)))
+
+;; Invoke Root 13 (os-acc-entry-visible-core) once against a static CapRecord without repeating field reads.
+(def- vis-ok ((c acc/CapRecord) (dom i64) (obj-id i64) (cls i64) (sinks i64)) -> bool
+  (acc/os-acc-entry-visible-core
+    1 0 1 (acc/caprecord-boot-id c) 1
+    (acc/caprecord-owner-dom c) dom (acc/caprecord-owner-gen c) 1
+    (acc/caprecord-obj-epoch c) 1 (acc/caprecord-slot-epoch c) 1
+    (acc/caprecord-space-id c) 1 (acc/caprecord-obj-id c) obj-id
+    (acc/caprecord-grantor-dom c) (acc/caprecord-policy-epoch c) 1
+    (acc/caprecord-op-mask c) (acc/OP-READ) (acc/caprecord-type-mask c)
+    (acc/caprecord-sink-mask c) (acc/caprecord-flags c) (acc/caprecord-max-cls c)
+    cls 0 3 (acc/TYPE-PHOTO) sinks 1 100 (acc/caprecord-lease-exp c)))
+
 ;; Exercise Root 13 (os-acc-entry-visible-core) using static CapRecords.
 (def- check-entry-visible ((rc acc/CapRecord) (sc acc/CapRecord) (uc acc/CapRecord)) -> i64
-  (let* ((v-own (acc/os-acc-entry-visible-core
-                  1 0 1 (acc/caprecord-boot-id rc) 1
-                  (acc/caprecord-owner-dom rc) 3 (acc/caprecord-owner-gen rc) 1
-                  (acc/caprecord-obj-epoch rc) 1 (acc/caprecord-slot-epoch rc) 1
-                  (acc/caprecord-space-id rc) 1 (acc/caprecord-obj-id rc) 42
-                  (acc/caprecord-grantor-dom rc) (acc/caprecord-policy-epoch rc) 1
-                  (acc/caprecord-op-mask rc) (acc/OP-READ) (acc/caprecord-type-mask rc)
-                  (acc/caprecord-sink-mask rc) (acc/caprecord-flags rc) (acc/caprecord-max-cls rc)
-                  (acc/CLS-SPACE-PRIVATE) 0 3 (acc/TYPE-PHOTO) 15 1 100 (acc/caprecord-lease-exp rc)))
-         (v-scoped (acc/os-acc-entry-visible-core
-                     1 0 1 (acc/caprecord-boot-id sc) 1
-                     (acc/caprecord-owner-dom sc) 5 (acc/caprecord-owner-gen sc) 1
-                     (acc/caprecord-obj-epoch sc) 1 (acc/caprecord-slot-epoch sc) 1
-                     (acc/caprecord-space-id sc) 1 (acc/caprecord-obj-id sc) 42
-                     (acc/caprecord-grantor-dom sc) (acc/caprecord-policy-epoch sc) 1
-                     (acc/caprecord-op-mask sc) (acc/OP-READ) (acc/caprecord-type-mask sc)
-                     (acc/caprecord-sink-mask sc) (acc/caprecord-flags sc) (acc/caprecord-max-cls sc)
-                     (acc/CLS-SPACE-PRIVATE) 0 3 (acc/TYPE-PHOTO) 3 1 100 (acc/caprecord-lease-exp sc)))
-         (v-wrong-obj (acc/os-acc-entry-visible-core
-                        1 0 1 (acc/caprecord-boot-id sc) 1
-                        (acc/caprecord-owner-dom sc) 5 (acc/caprecord-owner-gen sc) 1
-                        (acc/caprecord-obj-epoch sc) 1 (acc/caprecord-slot-epoch sc) 1
-                        (acc/caprecord-space-id sc) 1 (acc/caprecord-obj-id sc) 43
-                        (acc/caprecord-grantor-dom sc) (acc/caprecord-policy-epoch sc) 1
-                        (acc/caprecord-op-mask sc) (acc/OP-READ) (acc/caprecord-type-mask sc)
-                        (acc/caprecord-sink-mask sc) (acc/caprecord-flags sc) (acc/caprecord-max-cls sc)
-                        (acc/CLS-SPACE-PRIVATE) 0 3 (acc/TYPE-PHOTO) 3 1 100 (acc/caprecord-lease-exp sc)))
-         (v-ui-only (acc/os-acc-entry-visible-core
-                      1 0 1 (acc/caprecord-boot-id uc) 1
-                      (acc/caprecord-owner-dom uc) 5 (acc/caprecord-owner-gen uc) 1
-                      (acc/caprecord-obj-epoch uc) 1 (acc/caprecord-slot-epoch uc) 1
-                      (acc/caprecord-space-id uc) 1 (acc/caprecord-obj-id uc) 42
-                      (acc/caprecord-grantor-dom uc) (acc/caprecord-policy-epoch uc) 1
-                      (acc/caprecord-op-mask uc) (acc/OP-READ) (acc/caprecord-type-mask uc)
-                      (acc/caprecord-sink-mask uc) (acc/caprecord-flags uc) (acc/caprecord-max-cls uc)
-                      (acc/CLS-SHARED) 0 3 (acc/TYPE-PHOTO) 2 1 100 (acc/caprecord-lease-exp uc))))
-    (cond
-      ((not v-own) 30)
-      ((not v-scoped) 31)
-      (v-wrong-obj 32)
-      (v-ui-only 33)
-      (t 0))))
+  (cond
+    ((not (vis-ok rc 3 42 (acc/CLS-SPACE-PRIVATE) 15)) 30)
+    ((not (vis-ok sc 5 42 (acc/CLS-SPACE-PRIVATE) 3)) 31)
+    ((vis-ok sc 5 43 (acc/CLS-SPACE-PRIVATE) 3) 32)
+    ((vis-ok uc 5 42 (acc/CLS-SHARED) 2) 33)
+    (t 0)))
+
+;; Invoke Root 14 (os-acc-fs-allowed-core) once against a static CapRecord without repeating field reads.
+(def- fs-ok ((c acc/CapRecord) (dom i64) (obj-id i64) (cls i64) (sealed i64)
+             (sinks i64) (dom-hwm i64) (ty i64) (op i64) (now i64)) -> bool
+  (acc/os-acc-fs-allowed-core
+    1 0 1 (acc/caprecord-boot-id c) 1
+    (acc/caprecord-owner-dom c) dom (acc/caprecord-owner-gen c) 1
+    (acc/caprecord-obj-epoch c) 1 (acc/caprecord-slot-epoch c) 1
+    (acc/caprecord-space-id c) 1 (acc/caprecord-obj-id c) obj-id
+    (acc/caprecord-grantor-dom c) (acc/caprecord-policy-epoch c) 1
+    (acc/caprecord-op-mask c) (acc/caprecord-type-mask c) (acc/caprecord-sink-mask c)
+    (acc/caprecord-flags c) (acc/caprecord-max-cls c)
+    cls sealed cls 0 sinks sinks 0 0 0 dom-hwm 0 63
+    3 ty 1 op now (acc/caprecord-lease-exp c)))
 
 ;; Exercise Root 14 (os-acc-fs-allowed-core) over CREATE, WRITE, sealed immutability, write-down, and expiry.
 (def- check-fs-allowed ((rc acc/CapRecord) (sc acc/CapRecord)) -> i64
-  (let* ((c-ok (acc/os-acc-fs-allowed-core
-                 1 0 1 (acc/caprecord-boot-id rc) 1
-                 (acc/caprecord-owner-dom rc) 3 (acc/caprecord-owner-gen rc) 1
-                 (acc/caprecord-obj-epoch rc) 1 (acc/caprecord-slot-epoch rc) 1
-                 (acc/caprecord-space-id rc) 1 (acc/caprecord-obj-id rc) 10
-                 (acc/caprecord-grantor-dom rc) (acc/caprecord-policy-epoch rc) 1
-                 (acc/caprecord-op-mask rc) (acc/caprecord-type-mask rc) (acc/caprecord-sink-mask rc)
-                 (acc/caprecord-flags rc) (acc/caprecord-max-cls rc)
-                 (acc/CLS-SHARED) 0 (acc/CLS-SHARED) 0 15 15 0 0 0 0 0 63
-                 3 (acc/TYPE-TEXT) 1 (acc/OP-CREATE) 100 (acc/caprecord-lease-exp rc)))
-         ;; A4: writing to a sealed object (sealed=1) MUST be denied.
-         (w-sealed (acc/os-acc-fs-allowed-core
-                     1 0 1 (acc/caprecord-boot-id rc) 1
-                     (acc/caprecord-owner-dom rc) 3 (acc/caprecord-owner-gen rc) 1
-                     (acc/caprecord-obj-epoch rc) 1 (acc/caprecord-slot-epoch rc) 1
-                     (acc/caprecord-space-id rc) 1 (acc/caprecord-obj-id rc) 10
-                     (acc/caprecord-grantor-dom rc) (acc/caprecord-policy-epoch rc) 1
-                     (acc/caprecord-op-mask rc) (acc/caprecord-type-mask rc) (acc/caprecord-sink-mask rc)
-                     (acc/caprecord-flags rc) (acc/caprecord-max-cls rc)
-                     (acc/CLS-PUBLIC) 1 (acc/CLS-PUBLIC) 0 15 15 0 0 0 0 0 63
-                     3 (acc/TYPE-TEXT) 1 (acc/OP-WRITE) 100 (acc/caprecord-lease-exp rc)))
-         ;; A3: write-down (dom_hwm=2, new_cls=1) MUST be denied.
-         (w-down (acc/os-acc-fs-allowed-core
-                   1 0 1 (acc/caprecord-boot-id rc) 1
-                   (acc/caprecord-owner-dom rc) 3 (acc/caprecord-owner-gen rc) 1
-                   (acc/caprecord-obj-epoch rc) 1 (acc/caprecord-slot-epoch rc) 1
-                   (acc/caprecord-space-id rc) 1 (acc/caprecord-obj-id rc) 10
-                   (acc/caprecord-grantor-dom rc) (acc/caprecord-policy-epoch rc) 1
-                   (acc/caprecord-op-mask rc) (acc/caprecord-type-mask rc) (acc/caprecord-sink-mask rc)
-                   (acc/caprecord-flags rc) (acc/caprecord-max-cls rc)
-                   (acc/CLS-SHARED) 0 (acc/CLS-SHARED) 0 15 15 0 0 0 2 0 63
-                   3 (acc/TYPE-TEXT) 1 (acc/OP-WRITE) 100 (acc/caprecord-lease-exp rc)))
-         ;; Expired lease (now_ms=6000 > lease_exp=5000) MUST be denied.
-         (r-exp (acc/os-acc-fs-allowed-core
-                  1 0 1 (acc/caprecord-boot-id sc) 1
-                  (acc/caprecord-owner-dom sc) 5 (acc/caprecord-owner-gen sc) 1
-                  (acc/caprecord-obj-epoch sc) 1 (acc/caprecord-slot-epoch sc) 1
-                  (acc/caprecord-space-id sc) 1 (acc/caprecord-obj-id sc) 42
-                  (acc/caprecord-grantor-dom sc) (acc/caprecord-policy-epoch sc) 1
-                  (acc/caprecord-op-mask sc) (acc/caprecord-type-mask sc) (acc/caprecord-sink-mask sc)
-                  (acc/caprecord-flags sc) (acc/caprecord-max-cls sc)
-                  (acc/CLS-SPACE-PRIVATE) 0 (acc/CLS-SPACE-PRIVATE) 0 3 3 0 0 0 0 0 63
-                  3 (acc/TYPE-PHOTO) 1 (acc/OP-READ) 6000 (acc/caprecord-lease-exp sc))))
-    (cond
-      ((not c-ok) 40)
-      (w-sealed 41)
-      (w-down 42)
-      (r-exp 43)
-      (t 0))))
+  (cond
+    ((not (fs-ok rc 3 10 (acc/CLS-SHARED) 0 15 0 (acc/TYPE-TEXT) (acc/OP-CREATE) 100)) 40)
+    ;; A4: writing to a sealed object (sealed=1) MUST be denied.
+    ((fs-ok rc 3 10 (acc/CLS-PUBLIC) 1 15 0 (acc/TYPE-TEXT) (acc/OP-WRITE) 100) 41)
+    ;; A3: write-down (dom_hwm=2, new_cls=1) MUST be denied.
+    ((fs-ok rc 3 10 (acc/CLS-SHARED) 0 15 2 (acc/TYPE-TEXT) (acc/OP-WRITE) 100) 42)
+    ;; Expired lease (now_ms=6000 > lease_exp=5000) MUST be denied.
+    ((fs-ok sc 5 42 (acc/CLS-SPACE-PRIVATE) 0 3 0 (acc/TYPE-PHOTO) (acc/OP-READ) 6000) 43)
+    (t 0)))
 
 ;; Minimal pure T0 OsDriver trap handler supporting `clock_ns` and `yield` over an i64 tick counter.
 (def- min-driver-trap ((kst any) (p sys/Principal) (op str) (args (vec any))) -> (vec any)
   (cond
     ((not (fx= (sys/principal-boot-id p) 1))
      (sys/os-fail kst "ERR_PRINCIPAL" "boot_id mismatch"))
-    ((equal op "clock_ns")
+    ((str-eq op "clock_ns")
      (sys/os-ok kst (fx* kst 1000)))
-    ((equal op "yield")
-     (let ((ticks (if (fx> (len args) 0) (at args 0) 0)))
+    ((str-eq op "yield")
+     (let ((ticks (if (fx> (vec-len args) 0) (vec-ref args 0) 0)))
        (if (and (fixnump ticks) (fx>= ticks 0))
          (let ((next-st (fx+ kst ticks)))
            (sys/os-ok next-st next-st))
@@ -192,15 +146,15 @@
   (let* ((drv (sys/make-osdriver "t0-min" 1 min-driver-trap min-driver-drain))
          (p (sys/make-principal 1 "sensor" 1))
          (r1 (sys/os-trap drv 10 p "yield" (vec 5)))
-         (r2 (sys/os-trap drv (at r1 0) p "clock_ns" (vec)))
-         (r3 (sys/os-trap drv (at r2 0) p "unknown_op" (vec)))
-         (dr (sys/os-drain drv (at r3 0))))
+         (r2 (sys/os-trap drv (vec-ref r1 0) p "clock_ns" (vec)))
+         (r3 (sys/os-trap drv (vec-ref r2 0) p "unknown_op" (vec)))
+         (dr (sys/os-drain drv (vec-ref r3 0))))
     (cond
-      ((or (null (at r1 1)) (not (fx= (at r1 0) 15)) (not (fx= (at r1 2) 15))) 50)
-      ((or (null (at r2 1)) (not (fx= (at r2 0) 15)) (not (fx= (at r2 2) 15000))) 51)
-      ((or (not (null (at r3 1))) (not (fx= (at r3 0) 15))
-           (not (equal (sys/os-err-code (at r3 2)) "ERR_NOSYS"))) 52)
-      ((or (not (fx= (at dr 0) 15)) (not (fx= (len (at dr 1)) 0))) 53)
+      ((or (null (vec-ref r1 1)) (not (fx= (vec-ref r1 0) 15)) (not (fx= (vec-ref r1 2) 15))) 50)
+      ((or (null (vec-ref r2 1)) (not (fx= (vec-ref r2 0) 15)) (not (fx= (vec-ref r2 2) 15000))) 51)
+      ((or (not (null (vec-ref r3 1))) (not (fx= (vec-ref r3 0) 15))
+           (not (str-eq (sys/os-err-code (vec-ref r3 2)) "ERR_NOSYS"))) 52)
+      ((or (not (fx= (vec-ref dr 0) 15)) (not (fx= (vec-len (vec-ref dr 1)) 0))) 53)
       (t 0))))
 
 ;; Pure --caps none entry point; returns 0 iff all T0 embedded-min checks pass.
