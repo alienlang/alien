@@ -20,7 +20,10 @@
     emit-splat emit-splat-w emit-extract emit-insert emit-hadd
     stmts-eval-depth const-zero-p const-finite-nz-p expr-non-nan-p expr-in-i32-range-p
     nn-update-var icmp-to-cc
-    stmts-collect-twos stmts-collect-nn step-outs-non-nan zero-guard-f32-p expr-has-div-p)
+    stmts-collect-twos stmts-collect-nn step-outs-non-nan zero-guard-f32-p expr-has-div-p
+    emit-mov-f32 emit-mov-f64 emit-v4-const-w emit-v4-const emit-pin-vconsts-for emit-bcast-ymm-regs
+    pow2-sh iexpr-g0-safe-p emit-iadd32 expr-ty simple-leaf-p ivar-reg
+    ix-nonneg-p peel-ix-rec emit-clamp-gpr)
 
   (import audio_rt.ir :as ir)
   (import audio_rt.f32_exact :as fe)
@@ -48,29 +51,19 @@
   (def- f-pp ((ty ir/Ty)) -> i64
     (match ty ((ir/TF32) 2) ((ir/TF64) 3) ((ir/TF32x4) 0) (_ 1)))
 
-  ;; Emit exact `safe32` (`FFlush(XGuard(x, +0.0))`) on `TF32` (off-critical-path integer-ALU check, zero `.rodata`
-  ;; loads, 0c FP critical-path latency on normal audio) or `TF32x4` (4-insn SIMD `vpand`/`vpsubd`/`vpcmpgtd`/`vpand[n]`).
+  ;; Emit exact `safe32` (`FFlush(XGuard(x, +0.0))`) on `TF32` or `TF32x4` via branchless 4-insn XMM
+  ;; (`vpand`/`vpsubd`/`vpcmpgtd`/`vpand[n]`, zero branches and zero XMM->GPR domain crossings).
   (def emit-safe-f32 ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64) (pin-p bool)) -> enc/X64Buf
-    (if (equal ty (ir/TF32))
-      (let* ((g0 (SCR-G0))
-             (b0 (if (fx= dst ra) b (enc/x-vmov-rr b dst ra)))
-             (lo-p (enc/buf-new-lbl b0)) (l-ok (car lo-p)) (b1 (cdr lo-p))
-             (b2 (enc/x-vmovd-rx b1 g0 ra))
-             (b3 (enc/x-alu-ri b2 4 0 g0 2139095040))                 ;; and eax, 0x7F800000
-             (b4 (enc/x-alu-ri b3 0 0 g0 -226492416))                 ;; add eax, 0xF2800000 (-0x0D800000)
-             (b5 (enc/x-jcc (enc/x-alu-ri b4 7 0 g0 1912602624) (enc/CC-B) l-ok)) ;; cmp eax, 0x72000000; jb ok
-             (b6 (enc/x-vfp-rr b5 0 87 dst dst dst)))                 ;; vxorps dst, dst, dst
-        (enc/buf-def-lbl b6 l-ok))
-      (let ((t0 (SCR-V0)))
-        (if pin-p
-          (let* ((b1 (enc/x-vint-rr b 1 219 t0 ra (PIN-ABS32)))       ;; vpand t0, ra, xmm14
-                 (b2 (enc/x-vint-rip b1 1 250 t0 t0 "Lx64_sub_bias")) ;; vpsubd t0, t0, [rip+0x8D800000]
-                 (b3 (enc/x-vint-rr b2 1 102 t0 (PIN-SPAN32) t0)))    ;; vpcmpgtd t0, xmm15, t0
-            (enc/x-vint-rr b3 1 219 dst ra t0))                       ;; vpand dst, ra, t0
-          (let* ((b1 (enc/x-vint-rip b 1 219 t0 ra "Lx64_abs_f32"))   ;; vpand t0, ra, [rip+0x7FFFFFFF]
-                 (b2 (enc/x-vint-rip b1 1 250 t0 t0 "Lx64_sub_bias")) ;; vpsubd t0, t0, [rip+0x8D800000]
-                 (b3 (enc/x-vint-rip b2 1 102 t0 t0 "Lx64_span_m1_f32"))) ;; vpcmpgtd t0, t0, [rip+0xF1FFFFFF]
-            (enc/x-vint-rr b3 1 223 dst t0 ra)))))) ;; vpandn dst, t0, ra
+    (let ((t0 (SCR-V0)))
+      (if pin-p
+        (let* ((b1 (enc/x-vint-rr b 1 219 t0 ra (PIN-ABS32)))       ;; vpand t0, ra, xmm14
+               (b2 (enc/x-vint-rip b1 1 250 t0 t0 "Lx64_sub_bias")) ;; vpsubd t0, t0, [rip+0x8D800000]
+               (b3 (enc/x-vint-rr b2 1 102 t0 (PIN-SPAN32) t0)))    ;; vpcmpgtd t0, xmm15, t0
+          (enc/x-vint-rr b3 1 219 dst ra t0))                       ;; vpand dst, ra, t0
+        (let* ((b1 (enc/x-vint-rip b 1 219 t0 ra "Lx64_abs_f32"))   ;; vpand t0, ra, [rip+0x7FFFFFFF]
+               (b2 (enc/x-vint-rip b1 1 250 t0 t0 "Lx64_sub_bias")) ;; vpsubd t0, t0, [rip+0x8D800000]
+               (b3 (enc/x-vint-rip b2 1 102 t0 t0 "Lx64_span_m1_f32"))) ;; vpcmpgtd t0, t0, [rip+0xF1FFFFFF]
+          (enc/x-vint-rr b3 1 223 dst t0 ra))))) ;; vpandn dst, t0, ra
 
   ;; Emit exact `safe32` with optional 256-bit YMM (`wide-p=t` on `TF32x4`).
   (def emit-safe-f32-w ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64) (pin-p bool) (wide-p bool)) -> enc/X64Buf
@@ -257,24 +250,14 @@
         (enc/x-vblendv256-rr b3 nil dst ra rb t0))
       (emit-guard b ty dst ra rb)))
 
-  ;; Emit fast `XGuard ty a +0.0`: off-critical-path integer-ALU check for scalar `TF32` (zero `.rodata` loads,
-  ;; 0c FP critical-path latency on finite audio) or 3-insn SIMD `vpand`/`vpcmpeq`/`vpandn` for vectors/`TF64`.
+  ;; Emit fast branchless `XGuard ty a +0.0`: 3-insn XMM `vpand`/`vpcmpeq`/`vpandn` for `TF32`/`TF32x4`/`TF64`/`TF64x2`.
   (def emit-guard-zero ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64)) -> enc/X64Buf
-    (if (equal ty (ir/TF32))
-      (let* ((g0 (SCR-G0))
-             (b0 (if (fx= dst ra) b (enc/x-vmov-rr b dst ra)))
-             (lo-p (enc/buf-new-lbl b0)) (l-ok (car lo-p)) (b1 (cdr lo-p))
-             (b2 (enc/x-vmovd-rx b1 g0 ra))
-             (b3 (enc/x-alu-ri b2 4 0 g0 2139095040))                 ;; and eax, 0x7F800000
-             (b4 (enc/x-jcc (enc/x-alu-ri b3 7 0 g0 2139095040) (enc/CC-NE) l-ok)) ;; cmp eax, 0x7F800000; jne ok
-             (b5 (enc/x-vfp-rr b4 0 87 dst dst dst)))                 ;; vxorps dst, dst, dst
-        (enc/buf-def-lbl b5 l-ok))
-      (let* ((t0 (SCR-V0))
-             (is32 (equal ty (ir/TF32x4)))
-             (sym (if is32 "Lx64_exp_f32" "Lx64_exp_f64"))
-             (b1 (enc/x-vint-rip b 1 219 t0 ra sym))
-             (b2 (if is32 (enc/x-vint-rip b1 1 118 t0 t0 sym) (enc/x-vint-rip b1 2 41 t0 t0 sym))))
-        (enc/x-vint-rr b2 1 223 dst t0 ra))))
+    (let* ((t0 (SCR-V0))
+           (is32 (or (equal ty (ir/TF32)) (equal ty (ir/TF32x4))))
+           (sym (if is32 "Lx64_exp_f32" "Lx64_exp_f64"))
+           (b1 (enc/x-vint-rip b 1 219 t0 ra sym))
+           (b2 (if is32 (enc/x-vint-rip b1 1 118 t0 t0 sym) (enc/x-vint-rip b1 2 41 t0 t0 sym))))
+      (enc/x-vint-rr b2 1 223 dst t0 ra)))
 
   ;; Emit fast `XGuard ty a +0.0` with optional 256-bit YMM (`wide-p=t` on `TF32x4`).
   (def emit-guard-zero-w ((b enc/X64Buf) (ty ir/Ty) (dst i64) (ra i64) (wide-p bool)) -> enc/X64Buf
@@ -1031,4 +1014,158 @@
       ((ir/XFma _ a b c) (or (expr-has-div-p a) (expr-has-div-p b) (expr-has-div-p c)))
       ((ir/XGuard _ a r) (or (expr-has-div-p a) (expr-has-div-p r)))
       ((ir/XSelect _ _ a b) (or (expr-has-div-p a) (expr-has-div-p b)))
-      (_ nil))))
+      (_ nil)))
+
+  ;; Emit load of 32-bit float constant `bits` into `xmm` (zero-latency `vxorps` for `+0.0f`, 1-insn RIP load otherwise).
+  (def emit-mov-f32 ((b enc/X64Buf) (xmm i64) (bits i64)) -> enc/X64Buf
+    (let ((u (fxand bits 4294967295)))
+      (if (fx= u 0)
+        (enc/x-vfp-rr b 0 87 xmm xmm xmm)
+        (enc/x-vmov-rip b 4 xmm (enc/f32-const-sym u)))))
+
+  ;; Emit load of 64-bit float constant `v` into `xmm` (`vxorpd` for `+0.0`, 1-insn RIP load otherwise).
+  (def emit-mov-f64 ((b enc/X64Buf) (xmm i64) (v f64)) -> enc/X64Buf
+    (let* ((pr (enc/u64-halves (fe/f64-bits-u v)))
+           (lo (car pr)) (hi (cdr pr)))
+      (if (and (fx= lo 0) (fx= hi 0))
+        (enc/x-vfp-rr b 1 87 xmm xmm xmm)
+        (enc/x-vmov-rip b 8 xmm (enc/f64-const-sym v)))))
+
+  ;; Emit load of `TF32x4` splat constant `bits` into `xmm`/`ymm` (`wide-p=t` emits 256-bit `ymm`).
+  (def emit-v4-const-w ((b enc/X64Buf) (xmm i64) (bits i64) (wide-p bool)) -> enc/X64Buf
+    (let ((u (fxand bits 4294967295)))
+      (cond
+        ((and wide-p (fx= u 0)) (enc/x-vfp256-rr b 0 87 xmm xmm xmm))
+        (wide-p (enc/x-vmov256-rip b 17 xmm (enc/f32-const-sym u)))
+        ((fx= u 0) (enc/x-vfp-rr b 0 87 xmm xmm xmm))
+        (t (enc/x-vmov-rip b 17 xmm (enc/f32-const-sym u))))))
+
+  ;; Emit load of 128-bit `TF32x4` splat constant `bits` into `xmm`.
+  (def emit-v4-const ((b enc/X64Buf) (xmm i64) (bits i64)) -> enc/X64Buf
+    (emit-v4-const-w b xmm bits nil))
+
+  ;; Allocate free XMM registers from `lp` within `vcap` for each bit pattern in `bs` and emit loads.
+  (def- pin-vconsts-list ((b enc/X64Buf) (lp ra/LocPool) (vcap i64) (bs (list i64)) (vc (map i64 i64)))
+      -> (pair enc/X64Buf (pair ra/LocPool (map i64 i64)))
+    (if (null bs) (cons b (cons lp vc))
+      (let* ((u (car bs))
+             (ap (ra/lp-alloc-cap lp (ir/TF32x4) vcap))
+             (sl (car ap)) (lp1 (cdr ap)))
+        (if (ra/LocSlot-is-reg sl)
+          (let ((r (ra/LocSlot-idx sl)))
+            (pin-vconsts-list (emit-v4-const b r u) lp1 vcap (cdr bs) (map-put vc u r)))
+          (cons b (cons lp vc))))))
+
+  ;; Pin up to `spare = free_vregs - peak_v` hottest `TF32x4` splat constants of `ss` into free XMM regs.
+  (def emit-pin-vconsts-for ((b enc/X64Buf) (lp ra/LocPool) (vc (map i64 i64)) (ss (list ir/Stmt))
+                             (min-score i64)) -> (pair enc/X64Buf (pair ra/LocPool (map i64 i64)))
+    (let* ((pk (car (ra/stmts-peak-regs ss)))
+           (spare (fx- (ra/lp-free-vregs lp) pk))
+           (cap (if (fx> spare 4) 4 spare)))
+      (if (fx<= cap 0) (cons b (cons lp vc))
+        (pin-vconsts-list b lp 10 (ra/collect-v4-consts ss vc cap min-score) vc))))
+
+  ;; Broadcast 128-bit splat XMM regs `rs` into upper 128-bit YMM lanes (`vinsertf128 ymm_r, ymm_r, xmm_r, 1`).
+  (def emit-bcast-ymm-regs ((b enc/X64Buf) (rs (list i64))) -> enc/X64Buf
+    (if (null rs) b
+      (let ((r (car rs)))
+        (emit-bcast-ymm-regs (enc/x-vinsertf128-rr b r r r 1) (cdr rs)))))
+
+  ;; Return `k > 0` if `c == 2^k` (`c in 2..65536`), else `0`.
+  (def pow2-sh ((c i64) (sh i64)) -> i64
+    (cond
+      ((or (fx<= c 1) (fx> sh 16)) 0)
+      ((fx= c (fxshl 1 sh)) sh)
+      (t (pow2-sh c (fx+ sh 1)))))
+
+  ;; True when `ix` evaluates cleanly into `dst` (`EV-G1`) without touching `EV-G0`.
+  (def iexpr-g0-safe-p ((env (map str ra/LocSlot)) (ix ir/IExpr)) -> bool
+    (match ix
+      ((ir/IConst _) t)
+      ((ir/IVar _) t)
+      ((ir/IMulc _ a) (iexpr-g0-safe-p env a))
+      ((ir/IMask _ a) (iexpr-g0-safe-p env a))
+      ((ir/IAdd a (ir/IConst _)) (iexpr-g0-safe-p env a))
+      ((ir/IAdd (ir/IConst _) b) (iexpr-g0-safe-p env b))
+      (_ nil)))
+
+  ;; Emit 32-bit `dst = ra + rb` avoiding scratch-reg round-trips when `dst == ra` or `dst == rb`.
+  (def emit-iadd32 ((b enc/X64Buf) (dst i64) (ra i64) (rb i64)) -> enc/X64Buf
+    (cond
+      ((fx= dst ra) (enc/x-alu-rr b 0 0 dst rb))
+      ((fx= dst rb) (enc/x-alu-rr b 0 0 dst ra))
+      (t (emit-ibin b (ir/IAddW) (ir/TI32) dst ra rb))))
+
+  ;; Return GPR number if `ix` is `(IVar nm)` bound to a register slot, else `-1`.
+  (def ivar-reg ((env (map str ra/LocSlot)) (ix ir/IExpr)) -> i64
+    (match ix
+      ((ir/IVar nm)
+       (if-some (sl (map-get env nm))
+         (if (ra/LocSlot-is-reg sl) (ra/LocSlot-idx sl) -1)
+         -1))
+      (_ -1)))
+
+  ;; Infer result type of `e` for spill sizing.
+  (def expr-ty ((env (map str ra/LocSlot)) (e ir/Expr)) -> ir/Ty
+    (match e
+      ((ir/XF32 _) (ir/TF32)) ((ir/XF64 _) (ir/TF64)) ((ir/XInt ty _) ty)
+      ((ir/XVar nm) (if-some (sl (map-get env nm)) (ra/LocSlot-ty sl) (ir/TF32)))
+      ((ir/XLoad ty _ _) ty) ((ir/XIdx _) (ir/TI32))
+      ((ir/XFBin _ ty _ _) ty) ((ir/XFUn _ ty _) ty) ((ir/XFma ty _ _ _) ty)
+      ((ir/XFCmp _ ty _ _) (match ty ((ir/TF32x4) (ir/TMask4)) ((ir/TF64x2) (ir/TMask2)) (_ (ir/TMask))))
+      ((ir/XIBin op ty _ _) (match op ((ir/IMul64S) (ir/TI64)) ((ir/IMul64U) (ir/TI64)) (_ ty)))
+      ((ir/XIUn _ ty _) ty) ((ir/XICmp _ _ _ _) (ir/TMask))
+      ((ir/XSelect ty _ _ _) ty) ((ir/XGuard ty _ _) ty) ((ir/XCvt _ _ to _) to)
+      ((ir/XSplat ty _) ty) ((ir/XExtract ty _ _) (ir/ty-scalar ty)) ((ir/XInsert ty _ _ _) ty)
+      ((ir/XHadd ty _) (ir/ty-scalar ty))
+      ((ir/XIn _) (ir/TF32)) ((ir/XBlockIn _ _) (ir/TF32)) ((ir/XDelayRead _ _) (ir/TF32))))
+
+  ;; True when evaluating `e` directly into `dst` never clobbers eval temps (`XMM0/XMM1`, `RSI/RDI`).
+  (def simple-leaf-p ((env (map str ra/LocSlot)) (e ir/Expr)) -> bool
+    (match e
+      ((ir/XF32 _) t)
+      ((ir/XF64 _) t)
+      ((ir/XInt _ _) t)
+      ((ir/XVar _) t)
+      ((ir/XIdx (ir/IConst _)) t)
+      ((ir/XIdx (ir/IVar _)) t)
+      ((ir/XIn _) t)
+      ((ir/XSplat ty (ir/XF32 _)) (equal ty (ir/TF32x4)))
+      ((ir/XLoad _ _ ix)
+       (match ix
+         ((ir/IConst _) t)
+         ((ir/IVar _) (fx>= (ivar-reg env ix) 0))
+         (_ nil)))
+      (_ nil)))
+
+  ;; True when `ix` is provably non-negative as a signed 32-bit value (so zero-extended 32-bit eval needs no `movsxd`).
+  (def ix-nonneg-p ((u32s (map str bool)) (ix ir/IExpr)) -> bool
+    (match ix
+      ((ir/IConst c) (and (fx>= c 0) (fx<= c 2147483647)))
+      ((ir/IVar vn) (or (map-get u32s vn) nil))
+      ((ir/IMulc c a) (and (fx>= c 0) (ix-nonneg-p u32s a)))
+      ((ir/IAdd a b) (and (ix-nonneg-p u32s a) (ix-nonneg-p u32s b)))
+      ((ir/IMask k _) (fx<= k 31))
+      ((ir/IClamp lo hi _) (and (fx>= lo 0) (fx>= hi 0)))
+      (_ nil)))
+
+  ;; Peel non-negative constant element addend from `ix`.
+  (def peel-ix-rec ((ix ir/IExpr)) -> (pair (? ir/IExpr) i64)
+    (match ix
+      ((ir/IConst c) (if (fx>= c 0) (cons nil c) (cons ix 0)))
+      ((ir/IAdd a b)
+       (let* ((pa (peel-ix-rec a)) (pb (peel-ix-rec b)) (s (fx+ (cdr pa) (cdr pb))))
+         (if-some (ba (car pa))
+           (if-some (bb (car pb)) (cons (ir/IAdd ba bb) s) (cons ba s))
+           (if-some (bb (car pb)) (cons bb s) (cons nil s)))))
+      (_ (cons ix 0))))
+
+  ;; Emit signed 32-bit `dst = clamp(ra, lo, hi)` using `SCR-G0`/`SCR-G1`.
+  (def emit-clamp-gpr ((b enc/X64Buf) (dst i64) (ra i64) (lo i64) (hi i64)) -> enc/X64Buf
+    (let* ((g0 (SCR-G0)) (g1 (SCR-G1))
+           (b1a (enc/x-mov-rr b 0 g0 ra))
+           (b2 (if (fx= lo 0) (enc/x-alu-rr b1a 6 0 g1 g1) (enc/x-mov-ri32 b1a 0 g1 lo)))
+           (b3 (enc/x-cmovcc (enc/x-alu-rr b2 7 0 g0 g1) (enc/CC-L) 0 g0 g1))
+           (b4 (if (fx= hi 0) (enc/x-alu-rr b3 6 0 g1 g1) (enc/x-mov-ri32 b3 0 g1 hi)))
+           (b5 (enc/x-cmovcc (enc/x-alu-rr b4 7 0 g0 g1) (enc/CC-G) 0 g0 g1)))
+      (enc/x-mov-rr b5 0 dst g0))))
