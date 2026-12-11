@@ -411,13 +411,13 @@ def loss_and_grads(params, x, target):
   - **1.3 ms** live stateful edits (**4,613x** faster than Android SDK at `5.91 s`, preserving zoom and likes)
   - **89.8 KB** zero-VM ARM64 native core (`171.3 KB` with all `AlienPic` AOT code)
 - **Scale, tooling & formal safety:**
-  - **64.54 KiB** (`66,090 B` gz9) cold Web/PWA UI shell (`30.03 KiB` AOT-only core, zero JS framework or bridge)
+  - **64.82 KiB** (`66,378 B` gz9) cold Web/PWA UI shell (`30.24 KiB` AOT-only core, zero JS framework or bridge)
   - **0.46 ms** incremental edits even at **25,000 LOC** (**186.5x** faster than cold) with automatic state migration
   - One pure `--strict-types --caps none` codebase across iOS UIKit, Android Views, and Web/PWA (`wasm32`)
   - Built-in 120 Hz animations, flexbox/RTL, 10K `LazyList`, gestures, embedded `AlienDB Mobile` search/sync, and live DevTools with deterministic gesture replay
   - Opt-in on-device LLM (`ml_mobile`), vector search (`db_mobile`), and real-time audio DSP (`audio_rt`) with **0 B** core UI bloat
   - Pure zero-dependency Mobile Media codecs & 3D LUT camera pipeline ([Mobile Media Guide](docs/MEDIA-GUIDE.md) · [Live Media Studio](https://alienlang.github.io/alien/media/)) backed by **82** public (**169** total) machine-checked Lean 4 proofs
-  - **475** public (**504** total) machine-checked Lean 4 UI proofs with zero unproven gaps ([Quickstart & Shipping Guide](docs/TOUCH-QUICKSTART.md), [Architecture & Guide](docs/TOUCH.md), [Direct ARM64 AOT](docs/TOUCH-WAVE3.md))
+  - **475** public (**504** total) core/host Lean 4 UI proofs (`lib/touch/verify_touch_theorems.lean`) plus **35** compiler-extracted kernel proofs (`bench/verify/touch/TouchExtractedProof.lean`, **510** public verified via `make verify-touch`) with zero unproven gaps ([Quickstart & Shipping Guide](docs/TOUCH-QUICKSTART.md), [Architecture & Guide](docs/TOUCH.md), [Direct ARM64 AOT](docs/TOUCH-WAVE3.md))
 
 ![AlienPic vs Native iOS & Android: Combined 1:1 Real-Time Capture](docs/assets/touch-iteration-combined.gif)
 
