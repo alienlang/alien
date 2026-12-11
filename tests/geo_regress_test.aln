@@ -235,6 +235,24 @@
     (all-of (list (want (ids= (rt/rtree-knn tr 1.6e308 1.6e308 3) (list 1 0 2)) "ranking near 1e308")
                   (want (fx= (rt/rtree-count-bbox tr 0.9e308 0.9e308 1.79e308 1.79e308) 2) "window near 1e308")))))
 
+;; Mixed-scale k-NN, NaN propagation in box-mindist2, and fanout cap enforcement on custom limits.
+(def- check-rtree-hard () -> str
+  (let* ((nan (f64/ 0.0 0.0))
+         (d1 (rt/box-mindist2 0.0 0.0 1.0 1.0 nan 0.5))
+         (d2 (rt/box-mindist2 nan 0.0 1.0 1.0 5.0 0.5))
+         (d3 (rt/box-mindist2 0.0 0.0 1.0 1.0 5.0 nan))
+         (t-a (match (rt/rtree-build-points (fv (list 1.0 0.0 0.0 0.0 1.0e165 0.0))) ((r/Ok tr) tr) ((r/Err e) (error e))))
+         (t-b (match (rt/rtree-build-points (fv (list 1.0e100 0.0 0.0 0.0 1.0e300 0.0))) ((r/Ok tr) tr) ((r/Err e) (error e))))
+         (t-c (match (rt/rtree-build-points (fv (list 1.0e-165 0.0 0.0 0.0 1.0 0.0))) ((r/Ok tr) tr) ((r/Err e) (error e))))
+         (b2 (fv (list 0.0 0.0 1.0 1.0 2.0 2.0 3.0 3.0))))
+    (all-of (list (want (not (f64= d1 d1)) "box-mindist2 NaN px")
+                  (want (not (f64= d2 d2)) "box-mindist2 NaN x0")
+                  (want (not (f64= d3 d3)) "box-mindist2 NaN py")
+                  (want (ids= (rt/rtree-knn t-a 0.0 0.0 3) (list 1 0 2)) "mixed-scale k-NN 1/0/1e165")
+                  (want (ids= (rt/rtree-knn t-b 0.0 0.0 3) (list 1 0 2)) "mixed-scale k-NN 1e100/0/1e300")
+                  (want (ids= (rt/rtree-knn t-c 0.0 0.0 3) (list 1 0 2)) "mixed-scale k-NN 1e-165/0/1")
+                  (want (err? (rt/rtree-build-opts b2 100000000 (rt/make-rtreelimits 100 100000000))) "huge fanout rejected")))))
+
 ;; ---------------------------------------------------------------------------
 ;; H5, H6, M1, M3: codecs
 ;; ---------------------------------------------------------------------------
@@ -328,12 +346,13 @@
                                       ((equal name "h1") (check-h1)) ((equal name "h2") (check-h2)) ((equal name "h3") (check-h3))
                                       ((equal name "h4") (check-h4)) ((equal name "h5") (check-h5)) ((equal name "h6") (check-h6))
                                       ((equal name "m1") (check-m1)) ((equal name "m2") (check-m2)) ((equal name "m3") (check-m3))
-                                      ((equal name "l2") (check-l2)) ((equal name "l3") (check-l3)) (t "unknown check"))))))
+                                      ((equal name "l2") (check-l2)) ((equal name "l3") (check-l3))
+                                      ((equal name "rtree-hard") (check-rtree-hard)) (t "unknown check"))))))
     (if (eq (at res 0) 'ok) (at res 1) (cat "raised: " (str (at res 1))))))
 
 ;; Every check name.
 (def- names () -> (list str)
-  (list "c1" "c2" "c3" "h1" "h2" "h3" "h4" "h5" "h6" "m1" "m2" "m3" "l2" "l3"))
+  (list "c1" "c2" "c3" "h1" "h2" "h3" "h4" "h5" "h6" "m1" "m2" "m3" "l2" "l3" "rtree-hard"))
 
 ;; Runs the checks, printing one line each; returns the failing names.
 (def- run-all ((ns (list str)) (bad (list str))) -> (list str) (!io !fs-ro !try)
