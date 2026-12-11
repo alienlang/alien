@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 61 fns, 0 structs | 36 effectful]
+# [Alien pure view (python) | 62 fns, 0 structs | 36 effectful]
 # effects: sys-exec=21
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -57,6 +57,16 @@ def xal_hex_encode_loop(s: str, i: int, n: int, acc: XalStrlist) -> str:
     else:
         b = al_at(s, i)
         return xal_hex_encode_loop(s, al_wrap((i + 1)), n, cons(xalj_hex_nibble((b & 15)), cons(xalj_hex_nibble(((b >> 4) & 15)), acc)))
+
+# True when `s` contains any ASCII control byte (< 32 or DEL) unsafe in `--debug-prefix-map`.
+# local
+def xal_dbg_ctrl_p(s: str, i: int, n: int) -> bool:
+    if (i >= n):
+        return None
+    elif ((al_at(s, i) < 32) or al_num_eq(al_at(s, i), 127)):
+        return True
+    else:
+        return xal_dbg_ctrl_p(s, al_wrap((i + 1)), n)
 
 # Replace or set the leading typecheck prefix (before the first `+`) in slot 9 of `opts`.
 # local
@@ -160,6 +170,8 @@ def xal_parse_cli(args: XalStrlist, opts: list[Any]):
                 v = head(rem)
                 if (string_find(v, "=", 0) <= 0):
                     return (None, ("Invalid --debug-prefix-map (expected OLD=NEW with non-empty OLD): " + v))
+                elif al_truthy(xal_dbg_ctrl_p(v, 0, al_len(v))):
+                    return (None, "Invalid --debug-prefix-map (control characters are not allowed)")
                 else:
                     return xal_parse_cli(tail(rem), map_put(opts, 9, (al_at(opts, 9) + "+dmap:" + xal_hex_encode_loop(v, 0, al_len(v), None))))
         elif al_equal(flag, "--manifest"):

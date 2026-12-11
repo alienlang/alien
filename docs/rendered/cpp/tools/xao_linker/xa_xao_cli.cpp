@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 61 fns, 0 structs | 36 effectful]
+// [Alien pure view (cpp) | 62 fns, 0 structs | 36 effectful]
 // effects: sys-exec=21
 
 #include <any>
@@ -484,6 +484,18 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
   }
 }
 
+/// True when `s` contains any ASCII control byte (< 32 or DEL) unsafe in `--debug-prefix-map`.
+// local
+[[nodiscard]] bool xal_dbg_ctrl_p(std::string s, int64_t i, int64_t n) {
+  if (i >= n) {
+    return false;
+  } else if ((al_at(s, i) < int64_t{32}) || (al_at(s, i) == int64_t{127})) {
+    return true;
+  } else {
+    return xal_dbg_ctrl_p(s, al_fx_add(i, int64_t{1}), n);
+  }
+}
+
 /// Replace or set the leading typecheck prefix (before the first `+`) in slot 9 of `opts`.
 // local
 [[nodiscard]] std::string xal_tc_set_prefix(std::string cur, std::string pfx) {
@@ -636,6 +648,8 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
         const auto v = al_head(rem);
         if (al_string_find(v, "=", int64_t{0}) <= int64_t{0}) {
           return std::make_tuple(nullptr, al_cat("Invalid --debug-prefix-map (expected OLD=NEW with non-empty OLD): ", v));
+        } else if (xal_dbg_ctrl_p(v, int64_t{0}, al_len(v))) {
+          return std::make_tuple(nullptr, "Invalid --debug-prefix-map (control characters are not allowed)");
         } else {
           return xal_parse_cli(
             al_tail(rem),

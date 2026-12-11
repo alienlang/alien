@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 221 fns, 0 structs | 53 effectful]
+// [Alien pure view (rust) | 234 fns, 0 structs | 53 effectful]
 // effects: sys-exec=7
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -3036,6 +3036,17 @@ fn xac_warn_push_vec(v: Vec<Val>, i: i64, n: i64, stk: Vec<Val>) -> Vec<Val> {
 }
 
 /// Collect every symbol token appearing in `stk` (including quoted/quasiquoted forms) plus `alias/` prefixes.
+/// Index of the last `/` byte in `s`, or -1 when absent.
+// local
+fn xac_warn_last_slash(s: String, i: i64, n: i64, last: i64) -> i64 {
+    if (i >= n) {
+        last
+    } else {
+        xac_warn_last_slash(s, al_wrap((i + 1)), n, (if (al_at(s, i) == 47) { i } else { last }))
+    }
+}
+
+/// Collect every symbol token appearing in `stk` (including quoted/quasiquoted forms) plus module qualifiers.
 // local
 fn xac_warn_collect_syms_stk(stk: Vec<Val>, acc: XacStrSet) -> XacStrSet {
     if stk.is_none() {
@@ -3045,7 +3056,7 @@ fn xac_warn_collect_syms_stk(stk: Vec<Val>, acc: XacStrSet) -> XacStrSet {
         let rest = tail(stk);
         if (symbolp(x) && (!x.is_none())) {
             let s = string_downcase(x.to_string());
-            let sl = string_find(s, "/", 0);
+            let sl = xac_warn_last_slash(s, 0, s.len(), -1);
             let a1 = map_put(acc, s, true);
             let a2 = if (sl > 0) {
                 map_put(a1, concat("@pfx:", (&s[0..al_wrap((sl + 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)), true)
@@ -3092,25 +3103,27 @@ fn xac_warn_flatten_top(forms: Val, acc: Vec<Val>, exps: XacStrSet) -> (Vec<Val>
     }
 }
 
-/// Build per-form symbol presence counts across all top-level forms.
+/// Build per-form symbol presence counts across all non-import top-level forms so imports never self-count.
 // local
 fn xac_warn_count_forms(forms: Vec<Val>, cnts: XacStrIntMap) -> XacStrIntMap {
     if forms.is_none() {
         cnts
+    } else if (xac_warn_head(head(forms)) == "import") {
+        xac_warn_count_forms(tail(forms), cnts)
     } else {
         let fset = xac_warn_collect_syms_stk(vec![head(forms)], HashMap::new());
         xac_warn_count_forms(tail(forms), xac_warn_bump_counts(map_keys(fset), cnts))
     }
 }
 
-/// True when any symbol in `:only` list `xs` has ref-count > 1 in `cnts`.
+/// True when any symbol in `:only` list `xs` appears in at least one non-import top-level form.
 // local
 fn xac_warn_any_only_used_p(xs: Val, cnts: XacStrIntMap) -> bool {
     if (!pairp(xs)) {
         None
     } else {
         let nm = xac_warn_sym_str(head(xs));
-        if ((nm.len() > 0) && (al_map_get_or(cnts, nm, 0) > 1)) {
+        if ((nm.len() > 0) && (al_map_get_or(cnts, nm, 0) > 0)) {
             true
         } else {
             xac_warn_any_only_used_p(tail(xs), cnts)
@@ -3118,7 +3131,7 @@ fn xac_warn_any_only_used_p(xs: Val, cnts: XacStrIntMap) -> bool {
     }
 }
 
-/// Inspect one `(import ...)` form and return a warning tuple `(vec "unused" sym msg "")` or nil.
+/// Inspect one `(import ...)` form and return a warning tuple `(vec "unused" sym msg "" 'import)` or nil.
 // local
 fn xac_warn_check_import(f: Val, cnts: XacStrIntMap, exps: XacStrSet) -> Val {
     if (!(pairp(tail(f)) && pairp(tail(tail(f))))) {
@@ -3132,14 +3145,14 @@ fn xac_warn_check_import(f: Val, cnts: XacStrIntMap, exps: XacStrSet) -> Val {
             if ((!al_truthy(&(xac_warn_ignored_p(al)))) &&
                 (al_map_get_or(cnts, concat("@pfx:", al, "/"), 0) == 0) &&
                 (!exps.contains_key(al))) {
-                vec!["unused", mod_nm, concat("unused import '", mod_nm, "' (alias '", al, "')"), ""]
+                vec!["unused", mod_nm, concat("unused import '", mod_nm, "' (alias '", al, "')"), "", sym("import")]
             } else {
                 None
             }
         } else if ((kw == ":only") && pairp(arg)) {
             if ((!(al_truthy(&(xac_warn_any_only_used_p(arg, cnts))))) &&
                 (al_map_get_or(cnts, concat("@pfx:", mod_nm, "/"), 0) == 0)) {
-                vec!["unused", mod_nm, concat("unused import '", mod_nm, "'"), ""]
+                vec!["unused", mod_nm, concat("unused import '", mod_nm, "'"), "", sym("import")]
             } else {
                 None
             }
@@ -3164,7 +3177,7 @@ fn xac_warn_top_unused(forms: Vec<Val>, cnts: XacStrIntMap, exps: XacStrSet, acc
                 (!(nm == "xa-cli-main")) &&
                 (!exps.contains_key(nm)) &&
                 (al_map_get_or(cnts, nm, 0) <= 1)) {
-                xac_warn_top_unused(tail(forms), cnts, exps, cons(vec!["unused", nm, concat("unused private function '", nm, "'"), ""], acc))
+                xac_warn_top_unused(tail(forms), cnts, exps, cons(vec!["unused", nm, concat("unused private function '", nm, "'"), "", sym("def")], acc))
             } else {
                 xac_warn_top_unused(tail(forms), cnts, exps, acc)
             }
@@ -3177,26 +3190,85 @@ fn xac_warn_top_unused(forms: Vec<Val>, cnts: XacStrIntMap, exps: XacStrSet, acc
     }
 }
 
+/// Collect bare nullary constructor names from `(data TypeName Ctor1 (Ctor2 ...) ...)` clauses into `acc`.
+// local
+fn xac_warn_add_data_ctors(cs: Val, acc: XacStrSet) -> XacStrSet {
+    if (!pairp(cs)) {
+        acc
+    } else {
+        let c = head(cs);
+        xac_warn_add_data_ctors(tail(cs), if (symbolp(c) && (!c.is_none())) {
+            map_put(acc, string_downcase(c.to_string()), true)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Collect all nullary `(data ...)` constructor names declared in `forms` into a lowercase name set.
+// local
+fn xac_warn_collect_ctors(forms: Vec<Val>, acc: XacStrSet) -> XacStrSet {
+    if forms.is_none() {
+        acc
+    } else {
+        let f = head(forms);
+        let h = xac_warn_head(f);
+        if ((h == "data") && pairp(tail(f)) && pairp(tail(tail(f)))) {
+            xac_warn_collect_ctors(tail(forms), xac_warn_add_data_ctors(tail(tail(f)), acc))
+        } else {
+            xac_warn_collect_ctors(tail(forms), acc)
+        }
+    }
+}
+
+/// True when symbol `p` in a `match` pattern binds a local variable (not wildcard, bool, keyword, qualified, or nullary ctor).
+// local
+fn xac_warn_pat_var_p(p: Val, ctors: XacStrSet) -> bool {
+    if (!(symbolp(p) && (!p.is_none()))) {
+        None
+    } else {
+        let raw = p.to_string();
+        if (raw.len() == 0) {
+            None
+        } else {
+            let c0 = al_at(raw, 0);
+            let low = string_downcase(raw);
+            (
+                (!(c0 == 58)) &&
+                (
+                    (string_find(raw, "/", 0) < 0) &&
+                    (
+                        (!ctors.contains_key(low)) &&
+                        (
+                            (!(low == "_")) &&
+                            ((!(low == "t")) && ((!(low == "nil")) && ((!(low == "else")) && (!(low == "&rest")))))
+                        )
+                    )
+                )
+            )
+        }
+    }
+}
+
 /// Bind pattern variables from a `match` pattern into `env`.
 // local
-fn xac_warn_bind_pat_stk(stk: Vec<Val>, env: XacStrSet) -> XacStrSet {
+fn xac_warn_bind_pat_stk(stk: Vec<Val>, ctors: XacStrSet, env: XacStrSet) -> XacStrSet {
     if stk.is_none() {
         env
     } else {
         let p = head(stk);
         let rest = tail(stk);
-        if (symbolp(p) && (!p.is_none())) {
-            let nm = string_downcase(p.to_string());
-            xac_warn_bind_pat_stk(rest, (if (nm == "_") { env } else { map_put(env, nm, true) }))
+        if al_truthy(&(xac_warn_pat_var_p(p, ctors))) {
+            xac_warn_bind_pat_stk(rest, ctors, map_put(env, string_downcase(p.to_string()), true))
         } else if pairp(p) {
             let h = xac_warn_sym_str(head(p));
             if ((h == "quote") || (h == "quasiquote")) {
-                xac_warn_bind_pat_stk(rest, env)
+                xac_warn_bind_pat_stk(rest, ctors, env)
             } else {
-                xac_warn_bind_pat_stk(xac_warn_push_list(tail(p), rest), env)
+                xac_warn_bind_pat_stk(xac_warn_push_list(tail(p), rest), ctors, env)
             }
         } else {
-            xac_warn_bind_pat_stk(rest, env)
+            xac_warn_bind_pat_stk(rest, ctors, env)
         }
     }
 }
@@ -3253,17 +3325,29 @@ fn xac_warn_push_qlist(xs: Val, qq: i64, stk: Vec<Val>) -> Vec<Val> {
     }
 }
 
-/// Push `match` clause bodies onto `stk` only for clauses whose pattern does not shadow `target`.
+/// Push `case` clause body expressions onto `stk`, skipping quoted key datums.
 // local
-fn xac_warn_push_match_free(cls: Val, target: String, stk: Vec<Val>) -> Vec<Val> {
+fn xac_warn_push_case_free(cls: Val, stk: Vec<Val>) -> Vec<Val> {
     if (!pairp(cls)) {
         stk
     } else {
         let cl = head(cls);
-        if (pairp(cl) && (!(xac_warn_bind_pat_stk(vec![head(cl)], HashMap::new())).contains_key(target))) {
-            xac_warn_push_match_free(tail(cls), target, xac_warn_push_qlist(tail(cl), 0, stk))
+        xac_warn_push_case_free(tail(cls), (if (pairp(cl) && pairp(tail(cl))) { xac_warn_push_qlist(tail(cl), 0, stk) } else { stk }))
+    }
+}
+
+/// Push `match` clause bodies onto `stk` only for clauses whose pattern does not shadow `target`.
+// local
+fn xac_warn_push_match_free(cls: Val, target: String, ctors: XacStrSet, stk: Vec<Val>) -> Vec<Val> {
+    if (!pairp(cls)) {
+        stk
+    } else {
+        let cl = head(cls);
+        if (pairp(cl) &&
+            (!(xac_warn_bind_pat_stk(vec![head(cl)], ctors, HashMap::new())).contains_key(target))) {
+            xac_warn_push_match_free(tail(cls), target, ctors, xac_warn_push_qlist(tail(cl), 0, stk))
         } else {
-            xac_warn_push_match_free(tail(cls), target, stk)
+            xac_warn_push_match_free(tail(cls), target, ctors, stk)
         }
     }
 }
@@ -3287,7 +3371,7 @@ fn xac_warn_collect_local_macros(forms: Vec<Val>, acc: XacStrSet) -> XacStrSet {
 
 /// Explicit-stack lexical free-variable check: true when `target` appears free in `stk` (or a local macro call could capture it).
 // local
-fn xac_warn_free_stk(target: String, macs: XacStrSet, stk: Vec<Val>) -> bool {
+fn xac_warn_free_stk(target: String, ctx: (XacStrSet, XacStrSet), stk: Vec<Val>) -> bool {
     if stk.is_none() {
         None
     } else {
@@ -3299,29 +3383,29 @@ fn xac_warn_free_stk(target: String, macs: XacStrSet, stk: Vec<Val>) -> bool {
             if ((qq == 0) && (string_downcase(ex.to_string()) == target)) {
                 true
             } else {
-                xac_warn_free_stk(target, macs, rest)
+                xac_warn_free_stk(target, ctx, rest)
             }
         } else if (!pairp(ex)) {
-            xac_warn_free_stk(target, macs, rest)
+            xac_warn_free_stk(target, ctx, rest)
         } else {
             let h = xac_warn_sym_str(head(ex));
             let args = tail(ex);
-            if (h == "quote") {
-                xac_warn_free_stk(target, macs, rest)
+            if ((qq == 0) && (h == "quote")) {
+                xac_warn_free_stk(target, ctx, rest)
             } else if (h == "quasiquote") {
-                xac_warn_free_stk(target, macs, xac_warn_push_qlist(args, al_wrap((qq + 1)), rest))
+                xac_warn_free_stk(target, ctx, xac_warn_push_qlist(args, al_wrap((qq + 1)), rest))
             } else if ((h == "unquote") || (h == "unquote-splicing")) {
                 if (qq > 0) {
-                    xac_warn_free_stk(target, macs, xac_warn_push_qlist(args, al_wrap((qq - 1)), rest))
+                    xac_warn_free_stk(target, ctx, xac_warn_push_qlist(args, al_wrap((qq - 1)), rest))
                 } else {
-                    xac_warn_free_stk(target, macs, rest)
+                    xac_warn_free_stk(target, ctx, rest)
                 }
             } else if (qq > 0) {
-                xac_warn_free_stk(target, macs, cons(cons(head(ex), qq), cons(cons(tail(ex), qq), rest)))
-            } else if macs.contains_key(h) {
+                xac_warn_free_stk(target, ctx, cons(cons(head(ex), qq), cons(cons(tail(ex), qq), rest)))
+            } else if ctx.0.contains_key(h) {
                 true
-            } else if ((h == "let") && pairp(args)) {
-                let named = (symbolp(head(args)) && ((!head(args).is_none()) && pairp(tail(args))));
+            } else if (((h == "let") || (h == "par-let")) && pairp(args)) {
+                let named = ((h == "let") && (symbolp(head(args)) && ((!head(args).is_none()) && pairp(tail(args)))));
                 let lname = (if al_truthy(&(named)) { xac_warn_sym_str(head(args)) } else { "" });
                 let bnds = (if al_truthy(&(named)) { nth(1, args) } else { head(args) });
                 let body = (if al_truthy(&(named)) { tail(tail(args)) } else { tail(args) });
@@ -3331,14 +3415,14 @@ fn xac_warn_free_stk(target: String, macs: XacStrSet, stk: Vec<Val>) -> bool {
                 } else {
                     xac_warn_push_qlist(body, 0, s1)
                 };
-                xac_warn_free_stk(target, macs, s2)
+                xac_warn_free_stk(target, ctx, s2)
             } else if ((h == "let*") && pairp(args)) {
-                xac_warn_free_stk(target, macs, xac_warn_push_letstar_free(head(args), tail(args), target, rest))
+                xac_warn_free_stk(target, ctx, xac_warn_push_letstar_free(head(args), tail(args), target, rest))
             } else if ((h == "lambda") && pairp(args)) {
                 if (xac_warn_bind_params(head(args), HashMap::new())).contains_key(target) {
-                    xac_warn_free_stk(target, macs, rest)
+                    xac_warn_free_stk(target, ctx, rest)
                 } else {
-                    xac_warn_free_stk(target, macs, xac_warn_push_qlist(xac_warn_skip_ret_eff(tail(args)), 0, rest))
+                    xac_warn_free_stk(target, ctx, xac_warn_push_qlist(xac_warn_skip_ret_eff(tail(args)), 0, rest))
                 }
             } else if (((h == "bind") || (h == "mv-let")) && pairp(args) && pairp(tail(args))) {
                 let s1 = cons(cons(nth(1, args), 0), rest);
@@ -3347,105 +3431,129 @@ fn xac_warn_free_stk(target: String, macs: XacStrSet, stk: Vec<Val>) -> bool {
                 } else {
                     xac_warn_push_qlist(tail(tail(args)), 0, s1)
                 };
-                xac_warn_free_stk(target, macs, s2)
-            } else if ((h == "match") && pairp(args)) {
-                xac_warn_free_stk(target, macs, cons(cons(head(args), 0), xac_warn_push_match_free(tail(args), target, rest)))
+                xac_warn_free_stk(target, ctx, s2)
+            } else if ((h == "case") && pairp(args)) {
+                xac_warn_free_stk(target, ctx, cons(cons(head(args), 0), xac_warn_push_case_free(tail(args), rest)))
+            } else if (((h == "match") || (h == "recv-match-timeout")) && pairp(args)) {
+                xac_warn_free_stk(target, ctx, cons(cons(head(args), 0), xac_warn_push_match_free(tail(args), target, ctx.1, rest)))
+            } else if (h == "recv-match") {
+                xac_warn_free_stk(target, ctx, xac_warn_push_match_free(args, target, ctx.1, rest))
             } else {
-                xac_warn_free_stk(target, macs, xac_warn_push_qlist(ex, 0, rest))
+                xac_warn_free_stk(target, ctx, xac_warn_push_qlist(ex, 0, rest))
             }
         }
     }
 }
 
-/// Push `(vec expr env qq)` frames for a list of expressions onto `stk`.
+/// Push `(vec expr env qq lenv)` frames for a list of expressions onto `stk`.
 // local
-fn xac_warn_push_frames(xs: Val, env: XacStrSet, qq: i64, stk: Vec<Vec<Val>>) -> Vec<Vec<Val>> {
+fn xac_warn_push_frames(xs: Val, env: XacStrSet, qq: i64, lenv: XacStrSet, stk: Vec<Vec<Val>>) -> Vec<Vec<Val>> {
     if (!pairp(xs)) {
         stk
     } else {
-        xac_warn_push_frames(tail(xs), env, qq, cons(vec![head(xs), env, qq], stk))
+        xac_warn_push_frames(tail(xs), env, qq, lenv, cons(vec![head(xs), env, qq, lenv], stk))
     }
 }
 
-/// Check all bindings of one `let` form for unused/shadow warnings and return `(vec body-env new-stk new-warns)`.
+/// Check all bindings of one `let`/`par-let` form for unused/shadow warnings and return `(vec body-env new-stk new-warns)`.
 // local
-fn xac_warn_check_let(bnds: Val, body: Val, env: XacStrSet, benv: XacStrSet, mask: i64, macs: XacStrSet, fn_: String, stk: Vec<Vec<Val>>, warns: Vec<Vec<Val>>) -> Vec<Val> {
+fn xac_warn_check_let(bnds: Val, body: Val, env: XacStrSet, benv: XacStrSet, lenv: XacStrSet, blenv: XacStrSet, mask: i64, ctx: (XacStrSet, XacStrSet), fn_: String, lbl: String, stk: Vec<Vec<Val>>, warns: Vec<Vec<Val>>) -> Vec<Val> {
     if (!pairp(bnds)) {
-        vec![benv, xac_warn_push_frames(body, benv, 0, stk), warns]
+        vec![benv, xac_warn_push_frames(body, benv, 0, blenv, stk), warns]
     } else {
         let b = head(bnds);
         if (!(pairp(b) && pairp(tail(b)))) {
-            xac_warn_check_let(tail(bnds), body, env, benv, mask, macs, fn_, stk, warns)
+            xac_warn_check_let(tail(bnds), body, env, benv, lenv, blenv, mask, ctx, fn_, lbl, stk, warns)
         } else {
             let nm = xac_warn_binder_name(head(b));
             let ign = xac_warn_ignored_p(nm);
+            let stag = (if lenv.contains_key(nm) { sym("shadow-local") } else { sym("shadow-param") });
             let w1 = if ((!al_truthy(&(ign))) && (!((mask & 2) == 0)) && env.contains_key(nm)) {
-                cons(vec!["shadow", nm, concat("variable '", nm, "' shadows outer binding"), fn_], warns)
+                cons(vec!["shadow", nm, concat("variable '", nm, "' shadows outer binding"), fn_, stag], warns)
             } else {
                 warns
             };
             let w2 = if ((!al_truthy(&(ign))) &&
                     (!((mask & 1) == 0)) &&
-                    (!(al_truthy(&(xac_warn_free_stk(nm, macs, xac_warn_push_qlist(body, 0, None))))))) {
-                cons(vec!["unused", nm, concat("unused variable '", nm, "' in let"), fn_], w1)
+                    (!(al_truthy(&(xac_warn_free_stk(nm, ctx, xac_warn_push_qlist(body, 0, None))))))) {
+                cons(vec!["unused", nm, concat("unused variable '", nm, "' in ", lbl), fn_, sym("unused")], w1)
             } else {
                 w1
             };
             let benv2 = (if (nm == "") { benv } else { map_put(benv, nm, true) });
-            xac_warn_check_let(tail(bnds), body, env, benv2, mask, macs, fn_, cons(vec![nth(1, b), env, 0], stk), w2)
+            let blenv2 = (if (nm == "") { blenv } else { map_put(blenv, nm, true) });
+            xac_warn_check_let(tail(bnds), body, env, benv2, lenv, blenv2, mask, ctx, fn_, lbl, cons(vec![nth(1, b), env, 0, lenv], stk), w2)
         }
     }
 }
 
 /// Check all bindings of one `let*` form sequentially for unused/shadow warnings and return `(vec new-stk new-warns)`.
 // local
-fn xac_warn_check_letstar(bnds: Val, body: Val, env: XacStrSet, mask: i64, macs: XacStrSet, fn_: String, stk: Vec<Vec<Val>>, warns: Vec<Vec<Val>>) -> Vec<Val> {
+fn xac_warn_check_letstar(bnds: Val, body: Val, env: XacStrSet, lenv: XacStrSet, mask: i64, ctx: (XacStrSet, XacStrSet), fn_: String, stk: Vec<Vec<Val>>, warns: Vec<Vec<Val>>) -> Vec<Val> {
     if (!pairp(bnds)) {
-        vec![xac_warn_push_frames(body, env, 0, stk), warns]
+        vec![xac_warn_push_frames(body, env, 0, lenv, stk), warns]
     } else {
         let b = head(bnds);
         if (!(pairp(b) && pairp(tail(b)))) {
-            xac_warn_check_letstar(tail(bnds), body, env, mask, macs, fn_, stk, warns)
+            xac_warn_check_letstar(tail(bnds), body, env, lenv, mask, ctx, fn_, stk, warns)
         } else {
             let nm = xac_warn_binder_name(head(b));
             let ign = xac_warn_ignored_p(nm);
+            let stag = (if lenv.contains_key(nm) { sym("shadow-local") } else { sym("shadow-param") });
             let w1 = if ((!al_truthy(&(ign))) && (!((mask & 2) == 0)) && env.contains_key(nm)) {
-                cons(vec!["shadow", nm, concat("variable '", nm, "' shadows outer binding"), fn_], warns)
+                cons(vec!["shadow", nm, concat("variable '", nm, "' shadows outer binding"), fn_, stag], warns)
             } else {
                 warns
             };
             let w2 = if ((!al_truthy(&(ign))) &&
                     (!((mask & 1) == 0)) &&
-                    (!(al_truthy(&(xac_warn_free_stk(nm, macs, xac_warn_push_letstar_free(tail(bnds), body, nm, None))))))) {
-                cons(vec!["unused", nm, concat("unused variable '", nm, "' in let*"), fn_], w1)
+                    (!(al_truthy(&(xac_warn_free_stk(nm, ctx, xac_warn_push_letstar_free(tail(bnds), body, nm, None))))))) {
+                cons(vec!["unused", nm, concat("unused variable '", nm, "' in let*"), fn_, sym("unused")], w1)
             } else {
                 w1
             };
             let env2 = (if (nm == "") { env } else { map_put(env, nm, true) });
-            xac_warn_check_letstar(tail(bnds), body, env2, mask, macs, fn_, cons(vec![nth(1, b), env, 0], stk), w2)
+            let lenv2 = (if (nm == "") { lenv } else { map_put(lenv, nm, true) });
+            xac_warn_check_letstar(tail(bnds), body, env2, lenv2, mask, ctx, fn_, cons(vec![nth(1, b), env, 0, lenv], stk), w2)
         }
+    }
+}
+
+/// Push `case` clause body frames onto `stk`, skipping quoted key datums.
+// local
+fn xac_warn_push_case_frames(cls: Val, env: XacStrSet, lenv: XacStrSet, stk: Vec<Vec<Val>>) -> Vec<Vec<Val>> {
+    if (!pairp(cls)) {
+        stk
+    } else {
+        let cl = head(cls);
+        xac_warn_push_case_frames(tail(cls), env, lenv, if (pairp(cl) && pairp(tail(cl))) {
+            xac_warn_push_frames(tail(cl), env, 0, lenv, stk)
+        } else {
+            stk
+        })
     }
 }
 
 /// Push `match` clause bodies onto `stk` with each clause's pattern variables bound.
 // local
-fn xac_warn_push_match_frames(cls: Val, env: XacStrSet, stk: Vec<Vec<Val>>) -> Vec<Vec<Val>> {
+fn xac_warn_push_match_frames(cls: Val, env: XacStrSet, lenv: XacStrSet, ctors: XacStrSet, stk: Vec<Vec<Val>>) -> Vec<Vec<Val>> {
     if (!pairp(cls)) {
         stk
     } else {
         let cl = head(cls);
         if pairp(cl) {
-            let env2 = xac_warn_bind_pat_stk(vec![head(cl)], env);
-            xac_warn_push_match_frames(tail(cls), env, xac_warn_push_frames(tail(cl), env2, 0, stk))
+            let env2 = xac_warn_bind_pat_stk(vec![head(cl)], ctors, env);
+            let lenv2 = xac_warn_bind_pat_stk(vec![head(cl)], ctors, lenv);
+            xac_warn_push_match_frames(tail(cls), env, lenv, ctors, xac_warn_push_frames(tail(cl), env2, 0, lenv2, stk))
         } else {
-            xac_warn_push_match_frames(tail(cls), env, stk)
+            xac_warn_push_match_frames(tail(cls), env, lenv, ctors, stk)
         }
     }
 }
 
 /// Explicit-stack body walker collecting unused/shadow warnings for one function.
 // local
-fn xac_warn_walk_fn(stk: Vec<Vec<Val>>, mask: i64, macs: XacStrSet, fn_: String, warns: Vec<Vec<Val>>) -> Vec<Vec<Val>> {
+fn xac_warn_walk_fn(stk: Vec<Vec<Val>>, mask: i64, ctx: (XacStrSet, XacStrSet), fn_: String, warns: Vec<Vec<Val>>) -> Vec<Vec<Val>> {
     if stk.is_none() {
         warns
     } else {
@@ -3453,45 +3561,53 @@ fn xac_warn_walk_fn(stk: Vec<Vec<Val>>, mask: i64, macs: XacStrSet, fn_: String,
         let ex = al_at(fr, 0);
         let env = al_at(fr, 1);
         let qq = al_at(fr, 2);
+        let lenv = al_at(fr, 3);
         let rest = tail(stk);
         if (!pairp(ex)) {
-            xac_warn_walk_fn(rest, mask, macs, fn_, warns)
+            xac_warn_walk_fn(rest, mask, ctx, fn_, warns)
         } else {
             let h = xac_warn_sym_str(head(ex));
             let args = tail(ex);
-            if (h == "quote") {
-                xac_warn_walk_fn(rest, mask, macs, fn_, warns)
+            if ((qq == 0) && (h == "quote")) {
+                xac_warn_walk_fn(rest, mask, ctx, fn_, warns)
             } else if (h == "quasiquote") {
-                xac_warn_walk_fn(xac_warn_push_frames(args, env, al_wrap((qq + 1)), rest), mask, macs, fn_, warns)
+                xac_warn_walk_fn(xac_warn_push_frames(args, env, al_wrap((qq + 1)), lenv, rest), mask, ctx, fn_, warns)
             } else if ((h == "unquote") || (h == "unquote-splicing")) {
                 if (qq > 0) {
-                    xac_warn_walk_fn(xac_warn_push_frames(args, env, al_wrap((qq - 1)), rest), mask, macs, fn_, warns)
+                    xac_warn_walk_fn(xac_warn_push_frames(args, env, al_wrap((qq - 1)), lenv, rest), mask, ctx, fn_, warns)
                 } else {
-                    xac_warn_walk_fn(rest, mask, macs, fn_, warns)
+                    xac_warn_walk_fn(rest, mask, ctx, fn_, warns)
                 }
             } else if (qq > 0) {
-                xac_warn_walk_fn(cons(vec![head(ex), env, qq], cons(vec![tail(ex), env, qq], rest)), mask, macs, fn_, warns)
-            } else if ((h == "let") && pairp(args)) {
-                let named = (symbolp(head(args)) && ((!head(args).is_none()) && pairp(tail(args))));
+                xac_warn_walk_fn(cons(vec![head(ex), env, qq, lenv], cons(vec![tail(ex), env, qq, lenv], rest)), mask, ctx, fn_, warns)
+            } else if (((h == "let") || (h == "par-let")) && pairp(args)) {
+                let named = ((h == "let") && (symbolp(head(args)) && ((!head(args).is_none()) && pairp(tail(args)))));
                 let lname = (if al_truthy(&(named)) { xac_warn_sym_str(head(args)) } else { "" });
                 let bnds = (if al_truthy(&(named)) { nth(1, args) } else { head(args) });
                 let body = (if al_truthy(&(named)) { tail(tail(args)) } else { tail(args) });
                 let benv0 = (if (lname == "") { env } else { map_put(env, lname, true) });
-                let r = xac_warn_check_let(bnds, body, env, benv0, mask, macs, fn_, rest, warns);
-                xac_warn_walk_fn(al_at(r, 1), mask, macs, fn_, al_at(r, 2))
+                let blenv0 = (if (lname == "") { lenv } else { map_put(lenv, lname, true) });
+                let r = xac_warn_check_let(bnds, body, env, benv0, lenv, blenv0, mask, ctx, fn_, h, rest, warns);
+                xac_warn_walk_fn(al_at(r, 1), mask, ctx, fn_, al_at(r, 2))
             } else if ((h == "let*") && pairp(args)) {
-                let r = xac_warn_check_letstar(head(args), tail(args), env, mask, macs, fn_, rest, warns);
-                xac_warn_walk_fn(al_at(r, 0), mask, macs, fn_, al_at(r, 1))
+                let r = xac_warn_check_letstar(head(args), tail(args), env, lenv, mask, ctx, fn_, rest, warns);
+                xac_warn_walk_fn(al_at(r, 0), mask, ctx, fn_, al_at(r, 1))
             } else if ((h == "lambda") && pairp(args)) {
                 let env2 = xac_warn_bind_params(head(args), env);
-                xac_warn_walk_fn(xac_warn_push_frames(xac_warn_skip_ret_eff(tail(args)), env2, 0, rest), mask, macs, fn_, warns)
+                let lenv2 = xac_warn_bind_params(head(args), lenv);
+                xac_warn_walk_fn(xac_warn_push_frames(xac_warn_skip_ret_eff(tail(args)), env2, 0, lenv2, rest), mask, ctx, fn_, warns)
             } else if (((h == "bind") || (h == "mv-let")) && pairp(args) && pairp(tail(args))) {
                 let env2 = xac_warn_bind_params(head(args), env);
-                xac_warn_walk_fn(cons(vec![nth(1, args), env, 0], xac_warn_push_frames(tail(tail(args)), env2, 0, rest)), mask, macs, fn_, warns)
-            } else if ((h == "match") && pairp(args)) {
-                xac_warn_walk_fn(cons(vec![head(args), env, 0], xac_warn_push_match_frames(tail(args), env, rest)), mask, macs, fn_, warns)
+                let lenv2 = xac_warn_bind_params(head(args), lenv);
+                xac_warn_walk_fn(cons(vec![nth(1, args), env, 0, lenv], xac_warn_push_frames(tail(tail(args)), env2, 0, lenv2, rest)), mask, ctx, fn_, warns)
+            } else if ((h == "case") && pairp(args)) {
+                xac_warn_walk_fn(cons(vec![head(args), env, 0, lenv], xac_warn_push_case_frames(tail(args), env, lenv, rest)), mask, ctx, fn_, warns)
+            } else if (((h == "match") || (h == "recv-match-timeout")) && pairp(args)) {
+                xac_warn_walk_fn(cons(vec![head(args), env, 0, lenv], xac_warn_push_match_frames(tail(args), env, lenv, ctx.1, rest)), mask, ctx, fn_, warns)
+            } else if (h == "recv-match") {
+                xac_warn_walk_fn(xac_warn_push_match_frames(args, env, lenv, ctx.1, rest), mask, ctx, fn_, warns)
             } else {
-                xac_warn_walk_fn(xac_warn_push_frames(ex, env, 0, rest), mask, macs, fn_, warns)
+                xac_warn_walk_fn(xac_warn_push_frames(ex, env, 0, lenv, rest), mask, ctx, fn_, warns)
             }
         }
     }
@@ -3499,7 +3615,7 @@ fn xac_warn_walk_fn(stk: Vec<Vec<Val>>, mask: i64, macs: XacStrSet, fn_: String,
 
 /// Walk all function definitions (including `(impl ...)` bodies) to collect local unused/shadow warnings.
 // local
-fn xac_warn_walk_defs(forms: Vec<Val>, mask: i64, macs: XacStrSet, acc: Vec<Vec<Val>>) -> Vec<Vec<Val>> {
+fn xac_warn_walk_defs(forms: Vec<Val>, mask: i64, ctx: (XacStrSet, XacStrSet), acc: Vec<Vec<Val>>) -> Vec<Vec<Val>> {
     if forms.is_none() {
         reverse(acc)
     } else {
@@ -3511,12 +3627,12 @@ fn xac_warn_walk_defs(forms: Vec<Val>, mask: i64, macs: XacStrSet, acc: Vec<Vec<
             let fn_ = xac_warn_def_name(nth(1, f));
             let env0 = xac_warn_bind_params(nth(2, f), HashMap::new());
             let body = xac_warn_skip_ret_eff(tail(tail(tail(f))));
-            let ws = xac_warn_walk_fn(xac_warn_push_frames(body, env0, 0, None), mask, macs, fn_, acc);
-            xac_warn_walk_defs(tail(forms), mask, macs, ws)
+            let ws = xac_warn_walk_fn(xac_warn_push_frames(body, env0, 0, HashMap::new(), None), mask, ctx, fn_, acc);
+            xac_warn_walk_defs(tail(forms), mask, ctx, ws)
         } else if ((h == "impl") && pairp(tail(f)) && pairp(tail(tail(f)))) {
-            xac_warn_walk_defs(append(tail(tail(f)), tail(forms)), mask, macs, acc)
+            xac_warn_walk_defs(append(tail(tail(f)), tail(forms)), mask, ctx, acc)
         } else {
-            xac_warn_walk_defs(tail(forms), mask, macs, acc)
+            xac_warn_walk_defs(tail(forms), mask, ctx, acc)
         }
     }
 }
@@ -3548,24 +3664,23 @@ fn xac_warn_sym_ch_p(c: i64) -> bool {
     )
 }
 
-/// Skip a double-quoted string literal starting at `i`, returning `(cons next-i next-line)`.
+/// Skip a double-quoted string literal starting at `i`, returning `(vec next-i next-ln next-ls)`.
 // local
-fn xac_warn_skip_str(s: String, i: i64, n: i64, ln: i64) -> Val {
+fn xac_warn_skip_str(s: String, i: i64, n: i64, ln: i64, ls: i64) -> Vec<Val> {
     if (i >= n) {
-        cons(i, ln)
+        vec![i, ln, ls]
     } else if (al_at(s, i) == 92) {
-        let nl = if ((al_wrap((i + 1)) < n) && (al_at(s, al_wrap((i + 1))) == 10)) {
-            al_wrap((ln + 1))
+        if ((al_wrap((i + 1)) < n) && (al_at(s, al_wrap((i + 1))) == 10)) {
+            xac_warn_skip_str(s, al_wrap((i + 2)), n, al_wrap((ln + 1)), al_wrap((i + 2)))
         } else {
-            ln
-        };
-        xac_warn_skip_str(s, al_wrap((i + 2)), n, nl)
+            xac_warn_skip_str(s, al_wrap((i + 2)), n, ln, ls)
+        }
     } else if (al_at(s, i) == 34) {
-        cons(al_wrap((i + 1)), ln)
+        vec![al_wrap((i + 1)), ln, ls]
     } else if (al_at(s, i) == 10) {
-        xac_warn_skip_str(s, al_wrap((i + 1)), n, al_wrap((ln + 1)))
+        xac_warn_skip_str(s, al_wrap((i + 1)), n, al_wrap((ln + 1)), al_wrap((i + 1)))
     } else {
-        xac_warn_skip_str(s, al_wrap((i + 1)), n, ln)
+        xac_warn_skip_str(s, al_wrap((i + 1)), n, ln, ls)
     }
 }
 
@@ -3601,6 +3716,233 @@ fn xac_warn_sym_end(s: String, i: i64, n: i64) -> i64 {
     }
 }
 
+/// Skip ASCII whitespace and `;` line comments from `i`, returning `(vec next-i next-ln next-ls)`.
+// local
+fn xac_warn_skip_ws(s: String, i: i64, n: i64, ln: i64, ls: i64) -> Vec<Val> {
+    if (i >= n) {
+        vec![i, ln, ls]
+    } else {
+        let c = al_at(s, i);
+        if (c == 10) {
+            xac_warn_skip_ws(s, al_wrap((i + 1)), n, al_wrap((ln + 1)), al_wrap((i + 1)))
+        } else if (c <= 32) {
+            xac_warn_skip_ws(s, al_wrap((i + 1)), n, ln, ls)
+        } else if (c == 59) {
+            let nl = string_find(s, "\n", i);
+            if (nl < 0) {
+                vec![n, ln, ls]
+            } else {
+                xac_warn_skip_ws(s, al_wrap((nl + 1)), n, al_wrap((ln + 1)), al_wrap((nl + 1)))
+            }
+        } else {
+            vec![i, ln, ls]
+        }
+    }
+}
+
+/// Read one bare or `|...|` symbol at `i`, returning `(vec low start-i ln col end-i end-ln end-ls)` or nil.
+// local
+fn xac_warn_read_sym(s: String, i: i64, n: i64, ln: i64, ls: i64) -> Val {
+    if (i >= n) {
+        None
+    } else {
+        let c = al_at(s, i);
+        if (c == 124) {
+            let r = xac_warn_read_pipe_sym(s, al_wrap((i + 1)), n, ln, ls, None);
+            vec![
+                string_downcase(al_at(r, 3)),
+                i,
+                ln,
+                al_wrap((al_wrap((i - ls)) + 1)),
+                al_at(r, 0),
+                al_at(r, 1),
+                al_at(r, 2)
+            ]
+        } else if al_truthy(&(xac_warn_sym_ch_p(c))) {
+            let e = xac_warn_sym_end(s, i, n);
+            vec![
+                string_downcase((&s[i..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */)),
+                i,
+                ln,
+                al_wrap((al_wrap((i - ls)) + 1)),
+                e,
+                ln,
+                ls
+            ]
+        } else {
+            None
+        }
+    }
+}
+
+/// Skip one balanced S-expression starting at `i` (call with `depth=0`), returning `(vec next-i next-ln next-ls)`.
+// local
+fn xac_warn_skip_sexp(s: String, i: i64, n: i64, ln: i64, ls: i64, depth: i64) -> Vec<Val> {
+    if (i >= n) {
+        vec![i, ln, ls]
+    } else {
+        let c = al_at(s, i);
+        if (depth == 0) {
+            if ((c == 40) || (c == 91)) {
+                xac_warn_skip_sexp(s, al_wrap((i + 1)), n, ln, ls, 1)
+            } else if (c == 34) {
+                xac_warn_skip_str(s, al_wrap((i + 1)), n, ln, ls)
+            } else if (c == 124) {
+                let r = xac_warn_read_pipe_sym(s, al_wrap((i + 1)), n, ln, ls, None);
+                vec![al_at(r, 0), al_at(r, 1), al_at(r, 2)]
+            } else if al_truthy(&(xac_warn_sym_ch_p(c))) {
+                vec![xac_warn_sym_end(s, i, n), ln, ls]
+            } else {
+                vec![al_wrap((i + 1)), ln, ls]
+            }
+        } else if (c == 10) {
+            xac_warn_skip_sexp(s, al_wrap((i + 1)), n, al_wrap((ln + 1)), al_wrap((i + 1)), depth)
+        } else if (c == 59) {
+            let nl = string_find(s, "\n", i);
+            if (nl < 0) {
+                vec![n, ln, ls]
+            } else {
+                xac_warn_skip_sexp(s, al_wrap((nl + 1)), n, al_wrap((ln + 1)), al_wrap((nl + 1)), depth)
+            }
+        } else if (c == 34) {
+            let r = xac_warn_skip_str(s, al_wrap((i + 1)), n, ln, ls);
+            xac_warn_skip_sexp(s, al_at(r, 0), n, al_at(r, 1), al_at(r, 2), depth)
+        } else if (c == 124) {
+            let r = xac_warn_read_pipe_sym(s, al_wrap((i + 1)), n, ln, ls, None);
+            xac_warn_skip_sexp(s, al_at(r, 0), n, al_at(r, 1), al_at(r, 2), depth)
+        } else if ((c == 40) || (c == 91)) {
+            xac_warn_skip_sexp(s, al_wrap((i + 1)), n, ln, ls, al_wrap((depth + 1)))
+        } else if ((c == 41) || (c == 93)) {
+            if (depth == 1) {
+                vec![al_wrap((i + 1)), ln, ls]
+            } else {
+                xac_warn_skip_sexp(s, al_wrap((i + 1)), n, ln, ls, al_wrap((depth - 1)))
+            }
+        } else {
+            xac_warn_skip_sexp(s, al_wrap((i + 1)), n, ln, ls, depth)
+        }
+    }
+}
+
+/// True when `kw` introduces a top-level or impl function/macro definition.
+// local
+fn xac_warn_def_kw_p(kw: String) -> bool {
+    (
+        (kw == "def") ||
+        ((kw == "def-") || ((kw == "defun") || ((kw == "defun-local") || (kw == "defmacro"))))
+    )
+}
+
+/// Match `(def <fn> ...)` or `(def (<fn> ...) ...)` at opening `(` offset `i`, returning header loc or body start `(vec i ln ls)`.
+// local
+fn xac_warn_match_def_at(s: String, fn_: String, want_hdr: bool, i: i64, n: i64, ln: i64, ls: i64) -> Val {
+    let w1 = xac_warn_skip_ws(s, al_wrap((i + 1)), n, ln, ls);
+    let kw = xac_warn_read_sym(s, al_at(w1, 0), n, al_at(w1, 1), al_at(w1, 2));
+    if (kw.is_none() || (!(al_truthy(&(xac_warn_def_kw_p(al_at(kw, 0))))))) {
+        None
+    } else {
+        let w2 = xac_warn_skip_ws(s, al_at(kw, 4), n, al_at(kw, 5), al_at(kw, 6));
+        let j = al_at(w2, 0);
+        let gen = ((j < n) && (al_at(s, j) == 40));
+        let w3 = if al_truthy(&(gen)) {
+            xac_warn_skip_ws(s, al_wrap((j + 1)), n, al_at(w2, 1), al_at(w2, 2))
+        } else {
+            w2
+        };
+        let nm = xac_warn_read_sym(s, al_at(w3, 0), n, al_at(w3, 1), al_at(w3, 2));
+        if (nm.is_none() || (!(al_at(nm, 0) == fn_))) {
+            None
+        } else if al_truthy(&(want_hdr)) {
+            vec![al_at(nm, 1), al_at(nm, 2), al_at(nm, 3)]
+        } else {
+            let after_hdr = if al_truthy(&(gen)) {
+                xac_warn_skip_sexp(s, j, n, al_at(w2, 1), al_at(w2, 2), 0)
+            } else {
+                vec![al_at(nm, 4), al_at(nm, 5), al_at(nm, 6)]
+            };
+            let wp = xac_warn_skip_ws(s, al_at(after_hdr, 0), n, al_at(after_hdr, 1), al_at(after_hdr, 2));
+            xac_warn_skip_sexp(s, al_at(wp, 0), n, al_at(wp, 1), al_at(wp, 2), 0)
+        }
+    }
+}
+
+/// Scan `s` for `(def* fn ...)` (respecting strings/comments/`|...|`), returning header loc or post-params body start.
+// local
+fn xac_warn_find_def(s: String, fn_: String, want_hdr: bool, i: i64, n: i64, ln: i64, ls: i64) -> Val {
+    if (i >= n) {
+        None
+    } else {
+        let c = al_at(s, i);
+        if (c == 10) {
+            xac_warn_find_def(s, fn_, want_hdr, al_wrap((i + 1)), n, al_wrap((ln + 1)), al_wrap((i + 1)))
+        } else if (c == 59) {
+            let nl = string_find(s, "\n", i);
+            if (nl < 0) {
+                None
+            } else {
+                xac_warn_find_def(s, fn_, want_hdr, al_wrap((nl + 1)), n, al_wrap((ln + 1)), al_wrap((nl + 1)))
+            }
+        } else if (c == 34) {
+            let r = xac_warn_skip_str(s, al_wrap((i + 1)), n, ln, ls);
+            xac_warn_find_def(s, fn_, want_hdr, al_at(r, 0), n, al_at(r, 1), al_at(r, 2))
+        } else if (c == 124) {
+            let r = xac_warn_read_pipe_sym(s, al_wrap((i + 1)), n, ln, ls, None);
+            xac_warn_find_def(s, fn_, want_hdr, al_at(r, 0), n, al_at(r, 1), al_at(r, 2))
+        } else if (c == 40) {
+            let hit = xac_warn_match_def_at(s, fn_, want_hdr, i, n, ln, ls);
+            if al_truthy(&(hit)) {
+                hit
+            } else {
+                xac_warn_find_def(s, fn_, want_hdr, al_wrap((i + 1)), n, ln, ls)
+            }
+        } else {
+            xac_warn_find_def(s, fn_, want_hdr, al_wrap((i + 1)), n, ln, ls)
+        }
+    }
+}
+
+/// Scan `s` for `(import mod-nm ...)`, returning `(vec start-i ln col)` of `mod-nm` or nil.
+// local
+fn xac_warn_find_import(s: String, mod_nm: String, i: i64, n: i64, ln: i64, ls: i64) -> Val {
+    if (i >= n) {
+        None
+    } else {
+        let c = al_at(s, i);
+        if (c == 10) {
+            xac_warn_find_import(s, mod_nm, al_wrap((i + 1)), n, al_wrap((ln + 1)), al_wrap((i + 1)))
+        } else if (c == 59) {
+            let nl = string_find(s, "\n", i);
+            if (nl < 0) {
+                None
+            } else {
+                xac_warn_find_import(s, mod_nm, al_wrap((nl + 1)), n, al_wrap((ln + 1)), al_wrap((nl + 1)))
+            }
+        } else if (c == 34) {
+            let r = xac_warn_skip_str(s, al_wrap((i + 1)), n, ln, ls);
+            xac_warn_find_import(s, mod_nm, al_at(r, 0), n, al_at(r, 1), al_at(r, 2))
+        } else if (c == 124) {
+            let r = xac_warn_read_pipe_sym(s, al_wrap((i + 1)), n, ln, ls, None);
+            xac_warn_find_import(s, mod_nm, al_at(r, 0), n, al_at(r, 1), al_at(r, 2))
+        } else if (c == 40) {
+            let w1 = xac_warn_skip_ws(s, al_wrap((i + 1)), n, ln, ls);
+            let kw = xac_warn_read_sym(s, al_at(w1, 0), n, al_at(w1, 1), al_at(w1, 2));
+            if (al_truthy(&(kw)) && (al_at(kw, 0) == "import")) {
+                let w2 = xac_warn_skip_ws(s, al_at(kw, 4), n, al_at(kw, 5), al_at(kw, 6));
+                let nm = xac_warn_read_sym(s, al_at(w2, 0), n, al_at(w2, 1), al_at(w2, 2));
+                if (al_truthy(&(nm)) && (al_at(nm, 0) == mod_nm)) {
+                    vec![al_at(nm, 1), al_at(nm, 2), al_at(nm, 3)]
+                } else {
+                    xac_warn_find_import(s, mod_nm, al_wrap((i + 1)), n, ln, ls)
+                }
+            } else {
+                xac_warn_find_import(s, mod_nm, al_wrap((i + 1)), n, ln, ls)
+            }
+        } else {
+            xac_warn_find_import(s, mod_nm, al_wrap((i + 1)), n, ln, ls)
+        }
+    }
+}
+
 /// Find `(vec start-i line col end-i end-ln end-ls)` of standalone symbol `sym` (bare or `|...|`) starting at `i`.
 // local
 fn xac_warn_find_tok(s: String, sym_2: String, i: i64, n: i64, ln: i64, ls: i64, need_lp: bool) -> Val {
@@ -3618,8 +3960,8 @@ fn xac_warn_find_tok(s: String, sym_2: String, i: i64, n: i64, ln: i64, ls: i64,
                 xac_warn_find_tok(s, sym_2, al_wrap((nl + 1)), n, al_wrap((ln + 1)), al_wrap((nl + 1)), need_lp)
             }
         } else if (c == 34) {
-            let r = xac_warn_skip_str(s, al_wrap((i + 1)), n, ln);
-            xac_warn_find_tok(s, sym_2, head(r), n, tail(r), (if (tail(r) == ln) { ls } else { head(r) }), need_lp)
+            let r = xac_warn_skip_str(s, al_wrap((i + 1)), n, ln, ls);
+            xac_warn_find_tok(s, sym_2, al_at(r, 0), n, al_at(r, 1), al_at(r, 2), need_lp)
         } else if (c == 124) {
             let r = xac_warn_read_pipe_sym(s, al_wrap((i + 1)), n, ln, ls, None);
             let tok = string_downcase(al_at(r, 3));
@@ -3644,38 +3986,56 @@ fn xac_warn_find_tok(s: String, sym_2: String, i: i64, n: i64, ln: i64, ls: i64,
     }
 }
 
-/// Locate `(vec line col)` for a warning `(vec kind sym msg fn)` in source text `src`.
+/// Locate `(vec line col)` for a warning `(vec kind sym msg fn tag)` in source text `src`.
 // local
 fn xac_warn_locate(src: String, w: Vec<Val>) -> Vec<Val> {
     let n = src.len();
-    let kind = al_at(w, 0);
     let sym_2 = al_at(w, 1);
     let fn_ = al_at(w, 3);
-    let fn_hit = (if (fn_.len() > 0) { xac_warn_find_tok(src, fn_, 0, n, 1, 0, None) } else { None });
-    let i0 = (if al_truthy(&(fn_hit)) { al_at(fn_hit, 0) } else { 0 });
-    let ln0 = (if al_truthy(&(fn_hit)) { al_at(fn_hit, 1) } else { 1 });
-    let ls0 = if al_truthy(&(fn_hit)) {
-        al_wrap((al_at(fn_hit, 0) - al_wrap((al_at(fn_hit, 2) - 1))))
-    } else {
-        0
-    };
-    let h1 = xac_warn_find_tok(src, sym_2, i0, n, ln0, ls0, (fn_.len() > 0));
-    let hit = if ((kind == "shadow") && al_truthy(&(h1))) {
-        al_or(xac_warn_find_tok(src, sym_2, al_at(h1, 3), n, al_at(h1, 4), al_at(h1, 5), true), || h1)
-    } else {
-        if al_truthy(&(h1)) {
-            h1
+    let tag = al_at(w, 4);
+    if al_eq(tag, sym("import")) {
+        let hit = al_or(
+            xac_warn_find_import(src, sym_2, 0, n, 1, 0),
+            || xac_warn_find_tok(src, sym_2, 0, n, 1, 0, None)
+        );
+        if al_truthy(&(hit)) {
+            vec![al_at(hit, 1), al_at(hit, 2)]
         } else {
-            al_or(
-                xac_warn_find_tok(src, sym_2, i0, n, ln0, ls0, None),
-                || xac_warn_find_tok(src, sym_2, 0, n, 1, 0, None)
-            )
+            vec![1, 1]
         }
-    };
-    if al_truthy(&(hit)) {
-        vec![al_at(hit, 1), al_at(hit, 2)]
+    } else if al_eq(tag, sym("def")) {
+        let hit = al_or(
+            xac_warn_find_def(src, sym_2, true, 0, n, 1, 0),
+            || xac_warn_find_tok(src, sym_2, 0, n, 1, 0, None)
+        );
+        if al_truthy(&(hit)) {
+            vec![al_at(hit, 1), al_at(hit, 2)]
+        } else {
+            vec![1, 1]
+        }
     } else {
-        vec![1, 1]
+        let bpos = (if (fn_.len() > 0) { xac_warn_find_def(src, fn_, None, 0, n, 1, 0) } else { None });
+        let i0 = (if al_truthy(&(bpos)) { al_at(bpos, 0) } else { 0 });
+        let ln0 = (if al_truthy(&(bpos)) { al_at(bpos, 1) } else { 1 });
+        let ls0 = (if al_truthy(&(bpos)) { al_at(bpos, 2) } else { 0 });
+        let h1 = xac_warn_find_tok(src, sym_2, i0, n, ln0, ls0, (fn_.len() > 0));
+        let hit = if (al_eq(tag, sym("shadow-local")) && al_truthy(&(h1))) {
+            al_or(xac_warn_find_tok(src, sym_2, al_at(h1, 3), n, al_at(h1, 4), al_at(h1, 5), true), || h1)
+        } else {
+            if al_truthy(&(h1)) {
+                h1
+            } else {
+                al_or(
+                    xac_warn_find_tok(src, sym_2, i0, n, ln0, ls0, None),
+                    || xac_warn_find_tok(src, sym_2, 0, n, 1, 0, None)
+                )
+            }
+        };
+        if al_truthy(&(hit)) {
+            vec![al_at(hit, 1), al_at(hit, 2)]
+        } else {
+            vec![1, 1]
+        }
     }
 }
 
@@ -3709,12 +4069,13 @@ pub fn xac_warn_analyze_src(src: String, mask: i64) -> Vec<Vec<Val>> {
             let forms = head(fl);
             let exps = tail(fl);
             let macs = xac_warn_collect_local_macros(forms, HashMap::new());
+            let ctors = xac_warn_collect_ctors(forms, HashMap::new());
             let top_ws = if (!((mask & 1) == 0)) {
                 xac_warn_top_unused(forms, xac_warn_count_forms(forms, HashMap::new()), exps, None)
             } else {
                 None
             };
-            let fn_ws = xac_warn_walk_defs(forms, mask, macs, None);
+            let fn_ws = xac_warn_walk_defs(forms, mask, cons(macs, ctors), None);
             xac_warn_attach_locs(src, append(top_ws, fn_ws), None)
         }
     }
@@ -3745,7 +4106,7 @@ fn xac_warn_rep(ch: String, n: i64, acc: XacStrList) -> String {
     if (n <= 0) {
         bytes_concat(acc)
     } else {
-        xac_warn_rep(ch, al_wrap((n - 1)), cons(ch, acc))
+        xac_warn_rep(ch, al_wrap(((if (n > 256) { 256 } else { n }) - 1)), cons(ch, acc))
     }
 }
 
