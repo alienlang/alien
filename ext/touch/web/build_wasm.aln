@@ -519,21 +519,44 @@
 (def- executable ((name str)) -> (? str) (!fs-ro !exec)
   (if (s/starts-with name "/") (if (sh/exec-p name) name nil) (sh/which name)))
 
+;; Extract the colon-separated `programs:` directories from `cc --print-search-dirs` output.
+(def- search-program-dirs ((lines (list str))) -> (list str)
+  (if (null lines)
+    nil
+    (let ((line (s/trim (car lines))))
+      (if (s/starts-with line "programs: =")
+        (s/split-char (sub line 11 (len line)) 58)
+        (search-program-dirs (cdr lines))))))
+
+;; Return the first executable `wasm-ld` directly inside dirs.
+(def- first-wasm-ld ((dirs (list str))) -> (? str) !fs-ro
+  (if (null dirs)
+    nil
+    (let* ((d (s/trim (car dirs)))
+           (cand (if (equal d "") "" (cat d "/wasm-ld"))))
+      (if (and (not (equal cand "")) (sh/exec-p cand)) cand (first-wasm-ld (cdr dirs))))))
+
+;; Find a wasm-ld bundled inside cc's own toolchain program directories, ignoring PATH.
+(def- find-bundled-linker ((cc str)) -> (? str) (!fs-ro !exec)
+  (let* ((r (sh/exec-cmd (list cc "--print-search-dirs") ""))
+         (dirs (if (= (at r 0) 0) (search-program-dirs (s/split-lines (at r 1))) nil)))
+    (if (not (null dirs)) (first-wasm-ld dirs) (first-wasm-ld (list (sh/dirname cc))))))
+
 ;; Try the candidate compiler's bundled linker before a generic PATH lookup.
-;; When bundled-only is true, require an absolute bundled wasm-ld path so a
-;; newer host clang does not accidentally pair with an unrelated PATH ld.lld.
+;; When bundled-only is true, require a wasm-ld inside cc's own toolchain dirs so
+;; a host clang without lld does not pair with an unrelated PATH wasm-ld.
 (def- find-linker ((cc str) (bundled-only bool)) -> (? str) (!fs-ro !exec)
   (let ((override (sh/getenv-or "ALIEN_WASM_LD" "")))
     (if (not (equal override ""))
       (executable override)
-      (let* ((r (sh/exec-cmd (list cc "--print-prog-name=wasm-ld") ""))
-             (name (s/trim (at r 1)))
-             (bundled (and (= (at r 0) 0) (s/starts-with name "/") (executable name))))
+      (let ((bundled (find-bundled-linker cc)))
         (cond
           (bundled bundled)
           (bundled-only nil)
           (t
-           (or (and (= (at r 0) 0) (not (equal name "")) (executable name)) (executable "wasm-ld"))))))))
+           (let* ((r (sh/exec-cmd (list cc "--print-prog-name=wasm-ld") ""))
+                  (name (s/trim (at r 1))))
+             (or (and (= (at r 0) 0) (not (equal name "")) (executable name)) (executable "wasm-ld")))))))))
 
 ;; Scan candidates for a complete clang+wasm-ld pair, preferring bundled pairs first.
 (def- find-toolchain-pass ((candidates (list str)) (bundled-only bool)) -> (tuple str str) (!fs-ro !exec)
