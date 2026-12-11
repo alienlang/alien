@@ -1,4 +1,5 @@
 import XCTest
+import AlienMediaCore
 @testable import AlienMedia
 
 final class AlienMediaTests: XCTestCase {
@@ -11,9 +12,37 @@ final class AlienMediaTests: XCTestCase {
         0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82
     ])
 
+    /// Resolves the expected AMM profile ("decode" vs "full").
+    /// Setting AMM_TEST_PROFILE=full in CI fails loudly if probe/decodeRegion/extractMeta return profileDisabled.
+    private static let expectedProfile: String = {
+        if let env = ProcessInfo.processInfo.environment["AMM_TEST_PROFILE"]?.lowercased(),
+           env == "decode" || env == "full" {
+            return env
+        }
+        do {
+            _ = try AlienMedia.encode(
+                pixels: Data([0, 0, 0, 255]),
+                width: 1,
+                height: 1,
+                pixelFormat: .rgba8,
+                format: .png
+            )
+            return "full"
+        } catch AlienMediaError.profileDisabled {
+            return "decode"
+        } catch {
+            return "full"
+        }
+    }()
+
+    private static var isDecodeOnlyProfile: Bool {
+        expectedProfile == "decode"
+    }
+
     func testAbiAndDecodeTinyPng() throws {
         XCTAssertEqual(AlienMedia.abiVersion, 1)
         let lim = AlienMedia.defaultLimits()
+        XCTAssertEqual(Int(lim.struct_size), MemoryLayout<AmmLimits>.size)
         XCTAssertEqual(lim.max_frames, 64)
         XCTAssertEqual(try AlienMedia.exifOrientation(Self.tinyPng), 1)
 
@@ -23,6 +52,23 @@ final class AlienMediaTests: XCTestCase {
         XCTAssertEqual(img.channels, 4)
         XCTAssertEqual(img.pixelFormat, .rgba8)
         XCTAssertEqual(img.pixels.count, 4)
+
+        var badLim = AlienMedia.defaultLimits()
+        badLim.struct_size = 0
+        XCTAssertThrowsError(try AlienMedia.decode(Self.tinyPng, limits: badLim)) { err in
+            guard case AlienMediaError.invalidArg = err else {
+                return XCTFail("expected invalidArg for bad AmmLimits.struct_size, got \(err)")
+            }
+        }
+        if !Self.isDecodeOnlyProfile {
+            XCTAssertThrowsError(
+                try AlienMedia.decodeRegion(Self.tinyPng, x: 0, y: 0, width: 1, height: 1, limits: badLim)
+            ) { err in
+                guard case AlienMediaError.invalidArg = err else {
+                    return XCTFail("expected invalidArg for bad AmmLimits.struct_size in decodeRegion, got \(err)")
+                }
+            }
+        }
     }
 
     private static let minimalGif = Data([
@@ -83,6 +129,18 @@ final class AlienMediaTests: XCTestCase {
         return out
     }
 
+    private static func assertProfileOrInvalidArg(_ err: Error, context: String) {
+        if Self.isDecodeOnlyProfile {
+            guard case AlienMediaError.profileDisabled = err else {
+                return XCTFail("expected profileDisabled for \(context) in decode profile, got \(err)")
+            }
+        } else {
+            guard case AlienMediaError.invalidArg = err else {
+                return XCTFail("expected invalidArg for \(context) in full profile, got \(err)")
+            }
+        }
+    }
+
     func testInvalidInputsThrowWithoutTrapping() {
         XCTAssertThrowsError(try AlienMedia.exifOrientation(Data())) { err in
             guard case AlienMediaError.invalidArg(let msg) = err else {
@@ -97,27 +155,19 @@ final class AlienMediaTests: XCTestCase {
             XCTAssertFalse(msg.isEmpty)
         }
         XCTAssertThrowsError(try AlienMedia.probe(Data())) { err in
-            guard case AlienMediaError.invalidArg = err else {
-                return XCTFail("expected invalidArg for empty probe, got \(err)")
-            }
+            Self.assertProfileOrInvalidArg(err, context: "empty probe")
         }
         XCTAssertThrowsError(try AlienMedia.extractMeta(Data())) { err in
-            guard case AlienMediaError.invalidArg = err else {
-                return XCTFail("expected invalidArg for empty extractMeta, got \(err)")
-            }
+            Self.assertProfileOrInvalidArg(err, context: "empty extractMeta")
         }
         XCTAssertThrowsError(try AlienMedia.decodeRegion(Data(), x: 0, y: 0, width: 1, height: 1)) { err in
-            guard case AlienMediaError.invalidArg = err else {
-                return XCTFail("expected invalidArg for empty decodeRegion, got \(err)")
-            }
+            Self.assertProfileOrInvalidArg(err, context: "empty decodeRegion")
         }
         for (rx, ry, rw, rh) in [(-1, 0, 1, 1), (0, -1, 1, 1), (0, 0, 0, 1), (0, 0, 1, 0)] {
             XCTAssertThrowsError(
                 try AlienMedia.decodeRegion(Self.tinyPng, x: rx, y: ry, width: rw, height: rh)
             ) { err in
-                guard case AlienMediaError.invalidArg = err else {
-                    return XCTFail("expected invalidArg for region (\(rx),\(ry),\(rw),\(rh)), got \(err)")
-                }
+                Self.assertProfileOrInvalidArg(err, context: "region (\(rx),\(ry),\(rw),\(rh))")
             }
         }
         let px = Data([0, 0, 0, 255])
@@ -131,20 +181,27 @@ final class AlienMediaTests: XCTestCase {
                     format: .png
                 )
             ) { err in
-                guard case AlienMediaError.invalidArg = err else {
-                    return XCTFail("expected invalidArg for width=\(badW), got \(err)")
-                }
+                Self.assertProfileOrInvalidArg(err, context: "encode width=\(badW)")
             }
         }
     }
 
     func testProbeContainers() throws {
-        let pngProbe: AlienMediaProbe
-        do {
-            pngProbe = try AlienMedia.probe(Self.tinyPng)
-        } catch AlienMediaError.profileDisabled {
+        if Self.isDecodeOnlyProfile {
+            XCTAssertThrowsError(try AlienMedia.probe(Self.tinyPng)) { err in
+                guard case AlienMediaError.profileDisabled = err else {
+                    return XCTFail("expected profileDisabled for probe(tinyPng), got \(err)")
+                }
+            }
+            XCTAssertThrowsError(try AlienMedia.probe(Data())) { err in
+                guard case AlienMediaError.profileDisabled = err else {
+                    return XCTFail("expected profileDisabled for probe(Data()), got \(err)")
+                }
+            }
             return
         }
+
+        let pngProbe = try AlienMedia.probe(Self.tinyPng)
         XCTAssertEqual(pngProbe.format, .png)
         XCTAssertEqual(pngProbe.width, 1)
         XCTAssertEqual(pngProbe.height, 1)
@@ -153,8 +210,6 @@ final class AlienMediaTests: XCTestCase {
         XCTAssertFalse(pngProbe.interlaced)
         XCTAssertFalse(pngProbe.progressive)
         XCTAssertEqual(pngProbe.orientation, 1)
-        XCTAssertTrue(pngProbe.hasAlpha)
-        XCTAssertFalse(pngProbe.isAnimated)
 
         let gifProbe = try AlienMedia.probe(Self.minimalGif)
         XCTAssertEqual(gifProbe.format, .gif)
@@ -166,7 +221,6 @@ final class AlienMediaTests: XCTestCase {
         XCTAssertEqual(bmpProbe.width, 2)
         XCTAssertEqual(bmpProbe.height, 2)
         XCTAssertEqual(bmpProbe.channels, 3)
-        XCTAssertFalse(bmpProbe.hasAlpha)
 
         let jpgProbe = try AlienMedia.probe(Self.minimalProgressiveJpeg)
         XCTAssertEqual(jpgProbe.format, .jpeg)
@@ -178,10 +232,23 @@ final class AlienMediaTests: XCTestCase {
         XCTAssertEqual(animProbe.format, .webpAnimated)
         XCTAssertEqual(animProbe.width, 5)
         XCTAssertEqual(animProbe.height, 4)
-        XCTAssertTrue(animProbe.isAnimated)
     }
 
     func testDecodeRegionMatchesFullDecodeAndRejectsOOB() throws {
+        if Self.isDecodeOnlyProfile {
+            XCTAssertThrowsError(try AlienMedia.decodeRegion(Self.tinyPng, x: 0, y: 0, width: 1, height: 1)) { err in
+                guard case AlienMediaError.profileDisabled = err else {
+                    return XCTFail("expected profileDisabled for decodeRegion(tinyPng), got \(err)")
+                }
+            }
+            XCTAssertThrowsError(try AlienMedia.decodeRegion(Data(), x: 0, y: 0, width: 1, height: 1)) { err in
+                guard case AlienMediaError.profileDisabled = err else {
+                    return XCTFail("expected profileDisabled for decodeRegion(Data()), got \(err)")
+                }
+            }
+            return
+        }
+
         let w = 8
         let h = 4
         var rgba = Data(count: w * h * 4)
@@ -194,18 +261,13 @@ final class AlienMediaTests: XCTestCase {
                 rgba[off + 3] = 255
             }
         }
-        let encodedPng: Data
-        do {
-            encodedPng = try AlienMedia.encode(
-                pixels: rgba,
-                width: w,
-                height: h,
-                pixelFormat: .rgba8,
-                format: .png
-            )
-        } catch AlienMediaError.profileDisabled {
-            return
-        }
+        let encodedPng = try AlienMedia.encode(
+            pixels: rgba,
+            width: w,
+            height: h,
+            pixelFormat: .rgba8,
+            format: .png
+        )
 
         let full = try AlienMedia.decode(encodedPng)
         let reg = try AlienMedia.decodeRegion(encodedPng, x: 2, y: 1, width: 5, height: 3)
@@ -243,12 +305,21 @@ final class AlienMediaTests: XCTestCase {
     }
 
     func testExtractMetaIccExifXmp() throws {
-        let plainMeta: AlienMediaMeta
-        do {
-            plainMeta = try AlienMedia.extractMeta(Self.tinyPng)
-        } catch AlienMediaError.profileDisabled {
+        if Self.isDecodeOnlyProfile {
+            XCTAssertThrowsError(try AlienMedia.extractMeta(Self.tinyPng)) { err in
+                guard case AlienMediaError.profileDisabled = err else {
+                    return XCTFail("expected profileDisabled for extractMeta(tinyPng), got \(err)")
+                }
+            }
+            XCTAssertThrowsError(try AlienMedia.extractMeta(Data())) { err in
+                guard case AlienMediaError.profileDisabled = err else {
+                    return XCTFail("expected profileDisabled for extractMeta(Data()), got \(err)")
+                }
+            }
             return
         }
+
+        let plainMeta = try AlienMedia.extractMeta(Self.tinyPng)
         XCTAssertNil(plainMeta.icc)
         XCTAssertNil(plainMeta.exif)
         XCTAssertNil(plainMeta.xmp)

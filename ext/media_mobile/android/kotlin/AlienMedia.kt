@@ -39,13 +39,7 @@ object AlienMedia {
         val interlaced: Boolean,
         val progressive: Boolean,
         val orientation: Int,
-    ) {
-        val hasAlpha: Boolean
-            get() = channels == 2 || channels == 4
-
-        val isAnimated: Boolean
-            get() = format == FMT_WEBP_ANIM
-    }
+    )
 
     data class MediaMeta(
         val icc: ByteArray?,
@@ -101,10 +95,9 @@ object AlienMedia {
         y: Int,
         width: Int,
         height: Int,
-        autoOrient: Boolean = false,
     ): DecodedImage {
         val meta = IntArray(6)
-        val pixels = nativeDecodeRegion(data, x, y, width, height, autoOrient, meta)
+        val pixels = nativeDecodeRegion(data, x, y, width, height, meta)
         return DecodedImage(
             pixels = pixels,
             width = meta[0],
@@ -152,7 +145,6 @@ object AlienMedia {
         y: Int,
         w: Int,
         h: Int,
-        autoOrient: Boolean,
         outMeta6: IntArray,
     ): ByteArray
     @JvmStatic private external fun nativeExtractMeta(data: ByteArray): Array<ByteArray?>
