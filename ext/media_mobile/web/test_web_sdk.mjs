@@ -946,6 +946,32 @@ assert.ok(jpegFixture.length > 20 && jpegFixture[0] === 0xff && jpegFixture[1] =
     'extract_meta exact-fit must succeed',
   );
 
+  // Repeated size-discovery retries must pass size to alien_wasm_free and reuse the exact freed block (zero leak)
+  {
+    const mSmall = new AlienMediaWasm(fullMod, { expectedProfile: 1, inCap: 65536, outCap: 16 });
+    const allocs = [];
+    const origAlloc = mSmall._exports.alien_wasm_alloc;
+    mSmall._exports.alien_wasm_alloc = (n) => {
+      const p = origAlloc(n);
+      allocs.push([Number(p) >>> 0, Number(n)]);
+      return p;
+    };
+    try {
+      for (let i = 0; i < 3; i += 1) {
+        const reg = mSmall.decodeRegion(jpgExif, 1, 1, 5, 4);
+        assert.equal(reg.width, 5);
+        assert.equal(reg.height, 4);
+        assert.equal(reg.pixels.byteLength, 60);
+      }
+      assert.equal(allocs.length, 3, 'expected 3 temporary retry allocations');
+      assert.equal(allocs[0][0], allocs[1][0], '2nd retry must reuse freed block from 1st retry');
+      assert.equal(allocs[1][0], allocs[2][0], '3rd retry must reuse freed block from 2nd retry');
+    } finally {
+      mSmall._exports.alien_wasm_alloc = origAlloc;
+      mSmall.dispose();
+    }
+  }
+
   // Live OOB trap (0n sentinel) on all 3 Wave 12 exports
   const oobPtr = e.memory.buffer.byteLength - 1;
   assert.equal(e.amm_wasm_probe(oobPtr, 2n, meta8Ptr), 0n);

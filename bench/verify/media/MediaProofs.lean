@@ -5233,4 +5233,29 @@ theorem p19_tile_work_mem_caps (iw sbpp scnt mv mwb : Int)
 #print axioms p19_strip_height_progress
 #print axioms p19_tile_work_mem_caps
 
+private theorem p17_nonvacuous_witness :
+    aTruth (webp_anim_enc_geom_anim_dims_ok_p (AVal.int 64) (AVal.int 64) (AVal.int 16383) (AVal.int 16383) (AVal.int 16777216)) = true ∧
+    webp_anim_enc_geom_anim_rect_ok_p_typed 64 64 2 4 16 16 = true ∧
+    aTruth (webp_anim_enc_geom_anim_duration_ok_p (AVal.int 100)) = true ∧
+    aTruth (webp_anim_enc_geom_anim_cum_dur_ok_p (AVal.int 1000) (AVal.int 100)) = true ∧
+    webp_anim_enc_geom_anim_frame_budget_ok_p_typed 0 16 0 4096 65536 0 1024 65536 = true ∧
+    webp_anim_enc_geom_anim_riff_chunk_size_int 13 = 22 := by
+  decide
+
+private theorem p18_nonvacuous_witness :
+    aTruth (media_meta_geom_meta_icc_seq_ok_p (AVal.int 1) (AVal.int 2)) = true ∧
+    aTruth (media_meta_geom_meta_icc_total_ok_p (AVal.int 100) (AVal.int 200) (AVal.int 4194304)) = true ∧
+    aTruth (media_meta_geom_meta_chunk_len_ok_p (AVal.int 256) (AVal.int 1048576)) = true ∧
+    aTruth (media_meta_geom_meta_jpeg_seg_len_ok_p (AVal.int 100) (AVal.int 6)) = true := by
+  decide
+
+private theorem p19_nonvacuous_witness :
+    media_tile_geom_roi_valid_p_typed 64 64 4 4 16 16 = true ∧
+    aTruth (media_tile_geom_roi_admit_p (AVal.int 16) (AVal.int 16) (AVal.int 3) (AVal.int 1024) (AVal.int 4096)) = true ∧
+    media_tile_geom_roi_pixel_offset_ok_p_typed 16 16 3 4 5 = true ∧
+    media_tile_geom_strip_height_for_int 64 0 16 = 16 ∧
+    media_tile_geom_tile_png_work_mem_ok_p_typed 8000 3 16 16777216 = true ∧
+    media_tile_geom_tile_jpeg_work_mem_ok_p_typed 8000 2 16777216 = true := by
+  decide
+
 end MediaProofs

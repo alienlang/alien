@@ -245,11 +245,16 @@ static void test_profile_decode_only(void) {
     pr.struct_size = (uint32_t)sizeof(AmmProbe);
     CHECK(amm_probe(k_tiny_png, sizeof(k_tiny_png), &pr) == AMM_ERR_PROFILE_DISABLED);
     CHECK(pr.width == 777u);
+    /* Profile-0 stub returns AMM_ERR_PROFILE_DISABLED immediately after out validation (even on overlapping args) */
+    CHECK(amm_probe((const uint8_t *)&pr, sizeof(pr), &pr) == AMM_ERR_PROFILE_DISABLED);
+    CHECK(pr.width == 777u);
 
     AmmImage reg;
     amm_image_init(&reg);
     reg.width = 555u;
     CHECK(amm_decode_region(k_tiny_png, sizeof(k_tiny_png), 0u, 0u, 1u, 1u, NULL, &reg) == AMM_ERR_PROFILE_DISABLED);
+    CHECK(reg.width == 555u);
+    CHECK(amm_decode_region((const uint8_t *)&reg, sizeof(reg), 0u, 0u, 1u, 1u, NULL, &reg) == AMM_ERR_PROFILE_DISABLED);
     CHECK(reg.width == 555u);
     uint8_t dummy_byte = 0u;
     reg.data = &dummy_byte;
@@ -261,6 +266,8 @@ static void test_profile_decode_only(void) {
     amm_meta_init(&mt);
     mt.icc_len = 333u;
     CHECK(amm_extract_meta(k_tiny_png, sizeof(k_tiny_png), &mt) == AMM_ERR_PROFILE_DISABLED);
+    CHECK(mt.icc_len == 333u);
+    CHECK(amm_extract_meta((const uint8_t *)&mt, sizeof(mt), &mt) == AMM_ERR_PROFILE_DISABLED);
     CHECK(mt.icc_len == 333u);
     mt.icc_data = &dummy_byte;
     CHECK(amm_extract_meta(k_tiny_png, sizeof(k_tiny_png), &mt) == AMM_ERR_INVALID_ARG);
@@ -588,6 +595,49 @@ static void test_profile_full(void) {
         amm_meta_free(&meta);
         CHECK(meta.struct_size == (uint32_t)sizeof(AmmMeta) && meta.exif_data == NULL && meta.exif_len == 0u);
         amm_meta_free(&meta); /* idempotent */
+#ifdef AMM_TESTING
+        /* Partial 3-slot allocation failure cleanup: inject OOM on slot 1 (EXIF) and slot 2 (XMP) */
+        extern void amm_test_set_fail_meta_slot(int slot);
+        static const uint8_t icc_hdr[14] = {
+            'I','C','C','_','P','R','O','F','I','L','E',0,1,1
+        };
+        static const uint8_t xmp_hdr[29] = "http://ns.adobe.com/xap/1.0/";
+        static const uint8_t xmp_body[13] = "<x:xmpmeta/>";
+        size_t icc_seg = 2u + 2u + 14u + 16u;
+        size_t xmp_seg = 2u + 2u + 29u + 13u;
+        uint8_t *j3 = (uint8_t *)malloc(o6_len + icc_seg + xmp_seg);
+        CHECK(j3 != NULL);
+        size_t p3 = 0u;
+        j3[p3++] = 0xFFu; j3[p3++] = 0xD8u;
+        j3[p3++] = 0xFFu; j3[p3++] = 0xE2u; j3[p3++] = 0u; j3[p3++] = (uint8_t)(2u + 14u + 16u);
+        memcpy(j3 + p3, icc_hdr, 14u); p3 += 14u;
+        memset(j3 + p3, 0x41, 16u); p3 += 16u;
+        j3[p3++] = 0xFFu; j3[p3++] = 0xE1u; j3[p3++] = 0u; j3[p3++] = (uint8_t)(2u + 29u + 13u);
+        memcpy(j3 + p3, xmp_hdr, 29u); p3 += 29u;
+        memcpy(j3 + p3, xmp_body, 13u); p3 += 13u;
+        memcpy(j3 + p3, o6 + 2u, o6_len - 2u);
+        size_t j3_len = p3 + (o6_len - 2u);
+
+        for (int fail_slot = 1; fail_slot <= 2; ++fail_slot) {
+            AmmMeta mf;
+            amm_meta_init(&mf);
+            amm_test_set_fail_meta_slot(fail_slot);
+            AmmError rcf = amm_extract_meta(j3, j3_len, &mf);
+            amm_test_set_fail_meta_slot(-1);
+            CHECK(rcf == AMM_ERR_OOM);
+            CHECK(mf.struct_size == (uint32_t)sizeof(AmmMeta));
+            CHECK(mf.icc_data == NULL && mf.exif_data == NULL && mf.xmp_data == NULL);
+            CHECK(mf.icc_len == 0u && mf.exif_len == 0u && mf.xmp_len == 0u);
+        }
+        AmmMeta m3;
+        amm_meta_init(&m3);
+        CHECK(amm_extract_meta(j3, j3_len, &m3) == AMM_OK);
+        CHECK(m3.icc_data != NULL && m3.icc_len == 16u);
+        CHECK(m3.exif_data != NULL && m3.exif_len == 26u);
+        CHECK(m3.xmp_data != NULL && m3.xmp_len == 13u);
+        amm_meta_free(&m3);
+        free(j3);
+#endif
         free(o6);
     }
 }
