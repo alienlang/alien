@@ -1984,6 +1984,8 @@
       (vec repo need-cd "m8t3" (xrt-aln-script repo "tests/multi_target/m8_xao_wasm_stack_warn_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p9-a64-lib-simd-ffi" ""
       (vec repo need-cd "p9a64lib" (xrt-aln-script repo "tests/multi_target/p9_a64_lib_simd_ffi_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "p9-wasm-frame-f64-acr-obj" ""
+      (vec repo need-cd "p9t1" (xrt-aln-script repo "tests/multi_target/p9_wasm_frame_f64_acr_obj_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "m8-simd-copy-bce-a64" ""
       (vec repo need-cd "m8t4" (xrt-aln-script repo "tests/compiler/m8_simd_copy_bce_a64_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "o2-licm-loopsroa-soundness" ""

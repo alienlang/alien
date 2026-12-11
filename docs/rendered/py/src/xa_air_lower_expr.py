@@ -3791,7 +3791,7 @@ def xa_air_l_lower_ffi_cb(expr, in_tail, want_mv, kstk, st):
             return xa_air_l_cont([sym("err"), ("air-lower: ffi-callback trampoline label not registered for " + nth(1, cb))], kstk, st)
         else:
             st0 = xa_air_l_emit_ffi_sb_gate(xa_air_l_st_add_cap(st, 512))
-            ra = xa_air_l_emit1("cba", "i64", "l.sym.addr", [[sym("imm-sym"), lbl]], st0)
+            ra = xa_air_l_emit1_attrs("cba", "i64", "l.sym.addr", [[sym("imm-sym"), lbl]], [["cap", "ffi"]], st0)
             rv = xa_air_l_emit1(
                 "cbv",
                 "val",
@@ -3971,8 +3971,8 @@ def xa_air_lower_mod_forms_ext(mod_name, forms0, top_fn_name, pure_clo_verified,
             else:
                 fns0 = head(tail(lr))
                 data = tail(tail(lr))
-                fns = xa_air_l_fix_effects_opts(fns0, has_ext)
-                mattrs = (["target-independent", "privileged"] if al_truthy(has_ext) else ["target-independent"])
+                fns = xa_air_l_fix_effects_opts(fns0, None)
+                mattrs = ["target-independent"]
                 return xa_air_ok(xa_air_mk_mod(mn, data, fns, mattrs))
 
 # Internal wrapper forwarding module-form lowering with no external signatures.

@@ -4645,11 +4645,20 @@ fun xaAirVCheckOpCapsEff(op: Any?, args: Any?, attrs: Any?, src: Any?, privP: An
     val hasAttrEff = aeres.first
     val attrEff = aeres.second
     val extraCap = xaAirVOpExtraCap(info)
-    val ffiI2pP = (opstr == "l.i64.to.ptr" &&
-        run {
-            val ca = xaAirVGetAttr(attrs, "cap")
-            (ca != null && ca.second.toString() == "ffi")
-        })
+    val ffiI2pP = run {
+        val ca = xaAirVGetAttr(attrs, "cap")
+        (ca != null &&
+            ca.second.toString() == "ffi" &&
+            (opstr == "l.i64.to.ptr" ||
+                opstr == "call.ext" ||
+                (opstr == "l.sym.addr" &&
+                    pairp(args) &&
+                    xaAirVOpTag(args.first) == "imm-sym" &&
+                    run {
+                        val sn = xaAirVOpArg1(args.first).toString()
+                        (sn.length >= 11L && stringEqAt(sn, 0L, "__alien_cb_") != null)
+                    } != null)))
+    }
     val e0 = run {
         if (privP == null && ffiI2pP == null && !((opFlags and 1024L) == 0L)) {
             xaAirVPushErr(

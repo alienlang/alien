@@ -1930,7 +1930,7 @@ def xac_run_built(opts: XacOpts, bin_path: str, tmp_bin: bool, used_backend: str
                 xac_safe_unlink(bin_path)
             return nrc
 
-# Check whether --acr builds an object: Apple Mach-O, Android ELF64, or an x86-64-linux / aarch64-linux library ELF64.
+# Check whether --acr builds an object: Apple Mach-O, Android ELF64, or an x86-64-linux / aarch64-linux ELF64 object.
 def xac_acr_obj_target_p(opts: XacOpts) -> bool:
     return al_or(
         xac_apple_target_p(opts),
@@ -1938,7 +1938,7 @@ def xac_acr_obj_target_p(opts: XacOpts) -> bool:
             xac_android_target_p(opts),
             lambda: (
                 (True if al_equal(xac_target_name(opts), "x86-64-linux") else xac_a64_target_p(opts))
-                if al_truthy(xac_effective_lib_p(opts))
+                if al_truthy(al_or(xac_effective_lib_p(opts), lambda: xac_obj_mode_p(opts)))
                 else None
             )
         )

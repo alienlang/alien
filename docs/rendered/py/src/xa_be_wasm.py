@@ -1131,7 +1131,8 @@ def xa_be_wasm_gc_scan_term(tm, known, gc, cs):
             al_or(head(r), lambda: al_bool((not (xa_be_wasm_retguard(xa_air_term_attrs(tm)) is None)))),
             tail(r)
         )
-    elif (al_equal(op, "br") or
+    elif (al_equal(op, "jump") or
+        al_equal(op, "br") or
         al_equal(op, "br.cond") or
         al_equal(op, "switch") or
         al_equal(op, "trap") or
@@ -3700,7 +3701,12 @@ def xa_be_wasm_compile_mod_opts_v(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_
         if al_truthy(wasi)
         else mc0
     )
-    mc0c = map_put(mc0b, "nogc", xa_be_wasm_nogc_set(xa_append_fast(ufns, xa_append_fast(rfns, own_fns))))
+    nogc0 = xa_be_wasm_nogc_set(xa_append_fast(ufns, xa_append_fast(rfns, own_fns)))
+    mc0c = map_put(map_put(mc0b, "nogc", nogc0), "noframe-nat", xa_be_wasm_noframe_nat_set(
+        xa_append_fast(ufns, xa_append_fast(rfns, own_fns)),
+        nogc0,
+        xa_be_wasm_o(mc0b, "no-tail-call")
+    ))
     stub_specs = xa_be_wasm_stub_specs()
     r0 = xa_be_wasm_reg_named(stub_specs, nimp, mc0c)
     r1 = xa_be_wasm_reg_air(ufns, tail(r0), head(r0), True)

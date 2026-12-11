@@ -4793,7 +4793,14 @@ fun xaAirLLowerFfiCb(expr: Any?, inTail: Any?, wantMv: Any?, kstk: Any?, st: Any
             )
         } else {
             val st0 = xaAirLEmitFfiSbGate(xaAirLStAddCap(st, 512L))
-            val ra = xaAirLEmit1("cba", "i64", "l.sym.addr", listOf(listOf("imm-sym", lbl)), st0)
+            val ra = xaAirLEmit1Attrs(
+                "cba",
+                "i64",
+                "l.sym.addr",
+                listOf(listOf("imm-sym", lbl)),
+                listOf(listOf("cap", "ffi")),
+                st0
+            )
             val rv = xaAirLEmit1(
                 "cbv",
                 "val",
@@ -5052,8 +5059,8 @@ fun xaAirLowerModFormsExt(modName: Any?, forms0: Any?, topFnName: Any?, pureCloV
             } else {
                 val fns0 = lr.second.first
                 val data = lr.second.second
-                val fns = xaAirLFixEffectsOpts(fns0, hasExt)
-                val mattrs = if (hasExt != null) listOf("target-independent", "privileged") else listOf("target-independent")
+                val fns = xaAirLFixEffectsOpts(fns0, null)
+                val mattrs = listOf("target-independent")
                 return xaAirOk(xaAirMkMod(mn, data, fns, mattrs))
             }
         }

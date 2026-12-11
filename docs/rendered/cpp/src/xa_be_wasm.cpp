@@ -2191,7 +2191,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         return (!al_is_null(xa_be_wasm_retguard(xa_air_term_attrs(tm))));
       }
     ), al_tail(r));
-  } else if (al_equal(op, "br") ||
+  } else if (al_equal(op, "jump") ||
+    al_equal(op, "br") ||
     al_equal(op, "br.cond") ||
     al_equal(op, "switch") ||
     al_equal(op, "trap") ||
@@ -7234,7 +7235,12 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       return mc0;
     }
   }();
-  const auto mc0c = al_put(mc0b, "nogc", xa_be_wasm_nogc_set(xa_append_fast(ufns, xa_append_fast(rfns, own_fns))));
+  const auto nogc0 = xa_be_wasm_nogc_set(xa_append_fast(ufns, xa_append_fast(rfns, own_fns)));
+  const auto mc0c = al_put(al_put(mc0b, "nogc", nogc0), "noframe-nat", xa_be_wasm_noframe_nat_set(
+    xa_append_fast(ufns, xa_append_fast(rfns, own_fns)),
+    nogc0,
+    xa_be_wasm_o(mc0b, "no-tail-call")
+  ));
   const auto stub_specs = xa_be_wasm_stub_specs();
   const auto r0 = xa_be_wasm_reg_named(stub_specs, nimp, mc0c);
   const auto r1 = xa_be_wasm_reg_air(ufns, al_tail(r0), al_head(r0), true);
