@@ -260,11 +260,12 @@ await test('6. Responsive AlienKey FMT-COMPACT budgets + 5-tab filter & Kill-All
   }
 });
 
-// 7. Track D: Lazy zero-import vaultd_v2.wasm (0 cold fetch, SHA-256 tamper block & all 3 live v2 Wasm32 demos!).
-await test('7. Lazy 0-import vaultd_v2.wasm (<= 256 KiB gz9, 0 cold fetch, tamper reject & live RK1/HW-UV1/Sync-Relay demos)', async () => {
+// 7. Track D+3+4: Lazy zero-import vaultd_v2.wasm (0 cold fetch, SHA-256 tamper block, live RK1/HW-UV1/Sync-Relay,
+//    real user-driven Import/Export AND live FIPS 203 ML-KEM-768 + FIPS 204 ML-DSA-65 PQ Hybrid sync!).
+await test('7. Lazy 0-import vaultd_v2.wasm (<= 384 KiB gz9, 0 cold fetch, tamper reject & live RK1/HW-UV1/Sync-Relay demos)', async () => {
   const v2Spec = manifest.vaultd_v2;
   assert.ok(v2Spec && v2Spec.file === 'vaultd_v2.wasm' && v2Spec.lazy === true, 'manifest missing lazy vaultd_v2');
-  assert.ok(v2Spec.gzip_bytes > 0 && v2Spec.gzip_bytes <= 262144, `vaultd_v2.wasm gz9 ${v2Spec.gzip_bytes} > 256 KiB`);
+  assert.ok(v2Spec.gzip_bytes > 0 && v2Spec.gzip_bytes <= 393216, `vaultd_v2.wasm gz9 ${v2Spec.gzip_bytes} > 384 KiB`);
   const v2Path = path.join(DIST_DIR, 'vaultd_v2.wasm');
   const v2Buf = fs.readFileSync(v2Path);
   assert.equal(crypto.createHash('sha256').update(v2Buf).digest('hex'), v2Spec.cid, 'vaultd_v2.wasm SHA-256 mismatch');
@@ -287,6 +288,24 @@ await test('7. Lazy 0-import vaultd_v2.wasm (<= 256 KiB gz9, 0 cold fetch, tampe
   assert.equal(r2.ok, true, `hw_uv1 failed: ${r2.error}`);
   const r3 = await v.runV2Lab('sync_relay');
   assert.equal(r3.ok, true, `sync_relay failed: ${r3.error}`);
+  const r4 = await v.runV2Lab('pq_hybrid');
+  assert.equal(r4.ok, true, `pq_hybrid failed: ${r4.error}`);
+  assert.equal(r4.mlkem768_ek_bytes, 1184);
+  assert.equal(r4.mldsa65_pk_bytes, 1952);
+  assert.equal(r4.downgrade_blocked, true);
+  assert.equal(r4.split_key_blocked, true);
+  assert.equal(r4.data_frame_verified, true);
+  const rImp = await v.runV2Lab('import_user', {
+    importFormat: 'csv',
+    importText: 'label,username,url,password,totp_uri\nGitLab,alice,https://gitlab.example/login,Pw#2026!,otpauth://totp/GL?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&algorithm=SHA256\n',
+  });
+  assert.equal(rImp.ok, true, `import_user failed: ${rImp.error}`);
+  assert.equal(rImp.count, 2);
+  assert.equal(rImp.entries[0].delegable, false);
+  const rExp = await v.runV2Lab('backup_export', { backupPass: 'BkPass#2026', importText: '' });
+  assert.equal(rExp.ok, true, `backup_export failed: ${rExp.error}`);
+  assert.ok(rExp.rk1_kit.startsWith('AOSVLT-RK1-'));
+  assert.equal(rExp.restored_count, rExp.exported_count);
   assert.equal(v2Fetches, 1, 'vaultd_v2.wasm must be fetched exactly once and cached');
   await v.onLockFence();
   assert.equal(r1.ok, true); assert.equal(r1.typo_blocked, true); assert.equal(r1.cat_os_blocked, true); assert.equal(r1.delegable_zero, true);
