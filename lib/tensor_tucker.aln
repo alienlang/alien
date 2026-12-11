@@ -346,26 +346,16 @@
            (m/let-result (r/Ok r/Err) ((a (cp-gram-pseudoinverse gm rhs lim))) (r/Ok (fast-tr a)))
            (r/Err msg))))))
 
-  ;; Inline absolute value for fast 4x-unrolled max-abs loops.
+  ;; Inline absolute value for compact #505-BCE peak magnitude scans.
   (defmacro fabsv (x) `(let ((_x ,x)) (if (f64< _x 0.0) (f64- 0.0 _x) _x)))
 
-  ;; 4x-unrolled #505-BCE maximum absolute value over v[i..end4) (bit-exact with l/vec-max-abs).
-  (def- max-abs4 ((v f64-vec) (i i64) (end4 i64) (best f64)) -> f64
-    (if (fx>= i end4) best
-      (let* ((a0 (fabsv (f64-vec-ref v i))) (a1 (fabsv (f64-vec-ref v (fx+ i 1))))
-             (a2 (fabsv (f64-vec-ref v (fx+ i 2)))) (a3 (fabsv (f64-vec-ref v (fx+ i 3))))
-             (m01 (if (f64> a1 a0) a1 a0)) (m23 (if (f64> a3 a2) a3 a2))
-             (m (if (f64> m23 m01) m23 m01)))
-        (max-abs4 v (fx+ i 4) end4 (if (f64> m best) m best)))))
-
-  ;; Scalar tail maximum absolute value over remaining 0..3 lanes.
+  ;; Single-latch #505-BCE maximum absolute value over v[i..end) (bit-exact with l/vec-max-abs).
   (def- max-abs1 ((v f64-vec) (i i64) (end i64) (best f64)) -> f64
     (if (fx>= i end) best
       (let ((a (fabsv (f64-vec-ref v i)))) (max-abs1 v (fx+ i 1) end (if (f64> a best) a best)))))
 
-  ;; Fast 4x-unrolled #505-BCE maximum absolute value over v[0..n).
-  (def- max-abs-fast ((v f64-vec) (n i64)) -> f64
-    (let ((n4 (fxand n -4))) (max-abs1 v n4 n (max-abs4 v 0 n4 0.0))))
+  ;; Maximum absolute value over v[0..n).
+  (def- max-abs-fast ((v f64-vec) (n i64)) -> f64 (max-abs1 v 0 n 0.0))
 
   ;; Computes 4 columns T0[to+c..+4) = X[xo..xo+kk) * C[0..kk, c..+4) in one pass over X (4x fewer X loads, #505 BCE, bit-exact).
   (def- t0-dot4 ((a0 f64) (a1 f64) (a2 f64) (a3 f64) (xd f64-vec) (cd f64-vec) (xo i64)
@@ -402,15 +392,16 @@
     (if (fx>= ij ij-n) out
       (build-t0 xd cd ij-n k r (fx+ ij 1) (t0-row xd cd (fx* ij k) (fx* ij r) k r 0 out))))
 
-  ;; 4x-unrolled #505-BCE accumulation out[mo+c..+4) += t0[to+c..+4) * bd[bo+c..+4).
+  ;; 4x-unrolled #505-BCE accumulation out[mo+c..+4) += t0[to+c..+4) * bd[bo+c..+4) with unbroken set chain.
   (def- m0-r4 ((t0 f64-vec) (bd f64-vec) (to i64) (bo i64) (mo i64) (c i64) (r4 i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= c r4) out
       (let* ((t0i (fx+ to c)) (b0i (fx+ bo c)) (m0i (fx+ mo c))
-             ((o1 !f64-vec) (f64-vec-set out m0i (f64+ (f64-vec-ref out m0i) (f64* (f64-vec-ref t0 t0i) (f64-vec-ref bd b0i)))))
-             ((o2 !f64-vec) (f64-vec-set o1 (fx+ m0i 1) (f64+ (f64-vec-ref o1 (fx+ m0i 1)) (f64* (f64-vec-ref t0 (fx+ t0i 1)) (f64-vec-ref bd (fx+ b0i 1))))))
-             ((o3 !f64-vec) (f64-vec-set o2 (fx+ m0i 2) (f64+ (f64-vec-ref o2 (fx+ m0i 2)) (f64* (f64-vec-ref t0 (fx+ t0i 2)) (f64-vec-ref bd (fx+ b0i 2))))))
-             ((o4 !f64-vec) (f64-vec-set o3 (fx+ m0i 3) (f64+ (f64-vec-ref o3 (fx+ m0i 3)) (f64* (f64-vec-ref t0 (fx+ t0i 3)) (f64-vec-ref bd (fx+ b0i 3)))))))
-        (m0-r4 t0 bd to bo mo (fx+ c 4) r4 o4))))
+             (v0 (f64+ (f64-vec-ref out m0i) (f64* (f64-vec-ref t0 t0i) (f64-vec-ref bd b0i))))
+             (v1 (f64+ (f64-vec-ref out (fx+ m0i 1)) (f64* (f64-vec-ref t0 (fx+ t0i 1)) (f64-vec-ref bd (fx+ b0i 1)))))
+             (v2 (f64+ (f64-vec-ref out (fx+ m0i 2)) (f64* (f64-vec-ref t0 (fx+ t0i 2)) (f64-vec-ref bd (fx+ b0i 2)))))
+             (v3 (f64+ (f64-vec-ref out (fx+ m0i 3)) (f64* (f64-vec-ref t0 (fx+ t0i 3)) (f64-vec-ref bd (fx+ b0i 3))))))
+        (m0-r4 t0 bd to bo mo (fx+ c 4) r4
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out m0i v0) (fx+ m0i 1) v1) (fx+ m0i 2) v2) (fx+ m0i 3) v3)))))
 
   ;; Scalar tail accumulation out[mo+c] += t0[to+c] * bd[bo+c] over remaining 0..3 columns.
   (def- m0-r1 ((t0 f64-vec) (bd f64-vec) (to i64) (bo i64) (mo i64) (c i64) (r i64) (out !f64-vec)) -> !f64-vec
@@ -446,39 +437,42 @@
         (if (f64= a 0.0) (build-t2-col xrows ad ii r c (fx+ i 1) acc)
           (build-t2-col xrows ad ii r c (fx+ i 1) (f64-vec-axpy a (at xrows i) acc))))))
 
-  ;; 4x-unrolled #505-BCE accumulation M2[k..k+4, c] += bval * t2c[to+k..+4).
-  (def- m2-k4 ((t2c f64-vec) (bval f64) (to i64) (c i64) (r i64) (k i64) (kk4 i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= k kk4) out
-      (let* ((ti (fx+ to k)) (m0 (fx+ (fx* k r) c)) (m1 (fx+ m0 r)) (m2 (fx+ m1 r)) (m3 (fx+ m2 r))
-             ((o1 !f64-vec) (f64-vec-set out m0 (f64+ (f64-vec-ref out m0) (f64* bval (f64-vec-ref t2c ti)))))
-             ((o2 !f64-vec) (f64-vec-set o1 m1 (f64+ (f64-vec-ref o1 m1) (f64* bval (f64-vec-ref t2c (fx+ ti 1))))))
-             ((o3 !f64-vec) (f64-vec-set o2 m2 (f64+ (f64-vec-ref o2 m2) (f64* bval (f64-vec-ref t2c (fx+ ti 2))))))
-             ((o4 !f64-vec) (f64-vec-set o3 m3 (f64+ (f64-vec-ref o3 m3) (f64* bval (f64-vec-ref t2c (fx+ ti 3)))))))
-        (m2-k4 t2c bval to c r (fx+ k 4) kk4 o4))))
+  ;; Contiguous stride-1 4x-unrolled #505-BCE AXPY col[k..k+4) += bval * src[to+k..+4) with unbroken set chain.
+  (def- axpy-c4 ((src f64-vec) (bval f64) (to i64) (k i64) (n4 i64) (col !f64-vec)) -> !f64-vec
+    (if (fx>= k n4) col
+      (let* ((ti (fx+ to k))
+             (v0 (f64+ (f64-vec-ref col k) (f64* bval (f64-vec-ref src ti))))
+             (v1 (f64+ (f64-vec-ref col (fx+ k 1)) (f64* bval (f64-vec-ref src (fx+ ti 1)))))
+             (v2 (f64+ (f64-vec-ref col (fx+ k 2)) (f64* bval (f64-vec-ref src (fx+ ti 2)))))
+             (v3 (f64+ (f64-vec-ref col (fx+ k 3)) (f64* bval (f64-vec-ref src (fx+ ti 3))))))
+        (axpy-c4 src bval to (fx+ k 4) n4
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set col k v0) (fx+ k 1) v1) (fx+ k 2) v2) (fx+ k 3) v3)))))
 
-  ;; Scalar tail accumulation M2[k, c] += bval * t2c[to+k] over remaining 0..3 lanes.
-  (def- m2-k1 ((t2c f64-vec) (bval f64) (to i64) (c i64) (r i64) (k i64) (kk i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= k kk) out
-      (let ((mi (fx+ (fx* k r) c)))
-        (m2-k1 t2c bval to c r (fx+ k 1) kk
-          (f64-vec-set out mi (f64+ (f64-vec-ref out mi) (f64* bval (f64-vec-ref t2c (fx+ to k)))))))))
+  ;; Scalar tail for contiguous stride-1 AXPY col[k] += bval * src[to+k].
+  (def- axpy-c1 ((src f64-vec) (bval f64) (to i64) (k i64) (n i64) (col !f64-vec)) -> !f64-vec
+    (if (fx>= k n) col
+      (axpy-c1 src bval to (fx+ k 1) n
+        (f64-vec-set col k (f64+ (f64-vec-ref col k) (f64* bval (f64-vec-ref src (fx+ to k))))))))
 
-  ;; Accumulates M2[0..K, c] += B[j, c] * T2_c[j*K .. (j+1)*K) using 4x-unrolled #505-BCE loop + tail.
-  (def- m2-k ((t2c f64-vec) (bval f64) (to i64) (c i64) (r i64) (k i64) (kk i64) (out !f64-vec)) -> !f64-vec
-    (let ((kk4 (fxand kk -4))) (m2-k1 t2c bval to c r kk4 kk (m2-k4 t2c bval to c r k kk4 out))))
+  ;; Scatters contiguous column vector col[0..n) once into strided column c of row-major out (n x r).
+  (def- scatter-col ((col f64-vec) (c i64) (r i64) (k i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= k n) out
+      (scatter-col col c r (fx+ k 1) n (f64-vec-set out (fx+ (fx* k r) c) (f64-vec-ref col k)))))
 
-  ;; Contracts J axis of T2_c (J x K) against B[:, c] directly into column c of M2 (K x R).
-  (def- m2-j ((t2c f64-vec) (bd f64-vec) (jj i64) (kk i64) (r i64) (c i64) (j i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= j jj) out
-      (m2-j t2c bd jj kk r c (fx+ j 1)
-        (m2-k t2c (f64-vec-ref bd (fx+ (fx* j r) c)) (fx* j kk) c r 0 kk out))))
+  ;; Accumulates contiguous column col[0..kk) = sum_j B[j, c] * T2_c[j*kk .. (j+1)*kk) with zero strided multiplies.
+  (def- m2-j-col ((t2c f64-vec) (bd f64-vec) (jj i64) (kk i64) (kk4 i64) (r i64) (c i64) (j i64) (col !f64-vec)) -> f64-vec
+    (if (fx>= j jj) col
+      (let ((bv (f64-vec-ref bd (fx+ (fx* j r) c))) (to (fx* j kk)))
+        (if (f64= bv 0.0) (m2-j-col t2c bd jj kk kk4 r c (fx+ j 1) col)
+          (m2-j-col t2c bd jj kk kk4 r c (fx+ j 1) (axpy-c1 t2c bv to kk4 kk (axpy-c4 t2c bv to 0 kk4 col)))))))
 
-  ;; Computes mode-2 MTTKRP M2 (K x R) via R AVX2 contractions T2_c = A[:,c]^T * X followed by J-reduction.
+  ;; Computes mode-2 MTTKRP M2 (K x R) via R AVX2 contractions T2_c = A[:,c]^T * X followed by contiguous J-reduction.
   (def- mttkrp-3d-2 ((xrows (vec f64-vec)) (ad f64-vec) (bd f64-vec) (ii i64) (jj i64) (kk i64) (r i64)
                      (c i64) (out !f64-vec)) -> f64-vec
     (if (fx>= c r) out
-      (let ((t2c (build-t2-col xrows ad ii r c 0 (f64-vec-make (fx* jj kk) 0.0))))
-        (mttkrp-3d-2 xrows ad bd ii jj kk r (fx+ c 1) (m2-j t2c bd jj kk r c 0 out)))))
+      (let* ((t2c (build-t2-col xrows ad ii r c 0 (f64-vec-make (fx* jj kk) 0.0)))
+             (col (m2-j-col t2c bd jj kk (fxand kk -4) r c 0 (f64-vec-make kk 0.0))))
+        (mttkrp-3d-2 xrows ad bd ii jj kk r (fx+ c 1) (scatter-col col c r 0 kk out)))))
 
   ;; Packs I slabs of length J*K from 3D tensor X once before the CP-ALS sweep loop.
   (def- pack-slabs ((xd f64-vec) (ii i64) (jk i64) (i i64) (out (!vec f64-vec))) -> (vec f64-vec)
@@ -539,29 +533,27 @@
       (mttkrp-3d-0-cols t0cols bcols ii jj r (fx+ c 1)
         (m0-col-i (at t0cols c) (at bcols c) ii jj (fxand jj -4) r c 0 out))))
 
-  ;; Accumulates M1[0..J, c] += A[i, c] * T0_col[c][i*J .. (i+1)*J) reusing m2-k's 4x-unrolled strided kernel.
-  (def- m1-col-i ((t0c f64-vec) (ad f64-vec) (ii i64) (jj i64) (r i64) (c i64) (i i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= i ii) out
-      (let ((av (f64-vec-ref ad (fx+ (fx* i r) c))))
-        (m1-col-i t0c ad ii jj r c (fx+ i 1)
-          (if (f64= av 0.0) out (m2-k t0c av (fx* i jj) c r 0 jj out))))))
-
-  ;; Computes M1 (J x R) directly from reused column-major T0_cols and A1.
+  ;; Computes M1 (J x R) directly from reused column-major T0_cols and A1 via contiguous accumulation + single scatter.
   (def- mttkrp-3d-1-cols ((t0cols (vec f64-vec)) (ad f64-vec) (ii i64) (jj i64) (r i64) (c i64)
                           (out !f64-vec)) -> f64-vec
     (if (fx>= c r) out
-      (mttkrp-3d-1-cols t0cols ad ii jj r (fx+ c 1) (m1-col-i (at t0cols c) ad ii jj r c 0 out))))
+      (let ((col (m2-j-col (at t0cols c) ad ii jj (fxand jj -4) r c 0 (f64-vec-make jj 0.0))))
+        (mttkrp-3d-1-cols t0cols ad ii jj r (fx+ c 1) (scatter-col col c r 0 jj out)))))
 
-  ;; Measures column norms of A (m x r) via fast AVX2 column dots without allocating intermediate matrices.
+  ;; Measures column norms of A (m x r) via fast AVX2 dot fast path, falling back to 2-step scaling only at extreme scales.
   (def- col-norms ((a l/Matrix) (j i64) (r i64) (w !f64-vec)) -> f64-vec
     (if (fx>= j r) w
       (let* ((m (l/matrix-rows a)) (col (extract-col (l/matrix-data a) m r j 0 (f64-vec-make m 0.0)))
-             (peak (max-abs-fast col m)))
-        (if (f64= peak 0.0) (col-norms a (fx+ j 1) r (f64-vec-set w j 1.0))
-          (let* ((sf (l/pow2-scale-factors peak))
-                 (sc (l/scale-f64-vec-2step col (at sf 0) (at sf 1)))
-                 (nrm (l/scale-f64-2step (f64sqrt (f64-vec-dot sc sc)) (at sf 2) (at sf 3))))
-            (col-norms a (fx+ j 1) r (f64-vec-set w j (if (f64= nrm 0.0) 1.0 nrm))))))))
+             (ss (f64-vec-dot col col)))
+        (if (and (l/f64-finite-p ss) (f64> ss 1.0e-280))
+          (col-norms a (fx+ j 1) r (f64-vec-set w j (f64sqrt ss)))
+          (let ((peak (max-abs-fast col m)))
+            (if (f64= peak 0.0) (col-norms a (fx+ j 1) r (f64-vec-set w j 1.0))
+              (let* ((sf (l/pow2-scale-factors peak))
+                     (sc (if (and (f64= (at sf 0) 1.0) (f64= (at sf 1) 1.0)) col
+                           (l/scale-f64-vec-2step col (at sf 0) (at sf 1))))
+                     (nrm (l/scale-f64-2step (f64sqrt (f64-vec-dot sc sc)) (at sf 2) (at sf 3))))
+                (col-norms a (fx+ j 1) r (f64-vec-set w j (if (f64= nrm 0.0) 1.0 nrm))))))))))
 
   ;; Divides or multiplies each column c of row-major src (rows x r) by w[c] without fxmod.
   (def- rescale-row ((src f64-vec) (w f64-vec) (off i64) (c i64) (r i64) (divide? bool) (out !f64-vec)) -> !f64-vec

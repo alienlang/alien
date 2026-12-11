@@ -202,10 +202,40 @@
       (r/Ok (cat "Jacobi-PCG:" (str a) "," (str b) "," (str c)))
       (r/Err (cat "unexpected Jacobi-PCG control " (str (list a b c)))))))
 
+;; Compares uniform vs 1-ULP-perturbed variable-coeff GMG apply and solve on a given (nx x ny) grid and c field.
+(def- check-unif-parity ((name str) (nx i64) (ny i64) (a0 f64) (c f64-vec) (lim mg/MultigridLimits)) -> (r/Result str str)
+  (let* ((n (fx* nx ny)) (u (signal (f64-vec-make n 0.0) 0 n 23))
+         (a-unif (f64-vec-make n a0))
+         (a-var (f64-vec-set (f64-vec-make n a0) (fx- n 1) (f64+ a0 (f64* a0 4.440892098500626e-16)))))
+    (let-result ((au (mg/mg-gmg-apply nx ny 1 a-unif c u lim))
+                 (av (mg/mg-gmg-apply nx ny 1 a-var c u lim))
+                 (su (mg/mg-gmg-solve nx ny 1 a-unif c au 'v 'rbgs 1.0e-11 40 lim))
+                 (sv (mg/mg-gmg-solve nx ny 1 a-var c av 'v 'rbgs 1.0e-11 40 lim)))
+      (let ((ea (error-norm au av)) (es (error-norm (mg/gmgresult-x su) (mg/gmgresult-x sv)))
+            (eu (error-norm u (mg/gmgresult-x su))))
+        (if (and (f64< ea 1.0e-12) (f64< es 1.0e-10) (f64< eu 1.0e-10))
+          (r/Ok name)
+          (r/Err (cat name ": uniform/var parity err=" (str (list ea es eu)))))))))
+
+;; Fills a non-constant positive reaction field c[i] to pin that uniform detection never ignores varying c.
+(def- ramp-c ((out !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx= i n) out (ramp-c (f64-vec-set out i (f64* 5.0 (f64/ (f64 i) (f64 n)))) (fx+ i 1) n)))
+
+;; Pins uniform-grid fast paths against variable-coeff fallback on rectangular 17x33, 33x17, and varying-c 9x9 grids.
+(def- uniform-pins () -> (r/Result str str)
+  (let ((lim (mg/mg-default-limits)))
+    (let-result ((_ (check-unif-parity "rect-17x33-const" 17 33 1.0 (f64-vec-make (fx* 17 33) 1.5) lim))
+                 (_ (check-unif-parity "rect-33x17-const" 33 17 2.0 (f64-vec-make (fx* 33 17) 0.5) lim))
+                 (_ (check-unif-parity "rect-17x33-varc" 17 33 1.0 (ramp-c (f64-vec-make (fx* 17 33) 0.0) 0 (fx* 17 33)) lim))
+                 (_ (check-unif-parity "rect-33x17-varc" 33 17 1.5 (ramp-c (f64-vec-make (fx* 33 17) 0.0) 0 (fx* 33 17)) lim))
+                 (_ (check-unif-parity "sq-9x9-varc" 9 9 1.0 (ramp-c (f64-vec-make 81 0.0) 0 81) lim)))
+      (r/Ok "ok"))))
+
 ;; Runs portable oracles and signs the full suite transcript; any failure produces a different marker.
 (def main () -> str
   (let ((lim (mg/mg-default-limits)))
-    (match (let-result ((g33 (gmg-poisson 33 1)) (g65 (gmg-poisson 65 1)) (g129 (gmg-poisson 129 1))
+    (match (let-result ((_ (uniform-pins))
+                        (g33 (gmg-poisson 33 1)) (g65 (gmg-poisson 65 1)) (g129 (gmg-poisson 129 1))
                         (g257 (gmg-poisson 257 1)) (g3 (gmg-poisson 17 17)) (acc (accuracy)) (rect (rectangular))
                         (a33 (amg-oracle "33" (mg/mg-poisson-2d-csr 33 33 lim) 14 nil))
                         (a65 (amg-oracle "65" (mg/mg-poisson-2d-csr 65 65 lim) 14 nil))
