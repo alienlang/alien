@@ -2685,7 +2685,10 @@ xa_be_wasm_tree_scan_insts(Insts, I, N, Bi, Ep, Ust, Dst) ->
             Ds = xa_air_inst_dsts(Ins),
             Dst1 = case ((is_list(Ds) andalso Ds =/= []) andalso
                 al_null(al_cdr(Ds)) andalso
-                al_truthy(xa_be_wasm_treeable_inst_p(Op, xa_air_v_dst_type(al_car(Ds))))) of
+                al_truthy(xa_be_wasm_treeable_inst_p(Op, xa_air_v_dst_type(al_car(Ds)))) andalso
+                (not ((Op =:= "l.fix.word") andalso
+                    (not al_null(xa_air_v_get_attr(xa_air_inst_attrs(Ins), "tag0"))) andalso
+                    (not al_truthy(xa_be_a64_attr_flag_p(xa_air_inst_attrs(Ins), "tag0")))))) of
                 true ->
                     Nm = xa_air_v_dst_name(al_car(Ds)),
                     [al_put(al_nth(0, Dst), Nm, Bi), al_put(al_nth(1, Dst), Nm, Ep1), al_put(al_nth(2, Dst), Nm, Ins)];
