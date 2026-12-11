@@ -745,6 +745,7 @@
          (f-pf (parse-def-form pf "(def- unfilt-paeth "))
          (f-pu1 (parse-def-form pu "(def- s-gen-row-to-u8! "))
          (f-pug (parse-def-form pu "(def- s-gen-u8-to-u8! "))
+         (f-puw (parse-def-form pu "(def- unfilter-wide-str-row "))
          (f-vct (parse-def-form pn "(def- valid-ct-bd? "))
          ;; W5 forms
          (f-icd (parse-def-form im "(def image-check-dims "))
@@ -787,6 +788,7 @@
              (list "png_filter:unfilt-paeth" (live-call-in-expr? f-pf "pg/paeth"))
              (list "png_unfilter:s-gen-row-to-u8!" (live-call-in-expr? f-pu1 "pg/paeth"))
              (list "png_unfilter:s-gen-u8-to-u8!" (live-call-in-expr? f-pug "pg/paeth"))
+             (list "png_unfilter:unfilter-wide-str-row" (live-call-in-expr? f-puw "pg/paeth"))
              (list "png:valid-ct-bd?" (live-call-in-expr? f-vct "pg/valid-ct-bd?"))
              ;; W5 Rule 1: predicates control distinct accept/reject branches
              (list "image:image-check-dims:pred" (pred-controls-distinct-branch? f-icd "mg/check-dims-code" ""))
