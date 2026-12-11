@@ -3144,8 +3144,8 @@ func xaObjLowerCmodPar(cmod any, topFn any) any {
 					return mr
 				} else {
 					fns0 := alHead(alTail(mr))
-					fns := xaAirLTagModLocals(xaAirLFixEffectsOpts(fns0, hasExt), cmod, tfn, cbMap)
-					mattrs := func() any { if alTruthy(hasExt) { return []any{"target-independent", "privileged"} }; return []any{"target-independent"} }()
+					fns := xaAirLTagModLocals(xaAirLFixEffectsOpts(fns0, nil), cmod, tfn, cbMap)
+					mattrs := []any{"target-independent"}
 					return xaAirOk(xaAirMkMod("module", alTail(alTail(mr)), fns, mattrs))
 				}
 			}

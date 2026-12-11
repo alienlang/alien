@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 241 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 242 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -6233,20 +6233,105 @@ using XaAirLEffMap = std::unordered_map<std::string, int64_t>;
   }
 }
 
-/// Emit a union return guard: `v` must satisfy at least one member descriptor, else it raises `Type error`.
-/// The result keeps the unrefined value because each member proves a different kind on its own edge.
-[[nodiscard]] AlVal xa_air_l_emit_or_retguard(auto v, auto ms, auto st) {
-  const auto bok = xa_air_l_fresh_blk("orok_", st);
+/// Emit a refined `(or "fix" "bigint")` (`int`) guard joining `h.refine fix` and `h.refine bigint` into a
+/// block parameter so H->L multi-pred kind inference proves `"int"` (non-string) without extra runtime checks.
+[[nodiscard]] AlVal xa_air_l_emit_int_retguard(auto v, auto st) {
+  const auto bf = xa_air_l_fresh_blk("orfx_", st);
+  const auto bn = xa_air_l_fresh_blk("orn_", al_tail(bf));
+  const auto bb = xa_air_l_fresh_blk("orbg_", al_tail(bn));
+  const auto bok = xa_air_l_fresh_blk("orok_", al_tail(bb));
   const auto btr = xa_air_l_fresh_blk("ortr_", al_tail(bok));
-  const auto r = xa_air_l_emit_or_members_br(v, ms, al_head(bok), al_head(btr), al_tail(btr));
-  [[maybe_unused]] const auto _x_th_1 = al_tail(r);
+  const auto vr = xa_air_l_fresh_val("ori_", al_tail(btr));
+  const auto kf = xa_air_l_emit1(
+    "mgk",
+    "b1",
+    "h.is",
+    al_list(al_list(al_sym("imm-kind"), "fix"), al_list(al_sym("var"), v)),
+    al_tail(vr)
+  );
+  const auto st1 = xa_air_l_close_blk(
+    xa_air_l_emit_br_plain(al_head(kf), al_head(bf), al_head(bn)),
+    al_tail(kf)
+  );
+  const auto rf = xa_air_l_emit1(
+    "rfx",
+    "val",
+    "h.refine",
+    al_list(al_list(al_sym("var"), v), al_list(al_sym("imm-fact"), "fix")),
+    xa_air_l_open_blk(al_head(bf), nullptr, nullptr, st1)
+  );
+  const auto st2 = xa_air_l_close_blk(
+    xa_air_mk_term(
+      "jump",
+      al_list(al_list(al_sym("blk-ref"), al_head(bok), al_list(al_list(al_sym("var"), al_head(rf))))),
+      nullptr,
+      nullptr
+    ),
+    al_tail(rf)
+  );
+  const auto kb = xa_air_l_emit1(
+    "mgk",
+    "b1",
+    "h.is",
+    al_list(al_list(al_sym("imm-kind"), "bigint"), al_list(al_sym("var"), v)),
+    xa_air_l_open_blk(al_head(bn), nullptr, nullptr, st2)
+  );
+  const auto st3 = xa_air_l_close_blk(
+    xa_air_l_emit_br_plain(al_head(kb), al_head(bb), al_head(btr)),
+    al_tail(kb)
+  );
+  const auto rb = xa_air_l_emit1(
+    "rbg",
+    "val",
+    "h.refine",
+    al_list(
+      al_list(al_sym("var"), v),
+      al_list(al_sym("imm-fact"), al_list("kind", "bigint"))
+    ),
+    xa_air_l_open_blk(al_head(bb), nullptr, al_list("cold"), st3)
+  );
+  const auto st4 = xa_air_l_close_blk(
+    xa_air_mk_term(
+      "jump",
+      al_list(al_list(al_sym("blk-ref"), al_head(bok), al_list(al_list(al_sym("var"), al_head(rb))))),
+      nullptr,
+      nullptr
+    ),
+    al_tail(rb)
+  );
+  [[maybe_unused]] const auto _x_th_1 = st4;
   [[maybe_unused]] const auto _x_th_2 = xa_air_l_open_blk(al_head(btr), nullptr, al_list("cold"), _x_th_1);
   [[maybe_unused]] const auto _x_th_3 = xa_air_l_close_blk(
     xa_air_mk_term("trap", al_list(al_list(al_sym("imm-sym"), "type")), nullptr, nullptr),
     _x_th_2
   );
-  [[maybe_unused]] const auto _x_th_4 = xa_air_l_open_blk(al_head(bok), nullptr, nullptr, _x_th_3);
-  return al_cons(v, _x_th_4);
+  [[maybe_unused]] const auto _x_th_4 = xa_air_l_open_blk(
+    al_head(bok),
+    al_list(al_list(al_head(vr), "val", nullptr)),
+    nullptr,
+    _x_th_3
+  );
+  return al_cons(al_head(vr), _x_th_4);
+}
+
+/// Emit a union return guard: `v` must satisfy at least one member descriptor, else it raises `Type error`.
+/// The result keeps the unrefined value because each member proves a different kind on its own edge.
+[[nodiscard]] AlVal xa_air_l_emit_or_retguard(auto v, auto ms, auto st) {
+  if (al_equal(ms, sexp("fix", "bigint")) || al_equal(ms, sexp("bigint", "fix"))) {
+    return xa_air_l_emit_int_retguard(v, st);
+  } else {
+    const auto bok = xa_air_l_fresh_blk("orok_", st);
+    const auto btr = xa_air_l_fresh_blk("ortr_", al_tail(bok));
+    const auto r = xa_air_l_emit_or_members_br(v, ms, al_head(bok), al_head(btr), al_tail(btr));
+    [[maybe_unused]] const auto _x_th_1 = al_tail(r);
+    [[maybe_unused]] const auto _x_th_2 = xa_air_l_open_blk(al_head(btr), nullptr, al_list("cold"), _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = xa_air_l_close_blk(
+      xa_air_mk_term("trap", al_list(al_list(al_sym("imm-sym"), "type")), nullptr, nullptr),
+      _x_th_2
+    );
+    [[maybe_unused]] const auto _x_th_4 = xa_air_l_open_blk(al_head(bok), nullptr, nullptr, _x_th_3);
+    return al_cons(v, _x_th_4);
+  }
 }
 
 /// Emit one return-type guard on `v`, handling optional `(? T)` (`(opt inner-gk)`) by short-circuiting `nil`.

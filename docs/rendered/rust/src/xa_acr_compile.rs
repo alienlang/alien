@@ -3019,9 +3019,9 @@ pub fn xa_acr_lib_expected_sigs() -> Val {
     ]
 }
 
-/// Library td: "acr-lib" leads its impl chain; x86-64-linux and aarch64-linux libraries use the Android pthread runtime.
+/// Object td: x86-64-linux and aarch64-linux ACR objects use the tc-r15/pthread runtime; library objects lead with "acr-lib".
 pub fn xa_acr_lib_td(td: Val, lib_p: Val) -> Val {
-    let td0 = (if (!al_truthy(&(lib_p))) { td } else { (if (al_truthy(&(xa_tgt_linux_p(td))) && al_truthy(&(xa_tgt_x64_p(td)))) { xa_tgt_lookup("x86-64-linux-android") } else { (if al_truthy(&(xa_tgt_linux_p(td))) { xa_tgt_lookup("aarch64-linux-android") } else { td }) }) });
+    let td0 = (if (al_truthy(&(xa_tgt_linux_p(td))) && al_truthy(&(xa_tgt_x64_p(td)))) { xa_tgt_lookup("x86-64-linux-android") } else { (if (al_truthy(&(lib_p)) && al_truthy(&(xa_tgt_linux_p(td)))) { xa_tgt_lookup("aarch64-linux-android") } else { td }) });
     if (!al_truthy(&(lib_p))) {
         td0
     } else {
@@ -3121,7 +3121,7 @@ pub fn xa_acr_lib_shutdown_gate_x64(ir: Val, acc: Val) -> Val {
     }
 }
 
-/// Emit x86-64 CRC32C and SHA-NI trampolines only when referenced by rt-mod, opt-fns, or user-lfuncs.
+/// Emit x86-64 CRC32C, AVX2-detect, and SHA-NI trampolines only when referenced by rt-mod, opt-fns, or user-lfuncs.
 // local
 fn xa_acr_x64_shani_tramp_ir(t2: Val, rt_mod: Val, opt_fns: Val, user_lfuncs: Val) -> Val {
     let refs = xa_air_rt_shake_scan_mod_fns(
@@ -3133,10 +3133,15 @@ fn xa_acr_x64_shani_tramp_ir(t2: Val, rt_mod: Val, opt_fns: Val, user_lfuncs: Va
     } else {
         t2
     };
-    if (!(xa_air_rt_in_list_p("rt_sha256_blocks_shani", refs)).is_none()) {
-        xa_air_m4b_tramp_shani_only_ir(t2b)
+    let t2c = if (!(xa_air_rt_in_list_p("rt_x64_detect_avx2_fma", refs)).is_none()) {
+        xa_rt_x64_detect_avx2_onto(t2b)
     } else {
         t2b
+    };
+    if (!(xa_air_rt_in_list_p("rt_sha256_blocks_shani", refs)).is_none()) {
+        xa_air_m4b_tramp_shani_only_ir(t2c)
+    } else {
+        t2c
     }
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 233 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 235 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -428,6 +428,9 @@ func xaAirH2lMpKind(k any) any {
 	} else if alEqual(k, "sym") {
 		return "symbol"
 	} else if (alEqual(k, "fix") ||
+		alEqual(k, "bigint") ||
+		alEqual(k, "int") ||
+		alEqual(k, "number") ||
 		alEqual(k, "f64") ||
 		alEqual(k, "pair") ||
 		alEqual(k, "nil") ||
@@ -449,6 +452,16 @@ func xaAirH2lMpKind(k any) any {
 	} else {
 		return nil
 	}
+}
+
+// True for the members of the integer family (`fix`, `bigint`, `int`).
+func xaAirH2lMpIntFamP(k any) any {
+	return (alEqual(k, "fix") || alEqual(k, "bigint") || alEqual(k, "int"))
+}
+
+// True for the members of the numeric family (`fix`, `bigint`, `int`, `f64`, `number`).
+func xaAirH2lMpNumFamP(k any) any {
+	return alOr(xaAirH2lMpIntFamP(k), func() any { return (alEqual(k, "f64") || alEqual(k, "number")) })
 }
 
 // True for the members of the list family (`pair`, `nil`, `list`).
@@ -516,6 +529,10 @@ func xaAirH2lMpMeet(acc any, k any) any {
 		return "list"
 	} else if (alTruthy(xaAirH2lMpVecFamP(acc)) && alTruthy(xaAirH2lMpVecFamP(k))) {
 		return "vec"
+	} else if (alTruthy(xaAirH2lMpIntFamP(acc)) && alTruthy(xaAirH2lMpIntFamP(k))) {
+		return "int"
+	} else if (alTruthy(xaAirH2lMpNumFamP(acc)) && alTruthy(xaAirH2lMpNumFamP(k))) {
+		return "number"
 	} else {
 		return alSym("none")
 	}
@@ -618,7 +635,7 @@ func xaAirH2lPropMultiPred(blocks any, nb any, sc any, kindMap any) any {
 	if (alLen(cset) == 0) {
 		return kindMap
 	} else {
-		pk := xaAirH2lMpFix(cands, kindMap, cset, map[any]any{}, alWrap((alWrap((3 * alLen(cset))) + 3)))
+		pk := xaAirH2lMpFix(cands, kindMap, cset, map[any]any{}, alWrap((alWrap((4 * alLen(cset))) + 4)))
 		return xaAirH2lMpMerge(mapKeys(pk), pk, kindMap)
 	}
 }

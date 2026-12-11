@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 241 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 242 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4940,18 +4940,48 @@ export function xaAirLEmitOrMembersBr(v: unknown, ms: unknown, bok: unknown, bfa
 }
 
 /**
+ * Emit a refined `(or "fix" "bigint")` (`int`) guard joining `h.refine fix` and `h.refine bigint` into a
+ * block parameter so H->L multi-pred kind inference proves `"int"` (non-string) without extra runtime checks.
+ */
+export function xaAirLEmitIntRetguard(v: unknown, st: unknown): unknown {
+  const bf = xaAirLFreshBlk("orfx_", st);
+  const bn = xaAirLFreshBlk("orn_", tail(bf));
+  const bb = xaAirLFreshBlk("orbg_", tail(bn));
+  const bok = xaAirLFreshBlk("orok_", tail(bb));
+  const btr = xaAirLFreshBlk("ortr_", tail(bok));
+  const vr = xaAirLFreshVal("ori_", tail(btr));
+  const kf = xaAirLEmit1("mgk", "b1", "h.is", [[sym("imm-kind"), "fix"], [sym("var"), v]], tail(vr));
+  const st1 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(kf), head(bf), head(bn)), tail(kf));
+  const rf = xaAirLEmit1("rfx", "val", "h.refine", [[sym("var"), v], [sym("imm-fact"), "fix"]], xaAirLOpenBlk(head(bf), null, null, st1));
+  const st2 = xaAirLCloseBlk(xaAirMkTerm("jump", [[sym("blk-ref"), head(bok), [[sym("var"), head(rf)]]]], null, null), tail(rf));
+  const kb = xaAirLEmit1("mgk", "b1", "h.is", [[sym("imm-kind"), "bigint"], [sym("var"), v]], xaAirLOpenBlk(head(bn), null, null, st2));
+  const st3 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(kb), head(bb), head(btr)), tail(kb));
+  const rb = xaAirLEmit1("rbg", "val", "h.refine", [[sym("var"), v], [sym("imm-fact"), ["kind", "bigint"]]], xaAirLOpenBlk(head(bb), null, ["cold"], st3));
+  const st4 = xaAirLCloseBlk(xaAirMkTerm("jump", [[sym("blk-ref"), head(bok), [[sym("var"), head(rb)]]]], null, null), tail(rb));
+  const __th_1 = st4;
+  const __th_2 = xaAirLOpenBlk(head(btr), null, ["cold"], __th_1);
+  const __th_3 = xaAirLCloseBlk(xaAirMkTerm("trap", [[sym("imm-sym"), "type"]], null, null), __th_2);
+  const __th_4 = xaAirLOpenBlk(head(bok), [[head(vr), "val", null]], null, __th_3);
+  return cons(head(vr), __th_4);
+}
+
+/**
  * Emit a union return guard: `v` must satisfy at least one member descriptor, else it raises `Type error`.
  * The result keeps the unrefined value because each member proves a different kind on its own edge.
  */
 export function xaAirLEmitOrRetguard(v: unknown, ms: unknown, st: unknown): unknown {
-  const bok = xaAirLFreshBlk("orok_", st);
-  const btr = xaAirLFreshBlk("ortr_", tail(bok));
-  const r = xaAirLEmitOrMembersBr(v, ms, head(bok), head(btr), tail(btr));
-  const __th_1 = tail(r);
-  const __th_2 = xaAirLOpenBlk(head(btr), null, ["cold"], __th_1);
-  const __th_3 = xaAirLCloseBlk(xaAirMkTerm("trap", [[sym("imm-sym"), "type"]], null, null), __th_2);
-  const __th_4 = xaAirLOpenBlk(head(bok), null, null, __th_3);
-  return cons(v, __th_4);
+  if ((al_equal(ms, ["fix", "bigint"]) || al_equal(ms, ["bigint", "fix"]))) {
+    return xaAirLEmitIntRetguard(v, st);
+  } else {
+    const bok = xaAirLFreshBlk("orok_", st);
+    const btr = xaAirLFreshBlk("ortr_", tail(bok));
+    const r = xaAirLEmitOrMembersBr(v, ms, head(bok), head(btr), tail(btr));
+    const __th_1 = tail(r);
+    const __th_2 = xaAirLOpenBlk(head(btr), null, ["cold"], __th_1);
+    const __th_3 = xaAirLCloseBlk(xaAirMkTerm("trap", [[sym("imm-sym"), "type"]], null, null), __th_2);
+    const __th_4 = xaAirLOpenBlk(head(bok), null, null, __th_3);
+    return cons(v, __th_4);
+  }
 }
 
 /** Emit one return-type guard on `v`, handling optional `(? T)` (`(opt inner-gk)`) by short-circuiting `nil`. */

@@ -1282,10 +1282,11 @@
               (if tmp-bin (xac-safe-unlink bin-path) nil)
               nrc)))))))
 
-;; Check whether --acr builds an object: Apple Mach-O, Android ELF64, or an x86-64-linux / aarch64-linux library ELF64.
+;; Check whether --acr builds an object: Apple Mach-O, Android ELF64, or an x86-64-linux / aarch64-linux ELF64 object.
 (def xac-acr-obj-target-p ((opts xac-Opts)) -> bool
   (or (xac-apple-target-p opts) (xac-android-target-p opts)
-      (and (xac-effective-lib-p opts) (or (equal (xac-target-name opts) "x86-64-linux") (xac-a64-target-p opts)))))
+      (and (or (xac-effective-lib-p opts) (xac-obj-mode-p opts))
+           (or (equal (xac-target-name opts) "x86-64-linux") (xac-a64-target-p opts)))))
 
 ;; Object format named in --acr object diagnostics ("a Mach-O" on Apple, "an ELF64" on Android).
 (def xac-acr-obj-kind ((opts xac-Opts)) -> str

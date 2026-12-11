@@ -25,6 +25,159 @@
        (lget (get fx "tprev")) (gset (xa-be-wasm-g-fp))
        (lget (get fx "tsb")) (op 173) (i64 (fx* 8 (fx+ (get fx "N") 2))) (op 124) (gset (xa-be-wasm-g-ssp))))))
 
+;; Scan instructions of one block for acyclic bounded-depth `noframe-nat` analysis: tracks `(all-bad all-cs hot-bad hot-cs)`.
+;; Under `cold-wrap`, safepoints in `(attrs cold)` blocks push their own `__wasm_pro`, so they are excluded from `hot-cs`.
+(def xa-be-wasm-nf-scan-insts (insts i n cold-p known nogc ab ac hb hc)
+  (if (fx>= i n)
+    (list ab ac hb hc)
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (op (str (xa-air-inst-op ins))))
+      (if (not (xa-be-wasm-call-op-p op))
+        (xa-be-wasm-nf-scan-insts insts (fx+ i 1) n cold-p known nogc ab ac hb hc)
+        (let* ((dir-p (or (equal op "call") (equal op "call.u") (equal op "call.rt")))
+               (nm (if dir-p (xa-air-v-callee-name (xa-air-inst-args ins)) nil))
+               (rt-leaf (and (equal op "call.rt") (stringp nm) (xa-be-wasm-rt-nogc-p nm)))
+               (known-p (and dir-p (stringp nm) (not (null (get known nm)))))
+               (cwrap-sp (and cold-p (xa-be-wasm-safepoint-p ins nogc)))
+               (ab1 (or ab (and (not rt-leaf) (not known-p))))
+               (ac1 (if (and known-p (not rt-leaf)) (cons nm ac) ac))
+               (hb1 (if cwrap-sp hb (or hb (and (not rt-leaf) (not known-p)))))
+               (hc1 (if (or cwrap-sp rt-leaf (not known-p)) hc (cons nm hc))))
+          (xa-be-wasm-nf-scan-insts insts (fx+ i 1) n cold-p known nogc ab1 ac1 hb1 hc1))))))
+
+;; Scan one terminator for `xa-be-wasm-noframe-nat-set`: tracks `(all-bad all-cs hot-bad hot-cs tail-cs)`.
+;; Under `--wasm-no-tail-call`, tail calls grow the native stack and go into `all-cs`/`hot-cs`; otherwise direct tail
+;; calls are recorded in `tail-cs` (zero-weight edges so mixed `call` + `return_call` cycles never appear acyclic).
+(def xa-be-wasm-nf-scan-term (tm cold-p no-tc-p known ab ac hb hc tc)
+  (if (null tm)
+    (list ab ac hb hc tc)
+    (let ((op (str (xa-air-term-op tm))))
+      (cond
+        ((or (equal op "tailcall") (equal op "tailcall.u") (equal op "tailcall.rt"))
+         (let* ((nm (xa-air-v-callee-name (xa-air-term-args tm)))
+                (rt-leaf (and (equal op "tailcall.rt") (stringp nm) (xa-be-wasm-rt-nogc-p nm)))
+                (known-p (and (stringp nm) (not (null (get known nm)))))
+                (bad (and (not rt-leaf) (not known-p))))
+           (if no-tc-p
+             (let ((ac1 (if (and known-p (not rt-leaf)) (cons nm ac) ac))
+                   (hc1 (if (and known-p (not rt-leaf)) (cons nm hc) hc)))
+               (list (or ab bad) ac1 (or hb bad) hc1 tc))
+             (let ((tc1 (if (and known-p (not rt-leaf)) (cons nm tc) tc)))
+               (list (or ab bad) ac (or hb bad) hc tc1)))))
+        ((equal op "tailcall.clo") (list t ac t hc tc))
+        (t (list ab ac hb hc tc))))))
+
+;; Scan all blocks of one function for `xa-be-wasm-noframe-nat-set`.
+(def xa-be-wasm-nf-scan-blks (blks i n no-tc-p known nogc ab ac hb hc tc)
+  (if (fx>= i n)
+    (list ab ac hb hc tc)
+    (let* ((b (xa-air-v-blk-at blks i))
+           (cold-p (xa-air-v-has-attr-p (xa-air-blk-attrs b) "cold"))
+           (insts (xa-air-blk-insts b))
+           (r1 (xa-be-wasm-nf-scan-insts insts 0 (xa-air-v-ninsts insts) cold-p known nogc ab ac hb hc))
+           (r2 (xa-be-wasm-nf-scan-term (xa-air-blk-term b) cold-p no-tc-p known
+                 (nth 0 r1) (nth 1 r1) (nth 2 r1) (nth 3 r1) tc)))
+      (xa-be-wasm-nf-scan-blks blks (fx+ i 1) n no-tc-p known nogc
+        (nth 0 r2) (nth 1 r2) (nth 2 r2) (nth 3 r2) (nth 4 r2)))))
+
+;; Build per-function call-depth summaries `(name all-bad all-cs hot-bad hot-cs tail-cs)` across `fns`.
+(def xa-be-wasm-nf-summaries (fns known nogc no-tc-p acc)
+  (if (null fns)
+    acc
+    (let* ((f (car fns))
+           (blks (xa-air-fn-blocks f))
+           (r (xa-be-wasm-nf-scan-blks blks 0 (xa-air-v-nblks blks) no-tc-p known nogc nil nil nil nil nil)))
+      (xa-be-wasm-nf-summaries (cdr fns) known nogc no-tc-p (cons (cons (xa-air-fn-name f) r) acc)))))
+
+;; True when every callee name in `cs` is present in set `prev`.
+(def xa-be-wasm-nf-all-in-p (cs prev)
+  (cond
+    ((null cs) t)
+    ((null (get prev (car cs))) nil)
+    (t (xa-be-wasm-nf-all-in-p (cdr cs) prev))))
+
+;; Build reverse tail-call adjacency map `callee -> (callers ...)` from summaries `sums`.
+(def xa-be-wasm-nf-tail-rev (sums rev)
+  (if (null sums)
+    rev
+    (let ((s (car sums)))
+      (xa-be-wasm-nf-tail-rev (cdr sums) (xa-be-wasm-gc-add-callers (nth 5 s) (nth 0 s) rev)))))
+
+;; Collect summary names absent from candidate set `cand` as worklist seeds for tail-closure pruning.
+(def xa-be-wasm-nf-outside-seeds (sums cand acc)
+  (if (null sums)
+    acc
+    (let ((nm (nth 0 (car sums))))
+      (xa-be-wasm-nf-outside-seeds (cdr sums) cand (if (null (get cand nm)) (cons nm acc) acc)))))
+
+;; Greatest-fixpoint tail closure of `cand`: removes every function that can reach a node outside `cand` via
+;; zero-weight tail-call edges (rejecting mixed `call` + `return_call` cycles like `F -> call G -> return_call F`).
+(def xa-be-wasm-nf-tail-close (sums cand tail-rev)
+  (let* ((seeds (xa-be-wasm-nf-outside-seeds sums cand nil))
+         (bad (xa-be-wasm-gc-close seeds tail-rev (map))))
+    (xa-be-wasm-nf-keep-not-bad sums bad (map))))
+
+;; Keep every summary name in `sums` absent from pruned set `bad`.
+(def xa-be-wasm-nf-keep-not-bad (sums bad acc)
+  (if (null sums)
+    acc
+    (let ((nm (nth 0 (car sums))))
+      (xa-be-wasm-nf-keep-not-bad (cdr sums) bad (if (null (get bad nm)) (put acc nm t) acc)))))
+
+;; One bottom-up bounded-depth step (`use-hot` selects hot-only non-tail edges for `cold-wrap`), closed under tail edges.
+(def xa-be-wasm-nf-step (sums prev use-hot tail-rev)
+  (xa-be-wasm-nf-tail-close sums (xa-be-wasm-nf-step-raw sums prev use-hot (map)) tail-rev))
+
+;; Raw local depth check before tail-edge closure.
+(def xa-be-wasm-nf-step-raw (sums prev use-hot acc)
+  (if (null sums)
+    acc
+    (let* ((s (car sums))
+           (nm (nth 0 s))
+           (bad (if use-hot (nth 3 s) (nth 1 s)))
+           (cs (if use-hot (nth 4 s) (nth 2 s))))
+      (xa-be-wasm-nf-step-raw (cdr sums) prev use-hot
+        (if (and (not bad) (xa-be-wasm-nf-all-in-p cs prev)) (put acc nm t) acc)))))
+
+;; Inter-procedural acyclic bounded-depth non-tail call sets `(hot-d0 hot-d2 all-d2)` for Wasm32 shadow-frame
+;; elision (with zero-weight tail-edge closure so mixed call/tailcall cycles keep frames): `all-d2` needs zero
+;; `nat` reserve when `K=S=R=0`; `hot-d0` (zero hot calls) and `hot-d2` (depth `<= 2`) enable cold-only shrink-wrap.
+(def xa-be-wasm-noframe-nat-set (fns nogc no-tc-p)
+  (let* ((known (xa-be-wasm-fn-name-set fns (map)))
+         (sums (xa-be-wasm-nf-summaries fns known nogc no-tc-p nil))
+         (trev (xa-be-wasm-nf-tail-rev sums (map)))
+         (d0 (xa-be-wasm-nf-step sums (map) nil trev))
+         (d1 (xa-be-wasm-nf-step sums d0 nil trev))
+         (d2 (xa-be-wasm-nf-step sums d1 nil trev))
+         (hd0 (xa-be-wasm-nf-step sums (map) t trev))
+         (hd2 (xa-be-wasm-nf-step sums d1 t trev)))
+    (list hd0 hd2 d2)))
+
+;; True when no instruction in `insts` is a safepoint under `nogc`.
+(def xa-be-wasm-insts-no-sp-p (insts i n nogc)
+  (cond
+    ((fx>= i n) t)
+    ((xa-be-wasm-safepoint-p (xa-air-v-inst-at insts i) nogc) nil)
+    (t (xa-be-wasm-insts-no-sp-p insts (fx+ i 1) n nogc))))
+
+;; True when every safepoint in `blks` lies inside an `(attrs cold)` block and no terminator has a ret-guard or
+;; `tailcall.clo` (safe to shrink-wrap `__wasm_pro` / `__wasm_epi` strictly around cold safepoint instructions).
+(def xa-be-wasm-all-sp-cold-p (blks i n nogc)
+  (if (fx>= i n)
+    t
+    (let* ((b (xa-air-v-blk-at blks i))
+           (cold-p (xa-air-v-has-attr-p (xa-air-blk-attrs b) "cold"))
+           (tm (xa-air-blk-term b))
+           (top (if (null tm) "" (str (xa-air-term-op tm))))
+           (tm-bad (and (not (null tm))
+                        (or (equal top "tailcall.clo")
+                            (not (null (xa-be-wasm-retguard (xa-air-term-attrs tm)))))))
+           (insts (xa-air-blk-insts b)))
+      (cond
+        (tm-bad nil)
+        ((and (not cold-p) (not (xa-be-wasm-insts-no-sp-p insts 0 (xa-air-v-ninsts insts) nogc))) nil)
+        (t (xa-be-wasm-all-sp-cold-p blks (fx+ i 1) n nogc))))))
+
 ;; Emit the frame prologue via outlined `__wasm_pro0` (strictly N=0, R=0, tot=16) or `__wasm_pro`, paired with epilogue.
 (def xa-be-wasm-pro (fx mc acc)
   (if (not (get fx "framed"))
@@ -695,14 +848,26 @@
          (has-v128 (or (xa-be-wasm-has-v128-local-p (nth 3 al)) (xa-be-wasm-fn-has-sdot-p blks 0 nb)))
          (temps (if has-v128 '(126 126 126 124 124 125 125 127 127 127 127 127 126 126 127 127 127 123 123)
                   '(126 126 126 124 124 125 125 127 127 127 127 127 126 126 127 127 127)))
-         (nat (if (nth 4 scan) (xa-be-wasm-native-reserve (fx+ np (fx+ (xa-list-len temps) (xa-list-len (nth 3 al))))) 0))
-         (framed (or (fx> (fx+ k s) 0) (fx> r 0) (nth 3 scan) (fx> nat 0)))
+         (nat0 (if (nth 4 scan) (xa-be-wasm-native-reserve (fx+ np (fx+ (xa-list-len temps) (xa-list-len (nth 3 al))))) 0))
+         (nf-sets (get mc "noframe-nat"))
+         (fn-nm (xa-air-fn-name fn))
+         (no-nat-pure (and (fx= (fx+ k s) 0) (fx= r 0) (not (nth 3 scan))
+                           (fx<= nat0 2048) (pairp nf-sets) (not (null (get (nth 2 nf-sets) fn-nm)))))
+         (cw-nf-ok (and (pairp nf-sets)
+                        (or (not (null (get (nth 0 nf-sets) fn-nm)))
+                            (and (fx<= nat0 2048) (not (null (get (nth 1 nf-sets) fn-nm)))))))
+         (cold-wrap (and (not no-nat-pure) (not rt-p) (fx> k 0) (fx= s 0) (fx= r 0)
+                         (not (nth 3 scan)) (not has-hnd) cw-nf-ok
+                         (xa-be-wasm-all-sp-cold-p blks 0 nb (get mc "nogc"))))
+         (nat (if no-nat-pure 0 nat0))
+         (srm1 (if cold-wrap (map) srm))
+         (framed (if cold-wrap nil (or (fx> (fx+ k s) 0) (fx> r 0) (nth 3 scan) (fx> nat 0))))
          (rets (xa-air-fn-rets fn)))
     (->> (map)
-      (xa-be-wasm-mput "name" (xa-air-fn-name fn))
+      (xa-be-wasm-mput "name" fn-nm)
       (xa-be-wasm-mput "valtbl" valtbl)
       (xa-be-wasm-mput "kconst" kc)
-      (xa-be-wasm-mput "tree" (xa-be-wasm-build-trees blks nb kc srm (car sl)))
+      (xa-be-wasm-mput "tree" (xa-be-wasm-build-trees blks nb kc srm1 (car sl)))
       (xa-be-wasm-mput "vpair-pos" (car vpair)) (xa-be-wasm-mput "dead-add16" (cdr vpair))
       (xa-be-wasm-mput "nloop-hdr" (car nloops)) (xa-be-wasm-mput "nloop-body" (cdr nloops))
       (xa-be-wasm-mput "scfg" scfg) (xa-be-wasm-mput "in-loop-blks" ilb) (xa-be-wasm-mput "use-tlim8" use-tlim8)
@@ -715,10 +880,10 @@
       (xa-be-wasm-mput "tlow" (fx+ next 11)) (xa-be-wasm-mput "tprev" (fx+ next 12)) (xa-be-wasm-mput "tlim8" (fx+ next 13))
       (xa-be-wasm-mput "tb32a" (fx+ next 14)) (xa-be-wasm-mput "tb32b" (fx+ next 15)) (xa-be-wasm-mput "tiv32" (fx+ next 16))
       (xa-be-wasm-mput "tv0" (if has-v128 (fx+ next 17) nil)) (xa-be-wasm-mput "tv1" (if has-v128 (fx+ next 18) nil))
-      (xa-be-wasm-mput "slots" (car sl)) (xa-be-wasm-mput "slot-res" srm) (xa-be-wasm-mput "K" k) (xa-be-wasm-mput "S" s) (xa-be-wasm-mput "N" (fx+ k s)) (xa-be-wasm-mput "R" (fx+ (xa-be-wasm-align r 16) nat))
-      (xa-be-wasm-mput "alloca" (nth 2 scan)) (xa-be-wasm-mput "framed" framed) (xa-be-wasm-mput "has-hnd" has-hnd)
+      (xa-be-wasm-mput "slots" (car sl)) (xa-be-wasm-mput "slot-res" srm1) (xa-be-wasm-mput "K" k) (xa-be-wasm-mput "S" s) (xa-be-wasm-mput "N" (fx+ k s)) (xa-be-wasm-mput "R" (fx+ (xa-be-wasm-align r 16) nat))
+      (xa-be-wasm-mput "alloca" (nth 2 scan)) (xa-be-wasm-mput "framed" framed) (xa-be-wasm-mput "cold-wrap" cold-wrap) (xa-be-wasm-mput "has-hnd" has-hnd)
       (xa-be-wasm-mput "noguard" (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "noguard"))
-      (xa-be-wasm-mput "across" across) (xa-be-wasm-mput "ssync" (xa-be-wasm-ssync-skip blks infos nb across bparams (car sl)))
+      (xa-be-wasm-mput "across" across) (xa-be-wasm-mput "ssync" (if cold-wrap (map) (xa-be-wasm-ssync-skip blks infos nb across bparams (car sl))))
       (xa-be-wasm-mput "bidx" (nth 1 cfg)) (xa-be-wasm-mput "bparams" bparams) (xa-be-wasm-mput "nb" nb)
       (xa-be-wasm-mput "back" (fx> (map-len back) 0)) (xa-be-wasm-mput "dispatch" (car dispatch))
       (xa-be-wasm-mput "dispatch-depths" (cdr dispatch)) (xa-be-wasm-mput "label-levels" levels)
@@ -759,10 +924,13 @@
         (t
          (let* ((src (xa-air-inst-src ins))
                 (acc0 (if (and (not (null src)) (not (null (xa-be-wasm-o mc "dbg")))) (cons (list 'dbg src) acc) acc))
-                (r (xa-be-wasm-lower-inst ins bi i fx mc acc0))
+                (cw (and (get fx "cold-wrap") (xa-be-wasm-safepoint-p ins (get mc "nogc"))))
+                (acc1 (if cw (xa-be-wasm-pro (put fx "framed" t) mc acc0) acc0))
+                (r (xa-be-wasm-lower-inst ins bi i fx mc acc1))
+                (a0 (if cw (xa-be-wasm-epi (put fx "framed" t) (cdr r) (car r)) (car r)))
                 (a1 (if (and (get fx "use-tlim8") (xa-be-wasm-may-grow-p ins (get (cdr r) "nogc")))
-                      (xa-obj-wasm-local-set (get fx "tlim8") (xa-obj-wasm-global-get (xa-be-wasm-g-lim 8) (car r)))
-                      (car r))))
+                      (xa-obj-wasm-local-set (get fx "tlim8") (xa-obj-wasm-global-get (xa-be-wasm-g-lim 8) a0))
+                      a0)))
            (xa-be-wasm-emit-insts insts (fx+ i 1) n bi fx (cdr r) a1)))))))
 
 ;; Emit all blocks in order, closing a Wasm label only when the next block has one.

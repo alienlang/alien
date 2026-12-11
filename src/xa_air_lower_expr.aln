@@ -2859,7 +2859,7 @@
       (if (not (stringp lbl))
         (xa-air-l-cont (list 'err (cat "air-lower: ffi-callback trampoline label not registered for " (nth 1 cb))) kstk st)
         (let* ((st0 (xa-air-l-emit-ffi-sb-gate (xa-air-l-st-add-cap st 512)))
-               (ra (xa-air-l-emit1 "cba" "i64" "l.sym.addr" (list (list 'imm-sym lbl)) st0))
+               (ra (xa-air-l-emit1-attrs "cba" "i64" "l.sym.addr" (list (list 'imm-sym lbl)) (list (list "cap" "ffi")) st0))
                (rv (xa-air-l-emit1 "cbv" "val" "call.rt"
                      (list (list 'imm-sym "rt_ffi_u64_to_val") (list 'var (car ra))) (cdr ra))))
           (xa-air-l-return (list 'ok (car rv)) in-tail want-mv kstk (cdr rv)))))))
@@ -2986,8 +2986,8 @@
               lr
               (let* ((fns0 (car (cdr lr)))
                      (data (cdr (cdr lr)))
-                     (fns (xa-air-l-fix-effects-opts fns0 has-ext))
-                     (mattrs (if has-ext (list "target-independent" "privileged") (list "target-independent"))))
+                     (fns (xa-air-l-fix-effects-opts fns0 nil))
+                     (mattrs (list "target-independent")))
                 (xa-air-ok (xa-air-mk-mod mn data fns mattrs))))))))))
 
 ;; Internal wrapper forwarding module-form lowering with no external signatures.
