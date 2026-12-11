@@ -7,7 +7,9 @@
 (import db_mobile.validate :as val)
 (import db_mobile.admit :as ad)
 (import db_mobile.segment :as sg)
+(import db_mobile.log :as lg)
 (import db_mobile.codec :as cd)
+(import db_mobile.verified_view :as vv)
 (import db_mobile.row_seg_view :as rsv)
 (import db_mobile.engine :as en)
 (import db_mobile.query :as qr)
@@ -439,7 +441,92 @@
                                            (_ nil))))))))))))))))))))
     (and schema-reject-ok prop-ok budget-and-pin-ok)))
 
-;; Return 0 when all Wave 6 RowSegView test groups pass, else 1-based failing group index.
+;; Repeat ASCII string s exactly n times via O(log n) doubling (100% tail-recursive).
+(def- rep-str-loop ((s str) (n i64) (acc str)) -> str
+  (if (fx<= n 0)
+    acc
+    (rep-str-loop (cat s s) (fxshr n 1) (if (fx= (fxand n 1) 1) (cat acc s) acc))))
+
+;; Group 6: Wave M5 fused ADMS+ADRS checkpoint (delta-chunks, negative-PK sparse fallback, UTF-8 unchanged base,
+;; forged-row rejection) AND fused adml-write-frame-encode bit-exact parity with lg/adml-frame-encode(admw-encode).
+(def- g-m5-fused-ckpt-and-wal-parity () -> bool
+  (let* ((t1 (mk-tbl1))
+         (adsc (ok-str (cd/adsc-encode 1 (list t1))))
+         (fp (match (val/schema-fingerprint (list t1)) ((res/Ok f) f) (_ "")))
+         (r-neg (mk-row1 -7 1.5 t "café-日本語" nil))
+         (r-p1 (mk-row1 1 2.0 nil "hello" nil))
+         (r-p2 (mk-row1 2 3.0 t "world" nil))
+         (ops (list (cd/OpPut 1 r-neg) (cd/OpPut 1 r-p1) (cd/OpPut 1 r-p2)))
+         (salt "SALT0001")
+         (ref-admw (ok-str (cd/admw-encode ops)))
+         (ref-frame (match (lg/adml-frame-encode salt (lg/ADML-OP-WRITE) 42 ref-admw) ((res/Ok f) f) (_ "")))
+         (fused-frame (ok-str (cd/adml-write-frame-encode salt 42 ops (lg/ADML-MAX-FRAME-BYTES))))
+         (wal-eq (and (fx> (len ref-frame) 24) (equal ref-frame fused-frame)))
+         (delta (put (put (put (map) -7 r-neg) 1 r-p1) 2 r-p2))
+         (vc0 (vv/vv-cache-new 1))
+         (c1 (vv/vblkresult-val
+               (rsv/row-seg-encode-adms-ckpt-vcache adsc (list (rsv/make-ckpttablesrc 1 nil delta (map) (map)))
+                                                    fp 1 1 1 2 vc0)))
+         (base-ok
+           (match c1
+             ((res/Err _) nil)
+             ((res/Ok seg1)
+              (match (rsv/row-seg-open-adms seg1)
+                ((res/Err _) nil)
+                ((res/Ok pr1)
+                 (let* ((vw1 (cdr pr1))
+                        ;; Re-checkpoint unchanged base (triggers enc-unchanged-base-vc + UTF-8 non-ASCII fallback!).
+                        (c2 (vv/vblkresult-val
+                              (rsv/row-seg-encode-adms-ckpt-vcache
+                                adsc (list (rsv/make-ckpttablesrc 1 vw1 (map) (map) (map))) fp 1 2 2 1 vc0))))
+                   (match c2
+                     ((res/Err _) nil)
+                     ((res/Ok seg2)
+                      (match (rsv/row-seg-open-adms seg2)
+                        ((res/Err _) nil)
+                        ((res/Ok pr2)
+                         (match (rsv/row-seg-range (cdr pr2) 1 -10 10 10)
+                           ((res/Ok rs) (i64-list-eq (rows-pks rs nil) (list -7 1 2)))
+                           (_ nil))))))))))))
+         ;; Codex #3 regression: forged CRC-valid ADRS v2 row with 600 KiB str + 600 KiB bytes (each <= 1 MiB,
+         ;; aggregate > MAX-ROW-BYTES) MUST be rejected by unchanged-base enc-unchanged-base-vc!
+         (big-ok
+           (let* ((big600 (rep-str-loop "a" 600000 ""))
+                  (row-bytes
+                    (strbuf-to-str
+                      (cd/push-row-vals! (strbuf-new 1200064)
+                        (vec (dbt/DbInt 1) (dbt/DbReal 1.0) (dbt/DbBool t)
+                             (dbt/DbText big600) (dbt/DbBytes big600)))))
+                  (slen (len adsc))
+                  (dir-off (fx+ 24 slen))
+                  (rows-off (fx+ dir-off 24))
+                  (pk-off rows-off)
+                  (offs-off (fx+ pk-off 8))
+                  (dstart (fx+ offs-off 8))
+                  (dend (fx+ dstart (len row-bytes)))
+                  ((s0 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32!
+                                  (strbuf-push-u32! (strbuf-push-str! (strbuf-new dend) "ADRS") 2) 1)
+                                  dir-off) rows-off) slen))
+                  ((s1 !strbuf) (strbuf-push-str! s0 adsc))
+                  ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32!
+                                  (strbuf-push-u32! (strbuf-push-u32! s1 1) 0) 1) pk-off) offs-off) dend))
+                  ((s3 !strbuf) (cd/push-i61! s2 1))
+                  ((s4 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s3 dstart) dend))
+                  (forged-adrs (strbuf-to-str (strbuf-push-str! s4 row-bytes)))
+                  (forged-seg
+                    (match (sg/adms-encode (sg/make-segheader (sg/SEG-KIND-ROWS) fp 1 0 0 1 (len forged-adrs) 1)
+                                           forged-adrs)
+                      ((res/Ok b) b) (_ ""))))
+             (match (rsv/row-seg-open-adms forged-seg)
+               ((res/Err _) nil)
+               ((res/Ok prb)
+                (res/err-p
+                  (vv/vblkresult-val
+                    (rsv/row-seg-encode-adms-ckpt-vcache
+                      adsc (list (rsv/make-ckpttablesrc 1 (cdr prb) (map) (map) (map))) fp 1 2 2 1 vc0))))))))
+    (and wal-eq base-ok big-ok)))
+
+;; Return 0 when all Wave 6 & M5 RowSegView test groups pass, else 1-based failing group index.
 (def main () -> i64
   (cond
     ((not (g-v2-roundtrip-lookup)) 1)
@@ -447,4 +534,5 @@
     ((not (g-overlay-range-merge)) 3)
     ((not (g-hostile-forged)) 4)
     ((not (g-hostile-schema-and-budgets)) 5)
+    ((not (g-m5-fused-ckpt-and-wal-parity)) 6)
     (t 0)))

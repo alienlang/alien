@@ -926,12 +926,15 @@ static int run_alien_search_arm(const char *dir, int64_t nrows, bool mmap_on) {
       mv_int(&defs, 2);
       mv_bool(&defs, true);
 
-    AdmOpenOpts opts;
+    AdmOpenOptsV2 opts;
     memset(&opts, 0, sizeof(opts));
+    opts.struct_size = (uint32_t)sizeof(AdmOpenOptsV2);
+    opts.abi_version = ADM_OPEN_OPTS_V2_VERSION;
     opts.require_writable = 0;
     opts.mmap_override = mmap_on ? 1 : 2;
     opts.open_defs_mv = defs.data;
     opts.open_defs_mv_len = defs.len;
+    opts.open_verify = ADM_OPEN_VERIFY_LAZY_BLOCK;
 
     SearchQuery qs[SEARCH_N_QUERIES];
     gen_search_queries(qs);
@@ -939,7 +942,7 @@ static int run_alien_search_arm(const char *dir, int64_t nrows, bool mmap_on) {
     AdmDbHandle *db = NULL;
     int32_t w = 0, d = 0;
     double t0 = now_ms();
-    int32_t ost = adm_db_open_with_opts(sh, "r2search", &opts, &db, &w, &d);
+    int32_t ost = adm_db_open_with_opts2(sh, "r2search", &opts, &db, &w, &d);
     if (ost != ADM_OK) {
         fprintf(stderr, "run_alien_search_arm: open failed st=%d\n", ost);
         return 1;

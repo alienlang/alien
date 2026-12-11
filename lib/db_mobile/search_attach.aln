@@ -35,12 +35,12 @@
     search-seg-view-posting-del-count search-seg-view-check-del-complete
     search-del-decode-ext search-del-decode search-del-is-deleted-p
     search-seg-attach-del search-seg-attached-live-df
-    search-seg-unwrap-adms-ext search-seg-unwrap-adms
+    search-seg-unwrap-adms-ext search-seg-unwrap-adms-preverified-ext search-seg-unwrap-adms
     search-del-unwrap-adms-ext search-del-unwrap-adms
     mseg-is-deleted-p mseg-live-count mseg-term-live-df mseg-doc-terms mseg-with-delete
     mseg-add-exact-pks mseg-add-pref12-pks mseg-add-range-pks mseg-add-range-pks-restricted
     mseg-take-k-pref12 mseg-take-k-exact mseg-take-k-prefix
-    mseg-full-del-map mseg-full-adj-map mseg-collect-all-tfs mseg-reopen-stats
+    mseg-full-del-map mseg-full-adj-map mseg-collect-all-tfs mseg-reopen-stats mseg-reopen-stats-single
     doc-stride pad4-len uvarint-hdr-len utf8-count-cps common-prefix-len)
 
   (import result :as res)
@@ -335,27 +335,37 @@
            (values nil pos)
            (verify-posting-tfs raw nxt end fmask (fx+ f 1) nf))))))
 
-  ;; Verify one term's postings slice raw[pos..end) has exact df ascending ordinals & record them in (s1, s2).
+  ;; Verify one term's postings slice raw[pos..end) has exact df ascending ordinals & stamp them in combined
+  ;; affine !i32-vec st (len = 2*nd+4: [0..nd)=s1, [nd..2*nd)=s2, [2*nd]=ok, [2*nd+1]=c1, [2*nd+2]=c2).
   (def- verify-term-postings ((raw ext-bytes) (pos i64) (end i64) (i i64) (df i64) (nd i64) (nf i64)
                               (max-mask i64) (has-p2 bool) (has-prev bool) (prev-ord i64)
-                              (s1 (map i64 bool)) (s2 (map i64 bool)))
-      -> (values bool (map i64 bool) (map i64 bool))
-    (if (fx>= i df)
-      (values (fx= pos end) s1 s2)
-      (bind (delta p1 ok1) (read-uvarint raw pos end)
-        (if (not ok1)
-          (values nil s1 s2)
-          (let ((ord (if has-prev (fx+ (fx+ prev-ord 1) delta) delta)))
-            (if (or (fx< ord 0) (fx>= ord nd))
-              (values nil s1 s2)
-              (bind (fm p2 ok2) (read-uvarint raw p1 end)
-                (if (or (not ok2) (fx<= fm 0) (fx> fm max-mask))
-                  (values nil s1 s2)
-                  (bind (tok p3) (verify-posting-tfs raw p2 end fm 0 nf)
-                    (if (not tok)
-                      (values nil s1 s2)
-                      (verify-term-postings raw p3 end (fx+ i 1) df nd nf max-mask has-p2 t ord
-                                            (put s1 ord t) (if has-p2 (put s2 ord t) s2))))))))))))
+                              (st !i32-vec) (g1 i64) (c1 i64) (g2 i64) (c2 i64)) -> !i32-vec
+    (let ((b2 (fx* nd 2)))
+      (if (fx>= i df)
+        (let* (((s0 !i32-vec) (i32-vec-set st b2 (if (fx= pos end) 1 0)))
+               ((s1 !i32-vec) (i32-vec-set s0 (fx+ b2 1) c1)))
+          (i32-vec-set s1 (fx+ b2 2) c2))
+        (bind (delta p1 ok1) (read-uvarint raw pos end)
+          (if (not ok1)
+            (i32-vec-set st b2 0)
+            (let ((ord (if has-prev (fx+ (fx+ prev-ord 1) delta) delta)))
+              (if (or (fx< ord 0) (fx>= ord nd))
+                (i32-vec-set st b2 0)
+                (bind (fm p2 ok2) (read-uvarint raw p1 end)
+                  (if (or (not ok2) (fx<= fm 0) (fx> fm max-mask))
+                    (i32-vec-set st b2 0)
+                    (bind (tok p3) (verify-posting-tfs raw p2 end fm 0 nf)
+                      (if (not tok)
+                        (i32-vec-set st b2 0)
+                        (let* ((w1 (fx= (i32-vec-ref st ord) g1))
+                               ((sa !i32-vec) (if w1 st (i32-vec-set st ord g1)))
+                               (c1b (if w1 c1 (fx+ c1 1)))
+                               (o2 (fx+ nd ord))
+                               (w2 (or (not has-p2) (fx= (i32-vec-ref sa o2) g2)))
+                               ((sb !i32-vec) (if w2 sa (i32-vec-set sa o2 g2)))
+                               (c2b (if w2 c2 (fx+ c2 1))))
+                          (verify-term-postings raw p3 end (fx+ i 1) df nd nf max-mask has-p2 t ord
+                                                sb g1 c1b g2 c2b)))))))))))))
 
   ;; O(log P) zero-allocation binary search on pref12-index for 1/2-cp prefix pref (returns entry idx or -1).
   (def- find-pref12-idx ((raw ext-bytes) (base i64) (pref str) (lo i64) (hi i64)) -> i64
@@ -372,64 +382,39 @@
               ((fx< c 0) (find-pref12-idx raw base pref (fx+ mid 1) hi))
               (t (find-pref12-idx raw base pref lo mid))))))))
 
-  ;; Verify every delta-varint ordinal in validated pref12 entry equals exact ordinal set oset (tail-rec).
-  (def- verify-pref12-ords-eq-set ((raw ext-bytes) (pos i64) (end i64) (i i64) (cnt i64)
-                                   (has-prev bool) (prev i64) (oset (map i64 bool))) -> bool
+  ;; Verify every delta-varint ordinal in validated pref12 entry is stamped with gen at st[slot-off+o] (tail-rec).
+  (def- verify-pref12-ords-eq-stamp ((raw ext-bytes) (pos i64) (end i64) (i i64) (cnt i64)
+                                     (has-prev bool) (prev i64) (st !i32-vec) (slot-off i64) (gen i64)
+                                     (ok-idx i64)) -> !i32-vec
     (if (fx>= i cnt)
-      t
+      (i32-vec-set st ok-idx 1)
       (bind (d nxt ok) (read-uvarint raw pos end)
         (if (not ok)
-          nil
+          (i32-vec-set st ok-idx 0)
           (let ((o (if has-prev (fx+ (fx+ prev 1) d) d)))
-            (and (has oset o) (verify-pref12-ords-eq-set raw nxt end (fx+ i 1) cnt t o oset)))))))
+            (if (not (fx= (i32-vec-ref st (fx+ slot-off o)) gen))
+              (i32-vec-set st ok-idx 0)
+              (verify-pref12-ords-eq-stamp raw nxt end (fx+ i 1) cnt t o st slot-off gen ok-idx)))))))
 
-  ;; Flush one finished active 1/2-cp prefix during search-seg-open against validated pref12-index (O(log P)).
+  ;; Flush one finished active 1/2-cp prefix against pref12-index; sets st[ok-idx]=1 on ok, st[ok-idx+3]=seen1.
   (def- flush-open-pref ((raw ext-bytes) (pi-base i64) (pd-base i64) (pd-end i64) (np12 i64)
-                         (pref (? str)) (oset (map i64 bool)) (seen i64)) -> (values bool i64)
+                         (pref (? str)) (st !i32-vec) (slot-off i64) (gen i64) (cnt i64) (seen i64)
+                         (ok-idx i64)) -> !i32-vec
     (if (null pref)
-      (values t seen)
+      (let (((s0 !i32-vec) (i32-vec-set st ok-idx 1)))
+        (i32-vec-set s0 (fx+ ok-idx 3) seen))
       (let ((idx (find-pref12-idx raw pi-base pref 0 np12)))
         (if (fx< idx 0)
-          (values nil seen)
+          (i32-vec-set st ok-idx 0)
           (let* ((ioff (fx+ pi-base (fx* idx (ADMF-PREF12-IDX-STRIDE))))
                  (poff (ext-bytes-u32-at raw (fx+ ioff 12)))
                  (pcnt (ext-bytes-u32-at raw (fx+ ioff 16))))
-            (if (and (fx= pcnt (len (map-keys oset)))
-                     (verify-pref12-ords-eq-set raw (fx+ pd-base poff) pd-end 0 pcnt nil 0 oset))
-              (values t (fx+ seen 1))
-              (values nil seen)))))))
-
-  ;; Streaming state tracking active 1-cp and 2-cp prefix ordinal sets across sorted terms (O(1) active sets).
-  (struct P12Stream
-    (cur-p1 (? str))
-    (s1 (map i64 bool))
-    (cur-p2 (? str))
-    (s2 (map i64 bool))
-    (seen i64))
-
-  ;; Stream-verify term tm's postings & advance active 1/2-cp prefix sets during search-seg-open-ext.
-  (def- verify-term-and-stream-p12 ((raw ext-bytes) (po-base i64) (po-end i64) (pi-base i64) (pd-base i64)
-                                    (pd-end i64) (np12 i64) (tm str) (df i64) (poff i64) (plen i64)
-                                    (nd i64) (nf i64) (max-mask i64) (st P12Stream))
-      -> (values bool SearchSegErr P12Stream)
-    (let* ((p1 (su/prefix-cps tm 1)) (p2 (su/prefix-cps tm 2))
-           (cp1 (p12stream-cur-p1 st)) (s1 (p12stream-s1 st))
-           (cp2 (p12stream-cur-p2 st)) (s2 (p12stream-s2 st)) (seen (p12stream-seen st))
-           (p1-chg (not (and (not (null cp1)) (not (null p1)) (fx= (su/str-cmp cp1 p1) 0))))
-           (p2-chg (not (and (not (null cp2)) (not (null p2)) (fx= (su/str-cmp cp2 p2) 0)))))
-      (bind (ok1 seen1) (if p1-chg (flush-open-pref raw pi-base pd-base pd-end np12 cp1 s1 seen) (values t seen))
-        (if (not ok1)
-          (values nil (SsegBadPref12) st)
-          (bind (ok2 seen2)
-                (if p2-chg (flush-open-pref raw pi-base pd-base pd-end np12 cp2 s2 seen1) (values t seen1))
-            (if (not ok2)
-              (values nil (SsegBadPref12) st)
-              (bind (pok s1b s2b)
-                    (verify-term-postings raw (fx+ po-base poff) (fx+ (fx+ po-base poff) plen) 0 df nd nf
-                                          max-mask (not (null p2)) nil 0 (if p1-chg (map) s1) (if p2-chg (map) s2))
-                (if (not pok)
-                  (values nil (SsegBadPostings) st)
-                  (values t (SsegBadArg) (make-p12stream p1 s1b p2 s2b seen2))))))))))
+            (if (not (fx= pcnt cnt))
+              (i32-vec-set st ok-idx 0)
+              (let* (((s1 !i32-vec) (verify-pref12-ords-eq-stamp raw (fx+ pd-base poff) pd-end 0 pcnt nil 0
+                                                                 st slot-off gen ok-idx))
+                     (ok (fx= (i32-vec-ref s1 ok-idx) 1)))
+                (if ok (i32-vec-set s1 (fx+ ok-idx 3) (fx+ seen 1)) s1))))))))
 
   ;; Decode and validate one front-coded term string inside a block (j == 0 full vs j > 0 delta-prefix).
   (def- decode-verify-blk-term ((raw ext-bytes) (pos i64) (end i64) (j i64) (has-prev bool) (prev-tm str)
@@ -457,110 +442,139 @@
                   (values nil "" pos)
                   (values t tm (fx+ p2 slen))))))))))
 
-  ;; Verify entries 0..ecnt-1 inside one front-coded block while streaming exact pref12 consistency (tail-rec).
-  (def- verify-block-entries ((raw ext-bytes) (tb-pos i64) (tb-end i64) (po-base i64) (po-end i64)
-                              (pi-base i64) (pd-base i64) (pd-end i64) (np12 i64)
-                              (j i64) (ecnt i64) (nd i64) (nf i64) (max-mask i64)
-                              (has-prev bool) (prev-tm str) (exp-po-off i64) (exp-len0 i64) (exp-hdr0 i64)
-                              (st P12Stream)) -> (values bool SearchSegErr i64 i64 str P12Stream)
-    (if (fx>= j ecnt)
-      (values t (SsegBadArg) tb-pos exp-po-off prev-tm st)
-      (bind (tok tm p2) (decode-verify-blk-term raw tb-pos tb-end j has-prev prev-tm exp-len0 exp-hdr0)
-        (if (not tok)
-          (values nil (SsegBadTermDict) tb-pos exp-po-off prev-tm st)
-          (bind (df p3 ok3) (read-uvarint raw p2 tb-end)
-            (bind (poff p4 ok4) (read-uvarint raw p3 tb-end)
-              (bind (plen p5 ok5) (read-uvarint raw p4 tb-end)
-                (if (or (not ok3) (not ok4) (not ok5) (fx< df 1) (fx> df nd)
-                        (not (fx= poff exp-po-off)) (fx< plen 1) (fx> plen (fx- po-end (fx+ po-base poff))))
-                  (values nil (SsegBadPostings) tb-pos exp-po-off prev-tm st)
-                  (bind (ok err st1)
-                        (verify-term-and-stream-p12 raw po-base po-end pi-base pd-base pd-end np12
-                                                    tm df poff plen nd nf max-mask st)
-                    (if (not ok)
-                      (values nil err tb-pos exp-po-off prev-tm st1)
-                      (verify-block-entries raw p5 tb-end po-base po-end pi-base pd-base pd-end np12
-                                            (fx+ j 1) ecnt nd nf max-mask t tm (fx+ poff plen)
-                                            exp-len0 exp-hdr0 st1)))))))))))
-
-  ;; Verify all term blocks, 12-byte block-index entries, 4-byte alignment zero-pads, postings & exact pref12 stream.
+  ;; Verify all term blocks, 12-byte block-index entries, 4-byte alignment zero-pads, postings & exact pref12 stream
+  ;; using one combined affine !i32-vec st (len=2*nd+4), returning 0 on ok or SearchSegErr code (8..10).
   (def- verify-term-blocks ((raw ext-bytes) (b i64) (nb i64) (nt i64) (nd i64) (nf i64) (max-mask i64)
                             (tb-base i64) (bi-base i64) (po-base i64) (pi-base i64) (pd-base i64)
                             (pd-end i64) (np12 i64) (exp-tb-off i64) (exp-po-off i64) (has-prev bool)
-                            (prev-tm str) (st P12Stream)) -> (values bool SearchSegErr)
-    (if (fx>= b nb)
-      (let* ((tb-end (fx+ tb-base exp-tb-off)) (tb-pad (pad4-len exp-tb-off))
-             (po-end (fx+ po-base exp-po-off)) (po-pad (pad4-len exp-po-off)))
-        (cond
-          ((or (not (fx= (fx+ tb-end tb-pad) bi-base)) (not (all-zero-p raw tb-end bi-base)))
-           (values nil (SsegBadTermDict)))
-          ((or (not (fx= (fx+ po-end po-pad) pi-base)) (not (all-zero-p raw po-end pi-base)))
-           (values nil (SsegBadPostings)))
-          (t
-           (bind (ok1 seen1)
-                 (flush-open-pref raw pi-base pd-base pd-end np12 (p12stream-cur-p1 st) (p12stream-s1 st)
-                                  (p12stream-seen st))
-             (if (not ok1)
-               (values nil (SsegBadPref12))
-               (bind (ok2 seen2)
-                     (flush-open-pref raw pi-base pd-base pd-end np12 (p12stream-cur-p2 st) (p12stream-s2 st) seen1)
-                 (if (and ok2 (fx= seen2 np12))
-                   (values t (SsegBadArg))
-                   (values nil (SsegBadPref12)))))))))
-      (let* ((ioff (fx+ bi-base (fx* b (ADMF-BLOCK-IDX-STRIDE))))
-             (boff (ext-bytes-u32-at raw ioff)) (len0 (ext-bytes-u32-at raw (fx+ ioff 4)))
-             (hdr0 (ext-bytes-u8-at raw (fx+ ioff 8))) (ecnt (ext-bytes-u8-at raw (fx+ ioff 9)))
-             (rem (fx- nt (fx* b (ADMF-BLOCK-SIZE))))
-             (exp-ecnt (if (fx< rem (ADMF-BLOCK-SIZE)) rem (ADMF-BLOCK-SIZE))))
-        (if (or (not (fx= boff exp-tb-off)) (not (fx= ecnt exp-ecnt))
-                (fx< len0 1) (fx> len0 (ADMF-MAX-TERM-BYTES))
-                (not (fx= hdr0 (uvarint-hdr-len len0)))
-                (not (all-zero-p raw (fx+ ioff 10) (fx+ ioff 12))))
-          (values nil (SsegBadTermDict))
-          (bind (ok err nxt-tb nxt-po last-tm st1)
-                (verify-block-entries raw (fx+ tb-base boff) bi-base po-base pi-base pi-base pd-base pd-end np12
-                                      0 ecnt nd nf max-mask has-prev prev-tm exp-po-off len0 hdr0 st)
-            (if (not ok)
-              (values nil err)
-              (verify-term-blocks raw (fx+ b 1) nb nt nd nf max-mask tb-base bi-base po-base pi-base pd-base
-                                  pd-end np12 (fx- nxt-tb tb-base) nxt-po t last-tm st1)))))))
+                            (prev-tm str) (cp1 (? str)) (g1 i64) (c1 i64) (cp2 (? str)) (g2 i64) (c2 i64)
+                            (seen i64) (st !i32-vec)) -> i64
+    (let ((b2 (fx* nd 2)))
+      (if (fx>= b nb)
+        (let* ((tb-end (fx+ tb-base exp-tb-off)) (tb-pad (pad4-len exp-tb-off))
+               (po-end (fx+ po-base exp-po-off)) (po-pad (pad4-len exp-po-off)))
+          (cond
+            ((or (not (fx= (fx+ tb-end tb-pad) bi-base)) (not (all-zero-p raw tb-end bi-base))) 8)
+            ((or (not (fx= (fx+ po-end po-pad) pi-base)) (not (all-zero-p raw po-end pi-base))) 9)
+            (t
+             (let* (((s1 !i32-vec) (flush-open-pref raw pi-base pd-base pd-end np12 cp1 st 0 g1 c1 seen b2))
+                    (ok1 (fx= (i32-vec-ref s1 b2) 1))
+                    (seen1 (i32-vec-ref s1 (fx+ b2 3))))
+               (if (not ok1)
+                 10
+                 (let* (((s2 !i32-vec) (flush-open-pref raw pi-base pd-base pd-end np12 cp2 s1 nd g2 c2 seen1 b2))
+                        (ok2 (fx= (i32-vec-ref s2 b2) 1))
+                        (seen2 (i32-vec-ref s2 (fx+ b2 3))))
+                   (if (and ok2 (fx= seen2 np12)) 0 10)))))))
+        (let* ((ioff (fx+ bi-base (fx* b (ADMF-BLOCK-IDX-STRIDE))))
+               (boff (ext-bytes-u32-at raw ioff)) (len0 (ext-bytes-u32-at raw (fx+ ioff 4)))
+               (hdr0 (ext-bytes-u8-at raw (fx+ ioff 8))) (ecnt (ext-bytes-u8-at raw (fx+ ioff 9)))
+               (rem (fx- nt (fx* b (ADMF-BLOCK-SIZE))))
+               (exp-ecnt (if (fx< rem (ADMF-BLOCK-SIZE)) rem (ADMF-BLOCK-SIZE))))
+          (if (or (not (fx= boff exp-tb-off)) (not (fx= ecnt exp-ecnt))
+                  (fx< len0 1) (fx> len0 (ADMF-MAX-TERM-BYTES))
+                  (not (fx= hdr0 (uvarint-hdr-len len0)))
+                  (not (all-zero-p raw (fx+ ioff 10) (fx+ ioff 12))))
+            8
+            (verify-blk-entry-step raw b nb nt nd nf max-mask tb-base bi-base po-base pi-base pd-base pd-end np12
+                                   (fx+ tb-base boff) exp-po-off 0 ecnt has-prev prev-tm len0 hdr0
+                                   cp1 g1 c1 cp2 g2 c2 seen st))))))
 
-  ;; Verify strictly ascending delta-varint ordinals, count hits in top-set, & prove top200 optimality (tail-rec).
+  ;; Tail-recursive inner entry loop for verify-term-blocks (avoids returning !i32-vec inside values).
+  (def- verify-blk-entry-step ((raw ext-bytes) (b i64) (nb i64) (nt i64) (nd i64) (nf i64) (max-mask i64)
+                               (tb-base i64) (bi-base i64) (po-base i64) (pi-base i64) (pd-base i64)
+                               (pd-end i64) (np12 i64) (tb-pos i64) (exp-po-off i64) (j i64) (ecnt i64)
+                               (has-prev bool) (prev-tm str) (exp-len0 i64) (exp-hdr0 i64)
+                               (cp1 (? str)) (g1 i64) (c1 i64) (cp2 (? str)) (g2 i64) (c2 i64)
+                               (seen i64) (st !i32-vec)) -> i64
+    (if (fx>= j ecnt)
+      (verify-term-blocks raw (fx+ b 1) nb nt nd nf max-mask tb-base bi-base po-base pi-base pd-base pd-end np12
+                          (fx- tb-pos tb-base) exp-po-off has-prev prev-tm cp1 g1 c1 cp2 g2 c2 seen st)
+      (bind (tok tm p2) (decode-verify-blk-term raw tb-pos bi-base j has-prev prev-tm exp-len0 exp-hdr0)
+        (if (not tok)
+          8
+          (bind (df p3 ok3) (read-uvarint raw p2 bi-base)
+            (bind (poff p4 ok4) (read-uvarint raw p3 bi-base)
+              (bind (plen p5 ok5) (read-uvarint raw p4 bi-base)
+                (if (or (not ok3) (not ok4) (not ok5) (fx< df 1) (fx> df nd)
+                        (not (fx= poff exp-po-off)) (fx< plen 1) (fx> plen (fx- pi-base (fx+ po-base poff))))
+                  9
+                  (let* ((b2 (fx* nd 2))
+                         (p1 (su/prefix-cps tm 1)) (p2s (su/prefix-cps tm 2))
+                         (p1-chg (not (and (not (null cp1)) (not (null p1)) (fx= (su/str-cmp cp1 p1) 0))))
+                         (p2-chg (not (and (not (null cp2)) (not (null p2s)) (fx= (su/str-cmp cp2 p2s) 0))))
+                         ((s1 !i32-vec) (if p1-chg
+                                          (flush-open-pref raw pi-base pd-base pd-end np12 cp1 st 0 g1 c1 seen b2)
+                                          (let (((sa !i32-vec) (i32-vec-set st b2 1)))
+                                            (i32-vec-set sa (fx+ b2 3) seen))))
+                         (ok1 (fx= (i32-vec-ref s1 b2) 1))
+                         (seen1 (i32-vec-ref s1 (fx+ b2 3))))
+                    (if (not ok1)
+                      10
+                      (let* (((s2 !i32-vec) (if p2-chg
+                                              (flush-open-pref raw pi-base pd-base pd-end np12 cp2 s1 nd g2 c2 seen1 b2)
+                                              (let (((sb !i32-vec) (i32-vec-set s1 b2 1)))
+                                                (i32-vec-set sb (fx+ b2 3) seen1))))
+                             (ok2 (fx= (i32-vec-ref s2 b2) 1))
+                             (seen2 (i32-vec-ref s2 (fx+ b2 3))))
+                        (if (not ok2)
+                          10
+                          (let* ((ng1 (if p1-chg (fx+ g1 1) g1)) (nc1 (if p1-chg 0 c1))
+                                 (ng2 (if p2-chg (fx+ g2 1) g2)) (nc2 (if p2-chg 0 c2))
+                                 ((s3 !i32-vec) (verify-term-postings raw (fx+ po-base poff)
+                                                                      (fx+ (fx+ po-base poff) plen) 0 df nd nf max-mask
+                                                                      (not (null p2s)) nil 0 s2 ng1 nc1 ng2 nc2))
+                                 (pok (fx= (i32-vec-ref s3 b2) 1))
+                                 (c1b (i32-vec-ref s3 (fx+ b2 1)))
+                                 (c2b (i32-vec-ref s3 (fx+ b2 2))))
+                            (if (not pok)
+                              9
+                              (verify-blk-entry-step raw b nb nt nd nf max-mask tb-base bi-base po-base pi-base
+                                                     pd-base pd-end np12 p5 (fx+ poff plen) (fx+ j 1) ecnt t tm
+                                                     exp-len0 exp-hdr0 p1 ng1 c1b p2s ng2 c2b seen2 s3)))))))))))))))
+
+  ;; Verify strictly ascending delta-varint ordinals, count hits in tst[0..nd), & prove top200 optimality.
+  ;; Writes tst[nd]=ok (1/0), tst[nd+1]=next-pos, tst[nd+2]=hits (tail-rec, zero alloc).
   (def- verify-delta-ords ((raw ext-bytes) (pos i64) (end i64) (i i64) (cnt i64) (nd i64)
                            (doc-base i64) (stride i64) (rk-has bool) (rk-desc bool)
-                           (top-set (map i64 bool)) (worst-top i64) (has-prev bool) (prev i64)
-                           (hits i64)) -> (values bool i64 i64)
+                           (tst !i32-vec) (tgen i64) (worst-top i64) (has-prev bool) (prev i64)
+                           (hits i64)) -> !i32-vec
     (if (fx>= i cnt)
-      (values t pos hits)
+      (let* (((s0 !i32-vec) (i32-vec-set tst nd 1))
+             ((s1 !i32-vec) (i32-vec-set s0 (fx+ nd 1) pos)))
+        (i32-vec-set s1 (fx+ nd 2) hits))
       (bind (d nxt ok) (read-uvarint raw pos end)
         (if (not ok)
-          (values nil pos hits)
+          (i32-vec-set tst nd 0)
           (let ((o (if has-prev (fx+ (fx+ prev 1) d) d)))
             (if (or (fx< o 0) (fx>= o nd))
-              (values nil pos hits)
-              (let ((in-top (has top-set o)))
+              (i32-vec-set tst nd 0)
+              (let ((in-top (fx= (i32-vec-ref tst o) tgen)))
                 (if (and (not in-top) (fx<= (cmp-raw-docs raw doc-base stride rk-has rk-desc o worst-top) 0))
-                  (values nil pos hits)
+                  (i32-vec-set tst nd 0)
                   (verify-delta-ords raw nxt end (fx+ i 1) cnt nd doc-base stride rk-has rk-desc
-                                     top-set worst-top t o (if in-top (fx+ hits 1) hits))))))))))
+                                     tst tgen worst-top t o (if in-top (fx+ hits 1) hits))))))))))
 
-  ;; Verify cnt distinct static-rank-ordered varint ordinals (< nd), returning (ok? next-pos worst-ord top-set).
+  ;; Verify cnt distinct static-rank-ordered varint ordinals (< nd) using O(1) stamp array tst (tail-rec).
+  ;; Writes tst[nd]=ok (1/0), tst[nd+1]=next-pos, tst[nd+2]=worst-ord.
   (def- verify-top-ords ((raw ext-bytes) (pos i64) (end i64) (i i64) (cnt i64) (nd i64)
                          (doc-base i64) (stride i64) (rk-has bool) (rk-desc bool)
-                         (has-prev bool) (prev-ord i64) (seen (map i64 bool)))
-      -> (values bool i64 i64 (map i64 bool))
+                         (has-prev bool) (prev-ord i64) (tst !i32-vec) (tgen i64)) -> !i32-vec
     (if (fx>= i cnt)
-      (values t pos prev-ord seen)
+      (let* (((s0 !i32-vec) (i32-vec-set tst nd 1))
+             ((s1 !i32-vec) (i32-vec-set s0 (fx+ nd 1) pos)))
+        (i32-vec-set s1 (fx+ nd 2) prev-ord))
       (bind (o nxt ok) (read-uvarint raw pos end)
-        (if (or (not ok) (fx< o 0) (fx>= o nd) (has seen o)
+        (if (or (not ok) (fx< o 0) (fx>= o nd) (fx= (i32-vec-ref tst o) tgen)
                 (and has-prev (fx>= (cmp-raw-docs raw doc-base stride rk-has rk-desc prev-ord o) 0)))
-          (values nil pos prev-ord seen)
-          (verify-top-ords raw nxt end (fx+ i 1) cnt nd doc-base stride rk-has rk-desc t o (put seen o t))))))
+          (i32-vec-set tst nd 0)
+          (verify-top-ords raw nxt end (fx+ i 1) cnt nd doc-base stride rk-has rk-desc t o
+                           (i32-vec-set tst o tgen) tgen)))))
 
   ;; Verify sorted pref12 index and tightly packed pref12 data (incl. exact top200 subset, rank order & optimality).
   (def- verify-pref12 ((raw ext-bytes) (p i64) (np12 i64) (nd i64) (doc-base i64) (stride i64) (rk-has bool)
                        (rk-desc bool) (pi-base i64) (pd-base i64) (pd-end i64)
-                       (exp-off i64) (has-prev bool) (prev-pref str)) -> bool
+                       (exp-off i64) (has-prev bool) (prev-pref str) (tst !i32-vec)) -> bool
     (if (fx>= p np12)
       (fx= (fx+ pd-base exp-off) pd-end)
       (let* ((ioff (fx+ pi-base (fx* p (ADMF-PREF12-IDX-STRIDE))))
@@ -577,31 +591,37 @@
           nil
           (let* ((pref (ext-bytes-to-str raw (fx+ ioff 4) plen))
                  (cps (utf8-count-cps-loop pref 0 plen 0))
-                 (exp-top (if (fx< pcnt (TOP-SHORT-CAP)) pcnt (TOP-SHORT-CAP))))
+                 (exp-top (if (fx< pcnt (TOP-SHORT-CAP)) pcnt (TOP-SHORT-CAP)))
+                 (tgen (fx+ p 1)))
             (if (or (fx< cps 1) (fx> cps 2) (not (fx= tcnt exp-top))
                     (and has-prev (fx<= (su/str-cmp pref prev-pref) 0)))
               nil
-              (bind (tok p2 worst-top tset)
-                    (verify-top-ords raw (fx+ pd-base toff) pd-end 0 tcnt nd doc-base stride rk-has rk-desc
-                                     nil 0 (map))
+              (let* (((t1 !i32-vec) (verify-top-ords raw (fx+ pd-base toff) pd-end 0 tcnt nd doc-base stride
+                                                     rk-has rk-desc nil 0 tst tgen))
+                     (tok (fx= (i32-vec-ref t1 nd) 1))
+                     (p2 (i32-vec-ref t1 (fx+ nd 1)))
+                     (worst-top (i32-vec-ref t1 (fx+ nd 2))))
                 (if (not tok)
                   nil
-                  (bind (pok p1 thits)
-                        (verify-delta-ords raw (fx+ pd-base poff) pd-end 0 pcnt nd doc-base stride rk-has rk-desc
-                                           tset worst-top nil 0 0)
+                  (let* (((t2 !i32-vec) (verify-delta-ords raw (fx+ pd-base poff) pd-end 0 pcnt nd doc-base stride
+                                                           rk-has rk-desc t1 tgen worst-top nil 0 0))
+                         (pok (fx= (i32-vec-ref t2 nd) 1))
+                         (p1 (i32-vec-ref t2 (fx+ nd 1)))
+                         (thits (i32-vec-ref t2 (fx+ nd 2))))
                     (if (or (not pok) (not (fx= (fx- p1 pd-base) toff)) (not (fx= thits tcnt)))
                       nil
                       (verify-pref12 raw (fx+ p 1) np12 nd doc-base stride rk-has rk-desc
-                                     pi-base pd-base pd-end (fx- p2 pd-base) t pref)))))))))))
+                                     pi-base pd-base pd-end (fx- p2 pd-base) t pref t2)))))))))))
 
-  ;; Fast zero-copy open of an ADMF v1 ext-bytes view: validates length, magic, version, CRC32C, and header bounds.
-  (def search-seg-open-view-ext ((raw ext-bytes) (host-mapped bool)) -> (res/Result SearchSegView SearchSegErr)
+  ;; Shared ADMF v1 header & section-bounds parser over ext-bytes (optional inner CRC check when check-crc is true).
+  (def- open-admf-view-impl ((raw ext-bytes) (host-mapped bool) (check-crc bool)) -> (res/Result SearchSegView SearchSegErr)
     (let ((n (ext-bytes-len raw)))
       (cond
         ((or (fx< n (ADMF-MIN-BYTES)) (fx> n (ADMF-MAX-BYTES))) (res/Err (SsegBadLength)))
         ((not (ext-bytes-eq-str-at raw 0 "ADMF")) (res/Err (SsegBadMagic)))
         ((not (fx= (ext-bytes-u32-at raw 4) (ADMF-VERSION))) (res/Err (SsegBadVersion)))
-        ((not (fx= (ext-bytes-crc32c 0 raw 0 (fx- n 4)) (ext-bytes-u32-at raw (fx- n 4)))) (res/Err (SsegBadCrc)))
+        ((and check-crc (not (fx= (ext-bytes-crc32c 0 raw 0 (fx- n 4)) (ext-bytes-u32-at raw (fx- n 4)))))
+         (res/Err (SsegBadCrc)))
         (t
          (let* ((nf (ext-bytes-u32-at raw 8)) (flags (ext-bytes-u32-at raw 12))
                 (nd (ext-bytes-u32-at raw 16)) (nt (ext-bytes-u32-at raw 20))
@@ -634,29 +654,43 @@
              (res/Ok (make-searchsegview raw (ext-bytes-u32-at raw body-end) tid dver sid nf rk-has rk-desc nd
                                          nt nb np12 o-doc o-tb o-bi o-po o-pi o-pd host-mapped))))))))
 
+  ;; Fast zero-copy open of an ADMF v1 ext-bytes view: validates length, magic, version, CRC32C, and header bounds.
+  (def search-seg-open-view-ext ((raw ext-bytes) (host-mapped bool)) -> (res/Result SearchSegView SearchSegErr)
+    (open-admf-view-impl raw host-mapped t))
+
+  ;; Full structural ADMF v1 check using affine !i32-vec stamp arrays on the normal heap (O(1) in-place writes
+  ;; even under GC64K where large arena vectors would spill to old-space); returns 0 or SearchSegErr code (7..10).
+  (def- validate-admf-full-code ((raw ext-bytes) (v SearchSegView)) -> i64
+    (let* ((nf (searchsegview-nfields v)) (nd (searchsegview-doc-count v))
+           (nt (searchsegview-term-count v)) (nb (searchsegview-block-count v))
+           (np12 (searchsegview-pref12-count v)) (o-doc (searchsegview-doc-table-off v))
+           (o-tb (searchsegview-term-blocks-off v)) (o-bi (searchsegview-block-index-off v))
+           (o-po (searchsegview-postings-off v)) (o-pi (searchsegview-pref12-index-off v))
+           (o-pd (searchsegview-pref12-data-off v)) (rk-has (searchsegview-rank-has-col v))
+           (rk-desc (searchsegview-rank-desc v)) (stride (doc-stride nf))
+           (body-end (fx- (ext-bytes-len raw) 4)))
+      (cond
+        ((not (verify-doc-table raw o-doc stride 0 nd nf rk-has nil 0)) 7)
+        ((not (verify-pref12 raw 0 np12 nd o-doc stride rk-has rk-desc o-pi o-pd body-end
+                             0 nil "" (i32-vec-make (fx+ nd 3) 0)))
+         10)
+        (t
+         (verify-term-blocks raw 0 nb nt nd nf (fx- (fxshl 1 nf) 1)
+                             o-tb o-bi o-po o-pi o-pd body-end np12 0 0 nil ""
+                             nil 1 0 nil 1 0 0 (i32-vec-make (fx+ (fx* nd 2) 4) 0))))))
+
   ;; Open and fail-closed validate an ADMF v1 ext-bytes view (incl. exact streaming pref12 consistency).
   (def search-seg-open-ext ((raw ext-bytes) (host-mapped bool)) -> (res/Result SearchSegView SearchSegErr)
     (match (search-seg-open-view-ext raw host-mapped)
       ((res/Err e) (res/Err e))
       ((res/Ok v)
-       (let* ((nf (searchsegview-nfields v)) (nd (searchsegview-doc-count v))
-              (nt (searchsegview-term-count v)) (nb (searchsegview-block-count v))
-              (np12 (searchsegview-pref12-count v)) (o-doc (searchsegview-doc-table-off v))
-              (o-tb (searchsegview-term-blocks-off v)) (o-bi (searchsegview-block-index-off v))
-              (o-po (searchsegview-postings-off v)) (o-pi (searchsegview-pref12-index-off v))
-              (o-pd (searchsegview-pref12-data-off v)) (rk-has (searchsegview-rank-has-col v))
-              (rk-desc (searchsegview-rank-desc v)) (stride (doc-stride nf))
-              (body-end (fx- (ext-bytes-len raw) 4)))
+       (let ((ec (validate-admf-full-code raw v)))
          (cond
-           ((not (verify-doc-table raw o-doc stride 0 nd nf rk-has nil 0))
-            (res/Err (SsegBadDocTable)))
-           ((not (verify-pref12 raw 0 np12 nd o-doc stride rk-has rk-desc o-pi o-pd body-end 0 nil ""))
-            (res/Err (SsegBadPref12)))
-           (t
-            (bind (tok terr) (verify-term-blocks raw 0 nb nt nd nf (fx- (fxshl 1 nf) 1)
-                                                 o-tb o-bi o-po o-pi o-pd body-end np12
-                                                 0 0 nil "" (make-p12stream nil (map) nil (map) 0))
-              (if (not tok) (res/Err terr) (res/Ok v)))))))))
+           ((fx= ec 0) (res/Ok v))
+           ((fx= ec 7) (res/Err (SsegBadDocTable)))
+           ((fx= ec 8) (res/Err (SsegBadTermDict)))
+           ((fx= ec 9) (res/Err (SsegBadPostings)))
+           (t (res/Err (SsegBadPref12))))))))
 
   ;; Fast zero-copy open of an ADMF v1 heap string (wraps via ext-bytes-from-str).
   (def search-seg-open-view ((raw str)) -> (res/Result SearchSegView SearchSegErr)
@@ -1342,7 +1376,7 @@
   ;; ADMS v1 Zero-Copy Unwrap Helpers for ADMF and ADMD
   ;; ---------------------------------------------------------------------------
 
-  ;; Unwrap an ADMS v1 SEG-KIND-SEARCH envelope over ext-bytes and open its validated SearchSegView.
+  ;; Unwrap an ADMS v1 SEG-KIND-SEARCH envelope over ext-bytes and run full fail-closed structural validation.
   (def search-seg-unwrap-adms-ext ((raw ext-bytes) (host-mapped bool))
       -> (res/Result (pair seg/SegHeader SearchSegView) SearchSegErr)
     (match (seg/adms-decode-ext raw)
@@ -1358,6 +1392,29 @@
                       (not (fx= (seg/segheader-def-version hdr) (searchsegview-def-version v))))
                 (res/Err (SsegEnvelopeErr))
                 (res/Ok (cons hdr v))))))))))
+
+  ;; Unwrap a manifest-CRC-preverified ADMS v1 SEG-KIND-SEARCH envelope (every ADMF byte was already authenticated
+  ;; by recover/verify-segments-ext-v2-views against both the ADMS trailer and manifest SegEntry.crc32c; validates
+  ;; ADMS header, exact length, kind, owner/def-version binding, and all ADMF magic/version/section bounds in O(1)).
+  (def search-seg-unwrap-adms-preverified-ext ((raw ext-bytes) (host-mapped bool))
+      -> (res/Result (pair seg/SegHeader SearchSegView) SearchSegErr)
+    (let ((n (ext-bytes-len raw)))
+      (if (fx< n (seg/ADMS-MIN-BYTES))
+        (res/Err (SsegEnvelopeErr))
+        (match (seg/adms-header-decode-ext raw)
+          ((res/Err _) (res/Err (SsegEnvelopeErr)))
+          ((res/Ok hdr)
+           (let ((plen (seg/segheader-payload-len hdr)))
+             (if (or (not (fx= (seg/segheader-kind hdr) (seg/SEG-KIND-SEARCH)))
+                     (not (fx= (fx+ (seg/ADMS-MIN-BYTES) plen) n)))
+               (res/Err (SsegEnvelopeErr))
+               (match (open-admf-view-impl (ext-bytes-slice raw (seg/ADMS-HEADER-BYTES) plen) host-mapped nil)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok v)
+                  (if (or (not (fx= (seg/segheader-owner-id hdr) (searchsegview-tid v)))
+                          (not (fx= (seg/segheader-def-version hdr) (searchsegview-def-version v))))
+                    (res/Err (SsegEnvelopeErr))
+                    (res/Ok (cons hdr v))))))))))))
 
   ;; Unwrap an ADMS v1 SEG-KIND-SEARCH envelope from a heap str and open its validated SearchSegView.
   (def search-seg-unwrap-adms ((raw str)) -> (res/Result (pair seg/SegHeader SearchSegView) SearchSegErr)
@@ -1541,13 +1598,42 @@
           (scan-posting-take-k att ov-del (searchsegview-raw v) start end 0 (terminfo-df ti)
                                (searchsegview-doc-count v) nf (fx- (fxshl 1 nf) 1) nil 0 k nil)))))
 
-  ;; Collect up to k live ascending PKs for >=3-cp prefix pref from SegMapped.
+  ;; Collect at most k live ascending PKs per term across [ti..hi) into acc (since each term's postings are
+  ;; sorted by ascending ord -> ascending pk, the >k-th live match of any term can never enter global top-k!).
+  (def- mseg-add-range-take-k ((att SearchSegAttached) (ov-del (map i64 bool)) (v SearchSegView) (raw ext-bytes)
+                               (po-base i64) (nd i64) (nf i64) (max-mask i64) (ti i64) (hi i64) (k i64)
+                               (acc (map i64 bool))) -> (map i64 bool)
+    (if (fx>= ti hi)
+      acc
+      (let ((pr (search-seg-view-term-at v ti)))
+        (if (null pr)
+          acc
+          (let ((info (cdr pr)))
+            (if (not (terminfo-bounds-ok-p v info))
+              (mseg-add-range-take-k att ov-del v raw po-base nd nf max-mask (fx+ ti 1) hi k acc)
+              (let* ((start (fx+ po-base (terminfo-post-off info)))
+                     (end (fx+ start (terminfo-post-len info)))
+                     (pks (scan-posting-take-k att ov-del raw start end 0 (terminfo-df info)
+                                               nd nf max-mask nil 0 k nil)))
+                (mseg-add-range-take-k att ov-del v raw po-base nd nf max-mask (fx+ ti 1) hi k
+                                       (add-pk-list-to-map pks acc)))))))))
+
+  ;; Insert a short list of PKs into acc map (100% tail-recursive).
+  (def- add-pk-list-to-map ((pks (list i64)) (acc (map i64 bool))) -> (map i64 bool)
+    (if (null pks) acc (add-pk-list-to-map (cdr pks) (put acc (car pks) t))))
+
+  ;; Collect up to k live ascending PKs for >=3-cp prefix pref from SegMapped (bounded to <= k live PKs per term).
   (def mseg-take-k-prefix ((att SearchSegAttached) (ov-del (map i64 bool)) (pref str) (k i64)) -> (list i64)
-    (let* ((v (searchsegattached-view att))
-           (rng (search-seg-view-prefix-range v pref))
-           (pkm (mseg-add-range-pks att ov-del (car rng) (cdr rng) (map)))
-           (ks (su/sort-i64 (map-keys pkm))))
-      (su/take-i64 ks k nil)))
+    (if (fx<= k 0)
+      nil
+      (let* ((v (searchsegattached-view att))
+             (rng (search-seg-view-prefix-range v pref))
+             (nf (searchsegview-nfields v))
+             (pkm (mseg-add-range-take-k att ov-del v (searchsegview-raw v) (searchsegview-postings-off v)
+                                         (searchsegview-doc-count v) nf (fx- (fxshl 1 nf) 1)
+                                         (car rng) (cdr rng) k (map)))
+             (ks (su/sort-i64 (map-keys pkm))))
+        (su/take-i64 ks k nil))))
 
   ;; Materialize full deleted-ordinal map merging ADMD bitmap + overlay deletes (100% tail-recursive).
   (def- mseg-del-loop ((dr SearchDelRec) (ord i64) (nd i64) (acc (map i64 bool))) -> (map i64 bool)
@@ -1629,24 +1715,132 @@
                              (ord-tfs (map i64 (map str (vec i64))))) -> (map i64 (map str (vec i64)))
     (mseg-tfs-loop att ov-del 0 (searchsegview-term-count (searchsegattached-view att)) ord-tfs))
 
-  ;; Scan validated SearchSegView doc table to verify cross-segment unique live PKs and accumulate live-n & sums
-  ;; with zero posting-list or term-dictionary materialization (100% tail-recursive).
-  (def- mseg-reopen-stats-loop ((v SearchSegView) (dr SearchDelRec) (ord i64) (nd i64) (nf i64)
-                                (seen-pks (map i64 bool)) (live-n i64) (sums (vec i64))) -> (values bool (map i64 bool) i64 (vec i64))
-    (cond
-      ((fx>= ord nd) (values t seen-pks live-n sums))
-      ((search-del-is-deleted-p dr ord)
-       (mseg-reopen-stats-loop v dr (fx+ ord 1) nd nf seen-pks live-n sums))
-      (t
-       (let ((vd (search-seg-view-doc-raw v ord)))
-         (if (or (null vd) (has seen-pks (viewdoc-pk vd)))
-           (values nil seen-pks live-n sums)
-           (let ((sums1 (su/update-len-sums sums (viewdoc-norm-bytes vd) 0 nf 1)))
-             (mseg-reopen-stats-loop v dr (fx+ ord 1) nd nf (put seen-pks (viewdoc-pk vd) t)
-                                     (fx+ live-n 1) sums1)))))))
+  ;; Accumulate decoded norm lengths for fields f..nf-1 from raw[base..base+nf) into affine sums (tail-rec).
+  (def- add-raw-norms-in-place ((raw ext-bytes) (norm-off i64) (f i64) (nf i64) (sums (!vec i64))) -> (!vec i64)
+    (if (fx>= f nf)
+      sums
+      (let ((cur (vec-ref sums f))
+            (add (sn/norm-decode (ext-bytes-u8-at raw (fx+ norm-off f)))))
+        (add-raw-norms-in-place raw norm-off (fx+ f 1) nf (vec-set sums f (fx+ cur add))))))
+
+  ;; Copy immutable (vec i64) into an affine (!vec i64) of length nf for zero-alloc stats accumulation (tail-rec).
+  (def- clone-sums-vec ((src (vec i64)) (f i64) (nf i64) (dst (!vec i64))) -> (!vec i64)
+    (if (fx>= f nf) dst (clone-sums-vec src (fx+ f 1) nf (vec-set dst f (vec-ref src f)))))
+
+  ;; Inlined str-chunk doc-table scan for nf==1, dcnt==0, stride==32 (0 runtime calls per doc!).
+  ;; Returns >= 0 (accumulated s0) on ok, or -1 on invalid i61 PK / non-monotonic PK / invalid rank flag.
+  (def- mseg-stats-1f-str-loop ((s str) (off i64) (end-off i64) (rk-max i64) (prev-pk i64) (s0 i64)) -> i64
+    (if (fx>= off end-off)
+      s0
+      (let* ((lo (bytes-u32-at s off))
+             (hi (bytes-u32-at s (fx+ off 4)))
+             (top4 (fxand hi 4026531840)))
+        (if (and (not (fx= top4 0)) (not (fx= top4 4026531840)))
+          -1
+          (let ((pk (if (fx= top4 0)
+                      (fxor lo (fxshl hi 32))
+                      (fx+ (dbt/DB-I61-MIN) (fxor lo (fxshl (fxand hi 268435455) 32)))))
+                (w8 (bytes-u32-at s (fx+ off 8))))
+            (if (or (fx<= pk prev-pk) (fx> w8 rk-max))
+              -1
+              (let* ((nb (at s (fx+ off 24)))
+                     (d (if (fx<= nb 127) nb (let ((dd (fx- nb 128))) (fxshl (fx+ 8 (fxand dd 7)) (fx+ 4 (fxshr dd 3)))))))
+                (mseg-stats-1f-str-loop s (fx+ off 32) end-off rk-max pk (fx+ s0 d)))))))))
+
+  ;; Chunked 32 KiB (1024 docs) arena-scoped scan for nf==1, dcnt==0, stride==32 (returns s0 >= 0 or -1 on err).
+  (def- mseg-stats-1f-chunks ((raw ext-bytes) (off i64) (end-off i64) (rk-max i64) (prev-pk i64) (s0 i64)) -> i64
+    (if (fx>= off end-off)
+      s0
+      (let* ((rem (fx- end-off off))
+             (clen (if (fx> rem 32768) 32768 rem))
+             (res-s0 (with-arena
+                       (let ((chunk (ext-bytes-to-str raw off clen)))
+                         (mseg-stats-1f-str-loop chunk 0 clen rk-max prev-pk s0)))))
+        (if (fx< res-s0 0)
+          -1
+          (let* ((last-off (fx- (fx+ off clen) 32))
+                 (lo (ext-bytes-u32-at raw last-off))
+                 (hi (ext-bytes-u32-at raw (fx+ last-off 4)))
+                 (last-pk (if (fx= (fxand hi 4026531840) 0)
+                            (fxor lo (fxshl hi 32))
+                            (fx+ (dbt/DB-I61-MIN) (fxor lo (fxshl (fxand hi 268435455) 32))))))
+            (mseg-stats-1f-chunks raw (fx+ off clen) end-off rk-max last-pk res-s0))))))
+
+  ;; Zero-alloc single-segment single-field zero-delete doc-table scan verifying strict ascending i61 PKs & sum0.
+  (def- mseg-stats-1f-nodel ((raw ext-bytes) (base i64) (rk-has bool) (nd i64)) -> (values bool i64)
+    (if (fx<= nd 0)
+      (values t 0)
+      (let ((pk0 (ext-bytes-i64-at raw base)) (rk-max (if rk-has 1 0)))
+        (if (not (fixnump pk0))
+          (values nil 0)
+          (let ((w8 (ext-bytes-u32-at raw (fx+ base 8))))
+            (if (fx> w8 rk-max)
+              (values nil 0)
+              (let* ((nb (ext-bytes-u8-at raw (fx+ base 24)))
+                     (d (if (fx<= nb 127) nb (let ((dd (fx- nb 128))) (fxshl (fx+ 8 (fxand dd 7)) (fx+ 4 (fxshr dd 3))))))
+                     (tot (mseg-stats-1f-chunks raw (fx+ base 32) (fx+ base (fx* nd 32)) rk-max (fx+ pk0 0) d)))
+                (if (fx< tot 0) (values nil 0) (values t tot)))))))))
+
+  ;; Zero-alloc single-segment multi-field/with-delete doc-table scan verifying strict ascending i61 PKs & sums.
+  (def- mseg-stats-single-loop ((raw ext-bytes) (dr SearchDelRec) (base i64) (stride i64) (rk-has bool)
+                                (has-del bool) (ord i64) (nd i64) (nf i64) (has-prev bool) (prev-pk i64)
+                                (live-n i64) (sums (!vec i64))) -> (values bool i64 (vec i64))
+    (if (fx>= ord nd)
+      (values t live-n sums)
+      (let ((off (fx+ base (fx* ord stride))))
+        (bind (pk pk-ok) (read-i61-ext raw off)
+          (let ((hr-b (ext-bytes-u8-at raw (fx+ off 8))))
+            (if (or (not pk-ok) (and has-prev (fx<= pk prev-pk))
+                    (and (not (fx= hr-b 0)) (not (fx= hr-b 1)))
+                    (and (fx= hr-b 1) (not rk-has)))
+              (values nil live-n sums)
+              (if (and has-del (search-del-is-deleted-p dr ord))
+                (mseg-stats-single-loop raw dr base stride rk-has has-del (fx+ ord 1) nd nf t pk live-n sums)
+                (mseg-stats-single-loop raw dr base stride rk-has has-del (fx+ ord 1) nd nf t pk (fx+ live-n 1)
+                                        (add-raw-norms-in-place raw (fx+ off 24) 0 nf sums)))))))))
+
+  ;; Zero-alloc single-segment reopen stats: verifies strict ascending PKs (proving uniqueness without any HAMT!)
+  ;; and accumulates exact live-n and per-field decoded-length sums directly from ext-bytes.
+  (def mseg-reopen-stats-single ((att SearchSegAttached) (nf i64)) -> (values bool i64 (vec i64))
+    (let* ((v (searchsegattached-view att)) (dr (searchsegattached-del att))
+           (raw (searchsegview-raw v)) (base (searchsegview-doc-table-off v))
+           (nd (searchsegview-doc-count v)) (stride (doc-stride nf))
+           (rk-has (searchsegview-rank-has-col v)) (dcnt (searchdelrec-deleted-count dr)))
+      (if (and (fx= nf 1) (fx= dcnt 0))
+        (bind (ok s0) (mseg-stats-1f-nodel raw base rk-has nd)
+          (values ok nd (vec-set (vec-make 1 0) 0 s0)))
+        (mseg-stats-single-loop raw dr base stride rk-has (fx> dcnt 0) 0 nd nf nil 0 0 (vec-make nf 0)))))
+
+  ;; Multi-segment doc-table scan verifying strict ascending i61 PKs, cross-segment unique live PKs & sums (tail-rec).
+  (def- mseg-reopen-stats-loop ((raw ext-bytes) (dr SearchDelRec) (base i64) (stride i64) (rk-has bool)
+                                (has-del bool) (ord i64) (nd i64) (nf i64) (has-prev bool) (prev-pk i64)
+                                (seen-pks (map i64 bool)) (live-n i64) (sums (!vec i64)))
+      -> (values bool (map i64 bool) i64 (vec i64))
+    (if (fx>= ord nd)
+      (values t seen-pks live-n sums)
+      (let ((off (fx+ base (fx* ord stride))))
+        (bind (pk pk-ok) (read-i61-ext raw off)
+          (let ((hr-b (ext-bytes-u8-at raw (fx+ off 8))))
+            (cond
+              ((or (not pk-ok) (and has-prev (fx<= pk prev-pk))
+                   (and (not (fx= hr-b 0)) (not (fx= hr-b 1)))
+                   (and (fx= hr-b 1) (not rk-has)))
+               (values nil seen-pks live-n sums))
+              ((and has-del (search-del-is-deleted-p dr ord))
+               (mseg-reopen-stats-loop raw dr base stride rk-has has-del (fx+ ord 1) nd nf t pk seen-pks live-n sums))
+              ((has seen-pks pk)
+               (values nil seen-pks live-n sums))
+              (t
+               (mseg-reopen-stats-loop raw dr base stride rk-has has-del (fx+ ord 1) nd nf t pk
+                                       (put seen-pks pk t) (fx+ live-n 1)
+                                       (add-raw-norms-in-place raw (fx+ off 24) 0 nf sums)))))))))
 
   ;; Accumulate live-n, per-field decoded-length sums, and unique live PKs from a validated SearchSegAttached.
   (def mseg-reopen-stats ((att SearchSegAttached) (nf i64) (seen-pks (map i64 bool)) (live-n i64)
                           (sums (vec i64))) -> (values bool (map i64 bool) i64 (vec i64))
-    (let ((v (searchsegattached-view att)) (dr (searchsegattached-del att)))
-      (mseg-reopen-stats-loop v dr 0 (searchsegview-doc-count v) nf seen-pks live-n sums))))
+    (let* ((v (searchsegattached-view att)) (dr (searchsegattached-del att))
+           (raw (searchsegview-raw v)) (base (searchsegview-doc-table-off v))
+           (nd (searchsegview-doc-count v)) (stride (doc-stride nf))
+           (rk-has (searchsegview-rank-has-col v)) (dcnt (searchdelrec-deleted-count dr)))
+      (mseg-reopen-stats-loop raw dr base stride rk-has (fx> dcnt 0) 0 nd nf nil 0 seen-pks live-n
+                              (clone-sums-vec sums 0 nf (vec-make nf 0))))))
