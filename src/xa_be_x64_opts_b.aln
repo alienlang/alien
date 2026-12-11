@@ -2498,8 +2498,8 @@
          (let* ((d (cadr (car r1))) (k (nth 3 ins))
                 (rep (if (and (equal k 0) (xa-be-x64-pp-flags-dead-p (cdr r1) 16)) (list 163 d d) (list 4 d k))))
            (xa-be-x64-pp-raw-loop (cdr r1) lt-m align32-p single-ret-p (cons rep (cons ins acc)))))
-        ;; (11) Constant positive `(4 r K) (28 r r) (5 "le"|"l"|"e"|"s" L)` -> drop dead test+branch (e.g. constant frame_len > 0).
-        ((and (fx= op 4) (numberp (nth 2 ins)) (> (nth 2 ins) 0)
+        ;; (11) Constant signed-positive `(4 r K) (28 r r) (5 "le"|"l"|"e"|"s" L)` -> drop dead test+branch (0 < K <= INT64_MAX).
+        ((and (fx= op 4) (numberp (nth 2 ins)) (> (nth 2 ins) 0) (<= (nth 2 ins) 9223372036854775807)
               (pairp r1) (fx= (car (car r1)) 28) (fx= (cadr (car r1)) (cadr ins)) (fx= (nth 2 (car r1)) (cadr ins))
               (pairp (cdr r1)) (or (fx= (car (cadr r1)) 5) (fx= (car (cadr r1)) 6))
               (let ((cc (cadr (cadr r1))))
