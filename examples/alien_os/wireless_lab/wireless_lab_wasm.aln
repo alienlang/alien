@@ -1,0 +1,263 @@
+;;; examples/alien_os/wireless_lab/wireless_lab_wasm.aln -- Zero-import Wasm32 interactive AlienOS Wireless Lab.
+;;;
+;;; Compiles via:
+;;;   ./build/alien --target wasm32-web --lib -O2 --wasm-compact --wasm-strip --lib-dir lib \
+;;;     --file examples/alien_os/wireless_lab/wireless_lab_wasm.aln --out-obj /tmp/alien_os_wireless_lab.wasm
+;;;
+;;; Executes the real pure --caps none wireless protocol & access-kernel modules inside Wasm32:
+;;;   0: Wi-Fi WPA3-SAE-H2E / IPv6 OWE / PMF + EAPOL-Key M3 parse & classify + WPA2/open rejection
+;;;   1: BLE 5.x LESC odd->even 0x59 promotion + 256 B 10-frag L2CAP reasm + ATT 0x12 instant fence
+;;;   2: IEEE 802.15.4 + 6LoWPAN 1,280 B 12-frag reassembly + CCM* replay rejection
+;;;   3: LTE/5G WWAN MBIM NTB32 4x1,500 B deframe + p2p ZONE-PUBLIC TLS-only route guard
+;;;   4: One-way terminal RFKILL latch (dominates all 4 radio families until reboot)
+
+(import result :as res)
+(import os_net_wl_abi :as wlabi)
+(import os_net_wl_access :as wla)
+(import os_net_wpa3 :as wpa3)
+(import os_net_ble_hci :as hci)
+(import os_net_ble_gatt :as gatt)
+(import os_net_wpan :as wpan)
+(import os_net_wwan :as wwan)
+
+;; Append n copies of byte b into string builder sb.
+(def- fill-bytes-loop ((n i64) (b i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (fill-bytes-loop (fx- n 1) b (strbuf-push-byte! sb b))))
+
+;; Allocate a byte string of length n filled with byte b.
+(def- mk-bytes ((n i64) (b i64)) -> str
+  (fill-bytes-loop n b (strbuf-new n)))
+
+;; Encode a 16-bit big-endian integer as a 2-byte string.
+(def- u16-be ((v i64)) -> str
+  (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+;; Build a 5-byte HCI_Encryption_Change [v2] (0x59) event payload.
+(def- mk-enc-v2 ((status i64) (handle i64) (enabled i64) (key-size i64)) -> str
+  (let* (((sb !strbuf) (strbuf-new 5))
+         ((sb !strbuf) (strbuf-push-byte! sb status))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand handle 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr handle 8) 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb enabled))
+         ((sb !strbuf) (strbuf-push-byte! sb key-size)))
+    (strbuf-to-str sb)))
+
+;; Scenario 0: Wi-Fi WPA3-SAE-H2E, IPv6 OWE, PMF, EAPOL-M3 parse+classify, and downgrade rejection.
+(def- run-scen-wifi ((rf i64)) -> (pair i64 str)
+  (let* ((sae-ok (wla/os-wl-wifi-auth-ok 1 8 1 126 1 1 4 4 6 0 1 1 rf 0))
+         (wpa2-rej (not (wla/os-wl-wifi-auth-ok 1 2 1 126 1 1 4 4 6 0 1 1 rf 0)))
+         (trans-rej (not (wla/os-wl-wifi-auth-ok 2 18 0 0 1 1 4 4 6 1 1 1 rf 0)))
+         (owe-pub-ok (wla/os-wl-route-ifc-ok 1 0 0 3 1))
+         (owe-lan-rej (not (wla/os-wl-route-ifc-ok 1 0 0 2 1)))
+         (pdu (wpa3/make-eapolkeypdu 2 3 119 2 0 1 0 1 1 1 1 0 0 1 0 0 16 0 2
+                                     (mk-bytes 32 165) (mk-bytes 8 0) (mk-bytes 16 90)
+                                     (mk-bytes 24 119) t t))
+         (m3-cls (match (wpa3/wpa3-encode-eapol-key pdu)
+                   ((res/Err _) 0)
+                   ((res/Ok wire)
+                    (match (wpa3/wpa3-parse-eapol-key wire)
+                      ((res/Err _) 0)
+                      ((res/Ok p) (wpa3/wpa3-eapol-classify-msg p))))))
+         (expect-admit (fx= rf 0))
+         (ok (and (equal sae-ok expect-admit) wpa2-rej trans-rej owe-pub-ok owe-lan-rej
+                  (fx= m3-cls (wpa3/EAPOL-MSG-PTK-M3))))
+         (msg (cat "{\"scenario\":\"wifi\",\"rfkill\":" (str rf)
+                   ",\"sae_h2e_admitted\":" (if sae-ok "true" "false")
+                   ",\"wpa2_rejected\":" (if wpa2-rej "true" "false")
+                   ",\"owe_transition_rejected\":" (if trans-rej "true" "false")
+                   ",\"owe_lan_rejected\":" (if owe-lan-rej "true" "false")
+                   ",\"eapol_m3_class\":" (str m3-cls)
+                   ",\"pass\":" (if ok "true" "false") "}")))
+    (cons (if ok 1 0) msg)))
+
+;; Feed BLE ACL fragments in strict arrival order and return (final-state . sdu-len).
+(def- feed-ble-frags ((st hci/BleHciState) (frags (list gatt/GattAclFrag))) -> (pair hci/BleHciState i64)
+  (if (null frags)
+    (cons st 0)
+    (let* ((f (car frags))
+           (pr (hci/ble-hci-intake-acl-frag st (gatt/gattaclfrag-pb f) (gatt/gattaclfrag-payload f))))
+      (match (cdr pr)
+        ((res/Err _) (cons (car pr) -1))
+        ((res/Ok opt-sdu)
+         (if (null opt-sdu)
+           (feed-ble-frags (car pr) (cdr frags))
+           (cons (car pr) (len (hci/blesduout-payload opt-sdu)))))))))
+
+;; Scenario 1: BLE 5.x LESC odd->even 0x59 promotion, 256 B 10-frag reasm, and ATT 0x12 instant fence.
+(def- run-scen-ble ((rf i64)) -> (pair i64 str)
+  (let* ((h0 (car (hci/ble-hci-rearm-handle (hci/ble-hci-state-new 4 t nil) 64)))
+         (odd-ep (wlabi/blehandleword-handle-epoch (hci/blehcistate-hw h0)))
+         (h1 (res/ok-val (hci/ble-hci-arm-enable-encryption h0)))
+         (evt (res/ok-val (hci/ble-hci-parse-enc-change-v2 (mk-enc-v2 0 64 1 16))))
+         (proof (hci/make-blepairproof 1 1 0 16 1 1 1 1 1 0 rf 1))
+         (pr-enc (hci/ble-hci-promote-enc-v2 h1 evt t proof))
+         (promoted (res/ok-p (cdr pr-enc)))
+         (even-ep (wlabi/blehandleword-handle-epoch (hci/blehcistate-hw (car pr-enc))))
+         (reasm-len
+           (if promoted
+             (let* ((armed (res/ok-val (hci/ble-hci-arm-att-request (car pr-enc) (hci/ATT-OP-READ-REQ))))
+                    (pdu256 (cat (bytes-byte (hci/ATT-OP-READ-RSP)) (mk-bytes 255 66)))
+                    (frags (res/ok-val (gatt/gatt-fragment-l2cap (gatt/L2CAP-CID-ATT) pdu256 27))))
+               (cdr (feed-ble-frags armed frags)))
+             0))
+         (fenced-0x12
+           (if promoted
+             (let* ((armed2 (res/ok-val (hci/ble-hci-arm-att-request (car pr-enc) (hci/ATT-OP-READ-REQ))))
+                    (err12 (cat (bytes-byte 5) (bytes-byte 0) (bytes-byte 4) (bytes-byte 0)
+                                (bytes-byte 1) (bytes-byte (hci/ATT-OP-READ-REQ))
+                                (bytes-byte 16) (bytes-byte 0) (bytes-byte 18)))
+                    (out (hci/ble-hci-intake-acl-frag armed2 0 err12)))
+               (and (res/err-p (cdr out))
+                    (wlabi/blehandleword-fencing (hci/blehcistate-hw (car out)))
+                    (fx= (wlabi/wl-ble-live-sec-gen (hci/blehcistate-hw (car out))) 0)))
+             nil))
+         (ok (if (fx= rf 0)
+               (and promoted (fx= odd-ep 1) (fx= even-ep 2) (fx= reasm-len 256) fenced-0x12)
+               (and (not promoted) (wlabi/blehandleword-fencing (hci/blehcistate-hw (car pr-enc))))))
+         (msg (cat "{\"scenario\":\"ble\",\"rfkill\":" (str rf)
+                   ",\"odd_epoch\":" (str odd-ep)
+                   ",\"promoted_epoch\":" (str even-ep)
+                   ",\"att_256b_reasm_len\":" (str reasm-len)
+                   ",\"att_0x12_fenced\":" (if fenced-0x12 "true" "false")
+                   ",\"pass\":" (if ok "true" "false") "}")))
+    (cons (if ok 1 0) msg)))
+
+;; Build 10 FRAGN chunks of 112 B plus final 56 B FRAGN for a 1,280 B IPv6/UDP datagram.
+(def- mk-wpan-fragns ((k i64) (tag i64) (c112 str) (c56 str) (acc (list str))) -> (list str)
+  (if (fx>= k 10)
+    (reverse (cons (cat (bytes-byte (fxor (wpan/LOWPAN-DISPATCH-FRAGN) 5)) (bytes-byte 0)
+                        (u16-be tag) (bytes-byte (fxshr 1224 3)) c56) acc))
+    (let ((off (fx+ 104 (fx* k 112))))
+      (mk-wpan-fragns (fx+ k 1) tag c112 c56
+                      (cons (cat (bytes-byte (fxor (wpan/LOWPAN-DISPATCH-FRAGN) 5)) (bytes-byte 0)
+                                 (u16-be tag) (bytes-byte (fxshr off 3)) c112) acc)))))
+
+;; Feed 6LoWPAN fragments into wpan-6lo-ingest-frag and return completed IPv6 byte length.
+(def- feed-wpan ((tbl wpan/SixLoReasmTable) (peer wpan/WpanPeerConfig) (dst-ext str)
+                 (frags (list str)) (rf i64)) -> i64
+  (if (null frags)
+    0
+    (match (wpan/wpan-6lo-ingest-frag tbl peer 1 1 1 dst-ext (car frags) 1000 rf 0)
+      ((res/Err _) -1)
+      ((res/Ok pr)
+       (if (null (cdr pr))
+         (feed-wpan (car pr) peer dst-ext (cdr frags) rf)
+         (len (cdr pr)))))))
+
+;; Scenario 2: IEEE 802.15.4 CCM* replay rejection + 1,280 B 12-frag 6LoWPAN reassembly.
+(def- run-scen-wpan ((rf i64)) -> (pair i64 str)
+  (let* ((src-ext (mk-bytes 8 17))
+         (dst-ext (mk-bytes 8 34))
+         (src16 (cat (bytes-byte 254) (bytes-byte 128) (mk-bytes 13 0) (bytes-byte 1)))
+         (dst16 (cat (bytes-byte 254) (bytes-byte 128) (mk-bytes 13 0) (bytes-byte 2)))
+         (peer (wpan/make-wpanpeerconfig 1 4660 1 1 (wlabi/make-keyslotid 1 1) src-ext src16 7))
+         (iphc (cat (bytes-byte 126) (bytes-byte 0) src16 dst16 (bytes-byte 240)
+                    (u16-be 5683) (u16-be 5683) (u16-be 4660) (mk-bytes 56 85)))
+         (f1 (cat (bytes-byte (fxor (wpan/LOWPAN-DISPATCH-FRAG1) 5)) (bytes-byte 0) (u16-be 104) iphc))
+         (frags (cons f1 (mk-wpan-fragns 0 104 (mk-bytes 112 86) (mk-bytes 56 87) nil)))
+         (got-len (feed-wpan (wpan/wpan-6lo-reasm-new 1 1) peer dst-ext frags rf))
+         (ccm-ok (wla/os-wl-wpan-rx-ok 7 7 1 1 100 99 1 1 1 1 1 rf 0))
+         (replay-rej (not (wla/os-wl-wpan-rx-ok 7 7 1 1 99 99 1 1 1 1 1 rf 0)))
+         (ok (if (fx= rf 0)
+               (and (fx= got-len 1280) ccm-ok replay-rej)
+               (and (fx= got-len -1) (not ccm-ok) replay-rej)))
+         (msg (cat "{\"scenario\":\"wpan\",\"rfkill\":" (str rf)
+                   ",\"ipv6_reasm_len\":" (str got-len)
+                   ",\"ccm_rx_admitted\":" (if ccm-ok "true" "false")
+                   ",\"replay_rejected\":" (if replay-rej "true" "false")
+                   ",\"pass\":" (if ok "true" "false") "}")))
+    (cons (if ok 1 0) msg)))
+
+;; Scenario 3: LTE/5G WWAN MBIM NTB32 4x1,500 B frame+deframe + p2p ZONE-PUBLIC TLS-only guard.
+(def- run-scen-wwan ((rf i64)) -> (pair i64 str)
+  (let* ((params (wwan/make-ntbparams (wwan/NTB-MODE-32) 16384 16384 4 4 0 4 4 0 32 1500))
+         (pkt (cat (bytes-byte 96) (mk-bytes 1499 42)))
+         (blobs (res/ok-val (wwan/wwan-ntb-frame-batch params 0 (list pkt pkt pkt pkt) 6)))
+         (dgrams (res/ok-val (wwan/wwan-ntb-deframe params 0 (car blobs) 6)))
+         (cnt (length dgrams))
+         (pdn-ok (wla/os-wl-wwan-pdn-ok 1 1 3 0 0 0 1 1 1 4096 1500 1048576 1500 rf 0))
+         (roam-rej (not (wla/os-wl-wwan-pdn-ok 1 1 4 1 0 0 1 1 1 4096 1500 1048576 1500 rf 0)))
+         (pub-tls-ok (wla/os-wl-route-ifc-ok 0 1 0 3 1))
+         (plain-rej (not (wla/os-wl-route-ifc-ok 0 1 0 3 0)))
+         (ok (and (fx= cnt 4) (equal pdn-ok (fx= rf 0)) roam-rej pub-tls-ok plain-rej))
+         (msg (cat "{\"scenario\":\"wwan\",\"rfkill\":" (str rf)
+                   ",\"ntb32_dgrams\":" (str cnt)
+                   ",\"pdn_home_admitted\":" (if pdn-ok "true" "false")
+                   ",\"roaming_no_consent_rejected\":" (if roam-rej "true" "false")
+                   ",\"plaintext_rejected\":" (if plain-rej "true" "false")
+                   ",\"pass\":" (if ok "true" "false") "}")))
+    (cons (if ok 1 0) msg)))
+
+;; Scenario 4: Verify one-way terminal RFKILL dominates all 4 radio families simultaneously.
+(def- run-scen-rfkill () -> (pair i64 str)
+  (let* ((w0 (not (wla/os-wl-wifi-auth-ok 1 8 1 126 1 1 4 4 6 0 1 1 1 0)))
+         (b0 (not (wla/os-wl-ble-att-ok 1 1 1 1 1 1 1 1 1 1 1 1 1000 60000 1 16 4 4 1 31 1 247 247 1024 256 1048576 1 1 16 1 0)))
+         (p0 (not (wla/os-wl-wpan-rx-ok 7 7 1 1 100 99 1 1 1 1 1 1 0)))
+         (c0 (not (wla/os-wl-wwan-pdn-ok 1 1 3 0 0 0 1 1 1 4096 1500 1048576 1500 1 0)))
+         (t0 (not (wla/os-wl-tx-emit-ok 2 5 0 1 1 1 1 1 1 0 0 1 1 1 1 0)))
+         (ok (and w0 b0 p0 c0 t0))
+         (msg (cat "{\"scenario\":\"rfkill\",\"gate_dead\":true,\"wifi_blocked\":" (if w0 "true" "false")
+                   ",\"ble_blocked\":" (if b0 "true" "false")
+                   ",\"wpan_blocked\":" (if p0 "true" "false")
+                   ",\"wwan_blocked\":" (if c0 "true" "false")
+                   ",\"tx_blocked\":" (if t0 "true" "false")
+                   ",\"pass\":" (if ok "true" "false") "}")))
+    (cons (if ok 1 0) msg)))
+
+;; Initialize Wasm32 lab state; refuses to clear an already-latched one-way terminal RFKILL.
+(def wl-lab-init () -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (and (vecp st) (fx= (at st 0) 1))
+      0
+      (progn
+        (ffi-state-set (vec 0 "{\"ready\":true,\"rfkill\":0}"))
+        1))))
+
+;; Latch one-way terminal RFKILL inside Wasm32 state (irreversible until reboot/re-init).
+(def wl-lab-rfkill-latch () -> i64 !ffi
+  (let* ((pr (run-scen-rfkill))
+         (ok (car pr)))
+    (progn
+      (ffi-state-set (vec 1 (cdr pr)))
+      ok)))
+
+;; Return 1 iff one-way terminal RFKILL is latched.
+(def wl-lab-rfkill-is-latched () -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (vecp st) (at st 0) 0)))
+
+;; Run interactive scenario id (0..4), respecting sticky terminal RFKILL latch when active.
+(def wl-lab-run-scenario ((id i64) (req-rfkill i64)) -> i64 !ffi
+  (let* ((st (ffi-state-get))
+         (latched (if (vecp st) (at st 0) 0))
+         (rf (if (or (fx= latched 1) (fx= req-rfkill 1)) 1 0))
+         (pr (cond
+               ((fx= id 0) (run-scen-wifi rf))
+               ((fx= id 1) (run-scen-ble rf))
+               ((fx= id 2) (run-scen-wpan rf))
+               ((fx= id 3) (run-scen-wwan rf))
+               ((fx= id 4) (run-scen-rfkill))
+               (t (cons 0 "{\"error\":\"unknown_scenario\"}"))))
+         (next-latch (if (or (fx= latched 1) (fx= id 4)) 1 0)))
+    (progn
+      (ffi-state-set (vec next-latch (cdr pr)))
+      (car pr))))
+
+;; Write the latest scenario JSON report into linear memory at out-ptr (up to out-cap bytes).
+(def wl-lab-last-report ((out-ptr any) (out-cap i64)) -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (or (not (vecp st)) (ffi-ptr-null? out-ptr) (fx<= out-cap 0))
+      0
+      (let* ((rep (at st 1))
+             (n (len rep))
+             (take (if (fx< n out-cap) n out-cap))
+             (slice-rep (if (fx= take n) rep (sub rep 0 take))))
+        (progn
+          (ffi-write-bytes out-ptr out-cap slice-rep)
+          take)))))
+
+(export-c "wl_lab_init" wl-lab-init () -> i64)
+(export-c "wl_lab_rfkill_latch" wl-lab-rfkill-latch () -> i64)
+(export-c "wl_lab_rfkill_is_latched" wl-lab-rfkill-is-latched () -> i64)
+(export-c "wl_lab_run_scenario" wl-lab-run-scenario ((id i64) (req-rfkill i64)) -> i64)
+(export-c "wl_lab_last_report" wl-lab-last-report ((out-ptr c-ptr) (out-cap i64)) -> i64)
