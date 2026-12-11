@@ -7,6 +7,7 @@
 ;;;          --out-obj alien_browser_imgdec.wasm
 
 (import result :as res)
+(import image_codec :as ic)
 (import gif :as gif)
 (import browser.limits :as lim)
 (import browser.paint :as pt)
@@ -15,6 +16,13 @@
 
 ;; Hard 16 MiB untrusted image input cap inside the 64 MiB sandbox.
 (def- max-img-bytes () -> i64 16777216)
+
+;; Hard 2048 px per-axis cap so decoded RGBA + packed output always stay well inside the 64 MiB sandbox.
+(def- max-img-dim () -> i64 2048)
+
+;; Hard GIF animation decode limits inside the 64 MiB sandbox (<= 2048x2048, <= 16 MiB aggregate RGBA, <= 128 frames).
+(def- imgdec-gif-limits () -> ic/CodecLimits
+  (ic/codec-limits 2048 2048 4194304 16777216 16777216 128 65536))
 
 (def- write-out ((s str) (out-buf any) (out-cap i64)) -> i64 !ffi
   (let ((n (len s)))
@@ -26,17 +34,20 @@
   (let* ((bw (pt/bitmapasset-w bm))
          (bh (pt/bitmapasset-h bm))
          (rgba (pt/bitmapasset-rgba bm))
-         (need (fxshl (fx* bw bh) 2))
-         ((s0 !strbuf) (strbuf-new 8))
-         ((s1 !strbuf) (strbuf-push-byte! s0 (fxand bw 255)))
-         ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr bw 8) 255)))
-         ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr bw 16) 255)))
-         ((s4 !strbuf) (strbuf-push-byte! s3 (fxand (fxshr bw 24) 255)))
-         ((s5 !strbuf) (strbuf-push-byte! s4 (fxand bh 255)))
-         ((s6 !strbuf) (strbuf-push-byte! s5 (fxand (fxshr bh 8) 255)))
-         ((s7 !strbuf) (strbuf-push-byte! s6 (fxand (fxshr bh 16) 255)))
-         ((s8 !strbuf) (strbuf-push-byte! s7 (fxand (fxshr bh 24) 255))))
-    (cat (strbuf-to-str s8) (bytes-from-tvec rgba 0 need))))
+         (need (fxshl (fx* bw bh) 2)))
+    (if (or (fx<= bw 0) (fx<= bh 0) (fx> bw (max-img-dim)) (fx> bh (max-img-dim))
+            (fx> need (u8-vec-len rgba)))
+      ""
+      (let* (((s0 !strbuf) (strbuf-new 8))
+             ((s1 !strbuf) (strbuf-push-byte! s0 (fxand bw 255)))
+             ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr bw 8) 255)))
+             ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr bw 16) 255)))
+             ((s4 !strbuf) (strbuf-push-byte! s3 (fxand (fxshr bw 24) 255)))
+             ((s5 !strbuf) (strbuf-push-byte! s4 (fxand bh 255)))
+             ((s6 !strbuf) (strbuf-push-byte! s5 (fxand (fxshr bh 8) 255)))
+             ((s7 !strbuf) (strbuf-push-byte! s6 (fxand (fxshr bh 16) 255)))
+             ((s8 !strbuf) (strbuf-push-byte! s7 (fxand (fxshr bh 24) 255))))
+        (cat (strbuf-to-str s8) (bytes-from-tvec rgba 0 need))))))
 
 ;; Sandbox status JSON reporting exact 64 MiB max_pages=1024 and no_eh=true confinement.
 (def browser-imgdec-status-json ((out-buf any) (out-cap i64)) -> i64 !ffi
@@ -58,7 +69,7 @@
          ((res/Err _) -1)
          ((res/Ok packed) (write-out packed out-ptr out-cap)))))))
 
-;; Decode `data:image/*` URI (<= 256 KiB, unified with `WEB-INLINE-DATA-URI-CAP`) into packed RGBA.
+;; Decode `data:image/*` URI (<= 256 KiB, unified with `WEB-INLINE-DATA-URI-CAP`) into packed RGBA (<= 2048x2048).
 (def browser-imgdec-decode-data-uri-rgba ((uri-ptr any) (uri-len i64)
                                           (out-ptr any) (out-cap i64)) -> i64 !ffi
   (cond
@@ -67,7 +78,9 @@
      (with-arena
        (match (wm/web-decode-data-uri-image (ffi-read-str uri-ptr uri-len) (lim/browser-default-limits))
          ((res/Err _) -1)
-         ((res/Ok bm) (write-out (pack-bitmap-rgba bm) out-ptr out-cap)))))))
+         ((res/Ok bm)
+          (let ((packed (pack-bitmap-rgba bm)))
+            (if (fx= (len packed) 0) -1 (write-out packed out-ptr out-cap)))))))))
 
 ;; Extract inline `data:image/*` and serialized `<svg>` items from raw HTML using the canonical
 ;; serializer-independent `(dom_tree_rev, nid)` enumerator (moved off cold `alien_browser_web.wasm`).
@@ -82,14 +95,14 @@
        (let ((cap (cond ((fx< max-items 1) 1) ((fx> max-items 64) 64) (t max-items))))
          (write-out (wmc/web-h5-inline-media-json (ffi-read-str html-ptr html-len) cap) out-ptr out-cap))))))
 
-;; Inspect bounded animated GIF frame stream metadata (width, height, frame count; caps <= 16 MiB).
+;; Inspect bounded animated GIF frame stream metadata (<= 2048x2048, <= 16 MiB aggregate RGBA, <= 128 frames).
 (def browser-imgdec-gif-info-json ((in-ptr any) (in-len i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
   (cond
     ((or (fx< in-len 14) (fx> in-len (max-img-bytes)) (fx< out-cap 0) (ffi-ptr-null? in-ptr)) -1)
     (t
      (with-arena
        (let ((raw (ffi-read-str in-ptr in-len)))
-         (match (gif/gif-decode-frames raw)
+         (match (gif/gif-decode-frames-opts raw (imgdec-gif-limits))
            ((res/Err _) (write-out "{\"ok\":false,\"error\":\"invalid gif\"}" out-ptr out-cap))
            ((res/Ok g)
             (let* ((fs (gif/gifanimation-frames g))
