@@ -1602,12 +1602,18 @@
       (xa-air-opt-l-sc-mut-wl (car seeds) (cdr seeds) valtbl orig-blocks in-edges-m))))
 
 ;; True when substituting `pname` with `root-nm` preserves AIR verifier immutability rules: always true for non-immutable
-;; values, and also true for immediate fixnum constants (`(facts fix)`) provided `pname` is not in `mut-m`.
+;; values, and also true for immediate scalar constants (`fix`, `nil` tag 7, or `symbol` such as `t`) provided `pname`
+;; is not in `mut-m`.
 (def xa-air-opt-l-sc-imm-ok-p (pname root-nm ve valtbl orig-blocks mut-m)
   (if (not (xa-air-v-val-immutable-p root-nm valtbl orig-blocks))
     t
-    (and (xa-air-opt-tags-has-p (nth 2 ve) "fix")
-         (not (has mut-m pname)))))
+    (and (not (has mut-m pname))
+         (let ((vf (nth 2 ve)))
+           (or (xa-air-opt-tags-has-p vf "fix")
+               (let ((tf (xa-air-v-get-fact vf "tag")))
+                 (and (pairp tf) (equal (cdr tf) 7)))
+               (let ((kf (xa-air-v-get-fact vf "kind")))
+                 (and (pairp kf) (equal (str (cdr kf)) "symbol"))))))))
 
 ;;; =====================================================================
 ;;; Wave 3 Compiler-Gap Closure Passes:
@@ -2849,3 +2855,24 @@
                 fn)
               acc)))))
 
+;; Re-runs strength reduction, jump threading, and CFG/param simplification up to `rem` rounds on `-O2` functions
+;; after `sc` merges single-pred blocks and exposes new local constant folds (such as `l.val.bits (h.const ...)`).
+(def xa-air-opt-l-sc-sr-cascade (blks blkidx valtbl rr has-hnd has-hcase chg rem)
+  (if (or (fx<= rem 0) (fx<= (vec-len blks) 1))
+    (list blks blkidx chg rr)
+    (let* ((vr0 (xa-air-opt-rebuild-vt-loop blks 0 (vec-len blks) (map) nil 0))
+           (vt0 (if (null vr0) valtbl (nth 0 vr0)))
+           (sr (xa-air-opt-l-sr-with-rpo-opt blks vt0 blkidx has-hnd))
+           (sr-blks (nth 0 sr))
+           (sr-chg (nth 1 sr)))
+      (if (not sr-chg)
+        (list blks blkidx chg rr)
+        (let* ((tr (xa-air-opt-l-jump-thread-core-opt sr-blks has-hcase))
+               (sc (xa-air-opt-l-simp-cfg-core (car tr) blks blkidx vt0 nil (or has-hnd has-hcase) has-hcase))
+               (sc-blks (nth 0 sc))
+               (sc-bi (nth 1 sc))
+               (sc-chg (nth 2 sc))
+               (sc-rr (nth 3 sc)))
+          (if (or (cdr tr) sc-chg)
+            (xa-air-opt-l-sc-sr-cascade sc-blks sc-bi vt0 sc-rr has-hnd has-hcase t (fx- rem 1))
+            (list sc-blks sc-bi t sc-rr)))))))
