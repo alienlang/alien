@@ -1968,6 +1968,7 @@ pub fn xa_be_x64_selftest() -> Val {
     let _dss_nhr_check = xa_be_x64_dss_nhr_selftest();
     let _vsib_check = xa_be_x64_vsib_selftest();
     let _raw_mv_peep_check = xa_be_x64_raw_mv_peep_selftest();
+    let _noop_tmpsave_check = xa_be_x64_noop_tmpsave_selftest();
     let _word_abi_check = xa_word_abi_selftest();
     let abi_vec = xa_be_x64_rt_abi("rt_b_vec");
     let abi_cons = xa_be_x64_rt_abi("rt_b_cons");

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 138 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 147 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -799,6 +799,314 @@ pub fn xa_be_x64_dss_any_dead_p(xs: Val, gc_floor: Val, safe_slot_min: Val, used
         true
     } else {
         xa_be_x64_dss_any_dead_p(tail(xs), gc_floor, safe_slot_min, used_m)
+    }
+}
+
+/// Drop every key `off` of `sm` whose 8-byte slot `[off, off+8)` overlaps `[d, d+w)`.
+// local
+fn xa_be_x64_nts_kill_ov(ks: Val, d: Val, w: Val, sm: Val) -> Val {
+    if ks.is_none() {
+        sm
+    } else {
+        let off = head(ks);
+        xa_be_x64_nts_kill_ov(tail(ks), d, w, (if ((d < al_wrap((off + 8))) && (off < al_wrap((d + w)))) { map_del(sm, off) } else { sm }))
+    }
+}
+
+/// Prove which dedicated scratch slots in `safe-m` are never upward-exposed in any block, never aliased by an `rbp`
+/// escape `< gc-floor`, and never touched by narrow/FP/vector `rbp` ops. Returns the surviving slot map.
+// local
+fn xa_be_x64_nts_scan(xs: Val, gc_floor: Val, safe_m: Val, wr_m: Val) -> Val {
+    if (xs.is_none() || (safe_m.len() == 0)) {
+        safe_m
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        let r1 = tail(xs);
+        match op {
+            0 | 7 | 8 | 21 | 60 | 75 => {
+                xa_be_x64_nts_scan(r1, gc_floor, safe_m, HashMap::new())
+            }
+            1 => {
+                if (((nth(2, ins) == 5) && (!(nth(1, ins) == 4))) || ((nth(2, ins) == 4) && (!(nth(1, ins) == 5)))) {
+                    HashMap::new()
+                } else {
+                    xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m)
+                }
+            }
+            3 | 142 => {
+                if (nth(1, ins) == 5) {
+                    let d = nth(2, ins);
+                    if (((d & 7) == 0) && safe_m.contains_key(d)) {
+                        xa_be_x64_nts_scan(r1, gc_floor, safe_m, map_put(wr_m, d, true))
+                    } else {
+                        xa_be_x64_nts_scan(r1, gc_floor, xa_be_x64_nts_kill_ov(map_keys(safe_m), d, 8, safe_m), wr_m)
+                    }
+                } else {
+                    xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m)
+                }
+            }
+            2 => {
+                if (nth(2, ins) == 5) {
+                    let d = nth(3, ins);
+                    if (!((d & 7) == 0)) {
+                        xa_be_x64_nts_scan(r1, gc_floor, xa_be_x64_nts_kill_ov(map_keys(safe_m), d, 8, safe_m), wr_m)
+                    } else if (safe_m.contains_key(d) && (!wr_m.contains_key(d))) {
+                        xa_be_x64_nts_scan(r1, gc_floor, map_del(safe_m, d), wr_m)
+                    } else {
+                        xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m)
+                    }
+                } else {
+                    xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m)
+                }
+            }
+            38 | 95 | 114 | 135 | 143 | 245 => {
+                if (nth(2, ins) == 5) {
+                    xa_be_x64_nts_scan(r1, gc_floor, xa_be_x64_nts_kill_ov(map_keys(safe_m), nth(3, ins), 8, safe_m), wr_m)
+                } else {
+                    xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m)
+                }
+            }
+            39 | 96 | 115 | 136 | 144 => {
+                if (nth(1, ins) == 5) {
+                    xa_be_x64_nts_scan(r1, gc_floor, xa_be_x64_nts_kill_ov(map_keys(safe_m), nth(2, ins), 8, safe_m), wr_m)
+                } else {
+                    xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m)
+                }
+            }
+            81 | 97 | 111 | 126 | 134 | 171 => {
+                if (nth(2, ins) == 5) {
+                    xa_be_x64_nts_scan(r1, gc_floor, xa_be_x64_nts_kill_ov(map_keys(safe_m), nth(3, ins), 16, safe_m), wr_m)
+                } else {
+                    xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m)
+                }
+            }
+            98 | 151 => {
+                if (nth(1, ins) == 5) {
+                    xa_be_x64_nts_scan(r1, gc_floor, xa_be_x64_nts_kill_ov(map_keys(safe_m), nth(2, ins), 16, safe_m), wr_m)
+                } else {
+                    xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m)
+                }
+            }
+            106 | 121 | 127 => {
+                if (nth(2, ins) == 5) {
+                    xa_be_x64_nts_scan(r1, gc_floor, xa_be_x64_nts_kill_ov(map_keys(safe_m), nth(3, ins), 32, safe_m), wr_m)
+                } else {
+                    xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m)
+                }
+            }
+            107 | 122 | 128 => {
+                if (nth(1, ins) == 5) {
+                    xa_be_x64_nts_scan(r1, gc_floor, xa_be_x64_nts_kill_ov(map_keys(safe_m), nth(2, ins), 32, safe_m), wr_m)
+                } else {
+                    xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m)
+                }
+            }
+            14 => {
+                if ((nth(2, ins) == 4) ||
+                    ((nth(2, ins) == 5) && ((!(numberp(nth(3, ins)))) || (nth(3, ins) < gc_floor)))) {
+                    HashMap::new()
+                } else {
+                    xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m)
+                }
+            }
+            148 => {
+                if ((nth(2, ins) == 5) || (nth(3, ins) == 5) || (nth(2, ins) == 4)) {
+                    HashMap::new()
+                } else {
+                    xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m)
+                }
+            }
+            40 | 42 | 44 | 120 | 187 | 196 | 197 | 210 | 246 | 247 => {
+                if ((nth(2, ins) == 5) || (nth(3, ins) == 5)) {
+                    HashMap::new()
+                } else {
+                    xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m)
+                }
+            }
+            41 | 43 | 45 | 72 | 73 | 74 | 188 | 190 | 211 | 248 => {
+                if ((nth(1, ins) == 5) || (nth(2, ins) == 5)) {
+                    HashMap::new()
+                } else {
+                    xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m)
+                }
+            }
+            _ => {
+                xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m)
+            }
+        }
+    }
+}
+
+/// True when `ins` is a straight-line op inside a no-op `(3 5 off r) ... (2 r 5 off)` bracket that neither writes `r`
+/// nor reads/writes `[rbp+off]` nor transfers control.
+// local
+fn xa_be_x64_nts_mid_ok_p(ins: Val, off: Val, r: Val) -> Val {
+    let op = head(ins);
+    match op {
+        10 | 13 | 22 | 28 | 50 | 51 | 79 | 94 | 95 | 114 | 152 | 168 | 191 => {
+            true
+        }
+        96 | 115 => {
+            (!(nth(1, ins) == 5))
+        }
+        1 | 4 | 11 | 12 | 14 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 56 | 61 | 62 | 69 | 70 | 77 | 78 | 120 | 135 | 137 | 138 | 139 | 141 | 143 | 148 | 163 | 183 | 187 | 189 | 207 | 245 | 246 | 247 => {
+            let d = nth(1, ins);
+            ((!(d == r)) && (!(d == 5)))
+        }
+        2 => {
+            let d = nth(1, ins);
+            ((!(d == r)) && ((!(d == 5)) && ((!(nth(2, ins) == 5)) || (!(nth(3, ins) == off)))))
+        }
+        76 | 140 | 145 => {
+            let d = nth(2, ins);
+            ((!(d == r)) && (!(d == 5)))
+        }
+        _ => {
+            None
+        }
+    }
+}
+
+/// True when `[rbp+off]` (already proven non-live-in to every block) has no read before overwrite/block-end in `xs`.
+// local
+fn xa_be_x64_nts_after_dead_p(off: Val, xs: Val, fuel: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else if (fuel <= 0) {
+        None
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if ((op == 0) || (op == 7) || (op == 8) || (op == 21) || (op == 60) || (op == 75)) {
+            true
+        } else if (((op == 3) || (op == 142)) && (nth(1, ins) == 5) && (nth(2, ins) == off)) {
+            true
+        } else if ((op == 2) && (nth(2, ins) == 5) && (nth(3, ins) == off)) {
+            None
+        } else {
+            xa_be_x64_nts_after_dead_p(off, tail(xs), al_wrap((fuel - 1)))
+        }
+    }
+}
+
+/// Match `(3 5 off r); M[0..16]; (2 r 5 off)` where `M` never writes `r` and `off` is dead after the reload.
+// local
+fn xa_be_x64_nts_match(xs: Val, off: Val, r: Val, rem: Val, rev_mid: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else if al_truthy(&({
+        let ins = head(xs);
+        ((head(ins) == 2) && ((nth(1, ins) == r) && ((nth(2, ins) == 5) && (nth(3, ins) == off))))
+    })) {
+        if al_truthy(&(xa_be_x64_nts_after_dead_p(off, tail(xs), 64))) {
+            cons(reverse(rev_mid), tail(xs))
+        } else {
+            None
+        }
+    } else if ((rem <= 0) || (!(al_truthy(&(xa_be_x64_nts_mid_ok_p(head(xs), off, r)))))) {
+        None
+    } else {
+        xa_be_x64_nts_match(tail(xs), off, r, al_wrap((rem - 1)), cons(head(xs), rev_mid))
+    }
+}
+
+/// Bitmask of GPRs written by `ins` (used to detect whether `r` was already defined earlier in the function).
+// local
+fn xa_be_x64_nts_def_bit(ins: Val) -> Val {
+    let op = head(ins);
+    match op {
+        1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 19 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 56 | 57 | 58 | 61 | 62 | 67 | 69 | 70 | 77 | 78 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 138 | 139 | 141 | 143 | 148 | 163 | 183 | 187 | 189 | 207 | 245 | 246 | 247 => {
+            let d = nth(1, ins);
+            if (numberp(d) && (d >= 0) && (d <= 15)) {
+                al_wrap((1 << (d & 63)))
+            } else {
+                0
+            }
+        }
+        76 | 140 | 145 => {
+            let d = nth(2, ins);
+            if (numberp(d) && (d >= 0) && (d <= 15)) {
+                al_wrap((1 << (d & 63)))
+            } else {
+                0
+            }
+        }
+        9 | 59 => {
+            1
+        }
+        _ => {
+            0
+        }
+    }
+}
+
+/// Rewrite `xs`, dropping every matched no-op temp-save/restore bracket over `safe-m` for a register `r` not yet
+/// defined earlier in the function (preventing fake live-on-entry reads of uninitialized caller-saved GPRs).
+// local
+fn xa_be_x64_nts_rw(xs: Val, safe_m: Val, def_m: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(xs);
+        if ((head(ins) == 3) &&
+            (nth(1, ins) == 5) &&
+            safe_m.contains_key(nth(2, ins)) &&
+            (!(nth(3, ins) == 4)) &&
+            (!(nth(3, ins) == 5)) &&
+            ((def_m & al_wrap((1 << (nth(3, ins) & 63)))) == 0)) {
+            let hit = xa_be_x64_nts_match(tail(xs), nth(2, ins), nth(3, ins), 16, None);
+            if hit.is_none() {
+                xa_be_x64_nts_rw(tail(xs), safe_m, def_m, cons(ins, acc))
+            } else {
+                xa_be_x64_nts_rw(tail(hit), safe_m, def_m, xa_rev_prepend(head(hit), acc))
+            }
+        } else {
+            xa_be_x64_nts_rw(tail(xs), safe_m, (def_m | xa_be_x64_nts_def_bit(ins)), cons(ins, acc))
+        }
+    }
+}
+
+/// Record aligned scratch slot `off` in `m` when it lies strictly below `gc-floor` and at or above `safe-slot-min`.
+// local
+fn xa_be_x64_nts_add_slot(m: Val, off: Val, gc_floor: Val, safe_slot_min: Val) -> Val {
+    if (numberp(off) && (off < gc_floor) && (off >= safe_slot_min) && ((off & 7) == 0)) {
+        map_put(m, off, true)
+    } else {
+        m
+    }
+}
+
+/// Eliminate post-liveness no-op scratch-slot save/restore brackets `(3 5 tmp r); M; (2 r 5 tmp)` whose body `M`
+/// never modifies `r` (e.g. after peephole forwarding + liveness DCE deleted all scratch writes to `r`), so dead
+/// uninitialized caller-saved GPRs are never falsely kept live-on-entry.
+pub fn xa_be_x64_drop_noop_tmpsave(ir: Val, fr: Val, safe_slot_min: Val, has_fp_get_p: Val) -> Val {
+    let gc_floor = if al_truthy(&(xa_be_x64_fr_counted_p(fr))) {
+        al_wrap((-8 - al_wrap((8 * xa_be_x64_fr_n_tot(fr)))))
+    } else {
+        -8
+    };
+    if (ir.is_none() ||
+        al_truthy(&(has_fp_get_p)) ||
+        al_truthy(&(xa_be_x64_fr_frameless_p(fr))) ||
+        (safe_slot_min >= gc_floor) ||
+        (al_wrap((0 - xa_be_x64_fr_tot_bytes(fr))) >= gc_floor)) {
+        ir
+    } else {
+        let m0 = xa_be_x64_nts_add_slot(HashMap::new(), xa_be_x64_fr_tmp0(fr), gc_floor, safe_slot_min);
+        let m1 = xa_be_x64_nts_add_slot(m0, xa_be_x64_fr_tmp1(fr), gc_floor, safe_slot_min);
+        let m2 = xa_be_x64_nts_add_slot(m1, xa_be_x64_fr_tmp2(fr), gc_floor, safe_slot_min);
+        let m3 = xa_be_x64_nts_add_slot(m2, xa_be_x64_fr_tmp3(fr), gc_floor, safe_slot_min);
+        if (m3.len() == 0) {
+            ir
+        } else {
+            let safe_m = xa_be_x64_nts_scan(ir, gc_floor, m3, HashMap::new());
+            if (safe_m.len() == 0) {
+                ir
+            } else {
+                xa_be_x64_nts_rw(ir, safe_m, 0, None)
+            }
+        }
     }
 }
 

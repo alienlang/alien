@@ -630,7 +630,8 @@ func xaBeX64PeepholeSvEx(irList any, fr any, hasJtblP any, hasFpGetP any, cmodIn
 		p3h := xaBeX64SteadyPeep(p3, fr, hasFpGetP, callArityM, safeSlotMin, cmodOut)
 		p4 := xaBeX64DeadMvClear(p3h, fr, svM)
 		p4x := xaBeX64FwdImmOvfStores(xaBeX64XsPeep(p4, fr, hasFpGetP, safeSlotMin), safeSlotMin)
-		return xaBeX64DeadSlotStores(p4x, fr, safeSlotMin, hasFpGetP)
+		p4n := xaBeX64DropNoopTmpsave(p4x, fr, safeSlotMin, hasFpGetP)
+		return xaBeX64DeadSlotStores(p4n, fr, safeSlotMin, hasFpGetP)
 	}
 }
 
