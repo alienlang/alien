@@ -773,7 +773,67 @@
                         (fx= (admr-status (fstep/fullstepout-resp a27)) (sc/STATUS-CORRUPT)))))
     (and not-sealed-ok no-remint-ok sol2-ok sol12-ok m3-ok vec-q-ok)))
 
-;; Main entrypoint: return 0 when all 5 groups pass, else 1-based failing group index.
+;; Append a list of byte values into strbuf `sb` (100% tail-recursive).
+(def- push-byte-list! ((sb !strbuf) (bs (list i64))) -> !strbuf
+  (if (null bs) sb (push-byte-list! (strbuf-push-byte! sb (car bs)) (cdr bs))))
+
+;; Build the exact 108-byte `admsV2CanonicalLiveFixture` pinned in `bench/verify/db_mobile/DbMobileProofs.lean`.
+(def- lean-adms-v2-canonical-fixture () -> str
+  (let* (((sb0 !strbuf) (strbuf-new 108))
+         ((sb1 !strbuf)
+          (push-byte-list! sb0
+            (list 65 68 77 83 2 0 0 0 2 0 0 0
+                  48 49 50 51 52 53 54 55 56 57 97 98 99 100 101 102
+                  48 49 50 51 52 53 54 55 56 57 97 98 99 100 101 102
+                  1 0 0 0 0 0 0 0 0 0 0 0)))
+         ((sb2 !strbuf)
+          (push-byte-list! sb1
+            (list 1 0 0 0 0 0 0 0 4 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0
+                  65 66 67 68
+                  65 68 77 66 0 0 1 0 1 0 0 0 0 0 0 0
+                  114 136 159 251 43 218 86 60))))
+    (strbuf-to-str sb2)))
+
+;; Group 6: Pin live `adms-encode-v2` / `adms-v2-verify-footer-ext` / `vv-open-lazy` parity with Lean `admsV2CanonicalLiveFixture`.
+(def- g6-lean-adms-v2-fixture-parity () -> bool
+  (let* ((raw (lean-adms-v2-canonical-fixture))
+         (fp "0123456789abcdef0123456789abcdef")
+         (hdr (sg/make-segheader (sg/SEG-KIND-ROWS) fp 1 0 0 1 4 1))
+         (enc-ok (match (sg/adms-encode-v2 hdr "ABCD")
+                   ((res/Ok b) (equal b raw))
+                   ((res/Err _) nil)))
+         (eb (ext-bytes-from-str raw))
+         (meta-crc 1012324907)
+         (hdr-ok (match (sg/adms-header-decode-ext eb)
+                   ((res/Ok h)
+                    (and (fx= (sg/segheader-kind h) (sg/SEG-KIND-ROWS))
+                         (fx= (sg/segheader-schema-version h) 1)
+                         (fx= (sg/segheader-owner-id h) 0)
+                         (fx= (sg/segheader-def-version h) 0)
+                         (fx= (sg/segheader-cut-lsn h) 1)
+                         (fx= (sg/segheader-payload-len h) 4)
+                         (fx= (sg/segheader-checkpoint-id h) 1)))
+                   ((res/Err _) nil)))
+         (foot-ok (res/ok-p (sg/adms-v2-verify-footer-ext eb hdr)))
+         (vc0 (vv/vv-cache-new 77))
+         (lazy-ok (match (vv/vv-open-lazy eb "seg-1-0.adms" meta-crc vc0)
+                    ((res/Err _) nil)
+                    ((res/Ok pr1)
+                     (let ((v (car (cdr pr1)))
+                           (vc1 (cdr (cdr pr1))))
+                       (match (vv/vblkresult-val (vv/vv-to-str v vc1 0 4))
+                         ((res/Ok s) (equal s "ABCD"))
+                         ((res/Err _) nil))))))
+         ;; Negative fixture: checkpoint_id = 0 at offset 72 (with recomputed meta CRC) must fail closed!
+         (bad-cid-hdr (cat (sub raw 0 72) (cat (sub raw 73 74) (sub raw 73 104))))
+         (bad-mc (crc32c-str (crc32c-str 0 bad-cid-hdr 0 80) bad-cid-hdr 84 20))
+         ((sb-bad !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-new 108) bad-cid-hdr) bad-mc))
+         (bad-eb (ext-bytes-from-str (strbuf-to-str sb-bad)))
+         (bad-cid-rej (and (not (res/ok-p (sg/adms-header-decode-ext bad-eb)))
+                           (not (res/ok-p (vv/vv-open-lazy bad-eb "seg-1-0.adms" bad-mc vc0))))))
+    (and (fx= (len raw) 108) enc-ok hdr-ok foot-ok lazy-ok bad-cid-rej)))
+
+;; Main entrypoint: return 0 when all 6 groups pass, else 1-based failing group index.
 (def main () -> i64
   (cond
     ((not (g1-envelope-and-caps)) 1)
@@ -781,4 +841,5 @@
     ((not (g3-multiblock-and-schema-and-sweep)) 3)
     ((not (g4-lazy-p5-pivot-bisect)) 4)
     ((not (g5-lifecycle-quarantine-and-action30)) 5)
+    ((not (g6-lean-adms-v2-fixture-parity)) 6)
     (t 0)))
