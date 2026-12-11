@@ -223,9 +223,9 @@ Each phase was timed in its own loop inside one Alien process (one round, median
 
 Code-level causes found by reading [`lib/png_filter.aln`](../lib/png_filter.aln) (hypotheses until W1 profiles them):
 
-1. The 3-byte-per-pixel Sub, Average, and Paeth row loops built every pair of pixels into a temporary 8-byte string (resolved in W2 inside [`s-paeth3-sb`](../lib/png_unfilter.aln#L353) using inline word pushes).
+1. The 3-byte-per-pixel Sub, Average, and Paeth row loops built every pair of pixels into a temporary 8-byte string (resolved in W2 inside `s-paeth3-sb` using inline word pushes).
 2. [`paeth`](../lib/png_geom.aln#L139) selected with branches, which mispredicted on photo data (resolved in W2 with branchless compare-and-select and SWAR lanes).
-3. Paeth and Average at 1 byte per pixel took the generic path ([`s-gen-row`](../lib/png_unfilter.aln#L476)) with a scratch row and a second copy (resolved in W2 with dedicated `bpp=1` and `bpp=2` loops).
+3. Paeth and Average at 1 byte per pixel took the generic path (`s-gen-row`) with a scratch row and a second copy (resolved in W2 with dedicated `bpp=1` and `bpp=2` loops).
 4. Every row is frozen to a string, then copied into the output `u8-vec` ([`decode-direct-str-rows`](../lib/png_filter.aln#L507)).
 5. Palette rows call [`unpack-plte-row`](../lib/png_filter.aln#L830) per pixel, re-reading the palette and `has-trns` and issuing 3 or 4 separate stores.
 6. The zlib inflate in [`zlib-decompress-limit`](../lib/deflate.aln#L766) starts its output at 4 KiB, grows by copying, and runs Adler-32 as a second pass.
