@@ -159,7 +159,8 @@
 
 ;; Use named fixtures before the seeded random corpus so failures have stable case numbers.
 (def- fixed-fixtures () -> (list u8-vec)
-  (list (filled 0 0) (filled 1 0) (filled 1 255) (filled 500 0)
+  (list (filled 0 0) (filled 1 0) (filled 1 255) (filled 31 255) (filled 32 0) (filled 33 255)
+        (filled 127 0) (filled 128 255) (filled 129 0) (filled 500 0)
         (make-bytes 2 0 0 (u8-vec-make 257 0)) (packed (fib-word 16 "b" "a"))
         (make-bytes 3 0 0 (u8-vec-make 2048 0)) (make-bytes 0 0 0 (u8-vec-make 256 0))
         (packed "ACGTTAGGCACTGATCGGATACGGTA") (packed "the quick brown fox jumps over the quick brown dog")
@@ -167,7 +168,7 @@
 
 ;; Run indexed search against all four sampling strides across the fixture corpus.
 (def- fixture-loop ((fixed (list u8-vec)) (i i64) (seed i64) (lim s/TextIdxLimits) (acc i64)) -> (pair i64 i64)
-  (if (fx= i 62) (cons i acc)
+  (if (fx= i 68) (cons i acc)
     (let* ((x (if (null fixed) (make-bytes (if (fx= (fxand i 1) 0) 1 4) 0 seed (u8-vec-make (fx+ 1 (fxand seed 127)) 0)) (car fixed)))
            (stride (case (fxand i 3) ((0) 1) ((1) 4) ((2) 16) (t 32)))
            (next (check-fixture x stride lim acc)))
@@ -273,7 +274,8 @@
     (cond ((fx< (cdr a) 0) (cat "FAIL suffix/FM fixture=" (str (car a))))
           ((not (constants? 1 lim)) "FAIL constant NUL SA/LCP")
           ((not (substring-smoke? lim)) "FAIL longest substring")
-          (t (let* ((b (edit-cases (list 0 1 7 55 56 57 112 113 180 256 1000) 0 lim (cdr a)))
-                    (c (if (fx< b 0) b (edit-oracle (u8-vec-make 0 0) (u8-vec-make 57 255) lim b))))
-               (if (fx< c 0) (cat "FAIL Myers case=" (str c))
-                 (cat "ALL_TESTS_PASSED SA_LCP_BWT=62 CONSTANT_SA_LCP=500 QUERIES_PER_INDEX=372 MYERS=34 DIGEST=" (str c))))))))
+          (t (let* ((b (edit-cases (list 0 1 7 55 56 57 63 64 65 112 113 128 168 169 180 256 1000) 0 lim (cdr a)))
+                    (c (if (fx< b 0) b (edit-oracle (u8-vec-make 0 0) (u8-vec-make 57 255) lim b)))
+                    (d (if (fx< c 0) c (edit-oracle (u8-vec-make 64 255) (u8-vec-make 64 255) lim c))))
+               (if (fx< d 0) (cat "FAIL Myers case=" (str d))
+                 (cat "ALL_TESTS_PASSED SA_LCP_BWT=68 CONSTANT_SA_LCP=500 QUERIES_PER_INDEX=408 MYERS=53 DIGEST=" (str d))))))))

@@ -383,11 +383,158 @@
       (fuzz-loop (fx+ i 1) n (cdr res) (if (car res) raises (fx+ raises 1))
         dseeds tseeds toks dlim ulim))))
 
-;; Main entrypoint: runs crafted hostile suite + N fuzz trials and prints status with peak RSS and elapsed time.
+;; Builds dense cyclic facts e(0..n-1) for nonlinear TC bitmatrix/Regime-1 parity testing.
+(def- build-ring-edges ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((j1 (fxmod (fx+ i 1) n))
+           (j2 (fxmod (fx+ i 3) n))
+           ((s1 !strbuf) (strbuf-push-str! sb (cat "e(" (str i) "," (str j1) "). e(" (str i) "," (str j2) ").\n"))))
+      (build-ring-edges (fx+ i 1) n s1))))
+
+;; Builds a 20-node mini-Andersen program exercising Regime 1, Regime 2 ba-batch, and fused sparse paths.
+(def- build-mini-andersen ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str
+      (strbuf-push-str! sb
+        "assign(X,Y):-base_assign(X,Y). pts(X,H):-alloc(X,H). pts(X,H):-assign(X,Y),pts(Y,H). assign(X,Z):-load(X,Y),pts(Y,Z). assign(Z,Y):-store(X,Y),pts(X,Z).\n"))
+    (let* ((nx (fxmod (fx+ i 1) n))
+           (h (fxmod (fx+ (fx* i 3) 1) n))
+           ((s1 !strbuf) (strbuf-push-str! sb (cat "alloc(" (str i) "," (str h) "). base_assign(" (str nx) "," (str i) ").\n")))
+           ((s2 !strbuf) (if (fx= (fxmod i 4) 0)
+                           (strbuf-push-str! s1 (cat "load(" (str i) "," (str nx) "). store(" (str nx) "," (str h) ").\n"))
+                           s1)))
+      (build-mini-andersen (fx+ i 1) n s2))))
+
+;; Builds a 20-node SG + unary-bitset negation program exercising bm3-sparse and bin-filt-scan-loop.
+(def- build-mini-sg ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str
+      (strbuf-push-str! sb
+        "root(0). sg(X,Y):-flat(X,Y). sg(X,Y):-up(X,A),sg(A,B),down(B,Y). reach(X):-root(X). reach(Y):-reach(X),up(X,Y). sg_unreach(X,Y):-sg(X,Y),!reach(X),!reach(Y),X!=Y.\n"))
+    (let* ((nx (fxmod (fx+ i 1) n))
+           ((s1 !strbuf) (strbuf-push-str! sb (cat "node(" (str i) "). flat(" (str i) "," (str i) ").\n")))
+           ((s2 !strbuf) (if (fx< i (fx- n 2))
+                           (strbuf-push-str! s1 (cat "up(" (str i) "," (str nx) "). down(" (str nx) "," (str i) ").\n"))
+                           s1)))
+      (build-mini-sg (fx+ i 1) n s2))))
+
+;; Verifies Semi-Naive == Naive exact SHA-256 parity on source text src.
+(def- parity-src? ((src str)) -> bool
+  (match (dl/dl-parse src)
+    ((r/Err _) nil)
+    ((r/Ok prog)
+     (match (dl/dl-eval prog)
+       ((r/Err _) nil)
+       ((r/Ok ds)
+        (match (dl/dl-eval-naive prog)
+          ((r/Err _) nil)
+          ((r/Ok dn) (equal (dl/dl-db-digest ds) (dl/dl-db-digest dn)))))))))
+
+;; Builds a Regime-2 demote + re-promote program where dynamic aggregate atoms expand h's domain mid-batch.
+(def- build-r2-demote-src ((i i64) (sb !strbuf)) -> str
+  (if (fx>= i 16)
+    (strbuf-to-str
+      (strbuf-push-str! sb
+        "cnt(K, count(V)) :- raw(K, V). h(C, B) :- p0(K, B), cnt(K, C). chk(C, B) :- p0(K, B), cnt(K, C), !h(C, B).\n"))
+    (let* ((k (fx+ i 16))
+           ((s1 !strbuf) (strbuf-push-str! sb (cat "p0(" (str i) "," (str (fxmod i 8)) "). p0(" (str k) "," (str (fxmod i 8)) ").\n")))
+           ((s2 !strbuf) (strbuf-push-str! s1 (cat "raw(" (str i) "," (str i) "). raw(" (str k) "," (str k) ").\n"))))
+      (build-r2-demote-src (fx+ i 1) s2))))
+
+;; Repeats a 2-byte escape sequence k times inside a quoted Datalog fact string literal.
+(def- build-esc-str-src ((k i64) (b1 i64) (sb !strbuf)) -> str
+  (if (fx<= k 0)
+    (strbuf-to-str (strbuf-push-str! sb "\")."))
+    (build-esc-str-src (fx- k 1) b1 (strbuf-push-byte! (strbuf-push-byte! sb 92) b1))))
+
+;; Builds a complete 16-node 3-way chain program exercising FastBin3 word-parallel Row-OR and step limits.
+(def- build-p3-16 ((u i64) (v i64) (sb !strbuf)) -> str
+  (cond
+    ((fx>= u 16) (strbuf-to-str (strbuf-push-str! sb "p3(X,W):-e(X,Y),e(Y,Z),e(Z,W).\n")))
+    ((fx>= v 16) (build-p3-16 (fx+ u 1) 0 sb))
+    (t (build-p3-16 u (fx+ v 1) (strbuf-push-str! sb (cat "e(" (str u) "," (str v) ").\n"))))))
+
+;; Evaluates src and verifies semi-naive == naive parity AND exact pinned digest match.
+(def- parity-pinned? ((src str) (want str)) -> bool
+  (and (parity-src? src)
+       (match (dl/dl-eval-src src)
+         ((r/Ok db) (equal (dl/dl-db-digest db) want))
+         (_ nil))))
+
+;; Runs targeted regressions for Regime 1/2/3 bitmatrix paths, demotion, dense 3-way Row-OR, and O(n) parser.
+(def- run-engine-regressions () -> bool (!io !try)
+  (let* ((lim (dl/default-datalog-limits))
+         (tc-nl (cat (build-ring-edges 0 14 (strbuf-new 512))
+                  "tc(X,Y):-e(X,Y). tc(X,Y):-tc(X,Z),tc(Z,Y).\n"))
+         (and20 (build-mini-andersen 0 18 (strbuf-new 1024)))
+         (sg20 (build-mini-sg 0 20 (strbuf-new 1024)))
+         (demote-src
+           (cat (build-ring-edges 0 10 (strbuf-new 512))
+                (build-a-facts 0 20 (strbuf-new 256))
+                "s(X,sum(Y)):-e(X,Y). p(X,Y):-e(X,Y). p(X,V):-s(X,V). u(X):-a(X). u(V):-s(_,V).\n"))
+         (r2-dem (build-r2-demote-src 0 (strbuf-new 2048)))
+         (p3-16 (build-p3-16 0 0 (strbuf-new 4096)))
+         (esc-n (build-esc-str-src 20000 110 (strbuf-push-str! (strbuf-new 40032) "a(\"")))
+         (esc-q (build-esc-str-src 20000 34 (strbuf-push-str! (strbuf-new 40032) "a(\"")))
+         (r1 (timed-safe?
+               (lambda () -> bool
+                 (and (parity-src? tc-nl)
+                      (r/err-p (dl/dl-eval-src-limits tc-nl (dl/dataloglimits-with-max-join-steps lim 150)))
+                      (r/err-p (dl/dl-eval-src-limits tc-nl (dl/dataloglimits-with-max-tuples lim 80)))))
+               500))
+         (r2 (timed-safe?
+               (lambda () -> bool
+                 (and (parity-src? and20)
+                      (r/err-p (dl/dl-eval-src-limits and20 (dl/dataloglimits-with-max-join-steps lim 150)))
+                      (r/err-p (dl/dl-eval-src-limits and20 (dl/dataloglimits-with-max-tuples lim 90)))))
+               500))
+         (r3 (timed-safe?
+               (lambda () -> bool
+                 (parity-pinned? demote-src "f6cb51d2936bfffa1bac6b2beb6904a8eecde0be19bfa6faf4c515514e45d0eb"))
+               500))
+         (r4 (timed-safe?
+               (lambda () -> bool
+                 (and (parity-pinned? sg20 "33a52d86792b6df05ebd67a882ee412386f051bd263891bbb6c07cfc3ead76ab")
+                      (r/err-p (dl/dl-eval-src-limits sg20 (dl/dataloglimits-with-max-join-steps lim 80)))))
+               500))
+         (r5 (timed-safe?
+               (lambda () -> bool
+                 (and (r/ok-p (dl/dl-parse "/**/ /*** */ a(\"\"). a(\"ok\"). a(\"x\\\"y\\\\z\\n\\r\\t\"). // eof"))
+                      (r/ok-p (dl/dl-parse esc-n))
+                      (r/ok-p (dl/dl-parse esc-q))
+                      (match (dl/dl-parse (cat "a(\"x" (bytes-byte 0) "\\q\")."))
+                        ((r/Err msg) (fx>= (string-find msg "NUL byte" 0) 0))
+                        (_ nil))
+                      (match (dl/dl-parse (cat "a(\"x\\q" (bytes-byte 0) "\")."))
+                        ((r/Err msg) (fx>= (string-find msg "invalid escape" 0) 0))
+                        (_ nil))
+                      (r/err-p (dl/dl-parse "a(\"abc\\"))
+                      (r/err-p (dl/dl-parse "/* *"))))
+               200))
+         (r6 (timed-safe?
+               (lambda () -> bool
+                 (and (parity-pinned? r2-dem "45377471f3c78d20626e80bd9ec6f577907085e6c99ee6460453a191ccd91af9")
+                      (match (dl/dl-eval-src r2-dem)
+                        ((r/Ok db) (fx= (dl/dl-rel-count db "chk") 0))
+                        (_ nil))))
+               500))
+         (r7 (timed-safe?
+               (lambda () -> bool
+                 (and (parity-pinned? p3-16 "bb2dfdfedc32ecc30c0e89cf209d9e25bde1217dcd7b36b23f25974f99172249")
+                      (r/err-p (dl/dl-eval-src-limits p3-16 (dl/dataloglimits-with-max-join-steps lim 500)))))
+               500)))
+    (print (cat "engine_reg: r1=" (if r1 "1" "0") " r2=" (if r2 "1" "0")
+                " r3=" (if r3 "1" "0") " r4=" (if r4 "1" "0")
+                " r5=" (if r5 "1" "0") " r6=" (if r6 "1" "0") " r7=" (if r7 "1" "0")))
+    (and r1 r2 r3 r4 r5 r6 r7)))
+
+;; Main entrypoint: runs crafted hostile suite + engine regressions + N fuzz trials and prints status.
 (def main () -> i64 (!io !fs-ro !try)
   (let* ((n (parse-mutant-count))
          (t0 (sys-time-ns))
          (crafted-ok (run-crafted-hostile))
+         (reg-ok (run-engine-regressions))
          (dlim (dl/make-dataloglimits 16384 64 64 16 32 256 64 2000 512))
          (ulim (u/make-unifylimits 32 500 16 128 256))
          (raises (fuzz-loop 0 n 987654321 0 (dl-seeds) (term-seeds) (mut-toks) dlim ulim))
@@ -395,10 +542,11 @@
          (rss-kib (read-vmhwm-kib))
          (rss-ok (or (fx= rss-kib 0) (fx<= rss-kib 524288))))
     (print (cat "crafted_ok=" (if crafted-ok "true" "false")
+                " reg_ok=" (if reg-ok "true" "false")
                 " mutants=" (str n)
                 " raises=" (str raises)
                 " elapsed_ms=" (str dt-ms)
                 " peak_rss_kib=" (str rss-kib)))
-    (if (and crafted-ok (fx= raises 0) rss-ok)
+    (if (and crafted-ok reg-ok (fx= raises 0) rss-ok)
       (progn (print "DATALOG_HOSTILE_OK ALL_TESTS_PASSED") 0)
       (progn (print "DATALOG_HOSTILE_FAILED") 1))))

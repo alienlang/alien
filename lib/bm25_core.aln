@@ -131,13 +131,13 @@
       (let ((po (bm25index-term-post-off idx)))
         (fx- (i32-vec-ref po (fx+ tid 1)) (i32-vec-ref po tid)))))
 
-  ;; Linear-probe loop searching ht-slots for exact string term.
-  (def- ht-probe-str ((ht i32-vec) (mask i64) (tb str) (to i32-vec) (term str) (tlen i64) (slot i64)) -> i64
+  ;; Linear-probe loop searching ht-slots for exact string term (6 params, zero spills).
+  (def- ht-probe-str ((ht i32-vec) (tb str) (to i32-vec) (term str) (tlen i64) (slot i64)) -> i64
     (let ((tid (i32-vec-ref ht slot)))
       (cond
         ((fx< tid 0) -1)
         ((tok/eq-str-slice? term 0 tlen tb (i32-vec-ref to tid) (i32-vec-ref to (fx+ tid 1))) tid)
-        (t (ht-probe-str ht mask tb to term tlen (fxand (fx+ slot 1) mask))))))
+        (t (ht-probe-str ht tb to term tlen (fxand (fx+ slot 1) (fx- (i32-vec-len ht) 1)))))))
 
   ;; Looks up an already-normalized term string in O(1), returning its dense term-id or -1 if absent.
   (def bm25-lookup-term ((idx Bm25Index) (term str)) -> i64
@@ -147,15 +147,18 @@
         (let* ((mask (fx- (i32-vec-len ht) 1))
                (tlen (len term))
                (h (tok/hash-bytes-str term 0 tlen)))
-          (ht-probe-str ht mask (bm25index-term-bytes idx) (bm25index-term-offs idx) term tlen (fxand h mask))))))
+          (ht-probe-str ht (bm25index-term-bytes idx) (bm25index-term-offs idx) term tlen (fxand h mask))))))
 
-  ;; Linear-probe loop searching ht-slots directly against an ASCII query slice s[lo..hi) lowercased on the fly.
-  (def- ht-probe-ascii ((ht i32-vec) (mask i64) (tb str) (to i32-vec) (s str) (lo i64) (hi i64) (slot i64)) -> i64
+  ;; Linear-probe loop searching ht-slots against ASCII slice packed as lw = (lo << 27) | wlen (6 params, zero spills).
+  (def- ht-probe-ascii ((ht i32-vec) (tb str) (to i32-vec) (s str) (lw i64) (slot i64)) -> i64
     (let ((tid (i32-vec-ref ht slot)))
-      (cond
-        ((fx< tid 0) -1)
-        ((tok/eq-ascii-lower-str? s lo hi tb (i32-vec-ref to tid) (i32-vec-ref to (fx+ tid 1))) tid)
-        (t (ht-probe-ascii ht mask tb to s lo hi (fxand (fx+ slot 1) mask))))))
+      (if (fx< tid 0)
+        -1
+        (let ((lo (fxshr lw 27))
+              (wlen (fxand lw 134217727)))
+          (if (tok/eq-ascii-lower-str? s lo (fx+ lo wlen) tb (i32-vec-ref to tid) (i32-vec-ref to (fx+ tid 1)))
+            tid
+            (ht-probe-ascii ht tb to s lw (fxand (fx+ slot 1) (fx- (i32-vec-len ht) 1))))))))
 
   ;; Zero-allocation O(1) lookup of an ASCII slice s[lo..hi) (lowercased on the fly) in the vocabulary table.
   (def bm25-lookup-ascii-slice ((idx Bm25Index) (s str) (lo i64) (hi i64)) -> i64
@@ -163,8 +166,10 @@
       (if (fx= (i32-vec-len ht) 0)
         -1
         (let* ((mask (fx- (i32-vec-len ht) 1))
+               (wlen (fx- hi lo))
                (h (tok/hash-ascii-slice s lo hi)))
-          (ht-probe-ascii ht mask (bm25index-term-bytes idx) (bm25index-term-offs idx) s lo hi (fxand h mask))))))
+          (ht-probe-ascii ht (bm25index-term-bytes idx) (bm25index-term-offs idx)
+                          s (fxor (fxshl lo 27) wlen) (fxand h mask))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Derived structures: doc norms, open-addressed vocab table, Block-Max WAND blocks
@@ -237,7 +242,8 @@
   (def- fill-blk-max-doc-term ((pdocs i32-vec) (p i64) (pend i64) (bi i64) (out !i32-vec)) -> !i32-vec
     (if (fx>= p pend)
       out
-      (let* ((pe (lim/min-i64 (fx+ p 64) pend))
+      (let* ((pe0 (fx+ p 64))
+             (pe (if (fx< pe0 pend) pe0 pend))
              ((out1 !i32-vec) (i32-vec-set out bi (i32-vec-ref pdocs (fx- pe 1)))))
         (fill-blk-max-doc-term pdocs pe pend (fx+ bi 1) out1))))
 
@@ -262,39 +268,57 @@
   (def- fill-blk-max-tf-term ((ptfs i32-vec) (p i64) (pend i64) (bi i64) (out !i32-vec)) -> !i32-vec
     (if (fx>= p pend)
       out
-      (let* ((pe (lim/min-i64 (fx+ p 64) pend))
+      (let* ((pe0 (fx+ p 64))
+             (pe (if (fx< pe0 pend) pe0 pend))
              ((out1 !i32-vec) (i32-vec-set out bi (scan-max-tf ptfs p pe 0))))
         (fill-blk-max-tf-term ptfs pe pend (fx+ bi 1) out1))))
 
-  ;; Inner loop computing exact max BM25 score over one block [p..pe).
-  (def- scan-max-score ((pdocs i32-vec) (ptfs i32-vec) (dnorms f64-vec) (ik1 f64) (p i64) (pe i64) (acc f64)) -> f64
+  ;; Inner loop finding minimum dnorm over a unit-tf block [p..pe) (5 params, unboxed f64 CC, zero divisions).
+  (def- scan-min-dnorm ((pdocs i32-vec) (dnorms f64-vec) (p i64) (pe i64) (best f64)) -> f64
     (if (fx>= p pe)
-      acc
-      (let* ((d (i32-vec-ref pdocs p))
-             (tf (i32-vec-ref ptfs p))
-             (sc (bm25-term-score-raw ik1 tf (f64-vec-ref dnorms d))))
-        (scan-max-score pdocs ptfs dnorms ik1 (fx+ p 1) pe (if (f64> sc acc) sc acc)))))
+      best
+      (let ((dn (f64-vec-ref dnorms (i32-vec-ref pdocs p))))
+        (scan-min-dnorm pdocs dnorms (fx+ p 1) pe (if (f64< dn best) dn best)))))
+
+  ;; Inner loop computing exact maximum BM25 score over a general block [p..pe) (unboxed f64 CC, bit-exact with scorer).
+  (def- scan-exact-max ((pdocs i32-vec) (ptfs i32-vec) (dnorms f64-vec) (p i64) (pe i64) (ik1 f64) (best f64)) -> f64
+    (if (fx>= p pe)
+      best
+      (let* ((ftf (f64 (i32-vec-ref ptfs p)))
+             (dn (f64-vec-ref dnorms (i32-vec-ref pdocs p)))
+             (sc (f64/ (f64* ik1 ftf) (f64+ ftf dn))))
+        (scan-exact-max pdocs ptfs dnorms (fx+ p 1) pe ik1 (if (f64> sc best) sc best)))))
+
+  ;; Computes exact block max score over [p..pe) using zero-division unit-tf fast path when max-tf == 1.
+  (def- block-max-score ((pdocs i32-vec) (ptfs i32-vec) (dnorms f64-vec) (ik1 f64) (p i64) (pe i64) (mtf i64)) -> f64
+    (cond
+      ((not (f64> ik1 0.0)) 0.0)
+      ((fx= mtf 1)
+       (f64/ ik1 (f64+ 1.0 (scan-min-dnorm pdocs dnorms (fx+ p 1) pe (f64-vec-ref dnorms (i32-vec-ref pdocs p))))))
+      (t (scan-exact-max pdocs ptfs dnorms p pe ik1 0.0))))
 
   ;; Inner loop writing blk-max-score for one term's blocks.
-  (def- fill-blk-max-sc-term ((pdocs i32-vec) (ptfs i32-vec) (dnorms f64-vec) (ik1 f64)
+  (def- fill-blk-max-sc-term ((pdocs i32-vec) (ptfs i32-vec) (dnorms f64-vec) (btf i32-vec) (ik1 f64)
                               (p i64) (pend i64) (bi i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= p pend)
       out
-      (let* ((pe (lim/min-i64 (fx+ p 64) pend))
-             ((out1 !f64-vec) (f64-vec-set out bi (scan-max-score pdocs ptfs dnorms ik1 p pe 0.0))))
-        (fill-blk-max-sc-term pdocs ptfs dnorms ik1 pe pend (fx+ bi 1) out1))))
+      (let* ((pe0 (fx+ p 64))
+             (pe (if (fx< pe0 pend) pe0 pend))
+             (sc (block-max-score pdocs ptfs dnorms ik1 p pe (i32-vec-ref btf bi)))
+             ((out1 !f64-vec) (f64-vec-set out bi sc)))
+        (fill-blk-max-sc-term pdocs ptfs dnorms btf ik1 pe pend (fx+ bi 1) out1))))
 
   ;; Linear affine pass computing blk-max-score[bi] for every 64-posting block across all terms.
   (def- fill-blk-max-sc ((po i32-vec) (bo i32-vec) (pdocs i32-vec) (ptfs i32-vec) (dnorms f64-vec)
-                         (ik1s f64-vec) (tid i64) (nt i64) (out !f64-vec)) -> f64-vec
+                         (btf i32-vec) (ik1s f64-vec) (tid i64) (nt i64) (out !f64-vec)) -> f64-vec
     (if (fx>= tid nt)
       out
       (let* ((p0 (i32-vec-ref po tid))
              (p1 (i32-vec-ref po (fx+ tid 1)))
              (b0 (i32-vec-ref bo tid))
              (ik1 (f64-vec-ref ik1s tid))
-             ((out1 !f64-vec) (fill-blk-max-sc-term pdocs ptfs dnorms ik1 p0 p1 b0 out)))
-        (fill-blk-max-sc po bo pdocs ptfs dnorms ik1s (fx+ tid 1) nt out1))))
+             ((out1 !f64-vec) (fill-blk-max-sc-term pdocs ptfs dnorms btf ik1 p0 p1 b0 out)))
+        (fill-blk-max-sc po bo pdocs ptfs dnorms btf ik1s (fx+ tid 1) nt out1))))
 
   ;; Computes max of blk-max-score[b0..b1) for one term.
   (def- max-f64-span ((v f64-vec) (i i64) (e i64) (acc f64)) -> f64
@@ -345,7 +369,7 @@
            (nblks (i32-vec-ref bo num-terms))
            (bdoc (fill-blk-max-doc term-post-off bo post-docs 0 num-terms (i32-vec-make nblks 0)))
            (btf (fill-blk-max-tf term-post-off bo post-tfs 0 num-terms (i32-vec-make nblks 0)))
-           (bsc (fill-blk-max-sc term-post-off bo post-docs post-tfs dnorms ik1s 0 num-terms (lim/f64-vec-zeros nblks)))
+           (bsc (fill-blk-max-sc term-post-off bo post-docs post-tfs dnorms btf ik1s 0 num-terms (lim/f64-vec-zeros nblks)))
            (tmax (fill-term-max-sc bo bsc 0 num-terms (lim/f64-vec-zeros num-terms)))
            (bq (fill-quant-q14 bsc 0 nblks (i32-vec-make nblks 0)))
            (tmq (fill-quant-q14 tmax 0 num-terms (i32-vec-make num-terms 0))))

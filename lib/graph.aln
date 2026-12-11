@@ -69,16 +69,20 @@
   (def- (in-range a upper) ((value a) (lo i64) (hi upper)) -> bool
     (and (numberp value) (<= lo (int value)) (<= (int value) (int hi))))
 
+  ;; Narrows a value already proven by fixnump to i64 with zero runtime call (SROA eliminates the temp vec).
+  (defmacro fix->i64 (x)
+    `(let ((_k 1)) (vec-ref (vec 0 ,x) _k)))
+
   ;; Small scalar bounds are common during graph construction. Retain the
   ;; exact numeric conversion path for boxed floats and wider integer inputs.
   (def- (small-range? a) ((value a) (lo i64) (hi i64)) -> bool
     (if (fixnump value)
-      (let ((v (int value))) (and (fx<= lo v) (fx<= v hi)))
+      (let (((v i64) (fix->i64 value))) (and (fx<= lo v) (fx<= v hi)))
       (in-range value lo hi)))
 
   ;; The exclusive upper bound makes every validated vertex safe for packed indexing.
   (def- (valid-vertex a) ((v a) (n i64)) -> bool
-    (if (fixnump v) (let ((x (int v))) (and (fx>= x 0) (fx< x n))) (in-range v 0 (fx- n 1))))
+    (if (fixnump v) (let (((x i64) (fix->i64 v))) (and (fx>= x 0) (fx< x n))) (in-range v 0 (fx- n 1))))
 
   ;; Checks one edge tuple/list row directly without allocating an Edge struct; returns:
   ;; (values err u v neg-or-wide) where err is 0 ok, 1 malformed, 2 vertex OOB, 3 weight/cap OOB.
@@ -101,19 +105,19 @@
   (def- (check-vals a b c) ((u a) (v b) (w c) (nl i64) (nr i64) (kind sym)) -> (values i64 i64 i64 bool)
     (if (not (and (valid-vertex u nl) (valid-vertex v nr)))
       (values 2 0 0 nil)
-      (let ((ui (int u))
-            (vi (int v)))
+      (let (((ui i64) (if (fixnump u) (fix->i64 u) (int u)))
+            ((vi i64) (if (fixnump v) (fix->i64 v) (int v))))
         (cond
           ((eq kind 'matching) (values 0 ui vi nil))
           ((eq kind 'capacity)
            (cond
              ((fixnump w)
-              (let ((wi (int w)))
+              (let (((wi i64) (fix->i64 w)))
                 (if (fx>= wi 0) (values 0 ui vi (fx> wi 2147483647)) (values 3 0 0 nil))))
              ((in-range w 0 9223372036854775807) (values 0 ui vi t))
              (t (values 3 0 0 nil))))
           ((fixnump w)
-           (let ((wi (int w)))
+           (let (((wi i64) (fix->i64 w)))
              (if (and (fx>= wi -1099511627776) (fx<= wi 1099511627776))
                (values 0 ui vi (fx< wi 0)) (values 3 0 0 nil))))
           ((in-range w -1099511627776 1099511627776) (values 0 ui vi (< (int w) 0)))
@@ -130,96 +134,158 @@
       (4 "graph: expected a proper list or vector of edges")
       (else "graph: too many edges (limit 1000000)")))
 
-  ;; Pass 1 over a list: validates every row and accumulates degrees in off[0..nl), zero heap allocation.
-  ;; Meta slots off[nl+1..nl+3] return (err-code, count, flag).
-  (def- (scan-list a) ((input a) (nl i64) (nr i64) (kind sym) (both bool) (off !i64-vec) (k i64) (flag bool)) -> !i64-vec
+  ;; 5-GP-param zero-call Pass 1 over a list of 3-element weight/capacity edges; flags: bit0=both, bit1=cap, bit2=flag.
+  ;; Keeps zero calls in the hot loop (enabling loop-carried PWF on off) by tail-calling scan-list-3-slow on cold rows.
+  (def- (scan-list-3 a) ((off !i64-vec) (input a) (n i64) (k i64) (flags i64)) -> !i64-vec
     (let ((xs (let ((k__ 1)) (vec-ref (vec "edges" input) k__))))
       (cond
-        ((null xs) (put (put (put off (fx+ nl 1) 0) (fx+ nl 2) k) (fx+ nl 3) (if flag 1 0)))
-        ((not (pairp xs)) (put off (fx+ nl 1) 4))
-        ((fx>= k 1000000) (put off (fx+ nl 1) 5))
-        (t (bind ((err i64) (u i64) (v i64) (f bool)) (check-row (car xs) nl nr kind)
+        ((null xs) (i64-vec-set (i64-vec-set (i64-vec-set off (fx+ n 1) 0) (fx+ n 2) k) (fx+ n 3) (fxand (fxshr flags 2) 1)))
+        ((not (pairp xs)) (i64-vec-set off (fx+ n 1) 4))
+        ((fx>= k 1000000) (i64-vec-set off (fx+ n 1) 5))
+        (t (let ((row (car xs)))
+             (if (and (vecp row) (fx= (len row) 3))
+               (let ((u0 (at row 0)) (v0 (at row 1)) (w0 (at row 2)))
+                 (if (and (fixnump u0) (fixnump v0) (fixnump w0))
+                   (let (((u i64) (fix->i64 u0)) ((v i64) (fix->i64 v0)) ((w i64) (fix->i64 w0)))
+                     (if (and (fx>= u 0) (fx< u n) (fx>= v 0) (fx< v n))
+                       (let ((cap (fx= (fxand flags 2) 2)))
+                         (if (if cap (fx>= w 0) (and (fx>= w -1099511627776) (fx<= w 1099511627776)))
+                           (let* (((o1 !i64-vec) (i64-vec-set off u (fx+ (i64-vec-ref off u) 1)))
+                                  ((o2 !i64-vec) (if (fx= (fxand flags 1) 1) (i64-vec-set o1 v (fx+ (i64-vec-ref o1 v) 1)) o1))
+                                  (nf (if (if cap (fx> w 2147483647) (fx< w 0)) (fxor flags 4) flags)))
+                             (scan-list-3 o2 (cdr xs) n (fx+ k 1) nf))
+                           (i64-vec-set off (fx+ n 1) 3)))
+                       (i64-vec-set off (fx+ n 1) 2)))
+                   (scan-list-3-slow off xs n k flags)))
+               (scan-list-3-slow off xs n k flags)))))))
+
+  ;; Cold fallback for non-fixnum or list-encoded edge rows during scan-list-3.
+  (def- (scan-list-3-slow a) ((off !i64-vec) (input a) (n i64) (k i64) (flags i64)) -> !i64-vec
+    (let ((xs (let ((k__ 1)) (vec-ref (vec "edges" input) k__))))
+      (bind ((err i64) (u i64) (v i64) (f bool))
+        (check-row (car xs) n n (if (fx= (fxand flags 2) 2) 'capacity 'weight))
+        (if (fx> err 0)
+          (i64-vec-set off (fx+ n 1) err)
+          (let* (((o1 !i64-vec) (i64-vec-set off u (fx+ (i64-vec-ref off u) 1)))
+                 ((o2 !i64-vec) (if (fx= (fxand flags 1) 1) (i64-vec-set o1 v (fx+ (i64-vec-ref o1 v) 1)) o1)))
+            (scan-list-3 o2 (cdr xs) n (fx+ k 1) (if f (fxor flags 4) flags)))))))
+
+  ;; Pass 1 over a matching list: validates every 2-element row and accumulates degrees in off[0..nl).
+  (def- (scan-list a) ((off !i64-vec) (input a) (nl i64) (nr i64) (k i64)) -> !i64-vec
+    (let ((xs (let ((k__ 1)) (vec-ref (vec "edges" input) k__))))
+      (cond
+        ((null xs) (i64-vec-set (i64-vec-set (i64-vec-set off (fx+ nl 1) 0) (fx+ nl 2) k) (fx+ nl 3) 0))
+        ((not (pairp xs)) (i64-vec-set off (fx+ nl 1) 4))
+        ((fx>= k 1000000) (i64-vec-set off (fx+ nl 1) 5))
+        (t (bind ((err i64) (u i64) (v i64) (f bool)) (check-row (car xs) nl nr 'matching)
              (if (fx> err 0)
-               (put off (fx+ nl 1) err)
-               (let* (((off !i64-vec) (put off u (fx+ (i64-vec-ref off u) 1)))
-                      ((off !i64-vec) (if both (put off v (fx+ (i64-vec-ref off v) 1)) off)))
-                 (scan-list (cdr xs) nl nr kind both off (fx+ k 1) (or flag f)))))))))
+               (i64-vec-set off (fx+ nl 1) err)
+               (scan-list (i64-vec-set off u (fx+ (i64-vec-ref off u) 1)) (cdr xs) nl nr (fx+ k 1))))))))
 
   ;; Pass 1 over a vector: validates every row and accumulates degrees in off[0..nl), zero heap allocation.
-  (def- (scan-vec a) ((xs (&vec a)) (nl i64) (nr i64) (kind sym) (both bool) (off !i64-vec)
+  (def- (scan-vec a) ((off !i64-vec) (xs (&vec a)) (nl i64) (nr i64) (kind sym) (both bool)
                       (i i64) (end i64) (flag bool)) -> !i64-vec
     (if (fx= i end)
-      (put (put (put off (fx+ nl 1) 0) (fx+ nl 2) end) (fx+ nl 3) (if flag 1 0))
+      (i64-vec-set (i64-vec-set (i64-vec-set off (fx+ nl 1) 0) (fx+ nl 2) end) (fx+ nl 3) (if flag 1 0))
       (bind ((err i64) (u i64) (v i64) (f bool)) (check-row (at xs i) nl nr kind)
         (if (fx> err 0)
-          (put off (fx+ nl 1) err)
-          (let* (((off !i64-vec) (put off u (fx+ (i64-vec-ref off u) 1)))
-                 ((off !i64-vec) (if both (put off v (fx+ (i64-vec-ref off v) 1)) off)))
-            (scan-vec xs nl nr kind both off (fx+ i 1) end (or flag f)))))))
+          (i64-vec-set off (fx+ nl 1) err)
+          (let* (((off !i64-vec) (i64-vec-set off u (fx+ (i64-vec-ref off u) 1)))
+                 ((off !i64-vec) (if both (i64-vec-set off v (fx+ (i64-vec-ref off v) 1)) off)))
+            (scan-vec off xs nl nr kind both (fx+ i 1) end (or flag f)))))))
 
   ;; Dispatches Pass 1 validation and degree counting on a list or vector container.
   (def- (scan-input a) ((input a) (nl i64) (nr i64) (kind sym) (both bool)) -> !i64-vec
     (let ((xs (let ((k__ 1)) (vec-ref (vec "edges" input) k__)))
           ((off !i64-vec) (i64-vec-make (fx+ nl 4) 0)))
-      (if (vecp xs)
-        (if (fx> (len xs) 1000000) (put off (fx+ nl 1) 5)
-          (scan-vec xs nl nr kind both off 0 (len xs) nil))
-        (scan-list xs nl nr kind both off 0 nil))))
+      (cond
+        ((vecp xs)
+         (if (fx> (len xs) 1000000) (i64-vec-set off (fx+ nl 1) 5)
+           (scan-vec off xs nl nr kind both 0 (len xs) nil)))
+        ((eq kind 'matching) (scan-list off xs nl nr 0))
+        (t (scan-list-3 off xs nl 0 (fxor (if both 1 0) (if (eq kind 'capacity) 2 0)))))))
 
   ;; Converts degree counts in off[0..n) into exclusive CSR starts in place.
   (def- prefix-starts ((off !i64-vec) (i i64) (end i64) (sum i64)) -> !i64-vec
-    (if (fx>= i end) (put off end sum)
+    (if (fx>= i end) (i64-vec-set off end sum)
       (let ((d (i64-vec-ref off i)))
-        (prefix-starts (put off i sum) (fx+ i 1) end (fx+ sum d)))))
+        (prefix-starts (i64-vec-set off i sum) (fx+ i 1) end (fx+ sum d)))))
 
   ;; Restores exact CSR starts in off[0..n] after forward scatter advanced each row cursor to its end.
   (def- shift-starts ((off !i64-vec) (i i64)) -> !i64-vec
-    (if (fx<= i 0) (put off 0 0)
-      (shift-starts (put off i (i64-vec-ref off (fx- i 1))) (fx- i 1))))
+    (if (fx<= i 0) (i64-vec-set off 0 0)
+      (shift-starts (i64-vec-set off i (i64-vec-ref off (fx- i 1))) (fx- i 1))))
 
   ;; Copies the final n+1 CSR offsets out of the padded Pass-1/2 buffer.
-  (def- trim-offsets ((src &i64-vec) (dst !i64-vec) (i i64) (end i64)) -> !i64-vec
-    (if (fx>= i end) dst (trim-offsets src (put dst i (i64-vec-ref src i)) (fx+ i 1) end)))
+  (def- trim-offsets ((dst !i64-vec) (src &i64-vec) (i i64) (end i64)) -> !i64-vec
+    (if (fx>= i end) dst (trim-offsets (i64-vec-set dst i (i64-vec-ref src i)) src (fx+ i 1) end)))
 
-  ;; Reads a validated row's (u, v, w) without allocating.
+  ;; Reads a validated row's (u, v, w) without allocating, using zero-call fixnum narrowing on the fast path.
   (def- (read-row-fix a) ((raw a) (matching bool)) -> (values i64 i64 i64)
     (let ((row (let ((k__ 1)) (vec-ref (vec "edge" raw) k__))))
       (if (vecp row)
-        (values (int (at row 0)) (int (at row 1)) (if matching 0 (int (at row 2))))
-        (let ((tail (cdr row)))
-          (values (int (car row)) (int (car tail)) (if matching 0 (int (car (cdr tail)))))))))
+        (let ((u0 (at row 0)) (v0 (at row 1)))
+          (values (if (fixnump u0) (fix->i64 u0) (int u0))
+                  (if (fixnump v0) (fix->i64 v0) (int v0))
+                  (if matching 0 (let ((w0 (at row 2))) (if (fixnump w0) (fix->i64 w0) (int w0))))))
+        (let* ((tail (cdr row)) (u0 (car row)) (v0 (car tail)))
+          (values (if (fixnump u0) (fix->i64 u0) (int u0))
+                  (if (fixnump v0) (fix->i64 v0) (int v0))
+                  (if matching 0 (let ((w0 (car (cdr tail)))) (if (fixnump w0) (fix->i64 w0) (int w0)))))))))
 
-  ;; Forward scatter from a validated list directly into CSR arrays, preserving exact input order per row.
-  (def- (scatter-list a) ((input a) (n i64) (both bool) (neg bool) (matching bool)
-                          (off !i64-vec) (to !i64-vec) (weights !i64-vec)) -> Graph
+  ;; 6-GP-param zero-call forward scatter from a validated list into CSR arrays; flags: bit0=both, bit1=neg, bit2=matching.
+  ;; Tail-calls scatter-list-slow on cold non-fixnum/list rows so the hot loop stays call-free for loop-carried PWF.
+  (def- (scatter-list a) ((off !i64-vec) (to !i64-vec) (weights !i64-vec) (input a) (n i64) (flags i64)) -> Graph
     (let ((xs (let ((k__ 1)) (vec-ref (vec "edges" input) k__))))
       (if (null xs)
         (let (((off !i64-vec) (shift-starts off n)))
-          (make-graph n (trim-offsets off (i64-vec-make (fx+ n 1) 0) 0 (fx+ n 1)) to weights both neg))
-        (bind ((u i64) (v i64) (w i64)) (read-row-fix (car xs) matching)
-          (let* ((i (i64-vec-ref off u))
-                 ((off !i64-vec) (put off u (fx+ i 1)))
-                 ((to !i64-vec) (put to i v))
-                 ((weights !i64-vec) (put weights i w)))
-            (if both
-              (let ((j (i64-vec-ref off v)))
-                (scatter-list (cdr xs) n both neg matching (put off v (fx+ j 1)) (put to j u) (put weights j w)))
-              (scatter-list (cdr xs) n both neg matching off to weights)))))))
+          (make-graph n (trim-offsets (i64-vec-make (fx+ n 1) 0) off 0 (fx+ n 1)) to weights
+            (fx= (fxand flags 1) 1) (fx= (fxand flags 2) 2)))
+        (let ((row (car xs)))
+          (if (and (fx= (fxand flags 4) 0) (vecp row))
+            (let ((u0 (at row 0)) (v0 (at row 1)) (w0 (at row 2)))
+              (if (and (fixnump u0) (fixnump v0) (fixnump w0))
+                (let* (((u i64) (fix->i64 u0)) ((v i64) (fix->i64 v0)) ((w i64) (fix->i64 w0))
+                       (i (i64-vec-ref off u))
+                       ((off !i64-vec) (i64-vec-set off u (fx+ i 1)))
+                       ((to !i64-vec) (i64-vec-set to i v))
+                       ((weights !i64-vec) (i64-vec-set weights i w)))
+                  (if (fx= (fxand flags 1) 1)
+                    (let ((j (i64-vec-ref off v)))
+                      (scatter-list (i64-vec-set off v (fx+ j 1)) (i64-vec-set to j u) (i64-vec-set weights j w)
+                        (cdr xs) n flags))
+                    (scatter-list off to weights (cdr xs) n flags)))
+                (scatter-list-slow off to weights xs n flags)))
+            (scatter-list-slow off to weights xs n flags))))))
+
+  ;; Cold fallback for list-encoded, matching, or non-fixnum rows during scatter-list.
+  (def- (scatter-list-slow a) ((off !i64-vec) (to !i64-vec) (weights !i64-vec) (input a) (n i64) (flags i64)) -> Graph
+    (let ((xs (let ((k__ 1)) (vec-ref (vec "edges" input) k__))))
+      (bind ((u i64) (v i64) (w i64)) (read-row-fix (car xs) (fx= (fxand flags 4) 4))
+        (let* ((i (i64-vec-ref off u))
+               ((off !i64-vec) (i64-vec-set off u (fx+ i 1)))
+               ((to !i64-vec) (i64-vec-set to i v))
+               ((weights !i64-vec) (i64-vec-set weights i w)))
+          (if (fx= (fxand flags 1) 1)
+            (let ((j (i64-vec-ref off v)))
+              (scatter-list (i64-vec-set off v (fx+ j 1)) (i64-vec-set to j u) (i64-vec-set weights j w)
+                (cdr xs) n flags))
+            (scatter-list off to weights (cdr xs) n flags))))))
 
   ;; Forward scatter from a validated vector directly into CSR arrays, preserving exact input order per row.
   (def- (scatter-vec a) ((xs (&vec a)) (idx i64) (end i64) (n i64) (both bool) (neg bool) (matching bool)
                          (off !i64-vec) (to !i64-vec) (weights !i64-vec)) -> Graph
     (if (fx= idx end)
       (let (((off !i64-vec) (shift-starts off n)))
-        (make-graph n (trim-offsets off (i64-vec-make (fx+ n 1) 0) 0 (fx+ n 1)) to weights both neg))
+        (make-graph n (trim-offsets (i64-vec-make (fx+ n 1) 0) off 0 (fx+ n 1)) to weights both neg))
       (bind ((u i64) (v i64) (w i64)) (read-row-fix (at xs idx) matching)
         (let* ((i (i64-vec-ref off u))
-               ((off !i64-vec) (put off u (fx+ i 1)))
-               ((to !i64-vec) (put to i v))
-               ((weights !i64-vec) (put weights i w)))
+               ((off !i64-vec) (i64-vec-set off u (fx+ i 1)))
+               ((to !i64-vec) (i64-vec-set to i v))
+               ((weights !i64-vec) (i64-vec-set weights i w)))
           (if both
             (let ((j (i64-vec-ref off v)))
-              (scatter-vec xs (fx+ idx 1) end n both neg matching (put off v (fx+ j 1)) (put to j u) (put weights j w)))
+              (scatter-vec xs (fx+ idx 1) end n both neg matching (i64-vec-set off v (fx+ j 1)) (i64-vec-set to j u) (i64-vec-set weights j w)))
             (scatter-vec xs (fx+ idx 1) end n both neg matching off to weights))))))
 
   ;; Builds CSR directly in two zero-box passes after validating input edges.
@@ -234,7 +300,8 @@
                ((to !i64-vec) (i64-vec-make m 0)) ((weights !i64-vec) (i64-vec-make m 0)))
           (res/Ok (if (vecp xs)
                     (scatter-vec xs 0 cnt nl both neg matching off to weights)
-                    (scatter-list xs nl both neg matching off to weights)))))))
+                    (scatter-list off to weights xs nl
+                      (fxor (fxor (if both 1 0) (if neg 2 0)) (if matching 4 0)))))))))
 
   ;; Keep the validation boundary generic so malformed or wide values reach Result, not a type guard.
   (def- (build-graph a b) ((n a) (edges b) (both bool)) -> (res/Result Graph str)
@@ -263,31 +330,33 @@
   (def- init-dist ((m !i64-vec) (i i64) (end i64)) -> !i64-vec
     (if (fx>= i end) m (init-dist (put m i (graph-infinity)) (fx+ i 1) end)))
 
-  ;; BFS discovers each vertex once and uses an append-only queue of at most n entries.
-  (def- bfs-edges ((to &i64-vec) (m !i64-vec) (n i64) (u i64) (nd i64) (i i64) (end i64) (tail i64)) -> !i64-vec
+  ;; 6-GP-param zero-spill BFS edge scan (nu = (n << 18) | u, nt = (nd << 18) | tail; BCE + PWF on m).
+  (def- bfs-edges ((m !i64-vec) (to &i64-vec) (nu i64) (nt i64) (i i64) (end i64)) -> !i64-vec
     (if (fx>= i end)
-      (put m (fx* 3 n) tail)
+      (i64-vec-set m (fx* 3 (fxshr nu 18)) (fxand nt 262143))
       (let ((v (i64-vec-ref to i)))
         (if (fx= (i64-vec-ref m v) (graph-infinity))
-          (bfs-edges to (put (put (put m v nd) (fx+ n v) u) (fx+ (fx* 2 n) tail) v)
-            n u nd (fx+ i 1) end (fx+ tail 1))
-          (bfs-edges to m n u nd (fx+ i 1) end tail)))))
+          (let ((n (fxshr nu 18)) (u (fxand nu 262143)) (nd (fxshr nt 18)) (tail (fxand nt 262143)))
+            (bfs-edges (i64-vec-set (i64-vec-set (i64-vec-set m v nd) (fx+ n v) u) (fx+ (fxshl n 1) tail) v)
+              to nu (fx+ nt 1) (fx+ i 1) end))
+          (bfs-edges m to nu nt (fx+ i 1) end)))))
 
   ;; Dequeue order fixes the predecessor tree for a particular CSR input order.
-  (def- bfs-queue ((n i64) (off &i64-vec) (to &i64-vec) (m !i64-vec) (head i64) (tail i64)) -> !i64-vec
+  (def- bfs-queue ((m !i64-vec) (n i64) (off &i64-vec) (to &i64-vec) (head i64) (tail i64)) -> !i64-vec
     (if (fx= head tail) m
-      (let* ((u (i64-vec-ref m (fx+ (fx* 2 n) head))) (nd (fx+ (i64-vec-ref m u) 1))
-             ((m !i64-vec) (bfs-edges to m n u nd (i64-vec-ref off u) (i64-vec-ref off (fx+ u 1)) tail))
+      (let* ((u (i64-vec-ref m (fx+ (fxshl n 1) head))) (nd (fx+ (i64-vec-ref m u) 1))
+             ((m !i64-vec) (bfs-edges m to (fxor (fxshl n 18) u) (fxor (fxshl nd 18) tail)
+                             (i64-vec-ref off u) (i64-vec-ref off (fx+ u 1))))
              (next (i64-vec-ref m (fx* 3 n))))
-        (bfs-queue n off to m (fx+ head 1) next))))
+        (bfs-queue m n off to (fx+ head 1) next))))
 
   ;; Finds minimum hop counts, ignoring edge weights, with a predecessor for each discovered vertex.
   (def (graph-bfs a) ((g Graph) (source a)) -> (res/Result Paths str)
     (let ((n (graph-n g)))
       (if (not (valid-vertex source n)) (res/Err "graph: source vertex out of range")
         (let* ((src (int source)) ((m !i64-vec) (init-dist (i64-vec-make (fx+ (fx* 3 n) 1) -1) 0 n))
-               ((m !i64-vec) (put (put m src 0) (fx* 2 n) src)))
-          (res/Ok (path-result (bfs-queue n (graph-offsets g) (graph-to g) m 0 1) n src))))))
+               ((m !i64-vec) (i64-vec-set (i64-vec-set m src 0) (fxshl n 1) src)))
+          (res/Ok (path-result (bfs-queue m n (graph-offsets g) (graph-to g) 0 1) n src))))))
 
   ;; Shared min-heap ordering: by (distance, vertex) for Dijkstra, or vertex for Kahn.
   (def- heap-less ((pos i64) (a i64) (b i64) (x i64) (y i64)) -> bool
@@ -295,14 +364,14 @@
 
   ;; A moved heap entry also updates its inverse position for decrease-key.
   (def- heap-slot ((m !i64-vec) (hp i64) (pos i64) (i i64) (v i64)) -> !i64-vec
-    (let (((m !i64-vec) (put m (fx+ hp i) v)))
-      (if (fx< pos 0) m (put m (fx+ pos v) i))))
+    (let (((m !i64-vec) (i64-vec-set m (fx+ hp i) v)))
+      (if (fx< pos 0) m (i64-vec-set m (fx+ pos v) i))))
 
   ;; Sifts one entry into an insertion/decrease-key hole of the four-way heap (Kahn).
   (def- heap-up ((m !i64-vec) (hp i64) (pos i64) (i i64) (v i64)) -> !i64-vec
     (if (fx= i 0) (heap-slot m hp pos i v)
-      (let* ((p (fxshr (fx- i 1) 2)) (u (at m (fx+ hp p))))
-        (if (heap-less pos v u (at m v) (at m u))
+      (let* ((p (fxshr (fx- i 1) 2)) (u (i64-vec-ref m (fx+ hp p))))
+        (if (heap-less pos v u (i64-vec-ref m v) (i64-vec-ref m u))
           (heap-up (heap-slot m hp pos i u) hp pos p v)
           (heap-slot m hp pos i v)))))
 
@@ -310,37 +379,38 @@
   (def- heap-down ((m !i64-vec) (hp i64) (pos i64) (i i64) (size i64) (v i64)) -> !i64-vec
     (let ((l (fx+ (fxshl i 2) 1)))
       (if (fx>= l size) (heap-slot m hp pos i v)
-        (let* ((r (fx+ l 1)) (a (at m (fx+ hp l)))
-               (j1 (if (and (fx< r size) (let ((b (at m (fx+ hp r)))) (fx< b a))) r l))
-               (s (fx+ l 2)) (b (at m (fx+ hp j1)))
-               (j2 (if (and (fx< s size) (let ((c (at m (fx+ hp s)))) (fx< c b))) s j1))
-               (t0 (fx+ l 3)) (c (at m (fx+ hp j2)))
-               (j (if (and (fx< t0 size) (let ((d (at m (fx+ hp t0)))) (fx< d c))) t0 j2))
-               (u (at m (fx+ hp j))))
+        (let* ((r (fx+ l 1)) (a (i64-vec-ref m (fx+ hp l)))
+               (j1 (if (and (fx< r size) (let ((b (i64-vec-ref m (fx+ hp r)))) (fx< b a))) r l))
+               (s (fx+ l 2)) (b (i64-vec-ref m (fx+ hp j1)))
+               (j2 (if (and (fx< s size) (let ((c (i64-vec-ref m (fx+ hp s)))) (fx< c b))) s j1))
+               (t0 (fx+ l 3)) (c (i64-vec-ref m (fx+ hp j2)))
+               (j (if (and (fx< t0 size) (let ((d (i64-vec-ref m (fx+ hp t0)))) (fx< d c))) t0 j2))
+               (u (i64-vec-ref m (fx+ hp j))))
           (if (fx< u v)
             (heap-down (heap-slot m hp pos i u) hp pos j size v)
             (heap-slot m hp pos i v))))))
 
   ;; Replaces the minimum with the last entry, leaving its inverse position absent.
   (def- heap-remove ((m !i64-vec) (hp i64) (pos i64) (size i64)) -> !i64-vec
-    (let* ((v (at m hp)) (last (fx- size 1))
-           ((m !i64-vec) (if (fx< pos 0) m (put m (fx+ pos v) -1))))
+    (let* ((v (i64-vec-ref m hp)) (last (fx- size 1))
+           ((m !i64-vec) (if (fx< pos 0) m (i64-vec-set m (fx+ pos v) -1))))
       (if (fx= last 0) m
-        (let ((replacement (at m (fx+ hp last)))) (heap-down m hp pos 0 last replacement)))))
+        (let ((replacement (i64-vec-ref m (fx+ hp last)))) (heap-down m hp pos 0 last replacement)))))
 
-  ;; Specialized Dijkstra four-way sift-up with cached dv and fused (heap, pos) writes.
-  (def- dijk-up ((m !i64-vec) (hp i64) (pos i64) (i i64) (v i64) (dv i64)) -> !i64-vec
-    (if (fx= i 0) (put (put m hp v) (fx+ pos v) 0)
-      (let* ((p (fxshr (fx- i 1) 2)) (u (i64-vec-ref m (fx+ hp p))) (du (i64-vec-ref m u)))
-        (if (or (fx< dv du) (and (fx= dv du) (fx< v u)))
-          (dijk-up (put (put m (fx+ hp i) u) (fx+ pos u) i) hp pos p v dv)
-          (put (put m (fx+ hp i) v) (fx+ pos v) i)))))
+  ;; 5-GP-param zero-spill Dijkstra four-way sift-up with cached dv and fused (heap, pos) writes (hp=2n, pos=3n).
+  (def- dijk-up ((m !i64-vec) (n i64) (i i64) (v i64) (dv i64)) -> !i64-vec
+    (let* ((hp (fxshl n 1)) (pos (fx+ hp n)))
+      (if (fx= i 0) (i64-vec-set (i64-vec-set m hp v) (fx+ pos v) 0)
+        (let* ((p (fxshr (fx- i 1) 2)) (u (i64-vec-ref m (fx+ hp p))) (du (i64-vec-ref m u)))
+          (if (or (fx< dv du) (and (fx= dv du) (fx< v u)))
+            (dijk-up (i64-vec-set (i64-vec-set m (fx+ hp i) u) (fx+ pos u) i) n p v dv)
+            (i64-vec-set (i64-vec-set m (fx+ hp i) v) (fx+ pos v) i))))))
 
-  ;; Specialized Dijkstra four-way sift-down with single-read full-row fast path.
-  (def- dijk-down ((m !i64-vec) (hp i64) (pos i64) (i i64) (size i64) (v i64) (dv i64)) -> !i64-vec
-    (let ((l (fx+ (fxshl i 2) 1)))
+  ;; 6-GP-param zero-spill Dijkstra four-way sift-down with single-read full-row fast path (hp=2n, pos=3n).
+  (def- dijk-down ((m !i64-vec) (n i64) (i i64) (size i64) (v i64) (dv i64)) -> !i64-vec
+    (let* ((hp (fxshl n 1)) (pos (fx+ hp n)) (l (fx+ (fxshl i 2) 1)))
       (cond
-        ((fx>= l size) (put (put m (fx+ hp i) v) (fx+ pos v) i))
+        ((fx>= l size) (i64-vec-set (i64-vec-set m (fx+ hp i) v) (fx+ pos v) i))
         ((fx< (fx+ l 3) size)
          (let* ((hl (fx+ hp l))
                 (u0 (i64-vec-ref m hl)) (d0 (i64-vec-ref m u0))
@@ -354,8 +424,8 @@
                 (bab (or (fx< db da) (and (fx= db da) (fx< ub ua))))
                 (j (if bab jb ja)) (u (if bab ub ua)) (du (if bab db da)))
            (if (or (fx< du dv) (and (fx= du dv) (fx< u v)))
-             (dijk-down (put (put m (fx+ hp i) u) (fx+ pos u) i) hp pos j size v dv)
-             (put (put m (fx+ hp i) v) (fx+ pos v) i))))
+             (dijk-down (i64-vec-set (i64-vec-set m (fx+ hp i) u) (fx+ pos u) i) n j size v dv)
+             (i64-vec-set (i64-vec-set m (fx+ hp i) v) (fx+ pos v) i))))
         (t (let* ((hl (fx+ hp l))
                   (u0 (i64-vec-ref m hl)) (d0 (i64-vec-ref m u0))
                   (u1 (if (fx< (fx+ l 1) size) (i64-vec-ref m (fx+ hl 1)) u0))
@@ -367,31 +437,35 @@
                   (b2 (or (fx< d2 da) (and (fx= d2 da) (fx< u2 ua))))
                   (j (if b2 (fx+ l 2) j1)) (u (if b2 u2 ua)) (du (if b2 d2 da)))
              (if (or (fx< du dv) (and (fx= du dv) (fx< u v)))
-               (dijk-down (put (put m (fx+ hp i) u) (fx+ pos u) i) hp pos j size v dv)
-               (put (put m (fx+ hp i) v) (fx+ pos v) i)))))))
+               (dijk-down (i64-vec-set (i64-vec-set m (fx+ hp i) u) (fx+ pos u) i) n j size v dv)
+               (i64-vec-set (i64-vec-set m (fx+ hp i) v) (fx+ pos v) i)))))))
 
-  ;; Strict improvements insert or decrease-key, keeping to/weights/du in registers.
-  (def- dijkstra-edges ((to &i64-vec) (ws &i64-vec) (m !i64-vec) (n i64) (u i64) (du i64)
-                        (i i64) (end i64) (size i64)) -> !i64-vec
-    (if (fx>= i end) (put m (fx* 4 n) size)
+  ;; 6-GP-param zero-spill Dijkstra edge relaxation (BCE on to/ws, PWF on m; m[4n]=size, m[4n+1]=u).
+  (def- dijkstra-edges ((m !i64-vec) (to &i64-vec) (ws &i64-vec) (du i64) (i i64) (end i64)) -> !i64-vec
+    (if (fx>= i end) m
       (let* ((v (i64-vec-ref to i)) (d (fx+ du (i64-vec-ref ws i))))
-        (if (fx>= d (i64-vec-ref m v)) (dijkstra-edges to ws m n u du (fx+ i 1) end size)
-          (let* ((hp (fx* 2 n)) (pos (fx* 3 n)) (old (i64-vec-ref m (fx+ pos v)))
-                 ((m !i64-vec) (put (put m v d) (fx+ n v) u))
-                 ((m !i64-vec) (dijk-up m hp pos (if (fx< old 0) size old) v d)))
-            (dijkstra-edges to ws m n u du (fx+ i 1) end (if (fx< old 0) (fx+ size 1) size)))))))
+        (if (fx>= d (i64-vec-ref m v)) (dijkstra-edges m to ws du (fx+ i 1) end)
+          (let* ((n (fxshr (fx- (len m) 2) 2)) (n4 (fxshl n 2)) (u (i64-vec-ref m (fx+ n4 1)))
+                 (old (i64-vec-ref m (fx+ (fx* 3 n) v)))
+                 ((m !i64-vec) (i64-vec-set (i64-vec-set m v d) (fx+ n v) u)))
+            (if (fx< old 0)
+              (let* ((size (i64-vec-ref m n4))
+                     ((m !i64-vec) (i64-vec-set (dijk-up m n size v d) n4 (fx+ size 1))))
+                (dijkstra-edges m to ws du (fx+ i 1) end))
+              (dijkstra-edges (dijk-up m n old v d) to ws du (fx+ i 1) end)))))))
 
   ;; A popped shortest-path label is final because all stored weights are nonnegative.
-  (def- dijkstra-loop ((n i64) (off &i64-vec) (to &i64-vec) (ws &i64-vec) (m !i64-vec) (size i64)) -> !i64-vec
+  (def- dijkstra-loop ((m !i64-vec) (n i64) (off &i64-vec) (to &i64-vec) (ws &i64-vec) (size i64)) -> !i64-vec
     (if (fx= size 0) m
-      (let* ((hp (fx* 2 n)) (pos (fx* 3 n)) (u (i64-vec-ref m hp)) (du (i64-vec-ref m u)) (last (fx- size 1))
-             ((m !i64-vec) (put m (fx+ pos u) -1))
+      (let* ((hp (fxshl n 1)) (pos (fx+ hp n)) (n4 (fxshl n 2))
+             (u (i64-vec-ref m hp)) (du (i64-vec-ref m u)) (last (fx- size 1))
+             ((m !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set m (fx+ pos u) -1) n4 last) (fx+ n4 1) u))
              ((m !i64-vec) (if (fx= last 0) m
                              (let* ((rep (i64-vec-ref m (fx+ hp last))) (drep (i64-vec-ref m rep)))
-                               (dijk-down m hp pos 0 last rep drep))))
-             ((m !i64-vec) (dijkstra-edges to ws m n u du (i64-vec-ref off u) (i64-vec-ref off (fx+ u 1)) last))
-             (next-size (i64-vec-ref m (fx* 4 n))))
-        (dijkstra-loop n off to ws m next-size))))
+                               (dijk-down m n 0 last rep drep))))
+             ((m !i64-vec) (dijkstra-edges m to ws du (i64-vec-ref off u) (i64-vec-ref off (fx+ u 1))))
+             (next-size (i64-vec-ref m n4)))
+        (dijkstra-loop m n off to ws next-size))))
 
   ;; Rejects even a negative edge outside the source component, then runs indexed-heap Dijkstra.
   (def (graph-dijkstra a) ((g Graph) (source a)) -> (res/Result Paths str)
@@ -399,9 +473,9 @@
       (cond
         ((not (valid-vertex source n)) (res/Err "graph: source vertex out of range"))
         ((graph-negative-p g) (res/Err "graph: Dijkstra requires nonnegative weights"))
-        (t (let* ((src (int source)) ((m !i64-vec) (init-dist (i64-vec-make (fx+ (fx* 4 n) 1) -1) 0 n))
-                  ((m !i64-vec) (put (put (put m src 0) (fx* 2 n) src) (fx+ (fx* 3 n) src) 0)))
-             (res/Ok (path-result (dijkstra-loop n (graph-offsets g) (graph-to g) (graph-weights g) m 1) n src)))))))
+        (t (let* ((src (int source)) ((m !i64-vec) (init-dist (i64-vec-make (fx+ (fxshl n 2) 2) -1) 0 n))
+                  ((m !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set m src 0) (fxshl n 1) src) (fx+ (fx* 3 n) src) 0)))
+             (res/Ok (path-result (dijkstra-loop m n (graph-offsets g) (graph-to g) (graph-weights g) 1) n src)))))))
 
   ;; Snapshot only the active frontier so each round extends paths by at most one edge.
   (def- bf-snapshot ((m !i64-vec) (base i64) (snapshot i64) (i i64) (end i64)) -> !i64-vec
@@ -458,25 +532,25 @@
         (let ((v (int target)))
           (res/Ok (if (fx= (at dist v) (graph-infinity)) nil (path-walk (paths-parents p) (paths-source p) v nil)))))))
 
-  ;; Counts each arc separately, preserving Kahn's invariant for parallel edges.
-  (def- topo-count ((to &i64-vec) (m !i64-vec) (i i64) (end i64)) -> !i64-vec
+  ;; Counts each arc separately, preserving Kahn's invariant for parallel edges (4-GP BCE + PWF).
+  (def- topo-count ((m !i64-vec) (to &i64-vec) (i i64) (end i64)) -> !i64-vec
     (if (fx>= i end) m
-      (let ((v (at to i)))
-        (topo-count to (put m v (fx+ 1 (at m v))) (fx+ i 1) end))))
+      (let ((v (i64-vec-ref to i)))
+        (topo-count (i64-vec-set m v (fx+ 1 (i64-vec-ref m v))) to (fx+ i 1) end))))
 
   ;; Sorted initial insertions already satisfy the min-heap property.
   (def- topo-seed ((m !i64-vec) (n i64) (i i64) (size i64)) -> !i64-vec
     (cond
-      ((fx>= i n) (put m (fx* 2 n) size))
-      ((fx= 0 (at m i)) (topo-seed (put m (fx+ n size) i) n (fx+ i 1) (fx+ size 1)))
+      ((fx>= i n) (i64-vec-set m (fxshl n 1) size))
+      ((fx= 0 (i64-vec-ref m i)) (topo-seed (i64-vec-set m (fx+ n size) i) n (fx+ i 1) (fx+ size 1)))
       (t (topo-seed m n (fx+ i 1) size))))
 
-  ;; An endpoint enters the ready heap exactly when its last incoming arc is removed.
-  (def- topo-edges ((to &i64-vec) (m !i64-vec) (n i64) (i i64) (end i64) (size i64)) -> !i64-vec
-    (if (fx>= i end) (put m (fx* 2 n) size)
-      (let* ((v (at to i)) (d (fx- (at m v) 1)) ((m !i64-vec) (put m v d)))
-        (if (fx= d 0) (topo-edges to (heap-up m n -1 size v) n (fx+ i 1) end (fx+ size 1))
-          (topo-edges to m n (fx+ i 1) end size)))))
+  ;; An endpoint enters the ready heap exactly when its last incoming arc is removed (6-GP BCE + PWF).
+  (def- topo-edges ((m !i64-vec) (to &i64-vec) (n i64) (i i64) (end i64) (size i64)) -> !i64-vec
+    (if (fx>= i end) (i64-vec-set m (fxshl n 1) size)
+      (let* ((v (i64-vec-ref to i)) (d (fx- (i64-vec-ref m v) 1)) ((m !i64-vec) (i64-vec-set m v d)))
+        (if (fx= d 0) (topo-edges (heap-up m n -1 size v) to n (fx+ i 1) end (fx+ size 1))
+          (topo-edges m to n (fx+ i 1) end size)))))
 
   ;; Records any incoming residual arc for each blocked vertex in the now-empty heap segment.
   (def- topo-parents ((g Graph) (m !i64-vec) (u i64) (i i64)) -> !i64-vec
@@ -511,190 +585,223 @@
                 (v (topo-backtrack m n blocked n))
                 (cycle (topo-cycle m n (at m (fx+ n v)) v (list v))))
            (res/Err (cat "graph: cycle " (format-sexp cycle)))))
-        (t (let* ((u (at m n)) (off (graph-offsets g))
+        (t (let* ((u (i64-vec-ref m n)) (off (graph-offsets g))
                   ((m !i64-vec) (heap-remove m n -1 size))
-                  ((m !i64-vec) (topo-edges (graph-to g) m n (at off u) (at off (fx+ u 1)) (fx- size 1)))
-                  (next-size (at m (fx* 2 n))))
+                  ((m !i64-vec) (topo-edges m (graph-to g) n (i64-vec-ref off u) (i64-vec-ref off (fx+ u 1)) (fx- size 1)))
+                  (next-size (i64-vec-ref m (fxshl n 1))))
              (topo-loop g m next-size (fx+ emitted 1) (cons u rev)))))))
 
   ;; Returns the lexicographically smallest topological order or a closed directed cycle witness.
   (def graph-topo-sort ((g Graph)) -> (res/Result (list i64) str)
     (let* ((n (graph-n g)) (to (graph-to g))
-           ((m !i64-vec) (topo-count to (i64-vec-make (fx+ (fx* 2 n) 1) 0) 0 (len to)))
-           ((m !i64-vec) (topo-seed m n 0 0)) (size (at m (fx* 2 n))))
+           ((m !i64-vec) (topo-count (i64-vec-make (fx+ (fxshl n 1) 1) 0) to 0 (len to)))
+           ((m !i64-vec) (topo-seed m n 0 0)) (size (i64-vec-ref m (fxshl n 1))))
       (topo-loop g m size 0 nil)))
-
-  ;; Discovery/low/ID, active stack, frame vertices/edges, and active positions fit seven 32-bit segments.
-  (def- scc-enter ((g Graph) (m !i32-vec) (v i64) (time i64) (active i64) (depth i64)) -> !i32-vec
-    (let* ((n (graph-n g)) ((m !i32-vec) (put (put m v time) (fx+ n v) time))
-           ((m !i32-vec) (put (put m (fx+ (fx* 3 n) active) v) (fx+ (fx* 6 n) v) active)))
-      (put (put m (fx+ (fx* 4 n) depth) v) (fx+ (fx* 5 n) depth) (at (graph-offsets g) v))))
-
-  ;; Propagates a child lowlink or the discovery number of a live back/cross-edge target.
-  (def- scc-lower ((m !i32-vec) (i i64) (d i64)) -> !i32-vec
-    (if (fx< d (at m i)) (put m i d) m))
 
   ;; Translate private 32-bit sink-first pop numbers into the public 64-bit IDs.
   (def- scc-ids ((m &i32-vec) (dst !i64-vec) (base i64) (i i64) (n i64) (last i64)) -> !i64-vec
     (if (fx>= i n) dst
-      (scc-ids m (put dst i (fx- last (at m (fx+ base i)))) base (fx+ i 1) n last)))
+      (scc-ids m (i64-vec-set dst i (fx- last (i32-vec-ref m (fx+ base i)))) base (fx+ i 1) n last)))
 
-  ;; A resumed frame starts at its saved arc; both DFS depth and Tarjan's stack live on the heap.
-  (def- scc-walk ((g Graph) (m !i32-vec) (root i64) (time i64) (active i64) (depth i64)
-                  (k i64) (groups (list (list i64)))) -> Scc
-    (let ((n (graph-n g)))
+  ;; 6-GP-param zero-alloc Tarjan DFS step with loop-carried PWF on m[0..7n+4); ad = (active << 18) | (depth + 1).
+  ;; Runs until depth < 0 (stores start = -1 at m[7n+3]) or an SCC root closes (stores time, active, depth-1, start).
+  (def- scc-step ((m !i32-vec) (off &i64-vec) (to &i64-vec) (n i64) (time i64) (ad i64)) -> !i32-vec
+    (let ((d1 (fxand ad 262143)) (active (fxshr ad 18)))
+      (if (fx= d1 0)
+        (let ((meta (fx* 7 n)))
+          (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set m meta time) (fx+ meta 1) active) (fx+ meta 2) -1)
+            (fx+ meta 3) -1))
+        (let* ((depth (fx- d1 1)) (n4 (fxshl n 2)) (frame (fx+ n4 depth)) (cursor (fx+ (fx* 5 n) depth))
+               (u (i32-vec-ref m frame)) (i (i32-vec-ref m cursor)))
+          (if (fx= i (i64-vec-ref off (fx+ u 1)))
+            (let* ((du (i32-vec-ref m u)) (low (i32-vec-ref m (fx+ n u)))
+                   ((m !i32-vec)
+                    (if (fx= depth 0) m
+                      (let ((pl (fx+ n (i32-vec-ref m (fx- frame 1)))))
+                        (if (fx< low (i32-vec-ref m pl)) (i32-vec-set m pl low) m)))))
+              (if (fx= du low)
+                (let ((meta (fx* 7 n)) (start (i32-vec-ref m (fx+ (fx* 6 n) u))))
+                  (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set m meta time) (fx+ meta 1) active)
+                                 (fx+ meta 2) (fx- depth 1)) (fx+ meta 3) start))
+                (scc-step m off to n time (fx- ad 1))))
+            (let* ((v (i64-vec-ref to i)) (dv (i32-vec-ref m v)) ((m !i32-vec) (i32-vec-set m cursor (fx+ i 1))))
+              (cond
+                ((fx< dv 0)
+                 (let* ((nd (fx+ depth 1))
+                        ((m !i32-vec) (i32-vec-set (i32-vec-set m v time) (fx+ n v) time))
+                        ((m !i32-vec) (i32-vec-set (i32-vec-set m (fx+ (fx* 3 n) active) v) (fx+ (fx* 6 n) v) active))
+                        ((m !i32-vec) (i32-vec-set (i32-vec-set m (fx+ n4 nd) v) (fx+ (fx* 5 n) nd) (i64-vec-ref off v))))
+                   (scc-step m off to n (fx+ time 1) (fx+ ad 262145))))
+                ((fx< (i32-vec-ref m (fx+ (fxshl n 1) v)) 0)
+                 (let ((lu (fx+ n u)))
+                   (scc-step (if (fx< dv (i32-vec-ref m lu)) (i32-vec-set m lu dv) m) off to n time ad)))
+                (t (scc-step m off to n time ad)))))))))
+
+  ;; Outer Tarjan driver seeding unvisited roots and closing completed components via scc-close.
+  (def- scc-walk ((off &i64-vec) (to &i64-vec) (n i64) (m !i32-vec) (root i64) (time i64) (active i64)
+                  (depth i64) (k i64) (groups (list (list i64)))) -> Scc
+    (if (fx< depth 0)
       (cond
-        ((fx< depth 0)
-         (cond
-           ((fx= root n) (make-scc groups (scc-ids m (i64-vec-make n 0) (fx* 2 n) 0 n (fx- k 1))))
-           ((fx>= (at m root) 0) (scc-walk g m (fx+ root 1) time active -1 k groups))
-           (t (scc-walk g (scc-enter g m root time active 0) (fx+ root 1) (fx+ time 1) (fx+ active 1) 0 k groups))))
-        (t (let* ((frame (fx+ (fx* 4 n) depth)) (cursor (fx+ (fx* 5 n) depth))
-                  (u (at m frame)) (i (at m cursor)) (du (at m u)) (low (at m (fx+ n u))))
-             (if (fx= i (at (graph-offsets g) (fx+ u 1)))
-               (let* ((parent (if (fx= depth 0) -1 (at m (fx- frame 1))))
-                      (start (at m (fx+ (fx* 6 n) u)))
-                      ((m !i32-vec) (if (fx< parent 0) m (scc-lower m (fx+ n parent) low))))
-                 (if (fx= du low)
-                   (scc-close g m root time (fx- depth 1) k groups (fx- active 1) start nil)
-                   (scc-walk g m root time active (fx- depth 1) k groups)))
-               (let* ((v (at (graph-to g) i)) (dv (at m v)) ((m !i32-vec) (put m cursor (fx+ i 1))))
-                 (cond
-                   ((fx< dv 0) (scc-walk g (scc-enter g m v time active (fx+ depth 1))
-                                 root (fx+ time 1) (fx+ active 1) (fx+ depth 1) k groups))
-                   ((fx< (at m (fx+ (fx* 2 n) v)) 0)
-                    (scc-walk g (scc-lower m (fx+ n u) dv) root time active depth k groups))
-                   (t (scc-walk g m root time active depth k groups))))))))))
+        ((fx= root n) (make-scc groups (scc-ids m (i64-vec-make n 0) (fxshl n 1) 0 n (fx- k 1))))
+        ((fx>= (i32-vec-ref m root) 0) (scc-walk off to n m (fx+ root 1) time active -1 k groups))
+        (t (let* (((m !i32-vec) (i32-vec-set (i32-vec-set m root time) (fx+ n root) time))
+                  ((m !i32-vec) (i32-vec-set (i32-vec-set m (fx+ (fx* 3 n) active) root) (fx+ (fx* 6 n) root) active))
+                  ((m !i32-vec) (i32-vec-set (i32-vec-set m (fxshl n 2) root) (fx* 5 n) (i64-vec-ref off root))))
+             (scc-walk off to n m (fx+ root 1) (fx+ time 1) (fx+ active 1) 0 k groups))))
+      (let* (((m !i32-vec) (scc-step m off to n time (fxor (fxshl active 18) (fx+ depth 1))))
+             (meta (fx* 7 n)) (nt (i32-vec-ref m meta)) (na (i32-vec-ref m (fx+ meta 1)))
+             (nd (i32-vec-ref m (fx+ meta 2))) (start (i32-vec-ref m (fx+ meta 3))))
+        (if (fx< start 0)
+          (scc-walk off to n m root nt na -1 k groups)
+          (scc-close off to n m root nt nd k groups (fx- na 1) start nil)))))
 
   ;; A lowlink root owns the active stack suffix starting at its saved position.
-  (def- scc-close ((g Graph) (m !i32-vec) (root i64) (time i64) (depth i64) (k i64)
+  (def- scc-close ((off &i64-vec) (to &i64-vec) (n i64) (m !i32-vec) (root i64) (time i64) (depth i64) (k i64)
                    (groups (list (list i64))) (i i64) (start i64) (acc (list i64))) -> Scc
-    (if (fx< i start) (scc-walk g m root time start depth (fx+ k 1) (cons acc groups))
-      (let* ((n (graph-n g)) (v (at m (fx+ (fx* 3 n) i))))
-        (scc-close g (put m (fx+ (fx* 2 n) v) k) root time depth k groups (fx- i 1) start (cons v acc)))))
+    (if (fx< i start) (scc-walk off to n m root time start depth (fx+ k 1) (cons acc groups))
+      (let ((v (i32-vec-ref m (fx+ (fx* 3 n) i))))
+        (scc-close off to n (i32-vec-set m (fx+ (fxshl n 1) v) k) root time depth k groups (fx- i 1) start (cons v acc)))))
 
   ;; Iterative Tarjan visits every incidence once and emits topologically ordered components.
   (def graph-tarjan-scc ((g Graph)) -> (res/Result Scc str)
-    (res/Ok (scc-walk g (i32-vec-make (fx* 7 (graph-n g)) -1) 0 0 0 -1 0 nil)))
+    (let ((n (graph-n g)))
+      (res/Ok (scc-walk (graph-offsets g) (graph-to g) n (i32-vec-make (fx+ (fx* 7 n) 4) -1) 0 0 0 -1 0 nil))))
 
   ;; Enumerate one orientation of every undirected non-loop edge in CSR order into compact 32-bit scratch,
-  ;; then sort in place and record the winning buffer base in m[2*arcs] and count in m[2*arcs+1].
-  (def- mst-index ((n i64) (off &i64-vec) (to &i64-vec) (ws &i64-vec) (arcs i64) (m !i32-vec)
-                   (u i64) (i i64) (count i64) (lo i64) (hi i64)) -> i32-vec
+  ;; hoisting each row's end bound once per vertex and sorting in place.
+  (def- mst-index ((m !i32-vec) (n i64) (off &i64-vec) (to &i64-vec) (ws &i64-vec) (arcs i64)
+                   (u i64) (i i64) (end i64) (count i64) (lo i64) (hi i64)) -> i32-vec
     (cond
-      ((fx= u n)
+      ((fx< i end)
+       (if (fx< u (i64-vec-ref to i))
+         (let ((w (i64-vec-ref ws i)))
+           (mst-index (i32-vec-set (i32-vec-set m count i) (fx+ arcs i) u) n off to ws arcs u (fx+ i 1) end (fx+ count 1)
+             (if (fx< w lo) w lo) (if (fx> w hi) w hi)))
+         (mst-index m n off to ws arcs u (fx+ i 1) end count lo hi)))
+      ((fx>= (fx+ u 1) n)
        (let* ((alt (fxshr arcs 1))
-              ((m !i32-vec) (if (fx< count 4096) (mst-sort ws m 0 alt 1 0 count) (mst-radix ws m 0 alt count lo (fx- hi lo) 0))))
-         (put m (fx+ (fx* 2 arcs) 1) count)))
-      ((fx= i (i64-vec-ref off (fx+ u 1))) (mst-index n off to ws arcs m (fx+ u 1) i count lo hi))
-      ((fx< u (i64-vec-ref to i))
-       (let ((w (i64-vec-ref ws i)))
-         (mst-index n off to ws arcs (put (put m count i) (fx+ arcs i) u) u (fx+ i 1) (fx+ count 1)
-           (if (fx< w lo) w lo) (if (fx> w hi) w hi))))
-      (t (mst-index n off to ws arcs m u (fx+ i 1) count lo hi))))
+              ((m !i32-vec) (if (fx< count 4096) (mst-sort m ws 0 alt 1 0 count) (mst-radix m ws 0 alt count lo (fx- hi lo) 0))))
+         (i32-vec-set m (fx+ (fxshl arcs 1) 1) count)))
+      (t (let ((u1 (fx+ u 1)))
+           (mst-index m n off to ws arcs u1 i (i64-vec-ref off (fx+ u1 1)) count lo hi)))))
 
   ;; Stable merge compares weights only; equal weights retain input CSR order.
-  (def- mst-merge ((w &i64-vec) (m !i32-vec) (src i64) (dst i64)
+  (def- mst-merge ((m !i32-vec) (w &i64-vec) (src i64) (dst i64)
                    (l i64) (mid i64) (r i64) (end i64) (out i64)) -> !i32-vec
     (cond
       ((and (fx= l mid) (fx= r end)) m)
       ((or (fx= r end) (and (fx< l mid) (fx<= (i64-vec-ref w (i32-vec-ref m (fx+ src l)))
                                              (i64-vec-ref w (i32-vec-ref m (fx+ src r))))))
-       (mst-merge w (put m (fx+ dst out) (i32-vec-ref m (fx+ src l))) src dst (fx+ l 1) mid r end (fx+ out 1)))
-      (t (mst-merge w (put m (fx+ dst out) (i32-vec-ref m (fx+ src r))) src dst l mid (fx+ r 1) end (fx+ out 1)))))
+       (mst-merge (i32-vec-set m (fx+ dst out) (i32-vec-ref m (fx+ src l))) w src dst (fx+ l 1) mid r end (fx+ out 1)))
+      (t (mst-merge (i32-vec-set m (fx+ dst out) (i32-vec-ref m (fx+ src r))) w src dst l mid (fx+ r 1) end (fx+ out 1)))))
 
   ;; Bounded run ends avoid reading the empty right run of a truncated merge.
   (def- small-min ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
 
   ;; Alternating packed buffers give bottom-up mergesort O(E log E) time with no call stack.
-  (def- mst-sort ((w &i64-vec) (m !i32-vec) (src i64) (dst i64) (width i64) (i i64) (n i64)) -> !i32-vec
+  (def- mst-sort ((m !i32-vec) (w &i64-vec) (src i64) (dst i64) (width i64) (i i64) (n i64)) -> !i32-vec
     (cond
-      ((fx>= width n) (put m (fx* 2 (len w)) src))
-      ((fx= i n) (mst-sort w m dst src (fx* 2 width) 0 n))
+      ((fx>= width n) (i32-vec-set m (fxshl (len w) 1) src))
+      ((fx= i n) (mst-sort m w dst src (fxshl width 1) 0 n))
       (t (let* ((mid (small-min (fx+ i width) n)) (end (small-min (fx+ mid width) n)))
-           (mst-sort w (mst-merge w m src dst i mid mid end i) src dst width end n)))))
+           (mst-sort (mst-merge m w src dst i mid mid end i) w src dst width end n)))))
 
   ;; Count one 11-bit radix digit of every candidate edge in 32-bit scratch.
-  (def- mst-count ((w &i64-vec) (m !i32-vec) (i i64) (end i64) (bins i64) (min-w i64) (shift i64)) -> !i32-vec
+  (def- mst-count ((m !i32-vec) (w &i64-vec) (i i64) (end i64) (bins i64) (min-w i64) (shift i64)) -> !i32-vec
     (if (fx>= i end) m
       (let* ((j (fx+ bins (fxand (fxshr (fx- (i64-vec-ref w (i32-vec-ref m i)) min-w) shift) 2047)))
              (c (i32-vec-ref m j)))
-        (mst-count w (put m j (fx+ c 1)) (fx+ i 1) end bins min-w shift))))
+        (mst-count (i32-vec-set m j (fx+ c 1)) w (fx+ i 1) end bins min-w shift))))
 
   ;; Replace each count with its output position, relative to the destination buffer.
   (def- mst-starts ((m !i32-vec) (i i64) (end i64) (sum i64)) -> !i32-vec
     (if (fx>= i end) m
-      (let ((next (fx+ sum (i32-vec-ref m i)))) (mst-starts (put m i sum) (fx+ i 1) end next))))
+      (let ((next (fx+ sum (i32-vec-ref m i)))) (mst-starts (i32-vec-set m i sum) (fx+ i 1) end next))))
 
   ;; Advance the bucket cursor only after saving the previous position.
-  (def- mst-scatter ((w &i64-vec) (m !i32-vec) (i i64) (end i64) (bins i64) (min-w i64) (shift i64)) -> !i32-vec
+  (def- mst-scatter ((m !i32-vec) (w &i64-vec) (i i64) (end i64) (bins i64) (min-w i64) (shift i64)) -> !i32-vec
     (if (fx>= i end) m
       (let* ((edge (i32-vec-ref m i))
              (j (fx+ bins (fxand (fxshr (fx- (i64-vec-ref w edge) min-w) shift) 2047)))
              (pos (i32-vec-ref m j)))
-        (mst-scatter w (put (put m pos edge) j (fx+ pos 1)) (fx+ i 1) end bins min-w shift))))
+        (mst-scatter (i32-vec-set (i32-vec-set m pos edge) j (fx+ pos 1)) w (fx+ i 1) end bins min-w shift))))
 
   ;; Clear the used bucket cursors between passes; the next count starts at zero.
   (def- mst-clear ((m !i32-vec) (i i64) (end i64)) -> !i32-vec
-    (if (fx>= i end) m (mst-clear (put m i 0) (fx+ i 1) end)))
+    (if (fx>= i end) m (mst-clear (i32-vec-set m i 0) (fx+ i 1) end)))
 
   ;; Swap source/destination only after a complete, order-preserving pass.
-  (def- mst-radix ((w &i64-vec) (m !i32-vec) (src i64) (dst i64) (n i64)
+  (def- mst-radix ((m !i32-vec) (w &i64-vec) (src i64) (dst i64) (n i64)
                    (min-w i64) (span i64) (shift i64)) -> !i32-vec
-    (let* ((slot (fx* 2 (len w))) (bins (fx+ slot 2)))
-      (if (fx= (fxshr span shift) 0) (put m slot src)
+    (let* ((slot (fxshl (len w) 1)) (bins (fx+ slot 2)))
+      (if (fx= (fxshr span shift) 0) (i32-vec-set m slot src)
         (let* ((k (fxshr span shift)) (end (fx+ bins (if (fx< k 2047) (fx+ k 1) 2048)))
-               ((m !i32-vec) (mst-count w m src (fx+ src n) bins min-w shift))
+               ((m !i32-vec) (mst-count m w src (fx+ src n) bins min-w shift))
                ((m !i32-vec) (mst-starts m bins end dst))
-               ((m !i32-vec) (mst-scatter w m src (fx+ src n) bins min-w shift)))
-          (if (fx= (fxshr k 11) 0) (put m slot dst)
-            (mst-radix w (mst-clear m bins end) dst src n min-w span (fx+ shift 11)))))))
+               ((m !i32-vec) (mst-scatter m w src (fx+ src n) bins min-w shift)))
+          (if (fx= (fxshr k 11) 0) (i32-vec-set m slot dst)
+            (mst-radix (mst-clear m bins end) w dst src n min-w span (fx+ shift 11)))))))
 
   ;; Rewrite every traversed parent to the representative after finding it.
   (def- dsu-compress ((p !i32-vec) (v i64) (root i64)) -> !i32-vec
     (let ((u (i32-vec-ref p v)))
-      (if (or (fx= v root) (fx= u root)) p (dsu-compress (put p v root) u root))))
+      (if (or (fx= v root) (fx= u root)) p (dsu-compress (i32-vec-set p v root) u root))))
 
   ;; Negative parent entries encode minus one minus rank; the extra lane returns the representative.
   (def- dsu-find ((p !i32-vec) (v i64) (from i64) (slot i64)) -> !i32-vec
     (let ((u (i32-vec-ref p v)))
       (if (fx< u 0)
-        (let (((p !i32-vec) (dsu-compress p from v))) (put p slot v))
+        (let (((p !i32-vec) (dsu-compress p from v))) (i32-vec-set p slot v))
         (dsu-find p u from slot))))
 
   ;; Rank only increases when two roots of equal rank are joined.
   (def- dsu-link ((p !i32-vec) (a i64) (b i64)) -> !i32-vec
     (let ((ra (i32-vec-ref p a)) (rb (i32-vec-ref p b)))
       (cond
-        ((fx< ra rb) (put p b a))
-        ((fx> ra rb) (put p a b))
-        (t (put (put p b a) a (fx- ra 1))))))
+        ((fx< ra rb) (i32-vec-set p b a))
+        ((fx> ra rb) (i32-vec-set p a b))
+        (t (i32-vec-set (i32-vec-set p b a) a (fx- ra 1))))))
 
-  ;; The next lightest cross-component edge is safe by the cut property; depth-0/1 DSU lookups avoid writes.
+  ;; 6-GP-param zero-alloc leaf scanning sorted edges m[i..end) for the next cross-component edge (BCE + PWF on p).
+  ;; Stores (a, b, idx) at p[n..n+2] where idx == end signals exhaustion.
+  (def- mst-next-edge ((p !i32-vec) (m &i32-vec) (to &i64-vec) (arcs i64) (i i64) (end i64)) -> !i32-vec
+    (let ((slot (fx- (len p) 3)))
+      (if (fx>= i end)
+        (i32-vec-set p (fx+ slot 2) end)
+        (let* ((e (i32-vec-ref m i)) (u (i32-vec-ref m (fx+ arcs e))) (v (i64-vec-ref to e))
+               (pu (i32-vec-ref p u)) (pu2 (if (fx< pu 0) -1 (i32-vec-ref p pu)))
+               ((p !i32-vec) (if (fx< pu2 0) p (dsu-find p pu2 u slot)))
+               (a (cond ((fx< pu 0) u) ((fx< pu2 0) pu) (t (i32-vec-ref p slot))))
+               (pv (i32-vec-ref p v)) (pv2 (if (fx< pv 0) -1 (i32-vec-ref p pv)))
+               ((p !i32-vec) (if (fx< pv2 0) p (dsu-find p pv2 v slot)))
+               (b (cond ((fx< pv 0) v) ((fx< pv2 0) pv) (t (i32-vec-ref p slot)))))
+          (if (fx= a b)
+            (mst-next-edge p m to arcs (fx+ i 1) end)
+            (i32-vec-set (i32-vec-set (i32-vec-set p slot a) (fx+ slot 1) b) (fx+ slot 2) i))))))
+
+  ;; The next lightest cross-component edge is safe by the cut property; skips intra-component edges in zero-alloc leaf.
   (def- mst-select ((to &i64-vec) (ws &i64-vec) (arcs i64) (slot i64) (m &i32-vec) (p !i32-vec)
                     (i i64) (end i64) (count i64) (weight i64) (rev (list (tuple i64 i64 i64)))) -> Mst
-    (if (or (fx= i end) (fx<= count 1)) (make-mst weight (reverse rev) count)
-      (let* ((e (i32-vec-ref m i)) (u (i32-vec-ref m (fx+ arcs e))) (v (i64-vec-ref to e))
-             (pu (i32-vec-ref p u)) (pu2 (if (fx< pu 0) -1 (i32-vec-ref p pu)))
-             ((p !i32-vec) (if (fx< pu2 0) p (dsu-find p pu2 u slot)))
-             (a (cond ((fx< pu 0) u) ((fx< pu2 0) pu) (t (i32-vec-ref p slot))))
-             (pv (i32-vec-ref p v)) (pv2 (if (fx< pv 0) -1 (i32-vec-ref p pv)))
-             ((p !i32-vec) (if (fx< pv2 0) p (dsu-find p pv2 v slot)))
-             (b (cond ((fx< pv 0) v) ((fx< pv2 0) pv) (t (i32-vec-ref p slot)))))
-        (if (fx= a b) (mst-select to ws arcs slot m p (fx+ i 1) end count weight rev)
-          (let ((w (i64-vec-ref ws e)))
-            (mst-select to ws arcs slot m (dsu-link p a b) (fx+ i 1) end (fx- count 1) (fx+ weight w)
+    (if (or (fx>= i end) (fx<= count 1)) (make-mst weight (reverse rev) count)
+      (let* (((p !i32-vec) (mst-next-edge p m to arcs i end))
+             (idx (i32-vec-ref p (fx+ slot 2))))
+        (if (fx>= idx end) (make-mst weight (reverse rev) count)
+          (let* ((a (i32-vec-ref p slot)) (b (i32-vec-ref p (fx+ slot 1)))
+                 (e (i32-vec-ref m idx)) (u (i32-vec-ref m (fx+ arcs e))) (v (i64-vec-ref to e))
+                 (w (i64-vec-ref ws e)))
+            (mst-select to ws arcs slot m (dsu-link p a b) (fx+ idx 1) end (fx- count 1) (fx+ weight w)
               (cons (vec u v w) rev)))))))
 
   ;; Rejects directed input rather than silently projecting it to an undirected graph.
   (def graph-kruskal-mst ((g Graph)) -> (res/Result Mst str)
     (if (not (graph-undirected-p g)) (res/Err "graph: Kruskal requires an undirected graph")
-      (let* ((to (graph-to g)) (ws (graph-weights g)) (arcs (len to)) (n (graph-n g))
-             (m (mst-index n (graph-offsets g) to ws arcs
-                  (i32-vec-make (fx+ (fx* 2 arcs) (if (fx>= arcs 8192) 2050 2)) 0)
-                  0 0 0 (weight-limit) (fx- 0 (weight-limit))))
-             (base (i32-vec-ref m (fx* 2 arcs))) (count (i32-vec-ref m (fx+ (fx* 2 arcs) 1))))
-        (res/Ok (mst-select to ws arcs n m (i32-vec-make (fx+ n 1) -1) base (fx+ base count) n 0 nil)))))
+      (let* ((to (graph-to g)) (ws (graph-weights g)) (arcs (len to)) (n (graph-n g)))
+        (if (fx= n 0) (res/Ok (make-mst 0 nil 0))
+          (let* ((off (graph-offsets g))
+                 (m (mst-index (i32-vec-make (fx+ (fxshl arcs 1) (if (fx>= arcs 8192) 2050 2)) 0)
+                      n off to ws arcs 0 0 (i64-vec-ref off 1) 0 (weight-limit) (fx- 0 (weight-limit))))
+                 (base (i32-vec-ref m (fxshl arcs 1))) (count (i32-vec-ref m (fx+ (fxshl arcs 1) 1))))
+            (res/Ok (mst-select to ws arcs n m (i32-vec-make (fx+ n 3) -1) base (fx+ base count) n 0 nil)))))))
 
   ;; Offsets for Hopcroft-Karp's left/right mates, layers, cursors, queue and DFS arcs.
   (struct Hk (graph Graph) (right i64) (layer i64) (cursor i64) (queue i64) (path i64) (meta i64))
@@ -795,113 +902,141 @@
 
   ;; Compact CSR network for 32-bit capacities: off[0..n], rev[0..2m) and rev-of-edge[0..m) are immutable;
   ;; one affine !i32-vec `st` holds vertex state [0..5n] and interleaved (to, cap) starting at base = 5n + 1.
-  (struct Res32 (n i64) (base i64) (off i32-vec) (rev i32-vec) (rev-edge i32-vec))
+  (struct Res32 (n i64) (base i64) (src i64) (sink i64) (off i32-vec) (rev i32-vec) (rev-edge i32-vec))
+
+  ;; Static parameters for 32-bit Dinic edge scattering, keeping scatter-flow32-list compact.
+  (struct Flow32Init (n i64) (base i64) (src i64) (sink i64) (off i32-vec))
 
   ;; Copies the n+1 CSR offsets from 64-bit scan buffer into a compact 32-bit vector.
-  (def- off-to-i32 ((src &i64-vec) (dst !i32-vec) (i i64) (end i64)) -> !i32-vec
-    (if (fx>= i end) dst (off-to-i32 src (put dst i (i64-vec-ref src i)) (fx+ i 1) end)))
+  (def- off-to-i32 ((dst !i32-vec) (src &i64-vec) (i i64) (end i64)) -> !i32-vec
+    (if (fx>= i end) dst (off-to-i32 (i32-vec-set dst i (i64-vec-ref src i)) src (fx+ i 1) end)))
 
-  ;; Reads a validated edge's (u, v, cap) for 32-bit Dinic.
+  ;; Reads a validated edge's (u, v, cap) for 32-bit Dinic without rt_b_int on fixnum elements.
   (def- (read-row-cap32 a) ((raw a)) -> (values i64 i64 i64)
     (let ((row (let ((k__ 1)) (vec-ref (vec "edge" raw) k__))))
       (if (vecp row)
-        (values (int (at row 0)) (int (at row 1)) (int (at row 2)))
-        (let ((tail (cdr row))) (values (int (car row)) (int (car tail)) (int (car (cdr tail))))))))
+        (let ((u0 (at row 0)) (v0 (at row 1)) (w0 (at row 2)))
+          (values (if (fixnump u0) (fix->i64 u0) (int u0))
+                  (if (fixnump v0) (fix->i64 v0) (int v0))
+                  (if (fixnump w0) (fix->i64 w0) (int w0))))
+        (let* ((tail (cdr row)) (u0 (car row)) (v0 (car tail)) (w0 (car (cdr tail))))
+          (values (if (fixnump u0) (fix->i64 u0) (int u0))
+                  (if (fixnump v0) (fix->i64 v0) (int v0))
+                  (if (fixnump w0) (fix->i64 w0) (int w0)))))))
 
-  ;; Scatters forward/reverse arcs into contiguous CSR order from a validated list into st[base..].
-  (def- (scatter-flow32-list a) ((input a) (e i64) (cur !i32-vec) (st !i32-vec) (rev !i32-vec) (re !i32-vec)
-                                 (n i64) (base i64) (off i32-vec) (src i64) (sink i64)) -> (res/Result Flow str)
+  ;; Scatters forward/reverse arcs into contiguous CSR order from a validated list into st[base..], zero-call fast path.
+  ;; Tail-calls scatter-flow32-list-slow on cold rows so the hot loop stays call-free for loop-carried PWF.
+  (def- (scatter-flow32-list a) ((input a) (e i64) (base i64) (init Flow32Init)
+                                 (cur !i32-vec) (st !i32-vec) (rev !i32-vec) (re !i32-vec)) -> (res/Result Flow str)
     (let ((xs (let ((k__ 1)) (vec-ref (vec "edges" input) k__))))
       (if (null xs)
-        (flow32-phase (make-res32 n base off rev re) st src sink 0 0)
-        (bind ((u i64) (v i64) (w i64)) (read-row-cap32 (car xs))
-          (let* ((p (i32-vec-ref cur u)) ((cur !i32-vec) (put cur u (fx+ p 1)))
-                 (q (i32-vec-ref cur v)) ((cur !i32-vec) (put cur v (fx+ q 1)))
-                 (p2 (fx+ base (fxshl p 1))) (q2 (fx+ base (fxshl q 1)))
-                 ((st !i32-vec) (put (put (put (put st p2 v) (fx+ p2 1) w) q2 u) (fx+ q2 1) 0))
-                 ((rev !i32-vec) (put (put rev p q) q p)))
-            (scatter-flow32-list (cdr xs) (fx+ e 1) cur st rev (put re e q) n base off src sink))))))
+        (flow32-phase st (make-res32 (flow32init-n init) base (flow32init-src init) (flow32init-sink init)
+                           (flow32init-off init) rev re) 0 0)
+        (let ((row (car xs)))
+          (if (vecp row)
+            (let ((u0 (at row 0)) (v0 (at row 1)) (w0 (at row 2)))
+              (if (and (fixnump u0) (fixnump v0) (fixnump w0))
+                (let* (((u i64) (fix->i64 u0)) ((v i64) (fix->i64 v0)) ((w i64) (fix->i64 w0))
+                       (p (i32-vec-ref cur u)) ((cur !i32-vec) (i32-vec-set cur u (fx+ p 1)))
+                       (q (i32-vec-ref cur v)) ((cur !i32-vec) (i32-vec-set cur v (fx+ q 1)))
+                       (p2 (fx+ base (fxshl p 1))) (q2 (fx+ base (fxshl q 1)))
+                       ((st !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set st p2 v) (fx+ p2 1) w) q2 u) (fx+ q2 1) 0))
+                       ((rev !i32-vec) (i32-vec-set (i32-vec-set rev p q) q p)))
+                  (scatter-flow32-list (cdr xs) (fx+ e 1) base init cur st rev (i32-vec-set re e q)))
+                (scatter-flow32-list-slow xs e base init cur st rev re)))
+            (scatter-flow32-list-slow xs e base init cur st rev re))))))
+
+  ;; Cold fallback for list-encoded or non-fixnum rows during scatter-flow32-list.
+  (def- (scatter-flow32-list-slow a) ((input a) (e i64) (base i64) (init Flow32Init)
+                                      (cur !i32-vec) (st !i32-vec) (rev !i32-vec) (re !i32-vec)) -> (res/Result Flow str)
+    (let ((xs (let ((k__ 1)) (vec-ref (vec "edges" input) k__))))
+      (bind ((u i64) (v i64) (w i64)) (read-row-cap32 (car xs))
+        (let* ((p (i32-vec-ref cur u)) ((cur !i32-vec) (i32-vec-set cur u (fx+ p 1)))
+               (q (i32-vec-ref cur v)) ((cur !i32-vec) (i32-vec-set cur v (fx+ q 1)))
+               (p2 (fx+ base (fxshl p 1))) (q2 (fx+ base (fxshl q 1)))
+               ((st !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set st p2 v) (fx+ p2 1) w) q2 u) (fx+ q2 1) 0))
+               ((rev !i32-vec) (i32-vec-set (i32-vec-set rev p q) q p)))
+          (scatter-flow32-list (cdr xs) (fx+ e 1) base init cur st rev (i32-vec-set re e q))))))
 
   ;; Scatters forward/reverse arcs into contiguous CSR order from a validated vector into st[base..].
-  (def- (scatter-flow32-vec a) ((xs (&vec a)) (e i64) (end i64) (cur !i32-vec) (st !i32-vec) (rev !i32-vec) (re !i32-vec)
-                                (n i64) (base i64) (off i32-vec) (src i64) (sink i64)) -> (res/Result Flow str)
+  (def- (scatter-flow32-vec a) ((xs (&vec a)) (e i64) (end i64) (base i64) (init Flow32Init)
+                                (cur !i32-vec) (st !i32-vec) (rev !i32-vec) (re !i32-vec)) -> (res/Result Flow str)
     (if (fx= e end)
-      (flow32-phase (make-res32 n base off rev re) st src sink 0 0)
+      (flow32-phase st (make-res32 (flow32init-n init) base (flow32init-src init) (flow32init-sink init)
+                         (flow32init-off init) rev re) 0 0)
       (bind ((u i64) (v i64) (w i64)) (read-row-cap32 (at xs e))
-        (let* ((p (i32-vec-ref cur u)) ((cur !i32-vec) (put cur u (fx+ p 1)))
-               (q (i32-vec-ref cur v)) ((cur !i32-vec) (put cur v (fx+ q 1)))
+        (let* ((p (i32-vec-ref cur u)) ((cur !i32-vec) (i32-vec-set cur u (fx+ p 1)))
+               (q (i32-vec-ref cur v)) ((cur !i32-vec) (i32-vec-set cur v (fx+ q 1)))
                (p2 (fx+ base (fxshl p 1))) (q2 (fx+ base (fxshl q 1)))
-               ((st !i32-vec) (put (put (put (put st p2 v) (fx+ p2 1) w) q2 u) (fx+ q2 1) 0))
-               ((rev !i32-vec) (put (put rev p q) q p)))
-          (scatter-flow32-vec xs (fx+ e 1) end cur st rev (put re e q) n base off src sink)))))
+               ((st !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set st p2 v) (fx+ p2 1) w) q2 u) (fx+ q2 1) 0))
+               ((rev !i32-vec) (i32-vec-set (i32-vec-set rev p q) q p)))
+          (scatter-flow32-vec xs (fx+ e 1) end base init cur st rev (i32-vec-set re e q))))))
 
-  ;; Resets levels to -1 and copies CSR row starts into vertex cursors for the next Dinic phase.
-  (def- flow32-reset ((off &i32-vec) (st !i32-vec) (u i64) (n i64)) -> !i32-vec
+  ;; Resets levels to -1 and copies CSR row starts into vertex cursors for the next Dinic phase (4-GP BCE + PWF).
+  (def- flow32-reset ((st !i32-vec) (off &i32-vec) (u i64) (n i64)) -> !i32-vec
     (if (fx>= u n) st
-      (flow32-reset off (put (put st u -1) (fx+ (fx* 2 n) u) (i32-vec-ref off u)) (fx+ u 1) n)))
+      (flow32-reset (i32-vec-set (i32-vec-set st u -1) (fx+ (fxshl n 1) u) (i32-vec-ref off u)) off (fx+ u 1) n)))
 
-  ;; Sequential interleaved-(to, cap) BFS scan: checks cap > 0 before touching random level[v].
+  ;; Sequential interleaved-(to, cap) BFS scan: checks cap > 0 before touching random level[v] (6-GP BCE + PWF).
   (def- flow32-bfs-edges ((st !i32-vec) (n i64) (i2 i64) (end2 i64) (lvl i64) (tail i64)) -> !i32-vec
     (cond
-      ((fx>= i2 end2) (put st (fx* 5 n) tail))
+      ((fx>= i2 end2) (i32-vec-set st (fx* 5 n) tail))
       ((fx> (i32-vec-ref st (fx+ i2 1)) 0)
        (let ((v (i32-vec-ref st i2)))
          (if (fx< (i32-vec-ref st v) 0)
-           (flow32-bfs-edges (put (put st v lvl) (fx+ n tail) v) n (fx+ i2 2) end2 lvl (fx+ tail 1))
+           (flow32-bfs-edges (i32-vec-set (i32-vec-set st v lvl) (fx+ n tail) v) n (fx+ i2 2) end2 lvl (fx+ tail 1))
            (flow32-bfs-edges st n (fx+ i2 2) end2 lvl tail))))
       (t (flow32-bfs-edges st n (fx+ i2 2) end2 lvl tail))))
 
-  ;; Builds the level graph, stopping as soon as all vertices strictly closer than sink are expanded.
-  ;; When sink stays unreachable, visits the full source-reachable component for the exact min-cut certificate.
-  (def- flow32-bfs ((off &i32-vec) (st !i32-vec) (n i64) (base i64) (sink i64) (head i64) (tail i64)) -> !i32-vec
-    (if (fx= head tail) st
-      (let* ((u (i32-vec-ref st (fx+ n head))) (du (i32-vec-ref st u)) (ds (i32-vec-ref st sink)))
-        (if (and (fx>= ds 0) (fx>= du ds)) st
-          (let* ((s2 (fx+ base (fxshl (i32-vec-ref off u) 1))) (e2 (fx+ base (fxshl (i32-vec-ref off (fx+ u 1)) 1)))
-                 ((st !i32-vec) (flow32-bfs-edges st n s2 e2 (fx+ du 1) tail))
-                 (ntail (i32-vec-ref st (fx* 5 n))))
-            (flow32-bfs off st n base sink (fx+ head 1) ntail))))))
+  ;; Builds the level graph, stopping as soon as all vertices strictly closer than sink are expanded (6 GP, ht=(head<<18)|tail).
+  (def- flow32-bfs ((st !i32-vec) (off &i32-vec) (n i64) (base i64) (sink i64) (ht i64)) -> !i32-vec
+    (let ((head (fxshr ht 18)) (tail (fxand ht 262143)))
+      (if (fx= head tail) st
+        (let* ((u (i32-vec-ref st (fx+ n head))) (du (i32-vec-ref st u)) (ds (i32-vec-ref st sink)))
+          (if (and (fx>= ds 0) (fx>= du ds)) st
+            (let* ((s2 (fx+ base (fxshl (i32-vec-ref off u) 1))) (e2 (fx+ base (fxshl (i32-vec-ref off (fx+ u 1)) 1)))
+                   ((st !i32-vec) (flow32-bfs-edges st n s2 e2 (fx+ du 1) tail))
+                   (ntail (i32-vec-ref st (fx* 5 n))))
+              (flow32-bfs st off n base sink (fxor (fxshl (fx+ head 1) 18) ntail))))))))
 
-  ;; Pushes bottleneck f along path arcs d..0, updating forward and reverse residual capacities in place.
-  (def- flow32-push ((rev &i32-vec) (st !i32-vec) (base i64) (pbase i64) (d i64) (f i64)) -> !i32-vec
+  ;; Pushes bottleneck f along path arcs d..0, updating forward and reverse residual capacities in place (6-GP PWF).
+  (def- flow32-push ((st !i32-vec) (rev &i32-vec) (base i64) (pbase i64) (d i64) (f i64)) -> !i32-vec
     (if (fx< d 0) st
       (let* ((p (i32-vec-ref st (fx+ pbase d))) (q (i32-vec-ref rev p))
              (pc (fx+ (fx+ base (fxshl p 1)) 1)) (qc (fx+ (fx+ base (fxshl q 1)) 1))
              (nf (fx- (i32-vec-ref st pc) f)) (nr (fx+ (i32-vec-ref st qc) f)))
-        (flow32-push rev (put (put st pc nf) qc nr) base pbase (fx- d 1) f))))
+        (flow32-push (i32-vec-set (i32-vec-set st pc nf) qc nr) rev base pbase (fx- d 1) f))))
 
-  ;; Scans one vertex's CSR row sequentially in 32-bit interleaved-(to, cap) storage with zero struct reloads.
-  (def- flow32-arcs ((net Res32) (st !i32-vec) (src i64) (sink i64) (d i64) (bottle i64)
-                     (sum-lo i64) (sum-hi i64) (ci i64) (i2 i64) (end2 i64) (lvl i64)) -> (res/Result Flow str)
-    (if (fx>= i2 end2)
-      (if (fx= d 0) (flow32-phase net st src sink sum-lo sum-hi)
-        (let ((n (res32-n net)) (base (res32-base net)))
-          (flow32-walk net (put (put st ci (fxshr (fx- i2 base) 1)) (fx- ci (fx* 2 n)) -1) src sink (fx- d 1) sum-lo sum-hi)))
-      (let ((cap (i32-vec-ref st (fx+ i2 1))))
-        (if (fx> cap 0)
-          (let ((v (i32-vec-ref st i2)))
-            (if (fx= (i32-vec-ref st v) lvl)
-              (let* ((n (res32-n net)) (base (res32-base net))
-                     (p (fxshr (fx- i2 base) 1)) (nb (if (fx< cap bottle) cap bottle)) (next (fx+ d 1))
-                     ((st !i32-vec) (put (put (put (put st ci p) (fx+ (fx* 3 n) d) p) (fx+ n next) v)
-                                         (fx+ (fx* 4 n) next) nb)))
-                (flow32-walk net st src sink next sum-lo sum-hi))
-              (flow32-arcs net st src sink d bottle sum-lo sum-hi ci (fx+ i2 2) end2 lvl)))
-          (flow32-arcs net st src sink d bottle sum-lo sum-hi ci (fx+ i2 2) end2 lvl)))))
+  ;; 4-GP-param pure read-only leaf scanning interleaved (to, cap) entries in st[i2..end2) for the first admissible arc.
+  ;; Returns the matching i2 index, or -1 if exhausted (zero spills, zero writability checks, full BCE).
+  (def- flow32-scan-arc ((st &i32-vec) (i2 i64) (end2 i64) (lvl i64)) -> i64
+    (cond
+      ((fx>= i2 end2) -1)
+      ((and (fx> (i32-vec-ref st (fx+ i2 1)) 0)
+            (fx= (i32-vec-ref st (i32-vec-ref st i2)) lvl))
+       i2)
+      (t (flow32-scan-arc st (fx+ i2 2) end2 lvl))))
 
-  ;; Explicit current-arc DFS over compact 32-bit vertex and arc arrays.
-  (def- flow32-walk ((net Res32) (st !i32-vec) (src i64) (sink i64) (d i64)
-                     (sum-lo i64) (sum-hi i64)) -> (res/Result Flow str)
+  ;; 5-GP-param explicit current-arc DFS over compact 32-bit vertex and arc arrays (zero TLS spills).
+  (def- flow32-walk ((st !i32-vec) (net Res32) (d i64) (sum-lo i64) (sum-hi i64)) -> (res/Result Flow str)
     (let* ((n (res32-n net)) (base (res32-base net)) (u (i32-vec-ref st (fx+ n d)))
-           (bottle (i32-vec-ref st (fx+ (fx* 4 n) d))))
-      (if (fx= u sink)
+           (bottle (i32-vec-ref st (fx+ (fxshl n 2) d))))
+      (if (fx= u (res32-sink net))
         (let* ((low (fx+ sum-lo bottle)) (high (fx+ sum-hi (fxshr low 32))))
           (if (fx> high 2147483647) (res/Err "graph: maximum flow exceeds signed 64-bit range")
-            (flow32-walk net (flow32-push (res32-rev net) st base (fx* 3 n) (fx- d 1) bottle)
-              src sink 0 (fxand low (limb-mask)) high)))
-        (let* ((ci (fx+ (fx* 2 n) u)) (i2 (fx+ base (fxshl (i32-vec-ref st ci) 1)))
-               (end2 (fx+ base (fxshl (i32-vec-ref (res32-off net) (fx+ u 1)) 1))) (lvl (fx+ (i32-vec-ref st u) 1)))
-          (flow32-arcs net st src sink d bottle sum-lo sum-hi ci i2 end2 lvl)))))
+            (flow32-walk (flow32-push st (res32-rev net) base (fx* 3 n) (fx- d 1) bottle)
+              net 0 (fxand low (limb-mask)) high)))
+        (let* ((ci (fx+ (fxshl n 1) u)) (i2 (fx+ base (fxshl (i32-vec-ref st ci) 1)))
+               (e-arc (i32-vec-ref (res32-off net) (fx+ u 1))) (end2 (fx+ base (fxshl e-arc 1)))
+               (m2 (flow32-scan-arc st i2 end2 (fx+ (i32-vec-ref st u) 1))))
+          (if (fx< m2 0)
+            (if (fx= d 0) (flow32-phase st net sum-lo sum-hi)
+              (flow32-walk (i32-vec-set (i32-vec-set st ci e-arc) u -1) net (fx- d 1) sum-lo sum-hi))
+            (let* ((v (i32-vec-ref st m2)) (cap (i32-vec-ref st (fx+ m2 1)))
+                   (p (fxshr (fx- m2 base) 1)) (nb (if (fx< cap bottle) cap bottle)) (next (fx+ d 1))
+                   ((st !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set st ci p) (fx+ (fx* 3 n) d) p)
+                                                 (fx+ n next) v) (fx+ (fxshl n 2) next) nb)))
+              (flow32-walk st net next sum-lo sum-hi)))))))
 
   ;; Collects source-reachable cut vertices from 32-bit levels in ascending order.
   (def- flow32-side ((st &i32-vec) (u i64) (acc (list i64))) -> (list i64)
@@ -910,7 +1045,7 @@
   ;; Materializes input-order edge flows from each edge's reverse CSR arc capacity.
   (def- flow32-output ((re &i32-vec) (st &i32-vec) (base i64) (out !i64-vec) (i i64) (end i64)) -> !i64-vec
     (if (fx>= i end) out
-      (flow32-output re st base (put out i (i32-vec-ref st (fx+ (fx+ base (fxshl (i32-vec-ref re i) 1)) 1))) (fx+ i 1) end)))
+      (flow32-output re st base (i64-vec-set out i (i32-vec-ref st (fx+ (fx+ base (fxshl (i32-vec-ref re i) 1)) 1))) (fx+ i 1) end)))
 
   ;; Builds the final Flow result from an immutable view of the terminal 32-bit state.
   (def- flow32-result ((net Res32) (st &i32-vec) (lo i64) (hi i64)) -> Flow
@@ -919,14 +1054,14 @@
         (flow32-output re st (res32-base net) (i64-vec-make m 0) 0 m))))
 
   ;; Runs Dinic level phases until sink is unreachable, then builds exact flow and cut certificates.
-  (def- flow32-phase ((net Res32) (st !i32-vec) (src i64) (sink i64)
-                      (lo i64) (hi i64)) -> (res/Result Flow str)
+  (def- flow32-phase ((st !i32-vec) (net Res32) (lo i64) (hi i64)) -> (res/Result Flow str)
     (let* ((n (res32-n net)) (base (res32-base net)) (off (res32-off net))
-           ((st !i32-vec) (flow32-reset off st 0 n))
-           ((st !i32-vec) (flow32-bfs off (put (put st src 0) n src) n base sink 0 1)))
+           (src (res32-src net)) (sink (res32-sink net))
+           ((st !i32-vec) (flow32-reset st off 0 n))
+           ((st !i32-vec) (flow32-bfs (i32-vec-set (i32-vec-set st src 0) n src) off n base sink 1)))
       (if (fx< (i32-vec-ref st sink) 0)
         (res/Ok (flow32-result net st lo hi))
-        (flow32-walk net (put (put st n src) (fx* 4 n) 2147483647) src sink 0 lo hi))))
+        (flow32-walk (i32-vec-set (i32-vec-set st n src) (fxshl n 2) 2147483647) net 0 lo hi))))
 
   ;; ---- General 64-bit Dinic fallback (any edge capacity > 2^31 - 1) ----
 
@@ -1054,7 +1189,7 @@
     (let ((xs (let ((k__ 1)) (vec-ref (vec "edges" input) k__))))
       (if (null xs)
         (let (((off !i64-vec) (shift-starts off n)))
-          (flow-phase (make-residual n (trim-offsets off (i64-vec-make (fx+ n 1) 0) 0 (fx+ n 1)) arcs to) m src sink 0 0))
+          (flow-phase (make-residual n (trim-offsets (i64-vec-make (fx+ n 1) 0) off 0 (fx+ n 1)) arcs to) m src sink 0 0))
         (bind ((u i64) (v i64) (wl i64) (wh i64)) (read-row-cap64 (car xs))
           (let* ((rev (fx+ a 1)) (i (i64-vec-ref off u)) ((off !i64-vec) (put off u (fx+ i 1)))
                  (j (i64-vec-ref off v)) (c (flow-cap n a)))
@@ -1067,7 +1202,7 @@
                                (off !i64-vec) (arcs !i64-vec) (to !i64-vec) (m !i64-vec)) -> (res/Result Flow str)
     (if (fx= idx end)
       (let (((off !i64-vec) (shift-starts off n)))
-        (flow-phase (make-residual n (trim-offsets off (i64-vec-make (fx+ n 1) 0) 0 (fx+ n 1)) arcs to) m src sink 0 0))
+        (flow-phase (make-residual n (trim-offsets (i64-vec-make (fx+ n 1) 0) off 0 (fx+ n 1)) arcs to) m src sink 0 0))
       (bind ((u i64) (v i64) (wl i64) (wh i64)) (read-row-cap64 (at xs idx))
         (let* ((rev (fx+ a 1)) (i (i64-vec-ref off u)) ((off !i64-vec) (put off u (fx+ i 1)))
                (j (i64-vec-ref off v)) (c (flow-cap n a)))
@@ -1091,13 +1226,14 @@
                (if (not wide)
                  (let* ((base (fx+ (fx* 5 n) 1))
                         (off0 (prefix-starts off 0 n 0))
-                        (off32 (off-to-i32 off0 (i32-vec-make (fx+ n 1) 0) 0 (fx+ n 1)))
-                        ((cur !i32-vec) (off-to-i32 off0 (i32-vec-make (fx+ n 1) 0) 0 (fx+ n 1)))
+                        (off32 (off-to-i32 (i32-vec-make (fx+ n 1) 0) off0 0 (fx+ n 1)))
+                        ((cur !i32-vec) (off-to-i32 (i32-vec-make (fx+ n 1) 0) off0 0 (fx+ n 1)))
                         ((st !i32-vec) (i32-vec-make (fx+ base (fx* 2 arcs)) 0))
-                        ((rev !i32-vec) (i32-vec-make arcs 0)) ((re !i32-vec) (i32-vec-make cnt 0)))
+                        ((rev !i32-vec) (i32-vec-make arcs 0)) ((re !i32-vec) (i32-vec-make cnt 0))
+                        (init (make-flow32init n base src snk off32)))
                    (if (vecp xs)
-                     (scatter-flow32-vec xs 0 cnt cur st rev re n base off32 src snk)
-                     (scatter-flow32-list xs 0 cur st rev re n base off32 src snk)))
+                     (scatter-flow32-vec xs 0 cnt base init cur st rev re)
+                     (scatter-flow32-list xs 0 base init cur st rev re)))
                  (let (((off !i64-vec) (prefix-starts off 0 n 0))
                        ((m !i64-vec) (i64-vec-make (fx+ (flow-cap n arcs) 1) 0)))
                    (if (vecp xs)

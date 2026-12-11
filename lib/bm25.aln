@@ -155,57 +155,9 @@
   ;; Sorted (doc-id . score) posting list algebra + top-k ranking helper
   ;; ---------------------------------------------------------------------------
 
-  ;; Sifts up into top-k min-heap while ranking a scored doc list.
-  (def- rank-sift-up ((xs (list (pair i64 f64))) (k i64) (filt (? (fn (i64) bool)))
-                      (hids !i32-vec) (hscs !f64-vec) (hlen i64) (pos i64) (id i64) (sc f64)) -> (list Bm25Hit)
-    (if (fx<= pos 0)
-      (rank-list-loop xs k filt (i32-vec-set hids 0 id) (f64-vec-set hscs 0 sc) hlen)
-      (let* ((par (fxshr (fx- pos 1) 1))
-             (pid (i32-vec-ref hids par))
-             (psc (f64-vec-ref hscs par)))
-        (if (bmw/topk-worse? sc id psc pid)
-          (rank-sift-up xs k filt (i32-vec-set hids pos pid) (f64-vec-set hscs pos psc) hlen par id sc)
-          (rank-list-loop xs k filt (i32-vec-set hids pos id) (f64-vec-set hscs pos sc) hlen)))))
-
-  ;; Sifts down in full top-k min-heap while ranking a scored doc list.
-  (def- rank-sift-down ((xs (list (pair i64 f64))) (k i64) (filt (? (fn (i64) bool)))
-                        (hids !i32-vec) (hscs !f64-vec) (hlen i64) (pos i64) (id i64) (sc f64)) -> (list Bm25Hit)
-    (let ((left (fx+ (fxshl pos 1) 1)))
-      (if (fx>= left hlen)
-        (rank-list-loop xs k filt (i32-vec-set hids pos id) (f64-vec-set hscs pos sc) hlen)
-        (let* ((right (fx+ left 1))
-               (lid (i32-vec-ref hids left))
-               (lsc (f64-vec-ref hscs left))
-               (use-r (and (fx< right hlen) (bmw/topk-worse? (f64-vec-ref hscs right) (i32-vec-ref hids right) lsc lid)))
-               (ch (if use-r right left))
-               (cid (if use-r (i32-vec-ref hids right) lid))
-               (csc (if use-r (f64-vec-ref hscs right) lsc)))
-          (if (bmw/topk-worse? csc cid sc id)
-            (rank-sift-down xs k filt (i32-vec-set hids pos cid) (f64-vec-set hscs pos csc) hlen ch id sc)
-            (rank-list-loop xs k filt (i32-vec-set hids pos id) (f64-vec-set hscs pos sc) hlen))))))
-
-  ;; Feeds (doc-id . score) list into top-k min-heap and returns deterministic (score desc, doc-id asc) hits.
-  (def- rank-list-loop ((xs (list (pair i64 f64))) (k i64) (filt (? (fn (i64) bool)))
-                        (hids !i32-vec) (hscs !f64-vec) (hlen i64)) -> (list Bm25Hit)
-    (if (null xs)
-      (bmw/topk-drain hids hscs hlen)
-      (let* ((d (car (car xs)))
-             (sc (cdr (car xs)))
-             (rest (cdr xs)))
-        (cond
-          ((and (not (null filt)) (not (funcall filt d)))
-           (rank-list-loop rest k filt hids hscs hlen))
-          ((fx< hlen k) (rank-sift-up rest k filt hids hscs (fx+ hlen 1) hlen d sc))
-          ((bmw/topk-worse? (f64-vec-ref hscs 0) (i32-vec-ref hids 0) sc d)
-           (rank-sift-down rest k filt hids hscs hlen 0 d sc))
-          (t (rank-list-loop rest k filt hids hscs hlen))))))
-
   ;; Selects top-k Bm25Hits from a (doc-id . score) list with deterministic tie-breaking.
   (def- rank-scored ((xs (list (pair i64 f64))) (k i64) (nd i64) (filt (? (fn (i64) bool)))) -> (list Bm25Hit)
-    (let ((keff (lim/min-i64 k nd)))
-      (if (or (fx<= keff 0) (null xs))
-        nil
-        (rank-list-loop xs keff filt (i32-vec-make keff 0) (lim/f64-vec-zeros keff) 0))))
+    (bmw/topk-rank-scored xs k nd filt))
 
   ;; Materializes one term's postings as ascending (doc-id . bm25-score) pairs.
   (def- term-scored-list ((idx Bm25Index) (tid i64) (qtf i64) (p i64) (p1 i64) (ik1 f64)

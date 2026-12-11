@@ -1,27 +1,20 @@
 ;;; lib/bm25_bmw.aln -- Top-k bounded min-heap, packed-cursor Block-Max WAND engine, and exhaustive BM25 scorer.
 ;;;
-;;; 100% pure (`--caps none --strict-types`). Packs each active cursor's (cur-doc, ti, pos) into one 60-bit fixnum
-;;; inside a tiny Q-lane !i64-vec so cursor sorting, pivot selection, and Q14 integer block-max skipping execute in
-;;; pure register ALU ops with 1 write per move, zero GC collections, and exact IEEE-754 f64 scoring parity.
+;;; 100% pure (`--caps none --strict-types`). Shares one compact path-based top-k min-heap across 1-term,
+;;; symmetric 2-term, general Q-term packed-cursor BMW, and exhaustive DAAT engines with exact f64 parity.
 
 (module bm25_bmw
   (export bm25-score-doc bm25-search bm25-search-bmw bm25-search-exhaustive
           bm25-search-filter bm25-search-terms-bmw bm25-search-terms-exhaustive
           extract-query-terms posting-seek-ge
-          topk-worse? topk-push-and-next topk-drain)
+          topk-worse? topk-push-and-next topk-drain topk-rank-scored)
   (import result :as res)
   (import search_limits :as lim)
   (import bm25_tok :as tok)
   (import bm25_core :as core)
 
-  ;; Packed 60-bit cursor layout in cs (!i64-vec of length Q):
-  ;;   bits 35..59 (25 bits): cur-doc in [0..33554430], sentinel = 33554431
-  ;;   bits 27..34 ( 8 bits): cursor index ti in [0..255] (also tie-breaks cur-doc ascending!)
-  ;;   bits  0..26 (27 bits): posting index pos in [0..134217727]
-  ;; Immutable packed cursor metadata in cmeta (i64-vec, stride 3 at 3*ti):
-  ;;   lane 3*ti + 0: (pstart << 27) | pend
-  ;;   lane 3*ti + 1: (bstart << 27) | bend (27 bits each -> up to 134,217,727 blocks, zero 2^21 wrap!)
-  ;;   lane 3*ti + 2: qtf
+  ;; Immutable per-cursor metadata in cmeta (i32-vec, stride 8 at ti << 3):
+  ;;   lane +0: pstart, +1: pend, +2: bstart, +3: bend, +4: qtf, +5: tmaxq (saturated at 2^31-1 > max thrq)
   (struct BmwEnv
     (pdocs i32-vec)
     (ptfs i32-vec)
@@ -29,8 +22,7 @@
     (bq i32-vec)
     (dnorms f64-vec)
     (ik1s f64-vec)
-    (tmaxq i64-vec)
-    (cmeta i64-vec)
+    (cmeta i32-vec)
     (q i64)
     (k i64)
     (filt (? (fn (i64) bool))))
@@ -47,53 +39,40 @@
   (def topk-worse? ((sc-a f64) (id-a i64) (sc-b f64) (id-b i64)) -> bool
     (or (f64< sc-a sc-b) (and (f64= sc-a sc-b) (fx> id-a id-b))))
 
-  ;; Local unboxed-param worse? helper (4 params <= 6 -> unboxed f64 CC).
-  (def- worse-local? ((sc-a f64) (id-a i64) (sc-b f64) (id-b i64)) -> bool
-    (or (f64< sc-a sc-b) (and (f64= sc-a sc-b) (fx> id-a id-b))))
+  ;; Inline unboxed-f64 worse? predicate (zero f64 boxing, zero call overhead).
+  (defmacro worse? (sc-a id-a sc-b id-b)
+    `(or (f64< ,sc-a ,sc-b) (and (f64= ,sc-a ,sc-b) (fx> ,id-a ,id-b))))
 
-  ;; Local unboxed-return BM25 term score (3 params <= 6 -> unboxed f64 CC).
-  (def- term-score-local ((ik1 f64) (tf i64) (dnorm f64)) -> f64
-    (let ((ftf (f64 tf)))
-      (f64/ (f64* ik1 ftf) (f64+ ftf dnorm))))
-
-  ;; Quantizes current top-k threshold downward to Q14 fixnum (conservative: never overestimates, 0 on huge scores).
-  (def- thr-to-q14 ((thr f64)) -> i64
-    (cond
-      ((not (f64> thr 0.0)) 0)
-      ((f64> thr 130000.0) 0)
-      (t
-       (let ((q (f64->int (f64* (f64- thr (f64* 1e-9 (f64+ 1.0 thr))) 16384.0))))
-         (if (fx> q 1) (fx- q 1) 0)))))
+  ;; Quantizes current top-k root threshold hscs[0] downward to Q14 fixnum (zero f64 param -> zero boxing!).
+  (def- thr-to-q14-root ((hscs &f64-vec)) -> i64
+    (let ((thr (f64-vec-ref hscs 0)))
+      (cond
+        ((not (f64> thr 0.0)) 0)
+        ((f64> thr 130000.0) 0)
+        (t
+         (let ((q (f64->int (f64* (f64- thr (f64* 1e-9 (f64+ 1.0 thr))) 16384.0))))
+           (if (fx> q 1) (fx- q 1) 0))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Binary search / galloping block-skip posting seek
   ;; ---------------------------------------------------------------------------
 
-  ;; Binary search in pdocs[lo..hi) for the smallest index with pdocs[idx] >= target.
-  (def- bsearch-ge ((pdocs i32-vec) (lo i64) (hi i64) (target i64)) -> i64
+  ;; Binary search in sorted i32-vec[lo..hi) for the smallest index with vec[idx] >= target.
+  (def- bsearch-ge ((v i32-vec) (lo i64) (hi i64) (target i64)) -> i64
     (if (fx>= lo hi)
       lo
       (let ((mid (fxshr (fx+ lo hi) 1)))
-        (if (fx< (i32-vec-ref pdocs mid) target)
-          (bsearch-ge pdocs (fx+ mid 1) hi target)
-          (bsearch-ge pdocs lo mid target)))))
-
-  ;; Binary search in bdoc[lo..hi) for the smallest block index with bdoc[idx] >= target.
-  (def- bsearch-blk-ge ((bdoc i32-vec) (lo i64) (hi i64) (target i64)) -> i64
-    (if (fx>= lo hi)
-      lo
-      (let ((mid (fxshr (fx+ lo hi) 1)))
-        (if (fx< (i32-vec-ref bdoc mid) target)
-          (bsearch-blk-ge bdoc (fx+ mid 1) hi target)
-          (bsearch-blk-ge bdoc lo mid target)))))
+        (if (fx< (i32-vec-ref v mid) target)
+          (bsearch-ge v (fx+ mid 1) hi target)
+          (bsearch-ge v lo mid target)))))
 
   ;; Galloping exponential probe in bdoc[lo..bend) to bracket target in O(log(jump)).
   (def- gallop-blk-ge ((bdoc i32-vec) (lo i64) (step i64) (bend i64) (target i64)) -> i64
     (let ((hi (fx+ lo step)))
       (cond
-        ((fx>= hi bend) (bsearch-blk-ge bdoc lo bend target))
+        ((fx>= hi bend) (bsearch-ge bdoc lo bend target))
         ((fx< (i32-vec-ref bdoc hi) target) (gallop-blk-ge bdoc (fx+ hi 1) (fxshl step 1) bend target))
-        (t (bsearch-blk-ge bdoc lo (fx+ hi 1) target)))))
+        (t (bsearch-ge bdoc lo (fx+ hi 1) target)))))
 
   ;; Advances block index bi in [bi..bend) to the first block with blk-max-doc[bi] >= target.
   (def- seek-blk-ge ((bdoc i32-vec) (bi i64) (bend i64) (target i64)) -> i64
@@ -115,7 +94,8 @@
            (cons pend bend)
            (let* ((blk-lo (fx+ pstart (fxshl (fx- nb bstart) 6)))
                   (lo (if (fx> blk-lo pos) blk-lo (fx+ pos 1)))
-                  (hi (lim/min-i64 (fx+ blk-lo 64) pend))
+                  (hi0 (fx+ blk-lo 64))
+                  (hi (if (fx< hi0 pend) hi0 pend))
                   (npos (bsearch-ge pdocs lo hi target)))
              (cons npos nb)))))))
 
@@ -131,11 +111,12 @@
       ((fx< tid (car (car xs))) (cons (cons tid 1) xs))
       (t (cons (car xs) (insert-qterm tid (cdr xs))))))
 
-  ;; Local ASCII alphanumeric predicate for fast query scanning.
+  ;; Local ASCII alphanumeric predicate for fast query scanning (bytes guaranteed in [0..127]).
   (def- qalnum? ((b i64)) -> bool
-    (or (and (fx>= b 97) (fx<= b 122))
-        (and (fx>= b 65) (fx<= b 90))
-        (and (fx>= b 48) (fx<= b 57))))
+    (if (fx< b 48)
+      nil
+      (let ((lb (fxor b 32)))
+        (and (fx<= lb 122) (fx> (fxand (fx- lb 58) 255) 38)))))
 
   ;; Advances past non-alphanumeric ASCII bytes in query string.
   (def- qskip ((s str) (i i64) (n i64)) -> i64
@@ -196,26 +177,112 @@
          (qscan-toks idx (tok/tokenize-opts query to) (lim/searchlimits-max-query-terms sl) 0 nil)))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Affine top-k bounded min-heap (root = worst element; zero f64 boxing!)
+  ;; Shared path-based affine top-k min-heap (root = worst; ZERO f64 params -> ZERO heap boxing!)
+  ;; Pending element (id, sc) lives in scratch slot k/n of hids/hscs during sift-up / sift-down.
   ;; ---------------------------------------------------------------------------
 
-  ;; Direct lockstep sift-down used while draining the top-k min-heap.
-  (def- drain-sift-down ((hids !i32-vec) (hscs !f64-vec) (n i64) (pos i64) (acc (list core/Bm25Hit))) -> (list core/Bm25Hit)
-    (let* ((id (i32-vec-ref hids n))
-           (sc (f64-vec-ref hscs n))
+  ;; Finds destination index in [0..pos] for pending element at slot k (5 fixnum/borrow params, zero f64 boxing).
+  (def- heap-up-dst ((hids &i32-vec) (hscs &f64-vec) (k i64) (pos i64) (id i64)) -> i64
+    (if (fx<= pos 0)
+      0
+      (let ((par (fxshr (fx- pos 1) 1)))
+        (if (worse? (f64-vec-ref hscs k) id (f64-vec-ref hscs par) (i32-vec-ref hids par))
+          (heap-up-dst hids hscs k par id)
+          pos))))
+
+  ;; Shifts i32 heap elements along ancestor chain pos -> dst and writes val at dst (4 params).
+  (def- heap-up-i32 ((v !i32-vec) (pos i64) (dst i64) (val i64)) -> !i32-vec
+    (if (fx<= pos dst)
+      (i32-vec-set v dst val)
+      (let ((par (fxshr (fx- pos 1) 1)))
+        (heap-up-i32 (i32-vec-set v pos (i32-vec-ref v par)) par dst val))))
+
+  ;; Shifts f64 heap elements along ancestor chain pos -> dst and writes v[k] at dst (4 fixnum/! params, zero boxing).
+  (def- heap-up-f64 ((v !f64-vec) (k i64) (pos i64) (dst i64)) -> !f64-vec
+    (if (fx<= pos dst)
+      (f64-vec-set v dst (f64-vec-ref v k))
+      (let ((par (fxshr (fx- pos 1) 1)))
+        (heap-up-f64 (f64-vec-set v pos (f64-vec-ref v par)) k par dst))))
+
+  ;; Traces sift-down path for (d, hscs[k]) from npos=(n<<27)|pos; returns (dep<<30)|right-mask (6 fixnum/borrow params).
+  (def- heap-down-path ((hids &i32-vec) (hscs &f64-vec) (npos i64) (pdep i64) (k i64) (d i64)) -> i64
+    (let* ((n (fxshr npos 27))
+           (pos (fxand npos 134217727))
            (left (fx+ (fxshl pos 1) 1)))
       (if (fx>= left n)
-        (drain-loop (i32-vec-set hids pos id) (f64-vec-set hscs pos sc) n acc)
+        pdep
         (let* ((right (fx+ left 1))
                (lid (i32-vec-ref hids left))
                (lsc (f64-vec-ref hscs left))
-               (use-r (and (fx< right n) (worse-local? (f64-vec-ref hscs right) (i32-vec-ref hids right) lsc lid)))
+               (use-r (and (fx< right n) (worse? (f64-vec-ref hscs right) (i32-vec-ref hids right) lsc lid)))
                (ch (if use-r right left))
                (cid (if use-r (i32-vec-ref hids right) lid))
                (csc (if use-r (f64-vec-ref hscs right) lsc)))
-          (if (worse-local? csc cid sc id)
-            (drain-sift-down (i32-vec-set hids pos cid) (f64-vec-set hscs pos csc) n ch acc)
-            (drain-loop (i32-vec-set hids pos id) (f64-vec-set hscs pos sc) n acc))))))
+          (if (worse? csc cid (f64-vec-ref hscs k) d)
+            (let* ((dep (fxshr pdep 30))
+                   (path (fxand pdep 1073741823))
+                   (npath (if use-r (fxor path (fxshl 1 dep)) path)))
+              (heap-down-path hids hscs (fxor (fxshl n 27) ch) (fxor (fxshl (fx+ dep 1) 30) npath) k d))
+            pdep)))))
+
+  ;; Replays sift-down path of length dep on !i32-vec v from pos and writes val at final slot (5 params).
+  (def- heap-down-i32 ((v !i32-vec) (pos i64) (path i64) (dep i64) (val i64)) -> !i32-vec
+    (if (fx<= dep 0)
+      (i32-vec-set v pos val)
+      (let ((ch (fx+ (fx+ (fxshl pos 1) 1) (fxand path 1))))
+        (heap-down-i32 (i32-vec-set v pos (i32-vec-ref v ch)) ch (fxshr path 1) (fx- dep 1) val))))
+
+  ;; Replays sift-down path of length dep on !f64-vec v from pos and writes v[n] at final slot (5 fixnum/! params).
+  (def- heap-down-f64 ((v !f64-vec) (n i64) (pos i64) (path i64) (dep i64)) -> !f64-vec
+    (if (fx<= dep 0)
+      (f64-vec-set v pos (f64-vec-ref v n))
+      (let ((ch (fx+ (fx+ (fxshl pos 1) 1) (fxand path 1))))
+        (heap-down-f64 (f64-vec-set v pos (f64-vec-ref v ch)) n ch (fxshr path 1) (fx- dep 1)))))
+
+  ;; Plans min-heap insertion for pending (d, hscs[k]): returns dst >= 0 for sift-up, or (-1 - dp) < 0 for sift-down.
+  (def- heap-plan ((hids &i32-vec) (hscs &f64-vec) (k i64) (hlen i64) (d i64)) -> i64
+    (if (fx< hlen k)
+      (heap-up-dst hids hscs k hlen d)
+      (fx- -1 (heap-down-path hids hscs (fxshl k 27) 0 k d))))
+
+  ;; Applies planned sift-up (plan >= 0) or sift-down (plan < 0) to !i32-vec hids (4 params).
+  (def- heap-apply-i32 ((hids !i32-vec) (hlen i64) (plan i64) (d i64)) -> !i32-vec
+    (if (fx>= plan 0)
+      (heap-up-i32 hids hlen plan d)
+      (let ((dp (fx- -1 plan)))
+        (heap-down-i32 hids 0 (fxand dp 1073741823) (fxshr dp 30) d))))
+
+  ;; Applies planned sift-up (plan >= 0) or sift-down (plan < 0) to !f64-vec hscs using pending hscs[k] (4 params).
+  (def- heap-apply-f64 ((hscs !f64-vec) (k i64) (hlen i64) (plan i64)) -> !f64-vec
+    (if (fx>= plan 0)
+      (heap-up-f64 hscs k hlen plan)
+      (let ((dp (fx- -1 plan)))
+        (heap-down-f64 hscs k 0 (fxand dp 1073741823) (fxshr dp 30)))))
+
+  ;; Feeds (doc-id . score) list into top-k min-heap using shared zero-boxing heap helpers.
+  (def- rank-scored-loop ((xs (list (pair i64 f64))) (k i64) (filt (? (fn (i64) bool)))
+                          (hids !i32-vec) (hscs !f64-vec) (hlen i64)) -> (list core/Bm25Hit)
+    (if (null xs)
+      (drain-loop hids hscs hlen nil)
+      (let* ((d (car (car xs)))
+             (sc (cdr (car xs)))
+             (rest (cdr xs)))
+        (if (or (and (not (null filt)) (not (funcall filt d)))
+                (and (fx= hlen k) (not (worse? (f64-vec-ref hscs 0) (i32-vec-ref hids 0) sc d))))
+          (rank-scored-loop rest k filt hids hscs hlen)
+          (let* (((hs0 !f64-vec) (f64-vec-set hscs k sc))
+                 (plan (heap-plan hids hs0 k hlen d))
+                 ((hi1 !i32-vec) (heap-apply-i32 hids hlen plan d))
+                 ((hs1 !f64-vec) (heap-apply-f64 hs0 k hlen plan)))
+            (rank-scored-loop rest k filt hi1 hs1 (if (fx< hlen k) (fx+ hlen 1) hlen)))))))
+
+  ;; Selects top-k Bm25Hits from a (doc-id . score) list with deterministic tie-breaking.
+  (def topk-rank-scored ((xs (list (pair i64 f64))) (k i64) (nd i64)
+                         (filt (? (fn (i64) bool)))) -> (list core/Bm25Hit)
+    (let ((keff (lim/min-i64 k nd)))
+      (if (or (fx<= keff 0) (null xs))
+        nil
+        (rank-scored-loop xs keff filt (i32-vec-make (fx+ keff 1) 0) (lim/f64-vec-zeros (fx+ keff 1)) 0))))
 
   ;; Drains min-heap (root = worst) into a list ordered best-first (score desc, doc-id asc).
   (def- drain-loop ((hids !i32-vec) (hscs !f64-vec) (hlen i64) (acc (list core/Bm25Hit))) -> (list core/Bm25Hit)
@@ -223,11 +290,15 @@
       acc
       (let* ((best-id (i32-vec-ref hids 0))
              (best-sc (f64-vec-ref hscs 0))
-             (nhlen (fx- hlen 1))
+             (n (fx- hlen 1))
              (nacc (cons (core/make-bm25hit best-id best-sc) acc)))
-        (if (fx<= nhlen 0)
+        (if (fx<= n 0)
           nacc
-          (drain-sift-down hids hscs nhlen 0 nacc)))))
+          (let* ((lid (i32-vec-ref hids n))
+                 (dp (heap-down-path hids hscs (fxshl n 27) 0 n lid))
+                 (dep (fxshr dp 30))
+                 (path (fxand dp 1073741823)))
+            (drain-loop (heap-down-i32 hids 0 path dep lid) (heap-down-f64 hscs n 0 path dep) n nacc))))))
 
   ;; Public helper draining a min-heap of length hlen into (score desc, doc-id asc) Bm25Hit list.
   (def topk-drain ((hids !i32-vec) (hscs !f64-vec) (hlen i64)) -> (list core/Bm25Hit)
@@ -262,7 +333,8 @@
         (if (fx<= tf 0)
           (score-doc-loop idx d dnorm (cdr qts) acc)
           (let* ((ik1 (f64* (f64 qtf) (f64-vec-ref (core/bm25index-term-idf-k1 idx) tid)))
-                 (sc (term-score-local ik1 tf dnorm)))
+                 (ftf (f64 tf))
+                 (sc (f64/ (f64* ik1 ftf) (f64+ ftf dnorm))))
             (score-doc-loop idx d dnorm (cdr qts) (f64+ acc sc)))))))
 
   ;; Computes exact Okapi BM25 score of document doc-id for query string (0.0 if doc-id out of range).
@@ -289,54 +361,7 @@
     (k i64)
     (filt (? (fn (i64) bool))))
 
-  ;; Sifts up top-k min-heap in 1-term search (pending id/sc live in slot k).
-  (def- one-sift-up ((oe OneEnv) (bi i64) (p i64) (pe i64)
-                     (hids !i32-vec) (hscs !f64-vec) (hlen i64) (pos i64)) -> (list core/Bm25Hit)
-    (let* ((k (oneenv-k oe))
-           (id (i32-vec-ref hids k))
-           (sc (f64-vec-ref hscs k)))
-      (if (fx<= pos 0)
-        (let* (((hi1 !i32-vec) (i32-vec-set hids 0 id))
-               ((hs1 !f64-vec) (f64-vec-set hscs 0 sc))
-               (thrq (if (fx= hlen k) (thr-to-q14 (f64-vec-ref hs1 0)) 0)))
-          (one-scan-post oe bi p pe thrq hi1 hs1 hlen))
-        (let* ((par (fxshr (fx- pos 1) 1))
-               (pid (i32-vec-ref hids par))
-               (psc (f64-vec-ref hscs par)))
-          (if (worse-local? sc id psc pid)
-            (one-sift-up oe bi p pe (i32-vec-set hids pos pid) (f64-vec-set hscs pos psc) hlen par)
-            (let* (((hi1 !i32-vec) (i32-vec-set hids pos id))
-                   ((hs1 !f64-vec) (f64-vec-set hscs pos sc))
-                   (thrq (if (fx= hlen k) (thr-to-q14 (f64-vec-ref hs1 0)) 0)))
-              (one-scan-post oe bi p pe thrq hi1 hs1 hlen)))))))
-
-  ;; Sifts down full top-k min-heap in 1-term search, refreshing thrq on completion.
-  (def- one-sift-down ((oe OneEnv) (bi i64) (p i64) (pe i64)
-                       (hids !i32-vec) (hscs !f64-vec) (hlen i64) (pos i64)) -> (list core/Bm25Hit)
-    (let* ((k (oneenv-k oe))
-           (id (i32-vec-ref hids k))
-           (sc (f64-vec-ref hscs k))
-           (left (fx+ (fxshl pos 1) 1)))
-      (if (fx>= left hlen)
-        (let* (((hi1 !i32-vec) (i32-vec-set hids pos id))
-               ((hs1 !f64-vec) (f64-vec-set hscs pos sc))
-               (thrq (thr-to-q14 (f64-vec-ref hs1 0))))
-          (one-scan-post oe bi p pe thrq hi1 hs1 hlen))
-        (let* ((right (fx+ left 1))
-               (lid (i32-vec-ref hids left))
-               (lsc (f64-vec-ref hscs left))
-               (use-r (and (fx< right hlen) (worse-local? (f64-vec-ref hscs right) (i32-vec-ref hids right) lsc lid)))
-               (ch (if use-r right left))
-               (cid (if use-r (i32-vec-ref hids right) lid))
-               (csc (if use-r (f64-vec-ref hscs right) lsc)))
-          (if (worse-local? csc cid sc id)
-            (one-sift-down oe bi p pe (i32-vec-set hids pos cid) (f64-vec-set hscs pos csc) hlen ch)
-            (let* (((hi1 !i32-vec) (i32-vec-set hids pos id))
-                   ((hs1 !f64-vec) (f64-vec-set hscs pos sc))
-                   (thrq (thr-to-q14 (f64-vec-ref hs1 0))))
-              (one-scan-post oe bi p pe thrq hi1 hs1 hlen)))))))
-
-  ;; Scans postings [p..pe) inside one live block of a 1-term query.
+  ;; Scans postings [p..pe) inside one live block of a 1-term query using shared top-k heap helpers.
   (def- one-scan-post ((oe OneEnv) (bi i64) (p i64) (pe i64) (thrq i64)
                        (hids !i32-vec) (hscs !f64-vec) (hlen i64)) -> (list core/Bm25Hit)
     (if (fx>= p pe)
@@ -348,12 +373,15 @@
           (let* ((k (oneenv-k oe))
                  (ftf (f64 (i32-vec-ref (oneenv-ptfs oe) p)))
                  (sc (f64/ (f64* (oneenv-ik1 oe) ftf) (f64+ ftf (f64-vec-ref (oneenv-dnorms oe) d)))))
-            (cond
-              ((fx< hlen k)
-               (one-sift-up oe bi (fx+ p 1) pe (i32-vec-set hids k d) (f64-vec-set hscs k sc) (fx+ hlen 1) hlen))
-              ((worse-local? (f64-vec-ref hscs 0) (i32-vec-ref hids 0) sc d)
-               (one-sift-down oe bi (fx+ p 1) pe (i32-vec-set hids k d) (f64-vec-set hscs k sc) hlen 0))
-              (t (one-scan-post oe bi (fx+ p 1) pe thrq hids hscs hlen))))))))
+            (if (and (fx= hlen k) (not (worse? (f64-vec-ref hscs 0) (i32-vec-ref hids 0) sc d)))
+              (one-scan-post oe bi (fx+ p 1) pe thrq hids hscs hlen)
+              (let* (((hs0 !f64-vec) (f64-vec-set hscs k sc))
+                     (plan (heap-plan hids hs0 k hlen d))
+                     ((hi1 !i32-vec) (heap-apply-i32 hids hlen plan d))
+                     ((hs1 !f64-vec) (heap-apply-f64 hs0 k hlen plan))
+                     (nh (if (fx< hlen k) (fx+ hlen 1) hlen))
+                     (nt (if (fx= nh k) (thr-to-q14-root hs1) 0)))
+                (one-scan-post oe bi (fx+ p 1) pe nt hi1 hs1 nh))))))))
 
   ;; Block-skipping outer loop for a single-term query using pure integer Q14 block pruning.
   (def- one-scan-blk ((oe OneEnv) (bi i64) (thrq i64) (hids !i32-vec) (hscs !f64-vec) (hlen i64)) -> (list core/Bm25Hit)
@@ -363,13 +391,13 @@
        (one-scan-blk oe (fx+ bi 1) thrq hids hscs hlen))
       (t
        (let* ((p (fx+ (oneenv-pstart oe) (fxshl (fx- bi (oneenv-bstart oe)) 6)))
-              (pe (lim/min-i64 (fx+ p 64) (oneenv-pend oe))))
+              (pend (oneenv-pend oe))
+              (pe0 (fx+ p 64))
+              (pe (if (fx< pe0 pend) pe0 pend)))
          (one-scan-post oe bi p pe thrq hids hscs hlen)))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Packed-cursor Block-Max WAND engine (Q >= 2)
-  ;; One !i64-vec lane per cursor holds (cur-doc << 35) | (ti << 27) | pos:
-  ;;   1 write per advance-one / advance-to, direct sort without ord[] indirection!
+  ;; Packed-cursor Block-Max WAND engine (Q >= 3) & symmetric 2-term engine (Q == 2)
   ;; ---------------------------------------------------------------------------
 
   ;; Initializes packed !i64-vec cursor array cs for query terms qts.
@@ -382,22 +410,26 @@
              (d0 (if (fx< p0 p1) (i32-vec-ref (core/bm25index-post-docs idx) p0) (doc-sentinel))))
         (init-packed-cs idx (cdr qts) (fx+ i 1) (i64-vec-set cs i (pack-cur d0 i p0))))))
 
-  ;; Initializes packed immutable cursor metadata cmeta (stride 3 i64: pstart|pend, bstart|bend, qtf).
-  (def- init-cmeta ((idx core/Bm25Index) (qts (list (pair i64 i64))) (i i64) (cm !i64-vec)) -> i64-vec
+  ;; Writes one cursor's 6 metadata lanes via a single-write loop (keeps cold Q>=3 setup compact in Wasm32).
+  (def- init-cmeta-lane ((idx core/Bm25Index) (tid i64) (qtf i64) (base i64) (lane i64) (cm !i32-vec)) -> !i32-vec
+    (if (fx>= lane 6)
+      cm
+      (let ((v (cond
+                 ((fx= lane 0) (i32-vec-ref (core/bm25index-term-post-off idx) tid))
+                 ((fx= lane 1) (i32-vec-ref (core/bm25index-term-post-off idx) (fx+ tid 1)))
+                 ((fx= lane 2) (i32-vec-ref (core/bm25index-term-blk-off idx) tid))
+                 ((fx= lane 3) (i32-vec-ref (core/bm25index-term-blk-off idx) (fx+ tid 1)))
+                 ((fx= lane 4) qtf)
+                 (t (let ((r (fx* qtf (i32-vec-ref (core/bm25index-term-max-q idx) tid))))
+                      (if (fx> r 2147483647) 2147483647 r))))))
+        (init-cmeta-lane idx tid qtf base (fx+ lane 1) (i32-vec-set cm (fx+ base lane) v)))))
+
+  ;; Initializes immutable cursor metadata cmeta (i32-vec, stride 8: pstart, pend, bstart, bend, qtf, tmaxq).
+  (def- init-cmeta ((idx core/Bm25Index) (qts (list (pair i64 i64))) (i i64) (cm !i32-vec)) -> i32-vec
     (if (null qts)
       cm
-      (let* ((tid (car (car qts)))
-             (qtf (cdr (car qts)))
-             (p0 (i32-vec-ref (core/bm25index-term-post-off idx) tid))
-             (p1 (i32-vec-ref (core/bm25index-term-post-off idx) (fx+ tid 1)))
-             (b0 (i32-vec-ref (core/bm25index-term-blk-off idx) tid))
-             (b1 (i32-vec-ref (core/bm25index-term-blk-off idx) (fx+ tid 1)))
-             (base (fx* i 3))
-             (w0 (fxor (fxshl p0 27) p1))
-             (w1 (fxor (fxshl b0 27) b1))
-             ((c1 !i64-vec) (i64-vec-set cm base w0))
-             ((c2 !i64-vec) (i64-vec-set c1 (fx+ base 1) w1)))
-        (init-cmeta idx (cdr qts) (fx+ i 1) (i64-vec-set c2 (fx+ base 2) qtf)))))
+      (init-cmeta idx (cdr qts) (fx+ i 1)
+                  (init-cmeta-lane idx (car (car qts)) (cdr (car qts)) (fxshl i 3) 0 cm))))
 
   ;; Initializes immutable eff-ik1 f64-vec for query terms qts.
   (def- init-ik1s ((idx core/Bm25Index) (qts (list (pair i64 i64))) (i i64) (out !f64-vec)) -> f64-vec
@@ -407,15 +439,6 @@
              (qf (f64 (cdr (car qts))))
              (ik1 (f64* qf (f64-vec-ref (core/bm25index-term-idf-k1 idx) tid))))
         (init-ik1s idx (cdr qts) (fx+ i 1) (f64-vec-set out i ik1)))))
-
-  ;; Initializes immutable Q14 integer term-max upper bounds for query terms qts.
-  (def- init-tmaxq ((idx core/Bm25Index) (qts (list (pair i64 i64))) (i i64) (out !i64-vec)) -> i64-vec
-    (if (null qts)
-      out
-      (let* ((tid (car (car qts)))
-             (qtf (cdr (car qts)))
-             (tmq (fx* qtf (i32-vec-ref (core/bm25index-term-max-q idx) tid))))
-        (init-tmaxq idx (cdr qts) (fx+ i 1) (i64-vec-set out i tmq)))))
 
   ;; Bubbles one newly-advanced cursor at index r rightward until cs[0..q-1] is sorted ascending!
   (def- bubble-right ((cs !i64-vec) (r i64) (q1 i64) (val i64)) -> !i64-vec
@@ -445,222 +468,294 @@
           (sort-cs (sort-cs-shift (i64-vec-set cs i pv) (fx- i 2) key) q (fx+ i 1))
           (sort-cs cs q (fx+ i 1))))))
 
-  ;; Computes next packed cursor value after advancing entry e by 1 posting (1 packed metadata load!).
-  (def- next-one-val ((env BmwEnv) (e i64)) -> i64
-    (let* ((ti (fxand (fxshr e 27) 255))
-           (npos (fx+ (fxand e 134217727) 1))
-           (pend (fxand (i64-vec-ref (bmwenv-cmeta env) (fx* ti 3)) 134217727)))
-      (if (fx>= npos pend)
-        (pack-cur (doc-sentinel) ti pend)
-        (pack-cur (i32-vec-ref (bmwenv-pdocs env) npos) ti npos))))
+  ;; Inline same-block check before calling seek-blk-ge (avoids function call on ~90% of block checks).
+  (defmacro blk-ge (bdoc blk bend target)
+    `(if (fx>= ,blk ,bend)
+       ,bend
+       (if (fx>= (i32-vec-ref ,bdoc ,blk) ,target)
+         ,blk
+         (seek-blk-ge ,bdoc (fx+ ,blk 1) ,bend ,target))))
 
-  ;; Computes next packed cursor value after seeking entry e to first doc >= target (checks blk < bend!).
-  (def- seek-val ((env BmwEnv) (e i64) (target i64)) -> i64
+  ;; Static per-term scalar bundle for the symmetric 2-term Block-Max WAND fast path.
+  (struct Term2
+    (p i64)
+    (pe i64)
+    (b i64)
+    (be i64)
+    (qtf i64)
+    (tmq i64)
+    (ik1 f64))
+
+  ;; Computes next posting position inside already-known block blk-off for doc >= target (6 params, zero spills).
+  (def- pos-in-blk ((pdocs i32-vec) (pstart i64) (pend i64) (blk-off i64) (pos i64) (target i64)) -> i64
+    (let* ((blk-lo (fx+ pstart (fxshl blk-off 6)))
+           (lo (if (fx> blk-lo pos) blk-lo (fx+ pos 1)))
+           (hi0 (fx+ blk-lo 64))
+           (hi (if (fx< hi0 pend) hi0 pend)))
+      (cond
+        ((fx>= lo hi) pend)
+        ((fx>= (i32-vec-ref pdocs lo) target) lo)
+        (t (bsearch-ge pdocs (fx+ lo 1) hi target)))))
+
+  ;; Seeks Term2 cursor from (pos, nb0) to >= tgt; returns packed (np << 27) | nb (6 params, zero mv trampoline).
+  (def- term2-seek ((pdocs i32-vec) (bdoc i32-vec) (t2 Term2) (pos i64) (nb0 i64) (tgt i64)) -> i64
+    (let* ((be (term2-be t2))
+           (pe (term2-pe t2))
+           (nb (blk-ge bdoc nb0 be tgt)))
+      (if (fx>= nb be)
+        (fxor (fxshl pe 27) be)
+        (fxor (fxshl (pos-in-blk pdocs (term2-p t2) pe (fx- nb (term2-b t2)) pos tgt) 27) nb))))
+
+  ;; Computes next packed cursor value after seeking entry e to first doc >= target (5 direct typed params).
+  (def- seek-val ((pdocs i32-vec) (bdoc i32-vec) (cm i32-vec) (e i64) (target i64)) -> i64
     (let* ((ti (fxand (fxshr e 27) 255))
            (pos (fxand e 134217727))
-           (cm (bmwenv-cmeta env))
-           (mb (fx* ti 3))
-           (w0 (i64-vec-ref cm mb))
-           (pend (fxand w0 134217727)))
+           (mb (fxshl ti 3))
+           (pend (i32-vec-ref cm (fx+ mb 1))))
       (if (or (fx>= pos pend) (fx>= (fxshr e 35) target))
         e
-        (let* ((pstart (fxshr w0 27))
-               (w1 (i64-vec-ref cm (fx+ mb 1)))
-               (bstart (fxshr w1 27))
-               (bend (fxand w1 134217727))
+        (let* ((pstart (i32-vec-ref cm mb))
+               (bstart (i32-vec-ref cm (fx+ mb 2)))
+               (bend (i32-vec-ref cm (fx+ mb 3)))
                (blk (fx+ bstart (fxshr (fx- pos pstart) 6)))
-               (bdoc (bmwenv-bdoc env))
-               (nb (cond
-                     ((fx>= blk bend) bend)
-                     ((fx>= (i32-vec-ref bdoc blk) target) blk)
-                     (t (seek-blk-ge bdoc (fx+ blk 1) bend target)))))
+               (nb (blk-ge bdoc blk bend target)))
           (if (fx>= nb bend)
             (pack-cur (doc-sentinel) ti pend)
-            (let* ((pdocs (bmwenv-pdocs env))
-                   (blk-lo (fx+ pstart (fxshl (fx- nb bstart) 6)))
-                   (lo (if (fx> blk-lo pos) blk-lo (fx+ pos 1)))
-                   (hi (lim/min-i64 (fx+ blk-lo 64) pend))
-                   (npos (if (and (fx< lo hi) (fx>= (i32-vec-ref pdocs lo) target))
-                           lo
-                           (bsearch-ge pdocs lo hi target))))
+            (let ((npos (pos-in-blk pdocs pstart pend (fx- nb bstart) pos target)))
               (if (fx< npos pend)
                 (pack-cur (i32-vec-ref pdocs npos) ti npos)
                 (pack-cur (doc-sentinel) ti pend))))))))
 
-  ;; Advances cursors cs[r..piv] by 1 (1 write per cursor!) and re-sorts cs.
-  (def- advance-pivot-all ((env BmwEnv) (cs !i64-vec) (r i64) (piv i64)) -> !i64-vec
+  ;; Advances cursors cs[r..piv] by 1 posting (6 direct typed params, zero struct checks) and re-sorts cs.
+  (def- advance-pivot-all ((pdocs i32-vec) (cm i32-vec) (cs !i64-vec) (r i64) (piv i64) (q i64)) -> !i64-vec
     (if (fx> r piv)
-      (sort-cs cs (bmwenv-q env) 1)
-      (let ((nv (next-one-val env (i64-vec-ref cs r))))
-        (advance-pivot-all env (i64-vec-set cs r nv) (fx+ r 1) piv))))
+      (sort-cs cs q 1)
+      (let* ((e (i64-vec-ref cs r))
+             (ti (fxand (fxshr e 27) 255))
+             (npos (fx+ (fxand e 134217727) 1))
+             (pend (i32-vec-ref cm (fx+ (fxshl ti 3) 1)))
+             (nv (if (fx>= npos pend)
+                   (pack-cur (doc-sentinel) ti pend)
+                   (pack-cur (i32-vec-ref pdocs npos) ti npos))))
+        (advance-pivot-all pdocs cm (i64-vec-set cs r nv) (fx+ r 1) piv q))))
 
-  ;; Sifts up top-k min-heap using pending (id, sc) stored at slot k; refreshes thrq when heap becomes full.
-  (def- bmw-sift-up ((env BmwEnv) (cs !i64-vec) (hids !i32-vec) (hscs !f64-vec) (hlen i64) (pos i64)) -> (list core/Bm25Hit)
-    (let* ((k (bmwenv-k env))
-           (id (i32-vec-ref hids k))
-           (sc (f64-vec-ref hscs k)))
-      (if (fx<= pos 0)
-        (let* (((hi1 !i32-vec) (i32-vec-set hids 0 id))
-               ((hs1 !f64-vec) (f64-vec-set hscs 0 sc))
-               (thrq (if (fx= hlen k) (thr-to-q14 (f64-vec-ref hs1 0)) 0)))
-          (bmw-loop env cs hi1 hs1 hlen thrq))
-        (let* ((par (fxshr (fx- pos 1) 1))
-               (pid (i32-vec-ref hids par))
-               (psc (f64-vec-ref hscs par)))
-          (if (worse-local? sc id psc pid)
-            (bmw-sift-up env cs (i32-vec-set hids pos pid) (f64-vec-set hscs pos psc) hlen par)
-            (let* (((hi1 !i32-vec) (i32-vec-set hids pos id))
-                   ((hs1 !f64-vec) (f64-vec-set hscs pos sc))
-                   (thrq (if (fx= hlen k) (thr-to-q14 (f64-vec-ref hs1 0)) 0)))
-              (bmw-loop env cs hi1 hs1 hlen thrq)))))))
-
-  ;; Sifts down full top-k min-heap using pending (id, sc) stored at slot k; refreshes thrq on completion.
-  (def- bmw-sift-down ((env BmwEnv) (cs !i64-vec) (hids !i32-vec) (hscs !f64-vec) (hlen i64) (pos i64)) -> (list core/Bm25Hit)
-    (let* ((k (bmwenv-k env))
-           (id (i32-vec-ref hids k))
-           (sc (f64-vec-ref hscs k))
-           (left (fx+ (fxshl pos 1) 1)))
-      (if (fx>= left hlen)
-        (let* (((hi1 !i32-vec) (i32-vec-set hids pos id))
-               ((hs1 !f64-vec) (f64-vec-set hscs pos sc))
-               (thrq (thr-to-q14 (f64-vec-ref hs1 0))))
-          (bmw-loop env cs hi1 hs1 hlen thrq))
-        (let* ((right (fx+ left 1))
-               (lid (i32-vec-ref hids left))
-               (lsc (f64-vec-ref hscs left))
-               (use-r (and (fx< right hlen) (worse-local? (f64-vec-ref hscs right) (i32-vec-ref hids right) lsc lid)))
-               (ch (if use-r right left))
-               (cid (if use-r (i32-vec-ref hids right) lid))
-               (csc (if use-r (f64-vec-ref hscs right) lsc)))
-          (if (worse-local? csc cid sc id)
-            (bmw-sift-down env cs (i32-vec-set hids pos cid) (f64-vec-set hscs pos csc) hlen ch)
-            (let* (((hi1 !i32-vec) (i32-vec-set hids pos id))
-                   ((hs1 !f64-vec) (f64-vec-set hscs pos sc))
-                   (thrq (thr-to-q14 (f64-vec-ref hs1 0))))
-              (bmw-loop env cs hi1 hs1 hlen thrq)))))))
-
-  ;; Single-pass canonical exact f64 scoring AND advancing of aligned cursors cs[0..piv], then re-sorting cs.
-  (def- bmw-score-adv ((env BmwEnv) (r i64) (piv i64) (pdoc i64) (thrq i64)
-                       (cs !i64-vec) (hids !i32-vec) (hscs !f64-vec) (hlen i64)) -> (list core/Bm25Hit)
-    (let ((k (bmwenv-k env)))
+  ;; Sums exact canonical BM25 score across aligned cursors cs[r..piv] (6 direct typed params, unboxed f64 CC).
+  ;; Packs piv at bit 9 so r=0..256 never carries into piv on max-query-terms=256 queries.
+  (def- score-aligned ((ptfs i32-vec) (ik1s f64-vec) (cs &i64-vec) (rpiv i64) (dnorm f64) (acc f64)) -> f64
+    (let ((r (fxand rpiv 511))
+          (piv (fxshr rpiv 9)))
       (if (fx> r piv)
-        (let* (((cs1 !i64-vec) (sort-cs cs (bmwenv-q env) 1))
-               (sc (f64-vec-ref hscs k)))
-          (cond
-            ((fx< hlen k) (bmw-sift-up env cs1 (i32-vec-set hids k pdoc) hscs (fx+ hlen 1) hlen))
-            ((worse-local? (f64-vec-ref hscs 0) (i32-vec-ref hids 0) sc pdoc)
-             (bmw-sift-down env cs1 (i32-vec-set hids k pdoc) hscs hlen 0))
-            (t (bmw-loop env cs1 hids hscs hlen thrq))))
+        acc
         (let* ((e (i64-vec-ref cs r))
                (ti (fxand (fxshr e 27) 255))
                (pos (fxand e 134217727))
-               (ftf (f64 (i32-vec-ref (bmwenv-ptfs env) pos)))
-               (dnorm (f64-vec-ref (bmwenv-dnorms env) pdoc))
-               (ik1 (f64-vec-ref (bmwenv-ik1s env) ti))
-               (acc (f64+ (f64-vec-ref hscs k) (f64/ (f64* ik1 ftf) (f64+ ftf dnorm))))
-               (nv (next-one-val env e))
-               ((cs1 !i64-vec) (i64-vec-set cs r nv))
-               ((hscs1 !f64-vec) (f64-vec-set hscs k acc)))
-          (bmw-score-adv env (fx+ r 1) piv pdoc thrq cs1 hids hscs1 hlen)))))
+               (ftf (f64 (i32-vec-ref ptfs pos)))
+               (ik1 (f64-vec-ref ik1s ti))
+               (nacc (f64+ acc (f64/ (f64* ik1 ftf) (f64+ ftf dnorm)))))
+          (score-aligned ptfs ik1s cs (fx+ rpiv 1) dnorm nacc)))))
 
-  ;; Picks shortest behind cursor in cs[0..piv-1], seeks it to >= pdoc, bubbles it right into sorted position!
-  (def- bmw-pick-behind ((env BmwEnv) (r i64) (piv i64) (pdoc i64) (best-r i64) (best-rem i64) (thrq i64)
-                         (cs !i64-vec) (hids !i32-vec) (hscs !f64-vec) (hlen i64)) -> (list core/Bm25Hit)
-    (if (fx>= r piv)
-      (let* ((nv (seek-val env (i64-vec-ref cs best-r) pdoc))
-             ((cs1 !i64-vec) (bubble-right cs best-r (fx- (bmwenv-q env) 1) nv)))
-        (bmw-loop env cs1 hids hscs hlen thrq))
+  ;; Picks behind cursor in cs[0..r] with smallest remaining postings (6 params, zero spills; <= keeps lowest index).
+  (def- pick-shortest-behind ((cm i32-vec) (cs &i64-vec) (r i64) (pdoc i64) (best-r i64) (best-rem i64)) -> i64
+    (if (fx< r 0)
+      best-r
       (let* ((e (i64-vec-ref cs r))
-             (d (fxshr e 35))
-             (ti (fxand (fxshr e 27) 255))
-             (pos (fxand e 134217727))
-             (rem (fx- (fxand (i64-vec-ref (bmwenv-cmeta env) (fx* ti 3)) 134217727) pos)))
-        (if (and (fx< d pdoc) (fx< rem best-rem))
-          (bmw-pick-behind env (fx+ r 1) piv pdoc r rem thrq cs hids hscs hlen)
-          (bmw-pick-behind env (fx+ r 1) piv pdoc best-r best-rem thrq cs hids hscs hlen)))))
+             (d (fxshr e 35)))
+        (if (fx< d pdoc)
+          (let* ((ti (fxand (fxshr e 27) 255))
+                 (pos (fxand e 134217727))
+                 (rem (fx- (i32-vec-ref cm (fx+ (fxshl ti 3) 1)) pos)))
+            (if (fx<= rem best-rem)
+              (pick-shortest-behind cm cs (fx- r 1) pdoc r rem)
+              (pick-shortest-behind cm cs (fx- r 1) pdoc best-r best-rem)))
+          (pick-shortest-behind cm cs (fx- r 1) pdoc best-r best-rem)))))
 
-  ;; Evaluates aligned pivot or advances shortest behind cursor.
-  (def- bmw-eval-or-align ((env BmwEnv) (piv i64) (pdoc i64) (thrq i64)
-                           (cs !i64-vec) (hids !i32-vec) (hscs !f64-vec) (hlen i64)) -> (list core/Bm25Hit)
-    (if (fx= (fxshr (i64-vec-ref cs 0) 35) pdoc)
-      (let ((filt (bmwenv-filt env)))
-        (if (and (not (null filt)) (not (funcall filt pdoc)))
-          (bmw-loop env (advance-pivot-all env cs 0 piv) hids hscs hlen thrq)
-          (bmw-score-adv env 0 piv pdoc thrq cs hids (f64-vec-set hscs (bmwenv-k env) 0.0) hlen)))
-      (bmw-pick-behind env 0 piv pdoc 0 (doc-sentinel) thrq cs hids hscs hlen)))
-
-  ;; Pure fixnum Q14 Block-Max check over sorted cursors cs[0..piv]; on shallow skip, seeks & bubbles pick-r!
-  (def- bmw-check-bmax ((env BmwEnv) (r i64) (piv i64) (pdoc i64) (thrq i64)
-                        (bmq i64) (safe-end i64) (pick-r i64) (pick-rem i64)
-                        (cs !i64-vec) (hids !i32-vec) (hscs !f64-vec) (hlen i64)) -> (list core/Bm25Hit)
-    (if (fx> r piv)
-      (if (fx< bmq thrq)
-        (let* ((target (if (fx< safe-end (doc-sentinel)) (fx+ safe-end 1) (doc-sentinel)))
-               (nv (seek-val env (i64-vec-ref cs pick-r) target))
-               ((cs1 !i64-vec) (bubble-right cs pick-r (fx- (bmwenv-q env) 1) nv)))
-          (bmw-loop env cs1 hids hscs hlen thrq))
-        (bmw-eval-or-align env piv pdoc thrq cs hids hscs hlen))
+  ;; Picks cursor in cs[0..r] with smallest remaining postings for shallow skip (5 params, zero spills).
+  (def- pick-shortest-up-to ((cm i32-vec) (cs &i64-vec) (r i64) (best-r i64) (best-rem i64)) -> i64
+    (if (fx< r 0)
+      best-r
       (let* ((e (i64-vec-ref cs r))
              (ti (fxand (fxshr e 27) 255))
              (pos (fxand e 134217727))
-             (cm (bmwenv-cmeta env))
-             (mb (fx* ti 3))
-             (w0 (i64-vec-ref cm mb))
-             (w1 (i64-vec-ref cm (fx+ mb 1)))
-             (pstart (fxshr w0 27))
-             (pend (fxand w0 134217727))
-             (bstart (fxshr w1 27))
-             (bend (fxand w1 134217727))
-             (qtf (i64-vec-ref cm (fx+ mb 2)))
+             (rem (fx- (i32-vec-ref cm (fx+ (fxshl ti 3) 1)) pos)))
+        (if (fx<= rem best-rem)
+          (pick-shortest-up-to cm cs (fx- r 1) r rem)
+          (pick-shortest-up-to cm cs (fx- r 1) best-r best-rem)))))
+
+  ;; Read-only Q14 Block-Max check over cs[r..0] (direct typed params: zero struct checks); returns -1 or safe-end >= 0.
+  (def- check-bmax ((cs &i64-vec) (cm i32-vec) (bdoc i32-vec) (bq i32-vec)
+                    (r i64) (pdoc i64) (need i64) (safe-end i64)) -> i64
+    (if (fx< r 0)
+      safe-end
+      (let* ((e (i64-vec-ref cs r))
+             (ti (fxand (fxshr e 27) 255))
+             (pos (fxand e 134217727))
+             (mb (fxshl ti 3))
+             (pstart (i32-vec-ref cm mb))
+             (bstart (i32-vec-ref cm (fx+ mb 2)))
+             (bend (i32-vec-ref cm (fx+ mb 3)))
              (blk (fx+ bstart (fxshr (fx- pos pstart) 6)))
-             (bdoc (bmwenv-bdoc env))
-             (nb (cond
-                   ((fx>= blk bend) bend)
-                   ((fx>= (i32-vec-ref bdoc blk) pdoc) blk)
-                   (t (seek-blk-ge bdoc (fx+ blk 1) bend pdoc))))
-             (rem (fx- pend pos))
-             (npick-r (if (fx< rem pick-rem) r pick-r))
-             (npick-rem (if (fx< rem pick-rem) rem pick-rem)))
+             (nb (blk-ge bdoc blk bend pdoc)))
         (if (fx>= nb bend)
-          (bmw-check-bmax env (fx+ r 1) piv pdoc thrq bmq safe-end npick-r npick-rem cs hids hscs hlen)
-          (let* ((bq (fx* qtf (i32-vec-ref (bmwenv-bq env) nb)))
-                 (bmd (i32-vec-ref bdoc nb))
-                 (nsafe (if (fx< bmd safe-end) bmd safe-end)))
-            (bmw-check-bmax env (fx+ r 1) piv pdoc thrq (fx+ bmq bq) nsafe npick-r npick-rem cs hids hscs hlen))))))
+          (check-bmax cs cm bdoc bq (fx- r 1) pdoc need safe-end)
+          (let ((need1 (fx- need (fx* (i32-vec-ref cm (fx+ mb 4)) (i32-vec-ref bq nb)))))
+            (if (fx<= need1 0)
+              -1
+              (let ((bmd (i32-vec-ref bdoc nb)))
+                (check-bmax cs cm bdoc bq (fx- r 1) pdoc need1 (if (fx< bmd safe-end) bmd safe-end)))))))))
 
-  ;; Extends pivot right past equal doc-ids; skips block-max check when thrq == 0.
-  (def- bmw-extend-pivot ((env BmwEnv) (piv i64) (pdoc i64) (thrq i64)
-                          (cs !i64-vec) (hids !i32-vec) (hscs !f64-vec) (hlen i64)) -> (list core/Bm25Hit)
-    (let ((q (bmwenv-q env)))
-      (cond
-        ((and (fx< (fx+ piv 1) q) (fx= (fxshr (i64-vec-ref cs (fx+ piv 1)) 35) pdoc))
-         (bmw-extend-pivot env (fx+ piv 1) pdoc thrq cs hids hscs hlen))
-        ((fx<= thrq 0)
-         (bmw-eval-or-align env piv pdoc thrq cs hids hscs hlen))
-        (t
-         (let ((init-safe (if (fx< (fx+ piv 1) q)
-                            (fx- (fxshr (i64-vec-ref cs (fx+ piv 1)) 35) 1)
-                            (fx- (doc-sentinel) 1))))
-           (bmw-check-bmax env 0 piv pdoc thrq 0 init-safe 0 (doc-sentinel) cs hids hscs hlen))))))
+  ;; Extends pivot right past equal doc-ids (4 params, zero spills).
+  (def- extend-pivot-idx ((cs &i64-vec) (piv i64) (pdoc i64) (q i64)) -> i64
+    (let ((np (fx+ piv 1)))
+      (if (and (fx< np q) (fx= (fxshr (i64-vec-ref cs np) 35) pdoc))
+        (extend-pivot-idx cs np pdoc q)
+        piv)))
 
-  ;; Pure fixnum Q14 pivot search over already-sorted packed cursors cs[0..q-1]!
-  (def- bmw-find-pivot ((env BmwEnv) (r i64) (accq i64) (thrq i64)
-                        (cs !i64-vec) (hids !i32-vec) (hscs !f64-vec) (hlen i64)) -> (list core/Bm25Hit)
-    (if (fx>= r (bmwenv-q env))
-      (drain-loop hids hscs hlen nil)
+  ;; Pure fixnum Q14 pivot search over sorted cs[0..q-1] (6 params, zero spills); returns extended piv or -1 when done.
+  (def- find-pivot-idx ((cs &i64-vec) (cm i32-vec) (q i64) (r i64) (accq i64) (thrq i64)) -> i64
+    (if (fx>= r q)
+      -1
       (let* ((e (i64-vec-ref cs r))
              (d (fxshr e 35)))
         (if (fx>= d (doc-sentinel))
-          (drain-loop hids hscs hlen nil)
+          -1
           (let* ((ti (fxand (fxshr e 27) 255))
-                 (nacc (fx+ accq (i64-vec-ref (bmwenv-tmaxq env) ti))))
+                 (nacc (fx+ accq (i32-vec-ref cm (fx+ (fxshl ti 3) 5)))))
             (if (fx>= nacc thrq)
-              (bmw-extend-pivot env r d thrq cs hids hscs hlen)
-              (bmw-find-pivot env (fx+ r 1) nacc thrq cs hids hscs hlen)))))))
+              (extend-pivot-idx cs r d q)
+              (find-pivot-idx cs cm q (fx+ r 1) nacc thrq)))))))
 
-  ;; Main multi-term Block-Max WAND loop (cs is kept sorted by bubble-right / sort-cs!).
+  ;; Main multi-term Block-Max WAND loop (6 params, 100% self-tail-recursive using shared top-k heap helpers).
   (def- bmw-loop ((env BmwEnv) (cs !i64-vec) (hids !i32-vec) (hscs !f64-vec) (hlen i64) (thrq i64)) -> (list core/Bm25Hit)
-    (bmw-find-pivot env 0 0 thrq cs hids hscs hlen))
+    (let* ((q (bmwenv-q env))
+           (cm (bmwenv-cmeta env))
+           (piv (find-pivot-idx cs cm q 0 0 thrq)))
+      (if (fx< piv 0)
+        (drain-loop hids hscs hlen nil)
+        (let* ((pdocs (bmwenv-pdocs env))
+               (bdoc (bmwenv-bdoc env))
+               (pdoc (fxshr (i64-vec-ref cs piv) 35))
+               (safe-end (if (fx<= thrq 0)
+                           -1
+                           (let ((init-safe (if (fx< (fx+ piv 1) q)
+                                              (fx- (fxshr (i64-vec-ref cs (fx+ piv 1)) 35) 1)
+                                              (fx- (doc-sentinel) 1))))
+                             (check-bmax cs cm bdoc (bmwenv-bq env) piv pdoc thrq init-safe)))))
+          (cond
+            ((fx>= safe-end 0)
+             (let* ((pick-r (pick-shortest-up-to cm cs piv 0 (doc-sentinel)))
+                    (target (if (fx< safe-end (doc-sentinel)) (fx+ safe-end 1) (doc-sentinel)))
+                    (nv (seek-val pdocs bdoc cm (i64-vec-ref cs pick-r) target))
+                    ((cs1 !i64-vec) (bubble-right cs pick-r (fx- q 1) nv)))
+               (bmw-loop env cs1 hids hscs hlen thrq)))
+            ((fx= (fxshr (i64-vec-ref cs 0) 35) pdoc)
+             (let ((filt (bmwenv-filt env)))
+               (if (and (not (null filt)) (not (funcall filt pdoc)))
+                 (bmw-loop env (advance-pivot-all pdocs cm cs 0 piv q) hids hscs hlen thrq)
+                 (let* ((k (bmwenv-k env))
+                        (dnorm (f64-vec-ref (bmwenv-dnorms env) pdoc))
+                        (sc (score-aligned (bmwenv-ptfs env) (bmwenv-ik1s env) cs (fxshl piv 9) dnorm 0.0))
+                        ((cs1 !i64-vec) (advance-pivot-all pdocs cm cs 0 piv q)))
+                   (if (and (fx= hlen k) (not (worse? (f64-vec-ref hscs 0) (i32-vec-ref hids 0) sc pdoc)))
+                     (bmw-loop env cs1 hids hscs hlen thrq)
+                     (let* (((hs0 !f64-vec) (f64-vec-set hscs k sc))
+                            (plan (heap-plan hids hs0 k hlen pdoc))
+                            ((hi1 !i32-vec) (heap-apply-i32 hids hlen plan pdoc))
+                            ((hs1 !f64-vec) (heap-apply-f64 hs0 k hlen plan))
+                            (nh (if (fx< hlen k) (fx+ hlen 1) hlen))
+                            (nt (if (fx= nh k) (thr-to-q14-root hs1) 0)))
+                       (bmw-loop env cs1 hi1 hs1 nh nt)))))))
+            (t
+             (let* ((best-r (if (fx= piv 1) 0 (pick-shortest-behind cm cs (fx- piv 1) pdoc 0 (doc-sentinel))))
+                    (nv (seek-val pdocs bdoc cm (i64-vec-ref cs best-r) pdoc))
+                    ((cs1 !i64-vec) (bubble-right cs best-r (fx- q 1) nv)))
+               (bmw-loop env cs1 hids hscs hlen thrq))))))))
+
+  ;; Constructs Term2 scalar bundle for one query term (tid . qtf).
+  (def- make-term2-for ((idx core/Bm25Index) (qt (pair i64 i64))) -> Term2
+    (let* ((tid (car qt))
+           (qtf (cdr qt))
+           (po (core/bm25index-term-post-off idx))
+           (bo (core/bm25index-term-blk-off idx))
+           (r (fx* qtf (i32-vec-ref (core/bm25index-term-max-q idx) tid)))
+           (tmq (if (fx> r 2147483647) 2147483647 r))
+           (ik1 (f64* (f64 qtf) (f64-vec-ref (core/bm25index-term-idf-k1 idx) tid))))
+      (make-term2 (i32-vec-ref po tid) (i32-vec-ref po (fx+ tid 1))
+                  (i32-vec-ref bo tid) (i32-vec-ref bo (fx+ tid 1)) qtf tmq ik1)))
+
+  ;; Symmetric 100% self-tail-recursive 2-term Block-Max WAND loop (maintains doc0 <= doc1, unified pair/align arm).
+  (def- bmw2-loop ((pdocs i32-vec) (ptfs i32-vec) (bdoc i32-vec) (bq i32-vec) (dnorms f64-vec)
+                   (k i64) (filt (? (fn (i64) bool)))
+                   (t0 Term2) (pos0 i64) (doc0 i64) (blk0 i64)
+                   (t1 Term2) (pos1 i64) (doc1 i64) (blk1 i64)
+                   (hids !i32-vec) (hscs !f64-vec) (hlen i64) (thrq i64)) -> (list core/Bm25Hit)
+    (if (fx> doc0 doc1)
+      (bmw2-loop pdocs ptfs bdoc bq dnorms k filt t1 pos1 doc1 blk1 t0 pos0 doc0 blk0 hids hscs hlen thrq)
+      (let ((p0e (term2-pe t0)) (b0e (term2-be t0)) (tmq0 (term2-tmq t0)))
+        (if (and (fx< doc0 doc1) (fx>= tmq0 thrq))
+          (let* ((nb0 (blk-ge bdoc blk0 b0e doc0))
+                 (bmd0 (i32-vec-ref bdoc nb0)))
+            (if (and (fx> thrq 0) (fx< (fx* (term2-qtf t0) (i32-vec-ref bq nb0)) thrq))
+              (let* ((nblk (if (fx< bmd0 doc1) (fx+ nb0 1) nb0))
+                     (np (if (fx< bmd0 doc1)
+                           (if (fx>= nblk b0e) p0e (fx+ (term2-p t0) (fxshl (fx- nblk (term2-b t0)) 6)))
+                           (pos-in-blk pdocs (term2-p t0) p0e (fx- nb0 (term2-b t0)) pos0 doc1)))
+                     (nd (if (fx< np p0e) (i32-vec-ref pdocs np) (doc-sentinel))))
+                (bmw2-loop pdocs ptfs bdoc bq dnorms k filt t0 np nd nblk t1 pos1 doc1 blk1 hids hscs hlen thrq))
+              (let* ((np0 (fx+ pos0 1)) (nd0 (if (fx< np0 p0e) (i32-vec-ref pdocs np0) (doc-sentinel))))
+                (if (and (not (null filt)) (not (funcall filt doc0)))
+                  (bmw2-loop pdocs ptfs bdoc bq dnorms k filt t0 np0 nd0 nb0 t1 pos1 doc1 blk1 hids hscs hlen thrq)
+                  (let* ((ftf0 (f64 (i32-vec-ref ptfs pos0)))
+                         (sc (f64/ (f64* (term2-ik1 t0) ftf0) (f64+ ftf0 (f64-vec-ref dnorms doc0)))))
+                    (if (and (fx= hlen k) (not (worse? (f64-vec-ref hscs 0) (i32-vec-ref hids 0) sc doc0)))
+                      (bmw2-loop pdocs ptfs bdoc bq dnorms k filt t0 np0 nd0 nb0 t1 pos1 doc1 blk1 hids hscs hlen thrq)
+                      (let* (((hs0 !f64-vec) (f64-vec-set hscs k sc))
+                             (plan (heap-plan hids hs0 k hlen doc0))
+                             ((hi1 !i32-vec) (heap-apply-i32 hids hlen plan doc0))
+                             ((hs1 !f64-vec) (heap-apply-f64 hs0 k hlen plan))
+                             (nh (if (fx< hlen k) (fx+ hlen 1) hlen))
+                             (nt (if (fx= nh k) (thr-to-q14-root hs1) 0)))
+                        (bmw2-loop pdocs ptfs bdoc bq dnorms k filt t0 np0 nd0 nb0 t1 pos1 doc1 blk1 hi1 hs1 nh nt))))))))
+          (let ((p1e (term2-pe t1)) (b1e (term2-be t1)) (tmq1 (term2-tmq t1)))
+            (if (or (fx>= doc1 (doc-sentinel)) (fx< (fx+ tmq0 tmq1) thrq))
+              (drain-loop hids hscs hlen nil)
+              (let* ((nb1 (blk-ge bdoc blk1 b1e doc1))
+                     (nb0 (blk-ge bdoc blk0 b0e doc1)))
+                (cond
+                  ((fx>= nb0 b0e)
+                   (if (fx< tmq1 thrq) (drain-loop hids hscs hlen nil)
+                     (bmw2-loop pdocs ptfs bdoc bq dnorms k filt t0 p0e (doc-sentinel) b0e t1 pos1 doc1 nb1 hids hscs hlen thrq)))
+                  ((fx< (fx+ (fx* (term2-qtf t0) (i32-vec-ref bq nb0)) (fx* (term2-qtf t1) (i32-vec-ref bq nb1))) thrq)
+                   (let* ((bmd0 (i32-vec-ref bdoc nb0)) (bmd1 (i32-vec-ref bdoc nb1)) (se (if (fx< bmd0 bmd1) bmd0 bmd1))
+                          (tgt (if (fx< se (doc-sentinel)) (fx+ se 1) (doc-sentinel))))
+                     (if (fx<= (fx- p0e pos0) (fx- p1e pos1))
+                       (let* ((r (term2-seek pdocs bdoc t0 pos0 nb0 tgt)) (np (fxshr r 27))
+                              (nd (if (fx< np p0e) (i32-vec-ref pdocs np) (doc-sentinel))))
+                         (bmw2-loop pdocs ptfs bdoc bq dnorms k filt t0 np nd (fxand r 134217727) t1 pos1 doc1 nb1 hids hscs hlen thrq))
+                       (let* ((r (term2-seek pdocs bdoc t1 pos1 nb1 tgt)) (np (fxshr r 27))
+                              (nd (if (fx< np p1e) (i32-vec-ref pdocs np) (doc-sentinel))))
+                         (bmw2-loop pdocs ptfs bdoc bq dnorms k filt t0 pos0 doc0 blk0 t1 np nd (fxand r 134217727) hids hscs hlen thrq)))))
+                  ((fx< doc0 doc1)
+                   (let* ((np0 (pos-in-blk pdocs (term2-p t0) p0e (fx- nb0 (term2-b t0)) pos0 doc1))
+                          (nd0 (if (fx< np0 p0e) (i32-vec-ref pdocs np0) (doc-sentinel))))
+                     (bmw2-loop pdocs ptfs bdoc bq dnorms k filt t0 np0 nd0 nb0 t1 pos1 doc1 nb1 hids hscs hlen thrq)))
+                  (t
+                   (let* ((np0 (fx+ pos0 1)) (np1 (fx+ pos1 1))
+                          (nd0 (if (fx< np0 p0e) (i32-vec-ref pdocs np0) (doc-sentinel)))
+                          (nd1 (if (fx< np1 p1e) (i32-vec-ref pdocs np1) (doc-sentinel))))
+                     (if (and (not (null filt)) (not (funcall filt doc0)))
+                       (bmw2-loop pdocs ptfs bdoc bq dnorms k filt t0 np0 nd0 nb0 t1 np1 nd1 nb1 hids hscs hlen thrq)
+                       (let* ((dn (f64-vec-ref dnorms doc0)) (ftf0 (f64 (i32-vec-ref ptfs pos0))) (ftf1 (f64 (i32-vec-ref ptfs pos1)))
+                              (sc (f64+ (f64/ (f64* (term2-ik1 t0) ftf0) (f64+ ftf0 dn))
+                                        (f64/ (f64* (term2-ik1 t1) ftf1) (f64+ ftf1 dn)))))
+                         (if (and (fx= hlen k) (not (worse? (f64-vec-ref hscs 0) (i32-vec-ref hids 0) sc doc0)))
+                           (bmw2-loop pdocs ptfs bdoc bq dnorms k filt t0 np0 nd0 nb0 t1 np1 nd1 nb1 hids hscs hlen thrq)
+                           (let* (((hs0 !f64-vec) (f64-vec-set hscs k sc))
+                                  (plan (heap-plan hids hs0 k hlen doc0))
+                                  ((hi1 !i32-vec) (heap-apply-i32 hids hlen plan doc0))
+                                  ((hs1 !f64-vec) (heap-apply-f64 hs0 k hlen plan))
+                                  (nh (if (fx< hlen k) (fx+ hlen 1) hlen))
+                                  (nt (if (fx= nh k) (thr-to-q14-root hs1) 0)))
+                             (bmw2-loop pdocs ptfs bdoc bq dnorms k filt t0 np0 nd0 nb0 t1 np1 nd1 nb1 hi1 hs1 nh nt)))))))))))))))
 
   ;; Runs Block-Max WAND over already-canonicalized sorted unique (tid . qtf) query terms.
   (def bm25-search-terms-bmw ((idx core/Bm25Index) (qts (list (pair i64 i64))) (k i64)
@@ -682,23 +777,42 @@
                                  (core/bm25index-blk-max-q idx) (core/bm25index-doc-norms idx)
                                  ik1 qtf p0 p1 b0 b1 keff filt)))
            (one-scan-blk oe b0 0 (i32-vec-make (fx+ keff 1) 0) (lim/f64-vec-zeros (fx+ keff 1)) 0)))
+        ((and (fx= q 2) (fx< nd (doc-sentinel))
+              (fx<= (core/bm25index-num-postings idx) 134217727)
+              (fx<= (i32-vec-len (core/bm25index-blk-max-doc idx)) 134217727))
+         (let* ((pdocs (core/bm25index-post-docs idx))
+                (t0 (make-term2-for idx (car qts)))
+                (t1 (make-term2-for idx (car (cdr qts))))
+                (p0 (term2-p t0)) (p1 (term2-p t1))
+                (d0 (if (fx< p0 (term2-pe t0)) (i32-vec-ref pdocs p0) (doc-sentinel)))
+                (d1 (if (fx< p1 (term2-pe t1)) (i32-vec-ref pdocs p1) (doc-sentinel))))
+           (bmw2-loop pdocs (core/bm25index-post-tfs idx) (core/bm25index-blk-max-doc idx)
+                      (core/bm25index-blk-max-q idx) (core/bm25index-doc-norms idx)
+                      keff filt t0 p0 d0 (term2-b t0) t1 p1 d1 (term2-b t1)
+                      (i32-vec-make (fx+ keff 1) 0) (lim/f64-vec-zeros (fx+ keff 1)) 0 0)))
         ((or (fx> q 256) (fx>= nd (doc-sentinel))
              (fx> (core/bm25index-num-postings idx) 134217727)
              (fx> (i32-vec-len (core/bm25index-blk-max-doc idx)) 134217727))
          (bm25-search-terms-exhaustive idx qts k filt))
         (t
          (let* (((cs0 !i64-vec) (sort-cs (init-packed-cs idx qts 0 (i64-vec-make q 0)) q 1))
-                (cm (init-cmeta idx qts 0 (i64-vec-make (fx* q 3) 0)))
+                (cm (init-cmeta idx qts 0 (i32-vec-make (fxshl q 3) 0)))
                 (ik1s (init-ik1s idx qts 0 (lim/f64-vec-zeros q)))
-                (tmaxq (init-tmaxq idx qts 0 (i64-vec-make q 0)))
                 (env (make-bmwenv (core/bm25index-post-docs idx) (core/bm25index-post-tfs idx)
                                   (core/bm25index-blk-max-doc idx) (core/bm25index-blk-max-q idx)
-                                  (core/bm25index-doc-norms idx) ik1s tmaxq cm q keff filt)))
+                                  (core/bm25index-doc-norms idx) ik1s cm q keff filt)))
            (bmw-loop env cs0 (i32-vec-make (fx+ keff 1) 0) (lim/f64-vec-zeros (fx+ keff 1)) 0 0))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Exhaustive DAAT BM25 scorer (reference oracle for BMW verification; works for any Q)
   ;; ---------------------------------------------------------------------------
+
+  ;; Writes 3 lanes (doc, p0, p1) for one exhaustive cursor via a single-write loop (keeps cold fallback compact).
+  (def- init-exh-lane ((cs !i32-vec) (base i64) (lane i64) (d0 i64) (p0 i64) (p1 i64)) -> !i32-vec
+    (if (fx>= lane 3)
+      cs
+      (init-exh-lane (i32-vec-set cs (fx+ base lane) (cond ((fx= lane 0) d0) ((fx= lane 1) p0) (t p1)))
+                     base (fx+ lane 1) d0 p0 p1)))
 
   ;; Initializes unpacked !i32-vec cursor array (stride 3: cur-doc, pos, pend) for arbitrary Q.
   (def- init-exh-cs ((idx core/Bm25Index) (qts (list (pair i64 i64))) (i i64) (cs !i32-vec)) -> !i32-vec
@@ -707,44 +821,8 @@
       (let* ((tid (car (car qts)))
              (p0 (i32-vec-ref (core/bm25index-term-post-off idx) tid))
              (p1 (i32-vec-ref (core/bm25index-term-post-off idx) (fx+ tid 1)))
-             (d0 (if (fx< p0 p1) (i32-vec-ref (core/bm25index-post-docs idx) p0) (doc-sentinel)))
-             (base (fx* i 3))
-             ((c1 !i32-vec) (i32-vec-set cs base d0))
-             ((c2 !i32-vec) (i32-vec-set c1 (fx+ base 1) p0)))
-        (init-exh-cs idx (cdr qts) (fx+ i 1) (i32-vec-set c2 (fx+ base 2) p1)))))
-
-  ;; Sifts up top-k min-heap during exhaustive DAAT scoring.
-  (def- exh-sift-up ((env BmwEnv) (cs !i32-vec) (hids !i32-vec) (hscs !f64-vec) (hlen i64) (pos i64)) -> (list core/Bm25Hit)
-    (let* ((k (bmwenv-k env))
-           (id (i32-vec-ref hids k))
-           (sc (f64-vec-ref hscs k)))
-      (if (fx<= pos 0)
-        (exh-min-doc env 0 (doc-sentinel) cs (i32-vec-set hids 0 id) (f64-vec-set hscs 0 sc) hlen)
-        (let* ((par (fxshr (fx- pos 1) 1))
-               (pid (i32-vec-ref hids par))
-               (psc (f64-vec-ref hscs par)))
-          (if (worse-local? sc id psc pid)
-            (exh-sift-up env cs (i32-vec-set hids pos pid) (f64-vec-set hscs pos psc) hlen par)
-            (exh-min-doc env 0 (doc-sentinel) cs (i32-vec-set hids pos id) (f64-vec-set hscs pos sc) hlen))))))
-
-  ;; Sifts down full top-k min-heap during exhaustive DAAT scoring.
-  (def- exh-sift-down ((env BmwEnv) (cs !i32-vec) (hids !i32-vec) (hscs !f64-vec) (hlen i64) (pos i64)) -> (list core/Bm25Hit)
-    (let* ((k (bmwenv-k env))
-           (id (i32-vec-ref hids k))
-           (sc (f64-vec-ref hscs k))
-           (left (fx+ (fxshl pos 1) 1)))
-      (if (fx>= left hlen)
-        (exh-min-doc env 0 (doc-sentinel) cs (i32-vec-set hids pos id) (f64-vec-set hscs pos sc) hlen)
-        (let* ((right (fx+ left 1))
-               (lid (i32-vec-ref hids left))
-               (lsc (f64-vec-ref hscs left))
-               (use-r (and (fx< right hlen) (worse-local? (f64-vec-ref hscs right) (i32-vec-ref hids right) lsc lid)))
-               (ch (if use-r right left))
-               (cid (if use-r (i32-vec-ref hids right) lid))
-               (csc (if use-r (f64-vec-ref hscs right) lsc)))
-          (if (worse-local? csc cid sc id)
-            (exh-sift-down env cs (i32-vec-set hids pos cid) (f64-vec-set hscs pos csc) hlen ch)
-            (exh-min-doc env 0 (doc-sentinel) cs (i32-vec-set hids pos id) (f64-vec-set hscs pos sc) hlen))))))
+             (d0 (if (fx< p0 p1) (i32-vec-ref (core/bm25index-post-docs idx) p0) (doc-sentinel))))
+        (init-exh-cs idx (cdr qts) (fx+ i 1) (init-exh-lane cs (fx* i 3) 0 d0 p0 p1)))))
 
   ;; Scores target doc across matching cursors ti=0..q-1 into hscs[k] and advances them.
   (def- exh-eval-doc ((env BmwEnv) (doc i64) (ti i64) (cs !i32-vec) (hids !i32-vec) (hscs !f64-vec) (hlen i64)) -> (list core/Bm25Hit)
@@ -752,13 +830,13 @@
       (if (fx>= ti (bmwenv-q env))
         (let ((filt (bmwenv-filt env))
               (sc (f64-vec-ref hscs k)))
-          (cond
-            ((and (not (null filt)) (not (funcall filt doc)))
-             (exh-min-doc env 0 (doc-sentinel) cs hids hscs hlen))
-            ((fx< hlen k) (exh-sift-up env cs (i32-vec-set hids k doc) hscs (fx+ hlen 1) hlen))
-            ((worse-local? (f64-vec-ref hscs 0) (i32-vec-ref hids 0) sc doc)
-             (exh-sift-down env cs (i32-vec-set hids k doc) hscs hlen 0))
-            (t (exh-min-doc env 0 (doc-sentinel) cs hids hscs hlen))))
+          (if (or (and (not (null filt)) (not (funcall filt doc)))
+                  (and (fx= hlen k) (not (worse? (f64-vec-ref hscs 0) (i32-vec-ref hids 0) sc doc))))
+            (exh-min-doc env 0 (doc-sentinel) cs hids hscs hlen)
+            (let* ((plan (heap-plan hids hscs k hlen doc))
+                   ((hi1 !i32-vec) (heap-apply-i32 hids hlen plan doc))
+                   ((hs1 !f64-vec) (heap-apply-f64 hscs k hlen plan)))
+              (exh-min-doc env 0 (doc-sentinel) cs hi1 hs1 (if (fx< hlen k) (fx+ hlen 1) hlen)))))
         (let* ((base (fx* ti 3))
                (d (i32-vec-ref cs base)))
           (if (fx= d doc)
@@ -796,7 +874,7 @@
                (ik1s (init-ik1s idx qts 0 (lim/f64-vec-zeros q)))
                (env (make-bmwenv (core/bm25index-post-docs idx) (core/bm25index-post-tfs idx)
                                  (core/bm25index-blk-max-doc idx) (core/bm25index-blk-max-q idx)
-                                 (core/bm25index-doc-norms idx) ik1s (i64-vec-make 0 0) (i64-vec-make 0 0) q keff filt)))
+                                 (core/bm25index-doc-norms idx) ik1s (i32-vec-make 0 0) q keff filt)))
           (exh-min-doc env 0 (doc-sentinel) cs0 (i32-vec-make (fx+ keff 1) 0) (lim/f64-vec-zeros (fx+ keff 1)) 0)))))
 
   ;; ---------------------------------------------------------------------------
