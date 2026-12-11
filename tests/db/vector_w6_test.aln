@@ -300,7 +300,18 @@
          (chk "bq1 wrapping n * dim" (rejects (vq/bq1-decode (reseal (reseal bb 20 big) 28 big)) "bad header"))
          (chk "bq1 giant dim" (rejects (vq/bq1-decode (reseal bb 20 2147483647)) "bad header"))
          (chk "pq8 wrapping n * dim" (rejects (vq/pq8-decode (reseal (reseal (reseal pb 20 big) 28 big) 36 1)) "bad header"))
-         (chk "pq8 giant m and dim" (rejects (vq/pq8-decode (reseal (reseal pb 20 big) 36 big)) "bad header")))))
+         (chk "pq8 giant m and dim" (rejects (vq/pq8-decode (reseal (reseal pb 20 big) 36 big)) "bad header"))
+         (let* ((nan4 (bytes-u32 2143289344))
+                (inf4 (bytes-u32 2139095040))
+                (patch4 (lambda ((blob str) (off i64) (w str)) -> str
+                          (let ((body (cat (sub blob 0 off) w (sub blob (+ off 4) (- (len blob) 4)))))
+                            (cat body (bytes-u32 (bytes-crc32c body 0 (len body)))))))
+                (bq-flat-off (+ 60 (* 4 (* 4 24)) (* 8 5) (* 300 3) (* 8 300)))
+                (pq-flat-off (+ 52 (* 4 (* (* 4 256) 8)) (* 300 4) (* 8 300))))
+           (and (chk "bq1 non-finite centroid NaN rejected" (rejects (vq/bq1-decode (funcall patch4 bb 60 nan4)) "non-finite"))
+                (chk "bq1 non-finite flat Inf rejected" (rejects (vq/bq1-decode (funcall patch4 bb bq-flat-off inf4)) "non-finite"))
+                (chk "pq8 non-finite centroid Inf rejected" (rejects (vq/pq8-decode (funcall patch4 pb 52 inf4)) "non-finite"))
+                (chk "pq8 non-finite flat NaN rejected" (rejects (vq/pq8-decode (funcall patch4 pb pq-flat-off nan4)) "non-finite")))))))
 
 ;; True when every row of k ids is strictly ascending (all distances tie exactly).
 (def- rows-asc ((v i64-vec) (k i64) (i i64)) -> bool
