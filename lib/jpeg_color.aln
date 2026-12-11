@@ -515,26 +515,36 @@
   ;; Modes: 0=gray, 1=ycc444, 2=ycc420, 3=ycc-gen, 4=rgb, 5=cmyk, 6=ycck, 7=ycc422.
   (def render-color-strip-window ((planes (vec i32-vec)) (geom i64-vec) (ybases i64-vec) (tabs YccTabs)
                                   (mode i64) (w i64) (y i64) (ye i64) (sb !strbuf)) -> str
-    (if (or (fx= mode 0) (fx= mode 1) (and (fx= mode 2) (fx> (i64-vec-ref geom 6) 2)))
-      (let* ((drow (if (fx= mode 0) w (fx* w 3)))
-             (nb (fx* (fx- ye y) drow))
-             (uv (render-fast-u8-loop (vec-ref planes 0) (vec-ref planes 1) (vec-ref planes 2)
-                                      (ycctabs-crt tabs) (ycctabs-cbt tabs) (ycctabs-ctab tabs)
-                                      geom ybases mode w drow y ye 0 (u8-vec-make nb 0))))
-        (strbuf-to-str (strbuf-push-str! sb (bytes-from-tvec uv 0 nb))))
-      (render-slow-sb-loop planes geom ybases tabs mode w y ye sb)))
+    (cond
+      ((fx>= y ye) (strbuf-to-str sb))
+      ((or (fx= mode 0) (fx= mode 1) (and (fx= mode 2) (fx> (i64-vec-ref geom 6) 2)))
+       (let* ((p0 (vec-ref planes 0))
+              (p1 (if (fx= mode 0) p0 (vec-ref planes 1)))
+              (p2 (if (fx= mode 0) p0 (vec-ref planes 2)))
+              (drow (if (fx= mode 0) w (fx* w 3)))
+              (nb (fx* (fx- ye y) drow))
+              (uv (render-fast-u8-loop p0 p1 p2
+                                       (ycctabs-crt tabs) (ycctabs-cbt tabs) (ycctabs-ctab tabs)
+                                       geom ybases mode w drow y ye 0 (u8-vec-make nb 0))))
+         (strbuf-to-str (strbuf-push-str! sb (bytes-from-tvec uv 0 nb)))))
+      (t (render-slow-sb-loop planes geom ybases tabs mode w y ye sb))))
 
   ;; Renders rows [y0 .. y1) directly into a fresh u8-vec (zero strbuf overhead for gray/4:4:4/4:2:0).
   (def render-color-strip-u8 ((planes (vec i32-vec)) (geom i64-vec) (ybases i64-vec) (tabs YccTabs)
                               (mode i64) (w i64) (drow i64) (y0 i64) (y1 i64)) -> u8-vec
-    (let ((nb (fx* (fx- y1 y0) drow)))
-      (if (or (fx= mode 0) (fx= mode 1) (and (fx= mode 2) (fx> (i64-vec-ref geom 6) 2)))
-        (render-fast-u8-loop (vec-ref planes 0) (vec-ref planes 1) (vec-ref planes 2)
-                             (ycctabs-crt tabs) (ycctabs-cbt tabs) (ycctabs-ctab tabs)
-                             geom ybases mode w drow y0 y1 0 (u8-vec-make nb 0))
-        (let* ((st (render-slow-sb-loop planes geom ybases tabs mode w y0 y1 (strbuf-new nb)))
-               ((uv !u8-vec) (u8-vec-copy-str (u8-vec-make nb 0) 0 st)))
-          (ops/freeze-u8-local uv)))))
+    (if (fx>= y0 y1)
+      (u8-vec-make 0 0)
+      (let ((nb (fx* (fx- y1 y0) drow)))
+        (if (or (fx= mode 0) (fx= mode 1) (and (fx= mode 2) (fx> (i64-vec-ref geom 6) 2)))
+          (let* ((p0 (vec-ref planes 0))
+                 (p1 (if (fx= mode 0) p0 (vec-ref planes 1)))
+                 (p2 (if (fx= mode 0) p0 (vec-ref planes 2))))
+            (render-fast-u8-loop p0 p1 p2
+                                 (ycctabs-crt tabs) (ycctabs-cbt tabs) (ycctabs-ctab tabs)
+                                 geom ybases mode w drow y0 y1 0 (u8-vec-make nb 0)))
+          (let* ((st (render-slow-sb-loop planes geom ybases tabs mode w y0 y1 (strbuf-new nb)))
+                 ((uv !u8-vec) (u8-vec-copy-str (u8-vec-make nb 0) 0 st)))
+            (ops/freeze-u8-local uv))))))
 
   ;; Renders chunked output strips (each <= 32 MiB) for decoded JPEGs exceeding 256 MiB.
   (def- render-chunked ((planes (vec i32-vec)) (geom i64-vec) (yb0 i64-vec) (tabs YccTabs) (mode i64)
