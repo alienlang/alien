@@ -76,28 +76,30 @@
           (res/Err "smoothing: numerical overflow")))))
 
   ;; Propagates the additive innovation impulse response. Relative-scale multiplicative intervals are approximate.
-  (def- emit ((fit Fit) (gain Gains) (phase i64) (i i64) (scale f64) (multiplier f64) (v f64)
+  (def- emit ((season f64-vec) (p i64) (lvl f64) (trd f64) (a f64) (gb f64) (gg f64) (mult bool)
+              (phase i64) (i i64) (hf f64) (scale f64) (multiplier f64) (v f64)
               (mid !f64-vec) (lo !f64-vec) (hi !f64-vec)) -> (res/Result Forecast str)
     (if (fx= i (f64-vec-len mid)) (res/Ok (make-forecast mid lo hi scale))
-      (let* ((season (fit-season fit)) (p (f64-vec-len season)) (mult (gains-mult gain)) (h (fx+ i 1))
-             (base (f64+ (fit-level fit) (f64* (f64 h) (fit-trend fit))))
+      (let* ((h (fx+ i 1))
+             (base (f64+ lvl (f64* hf trd)))
              (s (if (fx= p 0) 0.0 (f64-vec-ref season phase)))
              (y (if mult (f64* base s) (f64+ base s)))
              (radius (f64* multiplier (f64* (f64sqrt v) (if mult (f64* scale y) scale))))
-             (a (gains-a gain))
-             (season-gain (if (and (fx> p 0) (fx= (fxmod h p) 0)) (f64* (f64- 1.0 a) (gains-g gain)) 0.0))
-             (response (f64+ (f64* a (f64+ 1.0 (f64* (gains-b gain) (f64 h)))) season-gain))
+             (season-gain (if (and (fx> p 0) (fx= (fxmod h p) 0)) (f64* (f64- 1.0 a) gg) 0.0))
+             (response (f64+ (f64* a (f64+ 1.0 (f64* gb hf))) season-gain))
              (lower (f64- y radius)) (upper (f64+ y radius)) (j (fx+ phase 1)))
-        (if (and (num/finite? lower) (num/finite? upper) (or (not mult) (f64> y 0.0)))
-          (emit fit gain (if (fx>= j p) 0 j) h scale multiplier (f64+ v (num/square response))
+        (if (and (f64= (f64+ (f64- lower lower) (f64- upper upper)) 0.0) (or (not mult) (f64> y 0.0)))
+          (emit season p lvl trd a gb gg mult (if (fx>= j p) 0 j) h (f64+ hf 1.0) scale multiplier
+            (f64+ v (f64* response response))
             (f64-vec-set mid i y) (f64-vec-set lo i lower) (f64-vec-set hi i upper))
           (res/Err "smoothing: non-finite interval or nonpositive multiplicative forecast")))))
 
   ;; Creates equally sized point and interval buffers and computes the RMS residual scale.
   (def- forecast ((fit Fit) (g Gains) (n i64) (h i64) (z f64)) -> (res/Result Forecast str)
-    (let* ((p (f64-vec-len (fit-season fit))) (k (fit-count fit))
+    (let* ((season (fit-season fit)) (p (f64-vec-len season)) (k (fit-count fit))
            (scale (if (fx= k 0) 0.0 (f64sqrt (f64/ (fit-sse fit) (f64 k))))))
-      (emit fit g (if (fx= p 0) 0 (fxmod n p)) 0 scale z 1.0
+      (emit season p (fit-level fit) (fit-trend fit) (gains-a g) (gains-b g) (gains-g g) (gains-mult g)
+        (if (fx= p 0) 0 (fxmod n p)) 0 1.0 scale z 1.0
         (f64-vec-make h 0.0) (f64-vec-make h 0.0) (f64-vec-make h 0.0))))
 
   ;; Validates parameters, workspace, and series before initialization.

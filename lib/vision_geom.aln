@@ -190,28 +190,15 @@
       col
       (rs-pack-col src sw (fx+ o sw) (fx+ i 1) n (f64-vec-set col i (f64 (u8-vec-ref src o))))))
 
-  ;; Packs four adjacent source columns per pass so each row touches one cache line with no per-row multiply.
-  (def- rs-pack-4cols ((src u8-vec) (sw i64) (o i64) (i i64) (n i64)
-                       (c0 !f64-vec) (c1 !f64-vec) (c2 !f64-vec) (c3 !f64-vec)) -> (tuple f64-vec f64-vec f64-vec f64-vec)
-    (if (fx>= i n)
-      (vec c0 c1 c2 c3)
-      (let ((v0 (f64 (u8-vec-ref src o)))
-            (v1 (f64 (u8-vec-ref src (fx+ o 1))))
-            (v2 (f64 (u8-vec-ref src (fx+ o 2))))
-            (v3 (f64 (u8-vec-ref src (fx+ o 3)))))
-        (rs-pack-4cols src sw (fx+ o sw) (fx+ i 1) n
-                       (f64-vec-set c0 i v0) (f64-vec-set c1 i v1)
-                       (f64-vec-set c2 i v2) (f64-vec-set c3 i v3)))))
-
-  ;; Packs source columns [sx0, sx1) over rows [sy0, sy1) four columns at a time into 4-lane-aligned column vectors.
+  ;; Packs source columns [sx0, sx1) over rows [sy0, sy1) four columns at a time via shared c/pack-u8-4cols-span.
   (def- rs-pack-cols-span ((src u8-vec) (sw i64) (sx0 i64) (sx i64) (sx1 i64) (sy0 i64) (sy1 i64)
                            (mh4 i64) (dst (!vec f64-vec))) -> (vec f64-vec)
     (cond
       ((fx>= sx sx1) dst)
       ((fx<= (fx+ sx 4) sx1)
-       (let* ((q (rs-pack-4cols src sw (fx+ (fx* sy0 sw) sx) 0 (fx- sy1 sy0)
-                                (f64-vec-make mh4 0.0) (f64-vec-make mh4 0.0)
-                                (f64-vec-make mh4 0.0) (f64-vec-make mh4 0.0)))
+       (let* ((q (c/pack-u8-4cols-span src sw (fx+ (fx* sy0 sw) sx) 0 (fx- sy1 sy0)
+                                       (f64-vec-make mh4 0.0) (f64-vec-make mh4 0.0)
+                                       (f64-vec-make mh4 0.0) (f64-vec-make mh4 0.0)))
               (k (fx- sx sx0))
               ((d1 (!vec f64-vec)) (vec-set dst k (at q 0)))
               ((d2 (!vec f64-vec)) (vec-set d1 (fx+ k 1) (at q 1)))
@@ -257,18 +244,6 @@
   (def- rs-zero-row ((v !f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) v (rs-zero-row (f64-vec-set v i 0.0) (fx+ i 1) n)))
 
-  ;; Quantization of an f64 to u8 [0, 255] with hoisted 0.0/255.0/0.5 constants in XMM registers.
-  (defmacro rs-fast-u8-c (x c0 c255 c05)
-    `(let ((v# ,x)) (cond ((not (f64> v# ,c0)) 0) ((not (f64< v# ,c255)) 255) (t (f64->int (f64+ v# ,c05))))))
-
-  ;; Quantizes one resampled f64 row to u8 [0, 255] inside affine dst at droff with hoisted constants and #505 BCE.
-  (def- rs-quant-row ((row &f64-vec) (dst !u8-vec) (droff i64) (x i64) (cw i64)
-                      (c0 f64) (c255 f64) (c05 f64)) -> !u8-vec
-    (if (fx>= x cw)
-      dst
-      (rs-quant-row row (u8-vec-set dst (fx+ droff x) (rs-fast-u8-c (f64-vec-ref row x) c0 c255 c05))
-                    droff (fx+ x 1) cw c0 c255 c05)))
-
   ;; Runs 4-lane-aligned AVX2 vertical resampling for output rows [y, yend) directly into strip dst reusing one row buffer.
   (def- rs-vpass-loop ((hrows (vec f64-vec)) (ytab ResampleTable) (sy0 i64) (y i64) (yend i64) (ybase i64)
                        (cw i64) (cw4 i64) (dw i64) (dx0 i64) (acc !f64-vec) (dst !u8-vec)) -> !u8-vec
@@ -279,7 +254,7 @@
              (base (fx* y (resampletable-max-taps ytab)))
              ((a0 !f64-vec) (rs-zero-row acc 0 cw4))
              ((row !f64-vec) (rs-vrow-taps hrows (fx- left sy0) (resampletable-weights ytab) base 0 cnt a0))
-             ((d1 !u8-vec) (rs-quant-row row dst (fx+ (fx* (fx- y ybase) dw) dx0) 0 cw 0.0 255.0 0.5)))
+             ((d1 !u8-vec) (c/quant-row-u8-c row dst (fx+ (fx* (fx- y ybase) dw) dx0) 0 cw 0.0 255.0 0.5)))
         (rs-vpass-loop hrows ytab sy0 (fx+ y 1) yend ybase cw cw4 dw dx0 row d1))))
 
   ;; Computes one 2D resampled block [x0, x0+cw) x [y0, y1) writing directly into strip dst (row stride dw).
@@ -477,14 +452,22 @@
   (def- sample-bilinear-fast ((src u8-vec) (w i64) (h i64) (maxx f64) (maxy f64)
                               (sx f64) (sy f64) (border BorderMode)) -> i64
     (if (and (f64< sx maxx) (not (f64< sx 0.0)) (f64< sy maxy) (not (f64< sy 0.0)))
-      (let* ((ix0 (f64->int sx)) (iy0 (f64->int sy))
-             (dx (f64- sx (f64 ix0))) (dy (f64- sy (f64 iy0)))
-             (o0 (fx+ (fx* iy0 w) ix0)) (o1 (fx+ o0 w))
-             (v00 (f64 (u8-vec-ref src o0))) (v10 (f64 (u8-vec-ref src (fx+ o0 1))))
-             (v01 (f64 (u8-vec-ref src o1))) (v11 (f64 (u8-vec-ref src (fx+ o1 1))))
+      (let* ((ix0 (f64->int sx))
+             (iy0 (f64->int sy))
+             (dx (f64- sx (f64 ix0)))
+             (dy (f64- sy (f64 iy0)))
+             (o0 (fx+ (fx* iy0 w) ix0))
+             (o1 (fx+ o0 w))
+             (v00 (f64 (u8-vec-ref src o0)))
+             (v10 (f64 (u8-vec-ref src (fx+ o0 1))))
+             (v01 (f64 (u8-vec-ref src o1)))
+             (v11 (f64 (u8-vec-ref src (fx+ o1 1))))
              (top (f64+ v00 (f64* dx (f64- v10 v00))))
-             (bot (f64+ v01 (f64* dx (f64- v11 v01)))))
-        (rs-fast-u8-c (f64+ top (f64* dy (f64- bot top))) 0.0 255.0 0.5))
+             (bot (f64+ v01 (f64* dx (f64- v11 v01))))
+             (v0 (f64+ top (f64* dy (f64- bot top))))
+             (v1 (if (f64> v0 0.0) v0 0.0))
+             (v2 (if (f64< v1 255.0) v1 255.0)))
+        (f64->int (f64+ v2 0.5)))
       (sample-bilinear src w h sx sy border)))
 
   ;; Single-latch inner row loop for affine warp with hoisted row terms and #505 BCE on dst.
@@ -595,6 +578,14 @@
                 border (fx* (fx- y ybase) ow) x ow dst)))
         (warp-persp-strip src sw sh ow (fx+ y 1) yend ybase 0 ih border d1))))
 
+  ;; Inline f64 max/abs/min for compact Wasm32 codegen in invert-3x3.
+  (def- fmax3 ((a f64) (b f64) (c f64)) -> f64
+    (let* ((aa (if (f64< a 0.0) (f64- 0.0 a) a))
+           (ab (if (f64< b 0.0) (f64- 0.0 b) b))
+           (ac (if (f64< c 0.0) (f64- 0.0 c) c))
+           (m (if (f64> aa ab) aa ab)))
+      (if (f64> m ac) m ac)))
+
   ;; Analytically inverts a 3x3 row-major homography matrix using row-norm Hadamard scaling so well-conditioned
   ;; large translations, anisotropic diagonals and homogeneous rescalings never falsely trigger singularity.
   (def- invert-3x3 ((h f64-vec)) -> (res/Result f64-vec str)
@@ -604,10 +595,8 @@
       (t (let* ((h00 (f64-vec-ref h 0)) (h01 (f64-vec-ref h 1)) (h02 (f64-vec-ref h 2))
                 (h10 (f64-vec-ref h 3)) (h11 (f64-vec-ref h 4)) (h12 (f64-vec-ref h 5))
                 (h20 (f64-vec-ref h 6)) (h21 (f64-vec-ref h 7)) (h22 (f64-vec-ref h 8))
-                (r0 (c/f64-max (c/f64-abs h00) (c/f64-max (c/f64-abs h01) (c/f64-abs h02))))
-                (r1 (c/f64-max (c/f64-abs h10) (c/f64-max (c/f64-abs h11) (c/f64-abs h12))))
-                (r2 (c/f64-max (c/f64-abs h20) (c/f64-max (c/f64-abs h21) (c/f64-abs h22)))))
-           (if (or (c/f64-le r0 0.0) (c/f64-le r1 0.0) (c/f64-le r2 0.0))
+                (r0 (fmax3 h00 h01 h02)) (r1 (fmax3 h10 h11 h12)) (r2 (fmax3 h20 h21 h22)))
+           (if (or (not (f64> r0 0.0)) (not (f64> r1 0.0)) (not (f64> r2 0.0)))
              (res/Err "vision: singular perspective matrix")
              (let* ((u00 (f64/ h00 r0)) (u01 (f64/ h01 r0)) (u02 (f64/ h02 r0))
                     (u10 (f64/ h10 r1)) (u11 (f64/ h11 r1)) (u12 (f64/ h12 r1))
@@ -621,21 +610,21 @@
                     (c20 (f64- (f64* u10 u21) (f64* u11 u20)))
                     (c21 (f64- (f64* u01 u20) (f64* u00 u21)))
                     (c22 (f64- (f64* u00 u11) (f64* u01 u10)))
-                    (det (f64+ (f64+ (f64* u00 c00) (f64* u01 c10)) (f64* u02 c20))))
-               (if (or (not (c/f64-finite? det)) (c/f64-le (c/f64-abs det) 1.0e-12))
+                    (det (f64+ (f64+ (f64* u00 c00) (f64* u01 c10)) (f64* u02 c20)))
+                    (adet (if (f64< det 0.0) (f64- 0.0 det) det)))
+               (if (or (not (f64= (f64- det det) 0.0)) (not (f64> adet 1.0e-12)))
                  (res/Err "vision: singular perspective matrix")
-                 (let* ((lo (c/f64-min r0 (c/f64-min r1 r2)))
+                 (let* ((lo0 (if (f64< r1 r2) r1 r2)) (lo (if (f64< r0 lo0) r0 lo0))
                         (s0 (f64/ lo r0)) (s1 (f64/ lo r1)) (s2 (f64/ lo r2))
                         (a00 (f64* c00 s0)) (a01 (f64* c01 s1)) (a02 (f64* c02 s2))
                         (a10 (f64* c10 s0)) (a11 (f64* c11 s1)) (a12 (f64* c12 s2))
                         (a20 (f64* c20 s0)) (a21 (f64* c21 s1)) (a22 (f64* c22 s2))
-                        (ws (c/f64-max (c/f64-abs a20) (c/f64-max (c/f64-abs a21) (c/f64-abs a22)))))
-                   (if (or (not (c/f64-finite? ws)) (c/f64-le ws 0.0))
+                        (ws (fmax3 a20 a21 a22)))
+                   (if (or (not (f64= (f64- ws ws) 0.0)) (not (f64> ws 0.0)))
                      (res/Err "vision: singular perspective matrix")
-                     (let ((res-v (f64-vec-from-list
-                                    (list (f64/ a00 ws) (f64/ a01 ws) (f64/ a02 ws)
-                                          (f64/ a10 ws) (f64/ a11 ws) (f64/ a12 ws)
-                                          (f64/ a20 ws) (f64/ a21 ws) (f64/ a22 ws)))))
+                     (let* (((v0 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 9 0.0) 0 (f64/ a00 ws)) 1 (f64/ a01 ws)) 2 (f64/ a02 ws)))
+                            ((v1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set v0 3 (f64/ a10 ws)) 4 (f64/ a11 ws)) 5 (f64/ a12 ws)))
+                            (res-v (f64-vec-set (f64-vec-set (f64-vec-set v1 6 (f64/ a20 ws)) 7 (f64/ a21 ws)) 8 (f64/ a22 ws))))
                        (if (all-finite? res-v 0 9)
                          (res/Ok res-v)
                          (res/Err "vision: perspective matrix inverse overflow"))))))))))))
@@ -931,15 +920,16 @@
       (let ((v (u8-vec-ref src i)))
         (hist-accum src (fx+ i 1) n (i64-vec-set hist v (fx+ (i64-vec-ref hist v) 1))))))
 
-  ;; Counts pixels [i, n4) (n4 - i a multiple of 4) into four interleaved 256-bin i32 tables (pixel i + j into lanes
-  ;; 256 j + v; each count stays below 2^31), so runs of equal pixels do not serialize on one counter.
+  ;; Counts pixels [i, n4) (n4 - i a multiple of 4) into four interleaved 256-bin i32 tables using one 32-bit load per
+  ;; 4 pixels (4x fewer bounds checks on src, zero serialization on runs of equal pixels).
   (def- hist-accum4 ((src u8-vec) (i i64) (n4 i64) (hist !i32-vec)) -> !i32-vec
     (if (fx>= i n4)
       hist
-      (let* ((a (u8-vec-ref src i))
-             (b (fx+ 256 (u8-vec-ref src (fx+ i 1))))
-             (c1 (fx+ 512 (u8-vec-ref src (fx+ i 2))))
-             (d (fx+ 768 (u8-vec-ref src (fx+ i 3))))
+      (let* ((w (u8-vec-u32-at src i))
+             (a (fxand w 255))
+             (b (fx+ 256 (fxand (fxshr w 8) 255)))
+             (c1 (fx+ 512 (fxand (fxshr w 16) 255)))
+             (d (fx+ 768 (fxshr w 24)))
              ((h1 !i32-vec) (i32-vec-set hist a (fx+ (i32-vec-ref hist a) 1)))
              ((h2 !i32-vec) (i32-vec-set h1 b (fx+ (i32-vec-ref h1 b) 1)))
              ((h3 !i32-vec) (i32-vec-set h2 c1 (fx+ (i32-vec-ref h2 c1) 1))))
@@ -985,13 +975,7 @@
                   (c/clamp-i64 (fx/ (fx+ (fx* (fx- v cdf-min) 255) (fxshr denom 1)) denom) 0 255)))))
         (hist-eq-lut cdf cdf-min denom (fx+ b 1) (u8-vec-set lut b m)))))
 
-  ;; Applies a 256-entry u8 lookup table to src[0..n).
-  (def- apply-u8-lut ((src u8-vec) (lut u8-vec) (i i64) (n i64) (dst !u8-vec)) -> u8-vec
-    (if (fx>= i n)
-      dst
-      (apply-u8-lut src lut (fx+ i 1) n (u8-vec-set dst i (u8-vec-ref lut (u8-vec-ref src i))))))
-
-  ;; Enhances global contrast via exact CDF histogram equalization (constant images are preserved cleanly).
+  ;; Enhances global contrast via exact CDF histogram equalization using native u8-vec-lut256.
   (def vision-hist-eq ((g GrayImg)) -> (res/Result GrayImg str)
     (match (c/vision-check-gray g (c/vision-default-limits))
       ((res/Err e) (res/Err e))
@@ -1002,7 +986,7 @@
               (cmin (cdr pr))
               (lut (hist-eq-lut cdf cmin (fx- px cmin) 0 (u8-vec-make 256 0))))
          (res/Ok (c/make-grayimg (c/grayimg-w g) (c/grayimg-h g)
-                                 (apply-u8-lut (c/grayimg-data g) lut 0 px (u8-vec-make px 0))))))))
+                                 (u8-vec-lut256 (u8-vec-make px 0) 0 (c/grayimg-data g) 0 lut px)))))))
 
   ;; Computes total weighted intensity sum sum_{b=0..255} b * hist[b].
   (def- hist-weighted-sum ((hist i64-vec) (b i64) (acc f64)) -> f64
@@ -1038,28 +1022,18 @@
               (sum-all (hist-weighted-sum hist 0 0.0)))
          (res/Ok (otsu-scan hist (f64 px) sum-all 0 0.0 0.0 0 -1.0))))))
 
-  ;; Four-way unrolled branchless binary threshold (val > tc -> 255, else 0) with #505 BCE.
-  (def- thresh-loop4 ((src u8-vec) (tc i64) (i i64) (n4 i64) (n i64) (dst !u8-vec)) -> u8-vec
-    (if (fx>= i n4)
-      (thresh-loop src tc i n dst)
-      (let* (((d1 !u8-vec) (u8-vec-set dst i (fxand (fxshr (fx- tc (u8-vec-ref src i)) 60) 255)))
-             ((d2 !u8-vec) (u8-vec-set d1 (fx+ i 1) (fxand (fxshr (fx- tc (u8-vec-ref src (fx+ i 1))) 60) 255)))
-             ((d3 !u8-vec) (u8-vec-set d2 (fx+ i 2) (fxand (fxshr (fx- tc (u8-vec-ref src (fx+ i 2))) 60) 255))))
-        (thresh-loop4 src tc (fx+ i 4) n4 n
-                      (u8-vec-set d3 (fx+ i 3) (fxand (fxshr (fx- tc (u8-vec-ref src (fx+ i 3))) 60) 255))))))
+  ;; Sets entries [i, 256) of a 256-byte threshold LUT to 255.
+  (def- thresh-lut-hi ((lut !u8-vec) (i i64)) -> u8-vec
+    (if (fx>= i 256) lut (thresh-lut-hi (u8-vec-set lut i 255) (fx+ i 1))))
 
-  ;; Applies binary threshold (val > tc -> 255, else 0) over src[i..n) without a data-dependent branch: tc is the
-  ;; threshold clamped to [-1, 255], so tc - val is negative exactly when val > tc and its sign mask selects 255.
-  (def- thresh-loop ((src u8-vec) (tc i64) (i i64) (n i64) (dst !u8-vec)) -> u8-vec
-    (if (fx>= i n)
-      dst
-      (thresh-loop src tc (fx+ i 1) n (u8-vec-set dst i (fxand (fxshr (fx- tc (u8-vec-ref src i)) 60) 255)))))
-
-  ;; Applies global binary threshold (pixel > thresh -> 255, else 0).
+  ;; Applies global binary threshold (pixel > thresh -> 255, else 0) via native u8-vec-lut256.
   (def vision-threshold ((g GrayImg) (thresh i64)) -> (res/Result GrayImg str)
     (match (c/vision-check-gray g (c/vision-default-limits))
       ((res/Err e) (res/Err e))
       ((res/Ok px)
-       (res/Ok (c/make-grayimg (c/grayimg-w g) (c/grayimg-h g)
-                               (thresh-loop4 (c/grayimg-data g) (c/clamp-i64 thresh -1 255) 0
-                                             (fxand px (fx- 0 4)) px (u8-vec-make px 0))))))))
+       (let* ((tc (c/clamp-i64 thresh -1 255)) (w (c/grayimg-w g)) (h (c/grayimg-h g)))
+         (cond
+           ((fx>= tc 255) (res/Ok (c/make-grayimg w h (u8-vec-make px 0))))
+           ((fx< tc 0) (res/Ok (c/make-grayimg w h (u8-vec-make px 255))))
+           (t (let ((lut (thresh-lut-hi (u8-vec-make 256 0) (fx+ tc 1))))
+                (res/Ok (c/make-grayimg w h (u8-vec-lut256 (u8-vec-make px 0) 0 (c/grayimg-data g) 0 lut px)))))))))))

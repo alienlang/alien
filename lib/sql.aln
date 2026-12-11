@@ -43,28 +43,17 @@
   (data SqlValue (SqlNull) (SqlInt (n Int64)) (SqlReal (r f64)) (SqlText (s str)) (SqlBool (b bool)))
 
   ;; Raises a SQL error out of the enclosing statement boundary (caught by the SQL execution entrypoints).
-  (def- (fail a) ((msg str)) -> a
-    (return-val (res/Err (cat "sql: " msg))))
-
+  (def- (fail a) ((msg str)) -> a (return-val (res/Err (cat "sql: " msg))))
   ;; Integer value from a fixnum.
-  (def sql-int ((n i64)) -> SqlValue
-    (SqlInt (make-int64 n)))
-
+  (def sql-int ((n i64)) -> SqlValue (SqlInt (make-int64 n)))
   ;; Real value (NaN becomes NULL, as SQLite never stores NaN).
-  (def sql-real ((r f64)) -> SqlValue
-    (if (nan-p r) (SqlNull) (SqlReal r)))
-
+  (def sql-real ((r f64)) -> SqlValue (if (nan-p r) (SqlNull) (SqlReal r)))
   ;; Text value.
-  (def sql-text ((s str)) -> SqlValue
-    (SqlText s))
-
+  (def sql-text ((s str)) -> SqlValue (SqlText s))
   ;; Boolean value (stored and compared as 1 or 0).
-  (def sql-bool ((b bool)) -> SqlValue
-    (SqlBool b))
-
+  (def sql-bool ((b bool)) -> SqlValue (SqlBool b))
   ;; The NULL value.
-  (def sql-null () -> SqlValue
-    (SqlNull))
+  (def sql-null () -> SqlValue (SqlNull))
 
   ;; Converts a parsed literal payload into a runtime SqlValue.
   (def- lit-to-val ((lv LitVal)) -> SqlValue
@@ -280,12 +269,20 @@
   (def- vcompare ((a SqlValue) (b SqlValue)) -> i64
     (match a
       ((SqlInt ax)
-       (match b
-         ((SqlInt bx) (let ((x (int64-v ax)) (y (int64-v bx))) (cond ((< x y) -1) ((> x y) 1) (t 0))))
-         ((SqlReal y) (int-real-cmp ax y))
-         ((SqlNull) 1)
-         ((SqlText _s) -1)
-         ((SqlBool bb) (let ((x (int64-v ax)) (y (if bb 1 0))) (cond ((< x y) -1) ((> x y) 1) (t 0))))))
+        (match b
+          ((SqlInt bx)
+            (let ((x (int64-v ax))
+                  (y (int64-v bx)))
+              (cond
+                ((and (fixnump x) (fixnump y))
+                 (cond ((fx< x y) -1) ((fx> x y) 1) (t 0)))
+                ((< x y) -1)
+                ((> x y) 1)
+                (t 0))))
+          ((SqlReal y) (int-real-cmp ax y))
+          ((SqlNull) 1)
+          ((SqlText _s) -1)
+          ((SqlBool bb) (let ((x (int64-v ax)) (y (if bb 1 0))) (cond ((< x y) -1) ((> x y) 1) (t 0))))))
       ((SqlReal x)
        (match b
          ((SqlReal y) (cond ((f64< x y) -1) ((f64> x y) 1) (t 0)))
@@ -352,29 +349,26 @@
            (r (mod x y)))
       (make-int64 (if (and (not (= r 0)) (not (eq (< r 0) (< x 0)))) (- r y) r))))
 
+  ;; Fast inline real +/-/* arithmetic (op 1..3), delegating / and % to arith-real (zero call overhead).
+  (defmacro arith-f64-m (op x y a b)
+    `(cond ((fx= ,op 1) (sql-real (f64+ ,x ,y))) ((fx= ,op 2) (sql-real (f64- ,x ,y)))
+           ((fx= ,op 3) (sql-real (f64* ,x ,y))) (t (arith-real ,op ,a ,b))))
+
   ;; SQLite arithmetic (op 1 +, 2 -, 3 *, 4 /, 5 %): fast-paths direct real/int pairs before num-of coercion.
   (def- arith ((op i64) (a SqlValue) (b SqlValue)) -> SqlValue
     (match a
       ((SqlReal x)
        (match b
-         ((SqlReal y)
-          (cond ((fx= op 1) (sql-real (f64+ x y))) ((fx= op 2) (sql-real (f64- x y)))
-                ((fx= op 3) (sql-real (f64* x y))) (t (arith-real op a b))))
-         ((SqlInt ny)
-          (let ((y (f64 (int64-v ny))))
-            (cond ((fx= op 1) (sql-real (f64+ x y))) ((fx= op 2) (sql-real (f64- x y)))
-                  ((fx= op 3) (sql-real (f64* x y))) (t (arith-real op a b)))))
+         ((SqlReal y) (arith-f64-m op x y a b))
+         ((SqlInt ny) (arith-f64-m op x (f64 (int64-v ny)) a b))
          ((SqlNull) (SqlNull))
          (_ (arith-real op a b))))
       ((SqlInt nx)
        (match b
          ((SqlInt ny) (arith-int op nx ny a b))
-         ((SqlReal y)
-          (let ((x (f64 (int64-v nx))))
-            (cond ((fx= op 1) (sql-real (f64+ x y))) ((fx= op 2) (sql-real (f64- x y)))
-                  ((fx= op 3) (sql-real (f64* x y))) (t (arith-real op a b)))))
+         ((SqlReal y) (arith-f64-m op (f64 (int64-v nx)) y a b))
          ((SqlNull) (SqlNull))
-         (_ (let ((nb (num-of b))) (match nb ((SqlInt ny) (arith-int op nx ny a b)) ((SqlNull) (SqlNull)) (_ (arith-real op a b)))))))
+         (_ (match (num-of b) ((SqlInt ny) (arith-int op nx ny a b)) ((SqlNull) (SqlNull)) (_ (arith-real op a b))))))
       ((SqlNull) (SqlNull))
       (_ (let ((na (num-of a)) (nb (num-of b)))
            (match na
@@ -382,10 +376,24 @@
              ((SqlNull) (SqlNull))
              (_ (if (null-p nb) (SqlNull) (arith-real op a b))))))))
 
-  ;; Integer arithmetic, falling back to real math on 64-bit overflow.
+  ;; Integer arithmetic with fixnum fast path, falling back to BigInt/real math on 64-bit overflow.
   (def- arith-int ((op i64) (x Int64) (y Int64) (a SqlValue) (b SqlValue)) -> SqlValue
-    (let ((i (int64-v x))
-          (j (int64-v y)))
+    (let ((i (int64-v x)) (j (int64-v y)))
+      (if (and (fixnump i) (fixnump j))
+        (cond
+          ((and (fx<= op 2) (fx>= i -576460752303423488) (fx<= i 576460752303423487)
+                (fx>= j -576460752303423488) (fx<= j 576460752303423487))
+           (SqlInt (make-int64 (if (fx= op 1) (fx+ i j) (fx- i j)))))
+          ((and (fx= op 3) (fx>= i -1073741823) (fx<= i 1073741823) (fx>= j -1073741823) (fx<= j 1073741823))
+           (SqlInt (make-int64 (fx* i j))))
+          ((and (fx= op 4) (fx>= i 0) (fx> j 0)) (SqlInt (make-int64 (fx/ i j))))
+          ((and (fx= op 5) (fx>= i 0) (fx> j 0)) (SqlInt (make-int64 (fxmod i j))))
+          (t (arith-int-slow op x y)))
+        (arith-int-slow op x y))))
+
+  ;; Full 64-bit BigInt arithmetic fallback for operands outside the 61-bit fixnum safe range.
+  (def- arith-int-slow ((op i64) (x Int64) (y Int64)) -> SqlValue
+    (let ((i (int64-v x)) (j (int64-v y)))
       (cond
         ((fx<= op 3)
          (let ((r (cond ((fx= op 1) (+ i j)) ((fx= op 2) (- i j)) (t (* i j)))))
@@ -393,14 +401,10 @@
              (SqlReal (cond ((fx= op 1) (f64+ (f64 i) (f64 j))) ((fx= op 2) (f64- (f64 i) (f64 j))) (t (f64* (f64 i) (f64 j)))))
              (SqlInt (make-int64 r)))))
         ((fx= op 4)
-         (cond
-           ((= j 0) (fail "division by zero"))
-           ((and (= j -1) (= i -9223372036854775808)) (SqlReal (f64/ (f64 i) (f64 j))))
-           (t (SqlInt (tdiv x y)))))
-        (t (cond
-             ((= j 0) (fail "division by zero"))
-             ((= j -1) (sql-int 0))
-             (t (SqlInt (tmod x y))))))))
+         (cond ((= j 0) (fail "division by zero"))
+               ((and (= j -1) (= i -9223372036854775808)) (SqlReal (f64/ (f64 i) (f64 j))))
+               (t (SqlInt (tdiv x y)))))
+        (t (cond ((= j 0) (fail "division by zero")) ((= j -1) (sql-int 0)) (t (SqlInt (tmod x y))))))))
 
   ;; Real arithmetic; NaN results become NULL; the remainder uses the integer values of both operands.
   (def- arith-real ((op i64) (a SqlValue) (b SqlValue)) -> SqlValue
@@ -511,53 +515,42 @@
   (data Ctx (Ctx (sc (Schema SqlValue Int64)) (params (vec SqlValue)) (outers (list (vec SqlValue))) (maxrows i64)))
 
   ;; Environment for a subquery evaluated inside the given row.
-  (def- env-push ((env Ctx) (row (vec SqlValue))) -> Ctx
-    (match env
-      ((Ctx sc ps outers mr) (Ctx sc ps (cons row outers) mr))))
-
+  (def- env-push ((env Ctx) (row (vec SqlValue))) -> Ctx (match env ((Ctx sc ps outers mr) (Ctx sc ps (cons row outers) mr))))
   ;; Catalog of an environment.
-  (def- ctx-schema ((env Ctx)) -> (Schema SqlValue Int64)
-    (match env
-      ((Ctx sc _p _o _m) sc)))
-
+  (def- ctx-schema ((env Ctx)) -> (Schema SqlValue Int64) (match env ((Ctx sc _p _o _m) sc)))
   ;; Row cap of an environment.
-  (def- env-maxrows ((env Ctx)) -> i64
-    (match env
-      ((Ctx _s _p _o mr) mr)))
+  (def- env-maxrows ((env Ctx)) -> i64 (match env ((Ctx _s _p _o mr) mr)))
+  ;; Row of n NULLs via direct vec-make (zero intermediate list).
+  (def- null-row ((n i64)) -> (vec SqlValue) (vec-make n (SqlNull)))
+  ;; Value of a bound parameter (unbound parameters are NULL, as in SQLite).
+  (def- param-value ((env Ctx) (n i64)) -> SqlValue
+    (match env ((Ctx _s ps _o _m) (if (and (fx>= n 1) (fx<= n (len ps))) (at ps (fx- n 1)) (SqlNull)))))
+  ;; Row of the enclosing level d (1 = innermost enclosing query).
+  (def- outer-row ((env Ctx) (d i64)) -> (vec SqlValue) (match env ((Ctx _s _p outers _m) (nth (fx- d 1) outers))))
 
-  ;; Row of n NULLs.
-  (def- null-row ((n i64)) -> (vec SqlValue)
-    (apply vec (null-list n nil)))
+  ;; Fast inline atomic operand evaluator (skips ev call for BCol 0 and BConst without a helper hop).
+  (defmacro ev-atom-m (e row env)
+    `(let ((ea-e ,e))
+       (match ea-e
+         ((BCol d i _a) (if (fx= d 0) (at ,row i) (at (outer-row ,env d) i)))
+         ((BConst v) v)
+         (_ (ev ea-e ,row ,env)))))
 
-  ;; List of n NULLs.
-  (def- null-list ((n i64) (acc (list SqlValue))) -> (list SqlValue)
-    (if (fx<= n 0) acc (null-list (fx- n 1) (cons (SqlNull) acc))))
-
-  ;; Row holding the values of the expressions evaluated on row (fast path for 1-5 columns).
+  ;; Row holding the values of the expressions evaluated on row (fast path for 1-5 columns via ev-atom-m).
   (def- project-row ((outs (list (BExpr SqlValue))) (row (vec SqlValue)) (env Ctx)) -> (vec SqlValue)
     (cond
       ((null outs) (vec))
-      ((null (cdr outs)) (vec (ev (car outs) row env)))
-      ((null (cdr (cdr outs))) (vec (ev (car outs) row env) (ev (car (cdr outs)) row env)))
+      ((null (cdr outs)) (vec (ev-atom-m (car outs) row env)))
+      ((null (cdr (cdr outs))) (vec (ev-atom-m (car outs) row env) (ev-atom-m (car (cdr outs)) row env)))
       ((null (cdr (cdr (cdr outs))))
-       (vec (ev (car outs) row env) (ev (car (cdr outs)) row env) (ev (car (cdr (cdr outs))) row env)))
+       (vec (ev-atom-m (car outs) row env) (ev-atom-m (car (cdr outs)) row env) (ev-atom-m (car (cdr (cdr outs))) row env)))
       ((null (cdr (cdr (cdr (cdr outs)))))
        (let ((t1 (cdr outs)) (t2 (cdr (cdr outs))) (t3 (cdr (cdr (cdr outs)))))
-         (vec (ev (car outs) row env) (ev (car t1) row env) (ev (car t2) row env) (ev (car t3) row env))))
+         (vec (ev-atom-m (car outs) row env) (ev-atom-m (car t1) row env) (ev-atom-m (car t2) row env) (ev-atom-m (car t3) row env))))
       ((null (cdr (cdr (cdr (cdr (cdr outs))))))
        (let ((t1 (cdr outs)) (t2 (cdr (cdr outs))) (t3 (cdr (cdr (cdr outs)))) (t4 (cdr (cdr (cdr (cdr outs))))))
-         (vec (ev (car outs) row env) (ev (car t1) row env) (ev (car t2) row env) (ev (car t3) row env) (ev (car t4) row env))))
+         (vec (ev-atom-m (car outs) row env) (ev-atom-m (car t1) row env) (ev-atom-m (car t2) row env) (ev-atom-m (car t3) row env) (ev-atom-m (car t4) row env))))
       (t (apply vec (eval-row outs row env nil)))))
-
-  ;; Value of a bound parameter (unbound parameters are NULL, as in SQLite).
-  (def- param-value ((env Ctx) (n i64)) -> SqlValue
-    (match env
-      ((Ctx _s ps _o _m) (if (and (fx>= n 1) (fx<= n (len ps))) (at ps (fx- n 1)) (SqlNull)))))
-
-  ;; Row of the enclosing level d (1 = innermost enclosing query).
-  (def- outer-row ((env Ctx) (d i64)) -> (vec SqlValue)
-    (match env
-      ((Ctx _s _p outers _m) (nth (fx- d 1) outers))))
 
   ;; Comparison of two values for operator op after the comparison affinity (NULL unless IS / IS NOT).
   (def- compare-op ((op i64) (a SqlValue) (b SqlValue) (aff i64)) -> SqlValue
@@ -622,32 +615,32 @@
       ((BCol d i _a) (if (fx= d 0) (at row i) (at (outer-row env d) i)))
       ((BOuterAgg _d _e _s) (fail "internal: unpatched aggregate"))
       ((BParam n) (param-value env n))
-      ((BCmp op a b aff) (compare-op op (ev a row env) (ev b row env) aff))
-      ((BArith op a b) (arith op (ev a row env) (ev b row env)))
+      ((BCmp op a b aff) (compare-op op (ev-atom-m a row env) (ev-atom-m b row env) aff))
+      ((BArith op a b) (arith op (ev-atom-m a row env) (ev-atom-m b row env)))
       ((BAnd a b)
-       (let ((x (truth (ev a row env))))
-         (if (fx= x 0) (SqlBool nil) (tv (and3 x (truth (ev b row env)))))))
+       (let ((x (truth (ev-atom-m a row env))))
+         (if (fx= x 0) (SqlBool nil) (tv (and3 x (truth (ev-atom-m b row env)))))))
       ((BOr a b)
-       (let ((x (truth (ev a row env))))
+       (let ((x (truth (ev-atom-m a row env))))
          (if (fx= x 1)
            (SqlBool t)
-           (let ((y (truth (ev b row env))))
+           (let ((y (truth (ev-atom-m b row env))))
              (tv (cond ((fx= y 1) 1) ((or (fx= x 2) (fx= y 2)) 2) (t 0)))))))
-      ((BNot x) (tv (not3 (truth (ev x row env)))))
-      ((BConcat a b) (concat-op (ev a row env) (ev b row env)))
+      ((BNot x) (tv (not3 (truth (ev-atom-m x row env)))))
+      ((BConcat a b) (concat-op (ev-atom-m a row env) (ev-atom-m b row env)))
       ((BUn op x)
-       (let ((v (ev x row env)))
+       (let ((v (ev-atom-m x row env)))
          (cond
            ((fx= op 1) (arith 2 (sql-int 0) v))
            ((fx= op 2) v)
            (t (if (null-p v) v (SqlInt (make-int64 (- -1 (int64-v (to-int v))))))))))
-      ((BBit op a b) (bit-op op (ev a row env) (ev b row env)))
-      ((BIsNull x neg) (SqlBool (if neg (not (null-p (ev x row env))) (null-p (ev x row env)))))
-      ((BTruth x want neg) (SqlBool (not (eq (fx= (truth (ev x row env)) (if want 1 0)) neg))))
+      ((BBit op a b) (bit-op op (ev-atom-m a row env) (ev-atom-m b row env)))
+      ((BIsNull x neg) (SqlBool (if neg (not (null-p (ev-atom-m x row env))) (null-p (ev-atom-m x row env)))))
+      ((BTruth x want neg) (SqlBool (not (eq (fx= (truth (ev-atom-m x row env)) (if want 1 0)) neg))))
       ((BBetween x lo hi alo ahi neg)
-       (let* ((v (ev x row env))
-              (r1 (truth (compare-op 12 v (ev lo row env) alo)))
-              (k (if (fx= r1 0) 0 (and3 r1 (truth (compare-op 10 v (ev hi row env) ahi))))))
+       (let* ((v (ev-atom-m x row env))
+              (r1 (truth (compare-op 12 v (ev-atom-m lo row env) alo)))
+              (k (if (fx= r1 0) 0 (and3 r1 (truth (compare-op 10 v (ev-atom-m hi row env) ahi))))))
          (tv (if neg (not3 k) k))))
       ((BInList x items aff neg)
        (if (null items)
@@ -695,7 +688,9 @@
             ((SqlInt bx)
              (if (not (fx= aff 2))
                (let ((x (int64-v ax)) (y (int64-v bx)))
-                 (case op ((7) (= x y)) ((8) (not (= x y))) ((9) (< x y)) ((10) (<= x y)) ((11) (> x y)) (else (>= x y))))
+                 (if (and (fixnump x) (fixnump y))
+                   (case op ((7) (fx= x y)) ((8) (not (fx= x y))) ((9) (fx< x y)) ((10) (fx<= x y)) ((11) (fx> x y)) (else (fx>= x y)))
+                   (case op ((7) (= x y)) ((8) (not (= x y))) ((9) (< x y)) ((10) (<= x y)) ((11) (> x y)) (else (>= x y)))))
                (cmp-true-slow op a b aff)))
             ((SqlNull) nil)
             (_ (cmp-true-slow op a b aff))))
@@ -733,28 +728,21 @@
        (let ((c (vcompare (apply-cmp-aff a aff) (apply-cmp-aff b aff))))
          (case op ((7) (fx= c 0)) ((8) (not (fx= c 0))) ((9) (fx< c 0)) ((10) (fx<= c 0)) ((11) (fx> c 0)) (else (fx>= c 0)))))))
 
-  ;; Fast atomic operand evaluator for jump-if-false comparisons (skips full 25-arm ev match for BCol 0 / BConst).
-  (def- ev-atom ((e (BExpr SqlValue)) (row (vec SqlValue)) (env Ctx)) -> SqlValue
-    (match e
-      ((BCol d i _a) (if (fx= d 0) (at row i) (at (outer-row env d) i)))
-      ((BConst v) v)
-      (_ (ev e row env))))
-
   ;; Evaluates a predicate in jump-if-false-or-NULL context (WHERE, HAVING, ON, CASE WHEN, IIF), short-circuiting
   ;; non-negated BETWEEN and AND when the left test is false or NULL (matching SQLite's sqlite3ExprIfFalse).
   (def- ev-true ((e (BExpr SqlValue)) (row (vec SqlValue)) (env Ctx)) -> bool
     (match e
-      ((BCmp op a b aff) (cmp-true op (ev-atom a row env) (ev-atom b row env) aff))
+      ((BCmp op a b aff) (cmp-true op (ev-atom-m a row env) (ev-atom-m b row env) aff))
       ((BAnd a b) (and (ev-true a row env) (ev-true b row env)))
       ((BOr a b) (or (ev-true a row env) (ev-true b row env)))
-      ((BIsNull x neg) (if neg (not (null-p (ev-atom x row env))) (null-p (ev-atom x row env))))
+      ((BIsNull x neg) (if neg (not (null-p (ev-atom-m x row env))) (null-p (ev-atom-m x row env))))
       ((BNot x) (fx= (truth (ev x row env)) 0))
       ((BBetween x lo hi alo ahi neg)
        (if neg
          (fx= (truth (ev e row env)) 1)
-         (let ((v (ev-atom x row env)))
-           (and (cmp-true 12 v (ev-atom lo row env) alo)
-                (cmp-true 10 v (ev-atom hi row env) ahi)))))
+         (let ((v (ev-atom-m x row env)))
+           (and (cmp-true 12 v (ev-atom-m lo row env) alo)
+                (cmp-true 10 v (ev-atom-m hi row env) ahi)))))
       (_ (fx= (truth (ev e row env)) 1))))
 
   ;; Searched CASE evaluation: the first WHEN that is true selects its THEN.
@@ -850,12 +838,14 @@
          (_ (filter-rows (src-rows s0 env) fconds env nil))))
       ((SrcJoin kind l r lw rw lk rk ka conds probe) (join-rows kind l r lw rw lk rk ka conds probe env))))
 
-  ;; Key of a row for hash joins (nil when a key part is NULL, which never matches).
+  ;; Key of a row for hash joins (nil when a key part is NULL; fast-paths 1-column join key without reverse).
   (def- join-key ((ks (list (BExpr SqlValue))) (affs (list i64)) (row (vec SqlValue)) (env Ctx) (acc (list SqlValue))) -> (? (list SqlValue))
-    (if (null ks)
-      (reverse acc)
-      (let ((v (ev (car ks) row env)))
-        (if (null-p v) nil (join-key (cdr ks) (cdr affs) row env (cons (vkey (apply-cmp-aff v (car affs))) acc))))))
+    (cond
+      ((null ks) (reverse acc))
+      ((and (null acc) (null (cdr ks)))
+       (let ((v (ev-atom-m (car ks) row env))) (if (null-p v) nil (list (vkey (apply-cmp-aff v (car affs)))))))
+      (t (let ((v (ev-atom-m (car ks) row env)))
+           (if (null-p v) nil (join-key (cdr ks) (cdr affs) row env (cons (vkey (apply-cmp-aff v (car affs))) acc)))))))
 
   ;; Hash table of right rows by join key (buckets keep row order).
   (def- build-hash ((rows (list (vec SqlValue))) (rk (list (BExpr SqlValue))) (ka (list i64)) (env Ctx) (m (!map (list SqlValue) (list (vec SqlValue))))) -> (map (list SqlValue) (list (vec SqlValue)))
@@ -880,17 +870,19 @@
       (check-rows (fx+ (jout-n o) 1) env)
       (make-jout (cons row (jout-rows o)) (fx+ (jout-n o) 1))))
 
-  ;; Fast direct IntUniqIndex join probe loop: reads lk-col directly when >= 0, checks rconds before vcat.
-  (def- join-int-probe ((kind i64) (lrows (list (vec SqlValue))) (rrows (pvec (vec SqlValue))) (rw i64)
+  ;; Fast direct IntUniqIndex join probe loop: inlines SqlInt lookup, hoists maxrows & null-row outside the loop.
+  (def- join-int-probe ((kind i64) (lrows (list (vec SqlValue))) (rrows (pvec (vec SqlValue))) (nrow (vec SqlValue))
                         (lk0 (BExpr SqlValue)) (lk-col i64) (ka0 i64) (ents (map i64 i64))
                         (rconds (list (BExpr SqlValue))) (conds (list (BExpr SqlValue)))
-                        (env Ctx) (acc (list (vec SqlValue))) (cnt i64)) -> (list (vec SqlValue))
+                        (env Ctx) (maxr i64) (acc (list (vec SqlValue))) (cnt i64)) -> (list (vec SqlValue))
     (if (null lrows)
       (reverse acc)
       (let* ((lrow (car lrows))
              (lv (if (fx>= lk-col 0) (at lrow lk-col) (ev lk0 lrow env)))
-             (kn (int-probe-key lv ka0))
-             (sl (if kn (get-or ents (int64-v kn) -1) -1))
+             (sl (match lv
+                   ((SqlInt x) (get-or ents (int64-v x) -1))
+                   ((SqlNull) -1)
+                   (_ (let ((kn (int-probe-key lv ka0))) (if kn (get-or ents (int64-v kn) -1) -1)))))
              (hit (if (fx>= sl 0)
                     (let ((rrow (pvec-ref rrows sl)))
                       (if (or (null rconds) (all-true rconds rrow env))
@@ -900,13 +892,15 @@
                     nil)))
         (cond
           (hit
-           (progn (check-rows (fx+ cnt 1) env)
-                  (join-int-probe kind (cdr lrows) rrows rw lk0 lk-col ka0 ents rconds conds env (cons hit acc) (fx+ cnt 1))))
+           (let ((nc (fx+ cnt 1)))
+             (if (fx> nc maxr) (fail "row limit exceeded")
+               (join-int-probe kind (cdr lrows) rrows nrow lk0 lk-col ka0 ents rconds conds env maxr (cons hit acc) nc))))
           ((fx= kind 2)
-           (progn (check-rows (fx+ cnt 1) env)
-                  (join-int-probe kind (cdr lrows) rrows rw lk0 lk-col ka0 ents rconds conds env
-                                  (cons (vcat-vec lrow (null-row rw)) acc) (fx+ cnt 1))))
-          (t (join-int-probe kind (cdr lrows) rrows rw lk0 lk-col ka0 ents rconds conds env acc cnt))))))
+           (let ((nc (fx+ cnt 1)))
+             (if (fx> nc maxr) (fail "row limit exceeded")
+               (join-int-probe kind (cdr lrows) rrows nrow lk0 lk-col ka0 ents rconds conds env maxr
+                               (cons (vcat-vec lrow nrow) acc) nc))))
+          (t (join-int-probe kind (cdr lrows) rrows nrow lk0 lk-col ka0 ents rconds conds env maxr acc cnt))))))
 
   ;; Matches of one left row against candidate right rows; returns the output and whether any matched.
   (def- join-cands ((lrow (vec SqlValue)) (cands (list (vec SqlValue))) (conds (list (BExpr SqlValue))) (env Ctx) (o Jout) (any bool)) -> (values Jout bool)
@@ -935,7 +929,7 @@
                                (match pix
                                  ((Index _n _c _u _a ents) (slot-rows ptab (get-or ents k nil)))
                                  ((IntUniqIndex _n _c _a _e) nil)))
-                              (t (reverse (get-or hm k nil))))))))
+                              (t (let ((bkt (get-or hm k nil))) (if (or (null bkt) (null (cdr bkt))) bkt (reverse bkt)))))))))
              (cands (if (null rconds) cands0 (filter-rows cands0 rconds env nil))))
         (bind (o2 any) (join-cands lrow cands conds env o nil)
           (join-loop kind (cdr lrows) rrows rw lk ka rconds conds hm pix ptab env
@@ -987,8 +981,9 @@
                 (match pix
                   ((IntUniqIndex _n _c _a ents)
                    (let* ((lk0 (car lk))
-                          (lk-col (match lk0 ((BCol dp idx _af) (if (fx= dp 0) idx -1)) (_ -1))))
-                     (join-int-probe kind lrows (table-rows ptb) rw lk0 lk-col (car ka) ents rconds conds env nil 0)))
+                          (lk-col (match lk0 ((BCol dp idx _af) (if (fx= dp 0) idx -1)) (_ -1)))
+                          (nrow (if (fx= kind 2) (null-row rw) (vec))))
+                     (join-int-probe kind lrows (table-rows ptb) nrow lk0 lk-col (car ka) ents rconds conds env (env-maxrows env) nil 0)))
                   (_ (join-loop kind lrows nil rw lk ka rconds conds (map) pix ptb env (make-jout nil 0))))
                 (let ((rrows (src-rows r1 env)))
                   (join-loop kind lrows rrows rw lk ka nil conds (if (null lk) (map) (build-hash rrows rk ka env (map))) nil
@@ -1038,7 +1033,6 @@
 
   ;; Creates SqlInt from a boxed 64-bit integer for streaming aggregation callbacks.
   (def- mk-sql-int64 ((b Box64)) -> SqlValue (SqlInt (make-int64 (box64-v b))))
-
 
   ;; Rows passing every predicate.
   (def- filter-rows ((rows (list (vec SqlValue))) (conds (list (BExpr SqlValue))) (env Ctx) (acc (list (vec SqlValue)))) -> (list (vec SqlValue))
@@ -1696,12 +1690,14 @@
       tb
       (insert-all (table-insert null-p vkey sql-int-p to-int int64-v make-int64 sql-int-of tb (insert-row (table-cols tb) pos (car rows) env)) pos (cdr rows) env)))
 
-  ;; Converts one literal expression directly to a typed SqlValue for column affinity aff (skips apply-col-aff on match).
+  ;; Converts one literal expression directly to a typed SqlValue for column affinity aff (skips intermediate structs).
   (def- lit-aff-val ((e Expr) (aff i64)) -> SqlValue
     (match e
       ((ELit lv)
        (match lv
-         ((LInt n) (let ((v (SqlInt (make-int64 (box64-v n))))) (if (or (fx= aff 2) (fx= aff 5)) (apply-col-aff v aff) v)))
+         ((LInt n)
+          (let ((v (box64-v n)))
+            (cond ((fx= aff 5) (SqlReal (f64 v))) ((fx= aff 2) (SqlText (str v))) (t (SqlInt (make-int64 v))))))
          ((LText s) (if (fx<= aff 2) (SqlText s) (apply-col-aff (SqlText s) aff)))
          ((LReal r) (if (fx= aff 5) (sql-real (if (f64= r 0.0) 0.0 r)) (apply-col-aff (sql-real r) aff)))
          ((LNull) (SqlNull))
@@ -1724,11 +1720,11 @@
       ((6) (let* ((t1 (cdr es)) (t2 (cdr t1)) (t3 (cdr t2)) (t4 (cdr t3)) (t5 (cdr t4)))
              (vec (lit-aff-val (car es) (at affs 0)) (lit-aff-val (car t1) (at affs 1)) (lit-aff-val (car t2) (at affs 2))
                   (lit-aff-val (car t3) (at affs 3)) (lit-aff-val (car t4) (at affs 4)) (lit-aff-val (car t5) (at affs 5)))))
-      (else (lit-row-vec-loop es affs 0 nil))))
+      (else (lit-row-vec-fill es affs 0 (vec-make (len affs) (SqlNull))))))
 
-  ;; General loop fallback for lit-row-vec beyond 6 columns.
-  (def- lit-row-vec-loop ((es (list Expr)) (affs (vec i64)) (i i64) (acc (list SqlValue))) -> (vec SqlValue)
-    (if (null es) (apply vec (reverse acc)) (lit-row-vec-loop (cdr es) affs (fx+ i 1) (cons (lit-aff-val (car es) (at affs i)) acc))))
+  ;; Affine in-place fill fallback for lit-row-vec beyond 6 columns (zero intermediate list or reverse).
+  (def- lit-row-vec-fill ((es (list Expr)) (affs (vec i64)) (i i64) (dst (!vec SqlValue))) -> (vec SqlValue)
+    (if (null es) dst (lit-row-vec-fill (cdr es) affs (fx+ i 1) (vec-set dst i (lit-aff-val (car es) (at affs i))))))
 
   ;; Converts all verified literal VALUES rows to typed vectors.
   (def- lit-rows-to-vecs ((rows (list (list Expr))) (affs (vec i64)) (acc (list (vec SqlValue)))) -> (list (vec SqlValue))
