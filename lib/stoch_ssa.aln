@@ -298,6 +298,16 @@
        (delta-in-range? sp ns (fx+ j 1) k))
       (t nil)))
 
+  ;; Unpacks one SsaKinetics ADT variant into flat scalar fields so pack-kinetics emits a single set of vec-sets.
+  (def- unpack-kin ((kin SsaKinetics)) -> (values i64 f64 f64 f64 i64 i64)
+    (match kin
+      ((ZeroOrder r) (values 0 r 0.0 0.0 -1 -1))
+      ((FirstOrder r a) (values 1 r 0.0 0.0 (sde/stoch-narrow a) -1))
+      ((SecondOrder r a b) (values 2 r 0.0 0.0 (sde/stoch-narrow a) (sde/stoch-narrow b)))
+      ((Homodimer r a) (values 3 r 0.0 0.0 (sde/stoch-narrow a) -1))
+      ((MichaelisMenten vm km a) (values 4 vm km 0.0 (sde/stoch-narrow a) -1))
+      ((Hill vm km n a) (values 5 vm km n (sde/stoch-narrow a) -1))))
+
   ;; Packs reaction kinetics into flat contiguous arrays for zero-ADT-dispatch inner loops.
   (def- pack-kinetics ((rxns (vec SsaReaction)) (i i64) (m i64)
                        (kd !u8-vec) (rt !f64-vec) (p1 !f64-vec) (p2 !f64-vec)
@@ -305,27 +315,10 @@
       -> (values u8-vec f64-vec f64-vec f64-vec i64-vec i64-vec)
     (if (fx= i m)
       (values kd rt p1 p2 s1 s2)
-      (let ((kin (ssareaction-kinetics (at rxns i))))
-        (match kin
-          ((ZeroOrder r)
-           (pack-kinetics rxns (fx+ i 1) m (u8-vec-set kd i 0) (f64-vec-set rt i r)
-                          p1 p2 (i64-vec-set s1 i -1) (i64-vec-set s2 i -1)))
-          ((FirstOrder r a)
-           (pack-kinetics rxns (fx+ i 1) m (u8-vec-set kd i 1) (f64-vec-set rt i r)
-                          p1 p2 (i64-vec-set s1 i (sde/stoch-narrow a)) (i64-vec-set s2 i -1)))
-          ((SecondOrder r a b)
-           (pack-kinetics rxns (fx+ i 1) m (u8-vec-set kd i 2) (f64-vec-set rt i r)
-                          p1 p2 (i64-vec-set s1 i (sde/stoch-narrow a)) (i64-vec-set s2 i (sde/stoch-narrow b))))
-          ((Homodimer r a)
-           (pack-kinetics rxns (fx+ i 1) m (u8-vec-set kd i 3) (f64-vec-set rt i r)
-                          p1 p2 (i64-vec-set s1 i (sde/stoch-narrow a)) (i64-vec-set s2 i -1)))
-          ((MichaelisMenten vm km a)
-           (pack-kinetics rxns (fx+ i 1) m (u8-vec-set kd i 4) (f64-vec-set rt i vm)
-                          (f64-vec-set p1 i km) p2 (i64-vec-set s1 i (sde/stoch-narrow a)) (i64-vec-set s2 i -1)))
-          ((Hill vm km n a)
-           (pack-kinetics rxns (fx+ i 1) m (u8-vec-set kd i 5) (f64-vec-set rt i vm)
-                          (f64-vec-set p1 i km) (f64-vec-set p2 i n)
-                          (i64-vec-set s1 i (sde/stoch-narrow a)) (i64-vec-set s2 i -1)))))))
+      (bind (k r v1 v2 a b) (unpack-kin (ssareaction-kinetics (at rxns i)))
+        (pack-kinetics rxns (fx+ i 1) m (u8-vec-set kd i k) (f64-vec-set rt i r)
+                       (f64-vec-set p1 i v1) (f64-vec-set p2 i v2)
+                       (i64-vec-set s1 i a) (i64-vec-set s2 i b)))))
 
   ;; Packs all reaction stoichiometries into CSR (stoich-off, stoich-sp, stoich-dv).
   (def- pack-stoich ((rxns (vec SsaReaction)) (i i64) (m i64) (pos i64)
@@ -509,39 +502,28 @@
                 (fx= (i64-vec-len (ssanetwork-stoich-off net)) (fx+ m 1))
                 (fx= (i64-vec-len (ssanetwork-dep-off net)) (fx+ m 1))))))
 
-  ;; Steps Xoshiro256** stored inside iw starting at offset roff; writes u53 into roff+8.
+  ;; Steps Xoshiro256** stored inside iw[roff..roff+8), writing the exact 53-bit draw into iw[roff+8].
   (def- iw-rng-step! ((iw !i64-vec) (roff i64)) -> !i64-vec
-    (let* ((s0h (i64-vec-ref iw roff)) (s0l (i64-vec-ref iw (fx+ roff 1)))
-           (s1h (i64-vec-ref iw (fx+ roff 2))) (s1l (i64-vec-ref iw (fx+ roff 3)))
-           (s2h (i64-vec-ref iw (fx+ roff 4))) (s2l (i64-vec-ref iw (fx+ roff 5)))
-           (s3h (i64-vec-ref iw (fx+ roff 6))) (s3l (i64-vec-ref iw (fx+ roff 7)))
-           (p5l (fx* s1l 5))
-           (m5h (fxand (fx+ (fx* s1h 5) (fxshr p5l 32)) 4294967295))
-           (m5l (fxand p5l 4294967295))
-           (rh (fxand (fxor (fxshl m5h 7) (fxshr m5l 25)) 4294967295))
-           (rl (fxand (fxor (fxshl m5l 7) (fxshr m5h 25)) 4294967295))
-           (p9l (fx* rl 9))
-           (outh (fxand (fx+ (fx* rh 9) (fxshr p9l 32)) 4294967295))
-           (outl (fxand p9l 4294967295))
-           (th (fxand (fxor (fxshl s1h 17) (fxshr s1l 15)) 4294967295))
-           (tl (fxand (fxshl s1l 17) 4294967295))
+    (let* ((s0h (fx+ (i64-vec-ref iw roff) 0)) (s0l (fx+ (i64-vec-ref iw (fx+ roff 1)) 0))
+           (s1h (fx+ (i64-vec-ref iw (fx+ roff 2)) 0)) (s1l (fx+ (i64-vec-ref iw (fx+ roff 3)) 0))
+           (s2h (fx+ (i64-vec-ref iw (fx+ roff 4)) 0)) (s2l (fx+ (i64-vec-ref iw (fx+ roff 5)) 0))
+           (s3h (fx+ (i64-vec-ref iw (fx+ roff 6)) 0)) (s3l (fx+ (i64-vec-ref iw (fx+ roff 7)) 0))
+           (p5l (fx+ s1l (fxshl s1l 2)))
+           (m5h (fx+ (fx+ s1h (fxshl s1h 2)) (fxshr p5l 32)))
+           (rh (fxor (fxshl m5h 7) (fxand (fxshr p5l 25) 127)))
+           (rl (fxand (fxor (fxshl p5l 7) (fxand (fxshr m5h 25) 127)) 4294967295))
+           (p9l (fx+ rl (fxshl rl 3)))
+           (outh (fxand (fx+ (fx+ rh (fxshl rh 3)) (fxshr p9l 32)) 4294967295))
            (n2h (fxxor s2h s0h)) (n2l (fxxor s2l s0l))
            (n3h (fxxor s3h s1h)) (n3l (fxxor s3l s1l))
-           (n1h (fxxor s1h n2h)) (n1l (fxxor s1l n2l))
-           (n0h (fxxor s0h n3h)) (n0l (fxxor s0l n3l))
-           (n2h2 (fxxor n2h th)) (n2l2 (fxxor n2l tl))
-           (n3h2 (fxand (fxor (fxshl n3l 13) (fxshr n3h 19)) 4294967295))
-           (n3l2 (fxand (fxor (fxshl n3h 13) (fxshr n3l 19)) 4294967295))
-           ((w0 !i64-vec) (i64-vec-set iw roff n0h))
-           ((w1 !i64-vec) (i64-vec-set w0 (fx+ roff 1) n0l))
-           ((w2 !i64-vec) (i64-vec-set w1 (fx+ roff 2) n1h))
-           ((w3 !i64-vec) (i64-vec-set w2 (fx+ roff 3) n1l))
-           ((w4 !i64-vec) (i64-vec-set w3 (fx+ roff 4) n2h2))
-           ((w5 !i64-vec) (i64-vec-set w4 (fx+ roff 5) n2l2))
-           ((w6 !i64-vec) (i64-vec-set w5 (fx+ roff 6) n3h2))
-           ((w7 !i64-vec) (i64-vec-set w6 (fx+ roff 7) n3l2))
-           ((w8 !i64-vec) (i64-vec-set w7 (fx+ roff 8) (fxor (fxshl outh 21) (fxshr outl 11)))))
-      (i64-vec-set w8 (fx+ roff 9) outl)))
+           (th (fxand (fxor (fxshl s1h 17) (fxshr s1l 15)) 4294967295))
+           (tl (fxand (fxshl s1l 17) 4294967295))
+           ((w0 !i64-vec) (i64-vec-set (i64-vec-set iw roff (fxxor s0h n3h)) (fx+ roff 1) (fxxor s0l n3l)))
+           ((w1 !i64-vec) (i64-vec-set (i64-vec-set w0 (fx+ roff 2) (fxxor s1h n2h)) (fx+ roff 3) (fxxor s1l n2l)))
+           ((w2 !i64-vec) (i64-vec-set (i64-vec-set w1 (fx+ roff 4) (fxxor n2h th)) (fx+ roff 5) (fxxor n2l tl)))
+           ((w3 !i64-vec) (i64-vec-set (i64-vec-set w2 (fx+ roff 6) (fxand (fxor (fxshl n3l 13) (fxshr n3h 19)) 4294967295))
+                                       (fx+ roff 7) (fxand (fxor (fxshl n3h 13) (fxshr n3l 19)) 4294967295))))
+      (i64-vec-set w3 (fx+ roff 8) (fxor (fxshl outh 21) (fxand (fxshr p9l 11) 2097151)))))
 
   ;; Copies 8 Xoshiro256** state words from a 12-slot seeded buffer into iw at offset roff.
   (def- copy-rng-into! ((src i64-vec) (iw !i64-vec) (roff i64) (i i64)) -> !i64-vec
@@ -706,19 +688,6 @@
   ;; Gibson-Bruck Next-Reaction Method (O(log M) Indexed Binary Min-Heap)
   ;; ---------------------------------------------------------------------------
 
-  ;; Deterministic heap key comparison: smaller tau wins; exact ties break by smaller reaction id.
-  (def- gb-less? ((ta f64) (ra i64) (tb f64) (rb i64)) -> bool
-    (or (f64< ta tb) (and (f64= ta tb) (fx< ra rb))))
-
-  ;; Swaps heap positions p1 and p2 inside iw while maintaining exact rxn-pos bijection.
-  (def- gb-swap! ((iw !i64-vec) (hoff i64) (poff i64) (p1 i64) (p2 i64)) -> !i64-vec
-    (let* ((r1 (i64-vec-ref iw (fx+ hoff p1)))
-           (r2 (i64-vec-ref iw (fx+ hoff p2)))
-           ((w1 !i64-vec) (i64-vec-set iw (fx+ hoff p1) r2))
-           ((w2 !i64-vec) (i64-vec-set w1 (fx+ hoff p2) r1))
-           ((w3 !i64-vec) (i64-vec-set w2 (fx+ poff r2) p1)))
-      (i64-vec-set w3 (fx+ poff r1) p2)))
-
   ;; Extracts final species counts from workspace iw starting at offset off into a tight i64-vec.
   (def- extract-pop-at ((iw i64-vec) (off i64) (i i64) (ns i64) (out !i64-vec)) -> i64-vec
     (if (fx= i ns) out (extract-pop-at iw off (fx+ i 1) ns (i64-vec-set out i (i64-vec-ref iw (fx+ off i))))))
@@ -728,19 +697,20 @@
     (if (fx= i ns) iw (copy-pop-at! src (i64-vec-set iw (fx+ off i) (i64-vec-ref src i)) off (fx+ i 1) ns)))
 
   ;; Initializes heap-rxn[0..m-1], rxn-pos[m..2m-1], tau[0..m-1], and prop[m..2m-1] in O(M); dispatches to the
-  ;; two-level 16-reaction block-min fast path when linear, m <= 256, ns <= 255, and all buffers fit within cap.
+  ;; branchless minsd 16-reaction block-min fast path when linear, m <= 256, ns <= 255, and all buffers fit within cap.
   (def- gb-init-rxns ((net SsaNetwork) (iw !i64-vec) (fw !f64-vec) (i i64) (ns i64) (m i64)
                       (t-end f64) (max-ev i64) (cap i64)) -> (r/Result SsaResult str)
     (let ((pop-off (fxshl m 1))
           (roff (fx+ (fxshl m 1) ns)))
       (if (fx= i m)
-        (if (and (fx<= m 256) (fx<= ns 255)
-                 (fx<= (fx+ (fxshl m 1) (fxshr (fx+ m 15) 4)) cap)
-                 (fx<= (i64-vec-len (ssanetwork-stoich-sp net)) cap)
-                 (fx<= (i64-vec-len (ssanetwork-dep-rxn net)) cap)
-                 (gb-linear-safe? (ssanetwork-kind net) (ssanetwork-rate net) 0 m))
-          (gb-launch-u8 net ns m t-end max-ev iw fw)
-          (gb-heapify-loop net iw fw (fx- (fxshr m 1) 1) ns m t-end max-ev))
+        (let* ((nb (fxshr (fx+ m 15) 4)) (mpad (fxshl nb 4)))
+          (if (and (fx<= m 256) (fx<= ns 255)
+                   (fx<= (fx+ (fx+ mpad m) 16) cap)
+                   (fx<= (i64-vec-len (ssanetwork-stoich-sp net)) cap)
+                   (fx<= (i64-vec-len (ssanetwork-dep-rxn net)) cap)
+                   (gb-linear-safe? (ssanetwork-kind net) (ssanetwork-rate net) 0 m))
+            (gb-launch-u8 net ns m nb mpad t-end max-ev iw fw)
+            (gb-heapify-loop net iw fw (fx- (fxshr m 1) 1) ns m t-end max-ev)))
         (let* ((s1 (i64-vec-ref (ssanetwork-r-s1 net) i))
                (s2 (i64-vec-ref (ssanetwork-r-s2 net) i))
                (x1 (if (fx>= s1 0) (i64-vec-ref iw (fx+ pop-off s1)) 0))
@@ -769,10 +739,7 @@
   (def- gb-heapify-loop ((net SsaNetwork) (iw !i64-vec) (fw !f64-vec) (i i64) (ns i64) (m i64)
                          (t-end f64) (max-ev i64)) -> (r/Result SsaResult str)
     (if (fx< i 0)
-      (gb-run net ns m (fxshl m 1) (fx+ (fxshl m 1) ns) t-end max-ev
-              (ssanetwork-kind net) (ssanetwork-rate net) (ssanetwork-r-s1 net)
-              (ssanetwork-stoich-off net) (ssanetwork-stoich-sp net) (ssanetwork-stoich-dv net)
-              (ssanetwork-dep-off net) (ssanetwork-dep-rxn net) iw fw 0.0 0 0 0)
+      (gb-run net ns m (fxshl m 1) (fx+ (fxshl m 1) ns) t-end max-ev iw fw 0.0 0 0 0)
       (let* ((r0 (i64-vec-ref iw i)) (t0 (f64-vec-ref fw r0))
              ((w1 !i64-vec) (gb-sift-down! m iw fw i r0 t0)))
         (gb-heapify-loop net w1 fw (fx- i 1) ns m t-end max-ev))))
@@ -804,15 +771,51 @@
       (let ((v (i64-vec-ref iw (fx+ src dst))))
         (compact-iw! (i64-vec-set iw dst v) src (fx+ dst 1) n))))
 
-  ;; Scans fw[i..hi) in ascending index order for the smallest tau; strict < breaks exact ties by smallest index (#505 BCE).
+  ;; Branchless 4-lane hardware minsd reduction over fw[lo..lo+4).
+  (def- blk-min4 ((fw &f64-vec) (lo i64)) -> f64
+    (let* ((a0 (f64-vec-ref fw lo)) (a1 (f64-vec-ref fw (fx+ lo 1)))
+           (a2 (f64-vec-ref fw (fx+ lo 2))) (a3 (f64-vec-ref fw (fx+ lo 3)))
+           (m01 (if (f64< a1 a0) a1 a0)) (m23 (if (f64< a3 a2) a3 a2)))
+      (if (f64< m23 m01) m23 m01)))
+
+  ;; Finds the smallest index in [lo..lo+4) whose value equals the precomputed minimum mn (exact tie-breaking).
+  (def- blk-idx4 ((fw &f64-vec) (lo i64) (mn f64)) -> i64
+    (cond
+      ((f64= (f64-vec-ref fw lo) mn) lo)
+      ((f64= (f64-vec-ref fw (fx+ lo 1)) mn) (fx+ lo 1))
+      ((f64= (f64-vec-ref fw (fx+ lo 2)) mn) (fx+ lo 2))
+      (t (fx+ lo 3))))
+
+  ;; Review fix: scans fw[i..hi) in ascending index order for the smallest tau; strict < keeps the smallest index (base kernel).
   (def- blk-scan-idx ((fw &f64-vec) (i i64) (hi i64) (bt f64) (br i64)) -> i64
     (if (fx>= i hi) br
       (let ((v (f64-vec-ref fw i)))
         (if (f64< v bt) (blk-scan-idx fw (fx+ i 1) hi v i) (blk-scan-idx fw (fx+ i 1) hi bt br)))))
 
-  ;; Initializes 16-reaction block minima into fw[2m..2m+nb) and brxn[0..nb) for the O(sqrt M) L1-hot fast path.
-  (def- blk-init-loop ((fw !f64-vec) (brxn !u8-vec) (b i64) (nb i64) (m i64) (net SsaNetwork) (ns i64)
-                       (t-end f64) (max-ev i64) (iw !i64-vec)) -> (r/Result SsaResult str)
+  ;; Review fix: min-index scan over the cnt live lanes at lo (partial blocks use the 1-lane loop, full blocks blk-scan16).
+  (def- blk-scan-n ((fw &f64-vec) (lo i64) (cnt i64)) -> i64
+    (if (fx< cnt 16) (blk-scan-idx fw (fx+ lo 1) (fx+ lo cnt) (f64-vec-ref fw lo) lo) (blk-scan16 fw lo)))
+
+  ;; Branchless 16-lane min-index scan via 4-group hardware minsd (0 XMM spills, exact smallest-index tie-breaking);
+  ;; kept out-of-line via the lo < 0 guard so gb-run-blk stays compact, unboxed, and lean in Wasm32.
+  (def- blk-scan16 ((fw &f64-vec) (lo i64)) -> i64
+    (if (fx< lo 0)
+      (blk-scan16 fw 0)
+      (let* ((q0 (blk-min4 fw lo))
+             (q1 (blk-min4 fw (fx+ lo 4)))
+             (q2 (blk-min4 fw (fx+ lo 8)))
+             (q3 (blk-min4 fw (fx+ lo 12)))
+             (h0 (if (f64< q1 q0) q1 q0))
+             (h1 (if (f64< q3 q2) q3 q2)))
+        (cond
+          ((f64< h1 h0)
+           (if (f64< q3 q2) (blk-idx4 fw (fx+ lo 12) q3) (blk-idx4 fw (fx+ lo 8) q2)))
+          ((f64< q1 q0) (blk-idx4 fw (fx+ lo 4) q1))
+          (t (blk-idx4 fw lo q0))))))
+
+  ;; Initializes 16-reaction block minima into fw[boff..boff+nb) and brxn[0..nb), then enters gb-run-blk.
+  (def- blk-init-loop ((fw !f64-vec) (brxn !u8-vec) (b i64) (nb i64) (m i64) (boff i64)
+                       (net SsaNetwork) (ns i64) (t-end f64) (max-ev i64) (iw !i64-vec)) -> (r/Result SsaResult str)
     (if (fx>= b nb)
       (let* ((s1-u8 (pack-u8-idx (ssanetwork-r-s1 net) 0 m (u8-vec-make m 0)))
              (soff (ssanetwork-stoich-off net))
@@ -821,122 +824,109 @@
              (drxn (ssanetwork-dep-rxn net))
              (drxn-u8 (pack-u8-idx drxn 0 (i64-vec-len drxn) (u8-vec-make (i64-vec-len drxn) 0)))
              ((iw0 !i64-vec) (compact-iw! iw (fxshl m 1) 0 (fx+ ns 9))))
-        (gb-run-blk ns m nb (gb-unit-stoich? soff 0 m) t-end max-ev
+        (gb-run-blk ns m (gb-unit-stoich? soff 0 m) t-end max-ev
                     (ssanetwork-kind net) (ssanetwork-rate net) s1-u8
                     soff ssp-u8 (ssanetwork-stoich-dv net)
                     (ssanetwork-dep-off net) drxn-u8 brxn iw0 fw 0.0 0 0 0))
-      (let* ((lo (fxshl b 4))
-             (hi0 (fx+ lo 16))
-             (hi (if (fx< hi0 m) hi0 m))
-             (br (blk-scan-idx fw (fx+ lo 1) hi (f64-vec-ref fw lo) lo))
+      (let* ((br (blk-scan-n fw (fxshl b 4) (let ((rr (fx- m (fxshl b 4)))) (if (fx< rr 16) rr 16))))
              (bt (f64-vec-ref fw br)))
-        (blk-init-loop (f64-vec-set fw (fx+ (fxshl m 1) b) bt) (u8-vec-set brxn b br)
-                       (fx+ b 1) nb m net ns t-end max-ev iw))))
+        (blk-init-loop (f64-vec-set fw (fx+ boff b) bt) (u8-vec-set brxn b br) (fx+ b 1) nb m boff net ns t-end max-ev iw))))
 
-  ;; Rescans block b = r >> 4 in fw[lo..hi) and updates fw[2m+b] and brxn[b] in place.
-  (defmacro blk-refresh (fw brxn m b f-out br-out body)
-    `(let* ((bl-lo# (fxshl ,b 4))
-            (bl-hi0# (fx+ bl-lo# 16))
-            (bl-hi# (if (fx< bl-hi0# ,m) bl-hi0# ,m))
-            (bl-r# (blk-scan-idx ,fw (fx+ bl-lo# 1) bl-hi# (f64-vec-ref ,fw bl-lo#) bl-lo#))
-            (bl-t# (f64-vec-ref ,fw bl-r#))
-            ((,f-out !f64-vec) (f64-vec-set ,fw (fx+ (fxshl ,m 1) ,b) bl-t#))
-            ((,br-out !u8-vec) (u8-vec-set ,brxn ,b bl-r#)))
-       ,body))
-
-  ;; Two-level 16-reaction block-min Gibson-Bruck engine for linear networks (m <= 256, ns <= 255, rate <= 1e290):
-  ;; 100% bit-exact min-(tau, rxn_id) with O(1) dependent updates, #505-BCE L1 scans, and single-compare exit check.
-  (def- gb-run-blk ((ns i64) (m i64) (nb i64) (unit-st bool) (t-end f64) (max-ev i64)
+  ;; Self-recursive branchless minsd 16-reaction block-min Gibson-Bruck engine: zero boxing (20 params, unboxed t-cur),
+  ;; zero struct tag checks, branchless blk-scan16 on both global block-min and block refresh, 100% bit-exact parity.
+  (def- gb-run-blk ((ns i64) (m i64) (unit-st bool) (t-end f64) (max-ev i64)
                     (kind u8-vec) (rate f64-vec) (s1-u8 u8-vec) (soff i64-vec) (ssp-u8 u8-vec) (sdv i64-vec)
                     (doff i64-vec) (drxn-u8 u8-vec) (brxn !u8-vec) (iw !i64-vec) (fw !f64-vec)
                     (t-cur f64) (events i64) (d i64) (dend i64)) -> (r/Result SsaResult str)
-    (if (fx< d dend)
-      (let* ((r (u8-vec-ref drxn-u8 d))
-             (aold (f64-vec-ref fw (fx+ m r)))
-             (rt (f64-vec-ref rate r))
-             (anew (if (fx= (u8-vec-ref kind r) 1)
-                     (let ((x1 (i64-vec-ref iw (u8-vec-ref s1-u8 r))))
-                       (if (fx<= x1 0) 0.0 (f64* rt (f64 x1))))
-                     rt)))
-        (if (f64= anew aold)
-          (gb-run-blk ns m nb unit-st t-end max-ev kind rate s1-u8 soff ssp-u8 sdv doff drxn-u8 brxn iw fw t-cur events (fx+ d 1) dend)
-          (let* ((told (f64-vec-ref fw r))
-                 (b (fxshr r 4))
-                 (bidx (fx+ (fxshl m 1) b))
-                 (inf (f64/ 1.0 0.0)))
-            (cond
-              ((not (f64> anew 0.0))
-               (let (((f1 !f64-vec) (f64-vec-set (f64-vec-set fw r inf) (fx+ m r) 0.0)))
-                 (if (fx= (u8-vec-ref brxn b) r)
-                   (blk-refresh f1 brxn m b f2 b2
-                     (gb-run-blk ns m nb unit-st t-end max-ev kind rate s1-u8 soff ssp-u8 sdv doff drxn-u8 b2 iw f2 t-cur events (fx+ d 1) dend))
-                   (gb-run-blk ns m nb unit-st t-end max-ev kind rate s1-u8 soff ssp-u8 sdv doff drxn-u8 brxn iw f1 t-cur events (fx+ d 1) dend))))
-              ((and (f64> aold 0.0) (f64< told inf))
-               (let* ((rem (f64- told t-cur))
-                      (tnew (f64+ t-cur (f64* (f64/ aold anew) (if (f64> rem 0.0) rem 0.0))))
-                      (tf (if (f64< tnew inf) tnew inf))
-                      (bt (f64-vec-ref fw bidx))
-                      (br (u8-vec-ref brxn b))
-                      ((f1 !f64-vec) (f64-vec-set (f64-vec-set fw r tf) (fx+ m r) anew)))
-                 (cond
-                   ((or (f64< tf bt) (and (f64= tf bt) (fx< r br)))
-                    (gb-run-blk ns m nb unit-st t-end max-ev kind rate s1-u8 soff ssp-u8 sdv doff drxn-u8
-                                (u8-vec-set brxn b r) iw (f64-vec-set f1 bidx tf) t-cur events (fx+ d 1) dend))
-                   ((fx= r br)
-                    (blk-refresh f1 brxn m b f2 b2
-                      (gb-run-blk ns m nb unit-st t-end max-ev kind rate s1-u8 soff ssp-u8 sdv doff drxn-u8 b2 iw f2 t-cur events (fx+ d 1) dend)))
-                   (t (gb-run-blk ns m nb unit-st t-end max-ev kind rate s1-u8 soff ssp-u8 sdv doff drxn-u8 brxn iw f1 t-cur events (fx+ d 1) dend)))))
-              (t
-               (let* (((w0 !i64-vec) (gb-rng-step! iw ns))
-                      (u (f64* (f64 (fx+ (i64-vec-ref w0 (fx+ ns 8)) 1)) 1.1102230246251565e-16))
-                      (tf (f64+ t-cur (f64/ (f64- 0.0 (ssa-log-fast u)) anew)))
-                      (bt (f64-vec-ref fw bidx))
-                      (br (u8-vec-ref brxn b))
-                      ((f1 !f64-vec) (f64-vec-set (f64-vec-set fw r tf) (fx+ m r) anew)))
-                 (cond
-                   ((or (f64< tf bt) (and (f64= tf bt) (fx< r br)))
-                    (gb-run-blk ns m nb unit-st t-end max-ev kind rate s1-u8 soff ssp-u8 sdv doff drxn-u8
-                                (u8-vec-set brxn b r) w0 (f64-vec-set f1 bidx tf) t-cur events (fx+ d 1) dend))
-                   ((fx= r br)
-                    (blk-refresh f1 brxn m b f2 b2
-                      (gb-run-blk ns m nb unit-st t-end max-ev kind rate s1-u8 soff ssp-u8 sdv doff drxn-u8 b2 w0 f2 t-cur events (fx+ d 1) dend)))
-                   (t (gb-run-blk ns m nb unit-st t-end max-ev kind rate s1-u8 soff ssp-u8 sdv doff drxn-u8 brxn w0 f1 t-cur events (fx+ d 1) dend)))))))))
-      (let* ((m2 (fxshl m 1))
-             (bwin (fx- (blk-scan-idx fw (fx+ m2 1) (fx+ m2 nb) (f64-vec-ref fw m2) m2) m2))
-             (mu (u8-vec-ref brxn bwin))
-             (t-next (f64-vec-ref fw mu)))
-        (cond
-          ((and (f64le? t-next t-end) (fx< events max-ev))
-           (let (((ws !i64-vec)
-                  (if unit-st
-                    (let* ((pidx (u8-vec-ref ssp-u8 mu))
-                           (nv (fx+ (i64-vec-ref iw pidx) (i64-vec-ref sdv mu))))
-                      (if (or (fx< nv 0) (fx> nv 1000000000000000)) (i64-vec-make 0 0) (i64-vec-set iw pidx nv)))
-                    (let ((k0 (i64-vec-ref soff mu)) (k1 (i64-vec-ref soff (fx+ mu 1))))
-                      (gb-stoich-multi-u8! ssp-u8 sdv 0 k0 k1 iw)))))
-             (if (fx= (i64-vec-len ws) 0)
-               (r/Err "ssa: species population overflow or negative count")
-               (let* ((rt (f64-vec-ref rate mu))
-                      (anew (if (fx= (u8-vec-ref kind mu) 1)
-                              (let ((x1 (i64-vec-ref ws (u8-vec-ref s1-u8 mu))))
-                                (if (fx<= x1 0) 0.0 (f64* rt (f64 x1))))
-                              rt))
-                      (d0 (i64-vec-ref doff mu)) (d1 (i64-vec-ref doff (fx+ mu 1))))
-                 (if (f64> anew 0.0)
-                   (let* (((w0 !i64-vec) (gb-rng-step! ws ns))
-                          (u (f64* (f64 (fx+ (i64-vec-ref w0 (fx+ ns 8)) 1)) 1.1102230246251565e-16))
-                          (tn (f64+ t-next (f64/ (f64- 0.0 (ssa-log-fast u)) anew)))
-                          ((f1 !f64-vec) (f64-vec-set (f64-vec-set fw mu tn) (fx+ m mu) anew)))
-                     (blk-refresh f1 brxn m bwin f2 b2
-                       (gb-run-blk ns m nb unit-st t-end max-ev kind rate s1-u8 soff ssp-u8 sdv doff drxn-u8 b2 w0 f2 t-next (fx+ events 1) d0 d1)))
-                   (let* ((inf (f64/ 1.0 0.0))
-                          ((f1 !f64-vec) (f64-vec-set (f64-vec-set fw mu inf) (fx+ m mu) 0.0)))
-                     (blk-refresh f1 brxn m bwin f2 b2
-                       (gb-run-blk ns m nb unit-st t-end max-ev kind rate s1-u8 soff ssp-u8 sdv doff drxn-u8 b2 ws f2 t-next (fx+ events 1) d0 d1))))))))
-          ((not (f64= (f64- t-next t-next) 0.0))
-           (gb-finish iw 0 ns t-end events (not (gb-any-active? fw m 0)) nil))
-          ((f64> t-next t-end) (gb-finish iw 0 ns t-end events nil nil))
-          (t (gb-finish iw 0 ns t-cur events nil t))))))
+    (let* ((mpad (fxand (fx+ m 15) -16)) (boff (fx+ mpad m)))
+      (if (fx< d dend)
+        (let* ((r (u8-vec-ref drxn-u8 d))
+               (aold (f64-vec-ref fw (fx+ mpad r)))
+               (rt (f64-vec-ref rate r))
+               (anew (if (fx= (u8-vec-ref kind r) 1)
+                       (let ((x1 (i64-vec-ref iw (u8-vec-ref s1-u8 r))))
+                         (if (fx<= x1 0) 0.0 (f64* rt (f64 x1))))
+                       rt)))
+          (if (f64= anew aold)
+            (gb-run-blk ns m unit-st t-end max-ev kind rate s1-u8 soff ssp-u8 sdv doff drxn-u8 brxn iw fw t-cur events (fx+ d 1) dend)
+            (let* ((told (f64-vec-ref fw r)) (b (fxshr r 4)) (bidx (fx+ boff b)) (inf (f64/ 1.0 0.0)))
+              (cond
+                ((not (f64> anew 0.0))
+                 (let (((f1 !f64-vec) (f64-vec-set (f64-vec-set fw r inf) (fx+ mpad r) 0.0)))
+                   (if (fx= (u8-vec-ref brxn b) r)
+                     (let* ((nr (blk-scan-n f1 (fxshl b 4) (let ((rr (fx- m (fxshl b 4)))) (if (fx< rr 16) rr 16)))) (nt (f64-vec-ref f1 nr))
+                            ((f2 !f64-vec) (f64-vec-set f1 bidx nt)) ((b2 !u8-vec) (u8-vec-set brxn b nr)))
+                       (gb-run-blk ns m unit-st t-end max-ev kind rate s1-u8 soff ssp-u8 sdv doff drxn-u8 b2 iw f2 t-cur events (fx+ d 1) dend))
+                     (gb-run-blk ns m unit-st t-end max-ev kind rate s1-u8 soff ssp-u8 sdv doff drxn-u8 brxn iw f1 t-cur events (fx+ d 1) dend))))
+                ((and (f64> aold 0.0) (f64< told inf))
+                 (let* ((rem (f64- told t-cur))
+                        (tnew (f64+ t-cur (f64* (f64/ aold anew) (if (f64> rem 0.0) rem 0.0))))
+                        (tf (if (f64< tnew inf) tnew inf))
+                        (bt (f64-vec-ref fw bidx)) (br (u8-vec-ref brxn b))
+                        ((f1 !f64-vec) (f64-vec-set (f64-vec-set fw r tf) (fx+ mpad r) anew)))
+                   (cond
+                     ((or (f64< tf bt) (and (f64= tf bt) (fx< r br)))
+                      (let* (((f2 !f64-vec) (f64-vec-set f1 bidx tf)) ((b2 !u8-vec) (u8-vec-set brxn b r)))
+                        (gb-run-blk ns m unit-st t-end max-ev kind rate s1-u8 soff ssp-u8 sdv doff drxn-u8 b2 iw f2 t-cur events (fx+ d 1) dend)))
+                     ((fx= r br)
+                      (let* ((nr (blk-scan-n f1 (fxshl b 4) (let ((rr (fx- m (fxshl b 4)))) (if (fx< rr 16) rr 16)))) (nt (f64-vec-ref f1 nr))
+                             ((f2 !f64-vec) (f64-vec-set f1 bidx nt)) ((b2 !u8-vec) (u8-vec-set brxn b nr)))
+                        (gb-run-blk ns m unit-st t-end max-ev kind rate s1-u8 soff ssp-u8 sdv doff drxn-u8 b2 iw f2 t-cur events (fx+ d 1) dend)))
+                     (t (gb-run-blk ns m unit-st t-end max-ev kind rate s1-u8 soff ssp-u8 sdv doff drxn-u8 brxn iw f1 t-cur events (fx+ d 1) dend)))))
+                (t
+                 (let* (((w0 !i64-vec) (iw-rng-step! iw ns))
+                        (u (f64* (f64 (fx+ (i64-vec-ref w0 (fx+ ns 8)) 1)) 1.1102230246251565e-16))
+                        (tf (f64+ t-cur (f64/ (f64- 0.0 (ssa-log-fast u)) anew)))
+                        (bt (f64-vec-ref fw bidx)) (br (u8-vec-ref brxn b))
+                        ((f1 !f64-vec) (f64-vec-set (f64-vec-set fw r tf) (fx+ mpad r) anew)))
+                   (cond
+                     ((or (f64< tf bt) (and (f64= tf bt) (fx< r br)))
+                      (let* (((f2 !f64-vec) (f64-vec-set f1 bidx tf)) ((b2 !u8-vec) (u8-vec-set brxn b r)))
+                        (gb-run-blk ns m unit-st t-end max-ev kind rate s1-u8 soff ssp-u8 sdv doff drxn-u8 b2 w0 f2 t-cur events (fx+ d 1) dend)))
+                     ((fx= r br)
+                      (let* ((nr (blk-scan-n f1 (fxshl b 4) (let ((rr (fx- m (fxshl b 4)))) (if (fx< rr 16) rr 16)))) (nt (f64-vec-ref f1 nr))
+                             ((f2 !f64-vec) (f64-vec-set f1 bidx nt)) ((b2 !u8-vec) (u8-vec-set brxn b nr)))
+                        (gb-run-blk ns m unit-st t-end max-ev kind rate s1-u8 soff ssp-u8 sdv doff drxn-u8 b2 w0 f2 t-cur events (fx+ d 1) dend)))
+                     (t (gb-run-blk ns m unit-st t-end max-ev kind rate s1-u8 soff ssp-u8 sdv doff drxn-u8 brxn w0 f1 t-cur events (fx+ d 1) dend)))))))))
+        (let* ((bwin (fx- (blk-scan-n fw boff (fxshr (fx+ m 15) 4)) boff))
+               (mu (u8-vec-ref brxn bwin))
+               (t-next (f64-vec-ref fw mu)))
+          (cond
+            ((and (f64le? t-next t-end) (fx< events max-ev))
+             (let (((ws !i64-vec)
+                    (if unit-st
+                      (let* ((sp (u8-vec-ref ssp-u8 mu))
+                             (nv (fx+ (i64-vec-ref iw sp) (i64-vec-ref sdv mu))))
+                        (if (or (fx< nv 0) (fx> nv 1000000000000000)) (i64-vec-make 0 0) (i64-vec-set iw sp nv)))
+                      (let ((k0 (i64-vec-ref soff mu)) (k1 (i64-vec-ref soff (fx+ mu 1))))
+                        (gb-stoich-multi-u8! ssp-u8 sdv 0 k0 k1 iw)))))
+               (if (fx= (i64-vec-len ws) 0)
+                 (r/Err "ssa: species population overflow or negative count")
+                 (let* ((rt (f64-vec-ref rate mu))
+                        (anew (if (fx= (u8-vec-ref kind mu) 1)
+                                (let ((x1 (i64-vec-ref ws (u8-vec-ref s1-u8 mu))))
+                                  (if (fx<= x1 0) 0.0 (f64* rt (f64 x1))))
+                                rt))
+                        (d0 (i64-vec-ref doff mu)) (d1 (i64-vec-ref doff (fx+ mu 1))))
+                   (if (f64> anew 0.0)
+                     (let* (((w0 !i64-vec) (iw-rng-step! ws ns))
+                            (u (f64* (f64 (fx+ (i64-vec-ref w0 (fx+ ns 8)) 1)) 1.1102230246251565e-16))
+                            (tn (f64+ t-next (f64/ (f64- 0.0 (ssa-log-fast u)) anew)))
+                            ((f1 !f64-vec) (f64-vec-set (f64-vec-set fw mu tn) (fx+ mpad mu) anew))
+                            (nr (blk-scan-n f1 (fxshl bwin 4) (let ((rr (fx- m (fxshl bwin 4)))) (if (fx< rr 16) rr 16)))) (nt (f64-vec-ref f1 nr))
+                            ((f2 !f64-vec) (f64-vec-set f1 (fx+ boff bwin) nt))
+                            ((b2 !u8-vec) (u8-vec-set brxn bwin nr)))
+                       (gb-run-blk ns m unit-st t-end max-ev kind rate s1-u8 soff ssp-u8 sdv doff drxn-u8 b2 w0 f2 t-next (fx+ events 1) d0 d1))
+                     (let* ((inf (f64/ 1.0 0.0))
+                            ((f1 !f64-vec) (f64-vec-set (f64-vec-set fw mu inf) (fx+ mpad mu) 0.0))
+                            (nr (blk-scan-n f1 (fxshl bwin 4) (let ((rr (fx- m (fxshl bwin 4)))) (if (fx< rr 16) rr 16)))) (nt (f64-vec-ref f1 nr))
+                            ((f2 !f64-vec) (f64-vec-set f1 (fx+ boff bwin) nt))
+                            ((b2 !u8-vec) (u8-vec-set brxn bwin nr)))
+                       (gb-run-blk ns m unit-st t-end max-ev kind rate s1-u8 soff ssp-u8 sdv doff drxn-u8 b2 ws f2 t-next (fx+ events 1) d0 d1)))))))
+            ((not (f64= (f64- t-next t-next) 0.0))
+             (gb-finish iw 0 ns t-end events (not (gb-any-active? fw mpad m 0)) nil))
+            ((f64> t-next t-end) (gb-finish iw 0 ns t-end events nil nil))
+            (t (gb-finish iw 0 ns t-cur events nil t)))))))
 
   ;; Prepares multi-species stoichiometry helper for gb-run-blk.
   (def- gb-stoich-multi-u8! ((ssp u8-vec) (sdv i64-vec) (pop-off i64) (k i64) (kend i64) (iw !i64-vec)) -> !i64-vec
@@ -945,17 +935,18 @@
         (if (or (fx< nv 0) (fx> nv 1000000000000000)) (i64-vec-make 0 0)
           (gb-stoich-multi-u8! ssp sdv pop-off (fx+ k 1) kend (i64-vec-set iw pidx nv))))))
 
-  ;; Prepares two-level 16-reaction block-min tables and enters gb-run-blk for linear networks (m <= 256, ns <= 255).
-  (def- gb-launch-u8 ((net SsaNetwork) (ns i64) (m i64) (t-end f64) (max-ev i64)
-                      (iw !i64-vec) (fw !f64-vec)) -> (r/Result SsaResult str)
-    (let* ((nb (fxshr (fx+ m 15) 4))
-           (m2 (fxshl m 1))
-           ((fw2 !f64-vec) (copy-f64-pfx fw 0 m2 (f64-vec-make (fx+ m2 nb) 0.0))))
-      (blk-init-loop fw2 (u8-vec-make nb 0) 0 nb m net ns t-end max-ev iw)))
+  ;; Copies n entries from src[soff..soff+n) into dst[doff..doff+n) (#505 BCE).
+  (def- copy-f64-span ((src &f64-vec) (soff i64) (doff i64) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= i n) dst
+      (copy-f64-span src soff doff (fx+ i 1) n (f64-vec-set dst (fx+ doff i) (f64-vec-ref src (fx+ soff i))))))
 
-  ;; Copies n entries from src[0..n) into dst[0..n) (#505 BCE).
-  (def- copy-f64-pfx ((src &f64-vec) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
-    (if (fx>= i n) dst (copy-f64-pfx src (fx+ i 1) n (f64-vec-set dst i (f64-vec-ref src i)))))
+  ;; Builds padded tau[0..mpad)+prop[mpad..mpad+m)+bmin[boff..boff+16) and enters blk-init-loop.
+  (def- gb-launch-u8 ((net SsaNetwork) (ns i64) (m i64) (nb i64) (mpad i64) (t-end f64) (max-ev i64)
+                      (iw !i64-vec) (fw !f64-vec)) -> (r/Result SsaResult str)
+    (let* ((inf (f64/ 1.0 0.0)) (boff (fx+ mpad m))
+           ((fw1 !f64-vec) (copy-f64-span fw 0 0 0 m (f64-vec-make (fx+ boff 16) inf)))
+           ((fw2 !f64-vec) (copy-f64-span fw m mpad 0 m fw1)))
+      (blk-init-loop fw2 (u8-vec-make nb 0) 0 nb m boff net ns t-end max-ev iw)))
 
   ;; Cold exit wrapper constructing SsaResult outside gb-run so the hot loop carries zero allocation roots.
   (def- gb-finish ((iw i64-vec) (pop-off i64) (ns i64) (t-final f64) (events i64)
@@ -1013,54 +1004,32 @@
           (gb-sift-up! m (i64-vec-set (i64-vec-set iw pos rp) (fx+ m rp) pos) fw par r0 t0)
           (i64-vec-set (i64-vec-set iw pos r0) (fx+ m r0) pos)))))
 
-  ;; Advances inline Xoshiro256** inside iw[roff..roff+8], returning iw with exact 53-bit draw at iw[roff+8].
-  (def- gb-rng-step! ((iw !i64-vec) (roff i64)) -> !i64-vec
-    (let* ((s0h (i64-vec-ref iw roff)) (s0l (i64-vec-ref iw (fx+ roff 1)))
-           (s1h (i64-vec-ref iw (fx+ roff 2))) (s1l (i64-vec-ref iw (fx+ roff 3)))
-           (s2h (i64-vec-ref iw (fx+ roff 4))) (s2l (i64-vec-ref iw (fx+ roff 5)))
-           (s3h (i64-vec-ref iw (fx+ roff 6))) (s3l (i64-vec-ref iw (fx+ roff 7)))
-           (p5l (fx+ s1l (fxshl s1l 2)))
-           (m5h (fx+ (fx+ s1h (fxshl s1h 2)) (fxshr p5l 32)))
-           (rh (fxor (fxshl m5h 7) (fxand (fxshr p5l 25) 127)))
-           (rl (fxand (fxor (fxshl p5l 7) (fxand (fxshr m5h 25) 127)) 4294967295))
-           (p9l (fx+ rl (fxshl rl 3)))
-           (outh (fxand (fx+ (fx+ rh (fxshl rh 3)) (fxshr p9l 32)) 4294967295))
-           (n2h (fxxor s2h s0h)) (n2l (fxxor s2l s0l))
-           (n3h (fxxor s3h s1h)) (n3l (fxxor s3l s1l))
-           (th (fxand (fxor (fxshl s1h 17) (fxshr s1l 15)) 4294967295))
-           (tl (fxand (fxshl s1l 17) 4294967295))
-           ((w0 !i64-vec) (i64-vec-set (i64-vec-set iw roff (fxxor s0h n3h)) (fx+ roff 1) (fxxor s0l n3l)))
-           ((w1 !i64-vec) (i64-vec-set (i64-vec-set w0 (fx+ roff 2) (fxxor s1h n2h)) (fx+ roff 3) (fxxor s1l n2l)))
-           ((w2 !i64-vec) (i64-vec-set (i64-vec-set w1 (fx+ roff 4) (fxxor n2h th)) (fx+ roff 5) (fxxor n2l tl)))
-           ((w3 !i64-vec) (i64-vec-set (i64-vec-set w2 (fx+ roff 6) (fxand (fxor (fxshl n3l 13) (fxshr n3h 19)) 4294967295))
-                                       (fx+ roff 7) (fxand (fxor (fxshl n3h 13) (fxshr n3l 19)) 4294967295))))
-      (i64-vec-set w3 (fx+ roff 8) (fxor (fxshl outh 21) (fxand (fxshr p9l 11) 2097151)))))
+  ;; Restores binary heap invariant at pos after reaction r's tau changed from told to tf.
+  (def- gb-sift-adj! ((m i64) (iw !i64-vec) (fw &f64-vec) (pos i64) (r i64) (tf f64) (told f64)) -> !i64-vec
+    (if (f64< tf told) (gb-sift-up! m iw fw pos r tf) (gb-sift-down! m iw fw pos r tf)))
 
   ;; Evaluates reaction r's propensity inline for zero/first-order kinetics, deferring higher order to gb-prop-slow.
-  (defmacro gb-eval-prop (net iw pop-off kind rate r-s1 r)
-    `(let* ((gk# (u8-vec-ref ,kind ,r)) (gr# (f64-vec-ref ,rate ,r)))
-       (cond
-         ((fx= gk# 0) gr#)
-         ((fx= gk# 1)
-          (let ((gx# (i64-vec-ref ,iw (fx+ ,pop-off (i64-vec-ref ,r-s1 ,r)))))
-            (if (fx<= gx# 0) 0.0 (f64* gr# (f64 gx#)))))
-         (t (let* ((gs1# (i64-vec-ref ,r-s1 ,r))
-                   (gx1# (if (fx>= gs1# 0) (i64-vec-ref ,iw (fx+ ,pop-off gs1#)) 0)))
-              (gb-prop-slow ,net ,iw ,pop-off ,r gk# gr# gx1#))))))
+  (def- gb-eval-prop ((net SsaNetwork) (iw &i64-vec) (pop-off i64) (r i64)) -> f64
+    (let ((gk (u8-vec-ref (ssanetwork-kind net) r)) (gr (f64-vec-ref (ssanetwork-rate net) r)))
+      (cond
+        ((fx= gk 0) gr)
+        ((fx= gk 1)
+         (let ((gx (i64-vec-ref iw (fx+ pop-off (i64-vec-ref (ssanetwork-r-s1 net) r)))))
+           (if (fx<= gx 0) 0.0 (f64* gr (f64 gx)))))
+        (t (let* ((gs1 (i64-vec-ref (ssanetwork-r-s1 net) r))
+                  (gx1 (if (fx>= gs1 0) (i64-vec-ref iw (fx+ pop-off gs1)) 0)))
+             (gb-prop-slow net iw pop-off r gk gr gx1))))))
 
-  ;; Unified self-recursive Gibson-Bruck O(log M) engine: hoisted array subtags, unboxed ssa-log-fast, zero GbEnv.
+  ;; Unified self-recursive Gibson-Bruck O(log M) engine for general networks (m > 256 or higher-order kinetics).
   (def- gb-run ((net SsaNetwork) (ns i64) (m i64) (pop-off i64) (roff i64) (t-end f64) (max-ev i64)
-                (kind u8-vec) (rate f64-vec) (r-s1 i64-vec) (soff i64-vec) (ssp i64-vec) (sdv i64-vec)
-                (doff i64-vec) (drxn i64-vec) (iw !i64-vec) (fw !f64-vec)
-                (t-cur f64) (events i64) (d i64) (dend i64)) -> (r/Result SsaResult str)
+                (iw !i64-vec) (fw !f64-vec) (t-cur f64) (events i64) (d i64) (dend i64)) -> (r/Result SsaResult str)
     (if (fx< d dend)
-      (let* ((r (i64-vec-ref drxn d))
+      (let* ((r (i64-vec-ref (ssanetwork-dep-rxn net) d))
              (aold (f64-vec-ref fw (fx+ m r)))
-             (anew (gb-eval-prop net iw pop-off kind rate r-s1 r)))
+             (anew (gb-eval-prop net iw pop-off r)))
         (cond
           ((not (f64= (f64- anew anew) 0.0)) (r/Err "ssa: non-finite dependent propensity"))
-          ((f64= anew aold)
-           (gb-run net ns m pop-off roff t-end max-ev kind rate r-s1 soff ssp sdv doff drxn iw fw t-cur events (fx+ d 1) dend))
+          ((f64= anew aold) (gb-run net ns m pop-off roff t-end max-ev iw fw t-cur events (fx+ d 1) dend))
           (t
            (let* ((told (f64-vec-ref fw r)) (pos (i64-vec-ref iw (fx+ m r))))
              (cond
@@ -1068,29 +1037,30 @@
                 (let* ((inf (f64/ 1.0 0.0))
                        ((f1 !f64-vec) (f64-vec-set (f64-vec-set fw r inf) (fx+ m r) 0.0))
                        ((w1 !i64-vec) (gb-sift-down! m iw f1 pos r inf)))
-                  (gb-run net ns m pop-off roff t-end max-ev kind rate r-s1 soff ssp sdv doff drxn w1 f1 t-cur events (fx+ d 1) dend)))
+                  (gb-run net ns m pop-off roff t-end max-ev w1 f1 t-cur events (fx+ d 1) dend)))
                ((and (f64> aold 0.0) (f64= (f64- told told) 0.0))
                 (let* ((rem (f64- told t-cur))
                        (tnew (f64+ t-cur (f64* (f64/ aold anew) (if (f64> rem 0.0) rem 0.0))))
                        (tf (if (f64= (f64- tnew tnew) 0.0) tnew (f64/ 1.0 0.0)))
                        ((f1 !f64-vec) (f64-vec-set (f64-vec-set fw r tf) (fx+ m r) anew))
-                       ((w1 !i64-vec) (if (f64< tf told) (gb-sift-up! m iw f1 pos r tf) (gb-sift-down! m iw f1 pos r tf))))
-                  (gb-run net ns m pop-off roff t-end max-ev kind rate r-s1 soff ssp sdv doff drxn w1 f1 t-cur events (fx+ d 1) dend)))
+                       ((w1 !i64-vec) (gb-sift-adj! m iw f1 pos r tf told)))
+                  (gb-run net ns m pop-off roff t-end max-ev w1 f1 t-cur events (fx+ d 1) dend)))
                (t
-                (let* (((w0 !i64-vec) (gb-rng-step! iw roff))
+                (let* (((w0 !i64-vec) (iw-rng-step! iw roff))
                        (u (f64* (f64 (fx+ (i64-vec-ref w0 (fx+ roff 8)) 1)) 1.1102230246251565e-16))
                        (tf (f64+ t-cur (f64/ (f64- 0.0 (ssa-log-fast u)) anew)))
                        ((f1 !f64-vec) (f64-vec-set (f64-vec-set fw r tf) (fx+ m r) anew))
-                       ((w1 !i64-vec) (if (f64< tf told) (gb-sift-up! m w0 f1 pos r tf) (gb-sift-down! m w0 f1 pos r tf))))
-                  (gb-run net ns m pop-off roff t-end max-ev kind rate r-s1 soff ssp sdv doff drxn w1 f1 t-cur events (fx+ d 1) dend))))))))
+                       ((w1 !i64-vec) (gb-sift-adj! m w0 f1 pos r tf told)))
+                  (gb-run net ns m pop-off roff t-end max-ev w1 f1 t-cur events (fx+ d 1) dend))))))))
       (let* ((mu (i64-vec-ref iw 0)) (t-next (f64-vec-ref fw mu)))
         (cond
           ((not (f64= (f64- t-next t-next) 0.0))
-           (gb-finish iw pop-off ns t-end events (not (gb-any-active? fw m 0)) nil))
+           (gb-finish iw pop-off ns t-end events (not (gb-any-active? fw m m 0)) nil))
           ((f64> t-next t-end) (gb-finish iw pop-off ns t-end events nil nil))
           ((fx>= events max-ev) (gb-finish iw pop-off ns t-cur events nil t))
           (t
-           (let* ((k0 (i64-vec-ref soff mu)) (k1 (i64-vec-ref soff (fx+ mu 1)))
+           (let* ((soff (ssanetwork-stoich-off net)) (ssp (ssanetwork-stoich-sp net)) (sdv (ssanetwork-stoich-dv net))
+                  (k0 (i64-vec-ref soff mu)) (k1 (i64-vec-ref soff (fx+ mu 1)))
                   ((ws !i64-vec)
                    (if (fx= (fx+ k0 1) k1)
                      (let* ((pidx (fx+ pop-off (i64-vec-ref ssp k0)))
@@ -1099,26 +1069,26 @@
                      (gb-stoich-multi! ssp sdv pop-off k0 k1 iw))))
              (if (fx= (i64-vec-len ws) 0)
                (r/Err "ssa: species population overflow or negative count")
-               (let* ((anew (gb-eval-prop net ws pop-off kind rate r-s1 mu))
-                      (d0 (i64-vec-ref doff mu)) (d1 (i64-vec-ref doff (fx+ mu 1))))
+               (let* ((anew (gb-eval-prop net ws pop-off mu))
+                      (doff (ssanetwork-dep-off net)) (d0 (i64-vec-ref doff mu)) (d1 (i64-vec-ref doff (fx+ mu 1))))
                  (cond
                    ((not (f64= (f64- anew anew) 0.0)) (r/Err "ssa: non-finite propensity"))
                    ((f64> anew 0.0)
-                    (let* (((w0 !i64-vec) (gb-rng-step! ws roff))
+                    (let* (((w0 !i64-vec) (iw-rng-step! ws roff))
                            (u (f64* (f64 (fx+ (i64-vec-ref w0 (fx+ roff 8)) 1)) 1.1102230246251565e-16))
                            (tn (f64+ t-next (f64/ (f64- 0.0 (ssa-log-fast u)) anew)))
                            ((f1 !f64-vec) (f64-vec-set (f64-vec-set fw mu tn) (fx+ m mu) anew))
                            ((w1 !i64-vec) (gb-sift-down! m w0 f1 0 mu tn)))
-                      (gb-run net ns m pop-off roff t-end max-ev kind rate r-s1 soff ssp sdv doff drxn w1 f1 t-next (fx+ events 1) d0 d1)))
+                      (gb-run net ns m pop-off roff t-end max-ev w1 f1 t-next (fx+ events 1) d0 d1)))
                    (t
                     (let* ((inf (f64/ 1.0 0.0))
                            ((f1 !f64-vec) (f64-vec-set (f64-vec-set fw mu inf) (fx+ m mu) 0.0))
                            ((w1 !i64-vec) (gb-sift-down! m ws f1 0 mu inf)))
-                      (gb-run net ns m pop-off roff t-end max-ev kind rate r-s1 soff ssp sdv doff drxn w1 f1 t-next (fx+ events 1) d0 d1))))))))))))
+                      (gb-run net ns m pop-off roff t-end max-ev w1 f1 t-next (fx+ events 1) d0 d1))))))))))))
 
-  ;; True iff some reaction still has positive propensity in fw[m..2m) (its tau overflowed rather than being absorbing).
-  (def- gb-any-active? ((fw f64-vec) (m i64) (i i64)) -> bool
-    (and (fx< i m) (or (f64> (f64-vec-ref fw (fx+ m i)) 0.0) (gb-any-active? fw m (fx+ i 1)))))
+  ;; True iff some reaction still has positive propensity in fw[off..off+m).
+  (def- gb-any-active? ((fw f64-vec) (off i64) (m i64) (i i64)) -> bool
+    (and (fx< i m) (or (f64> (f64-vec-ref fw (fx+ off i)) 0.0) (gb-any-active? fw off m (fx+ i 1)))))
 
   ;; Runs Gibson-Bruck Next-Reaction Method with separated (seed, stream).
   (def- ssa-nr-stream ((net SsaNetwork) (init-counts i64-vec) (t-end f64)
@@ -1356,7 +1326,7 @@
     (if (fx= k kend)
       (tl-props-step net iw fw (fx+ r 1) ns m a0 eps max-tau t-cur t-end events steps rbs max-ev max-st)
       (let* ((s (i64-vec-ref (ssanetwork-stoich-sp net) k))
-             (dv (f64 (i64-vec-ref (ssanetwork-stoich-dv net) k)))
+             (dv (f64 (fx+ (i64-vec-ref (ssanetwork-stoich-dv net) k) 0)))
              (mo (fx+ m s))
              (vo (fx+ (fx+ m ns) s))
              (old-m (f64-vec-ref fw mo))
@@ -1375,7 +1345,7 @@
         (tl-exact-step net iw fw ns m a0 eps max-tau t-cur t-end events steps rbs max-ev max-st)
         (tl-try-leap net (copy-pop-to-prop! iw 0 ns) fw 0 ns m a0 eps max-tau tau 0
                      t-cur t-end events steps rbs max-ev max-st 0))
-      (let* ((xs (f64 (i64-vec-ref iw s)))
+      (let* ((xs (f64 (fx+ (i64-vec-ref iw s) 0)))
              (ex (f64* eps xs))
              (bnd (if (f64> ex 1.0) ex 1.0))
              (mu (sde/stoch-abs (f64-vec-ref fw (fx+ m s))))
@@ -1593,10 +1563,6 @@
                   (nt (if (ssaresult-truncated st) (fx+ trn-c 1) trn-c)))
              (run-ssa-chunk net init t-end method lim ns seed base (fx+ p 1) end c1 e1 na nt)))))))
 
-  ;; Sequential slice evaluator mirroring pmap-vec order bit-identically.
-  (def- run-ssa-seq ((c i64) (nc i64) (work (fn (i64) SsaChunkOut)) (out (!vec SsaChunkOut))) -> (vec SsaChunkOut)
-    (if (fx>= c nc) out (run-ssa-seq (fx+ c 1) nc work (put out c (funcall work c)))))
-
   ;; Returns first chunk error message or "" if all chunks succeeded.
   (def- ssa-chunks-err ((parts (vec SsaChunkOut)) (c i64) (nc i64)) -> str
     (cond
@@ -1629,19 +1595,19 @@
                          (fx+ abs-c (ssachunkout-absorbed ch))
                          (fx+ trn-c (ssachunkout-truncated ch))))))
 
-  ;; Sums an i64-vec into f64 in ascending index order.
+  ;; Sums an i64-vec of bounded fixnum counts into f64 in ascending index order (unboxed, zero rt_b_f64).
   (def- sum-i64-as-f64 ((v i64-vec) (i i64) (n i64) (acc f64)) -> f64
-    (if (fx= i n) acc (sum-i64-as-f64 v (fx+ i 1) n (f64+ acc (f64 (i64-vec-ref v i))))))
+    (if (fx= i n) acc (sum-i64-as-f64 v (fx+ i 1) n (f64+ acc (f64 (fx+ (i64-vec-ref v i) 0))))))
 
-  ;; Sums species column s across all n paths.
+  ;; Sums species column s across all n paths (unboxed, zero rt_b_f64).
   (def- ssa-col-sum ((cnts i64-vec) (s i64) (ns i64) (p i64) (n i64) (acc f64)) -> f64
     (if (fx= p n) acc
-      (ssa-col-sum cnts s ns (fx+ p 1) n (f64+ acc (f64 (i64-vec-ref cnts (fx+ (fx* p ns) s)))))))
+      (ssa-col-sum cnts s ns (fx+ p 1) n (f64+ acc (f64 (fx+ (i64-vec-ref cnts (fx+ (fx* p ns) s)) 0))))))
 
-  ;; Two-pass centered sum of squared deviations for species column s.
+  ;; Two-pass centered sum of squared deviations for species column s (unboxed, zero rt_b_f64).
   (def- ssa-col-sqdev ((cnts i64-vec) (s i64) (ns i64) (mu f64) (p i64) (n i64) (acc f64)) -> f64
     (if (fx= p n) acc
-      (let ((e (f64- (f64 (i64-vec-ref cnts (fx+ (fx* p ns) s))) mu)))
+      (let ((e (f64- (f64 (fx+ (i64-vec-ref cnts (fx+ (fx* p ns) s)) 0)) mu)))
         (ssa-col-sqdev cnts s ns mu (fx+ p 1) n (f64+ acc (f64* e e))))))
 
   ;; Computes per-species mean and sample variance across the gathered ensemble counts.
@@ -1652,6 +1618,15 @@
       (let* ((mu (f64/ (ssa-col-sum cnts s ns 0 n 0.0) (f64 n)))
              (vr (if (fx> n 1) (f64/ (ssa-col-sqdev cnts s ns mu 0 n 0.0) (f64 (fx- n 1))) 0.0)))
         (ssa-species-stats cnts ns n (fx+ s 1) (f64-vec-set means s mu) (f64-vec-set vars s vr)))))
+
+  ;; Finalizes ensemble moments from gathered counts, event sum, absorbed, and truncated counts.
+  (def- finalize-ssa-ens ((all-cnts i64-vec) (ev-sum f64) (abs-c i64) (trn-c i64) (ns i64) (n i64))
+      -> (r/Result SsaEnsembleStats str)
+    (bind (means vars) (ssa-species-stats all-cnts ns n 0 (f64-vec-make ns 0.0) (f64-vec-make ns 0.0))
+      (let ((mev (f64/ ev-sum (f64 n))))
+        (if (and (sde/stoch-lanes-finite? means) (sde/stoch-lanes-finite? vars) (sde/stoch-finite? mev))
+          (r/Ok (make-ssaensemblestats ns n means vars mev abs-c trn-c))
+          (r/Err "ssa: non-finite ensemble statistics")))))
 
   ;; Runs n-paths independent CME trajectories via pmap-vec with bit-exact serial == 1c == 8c parity.
   (def ssa-ensemble-par ((net SsaNetwork) (init-counts i64-vec) (t-end f64) (n-paths int)
@@ -1677,24 +1652,25 @@
               (cap (sde/stoch-narrow (sde/stochlimits-max-lanes lim))))
          (if (not (sde/stoch-mul-le? n ns cap))
            (r/Err "ssa: ensemble counts matrix exceeds max-lanes")
-           (let* ((nc (ssa-slices n))
-                  (empty-ch (make-ssachunkout nil "" (i64-vec-make 0 0) (i64-vec-make 0 0) 0 0))
-                  (work (lambda ((ci i64)) -> SsaChunkOut
-                          (let* ((lo (ssa-slice-start ci nc n))
-                                 (hi (ssa-slice-start (fx+ ci 1) nc n))
-                                 (cnt (fx- hi lo)))
-                            (run-ssa-chunk net init-counts t-end method lim ns sd lo lo hi
-                                           (i64-vec-make (fx* cnt ns) 0) (i64-vec-make cnt 0) 0 0))))
-                  (parts (if (and (fx> th 1) (fx>= n 16))
-                           (pmap-vec work (ssa-slice-ids (vec-make nc 0) 0 nc))
-                           (run-ssa-seq 0 nc work (vec-make nc empty-ch))))
-                  (err (ssa-chunks-err parts 0 nc)))
-             (if (fx> (len err) 0)
-               (r/Err err)
-               (let ((all-cnts (gather-ssa-counts parts 0 nc 0 (i64-vec-make (fx* n ns) 0))))
-                 (bind (ev-sum abs-c trn-c) (gather-ssa-meta parts 0 nc 0.0 0 0)
-                   (bind (means vars) (ssa-species-stats all-cnts ns n 0 (f64-vec-make ns 0.0) (f64-vec-make ns 0.0))
-                     (let ((mev (f64/ ev-sum (f64 n))))
-                       (if (and (sde/stoch-lanes-finite? means) (sde/stoch-lanes-finite? vars) (sde/stoch-finite? mev))
-                         (r/Ok (make-ssaensemblestats ns n means vars mev abs-c trn-c))
-                         (r/Err "ssa: non-finite ensemble statistics"))))))))))))))
+           (let ((nc (ssa-slices n)))
+             (if (and (fx> th 1) (fx>= n 16))
+               (let* ((parts (pmap-vec (lambda ((ci i64)) -> SsaChunkOut
+                                         (let* ((lo (ssa-slice-start ci nc n))
+                                                (hi (ssa-slice-start (fx+ ci 1) nc n))
+                                                (cnt (fx- hi lo)))
+                                           (run-ssa-chunk net init-counts t-end method lim ns sd lo lo hi
+                                                          (i64-vec-make (fx* cnt ns) 0) (i64-vec-make cnt 0) 0 0)))
+                                       (ssa-slice-ids (vec-make nc 0) 0 nc)))
+                      (err (ssa-chunks-err parts 0 nc)))
+                 (if (fx> (len err) 0)
+                   (r/Err err)
+                   (let ((all-cnts (gather-ssa-counts parts 0 nc 0 (i64-vec-make (fx* n ns) 0))))
+                     (bind (ev-sum abs-c trn-c) (gather-ssa-meta parts 0 nc 0.0 0 0)
+                       (finalize-ssa-ens all-cnts ev-sum abs-c trn-c ns n)))))
+               (let ((ch (run-ssa-chunk net init-counts t-end method lim ns sd 0 0 n
+                                        (i64-vec-make (fx* n ns) 0) (i64-vec-make n 0) 0 0)))
+                 (if (not (ssachunkout-ok ch))
+                   (r/Err (ssachunkout-err ch))
+                   (let ((evs (ssachunkout-events ch)))
+                     (finalize-ssa-ens (ssachunkout-counts ch) (sum-i64-as-f64 evs 0 (i64-vec-len evs) 0.0)
+                                       (ssachunkout-absorbed ch) (ssachunkout-truncated ch) ns n))))))))))))
