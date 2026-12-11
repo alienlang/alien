@@ -1,0 +1,191 @@
+#!/usr/bin/env alien-run
+;;; bench/audio_rt/fetch_rnnoise.aln -- Pinned SHA-256 fetcher for upstream `xiph/rnnoise` v0.1.1
+;;; (commit `1cbdbcf1283499bbb2230a6b0f126eb9b236defd`, BSD-3-Clause; docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md section 2.1).
+;;; Downloads, verifies SHA-256, and extracts inside a private 0700 staging directory on the destination
+;;; filesystem, rejects symlinks and unverified caches, and publishes atomically via same-filesystem rename.
+;;; Comparator sources are built locally for parity and benchmark runs and never committed.
+;;; Usage:
+;;;   build/alien-run --lib-dir lib bench/audio_rt/fetch_rnnoise.aln [--dest /tmp/adsp_rnnoise_p3_a5ea]
+;;;   build/alien-run --lib-dir lib bench/audio_rt/fetch_rnnoise.aln --verify-only <src-dir>
+(import sh :as sh)
+(import str :as s)
+
+;; Pinned upstream RNNoise v0.1.1 commit SHA.
+(def- RNNOISE-COMMIT () -> str "1cbdbcf1283499bbb2230a6b0f126eb9b236defd")
+
+;; Official GitHub tarball URL for pinned `xiph/rnnoise` commit.
+(def- RNNOISE-URL () -> str
+  (cat "https://github.com/xiph/rnnoise/archive/" (RNNOISE-COMMIT) ".tar.gz"))
+
+;; Pinned SHA-256 digest of the `xiph/rnnoise` archive tarball.
+(def- RNNOISE-SHA256 () -> str
+  "68c7ab4e408426088603e19955e746bb2a412d84bb121b6f39834c60fc8068b7")
+
+;; Pinned SHA-256 digests of the 18-file RNNoise C source and license closure.
+(def- CLOSURE-SHA256 () -> (list (pair str str))
+  (list
+    (cons "COPYING" "e2f59ff41d9d03adc3dcf3deff170f8c8cf4a6eb4a9b174762a7656d23200ffa")
+    (cons "include/rnnoise.h" "9d6c8bd5607d1795b870b2a094ee2ad08cc239cae0c0c584a701a809811156f6")
+    (cons "src/arch.h" "1686a3ca5817bb7d99049a1801c6ab3a7e91a5d0a6804b1c1cafb36e5eeb62f8")
+    (cons "src/celt_lpc.c" "18b48a49671cf91dfa887263baa0eecd4c15e66b706367ddd4c561312536104d")
+    (cons "src/celt_lpc.h" "7729cea359579ad962c8b50d0e3b9ff9203a3e6a549040e2440e4f4722805c03")
+    (cons "src/common.h" "fa6069db8f7fd18d79d5bea55cded6f9019570b2886908323270d07225c7c0ce")
+    (cons "src/denoise.c" "17e1fa284b9f1401374e80efd5f66b87f1d2d78a4116eb2360853885ae55ac4f")
+    (cons "src/kiss_fft.c" "c2cadd75dbefa1f04f66528b217eed96cb6aa0cd6e87cb80cb4b96bab8b3e50a")
+    (cons "src/kiss_fft.h" "ae7f295d1eebb0d19312934de91659b1e852fc8bb433402d4b3146037cb32f0a")
+    (cons "src/_kiss_fft_guts.h" "0214dfe2aabb3b81d88fe814b8253fc2ec6da12bbbc98e08c1011a5bd60e3b29")
+    (cons "src/opus_types.h" "e2c1075e26567b8d57706d2f0042e36d5d440721fc3fd27a6fce9f0fc8a31557")
+    (cons "src/pitch.c" "74a26d1b8e2e856febf4045c57f9c409dce75040b9f29a40e5d6e6323dfa45e3")
+    (cons "src/pitch.h" "f6939f0b88052506cbe7b1d6b4afd4ead41bedbab80183ec0c4672df0bfae9c2")
+    (cons "src/rnn.c" "44f369ccf7c67064a46f064a3294486fb017ff68772b01de1c759b79c429f231")
+    (cons "src/rnn.h" "a2da02dbe5320bc318674fac9ecb536db174109526e2fa7870e6c5ce45335649")
+    (cons "src/rnn_data.c" "7b90ed18f065a34597d80b4c00e140a7c5eb6380ef8c9c6bf265384c944ae708")
+    (cons "src/rnn_data.h" "e756aad79f6f0710cd1fa4abfd9db3da693e92ac3a3a90051e2c969578452653")
+    (cons "src/tansig_table.h" "835fcdf08d5b92e249fbe9ba6cdd9758688a5fdf134efb9da0e42989e8c18b8a")))
+
+;; Parse `--dest <dir>` from argv, defaulting to `def-d`.
+(def- parse-dest ((args (list str)) (def-d str)) -> str
+  (cond
+    ((null args) def-d)
+    ((and (equal (car args) "--dest") (not (null (cdr args)))) (car (cdr args)))
+    (t (parse-dest (cdr args) def-d))))
+
+;; Parse `--verify-only <src-dir>` from argv, returning "" when omitted.
+(def- parse-verify-only ((args (list str))) -> str
+  (cond
+    ((null args) "")
+    ((and (equal (car args) "--verify-only") (not (null (cdr args)))) (car (cdr args)))
+    (t (parse-verify-only (cdr args)))))
+
+;; True when `dir` is owned by the current user and not group/world-writable (defends against shared `/tmp` tampering).
+(def- owner-safe-dir-p ((dir str)) -> bool (!fs-ro !exec)
+  (let* ((ru (sh/exec-cmd (list "id" "-u") ""))
+         (st (sh/exec-cmd (list "stat" "-c" "%u %a" dir) "")))
+    (if (or (not (fx= (at ru 0) 0)) (not (fx= (at st 0) 0)))
+      nil
+      (let* ((me (s/trim (at ru 1)))
+             (ws (s/split-ws (s/trim (at st 1)))))
+        (and (not (null ws)) (not (null (cdr ws)))
+             (equal (car ws) me)
+             (let* ((md (car (cdr ws))) (n (len md)))
+               (and (fx>= n 3)
+                    (let ((g (byte md (fx- n 2))) (o (byte md (fx- n 1))))
+                      (and (not (or (fx= g 50) (fx= g 51) (fx= g 54) (fx= g 55)))
+                           (not (or (fx= o 50) (fx= o 51) (fx= o 54) (fx= o 55))))))))))))
+
+;; Compute lowercase hex SHA-256 of local file `path` via `sha256sum` or `shasum -a 256`.
+(def- file-sha256 ((path str)) -> str (!fs-ro !exec)
+  (let* ((s1 (or (sh/which "sha256sum") ""))
+         (cmd (if (not (equal s1 "")) (list s1 path) (list "shasum" "-a" "256" path)))
+         (r (sh/exec-cmd cmd "")))
+    (if (not (fx= (at r 0) 0)) ""
+      (let ((ws (s/split-ws (s/trim (at r 1)))))
+        (if (null ws) "" (car ws))))))
+
+;; True when `path` is a symlink (`test -L`).
+(def- symlink-p ((path str)) -> bool (!fs-ro !exec)
+  (fx= (at (sh/exec-cmd (list "test" "-L" path) "") 0) 0))
+
+;; Reject any symlink anywhere inside directory `dir`.
+(def- has-symlinks-p ((dir str)) -> bool (!fs-ro !exec)
+  (let ((r (sh/exec-cmd (list "find" dir "-type" "l") "")))
+    (or (not (fx= (at r 0) 0)) (not (equal (s/trim (at r 1)) "")))))
+
+;; Collect full paths for all files in `entries` under `root`, returning nil if any file is absent.
+(def- closure-paths ((root str) (entries (list (pair str str))) (acc (list str))) -> (? (list str)) !fs-ro
+  (if (null entries) (reverse acc)
+    (let ((p (sh/path-join root (car (car entries)))))
+      (if (sh/file-p p) (closure-paths root (cdr entries) (cons p acc)) nil))))
+
+;; Verify each output line from `sha256sum`/`shasum -a 256` matches the expected digest in `entries`.
+(def- check-digest-lines ((lines (list str)) (entries (list (pair str str)))) -> bool
+  (cond
+    ((and (null lines) (null entries)) t)
+    ((or (null lines) (null entries)) nil)
+    (t (let ((ws (s/split-ws (s/trim (car lines)))))
+         (and (not (null ws))
+              (equal (car ws) (cdr (car entries)))
+              (check-digest-lines (cdr lines) (cdr entries)))))))
+
+;; Verify SHA-256 digests across the full 18-file RNNoise source closure in a single batch call.
+(def- verified-closure-p ((root str)) -> bool (!fs-ro !exec)
+  (let* ((entries (CLOSURE-SHA256))
+         (paths (closure-paths root entries nil)))
+    (if (null paths) nil
+      (let* ((s1 (or (sh/which "sha256sum") ""))
+             (cmd (if (not (equal s1 "")) (cons s1 paths) (cons "shasum" (cons "-a" (cons "256" paths)))))
+             (r (sh/exec-cmd cmd "")))
+        (and (fx= (at r 0) 0)
+             (check-digest-lines (s/split-lines (s/trim (at r 1))) entries))))))
+
+;; True when existing `final-dir` is a non-symlink verified tree matching pinned SHA-256 stamps and full closure.
+(def- verified-tree-p ((final-dir str)) -> bool (!fs-ro !exec)
+  (let ((stamp (sh/path-join final-dir ".adsp_verified.sha256")))
+    (and (not (symlink-p final-dir))
+         (owner-safe-dir-p final-dir)
+         (sh/file-p stamp)
+         (equal (s/trim (read-file stamp)) (RNNOISE-SHA256))
+         (verified-closure-p final-dir)
+         (not (has-symlinks-p final-dir)))))
+
+;; Fetch, SHA-256 verify inside a private same-FS staging directory, and atomically publish `xiph/rnnoise` v0.1.1.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((args (cdr (sys-argv)))
+         (vo (parse-verify-only args))
+         (dest (parse-dest args "/tmp/adsp_rnnoise_p3_a5ea"))
+         (final-dir (sh/path-join dest (cat "rnnoise-" (RNNOISE-COMMIT)))))
+    (cond
+      ((not (equal vo ""))
+       (if (verified-tree-p vo)
+         (progn (print (cat "[OK] xiph/rnnoise v0.1.1 18-file closure verified at " vo)) 0)
+         (progn (print-err (cat "[FAIL] unverified or tampered rnnoise tree at " vo)) 1)))
+      ((or (symlink-p dest) (symlink-p final-dir))
+       (progn (print-err (cat "[FAIL] refusing symlink destination: " dest)) 1))
+      ((verified-tree-p final-dir)
+       (progn (print (cat "[OK] xiph/rnnoise v0.1.1 verified at " final-dir)) 0))
+      (t
+       (let* ((mk (sh/exec-cmd (list "mkdir" "-p" "-m" "0700" dest) ""))
+              (st-r (if (fx= (at mk 0) 0)
+                      (sh/exec-cmd (list "mktemp" "-d" (sh/path-join dest ".rnnoise_stage.XXXXXX")) "")
+                      (list 1 "" "mkdir failed"))))
+         (if (not (fx= (at st-r 0) 0))
+           (progn (print-err (cat "[FAIL] create staging dir in " dest ": " (at st-r 2))) 1)
+           (let* ((stage (s/trim (at st-r 1)))
+                  (_ (sh/exec-cmd (list "chmod" "0700" stage) ""))
+                  (tgz (sh/path-join stage "archive.tar.gz"))
+                  (cached-tgz (sh/path-join dest (cat "rnnoise-" (RNNOISE-COMMIT) ".tar.gz")))
+                  (got-c (if (and (sh/file-p cached-tgz) (not (symlink-p cached-tgz)))
+                           (let ((cp (sh/exec-cmd (list "cp" "--" cached-tgz tgz) "")))
+                             (if (fx= (at cp 0) 0) (file-sha256 tgz) ""))
+                           ""))
+                  (dl-ok (if (equal got-c (RNNOISE-SHA256)) t
+                           (let* ((curl (or (sh/which "curl") ""))
+                                  (dl (if (equal curl "") (list 1 "" "curl not found")
+                                        (sh/exec-cmd (list curl "-fsSL" (RNNOISE-URL) "-o" tgz) ""))))
+                             (fx= (at dl 0) 0))))
+                  (got (if dl-ok (file-sha256 tgz) ""))
+                  (rc
+                    (cond
+                      ((not (equal got (RNNOISE-SHA256)))
+                       (progn (print-err (cat "[FAIL] SHA-256 mismatch: got '" got "' want '" (RNNOISE-SHA256) "'")) 1))
+                      (t
+                       (let* ((xr (sh/exec-cmd (list "tar" "-xzf" tgz "-C" stage) ""))
+                              (src-dir (sh/path-join stage (cat "rnnoise-" (RNNOISE-COMMIT)))))
+                         (cond
+                           ((not (fx= (at xr 0) 0))
+                            (progn (print-err (cat "[FAIL] tar extract: " (at xr 2))) 1))
+                           ((has-symlinks-p src-dir)
+                            (progn (print-err "[FAIL] symlink detected in archive") 1))
+                           ((not (verified-closure-p src-dir))
+                            (progn (print-err "[FAIL] source closure SHA-256 mismatch") 1))
+                           (t
+                            (let* ((_ (write-file (sh/path-join src-dir ".adsp_verified.sha256")
+                                                  (cat (RNNOISE-SHA256) "\n")))
+                                   (bak (sh/path-join stage "old_unverified"))
+                                   (_ (if (sh/dir-p final-dir) (sh/exec-cmd (list "mv" "-T" final-dir bak) "") nil))
+                                   (mv (sh/exec-cmd (list "mv" "-T" src-dir final-dir) "")))
+                              (if (and (fx= (at mv 0) 0) (verified-tree-p final-dir))
+                                (progn (print (cat "[OK] fetched & verified xiph/rnnoise v0.1.1 -> " final-dir)) 0)
+                                (progn (print-err (cat "[FAIL] atomic publish failed: " (at mv 2))) 1))))))))))
+             (sh/exec-cmd (list "rm" "-rf" stage) "")
+             rc)))))))

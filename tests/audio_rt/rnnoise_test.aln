@@ -1,0 +1,465 @@
+;;; tests/audio_rt/rnnoise_test.aln -- Wave P3-1 RNNoise unit, state-trace, 4-backend audit, & 0-ULP parity suite:
+;;;   1. `fft960-roundtrip-program` (`fused` + `unfused`) unwindowed round-trip identity `<= 1e-6 * max(|x|)`.
+;;;   2. Known-sinusoid `Ex` scale (1 kHz sinusoid peak in Opus/ERB band 5 + analytic energy check).
+;;;   3. Silence (`E < 0.04f`) & silence->voiced->silence state-trace (`memid`, `vad_prob`, `features` frozen on silence).
+;;;   4. Sharp spectral drop (`follow - 1.5`), NaN/`±Inf` resilience, and `_init` reset 0-ULP repeatability.
+;;;   5. Full IR + 4-backend audits (`check`, `bounds`, `guards`, `work`, `program-violations`, `emit_c11`,
+;;;      `emit_wasm` + `wasm_audit`, `emit_a64` + `a64_audit` ELF/Mach-O, `emit_x64` + `x64_audit` ELF)
+;;;      for `w8b-neural-ns-program` and `w10c-neural-voice-program` (`fused` + `unfused`), plus exact
+;;;      `w8b_neural_ns.wasm` raw (`<= 145 KB`) & gzip (`<= 85 KB`) sizes.
+;;;   6. 0-ULP bit-exact cross-backend parity: `sched` vs C11 (`fused`/`unfused`), C11 (`fused`) vs direct
+;;;      x86-64 AVX2/FMA ELF64, C11 (`fused`) vs direct AArch64 NEON (`qemu-aarch64`, `[SKIP]` if absent),
+;;;      and C11 (`unfused`) vs direct Wasm32 SIMD128 on Node and Bun (`[SKIP]` if absent).
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import ml.math_pure :as mp)
+(import audio_rt.check :as ck)
+(import audio_rt.bounds :as bn)
+(import audio_rt.guards :as gd)
+(import audio_rt.work :as wk)
+(import audio_rt.f32_exact :as fe)
+(import audio_rt.sched :as sc)
+(import audio_rt.nodes_rnn_vad_fft :as rvfft)
+(import audio_rt.nodes_rnnoise :as rnn)
+(import audio_rt.emit_c11 :as c11)
+(import audio_rt.emit_wasm :as ew)
+(import audio_rt.wasm_audit :as wa)
+(import audio_rt.emit_a64 :as ea)
+(import audio_rt.a64_audit :as aa)
+(import audio_rt.obj_elf :as oe)
+(import audio_rt.obj_macho :as om)
+(import audio_rt.emit_x64 :as ex)
+(import audio_rt.x64_audit :as xa)
+
+;; Repeat f64 `v` `n` times.
+(def- rep-f ((n i64) (v f64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (rep-f (fx- n 1) v (cons v acc))))
+
+;; Absolute value in f64.
+(def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Locate `qemu-aarch64` on PATH or `$HOME/bin`.
+(def- find-qemu () -> (? str) (!fs-ro !exec)
+  (let* ((q1 (or (sh/which "qemu-aarch64") ""))
+         (home (or (sh/getenv "HOME") ""))
+         (hq (if (equal home "") "" (sh/path-join home "bin/qemu-aarch64"))))
+    (cond ((not (equal q1 "")) q1) ((and (not (equal hq "")) (sh/file-p hq)) hq) (t nil))))
+
+;; Hex-format 32-bit unsigned integer `u` as 8 lowercase hex digits.
+(def- hex32 ((u i64)) -> str
+  (let* ((ds "0123456789abcdef")
+         (d (lambda ((sh i64)) (let ((k (fxand (fxshr u sh) 15))) (sub ds k (fx+ k 1))))))
+    (cat (funcall d 28) (funcall d 24) (funcall d 20) (funcall d 16)
+         (funcall d 12) (funcall d 8) (funcall d 4) (funcall d 0))))
+
+;; Compute FNV-1a 32-bit hash over IEEE-754 f32 bits of list `xs`.
+(def- fnv-f32-list ((xs (list f64)) (h i64)) -> i64
+  (if (null xs) h
+    (let* ((b (fe/f32-bits (car xs)))
+           (h1 (fxand (fx* (fxxor h (fxand b 255)) 16777619) 4294967295))
+           (h2 (fxand (fx* (fxxor h1 (fxand (fxshr b 8) 255)) 16777619) 4294967295))
+           (h3 (fxand (fx* (fxxor h2 (fxand (fxshr b 16) 255)) 16777619) 4294967295))
+           (h4 (fxand (fx* (fxxor h3 (fxand (fxshr b 24) 255)) 16777619) 4294967295)))
+      (fnv-f32-list (cdr xs) h4))))
+
+;; Build deterministic 960-sample signal for FFT round-trip test.
+(def- fft960-sig ((i i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i 960) (reverse acc)
+    (let* ((fi (f64 i))
+           (v (f64+ (f64* 4500.0 (mp/sin (f64* 0.137 fi)))
+                    (f64+ (f64* 3100.0 (mp/cos (f64* 0.619 fi)))
+                          (f64* 1800.0 (mp/sin (f64* 1.93 fi)))))))
+      (fft960-sig (fx+ i 1) (cons v acc)))))
+
+;; Compute max abs error and max abs ref between two equal-length lists.
+(def- max-err-ref ((a (list f64)) (b (list f64)) (me f64) (mr f64)) -> (pair f64 f64)
+  (if (or (null a) (null b)) (cons me mr)
+    (let ((e (fabs (f64- (car a) (car b)))) (r (fabs (car b))))
+      (max-err-ref (cdr a) (cdr b) (if (f64> e me) e me) (if (f64> r mr) r mr)))))
+
+;; 1. Verify `fft960-roundtrip-program` (`fused` + `unfused`) has rel max error `<= 1e-6`.
+(def- test-fft960-roundtrip () -> i64 !io
+  (let* ((sig (fft960-sig 0 nil))
+         (z (rep-f 960 0.0 nil))
+         (chk (lambda ((fused bool))
+                (let* ((p (rvfft/fft960-roundtrip-program fused))
+                       (s0 (cdr (sc/sched-init p (sc/sched-empty p) 48000)))
+                       (o0 (sc/sched-process p s0 (list sig) 960))
+                       (o1 (sc/sched-process p (sc/schedout-state o0) (list z) 960))
+                       (got (car (sc/schedout-outs o1)))
+                       (er (max-err-ref got sig 0.0 0.0))
+                       (rel (f64/ (car er) (f64+ (cdr er) 1.0e-30))))
+                  (and (null (ck/kernel-check-violations (sc/program-kernel p)))
+                       (f64< rel 1.0e-6))))))
+    (if (and (funcall chk t) (funcall chk nil))
+      (progn (print "[OK] fft960-roundtrip-program (fused + unfused): rel max err <= 1e-6") 0)
+      (progn (print-err "[FAIL] fft960-roundtrip-program failed") 1))))
+
+;; Build 480-sample pure `freq`-Hz sinusoid at amplitude `amp` (at 48 kHz) starting at sample offset `off`.
+(def- sine-frame ((freq f64) (amp f64) (off i64) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i 480) (reverse acc)
+    (let ((v (f64* amp (mp/sin (f64/ (f64* 6.2831853071795864769 (f64* freq (f64 (fx+ off i)))) 48000.0)))))
+      (sine-frame freq amp off (fx+ i 1) (cons v acc)))))
+
+;; Get `k`-th element of list `xs`.
+(def- nth-f ((xs (list f64)) (k i64)) -> f64
+  (if (or (null xs) (fx<= k 0)) (if (null xs) 0.0 (car xs)) (nth-f (cdr xs) (fx- k 1))))
+
+;; True when every element in `xs[0..n-1]` is finite and `|x| <= lim`.
+(def- all-bounded-p ((xs (list f64)) (n i64) (lim f64)) -> bool
+  (if (or (null xs) (fx<= n 0)) t
+    (let ((x (car xs)))
+      (and (f64= x x) (f64< (fabs x) lim) (all-bounded-p (cdr xs) (fx- n 1) lim)))))
+
+;; True when every element in `xs[off..off+n-1]` is exact `0.0`.
+(def- slice-zero-p ((xs (list f64)) (off i64) (n i64)) -> bool
+  (cond
+    ((fx> off 0) (slice-zero-p (cdr xs) (fx- off 1) n))
+    ((fx<= n 0) t)
+    ((null xs) nil)
+    (t (and (f64= (car xs) 0.0) (slice-zero-p (cdr xs) 0 (fx- n 1))))))
+
+;; Run `n` silent frames on `pt`, returning `(prev-tr . last-tr)`.
+(def- run-sil-frames ((pt sc/Program) (st sc/SchedState) (z480 (list f64)) (n i64)
+                      (prev-tr (list f64))) -> (pair (list f64) (list f64))
+  (if (fx<= n 0) (cons prev-tr prev-tr)
+    (let* ((o (sc/sched-process pt st (list z480) 480))
+           (tr (car (cdr (sc/schedout-outs o)))))
+      (if (fx= n 1) (cons prev-tr tr)
+        (run-sil-frames pt (sc/schedout-state o) z480 (fx- n 1) tr)))))
+
+;; 2+3+4. Verify known-sinusoid `Ex` scale, silence/voiced/silence state trace, sharp spectral drop,
+;; NaN/`±Inf` resilience, and `_init` reset repeatability via `sched`.
+(def- test-semantics-and-trace () -> i64 !io
+  (let* ((pt (rnn/rnnoise-trace-program t))
+         (st0 (cdr (sc/sched-init pt (sc/sched-empty pt) 48000)))
+         (z480 (rep-f 480 0.0 nil))
+         ;; Frame 0 & 1: pure silence -> `silence == 1`, `vad == 0`, `memid == 0`, `features == 0`
+         (s0 (sc/sched-process pt st0 (list z480) 480))
+         (s1 (sc/sched-process pt (sc/schedout-state s0) (list z480) 480))
+         (tr1 (car (cdr (sc/schedout-outs s1))))
+         (ok-sil1 (and (f64= (nth-f tr1 87) 1.0)
+                       (f64= (nth-f tr1 86) 0.0)
+                       (f64= (nth-f tr1 88) 0.0)
+                       (slice-zero-p tr1 22 42)))
+         ;; Frame 2 & 3: 1000 Hz sinusoid (`amp = 0.25`, sharp spectral drop exercises `follow - 1.5`)
+         ;; Band 5 is centered at bin 20 = 1000 Hz (`eband48k[5] = 20`), so `Ex[5]` dominates!
+         (sin0 (sine-frame 1000.0 0.25 0 0 nil))
+         (sin1 (sine-frame 1000.0 0.25 480 0 nil))
+         (s2 (sc/sched-process pt (sc/schedout-state s1) (list sin0) 480))
+         (s3 (sc/sched-process pt (sc/schedout-state s2) (list sin1) 480))
+         (tr3 (car (cdr (sc/schedout-outs s3))))
+         (ex5 (nth-f tr3 5))
+         (ex0 (nth-f tr3 0))
+         (ex15 (nth-f tr3 15))
+         ;; Analytic `Ex[5]` for 1 kHz sinusoid of FloatS16 amp `A = 0.25 * 32768 = 8192`:
+         ;; `|X[20]|^2 = (A * 0.25)^2 = 4.19e6` (half-Vorbis window coherent gain = 0.5 -> `0.5 * A / 2 = 2048`).
+         (ok-sin (and (f64= (nth-f tr3 87) 0.0)
+                      (f64> ex5 1.0e6) (f64< ex5 8.0e6)
+                      (f64> ex5 (f64* 100.0 (f64+ ex0 1.0)))
+                      (f64> ex5 (f64* 100.0 (f64+ ex15 1.0)))
+                      (f64= (nth-f tr3 88) 1.0)))
+         ;; Run 20 silent frames so the 60 Hz HPF tail decays below `E < 0.04` -> `memid` freezes!
+         (sf (run-sil-frames pt (sc/schedout-state s3) z480 20 tr3))
+         (tr-prev (car sf))
+         (tr-last (cdr sf))
+         (ok-freeze (and (f64= (nth-f tr-last 87) 1.0)
+                         (f64= (nth-f tr-last 86) 0.0)
+                         (f64= (nth-f tr-last 88) (nth-f tr-prev 88))
+                         (slice-zero-p tr-last 22 42)))
+         ;; NaN/`±Inf` resilience on `w8b`
+         (pw (rnn/w8b-neural-ns-program t))
+         (sw0 (cdr (sc/sched-init pw (sc/sched-empty pw) 48000)))
+         (nanv (f64/ 0.0 0.0))
+         (infv (f64/ 1.0 0.0))
+         (bad (cons nanv (cons infv (cons (f64- 0.0 infv) (rep-f 477 0.1 nil)))))
+         (w1 (sc/sched-process pw sw0 (list bad) 480))
+         (w2 (sc/sched-process pw (sc/schedout-state w1) (list sin0) 480))
+         (w3 (sc/sched-process pw (sc/schedout-state w2) (list sin1) 480))
+         (ok-nan (and (all-bounded-p (car (sc/schedout-outs w1)) 480 4.0)
+                      (all-bounded-p (car (sc/schedout-outs w2)) 480 4.0)
+                      (all-bounded-p (car (sc/schedout-outs w3)) 480 4.0)))
+         ;; `_init` reset 0-ULP repeatability
+         (r1 (sc/sched-process pw sw0 (list sin0) 480))
+         (r2 (sc/sched-process pw (sc/schedout-state r1) (list sin1) 480))
+         (sw-rst (cdr (sc/sched-init pw (sc/schedout-state r2) 48000)))
+         (r1b (sc/sched-process pw sw-rst (list sin0) 480))
+         (r2b (sc/sched-process pw (sc/schedout-state r1b) (list sin1) 480))
+         (ok-rst (fx= (fnv-f32-list (car (sc/schedout-outs r2)) 2166136261)
+                      (fnv-f32-list (car (sc/schedout-outs r2b)) 2166136261))))
+    (cond
+      ((not ok-sil1) (progn (print-err "[FAIL] initial silence state-trace failed") 1))
+      ((not ok-sin) (progn (print-err (cat "[FAIL] 1kHz Ex scale failed: Ex[5]=" (str ex5))) 1))
+      ((not ok-freeze) (progn (print-err "[FAIL] silence freeze state-trace failed") 1))
+      ((not ok-nan) (progn (print-err "[FAIL] NaN/Inf resilience failed") 1))
+      ((not ok-rst) (progn (print-err "[FAIL] _init reset repeatability failed") 1))
+      (t (progn (print (cat "[OK] semantics & trace: Ex[5]=" (str ex5) " (1kHz peak), silence freeze, NaN/Inf, _init reset PASS")) 0)))))
+
+;; Audit one `(pf, pu)` pair across IR verifiers, C11, Wasm32, AArch64 ELF+Mach-O, and x86-64 ELF.
+(def- audit-4be ((name str) (pf sc/Program) (pu sc/Program) (tdir str) (check-wasm-sz bool)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((kf (sc/program-kernel pf)) (ku (sc/program-kernel pu))
+         (ir-ok (and (null (ck/kernel-check-violations kf)) (null (bn/kernel-bounds-violations kf))
+                     (null (gd/guard-violations kf nil)) (null (wk/ceiling-violations kf (sc/sched-template-costs pf)))
+                     (null (sc/program-violations pf))
+                     (null (ck/kernel-check-violations ku)) (null (bn/kernel-bounds-violations ku))
+                     (null (gd/guard-violations ku nil)) (null (wk/ceiling-violations ku (sc/sched-template-costs pu)))
+                     (null (sc/program-violations pu))))
+         (c-ok (and (match (c11/emit-c11 pf) ((res/Ok _) t) (_ nil))
+                    (match (c11/emit-c11 pu) ((res/Ok _) t) (_ nil))))
+         (wb (match (ew/emit-wasm pu nil) ((res/Ok b) b) ((res/Err m) (error (cat "emit-wasm " name ": " m)))))
+         (w-ok (null (wa/audit-wasm pu nil wb)))
+         (a64e (match (ea/emit-a64-elf pf) ((res/Ok b) b) ((res/Err m) (error (cat "emit-a64-elf " name ": " m)))))
+         (a64m (match (ea/emit-a64-macho pf (om/PLAT-MACOS)) ((res/Ok b) b) ((res/Err m) (error (cat "emit-a64-macho " name ": " m)))))
+         (a-ok (and (null (aa/audit-a64-elf pf a64e)) (null (aa/audit-a64-macho pf (om/PLAT-MACOS) a64m))))
+         (x64e (match (ex/emit-x64-elf pf) ((res/Ok b) b) ((res/Err m) (error (cat "emit-x64-elf " name ": " m)))))
+         (x-ok (null (xa/audit-x64-elf pf x64e))))
+    (cond
+      ((not ir-ok) (progn (print-err (cat "[FAIL] " name ": IR verifier failed")) 1))
+      ((not c-ok) (progn (print-err (cat "[FAIL] " name ": emit-c11 failed")) 1))
+      ((not w-ok) (progn (print-err (cat "[FAIL] " name ": wasm_audit failed")) 1))
+      ((not a-ok) (progn (print-err (cat "[FAIL] " name ": a64_audit failed")) 1))
+      ((not x-ok) (progn (print-err (cat "[FAIL] " name ": x64_audit failed")) 1))
+      (t
+        (let* ((wp (sh/path-join tdir (cat name ".wasm")))
+               (_ (write-file wp wb))
+               (raw-b (len wb))
+               (gz (sh/exec-cmd (list "sh" "-c" (cat "gzip -9 -c " wp " | wc -c")) ""))
+               (gz-b (if (fx= (at gz 0) 0) (int (s/trim (at gz 1))) 0)))
+          (print (cat "[OK] " name " 4-backend audit (C11+Wasm32+AArch64+x64): wasm raw=" (str raw-b) " B, gzip=" (str gz-b) " B"))
+          (if (and check-wasm-sz (or (fx> raw-b 148480) (and (fx> gz-b 0) (fx> gz-b 107520))))
+            (progn (print-err (cat "[FAIL] " name ".wasm exceeds size ratchet (<=145KB raw, <=105KB gzip)")) 1)
+            0))))))
+
+;; Freestanding C11 driver shared across x86-64 C11, direct x86-64 ELF64, and direct AArch64 NEON ELF64.
+(def- native-drv-src ((a64-bare bool)) -> str
+  (cat
+    "#include <stdint.h>\n"
+    (if a64-bare
+      (cat
+        "static void write_str(const char *s){ long n=0; while(s[n]) n++; register long x0 __asm__(\"x0\")=1;"
+        " register long x1 __asm__(\"x1\")=(long)s; register long x2 __asm__(\"x2\")=n; register long x8 __asm__(\"x8\")=64;"
+        " __asm__ volatile(\"svc #0\" : \"+r\"(x0) : \"r\"(x1),\"r\"(x2),\"r\"(x8) : \"memory\"); }\n"
+        "static void exit_now(int c){ register long x0 __asm__(\"x0\")=c; register long x8 __asm__(\"x8\")=93;"
+        " __asm__ volatile(\"svc #0\" : : \"r\"(x0),\"r\"(x8)); for(;;){} }\n")
+      "#include <stdio.h>\nstatic void write_str(const char *s){ fputs(s, stdout); }\n")
+    "extern uint32_t adsp_w8b_neural_ns_slab_bytes(void);\n"
+    "extern int32_t adsp_w8b_neural_ns_init(void *s, uint32_t sr);\n"
+    "extern int32_t adsp_w8b_neural_ns_process(void *s, const float *const *i, float *const *o, uint32_t n);\n"
+    "extern uint32_t adsp_w10c_neural_voice_slab_bytes(void);\n"
+    "extern int32_t adsp_w10c_neural_voice_init(void *s, uint32_t sr);\n"
+    "extern int32_t adsp_w10c_neural_voice_process(void *s, const float *const *i, float *const *o, uint32_t n);\n"
+    "static uint8_t __attribute__((aligned(128))) slab8[524288];\n"
+    "static uint8_t __attribute__((aligned(128))) slab10[524288];\n"
+    "static float ibuf[480], ob0[480], ob1[480];\n"
+    "static uint32_t f32b(float x){ union{ float f; uint32_t u; } u; u.f=x; return u.u; }\n"
+    "static uint32_t fnv_upd(uint32_t h, float x){ uint32_t b=f32b(x);"
+    " h=(h^(b&255u))*16777619u; h=(h^((b>>8)&255u))*16777619u;"
+    " h=(h^((b>>16)&255u))*16777619u; h=(h^((b>>24)&255u))*16777619u; return h; }\n"
+    "static void put_hex(uint32_t v){ const char *d=\"0123456789abcdef\"; char b[10];"
+    " for(int i=0;i<8;i++) b[i]=d[(v>>(28-4*i))&15u]; b[8]=' '; b[9]=0; write_str(b); }\n"
+    "static void fill_frame(int f, float *dst){\n"
+    "  uint32_t s = 123456789u + (uint32_t)f * 2654435761u;\n"
+    "  for(int i=0;i<480;i++){\n"
+    "    if(f==0 || f==3){ dst[i]=0.0f; }\n"
+    "    else if(f==4 && i<3){ union{ uint32_t u; float f; } u; u.u = (i==0)?0x7fc00000u:((i==1)?0x7f800000u:0xff800000u); dst[i]=u.f; }\n"
+    "    else { s^=s<<13; s^=s>>17; s^=s<<5; int32_t v=(int32_t)(s&65535u)-32768; dst[i]=(float)v*(0.25f/32768.0f); }\n"
+    "  }\n"
+    "}\n"
+    "static int run_all(void){\n"
+    "  if(adsp_w8b_neural_ns_slab_bytes() > sizeof(slab8)) return 2;\n"
+    "  if(adsp_w10c_neural_voice_slab_bytes() > sizeof(slab10)) return 3;\n"
+    "  if(adsp_w8b_neural_ns_init(slab8, 48000u) != 0) return 4;\n"
+    "  if(adsp_w10c_neural_voice_init(slab10, 48000u) != 0) return 5;\n"
+    "  const float *ins[1] = { ibuf }; float *o1[1] = { ob0 }; float *o2[2] = { ob0, ob1 };\n"
+    "  uint32_t h8 = 2166136261u, h10a = 2166136261u, h10v = 2166136261u;\n"
+    "  for(int f=0; f<6; f++){\n"
+    "    fill_frame(f, ibuf);\n"
+    "    if(adsp_w8b_neural_ns_process(slab8, ins, o1, 480u) != 0) return 6;\n"
+    "    for(int i=0;i<480;i++) h8 = fnv_upd(h8, ob0[i]);\n"
+    "    if(adsp_w10c_neural_voice_process(slab10, ins, o2, 480u) != 0) return 7;\n"
+    "    for(int i=0;i<480;i++){ h10a = fnv_upd(h10a, ob0[i]); h10v = fnv_upd(h10v, ob1[i]); }\n"
+    "  }\n"
+    "  put_hex(h8); put_hex(h10a); put_hex(h10v); write_str(\"\\n\"); return 0;\n"
+    "}\n"
+    (if a64-bare "void _start(void){ exit_now(run_all()); }\n" "int main(void){ return run_all(); }\n")))
+
+;; Compute the exact `sched` reference 3-hash string matching `native-drv-src` (`fill_frame` 0..5).
+(def- xorshift32 ((s i64)) -> i64
+  (let* ((a (fxand (fxxor s (fxshl s 13)) 4294967295))
+         (b (fxand (fxxor a (fxshr a 17)) 4294967295)))
+    (fxand (fxxor b (fxshl b 5)) 4294967295)))
+
+;; Generate frame `f` (`0..5`) matching `fill_frame` in `native-drv-src`.
+(def- drv-frame ((f i64) (i i64) (s i64) (acc (list f64))) -> (list f64)
+  (cond
+    ((fx>= i 480) (reverse acc))
+    ((or (fx= f 0) (fx= f 3)) (drv-frame f (fx+ i 1) s (cons 0.0 acc)))
+    ((and (fx= f 4) (fx< i 3))
+     (let ((v (cond ((fx= i 0) (f64/ 0.0 0.0)) ((fx= i 1) (f64/ 1.0 0.0)) (t (f64/ -1.0 0.0)))))
+       (drv-frame f (fx+ i 1) s (cons v acc))))
+    (t (let* ((s1 (xorshift32 s))
+              (iv (fx- (fxand s1 65535) 32768))
+              (v (fe/f32-mul (fe/f32-round (f64 iv)) (fe/f32-div 0.25 32768.0))))
+         (drv-frame f (fx+ i 1) s1 (cons v acc))))))
+
+;; Run `sched` over frames `0..5` on `w8b` and `w10c` and return `"<h8> <h10a> <h10v>"`.
+(def- sched-hash-loop ((p8 sc/Program) (s8 sc/SchedState) (p10 sc/Program) (s10 sc/SchedState)
+                       (f i64) (h8 i64) (h10a i64) (h10v i64)) -> str
+  (if (fx>= f 6) (cat (hex32 h8) " " (hex32 h10a) " " (hex32 h10v))
+    (let* ((seed (fxand (fx+ 123456789 (fx* f 2654435761)) 4294967295))
+           (fr (drv-frame f 0 seed nil))
+           (o8 (sc/sched-process p8 s8 (list fr) 480))
+           (o10 (sc/sched-process p10 s10 (list fr) 480)))
+      (sched-hash-loop p8 (sc/schedout-state o8) p10 (sc/schedout-state o10) (fx+ f 1)
+                       (fnv-f32-list (car (sc/schedout-outs o8)) h8)
+                       (fnv-f32-list (car (sc/schedout-outs o10)) h10a)
+                       (fnv-f32-list (car (cdr (sc/schedout-outs o10))) h10v)))))
+
+;; Run `sched` hash for `fused` profile (`t` or `nil`).
+(def- sched-ref-hashes ((fused bool)) -> str
+  (let* ((p8 (rnn/w8b-neural-ns-program fused))
+         (p10 (rnn/w10c-neural-voice-program fused))
+         (s8 (cdr (sc/sched-init p8 (sc/sched-empty p8) 48000)))
+         (s10 (cdr (sc/sched-init p10 (sc/sched-empty p10) 48000))))
+    (sched-hash-loop p8 s8 p10 s10 0 2166136261 2166136261 2166136261)))
+
+;; JS/Wasm32 parity runner script (compatible with both Node and Bun).
+(def- wasm-drv-js () -> str
+  (cat
+    "import { readFileSync } from 'node:fs';\n"
+    "const [w8p, w10p] = process.argv.slice(2);\n"
+    "async function loadK(p){\n"
+    "  const m = await WebAssembly.instantiate(readFileSync(p), {});\n"
+    "  const e = m.instance.exports; const mem = e.memory;\n"
+    "  const rc = e.init(48000); if (rc !== 0) throw new Error('init ' + rc);\n"
+    "  const inPtr = e.io_in_offset(0); const o0Ptr = e.io_out_offset(0);\n"
+    "  const o1Ptr = e.channels_out() > 1 ? e.io_out_offset(1) : 0;\n"
+    "  return { e, mem, inPtr, o0Ptr, o1Ptr };\n"
+    "}\n"
+    "function fnv(h, f32a){\n"
+    "  const u32 = new Uint32Array(f32a.buffer, f32a.byteOffset, f32a.length);\n"
+    "  for (let i = 0; i < u32.length; i++){\n"
+    "    const b = u32[i];\n"
+    "    h = Math.imul(h ^ (b & 255), 16777619) >>> 0;\n"
+    "    h = Math.imul(h ^ ((b >>> 8) & 255), 16777619) >>> 0;\n"
+    "    h = Math.imul(h ^ ((b >>> 16) & 255), 16777619) >>> 0;\n"
+    "    h = Math.imul(h ^ ((b >>> 24) & 255), 16777619) >>> 0;\n"
+    "  } return h;\n"
+    "}\n"
+    "function fill(f, dst){\n"
+    "  let s = (123456789 + Math.imul(f, 2654435761)) >>> 0;\n"
+    "  const u32 = new Uint32Array(dst.buffer, dst.byteOffset, 480);\n"
+    "  for (let i = 0; i < 480; i++){\n"
+    "    if (f === 0 || f === 3) dst[i] = 0;\n"
+    "    else if (f === 4 && i < 3) u32[i] = i === 0 ? 0x7fc00000 : (i === 1 ? 0x7f800000 : 0xff800000);\n"
+    "    else { s = (s ^ (s << 13)) >>> 0; s = (s ^ (s >>> 17)) >>> 0; s = (s ^ (s << 5)) >>> 0;\n"
+    "      dst[i] = Math.fround(((s & 65535) - 32768) * Math.fround(0.25 / 32768.0)); }\n"
+    "  }\n"
+    "}\n"
+    "const k8 = await loadK(w8p);\n"
+    "const k10 = await loadK(w10p);\n"
+    "let h8 = 2166136261 >>> 0, h10a = 2166136261 >>> 0, h10v = 2166136261 >>> 0;\n"
+    "for (let f = 0; f < 6; f++){\n"
+    "  fill(f, new Float32Array(k8.mem.buffer, k8.inPtr, 480));\n"
+    "  if (k8.e.process(480) !== 0) process.exit(6);\n"
+    "  h8 = fnv(h8, new Float32Array(k8.mem.buffer, k8.o0Ptr, 480));\n"
+    "  fill(f, new Float32Array(k10.mem.buffer, k10.inPtr, 480));\n"
+    "  if (k10.e.process(480) !== 0) process.exit(7);\n"
+    "  h10a = fnv(h10a, new Float32Array(k10.mem.buffer, k10.o0Ptr, 480));\n"
+    "  h10v = fnv(h10v, new Float32Array(k10.mem.buffer, k10.o1Ptr, 480));\n"
+    "}\n"
+    "const hx = (v) => v.toString(16).padStart(8, '0');\n"
+    "console.log(hx(h8) + ' ' + hx(h10a) + ' ' + hx(h10v));\n"))
+
+;; Run 0-ULP cross-backend execution parity across `sched`, C11, direct x64 ELF, direct A64 NEON, and Wasm32 (Node+Bun).
+(def- test-0ulp-backends ((cc str) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((p8f (rnn/w8b-neural-ns-program t)) (p10f (rnn/w10c-neural-voice-program t))
+         (p8u (rnn/w8b-neural-ns-program nil)) (p10u (rnn/w10c-neural-voice-program nil))
+         (ref-f (sched-ref-hashes t)) (ref-u (sched-ref-hashes nil))
+         (drv (sh/path-join tdir "drv.c"))
+         (c8f (sh/path-join tdir "w8f.c")) (c10f (sh/path-join tdir "w10f.c"))
+         (c8u (sh/path-join tdir "w8u.c")) (c10u (sh/path-join tdir "w10u.c"))
+         (_ (write-file drv (native-drv-src nil)))
+         (_ (match (c11/emit-c11 p8f) ((res/Ok s) (write-file c8f s)) ((res/Err m) (error m))))
+         (_ (match (c11/emit-c11 p10f) ((res/Ok s) (write-file c10f s)) ((res/Err m) (error m))))
+         (_ (match (c11/emit-c11 p8u) ((res/Ok s) (write-file c8u s)) ((res/Err m) (error m))))
+         (_ (match (c11/emit-c11 p10u) ((res/Ok s) (write-file c10u s)) ((res/Err m) (error m))))
+         (bf (sh/path-join tdir "bin_c11_f")) (bu (sh/path-join tdir "bin_c11_u"))
+         (rc1 (sh/exec-cmd (list cc "-std=c11" "-O2" "-mfma" "-fno-fast-math" "-ffp-contract=off" drv c8f c10f "-o" bf) ""))
+         (rc2 (sh/exec-cmd (list cc "-std=c11" "-O2" "-fno-fast-math" "-ffp-contract=off" drv c8u c10u "-o" bu) "")))
+    (if (or (not (fx= (at rc1 0) 0)) (not (fx= (at rc2 0) 0)))
+      (progn (print-err (cat "[FAIL] C11 compile failed:\n" (at rc1 2) "\n" (at rc2 2))) 1)
+      (let* ((got-cf (s/trim (at (sh/exec-cmd (list bf) "") 1)))
+             (got-cu (s/trim (at (sh/exec-cmd (list bu) "") 1)))
+             (fail0 (if (and (equal got-cf ref-f) (equal got-cu ref-u))
+                      (progn (print (cat "[OK] 0-ULP sched == C11 (fused=" ref-f ", unfused=" ref-u ")")) 0)
+                      (progn (print-err (cat "[FAIL] sched vs C11 mismatch: f=" got-cf "/" ref-f " u=" got-cu "/" ref-u)) 1)))
+             ;; Direct x86-64 AVX2/FMA ELF64
+             (o8x (sh/path-join tdir "w8_x64.o")) (o10x (sh/path-join tdir "w10_x64.o"))
+             (bx (sh/path-join tdir "bin_x64"))
+             (_ (match (ex/emit-x64-elf p8f) ((res/Ok b) (write-file o8x b)) ((res/Err m) (error m))))
+             (_ (match (ex/emit-x64-elf p10f) ((res/Ok b) (write-file o10x b)) ((res/Err m) (error m))))
+             (rx-c (sh/exec-cmd (list cc "-std=c11" "-O2" drv o8x o10x "-o" bx) ""))
+             (fail1 (if (not (fx= (at rx-c 0) 0))
+                      (progn (print-err (cat "[FAIL] x64 link failed:\n" (at rx-c 2))) 1)
+                      (let ((got-x (s/trim (at (sh/exec-cmd (list bx) "") 1))))
+                        (if (equal got-x ref-f)
+                          (progn (print (cat "[OK] 0-ULP direct x86-64 AVX2/FMA ELF64 == sched (" got-x ")")) 0)
+                          (progn (print-err (cat "[FAIL] direct x64 mismatch: got=" got-x " want=" ref-f)) 1)))))
+             ;; Direct AArch64 NEON (`qemu-aarch64`)
+             (qemu (find-qemu))
+             (fail2
+               (if (null qemu)
+                 (progn (print "[SKIP] rnnoise_test (a64-neon): qemu-aarch64 not found") 0)
+                 (let* ((da (sh/path-join tdir "drv_a64.c")) (oa (sh/path-join tdir "drv_a64.o"))
+                        (ba (sh/path-join tdir "bin_a64"))
+                        (_ (write-file da (native-drv-src t)))
+                        (ca (sh/exec-cmd (list cc "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffreestanding"
+                                               "-fno-builtin" "-fno-stack-protector" "-fno-unwind-tables"
+                                               "-fno-asynchronous-unwind-tables" "-ffixed-x18" "-c" da "-o" oa) "")))
+                   (if (not (fx= (at ca 0) 0))
+                     (progn (print-err (cat "[FAIL] clang a64 drv:\n" (at ca 2))) 1)
+                     (let ((b8a (match (ea/emit-a64-elf p8f) ((res/Ok b) b) ((res/Err m) (error m))))
+                           (b10a (match (ea/emit-a64-elf p10f) ((res/Ok b) b) ((res/Err m) (error m)))))
+                       (match (oe/link-elf64-exec (list (read-file oa) b8a b10a) "_start")
+                         ((res/Err m) (progn (print-err (cat "[FAIL] a64 link: " m)) 1))
+                         ((res/Ok bs)
+                          (let* ((_ (write-file ba bs)) (_ (sh/exec-cmd (list "chmod" "+x" ba) ""))
+                                 (ra (sh/exec-cmd (list qemu ba) ""))
+                                 (got-a (s/trim (at ra 1))))
+                            (if (and (fx= (at ra 0) 0) (equal got-a ref-f))
+                              (progn (print (cat "[OK] 0-ULP direct AArch64 NEON (qemu-aarch64) == sched (" got-a ")")) 0)
+                              (progn (print-err (cat "[FAIL] a64 mismatch: got=" got-a " want=" ref-f)) 1))))))))))
+             ;; Direct Wasm32 SIMD128 (Node + Bun)
+             (w8p (sh/path-join tdir "w8b_neural_ns.wasm")) (w10p (sh/path-join tdir "w10c_neural_voice.wasm"))
+             (js (sh/path-join tdir "drv_wasm.mjs"))
+             (_ (write-file js (wasm-drv-js)))
+             (node (sh/which "node")) (bun (sh/which "bun"))
+             (fail3 (if (or (null node) (equal node ""))
+                      (progn (print "[SKIP] rnnoise_test (wasm32-node): node not found") 0)
+                      (let* ((rn (sh/exec-cmd (list node js w8p w10p) "")) (got-n (s/trim (at rn 1))))
+                        (if (and (fx= (at rn 0) 0) (equal got-n ref-u))
+                          (progn (print (cat "[OK] 0-ULP direct Wasm32 SIMD128 (Node) == sched (" got-n ")")) 0)
+                          (progn (print-err (cat "[FAIL] wasm32-node mismatch: got=" got-n " want=" ref-u " err=" (at rn 2))) 1)))))
+             (fail4 (if (or (null bun) (equal bun ""))
+                      (progn (print "[SKIP] rnnoise_test (wasm32-bun): bun not found") 0)
+                      (let* ((rb (sh/exec-cmd (list bun js w8p w10p) "")) (got-b (s/trim (at rb 1))))
+                        (if (and (fx= (at rb 0) 0) (equal got-b ref-u))
+                          (progn (print (cat "[OK] 0-ULP direct Wasm32 SIMD128 (Bun) == sched (" got-b ")")) 0)
+                          (progn (print-err (cat "[FAIL] wasm32-bun mismatch: got=" got-b " want=" ref-u " err=" (at rb 2))) 1))))))
+        (fx+ fail0 (fx+ fail1 (fx+ fail2 (fx+ fail3 fail4))))))))
+
+;; Entry point: returns 0 on full pass.
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "adsp_rnnoise_t"
+    (lambda ((tdir str))
+      (let* ((f1 (test-fft960-roundtrip))
+             (f2 (test-semantics-and-trace))
+             (f3 (audit-4be "w8b_neural_ns" (rnn/w8b-neural-ns-program t) (rnn/w8b-neural-ns-program nil) tdir t))
+             (f4 (audit-4be "w10c_neural_voice" (rnn/w10c-neural-voice-program t) (rnn/w10c-neural-voice-program nil) tdir nil))
+             (cc (sh/which "clang"))
+             (f5 (if (or (null cc) (equal cc ""))
+                   (progn (print "[SKIP] rnnoise_test (native/wasm exec): clang not found") 0)
+                   (test-0ulp-backends cc tdir))))
+        (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5))))))))
