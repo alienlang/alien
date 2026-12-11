@@ -364,6 +364,10 @@
     "HTTP/1.1 200 OK\r\nX-A: 1\nContent-Length: 5\r\n\r\nhello")
   (assert-tcp-client-rejects "tcp client rejects malformed 100 Continue header"
     "HTTP/1.1 100 Continue\r\nBadNoColon\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+  (assert-tcp-client-rejects "tcp client rejects 100 Continue with Content-Length"
+    "HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+  (assert-tcp-client-rejects "tcp client rejects 103 Early Hints with Transfer-Encoding"
+    "HTTP/1.1 103 Early Hints\r\nTransfer-Encoding: chunked\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
   (assert-tcp-client-rejects "tcp client rejects forbidden Content-Length chunk trailer"
     "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nContent-Length: 5\r\n\r\n")
   (assert-tcp-client-rejects "tcp client rejects forbidden Host chunk trailer"
