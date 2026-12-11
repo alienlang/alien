@@ -1955,20 +1955,26 @@
                    (out (cat hdr (xaf-disc-format-cands top prefix 1 1 used nil))))
               (values t out top))))))))
 
-;; Read all input file paths into `(path . content)` pairs for multi-file macro discovery.
-(def xaf-disc-read-files ((files xaf-StrList) (acc (list (pair str str)))) -> (list (pair str str)) !fs
+;; Read all input file paths into `(path . content)` pairs for multi-file macro discovery, failing cleanly on I/O errors.
+(def xaf-disc-read-files ((files xaf-StrList) (acc (list (pair str str)))) (!fs-ro !try)
   (if (null files)
-    (reverse acc)
-    (let* ((path (car files))
-           (src (read-file path)))
-      (xaf-disc-read-files (cdr files) (cons (cons path src) acc)))))
+    (values t (reverse acc))
+    (let ((path (car files)))
+      (bind (rok src) (xaf-read-source-safe path)
+        (if (null rok)
+          (values nil src)
+          (xaf-disc-read-files (cdr files) (cons (cons path src) acc)))))))
 
 ;; CLI runner for `--discover-macros` / `--discover-higher-order` that reads files and prints candidates.
-(def xaf-discover-files ((files xaf-StrList) (dcfg vec)) -> i64 (!io !fs)
-  (let ((src-pairs (xaf-disc-read-files files nil)))
-    (bind (ok out top) (xaf-discover-sources src-pairs dcfg)
-      (if (null ok)
-        (error out)
-        (progn
-          (print out)
-          0)))))
+(def xaf-discover-files ((files xaf-StrList) (dcfg vec)) -> i64 (!io !fs-ro !try)
+  (bind (rok src-pairs) (xaf-disc-read-files files nil)
+    (if (null rok)
+      (progn
+        (print-err (cat "alien-fmt: " src-pairs))
+        1)
+      (bind (ok out top) (xaf-discover-sources src-pairs dcfg)
+        (if (null ok)
+          (error out)
+          (progn
+            (print out)
+            0))))))

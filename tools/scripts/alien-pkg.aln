@@ -1233,13 +1233,14 @@
 ;; an unreadable directory is nil, never a crash (a path swapped to a FIFO between the stat and the open can still
 ;; block the open: a local denial of service only). nil otherwise.
 (def- read-capped ((path str) (cap i64)) -> (? str) (!fs-ro !fs !try)
-  (let ((st (xa-try (lambda () (sys-stat path)))))
+  (let* ((lim (if (fx> cap (bc/BPK-STR-CAP)) (bc/BPK-STR-CAP) cap))
+         (st (xa-try (lambda () (sys-stat path)))))
     (cond
       ((not (eq (at st 0) 'ok)) nil)
       ((null (at st 1)) nil)
       ((not (fx= (fxand (at (at st 1) 2) 61440) 32768)) nil)
-      ((or (fx< (at (at st 1) 0) 0) (fx> (at (at st 1) 0) cap)) nil)
-      (t (read-fd path cap)))))
+      ((or (fx< (at (at st 1) 0) 0) (fx> (at (at st 1) 0) lim)) nil)
+      (t (read-fd path lim)))))
 
 ;; Open path read-only and read it within cap through the descriptor (size from fstat, one read of size + 1 bytes),
 ;; closing the descriptor on every path; nil on any failure or size mismatch.

@@ -776,7 +776,7 @@
 
 ;; Render a sequence of Alien body forms into Swift statements in return or void mode.
 (def xar-sw-render-stmts (stmts (mode str) (lvl i64) env stbl acc) -> str
-  (if (null stmts)
+  (if (not (pairp stmts))
     (bytes-concat (reverse (cons (xar-sw-emit-pass mode lvl) acc)))
     (let ((cur (car stmts))
           (rem (cdr stmts)))
@@ -926,7 +926,7 @@
 
 ;; Format Swift `struct` field declarations (`let field: Type`) indented at `lvl`.
 (def- xar-sw-struct-field-lines (fields (lvl i64) env stbl kw tpset acc) -> str
-  (if (null fields)
+  (if (not (pairp fields))
     (bytes-concat (reverse acc))
     (bind (fsym has-ty ty) (xar-split-typed-item (car fields))
       (let* ((fnm (xar-sw-member-ident (str fsym) kw))
@@ -968,7 +968,7 @@
 
 ;; Format the associated-value types of a Swift `enum` `case` declaration.
 (def- xar-sw-enum-case-types (fields env stbl kw tpset acc) -> str
-  (if (null fields)
+  (if (not (pairp fields))
     (string-join (reverse acc) ", ")
     (bind (_fs has-ty ty) (xar-split-typed-item (car fields))
       (xar-sw-enum-case-types (cdr fields) env stbl kw tpset
