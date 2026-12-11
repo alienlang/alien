@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 246 fns, 0 structs | 53 effectful]
+// [Alien pure view (rust) | 248 fns, 0 structs | 54 effectful]
 // effects: sys-exec=7
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1690,6 +1690,12 @@ pub fn xac_resolve_fmt_bin(opts: XacOpts, self_dir: String) -> XacResult<String>
     xac_resolve_tool(opts, "fmt-bin", self_dir, vec!["alien-fmt"], "formatter", "--fmt-bin")
 }
 
+/// Resolve the native AIR/MIR verifier binary (alien-ir-verify).
+// !caps: (!fs-ro !exec !try)
+pub fn xac_resolve_ir_verify_bin(opts: XacOpts, self_dir: String) -> XacResult<String> {
+    xac_resolve_tool(opts, "ir-verify-bin", self_dir, vec!["alien-ir-verify"], "ir verifier", "--ir-verify-bin")
+}
+
 /// Reverse-append a reversed prefix list onto a tail list in O(n) tail-recursive steps.
 pub fn xac_rev_append<A>(rxs: Vec<A>, tail_2: Vec<A>) -> Vec<A> {
     if rxs.is_none() {
@@ -1766,7 +1772,9 @@ pub fn xac_print_help() -> i64 {
     print("                            aarch64-linux-android (arm64-android, android-arm64),");
     print("                            x86-64-linux-android (x86_64-linux-android, android-x64),");
     print("                            x86-64-pc-windows-msvc (x86_64-pc-windows-msvc, x86-64-windows, win64),");
-    print("                            wasm32-unknown-unknown (wasm32, wasm32-web), wasm32-wasi (wasm32-wasip1)");
+    print("                            wasm32-unknown-unknown (wasm32, wasm32-web), wasm32-wasi (wasm32-wasip1),");
+    print("                            x86-64-none (x86_64-none, x86_64-unknown-none, x86-64-unknown-none, x86_64-none-elf),");
+    print("                            aarch64-none (arm64-none, aarch64-unknown-none, aarch64-none-elf)");
     print("  --a64-lse                 Force ARMv8.1-A LSE atomics on any AArch64 target (auto-ON on macOS, iOS-sim, iOS >= 16)");
     print("  --no-a64-lse              Force ARMv8.0 LL/SC atomics on any AArch64 target (overrides auto-LSE and ALIEN_A64_LSE)");
     print("  --a64-dotprod             Emit ARMv8.2-A +dotprod sdot on AArch64 (OFF by default on every AArch64 target)");
@@ -1845,6 +1853,7 @@ pub fn xac_print_help() -> i64 {
     print("  --workers <N>             Parallel compile workers for --xao-cache");
     print("  --compiler, --native-compiler <path>");
     print("                            Native stage-2 compiler binary (auto-probes alien-compiler, xa_stage2)");
+    xac_print_help_freestanding();
     xac_print_help_run();
     print("  --help, -h                Show this help message");
     0
@@ -2106,7 +2115,9 @@ pub fn xac_target_table() -> Val {
         vec!["x86-64-linux-android", "x86_64-linux-android", "android-x64"],
         vec!["x86-64-pc-windows-msvc", "x86_64-pc-windows-msvc", "x86-64-windows", "win64"],
         vec!["wasm32-unknown-unknown", "wasm32", "wasm32-web"],
-        vec!["wasm32-wasi", "wasm32-wasip1"]
+        vec!["wasm32-wasi", "wasm32-wasip1"],
+        vec!["x86-64-none", "x86_64-none", "x86_64-unknown-none", "x86-64-unknown-none", "x86_64-none-elf"],
+        vec!["aarch64-none", "arm64-none", "aarch64-unknown-none", "aarch64-none-elf"]
     ]
 }
 
@@ -2126,14 +2137,16 @@ pub fn xac_normalize_target(tgt: String) -> Val {
     xac_normalize_target_loop(xac_target_table(), tgt)
 }
 
-/// Human-readable list of the 10 canonical --target triples for diagnostics.
+/// Human-readable list of the 12 canonical --target triples for diagnostics.
 pub fn xac_target_expected_msg() -> String {
-    "expected x86-64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, aarch64-linux-android, x86-64-linux-android, x86-64-pc-windows-msvc, wasm32-unknown-unknown, or wasm32-wasi"
+    "expected x86-64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, aarch64-linux-android, x86-64-linux-android, x86-64-pc-windows-msvc, wasm32-unknown-unknown, wasm32-wasi, x86-64-none, or aarch64-none"
 }
 
-/// Consume and normalize the --target flag against all supported canonical triples and aliases.
+/// Consume and normalize the --target flag against all supported canonical triples and aliases, rejecting duplicates.
 pub fn xac_take_target(rest: XacStrList, opts: XacOpts) -> XacResult<Val> {
-    if rest.is_none() {
+    if al_truthy(&(opts.get("target-set"))) {
+        cons(None, "duplicate --target flag")
+    } else if rest.is_none() {
         cons(None, concat("missing value for --target (", xac_target_expected_msg(), ")"))
     } else {
         let tgt = head(rest);
@@ -2184,6 +2197,11 @@ pub fn xac_windows_target_p(opts: XacOpts) -> bool {
 /// Check whether the parsed CLI options target WebAssembly (wasm32-unknown-unknown or wasm32-wasi).
 pub fn xac_wasm_target_p(opts: XacOpts) -> bool {
     ((opts.get("target") == "wasm32-unknown-unknown") || (opts.get("target") == "wasm32-wasi"))
+}
+
+/// Check whether the parsed CLI options target a freestanding bare-metal platform (x86-64-none or aarch64-none).
+pub fn xac_freestanding_target_p(opts: XacOpts) -> bool {
+    ((opts.get("target") == "x86-64-none") || (opts.get("target") == "aarch64-none"))
 }
 
 /// Check whether any opt-in wasm32 flag (--wasm-no-eh/-no-simd/-no-tail-call/-compact/-strip/-embedded/
@@ -2679,6 +2697,24 @@ fn xac_bool_flag_key(a: String) -> Val {
         "debug-info"
     } else if ((a == "-Werror") || (a == "--warn-error")) {
         "warn-error"
+    } else if (a == "--alien-s") {
+        "alien-s"
+    } else if (a == "--allow-priv-isa") {
+        "allow-priv-isa"
+    } else if (a == "--allow-fp-simd") {
+        "allow-fp-simd"
+    } else if (a == "--standalone-leaves") {
+        "standalone-leaves"
+    } else if (a == "--emit-prelude") {
+        "emit-prelude"
+    } else if (a == "--import-prelude") {
+        "import-prelude"
+    } else if (a == "--model-unchecked-as-checked") {
+        "model-unchecked-as-checked"
+    } else if (a == "--check") {
+        "check"
+    } else if (a == "--verify-lean") {
+        "verify-lean"
     } else {
         None
     }
@@ -2747,6 +2783,38 @@ fn xac_str_flag_key(a: String) -> Val {
         "render-bin"
     } else if (a == "--fmt-bin") {
         "fmt-bin"
+    } else if (a == "--out-bin") {
+        "out-bin"
+    } else if (a == "--emit-symmap") {
+        "emit-symmap"
+    } else if (a == "--emit-mir") {
+        "emit-mir"
+    } else if (a == "--base-addr") {
+        "base-addr"
+    } else if (a == "--phys-addr") {
+        "phys-addr"
+    } else if (a == "--entry") {
+        "entry"
+    } else if (a == "--section") {
+        "section"
+    } else if (a == "--sym-prefix") {
+        "sym-prefix"
+    } else if (a == "--leaf-align") {
+        "leaf-align"
+    } else if (a == "--trap-mode") {
+        "trap-mode"
+    } else if (a == "--ir-verify-bin") {
+        "ir-verify-bin"
+    } else if (a == "--roots") {
+        "roots"
+    } else if (a == "--prelude-module") {
+        "prelude-module"
+    } else if (a == "--mmio-model") {
+        "mmio-model"
+    } else if (a == "--isa-oracle") {
+        "isa-oracle"
+    } else if (a == "--lean-exe") {
+        "lean-exe"
     } else {
         None
     }
@@ -2938,12 +3006,18 @@ pub fn xac_parse_args_loop(args: XacStrList, opts: XacOpts) -> XacResult<Val> {
             xac_take_link_arg(a, rest, opts, "link-dirs-rev")
         } else if (a == "--debug-prefix-map") {
             xac_take_link_arg(a, rest, opts, "debug-prefix-map-rev")
+        } else if (a == "--quoted-def") {
+            xac_take_rep_str(a, rest, opts, "quoted-defs-rev")
+        } else if (a == "--source") {
+            xac_take_rep_str(a, rest, opts, "sources-rev")
         } else if (a == "--gc-size") {
             xac_take_gc_size(a, rest, opts)
         } else if (a == "--gc-max-heap") {
             xac_take_gc_bytes(a, rest, opts, "gc-max-heap")
         } else if ((a == "--lean-out") || (a == "--out") || (a == "--render-out")) {
-            xac_take_str(a, rest, map_put(opts, "lean-out-flag", a), "lean-out")
+            let prev = opts.get("lean-out-flag");
+            let flg = (if ((!prev.is_none()) && (!(prev == "--out"))) { prev } else { a });
+            xac_take_str(a, rest, map_put(opts, "lean-out-flag", flg), "lean-out")
         } else if (a == "--render") {
             xac_take_render(rest, opts)
         } else if ((a == "--fmt-in-place") || (a == "-i")) {

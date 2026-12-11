@@ -1747,6 +1747,7 @@ fun xrtCompilerModules(): Any? {
         "src/xa_comp_mod_m4b.aln",
         "src/xa_comp_mod_m4b_b.aln",
         "src/xa_comp_mod_obj.aln",
+        "src/xa_comp_mod_freestanding.aln",
         "src/xa_comp_modscope.aln",
         "src/xa_comp_word.aln",
         "src/xa_comp_aead_x64.aln",
@@ -3051,6 +3052,22 @@ fun xrtMtMlJobs(cfg: Any?): Any? {
             env,
             wd,
             180L
+        ),
+        xrtCmdJob(
+            "alien-s-freestanding-core",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/alien_s_freestanding_core_test.aln", null),
+            env,
+            wd,
+            180L
+        ),
+        xrtCmdJob(
+            "alien-s-freestanding-e2e",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/alien_s_freestanding_e2e_test.aln", null),
+            env,
+            wd,
+            180L
         )
     )
 }
@@ -3268,6 +3285,14 @@ private fun xrtWave1CoreJobs(repo: Any?, needCd: Any?, wd: Any?, selfExe: Any?, 
                 envS,
                 wd,
                 null
+            ),
+            xrtCmdJob(
+                "alien-s-lean-extract",
+                "",
+                xrtAlnScript(repo, "tests/run_alien_s_lean_extract_test.aln", null),
+                envS,
+                wd,
+                180L
             ),
             xrtMkJob(
                 "temp-cmd",
@@ -4628,7 +4653,7 @@ fun xrtCmdExamples(cfg: Any?, jobs: Any?): Any? {
     }
 }
 
-// Run the `verify` command: deps preflight, bench/verify/run_verify, and summary.
+// Run the `verify` command: deps preflight, bench/verify/run_verify, verify-alien-s-extract, and summary.
 // !caps: (!io !fs !exec !try)
 fun xrtCmdVerify(cfg: Any?): Any? {
     val drc = xrtEnsureDeps(cfg)
@@ -4641,8 +4666,28 @@ fun xrtCmdVerify(cfg: Any?): Any? {
             "",
             listOf(cfg["repo"], cfg["need-cd"], cfg["script-path"], null, null)
         )
-        val st = xrtRunSerialStep(xrtNewState(null), job)
-        return xrtSummary(st).first
+        val st1 = xrtRunSerialStep(xrtNewState(null), job)
+        val asJob = xrtMkJob(
+            "verify-cmd",
+            "verify-alien-s-extract",
+            "",
+            listOf(cfg["repo"], cfg["need-cd"], cfg["script-path"], listOf("--alien-s-extract"), null)
+        )
+        val st2 = run {
+            if (Sh.findLean() == null) {
+                xrtRecordStep(
+                    st1,
+                    "verify-alien-s-extract",
+                    "",
+                    0L,
+                    "[SKIP] verify-alien-s-extract: lean not found\n",
+                    ""
+                )
+            } else {
+                xrtRunSerialStep(st1, asJob)
+            }
+        }
+        return xrtSummary(st2).first
     }
 }
 
@@ -4678,8 +4723,28 @@ fun xrtCmdAll(cfg: Any?, jobs: Any?): Any? {
                 )
             )
             val st3 = xrtRunSerialStep(st2, vjob)
+            val asJob = xrtMkJob(
+                "verify-cmd",
+                "verify-alien-s-extract",
+                "",
+                listOf(cfg["repo"], cfg["need-cd"], cfg["script-path"], listOf("--alien-s-extract"), null)
+            )
+            val st4 = run {
+                if (Sh.findLean() == null) {
+                    xrtRecordStep(
+                        st3,
+                        "verify-alien-s-extract",
+                        "",
+                        0L,
+                        "[SKIP] verify-alien-s-extract: lean not found\n",
+                        ""
+                    )
+                } else {
+                    xrtRunSerialStep(st3, asJob)
+                }
+            }
             Sh.rmRf(vdir)
-            return xrtSummary(st3).first
+            return xrtSummary(st4).first
         }
     }
 }

@@ -863,97 +863,101 @@ private fun xacRunStaticWarnings(opts: XacOpts, fileP: String, t0: Long): XacRes
 // Top-level compile mode dispatcher with optional precomputed sys-stat tuple for --file.
 // !caps: (!io !fs !net !exec !try)
 private fun xacDoCompileSt(opts: XacOpts, selfDir: String, t0: Long, cachedFileSt: Any?): Long {
-    val fileP = opts["file"]
-    val manP = opts["manifest"]
-    val fileSt = if (fileP == null) null else (cachedFileSt != null || xacTryStat(fileP) != null)
-    when {
-        (opts["sandbox"] != null || opts["safe-jit"] != null) -> {
-            return xacErrOpts(opts, "cli", "--sandbox and --safe-jit require --jit-aln <path>", 1L, t0)
-        }
-        xacDebugInfoErr(opts) != null -> {
-            return xacErrOpts(opts, "cli", xacDebugInfoErr(opts), 1L, t0)
-        }
-        (opts["gc-max-heap"] != null && xacWasmTargetP(opts) != null) -> {
-            return xacErrOpts(
-                opts,
-                "cli",
-                "--gc-max-heap is not supported on wasm32 targets (use --wasm-max-pages <N>)",
-                1L,
-                t0
-            )
-        }
-        (opts["gc-max-heap"] != null &&
-            (xacObjModeP(opts) != null || !(xacElfExeTargetP(opts) != null))) -> {
-            return xacErrOpts(
-                opts,
-                "cli",
-                "--gc-max-heap applies to native ELF executables (set ALIEN_MAX_HEAP=<bytes> at runtime for libraries)",
-                1L,
-                t0
-            )
-        }
-        (fileP == null && manP == null) -> {
-            return xacErrOpts(
-                opts,
-                "cli",
-                "provide --file <path>, --aln-manifest <path>, --jit-aln <path>, --compile-daemon, or --assemble <dir>",
-                1L,
-                t0
-            )
-        }
-        (fileP != null && !(xacStatRegularP(fileSt) != null)) -> {
-            return xacErrOpts(opts, "cli", "input file not found: " + fileP, 1L, t0)
-        }
-        (manP != null && !(xacRegularFileP(manP) != null)) -> {
-            return xacErrOpts(opts, "cli", "manifest file not found: " + manP, 1L, t0)
-        }
-        (fileP != null && xacRunShadowedP(fileP, opts["run"])) -> {
-            return xacErrOpts(
-                opts,
-                "run",
-                "--run " + opts["run"] + " would run xa-cli-main instead: the program exports xa-cli-main, which owns argv" + " and ignores --call (pass --run xa-cli-main to run the script entry, or use --jit-aln to call " + opts["run"] + ")",
-                1L,
-                t0
-            )
-        }
-        else -> {
-            val dupErr = if (manP == null) null else xacManifestDupErr(manP, opts["xao-cache"] == null)
-            if (stringp(dupErr)) {
-                return xacErrOpts(opts, "compile", dupErr, 1L, t0)
-            } else {
-                val libErr = xacValidateLibDir(opts)
-                if (libErr != null) {
-                    return xacErrOpts(opts, "cli", libErr, 1L, t0)
+    if (xacFreestandingTargetP(opts) != null) {
+        return xacDispatchFreestanding(opts, selfDir, t0)
+    } else {
+        val fileP = opts["file"]
+        val manP = opts["manifest"]
+        val fileSt = if (fileP == null) null else (cachedFileSt != null || xacTryStat(fileP) != null)
+        when {
+            (opts["sandbox"] != null || opts["safe-jit"] != null) -> {
+                return xacErrOpts(opts, "cli", "--sandbox and --safe-jit require --jit-aln <path>", 1L, t0)
+            }
+            xacDebugInfoErr(opts) != null -> {
+                return xacErrOpts(opts, "cli", xacDebugInfoErr(opts), 1L, t0)
+            }
+            (opts["gc-max-heap"] != null && xacWasmTargetP(opts) != null) -> {
+                return xacErrOpts(
+                    opts,
+                    "cli",
+                    "--gc-max-heap is not supported on wasm32 targets (use --wasm-max-pages <N>)",
+                    1L,
+                    t0
+                )
+            }
+            (opts["gc-max-heap"] != null &&
+                (xacObjModeP(opts) != null || !(xacElfExeTargetP(opts) != null))) -> {
+                return xacErrOpts(
+                    opts,
+                    "cli",
+                    "--gc-max-heap applies to native ELF executables (set ALIEN_MAX_HEAP=<bytes> at runtime for libraries)",
+                    1L,
+                    t0
+                )
+            }
+            (fileP == null && manP == null) -> {
+                return xacErrOpts(
+                    opts,
+                    "cli",
+                    "provide --file <path>, --aln-manifest <path>, --jit-aln <path>, --compile-daemon, or --assemble <dir>",
+                    1L,
+                    t0
+                )
+            }
+            (fileP != null && !(xacStatRegularP(fileSt) != null)) -> {
+                return xacErrOpts(opts, "cli", "input file not found: " + fileP, 1L, t0)
+            }
+            (manP != null && !(xacRegularFileP(manP) != null)) -> {
+                return xacErrOpts(opts, "cli", "manifest file not found: " + manP, 1L, t0)
+            }
+            (fileP != null && xacRunShadowedP(fileP, opts["run"])) -> {
+                return xacErrOpts(
+                    opts,
+                    "run",
+                    "--run " + opts["run"] + " would run xa-cli-main instead: the program exports xa-cli-main, which owns argv" + " and ignores --call (pass --run xa-cli-main to run the script entry, or use --jit-aln to call " + opts["run"] + ")",
+                    1L,
+                    t0
+                )
+            }
+            else -> {
+                val dupErr = if (manP == null) null else xacManifestDupErr(manP, opts["xao-cache"] == null)
+                if (stringp(dupErr)) {
+                    return xacErrOpts(opts, "compile", dupErr, 1L, t0)
                 } else {
-                    return xacLetOkWith(
-                        e(xacErrOpts(opts, "compile", e, 1L, t0)),
-                        (compPair(xacResolveCompilerSt(opts, selfDir)))(),
-                        run {
-                            val compiler = compPair.first
-                            val compSt = compPair.second
-                            val binary = opts["bin"]
-                            val objErr = xacValidateObjOutputs(opts, compPair.first)
-                            when {
-                                objErr != null -> {
-                                    xacErrOpts(opts, "compile", objErr, 1L, t0)
-                                }
-                                xacBuildOutputAliasWithStP(opts, binary, compiler, compSt, fileSt) -> {
-                                    xacErrOpts(opts, "compile", "output aliases a compiler input", 1L, t0)
-                                }
-                                fileP != null -> {
-                                    val wr = xacRunStaticWarnings(opts, fileP, t0)
-                                    if (wr.first != null) {
-                                        xacDoCompileFileEx(wr.second, fileP, compiler, selfDir, t0, true)
-                                    } else {
-                                        wr.second
+                    val libErr = xacValidateLibDir(opts)
+                    if (libErr != null) {
+                        return xacErrOpts(opts, "cli", libErr, 1L, t0)
+                    } else {
+                        return xacLetOkWith(
+                            e(xacErrOpts(opts, "compile", e, 1L, t0)),
+                            (compPair(xacResolveCompilerSt(opts, selfDir)))(),
+                            run {
+                                val compiler = compPair.first
+                                val compSt = compPair.second
+                                val binary = opts["bin"]
+                                val objErr = xacValidateObjOutputs(opts, compPair.first)
+                                when {
+                                    objErr != null -> {
+                                        xacErrOpts(opts, "compile", objErr, 1L, t0)
+                                    }
+                                    xacBuildOutputAliasWithStP(opts, binary, compiler, compSt, fileSt) -> {
+                                        xacErrOpts(opts, "compile", "output aliases a compiler input", 1L, t0)
+                                    }
+                                    fileP != null -> {
+                                        val wr = xacRunStaticWarnings(opts, fileP, t0)
+                                        if (wr.first != null) {
+                                            xacDoCompileFileEx(wr.second, fileP, compiler, selfDir, t0, true)
+                                        } else {
+                                            wr.second
+                                        }
+                                    }
+                                    else -> {
+                                        xacDoCompileWith(opts, compiler, selfDir, t0)
                                     }
                                 }
-                                else -> {
-                                    xacDoCompileWith(opts, compiler, selfDir, t0)
-                                }
                             }
-                        }
-                    )
+                        )
+                    }
                 }
             }
         }

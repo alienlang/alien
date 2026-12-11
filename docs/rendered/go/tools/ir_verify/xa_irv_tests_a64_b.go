@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 41 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 53 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -11,6 +11,7 @@ type AlPair struct {
 
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -85,6 +86,7 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 
 // Negative W7-4 fixtures (W6-A open R3): the sandbox fuel word [x28 + 328] takes only the compiler fuel tick (the
 // current fuel minus a positive immediate, stored right after its subs-i and right before its b.lt trap), so guest
@@ -3361,8 +3363,8 @@ func xavA64W93PosCases() []any {
 	}
 }
 
-// Positive AArch64 ISR x9 save/reload regression: entry-block save of x9 restored only in epilogue tail is not an
-// x9 closure-environment read.
+// Positive AArch64 ISR x9 save/reload regressions: single-exit, multi-exit, and tail-merged epilogues restoring
+// an entry-block x9 save only at epilogue tails are not x9 closure-environment reads.
 // local
 func xavA64IsrX9PosCases() []any {
 	return []any{
@@ -3413,11 +3415,86 @@ func xavA64IsrX9PosCases() []any {
 				},
 			},
 		},
+		[]any{
+			"a64-pos-isr-x9-multi-exit",
+			true,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_isr_a64p2",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_isr_a64p2"},
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("sub-i"), 31, 31, 16},
+							[]any{alSym("stp-off"), 9, 10, 29, -2},
+							[]any{alSym("cmp-i"), 1, 8},
+							[]any{alSym("bcond"), "lt", 29},
+							[]any{alSym("movz"), 0, 29, 0},
+							[]any{alSym("ldp-off"), 9, 10, 29, -2},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+							[]any{alSym("lbl"), 29},
+							[]any{alSym("movn"), 0, 0, 0},
+							[]any{alSym("ldp-off"), 9, 10, 29, -2},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					},
+				},
+			},
+		},
+		[]any{
+			"a64-pos-isr-x9-tail-merged-epi",
+			true,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_isr_a64p3",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_isr_a64p3"},
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("sub-i"), 31, 31, 16},
+							[]any{alSym("stp-off"), 9, 10, 29, -2},
+							[]any{alSym("cmp-i"), 1, 8},
+							[]any{alSym("bcond"), "ge", ".Lge"},
+							[]any{alSym("movn"), 0, 0, 0},
+							[]any{alSym("ldp-off"), 9, 10, 29, -2},
+							[]any{alSym("b"), ".Ltm_0"},
+							[]any{alSym("lbl"), ".Lge"},
+							[]any{alSym("movz"), 0, 0, 0},
+							[]any{alSym("ldp-off"), 9, 10, 29, -2},
+							[]any{alSym("lbl"), ".Ltm_0"},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					},
+				},
+			},
+		},
 	}
 }
 
 // Negative AArch64 ISR x9 save/reload regressions: mid-body reload, sp-based ldp-off/ldr-w/ldp-post laundering,
-// and add-ext sp aliasing must still mark the callee as an x9 closure-environment reader.
+// add-ext sp aliasing, and multi-exit closure-env reads must still mark the callee as an x9 closure-environment reader.
 // local
 func xavA64IsrX9NegCases() []any {
 	return []any{
@@ -3650,6 +3727,86 @@ func xavA64IsrX9NegCases() []any {
 							[]any{alSym("stur-x"), 9, 29, -16},
 							[]any{alSym("ldp-post"), 0, 1, 31, 2},
 							[]any{alSym("ldur-x"), 9, 29, -16},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					},
+				},
+			},
+			"reads x9 as its closure environment",
+		},
+		[]any{
+			"a64-neg-isr-x9-multi-exit-env-read",
+			true,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_isr_a64n6",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_isr_a64n6"},
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("sub-i"), 31, 31, 16},
+							[]any{alSym("stp-off"), 9, 10, 29, -2},
+							[]any{alSym("cmp-i"), 1, 8},
+							[]any{alSym("bcond"), "ge", ".Lge"},
+							[]any{alSym("ldr-x"), 0, 9, 8},
+							[]any{alSym("ldp-off"), 9, 10, 29, -2},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+							[]any{alSym("lbl"), ".Lge"},
+							[]any{alSym("movz"), 0, 0, 0},
+							[]any{alSym("ldp-off"), 9, 10, 29, -2},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					},
+				},
+			},
+			"reads x9 as its closure environment",
+		},
+		[]any{
+			"a64-neg-isr-x9-tail-merge-bad-jump",
+			true,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_isr_a64n7",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_isr_a64n7"},
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("sub-i"), 31, 31, 16},
+							[]any{alSym("stp-off"), 9, 10, 29, -2},
+							[]any{alSym("cmp-i"), 1, 8},
+							[]any{alSym("bcond"), "ge", ".Lge"},
+							[]any{alSym("ldp-off"), 9, 10, 29, -2},
+							[]any{alSym("b"), ".Lbad"},
+							[]any{alSym("lbl"), ".Lbad"},
+							[]any{alSym("mov-rr"), 0, 9},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+							[]any{alSym("lbl"), ".Lge"},
+							[]any{alSym("movz"), 0, 0, 0},
+							[]any{alSym("ldp-off"), 9, 10, 29, -2},
 							[]any{alSym("mov-rr"), 31, 29},
 							[]any{alSym("ldp-post"), 29, 30, 31, 2},
 							[]any{alSym("ret")},
@@ -6002,6 +6159,1002 @@ func xavA64NegM8InterprocCases() []any {
 	}
 }
 
+// Build a minimal x86-64 MIR dump wrapping `insts` under `xfn_fsp`.
+// local
+func xavFsX64Dump(insts []any) []any {
+	return []any{
+		alSym("xa-air-mir-dump"),
+		"fs-x64",
+		nil,
+		nil,
+		[]any{[]any{"xfn_fsp", 0, 0, true, alCons([]any{0, "xfn_fsp"}, insts)}},
+	}
+}
+
+// Build a minimal versioned AArch64 `-v2` MIR dump wrapping `insts` under `leaf_fsa`.
+// local
+func xavFsA64V2Dump(insts []any) []any {
+	return []any{
+		alSym("xa-air-a64-mir-dump-v2"),
+		"a64-alien-s",
+		nil,
+		nil,
+		[]any{
+			[]any{
+				"leaf_fsa",
+				0,
+				32,
+				true,
+				alCons([]any{alSym("lbl"), "leaf_fsa"}, insts),
+				nil,
+				[]any{
+					alSym("ev"),
+					1,
+					[]any{
+						alSym("csp-v1"),
+						0,
+						-1,
+						[]any{alSym("imap")},
+						[]any{alSym("def")},
+						[]any{alSym("use")},
+						[]any{alSym("calls")},
+					},
+				},
+			},
+		},
+	}
+}
+
+// Verify every `(label dump want-ok substr)` row in `rows` using `xav-verify-dump-form-bound-rt` with `rt-tbls`, `req-arch`, and `fs-p`.
+// local
+func xavFsRunRows(rows []any, rtTbls []any, reqArch any, fsP bool) *string {
+	if (rows == nil) {
+		return nil
+	} else {
+		r := alHead(rows)
+		lbl := nth(0, r)
+		dump := nth(1, r)
+		wantOk := nth(2, r)
+		subS := nth(3, r)
+		ok, msg, _, _, _ := xavVerifyDumpFormBoundRt(dump, rtTbls, reqArch, fsP)
+		if (alTruthy(wantOk) && (!alTruthy(ok))) {
+			return alCat("fs-irv positive failed [", lbl, "]: ", msg)
+		} else if ((!alTruthy(wantOk)) && alTruthy(ok)) {
+			return alCat("fs-irv negative unexpectedly passed [", lbl, "]")
+		} else if ((!alTruthy(wantOk)) && stringp(subS) && (!(alTruthy(xavStrContainsP(msg, subS))))) {
+			return alCat("fs-irv negative wrong msg [", lbl, "]: got '", msg, "' expected '", subS, "'")
+		} else {
+			return xavFsRunRows(alTail(rows), rtTbls, reqArch, fsP)
+		}
+	}
+}
+
+// Check every x86-64 0-arg privileged opcode in `ops` fails under `rt-b` and passes under `rt-bp`.
+// local
+func xavFsCheckX64Ops(ops []any, rtB []any, rtBp []any) *string {
+	if (ops == nil) {
+		return nil
+	} else {
+		op := alHead(ops)
+		d := xavFsX64Dump([]any{[]any{op}, []any{4, 0, 7}, []any{21}})
+		ok1, _, _, _, _ := xavVerifyAirFormRt(d, rtB)
+		ok2, m2, _, _, _ := xavVerifyAirFormRt(d, rtBp)
+		if alTruthy(ok1) {
+			return alCat("fs-irv x64 op ", alStr(op), " unexpectedly passed --strict-unpriv")
+		} else if (!alTruthy(ok2)) {
+			return alCat("fs-irv x64 op ", alStr(op), " failed --strict-unpriv --allow-priv-isa: ", m2)
+		} else {
+			return xavFsCheckX64Ops(alTail(ops), rtB, rtBp)
+		}
+	}
+}
+
+// Test x86-64 `--strict-unpriv` vs `--strict-unpriv --allow-priv-isa` allowlist and negative security boundaries.
+// local
+func xavFsTestX64PrivIsa(rtB []any, rtBp []any) *string {
+	e0 := xavFsCheckX64Ops([]any{227, 228, 229, 230, 231, 232, 233, 234, 237}, rtB, rtBp)
+	if (!(e0 == nil)) {
+		return e0
+	} else {
+		return xavFsRunRows(
+			[]any{
+				[]any{"x64-pos-rdtsc", xavFsX64Dump([]any{[]any{68}, []any{4, 0, 7}, []any{21}}), true, nil},
+				[]any{
+					"x64-pos-cpuid",
+					xavFsX64Dump(
+						[]any{
+							[]any{18, 3},
+							[]any{4, 0, 0},
+							[]any{4, 1, 0},
+							[]any{103},
+							[]any{19, 3},
+							[]any{4, 0, 7},
+							[]any{21},
+						},
+					),
+					true,
+					nil,
+				},
+				[]any{
+					"x64-pos-cpuid-slot-reuse",
+					xavFsX64Dump(
+						[]any{
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{12, 4, 48},
+							[]any{3, 5, -32, 3},
+							[]any{4, 0, 0},
+							[]any{4, 1, 0},
+							[]any{103},
+							[]any{2, 3, 5, -32},
+							[]any{3, 5, -32, 1},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					),
+					true,
+					nil,
+				},
+				[]any{
+					"x64-neg-cpuid-clobber-after-restore",
+					xavFsX64Dump(
+						[]any{
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{12, 4, 48},
+							[]any{3, 5, -32, 3},
+							[]any{4, 0, 0},
+							[]any{4, 1, 0},
+							[]any{103},
+							[]any{2, 3, 5, -32},
+							[]any{4, 3, 1},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					),
+					nil,
+					"unsaved callee-saved reg rbx",
+				},
+				[]any{
+					"x64-pos-rdrand",
+					xavFsX64Dump([]any{[]any{235, 0}, []any{4, 0, 7}, []any{21}}),
+					true,
+					nil,
+				},
+				[]any{
+					"x64-pos-rdseed",
+					xavFsX64Dump([]any{[]any{236, 0}, []any{4, 0, 7}, []any{21}}),
+					true,
+					nil,
+				},
+				[]any{
+					"x64-neg-syscall",
+					xavFsX64Dump([]any{[]any{53}, []any{4, 0, 7}, []any{21}}),
+					nil,
+					"forbidden raw syscall",
+				},
+				[]any{
+					"x64-neg-rdgsbase",
+					xavFsX64Dump([]any{[]any{177, 0}, []any{4, 0, 7}, []any{21}}),
+					nil,
+					"forbidden rdgsbase",
+				},
+				[]any{
+					"x64-neg-wrgsbase",
+					xavFsX64Dump([]any{[]any{178, 0}, []any{4, 0, 7}, []any{21}}),
+					nil,
+					"forbidden wrgsbase",
+				},
+				[]any{
+					"x64-neg-ind-call",
+					xavFsX64Dump(
+						[]any{
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{59, 0},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					),
+					nil,
+					"call",
+				},
+				[]any{"x64-neg-ind-jmp", xavFsX64Dump([]any{[]any{60, 0}}), nil, "jmp"},
+				[]any{
+					"x64-neg-gs-write",
+					xavFsX64Dump([]any{[]any{71, 0, 0}, []any{4, 0, 7}, []any{21}}),
+					nil,
+					"gs:",
+				},
+				[]any{
+					"x64-neg-rt-ffi",
+					xavFsX64Dump(
+						[]any{
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{12, 4, 8},
+							[]any{9, "rt_b_ffi_call"},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					),
+					nil,
+					"rt_b_ffi_call",
+				},
+				[]any{
+					"x64-neg-rt-io",
+					xavFsX64Dump(
+						[]any{
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{12, 4, 8},
+							[]any{9, "rt_b_read_file"},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					),
+					nil,
+					"rt_b_read_file",
+				},
+				[]any{
+					"x64-neg-rt-fd-open",
+					xavFsX64Dump(
+						[]any{
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{12, 4, 8},
+							[]any{9, "rt_b_fd_open"},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					),
+					nil,
+					"rt_b_fd_open",
+				},
+				[]any{
+					"x64-neg-cross-unit",
+					xavFsX64Dump(
+						[]any{
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{12, 4, 8},
+							[]any{9, "xfn_ext_other"},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					),
+					nil,
+					"cross-unit",
+				},
+				[]any{
+					"x64-neg-cpuid-rbx",
+					xavFsX64Dump([]any{[]any{4, 0, 0}, []any{103}, []any{4, 0, 7}, []any{21}}),
+					nil,
+					"rbx",
+				},
+			},
+			rtBp,
+			"x86-64",
+			true,
+		)
+	}
+}
+
+// Check every sysreg encoding in `encs` with `op` (`mrs-sysreg` or `msr-sysreg`) fails under `rt-b` and passes under `rt-bp`.
+// local
+func xavFsCheckA64Sysregs(op any, encs []any, rtB []any, rtBp []any) *string {
+	if (encs == nil) {
+		return nil
+	} else {
+		enc := alHead(encs)
+		d := xavFsA64V2Dump([]any{[]any{op, 0, enc}, []any{alSym("movz"), 0, 7, 0}, []any{alSym("ret")}})
+		ok1, _, _, _, _ := xavA64VerifyFormRt(d, rtB)
+		ok2, m2, _, _, _ := xavA64VerifyFormRt(d, rtBp)
+		if alTruthy(ok1) {
+			return alCat("fs-irv a64 ", alStr(op), " ", alStr(enc), " unexpectedly passed --strict-unpriv")
+		} else if (!alTruthy(ok2)) {
+			return alCat("fs-irv a64 ", alStr(op), " ", alStr(enc), " failed --strict-unpriv --allow-priv-isa: ", m2)
+		} else {
+			return xavFsCheckA64Sysregs(op, alTail(encs), rtB, rtBp)
+		}
+	}
+}
+
+// Check every AArch64 instruction in `ins-list` fails under plain `--strict-unpriv` (`rt-b`) and passes under `rt-bp`.
+// local
+func xavFsCheckA64PrivOps(insList []any, rtB []any, rtBp []any) *string {
+	if (insList == nil) {
+		return nil
+	} else {
+		ins := alHead(insList)
+		d := xavFsA64V2Dump([]any{ins, []any{alSym("movz"), 0, 7, 0}, []any{alSym("ret")}})
+		ok1, _, _, _, _ := xavA64VerifyFormRt(d, rtB)
+		ok2, m2, _, _, _ := xavA64VerifyFormRt(d, rtBp)
+		if alTruthy(ok1) {
+			return alCat("fs-irv a64 ", alStr(alHead(ins)), " unexpectedly passed --strict-unpriv")
+		} else if (!alTruthy(ok2)) {
+			return alCat("fs-irv a64 ", alStr(alHead(ins)), " failed --strict-unpriv --allow-priv-isa: ", m2)
+		} else {
+			return xavFsCheckA64PrivOps(alTail(insList), rtB, rtBp)
+		}
+	}
+}
+
+// Test AArch64 `--strict-unpriv` vs `--strict-unpriv --allow-priv-isa` (all 27 sysregs, `hvc/smc #0`, barriers, and negatives).
+// local
+func xavFsTestA64PrivIsa(rtB []any, rtBp []any) *string {
+	roRw := []any{
+		16389,
+		16432,
+		16944,
+		17984,
+		17986,
+		17987,
+		18011,
+		18016,
+		18018,
+		18019,
+		18020,
+		18021,
+		18022,
+		18023,
+		22816,
+		22817,
+		24320,
+		24322,
+		24344,
+		24345,
+		24346,
+	}
+	woRw := []any{
+		16944,
+		17985,
+		17987,
+		18009,
+		18013,
+		18014,
+		18015,
+		18017,
+		18019,
+		18020,
+		18021,
+		18022,
+		18023,
+		24344,
+		24345,
+		24346,
+	}
+	e1 := xavFsCheckA64Sysregs(alSym("mrs-sysreg"), roRw, rtB, rtBp)
+	e2 := func() any { if (e1 == nil) { return xavFsCheckA64Sysregs(alSym("msr-sysreg"), woRw, rtB, rtBp) }; return e1 }()
+	e3 := func() any {
+		if (e2 == nil) {
+			return xavFsCheckA64PrivOps(
+				[]any{
+					[]any{alSym("hvc"), 0},
+					[]any{alSym("smc"), 0},
+					[]any{alSym("wfi")},
+					[]any{alSym("dc-cvac"), 0},
+					[]any{alSym("dc-civac"), 0},
+					[]any{alSym("dc-ivac"), 0},
+					[]any{alSym("ic-ivau"), 0},
+				},
+				rtB,
+				rtBp,
+			)
+		} else {
+			return e2
+		}
+	}()
+	if (!(e3 == nil)) {
+		return e3
+	} else {
+		return xavFsRunRows(
+			[]any{
+				[]any{
+					"a64-pos-fences",
+					xavFsA64V2Dump(
+						[]any{
+							[]any{alSym("dmb-oshld")},
+							[]any{alSym("dmb-osh")},
+							[]any{alSym("dsb-sy")},
+							[]any{alSym("dsb-ish")},
+							[]any{alSym("dsb-ishst")},
+							[]any{alSym("isb")},
+							[]any{alSym("movz"), 0, 7, 0},
+							[]any{alSym("ret")},
+						},
+					),
+					true,
+					nil,
+				},
+				[]any{
+					"a64-pos-llsc-stp-pre-x13x14",
+					xavFsA64V2Dump(
+						[]any{
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("sub-i"), 31, 31, 32},
+							[]any{alSym("stp-pre"), 13, 14, 31, -2},
+							[]any{alSym("movz"), 13, 1, 0},
+							[]any{alSym("movz"), 14, 2, 0},
+							[]any{alSym("ldp-post"), 13, 14, 31, 2},
+							[]any{alSym("movz"), 0, 7, 0},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					),
+					true,
+					nil,
+				},
+				[]any{
+					"a64-neg-llsc-stp-pre-x13-ret",
+					xavFsA64V2Dump(
+						[]any{
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("sub-i"), 31, 31, 32},
+							[]any{alSym("stp-pre"), 13, 14, 31, -2},
+							[]any{alSym("movz"), 13, 1, 0},
+							[]any{alSym("movz"), 14, 2, 0},
+							[]any{alSym("ldp-post"), 13, 14, 31, 2},
+							[]any{alSym("mov-rr"), 0, 13},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					),
+					nil,
+					"call-clobbered dead register",
+				},
+				[]any{
+					"a64-neg-mrs-16640",
+					xavFsA64V2Dump([]any{[]any{alSym("mrs-sysreg"), 0, 16640}, []any{alSym("ret")}}),
+					nil,
+					"disallowed mrs-sysreg encoding: 16640",
+				},
+				[]any{
+					"a64-neg-msr-16640",
+					xavFsA64V2Dump([]any{[]any{alSym("msr-sysreg"), 0, 16640}, []any{alSym("ret")}}),
+					nil,
+					"disallowed msr-sysreg encoding: 16640",
+				},
+				[]any{
+					"a64-neg-mrs-unlisted",
+					xavFsA64V2Dump([]any{[]any{alSym("mrs-sysreg"), 0, 16512}, []any{alSym("ret")}}),
+					nil,
+					"disallowed mrs-sysreg encoding: 16512",
+				},
+				[]any{
+					"a64-neg-mrs-wo",
+					xavFsA64V2Dump([]any{[]any{alSym("mrs-sysreg"), 0, 18013}, []any{alSym("ret")}}),
+					nil,
+					"disallowed mrs-sysreg encoding: 18013",
+				},
+				[]any{
+					"a64-neg-msr-ro",
+					xavFsA64V2Dump([]any{[]any{alSym("msr-sysreg"), 0, 24322}, []any{alSym("ret")}}),
+					nil,
+					"disallowed msr-sysreg encoding: 24322",
+				},
+				[]any{
+					"a64-neg-msr-x28",
+					xavFsA64V2Dump([]any{[]any{alSym("msr-sysreg"), 28, 24345}, []any{alSym("ret")}}),
+					nil,
+					"forbidden msr-sysreg from x28",
+				},
+				[]any{
+					"a64-neg-msr-tc-copy",
+					xavFsA64V2Dump([]any{[]any{alSym("mov-rr"), 0, 28}, []any{alSym("msr-sysreg"), 0, 24345}, []any{alSym("ret")}}),
+					nil,
+					"TC/unknown pointer",
+				},
+				[]any{
+					"a64-neg-dc-cvac-x28",
+					xavFsA64V2Dump([]any{[]any{alSym("dc-cvac"), 28}, []any{alSym("ret")}}),
+					nil,
+					"forbidden dc-cvac from x28",
+				},
+				[]any{
+					"a64-neg-dc-civac-x28",
+					xavFsA64V2Dump([]any{[]any{alSym("dc-civac"), 28}, []any{alSym("ret")}}),
+					nil,
+					"forbidden dc-civac from x28",
+				},
+				[]any{
+					"a64-neg-dc-ivac-x28",
+					xavFsA64V2Dump([]any{[]any{alSym("dc-ivac"), 28}, []any{alSym("ret")}}),
+					nil,
+					"forbidden dc-ivac from x28",
+				},
+				[]any{
+					"a64-neg-ic-ivau-x28",
+					xavFsA64V2Dump([]any{[]any{alSym("ic-ivau"), 28}, []any{alSym("ret")}}),
+					nil,
+					"forbidden ic-ivau from x28",
+				},
+				[]any{
+					"a64-neg-dc-cvac-tc",
+					xavFsA64V2Dump([]any{[]any{alSym("mov-rr"), 0, 28}, []any{alSym("dc-cvac"), 0}, []any{alSym("ret")}}),
+					nil,
+					"TC/unknown pointer",
+				},
+				[]any{
+					"a64-neg-dc-civac-tc",
+					xavFsA64V2Dump([]any{[]any{alSym("add-i"), 0, 28, 16}, []any{alSym("dc-civac"), 0}, []any{alSym("ret")}}),
+					nil,
+					"TC/unknown pointer",
+				},
+				[]any{
+					"a64-pos-dc-cvac-sp-derived",
+					xavFsA64V2Dump(
+						[]any{
+							[]any{alSym("add-i"), 0, 31, 0},
+							[]any{alSym("dc-cvac"), 0},
+							[]any{alSym("movz"), 0, 7, 0},
+							[]any{alSym("ret")},
+						},
+					),
+					true,
+					nil,
+				},
+				[]any{
+					"a64-neg-dc-ivac-x29-frame",
+					xavFsA64V2Dump(
+						[]any{
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("dc-ivac"), 29},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					),
+					nil,
+					"frame pointer x29",
+				},
+				[]any{
+					"a64-neg-dc-ivac-sp-derived",
+					xavFsA64V2Dump([]any{[]any{alSym("add-i"), 0, 31, 0}, []any{alSym("dc-ivac"), 0}, []any{alSym("ret")}}),
+					nil,
+					"frame/stack/TC/unknown pointer",
+				},
+				[]any{
+					"a64-neg-dc-ivac-unk",
+					xavFsA64V2Dump([]any{[]any{alSym("add-r"), 0, 28, 1}, []any{alSym("dc-ivac"), 0}, []any{alSym("ret")}}),
+					nil,
+					"TC/unknown pointer",
+				},
+				[]any{
+					"a64-neg-ic-ivau-unk",
+					xavFsA64V2Dump([]any{[]any{alSym("add-r"), 0, 28, 1}, []any{alSym("ic-ivau"), 0}, []any{alSym("ret")}}),
+					nil,
+					"TC/unknown pointer",
+				},
+				[]any{
+					"a64-neg-hvc-1",
+					xavFsA64V2Dump([]any{[]any{alSym("hvc"), 1}, []any{alSym("ret")}}),
+					nil,
+					"only #0 allowed",
+				},
+				[]any{
+					"a64-neg-smc-1",
+					xavFsA64V2Dump([]any{[]any{alSym("smc"), 1}, []any{alSym("ret")}}),
+					nil,
+					"only #0 allowed",
+				},
+				[]any{
+					"a64-neg-dead-hvc-1",
+					xavFsA64V2Dump([]any{[]any{alSym("movz"), 0, 7, 0}, []any{alSym("ret")}, []any{alSym("hvc"), 1}}),
+					nil,
+					"only #0 allowed",
+				},
+				[]any{
+					"a64-neg-tlbi-asid",
+					xavFsA64V2Dump([]any{[]any{alSym("tlbi-aside1is"), 0}, []any{alSym("ret")}}),
+					nil,
+					"tlbi-aside1is",
+				},
+				[]any{
+					"a64-neg-tlbi-va",
+					xavFsA64V2Dump([]any{[]any{alSym("tlbi-vae1is"), 0}, []any{alSym("ret")}}),
+					nil,
+					"tlbi-vae1is",
+				},
+				[]any{
+					"a64-neg-daifset",
+					xavFsA64V2Dump([]any{[]any{alSym("msr-daifset"), 2}, []any{alSym("ret")}}),
+					nil,
+					"msr-daifset",
+				},
+				[]any{
+					"a64-neg-daifclr",
+					xavFsA64V2Dump([]any{[]any{alSym("msr-daifclr"), 2}, []any{alSym("ret")}}),
+					nil,
+					"msr-daifclr",
+				},
+				[]any{
+					"a64-neg-dead-tlbi",
+					xavFsA64V2Dump([]any{[]any{alSym("movz"), 0, 7, 0}, []any{alSym("ret")}, []any{alSym("tlbi-aside1is"), 0}}),
+					nil,
+					"tlbi-aside1is",
+				},
+				[]any{
+					"a64-neg-svc",
+					xavFsA64V2Dump([]any{[]any{alSym("svc"), 0}, []any{alSym("ret")}}),
+					nil,
+					"forbidden privileged/system instruction: svc",
+				},
+				[]any{
+					"a64-neg-blr",
+					xavFsA64V2Dump(
+						[]any{
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("blr"), 0},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					),
+					nil,
+					"unvalidated indirect call blr",
+				},
+				[]any{
+					"a64-neg-rt-io",
+					xavFsA64V2Dump(
+						[]any{
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("bl"), "rt_b_read_file"},
+							[]any{alSym("movz"), 0, 7, 0},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					),
+					nil,
+					"rt_b_read_file",
+				},
+				[]any{
+					"a64-neg-rt-fd-open",
+					xavFsA64V2Dump(
+						[]any{
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("bl"), "rt_b_fd_open"},
+							[]any{alSym("movz"), 0, 7, 0},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					),
+					nil,
+					"rt_b_fd_open",
+				},
+				[]any{
+					"a64-neg-rt-ffi",
+					xavFsA64V2Dump(
+						[]any{
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("bl"), "rt_b_ffi_call"},
+							[]any{alSym("movz"), 0, 7, 0},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					),
+					nil,
+					"rt_b_ffi_call",
+				},
+			},
+			rtBp,
+			"aarch64",
+			true,
+		)
+	}
+}
+
+// Verify all hosted and freestanding `--target` aliases parse to the expected `(arch arch-explicit fs-target)` triple.
+// local
+func xavFsCheckTargetAliases(cases []any) *string {
+	if (cases == nil) {
+		return nil
+	} else {
+		c := alHead(cases)
+		tr := nth(0, c)
+		wa := nth(1, c)
+		wfs := nth(2, c)
+		argv := func() any { if alTruthy(wfs) { return []any{"--target", tr, "--strict-unpriv", "--allow-priv-isa"} }; return []any{"--target", tr, "--strict-unpriv"} }()
+		pr := xavParseArgsLoop(argv, xavDefaultCfg())
+		if (alHead(pr) == nil) {
+			return alCat("fs-irv target parse failed for ", tr, ": ", alStr(alTail(pr)))
+		} else if (!(alEqual(alGet(alTail(pr), "arch"), wa))) {
+			return alCat("fs-irv wrong arch for ", tr)
+		} else if (!(alTruthy(alGet(alTail(pr), "arch-explicit")))) {
+			return alCat("fs-irv missing arch-explicit for ", tr)
+		} else if (!(alEq((!(alGet(alTail(pr), "fs-target") == nil)), wfs))) {
+			return alCat("fs-irv wrong fs-target for ", tr)
+		} else if (!(alTruthy(alGet(alTail(pr), "strict-unpriv")))) {
+			return alCat("fs-irv missing strict-unpriv for ", tr)
+		} else if (!(alEq((!(alGet(alTail(pr), "allow-priv-isa") == nil)), wfs))) {
+			return alCat("fs-irv wrong allow-priv-isa for ", tr)
+		} else {
+			return xavFsCheckTargetAliases(alTail(cases))
+		}
+	}
+}
+
+// Test CLI `--target` aliases and format-preserving `(isa, kind)` dump-root ISA binding (matching, cross-ISA, standalone AIR, auto-detect).
+// local
+func xavFsTestTargetAndRootBinding(rtA []any, rtB []any) *string {
+	e0 := xavFsCheckTargetAliases(
+		[]any{
+			[]any{"x86-64-none", "x86-64", true},
+			[]any{"x86_64-none", "x86-64", true},
+			[]any{"x86_64-unknown-none", "x86-64", true},
+			[]any{"x86-64-unknown-none", "x86-64", true},
+			[]any{"x86_64-none-elf", "x86-64", true},
+			[]any{"aarch64-none", "aarch64", true},
+			[]any{"arm64-none", "aarch64", true},
+			[]any{"aarch64-unknown-none", "aarch64", true},
+			[]any{"aarch64-none-elf", "aarch64", true},
+			[]any{"x86_64-linux", "x86-64", nil},
+			[]any{"x86-64-linux", "x86-64", nil},
+			[]any{"aarch64-linux", "aarch64", nil},
+		},
+	)
+	badT := xavParseArgsLoop([]any{"--target", "riscv64-none"}, xavDefaultCfg())
+	x64V1 := xavFsX64Dump([]any{[]any{4, 0, 7}, []any{21}})
+	x64V2 := []any{
+		alSym("xa-air-mir-dump-v2"),
+		"fs-v2",
+		nil,
+		nil,
+		[]any{
+			[]any{
+				"xfn_fsv2",
+				0,
+				0,
+				true,
+				[]any{[]any{0, "xfn_fsv2"}, []any{4, 0, 7}, []any{21}},
+				nil,
+				[]any{alSym("ev"), 1, alSym("sec")},
+			},
+		},
+	}
+	a64V2 := xavFsA64V2Dump([]any{[]any{alSym("movz"), 0, 7, 0}, []any{alSym("ret")}})
+	a64V1 := []any{
+		alSym("xa-air-a64-mir-dump"),
+		"a64-alien-s",
+		nil,
+		nil,
+		[]any{
+			[]any{
+				"leaf_v1",
+				0,
+				32,
+				true,
+				[]any{[]any{alSym("lbl"), "leaf_v1"}, []any{alSym("movz"), 0, 7, 0}, []any{alSym("ret")}},
+			},
+		},
+	}
+	airOk := []any{
+		alSym("air-module"),
+		alSym("m"),
+		[]any{
+			alSym("func"),
+			alSym("f"),
+			nil,
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("block"), alSym("entry"), nil, []any{alSym("ret"), nil}},
+		},
+	}
+	rtLeg := xavA64CspLegacyTbls(rtB)
+	if (!(e0 == nil)) {
+		return e0
+	} else if alTruthy(alHead(badT)) {
+		return "fs-irv invalid --target riscv64-none unexpectedly parsed"
+	} else {
+		return alOr(
+			xavFsRunRows(
+				[]any{
+					[]any{"bind-fs-x64-v1", x64V1, true, nil},
+					[]any{"bind-fs-x64-v2", x64V2, true, nil},
+					[]any{"bind-fs-x64-rej-a64v2", a64V2, nil, "does not match"},
+					[]any{"bind-fs-x64-rej-a64v1", a64V1, nil, "does not match"},
+					[]any{"bind-fs-x64-rej-air", airOk, nil, "requires a MIR dump"},
+				},
+				rtB,
+				"x86-64",
+				true,
+			),
+			func() any {
+				return alOr(
+					xavFsRunRows(
+						[]any{
+							[]any{"bind-fs-a64-v2", a64V2, true, nil},
+							[]any{"bind-fs-a64-v1-noleg", a64V1, nil, "requires --legacy-dump"},
+							[]any{"bind-fs-a64-rej-x64v1", x64V1, nil, "does not match"},
+							[]any{"bind-fs-a64-rej-x64v2", x64V2, nil, "does not match"},
+							[]any{"bind-fs-a64-rej-air", airOk, nil, "requires a MIR dump"},
+						},
+						rtB,
+						"aarch64",
+						true,
+					),
+					func() any {
+						return alOr(
+							xavFsRunRows([]any{[]any{"bind-fs-a64-v1-leg", a64V1, true, nil}}, rtLeg, "aarch64", true),
+							func() any {
+								return alOr(
+									xavFsRunRows(
+										[]any{
+											[]any{"bind-hosted-x64-v2", x64V2, true, nil},
+											[]any{"bind-hosted-x64-air", airOk, true, nil},
+											[]any{"bind-hosted-x64-rej-a64", a64V2, nil, "does not match"},
+										},
+										rtA,
+										"x86-64",
+										nil,
+									),
+									func() any {
+										return alOr(
+											xavFsRunRows(
+												[]any{
+													[]any{"bind-hosted-a64-v2", a64V2, true, nil},
+													[]any{"bind-hosted-a64-rej-x64", x64V2, nil, "does not match"},
+												},
+												rtA,
+												"aarch64",
+												nil,
+											),
+											func() any {
+												return xavFsRunRows(
+													[]any{
+														[]any{"bind-auto-x64-v1", x64V1, true, nil},
+														[]any{"bind-auto-x64-v2", x64V2, true, nil},
+														[]any{"bind-auto-a64-v2", a64V2, true, nil},
+														[]any{"bind-auto-air", airOk, true, nil},
+													},
+													rtA,
+													nil,
+													nil,
+												)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+	}
+}
+
+// Test CLI flag guards: --target/--arch disagreement or freestanding override (L1), --allow-priv-isa / *-none --target
+// requiring --strict-unpriv (L2/L-b), and duplicate --target / --arch rejection (L-c).
+// local
+func xavFsTestCliGuards() *string {
+	c1 := xavParseArgsLoop(
+		[]any{"--target", "x86-64-none", "--arch", "aarch64", "--strict-unpriv"},
+		xavDefaultCfg(),
+	)
+	c2 := xavParseArgsLoop(
+		[]any{"--arch", "aarch64", "--target", "x86-64-none", "--strict-unpriv"},
+		xavDefaultCfg(),
+	)
+	c3 := xavParseArgsLoop(
+		[]any{"--target", "x86-64-none", "--arch", "x86-64", "--strict-unpriv"},
+		xavDefaultCfg(),
+	)
+	c4 := xavParseArgsLoop(
+		[]any{"--arch", "x86-64", "--target", "x86-64-none", "--strict-unpriv"},
+		xavDefaultCfg(),
+	)
+	c5 := xavParseArgsLoop([]any{"--target", "x86_64-linux", "--arch", "aarch64"}, xavDefaultCfg())
+	c6 := xavParseArgsLoop([]any{"--target", "x86_64-linux", "--arch", "x86-64"}, xavDefaultCfg())
+	c7 := xavParseArgsLoop([]any{"--allow-priv-isa"}, xavDefaultCfg())
+	c8 := xavParseArgsLoop([]any{"--target", "aarch64-none", "--allow-priv-isa"}, xavDefaultCfg())
+	c9 := xavParseArgsLoop(
+		[]any{"--target", "aarch64-none", "--strict-unpriv", "--allow-priv-isa"},
+		xavDefaultCfg(),
+	)
+	c10 := xavParseArgsLoop([]any{"--target", "x86-64-none"}, xavDefaultCfg())
+	c11 := xavParseArgsLoop([]any{"--target", "aarch64-none"}, xavDefaultCfg())
+	c12 := xavParseArgsLoop(
+		[]any{"--target", "x86-64-none", "--target", "aarch64-none", "--strict-unpriv"},
+		xavDefaultCfg(),
+	)
+	c13 := xavParseArgsLoop([]any{"--arch", "x86-64", "--arch", "aarch64"}, xavDefaultCfg())
+	c14 := xavParseArgsLoop(
+		[]any{"--target", "x86-64-linux", "--strict-unpriv", "--allow-priv-isa"},
+		xavDefaultCfg(),
+	)
+	c15 := xavParseArgsLoop(
+		[]any{"--target", "aarch64-linux", "--strict-unpriv", "--allow-priv-isa"},
+		xavDefaultCfg(),
+	)
+	c16 := xavParseArgsLoop([]any{"--strict-unpriv", "--allow-priv-isa"}, xavDefaultCfg())
+	if alTruthy(alHead(c1)) {
+		return "fs-irv L1 failed: --target x86-64-none --arch aarch64 unexpectedly parsed"
+	} else if alTruthy(alHead(c2)) {
+		return "fs-irv L1 failed: --arch aarch64 --target x86-64-none unexpectedly parsed"
+	} else if alTruthy(alHead(c3)) {
+		return "fs-irv L1 failed: --target x86-64-none --arch x86-64 unexpectedly parsed"
+	} else if alTruthy(alHead(c4)) {
+		return "fs-irv L1 failed: --arch x86-64 --target x86-64-none unexpectedly parsed"
+	} else if alTruthy(alHead(c5)) {
+		return "fs-irv L1 failed: --target x86_64-linux --arch aarch64 unexpectedly parsed"
+	} else if ((alHead(c6) == nil) ||
+		(!(alEqual(alGet(alTail(c6), "arch"), "x86-64"))) ||
+		alTruthy(alGet(alTail(c6), "fs-target"))) {
+		return "fs-irv L1 failed: agreeing hosted --target/--arch rejected"
+	} else if alTruthy(alHead(c7)) {
+		return "fs-irv L2 failed: bare --allow-priv-isa unexpectedly parsed"
+	} else if alTruthy(alHead(c8)) {
+		return "fs-irv L2 failed: --allow-priv-isa without --strict-unpriv unexpectedly parsed"
+	} else if (alHead(c9) == nil) {
+		return "fs-irv L2 failed: --strict-unpriv --allow-priv-isa rejected"
+	} else if alTruthy(alHead(c10)) {
+		return "fs-irv L-b failed: --target x86-64-none without --strict-unpriv unexpectedly parsed"
+	} else if alTruthy(alHead(c11)) {
+		return "fs-irv L-b failed: --target aarch64-none without --strict-unpriv unexpectedly parsed"
+	} else if alTruthy(alHead(c12)) {
+		return "fs-irv L-c failed: duplicate --target unexpectedly parsed"
+	} else if alTruthy(alHead(c13)) {
+		return "fs-irv L-c failed: duplicate --arch unexpectedly parsed"
+	} else if alTruthy(alHead(c14)) {
+		return "fs-irv L4 failed: hosted --target x86-64-linux --strict-unpriv --allow-priv-isa unexpectedly parsed"
+	} else if alTruthy(alHead(c15)) {
+		return "fs-irv L4 failed: hosted --target aarch64-linux --strict-unpriv --allow-priv-isa unexpectedly parsed"
+	} else if alTruthy(alHead(c16)) {
+		return "fs-irv L4 failed: --strict-unpriv --allow-priv-isa without *-none --target unexpectedly parsed"
+	} else {
+		return nil
+	}
+}
+
+// Run all Wave-2a freestanding target, dump-root ISA binding, and `--strict-unpriv --allow-priv-isa` regression tests.
+func xavRunFsIrvTests(rtA []any, rtB []any) *string {
+	rtBp := xavRtWithAllowPrivIsa(rtB)
+	return alOr(
+		xavFsTestX64PrivIsa(rtB, rtBp),
+		func() any {
+			return alOr(
+				xavFsTestA64PrivIsa(rtB, rtBp),
+				func() any {
+					return alOr(xavFsTestTargetAndRootBinding(rtA, rtB), func() any { return xavFsTestCliGuards() })
+				},
+			)
+		},
+	)
+}
+
 // Run the complete AArch64 MIR verifier self-test suite (positives + negatives + CT SIMD taint + real compiled dumps).
 // Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 // !caps: (!fs !exec !try)
@@ -6236,24 +7389,29 @@ func xavRunA64Selftest(comp string, td string, rtA []any, verbose any) []any {
 		if (okn == nil) {
 			return []any{nil, nn, np, nil, errn}
 		} else {
-			rc := xavA64CspRunReal(comp, td, rtA)
-			if stringp(rc) {
-				return []any{nil, nn, np, nil, rc}
+			fse := xavRunFsIrvTests(rtA, rtB)
+			if (!(fse == nil)) {
+				return []any{nil, nn, np, nil, fse}
 			} else {
-				okct, nct, errct := xavA64RunCtSimdLoop(xavA64CtSimdCases(), rtA, 0)
-				if (okct == nil) {
-					return []any{nil, nn, np, nil, errct}
+				rc := xavA64CspRunReal(comp, td, rtA)
+				if stringp(rc) {
+					return []any{nil, nn, np, nil, rc}
 				} else {
-					okr, rf, ri, logs, errr := xavA64RunRealDumps(comp, td, rtA, rtB, verbose)
-					if (okr == nil) {
-						return []any{nil, nn, np, logs, errr}
+					okct, nct, errct := xavA64RunCtSimdLoop(xavA64CtSimdCases(), rtA, 0)
+					if (okct == nil) {
+						return []any{nil, nn, np, nil, errct}
 					} else {
-						return []any{
-							true,
-							alWrap((alWrap((nn + nct)) + rc)),
-							np,
-							logs,
-							alCat("a64_fns=", alStr(rf), " a64_insts=", alStr(ri)),
+						okr, rf, ri, logs, errr := xavA64RunRealDumps(comp, td, rtA, rtB, verbose)
+						if (okr == nil) {
+							return []any{nil, nn, np, logs, errr}
+						} else {
+							return []any{
+								true,
+								alWrap((alWrap((nn + nct)) + rc)),
+								np,
+								logs,
+								alCat("a64_fns=", alStr(rf), " a64_insts=", alStr(ri)),
+							}
 						}
 					}
 				}

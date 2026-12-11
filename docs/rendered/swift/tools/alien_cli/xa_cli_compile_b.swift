@@ -864,82 +864,86 @@ private func xacRunStaticWarnings(_ opts: XacOpts, _ fileP: String, _ t0: Int64)
 /// Top-level compile mode dispatcher with optional precomputed sys-stat tuple for --file.
 // !caps: (!io !fs !net !exec !try)
 private func xacDoCompileSt(_ opts: XacOpts, _ selfDir: String, _ t0: Int64, _ cachedFileSt: Any) -> Int64 {
-    let fileP = opts["file"]
-    let manP = opts["manifest"]
-    let fileSt = (fileP == nil ? nil : (cachedFileSt != nil || xacTryStat(fileP) != nil))
-    if (opts["sandbox"] != nil || opts["safe-jit"] != nil) {
-        return xacErrOpts(opts, "cli", "--sandbox and --safe-jit require --jit-aln <path>", 1, t0)
-    } else if xacDebugInfoErr(opts) != nil {
-        return xacErrOpts(opts, "cli", xacDebugInfoErr(opts), 1, t0)
-    } else if (opts["gc-max-heap"] != nil && xacWasmTargetP(opts) != nil) {
-        return xacErrOpts(
-            opts,
-            "cli",
-            "--gc-max-heap is not supported on wasm32 targets (use --wasm-max-pages <N>)",
-            1,
-            t0
-        )
-    } else if (opts["gc-max-heap"] != nil && (xacObjModeP(opts) != nil || !(xacElfExeTargetP(opts) != nil))) {
-        return xacErrOpts(
-            opts,
-            "cli",
-            "--gc-max-heap applies to native ELF executables (set ALIEN_MAX_HEAP=<bytes> at runtime for libraries)",
-            1,
-            t0
-        )
-    } else if (fileP == nil && manP == nil) {
-        return xacErrOpts(
-            opts,
-            "cli",
-            "provide --file <path>, --aln-manifest <path>, --jit-aln <path>, --compile-daemon, or --assemble <dir>",
-            1,
-            t0
-        )
-    } else if (fileP != nil && !(xacStatRegularP(fileSt) != nil)) {
-        return xacErrOpts(opts, "cli", "input file not found: " + fileP, 1, t0)
-    } else if (manP != nil && !(xacRegularFileP(manP) != nil)) {
-        return xacErrOpts(opts, "cli", "manifest file not found: " + manP, 1, t0)
-    } else if (fileP != nil && xacRunShadowedP(fileP, opts["run"])) {
-        return xacErrOpts(
-            opts,
-            "run",
-            "--run " + opts["run"] + " would run xa-cli-main instead: the program exports xa-cli-main, which owns argv" + " and ignores --call (pass --run xa-cli-main to run the script entry, or use --jit-aln to call " + opts["run"] + ")",
-            1,
-            t0
-        )
+    if xacFreestandingTargetP(opts) != nil {
+        return xacDispatchFreestanding(opts, selfDir, t0)
     } else {
-        let dupErr = (manP == nil ? nil : xacManifestDupErr(manP, opts["xao-cache"] == nil))
-        if stringp(dupErr) {
-            return xacErrOpts(opts, "compile", dupErr, 1, t0)
+        let fileP = opts["file"]
+        let manP = opts["manifest"]
+        let fileSt = (fileP == nil ? nil : (cachedFileSt != nil || xacTryStat(fileP) != nil))
+        if (opts["sandbox"] != nil || opts["safe-jit"] != nil) {
+            return xacErrOpts(opts, "cli", "--sandbox and --safe-jit require --jit-aln <path>", 1, t0)
+        } else if xacDebugInfoErr(opts) != nil {
+            return xacErrOpts(opts, "cli", xacDebugInfoErr(opts), 1, t0)
+        } else if (opts["gc-max-heap"] != nil && xacWasmTargetP(opts) != nil) {
+            return xacErrOpts(
+                opts,
+                "cli",
+                "--gc-max-heap is not supported on wasm32 targets (use --wasm-max-pages <N>)",
+                1,
+                t0
+            )
+        } else if (opts["gc-max-heap"] != nil && (xacObjModeP(opts) != nil || !(xacElfExeTargetP(opts) != nil))) {
+            return xacErrOpts(
+                opts,
+                "cli",
+                "--gc-max-heap applies to native ELF executables (set ALIEN_MAX_HEAP=<bytes> at runtime for libraries)",
+                1,
+                t0
+            )
+        } else if (fileP == nil && manP == nil) {
+            return xacErrOpts(
+                opts,
+                "cli",
+                "provide --file <path>, --aln-manifest <path>, --jit-aln <path>, --compile-daemon, or --assemble <dir>",
+                1,
+                t0
+            )
+        } else if (fileP != nil && !(xacStatRegularP(fileSt) != nil)) {
+            return xacErrOpts(opts, "cli", "input file not found: " + fileP, 1, t0)
+        } else if (manP != nil && !(xacRegularFileP(manP) != nil)) {
+            return xacErrOpts(opts, "cli", "manifest file not found: " + manP, 1, t0)
+        } else if (fileP != nil && xacRunShadowedP(fileP, opts["run"])) {
+            return xacErrOpts(
+                opts,
+                "run",
+                "--run " + opts["run"] + " would run xa-cli-main instead: the program exports xa-cli-main, which owns argv" + " and ignores --call (pass --run xa-cli-main to run the script entry, or use --jit-aln to call " + opts["run"] + ")",
+                1,
+                t0
+            )
         } else {
-            let libErr = xacValidateLibDir(opts)
-            if libErr != nil {
-                return xacErrOpts(opts, "cli", libErr, 1, t0)
+            let dupErr = (manP == nil ? nil : xacManifestDupErr(manP, opts["xao-cache"] == nil))
+            if stringp(dupErr) {
+                return xacErrOpts(opts, "compile", dupErr, 1, t0)
             } else {
-                return xacLetOkWith(
-                    e(xacErrOpts(opts, "compile", e, 1, t0)),
-                    (compPair(xacResolveCompilerSt(opts, selfDir)))(),
-                    ({
-                        let compiler = compPair.0
-                        let compSt = compPair.1
-                        let binary = opts["bin"]
-                        let objErr = xacValidateObjOutputs(opts, compPair.0)
-                        if objErr != nil {
-                            return xacErrOpts(opts, "compile", objErr, 1, t0)
-                        } else if xacBuildOutputAliasWithStP(opts, binary, compiler, compSt, fileSt) {
-                            return xacErrOpts(opts, "compile", "output aliases a compiler input", 1, t0)
-                        } else if fileP != nil {
-                            let wr = xacRunStaticWarnings(opts, fileP, t0)
-                            if wr.0 != nil {
-                                return xacDoCompileFileEx(wr.1, fileP, compiler, selfDir, t0, true)
+                let libErr = xacValidateLibDir(opts)
+                if libErr != nil {
+                    return xacErrOpts(opts, "cli", libErr, 1, t0)
+                } else {
+                    return xacLetOkWith(
+                        e(xacErrOpts(opts, "compile", e, 1, t0)),
+                        (compPair(xacResolveCompilerSt(opts, selfDir)))(),
+                        ({
+                            let compiler = compPair.0
+                            let compSt = compPair.1
+                            let binary = opts["bin"]
+                            let objErr = xacValidateObjOutputs(opts, compPair.0)
+                            if objErr != nil {
+                                return xacErrOpts(opts, "compile", objErr, 1, t0)
+                            } else if xacBuildOutputAliasWithStP(opts, binary, compiler, compSt, fileSt) {
+                                return xacErrOpts(opts, "compile", "output aliases a compiler input", 1, t0)
+                            } else if fileP != nil {
+                                let wr = xacRunStaticWarnings(opts, fileP, t0)
+                                if wr.0 != nil {
+                                    return xacDoCompileFileEx(wr.1, fileP, compiler, selfDir, t0, true)
+                                } else {
+                                    return wr.1
+                                }
                             } else {
-                                return wr.1
+                                return xacDoCompileWith(opts, compiler, selfDir, t0)
                             }
-                        } else {
-                            return xacDoCompileWith(opts, compiler, selfDir, t0)
-                        }
-                    }())
-                )
+                        }())
+                    )
+                }
             }
         }
     }

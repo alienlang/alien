@@ -3664,10 +3664,12 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   }
 }
 
-/// Stage and execute the selected build (object/link, ACR, XAO, AArch64, fast daemon, or cold x86-64) and optionally run it.
+/// Stage and execute the selected build (freestanding, object/link, ACR, XAO, AArch64, fast daemon, or cold x86-64) and optionally run it.
 // effects: (!io !fs !net !exec !try)
 [[nodiscard]] int64_t xac_do_compile_with(XacOpts opts, std::string compiler, std::string self_dir, int64_t t0) {
-  if (al_truthy(xac_obj_mode_p(opts))) {
+  if (al_truthy(xac_freestanding_target_p(opts))) {
+    return xac_dispatch_freestanding(opts, self_dir, t0);
+  } else if (al_truthy(xac_obj_mode_p(opts))) {
     return xac_do_compile_obj(opts, compiler, t0);
   } else {
     const auto destination = al_get(opts, "bin");
@@ -3883,11 +3885,13 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   );
 }
 
-/// Handle --lean mode: bundle imports, expand macros, optionally run alien-opt, and extract to Lean 4.
+/// Handle --lean mode: bypass hosted bundling under --alien-s, or bundle imports, expand macros, opt, and extract to Lean 4.
 // effects: (!io !fs !exec !try)
 [[nodiscard]] int64_t xac_do_lean(XacOpts opts, std::string self_dir, int64_t t0) {
   const auto file_p = al_get(opts, "file");
-  if (al_truthy(al_get(opts, "no-typecheck"))) {
+  if (al_truthy(al_get(opts, "alien-s"))) {
+    return xac_do_lean_alien_s(opts, self_dir, t0);
+  } else if (al_truthy(al_get(opts, "no-typecheck"))) {
     return xac_err_opts(
       opts,
       "lean",

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 206 fns, 0 structs | 21 effectful]
+// [Alien pure view (go) | 207 fns, 0 structs | 22 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4022,9 +4022,21 @@ func xaObjMainNurseryBytesTd(raw any, td any) any {
 }
 
 // 0-arg CLI entrypoint invoked via `alien-compiler --call xa-compile-air-obj-cli -- ...`.
+// Routes freestanding `*-none` targets directly to `xa-fs-compile-cli` before hosted `--out-obj` checks.
 // !caps: (!io !fs !exec !try !jit)
 func xaCompileAirObjCli() any {
 	av := xaObjCliAfterDd(sysArgv())
+	if alTruthy(xaFsArgvFreestandingP(av)) {
+		return xaFsCompileCli(av)
+	} else {
+		return xaCompileAirObjCliHosted(av)
+	}
+}
+
+// Hosted `xa-compile-air-obj-cli` driver body for non-freestanding targets.
+// local
+// !caps: (!io !fs !exec !try !jit)
+func xaCompileAirObjCliHosted(av any) any {
 	defaults := alPut(alPut(alPut(alPut(map[any]any{}, "target", "x86-64-linux"), "caps", "all"), "shake", true), "lib-prefix", "")
 	opts := xaObjCliParse(av, defaults)
 	outObj := alGet(opts, "out-obj")

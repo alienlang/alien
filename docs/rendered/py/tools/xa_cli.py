@@ -233,6 +233,7 @@ def xac_compiler_modules() -> XacStrlist:
         "xa_comp_mod_m4b.aln",
         "xa_comp_mod_m4b_b.aln",
         "xa_comp_mod_obj.aln",
+        "xa_comp_mod_freestanding.aln",
         "xa_comp_modscope.aln",
         "xa_comp_word.aln",
         "xa_comp_aead_x64.aln",
@@ -307,6 +308,10 @@ def xac_flag_for_key(opts: XacOpts, k: str) -> str:
         return "--link-lib"
     elif al_equal(k, "link-dirs-rev"):
         return "--link-dir"
+    elif al_equal(k, "quoted-defs-rev"):
+        return "--quoted-def"
+    elif al_equal(k, "sources-rev"):
+        return "--source"
     elif al_equal(k, "a64-lse"):
         if al_equal(opts.get("a64-lse"), "off"):
             return "--no-a64-lse"
@@ -455,6 +460,8 @@ def xac_check_only_conflict_err(opts: XacOpts) -> Any:
 def xac_dispatch_st(opts: XacOpts, self_dir: str, t0: int, file_st: Any) -> int:
     if al_truthy(opts.get("help")):
         return xac_print_help()
+    elif (al_truthy(xac_freestanding_target_p(opts)) and (not al_truthy(opts.get("lean")))):
+        return xac_dispatch_freestanding(opts, self_dir, t0)
     elif (al_truthy(opts.get("native")) and
         (opts.get("verify") is None) and
         (opts.get("verify-native") is None)):
@@ -490,7 +497,9 @@ def xac_dispatch(opts: XacOpts, self_dir: str, t0: int) -> int:
 # local
 # !caps: (!io !fs !net !exec !try)
 def xac_dispatch_build_st(opts: XacOpts, self_dir: str, t0: int, file_st: Any) -> int:
-    if al_truthy(opts.get("reader-self-test")):
+    if (al_truthy(xac_freestanding_target_p(opts)) and (not al_truthy(opts.get("lean")))):
+        return xac_dispatch_freestanding(opts, self_dir, t0)
+    elif al_truthy(opts.get("reader-self-test")):
         return xac_reader_self_test()
     elif (al_truthy(opts.get("native")) and
         (opts.get("verify") is None) and
@@ -1354,6 +1363,7 @@ def xac_apply_lse_env(opts: XacOpts) -> XacOpts:
         (not al_truthy(opts.get("check-only"))) and
         (not al_truthy(opts.get("assemble"))) and
         (not al_truthy(opts.get("help"))) and
+        (not al_truthy(xac_freestanding_target_p(opts))) and
         al_truthy(xac_any_a64_target_p(opts))):
         lse_env = xac_getenv("ALIEN_A64_LSE")
         if al_equal(lse_env, "1"):
@@ -1433,7 +1443,7 @@ def xa_cli_main() -> int:
                                                     ))
                                         )(xac_apply_lse_env(opts0))
                                     )
-                            )((None if al_truthy(opts0.get("help")) else (cons("cli", "--strict-types cannot be combined with --no-typecheck") if (al_truthy(opts0.get("strict-types")) and al_truthy(opts0.get("no-typecheck"))) else (cons("cli", source_output_err) if al_truthy(source_output_err) else (ir_err if al_truthy(ir_err) else (cons("cli", xac_check_only_conflict_err(opts0)) if (not (xac_check_only_conflict_err(opts0) is None)) else (cons("cli", "--native is only valid with --verify (use --verify --native or --verify-native)") if (al_truthy(opts0.get("native")) and
+                            )((None if al_truthy(opts0.get("help")) else (xac_lean_alien_s_pre_err(opts0) if (al_truthy(opts0.get("lean")) and al_truthy(opts0.get("alien-s"))) else (cons("lean", ("--lean on freestanding target " + opts0.get("target") + " requires --alien-s")) if (al_truthy(xac_freestanding_target_p(opts0)) and al_truthy(opts0.get("lean"))) else (xac_fs_pre_err(opts0) if al_truthy(xac_freestanding_target_p(opts0)) else (xac_hosted_fs_flag_err(opts0) if (not (xac_hosted_fs_flag_err(opts0) is None)) else (cons("cli", "--strict-types cannot be combined with --no-typecheck") if (al_truthy(opts0.get("strict-types")) and al_truthy(opts0.get("no-typecheck"))) else (cons("cli", source_output_err) if al_truthy(source_output_err) else (ir_err if al_truthy(ir_err) else (cons("cli", xac_check_only_conflict_err(opts0)) if (not (xac_check_only_conflict_err(opts0) is None)) else (cons("cli", "--native is only valid with --verify (use --verify --native or --verify-native)") if (al_truthy(opts0.get("native")) and
                                     (opts0.get("verify") is None) and
                                     (opts0.get("verify-native") is None)) else ((
                                     lambda ce:
@@ -1449,7 +1459,7 @@ def xa_cli_main() -> int:
                                             if (ce is None)
                                             else cons(("emit-air-l" if al_truthy(opts0.get("emit-air-l")) else "emit-air"), ce)
                                         )
-                                )(xac_emit_air_conflict_err(opts0)) if (al_truthy(opts0.get("emit-air")) or al_truthy(opts0.get("emit-air-l"))) else (xac_mt_conflict_err(opts0) if (not (xac_mt_conflict_err(opts0) is None)) else None))))))))))))))))))
+                                )(xac_emit_air_conflict_err(opts0)) if (al_truthy(opts0.get("emit-air")) or al_truthy(opts0.get("emit-air-l"))) else (xac_mt_conflict_err(opts0) if (not (xac_mt_conflict_err(opts0) is None)) else None))))))))))))))))))))))
                     )(xac_verify_ir_conflict_err(opts0))
             )(xac_source_output_conflict_err(opts0))
         )

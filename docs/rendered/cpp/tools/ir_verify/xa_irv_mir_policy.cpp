@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 128 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 130 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -570,9 +570,29 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   return al_append(xav_make_rt_tables(), al_list(AlMap{}, nullptr, true));
 }
 
-/// Return true when `rt-tbls` carries the linked-image byte-grounded CPU feature evidence flag (slot 7).
+/// Return true when `rt-tbls` carries the linked-image byte-grounded CPU feature evidence flag (slot 7 strictly `t`).
 [[nodiscard]] bool xav_rt_image_fpx_p(AlVal rt_tbls) {
-  return (!(al_is_null(xav_rt_tbl(rt_tbls, int64_t{7}, nullptr))));
+  return al_eq(xav_rt_tbl(rt_tbls, int64_t{7}, nullptr), true);
+}
+
+/// Return true when `rt-tbls` carries the `--allow-priv-isa` marker symbol for narrow Typed Alien-S `l.isa` MIR ops.
+[[nodiscard]] bool xav_rt_allow_priv_isa_p(AlVal rt_tbls) {
+  if (al_is_pair(rt_tbls)) {
+    return al_truthy(xav_list_fold(
+      [=](bool acc, auto x) -> bool {
+        return (acc || al_eq(x, al_sym("allow-priv-isa")));
+      },
+      nullptr,
+      rt_tbls
+    ));
+  } else {
+    return false;
+  }
+}
+
+/// Return `rt-tbls` marked to permit the narrow Typed Alien-S `l.isa` MIR matrix under `--strict-unpriv`.
+[[nodiscard]] std::vector<AlVal> xav_rt_with_allow_priv_isa(std::vector<AlVal> rt_tbls) {
+  return al_append(rt_tbls, al_list(al_sym("allow-priv-isa")));
 }
 
 /// Build the `xjtbl_* -> exact .data slot span` map from a function's 6th-element jump-table slot manifests.
