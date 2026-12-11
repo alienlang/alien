@@ -60,7 +60,7 @@
 ;; True when `dir` is owned by the current user and not group/world-writable (defends against shared `/tmp` tampering).
 (def- owner-safe-dir-p ((dir str)) -> bool (!fs-ro !exec)
   (let* ((ru (sh/exec-cmd (list "id" "-u") ""))
-         (st (sh/exec-cmd (list "stat" "-c" "%u %a" dir) "")))
+         (st (sh/exec-cmd (list "stat" "-c" "%u %a" "--" dir) "")))
     (if (or (not (fx= (at ru 0) 0)) (not (fx= (at st 0) 0)))
       nil
       (let* ((me (s/trim (at ru 1)))
@@ -144,10 +144,11 @@
       ((verified-tree-p final-dir)
        (progn (print (cat "[OK] xiph/rnnoise v0.1.1 verified at " final-dir)) 0))
       (t
-       (let* ((mk (sh/exec-cmd (list "mkdir" "-p" "-m" "0700" dest) ""))
-              (st-r (if (fx= (at mk 0) 0)
+       (let* ((mk (sh/exec-cmd (list "mkdir" "-p" "-m" "0700" "--" dest) ""))
+              (dest-ok (and (fx= (at mk 0) 0) (not (symlink-p dest)) (owner-safe-dir-p dest)))
+              (st-r (if dest-ok
                       (sh/exec-cmd (list "mktemp" "-d" (sh/path-join dest ".rnnoise_stage.XXXXXX")) "")
-                      (list 1 "" "mkdir failed"))))
+                      (list 1 "" "mkdir failed or destination directory is not owner-safe"))))
          (if (not (fx= (at st-r 0) 0))
            (progn (print-err (cat "[FAIL] create staging dir in " dest ": " (at st-r 2))) 1)
            (let* ((stage (s/trim (at st-r 1)))
