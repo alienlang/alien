@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 95 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 97 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -967,46 +967,51 @@ def xa_be_x64_tramp_marshal_args_sysv(params, idx, gi, fi, so, outer_off, c_sym,
         else:
             raise RuntimeError(("xa-be-x64-emit-export-c-tramp: unsupported FFI param type: " + fty))
 
-# Emit Win64 FFI v2 argument marshaling (0..16 params: slots 0..3 from [r10+192/224+slot*8], 4..15 from [r10+368+(slot-4)*8]).
-def xa_be_x64_tramp_marshal_args_win64(params, idx, outer_off, acc):
+# Compute Win64 trampoline saved-arg / stack-arg offset from outer_c_rsp for positional slot `slot`.
+# local
+def xa_be_x64_win64_slot_off(slot, is_fp):
+    if (slot < 4):
+        return al_wrap(((224 if al_truthy(is_fp) else 192) + al_wrap((slot * 8))))
+    else:
+        return al_wrap((368 + al_wrap((al_wrap((slot - 4)) * 8))))
+
+# Emit Win64 FFI v2 argument marshaling tracking positional `slot` separately from GC slot `idx` (`c-bytes` uses 2 slots).
+# local
+def xa_be_x64_tramp_marshal_args_win64_at(params, idx, slot, outer_off, acc):
     if (params is None):
         return acc
     else:
         fty = xa_be_x64_param_fty(head(params))
         gc_off = al_wrap((-16 - al_wrap((idx * 8))))
         is_fp = (al_equal(fty, "f64") or al_equal(fty, "f32"))
-        src_off = (
-            al_wrap(((224 if al_truthy(is_fp) else 192) + al_wrap((idx * 8))))
-            if (idx < 4)
-            else al_wrap((368 + al_wrap((al_wrap((idx - 4)) * 8))))
-        )
+        src_off = xa_be_x64_win64_slot_off(slot, is_fp)
         a0 = cons([2, 10, 5, outer_off], acc)
         if (al_equal(fty, "i64") or al_equal(fty, "int")):
             __th_1 = a0
             __th_2 = cons([2, 7, 10, src_off], __th_1)
             __th_3 = cons([9, "rt_ffi_i64_to_val"], __th_2)
             __th_4 = cons([3, 5, gc_off, 0], __th_3)
-            return xa_be_x64_tramp_marshal_args_win64(tail(params), al_wrap((idx + 1)), outer_off, __th_4)
+            return xa_be_x64_tramp_marshal_args_win64_at(tail(params), al_wrap((idx + 1)), al_wrap((slot + 1)), outer_off, __th_4)
         elif (al_equal(fty, "u64") or al_equal(fty, "c-ptr")):
             __th_1 = a0
             __th_2 = cons([2, 7, 10, src_off], __th_1)
             __th_3 = cons([9, "rt_ffi_u64_to_val"], __th_2)
             __th_4 = cons([3, 5, gc_off, 0], __th_3)
-            return xa_be_x64_tramp_marshal_args_win64(tail(params), al_wrap((idx + 1)), outer_off, __th_4)
+            return xa_be_x64_tramp_marshal_args_win64_at(tail(params), al_wrap((idx + 1)), al_wrap((slot + 1)), outer_off, __th_4)
         elif al_equal(fty, "i32"):
             __th_1 = a0
             __th_2 = cons([2, 0, 10, src_off], __th_1)
             __th_3 = cons([145, 32, 0, 0], __th_2)
             __th_4 = cons([34, 0, 3], __th_3)
             __th_5 = cons([3, 5, gc_off, 0], __th_4)
-            return xa_be_x64_tramp_marshal_args_win64(tail(params), al_wrap((idx + 1)), outer_off, __th_5)
+            return xa_be_x64_tramp_marshal_args_win64_at(tail(params), al_wrap((idx + 1)), al_wrap((slot + 1)), outer_off, __th_5)
         elif al_equal(fty, "u32"):
             __th_1 = a0
             __th_2 = cons([2, 0, 10, src_off], __th_1)
             __th_3 = cons([56, 0, 0], __th_2)
             __th_4 = cons([34, 0, 3], __th_3)
             __th_5 = cons([3, 5, gc_off, 0], __th_4)
-            return xa_be_x64_tramp_marshal_args_win64(tail(params), al_wrap((idx + 1)), outer_off, __th_5)
+            return xa_be_x64_tramp_marshal_args_win64_at(tail(params), al_wrap((idx + 1)), al_wrap((slot + 1)), outer_off, __th_5)
         elif al_equal(fty, "bool"):
             __th_1 = a0
             __th_2 = cons([38, 0, 10, src_off], __th_1)
@@ -1016,28 +1021,40 @@ def xa_be_x64_tramp_marshal_args_win64(params, idx, outer_off, acc):
             __th_6 = cons([16, 10, "rt_val_t"], __th_5)
             __th_7 = cons([76, "ne", 11, 10], __th_6)
             __th_8 = cons([3, 5, gc_off, 11], __th_7)
-            return xa_be_x64_tramp_marshal_args_win64(tail(params), al_wrap((idx + 1)), outer_off, __th_8)
+            return xa_be_x64_tramp_marshal_args_win64_at(tail(params), al_wrap((idx + 1)), al_wrap((slot + 1)), outer_off, __th_8)
         elif al_equal(fty, "f64"):
             __th_1 = a0
             __th_2 = cons([95, 0, 10, src_off], __th_1)
             __th_3 = cons([9, "rt_ffi_box_f64"], __th_2)
             __th_4 = cons([3, 5, gc_off, 0], __th_3)
-            return xa_be_x64_tramp_marshal_args_win64(tail(params), al_wrap((idx + 1)), outer_off, __th_4)
+            return xa_be_x64_tramp_marshal_args_win64_at(tail(params), al_wrap((idx + 1)), al_wrap((slot + 1)), outer_off, __th_4)
         elif al_equal(fty, "f32"):
             __th_1 = a0
             __th_2 = cons([114, 0, 10, src_off], __th_1)
             __th_3 = cons([116, 0, 0], __th_2)
             __th_4 = cons([9, "rt_ffi_box_f64"], __th_3)
             __th_5 = cons([3, 5, gc_off, 0], __th_4)
-            return xa_be_x64_tramp_marshal_args_win64(tail(params), al_wrap((idx + 1)), outer_off, __th_5)
+            return xa_be_x64_tramp_marshal_args_win64_at(tail(params), al_wrap((idx + 1)), al_wrap((slot + 1)), outer_off, __th_5)
         elif al_equal(fty, "c-str"):
             __th_1 = a0
             __th_2 = cons([2, 7, 10, src_off], __th_1)
             __th_3 = cons([9, "rt_ffi_cstr_to_val"], __th_2)
             __th_4 = cons([3, 5, gc_off, 0], __th_3)
-            return xa_be_x64_tramp_marshal_args_win64(tail(params), al_wrap((idx + 1)), outer_off, __th_4)
+            return xa_be_x64_tramp_marshal_args_win64_at(tail(params), al_wrap((idx + 1)), al_wrap((slot + 1)), outer_off, __th_4)
+        elif al_equal(fty, "c-bytes"):
+            len_off = xa_be_x64_win64_slot_off(al_wrap((slot + 1)), None)
+            __th_1 = a0
+            __th_2 = cons([2, 7, 10, src_off], __th_1)
+            __th_3 = cons([2, 6, 10, len_off], __th_2)
+            __th_4 = cons([9, "rt_ffi_cbytes_to_val"], __th_3)
+            __th_5 = cons([3, 5, gc_off, 0], __th_4)
+            return xa_be_x64_tramp_marshal_args_win64_at(tail(params), al_wrap((idx + 1)), al_wrap((slot + 2)), outer_off, __th_5)
         else:
             raise RuntimeError(("xa-be-x64-emit-export-c-tramp-win64: unsupported FFI param type: " + fty))
+
+# Emit Win64 FFI v2 argument marshaling (0..16 params: slots 0..3 from [r10+192/224+slot*8], 4..15 from [r10+368+(slot-4)*8]).
+def xa_be_x64_tramp_marshal_args_win64(params, idx, outer_off, acc):
+    return xa_be_x64_tramp_marshal_args_win64_at(params, idx, idx, outer_off, acc)
 
 # Emit Win64 return-value unmarshaling from GC slot [rbp - 16] into [outer_c_rsp + 192].
 def xa_be_x64_tramp_unmarshal_ret_off(ret_ty, outer_off, dst_off, acc):

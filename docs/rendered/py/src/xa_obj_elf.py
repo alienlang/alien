@@ -1763,7 +1763,7 @@ def xa_ffi_cstr_defs_reg_p(ins, r):
             if al_truthy(xa_be_x64_leaf_reg_ok_p(r))
             else None
         )
-    elif al_equal(op, 15):
+    elif (al_equal(op, 15) or al_equal(op, 70)):
         return al_equal(nth(1, ins), r)
     elif (al_equal(op, 2) or al_equal(op, 38)):
         return (al_equal(nth(1, ins), r) and al_bool((not al_equal(nth(2, ins), r))))
@@ -1775,7 +1775,7 @@ def xa_ffi_cstr_defs_reg_p(ins, r):
     else:
         return xa_be_x64_leaf_pure_def_p(ins, r)
 
-# Worklist check proving GPR `r` is dead on every path in `wl`.
+# Worklist check proving GPR `r` is dead on every path in `wl` (fails closed at end-of-stream).
 # local
 def xa_ffi_cstr_reg_dead_wl(wl, r, tails, seen):
     if (wl is None):
@@ -1783,10 +1783,11 @@ def xa_ffi_cstr_reg_dead_wl(wl, r, tails, seen):
     else:
         xs = head(wl)
         rest = tail(wl)
-        if (xs is None):
-            return xa_ffi_cstr_reg_dead_wl(rest, r, tails, seen)
-        elif (not pairp(head(xs))):
+        if ((xs is None) or (not pairp(head(xs)))):
             return None
+        elif ((al_equal(r, 0) or al_equal(r, 10) or al_equal(r, 11)) and
+            al_truthy(xa_ffi_cstr_mir_bail_blk_p(xs))):
+            return xa_ffi_cstr_reg_dead_wl(rest, r, tails, seen)
         elif al_equal(head(head(xs)), 21):
             if al_equal(r, 0):
                 return None
@@ -2151,9 +2152,9 @@ def xa_ffi_cstr_emit_byte_ld(dst, base, idx, disp, only_bor, hreg, pfx, cnt, res
             )
 
 # Emit one reachable non-bailout MIR block's verified/rewritten instructions onto reversed `acc`.
-# `cfg` is `(lm cl-map allowed framed-p drop-frame only-bor hreg l-bail pfx tails)`. Returns `(acc cnt ub)` or `'fail`.
+# `cfg` is `(lm cl-map allowed framed-p drop-frame only-bor hreg l-bail pfx tails nxt)`. Returns `(acc cnt ub)` or `'fail`.
 # local
-def xa_ffi_cstr_emit_insts(xs, cfg, cnt, ub, dead, acc):
+def xa_ffi_cstr_emit_insts(xs, fall, cfg, cnt, ub, dead, acc):
     if (xs is None):
         return [acc, cnt, ub]
     else:
@@ -2171,7 +2172,7 @@ def xa_ffi_cstr_emit_insts(xs, cfg, cnt, ub, dead, acc):
         rest = tail(xs)
         op = (head(ins) if pairp(ins) else None)
         if al_truthy(dead):
-            return xa_ffi_cstr_emit_insts(rest, cfg, cnt, ub, True, (cons(ins, acc) if (al_equal(ins, [51]) or al_equal(ins, [191])) else acc))
+            return xa_ffi_cstr_emit_insts(rest, fall, cfg, cnt, ub, True, (cons(ins, acc) if (al_equal(ins, [51]) or al_equal(ins, [191])) else acc))
         elif al_truthy(xa_ffi_cstr_mir_bail_blk_p(xs)):
             return [cons([7, l_bail], acc), cnt, True]
         elif (al_truthy(drop_fr) and
@@ -2186,7 +2187,7 @@ def xa_ffi_cstr_emit_insts(xs, cfg, cnt, ub, dead, acc):
             if (mp is None):
                 return sym("fail")
             else:
-                return xa_ffi_cstr_emit_insts(tail(tail(tail(rest))), cfg, cnt, ub, True, cons([7, mp], acc))
+                return xa_ffi_cstr_emit_insts(tail(tail(tail(rest))), fall, cfg, cnt, ub, True, cons([7, mp], acc))
         elif (al_truthy(framed_p) and
             al_equal(ins, [1, 4, 5]) and
             pairp(rest) and
@@ -2196,36 +2197,36 @@ def xa_ffi_cstr_emit_insts(xs, cfg, cnt, ub, dead, acc):
             eop = (head(ex) if pairp(ex) else None)
             acc1 = (acc if al_truthy(drop_fr) else cons([19, 5], cons([1, 4, 5], acc)))
             if al_equal(eop, 21):
-                return xa_ffi_cstr_emit_insts(tail(tail(rest)), cfg, cnt, ub, True, cons(ex, acc1))
+                return xa_ffi_cstr_emit_insts(tail(tail(rest)), fall, cfg, cnt, ub, True, cons(ex, acc1))
             elif al_equal(eop, 7):
                 mp = xa_ffi_cstr_map_callee(nth(1, ex), cl_map)
                 if (mp is None):
                     return sym("fail")
                 else:
-                    return xa_ffi_cstr_emit_insts(tail(tail(rest)), cfg, cnt, ub, True, cons([7, mp], acc1))
+                    return xa_ffi_cstr_emit_insts(tail(tail(rest)), fall, cfg, cnt, ub, True, cons([7, mp], acc1))
             else:
                 return sym("fail")
         elif ((not al_truthy(framed_p)) and al_equal(op, 21)):
-            return xa_ffi_cstr_emit_insts(rest, cfg, cnt, ub, True, cons(ins, acc))
+            return xa_ffi_cstr_emit_insts(rest, fall, cfg, cnt, ub, True, cons(ins, acc))
         elif (al_equal(op, 7) or al_equal(op, 8)):
             tg = nth(1, ins)
             if (tg in lm):
-                return xa_ffi_cstr_emit_insts(rest, cfg, cnt, ub, True, cons([7, lm.get(tg)], acc))
+                return xa_ffi_cstr_emit_insts(rest, fall, cfg, cnt, ub, True, cons([7, lm.get(tg)], acc))
             elif ((not al_truthy(framed_p)) and (not (xa_ffi_cstr_map_callee(tg, cl_map) is None))):
-                return xa_ffi_cstr_emit_insts(rest, cfg, cnt, ub, True, cons([7, xa_ffi_cstr_map_callee(tg, cl_map)], acc))
+                return xa_ffi_cstr_emit_insts(rest, fall, cfg, cnt, ub, True, cons([7, xa_ffi_cstr_map_callee(tg, cl_map)], acc))
             else:
                 return sym("fail")
         elif (al_equal(op, 5) or al_equal(op, 6)):
             if (stringp(nth(1, ins)) and (nth(2, ins) in lm)):
-                return xa_ffi_cstr_emit_insts(rest, cfg, cnt, ub, None, cons([5, nth(1, ins), lm.get(nth(2, ins))], acc))
+                return xa_ffi_cstr_emit_insts(rest, fall, cfg, cnt, ub, None, cons([5, nth(1, ins), lm.get(nth(2, ins))], acc))
             else:
                 return sym("fail")
-        elif al_equal(op, 9):
+        elif (al_truthy(framed_p) and (not al_truthy(drop_fr)) and al_equal(op, 9)):
             mp = xa_ffi_cstr_map_callee(nth(1, ins), cl_map)
             if (mp is None):
                 return sym("fail")
             else:
-                return xa_ffi_cstr_emit_insts(rest, cfg, cnt, True, None, cons([5, "e", l_bail], cons([10, 0, 15], cons([9, mp], acc))))
+                return xa_ffi_cstr_emit_insts(rest, fall, cfg, cnt, True, None, cons([5, "e", l_bail], cons([10, 0, 15], cons([9, mp], acc))))
         elif al_equal(op, 2):
             d = nth(1, ins)
             b = nth(2, ins)
@@ -2235,7 +2236,7 @@ def xa_ffi_cstr_emit_insts(xs, cfg, cnt, ub, dead, acc):
                 ((al_truthy(framed_p) and (not al_truthy(drop_fr)) and al_equal(b, 5) and (disp < 0)) or
                     (al_truthy(xa_ffi_cstr_reg_ok_p(b, allowed)) and
                         (al_equal(disp, 6) or (al_equal(d, b) and al_equal(b, hreg) and al_equal(disp, 14)))))):
-                return xa_ffi_cstr_emit_insts(rest, cfg, cnt, ub, None, cons(ins, acc))
+                return xa_ffi_cstr_emit_insts(rest, fall, cfg, cnt, ub, None, cons(ins, acc))
             else:
                 return sym("fail")
         elif al_equal(op, 3):
@@ -2245,7 +2246,7 @@ def xa_ffi_cstr_emit_insts(xs, cfg, cnt, ub, dead, acc):
                 numberp(nth(2, ins)) and
                 (nth(2, ins) < 0) and
                 al_truthy(xa_ffi_cstr_reg_ok_p(nth(3, ins), allowed))):
-                return xa_ffi_cstr_emit_insts(rest, cfg, cnt, ub, None, cons(ins, acc))
+                return xa_ffi_cstr_emit_insts(rest, fall, cfg, cnt, ub, None, cons(ins, acc))
             else:
                 return sym("fail")
         elif al_equal(op, 142):
@@ -2255,7 +2256,7 @@ def xa_ffi_cstr_emit_insts(xs, cfg, cnt, ub, dead, acc):
                 numberp(nth(2, ins)) and
                 (nth(2, ins) < 0) and
                 numberp(nth(3, ins))):
-                return xa_ffi_cstr_emit_insts(rest, cfg, cnt, ub, None, cons(ins, acc))
+                return xa_ffi_cstr_emit_insts(rest, fall, cfg, cnt, ub, None, cons(ins, acc))
             else:
                 return sym("fail")
         elif al_equal(op, 38):
@@ -2267,11 +2268,11 @@ def xa_ffi_cstr_emit_insts(xs, cfg, cnt, ub, dead, acc):
                 (not al_equal(b, 11)) and
                 numberp(disp) and
                 (disp >= 14)):
-                br = xa_ffi_cstr_emit_byte_ld(d, b, None, disp, only_bor, hreg, pfx, cnt, rest, tails, acc)
+                br = xa_ffi_cstr_emit_byte_ld(d, b, None, disp, only_bor, hreg, pfx, cnt, xa_append_fast(rest, fall), tails, acc)
                 if al_eq(br, sym("fail")):
                     return sym("fail")
                 else:
-                    return xa_ffi_cstr_emit_insts(rest, cfg, head(br), ub, None, tail(br))
+                    return xa_ffi_cstr_emit_insts(rest, fall, cfg, head(br), ub, None, tail(br))
             else:
                 return sym("fail")
         elif al_equal(op, 40):
@@ -2286,15 +2287,15 @@ def xa_ffi_cstr_emit_insts(xs, cfg, cnt, ub, dead, acc):
                 (not al_equal(ix, 11)) and
                 numberp(disp) and
                 (disp >= 14)):
-                br = xa_ffi_cstr_emit_byte_ld(d, b, ix, disp, only_bor, hreg, pfx, cnt, rest, tails, acc)
+                br = xa_ffi_cstr_emit_byte_ld(d, b, ix, disp, only_bor, hreg, pfx, cnt, xa_append_fast(rest, fall), tails, acc)
                 if al_eq(br, sym("fail")):
                     return sym("fail")
                 else:
-                    return xa_ffi_cstr_emit_insts(rest, cfg, head(br), ub, None, tail(br))
+                    return xa_ffi_cstr_emit_insts(rest, fall, cfg, head(br), ub, None, tail(br))
             else:
                 return sym("fail")
         elif al_truthy(xa_ffi_cstr_alu_ok_p(ins, allowed)):
-            return xa_ffi_cstr_emit_insts(rest, cfg, cnt, ub, None, cons(ins, acc))
+            return xa_ffi_cstr_emit_insts(rest, fall, cfg, cnt, ub, None, cons(ins, acc))
         else:
             return sym("fail")
 
@@ -2310,12 +2311,15 @@ def xa_ffi_cstr_emit_blks(blks, seen, bail_bm, cfg, pro_ir, entry, cnt, ub, acc)
         lbl = head(b)
         lm = nth(0, cfg)
         l_bail = nth(7, cfg)
+        tails = nth(9, cfg)
+        nxt = nth(10, cfg)
+        fall = (cons([0, nxt.get(lbl)], tails.get(nxt.get(lbl))) if (lbl in nxt) else None)
         acc0 = cons([0, lm.get(lbl)], acc)
         acc1 = (xa_rev_prepend(pro_ir, acc0) if al_equal(lbl, entry) else acc0)
         if al_truthy(bail_bm.get(lbl)):
             return xa_ffi_cstr_emit_blks(tail(blks), seen, bail_bm, cfg, pro_ir, entry, cnt, True, cons([7, l_bail], acc1))
         else:
-            r = xa_ffi_cstr_emit_insts(tail(b), cfg, cnt, ub, None, acc1)
+            r = xa_ffi_cstr_emit_insts(tail(b), fall, cfg, cnt, ub, None, acc1)
             if al_eq(r, sym("fail")):
                 return sym("fail")
             else:
@@ -2406,7 +2410,19 @@ def xa_ffi_cstr_clone_one(hlbl, u_ir, cl_map, only_bor, cregs, l_cl, pfx):
         )
         l_bail = (pfx + "bail")
         tails = xa_be_x64_leaf_label_tails(rest, {})
-        cfg = [map_put(lm, hlbl, l_cl), cl_map, allowed, framed_p, drop_fr, only_bor, hreg, l_bail, pfx, tails]
+        cfg = [
+            map_put(lm, hlbl, l_cl),
+            cl_map,
+            allowed,
+            framed_p,
+            drop_fr,
+            only_bor,
+            hreg,
+            l_bail,
+            pfx,
+            tails,
+            nxt0
+        ]
         er = (
             sym("fail")
             if al_eq(seen, sym("fail"))

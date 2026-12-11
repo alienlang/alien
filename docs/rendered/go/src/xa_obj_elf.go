@@ -2103,7 +2103,7 @@ func xaFfiCstrDefsRegP(ins any, r any) any {
 					(!(alEqual(r, 9))))
 			},
 		)
-	} else if alEqual(op, 15) {
+	} else if (alEqual(op, 15) || alEqual(op, 70)) {
 		return alEqual(nth(1, ins), r)
 	} else if (alEqual(op, 2) || alEqual(op, 38)) {
 		return (alEqual(nth(1, ins), r) && (!(alEqual(nth(2, ins), r))))
@@ -2114,7 +2114,7 @@ func xaFfiCstrDefsRegP(ins any, r any) any {
 	}
 }
 
-// Worklist check proving GPR `r` is dead on every path in `wl`.
+// Worklist check proving GPR `r` is dead on every path in `wl` (fails closed at end-of-stream).
 // local
 func xaFfiCstrRegDeadWl(wl any, r any, tails any, seen any) any {
 	if (wl == nil) {
@@ -2122,10 +2122,10 @@ func xaFfiCstrRegDeadWl(wl any, r any, tails any, seen any) any {
 	} else {
 		xs := alHead(wl)
 		rest := alTail(wl)
-		if (xs == nil) {
-			return xaFfiCstrRegDeadWl(rest, r, tails, seen)
-		} else if (!pairp(alHead(xs))) {
+		if ((xs == nil) || (!pairp(alHead(xs)))) {
 			return nil
+		} else if ((alEqual(r, 0) || alEqual(r, 10) || alEqual(r, 11)) && alTruthy(xaFfiCstrMirBailBlkP(xs))) {
+			return xaFfiCstrRegDeadWl(rest, r, tails, seen)
 		} else if alEqual(alHead(alHead(xs)), 21) {
 			if alEqual(r, 0) {
 				return nil
@@ -2580,9 +2580,9 @@ func xaFfiCstrEmitByteLd(dst any, base any, idx any, disp any, onlyBor any, hreg
 }
 
 // Emit one reachable non-bailout MIR block's verified/rewritten instructions onto reversed `acc`.
-// `cfg` is `(lm cl-map allowed framed-p drop-frame only-bor hreg l-bail pfx tails)`. Returns `(acc cnt ub)` or `'fail`.
+// `cfg` is `(lm cl-map allowed framed-p drop-frame only-bor hreg l-bail pfx tails nxt)`. Returns `(acc cnt ub)` or `'fail`.
 // local
-func xaFfiCstrEmitInsts(xs any, cfg any, cnt any, ub any, dead any, acc any) any {
+func xaFfiCstrEmitInsts(xs any, fall any, cfg any, cnt any, ub any, dead any, acc any) any {
 	if (xs == nil) {
 		return []any{acc, cnt, ub}
 	} else {
@@ -2602,6 +2602,7 @@ func xaFfiCstrEmitInsts(xs any, cfg any, cnt any, ub any, dead any, acc any) any
 		if alTruthy(dead) {
 			return xaFfiCstrEmitInsts(
 				rest,
+				fall,
 				cfg,
 				cnt,
 				ub,
@@ -2622,7 +2623,15 @@ func xaFfiCstrEmitInsts(xs any, cfg any, cnt any, ub any, dead any, acc any) any
 			if (mp == nil) {
 				return alSym("fail")
 			} else {
-				return xaFfiCstrEmitInsts(alTail(alTail(alTail(rest))), cfg, cnt, ub, true, alCons([]any{7, mp}, acc))
+				return xaFfiCstrEmitInsts(
+					alTail(alTail(alTail(rest))),
+					fall,
+					cfg,
+					cnt,
+					ub,
+					true,
+					alCons([]any{7, mp}, acc),
+				)
 			}
 		} else if (alTruthy(framedP) &&
 			alEqual(ins, []any{1, 4, 5}) &&
@@ -2633,26 +2642,27 @@ func xaFfiCstrEmitInsts(xs any, cfg any, cnt any, ub any, dead any, acc any) any
 			eop := func() any { if pairp(ex) { return alHead(ex) }; return nil }()
 			acc1 := func() any { if alTruthy(dropFr) { return acc }; return alCons([]any{19, 5}, alCons([]any{1, 4, 5}, acc)) }()
 			if alEqual(eop, 21) {
-				return xaFfiCstrEmitInsts(alTail(alTail(rest)), cfg, cnt, ub, true, alCons(ex, acc1))
+				return xaFfiCstrEmitInsts(alTail(alTail(rest)), fall, cfg, cnt, ub, true, alCons(ex, acc1))
 			} else if alEqual(eop, 7) {
 				mp := xaFfiCstrMapCallee(nth(1, ex), clMap)
 				if (mp == nil) {
 					return alSym("fail")
 				} else {
-					return xaFfiCstrEmitInsts(alTail(alTail(rest)), cfg, cnt, ub, true, alCons([]any{7, mp}, acc1))
+					return xaFfiCstrEmitInsts(alTail(alTail(rest)), fall, cfg, cnt, ub, true, alCons([]any{7, mp}, acc1))
 				}
 			} else {
 				return alSym("fail")
 			}
 		} else if ((!alTruthy(framedP)) && alEqual(op, 21)) {
-			return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, true, alCons(ins, acc))
+			return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, true, alCons(ins, acc))
 		} else if (alEqual(op, 7) || alEqual(op, 8)) {
 			tg := nth(1, ins)
 			if alHas(lm, tg) {
-				return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, true, alCons([]any{7, alGet(lm, tg)}, acc))
+				return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, true, alCons([]any{7, alGet(lm, tg)}, acc))
 			} else if ((!alTruthy(framedP)) && (!(xaFfiCstrMapCallee(tg, clMap) == nil))) {
 				return xaFfiCstrEmitInsts(
 					rest,
+					fall,
 					cfg,
 					cnt,
 					ub,
@@ -2666,6 +2676,7 @@ func xaFfiCstrEmitInsts(xs any, cfg any, cnt any, ub any, dead any, acc any) any
 			if (stringp(nth(1, ins)) && alHas(lm, nth(2, ins))) {
 				return xaFfiCstrEmitInsts(
 					rest,
+					fall,
 					cfg,
 					cnt,
 					ub,
@@ -2675,13 +2686,14 @@ func xaFfiCstrEmitInsts(xs any, cfg any, cnt any, ub any, dead any, acc any) any
 			} else {
 				return alSym("fail")
 			}
-		} else if alEqual(op, 9) {
+		} else if (alTruthy(framedP) && (!alTruthy(dropFr)) && alEqual(op, 9)) {
 			mp := xaFfiCstrMapCallee(nth(1, ins), clMap)
 			if (mp == nil) {
 				return alSym("fail")
 			} else {
 				return xaFfiCstrEmitInsts(
 					rest,
+					fall,
 					cfg,
 					cnt,
 					true,
@@ -2698,7 +2710,7 @@ func xaFfiCstrEmitInsts(xs any, cfg any, cnt any, ub any, dead any, acc any) any
 				((alTruthy(framedP) && (!alTruthy(dropFr)) && alEqual(b, 5) && (disp < 0)) ||
 					(alTruthy(xaFfiCstrRegOkP(b, allowed)) &&
 						(alEqual(disp, 6) || (alEqual(d, b) && alEqual(b, hreg) && alEqual(disp, 14)))))) {
-				return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, nil, alCons(ins, acc))
+				return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, nil, alCons(ins, acc))
 			} else {
 				return alSym("fail")
 			}
@@ -2709,7 +2721,7 @@ func xaFfiCstrEmitInsts(xs any, cfg any, cnt any, ub any, dead any, acc any) any
 				numberp(nth(2, ins)) &&
 				(nth(2, ins) < 0) &&
 				alTruthy(xaFfiCstrRegOkP(nth(3, ins), allowed))) {
-				return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, nil, alCons(ins, acc))
+				return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, nil, alCons(ins, acc))
 			} else {
 				return alSym("fail")
 			}
@@ -2720,7 +2732,7 @@ func xaFfiCstrEmitInsts(xs any, cfg any, cnt any, ub any, dead any, acc any) any
 				numberp(nth(2, ins)) &&
 				(nth(2, ins) < 0) &&
 				numberp(nth(3, ins))) {
-				return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, nil, alCons(ins, acc))
+				return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, nil, alCons(ins, acc))
 			} else {
 				return alSym("fail")
 			}
@@ -2733,11 +2745,23 @@ func xaFfiCstrEmitInsts(xs any, cfg any, cnt any, ub any, dead any, acc any) any
 				(!(alEqual(b, 11))) &&
 				numberp(disp) &&
 				(disp >= 14)) {
-				br := xaFfiCstrEmitByteLd(d, b, nil, disp, onlyBor, hreg, pfx, cnt, rest, tails, acc)
+				br := xaFfiCstrEmitByteLd(
+					d,
+					b,
+					nil,
+					disp,
+					onlyBor,
+					hreg,
+					pfx,
+					cnt,
+					xaAppendFast(rest, fall),
+					tails,
+					acc,
+				)
 				if alEq(br, alSym("fail")) {
 					return alSym("fail")
 				} else {
-					return xaFfiCstrEmitInsts(rest, cfg, alHead(br), ub, nil, alTail(br))
+					return xaFfiCstrEmitInsts(rest, fall, cfg, alHead(br), ub, nil, alTail(br))
 				}
 			} else {
 				return alSym("fail")
@@ -2754,17 +2778,29 @@ func xaFfiCstrEmitInsts(xs any, cfg any, cnt any, ub any, dead any, acc any) any
 				(!(alEqual(ix, 11))) &&
 				numberp(disp) &&
 				(disp >= 14)) {
-				br := xaFfiCstrEmitByteLd(d, b, ix, disp, onlyBor, hreg, pfx, cnt, rest, tails, acc)
+				br := xaFfiCstrEmitByteLd(
+					d,
+					b,
+					ix,
+					disp,
+					onlyBor,
+					hreg,
+					pfx,
+					cnt,
+					xaAppendFast(rest, fall),
+					tails,
+					acc,
+				)
 				if alEq(br, alSym("fail")) {
 					return alSym("fail")
 				} else {
-					return xaFfiCstrEmitInsts(rest, cfg, alHead(br), ub, nil, alTail(br))
+					return xaFfiCstrEmitInsts(rest, fall, cfg, alHead(br), ub, nil, alTail(br))
 				}
 			} else {
 				return alSym("fail")
 			}
 		} else if alTruthy(xaFfiCstrAluOkP(ins, allowed)) {
-			return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, nil, alCons(ins, acc))
+			return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, nil, alCons(ins, acc))
 		} else {
 			return alSym("fail")
 		}
@@ -2783,6 +2819,9 @@ func xaFfiCstrEmitBlks(blks any, seen any, bailBm any, cfg any, proIr any, entry
 		lbl := alHead(b)
 		lm := nth(0, cfg)
 		lBail := nth(7, cfg)
+		tails := nth(9, cfg)
+		nxt := nth(10, cfg)
+		fall := func() any { if alHas(nxt, lbl) { return alCons([]any{0, alGet(nxt, lbl)}, alGet(tails, alGet(nxt, lbl))) }; return nil }()
 		acc0 := alCons([]any{0, alGet(lm, lbl)}, acc)
 		acc1 := func() any { if alEqual(lbl, entry) { return xaRevPrepend(proIr, acc0) }; return acc0 }()
 		if alTruthy(alGet(bailBm, lbl)) {
@@ -2798,7 +2837,7 @@ func xaFfiCstrEmitBlks(blks any, seen any, bailBm any, cfg any, proIr any, entry
 				alCons([]any{7, lBail}, acc1),
 			)
 		} else {
-			r := xaFfiCstrEmitInsts(alTail(b), cfg, cnt, ub, nil, acc1)
+			r := xaFfiCstrEmitInsts(alTail(b), fall, cfg, cnt, ub, nil, acc1)
 			if alEq(r, alSym("fail")) {
 				return alSym("fail")
 			} else {
@@ -2910,7 +2949,19 @@ func xaFfiCstrCloneOne(hlbl any, uIr any, clMap any, onlyBor any, cregs any, lCl
 		blks := func() any { if (hoist == nil) { return blks0 }; return alCons(alCons(hlbl, xaAppendFast(nth(1, hoist), alCons([]any{2, hreg, hreg, 14}, nth(2, hoist)))), alTail(blks0)) }()
 		lBail := alCat(pfx, "bail")
 		tails := xaBeX64LeafLabelTails(rest, map[any]any{})
-		cfg := []any{alPut(lm, hlbl, lCl), clMap, allowed, framedP, dropFr, onlyBor, hreg, lBail, pfx, tails}
+		cfg := []any{
+			alPut(lm, hlbl, lCl),
+			clMap,
+			allowed,
+			framedP,
+			dropFr,
+			onlyBor,
+			hreg,
+			lBail,
+			pfx,
+			tails,
+			nxt0,
+		}
 		er := func() any { if alEq(seen, alSym("fail")) { return alSym("fail") }; return xaFfiCstrEmitBlks(blks, seen, bailBm, cfg, proIr, hlbl, 0, nil, nil) }()
 		if alEq(er, alSym("fail")) {
 			return nil
