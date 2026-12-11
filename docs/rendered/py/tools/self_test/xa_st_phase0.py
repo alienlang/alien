@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 151 fns, 0 structs | 18 effectful]
+# [Alien pure view (python) | 161 fns, 0 structs | 20 effectful]
 # effects: sys-exec=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1875,6 +1875,223 @@ def xat_sl_selfcheck_scan():
         ]
     )
 
+# Return top-level `def`/`def-` forms in `forms` whose name is in `names`.
+# local
+def xat_irvp_defs(forms, names, acc):
+    if (forms is None):
+        return acc
+    else:
+        f = head(forms)
+        return xat_irvp_defs(tail(forms), names, (
+            cons(f, acc)
+            if (pairp(f) and
+                pairp(tail(f)) and
+                symbolp(head(f)) and
+                symbolp(head(tail(f))) and
+                (al_equal(str(head(f)), "def") or al_equal(str(head(f)), "def-")) and
+                al_truthy(xat_member_str_p(str(head(tail(f))), names)))
+            else acc
+        ))
+
+# Collect string literals inside S-expression worklist `todo` matching predicate `pred` into set map `acc`.
+# local
+def xat_irvp_strs(todo, pred, acc):
+    if (todo is None):
+        return acc
+    else:
+        x = head(todo)
+        r = tail(todo)
+        if stringp(x):
+            return xat_irvp_strs(r, pred, (map_put(acc, x, True) if al_truthy(pred(x)) else acc))
+        elif pairp(x):
+            return xat_irvp_strs(cons(head(x), cons(tail(x), r)), pred, acc)
+        else:
+            return xat_irvp_strs(r, pred, acc)
+
+# True when string `s` is an `rt_*` runtime symbol literal.
+# local
+def xat_irvp_rt_p(s):
+    return (al_bool((al_len(s) > 3)) and al_equal(al_sub(s, 0, 3), "rt_"))
+
+# Return the first key in list `ks` absent from map `have`, or nil.
+# local
+def xat_irvp_first_missing(ks, have):
+    if (ks is None):
+        return None
+    elif (have.get(head(ks)) is None):
+        return head(ks)
+    else:
+        return xat_irvp_first_missing(tail(ks), have)
+
+# Collect `(builtin-name . "rt_clo_...")` pairs from `xa-builtin-info` clauses in worklist `todo`.
+# local
+def xat_irvp_bi_pairs(todo, acc):
+    if (todo is None):
+        return acc
+    else:
+        x = head(todo)
+        r = tail(todo)
+        if (not pairp(x)):
+            return xat_irvp_bi_pairs(r, acc)
+        else:
+            hit = (
+                (
+                    (
+                        (
+                            (
+                                lambda tst, res:
+                                    (
+                                        al_eq(head(tst), sym("equal")) and
+                                        (
+                                            pairp(tail(tst)) and
+                                            (
+                                                al_eq(head(tail(tst)), sym("name")) and
+                                                (
+                                                    pairp(tail(tail(tst))) and
+                                                    (
+                                                        stringp(nth(2, tst)) and
+                                                        (
+                                                            al_eq(head(res), sym("list")) and
+                                                            (
+                                                                al_bool(al_num_eq(xat_list_len(res), 4)) and
+                                                                (
+                                                                    stringp(nth(3, res)) and
+                                                                    (al_bool((al_len(nth(3, res)) > 7)) and al_equal(al_sub((nth(3, res)), 0, 7), "rt_clo_"))
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                            )(head(x), head(tail(x)))
+                            if (tail(tail(x)) is None)
+                            else None
+                        )
+                        if pairp(head(tail(x)))
+                        else None
+                    )
+                    if pairp(tail(x))
+                    else None
+                )
+                if pairp(head(x))
+                else None
+            )
+            return xat_irvp_bi_pairs(cons(head(x), cons(tail(x), r)), (cons(cons(nth(2, head(x)), nth(3, head(tail(x)))), acc) if al_truthy(hit) else acc))
+
+# Collect `"rt_clo_<name>"` keys from `xa-air-rt-bclo-table-{a,b}` descriptors in worklist `todo`.
+# local
+def xat_irvp_bclo_descs(todo, acc):
+    if (todo is None):
+        return acc
+    else:
+        x = head(todo)
+        r = tail(todo)
+        if (not pairp(x)):
+            return xat_irvp_bclo_descs(r, acc)
+        else:
+            acc1 = (
+                map_put(acc, ("rt_clo_" + head(x)), True)
+                if (stringp(head(x)) and pairp(tail(x)) and numberp(head(tail(x))))
+                else acc
+            )
+            return xat_irvp_bclo_descs(cons(head(x), cons(tail(x), r)), acc1)
+
+# Return the first builtin in `pairs` whose closure is in `descs` but whose name is absent from `have`, or nil.
+# local
+def xat_irvp_bclo_missing(pairs, descs, have):
+    if (pairs is None):
+        return None
+    else:
+        p = head(pairs)
+        if ((not (descs.get(tail(p)) is None)) and (have.get(head(p)) is None)):
+            return head(p)
+        else:
+            return xat_irvp_bclo_missing(tail(pairs), descs, have)
+
+# Parse top-level forms of `rel` under `root` and extract definitions named in `names`.
+# local
+# !caps: !fs-ro
+def xat_irvp_read_defs(root, rel, names):
+    return xat_irvp_defs(xa_std_parse_lisp(read_file(xat_path_join(root, rel))), names, None)
+
+# Self-check for the Phase 0 compiler<->verifier helper-table parity helpers (both directions & empty-def refusal).
+# local
+def xat_irvp_selfcheck():
+    src_m = xat_irvp_strs(xat_irvp_defs(xa_std_parse_lisp("(def f () (or (equal x \"rt_a\") (equal x \"rt_b\")))"), ["f"], None), xat_irvp_rt_p, {})
+    irv_ok = map_put(map_put({}, "rt_a", True), "rt_b", True)
+    irv_miss = map_put({}, "rt_a", True)
+    irv_extra = map_put(map_put(map_put({}, "rt_a", True), "rt_b", True), "rt_stale", True)
+    return xat_first_err(
+        [
+            (
+                None
+                if (xat_irvp_first_missing(map_keys(src_m), irv_ok) is None)
+                else "irv-parity false positive"
+            ),
+            (
+                None
+                if al_equal(xat_irvp_first_missing(map_keys(src_m), irv_miss), "rt_b")
+                else "irv-parity missed dropped rt_b"
+            ),
+            (
+                None
+                if al_equal(xat_irvp_first_missing(map_keys(irv_extra), src_m), "rt_stale")
+                else "irv-parity missed stale verifier helper"
+            ),
+            (
+                None
+                if al_equal(xat_irvp_bclo_missing([cons("foo", "rt_clo_foo")], map_put({}, "rt_clo_foo", True), {}), "foo")
+                else "irv-parity missed dropped builtin closure"
+            )
+        ]
+    )
+
+# Phase 0 compiler<->verifier helper-table parity gate: verifies bidirectional AArch64 nogc equality,
+# x86-64 fpx-soft nogc coverage, and bclo builtin closure parity; fails closed on missing/empty defs.
+# !caps: !fs-ro
+def xat_phase0_irv_parity(root):
+    if ((not al_truthy(xat_stat_exists(xat_path_join(root, "tools/ir_verify/xa_irv_a64_csp.aln")))) or
+        (not al_truthy(xat_stat_exists(xat_path_join(root, "src/xa_be_a64_abi.aln"))))):
+        return None
+    else:
+        a64_src = xat_irvp_strs(append(
+            xat_irvp_read_defs(root, "src/xa_be_a64_abi.aln", ["xa-be-a64-rt-nogc-p"]),
+            append(
+                xat_irvp_read_defs(root, "src/xa_air.aln", ["xa-air-ffi-nogc-p"]),
+                xat_irvp_read_defs(root, "src/xa_comp_word.aln", ["xa-word-rt-nogc-p", "xa-word-rt-fix-p", "xa-word-rt-bitop-p"])
+            )
+        ), xat_irvp_rt_p, {})
+        a64_irv = xat_irvp_strs(xat_irvp_read_defs(root, "tools/ir_verify/xa_irv_a64_csp.aln", ["xav-a64-csp-rt-nogc-names"]), xat_irvp_rt_p, {})
+        m_a64 = xat_irvp_first_missing(map_keys(a64_src), a64_irv)
+        x_a64 = xat_irvp_first_missing(map_keys(a64_irv), a64_src)
+        fpx_src = xat_irvp_strs(xat_irvp_read_defs(root, "src/xa_be_x64.aln", ["xa-be-x64-fpx-soft-nogc-p"]), xat_irvp_rt_p, {})
+        fpx_irv = xat_irvp_strs(xat_irvp_read_defs(root, "tools/ir_verify/xa_irv_core.aln", ["xav-rt-strict-noalloc-set"]), xat_irvp_rt_p, {})
+        m_fpx = xat_irvp_first_missing(map_keys(fpx_src), fpx_irv)
+        bi_pairs = xat_irvp_bi_pairs(xa_std_parse_lisp(read_file(xat_path_join(root, "src/xa_comp_mac.aln"))), None)
+        bclo_descs = xat_irvp_bclo_descs(xat_irvp_read_defs(root, "src/xa_air_rt_link.aln", ["xa-air-rt-bclo-table-a", "xa-air-rt-bclo-table-b"]), {})
+        bclo_irv = xat_irvp_strs(xat_irvp_read_defs(root, "tools/ir_verify/xa_irv_air.aln", ["xav-air-builtin-clo-names"]), (lambda s: stringp(s)), {})
+        m_bclo = xat_irvp_bclo_missing(bi_pairs, bclo_descs, bclo_irv)
+        if (al_len(a64_src) < 150):
+            return "failed to extract AArch64 nogc helpers from src/ (check predicate names)"
+        elif (al_len(fpx_src) < 8):
+            return "failed to extract x86-64 fpx-soft nogc helpers from src/xa_be_x64.aln"
+        elif (xat_list_len(bi_pairs) < 100):
+            return "failed to extract xa-builtin-info clauses from src/xa_comp_mac.aln"
+        elif (al_len(bclo_descs) < 100):
+            return "failed to extract xa-air-rt-bclo-table descriptors from src/xa_air_rt_link.aln"
+        elif (not (m_a64 is None)):
+            return ("tools/ir_verify/xa_irv_a64_csp.aln (xav-a64-csp-rt-nogc-names) missing compiler nogc helper: " + m_a64)
+        elif (not (x_a64 is None)):
+            return ("tools/ir_verify/xa_irv_a64_csp.aln (xav-a64-csp-rt-nogc-names) has stale/unsound nogc helper absent from src/: " + x_a64)
+        elif (not (m_fpx is None)):
+            return ("tools/ir_verify/xa_irv_core.aln (xav-rt-strict-noalloc-set) missing fpx-soft nogc helper: " + m_fpx)
+        elif (not (m_bclo is None)):
+            return ("tools/ir_verify/xa_irv_air.aln (xav-air-builtin-clo-names) missing bclo builtin: " + m_bclo)
+        else:
+            return None
+
 # Phase 0 unit self-test for the size ratchet lint and module-list parity helpers (positive and negative fixtures).
 def xat_phase0_size_lint_selfcheck():
     mk = "all:\nCOMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln obj_elf.aln)\nX := 1\n"
@@ -1916,7 +2133,8 @@ def xat_phase0_size_lint_selfcheck():
             ),
             xat_sl_selfcheck_schema(),
             xat_sl_selfcheck_caps(),
-            xat_sl_selfcheck_scan()
+            xat_sl_selfcheck_scan(),
+            xat_irvp_selfcheck()
         ]
     )
 
@@ -2147,6 +2365,25 @@ def xat_run_phase0(cfg):
                             al_truthy(size_err))
                         else xat_phase0_r2_lint(root)
                     )
+                    irvp_err = (
+                        None
+                        if (al_truthy(dups) or
+                            al_truthy(w12_sc) or
+                            al_truthy(t7_sc) or
+                            al_truthy(t9a_sc) or
+                            al_truthy(t9b_sc) or
+                            al_truthy(t9c_sc) or
+                            al_truthy(t11_sc) or
+                            al_truthy(sl_sc) or
+                            al_truthy(obj_err) or
+                            al_truthy(embed_err) or
+                            al_truthy(rg_err) or
+                            al_truthy(ml_err) or
+                            al_truthy(t18_err) or
+                            al_truthy(size_err) or
+                            al_truthy(r2_err))
+                        else xat_phase0_irv_parity(root)
+                    )
                     sl_ms = xat_ms_since(t_sl)
                     ip = (
                         None
@@ -2164,7 +2401,8 @@ def xat_run_phase0(cfg):
                             al_truthy(ml_err) or
                             al_truthy(t18_err) or
                             al_truthy(size_err) or
-                            al_truthy(r2_err))
+                            al_truthy(r2_err) or
+                            al_truthy(irvp_err))
                         else xat_phase0_init_prefix(comp)
                     )
                     ms = xat_ms_since(t0)
@@ -2198,6 +2436,8 @@ def xat_run_phase0(cfg):
                         return ("Phase 0 size ratchet (docs/REFACTORING-PLAN.md section 2): " + size_err)
                     elif al_truthy(r2_err):
                         return ("Phase 0 R2 kind-64 / TC-offset lint: " + r2_err)
+                    elif al_truthy(irvp_err):
+                        return ("Phase 0 compiler<->ir-verify helper-table parity: " + irvp_err)
                     elif stringp(ip):
                         return ("Phase 0 init-prefix budget (docs/internals.md): " + ip)
                     elif (fcnt < 8):

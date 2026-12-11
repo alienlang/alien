@@ -733,14 +733,13 @@
     ((get opts "reader-self-test") "--reader-self-test")
     (t nil)))
 
-;; Reject modes that do not compile user code through a verified native backend.
+;; Reject modes that do not compile user code through a verified backend.
 (def- xac-verify-ir-conflict-err ((opts xac-Opts)) -> any
   (if (get opts "verify-ir")
     (let ((other (or (xac-active-non-compile-flag opts)
                      (if (get opts "check-only") "--check-only" nil)
                      (if (get opts "assemble") "--assemble" nil)
-                     (if (get opts "acr") "--acr" nil)
-                     (if (xac-wasm-target-p opts) "--target wasm32" nil))))
+                     (if (get opts "acr") "--acr" nil))))
       (if other (cons "cli" (cat "--verify-ir cannot be combined with " other)) nil))
     nil))
 

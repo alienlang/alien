@@ -5,6 +5,23 @@
 (import crypto :as cr)
 (import game.agmp_remote :as grem)
 
+;; True when a Result is Ok.
+(def- res-ok? ((res (r/Result grem/Agmp1State i64))) -> bool
+  (match res ((r/Ok _) t) ((r/Err _) nil)))
+
+;; Verify non-positive session_id, non-positive seq, and bad pubkey length fail closed.
+(def- check-invalid-guards ((seed str) (pub str) (sid i64) (src str) (sig1 str)) -> i64
+  (let* ((st-zsid (grem/make-agmp1state "saucer_breaker" 0 0 pub))
+         (sig-z (grem/agmp1-sign-frame seed "saucer_breaker" 0 1 src))
+         (st-neg (grem/make-agmp1state "saucer_breaker" sid -5 pub))
+         (sig-n (grem/agmp1-sign-frame seed "saucer_breaker" sid -1 src))
+         (st-badpk (grem/make-agmp1state "saucer_breaker" sid 0 "short")))
+    (cond
+      ((res-ok? (grem/agmp1-verify-frame st-zsid "saucer_breaker" 0 1 src sig-z)) 10)
+      ((res-ok? (grem/agmp1-verify-frame st-neg "saucer_breaker" sid -1 src sig-n)) 11)
+      ((res-ok? (grem/agmp1-verify-frame st-badpk "saucer_breaker" sid 1 src sig1)) 12)
+      (t 0))))
+
 (def main () -> i64
   (let* ((seed "0123456789abcdef0123456789abcdef")
          (pub (match (cr/ed25519-public-key seed) ((r/Ok k) k) ((r/Err _) "")))
@@ -42,4 +59,7 @@
                            (let ((sig2 (grem/agmp1-sign-frame seed "saucer_breaker" sid 2 "(set-param 1 130.0)")))
                              (match (grem/agmp1-verify-frame st1 "saucer_breaker" sid 2 "(set-param 1 130.0)" sig2)
                                ((r/Err _) 8)
-                               ((r/Ok st2) (if (fx= (grem/agmp1state-last-seq st2) 2) 0 9))))))))))))))))))))
+                               ((r/Ok st2)
+                                (if (fx= (grem/agmp1state-last-seq st2) 2)
+                                  (check-invalid-guards seed pub sid src sig1)
+                                  9))))))))))))))))))))

@@ -2905,6 +2905,13 @@ def xrt_wave1_core_tail_jobs(repo, need_cd, env_s):
             xrt_aln_script(repo, "tests/compiler/m8_opt_diff_fuzz_test.aln", None),
             env_s
         ]),
+        xrt_mk_job(sym("temp-cmd"), "m8-irv-parity-wasm", "", [
+            repo,
+            need_cd,
+            "m8t1",
+            xrt_aln_script(repo, "tests/compiler/m8_irv_parity_wasm_test.aln", None),
+            env_s
+        ]),
         xrt_mk_job(sym("temp-cmd"), "o2-licm-loopsroa-soundness", "", [
             repo,
             need_cd,

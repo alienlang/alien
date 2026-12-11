@@ -1780,7 +1780,7 @@ xac_print_help() ->
     print("  --link-lib <name>         Repeatable library name (-l<name>) for --link-exe/--link-shared"),
     print("  --link-dir <dir>          Repeatable library search dir (-L<dir>) for --link-exe/--link-shared"),
     print("  --check-contracts         Enable runtime requires/ensures contract checks"),
-    print("  --verify-ir               Verify user AIR and post-RA MIR for native ELF, object, and XAO builds"),
+    print("  --verify-ir               Verify user AIR and backend invariants for ELF, native object, XAO, and Wasm32 builds"),
     print("  --no-typecheck            Skip offline static type checking for fast scripting/JIT iteration"),
     print("                            (preserves runtime type/memory safety guards and capability checks)"),
     print("  --strict-types            Require explicit type annotations on all top-level defs and reject implicit any"),

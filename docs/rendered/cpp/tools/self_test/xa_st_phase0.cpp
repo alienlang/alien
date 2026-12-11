@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 151 fns, 0 structs | 18 effectful]
+// [Alien pure view (cpp) | 161 fns, 0 structs | 20 effectful]
 // effects: sys-exec=3
 
 #include <any>
@@ -197,6 +197,30 @@ template <typename T> inline bool al_list_empty(const T& x) {
   else return al_is_null(x);
 }
 template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
+template <typename R, typename T> inline R al_narrow(T&& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_same_v<D, R>) return static_cast<T&&>(x);
+  else if constexpr (std::is_same_v<D, std::nullptr_t>) { (void)x; return R{}; }
+  else if constexpr (requires { typename R::value_type; std::declval<const R&>().has_value(); *std::declval<const R&>(); }) {
+    if constexpr (requires { x.is_null(); }) return x.is_null() ? R{} : R(al_narrow<typename R::value_type>(static_cast<T&&>(x)));
+    else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? R(al_narrow<typename R::value_type>(*x)) : R{};
+    else return R(al_narrow<typename R::value_type>(static_cast<T&&>(x)));
+  } else if constexpr (requires { x.template try_as<R>(); }) {
+    if (const auto* p = x.template try_as<R>()) return *p;
+    if constexpr (requires { R(static_cast<T&&>(x)); }) return R(static_cast<T&&>(x));
+    else return R{};
+  } else if constexpr (requires { R(static_cast<T&&>(x)); }) return R(static_cast<T&&>(x));
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_narrow<R>(*x) : R{};
+  else if constexpr (!std::is_pointer_v<D> && requires { static_cast<bool>(x); *x; }) return static_cast<bool>(x) ? al_narrow<R>(*x) : R{};
+  else if constexpr (!std::is_same_v<R, std::string> && !std::is_same_v<D, std::string> &&
+                     requires { typename R::value_type; std::declval<R&>().push_back(std::declval<typename R::value_type>()); } &&
+                     requires { x.begin(); x.end(); x.size(); }) {
+    R out;
+    if constexpr (requires { out.reserve(x.size()); }) out.reserve(x.size());
+    for (const auto& e : x) out.push_back(al_narrow<typename R::value_type>(e));
+    return out;
+  } else { (void)x; return R{}; }
+}
 template <typename A, typename F> inline AlVal al_and(const A& a, F&& b) { return al_truthy(a) ? AlVal(b()) : AlVal(nullptr); }
 template <typename A, typename F> inline AlVal al_or(const A& a, F&& b) { return al_truthy(a) ? AlVal(a) : AlVal(b()); }
 template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
@@ -386,6 +410,11 @@ template <typename C> inline auto al_vec_from_list(const C& xs) {
   using D = std::decay_t<C>;
   if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<D, std::string>) return xs;
   else { (void)xs; return std::vector<AlVal>{}; }
+}
+template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
+  if constexpr (requires { a.insert(a.end(), b.begin(), b.end()); }) a.insert(a.end(), b.begin(), b.end());
+  else { (void)b; }
+  return a;
 }
 template <typename X, typename C> inline bool al_member(const X& x, const C& xs) {
   if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {
@@ -3209,6 +3238,291 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   );
 }
 
+/// Return top-level `def`/`def-` forms in `forms` whose name is in `names`.
+// local
+[[nodiscard]] AlVal xat_irvp_defs(auto forms, auto names, auto acc) {
+  if (al_is_null(forms)) {
+    return acc;
+  } else {
+    const auto f = al_head(forms);
+    return xat_irvp_defs(
+      al_tail(forms),
+      names,
+      [&]() -> AlVal {
+        if (al_is_pair(f) &&
+          al_is_pair(al_tail(f)) &&
+          al_is_sym(al_head(f)) &&
+          al_is_sym(al_head(al_tail(f))) &&
+          (al_equal(al_str(al_head(f)), "def") || al_equal(al_str(al_head(f)), "def-")) &&
+          xat_member_str_p(
+            al_str(al_head(al_tail(f))),
+            al_narrow<std::vector<std::string>>(names)
+          )) {
+          return al_cons(f, acc);
+        } else {
+          return acc;
+        }
+      }()
+    );
+  }
+}
+
+/// Collect string literals inside S-expression worklist `todo` matching predicate `pred` into set map `acc`.
+// local
+[[nodiscard]] AlVal xat_irvp_strs(auto todo, auto pred, auto acc) {
+  if (al_is_null(todo)) {
+    return acc;
+  } else {
+    const auto x = al_head(todo);
+    const auto r = al_tail(todo);
+    if (al_is_str(x)) {
+      return xat_irvp_strs(
+        r,
+        pred,
+        al_if(al_truthy(pred(x)), [&]() { return al_put(acc, x, true); }, [&]() { return acc; })
+      );
+    } else if (al_is_pair(x)) {
+      return xat_irvp_strs(al_cons(al_head(x), al_cons(al_tail(x), r)), pred, acc);
+    } else {
+      return xat_irvp_strs(r, pred, acc);
+    }
+  }
+}
+
+/// True when string `s` is an `rt_*` runtime symbol literal.
+// local
+[[nodiscard]] AlVal xat_irvp_rt_p(auto s) {
+  return ((al_len(s) > int64_t{3}) && al_equal(al_sub(s, int64_t{0}, int64_t{3}), "rt_"));
+}
+
+/// Return the first key in list `ks` absent from map `have`, or nil.
+// local
+[[nodiscard]] AlVal xat_irvp_first_missing(auto ks, auto have) {
+  if (al_is_null(ks)) {
+    return nullptr;
+  } else if (al_is_null(al_get(have, al_head(ks)))) {
+    return al_head(ks);
+  } else {
+    return xat_irvp_first_missing(al_tail(ks), have);
+  }
+}
+
+/// Collect `(builtin-name . "rt_clo_...")` pairs from `xa-builtin-info` clauses in worklist `todo`.
+// local
+[[nodiscard]] AlVal xat_irvp_bi_pairs(auto todo, auto acc) {
+  if (al_is_null(todo)) {
+    return acc;
+  } else {
+    const auto x = al_head(todo);
+    const auto r = al_tail(todo);
+    if (!al_is_pair(x)) {
+      return xat_irvp_bi_pairs(r, acc);
+    } else {
+      const auto hit = al_and(
+        al_is_pair(al_head(x)),
+        [&]() -> AlVal {
+          return al_and(
+            al_is_pair(al_tail(x)),
+            [&]() -> AlVal {
+              return al_and(
+                al_is_pair(al_head(al_tail(x))),
+                [&]() -> AlVal {
+                  return al_and(
+                    al_is_null(al_tail(al_tail(x))),
+                    [&]() -> AlVal {
+                      return [&]() -> AlVal {
+                        const auto tst = al_head(x);
+                        const auto res = al_head(al_tail(x));
+                        return (al_eq(al_head(tst), al_sym("equal")) &&
+                          al_is_pair(al_tail(tst)) &&
+                          al_eq(al_head(al_tail(tst)), al_sym("name")) &&
+                          al_is_pair(al_tail(al_tail(tst))) &&
+                          al_is_str(al_nth(int64_t{2}, tst)) &&
+                          al_eq(al_head(res), al_sym("list")) &&
+                          (xat_list_len(res) == int64_t{4}) &&
+                          al_is_str(al_nth(int64_t{3}, res)) &&
+                          (al_len(al_nth(int64_t{3}, res)) > int64_t{7}) &&
+                          al_equal(al_sub(al_nth(int64_t{3}, res), int64_t{0}, int64_t{7}), "rt_clo_"));
+                      }();
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+      return xat_irvp_bi_pairs(
+        al_cons(al_head(x), al_cons(al_tail(x), r)),
+        al_if(al_truthy(hit), [&]() { return al_cons(al_cons(al_nth(int64_t{2}, al_head(x)), al_nth(int64_t{3}, al_head(al_tail(x)))), acc); }, [&]() { return acc; })
+      );
+    }
+  }
+}
+
+/// Collect `"rt_clo_<name>"` keys from `xa-air-rt-bclo-table-{a,b}` descriptors in worklist `todo`.
+// local
+[[nodiscard]] AlVal xat_irvp_bclo_descs(auto todo, auto acc) {
+  if (al_is_null(todo)) {
+    return acc;
+  } else {
+    const auto x = al_head(todo);
+    const auto r = al_tail(todo);
+    if (!al_is_pair(x)) {
+      return xat_irvp_bclo_descs(r, acc);
+    } else {
+      const auto acc1 = al_if((al_is_str(al_head(x)) && al_is_pair(al_tail(x)) && al_is_int(al_head(al_tail(x)))), [&]() { return al_put(acc, al_cat("rt_clo_", al_head(x)), true); }, [&]() { return acc; });
+      return xat_irvp_bclo_descs(al_cons(al_head(x), al_cons(al_tail(x), r)), acc1);
+    }
+  }
+}
+
+/// Return the first builtin in `pairs` whose closure is in `descs` but whose name is absent from `have`, or nil.
+// local
+[[nodiscard]] AlVal xat_irvp_bclo_missing(auto pairs, auto descs, auto have) {
+  if (al_is_null(pairs)) {
+    return nullptr;
+  } else {
+    const auto p = al_head(pairs);
+    if ((!(al_is_null(al_get(descs, al_tail(p))))) && al_is_null(al_get(have, al_head(p)))) {
+      return al_head(p);
+    } else {
+      return xat_irvp_bclo_missing(al_tail(pairs), descs, have);
+    }
+  }
+}
+
+/// Parse top-level forms of `rel` under `root` and extract definitions named in `names`.
+// local
+// effects: !fs-ro
+[[nodiscard]] AlVal xat_irvp_read_defs(auto root, auto rel, auto names) {
+  return xat_irvp_defs(xa_std_parse_lisp(al_read_file(xat_path_join(root, rel))), names, nullptr);
+}
+
+/// Self-check for the Phase 0 compiler<->verifier helper-table parity helpers (both directions & empty-def refusal).
+// local
+[[nodiscard]] AlVal xat_irvp_selfcheck() {
+  const auto src_m = xat_irvp_strs(
+    xat_irvp_defs(
+      xa_std_parse_lisp("(def f () (or (equal x \"rt_a\") (equal x \"rt_b\")))"),
+      al_list("f"),
+      nullptr
+    ),
+    xat_irvp_rt_p,
+    AlMap{}
+  );
+  const auto irv_ok = al_put(al_put(AlMap{}, "rt_a", true), "rt_b", true);
+  const auto irv_miss = al_put(AlMap{}, "rt_a", true);
+  const auto irv_extra = al_put(al_put(al_put(AlMap{}, "rt_a", true), "rt_b", true), "rt_stale", true);
+  return xat_first_err(
+    al_list(
+      al_if(al_is_null(xat_irvp_first_missing(al_map_keys(src_m), irv_ok)), [&]() { return nullptr; }, [&]() { return "irv-parity false positive"; }),
+      al_if(al_equal(xat_irvp_first_missing(al_map_keys(src_m), irv_miss), "rt_b"), [&]() { return nullptr; }, [&]() { return "irv-parity missed dropped rt_b"; }),
+      al_if(al_equal(xat_irvp_first_missing(al_map_keys(irv_extra), src_m), "rt_stale"), [&]() { return nullptr; }, [&]() { return "irv-parity missed stale verifier helper"; }),
+      [&]() -> AlVal {
+        if (al_equal(xat_irvp_bclo_missing(
+          al_list(al_cons("foo", "rt_clo_foo")),
+          al_put(AlMap{}, "rt_clo_foo", true),
+          AlMap{}
+        ), "foo")) {
+          return nullptr;
+        } else {
+          return "irv-parity missed dropped builtin closure";
+        }
+      }()
+    )
+  );
+}
+
+/// Phase 0 compiler<->verifier helper-table parity gate: verifies bidirectional AArch64 nogc equality,
+/// x86-64 fpx-soft nogc coverage, and bclo builtin closure parity; fails closed on missing/empty defs.
+// effects: !fs-ro
+[[nodiscard]] AlVal xat_phase0_irv_parity(auto root) {
+  if ((!(al_truthy(xat_stat_exists(xat_path_join(root, "tools/ir_verify/xa_irv_a64_csp.aln"))))) ||
+    (!(al_truthy(xat_stat_exists(xat_path_join(root, "src/xa_be_a64_abi.aln")))))) {
+    return nullptr;
+  } else {
+    const auto a64_src = xat_irvp_strs(
+      al_append(xat_irvp_read_defs(root, "src/xa_be_a64_abi.aln", al_list("xa-be-a64-rt-nogc-p")), al_append(xat_irvp_read_defs(root, "src/xa_air.aln", al_list("xa-air-ffi-nogc-p")), xat_irvp_read_defs(
+        root,
+        "src/xa_comp_word.aln",
+        al_list("xa-word-rt-nogc-p", "xa-word-rt-fix-p", "xa-word-rt-bitop-p")
+      ))),
+      xat_irvp_rt_p,
+      AlMap{}
+    );
+    const auto a64_irv = xat_irvp_strs(
+      xat_irvp_read_defs(
+        root,
+        "tools/ir_verify/xa_irv_a64_csp.aln",
+        al_list("xav-a64-csp-rt-nogc-names")
+      ),
+      xat_irvp_rt_p,
+      AlMap{}
+    );
+    const auto m_a64 = xat_irvp_first_missing(al_map_keys(a64_src), a64_irv);
+    const auto x_a64 = xat_irvp_first_missing(al_map_keys(a64_irv), a64_src);
+    const auto fpx_src = xat_irvp_strs(
+      xat_irvp_read_defs(root, "src/xa_be_x64.aln", al_list("xa-be-x64-fpx-soft-nogc-p")),
+      xat_irvp_rt_p,
+      AlMap{}
+    );
+    const auto fpx_irv = xat_irvp_strs(
+      xat_irvp_read_defs(
+        root,
+        "tools/ir_verify/xa_irv_core.aln",
+        al_list("xav-rt-strict-noalloc-set")
+      ),
+      xat_irvp_rt_p,
+      AlMap{}
+    );
+    const auto m_fpx = xat_irvp_first_missing(al_map_keys(fpx_src), fpx_irv);
+    const auto bi_pairs = xat_irvp_bi_pairs(
+      xa_std_parse_lisp(al_read_file(xat_path_join(root, "src/xa_comp_mac.aln"))),
+      nullptr
+    );
+    const auto bclo_descs = xat_irvp_bclo_descs(
+      xat_irvp_read_defs(
+        root,
+        "src/xa_air_rt_link.aln",
+        al_list("xa-air-rt-bclo-table-a", "xa-air-rt-bclo-table-b")
+      ),
+      AlMap{}
+    );
+    const auto bclo_irv = xat_irvp_strs(
+      xat_irvp_read_defs(
+        root,
+        "tools/ir_verify/xa_irv_air.aln",
+        al_list("xav-air-builtin-clo-names")
+      ),
+      [=](auto s) -> AlVal {
+        return al_is_str(s);
+      },
+      AlMap{}
+    );
+    const auto m_bclo = xat_irvp_bclo_missing(bi_pairs, bclo_descs, bclo_irv);
+    if (al_len(a64_src) < int64_t{150}) {
+      return "failed to extract AArch64 nogc helpers from src/ (check predicate names)";
+    } else if (al_len(fpx_src) < int64_t{8}) {
+      return "failed to extract x86-64 fpx-soft nogc helpers from src/xa_be_x64.aln";
+    } else if (xat_list_len(bi_pairs) < int64_t{100}) {
+      return "failed to extract xa-builtin-info clauses from src/xa_comp_mac.aln";
+    } else if (al_len(bclo_descs) < int64_t{100}) {
+      return "failed to extract xa-air-rt-bclo-table descriptors from src/xa_air_rt_link.aln";
+    } else if (!al_is_null(m_a64)) {
+      return al_cat("tools/ir_verify/xa_irv_a64_csp.aln (xav-a64-csp-rt-nogc-names) missing compiler nogc helper: ", m_a64);
+    } else if (!al_is_null(x_a64)) {
+      return al_cat("tools/ir_verify/xa_irv_a64_csp.aln (xav-a64-csp-rt-nogc-names) has stale/unsound nogc helper absent from src/: ", x_a64);
+    } else if (!al_is_null(m_fpx)) {
+      return al_cat("tools/ir_verify/xa_irv_core.aln (xav-rt-strict-noalloc-set) missing fpx-soft nogc helper: ", m_fpx);
+    } else if (!al_is_null(m_bclo)) {
+      return al_cat("tools/ir_verify/xa_irv_air.aln (xav-air-builtin-clo-names) missing bclo builtin: ", m_bclo);
+    } else {
+      return nullptr;
+    }
+  }
+}
+
 /// Phase 0 unit self-test for the size ratchet lint and module-list parity helpers (positive and negative fixtures).
 [[nodiscard]] AlVal xat_phase0_size_lint_selfcheck() {
   const auto mk = "all:\nCOMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln obj_elf.aln)\nX := 1\n";
@@ -3235,7 +3549,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       al_if(al_is_null(xat_ms_diff(al_list("a", "b"), al_list("a"), int64_t{0})), [&]() { return "modlist diff missed a dropped module"; }, [&]() { return nullptr; }),
       xat_sl_selfcheck_schema(),
       xat_sl_selfcheck_caps(),
-      xat_sl_selfcheck_scan()
+      xat_sl_selfcheck_scan(),
+      xat_irvp_selfcheck()
     )
   );
 }
@@ -3503,6 +3818,27 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
               return xat_phase0_r2_lint(root);
             }
           }();
+          const auto irvp_err = [&]() -> AlVal {
+            if (al_truthy(dups) ||
+              al_truthy(w12_sc) ||
+              al_truthy(t7_sc) ||
+              al_truthy(t9a_sc) ||
+              al_truthy(t9b_sc) ||
+              al_truthy(t9c_sc) ||
+              al_truthy(t11_sc) ||
+              al_truthy(sl_sc) ||
+              al_truthy(obj_err) ||
+              al_truthy(embed_err) ||
+              al_truthy(rg_err) ||
+              al_truthy(ml_err) ||
+              al_truthy(t18_err) ||
+              al_truthy(size_err) ||
+              al_truthy(r2_err)) {
+              return nullptr;
+            } else {
+              return xat_phase0_irv_parity(root);
+            }
+          }();
           const auto sl_ms = xat_ms_since(t_sl);
           const auto ip = [&]() -> AlVal {
             if (al_truthy(dups) ||
@@ -3519,7 +3855,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
               al_truthy(ml_err) ||
               al_truthy(t18_err) ||
               al_truthy(size_err) ||
-              al_truthy(r2_err)) {
+              al_truthy(r2_err) ||
+              al_truthy(irvp_err)) {
               return nullptr;
             } else {
               return xat_phase0_init_prefix(comp);
@@ -3556,6 +3893,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             return al_cat("Phase 0 size ratchet (docs/REFACTORING-PLAN.md section 2): ", size_err);
           } else if (al_truthy(r2_err)) {
             return al_cat("Phase 0 R2 kind-64 / TC-offset lint: ", r2_err);
+          } else if (al_truthy(irvp_err)) {
+            return al_cat("Phase 0 compiler<->ir-verify helper-table parity: ", irvp_err);
           } else if (al_is_str(ip)) {
             return al_cat("Phase 0 init-prefix budget (docs/internals.md): ", ip);
           } else if (fcnt < int64_t{8}) {

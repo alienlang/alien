@@ -1022,14 +1022,13 @@ func xacActiveNonCompileFlag(_ opts: XacOpts) -> Any {
     }
 }
 
-/// Reject modes that do not compile user code through a verified native backend.
+/// Reject modes that do not compile user code through a verified backend.
 private func xacVerifyIrConflictErr(_ opts: XacOpts) -> Any {
     if opts["verify-ir"] != nil {
         let other = (xacActiveNonCompileFlag(opts) != nil ||
             (opts["check-only"] != nil ? "--check-only" : nil) != nil ||
             (opts["assemble"] != nil ? "--assemble" : nil) != nil ||
-            (opts["acr"] != nil ? "--acr" : nil) != nil ||
-            (xacWasmTargetP(opts) != nil ? "--target wasm32" : nil) != nil)
+            (opts["acr"] != nil ? "--acr" : nil) != nil)
         if other != nil {
             return ("cli", "--verify-ir cannot be combined with " + other)
         } else {

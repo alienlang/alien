@@ -255,7 +255,9 @@
         lastTs = now; badgeAcc += dtMs;
         if (badgeAcc >= 500) { fpsPill.textContent = pacer.formatBadge(); badgeAcc = 0; }
         const dtUs = Math.round(dtMs * 1000);
-        const padMask = pollGamepadMask();
+        const rawPad = pollGamepadMask();
+        // Remap canonical Gamepad mask (UP=1, DOWN=2, LEFT=4, RIGHT=8) to Aether Drift KEY_MAP (LEFT=1, RIGHT=2, UP=4, DOWN=8).
+        const padMask = ((rawPad & 4) ? 1 : 0) | ((rawPad & 8) ? 2 : 0) | ((rawPad & 1) ? 4 : 0) | ((rawPad & 2) ? 8 : 0) | (rawPad & 16);
         const padEdge = padMask & ~prevPadMask;
         prevPadMask = padMask;
         const kdAll = keysDown | padMask, kpAll = keysPressed | padEdge;

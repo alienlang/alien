@@ -186,19 +186,37 @@ export class AlienAudioRtEngine {
       }
     }
     if (this.ctx && this.ctx.state === 'suspended') {
-      try { this.ctx.resume(); } catch (_) {}
+      try { Promise.resolve(this.ctx.resume()).catch(() => {}); } catch (_) {}
     }
     if (!this._visBound && typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
       this._visBound = true;
-      document.addEventListener('visibilitychange', () => {
+      this._onVisibilityChange = () => {
         if (document.visibilityState === 'visible' && this.ctx && !this.muted && this.ctx.state === 'suspended') {
           try { Promise.resolve(this.ctx.resume()).catch(() => {}); } catch (_) {}
         }
-      });
+      };
+      document.addEventListener('visibilitychange', this._onVisibilityChange);
     }
     if (this.ctx && this.wasmModule && !this.workletNode) this._initWorklet();
     this.enabled = true;
     return !!this.ctx;
+  }
+
+  dispose() {
+    if (this._visBound && this._onVisibilityChange && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('visibilitychange', this._onVisibilityChange);
+    }
+    this._visBound = false;
+    this._onVisibilityChange = null;
+    if (this.workletNode) {
+      try { this.workletNode.disconnect(); } catch (_) {}
+      this.workletNode = null;
+      this.workletReady = false;
+    }
+    if (this.ctx && typeof this.ctx.close === 'function') {
+      try { Promise.resolve(this.ctx.close()).catch(() => {}); } catch (_) {}
+    }
+    this.ctx = null;
   }
 
   resetDedupe(epoch, commitSeq = -1) {

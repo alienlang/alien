@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 71 fns, 0 structs | 1 effectful]
+% [Alien pure view (erlang) | 91 fns, 0 structs | 2 effectful]
 -module(alien_mod).
--export([xa_be_wasm_push_cmp/6, xa_be_wasm_push_br_cond/5, xa_be_wasm_emit_tree/5, xa_be_wasm_diet_stub_specs/0, xa_be_wasm_diet_stub_body/2, xa_be_wasm_divrem_norm/4, xa_be_wasm_divrem_diet/5, xa_be_wasm_emit_loadx_diet/4, xa_be_wasm_fcmp_diet/4, xa_be_wasm_emit_storex_diet/4, xa_be_wasm_w256_fn/2, xa_be_wasm_vpair_plan/7, xa_be_wasm_emit_vpair/7, xa_be_wasm_nloops/4, xa_be_wasm_emit_nloop_br/5, xa_be_wasm_emit_nloop_back/5, xa_be_wasm_w256_selftest/0, xa_be_wasm_w256_selftest_cli/0, xa_be_wasm_gd_scan_blks/5, xa_be_wasm_gd_dst/1, xa_be_wasm_gd_tag_tail/2, xa_be_wasm_gd_err_str/1, xa_be_wasm_gd_prefix_rev/4, xa_be_wasm_gd_keep_tail/7, xa_be_wasm_gd_fresh/4, xa_be_wasm_diet_guards_mod/3]).
+-export([xa_be_wasm_push_cmp/6, xa_be_wasm_push_br_cond/5, xa_be_wasm_emit_tree/5, xa_be_wasm_diet_stub_specs/0, xa_be_wasm_diet_stub_body/2, xa_be_wasm_divrem_norm/4, xa_be_wasm_divrem_diet/5, xa_be_wasm_emit_loadx_diet/4, xa_be_wasm_fcmp_diet/4, xa_be_wasm_emit_storex_diet/4, xa_be_wasm_w256_fn/2, xa_be_wasm_vpair_plan/7, xa_be_wasm_emit_vpair/7, xa_be_wasm_nloops/4, xa_be_wasm_emit_nloop_br/5, xa_be_wasm_emit_nloop_back/5, xa_be_wasm_w256_selftest/0, xa_be_wasm_w256_selftest_cli/0, xa_be_wasm_gd_scan_blks/5, xa_be_wasm_gd_dst/1, xa_be_wasm_gd_tag_tail/2, xa_be_wasm_gd_err_str/1, xa_be_wasm_gd_prefix_rev/4, xa_be_wasm_gd_keep_tail/7, xa_be_wasm_gd_fresh/4, xa_be_wasm_diet_guards_mod/3, xa_be_wasm_verify_bin/1, xa_be_wasm_v_max_slots/1, xa_be_wasm_verify_ir_mod/3, xa_be_wasm_verify_bin_selftest_cli/0]).
 
 %% Push a pure unary op expression onto the Wasm stack; returns `(list acc mc valtype)`.
 % local
@@ -3387,6 +3387,704 @@ xa_be_wasm_diet_guards_mod(Lmod, Dm, DbgP) ->
         xa_air_mod_attrs(Lmod)
     ).
 
+%% Map Wasm section ID to its canonical Wasm spec order rank (0 for custom, -1 for unknown).
+% local
+xa_be_wasm_v_sec_rank(Id) ->
+    case (Id =:= 0) of
+        true -> 0;
+        false -> case ((Id >= 1) andalso (Id =< 5)) of
+            true -> Id;
+            false -> case (Id =:= 13) of
+                true -> 6;
+                false -> case ((Id >= 6) andalso (Id =< 9)) of
+                    true -> al_wrap((Id + 1));
+                    false -> case (Id =:= 12) of
+                        true -> 11;
+                        false -> case (Id =:= 10) of
+                            true -> 12;
+                            false -> case (Id =:= 11) of
+                                true -> 13;
+                                false -> -1
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Decode an unsigned LEB128 integer (up to 5 bytes, <= 2^32-1) from byte vector `bv[pos..end)`; returns `(val . next-pos)` or error string.
+% local
+xa_be_wasm_v_uleb(Bv, Pos, End, Sh, Acc) ->
+    case (Pos >= End) of
+        true -> "truncated ULEB128";
+        false -> case (Sh > 28) of
+            true -> "overlong ULEB128 (>5 bytes)";
+            false -> B = al_at(Bv, Pos),
+            Lo = (B band 127),
+            V = (Acc bor al_wrap((Lo bsl (Sh band 63)))),
+            case ((Sh =:= 28) andalso (Lo >= 16)) of
+                true -> "ULEB128 exceeds u32";
+                false -> case ((B band 128) =:= 0) of
+                    true -> al_cons(V, al_wrap((Pos + 1)));
+                    false -> xa_be_wasm_v_uleb(Bv, al_wrap((Pos + 1)), End, al_wrap((Sh + 7)), V)
+                end
+            end
+        end
+    end.
+
+%% Decode a signed LEB128 i32 immediate (up to 5 bytes, validating 5th-byte sign bits) from `bv[pos..end)`.
+% local
+xa_be_wasm_v_sleb32(Bv, Pos, End, Sh, Acc) ->
+    case (Pos >= End) of
+        true -> "truncated SLEB128";
+        false -> case (Sh > 28) of
+            true -> "overlong SLEB128 (>5 bytes)";
+            false -> B = al_at(Bv, Pos),
+            Lo = (B band 127),
+            V = (Acc bor al_wrap((Lo bsl (Sh band 63)))),
+            case ((Sh =:= 28) andalso (not ((B band 128) =:= 0))) of
+                true -> "overlong SLEB128 (>5 bytes)";
+                false -> case ((Sh =:= 28) andalso (not (((B band 120) =:= 0) orelse ((B band 120) =:= 120)))) of
+                    true -> "SLEB128 5th byte has invalid sign extension bits";
+                    false -> case ((B band 128) =:= 0) of
+                        true -> Ns = al_wrap((Sh + 7)),
+                        Sv = case (Sh =:= 28) of
+                            true -> U32 = (V band 4294967295),
+                            case (not ((B band 8) =:= 0)) of
+                                true -> (U32 - 4294967296);
+                                false -> U32
+                            end;
+                            false -> case ((Ns < 32) andalso (not ((B band 64) =:= 0))) of
+                                true -> al_wrap((V - al_wrap((1 bsl (Ns band 63)))));
+                                false -> V
+                            end
+                        end,
+                        al_cons(Sv, al_wrap((Pos + 1)));
+                        false -> xa_be_wasm_v_sleb32(Bv, al_wrap((Pos + 1)), End, al_wrap((Sh + 7)), V)
+                    end
+                end
+            end
+        end
+    end.
+
+%% True when `vt` is a valid Wasm value type byte (i32/i64/f32/f64/v128/funcref/externref).
+% local
+xa_be_wasm_v_valtype_p(Vt) ->
+    ((Vt =:= 127) orelse
+        (Vt =:= 126) orelse
+        (Vt =:= 125) orelse
+        (Vt =:= 124) orelse
+        (Vt =:= 123) orelse
+        (Vt =:= 112) orelse
+        (Vt =:= 111)).
+
+%% Skip `rem` local-declaration `(count, valtype)` entries inside a Wasm Code body; validates each valtype byte.
+% local
+xa_be_wasm_v_skip_locals(Bv, Pos, End, Rem) ->
+    case (Rem =< 0) of
+        true -> Pos;
+        false ->
+            Cr = xa_be_wasm_v_uleb(Bv, Pos, End, 0, 0),
+            case is_list(Cr) of
+                true -> Cr;
+                false ->
+                    P1 = al_cdr(Cr),
+                    case (P1 >= End) of
+                        true -> "truncated local valtype in Code body";
+                        false -> case (not al_truthy(xa_be_wasm_v_valtype_p(al_at(Bv, P1)))) of
+                            true -> ("invalid local valtype byte " ++ al_str(al_at(Bv, P1)));
+                            false -> xa_be_wasm_v_skip_locals(Bv, al_wrap((P1 + 1)), End, al_wrap((Rem - 1)))
+                        end
+                    end
+            end
+    end.
+
+%% Skip `rem` ULEB128 type indices inside the Wasm Function section and verify exact section boundary.
+% local
+xa_be_wasm_v_func_sec(Bv, Pos, End, Rem) ->
+    case (Rem =< 0) of
+        true ->
+            case (Pos =:= End) of
+                true -> nil;
+                false -> "trailing bytes in Function section"
+            end;
+        false ->
+            Tr = xa_be_wasm_v_uleb(Bv, Pos, End, 0, 0),
+            case is_list(Tr) of
+                true -> ("Function section type index: " ++ Tr);
+                false -> xa_be_wasm_v_func_sec(Bv, al_cdr(Tr), End, al_wrap((Rem - 1)))
+            end
+    end.
+
+%% Verify Wasm limits `(flag min [max])` at `bv[pos..end)` with upper bound `max-lim`; returns `(min . next-pos)` or error string.
+% local
+xa_be_wasm_v_limits(Bv, Pos, End, AllowShared, MaxLim) ->
+    case (Pos >= End) of
+        true -> "truncated limits flag";
+        false ->
+            Fl = al_at(Bv, Pos),
+            HasMax = case (Fl =:= 1) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case al_truthy(AllowShared) of true -> (Fl =:= 3); false -> nil end
+            end,
+            OkFl = case (Fl =:= 0) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case (Fl =:= 1) of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            case al_truthy(AllowShared) of true -> (Fl =:= 3); false -> nil end
+                    end
+            end,
+            case (not al_truthy(OkFl)) of
+                true -> ("invalid limits flag " ++ al_str(Fl));
+                false ->
+                    Rmin = xa_be_wasm_v_uleb(Bv, al_wrap((Pos + 1)), End, 0, 0),
+                    case is_list(Rmin) of
+                        true -> ("limits min: " ++ Rmin);
+                        false -> case (al_car(Rmin) > MaxLim) of
+                            true -> ("limits min exceeds " ++ al_str(MaxLim));
+                            false -> case (not al_truthy(HasMax)) of
+                                true -> al_cons(al_car(Rmin), al_cdr(Rmin));
+                                false -> Rmax = xa_be_wasm_v_uleb(Bv, al_cdr(Rmin), End, 0, 0),
+                                case is_list(Rmax) of
+                                    true -> ("limits max: " ++ Rmax);
+                                    false -> case (al_car(Rmax) > MaxLim) of
+                                        true -> ("limits max exceeds " ++ al_str(MaxLim));
+                                        false -> case (al_car(Rmin) > al_car(Rmax)) of
+                                            true -> "limits min exceeds max";
+                                            false -> al_cons(al_car(Rmin), al_cdr(Rmax))
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+            end
+    end.
+
+%% Skip a UTF-8 length-prefixed name in `bv[pos..end)`; returns next offset or error string.
+% local
+xa_be_wasm_v_skip_name(Bv, Pos, End) ->
+    Lr = xa_be_wasm_v_uleb(Bv, Pos, End, 0, 0),
+    case is_list(Lr) of
+        true -> ("import name: " ++ Lr);
+        false ->
+            P1 = al_wrap((al_cdr(Lr) + al_car(Lr))),
+            case (P1 > End) of
+                true -> "import name overruns section";
+                false -> P1
+            end
+    end.
+
+%% Parse `rem` Import section entries (`id == 2`), extracting imported memory `min-pages` when kind == 2.
+% local
+xa_be_wasm_v_imports(Bv, Pos, End, Rem, ImpMin) ->
+    case (Rem =< 0) of
+        true ->
+            case (Pos =:= End) of
+                true -> [ImpMin];
+                false -> "trailing bytes in Import section"
+            end;
+        false ->
+            P1 = xa_be_wasm_v_skip_name(Bv, Pos, End),
+            case is_list(P1) of
+                true -> P1;
+                false ->
+                    P2 = xa_be_wasm_v_skip_name(Bv, P1, End),
+                    case is_list(P2) of
+                        true -> P2;
+                        false -> case (P2 >= End) of
+                            true -> "truncated import descriptor";
+                            false -> Kind = al_at(Bv, P2),
+                            P3 = al_wrap((P2 + 1)),
+                            case (Kind =:= 0) of
+                                true -> Tr = xa_be_wasm_v_uleb(Bv, P3, End, 0, 0),
+                                case is_list(Tr) of
+                                    true -> Tr;
+                                    false -> xa_be_wasm_v_imports(Bv, al_cdr(Tr), End, al_wrap((Rem - 1)), ImpMin)
+                                end;
+                                false -> case (Kind =:= 1) of
+                                    true -> case (P3 >= End) of
+                                        true -> "truncated table import";
+                                        false ->
+                                            Lr = xa_be_wasm_v_limits(Bv, al_wrap((P3 + 1)), End, nil, 4294967295),
+                                            case is_list(Lr) of
+                                                true -> Lr;
+                                                false -> xa_be_wasm_v_imports(Bv, al_cdr(Lr), End, al_wrap((Rem - 1)), ImpMin)
+                                            end
+                                    end;
+                                    false -> case (Kind =:= 2) of
+                                        true -> Lr_1 = xa_be_wasm_v_limits(Bv, P3, End, true, 65536),
+                                        case is_list(Lr_1) of
+                                            true -> Lr_1;
+                                            false -> xa_be_wasm_v_imports(Bv, al_cdr(Lr_1), End, al_wrap((Rem - 1)), al_car(Lr_1))
+                                        end;
+                                        false -> case (Kind =:= 3) of
+                                            true -> case (al_wrap((P3 + 2)) > End) of
+                                                true -> "truncated global import";
+                                                false -> case (not al_truthy(xa_be_wasm_v_valtype_p(al_at(Bv, P3)))) of
+                                                    true -> "invalid global import valtype";
+                                                    false -> case ((not (al_at(Bv, al_wrap((P3 + 1))) =:= 0)) andalso (not (al_at(Bv, al_wrap((P3 + 1))) =:= 1))) of
+                                                        true -> "invalid global import mutability flag";
+                                                        false -> xa_be_wasm_v_imports(Bv, al_wrap((P3 + 2)), End, al_wrap((Rem - 1)), ImpMin)
+                                                    end
+                                                end
+                                            end;
+                                            false -> case (Kind =:= 4) of
+                                                true -> case (P3 >= End) of
+                                                    true -> "truncated tag import";
+                                                    false ->
+                                                        Tr_1 = xa_be_wasm_v_uleb(Bv, al_wrap((P3 + 1)), End, 0, 0),
+                                                        case is_list(Tr_1) of
+                                                            true -> Tr_1;
+                                                            false -> xa_be_wasm_v_imports(Bv, al_cdr(Tr_1), End, al_wrap((Rem - 1)), ImpMin)
+                                                        end
+                                                end;
+                                                false -> ("unknown import kind " ++ al_str(Kind))
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+            end
+    end.
+
+%% Verify all `rem` function bodies in Wasm Code section `bv[pos..end)`: exact framing, valid locals, trailing `0x0B` (`end`).
+% local
+xa_be_wasm_v_code_bodies(Bv, Pos, End, Rem, Idx) ->
+    case (Rem =< 0) of
+        true ->
+            case (Pos =:= End) of
+                true -> nil;
+                false -> "trailing bytes in Wasm Code section"
+            end;
+        false ->
+            Sr = xa_be_wasm_v_uleb(Bv, Pos, End, 0, 0),
+            case is_list(Sr) of
+                true -> ("Code body " ++ (al_str(Idx) ++ (": " ++ Sr)));
+                false ->
+                    Bsz = al_car(Sr),
+                    Bstart = al_cdr(Sr),
+                    Bend = al_wrap((Bstart + Bsz)),
+                    case ((Bsz =< 0) orelse (Bend > End)) of
+                        true -> ("Code body " ++ (al_str(Idx) ++ " size out of section bounds"));
+                        false -> case (not (al_at(Bv, al_wrap((Bend - 1))) =:= 11)) of
+                            true -> ("Code body " ++ (al_str(Idx) ++ " missing trailing 0x0B end opcode"));
+                            false -> Lr = xa_be_wasm_v_uleb(Bv, Bstart, Bend, 0, 0),
+                            case is_list(Lr) of
+                                true -> ("Code body " ++ (al_str(Idx) ++ (" locals: " ++ Lr)));
+                                false ->
+                                    Pcode = xa_be_wasm_v_skip_locals(Bv, al_cdr(Lr), Bend, al_car(Lr)),
+                                    case is_list(Pcode) of
+                                        true -> ("Code body " ++ (al_str(Idx) ++ (": " ++ Pcode)));
+                                        false -> case (Pcode >= Bend) of
+                                            true -> ("Code body " ++ (al_str(Idx) ++ " has empty instruction stream"));
+                                            false -> xa_be_wasm_v_code_bodies(Bv, Bend, End, al_wrap((Rem - 1)), al_wrap((Idx + 1)))
+                                        end
+                                    end
+                            end
+                        end
+                    end
+            end
+    end.
+
+%% Verify Wasm Memory section (`id == 5`) limits: returns `(min-pages . nil)` or error string.
+% local
+xa_be_wasm_v_memory(Bv, Pos, End) ->
+    Cr = xa_be_wasm_v_uleb(Bv, Pos, End, 0, 0),
+    case is_list(Cr) of
+        true -> ("Memory section: " ++ Cr);
+        false -> case (not (al_car(Cr) =:= 1)) of
+            true -> "Memory section must declare exactly 1 memory";
+            false -> Lr = xa_be_wasm_v_limits(Bv, al_cdr(Cr), End, true, 65536),
+            case is_list(Lr) of
+                true -> ("Memory section: " ++ Lr);
+                false -> case (not (al_cdr(Lr) =:= End)) of
+                    true -> "trailing bytes in Memory section";
+                    false -> [al_car(Lr)]
+                end
+            end
+        end
+    end.
+
+%% Verify active Data segments (`id == 11`) stay within initial memory `min-bytes` (`min-pages * 65536`); returns nil or error string.
+% local
+xa_be_wasm_v_datas(Bv, Pos, End, Rem, MinBytes, Idx) ->
+    case (Rem =< 0) of
+        true ->
+            case (Pos =:= End) of
+                true -> nil;
+                false -> "trailing bytes in Data section"
+            end;
+        false ->
+            Fr = xa_be_wasm_v_uleb(Bv, Pos, End, 0, 0),
+            case is_list(Fr) of
+                true -> ("Data segment " ++ (al_str(Idx) ++ (": " ++ Fr)));
+                false -> case (not (al_car(Fr) =:= 0)) of
+                    true -> ("Data segment " ++ (al_str(Idx) ++ " unsupported non-active flag"));
+                    false -> case ((al_cdr(Fr) >= End) orelse (not (al_at(Bv, al_cdr(Fr)) =:= 65))) of
+                        true -> ("Data segment " ++ (al_str(Idx) ++ " expected i32.const offset expression"));
+                        false -> Or1 = xa_be_wasm_v_sleb32(Bv, al_wrap((al_cdr(Fr) + 1)), End, 0, 0),
+                        case is_list(Or1) of
+                            true -> ("Data segment " ++ (al_str(Idx) ++ (" offset: " ++ Or1)));
+                            false -> case ((al_cdr(Or1) >= End) orelse (not (al_at(Bv, al_cdr(Or1)) =:= 11))) of
+                                true -> ("Data segment " ++ (al_str(Idx) ++ " offset expr missing 0x0B end"));
+                                false -> Lr = xa_be_wasm_v_uleb(Bv, al_wrap((al_cdr(Or1) + 1)), End, 0, 0),
+                                case is_list(Lr) of
+                                    true -> ("Data segment " ++ (al_str(Idx) ++ (" len: " ++ Lr)));
+                                    false ->
+                                        Off = al_car(Or1),
+                                        Dlen = al_car(Lr),
+                                        Dend = al_wrap((al_cdr(Lr) + Dlen)),
+                                        case (Off < 0) of
+                                            true -> ("Data segment " ++ (al_str(Idx) ++ " has negative i32 offset"));
+                                            false -> case (Dend > End) of
+                                                true -> ("Data segment " ++ (al_str(Idx) ++ " payload out of section bounds"));
+                                                false -> case ((MinBytes >= 0) andalso ((Off + Dlen) > MinBytes)) of
+                                                    true -> ("Data segment " ++ (al_str(Idx) ++ " exceeds initial memory min-pages limit"));
+                                                    false -> xa_be_wasm_v_datas(Bv, Dend, End, al_wrap((Rem - 1)), MinBytes, al_wrap((Idx + 1)))
+                                                end
+                                            end
+                                        end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Walk all Wasm sections in `bv[pos..n)` checking canonical order, Function/Code count parity, Code bodies, Imports, Memory, and Data.
+% local
+xa_be_wasm_v_secs(Bv, Pos, N, PrevRk, Nfunc, Ncode, MinPages) ->
+    case (Pos =:= N) of
+        true -> case ((Nfunc > 0) andalso (not (Nfunc =:= Ncode))) of
+            true -> ("Function section count (" ++ (al_str(Nfunc) ++ (") != Code section count (" ++ (al_str(Ncode) ++ ")"))));
+            false -> case ((Nfunc =< 0) andalso (Ncode > 0)) of
+                true -> "Code section present without Function section";
+                false -> nil
+            end
+        end;
+        false -> Id = al_at(Bv, Pos),
+        Rk = xa_be_wasm_v_sec_rank(Id),
+        Sr = xa_be_wasm_v_uleb(Bv, al_wrap((Pos + 1)), N, 0, 0),
+        case (Rk < 0) of
+            true -> ("unknown Wasm section id " ++ al_str(Id));
+            false -> case ((Rk > 0) andalso (Rk =< PrevRk)) of
+                true -> ("Wasm section id " ++ (al_str(Id) ++ " violates canonical section order"));
+                false -> case is_list(Sr) of
+                    true -> ("section " ++ (al_str(Id) ++ (" size: " ++ Sr)));
+                    false -> Sz = al_car(Sr),
+                    P0 = al_cdr(Sr),
+                    P1 = al_wrap((P0 + Sz)),
+                    Nrk = case (Rk > 0) of
+                        true -> Rk;
+                        false -> PrevRk
+                    end,
+                    case (P1 > N) of
+                        true -> ("section " ++ (al_str(Id) ++ " overruns EOF"));
+                        false -> case (Id =:= 2) of
+                            true -> Ir = xa_be_wasm_v_uleb(Bv, P0, P1, 0, 0),
+                            case is_list(Ir) of
+                                true -> ("Import section: " ++ Ir);
+                                false ->
+                                    Imr = xa_be_wasm_v_imports(Bv, al_cdr(Ir), P1, al_car(Ir), MinPages),
+                                    case is_list(Imr) of
+                                        true -> Imr;
+                                        false -> xa_be_wasm_v_secs(Bv, P1, N, Nrk, Nfunc, Ncode, al_car(Imr))
+                                    end
+                            end;
+                            false -> case (Id =:= 3) of
+                                true -> Fr = xa_be_wasm_v_uleb(Bv, P0, P1, 0, 0),
+                                case is_list(Fr) of
+                                    true -> ("Function section: " ++ Fr);
+                                    false ->
+                                        Ferr = xa_be_wasm_v_func_sec(Bv, al_cdr(Fr), P1, al_car(Fr)),
+                                        case (not (Ferr =:= nil orelse Ferr =:= [])) of
+                                            true -> Ferr;
+                                            false -> xa_be_wasm_v_secs(Bv, P1, N, Nrk, al_car(Fr), Ncode, MinPages)
+                                        end
+                                end;
+                                false -> case (Id =:= 5) of
+                                    true -> Mr = xa_be_wasm_v_memory(Bv, P0, P1),
+                                    case is_list(Mr) of
+                                        true -> Mr;
+                                        false -> xa_be_wasm_v_secs(Bv, P1, N, Nrk, Nfunc, Ncode, al_car(Mr))
+                                    end;
+                                    false -> case (Id =:= 10) of
+                                        true -> Cr = xa_be_wasm_v_uleb(Bv, P0, P1, 0, 0),
+                                        case is_list(Cr) of
+                                            true -> ("Code section: " ++ Cr);
+                                            false ->
+                                                Berr = xa_be_wasm_v_code_bodies(Bv, al_cdr(Cr), P1, al_car(Cr), 0),
+                                                case (not (Berr =:= nil orelse Berr =:= [])) of
+                                                    true -> Berr;
+                                                    false -> xa_be_wasm_v_secs(Bv, P1, N, Nrk, Nfunc, al_car(Cr), MinPages)
+                                                end
+                                        end;
+                                        false -> case (Id =:= 11) of
+                                            true -> Dr = xa_be_wasm_v_uleb(Bv, P0, P1, 0, 0),
+                                            case is_list(Dr) of
+                                                true -> ("Data section: " ++ Dr);
+                                                false ->
+                                                    Derr = xa_be_wasm_v_datas(
+                                                        Bv,
+                                                        al_cdr(Dr),
+                                                        P1,
+                                                        al_car(Dr),
+                                                        case (MinPages >= 0) of
+                                                            true -> (MinPages * 65536);
+                                                            false -> -1
+                                                        end,
+                                                        0
+                                                    ),
+                                                    case (not (Derr =:= nil orelse Derr =:= [])) of
+                                                        true -> Derr;
+                                                        false -> xa_be_wasm_v_secs(Bv, P1, N, Nrk, Nfunc, Ncode, MinPages)
+                                                    end
+                                            end;
+                                            false -> xa_be_wasm_v_secs(Bv, P1, N, Nrk, Nfunc, Ncode, MinPages)
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Convert string bytes `s[i..n)` into a byte vector for `xa-be-wasm-verify-bin`.
+% local
+xa_be_wasm_v_str_to_vec(S, I, N, Acc) ->
+    case (I >= N) of
+        true -> xa_air_list_to_vec(lists:reverse(Acc));
+        false -> xa_be_wasm_v_str_to_vec(S, al_wrap((I + 1)), N, al_cons(al_at(S, I), Acc))
+    end.
+
+%% Independently verify a Wasm32 binary byte list or string; returns nil on pass or an error description string.
+xa_be_wasm_verify_bin(Bytes) ->
+    Bv = case is_list(Bytes) of
+        true ->
+            N = al_len(Bytes),
+            xa_be_wasm_v_str_to_vec(Bytes, 0, N, nil);
+        false -> xa_air_list_to_vec(Bytes)
+    end,
+    N_1 = al_len(Bv),
+    case (N_1 < 8) of
+        true -> "Wasm binary shorter than 8-byte header";
+        false -> case (not ((al_at(Bv, 0) =:= 0) andalso
+            (al_at(Bv, 1) =:= 97) andalso
+            (al_at(Bv, 2) =:= 115) andalso
+            (al_at(Bv, 3) =:= 109) andalso
+            (al_at(Bv, 4) =:= 1) andalso
+            (al_at(Bv, 5) =:= 0) andalso
+            (al_at(Bv, 6) =:= 0) andalso
+            (al_at(Bv, 7) =:= 0))) of
+            true -> "invalid Wasm magic/version header";
+            false -> xa_be_wasm_v_secs(Bv, 8, N_1, 0, -1, -1, -1)
+        end
+    end.
+
+%% Independently bound every lowered user AIR-L function's total `val` SSA defs against target shadow-stack `max-slots`.
+% local
+xa_be_wasm_v_count_vals(Ks, Vt, N) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> N;
+        false -> case al_truthy(xa_be_wasm_val_p(al_car(Ks), Vt)) of
+            true -> xa_be_wasm_v_count_vals(al_cdr(Ks), Vt, al_wrap((N + 1)));
+            false -> xa_be_wasm_v_count_vals(al_cdr(Ks), Vt, N)
+        end
+    end.
+
+%% Verify every lowered user AIR-L function's worst-case shadow-stack demand fits within `max-slots`.
+% local
+xa_be_wasm_v_shadow_fns(Fns, MaxSlots) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> nil;
+        false ->
+            F = al_car(Fns),
+            Vt = xa_air_fn_valtbl(F),
+            Nv = xa_be_wasm_v_count_vals(maps:keys(Vt), Vt, 0),
+            case (Nv > MaxSlots) of
+                true ->
+                    Blks = xa_air_fn_blocks(F),
+                    Nb = xa_air_v_nblks(Blks),
+                    Cfg = xa_be_wasm_cfg_info(Blks, Vt),
+                    Livein = xa_be_wasm_live_fix(al_nth(2, Cfg), #{}, Nb),
+                    Across = xa_be_wasm_across_all(Blks, al_nth(2, Cfg), Livein, 0, Nb, Vt, #{}, #{}),
+                    Sr = xa_be_wasm_assign_slots(maps:keys(Across), Across, #{}, 0),
+                    case (al_cdr(Sr) > MaxSlots) of
+                        true -> ("function " ++ (al_str(xa_air_fn_name(F)) ++ (" requires " ++ (al_str(al_cdr(Sr)) ++ (" shadow slots exceeding target cap " ++ al_str(MaxSlots))))));
+                        false -> xa_be_wasm_v_shadow_fns(al_cdr(Fns), MaxSlots)
+                    end;
+                false -> xa_be_wasm_v_shadow_fns(al_cdr(Fns), MaxSlots)
+            end
+    end.
+
+%% Compute the target shadow-stack slot cap for Wasm options context `mc` (default 61,438; compact 8,190).
+xa_be_wasm_v_max_slots(Mc) ->
+    al_wrap(((al_wrap((xa_be_wasm_shadow_hi(Mc) - xa_be_wasm_shadow_soft())) bsr 4) - 2)).
+
+%% Fail-closed `--verify-ir` post-lowering gate for Wasm32: bounds lowered functions' shadow frames against the target's actual shadow stack and independently verifies emitted `.wasm` binary structure.
+xa_be_wasm_verify_ir_mod(Ufns, WasmBytes, Mc) ->
+    MaxSlots = xa_be_wasm_v_max_slots(Mc),
+    Serr = xa_be_wasm_v_shadow_fns(Ufns, MaxSlots),
+    Berr = case (Serr =:= nil orelse Serr =:= []) of
+        true -> xa_be_wasm_verify_bin(WasmBytes);
+        false -> Serr
+    end,
+    case (not (Berr =:= nil orelse Berr =:= [])) of
+        true -> error(("Wasm --verify-ir failed: " ++ Berr));
+        false -> true
+    end.
+
+%% CLI self-test (`--call xa-be-wasm-verify-bin-selftest-cli`) verifying valid Wasm, 10 binary mutants, and shadow-slot cap enforcement.
+% !caps: (!io !try)
+xa_be_wasm_verify_bin_selftest_cli() ->
+    Valid = [
+        0,
+        97,
+        115,
+        109,
+        1,
+        0,
+        0,
+        0,
+        1,
+        4,
+        1,
+        96,
+        0,
+        0,
+        3,
+        2,
+        1,
+        0,
+        5,
+        4,
+        1,
+        1,
+        2,
+        4,
+        10,
+        4,
+        1,
+        2,
+        0,
+        11,
+        11,
+        7,
+        1,
+        0,
+        65,
+        16,
+        11,
+        1,
+        42
+    ],
+    BadMagic = [0, 97, 115, 108, 1, 0, 0, 0],
+    BadTrunc = [0, 97, 115, 109, 1, 0, 0, 0, 1, 10, 1, 96],
+    BadOrder = [0, 97, 115, 109, 1, 0, 0, 0, 3, 2, 1, 0, 1, 4, 1, 96, 0, 0],
+    BadCount = [0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 3, 2, 0, 0, 10, 4, 1, 2, 0, 11],
+    BadEnd = [0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 10, 4, 1, 2, 0, 1],
+    BadMem = [0, 97, 115, 109, 1, 0, 0, 0, 5, 4, 1, 1, 8, 4],
+    BadSleb5 = [0, 97, 115, 109, 1, 0, 0, 0, 5, 4, 1, 1, 2, 4, 11, 11, 1, 0, 65, 255, 255, 255, 255, 64, 11, 1, 42],
+    BadDmin = [0, 97, 115, 109, 1, 0, 0, 0, 5, 4, 1, 1, 1, 4, 11, 9, 1, 0, 65, 128, 128, 4, 11, 1, 42],
+    BadFtrail = [0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 3, 1, 0, 99, 10, 4, 1, 2, 0, 11],
+    BadLtype = [0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 10, 6, 1, 4, 1, 1, 99, 11],
+    CapDef = xa_be_wasm_v_max_slots(al_put(#{}, "wo", #{})),
+    CapCmp = xa_be_wasm_v_max_slots(al_put(#{}, "wo", al_put(#{}, "compact", true))),
+    PrSh = xa_air_parse_mod(
+        [
+            'air-module',
+            m,
+            [
+                func,
+                live4,
+                [[a, val], [b, val], [c, val], [d, val]],
+                '->',
+                [val],
+                [attrs, [effects, alloc]],
+                [
+                    block,
+                    entry,
+                    [[a, val], [b, val], [c, val], [d, val]],
+                    ['=', [r, val], ['call.rt', [sym, rt_b_cons], a, b]],
+                    ['=', [r2, val], ['call.rt', [sym, rt_b_cons], r, c]],
+                    ['=', [r3, val], ['call.rt', [sym, rt_b_cons], r2, d]],
+                    [ret, r3]
+                ]
+            ]
+        ]
+    ),
+    FnsSh = case al_truthy(xa_air_err_p(PrSh)) of
+        true -> nil;
+        false -> xa_air_mod_funcs(al_cdr(PrSh))
+    end,
+    ShRej = case (FnsSh =:= nil orelse FnsSh =:= []) of
+        true -> nil;
+        false -> xa_be_wasm_v_shadow_fns(FnsSh, 1)
+    end,
+    ShOk = case (FnsSh =:= nil orelse FnsSh =:= []) of
+        true -> "parse-err";
+        false -> xa_be_wasm_v_shadow_fns(FnsSh, 2)
+    end,
+    IrvBad = al_try(fun() -> xa_be_wasm_verify_ir_mod(nil, BadEnd, al_put(#{}, "wo", #{})) end),
+    Ok = (al_null(xa_be_wasm_verify_bin(Valid)) andalso
+        is_list(xa_be_wasm_verify_bin(BadMagic)) andalso
+        is_list(xa_be_wasm_verify_bin(BadTrunc)) andalso
+        is_list(xa_be_wasm_verify_bin(BadOrder)) andalso
+        is_list(xa_be_wasm_verify_bin(BadCount)) andalso
+        is_list(xa_be_wasm_verify_bin(BadEnd)) andalso
+        is_list(xa_be_wasm_verify_bin(BadMem)) andalso
+        is_list(xa_be_wasm_verify_bin(BadSleb5)) andalso
+        is_list(xa_be_wasm_verify_bin(BadDmin)) andalso
+        is_list(xa_be_wasm_verify_bin(BadFtrail)) andalso
+        is_list(xa_be_wasm_verify_bin(BadLtype)) andalso
+        (CapCmp < CapDef) andalso
+        is_list(ShRej) andalso
+        (string_find(ShRej, "shadow slots exceeding target cap", 0) >= 0) andalso
+        (ShOk =:= nil orelse ShOk =:= []) andalso
+        (al_at(IrvBad, 0) =:= err)),
+    case al_truthy(Ok) of
+        true ->
+            print("[PASS] xa-be-wasm-verify-bin positive + 10 binary mutants + shadow-slot cap reject/fallback"),
+            0;
+        false ->
+            print(
+                ("[FAIL] xa-be-wasm-verify-bin self-test failed: " ++ format_sexp(
+                    [
+                        v,
+                        xa_be_wasm_verify_bin(Valid),
+                        dmin,
+                        xa_be_wasm_verify_bin(BadDmin),
+                        sleb,
+                        xa_be_wasm_verify_bin(BadSleb5),
+                        ft,
+                        xa_be_wasm_verify_bin(BadFtrail),
+                        lt,
+                        xa_be_wasm_verify_bin(BadLtype),
+                        pr,
+                        al_car(PrSh),
+                        rej,
+                        ShRej,
+                        ok,
+                        ShOk,
+                        irv,
+                        IrvBad
+                    ]
+                ))
+            ),
+            1
+    end.
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
@@ -3402,6 +4100,16 @@ al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_at(nil, _) -> nil;
+al_at({al_vec, L}, I) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L);
+al_at(L, I) when is_list(L) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L).
 
 al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
 al_put({al_vec, L}, I, V) ->
@@ -3437,6 +4145,11 @@ al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
 al_str(X) when is_atom(X) -> atom_to_list(X);
 al_str(X) when is_list(X) -> X;
 al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_try(Thunk) ->
+    try {al_vec, [ok, Thunk()]}
+    catch _:Reason -> {al_vec, [err, Reason]}
+    end.
 
 al_pairp([_ | _]) -> true;
 al_pairp(_) -> false.

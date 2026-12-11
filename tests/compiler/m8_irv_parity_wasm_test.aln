@@ -1,0 +1,98 @@
+#!/usr/bin/env alien-run
+;;; tests/compiler/m8_irv_parity_wasm_test.aln -- Verifies Wasm32 --verify-ir end-to-end (AIR + target-sized
+;;; shadow-stack cap enforcement + independent binary section/function/code-framing/memory/data verifier with
+;;; 10 negative binary mutants + shadow-slot cap reject/fallback + privileged-FFI control/reject test).
+
+(import str :as s)
+(import sh :as sh)
+
+;; Print one test result line and return 0 on pass, 1 on failure.
+(def- report ((ok bool) (label str) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) 0)
+    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+
+;; Build a realistic multi-function Wasm32 program exercising closures, typed vectors, loops, and GC safepoints.
+(def- wasm-fixture-src () -> str
+  (string-join
+    (list
+      "(def- init-u8 ((i i64) (n i64) (u !u8-vec)) -> !u8-vec"
+      "  (if (fx>= i n) u (init-u8 (fx+ i 1) n (u8-vec-set u i (fxand (fx+ (fx* i 13) 7) 255)))))"
+      "(def- sum-u8 ((i i64) (n i64) (u u8-vec) (acc i64)) -> i64"
+      "  (if (fx>= i n) acc (sum-u8 (fx+ i 1) n u (fx+ acc (u8-vec-ref u i)))))"
+      "(def- mk-list ((n i64) (acc (list i64))) -> (list i64)"
+      "  (if (fx<= n 0) acc (mk-list (fx- n 1) (cons n acc))))"
+      "(def- sum-list ((xs (list i64)) (acc i64)) -> i64"
+      "  (if (null xs) acc (sum-list (cdr xs) (fx+ acc (car xs)))))"
+      "(def xa-cli-main () -> i64 !io"
+      "  (let* ((u (init-u8 0 64 (u8-vec-make 64 0)))"
+      "         (s1 (sum-u8 0 64 u 0))"
+      "         (s2 (sum-list (reverse (mk-list 50 nil)) 0)))"
+      "    (print (cat \"WIRV:\" (str s1) \":\" (str s2))) 0))")
+    "\n"))
+
+;; Entry point: verify wasm32 --verify-ir positive/negative cases and binary mutant selftest.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((alien "./build/alien")
+        (comp "./build/alien-compiler"))
+    (if (or (not (sh/exec-p alien)) (not (sh/exec-p comp)))
+      (progn (print "[FAIL] m8_irv_parity_wasm_test requires ./build/alien and ./build/alien-compiler") 1)
+      (let* ((tdir (sh/mktemp-dir "m8_irv_wasm"))
+             (fp (sh/path-join tdir "app.aln"))
+             (_w (write-file fp (wasm-fixture-src)))
+             (bw (sh/path-join tdir "app.wasm"))
+             (bwc (sh/path-join tdir "app_cmp.wasm"))
+             (bwg (sh/path-join tdir "app_dbg.wasm"))
+             (bweb (sh/path-join tdir "app_web.wasm"))
+             (r1 (sh/exec-cmd (list alien "--target" "wasm32-wasi" "-O2" "--verify-ir" "--file" fp "--out-obj" bw) ""))
+             (r2 (sh/exec-cmd (list alien "--target" "wasm32-wasi" "-O2" "--wasm-compact" "--verify-ir" "--file" fp "--out-obj" bwc) ""))
+             (r3 (sh/exec-cmd (list alien "--target" "wasm32-wasi" "-O2" "-g" "--verify-ir" "--file" fp "--out-obj" bwg) ""))
+             (r4 (sh/exec-cmd (list alien "--target" "wasm32-web" "-O2" "--verify-ir" "--file" fp "--out-obj" bweb) ""))
+             (bwimp (sh/path-join tdir "app_imp.wasm"))
+             (r4b (sh/exec-cmd (list alien "--target" "wasm32-web" "-O2" "--wasm-import-memory" "--verify-ir" "--file" fp "--out-obj" bwimp) ""))
+             (f1 (report (fx= (vec-ref r1 0) 0) "wasm32-wasi -O2 --verify-ir compile" (vec-ref r1 2)))
+             (f2 (report (fx= (vec-ref r2 0) 0) "wasm32-wasi -O2 --wasm-compact --verify-ir compile" (vec-ref r2 2)))
+             (f3 (report (fx= (vec-ref r3 0) 0) "wasm32-wasi -O2 -g --verify-ir compile" (vec-ref r3 2)))
+             (f4 (report (and (fx= (vec-ref r4 0) 0) (fx= (vec-ref r4b 0) 0))
+                         "wasm32-web -O2 --verify-ir & --wasm-import-memory --verify-ir compile"
+                         (cat (vec-ref r4 2) " " (vec-ref r4b 2))))
+             (rs (sh/exec-cmd (list comp "--call" "xa-be-wasm-verify-bin-selftest-cli") ""))
+             (f5 (report (and (fx= (vec-ref rs 0) 0) (s/contains (vec-ref rs 1) "[PASS]"))
+                         "xa-be-wasm-verify-bin positive + 10 negative binary mutants"
+                         (cat (vec-ref rs 1) (vec-ref rs 2))))
+             (node (sh/which "node"))
+             (f6 (cond
+                   ((fx> (fx+ f1 (fx+ f2 (fx+ f3 f4))) 0) 0)
+                   ((null node) (progn (print "[SKIP] wasm32 --verify-ir node runtime parity: node not found") 0))
+                   (t
+                    (let* ((js "const fs=require('fs'),{WASI}=require('wasi');(async()=>{const b=fs.readFileSync(process.argv[1]);if(!WebAssembly.validate(b))process.exit(2);const w=new WASI({version:'preview1',args:['m']});const m=await WebAssembly.compile(b);const inst=await WebAssembly.instantiate(m,{wasi_snapshot_preview1:w.wasiImport});w.start(inst);})();")
+                           (jv "const fs=require('fs');if(!WebAssembly.validate(fs.readFileSync(process.argv[1])))process.exit(2);console.log('VALID');")
+                           (n1 (sh/exec-cmd (list node "-e" js bw) ""))
+                           (n2 (sh/exec-cmd (list node "-e" js bwc) ""))
+                           (n3 (sh/exec-cmd (list node "-e" js bwg) ""))
+                           (n4 (sh/exec-cmd (list node "-e" jv bweb) ""))
+                           (o1 (s/trim (vec-ref n1 1)))
+                           (o2 (s/trim (vec-ref n2 1)))
+                           (o3 (s/trim (vec-ref n3 1)))
+                           (o4 (s/trim (vec-ref n4 1))))
+                      (report (and (fx= (vec-ref n1 0) 0) (fx= (vec-ref n2 0) 0)
+                                   (fx= (vec-ref n3 0) 0) (fx= (vec-ref n4 0) 0)
+                                   (equal o1 "WIRV:7712:1275") (equal o2 o1) (equal o3 o1) (equal o4 "VALID"))
+                              "wasm32 --verify-ir WebAssembly.validate + exact Node WASI execution (default/compact/-g/web)"
+                              (cat "o1=" o1 " o2=" o2 " o3=" o3 " o4=" o4))))))
+             (fp-priv (sh/path-join tdir "priv.aln"))
+             (_wp (write-file fp-priv "(extern-c host-fn \"host_fn\" ((x i64)) -> i64)\n(def xa-cli-main () -> i64 !ffi (host-fn 1))\n"))
+             (bpriv-ctl (sh/path-join tdir "priv_ctl.wasm"))
+             (rpriv-ctl (sh/exec-cmd (list alien "--target" "wasm32-web" "--file" fp-priv "--out-obj" bpriv-ctl) ""))
+             (bpriv (sh/path-join tdir "priv.wasm"))
+             (rpriv (sh/exec-cmd (list alien "--target" "wasm32-web" "--verify-ir" "--file" fp-priv "--out-obj" bpriv) ""))
+             (f7 (report (and (fx= (vec-ref rpriv-ctl 0) 0) (sh/file-p bpriv-ctl)
+                              (not (fx= (vec-ref rpriv 0) 0)) (not (sh/file-p bpriv))
+                              (s/contains (cat (vec-ref rpriv 1) (vec-ref rpriv 2)) "AIR"))
+                         "wasm32-web extern-c succeeds without --verify-ir and fails closed in AIR verifier with --verify-ir"
+                         (cat "ctl_rc=" (str (vec-ref rpriv-ctl 0)) " v_rc=" (str (vec-ref rpriv 0)) " err=" (vec-ref rpriv 2))))
+             (fails (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 f7))))))))
+        (if (fx= fails 0) (sh/rm-rf tdir) (print (cat "[INFO] kept failing artifacts in " tdir)))
+        (print (cat "=== m8_irv_parity_wasm_test: " (if (fx= fails 0) "PASS" "FAIL")
+                    " (" (str fails) " failures) ==="))
+        (if (fx= fails 0) 0 1)))))

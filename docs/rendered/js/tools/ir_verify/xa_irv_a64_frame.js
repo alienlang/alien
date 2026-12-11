@@ -1829,11 +1829,9 @@ function xavA64InstPolicyErr(ins, st, fnEntries, localLbls, strictP, fnName, idx
 
 /**
  * Result and multi-value publication check at a function exit `what` (`ret-m` is the function's verified GPR return lane
- * mask, 1 for single-value or `(1 << K) - 1` for bound AIR-L `raw-mv`): non-`ret` exits reject any active MV publication
- * or forward (`mv-bad-pub`, `mv-pub-chk`, `mv-fwd`); `ret` rejects `mv-bad-pub`, checks every returned lane (`x0`,
- * published MV lanes, forwarded overwritten lanes `fwd-chk`, and `raw-mv` lanes) holds no tracked pointer, and checks
- * `x0`, published MV lanes, and `fwd-chk` lanes hold no call-clobbered dead register (enforcing `cd-m` on `raw-mv`
- * `x1..x7` awaits fixing the AArch64 peephole `seen-clr` DCE bug on `raw-mv` `ret`).
+ * mask, 1 for single-value or `(1 << K) - 1` for bound AIR-L `raw-mv`): non-`ret` exits reject any active MV publication;
+ * `ret` rejects `mv-bad-pub` and checks every returned lane (`x0`, published MV lanes, forwarded overwritten lanes
+ * `fwd-chk`, and `raw-mv` lanes) holds neither a tracked pointer nor a call-clobbered dead register (`cd-m`).
  */
 /** @param {readonly unknown[]} st @param {string} what @param {bigint} retM @returns {string} */
 function xavA64ExitPtrErr(st, what, retM) {
@@ -1853,7 +1851,7 @@ function xavA64ExitPtrErr(st, what, retM) {
     const mvM = (pubM | fwdM);
     const chkM = ((1n | (retM & 255n)) | mvM);
     const pm = (chkM & xavA64AllPtrMask(st));
-    const cm = ((1n | mvM) & al_at(st, 33n));
+    const cm = (chkM & al_at(st, 33n));
     if ((!(pm === 0n))) {
       return (what + " returns a frame/stack/TC pointer in x" + al_str(xavFirstBitLoop(pm, 0n)));
     } else if ((!(cm === 0n))) {
