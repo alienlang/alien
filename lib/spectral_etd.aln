@@ -154,89 +154,144 @@
       (if (or (f64= b 0.0) (f64= a 0.0)) (cons a 0.0)
         (cons (f64* a (math/cos b)) (f64* a (math/sin b))))))
 
-  ;; Sum phi_j(z) = sum z^k / (k+j)! without allocating a pair for each Taylor term.
-  (def- phi-terms ((x f64) (y f64) (j i64) (k i64) (a f64) (b f64) (u f64) (v f64)) -> C
-    (if (fx= k 19) (cons u v)
+  ;; Sum phi_j(z) = sum z^k / (k+j)! without allocating pairs, returning (u, v) via out[slot..slot+1].
+  (def- phi-terms ((x f64) (y f64) (j i64) (k i64) (a f64) (b f64) (u f64) (v f64) (slot i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= k 19) (f64-vec-set (f64-vec-set out slot u) (fx+ slot 1) v)
       (let* ((s (f64/ 1.0 (f64 (fx+ k j))))
              (re (f64* (f64- (f64* a x) (f64* b y)) s))
              (im (f64* (f64+ (f64* a y) (f64* b x)) s)))
-        (phi-terms x y j (fx+ k 1) re im (f64+ u re) (f64+ v im)))))
-
-  ;; Seed the removable-singularity expansion at 1/j!.
-  (def- phi-series ((z C) (j i64) (initial f64)) -> C
-    (phi-terms (car z) (cdr z) j 1 initial 0.0 initial 0.0))
-
-  ;; Store the four quadrature integrands together to share the exponentials and reciprocal.
-  (struct Weights (q C) (f1 C) (f2 C) (f3 C))
-
-  ;; Express the Kassam-Trefethen rational formulas in the entire phi-function basis.
-  (def- combine-phi ((q C) (p1 C) (p2 C) (p3 C)) -> Weights
-    (let ((four (cscale p3 4.0)))
-      (make-weights q (c+ (c- p1 (cscale p2 3.0)) four) (c- p2 (cscale p3 2.0)) (c- four p2))))
+        (phi-terms x y j (fx+ k 1) re im (f64+ u re) (f64+ v im) slot out))))
 
   ;; Bound the exponential correction without squaring either potentially huge lane.
   (def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
 
   ;; Bound |exp(z)| times |z| before dropping the exponential corrections on the far left.
-  (def- exp-negligible? ((z C) (e C)) -> bool
-    (and (not (f64> (car z) -40.0))
-         (or (and (f64= (car e) 0.0) (f64= (cdr e) 0.0))
-             (f64< (f64* (f64+ (f64* -1.0 (car z)) (fabs (cdr z)))
-                         (f64+ (fabs (car e)) (fabs (cdr e)))) 1.0e-17))))
+  (def- exp-negligible? ((zr f64) (zi f64) (er f64) (ei f64)) -> bool
+    (and (not (f64> zr -40.0))
+         (or (and (f64= er 0.0) (f64= ei 0.0))
+             (f64< (f64* (f64+ (f64* -1.0 zr) (fabs zi))
+                         (f64+ (fabs er) (fabs ei))) 1.0e-17))))
 
-  ;; Factor the inverse powers before combining terms. In stiff decay f1/f2 are O(z^-2), not O(z^-1).
-  (def- inverse-weights ((z C) (e C) (eh C)) -> Weights
-    (let* ((inv (cinv z)) (inv2 (c* inv inv)) (one (cons 1.0 0.0))
-           (four (cscale inv 4.0)) (two (cscale inv 2.0))
-           (q (c* (c- eh one) inv))
-           (a (cscale (c* (c+ one four) inv2) -1.0))
-           (b (c* (c+ one two) inv2))
-           (c (cscale (c* (c+ one (c* (c+ (cons 3.0 0.0) four) inv)) inv) -1.0)))
-      (if (exp-negligible? z e) (make-weights q a b c)
-        (make-weights q
-          (c+ a (c* (c* e inv) (c+ one (c* (c+ (cons -3.0 0.0) four) inv))))
-          (c+ b (c* (c* e inv2) (c- one two)))
-          (c+ c (c* (c* e inv2) (c- four one)))))))
+  ;; Accumulate the four Kassam-Trefethen weights at (zr, zi) directly into acc[0..7] with zero pair allocations.
+  (def- add-acc8 ((acc !f64-vec) (qr f64) (qi f64) (ar f64) (ai f64) (br f64) (bi f64) (cr f64) (ci f64)) -> !f64-vec
+    (let* ((v0 (f64+ (f64-vec-ref acc 0) qr)) (v1 (f64+ (f64-vec-ref acc 1) qi))
+           (v2 (f64+ (f64-vec-ref acc 2) ar)) (v3 (f64+ (f64-vec-ref acc 3) ai))
+           (v4 (f64+ (f64-vec-ref acc 4) br)) (v5 (f64+ (f64-vec-ref acc 5) bi))
+           (v6 (f64+ (f64-vec-ref acc 6) cr)) (v7 (f64+ (f64-vec-ref acc 7) ci)))
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set acc
+          0 v0) 1 v1) 2 v2) 3 v3) 4 v4) 5 v5) 6 v6) 7 v7)))
 
-  ;; A circle can cross zero even when its center is nonzero. Use the analytic series there.
-  (def- integrand ((z C) (e C) (eh C)) -> Weights
-    (if (and (f64> (car z) -1.0) (f64< (car z) 1.0) (f64> (cdr z) -1.0) (f64< (cdr z) 1.0)
-             (f64< (f64+ (f64* (car z) (car z)) (f64* (cdr z) (cdr z))) 1.0))
-      (combine-phi (cscale (phi-series (cscale z 0.5) 1 1.0) 0.5)
-        (phi-series z 1 1.0) (phi-series z 2 0.5) (phi-series z 3 0.16666666666666666))
-      (inverse-weights z e eh)))
+  ;; Unboxed inverse-power Kassam-Trefethen weights matching c+/c-/c*/cinv algebra with zero cons allocations.
+  (def- inverse-weights-add ((zr f64) (zi f64) (er f64) (ei f64) (ehr f64) (ehi f64) (acc !f64-vec)) -> !f64-vec
+    (let* ((ax (fabs zr)) (ay (fabs zi)) (s (if (f64> ax ay) ax ay))
+           (u (f64/ zr s)) (v (f64/ zi s)) (d (f64+ (f64* u u) (f64* v v)))
+           (ir (f64/ (f64/ u d) s)) (ii (f64/ (f64/ (f64- 0.0 v) d) s))
+           (i2r (f64- (f64* ir ir) (f64* ii ii))) (i2i (f64* 2.0 (f64* ir ii)))
+           (qr (f64- (f64* (f64- ehr 1.0) ir) (f64* ehi ii)))
+           (qi (f64+ (f64* (f64- ehr 1.0) ii) (f64* ehi ir)))
+           (o4r (f64+ 1.0 (f64* 4.0 ir))) (o4i (f64* 4.0 ii))
+           (ar (f64* -1.0 (f64- (f64* o4r i2r) (f64* o4i i2i))))
+           (ai (f64* -1.0 (f64+ (f64* o4r i2i) (f64* o4i i2r))))
+           (o2r (f64+ 1.0 (f64* 2.0 ir))) (o2i (f64* 2.0 ii))
+           (br (f64- (f64* o2r i2r) (f64* o2i i2i)))
+           (bi (f64+ (f64* o2r i2i) (f64* o2i i2r)))
+           (t34r (f64+ 3.0 (f64* 4.0 ir))) (t34i (f64* 4.0 ii))
+           (c1r (f64+ 1.0 (f64- (f64* t34r ir) (f64* t34i ii))))
+           (c1i (f64+ (f64* t34r ii) (f64* t34i ir)))
+           (cr (f64* -1.0 (f64- (f64* c1r ir) (f64* c1i ii))))
+           (ci (f64* -1.0 (f64+ (f64* c1r ii) (f64* c1i ir)))))
+      (if (exp-negligible? zr zi er ei)
+        (add-acc8 acc qr qi ar ai br bi cr ci)
+        (let* ((e1r (f64- (f64* er ir) (f64* ei ii))) (e1i (f64+ (f64* er ii) (f64* ei ir)))
+               (e2r (f64- (f64* er i2r) (f64* ei i2i))) (e2i (f64+ (f64* er i2i) (f64* ei i2r)))
+               (m34r (f64+ -3.0 (f64* 4.0 ir))) (m34i (f64* 4.0 ii))
+               (p1r (f64+ 1.0 (f64- (f64* m34r ir) (f64* m34i ii))))
+               (p1i (f64+ (f64* m34r ii) (f64* m34i ir)))
+               (ar1 (f64+ ar (f64- (f64* e1r p1r) (f64* e1i p1i))))
+               (ai1 (f64+ ai (f64+ (f64* e1r p1i) (f64* e1i p1r))))
+               (m2r (f64- 1.0 (f64* 2.0 ir))) (m2i (f64- 0.0 (f64* 2.0 ii)))
+               (br1 (f64+ br (f64- (f64* e2r m2r) (f64* e2i m2i))))
+               (bi1 (f64+ bi (f64+ (f64* e2r m2i) (f64* e2i m2r))))
+               (f4r (f64- (f64* 4.0 ir) 1.0)) (f4i (f64* 4.0 ii))
+               (cr1 (f64+ cr (f64- (f64* e2r f4r) (f64* e2i f4i))))
+               (ci1 (f64+ ci (f64+ (f64* e2r f4i) (f64* e2i f4r)))))
+          (add-acc8 acc qr qi ar1 ai1 br1 bi1 cr1 ci1)))))
 
-  ;; Cache the contour shifts and their exponentials once per integration.
-  (struct Root (shift C) (e C) (eh C))
+  ;; Analytic series inside the unit disk |z| < 1 accumulating directly into acc[0..7].
+  (def- series-weights-add ((zr f64) (zi f64) (acc !f64-vec) (tmp !f64-vec)) -> !f64-vec
+    (let* (((t0 !f64-vec) (phi-terms (f64* zr 0.5) (f64* zi 0.5) 1 1 1.0 0.0 1.0 0.0 0 tmp))
+           ((t1 !f64-vec) (phi-terms zr zi 1 1 1.0 0.0 1.0 0.0 2 t0))
+           ((t2 !f64-vec) (phi-terms zr zi 2 1 0.5 0.0 0.5 0.0 4 t1))
+           ((t3 !f64-vec) (phi-terms zr zi 3 1 0.16666666666666666 0.0 0.16666666666666666 0.0 6 t2))
+           (qr (f64* (f64-vec-ref t3 0) 0.5)) (qi (f64* (f64-vec-ref t3 1) 0.5))
+           (p1r (f64-vec-ref t3 2)) (p1i (f64-vec-ref t3 3))
+           (p2r (f64-vec-ref t3 4)) (p2i (f64-vec-ref t3 5))
+           (p3r (f64-vec-ref t3 6)) (p3i (f64-vec-ref t3 7))
+           (f4r (f64* p3r 4.0)) (f4i (f64* p3i 4.0)))
+      (add-acc8 acc qr qi
+        (f64+ (f64- p1r (f64* p2r 3.0)) f4r) (f64+ (f64- p1i (f64* p2i 3.0)) f4i)
+        (f64- p2r (f64* p3r 2.0)) (f64- p2i (f64* p3i 2.0))
+        (f64- f4r p2r) (f64- f4i p2i))))
 
-  ;; Place the conjugate pairs in mirrored order so the real branch can sum only the first half.
-  (def- roots-loop ((i i64) (acc (list Root))) -> (list Root)
-    (if (fx< i 0) acc
+  ;; Pack the 32 mirrored contour roots into one flat 192-lane f64-vec: [sr, si, er, ei, ehr, ehi] per root.
+  (def- init-roots-flat ((i i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i 32) out
       (let* ((j (if (fx< i 16) i (fx- 31 i))) (theta (f64* 0.19634954084936207 (f64+ (f64 j) 0.5)))
-             (s (math/sin theta)) (z (cons (math/cos theta) (if (fx< i 16) s (f64- 0.0 s)))))
-        (roots-loop (fx- i 1) (cons (make-root z (cexp z) (cexp (cscale z 0.5))) acc)))))
+             (sr (math/cos theta)) (s0 (math/sin theta)) (si (if (fx< i 16) s0 (f64- 0.0 s0)))
+             (ea (math/exp sr)) (er (if (or (f64= si 0.0) (f64= ea 0.0)) ea (f64* ea (math/cos si))))
+             (ei (if (or (f64= si 0.0) (f64= ea 0.0)) 0.0 (f64* ea (math/sin si))))
+             (hsr (f64* sr 0.5)) (hsi (f64* si 0.5))
+             (ha (math/exp hsr)) (ehr (if (or (f64= hsi 0.0) (f64= ha 0.0)) ha (f64* ha (math/cos hsi))))
+             (ehi (if (or (f64= hsi 0.0) (f64= ha 0.0)) 0.0 (f64* ha (math/sin hsi))))
+             (b (fx* i 6)))
+        (init-roots-flat (fx+ i 1)
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out
+            b sr) (fx+ b 1) si) (fx+ b 2) er) (fx+ b 3) ei) (fx+ b 4) ehr) (fx+ b 5) ehi)))))
 
-  ;; Split exp(z+r) into exp(z)exp(r) so adding the shift cannot lose bits of a large phase.
-  (def- contour ((z C) (e C) (eh C) (roots (list Root)) (left i64) (sum Weights)) -> Weights
-    (if (fx= left 0) sum
-      (let* ((k (car roots)) (w (integrand (c+ z (root-shift k)) (c* e (root-e k)) (c* eh (root-eh k)))))
-        (contour z e eh (cdr roots) (fx- left 1)
-          (make-weights (c+ (weights-q sum) (weights-q w)) (c+ (weights-f1 sum) (weights-f1 w))
-                        (c+ (weights-f2 sum) (weights-f2 w)) (c+ (weights-f3 sum) (weights-f3 w)))))))
+  ;; Evaluate the 16-point (real) or 32-point (complex) Kassam-Trefethen contour directly into acc[0..7].
+  (def- contour-flat ((x f64) (y f64) (er0 f64) (ei0 f64) (ehr0 f64) (ehi0 f64)
+                      (roots f64-vec) (i i64) (cnt i64) (acc !f64-vec)) -> !f64-vec
+    (if (fx>= i cnt) acc
+      (let* ((b (fx* i 6))
+             (zr (f64+ x (f64-vec-ref roots b))) (zi (f64+ y (f64-vec-ref roots (fx+ b 1))))
+             (rer (f64-vec-ref roots (fx+ b 2))) (rei (f64-vec-ref roots (fx+ b 3)))
+             (rhr (f64-vec-ref roots (fx+ b 4))) (rhi (f64-vec-ref roots (fx+ b 5)))
+             (er (f64- (f64* er0 rer) (f64* ei0 rei))) (ei (f64+ (f64* er0 rei) (f64* ei0 rer)))
+             (ehr (f64- (f64* ehr0 rhr) (f64* ehi0 rhi))) (ehi (f64+ (f64* ehr0 rhi) (f64* ehi0 rhr)))
+             ((a1 !f64-vec)
+              (if (and (f64> zr -1.0) (f64< zr 1.0) (f64> zi -1.0) (f64< zi 1.0)
+                       (f64< (f64+ (f64* zr zr) (f64* zi zi)) 1.0))
+                (series-weights-add zr zi acc (f64-vec-make 8 0.0))
+                (inverse-weights-add zr zi er ei ehr ehi acc))))
+        (contour-flat x y er0 ei0 ehr0 ehi0 roots (fx+ i 1) cnt a1))))
 
-  ;; Divide quadrature by its sample count, imposing reality for paired contours.
-  (def- average ((a C) (dt f64) (real? bool)) -> C
-    (if real? (cons (f64* (f64* (car a) 0.0625) dt) 0.0)
-      (cscale (cscale a 0.03125) dt)))
-
-  ;; The analytic zero limit is classical RK4. For nonzero symbols use the full contour.
-  (def- weights ((z C) (dt f64) (roots (list Root))) -> Weights
-    (let ((zero (cons 0.0 0.0)) (real? (f64= (cdr z) 0.0)))
-      (if (and real? (f64= (car z) 0.0))
-        (let ((h6 (cons (f64/ dt 6.0) 0.0))) (make-weights (cons (f64* dt 0.5) 0.0) h6 h6 h6))
-        (let* ((v (contour z (cexp z) (cexp (cscale z 0.5)) roots (if real? 16 32) (make-weights zero zero zero zero))))
-          (make-weights (average (weights-q v) dt real?) (average (weights-f1 v) dt real?)
-            (average (weights-f2 v) dt real?) (average (weights-f3 v) dt real?))))))
+  ;; Compute the 4 complex ETD weights for symbol (x, y) into an 8-lane f64-vec: [qr, qi, f1r, f1i, f2r, f2i, f3r, f3i].
+  (def- weights-vec ((x f64) (y f64) (dt f64) (roots f64-vec)) -> f64-vec
+    (let ((real? (f64= y 0.0)))
+      (if (and real? (f64= x 0.0))
+        (let ((h6 (f64/ dt 6.0)))
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 8 0.0)
+            0 (f64* dt 0.5)) 2 h6) 4 h6) 6 h6))
+        (let* ((ea (math/exp x)) (er0 (if (or real? (f64= ea 0.0)) ea (f64* ea (math/cos y))))
+               (ei0 (if (or real? (f64= ea 0.0)) 0.0 (f64* ea (math/sin y))))
+               (hx (f64* x 0.5)) (hy (f64* y 0.5))
+               (ha (math/exp hx)) (ehr0 (if (or real? (f64= ha 0.0)) ha (f64* ha (math/cos hy))))
+               (ehi0 (if (or real? (f64= ha 0.0)) 0.0 (f64* ha (math/sin hy))))
+               ((s !f64-vec) (contour-flat x y er0 ei0 ehr0 ehi0 roots 0 (if real? 16 32) (f64-vec-make 8 0.0)))
+               (s0 (f64-vec-ref s 0)) (s1 (f64-vec-ref s 1)) (s2 (f64-vec-ref s 2)) (s3 (f64-vec-ref s 3))
+               (s4 (f64-vec-ref s 4)) (s5 (f64-vec-ref s 5)) (s6 (f64-vec-ref s 6)) (s7 (f64-vec-ref s 7)))
+          (if real?
+            (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set s
+              0 (f64* (f64* s0 0.0625) dt)) 1 0.0)
+              2 (f64* (f64* s2 0.0625) dt)) 3 0.0)
+              4 (f64* (f64* s4 0.0625) dt)) 5 0.0)
+              6 (f64* (f64* s6 0.0625) dt)) 7 0.0)
+            (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set s
+              0 (f64* (f64* s0 0.03125) dt)) 1 (f64* (f64* s1 0.03125) dt))
+              2 (f64* (f64* s2 0.03125) dt)) 3 (f64* (f64* s3 0.03125) dt))
+              4 (f64* (f64* s4 0.03125) dt)) 5 (f64* (f64* s5 0.03125) dt))
+              6 (f64* (f64* s6 0.03125) dt)) 7 (f64* (f64* s7 0.03125) dt)))))))
 
   ;; Limit the phase to the accurately reduced range of the pure trigonometric implementation.
   (def- phase? ((a f64)) -> bool (and (spde-finite? a) (not (f64< a -1048574.0)) (not (f64> a 1048574.0))))
@@ -244,17 +299,15 @@
   ;; Leave one unit of exponent headroom for the complex integration circle.
   (def- center? ((a f64) (b f64)) -> bool (and (spde-finite? a) (not (f64> a 705.0)) (phase? b)))
 
-  ;; Reject a coefficient rather than letting a non-finite value enter a stage.
-  (def- cfinite? ((a C)) -> bool (and (spde-finite? (car a)) (spde-finite? (cdr a))))
-
   ;; Expose the four scalar contour weights in Q, f1, f2, f3 order for independent checks.
   (def spde-etd-weights ((lr f64) (li f64) (dt f64)) -> (r/Result (list C) str)
     (let* ((x (f64* lr dt)) (y (f64* li dt)))
       (if (not (and (spde-positive? dt) (center? x y))) (r/Err "spectral PDE: invalid ETD symbol or time step")
-        (let* ((w (weights (cons x y) dt (roots-loop 31 nil)))
-               (q (weights-q w)) (f1 (weights-f1 w)) (f2 (weights-f2 w)) (f3 (weights-f3 w)))
-          (if (and (cfinite? q) (cfinite? f1) (cfinite? f2) (cfinite? f3))
-            (r/Ok (list q f1 f2 f3)) (r/Err "spectral PDE: ETD weight overflow"))))))
+        (let ((w (weights-vec x y dt (init-roots-flat 0 (f64-vec-make 192 0.0)))))
+          (if (spde-finite-vector? w)
+            (r/Ok (list (cons (f64-vec-ref w 0) (f64-vec-ref w 1)) (cons (f64-vec-ref w 2) (f64-vec-ref w 3))
+                        (cons (f64-vec-ref w 4) (f64-vec-ref w 5)) (cons (f64-vec-ref w 6) (f64-vec-ref w 7))))
+            (r/Err "spectral PDE: ETD weight overflow"))))))
 
   ;; One reusable spectral diagonal, distinct from a checked FFT result.
   (struct Diag (re f64-vec) (im f64-vec))
@@ -275,33 +328,33 @@
   (def- diagonal ((n i64) (op (fn (i64) C))) -> Diag
     (build-diag op 0 n (f64-vec-make n 0.0) (f64-vec-make n 0.0)))
 
-  ;; Contour weights of an accepted symbol, reusing an earlier mode's weights for the same real symbol (the
-  ;; contour is a pure function of z; map keys merge -0.0 with 0.0, whose weights are identical).
-  (def- memo-weights ((x f64) (y f64) (h f64) (roots (list Root)) (memo (map f64 Weights))) -> (pair Weights (map f64 Weights))
+  ;; Contour weights of an accepted symbol, memoizing repeated real symbols in flat 8-lane f64-vecs.
+  (def- memo-weights ((x f64) (y f64) (h f64) (roots f64-vec) (memo (map f64 f64-vec))) -> (pair f64-vec (map f64 f64-vec))
     (cond
-      ((not (f64= y 0.0)) (cons (weights (cons x y) h roots) memo))
+      ((not (f64= y 0.0)) (cons (weights-vec x y h roots) memo))
       ((has memo x) (cons (get memo x) memo))
-      (t (let ((w (weights (cons x y) h roots))) (cons w (put memo x w))))))
+      (t (let ((w (weights-vec x y h roots))) (cons w (put memo x w))))))
 
   ;; Fill all four weight diagonals in one pass over the symbols.
-  (def- weight-diags ((lr f64-vec) (li f64-vec) (h f64) (roots (list Root)) (memo (map f64 Weights))
+  (def- weight-diags ((lr f64-vec) (li f64-vec) (h f64) (roots f64-vec) (memo (map f64 f64-vec))
                       (i i64) (n i64) (qr !f64-vec) (qi !f64-vec) (ar !f64-vec) (ai !f64-vec)
                       (br !f64-vec) (bi !f64-vec) (cr !f64-vec) (ci !f64-vec)) -> (r/Result (list Diag) str)
     (if (fx= i n) (r/Ok (list (make-diag qr qi) (make-diag ar ai) (make-diag br bi) (make-diag cr ci)))
       (let* ((x (f64* h (at lr i))) (y (f64* h (at li i))))
         (if (not (center? x y)) (r/Err "spectral PDE: invalid ETD symbol or time step")
-          (let* ((wm (memo-weights x y h roots memo)) (w (car wm)) (q (weights-q w)) (a (weights-f1 w))
-                 (b (weights-f2 w)) (c (weights-f3 w)))
-            (if (and (cfinite? q) (cfinite? a) (cfinite? b) (cfinite? c))
-              (weight-diags lr li h roots (cdr wm) (fx+ i 1) n (put qr i (car q)) (put qi i (cdr q))
-                (put ar i (car a)) (put ai i (cdr a)) (put br i (car b)) (put bi i (cdr b))
-                (put cr i (car c)) (put ci i (cdr c)))
+          (let* ((wm (memo-weights x y h roots memo)) (w (car wm)))
+            (if (spde-finite-vector? w)
+              (weight-diags lr li h roots (cdr wm) (fx+ i 1) n
+                (f64-vec-set qr i (f64-vec-ref w 0)) (f64-vec-set qi i (f64-vec-ref w 1))
+                (f64-vec-set ar i (f64-vec-ref w 2)) (f64-vec-set ai i (f64-vec-ref w 3))
+                (f64-vec-set br i (f64-vec-ref w 4)) (f64-vec-set bi i (f64-vec-ref w 5))
+                (f64-vec-set cr i (f64-vec-ref w 6)) (f64-vec-set ci i (f64-vec-ref w 7)))
               (r/Err "spectral PDE: ETD weight overflow")))))))
 
   ;; Build integrating factors only after the contour pass validates every mode.
   (def- plan ((lr f64-vec) (li f64-vec) (dt f64) (n i64)) -> (r/Result EtPlan str)
     (ok-let
-      ((ws (weight-diags lr li dt (roots-loop 31 nil) (map) 0 n
+      ((ws (weight-diags lr li dt (init-roots-flat 0 (f64-vec-make 192 0.0)) (map) 0 n
              (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0)
              (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0))))
       (r/Ok (make-etplan
@@ -474,14 +527,14 @@
              (m0 (fx+ i0 imst)) (m1 (fx+ i1 imst)) (m2 (fx+ i2 imst)) (m3 (fx+ i3 imst))
              (b1r (f64-vec-ref buf i2)) (b1i (f64-vec-ref buf m2))
              (a1r (f64- (f64* b1r c) (f64* b1i s))) (a1i (f64+ (f64* b1r s) (f64* b1i c)))
-             (b2r (f64-vec-ref buf i1)) (b2i (f64-vec-ref buf m1))
-             (a2r (f64* sgn b2i)) (a2i (f64* (f64- 0.0 sgn) b2r))
              (b3r (f64-vec-ref buf i3)) (b3i (f64-vec-ref buf m3))
              (a3r (f64- (f64* (f64- 0.0 c) b3r) (f64* b3i s))) (a3i (f64+ (f64* b3r s) (f64* (f64- 0.0 c) b3i)))
-             (a0r (f64-vec-ref buf i0)) (a0i (f64-vec-ref buf m0))
-             (t0r (f64+ a0r a2r)) (t0i (f64+ a0i a2i)) (t1r (f64- a0r a2r)) (t1i (f64- a0i a2i))
              (t2r (f64+ a1r a3r)) (t2i (f64+ a1i a3i))
-             (t3r (f64* sgn (f64- a1r a3r))) (t3i (f64* sgn (f64- a1i a3i))))
+             (t3r (f64* sgn (f64- a1r a3r))) (t3i (f64* sgn (f64- a1i a3i)))
+             (b2r (f64-vec-ref buf i1)) (b2i (f64-vec-ref buf m1))
+             (a2r (f64* sgn b2i)) (a2i (f64* (f64- 0.0 sgn) b2r))
+             (a0r (f64-vec-ref buf i0)) (a0i (f64-vec-ref buf m0))
+             (t0r (f64+ a0r a2r)) (t0i (f64+ a0i a2i)) (t1r (f64- a0r a2r)) (t1i (f64- a0i a2i)))
         (dit-q2-j1
           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
             (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set buf
@@ -537,7 +590,7 @@
               m3 (f64+ (f64* u3r s) (f64* (f64- 0.0 c) u3i)))
           off (fx+ base 8) n imst sgn))))
 
-  ;; In-place DIT Radix-4 stage q=4 (step +16, fixed scalar twiddles, #505 BCE + lv-wdisp).
+  ;; In-place DIT Radix-4 stage q=4 (step +16, fixed scalar twiddles, #505 BCE + lv-wdisp, low XMM pressure).
   (def- dit-q4-tw ((buf !f64-vec) (off i64) (base i64) (n i64) (imst i64)
                    (w1r f64) (w1i f64) (w2r f64) (w2i f64) (w3r f64) (w3i f64) (sgn f64)) -> !f64-vec
     (if (fx>= base n) buf
@@ -545,14 +598,14 @@
              (m0 (fx+ i0 imst)) (m1 (fx+ i1 imst)) (m2 (fx+ i2 imst)) (m3 (fx+ i3 imst))
              (b1r (f64-vec-ref buf i2)) (b1i (f64-vec-ref buf m2))
              (a1r (f64- (f64* b1r w1r) (f64* b1i w1i))) (a1i (f64+ (f64* b1r w1i) (f64* b1i w1r)))
-             (b2r (f64-vec-ref buf i1)) (b2i (f64-vec-ref buf m1))
-             (a2r (f64- (f64* b2r w2r) (f64* b2i w2i))) (a2i (f64+ (f64* b2r w2i) (f64* b2i w2r)))
              (b3r (f64-vec-ref buf i3)) (b3i (f64-vec-ref buf m3))
              (a3r (f64- (f64* b3r w3r) (f64* b3i w3i))) (a3i (f64+ (f64* b3r w3i) (f64* b3i w3r)))
-             (a0r (f64-vec-ref buf i0)) (a0i (f64-vec-ref buf m0))
-             (t0r (f64+ a0r a2r)) (t0i (f64+ a0i a2i)) (t1r (f64- a0r a2r)) (t1i (f64- a0i a2i))
              (t2r (f64+ a1r a3r)) (t2i (f64+ a1i a3i))
-             (t3r (f64* sgn (f64- a1r a3r))) (t3i (f64* sgn (f64- a1i a3i))))
+             (t3r (f64* sgn (f64- a1r a3r))) (t3i (f64* sgn (f64- a1i a3i)))
+             (b2r (f64-vec-ref buf i1)) (b2i (f64-vec-ref buf m1))
+             (a2r (f64- (f64* b2r w2r) (f64* b2i w2i))) (a2i (f64+ (f64* b2r w2i) (f64* b2i w2r)))
+             (a0r (f64-vec-ref buf i0)) (a0i (f64-vec-ref buf m0))
+             (t0r (f64+ a0r a2r)) (t0i (f64+ a0i a2i)) (t1r (f64- a0r a2r)) (t1i (f64- a0i a2i)))
         (dit-q4-tw
           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
             (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set buf
@@ -589,7 +642,7 @@
               m3 (f64+ (f64* u3r w3i) (f64* u3i w3r)))
           off (fx+ base 16) n imst w1r w1i w2r w2i w3r w3i sgn))))
 
-  ;; In-place DIT Radix-4 stage q=8 (step +32, fixed scalar twiddles, #505 BCE + lv-wdisp).
+  ;; In-place DIT Radix-4 stage q=8 (step +32, fixed scalar twiddles, #505 BCE + lv-wdisp, low XMM pressure).
   (def- dit-q8-tw ((buf !f64-vec) (off i64) (base i64) (n i64) (imst i64)
                    (w1r f64) (w1i f64) (w2r f64) (w2i f64) (w3r f64) (w3i f64) (sgn f64)) -> !f64-vec
     (if (fx>= base n) buf
@@ -597,14 +650,14 @@
              (m0 (fx+ i0 imst)) (m1 (fx+ i1 imst)) (m2 (fx+ i2 imst)) (m3 (fx+ i3 imst))
              (b1r (f64-vec-ref buf i2)) (b1i (f64-vec-ref buf m2))
              (a1r (f64- (f64* b1r w1r) (f64* b1i w1i))) (a1i (f64+ (f64* b1r w1i) (f64* b1i w1r)))
-             (b2r (f64-vec-ref buf i1)) (b2i (f64-vec-ref buf m1))
-             (a2r (f64- (f64* b2r w2r) (f64* b2i w2i))) (a2i (f64+ (f64* b2r w2i) (f64* b2i w2r)))
              (b3r (f64-vec-ref buf i3)) (b3i (f64-vec-ref buf m3))
              (a3r (f64- (f64* b3r w3r) (f64* b3i w3i))) (a3i (f64+ (f64* b3r w3i) (f64* b3i w3r)))
-             (a0r (f64-vec-ref buf i0)) (a0i (f64-vec-ref buf m0))
-             (t0r (f64+ a0r a2r)) (t0i (f64+ a0i a2i)) (t1r (f64- a0r a2r)) (t1i (f64- a0i a2i))
              (t2r (f64+ a1r a3r)) (t2i (f64+ a1i a3i))
-             (t3r (f64* sgn (f64- a1r a3r))) (t3i (f64* sgn (f64- a1i a3i))))
+             (t3r (f64* sgn (f64- a1r a3r))) (t3i (f64* sgn (f64- a1i a3i)))
+             (b2r (f64-vec-ref buf i1)) (b2i (f64-vec-ref buf m1))
+             (a2r (f64- (f64* b2r w2r) (f64* b2i w2i))) (a2i (f64+ (f64* b2r w2i) (f64* b2i w2r)))
+             (a0r (f64-vec-ref buf i0)) (a0i (f64-vec-ref buf m0))
+             (t0r (f64+ a0r a2r)) (t0i (f64+ a0i a2i)) (t1r (f64- a0r a2r)) (t1i (f64- a0i a2i)))
         (dit-q8-tw
           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
             (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set buf
@@ -641,7 +694,7 @@
               m3 (f64+ (f64* u3r w3i) (f64* u3i w3r)))
           off (fx+ base 32) n imst w1r w1i w2r w2i w3r w3i sgn))))
 
-  ;; In-place DIT Radix-4 stage q>=16 (unit-stride +1, lazy loads, hardcoded forward sgn=+1 -> 0 sgn muls, #505 BCE + lv-wdisp).
+  ;; In-place DIT Radix-4 stage q>=16 (unit-stride +1, #505 BCE + lv-wdisp, low XMM pressure).
   (def- dit-fwd-j ((buf !f64-vec) (wr f64-vec) (wi f64-vec) (base i64) (q i64) (step i64) (j i64) (imst i64)) -> !f64-vec
     (if (fx>= j q) buf
       (let* ((i0 (fx+ base j)) (i1 (fx+ i0 q)) (i2 (fx+ i1 q)) (i3 (fx+ i2 q))
@@ -650,16 +703,16 @@
              (w1r (f64-vec-ref wr k1)) (w1i (f64-vec-ref wi k1))
              (b1r (f64-vec-ref buf i2)) (b1i (f64-vec-ref buf m2))
              (a1r (f64- (f64* b1r w1r) (f64* b1i w1i))) (a1i (f64+ (f64* b1r w1i) (f64* b1i w1r)))
-             (w2r (f64-vec-ref wr k2)) (w2i (f64-vec-ref wi k2))
-             (b2r (f64-vec-ref buf i1)) (b2i (f64-vec-ref buf m1))
-             (a2r (f64- (f64* b2r w2r) (f64* b2i w2i))) (a2i (f64+ (f64* b2r w2i) (f64* b2i w2r)))
              (w3r (f64-vec-ref wr k3)) (w3i (f64-vec-ref wi k3))
              (b3r (f64-vec-ref buf i3)) (b3i (f64-vec-ref buf m3))
              (a3r (f64- (f64* b3r w3r) (f64* b3i w3i))) (a3i (f64+ (f64* b3r w3i) (f64* b3i w3r)))
-             (a0r (f64-vec-ref buf i0)) (a0i (f64-vec-ref buf m0))
-             (t0r (f64+ a0r a2r)) (t0i (f64+ a0i a2i)) (t1r (f64- a0r a2r)) (t1i (f64- a0i a2i))
              (t2r (f64+ a1r a3r)) (t2i (f64+ a1i a3i))
-             (t3r (f64- a1r a3r)) (t3i (f64- a1i a3i)))
+             (t3r (f64- a1r a3r)) (t3i (f64- a1i a3i))
+             (w2r (f64-vec-ref wr k2)) (w2i (f64-vec-ref wi k2))
+             (b2r (f64-vec-ref buf i1)) (b2i (f64-vec-ref buf m1))
+             (a2r (f64- (f64* b2r w2r) (f64* b2i w2i))) (a2i (f64+ (f64* b2r w2i) (f64* b2i w2r)))
+             (a0r (f64-vec-ref buf i0)) (a0i (f64-vec-ref buf m0))
+             (t0r (f64+ a0r a2r)) (t0i (f64+ a0i a2i)) (t1r (f64- a0r a2r)) (t1i (f64- a0i a2i)))
         (dit-fwd-j
           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
             (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set buf
@@ -667,7 +720,7 @@
               m0 (f64+ t0i t2i)) m1 (f64- t1i t3r)) m2 (f64- t0i t2i)) m3 (f64+ t1i t3r))
           wr wi base q step (fx+ j 1) imst))))
 
-  ;; In-place DIF Radix-4 stage q>=16 (unit-stride +1, hardcoded inverse sgn=-1 -> 0 sgn muls, #505 BCE + lv-wdisp).
+  ;; In-place DIF Radix-4 stage q>=16 (unit-stride +1, #505 BCE + lv-wdisp, lazy twiddle loads).
   (def- dif-inv-j ((buf !f64-vec) (wr f64-vec) (wi f64-vec) (base i64) (q i64) (step i64) (j i64) (imst i64)) -> !f64-vec
     (if (fx>= j q) buf
       (let* ((i0 (fx+ base j)) (i1 (fx+ i0 q)) (i2 (fx+ i1 q)) (i3 (fx+ i2 q))
@@ -677,8 +730,7 @@
              (a2r (f64-vec-ref buf i2)) (a2i (f64-vec-ref buf m2))
              (a3r (f64-vec-ref buf i3)) (a3i (f64-vec-ref buf m3))
              (t0r (f64+ a0r a2r)) (t0i (f64+ a0i a2i)) (t1r (f64- a0r a2r)) (t1i (f64- a0i a2i))
-             (t2r (f64+ a1r a3r)) (t2i (f64+ a1i a3i))
-             (t3r (f64- a3r a1r)) (t3i (f64- a3i a1i))
+             (t2r (f64+ a1r a3r)) (t2i (f64+ a1i a3i)) (t3r (f64- a3r a1r)) (t3i (f64- a3i a1i))
              (u1r (f64+ t1r t3i)) (u1i (f64- t1i t3r))
              (u2r (f64- t0r t2r)) (u2i (f64- t0i t2i))
              (u3r (f64- t1r t3i)) (u3i (f64+ t1i t3r))
@@ -1230,13 +1282,14 @@
              (th1 (f64* h (f64+ (f64* x1 x1) (f64* y1 y1))))
              (t20 (f64* th0 th0)) (t21 (f64* th1 th1)))
         (if (f64< (f64+ t20 t21) 0.015625)
-          ;; Same degree-9 Estrin sine as nls-kick-leaf: dropping theta^9/9! costs ~1.6e-13 relative near |theta| = 0.125.
-          (let* ((t40 (f64* t20 t20)) (t41 (f64* t21 t21))
+          ;; Same degree-9 Estrin sine + exact sqrt(1-s^2) cosine as nls-kick-leaf (lane 0 before lane 1 to cut XMM pressure).
+          (let* ((t40 (f64* t20 t20))
                  (s0 (f64* th0 (f64+ (f64+ (f64+ 1.0 (f64* t20 -0.16666666666666666))
                                            (f64* t40 (f64+ 0.008333333333333333 (f64* t20 -0.0001984126984126984))))
                                      (f64* (f64* t40 t40) 2.7557319223985893e-6))))
                  (c0 (f64sqrt (f64- 1.0 (f64* s0 s0))))
                  (u0r (f64- (f64* c0 x0) (f64* s0 y0))) (u0i (f64+ (f64* s0 x0) (f64* c0 y0)))
+                 (t41 (f64* t21 t21))
                  (s1 (f64* th1 (f64+ (f64+ (f64+ 1.0 (f64* t21 -0.16666666666666666))
                                            (f64* t41 (f64+ 0.008333333333333333 (f64* t21 -0.0001984126984126984))))
                                      (f64* (f64* t41 t41) 2.7557319223985893e-6))))

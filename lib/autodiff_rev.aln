@@ -1,4 +1,4 @@
-;;; Reverse-mode AD with an immutable struct tape: raw-f64 rows, on-demand 256-node packed chunks, and a linked sweep.
+;;; Reverse-mode AD with an immutable struct tape: on-demand 256-node packed chunks and a zero-alloc reverse sweep.
 (module autodiff_rev
   (export Tape TapeOutputs make-tapeoutputs tapeoutputs-tape tapeoutputs-outputs RevFn RevVecFn
           ad-tape-new ad-tape-last ad-tape-value ad-tape-const ad-tape-unary ad-tape-binary
@@ -15,8 +15,8 @@
   ;; Unique provenance token for O(1) verification that a callback preserved its input prefix.
   (struct TapeSeed (tag i64))
 
-  ;; One flushed 256-node block as packed columns: primals, local partials (dx lanes 0..255, dy lanes 256..511),
-  ;; and per-node metadata (2-bit kind: 0 literal leaf, 1 unary, 2 binary; then two 25-bit operand IDs).
+  ;; One flushed 256-node block stored newest-first (lane 0 is newest, lane 255 is oldest) for forward-stride sweeps.
+  ;; meta packs 3-bit kind (0 const, 1 unary, 2 binary, 3 add, 4 sub, 5 neg) and two 25-bit operand IDs.
   (struct VChunk (v f64-vec) (w f64-vec) (meta i64-vec))
 
   ;; Pure radix-32 persistent tree node indexing flushed chunks.
@@ -29,8 +29,7 @@
   (struct CTree (count i64) (depth i64) (root CNode))
 
   ;; Shared immutable metadata. cap holds limit when healthy and -1 when faulted; nodes below base are flushed to
-  ;; chunks (last-chunk ends at base, chunk0 starts at the first post-input node). c0/c1 hold the first two
-  ;; post-input nodes (start, start+1) when they are constant leaves, flagged by bits 0 and 1 of cbits.
+  ;; chunks (last-chunk ends at base, chunk0 starts at the first post-input node). c0/c1 cache nodes start, start+1.
   (struct TapeHdr (limit i64) (cap i64) (inputs i64) (x f64-vec) (base i64) (c0 f64) (c1 f64) (cbits i64)
     (last-chunk (? VChunk)) (chunk0 (? VChunk)) (tree CTree) (seed TapeSeed) (fault str))
 
@@ -41,8 +40,7 @@
   (struct Flushed (chunk VChunk) (below (? Tape)))
 
   ;; Immutable recording of n nodes: packed metadata of the newest node (-1 for an input-only root, -2 when
-  ;; faulted), its row, the previous version, and the shared header. Nodes below the header's base are read
-  ;; from packed chunks, which are flushed only when a push references a node more than 255 links back.
+  ;; faulted), its row, the previous version, and the shared header. Nodes below base are read from packed chunks.
   (struct Tape (n i64) (meta i64) (row Row) (prev (? Tape)) (hdr TapeHdr))
 
   ;; Vector callback outputs reference node IDs on the returned recording.
@@ -55,23 +53,36 @@
   (defmacro fin-p (x)
     `(f64= (f64- ,x ,x) 0.0))
 
-  ;; Body-only inline packing of a 2-bit node kind and two 25-bit operand IDs into one fixnum.
+  ;; Body-only inline packing of a 3-bit node kind and two 25-bit operand IDs into one 53-bit fixnum.
   (defmacro meta-pack (kind a b)
-    `(fxor ,kind (fxor (fxshl ,a 2) (fxshl ,b 27))))
+    `(fxor ,kind (fxor (fxshl ,a 3) (fxshl ,b 28))))
 
   ;; Body-only inline test that header h caches node start (bit 1) or start+1 (bit 2) as a constant leaf.
   (defmacro cached? (h bit)
     `(not (fx= (fxand (tapehdr-cbits ,h) ,bit) 0)))
 
-  ;; Body-only inline fast-path primal lookup covering inputs, the newest node (lv), and cached leading constants.
-  (defmacro val-fast (tape h x start nl lv id)
+  ;; Body-only inline test that operand id lies in the unflushed tail more than 255 links below the newest node nl.
+  (defmacro far? (h nl id)
+    `(and (fx>= ,id (tapehdr-base ,h)) (fx> (fx- ,nl ,id) 255)))
+
+  ;; Body-only inline fast-path primal lookup covering inputs, newest node (lazy Row read), and cached constants.
+  (defmacro val-fast (tape h x start nl id)
     `(let ((vf-i ,id))
        (cond
          ((fx< vf-i ,start) (f64-vec-ref ,x vf-i))
-         ((fx= vf-i ,nl) ,lv)
+         ((fx= vf-i ,nl) (row-v-u (tape-row ,tape)))
          ((and (fx= vf-i ,start) (cached? ,h 1)) (tapehdr-c0 ,h))
          ((and (fx= vf-i (fx+ ,start 1)) (cached? ,h 2)) (tapehdr-c1 ,h))
          (t (node-v-slow ,tape ,h ,start ,nl vf-i)))))
+
+  ;; Unboxes row-v cleanly from a struct-get Row without boxing intermediate f64s.
+  (def- row-v-u ((r Row)) -> f64 (row-v r))
+
+  ;; Unboxes row-dx cleanly from a struct-get Row.
+  (def- row-dx-u ((r Row)) -> f64 (row-dx r))
+
+  ;; Unboxes row-dy cleanly from a struct-get Row.
+  (def- row-dy-u ((r Row)) -> f64 (row-dy r))
 
   ;; Returns a fresh vector with val appended at the end (one bulk copy plus the new slot).
   (def- kids-push ((src (vec CNode)) (val CNode)) -> (vec CNode) (vec-push src val))
@@ -141,99 +152,90 @@
                   (tapehdr-last-chunk h) (tapehdr-chunk0 h) (tapehdr-tree h) (tapehdr-seed h) msg))
               msg))))
 
-  ;; Walks k links back along the unflushed tail and returns that node's primal (row is t0's row, threaded as a
-  ;; parameter so its lanes load unboxed).
-  (def- tail-v ((row Row) (t0 Tape) (k i64)) -> f64
-    (if (fx= k 0) (row-v row)
+  ;; Walks k links back along the unflushed tail and loads Row only at the destination node.
+  (def- tail-v ((t0 Tape) (k i64)) -> f64
+    (if (fx= k 0) (row-v-u (tape-row t0))
       (let ((p (tape-prev t0)))
-        (if (null p) 0.0 (tail-v (tape-row p) p (fx- k 1))))))
+        (if (null p) 0.0 (tail-v p (fx- k 1))))))
 
-  ;; Walks k links back along the unflushed tail (k < 256 after a kernel's flush guard) and checks whether the
-  ;; node is a literal leaf.
+  ;; Walks k links back along the unflushed tail and checks whether the node is a literal leaf.
   (def- tail-op0? ((t0 Tape) (k i64)) -> bool
-    (if (fx= k 0) (let ((m (tape-meta t0))) (and (fx>= m 0) (fx= (fxand m 3) 0)))
+    (if (fx= k 0) (let ((m (tape-meta t0))) (and (fx>= m 0) (fx= (fxand m 7) 0)))
       (let ((p (tape-prev t0)))
         (if (null p) nil (tail-op0? p (fx- k 1))))))
 
-  ;; Slow-path primal lookup using the tail, last chunk, chunk0, or the radix-32 tree.
+  ;; Slow-path primal lookup using the tail, last chunk, chunk0, or the radix-32 tree (chunks are newest-first).
   (def- node-v-slow ((tape Tape) (h TapeHdr) (start i64) (nlast i64) (id i64)) -> f64
     (let ((base (tapehdr-base h)))
       (cond
-        ((fx>= id base) (tail-v (tape-row tape) tape (fx- nlast id)))
+        ((fx>= id base) (tail-v tape (fx- nlast id)))
         ((fx>= id (fx- base 256))
          (let ((c (tapehdr-last-chunk h)))
-           (if (null c) 0.0 (f64-vec-ref (vchunk-v c) (fx- id (fx- base 256))))))
+           (if (null c) 0.0 (f64-vec-ref (vchunk-v c) (fx- (fx- base 1) id)))))
         ((fx< id (fx+ start 256))
          (let ((c0 (tapehdr-chunk0 h)))
-           (if (null c0) 0.0 (f64-vec-ref (vchunk-v c0) (fx- id start)))))
+           (if (null c0) 0.0 (f64-vec-ref (vchunk-v c0) (fx- (fx+ start 255) id)))))
         (t (let* ((k (fx- id start)) (tr (tapehdr-tree h))
                   (c (cnode-ref (ctree-root tr) (ctree-depth tr) (fxshr k 8))))
-             (if (null c) 0.0 (f64-vec-ref (vchunk-v c) (fxand k 255))))))))
+             (if (null c) 0.0 (f64-vec-ref (vchunk-v c) (fx- 255 (fxand k 255)))))))))
 
-  ;; Reads the primal of a validated in-bounds node ID: O(1)/O(log_32 N) for inputs, cached leading constants,
-  ;; and flushed nodes; an unflushed node costs a tail walk (kernels flush first, keeping theirs within 255 links).
+  ;; Reads the primal of a validated in-bounds node ID: O(1)/O(log_32 N) for inputs, cached constants, and chunks.
   (def- node-v ((tape Tape) (id i64)) -> f64
-    (let* ((h (tape-hdr tape)) (x (tapehdr-x h)) (start (f64-vec-len x)))
+    (let* ((h (tape-hdr tape)) (x (tapehdr-x h)) (start (f64-vec-len x)) (nl (fx- (tape-n tape) 1)))
       (cond
         ((fx< id start) (f64-vec-ref x id))
+        ((fx= id nl) (row-v-u (tape-row tape)))
         ((and (fx= id start) (cached? h 1)) (tapehdr-c0 h))
         ((and (fx= id (fx+ start 1)) (cached? h 2)) (tapehdr-c1 h))
-        (t (node-v-slow tape h start (fx- (tape-n tape) 1) id)))))
+        (t (node-v-slow tape h start nl id)))))
 
   ;; Literal-leaf test of a flushed chunk lane.
   (def- chunk-lit? ((c (? VChunk)) (lane i64)) -> bool
-    (if (null c) nil (fx= (fxand (i64-vec-ref (vchunk-meta c) lane) 3) 0)))
+    (if (null c) nil (fx= (fxand (i64-vec-ref (vchunk-meta c) lane) 7) 0)))
 
-  ;; O(1)/O(log_32 N) literal-leaf test using the cached leading constants, chunk metadata, or a tail walk bounded
-  ;; by the caller's flush guard.
+  ;; O(1)/O(log_32 N) literal-leaf test using cached leading constants, newest-first chunks, or a bounded tail walk.
   (def- leaf-op0? ((tape Tape) (id i64)) -> bool
     (let* ((h (tape-hdr tape)) (start (f64-vec-len (tapehdr-x h))) (base (tapehdr-base h)))
       (cond
         ((and (fx= id start) (cached? h 1)) t)
         ((and (fx= id (fx+ start 1)) (cached? h 2)) t)
         ((fx>= id base) (tail-op0? tape (fx- (fx- (tape-n tape) 1) id)))
-        ((fx>= id (fx- base 256)) (chunk-lit? (tapehdr-last-chunk h) (fx- id (fx- base 256))))
-        ((fx< id (fx+ start 256)) (chunk-lit? (tapehdr-chunk0 h) (fx- id start)))
+        ((fx>= id (fx- base 256)) (chunk-lit? (tapehdr-last-chunk h) (fx- (fx- base 1) id)))
+        ((fx< id (fx+ start 256)) (chunk-lit? (tapehdr-chunk0 h) (fx- (fx+ start 255) id)))
         (t (let* ((k (fx- id start)) (tr (tapehdr-tree h)))
-             (chunk-lit? (cnode-ref (ctree-root tr) (ctree-depth tr) (fxshr k 8)) (fxand k 255)))))))
+             (chunk-lit? (cnode-ref (ctree-root tr) (ctree-depth tr) (fxshr k 8)) (fx- 255 (fxand k 255))))))))
 
   ;; Returns the newest node ID, or -1 on an empty or faulted recording.
   (def ad-tape-last ((tape Tape)) -> i64
     (if (fx= (tape-meta tape) -2) -1 (fx- (tape-n tape) 1)))
 
-  ;; Allows primal-dependent control flow without exposing the packed workspace (inputs, cached constants, flushed
-  ;; nodes, and nodes near the newest one read in O(1)/O(log_32 N); an older unflushed node costs a tail walk).
-  (def- tape-value-i ((tape Tape) (id i64)) -> f64
+  ;; Allows primal-dependent control flow without exposing the packed workspace.
+  (def ad-tape-value ((tape Tape) (id i64)) -> f64
     (if (and (fx>= (tape-meta tape) -1) (fx>= id 0) (fx< id (tape-n tape)))
       (node-v tape id) (bits->f64 9221120237041090560)))
 
-  ;; Allows primal-dependent control flow without exposing the packed workspace.
-  (def ad-tape-value ((tape Tape) (id i64)) -> f64 (tape-value-i tape id))
-
-  ;; Copies the 256 rows ending at node t0 (lane k, with row t0's row) into the packed chunk columns; nil when the
-  ;; chain ends before lane 0 (only a corrupt chain can).
-  (def- flush-loop ((row Row) (t0 Tape) (k i64) (v !f64-vec) (w !f64-vec) (meta !i64-vec)) -> (? Flushed)
-    (let* (((v1 !f64-vec) (f64-vec-set v k (row-v row)))
-           ((w1 !f64-vec) (f64-vec-set w k (row-dx row)))
-           ((w2 !f64-vec) (f64-vec-set w1 (fx+ k 256) (row-dy row)))
-           ((m1 !i64-vec) (i64-vec-set meta k (tape-meta t0)))
+  ;; Copies the 256 rows ending at node t0 newest-first (j = 0..255) into packed chunk columns; nil on corrupt chain.
+  (def- flush-loop ((row Row) (t0 Tape) (j i64) (v !f64-vec) (w !f64-vec) (meta !i64-vec)) -> (? Flushed)
+    (let* (((v1 !f64-vec) (f64-vec-set v j (row-v row)))
+           ((w1 !f64-vec) (f64-vec-set w j (row-dx row)))
+           ((w2 !f64-vec) (f64-vec-set w1 (fx+ j 256) (row-dy row)))
+           ((m1 !i64-vec) (i64-vec-set meta j (tape-meta t0)))
            (p (tape-prev t0)))
       (cond
-        ((fx= k 0) (make-flushed (make-vchunk v1 w2 m1) p))
+        ((fx= j 255) (make-flushed (make-vchunk v1 w2 m1) p))
         ((null p) nil)
-        (t (flush-loop (tape-row p) p (fx- k 1) v1 w2 m1)))))
+        (t (flush-loop (tape-row p) p (fx+ j 1) v1 w2 m1)))))
 
   ;; Walks k links back from t0 (nil when the recording ends first).
   (def- skip ((t0 Tape) (k i64)) -> (? Tape)
     (if (fx= k 0) t0 (let ((p (tape-prev t0))) (if (null p) nil (skip p (fx- k 1))))))
 
-  ;; Flushes count complete blocks downward from node top, returning their chunks oldest first, or nil (all or
-  ;; nothing) when the chain ends early.
+  ;; Flushes count complete blocks downward from node top, returning their chunks oldest first, or nil on corrupt chain.
   (def- flush-blocks ((top (? Tape)) (count i64) (acc (list VChunk))) -> (list VChunk)
     (cond
       ((fx= count 0) acc)
       ((null top) nil)
-      (t (let ((f (flush-loop (tape-row top) top 255 (f64-vec-make 256 0.0) (f64-vec-make 512 0.0) (i64-vec-make 256 0))))
+      (t (let ((f (flush-loop (tape-row top) top 0 (f64-vec-make 256 0.0) (f64-vec-make 512 0.0) (i64-vec-make 256 0))))
            (if (null f) nil (flush-blocks (flushed-below f) (fx- count 1) (cons (flushed-chunk f) acc)))))))
 
   ;; Appends chunks (oldest first) to the radix-32 index.
@@ -244,15 +246,12 @@
   (def- last-chunk ((cs (list VChunk))) -> VChunk
     (if (null (cdr cs)) (car cs) (last-chunk (cdr cs))))
 
-  ;; Copies the newest k (< 256) unflushed nodes ending at t0 onto header h, ending the copied chain there so the
-  ;; flushed nodes below it (now read from chunks) can be collected. Each copy shares its node's row.
+  ;; Copies the newest k (< 256) unflushed nodes ending at t0 onto header h so flushed nodes below can be collected.
   (def- relink ((t0 Tape) (k i64) (h TapeHdr)) -> Tape
     (let ((below (if (fx<= k 1) nil (let ((p (tape-prev t0))) (if (null p) nil (relink p (fx- k 1) h))))))
       (make-tape (tape-n t0) (tape-meta t0) (tape-row t0) below h)))
 
-  ;; Returns an equivalent recording whose complete 256-node tail blocks are flushed to chunks, so every node more
-  ;; than 255 links back is read in O(1)/O(log_32 N); each node is flushed at most once and at most 255 newer
-  ;; nodes are re-linked.
+  ;; Flushes complete 256-node tail blocks on demand when a push or vector output references a deep tail node.
   (def- flush-tail ((tape Tape)) -> Tape
     (let* ((h (tape-hdr tape)) (n (tape-n tape)) (base (tapehdr-base h))
            (blocks (fx/ (fx- n base) 256)) (nb (fx+ base (fx* 256 blocks))))
@@ -265,12 +264,7 @@
                 (if (null (tapehdr-chunk0 h)) (car cs) (tapehdr-chunk0 h)) (push-chunks (tapehdr-tree h) cs)
                 (tapehdr-seed h) "")))))))
 
-  ;; Body-only inline test that operand id lies in the unflushed tail more than 255 links below the newest node nl.
-  (defmacro far? (h nl id)
-    `(and (fx>= ,id (tapehdr-base ,h)) (fx> (fx- ,nl ,id) 255)))
-
-  ;; Body-only inline guard: when operand a or b lies far down the unflushed tail, evaluates retry with ft bound
-  ;; to a flushed copy of the tape (after which both are chunk reads); otherwise evaluates body.
+  ;; Body-only inline guard for cold helpers: flushes deep tail references once before retrying.
   (defmacro near-or (tape h n a b ft retry body)
     `(if (or (far? ,h (fx- ,n 1) ,a) (far? ,h (fx- ,n 1) ,b)) (let ((,ft (flush-tail ,tape))) ,retry) ,body))
 
@@ -283,6 +277,15 @@
   ;; Returns the tape unchanged when already faulted, or records a limit error when full.
   (def- fail-full ((tape Tape)) -> Tape
     (if (fx< (tapehdr-cap (tape-hdr tape)) 0) tape (fail tape "autodiff: tape node limit reached")))
+
+  ;; Cold out-of-line flush-and-retry helpers keep hot kernels free of non-tail flush-tail calls and frame spills.
+  (def- add-far ((tape Tape) (a i64) (b i64)) -> Tape (ad-tape-add (flush-tail tape) a b))
+  ;; Cold out-of-line flush-and-retry helper for subtraction.
+  (def- sub-far ((tape Tape) (a i64) (b i64)) -> Tape (ad-tape-sub (flush-tail tape) a b))
+  ;; Cold out-of-line flush-and-retry helper for multiplication.
+  (def- mul-far ((tape Tape) (a i64) (b i64)) -> Tape (ad-tape-mul (flush-tail tape) a b))
+  ;; Cold out-of-line flush-and-retry helper for sine/cosine.
+  (def- trig-far ((tape Tape) (a i64) (want-cos bool)) -> Tape (tape-trig-go (flush-tail tape) a want-cos))
 
   ;; Constant leaf append with the shared capacity and finiteness checks.
   (def- tape-const-i ((tape Tape) (v f64)) -> Tape
@@ -298,44 +301,53 @@
   ;; Appends a scalar leaf, also used to seed independents as the first n nodes.
   (def ad-tape-const ((tape Tape) (v f64)) -> Tape (tape-const-i tape v))
 
-  ;; Unit-weight addition (sign 1) or subtraction (sign -1, the right edge weight) kernel; row is the newest row.
-  (def- tape-addsub-go ((tape Tape) (row Row) (a i64) (b i64) (sign i64)) -> Tape
+  ;; Appends addition directly from the exported entrypoint (kind 3 avoids Row loads and muls in sweep).
+  (def ad-tape-add ((tape Tape) (a i64) (b i64)) -> Tape
     (let* ((n (tape-n tape)) (h (tape-hdr tape)))
       (if (fx< n (tapehdr-cap h))
         (if (and (fx>= a 0) (fx< a n) (fx>= b 0) (fx< b n))
-          (near-or tape h n a b ft (tape-addsub-go ft (tape-row ft) a b sign)
-            (let* ((x (tapehdr-x h)) (start (f64-vec-len x)) (nl (fx- n 1)) (lv (row-v row))
-                   (va (val-fast tape h x start nl lv a))
-                   (vb (val-fast tape h x start nl lv b))
-                   (v (if (fx> sign 0) (f64+ va vb) (f64- va vb))))
-              (if (not (fin-p v)) (fail tape "autodiff: nonfinite tape primal or domain error")
-                (make-tape (fx+ n 1) (meta-pack 2 a b) (make-row v 1.0 (if (fx> sign 0) 1.0 -1.0)) tape h))))
+          (let ((nl (fx- n 1)))
+            (if (or (far? h nl a) (far? h nl b)) (add-far tape a b)
+              (let* ((x (tapehdr-x h)) (start (f64-vec-len x))
+                     (va (val-fast tape h x start nl a))
+                     (vb (val-fast tape h x start nl b))
+                     (v (f64+ va vb)))
+                (if (not (fin-p v)) (fail tape "autodiff: nonfinite tape primal or domain error")
+                  (make-tape (fx+ n 1) (meta-pack 3 a b) (make-row v 1.0 1.0) tape h)))))
           (fail tape "autodiff: invalid tape operand"))
         (fail-full tape))))
 
-  ;; Appends addition through the shared unit-weight kernel.
-  (def ad-tape-add ((tape Tape) (a i64) (b i64)) -> Tape (tape-addsub-go tape (tape-row tape) a b 1))
-
-  ;; Appends subtraction through the shared unit-weight kernel.
-  (def ad-tape-sub ((tape Tape) (a i64) (b i64)) -> Tape (tape-addsub-go tape (tape-row tape) a b -1))
-
-  ;; Multiplication kernel (row is the newest row); a == b keeps two accumulated edges.
-  (def- tape-mul-go ((tape Tape) (row Row) (a i64) (b i64)) -> Tape
+  ;; Appends subtraction directly from the exported entrypoint (kind 4 avoids Row loads and muls in sweep).
+  (def ad-tape-sub ((tape Tape) (a i64) (b i64)) -> Tape
     (let* ((n (tape-n tape)) (h (tape-hdr tape)))
       (if (fx< n (tapehdr-cap h))
         (if (and (fx>= a 0) (fx< a n) (fx>= b 0) (fx< b n))
-          (near-or tape h n a b ft (tape-mul-go ft (tape-row ft) a b)
-            (let* ((x (tapehdr-x h)) (start (f64-vec-len x)) (nl (fx- n 1)) (lv (row-v row))
-                   (va (val-fast tape h x start nl lv a))
-                   (vb (if (fx= a b) va (val-fast tape h x start nl lv b)))
-                   (v (f64* va vb)))
-              (if (not (fin-p v)) (fail tape "autodiff: nonfinite tape primal or domain error")
-                (make-tape (fx+ n 1) (meta-pack 2 a b) (make-row v vb va) tape h))))
+          (let ((nl (fx- n 1)))
+            (if (or (far? h nl a) (far? h nl b)) (sub-far tape a b)
+              (let* ((x (tapehdr-x h)) (start (f64-vec-len x))
+                     (va (val-fast tape h x start nl a))
+                     (vb (val-fast tape h x start nl b))
+                     (v (f64- va vb)))
+                (if (not (fin-p v)) (fail tape "autodiff: nonfinite tape primal or domain error")
+                  (make-tape (fx+ n 1) (meta-pack 4 a b) (make-row v 1.0 -1.0) tape h)))))
           (fail tape "autodiff: invalid tape operand"))
         (fail-full tape))))
 
-  ;; Appends multiplication directly from the exported entrypoint.
-  (def ad-tape-mul ((tape Tape) (a i64) (b i64)) -> Tape (tape-mul-go tape (tape-row tape) a b))
+  ;; Appends multiplication directly from the exported entrypoint; a == b keeps two accumulated edges.
+  (def ad-tape-mul ((tape Tape) (a i64) (b i64)) -> Tape
+    (let* ((n (tape-n tape)) (h (tape-hdr tape)))
+      (if (fx< n (tapehdr-cap h))
+        (if (and (fx>= a 0) (fx< a n) (fx>= b 0) (fx< b n))
+          (let ((nl (fx- n 1)))
+            (if (or (far? h nl a) (far? h nl b)) (mul-far tape a b)
+              (let* ((x (tapehdr-x h)) (start (f64-vec-len x))
+                     (va (val-fast tape h x start nl a))
+                     (vb (if (fx= a b) va (val-fast tape h x start nl b)))
+                     (v (f64* va vb)))
+                (if (not (fin-p v)) (fail tape "autodiff: nonfinite tape primal or domain error")
+                  (make-tape (fx+ n 1) (meta-pack 2 a b) (make-row v vb va) tape h)))))
+          (fail tape "autodiff: invalid tape operand"))
+        (fail-full tape))))
 
   ;; Checks a computed row's primal and appends it, or records a domain error (rows pass unboxed lanes).
   (def- push-row ((tape Tape) (h TapeHdr) (n i64) (meta i64) (row Row)) -> Tape
@@ -364,33 +376,35 @@
           (fail tape "autodiff: invalid tape operand"))
         (fail-full tape))))
 
-  ;; Negation append as a unary node with a unit negative edge.
+  ;; Negation append as a unit-weight kind-5 node.
   (def- tape-neg-i ((tape Tape) (a i64)) -> Tape
     (let* ((n (tape-n tape)) (h (tape-hdr tape)))
       (if (fx< n (tapehdr-cap h))
         (if (and (fx>= a 0) (fx< a n))
-          (near-or tape h n a a ft (tape-neg-i ft a) (push-t1 tape h n a (f64- 0.0 (node-v tape a)) -1.0))
+          (near-or tape h n a a ft (tape-neg-i ft a)
+            (push-row tape h n (meta-pack 5 a 0) (make-row (f64- 0.0 (node-v tape a)) -1.0 0.0)))
           (fail tape "autodiff: invalid tape operand"))
         (fail-full tape))))
 
-  ;; Sine/cosine recording delegating directly to zero-alloc <=0.77 ULP ml.math_pure (row is the newest row).
-  (def- tape-trig-go ((tape Tape) (row Row) (a i64) (want-cos bool)) -> Tape
+  ;; Shared sine/cosine recording kernel (keeps code compact for Wasm32 while avoiding non-tail flush-tail spills).
+  (def- tape-trig-go ((tape Tape) (a i64) (want-cos bool)) -> Tape
     (let* ((n (tape-n tape)) (h (tape-hdr tape)))
       (if (fx< n (tapehdr-cap h))
         (if (and (fx>= a 0) (fx< a n))
-          (near-or tape h n a a ft (tape-trig-go ft (tape-row ft) a want-cos)
-            (let* ((xv (tapehdr-x h)) (start (f64-vec-len xv)) (nl (fx- n 1)) (lv (row-v row))
-                   (x (val-fast tape h xv start nl lv a))
-                   (s (math/sin x)) (c (math/cos x)))
-              (if want-cos (push-t1 tape h n a c (f64- 0.0 s)) (push-t1 tape h n a s c))))
+          (let ((nl (fx- n 1)))
+            (if (far? h nl a) (trig-far tape a want-cos)
+              (let* ((xv (tapehdr-x h)) (start (f64-vec-len xv))
+                     (x (val-fast tape h xv start nl a))
+                     (s (math/sin x)) (c (math/cos x)))
+                (if want-cos (push-t1 tape h n a c (f64- 0.0 s)) (push-t1 tape h n a s c)))))
           (fail tape "autodiff: invalid tape operand"))
         (fail-full tape))))
 
   ;; Appends sine directly from the exported entrypoint (exact math_pure parity).
-  (def ad-tape-sin ((tape Tape) (a i64)) -> Tape (tape-trig-go tape (tape-row tape) a nil))
+  (def ad-tape-sin ((tape Tape) (a i64)) -> Tape (tape-trig-go tape a nil))
 
   ;; Appends cosine directly from the exported entrypoint (exact math_pure parity).
-  (def ad-tape-cos ((tape Tape) (a i64)) -> Tape (tape-trig-go tape (tape-row tape) a t))
+  (def ad-tape-cos ((tape Tape) (a i64)) -> Tape (tape-trig-go tape a t))
 
   ;; Exponential recording delegating directly to zero-alloc <=0.51 ULP ml.math_pure/exp.
   (def- tape-exp-i ((tape Tape) (a i64)) -> Tape
@@ -431,8 +445,8 @@
   (def- tape-unary-i ((tape Tape) (op sym) (a i64)) -> Tape
     (case op
       ((neg) (tape-neg-i tape a))
-      ((sin) (tape-trig-go tape (tape-row tape) a nil))
-      ((cos) (tape-trig-go tape (tape-row tape) a t))
+      ((sin) (ad-tape-sin tape a))
+      ((cos) (ad-tape-cos tape a))
       ((exp) (tape-exp-i tape a))
       ((log) (tape-log-i tape a))
       ((sqrt) (tape-sqrt-i tape a))
@@ -456,9 +470,9 @@
   ;; Records a binary primitive; shared children are accumulated twice in the sweep.
   (def- tape-binary-i ((tape Tape) (op sym) (a i64) (b i64)) -> Tape
     (case op
-      ((add) (tape-addsub-go tape (tape-row tape) a b 1))
-      ((sub) (tape-addsub-go tape (tape-row tape) a b -1))
-      ((mul) (tape-mul-go tape (tape-row tape) a b))
+      ((add) (ad-tape-add tape a b))
+      ((sub) (ad-tape-sub tape a b))
+      ((mul) (ad-tape-mul tape a b))
       ((div) (tape-div-i tape a b))
       (else
        (let* ((n (tape-n tape)) (h (tape-hdr tape)))
@@ -536,10 +550,10 @@
         (if (or (fx< x 0) (fx>= x prefix) (and (fx= mode 1) (or (fx< y 0) (fx>= y prefix))))
           (fail tape "autodiff: invalid reduction operand")
           (let ((part (case mode
-                        ((1) (tape-mul-go tape (tape-row tape) x y))
+                        ((1) (ad-tape-mul tape x y))
                         ((2) (weighted-term tape x (f64-vec-ref w i)))
                         (else tape))))
-            (reduce-ids (tape-addsub-go part (tape-row part) acc (if (fx= mode 0) x (fx- (tape-n part) 1)) 1)
+            (reduce-ids (ad-tape-add part acc (if (fx= mode 0) x (fx- (tape-n part) 1)))
               a b w mode prefix (fx+ i 1)))))))
 
   ;; Preflights the entire reduction, including its initial zero node, before recording it.
@@ -570,62 +584,76 @@
       (let ((d (f64-vec-ref out i)))
         (if (fin-p d) (check-inputs-adj (fx- i 1) out) (res/Err "autodiff: nonfinite adjoint")))))
 
-  ;; Sweeps one packed chunk newest lane first (step j covers lane 255 - j, node id top - j); an empty result
-  ;; marks a nonfinite adjoint. Literal leaves at or above cs are skipped without a finiteness check.
+  ;; Non-allocating 6-GPR forward-stride chunk sweep (lanes stored newest-first; last lane of out flags nonfinite adjoint).
   (def- sweep-lanes ((meta i64-vec) (w f64-vec) (j i64) (top i64) (cs i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= j 256) out
-      (let* ((lane (fx- 255 j)) (id (fx- top j))
-             (m (i64-vec-ref meta lane)) (kind (fxand m 3)) (d (f64-vec-ref out id)))
+      (let* ((id (fx- top j)) (m (i64-vec-ref meta j)) (kind (fxand m 7)) (d (f64-vec-ref out id)))
         (cond
           ((and (fx= kind 0) (fx>= id cs)) (sweep-lanes meta w (fx+ j 1) top cs out))
-          ((not (fin-p d)) (f64-vec-make 0 0.0))
+          ((not (fin-p d)) (f64-vec-set out (fx- (f64-vec-len out) 1) 1.0))
           ((or (f64= d 0.0) (fx= kind 0)) (sweep-lanes meta w (fx+ j 1) top cs out))
-          ((fx= kind 1)
-           (let ((l (fxshr m 2)))
+          ((or (fx= kind 3) (fx= kind 4))
+           (let* ((l (fxand (fxshr m 3) 33554431)) (rr (fxshr m 28))
+                  ((o1 !f64-vec) (f64-vec-set out l (f64+ (f64-vec-ref out l) d)))
+                  (vr (f64-vec-ref o1 rr)))
              (sweep-lanes meta w (fx+ j 1) top cs
-               (f64-vec-set out l (f64+ (f64-vec-ref out l) (f64* (f64-vec-ref w lane) d))))))
-          (t (let* ((l (fxand (fxshr m 2) 33554431)) (rr (fxshr m 27))
-                    ((o1 !f64-vec) (f64-vec-set out l (f64+ (f64-vec-ref out l) (f64* (f64-vec-ref w lane) d)))))
-               (sweep-lanes meta w (fx+ j 1) top cs
-                 (f64-vec-set o1 rr (f64+ (f64-vec-ref o1 rr) (f64* (f64-vec-ref w (fx- 511 j)) d))))))))))
+               (f64-vec-set o1 rr (if (fx= kind 3) (f64+ vr d) (f64- vr d))))))
+          ((fx= kind 2)
+           (let* ((l (fxand (fxshr m 3) 33554431)) (rr (fxshr m 28))
+                  ((o1 !f64-vec) (f64-vec-set out l (f64+ (f64-vec-ref out l) (f64* (f64-vec-ref w j) d)))))
+             (sweep-lanes meta w (fx+ j 1) top cs
+               (f64-vec-set o1 rr (f64+ (f64-vec-ref o1 rr) (f64* (f64-vec-ref w (fx+ j 256)) d))))))
+          (t
+           (let* ((l (fxshr m 3)) (vl (f64-vec-ref out l))
+                  (nv (if (fx= kind 5) (f64- vl d) (f64+ vl (f64* (f64-vec-ref w j) d)))))
+             (sweep-lanes meta w (fx+ j 1) top cs (f64-vec-set out l nv))))))))
 
-  ;; Sweeps the unflushed tail nodes (newest first, ids >= base; row is t0's row); an empty result marks a
-  ;; nonfinite adjoint.
-  (def- sweep-tail ((row Row) (t0 Tape) (base i64) (cs i64) (out !f64-vec)) -> !f64-vec
+  ;; Non-allocating tail sweep skipping Row loads and multiplies for unit-weight add/sub/neg kinds.
+  (def- sweep-tail ((t0 Tape) (base i64) (cs i64) (out !f64-vec)) -> !f64-vec
     (let ((i (fx- (tape-n t0) 1)) (m (tape-meta t0)))
       (if (or (fx< i base) (fx< m 0)) out
-        (let* ((kind (fxand m 3)) (d (f64-vec-ref out i)) (p (tape-prev t0)))
+        (let* ((kind (fxand m 7)) (d (f64-vec-ref out i)) (p (tape-prev t0)))
           (cond
-            ((and (fx= kind 0) (fx>= i cs)) (if (null p) out (sweep-tail (tape-row p) p base cs out)))
-            ((not (fin-p d)) (f64-vec-make 0 0.0))
-            ((or (f64= d 0.0) (fx= kind 0)) (if (null p) out (sweep-tail (tape-row p) p base cs out)))
-            (t (let* ((l (fxand (fxshr m 2) 33554431))
-                      ((o1 !f64-vec) (f64-vec-set out l (f64+ (f64-vec-ref out l) (f64* (row-dx row) d))))
-                      ((o2 !f64-vec) (if (fx= kind 1) o1
-                                       (let ((rr (fxshr m 27)))
-                                         (f64-vec-set o1 rr (f64+ (f64-vec-ref o1 rr) (f64* (row-dy row) d)))))))
-                 (if (null p) o2 (sweep-tail (tape-row p) p base cs o2)))))))))
+            ((and (fx= kind 0) (fx>= i cs)) (if (null p) out (sweep-tail p base cs out)))
+            ((not (fin-p d)) (f64-vec-set out (fx- (f64-vec-len out) 1) 1.0))
+            ((or (f64= d 0.0) (fx= kind 0)) (if (null p) out (sweep-tail p base cs out)))
+            ((or (fx= kind 3) (fx= kind 4))
+             (let* ((l (fxand (fxshr m 3) 33554431)) (rr (fxshr m 28))
+                    ((o1 !f64-vec) (f64-vec-set out l (f64+ (f64-vec-ref out l) d)))
+                    (vr (f64-vec-ref o1 rr))
+                    ((o2 !f64-vec) (f64-vec-set o1 rr (if (fx= kind 3) (f64+ vr d) (f64- vr d)))))
+               (if (null p) o2 (sweep-tail p base cs o2))))
+            ((fx= kind 5)
+             (let* ((l (fxshr m 3)) ((o1 !f64-vec) (f64-vec-set out l (f64- (f64-vec-ref out l) d))))
+               (if (null p) o1 (sweep-tail p base cs o1))))
+            (t
+             (let* ((row (tape-row t0)) (l (fxand (fxshr m 3) 33554431))
+                    ((o1 !f64-vec) (f64-vec-set out l (f64+ (f64-vec-ref out l) (f64* (row-dx-u row) d))))
+                    ((o2 !f64-vec) (if (fx= kind 1) o1
+                                     (let ((rr (fxshr m 28)))
+                                       (f64-vec-set o1 rr (f64+ (f64-vec-ref o1 rr) (f64* (row-dy-u row) d)))))))
+               (if (null p) o2 (sweep-tail p base cs o2)))))))))
 
   ;; Sweeps flushed chunks k down to 0, then checks the input-prefix adjoints.
-  (def- sweep-chunks ((tr CTree) (k i64) (start i64) (cs i64) (out !f64-vec)) -> (res/Result f64-vec str)
+  (def- sweep-chunks ((tr CTree) (k i64) (start i64) (cs i64) (err-idx i64) (out !f64-vec)) -> (res/Result f64-vec str)
     (if (fx< k 0) (check-inputs-adj (fx- start 1) out)
       (let ((c (cnode-ref (ctree-root tr) (ctree-depth tr) k)))
         (if (null c) (res/Err "autodiff: corrupt tape chunk index")
           (let (((o1 !f64-vec) (sweep-lanes (vchunk-meta c) (vchunk-w c) 0 (fx+ start (fx+ (fx* k 256) 255)) cs out)))
-            (if (fx= (f64-vec-len o1) 0) (res/Err "autodiff: nonfinite adjoint")
-              (sweep-chunks tr (fx- k 1) start cs o1)))))))
+            (if (not (f64= (f64-vec-ref o1 err-idx) 0.0)) (res/Err "autodiff: nonfinite adjoint")
+              (sweep-chunks tr (fx- k 1) start cs err-idx o1)))))))
 
-  ;; Full reverse sweep of a healthy recording from a seeded adjoint vector of length n.
-  (def- sweep-all ((tape Tape) (cs i64) (out !f64-vec)) -> (res/Result f64-vec str)
+  ;; Full reverse sweep of a healthy recording from a seeded adjoint vector of length n+1 (lane n is error flag).
+  (def- sweep-all ((tape Tape) (cs i64) (err-idx i64) (out !f64-vec)) -> (res/Result f64-vec str)
     (let* ((h (tape-hdr tape)) (tr (tapehdr-tree h))
-           ((o1 !f64-vec) (sweep-tail (tape-row tape) tape (tapehdr-base h) cs out)))
-      (if (fx= (f64-vec-len o1) 0) (res/Err "autodiff: nonfinite adjoint")
-        (sweep-chunks tr (fx- (ctree-count tr) 1) (f64-vec-len (tapehdr-x h)) cs o1))))
+           ((o1 !f64-vec) (sweep-tail tape (tapehdr-base h) cs out)))
+      (if (not (f64= (f64-vec-ref o1 err-idx) 0.0)) (res/Err "autodiff: nonfinite adjoint")
+        (sweep-chunks tr (fx- (ctree-count tr) 1) (f64-vec-len (tapehdr-x h)) cs err-idx o1))))
 
   ;; Applies a unit output seed to a recording without rebuilding its edge weights.
   (def- backward-one ((tape Tape) (id i64) (const-start i64)) -> (res/Result f64-vec str)
-    (let ((n (tape-n tape)))
-      (sweep-all tape const-start (f64-vec-set (f64-vec-make n 0.0) id 1.0))))
+    (let ((nn (tape-n tape)))
+      (sweep-all tape const-start nn (f64-vec-set (f64-vec-make (fx+ nn 1) 0.0) id 1.0))))
 
   ;; Shares the same tape and output ID validation between raw and gradient-only sweeps.
   (def- backward ((tape Tape) (id i64) (const-start i64)) -> (res/Result f64-vec str)
@@ -634,9 +662,16 @@
             ((not (and (fx>= id 0) (fx< id (tape-n tape)))) (res/Err "autodiff: invalid scalar output ID"))
             (t (backward-one tape id const-start)))))
 
+  ;; Copies the first n adjoint lanes into a trimmed result vector.
+  (def- take-gradient ((a f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out (take-gradient a (fx+ i 1) n (f64-vec-set out i (f64-vec-ref a i)))))
+
   ;; Returns every adjoint from a raw recording, rejecting overflow even at literal leaves.
   (def ad-tape-backward ((tape Tape) (id i64)) -> (res/Result f64-vec str)
-    (backward tape id (tape-n tape)))
+    (let ((nn (tape-n tape)))
+      (match (backward tape id nn)
+        ((res/Err e) (res/Err e))
+        ((res/Ok g) (res/Ok (take-gradient g 0 nn (f64-vec-make nn 0.0)))))))
 
   ;; Keeps gradient-only/VJP calls independent of the dense matrix budget.
   (def- inputs-ok? ((limits r/AdLimits) (x f64-vec) (m i64)) -> bool
@@ -650,10 +685,6 @@
     (let ((ht (tape-hdr tape)) (hs (tape-hdr seed)))
       (and (eq (tapehdr-seed ht) (tapehdr-seed hs)) (fx= (tapehdr-limit ht) (tapehdr-limit hs))
            (fx= (tapehdr-inputs ht) n) (fx>= (tape-n tape) n))))
-
-  ;; Copies the adjoints of only the independent prefix into the public derivative result.
-  (def- take-gradient ((a f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
-    (if (fx= i n) out (take-gradient a (fx+ i 1) n (f64-vec-set out i (f64-vec-ref a i)))))
 
   ;; The scalar callback appends its result as the final node of the supplied recording.
   (def ad-rev-grad ((f RevFn) (x f64-vec) (limits r/AdLimits)) -> (res/Result f64-vec str)
@@ -677,8 +708,7 @@
       (let ((h (tape-hdr tape)) (id (i32-vec-ref ids i)))
         (and (not (far? h (fx- (tape-n tape) 1) id)) (ids-near? tape ids (fx+ i 1) m)))))
 
-  ;; Shared validation for primal-only, VJP, and dense Jacobian calls; flushes the tail once when an output lies
-  ;; deep in it, so every later output read is O(1)/O(log_32 N) (a corrupt chain is reported, not swept).
+  ;; Shared validation for primal-only, VJP, and dense Jacobian calls; flushes the tail once when an output lies deep.
   (def- record-vector ((f RevVecFn) (x f64-vec) (m i64) (limits r/AdLimits)) -> (res/Result TapeOutputs str)
     (if (not (inputs-ok? limits x m)) (res/Err "autodiff: invalid reverse input")
       (let* ((n (f64-vec-len x)) (seed (new-recording limits n x)) (out (f seed n))
@@ -717,7 +747,7 @@
           ((res/Err e) (res/Err e))
           ((res/Ok out)
            (let* ((tape (tapeoutputs-tape out)) (nn (tape-n tape)) (n (f64-vec-len x)))
-             (match (sweep-all tape n (seed-vjp (tapeoutputs-outputs out) weights 0 m (f64-vec-make nn 0.0)))
+             (match (sweep-all tape n nn (seed-vjp (tapeoutputs-outputs out) weights 0 m (f64-vec-make (fx+ nn 1) 0.0)))
                ((res/Err e) (res/Err e))
                ((res/Ok g) (res/Ok (take-gradient g 0 n (f64-vec-make n 0.0)))))))))))
 

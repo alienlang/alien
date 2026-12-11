@@ -100,26 +100,33 @@
              (p1 (f64+ (f64-vec-ref cr (fx+ i 1)) (f64- (f64* x2 q1) p))))
         (clenshaw-rev cr (fx+ i 2) end n1 x x2 p1 q1))))
 
-  ;; Simultaneous 2-point 2x-unrolled ascending Clenshaw recurrence over reversed coefficients (6 GPRs + 8 XMMs).
-  (def- clenshaw2-rev ((cr f64-vec) (out !f64-vec) (idx i64) (i i64) (end i64) (n1 i64)
-                       (xa f64) (xb f64) (x2a f64) (x2b f64) (pa f64) (qa f64) (pb f64) (qb f64)) -> !f64-vec
+  ;; Simultaneous 4-point 2x-unrolled ascending Clenshaw recurrence over reversed coefficients (5 GPRs + 12 XMMs, 4x ILP).
+  (def- clenshaw4-rev ((cr f64-vec) (out !f64-vec) (idx i64) (i i64) (end i64) (n1 i64)
+                       (x2a f64) (x2b f64) (x2c f64) (x2d f64)
+                       (pa f64) (qa f64) (pb f64) (qb f64) (pc f64) (qc f64) (pd f64) (qd f64)) -> !f64-vec
     (if (fx>= i end)
-      (let ((c0 (f64-vec-ref cr n1)))
+      (let ((c0 (f64-vec-ref cr n1))
+            (xa (f64* 0.5 x2a)) (xb (f64* 0.5 x2b)) (xc (f64* 0.5 x2c)) (xd (f64* 0.5 x2d)))
         (if (fx< i n1)
           (let* ((c1 (f64-vec-ref cr i))
-                 (pa1 (f64+ c1 (f64- (f64* x2a pa) qa)))
-                 (pb1 (f64+ c1 (f64- (f64* x2b pb) qb)))
-                 ((o1 !f64-vec) (f64-vec-set out idx (f64+ c0 (f64- (f64* xa pa1) pa)))))
-            (f64-vec-set o1 (fx+ idx 1) (f64+ c0 (f64- (f64* xb pb1) pb))))
-          (let (((o1 !f64-vec) (f64-vec-set out idx (f64+ c0 (f64- (f64* xa pa) qa)))))
-            (f64-vec-set o1 (fx+ idx 1) (f64+ c0 (f64- (f64* xb pb) qb))))))
-      (let* ((c1 (f64-vec-ref cr i))
-             (c2 (f64-vec-ref cr (fx+ i 1)))
-             (qa1 (f64+ c1 (f64- (f64* x2a pa) qa)))
-             (qb1 (f64+ c1 (f64- (f64* x2b pb) qb)))
-             (pa1 (f64+ c2 (f64- (f64* x2a qa1) pa)))
-             (pb1 (f64+ c2 (f64- (f64* x2b qb1) pb))))
-        (clenshaw2-rev cr out idx (fx+ i 2) end n1 xa xb x2a x2b pa1 qa1 pb1 qb1))))
+                 (pa1 (f64+ c1 (f64- (f64* x2a pa) qa))) (pb1 (f64+ c1 (f64- (f64* x2b pb) qb)))
+                 (pc1 (f64+ c1 (f64- (f64* x2c pc) qc))) (pd1 (f64+ c1 (f64- (f64* x2d pd) qd))))
+            (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out
+              idx (f64+ c0 (f64- (f64* xa pa1) pa)))
+              (fx+ idx 1) (f64+ c0 (f64- (f64* xb pb1) pb)))
+              (fx+ idx 2) (f64+ c0 (f64- (f64* xc pc1) pc)))
+              (fx+ idx 3) (f64+ c0 (f64- (f64* xd pd1) pd))))
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out
+            idx (f64+ c0 (f64- (f64* xa pa) qa)))
+            (fx+ idx 1) (f64+ c0 (f64- (f64* xb pb) qb)))
+            (fx+ idx 2) (f64+ c0 (f64- (f64* xc pc) qc)))
+            (fx+ idx 3) (f64+ c0 (f64- (f64* xd pd) qd)))))
+      (let* ((c1 (f64-vec-ref cr i)) (c2 (f64-vec-ref cr (fx+ i 1)))
+             (qa1 (f64+ c1 (f64- (f64* x2a pa) qa))) (qb1 (f64+ c1 (f64- (f64* x2b pb) qb)))
+             (qc1 (f64+ c1 (f64- (f64* x2c pc) qc))) (qd1 (f64+ c1 (f64- (f64* x2d pd) qd)))
+             (pa1 (f64+ c2 (f64- (f64* x2a qa1) pa))) (pb1 (f64+ c2 (f64- (f64* x2b qb1) pb)))
+             (pc1 (f64+ c2 (f64- (f64* x2c qc1) pc))) (pd1 (f64+ c2 (f64- (f64* x2d qd1) pd))))
+        (clenshaw4-rev cr out idx (fx+ i 2) end n1 x2a x2b x2c x2d pa1 qa1 pb1 qb1 pc1 qc1 pd1 qd1))))
 
   ;; Reverses c[0..n1] into out[0..n1] with counted-loop BCE so ascending Clenshaw runs bounds-check free.
   (def- rev-coeffs ((c f64-vec) (out !f64-vec) (i i64) (n1 i64)) -> f64-vec
@@ -143,19 +150,23 @@
              (y (eval-at-fast c (fx- (len c) 1) a b h (f64+ a h) x)))
         (if (fin-m y) (res/Ok y) (res/Err "cheb: evaluation overflow")))))
 
-  ;; Fills an affine-owned output two coordinates at a time using reversed coefficients for parallel pipelined Clenshaw.
+  ;; Fills an affine-owned output four coordinates at a time using reversed coefficients for 4-way pipelined Clenshaw.
   (def- eval-many-rev ((cr f64-vec) (x f64-vec) (out !f64-vec) (i i64) (nx i64) (n1 i64)
                        (a f64) (b f64) (h f64) (ah f64)) -> f64-vec
     (let ((end (fxand n1 -2)))
       (cond
-        ((fx<= (fx+ i 2) nx)
+        ((fx<= (fx+ i 4) nx)
          (let* ((ya (to-y-fast a b h ah (f64-vec-ref x i)))
                 (yb (to-y-fast a b h ah (f64-vec-ref x (fx+ i 1))))
-                ((o1 !f64-vec) (clenshaw2-rev cr out i 0 end n1 ya yb (f64+ ya ya) (f64+ yb yb) 0.0 0.0 0.0 0.0)))
-           (eval-many-rev cr x o1 (fx+ i 2) nx n1 a b h ah)))
+                (yc (to-y-fast a b h ah (f64-vec-ref x (fx+ i 2))))
+                (yd (to-y-fast a b h ah (f64-vec-ref x (fx+ i 3))))
+                ((o1 !f64-vec) (clenshaw4-rev cr out i 0 end n1
+                                 (f64+ ya ya) (f64+ yb yb) (f64+ yc yc) (f64+ yd yd)
+                                 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+           (eval-many-rev cr x o1 (fx+ i 4) nx n1 a b h ah)))
         ((fx< i nx)
          (let ((ya (to-y-fast a b h ah (f64-vec-ref x i))))
-           (f64-vec-set out i (clenshaw-rev cr 0 end n1 ya (f64+ ya ya) 0.0 0.0))))
+           (eval-many-rev cr x (f64-vec-set out i (clenshaw-rev cr 0 end n1 ya (f64+ ya ya) 0.0 0.0)) (fx+ i 1) nx n1 a b h ah)))
         (t out))))
 
   ;; Fills an affine-owned output for constant or small-batch vector evaluations.
