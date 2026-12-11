@@ -3,7 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
-  <title>Saucer Breaker — AlienGames Wasm Showcase</title>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; worker-src 'self';" />
+  <title>Saucer Breaker -- AlienGames Wasm Showcase</title>
   <link rel="icon" type="image/svg+xml" href="../assets/alien-games-icon-dark.svg" />
   <link rel="stylesheet" href="../assets/alien_game_ui.css" />
 </head>
@@ -137,49 +138,93 @@
     let savedSnapshot = null;
     let mutWorker = null;
     let mutReady = false;
+    let mutInitPromise = null;
     let mutActive = false;
     let mutReqId = 0;
+    let mutEpoch = 0;
     let pendingWorkerAgov = null;
     let mutBusy = false;
     let mutRunTimer = null;
 
+    function resetMutatorState() {
+      if (mutRunTimer) { clearTimeout(mutRunTimer); mutRunTimer = null; }
+      mutBusy = false;
+      pendingWorkerAgov = null;
+      mutEpoch++;
+    }
+
     function dispatchWorkerRun(tel) {
       if (!mutReady || !mutWorker || mutBusy) return;
       mutBusy = true;
+      const ep = mutEpoch;
       host.mutatorGen = (host.mutatorGen + 1) >>> 0;
       if (mutRunTimer) clearTimeout(mutRunTimer);
       mutRunTimer = setTimeout(() => {
         if (mutWorker) mutWorker.terminate();
-        mutWorker = null; mutReady = false; mutActive = false; mutBusy = false;
+        mutWorker = null; mutReady = false; mutActive = false; mutBusy = false; mutInitPromise = null;
         agmpMs.textContent = 'Watchdog';
         agmpStatus.textContent = 'Mutator run exceeded 100 ms watchdog; worker terminated.';
       }, 100);
-      mutWorker.postMessage({ type: 'run', id: ++mutReqId, telemetry: tel, params: host.params, gen: host.mutatorGen });
+      mutWorker.postMessage({ type: 'run', id: ++mutReqId, epoch: ep, telemetry: tel, params: host.params, gen: host.mutatorGen });
     }
 
     async function ensureMutatorWorker() {
       if (mutReady && mutWorker) return;
-      const resp = await fetch('../assets/alien_games_livec.wasm');
-      if (!resp.ok) throw new Error(`HTTP ${resp.status} loading alien_games_livec.wasm`);
-      const livecBytes = await resp.arrayBuffer();
-      mutWorker = new Worker('../assets/game_mutator_worker.mjs', { type: 'module' });
-      await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('Mutator worker init timeout')), 2000);
-        mutWorker.onmessage = (ev) => {
-          const m = ev.data || {};
-          if (m.type === 'init_ok') { clearTimeout(timer); mutReady = true; resolve(); }
-          else if (m.type === 'run_res') {
-            if (mutRunTimer) { clearTimeout(mutRunTimer); mutRunTimer = null; }
-            mutBusy = false;
-            if (m.ok && m.agov) pendingWorkerAgov = new Uint8Array(m.agov);
-          } else if (m.type === 'error') {
-            if (mutRunTimer) { clearTimeout(mutRunTimer); mutRunTimer = null; }
-            mutBusy = false;
-            agmpStatus.textContent = `Worker error: ${m.error}`;
-          }
-        };
-        mutWorker.postMessage({ type: 'init', id: ++mutReqId, livecBytes }, [livecBytes]);
-      });
+      if (mutInitPromise) return mutInitPromise;
+      mutInitPromise = (async () => {
+        if (mutWorker) { mutWorker.terminate(); mutWorker = null; }
+        const resp = await fetch('../assets/alien_games_livec.wasm');
+        if (!resp.ok) throw new Error(`HTTP ${resp.status} loading alien_games_livec.wasm`);
+        const livecBytes = await resp.arrayBuffer();
+        const curWorker = new Worker('../assets/game_mutator_worker.mjs', { type: 'module' });
+        mutWorker = curWorker;
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            if (mutWorker === curWorker) {
+              if (mutRunTimer) { clearTimeout(mutRunTimer); mutRunTimer = null; }
+              curWorker.terminate();
+              mutWorker = null; mutReady = false; mutActive = false; mutBusy = false;
+              agmpMs.textContent = 'Timeout';
+              agmpStatus.textContent = 'Mutator worker init exceeded 2000 ms; worker terminated.';
+            }
+            reject(new Error('Mutator worker init timeout'));
+          }, 2000);
+          curWorker.onerror = (e) => {
+            clearTimeout(timer);
+            if (mutWorker === curWorker) {
+              if (mutRunTimer) { clearTimeout(mutRunTimer); mutRunTimer = null; }
+              curWorker.terminate();
+              mutWorker = null; mutReady = false; mutActive = false; mutBusy = false;
+              agmpMs.textContent = 'Error';
+              agmpStatus.textContent = `Worker error: ${(e && e.message) || e}`;
+            }
+            reject(new Error((e && e.message) || 'worker error'));
+          };
+          curWorker.onmessage = (ev) => {
+            if (mutWorker !== curWorker) return;
+            const m = ev.data || {};
+            if (m.type === 'init_ok') { clearTimeout(timer); mutReady = true; resolve(); }
+            else if (m.type === 'run_res') {
+              if (mutRunTimer) { clearTimeout(mutRunTimer); mutRunTimer = null; }
+              mutBusy = false;
+              if (mutActive && m.ok && m.agov && m.epoch === mutEpoch) pendingWorkerAgov = new Uint8Array(m.agov);
+            } else if (m.type === 'error' && !mutReady) {
+              clearTimeout(timer);
+              curWorker.terminate();
+              mutWorker = null; mutReady = false; mutActive = false; mutBusy = false;
+              agmpMs.textContent = 'Error';
+              agmpStatus.textContent = `Worker init error: ${m.error}`;
+              reject(new Error(String(m.error)));
+            } else if (m.type === 'error') {
+              if (mutRunTimer) { clearTimeout(mutRunTimer); mutRunTimer = null; }
+              mutBusy = false;
+              agmpStatus.textContent = `Worker error: ${m.error}`;
+            }
+          };
+          curWorker.postMessage({ type: 'init', id: ++mutReqId, livecBytes }, [livecBytes]);
+        });
+      })().finally(() => { mutInitPromise = null; });
+      return mutInitPromise;
     }
 
     document.querySelectorAll('.agmp-preset').forEach((btn) => {
@@ -191,7 +236,9 @@
 
     document.getElementById('btn-agmp-stop').addEventListener('click', () => {
       mutActive = false;
+      mutBusy = false;
       pendingWorkerAgov = null;
+      if (mutRunTimer) { clearTimeout(mutRunTimer); mutRunTimer = null; }
       agmpMs.textContent = 'Stopped';
       agmpStatus.textContent = 'Stopped live AGMP v1 per-frame mutator loop.';
     });
@@ -201,22 +248,39 @@
       try {
         await ensureMutatorWorker();
         const id = ++mutReqId;
+        const w = mutWorker;
         const res = await new Promise((resolve, reject) => {
-          const prev = mutWorker.onmessage;
+          const prev = w.onmessage;
+          const prevErr = w.onerror;
           const timer = setTimeout(() => {
-            mutWorker.terminate();
-            mutWorker = null; mutReady = false; mutActive = false;
+            if (mutWorker === w) {
+              if (mutRunTimer) { clearTimeout(mutRunTimer); mutRunTimer = null; }
+              w.terminate();
+              mutWorker = null; mutReady = false; mutActive = false; mutBusy = false;
+            }
             reject(new Error('Watchdog 100 ms exceeded (worker cancelled)'));
           }, 100);
-          mutWorker.onmessage = (ev) => {
+          w.onerror = (e) => {
+            clearTimeout(timer);
+            if (prevErr) prevErr(e);
+            reject(new Error((e && e.message) || 'worker error'));
+          };
+          w.onmessage = (ev) => {
             const m = ev.data || {};
             if (m.type === 'compile_res' && m.id === id) {
               clearTimeout(timer);
-              mutWorker.onmessage = prev;
+              w.onmessage = prev;
+              w.onerror = prevErr;
               resolve(m);
+            } else if (m.type === 'error' && (m.id === id || m.id == null)) {
+              clearTimeout(timer);
+              w.onmessage = prev;
+              w.onerror = prevErr;
+              if (prev) prev(ev);
+              reject(new Error(String(m.error)));
             } else if (prev) prev(ev);
           };
-          mutWorker.postMessage({ type: 'compile', id, source: agmpSrc.value });
+          w.postMessage({ type: 'compile', id, source: agmpSrc.value });
         });
         if (!res.ok) {
           agmpMs.textContent = 'Rejected';
@@ -229,7 +293,7 @@
         const tel = host.readTelemetry();
         if (tel) dispatchWorkerRun(tel);
       } catch (err) {
-        agmpMs.textContent = 'Error';
+        agmpMs.textContent = /timeout/i.test(String(err)) ? 'Timeout' : 'Error';
         agmpStatus.textContent = String(err);
       }
     });
@@ -295,7 +359,8 @@
     window.addEventListener('keydown', (e) => {
       const bit = KEY_MAP[e.code];
       if (!bit) return;
-      if (e.target && e.target.tagName === 'INPUT') return;
+      const tag = e.target && e.target.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable)) return;
       e.preventDefault();
       audio.unlock();
       if ((keysDown & bit) === 0) keysPressed |= bit;
@@ -349,7 +414,9 @@
         hdr.className = 'slider-hdr';
         const valEl = document.createElement('strong');
         valEl.textContent = `${slot.def}${s.unit}`;
-        hdr.innerHTML = `<span>${s.name}</span>`;
+        const nameEl = document.createElement('span');
+        nameEl.textContent = s.name;
+        hdr.appendChild(nameEl);
         hdr.appendChild(valEl);
         const inp = document.createElement('input');
         inp.type = 'range';
@@ -406,6 +473,7 @@
         wasmBytes = new Uint8Array(await resp.arrayBuffer());
       }
       if (host) host.destroy();
+      resetMutatorState();
       host = new AlienGameHost({
         canvas,
         seed: 20261209,

@@ -24,24 +24,39 @@ export function hashBytes32(bytes) {
   return h >>> 0;
 }
 
+export function sanitizeInput(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const px = Number(src.ptrX);
+  const py = Number(src.ptrY);
+  return {
+    keysDown: (src.keysDown | 0) >>> 0,
+    keysPressed: (src.keysPressed | 0) >>> 0,
+    ptrX: Number.isFinite(px) ? Math.round(Math.max(-1e6, Math.min(1e6, px))) : 180,
+    ptrY: Number.isFinite(py) ? Math.round(Math.max(-1e6, Math.min(1e6, py))) : 480,
+    ptrFlags: (src.ptrFlags | 0) >>> 0,
+  };
+}
+
 export function inputEqual(a, b) {
   if (!a || !b) return false;
-  return ((a.keysDown | 0) === (b.keysDown | 0)) &&
-         ((a.keysPressed | 0) === (b.keysPressed | 0)) &&
-         (Math.round(a.ptrX || 0) === Math.round(b.ptrX || 0)) &&
-         (Math.round(a.ptrY || 0) === Math.round(b.ptrY || 0)) &&
-         ((a.ptrFlags | 0) === (b.ptrFlags | 0));
+  const ca = sanitizeInput(a);
+  const cb = sanitizeInput(b);
+  return (ca.keysDown === cb.keysDown) &&
+         (ca.keysPressed === cb.keysPressed) &&
+         (ca.ptrX === cb.ptrX) &&
+         (ca.ptrY === cb.ptrY) &&
+         (ca.ptrFlags === cb.ptrFlags);
 }
 
 export function combinePeerInputs(localIn, remoteIn) {
   // Deterministic symmetric blend so both peers compute identical AGIN frames for any tick.
-  const l = localIn || { keysDown: 0, keysPressed: 0, ptrX: 180, ptrY: 480, ptrFlags: 0 };
-  const r = remoteIn || { keysDown: 0, keysPressed: 0, ptrX: 180, ptrY: 480, ptrFlags: 0 };
+  const l = sanitizeInput(localIn);
+  const r = sanitizeInput(remoteIn);
   return {
     keysDown: (l.keysDown | r.keysDown) >>> 0,
     keysPressed: (l.keysPressed | r.keysPressed) >>> 0,
-    ptrX: Math.round(((l.ptrX ?? 180) + (r.ptrX ?? 180)) * 0.5),
-    ptrY: Math.round(((l.ptrY ?? 480) + (r.ptrY ?? 480)) * 0.5),
+    ptrX: Math.round((l.ptrX + r.ptrX) * 0.5),
+    ptrY: Math.round((l.ptrY + r.ptrY) * 0.5),
     ptrFlags: (l.ptrFlags | r.ptrFlags) >>> 0,
     vw: 360,
     vh: 640,
@@ -60,12 +75,20 @@ export class AlienRollbackSession {
     this.localRing = new Array(RB_MAX_WINDOW).fill(null);
     this.remotePredRing = new Array(RB_MAX_WINDOW).fill(null);
     this.remoteAuth = new Map();
-    this.lastKnownRemote = { keysDown: 0, keysPressed: 0, ptrX: 180, ptrY: 480, ptrFlags: 0 };
+    this.highestRemoteTick = -1;
+    this.lastKnownRemote = sanitizeInput(null);
     this.rollbackCount = 0;
     this.totalResimSteps = 0;
     this.maxResimSteps = 0;
     this.lastFrame = null;
     this.lastStateHash = 0;
+    this._opChain = Promise.resolve();
+  }
+
+  _enqueue(fn) {
+    const run = this._opChain.then(fn, fn);
+    this._opChain = run.catch(() => {});
+    return run;
   }
 
   captureBootSnapshot() {
@@ -77,7 +100,11 @@ export class AlienRollbackSession {
     }
   }
 
-  async stepLocal(localInput) {
+  stepLocal(localInput) {
+    return this._enqueue(() => this._stepLocalImpl(localInput));
+  }
+
+  async _stepLocalImpl(localInput) {
     const t = this.currentTick;
     const slot = rbSlot(t);
     const snap = this.host.snapshot();
@@ -85,13 +112,7 @@ export class AlienRollbackSession {
       this.snapRing[slot] = snap;
       this.snapTicks[slot] = t;
     }
-    const cleanLocal = {
-      keysDown: localInput.keysDown | 0,
-      keysPressed: localInput.keysPressed | 0,
-      ptrX: Math.round(localInput.ptrX ?? 180),
-      ptrY: Math.round(localInput.ptrY ?? 480),
-      ptrFlags: localInput.ptrFlags | 0,
-    };
+    const cleanLocal = sanitizeInput(localInput);
     this.localRing[slot] = cleanLocal;
 
     const remoteForTick = this.remoteAuth.has(t)
@@ -108,7 +129,11 @@ export class AlienRollbackSession {
     return { tick: t, input: cleanLocal, frame: this.lastFrame };
   }
 
-  async receiveRemoteBundle(bundle) {
+  receiveRemoteBundle(bundle) {
+    return this._enqueue(() => this._receiveRemoteBundleImpl(bundle));
+  }
+
+  async _receiveRemoteBundleImpl(bundle) {
     if (!Array.isArray(bundle) || bundle.length === 0) return 0;
     let earliestMispred = -1;
     const cap = Math.min(bundle.length, RB_MAX_WINDOW * 2);
@@ -117,16 +142,13 @@ export class AlienRollbackSession {
       if (!pkt || !Number.isInteger(pkt.tick) || pkt.tick < 0 || !pkt.input || typeof pkt.input !== 'object') continue;
       const t = pkt.tick;
       if (t > this.currentTick + RB_MAX_WINDOW) continue;
-      const clean = {
-        keysDown: pkt.input.keysDown | 0,
-        keysPressed: pkt.input.keysPressed | 0,
-        ptrX: Math.round(pkt.input.ptrX ?? 180),
-        ptrY: Math.round(pkt.input.ptrY ?? 480),
-        ptrFlags: pkt.input.ptrFlags | 0,
-      };
+      const clean = sanitizeInput(pkt.input);
       if (!this.remoteAuth.has(t)) {
         this.remoteAuth.set(t, clean);
-        if (t >= this.confirmedTick - 1) this.lastKnownRemote = clean;
+        if (t > this.highestRemoteTick) {
+          this.highestRemoteTick = t;
+          this.lastKnownRemote = clean;
+        }
         if (t < this.currentTick && t >= Math.max(0, this.currentTick - RB_MAX_WINDOW)) {
           const pred = this.remotePredRing[rbSlot(t)];
           if (!inputEqual(pred, clean)) {
@@ -153,7 +175,13 @@ export class AlienRollbackSession {
     if (rc !== 0) return 0;
 
     let steps = 0;
-    let lastRemote = this.remoteAuth.get(target - 1) || { keysDown: 0, keysPressed: 0, ptrX: 180, ptrY: 480, ptrFlags: 0 };
+    let lastRemote = sanitizeInput(null);
+    for (let pt = target - 1; pt >= Math.max(0, target - RB_MAX_WINDOW); pt--) {
+      if (this.remoteAuth.has(pt)) {
+        lastRemote = this.remoteAuth.get(pt);
+        break;
+      }
+    }
     for (let rt = target; rt < this.currentTick; rt++) {
       const s = rbSlot(rt);
       const curSnap = this.host.snapshot();
@@ -161,18 +189,25 @@ export class AlienRollbackSession {
         this.snapRing[s] = curSnap;
         this.snapTicks[s] = rt;
       }
-      const loc = this.localRing[s] || { keysDown: 0, keysPressed: 0, ptrX: 180, ptrY: 480, ptrFlags: 0 };
+      const loc = this.localRing[s] || sanitizeInput(null);
       const rem = this.remoteAuth.has(rt) ? this.remoteAuth.get(rt) : { ...lastRemote, keysPressed: 0 };
       if (this.remoteAuth.has(rt)) lastRemote = rem;
       this.remotePredRing[s] = rem;
       const combined = combinePeerInputs(loc, rem);
+      let usedFast = false;
       if (rt + 1 < this.currentTick && this.host.slabs && this.host.ex) {
-        // Fast headless resimulation tick: skip AGDL draw-list generation until final tick!
-        const inBytes = encodeAgin(combined);
-        const inSlab = this.host.slabs.ensure('rb_in', Math.max(128, inBytes.byteLength));
-        new Uint8Array(this.host.ex.memory.buffer, inSlab.ptr, inBytes.byteLength).set(inBytes);
-        this.host.ex.ag_step(inSlab.ptr, inBytes.byteLength, 0, 0, 16667);
-      } else {
+        // Fast headless resimulation tick: skip AGDL draw-list generation until final tick, checking rc fail-closed.
+        try {
+          const inBytes = encodeAgin(combined);
+          const inSlab = this.host.slabs.ensure('rb_in', Math.max(128, inBytes.byteLength));
+          new Uint8Array(this.host.ex.memory.buffer, inSlab.ptr, inBytes.byteLength).set(inBytes);
+          const stepRc = this.host.ex.ag_step(inSlab.ptr, inBytes.byteLength, 0, 0, 16667);
+          if (stepRc >= 0) usedFast = true;
+        } catch (_) {
+          usedFast = false;
+        }
+      }
+      if (!usedFast) {
         this.lastFrame = await this.host.stepAndRender(combined, 16667);
       }
       steps++;
