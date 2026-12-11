@@ -38,33 +38,43 @@
 
   ;; Total words covered by a fused opcode so interior words are never mutated into overlapping superinstructions.
   (def- fused-span ((op i64)) -> i64
-    (case op (226 5) ((227 228) 7) (229 4) (230 9) ((231 234) 3) ((232 233 235 236) 5) (else 0)))
+    (case op (226 5) ((227 228) 7) (229 4) (230 9) ((231 234 239) 3) ((232 233 235 236 240) 5) (237 4) (238 6) (else 0)))
+
+  ;; True for the total binary float arithmetic opcodes (f32: 146..149, f64: 160..163).
+  (def- f32-alu? ((op i64)) -> bool (and (fx>= op 146) (fx<= op 149)))
+  (def- f64-alu? ((op i64)) -> bool (and (fx>= op 160) (fx<= op 163)))
 
   ;; Only the first opcode changes. Relative positions, branch/handler targets and low-fuel fallback remain valid.
   (def- fused-at-p ((code !i64-vec) (p i64) (end i64) (op i64)) -> !i64-vec
-    (let ((next (if (fx< (fx+ p 2) end) (i64-vec-ref code (fx+ p 2)) 0)))
+    (let ((next (if (fx< (fx+ p 2) end) (fx+ (i64-vec-ref code (fx+ p 2)) 0) 0)))
       (cond
         ((and (fx= op 32) (fx= next 40)) (i64-vec-set code p 229))
-        ((and (fx= op 32) (or (fx= next 32) (fx= next 65)) (fx< (fx+ p 4) end) (alu? (i64-vec-ref code (fx+ p 4))))
-         (let* ((post (if (fx< (fx+ p 5) end) (i64-vec-ref code (fx+ p 5)) 0))
-                (tee-next (if (and (fx= post 34) (fx< (fx+ p 7) end)) (i64-vec-ref code (fx+ p 7)) 0)))
+        ((and (fx= op 32) (or (fx= next 32) (fx= next 65)) (fx< (fx+ p 4) end) (alu? (fx+ (i64-vec-ref code (fx+ p 4)) 0)))
+         (let* ((post (if (fx< (fx+ p 5) end) (fx+ (i64-vec-ref code (fx+ p 5)) 0) 0))
+                (tee-next (if (and (fx= post 34) (fx< (fx+ p 7) end)) (fx+ (i64-vec-ref code (fx+ p 7)) 0) 0)))
            (i64-vec-set code p (alu-form post tee-next))))
         ((and (or (fx= op 32) (fx= op 65)) (fx< (fx+ p 2) end) (alu? next))
-         (let ((post (if (fx< (fx+ p 3) end) (i64-vec-ref code (fx+ p 3)) 0)))
+         (let ((post (if (fx< (fx+ p 3) end) (fx+ (i64-vec-ref code (fx+ p 3)) 0) 0)))
            (i64-vec-set code p (top-form (fx= op 65) post))))
+        ((and (fx= op 65) (fx< (fx+ p 2) end) (f32-alu? next))
+         (let ((post (if (fx< (fx+ p 3) end) (fx+ (i64-vec-ref code (fx+ p 3)) 0) 0)))
+           (i64-vec-set code p (if (or (fx= post 33) (fx= post 34)) 240 239))))
+        ((and (fx= op 66) (fx< (fx+ p 3) end) (f64-alu? (fx+ (i64-vec-ref code (fx+ p 3)) 0)))
+         (let ((post (if (fx< (fx+ p 4) end) (fx+ (i64-vec-ref code (fx+ p 4)) 0) 0)))
+           (i64-vec-set code p (if (or (fx= post 38) (fx= post 39)) 238 237))))
         (t code))))
 
-  ;; Scans original boundaries without mutating interior words of an already fused sequence.
+  ;; Scans original boundaries without mutating interior words of an already fused sequence (param 0 enables __pwf).
   (def- fuse-loop ((code !i64-vec) (p i64) (end i64) (skip i64) (needs-fp bool)) -> (values i64-vec bool)
     (if (fx>= p end)
       (values code needs-fp)
-      (let* ((op (i64-vec-ref code p))
-             (cnt (if (fx= op 7) (i64-vec-ref code (fx+ p 1)) 0))
+      (let* ((op (fx+ (i64-vec-ref code p) 0))
+             (cnt (if (fx= op 7) (fx+ (i64-vec-ref code (fx+ p 1)) 0) 0))
              (next (fx+ p (width op cnt)))
              (fp2 (or needs-fp (and (fx>= op 139) (fx<= op 166)))))
-        (if (and (fx>= p skip) (or (fx= op 32) (fx= op 65)))
+        (if (and (fx>= p skip) (or (fx= op 32) (fx= op 65) (fx= op 66)))
           (let* (((updated !i64-vec) (fused-at-p code p end op))
-                 (span (fused-span (i64-vec-ref updated p)))
+                 (span (fused-span (fx+ (i64-vec-ref updated p) 0)))
                  (sk (if (fx> span 0) (fx+ p span) skip)))
             (fuse-loop updated next end sk fp2))
           (fuse-loop code next end skip fp2)))))

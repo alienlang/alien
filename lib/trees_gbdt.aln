@@ -37,32 +37,17 @@
     (if (fx= i size) (f64/ sum (f64 size))
       (baseline-loss y bias binary (fx+ i 1) size (f64+ sum (loss bias (f64-vec-ref y i) binary)))))
 
-  ;; Builds an identity row-index vector once for reuse across every tree in the ensemble.
+  ;; Builds an identity row-index vector once for reuse across every tree in the ensemble (param 0 enables __pwf).
   (def- make-root-ids ((v !i32-vec) (i i64) (size i64)) -> i32-vec
-    (cond
-      ((fx<= (fx+ i 4) size)
-       (let* (((w0 !i32-vec) (i32-vec-set v i i))
-              ((w1 !i32-vec) (i32-vec-set w0 (fx+ i 1) (fx+ i 1)))
-              ((w2 !i32-vec) (i32-vec-set w1 (fx+ i 2) (fx+ i 2)))
-              ((w3 !i32-vec) (i32-vec-set w2 (fx+ i 3) (fx+ i 3))))
-         (make-root-ids w3 (fx+ i 4) size)))
-      ((fx= i size) v)
-      (t (make-root-ids (i32-vec-set v i i) (fx+ i 1) size))))
+    (if (fx= i size) v (make-root-ids (i32-vec-set v i i) (fx+ i 1) size)))
 
-  ;; Computes dense 1-lane regression gradients raw[i] - y[i] 4-wide with fused packed writes.
-  (def- grad-reg ((y f64-vec) (raw f64-vec) (i i64) (size i64) (v !f64-vec)) -> f64-vec
-    (cond
-      ((fx<= (fx+ i 4) size)
-       (let* (((w0 !f64-vec) (f64-vec-set v i (f64- (f64-vec-ref raw i) (f64-vec-ref y i))))
-              ((w1 !f64-vec) (f64-vec-set w0 (fx+ i 1) (f64- (f64-vec-ref raw (fx+ i 1)) (f64-vec-ref y (fx+ i 1)))))
-              ((w2 !f64-vec) (f64-vec-set w1 (fx+ i 2) (f64- (f64-vec-ref raw (fx+ i 2)) (f64-vec-ref y (fx+ i 2)))))
-              ((w3 !f64-vec) (f64-vec-set w2 (fx+ i 3) (f64- (f64-vec-ref raw (fx+ i 3)) (f64-vec-ref y (fx+ i 3))))))
-         (grad-reg y raw (fx+ i 4) size w3)))
-      ((fx= i size) v)
-      (t (grad-reg y raw (fx+ i 1) size (f64-vec-set v i (f64- (f64-vec-ref raw i) (f64-vec-ref y i)))))))
+  ;; Computes dense 1-lane regression gradients raw[i] - y[i] in place (param 0 enables __pwf, raw borrowed).
+  (def- grad-reg ((v !f64-vec) (y f64-vec) (raw &f64-vec) (i i64) (size i64)) -> f64-vec
+    (if (fx= i size) v
+      (grad-reg (f64-vec-set v i (f64- (f64-vec-ref raw i) (f64-vec-ref y i))) y raw (fx+ i 1) size)))
 
-  ;; Records binary-loss gradients and Hessians using the unsaturated tail at large margins.
-  (def- grad-bin ((y f64-vec) (raw f64-vec) (i i64) (size i64) (v !f64-vec)) -> f64-vec
+  ;; Records binary-loss gradients and Hessians using the unsaturated tail at large margins (param 0 enables __pwf).
+  (def- grad-bin ((v !f64-vec) (y f64-vec) (raw &f64-vec) (i i64) (size i64)) -> f64-vec
     (if (fx= i size) v
       (let* ((p (f64-vec-ref raw i)) (t0 (f64-vec-ref y i))
              (tail (sigmoid (f64- 0.0 (n/abs p))))
@@ -70,10 +55,10 @@
                   ((f64> p 0.0) (f64- 1.0 tail))
                   (t tail)))
              (h (f64* tail (f64- 1.0 tail))) (j (fx* 2 i)))
-        (grad-bin y raw (fx+ i 1) size (f64-vec-set (f64-vec-set v j g) (fx+ j 1) h)))))
+        (grad-bin (f64-vec-set (f64-vec-set v j g) (fx+ j 1) h) y raw (fx+ i 1) size))))
 
-  ;; Reduces squared-error trial loss 4-wide in exact left-to-right summation order.
-  (def- trial-loss-reg ((y f64-vec) (raw f64-vec) (delta f64-vec) (rate f64)
+  ;; Reduces squared-error trial loss 4-wide in exact left-to-right summation order (borrows raw).
+  (def- trial-loss-reg ((y f64-vec) (raw &f64-vec) (delta f64-vec) (rate f64)
                         (i i64) (size i64) (sum f64)) -> f64
     (cond
       ((fx<= (fx+ i 4) size)
@@ -88,16 +73,16 @@
       (t (let ((d (f64- (f64+ (f64-vec-ref raw i) (f64* rate (f64-vec-ref delta i))) (f64-vec-ref y i))))
            (trial-loss-reg y raw delta rate (fx+ i 1) size (f64+ sum (f64* d d)))))))
 
-  ;; Reduces mean binary log-loss for one candidate shrinkage factor without allocating.
-  (def- trial-loss-bin ((y f64-vec) (raw f64-vec) (delta f64-vec) (rate f64)
+  ;; Reduces mean binary log-loss for one candidate shrinkage factor without allocating (borrows raw).
+  (def- trial-loss-bin ((y f64-vec) (raw &f64-vec) (delta f64-vec) (rate f64)
                         (i i64) (size i64) (sum f64)) -> f64
     (if (fx= i size) (f64/ sum (f64 size))
       (let* ((v (f64+ (f64-vec-ref raw i) (f64* rate (f64-vec-ref delta i))))
              (s (f64+ sum (softplus (if (f64= (f64-vec-ref y i) 1.0) (f64- 0.0 v) v)))))
         (trial-loss-bin y raw delta rate (fx+ i 1) size s))))
 
-  ;; Backtracks to an actual decrease in unregularized training loss; zero means convergence.
-  (def- shrink ((y f64-vec) (raw f64-vec) (delta f64-vec) (rate f64) (binary bool)
+  ;; Backtracks to an actual decrease in unregularized training loss; zero means convergence (borrows raw).
+  (def- shrink ((y f64-vec) (raw &f64-vec) (delta f64-vec) (rate f64) (binary bool)
                 (prev f64) (left i64)) -> (pair f64 f64)
     (if (fx= left 0) (cons 0.0 prev)
       (let ((q (if binary (trial-loss-bin y raw delta rate 0 (f64-vec-len y) 0.0)
@@ -105,62 +90,55 @@
         (if (and (n/finite? q) (f64< q prev)) (cons rate q)
           (shrink y raw delta (f64* 0.5 rate) binary prev (fx- left 1))))))
 
-  ;; Scales leaf slots of a preorder value vector by rate once at acceptance time.
-  (def- scale-preorder ((splits i32-vec) (vals f64-vec) (rate f64) (i i64) (n0 i64) (out !f64-vec)) -> f64-vec
+  ;; Scales leaf slots of a preorder value vector by rate once at acceptance time (param 0 enables __pwf).
+  (def- scale-preorder ((out !f64-vec) (splits i32-vec) (vals f64-vec) (rate f64) (i i64) (n0 i64)) -> f64-vec
     (if (fx= i n0) out
       (let ((v (f64-vec-ref vals i)))
-        (scale-preorder splits vals rate (fx+ i 1) n0
-          (f64-vec-set out i (if (fx< (i32-vec-ref splits i) 0) (f64* rate v) v))))))
+        (scale-preorder (f64-vec-set out i (if (fx< (i32-vec-ref splits i) 0) (f64* rate v) v))
+          splits vals rate (fx+ i 1) n0))))
 
-  ;; Scales only the bottom leaf range [intern, total) of a complete-tree value vector by rate.
-  (def- scale-cvals ((cv f64-vec) (rate f64) (intern i64) (i i64) (n0 i64) (out !f64-vec)) -> f64-vec
+  ;; Scales only the bottom leaf range [intern, total) of a complete-tree value vector by rate (param 0 enables __pwf).
+  (def- scale-cvals ((out !f64-vec) (cv f64-vec) (rate f64) (intern i64) (i i64) (n0 i64)) -> f64-vec
     (if (fx= i n0) out
       (let ((v (f64-vec-ref cv i)))
-        (scale-cvals cv rate intern (fx+ i 1) n0
-          (f64-vec-set out i (if (fx>= i intern) (f64* rate v) v))))))
+        (scale-cvals (f64-vec-set out i (if (fx>= i intern) (f64* rate v) v))
+          cv rate intern (fx+ i 1) n0))))
 
   ;; Freezes an accepted BuiltTree with rate already multiplied into every leaf weight.
   (def- accept-tree ((bt hist/BuiltTree) (rate f64)) -> Tree
     (let* ((sp (hist/builttree-splits bt)) (vl (hist/builttree-values bt))
-           (sv (scale-preorder sp vl rate 0 (f64-vec-len vl) (f64-vec-make (f64-vec-len vl) 0.0)))
+           (sv (scale-preorder (f64-vec-make (f64-vec-len vl) 0.0) sp vl rate 0 (f64-vec-len vl)))
            (cd (hist/builttree-cdepth bt)) (cf (hist/builttree-cfeats bt)) (cv (hist/builttree-cvals bt))
            (scv (if (fx> cd 0)
-                  (scale-cvals cv rate (fx- (fxshl 1 cd) 1) 0 (f64-vec-len cv) (f64-vec-make (f64-vec-len cv) 0.0))
+                  (scale-cvals (f64-vec-make (f64-vec-len cv) 0.0) cv rate (fx- (fxshl 1 cd) 1) 0 (f64-vec-len cv))
                   cv)))
       (make-tree sp sv cf scv cd)))
 
-  ;; Updates raw scores in exact acceptance-test arithmetic 4-wide using fused packed writes.
-  (def- update-raw ((raw f64-vec) (delta f64-vec) (rate f64) (i i64) (size i64) (v !f64-vec)) -> f64-vec
-    (cond
-      ((fx<= (fx+ i 4) size)
-       (let* (((w0 !f64-vec) (f64-vec-set v i (f64+ (f64-vec-ref raw i) (f64* rate (f64-vec-ref delta i)))))
-              ((w1 !f64-vec) (f64-vec-set w0 (fx+ i 1) (f64+ (f64-vec-ref raw (fx+ i 1)) (f64* rate (f64-vec-ref delta (fx+ i 1))))))
-              ((w2 !f64-vec) (f64-vec-set w1 (fx+ i 2) (f64+ (f64-vec-ref raw (fx+ i 2)) (f64* rate (f64-vec-ref delta (fx+ i 2))))))
-              ((w3 !f64-vec) (f64-vec-set w2 (fx+ i 3) (f64+ (f64-vec-ref raw (fx+ i 3)) (f64* rate (f64-vec-ref delta (fx+ i 3)))))))
-         (update-raw raw delta rate (fx+ i 4) size w3)))
-      ((fx= i size) v)
-      (t (update-raw raw delta rate (fx+ i 1) size
-           (f64-vec-set v i (f64+ (f64-vec-ref raw i) (f64* rate (f64-vec-ref delta i))))))))
+  ;; Updates raw scores in place in exact acceptance-test arithmetic (param 0 enables __pwf, zero per-round alloc).
+  (def- update-raw ((raw !f64-vec) (delta f64-vec) (rate f64) (i i64) (size i64)) -> !f64-vec
+    (if (fx= i size) raw
+      (update-raw (f64-vec-set raw i (f64+ (f64-vec-ref raw i) (f64* rate (f64-vec-ref delta i))))
+        delta rate (fx+ i 1) size)))
 
-  ;; Copies one tree's complete-tree feature array into the flat ensemble table at stride s.
-  (def- copy-i32-at ((src i32-vec) (i i64) (n0 i64) (off i64) (dst !i32-vec)) -> !i32-vec
-    (if (fx= i n0) dst (copy-i32-at src (fx+ i 1) n0 off (i32-vec-set dst (fx+ off i) (i32-vec-ref src i)))))
+  ;; Copies one tree's complete-tree feature array into the flat ensemble table at stride s (param 0 enables __pwf).
+  (def- copy-i32-at ((dst !i32-vec) (src i32-vec) (i i64) (n0 i64) (off i64)) -> !i32-vec
+    (if (fx= i n0) dst (copy-i32-at (i32-vec-set dst (fx+ off i) (i32-vec-ref src i)) src (fx+ i 1) n0 off)))
 
-  ;; Copies one tree's complete-tree value array into the flat ensemble table at stride 2*s.
-  (def- copy-f64-at ((src f64-vec) (i i64) (n0 i64) (off i64) (dst !f64-vec)) -> !f64-vec
-    (if (fx= i n0) dst (copy-f64-at src (fx+ i 1) n0 off (f64-vec-set dst (fx+ off i) (f64-vec-ref src i)))))
+  ;; Copies one tree's complete-tree value array into the flat ensemble table at stride 2*s (param 0 enables __pwf).
+  (def- copy-f64-at ((dst !f64-vec) (src f64-vec) (i i64) (n0 i64) (off i64)) -> !f64-vec
+    (if (fx= i n0) dst (copy-f64-at (f64-vec-set dst (fx+ off i) (f64-vec-ref src i)) src (fx+ i 1) n0 off)))
 
   ;; Packs all trees' feature arrays contiguously at power-of-two stride (2^d).
-  (def- pack-ef ((ts (list Tree)) (off i64) (stride i64) (dst !i32-vec)) -> i32-vec
+  (def- pack-ef ((dst !i32-vec) (ts (list Tree)) (off i64) (stride i64)) -> i32-vec
     (if (null ts) dst
       (let ((cf (tree-cfeats (car ts))))
-        (pack-ef (cdr ts) (fx+ off stride) stride (copy-i32-at cf 0 (i32-vec-len cf) off dst)))))
+        (pack-ef (copy-i32-at dst cf 0 (i32-vec-len cf) off) (cdr ts) (fx+ off stride) stride))))
 
   ;; Packs all trees' value arrays contiguously at power-of-two stride (2^(d+1)).
-  (def- pack-ev ((ts (list Tree)) (off i64) (stride i64) (dst !f64-vec)) -> f64-vec
+  (def- pack-ev ((dst !f64-vec) (ts (list Tree)) (off i64) (stride i64)) -> f64-vec
     (if (null ts) dst
       (let ((cv (tree-cvals (car ts))))
-        (pack-ev (cdr ts) (fx+ off stride) stride (copy-f64-at cv 0 (f64-vec-len cv) off dst)))))
+        (pack-ev (copy-f64-at dst cv 0 (f64-vec-len cv) off) (cdr ts) (fx+ off stride) stride))))
 
   ;; Freezes the ensemble in fit order and builds flat power-of-two tables for depth 4, 5, or 6 ensembles.
   (def- finish ((trees (list Tree)) (bias f64) (dim i64) (binary bool) (losses (list f64))) -> GBDT
@@ -168,25 +146,25 @@
            (cd (if (null ord) -1 (tree-cdepth (car ord))))
            (flat-ok (and (fx> nt 0) (or (fx= cd 4) (fx= cd 5) (fx= cd 6))))
            (fstr (if flat-ok (fxshl 1 cd) 0)) (vstr (fx* fstr 2))
-           (ef (if flat-ok (pack-ef ord 0 fstr (i32-vec-make (fx* nt fstr) 0)) (i32-vec-make 0 0)))
-           (ev (if flat-ok (pack-ev ord 0 vstr (f64-vec-make (fx* nt vstr) 0.0)) (f64-vec-make 0 0.0))))
+           (ef (if flat-ok (pack-ef (i32-vec-make (fx* nt fstr) 0) ord 0 fstr) (i32-vec-make 0 0)))
+           (ev (if flat-ok (pack-ev (f64-vec-make (fx* nt vstr) 0.0) ord 0 vstr) (f64-vec-make 0 0.0))))
       (make-gbdt ord bias dim binary (f64-vec-from-list (reverse losses)) ef ev (if flat-ok cd -1))))
 
-  ;; Fits one Newton tree per round, using leaf-partition deltas directly without re-traversing x.
-  (def- boost ((y f64-vec) (bs bins/Bins) (root-ids i32-vec) (raw f64-vec) (bias f64) (dim i64)
+  ;; Fits one Newton tree per round, updating raw scores in place across all rounds.
+  (def- boost ((raw !f64-vec) (y f64-vec) (bs bins/Bins) (root-ids i32-vec) (bias f64) (dim i64)
                (opts hist/GBDTOptions) (binary bool) (left i64) (trees (list Tree)) (losses (list f64))) -> GBDT
     (if (fx= left 0) (finish trees bias dim binary losses)
       (let* ((size (f64-vec-len y))
              (built (if binary
-                      (let ((gh (grad-bin y raw 0 size (f64-vec-make (fx* size 2) 0.0))))
+                      (let ((gh (grad-bin (f64-vec-make (fx* size 2) 0.0) y raw 0 size)))
                         (hist/build-tree-bin bs gh root-ids size dim opts (f64-vec-make size 0.0)))
-                      (let ((g (grad-reg y raw 0 size (f64-vec-make size 0.0))))
+                      (let ((g (grad-reg (f64-vec-make size 0.0) y raw 0 size)))
                         (hist/build-tree-reg bs g root-ids size dim opts (f64-vec-make size 0.0)))))
              (bt (car built)) (d (cdr built))
              (p (shrink y raw d (hist/gbdtoptions-rate opts) binary (car losses) 24))
              (rate (car p)))
         (if (f64= rate 0.0) (finish trees bias dim binary losses)
-          (boost y bs root-ids (update-raw raw d rate 0 size (f64-vec-make size 0.0)) bias dim opts binary (fx- left 1)
+          (boost (update-raw raw d rate 0 size) y bs root-ids bias dim opts binary (fx- left 1)
             (cons (accept-tree bt rate) trees) (cons (cdr p) losses))))))
 
   ;; Restricts classification labels to exactly zero or one before fitting.
@@ -215,11 +193,11 @@
         ((res/Ok mu)
          (let* ((p (if binary (n/max-f 1e-12 (n/min-f (f64- 1.0 1e-12) mu)) mu))
                 (bias (if binary (math/log (f64/ p (f64- 1.0 p))) p))
-                (raw (f64-vec-make size bias))
+                ((raw !f64-vec) (f64-vec-make size bias))
                 (loss0 (baseline-loss y bias binary 0 size 0.0)))
            (if (n/finite? loss0)
              (let ((rids (make-root-ids (i32-vec-make size 0) 0 size)))
-               (res/Ok (boost y (bins/bin-matrix x size dim) rids raw bias dim o binary (hist/gbdtoptions-trees o) nil (list loss0))))
+               (res/Ok (boost raw y (bins/bin-matrix x size dim) rids bias dim o binary (hist/gbdtoptions-trees o) nil (list loss0))))
              (res/Err "gbdt-fit: non-finite baseline loss")))))))
 
   ;; Fits an ensemble for mean squared error regression.
@@ -269,8 +247,8 @@
              (a4 (fstep cf cv x off fb vb a3)))
         (eval-row-d4 cf cv x off (fx+ fb 16) (f64+ acc (f64-vec-ref cv (fx+ vb a4)))))))
 
-  ;; Scores every row once across all depth-6 trees with 4-wide fused output writes (zero intermediate v reads).
-  (def- predict-d6 ((cf i32-vec) (cv f64-vec) (x f64-vec) (dim i64) (bias f64) (i i64) (size i64) (v !f64-vec)) -> !f64-vec
+  ;; Scores every row once across all depth-6 trees with 4-wide fused output writes (param 0 enables __pwf).
+  (def- predict-d6 ((v !f64-vec) (cf i32-vec) (cv f64-vec) (x f64-vec) (dim i64) (bias f64) (i i64) (size i64)) -> !f64-vec
     (cond
       ((fx<= (fx+ i 4) size)
        (let* ((o0 (fx* i dim))
@@ -282,12 +260,12 @@
               ((w1 !f64-vec) (f64-vec-set w0 (fx+ i 1) p1))
               ((w2 !f64-vec) (f64-vec-set w1 (fx+ i 2) p2))
               ((w3 !f64-vec) (f64-vec-set w2 (fx+ i 3) p3)))
-         (predict-d6 cf cv x dim bias (fx+ i 4) size w3)))
+         (predict-d6 w3 cf cv x dim bias (fx+ i 4) size)))
       ((fx= i size) v)
-      (t (predict-d6 cf cv x dim bias (fx+ i 1) size (f64-vec-set v i (eval-row-d6 cf cv x (fx* i dim) 0 bias))))))
+      (t (predict-d6 (f64-vec-set v i (eval-row-d6 cf cv x (fx* i dim) 0 bias)) cf cv x dim bias (fx+ i 1) size))))
 
-  ;; Scores every row once across all depth-5 trees with 4-wide fused output writes.
-  (def- predict-d5 ((cf i32-vec) (cv f64-vec) (x f64-vec) (dim i64) (bias f64) (i i64) (size i64) (v !f64-vec)) -> !f64-vec
+  ;; Scores every row once across all depth-5 trees with 4-wide fused output writes (param 0 enables __pwf).
+  (def- predict-d5 ((v !f64-vec) (cf i32-vec) (cv f64-vec) (x f64-vec) (dim i64) (bias f64) (i i64) (size i64)) -> !f64-vec
     (cond
       ((fx<= (fx+ i 4) size)
        (let* ((o0 (fx* i dim))
@@ -299,12 +277,12 @@
               ((w1 !f64-vec) (f64-vec-set w0 (fx+ i 1) p1))
               ((w2 !f64-vec) (f64-vec-set w1 (fx+ i 2) p2))
               ((w3 !f64-vec) (f64-vec-set w2 (fx+ i 3) p3)))
-         (predict-d5 cf cv x dim bias (fx+ i 4) size w3)))
+         (predict-d5 w3 cf cv x dim bias (fx+ i 4) size)))
       ((fx= i size) v)
-      (t (predict-d5 cf cv x dim bias (fx+ i 1) size (f64-vec-set v i (eval-row-d5 cf cv x (fx* i dim) 0 bias))))))
+      (t (predict-d5 (f64-vec-set v i (eval-row-d5 cf cv x (fx* i dim) 0 bias)) cf cv x dim bias (fx+ i 1) size))))
 
-  ;; Scores every row once across all depth-4 trees with 4-wide fused output writes.
-  (def- predict-d4 ((cf i32-vec) (cv f64-vec) (x f64-vec) (dim i64) (bias f64) (i i64) (size i64) (v !f64-vec)) -> !f64-vec
+  ;; Scores every row once across all depth-4 trees with 4-wide fused output writes (param 0 enables __pwf).
+  (def- predict-d4 ((v !f64-vec) (cf i32-vec) (cv f64-vec) (x f64-vec) (dim i64) (bias f64) (i i64) (size i64)) -> !f64-vec
     (cond
       ((fx<= (fx+ i 4) size)
        (let* ((o0 (fx* i dim))
@@ -316,9 +294,9 @@
               ((w1 !f64-vec) (f64-vec-set w0 (fx+ i 1) p1))
               ((w2 !f64-vec) (f64-vec-set w1 (fx+ i 2) p2))
               ((w3 !f64-vec) (f64-vec-set w2 (fx+ i 3) p3)))
-         (predict-d4 cf cv x dim bias (fx+ i 4) size w3)))
+         (predict-d4 w3 cf cv x dim bias (fx+ i 4) size)))
       ((fx= i size) v)
-      (t (predict-d4 cf cv x dim bias (fx+ i 1) size (f64-vec-set v i (eval-row-d4 cf cv x (fx* i dim) 0 bias))))))
+      (t (predict-d4 (f64-vec-set v i (eval-row-d4 cf cv x (fx* i dim) 0 bias)) cf cv x dim bias (fx+ i 1) size))))
 
   ;; General preorder traversal for depth 0..3 and 7..16 trees (leaves already pre-scaled by rate).
   (def- leaf-score ((splits i32-vec) (vals f64-vec) (x f64-vec) (off i64) (i i64)) -> f64
@@ -327,26 +305,18 @@
         ((f64> (f64-vec-ref x (fx+ off (fxand code 4095))) v) (leaf-score splits vals x off (fxshr code 12)))
         (t (leaf-score splits vals x off (fx+ i 1))))))
 
-  ;; Scores all rows through one general preorder tree with 4-wide fused stores.
-  (def- add-tree-gen ((splits i32-vec) (vals f64-vec) (x f64-vec)
-                      (off i64) (i i64) (size i64) (dim i64) (v !f64-vec)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ i 4) size)
-       (let* ((o1 (fx+ off dim)) (o2 (fx+ o1 dim)) (o3 (fx+ o2 dim))
-              ((w0 !f64-vec) (f64-vec-set v i (f64+ (f64-vec-ref v i) (leaf-score splits vals x off 0))))
-              ((w1 !f64-vec) (f64-vec-set w0 (fx+ i 1) (f64+ (f64-vec-ref w0 (fx+ i 1)) (leaf-score splits vals x o1 0))))
-              ((w2 !f64-vec) (f64-vec-set w1 (fx+ i 2) (f64+ (f64-vec-ref w1 (fx+ i 2)) (leaf-score splits vals x o2 0))))
-              ((w3 !f64-vec) (f64-vec-set w2 (fx+ i 3) (f64+ (f64-vec-ref w2 (fx+ i 3)) (leaf-score splits vals x o3 0)))))
-         (add-tree-gen splits vals x (fx+ o3 dim) (fx+ i 4) size dim w3)))
-      ((fx= i size) v)
-      (t (add-tree-gen splits vals x (fx+ off dim) (fx+ i 1) size dim
-           (f64-vec-set v i (f64+ (f64-vec-ref v i) (leaf-score splits vals x off 0)))))))
+  ;; Scores all rows through one general preorder tree (param 0 v enables __pwf).
+  (def- add-tree-gen ((v !f64-vec) (splits i32-vec) (vals f64-vec) (x f64-vec)
+                      (off i64) (i i64) (size i64) (dim i64)) -> !f64-vec
+    (if (fx= i size) v
+      (add-tree-gen (f64-vec-set v i (f64+ (f64-vec-ref v i) (leaf-score splits vals x off 0)))
+        splits vals x (fx+ off dim) (fx+ i 1) size dim)))
 
   ;; Walks general-depth ensembles in fit order and reuses one score vector for the entire batch.
-  (def- score-trees ((trees (list Tree)) (x f64-vec) (size i64) (dim i64) (v !f64-vec)) -> !f64-vec
+  (def- score-trees ((v !f64-vec) (trees (list Tree)) (x f64-vec) (size i64) (dim i64)) -> !f64-vec
     (if (null trees) v
       (let ((tree (car trees)))
-        (score-trees (cdr trees) x size dim (add-tree-gen (tree-split tree) (tree-value tree) x 0 0 size dim v)))))
+        (score-trees (add-tree-gen v (tree-split tree) (tree-value tree) x 0 0 size dim) (cdr trees) x size dim))))
 
   ;; Converts raw log odds in place when the caller wants probabilities.
   (def- probabilities ((v !f64-vec) (i i64) (size i64)) -> f64-vec
@@ -361,10 +331,10 @@
         (let* ((ed (gbdt-edepth model)) (bias (gbdt-bias model))
                ((raw !f64-vec)
                 (cond
-                  ((fx= ed 6) (predict-d6 (gbdt-efeats model) (gbdt-evals model) x dim bias 0 size (f64-vec-make size 0.0)))
-                  ((fx= ed 5) (predict-d5 (gbdt-efeats model) (gbdt-evals model) x dim bias 0 size (f64-vec-make size 0.0)))
-                  ((fx= ed 4) (predict-d4 (gbdt-efeats model) (gbdt-evals model) x dim bias 0 size (f64-vec-make size 0.0)))
-                  (t (score-trees (gbdt-trees model) x size dim (f64-vec-make size bias)))))
+                  ((fx= ed 6) (predict-d6 (f64-vec-make size 0.0) (gbdt-efeats model) (gbdt-evals model) x dim bias 0 size))
+                  ((fx= ed 5) (predict-d5 (f64-vec-make size 0.0) (gbdt-efeats model) (gbdt-evals model) x dim bias 0 size))
+                  ((fx= ed 4) (predict-d4 (f64-vec-make size 0.0) (gbdt-efeats model) (gbdt-evals model) x dim bias 0 size))
+                  (t (score-trees (f64-vec-make size bias) (gbdt-trees model) x size dim))))
                (p (if prob (probabilities raw 0 size) raw)))
           (if (n/finite-vector? p) (res/Ok p) (res/Err "gbdt-predict: numerical overflow")))
         (res/Err "gbdt-predict: invalid shape or coordinates"))))

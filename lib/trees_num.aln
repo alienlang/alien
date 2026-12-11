@@ -40,10 +40,11 @@
       ((fx= j dim) sum)
       (t (distance2 x a y b (fx+ j 1) dim (d2-lane x a y b j sum)))))
 
-  ;; Gathers one flat matrix row from the last lane to the first.
-  (def- row-lanes ((x f64-vec) (off i64) (j i64) (xs (list f64))) -> (list f64)
-    (if (fx< j 0) xs (row-lanes x off (fx- j 1) (cons (f64-vec-ref x (fx+ off j)) xs))))
+  ;; Copies one flat matrix row into a freshly allocated packed f64-vec (param 0 enables __pwf).
+  (def- copy-row-vec ((out !f64-vec) (x f64-vec) (off i64) (j i64) (dim i64)) -> f64-vec
+    (if (fx= j dim) out
+      (copy-row-vec (f64-vec-set out j (f64-vec-ref x (fx+ off j))) x off (fx+ j 1) dim)))
 
-  ;; Packs a row for native SIMD dot kernels without exposing a mutable buffer.
+  ;; Packs a row for native SIMD dot kernels without intermediate cons lists or boxed floats.
   (def row-vector ((x f64-vec) (row i64) (dim i64)) -> f64-vec
-    (f64-vec-from-list (row-lanes x (fx* row dim) (fx- dim 1) nil))))
+    (copy-row-vec (f64-vec-make dim 0.0) x (fx* row dim) 0 dim)))

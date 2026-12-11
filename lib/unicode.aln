@@ -40,23 +40,22 @@
   ;; Argument checks
   ;; ---------------------------------------------------------------------------
 
-  ;; Unchecked view of x at another static type; callers test the runtime type first.
-  (def- (narrow a b) ((x a)) -> b
-    (let ((k 1)) (vec-ref (vec 0 x) k)))
-
-  ;; x as a string, or Err for any other value.
-  (def- (text a) ((x a)) -> (res/Result str str)
-    (if (stringp x) (res/Ok (str x)) (res/Err "unicode: expected a string")))
+  ;; Zero-allocation view of x at another static type; callers verify the runtime predicate first.
+  (def- (cast a b) ((x a)) -> b
+    (let ((y (if (eq 0 1) 0 x))) y))
 
   ;; x as a code point (0..0x10FFFF, surrogates included), or -1.
   (def- (cp-of a) ((x a)) -> i64
     (if (fixnump x)
-      (let (((v i64) (narrow x))) (if (and (fx>= v 0) (fx<= v 1114111)) v -1))
+      (let (((v i64) (cast x))) (if (and (fx>= v 0) (fx<= v 1114111)) v -1))
       -1))
 
-  ;; Applies a string function to x after the type check.
-  (def- (with-text a b) ((x a) (f (fn (str) (res/Result b str)))) -> (res/Result b str)
-    (match (text x) ((res/Ok s) (funcall f s)) ((res/Err e) (res/Err e))))
+  ;; Inline string check eliminating closure and intermediate Result allocation on every public entry.
+  (defmacro with-str (x s body)
+    `(let ((ws--x ,x))
+       (if (stringp ws--x)
+         (let (((,s str) (cast ws--x))) ,body)
+         (res/Err "unicode: expected a string"))))
 
   ;; ---------------------------------------------------------------------------
   ;; UTF-8
@@ -64,25 +63,24 @@
 
   ;; True when x is a string of well-formed UTF-8.
   (def (utf8-valid? a) ((x a)) -> bool
-    (and (stringp x) (let ((s (str x))) (fx>= (u/valid-to s 0 (len s)) (len s)))))
+    (and (stringp x) (let (((s str) (cast x))) (fx>= (u/valid-to s 0 (len s)) (len s)))))
 
   ;; Ok x when x is well-formed UTF-8, else Err naming the byte offset of the first ill-formed sequence.
   (def (utf8-check a) ((x a)) -> (res/Result str str)
-    (with-text x
-      (lambda ((s str)) -> (res/Result str str)
-        (let ((j (u/valid-to s 0 (len s))))
-          (if (fx>= j (len s)) (res/Ok s) (res/Err (cat "unicode: invalid UTF-8 at byte " (str j))))))))
+    (with-str x s
+      (let ((j (u/valid-to s 0 (len s))))
+        (if (fx>= j (len s)) (res/Ok s) (res/Err (cat "unicode: invalid UTF-8 at byte " (str j)))))))
 
   ;; Byte offset of the first ill-formed sequence of x, -1 when x is well-formed, or 0 when x is not a string.
   (def (utf8-error-offset a) ((x a)) -> i64
     (if (stringp x)
-      (let* ((s (str x)) (j (u/valid-to s 0 (len s)))) (if (fx>= j (len s)) -1 j))
+      (let* (((s str) (cast x)) (j (u/valid-to s 0 (len s)))) (if (fx>= j (len s)) -1 j))
       0))
 
   ;; x with every maximal ill-formed subpart replaced by U+FFFD (Unicode 16.0 section 3.9); Err only for a
   ;; non-string or a repaired string over 64 MiB.
   (def (utf8-sanitize a) ((x a)) -> (res/Result str str)
-    (with-text x (lambda ((s str)) -> (res/Result str str) (u/sanitize s))))
+    (with-str x s (u/sanitize s)))
 
   ;; UTF-8 encoding of a Unicode scalar value, or Err for surrogates, out-of-range values and non-integers.
   (def (utf8-encode a) ((x a)) -> (res/Result str str)
@@ -102,7 +100,7 @@
 
   ;; The scalar values of x in order.
   (def (utf8-code-points a) ((x a)) -> (res/Result (list i64) str)
-    (with-text x (lambda ((s str)) -> (res/Result (list i64) str) (cps-loop s (len s) 0 nil))))
+    (with-str x s (cps-loop s (len s) 0 nil)))
 
   ;; Encodes the remaining values of xs (any value: an improper tail is an Err, not a raise); fails on the first
   ;; element that is not a scalar.
@@ -110,7 +108,7 @@
     (cond
       ((null xs) (res/Ok (strbuf-to-str out)))
       ((not (pairp xs)) (res/Err "unicode: expected a proper list of code points"))
-      (t (let* (((l (list a)) (narrow xs)) (cp (cp-of (car l))) (rest (narrow (cdr l))))
+      (t (let* (((l (list a)) (cast xs)) (cp (cp-of (car l))) (rest (cast (cdr l))))
            (cond
              ((not (u/scalar? cp)) (res/Err (cat "unicode: element " (str k) " is not a Unicode scalar value")))
              ((fx> (fx+ (strbuf-len out) (u/cp-len cp)) (u/max-bytes)) (res/Err (u/limit-error)))
@@ -122,29 +120,31 @@
           ((pairp xs) (enc-loop xs (strbuf-new 64) 0))
           (t (res/Err "unicode: expected a list of code points"))))
 
-  ;; Number of scalars in x.
+  ;; Number of scalars in x (single SIMD scan for pure ASCII, zero redundant prefix scans on mixed text).
   (def (utf8-count a) ((x a)) -> (res/Result i64 str)
-    (with-text x
-      (lambda ((s str)) -> (res/Result i64 str)
-        (let ((j (u/valid-to s 0 (len s))))
-          (if (fx>= j (len s))
-            (res/Ok (u/count-cps s 0 (len s) 0))
-            (res/Err (cat "unicode: invalid UTF-8 at byte " (str j))))))))
+    (with-str x s
+      (let* ((n (len s)) (p (bytes-find-non-ascii s 0)))
+        (if (fx>= p n)
+          (res/Ok n)
+          (let ((j (u/valid-to s p n)))
+            (if (fx>= j n)
+              (res/Ok (u/count-cps s p n p))
+              (res/Err (cat "unicode: invalid UTF-8 at byte " (str j)))))))))
 
   ;; True when i is an exact integer index into string x.
   (def- (index-in? a b) ((x a) (i b)) -> bool
-    (and (stringp x) (fixnump i) (let (((k i64) (narrow i))) (and (fx>= k 0) (fx< k (len (str x)))))))
+    (and (stringp x) (fixnump i) (let (((s str) (cast x)) ((k i64) (cast i))) (and (fx>= k 0) (fx< k (len s))))))
 
   ;; Scalar at byte i of x, or -1 when x is not a string, i is out of range or the bytes there are ill-formed.
   (def (utf8-decode-at a b) ((x a) (i b)) -> i64
     (if (index-in? x i)
-      (let* ((s (str x)) ((k i64) (narrow i)) (d (u/dec s k (len s)))) (if (fx< d 0) -1 (fxshr d 3)))
+      (let* (((s str) (cast x)) ((k i64) (cast i)) (d (u/dec s k (len s)))) (if (fx< d 0) -1 (fxshr d 3)))
       -1))
 
   ;; Byte offset just after the scalar at byte i of x, or -1 under the conditions of utf8-decode-at.
   (def (utf8-next a b) ((x a) (i b)) -> i64
     (if (index-in? x i)
-      (let* ((s (str x)) ((k i64) (narrow i)) (d (u/dec s k (len s)))) (if (fx< d 0) -1 (fx+ k (fxand d 7))))
+      (let* (((s str) (cast x)) ((k i64) (cast i)) (d (u/dec s k (len s)))) (if (fx< d 0) -1 (fx+ k (fxand d 7))))
       -1))
 
   ;; Folds f over the scalars of s from byte i, reading each maximal ill-formed subpart as U+FFFD.
@@ -159,7 +159,7 @@
   ;; (f ... (f (f init cp0) cp1) ...) over the scalars of x, never raising: each maximal ill-formed subpart is
   ;; passed as U+FFFD, and a non-string x folds nothing.
   (def (cp-fold a b !e) ((x a) (init b) (f (fn (b i64) b !e))) -> b !e
-    (if (stringp x) (let ((s (str x))) (fold-loop s (len s) 0 init f)) init))
+    (if (stringp x) (let (((s str) (cast x))) (fold-loop s (len s) 0 init f)) init))
 
   ;; ---------------------------------------------------------------------------
   ;; Normalization (UAX #15)
@@ -167,24 +167,24 @@
 
   ;; Normalization Form C (canonical decomposition, then canonical composition) of x.
   (def (nfc a) ((x a)) -> (res/Result str str)
-    (with-text x (lambda ((s str)) -> (res/Result str str) (nm/normalize s 0))))
+    (with-str x s (nm/normalize s 0)))
 
   ;; Normalization Form D (canonical decomposition) of x.
   (def (nfd a) ((x a)) -> (res/Result str str)
-    (with-text x (lambda ((s str)) -> (res/Result str str) (nm/normalize s 1))))
+    (with-str x s (nm/normalize s 1)))
 
   ;; Normalization Form KC (compatibility decomposition, then canonical composition) of x.
   (def (nfkc a) ((x a)) -> (res/Result str str)
-    (with-text x (lambda ((s str)) -> (res/Result str str) (nm/normalize s 2))))
+    (with-str x s (nm/normalize s 2)))
 
   ;; Normalization Form KD (compatibility decomposition) of x.
   (def (nfkd a) ((x a)) -> (res/Result str str)
-    (with-text x (lambda ((s str)) -> (res/Result str str) (nm/normalize s 3))))
+    (with-str x s (nm/normalize s 3)))
 
   ;; Form number of 'nfc, 'nfd, 'nfkc or 'nfkd (or the strings "NFC" ... in any case), else -1.
   (def- (form-of a) ((form a)) -> i64
     (let ((name (cond ((symbolp form) (string-downcase (str form)))
-                      ((stringp form) (string-downcase (str form)))
+                      ((stringp form) (let (((fs str) (cast form))) (bytes-ascii-downcase fs)))
                       (t ""))))
       (cond ((equal name "nfc") 0) ((equal name "nfd") 1) ((equal name "nfkc") 2) ((equal name "nfkd") 3) (t -1))))
 
@@ -193,11 +193,11 @@
     (let ((f (form-of form)))
       (if (fx< f 0)
         (res/Err "unicode: unknown normalization form")
-        (with-text x (lambda ((s str)) -> (res/Result str str) (nm/normalize s f))))))
+        (with-str x s (nm/normalize s f)))))
 
   ;; True when x is a well-formed UTF-8 string already in form f.
   (def- (is-form a) ((x a) (f i64)) -> bool
-    (and (stringp x) (nm/normalized? (str x) f)))
+    (and (stringp x) (let (((s str) (cast x))) (nm/normalized? s f))))
 
   ;; True when x is a string in Normalization Form C.
   (def (nfc? a) ((x a)) -> bool (is-form x 0))
@@ -217,7 +217,7 @@
     (let ((f (form-of form)))
       (if (or (fx< f 0) (not (stringp x)))
         'no
-        (let ((q (nm/quick-check (str x) f))) (cond ((fx= q 0) 'yes) ((fx= q 1) 'maybe) (t 'no))))))
+        (let* (((s str) (cast x)) (q (nm/quick-check s f))) (cond ((fx= q 0) 'yes) ((fx= q 1) 'maybe) (t 'no))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Case mapping and folding
@@ -225,39 +225,39 @@
 
   ;; Full lowercase of x (SpecialCasing.txt mappings and Final_Sigma).
   (def (to-lower a) ((x a)) -> (res/Result str str)
-    (with-text x (lambda ((s str)) -> (res/Result str str) (cs/map-case s 0 nil))))
+    (with-str x s (cs/map-case s 0 nil)))
 
   ;; Full uppercase of x.
   (def (to-upper a) ((x a)) -> (res/Result str str)
-    (with-text x (lambda ((s str)) -> (res/Result str str) (cs/map-case s 1 nil))))
+    (with-str x s (cs/map-case s 1 nil)))
 
   ;; Titlecase of x: in each UAX #29 word, the first cased character to titlecase and the rest to lowercase.
   (def (to-title a) ((x a)) -> (res/Result str str)
-    (with-text x (lambda ((s str)) -> (res/Result str str) (cs/title-case s nil))))
+    (with-str x s (cs/title-case s nil)))
 
   ;; Full case folding of x (CaseFolding.txt statuses C and F), for caseless matching.
   (def (case-fold a) ((x a)) -> (res/Result str str)
-    (with-text x (lambda ((s str)) -> (res/Result str str) (cs/map-case s 3 nil))))
+    (with-str x s (cs/map-case s 3 nil)))
 
   ;; Simple case folding of x (statuses C and S): one code point for one, so offsets are preserved per character.
   (def (case-fold-simple a) ((x a)) -> (res/Result str str)
-    (with-text x (lambda ((s str)) -> (res/Result str str) (cs/map-case s 4 nil))))
+    (with-str x s (cs/map-case s 4 nil)))
 
   ;; Lowercase of x under the Turkish and Azerbaijani rules (I to dotless i, U+0130 to i, I U+0307 to i).
   (def (to-lower-turkic a) ((x a)) -> (res/Result str str)
-    (with-text x (lambda ((s str)) -> (res/Result str str) (cs/map-case s 0 t))))
+    (with-str x s (cs/map-case s 0 t)))
 
   ;; Uppercase of x under the Turkish and Azerbaijani rules (i to U+0130).
   (def (to-upper-turkic a) ((x a)) -> (res/Result str str)
-    (with-text x (lambda ((s str)) -> (res/Result str str) (cs/map-case s 1 t))))
+    (with-str x s (cs/map-case s 1 t)))
 
   ;; Titlecase of x under the Turkish and Azerbaijani rules.
   (def (to-title-turkic a) ((x a)) -> (res/Result str str)
-    (with-text x (lambda ((s str)) -> (res/Result str str) (cs/title-case s t))))
+    (with-str x s (cs/title-case s t)))
 
   ;; Full case folding of x with the Turkic status T mappings (I to dotless i, U+0130 to i).
   (def (case-fold-turkic a) ((x a)) -> (res/Result str str)
-    (with-text x (lambda ((s str)) -> (res/Result str str) (cs/map-case s 3 t))))
+    (with-str x s (cs/map-case s 3 t)))
 
   ;; True when two strings match under default caseless matching (Unicode 16.0 D144: equal full case foldings).
   (def (caseless-equal? a b) ((x a) (y b)) -> bool
@@ -275,9 +275,10 @@
   ;; spellings compare equal.
   (def (canonical-caseless-equal? a b) ((x a) (y b)) -> bool
     (and (stringp x) (stringp y)
-         (match (canon-key (str x))
-           ((res/Ok kx) (match (canon-key (str y)) ((res/Ok ky) (equal kx ky)) (_ nil)))
-           (_ nil))))
+         (let (((sx str) (cast x)) ((sy str) (cast y)))
+           (match (canon-key sx)
+             ((res/Ok kx) (match (canon-key sy) ((res/Ok ky) (equal kx ky)) (_ nil)))
+             (_ nil)))))
 
   ;; Simple mapping of code point x under op, x itself for unmapped code points, or -1 for a non-code point.
   (def- (cp-map a) ((x a) (op i64)) -> i64
@@ -323,41 +324,40 @@
 
   ;; The extended grapheme clusters of x (UAX #29, emoji ZWJ sequences and Indic conjuncts included).
   (def (graphemes a) ((x a)) -> (res/Result (list str) str)
-    (with-text x (lambda ((s str)) -> (res/Result (list str) str) (split-with (sg/grapheme-bounds s) s))))
+    (with-str x s (split-with (sg/grapheme-bounds s) s)))
 
   ;; Number of extended grapheme clusters of x.
   (def (grapheme-count a) ((x a)) -> (res/Result i64 str)
-    (with-text x
-      (lambda ((s str)) -> (res/Result i64 str)
-        (let ((k (sg/grapheme-count s)))
-          (if (fx< k 0) (res/Err (cat "unicode: invalid UTF-8 at byte " (str (u/valid-to s 0 (len s))))) (res/Ok k))))))
+    (with-str x s
+      (let ((k (sg/grapheme-count s)))
+        (if (fx< k 0) (res/Err (cat "unicode: invalid UTF-8 at byte " (str (u/valid-to s 0 (len s))))) (res/Ok k)))))
 
   ;; Grapheme cluster boundaries of x as byte offsets, 0 and (len x) included.
   (def (grapheme-bounds a) ((x a)) -> (res/Result (list i64) str)
-    (with-text x (lambda ((s str)) -> (res/Result (list i64) str) (sg/grapheme-bounds s))))
+    (with-str x s (sg/grapheme-bounds s)))
 
   ;; The grapheme cluster boundary after the boundary i of x (0, or a value grapheme-next returned), or -1 when x
   ;; is not a string, i is not in 0..(len x) - 1 or the UTF-8 at i is ill-formed.
   (def (grapheme-next a b) ((x a) (i b)) -> i64
     (if (index-in? x i)
-      (let ((s (str x)) ((k i64) (narrow i))) (sg/grapheme-next s k (len s)))
+      (let (((s str) (cast x)) ((k i64) (cast i))) (sg/grapheme-next s k (len s)))
       -1))
 
   ;; The UAX #29 word segments of x: words, and the spaces and punctuation between them.
   (def (words a) ((x a)) -> (res/Result (list str) str)
-    (with-text x (lambda ((s str)) -> (res/Result (list str) str) (split-with (sg/word-bounds s) s))))
+    (with-str x s (split-with (sg/word-bounds s) s)))
 
   ;; Word boundaries of x as byte offsets, 0 and (len x) included.
   (def (word-bounds a) ((x a)) -> (res/Result (list i64) str)
-    (with-text x (lambda ((s str)) -> (res/Result (list i64) str) (sg/word-bounds s))))
+    (with-str x s (sg/word-bounds s)))
 
   ;; The UAX #29 sentences of x.
   (def (sentences a) ((x a)) -> (res/Result (list str) str)
-    (with-text x (lambda ((s str)) -> (res/Result (list str) str) (split-with (sg/sentence-bounds s) s))))
+    (with-str x s (split-with (sg/sentence-bounds s) s)))
 
   ;; Sentence boundaries of x as byte offsets, 0 and (len x) included.
   (def (sentence-bounds a) ((x a)) -> (res/Result (list i64) str)
-    (with-text x (lambda ((s str)) -> (res/Result (list i64) str) (sg/sentence-bounds s))))
+    (with-str x s (sg/sentence-bounds s)))
 
   ;; ---------------------------------------------------------------------------
   ;; Properties and display width
@@ -421,23 +421,38 @@
       ((and vs (emoji? first)) 2)
       (t (let ((w (width-class first))) (if (fx= w 3) amb w)))))
 
-  ;; One pass over s from byte i, reading each maximal ill-formed subpart as U+FFFD (no repaired copy): st is the
-  ;; grapheme state, first the first scalar of the open cluster, pos its scalar count, ri and vs the flags of
-  ;; cluster-cols and acc the columns of the clusters already closed. Printable ASCII and U+FFFD are decided inline:
-  ;; like any plain character (Grapheme_Cluster_Break Other, not pictographic) they start a cluster unless they follow
-  ;; Prepend, and leave the state at 0.
+  ;; True when all 7 bytes of w = (bytes-u56-at s i) are printable ASCII 0x20..0x7E.
+  (defmacro printable7? (w)
+    `(let ((w# ,w))
+       (fx= (fxand (fxor w# (fxor (fx- w# 9042521604759584) (fx+ w# 282578800148737))) 36170086419038336) 0)))
+
+  ;; Tight 7-byte SWAR printable-ASCII run scanner for display-width, preserving the last open byte for VS16 keycaps.
+  (def- width-ascii7 ((s str) (n i64) (i i64) (amb i64) (first i64) (acc i64)) -> i64
+    (if (and (fx<= (fx+ i 7) n) (printable7? (bytes-u56-at s i)))
+      (width-ascii7 s n (fx+ i 7) amb (byte s (fx+ i 6)) (fx+ acc 7))
+      (width-scan s n i amb 0 first 1 nil nil acc)))
+
+  ;; One pass over s from byte i, reading each maximal ill-formed subpart as U+FFFD (no repaired copy).
+  ;; Enters 7-byte SWAR only on printable ASCII runs so non-ASCII text never pays extra loads.
   (def- width-scan ((s str) (n i64) (i i64) (amb i64) (st i64) (first i64) (pos i64) (ri bool) (vs bool) (acc i64))
                     -> i64
     (if (fx>= i n)
       (fx+ acc (cluster-cols first ri vs amb))
-      (let* ((b (byte s i))
-             (d (if (and (fx>= b 32) (fx< b 127)) (fxor (fxshl b 3) 1) (u/dec s i n)))
-             (cp (if (fx< d 0) 65533 (fxshr d 3)))
-             (j (if (fx< d 0) (fx+ i (u/bad-len s i n)) (fx+ i (fxand d 7)))))
-        (cond
-          ((not (or (fx< d 0) (and (fx>= b 32) (fx< b 127)))) (width-step s n j amb st first pos ri vs acc cp))
-          ((fx= (fxand st 15) 7) (width-scan s n j amb 0 first (fx+ pos 1) ri vs acc))
-          (t (width-scan s n j amb 0 cp 1 nil nil (fx+ acc (cluster-cols first ri vs amb))))))))
+      (let ((b (byte s i)))
+        (if (and (fx>= b 32) (fx< b 127))
+          (if (fx= (fxand st 15) 7)
+            (width-scan s n (fx+ i 1) amb 0 first (fx+ pos 1) ri vs acc)
+            (let ((acc1 (fx+ acc (cluster-cols first ri vs amb))))
+              (if (and (fx<= (fx+ i 8) n) (printable7? (bytes-u56-at s (fx+ i 1))))
+                (width-ascii7 s n (fx+ i 8) amb (byte s (fx+ i 7)) (fx+ acc1 7))
+                (width-scan s n (fx+ i 1) amb 0 b 1 nil nil acc1))))
+          (let ((d (u/dec s i n)))
+            (if (fx< d 0)
+              (let ((j (fx+ i (u/bad-len s i n))))
+                (if (fx= (fxand st 15) 7)
+                  (width-scan s n j amb 0 first (fx+ pos 1) ri vs acc)
+                  (width-scan s n j amb 0 65533 1 nil nil (fx+ acc (cluster-cols first ri vs amb)))))
+              (width-step s n (fx+ i (fxand d 7)) amb st first pos ri vs acc (fxshr d 3))))))))
 
   ;; width-scan over the scalar cp, which ends at byte j: a grapheme state step that opens a cluster or extends one.
   (def- width-step ((s str) (n i64) (j i64) (amb i64) (st i64) (first i64) (pos i64) (ri bool) (vs bool) (acc i64)
@@ -452,7 +467,7 @@
   ;; East Asian ambiguous character) and a non-string as 0. Linear, with no copy of the input.
   (def- (width-of a) ((x a) (amb i64)) -> i64
     (if (stringp x)
-      (let ((s (str x))) (width-scan s (len s) 0 amb (sg/grapheme-start) -1 0 nil nil 0))
+      (let (((s str) (cast x))) (width-scan s (len s) 0 amb (sg/grapheme-start) -1 0 nil nil 0))
       0))
 
   ;; Terminal columns of x with East Asian ambiguous characters one column wide.

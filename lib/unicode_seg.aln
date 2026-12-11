@@ -106,6 +106,11 @@
   (defmacro g-fast-breaks (st c)
     `(let ((p# (fxand ,st 15))) (not (or (fx= p# 7) (and (fx> ,c 0) (fx= p# 9))))))
 
+  ;; True when all 7 bytes of w = (bytes-u56-at s i) are printable ASCII 0x20..0x7E.
+  (defmacro printable7? (w)
+    `(let ((w# ,w))
+       (fx= (fxand (fxor w# (fxor (fx- w# 9042521604759584) (fx+ w# 282578800148737))) 36170086419038336) 0)))
+
   ;; True when the four bytes of the ASCII word w are all printable (0x20..0x7E): no byte below 0x20 (the exact
   ;; SWAR test for bytes under n <= 128) and none equal to 0x7F (which alone carries into the high bit when 1 is added).
   (defmacro printable4? (w)
@@ -117,9 +122,14 @@
     `(let* ((w# ,w) (cp# (fxor (fxor (fxshl (fxand w# 15) 12) (fxand (fxshr w# 2) 4032)) (fxand (fxshr w# 16) 63))))
        (and (fx>= cp# 44032) (fx<= cp# 55203))))
 
-  ;; Counts, one little-endian word at a time, the run from byte i in which every code point starts its own cluster
-  ;; (acc is the total so far): printable ASCII (four at once), two- and three-byte plain scalars (st 0 after them)
-  ;; and Hangul syllables (st 14 after them, resolved to LV or LVT when the run ends). Then continues g-count.
+  ;; Tight 7-byte SWAR printable-ASCII run counter entered once 4 printable ASCII bytes are seen in g-plain.
+  (def- g-ascii7 ((s str) (n i64) (i i64) (acc i64)) -> i64
+    (if (and (fx<= (fx+ i 7) n) (printable7? (bytes-u56-at s i)))
+      (g-ascii7 s n (fx+ i 7) (fx+ acc 7))
+      (g-plain s n i 0 acc)))
+
+  ;; Counts plain runs from byte i with a single 4-byte load per step, escalating long ASCII runs to 7-byte SWAR
+  ;; and pairing consecutive 2-byte plain scalars from the same 4-byte word.
   (def- g-plain ((s str) (n i64) (i i64) (st i64) (acc i64)) -> i64
     (if (fx> (fx+ i 4) n)
       (g-resume s n i st acc)
@@ -127,10 +137,19 @@
         (cond
           ((fx= (fxand w 128) 0)
            (cond
-             ((and (fx= (fxand w 2155905152) 0) (printable4? w)) (g-plain s n (fx+ i 4) 0 (fx+ acc 4)))
+             ((and (fx= (fxand w 2155905152) 0) (printable4? w))
+              (if (and (fx<= (fx+ i 11) n) (printable7? (bytes-u56-at s (fx+ i 4))))
+                (g-ascii7 s n (fx+ i 11) (fx+ acc 11))
+                (g-plain s n (fx+ i 4) 0 (fx+ acc 4))))
              ((let ((b (fxand w 255))) (and (fx>= b 32) (fx< b 127))) (g-plain s n (fx+ i 1) 0 (fx+ acc 1)))
              (t (g-resume s n i st acc))))
-          ((u/w2? w) (if (sd/g-plain-w2 w) (g-plain s n (fx+ i 2) 0 (fx+ acc 1)) (g-resume s n i st acc)))
+          ((u/w2? w)
+           (if (sd/g-plain-w2 w)
+             (let ((h (fxshr w 16)))
+               (if (and (u/w2? h) (sd/g-plain-w2 h))
+                 (g-plain s n (fx+ i 4) 0 (fx+ acc 2))
+                 (g-plain s n (fx+ i 2) 0 (fx+ acc 1))))
+             (g-resume s n i st acc)))
           ((u/w3? w)
            (cond
              ((sd/g-plain-w3 w) (g-plain s n (fx+ i 3) 0 (fx+ acc 1)))
@@ -255,25 +274,34 @@
       ((and (fx= p1 6) (fx= c 6)) (fx= (fxand ri 1) 0))
       (t t)))
 
-  ;; Walks the word boundaries from byte i. x is the class of the previous code point (-1 at the start), p1 and p2
-  ;; the last two classes WB4 kept (-1 when absent) and ri the regional indicators ending at p1. A code point of a
-  ;; quick block (Word_Break Other, not Extended_Pictographic) always starts a new segment.
+  ;; Walks the word boundaries from byte i. Fast-paths ASCII letters, digits, and space without trie lookups.
   (def- w-walk ((s str) (n i64) (i i64) (x i64) (p2 i64) (p1 i64) (ri i64) (acc (list i64)))
                 -> (res/Result (list i64) str)
     (if (fx>= i n)
       (res/Ok (reverse (if (fx> n 0) (cons n acc) acc)))
-      (let ((d (dec-at s i n)))
-        (if (fx< d 0)
-          (bad i)
-          (let ((cp (fxshr d 3)) (j (fx+ i (fxand d 7))))
-            (if (and (fx>= cp 128) (fx< cp 65536) (fx> (fxand (sd/seg-qbits cp) 2) 0))
-              (w-walk s n j 0 p1 0 0 (if (fx> i 0) (cons i acc) acc))
-              (let* ((k (seg-at cp)) (c (sd/seg-wb k)))
-                (cond
-                  ((and (alnum? c) (or (alnum? p1) (fx= p1 17))) (w-walk s n j c p1 c 0 acc))
-                  ((and (alnum? c) (fx= x p1) (or (fx= p1 18) (fx= p1 0))) (w-walk s n j c p1 c 0 (cons i acc)))
-                  ((and (fx= c 18) (fx>= x 0)) (w-walk s n j 18 p1 18 0 (if (fx= x 18) acc (cons i acc))))
-                  (t (w-step s n i j k x p2 p1 ri acc))))))))))
+      (let ((b (byte s i)))
+        (cond
+          ((and (fx< b 128)
+                (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 48) (fx<= b 57))))
+           (let ((c (if (fx<= b 57) 16 10)) (j (fx+ i 1)))
+             (cond
+               ((or (alnum? p1) (fx= p1 17)) (w-walk s n j c p1 c 0 acc))
+               ((and (fx= x p1) (or (fx= p1 18) (fx= p1 0))) (w-walk s n j c p1 c 0 (cons i acc)))
+               (t (w-step s n i j (seg-at b) x p2 p1 ri acc)))))
+          ((and (fx= b 32) (fx>= x 0))
+           (w-walk s n (fx+ i 1) 18 p1 18 0 (if (fx= x 18) acc (cons i acc))))
+          (t (let ((d (dec-at s i n)))
+               (if (fx< d 0)
+                 (bad i)
+                 (let ((cp (fxshr d 3)) (j (fx+ i (fxand d 7))))
+                   (if (and (fx>= cp 128) (fx< cp 65536) (fx> (fxand (sd/seg-qbits cp) 2) 0))
+                     (w-walk s n j 0 p1 0 0 (if (fx> i 0) (cons i acc) acc))
+                     (let* ((k (seg-at cp)) (c (sd/seg-wb k)))
+                       (cond
+                         ((and (alnum? c) (or (alnum? p1) (fx= p1 17))) (w-walk s n j c p1 c 0 acc))
+                         ((and (alnum? c) (fx= x p1) (or (fx= p1 18) (fx= p1 0))) (w-walk s n j c p1 c 0 (cons i acc)))
+                         ((and (fx= c 18) (fx>= x 0)) (w-walk s n j 18 p1 18 0 (if (fx= x 18) acc (cons i acc))))
+                         (t (w-step s n i j k x p2 p1 ri acc)))))))))))))
 
   ;; AHLetter or Numeric. w-walk decides three cases inline: such a code point after such a class or ExtendNumLet
   ;; never breaks (WB5, WB8, WB9, WB10, WB13b); after Other or WSegSpace with nothing skipped by WB4 it always breaks
@@ -326,24 +354,27 @@
               (fxor (fxshl i 4) c)
               (sb8-stop s n (fx+ i (fxand d 7)))))))))
 
-  ;; Sentence walk: x the previous code point's class (-1 at the start), p1 and p2 the last two classes SB5 kept,
-  ;; term the open SATerm Close* Sp* context (0 none, 11 ATerm, 13 STerm) with sp set once a space followed, and memo
-  ;; the last SB8 scan result (offset * 16 + class, or -1). A code point of a quick block (OLetter) only breaks to
-  ;; close an open context.
+  ;; Sentence walk: fast-paths plain ASCII letters, digits, and space when no SATerm context is open.
   (def- s-walk ((s str) (n i64) (i i64) (x i64) (p2 i64) (p1 i64) (term i64) (sp bool) (memo i64)
                 (acc (list i64))) -> (res/Result (list i64) str)
     (if (fx>= i n)
       (res/Ok (reverse (if (fx> n 0) (cons n acc) acc)))
-      (let ((d (dec-at s i n)))
-        (if (fx< d 0)
-          (bad i)
-          (let* ((cp (fxshr d 3))
-                 (j (fx+ i (fxand d 7)))
-                 (c (if (and (fx>= cp 128) (fx< cp 65536) (fx> (fxand (sd/seg-qbits cp) 4) 0)) 9 (sd/seg-sb (seg-at cp)))))
-            (cond
-              ((and (fx= term 0) (fx>= x 0) (not (para? x)) (plain-sb? c)) (s-walk s n j c p1 c 0 sp memo acc))
-              ((and (fx= c 9) (fx>= x 0) (not (para? x))) (s-walk s n j 9 p1 9 0 sp memo (if (fx> term 0) (cons i acc) acc)))
-              (t (s-step s n i j c x p2 p1 term sp memo acc))))))))
+      (let ((b (byte s i)))
+        (if (and (fx= term 0) (fx>= x 0) (not (para? x))
+                 (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90))
+                     (and (fx>= b 48) (fx<= b 57)) (fx= b 32)))
+          (let ((c (cond ((fx>= b 97) 7) ((fx>= b 65) 8) ((fx>= b 48) 10) (t 6))))
+            (s-walk s n (fx+ i 1) c p1 c 0 sp memo acc))
+          (let ((d (dec-at s i n)))
+            (if (fx< d 0)
+              (bad i)
+              (let* ((cp (fxshr d 3))
+                     (j (fx+ i (fxand d 7)))
+                     (c (if (and (fx>= cp 128) (fx< cp 65536) (fx> (fxand (sd/seg-qbits cp) 4) 0)) 9 (sd/seg-sb (seg-at cp)))))
+                (cond
+                  ((and (fx= term 0) (fx>= x 0) (not (para? x)) (plain-sb? c)) (s-walk s n j c p1 c 0 sp memo acc))
+                  ((and (fx= c 9) (fx>= x 0) (not (para? x))) (s-walk s n j 9 p1 9 0 sp memo (if (fx> term 0) (cons i acc) acc)))
+                  (t (s-step s n i j c x p2 p1 term sp memo acc))))))))))
 
   ;; A Sentence_Break class that neither opens a SATerm context, attaches by SB5 nor ends a paragraph: outside an
   ;; open context (and not after ParaSep) only SB4 can break, so such a code point never does.
