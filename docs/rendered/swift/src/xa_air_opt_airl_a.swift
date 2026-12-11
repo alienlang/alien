@@ -4881,7 +4881,11 @@ private func xaAirIpaLrLpresPass(_ rpo: Any?, _ idom: Any?, _ blks: Any?, _ blki
         } else {
             let domSt = ({
                 if b == 0 {
-                    return [:].merging([p0nm: true]) { _, new in new }
+                    if bmap["0:0"] == "bad" {
+                        return [:]
+                    } else {
+                        return [:].merging([p0nm: true]) { _, new in new }
+                    }
                 } else {
                     let d = idom[b]
                     if d == nil {

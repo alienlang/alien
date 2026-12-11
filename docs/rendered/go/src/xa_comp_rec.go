@@ -3296,9 +3296,9 @@ func xaAirPtwPropKinds(cands any, rounds any) any {
 	}
 }
 
-// Direct `call` callees must be in `cands` or `ro-fns`; `tailcall` callees may exit to any function.
+// Direct `call` callees must be in `cands` without external tailcall exits, or in `ro-fns`; `tailcall` may exit anywhere.
 // local
-func xaAirPtwCalleesInP(cs any, cands any, roFns any) any {
+func xaAirPtwCalleesInP(cs any, cands any, roFns any, extTc any) any {
 	if (cs == nil) {
 		return true
 	} else {
@@ -3306,9 +3306,9 @@ func xaAirPtwCalleesInP(cs any, cands any, roFns any) any {
 		tag := alHead(c)
 		cn := alHead(alTail(c))
 		if alEq(tag, alSym("tc")) {
-			return xaAirPtwCalleesInP(alTail(cs), cands, roFns)
-		} else if (alHas(cands, cn) || alHas(roFns, cn)) {
-			return xaAirPtwCalleesInP(alTail(cs), cands, roFns)
+			return xaAirPtwCalleesInP(alTail(cs), cands, roFns, extTc)
+		} else if ((alHas(cands, cn) && (!(alHas(extTc, cn)))) || alHas(roFns, cn)) {
+			return xaAirPtwCalleesInP(alTail(cs), cands, roFns, extTc)
 		} else {
 			return nil
 		}
@@ -3316,16 +3316,17 @@ func xaAirPtwCalleesInP(cs any, cands any, roFns any) any {
 }
 
 // local
-func xaAirPtwPruneCallees(ks any, cands any, roFns any, chg any) any {
+func xaAirPtwPruneCallees(ks any, cands any, roFns any, extTc any, chg any) any {
 	if (ks == nil) {
 		return alCons(cands, chg)
 	} else {
 		nm := alHead(ks)
 		r := alGet(cands, nm)
-		if ((!(alVecRef(r, 3) == nil)) && alTruthy(xaAirPtwCalleesInP(alVecRef(r, 5), cands, roFns))) {
-			return xaAirPtwPruneCallees(alTail(ks), cands, roFns, chg)
+		if ((!(alVecRef(r, 3) == nil)) &&
+			alTruthy(xaAirPtwCalleesInP(alVecRef(r, 5), cands, roFns, extTc))) {
+			return xaAirPtwPruneCallees(alTail(ks), cands, roFns, extTc, chg)
 		} else {
-			return xaAirPtwPruneCallees(alTail(ks), alDel(cands, nm), roFns, true)
+			return xaAirPtwPruneCallees(alTail(ks), alDel(cands, nm), roFns, extTc, true)
 		}
 	}
 }
@@ -3782,7 +3783,8 @@ func xaAirPtwGfpPair(cands any, roFns any, retp any, rounds any) any {
 	} else if (rounds <= 0) {
 		return alCons(map[any]any{}, map[any]any{})
 	} else {
-		p0 := xaAirPtwPruneCallees(mapKeys(cands), cands, roFns, nil)
+		extTc := xaAirPtwExtTcSet(cands, roFns, map[any]any{}, 16)
+		p0 := xaAirPtwPruneCallees(mapKeys(cands), cands, roFns, extTc, nil)
 		c1 := alHead(p0)
 		st := xaAirPtwGfpStep(mapKeys(c1), c1, roFns, retp, c1, retp, alTail(p0))
 		if alTruthy(nth(2, st)) {

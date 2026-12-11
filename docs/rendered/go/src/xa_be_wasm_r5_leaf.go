@@ -2870,7 +2870,7 @@ func xaBeWasmFnHasF64LoadxP(blks any, bi any, nb any) any {
 	}
 }
 
-// True when block named `bnm` in `blks[0..nb)` is a 0-inst block returning `(var iv-nm)` directly.
+// True when block named `bnm` in `blks[0..nb)` is a 0-param, 0-inst block returning `(var iv-nm)` directly.
 // local
 func xaBeWasmF64x2RetIvBlkP(blks any, i any, nb any, bnm any, ivNm any) any {
 	if (i >= nb) {
@@ -2879,7 +2879,8 @@ func xaBeWasmF64x2RetIvBlkP(blks any, i any, nb any, bnm any, ivNm any) any {
 		b := xaAirVBlkAt(blks, i)
 		if alEqual(alStr(xaAirBlkName(b)), bnm) {
 			tm := xaAirBlkTerm(b)
-			return ((xaAirVNinsts(xaAirBlkInsts(b)) == 0) &&
+			return ((xaAirBlkParams(b) == nil) &&
+				(xaAirVNinsts(xaAirBlkInsts(b)) == 0) &&
 				(!(tm == nil)) &&
 				alEqual(alStr(xaAirTermOp(tm)), "ret") &&
 				(xaListLen(xaAirTermArgs(tm)) == 1) &&
@@ -2893,7 +2894,7 @@ func xaBeWasmF64x2RetIvBlkP(blks any, i any, nb any, bnm any, ivNm any) any {
 
 // True when `ins` matches `(= (d f64) (l.loadx (type f64) base iv (i 1) (i off)))` with `iv` matching `iv-nm` and `base` in `bm`.
 // local
-func xaBeWasmF64x2LdP(ins any, ivNm any, bm any) any {
+func xaBeWasmF64x2LdP(ins any, ivNm any, bm any, tiv32 any) any {
 	op := alStr(xaAirInstOp(ins))
 	as := xaAirInstArgs(ins)
 	ds := xaAirInstDsts(ins)
@@ -2907,10 +2908,11 @@ func xaBeWasmF64x2LdP(ins any, ivNm any, bm any) any {
 		alEq(xaAirVOpTag(nth(3, as)), alSym("imm-i")) &&
 		(xaAirVOpArg1(nth(3, as)) == 1) &&
 		alEq(xaAirVOpTag(nth(4, as)), alSym("imm-i")) &&
-		(xaAirVOpArg1(nth(4, as)) >= 0)) {
+		(xaAirVOpArg1(nth(4, as)) >= 0) &&
+		(xaAirVOpArg1(nth(4, as)) <= 4294967295)) {
 		bnm := alStr(xaAirVOpArg1(nth(1, as)))
 		bloc := alGet(bm, bnm)
-		if (bloc == nil) {
+		if ((bloc == nil) || ((!(tiv32 == nil)) && (bloc == tiv32))) {
 			return nil
 		} else {
 			return []any{alStr(xaAirVDstName(alHead(ds))), bloc, xaAirVOpArg1(nth(4, as))}
@@ -3043,9 +3045,14 @@ func xaBeWasmF64x2MatchDist(blks any, bi any, le any, ivSym any, bm any, fx_2 an
 			(!(n1 == 8)) ||
 			(n2 < 1) ||
 			(n2 > 2) ||
+			(!(xaAirBlkParams(b1) == nil)) ||
+			(!(xaAirBlkParams(b2) == nil)) ||
 			(!(alEqual(alStr(xaAirTermOp(t0)), "br"))) ||
+			(!(xaListLen(xaAirTermArgs(t0)) == 3)) ||
 			(!(alEqual(alStr(xaAirTermOp(t1)), "br"))) ||
-			(!(alEqual(alStr(xaAirTermOp(t2)), "jump")))) {
+			(!(xaListLen(xaAirTermArgs(t1)) == 3)) ||
+			(!(alEqual(alStr(xaAirTermOp(t2)), "jump"))) ||
+			(!(xaListLen(xaAirTermArgs(t2)) == 1))) {
 			return nil
 		} else {
 			in00 := xaAirVInstAt(i0, 0)
@@ -3078,14 +3085,25 @@ func xaBeWasmF64x2MatchDist(blks any, bi any, le any, ivSym any, bm any, fx_2 an
 					return nil
 				}
 			}()
-			cmp0Ok := alAnd(ivbOk, func() any { return (!(endR == nil)) })
+			c0Dst := func() any { if (alTruthy(ivbOk) && pairp(xaAirInstDsts(in0c))) { return alStr(xaAirVDstName(alHead(xaAirInstDsts(in0c)))) }; return "" }()
+			t0Cond := nth(0, xaAirTermArgs(t0))
+			cmp0Ok := alAnd(
+				ivbOk,
+				func() any {
+					return ((!(endR == nil)) &&
+						alEq(xaAirVOpTag(t0Cond), alSym("var")) &&
+						alEqual(alStr(xaAirVOpArg1(t0Cond)), c0Dst) &&
+						(xaAirVOpArg2(nth(1, xaAirTermArgs(t0))) == nil))
+				},
+			)
 			endOp := endR
 			b0Thn := alStr(xaAirVOpArg1(nth(1, xaAirTermArgs(t0))))
 			b1Els := alStr(xaAirVOpArg1(nth(2, xaAirTermArgs(t1))))
 			b2Tgt := alStr(xaAirVOpArg1(nth(0, xaAirTermArgs(t2))))
-			ld0 := func() any { if alTruthy(cmp0Ok) { return xaBeWasmF64x2LdP(xaAirVInstAt(i1, 0), ivbNm, bm) }; return nil }()
+			tiv32 := alGet(fx_2, "tiv32")
+			ld0 := func() any { if alTruthy(cmp0Ok) { return xaBeWasmF64x2LdP(xaAirVInstAt(i1, 0), ivbNm, bm, tiv32) }; return nil }()
 			sub0 := func() any { if (ld0 == nil) { return nil }; return xaBeWasmF64x2SubP(xaAirVInstAt(i1, 1), nth(0, ld0)) }()
-			ld1 := func() any { if (sub0 == nil) { return nil }; return xaBeWasmF64x2LdP(xaAirVInstAt(i1, 2), ivbNm, bm) }()
+			ld1 := func() any { if (sub0 == nil) { return nil }; return xaBeWasmF64x2LdP(xaAirVInstAt(i1, 2), ivbNm, bm, tiv32) }()
 			sub1 := func() any { if (ld1 == nil) { return nil }; return xaBeWasmF64x2SubP(xaAirVInstAt(i1, 3), nth(0, ld1)) }()
 			sq0 := func() any { if (sub1 == nil) { return nil }; return xaBeWasmF64x2SqP(xaAirVInstAt(i1, 4), alHead(sub0)) }()
 			sq1 := func() any { if (sq0 == nil) { return nil }; return xaBeWasmF64x2SqP(xaAirVInstAt(i1, 5), alHead(sub1)) }()
@@ -3098,15 +3116,20 @@ func xaBeWasmF64x2MatchDist(blks any, bi any, le any, ivSym any, bm any, fx_2 an
 				alEq(xaAirVOpTag(nth(1, xaAirInstArgs(in16))), alSym("var")) &&
 				alEqual(alStr(xaAirVOpArg1(nth(1, xaAirInstArgs(in16)))), sq1))
 			sumNm := func() any { if alTruthy(addOk) { return alStr(xaAirVDstName(alHead(xaAirInstDsts(in16)))) }; return "" }()
+			t1Cond := nth(0, xaAirTermArgs(t1))
 			fcmpOk := alAnd(
 				addOk,
 				func() any {
 					return (alEqual(alStr(xaAirInstOp(in17)), "l.fcmp") &&
+						pairp(xaAirInstDsts(in17)) &&
 						(xaListLen(xaAirInstArgs(in17)) == 3) &&
 						alEqual(alStr(xaAirVOpArg1(nth(0, xaAirInstArgs(in17)))), "olt") &&
 						alEq(xaAirVOpTag(nth(1, xaAirInstArgs(in17))), alSym("var")) &&
 						alEqual(alStr(xaAirVOpArg1(nth(1, xaAirInstArgs(in17)))), sumNm) &&
-						alEq(xaAirVOpTag(nth(2, xaAirInstArgs(in17))), alSym("var")))
+						alEq(xaAirVOpTag(nth(2, xaAirInstArgs(in17))), alSym("var")) &&
+						alEq(xaAirVOpTag(t1Cond), alSym("var")) &&
+						alEqual(alStr(xaAirVOpArg1(t1Cond)), alStr(xaAirVDstName(alHead(xaAirInstDsts(in17))))) &&
+						(xaAirVOpArg2(nth(2, xaAirTermArgs(t1))) == nil))
 				},
 			)
 			in20 := xaAirVInstAt(i2, 0)
@@ -3156,7 +3179,17 @@ func xaBeWasmF64x2MatchDist(blks any, bi any, le any, ivSym any, bm any, fx_2 an
 				dirRet := alAnd(
 					(!(alTruthy(alGet(fx_2, "framed")))),
 					func() any {
-						return xaBeWasmF64x2RetIvBlkP(blks, 0, alGet(fx_2, "nb"), hitNm, ivNm)
+						return alAnd(
+							alEqual(alGet(fx_2, "res"), []any{126}),
+							func() any {
+								return alAnd(
+									(xaAirVOpArg2(nth(1, xaAirTermArgs(t1))) == nil),
+									func() any {
+										return xaBeWasmF64x2RetIvBlkP(blks, 0, alGet(fx_2, "nb"), hitNm, ivNm)
+									},
+								)
+							},
+						)
 					},
 				)
 				return []any{
@@ -3180,57 +3213,35 @@ func xaBeWasmF64x2MatchDist(blks any, bi any, le any, ivSym any, bm any, fx_2 an
 // Emit `f64x2.lt(dx*dx + dy*dy, tv2)` for two contiguous f64 lanes at `bx+tiv+off` / `by+tiv+off` using `tmp`.
 // local
 func xaBeWasmF64x2PairLt(bx any, by any, tiv any, off any, tv0 any, tv1 any, tv2 any, tmp any, acc any) any {
-	a1 := xaObjWasmSimd(
-		242,
-		xaObjWasmLocalGet(
-			tmp,
-			xaObjWasmLocalTee(
-				tmp,
-				xaObjWasmSimd(
-					241,
-					xaObjWasmLocalGet(
-						tv0,
-						xaObjWasmUleb(
-							off,
-							xaObjWasmUleb(
-								3,
-								xaObjWasmSimd(0, xaObjWasmOp(106, xaObjWasmLocalGet(tiv, xaObjWasmLocalGet(bx, acc)))),
-							),
-						),
-					),
-				),
-			),
-		),
-	)
-	a2 := xaObjWasmSimd(
-		240,
-		xaObjWasmSimd(
-			242,
-			xaObjWasmLocalGet(
-				tmp,
-				xaObjWasmLocalTee(
-					tmp,
-					xaObjWasmSimd(
-						241,
-						xaObjWasmLocalGet(
-							tv1,
-							xaObjWasmUleb(
-								off,
-								xaObjWasmUleb(
-									3,
-									xaObjWasmSimd(0, xaObjWasmOp(106, xaObjWasmLocalGet(tiv, xaObjWasmLocalGet(by, a1)))),
-								),
-							),
-						),
-					),
-				),
-			),
-		),
-	)
-	return xaObjWasmSimd(73, xaObjWasmLocalGet(tv2, a2))
+	__th_1 := acc
+	__th_2 := xaObjWasmLocalGet(bx, __th_1)
+	__th_3 := xaObjWasmLocalGet(tiv, __th_2)
+	__th_4 := xaObjWasmOp(106, __th_3)
+	__th_5 := xaObjWasmSimd(0, __th_4)
+	__th_6 := xaObjWasmUleb(3, __th_5)
+	__th_7 := xaObjWasmUleb(off, __th_6)
+	__th_8 := xaObjWasmLocalGet(tv0, __th_7)
+	__th_9 := xaObjWasmSimd(241, __th_8)
+	__th_10 := xaObjWasmLocalTee(tmp, __th_9)
+	__th_11 := xaObjWasmLocalGet(tmp, __th_10)
+	__th_12 := xaObjWasmSimd(242, __th_11)
+	__th_13 := xaObjWasmLocalGet(by, __th_12)
+	__th_14 := xaObjWasmLocalGet(tiv, __th_13)
+	__th_15 := xaObjWasmOp(106, __th_14)
+	__th_16 := xaObjWasmSimd(0, __th_15)
+	__th_17 := xaObjWasmUleb(3, __th_16)
+	__th_18 := xaObjWasmUleb(off, __th_17)
+	__th_19 := xaObjWasmLocalGet(tv1, __th_18)
+	__th_20 := xaObjWasmSimd(241, __th_19)
+	__th_21 := xaObjWasmLocalTee(tmp, __th_20)
+	__th_22 := xaObjWasmLocalGet(tmp, __th_21)
+	__th_23 := xaObjWasmSimd(242, __th_22)
+	__th_24 := xaObjWasmSimd(240, __th_23)
+	__th_25 := xaObjWasmLocalGet(tv2, __th_24)
+	return xaObjWasmSimd(73, __th_25)
 }
 
-// Emit exact hit-offset exit: `hit = tiv + (((tmsk & 1) == 0) << 3)` -> `return` or `br br-depth`.
+// Emit exact hit-offset exit: `hit = tiv + (((tmsk & 1) == 0) << 3)` -> set `$mvn = 1` + `return`, or `br br-depth`.
 // local
 func xaBeWasmF64x2HitExit(tiv any, tmsk any, dirRet any, brDepth any, acc any) any {
 	ah := xaObjWasmOp(
@@ -3247,7 +3258,7 @@ func xaBeWasmF64x2HitExit(tiv any, tmsk any, dirRet any, brDepth any, acc any) a
 		),
 	)
 	if alTruthy(dirRet) {
-		return xaObjWasmOp(15, xaObjWasmOp(173, ah))
+		return xaObjWasmOp(15, xaObjWasmGlobalSet(xaBeWasmGMvn(), xaObjWasmI32Const(1, xaObjWasmOp(173, ah))))
 	} else {
 		return xaObjWasmBr(brDepth, xaObjWasmLocalSet(tiv, ah))
 	}
