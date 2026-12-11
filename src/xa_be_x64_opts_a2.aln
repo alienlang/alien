@@ -422,6 +422,172 @@
      t)
     (t (xa-be-x64-dss-any-dead-p (cdr xs) gc-floor safe-slot-min used-m))))
 
+;; Drop every key `off` of `sm` whose 8-byte slot `[off, off+8)` overlaps `[d, d+w)`.
+(def- xa-be-x64-nts-kill-ov (ks d w sm)
+  (if (null ks) sm
+    (let ((off (car ks)))
+      (xa-be-x64-nts-kill-ov (cdr ks) d w
+        (if (and (fx< d (fx+ off 8)) (fx< off (fx+ d w))) (del sm off) sm)))))
+
+;; Prove which dedicated scratch slots in `safe-m` are never upward-exposed in any block, never aliased by an `rbp`
+;; escape `< gc-floor`, and never touched by narrow/FP/vector `rbp` ops. Returns the surviving slot map.
+(def- xa-be-x64-nts-scan (xs gc-floor safe-m wr-m)
+  (if (or (null xs) (fx= (map-len safe-m) 0))
+    safe-m
+    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
+      (case op
+        ((0 7 8 21 60 75) (xa-be-x64-nts-scan r1 gc-floor safe-m (map)))
+        (1 (if (or (and (fx= (nth 2 ins) 5) (not (fx= (nth 1 ins) 4)))
+                   (and (fx= (nth 2 ins) 4) (not (fx= (nth 1 ins) 5))))
+             (map) (xa-be-x64-nts-scan r1 gc-floor safe-m wr-m)))
+        ((3 142)
+         (if (fx= (nth 1 ins) 5)
+           (let ((d (nth 2 ins)))
+             (if (and (fx= (fxand d 7) 0) (has safe-m d))
+               (xa-be-x64-nts-scan r1 gc-floor safe-m (put wr-m d t))
+               (xa-be-x64-nts-scan r1 gc-floor (xa-be-x64-nts-kill-ov (map-keys safe-m) d 8 safe-m) wr-m)))
+           (xa-be-x64-nts-scan r1 gc-floor safe-m wr-m)))
+        (2
+         (if (fx= (nth 2 ins) 5)
+           (let ((d (nth 3 ins)))
+             (cond
+               ((not (fx= (fxand d 7) 0))
+                (xa-be-x64-nts-scan r1 gc-floor (xa-be-x64-nts-kill-ov (map-keys safe-m) d 8 safe-m) wr-m))
+               ((and (has safe-m d) (not (has wr-m d)))
+                (xa-be-x64-nts-scan r1 gc-floor (del safe-m d) wr-m))
+               (t (xa-be-x64-nts-scan r1 gc-floor safe-m wr-m))))
+           (xa-be-x64-nts-scan r1 gc-floor safe-m wr-m)))
+        ((38 95 114 135 143 245)
+         (if (fx= (nth 2 ins) 5)
+           (xa-be-x64-nts-scan r1 gc-floor (xa-be-x64-nts-kill-ov (map-keys safe-m) (nth 3 ins) 8 safe-m) wr-m)
+           (xa-be-x64-nts-scan r1 gc-floor safe-m wr-m)))
+        ((39 96 115 136 144)
+         (if (fx= (nth 1 ins) 5)
+           (xa-be-x64-nts-scan r1 gc-floor (xa-be-x64-nts-kill-ov (map-keys safe-m) (nth 2 ins) 8 safe-m) wr-m)
+           (xa-be-x64-nts-scan r1 gc-floor safe-m wr-m)))
+        ((81 97 111 126 134 171)
+         (if (fx= (nth 2 ins) 5)
+           (xa-be-x64-nts-scan r1 gc-floor (xa-be-x64-nts-kill-ov (map-keys safe-m) (nth 3 ins) 16 safe-m) wr-m)
+           (xa-be-x64-nts-scan r1 gc-floor safe-m wr-m)))
+        ((98 151)
+         (if (fx= (nth 1 ins) 5)
+           (xa-be-x64-nts-scan r1 gc-floor (xa-be-x64-nts-kill-ov (map-keys safe-m) (nth 2 ins) 16 safe-m) wr-m)
+           (xa-be-x64-nts-scan r1 gc-floor safe-m wr-m)))
+        ((106 121 127)
+         (if (fx= (nth 2 ins) 5)
+           (xa-be-x64-nts-scan r1 gc-floor (xa-be-x64-nts-kill-ov (map-keys safe-m) (nth 3 ins) 32 safe-m) wr-m)
+           (xa-be-x64-nts-scan r1 gc-floor safe-m wr-m)))
+        ((107 122 128)
+         (if (fx= (nth 1 ins) 5)
+           (xa-be-x64-nts-scan r1 gc-floor (xa-be-x64-nts-kill-ov (map-keys safe-m) (nth 2 ins) 32 safe-m) wr-m)
+           (xa-be-x64-nts-scan r1 gc-floor safe-m wr-m)))
+        (14 (if (or (fx= (nth 2 ins) 4)
+                    (and (fx= (nth 2 ins) 5) (or (not (numberp (nth 3 ins))) (fx< (nth 3 ins) gc-floor))))
+              (map) (xa-be-x64-nts-scan r1 gc-floor safe-m wr-m)))
+        (148 (if (or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5) (fx= (nth 2 ins) 4))
+               (map) (xa-be-x64-nts-scan r1 gc-floor safe-m wr-m)))
+        ((40 42 44 120 187 196 197 210 246 247)
+         (if (or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5)) (map) (xa-be-x64-nts-scan r1 gc-floor safe-m wr-m)))
+        ((41 43 45 72 73 74 188 190 211 248)
+         (if (or (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 5)) (map) (xa-be-x64-nts-scan r1 gc-floor safe-m wr-m)))
+        (else (xa-be-x64-nts-scan r1 gc-floor safe-m wr-m))))))
+
+;; True when `ins` is a straight-line op inside a no-op `(3 5 off r) ... (2 r 5 off)` bracket that neither writes `r`
+;; nor reads/writes `[rbp+off]` nor transfers control.
+(def- xa-be-x64-nts-mid-ok-p (ins off r)
+  (let ((op (car ins)))
+    (case op
+      ((10 13 22 28 50 51 79 94 95 114 152 168 191) t)
+      ((96 115) (not (fx= (nth 1 ins) 5)))
+      ((1 4 11 12 14 15 16 23 24 25 26 27 31 32 33 34 35 36 37 38 40 42 44 56 61 62 69 70 77 78
+        120 135 137 138 139 141 143 148 163 183 187 189 207 245 246 247)
+       (let ((d (nth 1 ins))) (and (not (fx= d r)) (not (fx= d 5)))))
+      (2 (let ((d (nth 1 ins)))
+           (and (not (fx= d r)) (not (fx= d 5))
+                (or (not (fx= (nth 2 ins) 5)) (not (fx= (nth 3 ins) off))))))
+      ((76 140 145) (let ((d (nth 2 ins))) (and (not (fx= d r)) (not (fx= d 5)))))
+      (else nil))))
+
+;; True when `[rbp+off]` (already proven non-live-in to every block) has no read before overwrite/block-end in `xs`.
+(def- xa-be-x64-nts-after-dead-p (off xs fuel)
+  (cond
+    ((null xs) t)
+    ((fx<= fuel 0) nil)
+    (t
+     (let* ((ins (car xs)) (op (car ins)))
+       (cond
+         ((or (fx= op 0) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60) (fx= op 75)) t)
+         ((and (or (fx= op 3) (fx= op 142)) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) off)) t)
+         ((and (fx= op 2) (fx= (nth 2 ins) 5) (fx= (nth 3 ins) off)) nil)
+         (t (xa-be-x64-nts-after-dead-p off (cdr xs) (fx- fuel 1))))))))
+
+;; Match `(3 5 off r); M[0..16]; (2 r 5 off)` where `M` never writes `r` and `off` is dead after the reload.
+(def- xa-be-x64-nts-match (xs off r rem rev-mid)
+  (cond
+    ((null xs) nil)
+    ((let ((ins (car xs)))
+       (and (fx= (car ins) 2) (fx= (nth 1 ins) r) (fx= (nth 2 ins) 5) (fx= (nth 3 ins) off)))
+     (if (xa-be-x64-nts-after-dead-p off (cdr xs) 64)
+       (cons (reverse rev-mid) (cdr xs))
+       nil))
+    ((or (fx<= rem 0) (not (xa-be-x64-nts-mid-ok-p (car xs) off r))) nil)
+    (t (xa-be-x64-nts-match (cdr xs) off r (fx- rem 1) (cons (car xs) rev-mid)))))
+
+;; Bitmask of GPRs written by `ins` (used to detect whether `r` was already defined earlier in the function).
+(def- xa-be-x64-nts-def-bit (ins)
+  (let ((op (car ins)))
+    (case op
+      ((1 2 4 11 12 14 15 16 19 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 56 57 58 61 62 67 69 70 77 78
+        80 84 93 120 132 135 137 138 139 141 143 148 163 183 187 189 207 245 246 247)
+       (let ((d (nth 1 ins))) (if (and (numberp d) (fx>= d 0) (fx<= d 15)) (fxshl 1 d) 0)))
+      ((76 140 145)
+       (let ((d (nth 2 ins))) (if (and (numberp d) (fx>= d 0) (fx<= d 15)) (fxshl 1 d) 0)))
+      ((9 59) 1)
+      (else 0))))
+
+;; Rewrite `xs`, dropping every matched no-op temp-save/restore bracket over `safe-m` for a register `r` not yet
+;; defined earlier in the function (preventing fake live-on-entry reads of uninitialized caller-saved GPRs).
+(def- xa-be-x64-nts-rw (xs safe-m def-m acc)
+  (if (null xs)
+    (reverse acc)
+    (let ((ins (car xs)))
+      (if (and (fx= (car ins) 3) (fx= (nth 1 ins) 5) (has safe-m (nth 2 ins))
+               (not (fx= (nth 3 ins) 4)) (not (fx= (nth 3 ins) 5))
+               (fx= (fxand def-m (fxshl 1 (nth 3 ins))) 0))
+        (let ((hit (xa-be-x64-nts-match (cdr xs) (nth 2 ins) (nth 3 ins) 16 nil)))
+          (if (null hit)
+            (xa-be-x64-nts-rw (cdr xs) safe-m def-m (cons ins acc))
+            (xa-be-x64-nts-rw (cdr hit) safe-m def-m (xa-rev-prepend (car hit) acc))))
+        (xa-be-x64-nts-rw (cdr xs) safe-m (fxor def-m (xa-be-x64-nts-def-bit ins)) (cons ins acc))))))
+
+;; Record aligned scratch slot `off` in `m` when it lies strictly below `gc-floor` and at or above `safe-slot-min`.
+(def- xa-be-x64-nts-add-slot (m off gc-floor safe-slot-min)
+  (if (and (numberp off) (fx< off gc-floor) (fx>= off safe-slot-min) (fx= (fxand off 7) 0))
+    (put m off t)
+    m))
+
+;; Eliminate post-liveness no-op scratch-slot save/restore brackets `(3 5 tmp r); M; (2 r 5 tmp)` whose body `M`
+;; never modifies `r` (e.g. after peephole forwarding + liveness DCE deleted all scratch writes to `r`), so dead
+;; uninitialized caller-saved GPRs are never falsely kept live-on-entry.
+(def xa-be-x64-drop-noop-tmpsave (ir fr safe-slot-min has-fp-get-p)
+  (let ((gc-floor (if (xa-be-x64-fr-counted-p fr)
+                    (fx- -8 (fx* 8 (xa-be-x64-fr-n-tot fr)))
+                    -8)))
+    (if (or (null ir) has-fp-get-p (xa-be-x64-fr-frameless-p fr)
+            (fx>= safe-slot-min gc-floor)
+            (fx>= (fx- 0 (xa-be-x64-fr-tot-bytes fr)) gc-floor))
+      ir
+      (let* ((m0 (xa-be-x64-nts-add-slot (map) (xa-be-x64-fr-tmp0 fr) gc-floor safe-slot-min))
+             (m1 (xa-be-x64-nts-add-slot m0 (xa-be-x64-fr-tmp1 fr) gc-floor safe-slot-min))
+             (m2 (xa-be-x64-nts-add-slot m1 (xa-be-x64-fr-tmp2 fr) gc-floor safe-slot-min))
+             (m3 (xa-be-x64-nts-add-slot m2 (xa-be-x64-fr-tmp3 fr) gc-floor safe-slot-min)))
+        (if (fx= (map-len m3) 0)
+          ir
+          (let ((safe-m (xa-be-x64-nts-scan ir gc-floor m3 (map))))
+            (if (fx= (map-len safe-m) 0)
+              ir
+              (xa-be-x64-nts-rw ir safe-m 0 nil))))))))
+
 ;; Drop every lea fact `(d . (s . disp))` of alist `lm` that defines or reads register `r`.
 (def xa-be-x64-lcse-kill (lm r acc)
   (cond
