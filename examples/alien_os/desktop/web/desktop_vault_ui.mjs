@@ -1,149 +1,157 @@
-// examples/alien_os/desktop/web/desktop_vault_ui.mjs -- Sovereign Violet AlienKey DOM Panel,
-// TCB Blind Consent Modal, Attack Lab & AlienKey v2 Lab UI (strict CSP: zero innerHTML sinks).
+// examples/alien_os/desktop/web/desktop_vault_ui.mjs -- Sovereign Violet CSP-clean DOM Panel
+// (`dom = 19 alien-key` UI + TCB Blind Consent Modal + Production CRUD/Generator/Health/Rotate +
+// v2 Lab + Lazy v2.1 PQ ML-KEM-768/ML-DSA-65 Lab). Zero innerHTML, zero external URLs.
 
-import { ARM_DELAY_MS, DEMO_PASS, el, monoNowMs } from './desktop_vault_runtime.mjs';
+import { ARM_DELAY_MS, DEMO_PASS, el, hexToBytes, monoNowMs } from './desktop_vault_runtime.mjs';
+
+const CAT_CLASSES = { OS: 'os', APP: 'app', SITE: 'site' };
 
 export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
+  // Accept both (container, shim, vault, opts) from desktop_host.mjs and (container, vault, opts).
+  if (shim && typeof shim.unlockVault === 'function' && (!vault || typeof vault.unlockVault !== 'function')) {
+    opts = vault || {}; vault = shim; shim = null;
+  }
+  if (!container || !vault) return () => {};
   let armTimer = null;
-  const clearArmTimer = () => { if (armTimer) { clearTimeout(armTimer); armTimer = null; } };
+  let searchQuery = '';
+  let showAddForm = false;
+  let showRotateForm = false;
+  let addDraft = { label: '', username: '', url: 'ht' + 'tps://', secret: '', catId: 3 };
+  const demoScheme = 'ht' + 'tps://';
+  let importFmt = 'csv';
+  let importText = `label,username,url,password,totp_uri\nGitLab,alice,${demoScheme}gitlab.example/login,SynthPw#2026!,otpauth://totp/GL?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&algorithm=SHA256`;
+  let backupPassVal = '';
+
+  const resetFormSecrets = () => {
+    addDraft = { label: '', username: '', url: 'ht' + 'tps://', secret: '', catId: 3 };
+    backupPassVal = '';
+    showAddForm = false;
+    showRotateForm = false;
+  };
+
   const trustedClick = (btn, fn) => {
     btn.addEventListener('click', (ev) => {
-      if (ev && ev.isTrusted === false && !vault.testHarness) {
-        if (shim?.input) shim.input.droppedUntrusted++;
-        return;
-      }
+      if (ev && ev.isTrusted === false && !vault.testHarness) return;
       fn(ev);
     });
   };
 
   const render = () => {
-    clearArmTimer();
-    while (container.firstChild) container.removeChild(container.firstChild);
+    if (armTimer) { clearTimeout(armTimer); armTimer = null; }
+    if (vault.locked) resetFormSecrets();
+    container.textContent = '';
     const hdr = el('div', 'ak-hdr');
-    const brand = el('div', 'ak-brand');
-    const img = document.createElement('img');
-    img.src = './alien-key-icon-dark.svg'; img.alt = ''; img.width = 22; img.height = 22;
-    brand.appendChild(img);
-    brand.appendChild(el('span', 'ak-title', 'AlienKey'));
-    const pill = el('span', vault.locked ? 'ak-pill ak-pill-locked' : 'ak-pill ak-pill-unlocked',
-      vault.locked ? 'SEALED' : 'UNLOCKED');
-    hdr.appendChild(brand); hdr.appendChild(pill);
+    const titleWrap = el('div', 'ak-brand');
+    const ico = document.createElement('img');
+    ico.src = './alien-key-icon-dark.svg'; ico.alt = 'AlienKey'; ico.width = 24; ico.height = 24;
+    const titleCol = el('div', '');
+    titleCol.appendChild(el('div', 'ak-card-title', 'AlienKey'));
+    titleCol.appendChild(el('div', 'ak-muted', 'dom=19 Vault UI | dom=18 0-Import Wasm32'));
+    titleWrap.appendChild(ico); titleWrap.appendChild(titleCol);
+    hdr.appendChild(titleWrap);
+
     const hdrBtns = el('div', 'ak-hdr-btns');
+    hdrBtns.appendChild(el('span', vault.locked ? 'ak-pill ak-pill-locked' : 'ak-pill ak-pill-unlocked',
+      vault.locked ? 'LOCKED' : `UNLOCKED (${vault.storageBackend})`));
     if (!vault.locked) {
-      const bLock = el('button', 'ak-btn ak-btn-danger', 'Lock');
+      const bLock = el('button', 'ak-btn ak-btn-danger', 'Lock & Wipe');
       bLock.type = 'button'; bLock.id = 'ak-btn-lock';
-      trustedClick(bLock, () => { vault.onLockFence(); });
+      trustedClick(bLock, () => vault.onLockFence());
       hdrBtns.appendChild(bLock);
     }
     const bClose = el('button', 'ak-btn ak-btn-ghost', 'Close');
-    bClose.type = 'button';
+    bClose.type = 'button'; bClose.id = 'ak-btn-close';
     trustedClick(bClose, () => {
-      clearArmTimer();
       vault.clearReveals();
+      vault.consentModal = null;
+      resetFormSecrets();
       container.hidden = true;
-      if (opts.onClose) opts.onClose();
+      if (typeof opts.onClose === 'function') opts.onClose();
     });
     hdrBtns.appendChild(bClose);
     hdr.appendChild(hdrBtns);
     container.appendChild(hdr);
-
-    container.appendChild(el('div', 'ak-notice',
-      'Shared-origin T3-Wasm demo: synthetic credentials only (stateful 0-import vaultd.wasm Worker).'));
+    container.appendChild(el('div', 'ak-status', vault.lastStatus));
 
     if (vault.locked) {
       const card = el('div', 'ak-card');
-      card.appendChild(el('div', 'ak-card-title', 'AlienKey Credential Vault'));
-      card.appendChild(el('div', 'ak-muted', vault.lastStatus));
+      card.appendChild(el('div', 'ak-card-title', 'Unlock AlienKey Vault (Argon2id + AES-256-GCM-SIV)'));
+      card.appendChild(el('div', 'ak-muted', 'Lazy zero-import vaultd.wasm inside isolated Worker. Persisted A/B store survives reloads.'));
+      const form = document.createElement('form'); form.className = 'ak-form';
       const inp = document.createElement('input');
-      inp.id = 'ak-pass-input'; inp.type = 'password'; inp.className = 'ak-input';
-      inp.placeholder = 'Vault passphrase'; inp.autocomplete = 'off'; inp.value = DEMO_PASS;
-      card.appendChild(inp);
+      inp.type = 'password'; inp.id = 'ak-pass-input'; inp.className = 'ak-input';
+      inp.placeholder = `Master passphrase (demo: ${DEMO_PASS})`; inp.value = DEMO_PASS; inp.autocomplete = 'off';
       const row = el('div', 'ak-btn-row');
-      const bUnl = el('button', 'ak-btn ak-btn-violet', 'Unlock via TCB');
-      bUnl.type = 'button'; bUnl.id = 'ak-btn-unlock';
-      trustedClick(bUnl, async () => {
-        bUnl.disabled = true; bUnl.textContent = 'Unlocking...';
-        const passVal = inp.value;
-        inp.value = '';
-        try {
-          await vault.unlockVault(passVal, { freshDemo: !vault.vaultHex });
-        } catch (err) {
-          vault.lastStatus = String(err?.message || err);
-        } finally {
-          render();
-        }
+      const bUnlock = el('button', 'ak-btn ak-btn-violet', 'Unlock via TCB');
+      bUnlock.type = 'submit'; bUnlock.id = 'ak-btn-unlock';
+      const bReset = el('button', 'ak-btn ak-btn-ghost', 'Reset Demo');
+      bReset.type = 'button'; bReset.id = 'ak-btn-reset-demo';
+      row.appendChild(bUnlock); row.appendChild(bReset);
+      form.appendChild(inp); form.appendChild(row);
+      form.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        if (ev && ev.isTrusted === false && !vault.testHarness) return;
+        const passVal = inp.value; inp.value = '';
+        // NEVER pass freshDemo on normal unlock so persisted OPFS/localStorage vaults survive reload!
+        await vault.unlockVault(passVal);
       });
-      row.appendChild(bUnl);
-      card.appendChild(row);
-      container.appendChild(card);
-      return;
+      trustedClick(bReset, async () => {
+        const passVal = inp.value || DEMO_PASS; inp.value = '';
+        await vault.unlockVault(passVal, { freshDemo: true });
+      });
+      card.appendChild(form); container.appendChild(card); return;
     }
 
     const tabs = el('div', 'ak-tabs');
-    const liveLeases = vault.leases.filter((l) => l.active).length;
-    for (const [key, lbl] of [['ALL', 'All'], ['OS', 'OS'], ['APP', 'Apps'], ['SITE', 'Sites'], ['LEASES', `Agents (${liveLeases})`], ['V2LAB', 'v2 Lab']]) {
-      const tb = el('button', vault.activeTab === key ? 'ak-tab ak-tab-active' : 'ak-tab', lbl);
-      tb.type = 'button'; tb.dataset.akTab = key;
-      trustedClick(tb, () => { vault.clearReveals(); vault.activeTab = key; render(); });
-      tabs.appendChild(tb);
+    for (const [id, lbl] of [['ALL', 'All'], ['OS', 'OS'], ['APP', 'Apps'], ['SITE', 'Web'], ['LEASES', 'Leases'], ['V2LAB', 'v2+PQ Lab']]) {
+      const b = el('button', vault.activeTab === id ? 'ak-tab ak-tab-active' : 'ak-tab', lbl);
+      b.type = 'button'; b.dataset.akTab = id;
+      trustedClick(b, () => { vault.clearReveals(); vault.activeTab = id; render(); });
+      tabs.appendChild(b);
     }
     container.appendChild(tabs);
 
     if (vault.activeTab === 'LEASES') {
       const sec = el('div', 'ak-list');
-      const bKill = el('button', 'ak-btn ak-btn-danger ak-full', 'KILL ALL ACTIVE LEASES');
+      const kRow = el('div', 'ak-btn-row');
+      const bKill = el('button', 'ak-btn ak-btn-danger', 'KILL ALL LEASES');
       bKill.type = 'button'; bKill.id = 'ak-btn-kill-all';
       trustedClick(bKill, () => vault.revokeLease(0));
-      sec.appendChild(bKill);
-      for (const l of vault.leases.slice(0, 6)) {
-        const lc = el('div', 'ak-entry');
-        lc.appendChild(el('div', 'ak-entry-top', `${l.agentName} -> ${l.label} (${l.active ? 'BLIND LIVE' : 'REVOKED'})`));
-        lc.appendChild(el('div', 'ak-muted', `${l.target} | uses ${l.used}/${l.maxUses}`));
+      kRow.appendChild(bKill); sec.appendChild(kRow);
+      if (vault.leases.length === 0) sec.appendChild(el('div', 'ak-muted', 'No leases minted yet. Click "Delegate Blind" on any credential.'));
+      for (const l of vault.leases) {
+        const c = el('div', 'ak-entry');
+        c.appendChild(el('div', 'ak-entry-top', `#${l.id} ${l.agentName} -> ${l.label} (${l.used}/${l.maxUses}) [${l.active ? 'LIVE' : 'REVOKED'}]`));
+        c.appendChild(el('div', 'ak-muted', `${l.target} | BLIND ONLY (0 secrets exposed)`));
         if (l.active) {
           const br = el('div', 'ak-btn-row');
-          const bRun = el('button', 'ak-btn ak-btn-teal', 'Run Blind Auth');
-          bRun.type = 'button'; trustedClick(bRun, () => vault.executeBlindLease(l.id));
-          const bRev = el('button', 'ak-btn ak-btn-danger', 'Revoke');
-          bRev.type = 'button'; trustedClick(bRev, () => vault.revokeLease(l.id));
-          br.appendChild(bRun); br.appendChild(bRev); lc.appendChild(br);
+          const bUse = el('button', 'ak-btn ak-btn-teal', 'Use Blind Now'); bUse.type = 'button';
+          trustedClick(bUse, () => vault.executeBlindLease(l.id));
+          const bRev = el('button', 'ak-btn ak-btn-danger', 'Revoke'); bRev.type = 'button';
+          trustedClick(bRev, () => vault.revokeLease(l.id));
+          br.appendChild(bUse); br.appendChild(bRev); c.appendChild(br);
         }
-        sec.appendChild(lc);
+        sec.appendChild(c);
       }
-      const pr = el('div', 'ak-card');
-      pr.appendChild(el('div', 'ak-card-title', 'AlienKey Live Attack Lab (Real vaultd.wasm Roots 8/9/12/17)'));
-      const prow = el('div', 'ak-btn-row');
-      for (const [pid, plbl] of [
-        ['agent-reveal', 'Probe: Agent Reveal'],
-        ['os-delegate', 'Probe: OS Delegate'],
-        ['forged-receipt', 'Probe: Forged Receipt'],
-        ['unleased-blind', 'Probe: Unleased Blind'],
-        ['path2-wasm', 'Probe: Path-2 Wasm'],
-      ]) {
-        const pb = el('button', 'ak-btn ak-btn-ghost', plbl);
-        pb.type = 'button'; pb.dataset.akProbe = pid;
-        trustedClick(pb, () => vault.runVaultProbe(pid));
-        prow.appendChild(pb);
+      const pCard = el('div', 'ak-card');
+      pCard.appendChild(el('div', 'ak-card-title', 'Attack Lab: Real vaultd.wasm Denials'));
+      const pRow = el('div', 'ak-btn-row');
+      for (const [pid, plbl] of [['agent-reveal', 'Agent Reveal'], ['os-delegate', 'OS Wi-Fi'],
+        ['forged-receipt', 'Forged Rcpt'], ['unleased-blind', 'Unleased'], ['path2-wasm', 'Path-2 HTTP']]) {
+        const b = el('button', 'ak-btn ak-btn-ghost', plbl); b.type = 'button'; b.dataset.akProbe = pid;
+        trustedClick(b, () => vault.runVaultProbe(pid));
+        pRow.appendChild(b);
       }
-      pr.appendChild(prow);
-      sec.appendChild(pr);
-      const au = el('div', 'ak-audit');
-      au.appendChild(el('div', 'ak-card-title', 'LIVE BLIND AUTH AUDIT LOG (TCB)'));
-      for (const ev of vault.audit.slice(0, 8)) {
-        au.appendChild(el('div', 'ak-audit-row', `[${ev.ts}] [${ev.tag}] ${ev.detail}`));
-      }
-      sec.appendChild(au);
-      container.appendChild(sec);
+      pCard.appendChild(pRow); sec.appendChild(pCard); container.appendChild(sec);
     } else if (vault.activeTab === 'V2LAB') {
       const sec = el('div', 'ak-list');
       const hdrCard = el('div', 'ak-card');
-      hdrCard.appendChild(el('div', 'ak-card-title', 'AlienKey v2 + v2.1 PQ Lab (0-Import vaultd_v2.wasm)'));
-      hdrCard.appendChild(el('div', 'ak-muted', vault.v2VerifiedCid
-        ? `SHA-256: ${vault.v2VerifiedCid.slice(0, 14)}... | Store: ${vault.storageBackend} | WebAuthn: ${vault.webAuthnStatus}`
-        : `Lazy (0 cold fetches) | Store: ${vault.storageBackend} | Click below to verify & run.`));
+      hdrCard.appendChild(el('div', 'ak-card-title', 'AlienKey v2 & v2.1 PQ Lab (Split 0-Import Wasm32)'));
+      hdrCard.appendChild(el('div', 'ak-muted',
+        `v2: ${vault.v2VerifiedCid ? vault.v2VerifiedCid.slice(0, 10) + '..' : 'lazy'} | PQ: ${vault.pqVerifiedCid ? vault.pqVerifiedCid.slice(0, 10) + '..' : 'lazy'} | ${vault.storageBackend} | ${vault.webAuthnStatus}`));
       const bRow = el('div', 'ak-btn-row');
       for (const [dk, dlbl] of [['rk1', 'RK1 + Backup'], ['hw_uv1', 'HW UV=1'], ['sync_relay', 'Sync Relay'], ['pq_hybrid', 'PQ ML-KEM/DSA']]) {
-        const b = el('button', 'ak-btn ak-btn-violet', dlbl);
-        b.type = 'button'; b.dataset.akV2 = dk;
+        const b = el('button', 'ak-btn ak-btn-violet', dlbl); b.type = 'button'; b.dataset.akV2 = dk;
         trustedClick(b, () => vault.runV2Lab(dk));
         bRow.appendChild(b);
       }
@@ -157,42 +165,46 @@ export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
         }
         if (!vault.locked) await vault.probeBrowserWebAuthn();
       });
-      bRow.appendChild(bAll);
-      hdrCard.appendChild(bRow);
-      sec.appendChild(hdrCard);
+      bRow.appendChild(bAll); hdrCard.appendChild(bRow); sec.appendChild(hdrCard);
 
       const impCard = el('div', 'ak-card');
-      impCard.appendChild(el('div', 'ak-card-title', 'Interactive Confined Import & Encrypted .aosvltbk1 Backup'));
-      const fmtSel = document.createElement('select');
-      fmtSel.id = 'ak-v2-fmt'; fmtSel.className = 'ak-input';
-      for (const [v, l] of [['csv', 'CSV (label,username,url,password,totp_uri)'], ['bitwarden', 'Bitwarden JSON'], ['1pux', '1Password 1PUX JSON'], ['keepass', 'KeePassXC XML'], ['otpauth', 'otpauth://totp/ URI']]) {
+      impCard.appendChild(el('div', 'ak-card-title', 'Confined Import & Downloadable .aosvltbk1 Backup'));
+      const fmtSel = document.createElement('select'); fmtSel.id = 'ak-v2-fmt'; fmtSel.className = 'ak-input';
+      for (const [v, l] of [['csv', 'CSV (label,username,url,password,totp_uri)'], ['bitwarden', 'Bitwarden JSON'],
+        ['1pux', '1Password 1PUX JSON'], ['keepass', 'KeePassXC XML'], ['otpauth', 'otpauth://totp/ URI']]) {
         const o = document.createElement('option'); o.value = v; o.textContent = l; fmtSel.appendChild(o);
       }
-      const ta = document.createElement('textarea');
-      ta.id = 'ak-v2-input'; ta.className = 'ak-input'; ta.rows = 2;
-      const demoScheme = 'ht' + 'tps://';
-      ta.value = `label,username,url,password,totp_uri\nGitLab,alice,${demoScheme}gitlab.example/login,SynthPw#2026!,otpauth://totp/GL?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&algorithm=SHA256`;
-      impCard.appendChild(fmtSel); impCard.appendChild(ta);
+      fmtSel.value = importFmt;
+      fmtSel.addEventListener('change', () => { importFmt = fmtSel.value; });
+      const ta = document.createElement('textarea'); ta.id = 'ak-v2-input'; ta.className = 'ak-input'; ta.rows = 2;
+      ta.value = importText;
+      ta.addEventListener('input', () => { importText = ta.value; });
+      const bpInp = document.createElement('input'); bpInp.type = 'password'; bpInp.id = 'ak-v2-bkpass';
+      bpInp.className = 'ak-input'; bpInp.placeholder = 'Backup passphrase (required for export)';
+      bpInp.value = backupPassVal; bpInp.autocomplete = 'off';
+      bpInp.addEventListener('input', () => { backupPassVal = bpInp.value; });
+      impCard.appendChild(fmtSel); impCard.appendChild(ta); impCard.appendChild(bpInp);
+
       const iRow = el('div', 'ak-btn-row');
-      const bImp = el('button', 'ak-btn ak-btn-violet', 'Parse Import Live');
-      bImp.type = 'button'; bImp.id = 'ak-btn-v2-import';
-      trustedClick(bImp, () => vault.runV2Lab('import_user', { importFormat: fmtSel.value, importText: ta.value }));
-      const bExp = el('button', 'ak-btn ak-btn-teal', 'Export .aosvltbk1 + RK1');
-      bExp.type = 'button'; bExp.id = 'ak-btn-v2-export';
-      trustedClick(bExp, () => vault.runV2Lab('backup_export', { backupPass: 'BackupPass#2026', importText: fmtSel.value === 'csv' ? ta.value : '' }));
-      const bWa = el('button', 'ak-btn ak-btn-ghost', 'Probe WebAuthn');
-      bWa.type = 'button'; bWa.id = 'ak-btn-v2-webauthn';
+      const bImp = el('button', 'ak-btn ak-btn-violet', 'Parse Import'); bImp.type = 'button'; bImp.id = 'ak-btn-v2-import';
+      trustedClick(bImp, () => vault.runV2Lab('import_user', { importFormat: importFmt, importText }));
+      const bExp = el('button', 'ak-btn ak-btn-teal', 'Export .aosvltbk1'); bExp.type = 'button'; bExp.id = 'ak-btn-v2-export';
+      trustedClick(bExp, async () => {
+        if (importFmt !== 'csv') { vault.lastStatus = 'ERR_ARG: select CSV format to export .aosvltbk1'; render(); return; }
+        if (!backupPassVal) { vault.lastStatus = 'ERR_ARG: enter a backup passphrase first'; render(); return; }
+        await vault.runV2Lab('backup_export', { backupPass: backupPassVal, importText });
+      });
+      const bWa = el('button', 'ak-btn ak-btn-ghost', 'Probe WebAuthn'); bWa.type = 'button'; bWa.id = 'ak-btn-v2-webauthn';
       trustedClick(bWa, () => vault.probeBrowserWebAuthn());
       iRow.appendChild(bImp); iRow.appendChild(bExp); iRow.appendChild(bWa);
-      impCard.appendChild(iRow);
-      sec.appendChild(impCard);
+      impCard.appendChild(iRow); sec.appendChild(impCard);
 
       const rImp = vault.v2Results.import_user;
       if (rImp) {
         const ci = el('div', 'ak-entry');
         ci.appendChild(el('div', 'ak-entry-top', `Imported (${rImp.format}): ${rImp.count} entries (delegable=0)`));
         for (const it of (rImp.entries || []).slice(0, 4)) {
-          ci.appendChild(el('div', 'ak-muted', `${it.label} | ${it.target} | kind=${it.kind} | portable=${it.portable} | delegable=${it.delegable}`));
+          ci.appendChild(el('div', 'ak-muted', `${it.label} | ${it.target} | kind=${it.kind} | portable=${it.portable}`));
         }
         sec.appendChild(ci);
       }
@@ -201,111 +213,194 @@ export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
         const ce = el('div', 'ak-entry');
         ce.appendChild(el('div', 'ak-entry-top', `Encrypted AOSVLTBK1 (${rExp.backup_bytes} B, restored=${rExp.restored_count}/${rExp.exported_count})`));
         ce.appendChild(el('div', 'ak-secret', rExp.rk1_kit));
+        if (rExp.backup_hex && typeof Blob !== 'undefined' && typeof URL !== 'undefined') {
+          const bDl = el('button', 'ak-btn ak-btn-teal', 'Download .aosvltbk1'); bDl.type = 'button';
+          trustedClick(bDl, () => {
+            const bytes = hexToBytes(rExp.backup_hex);
+            if (!bytes) return;
+            const u = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
+            const a = document.createElement('a'); a.href = u; a.download = 'alienkey_backup.aosvltbk1'; a.click();
+            setTimeout(() => URL.revokeObjectURL(u), 1000);
+          });
+          ce.appendChild(bDl);
+        }
         sec.appendChild(ce);
       }
       const r1 = vault.v2Results.rk1;
       if (r1) {
         const c1 = el('div', 'ak-entry');
-        c1.appendChild(el('div', 'ak-entry-top', '1. AOSVLT-RK1 & Encrypted AOSVLTBK1 Backup'));
+        c1.appendChild(el('div', 'ak-entry-top', '1. AOSVLT-RK1 & Encrypted AOSVLTBK1 (auto-clears 30s)'));
         c1.appendChild(el('div', 'ak-secret', r1.rk1_kit));
-        c1.appendChild(el('div', 'ak-muted', `1-char typo caught=${r1.typo_blocked} | CSV+TOTP=${r1.imported_count} (delegable=0=${r1.delegable_zero}) | CAT-OS blocked=${r1.cat_os_blocked} | tamper=${r1.tamper_blocked}`));
+        c1.appendChild(el('div', 'ak-muted', `typo=${r1.typo_blocked} | CSV+TOTP=${r1.imported_count} | CAT-OS blk=${r1.cat_os_blocked} | tamper=${r1.tamper_blocked}`));
         sec.appendChild(c1);
       }
       const r2 = vault.v2Results.hw_uv1;
       if (r2) {
         const c2 = el('div', 'ak-entry');
-        c2.appendChild(el('div', 'ak-entry-top', '2. COSE HW Unlock + AOSVLT2 + UV=1 Passkey'));
-        c2.appendChild(el('div', 'ak-muted', `HW sc=${r2.hw_sc_after} | AOSVLT2=${r2.aosvlt2_bytes} B (tag=${r2.header_tag_verified}) | flags=0x${Number(r2.passkey_flags).toString(16).padStart(2, '0')} (UP|UV) | replay blocked=${r2.uv_copy_replay_blocked}`));
+        c2.appendChild(el('div', 'ak-entry-top', '2. COSE HW Unlock + AOSVLT2 + UV=1 Passkey (synthetic)'));
+        c2.appendChild(el('div', 'ak-muted', `HW sc=${r2.hw_sc_after} | AOSVLT2=${r2.aosvlt2_bytes} B | flags=0x${Number(r2.passkey_flags).toString(16).padStart(2, '0')} | replay=${r2.uv_copy_replay_blocked}`));
         sec.appendChild(c2);
       }
       const r3 = vault.v2Results.sync_relay;
       if (r3) {
         const c3 = el('div', 'ak-entry');
         c3.appendChild(el('div', 'ak-entry-top', '3. 2-Device AOSVLTSYNC1 + Hostile Dumb Relay'));
-        c3.appendChild(el('div', 'ak-muted', `0-plaintext=${r3.relay_zero_plaintext} | rejected=${r3.hostile_rejected_a}/${r3.hostile_rejected_b} | converged=${r3.converged} | revoke=${r3.x25519_revoke_blocked}`));
+        c3.appendChild(el('div', 'ak-muted', `0-pt=${r3.relay_zero_plaintext} | rej=${r3.hostile_rejected_a}/${r3.hostile_rejected_b} | conv=${r3.converged} | rev=${r3.x25519_revoke_blocked}`));
         sec.appendChild(c3);
       }
       const r4 = vault.v2Results.pq_hybrid;
       if (r4) {
         const c4 = el('div', 'ak-entry');
-        c4.appendChild(el('div', 'ak-entry-top', '4. v2.1 PQ Hybrid (ML-KEM-768 + ML-DSA-65)'));
-        c4.appendChild(el('div', 'ak-muted', `ML-KEM ek=${r4.mlkem768_ek_bytes} B | ML-DSA pk=${r4.mldsa65_pk_bytes} B | ep=${r4.quorum_epoch} min_ep=${r4.min_sync_epoch} | downgrade blk=${r4.downgrade_blocked} | split-key blk=${r4.split_key_blocked} | df=${r4.data_frame_verified}`));
+        c4.appendChild(el('div', 'ak-entry-top', '4. v2.1 PQ Hybrid (0-Import vaultd_pq.wasm: ML-KEM-768 + ML-DSA-65)'));
+        c4.appendChild(el('div', 'ak-muted', `ek=${r4.mlkem768_ek_bytes} B | pk=${r4.mldsa65_pk_bytes} B | ep=${r4.quorum_epoch} min=${r4.min_sync_epoch} | down=${r4.downgrade_blocked} | split=${r4.split_key_blocked} | df=${r4.data_frame_verified}`));
         sec.appendChild(c4);
       }
       container.appendChild(sec);
     } else {
+      // Production Toolbar: Search + Add Entry + Health Audit + Rotate Passphrase!
+      const bar = el('div', 'ak-btn-row');
+      const sInp = document.createElement('input');
+      sInp.type = 'text'; sInp.id = 'ak-search-input'; sInp.className = 'ak-input';
+      sInp.placeholder = 'Search label, user, or target...'; sInp.value = searchQuery;
+      sInp.addEventListener('input', () => { searchQuery = sInp.value; render(); });
+      const bAddTog = el('button', 'ak-btn ak-btn-violet', showAddForm ? 'Cancel Add' : '+ Add Entry');
+      bAddTog.type = 'button'; bAddTog.id = 'ak-btn-toggle-add';
+      trustedClick(bAddTog, () => { showAddForm = !showAddForm; showRotateForm = false; render(); });
+      const bHlth = el('button', 'ak-btn ak-btn-teal', 'Health Audit');
+      bHlth.type = 'button'; bHlth.id = 'ak-btn-health';
+      trustedClick(bHlth, () => vault.runHealthAudit());
+      const bRotTog = el('button', 'ak-btn ak-btn-ghost', 'Rotate Key');
+      bRotTog.type = 'button'; bRotTog.id = 'ak-btn-toggle-rotate';
+      trustedClick(bRotTog, () => { showRotateForm = !showRotateForm; showAddForm = false; render(); });
+      container.appendChild(sInp);
+      bar.appendChild(bAddTog); bar.appendChild(bHlth); bar.appendChild(bRotTog);
+      container.appendChild(bar);
+
+      if (vault.healthReport) {
+        const hr = vault.healthReport;
+        container.appendChild(el('div', 'ak-muted', `RAM-only Health: total=${hr.total} | weak=${hr.weak} | reused=${hr.reused} | legacy_totp=${hr.legacyTotp}`));
+      }
+
+      if (showAddForm) {
+        const ac = el('div', 'ak-card');
+        ac.appendChild(el('div', 'ak-card-title', 'Add Credential (Persists Atomically to ' + vault.storageBackend + ')'));
+        const iLbl = document.createElement('input'); iLbl.id = 'ak-add-label'; iLbl.className = 'ak-input'; iLbl.placeholder = 'Label (e.g. Stripe Prod)'; iLbl.value = addDraft.label;
+        iLbl.addEventListener('input', () => { addDraft.label = iLbl.value; });
+        const iUsr = document.createElement('input'); iUsr.id = 'ak-add-user'; iUsr.className = 'ak-input'; iUsr.placeholder = 'Username / email'; iUsr.value = addDraft.username;
+        iUsr.addEventListener('input', () => { addDraft.username = iUsr.value; });
+        const iUrl = document.createElement('input'); iUrl.id = 'ak-add-url'; iUrl.className = 'ak-input'; iUrl.placeholder = demoScheme + 'example.com'; iUrl.value = addDraft.url;
+        iUrl.addEventListener('input', () => { addDraft.url = iUrl.value; });
+        const iSec = document.createElement('input'); iSec.id = 'ak-add-secret'; iSec.type = 'password'; iSec.className = 'ak-input'; iSec.placeholder = 'Password / Secret'; iSec.value = addDraft.secret;
+        iSec.addEventListener('input', () => { addDraft.secret = iSec.value; });
+        const aRow = el('div', 'ak-btn-row');
+        const bGen = el('button', 'ak-btn ak-btn-ghost', 'Generate 24-ch'); bGen.type = 'button'; bGen.id = 'ak-btn-gen-pw';
+        trustedClick(bGen, async () => {
+          const gr = await vault.generatePassword(24);
+          if (gr?.ok && gr.password) { addDraft.secret = gr.password; iSec.value = gr.password; }
+        });
+        const bSave = el('button', 'ak-btn ak-btn-violet', 'Save Entry'); bSave.type = 'button'; bSave.id = 'ak-btn-save-entry';
+        trustedClick(bSave, async () => {
+          const r = await vault.addEntry(addDraft);
+          if (r?.ok) { resetFormSecrets(); render(); }
+        });
+        ac.appendChild(iLbl); ac.appendChild(iUsr); ac.appendChild(iUrl); ac.appendChild(iSec);
+        aRow.appendChild(bGen); aRow.appendChild(bSave); ac.appendChild(aRow);
+        container.appendChild(ac);
+      }
+
+      if (showRotateForm) {
+        const rc = el('div', 'ak-card');
+        rc.appendChild(el('div', 'ak-card-title', 'Rotate Master Passphrase (Argon2id VMK Re-Wrap)'));
+        const iOld = document.createElement('input'); iOld.type = 'password'; iOld.id = 'ak-rot-old'; iOld.className = 'ak-input'; iOld.placeholder = 'Current passphrase';
+        const iNew = document.createElement('input'); iNew.type = 'password'; iNew.id = 'ak-rot-new'; iNew.className = 'ak-input'; iNew.placeholder = 'New passphrase (>= 8 chars)';
+        const bDoRot = el('button', 'ak-btn ak-btn-violet', 'Rotate & Persist'); bDoRot.type = 'button'; bDoRot.id = 'ak-btn-do-rotate';
+        trustedClick(bDoRot, async () => {
+          const o = iOld.value, n = iNew.value; iOld.value = ''; iNew.value = '';
+          const r = await vault.rotatePassphrase(o, n);
+          if (r?.ok) { showRotateForm = false; render(); }
+        });
+        rc.appendChild(iOld); rc.appendChild(iNew); rc.appendChild(bDoRot);
+        container.appendChild(rc);
+      }
+
       const list = el('div', 'ak-list');
-      const filtered = vault.entries.filter((e) =>
-        vault.activeTab === 'ALL' ||
-        (vault.activeTab === 'OS' && e.cat === 1) ||
-        (vault.activeTab === 'APP' && e.cat === 2) ||
-        (vault.activeTab === 'SITE' && e.cat === 3));
-      for (const e of filtered) {
-        const card = el('div', e.id === vault.selectedId ? 'ak-entry ak-entry-sel' : 'ak-entry');
+      const q = searchQuery.trim().toLowerCase();
+      const rows = vault.entries.filter((e) => {
+        if (vault.activeTab !== 'ALL' && e.cat_tag !== vault.activeTab) return false;
+        if (!q) return true;
+        return `${e.label || ''} ${e.username || ''} ${e.target || ''}`.toLowerCase().includes(q);
+      });
+      for (const e of rows) {
+        const c = el('div', 'ak-entry');
         const top = el('div', 'ak-entry-top');
-        top.appendChild(el('span', `ak-cat ak-cat-${e.cat_tag.toLowerCase()}`, e.cat_tag));
-        top.appendChild(el('span', 'ak-entry-lbl', e.label));
-        top.appendChild(el('span', 'ak-kind', e.kind_tag));
-        card.appendChild(top);
-        card.appendChild(el('div', 'ak-muted', `${e.username ? e.username + ' | ' : ''}${e.target}${e.path || ''}`));
+        const safeCat = CAT_CLASSES[e.cat_tag] || 'unk';
+        top.appendChild(el('span', `ak-cat ak-cat-${safeCat}`, e.cat_tag || 'UNK'));
+        top.appendChild(el('span', 'ak-entry-lbl', e.label || ''));
+        c.appendChild(top);
+        c.appendChild(el('div', 'ak-muted', `${e.username || '(system)'} | ${e.target}${e.path || ''}`));
         const rev = vault.revealedMap.get(e.id);
-        card.appendChild(el('div', 'ak-secret', rev ? `${rev.value}${rev.kind === 10 ? ` (${rev.remSec}s)` : ''}` : e.mask));
-        const acts = el('div', 'ak-btn-row');
-        if (e.kind > 4 && e.kind !== 9) {
-          const bRev = el('button', 'ak-btn ak-btn-ghost', e.kind === 10 ? 'TOTP Code' : 'TCB Reveal');
-          bRev.type = 'button'; trustedClick(bRev, () => vault.revealOrTotp(e.id, 19));
-          acts.appendChild(bRev);
+        if (rev) c.appendChild(el('div', 'ak-secret', rev.kind === 'TOTP' ? `TOTP: ${rev.value} (${rev.remSec}s)` : `Secret: ${rev.value} (<=30s)`));
+        const br = el('div', 'ak-btn-row');
+        if (e.cat !== 1 && e.kind !== 9) {
+          const bRev = el('button', 'ak-btn ak-btn-ghost', e.kind === 10 ? 'Show TOTP' : 'Reveal 30s');
+          bRev.type = 'button'; bRev.dataset.akReveal = String(e.id);
+          trustedClick(bRev, () => vault.revealOrTotp(e.id, 19));
+          br.appendChild(bRev);
         }
         if (e.delegable) {
-          const bDel = el('button', 'ak-btn ak-btn-violet', 'Delegate Blind Auth');
+          const bDel = el('button', 'ak-btn ak-btn-violet', 'Delegate Blind');
           bDel.type = 'button'; bDel.dataset.akDelegate = String(e.id);
           trustedClick(bDel, () => vault.openBlindConsent(e.id));
-          acts.appendChild(bDel);
+          br.appendChild(bDel);
+        } else {
+          br.appendChild(el('span', 'ak-muted', 'OS-only (non-delegable)'));
         }
-        card.appendChild(acts);
-        list.appendChild(card);
+        if (e.cat !== 1) {
+          const bRm = el('button', 'ak-btn ak-btn-danger', 'Delete');
+          bRm.type = 'button'; bRm.dataset.akDelete = String(e.id);
+          trustedClick(bRm, () => vault.deleteEntry(e.id));
+          br.appendChild(bRm);
+        }
+        c.appendChild(br); list.appendChild(c);
       }
       container.appendChild(list);
     }
 
-    container.appendChild(el('div', 'ak-status', vault.lastStatus));
+    const aud = el('div', 'ak-audit');
+    aud.appendChild(el('div', 'ak-audit-hdr', 'Audit Trail (0 secrets logged)'));
+    for (const a of vault.audit.slice(0, 6)) aud.appendChild(el('div', 'ak-audit-row', `[${a.ts}] ${a.tag}: ${a.detail}`));
+    container.appendChild(aud);
 
     if (vault.consentModal) {
       const m = vault.consentModal;
-      const elapsed = monoNowMs() - m.openedMonoMs;
-      const armed = m.armed || elapsed >= ARM_DELAY_MS;
-      m.armed = armed;
-      if (!armed) {
-        armTimer = setTimeout(() => { armTimer = null; if (vault.consentModal === m) { m.armed = true; render(); } },
-          Math.max(20, Math.ceil(ARM_DELAY_MS - elapsed + 10)));
-      }
-      const ov = el('div', 'ak-consent-overlay');
+      const ov = el('div', 'ak-consent-overlay'); ov.id = 'ak-consent-modal';
       const box = el('div', 'ak-consent-box');
-      box.appendChild(el('div', 'ak-consent-hdr', 'BLIND AUTH - VAULT NEVER EXPOSES SECRET'));
-      box.appendChild(el('div', 'ak-consent-row', `Agent: ${m.agentName}`));
-      box.appendChild(el('div', 'ak-consent-row', `Entry: ${m.entry.label} (${m.entry.username || 'system'})`));
-      box.appendChild(el('div', 'ak-consent-row', `Target: ${m.entry.target}${m.entry.path || ''}`));
-      box.appendChild(el('div', 'ak-consent-arm', armed ? 'ARMED (>= 400 ms) - Select Blind Scope' : 'ARMING 400 ms ANTI-CLICKJACKING...'));
-      const brow = el('div', 'ak-btn-row');
-      const bOnce = el('button', armed ? 'ak-btn ak-btn-teal' : 'ak-btn ak-btn-unarmed', 'Allow Once');
-      bOnce.type = 'button'; bOnce.id = 'ak-consent-once'; bOnce.disabled = !armed;
+      box.appendChild(el('div', 'ak-consent-hdr', 'TCB Blind Auth Consent (dom=14)'));
+      box.appendChild(el('div', 'ak-consent-row', `Agent: ${m.agentName} | Target: ${m.entry.target}${m.entry.path || ''}`));
+      box.appendChild(el('div', 'ak-consent-row', `Credential: ${m.entry.label} | Mode: BLIND ONLY (0 secret bytes to agent)`));
+      const remMs = Math.max(0, ARM_DELAY_MS - (monoNowMs() - m.openedMonoMs));
+      const bOnce = el('button', 'ak-btn ak-btn-teal', remMs > 0 ? `Arming (${Math.ceil(remMs)}ms)...` : 'Allow Once');
+      bOnce.type = 'button'; bOnce.id = 'ak-consent-allow-once'; bOnce.disabled = remMs > 0;
       trustedClick(bOnce, () => vault.decideBlindConsent(1, 1));
-      brow.appendChild(bOnce);
-      if (!m.passkeyOnlyOnce) {
-        const b15 = el('button', armed ? 'ak-btn ak-btn-violet' : 'ak-btn ak-btn-unarmed', 'Allow 15m (3x)');
-        b15.type = 'button'; b15.id = 'ak-consent-15m'; b15.disabled = !armed;
-        trustedClick(b15, () => vault.decideBlindConsent(1, 2));
-        brow.appendChild(b15);
-      }
-      const bDeny = el('button', 'ak-btn ak-btn-ghost', 'Deny');
+      const bDeny = el('button', 'ak-btn ak-btn-danger', 'Deny');
       bDeny.type = 'button'; bDeny.id = 'ak-consent-deny';
       trustedClick(bDeny, () => vault.decideBlindConsent(2, 1));
-      brow.appendChild(bDeny);
-      box.appendChild(brow);
-      ov.appendChild(box);
-      container.appendChild(ov);
+      const cRow = el('div', 'ak-btn-row'); cRow.appendChild(bOnce);
+      if (!m.passkeyOnlyOnce) {
+        const b15 = el('button', 'ak-btn ak-btn-violet', 'Allow 15m (3x)');
+        b15.type = 'button'; b15.id = 'ak-consent-allow-15m'; b15.disabled = remMs > 0;
+        trustedClick(b15, () => vault.decideBlindConsent(1, 2));
+        cRow.appendChild(b15);
+      }
+      cRow.appendChild(bDeny); box.appendChild(cRow); ov.appendChild(box); container.appendChild(ov);
+      if (remMs > 0) armTimer = setTimeout(() => { armTimer = null; render(); }, remMs + 15);
     }
   };
+
   vault.onChange = render;
   render();
+  return () => {
+    if (armTimer) { clearTimeout(armTimer); armTimer = null; }
+    if (vault.onChange === render) vault.onChange = null;
+  };
 }
