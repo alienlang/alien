@@ -95120,7 +95120,7 @@
 (def- xa-air-rt-w1d-bytes-part-04 ()
   '(
     ;; bytes-find-byte fast path (string, fixnum start >= 0 and byte, not sandboxed): combined tag check,
-    ;; unsigned bounds fold, inline 16B + 32B SSE2 scan up to 272B plus masked overlapping 16B tail on x86-64.
+    ;; unsigned bounds fold, inline 16B + 32B SSE2 scan up to 144B plus masked overlapping 16B tail on x86-64.
     (routine "rt_b_bytes_find_byte" ((s val) (start val) (byte_v val)) -> (val)
       (attrs noguard)
       (let ((ws i64 (val->i64 s))
@@ -97632,28 +97632,15 @@
 ;; word-at-a-time byte scanning, whitespace/atom skipping, and binary file output.
 (def xa-air-rt-w1d-bytes-routines ()
   (xa-air-rt-w1d-concat
-    (list
-      (xa-air-rt-w1d-bytes-part-01)
-      (xa-air-rt-w1d-bytes-part-02)
-      (xa-air-rt-w1d-bytes-word)
-      (xa-air-rt-w1d-bytes-word2)
-      (xa-air-rt-w1d-bytes-xxh32)
-      (xa-air-rt-w1d-bytes-xxh64)
-      (xa-air-rt-w1d-bytes-pushf)
-      (xa-air-rt-w1d-bytes-part-03)
-      (xa-air-rt-w1d-bytes-part-04)
-      (xa-air-rt-w1d-bytes-part-05)
-      (xa-air-rt-w1d-bytes-part-06)
-      (xa-air-rt-w1d-bytes-part-07b)
-      (xa-air-rt-w1d-bytes-part-08a)
-      (xa-air-rt-w1d-bytes-part-08b)
-      (xa-air-rt-w1d-bytes-part-09) (xa-air-rt-w1d-bytes-part-10)
-      (xa-air-rt-w1d-bytes-part-11) (xa-air-rt-w1d-bytes-part-12)
-      (xa-air-rt-w1d-bytes-part-13) (xa-air-rt-w1d-bytes-backref)
-      (xa-air-rt-w1d-bytes-crc-pvec) (xa-air-rt-w1d-pvec-fma)
-      (xa-air-rt-w1d-pvec-sel2) (xa-air-rt-w1d-pvec-mask)
-      (xa-air-rt-w1d-pvec-mask-f64) (xa-air-rt-w1d-pvec-mask-dot)
-      (xa-air-rt-w1d-f32-gather))))
+    (list (xa-air-rt-w1d-bytes-part-01) (xa-air-rt-w1d-bytes-part-02) (xa-air-rt-w1d-bytes-word)
+          (xa-air-rt-w1d-bytes-word2) (xa-air-rt-w1d-bytes-xxh32) (xa-air-rt-w1d-bytes-xxh64)
+          (xa-air-rt-w1d-bytes-pushf) (xa-air-rt-w1d-bytes-part-03) (xa-air-rt-w1d-bytes-part-04)
+          (xa-air-rt-w1d-bytes-part-05) (xa-air-rt-w1d-bytes-part-06) (xa-air-rt-w1d-bytes-part-07b)
+          (xa-air-rt-w1d-bytes-part-08a) (xa-air-rt-w1d-bytes-part-08b) (xa-air-rt-w1d-bytes-part-09)
+          (xa-air-rt-w1d-bytes-part-10) (xa-air-rt-w1d-bytes-part-11) (xa-air-rt-w1d-bytes-part-12)
+          (xa-air-rt-w1d-bytes-part-13) (xa-air-rt-w1d-bytes-backref) (xa-air-rt-w1d-bytes-crc-pvec)
+          (xa-air-rt-w1d-pvec-fma) (xa-air-rt-w1d-pvec-sel2) (xa-air-rt-w1d-pvec-mask)
+          (xa-air-rt-w1d-pvec-mask-f64) (xa-air-rt-w1d-pvec-mask-dot) (xa-air-rt-w1d-f32-gather))))
 
 ;;; ============================================================================
 ;;; xa_air_rt_w1_data_poly.aln - M4b Wave 1 Data, Group G
