@@ -1,16 +1,16 @@
 ;;; tests/ml/m40_cuda_moe_gate_dispatch_test.aln -- Certification test for ml.cuda_moe_gate_dispatch (m40).
 ;;;
 ;;; CPU Gates:
-;;;   Gate 1a: Purity & PTX hygiene (--caps none, 0 !dyn, 0 bra.uni, 1 .entry/mod across 20 PTX).
-;;;   Gate 1b: Fail-closed config/bounds/distinct-out-regs invariants.
-;;;   Gate 1c: ptxas -v (40 compiles across sm_80/86/90/100, 0-warn/0-stack/0-spill).
+;;;   Gate 1a: Purity & PTX hygiene (--caps none, 0 !dyn, 0 bra.uni, 1 .entry/mod across 24 PTX,
+;;;            CTA/grid/range/OOB/NaN-safe Top-K/64-bit stride pins).
+;;;   Gate 1b: Fail-closed config/bounds/f32-underflow/distinct-out-regs invariants.
+;;;   Gate 1c: ptxas -v (48 compiles across sm_80/86/90/100, 0-warn/0-stack/0-spill).
 ;;; Live GPU Gates (ALIEN_ML_CUDA_LIVE=1):
 ;;;   Gate 2a: FP64 oracle parity for dispatch (x_perm, w_perm, topk_idx, topk_w, counts, offsets,
 ;;;            slot_map, aux_loss) & combine (y_out) across bf16/f16/f32, renorm t/nil, E=8..64,
 ;;;            K=1..4, aligned & unaligned D, cgraph=0 & 1, 0 handle leaks.
 ;;;   Gate 2b: A/B/A CUDA Graph replay (cgraph=1, captures=1, replays=2, B!=A1 & raw-byte A2==A1
 ;;;            on all 8 dispatch outputs, 0 leaks).
-;;;   Gate 2c: Positive-control live device trap guards (bad E, bad K, bad slot_map OOB).
 
 (import ml.cuda_moe_gate_dispatch :as mgd)
 (import ml.runtime :as rt)
@@ -37,10 +37,58 @@
 
 (def- chk-ptx-list! ((ks (list mgd/MgdKernel))) -> bool
   (if (null ks) t
-    (let* ((k (car ks)) (p (mgd/mgdkernel-ptx k)))
-      (assert-true (cat "0 bra.uni " (mgd/mgdkernel-name k)) (fx= (count-sub p "bra.uni") 0))
-      (assert-true (cat "1 .entry " (mgd/mgdkernel-name k)) (fx= (count-sub p ".visible .entry ") 1))
+    (let* ((k (car ks)) (nm (mgd/mgdkernel-name k)) (p (mgd/mgdkernel-ptx k)))
+      (assert-true (cat "0 bra.uni " nm) (fx= (count-sub p "bra.uni") 0))
+      (assert-true (cat "1 .entry " nm) (fx= (count-sub p ".visible .entry ") 1))
+      (assert-true (cat "ntid.y==1 " nm)
+                   (fx>= (string-find p "mov.u32 %r0, %ntid.y; setp.ne.u32 %p0, %r0, 1; @%p0 trap;" 0) 0))
+      (assert-true (cat "ntid.z==1 " nm)
+                   (fx>= (string-find p "mov.u32 %r0, %ntid.z; setp.ne.u32 %p0, %r0, 1; @%p0 trap;" 0) 0))
+      (assert-true (cat "nctaid.y==1 " nm)
+                   (fx>= (string-find p "mov.u32 %r0, %nctaid.y; setp.ne.u32 %p0, %r0, 1; @%p0 trap;" 0) 0))
+      (assert-true (cat "nctaid.z==1 " nm)
+                   (fx>= (string-find p "mov.u32 %r0, %nctaid.z; setp.ne.u32 %p0, %r0, 1; @%p0 trap;" 0) 0))
+      (assert-true (cat "NK<=2^31-1 " nm) (fx>= (string-find p ", 2147483647; @%p0 trap;" 0) 0))
+      (if (fx>= (string-find nm "mgd_gate_topk_" 0) 0)
+        (progn
+          (assert-true (cat "max.NaN.f32 " nm)
+                       (and (fx>= (string-find p "max.NaN.f32" 0) 0) (fx< (string-find p "max.f32" 0) 0)))
+          (assert-true (cat "-Inf max init " nm) (fx>= (string-find p "mov.f32 %f0, 0fff800000;" 0) 0))
+          (assert-true (cat "NaN-safe distinct topk " nm)
+                       (fx>= (string-find p "setp.gt.f32 %p2, %f1, %f5; or.pred %p2, %p2, %p3;" 0) 0))
+          (assert-true (cat "64-bit grid stride " nm) (fx< (string-find p "shl.b32 %r8, %r8, 8;" 0) 0)))
+        t)
+      (if (fx>= (string-find nm "mgd_aux_" 0) 0)
+        (progn
+          (assert-true (cat "aux E>=2 " nm) (fx>= (string-find p "setp.lt.u32 %p0, %r2, 2; @%p0 trap;" 0) 0))
+          (assert-true (cat "aux K>=1 " nm) (fx>= (string-find p "setp.eq.u32 %p0, %r3, 0; @%p0 trap;" 0) 0))
+          (assert-true (cat "aux K<=E " nm) (fx>= (string-find p "setp.gt.u32 %p0, %r3, %r2; @%p0 trap;" 0) 0)))
+        t)
+      (if (or (equal nm "mgd_aux_s1") (equal nm "mgd_aux_s3"))
+        (assert-true (cat "OOB topk_idx trap " nm)
+                     (fx>= (string-find p "setp.ge.u32 %p1, %r11, %r2; @%p1 trap;" 0) 0))
+        t)
+      (if (equal nm "mgd_aux_s2")
+        (assert-true "s2 sAlpha finite>=0"
+                     (and (fx>= (string-find p "setp.ltu.f32 %p0, %f0, 0f00000000; @%p0 trap;" 0) 0)
+                          (fx>= (string-find p "setp.geu.f32 %p0, %f0, 0f7f800000; @%p0 trap;" 0) 0)))
+        t)
+      (if (or (fx>= (string-find nm "mgd_permute_" 0) 0) (fx>= (string-find nm "mgd_unpermute_" 0) 0))
+        (assert-true (cat "no unchecked mul.lo NK " nm) (fx< (string-find p "mul.lo.u32 %r4, %r1, %r3;" 0) 0))
+        t)
       (chk-ptx-list! (cdr ks)))))
+
+(def- has-sub-line-p ((ls (list str)) (needle str)) -> bool
+  (cond
+    ((null ls) nil)
+    ((fx>= (string-find (car ls) needle 0) 0) t)
+    (t (has-sub-line-p (cdr ls) needle))))
+
+(def- all-distinct-lp ((xs (list i64))) -> bool
+  (cond
+    ((null xs) t)
+    ((member (car xs) (cdr xs)) nil)
+    (t (all-distinct-lp (cdr xs)))))
 
 (def- run-gate-1a! () -> bool (!io !fs)
   (let* ((src (read-file "lib/ml/cuda_moe_gate_dispatch.aln"))
@@ -61,7 +109,24 @@
     (assert-true "e=65" (not (mgd/mgd-cfg-ok-p (mgd/make-moegatedispatchcfg 'bf16 8 16 65 2 t 0.01))))
     (assert-true "k>e" (not (mgd/mgd-cfg-ok-p (mgd/make-moegatedispatchcfg 'bf16 8 16 4 5 t 0.01))))
     (assert-true "alpha<0" (not (mgd/mgd-cfg-ok-p (mgd/make-moegatedispatchcfg 'bf16 8 16 8 2 t -0.1))))
-    (print "[PASS] Gate 1b: fail-closed config/bounds invariants\n")
+    (let* ((kids (put (put (put (put (put (put (map) (mgd/mgd-gate-name 'bf16) 1)
+                                          (mgd/mgd-aux-s1-name) 2)
+                                     (mgd/mgd-aux-s2-name) 3)
+                                (mgd/mgd-aux-s3-name) 4)
+                           (mgd/mgd-perm-name 'bf16) 5)
+                      (mgd/mgd-unperm-name 'bf16) 6))
+           (drefs (put (put (map) "x" "p:0") "gate_logits" "p:1"))
+           (crefs (put (put (put (map) "y_perm" "p:0") "slot_map" "p:1") "topk_w" "p:2"))
+           (tiny-c (mgd/make-moegatedispatchcfg 'bf16 16 32 8 2 t 1.0e-100))
+           (dpl (mgd/mgd-dispatch-plan-build tiny-c drefs kids))
+           (cpl (mgd/mgd-combine-plan-build okc crefs kids)))
+      (assert-true "8 distinct dispatch out regs"
+                   (and (fx= (len (mgd/mgdplan-out-regs dpl)) 8)
+                        (all-distinct-lp (mgd/mgdplan-out-regs dpl))))
+      (assert-true "1 combine out reg" (fx= (len (mgd/mgdplan-out-regs cpl)) 1))
+      (assert-true "sub-f32 alpha flushes to s:f32:0.0"
+                   (has-sub-line-p (mgd/mgdplan-lines dpl) "s:f32:0.0")))
+    (print "[PASS] Gate 1b: fail-closed config/bounds/f32-underflow/distinct-out-regs invariants\n")
     t))
 
 (def- find-ptxas () -> str (!io !fs-ro !exec)
