@@ -325,7 +325,7 @@
           ((or (fx= ch 34) (fx= ch 39))
            (spec-l4-arm s (fx+ (css-string-end s (fx+ i 1) end ch) 1) end a b c in-where dep))
           ((fx= ch 91)
-           (let ((rb (find-b s (fx+ i 1) end 93)))
+           (let ((rb (find-close-br s (fx+ i 1) end)))
              (spec-l4-arm s (if (fx< rb 0) end (fx+ rb 1)) end a (if in-where b (fx+ b 1)) c in-where dep)))
           ((fx= ch 35)
            (spec-l4-arm s (sel-name-end s (fx+ i 1) end) end (if in-where a (fx+ a 1)) b c in-where dep))
@@ -355,17 +355,26 @@
            (spec-l4-arm s (sel-name-end s i end) end a b (if in-where c (fx+ c 1)) in-where dep))
           (t (spec-l4-arm s (fx+ i 1) end a b c in-where dep))))))
 
+  (def- find-close-br ((s str) (i i64) (end i64)) -> i64
+    (if (fx>= i end) -1
+      (let ((b (byte s i)))
+        (cond ((or (fx= b 34) (fx= b 39)) (find-close-br s (skip-css-string s (fx+ i 1) end b) end))
+              ((fx= b 93) i)
+              (t (find-close-br s (fx+ i 1) end))))))
+
   (def- find-close-p ((s str) (i i64) (end i64) (d i64)) -> i64
     (if (fx>= i end) -1
       (let ((b (byte s i)))
-        (cond ((fx= b 40) (find-close-p s (fx+ i 1) end (fx+ d 1)))
+        (cond ((or (fx= b 34) (fx= b 39)) (find-close-p s (skip-css-string s (fx+ i 1) end b) end d))
+              ((fx= b 40) (find-close-p s (fx+ i 1) end (fx+ d 1)))
               ((fx= b 41) (if (fx= d 1) i (find-close-p s (fx+ i 1) end (fx- d 1))))
               (t (find-close-p s (fx+ i 1) end d))))))
 
   (def- find-top-cm ((s str) (i i64) (end i64) (d i64)) -> i64
     (if (fx>= i end) -1
       (let ((b (byte s i)))
-        (cond ((or (fx= b 40) (fx= b 91)) (find-top-cm s (fx+ i 1) end (fx+ d 1)))
+        (cond ((or (fx= b 34) (fx= b 39)) (find-top-cm s (skip-css-string s (fx+ i 1) end b) end d))
+              ((or (fx= b 40) (fx= b 91)) (find-top-cm s (fx+ i 1) end (fx+ d 1)))
               ((or (fx= b 41) (fx= b 93)) (find-top-cm s (fx+ i 1) end (if (fx> d 0) (fx- d 1) 0)))
               ((and (fx= b 44) (fx= d 0)) i)
               (t (find-top-cm s (fx+ i 1) end d))))))

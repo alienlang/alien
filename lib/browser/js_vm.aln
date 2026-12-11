@@ -1017,7 +1017,7 @@
                 ((not (car chk)) (StepFatal (cat "SecurityError: fetch blocked: " (cdr chk)) r1))
                 ((not (or (equal (bytes-ascii-downcase meth-s) "get") (equal (bytes-ascii-downcase meth-s) "head") (equal (bytes-ascii-downcase meth-s) "post")))
                  (StepFatal "TypeError: disallowed fetch method" r1))
-                ((and (equal mode-s "same-origin") (or (web? r1) has-csp?)
+                ((and (equal mode-s "same-origin") (or (web? r1) has-csp? (has (jsrealm-vars r1) " orig"))
                       (or (equal (js-realm-origin r1) "null")
                           (not (match (u/sec-url-parse (cdr chk) (u/url-default-policy))
                                  ((res/Ok du) (and (not (u/origin-opaque (u/safeurl-origin du))) (equal (u/origin-to-str (u/safeurl-origin du)) (js-realm-origin r1))))

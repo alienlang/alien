@@ -467,6 +467,8 @@
                    (scan-cookie-attrs s nxt n path dom t ho ss ma has-path has-dom))
                   ((and (fx= alen 8) (fx= c0 104) (has-sub-ci-at? s a "httponly" 1 8))
                    (scan-cookie-attrs s nxt n path dom sec t ss ma has-path has-dom))
+                  ((and (fx= alen 6) (fx= c0 100) (has-sub-ci-at? s a "domain" 1 6))
+                   (scan-cookie-attrs s nxt n path dom sec ho ss ma has-path t))
                   (t (scan-cookie-attrs s nxt n path dom sec ho ss ma has-path has-dom))))
               (let* ((ne (trim-r s eqp))
                      (nlen (fx- ne a))
@@ -480,7 +482,8 @@
                    (scan-cookie-attrs s nxt n path dom sec ho
                      (if (fx>= vs b) "" (bytes-ascii-downcase (sub s vs b))) ma has-path has-dom))
                   ((and (fx= nlen 7) (fx= c0 109) (has-sub-ci-at? s a "max-age" 1 7))
-                   (scan-cookie-attrs s nxt n path dom sec ho ss (parse-cookie-max-age-slice s vs b) has-path has-dom))
+                   (let ((pma (parse-cookie-max-age-slice s vs b)))
+                     (scan-cookie-attrs s nxt n path dom sec ho ss (if (fx>= pma 0) pma ma) has-path has-dom)))
                   (t (scan-cookie-attrs s nxt n path dom sec ho ss ma has-path has-dom))))))))))
 
   ;; Evict expired entries (`expires-ms > 0 && now-ms >= expires-ms`) before enforcing cookie quotas.
