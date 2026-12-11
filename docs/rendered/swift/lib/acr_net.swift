@@ -1225,9 +1225,7 @@ enum AcrNet {
                 let nscount = dnsReadU16(pkt, 8)
                 let arcount = dnsReadU16(pkt, 10)
                 let aoff = ({
-                    if qdcount == 0 {
-                        return 12
-                    } else if qdcount == 1 {
+                    if qdcount == 1 {
                         let qend = dnsMatchQname(pkt, 12, plen, expectedQname, 0, Int64(expectedQname.count))
                         if (qend < 0 || (qend + 4) > plen) {
                             return -1

@@ -3005,6 +3005,14 @@ fun xrtMtMlJobs(cfg: Any?): Any? {
             180L
         ),
         xrtCmdJob(
+            "rt-scan-strbuf-gc-fastpath",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/rt_scan_strbuf_gc_fastpath_test.aln", null),
+            env,
+            wd,
+            180L
+        ),
+        xrtCmdJob(
             "r2-ext-bytes",
             "",
             xrtAlnScript(repo, "tests/multi_target/r2_ext_bytes_test.aln", null),

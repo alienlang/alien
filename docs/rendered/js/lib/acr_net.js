@@ -1491,20 +1491,24 @@ function acr_net__dnsParseResponse(pkt, expectedTxid, expectedQname, wantQtype) 
       const ancount = acr_net__dnsReadU16(pkt, 6n);
       const nscount = acr_net__dnsReadU16(pkt, 8n);
       const arcount = acr_net__dnsReadU16(pkt, 10n);
-      const aoff = ((qdcount === 0n) ? 12n : ((qdcount === 1n) ? (() => {
-        const qend = acr_net__dnsMatchQname(pkt, 12n, plen, expectedQname, 0n, al_len(expectedQname));
-        if (((qend < 0n) || (al_wrap((qend + 4n)) > plen))) {
-          return -1n;
-        } else {
-          const qtype = acr_net__dnsReadU16(pkt, qend);
-          const qclass = acr_net__dnsReadU16(pkt, al_wrap((qend + 2n)));
-          if (((qclass === 1n) && ((wantQtype === 0n) || (qtype === wantQtype)))) {
-            return al_wrap((qend + 4n));
-          } else {
-            return -1n;
-          }
-        }
-      })() : -1n));
+      const aoff = (
+        (qdcount === 1n)
+          ? (() => {
+            const qend = acr_net__dnsMatchQname(pkt, 12n, plen, expectedQname, 0n, al_len(expectedQname));
+            if (((qend < 0n) || (al_wrap((qend + 4n)) > plen))) {
+              return -1n;
+            } else {
+              const qtype = acr_net__dnsReadU16(pkt, qend);
+              const qclass = acr_net__dnsReadU16(pkt, al_wrap((qend + 2n)));
+              if (((qclass === 1n) && ((wantQtype === 0n) || (qtype === wantQtype)))) {
+                return al_wrap((qend + 4n));
+              } else {
+                return -1n;
+              }
+            }
+          })()
+          : -1n
+      );
       const totalRrs = al_wrap((ancount + al_wrap((nscount + arcount))));
       if (((aoff < 0n) || (al_wrap((totalRrs * 11n)) > al_wrap((plen - aoff))))) {
         return cons(sym("ok"), null);

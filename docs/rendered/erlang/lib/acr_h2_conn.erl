@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 92 fns, 16 structs | 28 effectful]
+% [Alien pure view (erlang) | 96 fns, 16 structs | 31 effectful]
 -module(acr_h2_conn).
--export([reader_refill/0, parse_header_block/2, map_to_header_pairs/3, drop_pending_stream/3, adjust_stream_wins/3, stream_wins_overflow_p/2, writer_ack/1, writer_ack_close/2, outbuf_new/0, outbuf_push/2, outbuf_defer/2, outbuf_drop_bytes/1, outbuf_wire/1, outbuf_fits_p/3, outbuf_full_p/2, outbuf_data_limit/3, outbuf_idle_p/1, reader_await_credit/1, header_block_too_big/1, active_set/3, active_clear/3, srv_idle_p/2, srv_wake_reader/1, srv_goaway/3, srv_drop_stream/2, srv_send_ctl/2, srv_grant_credit/1, srv_reset_stream/3, srv_apply_writer_ev/3, srv_apply_writer_evs/2, srv_await_slot/2, srv_clear_cont/1, srv_note_open/1, srv_on_rst/2, srv_on_settings/2, stop_all_srv_conns/1, h2_srv_mgr_drain/0, h2_accept_loop/2, srv_pool_cap/1, srv_small_job_p/2, srv_worker_take/1, srv_worker_assign/3, srv_worker_cancel/2, srv_worker_done/4, srv_worker_down/2, srv_worker_idle_exit/2, srv_worker_verdict/3, srv_stop_workers/1, resp_hpack_encode/4, srv_send_resp/5]).
+-export([reader_refill/0, parse_header_block/2, map_to_header_pairs/3, drop_pending_stream/3, adjust_stream_wins/3, stream_wins_overflow_p/2, writer_ack/1, writer_ack_close/2, outbuf_new/0, outbuf_push/2, outbuf_defer/2, outbuf_drop_bytes/1, outbuf_wire/1, outbuf_fits_p/3, outbuf_full_p/2, outbuf_data_limit/3, outbuf_idle_p/1, reader_await_credit/1, header_block_too_big/1, active_set/3, active_clear/3, srv_idle_p/2, srv_wake_reader/1, srv_goaway/3, srv_drop_stream/2, srv_send_ctl/2, srv_grant_credit/1, srv_reset_stream/3, srv_reset_stream_checked/3, srv_check_writer_flood/1, srv_apply_writer_ev/3, srv_apply_writer_evs/2, srv_await_slot/2, srv_clear_cont/1, srv_note_open/1, srv_on_rst/2, srv_on_settings/2, stop_all_srv_conns/1, h2_srv_mgr_drain/0, h2_accept_loop/2, srv_pool_cap/1, srv_small_job_p/2, srv_worker_take/1, srv_worker_assign/3, srv_worker_cancel/2, srv_worker_done/4, srv_worker_down/2, srv_worker_idle_exit/2, srv_worker_verdict/3, srv_stop_workers/1, resp_hpack_encode/4, srv_send_resp/5]).
 
 %% Cached HPACK response header block when a response's headers are already indexed without mutating HpackCtx.
 -record(h2resphpcache, {st, hdrs, hp, blk}).
@@ -1049,13 +1049,52 @@ srv_reset_stream(Ss, Sid, ErrCode) ->
     (h2srvstate_writer(Ss) ! {h2wcancelandreset, Sid, ErrCode}),
     h2srvstate_with_active(srv_drop_stream(Ss, Sid), active_clear(h2srvstate_active(Ss), Sid, 1)).
 
-%% Apply a writer lifecycle event: the stream is no longer open (kind 1 also drops receive state).
+%% True when cumulative client/server stream resets exceed the rapid-reset budget (streams-opened/2 + 1000).
+% local
+% -spec srv_rst_flooded_p(h2srvstate()) -> boolean().
+srv_rst_flooded_p(Ss) ->
+    (h2srvstate_rst_recv(Ss) > al_wrap(((h2srvstate_streams_opened(Ss) bsr 1) + 1000))).
+
+%% Account for one client-triggered or server-emitted error RST_STREAM (CVE-2023-44487 / CVE-2025-8671);
+%% terminates with GOAWAY(ENHANCE_YOUR_CALM) once the rapid-reset budget is exceeded.
+% local
+% !caps: (!io !actors)
+% -spec srv_count_rst(h2srvstate()) -> h2srvstate() | nil.
+srv_count_rst(Ss) ->
+    Ss1 = h2srvstate_with_rst_recv(Ss, al_wrap((h2srvstate_rst_recv(Ss) + 1))),
+    case al_truthy(srv_rst_flooded_p(Ss1)) of
+        true -> srv_goaway_calm(Ss, "rapid reset flood");
+        false -> Ss1
+    end.
+
+%% Reset stream sid with err-code and enforce the rapid-reset / MadeYouReset flood cap.
+% !caps: (!io !actors)
+% -spec srv_reset_stream_checked(h2srvstate(), integer(), integer()) -> h2srvstate() | nil.
+srv_reset_stream_checked(Ss, Sid, ErrCode) ->
+    _XarT18Tmp494 = srv_count_rst(Ss),
+    case (_XarT18Tmp494 =:= nil orelse _XarT18Tmp494 =:= false) of
+        true -> nil;
+        false ->
+            Ss1 = _XarT18Tmp494,
+            srv_reset_stream(Ss1, Sid, ErrCode)
+    end.
+
+%% Check whether writer-triggered stream resets (e.g. WINDOW_UPDATE overflow) pushed past the flood cap.
+% !caps: (!io !actors)
+% -spec srv_check_writer_flood(h2srvstate()) -> h2srvstate() | nil.
+srv_check_writer_flood(Ss) ->
+    case al_truthy(srv_rst_flooded_p(Ss)) of
+        true -> srv_goaway_calm(Ss, "rapid reset flood");
+        false -> Ss
+    end.
+
+%% Apply a writer lifecycle event: the stream is no longer open (kind 1 also drops receive state and counts reset).
 % !caps: !actors
 % -spec srv_apply_writer_ev(h2srvstate(), integer(), integer()) -> h2srvstate().
 srv_apply_writer_ev(Ss, Sid, Kind) ->
     Ss1 = h2srvstate_with_active(Ss, active_clear(h2srvstate_active(Ss), Sid, 1)),
     case (Kind =:= 1) of
-        true -> srv_drop_stream(Ss1, Sid);
+        true -> h2srvstate_with_rst_recv(srv_drop_stream(Ss1, Sid), al_wrap((h2srvstate_rst_recv(Ss1) + 1)));
         false -> Ss1
     end.
 
@@ -1114,17 +1153,14 @@ srv_note_open(Ss) ->
 % !caps: (!io !actors)
 % -spec srv_on_rst(h2srvstate(), integer()) -> h2srvstate() | nil.
 srv_on_rst(Ss, Sid) ->
-    Rst1 = al_wrap((h2srvstate_rst_recv(Ss) + 1)),
-    Lim = al_wrap(((h2srvstate_streams_opened(Ss) bsr 1) + 1000)),
-    case (Rst1 > Lim) of
-        true -> srv_goaway_calm(Ss, "rapid reset flood");
+    _XarT18Tmp494 = srv_count_rst(Ss),
+    case (_XarT18Tmp494 =:= nil orelse _XarT18Tmp494 =:= false) of
+        true -> nil;
         false ->
-            (h2srvstate_writer(Ss) ! {h2wcancelstream, Sid}),
+            Ss1 = _XarT18Tmp494,
+            (h2srvstate_writer(Ss1) ! {h2wcancelstream, Sid}),
             srv_worker_cancel(
-                h2srvstate_with_rst_recv(
-                    h2srvstate_with_active(srv_drop_stream(Ss, Sid), active_clear(h2srvstate_active(Ss), Sid, 1)),
-                    Rst1
-                ),
+                h2srvstate_with_active(srv_drop_stream(Ss1, Sid), active_clear(h2srvstate_active(Ss1), Sid, 1)),
                 Sid
             )
     end.
@@ -1462,11 +1498,11 @@ resp_strip_early_hints(Headers) ->
 % -spec srv_send_resp(pid(), integer(), integer(), #{string() => string()}, string()) -> boolean().
 srv_send_resp(Writer, Sid, Status, Headers, Body) ->
     begin
-        _XarT18Tmp492 = resp_early_hints_info(Status, Headers),
-        case (_XarT18Tmp492 =:= nil orelse _XarT18Tmp492 =:= false) of
+        _XarT18Tmp494 = resp_early_hints_info(Status, Headers),
+        case (_XarT18Tmp494 =:= nil orelse _XarT18Tmp494 =:= false) of
             true -> nil;
             false ->
-                Info = _XarT18Tmp492,
+                Info = _XarT18Tmp494,
                 (Writer ! {h2wsendinfo, Sid, Info})
         end
     end,
