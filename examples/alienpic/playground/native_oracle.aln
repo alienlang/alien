@@ -1,0 +1,86 @@
+;;; examples/alienpic/playground/native_oracle.aln -- Native AlienDW Differential Oracle
+;;; Runs canonical AlienDW Wave 9 AlienQL queries natively via wh_schema + wh_guard + dw.aql_exec_vec
+;;; so tests/web/alienpic_playground_e2e_test.mjs can assert bit-exact Native == Wasm32 parity.
+
+(import result :as res)
+(import json :as json)
+(import dw.schema :as dws)
+(import dw.column :as dwc)
+(import dw.aql :as aql)
+(import dw.aql_exec_vec :as av)
+(import wh_schema :as whs)
+(import wh_guard :as whg)
+
+;; Format one DwVal cell as canonical JSON matching warehouse_wasm.aln.
+(def- dwval-json ((v dws/DwVal)) -> str
+  (match v
+    (dws/DwValNull "null")
+    ((dws/DwValI64 n) (str n))
+    ((dws/DwValI32 n) (str n))
+    ((dws/DwValF64 x) (str x))
+    ((dws/DwValF32 x) (str x))
+    ((dws/DwValBool b) (if b "true" "false"))
+    ((dws/DwValDec64 n _) (str n))
+    ((dws/DwValStr s) (json/quote-str s))
+    ((dws/DwValBytes b) (json/quote-str (cat "<" (str (len b)) "B>")))))
+
+;; Serialize one row pvec as a JSON array.
+(def- row-json ((r (pvec dws/DwVal)) (i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n)
+    (cat acc "]")
+    (row-json r (fx+ i 1) n (cat acc (if (fx= i 0) "" ",") (dwval-json (pvec-ref r i))))))
+
+;; Serialize a list of rows as a JSON array of arrays.
+(def- rows-json ((rs (list (pvec dws/DwVal))) (first bool) (acc str)) -> str
+  (if (null rs)
+    (cat acc "]")
+    (let ((r (car rs)))
+      (rows-json (cdr rs) nil (cat acc (if first "" ",") (row-json r 0 (pvec-len r) "["))))))
+
+;; Load one verified ALNDW1 starter pack into a single-stripe DwTable.
+(def- load-pack ((path str) (sc dws/DwSchema) (want str)) -> dwc/DwTable (!fs-ro !try)
+  (match (whs/decode-known-stripe-checked (read-file path))
+    ((res/Err e) (error e))
+    ((res/Ok pr)
+     (if (equal (car pr) want)
+       (dwc/dw-table-from-stripes sc (pvec-push (pvec-empty) (cdr pr)))
+       (error (cat "schema mismatch: expected " want ", got " (car pr)))))))
+
+;; Execute one AlienQL query through wh_guard + dw.aql_exec_vec and return JSON rows array.
+(def- exec-one ((tables (map str dwc/DwTable)) (cfg dws/DwExecConfig) (q str)) -> str (!try)
+  (match (aql/dw-aql-parse-sexp q)
+    ((res/Err e) (error (dws/dw-err-msg e)))
+    ((res/Ok sx)
+     (match (whg/guard-aql-sexp sx)
+       ((res/Err msg) (error msg))
+       ((res/Ok _)
+        (match (aql/dw-aql-bind-sexp tables sx)
+          ((res/Err e) (error (dws/dw-err-msg e)))
+          ((res/Ok bd)
+           (let ((plan (aql/dwaqlbound-plan bd)))
+             (match (whg/guard-dw-plan tables plan)
+               ((res/Err msg) (error msg))
+               ((res/Ok _)
+                (match (av/dw-vec-eval-plan cfg tables plan)
+                  ((res/Err e) (error (dws/dw-err-msg e)))
+                  ((res/Ok rs) (rows-json rs t "[")))))))))))))
+
+;; CLI entry: native_oracle.aln <users.alndw> <account.alndw> <engagement.alndw> <q1> [q2 ...]
+(def- run-list ((tables (map str dwc/DwTable)) (cfg dws/DwExecConfig) (qs (list str))) -> i64 (!io !try)
+  (if (null qs)
+    0
+    (progn
+      (print (exec-one tables cfg (car qs)))
+      (run-list tables cfg (cdr qs)))))
+
+;; Entrypoint for alien-run differential oracle execution.
+(def xa-cli-main () -> i64 (!fs-ro !io !try)
+  (let ((args (cdr (sys-argv))))
+    (if (fx< (len args) 4)
+      (error "usage: native_oracle.aln <users.alndw> <account.alndw> <engagement.alndw> <q1> ...")
+      (let* ((u (load-pack (car args) (whs/users-dim-schema) "users_dim"))
+             (a (load-pack (car (cdr args)) (whs/account-events-schema) "account_events"))
+             (e (load-pack (car (cdr (cdr args))) (whs/engagement-events-schema) "engagement_events"))
+             (tables (put (put (put (map) "users_dim" u) "account_events" a) "engagement_events" e))
+             (cfg (dws/make-dwexecconfig 65536 67108864 2000000 100000 1337 nil nil 1)))
+        (run-list tables cfg (cdr (cdr (cdr args))))))))
