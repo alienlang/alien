@@ -1,6 +1,6 @@
 {
   "schema": "alien_games_benchmarks_v1",
-  "timestamp_utc": "2026-12-11T05:31:42.959Z",
+  "timestamp_utc": "2026-12-11T06:19:20.725Z",
   "comparators_skipped": {
     "c11_wasm32": "[SKIP] wasm-ld not installed on host",
     "rust_wasm32": "[SKIP] rust wasm32-unknown-unknown std target not installed on host",
@@ -17,49 +17,49 @@
       "alien_wasm_o2": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 11.459,
-        "us_per_tick": 38.2,
-        "min_ms": 10.399,
-        "max_ms": 15.026,
+        "median_ms": 9.473,
+        "us_per_tick": 31.58,
+        "min_ms": 8.799,
+        "max_ms": 10.67,
         "checksum": 6801931.0691
       },
       "js_float64array": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 14.034,
-        "us_per_tick": 46.78,
-        "min_ms": 12.502,
-        "max_ms": 16.112,
+        "median_ms": 11.728,
+        "us_per_tick": 39.09,
+        "min_ms": 11.576,
+        "max_ms": 16.301,
         "checksum": 6801931.0691
       },
-      "speedup_alien_vs_js": 1.22
+      "speedup_alien_vs_js": 1.24
     },
     "bun_jsc": {
       "alien_wasm_o2": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 12.156,
-        "us_per_tick": 40.52,
-        "min_ms": 9.274,
-        "max_ms": 23.073,
+        "median_ms": 10.776,
+        "us_per_tick": 35.92,
+        "min_ms": 9.604,
+        "max_ms": 22.005,
         "checksum": 6801931.0691
       },
       "js_float64array": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 11.993,
-        "us_per_tick": 39.98,
-        "min_ms": 11.667,
-        "max_ms": 14.063,
+        "median_ms": 11.772,
+        "us_per_tick": 39.24,
+        "min_ms": 11.072,
+        "max_ms": 14.384,
         "checksum": 6801931.0691
       },
-      "speedup_alien_vs_js": 0.99
+      "speedup_alien_vs_js": 1.09
     },
     "go_wasm_gc_divider": {
       "ticks": 300,
       "runs": 7,
-      "median_ms": 14.318,
-      "us_per_tick": 47.73,
+      "median_ms": 14.575,
+      "us_per_tick": 48.58,
       "checksum": 6801931.0691
     }
   },
@@ -69,52 +69,52 @@
       "alien_wasm_o2": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 16.64,
-        "us_per_tick": 55.47,
-        "min_ms": 15.478,
-        "max_ms": 17.399,
+        "median_ms": 13.623,
+        "us_per_tick": 45.41,
+        "min_ms": 13.166,
+        "max_ms": 14.354,
         "checksum": 335502.0419
       },
       "js_float64array": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 20.56,
-        "us_per_tick": 68.53,
-        "min_ms": 15.659,
-        "max_ms": 40.302,
+        "median_ms": 14.921,
+        "us_per_tick": 49.74,
+        "min_ms": 14.502,
+        "max_ms": 31.44,
         "checksum": 335502.0419
       },
-      "speedup_alien_vs_js": 1.24
+      "speedup_alien_vs_js": 1.1
     },
     "bun_jsc": {
       "alien_wasm_o2": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 21.046,
-        "us_per_tick": 70.15,
-        "min_ms": 19.398,
-        "max_ms": 24.212,
+        "median_ms": 14.436,
+        "us_per_tick": 48.12,
+        "min_ms": 13.708,
+        "max_ms": 16.592,
         "checksum": 335502.0419
       },
       "js_float64array": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 17.376,
-        "us_per_tick": 57.92,
-        "min_ms": 13.139,
-        "max_ms": 22.288,
+        "median_ms": 11.675,
+        "us_per_tick": 38.92,
+        "min_ms": 10.984,
+        "max_ms": 15.713,
         "checksum": 335502.0419
       },
-      "speedup_alien_vs_js": 0.83
+      "speedup_alien_vs_js": 0.81
     },
     "go_wasm_gc_divider": {
       "ticks": 300,
       "runs": 7,
-      "median_ms": 18.733,
-      "us_per_tick": 62.44,
+      "median_ms": 17.916,
+      "us_per_tick": 59.72,
       "checksum": 335502.0419
     },
-    "compiler_ceiling_note": "Single-latch g2-find-hit (&f64-vec) is #1 on Node V8 (16.64 ms, 1.24x vs JS, 1.13x vs Go); on Bun JSC, BCE removes f64-vec length checks in lc0 while src/xa_be_wasm_cfg.aln:919-921 rejects read-only early-exit loops from g_memlim hoisting (~55-70 us/tick, >235x under 16.67 ms 60 Hz budget)."
+    "compiler_ceiling_note": "Post-5d709cb76 preheader g_memlim hoisting (mchk 2->0 in g2-find-hit, 4->0 in g2-int): #1 on Node V8 (13.62 ms, 45.41 us/tick, 1.10x vs JS, 1.32x vs Go) and -31% faster on Bun JSC (14.44 ms vs 21.05 ms prior, 1.24x vs Go; >345x under 16.67 ms 60 Hz budget)."
   },
   "g3_payload_footprint": {
     "plasma_rift_wasm": {
@@ -170,33 +170,33 @@
       "gzip9_bytes": 34589
     },
     "alien_bench_kernels_wasm": {
-      "raw_bytes": 61578,
-      "gzip9_bytes": 22299
+      "raw_bytes": 62319,
+      "gzip9_bytes": 22430
     },
     "go_wasm_comparator": {
       "raw_bytes": 2024575,
       "gzip9_bytes": 597156
     },
-    "size_ratio_go_vs_alien_kernel_gz9": 26.78
+    "size_ratio_go_vs_alien_kernel_gz9": 26.62
   },
   "g4_compile_and_live_mutation": {
     "g4a_saucer_breaker_o1": {
       "opt": "-O1",
       "runs": 5,
-      "median_ms": 433.28,
-      "min_ms": 392.71,
-      "max_ms": 491.67,
-      "raw_bytes": 133076,
-      "gzip9_bytes": 51028
+      "median_ms": 563.2,
+      "min_ms": 484.51,
+      "max_ms": 682.5,
+      "raw_bytes": 133057,
+      "gzip9_bytes": 51053
     },
     "g4a_saucer_breaker_o2": {
       "opt": "-O2",
       "runs": 5,
-      "median_ms": 534.88,
-      "min_ms": 522.67,
-      "max_ms": 617.47,
-      "raw_bytes": 159087,
-      "gzip9_bytes": 60407
+      "median_ms": 1191.56,
+      "min_ms": 777.16,
+      "max_ms": 4469.71,
+      "raw_bytes": 154761,
+      "gzip9_bytes": 58995
     },
     "g4b_agmp_live_mutation": {
       "obs_window_ms": 250,
@@ -207,11 +207,11 @@
       "applied_fraction_16_67ms_cutoff_cohort": 1,
       "applied_fraction_25ms_all_submitted": 1,
       "applied_fraction_250ms_all_submitted": 1,
-      "p50_ms": 1.787,
-      "p95_ms": 2.354,
-      "p99_ms": 3.132,
-      "max_applied_ms": 6.353,
-      "livec_compile_p50_ms": 0.238,
+      "p50_ms": 2.132,
+      "p95_ms": 3.428,
+      "p99_ms": 9.595,
+      "max_applied_ms": 9.967,
+      "livec_compile_p50_ms": 0.288,
       "livec_wasm_bytes": 92459,
       "livec_wasm_gzip9_bytes": 34589
     }
