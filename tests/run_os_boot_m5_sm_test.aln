@@ -1,0 +1,330 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_boot_m5_sm_test.aln -- Wave M8 Lean 4.36.0 Formal Proof Gate for Wave M5 State Machines
+;;;
+;;; Verifies all 5 gates over lib/os_boot_m5_sm.aln & bench/verify/os/OsBootM5{SmExtracted,Safety}.lean:
+;;;   1. Gate 1 (Runtime Witness Parity): checks all 16 roots in lib/os_boot_m5_sm.aln (Families 1..4).
+;;;   2. Gate 2 (Production Caller Link): verifies lib/os_keystore_user.aln, lib/os_pkg_install.aln, and
+;;;      lib/os_boot_ops_v2.aln import os_boot_m5_sm and invoke all 16 extracted state-machine functions directly.
+;;;   3. Gate 3 (Zero-Drift Mechanical Extraction): re-extracts OsBootM5SmExtracted.lean from lib/os_boot_m5_sm.aln
+;;;      via build/alien --expand-macros + build/alien-lean --import-prelude and requires byte-for-byte identity.
+;;;   4. Gate 4 (Official Repo Verifier run_verify.aln --verify-acr-file): verifies exact Lean 4.36.0, 47/47 public
+;;;      theorem #print axioms coverage against {propext, Quot.sound, Classical.choice}, strict local-only imports,
+;;;      and full static denylist across OsBootM5SmExtracted.lean & OsBootM5Safety.lean (0 sorry, 0 axiom, 0 warnings).
+;;;   5. Gate 5 (Control + 4 Targeted Semantic Mutation Tests): verifies unmodified control passes in scratch env,
+;;;      mutates one transition per M5 family, and verifies Lean 4.36.0 emits an error diagnostic within the exact
+;;;      line range of each targeted theorem in OsBootM5Safety.lean!
+
+(import str :as s)
+(import sh :as sh)
+(import result :as res)
+(import crypto :as c)
+(import os_boot_m5_sm :as m5)
+(import os_keystore :as ks)
+(import os_keystore_user :as ku)
+(import os_boot_ops_v2 :as ops2)
+
+(def- chk ((ok bool) (msg str) (prev bool)) -> bool !io
+  (if ok prev (progn (print-err (cat "[FAIL] boot_m5_sm: " msg)) nil)))
+
+(def- m5-sm-roots () -> str
+  (cat "os_boot_m5_sm/m5-agg-begin-ok,os_boot_m5_sm/m5-agg-finish-ok,"
+       "os_boot_m5_sm/m5-agg-persist-next-frozen,os_boot_m5_sm/m5-agg-persist-next-rec,"
+       "os_boot_m5_sm/m5-uf-unlock-admit,os_boot_m5_sm/m5-uf-display-ack-next,"
+       "os_boot_m5_sm/m5-uf-begin-lock-next,os_boot_m5_sm/m5-uf-finish-lock-next,"
+       "os_boot_m5_sm/m5-uf-aead-class-ok,os_boot_m5_sm/m5-uf-fails-next,"
+       "os_boot_m5_sm/m5-pkg-reserve-next-hwm,os_boot_m5_sm/m5-pkg-rot-admit,"
+       "os_boot_m5_sm/m5-pkg-uninstall-next,os_boot_m5_sm/m5-roll-begin-ok,"
+       "os_boot_m5_sm/m5-roll-step-mask,os_boot_m5_sm/m5-roll-complete-next-gen"))
+
+;; Gate 1: Runtime witness parity over all 16 roots.
+(def- test-runtime-parity () -> bool !io
+  (let* ((mx (m5/M5-SM-MAX-ID))
+         (ok t)
+         ;; Family 1: AOSHF-AGG1
+         (ok (chk (and (fx= (m5/m5-agg-begin-ok 0 1 0 2 5) 1) (fx= (m5/m5-agg-begin-ok 1 1 0 2 5) 0)
+                       (fx= (m5/m5-agg-begin-ok 0 0 0 2 5) 0) (fx= (m5/m5-agg-begin-ok 0 1 1 2 5) 0)
+                       (fx= (m5/m5-agg-begin-ok 0 1 0 2 mx) 0)
+                       (fx= (m5/m5-agg-finish-ok 0 2 2 1) 1) (fx= (m5/m5-agg-finish-ok 0 2 1 1) 0)
+                       (fx= (m5/m5-agg-finish-ok 0 2 2 0) 0) (fx= (m5/m5-agg-finish-ok 1 2 2 1) 0)
+                       (fx= (m5/m5-agg-persist-next-frozen 0 0) 0) (fx= (m5/m5-agg-persist-next-frozen 0 1) 0)
+                       (fx= (m5/m5-agg-persist-next-frozen 0 2) 1) (fx= (m5/m5-agg-persist-next-frozen 1 0) 1)
+                       (fx= (m5/m5-agg-persist-next-rec 1 0) 1) (fx= (m5/m5-agg-persist-next-rec 1 1) 0)
+                       (fx= (m5/m5-agg-persist-next-rec 1 2) 0))
+                  "Gate 1a: Family 1 AOSHF-AGG1 runtime witnesses" ok))
+         ;; Family 2: Display Lock Fence & fail-before-verify
+         (ok (chk (and (fx= (m5/m5-uf-unlock-admit 0 1 0) 1) (fx= (m5/m5-uf-unlock-admit 2 1 0) 1)
+                       (fx= (m5/m5-uf-unlock-admit 1 1 0) 0) (fx= (m5/m5-uf-unlock-admit 3 1 0) 0)
+                       (fx= (m5/m5-uf-unlock-admit 4 1 0) 0) (fx= (m5/m5-uf-unlock-admit 0 0 0) 0)
+                       (fx= (m5/m5-uf-display-ack-next 4 1 1 1) 1) (fx= (m5/m5-uf-display-ack-next 0 1 1 1) -1)
+                       (fx= (m5/m5-uf-display-ack-next 4 0 1 1) -1) (fx= (m5/m5-uf-display-ack-next 4 1 0 1) -1)
+                       (fx= (m5/m5-uf-begin-lock-next 1) 3) (fx= (m5/m5-uf-begin-lock-next 4) 3)
+                       (fx= (m5/m5-uf-begin-lock-next 0) -1) (fx= (m5/m5-uf-begin-lock-next 2) -1)
+                       (fx= (m5/m5-uf-finish-lock-next 3 1 1 1) 2) (fx= (m5/m5-uf-finish-lock-next 1 1 1 1) -1)
+                       (fx= (m5/m5-uf-aead-class-ok 2 2 1 0) 1) (fx= (m5/m5-uf-aead-class-ok 2 0 1 1) 0)
+                       (fx= (m5/m5-uf-aead-class-ok 4 1 1 1) 1) (fx= (m5/m5-uf-aead-class-ok 4 2 1 1) 0)
+                       (fx= (m5/m5-uf-aead-class-ok 4 1 1 0) 0) (fx= (m5/m5-uf-aead-class-ok 4 1 0 1) 0)
+                       (fx= (m5/m5-uf-aead-class-ok 1 1 1 1) 0)
+                       (fx= (m5/m5-uf-fails-next 0 3 0) 1) (fx= (m5/m5-uf-fails-next 2 3 1) 0)
+                       (fx= (m5/m5-uf-fails-next 3 3 1) -1))
+                  "Gate 1b: Family 2 Display Lock Fence & fail-before-verify witnesses" ok))
+         ;; Family 3: T-RESERVE (matches Root 15 ceiling 1048574 -> 1048575; 1048575 -> -1), AOSPR1 & 2-phase uninstall
+         (ok (chk (and (fx= (m5/m5-pkg-reserve-next-hwm 63 0) 64) (fx= (m5/m5-pkg-reserve-next-hwm 63 1) 64)
+                       (fx= (m5/m5-pkg-reserve-next-hwm 1048574 0) 1048575)
+                       (fx= (m5/m5-pkg-reserve-next-hwm 1048574 1) 1048575)
+                       (fx= (m5/m5-pkg-reserve-next-hwm 1048575 1) -1)
+                       (fx= (m5/m5-pkg-rot-admit 1 1 1 1 0) 1) (fx= (m5/m5-pkg-rot-admit 0 1 1 1 0) 0)
+                       (fx= (m5/m5-pkg-rot-admit 1 0 1 1 0) 0) (fx= (m5/m5-pkg-rot-admit 1 1 0 1 0) 0)
+                       (fx= (m5/m5-pkg-rot-admit 1 1 1 2 0) 0)
+                       (fx= (m5/m5-pkg-uninstall-next 2 1 0 0) 4) (fx= (m5/m5-pkg-uninstall-next 4 2 0 1) 5)
+                       (fx= (m5/m5-pkg-uninstall-next 4 2 1 1) -1) (fx= (m5/m5-pkg-uninstall-next 4 2 0 0) -1)
+                       (fx= (m5/m5-pkg-uninstall-next 5 1 0 1) -1))
+                  "Gate 1c: Family 3 T-RESERVE (Root-15 ceiling 1048574->1048575), AOSPR1 & 2-phase uninstall witnesses" ok))
+         ;; Family 4: AOSPV2 rollover + live caller behavioral checks (reconciled=t + pending_owner=AOSK -> PERSIST-INDET
+         ;; clears reconciled while keeping pending_owner & freezing; NOT-ISSUED clears BOTH; rollover step rejects BEFORE nv-change-fn!)
+         (uuid (sub (c/sha256 "M8-UUID") 0 16))
+         (hws-t (res/ok-val (ks/ks-hw-init nil 1 1 uuid)))
+         (agg-t (ku/make-aggfreshcoord uuid 0 1 (c/sha256 "A") 0 (c/sha256 "P") 0 (c/sha256 "U")
+                                       (ku/AGG-OWN-AOSK) 2 (c/sha256 "PEND") t))
+         (ok (chk (and (ku/aggfreshcoord-reconciled agg-t) (fx= (ku/aggfreshcoord-pending-owner agg-t) (ku/AGG-OWN-AOSK)))
+                  "Gate 1d pre: agg-t starts reconciled=t with pending_owner=AOSK" ok))
+         (pe-ind (ku/uf-agg-apply-persist-err hws-t agg-t (ku/AGG-OWN-AOSK) (ku/PERSIST-INDET)))
+         (pe-ni (ku/uf-agg-apply-persist-err hws-t agg-t (ku/AGG-OWN-AOSK) (ku/PERSIST-NOT-ISSUED)))
+         ;; Live ops-cred-rollover-step MUST reject AOSPV1 BEFORE calling nv-change-fn!
+         (st-bad-v1 (ops2/make-credrolloverstate (ops2/CRED-POLICY-AOSPV1) t 1 2 0))
+         (r-v1-trap (ops2/ops-cred-rollover-step st-bad-v1 0 (c/sha256 "S") (c/sha256 "L")
+                                                 (lambda (_i _c) (error "rollover step called nv-change-fn on AOSPV1!"))
+                                                 (lambda (_i _c) (error "rollover step called readback-fn on AOSPV1!"))
+                                                 (lambda (_s) t)))
+         (ok (chk (and (fx= (m5/m5-roll-begin-ok 2 1 1 0 0) 1) (fx= (m5/m5-roll-begin-ok 1 1 1 0 0) 0)
+                       (fx= (m5/m5-roll-begin-ok 2 0 1 0 0) 0) (fx= (m5/m5-roll-begin-ok 2 1 1 2 511) 1)
+                       (fx= (m5/m5-roll-step-mask 2 1 1 2 0 13) 8192) (fx= (m5/m5-roll-step-mask 2 1 1 2 8192 13) 8192)
+                       (fx= (m5/m5-roll-step-mask 1 1 1 2 0 0) -1) (fx= (m5/m5-roll-step-mask 2 1 1 2 0 19) -1)
+                       (fx= (m5/m5-roll-complete-next-gen 2 1 1 2 524287) 2)
+                       (fx= (m5/m5-roll-complete-next-gen 2 1 1 2 524286) -1)
+                       (fx= (m5/m5-roll-complete-next-gen 1 1 1 2 524287) -1)
+                       (ks/hwlockstate-frozen (car pe-ind)) (not (ku/aggfreshcoord-reconciled (cdr pe-ind)))
+                       (fx= (ku/aggfreshcoord-pending-owner (cdr pe-ind)) (ku/AGG-OWN-AOSK))
+                       (not (ks/hwlockstate-frozen (car pe-ni))) (not (ku/aggfreshcoord-reconciled (cdr pe-ni)))
+                       (fx= (ku/aggfreshcoord-pending-owner (cdr pe-ni)) (ku/AGG-OWN-NONE))
+                       (res/err-p r-v1-trap))
+                  "Gate 1d: Family 4 AOSPV2 witnesses + live reconciled=t PERSIST-INDET/NOT-ISSUED & pre-side-effect rollover gate" ok)))
+    ok))
+
+;; Strip BOTH `;...` comments AND `"..."` string literal contents so Gate 2 matches active code forms only!
+(def- strip-code-loop ((s str) (i i64) (n i64) (st i64) (sb !strbuf)) -> str
+  ;; st: 0=code, 1=in-string, 2=in-string-escape, 3=in-comment
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((b (byte s i)))
+      (cond
+        ((fx= st 3) (strip-code-loop s (fx+ i 1) n (if (fx= b 10) 0 3) (if (fx= b 10) (strbuf-push-byte! sb 10) sb)))
+        ((fx= st 2) (strip-code-loop s (fx+ i 1) n 1 sb))
+        ((fx= st 1)
+         (cond
+           ((fx= b 92) (strip-code-loop s (fx+ i 1) n 2 sb))
+           ((fx= b 34) (strip-code-loop s (fx+ i 1) n 0 (strbuf-push-byte! sb 34)))
+           (t (strip-code-loop s (fx+ i 1) n 1 sb))))
+        ((fx= b 59) (strip-code-loop s (fx+ i 1) n 3 sb))
+        ((fx= b 34) (strip-code-loop s (fx+ i 1) n 1 (strbuf-push-byte! sb 34)))
+        (t (strip-code-loop s (fx+ i 1) n 0 (strbuf-push-byte! sb b)))))))
+
+(def- code-only ((src str)) -> str (strip-code-loop src 0 (len src) 0 (strbuf-new (len src))))
+
+;; Gate 2: Production caller-link audit on comment-stripped code across all 3 Wave M5 modules (rejecting hardcoded literals!).
+(def- test-caller-links ((root str)) -> bool (!io !fs-ro)
+  (let* ((uf-src (code-only (read-file (sh/path-join root "lib/os_keystore_user.aln"))))
+         (pi-src (code-only (read-file (sh/path-join root "lib/os_pkg_install.aln"))))
+         (op-src (code-only (read-file (sh/path-join root "lib/os_boot_ops_v2.aln"))))
+         (ok t)
+         (ok (chk (and (s/contains uf-src "(import os_boot_m5_sm :as m5sm)")
+                       (s/contains uf-src "(m5sm/m5-agg-begin-ok frz-i rec-i po owner ag)")
+                       (s/contains uf-src "(m5sm/m5-agg-finish-ok frz-i po owner")
+                       (s/contains uf-src "(m5sm/m5-agg-persist-next-frozen frz-i eff-pst)")
+                       (s/contains uf-src "(m5sm/m5-agg-persist-next-rec rec-i eff-pst)")
+                       (s/contains uf-src "(uf-agg-apply-persist-err (car p1) agg-p (AGG-OWN-AOSK) pst)")
+                       (s/contains uf-src "(uf-agg-apply-persist-err (car p1) agg-p (AGG-OWN-UNLOCK) pst)")
+                       (s/contains uf-src "(m5sm/m5-uf-unlock-admit ls (unlockmeta-enrolled m)")
+                       (not (s/contains uf-src "m5sm/m5-uf-unlock-admit ls (unlockmeta-enrolled m) 0)"))
+                       (s/contains uf-src "(m5sm/m5-uf-display-ack-next ") (s/contains uf-src "(m5sm/m5-uf-begin-lock-next ")
+                       (s/contains uf-src "(m5sm/m5-uf-finish-lock-next ")
+                       (s/contains uf-src "(m5sm/m5-uf-aead-class-ok key-class (userkeystore-lock-state uk) b-eq e-eq)")
+                       (s/contains uf-src "(m5sm/m5-uf-fails-next (unlockmeta-fails m) (unlockmeta-max-fails m) 0)"))
+                  "Gate 2a: lib/os_keystore_user.aln active code invokes all 10 Family-1/2 SM roots with live state" ok))
+         (ok (chk (and (s/contains pi-src "(import os_boot_m5_sm :as m5sm)")
+                       (s/contains pi-src "(m5sm/m5-pkg-reserve-next-hwm (pkgregistry-dom-hwm reg) 0)")
+                       (s/contains pi-src "(m5sm/m5-pkg-rot-admit o-ok n-ok s-ok")
+                       (s/contains pi-src "(ku/uf-agg-apply-persist-err (car p1) agg-p (ku/AGG-OWN-PKG) pst)")
+                       (s/contains pi-src "(m5sm/m5-pkg-uninstall-next (pkgregrow-state row) 1 has-c 0)")
+                       (s/contains pi-src "(m5sm/m5-pkg-uninstall-next (pkgregrow-state row) 2 live-c purged)"))
+                  "Gate 2b: lib/os_pkg_install.aln active code invokes all Family-3 SM roots & shared persist err" ok))
+         (ok (chk (and (s/contains op-src "(import os_boot_m5_sm :as m5sm)")
+                       (s/contains op-src "(m5sm/m5-roll-begin-ok pv s1 ag pg dm)")
+                       (s/contains op-src "(m5sm/m5-roll-step-mask pv s1 ag pg dm idx)")
+                       (s/contains op-src "(m5sm/m5-roll-complete-next-gen pv s1 ag pg dm)"))
+                  "Gate 2c: lib/os_boot_ops_v2.aln active code invokes all 3 Family-4 SM roots with live state" ok)))
+    ok))
+
+;; Gate 3: Byte-exact zero-drift re-extraction via build/alien-lean.
+(def- extract-into ((root str) (src str) (td str) (out-lean str)) -> bool (!fs !fs-ro !exec)
+  (let* ((mod (sh/path-join td "os_boot_m5_sm.aln"))
+         (exp (sh/path-join td "os_boot_m5_sm.expanded.aln"))
+         (_w (write-file mod src))
+         (r1 (sh/exec-cmd (list (sh/path-join root "build/alien") "--expand-macros" "--file" mod
+                                "--lib-dir" (sh/path-join root "lib") "--out" exp) "")))
+    (if (not (fx= (at r1 0) 0)) nil
+      (let ((r2 (sh/exec-cmd (list (sh/path-join root "build/alien-lean") "--file" exp "--roots" (m5-sm-roots)
+                                   "--module" "OsBootM5SmExtracted" "--import-prelude" "--out" out-lean) "")))
+        (fx= (at r2 0) 0)))))
+
+(def- test-zero-drift-extract ((root str) (td str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((src (read-file (sh/path-join root "lib/os_boot_m5_sm.aln")))
+         (gen (sh/path-join td "OsBootM5SmExtracted.gen.lean"))
+         (chk-in (read-file (sh/path-join root "bench/verify/os/OsBootM5SmExtracted.lean")))
+         (ex-ok (extract-into root src td gen))
+         (got (if (and ex-ok (sh/file-p gen)) (read-file gen) "")))
+    (chk (and ex-ok (equal got chk-in))
+         "Gate 3: byte-exact zero-drift re-extraction of bench/verify/os/OsBootM5SmExtracted.lean" t)))
+
+;; Gate 4: Official repo verifier (run_verify.aln --verify-acr-file) over both Lean 4.36.0 modules.
+(def- verify-lean-mods ((ar str) (ld str) (rv str) (root str) (lean-bin str) (mods (list str))) -> bool (!io !exec)
+  (if (null mods) t
+    (let* ((p (sh/path-join root (cat "bench/verify/os/" (car mods))))
+           (r (sh/exec-cmd (list ar "--lib-dir" ld rv "--verify-acr-file" p "--lean" lean-bin) "")))
+      (if (fx= (at r 0) 0)
+          (progn (print (s/trim (at r 1))) (verify-lean-mods ar ld rv root lean-bin (cdr mods)))
+        (progn (print-err (cat "[FAIL] boot_m5_sm: " (car mods) " failed:\n" (at r 1) (at r 2))) nil)))))
+
+(def- replace-once ((src str) (old str) (rep str)) -> str
+  (let ((p (string-find src old 0)))
+    (if (fx< p 0) src (cat (sub src 0 p) rep (sub src (fx+ p (len old)) (len src))))))
+
+;; Locate 1-based [start..end] line span of `theorem <thm-name>` inside a Lean file.
+(def- find-thm-end ((ls (list str)) (ln i64)) -> i64
+  (cond
+    ((null ls) ln)
+    ((or (s/starts-with (car ls) "theorem ") (s/starts-with (car ls) "def ") (s/starts-with (car ls) "end ")) (fx- ln 1))
+    (t (find-thm-end (cdr ls) (fx+ ln 1)))))
+
+(def- find-thm-span ((ls (list str)) (pat str) (ln i64)) -> (pair i64 i64)
+  (cond
+    ((null ls) (cons -1 -1))
+    ((s/starts-with (car ls) pat) (cons ln (find-thm-end (cdr ls) (fx+ ln 1))))
+    (t (find-thm-span (cdr ls) pat (fx+ ln 1)))))
+
+;; Skip ASCII decimal digits starting at i in s; returns index after >=1 digits, or -1 if none.
+(def- skip-digits ((s str) (i i64) (any bool)) -> i64
+  (cond
+    ((and (fx< i (len s)) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+     (skip-digits s (fx+ i 1) t))
+    (any i)
+    (t -1)))
+
+;; True iff a line starts at column 0 with exact `<saf>:<line>:<col>: error:` (cannot match inside any message body!).
+(def- line-has-tag-err-p ((lines (list str)) (prefix str)) -> bool
+  (if (null lines) nil
+    (let* ((l (car lines))
+           (c-end (if (s/starts-with l prefix) (skip-digits l (len prefix) nil) -1)))
+      (if (and (fx>= c-end 0) (fx<= (fx+ c-end 8) (len l))
+               (equal (sub l c-end (fx+ c-end 8)) ": error:"))
+          t
+        (line-has-tag-err-p (cdr lines) prefix)))))
+
+;; True iff Lean output contains an anchored `<saf>:<line>:<col>: error:` diagnostic for some line in [lo..hi].
+(def- has-error-in-span-p ((lines (list str)) (saf str) (lo i64) (hi i64)) -> bool
+  (cond
+    ((fx> lo hi) nil)
+    ((line-has-tag-err-p lines (cat saf ":" (str lo) ":")) t)
+    (t (has-error-in-span-p lines saf (fx+ lo 1) hi))))
+
+;; Gate 5: Unmodified control + 4 targeted semantic mutation tests (each requiring an `error:` diagnostic
+;; strictly inside the target theorem's source line range in OsBootM5Safety.lean!).
+(def- run-mutant ((root str) (lean-bin str) (pre-dir str) (base-src str) (old str) (rep str)
+                  (want-thm str) (tag str) (td str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((m-dir (sh/path-join td tag))
+         (_mk (sh/mkdir-p m-dir))
+         (mut-src (replace-once base-src old rep))
+         (mut-lean (sh/path-join m-dir "OsBootM5SmExtracted.lean"))
+         (mut-ol (sh/path-join m-dir "OsBootM5SmExtracted.olean"))
+         (saf (sh/path-join root "bench/verify/os/OsBootM5Safety.lean"))
+         (sp (find-thm-span (s/split-lines (read-file saf)) (cat "theorem " want-thm " ") 1)))
+    (cond
+      ((fx< (car sp) 1) (chk nil (cat "Gate 5 (" tag "): target theorem not found: " want-thm) t))
+      ((equal mut-src base-src) (chk nil (cat "Gate 5 (" tag "): mutation pattern did not match") t))
+      ((not (extract-into root mut-src m-dir mut-lean)) (chk nil (cat "Gate 5 (" tag "): mutant extraction failed") t))
+      (t
+       (let* ((sh-c "LEAN_PATH=\"$1:$2\" \"$3\" -R \"$2\" -o \"$4\" \"$5\"")
+              (r1 (sh/exec-cmd (list "/bin/sh" "-c" sh-c "sh" pre-dir m-dir lean-bin mut-ol mut-lean) "")))
+         (if (not (fx= (at r1 0) 0))
+             (chk nil (cat "Gate 5 (" tag "): mutant olean build failed: " (at r1 2)) t)
+           (let* ((sh-v "LEAN_PATH=\"$1:$2\" \"$3\" \"$4\"")
+                  (r2 (sh/exec-cmd (list "/bin/sh" "-c" sh-v "sh" pre-dir m-dir lean-bin saf) ""))
+                  (out (cat (at r2 1) (at r2 2))))
+             (chk (and (not (fx= (at r2 0) 0)) (has-error-in-span-p (s/split-lines out) saf (car sp) (cdr sp)))
+                  (cat "Gate 5 (" tag "): no same-line Lean error inside " want-thm " lines " (str (car sp)) ".." (str (cdr sp)) ":\n" out) t))))))))
+
+(def- test-lean-mutants ((root str) (lean-bin str) (td str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((pre-dir (sh/path-join td "pre"))
+         (ctl-dir (sh/path-join td "control"))
+         (_mk1 (sh/mkdir-p pre-dir)) (_mk2 (sh/mkdir-p ctl-dir))
+         (r0 (sh/exec-cmd (list lean-bin "-o" (sh/path-join pre-dir "AlienPrelude.olean")
+                                (sh/path-join root "bench/verify/AlienPrelude.lean")) ""))
+         (src (read-file (sh/path-join root "lib/os_boot_m5_sm.aln")))
+         (ctl-lean (sh/path-join ctl-dir "OsBootM5SmExtracted.lean"))
+         (ctl-ol (sh/path-join ctl-dir "OsBootM5SmExtracted.olean"))
+         (saf (sh/path-join root "bench/verify/os/OsBootM5Safety.lean")))
+    (if (or (not (fx= (at r0 0) 0)) (not (extract-into root src ctl-dir ctl-lean)))
+        (chk nil (cat "Gate 5: AlienPrelude/control prep failed: " (at r0 2)) t)
+      (let* ((sh-c "LEAN_PATH=\"$1:$2\" \"$3\" -R \"$2\" -o \"$4\" \"$5\"")
+             (rc1 (sh/exec-cmd (list "/bin/sh" "-c" sh-c "sh" pre-dir ctl-dir lean-bin ctl-ol ctl-lean) ""))
+             (sh-v "LEAN_PATH=\"$1:$2\" \"$3\" \"$4\"")
+             (rc2 (if (fx= (at rc1 0) 0) (sh/exec-cmd (list "/bin/sh" "-c" sh-v "sh" pre-dir ctl-dir lean-bin saf) "")
+                    (vec 1 "" "control olean failed"))))
+        (and (chk (and (fx= (at rc1 0) 0) (fx= (at rc2 0) 0)) "Gate 5: unmodified control passes in scratch env" t)
+             (run-mutant root lean-bin pre-dir src "(if (or (fx= frz 1) (fx= persist-rc 2)) 1 0)"
+                         "(if (fx= frz 1) 1 0)" "agg_persist_indet_freezes" "m1_agg_indet_nofreeze" td)
+             (run-mutant root lean-bin pre-dir src "((and (fx= key-class 4) (fx= lock-st 1) (fx= ep-eq 1)) 1)"
+                         "((and (fx= key-class 4) (fx>= lock-st 1) (fx= ep-eq 1)) 1)" "uf_aead_unlocked_exclusive" "m2_uf_unlocked_in_locked" td)
+             (run-mutant root lean-bin pre-dir src "((and (fx= phase 2) (fx= reg-st 4) (fx= has-live-caps 0) (fx= space-purged 1)) 5)"
+                         "((and (fx= phase 2) (fx= reg-st 4) (fx= space-purged 1)) 5)" "pkg_uninstall_refuses_live_caps" "m3_pkg_retire_live_caps" td)
+             (run-mutant root lean-bin pre-dir src "(fx= pol-ver 2) (fx= in-s1 1) (or (fx= pend-gen 0)"
+                         "(fx>= pol-ver 1) (fx= in-s1 1) (or (fx= pend-gen 0)" "roll_v1_begin_refused" "m4_roll_v1_allowed" td))))))
+
+(def- find-lean () -> (? str) (!fs-ro !exec)
+  (let ((in-p (sh/which "lean")))
+    (if (not (null in-p)) in-p
+      (let* ((home (sh/getenv "HOME"))
+             (hl (if (null home) "" (sh/path-join home ".local/bin/lean"))))
+        (if (and (fx> (len hl) 0) (sh/exec-p hl)) hl nil)))))
+
+(def- has-flag-p ((xs (list str)) (f str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) f) t)
+    (t (has-flag-p (cdr xs) f))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((root (sh/cwd))
+         (req-lean (has-flag-p (sys-argv) "--require-lean"))
+         (td (sh/mktemp-dir "alien_boot_m5_sm_")))
+    (if (or (null root) (null td))
+        (progn (print-err "[FAIL] run_os_boot_m5_sm_test: cwd/mktemp failed") 1)
+      (let* ((ok (and (test-runtime-parity) (test-caller-links root) (test-zero-drift-extract root td)))
+             (lean-bin (find-lean)))
+        (cond
+          ((not ok) (progn (sh/rm-rf td) 1))
+          ((null lean-bin)
+           (progn (sh/rm-rf td)
+                  (if req-lean
+                      (progn (print-err "[FAIL] run_os_boot_m5_sm_test: --require-lean set but lean not found") 1)
+                    (progn (print "[SKIP] run_os_boot_m5_sm_test: Gates 1-3 OK (lean not found)") 0))))
+          (t (let* ((ar (sh/path-join root "build/alien-run"))
+                    (ld (sh/path-join root "lib"))
+                    (rv (sh/path-join root "bench/verify/run_verify.aln"))
+                    (lv (sh/exec-cmd (list lean-bin "--version") ""))
+                    (v-ok (chk (and (fx= (at lv 0) 0) (s/contains (at lv 1) "version 4.36.0,"))
+                               (cat "Gate 4: expected exact Lean 4.36.0, got: " (at lv 1)) t))
+                    (g4 (if v-ok (verify-lean-mods ar ld rv root lean-bin (list "OsBootM5SmExtracted.lean" "OsBootM5Safety.lean")) nil))
+                    (g5 (if g4 (test-lean-mutants root lean-bin td) nil))
+                    (_rm (sh/rm-rf td)))
+               (if (and v-ok g4 g5)
+                   (progn (print "[PASS] run_os_boot_m5_sm_test: 16 M5 roots, 3 live production callers, zero-drift OsBootM5SmExtracted, 47 public Lean 4.36.0 theorems (--verify-acr-file) & 4 targeted mutants OK") 0)
+                 1))))))))
