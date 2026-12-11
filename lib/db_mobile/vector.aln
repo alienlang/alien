@@ -206,25 +206,57 @@
              (s-cap (if (fx> s-slab (VEC-SHARD-MAX-GRAPH-NODES)) (VEC-SHARD-MAX-GRAPH-NODES) s-slab)))
         (if (fx< s-cap 1) 1 s-cap))))
 
-  ;; Validate every lane of raw vector `v` (finite and |x| <= 2^30) and accumulate f64 squared norm (tail-rec).
+  ;; Validate every lane of raw vector `v` (finite and |x| <= 2^30) and accumulate f64 squared norm (4x unrolled,
+  ;; preserving exact left-to-right f64 addition order, 100% tail-recursive).
   (def- check-lanes-norm2 ((v (vec f64)) (i i64) (dim i64) (n2 f64)) -> (res/Result f64 VecErr)
-    (if (fx>= i dim)
-      (res/Ok n2)
-      (let ((x (vec-ref v i)))
-        (if (or (not (f64-finite-p x)) (f64> (f64-abs x) (VEC-MAX-LANE-MAG)))
-          (res/Err (VecBadLane))
-          (check-lanes-norm2 v (fx+ i 1) dim (f64+ n2 (f64* x x)))))))
+    (cond
+      ((fx<= (fx+ i 4) dim)
+       (let ((x0 (vec-ref v i))
+             (x1 (vec-ref v (fx+ i 1)))
+             (x2 (vec-ref v (fx+ i 2)))
+             (x3 (vec-ref v (fx+ i 3)))
+             (lim (VEC-MAX-LANE-MAG)))
+         (if (or (not (f64-finite-p x0)) (f64> (f64-abs x0) lim)
+                 (not (f64-finite-p x1)) (f64> (f64-abs x1) lim)
+                 (not (f64-finite-p x2)) (f64> (f64-abs x2) lim)
+                 (not (f64-finite-p x3)) (f64> (f64-abs x3) lim))
+           (res/Err (VecBadLane))
+           (let* ((a0 (f64+ n2 (f64* x0 x0)))
+                  (a1 (f64+ a0 (f64* x1 x1)))
+                  (a2 (f64+ a1 (f64* x2 x2)))
+                  (a3 (f64+ a2 (f64* x3 x3))))
+             (check-lanes-norm2 v (fx+ i 4) dim a3)))))
+      ((fx>= i dim) (res/Ok n2))
+      (t
+       (let ((x (vec-ref v i)))
+         (if (or (not (f64-finite-p x)) (f64> (f64-abs x) (VEC-MAX-LANE-MAG)))
+           (res/Err (VecBadLane))
+           (check-lanes-norm2 v (fx+ i 1) dim (f64+ n2 (f64* x x))))))))
 
-  ;; Pack canonical f32 lanes into affine !f32-vec, canonicalizing -0.0 -> +0.0 AFTER f32 rounding (tail-rec).
-  (def- pack-f32-lanes ((v (vec f64)) (i i64) (dim i64) (scale bool) (inv f64) (out !f32-vec)) -> f32-vec
+  ;; Store one canonical f32 lane into out[i], re-checking for -0.0 only on tiny negative subnormals that can
+  ;; underflow to -0.0 in binary32 (bit-identical to unconditional read-back, 100% branch-predicted).
+  (def- set-canon-f32! ((out !f32-vec) (i i64) (val f64)) -> !f32-vec
+    (let* ((v0 (if (f64= val 0.0) 0.0 val))
+           ((out1 !f32-vec) (f32-vec-set out i v0)))
+      (if (and (f64< v0 0.0) (f64> v0 -1.0e-35) (f64= (f32-vec-ref out1 i) 0.0))
+        (f32-vec-set out1 i 0.0)
+        out1)))
+
+  ;; Pack L2-normalized canonical f32 lanes into affine !f32-vec (tail-rec).
+  (def- pack-f32-scaled ((v (vec f64)) (i i64) (dim i64) (inv f64) (out !f32-vec)) -> f32-vec
     (if (fx>= i dim)
       out
-      (let* ((x (canon-zero (vec-ref v i)))
-             (val (canon-zero (if scale (f64* x inv) x)))
-             ((out1 !f32-vec) (f32-vec-set out i val))
-             (r (f32-vec-ref out1 i))
-             ((out2 !f32-vec) (if (f64= r 0.0) (f32-vec-set out1 i 0.0) out1)))
-        (pack-f32-lanes v (fx+ i 1) dim scale inv out2))))
+      (let* ((x (vec-ref v i))
+             (val (if (f64= x 0.0) 0.0 (f64* x inv)))
+             ((out1 !f32-vec) (set-canon-f32! out i val)))
+        (pack-f32-scaled v (fx+ i 1) dim inv out1))))
+
+  ;; Pack unscaled canonical f32 lanes into affine !f32-vec (tail-rec).
+  (def- pack-f32-unscaled ((v (vec f64)) (i i64) (dim i64) (out !f32-vec)) -> f32-vec
+    (if (fx>= i dim)
+      out
+      (let* (((out1 !f32-vec) (set-canon-f32! out i (vec-ref v i))))
+        (pack-f32-unscaled v (fx+ i 1) dim out1))))
 
   ;; Validate vector against `(metric, dim)` domain and return canonical `f32-vec` (section 8.2/8.3).
   (def vec-validate-and-canon ((metric VecMetric) (dim i64) (raw (vec f64))) -> (res/Result f32-vec VecErr)
@@ -242,8 +274,8 @@
                (let ((inv (f64/ 1.0 (det-sqrt n2))))
                  (if (not (f64-finite-p inv))
                    (res/Err (VecDegenerate))
-                   (res/Ok (pack-f32-lanes raw 0 dim t inv (f32-vec-make dim 0.0)))))))
-            (_ (res/Ok (pack-f32-lanes raw 0 dim nil 1.0 (f32-vec-make dim 0.0))))))))))
+                   (res/Ok (pack-f32-scaled raw 0 dim inv (f32-vec-make dim 0.0)))))))
+            (_ (res/Ok (pack-f32-unscaled raw 0 dim (f32-vec-make dim 0.0))))))))))
 
   ;; Validate an already-canonical `f32-vec` (length == dim, finite, |x| <= 2^30, no -0.0, unit norm if cosine).
   (def- check-canon-f32-loop ((fv f32-vec) (i i64) (dim i64) (n2 f64)) -> (res/Result f64 VecErr)
@@ -272,18 +304,37 @@
            ((MetricCosine) (if (cosine-unit-norm2-p dim n2) (res/Ok t) (res/Err (VecDegenerate))))
            (_ (res/Ok t)))))))
 
-  ;; Accumulate fixed-order L2 squared distance in f64 over canonical f32 lanes (100% tail-recursive).
+  ;; Accumulate fixed-order L2 squared distance in f64 over canonical f32 lanes (4x unrolled, exact left-to-right
+  ;; f64 association order, 100% tail-recursive).
   (def- l2-loop ((a f32-vec) (b f32-vec) (i i64) (dim i64) (acc f64)) -> f64
-    (if (fx>= i dim)
-      (canon-zero acc)
-      (let ((d (f64- (f32-vec-ref a i) (f32-vec-ref b i))))
-        (l2-loop a b (fx+ i 1) dim (f64+ acc (f64* d d))))))
+    (cond
+      ((fx<= (fx+ i 4) dim)
+       (let* ((d0 (f64- (f32-vec-ref a i) (f32-vec-ref b i)))
+              (d1 (f64- (f32-vec-ref a (fx+ i 1)) (f32-vec-ref b (fx+ i 1))))
+              (d2 (f64- (f32-vec-ref a (fx+ i 2)) (f32-vec-ref b (fx+ i 2))))
+              (d3 (f64- (f32-vec-ref a (fx+ i 3)) (f32-vec-ref b (fx+ i 3))))
+              (a0 (f64+ acc (f64* d0 d0)))
+              (a1 (f64+ a0 (f64* d1 d1)))
+              (a2 (f64+ a1 (f64* d2 d2)))
+              (a3 (f64+ a2 (f64* d3 d3))))
+         (l2-loop a b (fx+ i 4) dim a3)))
+      ((fx>= i dim) (canon-zero acc))
+      (t
+       (let ((d (f64- (f32-vec-ref a i) (f32-vec-ref b i))))
+         (l2-loop a b (fx+ i 1) dim (f64+ acc (f64* d d)))))))
 
-  ;; Accumulate fixed-order dot product in f64 over canonical f32 lanes (100% tail-recursive).
+  ;; Accumulate fixed-order dot product in f64 over canonical f32 lanes (4x unrolled, exact left-to-right order).
   (def- dot-loop ((a f32-vec) (b f32-vec) (i i64) (dim i64) (acc f64)) -> f64
-    (if (fx>= i dim)
-      acc
-      (dot-loop a b (fx+ i 1) dim (f64+ acc (f64* (f32-vec-ref a i) (f32-vec-ref b i))))))
+    (cond
+      ((fx<= (fx+ i 4) dim)
+       (let* ((a0 (f64+ acc (f64* (f32-vec-ref a i) (f32-vec-ref b i))))
+              (a1 (f64+ a0 (f64* (f32-vec-ref a (fx+ i 1)) (f32-vec-ref b (fx+ i 1)))))
+              (a2 (f64+ a1 (f64* (f32-vec-ref a (fx+ i 2)) (f32-vec-ref b (fx+ i 2)))))
+              (a3 (f64+ a2 (f64* (f32-vec-ref a (fx+ i 3)) (f32-vec-ref b (fx+ i 3))))))
+         (dot-loop a b (fx+ i 4) dim a3)))
+      ((fx>= i dim) acc)
+      (t
+       (dot-loop a b (fx+ i 1) dim (f64+ acc (f64* (f32-vec-ref a i) (f32-vec-ref b i)))))))
 
   ;; Single deterministic scalar reporting kernel (section 8.3):
   ;; L2: sum((a[i]-b[i])^2); IP: -dot(a,b); Cosine: 1.0 - dot(a,b) over pre-normalized canonical lanes.
@@ -293,18 +344,38 @@
       ((MetricIP) (canon-zero (f64- 0.0 (dot-loop a b 0 dim 0.0))))
       ((MetricCosine) (canon-zero (f64- 1.0 (dot-loop a b 0 dim 0.0))))))
 
-  ;; Zero-copy L2 squared distance between query `q` and HNSW slab row starting at `base` (tail-rec).
+  ;; Zero-copy L2 squared distance between query `q` and HNSW slab row starting at `base` (4x unrolled, exact order).
   (def- l2-slab-loop ((q f32-vec) (slab f32-vec) (base i64) (i i64) (dim i64) (acc f64)) -> f64
-    (if (fx>= i dim)
-      (canon-zero acc)
-      (let ((d (f64- (f32-vec-ref q i) (f32-vec-ref slab (fx+ base i)))))
-        (l2-slab-loop q slab base (fx+ i 1) dim (f64+ acc (f64* d d))))))
+    (cond
+      ((fx<= (fx+ i 4) dim)
+       (let* ((bi (fx+ base i))
+              (d0 (f64- (f32-vec-ref q i) (f32-vec-ref slab bi)))
+              (d1 (f64- (f32-vec-ref q (fx+ i 1)) (f32-vec-ref slab (fx+ bi 1))))
+              (d2 (f64- (f32-vec-ref q (fx+ i 2)) (f32-vec-ref slab (fx+ bi 2))))
+              (d3 (f64- (f32-vec-ref q (fx+ i 3)) (f32-vec-ref slab (fx+ bi 3))))
+              (a0 (f64+ acc (f64* d0 d0)))
+              (a1 (f64+ a0 (f64* d1 d1)))
+              (a2 (f64+ a1 (f64* d2 d2)))
+              (a3 (f64+ a2 (f64* d3 d3))))
+         (l2-slab-loop q slab base (fx+ i 4) dim a3)))
+      ((fx>= i dim) (canon-zero acc))
+      (t
+       (let ((d (f64- (f32-vec-ref q i) (f32-vec-ref slab (fx+ base i)))))
+         (l2-slab-loop q slab base (fx+ i 1) dim (f64+ acc (f64* d d)))))))
 
-  ;; Zero-copy dot product between query `q` and HNSW slab row starting at `base` (tail-rec).
+  ;; Zero-copy dot product between query `q` and HNSW slab row starting at `base` (4x unrolled, exact order).
   (def- dot-slab-loop ((q f32-vec) (slab f32-vec) (base i64) (i i64) (dim i64) (acc f64)) -> f64
-    (if (fx>= i dim)
-      acc
-      (dot-slab-loop q slab base (fx+ i 1) dim (f64+ acc (f64* (f32-vec-ref q i) (f32-vec-ref slab (fx+ base i)))))))
+    (cond
+      ((fx<= (fx+ i 4) dim)
+       (let* ((bi (fx+ base i))
+              (a0 (f64+ acc (f64* (f32-vec-ref q i) (f32-vec-ref slab bi))))
+              (a1 (f64+ a0 (f64* (f32-vec-ref q (fx+ i 1)) (f32-vec-ref slab (fx+ bi 1)))))
+              (a2 (f64+ a1 (f64* (f32-vec-ref q (fx+ i 2)) (f32-vec-ref slab (fx+ bi 2)))))
+              (a3 (f64+ a2 (f64* (f32-vec-ref q (fx+ i 3)) (f32-vec-ref slab (fx+ bi 3))))))
+         (dot-slab-loop q slab base (fx+ i 4) dim a3)))
+      ((fx>= i dim) acc)
+      (t
+       (dot-slab-loop q slab base (fx+ i 1) dim (f64+ acc (f64* (f32-vec-ref q i) (f32-vec-ref slab (fx+ base i))))))))
 
   ;; Zero-copy scalar reporting kernel reading directly from an HNSW shard slab (bit-identical to `vec-scalar-dist`).
   (def- vec-scalar-dist-slab ((metric VecMetric) (dim i64) (q f32-vec) (slab f32-vec) (base i64)) -> f64
@@ -843,6 +914,24 @@
           (exact
            (query-shards-loop (cdr shs) metric dim rw q k ef t allowed
                               (scan-shard-exact sh 0 n metric dim rw slab q allowed acc)))
+          ((and (null allowed) (fx= (map-len (vecshard-deleted sh)) 0))
+           (let* ((k-sh (if (fx> k n) n k))
+                  (ef-sh (if (fx> ef n) n ef))
+                  (plan (dv/hnsw-filter-plan n n k-sh ef-sh))
+                  (raw-c
+                    (if (fx= plan 3)
+                      (let* ((m (if (fx> k-sh ef-sh) k-sh ef-sh))
+                             (s (fx/ (fx* m 130) 100))
+                             (ef-sc (if (fx> k-sh s) k-sh s))
+                             (c0 (dv/hnsw-search (vecshard-hnsw sh) q k-sh ef-sc)))
+                        (if (fx>= (len c0) k-sh)
+                          c0
+                          (dv/hnsw-search-filtered-bitmap (vecshard-hnsw sh) q k-sh ef-sh
+                            (u8-vec-make (fxshr (fx+ n 7) 3) 255) n)))
+                      (dv/hnsw-search-filtered-bitmap (vecshard-hnsw sh) q k-sh ef-sh
+                        (u8-vec-make (fxshr (fx+ n 7) 3) 255) n)))
+                  (acc1 (rescore-shard-cands raw-c sh metric dim rw slab q acc)))
+             (query-shards-loop (cdr shs) metric dim rw q k ef nil allowed acc1)))
           (t
            (let* ((del (vecshard-deleted sh))
                   (bmp (dv/hnsw-bitmap-from-pred n
@@ -900,7 +989,7 @@
         (if (has seen pk)
           (rrf-add-list (cdr pks) (fx+ pos 1) rank rrf-k seen acc)
           (let ((add (f64/ 1.0 (f64+ rrf-k (f64 rank))))
-                (old (if (has acc pk) (get acc pk) 0.0)))
+                (old (get-or acc pk 0.0)))
             (rrf-add-list (cdr pks) (fx+ pos 1) (fx+ rank 1) rrf-k (put seen pk t) (put acc pk (f64+ old add))))))))
 
   ;; Convert RRF score map into VecHit list (100% tail-recursive).
