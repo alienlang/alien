@@ -904,6 +904,8 @@
         nil "M32_RECSYS_REALWORLD_E2E_PASS" (list 'o1))
       (run-modes repo-dir alien "m32_recsys_binary_size_test" "tests/ml/m32_recsys_binary_size_test.aln"
         nil "M32_RECSYS_BINARY_SIZE_TEST_OK" (list 'o1))
+      (run-modes repo-dir alien "m32_recsys_http1_plain_test" "tests/ml/m32_recsys_http1_plain_test.aln"
+        (list "--acr") "M32_RECSYS_HTTP1_PLAIN_TEST_OK" (list 'o1))
       (run-modes repo-dir alien "m32_recsys_security_fuzz_test" "tests/ml/m32_recsys_security_fuzz_test.aln"
         nil "M32_RECSYS_SECURITY_FUZZ_OK" (ml-modes))
       (run-modes repo-dir alien "m32_recsys_security_fuzz_test" "tests/ml/m32_recsys_security_fuzz_test.aln"
