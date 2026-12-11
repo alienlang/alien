@@ -1588,16 +1588,19 @@
         (xac-parse-args-loop (cdr rest) (put opts key ver))
         (cons nil (cat "invalid " flag " value: " ver " (expected numeric major.minor[.patch])"))))))
 
-;; Consume and validate repeatable --link-lib / --link-dir arguments, rejecting empty, control-char, or leading-dash values.
+;; Consume and validate repeatable --link-lib / --link-dir arguments, rejecting empty, control-char, or flag-injecting prefixes.
 (def xac-take-link-arg ((flag str) (rest xac-StrList) (opts xac-Opts) (key str)) -> (xac-Result any)
   (if (null rest)
     (cons nil (cat "missing value for " flag))
-    (let ((val (car rest)))
+    (let* ((val (car rest))
+           (c0 (if (fx> (len val) 0) (at val 0) -1)))
       (cond
         ((or (fx= (len val) 0) (xac-has-bad-path-ctrl-p val))
          (cons nil (cat "invalid " flag " value (empty or contains control characters)")))
-        ((fx= (at val 0) 45)
+        ((fx= c0 45)
          (cons nil (cat "invalid " flag " value: " val " (leading '-' is forbidden)")))
+        ((and (equal flag "--link-lib") (or (fx= c0 47) (fx= c0 92) (fx= c0 64)))
+         (cons nil (cat "invalid --link-lib value: " val " (leading '/', '\\', or '@' is forbidden)")))
         (t
          (let ((prev (map-get-or opts key nil)))
            (xac-parse-args-loop (cdr rest) (put opts key (cons val prev)))))))))
