@@ -94,8 +94,11 @@ public struct AlienMediaMeta: Equatable, Sendable {
     }
 
     /// Parses EXIF IFD0 orientation (`1..8`) from the normalized TIFF payload, defaulting to `1`.
+    /// Matches Alien's Lean-verified P15 bounds (`effLen <= 65536`, `ifdOff >= 8`, `count <= 256`,
+    /// complete IFD0 + next-IFD bounds, fail-closed on first `0x0112` entry).
     public var exifOrientation: Int32 {
         guard let exif = exif, exif.count >= 8 else { return 1 }
+        let effLen = min(exif.count, 65536)
         let b0 = exif[exif.startIndex]
         let b1 = exif[exif.startIndex + 1]
         let littleEndian: Bool
@@ -107,14 +110,14 @@ public struct AlienMediaMeta: Equatable, Sendable {
             return 1
         }
         func readU16(_ off: Int) -> UInt16? {
-            guard off >= 0 && off + 2 <= exif.count else { return nil }
+            guard off >= 0 && off + 2 <= effLen else { return nil }
             let i = exif.startIndex + off
             let lo = UInt16(exif[i])
             let hi = UInt16(exif[i + 1])
             return littleEndian ? (lo | (hi << 8)) : ((lo << 8) | hi)
         }
         func readU32(_ off: Int) -> UInt32? {
-            guard off >= 0 && off + 4 <= exif.count else { return nil }
+            guard off >= 0 && off + 4 <= effLen else { return nil }
             let i = exif.startIndex + off
             let v0 = UInt32(exif[i])
             let v1 = UInt32(exif[i + 1])
@@ -125,16 +128,17 @@ public struct AlienMediaMeta: Equatable, Sendable {
                 : ((v0 << 24) | (v1 << 16) | (v2 << 8) | v3)
         }
         guard readU16(2) == 42, let ifdOffU32 = readU32(4) else { return 1 }
-        guard let ifdOff = Int(exactly: ifdOffU32), ifdOff <= exif.count - 2 else { return 1 }
+        guard let ifdOff = Int(exactly: ifdOffU32), ifdOff >= 8, ifdOff <= effLen - 2 else { return 1 }
         guard let count = readU16(ifdOff) else { return 1 }
-        let entries = min(Int(count), 64)
+        let entries = Int(count)
+        guard entries <= 256, ifdOff + 6 + entries * 12 <= effLen else { return 1 }
         for idx in 0..<entries {
             let eOff = ifdOff + 2 + idx * 12
             guard let tag = readU16(eOff), let typ = readU16(eOff + 2), let cnt = readU32(eOff + 4) else {
-                break
+                return 1
             }
-            if tag == 0x0112 && typ == 3 && cnt == 1 {
-                if let val = readU16(eOff + 8), val >= 1 && val <= 8 {
+            if tag == 0x0112 {
+                if typ == 3 && cnt == 1, let val = readU16(eOff + 8), val >= 1 && val <= 8 {
                     return Int32(val)
                 }
                 return 1
