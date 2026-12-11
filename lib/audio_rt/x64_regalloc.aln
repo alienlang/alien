@@ -13,7 +13,8 @@
     lp-free-vregs lp-free-vregs-cap lp-free-gregs
     compute-last-use compute-last-use-ext
     stmts-peak-regs stmts-peak-gregs-no-xmasks stmts-live-out-vregs collect-v4-consts
-    find-xmm-mask-vars stmts-mutates-var-p stmts-mutated-in-range-p stmts-mutated-before-lu-p expr-uses-var-p)
+    find-xmm-mask-vars stmts-mutates-var-p stmts-mutated-in-range-p stmts-mutated-before-lu-p expr-uses-var-p
+    same-slot-p slot-freed-before-p first-dying-vreg remove-slot any-alias-mutated-p find-coalesce-dst)
 
   (import audio_rt.ir :as ir)
 
@@ -587,4 +588,125 @@
   ;; Return map of top-level `SLet nm TMask` in `ss` (`nm -> 32|64`) that can stay purely in XMM (zero GPR round-trip).
   (def find-xmm-mask-vars ((ss (list ir/Stmt))) -> (map str i64)
     (let ((c0 (collect-xmm-mask-cands ss (map) (map))))
-      (if (null (map-keys c0)) c0 (disqualify-stmts ss nil c0)))))
+      (if (null (map-keys c0)) c0 (disqualify-stmts ss nil c0))))
+
+  ;; ---- Slot Aliasing, Dying-Register Reuse & Dest-Coalescing Helpers ----
+
+  ;; True when two `LocSlot`s refer to the exact same register or stack spill slot.
+  (def same-slot-p ((a LocSlot) (b LocSlot)) -> bool
+    (and (equal (LocSlot-is-reg a) (LocSlot-is-reg b))
+         (fx= (LocSlot-idx a) (LocSlot-idx b))))
+
+  ;; True when `target` appears in slot list `sls`.
+  (def- slot-in-list-p ((sls (list LocSlot)) (target LocSlot)) -> bool
+    (cond ((null sls) nil) ((same-slot-p (car sls) target) t) (t (slot-in-list-p (cdr sls) target))))
+
+  ;; True when `target` is scheduled to be freed in `pf` at any index `k` in `[lo, hi)`.
+  (def slot-freed-before-p ((pf (map i64 (list LocSlot))) (lo i64) (hi i64) (target LocSlot)) -> bool
+    (cond
+      ((fx>= lo hi) nil)
+      ((if-some (fl (map-get pf lo)) (slot-in-list-p fl target) nil) t)
+      (t (slot-freed-before-p pf (fx+ lo 1) hi target))))
+
+  ;; Return first dying XMM/YMM register slot in `sls`.
+  (def first-dying-vreg ((sls (list LocSlot))) -> (? LocSlot)
+    (cond
+      ((null sls) nil)
+      ((and (LocSlot-is-reg (car sls))
+            (let ((ty (LocSlot-ty (car sls)))) (or (ir/ty-float-p ty) (ir/ty-vector-p ty))))
+       (car sls))
+      (t (first-dying-vreg (cdr sls)))))
+
+  ;; Remove `target` from `sls`.
+  (def remove-slot ((sls (list LocSlot)) (target LocSlot) (acc (list LocSlot))) -> (list LocSlot)
+    (cond
+      ((null sls) (reverse acc))
+      ((same-slot-p (car sls) target) (remove-slot (cdr sls) target acc))
+      (t (remove-slot (cdr sls) target (cons (car sls) acc)))))
+
+  ;; True when any variable in `ks` aliased to `target` in `env` is mutated in `rest` within `span` statements.
+  (def any-alias-mutated-p ((ks (list str)) (env (map str LocSlot)) (target LocSlot)
+                            (rest (list ir/Stmt)) (span i64)) -> bool
+    (cond
+      ((null ks) nil)
+      ((if-some (sl (map-get env (car ks)))
+         (and (same-slot-p sl target) (stmts-mutated-before-lu-p rest span (car ks)))
+         nil) t)
+      (t (any-alias-mutated-p (cdr ks) env target rest span))))
+
+  ;; True when `IExpr` references any variable mapped to `LocSlot` `target` in `env`.
+  (def- iexpr-uses-slot-p ((ix ir/IExpr) (env (map str LocSlot)) (target LocSlot)) -> bool
+    (match ix
+      ((ir/IVar v) (if-some (sl (map-get env v)) (same-slot-p sl target) nil))
+      ((ir/IAdd a b) (or (iexpr-uses-slot-p a env target) (iexpr-uses-slot-p b env target)))
+      ((ir/IMulc _ a) (iexpr-uses-slot-p a env target))
+      ((ir/IMask _ a) (iexpr-uses-slot-p a env target))
+      ((ir/IClamp _ _ a) (iexpr-uses-slot-p a env target))
+      (_ nil)))
+
+  ;; True when `Expr` references any variable mapped to `LocSlot` `target` in `env`.
+  (def- expr-uses-slot-p ((e ir/Expr) (env (map str LocSlot)) (target LocSlot)) -> bool
+    (match e
+      ((ir/XVar v) (if-some (sl (map-get env v)) (same-slot-p sl target) nil))
+      ((ir/XIdx ix) (iexpr-uses-slot-p ix env target))
+      ((ir/XLoad _ _ ix) (iexpr-uses-slot-p ix env target))
+      ((ir/XBlockIn _ ix) (iexpr-uses-slot-p ix env target))
+      ((ir/XFBin _ _ a b) (or (expr-uses-slot-p a env target) (expr-uses-slot-p b env target)))
+      ((ir/XFUn _ _ a) (expr-uses-slot-p a env target))
+      ((ir/XFma _ a b c)
+        (or (expr-uses-slot-p a env target) (expr-uses-slot-p b env target) (expr-uses-slot-p c env target)))
+      ((ir/XFCmp _ _ a b) (or (expr-uses-slot-p a env target) (expr-uses-slot-p b env target)))
+      ((ir/XIBin _ _ a b) (or (expr-uses-slot-p a env target) (expr-uses-slot-p b env target)))
+      ((ir/XIUn _ _ a) (expr-uses-slot-p a env target))
+      ((ir/XICmp _ _ a b) (or (expr-uses-slot-p a env target) (expr-uses-slot-p b env target)))
+      ((ir/XSelect _ m a b)
+        (or (expr-uses-slot-p m env target) (expr-uses-slot-p a env target) (expr-uses-slot-p b env target)))
+      ((ir/XGuard _ a r) (or (expr-uses-slot-p a env target) (expr-uses-slot-p r env target)))
+      ((ir/XCvt _ _ _ a) (expr-uses-slot-p a env target))
+      ((ir/XSplat _ a) (expr-uses-slot-p a env target))
+      ((ir/XExtract _ _ a) (expr-uses-slot-p a env target))
+      ((ir/XInsert _ _ a v) (or (expr-uses-slot-p a env target) (expr-uses-slot-p v env target)))
+      ((ir/XHadd _ a) (expr-uses-slot-p a env target))
+      ((ir/XDelayRead _ d) (expr-uses-slot-p d env target))
+      (_ nil)))
+
+  ;; True when statement `st` is simple and neither references nor mutates `nm`, `dnm`, or any alias of `dsl`.
+  (def- stmt-indep-of-p ((st ir/Stmt) (nm str) (dnm str) (env (map str LocSlot)) (dsl LocSlot)) -> bool
+    (match st
+      ((ir/SLet v _ e)
+       (and (not (equal v nm)) (not (equal v dnm))
+            (not (expr-uses-var-p e nm)) (not (expr-uses-slot-p e env dsl))))
+      ((ir/SSet v e)
+       (and (not (equal v nm)) (not (equal v dnm))
+            (not (if-some (sl (map-get env v)) (same-slot-p sl dsl) nil))
+            (not (expr-uses-var-p e nm)) (not (expr-uses-slot-p e env dsl))))
+      ((ir/SStore _ _ ix v)
+       (and (not (expr-uses-var-p (ir/XIdx ix) nm)) (not (iexpr-uses-slot-p ix env dsl))
+            (not (expr-uses-var-p v nm)) (not (expr-uses-slot-p v env dsl))))
+      (_ nil)))
+
+  ;; True when all `k` statements in `ss` are independent of `nm`, `dnm`, and any alias of `dsl`.
+  (def- stmts-indep-prefix-p ((ss (list ir/Stmt)) (k i64) (nm str) (dnm str)
+                              (env (map str LocSlot)) (dsl LocSlot)) -> bool
+    (cond
+      ((fx<= k 0) t)
+      ((null ss) nil)
+      ((stmt-indep-of-p (car ss) nm dnm env dsl) (stmts-indep-prefix-p (cdr ss) (fx- k 1) nm dnm env dsl))
+      (t nil)))
+
+  ;; Return `dnm` if `SLet nm ty e` has its sole use at `span in 1..4` as `SSet dnm (XVar nm)`,
+  ;; `e` does not read `dsl` (or any alias), and intermediate statements are independent of `nm` and `dsl`.
+  (def find-coalesce-dst ((rest (list ir/Stmt)) (nm str) (ty ir/Ty) (e ir/Expr)
+                          (span i64) (env (map str LocSlot))) -> str
+    (if (or (fx< span 1) (fx> span 4) (fx> span (len rest))) ""
+      (match (nth (fx- span 1) rest)
+        ((ir/SSet dnm (ir/XVar v2))
+         (if (equal nm v2)
+           (if-some (dsl (map-get env dnm))
+             (if (and (equal (LocSlot-ty dsl) ty)
+                      (not (expr-uses-slot-p e env dsl))
+                      (stmts-indep-prefix-p rest (fx- span 1) nm dnm env dsl))
+               dnm "")
+             "")
+           ""))
+        (_ "")))))
