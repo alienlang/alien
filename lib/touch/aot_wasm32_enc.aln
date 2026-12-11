@@ -115,13 +115,17 @@
   (def OP-I64-EXTEND-I32-S () -> i64 172)
   (def OP-I64-EXTEND-I32-U () -> i64 173)
 
-  ;; Zero-copy !strbuf LEB128 writers.
-  (def sb-u32! ((sb !strbuf) (v i64)) -> !strbuf
+  ;; Bounded 32-bit unsigned LEB128 loop (masks to [0, 0xFFFFFFFF] so negative inputs always terminate).
+  (def- sb-u32-loop! ((sb !strbuf) (v i64)) -> !strbuf
     (let ((b (fxand v 127))
           (rest (fxshr v 7)))
       (if (= rest 0)
         (strbuf-push-byte! sb b)
-        (sb-u32! (strbuf-push-byte! sb (fxor b 128)) rest))))
+        (sb-u32-loop! (strbuf-push-byte! sb (fxor b 128)) rest))))
+
+  ;; Zero-copy !strbuf LEB128 writers.
+  (def sb-u32! ((sb !strbuf) (v i64)) -> !strbuf
+    (sb-u32-loop! sb (fxand v 4294967295)))
 
   (def sb-s64! ((sb !strbuf) (v i64)) -> !strbuf
     (let* ((b (fxand v 127))
@@ -133,8 +137,11 @@
         (strbuf-push-byte! sb b)
         (sb-s64! (strbuf-push-byte! sb (fxor b 128)) rest))))
 
+  ;; Normalize any 32-bit signed value or unsigned i32 bit pattern into exact [-2^31, 2^31-1] Wasm s32 LEB128.
   (def sb-s32! ((sb !strbuf) (v i64)) -> !strbuf
-    (sb-s64! sb v))
+    (let* ((u (fxand v 4294967295))
+           (s (if (>= u 2147483648) (- u 4294967296) u)))
+      (sb-s64! sb s)))
 
   ;; Exact 64-bit signed LEB128 for tagged fixnum (v << 3) without 61-bit overflow.
   ;; First 7-bit chunk is ((v & 15) << 3); remaining signed value is (v >> 4).

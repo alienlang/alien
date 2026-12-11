@@ -55,19 +55,20 @@
         "mvc" "verify_touch" "dev_server" "offline_sync" "bridges" "anim" "primitives" "layout_v2" "ambp_stream" "devtools"
         "web_bundle_lex" "web_bundle"))
 
-;; Surface complete child diagnostics and normalize each gate to zero or one failure.
+;; Surface complete child diagnostics with elapsed wall-clock ms and normalize each gate to zero or one failure.
 (def- run ((label str) (argv (list str))) -> i64 (!io !exec)
   (progn
     (print (cat "\n=== " label " ==="))
-    (let* ((r (sh/exec-cmd argv ""))
+    (let* ((r (sh/exec-timed argv ""))
            (rc (at r 0))
            (out (at r 1))
-           (err (at r 2)))
+           (err (at r 2))
+           (ms (at r 3)))
       (if (> (len out) 0) (print out) nil)
       (if (> (len err) 0) (print-err err) nil)
       (if (= rc 0)
-        (progn (print (cat "[PASS] " label)) 0)
-        (progn (print-err (cat "[FAIL] " label " (rc=" (str rc) ")")) 1)))))
+        (progn (print (cat "[PASS] " label " (" (str ms) " ms)")) 0)
+        (progn (print-err (cat "[FAIL] " label " (rc=" (str rc) ", " (str ms) " ms)")) 1)))))
 
 ;; Wave 1C exits 77 (and prints its own Lean [SKIP] line, echoed and counted once) when only optional Lean is
 ;; unavailable; any other nonzero status, including 1 next to that [SKIP] line, is a failure.
@@ -147,27 +148,22 @@
                          (append flags (list "-c" src "-o" obj))))))
       (cross-loop label target define pic (cdr sources) dir (+ index 1) f))))
 
-;; Build the AMBC fixtures shared by native host-adapter suites.
-(def- emit-fixtures ((dir str)) -> i64 (!io !exec)
-  (+
-    (run "emit counter.ambc"
-      (list "build/alien-run" "--no-cache" "examples/touch/emit_bytecode.aln"
-            "examples/touch/counter.aln" (cat dir "/counter.ambc")))
-    (+ (run "emit pulse_feed.ambc"
-         (list "build/alien-run" "--no-cache" "examples/touch/emit_bytecode.aln"
-               "examples/touch/pulse_feed.aln" (cat dir "/pulse_feed.ambc")))
-       (+ (run "emit alienpic.ambc"
-            (list "build/alien-run" "--no-cache" "examples/touch/emit_bytecode.aln"
-                  "examples/touch/alienpic.aln" (cat dir "/alienpic.ambc")))
-          (+ (run "emit r15_textfield.ambc"
-               (list "build/alien-run" "--no-cache" "examples/touch/emit_bytecode.aln"
-                     "tests/touch/r15_textfield.aln" (cat dir "/r15_textfield.ambc")))
-             (+ (run "emit r72_mcache_thrash.ambc"
-                  (list "build/alien-run" "--no-cache" "examples/touch/emit_bytecode.aln"
-                        "tests/touch/r72_mcache_thrash.aln" (cat dir "/r72_mcache_thrash.ambc")))
-                (run "emit ui_v1_native_fixture.ambc"
-                  (list "build/alien-run" "--no-cache" "examples/touch/emit_bytecode.aln"
-                        "tests/touch/ui_v1_native_fixture.aln" (cat dir "/ui_v1_native_fixture.ambc")))))))))
+;; Build the AMBC fixtures shared by native host-adapter suites by compiling emit_bytecode.aln once.
+(def- emit-fixtures ((dir str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((_ (sh/mkdir-p dir))
+         (eb (cat dir "/emit_bytecode"))
+         (b (run "build emit_bytecode fixture tool"
+              (list "build/alien" "--lib-dir" "lib" "--file" "examples/touch/emit_bytecode.aln" "--bin" eb))))
+    (if (not (= b 0))
+      b
+      (+
+        (run "emit counter.ambc" (list eb "examples/touch/counter.aln" (cat dir "/counter.ambc")))
+        (+ (run "emit pulse_feed.ambc" (list eb "examples/touch/pulse_feed.aln" (cat dir "/pulse_feed.ambc")))
+           (+ (run "emit alienpic.ambc" (list eb "examples/touch/alienpic.aln" (cat dir "/alienpic.ambc")))
+              (+ (run "emit r15_textfield.ambc" (list eb "tests/touch/r15_textfield.aln" (cat dir "/r15_textfield.ambc")))
+                 (+ (run "emit r72_mcache_thrash.ambc" (list eb "tests/touch/r72_mcache_thrash.aln" (cat dir "/r72_mcache_thrash.ambc")))
+                    (run "emit ui_v1_native_fixture.ambc"
+                      (list eb "tests/touch/ui_v1_native_fixture.aln" (cat dir "/ui_v1_native_fixture.ambc")))))))))))
 
 ;; Execute the frozen Phase 0 Alien and C contract suites. The C11 contract
 ;; compile preflights `clang` via `find-clang` and transparently [SKIP]s
@@ -1626,155 +1622,238 @@
                    1)))
         (+ f1 (+ f2 (+ f3 f4)))))))
 
-(def- run-all ((root str)) -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((wave1 (cat root "/wave1"))
-         (phase0-dir (cat root "/phase0"))
-         (wave2a (cat root "/wave2a"))
-         (wave2-aot (cat root "/wave2-aot"))
-         (assets (cat root "/assets"))
-         (ios (cat root "/ios"))
-         (android (cat root "/android"))
-         (pure (cat root "/pure"))
-         (r15 (cat root "/r15"))
-         (r48 (cat root "/r48"))
-         (_ (sh/mkdir-p root))
-         (_ (sh/mkdir-p r15))
-         (_ (sh/mkdir-p r48))
-         (_ (sh/mkdir-p (cat root "/r79")))
-         (_ (sh/mkdir-p wave1))
+;; Shard 1 (disjoint scratch root/s1): Phase 0, Wave 1C, CLI integration & web bundler.
+(def- run-shard-1 ((root str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((phase0-dir (cat root "/phase0"))
          (_ (sh/mkdir-p phase0-dir))
-         (_ (sh/mkdir-p wave2a))
-         (_ (sh/mkdir-p wave2-aot))
-         (_ (sh/mkdir-p assets))
-         (_ (sh/mkdir-p ios))
-         (_ (sh/mkdir-p android))
-         (_ (sh/mkdir-p pure))
-         (f1 (run "Wave 1A/1B smoke, checked counter, and differential fuzz"
-               (list "build/alien-run" "--no-cache"
-                     "tests/touch/run_touch_smoke.aln" wave1)))
          (f2 (phase0 phase0-dir))
          (f3 (run-wave1c))
-         (f4 (run "Wave 2A frontend and bytecode verifier"
-               (list "build/alien-run" "--no-cache"
-                     "tests/touch/test_wave2a_fe_bc.aln" wave2a)))
-         (f5 (run "Wave 2 AOT, parity, fuel, reload, security, and release gates"
-               (list "build/alien-run" "--no-cache"
-                     "tests/touch/test_wave2_aot_reload.aln" wave2-aot)))
-         (f6 (emit-fixtures assets))
+         (f12 (run "Mobile CLI integration"
+                (list "build/alien-run" "--no-cache" "tests/touch/test_touch_cli.aln" (cat root "/cli"))))
+         (f41 (run "Pure ES module IIFE core bundler (touch.web_bundle)"
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_web_bundle.aln"))))
+    (+ f2 (+ f3 (+ f12 f41)))))
+
+;; Shard 2 (disjoint scratch root/s2): Wave 1 smoke, size budgets, iOS, Android, Wave 3, Desktop host & Studio v12.
+(def- run-shard-2 ((root str) (assets str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((wave1 (cat root "/wave1"))
+         (ios (cat root "/ios"))
+         (android (cat root "/android"))
+         (studio (cat root "/s2_studio"))
+         (_ (sh/mkdir-p wave1))
+         (_ (sh/mkdir-p ios))
+         (_ (sh/mkdir-p android))
+         (_ (sh/mkdir-p studio))
+         (f1 (run "Wave 1A/1B smoke, checked counter, and differential fuzz"
+               (list "build/alien-run" "--no-cache" "tests/touch/run_touch_smoke.aln" wave1)))
+         (f40 (run "Binary-size ceilings, Wasm IP hygiene & zero-core-bloat gate"
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_touch_size_budgets.aln")))
          (f7 (ios-suite ios assets))
          (f8 (android-suite android assets))
+         (f23 (wave3-suite (cat root "/wave3") assets))
+         (f37 (studio-bridge-suite studio))
+         (f42 (desktop-suite (cat root "/desktop") assets)))
+    (+ f1 (+ f40 (+ f7 (+ f8 (+ f23 (+ f37 f42))))))))
+
+;; Shard 3 (disjoint scratch root/s3): Wave 2 FE/AOT, purity hygiene, C11 warnings/sanitizers, ARM64 fuzz & diff-reload.
+(def- run-shard-3 ((root str) (assets str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((wave2a (cat root "/wave2a"))
+         (wave2-aot (cat root "/wave2-aot"))
+         (pure (cat root "/pure"))
+         (r15 (cat root "/r15_s3"))
+         (_ (sh/mkdir-p wave2a))
+         (_ (sh/mkdir-p wave2-aot))
+         (_ (sh/mkdir-p pure))
+         (_ (sh/mkdir-p r15))
+         (f4 (run "Wave 2A frontend and bytecode verifier"
+               (list "build/alien-run" "--no-cache" "tests/touch/test_wave2a_fe_bc.aln" wave2a)))
+         (f5 (run "Wave 2 AOT, parity, fuel, reload, security, and release gates"
+               (list "build/alien-run" "--no-cache" "tests/touch/test_wave2_aot_reload.aln" wave2-aot)))
          (f9 (hygiene pure))
          (f10 (c11-warning-gate r15))
          (f11 (r15-sanitizer-suite r15 assets))
-         (f12 (run "Mobile CLI integration"
-                (list "build/alien-run" "--no-cache" "tests/touch/test_touch_cli.aln" (cat root "/cli"))))
-         (f13 (r48-suite r48))
          (f14 (r72-mcache-suite r15 assets))
+         (f24 (+ (run "Wave 3 direct ARM64 AOT minimal emitter"
+                   (list "build/alien-run" "--no-cache" "tests/touch/test_aot_arm64_minimal.aln" (cat root "/aot_arm64")))
+                 (arm64-struct-vec-qemu-suite (cat root "/aot_arm64_qemu"))))
+         (f26 (diff-reload-suite r15))
+         (f28 (run "R80 ARM64 AOT Milestone 4 adversarial fuzz"
+                (list "build/alien-run" "--no-cache" "tests/touch/test_r80_arm64_m4_fuzz.aln" (cat root "/r80_arm64_m4")))))
+    (+ f4 (+ f5 (+ f9 (+ f10 (+ f11 (+ f14 (+ f24 (+ f26 f28))))))))))
+
+;; Shard 4 (disjoint scratch root/r15_s4, root/r48_s4, root/s4_sub): parity, UI v1, MVC, inc_compile, anim, layout_v2, DB.
+;; Disjointness invariant: root/assets is written ONLY by emit-fixtures before any shard starts and read-only thereafter;
+;; no-dir tests (wave1c, size_budgets, inc_compile, anim) use private sh/with-temp-dir; bridges/devtools/db are in-memory.
+(def- run-shard-4 ((root str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((r15 (cat root "/r15_s4"))
+         (r48 (cat root "/r48_s4"))
+         (s4 (cat root "/s4_sub"))
+         (_ (sh/mkdir-p r15))
+         (_ (sh/mkdir-p r48))
+         (_ (sh/mkdir-p s4))
+         (_ (sh/mkdir-p (cat root "/r79")))
+         (f13 (r48-suite r48))
          (f15 (run "R79 VM == AOT case/match/predicate work metering parity"
-                (list "build/alien-run" "--no-cache"
-                      "tests/touch/test_r79_aot_branch_work.aln" (cat root "/r79"))))
+                (list "build/alien-run" "--no-cache" "tests/touch/test_r79_aot_branch_work.aln" (cat root "/r79"))))
          (f16 (ui-v1-suite r15))
          (f17 (run "R79 VM == AOT per-code-slot string literal interning parity"
-                (list "build/alien-run" "--no-cache"
-                      "tests/touch/test_r79_aot_const_str.aln" (cat root "/r79str"))))
-         ;; R75: the pure Alien mirror keeps the C core's 8-screen and text-revision rollover rules.
+                (list "build/alien-run" "--no-cache" "tests/touch/test_r79_aot_const_str.aln" (cat root "/r79str"))))
+         ;; R75: pure Alien mirror keeps C core's 8-screen and text-revision rollover rules.
          (f18 (alien-regress r48 "R75 touch/C parity regressions" "test_r75_parity_regress"))
-         ;; R79: the pure Alien mirror admits VNodes exactly like am_rt_mk_vnode (dups, handler-0 binds, raw u32).
+         ;; R79: pure Alien mirror admits VNodes like am_rt_mk_vnode (dups, handler-0 binds, raw u32).
          (f19 (r79-admission-suite r48))
-         ;; R79: an AOT module whose literal pool exceeds the tier's bc_max_strs fails registration like the VM.
+         ;; R79: AOT module with over-budget string literal pool fails registration like the VM.
          (f20 (run "R79 VM == AOT admission of an over-budget string literal pool"
-                (list "build/alien-run" "--no-cache"
-                      "tests/touch/test_r79_aot_str_pool.aln" (cat root "/r79pool"))))
-         ;; R57: lay_fill's 256-level cap, lay_build_roots entry/OOM order and am_rt_mk_vnode shape and style rules.
+                (list "build/alien-run" "--no-cache" "tests/touch/test_r79_aot_str_pool.aln" (cat root "/r79pool"))))
+         ;; R57: lay_fill 256-level cap, lay_build_roots entry/OOM order and am_rt_mk_vnode rules.
          (f21 (alien-regress r48 "R57 touch/C admission parity regressions" "test_r57_touch_parity_regress"))
-         ;; R60: construction, then lay_build_roots/lay_fill, then layout, across every root and lazy row.
+         ;; R60: construction -> lay_build_roots/lay_fill -> layout order across roots and lazy rows.
          (f22 (r60-order-suite r48))
-         ;; Wave 3 AMEV + runtime admission parity (pure Alien + C driver).
-         (f23 (wave3-suite (cat root "/wave3") assets))
-         ;; Wave 3 direct ARM64 AOT (lib/touch/aot_arm64.aln) milestone 1:
-         ;; byte-exact Mach-O + ELF64 relocatable object writers, structural §B.5
-         ;; assertions, metadata validation, and double-write determinism.
-         (f24 (+ (run "Wave 3 direct ARM64 AOT minimal emitter"
-                   (list "build/alien-run" "--no-cache"
-                         "tests/touch/test_aot_arm64_minimal.aln"
-                         (cat root "/aot_arm64")))
-                 (arm64-struct-vec-qemu-suite (cat root "/aot_arm64_qemu"))))
-         ;; AlienMVC for Mobile pure core, offline-sync & chart renderer verification.
          (f25 (+ (alien-regress r48 "AlienMVC for Mobile seams (touch.mvc)" "test_touch_mvc")
                  (mvc-sync-and-charts-suite r48)))
-         ;; Differential hot-reload rollback, schema-reset, Valgrind & release symbol gate.
-         (f26 (diff-reload-suite r15))
-         ;; R101: direct ARM64 AOT zero divisors trap AM_ERR_DIV_ZERO and out-of-range literal products stay checked.
+         ;; R101: direct ARM64 AOT div-zero traps AM_ERR_DIV_ZERO and out-of-range literal products stay checked.
          (f27 (alien-regress r48 "R101 direct ARM64 AOT div-zero/fold parity" "test_r101_aot_arm64_arith_regress"))
-         ;; R80: Milestone 4 adversarial fuzz of inline *, /, %, div-zero (-3),
-         ;; const-fold 59-bit bounds, mob-abs, mob-clamp, pow2 CNEG+AND, pow2 LSL,
-         ;; arity 0..7 calls, XZR/VarReg STP packing and x12..x15 literal cache.
-         (f28 (run "R80 ARM64 AOT Milestone 4 adversarial fuzz"
-                (list "build/alien-run" "--no-cache"
-                      "tests/touch/test_r80_arm64_m4_fuzz.aln"
-                      (cat root "/r80_arm64_m4"))))
          (f29 (run "Incremental function compiler, AMDP, and VM parity"
                 (list "build/alien-run" "--no-cache" "-O2" "--lib-dir" "lib" "tests/touch/test_inc_compile.aln")))
          (f30 (run "Mobile pillar bridge contracts (touch.bridges)"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_touch_bridges.aln")))
          (f31 (run "120 Hz interruptible physics & hero animation engine (touch.anim + am_anim)"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_touch_anim.aln")))
-         (f32 (primitives-suite root))
-         (f33 (layout-v2-suite root))
-         (f34 (ambp-stream-suite root))
+         (f32 (primitives-suite s4))
+         (f33 (layout-v2-suite s4))
+         (f34 (ambp-stream-suite s4))
          (f35 (run "DevTools inspector, telemetry & AmDevTape regression export (touch.devtools)"
-                (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib"
-                      "tests/touch/test_touch_devtools.aln")))
-         (f36 (layout-v2-e2e-suite root))
-         (f37 (studio-bridge-suite root))
+                (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib" "tests/touch/test_touch_devtools.aln")))
+         (f36 (layout-v2-e2e-suite s4))
          (f38 (run "AlienPic embedded AlienDB (db.store) + ADML v1 WAL crash recovery"
-                (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
-                      "examples/alienpic/mvc/test_alienpic_db.aln")))
-         (f39 (varlist-prim-e2e-suite root))
-         (f40 (run "Binary-size ceilings, Wasm IP hygiene & zero-core-bloat gate"
-                (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
-                      "tests/touch/test_touch_size_budgets.aln")))
-         (f41 (run "Pure ES module IIFE core bundler (touch.web_bundle)"
-                (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
-                      "tests/touch/test_web_bundle.aln")))
-         (f42 (desktop-suite (cat root "/desktop") assets)))
-    (+ f42 (+ f41 (+ f40 (+ f39 (+ f38 (+ f37 (+ f36 (+ f35 (+ f34 (+ f33 (+ f32 (+ f31 (+ f30 (+ f29 (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f23 (+ f24 (+ f25 (+ f26 (+ f27 f28)))))))))))))))))))))))))))))))))))))))))))
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/alienpic/mvc/test_alienpic_db.aln")))
+         (f39 (varlist-prim-e2e-suite s4)))
+    (+ f13 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f25 (+ f27 (+ f29 (+ f30 (+ f31 (+ f32 (+ f33 (+ f34 (+ f35 (+ f36 (+ f38 f39))))))))))))))))))))))
 
-;; Echoes the inner run's stdout line by line as it arrives, collecting its distinct [SKIP] lines; returns them in order
-;; of first appearance.
-(def- stream-inner ((h i64) (seen (map str bool)) (acc (list str))) -> (list str) (!io !exec)
-  (let ((ln (proc-read-line h)))
-    (if (null ln)
-      (reverse acc)
-      (let ((sk (s/trim ln)))
-        (print ln)
-        (if (and (s/starts-with sk "[SKIP]") (not (has seen sk)))
-          (stream-inner h (put seen sk t) (cons sk acc))
-          (stream-inner h seen acc))))))
+;; Run all 4 shards sequentially (--inner mode) after building shared AMBC fixtures once.
+(def- run-all ((root str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((assets (cat root "/assets"))
+         (_ (sh/mkdir-p root))
+         (f6 (emit-fixtures assets)))
+    (if (not (= f6 0))
+      f6
+      (+ (run-shard-1 root) (+ (run-shard-2 root assets) (+ (run-shard-3 root assets) (run-shard-4 root)))))))
 
-;; Runs every gate in a child process (this binary with --inner) whose output is streamed through stream-inner, so the
-;; summary can count the skipped checks: PASSED-WITH-SKIPS whenever any gate skipped, never a bare 100% PASS.
-(def- run-counted ((root str)) -> i64 (!io !exec)
-  (let* ((h (proc-spawn (list (car (sys-argv)) "--inner" root)))
-         (skips (stream-inner h (map) nil))
-         (rc (proc-wait h)))
-    (cond
-      ((not (= rc 0))
-       (print-err (cat "\n[FAIL] AlienTouch consolidated suite: failed gate(s) (inner rc=" (str rc) ")"))
-       1)
-      ((null skips)
-       (print "\n[PASS] AlienTouch consolidated Wave 1 + Wave 2 suite: all gates passed, 0 skipped")
-       0)
-      (t
-       (print (cat "\n[PASS-WITH-SKIPS] AlienTouch consolidated Wave 1 + Wave 2 suite: PASSED-WITH-SKIPS ("
-                   (str (len skips)) " distinct skipped checks above are NOT verified)"))
-       0))))
+;; Scan lines from a shard log, printing them and collecting distinct [SKIP] lines.
+(def- collect-skips-lines ((lns (list str)) (seen (map str bool)) (acc (list str))) -> (pair (map str bool) (list str)) !io
+  (if (null lns)
+    (cons seen acc)
+    (let* ((ln (car lns))
+           (sk (s/trim ln)))
+      (print ln)
+      (if (and (s/starts-with sk "[SKIP]") (not (has seen sk)))
+        (collect-skips-lines (cdr lns) (put seen sk t) (cons sk acc))
+        (collect-skips-lines (cdr lns) seen acc)))))
 
-;; Create a missing caller-owned scratch directory, then fail closed on any gate (the --inner child runs the gates and
-;; exits nonzero on any failure; the parent counts its skips).
+;; Print a shard log file and return updated (seen . skips) pair.
+(def- drain-shard-log ((path str) (seen (map str bool)) (acc (list str))) -> (pair (map str bool) (list str)) (!io !fs-ro)
+  (if (not (sh/file-p path))
+    (cons seen acc)
+    (let ((txt (read-file path)))
+      (if (= (len txt) 0)
+        (cons seen acc)
+        (collect-skips-lines (s/split-lines txt) seen acc)))))
+
+;; Spawn one shard redirecting output to log-path under a 360s timeout guard (zero pipe blocking).
+(def- spawn-shard ((bin str) (k str) (root str) (log-path str)) -> i64 (!io !exec)
+  (proc-spawn (list "/bin/sh" "-c"
+                    "if command -v timeout >/dev/null 2>&1; then exec timeout 360 \"$1\" --shard \"$2\" \"$3\" > \"$4\" 2>&1; else exec \"$1\" --shard \"$2\" \"$3\" > \"$4\" 2>&1; fi"
+                    "_" bin k root log-path)))
+
+;; Parse bounded job count 1..4 from --jobs N or ALIEN_TOUCH_TEST_JOBS (default 4).
+(def- parse-jobs ((s str)) -> i64
+  (cond ((equal s "1") 1) ((equal s "2") 2) ((equal s "3") 3) (t 4)))
+
+;; Run shards in batches of size jobs (1..4) and return failure count.
+(def- run-shards-batched ((bin str) (root str) (jobs i64) (l1 str) (l2 str) (l3 str) (l4 str)) -> i64 (!io !exec)
+  (cond
+    ((<= jobs 1)
+     (let* ((rc1 (proc-wait (spawn-shard bin "1" root l1)))
+            (rc2 (proc-wait (spawn-shard bin "2" root l2)))
+            (rc3 (proc-wait (spawn-shard bin "3" root l3)))
+            (rc4 (proc-wait (spawn-shard bin "4" root l4))))
+       (+ (if (= rc1 0) 0 1) (+ (if (= rc2 0) 0 1) (+ (if (= rc3 0) 0 1) (if (= rc4 0) 0 1))))))
+    ((= jobs 2)
+     (let* ((h1 (spawn-shard bin "1" root l1))
+            (h2 (spawn-shard bin "2" root l2))
+            (rc1 (proc-wait h1))
+            (rc2 (proc-wait h2))
+            (h3 (spawn-shard bin "3" root l3))
+            (h4 (spawn-shard bin "4" root l4))
+            (rc3 (proc-wait h3))
+            (rc4 (proc-wait h4)))
+       (+ (if (= rc1 0) 0 1) (+ (if (= rc2 0) 0 1) (+ (if (= rc3 0) 0 1) (if (= rc4 0) 0 1))))))
+    (t
+     (let* ((h1 (spawn-shard bin "1" root l1))
+            (h2 (spawn-shard bin "2" root l2))
+            (h3 (spawn-shard bin "3" root l3))
+            (h4 (if (>= jobs 4) (spawn-shard bin "4" root l4) -1))
+            (rc1 (proc-wait h1))
+            (rc2 (proc-wait h2))
+            (rc3 (proc-wait h3))
+            (rc4 (if (>= jobs 4) (proc-wait h4) (proc-wait (spawn-shard bin "4" root l4)))))
+       (+ (if (= rc1 0) 0 1) (+ (if (= rc2 0) 0 1) (+ (if (= rc3 0) 0 1) (if (= rc4 0) 0 1))))))))
+
+;; Runs shared fixture generation once, then executes all 4 disjoint test shards respecting jobs (1..4),
+;; printing shard log paths upfront and counting distinct [SKIP] lines so skips are never hidden.
+(def- run-counted ((root str) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((t0 (sys-time-ns))
+         (assets (cat root "/assets"))
+         (_ (sh/mkdir-p root))
+         (f6 (emit-fixtures assets)))
+    (if (not (= f6 0))
+      (progn (print-err "\n[FAIL] AlienTouch consolidated suite: fixture generation failed") 1)
+      (let* ((bin (car (sys-argv)))
+             (l1 (cat root "/shard-1.log"))
+             (l2 (cat root "/shard-2.log"))
+             (l3 (cat root "/shard-3.log"))
+             (l4 (cat root "/shard-4.log"))
+             (_ (print (cat "[INFO] Running 4 Touch test shards (jobs=" (str jobs)
+                            "); live logs: " root "/shard-{1,2,3,4}.log")))
+             (failed-shards (run-shards-batched bin root jobs l1 l2 l3 l4))
+             (s1 (drain-shard-log l1 (map) nil))
+             (s2 (drain-shard-log l2 (car s1) (cdr s1)))
+             (s3 (drain-shard-log l3 (car s2) (cdr s2)))
+             (s4 (drain-shard-log l4 (car s3) (cdr s3)))
+             (skips (reverse (cdr s4)))
+             (t1 (sys-time-ns))
+             (wall-s (if (> t1 t0) (/ (- t1 t0) 1000000000) 0)))
+        (cond
+          ((not (= failed-shards 0))
+           (print-err (cat "\n[FAIL] AlienTouch consolidated suite: " (str failed-shards)
+                           " failed shard(s) in " (str wall-s) "s (logs: " root "/shard-*.log)"))
+           1)
+          ((null skips)
+           (print (cat "\n[PASS] AlienTouch consolidated Wave 1 + Wave 2 suite: all 4 shards passed, 0 skipped ("
+                       (str wall-s) "s)"))
+           0)
+          (t
+           (print (cat "\n[PASS-WITH-SKIPS] AlienTouch consolidated Wave 1 + Wave 2 suite: PASSED-WITH-SKIPS ("
+                       (str (len skips)) " distinct skipped checks above are NOT verified, " (str wall-s) "s)"))
+           0))))))
+
+;; Dispatch --shard k, --inner (sequential), or default run-counted (with optional --jobs 1..4).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((args (cdr (sys-argv))))
+  (let* ((args (cdr (sys-argv)))
+         (env-j (sys-getenv "ALIEN_TOUCH_TEST_JOBS"))
+         (def-jobs (if (null env-j) 4 (parse-jobs env-j))))
     (cond
+      ((and (= (len args) 3) (equal (car args) "--shard"))
+       (let* ((k (car (cdr args)))
+              (root (car (cdr (cdr args))))
+              (assets (cat root "/assets"))
+              (fails (cond
+                       ((equal k "1") (run-shard-1 root))
+                       ((equal k "2") (run-shard-2 root assets))
+                       ((equal k "3") (run-shard-3 root assets))
+                       ((equal k "4") (run-shard-4 root))
+                       (t 2))))
+         (if (= fails 0) 0 1)))
       ((and (= (len args) 2) (equal (car args) "--inner"))
        (let ((fails (run-all (car (cdr args)))))
          (if (= fails 0)
@@ -1782,7 +1861,11 @@
            (progn
              (print-err (cat "\n[FAIL] AlienTouch consolidated suite: " (str fails) " failed gate(s)"))
              1))))
-      ((= (len args) 1) (run-counted (car args)))
+      ((and (= (len args) 3) (equal (car args) "--jobs"))
+       (run-counted (car (cdr (cdr args))) (parse-jobs (car (cdr args)))))
+      ((and (= (len args) 3) (equal (car (cdr args)) "--jobs"))
+       (run-counted (car args) (parse-jobs (car (cdr (cdr args))))))
+      ((= (len args) 1) (run-counted (car args) def-jobs))
       (t
-       (print-err "usage: run_touch_tests.aln SCRATCH_DIR (from repository root)")
+       (print-err "usage: run_touch_tests.aln [--jobs 1..4] SCRATCH_DIR (from repository root)")
        2))))

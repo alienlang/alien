@@ -469,10 +469,55 @@ int main(int argc, char **argv) {
          "uncertain commit enters terminal FAULTED immediately with 0 recovery resets");
     am_desktop_host_destroy(h);
 
-    /* 6. Adversarial null/overflow/stale-tap checks. */
+    /* 6. Adversarial null/overflow/stale-tap & Wave 26A red-team regression checks. */
     need(am_desktop_host_send_viewport(NULL, 100, 100, 16U) == AM_ERR_INVALID, "null viewport safe");
     need(am_desktop_render_rgba(&h->committed, 0x80000001U, 2U, 0U, rgba0, 320U * 200U * 4U) == AM_ERR_INVALID,
          "oversized w_px rejected");
+
+    /* 6a. Wave 26A HIGH #1: transparent clear_rgba (alpha=0) must overwrite dirty framebuffer unconditionally. */
+    {
+        AmDesktopTree empty_tree;
+        memset(&empty_tree, 0, sizeof(empty_tree));
+        uint8_t dirty[16];
+        memset(dirty, 0xAA, sizeof(dirty));
+        need(am_desktop_render_rgba(&empty_tree, 2U, 2U, 0x00000000U, dirty, sizeof(dirty)) == AM_OK,
+             "transparent 0x00000000 clear ok");
+        for (size_t i = 0; i < sizeof(dirty); ++i) need(dirty[i] == 0U, "zero clear overwrote dirty bytes");
+        memset(dirty, 0xAA, sizeof(dirty));
+        need(am_desktop_render_rgba(&empty_tree, 2U, 2U, 0x11223300U, dirty, sizeof(dirty)) == AM_OK,
+             "transparent non-zero RGB clear ok");
+        need(dirty[0] == 0x11U && dirty[1] == 0x22U && dirty[2] == 0x33U && dirty[3] == 0x00U &&
+             dirty[12] == 0x11U && dirty[13] == 0x22U && dirty[14] == 0x33U && dirty[15] == 0x00U,
+             "non-zero RGB alpha=0 clear overwrote all pixels");
+    }
+
+    /* 6b. Wave 26A MEDIUM #6: am_desktop_host_load_bytecode rejects reentrant / quarantined calls. */
+    {
+        memset(slab, 0, slab_sz);
+        need(am_desktop_host_init(h, AM_CAP_TIMER | AM_CAP_LOG | AM_CAP_HAPTIC | AM_CAP_NATIVE,
+                                  slab, slab_sz, &AM_SLAB_COMPACT, &cb, &tc) == AM_OK, "host3 init");
+        need(!h->has_committed_frame, "fresh init has_committed_frame == false");
+        h->in_turn = true;
+        need(am_desktop_host_load_bytecode(h, bc, bc_len) == AM_ERR_BUSY,
+             "load_bytecode blocked during in_turn");
+        h->in_turn = false;
+        h->input_quarantined = true;
+        need(am_desktop_host_load_bytecode(h, bc, bc_len) == AM_ERR_BUSY,
+             "load_bytecode blocked during input_quarantined");
+        h->input_quarantined = false;
+        need(am_desktop_host_load_bytecode(h, bc, bc_len) == AM_OK, "host3 load ok");
+        need(am_desktop_host_send_viewport(h, 320 * 16, 200 * 16, 16U) == AM_OK, "host3 viewport");
+        need(h->has_committed_frame, "has_committed_frame set after commit");
+        /* Wave 26A MEDIUM #4: even with committed.has_tree == false (empty-root patch), recovery stays enabled. */
+        h->committed.has_tree = false;
+        tap_id = 0U;
+        h->fault_inject = AM_DESKTOP_INJECT_PRESENT_FAIL_ONCE;
+        need(am_desktop_host_send_viewport(h, 320 * 16, 200 * 16, 16U) == AM_OK,
+             "empty-root committed frame still recovers on single present_frame failure");
+        need(h->health == AM_DESKTOP_OK && !h->input_quarantined, "empty-root recovery restored healthy host");
+        am_desktop_host_destroy(h);
+    }
+
     free(rgba0);
     free(rgba1);
     free(bc);
