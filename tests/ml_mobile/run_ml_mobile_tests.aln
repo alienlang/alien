@@ -207,7 +207,8 @@
     (let* ((m (car mods))
            (caps (cond
                    ((equal m "lib/ml_mobile/rt.aln") "ffi")
-                   ((equal m "lib/ml_mobile/gguf_pack_io.aln") "fs,fs-ro")
+                   ((or (equal m "lib/ml_mobile/gguf_pack_io.aln")
+                        (equal m "lib/ml_mobile/whisper_pack_io.aln")) "fs,fs-ro")
                    (t "none")))
            (out (cat dir (cat "/" (cat (sh/basename m) ".o"))))
            (r (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" caps "--file" m "--lib"
