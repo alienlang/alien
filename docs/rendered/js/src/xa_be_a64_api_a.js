@@ -2205,7 +2205,6 @@ function xaBeA64RcsUsesFpSpLrP(ins) {
     case sym("tst-bm"):
     case sym("tst-bm0"):
     case sym("br"):
-    case sym("blr"):
     case sym("fmov-xd"):
     case sym("fmov-xs"):
     case sym("fcvtzs-xd"):
@@ -2218,6 +2217,10 @@ function xaBeA64RcsUsesFpSpLrP(ins) {
     case sym("v-smov-s"):
     {
       return (al_bool((nth(1n, ins) === 29n)) || al_bool((nth(1n, ins) === 30n)));
+    }
+    case sym("blr"):
+    {
+      return true;
     }
     case sym("mvn-r"):
     case sym("neg-r"):
@@ -2402,6 +2405,14 @@ function xaBeA64RcsCanStripFrameP(xs, seenPro) {
       pairp(tail(xs)) &&
       al_equal(nth(1n, xs), [sym("ldp-post"), 29n, 30n, 31n, 2n]))) {
       return xaBeA64RcsCanStripFrameP(tail(tail(xs)), true);
+    } else if (al_eq(head(ins), sym("bl"))) {
+      if ((al_truthy(xaBeA64PeepNoreturnTrapP(nth(1n, ins))) &&
+        pairp(tail(xs)) &&
+        al_eq(head(head(tail(xs))), sym("brk")))) {
+        return xaBeA64RcsCanStripFrameP(tail(xs), seenPro);
+      } else {
+        return null;
+      }
     } else if (al_truthy(xaBeA64RcsUsesFpSpLrP(ins))) {
       return null;
     } else {

@@ -1621,8 +1621,10 @@ func xaBeA64RcsUsesFpSpLrP(ins any) any {
 			(nth(3, ins) >= 29))
 	case alSym("stp-d-off"), alSym("ldp-d-off"), alSym("stp-q-off"), alSym("ldp-q-off"):
 		return (nth(3, ins) >= 29)
-	case alSym("movz"), alSym("movk"), alSym("movn"), alSym("adr-lbl"), alSym("adr-lbl-add"), alSym("adr-ldr-x"), alSym("cset"), alSym("cbz"), alSym("cbnz"), alSym("cbz-far"), alSym("cbnz-far"), alSym("tbz"), alSym("tbnz"), alSym("tbz-far"), alSym("tbnz-far"), alSym("cmp-i"), alSym("cmn-i"), alSym("cmp-i12"), alSym("cmn-i12"), alSym("ccmp-i"), alSym("tst-bm"), alSym("tst-bm0"), alSym("br"), alSym("blr"), alSym("fmov-xd"), alSym("fmov-xs"), alSym("fcvtzs-xd"), alSym("v-umov-b"), alSym("v-umov-h"), alSym("v-umov-s"), alSym("v-umov-d"), alSym("v-smov-b"), alSym("v-smov-h"), alSym("v-smov-s"):
+	case alSym("movz"), alSym("movk"), alSym("movn"), alSym("adr-lbl"), alSym("adr-lbl-add"), alSym("adr-ldr-x"), alSym("cset"), alSym("cbz"), alSym("cbnz"), alSym("cbz-far"), alSym("cbnz-far"), alSym("tbz"), alSym("tbnz"), alSym("tbz-far"), alSym("tbnz-far"), alSym("cmp-i"), alSym("cmn-i"), alSym("cmp-i12"), alSym("cmn-i12"), alSym("ccmp-i"), alSym("tst-bm"), alSym("tst-bm0"), alSym("br"), alSym("fmov-xd"), alSym("fmov-xs"), alSym("fcvtzs-xd"), alSym("v-umov-b"), alSym("v-umov-h"), alSym("v-umov-s"), alSym("v-umov-d"), alSym("v-smov-b"), alSym("v-smov-h"), alSym("v-smov-s"):
 		return ((nth(1, ins) == 29) || (nth(1, ins) == 30))
+	case alSym("blr"):
+		return true
 	case alSym("mvn-r"), alSym("neg-r"), alSym("clz"), alSym("rbit"), alSym("rev"), alSym("rev32"), alSym("ror-i32"), alSym("ror-i64"), alSym("and-bm"), alSym("and-bm0"), alSym("orr-bm"), alSym("orr-bm0"), alSym("eor-bm"), alSym("eor-bm0"), alSym("ubfm"), alSym("sbfm"), alSym("cmp-r"), alSym("cmp-r-asr63"), alSym("cmp-r-lsl"), alSym("cmp-r-lsr"), alSym("cmp-r-asr"), alSym("tst-r"), alSym("tst-r-lsl"), alSym("tst-r-lsr"), alSym("tst-r-asr"), alSym("adr-str-x"):
 		return ((nth(1, ins) == 29) || (nth(1, ins) == 30) || (nth(2, ins) == 29) || (nth(2, ins) == 30))
 	case alSym("fmov-dx"), alSym("fmov-sx"), alSym("scvtf-dx"):
@@ -1700,6 +1702,14 @@ func xaBeA64RcsCanStripFrameP(xs any, seenPro any) any {
 			pairp(alTail(xs)) &&
 			alEqual(nth(1, xs), []any{alSym("ldp-post"), 29, 30, 31, 2})) {
 			return xaBeA64RcsCanStripFrameP(alTail(alTail(xs)), true)
+		} else if alEq(alHead(ins), alSym("bl")) {
+			if (alTruthy(xaBeA64PeepNoreturnTrapP(nth(1, ins))) &&
+				pairp(alTail(xs)) &&
+				alEq(alHead(alHead(alTail(xs))), alSym("brk"))) {
+				return xaBeA64RcsCanStripFrameP(alTail(xs), seenPro)
+			} else {
+				return nil
+			}
 		} else if alTruthy(xaBeA64RcsUsesFpSpLrP(ins)) {
 			return nil
 		} else {
