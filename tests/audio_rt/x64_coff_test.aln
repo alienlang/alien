@@ -309,7 +309,7 @@
                       (cond
                         ((not ok-hard) (error (cat "hardening mutant failed: " (cat h-err np-err))))
                         ((not ok-extra) (error (cat "extra mutant failed: " s-err)))
-                        (t (and ok-m1a ok-m1b ok-m2a ok-m2b ok-m3 ok-m4 ok-m5a ok-m5b ok-m6 ok-m7 ok-m8 ok-hard ok-extra)))))))))))))))
+                        (t (and ok-m1a ok-m1b ok-m2a ok-m2b ok-m3 ok-m4 ok-m5a ok-m5b ok-m6 ok-m7 ok-m8 ok-hard ok-extra))))))))))))))))
 
 ;; Find first instruction matching `pred` in `insns` starting at index `i`.
 (def- find-insn-idx ((insns (list dec/DecInsn)) (i i64) (pred (fn (dec/DecInsn) bool))) -> i64
