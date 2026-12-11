@@ -750,8 +750,39 @@
          (ok (chk (and (fx= (tcp/tcpconn-rx-credit-used (tcp/tcpstepout-conn o5)) 4)
                        (null (tcp/tcpconn-ooo-segs (tcp/tcpstepout-conn f5)))
                        (fx= (tcp/tcpconn-rx-credit-used (tcp/tcpstepout-conn f5)) 0))
-                  "P5: in-sequence FIN drops stale post-FIN OOO segments and releases their rx_credit_used" ok)))
+                  "P5: in-sequence FIN drops stale post-FIN OOO segments and releases their rx_credit_used" ok))
+         ;; P6: RFC 5961 challenge-ACK rate window initializes (now-ms, limit=10) at both now=100000 and now=0.
+         (lip6 (l2/l2l3-ipv4-bytes 192 168 1 10))
+         (pip6 (l2/l2l3-ipv4-bytes 192 168 1 20))
+         (c6-e (tcp/os-net-tcp-conn-empty 0 16384 16384))
+         (o6-hi (tcp/os-net-tcp-open c6-e (tcp/os-net-tcp-tw-table-new 8) t t 7000 1 nil
+                                     10 1 2 1 11 22 1 1 1 4 lip6 50000 pip6 443 1500 nil nil 100000))
+         (o6-z (tcp/os-net-tcp-open c6-e (tcp/os-net-tcp-tw-table-new 8) t t 7000 1 nil
+                                    10 1 2 1 11 22 1 1 1 4 lip6 50001 pip6 443 1500 nil nil 0))
+         (est6 (tcp/os-net-tcp-on-segment (tcp/tcpstepout-conn o6-hi) (tcp/tcpstepout-tw-table o6-hi)
+                                          (mk-seg 8000 7001 (fxor (tcp/TCP-FLAG-SYN) (tcp/TCP-FLAG-ACK)) 8192 1460 "")
+                                          100010 0 100))
+         (chal12 (send-challenge-burst (tcp/tcpstepout-conn est6) (tcp/tcpstepout-tw-table est6) 100020 12 0))
+         (ok (chk (and (fx= (l2/ratewindow-limit (tcp/tcpconn-challenge-win c6-e)) (tcp/TCP-MAX-CHALLENGE-PER-SEC))
+                       (fx= (l2/ratewindow-limit (tcp/tcpconn-challenge-win (tcp/tcpstepout-conn o6-hi)))
+                            (tcp/TCP-MAX-CHALLENGE-PER-SEC))
+                       (fx= (l2/ratewindow-window-start-ms (tcp/tcpconn-challenge-win (tcp/tcpstepout-conn o6-hi))) 100000)
+                       (fx= (l2/ratewindow-limit (tcp/tcpconn-challenge-win (tcp/tcpstepout-conn o6-z)))
+                            (tcp/TCP-MAX-CHALLENGE-PER-SEC))
+                       (fx= chal12 (tcp/TCP-MAX-CHALLENGE-PER-SEC)))
+                  "P6: RFC 5961 challenge-ACK rate window strictly caps at 10/s regardless of boot now-ms" ok)))
     ok))
+
+;; Send n spoofed in-window non-exact RST segments at base-ms..base-ms+n-1 and count emitted challenge ACKs.
+(def- send-challenge-burst ((c tcp/TcpConn) (tbl tcp/TcpTwTable) (now-ms i64) (rem i64) (emitted i64)) -> i64
+  (if (fx<= rem 0)
+    emitted
+    (let* ((seg (mk-seg (ta/os-net-tcp-u32 (fx+ (tcp/tcpconn-rcv-nxt c) 1))
+                        (tcp/tcpconn-snd-nxt c) (tcp/TCP-FLAG-RST) 0 -1 ""))
+           (out (tcp/os-net-tcp-on-segment c tbl seg now-ms 0 100)))
+      (send-challenge-burst (tcp/tcpstepout-conn out) (tcp/tcpstepout-tw-table out)
+                            (fx+ now-ms 1) (fx- rem 1)
+                            (fx+ emitted (count-emits (tcp/tcpstepout-cmds out) 0))))))
 
 ;; CLI entry point running all AlienNet v2 native TCP & v2 entropy tests.
 (def xa-cli-main () -> i64 !io
